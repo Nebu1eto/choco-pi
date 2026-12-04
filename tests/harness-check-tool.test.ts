@@ -11,7 +11,8 @@ import {
   type HarnessCheckExecutionDependencies,
 } from "../profile/extensions/harness-check.ts";
 import type { HarnessReport } from "../profile/skills/check/scripts/check-harness.ts";
-import { isJsonRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { parseJsonRecord } from "./helpers/runtime-load.ts";
 
 const report: HarnessReport = {
   status: "pass",
@@ -55,10 +56,10 @@ function dependencies(): HarnessCheckExecutionDependencies {
       owner,
     }),
     currentOwner: () => owner,
-    check: async (options) => {
+    check: (options) => {
       assert.equal(options.runtimeIdentity?.source, "active-host");
       assert.equal(options.runtimeIdentity?.version, "0.87.1");
-      return report;
+      return Promise.resolve(report);
     },
   };
 }
@@ -84,9 +85,9 @@ test("tool boundary rejects cancellation before work", async () => {
 test("tool boundary rejects cancellation after asynchronous work", async () => {
   const controller = new AbortController();
   const deps = dependencies();
-  deps.check = async () => {
+  deps.check = () => {
     controller.abort();
-    return report;
+    return Promise.resolve(report);
   };
   await assert.rejects(
     executeHarnessCheck({ mode: "automatic" }, controller.signal, deps),
@@ -141,18 +142,18 @@ const context = (sessionId: string) => ({
 test("default extension registers a host-authenticated schema and reports failures as tool errors", async () => {
   let observedVersion: string | undefined;
   let observedSource: string | undefined;
-  const { registration, captured } = createRegistration(async (options) => {
+  const { registration, captured } = createRegistration((options) => {
     observedVersion = options.runtimeIdentity?.version;
     observedSource = options.runtimeIdentity?.source;
-    return { ...report, status: "fail" };
+    return Promise.resolve({ ...report, status: "fail" });
   });
   harnessCheckExtension(registration);
   assert.ok(captured.tool);
-  const parameterProperties = Object.getOwnPropertyDescriptor(
+  const parameterProperties: unknown = Object.getOwnPropertyDescriptor(
     captured.tool.parameters,
     "properties",
   )?.value;
-  assert.ok(isJsonRecord(parameterProperties));
+  assert.ok(isRuntimeRecord(parameterProperties));
   assert.deepEqual(Object.keys(parameterProperties).sort(), ["mode", "required_capabilities"]);
   await captured.start?.({ type: "session_start", reason: "startup" }, context("session-a"));
   const result = await captured.tool.execute(
@@ -168,7 +169,7 @@ test("default extension registers a host-authenticated schema and reports failur
 });
 
 test("tool result text and its nested keys are snake_case", async () => {
-  const { registration, captured } = createRegistration(async () => report);
+  const { registration, captured } = createRegistration(() => Promise.resolve(report));
   harnessCheckExtension(registration);
   assert.ok(captured.tool);
   await captured.start?.({ type: "session_start", reason: "startup" }, context("session-a"));
@@ -180,7 +181,7 @@ test("tool result text and its nested keys are snake_case", async () => {
     context("session-a"),
   );
   const text = result.content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("");
-  const parsed = JSON.parse(text);
+  const parsed = parseJsonRecord(text);
   assert.equal(parsed.config_root, "/fixture/.pi");
   assert.deepEqual(parsed.required_capabilities, []);
   assert.equal("configRoot" in parsed, false);
@@ -230,21 +231,21 @@ test("in-host observation of built-in extensions reaches the readiness check", a
   let observed: readonly string[] | undefined;
   deps.observeBuiltinExtensions = () => ["codemode"];
   deps.observeActiveHostTools = () => ({ chocoToolSearch: true, adapterTools: ["mcpScript"] });
-  deps.check = async (options) => {
+  deps.check = (options) => {
     observed = options.loadedBuiltinExtensions;
     assert.deepEqual(options.activeHostTools, {
       chocoToolSearch: true,
       adapterTools: ["mcpScript"],
     });
-    return report;
+    return Promise.resolve(report);
   };
   await executeHarnessCheck({ mode: "automatic" }, undefined, deps);
   assert.deepEqual(observed, ["codemode"]);
 
   const withoutObservation = dependencies();
-  withoutObservation.check = async (options) => {
+  withoutObservation.check = (options) => {
     assert.equal("loadedBuiltinExtensions" in options, false);
-    return report;
+    return Promise.resolve(report);
   };
   await executeHarnessCheck({ mode: "automatic" }, undefined, withoutObservation);
 });

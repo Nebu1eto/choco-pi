@@ -12,9 +12,13 @@ import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helper
 function bounded<T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), ms);
+    timer = setTimeout(() => {
+      reject(new Error(`timed out: ${label}`));
+    }, ms);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 type TrackedTurn = {

@@ -5,6 +5,7 @@ import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-valu
 import {
   buildSessionContext,
   convertToLlm,
+  type CompactionResult,
   type ExtensionAPI,
   type ExtensionContext,
   type SessionBeforeCompactEvent,
@@ -18,11 +19,11 @@ import {
   normalizeContext,
   type Model,
   type ModelThinkingLevel,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
   codexLaneRoute,
   findLatestNativeCompactionEntry,
-  findLatestNativeCompactionEntryIndex,
   nativeCompactionEntryMatches,
   resolveLatestNativeCompactionEntry,
   type LatestNativeCompactionResolution,
@@ -47,6 +48,8 @@ import {
   DEFAULT_SUPPORTED_PROVIDERS,
   isResponsesCompatiblePayload,
   resolveNativeCompactionEnvironment,
+  type NativeCompactionEnvironmentFailure,
+  type NativeCompactionRuntime,
   type ResponsesCompatibleRequestPayload,
 } from "./compaction-runtime.ts";
 import {
@@ -60,10 +63,15 @@ import {
   createNativeCompactionDetails,
   createNativeCompactionShimResult,
   NATIVE_COMPACTION_SHIM_SUMMARY,
+  type NativeCompactionDetails,
   type NativeCompactionEntry,
 } from "../compaction/types.ts";
 import { isResponsesContext } from "../prompt/codex-model.ts";
-import { isCodeModeRuntime, resolveCodexRuntimePlanForState } from "../activation/runtime-plan.ts";
+import {
+  isCodeModeRuntime,
+  resolveCodexRuntimePlanForState,
+  type CodexRuntimePlan,
+} from "../activation/runtime-plan.ts";
 import type { AdapterState } from "../activation/state.ts";
 import { executeRemoteCompactionV2, type RemoteCompactionV2Result } from "./remote-v2-client.ts";
 import { buildRemoteCompactionV2Window } from "./remote-v2-history.ts";
@@ -95,7 +103,9 @@ function journalCodexForeground(
   record: CodexForegroundRecord,
 ): void {
   appendLaneRecord(
-    (customType, data) => pi.appendEntry(customType, data),
+    (customType, data) => {
+      pi.appendEntry(customType, data);
+    },
     {
       at: Date.now(),
       sessionId: ctx.sessionManager.getSessionId(),
@@ -104,7 +114,9 @@ function journalCodexForeground(
       from: "codex-foreground",
       ...record,
     },
-    (message) => ctx.ui.notify(message, "warning"),
+    (message) => {
+      ctx.ui.notify(message, "warning");
+    },
   );
 }
 
@@ -189,7 +201,7 @@ function buildCompactionReasoning(
     isString(rawEffort) && resolveCodexRuntimePlanForState(ctx, state).effectiveOpenAICodex
       ? clampCodexReasoningEffort(compactionTargetModel.id, rawEffort)
       : rawEffort;
-  return effort === null ? undefined : { effort, summary: "auto" };
+  return { effort, summary: "auto" };
 }
 
 function clampCodexReasoningEffort(modelId: string, effort: string): string {
@@ -277,10 +289,8 @@ function textFromResponsesContent(content: BoundaryValue): string {
   if (isString(content)) return content;
   if (!Array.isArray(content)) return "";
   return content
-    .map((item) =>
-      isRecord(item) && item["type"] === "input_text" && isString(item["text"]!)
-        ? item["text"]!
-        : "",
+    .map((item: BoundaryValue) =>
+      isRecord(item) && item.type === "input_text" && isString(item.text) ? item.text : "",
     )
     .join("\n");
 }
@@ -291,8 +301,8 @@ function isPiCompactionSummarizationPayload(payload: ResponsesCompatibleRequestP
 
   return payload.input.some((item) => {
     if (!isRecord(item)) return false;
-    const role = item["role"]!;
-    const text = textFromResponsesContent(item["content"]!);
+    const role = item.role;
+    const text = textFromResponsesContent(item.content);
     if ((role === "system" || role === "developer") && /compact|summar/i.test(text)) return true;
     if (role === "user" && /<conversation>|previous compaction summary|summary/i.test(text))
       return true;
@@ -399,6 +409,34 @@ export async function handleCodexSessionBeforeCompact(
   }
 }
 
+interface ForegroundCompaction {
+  readonly event: SessionBeforeCompactEvent;
+  readonly ctx: ExtensionContext;
+  readonly state: AdapterState;
+  readonly pi: ExtensionAPI;
+  readonly route: LaneRoute;
+}
+
+interface ForegroundTranscript {
+  readonly requestOptions: NativeCompactionRequestOptions;
+  readonly branchEntries: SessionEntry[];
+  readonly context: TranscriptContext;
+  readonly serializationOptions: SerializeResponsesMessagesOptions | undefined;
+}
+
+interface ForegroundPromptInput {
+  readonly input: ResponsesInputItem[];
+  readonly compactionDiagnostic: CodexCompactionDiagnostic;
+}
+
+interface PreparedForegroundRequest {
+  readonly runtime: NativeCompactionRuntime;
+  readonly transcript: ForegroundTranscript;
+  readonly input: ResponsesInputItem[];
+  readonly compactedKeptWindow: boolean;
+  readonly compactionDiagnostic: CodexCompactionDiagnostic;
+}
+
 async function handleCodexSessionBeforeCompactInner(
   event: SessionBeforeCompactEvent,
   ctx: ExtensionContext,
@@ -406,7 +444,13 @@ async function handleCodexSessionBeforeCompactInner(
   pi: ExtensionAPI,
 ) {
   const plan = resolveCodexRuntimePlanForState(ctx, state);
-  const route = codexLaneRoute(event.reason);
+  const foreground: ForegroundCompaction = {
+    event,
+    ctx,
+    state,
+    pi,
+    route: codexLaneRoute(event.reason),
+  };
   if (!plan.effectiveOpenAICodex && !isResponsesContext(ctx)) {
     return cancelForeground(
       pi,
@@ -422,39 +466,54 @@ async function handleCodexSessionBeforeCompactInner(
     enabled: true,
     supportedProviders: getSupportedNativeCompactionProviders(state),
   });
-  if (!resolution.ok) {
-    if (resolution.reason === "unsupported-provider" || resolution.reason === "unsupported-api") {
-      journalCodexForeground(pi, ctx, route, {
-        event: "fallback",
-        to: "local",
-        reason: "unsupported",
-        detail: resolution.reason,
-        noticeAttempted: false,
-      });
-      return undefined;
-    }
-    if (resolution.reason === "openai-subscription-sign-in") {
-      notifyOpenAISignInCompactionFallback(ctx);
-      journalCodexForeground(pi, ctx, route, {
-        event: "fallback",
-        to: "local",
-        reason: "unsupported",
-        detail: resolution.reason,
-        noticeAttempted: true,
-      });
-      return undefined;
-    }
-    return cancelForeground(
-      pi,
-      ctx,
-      event,
-      resolution.reason === "missing-api-key" ? "auth" : "unsupported",
-      `OpenAI native compaction is enabled but unavailable (${resolution.reason}); Pi compaction was not run.`,
-    );
-  }
+  if (!resolution.ok) return handleUnavailableCompactionEnvironment(foreground, resolution);
 
-  const runtime = resolution.runtime;
-  const compactionTargetModel = runtime.currentModel;
+  const prepared = prepareForegroundRequest(foreground, plan, resolution.runtime);
+  if ("cancel" in prepared) return prepared;
+  return runForegroundCompaction(foreground, prepared);
+}
+
+function handleUnavailableCompactionEnvironment(
+  foreground: ForegroundCompaction,
+  resolution: NativeCompactionEnvironmentFailure,
+): CompactionCancel | undefined {
+  const { pi, ctx, event, route } = foreground;
+  if (resolution.reason === "unsupported-provider" || resolution.reason === "unsupported-api") {
+    journalCodexForeground(pi, ctx, route, {
+      event: "fallback",
+      to: "local",
+      reason: "unsupported",
+      detail: resolution.reason,
+      noticeAttempted: false,
+    });
+    return undefined;
+  }
+  if (resolution.reason === "openai-subscription-sign-in") {
+    notifyOpenAISignInCompactionFallback(ctx);
+    journalCodexForeground(pi, ctx, route, {
+      event: "fallback",
+      to: "local",
+      reason: "unsupported",
+      detail: resolution.reason,
+      noticeAttempted: true,
+    });
+    return undefined;
+  }
+  return cancelForeground(
+    pi,
+    ctx,
+    event,
+    resolution.reason === "missing-api-key" ? "auth" : "unsupported",
+    `OpenAI native compaction is enabled but unavailable (${resolution.reason}); Pi compaction was not run.`,
+  );
+}
+
+function buildForegroundTranscript(
+  foreground: ForegroundCompaction,
+  plan: CodexRuntimePlan,
+  compactionTargetModel: Model<Api>,
+): ForegroundTranscript {
+  const { pi, ctx, state } = foreground;
   const codeMode = isCodeModeRuntime(plan);
   const serializationOptions = codeMode
     ? { grammarToolInputProperties: CODE_MODE_EXEC_GRAMMAR_INPUTS }
@@ -471,6 +530,18 @@ async function handleCodexSessionBeforeCompactInner(
     state.activeProviderSystemPrompt ?? ctx.getSystemPrompt(),
     getActiveToolsInActiveOrder(pi, codeMode),
   );
+  return { requestOptions, branchEntries, context, serializationOptions };
+}
+
+function prepareForegroundRequest(
+  foreground: ForegroundCompaction,
+  plan: CodexRuntimePlan,
+  runtime: NativeCompactionRuntime,
+): PreparedForegroundRequest | CompactionCancel {
+  const { pi, ctx, event } = foreground;
+  const compactionTargetModel = runtime.currentModel;
+  const transcript = buildForegroundTranscript(foreground, plan, compactionTargetModel);
+  const { branchEntries, context, serializationOptions } = transcript;
   const accountScope = runtimeAccountScope(runtime);
   const latestNativeCompaction = resolveLatestNativeCompactionEntry(branchEntries, {
     provider: runtime.provider,
@@ -508,35 +579,12 @@ async function handleCodexSessionBeforeCompactInner(
       "OpenAI native compaction could not clone the previous compacted window; Pi compaction was not run.",
     );
   }
-  const canonicalReplay =
-    runtime.codexTransport && runtime.apiKey
-      ? resolveCanonicalCompactionPromptInput(
-          ctx.sessionManager.getSessionId(),
-          runtime.model,
-          {
-            url: resolveCodexWebSocketUrl(runtime.baseUrl),
-            accountId: extractAccountId(runtime.apiKey),
-          },
-          builtInput.input,
-        )
-      : { decision: "not_applicable" as const };
-  // SAFETY: Canonical replay produced these JSON objects from Responses input items and every retained item passed the record parser.
-  const validatedCanonicalInput = canonicalReplay.input?.every(isRecord)
-    ? (canonicalReplay.input as ResponsesInputItem[])
-    : undefined;
-  const input = validatedCanonicalInput ?? builtInput.input;
-  const { compactedKeptWindow } = builtInput;
-  const checkpointModel = latestNativeCompaction.ok
-    ? latestNativeCompaction.entry.details?.model
-    : undefined;
-  const compactionDiagnostic: CodexCompactionDiagnostic = {
-    model: runtime.model,
-    inputSource: validatedCanonicalInput ? "canonical" : "reconstructed",
-    canonicalReplay: canonicalReplay.decision,
-    checkpointReused: latestNativeCompaction.ok,
-    ...conditionalProperties(Boolean(checkpointModel), { checkpointModel }),
-  };
-
+  const { input, compactionDiagnostic } = resolveForegroundPromptInput(
+    ctx,
+    runtime,
+    builtInput.input,
+    latestNativeCompaction,
+  );
   if (input.length === 0) {
     return cancelForeground(
       pi,
@@ -546,38 +594,101 @@ async function handleCodexSessionBeforeCompactInner(
       "OpenAI native compaction had no serializable conversation items; Pi compaction was not run.",
     );
   }
+  return {
+    runtime,
+    transcript,
+    input,
+    compactedKeptWindow: builtInput.compactedKeptWindow,
+    compactionDiagnostic,
+  };
+}
+
+function resolveForegroundPromptInput(
+  ctx: ExtensionContext,
+  runtime: NativeCompactionRuntime,
+  builtInput: ResponsesInputItem[],
+  latestNativeCompaction: LatestNativeCompactionResolution,
+): ForegroundPromptInput {
+  const canonicalReplay =
+    runtime.codexTransport && runtime.apiKey
+      ? resolveCanonicalCompactionPromptInput(
+          ctx.sessionManager.getSessionId(),
+          runtime.model,
+          {
+            url: resolveCodexWebSocketUrl(runtime.baseUrl),
+            accountId: extractAccountId(runtime.apiKey),
+          },
+          builtInput,
+        )
+      : { decision: "not_applicable" as const };
+  // SAFETY: Canonical replay produced these JSON objects from Responses input items and every retained item passed the record parser.
+  const validatedCanonicalInput = canonicalReplay.input?.every(isRecord)
+    ? (canonicalReplay.input as ResponsesInputItem[])
+    : undefined;
+  const checkpointModel = latestNativeCompaction.ok
+    ? latestNativeCompaction.entry.details?.model
+    : undefined;
+  return {
+    input: validatedCanonicalInput ?? builtInput,
+    compactionDiagnostic: {
+      model: runtime.model,
+      inputSource: validatedCanonicalInput ? "canonical" : "reconstructed",
+      canonicalReplay: canonicalReplay.decision,
+      checkpointReused: latestNativeCompaction.ok,
+      ...conditionalProperties(Boolean(checkpointModel), { checkpointModel }),
+    },
+  };
+}
+
+async function runForegroundCompaction(
+  foreground: ForegroundCompaction,
+  prepared: PreparedForegroundRequest,
+): Promise<
+  { compaction: CompactionResult<NativeCompactionDetails> } | CompactionCancel | undefined
+> {
+  const { pi, ctx, state, event, route } = foreground;
+  const { runtime, transcript, input, compactionDiagnostic } = prepared;
   const compactResult = await executeRemoteCompactionV2({
     customInstructions: event.customInstructions,
     runtime,
     modelRegistry: ctx.modelRegistry,
-    context,
+    context: transcript.context,
     promptInput: input,
     promptInputSource: compactionDiagnostic.inputSource,
     compactionDiagnostic,
-    requestOptions,
+    requestOptions: transcript.requestOptions,
     tokensBefore: event.preparation.tokensBefore,
     sessionId: ctx.sessionManager.getSessionId(),
     signal: event.signal,
   });
   journalCompactionFocus(pi, ctx, route, compactResult);
-  if (!compactResult.ok) {
-    if (compactResult.reason === "aborted")
-      return cancelForeground(pi, ctx, event, "canceled", undefined);
-    notifyNativeCompactionFallback(
-      ctx,
-      state,
-      branchEntries,
-      runtime,
-      `Responses compaction v2 failed (${compactResult.reason}): ${compactResult.errorMessage}`,
-    );
-    journalCodexForeground(pi, ctx, route, {
-      event: "fallback",
-      to: "local",
-      reason: compactionFailureReason(compactResult),
-      noticeAttempted: true,
-    });
-    return undefined;
+  if (compactResult.ok) return storeForegroundCheckpoint(foreground, prepared, compactResult);
+  if (compactResult.reason === "aborted") {
+    return cancelForeground(pi, ctx, event, "canceled", undefined);
   }
+  notifyNativeCompactionFallback(
+    ctx,
+    state,
+    transcript.branchEntries,
+    runtime,
+    `Responses compaction v2 failed (${compactResult.reason}): ${compactResult.errorMessage}`,
+  );
+  journalCodexForeground(pi, ctx, route, {
+    event: "fallback",
+    to: "local",
+    reason: compactionFailureReason(compactResult),
+    noticeAttempted: true,
+  });
+  return undefined;
+}
+
+function storeForegroundCheckpoint(
+  foreground: ForegroundCompaction,
+  prepared: PreparedForegroundRequest,
+  compactResult: Extract<RemoteCompactionV2Result, { ok: true }>,
+): { compaction: CompactionResult<NativeCompactionDetails> } | undefined {
+  const { pi, ctx, state, event, route } = foreground;
+  const { runtime, input, compactedKeptWindow } = prepared;
   const compactedWindow = buildRemoteCompactionV2Window(
     input,
     compactResult.compaction,
@@ -611,7 +722,7 @@ async function handleCodexSessionBeforeCompactInner(
     notifyNativeCompactionFallback(
       ctx,
       state,
-      branchEntries,
+      prepared.transcript.branchEntries,
       runtime,
       "Responses compaction v2 produced details Pi could not store",
     );
@@ -696,43 +807,52 @@ export async function rewriteCodexCompactedProviderRequest(
   if (!plan.nativeCompaction || (!plan.effectiveOpenAICodex && !isResponsesContext(ctx)))
     return undefined;
   const opaque = opaqueCheckpointOf(ctx.sessionManager.getBranch());
-  const unreplayable = (detail: string): undefined =>
-    opaque?.owner === "codex-native"
-      ? refuseOrLose(pi, ctx, opaque.entryId, {
-          message: OPAQUE_GUARD_NOTICE("codex", opaque.entryId),
-          reason: "opaque-checkpoint",
-          detail,
-        })
-      : undefined;
+  const unreplayable = (detail: string): undefined => {
+    if (opaque?.owner === "codex-native") {
+      refuseOrLose(pi, ctx, opaque.entryId, {
+        message: OPAQUE_GUARD_NOTICE("codex", opaque.entryId),
+        reason: "opaque-checkpoint",
+        detail,
+      });
+    }
+    return undefined;
+  };
   const resolution = await resolveNativeCompactionEnvironment(
     ctx,
     { enabled: true, supportedProviders: getSupportedNativeCompactionProviders(state) },
     payload,
   );
-  if (!resolution.ok) return unreplayable(resolution.reason);
+  if (!resolution.ok) {
+    unreplayable(resolution.reason);
+    return undefined;
+  }
   const runtime = resolution.runtime;
   const branchEntries = ctx.sessionManager.getBranch();
-  const latestNativeCompactionIndex = findLatestNativeCompactionEntryIndex(branchEntries, {
+  const compactionEntry = findLatestNativeCompactionEntry(branchEntries, {
     provider: runtime.provider,
     api: runtime.api,
     baseUrl: runtime.baseUrl,
   });
-  if (latestNativeCompactionIndex === undefined) return unreplayable("endpoint");
-  if (!runtime.payload) return unreplayable("payload");
-  // SAFETY: findLatestNativeCompactionEntryIndex returns an in-bounds entry accepted by isNativeCompactionEntry.
-  const compactionEntry = branchEntries[latestNativeCompactionIndex]! as NativeCompactionEntry;
-  if (opaque?.owner === "codex-native" && compactionEntry.id !== opaque.entryId)
-    return unreplayable("endpoint");
-  const accountScope = runtimeAccountScope(runtime);
-  if (
-    accountScope !== undefined &&
-    !nativeCompactionEntryMatches(compactionEntry, { accountScope })
-  )
-    return refuseOrLose(pi, ctx, compactionEntry.id, {
+  if (compactionEntry === undefined) {
+    unreplayable("endpoint");
+    return undefined;
+  }
+  if (!runtime.payload) {
+    unreplayable("payload");
+    return undefined;
+  }
+  if (opaque?.owner === "codex-native" && compactionEntry.id !== opaque.entryId) {
+    unreplayable("endpoint");
+    return undefined;
+  }
+  if (isAccountScopeMismatch(runtime, compactionEntry)) {
+    refuseOrLose(pi, ctx, compactionEntry.id, {
       message: OPAQUE_GUARD_NOTICE("codex", compactionEntry.id),
       reason: "scope-mismatch",
       detail: "account",
     });
+    return undefined;
+  }
   const rewrite = rewriteResponsesPayloadWithNativeReplay({
     model: runtime.currentModel,
     payload: runtime.payload,
@@ -743,13 +863,30 @@ export async function rewriteCodexCompactedProviderRequest(
       : undefined,
   });
   if (rewrite.ok) return rewrite.rewrittenPayload;
-  const detail = rewrite.parity?.mismatches.slice(0, 3).join("; ");
-  const message = `OpenAI native compaction replay failed (${rewrite.reason})${detail ? `: ${detail}` : ""}; request was not sent with placeholder compaction context.`;
-  return refuseOrLose(pi, ctx, compactionEntry.id, {
-    message,
+  refuseOrLose(pi, ctx, compactionEntry.id, {
+    message: nativeReplayFailureMessage(rewrite.reason, rewrite.parity?.mismatches),
     reason: "incompatible",
     detail: rewrite.reason,
   });
+  return undefined;
+}
+
+function isAccountScopeMismatch(
+  runtime: Parameters<typeof runtimeAccountScope>[0],
+  compactionEntry: NativeCompactionEntry,
+): boolean {
+  const accountScope = runtimeAccountScope(runtime);
+  return (
+    accountScope !== undefined && !nativeCompactionEntryMatches(compactionEntry, { accountScope })
+  );
+}
+
+function nativeReplayFailureMessage(
+  reason: string,
+  mismatches: readonly string[] | undefined,
+): string {
+  const detail = mismatches?.slice(0, 3).join("; ");
+  return `OpenAI native compaction replay failed (${reason})${detail ? `: ${detail}` : ""}; request was not sent with placeholder compaction context.`;
 }
 
 export async function injectPendingNativeWindowIntoPiCompactionRequest(
@@ -786,7 +923,7 @@ export async function injectPendingNativeWindowIntoPiCompactionRequest(
   let insertAt = 0;
   while (insertAt < input.length) {
     const item = input[insertAt]!;
-    if (!isRecord(item) || (item["role"] !== "system" && item["role"] !== "developer")) break;
+    if (!isRecord(item) || (item.role !== "system" && item.role !== "developer")) break;
     insertAt++;
   }
 

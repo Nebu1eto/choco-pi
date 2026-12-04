@@ -41,6 +41,33 @@ export async function worktreeSize(absolutePath: string): Promise<number | undef
   }
 }
 
+async function readUpTo(absolutePath: string, capacity: number): Promise<Buffer> {
+  const handle = await open(absolutePath, "r");
+  try {
+    const buffer = Buffer.alloc(capacity);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    return buffer.subarray(0, length);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readRegularFile(
+  absolutePath: string,
+  size: number,
+  maxBytes: number,
+): Promise<WorktreeRead> {
+  const content = await readUpTo(absolutePath, Math.min(size, maxBytes) + 1);
+  if (content.length > maxBytes) return { kind: "too-large", bytes: content.length };
+  if (content.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return { kind: "binary" };
+  return { kind: "text", content, symlink: false };
+}
+
 export async function readWorktreeFile(
   absolutePath: string,
   maxBytes: number,
@@ -54,22 +81,7 @@ export async function readWorktreeFile(
     if (stats.isDirectory()) return { kind: "unreadable", reason: "Path is a directory." };
     if (!stats.isFile()) return { kind: "unreadable", reason: "Not a regular file." };
     if (stats.size > maxBytes) return { kind: "too-large", bytes: stats.size };
-    const handle = await open(absolutePath, "r");
-    try {
-      const buffer = Buffer.alloc(Math.min(stats.size, maxBytes) + 1);
-      let length = 0;
-      while (length < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
-        if (bytesRead === 0) break;
-        length += bytesRead;
-      }
-      if (length > maxBytes) return { kind: "too-large", bytes: length };
-      const content = buffer.subarray(0, length);
-      if (content.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return { kind: "binary" };
-      return { kind: "text", content, symlink: false };
-    } finally {
-      await handle.close();
-    }
+    return await readRegularFile(absolutePath, stats.size, maxBytes);
   } catch (error) {
     const failure = asError(error instanceof Error ? error : String(error));
     if (isMissing(failure)) return { kind: "missing" };

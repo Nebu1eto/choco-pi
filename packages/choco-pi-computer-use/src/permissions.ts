@@ -48,7 +48,7 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 function granted(status: PermissionStatus, kind: PermissionKind): boolean {
-  return status[kind] === true;
+  return status[kind];
 }
 
 function allGranted(status: PermissionStatus, kinds: PermissionKindCopy[]): boolean {

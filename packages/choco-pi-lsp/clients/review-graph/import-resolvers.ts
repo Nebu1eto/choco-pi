@@ -1,5 +1,6 @@
-import type { ProtocolDictionary } from "../../tools/runtime-values.ts";
-import { isRuntimeObject, isRuntimeString } from "../../tools/runtime-values.ts";
+import { isRuntimeString } from "../../tools/runtime-values.ts";
+import { isObjectRecord, readObjectProperty, type LspDictionaryValue } from "../runtime-guards.ts";
+import { manifestStringField, parsePackageManifest } from "../package-manifest.ts";
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -119,34 +120,33 @@ function findWorkspaceModuleForSpecifier(
   return best;
 }
 
-function pickExportsMain<T>(exportsField: T): string | undefined {
+function pickExportsMain(exportsField: LspDictionaryValue): string | undefined {
   if (isRuntimeString(exportsField)) return exportsField;
-  if (!exportsField || !isRuntimeObject(exportsField)) return undefined;
-  // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-  const obj = exportsField as ProtocolDictionary;
-  const dot = obj["."] ?? obj;
+  if (!isObjectRecord(exportsField)) return undefined;
+  const dot = exportsField["."] ?? exportsField;
   if (isRuntimeString(dot)) return dot;
-  if (dot && isRuntimeObject(dot)) {
-    for (const key of ["import", "require", "default"]) {
-      // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-      const v = (dot as ProtocolDictionary)[key];
-      if (isRuntimeString(v)) return v;
-    }
+  for (const key of ["import", "require", "default"]) {
+    const entry = readObjectProperty(dot, key);
+    if (isRuntimeString(entry)) return entry;
   }
   return undefined;
 }
 
-function workspaceEntryCandidates(pkgRoot: string): string[] {
-  let main: string | undefined;
+function readWorkspaceMain(pkgRoot: string): string | undefined {
   try {
-    // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-    const pkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf-8")) as {
-      main?: string;
-      module?: string;
-      exports?: unknown;
-    };
-    main = pickExportsMain(pkg.exports) ?? pkg.module ?? pkg.main;
-  } catch {}
+    const pkg = parsePackageManifest(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf-8"));
+    return (
+      pickExportsMain(pkg?.exports) ??
+      manifestStringField(pkg, "module") ??
+      manifestStringField(pkg, "main")
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function workspaceEntryCandidates(pkgRoot: string): string[] {
+  const main = readWorkspaceMain(pkgRoot);
   const candidates: string[] = [];
   if (main) {
     const mainPath = path.resolve(pkgRoot, main);
@@ -248,7 +248,7 @@ function pythonRoots(cwd: string, fileDir: string): string[] {
 function resolvePython(cwd: string, filePath: string, source: string): string[] {
   const fileDir = path.dirname(path.resolve(filePath));
   if (source.startsWith(".")) {
-    const m = source.match(/^(\.+)(.*)$/);
+    const m = /^(\.+)(.*)$/.exec(source);
     if (!m) return [];
     const dots = m[1].length;
     let baseDir = fileDir;
@@ -275,7 +275,7 @@ function findGoModule(
   while (true) {
     try {
       const content = fs.readFileSync(path.join(dir, "go.mod"), "utf-8");
-      const m = content.match(/^\s*module\s+(\S+)/m);
+      const m = /^\s*module\s+(\S+)/m.exec(content);
       if (m) return { moduleDir: dir, modulePath: m[1] };
     } catch {}
     if (dir === root) break;

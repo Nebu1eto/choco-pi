@@ -14,8 +14,65 @@ import {
 } from "../../profile/skills/formal-verify/scripts/drift-extract.ts";
 import { main } from "../../profile/skills/formal-verify/scripts/drift.ts";
 import { findFormalRoot } from "../../profile/skills/formal-verify/scripts/formal-root.ts";
+import { arr, bool, compile, nullable, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { parseJsonAs, parseJsonRecord } from "../helpers/runtime-load.ts";
 
 const execFileAsync = promisify(execFile);
+
+const open = { open: true };
+const EntryReport = compile(
+  obj(
+    {
+      declarations: arr(
+        obj(
+          {
+            entries: arr(obj({ file: str(), symbol: opt(nullable(str())), status: str() }, open)),
+          },
+          open,
+        ),
+      ),
+    },
+    open,
+  ),
+);
+const CoverageRecord = compile(
+  obj(
+    {
+      checkedAt: obj({ commit: str() }, open),
+      covers: arr(obj({ hash: str() }, open)),
+    },
+    open,
+  ),
+);
+const StatusReport = compile(
+  obj(
+    {
+      declarations: arr(
+        obj({ path: opt(str()), status: str(), error: opt(nullable(str())) }, open),
+      ),
+    },
+    open,
+  ),
+);
+const RootReport = compile(obj({ root: str(), declarations: arr(unknown()) }, open));
+const DeclarationList = compile(obj({ declarations: arr(unknown()) }, open));
+const AffectedReport = compile(
+  obj(
+    {
+      declarations: arr(
+        obj(
+          {
+            name: str(),
+            changed: bool(),
+            matches: arr(obj({ symbol: opt(str()), via: str(), changed: nullable(bool()) }, open)),
+          },
+          open,
+        ),
+      ),
+    },
+    open,
+  ),
+);
 const DRIFT_CLI = join(
   import.meta.dirname,
   "..",
@@ -184,15 +241,8 @@ async function run(root: string, argv: readonly string[]): Promise<RunResult> {
   return { code, stdout, stderr };
 }
 
-interface EntryView {
-  readonly file: string;
-  readonly symbol?: string;
-  readonly status: string;
-  readonly reason?: string;
-}
-
 function entryStatuses(stdout: string): Map<string, string> {
-  const report: { declarations: { entries: EntryView[] }[] } = JSON.parse(stdout);
+  const report = parseJsonAs(EntryReport, stdout);
   const statuses = new Map<string, string>();
   for (const entry of report.declarations[0]?.entries ?? []) {
     statuses.set(entry.symbol ?? `file:${entry.file}`, entry.status);
@@ -488,18 +538,18 @@ test("check reports pending, update records hashes, then check is fresh", async 
   const head = (await git(root, ["rev-parse", "HEAD"])).trim();
   const written = await readFile(join(root, COVERAGE_PATH), "utf8");
   assert.ok(written.endsWith("}\n"));
-  const record: { checkedAt: { commit: string }; covers: { hash: string }[] } = JSON.parse(written);
+  const record = parseJsonAs(CoverageRecord, written);
   assert.equal(written, `${JSON.stringify(record, null, 2)}\n`);
   assert.deepEqual(
-    Object.keys(JSON.parse(written)),
-    Object.keys(JSON.parse(coverageFor(DEFAULT_COVERS))),
+    Object.keys(parseJsonRecord(written)),
+    Object.keys(parseJsonRecord(coverageFor(DEFAULT_COVERS))),
   );
   assert.equal(record.checkedAt.commit, head);
   assert.ok(record.covers.every((entry) => /^sha256:[0-9a-f]{64}$/u.test(entry.hash)));
 
   const fresh = await run(root, ["check"]);
   assert.equal(fresh.code, 0, fresh.stdout);
-  const report: { declarations: { status: string }[] } = JSON.parse(fresh.stdout);
+  const report = parseJsonAs(StatusReport, fresh.stdout);
   assert.equal(report.declarations[0]?.status, "fresh");
 });
 
@@ -565,9 +615,7 @@ test("malformed declarations exit 2", async (t) => {
   await writeRepoFile(root, "formal/tla/broken/coverage.json", "{ not json\n");
   const result = await run(root, ["check"]);
   assert.equal(result.code, 2);
-  const report: { declarations: { path: string; status: string; error?: string }[] } = JSON.parse(
-    result.stdout,
-  );
+  const report = parseJsonAs(StatusReport, result.stdout);
   const byPath = new Map(report.declarations.map((declaration) => [declaration.path, declaration]));
   assert.equal(byPath.get("formal/tla/bad/coverage.json")?.status, "error");
   assert.equal(byPath.get("formal/tla/broken/coverage.json")?.status, "error");
@@ -593,7 +641,7 @@ test("a symbol entry in a language without an extractor is malformed and names t
   );
   const result = await run(root, ["check"]);
   assert.equal(result.code, 2, result.stdout);
-  const report: { declarations: { status: string; error?: string }[] } = JSON.parse(result.stdout);
+  const report = parseJsonAs(StatusReport, result.stdout);
   assert.equal(report.declarations[0]?.status, "error");
   assert.match(report.declarations[0]?.error ?? "", /TypeScript or JavaScript/u);
   assert.match(
@@ -636,12 +684,12 @@ test("from a subdirectory the root is the nearest parent with formal/", async (t
   };
   const check = io(join(root, "src"));
   assert.equal(await main(["check"], check.io), 3, check.out.stderr);
-  const report: { root: string; declarations: unknown[] } = JSON.parse(check.out.stdout);
+  const report = parseJsonAs(RootReport, check.out.stdout);
   assert.equal(report.root, root);
   assert.equal(report.declarations.length, 1);
   const affected = io(join(root, "src"));
   assert.equal(await main(["affected", "--files", "sample.ts"], affected.io), 3);
-  assert.deepEqual(JSON.parse(affected.out.stdout).files, ["src/sample.ts"]);
+  assert.deepEqual(parseJsonRecord(affected.out.stdout).files, ["src/sample.ts"]);
 });
 
 test("a project with no formal/ gets a short error; an empty formal/ has nothing to report", async (t) => {
@@ -659,7 +707,7 @@ test("a project with no formal/ gets a short error; an empty formal/ has nothing
   await mkdir(join(root, "formal"));
   const empty = await run(join(root, "src"), ["check"]);
   assert.equal(empty.code, 0, empty.stderr);
-  assert.equal(JSON.parse(empty.stdout).declarations.length, 0);
+  assert.equal(parseJsonAs(DeclarationList, empty.stdout).declarations.length, 0);
 });
 
 test("affected lists declarations covering explicit files with per-symbol change", async (t) => {
@@ -668,18 +716,12 @@ test("affected lists declarations covering explicit files with per-symbol change
 
   const unrelated = await run(root, ["affected", "--files", "src/other.ts"]);
   assert.equal(unrelated.code, 0, unrelated.stdout);
-  assert.deepEqual(JSON.parse(unrelated.stdout).declarations, []);
+  assert.deepEqual(parseJsonRecord(unrelated.stdout).declarations, []);
 
   await editFixture(root, (text) => text.replace("this.count = 0;\n  }", "this.count = 1;\n  }"));
   const affected = await run(root, ["affected", "--files", "src/sample.ts", "src/assumed.ts"]);
   assert.equal(affected.code, 3);
-  const report: {
-    declarations: {
-      name: string;
-      changed: boolean;
-      matches: { symbol?: string; via: string; changed: boolean | null }[];
-    }[];
-  } = JSON.parse(affected.stdout);
+  const report = parseJsonAs(AffectedReport, affected.stdout);
   assert.equal(report.declarations.length, 1);
   const declaration = report.declarations[0];
   assert.equal(declaration?.name, "sample");
@@ -702,7 +744,7 @@ test("affected --base includes uncommitted and untracked changes", async (t) => 
   await editFixture(root, (text) => `${text}// trailing note\n`);
   const dirty = await run(root, ["affected", "--base", "HEAD"]);
   assert.equal(dirty.code, 3);
-  assert.deepEqual(JSON.parse(dirty.stdout).files, ["src/new.ts", "src/sample.ts"]);
+  assert.deepEqual(parseJsonRecord(dirty.stdout).files, ["src/new.ts", "src/sample.ts"]);
 });
 
 test("CLI exit codes through a child process", async (t) => {
@@ -802,8 +844,7 @@ test(
     await withMode(file, 0o000, 0o644, async () => {
       const result = await run(root, ["check"]);
       assert.equal(result.code, 2, result.stdout);
-      const report: { declarations: { path: string; status: string; error?: string }[] } =
-        JSON.parse(result.stdout);
+      const report = parseJsonAs(StatusReport, result.stdout);
       assert.equal(report.declarations[0]?.path, COVERAGE_PATH);
       assert.equal(report.declarations[0]?.status, "error");
       assert.match(report.declarations[0]?.error ?? "", /EACCES/u);

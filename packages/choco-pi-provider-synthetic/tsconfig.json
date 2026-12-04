@@ -9,6 +9,6 @@
     "target": "ES2024",
     "types": ["node"]
   },
-  "include": ["extensions/**/*.ts", "src/**/*.ts", "*.ts"],
-  "exclude": ["**/*.test.ts", "node_modules"]
+  "include": ["extensions/**/*.ts", "src/**/*.ts", "tests/**/*.ts", "*.ts"],
+  "exclude": ["node_modules"]
 }

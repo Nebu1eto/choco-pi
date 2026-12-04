@@ -1,9 +1,15 @@
-import { isObject, isString, recordOf, type RuntimeValue } from "../../lib/runtime-values.ts";
+import { compile, obj, str } from "@earendil-works/pi-schema";
+import {
+  isRuntimeRecord,
+  isObject,
+  isString,
+  recordOf,
+  type RuntimeValue,
+} from "../../lib/runtime-values.ts";
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import {
   AgentSession,
-  type EditToolDetails,
   keyHint,
   type Theme,
   type ToolDefinition,
@@ -52,15 +58,15 @@ type RenderContextLike = {
   isError?: boolean;
 };
 
-type AnyRenderCall = (args: RuntimeValue, theme: Theme, context: RenderContextLike) => Component;
-type AnyRenderResult = (
-  result: { content: unknown[]; details?: unknown },
-  options: ToolRenderResultOptions,
-  theme: Theme,
-  context: RenderContextLike,
-) => Component;
+type AnyRenderCall = NonNullable<ToolDefinition["renderCall"]>;
+type AnyRenderResult = NonNullable<ToolDefinition["renderResult"]>;
+type RenderContext = Parameters<AnyRenderCall>[2];
+type ToolResult = Parameters<AnyRenderResult>[0];
 
-type PatchedSessionPrototype = typeof AgentSession.prototype & {
+const isEditPatchDetails = compile(obj({ patch: str() }, { open: true })).check;
+
+type PatchedSessionPrototype = Omit<AgentSession, "getToolDefinition"> & {
+  getToolDefinition: (this: AgentSession, name: string) => ToolDefinition | undefined;
   __chocoPiToolDiffApplied?: boolean;
 };
 
@@ -209,56 +215,61 @@ function isCodexSectionStart(line: string): boolean {
   );
 }
 
+type ParsedCodexAction = { action: CodexAction; next: number };
+
+function codexSectionEnd(lines: readonly string[], from: number, last: number): number {
+  let index = from;
+  while (index < last && !isCodexSectionStart(lines[index])) index += 1;
+  return index;
+}
+
+function readCodexUpdate(lines: readonly string[], start: number, last: number): ParsedCodexAction {
+  const path = normalizePatchPath({ path: lines[start].slice(CODEX_UPDATE.length) });
+  let index = start + 1;
+  let movePath: string | undefined;
+  if (index < last && lines[index].startsWith(CODEX_MOVE)) {
+    movePath = normalizePatchPath({ path: lines[index].slice(CODEX_MOVE.length) });
+    index += 1;
+  }
+  const end = codexSectionEnd(lines, index, last);
+  return { action: { kind: "update", path, movePath, body: lines.slice(index, end) }, next: end };
+}
+
+function readCodexAdd(lines: readonly string[], start: number, last: number): ParsedCodexAction {
+  const path = normalizePatchPath({ path: lines[start].slice(CODEX_ADD.length) });
+  const end = codexSectionEnd(lines, start + 1, last);
+  const added: string[] = [];
+  for (const value of lines.slice(start + 1, end)) {
+    if (value === CODEX_EOF) continue;
+    if (!value.startsWith("+")) throw new Error(`Invalid Add File line: ${value}`);
+    added.push(value.slice(1));
+  }
+  return { action: { kind: "add", path, lines: added }, next: end };
+}
+
+function readCodexAction(lines: readonly string[], index: number, last: number): ParsedCodexAction {
+  const line = lines[index];
+  if (line.startsWith(CODEX_UPDATE)) return readCodexUpdate(lines, index, last);
+  if (line.startsWith(CODEX_DELETE)) {
+    const path = normalizePatchPath({ path: line.slice(CODEX_DELETE.length) });
+    return { action: { kind: "delete", path }, next: index + 1 };
+  }
+  if (line.startsWith(CODEX_ADD)) return readCodexAdd(lines, index, last);
+  throw new Error(`Unexpected apply_patch line: ${line}`);
+}
+
 export function parseCodexPatch(text: string): CodexAction[] {
   const lines = text.trim().split("\n");
   const last = lines.length - 1;
-  if (lines.length < 2 || !lines[0]!.startsWith(CODEX_BEGIN) || lines[last] !== CODEX_END) {
+  if (lines.length < 2 || !lines[0].startsWith(CODEX_BEGIN) || lines[last] !== CODEX_END) {
     throw new Error("Not an apply_patch envelope");
   }
 
   const actions: CodexAction[] = [];
-  let index = 1;
-  while (index < last) {
-    const line = lines[index]!;
-    if (line.startsWith(CODEX_UPDATE)) {
-      const path = normalizePatchPath({ path: line.slice(CODEX_UPDATE.length) });
-      index += 1;
-      let movePath: string | undefined;
-      if (index < last && lines[index]!.startsWith(CODEX_MOVE)) {
-        movePath = normalizePatchPath({ path: lines[index]!.slice(CODEX_MOVE.length) });
-        index += 1;
-      }
-      const bodyStart = index;
-      while (index < last && !isCodexSectionStart(lines[index]!)) index += 1;
-      actions.push({ kind: "update", path, movePath, body: lines.slice(bodyStart, index) });
-      continue;
-    }
-    if (line.startsWith(CODEX_DELETE)) {
-      actions.push({
-        kind: "delete",
-        path: normalizePatchPath({ path: line.slice(CODEX_DELETE.length) }),
-      });
-      index += 1;
-      continue;
-    }
-    if (line.startsWith(CODEX_ADD)) {
-      const path = normalizePatchPath({ path: line.slice(CODEX_ADD.length) });
-      index += 1;
-      const added: string[] = [];
-      while (index < last && !isCodexSectionStart(lines[index]!)) {
-        const value = lines[index]!;
-        if (value === CODEX_EOF) {
-          index += 1;
-          continue;
-        }
-        if (!value.startsWith("+")) throw new Error(`Invalid Add File line: ${value}`);
-        added.push(value.slice(1));
-        index += 1;
-      }
-      actions.push({ kind: "add", path, lines: added });
-      continue;
-    }
-    throw new Error(`Unexpected apply_patch line: ${line}`);
+  for (let index = 1; index < last;) {
+    const parsed = readCodexAction(lines, index, last);
+    actions.push(parsed.action);
+    index = parsed.next;
   }
 
   if (actions.length === 0) throw new Error("apply_patch envelope contains no file action");
@@ -284,7 +295,7 @@ function findSequence(
     for (let index = Math.max(0, start); index + needle.length <= haystack.length; index += 1) {
       let matched = true;
       for (let offset = 0; offset < needle.length; offset += 1) {
-        if (!compare(haystack[index + offset]!, needle[offset]!)) {
+        if (!compare(haystack[index + offset], needle[offset])) {
           matched = false;
           break;
         }
@@ -338,7 +349,7 @@ function updateHunks(
   let delta = 0;
 
   while (index < body.length) {
-    const marker = body[index]!;
+    const marker = body[index];
     if (marker === CODEX_EOF) break;
     if (!marker.startsWith("@@")) {
       index += 1;
@@ -347,8 +358,8 @@ function updateHunks(
     const section = marker.slice(2);
     index += 1;
     const rawLines: string[] = [];
-    while (index < body.length && !body[index]!.startsWith("@@") && body[index] !== CODEX_EOF) {
-      rawLines.push(body[index]!);
+    while (index < body.length && !body[index].startsWith("@@") && body[index] !== CODEX_EOF) {
+      rawLines.push(body[index]);
       index += 1;
     }
     if (rawLines.length === 0) continue;
@@ -528,16 +539,15 @@ function renderFiles(params: {
 }
 
 function stringField(source: RuntimeValue, ...keys: string[]): string | undefined {
-  if (!isObject(source) || source === null) return undefined;
+  if (!isRuntimeRecord(source)) return undefined;
   for (const key of keys) {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    const value = (source as Record<string, RuntimeValue>)[key];
+    const value = source[key];
     if (isString(value)) return value;
   }
   return undefined;
 }
 
-function sanitized(context: RenderContextLike): RenderContextLike {
+function sanitized(context: RenderContext): RenderContext {
   return isOwned(context.lastComponent) ? { ...context, lastComponent: undefined } : context;
 }
 
@@ -546,7 +556,7 @@ function fallbackCall(
   label: string,
   args: RuntimeValue,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
   if (!original) return new Text(theme.fg("toolTitle", theme.bold(label)), 0, 0);
   return original(args, theme, sanitized(context));
@@ -554,10 +564,10 @@ function fallbackCall(
 
 function fallbackResult(
   original: AnyRenderResult | undefined,
-  result: { content: unknown[]; details?: unknown },
+  result: ToolResult,
   options: ToolRenderResultOptions,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
   if (!original) return new Text("", 0, 0);
   return original(result, options, theme, sanitized(context));
@@ -577,10 +587,10 @@ function renderWriteCall(
   original: AnyRenderCall | undefined,
   args: RuntimeValue,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
   const label = toolDiffLabel("write", context);
-  if (context.argsComplete !== true) return fallbackCall(original, label, args, theme, context);
+  if (!context.argsComplete) return fallbackCall(original, label, args, theme, context);
   const path = stringField(args, "path", "file_path");
   const content = stringField(args, "content");
   if (path === undefined || content === undefined)
@@ -588,7 +598,7 @@ function renderWriteCall(
 
   const shown = displayPath(path, context.cwd);
   const file = buildWriteDiffFile(shown, content);
-  const expanded = context.expanded === true;
+  const expanded = context.expanded;
   return diffLinesComponent(
     context.lastComponent,
     (width) =>
@@ -608,10 +618,9 @@ function renderEditCall(
   original: AnyRenderCall | undefined,
   args: RuntimeValue,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
-  if (context.isPartial !== false)
-    return fallbackCall(original, TOOL_DIFF_LABELS.edit, args, theme, context);
+  if (context.isPartial) return fallbackCall(original, TOOL_DIFF_LABELS.edit, args, theme, context);
   const path = stringField(args, "path", "file_path");
   const box = own(new Box(1, 1, toolBackground(theme, context, true)));
   const shown = path === undefined ? "" : displayPath(path, context.cwd);
@@ -623,18 +632,17 @@ function renderEditCall(
 
 function renderEditResult(
   original: AnyRenderResult | undefined,
-  result: { content: unknown[]; details?: unknown },
+  result: ToolResult,
   options: ToolRenderResultOptions,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
-  if (context.isError === true || options.isPartial) {
+  if (context.isError || options.isPartial) {
     return fallbackResult(original, result, options, theme, context);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const details = result.details as EditToolDetails | undefined;
+  const details = result.details;
   const path = stringField(context.args, "path", "file_path");
-  if (!isString(details?.patch) || path === undefined) {
+  if (!isEditPatchDetails(details) || path === undefined) {
     return fallbackResult(original, result, options, theme, context);
   }
   const files = parseEditPatch(details.patch, displayPath(path, context.cwd));
@@ -651,7 +659,7 @@ function renderEditResult(
           files,
           theme,
           width,
-          expanded: context.expanded === true,
+          expanded: context.expanded,
         }),
       displayPath(path, context.cwd),
     ),
@@ -688,10 +696,10 @@ function renderApplyPatchCall(
   original: AnyRenderCall | undefined,
   args: RuntimeValue,
   theme: Theme,
-  context: RenderContextLike,
+  context: RenderContext,
 ): Component {
   const label = toolDiffLabel("apply_patch", context);
-  if (context.argsComplete !== true) return fallbackCall(original, label, args, theme, context);
+  if (!context.argsComplete) return fallbackCall(original, label, args, theme, context);
   const patchText = stringField(args, "input", "patchText", "patch");
   if (patchText === undefined || patchText.trim().length === 0) {
     return fallbackCall(original, label, args, theme, context);
@@ -699,7 +707,7 @@ function renderApplyPatchCall(
   const files = applyPatchDiffFiles(patchText, context);
   if (files.length === 0) return fallbackCall(original, label, args, theme, context);
 
-  const expanded = context.expanded === true;
+  const expanded = context.expanded;
   return diffLinesComponent(
     context.lastComponent,
     (width) =>
@@ -720,14 +728,14 @@ type ToolRenderers = {
     original: AnyRenderCall | undefined,
     args: RuntimeValue,
     theme: Theme,
-    context: RenderContextLike,
+    context: RenderContext,
   ) => Component;
   renderResult?: (
     original: AnyRenderResult | undefined,
-    result: { content: unknown[]; details?: unknown },
+    result: ToolResult,
     options: ToolRenderResultOptions,
     theme: Theme,
-    context: RenderContextLike,
+    context: RenderContext,
   ) => Component;
 };
 
@@ -749,39 +757,30 @@ export function decorateToolDefinition(definition: ToolDefinition): ToolDefiniti
   const cached = decorations.get(definition);
   if (cached) return cached;
 
-  const overrides = TOOL_RENDERERS[definition.name];
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const originalCall = definition.renderCall as AnyRenderCall | undefined;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const originalResult = definition.renderResult as AnyRenderResult | undefined;
+  const { renderCall: callOverride, renderResult: resultOverride } =
+    TOOL_RENDERERS[definition.name];
+  const originalCall = definition.renderCall;
+  const originalResult = definition.renderResult;
   const name = definition.name;
 
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const next = { ...definition } as ToolDefinition;
-  if (overrides.renderCall) {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    next.renderCall = ((args: RuntimeValue, theme: Theme, context: RenderContextLike) => {
+  const next: ToolDefinition = { ...definition };
+  if (callOverride) {
+    next.renderCall = (args, theme, context) => {
       try {
-        return overrides.renderCall!(originalCall, args, theme, context);
+        return callOverride(originalCall, args, theme, context);
       } catch {
         return fallbackCall(originalCall, toolDiffLabel(name, context), args, theme, context);
       }
-    }) as ToolDefinition["renderCall"];
+    };
   }
-  if (overrides.renderResult) {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    next.renderResult = ((
-      result: { content: unknown[]; details?: unknown },
-      options: ToolRenderResultOptions,
-      theme: Theme,
-      context: RenderContextLike,
-    ) => {
+  if (resultOverride) {
+    next.renderResult = (result, options, theme, context) => {
       try {
-        return overrides.renderResult!(originalResult, result, options, theme, context);
+        return resultOverride(originalResult, result, options, theme, context);
       } catch {
         return fallbackResult(originalResult, result, options, theme, context);
       }
-    }) as ToolDefinition["renderResult"];
+    };
   }
 
   decorations.set(definition, next);

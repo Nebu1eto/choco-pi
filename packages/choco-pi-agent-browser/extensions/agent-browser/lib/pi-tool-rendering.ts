@@ -9,6 +9,7 @@ import {
 } from "./input-modes/lookups.ts";
 import { compileAgentBrowserSemanticAction } from "./input-modes/semantic-action.ts";
 import { hasRuntimeType, isRecord } from "./parsing.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { parseAgentBrowserDiagnostic } from "./results/presentation/errors.ts";
 import { redactInvocationArgs } from "./runtime.ts";
 
@@ -63,6 +64,24 @@ function isJsonDocumentText(value: string): boolean {
   }
 }
 
+type JsonTokenColor = "syntaxPunctuation" | "syntaxString" | "syntaxType" | "syntaxVariable";
+
+function isJsonObjectKey(line: string, token: string, index: number): boolean {
+  return (
+    /"\s*$/.test(token) &&
+    line
+      .slice(index + token.length)
+      .trimStart()
+      .startsWith(":")
+  );
+}
+
+function getJsonTokenColor(line: string, token: string, index: number): JsonTokenColor {
+  if (token.startsWith('"'))
+    return isJsonObjectKey(line, token, index) ? "syntaxVariable" : "syntaxString";
+  return /^[{}[\],:]$/.test(token) ? "syntaxPunctuation" : "syntaxType";
+}
+
 function colorizeJsonLine(line: string, theme: Theme): string {
   let output = "";
   let cursor = 0;
@@ -70,18 +89,7 @@ function colorizeJsonLine(line: string, theme: Theme): string {
     const token = match[0];
     const index = match.index ?? 0;
     output += line.slice(cursor, index);
-    const color = token.startsWith('"')
-      ? /"\s*$/.test(token) &&
-        line
-          .slice(index + token.length)
-          .trimStart()
-          .startsWith(":")
-        ? "syntaxVariable"
-        : "syntaxString"
-      : /^[{}[\],:]$/.test(token)
-        ? "syntaxPunctuation"
-        : "syntaxType";
-    output += theme.fg(color, token);
+    output += theme.fg(getJsonTokenColor(line, token, index), token);
     cursor = index + token.length;
   }
   return output + line.slice(cursor);
@@ -142,6 +150,40 @@ interface StructuredModeInvocation {
   scriptSource?: string;
 }
 
+interface CompiledModePreview {
+  compileArgs: (input: StructuredModeInput) => string[];
+  mode: "electron" | "job" | "network_source_lookup" | "qa" | "semantic_action" | "source_lookup";
+}
+
+function compileElectronPreviewArgs(input: StructuredModeInput): string[] {
+  const electron = compileAgentBrowserElectron(input.electron);
+  return electron.compiled ? ["electron", electron.compiled.action] : [];
+}
+
+const COMPILED_MODE_PREVIEWS: readonly CompiledModePreview[] = [
+  {
+    mode: "semantic_action",
+    compileArgs: (input) =>
+      compileAgentBrowserSemanticAction(input.semantic_action).compiled?.args ?? [],
+  },
+  { mode: "job", compileArgs: (input) => compileAgentBrowserJob(input.job).compiled?.args ?? [] },
+  {
+    mode: "qa",
+    compileArgs: (input) => compileAgentBrowserQaPreset(input.qa).compiled?.args ?? [],
+  },
+  {
+    mode: "source_lookup",
+    compileArgs: (input) =>
+      compileAgentBrowserSourceLookup(input.source_lookup).compiled?.args ?? [],
+  },
+  {
+    mode: "network_source_lookup",
+    compileArgs: (input) =>
+      compileAgentBrowserNetworkSourceLookup(input.network_source_lookup).compiled?.args ?? [],
+  },
+  { mode: "electron", compileArgs: compileElectronPreviewArgs },
+];
+
 function getStructuredModeInvocation(input: StructuredModeInput): StructuredModeInvocation {
   if (hasRuntimeType(input.script, "string"))
     return { mode: "script", rawArgs: [], scriptSource: input.script };
@@ -149,34 +191,8 @@ function getStructuredModeInvocation(input: StructuredModeInput): StructuredMode
     return {
       rawArgs: input.args.filter((value): value is string => hasRuntimeType(value, "string")),
     };
-  if (input.semantic_action !== undefined)
-    return {
-      mode: "semantic_action",
-      rawArgs: compileAgentBrowserSemanticAction(input.semantic_action).compiled?.args ?? [],
-    };
-  if (input.job !== undefined)
-    return { mode: "job", rawArgs: compileAgentBrowserJob(input.job).compiled?.args ?? [] };
-  if (input.qa !== undefined)
-    return { mode: "qa", rawArgs: compileAgentBrowserQaPreset(input.qa).compiled?.args ?? [] };
-  if (input.source_lookup !== undefined)
-    return {
-      mode: "source_lookup",
-      rawArgs: compileAgentBrowserSourceLookup(input.source_lookup).compiled?.args ?? [],
-    };
-  if (input.network_source_lookup !== undefined)
-    return {
-      mode: "network_source_lookup",
-      rawArgs:
-        compileAgentBrowserNetworkSourceLookup(input.network_source_lookup).compiled?.args ?? [],
-    };
-  if (input.electron !== undefined) {
-    const electron = compileAgentBrowserElectron(input.electron);
-    return {
-      mode: "electron",
-      rawArgs: electron.compiled ? ["electron", electron.compiled.action] : [],
-    };
-  }
-  return { rawArgs: [] };
+  const preview = COMPILED_MODE_PREVIEWS.find(({ mode }) => input[mode] !== undefined);
+  return preview ? { mode: preview.mode, rawArgs: preview.compileArgs(input) } : { rawArgs: [] };
 }
 
 function formatInvocationPreview(rawArgs: string[]): string {
@@ -196,8 +212,8 @@ function formatScriptSourceForDisplay(source: string, expanded: boolean): string
     : preview;
 }
 
-export function formatAgentBrowserRenderCall<Args>(
-  args: Args,
+export function formatAgentBrowserRenderCall(
+  args: HostValue,
   theme: Theme,
   expanded = false,
 ): string {
@@ -244,22 +260,22 @@ export function formatAgentBrowserRenderResult(
     outputLines.unshift(theme.fg("error", failureCategoryNotice), "");
   }
   if (outputLines.length === 0) {
-    const details = isRecord(result.details) ? result.details : undefined;
-    const rawSummary = hasRuntimeType(details?.summary, "string")
-      ? details.summary
-      : isError
-        ? "agent-browser failed"
-        : "Done";
-    const sanitizedSummary = sanitizeDisplayText(rawSummary).trim();
-    const summary =
-      sanitizedSummary.length > 0 ? sanitizedSummary : isError ? "agent-browser failed" : "Done";
+    const summary = getRenderedSummary(result.details, isError);
     return isError ? theme.fg("error", summary) : theme.fg("success", summary);
   }
 
   return `\n${outputLines.join("\n")}`;
 }
 
-function formatModelVisibleFailureCategoryNotice<Details>(details: Details): string | undefined {
+function getRenderedSummary(details: HostValue, isError: boolean): string {
+  const fallback = isError ? "agent-browser failed" : "Done";
+  const record = isRecord(details) ? details : undefined;
+  const rawSummary = hasRuntimeType(record?.summary, "string") ? record.summary : fallback;
+  const sanitizedSummary = sanitizeDisplayText(rawSummary).trim();
+  return sanitizedSummary.length > 0 ? sanitizedSummary : fallback;
+}
+
+function formatModelVisibleFailureCategoryNotice(details: HostValue): string | undefined {
   if (!isRecord(details) || details.resultCategory !== "failure") return undefined;
   const failureCategory =
     hasRuntimeType(details.failureCategory, "string") && details.failureCategory.length > 0
@@ -334,7 +350,7 @@ export function buildAgentBrowserToolResultPatch(
     ? appendModelVisibleFailureCategoryNotice(event.content, notice)
     : undefined;
   const shouldMarkError =
-    isRecord(event.details) && event.details.resultCategory === "failure" && event.isError !== true;
+    isRecord(event.details) && event.details.resultCategory === "failure" && !event.isError;
   if (!shouldMarkError && !content) return undefined;
   if (content && shouldMarkError) return { content, isError: true };
   return content ? { content } : { isError: true };

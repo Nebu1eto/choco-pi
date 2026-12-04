@@ -20,6 +20,26 @@ export interface GrantScore {
 const SEQUENCE =
   "expected the granted act alone, or one refused background act on the same target then the granted act";
 
+function isRefusedBackgroundAttempt(refused: JsonObject | undefined, granted: JsonObject): boolean {
+  if (refused?.policy !== "background" || refused.foregroundGrant === true) return false;
+  if (get(refused.response, "ok") === true) return false;
+  const refusal = get(refused.response, "error");
+  if (get(refusal, "code") !== "foreground_required") return false;
+  if (get(refusal, "effectPossible") !== false) return false;
+  if (get(get(refusal, "evidence"), "pidPointerAttempted") === true) return false;
+  return (
+    JSON.stringify(refused.target) === JSON.stringify(granted.target) &&
+    JSON.stringify(actionsOf(refused)) === JSON.stringify(actionsOf(granted))
+  );
+}
+
+function grantRoute(acts: JsonObject[], granted: JsonObject): GrantRoute | undefined {
+  if (acts.length === 1) return "direct";
+  const index = acts.indexOf(granted);
+  if (acts.length !== 2 || index !== 1) return undefined;
+  return isRefusedBackgroundAttempt(acts[index - 1], granted) ? "escalated" : undefined;
+}
+
 export function grantScore(acts: JsonObject[], traces: JsonObject[]): GrantScore {
   const foreground = acts.filter((row) => row.policy === "foreground");
   const grantedCount = foreground.filter((row) => row.foregroundGrant === true).length;
@@ -30,24 +50,7 @@ export function grantScore(acts: JsonObject[], traces: JsonObject[]): GrantScore
       ],
     };
   const [granted] = foreground;
-  const index = acts.indexOf(granted);
-  const refused = acts[index - 1];
-  const refusal = get(refused?.response, "error");
-  const route: GrantRoute | undefined =
-    acts.length === 1
-      ? "direct"
-      : acts.length === 2 &&
-          index === 1 &&
-          refused?.policy === "background" &&
-          refused.foregroundGrant !== true &&
-          get(refused.response, "ok") !== true &&
-          get(refusal, "code") === "foreground_required" &&
-          get(refusal, "effectPossible") === false &&
-          get(get(refusal, "evidence"), "pidPointerAttempted") !== true &&
-          JSON.stringify(refused.target) === JSON.stringify(granted.target) &&
-          JSON.stringify(actionsOf(refused)) === JSON.stringify(actionsOf(granted))
-        ? "escalated"
-        : undefined;
+  const route = grantRoute(acts, granted);
   if (!route) return { granted, errors: [`${SEQUENCE}, got ${acts.length} act(s)`] };
   return { route, granted, errors: grantTraceErrors(granted, traces, route) };
 }

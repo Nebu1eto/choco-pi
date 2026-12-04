@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { abortRejection } from "../src/abort.ts";
 import {
   bindSearchSession,
   createSearchScope,
@@ -50,9 +51,9 @@ function fakeRegistry(
   const registry: FakeRegistry = {
     ...signInRegistry(() => signIn),
     credentialReads: 0,
-    getApiKeyForProvider: async (provider) => {
+    getApiKeyForProvider: (provider) => {
       registry.credentialReads += 1;
-      return provider === "google" && apiKey !== null ? apiKey : undefined;
+      return Promise.resolve(provider === "google" && apiKey !== null ? apiKey : undefined);
     },
   };
   return registry;
@@ -100,7 +101,7 @@ async function expectSearchError(
       return cause;
     }
   }
-  assert.fail(`expected SearchError(${kind})`);
+  return assert.fail(`expected SearchError(${kind})`);
 }
 
 const BodySchema = obj(
@@ -452,9 +453,15 @@ test("a missing or malformed credential is an auth error before any request", as
 function hangingFetch() {
   let observed: AbortSignal | undefined;
   const fetch: FetchLike = (_url, init) =>
-    new Promise<Response>((_resolve, reject) => {
+    new Promise<Response>((resolve) => {
       observed = init.signal ?? undefined;
-      init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      init.signal?.addEventListener(
+        "abort",
+        () => {
+          if (init.signal) resolve(abortRejection(init.signal));
+        },
+        { once: true },
+      );
     });
   return { fetch, signal: () => observed };
 }

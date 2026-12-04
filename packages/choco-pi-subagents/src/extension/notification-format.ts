@@ -13,8 +13,25 @@ export function escapeXml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function formatTaskNotification(record: AgentRecord, resultMaxLen: number): string {
-  const status = formatTaskNotificationStatus(record.status, record.error);
+const NOTIFICATION_TRUNCATION_NOTE =
+  "\n...(truncated; after this terminal notification, retrieve the full result exactly once with get_subagent_result)";
+
+function resultPreviewOf(record: AgentRecord, maxLen: number, truncationSuffix: string): string {
+  if (!record.result) return "No output.";
+  if (record.result.length <= maxLen) return record.result;
+  return record.result.slice(0, maxLen) + truncationSuffix;
+}
+
+function usageLimitXml(record: AgentRecord): string | null {
+  if (!record.usageLimit) return null;
+  const stoppedBeforeReset =
+    record.status === "stopped" && record.usageLimit.status === "exhausted"
+      ? "; stopped before reset"
+      : "";
+  return `<usage-limit>${escapeXml(describeUsageLimit(record.usageLimit) + stoppedBeforeReset)}</usage-limit>`;
+}
+
+function usageXml(record: AgentRecord): string {
   const durationMs = record.completedAt ? record.completedAt - record.startedAt : 0;
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
   const contextPercent = getSessionContextPercent(record.session);
@@ -25,13 +42,18 @@ export function formatTaskNotification(record: AgentRecord, resultMaxLen: number
   const compactXml = record.compactionCount
     ? `<compactions>${record.compactionCount}</compactions>`
     : "";
+  return `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}<duration_ms>${durationMs}</duration_ms></usage>`;
+}
 
-  const resultPreview = record.result
-    ? record.result.length > resultMaxLen
-      ? record.result.slice(0, resultMaxLen) +
-        "\n...(truncated; after this terminal notification, retrieve the full result exactly once with get_subagent_result)"
-      : record.result
-    : "No output.";
+function pendingDependentsLine(record: AgentRecord): string | null {
+  if (!record.pendingDependents) return null;
+  const names = record.pendingDependents.map((child) => child.handle ?? child.id).join(", ");
+  return `Pending dependents (terminal-boundary snapshot): ${escapeXml(names)}.`;
+}
+
+export function formatTaskNotification(record: AgentRecord, resultMaxLen: number): string {
+  const status = formatTaskNotificationStatus(record.status, record.error);
+  const resultPreview = resultPreviewOf(record, resultMaxLen, NOTIFICATION_TRUNCATION_NOTE);
   const verdictRecord = verdictLineMissingFrom(record, resultPreview);
 
   return [
@@ -41,24 +63,15 @@ export function formatTaskNotification(record: AgentRecord, resultMaxLen: number
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
     record.outputFile ? `<output-file>${escapeXml(record.outputFile)}</output-file>` : null,
     `<status>${escapeXml(status)}</status>`,
-    record.usageLimit
-      ? `<usage-limit>${escapeXml(
-          describeUsageLimit(record.usageLimit) +
-            (record.status === "stopped" && record.usageLimit.status === "exhausted"
-              ? "; stopped before reset"
-              : ""),
-        )}</usage-limit>`
-      : null,
+    usageLimitXml(record),
     `<summary>Agent "${escapeXml(record.description)}" ${record.status}${getStatusNote(record.status)}</summary>`,
     record.modelProvenance ? escapeXml(formatModelLine(record.modelProvenance)) : null,
     `<result>${escapeXml(resultPreview)}</result>`,
     verdictRecord === undefined
       ? null
       : `<verdict-record>${escapeXml(verdictRecord)}</verdict-record>`,
-    record.pendingDependents
-      ? `Pending dependents (terminal-boundary snapshot): ${escapeXml(record.pendingDependents.map((child) => child.handle ?? child.id).join(", "))}.`
-      : null,
-    `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}<duration_ms>${durationMs}</duration_ms></usage>`,
+    pendingDependentsLine(record),
+    usageXml(record),
     `</task-notification>`,
   ]
     .filter(Boolean)
@@ -71,11 +84,7 @@ export function buildNotificationDetails(
   activity?: AgentActivity,
 ): NotificationDetails {
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
-  const resultPreview = record.result
-    ? record.result.length > resultMaxLen
-      ? record.result.slice(0, resultMaxLen) + "…"
-      : record.result
-    : "No output.";
+  const resultPreview = resultPreviewOf(record, resultMaxLen, "…");
   const details: NotificationDetails = {
     id: record.id,
     description: record.description,

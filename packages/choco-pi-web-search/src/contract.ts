@@ -225,8 +225,8 @@ export interface SearchAttemptDiagnostic {
 
 export interface SearchResponse extends SearchAdapterResponse {
   provider: SearchProviderFamily | "all";
-  adapterId: string | "all";
-  transport: string | "multiple";
+  adapterId: string;
+  transport: string;
   billing?: SearchBilling;
   attempts: SearchAttemptDiagnostic[];
   references?: SearchReference[];

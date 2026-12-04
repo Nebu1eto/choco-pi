@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { LiveContextController } from "../extensions/zentui/live-context.ts";
 import { SessionLifecycle } from "../extensions/zentui/session-lifecycle.ts";
 
@@ -9,7 +10,7 @@ test("compaction installs an estimate until fresh measured usage supersedes it",
   const lifecycle = new SessionLifecycle();
   lifecycle.start();
   const controller = new LiveContextController(lifecycle, () => {});
-  const entries = [
+  const entries: SessionEntry[] = [
     {
       type: "compaction",
       id: "compact",
@@ -28,8 +29,7 @@ test("compaction installs an estimate until fresh measured usage supersedes it",
     },
   ];
 
-  // SAFETY: the fixture provides the context-visible session entry members used by the host projector.
-  assert.equal(controller.updateAfterCompaction(entries as never), true);
+  assert.equal(controller.updateAfterCompaction(entries), true);
   const estimated = controller.get()?.tokens;
   assert.ok(estimated !== undefined && estimated > 0);
   assert.notEqual(estimated, 9_000, "the pre-compaction measured total is not retained");

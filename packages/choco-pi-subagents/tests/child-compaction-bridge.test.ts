@@ -68,6 +68,8 @@ import { emitChildSessionShutdown } from "../src/child-session-cleanup.ts";
 import type { AgentConfig } from "../src/types.ts";
 import registerCompaction from "../../choco-pi-compaction/src/index.ts";
 import chocoPiHooks from "../../choco-pi-hooks/src/extension.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 const PROVIDER = "child-fake";
 const SUMMARIZER_MARKER = "context summarization assistant";
@@ -173,18 +175,24 @@ interface Host {
   dispose(): Promise<void>;
 }
 
-async function createHost(options: {
+interface HostOptions {
   readonly dir: string;
   readonly persistent: boolean;
   readonly contextWindow: number;
   readonly extensions?: readonly ExtensionFactory[];
-}): Promise<Host> {
-  let responder: Responder = async () => reply("DEFAULT");
-  let summarizerCalls = 0;
-  const countSummarizerCall = (): void => {
-    summarizerCalls++;
-  };
-  const model = fakeModel(options.contextWindow);
+}
+
+interface ResponderSlot {
+  responder: Responder;
+  summarizerCalls: number;
+}
+
+interface HostCapture {
+  pi?: ExtensionAPI;
+  ctx?: ExtensionContext;
+}
+
+async function scriptedRuntime(model: Model<string>, slot: ResponderSlot): Promise<ModelRuntime> {
   const runtime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsStore: new InMemoryModelsStore(),
@@ -204,17 +212,21 @@ async function createHost(options: {
       scriptedStream({
         context,
         signal: streamOptions?.signal,
-        responder,
-        onSummarizerCall: countSummarizerCall,
+        responder: slot.responder,
+        onSummarizerCall: () => {
+          slot.summarizerCalls++;
+        },
       }),
   });
-  let pi: ExtensionAPI | undefined;
-  let ctx: ExtensionContext | undefined;
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
-  const loader = new DefaultResourceLoader({
+  return runtime;
+}
+
+function hostLoader(
+  options: HostOptions,
+  settings: SettingsManager,
+  capture: HostCapture,
+): DefaultResourceLoader {
+  return new DefaultResourceLoader({
     cwd: options.dir,
     agentDir: options.dir,
     settingsManager: settings,
@@ -225,17 +237,32 @@ async function createHost(options: {
     noContextFiles: true,
     extensionFactories: [
       (api) => {
-        pi = api;
+        capture.pi = api;
         api.on("session_start", (_event, context) => {
-          ctx = context;
+          capture.ctx = context;
         });
         api.on("agent_settled", (_event, context) => {
-          ctx = context;
+          capture.ctx = context;
         });
       },
       ...(options.extensions ?? []),
     ],
   });
+}
+
+async function createHost(options: HostOptions): Promise<Host> {
+  const slot: ResponderSlot = {
+    responder: () => promiseFrom(() => reply("DEFAULT")),
+    summarizerCalls: 0,
+  };
+  const model = fakeModel(options.contextWindow);
+  const runtime = await scriptedRuntime(model, slot);
+  const capture: HostCapture = {};
+  const settings = SettingsManager.inMemory({
+    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
+    retry: { enabled: false },
+  });
+  const loader = hostLoader(options, settings, capture);
   await loader.reload();
   const manager = options.persistent
     ? SessionManager.create(options.dir, options.dir)
@@ -251,22 +278,24 @@ async function createHost(options: {
     noTools: "builtin",
   });
   await session.bindExtensions({});
-  const boundPi = pi;
-  assert.ok(boundPi && ctx, "host extension context captured");
+  const boundPi = capture.pi;
+  assert.ok(boundPi && capture.ctx, "host extension context captured");
   return {
     session,
     manager,
     pi: boundPi,
     ctx() {
-      assert.ok(ctx);
-      return ctx;
+      assert.ok(capture.ctx);
+      return capture.ctx;
     },
-    summarizerCalls: () => summarizerCalls,
+    summarizerCalls: () => slot.summarizerCalls,
     setResponder(next) {
-      responder = next;
+      slot.responder = next;
     },
-    async dispose() {
-      session.dispose();
+    dispose() {
+      return promiseFrom(() => {
+        session.dispose();
+      });
     },
   };
 }
@@ -338,115 +367,152 @@ interface FakeProviderOptions {
 
 const CHECKPOINT_SUMMARY = "CHILD-CHECKPOINT";
 
-function createFakeChild(context: ChildCoordinatorContext, hideReady = false): FakeChild {
-  const calls: string[] = [];
-  const cancels: (ReasonCode | undefined)[] = [];
-  const boundaries: string[] = [];
-  const acks: CompactionEntry[] = [];
-  let disposals = 0;
-  let state: CandidateState = "idle";
-  let candidate: { readonly id: string; readonly firstKeptEntryId: string | undefined } | undefined;
-  let recovered: "ready" | "discarded" | undefined;
+type FakeCandidateRef = { readonly id: string; readonly firstKeptEntryId: string | undefined };
 
-  const retainedId = (): string | null => {
-    if (candidate?.firstKeptEntryId) return candidate.firstKeptEntryId;
-    const first = context.sessionManager
+function branchCandidateRecords(branch: readonly SessionEntry[]): CandidateRecord[] {
+  const records: CandidateRecord[] = [];
+  for (const entry of branch) {
+    if (entry.type !== "custom" || entry.customType !== "choco-compaction-candidate") continue;
+    const data: unknown = entry.data;
+    if (isCandidateRecord(data)) records.push(data);
+  }
+  return records;
+}
+
+class FakeCandidate {
+  state: CandidateState = "idle";
+  recovered: "ready" | "discarded" | undefined;
+  disposals = 0;
+  private candidate: FakeCandidateRef | undefined;
+  private readonly context: ChildCoordinatorContext;
+
+  constructor(context: ChildCoordinatorContext) {
+    this.context = context;
+  }
+
+  private retainedId(): string | null {
+    if (this.candidate?.firstKeptEntryId) return this.candidate.firstKeptEntryId;
+    const first = this.context.sessionManager
       .getBranch()
       .find((entry) => entry.type === "message" && entry.message.role === "user");
     return first?.id ?? null;
-  };
+  }
 
-  const adopt = (): ArbitrationResult => {
-    if (state !== "ready" || !candidate) return { action: "proceed" };
-    state = "adopting";
+  adopt(): ArbitrationResult {
+    if (this.state !== "ready" || !this.candidate) return { action: "proceed" };
+    this.state = "adopting";
     const draft: CompactionEntryDraft = {
       type: "compaction",
       summary: CHECKPOINT_SUMMARY,
-      firstKeptEntryId: retainedId(),
+      firstKeptEntryId: this.retainedId(),
       details: {
         strategy: "local-reconciled",
-        candidateId: candidate.id,
-        prefixFingerprint: `fp-${candidate.id}`,
-        ownerKey: context.ownerKey,
+        candidateId: this.candidate.id,
+        prefixFingerprint: `fp-${this.candidate.id}`,
+        ownerKey: this.context.ownerKey,
       },
     };
-    return { action: "adopt", candidateId: candidate.id, draft };
-  };
+    return { action: "adopt", candidateId: this.candidate.id, draft };
+  }
 
-  const coordinator: CoordinatorApi = {
+  cancel(): void {
+    if (this.state === "queued" || this.state === "preparing" || this.state === "ready") {
+      this.state = "canceled";
+    } else if (this.state === "adopting") {
+      this.state = "discarded-stale";
+    }
+  }
+
+  makeReady(candidateId: string, firstKeptEntryId?: string): void {
+    this.candidate = { id: candidateId, firstKeptEntryId };
+    this.state = "ready";
+  }
+
+  recoverFromBranch(): void {
+    const branch = this.context.sessionManager.getBranch();
+    const newest = branchCandidateRecords(branch).at(-1);
+    if (newest === undefined) return;
+    if (
+      prefixFingerprint(branch, newest.identity.cutEntryId) === newest.identity.prefixFingerprint
+    ) {
+      this.candidate = { id: newest.candidateId, firstKeptEntryId: undefined };
+      this.state = "ready";
+      this.recovered = "ready";
+    } else {
+      this.state = "discarded-stale";
+      this.recovered = "discarded";
+    }
+  }
+}
+
+function fakeCoordinator(
+  context: ChildCoordinatorContext,
+  sim: FakeCandidate,
+  log: { calls: string[]; cancels: (ReasonCode | undefined)[] },
+  hideReady: boolean,
+): CoordinatorApi {
+  return {
     ownerKey: context.ownerKey,
     ownerGeneration: context.ownerGeneration,
-    requestPreparation: async () => {
-      calls.push("requestPreparation");
-      return { accepted: false, reason: "busy" };
-    },
+    requestPreparation: () =>
+      promiseFrom(() => {
+        log.calls.push("requestPreparation");
+        return { accepted: false, reason: "busy" };
+      }),
     cancel: (reason) => {
-      calls.push("cancel");
-      cancels.push(reason);
-      if (state === "queued" || state === "preparing" || state === "ready") state = "canceled";
-      else if (state === "adopting") state = "discarded-stale";
+      log.calls.push("cancel");
+      log.cancels.push(reason);
+      sim.cancel();
     },
     status: () => ({
       ownerKey: context.ownerKey,
       ownerGeneration: context.ownerGeneration,
-      state: hideReady && state === "ready" ? "preparing" : state,
+      state: hideReady && sim.state === "ready" ? "preparing" : sim.state,
     }),
-    arbitrateHostCompaction: async () => {
-      calls.push("arbitrateHostCompaction");
-      return adopt();
-    },
-    arbitrateManualCompact: async () => {
-      calls.push("arbitrateManualCompact");
-      return adopt();
-    },
+    arbitrateHostCompaction: () =>
+      promiseFrom(() => {
+        log.calls.push("arbitrateHostCompaction");
+        return sim.adopt();
+      }),
+    arbitrateManualCompact: () =>
+      promiseFrom(() => {
+        log.calls.push("arbitrateManualCompact");
+        return sim.adopt();
+      }),
     registerConsumer: () => () => {},
     registerParticipant: () => () => {},
     dispose: () => {
-      calls.push("dispose");
-      disposals++;
+      log.calls.push("dispose");
+      sim.disposals++;
     },
   };
+}
 
+function createFakeChild(context: ChildCoordinatorContext, hideReady = false): FakeChild {
+  const calls: string[] = [];
+  const cancels: (ReasonCode | undefined)[] = [];
+  const sim = new FakeCandidate(context);
   return {
     context,
-    coordinator,
+    coordinator: fakeCoordinator(context, sim, { calls, cancels }, hideReady),
     calls,
     cancels,
-    boundaries,
-    acks,
-    disposals: () => disposals,
-    state: () => state,
-    recovered: () => recovered,
+    boundaries: [],
+    acks: [],
+    disposals: () => sim.disposals,
+    state: () => sim.state,
+    recovered: () => sim.recovered,
     makeReady(candidateId, firstKeptEntryId) {
-      candidate = { id: candidateId, firstKeptEntryId };
-      state = "ready";
+      sim.makeReady(candidateId, firstKeptEntryId);
     },
     markPreparing() {
-      state = "preparing";
+      sim.state = "preparing";
     },
     markInstalled() {
-      state = "installed";
+      sim.state = "installed";
     },
     recoverFromBranch() {
-      const branch = context.sessionManager.getBranch();
-      const records: CandidateRecord[] = [];
-      for (const entry of branch) {
-        if (entry.type !== "custom" || entry.customType !== "choco-compaction-candidate") continue;
-        const data: unknown = entry.data;
-        if (isCandidateRecord(data)) records.push(data);
-      }
-      const newest = records.at(-1);
-      if (newest === undefined) return;
-      if (
-        prefixFingerprint(branch, newest.identity.cutEntryId) === newest.identity.prefixFingerprint
-      ) {
-        candidate = { id: newest.candidateId, firstKeptEntryId: undefined };
-        state = "ready";
-        recovered = "ready";
-      } else {
-        state = "discarded-stale";
-        recovered = "discarded";
-      }
+      sim.recoverFromBranch();
     },
   };
 }
@@ -584,7 +650,7 @@ afterEach(async () => {
   unpublish?.();
   unpublish = undefined;
   for (const session of liveChildren.splice(0)) await disposeChild(session);
-  host?.setResponder(async () => reply("DEFAULT"));
+  host?.setResponder(() => promiseFrom(() => reply("DEFAULT")));
 });
 
 after(async () => {
@@ -781,7 +847,7 @@ test("appendAnchor appends a child anchor while attached and nothing after detac
 
 test("mainSessionFork child adoption leaves parent entries, leaf, projection and file unchanged", async () => {
   const current = requireHost();
-  current.setResponder(async () => reply("PARENT-REPLY"));
+  current.setResponder(() => promiseFrom(() => reply("PARENT-REPLY")));
   await current.session.prompt("PARENT-GO");
   const parentFile = current.manager.getSessionFile();
   assert.ok(parentFile);
@@ -798,7 +864,7 @@ test("mainSessionFork child adoption leaves parent entries, leaf, projection and
     readyAtCreation: { candidateId: "fork-candidate", firstKeptEntryId: kept.id },
   });
   unpublish = publishChildCompactionProvider(fake.provider);
-  current.setResponder(async () => reply("BTW-ANSWER"));
+  current.setResponder(() => promiseFrom(() => reply("BTW-ANSWER")));
   const fork = captureMainSessionFork(current.ctx());
   const run = await runChild(agentConfig("btw"), {
     prompt: "side question",
@@ -946,8 +1012,10 @@ test("host-routed child adoption skips the paid summarizer and Pre/PostCompact h
     });
     unpublish = publishChildCompactionProvider(fake.provider);
     let index = 0;
-    current.setResponder(async () =>
-      index++ === 0 ? reply("STEP", { toolCall: true, usageInput: 5_000 }) : reply("DONE"),
+    current.setResponder(() =>
+      promiseFrom(() =>
+        index++ === 0 ? reply("STEP", { toolCall: true, usageInput: 5_000 }) : reply("DONE"),
+      ),
     );
     const summarizerBefore = current.summarizerCalls();
     const run = await runChild(agentConfig("host-route-packages"), {
@@ -1035,7 +1103,7 @@ test("turn-limit timeout releases the child candidate and registry entry", async
     const fake = fakeProvider();
     unpublish = publishChildCompactionProvider(fake.provider);
     let index = 0;
-    current.setResponder(async () => reply(`LOOP-${index++}`, { toolCall: true }));
+    current.setResponder(() => promiseFrom(() => reply(`LOOP-${index++}`, { toolCall: true })));
     const run = await runChild(agentConfig("timeout"), { run: { maxTurns: 1 } });
     assert.equal(run.aborted, true, "runner hard-aborted the child");
     const child = fake.children[0];
@@ -1048,7 +1116,7 @@ test("turn-limit timeout releases the child candidate and registry entry", async
     assert.ok(bridge, "a timed-out child keeps its bridge for a resume");
     assert.equal(bridge.isPreparing(), false);
     assert.deepEqual(childKeys(), []);
-    current.setResponder(async () => reply("AFTER-TIMEOUT"));
+    current.setResponder(() => promiseFrom(() => reply("AFTER-TIMEOUT")));
     await resumeAgent(run.session, "continue");
     const next = fake.children[1];
     assert.ok(next, "resume created a new coordinator");
@@ -1127,7 +1195,7 @@ test("reattach after cancel recovers a persisted candidate whose prefix still ma
   assert.equal(getCoordinator(child.context.ownerKey), undefined);
   assert.equal(fake.attempts(), 1);
 
-  requireHost().setResponder(async () => reply("RESUMED"));
+  requireHost().setResponder(() => promiseFrom(() => reply("RESUMED")));
   const resumed: { reason: string; tokensBefore: number }[] = [];
   const result = await resumeAgent(run.session, "continue", {
     onCompaction: (info) => resumed.push({ ...info }),
@@ -1166,7 +1234,7 @@ test("reattach after cancel discards a persisted candidate whose branch diverged
   assert.ok(cut.parentId, "the cut has an ancestor to branch from");
   run.session.sessionManager.branch(cut.parentId);
 
-  requireHost().setResponder(async () => reply("RESUMED"));
+  requireHost().setResponder(() => promiseFrom(() => reply("RESUMED")));
   const resumed: { reason: string; tokensBefore: number }[] = [];
   await resumeAgent(run.session, "continue", {
     onCompaction: (info) => resumed.push({ ...info }),
@@ -1188,7 +1256,7 @@ test("reattach discards a persisted candidate whose prefix no longer validates",
     const record = candidateRecord(first.context, "stale", "not-on-branch", "fp-elsewhere");
     void first.context.appendRecord(record);
   });
-  requireHost().setResponder(async () => reply("RESUMED"));
+  requireHost().setResponder(() => promiseFrom(() => reply("RESUMED")));
   await resumeAgent(run.session, "continue");
   const next = fake.children[1];
   assert.ok(next);
@@ -1221,7 +1289,7 @@ test("a preparation that completes after quiesce appends nothing and adopts noth
   const adoptions: unknown[] = [];
   const stop = bridge.onAdoption((info) => adoptions.push(info));
   try {
-    requireHost().setResponder(async () => reply("RESUMED"));
+    requireHost().setResponder(() => promiseFrom(() => reply("RESUMED")));
     const resumed: unknown[] = [];
     await resumeAgent(run.session, "continue", { onCompaction: (info) => resumed.push(info) });
     assert.deepEqual(adoptions, [], "no adoption listener fired");
@@ -1306,22 +1374,26 @@ test("a multi-tool child adopts at the next tool-cycle boundary and the next pro
   const requests: string[][] = [];
   let cutEntryId: string | undefined;
   let index = 0;
-  requireHost().setResponder(async (context) => {
-    requests.push(context.messages.filter((message) => message.role !== "system").map(requestLine));
-    const n = index++;
-    if (n === 2) {
-      const child = fake.children[0];
-      assert.ok(child);
-      const cut = child.context.sessionManager
-        .getBranch()
-        .filter((entry) => entry.type === "message" && entry.message.role === "assistant")
-        .at(-1);
-      assert.ok(cut);
-      cutEntryId = cut.id;
-      child.makeReady("tool-cycle", cut.id);
-    }
-    return n < 5 ? reply(`STEP${n}`, { toolCall: true }) : reply("DONE");
-  });
+  requireHost().setResponder((context) =>
+    promiseFrom(() => {
+      requests.push(
+        context.messages.filter((message) => message.role !== "system").map(requestLine),
+      );
+      const n = index++;
+      if (n === 2) {
+        const child = fake.children[0];
+        assert.ok(child);
+        const cut = child.context.sessionManager
+          .getBranch()
+          .filter((entry) => entry.type === "message" && entry.message.role === "assistant")
+          .at(-1);
+        assert.ok(cut);
+        cutEntryId = cut.id;
+        child.makeReady("tool-cycle", cut.id);
+      }
+      return n < 5 ? reply(`STEP${n}`, { toolCall: true }) : reply("DONE");
+    }),
+  );
   const run = await runChild(agentConfig("tool-cycles"), { prompt: "CYCLE-PROMPT" });
   const child = fake.children[0];
   assert.ok(child);
@@ -1447,7 +1519,7 @@ test("a boundary commit followed by a cancel in the same tick is acknowledged be
     bridge.settle({ canceled: true, timedOut: false });
   });
   try {
-    requireHost().setResponder(async () => reply("RESUMED"));
+    requireHost().setResponder(() => promiseFrom(() => reply("RESUMED")));
     await resumeAgent(run.session, "continue");
   } finally {
     stop();
@@ -1528,10 +1600,12 @@ test("a host-routed commit whose cancel preempts its acknowledgment is acknowled
       },
     );
     try {
-      requireHost().setResponder(async () => {
-        order.push("prompt");
-        return reply("RESUMED");
-      });
+      requireHost().setResponder(() =>
+        promiseFrom(() => {
+          order.push("prompt");
+          return reply("RESUMED");
+        }),
+      );
       const result = await resumeAgent(run.session, "continue");
       assert.equal(result.failure, undefined);
     } finally {
@@ -1598,7 +1672,9 @@ test("a host-route proposal outlives a normal settle and is acknowledged once on
     assert.ok(child);
     const bridge = getChildCompactionBridge(run.session);
     assert.ok(bridge);
-    race.arm(() => bridge.settle({ canceled: false, timedOut: false }));
+    race.arm(() => {
+      bridge.settle({ canceled: false, timedOut: false });
+    });
     child.makeReady("raced");
     const callsBefore = child.calls.length;
     await run.session.compact();
@@ -1652,7 +1728,9 @@ test("a host-route proposal whose compaction fails after a normal settle is canc
     assert.ok(child);
     const bridge = getChildCompactionBridge(run.session);
     assert.ok(bridge);
-    race.arm(() => bridge.settle({ canceled: false, timedOut: false }));
+    race.arm(() => {
+      bridge.settle({ canceled: false, timedOut: false });
+    });
     child.makeReady("raced-failed");
     const callsBefore = child.calls.length;
     await assert.rejects(run.session.compact(), /Compaction cancelled/);
@@ -1678,8 +1756,8 @@ interface SubscriptionCensus {
 async function withSubscriptionCensus(run: () => Promise<void>): Promise<SubscriptionCensus> {
   const live = new Map<AgentSession, number>();
   const opened = new Map<AgentSession, number>();
-  const original = AgentSession.prototype.subscribe;
-  const originalBind = AgentSession.prototype.bindExtensions;
+  const original = ownMethod(AgentSession.prototype, "subscribe");
+  const originalBind = ownMethod(AgentSession.prototype, "bindExtensions");
   AgentSession.prototype.bindExtensions = function (this: AgentSession, bindings) {
     live.set(this, live.get(this) ?? 0);
     return originalBind.call(this, bindings);

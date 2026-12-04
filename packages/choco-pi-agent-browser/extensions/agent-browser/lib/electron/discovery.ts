@@ -151,12 +151,11 @@ const ELECTRON_SENSITIVE_APP_CATEGORY_PATTERNS: Array<{ category: string; patter
 ];
 
 function normalizeSensitivityValue(value: string | undefined): string | undefined {
-  return (
-    value
-      ?.trim()
-      .replace(/[_./\\-]+/g, " ")
-      .replace(/\s+/g, " ") || undefined
-  );
+  const normalized = value
+    ?.trim()
+    .replace(/[_./\\-]+/g, " ")
+    .replace(/\s+/g, " ");
+  return normalized === "" ? undefined : normalized;
 }
 
 export function getElectronAppSensitivity(
@@ -189,30 +188,69 @@ function normalizeMaxResults(maxResults: number | undefined): number {
   return Math.min(maxResults, ELECTRON_DISCOVERY_MAX_RESULTS);
 }
 
-function resolveLocations(
-  locations: ElectronDiscoveryScanLocations | undefined,
-): ResolvedElectronDiscoveryLocations {
-  const homeDir = locations?.homeDir ?? homedir();
+function getDefaultLocations(homeDir: string): ResolvedElectronDiscoveryLocations {
   return {
-    darwinApplicationDirectories: locations?.darwinApplicationDirectories ?? [
-      "/Applications",
-      join(homeDir, "Applications"),
-    ],
-    flatpakSystemAppDirectory: locations?.flatpakSystemAppDirectory ?? "/var/lib/flatpak/app",
-    flatpakUserAppDirectory:
-      locations?.flatpakUserAppDirectory ?? join(homeDir, ".local", "share", "flatpak", "app"),
+    darwinApplicationDirectories: ["/Applications", join(homeDir, "Applications")],
+    flatpakSystemAppDirectory: "/var/lib/flatpak/app",
+    flatpakUserAppDirectory: join(homeDir, ".local", "share", "flatpak", "app"),
     homeDir,
-    linuxDesktopDirectories: locations?.linuxDesktopDirectories ?? [
+    linuxDesktopDirectories: [
       join(homeDir, ".local", "share", "applications"),
       "/usr/share/applications",
       "/var/lib/snapd/desktop/applications",
       join(homeDir, ".local", "share", "flatpak", "exports", "share", "applications"),
       "/var/lib/flatpak/exports/share/applications",
     ],
-    pathEnv: locations?.pathEnv ?? process.env.PATH ?? "",
-    snapBinDirectory: locations?.snapBinDirectory ?? "/snap/bin",
-    snapMountDirectory: locations?.snapMountDirectory ?? "/snap",
+    pathEnv: process.env.PATH ?? "",
+    snapBinDirectory: "/snap/bin",
+    snapMountDirectory: "/snap",
   };
+}
+
+function resolveLocations(
+  locations: ElectronDiscoveryScanLocations | undefined,
+): ResolvedElectronDiscoveryLocations {
+  const defaults = getDefaultLocations(locations?.homeDir ?? homedir());
+  if (!locations) return defaults;
+  return {
+    darwinApplicationDirectories:
+      locations.darwinApplicationDirectories ?? defaults.darwinApplicationDirectories,
+    flatpakSystemAppDirectory:
+      locations.flatpakSystemAppDirectory ?? defaults.flatpakSystemAppDirectory,
+    flatpakUserAppDirectory: locations.flatpakUserAppDirectory ?? defaults.flatpakUserAppDirectory,
+    homeDir: defaults.homeDir,
+    linuxDesktopDirectories: locations.linuxDesktopDirectories ?? defaults.linuxDesktopDirectories,
+    pathEnv: locations.pathEnv ?? defaults.pathEnv,
+    snapBinDirectory: locations.snapBinDirectory ?? defaults.snapBinDirectory,
+    snapMountDirectory: locations.snapMountDirectory ?? defaults.snapMountDirectory,
+  };
+}
+
+type DirectoryEntry = { isDirectory: () => boolean; isFile: () => boolean; name: string };
+
+interface ElectronDiscoveryScan {
+  apps: ElectronAppDiscovery[];
+  skippedCount: number;
+}
+
+async function readDirectoryEntries(directory: string): Promise<DirectoryEntry[]> {
+  try {
+    return await readdir(directory, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+async function addInspectedApp(
+  scan: ElectronDiscoveryScan,
+  inspect: () => Promise<ElectronAppDiscovery | undefined>,
+): Promise<void> {
+  try {
+    const app = await inspect();
+    if (app) scan.apps.push(app);
+  } catch {
+    scan.skippedCount += 1;
+  }
 }
 
 async function isDirectory(path: string): Promise<boolean> {
@@ -335,28 +373,16 @@ export async function inspectDarwinApp(appPath: string): Promise<ElectronAppDisc
 
 async function discoverDarwinApps(
   locations: ResolvedElectronDiscoveryLocations,
-): Promise<{ apps: ElectronAppDiscovery[]; skippedCount: number }> {
-  const apps: ElectronAppDiscovery[] = [];
-  let skippedCount = 0;
+): Promise<ElectronDiscoveryScan> {
+  const scan: ElectronDiscoveryScan = { apps: [], skippedCount: 0 };
   for (const directory of locations.darwinApplicationDirectories) {
-    let entries: Array<{ isDirectory: () => boolean; isFile: () => boolean; name: string }>;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
+    for (const entry of await readDirectoryEntries(directory)) {
       if (!entry.name.endsWith(".app")) continue;
       const appPath = join(directory, entry.name);
-      try {
-        const app = await inspectDarwinApp(appPath);
-        if (app) apps.push(app);
-      } catch {
-        skippedCount += 1;
-      }
+      await addInspectedApp(scan, () => inspectDarwinApp(appPath));
     }
   }
-  return { apps, skippedCount };
+  return scan;
 }
 
 function unescapeDesktopValue(value: string): string {
@@ -372,7 +398,7 @@ function parseDesktopBoolean(value: string | undefined): boolean {
   return value?.trim().toLowerCase() === "true";
 }
 
-function parseDesktopFile(text: string, filePath: string): LinuxDesktopEntry | undefined {
+function parseDesktopEntryFields(text: string): Map<string, string> {
   const fields = new Map<string, string>();
   let inDesktopEntry = false;
   for (const rawLine of text.split(/\r?\n/)) {
@@ -385,24 +411,35 @@ function parseDesktopFile(text: string, filePath: string): LinuxDesktopEntry | u
     if (!inDesktopEntry) continue;
     const separatorIndex = line.indexOf("=");
     if (separatorIndex <= 0) continue;
-    const key = line.slice(0, separatorIndex);
-    const value = unescapeDesktopValue(line.slice(separatorIndex + 1));
-    fields.set(key, value);
+    fields.set(line.slice(0, separatorIndex), unescapeDesktopValue(line.slice(separatorIndex + 1)));
   }
+  return fields;
+}
 
-  if (fields.get("Type") !== "Application") return undefined;
-  if (parseDesktopBoolean(fields.get("NoDisplay")) || parseDesktopBoolean(fields.get("Hidden")))
-    return undefined;
+function nonEmptyDesktopValue(value: string | undefined): string | undefined {
+  return value === "" ? undefined : value;
+}
+
+function isVisibleDesktopApplication(fields: Map<string, string>): boolean {
+  if (fields.get("Type") !== "Application") return false;
+  return (
+    !parseDesktopBoolean(fields.get("NoDisplay")) && !parseDesktopBoolean(fields.get("Hidden"))
+  );
+}
+
+function parseDesktopFile(text: string, filePath: string): LinuxDesktopEntry | undefined {
+  const fields = parseDesktopEntryFields(text);
+  if (!isVisibleDesktopApplication(fields)) return undefined;
   const exec = fields.get("Exec")?.trim();
   if (!exec) return undefined;
   const desktopId = basename(filePath, ".desktop");
   return {
-    comment: fields.get("Comment") || undefined,
+    comment: nonEmptyDesktopValue(fields.get("Comment")),
     desktopId,
     exec,
     filePath,
-    icon: fields.get("Icon") || undefined,
-    name: fields.get("Name") || desktopId,
+    icon: nonEmptyDesktopValue(fields.get("Icon")),
+    name: nonEmptyDesktopValue(fields.get("Name")) ?? desktopId,
   };
 }
 
@@ -534,13 +571,7 @@ async function findElectronBinaryUnder(
       visitedEntries >= LINUX_ELECTRON_CANDIDATE_MAX_ENTRIES
     )
       return undefined;
-    let entries: Array<{ isDirectory: () => boolean; isFile: () => boolean; name: string }>;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
-    for (const entry of entries) {
+    for (const entry of await readDirectoryEntries(directory)) {
       visitedEntries += 1;
       if (visitedEntries > LINUX_ELECTRON_CANDIDATE_MAX_ENTRIES) return undefined;
       const path = join(directory, entry.name);
@@ -549,7 +580,7 @@ async function findElectronBinaryUnder(
         if (found) return found;
       } else if (entry.isFile() && isLikelyExecutableCandidate(path)) {
         if (preferredNameSet.has(entry.name) && (await hasLinuxElectronEvidence(path)))
-          return await resolveRealPath(path);
+          return resolveRealPath(path);
         allFileCandidates.push(path);
       }
     }
@@ -559,7 +590,7 @@ async function findElectronBinaryUnder(
   const preferredMatch = await visit(root, 0);
   if (preferredMatch) return preferredMatch;
   for (const candidate of allFileCandidates) {
-    if (await hasLinuxElectronEvidence(candidate)) return await resolveRealPath(candidate);
+    if (await hasLinuxElectronEvidence(candidate)) return resolveRealPath(candidate);
   }
   return undefined;
 }
@@ -698,27 +729,16 @@ async function inspectLinuxDesktopFile(
 
 async function discoverLinuxApps(
   locations: ResolvedElectronDiscoveryLocations,
-): Promise<{ apps: ElectronAppDiscovery[]; skippedCount: number }> {
-  const apps: ElectronAppDiscovery[] = [];
-  let skippedCount = 0;
+): Promise<ElectronDiscoveryScan> {
+  const scan: ElectronDiscoveryScan = { apps: [], skippedCount: 0 };
   for (const directory of locations.linuxDesktopDirectories) {
-    let entries: Array<{ isDirectory: () => boolean; isFile: () => boolean; name: string }>;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
+    for (const entry of await readDirectoryEntries(directory)) {
       if (!entry.isFile() || extname(entry.name) !== ".desktop") continue;
-      try {
-        const app = await inspectLinuxDesktopFile(join(directory, entry.name), locations);
-        if (app) apps.push(app);
-      } catch {
-        skippedCount += 1;
-      }
+      const desktopFilePath = join(directory, entry.name);
+      await addInspectedApp(scan, () => inspectLinuxDesktopFile(desktopFilePath, locations));
     }
   }
-  return { apps, skippedCount };
+  return scan;
 }
 
 function appMatchesQuery(app: ElectronAppDiscovery, query: string | undefined): boolean {
@@ -824,10 +844,11 @@ export async function discoverElectronApps(
   options: DiscoverElectronAppsOptions = {},
 ): Promise<ElectronDiscoveryResult> {
   const platform = options.platform ?? process.platform;
-  const query = options.query?.trim() || undefined;
+  const trimmedQuery = options.query?.trim();
+  const query = trimmedQuery === "" ? undefined : trimmedQuery;
   const maxResults = normalizeMaxResults(options.maxResults);
   const locations = resolveLocations(options.locations);
-  let discovered: { apps: ElectronAppDiscovery[]; skippedCount: number };
+  let discovered: ElectronDiscoveryScan;
   if (platform === "darwin") {
     discovered = await discoverDarwinApps(locations);
   } else if (platform === "linux") {

@@ -116,12 +116,16 @@ export function clipboardText(hunk: DiffHunk, selection?: { first: number; last:
   );
 }
 
+function editorSeparator(existing: string, multiline: boolean): string {
+  if (/\s$/u.test(existing)) return "";
+  return multiline || existing.includes("\n") ? "\n" : " ";
+}
+
 export function appendToEditor(existing: string, insert: string): string {
   const multiline = insert.includes("\n");
   const tail = multiline ? "\n" : " ";
   if (existing.trim() === "") return `${insert}${tail}`;
-  const separator = /\s$/u.test(existing) ? "" : multiline || existing.includes("\n") ? "\n" : " ";
-  return `${existing}${separator}${insert}${tail}`;
+  return `${existing}${editorSeparator(existing, multiline)}${insert}${tail}`;
 }
 
 export type NoteForMessage = {
@@ -154,6 +158,7 @@ export function reviewInstruction(source: DiffSource): string {
     case "since-checkpoint":
       return `/review the working tree against session checkpoint tree ${escapeForAgent(source.checkpointId)} (state before ${escapeForAgent(source.label)})`;
     case "range":
+    default:
       return `/review the changes from ${escapeForAgent(source.base)} to ${escapeForAgent(source.head)}`;
   }
 }

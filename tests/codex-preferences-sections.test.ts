@@ -15,10 +15,13 @@ import {
   type CodexPreferencesDeps,
 } from "../packages/choco-pi-codex/src/ui/settings/preferences-sections.ts";
 import { buildCodexPreferencesSections as readPublishedSections } from "../profile/extensions/lib/codex-preferences.ts";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  plainTheme,
+} from "./helpers/host-fixtures.ts";
+import { globalPropertyValue } from "./helpers/runtime-load.ts";
 
 const CODEX_PROVIDER_SYMBOL = Symbol.for("choco-pi.codex-preferences-provider");
 
@@ -28,7 +31,7 @@ interface SavedConfig {
 }
 
 interface Fixture {
-  ctx: RuntimeValue;
+  ctx: ExtensionCommandContext;
   deps: CodexPreferencesDeps;
   saved: SavedConfig[];
   notices: [string, string][];
@@ -38,27 +41,29 @@ function createFixture(cwd: string, projectTrusted: boolean): Fixture {
   const saved: SavedConfig[] = [];
   const notices: [string, string][] = [];
   let running: CodexConversionConfig = DEFAULT_CODEX_CONVERSION_CONFIG;
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     cwd,
     hasUI: true,
     mode: "tui",
     isProjectTrusted: () => projectTrusted,
-    ui: {
-      notify: (message: string, level: string) => notices.push([message, level]),
-      theme: { fg: (_color: string, value: string) => value, bold: (value: string) => value },
-    },
-  };
+    ui: makeExtensionUIContext({
+      notify: (message, level = "info") => {
+        notices.push([message, level]);
+      },
+      theme: plainTheme(),
+    }),
+  });
   const deps: CodexPreferencesDeps = {
     effectiveConfig: () => running,
-    saveAndApply: (_ctx, scope, nextConfig) => {
-      saved.push({ scope, config: nextConfig });
-      running = nextConfig;
-      return true;
+    saveAndApply: (_ctx, scope, update) => {
+      running = update(running);
+      saved.push({ scope, config: running });
+      return Promise.resolve(true);
     },
     applyEffectiveConfig: () => {},
     getRunningConfig: () => running,
   };
-  return { ctx: reinterpretHostValue<RuntimeValue>(ctx), deps, saved, notices };
+  return { ctx, deps, saved, notices };
 }
 
 function withCodexDirs(run: (fixture: Fixture, cwd: string) => void) {
@@ -99,8 +104,7 @@ function findSection(
 test(
   "every /codex settings row is published in one section without /codex's own headings",
   withCodexDirs(({ ctx, deps }) => {
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(ctx as never, deps);
+    const sections = buildCodexPreferencesSections(ctx, deps);
 
     assert.deepEqual(
       sections.map((section) => section.id),
@@ -152,8 +156,7 @@ test(
 test(
   "steering receipt preference defaults off and persists both choices independently",
   withCodexDirs(({ ctx, deps, saved }) => {
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(ctx as never, deps);
+    const sections = buildCodexPreferencesSections(ctx, deps);
     const appearance = findSection(sections, CODEX_SECTION_ID);
     assert.ok(appearance);
     const row = appearance.buildItems().find((item) => item.id === "steeringDeliveryStatus");
@@ -170,8 +173,7 @@ test(
 test(
   "the OpenAI compaction row maps server-side and choco-pi onto responsesCompaction",
   withCodexDirs(({ ctx, deps, saved }) => {
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(ctx as never, deps);
+    const sections = buildCodexPreferencesSections(ctx, deps);
     const section = findSection(sections, CODEX_SECTION_ID);
     assert.ok(section);
     const row = section.buildItems().find((item) => item.id === "responsesCompaction");
@@ -195,8 +197,7 @@ test(
     delete process.env.EDITOR;
     delete process.env.VISUAL;
     try {
-      // SAFETY: the fixture supplies every host member the section touches.
-      const sections = buildCodexPreferencesSections(ctx as never, deps);
+      const sections = buildCodexPreferencesSections(ctx, deps);
       const section = findSection(sections, CODEX_SECTION_ID);
       const row = section?.buildItems().find((item) => item.id === "editConfig");
       assert.deepEqual(row?.values, ["Open"]);
@@ -217,8 +218,7 @@ test(
 test(
   "changing a Codex row saves the adapter config",
   withCodexDirs(({ ctx, deps, saved }) => {
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(ctx as never, deps);
+    const sections = buildCodexPreferencesSections(ctx, deps);
     const model = findSection(sections, CODEX_SECTION_ID);
     assert.ok(model);
     model.buildItems();
@@ -239,8 +239,7 @@ test(
 test(
   "native feature preferences expose Auto defaults and persist independent Off choices",
   withCodexDirs(({ ctx, deps, saved }) => {
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(ctx as never, deps);
+    const sections = buildCodexPreferencesSections(ctx, deps);
     const model = findSection(sections, CODEX_SECTION_ID);
     assert.ok(model);
     const items = model.buildItems();
@@ -264,8 +263,7 @@ test(
       `${JSON.stringify({ ui: { toolRenaming: false } }, null, 2)}\n`,
     );
     const untrusted = createFixture(cwd, false);
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(untrusted.ctx as never, untrusted.deps);
+    const sections = buildCodexPreferencesSections(untrusted.ctx, untrusted.deps);
     const model = findSection(sections, CODEX_SECTION_ID);
     assert.ok(model);
     model.buildItems();
@@ -277,8 +275,7 @@ test(
 test(
   "the profile reads the published sections over the global registry",
   withCodexDirs(({ ctx, deps }) => {
-    const store = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-    const previous = store[CODEX_PROVIDER_SYMBOL];
+    const previous = globalPropertyValue(CODEX_PROVIDER_SYMBOL);
     try {
       assert.deepEqual(readPublishedSections(ctx), []);
       registerCodexPreferencesProvider(deps);
@@ -287,8 +284,8 @@ test(
         [CODEX_SECTION_ID],
       );
     } finally {
-      if (previous === undefined) delete store[CODEX_PROVIDER_SYMBOL];
-      else store[CODEX_PROVIDER_SYMBOL] = previous;
+      if (previous === undefined) Reflect.deleteProperty(globalThis, CODEX_PROVIDER_SYMBOL);
+      else Reflect.set(globalThis, CODEX_PROVIDER_SYMBOL, previous);
     }
   }),
 );
@@ -301,8 +298,7 @@ test(
       `${JSON.stringify({ ui: { statusLine: false } }, null, 2)}\n`,
     );
     const fixture = createFixture(cwd, true);
-    // SAFETY: the fixture supplies every host member the section touches.
-    const sections = buildCodexPreferencesSections(fixture.ctx as never, fixture.deps);
+    const sections = buildCodexPreferencesSections(fixture.ctx, fixture.deps);
     const model = findSection(sections, CODEX_SECTION_ID);
     assert.ok(model);
     model.buildItems();

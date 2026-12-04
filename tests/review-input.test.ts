@@ -1,4 +1,3 @@
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +14,7 @@ import {
   parseEditorRule,
   ReviewInput,
 } from "../profile/extensions/review/ui/review-input.ts";
+import { makeTui } from "./helpers/host-fixtures.ts";
 
 const EDITOR_THEME: EditorTheme = {
   borderColor: (text) => text,
@@ -28,7 +28,7 @@ const EDITOR_THEME: EditorTheme = {
 };
 
 function fakeTui(): TUI {
-  return reinterpretHostValue<TUI>({ terminal: { rows: 40 }, requestRender: () => {} });
+  return makeTui();
 }
 
 async function settle(): Promise<void> {
@@ -68,9 +68,9 @@ function reviewRoot(): string {
 
 type InputFixture = {
   input: ReviewInput;
-  completions(): string[];
-  text(): string;
-  type(data: string): void;
+  completions: () => string[];
+  text: () => string;
+  type: (data: string) => void;
 };
 
 function createInput(root: string, width = 60): InputFixture {
@@ -83,7 +83,9 @@ function createInput(root: string, width = 60): InputFixture {
         .autocompleteLines.map((line) => stripTerminalSequences(line).trim())
         .filter((line) => line.length > 0),
     text: () => input.getText(),
-    type: (data) => input.handleInput(data),
+    type: (data) => {
+      input.handleInput(data);
+    },
   };
 }
 
@@ -191,8 +193,12 @@ test("each input recalls only what was typed into it", () => {
   const root = reviewRoot();
   const comments = createInput(root);
   const questions = createInput(root);
-  comments.input.onSubmit = (text) => comments.input.remember(text);
-  questions.input.onSubmit = (text) => questions.input.remember(text);
+  comments.input.onSubmit = (text) => {
+    comments.input.remember(text);
+  };
+  questions.input.onSubmit = (text) => {
+    questions.input.remember(text);
+  };
 
   comments.type("this cast hides a null");
   comments.type(ENTER);
@@ -217,7 +223,9 @@ test("each input recalls only what was typed into it", () => {
 
 test("up and down move through the text before they reach history", () => {
   const { input, text, type } = createInput(reviewRoot());
-  input.onSubmit = (submitted) => input.remember(submitted);
+  input.onSubmit = (submitted) => {
+    input.remember(submitted);
+  };
   type("an earlier comment");
   type(ENTER);
 
@@ -240,7 +248,7 @@ test("up and down move through the text before they reach history", () => {
 test("the provider is built for the review root with whatever fd was found", () => {
   const built: Array<{ root: string; fdPath: string | null }> = [];
   const stub: AutocompleteProvider = {
-    getSuggestions: async () => null,
+    getSuggestions: () => Promise.resolve(null),
     applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
   };
   const createAutocompleteProvider = (root: string, fdPath: string | null) => {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, opendir, readFile, rename, rmdir, unlink } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { join, resolve } from "node:path";
 import { isString, type RuntimeValue } from "../../lib/runtime-values.ts";
 
@@ -24,6 +25,12 @@ export type ReviewCleanupEntry = {
   mtimeMs: number;
 };
 
+function cleanupEntryKind(stats: Stats): ReviewCleanupEntryKind {
+  if (stats.isSymbolicLink()) return "symlink";
+  if (stats.isFile()) return "file";
+  return stats.isDirectory() ? "directory" : "other";
+}
+
 export type ReviewCleanupFileSystem = {
   lstat(path: string): Promise<ReviewCleanupEntry>;
   list(path: string, limit: number): Promise<string[]>;
@@ -37,14 +44,13 @@ export type ReviewCleanupFileSystem = {
 export const nodeReviewCleanupFileSystem: ReviewCleanupFileSystem = {
   async lstat(path) {
     const stats = await lstat(path);
-    const kind: ReviewCleanupEntryKind = stats.isSymbolicLink()
-      ? "symlink"
-      : stats.isFile()
-        ? "file"
-        : stats.isDirectory()
-          ? "directory"
-          : "other";
-    return { kind, dev: stats.dev, ino: stats.ino, size: stats.size, mtimeMs: stats.mtimeMs };
+    return {
+      kind: cleanupEntryKind(stats),
+      dev: stats.dev,
+      ino: stats.ino,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+    };
   },
   async list(path, limit) {
     const names: string[] = [];
@@ -120,7 +126,7 @@ function sameEntry(left: ReviewCleanupEntry, right: ReviewCleanupEntry): boolean
 function shuffle(names: string[], random: () => number): string[] {
   for (let index = names.length - 1; index > 0; index -= 1) {
     const swap = Math.floor(random() * (index + 1));
-    const value = names[index]!;
+    const value = names[index];
     names[index] = names[swap]!;
     names[swap] = value;
   }
@@ -129,69 +135,192 @@ function shuffle(names: string[], random: () => number): string[] {
 
 class Interrupted extends Error {}
 
-export async function cleanupReviewRecords(
-  options: ReviewCleanupOptions,
-): Promise<ReviewCleanupResult> {
-  const result = emptyResult();
-  const fileSystem = options.fileSystem ?? nodeReviewCleanupFileSystem;
-  const isCurrent = options.isCurrent ?? (() => true);
-  const isProtected = options.isProtected ?? (() => false);
-  const random = options.random ?? Math.random;
-  const maxEntries = options.maxEntries ?? REVIEW_CLEANUP_MAX_ENTRIES;
-  const now = options.now ?? Date.now();
-  const base = resolve(options.baseDirectory);
+type OpenedRepository = { entry: ReviewCleanupEntry; fileNames: string[] };
 
-  function live(): void {
-    if (!isCurrent()) throw new Interrupted();
+class ReviewCleanupPass {
+  private readonly result = emptyResult();
+  private readonly options: ReviewCleanupOptions;
+  private readonly fileSystem: ReviewCleanupFileSystem;
+  private readonly isCurrent: () => boolean;
+  private readonly isProtected: (repository: string, fileName: string) => boolean;
+  private readonly random: () => number;
+  private readonly maxEntries: number;
+  private readonly now: number;
+  private readonly base: string;
+
+  constructor(options: ReviewCleanupOptions) {
+    this.options = options;
+    this.fileSystem = options.fileSystem ?? nodeReviewCleanupFileSystem;
+    this.isCurrent = options.isCurrent ?? (() => true);
+    this.isProtected = options.isProtected ?? (() => false);
+    this.random = options.random ?? Math.random;
+    this.maxEntries = options.maxEntries ?? REVIEW_CLEANUP_MAX_ENTRIES;
+    this.now = options.now ?? Date.now();
+    this.base = resolve(options.baseDirectory);
   }
 
-  async function settle<Value>(operation: Promise<Value>): Promise<Value> {
+  async run(): Promise<ReviewCleanupResult> {
+    const { result } = this;
+    try {
+      this.live();
+      const baseEntry = await this.inspectBase();
+      const repositories = baseEntry && (await this.listBase());
+      if (!baseEntry || !repositories) return result;
+      for (const repository of repositories) {
+        if (!this.admitEntry()) break;
+        await this.cleanRepository(baseEntry, repository);
+        if (result.capped) break;
+      }
+    } catch (error) {
+      if (error instanceof Interrupted) result.interrupted = true;
+      else result.errors += 1;
+    }
+    return result;
+  }
+
+  private live(): void {
+    if (!this.isCurrent()) throw new Interrupted();
+  }
+
+  private async settle<Value>(operation: Promise<Value>): Promise<Value> {
     try {
       return await operation;
     } finally {
-      live();
+      this.live();
     }
   }
 
-  async function guarded(path: string, expected: ReviewCleanupEntry): Promise<boolean> {
+  private countFailure(error: RuntimeValue): void {
+    if (errorCode(error) === "ENOENT") this.result.vanished += 1;
+    else this.result.errors += 1;
+  }
+
+  private async observe<Value>(operation: Promise<Value>): Promise<Value | undefined> {
     try {
-      return sameEntry(await settle(fileSystem.lstat(path)), expected);
+      return await this.settle(operation);
+    } catch (error) {
+      if (error instanceof Interrupted) throw error;
+      this.countFailure(error);
+      return undefined;
+    }
+  }
+
+  private async guarded(path: string, expected: ReviewCleanupEntry): Promise<boolean> {
+    try {
+      return sameEntry(await this.settle(this.fileSystem.lstat(path)), expected);
     } catch (error) {
       if (error instanceof Interrupted) throw error;
       return false;
     }
   }
 
-  async function removeIfExpired(
+  private admitEntry(): boolean {
+    if (this.result.examined >= this.maxEntries) {
+      this.result.capped = true;
+      return false;
+    }
+    this.result.examined += 1;
+    return true;
+  }
+
+  private async inspectBase(): Promise<ReviewCleanupEntry | undefined> {
+    const { result } = this;
+    let baseEntry: ReviewCleanupEntry;
+    try {
+      baseEntry = await this.settle(this.fileSystem.lstat(this.base));
+    } catch (error) {
+      if (error instanceof Interrupted) throw error;
+      result.skippedBase = errorCode(error) === "ENOENT" ? "missing" : "error";
+      return undefined;
+    }
+    if (baseEntry.kind === "symlink") {
+      result.skippedBase = "symlink";
+      return undefined;
+    }
+    if (baseEntry.kind !== "directory") {
+      result.skippedBase = "not-directory";
+      return undefined;
+    }
+    return baseEntry;
+  }
+
+  private async listBase(): Promise<string[] | undefined> {
+    try {
+      return shuffle(
+        await this.settle(this.fileSystem.list(this.base, REVIEW_CLEANUP_MAX_LISTED)),
+        this.random,
+      );
+    } catch (error) {
+      if (error instanceof Interrupted) throw error;
+      this.result.skippedBase = "error";
+      return undefined;
+    }
+  }
+
+  private async openRepository(directory: string): Promise<OpenedRepository | undefined> {
+    try {
+      const entry = await this.settle(this.fileSystem.lstat(directory));
+      if (entry.kind !== "directory") {
+        this.result.foreign += 1;
+        return undefined;
+      }
+      const fileNames = shuffle(
+        await this.settle(this.fileSystem.list(directory, REVIEW_CLEANUP_MAX_LISTED)),
+        this.random,
+      );
+      return { entry, fileNames };
+    } catch (error) {
+      if (error instanceof Interrupted) throw error;
+      this.countFailure(error);
+      return undefined;
+    }
+  }
+
+  private async cleanRepository(baseEntry: ReviewCleanupEntry, repository: string): Promise<void> {
+    if (!REPOSITORY_DIRECTORY.test(repository)) {
+      this.result.foreign += 1;
+      return;
+    }
+    const opened = await this.openRepository(join(this.base, repository));
+    if (!opened) return;
+    let removedHere = 0;
+    for (const fileName of opened.fileNames) {
+      if (!this.admitEntry()) break;
+      if (await this.tryRemove(baseEntry, repository, opened.entry, fileName)) removedHere += 1;
+    }
+    if (removedHere > 0) await this.removeIfEmpty(baseEntry, repository, opened.entry);
+  }
+
+  private async tryRemove(
     baseEntry: ReviewCleanupEntry,
     repository: string,
     repositoryEntry: ReviewCleanupEntry,
     fileName: string,
   ): Promise<boolean> {
-    if (!RECORD_FILE.test(fileName)) {
-      result.foreign += 1;
-      return false;
-    }
-    const directory = join(base, repository);
-    const path = join(directory, fileName);
-    let listed: ReviewCleanupEntry;
     try {
-      listed = await settle(fileSystem.lstat(path));
+      return await this.removeIfExpired(baseEntry, repository, repositoryEntry, fileName);
     } catch (error) {
       if (error instanceof Interrupted) throw error;
-      if (errorCode(error) === "ENOENT") result.vanished += 1;
-      else result.errors += 1;
+      this.result.errors += 1;
       return false;
     }
+  }
+
+  private isRemovableEntry(
+    listed: ReviewCleanupEntry,
+    repository: string,
+    fileName: string,
+  ): boolean {
+    const { result } = this;
     if (listed.kind !== "file") {
       result.foreign += 1;
       return false;
     }
-    if (!(now - listed.mtimeMs > REVIEW_RECORD_MAX_AGE_MS)) {
+    if (!(this.now - listed.mtimeMs > REVIEW_RECORD_MAX_AGE_MS)) {
       result.young += 1;
       return false;
     }
-    if (isProtected(repository, fileName)) {
+    if (this.isProtected(repository, fileName)) {
       result.protectedRecords += 1;
       return false;
     }
@@ -199,57 +328,90 @@ export async function cleanupReviewRecords(
       result.invalid += 1;
       return false;
     }
-    let text: string;
-    try {
-      text = await settle(fileSystem.readFile(path));
-    } catch (error) {
-      if (error instanceof Interrupted) throw error;
-      if (errorCode(error) === "ENOENT") result.vanished += 1;
-      else result.errors += 1;
-      return false;
-    }
-    if (!options.isRecord(text, repository, fileName)) {
-      result.invalid += 1;
-      return false;
-    }
-    if (!(await guarded(base, baseEntry)) || !(await guarded(directory, repositoryEntry))) {
+    return true;
+  }
+
+  private async isUnchangedRecord(
+    baseEntry: ReviewCleanupEntry,
+    repository: string,
+    repositoryEntry: ReviewCleanupEntry,
+    fileName: string,
+    listed: ReviewCleanupEntry,
+  ): Promise<boolean> {
+    const { result } = this;
+    const directory = join(this.base, repository);
+    if (
+      !(await this.guarded(this.base, baseEntry)) ||
+      !(await this.guarded(directory, repositoryEntry))
+    ) {
       result.changed += 1;
       return false;
     }
-    let current: ReviewCleanupEntry;
-    try {
-      current = await settle(fileSystem.lstat(path));
-    } catch (error) {
-      if (error instanceof Interrupted) throw error;
-      if (errorCode(error) === "ENOENT") result.vanished += 1;
-      else result.errors += 1;
-      return false;
-    }
+    const current = await this.observe(this.fileSystem.lstat(join(directory, fileName)));
+    if (!current) return false;
     if (!sameEntry(current, listed) || current.mtimeMs !== listed.mtimeMs) {
       result.changed += 1;
       return false;
     }
-    if (isProtected(repository, fileName)) {
+    if (this.isProtected(repository, fileName)) {
       result.protectedRecords += 1;
       return false;
     }
-    live();
-    const quarantine = join(directory, `.${fileName}.${randomUUID()}.cleanup`);
+    return true;
+  }
+
+  private async removeIfExpired(
+    baseEntry: ReviewCleanupEntry,
+    repository: string,
+    repositoryEntry: ReviewCleanupEntry,
+    fileName: string,
+  ): Promise<boolean> {
+    if (!RECORD_FILE.test(fileName)) {
+      this.result.foreign += 1;
+      return false;
+    }
+    const path = join(this.base, repository, fileName);
+    const listed = await this.observe(this.fileSystem.lstat(path));
+    if (!listed || !this.isRemovableEntry(listed, repository, fileName)) return false;
+    const text = await this.observe(this.fileSystem.readFile(path));
+    if (text === undefined) return false;
+    if (!this.options.isRecord(text, repository, fileName)) {
+      this.result.invalid += 1;
+      return false;
+    }
+    if (!(await this.isUnchangedRecord(baseEntry, repository, repositoryEntry, fileName, listed)))
+      return false;
+    this.live();
+    return this.quarantineAndRemove(repository, fileName, listed);
+  }
+
+  private holdQuarantine(repository: string, fileName: string): () => void {
     let release: () => void = () => {};
     try {
-      release = options.onQuarantine?.(repository, fileName) ?? release;
+      release = this.options.onQuarantine?.(repository, fileName) ?? release;
     } catch {}
+    return release;
+  }
+
+  private async quarantineAndRemove(
+    repository: string,
+    fileName: string,
+    listed: ReviewCleanupEntry,
+  ): Promise<boolean> {
+    const directory = join(this.base, repository);
+    const path = join(directory, fileName);
+    const quarantine = join(directory, `.${fileName}.${randomUUID()}.cleanup`);
+    const release = this.holdQuarantine(repository, fileName);
     try {
       try {
-        await fileSystem.rename(path, quarantine);
+        await this.fileSystem.rename(path, quarantine);
       } catch (error) {
-        if (errorCode(error) === "ENOENT") result.vanished += 1;
-        else result.errors += 1;
-        live();
+        this.countFailure(error);
+        this.live();
         return false;
       }
-      const removed = await removeQuarantined(repository, fileName, path, quarantine, listed);
-      live();
+      const removed = await this.removeQuarantined(repository, fileName, path, quarantine, listed);
+      this.live();
       return removed;
     } finally {
       try {
@@ -258,161 +420,92 @@ export async function cleanupReviewRecords(
     }
   }
 
-  async function removeQuarantined(
+  private async quarantinedEntry(quarantine: string): Promise<ReviewCleanupEntry | undefined> {
+    try {
+      return await this.fileSystem.lstat(quarantine);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async unlinkQuarantined(quarantine: string): Promise<boolean> {
+    try {
+      await this.fileSystem.unlink(quarantine);
+      this.result.removed += 1;
+      return true;
+    } catch {
+      this.result.errors += 1;
+      return false;
+    }
+  }
+
+  private async removeQuarantined(
     repository: string,
     fileName: string,
     path: string,
     quarantine: string,
     listed: ReviewCleanupEntry,
   ): Promise<boolean> {
-    if (isProtected(repository, fileName)) {
+    const { result } = this;
+    if (this.isProtected(repository, fileName)) {
       result.protectedRecords += 1;
-      await restore(path, quarantine);
+      await this.restore(path, quarantine);
       return false;
     }
-    let moved: ReviewCleanupEntry | undefined;
-    try {
-      moved = await fileSystem.lstat(quarantine);
-    } catch {
-      moved = undefined;
-    }
-    if (isProtected(repository, fileName)) {
-      result.protectedRecords += 1;
-    } else if (
-      moved !== undefined &&
-      sameEntry(moved, listed) &&
-      moved.mtimeMs === listed.mtimeMs
-    ) {
-      try {
-        await fileSystem.unlink(quarantine);
-        result.removed += 1;
-        return true;
-      } catch {
-        result.errors += 1;
-      }
-    } else {
-      result.changed += 1;
-    }
-    await restore(path, quarantine);
+    const moved = await this.quarantinedEntry(quarantine);
+    const unchanged =
+      moved !== undefined && sameEntry(moved, listed) && moved.mtimeMs === listed.mtimeMs;
+    if (this.isProtected(repository, fileName)) result.protectedRecords += 1;
+    else if (!unchanged) result.changed += 1;
+    else if (await this.unlinkQuarantined(quarantine)) return true;
+    await this.restore(path, quarantine);
     return false;
   }
 
-  async function restore(path: string, quarantine: string): Promise<void> {
+  private async restore(path: string, quarantine: string): Promise<void> {
     try {
-      await fileSystem.link(quarantine, path);
+      await this.fileSystem.link(quarantine, path);
     } catch (error) {
       if (errorCode(error) !== "EEXIST") {
-        result.errors += 1;
+        this.result.errors += 1;
         return;
       }
     }
     try {
-      await fileSystem.unlink(quarantine);
+      await this.fileSystem.unlink(quarantine);
     } catch {
-      result.errors += 1;
+      this.result.errors += 1;
     }
   }
 
-  async function removeIfEmpty(
+  private async removeIfEmpty(
     baseEntry: ReviewCleanupEntry,
     repository: string,
     repositoryEntry: ReviewCleanupEntry,
   ): Promise<void> {
-    const directory = join(base, repository);
+    const directory = join(this.base, repository);
     try {
-      if (!(await guarded(base, baseEntry)) || !(await guarded(directory, repositoryEntry))) return;
-      const remaining = await settle(fileSystem.list(directory, 1));
+      if (
+        !(await this.guarded(this.base, baseEntry)) ||
+        !(await this.guarded(directory, repositoryEntry))
+      )
+        return;
+      const remaining = await this.settle(this.fileSystem.list(directory, 1));
       if (remaining.length > 0) return;
-      await settle(fileSystem.rmdir(directory));
-      result.removedDirectories += 1;
+      await this.settle(this.fileSystem.rmdir(directory));
+      this.result.removedDirectories += 1;
     } catch (error) {
       if (error instanceof Interrupted) throw error;
       const code = errorCode(error);
-      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") result.errors += 1;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") this.result.errors += 1;
     }
   }
+}
 
-  try {
-    live();
-    let baseEntry: ReviewCleanupEntry;
-    try {
-      baseEntry = await settle(fileSystem.lstat(base));
-    } catch (error) {
-      if (error instanceof Interrupted) throw error;
-      result.skippedBase = errorCode(error) === "ENOENT" ? "missing" : "error";
-      return result;
-    }
-    if (baseEntry.kind === "symlink") {
-      result.skippedBase = "symlink";
-      return result;
-    }
-    if (baseEntry.kind !== "directory") {
-      result.skippedBase = "not-directory";
-      return result;
-    }
-    let repositories: string[];
-    try {
-      repositories = shuffle(
-        await settle(fileSystem.list(base, REVIEW_CLEANUP_MAX_LISTED)),
-        random,
-      );
-    } catch (error) {
-      if (error instanceof Interrupted) throw error;
-      result.skippedBase = "error";
-      return result;
-    }
-    for (const repository of repositories) {
-      if (result.examined >= maxEntries) {
-        result.capped = true;
-        break;
-      }
-      result.examined += 1;
-      if (!REPOSITORY_DIRECTORY.test(repository)) {
-        result.foreign += 1;
-        continue;
-      }
-      const directory = join(base, repository);
-      let repositoryEntry: ReviewCleanupEntry;
-      let fileNames: string[];
-      try {
-        repositoryEntry = await settle(fileSystem.lstat(directory));
-        if (repositoryEntry.kind !== "directory") {
-          result.foreign += 1;
-          continue;
-        }
-        fileNames = shuffle(
-          await settle(fileSystem.list(directory, REVIEW_CLEANUP_MAX_LISTED)),
-          random,
-        );
-      } catch (error) {
-        if (error instanceof Interrupted) throw error;
-        if (errorCode(error) === "ENOENT") result.vanished += 1;
-        else result.errors += 1;
-        continue;
-      }
-      let removedHere = 0;
-      for (const fileName of fileNames) {
-        if (result.examined >= maxEntries) {
-          result.capped = true;
-          break;
-        }
-        result.examined += 1;
-        try {
-          if (await removeIfExpired(baseEntry, repository, repositoryEntry, fileName))
-            removedHere += 1;
-        } catch (error) {
-          if (error instanceof Interrupted) throw error;
-          result.errors += 1;
-        }
-      }
-      if (removedHere > 0) await removeIfEmpty(baseEntry, repository, repositoryEntry);
-      if (result.capped) break;
-    }
-  } catch (error) {
-    if (error instanceof Interrupted) result.interrupted = true;
-    else result.errors += 1;
-  }
-  return result;
+export async function cleanupReviewRecords(
+  options: ReviewCleanupOptions,
+): Promise<ReviewCleanupResult> {
+  return new ReviewCleanupPass(options).run();
 }
 
 export type ReviewQuarantineWatch = {
@@ -439,117 +532,173 @@ export type ReviewCleanupSessionOptions = {
   random?: (() => number) | undefined;
 };
 
+type HeldQuarantine = { settled: Promise<void>; release: () => void };
+
+type QuarantineWatcher = { repository: string; seen: Map<string, Promise<void>> };
+
+type CleanupSessionState = {
+  options: ReviewCleanupSessionOptions;
+  protections: Set<(repository: string, fileName: string) => boolean>;
+  held: Map<string, HeldQuarantine>;
+  watchers: Set<QuarantineWatcher>;
+  generation: number;
+  stopped: boolean;
+  started: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  finish: ((result: ReviewCleanupResult | undefined) => void) | undefined;
+  pass: Promise<ReviewCleanupResult | undefined> | undefined;
+};
+
+function sessionProtects(
+  state: CleanupSessionState,
+  repository: string,
+  fileName: string,
+): boolean {
+  for (const protection of state.protections) {
+    try {
+      if (protection(repository, fileName)) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function holdSessionQuarantine(
+  state: CleanupSessionState,
+  repository: string,
+  fileName: string,
+): () => void {
+  if (state.stopped) return () => {};
+  let release: () => void = () => {};
+  const settled = new Promise<void>((resolveSettled) => {
+    release = resolveSettled;
+  });
+  const key = `${repository}/${fileName}`;
+  const entry = { settled, release };
+  state.held.set(key, entry);
+  for (const watcher of state.watchers) {
+    if (watcher.repository === repository) watcher.seen.set(fileName, settled);
+  }
+  return () => {
+    if (state.held.get(key) === entry) state.held.delete(key);
+    release();
+  };
+}
+
+function runScheduledPass(
+  state: CleanupSessionState,
+  baseDirectory: string,
+  isCurrent: () => boolean,
+  resolvePass: (result: ReviewCleanupResult | undefined) => void,
+): void {
+  if (!isCurrent()) {
+    resolvePass(undefined);
+    return;
+  }
+  const { options } = state;
+  let clock: number;
+  try {
+    clock = options.now?.() ?? Date.now();
+  } catch {
+    resolvePass(undefined);
+    return;
+  }
+  cleanupReviewRecords({
+    baseDirectory,
+    isRecord: options.isRecord,
+    now: clock,
+    isProtected: (repository, fileName) => sessionProtects(state, repository, fileName),
+    onQuarantine: (repository, fileName) => holdSessionQuarantine(state, repository, fileName),
+    isCurrent,
+    maxEntries: options.maxEntries,
+    fileSystem: options.fileSystem,
+    random: options.random,
+  }).then(resolvePass, () => {
+    resolvePass(undefined);
+  });
+}
+
+function scheduleSessionPass(
+  state: CleanupSessionState,
+  baseDirectory: string,
+): Promise<ReviewCleanupResult | undefined> {
+  const owner = state.generation;
+  const isCurrent = () => owner === state.generation;
+  return new Promise((resolvePass) => {
+    state.finish = resolvePass;
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      runScheduledPass(state, baseDirectory, isCurrent, resolvePass);
+    }, 0);
+    state.timer.unref();
+  });
+}
+
+function stopSession(state: CleanupSessionState): void {
+  state.started = true;
+  state.stopped = true;
+  state.generation += 1;
+  for (const entry of state.held.values()) entry.release();
+  state.held.clear();
+  for (const watcher of state.watchers) {
+    for (const name of watcher.seen.keys()) watcher.seen.set(name, Promise.resolve());
+  }
+  if (state.timer === undefined) return;
+  clearTimeout(state.timer);
+  state.timer = undefined;
+  state.finish?.(undefined);
+}
+
+function watchSessionRepository(
+  state: CleanupSessionState,
+  repository: string,
+): ReviewQuarantineWatch {
+  const watcher: QuarantineWatcher = { repository, seen: new Map<string, Promise<void>>() };
+  const prefix = `${repository}/`;
+  for (const [key, entry] of state.held) {
+    if (key.startsWith(prefix)) watcher.seen.set(key.slice(prefix.length), entry.settled);
+  }
+  state.watchers.add(watcher);
+  return {
+    names: () => [...watcher.seen.keys()],
+    settled: (fileName) => watcher.seen.get(fileName) ?? Promise.resolve(),
+    close: () => {
+      state.watchers.delete(watcher);
+    },
+  };
+}
+
 export function createReviewCleanupSession(
   options: ReviewCleanupSessionOptions,
 ): ReviewCleanupSession {
-  const protections = new Set<(repository: string, fileName: string) => boolean>();
-  const held = new Map<string, { settled: Promise<void>; release: () => void }>();
-  const watchers = new Set<{ repository: string; seen: Map<string, Promise<void>> }>();
-  let generation = 0;
-  let stopped = false;
-  let started = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let finish: ((result: ReviewCleanupResult | undefined) => void) | undefined;
-  let pass: Promise<ReviewCleanupResult | undefined> | undefined;
-
-  function isProtected(repository: string, fileName: string): boolean {
-    for (const protection of protections) {
-      try {
-        if (protection(repository, fileName)) return true;
-      } catch {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function onQuarantine(repository: string, fileName: string): () => void {
-    if (stopped) return () => {};
-    let release: () => void = () => {};
-    const settled = new Promise<void>((resolveSettled) => {
-      release = resolveSettled;
-    });
-    const key = `${repository}/${fileName}`;
-    const entry = { settled, release };
-    held.set(key, entry);
-    for (const watcher of watchers) {
-      if (watcher.repository === repository) watcher.seen.set(fileName, settled);
-    }
-    return () => {
-      if (held.get(key) === entry) held.delete(key);
-      release();
-    };
-  }
-
+  const state: CleanupSessionState = {
+    options,
+    protections: new Set(),
+    held: new Map(),
+    watchers: new Set(),
+    generation: 0,
+    stopped: false,
+    started: false,
+    timer: undefined,
+    finish: undefined,
+    pass: undefined,
+  };
   return {
     start(baseDirectory, protection) {
-      protections.add(protection);
-      if (started) return;
-      started = true;
-      const owner = generation;
-      const isCurrent = () => owner === generation;
-      pass = new Promise((resolvePass) => {
-        finish = resolvePass;
-        timer = setTimeout(() => {
-          timer = undefined;
-          if (!isCurrent()) {
-            resolvePass(undefined);
-            return;
-          }
-          let clock: number;
-          try {
-            clock = options.now?.() ?? Date.now();
-          } catch {
-            resolvePass(undefined);
-            return;
-          }
-          cleanupReviewRecords({
-            baseDirectory,
-            isRecord: options.isRecord,
-            now: clock,
-            isProtected,
-            onQuarantine,
-            isCurrent,
-            maxEntries: options.maxEntries,
-            fileSystem: options.fileSystem,
-            random: options.random,
-          }).then(resolvePass, () => resolvePass(undefined));
-        }, 0);
-        timer.unref();
-      });
+      state.protections.add(protection);
+      if (state.started) return;
+      state.started = true;
+      state.pass = scheduleSessionPass(state, baseDirectory);
     },
     stop() {
-      started = true;
-      stopped = true;
-      generation += 1;
-      for (const entry of held.values()) entry.release();
-      held.clear();
-      for (const watcher of watchers) {
-        for (const name of watcher.seen.keys()) watcher.seen.set(name, Promise.resolve());
-      }
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-        finish?.(undefined);
-      }
+      stopSession(state);
     },
     settled() {
-      return pass ?? Promise.resolve(undefined);
+      return state.pass ?? Promise.resolve(undefined);
     },
     watch(repository) {
-      const watcher = { repository, seen: new Map<string, Promise<void>>() };
-      const prefix = `${repository}/`;
-      for (const [key, entry] of held) {
-        if (key.startsWith(prefix)) watcher.seen.set(key.slice(prefix.length), entry.settled);
-      }
-      watchers.add(watcher);
-      return {
-        names: () => [...watcher.seen.keys()],
-        settled: (fileName) => watcher.seen.get(fileName) ?? Promise.resolve(),
-        close: () => {
-          watchers.delete(watcher);
-        },
-      };
+      return watchSessionRepository(state, repository);
     },
   };
 }

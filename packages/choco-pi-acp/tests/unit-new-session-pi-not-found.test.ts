@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent } from "../src/acp/agent.ts";
 import { FakeAgentSideConnection, asAgentConn } from "./helpers-fakes.ts";
 

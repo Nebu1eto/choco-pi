@@ -54,48 +54,96 @@ function clampReasoningEffort(modelId: string, effort: string): string {
   return effort;
 }
 
-export function buildRequestBody<TApi extends Api>(
-  model: Model<TApi>,
-  context: TranscriptContext,
-  options?: OpenAICodexStreamOptions,
-): ResponsesBody {
-  const compat = isModelCompat(model.compat) ? model.compat : undefined;
-  const supportsStrictMode = compat?.supportsStrictMode ?? true;
-  const deferredToolsMode = compat?.supportsAdditionalTools
-    ? "additional-tools"
-    : compat?.supportsToolSearch
-      ? "tool-search"
-      : undefined;
-  const grammarToolInputProperties =
-    options?.grammarToolInputProperties ?? new Map<string, string>();
-  const supportsOpenAIGrammarTools = grammarToolInputProperties.size > 0;
-  const allowedToolCallProviders =
-    supportsOpenAIGrammarTools && !CODEX_TOOL_CALL_PROVIDERS.has(model.provider)
-      ? new Set([...CODEX_TOOL_CALL_PROVIDERS, model.provider])
-      : CODEX_TOOL_CALL_PROVIDERS;
-  const resolvedContext = resolveTranscript(context, compat?.supportsMidConvoSystemMessages);
-  const initialSystemMessage = getInitialSystemMessage(resolvedContext.messages);
-  const instructions = compat?.supportsMidConvoSystemMessages
-    ? initialSystemMessage
-      ? getSystemMessageText(initialSystemMessage)
-      : ""
-    : getCurrentSystemPrompt(resolvedContext.messages);
-  const toolPlacement = splitDeferredTools(resolvedContext, deferredToolsMode !== undefined);
-  const messages = convertResponsesMessages(model, resolvedContext, allowedToolCallProviders, {
-    includeSystemPrompt: false,
-    supportsMidConvoSystemMessages: compat?.supportsMidConvoSystemMessages,
-    grammarToolInputProperties,
-    deferredTools: toolPlacement.deferred,
-    deferredToolsMode,
-    toolOptions: { supportsStrictMode, supportsOpenAIGrammarTools },
-  });
+type DeferredToolsMode = "additional-tools" | "tool-search" | undefined;
 
-  const body: ResponsesBody = {
-    model: model.id,
+function deferredToolsModeFor(compat: ModelCompat | undefined): DeferredToolsMode {
+  if (compat?.supportsAdditionalTools) return "additional-tools";
+  if (compat?.supportsToolSearch) return "tool-search";
+  return undefined;
+}
+
+function allowedToolCallProvidersFor(
+  provider: string,
+  supportsOpenAIGrammarTools: boolean,
+): ReadonlySet<string> {
+  if (!supportsOpenAIGrammarTools || CODEX_TOOL_CALL_PROVIDERS.has(provider)) {
+    return CODEX_TOOL_CALL_PROVIDERS;
+  }
+  return new Set([...CODEX_TOOL_CALL_PROVIDERS, provider]);
+}
+
+function requestInstructions(
+  resolvedContext: ReturnType<typeof resolveTranscript>,
+  supportsMidConvoSystemMessages: boolean | undefined,
+): string {
+  if (!supportsMidConvoSystemMessages) return getCurrentSystemPrompt(resolvedContext.messages);
+  const initialSystemMessage = getInitialSystemMessage(resolvedContext.messages);
+  return initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
+}
+
+function requestedReasoningEffort<TApi extends Api>(
+  model: Model<TApi>,
+  options: OpenAICodexStreamOptions | undefined,
+): string | undefined {
+  if (options?.reasoningEffort !== undefined) return options.reasoningEffort;
+  const clampedReasoning = options?.reasoning
+    ? clampThinkingLevel(model, options.reasoning)
+    : undefined;
+  return clampedReasoning === "off" ? undefined : clampedReasoning;
+}
+
+function mappedReasoningEffort<TApi extends Api>(
+  model: Model<TApi>,
+  reasoningEffort: string,
+): string {
+  const thinkingLevelMap = isThinkingLevelMap(model.thinkingLevelMap)
+    ? model.thinkingLevelMap
+    : undefined;
+  if (reasoningEffort === "none") return thinkingLevelMap?.off ?? "none";
+  return thinkingLevelMap?.[reasoningEffort] ?? reasoningEffort;
+}
+
+function requestReasoning<TApi extends Api>(
+  model: Model<TApi>,
+  options: OpenAICodexStreamOptions | undefined,
+): ResponsesBody["reasoning"] {
+  const reasoningEffort = requestedReasoningEffort(model, options);
+  if (reasoningEffort !== undefined) {
+    return {
+      effort: clampReasoningEffort(model.id, mappedReasoningEffort(model, reasoningEffort)),
+      summary: options?.reasoningSummary ?? "auto",
+    };
+  }
+  if (model.reasoning && model.thinkingLevelMap?.off !== null) {
+    return { effort: model.thinkingLevelMap?.off ?? "none" };
+  }
+  return undefined;
+}
+
+function applyOptionalRequestFields(
+  body: ResponsesBody,
+  options: OpenAICodexStreamOptions | undefined,
+): void {
+  if (options?.sessionId) {
+    body.client_metadata = { session_id: options.sessionId, thread_id: options.sessionId };
+  }
+  if (options?.temperature !== undefined) body.temperature = options.temperature;
+  const serviceTier = options?.serviceTier;
+  if (serviceTier !== undefined) body.service_tier = serviceTier;
+}
+
+function baseRequestBody(
+  modelId: string,
+  instructions: string,
+  input: ResponsesBody["input"],
+  options: OpenAICodexStreamOptions | undefined,
+): ResponsesBody {
+  return {
+    model: modelId,
     store: false,
     stream: true,
     instructions: instructions || "You are a helpful assistant.",
-    input: messages,
+    input,
     text: {
       verbosity: options?.textVerbosity ?? "low",
     },
@@ -104,18 +152,38 @@ export function buildRequestBody<TApi extends Api>(
     tool_choice: options?.toolChoice ?? "auto",
     parallel_tool_calls: true,
   };
-  if (options?.sessionId) {
-    body.client_metadata = { session_id: options.sessionId, thread_id: options.sessionId };
-  }
+}
 
-  if (options?.temperature !== undefined) {
-    body.temperature = options.temperature;
-  }
+export function buildRequestBody<TApi extends Api>(
+  model: Model<TApi>,
+  context: TranscriptContext,
+  options?: OpenAICodexStreamOptions,
+): ResponsesBody {
+  const compat = isModelCompat(model.compat) ? model.compat : undefined;
+  const supportsStrictMode = compat?.supportsStrictMode ?? true;
+  const deferredToolsMode = deferredToolsModeFor(compat);
+  const grammarToolInputProperties =
+    options?.grammarToolInputProperties ?? new Map<string, string>();
+  const supportsOpenAIGrammarTools = grammarToolInputProperties.size > 0;
+  const resolvedContext = resolveTranscript(context, compat?.supportsMidConvoSystemMessages);
+  const instructions = requestInstructions(resolvedContext, compat?.supportsMidConvoSystemMessages);
+  const toolPlacement = splitDeferredTools(resolvedContext, deferredToolsMode !== undefined);
+  const messages = convertResponsesMessages(
+    model,
+    resolvedContext,
+    allowedToolCallProvidersFor(model.provider, supportsOpenAIGrammarTools),
+    {
+      includeSystemPrompt: false,
+      supportsMidConvoSystemMessages: compat?.supportsMidConvoSystemMessages,
+      grammarToolInputProperties,
+      deferredTools: toolPlacement.deferred,
+      deferredToolsMode,
+      toolOptions: { supportsStrictMode, supportsOpenAIGrammarTools },
+    },
+  );
 
-  const serviceTier = options?.serviceTier;
-  if (serviceTier !== undefined) {
-    body.service_tier = serviceTier;
-  }
+  const body = baseRequestBody(model.id, instructions, messages, options);
+  applyOptionalRequestFields(body, options);
 
   if (toolPlacement.immediate.length > 0) {
     body.tools = convertResponsesTools(toolPlacement.immediate, {
@@ -125,29 +193,7 @@ export function buildRequestBody<TApi extends Api>(
     });
   }
 
-  const clampedReasoning = options?.reasoning
-    ? clampThinkingLevel(model, options.reasoning)
-    : undefined;
-  const reasoningEffort =
-    options?.reasoningEffort ?? (clampedReasoning === "off" ? undefined : clampedReasoning);
-  if (reasoningEffort !== undefined) {
-    const thinkingLevelMap = isThinkingLevelMap(model.thinkingLevelMap)
-      ? model.thinkingLevelMap
-      : undefined;
-    const effort =
-      reasoningEffort === "none"
-        ? (thinkingLevelMap?.["off"] ?? "none")
-        : (thinkingLevelMap?.[reasoningEffort] ?? reasoningEffort);
-    if (effort === null) return body;
-    body.reasoning = {
-      effort: clampReasoningEffort(model.id, effort),
-      summary: options?.reasoningSummary ?? "auto",
-    };
-  } else if (model.reasoning && model.thinkingLevelMap?.off !== null) {
-    body.reasoning = {
-      effort: model.thinkingLevelMap?.off ?? "none",
-    };
-  }
-
+  const reasoning = requestReasoning(model, options);
+  if (reasoning) body.reasoning = reasoning;
   return body;
 }

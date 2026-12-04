@@ -92,11 +92,13 @@ async function untilAborted(
   shared: Promise<GrantPromptOutcome>,
   signal: AbortSignal | undefined,
 ): Promise<GrantPromptOutcome> {
-  if (!signal) return await shared;
+  if (!signal) return shared;
   if (signal.aborted) return skipped("aborted");
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<GrantPromptOutcome>((resolve) => {
-    onAbort = (): void => resolve(skipped("aborted"));
+    onAbort = (): void => {
+      resolve(skipped("aborted"));
+    };
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
@@ -136,7 +138,7 @@ export async function promptForegroundGrant(
     };
     created.then(forget, forget);
   }
-  return await untilAborted(shared, signal);
+  return untilAborted(shared, signal);
 }
 
 async function askOnce(
@@ -191,7 +193,7 @@ export async function updateUserConfig(
     () => undefined,
     () => undefined,
   );
-  return await run;
+  return run;
 }
 
 async function writeUserConfig(
@@ -211,7 +213,7 @@ async function writeUserConfig(
   }
   let document: JsonObject = {};
   if (text !== undefined && text.trim().length > 0) {
-    let parsed: JsonValue;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch (error) {

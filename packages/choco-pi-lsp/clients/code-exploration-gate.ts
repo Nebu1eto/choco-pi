@@ -304,6 +304,12 @@ function stripAtPrefix(filePath: string): string {
   return filePath.startsWith("@") ? filePath.slice(1) : filePath;
 }
 
+function countNewlines(buffer: Buffer, bytesRead: number): number {
+  let lines = 0;
+  for (let index = 0; index < bytesRead; index += 1) if (buffer[index] === 10) lines += 1;
+  return lines;
+}
+
 async function countLines(filePath: string): Promise<LineCount | undefined> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -313,7 +319,7 @@ async function countLines(filePath: string): Promise<LineCount | undefined> {
     let last = 10;
     for (let position = 0; ; position += READ_CHUNK_BYTES) {
       const { bytesRead } = await handle.read(buffer, 0, READ_CHUNK_BYTES, position);
-      for (let index = 0; index < bytesRead; index += 1) if (buffer[index] === 10) lines += 1;
+      lines += countNewlines(buffer, bytesRead);
       if (bytesRead > 0) last = buffer[bytesRead - 1] ?? 10;
       if (bytesRead < READ_CHUNK_BYTES)
         return { lines: last === 10 ? lines : lines + 1, exact: true };
@@ -327,60 +333,121 @@ async function countLines(filePath: string): Promise<LineCount | undefined> {
   }
 }
 
-export function splitShellSegments(command: string): ShellSegment[] {
-  const segments: ShellSegment[] = [];
-  let tokens: string[] = [];
-  let token = "";
-  let quoted = false;
-  let piped = false;
-  let quote: string | undefined;
-  const heredocs: Array<{ delimiter: string; strip: boolean }> = [];
-  const endToken = (): void => {
-    if (token || quoted) tokens.push(token);
-    token = "";
-    quoted = false;
-  };
-  const endSegment = (nextPiped: boolean): void => {
-    endToken();
-    if (tokens.length) segments.push({ tokens, piped });
-    tokens = [];
-    piped = nextPiped;
-  };
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index] ?? "";
-    if (quote) {
-      if (char === quote) quote = undefined;
-      else if (char === "\\" && quote === '"' && index + 1 < command.length) {
-        index += 1;
-        token += command[index] ?? "";
-      } else token += char;
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      quoted = true;
-    } else if (char === "<" && command[index + 1] === "<" && command[index + 2] !== "<") {
-      const heredoc = /^<<(-?)\s*(['"]?)([\w.-]+)\2/.exec(command.slice(index));
-      if (heredoc) {
-        endToken();
-        heredocs.push({ delimiter: heredoc[3] ?? "", strip: heredoc[1] === "-" });
-        index += heredoc[0].length - 1;
-      } else token += char;
-    } else if (char === "\\" && index + 1 < command.length) {
-      index += 1;
-      if (command[index] !== "\n") token += command[index] ?? "";
-    } else if (char === "|") {
-      const double = command[index + 1] === "|";
-      if (double) index += 1;
-      endSegment(!double);
-    } else if (char === ";" || char === "&" || char === "\n" || char === "(" || char === ")") {
-      endSegment(false);
-      if (char === "\n") index = skipHeredocBodies(command, index + 1, heredocs.splice(0)) - 1;
-    } else if (/\s/.test(char)) endToken();
-    else token += char;
+interface PendingHeredoc {
+  readonly delimiter: string;
+  readonly strip: boolean;
+}
+
+interface ShellSplit {
+  readonly command: string;
+  readonly segments: ShellSegment[];
+  readonly heredocs: PendingHeredoc[];
+  tokens: string[];
+  token: string;
+  quoted: boolean;
+  piped: boolean;
+  quote: string | undefined;
+  index: number;
+}
+
+const SHELL_SEGMENT_SEPARATORS = new Set([";", "&", "\n", "(", ")"]);
+
+function endShellToken(split: ShellSplit): void {
+  if (split.token || split.quoted) split.tokens.push(split.token);
+  split.token = "";
+  split.quoted = false;
+}
+
+function endShellSegment(split: ShellSplit, nextPiped: boolean): void {
+  endShellToken(split);
+  if (split.tokens.length) split.segments.push({ tokens: split.tokens, piped: split.piped });
+  split.tokens = [];
+  split.piped = nextPiped;
+}
+
+function consumeQuotedChar(split: ShellSplit, char: string): void {
+  const { command } = split;
+  if (char === split.quote) {
+    split.quote = undefined;
+  } else if (char === "\\" && split.quote === '"' && split.index + 1 < command.length) {
+    split.index += 1;
+    split.token += command[split.index] ?? "";
+  } else {
+    split.token += char;
   }
-  endSegment(false);
-  return segments;
+}
+
+function consumeHeredocStart(split: ShellSplit): void {
+  const heredoc = /^<<(-?)\s*(['"]?)([\w.-]+)\2/.exec(split.command.slice(split.index));
+  if (!heredoc) {
+    split.token += "<";
+    return;
+  }
+  endShellToken(split);
+  split.heredocs.push({ delimiter: heredoc[3] ?? "", strip: heredoc[1] === "-" });
+  split.index += heredoc[0].length - 1;
+}
+
+function consumeEscapedChar(split: ShellSplit): void {
+  split.index += 1;
+  if (split.command[split.index] !== "\n") split.token += split.command[split.index] ?? "";
+}
+
+function consumePipe(split: ShellSplit): void {
+  const double = split.command[split.index + 1] === "|";
+  if (double) split.index += 1;
+  endShellSegment(split, !double);
+}
+
+function consumeSegmentSeparator(split: ShellSplit, char: string): void {
+  endShellSegment(split, false);
+  if (char !== "\n") return;
+  split.index = skipHeredocBodies(split.command, split.index + 1, split.heredocs.splice(0)) - 1;
+}
+
+function startsHeredoc(command: string, index: number): boolean {
+  return command[index] === "<" && command[index + 1] === "<" && command[index + 2] !== "<";
+}
+
+function consumeUnquotedChar(split: ShellSplit, char: string): void {
+  const { command, index } = split;
+  if (char === "'" || char === '"') {
+    split.quote = char;
+    split.quoted = true;
+  } else if (startsHeredoc(command, index)) {
+    consumeHeredocStart(split);
+  } else if (char === "\\" && index + 1 < command.length) {
+    consumeEscapedChar(split);
+  } else if (char === "|") {
+    consumePipe(split);
+  } else if (SHELL_SEGMENT_SEPARATORS.has(char)) {
+    consumeSegmentSeparator(split, char);
+  } else if (/\s/.test(char)) {
+    endShellToken(split);
+  } else {
+    split.token += char;
+  }
+}
+
+export function splitShellSegments(command: string): ShellSegment[] {
+  const split: ShellSplit = {
+    command,
+    segments: [],
+    heredocs: [],
+    tokens: [],
+    token: "",
+    quoted: false,
+    piped: false,
+    quote: undefined,
+    index: 0,
+  };
+  for (; split.index < command.length; split.index += 1) {
+    const char = command[split.index] ?? "";
+    if (split.quote) consumeQuotedChar(split, char);
+    else consumeUnquotedChar(split, char);
+  }
+  endShellSegment(split, false);
+  return split.segments;
 }
 
 function skipHeredocBodies(
@@ -418,26 +485,35 @@ function splitRedirections(tokens: readonly string[]): Redirections {
   return { args, inputs };
 }
 
+const COUNT_FLAGS = new Set(["-n", "-c", "--lines", "--bytes"]);
+const BYTE_COUNT_FLAGS = new Set(["-c", "--bytes"]);
+
+function inlineCountValue(arg: string): string | undefined {
+  const inline =
+    /^-[nc]([+-]?\d+)$/.exec(arg) ??
+    /^-(\d+)$/.exec(arg) ??
+    /^--(?:lines|bytes)=([+-]?\d+)$/.exec(arg);
+  return inline ? (inline[1] ?? "") : undefined;
+}
+
+function sliceCount(countsBytes: boolean, value: string): number {
+  return countsBytes || /^[+-]/.test(value) ? Infinity : Number(value);
+}
+
 function headTailCount(args: readonly string[]): HeadTailSlice {
   const files: string[] = [];
   let count = 10;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? "";
-    const inline =
-      /^-[nc]([+-]?\d+)$/.exec(arg) ??
-      /^-(\d+)$/.exec(arg) ??
-      /^--(?:lines|bytes)=([+-]?\d+)$/.exec(arg);
-    if (inline) {
-      const value = inline[1] ?? "";
-      count =
-        arg.startsWith("-c") || arg.startsWith("--bytes") || /^[+-]/.test(value)
-          ? Infinity
-          : Number(value);
-    } else if (arg === "-n" || arg === "-c" || arg === "--lines" || arg === "--bytes") {
-      const value = args[index + 1] ?? "";
-      count = arg === "-c" || arg === "--bytes" || /^[+-]/.test(value) ? Infinity : Number(value);
+    const inline = inlineCountValue(arg);
+    if (inline !== undefined) {
+      count = sliceCount(arg.startsWith("-c") || arg.startsWith("--bytes"), inline);
+    } else if (COUNT_FLAGS.has(arg)) {
+      count = sliceCount(BYTE_COUNT_FLAGS.has(arg), args[index + 1] ?? "");
       index += 1;
-    } else if (!arg.startsWith("-")) files.push(arg);
+    } else if (!arg.startsWith("-")) {
+      files.push(arg);
+    }
   }
   return { files, count: Number.isFinite(count) ? count : Infinity };
 }
@@ -482,51 +558,101 @@ function dumpRequests(
   }));
 }
 
+interface SearchScan {
+  readonly positional: string[];
+  readonly globs: string[];
+  readonly types: string[];
+  pattern: string | undefined;
+  fixed: boolean;
+  recursive: boolean;
+  afterDashes: boolean;
+}
+
+const GREP_COMMANDS = new Set(["grep", "egrep", "fgrep"]);
+const FIXED_STRING_FLAGS = new Set(["-F", "--fixed-strings"]);
+const RECURSIVE_FLAGS = new Set(["-r", "-R", "--recursive"]);
+
+const SEARCH_VALUE_HANDLERS = new Map<string, (scan: SearchScan, value: string) => void>([
+  ["-e", recordSearchPattern],
+  ["--regexp", recordSearchPattern],
+  ["-g", recordSearchGlob],
+  ["--glob", recordSearchGlob],
+  ["--iglob", recordSearchGlob],
+  ["--include", recordSearchGlob],
+  ["-t", recordSearchType],
+  ["--type", recordSearchType],
+]);
+
+function recordSearchPattern(scan: SearchScan, value: string): void {
+  scan.pattern ??= value;
+}
+
+function recordSearchGlob(scan: SearchScan, value: string): void {
+  scan.globs.push(value);
+}
+
+function recordSearchType(scan: SearchScan, value: string): void {
+  scan.types.push(value);
+}
+
+function applySearchSwitches(scan: SearchScan, flag: string): void {
+  if (FIXED_STRING_FLAGS.has(flag)) scan.fixed = true;
+  if (RECURSIVE_FLAGS.has(flag)) scan.recursive = true;
+  if (flag.startsWith("--")) return;
+  if (/^-[a-zA-Z]*[rR]/.test(flag)) scan.recursive = true;
+  if (/^-[a-zA-Z]*F/.test(flag)) scan.fixed = true;
+}
+
+function isSearchOperand(scan: SearchScan, arg: string): boolean {
+  return scan.afterDashes || !arg.startsWith("-") || arg === "-";
+}
+
+function scanSearchArgs(scan: SearchScan, args: readonly string[]): boolean {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    if (isSearchOperand(scan, arg)) {
+      scan.positional.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      scan.afterDashes = true;
+      continue;
+    }
+    if (arg === "--files") return false;
+    const [flag = arg, inlineValue] = arg.startsWith("--") ? arg.split(/=(.*)/s, 2) : [arg];
+    applySearchSwitches(scan, flag);
+    if (!RG_VALUE_FLAGS.has(flag)) continue;
+    const value = inlineValue ?? args[index + 1] ?? "";
+    if (inlineValue === undefined) index += 1;
+    SEARCH_VALUE_HANDLERS.get(flag)?.(scan, value);
+  }
+  return true;
+}
+
 function searchRequest(
   segment: ShellSegment,
   name: string,
   root: string,
   cwd: string,
 ): SearchRequest | undefined {
-  const args = segment.tokens.slice(1);
-  const positional: string[] = [];
-  const globs: string[] = [];
-  const types: string[] = [];
-  let pattern: string | undefined;
-  let fixed = name === "fgrep";
-  let recursive = name !== "grep" && name !== "egrep" && name !== "fgrep";
-  let afterDashes = false;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? "";
-    if (afterDashes || !arg.startsWith("-") || arg === "-") {
-      positional.push(arg);
-      continue;
-    }
-    if (arg === "--") {
-      afterDashes = true;
-      continue;
-    }
-    if (arg === "--files") return undefined;
-    const [flag = arg, inlineValue] = arg.startsWith("--") ? arg.split(/=(.*)/s, 2) : [arg];
-    if (flag === "-F" || flag === "--fixed-strings") fixed = true;
-    if (flag === "-r" || flag === "-R" || flag === "--recursive") recursive = true;
-    if (!flag.startsWith("--") && /^-[a-zA-Z]*[rR]/.test(flag)) recursive = true;
-    if (!flag.startsWith("--") && /^-[a-zA-Z]*F/.test(flag)) fixed = true;
-    if (!RG_VALUE_FLAGS.has(flag)) continue;
-    const value = inlineValue ?? args[index + 1] ?? "";
-    if (inlineValue === undefined) index += 1;
-    if (flag === "-e" || flag === "--regexp") pattern ??= value;
-    else if (flag === "-g" || flag === "--glob" || flag === "--iglob" || flag === "--include")
-      globs.push(value);
-    else if (flag === "-t" || flag === "--type") types.push(value);
-  }
-  pattern ??= positional.shift();
+  const scan: SearchScan = {
+    positional: [],
+    globs: [],
+    types: [],
+    pattern: undefined,
+    fixed: name === "fgrep",
+    recursive: !GREP_COMMANDS.has(name),
+    afterDashes: false,
+  };
+  if (!scanSearchArgs(scan, segment.tokens.slice(1))) return undefined;
+  const pattern = scan.pattern ?? scan.positional.shift();
   if (pattern === undefined) return undefined;
-  if (positional.length === 0) {
-    if (segment.piped || !recursive) return undefined;
-    positional.push(".");
+  if (scan.positional.length === 0) {
+    if (segment.piped || !scan.recursive) return undefined;
+    scan.positional.push(".");
   }
-  return { pattern, root, cwd, targets: positional, globs, types, fixed };
+  const { positional: targets, globs, types, fixed } = scan;
+  return { pattern, root, cwd, targets, globs, types, fixed };
 }
 
 function codeGlob(pattern: string): boolean | undefined {
@@ -572,8 +698,7 @@ function resultText(result: LspBoundaryValue): string {
 
 function detailsOutcome(details: LspBoundaryValue): SemanticOutcome | undefined {
   if (!isObjectRecord(details)) return undefined;
-  if ([details["available"], details["supported"], details["found"]].includes(false))
-    return "failure";
+  if ([details.available, details.supported, details.found].includes(false)) return "failure";
   return ["count", "matchCount", "items", "resultCount"].some((key) => details[key] === 0)
     ? "empty"
     : undefined;
@@ -609,10 +734,85 @@ function outlineFileOutcomes(
 function isPreflightBroker(value: LspBoundaryValue): value is PreflightBroker {
   return (
     isObjectRecord(value) &&
-    value["protocol"] === PREFLIGHT_PROTOCOL &&
-    value["isActive"] instanceof Function &&
-    value["register"] instanceof Function
+    value.protocol === PREFLIGHT_PROTOCOL &&
+    value.isActive instanceof Function &&
+    value.register instanceof Function
   );
+}
+
+interface ShellInvocation {
+  readonly command: string | undefined;
+  readonly workdir: string | undefined;
+}
+
+const SHELL_INVOCATIONS = new Map<string, (input: ToolInput) => ShellInvocation>([
+  ["bash", (input) => ({ command: present(input.command), workdir: present(input.workdir) })],
+  ["shell_start", (input) => ({ command: present(input.command), workdir: present(input.cwd) })],
+  ["exec_command", (input) => ({ command: present(input.cmd), workdir: present(input.workdir) })],
+]);
+
+function readToolRequest(input: ToolInput, cwd: string): ReadRequest | undefined {
+  const filePath = present(input.path) ?? present(input.file_path);
+  if (!filePath) return undefined;
+  const sliceLines =
+    input.offset !== undefined && input.limit !== undefined ? input.limit : undefined;
+  return { filePath: stripAtPrefix(filePath), root: cwd, cwd, sliceLines };
+}
+
+function grepToolRequest(input: ToolInput, cwd: string): SearchRequest | undefined {
+  const pattern = present(input.pattern);
+  if (!pattern) return undefined;
+  const target = present(input.path);
+  return {
+    pattern,
+    root: cwd,
+    cwd,
+    targets: [target ? stripAtPrefix(target) : "."],
+    globs: present(input.glob) ? [input.glob ?? ""] : [],
+    types: [],
+    fixed: input.literal === true,
+  };
+}
+
+function withoutLeadingAssignments(tokens: string[]): string[] {
+  const commandStart = tokens.findIndex((token) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token));
+  return commandStart < 0 ? [] : tokens.slice(commandStart);
+}
+
+function changedDirectory(base: string, target: string | undefined): string {
+  if (!target || target.startsWith("-") || target.startsWith("~")) return base;
+  return path.resolve(base, target);
+}
+
+function fileSizeDescription(count: LineCount): string {
+  if (count.exact) return `a ${count.lines}-line`;
+  if (count.lines > MAX_UNGATED_LINES) return `a ${MAX_UNGATED_LINES}+-line`;
+  return `an oversized (>${MAX_COUNT_BYTES / 1024 / 1024} MiB)`;
+}
+
+function semanticReadAdvice(calls: readonly string[], readers: readonly string[]): string {
+  if (calls.length === 0) return `Use ${readers.join(" / ")} for the code you need.`;
+  const then = readers.length ? `, then ${readers.join(" / ")} for the code you need` : "";
+  return `Call ${calls.join(" or ")}${then}.`;
+}
+
+function unexploredFileMessage(
+  filePath: string,
+  relative: string,
+  count: LineCount,
+  tools: readonly string[],
+): string {
+  const calls: string[] = [];
+  if (tools.includes("ast_grep_outline"))
+    calls.push(`ast_grep_outline({ paths: [${quoted(filePath)}] })`);
+  if (tools.includes("module_report"))
+    calls.push(`module_report({ path: ${quoted(filePath)}, view: "compact" })`);
+  const readers = tools.filter((name) => name === "read_symbol" || name === "read_enclosing");
+  return [
+    `Code exploration gate: ${relative || filePath} is ${fileSizeDescription(count)} source file that has not been explored with semantic tools in this session.`,
+    semanticReadAdvice(calls, readers),
+    `Plain reads of this file unlock automatically for slices of at most ${MAX_SLICE_LINES} lines (offset + limit) once it is outlined or read semantically, and fully if the semantic tools fail, find nothing, or do not support it.`,
+  ].join(" ");
 }
 
 export class CodeExplorationGate {
@@ -745,59 +945,52 @@ export class CodeExplorationGate {
     const { toolName, cwd } = call;
     const input = parseToolInput(call.input);
     if (toolName === "read") {
-      const filePath = present(input.path) ?? present(input.file_path);
-      if (!filePath) return undefined;
-      const sliceLines =
-        input.offset !== undefined && input.limit !== undefined ? input.limit : undefined;
-      return this.#fileReadBlock({ filePath: stripAtPrefix(filePath), root: cwd, cwd, sliceLines });
+      const request = readToolRequest(input, cwd);
+      return request ? this.#fileReadBlock(request) : undefined;
     }
     if (toolName === "grep") {
-      const pattern = present(input.pattern);
-      if (!pattern) return undefined;
-      const target = present(input.path);
-      return this.#searchBlock({
-        pattern,
-        root: cwd,
-        cwd,
-        targets: [target ? stripAtPrefix(target) : "."],
-        globs: present(input.glob) ? [input.glob ?? ""] : [],
-        types: [],
-        fixed: input.literal === true,
-      });
+      const request = grepToolRequest(input, cwd);
+      return request ? this.#searchBlock(request) : undefined;
     }
-    const command =
-      toolName === "bash" || toolName === "shell_start"
-        ? present(input.command)
-        : toolName === "exec_command"
-          ? present(input.cmd)
-          : undefined;
-    if (!command) return undefined;
-    const workdir = present(toolName === "shell_start" ? input.cwd : input.workdir);
-    return this.#shellBlock(command, cwd, path.resolve(cwd, workdir ?? "."));
+    const shell = SHELL_INVOCATIONS.get(toolName)?.(input);
+    if (!shell?.command) return undefined;
+    return this.#shellBlock(shell.command, cwd, path.resolve(cwd, shell.workdir ?? "."));
   }
 
   async #shellBlock(command: string, root: string, cwd: string): Promise<string | undefined> {
     let base = cwd;
     for (const segment of splitShellSegments(command)) {
-      const { args: tokens, inputs } = splitRedirections(segment.tokens);
-      while (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0] ?? "")) tokens.shift();
-      const name = path.basename(tokens[0] ?? "");
-      if (name === "cd") {
-        const target = tokens[1];
-        if (target && !target.startsWith("-") && !target.startsWith("~"))
-          base = path.resolve(base, target);
+      const { args, inputs } = splitRedirections(segment.tokens);
+      const tokens = withoutLeadingAssignments(args);
+      if (path.basename(tokens[0] ?? "") === "cd") {
+        base = changedDirectory(base, tokens[1]);
         continue;
       }
-      if (DUMP_COMMANDS.has(name)) {
-        for (const request of dumpRequests(name, tokens.slice(1), inputs, root, base)) {
-          const reason = await this.#readBlock(request);
-          if (reason) return reason;
-        }
-      } else if (SEARCH_COMMANDS.has(name)) {
-        const request = searchRequest({ tokens, piped: segment.piped }, name, root, base);
-        const reason = request ? await this.#searchBlock(request) : undefined;
-        if (reason) return reason;
-      }
+      const reason = await this.#segmentBlock({ tokens, piped: segment.piped }, inputs, root, base);
+      if (reason) return reason;
+    }
+    return undefined;
+  }
+
+  async #segmentBlock(
+    segment: ShellSegment,
+    inputs: readonly string[],
+    root: string,
+    cwd: string,
+  ): Promise<string | undefined> {
+    const name = path.basename(segment.tokens[0] ?? "");
+    if (DUMP_COMMANDS.has(name)) {
+      return this.#firstReadBlock(dumpRequests(name, segment.tokens.slice(1), inputs, root, cwd));
+    }
+    if (!SEARCH_COMMANDS.has(name)) return undefined;
+    const request = searchRequest(segment, name, root, cwd);
+    return request ? this.#searchBlock(request) : undefined;
+  }
+
+  async #firstReadBlock(requests: readonly ReadRequest[]): Promise<string | undefined> {
+    for (const request of requests) {
+      const reason = await this.#readBlock(request);
+      if (reason) return reason;
     }
     return undefined;
   }
@@ -847,29 +1040,15 @@ export class CodeExplorationGate {
     if (relative === undefined || this.#fallbackFiles.has(filePath)) return undefined;
     const tools = this.#availableTools(READ_TOOLS);
     if (tools.length === 0) return undefined;
-    const slice = request.sliceLines !== undefined && request.sliceLines <= MAX_SLICE_LINES;
-    if (slice && (this.#explored.has(filePath) || this.#editUnlocked.has(filePath)))
-      return undefined;
+    if (this.#exploredSlice(filePath, request.sliceLines)) return undefined;
     const count = await countLines(filePath);
     if (!count || (count.exact && count.lines <= MAX_UNGATED_LINES)) return undefined;
-    const size = count.exact
-      ? `a ${count.lines}-line`
-      : count.lines > MAX_UNGATED_LINES
-        ? `a ${MAX_UNGATED_LINES}+-line`
-        : `an oversized (>${MAX_COUNT_BYTES / 1024 / 1024} MiB)`;
-    const calls: string[] = [];
-    if (tools.includes("ast_grep_outline"))
-      calls.push(`ast_grep_outline({ paths: [${quoted(filePath)}] })`);
-    if (tools.includes("module_report"))
-      calls.push(`module_report({ path: ${quoted(filePath)}, view: "compact" })`);
-    const readers = tools.filter((name) => name === "read_symbol" || name === "read_enclosing");
-    return [
-      `Code exploration gate: ${relative || filePath} is ${size} source file that has not been explored with semantic tools in this session.`,
-      calls.length
-        ? `Call ${calls.join(" or ")}${readers.length ? `, then ${readers.join(" / ")} for the code you need` : ""}.`
-        : `Use ${readers.join(" / ")} for the code you need.`,
-      `Plain reads of this file unlock automatically for slices of at most ${MAX_SLICE_LINES} lines (offset + limit) once it is outlined or read semantically, and fully if the semantic tools fail, find nothing, or do not support it.`,
-    ].join(" ");
+    return unexploredFileMessage(filePath, relative, count, tools);
+  }
+
+  #exploredSlice(filePath: string, sliceLines: number | undefined): boolean {
+    if (sliceLines === undefined || sliceLines > MAX_SLICE_LINES) return false;
+    return this.#explored.has(filePath) || this.#editUnlocked.has(filePath);
   }
 
   async #searchBlock(request: SearchRequest): Promise<string | undefined> {

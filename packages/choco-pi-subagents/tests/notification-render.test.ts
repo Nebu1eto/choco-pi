@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ThemeBg } from "@earendil-works/pi-coding-agent";
 import { registerAgents } from "../src/agent-types.ts";
-import type { AgentConfig } from "../src/types.ts";
 import type { NotificationDetails } from "../src/types.ts";
 import {
   parseSubagentMessageNotification,
@@ -11,21 +10,18 @@ import {
   renderSubagentNotification,
 } from "../src/ui/notification-render.ts";
 import { formatAgentMessage } from "../src/messaging.ts";
+import { makeAgentConfig } from "./fixtures/agents.ts";
+import { PlainTheme } from "./fixtures/theme.ts";
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the named slice exercised by its subject.
-  return fixture as T;
+class BackgroundTheme extends PlainTheme {
+  override getBgAnsi(color: ThemeBg): string {
+    return color === "toolErrorBg" ? "\u001b[41m" : "\u001b[42m";
+  }
 }
 
-const theme = partialFixture<Theme>({
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-});
+const theme = new PlainTheme();
 
-const backgroundTheme = partialFixture<Theme>({
-  ...theme,
-  getBgAnsi: (color) => (color === "toolErrorBg" ? "\u001b[41m" : "\u001b[42m"),
-});
+const backgroundTheme = new BackgroundTheme();
 
 function notificationFixture(overrides: Partial<NotificationDetails> = {}): NotificationDetails {
   return {
@@ -166,7 +162,7 @@ test("carries the agent role badge, falling back to a generic label", () => {
     new Map([
       [
         "implementer",
-        partialFixture<AgentConfig>({
+        makeAgentConfig({
           name: "implementer",
           displayName: "implementer",
           description: "implementation leaf",

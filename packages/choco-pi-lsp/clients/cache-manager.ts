@@ -1,4 +1,4 @@
-import { finite, hasErrorCode } from "./runtime-guards.ts";
+import { finite, hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, bool, compile, map, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { getProjectDataDir } from "./file-utils.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { readJsonCache } from "./json-cache-read.ts";
+import type { RuntimeGuard, RuntimeValue } from "../tools/runtime-values.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
 export interface CacheMeta {
@@ -112,7 +113,7 @@ function getTurnStatePath(cwd: string): string {
 }
 
 export class CacheManager {
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("cache") : () => {};
@@ -133,7 +134,12 @@ export class CacheManager {
     return state.files[key];
   }
 
-  readCache<T>(scanner: string, cwd: string, maxAgeMs = DEFAULT_MAX_AGE_MS): CacheEntry<T> | null {
+  readCache<T extends RuntimeValue>(
+    scanner: string,
+    cwd: string,
+    isRecord: RuntimeGuard<T>,
+    maxAgeMs = DEFAULT_MAX_AGE_MS,
+  ): CacheEntry<T> | null {
     const cachePath = path.join(getCacheDir(cwd), `${scanner}.json`);
     const metaPath = path.join(getCacheDir(cwd), `${scanner}.meta.json`);
 
@@ -143,8 +149,8 @@ export class CacheManager {
     }
 
     try {
-      const onReadError = <T>(err: T) => {
-        this.log(`Cache read error: ${scanner} — ${err}`);
+      const onReadError = (err: LspBoundaryValue) => {
+        this.log(`Cache read error: ${scanner} — ${String(err)}`);
       };
 
       const meta = readJsonCache<CacheMeta>(
@@ -162,19 +168,30 @@ export class CacheManager {
         return null;
       }
 
-      // SAFETY: Each scanner key has one owner that writes and reads the same T through this manager;
-      const data = readJsonCache<T>(cachePath, (parsed) => parsed as T, onReadError);
-      if (data === undefined) return null;
+      const data = readJsonCache<T>(
+        cachePath,
+        (parsed) => (isRecord(parsed) ? parsed : undefined),
+        onReadError,
+      );
+      if (data === undefined) {
+        this.log(`Cache malformed: ${scanner}`);
+        return null;
+      }
 
       this.log(`Cache hit: ${scanner} (age: ${Math.round(age / 1000)}s)`);
       return { data, meta };
     } catch (err) {
-      this.log(`Cache read error: ${scanner} — ${err}`);
+      this.log(`Cache read error: ${scanner} — ${String(err)}`);
       return null;
     }
   }
 
-  writeCache<T>(scanner: string, data: T, cwd: string, extraMeta?: Partial<CacheMeta>): void {
+  writeCache(
+    scanner: string,
+    data: LspBoundaryValue,
+    cwd: string,
+    extraMeta?: Partial<CacheMeta>,
+  ): void {
     const cacheDir = getCacheDir(cwd);
     fs.mkdirSync(cacheDir, { recursive: true });
 
@@ -246,7 +263,7 @@ export class CacheManager {
         fs.unlinkSync(p);
       } catch (err) {
         if (!hasErrorCode(err) || err.code !== "ENOENT") {
-          this.log(`Failed to delete ${p}: ${err}`);
+          this.log(`Failed to delete ${p}: ${String(err)}`);
         }
       }
     }

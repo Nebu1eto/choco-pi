@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 export const SHELL_MANAGER_SYMBOL: unique symbol = Symbol.for("choco-pi-shells:manager");
 export const CODEX_TRANSPORT_CLEANUP_SYMBOL: unique symbol = Symbol.for(
   "choco-pi-codex:transport-cleanup",
@@ -7,36 +9,30 @@ export interface ChildSessionOwner {
   sessionManager: { getSessionId(): string };
 }
 
-interface CleanupCandidate {
-  cleanupOwner?: unknown;
-}
-
-interface CleanupRegistry {
-  [SHELL_MANAGER_SYMBOL]?: CleanupCandidate | null;
-  [CODEX_TRANSPORT_CLEANUP_SYMBOL]?: CleanupCandidate | null;
-}
+type CleanupOwner = (this: RuntimeValue, ownerId: string) => RuntimeValue;
 
 interface ResolvedCleanup {
-  candidate: CleanupCandidate;
-  cleanupOwner: (ownerId: string) => void | Promise<void>;
+  candidate: object;
+  cleanupOwner: CleanupOwner;
+}
+
+function isSlotObject(value: RuntimeValue): value is object {
+  return Object(value) === value;
+}
+
+function isCleanupOwner(value: RuntimeValue): value is CleanupOwner {
+  return value instanceof Function;
 }
 
 function resolveCleanup(
   symbol: typeof SHELL_MANAGER_SYMBOL | typeof CODEX_TRANSPORT_CLEANUP_SYMBOL,
 ): ResolvedCleanup | undefined {
   try {
-    // SAFETY: Both symbol-keyed slots are treated as candidates until their method is callable.
-    const registry = globalThis as typeof globalThis & CleanupRegistry;
-    const candidate =
-      symbol === SHELL_MANAGER_SYMBOL
-        ? registry[SHELL_MANAGER_SYMBOL]
-        : registry[CODEX_TRANSPORT_CLEANUP_SYMBOL];
-    if (!candidate || !(candidate.cleanupOwner instanceof Function)) return undefined;
-    // SAFETY: The function check above establishes the only cleanup call shape this seam uses.
-    return {
-      candidate,
-      cleanupOwner: candidate.cleanupOwner as (ownerId: string) => void | Promise<void>,
-    };
+    const candidate: unknown = Object.getOwnPropertyDescriptor(globalThis, symbol)?.value;
+    if (!isSlotObject(candidate) || !("cleanupOwner" in candidate)) return undefined;
+    const cleanupOwner = candidate.cleanupOwner;
+    if (!isCleanupOwner(cleanupOwner)) return undefined;
+    return { candidate, cleanupOwner };
   } catch {
     return undefined;
   }

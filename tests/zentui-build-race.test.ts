@@ -22,13 +22,11 @@ test("concurrent processes publish one complete zentui build", async () => {
 
   try {
     await Promise.all(
-      Array.from(
-        { length: 3 },
-        async () =>
-          await execFileAsync(process.execPath, ["--input-type=module", "--eval", childScript], {
-            cwd: repositoryRoot,
-            env: { ...process.env, CHOCO_PI_ZENTUI_CACHE_ROOT: cacheRoot },
-          }),
+      Array.from({ length: 3 }, async () =>
+        execFileAsync(process.execPath, ["--input-type=module", "--eval", childScript], {
+          cwd: repositoryRoot,
+          env: { ...process.env, CHOCO_PI_ZENTUI_CACHE_ROOT: cacheRoot },
+        }),
       ),
     );
     const entries = await readdir(cacheRoot);

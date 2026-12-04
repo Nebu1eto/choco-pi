@@ -207,6 +207,7 @@ function applyWireObject(usage: Usage, wire: WireObject): boolean {
     case "openai":
       return applyOpenAIChunk(usage, wire.chunk);
   }
+  return false;
 }
 
 export function usageFromSse(text: string): Usage | undefined {
@@ -293,11 +294,10 @@ export class LiveLedger {
     const task = response
       .clone()
       .text()
-      .then((text) =>
-        response.ok
-          ? this.#settle(entry, usageFromBody(text), onUsage)
-          : this.#rejected(entry, text),
-      )
+      .then((text) => {
+        if (response.ok) this.#settle(entry, usageFromBody(text), onUsage);
+        else this.#rejected(entry, text);
+      })
       .catch(() => {
         this.#recorder.record("live-usage-unreadable", { id });
       });

@@ -1,4 +1,11 @@
-import { isFiniteNumber, isString } from "./runtime-guards.ts";
+import { arr, compile, nullable, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import {
+  finite,
+  isFiniteNumber,
+  isObjectRecord,
+  isString,
+  type LspBoundaryValue,
+} from "./runtime-guards.ts";
 import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -7,6 +14,119 @@ import { detectFileRole } from "./file-role.ts";
 import { findGlobalBinary } from "./package-manager.ts";
 import { isMeasuredDuration, toMeasuredDurationMs } from "./run-duration.ts";
 import { safeSpawn, safeSpawnAsync } from "./safe-spawn.ts";
+
+const optionalFinite = opt(nullable(finite()));
+const optionalString = opt(nullable(str()));
+
+const isJsonTestReport = compile(
+  obj(
+    {
+      numPassedTests: optionalFinite,
+      numFailedTests: optionalFinite,
+      numSkippedTests: optionalFinite,
+      numPendingTests: optionalFinite,
+      numTodoTests: optionalFinite,
+      testResults: opt(nullable(arr(unknown()))),
+    },
+    { open: true },
+  ),
+).check;
+
+const isJsonTestSuite = compile(
+  obj(
+    {
+      status: optionalString,
+      message: optionalString,
+      startTime: optionalFinite,
+      endTime: optionalFinite,
+      assertionResults: opt(nullable(arr(unknown()))),
+    },
+    { open: true },
+  ),
+).check;
+
+const isJsonAssertion = compile(
+  obj(
+    {
+      status: optionalString,
+      title: optionalString,
+      duration: optionalFinite,
+      failureMessages: opt(nullable(arr(str()))),
+      location: opt(unknown()),
+    },
+    { open: true },
+  ),
+).check;
+
+const isJsonAssertionLocation = compile(obj({ line: finite() }, { open: true })).check;
+
+interface JsonAssertion {
+  readonly status?: string;
+  readonly title: string;
+  readonly duration?: number;
+  readonly failureMessages: readonly string[];
+  readonly line?: number;
+}
+
+interface JsonSuite {
+  readonly status?: string;
+  readonly message?: string;
+  readonly startTime?: number;
+  readonly endTime?: number;
+  readonly assertions: readonly JsonAssertion[];
+}
+
+function decodeJsonAssertion(value: LspBoundaryValue): JsonAssertion[] {
+  if (!isJsonAssertion(value)) return [];
+  return [
+    {
+      status: value.status ?? undefined,
+      title: value.title ?? "",
+      duration: value.duration ?? undefined,
+      failureMessages: value.failureMessages ?? [],
+      line: isJsonAssertionLocation(value.location) ? value.location.line : undefined,
+    },
+  ];
+}
+
+function decodeJsonSuite(value: LspBoundaryValue): JsonSuite[] {
+  if (!isJsonTestSuite(value)) return [];
+  return [
+    {
+      status: value.status ?? undefined,
+      message: value.message ?? undefined,
+      startTime: value.startTime ?? undefined,
+      endTime: value.endTime ?? undefined,
+      assertions: (value.assertionResults ?? []).flatMap(decodeJsonAssertion),
+    },
+  ];
+}
+
+function unparsedJsonReportError(run: RunnerOutput, runner: string): string | undefined {
+  if (run.exitCode !== 0) {
+    return `Tests failed (could not parse output; ${runner} exited with ${run.exitCode})`;
+  }
+  if (run.stdout.includes("FAIL") || run.stderr.includes("FAIL")) {
+    return "Tests failed (could not parse output)";
+  }
+  return undefined;
+}
+
+function hasTruthyDependency(
+  manifest: LspBoundaryValue,
+  sections: readonly string[],
+  name: string,
+): boolean {
+  if (!isObjectRecord(manifest)) return false;
+  let value: LspBoundaryValue;
+  for (const section of sections) {
+    const dependencies = manifest[section];
+    if (isObjectRecord(dependencies) && Object.hasOwn(dependencies, name)) {
+      value = dependencies[name];
+    }
+  }
+  return Boolean(value);
+}
 
 export interface TestResult {
   file: string;
@@ -164,139 +284,421 @@ export function stripWrapperArgs(binName: string, args: string[]): string[] {
   return args;
 }
 
+export interface DetectedTestRunner {
+  runner: string;
+  config: RunnerConfig;
+}
+
+interface TestCounts {
+  passed: number;
+  failed: number;
+  skipped: number;
+}
+
+interface GenericRunnerCounts extends TestCounts {
+  matched: boolean;
+}
+
+const PACKAGE_JSON_DEPENDENCY_SECTIONS = ["dependencies", "devDependencies"];
+
+const PACKAGE_JSON_RUNNERS: ReadonlyArray<{
+  runner: string;
+  dependencies: readonly string[];
+  message: string;
+}> = [
+  { runner: "vitest", dependencies: ["vitest"], message: "Detected vitest in package.json" },
+  { runner: "jest", dependencies: ["jest"], message: "Detected jest in package.json" },
+  {
+    runner: "pytest",
+    dependencies: ["pytest", "pytest-cov"],
+    message: "Detected pytest in package.json (unusual)",
+  },
+];
+
+const HOISTED_NODE_RUNNERS = ["vitest", "jest"];
+
+const BUILD_TOOL_RUNNERS = ["go", "cargo", "dotnet", "gradle", "maven"];
+
+function readJsonFile(filePath: string): LspBoundaryValue {
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function pyprojectConfiguresPytest(pyprojectPath: string): boolean {
+  if (!fs.existsSync(pyprojectPath)) return false;
+  try {
+    return fs.readFileSync(pyprojectPath, "utf-8").includes("[tool.pytest.ini_options]");
+  } catch {
+    return false;
+  }
+}
+
+function composerRequiresPhpunit(composerPath: string): boolean {
+  if (!fs.existsSync(composerPath)) return false;
+  return hasTruthyDependency(
+    readJsonFile(composerPath),
+    ["require", "require-dev"],
+    "phpunit/phpunit",
+  );
+}
+
+function runnerConfigFilePresent(runner: string, cwd: string, configFile: string): boolean {
+  const configPath = path.join(cwd, configFile);
+  if (runner === "pytest" && configFile === "pyproject.toml") {
+    return pyprojectConfiguresPytest(configPath);
+  }
+  if (runner === "phpunit" && configFile === "composer.json") {
+    return composerRequiresPhpunit(configPath);
+  }
+  return fs.existsSync(configPath);
+}
+
+function readDirNames(dir: string): string[] {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function buildConfigPresent(cwd: string, configFile: string): boolean {
+  if (!configFile.includes("*")) return fs.existsSync(path.join(cwd, configFile));
+  const configPattern = new RegExp(configFile.replace(/\*/g, ".*"));
+  return readDirNames(cwd).some((name) => configPattern.test(name));
+}
+
+function isPytestCandidate(fileName: string, pattern: string, basename: string): boolean {
+  if (fileName === pattern) return true;
+  return fileName.startsWith("test_") && fileName.endsWith(".py") && fileName.includes(basename);
+}
+
+function isSkippedPytestDir(dirName: string): boolean {
+  return dirName === "__pycache__" || dirName.startsWith(".");
+}
+
+interface TestFileSearch {
+  readonly sourceDir: string;
+  readonly cwd: string;
+  readonly basename: string;
+  readonly relDir: string | null;
+}
+
+interface RunnerOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly testFile: string;
+  readonly cwd: string;
+}
+
+function wildcardTestSearchDirs(search: TestFileSearch, testDir: string): string[] {
+  if (testDir === ".") return [search.sourceDir];
+  if (search.relDir) {
+    return [path.join(search.cwd, testDir, search.relDir), path.join(search.cwd, testDir)];
+  }
+  return [path.join(search.cwd, testDir)];
+}
+
+function jsonSuiteSpanMs(suites: readonly JsonSuite[]): number {
+  let minStart = Number.POSITIVE_INFINITY;
+  let maxEnd = Number.NEGATIVE_INFINITY;
+  for (const suite of suites) {
+    if (!isFiniteNumber(suite.startTime) || !isFiniteNumber(suite.endTime)) continue;
+    minStart = Math.min(minStart, suite.startTime);
+    maxEnd = Math.max(maxEnd, suite.endTime);
+  }
+  return maxEnd - minStart;
+}
+
+function jsonAssertionTotalMs(suites: readonly JsonSuite[]): number {
+  let total = 0;
+  for (const suite of suites) {
+    for (const assertion of suite.assertions) {
+      if (isFiniteNumber(assertion.duration) && assertion.duration > 0) total += assertion.duration;
+    }
+  }
+  return total;
+}
+
+function matchedInt(pattern: RegExp, text: string): number {
+  const match = pattern.exec(text);
+  return match ? Number.parseInt(match[1], 10) : 0;
+}
+
+function phpunitCounts(output: string): TestCounts {
+  const okMatch = /OK\s*\((\d+)\s+tests?,\s*\d+\s+assertions?\)/i.exec(output);
+  if (okMatch) return { passed: Number.parseInt(okMatch[1], 10), failed: 0, skipped: 0 };
+  const total = matchedInt(/Tests:\s*(\d+)/i, output);
+  const failed = matchedInt(/Failures:\s*(\d+)/i, output) + matchedInt(/Errors:\s*(\d+)/i, output);
+  const skipped = matchedInt(/Skipped:\s*(\d+)/i, output);
+  return { passed: Math.max(0, total - failed - skipped), failed, skipped };
+}
+
+function phpunitClockDurationMs(clockMatch: RegExpExecArray): number {
+  const hours = clockMatch[1] ? Number.parseInt(clockMatch[1], 10) : 0;
+  const minutes = Number.parseInt(clockMatch[2], 10);
+  const seconds = Number.parseInt(clockMatch[3], 10);
+  const millis = clockMatch[4] ? Number.parseInt(clockMatch[4].padEnd(3, "0"), 10) : 0;
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+function phpunitUnitScale(unit: string): number {
+  if (unit.startsWith("ms") || unit.startsWith("milli")) return 1;
+  return unit.startsWith("min") ? 60_000 : 1000;
+}
+
+function phpunitDurationMs(output: string): number | undefined {
+  const clockMatch = /^Time:\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?/im.exec(output);
+  if (clockMatch) return phpunitClockDurationMs(clockMatch);
+  const legacyMatch = /^Time:\s*([\d.]+)\s*(seconds?|s|ms|milliseconds?|minutes?)\b/im.exec(output);
+  if (!legacyMatch) return undefined;
+  const value = Number.parseFloat(legacyMatch[1]);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  return Math.round(value * phpunitUnitScale(legacyMatch[2].toLowerCase()));
+}
+
+function cargoSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  const summary =
+    /test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;/i.exec(output);
+  if (!summary) return undefined;
+  return {
+    passed: Number.parseInt(summary[1], 10),
+    failed: Number.parseInt(summary[2], 10),
+    skipped: Number.parseInt(summary[3], 10),
+  };
+}
+
+function dotnetSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  const summary = /Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+)/i.exec(output);
+  if (!summary) return undefined;
+  return {
+    failed: Number.parseInt(summary[1], 10),
+    passed: Number.parseInt(summary[2], 10),
+    skipped: Number.parseInt(summary[3], 10),
+  };
+}
+
+function mavenSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  const lines = [
+    ...output.matchAll(
+      /^.*?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+).*$/gim,
+    ),
+  ];
+  const aggregates = lines.filter((line) => !/Time elapsed:/i.test(line[0]));
+  const scored = aggregates.length > 0 ? aggregates : lines;
+  if (scored.length === 0) return undefined;
+  let total = 0;
+  let failed = 0;
+  let skipped = 0;
+  for (const line of scored) {
+    total += Number.parseInt(line[1], 10);
+    failed += Number.parseInt(line[2], 10) + Number.parseInt(line[3], 10);
+    skipped += Number.parseInt(line[4], 10);
+  }
+  return { failed, skipped, passed: Math.max(0, total - failed - skipped) };
+}
+
+function totalAndFailedCounts(
+  summary: RegExpExecArray | null,
+  failedOf: (summary: RegExpExecArray) => number,
+): Partial<TestCounts> | undefined {
+  if (!summary) return undefined;
+  const total = Number.parseInt(summary[1], 10);
+  const failed = failedOf(summary);
+  return { failed, passed: Math.max(0, total - failed) };
+}
+
+function secondGroupInt(summary: RegExpExecArray): number {
+  return Number.parseInt(summary[2], 10);
+}
+
+function rspecSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  return totalAndFailedCounts(
+    /(\d+)\s+examples?,\s+(\d+)\s+failures?/i.exec(output),
+    secondGroupInt,
+  );
+}
+
+function minitestSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  return totalAndFailedCounts(
+    /(\d+)\s+runs?,\s+\d+\s+assertions?,\s+(\d+)\s+failures?,\s+(\d+)\s+errors?/i.exec(output),
+    (summary) => Number.parseInt(summary[2], 10) + Number.parseInt(summary[3], 10),
+  );
+}
+
+function gradleSummaryCounts(output: string): Partial<TestCounts> | undefined {
+  return totalAndFailedCounts(
+    /(\d+)\s+tests? completed,\s+(\d+)\s+failed/i.exec(output),
+    secondGroupInt,
+  );
+}
+
+const GENERIC_SUMMARY_PARSERS = [
+  cargoSummaryCounts,
+  dotnetSummaryCounts,
+  mavenSummaryCounts,
+  rspecSummaryCounts,
+  minitestSummaryCounts,
+  gradleSummaryCounts,
+];
+
+function genericSummaryCounts(output: string): GenericRunnerCounts {
+  const counts: GenericRunnerCounts = { passed: 0, failed: 0, skipped: 0, matched: false };
+  for (const parseSummary of GENERIC_SUMMARY_PARSERS) {
+    const summary = parseSummary(output);
+    if (summary) Object.assign(counts, summary, { matched: true });
+  }
+  return counts;
+}
+
+function countTopLevelGoFailures(goFailNames: readonly string[]): number {
+  const failNameSet = new Set(goFailNames);
+  return goFailNames.filter((name) => {
+    const slash = name.indexOf("/");
+    return slash === -1 || !failNameSet.has(name.slice(0, slash));
+  }).length;
+}
+
+function applyGoPackageCounts(
+  counts: GenericRunnerCounts,
+  output: string,
+  goFailNames: readonly string[],
+): void {
+  const failedPackage = /^FAIL(?![^\n]*\[(?:build|setup) failed\])[^\S\n]+\S+/m.test(output);
+  const okPackageCount = [...output.matchAll(/^ok[^\S\n]+\S+[^\S\n]+[\d.]+s/gm)].length;
+  if (goFailNames.length > 0 || failedPackage) {
+    counts.failed = Math.max(counts.failed, countTopLevelGoFailures(goFailNames) || 1);
+    counts.matched = true;
+  }
+  if (okPackageCount > 0) {
+    counts.passed = Math.max(counts.passed, okPackageCount);
+    counts.matched = true;
+  }
+}
+
+function genericFailureEntries(output: string, goFailNames: readonly string[]): TestFailure[] {
+  const otherNames = [
+    ...output.matchAll(/^[^\S\n]*FAILED[^\S\n]+(\S.*)$/gm),
+    ...output.matchAll(/^[^\S\n]*Failure:[^\S\n]+(\S.*)$/gm),
+  ].map((match) => match[1].trim());
+  return [...goFailNames, ...otherNames].slice(0, 5).map((name) => ({ name, message: name }));
+}
+
+function settleGenericCounts(
+  counts: GenericRunnerCounts,
+  exitCode: number,
+  runnerError: string | undefined,
+): void {
+  if (exitCode !== 0 && counts.failed === 0 && !runnerError) counts.failed = 1;
+  if (counts.passed === 0 && counts.failed === 0 && counts.skipped === 0 && exitCode === 0) {
+    counts.passed = 1;
+  }
+}
+
+function genericFallbackFailureMessage(output: string, runner: string): string {
+  const firstFailureLine =
+    output
+      .split("\n")
+      .find((line) => /fail|error|exception/i.test(line))
+      ?.trim()
+      .slice(0, 300) ?? "";
+  return firstFailureLine || `Tests failed for runner ${runner}`;
+}
+
 export class TestRunnerClient {
-  private log: (msg: string) => void;
-  private availableRunners: Map<string, boolean> = new Map();
-  private failedTestsByRunner: Map<string, Set<string>> = new Map();
-  private vitestTestGlobsCache: Map<string, { include?: string[]; exclude?: string[] } | null> =
-    new Map();
+  private readonly log: (msg: string) => void;
+  private readonly availableRunners: Map<string, boolean> = new Map();
+  private readonly failedTestsByRunner: Map<string, Set<string>> = new Map();
+  private readonly vitestTestGlobsCache: Map<
+    string,
+    { include?: string[]; exclude?: string[] } | null
+  > = new Map();
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("test-runner") : () => {};
   }
 
-  detectRunner(
-    cwd: string,
-    sourceFilePath?: string,
-  ): { runner: string; config: RunnerConfig } | null {
+  detectRunner(cwd: string, sourceFilePath?: string): DetectedTestRunner | null {
+    return (
+      this.detectRunnerFromConfigFiles(cwd) ??
+      this.detectRunnerFromPackageJson(cwd) ??
+      this.detectHoistedNodeRunner(cwd) ??
+      this.detectBuildToolRunner(cwd) ??
+      this.detectGlobalPytest(sourceFilePath)
+    );
+  }
+
+  private detectRunnerFromConfigFiles(cwd: string): DetectedTestRunner | null {
     for (const [name, config] of Object.entries(RUNNERS)) {
       const cacheKey = `${cwd}:${name}:config`;
-      if (this.availableRunners.has(cacheKey)) {
-        if (this.availableRunners.get(cacheKey)) {
-          return { runner: name, config };
-        }
-        continue;
-      }
+      const cached = this.availableRunners.get(cacheKey);
+      if (cached === true) return { runner: name, config };
+      if (cached === false) continue;
 
-      const found = config.configFiles.some((cf) => {
-        if (name === "pytest" && cf === "pyproject.toml") {
-          const pyprojectPath = path.join(cwd, cf);
-          if (!fs.existsSync(pyprojectPath)) return false;
-          try {
-            const pyproject = fs.readFileSync(pyprojectPath, "utf-8");
-            return pyproject.includes("[tool.pytest.ini_options]");
-          } catch {
-            return false;
-          }
-        }
-        if (name === "phpunit" && cf === "composer.json") {
-          const composerPath = path.join(cwd, cf);
-          if (!fs.existsSync(composerPath)) return false;
-          try {
-            const composer = JSON.parse(fs.readFileSync(composerPath, "utf-8"));
-            const allDeps = {
-              ...composer.require,
-              ...composer["require-dev"],
-            };
-            return Boolean(allDeps["phpunit/phpunit"]);
-          } catch {
-            return false;
-          }
-        }
-        return fs.existsSync(path.join(cwd, cf));
-      });
-
+      const found = config.configFiles.some((configFile) =>
+        runnerConfigFilePresent(name, cwd, configFile),
+      );
       this.availableRunners.set(cacheKey, found);
       if (found) {
         this.log(`Detected runner via config: ${name}`);
         return { runner: name, config };
       }
     }
+    return null;
+  }
 
-    const packageJsonPath = path.join(cwd, "package.json");
-    try {
-      const pkg = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
-      const allDeps = {
-        ...pkg.dependencies,
-        ...pkg.devDependencies,
-      };
-
-      if (allDeps.vitest) {
-        this.log("Detected vitest in package.json");
-        this.availableRunners.set(`${cwd}:vitest:config`, true);
-        return { runner: "vitest", config: RUNNERS.vitest };
-      }
-      if (allDeps.jest) {
-        this.log("Detected jest in package.json");
-        this.availableRunners.set(`${cwd}:jest:config`, true);
-        return { runner: "jest", config: RUNNERS.jest };
-      }
-      if (allDeps.pytest || allDeps["pytest-cov"]) {
-        this.log("Detected pytest in package.json (unusual)");
-        this.availableRunners.set(`${cwd}:pytest:config`, true);
-        return { runner: "pytest", config: RUNNERS.pytest };
-      }
-    } catch (err) {
-      void err;
+  private detectRunnerFromPackageJson(cwd: string): DetectedTestRunner | null {
+    const pkg = readJsonFile(path.join(cwd, "package.json"));
+    for (const candidate of PACKAGE_JSON_RUNNERS) {
+      const declared = candidate.dependencies.some((dependency) =>
+        hasTruthyDependency(pkg, PACKAGE_JSON_DEPENDENCY_SECTIONS, dependency),
+      );
+      if (!declared) continue;
+      this.log(candidate.message);
+      this.availableRunners.set(`${cwd}:${candidate.runner}:config`, true);
+      return { runner: candidate.runner, config: RUNNERS[candidate.runner] };
     }
+    return null;
+  }
 
-    const hoistedVitest = this.findHoistedNodeModulesPackage(cwd, "vitest");
-    if (hoistedVitest) {
-      this.log(`Detected vitest in node_modules (${hoistedVitest})`);
-      return { runner: "vitest", config: RUNNERS.vitest };
+  private detectHoistedNodeRunner(cwd: string): DetectedTestRunner | null {
+    for (const runner of HOISTED_NODE_RUNNERS) {
+      const hoisted = this.findHoistedNodeModulesPackage(cwd, runner);
+      if (hoisted) {
+        this.log(`Detected ${runner} in node_modules (${hoisted})`);
+        return { runner, config: RUNNERS[runner] };
+      }
     }
-    const hoistedJest = this.findHoistedNodeModulesPackage(cwd, "jest");
-    if (hoistedJest) {
-      this.log(`Detected jest in node_modules (${hoistedJest})`);
-      return { runner: "jest", config: RUNNERS.jest };
-    }
+    return null;
+  }
 
-    for (const name of ["go", "cargo", "dotnet", "gradle", "maven"]) {
+  private detectBuildToolRunner(cwd: string): DetectedTestRunner | null {
+    for (const name of BUILD_TOOL_RUNNERS) {
       const config = RUNNERS[name];
-      const found = config.configFiles.some((cf) => {
-        if (cf.includes("*")) {
-          try {
-            const files = fs.readdirSync(cwd);
-            return files.some((f) => new RegExp(cf.replace(/\*/g, ".*")).test(f));
-          } catch {
-            return false;
-          }
-        }
-        return fs.existsSync(path.join(cwd, cf));
-      });
-      if (found) {
+      if (config.configFiles.some((configFile) => buildConfigPresent(cwd, configFile))) {
         this.log(`Detected ${name} from config file`);
         return { runner: name, config };
       }
     }
+    return null;
+  }
 
+  private detectGlobalPytest(sourceFilePath: string | undefined): DetectedTestRunner | null {
     const isPythonSource = isString(sourceFilePath) && sourceFilePath.endsWith(".py");
     if (!isPythonSource) return null;
-
     try {
       const whichCmd = process.platform === "win32" ? "where" : "which";
-      const result = safeSpawn(whichCmd, ["pytest"], {
-        timeout: 2000,
-      });
-      if (result.status === 0) {
-        this.log("Detected pytest globally");
-        return { runner: "pytest", config: RUNNERS.pytest };
-      }
-    } catch (err) {
-      void err;
+      const result = safeSpawn(whichCmd, ["pytest"], { timeout: 2000 });
+      if (result.status !== 0) return null;
+      this.log("Detected pytest globally");
+      return { runner: "pytest", config: RUNNERS.pytest };
+    } catch {
+      return null;
     }
-
-    return null;
   }
 
   private findHoistedNodeModulesPackage(cwd: string, packageName: string): string | null {
@@ -335,17 +737,8 @@ export class TestRunnerClient {
 
       for (const entry of entries) {
         const fullPath = path.join(dir, entry.name);
-        if (entry.isFile()) {
-          if (
-            entry.name === pattern ||
-            (entry.name.startsWith("test_") &&
-              entry.name.endsWith(".py") &&
-              entry.name.includes(basename))
-          ) {
-            return fullPath;
-          }
-        } else if (entry.isDirectory() && depth < maxDepth) {
-          if (entry.name === "__pycache__" || entry.name.startsWith(".")) continue;
+        if (entry.isFile() && isPytestCandidate(entry.name, pattern, basename)) return fullPath;
+        if (entry.isDirectory() && depth < maxDepth && !isSkippedPytestDir(entry.name)) {
           queue.push({ dir: fullPath, depth: depth + 1 });
         }
       }
@@ -396,7 +789,7 @@ export class TestRunnerClient {
   }
 
   private extractGlobArrayLiteral(content: string, key: string): string[] | undefined {
-    const arrayMatch = content.match(new RegExp(`\\b${key}\\s*:\\s*\\[([^\\]]*)\\]`));
+    const arrayMatch = new RegExp(`\\b${key}\\s*:\\s*\\[([^\\]]*)\\]`).exec(content);
     if (!arrayMatch) return undefined;
 
     const body = arrayMatch[1];
@@ -456,8 +849,6 @@ export class TestRunnerClient {
     runnerOverride?: string,
   ): { testFile: string; runner: string } | null {
     const ext = path.extname(sourceFilePath);
-    const basename = path.basename(sourceFilePath, ext);
-    const dir = path.dirname(sourceFilePath);
     const patterns = SOURCE_TO_TEST_PATTERNS.find((p) => p.ext === ext);
     if (!patterns) return null;
 
@@ -466,84 +857,82 @@ export class TestRunnerClient {
       : this.detectRunner(cwd, sourceFilePath);
     if (!detected) return null;
 
-    const relDir = this.relativeSourceDir(sourceFilePath, cwd);
-
+    const search: TestFileSearch = {
+      sourceDir: path.dirname(sourceFilePath),
+      cwd,
+      basename: path.basename(sourceFilePath, ext),
+      relDir: this.relativeSourceDir(sourceFilePath, cwd),
+    };
     for (let i = 0; i < patterns.testExts.length; i++) {
-      const testExt = patterns.testExts[i];
-      const testDir = patterns.dirs[i];
-
-      if (testExt.includes("*")) {
-        const pattern = testExt.replace(/\*/g, basename);
-        const searchDirs =
-          testDir === "."
-            ? [dir]
-            : relDir
-              ? [path.join(cwd, testDir, relDir), path.join(cwd, testDir)]
-              : [path.join(cwd, testDir)];
-
-        for (const searchDir of searchDirs) {
-          let files;
-          try {
-            files = fs.readdirSync(searchDir);
-          } catch (err) {
-            void err;
-            continue;
-          }
-
-          const match = files.find(
-            (f) =>
-              f === pattern || (f.startsWith("test_") && f.endsWith(".py") && f.includes(basename)),
-          );
-          if (match) {
-            const testPath = path.join(searchDir, match);
-            this.log(`Found test file: ${testPath}`);
-            return { testFile: testPath, runner: detected.runner };
-          }
-        }
-
-        if (testDir !== ".") {
-          const recursiveMatch = this.findPytestMatchRecursive(
-            path.join(cwd, testDir),
-            pattern,
-            basename,
-            MAX_PYTEST_RECURSE_DEPTH,
-          );
-          if (recursiveMatch) {
-            this.log(`Found test file (recursive): ${recursiveMatch}`);
-            return { testFile: recursiveMatch, runner: detected.runner };
-          }
-        }
-      } else {
-        const testFilename = basename + testExt;
-        const searchPaths = [
-          path.join(dir, testFilename),
-          path.join(dir, "__tests__", testFilename),
-          ...(relDir
-            ? [
-                path.join(cwd, "tests", relDir, testFilename),
-                path.join(cwd, "__tests__", relDir, testFilename),
-              ]
-            : []),
-          path.join(cwd, "tests", testFilename),
-          path.join(cwd, "__tests__", testFilename),
-          ...this.sourceRootMirroredCandidates(dir, cwd, testDir, testFilename),
-        ];
-
-        for (const testPath of searchPaths) {
-          if (fs.existsSync(testPath)) {
-            this.log(`Found test file: ${testPath}`);
-            return { testFile: testPath, runner: detected.runner };
-          }
-        }
-      }
+      const testFile = this.findTestFileForPattern(search, patterns.testExts[i], patterns.dirs[i]);
+      if (testFile) return { testFile, runner: detected.runner };
     }
 
     const importMatch = this.findTestFileByImport(sourceFilePath, cwd);
-    if (importMatch) {
-      return { testFile: importMatch, runner: detected.runner };
-    }
+    return importMatch ? { testFile: importMatch, runner: detected.runner } : null;
+  }
 
-    return null;
+  private findTestFileForPattern(
+    search: TestFileSearch,
+    testExt: string,
+    testDir: string,
+  ): string | null {
+    if (testExt.includes("*")) {
+      return this.findWildcardTestFile(search, testExt.replace(/\*/g, search.basename), testDir);
+    }
+    return this.findNamedTestFile(search, search.basename + testExt, testDir);
+  }
+
+  private findWildcardTestFile(
+    search: TestFileSearch,
+    pattern: string,
+    testDir: string,
+  ): string | null {
+    for (const searchDir of wildcardTestSearchDirs(search, testDir)) {
+      const match = readDirNames(searchDir).find((name) =>
+        isPytestCandidate(name, pattern, search.basename),
+      );
+      if (match) {
+        const testPath = path.join(searchDir, match);
+        this.log(`Found test file: ${testPath}`);
+        return testPath;
+      }
+    }
+    if (testDir === ".") return null;
+
+    const recursiveMatch = this.findPytestMatchRecursive(
+      path.join(search.cwd, testDir),
+      pattern,
+      search.basename,
+      MAX_PYTEST_RECURSE_DEPTH,
+    );
+    if (recursiveMatch) this.log(`Found test file (recursive): ${recursiveMatch}`);
+    return recursiveMatch;
+  }
+
+  private findNamedTestFile(
+    search: TestFileSearch,
+    testFilename: string,
+    testDir: string,
+  ): string | null {
+    const { sourceDir, cwd, relDir } = search;
+    const searchPaths = [
+      path.join(sourceDir, testFilename),
+      path.join(sourceDir, "__tests__", testFilename),
+      ...(relDir
+        ? [
+            path.join(cwd, "tests", relDir, testFilename),
+            path.join(cwd, "__tests__", relDir, testFilename),
+          ]
+        : []),
+      path.join(cwd, "tests", testFilename),
+      path.join(cwd, "__tests__", testFilename),
+      ...this.sourceRootMirroredCandidates(sourceDir, cwd, testDir, testFilename),
+    ];
+    const testPath = searchPaths.find((candidate) => fs.existsSync(candidate));
+    if (testPath === undefined) return null;
+    this.log(`Found test file: ${testPath}`);
+    return testPath;
   }
 
   getTestRunTarget(
@@ -649,63 +1038,41 @@ export class TestRunnerClient {
         );
       }
 
-      let parsed: TestResult;
-      switch (runner) {
-        case "vitest":
-          parsed = this.parseVitestOutput(stdout, stderr, absoluteTestFile, cwd, runner);
-          break;
-        case "jest":
-          parsed = this.parseJestOutput(stdout, stderr, absoluteTestFile, cwd, runner);
-          break;
-        case "pytest":
-          parsed = this.parsePytestOutput(
-            stdout,
-            stderr,
-            result.status ?? 0,
-            absoluteTestFile,
-            cwd,
-            runner,
-          );
-          break;
-        case "phpunit":
-          parsed = this.parsePhpunitOutput(
-            stdout,
-            stderr,
-            result.status ?? 0,
-            absoluteTestFile,
-            runner,
-          );
-          break;
-        case "mix":
-          parsed = this.parseMixTestOutput(
-            stdout,
-            stderr,
-            result.status ?? 0,
-            absoluteTestFile,
-            runner,
-          );
-          break;
-        default:
-          parsed = this.parseGenericRunnerOutput(
-            stdout,
-            stderr,
-            result.status ?? 0,
-            absoluteTestFile,
-            runner,
-          );
-          break;
-      }
-
+      const parsed = this.parseRunnerOutput(runner, {
+        stdout,
+        stderr,
+        exitCode: result.status ?? 0,
+        testFile: absoluteTestFile,
+        cwd,
+      });
       this.recordResult(cwd, runner, absoluteTestFile, parsed);
       return parsed;
-    } catch (err: any) {
-      this.log(`Run error: ${err.message}`);
-      return this.emptyResult(absoluteTestFile, "", runner, err.message);
+    } catch (err) {
+      const message = isObjectRecord(err) && isString(err.message) ? err.message : undefined;
+      this.log(`Run error: ${String(message)}`);
+      return this.emptyResult(absoluteTestFile, "", runner, message);
     }
   }
 
   hasTestFile(sourceFilePath: string, cwd: string): boolean {
     return this.findTestFile(sourceFilePath, cwd) !== null;
+  }
+
+  private parseRunnerOutput(runner: string, run: RunnerOutput): TestResult {
+    const { stdout, stderr, exitCode, testFile, cwd } = run;
+    switch (runner) {
+      case "vitest":
+      case "jest":
+        return this.parseJsonTestOutput(run, runner);
+      case "pytest":
+        return this.parsePytestOutput(stdout, stderr, exitCode, testFile, cwd, runner);
+      case "phpunit":
+        return this.parsePhpunitOutput(stdout, stderr, exitCode, testFile, runner);
+      case "mix":
+        return this.parseMixTestOutput(stdout, stderr, exitCode, testFile, runner);
+      default:
+        return this.parseGenericRunnerOutput(stdout, stderr, exitCode, testFile, runner);
+    }
   }
 
   suggestTestFiles(
@@ -729,138 +1096,57 @@ export class TestRunnerClient {
     return results;
   }
 
-  private parseJsonTestOutput(
-    stdout: string,
-    stderr: string,
-    testFile: string,
-    cwd: string,
-    runner: string,
-  ): TestResult {
-    interface JsonResult {
-      numPassedTests: number;
-      numFailedTests: number;
-      numSkippedTests?: number;
-      numPendingTests?: number;
-      numTodoTests?: number;
-      testResults?: Array<{
-        name: string;
-        status: string;
-        message?: string;
-        startTime?: number;
-        endTime?: number;
-        assertionResults?: Array<{
-          status: string;
-          title: string;
-          duration?: number | null;
-          failureMessages?: string[];
-          location?: { line: number; column: number };
-        }>;
-      }>;
-    }
-
+  private parseJsonTestOutput(run: RunnerOutput, runner: string): TestResult {
+    const { testFile, cwd, exitCode } = run;
+    let json: LspBoundaryValue;
     try {
-      const json: JsonResult = JSON.parse(stdout);
-      const failures: TestFailure[] = [];
-
-      for (const suite of json.testResults || []) {
-        if (suite.status === "failed" && suite.assertionResults) {
-          for (const test of suite.assertionResults) {
-            if (test.status === "failed") {
-              failures.push({
-                name: test.title,
-                message: test.failureMessages?.[0] || suite.message || "Test failed",
-                location: test.location
-                  ? `${path.relative(cwd, testFile)}:${test.location.line}`
-                  : undefined,
-                stack: this.truncateStack(test.failureMessages?.join("\n")),
-              });
-            }
-          }
-        }
-      }
-
-      return {
-        file: testFile,
-        sourceFile: "",
-        runner,
-        passed: json.numPassedTests || 0,
-        failed: json.numFailedTests || 0,
-        skipped: Math.max(
-          json.numSkippedTests ?? 0,
-          (json.numPendingTests || 0) + (json.numTodoTests || 0),
-        ),
-        failures,
-        duration: this.jsonRunDurationMs(json.testResults),
-      };
-    } catch (err) {
-      void err;
-      const failed = stdout.includes("FAIL") || stderr.includes("FAIL");
-      return this.emptyResult(
-        testFile,
-        "",
-        runner,
-        failed ? "Tests failed (could not parse output)" : undefined,
-      );
+      json = JSON.parse(run.stdout);
+    } catch {
+      return this.emptyResult(testFile, "", runner, unparsedJsonReportError(run, runner));
     }
+    if (!isJsonTestReport(json)) {
+      return this.emptyResult(testFile, "", runner, unparsedJsonReportError(run, runner));
+    }
+
+    const suites = (json.testResults ?? []).flatMap(decodeJsonSuite);
+    const failed = json.numFailedTests ?? 0;
+    return {
+      file: testFile,
+      sourceFile: "",
+      runner,
+      passed: json.numPassedTests ?? 0,
+      failed,
+      skipped: Math.max(
+        json.numSkippedTests ?? 0,
+        (json.numPendingTests ?? 0) + (json.numTodoTests ?? 0),
+      ),
+      failures: suites.flatMap((suite) => this.jsonSuiteFailures(suite, testFile, cwd)),
+      duration: this.jsonRunDurationMs(suites),
+      error:
+        exitCode !== 0 && failed === 0 ? `Runner ${runner} exited with ${exitCode}` : undefined,
+    };
   }
 
-  private jsonRunDurationMs(
-    suites:
-      | Array<{
-          startTime?: number;
-          endTime?: number;
-          assertionResults?: Array<{ duration?: number | null }>;
-        }>
-      | undefined,
-  ): number | undefined {
-    let minStart = Number.POSITIVE_INFINITY;
-    let maxEnd = Number.NEGATIVE_INFINITY;
-    let assertionTotal = 0;
-    for (const suite of suites || []) {
-      if (
-        isFiniteNumber(suite.startTime) &&
-        Number.isFinite(suite.startTime) &&
-        isFiniteNumber(suite.endTime) &&
-        Number.isFinite(suite.endTime)
-      ) {
-        minStart = Math.min(minStart, suite.startTime);
-        maxEnd = Math.max(maxEnd, suite.endTime);
-      }
-      for (const assertion of suite.assertionResults || []) {
-        if (
-          isFiniteNumber(assertion.duration) &&
-          Number.isFinite(assertion.duration) &&
-          assertion.duration > 0
-        ) {
-          assertionTotal += assertion.duration;
-        }
-      }
-    }
-    const span = maxEnd - minStart;
+  private jsonSuiteFailures(suite: JsonSuite, testFile: string, cwd: string): TestFailure[] {
+    if (suite.status !== "failed") return [];
+    return suite.assertions
+      .filter((test) => test.status === "failed")
+      .map((test) => ({
+        name: test.title,
+        message: (test.failureMessages[0] ?? "") || (suite.message ?? "") || "Test failed",
+        location:
+          test.line === undefined ? undefined : `${path.relative(cwd, testFile)}:${test.line}`,
+        stack: this.truncateStack(test.failureMessages.join("\n")),
+      }));
+  }
+
+  private jsonRunDurationMs(suites: readonly JsonSuite[]): number | undefined {
+    const span = jsonSuiteSpanMs(suites);
     if (Number.isFinite(span) && span > 0) return Math.round(span);
+    const assertionTotal = jsonAssertionTotalMs(suites);
     if (assertionTotal > 0) return Math.round(assertionTotal);
     if (Number.isFinite(span) && span === 0) return 0;
     return undefined;
-  }
-
-  private parseVitestOutput(
-    stdout: string,
-    stderr: string,
-    testFile: string,
-    cwd: string,
-    runner: string,
-  ): TestResult {
-    return this.parseJsonTestOutput(stdout, stderr, testFile, cwd, runner);
-  }
-
-  private parseJestOutput(
-    stdout: string,
-    stderr: string,
-    testFile: string,
-    cwd: string,
-    runner: string,
-  ): TestResult {
-    return this.parseJsonTestOutput(stdout, stderr, testFile, cwd, runner);
   }
 
   private parsePytestOutput(
@@ -875,8 +1161,8 @@ export class TestRunnerClient {
     const output = `${stdout}\n${stderr}`;
 
     const summaryMatch =
-      output.match(/(\d+)\s+passed?.*?(\d+)\s+failed.*?in\s+([\d.]+)s/i) ||
-      output.match(/(\d+)\s+passed.*?in\s+([\d.]+)s/i);
+      /(\d+)\s+passed?.*?(\d+)\s+failed.*?in\s+([\d.]+)s/i.exec(output) ??
+      /(\d+)\s+passed.*?in\s+([\d.]+)s/i.exec(output);
 
     let passed = 0;
     let failed = 0;
@@ -884,10 +1170,10 @@ export class TestRunnerClient {
     let duration: number | undefined;
 
     if (summaryMatch) {
-      const passedMatch = output.match(/(\d+)\s+passed/);
-      const failedMatch = output.match(/(\d+)\s+failed/);
-      const skippedMatch = output.match(/(\d+)\s+skipped/);
-      const durationMatch = output.match(/in\s+([\d.]+)s/);
+      const passedMatch = /(\d+)\s+passed/.exec(output);
+      const failedMatch = /(\d+)\s+failed/.exec(output);
+      const skippedMatch = /(\d+)\s+skipped/.exec(output);
+      const durationMatch = /in\s+([\d.]+)s/.exec(output);
 
       passed = passedMatch ? parseInt(passedMatch[1], 10) : 0;
       failed = failedMatch ? parseInt(failedMatch[1], 10) : 0;
@@ -933,60 +1219,11 @@ export class TestRunnerClient {
     runner: string,
   ): TestResult {
     const output = `${stdout}\n${stderr}`;
-    let passed = 0;
-    let failed = 0;
-    let skipped = 0;
-
-    const okMatch = output.match(/OK\s*\((\d+)\s+tests?,\s*\d+\s+assertions?\)/i);
-    if (okMatch) {
-      passed = Number.parseInt(okMatch[1], 10);
-    } else {
-      const testsMatch = output.match(/Tests:\s*(\d+)/i);
-      const failuresMatch = output.match(/Failures:\s*(\d+)/i);
-      const errorsMatch = output.match(/Errors:\s*(\d+)/i);
-      const skippedMatch = output.match(/Skipped:\s*(\d+)/i);
-
-      const total = testsMatch ? Number.parseInt(testsMatch[1], 10) : 0;
-      const failures = failuresMatch ? Number.parseInt(failuresMatch[1], 10) : 0;
-      const errors = errorsMatch ? Number.parseInt(errorsMatch[1], 10) : 0;
-      skipped = skippedMatch ? Number.parseInt(skippedMatch[1], 10) : 0;
-      failed = failures + errors;
-      passed = Math.max(0, total - failed - skipped);
-    }
-
-    const failures: TestFailure[] = [];
-    const failureRegex = /^\d+\)\s+(\S+)/gm;
-    let match;
-    while ((match = failureRegex.exec(output)) !== null) {
-      failures.push({ name: match[1], message: match[1] });
-    }
-
-    let duration: number | undefined;
-    const clockMatch = output.match(/^Time:\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?/im);
-    if (clockMatch) {
-      const hours = clockMatch[1] ? Number.parseInt(clockMatch[1], 10) : 0;
-      const minutes = Number.parseInt(clockMatch[2], 10);
-      const seconds = Number.parseInt(clockMatch[3], 10);
-      const millis = clockMatch[4] ? Number.parseInt(clockMatch[4].padEnd(3, "0"), 10) : 0;
-      duration = ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
-    } else {
-      const legacyMatch = output.match(
-        /^Time:\s*([\d.]+)\s*(seconds?|s|ms|milliseconds?|minutes?)\b/im,
-      );
-      if (legacyMatch) {
-        const value = Number.parseFloat(legacyMatch[1]);
-        const unit = legacyMatch[2].toLowerCase();
-        const scale =
-          unit.startsWith("ms") || unit.startsWith("milli")
-            ? 1
-            : unit.startsWith("min")
-              ? 60_000
-              : 1000;
-        if (Number.isFinite(value) && value > 0) {
-          duration = Math.round(value * scale);
-        }
-      }
-    }
+    const { passed, failed, skipped } = phpunitCounts(output);
+    const failures: TestFailure[] = [...output.matchAll(/^\d+\)\s+(\S+)/gm)].map((match) => ({
+      name: match[1],
+      message: match[1],
+    }));
 
     return {
       file: testFile,
@@ -996,7 +1233,7 @@ export class TestRunnerClient {
       failed,
       skipped,
       failures,
-      duration,
+      duration: phpunitDurationMs(output),
       error: exitCode !== 0 && passed === 0 && failed === 0 ? "PHPUnit runner error" : undefined,
     };
   }
@@ -1014,9 +1251,10 @@ export class TestRunnerClient {
     let skipped = 0;
     let duration: number | undefined;
 
-    const summaryMatch = output.match(
-      /(\d+)\s+tests?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+excluded)?(?:,\s*(\d+)\s+skipped)?/i,
-    );
+    const summaryMatch =
+      /(\d+)\s+tests?,\s*(\d+)\s+failures?(?:,\s*(\d+)\s+excluded)?(?:,\s*(\d+)\s+skipped)?/i.exec(
+        output,
+      );
     if (summaryMatch) {
       const total = Number.parseInt(summaryMatch[1], 10);
       failed = Number.parseInt(summaryMatch[2], 10);
@@ -1026,7 +1264,7 @@ export class TestRunnerClient {
       passed = Math.max(0, total - failed - skipped);
     }
 
-    const durationMatch = output.match(/Finished in\s+([\d.]+)\s+seconds?/i);
+    const durationMatch = /Finished in\s+([\d.]+)\s+seconds?/i.exec(output);
     if (durationMatch) {
       duration = Math.round(Number.parseFloat(durationMatch[1]) * 1000);
     }
@@ -1075,21 +1313,22 @@ export class TestRunnerClient {
   }
 
   private parseGoDuration(output: string): number | undefined {
-    const goSummary = output.match(/ok\s+\S+\s+([\d.]+)s/m);
+    const goSummary = /ok\s+\S+\s+([\d.]+)s/m.exec(output);
     if (!goSummary) return undefined;
     return toMeasuredDurationMs(Number.parseFloat(goSummary[1]) * 1000);
   }
 
   private parseCargoDuration(output: string): number | undefined {
-    const cargoTime = output.match(/^test result:.*?;\s*finished in\s+([\d.]+)\s*s\b/im);
+    const cargoTime = /^test result:.*?;\s*finished in\s+([\d.]+)\s*s\b/im.exec(output);
     if (!cargoTime) return undefined;
     return toMeasuredDurationMs(Number.parseFloat(cargoTime[1]) * 1000);
   }
 
   private parseDotnetDuration(output: string): number | undefined {
-    const dotnetTime = output.match(
-      /Failed:\s*\d+,\s*Passed:\s*\d+,\s*Skipped:\s*\d+,\s*Total:\s*\d+,\s*Duration:\s*([^\r\n-]+)/i,
-    );
+    const dotnetTime =
+      /Failed:\s*\d+,\s*Passed:\s*\d+,\s*Skipped:\s*\d+,\s*Total:\s*\d+,\s*Duration:\s*([^\r\n-]+)/i.exec(
+        output,
+      );
     if (!dotnetTime) return undefined;
     if (/^\s*</.test(dotnetTime[1])) return 0;
     let total = 0;
@@ -1126,8 +1365,8 @@ export class TestRunnerClient {
   }
 
   private parseRspecDuration(output: string): number | undefined {
-    const rspecTime = output.match(
-      /^Finished in\s+(?:([\d.]+)\s+minutes?\s+)?([\d.]+)\s+seconds?/im,
+    const rspecTime = /^Finished in\s+(?:([\d.]+)\s+minutes?\s+)?([\d.]+)\s+seconds?/im.exec(
+      output,
     );
     if (!rspecTime) return undefined;
     const minutes = rspecTime[1] ? Number.parseFloat(rspecTime[1]) : 0;
@@ -1135,7 +1374,7 @@ export class TestRunnerClient {
   }
 
   private parseMinitestDuration(output: string): number | undefined {
-    const minitestTime = output.match(/^Finished in\s+([\d.]+)s\s*,/im);
+    const minitestTime = /^Finished in\s+([\d.]+)s\s*,/im.exec(output);
     if (!minitestTime) return undefined;
     return toMeasuredDurationMs(Number.parseFloat(minitestTime[1]) * 1000);
   }
@@ -1148,155 +1387,42 @@ export class TestRunnerClient {
     runner: string,
   ): TestResult {
     const output = `${stdout}\n${stderr}`;
-    const lower = output.toLowerCase();
-
-    let passed = 0;
-    let failed = 0;
-    let skipped = 0;
-    let matched = false;
     const duration = this.parseGenericRunnerDuration(output, runner);
-
-    const cargoSummary = output.match(
-      /test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;/i,
+    const counts = genericSummaryCounts(output);
+    const goFailNames = [...output.matchAll(/--- FAIL:[^\S\n]+([^\s(]+)/g)].map((match) =>
+      match[1].trim(),
     );
-    if (cargoSummary) {
-      passed = Number.parseInt(cargoSummary[1], 10);
-      failed = Number.parseInt(cargoSummary[2], 10);
-      skipped = Number.parseInt(cargoSummary[3], 10);
-      matched = true;
-    }
-
-    const dotnetSummary = output.match(/Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+)/i);
-    if (dotnetSummary) {
-      failed = Number.parseInt(dotnetSummary[1], 10);
-      passed = Number.parseInt(dotnetSummary[2], 10);
-      skipped = Number.parseInt(dotnetSummary[3], 10);
-      matched = true;
-    }
-
-    const mavenLines = [
-      ...output.matchAll(
-        /^.*?Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+).*$/gim,
-      ),
-    ];
-    const mavenAggregates = mavenLines.filter((line) => !/Time elapsed:/i.test(line[0]));
-    const mavenScored = mavenAggregates.length > 0 ? mavenAggregates : mavenLines;
-    if (mavenScored.length > 0) {
-      let total = 0;
-      let mavenFailed = 0;
-      let mavenSkipped = 0;
-      for (const line of mavenScored) {
-        total += Number.parseInt(line[1], 10);
-        mavenFailed += Number.parseInt(line[2], 10) + Number.parseInt(line[3], 10);
-        mavenSkipped += Number.parseInt(line[4], 10);
-      }
-      failed = mavenFailed;
-      skipped = mavenSkipped;
-      passed = Math.max(0, total - failed - skipped);
-      matched = true;
-    }
-
-    const rspecSummary = output.match(/(\d+)\s+examples?,\s+(\d+)\s+failures?/i);
-    if (rspecSummary) {
-      const total = Number.parseInt(rspecSummary[1], 10);
-      failed = Number.parseInt(rspecSummary[2], 10);
-      passed = Math.max(0, total - failed);
-      matched = true;
-    }
-
-    const minitestSummary = output.match(
-      /(\d+)\s+runs?,\s+\d+\s+assertions?,\s+(\d+)\s+failures?,\s+(\d+)\s+errors?/i,
-    );
-    if (minitestSummary) {
-      const total = Number.parseInt(minitestSummary[1], 10);
-      const failures = Number.parseInt(minitestSummary[2], 10);
-      const errors = Number.parseInt(minitestSummary[3], 10);
-      failed = failures + errors;
-      passed = Math.max(0, total - failed);
-      matched = true;
-    }
-
-    const gradleSummary = output.match(/(\d+)\s+tests? completed,\s+(\d+)\s+failed/i);
-    if (gradleSummary) {
-      const total = Number.parseInt(gradleSummary[1], 10);
-      failed = Number.parseInt(gradleSummary[2], 10);
-      passed = Math.max(0, total - failed);
-      matched = true;
-    }
-
-    const goFailNames = [...output.matchAll(/--- FAIL:[^\S\n]+([^\s(]+)/g)];
-    const goFailNameSet = new Set(goFailNames.map((m) => m[1].trim()));
-    const goTopLevelFailCount = goFailNames.filter((m) => {
-      const name = m[1].trim();
-      const slash = name.indexOf("/");
-      return slash === -1 || !goFailNameSet.has(name.slice(0, slash));
-    }).length;
-    if (runner === "go") {
-      const goFailPackage = /^FAIL(?![^\n]*\[(?:build|setup) failed\])[^\S\n]+\S+/m.test(output);
-      const goOkPackages = [...output.matchAll(/^ok[^\S\n]+\S+[^\S\n]+[\d.]+s/gm)];
-      if (goFailNames.length > 0 || goFailPackage) {
-        failed = Math.max(failed, goTopLevelFailCount || 1);
-        matched = true;
-      }
-      if (goOkPackages.length > 0) {
-        passed = Math.max(passed, goOkPackages.length);
-        matched = true;
-      }
-    }
-
-    const failures: TestFailure[] = [];
-    for (const m of goFailNames.slice(0, 5)) {
-      failures.push({ name: m[1].trim(), message: m[1].trim() });
-    }
-    const otherNames = [
-      ...output.matchAll(/^[^\S\n]*FAILED[^\S\n]+(\S.*)$/gm),
-      ...output.matchAll(/^[^\S\n]*Failure:[^\S\n]+(\S.*)$/gm),
-    ];
-    for (const m of otherNames) {
-      if (failures.length >= 5) break;
-      failures.push({ name: m[1].trim(), message: m[1].trim() });
-    }
+    if (runner === "go") applyGoPackageCounts(counts, output, goFailNames);
 
     const runnerError =
-      exitCode !== 0 && !matched && goFailNames.length === 0 && lower.includes("error")
+      exitCode !== 0 &&
+      !counts.matched &&
+      goFailNames.length === 0 &&
+      output.toLowerCase().includes("error")
         ? `Runner ${runner} exited with ${exitCode}`
         : undefined;
-
-    if (runnerError) {
-      failures.length = 0;
-    }
-
-    if (exitCode !== 0 && failed === 0 && !runnerError) {
-      failed = 1;
-    }
-
-    if (passed === 0 && failed === 0 && skipped === 0 && exitCode === 0) {
-      passed = 1;
-    }
-
-    if (failures.length === 0 && failed > 0) {
-      const firstLine =
-        output
-          .split("\n")
-          .find((l) => /fail|error|exception/i.test(l))
-          ?.trim()
-          .slice(0, 300) || `Tests failed for runner ${runner}`;
-      failures.push({ name: `${runner} failure`, message: firstLine });
+    const failures = runnerError ? [] : genericFailureEntries(output, goFailNames);
+    settleGenericCounts(counts, exitCode, runnerError);
+    if (failures.length === 0 && counts.failed > 0) {
+      failures.push({
+        name: `${runner} failure`,
+        message: genericFallbackFailureMessage(output, runner),
+      });
     }
 
     this.log(
       runnerError
         ? `Generic runner ${runner}: never started (${runnerError})`
-        : `Generic runner ${runner}: ran (matched=${matched}, passed=${passed}, failed=${failed}, failures=${failures.length})`,
+        : `Generic runner ${runner}: ran (matched=${counts.matched}, passed=${counts.passed}, failed=${counts.failed}, failures=${failures.length})`,
     );
 
     return {
       file: testFile,
       sourceFile: "",
       runner,
-      passed,
-      failed,
-      skipped,
+      passed: counts.passed,
+      failed: counts.failed,
+      skipped: counts.skipped,
       failures,
       duration,
       error: runnerError,

@@ -1,7 +1,8 @@
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { installConsoleGuard, withConsoleCaptureWindows } from "../clients/extension-log.ts";
 import { wireUserNotifier } from "../clients/user-notify.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { type HostPorts } from "../clients/host-ports.ts";
 import { AstGrepClient } from "../clients/ast-grep-client.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
@@ -39,7 +40,7 @@ import {
 } from "./widget-status.ts";
 
 export interface ActivationState {
-  ownEventCtx: any;
+  ownEventCtx: ExtensionContext | undefined;
   renderInvalidator: (() => void) | undefined;
   lensEnabled: boolean;
   contextInjectionEnabled: boolean;
@@ -48,6 +49,7 @@ export interface ActivationState {
   widgetMountFailureLogged: boolean;
   pendingForkSnapshot: PersistedWidgetState | undefined;
   pendingForkReadGuard: PersistedReadGuardState | undefined;
+  sessionToken: number;
 }
 
 export interface ExtensionActivation {
@@ -64,7 +66,7 @@ export interface ExtensionActivation {
     name: string,
     editedFilePath?: string,
   ) => ReturnType<typeof resolvePiLensFlagWithSource>["source"];
-  readonly rememberOwnEventCtx: (ctx: any) => void;
+  readonly rememberOwnEventCtx: (ctx: ExtensionContext | undefined) => void;
   readonly refreshCtxDerivedPlumbing: () => void;
   readonly updateLspStatus: LspStatusUpdaters["updateLspStatus"];
   readonly captureLspStatusRepaint: LspStatusUpdaters["captureLspStatusRepaint"];
@@ -73,13 +75,8 @@ export interface ExtensionActivation {
   readonly updateRuntimeIdentityFromCtx: (ctx: RuntimeValue) => void;
 }
 
-export function createActivation(
-  hostPi: ExtensionAPI,
-  runtime: RuntimeCoordinator,
-): ExtensionActivation {
-  const pi = withConsoleCaptureWindows(hostPi);
-  const contextInjectionHistory = new ContextInjectionHistory<{ role: string; content: unknown }>();
-  const activationState: ActivationState = {
+function initialActivationState(): ActivationState {
+  return {
     ownEventCtx: undefined,
     renderInvalidator: undefined,
     lensEnabled: false,
@@ -89,8 +86,101 @@ export function createActivation(
     widgetMountFailureLogged: false,
     pendingForkSnapshot: undefined,
     pendingForkReadGuard: undefined,
+    sessionToken: 0,
   };
-  const rememberOwnEventCtx = (ctx: any): void => {
+}
+
+function createCtxDerivedPlumbingRefresher(
+  hostPorts: HostPorts,
+  activationState: ActivationState,
+): () => void {
+  return () => {
+    wireUserNotifier(hostPorts);
+    const getLiveEmit = () => ({
+      emit: (channel: string, payload: HostValue) => {
+        hostPorts.emit.bus(channel, payload);
+      },
+      ctx: activationState.ownEventCtx,
+    });
+    initLensEventsGetter(getLiveEmit);
+    wireBusEmitterGetter(getLiveEmit);
+    wireDiagnosticsBusEmitterGetter(getLiveEmit);
+    wireDispositionBusEmitterGetter(getLiveEmit);
+    wireFormatEventsBusEmitterGetter(getLiveEmit);
+    setRenderCallback(() => {
+      hostPorts.render.invalidate();
+    });
+  };
+}
+
+function registerLensFlags(pi: ExtensionAPI): void {
+  for (const spec of LENS_FLAGS) {
+    pi.registerFlag(spec.name, {
+      description: spec.description,
+      type: "boolean",
+      default: spec.default,
+    });
+  }
+}
+
+function createLensFlagResolvers(pi: ExtensionAPI, runtime: RuntimeCoordinator) {
+  const globalConfig = loadPiLensGlobalConfig();
+  const resolveWithSource = (name: string, editedFilePath?: string) =>
+    resolvePiLensFlagWithSource(
+      name,
+      pi.getFlag(name),
+      globalConfig,
+      loadPiLensProjectConfig(runtime.projectRoot),
+      editedFilePath,
+      runtime.projectRoot,
+    );
+  function getLensFlag(name: string, editedFilePath?: string): boolean | string | undefined {
+    return resolvePiLensFlag(
+      name,
+      pi.getFlag(name),
+      globalConfig,
+      loadPiLensProjectConfig(runtime.projectRoot),
+      editedFilePath,
+      runtime.projectRoot,
+    );
+  }
+  function getLensFlagSource(
+    name: string,
+    editedFilePath?: string,
+  ): ReturnType<typeof resolvePiLensFlagWithSource>["source"] {
+    return resolveWithSource(name, editedFilePath).source;
+  }
+  return { globalConfig, getLensFlag, getLensFlagSource };
+}
+
+function registerReadBridgeOnce(
+  runtime: RuntimeCoordinator,
+  getLensFlag: (name: string) => boolean | string | undefined,
+): void {
+  processState.readBridgeGetFlag = getLensFlag;
+  if (processState.readBridgeRegistered) return;
+  processState.readBridgeRegistered = true;
+  registerReadBridge({
+    getReadGuard: () => runtime.readGuard,
+    getTurnIndex: () => runtime.turnIndex,
+    peekWriteIndex: () => runtime.peekWriteIndex(),
+    isRecordable(filePath: string): boolean {
+      if (processState.readBridgeGetFlag?.("no-read-guard")) return false;
+      if (isPathIgnoredByProject(filePath, runtime.projectRoot, false)) return false;
+      if (isExternalOrVendorFile(filePath, runtime.projectRoot)) return false;
+      return true;
+    },
+  });
+}
+
+export function createActivation(
+  hostPi: ExtensionAPI,
+  runtime: RuntimeCoordinator,
+): ExtensionActivation {
+  const pi = withConsoleCaptureWindows(hostPi);
+  const contextInjectionHistory = new ContextInjectionHistory<{ role: string; content: unknown }>();
+  const activationState = initialActivationState();
+  const rememberOwnEventCtx = (ctx: ExtensionContext | undefined): void => {
     if (!ctx) return;
     activationState.ownEventCtx = ctx;
     rememberEventCtx(ctx);
@@ -102,23 +192,10 @@ export function createActivation(
   });
   installConsoleGuard();
   initI18n(pi);
-  const refreshCtxDerivedPlumbing = (): void => {
-    wireUserNotifier(hostPorts);
-    const getLiveEmit = () => ({
-      emit: hostPorts.emit.bus,
-      ctx: activationState.ownEventCtx,
-    });
-    initLensEventsGetter(getLiveEmit);
-    wireBusEmitterGetter(getLiveEmit);
-    wireDiagnosticsBusEmitterGetter(getLiveEmit);
-    wireDispositionBusEmitterGetter(getLiveEmit);
-    wireFormatEventsBusEmitterGetter(getLiveEmit);
-    setRenderCallback(() => hostPorts.render.invalidate());
-  };
+  const refreshCtxDerivedPlumbing = createCtxDerivedPlumbingRefresher(hostPorts, activationState);
   refreshCtxDerivedPlumbing();
   wireAgentNudgeSubscriber({
-    // SAFETY: The Pi host event bus supports the subscriber method shape consumed by this adapter.
-    events: pi.events as Parameters<typeof wireAgentNudgeSubscriber>[0]["events"],
+    events: pi.events,
     getReadGuard: () => runtime.readGuard,
     dbg,
   });
@@ -131,61 +208,12 @@ export function createActivation(
     getRegisteredTools: () => pi.getAllTools().map((tool) => tool.name),
   });
 
+  registerLensFlags(pi);
+  const { globalConfig, getLensFlag, getLensFlagSource } = createLensFlagResolvers(pi, runtime);
   const { updateLspStatus, captureLspStatusRepaint } = createLspStatusUpdaters(getLensFlag);
 
-  for (const spec of LENS_FLAGS) {
-    pi.registerFlag(spec.name, {
-      description: spec.description,
-      type: "boolean",
-      default: spec.default,
-    });
-  }
-
-  const globalConfig = loadPiLensGlobalConfig();
-  function getLensFlag(name: string, editedFilePath?: string): boolean | string | undefined {
-    const projectConfig = loadPiLensProjectConfig(runtime.projectRoot);
-    return resolvePiLensFlag(
-      name,
-      pi.getFlag(name),
-      globalConfig,
-      projectConfig,
-      editedFilePath,
-      runtime.projectRoot,
-    );
-  }
-
-  function getLensFlagSource(
-    name: string,
-    editedFilePath?: string,
-  ): ReturnType<typeof resolvePiLensFlagWithSource>["source"] {
-    const projectConfig = loadPiLensProjectConfig(runtime.projectRoot);
-    return resolvePiLensFlagWithSource(
-      name,
-      pi.getFlag(name),
-      globalConfig,
-      projectConfig,
-      editedFilePath,
-      runtime.projectRoot,
-    ).source;
-  }
-
   activationState.lensEnabled = !getLensFlag("no-lens");
-
-  processState.readBridgeGetFlag = getLensFlag;
-  if (!processState.readBridgeRegistered) {
-    processState.readBridgeRegistered = true;
-    registerReadBridge({
-      getReadGuard: () => runtime.readGuard,
-      getTurnIndex: () => runtime.turnIndex,
-      peekWriteIndex: () => runtime.peekWriteIndex(),
-      isRecordable(filePath: string): boolean {
-        if (processState.readBridgeGetFlag?.("no-read-guard")) return false;
-        if (isPathIgnoredByProject(filePath, runtime.projectRoot, false)) return false;
-        if (isExternalOrVendorFile(filePath, runtime.projectRoot)) return false;
-        return true;
-      },
-    });
-  }
+  registerReadBridgeOnce(runtime, getLensFlag);
   activationState.contextInjectionEnabled = !getLensFlag("no-lens-context");
   activationState.lensWidgetVisible = globalConfig?.widget?.visible !== false;
   activationState.widgetMountFailureLogged = false;

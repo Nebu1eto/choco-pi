@@ -1,5 +1,5 @@
 import { isString } from "@choco-pi/code-mode/value-guards";
-import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
+import { conditionalProperties, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { normalizeResponsesToolHistory } from "../../providers/openai-responses/tool-history.ts";
@@ -26,27 +26,26 @@ function validMetadata(value: BoundaryValue): boolean {
     value === undefined ||
     value === null ||
     (isRecord(value) &&
-      (value["turn_id"] === undefined || value["turn_id"] === null || isString(value["turn_id"])))
+      (value.turn_id === undefined || value.turn_id === null || isString(value.turn_id)))
   );
 }
 
 export function canonicalCompactionOutput(item: BoundaryValue): JsonObject | undefined {
-  if (!isRecord(item) || (item["type"] !== "compaction" && item["type"] !== "compaction_summary"))
+  if (!isRecord(item) || (item.type !== "compaction" && item.type !== "compaction_summary"))
     return undefined;
-  if (!isString(item["encrypted_content"]) || item["encrypted_content"].trim() === "")
-    return undefined;
-  if (item["id"] !== undefined && item["id"] !== null && !isString(item["id"])) return undefined;
-  if (!validMetadata(item["internal_chat_message_metadata_passthrough"])) return undefined;
-  const metadata = item["internal_chat_message_metadata_passthrough"];
+  if (!isString(item.encrypted_content) || item.encrypted_content.trim() === "") return undefined;
+  if (item.id !== undefined && item.id !== null && !isString(item.id)) return undefined;
+  if (!validMetadata(item.internal_chat_message_metadata_passthrough)) return undefined;
+  const metadata = item.internal_chat_message_metadata_passthrough;
   const metadataPassthrough = isRecord(metadata)
-    ? conditionalProperties(isString(metadata["turn_id"]), {
-        turn_id: metadata["turn_id"],
+    ? conditionalProperties(isString(metadata.turn_id), {
+        turn_id: metadata.turn_id,
       })
     : undefined;
   return {
     type: "compaction",
-    ...conditionalProperties(Boolean(isString(item["id"])), { id: item["id"] }),
-    encrypted_content: item["encrypted_content"],
+    ...conditionalProperties(isString(item.id), { id: item.id }),
+    encrypted_content: item.encrypted_content,
     ...conditionalProperties(Boolean(metadataPassthrough), {
       internal_chat_message_metadata_passthrough: metadataPassthrough,
     }),
@@ -122,15 +121,15 @@ function isContextualText(text: string): boolean {
 function retainedRealUserMessage(item: BoundaryValue): JsonObject | undefined {
   if (
     !isRecord(item) ||
-    (item["type"] !== undefined && item["type"] !== "message") ||
-    item["role"] !== "user" ||
-    !Array.isArray(item["content"])
+    (item.type !== undefined && item.type !== "message") ||
+    item.role !== "user" ||
+    !isBoundaryArray(item.content)
   )
     return undefined;
-  const content = item["content"].filter((part) => {
+  const content = item.content.filter((part) => {
     if (!isRecord(part)) return false;
-    if (part["type"] !== "input_text" || !isString(part["text"])) return true;
-    return !isHookPrompt(part["text"]) && !isContextualText(part["text"]);
+    if (part.type !== "input_text" || !isString(part.text)) return true;
+    return !isHookPrompt(part.text) && !isContextualText(part.text);
   });
   return content.length > 0
     ? { ...structuredClone(item), type: "message", content: structuredClone(content) }
@@ -146,16 +145,19 @@ function approxTokenCount(value: string): number {
 }
 
 function messageTextTokenCount(item: JsonObject): number {
-  if (!Array.isArray(item["content"])) return 0;
-  return item["content"].reduce((tokens, part) => {
+  const content = item.content;
+  if (!isBoundaryArray(content)) return 0;
+  let tokens = 0;
+  for (const part of content) {
     if (
       !isRecord(part) ||
-      (part["type"] !== "input_text" && part["type"] !== "output_text") ||
-      !isString(part["text"])
+      (part.type !== "input_text" && part.type !== "output_text") ||
+      !isString(part.text)
     )
-      return tokens;
-    return tokens + approxTokenCount(part["text"]);
-  }, 0);
+      continue;
+    tokens += approxTokenCount(part.text);
+  }
+  return tokens;
 }
 
 export function buildRemoteCompactionV2Window(
@@ -167,8 +169,8 @@ export function buildRemoteCompactionV2Window(
     .filter(
       (item) =>
         isRecord(item) &&
-        (item["type"] === undefined || item["type"] === "message") &&
-        (item["role"] === "user" || item["role"] === "developer" || item["role"] === "system"),
+        (item.type === undefined || item.type === "message") &&
+        (item.role === "user" || item.role === "developer" || item.role === "system"),
     )
     .map(retainedRealUserMessage)
     .filter((item): item is JsonObject => item !== undefined);

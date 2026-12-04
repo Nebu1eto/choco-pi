@@ -1,4 +1,5 @@
 import { compile, str } from "@earendil-works/pi-schema";
+import { errorMessage as formatErrorMessage } from "@choco-pi/shared/value-guards";
 
 export type BoundaryValue =
   | undefined
@@ -60,7 +61,7 @@ export function isBoundaryRecord(value: BoundaryValue): value is BoundaryRecord 
 }
 
 export function errorMessage(error: BoundaryValue): string {
-  return error instanceof Error ? error.message : String(error);
+  return formatErrorMessage(error);
 }
 
 export function errorCode(error: BoundaryValue): string | undefined {

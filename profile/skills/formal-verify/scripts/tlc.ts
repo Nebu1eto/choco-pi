@@ -18,6 +18,7 @@ import { ConfigError, type ModelConfig, readModelConfig, runConfig } from "./tlc
 import {
   EC,
   type TlcBreak,
+  type TlcPart,
   type TlcStats,
   type TlcTrace,
   completeRunProblem,
@@ -88,6 +89,10 @@ function positiveInt(
   return n;
 }
 
+function nonEmptyEnv(value: string | undefined): string | undefined {
+  return value === "" ? undefined : value;
+}
+
 function readOptions(argv: string[]): Options {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -113,7 +118,7 @@ function readOptions(argv: string[]): Options {
   return {
     spec: path.resolve(values.spec),
     config: path.resolve(values.config),
-    jar: values.jar ? path.resolve(values.jar) : process.env.CHOCO_PI_TLA2TOOLS || undefined,
+    jar: values.jar ? path.resolve(values.jar) : nonEmptyEnv(process.env.CHOCO_PI_TLA2TOOLS),
     toolsDir: path.resolve(values["tools-dir"] ?? defaultToolsDir(process.env)),
     maxStates: positiveInt("max-states", values["max-states"], DEFAULT_MAX_STATES, 2_000_000_000),
     timeoutMs: positiveInt("timeout-ms", values["timeout-ms"], DEFAULT_TIMEOUT_MS, 86_400_000),
@@ -134,79 +139,117 @@ const NO_STATS: TlcStats = { generated: undefined, distinct: undefined, depth: u
 
 const tail = (text: string) => text.trim().split("\n").slice(-20).join("\n");
 
-function classifyRun(
-  result: ProcessResult,
-): RunOutcome & { version: string | undefined; warnings: { code: number; text: string }[] } {
-  const none = { version: undefined, warnings: [] };
-  if (result.spawnError)
-    return {
-      ...none,
-      kind: "error",
-      message: `cannot start Java: ${result.spawnError}`,
-      stats: NO_STATS,
-    };
-  if (result.overflow)
-    return {
-      ...none,
-      kind: "error",
-      message: `TLC printed more than ${MAX_OUTPUT_BYTES} bytes; stopped it`,
-      stats: NO_STATS,
-    };
-  const { parts, malformed } = readMessages(result.stdout);
-  const stats = readStats(parts);
-  const extra = { version: readVersion(parts), warnings: readWarnings(parts) };
-  if (result.timedOut) return { ...extra, kind: "timeout", stats };
-  const fail = (message: string): RunOutcome & typeof extra => ({
-    ...extra,
-    kind: "error",
-    message: `${message}\n${tail(result.stdout + result.stderr)}`.trim(),
-    stats,
-  });
-  if (result.signal) return fail(`TLC was stopped by ${result.signal}`);
-  if (malformed) return fail(malformed);
-  const stderr = unexpectedStderr(result.stderr);
-  if (stderr.length) return fail(`TLC wrote to stderr: ${stderr.slice(0, 5).join(" | ")}`);
-  const failures = readFailures(parts);
-  if (failures.length) return { ...extra, kind: "error", message: failures.join("\n"), stats };
-  if (!hasMessage(parts, EC.TLC_FINISHED))
-    return fail(`TLC exited ${result.exitCode} without reporting that it finished`);
-  const ending = endingProblem(parts);
-  if (ending) return fail(ending);
-  let broke: TlcBreak | undefined;
-  try {
-    broke = readBreak(parts);
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
-  }
-  if (result.exitCode === 0) {
-    if (broke) return fail("TLC exited 0 but reported a violation");
-    if (!hasMessage(parts, EC.TLC_SUCCESS))
-      return fail("TLC exited 0 without reporting that model checking completed");
-    const problem = completeRunProblem(parts);
-    if (problem) return fail(problem);
-    return { ...extra, kind: "complete", stats };
-  }
+type RunExtras = { version: string | undefined; warnings: { code: number; text: string }[] };
+
+type ClassifiedRun = RunOutcome & RunExtras;
+
+type Judgement =
+  | { kind: "complete" }
+  | { kind: "violation"; broke: TlcBreak; trace: TlcTrace }
+  | { kind: "failures"; message: string }
+  | { kind: "problem"; message: string };
+
+function problem(message: string): Judgement {
+  return { kind: "problem", message };
+}
+
+function processStartFailure(result: ProcessResult): string | undefined {
+  if (result.spawnError) return `cannot start Java: ${result.spawnError}`;
+  if (result.overflow) return `TLC printed more than ${MAX_OUTPUT_BYTES} bytes; stopped it`;
+  return undefined;
+}
+
+function expectedExitCodes(broke: TlcBreak): readonly number[] {
+  if (broke.kind === "deadlock") return [11];
+  if (broke.kind === "temporal") return [13];
+  return [12, 13];
+}
+
+function judgeCleanExit(parts: readonly TlcPart[], broke: TlcBreak | undefined): Judgement {
+  if (broke) return problem("TLC exited 0 but reported a violation");
+  if (!hasMessage(parts, EC.TLC_SUCCESS))
+    return problem("TLC exited 0 without reporting that model checking completed");
+  const incomplete = completeRunProblem(parts);
+  if (incomplete) return problem(incomplete);
+  return { kind: "complete" };
+}
+
+function judgeViolationExit(
+  exitCode: number | null,
+  parts: readonly TlcPart[],
+  broke: TlcBreak | undefined,
+): Judgement {
   if (hasMessage(parts, EC.TLC_SUCCESS))
-    return fail(`TLC exited ${result.exitCode} but also reported that model checking completed`);
-  const expected =
-    broke?.kind === "deadlock"
-      ? result.exitCode === 11
-      : broke?.kind === "temporal"
-        ? result.exitCode === 13
-        : broke !== undefined && (result.exitCode === 12 || result.exitCode === 13);
-  if (!broke || !expected)
-    return fail(`TLC exited ${result.exitCode} with no violation this wrapper recognises`);
+    return problem(`TLC exited ${exitCode} but also reported that model checking completed`);
+  if (!broke || exitCode === null || !expectedExitCodes(broke).includes(exitCode))
+    return problem(`TLC exited ${exitCode} with no violation this wrapper recognises`);
   let trace: TlcTrace;
   try {
     trace = readTrace(parts);
   } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
+    return problem(error instanceof Error ? error.message : String(error));
   }
   if (trace.steps.length === 0)
-    return fail("TLC reported a violation without a counterexample trace");
+    return problem("TLC reported a violation without a counterexample trace");
   if (broke.kind === "temporal" && !trace.loop)
-    return fail("TLC reported a liveness violation without a loop");
-  return { ...extra, kind: "violation", broke, trace, stats };
+    return problem("TLC reported a liveness violation without a loop");
+  return { kind: "violation", broke, trace };
+}
+
+function judgeRun(
+  result: ProcessResult,
+  parts: readonly TlcPart[],
+  malformed: string | undefined,
+): Judgement {
+  if (result.signal) return problem(`TLC was stopped by ${result.signal}`);
+  if (malformed) return problem(malformed);
+  const stderr = unexpectedStderr(result.stderr);
+  if (stderr.length) return problem(`TLC wrote to stderr: ${stderr.slice(0, 5).join(" | ")}`);
+  const failures = readFailures(parts);
+  if (failures.length) return { kind: "failures", message: failures.join("\n") };
+  if (!hasMessage(parts, EC.TLC_FINISHED))
+    return problem(`TLC exited ${result.exitCode} without reporting that it finished`);
+  const ending = endingProblem(parts);
+  if (ending) return problem(ending);
+  let broke: TlcBreak | undefined;
+  try {
+    broke = readBreak(parts);
+  } catch (error) {
+    return problem(error instanceof Error ? error.message : String(error));
+  }
+  return result.exitCode === 0
+    ? judgeCleanExit(parts, broke)
+    : judgeViolationExit(result.exitCode, parts, broke);
+}
+
+function classifyRun(result: ProcessResult): ClassifiedRun {
+  const startFailure = processStartFailure(result);
+  if (startFailure) {
+    return {
+      version: undefined,
+      warnings: [],
+      kind: "error",
+      message: startFailure,
+      stats: NO_STATS,
+    };
+  }
+  const { parts, malformed } = readMessages(result.stdout);
+  const stats = readStats(parts);
+  const extra: RunExtras = { version: readVersion(parts), warnings: readWarnings(parts) };
+  if (result.timedOut) return { ...extra, kind: "timeout", stats };
+  const judgement = judgeRun(result, parts, malformed);
+  if (judgement.kind === "complete") return { ...extra, kind: "complete", stats };
+  if (judgement.kind === "violation") {
+    return { ...extra, kind: "violation", broke: judgement.broke, trace: judgement.trace, stats };
+  }
+  if (judgement.kind === "failures")
+    return { ...extra, kind: "error", message: judgement.message, stats };
+  return {
+    ...extra,
+    kind: "error",
+    message: `${judgement.message}\n${tail(result.stdout + result.stderr)}`.trim(),
+    stats,
+  };
 }
 
 type Group = { invariants: string[]; properties: string[]; deadlock: boolean };
@@ -260,9 +303,51 @@ const SANY_FAILURE =
 
 type Artifact = { name: string; text: string };
 
-async function check(options: Options): Promise<CheckResult> {
-  const deadline = Date.now() + options.timeoutMs;
-  const result: CheckResult = {
+type CheckRun = {
+  options: Options;
+  deadline: number;
+  result: CheckResult;
+  notes: Set<string>;
+  artifacts: Artifact[];
+  workspace: Workspace | undefined;
+  timedOut: boolean;
+  cut: boolean;
+};
+
+type TlcSession = {
+  java: string;
+  jvm: string[];
+  workspace: Workspace;
+  readable: (text: string) => string;
+};
+
+type RunStats = { generated: number; distinct: number; depth: number; seen: boolean };
+
+type Schedule = {
+  config: ModelConfig;
+  invariants: Map<string, RuleResult>;
+  properties: Map<string, RuleResult>;
+  deadlockOn: boolean;
+  deadlockDecided: boolean;
+  groups: Group[];
+  stats: RunStats;
+  runs: number;
+  completeRuns: number;
+};
+
+type LoopStep = "continue" | "stop";
+
+type Violation = {
+  run: CheckRun;
+  schedule: Schedule;
+  group: Group;
+  trace: TlcTrace;
+  steps: NonNullable<RuleResult["trace"]>;
+  reachedBound: boolean;
+};
+
+function emptyCheckResult(options: Options): CheckResult {
+  return {
     schema: 1,
     spec: options.spec,
     config: options.config,
@@ -276,280 +361,443 @@ async function check(options: Options): Promise<CheckResult> {
     errors: [],
     notes: [],
   };
-  const notes = new Set<string>();
-  const artifacts: Artifact[] = [];
-  let workspace: Workspace | undefined;
-  let timedOut = false;
-  let cut = false;
+}
+
+async function loadModelConfig(options: Options): Promise<ModelConfig> {
   try {
-    let config: ModelConfig;
-    try {
-      config = readModelConfig(await readFile(options.config, "utf8"));
-    } catch (error) {
-      if (error instanceof ConfigError) throw new UsageError(`${options.config}: ${error.message}`);
-      throw error;
-    }
-    const invariants = new Map<string, RuleResult>(
-      config.invariants.map((name) => [name, { name, status: "not_checked" }]),
-    );
-    const properties = new Map<string, RuleResult>(
-      config.properties.map((name) => [name, { name, status: "not_checked" }]),
-    );
-    result.invariants = [...invariants.values()];
-    result.properties = [...properties.values()];
-    if (properties.size) notes.add(FAIRNESS_NOTE);
-    const deadlockOn = !options.noDeadlock && config.checkDeadlock !== false;
-    if (options.noDeadlock) notes.add("Deadlock checking was turned off with --no-deadlock.");
-    else if (config.checkDeadlock === false)
-      notes.add("Deadlock checking was turned off by CHECK_DEADLOCK FALSE in the config.");
-    let deadlockDecided = !deadlockOn;
-
-    const jar = await resolveJar(options, notes);
-    result.tool.jarSha256 = jar.sha256;
-    const java = javaCommand(process.env);
-    const probe = await probeJava(java, process.env, deadline);
-    if ("error" in probe) throw new UsageError(probe.error);
-    result.tool.java = probe.version;
-    if (probe.major < MIN_JAVA_MAJOR) throw new UsageError(javaTooOld(probe.major));
-
-    workspace = await prepareWorkspace(options.spec);
-    const ws = workspace;
-    await writeFile(
-      path.join(ws.specDir, `${BOUND_MODULE}.tla`),
-      boundModule(ws.module, options.maxStates),
-    );
-    const jvm = [`-Djava.io.tmpdir=${path.join(ws.dir, "tmp")}`, "-cp", jar.path];
-    const realSpecDir = await realpath(ws.specDir);
-    const readable = (text: string) =>
-      text
-        .replaceAll(realSpecDir, path.dirname(options.spec))
-        .replaceAll(ws.specDir, path.dirname(options.spec));
-
-    const sany = await runProcess(java, [...jvm, "tla2sany.SANY", `${ws.module}.tla`], {
-      cwd: ws.specDir,
-      env: process.env,
-      deadline,
-      maxBytes: MAX_OUTPUT_BYTES,
-    });
-    const sanyText = readable(`${sany.stdout}${sany.stderr}`);
-    artifacts.push({ name: "sany.out", text: sanyText });
-    if (sany.timedOut) {
-      timedOut = true;
-    } else if (
-      sany.spawnError ||
-      sany.overflow ||
-      sany.exitCode !== 0 ||
-      SANY_FAILURE.test(sanyText) ||
-      !sanyText.includes(`Semantic processing of module ${ws.module}`)
-    ) {
-      result.errors.push(
-        `SANY could not parse ${options.spec}:\n${sany.spawnError ?? tail(sanyText)}`,
-      );
-      return result;
-    }
-
-    const groups: Group[] = timedOut
-      ? []
-      : [
-          {
-            invariants: [...config.invariants],
-            properties: [...config.properties],
-            deadlock: deadlockOn,
-          },
-        ];
-    const maxRuns = 2 * (config.invariants.length + config.properties.length) + 3;
-    const stats = { generated: 0, distinct: 0, depth: 0, seen: false };
-    let runs = 0;
-    let completeRuns = 0;
-    while (groups.length) {
-      const first = groups[0];
-      if (!first) break;
-      const group: Group = {
-        invariants: first.invariants.filter((n) => invariants.get(n)?.status === "not_checked"),
-        properties: first.properties.filter((n) => properties.get(n)?.status === "not_checked"),
-        deadlock: first.deadlock && !deadlockDecided,
-      };
-      if (runs > 0 && !group.invariants.length && !group.properties.length && !group.deadlock) {
-        groups.shift();
-        continue;
-      }
-      if (runs >= maxRuns) {
-        result.errors.push(`stopped after ${runs} TLC runs without settling every rule`);
-        break;
-      }
-      runs++;
-      const cfgName = `run-${runs}.cfg`;
-      const cfgText = runConfig(config, group.invariants, group.properties, BOUND_OPERATOR);
-      await writeFile(path.join(ws.dir, cfgName), cfgText);
-      const args = [
-        "-XX:+UseParallelGC",
-        `-XX:ParallelGCThreads=${GC_THREADS}`,
-        `-Xmx${options.heapMb}m`,
-        ...jvm,
-        "tlc2.TLC",
-        "-tool",
-        "-workers",
-        String(options.workers),
-        "-fp",
-        "0",
-        "-lncheck",
-        "final",
-        ...(group.deadlock ? [] : ["-deadlock"]),
-        "-metadir",
-        path.join(ws.dir, `meta-${runs}`),
-        "-config",
-        path.join(ws.dir, cfgName),
-        BOUND_MODULE,
-      ];
-      const run = await runProcess(java, args, {
-        cwd: ws.specDir,
-        env: process.env,
-        deadline,
-        maxBytes: MAX_OUTPUT_BYTES,
-      });
-      artifacts.push(
-        { name: cfgName, text: cfgText },
-        { name: `run-${runs}.out`, text: `${run.stdout}${run.stderr}` },
-      );
-      const outcome = classifyRun(run);
-      result.tool.tlcVersion ??= outcome.version ?? null;
-      for (const warning of outcome.warnings)
-        if (warning.code !== 2401 && (warning.code !== 2284 || config.constrained))
-          notes.add(`TLC warning: ${warning.text}`);
-      for (const key of ["generated", "distinct", "depth"] as const) {
-        const value = outcome.stats[key];
-        if (value !== undefined) {
-          stats[key] = Math.max(stats[key], value);
-          stats.seen = true;
-        }
-      }
-      const reachedBound = (outcome.stats.distinct ?? options.maxStates) >= options.maxStates;
-      if (outcome.kind === "timeout") {
-        timedOut = true;
-        break;
-      }
-      if (outcome.kind === "error") {
-        result.errors.push(readable(outcome.message));
-        break;
-      }
-      if (outcome.kind === "complete") {
-        groups.shift();
-        if (reachedBound) {
-          cut = true;
-          continue;
-        }
-        completeRuns++;
-        for (const name of group.invariants) setStatus(invariants, name, "holds");
-        for (const name of group.properties) setStatus(properties, name, "holds");
-        if (group.deadlock) {
-          deadlockDecided = true;
-          result.deadlock = { checked: true, found: false };
-        }
-        continue;
-      }
-      const { broke, trace } = outcome;
-      const steps = trace.steps.map((step) => ({
-        index: step.index,
-        action: step.action,
-        state: step.state,
-      }));
-      if (broke.kind === "deadlock") {
-        if (!group.deadlock) {
-          result.errors.push("TLC reported a deadlock in a run that did not check for deadlock");
-          break;
-        }
-        deadlockDecided = true;
-        result.deadlock = { checked: true, found: true, trace: steps };
-      } else if (broke.kind === "temporal") {
-        if (reachedBound) {
-          cut = true;
-          groups.splice(0, 1, {
-            invariants: group.invariants,
-            properties: [],
-            deadlock: group.deadlock,
-          });
-          notes.add(
-            "A liveness violation found in a run that reached the state bound was discarded: cutting the state space can create false liveness counterexamples.",
-          );
-          for (const name of group.properties) setStatus(properties, name, "not_checked", true);
-        } else if (group.properties.length === 1 && group.properties[0] !== undefined) {
-          setStatus(properties, group.properties[0], "violated", false, steps, trace);
-        } else if (group.properties.length === 0) {
-          result.errors.push("TLC reported a liveness violation in a run that checked no property");
-          break;
-        } else {
-          groups.splice(
-            0,
-            1,
-            { invariants: group.invariants, properties: [], deadlock: group.deadlock },
-            ...group.properties.map((name) => ({
-              invariants: [],
-              properties: [name],
-              deadlock: false,
-            })),
-          );
-        }
-      } else {
-        const name = broke.name;
-        if (broke.kind === "invariant" && group.invariants.includes(name))
-          setStatus(invariants, name, "violated", false, steps);
-        else if (group.properties.includes(name))
-          setStatus(properties, name, "violated", false, steps, trace);
-        else {
-          result.errors.push(`TLC reported a violation of ${name}, which this run did not check`);
-          break;
-        }
-      }
-    }
-    if (stats.seen)
-      result.stats = { generated: stats.generated, distinct: stats.distinct, depth: stats.depth };
-    if (cut)
-      notes.add(
-        `TLC reached the bound of ${options.maxStates} distinct states; rules marked not_checked were not checked on the whole model. Shrink the constants or raise --max-states.`,
-      );
-    if (timedOut)
-      notes.add(
-        `The check stopped at the ${options.timeoutMs} ms time limit; rules marked not_checked were not decided.`,
-      );
-    if (deadlockOn && !deadlockDecided)
-      notes.add(
-        "Deadlock checking was on but did not finish, so the absence of deadlock is not shown.",
-      );
-    if (options.workers > 1)
-      notes.add(
-        "With more than one worker, TLC's counterexamples are not guaranteed to be the shortest.",
-      );
-
-    const ruleStates = [...invariants.values(), ...properties.values()];
-    const anyViolated = ruleStates.some((r) => r.status === "violated") || result.deadlock.found;
-    const anyOpen =
-      ruleStates.some((r) => r.status === "not_checked") || !deadlockDecided || cut || timedOut;
-    if (result.errors.length) result.status = "error";
-    else if (anyViolated) result.status = "violated";
-    else if (anyOpen) result.status = "inconclusive";
-    else if (completeRuns > 0) {
-      result.status = "pass";
-      notes.add("A pass covers this model within the bounds above, not the code it describes.");
-    } else result.errors.push("no TLC run completed the state space");
-    return result;
+    return readModelConfig(await readFile(options.config, "utf8"));
   } catch (error) {
-    result.errors.push(error instanceof Error ? error.message : String(error));
-    return result;
-  } finally {
-    if (result.errors.length) result.status = "error";
-    result.notes = [...notes];
-    if (workspace) await rm(workspace.dir, { recursive: true, force: true });
-    if (options.out) {
-      try {
-        await writeArtifacts(options.out, artifacts, result);
-      } catch (error) {
-        result.status = "error";
-        result.errors.push(
-          `cannot write --out: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    if (error instanceof ConfigError) throw new UsageError(`${options.config}: ${error.message}`);
+    throw error;
   }
+}
+
+function uncheckedRules(names: readonly string[]): Map<string, RuleResult> {
+  return new Map<string, RuleResult>(names.map((name) => [name, { name, status: "not_checked" }]));
+}
+
+function noteDeadlockSetting(run: CheckRun, config: ModelConfig): void {
+  if (run.options.noDeadlock) {
+    run.notes.add("Deadlock checking was turned off with --no-deadlock.");
+    return;
+  }
+  if (config.checkDeadlock === false)
+    run.notes.add("Deadlock checking was turned off by CHECK_DEADLOCK FALSE in the config.");
+}
+
+function createSchedule(run: CheckRun, config: ModelConfig): Schedule {
+  const invariants = uncheckedRules(config.invariants);
+  const properties = uncheckedRules(config.properties);
+  run.result.invariants = [...invariants.values()];
+  run.result.properties = [...properties.values()];
+  if (properties.size) run.notes.add(FAIRNESS_NOTE);
+  const deadlockOn = !run.options.noDeadlock && config.checkDeadlock !== false;
+  noteDeadlockSetting(run, config);
+  return {
+    config,
+    invariants,
+    properties,
+    deadlockOn,
+    deadlockDecided: !deadlockOn,
+    groups: [],
+    stats: { generated: 0, distinct: 0, depth: 0, seen: false },
+    runs: 0,
+    completeRuns: 0,
+  };
+}
+
+async function resolveJava(run: CheckRun): Promise<{ java: string; jarPath: string }> {
+  const jar = await resolveJar(run.options, run.notes);
+  run.result.tool.jarSha256 = jar.sha256;
+  const java = javaCommand(process.env);
+  const probe = await probeJava(java, process.env, run.deadline);
+  if ("error" in probe) throw new UsageError(probe.error);
+  run.result.tool.java = probe.version;
+  if (probe.major < MIN_JAVA_MAJOR) throw new UsageError(javaTooOld(probe.major));
+  return { java, jarPath: jar.path };
+}
+
+async function openSession(run: CheckRun): Promise<TlcSession> {
+  const { java, jarPath } = await resolveJava(run);
+  const workspace = await prepareWorkspace(run.options.spec);
+  run.workspace = workspace;
+  await writeFile(
+    path.join(workspace.specDir, `${BOUND_MODULE}.tla`),
+    boundModule(workspace.module, run.options.maxStates),
+  );
+  const jvm = [`-Djava.io.tmpdir=${path.join(workspace.dir, "tmp")}`, "-cp", jarPath];
+  const realSpecDir = await realpath(workspace.specDir);
+  const specParent = path.dirname(run.options.spec);
+  const readable = (text: string) =>
+    text.replaceAll(realSpecDir, specParent).replaceAll(workspace.specDir, specParent);
+  return { java, jvm, workspace, readable };
+}
+
+function runJava(run: CheckRun, session: TlcSession, args: string[]): Promise<ProcessResult> {
+  return runProcess(session.java, args, {
+    cwd: session.workspace.specDir,
+    env: process.env,
+    deadline: run.deadline,
+    maxBytes: MAX_OUTPUT_BYTES,
+  });
+}
+
+function sanyRejected(sany: ProcessResult, sanyText: string, module: string): boolean {
+  return (
+    Boolean(sany.spawnError) ||
+    sany.overflow ||
+    sany.exitCode !== 0 ||
+    SANY_FAILURE.test(sanyText) ||
+    !sanyText.includes(`Semantic processing of module ${module}`)
+  );
+}
+
+async function parseSpec(run: CheckRun, session: TlcSession): Promise<"parsed" | "rejected"> {
+  const { module } = session.workspace;
+  const sany = await runJava(run, session, [...session.jvm, "tla2sany.SANY", `${module}.tla`]);
+  const sanyText = session.readable(`${sany.stdout}${sany.stderr}`);
+  run.artifacts.push({ name: "sany.out", text: sanyText });
+  if (sany.timedOut) {
+    run.timedOut = true;
+    return "parsed";
+  }
+  if (!sanyRejected(sany, sanyText, module)) return "parsed";
+  run.result.errors.push(
+    `SANY could not parse ${run.options.spec}:\n${sany.spawnError ?? tail(sanyText)}`,
+  );
+  return "rejected";
+}
+
+function pendingGroup(schedule: Schedule, scheduled: Group): Group {
+  return {
+    invariants: scheduled.invariants.filter(
+      (name) => schedule.invariants.get(name)?.status === "not_checked",
+    ),
+    properties: scheduled.properties.filter(
+      (name) => schedule.properties.get(name)?.status === "not_checked",
+    ),
+    deadlock: scheduled.deadlock && !schedule.deadlockDecided,
+  };
+}
+
+function checksNothing(group: Group): boolean {
+  return !group.invariants.length && !group.properties.length && !group.deadlock;
+}
+
+function tlcArgs(run: CheckRun, session: TlcSession, group: Group, runNumber: number): string[] {
+  const { dir } = session.workspace;
+  return [
+    "-XX:+UseParallelGC",
+    `-XX:ParallelGCThreads=${GC_THREADS}`,
+    `-Xmx${run.options.heapMb}m`,
+    ...session.jvm,
+    "tlc2.TLC",
+    "-tool",
+    "-workers",
+    String(run.options.workers),
+    "-fp",
+    "0",
+    "-lncheck",
+    "final",
+    ...(group.deadlock ? [] : ["-deadlock"]),
+    "-metadir",
+    path.join(dir, `meta-${runNumber}`),
+    "-config",
+    path.join(dir, `run-${runNumber}.cfg`),
+    BOUND_MODULE,
+  ];
+}
+
+function isReportableWarning(warning: { code: number }, config: ModelConfig): boolean {
+  return warning.code !== 2401 && (warning.code !== 2284 || config.constrained);
+}
+
+function recordStats(stats: RunStats, observed: TlcStats): void {
+  for (const key of ["generated", "distinct", "depth"] as const) {
+    const value = observed[key];
+    if (value === undefined) continue;
+    stats[key] = Math.max(stats[key], value);
+    stats.seen = true;
+  }
+}
+
+async function runGroup(
+  run: CheckRun,
+  session: TlcSession,
+  schedule: Schedule,
+  group: Group,
+): Promise<ClassifiedRun> {
+  schedule.runs++;
+  const runNumber = schedule.runs;
+  const cfgName = `run-${runNumber}.cfg`;
+  const cfgText = runConfig(schedule.config, group.invariants, group.properties, BOUND_OPERATOR);
+  await writeFile(path.join(session.workspace.dir, cfgName), cfgText);
+  const output = await runJava(run, session, tlcArgs(run, session, group, runNumber));
+  run.artifacts.push(
+    { name: cfgName, text: cfgText },
+    { name: `run-${runNumber}.out`, text: `${output.stdout}${output.stderr}` },
+  );
+  const outcome = classifyRun(output);
+  run.result.tool.tlcVersion ??= outcome.version ?? null;
+  for (const warning of outcome.warnings) {
+    if (isReportableWarning(warning, schedule.config))
+      run.notes.add(`TLC warning: ${warning.text}`);
+  }
+  recordStats(schedule.stats, outcome.stats);
+  return outcome;
+}
+
+function settleCompleteRun(
+  run: CheckRun,
+  schedule: Schedule,
+  group: Group,
+  reachedBound: boolean,
+): void {
+  schedule.groups.shift();
+  if (reachedBound) {
+    run.cut = true;
+    return;
+  }
+  schedule.completeRuns++;
+  for (const name of group.invariants) setStatus(schedule.invariants, name, "holds");
+  for (const name of group.properties) setStatus(schedule.properties, name, "holds");
+  if (!group.deadlock) return;
+  schedule.deadlockDecided = true;
+  run.result.deadlock = { checked: true, found: false };
+}
+
+function settleDeadlock(violation: Violation): LoopStep {
+  const { run, schedule, group, steps } = violation;
+  if (!group.deadlock) {
+    run.result.errors.push("TLC reported a deadlock in a run that did not check for deadlock");
+    return "stop";
+  }
+  schedule.deadlockDecided = true;
+  run.result.deadlock = { checked: true, found: true, trace: steps };
+  return "continue";
+}
+
+function discardBoundedLiveness(violation: Violation): void {
+  const { run, schedule, group } = violation;
+  run.cut = true;
+  schedule.groups.splice(0, 1, {
+    invariants: group.invariants,
+    properties: [],
+    deadlock: group.deadlock,
+  });
+  run.notes.add(
+    "A liveness violation found in a run that reached the state bound was discarded: cutting the state space can create false liveness counterexamples.",
+  );
+  for (const name of group.properties) setStatus(schedule.properties, name, "not_checked", true);
+}
+
+function splitPropertyGroup(schedule: Schedule, group: Group): void {
+  schedule.groups.splice(
+    0,
+    1,
+    { invariants: group.invariants, properties: [], deadlock: group.deadlock },
+    ...group.properties.map((name) => ({ invariants: [], properties: [name], deadlock: false })),
+  );
+}
+
+function settleTemporal(violation: Violation): LoopStep {
+  const { run, schedule, group, steps, trace } = violation;
+  if (violation.reachedBound) {
+    discardBoundedLiveness(violation);
+    return "continue";
+  }
+  const [onlyProperty] = group.properties;
+  if (group.properties.length === 1 && onlyProperty !== undefined) {
+    setStatus(schedule.properties, onlyProperty, "violated", false, steps, trace);
+    return "continue";
+  }
+  if (group.properties.length === 0) {
+    run.result.errors.push("TLC reported a liveness violation in a run that checked no property");
+    return "stop";
+  }
+  splitPropertyGroup(schedule, group);
+  return "continue";
+}
+
+function settleNamedRule(
+  violation: Violation,
+  name: string,
+  kind: "invariant" | "property",
+): LoopStep {
+  const { run, schedule, group, steps, trace } = violation;
+  if (kind === "invariant" && group.invariants.includes(name)) {
+    setStatus(schedule.invariants, name, "violated", false, steps);
+    return "continue";
+  }
+  if (group.properties.includes(name)) {
+    setStatus(schedule.properties, name, "violated", false, steps, trace);
+    return "continue";
+  }
+  run.result.errors.push(`TLC reported a violation of ${name}, which this run did not check`);
+  return "stop";
+}
+
+function settleViolation(violation: Violation, broke: TlcBreak): LoopStep {
+  if (broke.kind === "deadlock") return settleDeadlock(violation);
+  if (broke.kind === "temporal") return settleTemporal(violation);
+  return settleNamedRule(violation, broke.name, broke.kind);
+}
+
+function settleOutcome(
+  run: CheckRun,
+  session: TlcSession,
+  schedule: Schedule,
+  group: Group,
+  outcome: ClassifiedRun,
+): LoopStep {
+  const reachedBound = (outcome.stats.distinct ?? run.options.maxStates) >= run.options.maxStates;
+  if (outcome.kind === "timeout") {
+    run.timedOut = true;
+    return "stop";
+  }
+  if (outcome.kind === "error") {
+    run.result.errors.push(session.readable(outcome.message));
+    return "stop";
+  }
+  if (outcome.kind === "complete") {
+    settleCompleteRun(run, schedule, group, reachedBound);
+    return "continue";
+  }
+  const steps = outcome.trace.steps.map((step) => ({
+    index: step.index,
+    action: step.action,
+    state: step.state,
+  }));
+  return settleViolation(
+    { run, schedule, group, trace: outcome.trace, steps, reachedBound },
+    outcome.broke,
+  );
+}
+
+async function runSchedule(run: CheckRun, session: TlcSession, schedule: Schedule): Promise<void> {
+  const { config } = schedule;
+  const maxRuns = 2 * (config.invariants.length + config.properties.length) + 3;
+  while (schedule.groups.length) {
+    const scheduled = schedule.groups[0];
+    if (!scheduled) break;
+    const group = pendingGroup(schedule, scheduled);
+    if (schedule.runs > 0 && checksNothing(group)) {
+      schedule.groups.shift();
+      continue;
+    }
+    if (schedule.runs >= maxRuns) {
+      run.result.errors.push(`stopped after ${schedule.runs} TLC runs without settling every rule`);
+      break;
+    }
+    const outcome = await runGroup(run, session, schedule, group);
+    if (settleOutcome(run, session, schedule, group, outcome) === "stop") break;
+  }
+}
+
+function noteCoverageLimits(run: CheckRun, schedule: Schedule): void {
+  const { options, notes } = run;
+  if (run.cut)
+    notes.add(
+      `TLC reached the bound of ${options.maxStates} distinct states; rules marked not_checked were not checked on the whole model. Shrink the constants or raise --max-states.`,
+    );
+  if (run.timedOut)
+    notes.add(
+      `The check stopped at the ${options.timeoutMs} ms time limit; rules marked not_checked were not decided.`,
+    );
+  if (schedule.deadlockOn && !schedule.deadlockDecided)
+    notes.add(
+      "Deadlock checking was on but did not finish, so the absence of deadlock is not shown.",
+    );
+  if (options.workers > 1)
+    notes.add(
+      "With more than one worker, TLC's counterexamples are not guaranteed to be the shortest.",
+    );
+}
+
+function decideStatus(run: CheckRun, schedule: Schedule): void {
+  const { result } = run;
+  const ruleStates = [...schedule.invariants.values(), ...schedule.properties.values()];
+  const anyViolated = ruleStates.some((r) => r.status === "violated") || result.deadlock.found;
+  const anyOpen =
+    ruleStates.some((r) => r.status === "not_checked") ||
+    !schedule.deadlockDecided ||
+    run.cut ||
+    run.timedOut;
+  if (result.errors.length) {
+    result.status = "error";
+    return;
+  }
+  if (anyViolated) {
+    result.status = "violated";
+    return;
+  }
+  if (anyOpen) {
+    result.status = "inconclusive";
+    return;
+  }
+  if (schedule.completeRuns === 0) {
+    result.errors.push("no TLC run completed the state space");
+    return;
+  }
+  result.status = "pass";
+  run.notes.add("A pass covers this model within the bounds above, not the code it describes.");
+}
+
+async function checkModel(run: CheckRun): Promise<void> {
+  const config = await loadModelConfig(run.options);
+  const schedule = createSchedule(run, config);
+  const session = await openSession(run);
+  if ((await parseSpec(run, session)) === "rejected") return;
+  if (!run.timedOut) {
+    schedule.groups.push({
+      invariants: [...config.invariants],
+      properties: [...config.properties],
+      deadlock: schedule.deadlockOn,
+    });
+  }
+  await runSchedule(run, session, schedule);
+  const { stats } = schedule;
+  if (stats.seen)
+    run.result.stats = { generated: stats.generated, distinct: stats.distinct, depth: stats.depth };
+  noteCoverageLimits(run, schedule);
+  decideStatus(run, schedule);
+}
+
+async function finishCheckRun(run: CheckRun): Promise<void> {
+  const { result, options } = run;
+  if (result.errors.length) result.status = "error";
+  result.notes = [...run.notes];
+  if (run.workspace) await rm(run.workspace.dir, { recursive: true, force: true });
+  if (!options.out) return;
+  try {
+    await writeArtifacts(options.out, run.artifacts, result);
+  } catch (error) {
+    result.status = "error";
+    result.errors.push(
+      `cannot write --out: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function check(options: Options): Promise<CheckResult> {
+  const run: CheckRun = {
+    options,
+    deadline: Date.now() + options.timeoutMs,
+    result: emptyCheckResult(options),
+    notes: new Set<string>(),
+    artifacts: [],
+    workspace: undefined,
+    timedOut: false,
+    cut: false,
+  };
+  try {
+    await checkModel(run);
+  } catch (error) {
+    run.result.errors.push(error instanceof Error ? error.message : String(error));
+  } finally {
+    await finishCheckRun(run);
+  }
+  return run.result;
 }
 
 function setStatus(

@@ -119,7 +119,7 @@ function nativeProvider(): NativeProbe {
     readonly name = "Native overlay";
     readonly baseUrl = MODEL.baseUrl;
     readonly auth = {
-      apiKey: { name: "Native key", resolve: async () => ({ auth: {}, source: "test" }) },
+      apiKey: { name: "Native key", resolve: () => Promise.resolve({ auth: {}, source: "test" }) },
     };
     readonly extra = "kept";
     readonly #models: readonly Model<Api>[] = [MODEL];
@@ -153,10 +153,14 @@ test("a blocked session is refused before the provider stream runs; others pass"
     overlay.sync(contextOf(host.registry, "overlay-s1"));
     setOpaqueBlock("overlay-s1", { entryId: "cp-1", owner: "xai-native" });
     assert.throws(
-      () => send(host.registry, "overlay-s1"),
+      () => {
+        send(host.registry, "overlay-s1");
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
-    assert.throws(() => send(host.registry, "overlay-s1"));
+    assert.throws(() => {
+      send(host.registry, "overlay-s1");
+    });
     assert.equal(host.calls.transmitted, 0, "zero transmissions");
     assert.equal(records.length, 1, "announced once per checkpoint and reason");
     assert.equal(records[0]?.event, "refuse");
@@ -205,7 +209,9 @@ test("a later registration of the provider is wrapped again on the next sync", (
     });
     overlay.sync(ctx);
     setOpaqueBlock("overlay-s3", { entryId: "cp-3", owner: "xai-native" });
-    assert.throws(() => send(host.registry, "overlay-s3"));
+    assert.throws(() => {
+      send(host.registry, "overlay-s3");
+    });
     assert.equal(captured, 0, "the capture transport never ran");
     clearOpaqueBlock("overlay-s3");
     send(host.registry, "overlay-s3");
@@ -242,14 +248,18 @@ test("two registrations on one registry never re-wrap each other; the owner anno
     assert.equal(registrations, 1, "exactly one overlay installed");
 
     setOpaqueBlock("overlay-child", { entryId: "cp-child", owner: "xai-native" });
-    assert.throws(() => send(host.registry, "overlay-child"));
+    assert.throws(() => {
+      send(host.registry, "overlay-child");
+    });
     assert.equal(host.calls.transmitted, 0);
     assert.equal(childRecords.length, 1, "the child's registration journals its session");
     assert.equal(parentRecords.length, 0);
 
     parent.release();
     child.sync(childCtx);
-    assert.throws(() => send(host.registry, "overlay-child"));
+    assert.throws(() => {
+      send(host.registry, "overlay-child");
+    });
     assert.equal(host.calls.transmitted, 0, "still enforced after the first owner left");
   } finally {
     clearOpaqueBlock("overlay-child");
@@ -286,7 +296,9 @@ test("a native Provider registration is overlaid: zero sends, one refuse record,
 
     setOpaqueBlock("overlay-native", { entryId: "cp-native", owner: "xai-native" });
     assert.throws(
-      () => send(host.registry, "overlay-native"),
+      () => {
+        send(host.registry, "overlay-native");
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
     assert.throws(() => wrapper.stream(MODEL, CONTEXT, { sessionId: "overlay-native" }));
@@ -341,7 +353,9 @@ test("two registrations never wrap each other's native overlay", () => {
     }
     assert.equal(host.calls.register, registrations, "no chain growth");
     setOpaqueBlock("overlay-native-child", { entryId: "cp-nc", owner: "codex-native" });
-    assert.throws(() => send(host.registry, "overlay-native-child"));
+    assert.throws(() => {
+      send(host.registry, "overlay-native-child");
+    });
     assert.equal(native.sent.streamSimple, 0);
   } finally {
     clearOpaqueBlock("overlay-native-child");
@@ -362,7 +376,9 @@ test("a request without a sessionId is refused by a pending block, unattributed"
     overlay.sync(contextOf(host.registry, "overlay-anon"));
     setOpaqueBlock("overlay-anon", { entryId: "cp-anon", owner: "xai-native" });
     assert.throws(
-      () => send(host.registry, undefined),
+      () => {
+        send(host.registry, undefined);
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
     assert.equal(host.calls.transmitted, 0, "zero sends");
@@ -433,7 +449,9 @@ test("an anonymous request on a shared overlay is refused even when the block al
     owner.sync(contextOf(host.registry, "overlay-shared-owner"));
     setOpaqueBlock("overlay-shared-owner", { entryId: "cp-shared", owner: "codex-native" });
     assert.throws(
-      () => send(host.registry, undefined),
+      () => {
+        send(host.registry, undefined);
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
     assert.equal(host.calls.transmitted, 0, "zero sends");
@@ -475,7 +493,12 @@ async function realRuntime(
   }
   return {
     runtime,
-    api: { registerProvider, unregisterProvider: (name) => runtime.unregisterProvider(name) },
+    api: {
+      registerProvider,
+      unregisterProvider: (name) => {
+        runtime.unregisterProvider(name);
+      },
+    },
   };
 }
 
@@ -490,7 +513,9 @@ function headerPause(): HeaderPause {
   const released = Promise.withResolvers<void>();
   const pause: HeaderPause = {
     entered: entered.promise,
-    resume: () => released.resolve(),
+    resume: () => {
+      released.resolve();
+    },
     transformHeaders: async (headers) => {
       entered.resolve();
       await released.promise;
@@ -649,7 +674,9 @@ test("an unattributed request is refused while any block is pending, and passes 
 
     setOpaqueBlock("overlay-unattributed", { entryId: "cp-unattr", owner: "codex-native" });
     assert.throws(
-      () => send(host.registry, undefined),
+      () => {
+        send(host.registry, undefined);
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
     assert.equal(host.calls.transmitted, 1, "the unattributed request was not sent");
@@ -684,7 +711,9 @@ async function nativeRewrapCase(): Promise<RewrapCase> {
     id: MODEL.provider,
     name: "Native rewrap",
     baseUrl: MODEL.baseUrl,
-    auth: { apiKey: { name: "Native key", resolve: async () => ({ auth: {}, source: "test" }) } },
+    auth: {
+      apiKey: { name: "Native key", resolve: () => Promise.resolve({ auth: {}, source: "test" }) },
+    },
     getModels: () => [MODEL],
     stream: transport,
     streamSimple: transport,
@@ -694,7 +723,9 @@ async function nativeRewrapCase(): Promise<RewrapCase> {
     runtime,
     api,
     transmitted: () => transmitted,
-    reregister: () => runtime.registerNativeProvider(native),
+    reregister: () => {
+      runtime.registerNativeProvider(native);
+    },
   };
 }
 
@@ -727,7 +758,9 @@ async function configRewrapCase(): Promise<RewrapCase> {
     runtime,
     api,
     transmitted: () => transmitted,
-    reregister: () => runtime.registerProvider(MODEL.provider, registration),
+    reregister: () => {
+      runtime.registerProvider(MODEL.provider, registration);
+    },
   };
 }
 
@@ -808,7 +841,9 @@ test("an isolated overlay slot counts as shared: an anonymous request is refused
     overlay.sync(contextOf(host.registry, "overlay-isolated"));
     setOpaqueBlock("overlay-isolated", { entryId: "cp-isolated", owner: "xai-native" });
     assert.throws(
-      () => send(host.registry, undefined),
+      () => {
+        send(host.registry, undefined);
+      },
       (error: Error) => error.message.startsWith(OPAQUE_BLOCK_REFUSAL_PREFIX),
     );
     assert.equal(host.calls.transmitted, 0, "zero sends");

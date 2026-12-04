@@ -1,3 +1,5 @@
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
+
 export type RecoveryPhase =
   | { kind: "idle" }
   | { kind: "hostOverflowRecoveringNeedsUserStart" }
@@ -8,10 +10,6 @@ export type GoalStartTurnStrategy = "hiddenFollowUp" | "userFollowUp";
 
 export const idleRecoveryPhase: RecoveryPhase = { kind: "idle" };
 
-function assertNever(value: never): never {
-  throw new Error(`Unexpected recovery phase: ${JSON.stringify(value)}`);
-}
-
 export function recoveryPhaseNeedsUserStartTurn(phase: RecoveryPhase): boolean {
   switch (phase.kind) {
     case "idle":
@@ -21,7 +19,7 @@ export function recoveryPhaseNeedsUserStartTurn(phase: RecoveryPhase): boolean {
     case "hostOverflowNeedsUserStart":
       return true;
     default:
-      return assertNever(phase);
+      return assertNever(phase, "recovery phase");
   }
 }
 
@@ -38,7 +36,7 @@ export function recoveryPhaseBlocksContinuation(phase: RecoveryPhase): boolean {
     case "hostOverflowRecovering":
       return true;
     default:
-      return assertNever(phase);
+      return assertNever(phase, "recovery phase");
   }
 }
 
@@ -56,7 +54,7 @@ export function clearHostOverflowRecoveryActive(phase: RecoveryPhase): RecoveryP
     case "hostOverflowNeedsUserStart":
       return phase;
     default:
-      return assertNever(phase);
+      return assertNever(phase, "recovery phase");
   }
 }
 
@@ -70,7 +68,7 @@ export function clearHostOverflowUserReset(phase: RecoveryPhase): RecoveryPhase 
     case "hostOverflowRecovering":
       return phase;
     default:
-      return assertNever(phase);
+      return assertNever(phase, "recovery phase");
   }
 }
 
@@ -90,6 +88,6 @@ export function applyPersistedHostOverflowUserReset(
     case "idle":
       return { kind: "hostOverflowNeedsUserStart" };
     default:
-      return assertNever(phase);
+      return assertNever(phase, "recovery phase");
   }
 }

@@ -1,13 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { compile, type Static, type Validator } from "@earendil-works/pi-schema";
-import {
-  isString,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../../profile/extensions/lib/runtime-values.ts";
-import { JsonSchema, type JsonValue } from "./types.ts";
+import { parseJsonValue, type JsonData } from "@choco-pi/shared/json";
+import { isString, type RuntimeValue } from "../../profile/extensions/lib/runtime-values.ts";
 
-const jsonCheck = compile(JsonSchema).check;
 const validators = new WeakMap<object, Validator>();
 
 function matches<S extends object>(schema: S, value: RuntimeValue): value is Static<S> {
@@ -19,17 +14,12 @@ function matches<S extends object>(schema: S, value: RuntimeValue): value is Sta
   return validator.check(value);
 }
 
-export function parseJson(text: string): JsonValue {
-  let parsed: RuntimeValue;
+export function parseJson(text: string): JsonData {
   try {
-    parsed = reinterpretHostValue<RuntimeValue>(JSON.parse(text));
+    return parseJsonValue(text);
   } catch (error) {
     throw new Error("Input is not valid JSON", { cause: error });
   }
-  if (!jsonCheck(parsed)) {
-    throw new Error("Input contains a value that JSON cannot represent");
-  }
-  return parsed;
 }
 
 export function validateValue<Schema extends object>(

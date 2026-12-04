@@ -3,9 +3,11 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import {
   type ExtensionAPI,
+  type ExtensionContext,
   getAgentDir,
   type SessionStartEvent,
   type SessionTreeEvent,
+  type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { findAgentsFiles } from "./agents-chain.ts";
 import {
@@ -20,6 +22,7 @@ import {
   contentRootForTarget,
   findSessionRoot,
   isInsideRoot,
+  pathExists,
   realpathOrSelf,
   resolvePath,
 } from "./paths.ts";
@@ -97,115 +100,159 @@ async function isDirectory(targetPath: string): Promise<boolean> {
     return false;
   }
 }
+type ReadAgentsFile = (filePath: string) => Promise<string>;
+type LoadSettings = () => Promise<AgentsMdSettings>;
+type AppendedContent = ReturnType<typeof appendAgentsContext>;
 
-export function registerAgentsMdAutoload(
-  pi: ExtensionAPI,
-  dependencies: AgentsMdAutoloadDependencies = {},
+interface ToolResultSnapshot {
+  generation: number;
+  baseCwd: string;
+  rootAgentsPath: string;
+  scopePromise: Promise<SessionScope> | undefined;
+}
+
+interface LoadedAgentsContext {
+  appendixFiles: AgentsFileEntry[];
+  failedFiles: FailedRead[];
+  pointers: ForeignAgentsFile[];
+}
+
+function relativePath(absolutePath: string, baseCwd: string): string {
+  const relative = baseCwd ? path.relative(baseCwd, absolutePath) : absolutePath;
+  return (relative || absolutePath).replaceAll("\\", "/");
+}
+
+function outputPathCandidate(line: string, toolName: string): string | undefined {
+  if (toolName !== "grep") return line;
+  const match = /^(.+?):\d+(?::\d+)?:/.exec(line);
+  return match?.[1] ?? line.split(":", 1)[0] ?? line;
+}
+
+function looksPathLike(value: string | undefined): value is string {
+  return value !== undefined && value.length > 0 && !value.includes("\0") && !value.startsWith("<");
+}
+
+async function pathsFromToolText(
+  content: ToolContent[],
+  base: string,
+  toolName: string,
+): Promise<string[]> {
+  const candidates = content.flatMap((item) => {
+    if (item.type !== "text" || !item.text) return [];
+    return item.text
+      .split(/\r?\n/)
+      .slice(0, MAX_OUTPUT_SCAN_LINES)
+      .map((line) => outputPathCandidate(line.trim(), toolName))
+      .filter(looksPathLike)
+      .map((line) => resolvePath(line, base));
+  });
+  const present = await Promise.all(candidates.map(pathExists));
+  return candidates.filter((_, index) => present[index]);
+}
+
+async function targetsForEvent(
+  event: DiscoveryToolResultEvent,
+  baseCwd: string,
+): Promise<string[]> {
+  const input = event.input;
+  const workdir = input.workdir ?? input.cwd ?? input.working_directory;
+  const eventCwd = workdir !== undefined ? resolvePath(workdir, baseCwd) : baseCwd;
+  const pathInput = input.path;
+
+  if (event.toolName === "read") {
+    return [pathInput ? resolvePath(pathInput, eventCwd) : eventCwd];
+  }
+  if (PATH_DISCOVERY_TOOLS.has(event.toolName)) {
+    const base = pathInput ? resolvePath(pathInput, eventCwd) : eventCwd;
+    return [base].concat(await pathsFromToolText(event.content, base, event.toolName));
+  }
+  if (SHELL_TOOLS.has(event.toolName)) {
+    const command = input.command ?? input.cmd;
+    if (!command || !isDiscoveryShellCommand(command)) return [];
+    return shellTargets(command, eventCwd);
+  }
+  return [];
+}
+
+function sourceFor(scope: SessionScope, absolutePath: string): AgentsFileSource | undefined {
+  if (isInsideRoot(scope.sessionRoot, absolutePath)) return "project";
+  if (scope.trustedRoots.some((root) => isInsideRoot(root, absolutePath))) return "trusted-root";
+  return undefined;
+}
+
+function loadedContextLabel(appendixFiles: AgentsFileEntry[]): string {
+  if (appendixFiles.length === 1) return `Loaded AGENTS.md context: ${appendixFiles[0]?.path}`;
+  return `Loaded AGENTS.md context (${appendixFiles.length} files)`;
+}
+
+function notifyLoadedContext(
+  ui: Pick<ExtensionContext["ui"], "notify">,
+  { failedFiles, appendixFiles }: LoadedAgentsContext,
 ): void {
-  const readFile =
-    dependencies.readFile ?? ((filePath: string) => fs.promises.readFile(filePath, "utf-8"));
-  const loadSettings = dependencies.loadSettings ?? defaultLoadSettings;
-  const loadedAgents = new Set<string>();
-  let currentCwd = "";
-  let cwdAgentsPath = "";
-  let sessionGeneration = 0;
-  let sessionScope: Promise<SessionScope> | undefined;
-  let stats: AgentsMdSessionStats | undefined;
+  for (const failed of failedFiles) {
+    ui.notify(`Failed to load ${failed.agentsPath}: ${failed.error.message}`, "warning");
+  }
+  if (appendixFiles.length) ui.notify(loadedContextLabel(appendixFiles), "info");
+}
 
-  function emitStats(): void {
-    if (stats) pi.events?.emit(SESSION_STATS_EVENT, { ...stats });
-    stats = undefined;
+class AgentsMdAutoload {
+  private readonly pi: ExtensionAPI;
+  private readonly readFile: ReadAgentsFile;
+  private readonly loadSettings: LoadSettings;
+  private readonly loadedAgents = new Set<string>();
+  private currentCwd = "";
+  private cwdAgentsPath = "";
+  private sessionGeneration = 0;
+  private sessionScope: Promise<SessionScope> | undefined;
+  private stats: AgentsMdSessionStats | undefined;
+
+  constructor(pi: ExtensionAPI, readFile: ReadAgentsFile, loadSettings: LoadSettings) {
+    this.pi = pi;
+    this.readFile = readFile;
+    this.loadSettings = loadSettings;
   }
 
-  function resetSession(cwd: string, newSession: boolean): void {
-    sessionGeneration += 1;
-    currentCwd = resolvePath(cwd, process.cwd());
-    cwdAgentsPath = path.join(currentCwd, "AGENTS.md");
-    loadedAgents.clear();
-    loadedAgents.add(cwdAgentsPath);
-    const scopeCwd = currentCwd;
-    sessionScope = loadSessionScope(scopeCwd, loadSettings).catch(() => ({
+  private emitStats(): void {
+    if (this.stats) this.pi.events?.emit(SESSION_STATS_EVENT, { ...this.stats });
+    this.stats = undefined;
+  }
+
+  private isStale(generation: number): boolean {
+    return generation !== this.sessionGeneration;
+  }
+
+  resetSession(cwd: string, newSession: boolean): void {
+    this.sessionGeneration += 1;
+    this.currentCwd = resolvePath(cwd, process.cwd());
+    this.cwdAgentsPath = path.join(this.currentCwd, "AGENTS.md");
+    this.loadedAgents.clear();
+    this.loadedAgents.add(this.cwdAgentsPath);
+    const scopeCwd = this.currentCwd;
+    this.sessionScope = loadSessionScope(scopeCwd, this.loadSettings).catch(() => ({
       sessionRoot: scopeCwd,
       trustedRoots: [],
       cwdAgentsRealPath: path.join(scopeCwd, "AGENTS.md"),
     }));
-    if (newSession || !stats) {
-      emitStats();
-      stats = { cwd: currentCwd, injectedFiles: 0, injectedChars: 0, foreignPointers: 0 };
+    if (newSession || !this.stats) {
+      this.emitStats();
+      this.stats = { cwd: this.currentCwd, injectedFiles: 0, injectedChars: 0, foreignPointers: 0 };
     }
   }
 
-  function invalidateSession(): void {
-    sessionGeneration += 1;
-    emitStats();
-    currentCwd = "";
-    cwdAgentsPath = "";
-    sessionScope = undefined;
-    loadedAgents.clear();
+  invalidateSession(): void {
+    this.sessionGeneration += 1;
+    this.emitStats();
+    this.currentCwd = "";
+    this.cwdAgentsPath = "";
+    this.sessionScope = undefined;
+    this.loadedAgents.clear();
   }
 
-  function ensureSession(cwd: string): void {
-    if (!currentCwd) resetSession(cwd, false);
+  private ensureSession(cwd: string): void {
+    if (!this.currentCwd) this.resetSession(cwd, false);
   }
 
-  function relativePath(absolutePath: string, baseCwd: string): string {
-    const relative = baseCwd ? path.relative(baseCwd, absolutePath) : absolutePath;
-    return (relative || absolutePath).replaceAll("\\", "/");
-  }
-
-  function outputPathCandidate(line: string, toolName: string): string | undefined {
-    if (toolName !== "grep") return line;
-    const match = line.match(/^(.+?):\d+(?::\d+)?:/);
-    return match?.[1] ?? line.split(":", 1)[0] ?? line;
-  }
-
-  function looksPathLike(value: string | undefined): value is string {
-    return (
-      value !== undefined && value.length > 0 && !value.includes("\0") && !value.startsWith("<")
-    );
-  }
-
-  function pathsFromToolText(content: ToolContent[], base: string, toolName: string): string[] {
-    return content.flatMap((item) => {
-      if (item.type !== "text" || !item.text) return [];
-      return item.text
-        .split(/\r?\n/)
-        .slice(0, MAX_OUTPUT_SCAN_LINES)
-        .map((line) => outputPathCandidate(line.trim(), toolName))
-        .filter(looksPathLike)
-        .map((line) => resolvePath(line, base))
-        .filter((candidate) => fs.existsSync(candidate));
-    });
-  }
-
-  function targetsForEvent(event: DiscoveryToolResultEvent, baseCwd: string): string[] {
-    const input = event.input;
-    const workdir = input.workdir ?? input.cwd ?? input.working_directory;
-    const eventCwd = workdir !== undefined ? resolvePath(workdir, baseCwd) : baseCwd;
-    const pathInput = input.path;
-
-    if (event.toolName === "read") {
-      return [pathInput ? resolvePath(pathInput, eventCwd) : eventCwd];
-    }
-    if (PATH_DISCOVERY_TOOLS.has(event.toolName)) {
-      const base = pathInput ? resolvePath(pathInput, eventCwd) : eventCwd;
-      return [base, ...pathsFromToolText(event.content, base, event.toolName)];
-    }
-    if (SHELL_TOOLS.has(event.toolName)) {
-      const command = input.command ?? input.cmd;
-      if (!command || !isDiscoveryShellCommand(command)) return [];
-      return shellTargets(command, eventCwd);
-    }
-    return [];
-  }
-
-  function sourceFor(scope: SessionScope, absolutePath: string): AgentsFileSource | undefined {
-    if (isInsideRoot(scope.sessionRoot, absolutePath)) return "project";
-    if (scope.trustedRoots.some((root) => isInsideRoot(root, absolutePath))) return "trusted-root";
-    return undefined;
-  }
-
-  async function agentsForTargets(
+  private async agentsForTargets(
     targets: string[],
     rootAgentsPath: string,
     scope: SessionScope,
@@ -217,16 +264,16 @@ export function registerAgentsMdAutoload(
       const searchRoot = contentRootForTarget(target);
       if (!searchRoot) continue;
       if (path.basename(target) === "AGENTS.md") {
-        loadedAgents.add(path.normalize(target));
+        this.loadedAgents.add(path.normalize(target));
         continue;
       }
       const targetIsDirectory = await isDirectory(target);
-      if (generation !== sessionGeneration) return undefined;
+      if (this.isStale(generation)) return undefined;
       const probe = targetIsDirectory ? path.join(target, "__probe__") : target;
       const targetAllowed = sourceFor(scope, target) !== undefined;
       for (const file of findAgentsFiles(probe, searchRoot, rootAgentsPath)) {
         const realFile = await realpathOrSelf(file);
-        if (generation !== sessionGeneration) return undefined;
+        if (this.isStale(generation)) return undefined;
         if (realFile === scope.cwdAgentsRealPath) continue;
         const source = sourceFor(scope, realFile);
         if (!source) foreign.add(realFile);
@@ -238,7 +285,7 @@ export function registerAgentsMdAutoload(
     return { allowed, foreign: [...foreign] };
   }
 
-  async function readAppendixFiles(
+  private async readAppendixFiles(
     agentFiles: Map<string, AllowedAgentsFile>,
     generation: number,
     baseCwd: string,
@@ -246,11 +293,11 @@ export function registerAgentsMdAutoload(
     const pendingFiles: { agentsPath: string; entry: AgentsFileEntry }[] = [];
     const failedFiles: FailedRead[] = [];
     for (const [agentsPath, { displayPath, source }] of agentFiles) {
-      if (loadedAgents.has(agentsPath)) continue;
+      if (this.loadedAgents.has(agentsPath)) continue;
       try {
-        const content = await readFile(agentsPath);
-        if (generation !== sessionGeneration) return undefined;
-        if (loadedAgents.has(agentsPath)) continue;
+        const content = await this.readFile(agentsPath);
+        if (this.isStale(generation)) return undefined;
+        if (this.loadedAgents.has(agentsPath)) continue;
         pendingFiles.push({
           agentsPath,
           entry: {
@@ -260,109 +307,138 @@ export function registerAgentsMdAutoload(
           },
         });
       } catch (error) {
-        if (generation !== sessionGeneration) return undefined;
+        if (this.isStale(generation)) return undefined;
         if (error instanceof Error) failedFiles.push({ agentsPath, error });
       }
     }
     const appendixFiles = capTotalAppendixSize(pendingFiles.map(({ entry }) => entry));
     const keptEntries = new Set(appendixFiles);
-    if (generation !== sessionGeneration) return undefined;
+    if (this.isStale(generation)) return undefined;
     for (const { agentsPath, entry } of pendingFiles) {
-      if (keptEntries.has(entry)) loadedAgents.add(agentsPath);
+      if (keptEntries.has(entry)) this.loadedAgents.add(agentsPath);
     }
     return { appendixFiles, failedFiles };
   }
 
-  async function foreignPointers(
+  private async foreignPointers(
     foreignFiles: string[],
     generation: number,
   ): Promise<ForeignAgentsFile[] | undefined> {
     const pointers: ForeignAgentsFile[] = [];
     for (const agentsPath of foreignFiles) {
-      if (loadedAgents.has(agentsPath)) continue;
+      if (this.loadedAgents.has(agentsPath)) continue;
       let bytes: number;
       try {
         bytes = (await stat(agentsPath)).size;
       } catch {
-        if (generation !== sessionGeneration) return undefined;
+        if (this.isStale(generation)) return undefined;
         continue;
       }
-      if (generation !== sessionGeneration) return undefined;
-      if (loadedAgents.has(agentsPath)) continue;
-      loadedAgents.add(agentsPath);
+      if (this.isStale(generation)) return undefined;
+      if (this.loadedAgents.has(agentsPath)) continue;
+      this.loadedAgents.add(agentsPath);
       pointers.push({ path: agentsPath, bytes });
     }
     return pointers;
   }
 
-  const handleSessionChange = (
-    event: SessionStartEvent | SessionTreeEvent,
-    ctx: { cwd: string },
-  ): void => {
-    resetSession(ctx.cwd, event.type === "session_start");
-  };
-  pi.on("session_start", handleSessionChange);
-  pi.on("session_tree", handleSessionChange);
-  pi.on("session_shutdown", invalidateSession);
-
-  pi.on("tool_result", async (event, ctx) => {
-    ensureSession(ctx.cwd);
-    const generation = sessionGeneration;
-    const baseCwd = currentCwd;
-    const rootAgentsPath = cwdAgentsPath;
-    const scopePromise = sessionScope;
+  private async loadContextFor(
+    event: ToolResultEvent,
+    snapshot: ToolResultSnapshot,
+  ): Promise<LoadedAgentsContext | undefined> {
+    const { generation, baseCwd, scopePromise } = snapshot;
     const discoveryEvents = codeModeDiscoveryEvents(event);
     if (event.isError) discoveryEvents.shift();
-
-    const targets = discoveryEvents.flatMap((discoveryEvent) =>
-      targetsForEvent(discoveryEvent, baseCwd),
+    if (!discoveryEvents.length || !scopePromise) return undefined;
+    const targetLists = await Promise.all(
+      discoveryEvents.map((discoveryEvent) => targetsForEvent(discoveryEvent, baseCwd)),
     );
-    if (!targets.length || !scopePromise) return undefined;
+    if (this.isStale(generation)) return undefined;
+    const targets = targetLists.flat();
+    if (!targets.length) return undefined;
 
     const scope = await scopePromise;
-    if (generation !== sessionGeneration) return undefined;
-    const targetAgents = await agentsForTargets(targets, rootAgentsPath, scope, generation);
-    if (generation !== sessionGeneration || !targetAgents) return undefined;
+    if (this.isStale(generation)) return undefined;
+    const targetAgents = await this.agentsForTargets(
+      targets,
+      snapshot.rootAgentsPath,
+      scope,
+      generation,
+    );
+    if (this.isStale(generation) || !targetAgents) return undefined;
     const { allowed, foreign } = targetAgents;
     if (!allowed.size && !foreign.length) return undefined;
 
-    const readResult = await readAppendixFiles(allowed, generation, baseCwd);
-    if (generation !== sessionGeneration || !readResult) return undefined;
-    const { appendixFiles, failedFiles } = readResult;
-    const pointers = await foreignPointers(foreign, generation);
-    if (generation !== sessionGeneration || !pointers) return undefined;
+    const readResult = await this.readAppendixFiles(allowed, generation, baseCwd);
+    if (this.isStale(generation) || !readResult) return undefined;
+    const pointers = await this.foreignPointers(foreign, generation);
+    if (this.isStale(generation) || !pointers) return undefined;
+    return { ...readResult, pointers };
+  }
 
-    if (ctx.hasUI) {
-      for (const failed of failedFiles) {
-        ctx.ui.notify(`Failed to load ${failed.agentsPath}: ${failed.error.message}`, "warning");
-      }
-      if (appendixFiles.length) {
-        const label =
-          appendixFiles.length === 1
-            ? `Loaded AGENTS.md context: ${appendixFiles[0]?.path}`
-            : `Loaded AGENTS.md context (${appendixFiles.length} files)`;
-        ctx.ui.notify(label, "info");
-      }
-    }
-
-    if (!appendixFiles.length && !pointers.length) return undefined;
-
+  private emitInstructionsLoaded(appendixFiles: AgentsFileEntry[], baseCwd: string): void {
     for (const file of appendixFiles) {
-      pi.events?.emit("choco-pi-hooks:instructions-loaded", {
+      this.pi.events?.emit("choco-pi-hooks:instructions-loaded", {
         filePath: resolvePath(file.path, baseCwd),
         memoryType: "Project",
         loadReason: "nested_traversal",
       });
     }
+  }
 
-    const content = appendAgentsContext(event.content, appendixFiles, pointers);
-    if (stats) {
-      stats.injectedFiles += appendixFiles.length;
-      stats.foreignPointers += pointers.length;
-      for (const item of content.slice(event.content.length)) {
-        if (item.type === "text") stats.injectedChars += item.text.length;
-      }
+  private recordInjection(injected: AppendedContent, loaded: LoadedAgentsContext): void {
+    const stats = this.stats;
+    if (!stats) return;
+    stats.injectedFiles += loaded.appendixFiles.length;
+    stats.foreignPointers += loaded.pointers.length;
+    for (const item of injected) {
+      if (item.type === "text") stats.injectedChars += item.text.length;
     }
+  }
+
+  async handleToolResult(
+    event: ToolResultEvent,
+    ctx: ExtensionContext,
+  ): Promise<{ content: AppendedContent } | undefined> {
+    this.ensureSession(ctx.cwd);
+    const snapshot: ToolResultSnapshot = {
+      generation: this.sessionGeneration,
+      baseCwd: this.currentCwd,
+      rootAgentsPath: this.cwdAgentsPath,
+      scopePromise: this.sessionScope,
+    };
+    const loaded = await this.loadContextFor(event, snapshot);
+    if (!loaded || this.isStale(snapshot.generation)) return undefined;
+    if (ctx.hasUI) notifyLoadedContext(ctx.ui, loaded);
+    if (!loaded.appendixFiles.length && !loaded.pointers.length) return undefined;
+    this.emitInstructionsLoaded(loaded.appendixFiles, snapshot.baseCwd);
+    const content = appendAgentsContext(event.content, loaded.appendixFiles, loaded.pointers);
+    this.recordInjection(content.slice(event.content.length), loaded);
     return { content };
+  }
+}
+
+export function registerAgentsMdAutoload(
+  pi: ExtensionAPI,
+  dependencies: AgentsMdAutoloadDependencies = {},
+): void {
+  const readFile =
+    dependencies.readFile ?? ((filePath: string) => fs.promises.readFile(filePath, "utf-8"));
+  const autoload = new AgentsMdAutoload(
+    pi,
+    readFile,
+    dependencies.loadSettings ?? defaultLoadSettings,
+  );
+  const handleSessionChange = (
+    event: SessionStartEvent | SessionTreeEvent,
+    ctx: { cwd: string },
+  ): void => {
+    autoload.resetSession(ctx.cwd, event.type === "session_start");
+  };
+  pi.on("session_start", handleSessionChange);
+  pi.on("session_tree", handleSessionChange);
+  pi.on("session_shutdown", () => {
+    autoload.invalidateSession();
   });
+  pi.on("tool_result", (event, ctx) => autoload.handleToolResult(event, ctx));
 }

@@ -4,7 +4,6 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type {
-  ExtensionAPI,
   MarkdownMessageType,
   MarkdownTransformContext,
   MarkdownTransformer,
@@ -16,8 +15,8 @@ import verdictBlockRender, {
   renderVerdictBlocks,
   VERDICT_RENDER_MESSAGE_TYPES,
 } from "../profile/extensions/verdict-block-render.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import { MAX_ANALYZED_CHARS } from "../profile/extensions/lib/verdict-summary.ts";
+import { makeExtensionAPI } from "./helpers/host-fixtures.ts";
 
 const FENCE = "\u0060\u0060\u0060";
 
@@ -194,7 +193,7 @@ test("only assistant and custom Markdown is transformed", () => {
   let registered:
     | { transformer: MarkdownTransformer; options?: MarkdownTransformerOptions }
     | undefined;
-  const pi = reinterpretHostValue<ExtensionAPI>({
+  const pi = makeExtensionAPI({
     registerMarkdownTransformer: (
       transformer: MarkdownTransformer,
       options?: MarkdownTransformerOptions,

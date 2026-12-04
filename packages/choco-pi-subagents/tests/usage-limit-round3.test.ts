@@ -24,6 +24,8 @@ import {
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
 import { setRequireExplicitModel } from "../src/invocation-config.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 const HOUR = 3_600_000;
 const SOL = "openai/gpt-5.6-sol";
@@ -32,7 +34,9 @@ const background = { description: "usage limit", isBackground: true, isolated: t
 
 async function setup(t: TestContext): Promise<{ env: UsageLimitEnv; session: AgentSession }> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   return { env, session: await env.childSession() };
 }
 
@@ -123,21 +127,22 @@ test("the classification sent to corroborate carries the child's own session id"
     classification: UsageLimitClassification;
     evidence: "confirmed";
   }
-  installed.policy.corroborate = async (classification) => {
-    sent.push(classification);
-    const answer: Answer = {
-      ready: false,
-      classification: {
-        kind: classification.kind,
-        provider: classification.provider,
-        modelId: classification.modelId,
-        confidence: classification.confidence,
-        resetAt: Date.now() + 60_000,
-      },
-      evidence: "confirmed",
-    };
-    return answer;
-  };
+  installed.policy.corroborate = (classification) =>
+    promiseFrom(() => {
+      sent.push(classification);
+      const answer: Answer = {
+        ready: false,
+        classification: {
+          kind: classification.kind,
+          provider: classification.provider,
+          modelId: classification.modelId,
+          confidence: classification.confidence,
+          resetAt: Date.now() + 60_000,
+        },
+        evidence: "confirmed",
+      };
+      return answer;
+    });
   const { manager, runs } = harness();
   try {
     const childId = session.sessionManager.getSessionId();
@@ -161,21 +166,10 @@ test("the classification sent to corroborate carries the child's own session id"
   }
 });
 
-test("a background resume refused on availability leaves the record untouched", async (t) => {
-  const parent = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => parent.session.dispose());
-  const model = parent.ctx.modelRegistry.find("anthropic", "claude-opus-4-5");
-  assert.ok(model);
-  const child = await createSdkFixture(model);
-  t.after(() => child.session.dispose());
-  const run = deferred<RunResult>();
-  const runner: AgentManagerRunner = {
-    runAgent: () => run.promise,
-    resumeAgent: async () => {
-      throw new Error("a refused resume must not run");
-    },
-  };
-  const spawn = AgentManager.prototype.spawn;
+type SdkFixture = Awaited<ReturnType<typeof createSdkFixture>>;
+
+function captureSpawningManager(t: TestContext, runner: AgentManagerRunner): ManagerRef {
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
   const captured: ManagerRef = {};
   t.mock.method(
     AgentManager.prototype,
@@ -186,9 +180,13 @@ test("a background resume refused on availability leaves the record untouched", 
       return spawn.apply(this, args);
     },
   );
+  return captured;
+}
+
+function agentToolExecutor(parent: SdkFixture) {
   const agentTool = parent.session.extensionRunner.getToolDefinition("Agent");
   assert.ok(agentTool);
-  const execute = (toolCallId: string, params: Record<string, string | boolean>) => {
+  return (toolCallId: string, params: Record<string, string | boolean>) => {
     const signal = new AbortController().signal;
     return agentTool.execute(
       toolCallId,
@@ -198,6 +196,29 @@ test("a background resume refused on availability leaves the record untouched", 
       parent.session.extensionRunner.createToolContext(toolCallId, signal),
     );
   };
+}
+
+test("a background resume refused on availability leaves the record untouched", async (t) => {
+  const parent = await createSdkFixture(undefined, [subagentsExtension]);
+  t.after(() => {
+    parent.session.dispose();
+  });
+  const model = parent.ctx.modelRegistry.find("anthropic", "claude-opus-4-5");
+  assert.ok(model);
+  const child = await createSdkFixture(model);
+  t.after(() => {
+    child.session.dispose();
+  });
+  const run = deferred<RunResult>();
+  const runner: AgentManagerRunner = {
+    runAgent: () => run.promise,
+    resumeAgent: () =>
+      promiseFrom(() => {
+        throw new Error("a refused resume must not run");
+      }),
+  };
+  const captured = captureSpawningManager(t, runner);
+  const execute = agentToolExecutor(parent);
   const owner = parent.ctx.sessionManager.getSessionId();
   setRequireExplicitModel(false);
   await execute("spawn-call", {

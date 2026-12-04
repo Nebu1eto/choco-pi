@@ -26,7 +26,7 @@ import {
   AUTO_COMPACTION_POINT_TOKENS,
   CONTEXT_SOFT_CAP_TOKENS,
 } from "../../profile/extensions/lib/agent-preferences.ts";
-import { isString } from "../../profile/extensions/lib/runtime-values.ts";
+import { isString, type RuntimeValue } from "../../profile/extensions/lib/runtime-values.ts";
 import {
   PI_SDK_REQUIREMENT,
   isSupportedPiVersion,
@@ -69,6 +69,7 @@ import {
   parseCli,
   planAuto,
   preparerPoints,
+  type ProbeBackgroundCompaction,
   type ProbeOptions,
   resolveCells,
   SYSTEM_PROMPT_FIRST_LINE,
@@ -222,18 +223,7 @@ const ProbeStatusSchema = obj(
 );
 export type CodexSend = ProbeStatus["codexSends"][number];
 type ProbeStatus = Static<typeof ProbeStatusSchema>;
-const CodexSidecarSchema = obj({ compaction: unknown() }, { open: true });
-const SidecarSchema = obj(
-  { prepareAt: num(), hysteresis: num(), reserveTokens: num() },
-  { open: true },
-);
-type Sidecar = Static<typeof SidecarSchema>;
-
-function parseSidecar(text: string): Sidecar {
-  const value: unknown = JSON.parse(text);
-  assert(matches(SidecarSchema, value), "background sidecar lacks prepareAt/reserveTokens");
-  return value;
-}
+type Sidecar = ProbeBackgroundCompaction;
 
 type Command = {
   id?: string;
@@ -310,6 +300,39 @@ export interface ModelSwitchVerdict {
   readonly journalProblems: string[];
 }
 
+function switchTurnFailures(evidence: ModelSwitchEvidence, journalRecords: readonly string[]) {
+  const failures: string[] = [];
+  if (!evidence.switchedAway) failures.push("set_model to the switch target failed");
+  if (!evidence.switchedBack) failures.push("set_model back to the subject failed");
+  if (evidence.switchedTurnErrors > 0) failures.push("switched turn errored");
+  if (evidence.backTurnErrors > 0) failures.push("back turn errored");
+  if (journalRecords.some((item) => item.startsWith("refuse:")))
+    failures.push("lane journal records a refusal");
+  return failures;
+}
+
+function backgroundCheckpointFailures(
+  evidence: ModelSwitchEvidence,
+  replay: { frameCarriesCheckpointItem: boolean; fallbackRecords: number; others: string[] },
+): string[] {
+  const { frozen, frame } = evidence;
+  const failures: string[] = [];
+  if (frozen.digests.length === 0)
+    failures.push(`checkpoint ${frozen.entryId} has no encrypted items`);
+  if (frame === undefined) failures.push("no frame for the switch target");
+  else if (!replay.frameCarriesCheckpointItem)
+    failures.push(`first target frame lacks an encrypted item of ${frozen.entryId}`);
+  if (replay.fallbackRecords === 0)
+    failures.push(`no replay fallback record names checkpoint ${frozen.entryId}`);
+  for (const other of replay.others)
+    failures.push(`replay fallback record names checkpoint ${other}, not ${frozen.entryId}`);
+  if (evidence.latestAfterSwitch !== frozen.entryId)
+    failures.push(
+      `checkpoint ${evidence.latestAfterSwitch ?? "none"} replaced ${frozen.entryId} during the switched turn`,
+    );
+  return failures;
+}
+
 export function modelSwitchVerdict(evidence: ModelSwitchEvidence): ModelSwitchVerdict {
   const { frozen, frame } = evidence;
   const background = evidence.variant === "background";
@@ -338,28 +361,15 @@ export function modelSwitchVerdict(evidence: ModelSwitchEvidence): ModelSwitchVe
     background ? { events: ["fallback"] } : {},
   );
   const journalRecords = summarizeJournal(evidence.laneData).records;
-  const failures: string[] = [];
-  if (!evidence.switchedAway) failures.push("set_model to the switch target failed");
-  if (!evidence.switchedBack) failures.push("set_model back to the subject failed");
-  if (evidence.switchedTurnErrors > 0) failures.push("switched turn errored");
-  if (evidence.backTurnErrors > 0) failures.push("back turn errored");
-  if (journalRecords.some((item) => item.startsWith("refuse:")))
-    failures.push("lane journal records a refusal");
-  failures.push(...journalProblems);
+  const failures = [...switchTurnFailures(evidence, journalRecords), ...journalProblems];
   if (background) {
-    if (frozen.digests.length === 0)
-      failures.push(`checkpoint ${frozen.entryId} has no encrypted items`);
-    if (frame === undefined) failures.push("no frame for the switch target");
-    else if (!frameCarriesCheckpointItem)
-      failures.push(`first target frame lacks an encrypted item of ${frozen.entryId}`);
-    if (replayFallbackRecords === 0)
-      failures.push(`no replay fallback record names checkpoint ${frozen.entryId}`);
-    for (const other of otherReplayCheckpoints)
-      failures.push(`replay fallback record names checkpoint ${other}, not ${frozen.entryId}`);
-    if (evidence.latestAfterSwitch !== frozen.entryId)
-      failures.push(
-        `checkpoint ${evidence.latestAfterSwitch ?? "none"} replaced ${frozen.entryId} during the switched turn`,
-      );
+    failures.push(
+      ...backgroundCheckpointFailures(evidence, {
+        frameCarriesCheckpointItem,
+        fallbackRecords: replayFallbackRecords,
+        others: otherReplayCheckpoints,
+      }),
+    );
   }
   return {
     verdict: failures.length === 0 ? "pass" : "fail",
@@ -430,95 +440,102 @@ function noSwitchModel(): string {
   return `captures-cleared-before-compact needs a second approved ${opts().provider} model and none is approved: pass --switch-model <approved ${opts().provider} model> (add it to APPROVED_LIVE_MODELS, or to SWITCH_ONLY_LIVE_MODELS in tests/live/background-compaction/budget.ts once the user approves it)`;
 }
 
-async function dryRun(): Promise<void> {
-  const write = (line: string): void => {
-    process.stdout.write(`${line}\n`);
-  };
-  write(`model ${opts().model} logic ${opts().logic} (approved)`);
-  write(
+function writeLine(line: string): void {
+  process.stdout.write(`${line}\n`);
+}
+
+function writeDryRunHeader(): void {
+  writeLine(`model ${opts().model} logic ${opts().logic} (approved)`);
+  writeLine(
     `contextSoftCap ${opts().softCap} (${CONTEXT_SOFT_CAP_TOKENS[opts().softCap]}), autoCompactionPoint ${opts().compactionPoint} (${AUTO_COMPACTION_POINT_TOKENS[opts().compactionPoint]})`,
   );
-  write(
+  writeLine(
     `text lane ${opts().text ? "on" : "off"}; switch model ${opts().switchModel ?? "none"}; runaway stop ${RUNAWAY_FACTOR}x the cell's LIVE_EXPECTATIONS row`,
   );
-  write("stop: the first cell with a failed case ends the run; later cells are not run");
-  const { cells } = run();
+  writeLine("stop: the first cell with a failed case ends the run; later cells are not run");
   if (opts().switchModel === undefined && laneFor()?.needsCapture === true)
-    write(`warning: ${noSwitchModel()}`);
-  for (const cell of cells) {
-    const unprovable = unprovableReason(cell);
-    const key = rpcProbeExpectationKey(opts().model, cell.point);
-    write(`\ncell ${cell.key}${unprovable === undefined ? "" : ` (unprovable: ${unprovable})`}`);
-    write(`  budget row: ${key ?? "none (no runaway stop)"}`);
-    const reserve =
-      cell.point === "manual"
-        ? `${DEFAULT_RESERVE_TOKENS}`
-        : "calibrated: window - plannedPoint - 8000 (planAuto)";
-    const files = await buildAgentFiles(
-      opts(),
-      {
-        background: cell.background,
-        reserveTokens: DEFAULT_RESERVE_TOKENS,
-        sidecarReserveTokens: 0,
-      },
-      join(opts().source, "choco-pi-codex.json"),
+    writeLine(`warning: ${noSwitchModel()}`);
+}
+
+function cellAgentFiles(cell: Cell, reserveTokens: number, sidecarReserveTokens: number) {
+  return buildAgentFiles(
+    opts(),
+    { background: cell.background, reserveTokens, sidecarReserveTokens },
+    join(opts().source, "choco-pi-codex.json"),
+  );
+}
+
+async function writeDryRunSettings(cell: Cell): Promise<void> {
+  const reserve =
+    cell.point === "manual"
+      ? `${DEFAULT_RESERVE_TOKENS}`
+      : "calibrated: window - plannedPoint - 8000 (planAuto)";
+  const files = await cellAgentFiles(cell, DEFAULT_RESERVE_TOKENS, 0);
+  writeLine(`  compaction.reserveTokens: ${reserve}`);
+  writeLine(`  settings.json overrides: ${JSON.stringify(files.settingsOverrides)}`);
+  writeLine(
+    `  settings.json chocoPi.backgroundCompaction: ${JSON.stringify(files.backgroundCompaction)}`,
+  );
+  writeLine(
+    `  settings.json chocoPi.codex compaction: ${JSON.stringify(files.codex.compaction ?? null)}`,
+  );
+  writeLine(
+    `  SYSTEM.md: first line ${JSON.stringify(files.systemPrompt.split("\n")[0])}, ${Buffer.byteLength(files.systemPrompt)} bytes, source ${files.systemPromptSource}`,
+  );
+}
+
+function writeDryRunCases(cell: Cell): void {
+  if (cell.point === "manual")
+    writeLine(
+      "  cases: RPC compact (plain), RPC compact (instructions), each + one follow-up prompt",
     );
-    write(`  compaction.reserveTokens: ${reserve}`);
-    write(`  settings.json overrides: ${JSON.stringify(files.settingsOverrides)}`);
-    write(
-      `  extensions/background-compaction.json: ${JSON.stringify(JSON.parse(files.backgroundSidecar))}`,
+  else
+    writeLine("  cases: calibrate, seed, prompt until the cap point fires, one follow-up prompt");
+  if (backgroundSwitchApplies(cell))
+    writeLine(
+      `  model-switch-replay: background Codex checkpoint (details.background.providerScope), then one ${CODEX_SWITCH_TARGET} turn: fallback/incompatible/model replay record, encrypted item on the frame, no refusal`,
     );
-    const codex: unknown = JSON.parse(files.codexConfig);
-    write(
-      `  choco-pi-codex.json compaction: ${JSON.stringify(matches(CodexSidecarSchema, codex) ? codex.compaction : null)}`,
-    );
-    write(
-      `  SYSTEM.md: first line ${JSON.stringify(files.systemPrompt.split("\n")[0])}, ${Buffer.byteLength(files.systemPrompt)} bytes, source ${files.systemPromptSource}`,
-    );
-    if (cell.point === "manual")
-      write(
-        "  cases: RPC compact (plain), RPC compact (instructions), each + one follow-up prompt",
-      );
-    else write("  cases: calibrate, seed, prompt until the cap point fires, one follow-up prompt");
-    if (backgroundSwitchApplies(cell))
-      write(
-        `  model-switch-replay: background Codex checkpoint (details.background.providerScope), then one ${CODEX_SWITCH_TARGET} turn: fallback/incompatible/model replay record, encrypted item on the frame, no refusal`,
-      );
-    write(`  case names: ${caseNames(cell).join(", ")}`);
-    if (cell.point === "auto") {
-      const plan = planAuto(opts(), DRY_RUN_CALIBRATION);
-      const sidecar = parseSidecar(
-        (
-          await buildAgentFiles(
-            opts(),
-            {
-              background: cell.background,
-              reserveTokens: plan.reserveTokens,
-              sidecarReserveTokens: plan.sidecarReserveTokens,
-            },
-            join(opts().source, "choco-pi-codex.json"),
-          )
-        ).backgroundSidecar,
-      );
-      const points = preparerPoints(plan.window, sidecar.reserveTokens, sidecar.prepareAt);
-      write(
-        `  points (example calibration ${JSON.stringify(DRY_RUN_CALIBRATION)}): window ${plan.window}, backgroundTrigger ${points.backgroundTrigger}, preparePoint ${points.preparePoint}, prepareAt ${sidecar.prepareAt}, capPoint ${plan.capPoint ?? `none (host threshold ${plan.hostThreshold})`}, hostThreshold ${plan.hostThreshold}`,
-      );
-      write(
-        cell.background
-          ? `  pass: new threshold candidate adopted (details.candidateId), no compact RPC, tokensBefore >= preparePoint ${points.preparePoint}; the cap point need not be crossed`
-          : `  pass: compaction_start/end:${plan.capApplies ? "manual" : "threshold"}, no compact RPC, tokensBefore >= capPoint ${plan.capPoint ?? plan.hostThreshold}`,
-      );
-    }
-    const expected =
-      cell.point === "manual" ? caseLane(cell) : { lane: laneFor(), background: cell.background };
-    const backend = expected.background
-      ? (expected.lane?.backendId ?? "text")
-      : "none (foreground)";
-    write(
-      `  expect ${cell.point}: backend ${backend}, strategy ${expected.lane?.strategy ?? "local-reconciled"}; journal < ${MAX_LANE_RECORDS} records, one per observed fallback/cancel`,
-    );
-  }
+  writeLine(`  case names: ${caseNames(cell).join(", ")}`);
+}
+
+async function writeDryRunAutoPoints(cell: Cell): Promise<void> {
+  const plan = planAuto(opts(), DRY_RUN_CALIBRATION);
+  const files = await cellAgentFiles(cell, plan.reserveTokens, plan.sidecarReserveTokens);
+  const sidecar = files.backgroundCompaction;
+  const points = preparerPoints(plan.window, sidecar.reserveTokens, sidecar.prepareAt);
+  writeLine(
+    `  points (example calibration ${JSON.stringify(DRY_RUN_CALIBRATION)}): window ${plan.window}, backgroundTrigger ${points.backgroundTrigger}, preparePoint ${points.preparePoint}, prepareAt ${sidecar.prepareAt}, capPoint ${plan.capPoint ?? `none (host threshold ${plan.hostThreshold})`}, hostThreshold ${plan.hostThreshold}`,
+  );
+  writeLine(
+    cell.background
+      ? `  pass: new threshold candidate adopted (details.candidateId), no compact RPC, tokensBefore >= preparePoint ${points.preparePoint}; the cap point need not be crossed`
+      : `  pass: compaction_start/end:${plan.capApplies ? "manual" : "threshold"}, no compact RPC, tokensBefore >= capPoint ${plan.capPoint ?? plan.hostThreshold}`,
+  );
+}
+
+function writeDryRunExpectation(cell: Cell): void {
+  const expected =
+    cell.point === "manual" ? caseLane(cell) : { lane: laneFor(), background: cell.background };
+  const backend = expected.background ? (expected.lane?.backendId ?? "text") : "none (foreground)";
+  writeLine(
+    `  expect ${cell.point}: backend ${backend}, strategy ${expected.lane?.strategy ?? "local-reconciled"}; journal < ${MAX_LANE_RECORDS} records, one per observed fallback/cancel`,
+  );
+}
+
+async function writeDryRunCell(cell: Cell): Promise<void> {
+  const unprovable = unprovableReason(cell);
+  const key = rpcProbeExpectationKey(opts().model, cell.point);
+  writeLine(`\ncell ${cell.key}${unprovable === undefined ? "" : ` (unprovable: ${unprovable})`}`);
+  writeLine(`  budget row: ${key ?? "none (no runaway stop)"}`);
+  await writeDryRunSettings(cell);
+  writeDryRunCases(cell);
+  if (cell.point === "auto") await writeDryRunAutoPoints(cell);
+  writeDryRunExpectation(cell);
+}
+
+async function dryRun(): Promise<void> {
+  writeDryRunHeader();
+  for (const cell of run().cells) await writeDryRunCell(cell);
 }
 
 const runFile = promisify(execFile);
@@ -528,7 +545,8 @@ function redact<T>(key: string, value: T): T | string {
   return key === "signature" && isString(value) ? `<redacted:${value.length}>` : value;
 }
 let logQueue: Promise<void> = Promise.resolve();
-function log<T extends object>(record: T): void {
+type LogRecord = Readonly<Record<string, RuntimeValue>>;
+function log(record: LogRecord): void {
   const line = `${JSON.stringify({ at: Date.now(), ...record }, redact)}\n`;
   logQueue = logQueue.then(async () => {
     await live().evidence.write(line);
@@ -545,30 +563,9 @@ interface Session {
   close(): Promise<void>;
 }
 
-function probeExtensionSource(hostReserve: number): string {
-  const imports = {
-    api: join(checkout, "node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
-    registry: join(checkout, "packages/choco-pi-compaction/src/background/registry.ts"),
-    capture: join(checkout, "packages/choco-pi-compaction/src/anthropic/capture.ts"),
-    xaiCapture: join(checkout, "packages/choco-pi-compaction/src/xai/capture.ts"),
-    cap: join(checkout, "profile/extensions/model-context-cap.ts"),
-    policy: join(checkout, "profile/extensions/lib/context-policy.ts"),
-  };
-  const codexSendsKey = "choco-pi.rpc-probe.codex-sends";
-  const settings = {
-    softCap: opts().softCap,
-    compactionPoint: opts().compactionPoint,
-    hostReserve,
-  };
-  return `import type { ExtensionAPI } from ${JSON.stringify(imports.api)};
-import { getRegistry } from ${JSON.stringify(imports.registry)};
-import { capturesFor, transportRefusals } from ${JSON.stringify(imports.capture)};
-import { xaiCapturesFor } from ${JSON.stringify(imports.xaiCapture)};
-import { resolvePolicy } from ${JSON.stringify(imports.cap)};
-import { readNativeContextWindow } from ${JSON.stringify(imports.policy)};
-import { createHash } from "node:crypto";
-const SETTINGS = ${JSON.stringify(settings)};
-const HEAD_CHARS = 80;
+const CODEX_SENDS_KEY = "choco-pi.rpc-probe.codex-sends";
+
+const PROBE_CAPTURE_HELPERS = `const HEAD_CHARS = 80;
 const SEND_LIMIT = 16;
 type Sent = { seq: number; model: string | null; prewarm: boolean; previousResponseId: boolean; digests: string[] };
 function digest(text: string): string {
@@ -586,7 +583,7 @@ function encryptedDigests(items: unknown): string[] {
   return found;
 }
 function codexSends(): Sent[] {
-  const key = Symbol.for(${JSON.stringify(codexSendsKey)});
+  const key = Symbol.for(${JSON.stringify(CODEX_SENDS_KEY)});
   const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
   if (Array.isArray(existing)) return existing;
   const sends: Sent[] = [];
@@ -630,7 +627,9 @@ function systemHead(body: unknown): string | null {
   return typeof first.text === "string" ? first.text.slice(0, HEAD_CHARS) : null;
 }
 let requestSystemHead: string | null = null;
-export default function (pi: ExtensionAPI) {
+`;
+
+const PROBE_EXTENSION_BODY = `export default function (pi: ExtensionAPI) {
   const sends = codexSends();
   pi.on("before_provider_request", (event) => {
     const head = systemHead(event.payload);
@@ -672,6 +671,30 @@ export default function (pi: ExtensionAPI) {
   });
 }
 `;
+
+function probeExtensionSource(hostReserve: number): string {
+  const imports = {
+    api: join(checkout, "node_modules/@earendil-works/pi-coding-agent/dist/index.js"),
+    registry: join(checkout, "packages/choco-pi-compaction/src/background/registry.ts"),
+    capture: join(checkout, "packages/choco-pi-compaction/src/anthropic/capture.ts"),
+    xaiCapture: join(checkout, "packages/choco-pi-compaction/src/xai/capture.ts"),
+    cap: join(checkout, "profile/extensions/model-context-cap.ts"),
+    policy: join(checkout, "profile/extensions/lib/context-policy.ts"),
+  };
+  const settings = {
+    softCap: opts().softCap,
+    compactionPoint: opts().compactionPoint,
+    hostReserve,
+  };
+  return `import type { ExtensionAPI } from ${JSON.stringify(imports.api)};
+import { getRegistry } from ${JSON.stringify(imports.registry)};
+import { capturesFor, transportRefusals } from ${JSON.stringify(imports.capture)};
+import { xaiCapturesFor } from ${JSON.stringify(imports.xaiCapture)};
+import { resolvePolicy } from ${JSON.stringify(imports.cap)};
+import { readNativeContextWindow } from ${JSON.stringify(imports.policy)};
+import { createHash } from "node:crypto";
+const SETTINGS = ${JSON.stringify(settings)};
+${PROBE_CAPTURE_HELPERS}${PROBE_EXTENSION_BODY}`;
 }
 
 class RunawayError extends Error {
@@ -715,35 +738,202 @@ function countUsage(message: UsageMessage): RunawayError | undefined {
 }
 
 let launches = 0;
-async function launch(label: string, settings: LaunchSettings, reuse?: string): Promise<Session> {
+
+interface LaunchDirs {
+  readonly dir: string;
+  readonly agentDir: string;
+  readonly workspace: string;
+  readonly sessionsDir: string;
+  readonly probeExtension: string;
+}
+
+function launchDirs(label: string, reuse: string | undefined): LaunchDirs {
   const dir =
     reuse ?? `${String(++launches).padStart(2, "0")}-${label.replace(/[^A-Za-z0-9.-]+/g, "_")}`;
-  const { launcher, scratch } = live();
+  const { scratch } = live();
   const agentDir = join(scratch, dir, "agent");
-  const workspace = join(scratch, dir, "workspace");
-  const sessionsDir = join(scratch, dir, "sessions");
-  const probeExtension = join(agentDir, "probe-compaction-status.ts");
-  if (reuse === undefined) {
+  return {
+    dir,
+    agentDir,
+    workspace: join(scratch, dir, "workspace"),
+    sessionsDir: join(scratch, dir, "sessions"),
+    probeExtension: join(agentDir, "probe-compaction-status.ts"),
+  };
+}
+
+async function prepareAgentDir(dirs: LaunchDirs, settings: LaunchSettings, fresh: boolean) {
+  if (fresh) {
     await Promise.all([
-      mkdir(join(agentDir, "extensions"), { recursive: true }),
-      mkdir(workspace, { recursive: true }),
-      mkdir(sessionsDir, { recursive: true }),
+      mkdir(join(dirs.agentDir, "extensions"), { recursive: true }),
+      mkdir(dirs.workspace, { recursive: true }),
+      mkdir(dirs.sessionsDir, { recursive: true }),
     ]);
-    await copyAgentFiles(opts().source, agentDir);
+    await copyAgentFiles(opts().source, dirs.agentDir);
   }
-  const files = await buildAgentFiles(opts(), settings, join(agentDir, "choco-pi-codex.json"));
-  if (reuse === undefined) {
+  const files = await buildAgentFiles(opts(), settings, join(dirs.agentDir, "choco-pi-codex.json"));
+  if (fresh) {
     await Promise.all([
-      writeFile(join(agentDir, "settings.json"), files.settings),
-      writeFile(
-        join(agentDir, "extensions", "background-compaction.json"),
-        files.backgroundSidecar,
-      ),
-      writeFile(join(agentDir, "choco-pi-codex.json"), files.codexConfig),
-      writeFile(join(agentDir, "SYSTEM.md"), files.systemPrompt),
+      writeFile(join(dirs.agentDir, "settings.json"), JSON.stringify(files.settings, null, 2)),
+      writeFile(join(dirs.agentDir, "SYSTEM.md"), files.systemPrompt),
     ]);
-    await writeFile(probeExtension, probeExtensionSource(settings.reserveTokens));
+    await writeFile(dirs.probeExtension, probeExtensionSource(settings.reserveTokens));
   }
+  return files;
+}
+
+function spawnProbePi(dirs: LaunchDirs): ChildProcess {
+  const { launcher, scratch } = live();
+  return spawn(
+    launcher,
+    [
+      "--mode",
+      "rpc",
+      "--approve",
+      "--session-dir",
+      dirs.sessionsDir,
+      "--provider",
+      opts().provider,
+      "--model",
+      opts().modelId,
+      "--thinking",
+      "off",
+      "--extension",
+      dirs.probeExtension,
+    ],
+    {
+      cwd: dirs.workspace,
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: dirs.agentDir,
+        PI_CODING_AGENT_SESSION_DIR: dirs.sessionsDir,
+        TMPDIR: scratch,
+        PI_SKIP_VERSION_CHECK: "1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+}
+
+const UI_DIALOG_METHODS: readonly string[] = ["select", "input", "editor", "confirm"];
+
+function uiDialogId(value: WireRecord): string | undefined {
+  if (value.type !== "extension_ui_request" || !value.id) return undefined;
+  return UI_DIALOG_METHODS.includes(value.method ?? "") ? value.id : undefined;
+}
+
+function asError(cause: unknown): Error {
+  return cause instanceof Error ? cause : new Error(String(cause));
+}
+
+class ProbeRpc {
+  readonly records: WireRecord[] = [];
+  readonly label: string;
+  readonly child: ChildProcess;
+  private pending = "";
+  private failure: Error | undefined;
+  private alive = true;
+  private closing = false;
+  private nextId = 0;
+
+  constructor(label: string, child: ChildProcess) {
+    this.label = label;
+    this.child = child;
+    child.once("error", (error) => {
+      this.alive = false;
+      this.failure ??= error;
+    });
+    child.once("exit", (code, signal) => {
+      this.alive = false;
+      if (!this.closing) this.failure ??= new Error(`pi exited unexpectedly: ${code ?? signal}`);
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      this.receive(chunk);
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      log({ label, stderr: chunk });
+    });
+  }
+
+  private receive(chunk: string): void {
+    this.pending += chunk;
+    let boundary = this.pending.indexOf("\n");
+    while (boundary >= 0) {
+      const line = this.pending.slice(0, boundary).replace(/\r$/, "");
+      this.pending = this.pending.slice(boundary + 1);
+      boundary = this.pending.indexOf("\n");
+      this.receiveLine(line);
+    }
+  }
+
+  private receiveLine(line: string): void {
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch (error) {
+      this.failure ??= asError(error);
+      return;
+    }
+    if (!matches(WireSchema, value)) return;
+    this.records.push(value);
+    log({ label: this.label, wire: value });
+    if (value.type === "message_end" && matches(UsageMessageSchema, value.message)) {
+      const runaway = countUsage(value.message);
+      if (runaway !== undefined) this.failure ??= runaway;
+    }
+    const dialogId = uiDialogId(value);
+    if (dialogId === undefined) return;
+    this.send({ type: "extension_ui_response", id: dialogId, cancelled: true }).catch(
+      (cause: unknown) => {
+        this.failure ??= asError(cause);
+      },
+    );
+  }
+
+  async send(value: Command): Promise<void> {
+    const stdin = this.child.stdin;
+    assert(this.alive && stdin, `${this.label}: pi is not writable`);
+    await new Promise<void>((resolveWrite, reject) => {
+      stdin.write(`${JSON.stringify(value)}\n`, (error) => {
+        if (error) reject(error);
+        else resolveWrite();
+      });
+    });
+  }
+
+  async waitFor(predicate: (value: WireRecord) => boolean, since: number): Promise<WireRecord> {
+    const deadline = Date.now() + opts().caseTimeoutMs;
+    while (Date.now() < deadline) {
+      if (this.failure) throw this.failure;
+      const found = this.records.slice(since).find(predicate);
+      if (found) return found;
+      await delay(25);
+    }
+    throw new Error(
+      `${this.label}: timed out; last records: ${JSON.stringify(this.records.slice(-3))}`,
+    );
+  }
+
+  async command(type: string, extra: Partial<Command> = {}): Promise<WireRecord> {
+    const id = `probe-${++this.nextId}`;
+    const since = this.records.length;
+    await this.send({ id, type, ...extra });
+    return this.waitFor((value) => value.type === "response" && value.id === id, since);
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    this.child.stdin?.end();
+    const deadline = Date.now() + 15_000;
+    while (this.alive && Date.now() < deadline) await delay(50);
+    if (this.alive) this.child.kill("SIGKILL");
+  }
+}
+
+async function launch(label: string, settings: LaunchSettings, reuse?: string): Promise<Session> {
+  const dirs = launchDirs(label, reuse);
+  const files = await prepareAgentDir(dirs, settings, reuse === undefined);
   log({
     label,
     relaunch: reuse !== undefined,
@@ -755,132 +945,21 @@ async function launch(label: string, settings: LaunchSettings, reuse?: string): 
       systemPromptSource: files.systemPromptSource,
     },
   });
-  const child: ChildProcess = spawn(
-    launcher,
-    [
-      "--mode",
-      "rpc",
-      "--approve",
-      "--session-dir",
-      sessionsDir,
-      "--provider",
-      opts().provider,
-      "--model",
-      opts().modelId,
-      "--thinking",
-      "off",
-      "--extension",
-      probeExtension,
-    ],
-    {
-      cwd: workspace,
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-        PI_CODING_AGENT_SESSION_DIR: sessionsDir,
-        TMPDIR: scratch,
-        PI_SKIP_VERSION_CHECK: "1",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
-  const records: WireRecord[] = [];
-  let pending = "";
-  let failure: Error | undefined;
-  let alive = true;
-  let closing = false;
-  child.once("error", (error) => {
-    alive = false;
-    failure ??= error;
-  });
-  child.once("exit", (code, signal) => {
-    alive = false;
-    if (!closing) failure ??= new Error(`pi exited unexpectedly: ${code ?? signal}`);
-  });
-  child.stdout?.setEncoding("utf8");
-  child.stdout?.on("data", (chunk: string) => {
-    pending += chunk;
-    let boundary = pending.indexOf("\n");
-    while (boundary >= 0) {
-      const line = pending.slice(0, boundary).replace(/\r$/, "");
-      pending = pending.slice(boundary + 1);
-      boundary = pending.indexOf("\n");
-      let value: unknown;
-      try {
-        value = JSON.parse(line);
-      } catch (error) {
-        failure ??= error instanceof Error ? error : new Error(String(error));
-        continue;
-      }
-      if (!matches(WireSchema, value)) continue;
-      records.push(value);
-      log({ label, wire: value });
-      if (value.type === "message_end") {
-        const runaway = matches(UsageMessageSchema, value.message)
-          ? countUsage(value.message)
-          : undefined;
-        if (runaway !== undefined) failure ??= runaway;
-      }
-      if (
-        value.type === "extension_ui_request" &&
-        value.id &&
-        ["select", "input", "editor", "confirm"].includes(value.method ?? "")
-      ) {
-        send({ type: "extension_ui_response", id: value.id, cancelled: true }).catch(
-          (error: Error) => {
-            failure ??= error;
-          },
-        );
-      }
-    }
-  });
-  child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => {
-    log({ label, stderr: chunk });
-  });
-  let nextId = 0;
-  async function send(value: Command): Promise<void> {
-    const stdin = child.stdin;
-    assert(alive && stdin, `${label}: pi is not writable`);
-    await new Promise<void>((resolveWrite, reject) => {
-      stdin.write(`${JSON.stringify(value)}\n`, (error) =>
-        error ? reject(error) : resolveWrite(),
-      );
-    });
-  }
-  async function waitFor(
-    predicate: (value: WireRecord) => boolean,
-    since: number,
-  ): Promise<WireRecord> {
-    const deadline = Date.now() + opts().caseTimeoutMs;
-    while (Date.now() < deadline) {
-      if (failure) throw failure;
-      const found = records.slice(since).find(predicate);
-      if (found) return found;
-      await delay(25);
-    }
-    throw new Error(`${label}: timed out; last records: ${JSON.stringify(records.slice(-3))}`);
-  }
-  async function command(type: string, extra: Partial<Command> = {}): Promise<WireRecord> {
-    const id = `probe-${++nextId}`;
-    const since = records.length;
-    await send({ id, type, ...extra });
-    return waitFor((value) => value.type === "response" && value.id === id, since);
-  }
-  async function close(): Promise<void> {
-    closing = true;
-    child.stdin?.end();
-    const deadline = Date.now() + 15_000;
-    while (alive && Date.now() < deadline) await delay(50);
-    if (alive) child.kill("SIGKILL");
-  }
-  const sidecar = parseSidecar(files.backgroundSidecar);
-  const session: Session = { label, dir, records, sidecar, command, waitFor, close };
+  const rpc = new ProbeRpc(label, spawnProbePi(dirs));
+  const session: Session = {
+    label,
+    dir: dirs.dir,
+    records: rpc.records,
+    sidecar: files.backgroundCompaction,
+    command: (type, extra) => rpc.command(type, extra),
+    waitFor: (predicate, since) => rpc.waitFor(predicate, since),
+    close: () => rpc.close(),
+  };
   try {
-    const state = await command("get_state");
+    const state = await rpc.command("get_state");
     assert.equal(state.success, true, `get_state failed: ${state.error ?? ""}`);
   } catch (error) {
-    await close();
+    await rpc.close();
     throw error;
   }
   return session;
@@ -934,25 +1013,35 @@ interface ErrorTally {
   readonly count: number;
   readonly first: string | null;
 }
+type AssistantMessage = Static<typeof AssistantMessageSchema>;
+
+function recordMessages(value: WireRecord): unknown[] {
+  if (value.type === "agent_end") return [...(value.messages ?? [])];
+  if (value.type === "message_end" || value.type === "turn_end") return [value.message];
+  return [];
+}
+
+function isErroredAssistant(message: AssistantMessage): boolean {
+  return message.stopReason === "error" || message.errorMessage !== undefined;
+}
+
+function assistantErrorKey(message: AssistantMessage): string {
+  return JSON.stringify([
+    message.timestamp ?? null,
+    message.responseId ?? null,
+    message.stopReason ?? null,
+    message.errorMessage ?? null,
+  ]);
+}
+
 function errorsSince(session: Session, since: number): ErrorTally {
   const seen = new Set<string>();
   let first: string | null = null;
   let compactionErrors = 0;
   for (const value of session.records.slice(since)) {
-    const messages: unknown[] = [];
-    if (value.type === "agent_end") messages.push(...(value.messages ?? []));
-    if (value.type === "message_end" || value.type === "turn_end") messages.push(value.message);
-    for (const message of messages) {
-      if (!matches(AssistantMessageSchema, message)) continue;
-      if (message.stopReason !== "error" && message.errorMessage === undefined) continue;
-      seen.add(
-        JSON.stringify([
-          message.timestamp ?? null,
-          message.responseId ?? null,
-          message.stopReason ?? null,
-          message.errorMessage ?? null,
-        ]),
-      );
+    for (const message of recordMessages(value)) {
+      if (!matches(AssistantMessageSchema, message) || !isErroredAssistant(message)) continue;
+      seen.add(assistantErrorKey(message));
       first ??= message.errorMessage ?? `stopReason ${message.stopReason ?? ""}`;
     }
     if (value.type === "compaction_end" && value.errorMessage !== undefined) {
@@ -1239,6 +1328,142 @@ function focusJournal(lane: NativeLane | undefined): JournalRequirements {
   };
 }
 
+interface ManualRun {
+  readonly session: Session;
+  readonly cell: Cell;
+  readonly name: string;
+  readonly lane: NativeLane | undefined;
+  readonly detail: DetailMap;
+  readonly since: number;
+  readonly before: number;
+  readonly response: WireRecord;
+  readonly commandEvents: string[];
+}
+
+interface ManualOutcome {
+  readonly pass: boolean;
+  readonly entry: CompactionEntry | undefined;
+}
+
+async function priorCandidateIds(session: Session, background: boolean): Promise<Set<string>> {
+  const prior = new Set<string>();
+  if (!background) return prior;
+  for (const row of (await probeStatus(session)).rows)
+    if (row.candidateId !== undefined) prior.add(row.candidateId);
+  return prior;
+}
+
+function manualCompactDetail(
+  instructions: string | undefined,
+  background: boolean,
+  command: { readonly response: WireRecord; readonly events: string[] },
+  pre: DetailMap | undefined,
+  identity: Provenance,
+): DetailMap {
+  const { response, events } = command;
+  return new Map<string, DetailValue>([
+    ["instructions", instructions ?? null],
+    ["path", background ? "background" : "foreground"],
+    ["rpcSuccess", response.success === true],
+    ["rpcError", response.error ?? null],
+    [
+      "rpcData",
+      response.data === undefined ? "undefined" : JSON.stringify(response.data).slice(0, 200),
+    ],
+    ["commandEvents", events],
+    ...(pre ?? []),
+    ...identity.detail,
+  ]);
+}
+
+function setErrorDetail(detail: DetailMap, errors: ErrorTally): void {
+  detail.set("erroredTurns", errors.count);
+  detail.set("firstError", errors.first);
+}
+
+function promptAfter(run: ManualRun): Promise<void> {
+  return prompt(run.session, `AFTER-${run.name}: reply with exactly ACK-AFTER`);
+}
+
+async function backgroundManualOutcome(
+  run: ManualRun,
+  prior: ReadonlySet<string>,
+): Promise<ManualOutcome | undefined> {
+  const { session, detail, response, commandEvents } = run;
+  const accepted =
+    response.success === true && response.data === undefined && commandEvents.length === 0;
+  detail.set("accepted", accepted);
+  if (!accepted) {
+    await promptAfter(run);
+    setErrorDetail(detail, errorsSince(session, run.since));
+    record(run.cell, run.name, "fail", detail);
+    return undefined;
+  }
+  const row = await waitForNewCandidate(session, prior);
+  const adoptedBeforePrompt = (await branchCompactionCount(session)) > run.before;
+  detail.set("candidateState", row.state);
+  detail.set("statusBackend", row.backendId ?? null);
+  detail.set("statusReason", row.reason ?? null);
+  detail.set("adoptedBeforePrompt", adoptedBeforePrompt);
+  const promptSince = session.records.length;
+  await promptAfter(run);
+  detail.set("followUpEvents", compactionEvents(session, promptSince));
+  const entry = await waitForNewCompaction(session, run.before, 30_000);
+  detail.set("adopted", entry !== undefined);
+  if (entry === undefined) return { pass: false, entry };
+  const settled = row.state === "ready" || row.state === "installed";
+  const proof = await provenance(session, entry, true, run.lane);
+  for (const [key, value] of proof.detail) detail.set(key, value);
+  const expectedBackend = run.lane?.backendId ?? "text";
+  detail.set("statusNamesBackend", row.backendId === expectedBackend);
+  const pass =
+    settled &&
+    proof.pass &&
+    row.backendId === expectedBackend &&
+    backgroundCandidate(entry) === row.candidateId;
+  return { pass, entry };
+}
+
+async function foregroundManualOutcome(run: ManualRun): Promise<ManualOutcome> {
+  const { session, detail, commandEvents } = run;
+  const entry = await waitForNewCompaction(session, run.before, 30_000);
+  const hostRan =
+    commandEvents.includes("compaction_start:manual") &&
+    commandEvents.includes("compaction_end:manual");
+  detail.set("hostRan", hostRan);
+  detail.set("compacted", entry !== undefined);
+  await promptAfter(run);
+  const pass = run.response.success === true && hostRan && entry !== undefined;
+  if (entry === undefined) return { pass, entry };
+  const proof = await provenance(session, entry, false, run.lane);
+  for (const [key, value] of proof.detail) detail.set(key, value);
+  return { pass: pass && proof.pass, entry };
+}
+
+async function manualJournalClean(
+  run: ManualRun,
+  entry: CompactionEntry | undefined,
+  window: { readonly journalStart: number; readonly commandSince: number },
+  requirements: JournalRequirements | undefined,
+): Promise<boolean> {
+  const { lane } = run;
+  const observedFallback =
+    lane !== undefined && entry !== undefined && strategyOf(entry) !== lane.strategy;
+  const aborts = abortedCompactions(run.session.records.slice(window.commandSince));
+  const cancels = Math.max(aborts, run.response.success === true ? 0 : 1);
+  const journal = await journalSince(run.session, window.journalStart, {
+    ...requirements,
+    events: [
+      ...(requirements?.events ?? []),
+      ...(observedFallback ? (["fallback"] as const) : []),
+      ...Array.from({ length: cancels }, () => "cancel" as const),
+    ],
+  });
+  run.detail.set("journalRecords", journal.records);
+  run.detail.set("journalProblems", journal.problems);
+  return journal.problems.length === 0;
+}
+
 async function manualCase(
   session: Session,
   cell: Cell,
@@ -1251,98 +1476,43 @@ async function manualCase(
   const since = session.records.length;
   const journalStart = await journalCount(session);
   const before = await branchCompactionCount(session);
-  const prior = new Set<string>();
-  if (background)
-    for (const row of (await probeStatus(session)).rows)
-      if (row.candidateId !== undefined) prior.add(row.candidateId);
+  const prior = await priorCandidateIds(session, background);
   const commandSince = session.records.length;
   const extra: Partial<Command> = {};
   if (instructions !== undefined) extra.customInstructions = instructions;
   const response = await session.command("compact", extra);
   const commandEvents = compactionEvents(session, commandSince);
-  const detail: DetailMap = new Map<string, DetailValue>([
-    ["instructions", instructions ?? null],
-    ["path", background ? "background" : "foreground"],
-    ["rpcSuccess", response.success === true],
-    ["rpcError", response.error ?? null],
-    [
-      "rpcData",
-      response.data === undefined ? "undefined" : JSON.stringify(response.data).slice(0, 200),
-    ],
-    ["commandEvents", commandEvents],
-    ...(caseOptions.pre?.detail ?? []),
-    ...identity.detail,
-  ]);
-  let pass: boolean;
-  let entry: CompactionEntry | undefined;
-  if (background) {
-    const accepted =
-      response.success === true && response.data === undefined && commandEvents.length === 0;
-    detail.set("accepted", accepted);
-    if (!accepted) {
-      await prompt(session, `AFTER-${name}: reply with exactly ACK-AFTER`);
-      const errors = errorsSince(session, since);
-      detail.set("erroredTurns", errors.count);
-      detail.set("firstError", errors.first);
-      record(cell, name, "fail", detail);
-      return;
-    }
-    const row = await waitForNewCandidate(session, prior);
-    const adoptedBeforePrompt = (await branchCompactionCount(session)) > before;
-    detail.set("candidateState", row.state);
-    detail.set("statusBackend", row.backendId ?? null);
-    detail.set("statusReason", row.reason ?? null);
-    detail.set("adoptedBeforePrompt", adoptedBeforePrompt);
-    const promptSince = session.records.length;
-    await prompt(session, `AFTER-${name}: reply with exactly ACK-AFTER`);
-    detail.set("followUpEvents", compactionEvents(session, promptSince));
-    entry = await waitForNewCompaction(session, before, 30_000);
-    detail.set("adopted", entry !== undefined);
-    const settled = row.state === "ready" || row.state === "installed";
-    pass = settled && entry !== undefined;
-    if (entry !== undefined) {
-      const proof = await provenance(session, entry, true, lane);
-      for (const [key, value] of proof.detail) detail.set(key, value);
-      const expectedBackend = lane?.backendId ?? "text";
-      detail.set("statusNamesBackend", row.backendId === expectedBackend);
-      pass &&=
-        proof.pass &&
-        row.backendId === expectedBackend &&
-        backgroundCandidate(entry) === row.candidateId;
-    }
-  } else {
-    entry = await waitForNewCompaction(session, before, 30_000);
-    const hostRan =
-      commandEvents.includes("compaction_start:manual") &&
-      commandEvents.includes("compaction_end:manual");
-    detail.set("hostRan", hostRan);
-    detail.set("compacted", entry !== undefined);
-    await prompt(session, `AFTER-${name}: reply with exactly ACK-AFTER`);
-    pass = response.success === true && hostRan && entry !== undefined;
-    if (entry !== undefined) {
-      const proof = await provenance(session, entry, false, lane);
-      for (const [key, value] of proof.detail) detail.set(key, value);
-      pass &&= proof.pass;
-    }
-  }
-  const observedFallback =
-    lane !== undefined && entry !== undefined && strategyOf(entry) !== lane.strategy;
-  const aborts = abortedCompactions(session.records.slice(commandSince));
-  const cancels = Math.max(aborts, response.success === true ? 0 : 1);
-  const journal = await journalSince(session, journalStart, {
-    ...caseOptions.journal,
-    events: [
-      ...(caseOptions.journal?.events ?? []),
-      ...(observedFallback ? (["fallback"] as const) : []),
-      ...Array.from({ length: cancels }, () => "cancel" as const),
-    ],
-  });
-  detail.set("journalRecords", journal.records);
-  detail.set("journalProblems", journal.problems);
+  const detail = manualCompactDetail(
+    instructions,
+    background,
+    { response, events: commandEvents },
+    caseOptions.pre?.detail,
+    identity,
+  );
+  const run: ManualRun = {
+    session,
+    cell,
+    name,
+    lane,
+    detail,
+    since,
+    before,
+    response,
+    commandEvents,
+  };
+  const outcome = background
+    ? await backgroundManualOutcome(run, prior)
+    : await foregroundManualOutcome(run);
+  if (outcome === undefined) return;
+  const journalClean = await manualJournalClean(
+    run,
+    outcome.entry,
+    { journalStart, commandSince },
+    caseOptions.journal,
+  );
   const errors = errorsSince(session, since);
-  detail.set("erroredTurns", errors.count);
-  detail.set("firstError", errors.first);
-  pass &&= (caseOptions.pre?.pass ?? true) && journal.problems.length === 0;
+  setErrorDetail(detail, errors);
+  const pass = outcome.pass && (caseOptions.pre?.pass ?? true) && journalClean;
   record(cell, name, pass && identity.pass && errors.count === 0 ? "pass" : "fail", detail);
 }
 
@@ -1417,49 +1587,56 @@ function firstFrameFor(
   );
 }
 
-async function modelSwitchReplayCase(
-  session: Session,
-  cell: Cell,
-  variant: "foreground" | "background",
-): Promise<void> {
-  const name = `${cell.key}:model-switch-replay`;
-  assert.ok(
-    APPROVED_LIVE_MODELS.includes(CODEX_SWITCH_TARGET),
-    `${CODEX_SWITCH_TARGET} unapproved`,
-  );
-  const lane = laneFor();
-  const target = modelParts(CODEX_SWITCH_TARGET);
-  const since = session.records.length;
-  const journalStart = await journalCount(session);
+interface SwitchCheckpoint {
+  readonly latest: CompactionEntry | undefined;
+  readonly codexCheckpoint: boolean;
+  readonly candidate: string | null;
+  readonly scopeModel: string | null;
+  readonly backgroundCheckpoint: boolean;
+}
+
+async function latestSwitchCheckpoint(session: Session): Promise<SwitchCheckpoint> {
   const latest = compactions((await allEntries(session)).branch).at(-1);
-  const codexCheckpoint = latest !== undefined && strategyOf(latest) === lane?.strategy;
-  const scope =
-    latest !== undefined && matches(BackgroundScopeSchema, latest.details)
-      ? latest.details.background.providerScope
-      : undefined;
-  const candidate = latest === undefined ? null : (backgroundCandidate(latest) ?? null);
-  const backgroundCheckpoint =
-    candidate !== null && scope?.provider === opts().provider && scope.model === opts().modelId;
-  const detail: DetailMap = new Map<string, DetailValue>([
-    ["variant", variant],
-    ["switchModel", CODEX_SWITCH_TARGET],
-    ["codexCheckpointBefore", codexCheckpoint],
-    ["checkpointEntryId", latest?.id ?? null],
-    ["checkpointCandidate", candidate],
-    ["providerScopeModel", scope?.model ?? null],
-    ["backgroundCheckpoint", backgroundCheckpoint],
-  ]);
-  const precondition = codexCheckpoint && (variant === "foreground" || backgroundCheckpoint);
-  if (!precondition || latest === undefined) {
-    detail.set("notPrompted", "precondition failed: no matching Codex checkpoint");
-    record(cell, name, "fail", detail);
-    return;
+  if (latest === undefined) {
+    return {
+      latest,
+      codexCheckpoint: false,
+      candidate: null,
+      scopeModel: null,
+      backgroundCheckpoint: false,
+    };
   }
-  const frozen: FrozenCheckpoint = {
-    entryId: latest.id,
-    digests: checkpointDigests(latest),
+  const scope = matches(BackgroundScopeSchema, latest.details)
+    ? latest.details.background.providerScope
+    : undefined;
+  const candidate = backgroundCandidate(latest) ?? null;
+  return {
+    latest,
+    codexCheckpoint: strategyOf(latest) === laneFor()?.strategy,
+    candidate,
+    scopeModel: scope?.model ?? null,
+    backgroundCheckpoint:
+      candidate !== null && scope?.provider === opts().provider && scope.model === opts().modelId,
   };
-  detail.set("frozenCheckpointItems", frozen.digests.length);
+}
+
+interface SwitchTurns {
+  readonly away: WireRecord;
+  readonly back: WireRecord;
+  readonly awayErrors: ErrorTally;
+  readonly backErrors: ErrorTally;
+  readonly shown: string[];
+  readonly frame: CodexSend | undefined;
+  readonly latestAfterSwitch: string | null;
+  readonly laneData: ReturnType<typeof laneRecordData>;
+}
+
+async function runSwitchTurns(
+  session: Session,
+  since: number,
+  journalStart: number,
+): Promise<SwitchTurns> {
+  const target = modelParts(CODEX_SWITCH_TARGET);
   const framesBefore = (await probeStatus(session)).codexSends.at(-1)?.seq ?? 0;
   const away = await session.command("set_model", target);
   const awaySince = session.records.length;
@@ -1473,51 +1650,142 @@ async function modelSwitchReplayCase(
   await prompt(session, "SWITCHED-BACK: reply with exactly ACK-BACK");
   const backErrors = errorsSince(session, backSince);
   const laneData = laneRecordData((await allEntries(session)).entries).slice(journalStart);
-  const verdict = modelSwitchVerdict({
-    variant,
-    frozen,
-    frame,
-    latestAfterSwitch,
-    laneData,
-    switchedAway: away.success === true,
-    switchedBack: back.success === true,
-    switchedTurnErrors: awayErrors.count,
-    backTurnErrors: backErrors.count,
-  });
-  const replayNotice = `Codex background checkpoint ${frozen.entryId} was made for model ${opts().modelId}; replaying it for ${target.modelId} through the foreground path`;
-  for (const [key, value] of [
-    ["switchedAway", away.success === true],
-    ["switchedTurnErrors", awayErrors.count],
-    ["switchedTurnFirstError", awayErrors.first],
+  return { away, back, awayErrors, backErrors, shown, frame, latestAfterSwitch, laneData };
+}
+
+function switchOutcomeDetail(
+  turns: SwitchTurns,
+  verdict: ModelSwitchVerdict,
+  replayNotice: string,
+): Array<[string, DetailValue]> {
+  const { frame } = turns;
+  return [
+    ["switchedAway", turns.away.success === true],
+    ["switchedTurnErrors", turns.awayErrors.count],
+    ["switchedTurnFirstError", turns.awayErrors.first],
     ["frameSeen", frame !== undefined],
     ["framePreviousResponseId", frame?.previousResponseId ?? null],
     ["frameCompactionItems", frame?.compactionItems ?? null],
     ["frameCarriesCheckpointItem", verdict.frameCarriesCheckpointItem],
-    ["latestCheckpointAfterSwitch", latestAfterSwitch],
+    ["latestCheckpointAfterSwitch", turns.latestAfterSwitch],
     ["replayFallbackRecords", verdict.replayFallbackRecords],
     ["otherReplayCheckpoints", verdict.otherReplayCheckpoints],
-    ["replayNoticeShown", shown.some((message) => message.includes(replayNotice))],
-    ["switchedBack", back.success === true],
-    ["backTurnErrors", backErrors.count],
-    ["backTurnFirstError", backErrors.first],
+    ["replayNoticeShown", turns.shown.some((message) => message.includes(replayNotice))],
+    ["switchedBack", turns.back.success === true],
+    ["backTurnErrors", turns.backErrors.count],
+    ["backTurnFirstError", turns.backErrors.first],
     ["journalRecords", verdict.journalRecords],
     ["journalProblems", verdict.journalProblems],
     ["failures", verdict.failures],
-  ] as const)
+  ];
+}
+
+async function modelSwitchReplayCase(
+  session: Session,
+  cell: Cell,
+  variant: "foreground" | "background",
+): Promise<void> {
+  const name = `${cell.key}:model-switch-replay`;
+  assert.ok(
+    APPROVED_LIVE_MODELS.includes(CODEX_SWITCH_TARGET),
+    `${CODEX_SWITCH_TARGET} unapproved`,
+  );
+  const since = session.records.length;
+  const journalStart = await journalCount(session);
+  const checkpoint = await latestSwitchCheckpoint(session);
+  const { latest } = checkpoint;
+  const detail: DetailMap = new Map<string, DetailValue>([
+    ["variant", variant],
+    ["switchModel", CODEX_SWITCH_TARGET],
+    ["codexCheckpointBefore", checkpoint.codexCheckpoint],
+    ["checkpointEntryId", latest?.id ?? null],
+    ["checkpointCandidate", checkpoint.candidate],
+    ["providerScopeModel", checkpoint.scopeModel],
+    ["backgroundCheckpoint", checkpoint.backgroundCheckpoint],
+  ]);
+  const precondition =
+    checkpoint.codexCheckpoint && (variant === "foreground" || checkpoint.backgroundCheckpoint);
+  if (!precondition || latest === undefined) {
+    detail.set("notPrompted", "precondition failed: no matching Codex checkpoint");
+    record(cell, name, "fail", detail);
+    return;
+  }
+  const frozen: FrozenCheckpoint = {
+    entryId: latest.id,
+    digests: checkpointDigests(latest),
+  };
+  detail.set("frozenCheckpointItems", frozen.digests.length);
+  const turns = await runSwitchTurns(session, since, journalStart);
+  const verdict = modelSwitchVerdict({
+    variant,
+    frozen,
+    frame: turns.frame,
+    latestAfterSwitch: turns.latestAfterSwitch,
+    laneData: turns.laneData,
+    switchedAway: turns.away.success === true,
+    switchedBack: turns.back.success === true,
+    switchedTurnErrors: turns.awayErrors.count,
+    backTurnErrors: turns.backErrors.count,
+  });
+  const replayNotice = `Codex background checkpoint ${frozen.entryId} was made for model ${opts().modelId}; replaying it for ${modelParts(CODEX_SWITCH_TARGET).modelId} through the foreground path`;
+  for (const [key, value] of switchOutcomeDetail(turns, verdict, replayNotice))
     detail.set(key, value);
   record(cell, name, verdict.verdict, detail);
 }
 
 type ResumeExpectation = "native" | "guard-cancel" | "local-fallback";
 
-async function resumeThenCompactCase(
-  holder: { current: Session },
-  cell: Cell,
-  identity: Provenance,
-): Promise<void> {
-  const name = `${cell.key}:resume-then-compact`;
-  const lane = laneFor();
-  assert.ok(lane !== undefined, "resume case needs a native lane");
+function resumeExpectation(lane: NativeLane, latestStrategy: string | null): ResumeExpectation {
+  if (!lane.needsCapture) return "native";
+  const opaque = latestStrategy !== null && OPAQUE_STRATEGIES.has(latestStrategy);
+  return opaque ? "guard-cancel" : "local-fallback";
+}
+
+function noticeShown(shown: readonly string[], text: string | undefined): boolean {
+  if (text === undefined) return false;
+  return shown.some((message) => message.includes(text));
+}
+
+interface FirstResumeCompact {
+  readonly first: WireRecord;
+  readonly firstEvents: string[];
+  readonly firstEntry: CompactionEntry | undefined;
+  readonly shown: string[];
+  readonly guardText: string | undefined;
+}
+
+interface StageOne {
+  readonly stageOne: boolean;
+  readonly requirements: JournalRequirements;
+}
+
+const STAGE_ONE = {
+  native: ({ first, firstEntry }: FirstResumeCompact, laneStrategy: string): StageOne => ({
+    stageOne:
+      first.success === true && firstEntry !== undefined && strategyOf(firstEntry) === laneStrategy,
+    requirements: {},
+  }),
+  "guard-cancel": ({ first, firstEntry, shown, guardText }: FirstResumeCompact): StageOne => ({
+    stageOne: first.success !== true && firstEntry === undefined && noticeShown(shown, guardText),
+    requirements: { events: ["cancel"], reasons: [REASONS.opaqueCheckpoint] },
+  }),
+  "local-fallback": (
+    { first, firstEntry, shown }: FirstResumeCompact,
+    laneStrategy: string,
+  ): StageOne => ({
+    stageOne:
+      first.success === true &&
+      firstEntry !== undefined &&
+      strategyOf(firstEntry) !== laneStrategy &&
+      shown.some((message) => message.includes("server-side compaction")),
+    requirements: { events: ["fallback"] },
+  }),
+} satisfies Record<
+  ResumeExpectation,
+  (compact: FirstResumeCompact, laneStrategy: string) => StageOne
+>;
+
+async function resumeInNewProcess(holder: { current: Session }, cell: Cell) {
   const state = await holder.current.command("get_state");
   assert.ok(matches(SessionFileSchema, state.data), "get_state carries no sessionFile");
   const sessionFile = state.data.sessionFile;
@@ -1534,17 +1802,15 @@ async function resumeThenCompactCase(
     switched.success === true &&
     matches(SwitchResultSchema, switched.data) &&
     !switched.data.cancelled;
-  const { entries, branch } = await allEntries(resumed);
-  const journalStart = laneRecordData(entries).length;
-  const latest = compactions(branch).at(-1);
-  const latestStrategy = latest === undefined ? null : strategyOf(latest);
-  const opaque = latestStrategy !== null && OPAQUE_STRATEGIES.has(latestStrategy);
-  const expectation: ResumeExpectation = !lane.needsCapture
-    ? "native"
-    : opaque
-      ? "guard-cancel"
-      : "local-fallback";
-  const before = compactions(branch).length;
+  return { resumed, switchedOk };
+}
+
+async function firstResumeCompact(
+  resumed: Session,
+  lane: NativeLane,
+  latest: CompactionEntry | undefined,
+  before: number,
+): Promise<FirstResumeCompact> {
   const since = resumed.records.length;
   const first = await resumed.command("compact");
   const firstEvents = compactionEvents(resumed, since);
@@ -1552,32 +1818,10 @@ async function resumeThenCompactCase(
   const shown = noticesSince(resumed, since);
   const provider = lane.strategy === "xai-responses-compaction-v1" ? "xai" : "codex";
   const guardText = latest === undefined ? undefined : OPAQUE_GUARD_NOTICE(provider, latest.id);
-  let stageOne: boolean;
-  let requirements: JournalRequirements;
-  if (expectation === "native") {
-    stageOne =
-      first.success === true &&
-      firstEntry !== undefined &&
-      strategyOf(firstEntry) === lane.strategy;
-    requirements = {};
-  } else if (expectation === "guard-cancel") {
-    stageOne =
-      first.success !== true &&
-      firstEntry === undefined &&
-      guardText !== undefined &&
-      shown.some((message) => message.includes(guardText));
-    requirements = { events: ["cancel"], reasons: [REASONS.opaqueCheckpoint] };
-  } else {
-    stageOne =
-      first.success === true &&
-      firstEntry !== undefined &&
-      strategyOf(firstEntry) !== lane.strategy &&
-      shown.some((message) => message.includes("server-side compaction"));
-    requirements = { events: ["fallback"] };
-  }
-  const journal = await journalSince(resumed, journalStart, requirements);
-  const turnSince = resumed.records.length;
-  await prompt(resumed, "RESUME-TURN: reply with exactly ACK-RESUME");
+  return { first, firstEvents, firstEntry, shown, guardText };
+}
+
+async function secondResumeCompact(resumed: Session, lane: NativeLane) {
   const beforeSecond = await branchCompactionCount(resumed);
   const secondSince = resumed.records.length;
   const second = await resumed.command("compact");
@@ -1585,6 +1829,30 @@ async function resumeThenCompactCase(
   const secondEntry = await waitForNewCompaction(resumed, beforeSecond, 30_000);
   const proof =
     secondEntry === undefined ? undefined : await provenance(resumed, secondEntry, false, lane);
+  return { second, secondEvents, proof };
+}
+
+async function resumeThenCompactCase(
+  holder: { current: Session },
+  cell: Cell,
+  identity: Provenance,
+): Promise<void> {
+  const name = `${cell.key}:resume-then-compact`;
+  const lane = laneFor();
+  assert.ok(lane !== undefined, "resume case needs a native lane");
+  const { resumed, switchedOk } = await resumeInNewProcess(holder, cell);
+  const { entries, branch } = await allEntries(resumed);
+  const journalStart = laneRecordData(entries).length;
+  const latest = compactions(branch).at(-1);
+  const latestStrategy = latest === undefined ? null : strategyOf(latest);
+  const expectation = resumeExpectation(lane, latestStrategy);
+  const firstCompact = await firstResumeCompact(resumed, lane, latest, compactions(branch).length);
+  const { first, firstEntry } = firstCompact;
+  const { stageOne, requirements } = STAGE_ONE[expectation](firstCompact, lane.strategy);
+  const journal = await journalSince(resumed, journalStart, requirements);
+  const turnSince = resumed.records.length;
+  await prompt(resumed, "RESUME-TURN: reply with exactly ACK-RESUME");
+  const { second, secondEvents, proof } = await secondResumeCompact(resumed, lane);
   await prompt(resumed, "AFTER-RESUME: reply with exactly ACK-AFTER");
   const errors = errorsSince(resumed, turnSince);
   const detail: DetailMap = new Map<string, DetailValue>([
@@ -1593,9 +1861,9 @@ async function resumeThenCompactCase(
     ["expectation", expectation],
     ["firstRpcSuccess", first.success === true],
     ["firstRpcError", first.error ?? null],
-    ["firstEvents", firstEvents],
+    ["firstEvents", firstCompact.firstEvents],
     ["firstStrategy", firstEntry === undefined ? null : strategyOf(firstEntry)],
-    ["guardNoticeShown", guardText !== undefined && shown.some((m) => m.includes(guardText))],
+    ["guardNoticeShown", noticeShown(firstCompact.shown, firstCompact.guardText)],
     ["stageOne", stageOne],
     ["journalRecords", journal.records],
     ["journalProblems", journal.problems],
@@ -1703,8 +1971,241 @@ async function calibrate(cell: Cell): Promise<Calibration> {
   }
 }
 
-async function runAutoCell(cell: Cell): Promise<void> {
+type AutoPlan = ReturnType<typeof planAuto>;
+
+interface AutoFire {
+  readonly fired: boolean;
+  readonly tokensAtFire: number | null;
+}
+
+async function promptUntilAutoCompaction(
+  session: Session,
+  cell: Cell,
+  before: number,
+  since: number,
+): Promise<AutoFire> {
+  for (let index = 0; index < 12; index += 1) {
+    const turnSince = session.records.length;
+    await prompt(session, `AUTO-SEED-${index}: ${FILLER}\nReply with exactly: ACK-${index}`);
+    await delay(1000);
+    await waitIdle(session);
+    const status = await probeStatus(session);
+    const stats = await session.command("get_session_stats");
+    const tokens = matches(StatsSchema, stats.data) ? stats.data.contextUsage.tokens : null;
+    log({ probe: `${cell.key} auto turn ${index}`, tokens, status });
+    const fired =
+      compactionEvents(session, turnSince).length > 0 ||
+      (await branchCompactionCount(session)) > before;
+    if (fired) return { fired, tokensAtFire: tokens };
+    if (errorsSince(session, since).count > 0) break;
+  }
+  return { fired: false, tokensAtFire: null };
+}
+
+interface AutoObservation {
+  readonly events: string[];
+  readonly compactRpcCalls: number;
+  readonly point: number | null;
+  readonly expectedReason: "manual" | "threshold";
+  readonly capPoint: number;
+  readonly window: number;
+  readonly points: ReturnType<typeof preparerPoints>;
+  readonly adoptedAt: number | null;
+}
+
+function observeAutoRun(
+  session: Session,
+  since: number,
+  start: ProbeStatus,
+  plan: AutoPlan,
+  entry: CompactionEntry | undefined,
+): AutoObservation {
+  const point = start.compactAt;
+  const window = start.window ?? plan.window;
+  return {
+    events: compactionEvents(session, since),
+    compactRpcCalls: session.records
+      .slice(since)
+      .filter((value) => value.type === "response" && value.command === "compact").length,
+    point,
+    expectedReason: point !== null ? "manual" : "threshold",
+    capPoint: point ?? plan.hostThreshold,
+    window,
+    points: preparerPoints(window, session.sidecar.reserveTokens, session.sidecar.prepareAt),
+    adoptedAt: entry?.tokensBefore ?? null,
+  };
+}
+
+function autoDetail(
+  fire: AutoFire,
+  observed: AutoObservation,
+  context: { readonly start: ProbeStatus; readonly plan: AutoPlan; readonly session: Session },
+  identity: Provenance,
+): DetailMap {
+  const { start, plan, session } = context;
+  return new Map<string, DetailValue>([
+    ["fired", fire.fired],
+    ["window", observed.window],
+    ["nativeWindow", start.nativeWindow],
+    ["point", observed.point],
+    ["capPoint", observed.capPoint],
+    ["backgroundTrigger", observed.points.backgroundTrigger],
+    ["preparePoint", observed.points.preparePoint],
+    ["prepareAt", session.sidecar.prepareAt],
+    ["adoptedAt", observed.adoptedAt],
+    ["compactRpcCalls", observed.compactRpcCalls],
+    ["plannedPoint", plan.plannedPoint],
+    ["reserveTokens", plan.reserveTokens],
+    ["hostThreshold", plan.hostThreshold],
+    ["sidecarReserveTokens", plan.sidecarReserveTokens],
+    ["softCap", opts().softCap],
+    ["compactionPoint", opts().compactionPoint],
+    ["tokensAtFire", fire.tokensAtFire],
+    ["events", observed.events.slice(0, 6)],
+    ["expectedReason", observed.expectedReason],
+    ...identity.detail,
+  ]);
+}
+
+function setAdoptedRowDetail(detail: DetailMap, row: StatusRow | undefined): void {
+  detail.set("statusCandidate", row?.candidateId ?? null);
+  detail.set("statusState", row?.state ?? null);
+  detail.set("statusBackend", row?.backendId ?? null);
+  detail.set("statusCommittedEntryId", row?.committedEntryId ?? null);
+}
+
+function setEntryBlockDetail(detail: DetailMap, entry: CompactionEntry | undefined): void {
+  detail.set(
+    "backgroundBlock",
+    entry !== undefined && matches(BackgroundBlockSchema, entry.details),
+  );
+  detail.set(
+    "ownerKey",
+    entry !== undefined && matches(OwnerKeySchema, entry.details) ? entry.details.ownerKey : null,
+  );
+}
+
+function adoptedRowReady(
+  row: StatusRow | undefined,
+  expectedBackend: string,
+  entryId: string | undefined,
+): boolean {
+  if (row === undefined) return false;
+  return (
+    READY_STATES.includes(row.state) &&
+    row.backendId === expectedBackend &&
+    (row.committedEntryId === undefined || row.committedEntryId === entryId)
+  );
+}
+
+interface BackgroundAdoption {
+  readonly lane: NativeLane | undefined;
+  readonly entry: CompactionEntry | undefined;
+  readonly adoptedStatus: ProbeStatus | undefined;
+  readonly prior: ReadonlySet<string>;
+}
+
+function backgroundAutoChecks(
+  detail: DetailMap,
+  adoption: BackgroundAdoption,
+  observed: AutoObservation,
+): boolean {
+  const { entry, prior } = adoption;
+  const { adoptedAt } = observed;
+  const candidate = entry === undefined ? null : (backgroundCandidate(entry) ?? null);
+  const row = adoption.adoptedStatus?.rows.find(
+    (item) => candidate !== null && item.candidateId === candidate,
+  );
+  const newCandidate = candidate !== null && !prior.has(candidate);
+  const automaticRoute = row !== undefined && row.customInstructions === undefined;
+  const reachedPreparePoint = adoptedAt !== null && adoptedAt >= observed.points.preparePoint;
+  const cleanEvents = observed.events.every(
+    (event) => !event.endsWith(":aborted") && !event.endsWith(":error"),
+  );
+  setAdoptedRowDetail(detail, row);
+  detail.set("newCandidate", newCandidate);
+  detail.set("automaticRoute", automaticRoute);
+  detail.set("reachedPreparePoint", reachedPreparePoint);
+  detail.set("adoptedBeforeCap", adoptedAt !== null && adoptedAt < observed.capPoint);
+  setEntryBlockDetail(detail, entry);
+  return (
+    newCandidate &&
+    automaticRoute &&
+    adoptedRowReady(row, adoption.lane?.backendId ?? "text", entry?.id) &&
+    reachedPreparePoint &&
+    cleanEvents
+  );
+}
+
+function foregroundAutoChecks(detail: DetailMap, observed: AutoObservation): boolean {
+  const { adoptedAt, expectedReason } = observed;
+  const reachedCap = adoptedAt !== null && adoptedAt >= observed.capPoint;
+  detail.set("reachedCapPoint", reachedCap);
+  return (
+    observed.events.includes(`compaction_start:${expectedReason}`) &&
+    observed.events.includes(`compaction_end:${expectedReason}`) &&
+    reachedCap
+  );
+}
+
+async function autoJournalClean(
+  session: Session,
+  window: { readonly since: number; readonly journalStart: number },
+  lane: NativeLane | undefined,
+  entry: CompactionEntry | undefined,
+  detail: DetailMap,
+): Promise<boolean> {
+  const observedFallback =
+    lane !== undefined && entry !== undefined && strategyOf(entry) !== lane.strategy;
+  const journal = autoJournalVerdict(
+    session.records.slice(window.since),
+    observedFallback,
+    laneRecordData((await allEntries(session)).entries).slice(window.journalStart),
+  );
+  detail.set("journalRecords", journal.records);
+  detail.set("journalProblems", journal.problems);
+  return journal.verdict === "pass";
+}
+
+async function autoCase(session: Session, cell: Cell, plan: AutoPlan): Promise<void> {
   const lane = laneFor();
+  const identity = await seedWithIdentity(session, cell, opts().seedTurns);
+  const start = await probeStatus(session);
+  const prior = new Set(
+    start.rows.flatMap((row) => (row.candidateId === undefined ? [] : [row.candidateId])),
+  );
+  const before = await branchCompactionCount(session);
+  const since = session.records.length;
+  const journalStart = await journalCount(session);
+  const fire = await promptUntilAutoCompaction(session, cell, before, since);
+  const entry = fire.fired ? await waitForNewCompaction(session, before, 60_000) : undefined;
+  const adoptedStatus = entry === undefined ? undefined : await probeStatus(session);
+  await prompt(session, "AFTER-AUTO: reply with exactly ACK-AUTO");
+  const observed = observeAutoRun(session, since, start, plan, entry);
+  const detail = autoDetail(fire, observed, { start, plan, session }, identity);
+  const routeChecks = cell.background
+    ? backgroundAutoChecks(detail, { lane, entry, adoptedStatus, prior }, observed)
+    : foregroundAutoChecks(detail, observed);
+  let pass = fire.fired && entry !== undefined && observed.compactRpcCalls === 0 && routeChecks;
+  if (entry !== undefined) {
+    const proof = await provenance(session, entry, cell.background, lane);
+    for (const [key, value] of proof.detail) detail.set(key, value);
+    pass &&= proof.pass;
+  }
+  const journalClean = await autoJournalClean(
+    session,
+    { since, journalStart },
+    lane,
+    entry,
+    detail,
+  );
+  pass &&= journalClean;
+  const errors = errorsSince(session, since);
+  setErrorDetail(detail, errors);
+  record(cell, cell.key, pass && identity.pass && errors.count === 0 ? "pass" : "fail", detail);
+}
+
+async function runAutoCell(cell: Cell): Promise<void> {
   const calibration = await calibrate(cell);
   const plan = planAuto(opts(), calibration);
   log({ label: cell.key, calibration: { ...calibration }, plan: { ...plan } });
@@ -1714,133 +2215,7 @@ async function runAutoCell(cell: Cell): Promise<void> {
     sidecarReserveTokens: plan.sidecarReserveTokens,
   });
   try {
-    const identity = await seedWithIdentity(session, cell, opts().seedTurns);
-    const start = await probeStatus(session);
-    const prior = new Set(
-      start.rows.flatMap((row) => (row.candidateId === undefined ? [] : [row.candidateId])),
-    );
-    const before = await branchCompactionCount(session);
-    const since = session.records.length;
-    const journalStart = await journalCount(session);
-    let fired = false;
-    let tokensAtFire: number | null = null;
-    for (let index = 0; index < 12 && !fired; index += 1) {
-      const turnSince = session.records.length;
-      await prompt(session, `AUTO-SEED-${index}: ${FILLER}\nReply with exactly: ACK-${index}`);
-      await delay(1000);
-      await waitIdle(session);
-      const status = await probeStatus(session);
-      const stats = await session.command("get_session_stats");
-      const tokens = matches(StatsSchema, stats.data) ? stats.data.contextUsage.tokens : null;
-      log({ probe: `${cell.key} auto turn ${index}`, tokens, status });
-      fired =
-        compactionEvents(session, turnSince).length > 0 ||
-        (await branchCompactionCount(session)) > before;
-      if (fired) tokensAtFire = tokens;
-      if (errorsSince(session, since).count > 0) break;
-    }
-    const entry = fired ? await waitForNewCompaction(session, before, 60_000) : undefined;
-    const adoptedStatus = entry === undefined ? undefined : await probeStatus(session);
-    await prompt(session, "AFTER-AUTO: reply with exactly ACK-AUTO");
-    const events = compactionEvents(session, since);
-    const compactRpcCalls = session.records
-      .slice(since)
-      .filter((value) => value.type === "response" && value.command === "compact").length;
-    const point = start.compactAt;
-    const expectedReason = point !== null ? "manual" : "threshold";
-    const capPoint = point ?? plan.hostThreshold;
-    const window = start.window ?? plan.window;
-    const points = preparerPoints(window, session.sidecar.reserveTokens, session.sidecar.prepareAt);
-    const adoptedAt = entry?.tokensBefore ?? null;
-    const candidate = entry === undefined ? null : (backgroundCandidate(entry) ?? null);
-    const detail: DetailMap = new Map<string, DetailValue>([
-      ["fired", fired],
-      ["window", window],
-      ["nativeWindow", start.nativeWindow],
-      ["point", point],
-      ["capPoint", capPoint],
-      ["backgroundTrigger", points.backgroundTrigger],
-      ["preparePoint", points.preparePoint],
-      ["prepareAt", session.sidecar.prepareAt],
-      ["adoptedAt", adoptedAt],
-      ["compactRpcCalls", compactRpcCalls],
-      ["plannedPoint", plan.plannedPoint],
-      ["reserveTokens", plan.reserveTokens],
-      ["hostThreshold", plan.hostThreshold],
-      ["sidecarReserveTokens", plan.sidecarReserveTokens],
-      ["softCap", opts().softCap],
-      ["compactionPoint", opts().compactionPoint],
-      ["tokensAtFire", tokensAtFire],
-      ["events", events.slice(0, 6)],
-      ["expectedReason", expectedReason],
-      ...identity.detail,
-    ]);
-    let pass = fired && entry !== undefined && compactRpcCalls === 0;
-    if (cell.background) {
-      const row = adoptedStatus?.rows.find(
-        (item) => candidate !== null && item.candidateId === candidate,
-      );
-      const expectedBackend = lane?.backendId ?? "text";
-      const newCandidate = candidate !== null && !prior.has(candidate);
-      const automaticRoute = row !== undefined && row.customInstructions === undefined;
-      const reachedPreparePoint = adoptedAt !== null && adoptedAt >= points.preparePoint;
-      const cleanEvents = events.every(
-        (event) => !event.endsWith(":aborted") && !event.endsWith(":error"),
-      );
-      detail.set("statusCandidate", row?.candidateId ?? null);
-      detail.set("statusState", row?.state ?? null);
-      detail.set("statusBackend", row?.backendId ?? null);
-      detail.set("statusCommittedEntryId", row?.committedEntryId ?? null);
-      detail.set("newCandidate", newCandidate);
-      detail.set("automaticRoute", automaticRoute);
-      detail.set("reachedPreparePoint", reachedPreparePoint);
-      detail.set("adoptedBeforeCap", adoptedAt !== null && adoptedAt < capPoint);
-      detail.set(
-        "backgroundBlock",
-        entry !== undefined && matches(BackgroundBlockSchema, entry.details),
-      );
-      detail.set(
-        "ownerKey",
-        entry !== undefined && matches(OwnerKeySchema, entry.details)
-          ? entry.details.ownerKey
-          : null,
-      );
-      pass &&=
-        newCandidate &&
-        automaticRoute &&
-        row !== undefined &&
-        READY_STATES.includes(row.state) &&
-        row.backendId === expectedBackend &&
-        (row.committedEntryId === undefined || row.committedEntryId === entry?.id) &&
-        reachedPreparePoint &&
-        cleanEvents;
-    } else {
-      const reachedCap = adoptedAt !== null && adoptedAt >= capPoint;
-      detail.set("reachedCapPoint", reachedCap);
-      pass &&=
-        events.includes(`compaction_start:${expectedReason}`) &&
-        events.includes(`compaction_end:${expectedReason}`) &&
-        reachedCap;
-    }
-    if (entry !== undefined) {
-      const proof = await provenance(session, entry, cell.background, lane);
-      for (const [key, value] of proof.detail) detail.set(key, value);
-      pass &&= proof.pass;
-    }
-    const observedFallback =
-      lane !== undefined && entry !== undefined && strategyOf(entry) !== lane.strategy;
-    const journal = autoJournalVerdict(
-      session.records.slice(since),
-      observedFallback,
-      laneRecordData((await allEntries(session)).entries).slice(journalStart),
-    );
-    detail.set("journalRecords", journal.records);
-    detail.set("journalProblems", journal.problems);
-    pass &&= journal.verdict === "pass";
-    const errors = errorsSince(session, since);
-    detail.set("erroredTurns", errors.count);
-    detail.set("firstError", errors.first);
-    record(cell, cell.key, pass && identity.pass && errors.count === 0 ? "pass" : "fail", detail);
+    await autoCase(session, cell, plan);
     if (backgroundSwitchApplies(cell)) await modelSwitchReplayCase(session, cell, "background");
     await journalCellCase([session], cell);
   } finally {
@@ -1874,7 +2249,80 @@ function unprovableReason(cell: Cell): string | undefined {
   return undefined;
 }
 
-async function main(): Promise<void> {
+function recordSkippedCell(cell: Cell, outcome: "not-run" | "unprovable", reason: string): void {
+  for (const name of caseNames(cell)) record(cell, name, outcome, { reason });
+}
+
+async function runCellCases(cell: Cell, recorded: number): Promise<string | undefined> {
+  try {
+    if (cell.point === "manual") await runManualCell(cell);
+    else await runAutoCell(cell);
+    return undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const stop = error instanceof SeedTurnError || error instanceof RunawayError;
+    const done = new Set(results.slice(recorded).map((item) => item.name));
+    for (const name of caseNames(cell))
+      if (!done.has(name)) record(cell, name, "fail", { error: message });
+    if (!stop) return undefined;
+    process.stderr.write(`ABORT: ${message}\n`);
+    return `aborted: ${message}`;
+  }
+}
+
+async function runCell(cell: Cell, stopped: string | undefined): Promise<string | undefined> {
+  if (stopped !== undefined) {
+    recordSkippedCell(cell, "not-run", `run stopped: ${stopped}`);
+    return stopped;
+  }
+  const unprovable = unprovableReason(cell);
+  if (unprovable !== undefined) {
+    recordSkippedCell(cell, "unprovable", unprovable);
+    return undefined;
+  }
+  const recorded = results.length;
+  startCellBudget(cell);
+  const aborted = await runCellCases(cell, recorded);
+  log({ label: cell.key, usage: { ...cellUsage } });
+  if (aborted !== undefined) return aborted;
+  const failed = results
+    .slice(recorded)
+    .filter((item) => item.outcome === "fail")
+    .map((item) => item.name.slice(cell.key.length + 1) || "auto");
+  if (failed.length === 0) return undefined;
+  const stop = `cell ${cell.key} failed (${failed.join(", ")})`;
+  process.stderr.write(`STOP: ${stop}; later cells are not run\n`);
+  return stop;
+}
+
+function cellOutcome(cases: readonly CaseResult[]): Outcome {
+  if (cases.length === 0 || cases.some((item) => item.outcome === "fail")) return "fail";
+  if (cases.some((item) => item.outcome === "not-run")) return "not-run";
+  if (cases.some((item) => item.outcome === "unprovable")) return "unprovable";
+  return "pass";
+}
+
+function reportCells(cells: readonly Cell[], capture: string): void {
+  const totals = { pass: 0, fail: 0, unprovable: 0, "not-run": 0 } satisfies Record<
+    Outcome,
+    number
+  >;
+  process.stdout.write("\n");
+  for (const cell of cells) {
+    const cases = results.filter((item) => item.cell === cell.key);
+    const outcome = cellOutcome(cases);
+    totals[outcome] += 1;
+    process.stdout.write(
+      `${outcome.toUpperCase()} ${cell.key} ${cases.map((item) => `${item.name.slice(cell.key.length) || "auto"}=${item.outcome}`).join(" ")}\n`,
+    );
+  }
+  process.stdout.write(
+    `cells: ${totals.pass} pass, ${totals.fail} fail, ${totals.unprovable} unprovable, ${totals["not-run"]} not run of ${cells.length}; cases: ${results.filter((item) => item.outcome === "pass").length}/${results.length} pass; evidence ${capture}\n`,
+  );
+  process.exitCode = totals.pass === cells.length ? 0 : 1;
+}
+
+function parsedCliOrExit(): ProbeOptions {
   let parsed: ReturnType<typeof parseCli>;
   try {
     parsed = parseCli(process.argv.slice(2), checkout);
@@ -1886,7 +2334,27 @@ async function main(): Promise<void> {
     process.stdout.write(USAGE);
     process.exit(0);
   }
-  const options = parsed.options;
+  return parsed.options;
+}
+
+async function runCells(cells: readonly Cell[], evidence: FileHandle, scratch: string) {
+  let stopped: string | undefined;
+  try {
+    log({
+      options: { ...opts(), backgrounds: opts().backgrounds.map(String) },
+      cells: cells.map((cell) => cell.key),
+    });
+    for (const cell of cells) stopped = await runCell(cell, stopped);
+  } finally {
+    log({ results: results.map((item) => ({ ...item })) });
+    await logQueue;
+    await evidence.close();
+    await rm(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  }
+}
+
+async function main(): Promise<void> {
+  const options = parsedCliOrExit();
   const cells = resolveCells(options);
   runState = { options, cells };
   if (options.dryRun) {
@@ -1900,79 +2368,8 @@ async function main(): Promise<void> {
   const scratch = await mkdtemp(join(tmpdir(), "choco-pi-rpc-compaction-"));
   const evidence = await open(capture, "wx", 0o600);
   liveState = { launcher, capture, scratch, evidence };
-  let stopped: string | undefined;
-  try {
-    log({
-      options: { ...opts(), backgrounds: opts().backgrounds.map(String) },
-      cells: cells.map((cell) => cell.key),
-    });
-    for (const cell of cells) {
-      if (stopped !== undefined) {
-        for (const name of caseNames(cell))
-          record(cell, name, "not-run", { reason: `run stopped: ${stopped}` });
-        continue;
-      }
-      const unprovable = unprovableReason(cell);
-      if (unprovable !== undefined) {
-        for (const name of caseNames(cell))
-          record(cell, name, "unprovable", { reason: unprovable });
-        continue;
-      }
-      const recorded = results.length;
-      startCellBudget(cell);
-      try {
-        if (cell.point === "manual") await runManualCell(cell);
-        else await runAutoCell(cell);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const stop = error instanceof SeedTurnError || error instanceof RunawayError;
-        if (stop) stopped = `aborted: ${message}`;
-        const done = new Set(results.slice(recorded).map((item) => item.name));
-        for (const name of caseNames(cell))
-          if (!done.has(name)) record(cell, name, "fail", { error: message });
-        if (stop) process.stderr.write(`ABORT: ${message}\n`);
-      }
-      log({ label: cell.key, usage: { ...cellUsage } });
-      const failed = results
-        .slice(recorded)
-        .filter((item) => item.outcome === "fail")
-        .map((item) => item.name.slice(cell.key.length + 1) || "auto");
-      if (stopped === undefined && failed.length > 0) {
-        stopped = `cell ${cell.key} failed (${failed.join(", ")})`;
-        process.stderr.write(`STOP: ${stopped}; later cells are not run\n`);
-      }
-    }
-  } finally {
-    log({ results: results.map((item) => ({ ...item })) });
-    await logQueue;
-    await evidence.close();
-    await rm(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
-  }
-
-  const totals = { pass: 0, fail: 0, unprovable: 0, "not-run": 0 } satisfies Record<
-    Outcome,
-    number
-  >;
-  process.stdout.write("\n");
-  for (const cell of cells) {
-    const cases = results.filter((item) => item.cell === cell.key);
-    const outcome: Outcome =
-      cases.length === 0 || cases.some((item) => item.outcome === "fail")
-        ? "fail"
-        : cases.some((item) => item.outcome === "not-run")
-          ? "not-run"
-          : cases.some((item) => item.outcome === "unprovable")
-            ? "unprovable"
-            : "pass";
-    totals[outcome] += 1;
-    process.stdout.write(
-      `${outcome.toUpperCase()} ${cell.key} ${cases.map((item) => `${item.name.slice(cell.key.length) || "auto"}=${item.outcome}`).join(" ")}\n`,
-    );
-  }
-  process.stdout.write(
-    `cells: ${totals.pass} pass, ${totals.fail} fail, ${totals.unprovable} unprovable, ${totals["not-run"]} not run of ${cells.length}; cases: ${results.filter((item) => item.outcome === "pass").length}/${results.length} pass; evidence ${capture}\n`,
-  );
-  process.exitCode = totals.pass === cells.length ? 0 : 1;
+  await runCells(cells, evidence, scratch);
+  reportCells(cells, capture);
 }
 
 const entryScript = process.argv[1] === undefined ? undefined : await realpath(process.argv[1]);

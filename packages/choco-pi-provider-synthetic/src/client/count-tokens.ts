@@ -44,7 +44,8 @@ export interface CountSyntheticTokensOptions {
 const COMPAT_SUFFIX = /\/(?:openai|anthropic)(?:\/v1)?$/;
 
 export function resolveSyntheticAnthropicBaseUrl(baseUrl?: string): string {
-  const raw = baseUrl?.trim() || DEFAULT_SYNTHETIC_API_BASE_URL;
+  const trimmed = baseUrl?.trim();
+  const raw = trimmed === undefined || trimmed === "" ? DEFAULT_SYNTHETIC_API_BASE_URL : trimmed;
   let url: URL;
   try {
     url = new URL(raw);
@@ -71,99 +72,128 @@ function errorCodeForStatus(status: number): CountTokensErrorCode {
   return "http";
 }
 
-export async function countSyntheticTokens(
-  options: CountSyntheticTokensOptions,
-): Promise<CountTokensResult> {
-  const { apiKey, model, system, promptText } = options;
-  if (!apiKey?.trim()) {
+function requireValidTimeout(options: CountSyntheticTokensOptions): number {
+  if (!options.apiKey?.trim()) {
     throw new TypeError("countSyntheticTokens: apiKey is required");
   }
-  if (!model?.trim()) {
+  if (!options.model?.trim()) {
     throw new TypeError("countSyntheticTokens: model is required");
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_COUNT_TOKENS_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new TypeError("countSyntheticTokens: timeoutMs must be a positive finite number");
   }
+  return timeoutMs;
+}
+
+function cancelled(): CountTokensResult {
+  return { ok: false, code: "aborted", message: "Request cancelled" };
+}
+
+interface CountSignals {
+  readonly caller: AbortSignal | undefined;
+  readonly combined: AbortSignal;
+  readonly timeoutMs: number;
+}
+
+function transportFailure(signals: CountSignals, networkMessage: string): CountTokensResult {
+  if (signals.caller?.aborted) return cancelled();
+  const reason: unknown = signals.combined.reason;
+  if (signals.combined.aborted && isTimeoutReason(reason)) {
+    return {
+      ok: false,
+      code: "timeout",
+      message: `Request timed out after ${signals.timeoutMs}ms`,
+    };
+  }
+  return { ok: false, code: "network", message: truncate(networkMessage) };
+}
+
+function countRequestInit(options: CountSyntheticTokensOptions, signal: AbortSignal): RequestInit {
+  const { apiKey, model, system, promptText } = options;
+  return {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "anthropic-version": ANTHROPIC_VERSION,
+      "x-api-key": apiKey,
+      ...authHeaders(apiKey),
+    },
+    body: JSON.stringify({
+      model,
+      system,
+      messages: [{ role: "user", content: [{ type: "text", text: promptText }] }],
+    }),
+    signal,
+  };
+}
+
+async function httpFailure(response: Response, signals: CountSignals): Promise<CountTokensResult> {
+  const message = await parseErrorMessage(response);
+  if (signals.caller?.aborted || signals.combined.aborted) {
+    return transportFailure(signals, "Request aborted");
+  }
+  return {
+    ok: false,
+    code: errorCodeForStatus(response.status),
+    status: response.status,
+    message: truncate(message || `HTTP ${response.status}`),
+  };
+}
+
+function malformed(status: number, message: string): CountTokensResult {
+  return { ok: false, code: "malformed", status, message };
+}
+
+function parseCountBody(text: string, status: number): CountTokensResult {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return malformed(status, "Synthetic count_tokens returned non-JSON body");
+  }
+  if (!isCountTokensResponse(data)) {
+    return malformed(
+      status,
+      "Synthetic count_tokens response is missing a non-negative integer input_tokens",
+    );
+  }
+  return { ok: true, inputTokens: data.input_tokens };
+}
+
+export async function countSyntheticTokens(
+  options: CountSyntheticTokensOptions,
+): Promise<CountTokensResult> {
+  const timeoutMs = requireValidTimeout(options);
   const url = syntheticUtilityApiUrl(
     resolveSyntheticAnthropicBaseUrl(options.baseUrl),
     "/messages/count_tokens",
   );
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const callerSignal = options.signal;
-
-  if (callerSignal?.aborted) {
-    return { ok: false, code: "aborted", message: "Request cancelled" };
-  }
-
-  const signal = combineWithTimeout(callerSignal, timeoutMs);
-  const failure = (networkMessage: string): CountTokensResult => {
-    if (callerSignal?.aborted) {
-      return { ok: false, code: "aborted", message: "Request cancelled" };
-    }
-    if (signal.aborted && isTimeoutReason(signal.reason)) {
-      return { ok: false, code: "timeout", message: `Request timed out after ${timeoutMs}ms` };
-    }
-    return { ok: false, code: "network", message: truncate(networkMessage) };
+  const caller = options.signal;
+  if (caller?.aborted) return cancelled();
+  const signals: CountSignals = {
+    caller,
+    combined: combineWithTimeout(caller, timeoutMs),
+    timeoutMs,
   };
 
   let response: Response;
   try {
-    response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "anthropic-version": ANTHROPIC_VERSION,
-        "x-api-key": apiKey,
-        ...authHeaders(apiKey),
-      },
-      body: JSON.stringify({
-        model,
-        system,
-        messages: [{ role: "user", content: [{ type: "text", text: promptText }] }],
-      }),
-      signal,
-    });
+    response = await fetchImpl(url, countRequestInit(options, signals.combined));
   } catch (err: unknown) {
-    return failure(err instanceof Error ? err.message : "Network request failed");
+    return transportFailure(signals, err instanceof Error ? err.message : "Network request failed");
   }
-
-  if (!response.ok) {
-    const message = await parseErrorMessage(response);
-    if (callerSignal?.aborted || signal.aborted) return failure("Request aborted");
-    return {
-      ok: false,
-      code: errorCodeForStatus(response.status),
-      status: response.status,
-      message: truncate(message || `HTTP ${response.status}`),
-    };
-  }
+  if (!response.ok) return httpFailure(response, signals);
 
   let text: string;
   try {
     text = await response.text();
   } catch (err: unknown) {
-    return failure(err instanceof Error ? err.message : "Failed to read response body");
+    return transportFailure(
+      signals,
+      err instanceof Error ? err.message : "Failed to read response body",
+    );
   }
-
-  let data: unknown;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return {
-      ok: false,
-      code: "malformed",
-      status: response.status,
-      message: "Synthetic count_tokens returned non-JSON body",
-    };
-  }
-  if (!isCountTokensResponse(data)) {
-    return {
-      ok: false,
-      code: "malformed",
-      status: response.status,
-      message: "Synthetic count_tokens response is missing a non-negative integer input_tokens",
-    };
-  }
-  return { ok: true, inputTokens: data.input_tokens };
+  return parseCountBody(text, response.status);
 }

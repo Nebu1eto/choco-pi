@@ -12,13 +12,13 @@ import {
   readHarnessVersion,
   type HeaderTheme,
 } from "../profile/extensions/startup-header.ts";
-import {
-  isFunction,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { compile, obj, str } from "@earendil-works/pi-schema";
+import { parseJsonAs } from "./helpers/runtime-load.ts";
 
 initTheme("dark", false);
+
+const VersionedManifest = compile(obj({ version: str() }, { open: true }));
 
 const plainTheme: HeaderTheme = {
   fg: (_color, text) => text,
@@ -39,16 +39,28 @@ function hostPrototype(quietStartup: boolean | "header"): HostPrototype {
   };
 }
 
+type HostMethod = (this: RuntimeValue) => RuntimeValue;
+
+function isHostMethod(value: RuntimeValue): value is HostMethod {
+  return isFunction(value);
+}
+
+function interactiveModeMember(name: string): RuntimeValue {
+  const member: unknown = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, name)?.value;
+  return member;
+}
+
 function call(prototype: HostPrototype, method: string, verbose: boolean): RuntimeValue {
-  const fn = reinterpretHostValue<(this: RuntimeValue) => RuntimeValue>(prototype[method]);
-  return fn.call({ options: { verbose } });
+  const hostMethod = prototype[method];
+  assert.ok(isHostMethod(hostMethod), `${method} is a method`);
+  return hostMethod.call({ options: { verbose } });
 }
 
 test("the root package.json version is what the header reports", async () => {
-  const manifest: RuntimeValue = JSON.parse(
+  const { version } = parseJsonAs(
+    VersionedManifest,
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   );
-  const version = reinterpretHostValue<{ version: string }>(manifest).version;
   assert.equal(await readHarnessVersion(), version);
   assert.equal(
     await readHarnessVersion(new URL("./does-not-exist.json", import.meta.url)),
@@ -57,11 +69,8 @@ test("the root package.json version is what the header reports", async () => {
 });
 
 test("Pi still decides startup visibility through the methods the policy patches", () => {
-  const prototype = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(
-    InteractiveMode.prototype,
-  );
-  assert.ok(isFunction(prototype["shouldShowStartupHeader"]));
-  assert.ok(isFunction(prototype["shouldShowStartupDetails"]));
+  assert.ok(isFunction(interactiveModeMember("shouldShowStartupHeader")));
+  assert.ok(isFunction(interactiveModeMember("shouldShowStartupDetails")));
 });
 
 test("startup details show only with --verbose, even when quietStartup is false", () => {
@@ -87,10 +96,10 @@ test("installing twice in one process patches once and shares the policy", () =>
   const prototype = hostPrototype(false);
   const store: Record<PropertyKey, RuntimeValue> = {};
   const first = installStartupPolicy(prototype, store);
-  const patched = prototype["shouldShowStartupHeader"];
+  const patched = prototype.shouldShowStartupHeader;
   const second = installStartupPolicy(prototype, store);
   assert.equal(second, first);
-  assert.equal(prototype["shouldShowStartupHeader"], patched);
+  assert.equal(prototype.shouldShowStartupHeader, patched);
   assert.equal(call(prototype, "shouldShowStartupHeader", false), true);
 });
 
@@ -126,10 +135,19 @@ test("without half-block support the header names choco-pi in text", () => {
     .render(120)
     .map((line) => stripTerminalSequences(line));
   assert.equal(text[0]?.trim(), `choco-pi (pi v${VERSION})`);
-  assert.ok(!text.join("\n").match(/[▀▄█]/));
+  assert.ok(!/[▀▄█]/.exec(text.join("\n")));
 });
 
 const HALF_BLOCKS = /[▀▄█]/;
+
+function assertLogoColumn(width: number, text: readonly string[]): void {
+  for (const [row, line] of text.entries()) {
+    const cell = line.slice(1, 1 + LOGO_WIDTH);
+    if (row < 4) assert.match(cell, HALF_BLOCKS, `width ${width} row ${row}`);
+    else assert.equal(cell.trim(), "", `width ${width} row ${row} keeps the text column`);
+    assert.ok(line.length <= 1 + LOGO_WIDTH || line[1 + LOGO_WIDTH] === " ");
+  }
+}
 
 test("at every width each row fits, so Pi never re-wraps a row through the logo", () => {
   for (const expanded of [false, true]) {
@@ -143,12 +161,7 @@ test("at every width each row fits, so Pi never re-wraps a row through the logo"
         assert.ok(!text.some((line) => HALF_BLOCKS.test(line)), `width ${width} drops the logo`);
         continue;
       }
-      for (const [row, line] of text.entries()) {
-        const cell = line.slice(1, 1 + LOGO_WIDTH);
-        if (row < 4) assert.match(cell, HALF_BLOCKS, `width ${width} row ${row}`);
-        else assert.equal(cell.trim(), "", `width ${width} row ${row} keeps the text column`);
-        assert.ok(line.length <= 1 + LOGO_WIDTH || line[1 + LOGO_WIDTH] === " ");
-      }
+      assertLogoColumn(width, text);
     }
   }
 });

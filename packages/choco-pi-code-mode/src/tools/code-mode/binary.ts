@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { codeModeHostBinaryName, HOST_RELEASE } from "./host-assets.ts";
+import { codeModeHostBinaryName, codeModeHostCacheRelativePath } from "./host-assets.ts";
 import { installCodeModeHost, type InstallCodeModeHostOptions } from "./install-host.ts";
 
 interface CodeModeHostBinaryRuntime {
@@ -50,7 +50,7 @@ export function codeModeHostBinaryPath(overrides: Partial<CodeModeHostBinaryRunt
     name,
   );
   if (existsSync(development)) return development;
-  const cached = codeModeHostCachePath(name, runtime);
+  const cached = codeModeHostCachePath(runtime);
   if (existsSync(cached)) return cached;
   throw new Error(
     `No code-mode host binary for ${runtime.platform}-${runtime.arch}. Reinstall the package or build it with \`bun run build:code-mode-host\``,
@@ -65,9 +65,8 @@ export async function ensureCodeModeHostBinary(
   try {
     return codeModeHostBinaryPath(runtime);
   } catch {
-    const name = codeModeHostBinaryName(runtime.platform);
     const installOptions: InstallCodeModeHostOptions = {
-      destination: codeModeHostCachePath(name, runtime),
+      destination: codeModeHostCachePath(runtime),
       platform: runtime.platform,
       arch: runtime.arch,
     };
@@ -77,14 +76,6 @@ export async function ensureCodeModeHostBinary(
   }
 }
 
-function codeModeHostCachePath(name: string, runtime: CodeModeHostBinaryRuntime): string {
-  return join(
-    runtime.agentDir,
-    "cache",
-    "pi-codex-conversion",
-    "code-mode",
-    HOST_RELEASE,
-    `${runtime.platform}-${runtime.arch}`,
-    name,
-  );
+function codeModeHostCachePath(runtime: CodeModeHostBinaryRuntime): string {
+  return join(runtime.agentDir, codeModeHostCacheRelativePath(runtime.platform, runtime.arch));
 }

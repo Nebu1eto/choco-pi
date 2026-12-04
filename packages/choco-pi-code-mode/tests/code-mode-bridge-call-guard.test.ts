@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { obj } from "@earendil-works/pi-schema";
 import { hostParams } from "../src/schema-bridge.ts";
-import type { BoundaryValue } from "../src/tools/boundary.ts";
+import { isStringValue, type BoundaryValue } from "../src/tools/boundary.ts";
 import { isJsonObject } from "../src/adapter/runtime-values.ts";
 import { collectBridgedTools } from "../src/tools/code-mode/registered-tool-bridge.ts";
 import { createToolContextFixture } from "./tool-context-fixture.ts";
@@ -25,9 +25,10 @@ interface PublishedToolScope {
 
 function readOnlyReason(name: string, input: BoundaryValue): string | undefined {
   if (name !== "lsp_navigation" || !isJsonObject(input)) return undefined;
-  const operation = input["operation"];
-  if (operation === "rename" || (input["apply"] !== undefined && input["apply"] !== false)) {
-    return `read-only agent: lsp_navigation/${String(operation)} can change files`;
+  const operation = input.operation;
+  if (operation === "rename" || (input.apply !== undefined && input.apply !== false)) {
+    const label = isStringValue(operation) ? operation : JSON.stringify(operation);
+    return `read-only agent: lsp_navigation/${label} can change files`;
   }
   return undefined;
 }
@@ -64,9 +65,12 @@ function probe(owner: Owner, active: boolean): Probe {
     label: "lsp_navigation",
     description: "lsp_navigation",
     parameters: hostParams(obj({}, { open: true })),
-    async execute(_id, params) {
+    execute(_id, params) {
       direct.push(JSON.stringify(params));
-      return { content: [{ type: "text", text: "direct ran" }], details: undefined };
+      return Promise.resolve({
+        content: [{ type: "text", text: "direct ran" }],
+        details: undefined,
+      });
     },
   };
   const [tool] = collectBridgedTools({
@@ -78,15 +82,15 @@ function probe(owner: Owner, active: boolean): Probe {
   const extensionContext = createToolContextFixture({
     sessionManager: owner,
     tools: active
-      ? [{ ...definition, execute: async () => ({ content: [], details: undefined }) }]
+      ? [{ ...definition, execute: () => Promise.resolve({ content: [], details: undefined }) }]
       : [],
-    async executeTool(name, args) {
+    executeTool(name, args) {
       session.push(JSON.stringify(args));
-      return {
+      return Promise.resolve({
         toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: {} },
         result: { content: [{ type: "text", text: "session ran" }], details: {} },
         isError: false,
-      };
+      });
     },
   });
   return {

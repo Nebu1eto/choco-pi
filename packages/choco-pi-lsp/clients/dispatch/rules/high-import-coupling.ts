@@ -1,5 +1,4 @@
 import type { FactRule } from "../fact-provider-types.ts";
-import type { ImportEntry } from "../facts/import-facts.ts";
 import type { Diagnostic } from "../types.ts";
 
 const IMPORT_COUPLING_THRESHOLD = 15;
@@ -13,7 +12,7 @@ export const highImportCouplingRule: FactRule = {
   },
   evaluate(ctx, store) {
     if (IMPORT_COUPLING_EXEMPT.test(ctx.filePath)) return [];
-    const imports = store.getFileFact<ImportEntry[]>(ctx.filePath, "file.imports") ?? [];
+    const imports = store.getFileFact(ctx.filePath, "file.imports") ?? [];
     const sources = new Set(imports.map((i) => i.source));
     const count = sources.size;
     if (count <= IMPORT_COUPLING_THRESHOLD) return [];

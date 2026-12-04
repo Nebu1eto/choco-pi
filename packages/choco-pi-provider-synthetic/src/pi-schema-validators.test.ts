@@ -234,7 +234,8 @@ describe("client response schemas", () => {
       model: "m",
       system: "s",
       promptText: "p",
-      fetch: async () => new Response(JSON.stringify({ input_tokens: -3 }), { status: 200 }),
+      fetch: () =>
+        Promise.resolve(new Response(JSON.stringify({ input_tokens: -3 }), { status: 200 })),
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe("malformed");
@@ -271,7 +272,8 @@ describe("client response schemas", () => {
   it("SyntheticClient.models rejects an invalid models envelope", async () => {
     const client = new SyntheticClient({ apiKey: "k" });
     const original = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ data: "nope" }), { status: 200 });
+    globalThis.fetch = () =>
+      Promise.resolve(new Response(JSON.stringify({ data: "nope" }), { status: 200 }));
     try {
       await expect(client.models()).rejects.toThrow("invalid response");
     } finally {
@@ -352,7 +354,7 @@ describe("models store entry", () => {
     const base: RefreshModelsContext = {
       allowNetwork: true,
       signal: new AbortController().signal,
-      publish: async () => true,
+      publish: () => Promise.resolve(true),
     };
     return Object.assign(base, extra);
   }
@@ -380,21 +382,31 @@ describe("models store entry", () => {
     const good = { models: [], checkedAt: 1 };
     expect(
       await readStoredModels(
-        contextWith({ store: { read: async () => good, write: async () => 0 } }),
+        contextWith({
+          store: { read: () => Promise.resolve(good), write: () => Promise.resolve(0) },
+        }),
       ),
     ).toEqual(good);
     expect(
       await readStoredModels(
-        contextWith({ store: { read: async () => ({ models: 1 }), write: async () => 0 } }),
+        contextWith({
+          store: { read: () => Promise.resolve({ models: 1 }), write: () => Promise.resolve(0) },
+        }),
       ),
     ).toBe(undefined);
   });
 
   it("persistModels requires a boolean true publish result and a valid entry", async () => {
     const entry = { models: [], checkedAt: 1 };
-    expect(await persistModels(contextWith({ publish: async () => true }), entry)).toBe(true);
-    expect(await persistModels(contextWith({ publish: async () => false }), entry)).toBe(false);
-    expect(await persistModels(contextWith({ publish: async () => "yes" }), entry)).toBe(false);
+    expect(await persistModels(contextWith({ publish: () => Promise.resolve(true) }), entry)).toBe(
+      true,
+    );
+    expect(await persistModels(contextWith({ publish: () => Promise.resolve(false) }), entry)).toBe(
+      false,
+    );
+    expect(await persistModels(contextWith({ publish: () => Promise.resolve("yes") }), entry)).toBe(
+      false,
+    );
   });
 });
 

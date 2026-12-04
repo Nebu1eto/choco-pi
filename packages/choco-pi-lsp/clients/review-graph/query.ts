@@ -52,6 +52,53 @@ export interface TransitiveImpactResult {
 
 const DEFAULT_IMPACT_RELATIONS: ReviewGraphEdgeKind[] = ["calls", "references", "imports"];
 
+interface ImpactFrontierNode {
+  id: string;
+  depth: number;
+}
+
+interface ImpactWalk {
+  relations: Set<ReviewGraphEdgeKind>;
+  maxHits: number;
+  visited: Set<string>;
+  hits: ImpactHit[];
+  maxDepthReached: number;
+}
+
+function recordImpactHit(
+  graph: ReviewGraph,
+  edge: ReviewGraphEdge,
+  hitDepth: number,
+  walk: ImpactWalk,
+): void {
+  walk.visited.add(edge.from);
+  const dependent = graph.nodes.get(edge.from);
+  walk.maxDepthReached = Math.max(walk.maxDepthReached, hitDepth);
+  walk.hits.push({
+    symbol: dependent?.symbolName ?? "",
+    file: dependent?.filePath ?? "",
+    depth: hitDepth,
+    relation: edge.kind,
+  });
+}
+
+function visitDependents(
+  graph: ReviewGraph,
+  node: ImpactFrontierNode,
+  walk: ImpactWalk,
+  next: ImpactFrontierNode[],
+): boolean {
+  for (const edge of graph.edgesByTo.get(node.id) ?? []) {
+    if (!walk.relations.has(edge.kind)) continue;
+    if (walk.visited.has(edge.from)) continue;
+    if (walk.hits.length >= walk.maxHits) return false;
+    const hitDepth = node.depth + 1;
+    recordImpactHit(graph, edge, hitDepth, walk);
+    next.push({ id: edge.from, depth: hitDepth });
+  }
+  return true;
+}
+
 export function computeTransitiveImpact(
   graph: ReviewGraph,
   seedFile: string,
@@ -63,49 +110,38 @@ export function computeTransitiveImpact(
 ): TransitiveImpactResult {
   const normalized = normalizeMapKey(seedFile);
   const maxDepth = Math.max(1, options?.maxDepth ?? 3);
-  const maxHits = Math.max(1, options?.maxHits ?? 200);
-  const relations = new Set(options?.relations ?? DEFAULT_IMPACT_RELATIONS);
-
   const seeds = [...(graph.symbolNodesByFile.get(normalized) ?? [])];
   const fileNodeId = graph.fileNodes.get(normalized);
   if (fileNodeId) seeds.push(fileNodeId);
 
-  const visited = new Set<string>(seeds);
-  let frontier = seeds.map((id) => ({ id, depth: 0 }));
-  const hits: ImpactHit[] = [];
-  let maxDepthReached = 0;
-
+  const walk: ImpactWalk = {
+    relations: new Set(options?.relations ?? DEFAULT_IMPACT_RELATIONS),
+    maxHits: Math.max(1, options?.maxHits ?? 200),
+    visited: new Set<string>(seeds),
+    hits: [],
+    maxDepthReached: 0,
+  };
+  let frontier: ImpactFrontierNode[] = seeds.map((id) => ({ id, depth: 0 }));
   for (let depth = 0; depth < maxDepth && frontier.length > 0; depth += 1) {
-    const next: Array<{ id: string; depth: number }> = [];
+    const next: ImpactFrontierNode[] = [];
     for (const node of frontier) {
-      for (const edge of graph.edgesByTo.get(node.id) ?? []) {
-        if (!relations.has(edge.kind)) continue;
-        if (visited.has(edge.from)) continue;
-        if (hits.length >= maxHits) {
-          return {
-            seedFile: normalized,
-            hits,
-            truncated: true,
-            maxDepthReached,
-          };
-        }
-        visited.add(edge.from);
-        const dependent = graph.nodes.get(edge.from);
-        const hitDepth = node.depth + 1;
-        maxDepthReached = Math.max(maxDepthReached, hitDepth);
-        hits.push({
-          symbol: dependent?.symbolName ?? "",
-          file: dependent?.filePath ?? "",
-          depth: hitDepth,
-          relation: edge.kind,
-        });
-        next.push({ id: edge.from, depth: hitDepth });
-      }
+      if (visitDependents(graph, node, walk, next)) continue;
+      return {
+        seedFile: normalized,
+        hits: walk.hits,
+        truncated: true,
+        maxDepthReached: walk.maxDepthReached,
+      };
     }
     frontier = next;
   }
 
-  return { seedFile: normalized, hits, truncated: false, maxDepthReached };
+  return {
+    seedFile: normalized,
+    hits: walk.hits,
+    truncated: false,
+    maxDepthReached: walk.maxDepthReached,
+  };
 }
 
 function describeMissingNode(
@@ -142,6 +178,117 @@ function describeMissingNode(
   };
 }
 
+function unmappedFileCascade(graph: ReviewGraph, normalizedFile: string): ImpactCascadeResult {
+  const empty = {
+    filePath: normalizedFile,
+    changedSymbols: [],
+    directImporters: [],
+    directCallers: [],
+    neighborFiles: [],
+    riskFlags: [],
+  };
+  if (detectFileRole(normalizedFile) === "test") {
+    return {
+      ...empty,
+      indeterminate: {
+        reason: "excluded_by_role",
+        detail: "test-role file — excluded from the review graph by design (#260)",
+      },
+    };
+  }
+  return {
+    ...empty,
+    indeterminate: {
+      reason: "missing_node",
+      diagnostic: describeMissingNode(graph, normalizedFile),
+    },
+  };
+}
+
+function impactedSymbolNodeIds(
+  graph: ReviewGraph,
+  normalizedFile: string,
+  changedSymbols: string[],
+): string[] {
+  const fileSymbols = graph.symbolNodesByFile.get(normalizedFile) ?? [];
+  const symbolNodeIds = fileSymbols.filter((nodeId) => {
+    const symbolName = graph.nodes.get(nodeId)?.symbolName;
+    return !changedSymbols.length || (symbolName && changedSymbols.includes(symbolName));
+  });
+  return symbolNodeIds.length > 0 ? symbolNodeIds : fileSymbols;
+}
+
+function filesWithIncomingEdges(
+  graph: ReviewGraph,
+  nodeIds: string[],
+  kind: ReviewGraphEdge["kind"],
+): string[] {
+  return dedupe(
+    collectIncomingEdges(graph, nodeIds, kind).flatMap(
+      (edge) => filePathFromNode(graph, edge.from) ?? [],
+    ),
+  );
+}
+
+function linkedImportFiles(
+  edges: ReviewGraphEdge[] | undefined,
+  graph: ReviewGraph,
+  endpoint: "from" | "to",
+): string[] {
+  return dedupe(
+    (edges ?? [])
+      .filter((edge) => edge.kind === "imports")
+      .flatMap((edge) => filePathFromNode(graph, edge[endpoint]) ?? []),
+  );
+}
+
+function downstreamModuleFilesFor(
+  moduleGraph: ModuleGraph | null | undefined,
+  normalizedFile: string,
+): string[] {
+  if (!moduleGraph) return [];
+  const changedModule = findModuleForPath(moduleGraph, normalizedFile);
+  if (!changedModule) return [];
+  const files: string[] = [];
+  for (const depName of getDownstreamModules(moduleGraph, changedModule.name)) {
+    const depMod = moduleGraph.modules.get(depName);
+    if (depMod) files.push(...getModuleSourceFiles(depMod.root));
+  }
+  return files;
+}
+
+function addSymbolRiskFlags(graph: ReviewGraph, nodeId: string, riskFlags: Set<string>): void {
+  const node = graph.nodes.get(nodeId);
+  if (!node) return;
+  if (node.exported) riskFlags.add("exported symbol changed");
+  const fanout = (graph.edgesByFrom.get(nodeId) ?? []).filter(
+    (edge) => edge.kind === "calls",
+  ).length;
+  if (fanout >= 4) riskFlags.add("high fanout");
+  const complexity = Number(node.metadata?.cyclomaticComplexity ?? 0);
+  if (complexity >= 8) riskFlags.add("high complexity");
+  if (node.metadata?.isBoundaryWrapper) riskFlags.add("boundary wrapper changed");
+}
+
+function cascadeRiskFlags(
+  graph: ReviewGraph,
+  symbolNodeIds: string[],
+  importerFiles: string[],
+  directImports: string[],
+  downstreamFileCount: number,
+): string[] {
+  const riskFlags = new Set<string>();
+  for (const nodeId of symbolNodeIds) addSymbolRiskFlags(graph, nodeId, riskFlags);
+  if (importerFiles.some((file) => directImports.includes(file))) {
+    riskFlags.add("cycle-adjacent file");
+  }
+  const riskFlagList = dedupe(riskFlags);
+  if (downstreamFileCount > 0) {
+    riskFlagList.push(`${downstreamFileCount} downstream module file(s)`);
+  }
+  return riskFlagList;
+}
+
 export function computeImpactCascade(
   graph: ReviewGraph,
   changedFile: string,
@@ -149,111 +296,26 @@ export function computeImpactCascade(
 ): ImpactCascadeResult {
   const normalizedFile = normalizeMapKey(changedFile);
   const fileNodeId = graph.fileNodes.get(normalizedFile);
-  if (!fileNodeId) {
-    if (detectFileRole(normalizedFile) === "test") {
-      return {
-        filePath: normalizedFile,
-        changedSymbols: [],
-        directImporters: [],
-        directCallers: [],
-        neighborFiles: [],
-        riskFlags: [],
-        indeterminate: {
-          reason: "excluded_by_role",
-          detail: "test-role file — excluded from the review graph by design (#260)",
-        },
-      };
-    }
-    return {
-      filePath: normalizedFile,
-      changedSymbols: [],
-      directImporters: [],
-      directCallers: [],
-      neighborFiles: [],
-      riskFlags: [],
-      indeterminate: {
-        reason: "missing_node",
-        diagnostic: describeMissingNode(graph, normalizedFile),
-      },
-    };
-  }
+  if (!fileNodeId) return unmappedFileCascade(graph, normalizedFile);
 
   const changedSymbols = graph.changedSymbolsByFile.get(normalizedFile) ?? [];
-  const symbolNodeIds = (graph.symbolNodesByFile.get(normalizedFile) ?? []).filter((nodeId) => {
-    const symbolName = graph.nodes.get(nodeId)?.symbolName;
-    return !changedSymbols.length || (symbolName && changedSymbols.includes(symbolName));
-  });
-  const effectiveSymbolNodeIds =
-    symbolNodeIds.length > 0 ? symbolNodeIds : (graph.symbolNodesByFile.get(normalizedFile) ?? []);
-
-  const importerFiles = dedupe(
-    (graph.edgesByTo.get(fileNodeId) ?? [])
-      .filter((edge) => edge.kind === "imports")
-      .flatMap((edge) => filePathFromNode(graph, edge.from) ?? []),
-  );
-
-  let callerFiles = dedupe(
-    collectIncomingEdges(graph, effectiveSymbolNodeIds, "calls").flatMap(
-      (edge) => filePathFromNode(graph, edge.from) ?? [],
-    ),
-  );
-  if (callerFiles.length === 0 && changedSymbols.length > 0 && importerFiles.length > 0) {
-    callerFiles = importerFiles;
-  }
-
-  const referenceFiles = dedupe(
-    collectIncomingEdges(graph, effectiveSymbolNodeIds, "references").flatMap(
-      (edge) => filePathFromNode(graph, edge.from) ?? [],
-    ),
-  );
+  const symbolNodeIds = impactedSymbolNodeIds(graph, normalizedFile, changedSymbols);
+  const importerFiles = linkedImportFiles(graph.edgesByTo.get(fileNodeId), graph, "from");
+  const directCallers = filesWithIncomingEdges(graph, symbolNodeIds, "calls");
+  const callerFiles =
+    directCallers.length === 0 && changedSymbols.length > 0 && importerFiles.length > 0
+      ? importerFiles
+      : directCallers;
+  const referenceFiles = filesWithIncomingEdges(graph, symbolNodeIds, "references");
 
   let neighborFiles = dedupe([...importerFiles, ...callerFiles, ...referenceFiles]).filter(
     (candidate) => normalizeMapKey(candidate) !== normalizedFile,
   );
-
-  const downstreamModuleFiles: string[] = [];
-  if (moduleGraph) {
-    const changedModule = findModuleForPath(moduleGraph, normalizedFile);
-    if (changedModule) {
-      const downstream = getDownstreamModules(moduleGraph, changedModule.name);
-      for (const depName of downstream) {
-        const depMod = moduleGraph.modules.get(depName);
-        if (depMod) {
-          downstreamModuleFiles.push(...getModuleSourceFiles(depMod.root));
-        }
-      }
-    }
-  }
+  const downstreamModuleFiles = downstreamModuleFilesFor(moduleGraph, normalizedFile);
   if (downstreamModuleFiles.length > 0) {
     neighborFiles = dedupe([...neighborFiles, ...downstreamModuleFiles]);
   }
-  const directImports = dedupe(
-    (graph.edgesByFrom.get(fileNodeId) ?? [])
-      .filter((edge) => edge.kind === "imports")
-      .flatMap((edge) => filePathFromNode(graph, edge.to) ?? []),
-  );
-
-  const riskFlags = new Set<string>();
-  for (const nodeId of effectiveSymbolNodeIds) {
-    const node = graph.nodes.get(nodeId);
-    if (!node) continue;
-    if (node.exported) riskFlags.add("exported symbol changed");
-    const fanout = (graph.edgesByFrom.get(nodeId) ?? []).filter(
-      (edge) => edge.kind === "calls",
-    ).length;
-    if (fanout >= 4) riskFlags.add("high fanout");
-    const complexity = Number(node.metadata?.cyclomaticComplexity ?? 0);
-    if (complexity >= 8) riskFlags.add("high complexity");
-    if (node.metadata?.isBoundaryWrapper) riskFlags.add("boundary wrapper changed");
-  }
-  if (importerFiles.some((file) => directImports.includes(file))) {
-    riskFlags.add("cycle-adjacent file");
-  }
-
-  const riskFlagList = dedupe(riskFlags);
-  if (downstreamModuleFiles.length > 0) {
-    riskFlagList.push(`${downstreamModuleFiles.length} downstream module file(s)`);
-  }
+  const directImports = linkedImportFiles(graph.edgesByFrom.get(fileNodeId), graph, "to");
 
   return {
     filePath: normalizedFile,
@@ -261,6 +323,12 @@ export function computeImpactCascade(
     directImporters: importerFiles,
     directCallers: callerFiles,
     neighborFiles,
-    riskFlags: riskFlagList,
+    riskFlags: cascadeRiskFlags(
+      graph,
+      symbolNodeIds,
+      importerFiles,
+      directImports,
+      downstreamModuleFiles.length,
+    ),
   };
 }

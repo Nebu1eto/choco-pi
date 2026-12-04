@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -81,7 +82,7 @@ test(
     const host = await createHost({
       extensions: [extension],
       contextWindow: 100_000,
-      respond: async (index) => reply(`R${index}`, { usageInput: 90_000 }),
+      respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 90_000 })),
     });
     try {
       await host.session.prompt("GO");
@@ -102,7 +103,7 @@ test("the host's threshold compaction records trigger threshold", { timeout: 30_
     extensions: [extension],
     contextWindow: 100_000,
     compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 20_000 },
-    respond: async (index) => reply(`R${index}`, { usageInput: 90_000 }),
+    respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 90_000 })),
   });
   try {
     await host.session.prompt("GO");
@@ -126,7 +127,8 @@ test(
       extensions: [extension],
       contextWindow: 100_000,
       compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1_000 },
-      respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 10 : 120_000 }),
+      respond: (index) =>
+        Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 10 : 120_000 })),
     });
     try {
       await host.session.prompt("GO");

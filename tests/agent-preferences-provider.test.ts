@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
   agentPreferencesCompletions,
   buildAgentPreferencesSection,
@@ -17,12 +17,21 @@ import {
   ON_USAGE_LIMIT_VALUES,
   PERSONA_VALUES,
 } from "../profile/extensions/lib/agent-preferences.ts";
-import {
-  isJsonRecord,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { realZentuiLoader, SKIP_WITHOUT_ZENTUI, ZENTUI_BUILD } from "./zentui-build.ts";
+import {
+  assertStringArray,
+  hasFunctions,
+  importModuleRecord,
+  readJsonRecord,
+} from "./helpers/runtime-load.ts";
+import {
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  modelRegistryWith,
+  plainTheme,
+  testModel,
+} from "./helpers/host-fixtures.ts";
 
 type Notice = [string, string];
 
@@ -34,29 +43,201 @@ async function settleWrites(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+const AVAILABLE_MODELS = [
+  testModel("synthetic", "hf:Qwen/Qwen3.8-27B"),
+  testModel("openai", "gpt-6-luna"),
+  testModel("openai", "gpt-5.6-luna"),
+  testModel("openai-codex", "gpt-6-luna"),
+  testModel("openai-codex", "gpt-5.6-luna"),
+];
+
+function noticeUi(notices: Notice[]): ExtensionUIContext {
+  return makeExtensionUIContext({
+    notify: (message, level = "info") => {
+      notices.push([message, level]);
+    },
+    theme: plainTheme(),
+  });
+}
+
 function createCtx(
   notices: Notice[],
-  getUi: () => RuntimeValue = () => ({
-    notify: (message: string, level: string) => notices.push([message, level]),
-    theme: { fg: (_color: string, value: string) => value, bold: (value: string) => value },
-  }),
+  getUi: () => ExtensionUIContext = () => noticeUi(notices),
 ): ExtensionCommandContext {
-  const models = [
-    { provider: "synthetic", id: "hf:Qwen/Qwen3.8-27B" },
-    { provider: "openai", id: "gpt-6-luna" },
-    { provider: "openai", id: "gpt-5.6-luna" },
-    { provider: "openai-codex", id: "gpt-6-luna" },
-    { provider: "openai-codex", id: "gpt-5.6-luna" },
-  ];
-  return reinterpretHostValue<ExtensionCommandContext>({
+  const ctx = makeExtensionCommandContext({
     hasUI: true,
     mode: "tui",
-    get ui() {
-      return getUi();
-    },
-    modelRegistry: { getAvailable: () => models },
+    modelRegistry: modelRegistryWith(AVAILABLE_MODELS),
     scopedModels: [],
   });
+  return Object.defineProperty(ctx, "ui", { get: getUi });
+}
+
+interface PreferencesPanel {
+  render(width: number): string[];
+  handleInput(data: string): void;
+  getActiveSection(): RuntimeValue;
+  hasOpenSubmenu(): RuntimeValue;
+  dispose(): void;
+}
+
+type PanelFactory = (deps: RuntimeValue, options: RuntimeValue) => PreferencesPanel;
+
+const PANEL_METHODS = ["render", "handleInput", "getActiveSection", "hasOpenSubmenu", "dispose"];
+
+function settingsCommandModule(build: string): Promise<Record<string, RuntimeValue>> {
+  return importModuleRecord(pathToFileURL(path.resolve(build, "settings-command.js")).href);
+}
+
+function preferencesPanel(component: RuntimeValue): PreferencesPanel {
+  assert.ok(hasFunctions(component, PANEL_METHODS), "the panel exposes its component methods");
+  return {
+    render: (width) => {
+      const lines = component.render(width);
+      assertStringArray(lines, "the panel renders string lines");
+      return lines;
+    },
+    handleInput: (data) => {
+      component.handleInput(data);
+    },
+    getActiveSection: () => component.getActiveSection(),
+    hasOpenSubmenu: () => component.hasOpenSubmenu(),
+    dispose: () => {
+      component.dispose();
+    },
+  };
+}
+
+async function loadPanelFactory(build: string): Promise<PanelFactory> {
+  const module = await settingsCommandModule(build);
+  assert.ok(
+    hasFunctions(module, ["createZentuiPreferencesComponent"]),
+    "the compiled package exports the panel factory",
+  );
+  return (deps, options) =>
+    preferencesPanel(module.createZentuiPreferencesComponent(deps, options));
+}
+
+type AgentSectionItem = ReturnType<
+  ReturnType<typeof buildAgentPreferencesSection>["buildItems"]
+>[number];
+
+function assertDefaultAgentItems(items: AgentSectionItem[]): void {
+  assert.deepEqual(
+    items.map((item) => item.id),
+    [
+      "agentLanguage",
+      "agentStyle",
+      "agentPersona",
+      "agentOnUsageLimit",
+      "daybreakDefault",
+      "sessionAutoName",
+      "sessionAutoNameModel",
+      "promptSuggestion",
+      "contextSoftCap",
+      "autoCompactionPoint",
+      "diffPaneDefault",
+      "diffPaneWrap",
+    ],
+  );
+  assert.equal(items[0].currentValue, "Match user");
+  assert.equal(items[1].currentValue, "Default (balanced)");
+  assert.equal(
+    items[1].description,
+    "Concise final answers; brief status updates during long work",
+    "an unset style must describe the default style it resolves to",
+  );
+  assert.ok(items[1].values?.includes("balanced"), "the default style must stay choosable");
+  assert.ok(items[1].values?.includes("concise"), "shipped presets must be offered");
+  assert.equal(items[2].currentValue, "pessimistic");
+  assert.deepEqual(items[2].values, PERSONA_VALUES);
+  assert.equal(items[3].label, "On usage limit");
+  assert.equal(items[3].currentValue, "none");
+  assert.deepEqual(items[3].values, ON_USAGE_LIMIT_VALUES);
+  assert.ok(items[3].description?.includes("auto-resume waits for the quota reset"));
+  assert.equal(items[4].label, "Daybreak");
+  assert.equal(items[4].currentValue, "off");
+  assert.deepEqual(items[4].values, ["off", "on", "auto"]);
+  assert.equal(items[5].currentValue, "Enabled");
+  assert.equal(items[6].currentValue, "openai-codex/gpt-6-luna");
+  assert.ok(items[6].submenu, "model picker remains available for both providers");
+  assert.ok(items[7].description?.includes("Uses openai-codex/gpt-6-luna"));
+  assert.equal(items[7].currentValue, "Enabled", "prompt suggestions default to on when unset");
+}
+
+function assertDefaultBudgetAndDiffItems(items: AgentSectionItem[]): void {
+  assert.equal(items[8].label, "Context soft cap");
+  assert.equal(items[8].currentValue, "permissive");
+  assert.deepEqual(items[8].values, ["strictest", "strict", "standard", "permissive", "unlimited"]);
+  for (const tokens of ["250,000", "400,000", "600,000", "800,000"]) {
+    assert.ok(items[8].description?.includes(tokens), `soft-cap description states ${tokens}`);
+  }
+  assert.equal(items[9].label, "Auto-compaction point");
+  assert.equal(items[9].currentValue, "standard");
+  assert.deepEqual(items[9].values, items[8].values);
+  for (const tokens of ["200,000", "300,000", "450,000", "600,000"]) {
+    assert.ok(items[9].description?.includes(tokens), `point description states ${tokens}`);
+  }
+  assert.equal(items[10].label, "Diff panel");
+  assert.equal(items[10].currentValue, "auto");
+  assert.deepEqual(items[10].values, ["on", "off", "auto"]);
+  assert.ok(items[10].description?.includes("/diff"));
+  assert.equal(items[11].label, "Diff panel wrap");
+  assert.equal(items[11].currentValue, "ellipsis");
+  assert.deepEqual(items[11].values, ["ellipsis", "soft-wrap"]);
+  assert.ok(items[11].description?.includes("/diff"));
+}
+
+function assertFocusArguments(ctx: ExtensionCommandContext): void {
+  assert.deepEqual(resolveAgentPreferencesArgs("agent", ctx), { open: true, section: "agent" });
+  assert.deepEqual(resolveAgentPreferencesArgs("language", ctx), {
+    open: true,
+    section: "agent",
+    focusId: "agentLanguage",
+  });
+  assert.deepEqual(resolveAgentPreferencesArgs("persona", ctx), {
+    open: true,
+    section: "agent",
+    focusId: "agentPersona",
+  });
+  assert.equal(resolveAgentPreferencesArgs("editor enable", ctx), undefined);
+  assert.deepEqual(resolveAgentPreferencesArgs("usage-limit", ctx), {
+    open: true,
+    section: "agent",
+    focusId: "agentOnUsageLimit",
+  });
+  assert.deepEqual(resolveAgentPreferencesArgs("diff", ctx), {
+    open: true,
+    section: "appearance",
+    focusId: "diffPaneDefault",
+  });
+  assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap", ctx), {
+    open: true,
+    section: "appearance",
+    focusId: "diffPaneWrap",
+  });
+}
+
+function hostSectionPanelDeps(): RuntimeValue {
+  return {
+    sessionLifecycle: { defer: () => () => {} },
+    getConfig: () => ({
+      colors: {},
+      icons: { mode: "auto" },
+      components: {
+        selectorBorders: { enabled: true, style: "zentui", colorSource: "theme" },
+      },
+    }),
+    getActiveExtensionStatuses: () => new Map(),
+    requestRender: () => {},
+    settingsListTheme: {
+      label: (value: string) => value,
+      value: (value: string) => value,
+      description: (value: string) => value,
+      cursor: ">",
+      hint: (value: string) => value,
+    },
+  };
 }
 
 function withAgentDir(run: (agentDir: string, notices: Notice[]) => void | Promise<void>) {
@@ -83,77 +264,12 @@ test(
   "the Agent section reads and writes the global preferences",
   withAgentDir(async (agentDir) => {
     const notices: Notice[] = [];
-    // SAFETY: the fixture supplies every host member the section touches.
     const section = buildAgentPreferencesSection(createCtx(notices));
     assert.equal(section.id, "agent");
 
     const items = section.buildItems();
-    assert.deepEqual(
-      items.map((item) => item.id),
-      [
-        "agentLanguage",
-        "agentStyle",
-        "agentPersona",
-        "agentOnUsageLimit",
-        "daybreakDefault",
-        "sessionAutoName",
-        "sessionAutoNameModel",
-        "promptSuggestion",
-        "contextSoftCap",
-        "autoCompactionPoint",
-        "diffPaneDefault",
-        "diffPaneWrap",
-      ],
-    );
-    assert.equal(items[0].currentValue, "Match user");
-    assert.equal(items[1].currentValue, "Default (balanced)");
-    assert.equal(
-      items[1].description,
-      "Concise final answers; brief status updates during long work",
-      "an unset style must describe the default style it resolves to",
-    );
-    assert.ok(items[1].values?.includes("balanced"), "the default style must stay choosable");
-    assert.ok(items[1].values?.includes("concise"), "shipped presets must be offered");
-    assert.equal(items[2].currentValue, "pessimistic");
-    assert.deepEqual(items[2].values, PERSONA_VALUES);
-    assert.equal(items[3].label, "On usage limit");
-    assert.equal(items[3].currentValue, "none");
-    assert.deepEqual(items[3].values, ON_USAGE_LIMIT_VALUES);
-    assert.ok(items[3].description?.includes("auto-resume waits for the quota reset"));
-    assert.equal(items[4].label, "Daybreak");
-    assert.equal(items[4].currentValue, "off");
-    assert.deepEqual(items[4].values, ["off", "on", "auto"]);
-    assert.equal(items[5].currentValue, "Enabled");
-    assert.equal(items[6].currentValue, "openai-codex/gpt-6-luna");
-    assert.ok(items[6].submenu, "model picker remains available for both providers");
-    assert.ok(items[7].description?.includes("Uses openai-codex/gpt-6-luna"));
-    assert.equal(items[7].currentValue, "Enabled", "prompt suggestions default to on when unset");
-    assert.equal(items[8].label, "Context soft cap");
-    assert.equal(items[8].currentValue, "permissive");
-    assert.deepEqual(items[8].values, [
-      "strictest",
-      "strict",
-      "standard",
-      "permissive",
-      "unlimited",
-    ]);
-    for (const tokens of ["250,000", "400,000", "600,000", "800,000"]) {
-      assert.ok(items[8].description?.includes(tokens), `soft-cap description states ${tokens}`);
-    }
-    assert.equal(items[9].label, "Auto-compaction point");
-    assert.equal(items[9].currentValue, "standard");
-    assert.deepEqual(items[9].values, items[8].values);
-    for (const tokens of ["200,000", "300,000", "450,000", "600,000"]) {
-      assert.ok(items[9].description?.includes(tokens), `point description states ${tokens}`);
-    }
-    assert.equal(items[10].label, "Diff panel");
-    assert.equal(items[10].currentValue, "auto");
-    assert.deepEqual(items[10].values, ["on", "off", "auto"]);
-    assert.ok(items[10].description?.includes("/diff"));
-    assert.equal(items[11].label, "Diff panel wrap");
-    assert.equal(items[11].currentValue, "ellipsis");
-    assert.deepEqual(items[11].values, ["ellipsis", "soft-wrap"]);
-    assert.ok(items[11].description?.includes("/diff"));
+    assertDefaultAgentItems(items);
+    assertDefaultBudgetAndDiffItems(items);
 
     assert.deepEqual(section.handleChange("agentLanguage", "Korean"), { kind: "update" });
     assert.deepEqual(section.handleChange("agentStyle", "concise"), { kind: "update" });
@@ -173,10 +289,8 @@ test(
     assert.deepEqual(section.handleChange("sessionAutoName", "Disabled"), { kind: "rebuild" });
     assert.ok(!section.buildItems().some((item) => item.id === "sessionAutoNameModel"));
     await settleWrites();
-    const settings: unknown = JSON.parse(
-      await readFile(path.join(agentDir, "settings.json"), "utf8"),
-    );
-    assert.ok(isJsonRecord(settings));
+    const settings: unknown = await readJsonRecord(path.join(agentDir, "settings.json"));
+    assert.ok(isRuntimeRecord(settings));
     assert.equal(settings.agentLanguage, "Korean");
     assert.equal(settings.agentStyle, "concise");
     assert.equal(settings.agentPersona, "critical");
@@ -207,7 +321,7 @@ test(
 
     section.handleChange("agentPersona", "unset");
     await settleWrites();
-    const unset = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const unset = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(unset.agentPersona, "unset");
 
     assert.deepEqual(section.handleChange("agentLanguage", "Custom…"), {
@@ -218,12 +332,12 @@ test(
     section.handleChange("agentLanguage", "Match user");
     section.handleChange("agentStyle", "balanced");
     await settleWrites();
-    const pinned = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const pinned = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(pinned.agentStyle, "balanced", "choosing the default by name pins it");
 
     section.handleChange("agentStyle", "Default (balanced)");
     await settleWrites();
-    const cleared = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const cleared = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(cleared.agentLanguage, undefined);
     assert.equal(cleared.agentStyle, undefined);
   }),
@@ -263,36 +377,9 @@ test(
   "direct agent arguments write values and reject an unknown style",
   withAgentDir(async (agentDir) => {
     const notices: Notice[] = [];
-    // SAFETY: the fixture supplies every host member the argument handler touches.
     const ctx = createCtx(notices);
 
-    assert.deepEqual(resolveAgentPreferencesArgs("agent", ctx), { open: true, section: "agent" });
-    assert.deepEqual(resolveAgentPreferencesArgs("language", ctx), {
-      open: true,
-      section: "agent",
-      focusId: "agentLanguage",
-    });
-    assert.deepEqual(resolveAgentPreferencesArgs("persona", ctx), {
-      open: true,
-      section: "agent",
-      focusId: "agentPersona",
-    });
-    assert.equal(resolveAgentPreferencesArgs("editor enable", ctx), undefined);
-    assert.deepEqual(resolveAgentPreferencesArgs("usage-limit", ctx), {
-      open: true,
-      section: "agent",
-      focusId: "agentOnUsageLimit",
-    });
-    assert.deepEqual(resolveAgentPreferencesArgs("diff", ctx), {
-      open: true,
-      section: "appearance",
-      focusId: "diffPaneDefault",
-    });
-    assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap", ctx), {
-      open: true,
-      section: "appearance",
-      focusId: "diffPaneWrap",
-    });
+    assertFocusArguments(ctx);
 
     assert.deepEqual(resolveAgentPreferencesArgs("language Japanese", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("style concise", ctx), { open: false });
@@ -301,7 +388,7 @@ test(
     assert.deepEqual(resolveAgentPreferencesArgs("diff off", ctx), { open: false });
     assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap soft-wrap", ctx), { open: false });
     await settleWrites();
-    const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(settings.agentLanguage, "Japanese");
     assert.equal(settings.agentStyle, "concise");
     assert.equal(settings.agentPersona, "pessimistic");
@@ -315,7 +402,7 @@ test(
 
     assert.deepEqual(resolveAgentPreferencesArgs("diff bogus", ctx), { open: false });
     await settleWrites();
-    const diffUnchanged = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const diffUnchanged = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(diffUnchanged.diffPaneDefault, "off");
     assert.deepEqual(notices.at(-1), [
       'Diff panel default "bogus" is not one of on, off, auto.',
@@ -324,7 +411,7 @@ test(
 
     assert.deepEqual(resolveAgentPreferencesArgs("diff-wrap bogus", ctx), { open: false });
     await settleWrites();
-    const wrapUnchanged = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const wrapUnchanged = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(wrapUnchanged.diffPaneWrap, "soft-wrap");
     assert.deepEqual(notices.at(-1), [
       'Diff panel wrap "bogus" is not one of ellipsis, soft-wrap.',
@@ -333,9 +420,7 @@ test(
 
     assert.deepEqual(resolveAgentPreferencesArgs("usage-limit bogus", ctx), { open: false });
     await settleWrites();
-    const usageLimitUnchanged = JSON.parse(
-      await readFile(path.join(agentDir, "settings.json"), "utf8"),
-    );
+    const usageLimitUnchanged = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(
       usageLimitUnchanged.agentOnUsageLimit,
       "fallback",
@@ -348,9 +433,7 @@ test(
 
     assert.deepEqual(resolveAgentPreferencesArgs("persona nope", ctx), { open: false });
     await settleWrites();
-    const personaUnchanged = JSON.parse(
-      await readFile(path.join(agentDir, "settings.json"), "utf8"),
-    );
+    const personaUnchanged = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(
       personaUnchanged.agentPersona,
       "pessimistic",
@@ -363,7 +446,7 @@ test(
 
     assert.deepEqual(resolveAgentPreferencesArgs("style nope", ctx), { open: false });
     await settleWrites();
-    const unchanged = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const unchanged = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(unchanged.agentStyle, "concise", "an unknown style must not be written");
     assert.equal(notices.at(-1)?.[1], "warning");
   }),
@@ -380,7 +463,7 @@ test(
     section.handleChange("agentLanguage", "Korean");
     await settleWrites();
 
-    const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+    const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
     assert.equal(settings.agentLanguage, "Korean");
   }),
 );
@@ -434,14 +517,13 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
+    const module = await settingsCommandModule(ZENTUI_BUILD);
+    assert.ok(
+      hasFunctions(module, ["registerZentuiPreferencesProvider"]),
+      "the compiled package exports the provider registration",
     );
-    // SAFETY: the compiled package exports this registration function.
-    const register = module.registerZentuiPreferencesProvider as (deps: RuntimeValue) => void;
-    assert.ok(register instanceof Function);
 
-    register({
+    module.registerZentuiPreferencesProvider({
       sessionLifecycle: { defer: () => () => {} },
       getConfig: () => ({ components: { editor: {}, userMessages: {}, footer: {} } }),
       getActiveExtensionStatuses: () => new Map(),
@@ -452,7 +534,6 @@ test(
     assert.ok(provider, "the profile must find the provider through the shared symbol");
 
     const notices: Notice[] = [];
-    // SAFETY: the fixture supplies every host member the argument resolver touches.
     const ctx = createCtx(notices);
     assert.deepEqual(await provider.resolveArgs("working-line", ctx), {
       open: true,
@@ -470,72 +551,39 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
-    );
-    // SAFETY: the compiled package exports this factory.
-    const createPanel = module.createZentuiPreferencesComponent as (
-      deps: RuntimeValue,
-      options: RuntimeValue,
-    ) => {
-      render: (width: number) => string[];
-      handleInput: (data: string) => void;
-      getActiveSection: () => string;
-      dispose: () => void;
-    };
+    const createPanel = await loadPanelFactory(ZENTUI_BUILD);
 
     const changes: [string, string][] = [];
     const outcomes: string[] = [];
     const notices: Notice[] = [];
-    const panel = createPanel(
-      {
-        sessionLifecycle: { defer: () => () => {} },
-        getConfig: () => ({
-          colors: {},
-          icons: { mode: "auto" },
-          components: {
-            selectorBorders: { enabled: true, style: "zentui", colorSource: "theme" },
-          },
-        }),
-        getActiveExtensionStatuses: () => new Map(),
-        requestRender: () => {},
-        settingsListTheme: {
-          label: (value: string) => value,
-          value: (value: string) => value,
-          description: (value: string) => value,
-          cursor: ">",
-          hint: (value: string) => value,
-        },
+    const panel = createPanel(hostSectionPanelDeps(), {
+      ctx: createCtx(notices),
+      tui: { requestRender: () => {} },
+      theme: {
+        fg: (_color: string, value: string) => value,
+        bold: (value: string) => value,
       },
-      {
-        ctx: createCtx(notices),
-        tui: { requestRender: () => {} },
-        theme: {
-          fg: (_color: string, value: string) => value,
-          bold: (value: string) => value,
-        },
-        initialSection: "agent",
-        extraSections: [
-          {
-            id: "agent",
-            label: "Agent",
-            buildItems: () => [
-              {
-                id: "agentLanguage",
-                label: "Agent language",
-                currentValue: "Match user",
-                values: ["Match user", "Korean"],
-              },
-            ],
-            handleChange: (id: string, newValue: string) => {
-              changes.push([id, newValue]);
-              return { kind: "update" };
+      initialSection: "agent",
+      extraSections: [
+        {
+          id: "agent",
+          label: "Agent",
+          buildItems: () => [
+            {
+              id: "agentLanguage",
+              label: "Agent language",
+              currentValue: "Match user",
+              values: ["Match user", "Korean"],
             },
+          ],
+          handleChange: (id: string, newValue: string) => {
+            changes.push([id, newValue]);
+            return { kind: "update" };
           },
-        ],
-        onOutcome: (outcome: string) => outcomes.push(outcome),
-      },
-    );
+        },
+      ],
+      onOutcome: (outcome: string) => outcomes.push(outcome),
+    });
 
     try {
       assert.equal(panel.getActiveSection(), "agent");
@@ -574,19 +622,7 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
-    );
-    // SAFETY: the compiled package exports this factory.
-    const createPanel = module.createZentuiPreferencesComponent as (
-      deps: RuntimeValue,
-      options: RuntimeValue,
-    ) => {
-      render: (width: number) => string[];
-      handleInput: (data: string) => void;
-      getActiveSection: () => string;
-      dispose: () => void;
-    };
+    const createPanel = await loadPanelFactory(ZENTUI_BUILD);
 
     const changes: [string, string][] = [];
     const notices: Notice[] = [];
@@ -671,19 +707,7 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
-    );
-    // SAFETY: the compiled package exports this factory.
-    const createPanel = module.createZentuiPreferencesComponent as (
-      deps: RuntimeValue,
-      options: RuntimeValue,
-    ) => {
-      render: (width: number) => string[];
-      handleInput: (data: string) => void;
-      getActiveSection: () => string;
-      dispose: () => void;
-    };
+    const createPanel = await loadPanelFactory(ZENTUI_BUILD);
 
     const notices: Notice[] = [];
     const panel = createPanel(
@@ -757,20 +781,7 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
-    );
-    // SAFETY: the compiled package exports this factory.
-    const createPanel = module.createZentuiPreferencesComponent as (
-      deps: RuntimeValue,
-      options: RuntimeValue,
-    ) => {
-      render: (width: number) => string[];
-      handleInput: (data: string) => void;
-      getActiveSection: () => string;
-      hasOpenSubmenu: () => boolean;
-      dispose: () => void;
-    };
+    const createPanel = await loadPanelFactory(ZENTUI_BUILD);
 
     const notices: Notice[] = [];
     let close: ((selectedValue?: string) => void) | undefined;
@@ -852,19 +863,7 @@ test(
   async () => {
     await realZentuiLoader();
     assert.ok(ZENTUI_BUILD);
-    const module: Record<string, RuntimeValue> = await import(
-      pathToFileURL(path.resolve(ZENTUI_BUILD, "settings-command.js")).href
-    );
-    // SAFETY: the compiled package exports this factory.
-    const createPanel = module.createZentuiPreferencesComponent as (
-      deps: RuntimeValue,
-      options: RuntimeValue,
-    ) => {
-      render: (width: number) => string[];
-      handleInput: (data: string) => void;
-      hasOpenSubmenu: () => boolean;
-      dispose: () => void;
-    };
+    const createPanel = await loadPanelFactory(ZENTUI_BUILD);
 
     const notices: Notice[] = [];
     const panel = createPanel(

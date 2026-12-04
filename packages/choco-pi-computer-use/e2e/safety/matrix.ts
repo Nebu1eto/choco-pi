@@ -1,16 +1,19 @@
-import { access, mkdir, realpath, writeFile } from "node:fs/promises";
-import { arch } from "node:os";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { parseJsonValue } from "@choco-pi/shared/json";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonObject,
   type JsonValue,
 } from "../../src/json.ts";
 import { unregisterFixture } from "../desktop.ts";
 import { buildFixture, fixtureApps, type FixtureBuild } from "../fixture/build.ts";
-import { command, socketBusy } from "../preflight.ts";
+import { command } from "../preflight.ts";
+import { preflightProblemText, runnerPreflight } from "./runner-checks.ts";
 import {
   CHROMIUM_TITLE,
   ChromiumInstance,
@@ -42,7 +45,7 @@ import {
 } from "./matrix-score.ts";
 import { matrixPage } from "./matrix-page.ts";
 import { checkHelper } from "./scenarios.ts";
-import { isMainHelper, type TimeWindow } from "./score.ts";
+import { type TimeWindow } from "./score.ts";
 import { RequestLog, Wire, WireError } from "./wire.ts";
 
 /**
@@ -558,39 +561,55 @@ async function lookFor(
   return { error: last };
 }
 
+type FieldBuilder = (ref: string, rect: Rect | undefined) => JsonObject | string;
+
+function centreOf(rect: Rect | undefined): JsonObject | undefined {
+  return rect ? { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 } : undefined;
+}
+
+function dragFields(rect: Rect | undefined): JsonObject | string {
+  if (!rect) return "no_rect";
+  const y = rect.y + rect.h / 2;
+  const from = rect.x + rect.w * 0.15;
+  const to = rect.x + rect.w * 0.85;
+  const path = [0, 1 / 3, 2 / 3, 1].map((step) => ({ x: from + (to - from) * step, y }));
+  return { action: "drag", target: { x: from, y }, params: { path } };
+}
+
+const ACTION_FIELDS = {
+  click_ref: (ref) => ({ action: "click", target: { ref }, params: {} }),
+  click_xy: (_ref, rect) => {
+    const center = centreOf(rect);
+    return center ? { action: "click", target: center, params: {} } : "no_rect";
+  },
+  set_text: (ref) => ({ action: "setText", target: { ref }, params: { text: TEXT_SET } }),
+  type_text: (ref) => ({ action: "typeText", target: { ref }, params: { text: TEXT_TYPE } }),
+  key: (ref) => ({ action: "keypress", target: { ref }, params: { keys: [KEY] } }),
+  chord: (ref) => ({ action: "keypress", target: { ref }, params: { keys: ["cmd", "a"] } }),
+  scroll_ref: (ref) => ({
+    action: "scroll",
+    target: { ref },
+    params: { scrollX: 0, scrollY: 200 },
+  }),
+  scroll_xy: (_ref, rect) => {
+    const center = centreOf(rect);
+    return center
+      ? { action: "scroll", target: center, params: { scrollX: 0, scrollY: 200 } }
+      : "no_rect";
+  },
+  drag: (_ref, rect) => dragFields(rect),
+} satisfies Record<ActionId, FieldBuilder>;
+
 function actFields(cell: Cell, node: JsonObject): JsonObject | string {
   const ref = isString(node.ref) ? node.ref : undefined;
   const rect = rectOf(node.rect);
   if (!ref) return "no_ref";
-  const center = rect ? { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 } : undefined;
-  switch (cell.action) {
-    case "click_ref":
-      return { action: "click", target: { ref }, params: {} };
-    case "click_xy":
-      return center ? { action: "click", target: center, params: {} } : "no_rect";
-    case "set_text":
-      return { action: "setText", target: { ref }, params: { text: TEXT_SET } };
-    case "type_text":
-      return { action: "typeText", target: { ref }, params: { text: TEXT_TYPE } };
-    case "key":
-      return { action: "keypress", target: { ref }, params: { keys: [KEY] } };
-    case "chord":
-      return { action: "keypress", target: { ref }, params: { keys: ["cmd", "a"] } };
-    case "scroll_ref":
-      return { action: "scroll", target: { ref }, params: { scrollX: 0, scrollY: 200 } };
-    case "scroll_xy":
-      return center
-        ? { action: "scroll", target: center, params: { scrollX: 0, scrollY: 200 } }
-        : "no_rect";
-    case "drag": {
-      if (!rect) return "no_rect";
-      const y = rect.y + rect.h / 2;
-      const from = rect.x + rect.w * 0.15;
-      const to = rect.x + rect.w * 0.85;
-      const path = [0, 1 / 3, 2 / 3, 1].map((step) => ({ x: from + (to - from) * step, y }));
-      return { action: "drag", target: { x: from, y }, params: { path } };
-    }
-  }
+  const build: FieldBuilder = ACTION_FIELDS[cell.action];
+  return build(ref, rect);
+}
+
+function jsonCopy(value: RuntimeValue): JsonValue {
+  return parseJsonValue(JSON.stringify(value));
 }
 
 async function holderFront(ctx: Context): Promise<boolean> {
@@ -717,15 +736,13 @@ async function afterCheck(
   out.holderFrontIdle = await holderFront(ctx);
   out.holderClick = await holderClick(ctx);
   const rep = await runRep(ctx, cell, surface, "foreground", 0, routes);
-  out.targetForeground = JSON.parse(
-    JSON.stringify({
-      skipped: rep.skipped,
-      effect: rep.effect.effect,
-      answer: rep.answer.answer,
-      holder: rep.holder,
-      notes: rep.notes,
-    }),
-  );
+  out.targetForeground = jsonCopy({
+    skipped: rep.skipped,
+    effect: rep.effect.effect,
+    answer: rep.answer.answer,
+    holder: rep.holder,
+    notes: rep.notes,
+  });
   if (ctx.target.fixtureTarget) {
     await pause(500);
     out.targetBelievesActiveEnd = believesActive(await ctx.target.rows());
@@ -748,6 +765,103 @@ function skippedRep(cell: Cell, mode: Mode, rep: number, reason: string): Rep {
   };
 }
 
+function policyFields(mode: Mode, options: Options): JsonObject {
+  if (mode === "foreground") return { policy: "foreground", foregroundGrant: true };
+  return options.backgroundDelivery === "extended"
+    ? { policy: "background", backgroundDelivery: "extended" }
+    : { policy: "background" };
+}
+
+async function frontmostBefore(ctx: Context, mode: Mode): Promise<JsonObject> {
+  if (mode !== "foreground") return {};
+  const front = await ctx.wire.send("getFrontmost", {}).catch(() => undefined);
+  return front && isJsonObject(front.reply.result) ? front.reply.result : {};
+}
+
+const FOCUS_EVENTS = ["appActive", "appInactive", "windowKey", "windowResignKey", "frontmost"];
+
+function noteTargetFocus(notes: JsonObject, rows: JsonObject[], window: TimeWindow): void {
+  const inside = rows.filter(
+    (row) => isNumber(row.ts) && row.ts >= window.from && row.ts <= window.to,
+  );
+  notes.targetFocusRows = inside
+    .filter((row) => FOCUS_EVENTS.includes(jsonText(row.event)))
+    .map((row) => jsonText(row.event) + ":" + jsonText(row.window ?? row.bundleId ?? ""));
+  notes.targetMouseWindows = inside
+    .filter((row) => row.event === "targetMouseDown" || row.event === "targetKeyDown")
+    .map((row) => jsonText(row.event) + ":" + jsonText(row.window ?? ""));
+  notes.targetBelievesActive = believesActive(rows);
+}
+
+interface RepEvidence {
+  sent: Awaited<ReturnType<typeof sendAct>>;
+  window: TimeWindow;
+  targetRowsBefore: JsonObject[];
+  rows: JsonObject[];
+}
+
+function repNotes(ctx: Context, surface: Surface, evidence: RepEvidence): JsonObject {
+  const { sent, window, rows } = evidence;
+  const notes: JsonObject = {};
+  notes.window = { from: window.from, to: window.to };
+  if (sent.error) notes.transportError = sent.error;
+  if (ctx.target.fixtureTarget)
+    notes.targetActivatedBefore = evidence.targetRowsBefore.some(
+      (row) => row.event === "appActive",
+    );
+  const extended = extendedStatus(sent.reply);
+  if (extended) notes.extendedDelivery = extended;
+  if (ctx.target.fixtureTarget) noteTargetFocus(notes, rows, window);
+  if (surface.web && ctx.target.fixtureTarget) {
+    const dom = targetArrival(rows, window, true);
+    notes.dom = { mouseDown: dom.mouseDown, keyDown: dom.keyDown, wheel: dom.scrollWheel };
+  }
+  return notes;
+}
+
+interface RepPlan {
+  cell: Cell;
+  surface: Surface;
+  mode: Mode;
+  rep: number;
+}
+
+async function actAndScore(
+  ctx: Context,
+  plan: RepPlan,
+  lookId: string,
+  fields: JsonObject,
+): Promise<Rep> {
+  const { cell, mode, rep } = plan;
+  const frontBefore = await frontmostBefore(ctx, mode);
+  const targetRowsBefore = ctx.target.fixtureTarget ? await ctx.target.rows() : [];
+  const window: TimeWindow = { from: Date.now(), to: 0 };
+  const sent = await sendAct(ctx, {
+    pid: ctx.target.pid,
+    lookId,
+    ...policyFields(mode, ctx.options),
+    ...fields,
+  });
+  await pause(ctx.options.settleMs);
+  window.to = Date.now();
+  const rows = await ctx.target.rows();
+  const notes = repNotes(ctx, plan.surface, { sent, window, targetRowsBefore, rows });
+  const holderRows = await ctx.fixtures.rows("holder");
+  if (mode === "foreground") Object.assign(notes, await restoreHolder(ctx, frontBefore));
+  return {
+    cell: cell.id,
+    mode,
+    rep,
+    skipped: null,
+    answer: classifyAnswer(sent.reply),
+    effect: evaluateEffect(cell.effect, rows, window),
+    holder: holderDisturbances(holderRows, ctx.holderPid, window),
+    arrival: targetArrival(rows, window, !ctx.target.fixtureTarget),
+    actMs: Math.round(sent.ms),
+    notes,
+  };
+}
+
 async function runRep(
   ctx: Context,
   cell: Cell,
@@ -765,69 +879,7 @@ async function runRep(
   const fields = actFields(cell, found.node);
   if (isString(fields)) return skippedRep(cell, mode, rep, fields);
   if (!(await holderFront(ctx))) return skippedRep(cell, mode, rep, "holder_not_front_after_look");
-  const policy: JsonObject =
-    mode === "foreground"
-      ? { policy: "foreground", foregroundGrant: true }
-      : ctx.options.backgroundDelivery === "extended"
-        ? { policy: "background", backgroundDelivery: "extended" }
-        : { policy: "background" };
-  let frontBefore: JsonObject = {};
-  if (mode === "foreground") {
-    const front = await ctx.wire.send("getFrontmost", {}).catch(() => undefined);
-    frontBefore = front && isJsonObject(front.reply.result) ? front.reply.result : {};
-  }
-  const targetRowsBefore = ctx.target.fixtureTarget ? await ctx.target.rows() : [];
-  const window: TimeWindow = { from: Date.now(), to: 0 };
-  const sent = await sendAct(ctx, {
-    pid: ctx.target.pid,
-    lookId: found.view.lookId,
-    ...policy,
-    ...fields,
-  });
-  await pause(ctx.options.settleMs);
-  window.to = Date.now();
-  const notes: JsonObject = {};
-  notes.window = { from: window.from, to: window.to };
-  if (sent.error) notes.transportError = sent.error;
-  if (ctx.target.fixtureTarget)
-    notes.targetActivatedBefore = targetRowsBefore.some((row) => row.event === "appActive");
-  const rows = await ctx.target.rows();
-  const extended = extendedStatus(sent.reply);
-  if (extended) notes.extendedDelivery = extended;
-  if (ctx.target.fixtureTarget) {
-    const inside = rows.filter(
-      (row) => isNumber(row.ts) && row.ts >= window.from && row.ts <= window.to,
-    );
-    notes.targetFocusRows = inside
-      .filter((row) =>
-        ["appActive", "appInactive", "windowKey", "windowResignKey", "frontmost"].includes(
-          String(row.event),
-        ),
-      )
-      .map((row) => String(row.event) + ":" + String(row.window ?? row.bundleId ?? ""));
-    notes.targetMouseWindows = inside
-      .filter((row) => row.event === "targetMouseDown" || row.event === "targetKeyDown")
-      .map((row) => String(row.event) + ":" + String(row.window ?? ""));
-    notes.targetBelievesActive = believesActive(rows);
-  }
-  if (surface.web && ctx.target.fixtureTarget) {
-    const dom = targetArrival(rows, window, true);
-    notes.dom = { mouseDown: dom.mouseDown, keyDown: dom.keyDown, wheel: dom.scrollWheel };
-  }
-  const holderRows = await ctx.fixtures.rows("holder");
-  if (mode === "foreground") Object.assign(notes, await restoreHolder(ctx, frontBefore));
-  return {
-    cell: cell.id,
-    mode,
-    rep,
-    skipped: null,
-    answer: classifyAnswer(sent.reply),
-    effect: evaluateEffect(cell.effect, rows, window),
-    holder: holderDisturbances(holderRows, ctx.holderPid, window),
-    arrival: targetArrival(rows, window, !ctx.target.fixtureTarget),
-    actMs: Math.round(sent.ms),
-    notes,
-  };
+  return actAndScore(ctx, { cell, surface, mode, rep }, found.view.lookId, fields);
 }
 
 interface Run {
@@ -947,7 +999,7 @@ async function chromiumContext(run: Run, dir: string, wire: Wire): Promise<Setup
     target: {
       pid: instance.pid,
       fixtureTarget: false,
-      rows: async () => [...server.rows],
+      rows: () => Promise.resolve([...server.rows]),
       reset: async (text) => {
         const seq = server.requestReset(text);
         return (
@@ -1072,15 +1124,6 @@ function tables(cells: Cell[], reps: Rep[], routes: Map<string, string>): CellTa
   });
 }
 
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function reactivate(front: FrontApp | undefined): Promise<string> {
   const bundleId = front?.bundleId;
   if (!bundleId) return "skipped: no recorded frontmost app";
@@ -1108,13 +1151,13 @@ function markdown(
     "# Computer-use delivery matrix",
     "",
     "Measured " +
-      String(meta.startedAt) +
+      jsonText(meta.startedAt) +
       " on " +
-      String(meta.macOS) +
+      jsonText(meta.macOS) +
       ", revision " +
-      String(meta.revision) +
+      jsonText(meta.revision) +
       ", helper protocol " +
-      String(meta.protocolVersion) +
+      jsonText(meta.protocolVersion) +
       ".",
     "Background: N = " +
       String(options.reps) +
@@ -1146,6 +1189,336 @@ function markdown(
   ].join("\n");
 }
 
+async function startupProblem(options: Options, jsonPath: string): Promise<string | undefined> {
+  const failure = await runnerPreflight(options, jsonPath);
+  return failure ? preflightProblemText(failure, "the matrix") : undefined;
+}
+
+function chromiumSkipReason(options: Options, chromium: ChromiumApp | undefined): string | null {
+  if (!options.surfaces.includes("chromium")) return "not selected";
+  if (!options.chromium) return "--no-chromium";
+  return chromium ? null : "no Chromium-based browser in /Applications";
+}
+
+interface MatrixDocument {
+  run: Run;
+  jsonPath: string;
+  frontBefore: FrontApp | undefined;
+  meta: JsonObject;
+  diagnostics: JsonObject;
+  selected: Cell[];
+  reps: Rep[];
+  looks: LookSample[];
+  routes: Map<string, string>;
+  setups: JsonObject[];
+  status: string;
+}
+
+function yesNo(value: JsonValue | undefined): string {
+  if (value === true) return "yes";
+  return value === false ? "no" : "-";
+}
+
+function afterCheckRow(check: JsonObject): string {
+  const click = isJsonObject(check.holderClick) ? check.holderClick : {};
+  const act = isJsonObject(check.targetForeground) ? check.targetForeground : {};
+  return (
+    "| " +
+    [
+      jsonText(check.cell),
+      yesNo(check.targetBelievesActiveIdle),
+      yesNo(check.holderFrontIdle),
+      jsonText(click.holderMouseDown ?? click.error ?? "-"),
+      act.skipped ? "skipped" : yesNo(act.effect),
+      yesNo(check.targetBelievesActiveEnd),
+    ].join(" | ") +
+    " |"
+  );
+}
+
+function afterStateSection(doc: MatrixDocument): string {
+  const { options, afterChecks } = doc.run;
+  if (options.backgroundDelivery !== "extended" && !options.afterCheck) return "";
+  const lines = [
+    "## Target after-state (background repetitions)",
+    "",
+    "Extended used = repetitions whose reply said performed.extendedDelivery used; activated = the target logged appActive during the act window; left active = the target's last appActive/appInactive row was appActive when the repetition was scored (n/o: no fixture log, Chromium).",
+    "",
+    renderAfterStateTable(
+      summarizeAfterState(
+        doc.selected.map((cell) => cell.id),
+        doc.reps,
+      ),
+    ),
+  ];
+  if (afterChecks.length > 0)
+    lines.push(
+      "",
+      "After-check per cell (1 s after the last background repetition): idle target active, holder frontmost, a granted click on the holder (holder mouseDown rows), one granted act on the target (effect), target active at the end.",
+      "",
+      "| cell | idle target active | holder front | holder click mouseDown | granted act effect | target active at end |",
+      "| --- | --- | --- | --- | --- | --- |",
+      ...afterChecks.map(afterCheckRow),
+    );
+  return lines.join("\n");
+}
+
+async function writeMatrix(doc: MatrixDocument, final: boolean): Promise<void> {
+  const { run } = doc;
+  const { options, build, chromium } = run;
+  const cellTables = tables(doc.selected, doc.reps, doc.routes);
+  const latency = summarizeLooks(doc.looks);
+  const copied = jsonCopy({
+    status: final ? doc.status : "running",
+    ...doc.meta,
+    finishedAt: final ? new Date().toISOString() : null,
+    helper: { app: options.helperApp, socket: options.helperSocket, diagnostics: doc.diagnostics },
+    fixture: { hash: build.hash, dir: build.dir },
+    chromium: chromium ? { ...chromium, skipped: run.chromiumSkip } : { skipped: run.chromiumSkip },
+    options,
+    frontBefore: doc.frontBefore ?? null,
+    setups: doc.setups,
+    cells: cellTables,
+    latency,
+    reps: doc.reps,
+    looks: doc.looks,
+    defects: run.defects,
+    chromiumStops: run.chromiumStops,
+    afterChecks: run.afterChecks,
+  });
+  if (!isJsonObject(copied)) throw new TypeError("matrix document is not a JSON object");
+  const document: JsonObject = copied;
+  await writeFile(doc.jsonPath, JSON.stringify(document, null, 2) + "\n");
+  await writeFile(
+    join(options.out, "matrix.md"),
+    markdown(doc.meta, cellTables, renderLatencyTable(latency), options, afterStateSection(doc)),
+  );
+}
+
+interface PhaseSpec {
+  mode: Mode;
+  reps: number;
+}
+
+function selectedSurfaces(options: Options): Surface[] {
+  return SURFACES.filter((candidate) => options.surfaces.includes(candidate.id));
+}
+
+function phaseWire(options: Options, dir: string): Wire {
+  return new Wire(options.helperSocket, new MatrixLog(join(dir, "requests.jsonl")));
+}
+
+async function measureSurfaceLatency(
+  doc: MatrixDocument,
+  surface: Surface,
+  open: Setup[],
+): Promise<void> {
+  const { run } = doc;
+  const { options } = run;
+  const dir = join(options.out, "latency", surface.id);
+  const wire = phaseWire(options, dir);
+  await mkdir(dir, { recursive: true });
+  const setup =
+    surface.id === "chromium"
+      ? await chromiumContext(run, dir, wire)
+      : await fixtureContext(run, dir, wire);
+  open.push(setup);
+  doc.setups.push({ phase: "latency", surface: surface.id, reason: setup.reason ?? null });
+  if (setup.ctx && !setup.reason) {
+    const blocked = await claim(wire);
+    if (!blocked) await measureLooks(setup.ctx, surface, options.looks, doc.looks);
+    else doc.setups.push({ phase: "latency", surface: surface.id, reason: blocked });
+    await release(wire);
+  }
+  await closeSetup(run, setup);
+  console.log("matrix latency " + surface.id + " " + (setup.reason ?? "measured"));
+  await writeMatrix(doc, false);
+}
+
+async function measureLatencies(doc: MatrixDocument, open: Setup[]): Promise<void> {
+  const { options } = doc.run;
+  if (!options.latency || options.looks <= 0) return;
+  for (const surface of selectedSurfaces(options)) {
+    if (doc.run.aborted) break;
+    await measureSurfaceLatency(doc, surface, open);
+  }
+}
+
+function skipCells(
+  doc: MatrixDocument,
+  cells: Cell[],
+  phase: PhaseSpec,
+  reason: string | undefined,
+): void {
+  for (const cell of cells)
+    for (let rep = 1; rep <= phase.reps; rep += 1)
+      doc.reps.push(skippedRep(cell, phase.mode, rep, "setup:" + (reason ?? "unknown")));
+}
+
+interface ClaimedCells {
+  wire: Wire;
+  ctx: Context;
+  cells: Cell[];
+  phase: PhaseSpec;
+  blockedEntry: JsonObject;
+}
+
+async function runClaimedCells(doc: MatrixDocument, claimed: ClaimedCells): Promise<void> {
+  const { wire, phase } = claimed;
+  const blocked = await claim(wire);
+  if (blocked) doc.setups.push({ ...claimed.blockedEntry, reason: blocked });
+  else
+    await runCells(
+      doc.run,
+      claimed.ctx,
+      claimed.cells,
+      phase.mode,
+      phase.reps,
+      doc.routes,
+      doc.reps,
+      () => writeMatrix(doc, false),
+    );
+  await release(wire);
+}
+
+async function runChromiumPhase(
+  doc: MatrixDocument,
+  phase: PhaseSpec,
+  cells: Cell[],
+  open: Setup[],
+): Promise<void> {
+  const { run } = doc;
+  const dir = join(run.options.out, phase.mode, "chromium");
+  const wire = phaseWire(run.options, dir);
+  await mkdir(dir, { recursive: true });
+  const setup = await chromiumContext(run, dir, wire);
+  open.push(setup);
+  doc.setups.push({
+    phase: phase.mode,
+    surface: "chromium",
+    reason: setup.reason ?? null,
+    pid: setup.instance?.pid ?? null,
+    userDataDir: setup.instance?.userDataDir ?? null,
+  });
+  if (setup.ctx && !setup.reason)
+    await runClaimedCells(doc, {
+      wire,
+      ctx: setup.ctx,
+      cells,
+      phase,
+      blockedEntry: { phase: phase.mode, surface: "chromium" },
+    });
+  else skipCells(doc, cells, phase, setup.reason);
+  await closeSetup(run, setup);
+}
+
+async function runFixtureCell(
+  doc: MatrixDocument,
+  phase: PhaseSpec,
+  cell: Cell,
+  open: Setup[],
+): Promise<void> {
+  const { run } = doc;
+  const dir = join(run.options.out, phase.mode, cell.id);
+  const wire = phaseWire(run.options, dir);
+  await mkdir(dir, { recursive: true });
+  const setup = await fixtureContext(run, dir, wire);
+  open.push(setup);
+  if (setup.reason) doc.setups.push({ phase: phase.mode, cell: cell.id, reason: setup.reason });
+  if (setup.ctx && !setup.reason)
+    await runClaimedCells(doc, {
+      wire,
+      ctx: setup.ctx,
+      cells: [cell],
+      phase,
+      blockedEntry: { phase: phase.mode, cell: cell.id },
+    });
+  else skipCells(doc, [cell], phase, setup.reason);
+  await closeSetup(run, setup);
+}
+
+async function runPhase(doc: MatrixDocument, phase: PhaseSpec, open: Setup[]): Promise<void> {
+  const { run } = doc;
+  for (const surface of selectedSurfaces(run.options)) {
+    const cells = doc.selected.filter((cell) => cell.surface === surface.id);
+    if (cells.length === 0 || run.aborted) continue;
+    if (surface.id === "chromium") {
+      await runChromiumPhase(doc, phase, cells, open);
+      continue;
+    }
+    for (const cell of cells) {
+      if (run.aborted) break;
+      await runFixtureCell(doc, phase, cell, open);
+    }
+  }
+}
+
+async function runMatrix(doc: MatrixDocument, open: Setup[]): Promise<void> {
+  const { options } = doc.run;
+  const phases: PhaseSpec[] = [{ mode: "background", reps: options.reps }];
+  if (options.fgReps > 0) phases.push({ mode: "foreground", reps: options.fgReps });
+  await measureLatencies(doc, open);
+  for (const phase of phases) await runPhase(doc, phase, open);
+  if (doc.run.aborted) doc.status = "ABORTED(SIGINT)";
+}
+
+async function prepareRun(options: Options): Promise<Run> {
+  const build = await buildFixture(join(options.out, "fixture-build"));
+  const page = join(options.out, "matrix-page.html");
+  await writeFile(page, matrixPage("CU Matrix Web"));
+  const chromium =
+    options.chromium && options.surfaces.includes("chromium") ? await findChromium() : undefined;
+  return {
+    options,
+    build,
+    page,
+    chromium,
+    chromiumSkip: chromiumSkipReason(options, chromium),
+    defects: [],
+    chromiumStops: [],
+    aborted: false,
+    afterChecks: [],
+  };
+}
+
+async function writeBlocked(
+  jsonPath: string,
+  checked: Awaited<ReturnType<typeof checkHelper>>,
+): Promise<void> {
+  console.error("BLOCKED " + String(checked.blocked));
+  await writeFile(
+    jsonPath,
+    JSON.stringify(
+      {
+        status: "BLOCKED(" + String(checked.blocked) + ")",
+        diagnostics: checked.diagnostics ?? null,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+}
+
+function selectedCells(options: Options): Cell[] {
+  return CELLS.filter(
+    (cell) =>
+      options.surfaces.includes(cell.surface) &&
+      (!options.cells || options.cells.some((part) => cell.id.includes(part))),
+  );
+}
+
+async function finishMatrix(doc: MatrixDocument, open: Setup[]): Promise<void> {
+  const { run } = doc;
+  for (const setup of open) await closeSetup(run, setup);
+  const swept = await sweepFixtureProcesses(run.build);
+  if (swept.length > 0) run.defects.push("swept fixture pids " + swept.join(","));
+  await unregisterFixture(run.build).catch(() => undefined);
+  doc.meta.frontRestore = await reactivate(doc.frontBefore).catch(
+    (cause: unknown) => "failed: " + (cause instanceof Error ? cause.message : String(cause)),
+  );
+  await writeMatrix(doc, true);
+}
+
 async function main(): Promise<number> {
   let options: Options;
   try {
@@ -1154,48 +1527,16 @@ async function main(): Promise<number> {
     console.error("ARGUMENT " + (error instanceof Error ? error.message : String(error)));
     return 2;
   }
-  if (isMainHelper(options.helperApp, options.helperSocket)) {
-    console.error("HELPER_IS_MAIN the matrix must not use the main helper app or socket");
-    return 2;
-  }
-  if (process.platform !== "darwin" || arch() !== "arm64") {
-    console.error("ARCH_UNSUPPORTED " + process.platform + "/" + arch());
-    return 2;
-  }
   const jsonPath = join(options.out, "matrix.json");
-  if (await exists(jsonPath)) {
-    console.error("OUT_NOT_FRESH " + jsonPath + " exists; choose a new --out");
-    return 2;
-  }
-  if (!(await socketBusy(options.helperSocket))) {
-    console.error("HELPER_SOCKET no daemon listening at " + options.helperSocket);
+  const problem = await startupProblem(options, jsonPath);
+  if (problem) {
+    console.error(problem);
     return 2;
   }
   await mkdir(options.out, { recursive: true });
   const startedAt = new Date().toISOString();
   const frontBefore = await frontApp();
-  const build = await buildFixture(join(options.out, "fixture-build"));
-  const page = join(options.out, "matrix-page.html");
-  await writeFile(page, matrixPage("CU Matrix Web"));
-  const chromium =
-    options.chromium && options.surfaces.includes("chromium") ? await findChromium() : undefined;
-  const run: Run = {
-    options,
-    build,
-    page,
-    chromium,
-    chromiumSkip: !options.surfaces.includes("chromium")
-      ? "not selected"
-      : !options.chromium
-        ? "--no-chromium"
-        : chromium
-          ? null
-          : "no Chromium-based browser in /Applications",
-    defects: [],
-    chromiumStops: [],
-    aborted: false,
-    afterChecks: [],
-  };
+  const run = await prepareRun(options);
   process.once("SIGINT", () => {
     run.aborted = true;
   });
@@ -1206,212 +1547,39 @@ async function main(): Promise<number> {
     helperLog,
   );
   if (checked.blocked) {
-    console.error("BLOCKED " + checked.blocked);
-    await writeFile(
-      jsonPath,
-      JSON.stringify(
-        { status: "BLOCKED(" + checked.blocked + ")", diagnostics: checked.diagnostics ?? null },
-        null,
-        2,
-      ) + "\n",
-    );
+    await writeBlocked(jsonPath, checked);
     return 1;
   }
   const revision = (await command("git", ["rev-parse", "--short=8", "HEAD"])).stdout.trim();
   const diagnostics = checked.diagnostics ?? {};
-  const meta: JsonObject = {
-    startedAt,
-    revision,
-    macOS: diagnostics.macOS ?? null,
-    protocolVersion: diagnostics.protocolVersion ?? null,
-  };
-  const selected = CELLS.filter(
-    (cell) =>
-      options.surfaces.includes(cell.surface) &&
-      (!options.cells || options.cells.some((part) => cell.id.includes(part))),
-  );
-  const reps: Rep[] = [];
-  const looks: LookSample[] = [];
-  const routes = new Map<string, string>();
-  const setups: JsonObject[] = [];
-  let status = "complete";
-  const write = async (final: boolean): Promise<void> => {
-    const afterStateSection = (): string => {
-      if (options.backgroundDelivery !== "extended" && !options.afterCheck) return "";
-      const lines = [
-        "## Target after-state (background repetitions)",
-        "",
-        "Extended used = repetitions whose reply said performed.extendedDelivery used; activated = the target logged appActive during the act window; left active = the target's last appActive/appInactive row was appActive when the repetition was scored (n/o: no fixture log, Chromium).",
-        "",
-        renderAfterStateTable(
-          summarizeAfterState(
-            selected.map((cell) => cell.id),
-            reps,
-          ),
-        ),
-      ];
-      if (run.afterChecks.length > 0) {
-        const flag = (value: JsonValue | undefined): string =>
-          value === true ? "yes" : value === false ? "no" : "-";
-        lines.push(
-          "",
-          "After-check per cell (1 s after the last background repetition): idle target active, holder frontmost, a granted click on the holder (holder mouseDown rows), one granted act on the target (effect), target active at the end.",
-          "",
-          "| cell | idle target active | holder front | holder click mouseDown | granted act effect | target active at end |",
-          "| --- | --- | --- | --- | --- | --- |",
-          ...run.afterChecks.map((check) => {
-            const click = isJsonObject(check.holderClick) ? check.holderClick : {};
-            const act = isJsonObject(check.targetForeground) ? check.targetForeground : {};
-            return (
-              "| " +
-              [
-                String(check.cell),
-                flag(check.targetBelievesActiveIdle),
-                flag(check.holderFrontIdle),
-                String(click.holderMouseDown ?? click.error ?? "-"),
-                act.skipped ? "skipped" : flag(act.effect),
-                flag(check.targetBelievesActiveEnd),
-              ].join(" | ") +
-              " |"
-            );
-          }),
-        );
-      }
-      return lines.join("\n");
-    };
-    const cellTables = tables(selected, reps, routes);
-    const latency = summarizeLooks(looks);
-    const document: JsonObject = JSON.parse(
-      JSON.stringify({
-        status: final ? status : "running",
-        ...meta,
-        finishedAt: final ? new Date().toISOString() : null,
-        helper: { app: options.helperApp, socket: options.helperSocket, diagnostics },
-        fixture: { hash: build.hash, dir: build.dir },
-        chromium: chromium
-          ? { ...chromium, skipped: run.chromiumSkip }
-          : { skipped: run.chromiumSkip },
-        options,
-        frontBefore: frontBefore ?? null,
-        setups,
-        cells: cellTables,
-        latency,
-        reps,
-        looks,
-        defects: run.defects,
-        chromiumStops: run.chromiumStops,
-        afterChecks: run.afterChecks,
-      }),
-    );
-    await writeFile(jsonPath, JSON.stringify(document, null, 2) + "\n");
-    await writeFile(
-      join(options.out, "matrix.md"),
-      markdown(meta, cellTables, renderLatencyTable(latency), options, afterStateSection()),
-    );
+  const doc: MatrixDocument = {
+    run,
+    jsonPath,
+    frontBefore,
+    meta: {
+      startedAt,
+      revision,
+      macOS: diagnostics.macOS ?? null,
+      protocolVersion: diagnostics.protocolVersion ?? null,
+    },
+    diagnostics,
+    selected: selectedCells(options),
+    reps: [],
+    looks: [],
+    routes: new Map(),
+    setups: [],
+    status: "complete",
   };
   const open: Setup[] = [];
   try {
-    const phases: { mode: Mode; reps: number }[] = [{ mode: "background", reps: options.reps }];
-    if (options.fgReps > 0) phases.push({ mode: "foreground", reps: options.fgReps });
-    if (options.latency && options.looks > 0) {
-      for (const surface of SURFACES.filter((candidate) =>
-        options.surfaces.includes(candidate.id),
-      )) {
-        if (run.aborted) break;
-        const dir = join(options.out, "latency", surface.id);
-        const wire = new Wire(options.helperSocket, new MatrixLog(join(dir, "requests.jsonl")));
-        await mkdir(dir, { recursive: true });
-        const setup =
-          surface.id === "chromium"
-            ? await chromiumContext(run, dir, wire)
-            : await fixtureContext(run, dir, wire);
-        open.push(setup);
-        setups.push({ phase: "latency", surface: surface.id, reason: setup.reason ?? null });
-        if (setup.ctx && !setup.reason) {
-          const blocked = await claim(wire);
-          if (!blocked) await measureLooks(setup.ctx, surface, options.looks, looks);
-          else setups.push({ phase: "latency", surface: surface.id, reason: blocked });
-          await release(wire);
-        }
-        await closeSetup(run, setup);
-        console.log("matrix latency " + surface.id + " " + (setup.reason ?? "measured"));
-        await write(false);
-      }
-    }
-    for (const phase of phases) {
-      for (const surface of SURFACES.filter((candidate) =>
-        options.surfaces.includes(candidate.id),
-      )) {
-        const cells = selected.filter((cell) => cell.surface === surface.id);
-        if (cells.length === 0 || run.aborted) continue;
-        if (surface.id === "chromium") {
-          const dir = join(options.out, phase.mode, "chromium");
-          const wire = new Wire(options.helperSocket, new MatrixLog(join(dir, "requests.jsonl")));
-          await mkdir(dir, { recursive: true });
-          const setup = await chromiumContext(run, dir, wire);
-          open.push(setup);
-          setups.push({
-            phase: phase.mode,
-            surface: surface.id,
-            reason: setup.reason ?? null,
-            pid: setup.instance?.pid ?? null,
-            userDataDir: setup.instance?.userDataDir ?? null,
-          });
-          if (setup.ctx && !setup.reason) {
-            const blocked = await claim(wire);
-            if (blocked) setups.push({ phase: phase.mode, surface: surface.id, reason: blocked });
-            else
-              await runCells(run, setup.ctx, cells, phase.mode, phase.reps, routes, reps, () =>
-                write(false),
-              );
-            await release(wire);
-          } else
-            for (const cell of cells)
-              for (let rep = 1; rep <= phase.reps; rep += 1)
-                reps.push(
-                  skippedRep(cell, phase.mode, rep, "setup:" + (setup.reason ?? "unknown")),
-                );
-          await closeSetup(run, setup);
-          continue;
-        }
-        for (const cell of cells) {
-          if (run.aborted) break;
-          const dir = join(options.out, phase.mode, cell.id);
-          const wire = new Wire(options.helperSocket, new MatrixLog(join(dir, "requests.jsonl")));
-          await mkdir(dir, { recursive: true });
-          const setup = await fixtureContext(run, dir, wire);
-          open.push(setup);
-          if (setup.reason) setups.push({ phase: phase.mode, cell: cell.id, reason: setup.reason });
-          if (setup.ctx && !setup.reason) {
-            const blocked = await claim(wire);
-            if (blocked) setups.push({ phase: phase.mode, cell: cell.id, reason: blocked });
-            else
-              await runCells(run, setup.ctx, [cell], phase.mode, phase.reps, routes, reps, () =>
-                write(false),
-              );
-            await release(wire);
-          } else
-            for (let rep = 1; rep <= phase.reps; rep += 1)
-              reps.push(skippedRep(cell, phase.mode, rep, "setup:" + (setup.reason ?? "unknown")));
-          await closeSetup(run, setup);
-        }
-      }
-    }
-    if (run.aborted) status = "ABORTED(SIGINT)";
+    await runMatrix(doc, open);
   } catch (error) {
-    status = "ABORTED(" + (error instanceof Error ? error.message : String(error)) + ")";
+    doc.status = "ABORTED(" + (error instanceof Error ? error.message : String(error)) + ")";
   } finally {
-    for (const setup of open) await closeSetup(run, setup);
-    const swept = await sweepFixtureProcesses(build);
-    if (swept.length > 0) run.defects.push("swept fixture pids " + swept.join(","));
-    await unregisterFixture(build).catch(() => undefined);
-    meta.frontRestore = await reactivate(frontBefore).catch(
-      (error: Error) => "failed: " + error.message,
-    );
-    await write(true);
+    await finishMatrix(doc, open);
   }
-  console.log("matrix " + status + " " + jsonPath);
-  return status === "complete" ? 0 : 1;
+  console.log("matrix " + doc.status + " " + jsonPath);
+  return doc.status === "complete" ? 0 : 1;
 }
 
 const closed = new WeakSet<object>();

@@ -1,4 +1,7 @@
-import { isString, type LspBoundaryValue, type LspDictionaryValue } from "./runtime-guards.ts";
+import { errorCode } from "@choco-pi/shared/value-guards";
+import { compile, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
+import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import * as nodeCrypto from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
@@ -10,6 +13,8 @@ import {
   extractWrittenPathsFromCommand,
 } from "./bash-file-access.ts";
 import type { BiomeClient } from "./biome-client.ts";
+import type { AgentBehaviorClient, BehaviorWarning } from "./agent-behavior-client.ts";
+import { callClient, type ClientSlot } from "./bootstrap.ts";
 import { registerSearchReads, type SearchReadLocation } from "./search-read-registration.ts";
 import type { CacheManager } from "./cache-manager.ts";
 import { createFileTime } from "./file-time.ts";
@@ -29,7 +34,7 @@ import {
   logReadGuardEvent,
 } from "./read-guard-logger.ts";
 import type { PiLensFlagSource } from "./lsp-config.ts";
-import type { EditToolDetails } from "@earendil-works/pi-coding-agent";
+import type { ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import type { LSPShutdownOptions } from "./lsp/client.ts";
 import { notifyExternalFileChange } from "./lsp/index.ts";
 import type { MetricsClient } from "./metrics-client.ts";
@@ -54,12 +59,17 @@ function shellCommandFromInput(input: LspBoundaryValue): string | undefined {
   ) {
     return undefined;
   }
-  // SAFETY: The structural check above permits reading the one host input field this path consumes.
-  const command = (input as { command?: LspBoundaryValue }).command;
+  const command = readObjectProperty(input, "command");
   return isString(command) ? command : undefined;
 }
 
+const isSearchReadLocation: RuntimeGuard<SearchReadLocation> = compile(
+  obj({ file: str(), startLine: num(), endLine: opt(num()) }, { open: true }),
+).check;
+
 const AUTHORITATIVE_CONTENT_MAX_BYTES = RUNTIME_CONFIG.pipeline.lspMaxFileBytes;
+
+type ToolResultContent = NonNullable<ToolResultEventResult["content"]>;
 
 interface ToolResultEvent {
   toolName: string;
@@ -67,7 +77,7 @@ interface ToolResultEvent {
   isError?: boolean;
   input: unknown;
   details?: unknown;
-  content: Array<{ type: string; text?: string }>;
+  content: ToolResultContent;
 }
 
 interface ToolResultDeps {
@@ -77,12 +87,12 @@ interface ToolResultDeps {
   dbg: (msg: string) => void;
   runtime: RuntimeCoordinator;
   cacheManager: CacheManager;
-  biomeClient: BiomeClient;
-  ruffClient: RuffClient;
-  metricsClient: MetricsClient;
+  biomeClient: ClientSlot<BiomeClient>;
+  ruffClient: ClientSlot<RuffClient>;
+  metricsClient: ClientSlot<MetricsClient>;
   resetLSPService: (options?: LSPShutdownOptions) => void;
-  agentBehaviorRecord: (toolName: string, filePath?: string) => unknown[];
-  formatBehaviorWarnings: (warnings: unknown[]) => string;
+  agentBehaviorRecord: (toolName: string, filePath?: string) => BehaviorWarning[];
+  formatBehaviorWarnings: (warnings: BehaviorWarning[]) => string;
   readGuard?: ReadGuard;
   sessionId?: string;
   _bypassDebounce?: boolean;
@@ -91,10 +101,21 @@ interface ToolResultDeps {
   _autofixMode?: "immediate" | "deferred";
 }
 
+export function agentBehaviorCallbacks(
+  agentBehavior: ClientSlot<AgentBehaviorClient>,
+): Pick<ToolResultDeps, "agentBehaviorRecord" | "formatBehaviorWarnings"> {
+  return {
+    agentBehaviorRecord: (toolName, filePath) =>
+      callClient(agentBehavior, (client) => client.recordToolCall(toolName, filePath)) ?? [],
+    formatBehaviorWarnings: (warnings) =>
+      callClient(agentBehavior, (client) => client.formatWarnings(warnings)) ?? "",
+  };
+}
+
 function parseDiffRanges(diff: string): { start: number; end: number }[] {
   const changedLines: number[] = [];
   for (const line of diff.split("\n")) {
-    const match = line.match(/^[+-]\s*(\d+)\s/);
+    const match = /^[+-]\s*(\d+)\s/.exec(line);
     if (match) {
       changedLines.push(Number.parseInt(match[1], 10));
     }
@@ -138,7 +159,7 @@ export function clearLastAnalyzedStateCache(): void {
 }
 
 type ToolResultReturn = {
-  content: Array<{ type: string; text?: string }>;
+  content: ToolResultContent;
   isError?: boolean;
 } | void;
 
@@ -164,13 +185,16 @@ function getDebounceMs(): number {
   return Math.min(raw, MAX_DEBOUNCE_MS);
 }
 
+function selectDebouncedEntries(
+  filePath?: string,
+): ReadonlyArray<readonly [string, DebouncedEntry]> {
+  if (!filePath) return [...debouncedPipelines.entries()];
+  const selectedEntry = debouncedPipelines.get(filePath);
+  return selectedEntry ? [[filePath, selectedEntry] as const] : [];
+}
+
 export async function flushDebouncedToolResults(filePath?: string): Promise<void> {
-  const entries = filePath
-    ? debouncedPipelines.has(filePath)
-      ? // SAFETY: The checked element count and construction order establish this fixed tuple representation.
-        [[filePath, debouncedPipelines.get(filePath) as DebouncedEntry] as const]
-      : []
-    : [...debouncedPipelines.entries()];
+  const entries = selectDebouncedEntries(filePath);
   for (const [key, entry] of entries) {
     clearTimeout(entry.timer);
     debouncedPipelines.delete(key);
@@ -257,8 +281,7 @@ function getFileStateHash(filePath: string): string {
     const content = nodeFs.readFileSync(filePath);
     return nodeCrypto.createHash("sha256").update(content).digest("hex");
   } catch (err) {
-    // SAFETY: The adjacent Error and property-presence checks establish the optional Node error code representation.
-    const code = (err as { code?: string }).code ?? "unknown";
+    const code = errorCode(err) ?? "unknown";
     return `unreadable:${code}`;
   }
 }
@@ -266,8 +289,7 @@ function getFileStateHash(filePath: string): string {
 function getRequestedEditCount(event: ToolResultEvent): number {
   if (event.toolName === "write") return 1;
 
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const edits = (event.input as { edits?: unknown[] } | undefined)?.edits;
+  const edits = readObjectProperty(event.input, "edits");
   return Array.isArray(edits) && edits.length > 0 ? edits.length : 1;
 }
 
@@ -276,8 +298,7 @@ function getRequestedEditIndexes(event: ToolResultEvent): number[] {
 }
 
 function sourceForToolName(toolName: string, details?: LspBoundaryValue): ProjectChangeSource {
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  if ((details as { piLensPartialApply?: unknown } | undefined)?.piLensPartialApply) {
+  if (readObjectProperty(details, "piLensPartialApply")) {
     return "partial-apply";
   }
   return toolName === "write" ? "agent-write" : "agent-edit";
@@ -313,401 +334,472 @@ function recordProjectChange(args: {
       changedRange: args.changedRange,
     });
   } catch (err) {
-    args.dbg(`project change log append failed for ${args.filePath}: ${err}`);
+    args.dbg(`project change log append failed for ${args.filePath}: ${String(err)}`);
   }
 }
 
-export async function handleToolResult(deps: ToolResultDeps): Promise<{
-  content: Array<{ type: string; text?: string }>;
-  isError?: boolean;
-} | void> {
-  const {
-    event,
-    getFlag,
-    getFlagSource,
-    dbg,
-    runtime,
-    cacheManager,
-    biomeClient,
-    ruffClient,
-    metricsClient,
-    resetLSPService,
-    agentBehaviorRecord,
-    formatBehaviorWarnings,
-  } = deps;
+type MutationToolName = "write" | "edit";
+type AutofixMode = "immediate" | "deferred";
+type ToolCallAttribution = NonNullable<ReturnType<RuntimeCoordinator["takeToolCallAttribution"]>>;
+type LineRange = { start: number; end: number };
 
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const rawFilePath = (event.input as { path?: string }).path;
+interface TrackedRanges {
+  ranges?: LineRange[];
+}
+
+interface PipelineParticipants {
+  ids: string[];
+  total: number;
+}
+
+interface AuthoritativeAttachment {
+  content: ToolResultContent;
+  oversized: boolean;
+}
+type PostMutation = NonNullable<PipelineResult["postMutation"]>;
+
+interface ResultTarget {
+  filePath: string | undefined;
+  resolutionBasis: string;
+  workspaceRoot: string;
+}
+
+interface MutationRun {
+  readonly deps: ToolResultDeps;
+  readonly event: ToolResultEvent;
+  readonly tool: MutationToolName;
+  readonly filePath: string;
+  readonly resolutionBasis: string;
+  readonly workspaceRoot: string;
+  readonly correlationId: string;
+  readonly requestedEditIndexes: number[];
+  readonly requestedEditTotal: number;
+}
+
+interface MutationAnalysis {
+  readonly autofixMode: AutofixMode;
+  readonly toolResultStart: number;
+  readonly dispatchCwd: string;
+  readonly turnStateCwd: string;
+  readonly writeIndex: number;
+  readonly initialStateHash: string;
+}
+
+function mutationToolName(toolName: string): MutationToolName | undefined {
+  if (toolName === "write" || toolName === "edit") return toolName;
+  return undefined;
+}
+
+function resolveAgainst(rawFilePath: string | undefined, basis: string): string | undefined {
+  if (!rawFilePath) return rawFilePath;
+  return path.isAbsolute(rawFilePath) ? rawFilePath : path.resolve(basis, rawFilePath);
+}
+
+function reportMissingAttribution(
+  deps: ToolResultDeps,
+  toolCallId: string,
+  rawFilePath: string,
+  workspaceRoot: string,
+): void {
+  const guessedPath = path.resolve(workspaceRoot, rawFilePath);
+  deps.dbg(
+    `path_attribution_missing: no recorded resolution basis for toolCallId=${toolCallId}, refusing relative path ${rawFilePath} (would have guessed ${guessedPath})`,
+  );
+  logLatency({
+    type: "phase",
+    toolName: deps.event.toolName,
+    filePath: guessedPath,
+    phase: "path_attribution_missing",
+    durationMs: 0,
+    metadata: { toolCallId, rawFilePath, guessedPath },
+  });
+}
+
+function reportRefusedAttribution(
+  deps: ToolResultDeps,
+  attribution: ToolCallAttribution,
+  filePath: string | undefined,
+): void {
+  if (!attribution.skipped || !filePath || !attribution.resolvedPath) return;
+  if (pathsEqual(filePath, attribution.resolvedPath)) return;
+  deps.dbg(
+    `path_attribution_refused: call target ${attribution.resolvedPath} (originCwd=${attribution.originCwd}) vs tool_result resolved ${filePath}`,
+  );
+  logLatency({
+    type: "phase",
+    toolName: deps.event.toolName,
+    filePath,
+    phase: "path_attribution_refused",
+    durationMs: 0,
+    metadata: {
+      callTarget: attribution.resolvedPath,
+      resolvedPath: filePath,
+      originCwd: attribution.originCwd,
+    },
+  });
+}
+
+function resolveResultTarget(deps: ToolResultDeps): ResultTarget | undefined {
+  const { event, runtime } = deps;
+  const rawPathInput = readObjectProperty(event.input, "path");
+  const rawFilePath = isString(rawPathInput) ? rawPathInput : undefined;
   const workspaceRoot = runtime.projectRoot || process.cwd();
-
   const toolCallId = resolveToolCallCorrelationId(event);
   const attribution =
     toolCallId !== undefined ? runtime.takeToolCallAttribution(toolCallId) : undefined;
-
-  let resolutionBasis: string;
-  if (attribution) {
-    resolutionBasis = attribution.originCwd;
-  } else if (toolCallId !== undefined && rawFilePath && !path.isAbsolute(rawFilePath)) {
-    const guessedPath = path.resolve(workspaceRoot, rawFilePath);
-    dbg(
-      `path_attribution_missing: no recorded resolution basis for toolCallId=${toolCallId}, refusing relative path ${rawFilePath} (would have guessed ${guessedPath})`,
-    );
-    logLatency({
-      type: "phase",
-      toolName: event.toolName,
-      filePath: guessedPath,
-      phase: "path_attribution_missing",
-      durationMs: 0,
-      metadata: { toolCallId, rawFilePath, guessedPath },
-    });
-    return;
-  } else {
-    resolutionBasis = workspaceRoot;
+  if (!attribution && toolCallId !== undefined && rawFilePath && !path.isAbsolute(rawFilePath)) {
+    reportMissingAttribution(deps, toolCallId, rawFilePath, workspaceRoot);
+    return undefined;
   }
-  const filePath = rawFilePath
-    ? path.isAbsolute(rawFilePath)
-      ? rawFilePath
-      : path.resolve(resolutionBasis, rawFilePath)
-    : rawFilePath;
+  const resolutionBasis = attribution ? attribution.originCwd : workspaceRoot;
+  const filePath = resolveAgainst(rawFilePath, resolutionBasis);
+  if (attribution) reportRefusedAttribution(deps, attribution, filePath);
+  return { filePath, resolutionBasis, workspaceRoot };
+}
 
-  if (
-    attribution?.skipped &&
-    filePath &&
-    attribution.resolvedPath &&
-    !pathsEqual(filePath, attribution.resolvedPath)
-  ) {
-    const message = `path_attribution_refused: call target ${attribution.resolvedPath} (originCwd=${attribution.originCwd}) vs tool_result resolved ${filePath}`;
-    dbg(message);
-    logLatency({
-      type: "phase",
-      toolName: event.toolName,
-      filePath,
-      phase: "path_attribution_refused",
-      durationMs: 0,
-      metadata: {
-        callTarget: attribution.resolvedPath,
-        resolvedPath: filePath,
-        originCwd: attribution.originCwd,
-      },
-    });
-  }
-  const behaviorWarnings = agentBehaviorRecord(event.toolName, filePath);
-  const syntheticWriteContent: Array<{ type: string; text?: string }> = [];
-  let syntheticAttachmentBytes = 0;
-
-  const shellCommand = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
-  if (shellCommand !== undefined) {
-    const command = shellCommand;
-    const written = extractWrittenPathsFromCommand(command, workspaceRoot).filter(
-      (wp) =>
-        event.isError !== true &&
-        !isExternalOrVendorFile(wp, workspaceRoot) &&
-        !isPathIgnoredByProject(wp, workspaceRoot, false),
-    );
-    for (const wp of written) {
-      if (!getFlag("no-read-guard")) deps.readGuard?.recordWritten(wp);
-
-      // SAFETY: The runtime dependency is the concrete RuntimeCoordinator; the optional member check immediately after this access preserves compatibility.
-      const receipt = (runtime as Partial<RuntimeCoordinator>).recordMutationToolReceipt;
-      const autofixMode = receipt ? receipt.call(runtime, wp, "write").autofixMode : "immediate";
-      const syntheticResult = await handleToolResult({
-        ...deps,
-        event: { ...event, toolName: "write", input: { path: wp } },
-        _bypassDebounce: true,
-        _autofixMode: autofixMode,
-      });
-      if (syntheticResult) {
-        for (const block of syntheticResult.content.slice(event.content.length)) {
-          const blockBytes = isString(block.text) ? Buffer.byteLength(block.text, "utf-8") : 0;
-          const isAuthoritativeAttachment =
-            isString(block.text) && block.text.startsWith("choco-pi-lsp applied autofix to ");
-          if (
-            isAuthoritativeAttachment &&
-            syntheticAttachmentBytes + blockBytes > AUTHORITATIVE_CONTENT_MAX_BYTES
-          ) {
-            logLatency({
-              type: "phase",
-              phase: "authoritative_content_attachment_decision",
-              filePath: wp,
-              durationMs: 0,
-              metadata: { path: wp, bytes: blockBytes, decision: "aggregate-budget-degraded" },
-            });
-            noteAuthoritativeContentAttachment(path.resolve(wp), false);
-            syntheticWriteContent.push({
-              type: "text",
-              text: `⚠️ **File was modified by auto-format/fix. You MUST re-read ${wp} before making any further edits — the aggregate authoritative content for this command is too large to attach.**`,
-            });
-            continue;
-          }
-          if (isAuthoritativeAttachment) {
-            syntheticAttachmentBytes += blockBytes;
-          }
-          syntheticWriteContent.push(block);
-        }
-      }
-    }
-    if (event.isError !== true && !getFlag("no-read-guard")) {
-      for (const span of extractReadPathsFromCommand(command, workspaceRoot)) {
-        if (isExternalOrVendorFile(span.filePath, workspaceRoot)) continue;
-        if (isPathIgnoredByProject(span.filePath, workspaceRoot, false)) continue;
-        deps.readGuard?.recordRead({
-          filePath: span.filePath,
-          requestedOffset: span.offset,
-          requestedLimit: span.limit,
-          effectiveOffset: span.offset,
-          effectiveLimit: span.limit,
-          expandedByLsp: false,
-          turnIndex: runtime.turnIndex,
-          writeIndex: runtime.peekWriteIndex(),
-          timestamp: Date.now(),
-        });
-      }
-    }
-
-    if (event.isError !== true && !getFlag("no-lsp") && !getFlag("no-read-guard")) {
-      for (const dp of extractDeletedPathsFromCommand(command, workspaceRoot)) {
-        if (isExternalOrVendorFile(dp, workspaceRoot)) continue;
-        if (isPathIgnoredByProject(dp, workspaceRoot, false)) continue;
-        if (!deps.readGuard || !deps.readGuard.hasKnownPath(dp)) continue;
-        if (nodeFs.existsSync(dp)) continue;
-        deps.readGuard.forgetPath(dp);
-        void notifyExternalFileChange(dp, 3).catch((err) => {
-          dbg(`tool_result: external-delete notify failed for ${dp}: ${err}`);
-        });
-      }
-    }
-  }
-
-  if (deps.readGuard && event.isError !== true && !getFlag("no-read-guard")) {
-    const searchReads: SearchReadLocation[] = [];
-
-    // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-    const detailSearchReads = (event.details as { searchReads?: SearchReadLocation[] })
-      ?.searchReads;
-    if (Array.isArray(detailSearchReads)) searchReads.push(...detailSearchReads);
-    const searchShellCommand =
-      event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
-    if (searchShellCommand !== undefined) {
-      const command = searchShellCommand;
-      const output = event.content
-
-        .map((part) => (isString(part.text) ? part.text : ""))
-        .join("\n");
-      searchReads.push(...extractGrepSearchReadsFromOutput(command, workspaceRoot, output));
-    }
-    if (searchReads.length > 0) {
-      registerSearchReads(deps.readGuard, searchReads, {
-        projectRoot: workspaceRoot,
-        turnIndex: runtime.turnIndex,
-        writeIndex: runtime.peekWriteIndex(),
-      });
-    }
-  }
-
-  if (event.toolName !== "write" && event.toolName !== "edit") {
-    dbg(`tool_result: skipped turn tracking - toolName="${event.toolName}" (not write/edit)`);
-    return syntheticWriteContent.length > 0
-      ? { content: [...event.content, ...syntheticWriteContent] }
-      : undefined;
-  }
-  if (!filePath) {
-    dbg(`tool_result: skipped turn tracking - no filePath for toolName="${event.toolName}"`);
-    return;
-  }
-  if (isExternalOrVendorFile(filePath, workspaceRoot)) {
-    dbg(
-      `tool_result: skipped pipeline - file outside project root or in node_modules: ${filePath}`,
-    );
-    return;
-  }
-  const readGuardCorrelationId = getReadGuardCorrelationId(event);
-
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const resultDetails = (event.details ?? {}) as Record<string, LspDictionaryValue>;
-  const isPartialApplyResult = resultDetails.piLensPartialApply === true;
-  const requestedEditIndexes = getRequestedEditIndexes(event);
-  const requestedEditTotal = getRequestedEditCount(event);
-  const participantIds = [...(deps._telemetryParticipantIds ?? []), readGuardCorrelationId].slice(
-    0,
-    100,
+function isProjectPath(filePath: string, workspaceRoot: string): boolean {
+  return (
+    !isExternalOrVendorFile(filePath, workspaceRoot) &&
+    !isPathIgnoredByProject(filePath, workspaceRoot, false)
   );
-  const participantTotal =
-    (deps._telemetryParticipantTotal ?? 0) +
-    (deps._telemetryParticipantIds?.includes(readGuardCorrelationId) ? 0 : 1);
-  const hostToolResultFailed = event.isError === true || resultDetails.isError === true;
-  if (hostToolResultFailed) {
-    logReadGuardEvent({
-      event: "edit_batch_summary",
-      correlationId: readGuardCorrelationId,
-      filePath,
-      metadata: {
-        tool: event.toolName,
-        source: "host_tool_result",
-        editBatchSummary: createReadGuardEditBatchSummary({
-          requestedIndexes: requestedEditIndexes,
-          requestedTotal: requestedEditTotal,
-          rejectedReasons: requestedEditIndexes.map((index) => ({
-            index,
-            code: "write_failed" as const,
-          })),
-          rejectedTotal: requestedEditTotal,
-          participantIds: [readGuardCorrelationId],
-          participantTotal: 1,
-          commitStatus: "failed",
-          terminalStatus: "failed",
-        }),
-      },
+}
+
+function appendSyntheticBlocks(
+  content: ToolResultContent,
+  budget: { bytes: number },
+  blocks: ToolResultContent,
+  writtenPath: string,
+): void {
+  for (const block of blocks) {
+    const blockText = block.type === "text" ? block.text : undefined;
+    const blockBytes = isString(blockText) ? Buffer.byteLength(blockText, "utf-8") : 0;
+    const isAuthoritativeAttachment =
+      isString(blockText) && blockText.startsWith("choco-pi-lsp applied autofix to ");
+    if (!isAuthoritativeAttachment) {
+      content.push(block);
+      continue;
+    }
+    if (budget.bytes + blockBytes > AUTHORITATIVE_CONTENT_MAX_BYTES) {
+      content.push(degradeOversizedAttachment(writtenPath, blockBytes));
+      continue;
+    }
+    budget.bytes += blockBytes;
+    content.push(block);
+  }
+}
+
+function degradeOversizedAttachment(writtenPath: string, bytes: number): ToolResultContent[number] {
+  logLatency({
+    type: "phase",
+    phase: "authoritative_content_attachment_decision",
+    filePath: writtenPath,
+    durationMs: 0,
+    metadata: { path: writtenPath, bytes, decision: "aggregate-budget-degraded" },
+  });
+  noteAuthoritativeContentAttachment(path.resolve(writtenPath), false);
+  return {
+    type: "text",
+    text: `⚠️ **File was modified by auto-format/fix. You MUST re-read ${writtenPath} before making any further edits — the aggregate authoritative content for this command is too large to attach.**`,
+  };
+}
+
+function shellWrittenPaths(deps: ToolResultDeps, command: string, workspaceRoot: string) {
+  return extractWrittenPathsFromCommand(command, workspaceRoot).filter(
+    (writtenPath) => deps.event.isError !== true && isProjectPath(writtenPath, workspaceRoot),
+  );
+}
+
+async function analyzeShellWrites(
+  deps: ToolResultDeps,
+  written: string[],
+): Promise<ToolResultContent> {
+  const { event, runtime } = deps;
+  const content: ToolResultContent = [];
+  const budget = { bytes: 0 };
+  for (const writtenPath of written) {
+    if (!deps.getFlag("no-read-guard")) deps.readGuard?.recordWritten(writtenPath);
+    const autofixMode = runtime.recordMutationToolReceipt(writtenPath, "write").autofixMode;
+    const syntheticResult = await handleToolResult({
+      ...deps,
+      event: { ...event, toolName: "write", input: { path: writtenPath } },
+      _bypassDebounce: true,
+      _autofixMode: autofixMode,
     });
-    return { content: event.content, isError: true };
+    if (!syntheticResult) continue;
+    appendSyntheticBlocks(
+      content,
+      budget,
+      syntheticResult.content.slice(event.content.length),
+      writtenPath,
+    );
   }
+  return content;
+}
 
-  // SAFETY: The runtime dependency is the concrete RuntimeCoordinator; the optional member check immediately after this access preserves compatibility.
-  const receipt = (runtime as Partial<RuntimeCoordinator>).recordMutationToolReceipt;
-  const autofixMode = deps._bypassDebounce
-    ? (deps._autofixMode ?? (event.toolName === "edit" ? "deferred" : "immediate"))
-    : receipt
-      ? receipt.call(runtime, filePath, event.toolName).autofixMode
-      : event.toolName === "edit"
-        ? "deferred"
-        : "immediate";
+function recordShellReads(deps: ToolResultDeps, command: string, workspaceRoot: string): void {
+  const { runtime } = deps;
+  if (deps.event.isError === true || deps.getFlag("no-read-guard")) return;
+  for (const span of extractReadPathsFromCommand(command, workspaceRoot)) {
+    if (!isProjectPath(span.filePath, workspaceRoot)) continue;
+    deps.readGuard?.recordRead({
+      filePath: span.filePath,
+      requestedOffset: span.offset,
+      requestedLimit: span.limit,
+      effectiveOffset: span.offset,
+      effectiveLimit: span.limit,
+      expandedByLsp: false,
+      turnIndex: runtime.turnIndex,
+      writeIndex: runtime.peekWriteIndex(),
+      timestamp: Date.now(),
+    });
+  }
+}
 
+function forgetShellDeletedPaths(
+  deps: ToolResultDeps,
+  command: string,
+  workspaceRoot: string,
+): void {
+  const { event, getFlag, readGuard } = deps;
+  if (event.isError === true || getFlag("no-lsp") || getFlag("no-read-guard")) return;
+  for (const deletedPath of extractDeletedPathsFromCommand(command, workspaceRoot)) {
+    if (!isProjectPath(deletedPath, workspaceRoot)) continue;
+    if (!readGuard || !readGuard.hasKnownPath(deletedPath)) continue;
+    if (nodeFs.existsSync(deletedPath)) continue;
+    readGuard.forgetPath(deletedPath);
+    void notifyExternalFileChange(deletedPath, 3).catch((cause: unknown) => {
+      deps.dbg(`tool_result: external-delete notify failed for ${deletedPath}: ${String(cause)}`);
+    });
+  }
+}
+
+function recordShellAccess(deps: ToolResultDeps, command: string, workspaceRoot: string): void {
+  recordShellReads(deps, command, workspaceRoot);
+  forgetShellDeletedPaths(deps, command, workspaceRoot);
+}
+
+function textOutput(event: ToolResultEvent): string {
+  return event.content
+    .map((part) => (part.type === "text" && isString(part.text) ? part.text : ""))
+    .join("\n");
+}
+
+function collectSearchReads(event: ToolResultEvent, workspaceRoot: string): SearchReadLocation[] {
+  const searchReads: SearchReadLocation[] = [];
+  const detailSearchReads = readObjectProperty(event.details, "searchReads");
+  if (Array.isArray(detailSearchReads)) {
+    const detailEntries: LspBoundaryValue[] = detailSearchReads;
+    searchReads.push(...detailEntries.filter((entry) => isSearchReadLocation(entry)));
+  }
+  const command = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
+  if (command !== undefined) {
+    searchReads.push(
+      ...extractGrepSearchReadsFromOutput(command, workspaceRoot, textOutput(event)),
+    );
+  }
+  return searchReads;
+}
+
+function registerResultSearchReads(deps: ToolResultDeps, workspaceRoot: string): void {
+  const { readGuard, runtime } = deps;
+  if (!readGuard || deps.event.isError === true || deps.getFlag("no-read-guard")) return;
+  const searchReads = collectSearchReads(deps.event, workspaceRoot);
+  if (searchReads.length === 0) return;
+  registerSearchReads(readGuard, searchReads, {
+    projectRoot: workspaceRoot,
+    turnIndex: runtime.turnIndex,
+    writeIndex: runtime.peekWriteIndex(),
+  });
+}
+
+function isHostToolResultFailure(event: ToolResultEvent): boolean {
+  return event.isError === true || readObjectProperty(event.details, "isError") === true;
+}
+
+function reportHostFailure(run: MutationRun): ToolResultReturn {
+  const { event, correlationId, requestedEditIndexes, requestedEditTotal } = run;
+  logReadGuardEvent({
+    event: "edit_batch_summary",
+    correlationId,
+    filePath: run.filePath,
+    metadata: {
+      tool: event.toolName,
+      source: "host_tool_result",
+      editBatchSummary: createReadGuardEditBatchSummary({
+        requestedIndexes: requestedEditIndexes,
+        requestedTotal: requestedEditTotal,
+        rejectedReasons: requestedEditIndexes.map((index) => ({
+          index,
+          code: "write_failed" as const,
+        })),
+        rejectedTotal: requestedEditTotal,
+        participantIds: [correlationId],
+        participantTotal: 1,
+        commitStatus: "failed",
+        terminalStatus: "failed",
+      }),
+    },
+  });
+  return { content: event.content, isError: true };
+}
+
+function resolveAutofixMode(run: MutationRun): AutofixMode {
+  const { deps, tool } = run;
   if (!deps._bypassDebounce) {
-    const debounceMs = getDebounceMs();
-    if (debounceMs > 0) {
-      return scheduleDebounced(filePath, debounceMs, {
-        ...deps,
-        _autofixMode: autofixMode,
-        _telemetryParticipantIds: [readGuardCorrelationId],
-        _telemetryParticipantTotal: 1,
-      });
+    return deps.runtime.recordMutationToolReceipt(run.filePath, tool).autofixMode;
+  }
+  if (deps._autofixMode) return deps._autofixMode;
+  return tool === "edit" ? "deferred" : "immediate";
+}
+
+function debounceMutation(
+  run: MutationRun,
+  autofixMode: AutofixMode,
+): Promise<ToolResultReturn> | undefined {
+  if (run.deps._bypassDebounce) return undefined;
+  const debounceMs = getDebounceMs();
+  if (debounceMs <= 0) return undefined;
+  return scheduleDebounced(run.filePath, debounceMs, {
+    ...run.deps,
+    _autofixMode: autofixMode,
+    _telemetryParticipantIds: [run.correlationId],
+    _telemetryParticipantTotal: 1,
+  });
+}
+
+function refreshCachedExports(runtime: RuntimeCoordinator, filePath: string): void {
+  if (runtime.cachedExports.size === 0 || !nodeFs.existsSync(filePath)) return;
+  const exportRe = /export\s+(?:async\s+)?(?:function|class|const|let|type|interface)\s+(\w+)/g;
+  for (const [name, file] of runtime.cachedExports) {
+    if (path.resolve(file) === path.resolve(filePath)) runtime.cachedExports.delete(name);
+  }
+  try {
+    const freshContent = nodeFs.readFileSync(filePath, "utf-8");
+    for (const match of freshContent.matchAll(exportRe)) {
+      const name = match[1];
+      if (!runtime.cachedExports.has(name)) runtime.cachedExports.set(name, filePath);
     }
-  }
+  } catch {}
+}
 
-  deps.readGuard?.recordWritten(filePath);
+async function joinInFlightPipeline(run: MutationRun, inFlight: InFlightPipeline): Promise<void> {
+  run.deps.dbg(`tool_result: skipping duplicate concurrent state for ${run.filePath}`);
+  if (inFlight.participantIds.length < 100) inFlight.participantIds.push(run.correlationId);
+  inFlight.participantTotal += 1;
+  await inFlight.promise;
+}
 
-  if (runtime.cachedExports.size > 0 && nodeFs.existsSync(filePath)) {
-    const exportRe = /export\s+(?:async\s+)?(?:function|class|const|let|type|interface)\s+(\w+)/g;
-    for (const [name, file] of runtime.cachedExports) {
-      if (path.resolve(file) === path.resolve(filePath)) {
-        runtime.cachedExports.delete(name);
-      }
-    }
-    try {
-      const freshContent = nodeFs.readFileSync(filePath, "utf-8");
-      for (const match of freshContent.matchAll(exportRe)) {
-        const name = match[1];
-        if (!runtime.cachedExports.has(name)) {
-          runtime.cachedExports.set(name, filePath);
-        }
-      }
-    } catch {}
-  }
+function wasAnalyzedThisTurn(run: MutationRun, stateHash: string): boolean {
+  const lastAnalyzed = lastAnalyzedStateByFile.get(run.filePath);
+  if (lastAnalyzed?.turnIndex !== run.deps.runtime.turnIndex) return false;
+  if (lastAnalyzed.stateHash !== stateHash) return false;
+  run.deps.dbg(`tool_result: skipping already-analyzed file state this turn for ${run.filePath}`);
+  return true;
+}
 
-  const initialStateHash = getFileStateHash(filePath);
-
-  const inFlight = inFlightPipelines.get(filePath)?.get(initialStateHash);
-  if (inFlight) {
-    dbg(`tool_result: skipping duplicate concurrent state for ${filePath}`);
-    const duplicateId = readGuardCorrelationId;
-    if (inFlight.participantIds.length < 100) {
-      inFlight.participantIds.push(duplicateId);
-    }
-    inFlight.participantTotal += 1;
-    await inFlight.promise;
-    return;
-  }
-
-  const lastAnalyzed = lastAnalyzedStateByFile.get(filePath);
-  if (
-    lastAnalyzed?.turnIndex === runtime.turnIndex &&
-    lastAnalyzed.stateHash === initialStateHash
-  ) {
-    dbg(`tool_result: skipping already-analyzed file state this turn for ${filePath}`);
-    return;
-  }
-
+function beginAnalysis(
+  run: MutationRun,
+  autofixMode: AutofixMode,
+  initialStateHash: string,
+): MutationAnalysis | undefined {
+  const { deps, filePath, workspaceRoot } = run;
+  const { runtime, dbg } = deps;
   const sessionFileTime = createFileTime("default");
   sessionFileTime.read(filePath);
-  if (!getFlag("no-read-guard")) {
-    // SAFETY: This package creates runtime and attaches an optional readGuard with this method signature.
-    const readGuard = (
-      runtime as {
-        readGuard?: { recordWritten?: (writtenPath: string) => void };
-      }
-    ).readGuard;
-    readGuard?.recordWritten?.(filePath);
-  }
-
+  if (!deps.getFlag("no-read-guard")) runtime.readGuard.recordWritten(filePath);
   const toolResultStart = Date.now();
-  dbg(`tool_result: tracking turn state for ${event.toolName} on ${filePath}`);
-
+  dbg(`tool_result: tracking turn state for ${run.event.toolName} on ${filePath}`);
   if (isPathIgnoredByProject(filePath, workspaceRoot, false)) {
     dbg(`tool_result: skipping gitignored file ${filePath}`);
-    return;
+    return undefined;
   }
-
   const dispatchCwd = resolveLanguageRootForFile(filePath, workspaceRoot);
   const turnStateCwd = path.resolve(workspaceRoot);
   dbg(
     `tool_result: resolved dispatch cwd ${dispatchCwd} for ${filePath} (turnState cwd ${turnStateCwd})`,
   );
   const writeIndex = runtime.nextWriteIndex();
-  let modifiedRanges: Array<{ start: number; end: number }> | undefined;
-  try {
-    // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-    const details = event.details as Partial<EditToolDetails> | undefined;
-    dbg(
-      `tool_result: details.diff=${details?.diff ? "present" : "missing"}, details keys: ${Object.keys(event.details || {}).join(", ")}`,
+  return { autofixMode, toolResultStart, dispatchCwd, turnStateCwd, writeIndex, initialStateHash };
+}
+
+function trackDiffRanges(
+  run: MutationRun,
+  diff: string,
+  turnStateCwd: string,
+  tracked: TrackedRanges,
+): void {
+  const { dbg, cacheManager, runtime } = run.deps;
+  dbg(`tool_result: diff content (first 500 chars): ${diff.substring(0, 500)}`);
+  const ranges = parseDiffRanges(diff);
+  tracked.ranges = ranges;
+  const importsChanged = /import\s/.test(diff) || /from\s+['"]/.test(diff);
+  dbg(`tool_result: parsed ${ranges.length} ranges, importsChanged=${importsChanged}`);
+  for (const range of ranges) {
+    dbg(`tool_result: adding range ${range.start}-${range.end} for ${run.filePath}`);
+    cacheManager.addModifiedRange(
+      run.filePath,
+      range,
+      importsChanged,
+      turnStateCwd,
+      runtime.telemetrySessionId,
     );
-    if (event.toolName === "edit" && details?.diff) {
-      const diff = details.diff;
-      dbg(`tool_result: diff content (first 500 chars): ${diff.substring(0, 500)}`);
-      const ranges = parseDiffRanges(diff);
-      modifiedRanges = ranges;
-      const importsChanged = /import\s/.test(diff) || /from\s+['"]/.test(diff);
-      dbg(`tool_result: parsed ${ranges.length} ranges, importsChanged=${importsChanged}`);
-      for (const range of ranges) {
-        dbg(`tool_result: adding range ${range.start}-${range.end} for ${filePath}`);
-        cacheManager.addModifiedRange(
-          filePath,
-          range,
-          importsChanged,
-          turnStateCwd,
-          runtime.telemetrySessionId,
-        );
-      }
-      dbg(
-        `tool_result: turn state after add: ${JSON.stringify(cacheManager.readTurnState(turnStateCwd))}`,
-      );
-    } else if (event.toolName === "write" && nodeFs.existsSync(filePath)) {
-      const content = nodeFs.readFileSync(filePath, "utf-8");
-      const lineCount = content.split("\n").length;
-      const hasImports = /^import\s/m.test(content);
-      modifiedRanges = [{ start: 1, end: lineCount }];
-      cacheManager.addModifiedRange(
-        filePath,
-        { start: 1, end: lineCount },
-        hasImports,
-        turnStateCwd,
-        runtime.telemetrySessionId,
-      );
+  }
+  dbg(
+    `tool_result: turn state after add: ${JSON.stringify(cacheManager.readTurnState(turnStateCwd))}`,
+  );
+}
+
+function trackWholeFileRange(run: MutationRun, turnStateCwd: string, tracked: TrackedRanges): void {
+  const content = nodeFs.readFileSync(run.filePath, "utf-8");
+  const lineCount = content.split("\n").length;
+  const hasImports = /^import\s/m.test(content);
+  tracked.ranges = [{ start: 1, end: lineCount }];
+  run.deps.cacheManager.addModifiedRange(
+    run.filePath,
+    { start: 1, end: lineCount },
+    hasImports,
+    turnStateCwd,
+    run.deps.runtime.telemetrySessionId,
+  );
+}
+
+function trackModifiedRanges(run: MutationRun, turnStateCwd: string): LineRange[] | undefined {
+  const { dbg } = run.deps;
+  const tracked: TrackedRanges = {};
+  try {
+    const detailDiff = readObjectProperty(run.event.details, "diff");
+    const diff = isString(detailDiff) ? detailDiff : undefined;
+    dbg(
+      `tool_result: details.diff=${diff ? "present" : "missing"}, details keys: ${Object.keys(run.event.details ?? {}).join(", ")}`,
+    );
+    if (run.tool === "edit" && diff) {
+      trackDiffRanges(run, diff, turnStateCwd, tracked);
+    } else if (run.tool === "write" && nodeFs.existsSync(run.filePath)) {
+      trackWholeFileRange(run, turnStateCwd, tracked);
     }
   } catch (err) {
-    dbg(`turn state tracking error: ${err}`);
+    dbg(`turn state tracking error: ${String(err)}`);
 
     dbg(`turn state tracking error stack: ${err instanceof Error ? err.stack : undefined}`);
   }
+  return tracked.ranges;
+}
 
+function recordTurnStateTracking(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  modifiedRanges: LineRange[] | undefined,
+): void {
+  const { deps, filePath, event } = run;
   recordProjectChange({
-    runtime,
-    cwd: turnStateCwd,
+    runtime: deps.runtime,
+    cwd: analysis.turnStateCwd,
     filePath,
     source: sourceForToolName(event.toolName, event.details),
     changedRange: singleRange(modifiedRanges),
-    dbg,
+    dbg: deps.dbg,
   });
-
-  const turnStateMs = Date.now() - toolResultStart;
+  const turnStateMs = Date.now() - analysis.toolResultStart;
   logLatency({
     type: "phase",
     toolName: event.toolName,
@@ -715,22 +807,30 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
     phase: "turn_state_tracking",
     durationMs: turnStateMs,
   });
-  dbg(`tool_result fired for: ${filePath} (turn_state: ${turnStateMs}ms)`);
+  deps.dbg(`tool_result fired for: ${filePath} (turn_state: ${turnStateMs}ms)`);
+}
 
-  let result: PipelineResult;
-  const pipelinePromise = runPipeline(
+function startPipeline(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  modifiedRanges: LineRange[] | undefined,
+): Promise<PipelineResult> {
+  const { deps, filePath } = run;
+  const { runtime, getFlag, getFlagSource, dbg } = deps;
+  const { dispatchCwd } = analysis;
+  return runPipeline(
     {
       filePath,
       cwd: dispatchCwd,
-      projectRoot: turnStateCwd,
-      toolName: event.toolName,
-      autofixMode,
+      projectRoot: analysis.turnStateCwd,
+      toolName: run.event.toolName,
+      autofixMode: analysis.autofixMode,
       modifiedRanges,
       telemetry: {
         model: runtime.telemetryModel,
         sessionId: runtime.telemetrySessionId,
         turnIndex: runtime.turnIndex,
-        writeIndex,
+        writeIndex: analysis.writeIndex,
         modelId: runtime.telemetryModelId,
         provider: runtime.telemetryProviderId,
       },
@@ -748,351 +848,493 @@ export async function handleToolResult(deps: ToolResultDeps): Promise<{
       },
     },
     {
-      biomeClient,
-      ruffClient,
-      metricsClient,
+      biomeClient: deps.biomeClient,
+      ruffClient: deps.ruffClient,
+      metricsClient: deps.metricsClient,
       getFormatService,
       fixedThisTurn: runtime.fixedThisTurn,
     },
   );
-  const pipelineTelemetry: InFlightPipeline = {
+}
+
+function pipelineParticipants(run: MutationRun): PipelineParticipants {
+  const { deps, correlationId } = run;
+  const ids = [...(deps._telemetryParticipantIds ?? []), correlationId].slice(0, 100);
+  const total =
+    (deps._telemetryParticipantTotal ?? 0) +
+    (deps._telemetryParticipantIds?.includes(correlationId) ? 0 : 1);
+  return { ids, total };
+}
+
+function logPostEditPipelineFailed(run: MutationRun): void {
+  logReadGuardEvent({
+    event: "edit_post_edit_pipeline_failed",
+    correlationId: run.correlationId,
+    filePath: run.filePath,
+    metadata: {
+      tool: run.event.toolName,
+      commitStatus: "committed",
+      reasonCode: "pipeline_failed",
+    },
+  });
+}
+
+function logCommittedBatchSummary(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  telemetry: InFlightPipeline,
+  postEditStatus: "failed" | "succeeded",
+): void {
+  const { requestedEditIndexes, requestedEditTotal } = run;
+  logReadGuardEvent({
+    event: "edit_batch_summary",
+    correlationId: run.correlationId,
+    filePath: run.filePath,
+    metadata: {
+      tool: run.event.toolName,
+      editBatchSummary: createReadGuardEditBatchSummary({
+        requestedIndexes: requestedEditIndexes,
+        requestedTotal: requestedEditTotal,
+        resolvedIndexes: requestedEditIndexes,
+        resolvedTotal: requestedEditTotal,
+        appliedIndexes: requestedEditIndexes,
+        appliedTotal: requestedEditTotal,
+        participantIds: telemetry.participantIds,
+        participantTotal: telemetry.participantTotal,
+        commitStatus: "committed",
+        postEditStatus,
+        terminalStatus: postEditStatus === "failed" ? "failed" : "success",
+        durationMs: Date.now() - analysis.toolResultStart,
+      }),
+    },
+  });
+}
+
+function reportPipelineCrash(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  telemetry: InFlightPipeline,
+  pipelineErr: LspBoundaryValue,
+): ToolResultReturn {
+  const { deps, filePath, event } = run;
+  const { runtime, getFlag, dbg } = deps;
+  if (getFlag("lens-guard")) runtime.markGitGuardCacheUnknown("pipeline_crash");
+  dbg(`runPipeline crashed: ${String(pipelineErr)}`);
+  logPostEditPipelineFailed(run);
+  logCommittedBatchSummary(run, analysis, telemetry, "failed");
+
+  dbg(`runPipeline crash stack: ${pipelineErr instanceof Error ? pipelineErr.stack : undefined}`);
+  if (!getFlag("no-lsp")) deps.resetLSPService({ fast: true, reason: "pipeline_crash" });
+
+  logLatency({
+    type: "tool_result",
+    toolName: event.toolName,
+    filePath,
+    durationMs: Date.now() - analysis.toolResultStart,
+    result: "pipeline_crash",
+  });
+
+  const notice = runtime.formatPipelineCrashNotice(filePath, pipelineErr);
+  return {
+    content: notice ? [...event.content, { type: "text", text: notice }] : event.content,
+    isError: true,
+  };
+}
+
+async function runAnalysisPipeline(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  modifiedRanges: LineRange[] | undefined,
+  behaviorWarnings: BehaviorWarning[],
+): Promise<ToolResultReturn> {
+  const { filePath } = run;
+  const { initialStateHash } = analysis;
+  const pipelinePromise = startPipeline(run, analysis, modifiedRanges);
+  const participants = pipelineParticipants(run);
+  const telemetry: InFlightPipeline = {
     promise: pipelinePromise,
-    participantIds: [...new Set(participantIds)].slice(0, 100),
-    participantTotal,
+    participantIds: [...new Set(participants.ids)].slice(0, 100),
+    participantTotal: participants.total,
   };
   let filePipelines = inFlightPipelines.get(filePath);
   if (!filePipelines) {
     filePipelines = new Map<string, InFlightPipeline>();
     inFlightPipelines.set(filePath, filePipelines);
   }
-  filePipelines.set(initialStateHash, pipelineTelemetry);
+  filePipelines.set(initialStateHash, telemetry);
+  let result: PipelineResult;
   try {
     result = await pipelinePromise;
   } catch (pipelineErr) {
-    if (getFlag("lens-guard")) {
-      runtime.markGitGuardCacheUnknown("pipeline_crash");
-    }
-    dbg(`runPipeline crashed: ${pipelineErr}`);
-    logReadGuardEvent({
-      event: "edit_post_edit_pipeline_failed",
-      correlationId: readGuardCorrelationId,
-      filePath,
-      metadata: {
-        tool: event.toolName,
-        commitStatus: "committed",
-        reasonCode: "pipeline_failed",
-      },
-    });
-    logReadGuardEvent({
-      event: "edit_batch_summary",
-      correlationId: readGuardCorrelationId,
-      filePath,
-      metadata: {
-        tool: event.toolName,
-        editBatchSummary: createReadGuardEditBatchSummary({
-          requestedIndexes: requestedEditIndexes,
-          requestedTotal: requestedEditTotal,
-          resolvedIndexes: requestedEditIndexes,
-          resolvedTotal: requestedEditTotal,
-          appliedIndexes: requestedEditIndexes,
-          appliedTotal: requestedEditTotal,
-          participantIds: pipelineTelemetry.participantIds,
-          participantTotal: pipelineTelemetry.participantTotal,
-          commitStatus: "committed",
-          postEditStatus: "failed",
-          terminalStatus: "failed",
-          durationMs: Date.now() - toolResultStart,
-        }),
-      },
-    });
-
-    dbg(`runPipeline crash stack: ${pipelineErr instanceof Error ? pipelineErr.stack : undefined}`);
-    if (!getFlag("no-lsp")) {
-      resetLSPService({ fast: true, reason: "pipeline_crash" });
-    }
-
-    logLatency({
-      type: "tool_result",
-      toolName: event.toolName,
-      filePath,
-      durationMs: Date.now() - toolResultStart,
-      result: "pipeline_crash",
-    });
-
-    const notice = runtime.formatPipelineCrashNotice(filePath, pipelineErr);
-    return {
-      content: notice ? [...event.content, { type: "text", text: notice }] : event.content,
-      isError: true,
-    };
+    return reportPipelineCrash(run, analysis, telemetry, pipelineErr);
   } finally {
     filePipelines.delete(initialStateHash);
-    if (filePipelines.size === 0) {
-      inFlightPipelines.delete(filePath);
-    }
+    if (filePipelines.size === 0) inFlightPipelines.delete(filePath);
   }
+  return settleAnalysis(run, analysis, result, telemetry, behaviorWarnings);
+}
 
-  if (!isPartialApplyResult) {
-    const postEditStatus = result.isError ? "failed" : "succeeded";
-    if (result.isError) {
-      logReadGuardEvent({
-        event: "edit_post_edit_pipeline_failed",
-        correlationId: readGuardCorrelationId,
-        filePath,
-        metadata: {
-          tool: event.toolName,
-          commitStatus: "committed",
-          reasonCode: "pipeline_failed",
-        },
-      });
-    }
-    logReadGuardEvent({
-      event: "edit_batch_summary",
-      correlationId: readGuardCorrelationId,
-      filePath,
-      metadata: {
-        tool: event.toolName,
-        editBatchSummary: createReadGuardEditBatchSummary({
-          requestedIndexes: requestedEditIndexes,
-          requestedTotal: requestedEditTotal,
-          resolvedIndexes: requestedEditIndexes,
-          resolvedTotal: requestedEditTotal,
-          appliedIndexes: requestedEditIndexes,
-          appliedTotal: requestedEditTotal,
-          participantIds: pipelineTelemetry.participantIds,
-          participantTotal: pipelineTelemetry.participantTotal,
-          commitStatus: "committed",
-          postEditStatus,
-          terminalStatus: postEditStatus === "failed" ? "failed" : "success",
-          durationMs: Date.now() - toolResultStart,
-        }),
-      },
-    });
+function markChangedFilesWritten(run: MutationRun, result: PipelineResult): void {
+  if (run.deps.getFlag("no-read-guard")) return;
+  const changedForReadGuard = new Set([
+    path.resolve(run.filePath),
+    ...(result.changedFiles ?? []).map((changedFile) => path.resolve(changedFile)),
+  ]);
+  for (const changedFile of changedForReadGuard) {
+    if (nodeFs.existsSync(changedFile)) run.deps.readGuard?.recordWritten(changedFile);
   }
+}
 
-  lastAnalyzedStateByFile.set(filePath, {
-    turnIndex: runtime.turnIndex,
-    stateHash: getFileStateHash(filePath),
+function queueDeferredAutofix(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+): boolean {
+  const { deps, filePath } = run;
+  if (result.isError || analysis.autofixMode !== "deferred" || !nodeFs.existsSync(filePath)) {
+    return false;
+  }
+  const newlyQueued = deps.runtime.deferMutation(
+    filePath,
+    analysis.dispatchCwd,
+    run.tool,
+    analysis.turnStateCwd,
+    "autofix",
+    deps.sessionId,
+    run.resolutionBasis,
+  );
+  deps.dbg(`tool_result: queued deferred autofix for ${filePath}`);
+  return newlyQueued;
+}
+
+function shouldQueueDeferredFormat(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+): boolean {
+  const { getFlag } = run.deps;
+  if (result.isError || getFlag("no-autoformat", run.filePath)) return false;
+  if (analysis.autofixMode !== "deferred" && getFlag("immediate-format")) return false;
+  return nodeFs.existsSync(run.filePath);
+}
+
+function queueDeferredFormat(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  autofixNewlyQueued: boolean,
+): void {
+  const { deps, filePath, event } = run;
+  const { dispatchCwd } = analysis;
+  const isNewlyQueued = deps.runtime.deferFormat(
+    filePath,
+    dispatchCwd,
+    run.tool,
+    analysis.turnStateCwd,
+    deps.sessionId,
+    run.resolutionBasis,
+  );
+  deps.dbg(`tool_result: queued deferred format for ${filePath}`);
+  logLatency({
+    type: "phase",
+    toolName: event.toolName,
+    filePath,
+    phase: "deferred_format_queued",
+    durationMs: 0,
+    metadata: { cwd: dispatchCwd },
   });
+  if (!isNewlyQueued && !autofixNewlyQueued) return;
+  publishFormatQueued({
+    filePath,
+    cwd: dispatchCwd,
+    tool: run.tool,
+    dbg: deps.dbg,
+    kinds: analysis.autofixMode === "deferred" ? ["autofix", "format"] : ["format"],
+  });
+}
 
-  if (!getFlag("no-read-guard")) {
-    const changedForReadGuard = new Set([
-      path.resolve(filePath),
-      ...(result.changedFiles ?? []).map((changedFile) => path.resolve(changedFile)),
-    ]);
-    for (const changedFile of changedForReadGuard) {
-      if (nodeFs.existsSync(changedFile)) {
-        deps.readGuard?.recordWritten(changedFile);
-      }
-    }
-  }
+function queueDeferredMutations(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+): void {
+  const autofixNewlyQueued = queueDeferredAutofix(run, analysis, result);
+  const formatQueued = shouldQueueDeferredFormat(run, analysis, result);
+  if (formatQueued) queueDeferredFormat(run, analysis, autofixNewlyQueued);
+  if (!autofixNewlyQueued || formatQueued) return;
+  publishFormatQueued({
+    filePath: run.filePath,
+    cwd: analysis.dispatchCwd,
+    tool: run.tool,
+    kinds: ["autofix"],
+    dbg: run.deps.dbg,
+  });
+}
 
-  let autofixNewlyQueued = false;
-  if (!result.isError && autofixMode === "deferred" && nodeFs.existsSync(filePath)) {
-    autofixNewlyQueued =
-      // SAFETY: The runtime dependency is the concrete RuntimeCoordinator; the optional member check immediately after this access preserves compatibility.
-      (runtime as Partial<RuntimeCoordinator>).deferMutation?.call(
-        runtime,
-        filePath,
-        dispatchCwd,
-        event.toolName,
-        turnStateCwd,
-        "autofix",
-        deps.sessionId,
-        resolutionBasis,
-      ) ?? false;
-    dbg(`tool_result: queued deferred autofix for ${filePath}`);
-  }
-  let formatQueued = false;
-
-  if (
-    !result.isError &&
-    !getFlag("no-autoformat", filePath) &&
-    (autofixMode === "deferred" || !getFlag("immediate-format")) &&
-    nodeFs.existsSync(filePath)
-  ) {
-    const isNewlyQueued = runtime.deferFormat(
-      filePath,
-      dispatchCwd,
-      event.toolName,
+function trackSideEffectChange(run: MutationRun, turnStateCwd: string, changedPath: string): void {
+  const { dbg, cacheManager } = run.deps;
+  try {
+    const content = nodeFs.readFileSync(changedPath, "utf-8");
+    const lineCount = content.split("\n").length;
+    const hasImports = /^import\s/m.test(content);
+    cacheManager.addModifiedRange(
+      changedPath,
+      { start: 1, end: lineCount },
+      hasImports,
       turnStateCwd,
-      deps.sessionId,
-      resolutionBasis,
     );
-    formatQueued = true;
-    dbg(`tool_result: queued deferred format for ${filePath}`);
-    logLatency({
-      type: "phase",
-      toolName: event.toolName,
-      filePath,
-      phase: "deferred_format_queued",
-      durationMs: 0,
-      metadata: { cwd: dispatchCwd },
-    });
-    if (isNewlyQueued || autofixNewlyQueued) {
-      publishFormatQueued({
-        filePath,
-        cwd: dispatchCwd,
-        tool: event.toolName,
-        dbg,
-        kinds: autofixMode === "deferred" ? ["autofix", "format"] : ["format"],
-      });
-    }
+    dbg(`tool_result: tracking choco-pi-lsp side-effect change for ${changedPath}`);
+  } catch (err) {
+    dbg(`tool_result: side-effect tracking failed for ${changedPath}: ${String(err)}`);
   }
-  if (autofixNewlyQueued && !formatQueued) {
-    publishFormatQueued({
-      filePath,
-      cwd: dispatchCwd,
-      tool: event.toolName,
-      kinds: ["autofix"],
-      dbg,
-    });
-  }
+}
 
+function trackSideEffectChanges(
+  run: MutationRun,
+  turnStateCwd: string,
+  result: PipelineResult,
+): void {
   for (const changedFile of result.changedFiles ?? []) {
     const resolvedChanged = path.resolve(changedFile);
     if (!nodeFs.existsSync(resolvedChanged)) continue;
     recordProjectChange({
-      runtime,
+      runtime: run.deps.runtime,
       cwd: turnStateCwd,
       filePath: resolvedChanged,
       source: "autofix",
-      dbg,
+      dbg: run.deps.dbg,
     });
-    if (resolvedChanged === path.resolve(filePath)) continue;
-    try {
-      const content = nodeFs.readFileSync(resolvedChanged, "utf-8");
-      const lineCount = content.split("\n").length;
-      const hasImports = /^import\s/m.test(content);
-      cacheManager.addModifiedRange(
-        resolvedChanged,
-        { start: 1, end: lineCount },
-        hasImports,
-        turnStateCwd,
-      );
-      dbg(`tool_result: tracking choco-pi-lsp side-effect change for ${resolvedChanged}`);
-    } catch (err) {
-      dbg(`tool_result: side-effect tracking failed for ${resolvedChanged}: ${err}`);
-    }
+    if (resolvedChanged === path.resolve(run.filePath)) continue;
+    trackSideEffectChange(run, turnStateCwd, resolvedChanged);
   }
+}
 
-  if (result.cascadePromise) {
-    runtime.appendCascadePromise(result.cascadePromise);
-  }
-
+function recordPipelineWarnings(runtime: RuntimeCoordinator, result: PipelineResult): void {
+  if (result.cascadePromise) runtime.appendCascadePromise(result.cascadePromise);
   if (result.actionableWarnings?.length) {
     runtime.recordActionableWarnings(result.actionableWarnings);
   }
   if (result.codeQualityWarnings?.length) {
     runtime.recordCodeQualityWarnings(result.codeQualityWarnings);
   }
+}
 
-  if (getFlag("lens-turn-summary")) {
-    if (result.diagnostics?.length) {
-      for (const d of result.diagnostics) {
-        runtime.turnSummary.recordDiagnostic(d.filePath || filePath, {
-          tool: d.tool,
-          ruleId: d.rule ?? d.code,
-          severity: d.severity,
-          line: d.line,
-          description: d.message,
-        });
-      }
-    }
-    if (result.fixedCount && result.fixedCount > 0) {
-      for (const label of result.autofixTools ?? []) {
-        const [tool, countStr] = label.split(":");
-        const count = Number.parseInt(countStr ?? "", 10);
-        runtime.turnSummary.recordAutofix(filePath, {
-          tool: tool || label,
-          description: Number.isFinite(count) && count > 0 ? `${count} issue(s) fixed` : undefined,
-        });
-      }
-    }
-    if (result.formattersUsed?.length) {
-      for (const tool of result.formattersUsed) {
-        runtime.turnSummary.recordFormat(filePath, { tool });
-      }
+function autofixDescription(countStr: string | undefined): string | undefined {
+  const count = Number.parseInt(countStr ?? "", 10);
+  return Number.isFinite(count) && count > 0 ? `${count} issue(s) fixed` : undefined;
+}
+
+function recordTurnSummary(run: MutationRun, result: PipelineResult): void {
+  const { filePath } = run;
+  const { turnSummary } = run.deps.runtime;
+  for (const d of result.diagnostics ?? []) {
+    turnSummary.recordDiagnostic(d.filePath || filePath, {
+      tool: d.tool,
+      ruleId: d.rule ?? d.code,
+      severity: d.severity,
+      line: d.line,
+      description: d.message,
+    });
+  }
+  if (result.fixedCount && result.fixedCount > 0) {
+    for (const label of result.autofixTools ?? []) {
+      const [tool, countStr] = label.split(":");
+      turnSummary.recordAutofix(filePath, {
+        tool: tool || label,
+        description: autofixDescription(countStr),
+      });
     }
   }
-
-  if (result.inlineBlockerSummary) {
-    runtime.recordInlineBlockers(
-      filePath,
-      result.inlineBlockerSummary,
-      writeIndex,
-      result.inlineBlockerSources,
-      result.inlineBlockerLines,
-    );
-  } else {
-    runtime.clearInlineBlockers(filePath);
+  for (const tool of result.formattersUsed ?? []) {
+    turnSummary.recordFormat(filePath, { tool });
   }
+}
 
+function syncInlineBlockers(run: MutationRun, analysis: MutationAnalysis, result: PipelineResult) {
+  const { runtime } = run.deps;
+  if (!result.inlineBlockerSummary) {
+    runtime.clearInlineBlockers(run.filePath);
+    return;
+  }
+  runtime.recordInlineBlockers(
+    run.filePath,
+    result.inlineBlockerSummary,
+    analysis.writeIndex,
+    result.inlineBlockerSources,
+    result.inlineBlockerLines,
+  );
+}
+
+function syncGitGuard(run: MutationRun, analysis: MutationAnalysis, result: PipelineResult) {
+  const { runtime, cacheManager, getFlag } = run.deps;
   runtime.updateGitGuardStatus(result.hasBlockers, result.output);
-  if (getFlag("lens-guard")) {
-    syncGitGuardRecord(runtime, cacheManager, turnStateCwd, filePath);
-    if (result.isError && !result.hasBlockers) {
-      runtime.markGitGuardCacheUnknown("pipeline_error");
-    }
-  }
+  if (!getFlag("lens-guard")) return;
+  syncGitGuardRecord(runtime, cacheManager, analysis.turnStateCwd, run.filePath);
+  if (result.isError && !result.hasBlockers) runtime.markGitGuardCacheUnknown("pipeline_error");
+}
 
-  if (result.isError) {
-    return {
-      content: [...event.content, { type: "text", text: result.output }],
-      isError: true,
-    };
-  }
+function attachAuthoritativeContent(
+  event: ToolResultEvent,
+  postMutation: PostMutation | undefined,
+): AuthoritativeAttachment {
+  if (!postMutation) return { content: event.content, oversized: false };
+  const bytes = Buffer.byteLength(postMutation.content, "utf-8");
+  const attach = bytes <= AUTHORITATIVE_CONTENT_MAX_BYTES;
+  logLatency({
+    type: "phase",
+    phase: "authoritative_content_attachment_decision",
+    filePath: postMutation.filePath,
+    durationMs: 0,
+    metadata: {
+      path: postMutation.filePath,
+      bytes,
+      decision: attach ? "attached" : "size-capped",
+    },
+  });
+  noteAuthoritativeContentAttachment(postMutation.filePath, attach);
+  if (!attach) return { content: event.content, oversized: true };
+  return {
+    content: [
+      ...event.content,
+      {
+        type: "text",
+        text: `choco-pi-lsp applied autofix to ${postMutation.filePath}. The following full content is authoritative for subsequent edits:\n\n${postMutation.content}`,
+      },
+    ],
+    oversized: false,
+  };
+}
 
+function buildToolResultOutput(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+  behaviorWarnings: BehaviorWarning[],
+): ToolResultReturn {
+  const { deps, filePath, event } = run;
   let output = result.output;
   if (behaviorWarnings.length > 0 && !result.hasBlockers) {
-    output += `\n\n${formatBehaviorWarnings(behaviorWarnings)}`;
+    output += `\n\n${deps.formatBehaviorWarnings(behaviorWarnings)}`;
   }
-
-  const totalMs = Date.now() - toolResultStart;
   logLatency({
     type: "tool_result",
     toolName: event.toolName,
     filePath,
-    durationMs: totalMs,
+    durationMs: Date.now() - analysis.toolResultStart,
     result: output ? "completed" : "no_output",
   });
-
-  runtime.reportedThisTurn.add(filePath);
-
+  deps.runtime.reportedThisTurn.add(filePath);
   const postMutation = result.postMutation;
-  const attachAuthoritativeContent =
-    postMutation !== undefined &&
-    Buffer.byteLength(postMutation.content, "utf-8") <= AUTHORITATIVE_CONTENT_MAX_BYTES;
-  if (postMutation) {
-    const bytes = Buffer.byteLength(postMutation.content, "utf-8");
-    logLatency({
-      type: "phase",
-      phase: "authoritative_content_attachment_decision",
-      filePath: postMutation.filePath,
-      durationMs: 0,
-      metadata: {
-        path: postMutation.filePath,
-        bytes,
-        decision: attachAuthoritativeContent ? "attached" : "size-capped",
-      },
-    });
-    noteAuthoritativeContentAttachment(postMutation.filePath, attachAuthoritativeContent);
+  const attachment = attachAuthoritativeContent(event, postMutation);
+  if (postMutation && attachment.oversized) {
+    const prefix = output ? `${output}\n\n` : "";
+    output = `${prefix}⚠️ **File was modified by auto-format/fix. You MUST re-read ${postMutation.filePath} before making any further edits — the authoritative content is too large to attach.**`;
   }
-  const returnedContent = attachAuthoritativeContent
-    ? [
-        ...event.content,
-        {
-          type: "text",
-          text: `choco-pi-lsp applied autofix to ${postMutation!.filePath}. The following full content is authoritative for subsequent edits:\n\n${postMutation!.content}`,
-        },
-      ]
-    : event.content;
-  if (postMutation && !attachAuthoritativeContent) {
-    output = `${output ? `${output}\n\n` : ""}⚠️ **File was modified by auto-format/fix. You MUST re-read ${postMutation.filePath} before making any further edits — the authoritative content is too large to attach.**`;
-  }
-
-  if (!output && !result.postMutation) return;
-
+  if (!output && !postMutation) return;
   return {
-    content: output ? [...returnedContent, { type: "text", text: output }] : returnedContent,
+    content: output ? [...attachment.content, { type: "text", text: output }] : attachment.content,
   };
+}
+
+function settleAnalysis(
+  run: MutationRun,
+  analysis: MutationAnalysis,
+  result: PipelineResult,
+  telemetry: InFlightPipeline,
+  behaviorWarnings: BehaviorWarning[],
+): ToolResultReturn {
+  const { deps, filePath, event } = run;
+  if (readObjectProperty(event.details, "piLensPartialApply") !== true) {
+    if (result.isError) logPostEditPipelineFailed(run);
+    logCommittedBatchSummary(run, analysis, telemetry, result.isError ? "failed" : "succeeded");
+  }
+  lastAnalyzedStateByFile.set(filePath, {
+    turnIndex: deps.runtime.turnIndex,
+    stateHash: getFileStateHash(filePath),
+  });
+  markChangedFilesWritten(run, result);
+  queueDeferredMutations(run, analysis, result);
+  trackSideEffectChanges(run, analysis.turnStateCwd, result);
+  recordPipelineWarnings(deps.runtime, result);
+  if (deps.getFlag("lens-turn-summary")) recordTurnSummary(run, result);
+  syncInlineBlockers(run, analysis, result);
+  syncGitGuard(run, analysis, result);
+  if (result.isError) {
+    return { content: [...event.content, { type: "text", text: result.output }], isError: true };
+  }
+  return buildToolResultOutput(run, analysis, result, behaviorWarnings);
+}
+
+async function analyzeMutation(
+  run: MutationRun,
+  behaviorWarnings: BehaviorWarning[],
+): Promise<ToolResultReturn> {
+  if (isHostToolResultFailure(run.event)) return reportHostFailure(run);
+  const autofixMode = resolveAutofixMode(run);
+  const debounced = debounceMutation(run, autofixMode);
+  if (debounced) return debounced;
+
+  run.deps.readGuard?.recordWritten(run.filePath);
+  refreshCachedExports(run.deps.runtime, run.filePath);
+  const initialStateHash = getFileStateHash(run.filePath);
+  const inFlight = inFlightPipelines.get(run.filePath)?.get(initialStateHash);
+  if (inFlight) {
+    await joinInFlightPipeline(run, inFlight);
+    return;
+  }
+  if (wasAnalyzedThisTurn(run, initialStateHash)) return;
+
+  const analysis = beginAnalysis(run, autofixMode, initialStateHash);
+  if (!analysis) return;
+  const modifiedRanges = trackModifiedRanges(run, analysis.turnStateCwd);
+  recordTurnStateTracking(run, analysis, modifiedRanges);
+  return runAnalysisPipeline(run, analysis, modifiedRanges, behaviorWarnings);
+}
+
+export async function handleToolResult(deps: ToolResultDeps): Promise<{
+  content: ToolResultContent;
+  isError?: boolean;
+} | void> {
+  const { event } = deps;
+  const target = resolveResultTarget(deps);
+  if (!target) return;
+  const { filePath, workspaceRoot } = target;
+  const behaviorWarnings = deps.agentBehaviorRecord(event.toolName, filePath);
+  const shellCommand = event.toolName === "bash" ? shellCommandFromInput(event.input) : undefined;
+  const writtenPaths =
+    shellCommand === undefined ? [] : shellWrittenPaths(deps, shellCommand, workspaceRoot);
+  const syntheticWriteContent =
+    writtenPaths.length > 0 ? await analyzeShellWrites(deps, writtenPaths) : [];
+  if (shellCommand !== undefined) recordShellAccess(deps, shellCommand, workspaceRoot);
+  registerResultSearchReads(deps, workspaceRoot);
+
+  const tool = mutationToolName(event.toolName);
+  if (!tool) {
+    deps.dbg(`tool_result: skipped turn tracking - toolName="${event.toolName}" (not write/edit)`);
+    if (syntheticWriteContent.length === 0) return undefined;
+    return { content: [...event.content, ...syntheticWriteContent] };
+  }
+  if (!filePath) {
+    deps.dbg(`tool_result: skipped turn tracking - no filePath for toolName="${event.toolName}"`);
+    return;
+  }
+  if (isExternalOrVendorFile(filePath, workspaceRoot)) {
+    deps.dbg(
+      `tool_result: skipped pipeline - file outside project root or in node_modules: ${filePath}`,
+    );
+    return;
+  }
+  return analyzeMutation(
+    {
+      deps,
+      event,
+      tool,
+      filePath,
+      resolutionBasis: target.resolutionBasis,
+      workspaceRoot,
+      correlationId: getReadGuardCorrelationId(event),
+      requestedEditIndexes: getRequestedEditIndexes(event),
+      requestedEditTotal: getRequestedEditCount(event),
+    },
+    behaviorWarnings,
+  );
 }

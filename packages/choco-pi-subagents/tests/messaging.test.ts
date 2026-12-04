@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { AgentManager } from "../src/agent-manager.ts";
 import {
   type AgentMessageRecord,
@@ -18,12 +19,15 @@ import {
   classifyMessageDelivery,
   formatAgentMessage,
   getAgentIdentity,
-  type AgentMessageType,
   type MessagingRecord,
   parseAgentMessage,
   resolveMessageRecipient,
 } from "../src/messaging.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { isString } from "../src/value-guards.ts";
+import { toolContext } from "./fixtures/tool-context.ts";
+import { makeExtensionAPI, modellessHost } from "./sdk-fixture.ts";
 
 test("child tool gates always admit messaging and deny root-only orchestration", () => {
   const alwaysToolNames = new Set([SUBAGENT_TOOL_NAMES.MESSAGE]);
@@ -186,27 +190,26 @@ test("recipient resolution keeps orphaned records addressable by flat identity",
   );
 });
 
-test("records without identities return a clean agent_message error", async () => {
+test("records without identities return a clean agent_message error", async (t) => {
+  const host = await modellessHost(t);
   const nameless = { ...orphanRecord("nameless-id"), handle: undefined };
   const tool = createAgentMessageTool({
     manager: {
       getRecord: (id: string) => (id === nameless.id ? nameless : undefined),
       listAgents: () => [nameless],
     },
-    // SAFETY: This fake implements the only ExtensionAPI members reachable on these error paths.
-    pi: {
-      events: { emit: () => assert.fail("an error path must not emit") },
+    pi: makeExtensionAPI(host.pi, {
+      events: { emit: () => assert.fail("an error path must not emit"), on: () => () => {} },
       sendMessage: () => assert.fail("an error path must not send"),
-    } as never,
+    }),
   });
 
-  // SAFETY: agent_message does not read the execution context.
   const result = await tool.execute(
     "call",
     { to: nameless.id, message: "hello" },
     undefined,
     undefined,
-    {} as never,
+    toolContext(host.ctx),
   );
   assert.deepEqual(result, {
     content: [
@@ -220,33 +223,32 @@ test("records without identities return a clean agent_message error", async () =
   });
 });
 
-test("orphaned senders retain their flat identity", async () => {
+test("orphaned senders retain their flat identity", async (t) => {
+  const host = await modellessHost(t);
   const orphan = orphanRecord("orphan-sender-id");
   const tool = createAgentMessageTool({
     manager: {
       getRecord: (id: string) => (id === orphan.id ? orphan : undefined),
       listAgents: () => [orphan],
     },
-    // SAFETY: This fake implements the only ExtensionAPI members reachable on these error paths.
-    pi: {
-      events: { emit: () => {} },
-      sendMessage: (message: { content: string }) => {
+    pi: makeExtensionAPI(host.pi, {
+      events: { emit: () => {}, on: () => () => {} },
+      sendMessage: (message) => {
         assert.equal(
           message.content,
           '<agent-message from="orphan" type="MESSAGE">\nhello\n</agent-message>',
         );
       },
-    } as never,
+    }),
     senderAgentId: orphan.id,
   });
 
-  // SAFETY: agent_message does not read the execution context.
   const result = await tool.execute(
     "call",
     { to: "/root", message: "hello" },
     undefined,
     undefined,
-    {} as never,
+    toolContext(host.ctx),
   );
   assert.deepEqual(result.content, [
     {
@@ -256,14 +258,8 @@ test("orphaned senders retain their flat identity", async () => {
   ]);
 });
 
-test("message envelopes and events use flat alias identities", async () => {
-  interface MessageEventPayload {
-    from: string;
-    to: string;
-    toId: string | undefined;
-    type: AgentMessageType;
-    queued: boolean;
-  }
+test("message envelopes and events use flat alias identities", async (t) => {
+  const host = await modellessHost(t);
   const alpha: AgentRecord = {
     id: "alpha-id",
     type: "general",
@@ -292,38 +288,34 @@ test("message envelopes and events use flat alias identities", async () => {
   const namedRecords = [alpha, beta];
   let sentContent: string | undefined;
   let sentOptions: { deliverAs?: string; triggerTurn?: boolean } | undefined;
-  let emitted: { event: string; payload: MessageEventPayload } | undefined;
-  const piFixture = {
+  let emitted: { event: string; payload: RuntimeValue } | undefined;
+  const piFixture: ExtensionAPI = makeExtensionAPI(host.pi, {
     events: {
-      emit: (event: string, payload: MessageEventPayload) => {
+      emit: (event: string, payload: RuntimeValue) => {
         emitted = { event, payload };
       },
+      on: () => () => {},
     },
-    sendMessage: (
-      message: { content: string },
-      options?: { deliverAs?: string; triggerTurn?: boolean },
-    ) => {
-      sentContent = message.content;
+    sendMessage: (message, options) => {
+      sentContent = isString(message.content) ? message.content : undefined;
       sentOptions = options;
     },
-  };
+  });
   const tool = createAgentMessageTool({
     manager: {
       getRecord: (id) => namedRecords.find((record) => record.id === id),
       listAgents: () => namedRecords,
     },
-    // SAFETY: This fixture implements the event and string-message calls used by the root path.
-    pi: piFixture as never,
+    pi: piFixture,
     senderAgentId: beta.id,
   });
 
-  // SAFETY: agent_message does not read the execution context.
   const result = await tool.execute(
     "call",
     { to: "/root", message: "from-beta", type: "FINAL" },
     undefined,
     undefined,
-    {} as never,
+    toolContext(host.ctx),
   );
 
   assert.deepEqual(result.content, [
@@ -412,10 +404,11 @@ test("worker messages reach live recipients by steering, not by the follow-up qu
     id: "child-id",
     alias: "reviewer-e2e",
     session: {
-      steer: async (text: string): Promise<QueuedInputDisposition> => {
-        steered.push(text);
-        return "queued";
-      },
+      steer: (text: string): Promise<QueuedInputDisposition> =>
+        promiseFrom(() => {
+          steered.push(text);
+          return "queued";
+        }),
     },
   });
   const startingChild = workerRecord({ id: "starting-id", alias: "late-child", status: "queued" });
@@ -462,7 +455,9 @@ test("a steer that lands on a retired, replaced, or cancelled recipient reports 
     {
       name: "session replaced",
       retire: (record) => {
-        record.session = { steer: async () => assert.fail("replacement must not be steered") };
+        record.session = {
+          steer: () => promiseFrom(() => assert.fail("replacement must not be steered")),
+        };
       },
     },
     {
@@ -568,9 +563,10 @@ test("a failing recipient steer reports the failure instead of silently queueing
     alias: "target",
     status: "running",
     session: {
-      steer: async () => {
-        throw new Error("session closed");
-      },
+      steer: () =>
+        promiseFrom(() => {
+          throw new Error("session closed");
+        }),
     },
   };
   const sink = newSink();
@@ -597,38 +593,37 @@ test("unknown recipients list nearby flat identities", () => {
   }
 });
 
-test("named aliases are auto-numbered across the whole live tree", () => {
+test("named aliases are auto-numbered across the whole live tree", async (t) => {
+  const { pi, ctx } = await modellessHost(t);
   const manager = new AgentManager(undefined, 8);
   Object.defineProperty(manager, "startAgent", {
     value: (_id: string, record: AgentRecord) => {
       record.status = "running";
     },
   });
-  // SAFETY: The patched startAgent does not observe the placeholder host object.
-  const host = {} as never;
-  const parentA = manager.spawn(host, host, "general-purpose", "parent A", {
+  const parentA = manager.spawn(pi, ctx, "general-purpose", "parent A", {
     description: "parent A",
     name: "alpha",
     isBackground: true,
   });
-  const parentB = manager.spawn(host, host, "general-purpose", "parent B", {
+  const parentB = manager.spawn(pi, ctx, "general-purpose", "parent B", {
     description: "parent B",
     name: "gamma",
     isBackground: true,
   });
-  const first = manager.spawn(host, host, "general-purpose", "first", {
+  const first = manager.spawn(pi, ctx, "general-purpose", "first", {
     description: "first",
     name: "beta",
     isBackground: true,
     parentAgentId: parentA,
   });
-  const second = manager.spawn(host, host, "general-purpose", "second", {
+  const second = manager.spawn(pi, ctx, "general-purpose", "second", {
     description: "second",
     name: "beta",
     isBackground: true,
     parentAgentId: parentA,
   });
-  const otherBranch = manager.spawn(host, host, "general-purpose", "other", {
+  const otherBranch = manager.spawn(pi, ctx, "general-purpose", "other", {
     description: "other",
     name: "beta",
     isBackground: true,

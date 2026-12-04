@@ -54,9 +54,7 @@ export function _resetForTests(): void {
 let _envCache: boolean | undefined;
 
 export function isBusPublishEnabled(): boolean {
-  if (_envCache === undefined) {
-    _envCache = process.env.CHOCO_PI_LSP_BUS_PUBLISH !== "0";
-  }
+  _envCache ??= process.env.CHOCO_PI_LSP_BUS_PUBLISH !== "0";
   return _envCache;
 }
 
@@ -70,19 +68,58 @@ export interface PublishFilesTouchedArgs {
   dbg?: (msg: string) => void;
 }
 
+function noteFilesTouchedBusDisabled(args: PublishFilesTouchedArgs): void {
+  if (hasLoggedDisabled) return;
+  hasLoggedDisabled = true;
+  logBusEvent({
+    event: BUS_FILES_TOUCHED_EVENT,
+    outcome: "skipped_disabled",
+    cwd: normalizeFilePath(args.cwd),
+    reason: args.reason,
+  });
+}
+
+function noteFilesTouchedBusUnwired(args: PublishFilesTouchedArgs): void {
+  if (hasLoggedUnwired) return;
+  hasLoggedUnwired = true;
+  logBusEvent({
+    event: BUS_FILES_TOUCHED_EVENT,
+    outcome: "skipped_unwired",
+    cwd: normalizeFilePath(args.cwd),
+    reason: args.reason,
+  });
+}
+
+function emitFilesTouchedPayload(args: PublishFilesTouchedArgs, busEmit: BusEmitFn): void {
+  const payload: FilesTouchedPayload = {
+    v: BUS_FILES_TOUCHED_VERSION,
+    source: "choco-pi-lsp",
+    reason: args.reason,
+    paths: args.paths.map((p) => normalizeFilePath(p)),
+    cwd: normalizeFilePath(args.cwd),
+  };
+  if (args.fixes && args.fixes.length > 0) {
+    payload.fixes = args.fixes.map((f) => ({
+      ...f,
+      path: normalizeFilePath(f.path),
+    }));
+  }
+  busEmit(BUS_FILES_TOUCHED_EVENT, payload);
+  hasLoggedFailure = false;
+  logBusEvent({
+    event: BUS_FILES_TOUCHED_EVENT,
+    outcome: "emitted",
+    cwd: payload.cwd,
+    reason: args.reason,
+    fileCount: payload.paths.length,
+  });
+}
+
 export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
   if (args.origin === "bus") return;
   if (args.paths.length === 0) return;
   if (!isBusPublishEnabled()) {
-    if (!hasLoggedDisabled) {
-      hasLoggedDisabled = true;
-      logBusEvent({
-        event: BUS_FILES_TOUCHED_EVENT,
-        outcome: "skipped_disabled",
-        cwd: normalizeFilePath(args.cwd),
-        reason: args.reason,
-      });
-    }
+    noteFilesTouchedBusDisabled(args);
     return;
   }
 
@@ -91,8 +128,8 @@ export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
     reason: args.reason,
     paths: args.paths,
     sessionId: args.sessionId,
-  }).catch((err) => {
-    args.dbg?.(`bus-publish: recent-touches append failed: ${err}`);
+  }).catch((cause: unknown) => {
+    args.dbg?.(`bus-publish: recent-touches append failed: ${String(cause)}`);
   });
 
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
@@ -102,42 +139,11 @@ export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
-    if (!hasLoggedUnwired) {
-      hasLoggedUnwired = true;
-      logBusEvent({
-        event: BUS_FILES_TOUCHED_EVENT,
-        outcome: "skipped_unwired",
-        cwd: normalizeFilePath(args.cwd),
-        reason: args.reason,
-      });
-    }
+    noteFilesTouchedBusUnwired(args);
     return;
   }
-  const busEmit = resolution.emit;
-
   try {
-    const payload: FilesTouchedPayload = {
-      v: BUS_FILES_TOUCHED_VERSION,
-      source: "choco-pi-lsp",
-      reason: args.reason,
-      paths: args.paths.map((p) => normalizeFilePath(p)),
-      cwd: normalizeFilePath(args.cwd),
-    };
-    if (args.fixes && args.fixes.length > 0) {
-      payload.fixes = args.fixes.map((f) => ({
-        ...f,
-        path: normalizeFilePath(f.path),
-      }));
-    }
-    busEmit(BUS_FILES_TOUCHED_EVENT, payload);
-    hasLoggedFailure = false;
-    logBusEvent({
-      event: BUS_FILES_TOUCHED_EVENT,
-      outcome: "emitted",
-      cwd: payload.cwd,
-      reason: args.reason,
-      fileCount: payload.paths.length,
-    });
+    emitFilesTouchedPayload(args, resolution.emit);
   } catch (err) {
     logBusEvent({
       event: BUS_FILES_TOUCHED_EVENT,
@@ -151,7 +157,7 @@ export function publishFilesTouched(args: PublishFilesTouchedArgs): void {
       hasLoggedFailure = true;
       recordStaleBusFailure(BUS_FILES_TOUCHED_EVENT, err);
       args.dbg?.(
-        `bus-publish: pilens:files:touched emit failed (further failures suppressed): ${err}`,
+        `bus-publish: pilens:files:touched emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }

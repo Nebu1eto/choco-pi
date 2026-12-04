@@ -1,4 +1,11 @@
 import { compile, str } from "@earendil-works/pi-schema";
+import {
+  isBigInt,
+  isBoolean,
+  isNumber,
+  isSymbol,
+  type RuntimeValue as HostValue,
+} from "@choco-pi/shared/runtime-values";
 
 const stringCheck = compile(str()).check;
 
@@ -52,10 +59,24 @@ export function isFunctionValue<Value>(value: Value): value is Value & CallableF
   return value instanceof Function;
 }
 
-export function parseRuntimeRecord<Value>(value: Value): RuntimeRecord | undefined {
-  if (Object(value) !== value || value instanceof Function || Array.isArray(value)) {
+export function parseRuntimeRecord(value: HostValue): RuntimeRecord | undefined {
+  if (
+    value === null ||
+    value === undefined ||
+    Object(value) !== value ||
+    value instanceof Function ||
+    Array.isArray(value)
+  ) {
     return undefined;
   }
-  // SAFETY: the object and array exclusions establish a string-keyed runtime property bag.
-  return value as Value & RuntimeRecord;
+  return value;
+}
+
+export function scalarText(value: HostValue): string {
+  if (value === undefined || value === null) return "";
+  if (isStringValue(value)) return value;
+  if (isNumber(value) || isBoolean(value) || isBigInt(value) || isSymbol(value)) {
+    return String(value);
+  }
+  return JSON.stringify(value) ?? "";
 }

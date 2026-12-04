@@ -19,8 +19,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {
@@ -47,16 +47,16 @@ class SingleModelProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return { models: [{ provider: "test", id: "model", name: "model" }] };
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve({ models: [{ provider: "test", id: "model", name: "model" }] });
   }
 
-  async getState(): Promise<PiState> {
-    return { thinkingLevel: "medium", model: { provider: "test", id: "model" } };
+  getState(): Promise<PiState> {
+    return Promise.resolve({ thinkingLevel: "medium", model: { provider: "test", id: "model" } });
   }
 }
 

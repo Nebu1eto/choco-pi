@@ -1,3 +1,5 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { compile, lit, nullable, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import { isBoolean, isFunction, isNumber, isString } from "@choco-pi/code-mode/value-guards";
@@ -13,13 +15,13 @@ type NativeItemValue =
   | (() => NativeItemValue)
   | null;
 
-function isPrimitiveBigInt<Value>(value: Value): boolean {
-  const boxed = Object(value);
+function isPrimitiveBigInt(value: BoundaryValue): boolean {
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof BigInt;
 }
 
-function isPrimitiveSymbol<Value>(value: Value): boolean {
-  const boxed = Object(value);
+function isPrimitiveSymbol(value: BoundaryValue): boolean {
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof Symbol;
 }
 
@@ -123,15 +125,30 @@ export interface WebSearchCallBlock {
   item: WebSearchCallItem;
 }
 
+export type NativeAssistantBlock = ImageGenerationCallBlock | WebSearchCallBlock;
+export type CodexAssistantBlock = AssistantMessage["content"][number] | NativeAssistantBlock;
+
+export function appendNativeAssistantBlock(
+  message: AssistantMessage,
+  block: NativeAssistantBlock,
+): void {
+  const content: CodexAssistantBlock[] = message.content;
+  content.push(block);
+}
+
+export function codexAssistantBlocks(message: AssistantMessage): readonly CodexAssistantBlock[] {
+  return message.content;
+}
+
 export type ImageDetail = "auto" | "high" | "original";
 
-export function encryptedOutputFromWebRunLike<T>(value: T): string | undefined {
+export function encryptedOutputFromWebRunLike(value: BoundaryValue): string | undefined {
   if (!hasEncryptedOutput(value)) return undefined;
   const encryptedOutput = value.encrypted_output;
   return isString(encryptedOutput) && encryptedOutput.trim() ? encryptedOutput : undefined;
 }
 
-export function encryptedWebRunOutputFromDetails<T>(details: T): string | undefined {
+export function encryptedWebRunOutputFromDetails(details: BoundaryValue): string | undefined {
   if (!hasWebRunDetails(details)) return undefined;
   return encryptedOutputFromWebRunLike(details.webRun);
 }
@@ -148,7 +165,9 @@ export function isWebSearchCallBlock<T extends { type: string }>(
   return webSearchBlockValidator.check(block);
 }
 
-export function sanitizeImageGenerationCallItem<T>(item: T): ImageGenerationCallItem | undefined {
+export function sanitizeImageGenerationCallItem(
+  item: BoundaryValue,
+): ImageGenerationCallItem | undefined {
   if (!imageGenerationCallValidator.check(item) || item.id === "" || item.status === "") {
     return undefined;
   }
@@ -162,7 +181,7 @@ export function sanitizeImageGenerationCallItem<T>(item: T): ImageGenerationCall
   return sanitized;
 }
 
-export function sanitizeWebSearchCallItem<T>(item: T): WebSearchCallItem | undefined {
+export function sanitizeWebSearchCallItem(item: BoundaryValue): WebSearchCallItem | undefined {
   if (!webSearchCallValidator.check(item) || item.id === "") return undefined;
   const sanitized: WebSearchCallItem = { type: "web_search_call", id: item.id };
   if (isString(item.status)) sanitized.status = item.status;
@@ -171,7 +190,7 @@ export function sanitizeWebSearchCallItem<T>(item: T): WebSearchCallItem | undef
   return sanitized;
 }
 
-export function imageDetailForResponses<T>(block: T): ImageDetail {
+export function imageDetailForResponses(block: BoundaryValue): ImageDetail {
   if (!hasImageDetail(block)) return "auto";
   return block.detail === "high" || block.detail === "original" ? block.detail : "auto";
 }

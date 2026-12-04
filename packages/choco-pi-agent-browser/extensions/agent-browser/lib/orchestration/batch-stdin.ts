@@ -1,14 +1,7 @@
-import { hasRuntimeType } from "../parsing.ts";
+import { arr, compile, str, unknown } from "@earendil-works/pi-schema";
+import { isString, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export type BatchCommandStep = [string, ...string[]];
-
-type BatchStdinValue =
-  | string
-  | number
-  | boolean
-  | null
-  | BatchStdinValue[]
-  | { [key: string]: BatchStdinValue };
 
 interface ParsedBatchCommandArgument {
   error?: string;
@@ -17,7 +10,7 @@ interface ParsedBatchCommandArgument {
 
 interface ParsedBatchStdin {
   error?: string;
-  steps?: BatchStdinValue[];
+  steps?: readonly RuntimeValue[];
 }
 
 interface ParsedUserBatchStdin {
@@ -25,9 +18,12 @@ interface ParsedUserBatchStdin {
   steps?: BatchCommandStep[];
 }
 
-function isStringToken(value: BatchStdinValue): value is string {
-  return hasRuntimeType(value, "string");
-}
+type BatchStepValidation = { error: string; ok: false } | { ok: true; step: BatchCommandStep };
+
+const isBatchStepList = compile(arr(unknown())).check;
+const isBatchCommandTokens = compile(arr(str(), { minItems: 1 })).check;
+
+export const isBatchTokenList = compile(arr(str())).check;
 
 const BATCH_STDIN_EXAMPLE =
   ' Example: { "args": ["batch"], "stdin": "[[\\"get\\",\\"title\\"],[\\"get\\",\\"url\\"]]" }';
@@ -64,36 +60,23 @@ export function parseBatchCommandArgument(command: string): ParsedBatchCommandAr
   return { step: [commandToken, ...args] };
 }
 
-function validateUserBatchStep(
-  step: BatchStdinValue,
-  index: number,
-): { error: string; ok: false } | { ok: true; step: BatchCommandStep } {
-  if (!Array.isArray(step)) {
-    return {
-      error: `agent_browser batch stdin step ${index} must be a non-empty array of string command tokens.${BATCH_STDIN_EXAMPLE}`,
-      ok: false,
-    };
+function describeInvalidBatchStep(step: RuntimeValue, index: number): string {
+  const prefix = `agent_browser batch stdin step ${index}`;
+  if (!isBatchStepList(step)) {
+    return `${prefix} must be a non-empty array of string command tokens.${BATCH_STDIN_EXAMPLE}`;
   }
   if (step.length === 0) {
-    return {
-      error: `agent_browser batch stdin step ${index} must not be empty.${BATCH_STDIN_EXAMPLE}`,
-      ok: false,
-    };
+    return `${prefix} must not be empty.${BATCH_STDIN_EXAMPLE}`;
   }
-  const invalidTokenIndex = step.findIndex((token) => !isStringToken(token));
-  if (invalidTokenIndex !== -1) {
-    return {
-      error: `agent_browser batch stdin step ${index} token ${invalidTokenIndex} must be a string.${BATCH_STDIN_EXAMPLE}`,
-      ok: false,
-    };
+  const invalidTokenIndex = step.findIndex((token) => !isString(token));
+  return `${prefix} token ${invalidTokenIndex} must be a string.${BATCH_STDIN_EXAMPLE}`;
+}
+
+function validateUserBatchStep(step: RuntimeValue, index: number): BatchStepValidation {
+  if (!isBatchCommandTokens(step)) {
+    return { error: describeInvalidBatchStep(step, index), ok: false };
   }
   const [command, ...args] = step;
-  if (!isStringToken(command) || !args.every(isStringToken)) {
-    return {
-      error: `agent_browser batch stdin step ${index} contains an invalid command token.${BATCH_STDIN_EXAMPLE}`,
-      ok: false,
-    };
-  }
   return { ok: true, step: [command, ...args] };
 }
 
@@ -101,20 +84,21 @@ export function parseBatchStdinJsonArray(stdin: string | undefined): ParsedBatch
   if (stdin === undefined) {
     return { steps: [] };
   }
+  let parsed: unknown;
   try {
-    const parsed: BatchStdinValue = JSON.parse(stdin);
-    if (!Array.isArray(parsed)) {
-      return {
-        error: `agent_browser batch stdin must be a JSON array of command steps.${BATCH_STDIN_EXAMPLE}`,
-      };
-    }
-    return { steps: parsed };
+    parsed = JSON.parse(stdin);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
       error: `agent_browser batch stdin could not be parsed as JSON: ${message}.${BATCH_STDIN_EXAMPLE}`,
     };
   }
+  if (!isBatchStepList(parsed)) {
+    return {
+      error: `agent_browser batch stdin must be a JSON array of command steps.${BATCH_STDIN_EXAMPLE}`,
+    };
+  }
+  return { steps: parsed };
 }
 
 export function parseUserBatchStdin(stdin: string | undefined): ParsedUserBatchStdin {

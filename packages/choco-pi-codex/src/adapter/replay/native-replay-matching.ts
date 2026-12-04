@@ -61,7 +61,7 @@ export function createCompactionSummaryAgentMessage(entry: NativeCompactionEntry
     summary: entry.summary,
     tokensBefore: entry.tokensBefore,
     timestamp: new Date(entry.timestamp).getTime(),
-  } as AgentMessage;
+  };
 }
 
 export function createReplaySlice(
@@ -180,51 +180,99 @@ export function findReplayMatch<TApi extends Api>(args: {
     serializationOptions: args.serializationOptions,
   });
 
-  for (const preCompactionKept of preCompactionVariants) {
-    for (const postCompactionTail of postCompactionVariants) {
-      const expectedBeforeTrailing: ResponsesInputItem[] = [
-        ...args.freshPreamble.leadingInput,
-        ...compactionSummaryInput,
-        ...preCompactionKept.input,
-        ...postCompactionTail.input,
-      ];
-      const originalPiReplayInput: ResponsesInputItem[] = [
-        ...expectedBeforeTrailing,
-        ...args.freshPreamble.trailingInput,
-      ];
-      const tailEndIndex = args.payloadInput.length - args.freshPreamble.trailingInput.length;
-      const prefixMatches = areEquivalentValues(
-        args.payloadInput.slice(0, expectedBeforeTrailing.length),
-        expectedBeforeTrailing,
-      );
-      const trailingMatches = areEquivalentValues(
-        args.payloadInput.slice(tailEndIndex),
-        args.freshPreamble.trailingInput,
-      );
-
-      if (prefixMatches && trailingMatches && tailEndIndex >= expectedBeforeTrailing.length) {
-        const actualPostCompactionTail = cloneResponsesInputSlice(
-          args.payloadInput.slice(
-            args.freshPreamble.leadingInput.length +
-              compactionSummaryInput.length +
-              preCompactionKept.input.length,
-            tailEndIndex,
-          ),
-        );
-        const extraPostCompactionTail = cloneResponsesInputSlice(
-          args.payloadInput.slice(expectedBeforeTrailing.length, tailEndIndex),
-        );
-        if (!actualPostCompactionTail || !extraPostCompactionTail) return undefined;
-        return {
-          originalPiReplayInput,
-          preCompactionKept,
-          postCompactionTail,
-          actualPostCompactionTail,
-          extraPostCompactionTail,
-        };
-      }
-    }
+  for (const [preCompactionKept, postCompactionTail] of variantPairs(
+    preCompactionVariants,
+    postCompactionVariants,
+  )) {
+    const candidate: ReplayCandidate = {
+      payloadInput: args.payloadInput,
+      freshPreamble: args.freshPreamble,
+      compactionSummaryInput,
+      preCompactionKept,
+      postCompactionTail,
+    };
+    const layout = expectedReplayLayout(candidate);
+    if (matchesReplayLayout(candidate, layout)) return buildReplayMatch(candidate, layout);
   }
 
   return undefined;
+}
+
+interface ReplayCandidate {
+  readonly payloadInput: readonly BoundaryValue[];
+  readonly freshPreamble: FreshAuthoritativePreamble;
+  readonly compactionSummaryInput: ResponsesInputItem[];
+  readonly preCompactionKept: ReplayMessageSet;
+  readonly postCompactionTail: ReplayMessageSet;
+}
+
+interface ReplayLayout {
+  readonly expectedBeforeTrailing: ResponsesInputItem[];
+  readonly originalPiReplayInput: ResponsesInputItem[];
+  readonly tailEndIndex: number;
+}
+
+function* variantPairs<Left, Right>(
+  lefts: readonly Left[],
+  rights: readonly Right[],
+): Generator<[Left, Right]> {
+  for (const left of lefts) {
+    for (const right of rights) yield [left, right];
+  }
+}
+
+function expectedReplayLayout(candidate: ReplayCandidate): ReplayLayout {
+  const { freshPreamble } = candidate;
+  const expectedBeforeTrailing: ResponsesInputItem[] = [
+    ...freshPreamble.leadingInput,
+    ...candidate.compactionSummaryInput,
+    ...candidate.preCompactionKept.input,
+    ...candidate.postCompactionTail.input,
+  ];
+  return {
+    expectedBeforeTrailing,
+    originalPiReplayInput: [...expectedBeforeTrailing, ...freshPreamble.trailingInput],
+    tailEndIndex: candidate.payloadInput.length - freshPreamble.trailingInput.length,
+  };
+}
+
+function matchesReplayLayout(candidate: ReplayCandidate, layout: ReplayLayout): boolean {
+  const { payloadInput, freshPreamble } = candidate;
+  const { expectedBeforeTrailing, tailEndIndex } = layout;
+  const prefixMatches = areEquivalentValues(
+    payloadInput.slice(0, expectedBeforeTrailing.length),
+    expectedBeforeTrailing,
+  );
+  const trailingMatches = areEquivalentValues(
+    payloadInput.slice(tailEndIndex),
+    freshPreamble.trailingInput,
+  );
+  return prefixMatches && trailingMatches && tailEndIndex >= expectedBeforeTrailing.length;
+}
+
+function buildReplayMatch(
+  candidate: ReplayCandidate,
+  layout: ReplayLayout,
+): ReplayMatch | undefined {
+  const { payloadInput, freshPreamble, preCompactionKept, postCompactionTail } = candidate;
+  const { expectedBeforeTrailing, tailEndIndex } = layout;
+  const actualPostCompactionTail = cloneResponsesInputSlice(
+    payloadInput.slice(
+      freshPreamble.leadingInput.length +
+        candidate.compactionSummaryInput.length +
+        preCompactionKept.input.length,
+      tailEndIndex,
+    ),
+  );
+  const extraPostCompactionTail = cloneResponsesInputSlice(
+    payloadInput.slice(expectedBeforeTrailing.length, tailEndIndex),
+  );
+  if (!actualPostCompactionTail || !extraPostCompactionTail) return undefined;
+  return {
+    originalPiReplayInput: layout.originalPiReplayInput,
+    preCompactionKept,
+    postCompactionTail,
+    actualPostCompactionTail,
+    extraPostCompactionTail,
+  };
 }

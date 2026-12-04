@@ -40,6 +40,122 @@ async function removeWithoutFollowing(target: string): Promise<void> {
   else await rm(target, { recursive: true, force: true });
 }
 
+type ProvenanceJournal = Awaited<ReturnType<typeof readProvenance>>;
+
+const USER_STATE_ENTRIES = ["agent", "lsp"];
+
+class Uninstallation {
+  readonly removed: string[] = [];
+  readonly kept: string[] = [];
+  private readonly installHome: string;
+  private readonly binLink: string | null;
+  private readonly purge: boolean;
+  private readonly log: UninstallLog;
+
+  constructor(installHome: string, binLink: string | null, options: UninstallOptions) {
+    this.installHome = installHome;
+    this.binLink = binLink;
+    this.purge = options.purge;
+    this.log = options.log;
+  }
+
+  get manifestFile(): string {
+    return path.join(this.installHome, "install.json");
+  }
+
+  async noteRejectedEntries(journal: ProvenanceJournal): Promise<void> {
+    for (const { entry, problem } of journal.rejected) {
+      if (await exists(entry))
+        this.kept.push(`${entry} (${PROVENANCE_NAME} entry refused: ${problem})`);
+      else this.log.warn(`ignoring ${PROVENANCE_NAME} entry ${JSON.stringify(entry)}: ${problem}`);
+    }
+  }
+
+  userStateTargets(): string[] {
+    if (!this.purge) return [];
+    const targets = USER_STATE_ENTRIES.map((entry) => path.join(this.installHome, entry));
+    const piHome = path.join(homedir(), ".pi");
+    for (const target of targets) {
+      if (isInsideOrSame(piHome, target))
+        throw new Error(`refusing to remove ${target}: it is under ${piHome}`);
+    }
+    return targets;
+  }
+
+  async removeBinLink(owned: readonly string[], launchers: readonly string[]): Promise<void> {
+    const binLink = this.binLink;
+    if (binLink === null || !owned.includes(binLink)) return;
+    for (const launcher of launchers) {
+      if (!(await isOurLink(binLink, launcher))) continue;
+      await rm(binLink, { force: true });
+      this.removed.push(binLink);
+      return;
+    }
+    if (await exists(binLink)) this.kept.push(`${binLink} (not a link to this launcher)`);
+  }
+
+  async removeOwnedEntries(owned: readonly string[]): Promise<void> {
+    const ordered = owned
+      .filter((entry) => entry !== this.binLink && entry !== this.manifestFile)
+      .toSorted((left, right) => right.length - left.length);
+    for (const target of ordered) await this.removeOwnedEntry(target);
+  }
+
+  private async removeOwnedEntry(target: string): Promise<void> {
+    const resolution = await resolveOwnedEntry(this.installHome, target);
+    if (resolution.kind === "missing") return;
+    if (resolution.kind === "refused") {
+      if (await exists(target)) this.kept.push(`${target} (not removed: ${resolution.problem})`);
+      return;
+    }
+    if (!(await exists(resolution.path))) return;
+    await removeWithoutFollowing(resolution.path);
+    this.removed.push(target);
+  }
+
+  async removeUserState(targets: readonly string[]): Promise<void> {
+    for (const target of targets) {
+      if (!(await exists(target))) continue;
+      await removeWithoutFollowing(target);
+      this.removed.push(target);
+    }
+  }
+
+  async removeRecords(): Promise<void> {
+    for (const file of [this.manifestFile, provenancePath(this.installHome)]) {
+      if (!(await exists(file))) continue;
+      await rm(file, { force: true });
+      this.removed.push(file);
+    }
+  }
+
+  async removeEmptyDirectories(): Promise<void> {
+    const directories = [path.join(this.installHome, "runtime")];
+    if (this.purge) directories.push(this.installHome);
+    for (const directory of directories) {
+      try {
+        await rmdir(directory);
+        this.removed.push(directory);
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  async noteKeptUserState(): Promise<void> {
+    if (this.purge) return;
+    for (const entry of USER_STATE_ENTRIES) {
+      const target = path.join(this.installHome, entry);
+      if (await exists(target)) this.kept.push(target);
+    }
+  }
+
+  report(): void {
+    for (const target of this.removed) this.log.info(`removed: ${target}`);
+    for (const target of this.kept) this.log.info(`kept: ${target}`);
+  }
+}
+
 export async function uninstall(options: UninstallOptions): Promise<void> {
   const { home, launcher, manifest, log } = options;
   if (manifest !== null && !(await samePath(manifest.home, home)))
@@ -47,76 +163,24 @@ export async function uninstall(options: UninstallOptions): Promise<void> {
   const installHome = manifest?.home ?? (await realpath(home));
   const binLink = manifest?.bin_link ?? null;
   const journal = await readProvenance(installHome, binLink);
-  const removed: string[] = [];
-  const kept: string[] = [];
-  for (const { entry, problem } of journal.rejected) {
-    if (await exists(entry)) kept.push(`${entry} (${PROVENANCE_NAME} entry refused: ${problem})`);
-    else log.warn(`ignoring ${PROVENANCE_NAME} entry ${JSON.stringify(entry)}: ${problem}`);
-  }
+  const run = new Uninstallation(installHome, binLink, options);
+  await run.noteRejectedEntries(journal);
   if (manifest === null && journal.accepted.length === 0) {
-    for (const target of kept) log.info(`kept: ${target}`);
+    for (const target of run.kept) log.info(`kept: ${target}`);
     throw new Error(`${home}/install.json is missing; nothing is recorded to uninstall`);
   }
   const owned = [...new Set([...(manifest?.created ?? []), ...journal.accepted])];
-  const piHome = path.join(homedir(), ".pi");
-  const purge = options.purge;
-  const userState = purge ? ["agent", "lsp"].map((entry) => path.join(installHome, entry)) : [];
-  for (const target of userState) {
-    if (isInsideOrSame(piHome, target))
-      throw new Error(`refusing to remove ${target}: it is under ${piHome}`);
-  }
+  const userState = run.userStateTargets();
   const installedLauncher = path.join(
     manifest?.app ?? path.join(installHome, "app"),
     "bin",
     "choco-pi",
   );
-  if (binLink !== null && owned.includes(binLink)) {
-    if ((await isOurLink(binLink, installedLauncher)) || (await isOurLink(binLink, launcher))) {
-      await rm(binLink, { force: true });
-      removed.push(binLink);
-    } else if (await exists(binLink)) {
-      kept.push(`${binLink} (not a link to this launcher)`);
-    }
-  }
-  const manifestFile = path.join(installHome, "install.json");
-  const ordered = owned
-    .filter((entry) => entry !== binLink && entry !== manifestFile)
-    .toSorted((left, right) => right.length - left.length);
-  for (const target of ordered) {
-    const resolution = await resolveOwnedEntry(installHome, target);
-    if (resolution.kind === "missing") continue;
-    if (resolution.kind === "refused") {
-      if (await exists(target)) kept.push(`${target} (not removed: ${resolution.problem})`);
-      continue;
-    }
-    if (!(await exists(resolution.path))) continue;
-    await removeWithoutFollowing(resolution.path);
-    removed.push(target);
-  }
-  for (const target of userState) {
-    if (!(await exists(target))) continue;
-    await removeWithoutFollowing(target);
-    removed.push(target);
-  }
-  for (const file of [manifestFile, provenancePath(installHome)]) {
-    if (!(await exists(file))) continue;
-    await rm(file, { force: true });
-    removed.push(file);
-  }
-  for (const directory of [path.join(installHome, "runtime"), ...(purge ? [installHome] : [])]) {
-    try {
-      await rmdir(directory);
-      removed.push(directory);
-    } catch {
-      continue;
-    }
-  }
-  if (!purge) {
-    for (const entry of ["agent", "lsp"]) {
-      const target = path.join(installHome, entry);
-      if (await exists(target)) kept.push(target);
-    }
-  }
-  for (const target of removed) log.info(`removed: ${target}`);
-  for (const target of kept) log.info(`kept: ${target}`);
+  await run.removeBinLink(owned, [installedLauncher, launcher]);
+  await run.removeOwnedEntries(owned);
+  await run.removeUserState(userState);
+  await run.removeRecords();
+  await run.removeEmptyDirectories();
+  await run.noteKeptUserState();
+  run.report();
 }

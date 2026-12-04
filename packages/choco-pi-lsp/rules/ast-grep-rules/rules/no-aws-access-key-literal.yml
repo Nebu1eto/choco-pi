@@ -22,9 +22,9 @@ note: |-
     the opening quote.
   - The total length check (4 prefix + 16 chars = 20) matches the
     AWS access key canonical format.
-ast-grep-essentials: true
 metadata:
   sonar: S7625
+  ast-grep-essentials: true
 rule:
   kind: string
   regex: '^"(AKIA|ASIA)[A-Z0-9]{16}"$'

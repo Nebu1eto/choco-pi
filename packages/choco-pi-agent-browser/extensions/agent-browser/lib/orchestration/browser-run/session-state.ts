@@ -37,7 +37,13 @@ import {
   isSessionTabPostCommandCorrectionExcludedCommand,
 } from "../../command-taxonomy.ts";
 import { chooseOpenResultTabCorrection, type OpenResultTabCorrection } from "../../runtime.ts";
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "../../parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../../parsing.ts";
 import { getUpstreamEffectiveBatchSteps, parseUserBatchStdin } from "../batch-stdin.ts";
 import type {
   AboutBlankSessionMismatch,
@@ -137,7 +143,7 @@ export function buildSessionDetailFields(
   return fields;
 }
 
-export function buildManagedSessionOutcome(options: {
+interface ManagedSessionOutcomeOptions {
   activeAfter: boolean;
   activeBefore: boolean;
   attemptedSessionName?: string;
@@ -149,65 +155,91 @@ export function buildManagedSessionOutcome(options: {
   replacedSessionNamespace?: string;
   sessionMode: "auto" | "fresh";
   succeeded: boolean;
-}): ManagedSessionOutcome | undefined {
-  const {
-    activeAfter,
-    activeBefore,
-    attemptedSessionName,
-    command,
-    currentSessionName,
-    currentSessionNamespace,
-    previousSessionName,
-    replacedSessionName,
-    replacedSessionNamespace,
-    sessionMode,
-    succeeded,
-  } = options;
-  if (!attemptedSessionName) return undefined;
-  let status: ManagedSessionOutcome["status"];
-  let summary: string;
-  if (isCloseCommand(command)) {
-    status = succeeded ? "closed" : activeBefore ? "preserved" : "abandoned";
-    summary = succeeded
-      ? `Managed session ${attemptedSessionName} was closed.`
-      : activeBefore
-        ? `Managed session close failed; previous managed session ${previousSessionName} remains current.`
-        : `Managed session close failed; no managed session is active.`;
-  } else if (succeeded) {
-    if (replacedSessionName) {
-      status = "replaced";
-      summary = `Managed session ${replacedSessionName} was replaced by ${currentSessionName}.`;
-    } else if (!activeBefore && activeAfter) {
-      status = "created";
-      summary = `Managed session ${currentSessionName} is now current.`;
-    } else {
-      status = "unchanged";
-      summary = `Managed session ${currentSessionName} remains current.`;
-    }
-  } else if (activeBefore) {
-    status = "preserved";
-    summary =
-      sessionMode === "fresh" && attemptedSessionName !== previousSessionName
-        ? `Fresh managed session ${attemptedSessionName} failed before becoming current; previous managed session ${previousSessionName} was preserved.`
-        : `Managed session call failed; previous managed session ${previousSessionName} was preserved.`;
-  } else {
-    status = "abandoned";
-    summary =
+}
+
+type ManagedSessionTransition = Pick<ManagedSessionOutcome, "status" | "summary">;
+
+function describeManagedSessionCloseTransition(
+  options: ManagedSessionOutcomeOptions,
+  attemptedSessionName: string,
+): ManagedSessionTransition {
+  if (options.succeeded)
+    return { status: "closed", summary: `Managed session ${attemptedSessionName} was closed.` };
+  if (options.activeBefore)
+    return {
+      status: "preserved",
+      summary: `Managed session close failed; previous managed session ${options.previousSessionName} remains current.`,
+    };
+  return {
+    status: "abandoned",
+    summary: "Managed session close failed; no managed session is active.",
+  };
+}
+
+function describeSucceededManagedSessionTransition(
+  options: ManagedSessionOutcomeOptions,
+): ManagedSessionTransition {
+  const { currentSessionName, replacedSessionName } = options;
+  if (replacedSessionName)
+    return {
+      status: "replaced",
+      summary: `Managed session ${replacedSessionName} was replaced by ${currentSessionName}.`,
+    };
+  if (!options.activeBefore && options.activeAfter)
+    return { status: "created", summary: `Managed session ${currentSessionName} is now current.` };
+  return { status: "unchanged", summary: `Managed session ${currentSessionName} remains current.` };
+}
+
+function describeFailedManagedSessionTransition(
+  options: ManagedSessionOutcomeOptions,
+  attemptedSessionName: string,
+): ManagedSessionTransition {
+  const { previousSessionName, sessionMode } = options;
+  if (options.activeBefore)
+    return {
+      status: "preserved",
+      summary:
+        sessionMode === "fresh" && attemptedSessionName !== previousSessionName
+          ? `Fresh managed session ${attemptedSessionName} failed before becoming current; previous managed session ${previousSessionName} was preserved.`
+          : `Managed session call failed; previous managed session ${previousSessionName} was preserved.`,
+    };
+  return {
+    status: "abandoned",
+    summary:
       sessionMode === "fresh"
         ? `Fresh managed session ${attemptedSessionName} failed before becoming current; no previous managed session was active, so no managed session is current.`
-        : `Managed session call failed before any managed session became current.`;
-  }
+        : "Managed session call failed before any managed session became current.",
+  };
+}
+
+function describeManagedSessionTransition(
+  options: ManagedSessionOutcomeOptions,
+  attemptedSessionName: string,
+): ManagedSessionTransition {
+  if (isCloseCommand(options.command))
+    return describeManagedSessionCloseTransition(options, attemptedSessionName);
+  return options.succeeded
+    ? describeSucceededManagedSessionTransition(options)
+    : describeFailedManagedSessionTransition(options, attemptedSessionName);
+}
+
+export function buildManagedSessionOutcome(
+  options: ManagedSessionOutcomeOptions,
+): ManagedSessionOutcome | undefined {
+  const { attemptedSessionName, currentSessionNamespace } = options;
+  if (!attemptedSessionName) return undefined;
+  const { status, summary } = describeManagedSessionTransition(options, attemptedSessionName);
   const outcome: ManagedSessionOutcome = {
-    activeAfter,
-    activeBefore,
+    activeAfter: options.activeAfter,
+    activeBefore: options.activeBefore,
     attemptedSessionName,
-    currentSessionName,
-    previousSessionName,
-    replacedSessionName,
-    replacedSessionNamespace,
-    sessionMode,
+    currentSessionName: options.currentSessionName,
+    previousSessionName: options.previousSessionName,
+    replacedSessionName: options.replacedSessionName,
+    replacedSessionNamespace: options.replacedSessionNamespace,
+    sessionMode: options.sessionMode,
     status,
-    succeeded,
+    succeeded: options.succeeded,
     summary,
   };
   if (currentSessionNamespace) outcome.currentSessionNamespace = currentSessionNamespace;
@@ -832,7 +864,7 @@ export function unwrapPinnedSessionBatchEnvelope(options: {
   };
 }
 
-export async function runSessionCommandData(options: {
+interface SessionCommandOptions {
   args: string[];
   cwd: string;
   allowManagedSessionTarget?: boolean;
@@ -843,58 +875,74 @@ export async function runSessionCommandData(options: {
   stdin?: string;
   throwOnFailure?: boolean;
   timeoutMs?: number;
-}): Promise<BrowserSessionData> {
-  const {
-    allowManagedSessionTarget,
-    args,
-    cwd,
-    namespace,
-    pinNamespace,
-    sessionName,
-    signal,
-    stdin,
-    throwOnFailure,
-    timeoutMs,
-  } = options;
-  if (!sessionName) return undefined;
+}
 
-  const processArgs = ["--json"];
-  if (namespace !== undefined || pinNamespace) processArgs.push("--namespace", namespace ?? "");
-  processArgs.push("--session", sessionName, ...args);
+type SessionCommandProcessResult = Awaited<ReturnType<typeof runAgentBrowserProcess>>;
+type SessionCommandEnvelope = Awaited<ReturnType<typeof parseAgentBrowserEnvelope>>;
+
+function buildSessionCommandArgs(options: SessionCommandOptions, sessionName: string): string[] {
+  const namespaceArgs =
+    options.namespace !== undefined || options.pinNamespace
+      ? ["--namespace", options.namespace ?? ""]
+      : [];
+  return ["--json", ...namespaceArgs, "--session", sessionName, ...options.args];
+}
+
+function describeSessionCommandProcessFailure(
+  processResult: SessionCommandProcessResult,
+): string | undefined {
+  if (processResult.aborted) return "agent-browser command was aborted";
+  if (processResult.spawnError) return "agent-browser process could not start";
+  return processResult.exitCode !== 0
+    ? `agent-browser process exited with code ${processResult.exitCode}`
+    : undefined;
+}
+
+function describeSessionCommandEnvelopeFailure(parsed: SessionCommandEnvelope): string | undefined {
+  if (parsed.parseError) return "agent-browser returned invalid structured output";
+  return parsed.envelope?.success === false ? "agent-browser reported failure" : undefined;
+}
+
+function throwWhenFailureIsFatal(message: string, throwOnFailure: boolean | undefined): void {
+  if (throwOnFailure) throw new Error(message);
+}
+
+async function readSessionCommandData(
+  processResult: SessionCommandProcessResult,
+  throwOnFailure: boolean | undefined,
+): Promise<BrowserSessionData> {
+  const processFailure = describeSessionCommandProcessFailure(processResult);
+  if (processFailure) {
+    throwWhenFailureIsFatal(processFailure, throwOnFailure);
+    return undefined;
+  }
+  const parsed = await parseAgentBrowserEnvelope({
+    stdout: processResult.stdout,
+    stdoutPath: processResult.stdoutSpillPath,
+  });
+  const envelopeFailure = describeSessionCommandEnvelopeFailure(parsed);
+  if (envelopeFailure) {
+    throwWhenFailureIsFatal(envelopeFailure, throwOnFailure);
+    return undefined;
+  }
+  return parsed.envelope?.data;
+}
+
+export async function runSessionCommandData(
+  options: SessionCommandOptions,
+): Promise<BrowserSessionData> {
+  const { sessionName } = options;
+  if (!sessionName) return undefined;
   const processResult = await runAgentBrowserProcess({
-    allowManagedSessionTarget,
-    args: processArgs,
-    cwd,
-    signal,
-    stdin,
-    timeoutMs,
+    allowManagedSessionTarget: options.allowManagedSessionTarget,
+    args: buildSessionCommandArgs(options, sessionName),
+    cwd: options.cwd,
+    signal: options.signal,
+    stdin: options.stdin,
+    timeoutMs: options.timeoutMs,
   });
   try {
-    if (processResult.aborted || processResult.spawnError || processResult.exitCode !== 0) {
-      if (throwOnFailure) {
-        const reason = processResult.aborted
-          ? "command was aborted"
-          : processResult.spawnError
-            ? "process could not start"
-            : `process exited with code ${processResult.exitCode}`;
-        throw new Error(`agent-browser ${reason}`);
-      }
-      return undefined;
-    }
-    const parsed = await parseAgentBrowserEnvelope({
-      stdout: processResult.stdout,
-      stdoutPath: processResult.stdoutSpillPath,
-    });
-    if (parsed.parseError || parsed.envelope?.success === false) {
-      if (throwOnFailure)
-        throw new Error(
-          parsed.parseError
-            ? "agent-browser returned invalid structured output"
-            : "agent-browser reported failure",
-        );
-      return undefined;
-    }
-    return parsed.envelope?.data;
+    return await readSessionCommandData(processResult, options.throwOnFailure);
   } finally {
     if (processResult.stdoutSpillPath) {
       await rm(processResult.stdoutSpillPath, { force: true }).catch(() => undefined);
@@ -918,7 +966,7 @@ export async function collectOpenResultTabCorrection(options: {
     sessionName,
     signal,
   });
-  if (!isRecord(tabData) || !Array.isArray(tabData.tabs)) {
+  if (!isRecord(tabData) || !isRuntimeArray(tabData.tabs)) {
     return undefined;
   }
   const tabs = tabData.tabs.filter(isRecord).map((tab, index) => ({
@@ -933,7 +981,7 @@ export async function collectOpenResultTabCorrection(options: {
 }
 
 function mapTabData(tabData: BrowserSessionData): MappedSessionTab[] | undefined {
-  if (!isRecord(tabData) || !Array.isArray(tabData.tabs)) return undefined;
+  if (!isRecord(tabData) || !isRuntimeArray(tabData.tabs)) return undefined;
   return tabData.tabs.filter(isRecord).map((tab, index) => ({
     active: tab.active === true,
     index: hasRuntimeType(tab.index, "number") ? tab.index : index,
@@ -1160,6 +1208,16 @@ export function buildElectronLifecycleNextActions(
   );
 }
 
+function formatPidLiveness(pidAlive: boolean | undefined): string {
+  if (pidAlive === undefined) return "";
+  return pidAlive ? ", pid alive" : ", pid dead";
+}
+
+export function formatElectronLaunchLiveness(status: ElectronLaunchStatus): string {
+  const portLiveness = status.portAlive ? "debug port alive" : "debug port dead";
+  return `${portLiveness}${formatPidLiveness(status.pidAlive)}`;
+}
+
 export function buildElectronPostCommandHealthDiagnostic(options: {
   command?: string;
   record: ElectronLaunchRecord;
@@ -1177,7 +1235,7 @@ export function buildElectronPostCommandHealthDiagnostic(options: {
   if (!reason) return undefined;
   const nextActions = buildElectronLifecycleNextActions(options.record);
   const commandText = options.command ? `${options.command} command` : "command";
-  const statusText = `${options.status.portAlive ? "debug port alive" : "debug port dead"}${options.status.pidAlive === undefined ? "" : options.status.pidAlive ? ", pid alive" : ", pid dead"}`;
+  const statusText = formatElectronLaunchLiveness(options.status);
   const summary = `Electron lifecycle warning: ${commandText} completed, but launch ${options.record.launchId} is no longer healthy (${statusText}).`;
   return {
     appName: options.record.appName,
@@ -1200,7 +1258,7 @@ export function formatElectronPostCommandHealthText(
   if (diagnostic.target?.url)
     lines.push(`Current browser session target: ${diagnostic.target.url}.`);
   lines.push(
-    `Status: ${diagnostic.status.portAlive ? "debug port alive" : "debug port dead"}${diagnostic.status.pidAlive === undefined ? "" : diagnostic.status.pidAlive ? ", pid alive" : ", pid dead"}; ${diagnostic.status.targets.length} CDP target(s).`,
+    `Status: ${formatElectronLaunchLiveness(diagnostic.status)}; ${diagnostic.status.targets.length} CDP target(s).`,
   );
   lines.push(
     `Next: run electron.status/electron.probe with launch_id ${diagnostic.launchId}, cleanup the wrapper-owned launch if dead, or relaunch the app.`,

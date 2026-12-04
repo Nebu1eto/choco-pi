@@ -6,7 +6,15 @@ import { isSensitivePath } from "../profile/extensions/lib/changes/sensitive.ts"
 import { inlineList, inlineMarkdown } from "../profile/extensions/diff/ui/format.ts";
 import type { DiffSource, DiffStoreState } from "../profile/extensions/lib/changes/git/model.ts";
 import { COPY_KEY } from "../profile/extensions/lib/changes/view/keys.ts";
-import { file, flush, harness, hunk, snapshot, textBody } from "./diff-actions-fakes.ts";
+import {
+  file,
+  flush,
+  harness,
+  hunk,
+  snapshot,
+  textBody,
+  type DiffHarness,
+} from "./diff-actions-fakes.ts";
 
 const TREE_1 = "1111111111111111111111111111111111111111";
 const TREE_2 = "2222222222222222222222222222222222222222";
@@ -15,14 +23,14 @@ const TURNS: TurnCheckpointInfo[] = [
   { turn: 2, tree: TREE_2, checkpointTurnIndex: 0, prompt: "fix the parser please" },
 ];
 
-async function openFocused(h: ReturnType<typeof harness>) {
+async function openFocused(h: DiffHarness) {
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   assert.ok(h.tui.paneFocused(), "the pane has focus");
 }
 
 test("s cycles session, uncommitted, latest turn, branch base; the header names the comparison", async () => {
-  const h = harness({ turns: TURNS });
+  const h = await harness({ turns: TURNS });
   await openFocused(h);
   h.store().ready(1, [file("src/a.ts")]);
   assert.match(h.header(), /Session changes|Uncommitted changes/);
@@ -50,7 +58,7 @@ test("s cycles session, uncommitted, latest turn, branch base; the header names 
 });
 
 test("/diff source turn picks a turn or says no checkpoint exists and keeps the source", async () => {
-  const h = harness({ turns: TURNS });
+  const h = await harness({ turns: TURNS });
   await openFocused(h);
   await h.run("source turn 1");
   assert.equal(h.store().sources.at(-1)?.kind, "since-checkpoint");
@@ -60,7 +68,7 @@ test("/diff source turn picks a turn or says no checkpoint exists and keeps the 
   assert.equal(h.store().sources.length, before, "unknown turn keeps the source");
   assert.match(h.header(), /Turn 7 has no checkpoint/);
 
-  const empty = harness({ turns: [] });
+  const empty = await harness({ turns: [] });
   await openFocused(empty);
   await empty.run("source turn");
   assert.equal(empty.store().sources.length, 0, "no source change");
@@ -74,7 +82,7 @@ test("/diff source turn picks a turn or says no checkpoint exists and keeps the 
 });
 
 test("a on a file inserts its @ mention, keeps typed text, returns focus, sends nothing", async () => {
-  const h = harness({ editorText: "Why did this change?" });
+  const h = await harness({ editorText: "Why did this change?" });
   await openFocused(h);
   h.store().ready(1, [file("src/a.ts"), file("docs/my notes.md")]);
   h.tui.input("a");
@@ -87,7 +95,7 @@ test("a on a file inserts its @ mention, keeps typed text, returns focus, sends 
 });
 
 test("a on a short hunk inserts the range and a fenced diff; a long hunk only the range", async () => {
-  const h = harness({ editorText: "" });
+  const h = await harness({ editorText: "" });
   await openFocused(h);
   const short = hunk("h-short", 3, [" keep", "-old", "+new", " tail"]);
   const longBody = Array.from({ length: 61 }, (_, index) => `+line ${index}`);
@@ -113,7 +121,7 @@ test("a on a short hunk inserts the range and a fenced diff; a long hunk only th
 });
 
 test("a on selected lines inserts their range and only those lines", async () => {
-  const h = harness({ editorText: "" });
+  const h = await harness({ editorText: "" });
   await openFocused(h);
   const short = hunk("h-short", 3, [" keep", "-old", "+new", " tail"]);
   h.store().bodies.set("src/a.ts", textBody("src/a.ts", [short]));
@@ -164,7 +172,7 @@ test("sensitive files: every pattern matches and ordinary names do not", () => {
 
 test("sensitive files: ask inserts only the path and the body stays hidden until v", async () => {
   for (const path of [".env", "home/.ssh/id_rsa", "config/AWS_Credentials.ini"]) {
-    const h = harness();
+    const h = await harness();
     await openFocused(h);
     const secretHunk = hunk(`h-${path}`, 1, ["+TOKEN=hunter2"]);
     h.store().bodies.set(path, textBody(path, [secretHunk]));
@@ -198,7 +206,7 @@ test("sensitive files: ask inserts only the path and the body stays hidden until
 });
 
 test("v shows a sensitive body for this pane only: a reopened pane hides it again", async () => {
-  const h = harness();
+  const h = await harness();
   await openFocused(h);
   h.store().bodies.set(".env", textBody(".env", [hunk("h", 1, ["+A=1"])]));
   h.store().ready(1, [file(".env")]);
@@ -222,36 +230,50 @@ function memoryIo(): PrefsIo & { files: Map<string, string> } {
   const files = new Map<string, string>();
   return {
     files,
-    read: async (path) => files.get(path),
-    write: async (path, contents) => {
+    read: (path) => Promise.resolve(files.get(path)),
+    write: (path, contents) => {
       files.set(path, contents);
+      return Promise.resolve();
     },
   };
 }
 
-test("notes follow their hunk across a refresh; a asks about them all at once and they are cleared", async () => {
-  const io = memoryIo();
-  const h = harness({ notesIo: io, editorText: "Before:" });
-  await openFocused(h);
-  const original = hunk("h-a", 3, [" keep", "+added"]);
-  h.store().bodies.set("src/a.ts", textBody("src/a.ts", [original]));
-  h.store().ready(1, [file("src/a.ts"), file("src/b.ts")]);
+const NOTES_FILE = "/scratch/diff-notes/session.json";
+
+type MemoryIo = ReturnType<typeof memoryIo>;
+
+function noteCount(h: DiffHarness): number | undefined {
+  return h.probe.session()?.notes?.notes.length;
+}
+
+async function persistedNotes(h: DiffHarness, io: MemoryIo): Promise<string> {
+  await h.probe.session()?.notes?.flush();
+  return io.files.get(NOTES_FILE) ?? "";
+}
+
+function submitNote(h: DiffHarness, text: string): void {
+  h.tui.type(text);
+  h.tui.input("\r");
+}
+
+function showHunksOfA(h: DiffHarness, revision: number, hunks: Parameters<typeof textBody>[1]) {
+  h.store().bodies.set("src/a.ts", textBody("src/a.ts", hunks));
+  h.store().ready(revision, [file("src/a.ts"), file("src/b.ts")]);
+}
+
+async function noteTheFirstHunk(h: DiffHarness, io: MemoryIo): Promise<void> {
   h.tui.input("n");
   await flush();
   h.tui.input("c");
   assert.match(h.header(), /Note on src\/a\.ts lines 3-4/);
-  h.tui.type("check the bounds");
-  h.tui.input("\r");
-  assert.equal(h.probe.session()?.notes?.notes.length, 1);
+  submitNote(h, "check the bounds");
+  assert.equal(noteCount(h), 1);
   assert.match(h.body(), /✎1/, "marker on the file row");
   assert.match(h.body(), /✎ check the bounds/);
-  await h.probe.session()?.notes?.flush();
-  assert.match(io.files.get("/scratch/diff-notes/session.json") ?? "", /check the bounds/);
+  assert.match(await persistedNotes(h, io), /check the bounds/);
+}
 
-  const moved = { ...original, newStart: 10, oldStart: 10, header: "@@ -10,1 +10,2 @@" };
-  h.store().bodies.set("src/a.ts", textBody("src/a.ts", [moved]));
-  h.store().ready(2, [file("src/a.ts"), file("src/b.ts")]);
-  await flush();
+async function assertAskSendsTheMovedNoteAndClearsIt(h: DiffHarness, io: MemoryIo) {
   assert.match(h.body(), /✎ check the bounds/);
   assert.doesNotMatch(h.body(), /outdated/);
   assert.equal(h.tui.paneFocused(), true);
@@ -263,49 +285,67 @@ test("notes follow their hunk across a refresh; a asks about them all at once an
   assert.doesNotMatch(h.editor.text, /```diff/u, "the notes, not the cursor's hunk");
   assert.equal(h.tui.paneFocused(), false, "focus returned; nothing sent");
   assert.match(h.header(), /1 note put in the editor and cleared from the pane/);
-  assert.equal(h.probe.session()?.notes?.notes.length, 0, "asked about: the pane keeps none");
+  assert.equal(noteCount(h), 0, "asked about: the pane keeps none");
   assert.doesNotMatch(h.body(), /✎/);
-  await h.probe.session()?.notes?.flush();
-  assert.match(io.files.get("/scratch/diff-notes/session.json") ?? "", /"notes":\[\]/);
+  assert.match(await persistedNotes(h, io), /"notes":\[\]/);
+}
 
+async function assertAskWithoutNotesSendsTheHunk(h: DiffHarness): Promise<void> {
   h.editor.text = "";
   await h.run("focus");
   h.tui.input("a");
   assert.match(h.editor.text, /^@src\/a\.ts lines 10-11\n```diff\n/u);
+}
 
+async function assertAnOutdatedNoteIsStillSent(h: DiffHarness): Promise<void> {
   await h.run("focus");
   h.tui.input("c");
-  h.tui.type("check the bounds");
-  h.tui.input("\r");
+  submitNote(h, "check the bounds");
   assert.match(
     h.header(),
     /Note added on src\/a\.ts lines 10-11\. Press a to put the notes in the editor/,
   );
-  h.store().bodies.set("src/a.ts", textBody("src/a.ts", [hunk("h-other", 10, ["+rewritten"])]));
-  h.store().ready(3, [file("src/a.ts"), file("src/b.ts")]);
+  showHunksOfA(h, 3, [hunk("h-other", 10, ["+rewritten"])]);
   await flush();
   assert.match(h.body(), /✎ \(outdated, was lines 10-11\) check the bounds/);
   h.editor.text = "";
   await h.run("notes send");
   assert.match(h.editor.text, /@src\/a\.ts lines 10-11 \(outdated\b[^)]*\).*check the bounds/u);
-  assert.equal(h.probe.session()?.notes?.notes.length, 0, "the command clears them too");
+  assert.equal(noteCount(h), 0, "the command clears them too");
+}
 
+async function assertNotesClearDropsTheNotes(h: DiffHarness, io: MemoryIo): Promise<void> {
   await h.run("focus");
   h.tui.input("n");
   await flush();
   h.tui.input("c");
-  h.tui.type("dropped");
-  h.tui.input("\r");
-  assert.equal(h.probe.session()?.notes?.notes.length, 1);
+  submitNote(h, "dropped");
+  assert.equal(noteCount(h), 1);
   await h.run("notes clear");
-  assert.equal(h.probe.session()?.notes?.notes.length, 0);
+  assert.equal(noteCount(h), 0);
   assert.doesNotMatch(h.body(), /dropped/);
-  await h.probe.session()?.notes?.flush();
-  assert.match(io.files.get("/scratch/diff-notes/session.json") ?? "", /"notes":\[\]/);
+  assert.match(await persistedNotes(h, io), /"notes":\[\]/);
+}
+
+test("notes follow their hunk across a refresh; a asks about them all at once and they are cleared", async () => {
+  const io = memoryIo();
+  const h = await harness({ notesIo: io, editorText: "Before:" });
+  await openFocused(h);
+  const original = hunk("h-a", 3, [" keep", "+added"]);
+  showHunksOfA(h, 1, [original]);
+  await noteTheFirstHunk(h, io);
+
+  const moved = { ...original, newStart: 10, oldStart: 10, header: "@@ -10,1 +10,2 @@" };
+  showHunksOfA(h, 2, [moved]);
+  await flush();
+  await assertAskSendsTheMovedNoteAndClearsIt(h, io);
+  await assertAskWithoutNotesSendsTheHunk(h);
+  await assertAnOutdatedNoteIsStillSent(h);
+  await assertNotesClearDropsTheNotes(h, io);
 });
 
 test("several notes go as one message; C is no key; a note on a file that left the list is still asked about", async () => {
-  const h = harness({ editorText: "" });
+  const h = await harness({ editorText: "" });
   await openFocused(h);
   h.store().bodies.set("src/a.ts", textBody("src/a.ts", [hunk("h-a", 3, ["+one"])]));
   h.store().bodies.set("src/b.ts", textBody("src/b.ts", [hunk("h-b", 7, ["+two"])]));
@@ -345,7 +385,7 @@ test("several notes go as one message; C is no key; a note on a file that left t
 });
 
 test("c without a selected hunk explains how; Esc cancels a note", async () => {
-  const h = harness();
+  const h = await harness();
   await openFocused(h);
   h.store().bodies.set("src/a.ts", textBody("src/a.ts", [hunk("h", 1, ["+x"])]));
   h.store().ready(1, [file("src/a.ts")]);
@@ -361,7 +401,7 @@ test("c without a selected hunk explains how; Esc cancels a note", async () => {
 });
 
 test("R and /diff review put the /review instruction for the current source in the editor", async () => {
-  const h = harness({ turns: TURNS, editorText: "" });
+  const h = await harness({ turns: TURNS, editorText: "" });
   await openFocused(h);
   h.store().ready(1, [file("src/a.ts")]);
   h.tui.input("R");
@@ -377,7 +417,7 @@ test("R and /diff review put the /review instruction for the current source in t
 });
 
 test("? toggles the key list; the focused hint mentions it", async () => {
-  const h = harness();
+  const h = await harness();
   await openFocused(h);
   h.store().ready(1, [file("src/a.ts")]);
   assert.match(h.header(), /\? help/);
@@ -410,7 +450,7 @@ test("← and → step through each turn's changes alone, with the whole session
       through: { turn: 4, prompt: "make it faster" },
     },
   ];
-  const h = harness({ turns });
+  const h = await harness({ turns });
   await openFocused(h);
   h.store().ready(1, [file("src/a.ts")]);
   const before = h.store().sources.length;
@@ -475,7 +515,7 @@ test("← and → step through each turn's changes alone, with the whole session
 
 test("a turn shown alone stays on its own changes when later prompts run", async () => {
   const turns: TurnCheckpointInfo[] = [...TURNS];
-  const h = harness({ turns });
+  const h = await harness({ turns });
   await openFocused(h);
   h.tui.input(LEFT);
   assert.equal(h.store().sources.at(-1)?.kind, "since-checkpoint");
@@ -483,7 +523,7 @@ test("a turn shown alone stays on its own changes when later prompts run", async
   await h.fire("tool_execution_end", { toolName: "edit" });
   assert.equal(h.store().sources.length, shown, "nothing changed: the source is kept");
 
-  turns[1] = { ...TURNS[1]!, through: { turn: 3, prompt: "and the tests" } };
+  turns[1] = { ...TURNS[1], through: { turn: 3, prompt: "and the tests" } };
   await h.fire("turn_start", {});
   assert.deepEqual(h.store().sources.at(-1), {
     kind: "since-checkpoint",
@@ -511,7 +551,7 @@ test("a turn shown alone stays on its own changes when later prompts run", async
 });
 
 test("without a checkpoint ← says so and keeps the source", async () => {
-  const h = harness();
+  const h = await harness();
   await openFocused(h);
   const before = h.store().sources.length;
   h.tui.input(LEFT);
@@ -543,7 +583,7 @@ test("the plain and Markdown lists name a turn shown alone as changes in it", ()
 });
 
 test("a on a line of an earlier turn says which state of the file its number is of", async () => {
-  const h = harness({ turns: TURNS, editorText: "" });
+  const h = await harness({ turns: TURNS, editorText: "" });
   await openFocused(h);
   h.tui.input(LEFT);
   h.tui.input(LEFT);
@@ -563,7 +603,7 @@ test("a on a line of an earlier turn says which state of the file its number is 
 
 test("a poll that lists a new prompt's edits moves the turn shown alone onto its own changes first", async () => {
   const turns: TurnCheckpointInfo[] = [...TURNS];
-  const h = harness({ turns });
+  const h = await harness({ turns });
   await openFocused(h);
   h.tui.input(LEFT);
   const newest = h.store().sources.at(-1);
@@ -582,7 +622,7 @@ test("a poll that lists a new prompt's edits moves the turn shown alone onto its
 const COPY = COPY_KEY.key === "super+c" ? "\u001b[99;9u" : "\u0003";
 
 async function copyHarness(options: Parameters<typeof harness>[0] = {}) {
-  const h = harness({ editorText: "draft", ...options });
+  const h = await harness({ editorText: "draft", ...options });
   await openFocused(h);
   const change = hunk("h-copy", 3, [" keep", "-\told value", "+\tnew value", "+  second"]);
   h.store().bodies.set("src/a.ts", textBody("src/a.ts", [change]));
@@ -593,7 +633,7 @@ async function copyHarness(options: Parameters<typeof harness>[0] = {}) {
 test("the copy key copies the selected lines as code and a hunk as a diff; the editor is untouched", async () => {
   const { h, change } = await copyHarness();
   h.tui.input(COPY);
-  assert.deepEqual(h.copied, [], "a file's row has no text");
+  assert.equal(h.copied.length, 0, "a file's row has no text");
   assert.match(h.header(), /Nothing to copy on a file's row/);
 
   h.tui.input("n");

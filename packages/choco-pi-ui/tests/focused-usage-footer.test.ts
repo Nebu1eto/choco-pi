@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
 import type { FooterState } from "../extensions/zentui/state.ts";
 import { usageTotalsForEntries } from "../extensions/zentui/format.ts";
+import {
+  type FooterConfig,
+  type FooterModules,
+  loadFooterModules,
+  type MountedFooter,
+  mountFooter,
+  type UsageEntry,
+} from "./footer-fixture.ts";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 const FOCUSED_AGENT_RUNTIME_SYMBOL = Symbol.for("choco-pi.subagents.focused-agent-runtime");
 
@@ -21,35 +32,6 @@ type RuntimeRegistry = {
   [FOCUSED_AGENT_RUNTIME_SYMBOL]?: { current: () => FocusedRuntime | undefined };
 };
 
-type FooterFactory = (
-  tui: { requestRender: () => void },
-  theme: Theme,
-  footerData: {
-    onBranchChange: (callback: () => void) => () => void;
-    getExtensionStatuses: () => ReadonlyMap<string, string>;
-  },
-) => { render: (width: number) => string[] };
-
-type FooterContextFixture = {
-  cwd: string;
-  model: { contextWindow: number };
-  getContextUsage: () => { percent: number; contextWindow: number };
-  sessionManager: { getSessionName: () => string; getEntries?: () => UsageEntry[] };
-  ui: { setFooter: (factory: FooterFactory) => void };
-};
-type UsageEntry = Parameters<typeof usageTotalsForEntries>[0][number];
-type FooterModule = {
-  installFooter: (
-    ctx: FooterContextFixture,
-    state: FooterState,
-    getConfig: () => ConfigModule["defaultConfig"],
-    hooks: {
-      setRequestRender: (fn: (() => void) | undefined) => void;
-      scheduleProjectRefresh: (ctx: FooterContextFixture) => void;
-      getLiveContext: () => { tokens: number };
-    },
-  ) => void;
-};
 type ConfigModule = Pick<typeof import("../extensions/zentui/config.ts"), "defaultConfig">;
 type MinimalBaseEditor = {
   render: (width: number) => string[];
@@ -60,7 +42,7 @@ type MinimalBaseEditor = {
 type UiModule = {
   WrappedPolishedEditor: new (
     base: MinimalBaseEditor,
-    theme: Theme,
+    theme: Pick<Theme, "fg" | "bold">,
     getConfig: () => ConfigModule["defaultConfig"],
     getModelMeta: () => { modelLabel: string; providerLabel: string },
     getThinkingLevel: () => string,
@@ -72,57 +54,71 @@ type UiModule = {
     },
   ) => { render: (width: number) => string[] };
 };
-type StateModule = Pick<typeof import("../extensions/zentui/state.ts"), "createInitialState">;
-type GitModule = Pick<typeof import("../extensions/zentui/git.ts"), "emptyGitStatus">;
 type FormatModule = Pick<
   typeof import("../extensions/zentui/format.ts"),
   "__usageTotalsAggregationPassCount"
 >;
-type ZentuiTestModule =
-  | FooterModule
-  | ConfigModule
-  | UiModule
-  | StateModule
-  | GitModule
-  | FormatModule;
-type BuildModule = {
-  loadZentuiModule: (file: string) => Promise<ZentuiTestModule>;
-  SKIP_WITHOUT_ZENTUI: false | string;
+type LoadedModule<Module> = ZentuiModuleRecord & Module;
+
+type FocusedSeam = {
+  focus: (runtime: FocusedRuntime | undefined) => void;
+  clear: () => void;
+  installed: () => boolean;
+  reads: () => number;
 };
 
-async function loadBuild(): Promise<BuildModule> {
-  const url = new URL("../../../tests/zentui-build.ts", import.meta.url);
-  // SAFETY: The repository helper exports the loader and skip marker declared above.
-  return (await import(url.href)) as BuildModule;
-}
+type FocusedFooter = {
+  footer: MountedFooter;
+  config: FooterConfig;
+};
+
+type RenderCheck = (output: string, format: string) => void;
+
+const FOCUSED_FORMATS = [
+  "",
+  "$model :: $provider :: $context :: $tokens :: $cache_read :: $cache_write :: $cost",
+];
+
+const ROLE_THEME = {
+  fg: (role: string, text: string) => `${role}[${text}]`,
+  bold: (text: string) => text,
+};
+
+const PLAIN_THEME = {
+  fg: (_role: string, text: string) => text,
+  bold: (text: string) => text,
+};
 
 function registry(): typeof globalThis & RuntimeRegistry {
   // SAFETY: This test mutates only the optional cross-extension symbol seam.
-  return globalThis as typeof globalThis & RuntimeRegistry;
+  return globalThis;
 }
 
-test("footer identity and usage follow one focused snapshot on every render", async (t) => {
-  const { loadZentuiModule, SKIP_WITHOUT_ZENTUI } = await loadBuild();
-  if (SKIP_WITHOUT_ZENTUI) {
-    t.skip(SKIP_WITHOUT_ZENTUI);
-    return;
-  }
-  const [footerRaw, configRaw, stateRaw, gitRaw] = await Promise.all([
-    loadZentuiModule("footer.js"),
-    loadZentuiModule("config.js"),
-    loadZentuiModule("state.js"),
-    loadZentuiModule("git.js"),
-  ]);
-  // SAFETY: footer.js is requested explicitly and exports installFooter.
-  const { installFooter } = footerRaw as FooterModule;
-  // SAFETY: config.js is requested explicitly and exports defaultConfig.
-  const { defaultConfig } = configRaw as ConfigModule;
-  // SAFETY: state.js is requested explicitly and exports createInitialState.
-  const { createInitialState } = stateRaw as StateModule;
-  // SAFETY: git.js is requested explicitly and exports emptyGitStatus.
-  const { emptyGitStatus } = gitRaw as GitModule;
+function createFocusedSeam(t: TestContext): FocusedSeam {
+  const seam = registry();
+  let reads = 0;
+  t.after(() => {
+    delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
+  });
+  return {
+    focus: (runtime) => {
+      seam[FOCUSED_AGENT_RUNTIME_SYMBOL] = {
+        current: () => {
+          reads += 1;
+          return runtime;
+        },
+      };
+    },
+    clear: () => {
+      delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
+    },
+    installed: () => Boolean(seam[FOCUSED_AGENT_RUNTIME_SYMBOL]),
+    reads: () => reads,
+  };
+}
 
-  const config = structuredClone(defaultConfig);
+function focusedUsageConfig(modules: FooterModules): FooterConfig {
+  const config = structuredClone(modules.defaultConfig);
   const starship = config.components.footer.styles.starship;
   starship.responsive = false;
   starship.contextStyle = "text+gauge";
@@ -148,85 +144,86 @@ test("footer identity and usage follow one focused snapshot on every render", as
     os: false,
     packageVersion: false,
   };
-
-  const state: FooterState = createInitialState(emptyGitStatus());
-  state.modelId = "main-model";
-  state.modelName = "Main Model";
-  state.providerLabel = "Anthropic";
   config.components.footer.modelLabel = "name";
-  state.costLabel = "$9.999";
-  state.tokenLabel = "↑111 ↓222";
-  state.cacheReadLabel = "R333";
-  state.cacheWriteLabel = "W444";
-  state.subscription = true;
-  let footerFactory: FooterFactory | undefined;
-  const context = {
-    cwd: "/repo",
-    model: { contextWindow: 1_000 },
-    getContextUsage: () => ({ percent: 25, contextWindow: 1_000 }),
-    sessionManager: { getSessionName: () => "Main" },
-    ui: {
-      setFooter: (factory: FooterFactory) => {
-        footerFactory = factory;
-      },
-    },
-  };
-  installFooter(context, state, () => config, {
-    setRequestRender: () => {},
-    scheduleProjectRefresh: () => {},
-    getLiveContext: () => ({ tokens: 800 }),
-  });
-  assert.ok(footerFactory);
-  const themeFixture = {
-    fg: (role: string, text: string) => `${role}[${text}]`,
-    bold: (text: string) => text,
-  };
-  // SAFETY: Footer rendering exercises only fg/bold in this identity theme fixture.
-  const theme = themeFixture as Theme;
-  const component = footerFactory({ requestRender: () => {} }, theme, {
-    onBranchChange: () => () => {},
-    getExtensionStatuses: () => new Map(),
-  });
-  let snapshotReads = 0;
-  const assertRenders = (check: (output: string) => void) => {
-    for (const format of [
-      "",
-      "$model :: $provider :: $context :: $tokens :: $cache_read :: $cache_write :: $cost",
-    ]) {
-      starship.format = format;
-      const readsBefore = snapshotReads;
-      const output = component.render(240).map(stripTerminalSequences).join("\n");
-      if (registry()[FOCUSED_AGENT_RUNTIME_SYMBOL]) {
-        assert.equal(snapshotReads - readsBefore, 1, "read one focused snapshot per render");
-      }
-      check(output);
-    }
-  };
-  const seam = registry();
-  t.after(() => {
-    delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
-  });
+  return config;
+}
 
-  delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
-  const assertMain = (output: string) => {
-    assert.match(output, /Main Model/);
-    assert.match(output, /Anthropic/);
-    assert.match(output, /warning\[.*80\.0%\/1\.0k.*\]/);
-    assert.match(output, /\$9\.999/);
-    assert.match(output, /↑111 ↓222/);
-    assert.match(output, /R333/);
-    assert.match(output, /W444/);
-    if (!starship.format) assert.match(output, /\(sub\)/);
-    assert.doesNotMatch(output, /Child Model|OpenAI|40\.0%|\?\/3\.0k|\$1\.250/);
-  };
-  assertRenders(assertMain);
-  seam[FOCUSED_AGENT_RUNTIME_SYMBOL] = {
-    current: () => {
-      snapshotReads += 1;
-      return undefined;
-    },
-  };
-  assertRenders(assertMain);
+function mainSessionState(modules: FooterModules): FooterState {
+  return Object.assign(modules.createInitialState(modules.emptyGitStatus()), {
+    modelId: "main-model",
+    modelName: "Main Model",
+    providerLabel: "Anthropic",
+    costLabel: "$9.999",
+    tokenLabel: "↑111 ↓222",
+    cacheReadLabel: "R333",
+    cacheWriteLabel: "W444",
+    subscription: true,
+  });
+}
+
+function mountFocusedUsageFooter(modules: FooterModules): FocusedFooter {
+  const config = focusedUsageConfig(modules);
+  const footer = mountFooter(modules, {
+    config,
+    state: mainSessionState(modules),
+    theme: ROLE_THEME,
+    liveTokens: 800,
+  });
+  return { footer, config };
+}
+
+function assertEachFormat(subject: FocusedFooter, seam: FocusedSeam, check: RenderCheck): void {
+  const starship = subject.config.components.footer.styles.starship;
+  for (const format of FOCUSED_FORMATS) {
+    starship.format = format;
+    const readsBefore = seam.reads();
+    const output = subject.footer.render(240).map(stripTerminalSequences).join("\n");
+    if (seam.installed()) {
+      assert.equal(seam.reads() - readsBefore, 1, "read one focused snapshot per render");
+    }
+    check(output, format);
+  }
+}
+
+function assertMainUsage(output: string, format: string): void {
+  assert.match(output, /Main Model/);
+  assert.match(output, /Anthropic/);
+  assert.match(output, /warning\[.*80\.0%\/1\.0k.*\]/);
+  assert.match(output, /\$9\.999/);
+  assert.match(output, /↑111 ↓222/);
+  assert.match(output, /R333/);
+  assert.match(output, /W444/);
+  if (!format) assert.match(output, /\(sub\)/);
+  assert.doesNotMatch(output, /Child Model|OpenAI|40\.0%|\?\/3\.0k|\$1\.250/);
+}
+
+function assertChildUsage(output: string): void {
+  assert.match(output, /Child Model/);
+  assert.match(output, /OpenAI/);
+  assert.match(output, /success\[.*40\.0%\/2\.0k.*\]/);
+  assert.match(output, /\$1\.250/);
+  assert.doesNotMatch(output, /Main Model|Anthropic|80\.0%|\$9\.999|↑111|R333|W444|\(sub\)/);
+}
+
+function assertChildWithoutUsage(output: string): void {
+  assert.match(output, /Child Model/);
+  assert.match(output, /OpenAI/);
+  assert.match(output, /\?\/3\.0k/);
+  assert.doesNotMatch(output, /Main Model|Anthropic|\$1\.250|\$9\.999|80\.0%|↑111|R333|W444/);
+}
+
+test("footer identity and usage follow one focused snapshot on every render", async (t) => {
+  if (SKIP_WITHOUT_ZENTUI) {
+    t.skip(SKIP_WITHOUT_ZENTUI);
+    return;
+  }
+  const subject = mountFocusedUsageFooter(await loadFooterModules());
+  const seam = createFocusedSeam(t);
+
+  seam.clear();
+  assertEachFormat(subject, seam, assertMainUsage);
+  seam.focus(undefined);
+  assertEachFormat(subject, seam, assertMainUsage);
 
   const child: FocusedRuntime = {
     modelId: "child-model",
@@ -237,57 +234,35 @@ test("footer identity and usage follow one focused snapshot on every render", as
     contextPercent: 40,
     contextWindow: 2_000,
   };
-  seam[FOCUSED_AGENT_RUNTIME_SYMBOL] = {
-    current: () => {
-      snapshotReads += 1;
-      return child;
-    },
-  };
-  assertRenders((output) => {
-    assert.match(output, /Child Model/);
-    assert.match(output, /OpenAI/);
-    assert.match(output, /success\[.*40\.0%\/2\.0k.*\]/);
-    assert.match(output, /\$1\.250/);
-    assert.doesNotMatch(output, /Main Model|Anthropic|80\.0%|\$9\.999|↑111|R333|W444|\(sub\)/);
-  });
+  seam.focus(child);
+  assertEachFormat(subject, seam, assertChildUsage);
 
   child.costTotal = Number.NaN;
   child.contextPercent = null;
   child.contextWindow = 3_000;
-  assertRenders((output) => {
-    assert.match(output, /Child Model/);
-    assert.match(output, /OpenAI/);
-    assert.match(output, /\?\/3\.0k/);
-    assert.doesNotMatch(output, /Main Model|Anthropic|\$1\.250|\$9\.999|80\.0%|↑111|R333|W444/);
-  });
+  assertEachFormat(subject, seam, assertChildWithoutUsage);
 
-  delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
-  assertRenders(assertMain);
+  seam.clear();
+  assertEachFormat(subject, seam, assertMainUsage);
 });
 
-test("wrapped minimalist editor selects focused usage on each render", async (t) => {
-  const { loadZentuiModule, SKIP_WITHOUT_ZENTUI } = await loadBuild();
-  if (SKIP_WITHOUT_ZENTUI) {
-    t.skip(SKIP_WITHOUT_ZENTUI);
-    return;
-  }
+async function loadUiModules(): Promise<UiModule & ConfigModule> {
   const [uiRaw, configRaw] = await Promise.all([
     loadZentuiModule("ui.js"),
     loadZentuiModule("config.js"),
   ]);
-  // SAFETY: ui.js is requested explicitly and exports WrappedPolishedEditor.
-  const { WrappedPolishedEditor } = uiRaw as UiModule;
-  // SAFETY: config.js is requested explicitly and exports defaultConfig.
-  const { defaultConfig } = configRaw as ConfigModule;
-  const config = structuredClone(defaultConfig);
+  assert.ok(isUiModule(uiRaw));
+  assert.ok(isConfigModule(configRaw));
+  return {
+    WrappedPolishedEditor: uiRaw.WrappedPolishedEditor,
+    defaultConfig: configRaw.defaultConfig,
+  };
+}
+
+function mountMinimalistEditor(modules: UiModule & ConfigModule): () => string {
+  const config = structuredClone(modules.defaultConfig);
   config.components.editor.style = "minimalist";
   config.components.editor.styles.minimalist.contextFormat = "percent-total";
-  const themeFixture = {
-    fg: (_role: string, text: string) => text,
-    bold: (text: string) => text,
-  };
-  // SAFETY: Minimalist rendering exercises only fg/bold in this identity theme fixture.
-  const theme = themeFixture as Theme;
   let text = "message";
   const base: MinimalBaseEditor = {
     render: (width) => ["─".repeat(width), text, "─".repeat(width)],
@@ -297,9 +272,9 @@ test("wrapped minimalist editor selects focused usage on each render", async (t)
     },
     handleInput: () => {},
   };
-  const editor = new WrappedPolishedEditor(
+  const editor = new modules.WrappedPolishedEditor(
     base,
-    theme,
+    PLAIN_THEME,
     () => config,
     () => ({ modelLabel: "main", providerLabel: "Main" }),
     () => "high",
@@ -310,13 +285,18 @@ test("wrapped minimalist editor selects focused usage on each render", async (t)
       contextWindow: 1_000,
     }),
   );
-  const render = () => editor.render(100).map(stripTerminalSequences).join("\n");
-  const seam = registry();
-  t.after(() => {
-    delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
-  });
+  return () => editor.render(100).map(stripTerminalSequences).join("\n");
+}
 
-  delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
+test("wrapped minimalist editor selects focused usage on each render", async (t) => {
+  if (SKIP_WITHOUT_ZENTUI) {
+    t.skip(SKIP_WITHOUT_ZENTUI);
+    return;
+  }
+  const render = mountMinimalistEditor(await loadUiModules());
+  const seam = createFocusedSeam(t);
+
+  seam.clear();
   assert.match(render(), /\$9\.999.*80%\/1\.0k/);
 
   const child: FocusedRuntime = {
@@ -328,14 +308,14 @@ test("wrapped minimalist editor selects focused usage on each render", async (t)
     contextPercent: 30,
     contextWindow: 2_000,
   };
-  seam[FOCUSED_AGENT_RUNTIME_SYMBOL] = { current: () => child };
+  seam.focus(child);
   assert.match(render(), /\$0\.500.*30%\/2\.0k/);
 
   child.costTotal = null;
   child.contextPercent = null;
   assert.doesNotMatch(render(), /\$9\.999|80%\/1\.0k|\$0\.500/);
 
-  delete seam[FOCUSED_AGENT_RUNTIME_SYMBOL];
+  seam.clear();
   assert.match(render(), /\$9\.999.*80%\/1\.0k/);
 });
 
@@ -362,105 +342,58 @@ test("footer usage totals count usage entries without moving the latest cache hi
   });
 });
 
-function isFooterModule(value: ZentuiTestModule): value is FooterModule {
-  return "installFooter" in value;
+function isConfigModule(module: ZentuiModuleRecord): module is LoadedModule<ConfigModule> {
+  return isRuntimeRecord(module.defaultConfig);
 }
 
-function isConfigModule(value: ZentuiTestModule): value is ConfigModule {
-  return "defaultConfig" in value;
+function isFormatModule(module: ZentuiModuleRecord): module is LoadedModule<FormatModule> {
+  return exportsFunctions(module, ["__usageTotalsAggregationPassCount"]);
 }
 
-function isStateModule(value: ZentuiTestModule): value is StateModule {
-  return "createInitialState" in value;
+function isUiModule(module: ZentuiModuleRecord): module is LoadedModule<UiModule> {
+  return exportsFunctions(module, ["WrappedPolishedEditor"]);
 }
 
-function isGitModule(value: ZentuiTestModule): value is GitModule {
-  return "emptyGitStatus" in value;
-}
-
-function isFormatModule(value: ZentuiTestModule): value is FormatModule {
-  return "__usageTotalsAggregationPassCount" in value;
-}
-
-type FooterThemeFixture = {
-  fg: (role: string, text: string) => string;
-  bold: (text: string) => string;
-};
-
-function isFooterTheme(value: FooterThemeFixture | Theme): value is Theme {
-  return "fg" in value && "bold" in value;
+function usageEntry(id: string, input: number, total: number): UsageEntry {
+  return {
+    type: "usage",
+    id,
+    usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total } },
+  };
 }
 
 test("footer render picks up usage entries appended without an extension event", async (t) => {
-  const { loadZentuiModule, SKIP_WITHOUT_ZENTUI } = await loadBuild();
   if (SKIP_WITHOUT_ZENTUI) {
     t.skip(SKIP_WITHOUT_ZENTUI);
     return;
   }
-  const [footerRaw, configRaw, stateRaw, gitRaw, formatRaw] = await Promise.all([
-    loadZentuiModule("footer.js"),
-    loadZentuiModule("config.js"),
-    loadZentuiModule("state.js"),
-    loadZentuiModule("git.js"),
+  const [modules, formatRaw] = await Promise.all([
+    loadFooterModules(),
     loadZentuiModule("format.js"),
   ]);
-  assert.ok(isFooterModule(footerRaw));
-  assert.ok(isConfigModule(configRaw));
-  assert.ok(isStateModule(stateRaw));
-  assert.ok(isGitModule(gitRaw));
   assert.ok(isFormatModule(formatRaw));
-  const { installFooter } = footerRaw;
-  const { defaultConfig } = configRaw;
-  const { createInitialState } = stateRaw;
-  const { emptyGitStatus } = gitRaw;
   const { __usageTotalsAggregationPassCount } = formatRaw;
-  const config = structuredClone(defaultConfig);
+  const config = structuredClone(modules.defaultConfig);
   config.components.footer.styles.starship.responsive = false;
   config.components.footer.styles.starship.format = "$tokens :: $cost";
-  const usage = (input: number, total: number) => ({
-    input,
-    output: 1,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cost: { total },
-  });
+  const assistantUsage = usageEntry("a", 10, 0.5).usage;
   const entries: UsageEntry[] = [
-    { type: "message", id: "a", message: { role: "assistant", usage: usage(10, 0.5) } },
+    { type: "message", id: "a", message: { role: "assistant", usage: assistantUsage } },
   ];
-  let footerFactory: FooterFactory | undefined;
-  const context: FooterContextFixture = {
-    cwd: "/repo",
-    model: { contextWindow: 1_000 },
-    getContextUsage: () => ({ percent: 25, contextWindow: 1_000 }),
-    sessionManager: { getSessionName: () => "Main", getEntries: () => [...entries] },
-    ui: {
-      setFooter: (factory: FooterFactory) => {
-        footerFactory = factory;
-      },
-    },
-  };
-  installFooter(context, createInitialState(emptyGitStatus()), () => config, {
-    setRequestRender: () => {},
-    scheduleProjectRefresh: () => {},
-    getLiveContext: () => ({ tokens: 250 }),
+  const footer = mountFooter(modules, {
+    config,
+    state: modules.createInitialState(modules.emptyGitStatus()),
+    theme: PLAIN_THEME,
+    liveTokens: 250,
+    entries: () => [...entries],
   });
-  assert.ok(footerFactory);
-  const theme: FooterThemeFixture | Theme = {
-    fg: (_role: string, text: string) => text,
-    bold: (text: string) => text,
-  };
-  assert.ok(isFooterTheme(theme));
-  const component = footerFactory({ requestRender: () => {} }, theme, {
-    onBranchChange: () => () => {},
-    getExtensionStatuses: () => new Map(),
-  });
-  const render = () => component.render(240).map(stripTerminalSequences).join("\n");
+  const render = () => footer.render(240).map(stripTerminalSequences).join("\n");
 
   assert.match(render(), /↑10 ↓1 :: \$0\.500/);
   const passes = __usageTotalsAggregationPassCount();
   assert.match(render(), /\$0\.500/);
   assert.equal(__usageTotalsAggregationPassCount(), passes, "unchanged entries skip aggregation");
 
-  entries.push({ type: "usage", id: "s", usage: usage(200, 2) });
+  entries.push(usageEntry("s", 200, 2));
   assert.match(render(), /↑210 ↓2 :: \$2\.500/);
 });

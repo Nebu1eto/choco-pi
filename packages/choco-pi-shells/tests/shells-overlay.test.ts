@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
   stripTerminalSequences,
@@ -12,6 +11,7 @@ import {
   ShellOutputViewer,
   SHELL_VIEWER_MAX_CHARS,
   SHELL_VIEWER_MAX_LINES,
+  type ShellTheme,
 } from "../src/ui/shell-viewer.ts";
 import {
   openShellsOverlay,
@@ -23,20 +23,12 @@ import {
   type ShellsUICtx,
   type ShellViewerKeybindings,
 } from "../src/ui/shells-overlay.ts";
+import { quietTui } from "./helpers/tui.ts";
 
-// SAFETY: These components exercise only Theme.fg; the fixture supplies that exact method.
-const theme = { fg: (_color: string, text: string) => text } as Theme;
+const theme: ShellTheme = { fg: (_color, text) => text };
 
-function tui(rows = 30): TUI & { renders: number } {
-  const fixture = {
-    terminal: { rows },
-    renders: 0,
-    requestRender() {
-      fixture.renders += 1;
-    },
-  };
-  // SAFETY: UI code under test reads terminal.rows and calls requestRender only.
-  return fixture as TUI & { renders: number };
+function tui(rows = 30): TUI {
+  return quietTui(rows);
 }
 
 function shell(id: string, state: ShellSummary["state"] = "running"): ShellSummary {
@@ -78,13 +70,13 @@ function managerFixture(shells: ShellSummary[]): ShellsManager & {
         stderr: chunk(""),
       };
     },
-    async stop(input: { shellId: string }) {
+    stop(input: { shellId: string }) {
       fixture.stopCalls.push(input.shellId);
       const selected =
         shells.find((item) => item.shellId === input.shellId) ?? shell(input.shellId);
       selected.state = "stopped";
       selected.endedAt = Date.now();
-      return selected;
+      return Promise.resolve(selected);
     },
   };
   return fixture;
@@ -125,29 +117,25 @@ test("openShellsOverlay uses centered overlays and Enter opens ShellOutputViewer
   const options: ShellCustomOptions[] = [];
   let call = 0;
   const ui: ShellsUICtx = {
-    async custom<T>(
+    custom<T>(
       factory: (
         tui: TUI,
-        theme: Theme,
+        theme: ShellTheme,
         keybindings: ShellViewerKeybindings | undefined,
         done: (result: T) => void,
       ) => Component,
       overlayOptions?: ShellCustomOptions,
     ) {
-      let resolution: T | undefined;
-      const component = factory(tui(), theme, undefined, (value: T) => {
-        resolution = value;
+      return new Promise<T>((resolve) => {
+        const component = factory(tui(), theme, undefined, resolve);
+        components.push(component);
+        if (overlayOptions) options.push(overlayOptions);
+        if (call === 0) component.handleInput?.("\r");
+        else component.handleInput?.("\x1b");
+        call += 1;
+        const disposable: Component & { dispose?: () => void } = component;
+        disposable.dispose?.();
       });
-      components.push(component);
-      if (overlayOptions) options.push(overlayOptions);
-      if (call === 0) component.handleInput?.("\r");
-      else component.handleInput?.("\x1b");
-      call += 1;
-      // SAFETY: Every simulated interaction synchronously calls the factory's typed done callback.
-      const disposable = component as Component & { dispose?: () => void };
-      disposable.dispose?.();
-      // SAFETY: The simulated Enter/Esc input above synchronously supplies the generic result.
-      return resolution as T;
     },
   };
 
@@ -207,11 +195,9 @@ test("ShellOutputViewer gives the active pane two thirds and scrolls it independ
     stdout: chunk(Array.from({ length: 10 }, (_, index) => `out-${index}`).join("\n")),
     stderr: chunk(Array.from({ length: 10 }, (_, index) => `err-${index}`).join("\n")),
   });
-  const markedTheme = {
-    fg: (color: string, text: string) => (color === "accent" ? `<active>${text}</active>` : text),
+  const viewerTheme: ShellTheme = {
+    fg: (color, text) => (color === "accent" ? `<active>${text}</active>` : text),
   };
-  // SAFETY: ShellOutputViewer exercises only Theme.fg, which the fixture implements exactly.
-  const viewerTheme = markedTheme as Theme;
   const component = new ShellOutputViewer(tui(20), manager, "admin", exited, viewerTheme, () => {});
 
   const stdoutActive = rendered(component);
@@ -366,7 +352,7 @@ test("ShellOutputViewer preserves UTF-8 multiline tails and strips terminal cont
   assert.match(output, /色red/);
   assert.match(output, /最終行🙂/);
   assert.ok(
-    [...output].every((character) => {
+    Array.from(output).every((character) => {
       const code = character.codePointAt(0) ?? 0;
       return code === 0x0a || (code >= 0x20 && !(code >= 0x7f && code <= 0x9f));
     }),
@@ -403,8 +389,8 @@ test("ShellOutputViewer keeps a rejected stop visible across a successful poll",
     reads += 1;
     return { shell: running, stdout: chunk(""), stderr: chunk("") };
   };
-  manager.stop = async () => {
-    throw new Error("permission denied");
+  manager.stop = () => {
+    return Promise.reject(new Error("permission denied"));
   };
   const component = new ShellOutputViewer(tui(), manager, "admin", running, theme, () => {});
 
@@ -421,8 +407,8 @@ test("ShellOutputViewer keeps a rejected stop visible across a successful poll",
 
 test("ShellsOverlay keeps a rejected stop visible across successful list refreshes", async () => {
   const manager = managerFixture([shell("1")]);
-  manager.stop = async () => {
-    throw new Error("permission denied");
+  manager.stop = () => {
+    return Promise.reject(new Error("permission denied"));
   };
   const component = new ShellsOverlay(tui(), manager, "admin", theme, () => {});
 
@@ -477,10 +463,7 @@ function longCommand(prefix: string, count = 12): string {
 
 function rowText(lines: string[]): string[] {
   return lines.map((line) =>
-    stripTerminalSequences(line)
-      .replace(/^│ ?/, "")
-      .replace(/ ?│$/, "")
-      .trim(),
+    stripTerminalSequences(line).replace(/^│ ?/, "").replace(/ ?│$/, "").trim(),
   );
 }
 

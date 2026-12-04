@@ -1,5 +1,5 @@
 import { compile, int, num, obj } from "@earendil-works/pi-schema";
-import { isJsonRecord, type RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "./runtime-values.ts";
 
 export type PresetTokens = number | "unlimited";
 
@@ -86,7 +86,8 @@ export interface ContextWindowOwner {
 }
 
 function ownValue(model: ContextWindowOwner, key: string | symbol): RuntimeValue {
-  return Object.getOwnPropertyDescriptor(model, key)?.value;
+  const value: unknown = Object.getOwnPropertyDescriptor(model, key)?.value;
+  return value;
 }
 
 export function readNativeContextWindow(model: ContextWindowOwner): number | undefined {
@@ -127,7 +128,7 @@ interface NativeCompactionBudgetHook {
 const isPositiveBudget = compile(num({ exclusiveMinimum: 0 })).check;
 
 function isNativeCompactionBudgetHook<T>(value: T): value is T & NativeCompactionBudgetHook {
-  return isJsonRecord(value) && value.version === 1 && value.budgetFor instanceof Function;
+  return isRuntimeRecord(value) && value.version === 1 && value.budgetFor instanceof Function;
 }
 
 export function readNativeCompactionBudget(model: BudgetModel): number | undefined {

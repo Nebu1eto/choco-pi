@@ -8,7 +8,9 @@ import {
   type RawExecution,
 } from "./executor.ts";
 import { matches } from "./matcher.ts";
-import { isStringValue, parseRuntimeRecord } from "./validation.ts";
+import { modelOutput } from "./model-decision.ts";
+import { isNumber } from "@choco-pi/shared/runtime-values";
+import { isBooleanValue, isStringValue, parseRuntimeRecord, scalarText } from "./validation.ts";
 import type {
   HookEventName,
   HookHandler,
@@ -189,41 +191,47 @@ function matchesFilePath(pattern: string, filePath: string, cwd: string): boolea
   return pathGlobRegex(local).test(relative);
 }
 
-export function matchesIf(
-  rule: string | undefined,
-  event: HookEventName,
-  input: HookInput,
-): boolean {
-  if (!rule) return true;
-  if (
-    ![
-      "PreToolUse",
-      "PostToolUse",
-      "PostToolUseFailure",
-      "PermissionRequest",
-      "PermissionDenied",
-    ].includes(event)
-  )
-    return false;
-  const toolName = String(input.tool_name ?? "");
-  const match = rule.match(/^([^()]+)(?:\((.*)\))?$/);
-  if (!match) return false;
-  const ruleTool = (match[1] ?? "").trim();
-  const toolMatches =
-    ruleTool === toolName ||
-    (ruleTool.startsWith("mcp__") &&
-      ruleTool.split("__").length === 2 &&
-      toolName.startsWith(`${ruleTool}__`));
-  if (!toolMatches) return false;
-  const pattern = match[2];
-  if (pattern === undefined) return true;
+const IF_RULE_EVENTS = new Set<HookEventName>([
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "PermissionRequest",
+  "PermissionDenied",
+]);
+
+function ruleToolMatches(ruleTool: string, toolName: string): boolean {
+  if (ruleTool === toolName) return true;
+  return (
+    ruleTool.startsWith("mcp__") &&
+    ruleTool.split("__").length === 2 &&
+    toolName.startsWith(`${ruleTool}__`)
+  );
+}
+
+function matchesToolInputPattern(pattern: string, toolName: string, input: HookInput): boolean {
   const toolRecord = parseRuntimeRecord(input.tool_input);
   if (!toolRecord) return pattern === "";
   if (isStringValue(toolRecord.command) && (toolName === "Bash" || toolName === "PowerShell"))
     return matchesBash(pattern, toolRecord.command);
   const filePath = toolRecord.file_path ?? toolRecord.path;
   if (isStringValue(filePath)) return matchesFilePath(pattern, filePath, input.cwd);
-  return glob(pattern, String(toolRecord.command ?? ""));
+  return glob(pattern, scalarText(toolRecord.command));
+}
+
+export function matchesIf(
+  rule: string | undefined,
+  event: HookEventName,
+  input: HookInput,
+): boolean {
+  if (!rule) return true;
+  if (!IF_RULE_EVENTS.has(event)) return false;
+  const toolName = scalarText(input.tool_name);
+  const match = /^([^()]+)(?:\((.*)\))?$/.exec(rule);
+  if (!match) return false;
+  if (!ruleToolMatches((match[1] ?? "").trim(), toolName)) return false;
+  const pattern = match[2];
+  if (pattern === undefined) return true;
+  return matchesToolInputPattern(pattern, toolName, input);
 }
 
 function validTerminalSequence(value: string): boolean {
@@ -254,52 +262,6 @@ function validTerminalSequence(value: string): boolean {
   return true;
 }
 
-interface ModelDecision {
-  output?: HookOutput;
-  modelBlock?: boolean;
-}
-
-function modelOutput(
-  event: HookEventName,
-  handler: HookHandler,
-  parsed: HookOutput | undefined,
-): ModelDecision {
-  if ((handler.type !== "prompt" && handler.type !== "agent") || !parsed) return { output: parsed };
-  const ok = parsed.ok;
-  if (ok === true) return { output: {} };
-  if (ok !== false || !isStringValue(parsed.reason)) return {};
-  const reason = parsed.reason;
-  const continueOnBlock = handler.type === "agent" || handler.continueOnBlock === true;
-  const stop: HookOutput = { continue: false, stopReason: reason };
-  switch (event) {
-    case "Stop":
-    case "SubagentStop":
-      if (handler.type === "prompt" && parsed.impossible === true) return { output: {} };
-      return { output: { decision: "block", reason } };
-    case "PreToolUse": {
-      const deny: HookOutput = {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: reason,
-        },
-      };
-      return { output: continueOnBlock ? deny : { ...deny, ...stop } };
-    }
-    case "PostToolUse":
-      return { output: continueOnBlock ? { decision: "block", reason } : stop };
-    case "TeammateIdle":
-      return continueOnBlock ? { output: { reason }, modelBlock: true } : { output: stop };
-    case "TaskCompleted":
-      return { output: { reason }, modelBlock: true };
-    case "PermissionRequest":
-    case "PermissionDenied":
-      return { output: {} };
-    default:
-      return { output: { decision: "block", reason } };
-  }
-}
-
 function handlerKey(source: HookSource, handler: HookHandler): string {
   const scope = SETTINGS_KINDS.has(source.kind) ? "settings" : `${source.kind}:${source.id}`;
   return `${scope}:${JSON.stringify(handler)}`;
@@ -317,8 +279,118 @@ function missingHookFile(event: HookEventName, raw: RawExecution): boolean {
     (event === "Stop" || event === "SubagentStop" || event === "TaskCompleted") &&
     raw.exitCode === 2 &&
     !raw.stdout.trim() &&
-    /No such file or directory/.test(raw.stderr)
+    raw.stderr.includes("No such file or directory")
   );
+}
+
+type CommandHandler = Extract<HookHandler, { type: "command" }>;
+type HookGroup = NonNullable<HookSource["hooks"][HookEventName]>[number];
+
+interface HookJob {
+  source: HookSource;
+  handler: HookHandler;
+  key: string;
+}
+
+interface JobCollection {
+  event: HookEventName;
+  input: HookInput;
+  seen: Set<string>;
+  jobs: HookJob[];
+}
+
+interface CompletionOrder {
+  next: number;
+}
+
+interface ForegroundOutcome {
+  exitCode: number;
+  stderr: string;
+  output: HookOutput | undefined;
+}
+
+function asyncInvocationStatus(raw: RawExecution): HookInvocationResult["status"] {
+  if (raw.timedOut) return "timeout";
+  if (raw.exitCode === 2) return "blocking";
+  return "success";
+}
+
+function foregroundValidationError(
+  handler: HookHandler,
+  parsed: ReturnType<typeof parseOutput>,
+  decidedOutput: HookOutput | undefined,
+): string | undefined {
+  if (parsed.validationError !== undefined) return parsed.validationError;
+  if (handler.type === "http" && parsed.plainText)
+    return "HTTP hook response body must be a JSON object";
+  if ((handler.type === "prompt" || handler.type === "agent") && parsed.output && !decidedOutput)
+    return "invalid model hook response";
+  return undefined;
+}
+
+function blocksOnFailure(handler: HookHandler): boolean {
+  return (handler.type === "command" || handler.type === "http") && handler.onFailure === "block";
+}
+
+function applyFailurePolicy(
+  event: HookEventName,
+  handler: HookHandler,
+  raw: RawExecution,
+  validationError: string | undefined,
+  output: HookOutput | undefined,
+): ForegroundOutcome {
+  const failed =
+    raw.timedOut === true ||
+    (raw.exitCode !== 0 && raw.exitCode !== 2) ||
+    validationError !== undefined;
+  if (!blocksOnFailure(handler) || !failed || CONTINUATION_EVENTS.has(event))
+    return { exitCode: raw.exitCode, stderr: raw.stderr, output };
+  const what = raw.timedOut ? "timed out" : "failed";
+  const stderr = [`${what}; blocking because onFailure is "block"`, raw.stderr.trim()]
+    .filter(Boolean)
+    .join("\n");
+  return { exitCode: 2, stderr, output: undefined };
+}
+
+function foregroundStatus(
+  event: HookEventName,
+  raw: RawExecution,
+  outcome: ForegroundOutcome,
+  validationError: string | undefined,
+): HookInvocationResult["status"] {
+  if (raw.timedOut) return "timeout";
+  if (outcome.exitCode === 2 && EXIT_TWO_BLOCKS.has(event)) return "blocking";
+  if (validationError || (outcome.exitCode !== 0 && !outcome.output)) return "error";
+  return "success";
+}
+
+function foregroundInvocation(
+  input: HookInput,
+  source: HookSource,
+  handler: HookHandler,
+  executed: RawExecution,
+): HookInvocationResult {
+  const event = input.hook_event_name;
+  const raw = missingHookFile(event, executed) ? { ...executed, exitCode: 1 } : executed;
+  const parsed = parseOutput(raw.stdout);
+  const decision = modelOutput(event, handler, parsed.output);
+  const validationError = foregroundValidationError(handler, parsed, decision.output);
+  const outcome = applyFailurePolicy(event, handler, raw, validationError, decision.output);
+  const stderr =
+    outcome.exitCode === 2 && TOOL_EVENTS.has(event)
+      ? `${event}:${scalarText(input.tool_name)} hook error: [${handlerLabel(handler)}]: ${outcome.stderr.trim()}`
+      : outcome.stderr;
+  return {
+    source,
+    handler,
+    status: foregroundStatus(event, raw, outcome, validationError),
+    exitCode: outcome.exitCode,
+    output: outcome.output,
+    plainText: parsed.plainText,
+    stderr,
+    error: validationError,
+    modelBlock: decision.modelBlock,
+  };
 }
 
 export class HookEngine {
@@ -343,154 +415,148 @@ export class HookEngine {
       : undefined;
   }
 
+  #allowedHandler(configuredHandler: HookHandler): HookHandler | undefined {
+    if (configuredHandler.type !== "http") return configuredHandler;
+    const urlAllowlist = this.#httpUrlAllowlist;
+    if (urlAllowlist && !urlAllowlist.some((allowed) => configuredHandler.url.startsWith(allowed)))
+      return undefined;
+    const envAllowlist = this.#httpEnvAllowlist;
+    if (!envAllowlist) return configuredHandler;
+    return {
+      ...configuredHandler,
+      allowedEnvVars: (configuredHandler.allowedEnvVars ?? []).filter((name) =>
+        envAllowlist.has(name),
+      ),
+    };
+  }
+
+  #claimJobKey(source: HookSource, handler: HookHandler, seen: Set<string>): string | undefined {
+    const key = handlerKey(source, handler);
+    const once = source.kind === "skill" && handler.once === true;
+    if (seen.has(key) || (once && (this.#once.has(key) || this.#onceRunning.has(key))))
+      return undefined;
+    seen.add(key);
+    if (once) this.#onceRunning.add(key);
+    return key;
+  }
+
+  #collectGroupJobs(source: HookSource, group: HookGroup, collection: JobCollection): void {
+    const { event, input } = collection;
+    if (!matches(event, group.matcher, input)) return;
+    for (const configuredHandler of group.hooks) {
+      const handler = this.#allowedHandler(configuredHandler);
+      if (!handler || !supportsHandler(event, handler) || !matchesIf(handler.if, event, input))
+        continue;
+      const key = this.#claimJobKey(source, handler, collection.seen);
+      if (key !== undefined) collection.jobs.push({ source, handler, key });
+    }
+  }
+
+  #collectJobs(event: HookEventName, input: HookInput): HookJob[] {
+    const collection: JobCollection = { event, input, seen: new Set(), jobs: [] };
+    for (const source of this.sources) {
+      for (const group of source.hooks[event] ?? [])
+        this.#collectGroupJobs(source, group, collection);
+    }
+    return collection.jobs;
+  }
+
+  async #deliverAsyncResult(
+    input: HookInput,
+    source: HookSource,
+    handler: CommandHandler,
+    raw: RawExecution,
+  ): Promise<void> {
+    try {
+      const parsed = parseAsyncOutput(raw.stdout);
+      const invocation: HookInvocationResult = {
+        source,
+        handler,
+        status: asyncInvocationStatus(raw),
+        exitCode: raw.exitCode,
+        output: parsed.output,
+        plainText: parsed.plainText,
+        stderr: raw.stderr,
+        error: parsed.validationError,
+      };
+      const merged = mergeResults(input.hook_event_name, [invocation]);
+      await this.backends.onAsyncResult?.(
+        input,
+        merged,
+        handler.asyncRewake === true && raw.exitCode === 2,
+      );
+    } catch (error) {
+      console.error("Async hook failed:", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  #startBackgroundJob(
+    job: HookJob,
+    handler: CommandHandler,
+    input: HookInput,
+    timeout: number | undefined,
+    order: CompletionOrder,
+  ): HookInvocationResult {
+    const { source, key } = job;
+    this.#onceRunning.delete(key);
+    const cancel = this.#backgroundCancel.signal;
+    const pending = executeHandler(handler, input, this.backends, timeout, cancel).then(
+      async (raw) => {
+        if (cancel.aborted) return;
+        await this.#deliverAsyncResult(input, source, handler, raw);
+      },
+    );
+    this.#background.add(pending);
+    void pending.finally(() => this.#background.delete(pending));
+    return {
+      source,
+      handler,
+      status: "background",
+      completionOrder: order.next++,
+    } satisfies HookInvocationResult;
+  }
+
+  async #runForegroundJob(
+    job: HookJob,
+    input: HookInput,
+    timeout: number | undefined,
+    order: CompletionOrder,
+  ): Promise<HookInvocationResult> {
+    const { source, handler, key } = job;
+    let executed: RawExecution;
+    try {
+      executed = await executeHandler(handler, input, this.backends, timeout);
+    } catch (error) {
+      this.#onceRunning.delete(key);
+      throw error;
+    }
+    const invocation = foregroundInvocation(input, source, handler, executed);
+    this.#onceRunning.delete(key);
+    if (invocation.status === "success" && source.kind === "skill" && handler.once === true)
+      this.#once.add(key);
+    return { ...invocation, completionOrder: order.next++ } satisfies HookInvocationResult;
+  }
+
+  #runJob(
+    job: HookJob,
+    input: HookInput,
+    timeout: number | undefined,
+    order: CompletionOrder,
+  ): Promise<HookInvocationResult> {
+    const handler = job.handler;
+    if (handler.type === "command" && (handler.async || handler.asyncRewake))
+      return Promise.resolve(this.#startBackgroundJob(job, handler, input, timeout, order));
+    return this.#runForegroundJob(job, input, timeout, order);
+  }
+
   async run(input: HookInput): Promise<MergedHookResult> {
     const event = input.hook_event_name;
-    const jobs: { source: HookSource; handler: HookHandler; key: string }[] = [];
-    const seen = new Set<string>();
-    for (const source of this.sources)
-      for (const group of source.hooks[event] ?? []) {
-        if (!matches(event, group.matcher, input)) continue;
-        for (const configuredHandler of group.hooks) {
-          if (
-            configuredHandler.type === "http" &&
-            this.#httpUrlAllowlist &&
-            !this.#httpUrlAllowlist.some((allowed) => configuredHandler.url.startsWith(allowed))
-          )
-            continue;
-          const handler =
-            configuredHandler.type === "http" && this.#httpEnvAllowlist
-              ? {
-                  ...configuredHandler,
-                  allowedEnvVars: (configuredHandler.allowedEnvVars ?? []).filter((name) =>
-                    this.#httpEnvAllowlist?.has(name),
-                  ),
-                }
-              : configuredHandler;
-          if (!supportsHandler(event, handler)) continue;
-          if (!matchesIf(handler.if, event, input)) continue;
-          const key = handlerKey(source, handler);
-          const once = source.kind === "skill" && handler.once === true;
-          if (seen.has(key) || (once && (this.#once.has(key) || this.#onceRunning.has(key))))
-            continue;
-          seen.add(key);
-          if (once) this.#onceRunning.add(key);
-          jobs.push({ source, handler, key });
-        }
-      }
+    const jobs = this.#collectJobs(event, input);
     const timeouts =
       event === "SessionEnd" ? sessionEndTimeouts(jobs.map((job) => job.handler)) : undefined;
-    let completionOrder = 0;
+    const order: CompletionOrder = { next: 0 };
     const invocations = await Promise.all(
-      jobs.map(async ({ source, handler, key }) => {
-        if (handler.type === "command" && (handler.async || handler.asyncRewake)) {
-          this.#onceRunning.delete(key);
-          const cancel = this.#backgroundCancel.signal;
-          const pending = executeHandler(
-            handler,
-            input,
-            this.backends,
-            timeouts?.get(handler),
-            cancel,
-          ).then(async (raw) => {
-            if (cancel.aborted) return;
-            try {
-              const parsed = parseAsyncOutput(raw.stdout);
-              let status: HookInvocationResult["status"] = "success";
-              if (raw.timedOut) status = "timeout";
-              else if (raw.exitCode === 2) status = "blocking";
-              const invocation: HookInvocationResult = {
-                source,
-                handler,
-                status,
-                exitCode: raw.exitCode,
-                output: parsed.output,
-                plainText: parsed.plainText,
-                stderr: raw.stderr,
-                error: parsed.validationError,
-              };
-              const merged = mergeResults(event, [invocation]);
-              await this.backends.onAsyncResult?.(
-                input,
-                merged,
-                handler.asyncRewake === true && raw.exitCode === 2,
-              );
-            } catch (error) {
-              console.error(
-                "Async hook failed:",
-                error instanceof Error ? error.message : String(error),
-              );
-            }
-          });
-          this.#background.add(pending);
-          void pending.finally(() => this.#background.delete(pending));
-          return {
-            source,
-            handler,
-            status: "background",
-            completionOrder: completionOrder++,
-          } satisfies HookInvocationResult;
-        }
-        let executed: RawExecution;
-        try {
-          executed = await executeHandler(handler, input, this.backends, timeouts?.get(handler));
-        } catch (error) {
-          this.#onceRunning.delete(key);
-          throw error;
-        }
-        const raw = missingHookFile(event, executed) ? { ...executed, exitCode: 1 } : executed;
-        const parsed = parseOutput(raw.stdout);
-        const decision = modelOutput(event, handler, parsed.output);
-        let output = decision.output;
-        const validationError =
-          parsed.validationError ??
-          (handler.type === "http" && parsed.plainText
-            ? "HTTP hook response body must be a JSON object"
-            : undefined) ??
-          ((handler.type === "prompt" || handler.type === "agent") && parsed.output && !output
-            ? "invalid model hook response"
-            : undefined);
-        let exitCode = raw.exitCode;
-        let stderr = raw.stderr;
-        const failed =
-          raw.timedOut === true ||
-          (exitCode !== 0 && exitCode !== 2) ||
-          validationError !== undefined;
-        if (
-          (handler.type === "command" || handler.type === "http") &&
-          handler.onFailure === "block" &&
-          failed &&
-          !CONTINUATION_EVENTS.has(event)
-        ) {
-          const what = raw.timedOut ? "timed out" : "failed";
-          stderr = [`${what}; blocking because onFailure is "block"`, raw.stderr.trim()]
-            .filter(Boolean)
-            .join("\n");
-          exitCode = 2;
-          output = undefined;
-        }
-        if (exitCode === 2 && TOOL_EVENTS.has(event))
-          stderr = `${event}:${String(input.tool_name ?? "")} hook error: [${handlerLabel(handler)}]: ${stderr.trim()}`;
-        const blocking = exitCode === 2 && EXIT_TWO_BLOCKS.has(event);
-        let status: HookInvocationResult["status"] = "success";
-        if (raw.timedOut) status = "timeout";
-        else if (blocking) status = "blocking";
-        else if (validationError || (exitCode !== 0 && !output)) status = "error";
-        this.#onceRunning.delete(key);
-        if (status === "success" && source.kind === "skill" && handler.once === true)
-          this.#once.add(key);
-        return {
-          source,
-          handler,
-          status,
-          exitCode,
-          output,
-          plainText: parsed.plainText,
-          stderr,
-          error: validationError,
-          modelBlock: decision.modelBlock,
-          completionOrder: completionOrder++,
-        } satisfies HookInvocationResult;
-      }),
+      jobs.map((job) => this.#runJob(job, input, timeouts?.get(job.handler), order)),
     );
     invocations.sort((left, right) => (left.completionOrder ?? 0) - (right.completionOrder ?? 0));
     const merged = mergeResults(event, invocations);
@@ -509,205 +575,356 @@ export class HookEngine {
   }
 }
 
+type PermissionDecision = NonNullable<MergedHookResult["permissionDecision"]>;
+type ElicitationAction = NonNullable<MergedHookResult["elicitationAction"]>;
+
+const PERMISSION_CANDIDATES = new Map<HookEventName, readonly PermissionDecision[]>([
+  ["PreToolUse", ["allow", "ask", "defer", "deny"]],
+  ["PreModelSwitch", ["allow", "ask", "deny"]],
+]);
+const ELICITATION_EVENTS = new Set<HookEventName>(["Elicitation", "ElicitationResult"]);
+const ELICITATION_ACTIONS: readonly ElicitationAction[] = ["accept", "decline", "cancel"];
+
+interface MergePolicy {
+  readonly event: HookEventName;
+  readonly discardsOutput: boolean;
+  readonly discardsMessage: boolean;
+  readonly discardsContinue: boolean;
+}
+
+interface MergeProgress {
+  blocked: boolean;
+  continueProcessing: boolean;
+  permissionDecision: PermissionDecision | undefined;
+  permissionRequestDecision: MergedHookResult["permissionRequestDecision"];
+  updatedInput: JsonObject | undefined;
+  updatedToolOutput: JsonValue | undefined;
+  updatedMCPToolOutput: JsonValue | undefined;
+  displayContent: string | undefined;
+  worktreePath: string | undefined;
+  retry: boolean | undefined;
+  elicitationAction: ElicitationAction | undefined;
+  elicitationContent: JsonObject | undefined;
+  initialUserMessage: string | undefined;
+  sessionTitle: string | undefined;
+  watchPaths: string[] | undefined;
+  reloadSkills: boolean | undefined;
+  updatedPermissions: JsonValue[] | undefined;
+  suppressOriginalPrompt: boolean | undefined;
+  exitReason: string | undefined;
+  decisionReason: string | undefined;
+  stopReason: string | undefined;
+  readonly systemMessages: string[];
+  readonly terminalSequences: string[];
+  readonly additionalContext: string[];
+  readonly exitTwoStderr: string[];
+}
+
+type SpecificOutputApplier = (progress: MergeProgress, specific: JsonObject) => void;
+
+function initialMergeProgress(): MergeProgress {
+  return {
+    blocked: false,
+    continueProcessing: true,
+    permissionDecision: undefined,
+    permissionRequestDecision: undefined,
+    updatedInput: undefined,
+    updatedToolOutput: undefined,
+    updatedMCPToolOutput: undefined,
+    displayContent: undefined,
+    worktreePath: undefined,
+    retry: undefined,
+    elicitationAction: undefined,
+    elicitationContent: undefined,
+    initialUserMessage: undefined,
+    sessionTitle: undefined,
+    watchPaths: undefined,
+    reloadSkills: undefined,
+    updatedPermissions: undefined,
+    suppressOriginalPrompt: undefined,
+    exitReason: undefined,
+    decisionReason: undefined,
+    stopReason: undefined,
+    systemMessages: [],
+    terminalSequences: [],
+    additionalContext: [],
+    exitTwoStderr: [],
+  };
+}
+
+function mergePolicy(event: HookEventName): MergePolicy {
+  const discardsOutput = DISCARDS_OUTPUT.has(event);
+  const discardsMessage = discardsOutput || DISCARDS_MESSAGE.has(event);
+  const discardsContinue = discardsMessage || DISCARDS_CONTINUE.has(event);
+  return { event, discardsOutput, discardsMessage, discardsContinue };
+}
+
+function jsonObjectOf(value: JsonValue | undefined): JsonObject | undefined {
+  if (value === undefined || value === null || Array.isArray(value)) return undefined;
+  if (isStringValue(value) || isBooleanValue(value) || isNumber(value)) return undefined;
+  return value;
+}
+
+function stringListOf(value: JsonValue | undefined): string[] | undefined {
+  return Array.isArray(value) && value.every(isStringValue) ? value : undefined;
+}
+
+function applyBlockingSignals(
+  progress: MergeProgress,
+  item: HookInvocationResult,
+  event: HookEventName,
+): void {
+  if (item.exitCode === 2 && item.stderr) progress.exitTwoStderr.push(item.stderr);
+  if (item.exitCode === 2 && EXIT_TWO_BLOCKS.has(event)) {
+    progress.blocked = true;
+    progress.exitReason ??= item.stderr;
+  }
+  if (!item.modelBlock) return;
+  progress.blocked = true;
+  const reason = item.output?.reason;
+  progress.decisionReason ??= isStringValue(reason) ? reason : undefined;
+}
+
+function applyTerminalSequence(
+  progress: MergeProgress,
+  output: HookOutput | undefined,
+  policy: MergePolicy,
+): void {
+  const sequence = output?.terminalSequence;
+  if (!isStringValue(sequence)) return;
+  if (validTerminalSequence(sequence)) {
+    progress.terminalSequences.push(sequence);
+    return;
+  }
+  if (!policy.discardsMessage) {
+    progress.systemMessages.push("Hook returned a disallowed terminal sequence");
+  }
+}
+
+function applyPlainTextWorktree(
+  progress: MergeProgress,
+  item: HookInvocationResult,
+  event: HookEventName,
+): void {
+  if (event !== "WorktreeCreate" || item.exitCode !== 0 || !item.plainText) return;
+  progress.worktreePath = item.plainText.trim().split(/\r?\n/).filter(Boolean).at(-1);
+}
+
+function applyPlainOutput(
+  progress: MergeProgress,
+  item: HookInvocationResult,
+  event: HookEventName,
+): void {
+  if (item.plainText && PLAIN_CONTEXT.has(event) && item.exitCode === 0) {
+    progress.additionalContext.push(item.plainText);
+  }
+  applyPlainTextWorktree(progress, item, event);
+}
+
+function applyCommonOutput(progress: MergeProgress, output: HookOutput, policy: MergePolicy): void {
+  const { event } = policy;
+  if (output.continue === false && !policy.discardsContinue) {
+    progress.continueProcessing = false;
+    progress.stopReason ??= isStringValue(output.stopReason) ? output.stopReason : undefined;
+  }
+  if (isStringValue(output.systemMessage) && !policy.discardsMessage) {
+    progress.systemMessages.push(output.systemMessage);
+  }
+  if (isStringValue(output.additionalContext)) {
+    progress.additionalContext.push(output.additionalContext);
+  }
+  if (event === "PostToolUse" && output.updatedToolOutput !== undefined) {
+    progress.updatedToolOutput = output.updatedToolOutput;
+  }
+  if (output.decision === "block" && DECISION_BLOCKS.has(event)) {
+    progress.blocked = true;
+    progress.decisionReason ??= output.reason;
+  }
+}
+
+function eventSpecificOutput(
+  item: HookInvocationResult,
+  output: HookOutput,
+  event: HookEventName,
+): JsonObject | undefined {
+  if (item.exitCode === 2 && ELICITATION_EVENTS.has(event)) return undefined;
+  const specific = output.hookSpecificOutput;
+  return specific?.hookEventName === event ? specific : undefined;
+}
+
+function applyPermissionDecision(
+  progress: MergeProgress,
+  specific: JsonObject,
+  event: HookEventName,
+): void {
+  const candidate = PERMISSION_CANDIDATES.get(event)?.find(
+    (decision) => decision === specific.permissionDecision,
+  );
+  if (candidate === undefined) return;
+  const current = progress.permissionDecision;
+  if (!current || PERMISSION_ORDER[candidate] > PERMISSION_ORDER[current]) {
+    progress.permissionDecision = candidate;
+    if (isStringValue(specific.permissionDecisionReason)) {
+      progress.decisionReason = specific.permissionDecisionReason;
+    }
+  }
+  if (event !== "PreToolUse" || (candidate !== "allow" && candidate !== "ask")) return;
+  const updatedInput = jsonObjectOf(specific.updatedInput);
+  if (updatedInput) progress.updatedInput = updatedInput;
+}
+
+function applyToolOutputOverrides(progress: MergeProgress, specific: JsonObject): void {
+  if (specific.updatedToolOutput !== undefined) {
+    progress.updatedToolOutput = specific.updatedToolOutput;
+  }
+  if (specific.updatedMCPToolOutput !== undefined) {
+    progress.updatedMCPToolOutput = specific.updatedMCPToolOutput;
+  }
+}
+
+function applyMessageDisplay(progress: MergeProgress, specific: JsonObject): void {
+  if (isStringValue(specific.displayContent)) progress.displayContent = specific.displayContent;
+}
+
+function applyWorktreePath(progress: MergeProgress, specific: JsonObject): void {
+  if (isStringValue(specific.worktreePath)) progress.worktreePath = specific.worktreePath;
+}
+
+function applyPermissionRequest(progress: MergeProgress, specific: JsonObject): void {
+  const decision = jsonObjectOf(specific.decision);
+  if (decision === undefined) return;
+  if (decision.behavior === "deny") {
+    progress.permissionRequestDecision = "deny";
+    progress.blocked = true;
+    if (isStringValue(decision.message)) progress.decisionReason = decision.message;
+  }
+  if (decision.behavior === "allow") progress.permissionRequestDecision = "allow";
+  if (decision.behavior === "allow" && Array.isArray(decision.updatedPermissions)) {
+    progress.updatedPermissions = decision.updatedPermissions;
+  }
+  const updatedInput = jsonObjectOf(decision.updatedInput);
+  if (updatedInput) progress.updatedInput = updatedInput;
+}
+
+function applyPermissionDenied(progress: MergeProgress, specific: JsonObject): void {
+  if (specific.retry === true) progress.retry = true;
+}
+
+function applyElicitation(progress: MergeProgress, specific: JsonObject): void {
+  const action = ELICITATION_ACTIONS.find((candidate) => candidate === specific.action);
+  if (action === undefined) return;
+  progress.elicitationAction = action;
+  const content = jsonObjectOf(specific.content);
+  if (content) progress.elicitationContent = content;
+}
+
+function applyWatchPaths(progress: MergeProgress, specific: JsonObject): void {
+  const watchPaths = stringListOf(specific.watchPaths);
+  if (watchPaths) progress.watchPaths = watchPaths;
+}
+
+function applySessionStart(progress: MergeProgress, specific: JsonObject): void {
+  if (isStringValue(specific.initialUserMessage)) {
+    progress.initialUserMessage = specific.initialUserMessage;
+  }
+  if (isStringValue(specific.sessionTitle)) progress.sessionTitle = specific.sessionTitle;
+  applyWatchPaths(progress, specific);
+  if (specific.reloadSkills === true) progress.reloadSkills = true;
+}
+
+function applyUserPromptSubmit(progress: MergeProgress, specific: JsonObject): void {
+  if (isStringValue(specific.sessionTitle)) progress.sessionTitle = specific.sessionTitle;
+  if (specific.suppressOriginalPrompt === true) progress.suppressOriginalPrompt = true;
+}
+
+const SPECIFIC_OUTPUT_APPLIERS = new Map<HookEventName, SpecificOutputApplier>([
+  ["PostToolUse", applyToolOutputOverrides],
+  ["MessageDisplay", applyMessageDisplay],
+  ["WorktreeCreate", applyWorktreePath],
+  ["PermissionRequest", applyPermissionRequest],
+  ["PermissionDenied", applyPermissionDenied],
+  ["Elicitation", applyElicitation],
+  ["ElicitationResult", applyElicitation],
+  ["SessionStart", applySessionStart],
+  ["UserPromptSubmit", applyUserPromptSubmit],
+  ["CwdChanged", applyWatchPaths],
+  ["FileChanged", applyWatchPaths],
+]);
+
+function applySpecificOutput(
+  progress: MergeProgress,
+  specific: JsonObject,
+  event: HookEventName,
+): void {
+  if (isStringValue(specific.additionalContext)) {
+    progress.additionalContext.push(specific.additionalContext);
+  }
+  applyPermissionDecision(progress, specific, event);
+  SPECIFIC_OUTPUT_APPLIERS.get(event)?.(progress, specific);
+}
+
+function mergeInvocation(
+  progress: MergeProgress,
+  item: HookInvocationResult,
+  policy: MergePolicy,
+): void {
+  const { event } = policy;
+  const output = item.output;
+  applyBlockingSignals(progress, item, event);
+  applyTerminalSequence(progress, output, policy);
+  if (policy.discardsOutput) return;
+  if (!output) {
+    applyPlainOutput(progress, item, event);
+    return;
+  }
+  applyCommonOutput(progress, output, policy);
+  const specific = eventSpecificOutput(item, output, event);
+  if (!specific) {
+    applyPlainTextWorktree(progress, item, event);
+    return;
+  }
+  applySpecificOutput(progress, specific, event);
+}
+
+function mergedReason(progress: MergeProgress): string | undefined {
+  if (progress.continueProcessing) {
+    return progress.decisionReason ?? progress.exitReason ?? progress.stopReason;
+  }
+  return progress.stopReason ?? progress.decisionReason ?? progress.exitReason;
+}
+
 export function mergeResults(
   event: HookEventName,
   invocations: HookInvocationResult[],
 ): MergedHookResult {
-  let blocked = false;
-  let continueProcessing = true;
-  let permissionDecision: MergedHookResult["permissionDecision"];
-  let permissionRequestDecision: MergedHookResult["permissionRequestDecision"];
-  let updatedInput: JsonObject | undefined;
-  let updatedToolOutput: JsonValue | undefined;
-  let updatedMCPToolOutput: JsonValue | undefined;
-  let displayContent: string | undefined;
-  let worktreePath: string | undefined;
-  let retry: boolean | undefined;
-  let elicitationAction: MergedHookResult["elicitationAction"];
-  let elicitationContent: JsonObject | undefined;
-  let initialUserMessage: string | undefined;
-  let sessionTitle: string | undefined;
-  let watchPaths: string[] | undefined;
-  let reloadSkills: boolean | undefined;
-  let updatedPermissions: JsonValue[] | undefined;
-  let suppressOriginalPrompt: boolean | undefined;
-  let exitReason: string | undefined;
-  let decisionReason: string | undefined;
-  let stopReason: string | undefined;
-  const systemMessages: string[] = [];
-  const terminalSequences: string[] = [];
-  const additionalContext: string[] = [];
-  const exitTwoStderr: string[] = [];
-  const discardsOutput = DISCARDS_OUTPUT.has(event);
-  const discardsMessage = discardsOutput || DISCARDS_MESSAGE.has(event);
-  const discardsContinue = discardsMessage || DISCARDS_CONTINUE.has(event);
-  for (const item of invocations) {
-    const output = item.output;
-    if (item.exitCode === 2 && item.stderr) exitTwoStderr.push(item.stderr);
-    if (item.exitCode === 2 && EXIT_TWO_BLOCKS.has(event)) {
-      blocked = true;
-      exitReason ??= item.stderr;
-    }
-    if (item.modelBlock) {
-      blocked = true;
-      decisionReason ??= isStringValue(output?.reason) ? output.reason : undefined;
-    }
-    if (output && isStringValue(output.terminalSequence)) {
-      if (validTerminalSequence(output.terminalSequence))
-        terminalSequences.push(output.terminalSequence);
-      else if (!discardsMessage)
-        systemMessages.push("Hook returned a disallowed terminal sequence");
-    }
-    if (discardsOutput) continue;
-    if (!output) {
-      if (item.plainText && PLAIN_CONTEXT.has(event) && item.exitCode === 0)
-        additionalContext.push(item.plainText);
-      if (event === "WorktreeCreate" && item.exitCode === 0 && item.plainText)
-        worktreePath = item.plainText.trim().split(/\r?\n/).filter(Boolean).at(-1);
-      continue;
-    }
-    if (output.continue === false && !discardsContinue) {
-      continueProcessing = false;
-      stopReason ??= isStringValue(output.stopReason) ? output.stopReason : undefined;
-    }
-    if (isStringValue(output.systemMessage) && !discardsMessage)
-      systemMessages.push(output.systemMessage);
-    if (isStringValue(output.additionalContext)) additionalContext.push(output.additionalContext);
-    if (event === "PostToolUse" && output.updatedToolOutput !== undefined)
-      updatedToolOutput = output.updatedToolOutput;
-    if (output.decision === "block" && DECISION_BLOCKS.has(event)) {
-      blocked = true;
-      decisionReason ??= output.reason;
-    }
-    const specific =
-      item.exitCode === 2 && (event === "Elicitation" || event === "ElicitationResult")
-        ? undefined
-        : output.hookSpecificOutput;
-    if (!specific || specific.hookEventName !== event) {
-      if (event === "WorktreeCreate" && item.exitCode === 0 && item.plainText)
-        worktreePath = item.plainText.trim().split(/\r?\n/).filter(Boolean).at(-1);
-      continue;
-    }
-    if (isStringValue(specific.additionalContext))
-      additionalContext.push(specific.additionalContext);
-    const candidate = specific.permissionDecision;
-    if (
-      (event === "PreToolUse" || event === "PreModelSwitch") &&
-      (candidate === "allow" ||
-        candidate === "ask" ||
-        (candidate === "defer" && event === "PreToolUse") ||
-        candidate === "deny")
-    ) {
-      if (
-        !permissionDecision ||
-        PERMISSION_ORDER[candidate] > PERMISSION_ORDER[permissionDecision]
-      ) {
-        permissionDecision = candidate;
-        if (isStringValue(specific.permissionDecisionReason))
-          decisionReason = specific.permissionDecisionReason;
-      }
-      if (
-        event === "PreToolUse" &&
-        (candidate === "allow" || candidate === "ask") &&
-        specific.updatedInput &&
-        parseRuntimeRecord(specific.updatedInput)
-      ) {
-        // SAFETY: updatedInput is a validated JSON hook property bag.
-        updatedInput = specific.updatedInput as JsonObject;
-      }
-    }
-    if (event === "PostToolUse" && specific.updatedToolOutput !== undefined)
-      updatedToolOutput = specific.updatedToolOutput;
-    if (event === "PostToolUse" && specific.updatedMCPToolOutput !== undefined)
-      updatedMCPToolOutput = specific.updatedMCPToolOutput;
-    if (event === "MessageDisplay" && isStringValue(specific.displayContent))
-      displayContent = specific.displayContent;
-    if (event === "WorktreeCreate" && isStringValue(specific.worktreePath))
-      worktreePath = specific.worktreePath;
-    if (
-      event === "PermissionRequest" &&
-      specific.decision &&
-      parseRuntimeRecord(specific.decision)
-    ) {
-      // SAFETY: PermissionRequest decision is a validated hook property bag.
-      const decision = specific.decision as JsonObject;
-      if (decision.behavior === "deny") {
-        permissionRequestDecision = "deny";
-        blocked = true;
-        if (isStringValue(decision.message)) decisionReason = decision.message;
-      }
-      if (decision.behavior === "allow") permissionRequestDecision = "allow";
-      if (decision.behavior === "allow" && Array.isArray(decision.updatedPermissions))
-        updatedPermissions = decision.updatedPermissions;
-      if (decision.updatedInput && parseRuntimeRecord(decision.updatedInput)) {
-        // SAFETY: PermissionRequest updatedInput is a validated hook property bag.
-        updatedInput = decision.updatedInput as JsonObject;
-      }
-    }
-    if (event === "PermissionDenied" && specific.retry === true) retry = true;
-    if (
-      (event === "Elicitation" || event === "ElicitationResult") &&
-      (specific.action === "accept" ||
-        specific.action === "decline" ||
-        specific.action === "cancel")
-    ) {
-      elicitationAction = specific.action;
-      if (specific.content && parseRuntimeRecord(specific.content)) {
-        // SAFETY: Elicitation content is a validated JSON hook property bag.
-        elicitationContent = specific.content as JsonObject;
-      }
-    }
-    if (event === "SessionStart") {
-      if (isStringValue(specific.initialUserMessage))
-        initialUserMessage = specific.initialUserMessage;
-      if (isStringValue(specific.sessionTitle)) sessionTitle = specific.sessionTitle;
-      if (Array.isArray(specific.watchPaths) && specific.watchPaths.every(isStringValue)) {
-        // SAFETY: every watchPaths element passed the string schema check.
-        watchPaths = specific.watchPaths as string[];
-      }
-      if (specific.reloadSkills === true) reloadSkills = true;
-    }
-    if (event === "UserPromptSubmit") {
-      if (isStringValue(specific.sessionTitle)) sessionTitle = specific.sessionTitle;
-      if (specific.suppressOriginalPrompt === true) suppressOriginalPrompt = true;
-    }
-    if (
-      (event === "CwdChanged" || event === "FileChanged") &&
-      Array.isArray(specific.watchPaths) &&
-      specific.watchPaths.every(isStringValue)
-    ) {
-      // SAFETY: every watchPaths element passed the string schema check.
-      watchPaths = specific.watchPaths as string[];
-    }
-  }
-  if (permissionDecision === "deny") blocked = true;
-  const reason = continueProcessing
-    ? (decisionReason ?? exitReason ?? stopReason)
-    : (stopReason ?? decisionReason ?? exitReason);
+  const policy = mergePolicy(event);
+  const progress = initialMergeProgress();
+  for (const item of invocations) mergeInvocation(progress, item, policy);
+  if (progress.permissionDecision === "deny") progress.blocked = true;
   return {
     invocations,
-    blocked,
-    continue: continueProcessing,
-    reason,
-    systemMessages,
-    terminalSequences,
-    additionalContext,
-    exitTwoStderr,
-    permissionDecision,
-    permissionRequestDecision,
-    updatedInput,
-    updatedToolOutput,
-    updatedMCPToolOutput,
-    displayContent,
-    worktreePath,
-    retry,
-    elicitationAction,
-    elicitationContent,
-    initialUserMessage,
-    sessionTitle,
-    suppressOriginalPrompt,
-    watchPaths,
-    reloadSkills,
-    updatedPermissions,
+    blocked: progress.blocked,
+    continue: progress.continueProcessing,
+    reason: mergedReason(progress),
+    systemMessages: progress.systemMessages,
+    terminalSequences: progress.terminalSequences,
+    additionalContext: progress.additionalContext,
+    exitTwoStderr: progress.exitTwoStderr,
+    permissionDecision: progress.permissionDecision,
+    permissionRequestDecision: progress.permissionRequestDecision,
+    updatedInput: progress.updatedInput,
+    updatedToolOutput: progress.updatedToolOutput,
+    updatedMCPToolOutput: progress.updatedMCPToolOutput,
+    displayContent: progress.displayContent,
+    worktreePath: progress.worktreePath,
+    retry: progress.retry,
+    elicitationAction: progress.elicitationAction,
+    elicitationContent: progress.elicitationContent,
+    initialUserMessage: progress.initialUserMessage,
+    sessionTitle: progress.sessionTitle,
+    suppressOriginalPrompt: progress.suppressOriginalPrompt,
+    watchPaths: progress.watchPaths,
+    reloadSkills: progress.reloadSkills,
+    updatedPermissions: progress.updatedPermissions,
   };
 }

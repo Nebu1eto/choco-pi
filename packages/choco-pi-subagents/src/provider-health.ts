@@ -50,7 +50,7 @@ export function classifyTerminalFailure(
 
 export function retryAfterMsFromFailure(failure: TerminalFailureInput): number | undefined {
   const text = failureText(failure);
-  const match = text.match(/retry-after["'\s:=]+(\d+(?:\.\d+)?)/i);
+  const match = /retry-after["'\s:=]+(\d+(?:\.\d+)?)/i.exec(text);
   if (!match) return undefined;
   const milliseconds = Number(match[1]) * 1_000;
   return Number.isFinite(milliseconds) ? milliseconds : undefined;

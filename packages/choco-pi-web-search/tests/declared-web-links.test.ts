@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,15 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseHTML } from "linkedom";
+import { arr, nul, str, union } from "@earendil-works/pi-schema";
 import { appendDeclaredWebLinks, discoverDeclaredWebLinks } from "../declared-web-links.ts";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const extractModuleUrl = new URL("../extract.ts", import.meta.url).href;
 
-function runChild(script) {
+function runChild(script: string) {
   const home = mkdtempSync(join(tmpdir(), "pi-web-access-declared-links-"));
   writeFileSync(
-    join(home, "web-search.json"),
-    JSON.stringify({ fetchRouting: { providers: ["http"] } }) + "\n",
+    join(home, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { fetchRouting: { providers: ["http"] } } } }) + "\n",
     "utf8",
   );
   const childEnv = {
@@ -150,7 +151,19 @@ test("HTML extraction surfaces declared documentation links without broad URL he
 		console.log(JSON.stringify({ readable, readableCalls, shell, shellCalls, fallback, fallbackCalls, generic }));
 	`);
   assert.equal(child.status, 0, child.stderr);
-  const output = JSON.parse(child.stdout.trim());
+  const ExtractedSchema = openObject({ error: union([str(), nul()]), content: str() });
+  const output = decodeJson(
+    openObject({
+      readable: ExtractedSchema,
+      readableCalls: arr(str()),
+      shell: ExtractedSchema,
+      shellCalls: arr(str()),
+      fallback: ExtractedSchema,
+      fallbackCalls: arr(str()),
+      generic: ExtractedSchema,
+    }),
+    child.stdout.trim(),
+  );
 
   assert.equal(output.readable.error, null);
   assert.match(output.readable.content, /Readable article content/);

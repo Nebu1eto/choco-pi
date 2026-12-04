@@ -1,6 +1,6 @@
 import { logExtension } from "../clients/extension-log.ts";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { warmDispatchIntegration, loadDispatchIntegration } from "../clients/dispatch/lazy.ts";
 import { initLSPConfig } from "../clients/lsp/config.ts";
 
@@ -11,7 +11,7 @@ export interface ProcessState {
   lastLoggedLoopWorstMs: number;
   sessionWorstRealBlockMs: number;
   sessionSuspectedStalls: number;
-  latestEventCtx: any;
+  latestEventCtx: ExtensionContext | undefined;
   readBridgeRegistered: boolean;
   readBridgeGetFlag: ((name: string) => boolean | string | undefined) | undefined;
   turnSummaryEmitRegistered: boolean;
@@ -41,11 +41,11 @@ export function warmDispatchAtSessionStart(): void {
     .then((integration) => {
       processState.loadedDispatchIntegration = integration;
     })
-    .catch((err) => {
+    .catch((cause: unknown) => {
       logExtension({
         subsystem: "dispatch",
         level: "warn",
-        message: `dispatch warm failed: ${err}`,
+        message: `dispatch warm failed: ${String(cause)}`,
       });
     });
 }
@@ -56,7 +56,7 @@ export function resetDispatchBaselines(cwd?: string): void {
   });
 }
 
-export function rememberEventCtx(ctx: any): void {
+export function rememberEventCtx(ctx: ExtensionContext | undefined): void {
   if (ctx) processState.latestEventCtx = ctx;
 }
 

@@ -1,10 +1,10 @@
-import { RequestError } from "@agentclientprotocol/sdk";
-import { type BoundaryValue, isBoundaryRecord } from "../boundary.ts";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { type BoundaryValue, boundaryText, isBoundaryRecord } from "../boundary.ts";
 import { getAuthMethods } from "./auth.ts";
 
 export function maybeAuthRequiredError(err: BoundaryValue): RequestError | null {
   const message = isBoundaryRecord(err) ? err.message : undefined;
-  const msg = String(message ?? err ?? "");
+  const msg = boundaryText(message ?? err ?? "");
   const s = msg.toLowerCase();
 
   const patterns = [

@@ -1,10 +1,9 @@
 import { PiRpcProcess, PiRpcSpawnError } from "../pi-rpc/process.ts";
-import { parseSlashInvocation } from "./pi-commands.ts";
+import { parseSlashInvocation, type SlashInvocation } from "./pi-commands.ts";
 import {
   type LoadSessionRequest,
   type InitializeRequest,
   type ListSessionsRequest,
-  type Agent as ACPAgent,
   RequestError,
   type InitializeResponse,
   type NewSessionRequest,
@@ -22,12 +21,13 @@ import {
   type SetSessionModeResponse,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import {
   SessionManager,
   type AcpConnection,
   type PiAcpSession,
   PI_ACP_MAX_LIVE_SESSIONS,
+  type StopReason as SessionStopReason,
 } from "./session.ts";
 import { SessionStore } from "./session-store.ts";
 import {
@@ -40,16 +40,17 @@ import {
   type PiMessages,
   arrayField,
 } from "../pi-rpc/protocol.ts";
-import { type BoundaryValue, isString } from "../boundary.ts";
+import { type BoundaryValue, boundaryText, isString, promiseFrom } from "../boundary.ts";
 import { getEnableSkillCommands, getQuietStartup, getAgentDir } from "./pi-settings.ts";
-import { existsSync, unlinkSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { access, readdir, readFile, stat, unlink } from "node:fs/promises";
+import packageJson from "../../package.json" with { type: "json" };
 import { findPiSession, listPiSessions } from "./pi-sessions.ts";
 import { getAuthMethods } from "./auth.ts";
 import { SessionCommandCatalogs } from "./agent-command-catalogs.ts";
 import { replayPiMessages } from "./agent-history-replay.ts";
 import { runBuiltinCommand } from "./agent-builtin-commands.ts";
-import { isAbsolute, join, basename, dirname } from "node:path";
-import { loadSlashCommands } from "./slash-commands.ts";
+import { isAbsolute, join, basename } from "node:path";
+import { type FileSlashCommand, loadSlashCommands } from "./slash-commands.ts";
 import { missingPiCapability, attemptRpc, failureText } from "./agent-rpc.ts";
 import { maybeAuthRequiredError } from "./auth-required.ts";
 import {
@@ -61,7 +62,6 @@ import {
   THOUGHT_LEVEL_CONFIG_ID,
 } from "./agent-session-config.ts";
 import { promptToPiMessage } from "./translate/prompt.ts";
-import { fileURLToPath } from "node:url";
 import { probePiStartup, startupInfoAgentDirs } from "./agent-pi-version.ts";
 
 export { readPiVersion, findPiChangelog, startupInfoAgentDirs } from "./agent-pi-version.ts";
@@ -76,18 +76,13 @@ type StoredSessionLocation = {
   sessionFile: string;
 };
 
-type PiAcpAgentConfig = {
+export type PiAcpAgentConfig = {
   piCommand?: string;
 };
 
 type RestoreSessionOptions = {
   cwd?: string;
   mcpServers?: LoadSessionRequest["mcpServers"];
-};
-
-type SetSessionModelRequest = {
-  sessionId: string;
-  modelId: string;
 };
 
 export type SessionManagerLike = Pick<
@@ -111,9 +106,57 @@ function listSessionsCwd(params: ListSessionsRequest): string | undefined {
   return cwd?.trim() ? cwd : undefined;
 }
 
-const pkg = readNearestPackageJson(import.meta.url);
+type NewSessionStartup = {
+  state: PiState | null;
+  availableModels: PiAvailableModels | null;
+  commands: PiCommands | null;
+};
 
-export class PiAcpAgent implements ACPAgent {
+function missingModelAuthError(): RequestError {
+  return RequestError.authRequired(
+    { authMethods: getAuthMethods() },
+    "Configure an API key or log in with an OAuth provider.",
+  );
+}
+
+function newSessionStartupFailure(
+  availableModels: PiAvailableModels | null,
+  availableModelsErr: BoundaryValue,
+  stateErr: BoundaryValue,
+): RequestError | null {
+  const availableModelsAuthErr = maybeAuthRequiredError(availableModelsErr);
+  if (availableModelsAuthErr) return availableModelsAuthErr;
+  if (availableModelsErr) return RequestError.internalError({}, failureText(availableModelsErr));
+
+  const rawModelsCount = Array.isArray(availableModels?.models) ? availableModels.models.length : 0;
+  if (rawModelsCount === 0) return missingModelAuthError();
+  if (stateErr && maybeAuthRequiredError(stateErr)) return missingModelAuthError();
+  return null;
+}
+
+function quietStartupPrelude(updateNotice: string | null): string {
+  return updateNotice ? updateNotice + "\n" : "";
+}
+
+function promptFileCommandData(fileCommands: FileSlashCommand[]): BoundaryValue {
+  return {
+    commands: fileCommands.map((command) => ({
+      name: command.name,
+      description: command.description,
+      source: "prompt",
+      location: command.source,
+    })),
+  };
+}
+
+function promptStopReason(result: SessionStopReason, session: PiAcpSession): StopReason {
+  if (result !== "error") return result;
+  return session.wasCancelRequested() ? "cancelled" : "end_turn";
+}
+
+const pkg: PackageIdentity = { name: packageJson.name, version: packageJson.version };
+
+export class PiAcpAgent {
   private readonly conn: AcpConnection;
   private readonly sessions: SessionManagerLike;
   private readonly store: SessionStoreLike = new SessionStore();
@@ -163,10 +206,9 @@ export class PiAcpAgent implements ACPAgent {
     const enableSkillCommands = getEnableSkillCommands(cwd);
     this.assertCurrent(generation);
 
-    const getCommands = proc.getCommands;
     const emptyCommands: PiCommands = { commands: [] };
     const commandData: BoundaryValue =
-      data ?? (getCommands ? await getCommands.call(proc) : emptyCommands);
+      data ?? (proc.getCommands ? await proc.getCommands() : emptyCommands);
     this.assertCurrent(generation);
     if (this.sessions.maybeGet(sessionId)?.proc !== proc) {
       throw new Error(`Pi ACP session was replaced while refreshing commands: ${sessionId}`);
@@ -197,29 +239,24 @@ export class PiAcpAgent implements ACPAgent {
     return () => this.refreshAvailableCommands(sessionId);
   }
 
-  private cleanupFailedNewSession(sessionId: string, state?: PiState | null): void {
+  private async cleanupFailedNewSession(sessionId: string, state?: PiState | null): Promise<void> {
     this.sessions.close(sessionId);
 
     const stateFile = state?.sessionFile;
-    const sessionFile =
-      stateFile && stateFile.trim() ? stateFile : this.store.get(sessionId)?.sessionFile;
+    const sessionFile = stateFile?.trim() ? stateFile : this.store.get(sessionId)?.sessionFile;
 
-    if (sessionFile && sessionFile.trim()) {
-      try {
-        if (existsSync(sessionFile)) unlinkSync(sessionFile);
-      } catch {}
-    }
+    if (sessionFile?.trim()) await removeSessionFile(sessionFile);
 
     this.store.delete(sessionId);
   }
 
-  private findStoredSession(sessionId: string): StoredSessionLocation | null {
+  private async findStoredSession(sessionId: string): Promise<StoredSessionLocation | null> {
     const stored = this.store.get(sessionId);
     if (stored?.cwd && stored?.sessionFile) {
       return { cwd: stored.cwd, sessionFile: stored.sessionFile };
     }
 
-    const piSession = findPiSession(sessionId);
+    const piSession = await findPiSession(sessionId);
     if (!piSession) return null;
 
     this.store.upsert({
@@ -251,7 +288,8 @@ export class PiAcpAgent implements ACPAgent {
     if (inFlight) return inFlight;
 
     const restorePromise = (async () => {
-      const stored = this.findStoredSession(sessionId);
+      const stored = await this.findStoredSession(sessionId);
+      this.assertCurrent(generation);
       if (!stored) {
         throw RequestError.invalidParams(`Unknown sessionId: ${sessionId}`);
       }
@@ -308,34 +346,36 @@ export class PiAcpAgent implements ACPAgent {
     }
   }
 
-  async initialize(params: InitializeRequest): Promise<InitializeResponse> {
-    const supportedVersion = 1;
-    const requested = params.protocolVersion;
+  initialize(params: InitializeRequest): Promise<InitializeResponse> {
+    return promiseFrom(() => {
+      const supportedVersion = 1;
+      const requested = params.protocolVersion;
 
-    return {
-      protocolVersion: requested === supportedVersion ? requested : supportedVersion,
-      agentInfo: {
-        name: pkg.name ?? "pi-acp",
-        title: "pi ACP adapter",
-        version: pkg.version ?? "0.0.0",
-      },
-      authMethods: getAuthMethods({
-        supportsTerminalAuthMeta: clientSupportsTerminalAuthMeta(params),
-      }),
-      agentCapabilities: {
-        loadSession: true,
-        mcpCapabilities: { http: false, sse: false },
-        promptCapabilities: {
-          image: true,
-          audio: false,
-          embeddedContext: process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT === "true",
+      return {
+        protocolVersion: requested === supportedVersion ? requested : supportedVersion,
+        agentInfo: {
+          name: pkg.name ?? "pi-acp",
+          title: "pi ACP adapter",
+          version: pkg.version ?? "0.0.0",
         },
-        sessionCapabilities: {
-          list: {},
-          delete: {},
+        authMethods: getAuthMethods({
+          supportsTerminalAuthMeta: clientSupportsTerminalAuthMeta(params),
+        }),
+        agentCapabilities: {
+          loadSession: true,
+          mcpCapabilities: { http: false, sse: false },
+          promptCapabilities: {
+            image: true,
+            audio: false,
+            embeddedContext: process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT === "true",
+          },
+          sessionCapabilities: {
+            list: {},
+            delete: {},
+          },
         },
-      },
-    };
+      };
+    });
   }
 
   async newSession(params: NewSessionRequest) {
@@ -349,7 +389,8 @@ export class PiAcpAgent implements ACPAgent {
     this.assertCurrent(generation);
     this.lastSessionCwd = cwd;
 
-    const fileCommands = loadSlashCommands(cwd);
+    const fileCommands = await loadSlashCommands(cwd);
+    this.assertCurrent(generation);
     const enableSkillCommands = getEnableSkillCommands(cwd);
     const startupProbe = probePiStartup(this.piCommand);
 
@@ -364,60 +405,10 @@ export class PiAcpAgent implements ACPAgent {
     const proc = session.proc;
     const sessionId = session.sessionId;
 
-    const getState = proc.getState;
-    const getAvailableModels = proc.getAvailableModels;
-    const getCommands = proc.getCommands;
-    if (!getState) throw missingPiCapability("get_state");
-    if (!getAvailableModels) throw missingPiCapability("get_available_models");
-
-    const [stateAttempt, availableModelsAttempt, commandsAttempt] = await Promise.all([
-      attemptRpc(getState.call(proc)),
-      attemptRpc(getAvailableModels.call(proc)),
-      getCommands ? attemptRpc(getCommands.call(proc)) : Promise.resolve(null),
-    ]);
-    this.assertCurrent(generation);
-
-    const state: PiState | null = stateAttempt.value;
-    const stateErr = stateAttempt.error;
-    const availableModels: PiAvailableModels | null = availableModelsAttempt.value;
-    const availableModelsErr = availableModelsAttempt.error;
-    const commands: PiCommands | null = commandsAttempt?.value ?? null;
-
-    const availableModelsAuthErr = maybeAuthRequiredError(availableModelsErr);
-
-    if (availableModelsAuthErr) {
-      this.cleanupFailedNewSession(sessionId, state);
-      throw availableModelsAuthErr;
-    }
-
-    if (availableModelsErr) {
-      this.cleanupFailedNewSession(sessionId, state);
-      throw RequestError.internalError({}, failureText(availableModelsErr));
-    }
-
-    const rawModelsCount = Array.isArray(availableModels?.models)
-      ? availableModels.models.length
-      : 0;
-
-    if (rawModelsCount === 0) {
-      this.cleanupFailedNewSession(sessionId, state);
-      throw RequestError.authRequired(
-        { authMethods: getAuthMethods() },
-        "Configure an API key or log in with an OAuth provider.",
-      );
-    }
-
-    if (stateErr && maybeAuthRequiredError(stateErr)) {
-      this.cleanupFailedNewSession(sessionId, state);
-      throw RequestError.authRequired(
-        { authMethods: getAuthMethods() },
-        "Configure an API key or log in with an OAuth provider.",
-      );
-    }
-
+    const startup = await this.fetchNewSessionStartup(sessionId, proc, generation);
     const { configOptions, models, modes } = await getSessionConfiguration(proc, {
-      state,
-      availableModels,
+      state: startup.state,
+      availableModels: startup.availableModels,
     });
     this.assertCurrent(generation);
 
@@ -426,32 +417,21 @@ export class PiAcpAgent implements ACPAgent {
     this.assertCurrent(generation);
 
     const preludeText = quietStartup
-      ? updateNotice
-        ? updateNotice + "\n"
-        : ""
-      : buildStartupInfo({
-          cwd,
-          fileCommands,
-          updateNotice,
-          piVersion,
-        });
-
+      ? quietStartupPrelude(updateNotice)
+      : await buildStartupInfo({ cwd, updateNotice, piVersion });
+    this.assertCurrent(generation);
     if (preludeText) session.setStartupInfo(preludeText);
 
     this.sessions.retainRecent?.(sessionId, PI_ACP_MAX_LIVE_SESSIONS);
 
-    const fallbackCommandData: BoundaryValue = {
-      commands: fileCommands.map((command) => ({
-        name: command.name,
-        description: command.description,
-        source: "prompt",
-        location: command.source,
-      })),
-    };
-    const initialCommandData: BoundaryValue = commands ?? fallbackCommandData;
+    const initialCommandData: BoundaryValue =
+      startup.commands ?? promptFileCommandData(fileCommands);
     this.commandCatalogs.replace(sessionId, proc, initialCommandData, enableSkillCommands);
 
-    const response = {
+    if (preludeText) this.scheduleStartupInfo(session, generation);
+    this.scheduleAvailableCommandsUpdate(conn, sessionId, proc, generation);
+
+    return {
       sessionId,
       configOptions,
       models,
@@ -462,12 +442,51 @@ export class PiAcpAgent implements ACPAgent {
         },
       },
     };
+  }
 
-    if (preludeText)
-      setTimeout(() => {
-        if (this.active && this.generation === generation) session.sendStartupInfoIfPending();
-      }, 0);
+  private async fetchNewSessionStartup(
+    sessionId: string,
+    proc: PiAcpSession["proc"],
+    generation: number,
+  ): Promise<NewSessionStartup> {
+    if (!proc.getState) throw missingPiCapability("get_state");
+    if (!proc.getAvailableModels) throw missingPiCapability("get_available_models");
 
+    const [stateAttempt, availableModelsAttempt, commandsAttempt] = await Promise.all([
+      attemptRpc(proc.getState()),
+      attemptRpc(proc.getAvailableModels()),
+      proc.getCommands ? attemptRpc(proc.getCommands()) : Promise.resolve(null),
+    ]);
+    this.assertCurrent(generation);
+
+    const state: PiState | null = stateAttempt.value;
+    const availableModels: PiAvailableModels | null = availableModelsAttempt.value;
+    const failure = newSessionStartupFailure(
+      availableModels,
+      availableModelsAttempt.error,
+      stateAttempt.error,
+    );
+    if (failure) {
+      await this.cleanupFailedNewSession(sessionId, state);
+      throw failure;
+    }
+
+    const commands: PiCommands | null = commandsAttempt?.value ?? null;
+    return { state, availableModels, commands };
+  }
+
+  private scheduleStartupInfo(session: PiAcpSession, generation: number): void {
+    setTimeout(() => {
+      if (this.active && this.generation === generation) session.sendStartupInfoIfPending();
+    }, 0);
+  }
+
+  private scheduleAvailableCommandsUpdate(
+    conn: AcpConnection,
+    sessionId: string,
+    proc: PiAcpSession["proc"],
+    generation: number,
+  ): void {
     setTimeout(() => {
       if (!this.active || this.generation !== generation) return;
       const owned = this.commandCatalogs.get(sessionId);
@@ -481,12 +500,10 @@ export class PiAcpAgent implements ACPAgent {
         },
       });
     }, 0);
-
-    return response;
   }
 
-  async authenticate(_params: AuthenticateRequest) {
-    return;
+  authenticate(_params: AuthenticateRequest): Promise<void> {
+    return Promise.resolve();
   }
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -523,62 +540,73 @@ export class PiAcpAgent implements ACPAgent {
       params.prompt,
       process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT === "true",
     );
-    const startsWithSlash = message.startsWith("/");
     const invocation = parseSlashInvocation(message);
 
-    if (startsWithSlash && (!invocation || images.length > 0)) {
+    if (message.startsWith("/") && (!invocation || images.length > 0)) {
       throw RequestError.invalidParams(
         {},
         "Slash commands must be a single text line without image attachments.",
       );
     }
 
+    if (invocation) {
+      const handled = await this.runSlashInvocation(session, invocation, generation);
+      if (handled) return handled;
+    }
+
+    const result = await session.prompt(message, images);
+    return { stopReason: promptStopReason(result, session) };
+  }
+
+  private async runSlashInvocation(
+    session: PiAcpSession,
+    invocation: SlashInvocation,
+    generation: number,
+  ): Promise<PromptResponse | undefined> {
     const ownedCatalog = this.commandCatalogs.get(session.sessionId);
-    if (invocation && ownedCatalog?.proc !== session.proc) {
+    if (ownedCatalog?.proc !== session.proc) {
       await this.publishCommandCatalog(session);
       this.assertCurrent(generation);
     }
 
-    const command = invocation
-      ? this.commandCatalogs.entry(session.sessionId, session.proc, invocation.name)
-      : undefined;
-    if (invocation && !command) {
+    const command = this.commandCatalogs.entry(session.sessionId, session.proc, invocation.name);
+    if (!command) {
       throw RequestError.invalidParams(
         {},
         `Unknown or unavailable slash command: /${invocation.name}`,
       );
     }
 
-    if (invocation && command?.source === "extension") {
-      const sessionId = session.sessionId;
-      const proc = session.proc;
-      await proc.prompt(invocation.text, []);
-      this.assertCurrent(generation);
-
-      if (this.sessions.maybeGet(sessionId)?.proc === proc) {
-        try {
-          await this.publishCommandCatalog(session);
-        } catch {}
+    if (command.source === "extension") {
+      return this.runExtensionCommand(session, invocation, generation);
+    }
+    if (command.source !== "builtin") return undefined;
+    return runBuiltinCommand(session, invocation, {
+      piCommand: this.piCommand,
+      assertCurrent: () => {
         this.assertCurrent(generation);
-      }
+      },
+    });
+  }
 
-      return { stopReason: "end_turn" };
+  private async runExtensionCommand(
+    session: PiAcpSession,
+    invocation: SlashInvocation,
+    generation: number,
+  ): Promise<PromptResponse> {
+    const sessionId = session.sessionId;
+    const proc = session.proc;
+    await proc.prompt(invocation.text, []);
+    this.assertCurrent(generation);
+
+    if (this.sessions.maybeGet(sessionId)?.proc === proc) {
+      try {
+        await this.publishCommandCatalog(session);
+      } catch {}
+      this.assertCurrent(generation);
     }
 
-    if (invocation && command?.source === "builtin") {
-      const handled = await runBuiltinCommand(session, invocation, {
-        piCommand: this.piCommand,
-        assertCurrent: () => this.assertCurrent(generation),
-      });
-      if (handled) return handled;
-    }
-
-    const result = await session.prompt(message, images);
-
-    const stopReason: StopReason =
-      result === "error" ? (session.wasCancelRequested() ? "cancelled" : "end_turn") : result;
-
-    return { stopReason };
+    return { stopReason: "end_turn" };
   }
 
   async cancel(params: CancelNotification): Promise<void> {
@@ -597,7 +625,7 @@ export class PiAcpAgent implements ACPAgent {
         effectiveCwd = undefined;
       }
     }
-    const filtered = listPiSessions(effectiveCwd);
+    const filtered = await listPiSessions(effectiveCwd);
 
     const offset = params.cursor ? Number.parseInt(params.cursor, 10) : 0;
     const start = Number.isFinite(offset) && offset > 0 ? offset : 0;
@@ -621,12 +649,14 @@ export class PiAcpAgent implements ACPAgent {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
     }
+    const generation = this.generation;
 
     this.sessions.close(params.sessionId);
 
     this.lastSessionCwd = params.cwd;
 
-    const stored = this.findStoredSession(params.sessionId);
+    const stored = await this.findStoredSession(params.sessionId);
+    this.assertCurrent(generation);
     if (!stored) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`);
     }
@@ -637,7 +667,8 @@ export class PiAcpAgent implements ACPAgent {
       mcpServers: params.mcpServers,
     });
     const proc = session.proc;
-    const fileCommands = loadSlashCommands(params.cwd);
+    const fileCommands = await loadSlashCommands(params.cwd);
+    this.assertCurrent(generation);
 
     this.sessions.retainRecent?.(session.sessionId, PI_ACP_MAX_LIVE_SESSIONS);
 
@@ -647,17 +678,15 @@ export class PiAcpAgent implements ACPAgent {
       sessionFile: stored.sessionFile,
     });
 
-    const getMessages = proc.getMessages;
-    if (!getMessages) throw missingPiCapability("get_messages");
-    const data: PiMessages = await getMessages.call(proc);
+    if (!proc.getMessages) throw missingPiCapability("get_messages");
+    const data: PiMessages = await proc.getMessages();
     await replayPiMessages(session, data.messages, params.cwd);
 
     const { configOptions, models, modes } = await getSessionConfiguration(proc);
     let loadCommandData: BoundaryValue;
     try {
-      const getCommands = proc.getCommands;
-      if (!getCommands) throw missingPiCapability("get_commands");
-      loadCommandData = await getCommands.call(proc);
+      if (!proc.getCommands) throw missingPiCapability("get_commands");
+      loadCommandData = await proc.getCommands();
     } catch {
       loadCommandData = {
         commands: fileCommands.map((command) => ({
@@ -702,7 +731,7 @@ export class PiAcpAgent implements ACPAgent {
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     const stored = this.store.get(params.sessionId);
-    const piSession = findPiSession(params.sessionId);
+    const piSession = await findPiSession(params.sessionId);
 
     if (!stored && !piSession) {
       return {};
@@ -710,34 +739,23 @@ export class PiAcpAgent implements ACPAgent {
 
     const sessionFile = stored?.sessionFile ?? piSession?.sessionFile;
 
-    if (sessionFile) {
-      try {
-        if (existsSync(sessionFile)) unlinkSync(sessionFile);
-      } catch {}
-    }
+    if (sessionFile) await removeSessionFile(sessionFile);
 
     this.store.delete(params.sessionId);
 
     return {};
   }
 
-  async unstable_setSessionModel(params: SetSessionModelRequest): Promise<void> {
-    const session = await this.restoreSession(params.sessionId);
-    await setSessionModel(session.proc, params.modelId);
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc);
-  }
-
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
     const session = await this.restoreSession(params.sessionId);
 
-    const mode = String(params.modeId);
+    const mode = params.modeId;
     if (!isThinkingLevel(mode)) {
       throw RequestError.invalidParams(`Unknown modeId: ${mode}`);
     }
 
-    const setThinkingLevel = session.proc.setThinkingLevel;
-    if (!setThinkingLevel) throw missingPiCapability("set_thinking_level");
-    await setThinkingLevel.call(session.proc, mode);
+    if (!session.proc.setThinkingLevel) throw missingPiCapability("set_thinking_level");
+    await session.proc.setThinkingLevel(mode);
 
     void this.conn.sessionUpdate({
       sessionId: session.sessionId,
@@ -756,7 +774,7 @@ export class PiAcpAgent implements ACPAgent {
     params: SetSessionConfigOptionRequest,
   ): Promise<SetSessionConfigOptionResponse> {
     const session = await this.restoreSession(params.sessionId);
-    const configId = String(params.configId);
+    const configId = params.configId;
 
     if (!isString(params.value)) {
       throw RequestError.invalidParams(`Expected string value for config option: ${configId}`);
@@ -769,9 +787,8 @@ export class PiAcpAgent implements ACPAgent {
         throw RequestError.invalidParams(`Unknown thinking level: ${params.value}`);
       }
 
-      const setThinkingLevel = session.proc.setThinkingLevel;
-      if (!setThinkingLevel) throw missingPiCapability("set_thinking_level");
-      await setThinkingLevel.call(session.proc, params.value);
+      if (!session.proc.setThinkingLevel) throw missingPiCapability("set_thinking_level");
+      await session.proc.setThinkingLevel(params.value);
 
       void this.conn.sessionUpdate({
         sessionId: session.sessionId,
@@ -789,148 +806,153 @@ export class PiAcpAgent implements ACPAgent {
   }
 }
 
-function buildStartupInfo(opts: {
+async function buildStartupInfo(opts: {
   cwd: string;
-  fileCommands: ReturnType<typeof loadSlashCommands>;
   updateNotice: string | null;
   piVersion: string | null;
-}): string {
-  void opts.fileCommands;
-
+}): Promise<string> {
   const md: string[] = [];
 
-  if (opts.piVersion) {
-    md.push(`pi v${opts.piVersion}`);
-    md.push("---");
-    md.push("");
-  }
+  if (opts.piVersion) md.push(`pi v${opts.piVersion}`, "---", "");
 
-  const addSection = (title: string, items: string[]) => {
-    const cleaned = items.map((s) => s.trim()).filter(Boolean);
-    if (!cleaned.length) return;
-
-    md.push(`## ${title}`);
-    for (const item of cleaned) md.push(`- ${item}`);
-    md.push("");
-  };
-
-  const contextItems: string[] = [];
-  const contextPath = join(opts.cwd, "AGENTS.md");
-  if (existsSync(contextPath)) contextItems.push(contextPath);
-  addSection("Context", contextItems);
-
-  const skillsItems: string[] = [];
-
-  const pushSkillFromRoot = (root: string) => {
-    try {
-      for (const e of readdirSync(root)) {
-        const p = join(root, e);
-        try {
-          const st = statSync(p);
-          if (st.isFile() && e.toLowerCase().endsWith(".md")) {
-            skillsItems.push(p);
-          }
-        } catch {}
-      }
-
-      const stack: string[] = [root];
-      while (stack.length) {
-        const dir = stack.pop()!;
-        let entries: string[] = [];
-        try {
-          entries = readdirSync(dir);
-        } catch {
-          continue;
-        }
-
-        for (const name of entries) {
-          if (name === "node_modules" || name === ".git") continue;
-          const p = join(dir, name);
-          let st;
-          try {
-            st = statSync(p);
-          } catch {
-            continue;
-          }
-          if (st.isDirectory()) {
-            stack.push(p);
-          } else if (st.isFile() && name === "SKILL.md") {
-            skillsItems.push(p);
-          }
-        }
-      }
-    } catch {}
-  };
-
-  const globalSkillsDir = join(getAgentDir(), "skills");
-  pushSkillFromRoot(globalSkillsDir);
-
-  const legacyAgentsSkillsDir = join(process.env.HOME ?? "", ".agents", "skills");
-  pushSkillFromRoot(legacyAgentsSkillsDir);
-
-  const projectSkillsDir = join(opts.cwd, ".pi", "skills");
-  pushSkillFromRoot(projectSkillsDir);
-
-  addSection("Skills", skillsItems);
-
-  const promptsItems: string[] = [];
   const agentDirs = startupInfoAgentDirs();
-  const promptsDir = agentDirs.prompts;
-  try {
-    const prompts = readdirSync(promptsDir).filter((f) => f.endsWith(".md"));
-    for (const f of prompts) promptsItems.push(`/${basename(f, ".md")}`);
-  } catch {}
-  addSection("Prompts", promptsItems);
+  const [context, skills, prompts, extensions, packages] = await Promise.all([
+    projectContextFiles(opts.cwd),
+    startupSkillFiles(opts.cwd),
+    promptCommandNames(agentDirs.prompts),
+    extensionFiles(agentDirs.extensions),
+    settingsPackageItems(opts.cwd),
+  ]);
+  addStartupSection(md, "Context", context);
+  addStartupSection(md, "Skills", skills);
+  addStartupSection(md, "Prompts", prompts);
+  addStartupSection(md, "Extensions", extensions.concat(packages));
 
-  const extItems: string[] = [];
-  const extDir = agentDirs.extensions;
-  try {
-    const exts = readdirSync(extDir).filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
-    for (const f of exts) extItems.push(join(extDir, f));
-  } catch {}
-
-  const settingsPaths = [
-    join(getAgentDir(), "settings.json"),
-    join(opts.cwd, ".pi", "settings.json"),
-  ];
-  for (const settingsPath of settingsPaths) {
-    try {
-      const settings: BoundaryValue = JSON.parse(readFileSync(settingsPath, "utf-8"));
-      const pkgs = arrayField(settings, "packages") ?? [];
-      for (const pkg of pkgs) {
-        const s = String(pkg);
-        if (s.startsWith("npm:")) {
-          extItems.push(`${s}\n  - index.ts`);
-        } else {
-          extItems.push(s);
-        }
-      }
-    } catch {}
-  }
-
-  addSection("Extensions", extItems);
-
-  if (opts.updateNotice) {
-    md.push("---");
-    md.push(opts.updateNotice);
-    md.push("");
-  }
+  if (opts.updateNotice) md.push("---", opts.updateNotice, "");
 
   return md.join("\n").trim() + "\n";
 }
 
-function readNearestPackageJson(metaUrl: string): PackageIdentity {
-  try {
-    let dir = dirname(fileURLToPath(metaUrl));
+function addStartupSection(md: string[], title: string, items: string[]): void {
+  const cleaned = items.map((s) => s.trim()).filter(Boolean);
+  if (!cleaned.length) return;
 
-    for (let i = 0; i < 6; i++) {
-      const p = join(dir, "package.json");
-      if (existsSync(p)) {
-        const json: BoundaryValue = JSON.parse(readFileSync(p, "utf-8"));
-        return { name: stringField(json, "name"), version: stringField(json, "version") };
-      }
-      dir = dirname(dir);
+  md.push(`## ${title}`);
+  for (const item of cleaned) md.push(`- ${item}`);
+  md.push("");
+}
+
+async function removeSessionFile(sessionFile: string): Promise<void> {
+  try {
+    await unlink(sessionFile);
+  } catch {
+    return;
+  }
+}
+
+async function projectContextFiles(cwd: string): Promise<string[]> {
+  const contextPath = join(cwd, "AGENTS.md");
+  try {
+    await access(contextPath);
+    return [contextPath];
+  } catch {
+    return [];
+  }
+}
+
+async function startupSkillFiles(cwd: string): Promise<string[]> {
+  const roots = [
+    join(getAgentDir(), "skills"),
+    join(process.env.HOME ?? "", ".agents", "skills"),
+    join(cwd, ".pi", "skills"),
+  ];
+  const perRoot = await Promise.all(roots.map(skillFilesUnderRoot));
+  return perRoot.flat();
+}
+
+async function skillFilesUnderRoot(root: string): Promise<string[]> {
+  let names: string[];
+  try {
+    names = await readdir(root);
+  } catch {
+    return [];
+  }
+  const [topLevel, nested] = await Promise.all([
+    topLevelMarkdownFiles(root, names),
+    nestedSkillManifests(root),
+  ]);
+  return topLevel.concat(nested);
+}
+
+async function isFileOrDirectory(path: string): Promise<"file" | "directory" | undefined> {
+  try {
+    const stats = await stat(path);
+    if (stats.isFile()) return "file";
+    return stats.isDirectory() ? "directory" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readDirOrEmpty(dir: string): Promise<string[]> {
+  try {
+    return await readdir(dir);
+  } catch {
+    return [];
+  }
+}
+
+async function topLevelMarkdownFiles(root: string, names: readonly string[]): Promise<string[]> {
+  const files: string[] = [];
+  for (const name of names) {
+    const path = join(root, name);
+    if (!name.toLowerCase().endsWith(".md")) continue;
+    if ((await isFileOrDirectory(path)) === "file") files.push(path);
+  }
+  return files;
+}
+
+async function nestedSkillManifests(root: string): Promise<string[]> {
+  const manifests: string[] = [];
+  const stack: string[] = [root];
+  for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
+    for (const name of await readDirOrEmpty(dir)) {
+      if (name === "node_modules" || name === ".git") continue;
+      const path = join(dir, name);
+      const kind = await isFileOrDirectory(path);
+      if (kind === "directory") stack.push(path);
+      else if (kind === "file" && name === "SKILL.md") manifests.push(path);
     }
-  } catch {}
-  return { name: "pi-acp", version: "0.0.0" };
+  }
+  return manifests;
+}
+
+async function promptCommandNames(promptsDir: string): Promise<string[]> {
+  const names = await readDirOrEmpty(promptsDir);
+  return names.filter((f) => f.endsWith(".md")).map((f) => `/${basename(f, ".md")}`);
+}
+
+async function extensionFiles(extDir: string): Promise<string[]> {
+  const names = await readDirOrEmpty(extDir);
+  return names.filter((f) => f.endsWith(".ts") || f.endsWith(".js")).map((f) => join(extDir, f));
+}
+
+async function settingsPackageItems(cwd: string): Promise<string[]> {
+  const settingsPaths = [join(getAgentDir(), "settings.json"), join(cwd, ".pi", "settings.json")];
+  const perFile = await Promise.all(settingsPaths.map(settingsPackagesFrom));
+  return perFile.flat();
+}
+
+async function settingsPackagesFrom(settingsPath: string): Promise<string[]> {
+  try {
+    const settings: unknown = JSON.parse(await readFile(settingsPath, "utf-8"));
+    return (arrayField(settings, "packages") ?? []).map(settingsPackageItem);
+  } catch {
+    return [];
+  }
+}
+
+function settingsPackageItem(pkg: BoundaryValue): string {
+  const s = boundaryText(pkg);
+  return s.startsWith("npm:") ? `${s}\n  - index.ts` : s;
 }

@@ -23,6 +23,7 @@ function stopReasonFromAssistantError(stopReason: string | undefined): StopReaso
     case "error":
     case "aborted":
       return stopReason;
+    case undefined:
     default:
       return "error";
   }

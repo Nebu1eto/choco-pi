@@ -1,75 +1,59 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { EventBus, Extension } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { registerSupplementalEvents } from "../src/index.ts";
 import type { MergedHookResult } from "../src/index.ts";
-import type { RuntimeValue } from "../src/validation.ts";
+import type { HookDispatch } from "../src/supplemental-events.ts";
+import { scalarText } from "../src/validation.ts";
+import { createHostFixtures, loadTestExtension } from "./host-fixtures.ts";
 
-type Handler = (...args: RuntimeValue[]) => RuntimeValue;
+type EventHandler = (data: RuntimeValue) => RuntimeValue;
+type Supplemental = ReturnType<typeof registerSupplementalEvents>;
 
-interface SupplementalApiDouble {
-  on(channel: string, handler: Handler): void;
-  registerMarkdownTransformer(): void;
-  events: {
-    on(channel: string, handler: Handler): () => void;
-    emit(channel: string): void;
-  };
-}
-
-interface SupplementalContextDouble {
-  readonly mode?: "tui";
-  readonly cwd?: string;
-}
-
-interface SupplementalTestApi {
-  api: ExtensionAPI;
-  extensionHandlers: Map<string, Handler[]>;
-  eventHandlers: Map<string, Handler[]>;
+interface SupplementalHarness {
+  supplemental: Supplemental;
+  extensionHandlers: Extension["handlers"];
+  eventHandlers: Map<string, EventHandler[]>;
   emitted: string[];
 }
 
-function extensionApi(value: SupplementalApiDouble): ExtensionAPI {
-  // SAFETY: The focused supplemental tests invoke only the registration methods supplied by the double.
-  const api = {} as ExtensionAPI;
-  Object.assign(api, value);
-  return api;
-}
+const host = createHostFixtures();
 
-function extensionContext(value: SupplementalContextDouble): ExtensionContext {
-  // SAFETY: Each focused test supplies every ExtensionContext member exercised by its dispatch double.
-  return value as ExtensionContext;
-}
-
-function supplementalTestApi(): SupplementalTestApi {
-  const extensionHandlers = new Map<string, Handler[]>();
-  const eventHandlers = new Map<string, Handler[]>();
-  const emitted: string[] = [];
-  const addHandler = (handlers: Map<string, Handler[]>, channel: string, handler: Handler) => {
-    const registered = handlers.get(channel) ?? [];
-    registered.push(handler);
-    handlers.set(channel, registered);
-    return () => {
-      handlers.set(
-        channel,
-        registered.filter((candidate) => candidate !== handler),
-      );
-    };
+function recordingEventBus(
+  eventHandlers: Map<string, EventHandler[]>,
+  emitted: string[],
+): EventBus {
+  return {
+    on(channel: string, handler: EventHandler) {
+      const registered = eventHandlers.get(channel) ?? [];
+      registered.push(handler);
+      eventHandlers.set(channel, registered);
+      return () => {
+        eventHandlers.set(
+          channel,
+          registered.filter((candidate) => candidate !== handler),
+        );
+      };
+    },
+    emit(channel) {
+      emitted.push(channel);
+    },
   };
-  const api = extensionApi({
-    on(channel: string, handler: Handler) {
-      addHandler(extensionHandlers, channel, handler);
+}
+
+async function loadSupplemental(dispatch: HookDispatch): Promise<SupplementalHarness> {
+  const eventHandlers = new Map<string, EventHandler[]>();
+  const emitted: string[] = [];
+  let supplemental: Supplemental | undefined;
+  const { extension } = await loadTestExtension(
+    (pi) => {
+      supplemental = registerSupplementalEvents(pi, dispatch);
     },
-    registerMarkdownTransformer() {},
-    events: {
-      on(channel: string, handler: Handler) {
-        return addHandler(eventHandlers, channel, handler);
-      },
-      emit(channel: string) {
-        emitted.push(channel);
-      },
-    },
-  });
-  return { api, extensionHandlers, eventHandlers, emitted };
+    { events: recordingEventBus(eventHandlers, emitted) },
+  );
+  assert.ok(supplemental);
+  return { supplemental, extensionHandlers: extension.handlers, eventHandlers, emitted };
 }
 
 function emptyResult(): MergedHookResult {
@@ -85,7 +69,6 @@ function emptyResult(): MergedHookResult {
 }
 
 test("in-flight supplemental event stops without touching a disposed context", async () => {
-  const { api, eventHandlers, emitted } = supplementalTestApi();
   let resolveIdle!: (result: MergedHookResult) => void;
   const idle = new Promise<MergedHookResult>((resolve) => {
     resolveIdle = resolve;
@@ -93,15 +76,15 @@ test("in-flight supplemental event stops without touching a disposed context", a
   const dispatched: string[] = [];
   let stale = false;
   let contextAccesses = 0;
-  const oldContext = extensionContext({
+  const oldContext = host.makeContext({
     get mode() {
       contextAccesses += 1;
       if (stale) throw new Error("stale getter was touched");
       return "tui" as const;
     },
   });
-  const supplemental = registerSupplementalEvents(api, (event, ctx) => {
-    void ctx.mode;
+  const { supplemental, eventHandlers, emitted } = await loadSupplemental((event, ctx) => {
+    assert.equal(ctx.mode, "tui");
     dispatched.push(event);
     return event === "TeammateIdle" ? idle : Promise.resolve(emptyResult());
   });
@@ -124,24 +107,23 @@ test("in-flight supplemental event stops without touching a disposed context", a
 });
 
 test("in-flight subagent completion survives an ordinary fresh context update", async () => {
-  const { api, eventHandlers, emitted } = supplementalTestApi();
   let resolveIdle!: (result: MergedHookResult) => void;
   const idle = new Promise<MergedHookResult>((resolve) => {
     resolveIdle = resolve;
   });
   const dispatched: string[] = [];
-  const supplemental = registerSupplementalEvents(api, (event) => {
+  const { supplemental, eventHandlers, emitted } = await loadSupplemental((event) => {
     dispatched.push(event);
     return event === "TeammateIdle" ? idle : Promise.resolve(emptyResult());
   });
-  supplemental.setContext(extensionContext({}));
+  supplemental.setContext(host.makeContext());
 
   const stopped = eventHandlers.get("subagents:completed")?.[0];
   assert.ok(stopped);
   stopped({ id: "agent-1", workflowId: "flow-1", workflowStepId: "step-1" });
   assert.deepEqual(dispatched, ["TeammateIdle"]);
 
-  supplemental.setContext(extensionContext({}));
+  supplemental.setContext(host.makeContext());
   const blocked = emptyResult();
   blocked.blocked = true;
   blocked.reason = "continue working";
@@ -154,18 +136,19 @@ test("in-flight subagent completion survives an ordinary fresh context update", 
 });
 
 test("in-flight instruction loading stops before dispatching again with a disposed context", async () => {
-  const { api, extensionHandlers } = supplementalTestApi();
   let resolveFirst!: (result: MergedHookResult) => void;
   const first = new Promise<MergedHookResult>((resolve) => {
     resolveFirst = resolve;
   });
   const dispatched: string[] = [];
-  const ctx = extensionContext({ cwd: "/one" });
-  const supplemental = registerSupplementalEvents(api, (_event, dispatchContext, extra) => {
-    assert.equal(dispatchContext, ctx);
-    dispatched.push(String(extra?.file_path));
-    return first;
-  });
+  const ctx = host.makeContext({ cwd: "/one" });
+  const { supplemental, extensionHandlers } = await loadSupplemental(
+    (_event, dispatchContext, extra) => {
+      assert.equal(dispatchContext, ctx);
+      dispatched.push(scalarText(extra?.file_path));
+      return first;
+    },
+  );
   const beforeAgentStart = extensionHandlers.get("before_agent_start")?.[0];
   assert.ok(beforeAgentStart);
 
@@ -190,10 +173,9 @@ test("in-flight instruction loading stops before dispatching again with a dispos
 });
 
 test("awaited supplemental handlers propagate unrelated dispatch errors", async () => {
-  const { api, extensionHandlers } = supplementalTestApi();
   const failure = new Error("unrelated dispatch failure");
-  registerSupplementalEvents(api, async () => {
-    throw failure;
+  const { extensionHandlers } = await loadSupplemental(() => {
+    return Promise.reject(failure);
   });
   const turnEnd = extensionHandlers.get("turn_end")?.[0];
   assert.ok(turnEnd);
@@ -202,15 +184,14 @@ test("awaited supplemental handlers propagate unrelated dispatch errors", async 
     Promise.resolve(
       turnEnd(
         { toolResults: [{ toolName: "bash", toolCallId: "call-1", content: [] }] },
-        extensionContext({}),
+        host.makeContext(),
       ),
     ),
     (error) => error === failure,
   );
 });
 
-test("retired adapter elicitation event has no consumer", () => {
-  const { api, eventHandlers } = supplementalTestApi();
-  registerSupplementalEvents(api, async () => emptyResult());
+test("retired adapter elicitation event has no consumer", async () => {
+  const { eventHandlers } = await loadSupplemental(() => Promise.resolve(emptyResult()));
   assert.equal(eventHandlers.has("choco-pi-hooks:elicitation"), false);
 });

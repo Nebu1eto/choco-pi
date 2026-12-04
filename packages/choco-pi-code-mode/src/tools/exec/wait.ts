@@ -13,9 +13,13 @@ export function registerAbortHandler(
     onAbort();
     return () => {};
   }
-  const abortListener = () => onAbort();
+  const abortListener = () => {
+    onAbort();
+  };
   signal.addEventListener("abort", abortListener, { once: true });
-  return () => signal.removeEventListener("abort", abortListener);
+  return () => {
+    signal.removeEventListener("abort", abortListener);
+  };
 }
 
 export function waitForExitOrInactivity(

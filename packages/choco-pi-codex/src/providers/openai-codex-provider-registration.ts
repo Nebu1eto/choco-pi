@@ -1,3 +1,5 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import { errorMessage as describeError } from "@choco-pi/shared/value-guards";
 import { memoizedImport } from "@choco-pi/code-mode/memoized-import";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
@@ -13,9 +15,9 @@ import {
 
 const loadProvider = memoizedImport(() => import("./openai-codex-custom-provider.ts"));
 
-function importFailureMessage<ErrorValue>(
+function importFailureMessage(
   model: { provider: string; id: string },
-  error: ErrorValue,
+  error: BoundaryValue,
 ): AssistantMessage {
   return {
     role: "assistant",
@@ -32,7 +34,7 @@ function importFailureMessage<ErrorValue>(
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
     stopReason: "error",
-    errorMessage: error instanceof Error ? error.message : String(error),
+    errorMessage: describeError(error),
     timestamp: Date.now(),
   };
 }

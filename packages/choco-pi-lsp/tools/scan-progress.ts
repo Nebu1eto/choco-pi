@@ -1,5 +1,6 @@
 import type { RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeFunction } from "./runtime-values.ts";
+import { isRuntimeFunction, isRuntimeNumber } from "./runtime-values.ts";
+import { readObjectProperty } from "../clients/runtime-guards.ts";
 
 export type ToolUpdate = (update: {
   content: Array<{ type: "text"; text: string }>;
@@ -7,10 +8,12 @@ export type ToolUpdate = (update: {
 }) => void;
 
 export function scanningSummaryLine(details: RuntimeValue, text: string): string | null {
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const d = details as { phase?: string; completed?: number; total?: number } | undefined;
-  if (d?.phase !== "scanning") return null;
-  return text || `Scanning… ${d.completed ?? 0}/${d.total ?? 0}`;
+  if (readObjectProperty(details, "phase") !== "scanning") return null;
+  const completed = readObjectProperty(details, "completed");
+  const total = readObjectProperty(details, "total");
+  const completedCount = isRuntimeNumber(completed) ? completed : 0;
+  const totalCount = isRuntimeNumber(total) ? total : 0;
+  return text || `Scanning… ${completedCount}/${totalCount}`;
 }
 
 export function renderScanProgress(
@@ -30,8 +33,7 @@ export function makeProgressReporter(
   label?: string,
   throttleMs = 250,
 ): ((completed: number, total: number) => void) | undefined {
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const emit = onUpdate as ToolUpdate | undefined;
+  const emit = onUpdate;
   if (!isRuntimeFunction(emit)) return undefined;
   let lastEmit = 0;
   return (completed: number, total: number) => {

@@ -147,10 +147,11 @@ export async function readProviderUsages(
   settled.forEach((result, index) => {
     const name = adapters[index].displayName;
     if (result.status === "rejected") {
+      const reason: unknown = result.reason;
       providers.push({
         ok: false,
         name,
-        error: usageFailureMessage(result.reason),
+        error: usageFailureMessage(reason),
       });
     } else if (result.value === undefined) {
       absent.push(name);

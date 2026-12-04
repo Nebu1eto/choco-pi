@@ -32,25 +32,34 @@ export function isValidDomain(domain: string): boolean {
   );
 }
 
+const CAPABILITY_TRIGGERS: ReadonlyArray<
+  readonly [SearchCapability, (request: SearchRequest) => boolean]
+> = [
+  ["url", (request) => Boolean(request.url)],
+  ["lineno", (request) => request.lineno !== undefined],
+  ["recencyFilter", (request) => Boolean(request.recencyFilter)],
+  ["recencyDays", (request) => request.recencyDays !== undefined],
+  ["domainFilter", (request) => Boolean(request.domainFilter)],
+  [
+    "domainExclusions",
+    (request) => request.domainFilter?.some((domain) => domain.startsWith("-")) === true,
+  ],
+  ["includeContent", (request) => Boolean(request.includeContent)],
+  ["country", (request) => Boolean(request.country)],
+  ["language", (request) => Boolean(request.language)],
+  ["safesearch", (request) => Boolean(request.safesearch)],
+  ["offset", (request) => request.offset !== undefined],
+  ["exaSearchType", (request) => Boolean(request.exaSearchType)],
+  ["answerMode", (request) => Boolean(request.answerMode)],
+  ["responseLength", (request) => Boolean(request.responseLength)],
+  ["searchContextSize", (request) => Boolean(request.searchContextSize)],
+];
+
 export function requiredCapabilities(request: SearchRequest): SearchCapability[] {
   const required = new Set(request.requiredCapabilities ?? []);
-  if (request.url) required.add("url");
-  if (request.lineno !== undefined) required.add("lineno");
-  if (request.recencyFilter) required.add("recencyFilter");
-  if (request.recencyDays !== undefined) required.add("recencyDays");
-  if (request.domainFilter) required.add("domainFilter");
-  if (request.domainFilter?.some((domain) => domain.startsWith("-"))) {
-    required.add("domainExclusions");
+  for (const [capability, isRequested] of CAPABILITY_TRIGGERS) {
+    if (isRequested(request)) required.add(capability);
   }
-  if (request.includeContent) required.add("includeContent");
-  if (request.country) required.add("country");
-  if (request.language) required.add("language");
-  if (request.safesearch) required.add("safesearch");
-  if (request.offset !== undefined) required.add("offset");
-  if (request.exaSearchType) required.add("exaSearchType");
-  if (request.answerMode) required.add("answerMode");
-  if (request.responseLength) required.add("responseLength");
-  if (request.searchContextSize) required.add("searchContextSize");
   return [...required];
 }
 
@@ -74,7 +83,7 @@ export function incompatibility(
 export function normalizeSearchRequest(request: SearchRequest): SearchRequest {
   if (request.exaSearchType === undefined) return request;
   const existingExa = request.providerOptions?.exa;
-  if (existingExa && existingExa.searchType !== undefined) return request;
+  if (existingExa?.searchType !== undefined) return request;
   const mergedExa: JsonRecord = {
     ...existingExa,
     searchType: request.exaSearchType,

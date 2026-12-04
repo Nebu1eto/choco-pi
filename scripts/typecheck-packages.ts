@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const packagesDir = path.join(repoRoot, "packages");
+const tsrsLauncher = path.join(repoRoot, "node_modules", ".bin", "tsrs");
 
 async function packageProjects(): Promise<string[]> {
   const entries = await readdir(packagesDir, { withFileTypes: true });
@@ -19,12 +20,14 @@ async function packageProjects(): Promise<string[]> {
 
 function typecheck(project: string): Promise<number | null> {
   return new Promise((resolve, reject) => {
-    const child = spawn("npx", ["tsc", "--noEmit", "-p", project], {
+    const child = spawn(tsrsLauncher, ["--noEmit", "-p", project], {
       cwd: repoRoot,
       stdio: "inherit",
     });
     child.once("error", reject);
-    child.once("close", (code) => resolve(code));
+    child.once("close", (code) => {
+      resolve(code);
+    });
   });
 }
 

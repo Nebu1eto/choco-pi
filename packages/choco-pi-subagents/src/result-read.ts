@@ -1,5 +1,6 @@
 import type { AgentRecord } from "./types.ts";
 import { isRunningStatus } from "./types.ts";
+import { abortReasonRejection } from "./abortable.ts";
 
 export const SUBAGENT_RESULT_WAIT_TIMEOUT_MS = 5_000;
 const QUEUED_RESULT_POLL_MS = 250;
@@ -32,7 +33,6 @@ export type ResultReadClaim =
   | { kind: "terminal"; generation: number }
   | { kind: "terminal-refused"; generation: number }
   | { kind: "terminal-pending"; generation: number };
-type ResultWaitRejection = {} | null | undefined;
 
 function currentGeneration(record: ResultReadRecord): number {
   record.resultGeneration ??= 1;
@@ -162,8 +162,8 @@ export function formatResultReadGenerationChanged(
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(signal.reason);
-  return new Promise<void>((resolve, reject) => {
+  if (signal?.aborted) return abortReasonRejection(signal);
+  return new Promise<void>((resolve) => {
     const timer = setTimeout(finish, ms);
     function cleanup(): void {
       clearTimeout(timer);
@@ -175,7 +175,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
     }
     function onAbort(): void {
       cleanup();
-      reject(signal?.reason);
+      if (signal) resolve(abortReasonRejection(signal));
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
@@ -186,11 +186,13 @@ function settleWithin(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<ResultWaitOutcome> {
-  if (signal?.aborted) return Promise.reject(signal.reason);
+  if (signal?.aborted) return abortReasonRejection(signal);
   if (timeoutMs <= 0) return Promise.resolve("timed-out");
-  return new Promise<ResultWaitOutcome>((resolve, reject) => {
+  return new Promise<ResultWaitOutcome>((resolve) => {
     let done = false;
-    const timer = setTimeout(() => finish("timed-out"), timeoutMs);
+    const timer = setTimeout(() => {
+      finish("timed-out");
+    }, timeoutMs);
     function cleanup(): void {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
@@ -201,19 +203,23 @@ function settleWithin(
       cleanup();
       resolve(outcome);
     }
-    function fail(error: ResultWaitRejection): void {
+    function fail(rejection: PromiseLike<ResultWaitOutcome>): void {
       if (done) return;
       done = true;
       cleanup();
-      reject(error);
+      resolve(rejection);
     }
     function onAbort(): void {
-      fail(signal?.reason);
+      if (signal) fail(abortReasonRejection(signal));
     }
     signal?.addEventListener("abort", onAbort, { once: true });
     promise.then(
-      () => finish("settled"),
-      (error) => fail(error),
+      () => {
+        finish("settled");
+      },
+      () => {
+        fail(promise.then((): ResultWaitOutcome => "settled"));
+      },
     );
   });
 }

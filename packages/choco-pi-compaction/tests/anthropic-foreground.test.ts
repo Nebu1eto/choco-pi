@@ -1,25 +1,17 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
-  type AssistantMessage,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type AssistantMessage, type JsonObject, type Model } from "@earendil-works/pi-ai";
 import { streamSimple as installedStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import {
   type AgentSession,
   type CompactionEntry,
-  createAgentSession,
   defineTool,
-  DefaultResourceLoader,
   type ExtensionAPI,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -43,6 +35,13 @@ import { mainOwnerKey } from "../src/ownership.ts";
 import { triggerOfDetails } from "../src/trigger.ts";
 import { BACKGROUND_OFF_SETTINGS_PATHS } from "./host-harness.ts";
 import { hostParams } from "./schema-bridge.ts";
+import { requestBodyText } from "./request-body.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  startBoundSession,
+  writeLaneSidecar,
+} from "./bound-session.ts";
 
 const OAUTH_KEY = "sk-ant-oat01-foreground-non-secret-placeholder";
 
@@ -191,8 +190,11 @@ const STEP_TOOL = defineTool({
   label: "step",
   description: "deterministic step",
   parameters: hostParams(obj({ label: str() })),
-  async execute(_id, params) {
-    return { content: [{ type: "text", text: `STEP-RESULT-${params.label}` }], details: {} };
+  execute(_id, params) {
+    return Promise.resolve({
+      content: [{ type: "text", text: `STEP-RESULT-${params.label}` }],
+      details: {},
+    });
   },
 });
 
@@ -236,7 +238,7 @@ function recordingFetch(respond: (index: number, sent: Sent) => Response | Promi
   const recording: RecordingFetch = {
     sent,
     fetch: async (_input, init) => {
-      const text = String(init?.body ?? "");
+      const text = requestBodyText(init);
       const entry: Sent = {
         headers: new Headers(init?.headers),
         text,
@@ -313,13 +315,7 @@ async function createRig(options: RigOptions): Promise<Rig> {
     ...MODEL,
     baseUrl: options.baseUrl ?? MODEL.baseUrl,
   };
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+  const runtime = await createOfflineModelRuntime();
   runtime.registerProvider("anthropic", {
     api: "anthropic-messages",
     apiKey: options.apiKey ?? OAUTH_KEY,
@@ -349,48 +345,33 @@ async function createRig(options: RigOptions): Promise<Rig> {
       };
     });
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => (sidecar === undefined ? BACKGROUND_OFF_SETTINGS_PATHS : [sidecar]),
         createTextSummarizer: summarizer === undefined ? undefined : () => summarizer,
         anthropic: {
-          readMode: async () => options.mode ?? "server-side",
+          readMode: () => Promise.resolve(options.mode ?? "server-side"),
           fetch: options.lane.fetch,
           capture: { fetch: options.foreground.fetch },
         },
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [extension],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
   manager.appendMessage({ role: "user", content: "FG-PREFIX-A", timestamp: 0 });
   manager.appendMessage(assistantMessage("FG-PREFIX-B"));
   manager.appendMessage({ role: "user", content: "FG-KEPT-C", timestamp: 0 });
   manager.appendMessage(assistantMessage("FG-KEPT-D"));
   if (options.child === true) CHILD_IDS.add(manager.getSessionId());
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [extension],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,
@@ -723,7 +704,9 @@ test(
       rigRef?.session.abortCompaction();
       if (sent.signal?.aborted !== true) {
         await new Promise<void>((resolve) =>
-          sent.signal?.addEventListener("abort", () => resolve()),
+          sent.signal?.addEventListener("abort", () => {
+            resolve();
+          }),
         );
       }
       throw new DOMException("aborted", "AbortError");
@@ -853,9 +836,14 @@ test(
     let summarized = 0;
     const summarizer: TextSummarizer = {
       scope: { provider: MODEL.provider, model: MODEL.id, baseUrl: MODEL.baseUrl },
-      summarize: async () => {
+      summarize: () => {
         summarized += 1;
-        return { text: BACKGROUND_SUMMARY, usage, stopReason: "stop", toolCallCount: 0 };
+        return Promise.resolve({
+          text: BACKGROUND_SUMMARY,
+          usage,
+          stopReason: "stop",
+          toolCallCount: 0,
+        });
       },
     };
     const foreground = recordingFetch((index) => {
@@ -874,25 +862,7 @@ test(
       foreground,
       lane,
       background: {
-        sidecar: async (dir) => {
-          const path = join(dir, "background-compaction.json");
-          await writeFile(
-            path,
-            JSON.stringify({
-              enabled: true,
-              text: true,
-              anthropicNative: true,
-              prepareAt: 0.99,
-              hysteresis: 0,
-              reserveTokens: 0,
-              retryBaseMs: 0,
-              cooldownMs: 0,
-              timeoutMs: 20_000,
-              maxOutputTokens: 1_000,
-            }),
-          );
-          return path;
-        },
+        sidecar: (dir) => writeLaneSidecar(dir),
         summarizer,
       },
     });

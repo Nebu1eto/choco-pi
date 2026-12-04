@@ -121,7 +121,11 @@ function registerAdoptionOwner(sessionId: string, owner: ChildAdoptionOwner): ()
   )?.value;
   if (!isAdoptionSignalSlot(slot)) return () => {};
   const unregister = slot.registerOwner(sessionId, owner);
-  return isUnregister(unregister) ? () => unregister() : () => {};
+  return isUnregister(unregister)
+    ? () => {
+        unregister();
+      }
+    : () => {};
 }
 
 function isAttachment<T extends HostValue>(value: T): value is T & ChildCoordinatorAttachment {
@@ -196,14 +200,22 @@ export function createChildCompactionBridge(
     extension: {
       name: CHILD_COMPACTION_EXTENSION_NAME,
       hidden: true,
-      factory: (pi) => registerBridgeHandlers(state, pi),
+      factory: (pi) => {
+        registerBridgeHandlers(state, pi);
+      },
     },
-    bindSession: (session) => bindBridgeSession(state, bridge, session),
+    bindSession: (session) => {
+      bindBridgeSession(state, bridge, session);
+    },
     onAdoption: (listener) => addAdoptionListener(state, listener),
     isPreparing: () => isBridgePreparing(state),
-    settle: (outcome) => settleBridge(state, outcome),
+    settle: (outcome) => {
+      settleBridge(state, outcome);
+    },
     reattach: () => reattachBridge(state),
-    dispose: (reason = "disposed") => disposeBridge(state, reason),
+    dispose: (reason = "disposed") => {
+      disposeBridge(state, reason);
+    },
   };
   return bridge;
 }
@@ -213,7 +225,7 @@ function isProviderEnabled(
   options: ChildCompactionBridgeOptions,
 ): boolean {
   try {
-    return provider.isEnabled() === true;
+    return provider.isEnabled();
   } catch (error) {
     options.onError?.(`background-compaction: provider switch failed: ${String(error)}`);
     return false;
@@ -313,7 +325,9 @@ function bindBridgeSession(
   if (state.disposed || state.boundSession) return;
   state.boundSession = session;
   state.boundSessionId = session.sessionManager.getSessionId();
-  state.unsubscribeSession = session.subscribe((event) => onSessionEvent(state, event));
+  state.unsubscribeSession = session.subscribe((event) => {
+    onSessionEvent(state, event);
+  });
   bridges.set(session, bridge);
 }
 

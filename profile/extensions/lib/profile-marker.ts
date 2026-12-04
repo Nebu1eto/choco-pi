@@ -73,7 +73,8 @@ export async function launcherVersion(launcher: string): Promise<string | null> 
 }
 
 export async function resolvePiLauncher(override?: string): Promise<ProfileMarker["pi"]> {
-  const selected = override ?? (process.env.CHOCO_PI_LAUNCHER || undefined);
+  const configured = process.env.CHOCO_PI_LAUNCHER;
+  const selected = override ?? (configured === "" ? undefined : configured);
   if (selected !== undefined) {
     const launcher = path.resolve(selected);
     return { launcher, version: await launcherVersion(launcher) };
@@ -129,28 +130,36 @@ export async function writeProfileMarker(
   return target;
 }
 
-export async function readProfileMarker(agentDir?: string): Promise<ProfileMarkerObservation> {
-  const target = profileMarkerPath(agentDir);
-  let contents: string;
+type MarkerStep<Value> =
+  | { ok: true; value: Value }
+  | { ok: false; observation: ProfileMarkerObservation };
+
+function invalidMarker(target: string, reason: string): ProfileMarkerObservation {
+  return { path: target, status: "invalid", reason };
+}
+
+async function readMarkerContents(target: string): Promise<MarkerStep<string>> {
   try {
-    contents = await readFile(target, "utf8");
+    return { ok: true, value: await readFile(target, "utf8") };
   } catch (error) {
     const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
     return {
-      path: target,
-      status: missing ? "missing" : "unreadable",
-      reason: missing ? "Profile marker is absent" : "Profile marker could not be read",
+      ok: false,
+      observation: {
+        path: target,
+        status: missing ? "missing" : "unreadable",
+        reason: missing ? "Profile marker is absent" : "Profile marker could not be read",
+      },
     };
   }
+}
+
+function parseMarker(target: string, contents: string): MarkerStep<ProfileMarker> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(contents);
   } catch {
-    return {
-      path: target,
-      status: "invalid",
-      reason: "Profile marker is not valid JSON",
-    };
+    return { ok: false, observation: invalidMarker(target, "Profile marker is not valid JSON") };
   }
   if (
     !isProfileMarker(parsed) ||
@@ -159,38 +168,48 @@ export async function readProfileMarker(agentDir?: string): Promise<ProfileMarke
     !Number.isFinite(Date.parse(parsed.installedAt))
   ) {
     return {
-      path: target,
-      status: "invalid",
-      reason: "Profile marker does not match schema 1",
+      ok: false,
+      observation: invalidMarker(target, "Profile marker does not match schema 1"),
     };
   }
+  return { ok: true, value: parsed };
+}
+
+async function checkoutProblem(checkout: string): Promise<string | undefined> {
   try {
-    if (!(await stat(parsed.checkout)).isDirectory()) {
-      return {
-        path: target,
-        status: "invalid",
-        reason: "Profile marker checkout is not a directory",
-      };
-    }
+    if (!(await stat(checkout)).isDirectory()) return "Profile marker checkout is not a directory";
   } catch {
-    return {
-      path: target,
-      status: "invalid",
-      reason: "Profile marker checkout is unavailable",
-    };
+    return "Profile marker checkout is unavailable";
   }
+  return undefined;
+}
+
+function launcherWarning(
+  launcher: string | null,
+  observedPiVersion: string | null,
+): string | undefined {
+  if (launcher === null)
+    return `No compatible Pi launcher recorded (requires ${PI_SDK_REQUIREMENT})`;
+  if (observedPiVersion !== null && isSupportedPiVersion(observedPiVersion)) return undefined;
+  return `Recorded Pi launcher reports ${observedPiVersion ?? "unavailable"}; requires ${PI_SDK_REQUIREMENT}`;
+}
+
+export async function readProfileMarker(agentDir?: string): Promise<ProfileMarkerObservation> {
+  const target = profileMarkerPath(agentDir);
+  const contents = await readMarkerContents(target);
+  if (!contents.ok) return contents.observation;
+  const parsed = parseMarker(target, contents.value);
+  if (!parsed.ok) return parsed.observation;
+  const marker = parsed.value;
+  const checkoutReason = await checkoutProblem(marker.checkout);
+  if (checkoutReason !== undefined) return invalidMarker(target, checkoutReason);
   const observedPiVersion =
-    parsed.pi.launcher === null ? null : await launcherVersion(parsed.pi.launcher);
-  const warning =
-    parsed.pi.launcher === null
-      ? `No compatible Pi launcher recorded (requires ${PI_SDK_REQUIREMENT})`
-      : observedPiVersion === null || !isSupportedPiVersion(observedPiVersion)
-        ? `Recorded Pi launcher reports ${observedPiVersion ?? "unavailable"}; requires ${PI_SDK_REQUIREMENT}`
-        : undefined;
+    marker.pi.launcher === null ? null : await launcherVersion(marker.pi.launcher);
+  const warning = launcherWarning(marker.pi.launcher, observedPiVersion);
   const observation: ProfileMarkerObservation = {
     path: target,
     status: "valid",
-    marker: parsed,
+    marker,
     observedPiVersion,
   };
   if (warning) observation.warning = warning;

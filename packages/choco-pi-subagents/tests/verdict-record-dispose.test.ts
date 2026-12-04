@@ -31,13 +31,17 @@ interface Setup {
 
 async function setup(t: TestContext, maxConcurrent: number): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-verdict-dispose-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const h = harness({ maxConcurrent });
   h.manager.setJournalSink({ rootSessionId: env.owner, append: () => undefined });
   h.manager.setVerdictScratchResolver(() => join(dir, "scratch"));
-  t.after(() => cleanupProviders());
+  t.after(() => {
+    cleanupProviders();
+  });
   return { env, h, store: new ReviewRoundStore(join(dir, "rounds")) };
 }
 

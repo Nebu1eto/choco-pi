@@ -13,6 +13,11 @@ import {
 } from "./line-cursor.ts";
 import { ChangesViewBlocks } from "./file-block-renderer.ts";
 
+function nextHunkIndex(at: number, direction: 1 | -1, count: number): number {
+  if (at >= 0) return at + direction;
+  return direction > 0 ? 0 : count - 1;
+}
+
 export abstract class ChangesViewNavigation extends ChangesViewBlocks {
   select(index: number): void {
     const files = this.files();
@@ -64,7 +69,7 @@ export abstract class ChangesViewNavigation extends ChangesViewBlocks {
         selection?.path === file.path
           ? hunks.findIndex((hunk) => hunk.id === selection.hunkId)
           : -1;
-      const next = at < 0 ? (direction > 0 ? 0 : hunks.length - 1) : at + direction;
+      const next = nextHunkIndex(at, direction, hunks.length);
       const hunk = hunks[next];
       if (hunk && next >= 0) {
         this.enterHunk(file.path, hunk);

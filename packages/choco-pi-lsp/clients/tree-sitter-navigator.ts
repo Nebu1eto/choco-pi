@@ -1,4 +1,6 @@
-export type ASTNode = any;
+import type { Node } from "./deps/web-tree-sitter.ts";
+
+export type ASTNode = Node;
 
 export interface ScopeContext {
   isTestBlock: boolean;
@@ -6,6 +8,27 @@ export interface ScopeContext {
   isAsync: boolean;
   functionDepth: number;
   scopeChain: string[];
+}
+
+const DECLARATION_SCOPE_TYPES = new Set(["variable_declaration", "lexical_declaration"]);
+const PARAMETER_SCOPE_TYPES = new Set([
+  "function_declaration",
+  "function_expression",
+  "arrow_function",
+  "method_definition",
+]);
+
+function declaresName(scope: ASTNode, varName: string): boolean {
+  const declarator = scope.children?.find((c: ASTNode) => c.type === "variable_declarator");
+  const idNode = declarator?.children?.find((c: ASTNode) => c.type === "identifier");
+  return idNode?.text === varName;
+}
+
+function hasParameterNamed(scope: ASTNode, varName: string): boolean {
+  const params = scope.children?.find((c: ASTNode) => c.type === "formal_parameters");
+  return (params?.children ?? []).some(
+    (param) => param.type === "identifier" && param.text === varName,
+  );
 }
 
 export class TreeSitterNavigator {
@@ -151,7 +174,7 @@ export class TreeSitterNavigator {
 
     if (node.type === "method_definition") {
       const nameNode = node.children?.find((c: ASTNode) => c.type === "property_identifier");
-      return nameNode?.text || null;
+      return (nameNode?.text ?? "") || null;
     }
 
     return null;
@@ -159,39 +182,13 @@ export class TreeSitterNavigator {
 
   isShadowed(node: ASTNode, varName: string): boolean {
     let current = node.parent;
-
     while (current) {
-      if (["variable_declaration", "lexical_declaration"].includes(current.type)) {
-        const declarator = current.children?.find((c: ASTNode) => c.type === "variable_declarator");
-        if (declarator) {
-          const idNode = declarator.children?.find((c: ASTNode) => c.type === "identifier");
-          if (idNode?.text === varName) {
-            return true;
-          }
-        }
+      if (DECLARATION_SCOPE_TYPES.has(current.type) && declaresName(current, varName)) return true;
+      if (PARAMETER_SCOPE_TYPES.has(current.type) && hasParameterNamed(current, varName)) {
+        return true;
       }
-
-      if (
-        [
-          "function_declaration",
-          "function_expression",
-          "arrow_function",
-          "method_definition",
-        ].includes(current.type)
-      ) {
-        const params = current.children?.find((c: ASTNode) => c.type === "formal_parameters");
-        if (params) {
-          for (const param of params.children || []) {
-            if (param.type === "identifier" && param.text === varName) {
-              return true;
-            }
-          }
-        }
-      }
-
       current = current.parent;
     }
-
     return false;
   }
 

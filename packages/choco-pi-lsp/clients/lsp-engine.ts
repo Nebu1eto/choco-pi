@@ -306,6 +306,32 @@ function toSymbolSearchHit(result: RankedFile): SymbolSearchHit {
   };
 }
 
+function unavailableSymbolSearch(query: string, cwd: string): SymbolSearchResult {
+  const priorStatus = getWordIndexBuildStatus(cwd);
+  const status =
+    priorStatus?.state === "refused" ? priorStatus : triggerBackgroundWordIndexBuild(cwd);
+  const unavailable = (
+    unavailableReason: NonNullable<SymbolSearchResult["unavailableReason"]>,
+    hint: string,
+  ): SymbolSearchResult => ({ available: false, query, results: [], unavailableReason, hint });
+  if (priorStatus?.state === "failed") {
+    return unavailable(
+      "last-build-failed",
+      `The last word index build failed: ${priorStatus.reason}. A retry is now running in the background.`,
+    );
+  }
+  if (status.state === "refused") {
+    return unavailable(
+      "refused",
+      `Word index build was refused for safety: ${status.reason}. Run symbol_search from inside a project directory.`,
+    );
+  }
+  return unavailable(
+    "building",
+    "Word index is building in the background for this workspace — retry this query shortly.",
+  );
+}
+
 export async function symbolSearch(
   query: string,
   cwd: string,
@@ -317,28 +343,7 @@ export async function symbolSearch(
   const index = warmLease.index;
   if (!index) {
     warmLease.release();
-    const priorStatus = getWordIndexBuildStatus(cwd);
-    const status =
-      priorStatus?.state === "refused" ? priorStatus : triggerBackgroundWordIndexBuild(cwd);
-    const unavailableReason =
-      priorStatus?.state === "failed"
-        ? "last-build-failed"
-        : status.state === "refused"
-          ? "refused"
-          : "building";
-    const hint =
-      unavailableReason === "refused"
-        ? `Word index build was refused for safety: ${status.state === "refused" ? status.reason : "unsafe workspace root"}. Run symbol_search from inside a project directory.`
-        : unavailableReason === "last-build-failed"
-          ? `The last word index build failed: ${priorStatus?.state === "failed" ? priorStatus.reason : "unknown error"}. A retry is now running in the background.`
-          : "Word index is building in the background for this workspace — retry this query shortly.";
-    return {
-      available: false,
-      query,
-      results: [],
-      unavailableReason,
-      hint,
-    };
+    return unavailableSymbolSearch(query, cwd);
   }
   let centrality: Map<string, number>;
   let results: RankedFile[];

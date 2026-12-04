@@ -7,7 +7,9 @@ import { loadHookSources } from "../src/index.ts";
 
 test("loads and merges user, project, and local settings in precedence order", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "choco-hooks-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const user = path.join(root, "user.json");
   fs.mkdirSync(path.join(root, ".claude"));
   fs.writeFileSync(
@@ -31,7 +33,9 @@ test("loads and merges user, project, and local settings in precedence order", (
 
 test("disableAllHooks preserves only managed hooks", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "choco-hooks-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const managed = path.join(root, "managed.json");
   const user = path.join(root, "user.json");
   fs.writeFileSync(
@@ -59,7 +63,9 @@ test("disableAllHooks preserves only managed hooks", (t) => {
 
 test("project hook settings prefer .pi then .agents with .claude as fallback", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "choco-hooks-precedence-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   for (const directory of [".claude", ".agents", ".pi"]) fs.mkdirSync(path.join(root, directory));
   const settings = (command: string, disableAllHooks?: boolean) => ({
     disableAllHooks,

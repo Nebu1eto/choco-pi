@@ -1,18 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { arr, compile, obj, str, unknown } from "@earendil-works/pi-schema";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { defaultExtensionContext, loadFixtureExtension } from "./helpers/host-fixtures.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 import diagramPolicy, {
   containsDrawnDiagram,
   DIAGRAM_REMINDER,
 } from "../profile/extensions/diagram-policy.ts";
 
-type Handler = (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue;
+const patchedMessagesValidator = compile(
+  obj({ messages: arr(obj({ role: str(), content: unknown() }, { open: true })) }, { open: true }),
+);
 
-function createApi() {
-  const handlers = new Map<string, Handler>();
+async function loadPolicy() {
+  const fixture = await loadFixtureExtension(diagramPolicy);
+  const ctx = defaultExtensionContext();
+  const send = async (event: string, payload: RuntimeValue): Promise<RuntimeValue> => {
+    const [result] = await fixture.emit(event, payload, ctx);
+    return result;
+  };
   return {
-    handlers,
-    api: { on: (event: string, handler: Handler) => handlers.set(event, handler) },
+    messageEnd: (payload: RuntimeValue) => send("message_end", payload),
+    context: (payload: RuntimeValue) => send("context", payload),
   };
 }
 
@@ -63,47 +73,34 @@ test("prose, tables, and pasted output are not diagrams", () => {
   assert.equal(containsDrawnDiagram(diff), false);
 });
 
-test("a violation arms exactly one reminder on the next request context", () => {
-  const { handlers, api } = createApi();
-  // SAFETY: the stub implements the single on member this extension uses.
-  diagramPolicy(api as never);
-  const messageEnd = handlers.get("message_end");
-  const context = handlers.get("context");
-  assert.ok(messageEnd && context);
+test("a violation arms exactly one reminder on the next request context", async () => {
+  const { messageEnd, context } = await loadPolicy();
 
-  const baseline = context({ messages: [{ role: "user", content: "hi" }] }, {});
+  const baseline = await context({ messages: [{ role: "user", content: "hi" }] });
   assert.equal(baseline, undefined, "no reminder without a violation");
 
-  messageEnd(
-    { message: { role: "assistant", content: [{ type: "text", text: REAL_VIOLATION }] } },
-    {},
+  await messageEnd({
+    message: { role: "assistant", content: [{ type: "text", text: REAL_VIOLATION }] },
+  });
+  const patched = assertValid(
+    patchedMessagesValidator,
+    await context({ messages: [{ role: "user", content: "hi" }] }),
+    "context patch",
   );
-  // SAFETY: the handler returns the documented { messages } patch once armed.
-  const patched = context({ messages: [{ role: "user", content: "hi" }] }, {}) as {
-    messages: Array<{ role: string; content: string }>;
-  };
   assert.equal(patched.messages.length, 2);
   assert.equal(patched.messages[1]?.content, DIAGRAM_REMINDER);
 
   assert.equal(
-    context({ messages: [{ role: "user", content: "hi" }] }, {}),
+    await context({ messages: [{ role: "user", content: "hi" }] }),
     undefined,
     "the reminder fires once, not on every later request",
   );
 });
 
-test("a compliant answer never arms the reminder", () => {
-  const { handlers, api } = createApi();
-  // SAFETY: the stub implements the single on member this extension uses.
-  diagramPolicy(api as never);
-  handlers.get("message_end")?.(
-    {
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "browser \u2192 api. Done." }],
-      },
-    },
-    {},
-  );
-  assert.equal(handlers.get("context")?.({ messages: [] }, {}), undefined);
+test("a compliant answer never arms the reminder", async () => {
+  const { messageEnd, context } = await loadPolicy();
+  await messageEnd({
+    message: { role: "assistant", content: [{ type: "text", text: "browser \u2192 api. Done." }] },
+  });
+  assert.equal(await context({ messages: [] }), undefined);
 });

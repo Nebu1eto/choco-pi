@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { hasRuntimeType, isRecord } from "../parsing.ts";
 import type { NetworkFailureClassification, NetworkFailureSummary } from "./contracts.ts";
 
@@ -92,7 +94,7 @@ export function classifyNetworkRequestFailure<Value>(
   };
 }
 
-export function summarizeNetworkFailures<Value>(requests: Value[]): NetworkFailureSummary {
+export function summarizeNetworkFailures(requests: RuntimeValue[]): NetworkFailureSummary {
   const failures = requests.flatMap((request) => {
     if (!isRecord(request) || isNetworkArtifactNoiseRequest(request)) return [];
     const classification = classifyNetworkRequestFailure(request);

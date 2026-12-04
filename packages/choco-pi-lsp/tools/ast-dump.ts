@@ -7,6 +7,73 @@ import type { AstGrepClient } from "../clients/ast-grep-client.ts";
 import { compactRenderResult } from "./render-compact.ts";
 import { LANGUAGES } from "./shared.ts";
 
+const AST_DUMP_PARAMETERS = hostParams(
+  obj({
+    source: str({
+      description: "Source code snippet to parse and dump",
+    }),
+    lang: oneOf(LANGUAGES, {
+      description: "Target language",
+    }),
+    include_anonymous: opt(
+      bool({
+        description: "Show anonymous punctuation/CST nodes too (default false)",
+      }),
+    ),
+  }),
+);
+
+interface AstDumpDetails {
+  lang: string;
+  includeAnonymous: boolean;
+}
+
+function astDumpError(text: string, details: AstDumpDetails) {
+  return {
+    content: [{ type: "text" as const, text }],
+    isError: true,
+    details,
+  };
+}
+
+async function dumpRequestedAst(
+  astGrepClient: AstGrepClient,
+  source: string,
+  details: AstDumpDetails,
+  signal: AbortSignal,
+) {
+  if (!source.trim()) return astDumpError("source is required", details);
+  if (signal.aborted) return astDumpError("Error: operation aborted", details);
+  if (!(await astGrepClient.ensureAvailable())) {
+    return astDumpError("ast-grep CLI not found. Install: npm i -D @ast-grep/cli", details);
+  }
+  if (signal.aborted) return astDumpError("Error: operation aborted", details);
+  const result = await astGrepClient.dumpAst(source, details.lang, {
+    includeAnonymous: details.includeAnonymous,
+  });
+  if (result.error) return astDumpError(`Error: ${result.error}`, details);
+  return {
+    content: [{ type: "text" as const, text: result.output ?? "" }],
+    details,
+  };
+}
+
+async function executeAstDump(
+  astGrepClient: AstGrepClient,
+  params: ProtocolDictionary,
+  signal: AbortSignal,
+) {
+  const source = isRuntimeString(params.source) ? params.source : "";
+  const lang = isRuntimeString(params.lang) ? params.lang.replace(/^"|"$/g, "") : "";
+  const details: AstDumpDetails = { lang, includeAnonymous: params.include_anonymous === true };
+  try {
+    return await dumpRequestedAst(astGrepClient, source, details, signal);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return astDumpError(`Error: ${message}`, details);
+  }
+}
+
 function createAstDumpToolWithName(astGrepClient: AstGrepClient, name: "ast_grep_dump") {
   return {
     name,
@@ -23,92 +90,14 @@ function createAstDumpToolWithName(astGrepClient: AstGrepClient, name: "ast_grep
         return `${name} ${lang} — ${lineCount} AST nodes`.replace(/\s+/g, " ");
       },
     ),
-    parameters: hostParams(
-      obj({
-        source: str({
-          description: "Source code snippet to parse and dump",
-        }),
-        lang: oneOf(LANGUAGES, {
-          description: "Target language",
-        }),
-        include_anonymous: opt(
-          bool({
-            description: "Show anonymous punctuation/CST nodes too (default false)",
-          }),
-        ),
-      }),
-    ),
-    async execute(
+    parameters: AST_DUMP_PARAMETERS,
+    execute(
       _toolCallId: string,
       params: ProtocolDictionary,
       _signal: AbortSignal,
       _onUpdate: RuntimeValue,
     ) {
-      const source = isRuntimeString(params.source) ? params.source : "";
-      const lang = isRuntimeString(params.lang) ? params.lang.replace(/^"|"$/g, "") : "";
-      const includeAnonymous = params.include_anonymous === true;
-
-      try {
-        if (!source.trim()) {
-          return {
-            content: [{ type: "text" as const, text: "source is required" }],
-            isError: true,
-            details: { lang, includeAnonymous },
-          };
-        }
-
-        if (_signal.aborted) {
-          return {
-            content: [{ type: "text" as const, text: "Error: operation aborted" }],
-            isError: true,
-            details: { lang, includeAnonymous },
-          };
-        }
-
-        if (!(await astGrepClient.ensureAvailable())) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: "ast-grep CLI not found. Install: npm i -D @ast-grep/cli",
-              },
-            ],
-            isError: true,
-            details: { lang, includeAnonymous },
-          };
-        }
-
-        if (_signal.aborted) {
-          return {
-            content: [{ type: "text" as const, text: "Error: operation aborted" }],
-            isError: true,
-            details: { lang, includeAnonymous },
-          };
-        }
-
-        const result = await astGrepClient.dumpAst(source, lang, {
-          includeAnonymous,
-        });
-        if (result.error) {
-          return {
-            content: [{ type: "text" as const, text: `Error: ${result.error}` }],
-            isError: true,
-            details: { lang, includeAnonymous },
-          };
-        }
-
-        return {
-          content: [{ type: "text" as const, text: result.output ?? "" }],
-          details: { lang, includeAnonymous },
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: "text" as const, text: `Error: ${message}` }],
-          isError: true,
-          details: { lang, includeAnonymous },
-        };
-      }
+      return executeAstDump(astGrepClient, params, _signal);
     },
   };
 }

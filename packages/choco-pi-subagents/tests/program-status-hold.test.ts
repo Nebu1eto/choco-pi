@@ -162,5 +162,5 @@ test("the bridge wraps the TUI terminal and restores it on dispose", () => {
   busy = false;
   bridge.dispose();
   assert.deepEqual(written, [working, done]);
-  assert.equal(terminal.setProgramStatus, original);
+  assert.ok(terminal.setProgramStatus === original);
 });

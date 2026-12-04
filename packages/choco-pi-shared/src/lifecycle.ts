@@ -54,5 +54,6 @@ export function isStaleContextError(error: RuntimeValue): boolean {
 
 export function rethrowUnlessStaleContext(error: RuntimeValue): void {
   if (isStaleContextError(error)) return;
-  throw error;
+  const rethrown: unknown = error;
+  throw rethrown;
 }

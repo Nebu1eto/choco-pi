@@ -88,7 +88,9 @@ export class ProgramStatusHold {
 
   #startTimer(): void {
     if (this.#timer !== undefined) return;
-    this.#timer = setInterval(() => this.check(), RELEASE_CHECK_MS);
+    this.#timer = setInterval(() => {
+      this.check();
+    }, RELEASE_CHECK_MS);
     this.#timer.unref?.();
   }
 

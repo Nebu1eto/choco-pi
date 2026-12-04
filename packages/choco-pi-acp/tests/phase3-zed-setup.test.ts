@@ -9,6 +9,7 @@ import {
   parseZedTasks,
   runZedSetupCli,
 } from "../src/zed/setup.ts";
+import { boundaryText, isBoundaryArray } from "../src/boundary.ts";
 
 const commandPath = "/fixture/node";
 const adapterPath = "/fixture/node_modules/choco-pi-acp/bin/choco-pi-acp.ts";
@@ -56,7 +57,7 @@ async function expectedTasks() {
   return example.map((task) => ({
     ...task,
     command: task.command === "node" ? commandPath : task.command,
-    args: Array.isArray(task.args)
+    args: isBoundaryArray(task.args)
       ? task.args.map((argument, index) =>
           index === 0 && argument === "packages/choco-pi-editor-context/src/cli.ts"
             ? contextCliPath
@@ -135,7 +136,7 @@ test("setup apply writes exact tasks, preserves unrelated data, and backs up bot
   const installedTasks = parseZedTasks(await readFile(current.tasksPath, "utf8"));
   const focusedTasks = installedTasks.filter((task) =>
     ["Choco Pi: Sync Focused Context", "Choco Pi: Sync Focused Context (No Selection)"].includes(
-      String(task.label),
+      boundaryText(task.label),
     ),
   );
   assert.equal(focusedTasks.length, 2);
@@ -153,9 +154,9 @@ test("setup apply writes exact tasks, preserves unrelated data, and backs up bot
   const selectTask = installedTasks.find(
     (task) => task.label === "Choco Pi: Select Context Target",
   );
-  assert.match(String(selectTask?.description), /List Live Sessions/);
-  assert.match(String(selectTask?.description), /printed select command/);
-  assert.match(String(selectTask?.description), /Zed's terminal/);
+  assert.match(boundaryText(selectTask?.description), /List Live Sessions/);
+  assert.match(boundaryText(selectTask?.description), /printed select command/);
+  assert.match(boundaryText(selectTask?.description), /Zed's terminal/);
 });
 
 test("task conflict refusal leaves both files unchanged and replace is scoped", async (t) => {

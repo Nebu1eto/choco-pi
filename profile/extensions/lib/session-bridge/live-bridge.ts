@@ -11,11 +11,12 @@ import {
 } from "../../../../packages/choco-pi-editor-context/src/live-session-client.ts";
 import type { RuntimeValue } from "../runtime-values.ts";
 import { onStopReopen } from "../stop-control.ts";
-import { createMailboxController } from "./mailbox.ts";
+import { createMailboxController, type MailboxController } from "./mailbox.ts";
 import {
   errorMessage,
   MAILBOX_FALLBACK_INTERVAL_MS,
   mailboxPath,
+  type DeliveryStage,
   type Lifecycle,
   type LiveSessionBridgeDependencies,
 } from "./types.ts";
@@ -31,171 +32,229 @@ const liveSessionBridgeDefaults: LiveSessionBridgeDependencies = {
   },
 };
 
+type BridgeState = {
+  generation: number;
+  current: Lifecycle | undefined;
+  publicationTail: Promise<void>;
+};
+
+type BridgeCore = {
+  dependencies: LiveSessionBridgeDependencies;
+  ownerId: string;
+  state: BridgeState;
+  mailbox: MailboxController;
+};
+
+type SessionContext = Lifecycle["ctx"];
+
+function serializePublication(state: BridgeState, operation: () => Promise<void>): Promise<void> {
+  const result = state.publicationTail.then(operation);
+  state.publicationTail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function isCurrentIn(state: BridgeState, lifecycle: Lifecycle): boolean {
+  return (
+    state.current === lifecycle &&
+    lifecycle.generation === state.generation &&
+    !lifecycle.abortController.signal.aborted
+  );
+}
+
+function reportInBackground(
+  core: BridgeCore,
+  lifecycle: Lifecycle,
+  stage: DeliveryStage,
+  work: Promise<void>,
+): void {
+  void work.catch((cause: unknown) => {
+    core.mailbox.reportDeliveryError(lifecycle, stage, cause);
+  });
+}
+
+function liveStateOf(
+  core: BridgeCore,
+  lifecycle: Lifecycle,
+  sessionFile: string,
+): LiveSessionState {
+  const { model } = lifecycle.ctx;
+  return {
+    version: BRIDGE_VERSION,
+    sessionId: lifecycle.sessionId,
+    sessionFile,
+    cwd: lifecycle.cwd,
+    pid: process.pid,
+    ownerId: core.ownerId,
+    status: lifecycle.desiredStatus,
+    model: model ? `${model.provider}/${model.id}` : undefined,
+    effort: lifecycle.ctx.thinkingLevel,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function publish(
+  core: BridgeCore,
+  lifecycle: Lifecycle,
+  status?: Lifecycle["desiredStatus"],
+): Promise<void> {
+  const { state } = core;
+  if (!isCurrentIn(state, lifecycle)) return;
+  if (status) lifecycle.desiredStatus = status;
+  await serializePublication(state, async () => {
+    if (!isCurrentIn(state, lifecycle)) return;
+    const sessionFile = lifecycle.ctx.sessionManager.getSessionFile();
+    if (!sessionFile) return;
+    const liveState = liveStateOf(core, lifecycle, sessionFile);
+    if (!isCurrentIn(state, lifecycle)) return;
+    await core.dependencies.publishLiveState(liveState);
+  });
+}
+
+function releaseLifecycleResources(lifecycle: Lifecycle): void {
+  const unregister = lifecycle.unregisterResourceCleanup;
+  lifecycle.unregisterResourceCleanup = undefined;
+  unregister?.();
+  lifecycle.abortController.abort();
+  lifecycle.unsubscribeStopReopen?.();
+  lifecycle.unsubscribeStopReopen = undefined;
+  lifecycle.admission?.release();
+  lifecycle.admission = undefined;
+  if (lifecycle.heartbeatTimer) clearInterval(lifecycle.heartbeatTimer);
+  if (lifecycle.mailboxTimer) clearInterval(lifecycle.mailboxTimer);
+}
+
+function invalidate(state: BridgeState): Lifecycle | undefined {
+  const previous = state.current;
+  state.generation += 1;
+  state.current = undefined;
+  if (!previous) return undefined;
+  releaseLifecycleResources(previous);
+  return previous;
+}
+
+function removeLifecycleState(core: BridgeCore, lifecycle: Lifecycle): Promise<void> {
+  return serializePublication(core.state, () =>
+    core.dependencies.removeOwnedLiveState(lifecycle.sessionId, core.ownerId),
+  );
+}
+
+function cleanupLifecycle(core: BridgeCore, lifecycle: Lifecycle): Promise<void> {
+  if (core.state.current === lifecycle) invalidate(core.state);
+  return removeLifecycleState(core, lifecycle);
+}
+
+function reportCleanupFailure(error: RuntimeValue): void {
+  process.emitWarning(`Session bridge cleanup failed: ${errorMessage(error)}`);
+}
+
+function newLifecycle(state: BridgeState, ctx: SessionContext): Lifecycle {
+  return {
+    generation: state.generation,
+    ctx,
+    sessionId: ctx.sessionManager.getSessionId(),
+    cwd: ctx.cwd,
+    abortController: new AbortController(),
+    desiredStatus: ctx.isIdle() ? "idle" : "busy",
+    mailboxRunning: false,
+    mailboxPending: false,
+    mailboxRetryAt: 0,
+    recoverClaimedMessages: true,
+    submitted: new Map(),
+    held: new Map(),
+  };
+}
+
+function subscribeLifecycle(core: BridgeCore, lifecycle: Lifecycle): void {
+  lifecycle.unsubscribeStopReopen = onStopReopen((rootSessionId) => {
+    if (rootSessionId !== lifecycle.sessionId || !isCurrentIn(core.state, lifecycle)) return;
+    reportInBackground(core, lifecycle, "drain", core.mailbox.releaseHeldMessages(lifecycle));
+  });
+  lifecycle.unregisterResourceCleanup = registerSessionResourceCleanup((cleanupSessionId) => {
+    if (cleanupSessionId !== undefined && cleanupSessionId !== lifecycle.sessionId) return;
+    void cleanupLifecycle(core, lifecycle).catch(reportCleanupFailure);
+  });
+}
+
+function startMailboxTimers(core: BridgeCore, lifecycle: Lifecycle): void {
+  lifecycle.heartbeatTimer = setInterval(() => {
+    reportInBackground(core, lifecycle, "heartbeat", publish(core, lifecycle));
+  }, HEARTBEAT_INTERVAL_MS);
+  lifecycle.mailboxTimer = setInterval(() => {
+    reportInBackground(core, lifecycle, "drain", core.mailbox.drainMailbox(lifecycle));
+  }, MAILBOX_FALLBACK_INTERVAL_MS);
+  lifecycle.heartbeatTimer.unref();
+  lifecycle.mailboxTimer.unref();
+}
+
+async function startSession(core: BridgeCore, ctx: SessionContext): Promise<void> {
+  const { state, mailbox } = core;
+  const previous = invalidate(state);
+  const lifecycle = newLifecycle(state, ctx);
+  state.current = lifecycle;
+  subscribeLifecycle(core, lifecycle);
+  if (previous) {
+    await removeLifecycleState(core, previous);
+    if (!isCurrentIn(state, lifecycle)) return;
+  }
+  const directory = core.dependencies.mailboxPath(lifecycle.sessionId);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!isCurrentIn(state, lifecycle)) return;
+  startMailboxTimers(core, lifecycle);
+  reportInBackground(core, lifecycle, "watch", mailbox.watchMailbox(lifecycle, directory));
+  await publish(core, lifecycle);
+  if (isCurrentIn(state, lifecycle)) {
+    reportInBackground(core, lifecycle, "drain", mailbox.drainMailbox(lifecycle));
+  }
+}
+
+function ownedLifecycle(core: BridgeCore, ctx: SessionContext): Lifecycle | undefined {
+  const lifecycle = core.state.current;
+  if (!lifecycle || ctx.sessionManager.getSessionId() !== lifecycle.sessionId) return undefined;
+  return lifecycle;
+}
+
+async function agentStarted(core: BridgeCore, ctx: SessionContext): Promise<void> {
+  const lifecycle = ownedLifecycle(core, ctx);
+  if (!lifecycle) return;
+  const admission = lifecycle.admission;
+  lifecycle.admission = undefined;
+  admission?.release();
+  await publish(core, lifecycle, "busy");
+  if (isCurrentIn(core.state, lifecycle)) await core.mailbox.reconcileSubmitted(lifecycle);
+}
+
+async function agentSettled(core: BridgeCore, ctx: SessionContext): Promise<void> {
+  const lifecycle = ownedLifecycle(core, ctx);
+  if (!lifecycle) return;
+  await publish(core, lifecycle, "idle");
+  if (!isCurrentIn(core.state, lifecycle)) return;
+  await core.mailbox.reconcileSubmitted(lifecycle);
+  reportInBackground(core, lifecycle, "drain", core.mailbox.drainMailbox(lifecycle));
+}
+
 export function installLiveSessionBridge(
   pi: ExtensionAPI,
   dependencies: LiveSessionBridgeDependencies = liveSessionBridgeDefaults,
 ): void {
   const ownerId = randomUUID();
-  let generation = 0;
-  let current: Lifecycle | undefined;
-  let publicationTail = Promise.resolve();
-
-  const serializePublication = (operation: () => Promise<void>): Promise<void> => {
-    const result = publicationTail.then(operation);
-    publicationTail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    return result;
+  const state: BridgeState = {
+    generation: 0,
+    current: undefined,
+    publicationTail: Promise.resolve(),
   };
-
-  const isCurrent = (lifecycle: Lifecycle): boolean =>
-    current === lifecycle &&
-    lifecycle.generation === generation &&
-    !lifecycle.abortController.signal.aborted;
-
-  const mailbox = createMailboxController(pi, ownerId, dependencies, isCurrent);
-
-  const publish = async (lifecycle: Lifecycle, status?: "busy" | "idle") => {
-    if (!isCurrent(lifecycle)) return;
-    if (status) lifecycle.desiredStatus = status;
-    const publication = serializePublication(async () => {
-      if (!isCurrent(lifecycle)) return;
-      const sessionFile = lifecycle.ctx.sessionManager.getSessionFile();
-      if (!sessionFile) return;
-      const state: LiveSessionState = {
-        version: BRIDGE_VERSION,
-        sessionId: lifecycle.sessionId,
-        sessionFile,
-        cwd: lifecycle.cwd,
-        pid: process.pid,
-        ownerId,
-        status: lifecycle.desiredStatus,
-        model: lifecycle.ctx.model
-          ? `${lifecycle.ctx.model.provider}/${lifecycle.ctx.model.id}`
-          : undefined,
-        effort: lifecycle.ctx.thinkingLevel,
-        updatedAt: new Date().toISOString(),
-      };
-      if (!isCurrent(lifecycle)) return;
-      await dependencies.publishLiveState(state);
-    });
-    await publication;
-  };
-
-  const invalidate = (): Lifecycle | undefined => {
-    const previous = current;
-    generation += 1;
-    current = undefined;
-    if (!previous) return undefined;
-    const unregister = previous.unregisterResourceCleanup;
-    previous.unregisterResourceCleanup = undefined;
-    unregister?.();
-    previous.abortController.abort();
-    previous.unsubscribeStopReopen?.();
-    previous.unsubscribeStopReopen = undefined;
-    previous.admission?.release();
-    previous.admission = undefined;
-    if (previous.heartbeatTimer) clearInterval(previous.heartbeatTimer);
-    if (previous.mailboxTimer) clearInterval(previous.mailboxTimer);
-    return previous;
-  };
-
-  const removeLifecycleState = (lifecycle: Lifecycle): Promise<void> =>
-    serializePublication(() => dependencies.removeOwnedLiveState(lifecycle.sessionId, ownerId));
-
-  const cleanupLifecycle = (lifecycle: Lifecycle): Promise<void> => {
-    if (current === lifecycle) invalidate();
-    return removeLifecycleState(lifecycle);
-  };
-
-  const reportCleanupFailure = (error: RuntimeValue): void => {
-    process.emitWarning(`Session bridge cleanup failed: ${errorMessage(error)}`);
-  };
-
-  pi.on("session_start", async (_event, ctx) => {
-    const previous = invalidate();
-    const lifecycle: Lifecycle = {
-      generation,
-      ctx,
-      sessionId: ctx.sessionManager.getSessionId(),
-      cwd: ctx.cwd,
-      abortController: new AbortController(),
-      desiredStatus: ctx.isIdle() ? "idle" : "busy",
-      mailboxRunning: false,
-      mailboxPending: false,
-      mailboxRetryAt: 0,
-      recoverClaimedMessages: true,
-      submitted: new Map(),
-      held: new Map(),
-    };
-    current = lifecycle;
-    lifecycle.unsubscribeStopReopen = onStopReopen((rootSessionId) => {
-      if (rootSessionId !== lifecycle.sessionId || !isCurrent(lifecycle)) return;
-      void mailbox
-        .releaseHeldMessages(lifecycle)
-        .catch((error: RuntimeValue) => mailbox.reportDeliveryError(lifecycle, "drain", error));
-    });
-    lifecycle.unregisterResourceCleanup = registerSessionResourceCleanup((cleanupSessionId) => {
-      if (cleanupSessionId !== undefined && cleanupSessionId !== lifecycle.sessionId) return;
-      void cleanupLifecycle(lifecycle).catch(reportCleanupFailure);
-    });
-    if (previous) {
-      await removeLifecycleState(previous);
-      if (!isCurrent(lifecycle)) return;
-    }
-    const directory = dependencies.mailboxPath(lifecycle.sessionId);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (!isCurrent(lifecycle)) return;
-    lifecycle.heartbeatTimer = setInterval(
-      () =>
-        void publish(lifecycle).catch((error: RuntimeValue) =>
-          mailbox.reportDeliveryError(lifecycle, "heartbeat", error),
-        ),
-      HEARTBEAT_INTERVAL_MS,
-    );
-    lifecycle.mailboxTimer = setInterval(
-      () =>
-        void mailbox
-          .drainMailbox(lifecycle)
-          .catch((error: RuntimeValue) => mailbox.reportDeliveryError(lifecycle, "drain", error)),
-      MAILBOX_FALLBACK_INTERVAL_MS,
-    );
-    lifecycle.heartbeatTimer.unref();
-    lifecycle.mailboxTimer.unref();
-    void mailbox
-      .watchMailbox(lifecycle, directory)
-      .catch((error: RuntimeValue) => mailbox.reportDeliveryError(lifecycle, "watch", error));
-    await publish(lifecycle);
-    if (isCurrent(lifecycle)) {
-      void mailbox
-        .drainMailbox(lifecycle)
-        .catch((error: RuntimeValue) => mailbox.reportDeliveryError(lifecycle, "drain", error));
-    }
-  });
-  pi.on("agent_start", async (_event, ctx) => {
-    const lifecycle = current;
-    if (!lifecycle || ctx.sessionManager.getSessionId() !== lifecycle.sessionId) return;
-    const admission = lifecycle.admission;
-    lifecycle.admission = undefined;
-    admission?.release();
-    await publish(lifecycle, "busy");
-    if (isCurrent(lifecycle)) await mailbox.reconcileSubmitted(lifecycle);
-  });
-  pi.on("agent_settled", async (_event, ctx) => {
-    const lifecycle = current;
-    if (!lifecycle || ctx.sessionManager.getSessionId() !== lifecycle.sessionId) return;
-    await publish(lifecycle, "idle");
-    if (isCurrent(lifecycle)) {
-      await mailbox.reconcileSubmitted(lifecycle);
-      void mailbox
-        .drainMailbox(lifecycle)
-        .catch((error: RuntimeValue) => mailbox.reportDeliveryError(lifecycle, "drain", error));
-    }
-  });
+  const mailbox = createMailboxController(pi, ownerId, dependencies, (lifecycle) =>
+    isCurrentIn(state, lifecycle),
+  );
+  const core: BridgeCore = { dependencies, ownerId, state, mailbox };
+  pi.on("session_start", (_event, ctx) => startSession(core, ctx));
+  pi.on("agent_start", (_event, ctx) => agentStarted(core, ctx));
+  pi.on("agent_settled", (_event, ctx) => agentSettled(core, ctx));
   pi.on("session_shutdown", async () => {
-    const lifecycle = invalidate();
+    const lifecycle = invalidate(state);
     if (!lifecycle) return;
-    await removeLifecycleState(lifecycle);
+    await removeLifecycleState(core, lifecycle);
   });
 }

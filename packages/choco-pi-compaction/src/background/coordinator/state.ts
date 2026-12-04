@@ -5,7 +5,7 @@ import type {
   PreparationRequest,
   ReasonCode,
 } from "../contract.ts";
-import { isRecord } from "../../guards.ts";
+import { isRuntimeRecord, isRuntimeArray, type RuntimeValue } from "../../guards.ts";
 import { revalidateIdentity } from "../candidate-record.ts";
 import { isOutstanding } from "../state-machine.ts";
 import { type SchedulerClock } from "../scheduler.ts";
@@ -40,8 +40,8 @@ export const isAdoptionIdentity = compile(
   obj({ candidateId: str(), prefixFingerprint: str(), ownerKey: str() }, { open: true }),
 ).check;
 
-function deepFreeze<T>(value: T): void {
-  if (!(Array.isArray(value) || isRecord(value)) || Object.isFrozen(value)) return;
+function deepFreeze(value: RuntimeValue): void {
+  if (!(isRuntimeArray(value) || isRuntimeRecord(value)) || Object.isFrozen(value)) return;
   Object.freeze(value);
   for (const child of Object.values(value)) deepFreeze(child);
 }

@@ -89,7 +89,7 @@ export function noteAuxNotifyIssued(
   client: LSPClientInfo,
 ): void {
   const record = core.auxNotifyInflight.get(key);
-  if (record && record.client === client) {
+  if (record?.client === client) {
     record.unacked += 1;
     return;
   }

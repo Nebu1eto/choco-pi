@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { isObject, isString, type RuntimeValue } from "../runtime-values.ts";
+import { arr, compile, int, lit, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
+import { isRuntimeRecord, isString, type RuntimeValue } from "../runtime-values.ts";
 import type { DiffHunk, DiffModel, DiffSide } from "./types.ts";
 
 export type ReviewTarget =
@@ -95,8 +96,8 @@ function fitsIn(
     snippetAt(texts, first, first + span) === comment.anchor.snippet;
   const at = (first: number): Fit => ({
     hunkId: hunk.id,
-    startLine: numbered[first]!.number,
-    line: numbered[first + span]!.number,
+    startLine: numbered[first].number,
+    line: numbered[first + span].number,
     position: first,
   });
   const position = comment.anchor.position;
@@ -154,13 +155,13 @@ export function locateComment(
     const stored = found.find((entry) => entry.stored)?.stored;
     if (stored) return placed(stored);
     const fits = distinct(found.flatMap((entry) => entry.all));
-    if (fits.length === 1) return placed(fits[0]!);
+    if (fits.length === 1) return placed(fits[0]);
     if (fits.length > 1) return ambiguous;
   }
   const fits = distinct(
     file.hunks.flatMap((hunk) => versions(hunk).flatMap((version) => fitsIn(version, comment).all)),
   );
-  if (fits.length === 1) return placed(fits[0]!);
+  if (fits.length === 1) return placed(fits[0]);
   if (fits.length > 1) return ambiguous;
   return {
     status: "outdated",
@@ -215,80 +216,87 @@ export function targetKey(target: ReviewTarget): string {
   return `${target.kind}-${hash(identity)}`;
 }
 
-export function isRecordObject(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
-
 function isIsoDate(value: RuntimeValue): value is string {
   return isString(value) && Number.isFinite(Date.parse(value));
 }
 
-function isTarget(value: RuntimeValue): value is ReviewTarget {
-  if (!isRecordObject(value)) return false;
-  switch (value.kind) {
-    case "session":
-      return isString(value.sessionId);
-    case "session-turn":
-      return (
-        isString(value.sessionId) &&
-        Number.isSafeInteger(value.turnIndex) &&
-        Number(value.turnIndex) >= 0
-      );
-    case "branch":
-      return isString(value.base) && (value.target === undefined || isString(value.target));
-    case "pr":
-      return Number.isSafeInteger(value.number) && Number(value.number) > 0;
-    default:
-      return false;
-  }
-}
+const OPEN = { open: true } as const;
+const SAFE_INTEGER = { minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER };
 
-function isComment(value: RuntimeValue): value is ReviewComment {
-  if (!isRecordObject(value) || !isRecordObject(value.anchor)) return false;
+const ReviewTargetSchema = union([
+  obj({ kind: lit("session"), sessionId: str() }, OPEN),
+  obj(
+    {
+      kind: lit("session-turn"),
+      sessionId: str(),
+      turnIndex: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+    },
+    OPEN,
+  ),
+  obj({ kind: lit("branch"), base: str(), target: opt(str()) }, OPEN),
+  obj({ kind: lit("pr"), number: int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) }, OPEN),
+]);
+
+const CommentAnchorSchema = obj(
+  { hunkHash: str(), snippetHash: str(), snippet: str(), position: opt(int(SAFE_INTEGER)) },
+  OPEN,
+);
+
+const ReviewCommentSchema = obj(
+  {
+    id: str(),
+    path: str(),
+    side: oneOf(["LEFT", "RIGHT"]),
+    line: int(SAFE_INTEGER),
+    startLine: opt(int(SAFE_INTEGER)),
+    body: str(),
+    anchor: CommentAnchorSchema,
+    stale: opt(oneOf(["outdated", "unconfirmed"])),
+    createdAt: str(),
+    updatedAt: str(),
+  },
+  OPEN,
+);
+
+const ReviewCursorSchema = obj({ reviewedHunkIds: arr(str()), lastHeadSha: str() }, OPEN);
+
+const isPersistedReviewRecord = compile(
+  obj(
+    {
+      version: lit(1),
+      repoKey: str(),
+      target: ReviewTargetSchema,
+      baseSha: str(),
+      headSha: str(),
+      cursor: ReviewCursorSchema,
+      comments: arr(ReviewCommentSchema),
+      verdict: opt(oneOf(["comment", "approve", "request-changes"])),
+      body: opt(str()),
+      createdAt: str(),
+      updatedAt: str(),
+    },
+    OPEN,
+  ),
+).check;
+
+function hasParseableDates(record: ReviewRecord): boolean {
   return (
-    isString(value.id) &&
-    isString(value.path) &&
-    (value.side === "LEFT" || value.side === "RIGHT") &&
-    Number.isSafeInteger(value.line) &&
-    (value.startLine === undefined || Number.isSafeInteger(value.startLine)) &&
-    isString(value.body) &&
-    isString(value.anchor.hunkHash) &&
-    isString(value.anchor.snippetHash) &&
-    isString(value.anchor.snippet) &&
-    isIsoDate(value.createdAt) &&
-    isIsoDate(value.updatedAt)
+    isIsoDate(record.createdAt) &&
+    isIsoDate(record.updatedAt) &&
+    record.comments.every((comment) => isIsoDate(comment.createdAt) && isIsoDate(comment.updatedAt))
   );
 }
 
+function versionLabel(version: RuntimeValue): string {
+  return isString(version) ? version : JSON.stringify(version);
+}
+
 export function parseReviewRecord(value: RuntimeValue, path: string): ReviewRecord | undefined {
-  if (!isRecordObject(value)) return undefined;
-  if (value.version !== 1) {
-    if ("version" in value)
-      throw new Error(`Unsupported review record version in ${path}: ${String(value.version)}`);
-    return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
+  if (value.version !== 1 && "version" in value) {
+    throw new Error(`Unsupported review record version in ${path}: ${versionLabel(value.version)}`);
   }
-  if (!isRecordObject(value.cursor)) return undefined;
-  if (
-    !isString(value.repoKey) ||
-    !isTarget(value.target) ||
-    !isString(value.baseSha) ||
-    !isString(value.headSha) ||
-    !Array.isArray(value.cursor.reviewedHunkIds) ||
-    !value.cursor.reviewedHunkIds.every((id) => isString(id)) ||
-    !isString(value.cursor.lastHeadSha) ||
-    !Array.isArray(value.comments) ||
-    !value.comments.every(isComment) ||
-    (value.verdict !== undefined &&
-      value.verdict !== "comment" &&
-      value.verdict !== "approve" &&
-      value.verdict !== "request-changes") ||
-    (value.body !== undefined && !isString(value.body)) ||
-    !isIsoDate(value.createdAt) ||
-    !isIsoDate(value.updatedAt)
-  )
-    return undefined;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return value as ReviewRecord;
+  return isPersistedReviewRecord(value) && hasParseableDates(value) ? value : undefined;
 }
 
 export function assertSafeKey(value: string, name: string): void {
@@ -304,7 +312,8 @@ function storedRecord(
 ): ReviewRecord | undefined {
   let value: RuntimeValue;
   try {
-    value = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    value = parsed;
   } catch {
     return undefined;
   }
@@ -314,9 +323,7 @@ function storedRecord(
   } catch {
     return undefined;
   }
-  return record !== undefined &&
-    record.repoKey === repository &&
-    `${targetKey(record.target)}.json` === fileName
+  return record?.repoKey === repository && `${targetKey(record.target)}.json` === fileName
     ? record
     : undefined;
 }
@@ -339,7 +346,7 @@ export async function listReviewRecords(
   try {
     names = await readdir(folder);
   } catch (error) {
-    if (isRecordObject(error) && error.code === "ENOENT") return [];
+    if (isRuntimeRecord(error) && error.code === "ENOENT") return [];
     throw error;
   }
   const records: ReviewRecord[] = [];

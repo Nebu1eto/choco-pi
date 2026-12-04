@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { reviewLabels, type FindingsSummary } from "../profile/extensions/lib/changes/findings.ts";
 import {
@@ -10,8 +10,8 @@ import {
   type HeaderBox,
 } from "../profile/extensions/lib/changes/view/header-box.ts";
 import { plainPaneStyler, type PaneStyler } from "../profile/extensions/lib/changes/view/rows.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import { file, flush, harness } from "./diff-actions-fakes.ts";
+import { PlainTheme } from "./helpers/host-fixtures.ts";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "./zentui-build.ts";
 
 const TAGGING: PaneStyler = {
@@ -20,11 +20,13 @@ const TAGGING: PaneStyler = {
 };
 
 const ACCENT = "\u001b[38;5;201m";
-const TAG_THEME = reinterpretHostValue<Theme>({
-  fg: (color: string, text: string) =>
-    `${color === "accent" ? ACCENT : "\u001b[38;5;33m"}${text}\u001b[39m`,
-  bold: (text: string) => text,
-});
+class TagTheme extends PlainTheme {
+  override fg(color: ThemeColor, text: string): string {
+    return `${color === "accent" ? ACCENT : "\u001b[38;5;33m"}${text}\u001b[39m`;
+  }
+}
+
+const TAG_THEME = new TagTheme();
 
 const BOX: HeaderBox = {
   width: 44,
@@ -39,7 +41,7 @@ const BOX: HeaderBox = {
 const plain = (lines: readonly string[]) => lines.map((line) => stripTerminalSequences(line));
 
 async function opened() {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   h.store().ready(1, [file("src/a.ts"), file("src/b.ts")]);
@@ -174,22 +176,22 @@ test("a zentui renderer that throws, draws the wrong shape or is missing leaves 
   assert.equal(
     await loadZentuiHeaderBox(
       () => TAG_THEME,
-      async () => ({ renderLabeledBox: undefined, loadConfig: () => ({}) }),
+      () => Promise.resolve({ renderLabeledBox: undefined, loadConfig: () => ({}) }),
     ),
     undefined,
     "an older zentui without renderLabeledBox",
   );
   const shortBox = await loadZentuiHeaderBox(
     () => TAG_THEME,
-    async () => ({ renderLabeledBox: () => ["one line"], loadConfig: () => ({}) }),
+    () => Promise.resolve({ renderLabeledBox: () => ["one line"], loadConfig: () => ({}) }),
   );
   assert.ok(shortBox);
   assert.equal(shortBox(BOX), undefined, "a box of the wrong height is refused");
   assert.equal(
     await loadZentuiHeaderBox(
       () => TAG_THEME,
-      async () => {
-        throw new Error("not installed");
+      () => {
+        return Promise.reject(new Error("not installed"));
       },
     ),
     undefined,
@@ -207,7 +209,7 @@ test(
           loadZentuiModule("minimalist-editor.js"),
           loadZentuiModule("config.js"),
         ]);
-        return { renderLabeledBox: editor["renderLabeledBox"], loadConfig: config["loadConfig"] };
+        return { renderLabeledBox: editor.renderLabeledBox, loadConfig: config.loadConfig };
       },
     );
     assert.ok(box, "zentui's box loads");

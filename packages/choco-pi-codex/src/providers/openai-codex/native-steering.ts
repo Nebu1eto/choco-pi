@@ -1,13 +1,15 @@
-import { arr, compile, lit, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, compile, lit, obj, oneOf, str, union } from "@earendil-works/pi-schema";
+import { isString } from "@choco-pi/shared/value-guards";
 import { nativeRuntime } from "./native-runtime.ts";
 import { codexDiagnosticsFailure } from "./diagnostic-failure.ts";
-import type {
-  CodexStreamEvent,
-  ProtocolValue,
-  ResponsesBody,
-  WebSocketEvent,
-  WebSocketLike,
-  CodexDiagnosticsSink,
+import {
+  type CodexStreamEvent,
+  isCodexStreamEvent,
+  type ProtocolValue,
+  type ResponsesBody,
+  type WebSocketEvent,
+  type WebSocketLike,
+  type CodexDiagnosticsSink,
 } from "./types.ts";
 import { decodeWebSocketData } from "./websocket-parser.ts";
 import { DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS } from "./constants.ts";
@@ -22,15 +24,6 @@ import {
 } from "./websocket-continuation.ts";
 import { extractCodexTurnStateFromWebSocketEvent } from "./turn-state.ts";
 
-const eventValidator = compile(
-  obj(
-    {
-      type: str(),
-      response: opt(obj({ id: opt(str()), status: opt(str()) }, { open: true })),
-    },
-    { open: true },
-  ),
-);
 const steerValidator = compile(obj({ id: str(), previous_response_id: str() }, { open: true }));
 const userValidator = compile(
   obj(
@@ -65,6 +58,43 @@ type Preparation =
 
 const { bySocket, byOwner } = nativeRuntime;
 
+const TERMINAL_RESPONSE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "response.completed",
+  "response.done",
+  "response.incomplete",
+]);
+
+function isTerminalResponseEvent(event: CodexStreamEvent): boolean {
+  return isString(event.type) && TERMINAL_RESPONSE_EVENT_TYPES.has(event.type);
+}
+
+type SteerFallbackPhase = "fallback-history" | "fallback-input" | "fallback-settings";
+
+function steerFallbackPhase(
+  request: ResponsesBody,
+  pending: PendingSteer,
+  userCount: number,
+  settingsMatch: boolean,
+): SteerFallbackPhase | undefined {
+  if (request.previous_response_id !== pending.target) return "fallback-history";
+  if (userCount !== 1) return "fallback-input";
+  if (!settingsMatch) return "fallback-settings";
+  return undefined;
+}
+
+function steerPreparation(
+  request: ResponsesBody,
+  outputs: ResponsesBody["input"],
+  resolution: Exclude<Resolution, "failed">,
+): Preparation {
+  if (resolution === "automatic") {
+    return outputs.length === 0 ? { kind: "automatic" } : { kind: "reconnect" };
+  }
+  if (outputs.length === 0 || !outputs.every((item) => outputValidator.check(item)))
+    return { kind: "reconnect" };
+  return { kind: "send", body: { ...request, input: outputs } };
+}
+
 function matchesUser(item: ProtocolValue, text: string): boolean {
   if (!userValidator.check(item)) return false;
   const content = Array.isArray(item.content)
@@ -74,15 +104,15 @@ function matchesUser(item: ProtocolValue, text: string): boolean {
 }
 
 export class NativeSteeringConnection {
-  private socket: WebSocketLike;
-  private owner: string;
+  private readonly socket: WebSocketLike;
+  private readonly owner: string;
   private closed = false;
   private generating = false;
   private responseId = "";
   private pending: PendingSteer | undefined;
   private delivery: PendingSteer | undefined;
   private body: ResponsesBody | undefined;
-  private queue: { event: CodexStreamEvent; bytes: number }[] = [];
+  private readonly queue: { event: CodexStreamEvent; bytes: number }[] = [];
   private bytes = 0;
   private wake: (() => void) | undefined;
   private chain = Promise.resolve();
@@ -90,8 +120,8 @@ export class NativeSteeringConnection {
   private failure: Error | undefined;
   private socketError: Error | undefined;
   private socketErrorTimer: ReturnType<typeof setTimeout> | undefined;
-  private onMessageTooBig: (() => void) | undefined;
-  private trace: CodexDiagnosticsSink | undefined;
+  private readonly onMessageTooBig: (() => void) | undefined;
+  private readonly trace: CodexDiagnosticsSink | undefined;
   steered = false;
 
   constructor(
@@ -148,7 +178,9 @@ export class NativeSteeringConnection {
     this.body = body;
     this.steered = false;
     this.abortCleanup?.();
-    const abort = () => this.close();
+    const abort = () => {
+      this.close();
+    };
     signal?.addEventListener("abort", abort, { once: true });
     this.abortCleanup = () => signal?.removeEventListener("abort", abort);
     if (signal?.aborted) this.close();
@@ -163,7 +195,9 @@ export class NativeSteeringConnection {
     const pending = this.pending;
     if (!pending) return this.closed ? { kind: "reconnect" } : { kind: "send", body: request };
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const abort = () => pending.resolve("failed");
+    const abort = () => {
+      pending.resolve("failed");
+    };
     signal?.addEventListener("abort", abort, { once: true });
     try {
       if (timeout > 0)
@@ -178,35 +212,36 @@ export class NativeSteeringConnection {
       this.delivery = pending;
       if (resolution === "failed") return { kind: "reconnect" };
       if (!pending.acceptedId) return { kind: "reconnect" };
-      const users = request.input.filter((item) => matchesUser(item, pending.text));
-      const outputs = request.input.filter((item) => !matchesUser(item, pending.text));
-      const settingsMatch =
-        this.body &&
-        responseInputsEqual(
-          [requestBodyForWebSocketContinuationComparison(this.body)],
-          [requestBodyForWebSocketContinuationComparison(fullBody)],
-        );
-      if (request.previous_response_id !== pending.target || users.length !== 1 || !settingsMatch) {
-        this.trace?.({
-          type: "native-steering",
-          phase:
-            request.previous_response_id !== pending.target
-              ? "fallback-history"
-              : users.length !== 1
-                ? "fallback-input"
-                : "fallback-settings",
-        });
-        return { kind: "reconnect" };
-      }
-      if (resolution === "automatic")
-        return outputs.length === 0 ? { kind: "automatic" } : { kind: "reconnect" };
-      if (outputs.length === 0 || !outputs.every((item) => outputValidator.check(item)))
-        return { kind: "reconnect" };
-      return { kind: "send", body: { ...request, input: outputs } };
+      return this.prepareAcceptedSteer(request, fullBody, pending, resolution);
     } finally {
       if (timer) clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
     }
+  }
+
+  private prepareAcceptedSteer(
+    request: ResponsesBody,
+    fullBody: ResponsesBody,
+    pending: PendingSteer,
+    resolution: Exclude<Resolution, "failed">,
+  ): Preparation {
+    const users = request.input.filter((item) => matchesUser(item, pending.text));
+    const outputs = request.input.filter((item) => !matchesUser(item, pending.text));
+    const settingsMatch = this.settingsMatch(fullBody);
+    const fallbackPhase = steerFallbackPhase(request, pending, users.length, settingsMatch);
+    if (fallbackPhase) {
+      this.trace?.({ type: "native-steering", phase: fallbackPhase });
+      return { kind: "reconnect" };
+    }
+    return steerPreparation(request, outputs, resolution);
+  }
+
+  private settingsMatch(fullBody: ResponsesBody): boolean {
+    if (!this.body) return false;
+    return responseInputsEqual(
+      [requestBodyForWebSocketContinuationComparison(this.body)],
+      [requestBodyForWebSocketContinuationComparison(fullBody)],
+    );
   }
 
   async *responseEvents(
@@ -214,60 +249,68 @@ export class NativeSteeringConnection {
     timeout: number,
     onTurnState?: (value: string) => void,
   ): AsyncIterable<CodexStreamEvent> {
-    while (true) {
+    for (;;) {
       signal?.throwIfAborted();
       const next = this.queue.shift();
       if (next) {
         this.bytes -= next.bytes;
         const event = next.event;
-        if (
-          event.type === "response.created" &&
-          event.response?.id &&
-          this.delivery &&
-          event.response.id !== this.delivery.target
-        ) {
-          this.report(this.delivery, "applied");
-          this.delivery = undefined;
-        }
-        const turnState = extractCodexTurnStateFromWebSocketEvent(event);
-        if (turnState) onTurnState?.(turnState);
-        const terminal =
-          event.type === "response.completed" ||
-          event.type === "response.done" ||
-          event.type === "response.incomplete";
-        if (
-          event.type === "response.incomplete" &&
-          this.pending &&
-          event.response?.id === this.pending.target &&
-          incompleteValidator.check(event.response?.["incomplete_details"])
-        ) {
-          this.steered = true;
-          const rewritten = {
-            ...event,
-            type: "response.completed",
-            response: { ...event.response, status: "completed", incomplete_details: undefined },
-          };
-          yield rewritten;
-        } else {
-          yield event;
-        }
-        if (terminal) return;
-        continue;
+        this.observeDeliveredEvent(event, onTurnState);
+        yield this.steeredCompletion(event) ?? event;
+        if (isTerminalResponseEvent(event)) return;
+      } else {
+        await this.waitForQueuedEvent(timeout);
       }
-      if (this.closed)
-        throw this.failure ?? new Error("Native steering WebSocket closed before completion");
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await new Promise<void>((resolve) => {
-        this.wake = resolve;
-        if (timeout > 0)
-          timer = setTimeout(() => {
-            this.close();
-          }, timeout);
-      }).finally(() => {
-        if (timer) clearTimeout(timer);
-        this.wake = undefined;
-      });
     }
+  }
+
+  private observeDeliveredEvent(
+    event: CodexStreamEvent,
+    onTurnState: ((value: string) => void) | undefined,
+  ): void {
+    if (
+      event.type === "response.created" &&
+      event.response?.id &&
+      this.delivery &&
+      event.response.id !== this.delivery.target
+    ) {
+      this.report(this.delivery, "applied");
+      this.delivery = undefined;
+    }
+    const turnState = extractCodexTurnStateFromWebSocketEvent(event);
+    if (turnState) onTurnState?.(turnState);
+  }
+
+  private steeredCompletion(event: CodexStreamEvent): CodexStreamEvent | undefined {
+    if (
+      event.type !== "response.incomplete" ||
+      !this.pending ||
+      event.response?.id !== this.pending.target ||
+      !incompleteValidator.check(event.response.incomplete_details)
+    )
+      return undefined;
+    this.steered = true;
+    return {
+      ...event,
+      type: "response.completed",
+      response: { ...event.response, status: "completed", incomplete_details: undefined },
+    };
+  }
+
+  private async waitForQueuedEvent(timeout: number): Promise<void> {
+    if (this.closed)
+      throw this.failure ?? new Error("Native steering WebSocket closed before completion");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await new Promise<void>((resolve) => {
+      this.wake = resolve;
+      if (timeout > 0)
+        timer = setTimeout(() => {
+          this.close();
+        }, timeout);
+    }).finally(() => {
+      if (timer) clearTimeout(timer);
+      this.wake = undefined;
+    });
   }
 
   finish(): void {
@@ -293,7 +336,7 @@ export class NativeSteeringConnection {
     if (closeSocket) this.socket.close();
   }
 
-  private onClose = (event: WebSocketEvent) => {
+  private readonly onClose = (event: WebSocketEvent) => {
     const closeError = extractWebSocketCloseError(event);
     if (this.socketErrorTimer) clearTimeout(this.socketErrorTimer);
     void this.chain.finally(() => {
@@ -304,7 +347,7 @@ export class NativeSteeringConnection {
       this.close(false);
     });
   };
-  private onError = (event: WebSocketEvent) => {
+  private readonly onError = (event: WebSocketEvent) => {
     this.socketError = extractWebSocketError(event);
     if (this.socketErrorTimer) clearTimeout(this.socketErrorTimer);
     this.socketErrorTimer = setTimeout(() => {
@@ -313,70 +356,78 @@ export class NativeSteeringConnection {
       this.close();
     }, DEFAULT_WEBSOCKET_CLOSE_TIMEOUT_MS);
   };
-  private onMessage = (message: WebSocketEvent) => {
+  private readonly onMessage = (message: WebSocketEvent) => {
     const data = message.data;
     this.chain = this.chain
-      .then(async () => {
-        const text = await decodeWebSocketData(data);
-        if (this.closed || !text) return;
-        const parsed = JSON.parse(text);
-        if (!eventValidator.check(parsed)) throw new Error("Invalid native steering event");
-        // SAFETY: The discriminator and response identity used here are checked; the existing Responses parser validates output items.
-        const event = parsed as CodexStreamEvent;
-        const pending = this.pending;
-        if (event.type === "response.created" && event.response?.id) {
-          this.responseId = event.response.id;
-          this.generating = true;
-          if (pending && this.responseId !== pending.target) {
-            this.trace?.({ type: "native-steering", phase: "automatic-ready" });
-            pending.resolve("automatic");
-          }
-        }
-        if (
-          event.type === "response.completed" ||
-          event.type === "response.done" ||
-          event.type === "response.incomplete"
-        )
-          this.generating = false;
-        if (
-          event.type === "response.steer.accepted" &&
-          pending &&
-          steerValidator.check(event["steer"]) &&
-          event["steer"].previous_response_id === pending.target
-        ) {
-          pending.acceptedId = event["steer"].id;
-          this.trace?.({ type: "native-steering", phase: "accepted" });
-          this.report(pending, "accepted");
-        }
-        if (
-          event.type === "response.steer.pending" &&
-          pending &&
-          steerValidator.check(event["steer"]) &&
-          event["steer"].id === pending.acceptedId
-        ) {
-          this.trace?.({ type: "native-steering", phase: "required-ready" });
-          pending.resolve("required");
-        }
-        if (event.type === "response.steer.failed" && pending) {
-          this.trace?.({
-            type: "native-steering",
-            phase: "failed",
-            failure: codexDiagnosticsFailure(event["error"]),
-          });
-          this.report(pending, "fallback");
-          pending.resolve("failed");
-        }
-        this.bytes += text.length;
-        if (this.bytes > 2000000 || this.queue.length >= 10000)
-          throw new Error("Native steering inbox limit exceeded");
-        this.queue.push({ event, bytes: text.length });
-        this.wake?.();
-      })
+      .then(() => this.handleMessage(data))
       .catch(() => {
         this.failure = new Error("Native steering protocol failed");
         this.close();
       });
   };
+
+  private async handleMessage(data: WebSocketEvent["data"]): Promise<void> {
+    const text = await decodeWebSocketData(data);
+    if (this.closed || !text) return;
+    const parsed: unknown = JSON.parse(text);
+    if (!isCodexStreamEvent(parsed) || !isString(parsed.type)) {
+      throw new Error("Invalid native steering event");
+    }
+    const event = parsed;
+    const pending = this.pending;
+    this.trackGeneration(event, pending);
+    if (pending) this.trackSteerProgress(event, pending);
+    this.enqueue(event, text.length);
+  }
+
+  private trackGeneration(event: CodexStreamEvent, pending: PendingSteer | undefined): void {
+    if (event.type === "response.created" && event.response?.id) {
+      this.responseId = event.response.id;
+      this.generating = true;
+      if (pending && this.responseId !== pending.target) {
+        this.trace?.({ type: "native-steering", phase: "automatic-ready" });
+        pending.resolve("automatic");
+      }
+    }
+    if (isTerminalResponseEvent(event)) this.generating = false;
+  }
+
+  private trackSteerProgress(event: CodexStreamEvent, pending: PendingSteer): void {
+    if (
+      event.type === "response.steer.accepted" &&
+      steerValidator.check(event.steer) &&
+      event.steer.previous_response_id === pending.target
+    ) {
+      pending.acceptedId = event.steer.id;
+      this.trace?.({ type: "native-steering", phase: "accepted" });
+      this.report(pending, "accepted");
+    }
+    if (
+      event.type === "response.steer.pending" &&
+      steerValidator.check(event.steer) &&
+      event.steer.id === pending.acceptedId
+    ) {
+      this.trace?.({ type: "native-steering", phase: "required-ready" });
+      pending.resolve("required");
+    }
+    if (event.type === "response.steer.failed") {
+      this.trace?.({
+        type: "native-steering",
+        phase: "failed",
+        failure: codexDiagnosticsFailure(event.error),
+      });
+      this.report(pending, "fallback");
+      pending.resolve("failed");
+    }
+  }
+
+  private enqueue(event: CodexStreamEvent, bytes: number): void {
+    this.bytes += bytes;
+    if (this.bytes > 2000000 || this.queue.length >= 10000)
+      throw new Error("Native steering inbox limit exceeded");
+    this.queue.push({ event, bytes });
+    this.wake?.();
+  }
 }
 
 export function nativeSteeringForSocket(

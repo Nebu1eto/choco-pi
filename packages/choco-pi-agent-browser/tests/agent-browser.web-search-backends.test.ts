@@ -82,26 +82,28 @@ test("Brave backend forwards locale, pagination, safety, and freshness through p
   });
   let capturedUrl: URL | undefined;
   let capturedInit: RequestInit | undefined;
-  const fixtureFetch: typeof fetch = async (input, init) => {
+  const fixtureFetch: typeof fetch = (input, init) => {
     capturedUrl = new URL(input instanceof Request ? input.url : input.toString());
     capturedInit = init;
-    return new Response(
-      JSON.stringify({
-        query: { altered: "typed search" },
-        web: {
-          results: [
-            {
-              age: "2 hours ago",
-              description: "A <b>fixture</b> result",
-              language: "en",
-              profile: { name: "Fixture Source" },
-              title: "Fixture result",
-              url: "https://example.test/result",
-            },
-          ],
-        },
-      }),
-      { headers: { "content-type": "application/json" }, status: 200 },
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          query: { altered: "typed search" },
+          web: {
+            results: [
+              {
+                age: "2 hours ago",
+                description: "A <b>fixture</b> result",
+                language: "en",
+                profile: { name: "Fixture Source" },
+                title: "Fixture result",
+                url: "https://example.test/result",
+              },
+            ],
+          },
+        }),
+        { headers: { "content-type": "application/json" }, status: 200 },
+      ),
     );
   };
   globalThis.fetch = fixtureFetch;
@@ -146,19 +148,21 @@ test("Exa backend forwards advanced type and constraints once", async (t) => {
   });
   let requestCount = 0;
   let capturedBody = "";
-  const fixtureFetch: typeof fetch = async (_input, init) => {
+  const fixtureFetch: typeof fetch = (_input, init) => {
     requestCount += 1;
     capturedBody = hasRuntimeType(init?.body, "string") ? init.body : "";
-    return new Response(
-      JSON.stringify({
-        requestId: "fixture-request",
-        searchType: "deep",
-        results: [
-          { title: "Skipped", url: "https://example.test/0" },
-          { title: "Selected", url: "https://example.test/1", highlights: ["Useful"] },
-        ],
-      }),
-      { status: 200 },
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          requestId: "fixture-request",
+          searchType: "deep",
+          results: [
+            { title: "Skipped", url: "https://example.test/0" },
+            { title: "Selected", url: "https://example.test/1", highlights: ["Useful"] },
+          ],
+        }),
+        { status: 200 },
+      ),
     );
   };
   globalThis.fetch = fixtureFetch;
@@ -249,37 +253,35 @@ test("HTTP, invalid JSON, and network failures have typed categories without ret
     expectedKind: "transient",
     expectedRetryable: true,
     expectedStatus: 500,
-    fixture: async () => new Response("upstream failed", { status: 500 }),
+    fixture: () => Promise.resolve(new Response("upstream failed", { status: 500 })),
   });
   await expectFailure({
     expectedKind: "auth",
     expectedRetryable: false,
     expectedStatus: 401,
-    fixture: async () => new Response("fixture-secret rejected", { status: 401 }),
+    fixture: () => Promise.resolve(new Response("fixture-secret rejected", { status: 401 })),
   });
   await expectFailure({
     expectedKind: "quota",
     expectedRetryable: false,
     expectedStatus: 429,
-    fixture: async () => new Response("fixture-secret exhausted", { status: 429 }),
+    fixture: () => Promise.resolve(new Response("fixture-secret exhausted", { status: 429 })),
   });
   await expectFailure({
     expectedKind: "invalid-request",
     expectedRetryable: false,
     expectedStatus: 400,
-    fixture: async () => new Response("bad request", { status: 400 }),
+    fixture: () => Promise.resolve(new Response("bad request", { status: 400 })),
   });
   await expectFailure({
     expectedKind: "invalid-response",
     expectedRetryable: true,
-    fixture: async () => new Response("not-json", { status: 200 }),
+    fixture: () => Promise.resolve(new Response("not-json", { status: 200 })),
   });
   await expectFailure({
     expectedKind: "network",
     expectedRetryable: true,
-    fixture: async () => {
-      throw new TypeError("fixture-secret socket failure");
-    },
+    fixture: () => Promise.reject(new TypeError("fixture-secret socket failure")),
   });
 });
 
@@ -321,16 +323,19 @@ test("request gate serializes work and cancellation or stale generations stop ex
   let clock = 1_100;
   const gate = new WebSearchRequestGate(
     () => clock,
-    async (milliseconds) => {
+    (milliseconds) => {
       clock += milliseconds;
+      return Promise.resolve();
     },
   );
   await Promise.all([
-    gate.run(undefined, async () => {
+    gate.run(undefined, () => {
       starts.push(clock);
+      return Promise.resolve();
     }),
-    gate.run(undefined, async () => {
+    gate.run(undefined, () => {
       starts.push(clock);
+      return Promise.resolve();
     }),
   ]);
   assert.deepEqual(starts, [1_100, 2_200]);
@@ -407,30 +412,42 @@ test("aborting a queued backend request never starts its fetch", async (t) => {
   assert.equal(requestCount, 1);
 });
 
-test("real Pi wrappers isolate adapter scopes and suppress standalone discovery in canonical mode", async (t) => {
-  const fixtureRoot = await mkdtemp(join(tmpdir(), "choco-pi-agent-browser-search-"));
-  t.after(async () => {
-    await rm(fixtureRoot, { force: true, recursive: true });
-  });
-  const configState = await configWithEnv({
-    BRAVE_API_KEY: "fixture-brave",
-    EXA_API_KEY: "fixture-exa",
-  });
-  const integratedBus = createEventBus();
-  const integratedLoader = new DefaultResourceLoader({
-    agentDir: join(fixtureRoot, "integrated-agent"),
-    cwd: join(fixtureRoot, "integrated-project"),
-    eventBus: integratedBus,
+type SearchConfigState = Awaited<ReturnType<typeof configWithEnv>>;
+type ExtensionFactoryEntry = NonNullable<
+  ConstructorParameters<typeof DefaultResourceLoader>[0]["extensionFactories"]
+>[number];
+type LoadedExtension = ReturnType<DefaultResourceLoader["getExtensions"]>["extensions"][number];
+type SearchScope = ReturnType<typeof getSearchScope>;
+
+interface LoadedAgentBrowserExtension {
+  extension: LoadedExtension;
+  guidelines: string;
+  scope: SearchScope;
+}
+
+const EXPECTED_README_PATH = join(dirname(dirname(fileURLToPath(import.meta.url))), "README.md");
+
+async function loadAgentBrowserExtension(
+  fixtureRoot: string,
+  label: string,
+  configState: SearchConfigState,
+  searchFactories: ExtensionFactoryEntry[],
+): Promise<LoadedAgentBrowserExtension> {
+  const bus = createEventBus();
+  const loader = new DefaultResourceLoader({
+    agentDir: join(fixtureRoot, `${label}-agent`),
+    cwd: join(fixtureRoot, `${label}-project`),
+    eventBus: bus,
     extensionFactories: [
-      { factory: unifiedSearchCore, name: "canonical-search" },
-      { factory: registeredCanonicalSearchFrontend, name: "canonical-search-frontend" },
+      ...searchFactories,
       {
-        factory: (pi) =>
+        factory: (pi) => {
           registerAgentBrowserExtension(pi, {
             initialConfigState: configState,
-            loadSearchConfigState: async () => configState,
-          }),
-        name: "integrated-agent-browser",
+            loadSearchConfigState: () => Promise.resolve(configState),
+          });
+        },
+        name: `${label}-agent-browser`,
       },
     ],
     noContextFiles: true,
@@ -440,53 +457,49 @@ test("real Pi wrappers isolate adapter scopes and suppress standalone discovery 
     noThemes: true,
     settingsManager: SettingsManager.inMemory(),
   });
-  await integratedLoader.reload();
-  const integratedResult = integratedLoader.getExtensions();
-  assert.deepEqual(integratedResult.errors, []);
-  const integratedExtension = integratedResult.extensions.find(
-    (extension) => extension.path === "<inline:integrated-agent-browser>",
+  await loader.reload();
+  const result = loader.getExtensions();
+  assert.deepEqual(result.errors, []);
+  const extension = result.extensions.find(
+    (candidate) => candidate.path === `<inline:${label}-agent-browser>`,
   );
-  assert.ok(integratedExtension);
-  assert.equal(integratedExtension.tools.has("agent_browser"), true);
-  assert.equal(integratedExtension.tools.has("agent_browser_web_search"), false);
-  const integratedGuidelines =
-    integratedExtension.tools.get("agent_browser")?.definition.promptGuidelines?.join("\n") ?? "";
-  const expectedReadmePath = join(dirname(dirname(fileURLToPath(import.meta.url))), "README.md");
-  assert.equal(integratedGuidelines.includes(expectedReadmePath), true);
-  assert.match(integratedGuidelines, /web_search/);
-  assert.doesNotMatch(integratedGuidelines, /agent_browser_web_search/);
-  const integratedScope = getSearchScope(integratedBus);
-  assert.deepEqual([...integratedScope.adapters.keys()].sort(), [
-    "agent-browser.brave",
-    "agent-browser.exa",
-  ]);
-  const originalFetch = globalThis.fetch;
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-  });
+  assert.ok(extension);
+  assert.equal(extension.tools.has("agent_browser"), true);
+  const guidelines =
+    extension.tools.get("agent_browser")?.definition.promptGuidelines?.join("\n") ?? "";
+  assert.equal(guidelines.includes(EXPECTED_README_PATH), true);
+  return { extension, guidelines, scope: getSearchScope(bus) };
+}
+
+function requestUrl(input: Parameters<typeof fetch>[0]): URL {
+  return new URL(input instanceof Request ? input.url : input.toString());
+}
+
+async function assertCanonicalBraveSearch(scope: SearchScope): Promise<void> {
   let capturedUrl: URL | undefined;
-  const fixtureFetch: typeof fetch = async (input) => {
-    capturedUrl = new URL(input instanceof Request ? input.url : input.toString());
-    return new Response(
-      JSON.stringify({
-        web: {
-          results: [
-            {
-              description: "Canonical snippet",
-              language: "en",
-              profile: { name: "Canonical Source" },
-              title: "Canonical result",
-              url: "https://example.test/canonical",
-            },
-          ],
-        },
-      }),
-      { status: 200 },
+  globalThis.fetch = (input) => {
+    capturedUrl = requestUrl(input);
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          web: {
+            results: [
+              {
+                description: "Canonical snippet",
+                language: "en",
+                profile: { name: "Canonical Source" },
+                title: "Canonical result",
+                url: "https://example.test/canonical",
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      ),
     );
   };
-  globalThis.fetch = fixtureFetch;
   bindSearchSession(
-    integratedScope,
+    scope,
     SessionManager.inMemory("/tmp/choco-pi-agent-browser-search-test/integrated-session"),
   );
   const canonicalResponse = await search(
@@ -497,7 +510,7 @@ test("real Pi wrappers isolate adapter scopes and suppress standalone discovery 
       query: "canonical query",
       recencyFilter: "week",
     },
-    { scope: integratedScope },
+    { scope },
   );
   assert.equal(canonicalResponse.adapterId, "agent-browser.brave");
   assert.equal(canonicalResponse.results[0]?.snippet, "Canonical snippet");
@@ -517,98 +530,96 @@ test("real Pi wrappers isolate adapter scopes and suppress standalone discovery 
     ],
     returnedQuery: "canonical query",
   });
+}
 
+async function assertBraveTimeoutFallsBackToExa(scope: SearchScope): Promise<void> {
   const fallbackCalls: string[] = [];
-  globalThis.fetch = async (input) => {
-    const url = new URL(input instanceof Request ? input.url : input.toString());
+  globalThis.fetch = (input) => {
+    const url = requestUrl(input);
     fallbackCalls.push(url.hostname);
     if (url.hostname === "api.search.brave.com")
-      return new Response("backend timed out", { status: 408 });
-    return new Response(
-      JSON.stringify({
-        results: [
-          {
-            highlights: ["Fallback snippet"],
-            title: "Fallback result",
-            url: "https://example.test/fallback",
-          },
-        ],
-      }),
-      { status: 200 },
+      return Promise.resolve(new Response("backend timed out", { status: 408 }));
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              highlights: ["Fallback snippet"],
+              title: "Fallback result",
+              url: "https://example.test/fallback",
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
     );
   };
   const fallbackResponse = await search(
     { provider: "auto", query: "fallback query" },
-    { routing: { providers: ["brave", "exa"] }, scope: integratedScope },
+    { routing: { providers: ["brave", "exa"] }, scope },
   );
   assert.equal(fallbackResponse.adapterId, "agent-browser.exa");
   assert.deepEqual(fallbackCalls, ["api.search.brave.com", "api.exa.ai"]);
 
   fallbackCalls.length = 0;
-  const fanoutResponse = await search(
-    { provider: "all", query: "fanout query" },
-    { scope: integratedScope },
-  );
+  const fanoutResponse = await search({ provider: "all", query: "fanout query" }, { scope });
   assert.deepEqual(fallbackCalls.toSorted(), ["api.exa.ai", "api.search.brave.com"]);
   assert.deepEqual(
     fanoutResponse.providerResponses?.map(({ adapterId, provider }) => ({ adapterId, provider })),
     [{ adapterId: "agent-browser.exa", provider: "exa" }],
   );
+}
 
-  fallbackCalls.length = 0;
-  globalThis.fetch = async (input) => {
-    const url = new URL(input instanceof Request ? input.url : input.toString());
-    fallbackCalls.push(url.hostname);
-    return new Response("credentials rejected", { status: 401 });
+async function assertAuthFailureStopsRouting(scope: SearchScope): Promise<void> {
+  const calls: string[] = [];
+  globalThis.fetch = (input) => {
+    calls.push(requestUrl(input).hostname);
+    return Promise.resolve(new Response("credentials rejected", { status: 401 }));
   };
   await assert.rejects(
     search(
       { provider: "auto", query: "auth query" },
-      { routing: { providers: ["brave", "exa"] }, scope: integratedScope },
+      { routing: { providers: ["brave", "exa"] }, scope },
     ),
     (error: Error & { kind?: string }) => error.kind === "auth",
   );
-  assert.deepEqual(fallbackCalls, ["api.search.brave.com"]);
+  assert.deepEqual(calls, ["api.search.brave.com"]);
+}
 
-  const standaloneBus = createEventBus();
-  const standaloneLoader = new DefaultResourceLoader({
-    agentDir: join(fixtureRoot, "standalone-agent"),
-    cwd: join(fixtureRoot, "standalone-project"),
-    eventBus: standaloneBus,
-    extensionFactories: [
-      {
-        factory: (pi) =>
-          registerAgentBrowserExtension(pi, {
-            initialConfigState: configState,
-            loadSearchConfigState: async () => configState,
-          }),
-        name: "standalone-agent-browser",
-      },
-    ],
-    noContextFiles: true,
-    noExtensions: true,
-    noPromptTemplates: true,
-    noSkills: true,
-    noThemes: true,
-    settingsManager: SettingsManager.inMemory(),
+test("real Pi wrappers isolate adapter scopes and suppress standalone discovery in canonical mode", async (t) => {
+  const fixtureRoot = await mkdtemp(join(tmpdir(), "choco-pi-agent-browser-search-"));
+  t.after(async () => {
+    await rm(fixtureRoot, { force: true, recursive: true });
   });
-  await standaloneLoader.reload();
-  const standaloneResult = standaloneLoader.getExtensions();
-  assert.deepEqual(standaloneResult.errors, []);
-  const standaloneExtension = standaloneResult.extensions.find(
-    (extension) => extension.path === "<inline:standalone-agent-browser>",
-  );
-  assert.ok(standaloneExtension);
-  assert.equal(standaloneExtension.tools.has("agent_browser"), true);
-  assert.equal(standaloneExtension.tools.has("agent_browser_web_search"), true);
-  const standaloneGuidelines =
-    standaloneExtension.tools.get("agent_browser")?.definition.promptGuidelines?.join("\n") ?? "";
-  assert.equal(standaloneGuidelines.includes(expectedReadmePath), true);
-  assert.match(standaloneGuidelines, /agent_browser_web_search/);
-  const standaloneScope = getSearchScope(standaloneBus);
-  assert.notEqual(standaloneScope, integratedScope);
+  const configState = await configWithEnv({
+    BRAVE_API_KEY: "fixture-brave",
+    EXA_API_KEY: "fixture-exa",
+  });
+  const integrated = await loadAgentBrowserExtension(fixtureRoot, "integrated", configState, [
+    { factory: unifiedSearchCore, name: "canonical-search" },
+    { factory: registeredCanonicalSearchFrontend, name: "canonical-search-frontend" },
+  ]);
+  assert.equal(integrated.extension.tools.has("agent_browser_web_search"), false);
+  assert.match(integrated.guidelines, /web_search/);
+  assert.doesNotMatch(integrated.guidelines, /agent_browser_web_search/);
+  assert.deepEqual([...integrated.scope.adapters.keys()].sort(), [
+    "agent-browser.brave",
+    "agent-browser.exa",
+  ]);
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  await assertCanonicalBraveSearch(integrated.scope);
+  await assertBraveTimeoutFallsBackToExa(integrated.scope);
+  await assertAuthFailureStopsRouting(integrated.scope);
+
+  const standalone = await loadAgentBrowserExtension(fixtureRoot, "standalone", configState, []);
+  assert.equal(standalone.extension.tools.has("agent_browser_web_search"), true);
+  assert.match(standalone.guidelines, /agent_browser_web_search/);
+  assert.notEqual(standalone.scope, integrated.scope);
   assert.notEqual(
-    standaloneScope.adapters.get("agent-browser.brave"),
-    integratedScope.adapters.get("agent-browser.brave"),
+    standalone.scope.adapters.get("agent-browser.brave"),
+    integrated.scope.adapters.get("agent-browser.brave"),
   );
 });

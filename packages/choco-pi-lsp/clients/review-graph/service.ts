@@ -51,8 +51,7 @@ export function recordEntitySnapshotDiff(
   nextSnapshot: Map<string, string>,
 ) {
   const prev =
-    facts.getSessionFact<Map<string, string>>(`${ENTITY_SNAPSHOT_PREFIX}${filePath}`) ??
-    new Map<string, string>();
+    facts.getSessionFact(`${ENTITY_SNAPSHOT_PREFIX}${filePath}`) ?? new Map<string, string>();
   const added: string[] = [];
   const removed: string[] = [];
   const modified: string[] = [];

@@ -2,6 +2,8 @@ import { compile, str } from "@earendil-works/pi-schema";
 
 export type BoundaryValue = {} | null | undefined;
 
+export { isRuntimeArray } from "@choco-pi/shared/runtime-values";
+
 interface KeyedValues<Value> {
   [key: string]: Value;
 }
@@ -32,10 +34,6 @@ export function isBoundaryValue<Value>(value: Value): value is Value & BoundaryV
   return Array.isArray(value) || value instanceof Function || Object(value) === value;
 }
 
-export function parseBoundaryValue<Value>(value: Value): BoundaryValue {
-  return isBoundaryValue(value) ? value : String(value);
-}
-
 export function isString(value: BoundaryValue): value is string {
   return stringCheck(value);
 }
@@ -54,12 +52,12 @@ export function isBoolean(value: BoundaryValue): value is boolean {
 }
 
 export function isBigInt(value: BoundaryValue): value is bigint {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof BigInt;
 }
 
 export function isSymbol(value: BoundaryValue): value is symbol {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof Symbol;
 }
 

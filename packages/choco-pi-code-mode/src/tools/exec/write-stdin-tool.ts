@@ -39,10 +39,11 @@ function parseFormattedExecTranscript(text: string): FormattedExecTranscript {
   const markerIndex = text.indexOf(marker);
   const output = markerIndex !== -1 ? text.slice(markerIndex + marker.length) : text;
   const metadata = markerIndex !== -1 ? text.slice(0, markerIndex) : text;
-  const sessionMatch = metadata.match(
-    /(?:Process running with session ID|Call write_stdin\(\{ session_id:) (\d+)(?: \}\))?/,
-  );
-  const exitCodeMatch = metadata.match(/Process exited with code (-?\d+)/);
+  const sessionMatch =
+    /(?:Process running with session ID|Call write_stdin\(\{ session_id:) (\d+)(?: \}\))?/.exec(
+      metadata,
+    );
+  const exitCodeMatch = /Process exited with code (-?\d+)/.exec(metadata);
   return {
     output,
     sessionId: sessionMatch ? Number(sessionMatch[1]!) : undefined,
@@ -51,7 +52,7 @@ function parseFormattedExecTranscript(text: string): FormattedExecTranscript {
 }
 
 function getResultState(result: {
-  details?: unknown | undefined;
+  details?: unknown;
   content: Array<{ type: string; text?: string | undefined }>;
 }): FormattedExecTranscript {
   const details = isUnifiedExecResult(result.details) ? result.details : undefined;
@@ -91,7 +92,7 @@ function parseWriteStdinParams(params: BoundaryValue): WriteStdinParams {
 }
 
 function isUnifiedExecResult(details: BoundaryValue): details is UnifiedExecResult {
-  return isObjectValue(details) && details !== null && isStringValue(details.output);
+  return isObjectValue(details) && isStringValue(details.output);
 }
 
 function createEmptyResultComponent(): Container {
@@ -122,7 +123,11 @@ export function createWriteStdinTool(
         result = await sessions.write(
           typed,
           signal,
-          onUpdate ? (partial) => onUpdate(toToolResult(partial)) : undefined,
+          onUpdate
+            ? (partial) => {
+                onUpdate(toToolResult(partial));
+              }
+            : undefined,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -177,6 +182,5 @@ export function registerWriteStdinTool(
     showOutputWhenCollapsed?: boolean | undefined;
   } = {},
 ): void {
-  // SAFETY: createWriteStdinTool is typed from ExtensionAPI.registerTool; the assertion only bridges the SDK's generic details variance.
-  pi.registerTool(createWriteStdinTool(sessions, options) as any);
+  pi.registerTool(createWriteStdinTool(sessions, options));
 }

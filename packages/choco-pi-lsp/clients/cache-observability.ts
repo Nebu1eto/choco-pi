@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { isBigInt, isBoolean, isFiniteNumber, isString, isSymbol } from "./runtime-guards.ts";
+import {
+  isBigInt,
+  isBoolean,
+  isFiniteNumber,
+  isString,
+  isSymbol,
+  type LspBoundaryValue,
+} from "./runtime-guards.ts";
 import { logLatency } from "./latency-logger.ts";
 
 type HostValue = {} | null | undefined;
@@ -84,7 +91,7 @@ interface BoundedHashState {
   contentTruncated: boolean;
 }
 
-function boundedHashScalar<T>(value: T, state: BoundedHashState): string {
+function boundedHashScalar(value: LspBoundaryValue, state: BoundedHashState): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
   if (isString(value)) {
@@ -93,7 +100,8 @@ function boundedHashScalar<T>(value: T, state: BoundedHashState): string {
     const suffix = truncated ? ":content-truncated" : "";
     return `string:${value.length}:${value.slice(0, MAX_HASHED_CONTENT_CHARS)}${suffix}`;
   }
-  if (hostNumber(value) !== undefined) return `number:${String(value)}`;
+  const numeric = hostNumber(value);
+  if (numeric !== undefined) return `number:${String(numeric)}`;
   if (isBoolean(value)) return `boolean:${String(value)}`;
   if (isBigInt(value)) return `bigint:${String(value)}`;
   if (isSymbol(value)) return "symbol";
@@ -111,13 +119,13 @@ function boundedHashArray(
   return `array:${value.length}:[${items.join(",")}]`;
 }
 
-function boundedHashObject<T extends object>(
-  value: T,
+function boundedHashEntries(
+  entries: [string, LspBoundaryValue][],
   depth: number,
   seen: Set<object>,
   state: BoundedHashState,
 ): string {
-  const entries = Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+  entries.sort(([left], [right]) => left.localeCompare(right));
   if (entries.length > 24) state.contentTruncated = true;
   const fields = entries
     .slice(0, 24)
@@ -125,8 +133,8 @@ function boundedHashObject<T extends object>(
   return `object:${entries.length}:{${fields.join(",")}}`;
 }
 
-function boundedHashValue<T>(
-  value: T,
+function boundedHashValue(
+  value: LspBoundaryValue,
   depth = 0,
   seen = new Set<object>(),
   state?: BoundedHashState,
@@ -144,7 +152,7 @@ function boundedHashValue<T>(
   seen.add(value);
   try {
     if (isArray) return boundedHashArray(value, depth, seen, hashState);
-    return boundedHashObject(value, depth, seen, hashState);
+    return boundedHashEntries(Object.entries(value), depth, seen, hashState);
   } catch {
     return "[unreadable]";
   } finally {
@@ -173,7 +181,7 @@ function hashMessageSequence(messages: ReadonlyArray<ContextMessageLike>) {
   };
 }
 
-function messageTextSize<T>(content: T) {
+function messageTextSize(content: LspBoundaryValue) {
   if (isString(content)) {
     const chars = Math.min(content.length, MAX_INJECTED_CHARS);
     return {
@@ -246,7 +254,7 @@ function firstMessageChangeFor(
   return before !== after ? "changed" : "unchanged";
 }
 
-export function observeCacheContext(args: {
+interface CacheContextObservationArgs {
   existingMessages?: ReadonlyArray<ContextMessageLike>;
   resultMessages?: ReadonlyArray<ContextMessageLike>;
   sessionId?: string;
@@ -258,41 +266,136 @@ export function observeCacheContext(args: {
   placement?: CacheContextPlacement;
   prefixObservation?: CachePrefixObservation;
   dbg?: (msg: string) => void;
-}): void {
+}
+
+type SequenceHash = ReturnType<typeof hashMessageSequence>;
+
+interface ContextHashes {
+  readonly beforeSequence: SequenceHash;
+  readonly afterSequence: SequenceHash;
+  readonly beforePrefix: SequenceHash;
+  readonly afterPrefix: SequenceHash;
+}
+
+interface FirstMessageHashes {
+  readonly beforeFirst: string | null;
+  readonly afterFirst: string | null;
+  readonly truncated: boolean;
+}
+
+function isHashTruncated(sequence: SequenceHash | undefined): boolean {
+  return sequence?.truncated === true || sequence?.contentTruncated === true;
+}
+
+function contextHashes(
+  existingMessages: ReadonlyArray<ContextMessageLike>,
+  resultMessages: ReadonlyArray<ContextMessageLike>,
+  placement: CacheContextPlacement,
+): ContextHashes {
+  const beforePrefixLength = prefixLengthForPlacement(placement, existingMessages.length);
+  const afterPrefixLength = Math.min(beforePrefixLength, resultMessages.length);
+  return {
+    beforeSequence: hashMessageSequence(existingMessages),
+    afterSequence: hashMessageSequence(resultMessages),
+    beforePrefix: hashMessageSequence(existingMessages.slice(0, beforePrefixLength)),
+    afterPrefix: hashMessageSequence(resultMessages.slice(0, afterPrefixLength)),
+  };
+}
+
+function firstMessageHashes(
+  existingMessages: ReadonlyArray<ContextMessageLike>,
+  resultMessages: ReadonlyArray<ContextMessageLike>,
+): FirstMessageHashes {
+  const before = existingMessages.length ? hashMessageSequence([existingMessages[0]]) : undefined;
+  const after = resultMessages.length ? hashMessageSequence([resultMessages[0]]) : undefined;
+  return {
+    beforeFirst: before?.hash ?? null,
+    afterFirst: after?.hash ?? null,
+    truncated: isHashTruncated(before) || isHashTruncated(after),
+  };
+}
+
+function turnScopeMetadata(args: CacheContextObservationArgs) {
+  return args.sessionRole === "concurrent-secondary"
+    ? { turnScope: SECONDARY_TURN_SCOPE }
+    : { turnIndex: args.turnIndex, turnScope: PROCESS_TURN_SCOPE };
+}
+
+function injectionMetadata(
+  args: CacheContextObservationArgs,
+  injectedMessages: ReadonlyArray<ContextMessageLike>,
+) {
+  const sizes = measureInjectedMessages(injectedMessages);
+  return {
+    injectionEnabled: args.injectionEnabled,
+    injectionSources: Array.from(args.injectionSources ?? []),
+    injectedMessageCount: Math.min(injectedMessages.length, MAX_REPORTED_MESSAGES),
+    injectedMessageCountCapped: injectedMessages.length > MAX_REPORTED_MESSAGES,
+    injectedChars: sizes.chars,
+    injectedBytes: sizes.bytes,
+    injectedCountsCapped: sizes.capped,
+  };
+}
+
+function messageCountMetadata(
+  existingMessages: ReadonlyArray<ContextMessageLike>,
+  resultMessages: ReadonlyArray<ContextMessageLike>,
+) {
+  return {
+    existingMessageCount: Math.min(existingMessages.length, MAX_REPORTED_MESSAGES),
+    resultMessageCount: Math.min(resultMessages.length, MAX_REPORTED_MESSAGES),
+    messageCountCapped:
+      existingMessages.length > MAX_REPORTED_MESSAGES ||
+      resultMessages.length > MAX_REPORTED_MESSAGES,
+  };
+}
+
+function prefixObservationMetadata(prefixObservation: CachePrefixObservation | "unknown") {
+  return {
+    prefixObservation,
+    prefixObservationUnknown: prefixObservation === "unknown",
+    prefixBaseline: prefixBaselineForObservation(prefixObservation),
+  };
+}
+
+function firstMessageMetadata(first: FirstMessageHashes) {
+  return {
+    firstMessageChanged: first.truncated ? null : first.beforeFirst !== first.afterFirst,
+    firstMessageChange: firstMessageChangeFor(first.truncated, first.beforeFirst, first.afterFirst),
+    firstMessageHashTruncated: first.truncated,
+    beforeFirstMessageHash: first.beforeFirst,
+    afterFirstMessageHash: first.afterFirst,
+  };
+}
+
+function hashMetadata(hashes: ContextHashes) {
+  const { beforeSequence, afterSequence, beforePrefix, afterPrefix } = hashes;
+  return {
+    beforeSequenceHash: beforeSequence.hash,
+    afterSequenceHash: afterSequence.hash,
+    beforePrefixHash: beforePrefix.hash,
+    afterPrefixHash: afterPrefix.hash,
+    sequenceHashTruncated: isHashTruncated(beforeSequence) || isHashTruncated(afterSequence),
+    sequenceMessageCountTruncated: beforeSequence.truncated || afterSequence.truncated,
+    sequenceContentHashTruncated: beforeSequence.contentTruncated || afterSequence.contentTruncated,
+    prefixHashTruncated: isHashTruncated(beforePrefix) || isHashTruncated(afterPrefix),
+    prefixMessageCountTruncated: beforePrefix.truncated || afterPrefix.truncated,
+    prefixContentHashTruncated: beforePrefix.contentTruncated || afterPrefix.contentTruncated,
+  };
+}
+
+export function observeCacheContext(args: CacheContextObservationArgs): void {
   try {
     const existingMessages = args.existingMessages ?? [];
     const resultMessages = args.resultMessages ?? existingMessages;
     const injectedMessages = args.injectedMessages ?? [];
     const placement = args.placement ?? "none";
-    const beforeSequence = hashMessageSequence(existingMessages);
-    const afterSequence = hashMessageSequence(resultMessages);
-    const beforePrefixLength = prefixLengthForPlacement(placement, existingMessages.length);
-    const afterPrefixLength = Math.min(beforePrefixLength, resultMessages.length);
-    const beforePrefix = hashMessageSequence(existingMessages.slice(0, beforePrefixLength));
-    const afterPrefix = hashMessageSequence(resultMessages.slice(0, afterPrefixLength));
-    const beforeFirstSequence = existingMessages.length
-      ? hashMessageSequence([existingMessages[0]])
-      : undefined;
-    const afterFirstSequence = resultMessages.length
-      ? hashMessageSequence([resultMessages[0]])
-      : undefined;
-    const beforeFirst = beforeFirstSequence?.hash ?? null;
-    const afterFirst = afterFirstSequence?.hash ?? null;
-    const firstMessageHashTruncated =
-      beforeFirstSequence?.truncated === true ||
-      beforeFirstSequence?.contentTruncated === true ||
-      afterFirstSequence?.truncated === true ||
-      afterFirstSequence?.contentTruncated === true;
-    const prefixHashTruncated =
-      beforePrefix.truncated ||
-      afterPrefix.truncated ||
-      beforePrefix.contentTruncated ||
-      afterPrefix.contentTruncated;
-    const prefixObservation = resolvePrefixObservation(prefixHashTruncated, args.prefixObservation);
-    const sizes = measureInjectedMessages(injectedMessages);
-    const messageCountCapped =
-      existingMessages.length > MAX_REPORTED_MESSAGES ||
-      resultMessages.length > MAX_REPORTED_MESSAGES;
+    const hashes = contextHashes(existingMessages, resultMessages, placement);
+    const first = firstMessageHashes(existingMessages, resultMessages);
+    const prefixObservation = resolvePrefixObservation(
+      isHashTruncated(hashes.beforePrefix) || isHashTruncated(hashes.afterPrefix),
+      args.prefixObservation,
+    );
 
     logLatency({
       type: "phase",
@@ -305,51 +408,17 @@ export function observeCacheContext(args: {
         observationId: `ctx-${(++contextObservationCounter).toString(36)}`,
         sessionId: sessionKey(args.sessionId),
         sessionRole: args.sessionRole,
-        ...(args.sessionRole === "concurrent-secondary"
-          ? { turnScope: SECONDARY_TURN_SCOPE }
-          : { turnIndex: args.turnIndex, turnScope: PROCESS_TURN_SCOPE }),
-        injectionEnabled: args.injectionEnabled,
-        injectionSources: Array.from(args.injectionSources ?? []),
-        injectedMessageCount: Math.min(injectedMessages.length, MAX_REPORTED_MESSAGES),
-        injectedMessageCountCapped: injectedMessages.length > MAX_REPORTED_MESSAGES,
-        injectedChars: sizes.chars,
-        injectedBytes: sizes.bytes,
-        injectedCountsCapped: sizes.capped,
-        existingMessageCount: Math.min(existingMessages.length, MAX_REPORTED_MESSAGES),
-        resultMessageCount: Math.min(resultMessages.length, MAX_REPORTED_MESSAGES),
-        messageCountCapped,
+        ...turnScopeMetadata(args),
+        ...injectionMetadata(args, injectedMessages),
+        ...messageCountMetadata(existingMessages, resultMessages),
         placement,
-        prefixObservation,
-        prefixObservationUnknown: prefixObservation === "unknown",
-        prefixBaseline: prefixBaselineForObservation(prefixObservation),
-        firstMessageChanged: firstMessageHashTruncated ? null : beforeFirst !== afterFirst,
-        firstMessageChange: firstMessageChangeFor(
-          firstMessageHashTruncated,
-          beforeFirst,
-          afterFirst,
-        ),
-        firstMessageHashTruncated,
-        beforeFirstMessageHash: beforeFirst,
-        afterFirstMessageHash: afterFirst,
-        beforeSequenceHash: beforeSequence.hash,
-        afterSequenceHash: afterSequence.hash,
-        beforePrefixHash: beforePrefix.hash,
-        afterPrefixHash: afterPrefix.hash,
-        sequenceHashTruncated:
-          beforeSequence.truncated ||
-          afterSequence.truncated ||
-          beforeSequence.contentTruncated ||
-          afterSequence.contentTruncated,
-        sequenceMessageCountTruncated: beforeSequence.truncated || afterSequence.truncated,
-        sequenceContentHashTruncated:
-          beforeSequence.contentTruncated || afterSequence.contentTruncated,
-        prefixHashTruncated,
-        prefixMessageCountTruncated: beforePrefix.truncated || afterPrefix.truncated,
-        prefixContentHashTruncated: beforePrefix.contentTruncated || afterPrefix.contentTruncated,
+        ...prefixObservationMetadata(prefixObservation),
+        ...firstMessageMetadata(first),
+        ...hashMetadata(hashes),
       },
     });
   } catch (err) {
-    args.dbg?.(`cache-context: failed to log context observation: ${err}`);
+    args.dbg?.(`cache-context: failed to log context observation: ${String(err)}`);
   }
 }
 
@@ -395,7 +464,7 @@ export function logCacheUsage(
       metadata: { ...metadata },
     });
   } catch (err) {
-    dbg?.(`cache-usage: failed to log message_end usage: ${err}`);
+    dbg?.(`cache-usage: failed to log message_end usage: ${String(err)}`);
   }
 }
 
@@ -476,7 +545,7 @@ export function observeCachePrefix(
     recordSessionHash(key, currentHash);
     return currentHash === previousHash ? "unchanged" : "changed";
   } catch (err) {
-    dbg?.(`cache-prefix: failed to observe messages[0]: ${err}`);
+    dbg?.(`cache-prefix: failed to observe messages[0]: ${String(err)}`);
     return "empty";
   }
 }

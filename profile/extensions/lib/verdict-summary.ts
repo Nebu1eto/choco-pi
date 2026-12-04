@@ -8,6 +8,7 @@ import {
   type ReviewBlock,
   type ReviewFinding,
   type VerdictBlock,
+  type VerdictClaim,
 } from "./verdict-blocks.ts";
 
 export type SummaryTone = "error" | "warning" | "success" | "muted" | "normal";
@@ -69,7 +70,11 @@ function topLevelFences(lines: string[]): Fence[] {
   for (const [index, line] of lines.entries()) {
     if (open) {
       const closing = CLOSING_FENCE.exec(line);
-      if (closing && closing[1][0] === open.fence[0] && closing[1].length >= open.fence.length) {
+      if (
+        closing &&
+        closing[1].startsWith(open.fence[0]) &&
+        closing[1].length >= open.fence.length
+      ) {
         fences.push({ info: open.info, closed: true, startLine: open.startLine, endLine: index });
         open = undefined;
       }
@@ -78,7 +83,7 @@ function topLevelFences(lines: string[]): Fence[] {
     const opening = OPENING_FENCE.exec(line);
     if (!opening) continue;
     const info = opening[2].trim();
-    if (opening[1][0] === "\x60" && info.includes("\x60")) continue;
+    if (opening[1].startsWith("\x60") && info.includes("\x60")) continue;
     open = { fence: opening[1], info, startLine: index };
   }
   if (open) {
@@ -148,11 +153,8 @@ function countPart(findings: ReviewFinding[], noun: string): string {
 }
 
 function severityTone(severity: ReviewFinding["severity"]): SummaryTone {
-  return severity === "critical" || severity === "high"
-    ? "error"
-    : severity === "medium"
-      ? "warning"
-      : "muted";
+  if (severity === "critical" || severity === "high") return "error";
+  return severity === "medium" ? "warning" : "muted";
 }
 
 function findingEntry(finding: ReviewFinding): SummaryEntry {
@@ -177,6 +179,14 @@ function orderedFindings(findings: ReviewFinding[]): ReviewFinding[] {
     .map((entry) => entry.finding);
 }
 
+function reviewTone(block: ReviewBlock, findings: readonly ReviewFinding[]): SummaryTone {
+  if (block.verdict === "NO_FINDINGS") return "success";
+  if (block.verdict === "INCOMPLETE") return "warning";
+  return findings.some((finding) => severityTone(finding.severity) === "error")
+    ? "error"
+    : "warning";
+}
+
 export function summarizeReview(block: ReviewBlock): VerdictSummary {
   const findings = block.findings.filter((finding) => finding.class === "finding");
   const candidates = block.findings.filter((finding) => finding.class === "candidate");
@@ -193,18 +203,10 @@ export function summarizeReview(block: ReviewBlock): VerdictSummary {
     })),
     ...orderedFindings(block.findings).map(findingEntry),
   ];
-  const tone: SummaryTone =
-    block.verdict === "NO_FINDINGS"
-      ? "success"
-      : block.verdict === "INCOMPLETE"
-        ? "warning"
-        : findings.some((finding) => severityTone(finding.severity) === "error")
-          ? "error"
-          : "warning";
   return {
     info: REVIEW_INFO,
     headline: "Review " + block.verdict + ": " + counts,
-    tone,
+    tone: reviewTone(block, findings),
     entries,
     footer: "bundle " + shorten(safe(block.bundleDigest), DIGEST_CHARS),
   };
@@ -236,6 +238,26 @@ function snapshotFooter(block: VerdictBlock): string {
   return parts.join(" \u00b7 ");
 }
 
+function verdictTone(claims: readonly VerdictClaim[]): SummaryTone {
+  if (claims.some((claim) => claim.outcome === "REFUTED")) return "error";
+  return claims.some((claim) => claim.outcome === "UNPROVEN") ? "warning" : "success";
+}
+
+function claimTone(outcome: VerdictClaim["outcome"]): SummaryTone {
+  if (outcome === "CONFIRMED") return "success";
+  return outcome === "REFUTED" ? "error" : "warning";
+}
+
+function claimEntry(claim: VerdictClaim): SummaryEntry {
+  const entry: SummaryEntry = {
+    label: claim.outcome,
+    location: safe(claim.id),
+    tone: claimTone(claim.outcome),
+  };
+  if (claim.note !== undefined && claim.note !== "") entry.text = safe(claim.note);
+  return entry;
+}
+
 export function summarizeVerdict(block: VerdictBlock): VerdictSummary {
   const claims = block.claims;
   return {
@@ -248,25 +270,8 @@ export function summarizeVerdict(block: VerdictBlock): VerdictSummary {
         ["CONFIRMED", "REFUTED", "UNPROVEN"] as const,
         claims.map((claim) => claim.outcome),
       ),
-    tone: claims.some((claim) => claim.outcome === "REFUTED")
-      ? "error"
-      : claims.some((claim) => claim.outcome === "UNPROVEN")
-        ? "warning"
-        : "success",
-    entries: claims.map((claim) => {
-      const entry: SummaryEntry = {
-        label: claim.outcome,
-        location: safe(claim.id),
-        tone:
-          claim.outcome === "CONFIRMED"
-            ? "success"
-            : claim.outcome === "REFUTED"
-              ? "error"
-              : "warning",
-      };
-      if (claim.note !== undefined && claim.note !== "") entry.text = safe(claim.note);
-      return entry;
-    }),
+    tone: verdictTone(claims),
+    entries: claims.map(claimEntry),
     footer: snapshotFooter(block),
   };
 }

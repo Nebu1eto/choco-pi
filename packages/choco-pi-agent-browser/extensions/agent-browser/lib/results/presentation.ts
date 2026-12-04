@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import type { CompiledAgentBrowserSemanticAction } from "../input-modes/types.ts";
 import { isRecord } from "../parsing.ts";
 import { extractUpstreamCommandTokens, type CommandInfo } from "../runtime.ts";
@@ -8,7 +10,10 @@ import { detectConfirmationRequired } from "./confirmation.ts";
 import type {
   AgentBrowserEnvelope,
   AgentBrowserNextAction,
+  AgentBrowserResultValue,
+  FileArtifactMetadata,
   NetworkRouteDiagnostic,
+  NetworkRouteRecord,
   SessionArtifactManifest,
   ToolPresentation,
 } from "./contracts.ts";
@@ -76,7 +81,7 @@ function shouldAddAnnotatedScreenshotGuidance(
   return commandInfo.command === "screenshot" && (args?.includes("--annotate") ?? false);
 }
 
-export async function buildToolPresentation(options: {
+export interface ToolPresentationOptions {
   artifactManifest?: SessionArtifactManifest;
   artifactMaxUpdatedAtMs?: number;
   artifactMinUpdatedAtMs?: number;
@@ -90,145 +95,156 @@ export async function buildToolPresentation(options: {
   errorText?: string;
   namespace?: string;
   networkRouteDiagnostics?: NetworkRouteDiagnostic[];
-  networkRoutes?: import("./contracts.ts").NetworkRouteRecord[];
+  networkRoutes?: NetworkRouteRecord[];
   persistentArtifactStore?: PersistentSessionArtifactStore;
   sessionName?: string;
-}): Promise<ToolPresentation> {
-  const {
-    args,
-    artifactManifest,
-    artifactRequest,
-    commandInfo,
-    compiledSemanticAction,
-    cwd,
-    envelope,
-    errorText,
-    namespace,
-    networkRouteDiagnostics,
-    networkRoutes,
-    persistentArtifactStore,
-    sessionName,
-  } = options;
-  const commandInfoWithTokens =
-    commandInfo.commandTokens || !args
-      ? commandInfo
-      : { ...commandInfo, commandTokens: extractUpstreamCommandTokens(args) };
-  const presentationCommandInfo = resolvePresentationCommandInfo(
-    commandInfoWithTokens,
-    compiledSemanticAction,
-  );
+}
 
-  if (errorText) {
-    return buildErrorPresentation({ args, commandInfo, errorText, sessionName });
-  }
+interface ToolPresentationContext {
+  artifacts: FileArtifactMetadata[];
+  commandInfoWithTokens: CommandInfo;
+  data: RuntimeValue;
+  options: ToolPresentationOptions;
+  presentationCommandInfo: CommandInfo;
+  presentationData: AgentBrowserResultValue;
+}
 
-  const data = enrichStreamStatusData(commandInfoWithTokens, envelope?.data);
-  const presentationData = redactPresentationData(commandInfoWithTokens, data);
-  const artifacts = await extractFileArtifacts({
-    artifactManifest,
-    artifactMaxUpdatedAtMs: options.artifactMaxUpdatedAtMs,
-    artifactMinUpdatedAtMs: options.artifactMinUpdatedAtMs,
-    artifactRequest,
-    commandInfo: presentationCommandInfo,
-    cwd,
-    data,
-    namespace,
-    sessionName,
-  });
-  const artifactVerification = buildArtifactVerificationSummary(artifacts);
-  const artifactSummary = formatArtifactSummary(artifacts);
-  const summary =
-    artifactSummary ??
-    formatPresentationSummary(commandInfoWithTokens, data, compiledSemanticAction);
-  const artifactText =
-    artifacts.length > 0 ? formatArtifactMetadataLines(artifacts).join("\n") : undefined;
+const ANNOTATED_SCREENSHOT_GUIDANCE =
+  "Annotated screenshot note: dense pages can produce overlapping labels. If the labels are noisy, capture a scoped element screenshot, take a non-annotated screenshot, or use snapshot -i high-value refs as the machine-readable map.";
 
-  let presentation: ToolPresentation;
-  if (commandInfo.command === "batch" && isAgentBrowserBatchResultArray(data)) {
-    presentation = await buildBatchPresentation({
-      artifactManifest,
+function withCommandTokens(commandInfo: CommandInfo, args: string[] | undefined): CommandInfo {
+  if (commandInfo.commandTokens || !args) return commandInfo;
+  return { ...commandInfo, commandTokens: extractUpstreamCommandTokens(args) };
+}
+
+function prependPrimaryText(presentation: ToolPresentation, prefix: string): void {
+  const primary = presentation.content[0];
+  if (primary?.type !== "text") return;
+  presentation.content[0] = { ...primary, text: `${prefix}\n\n${primary.text}` };
+}
+
+function appendPrimaryText(presentation: ToolPresentation, suffix: string): void {
+  const primary = presentation.content[0];
+  if (primary?.type !== "text") return;
+  presentation.content[0] = { ...primary, text: `${primary.text}\n\n${suffix}` };
+}
+
+async function buildCommandPresentation(
+  context: ToolPresentationContext,
+  summary: string,
+  artifactVerification: ToolPresentation["artifactVerification"],
+): Promise<ToolPresentation> {
+  const { artifacts, commandInfoWithTokens, data, options } = context;
+  if (options.commandInfo.command === "batch" && isAgentBrowserBatchResultArray(data)) {
+    return buildBatchPresentation({
+      artifactManifest: options.artifactManifest,
       artifactMaxUpdatedAtMs: options.artifactMaxUpdatedAtMs,
       artifactMinUpdatedAtMs: options.artifactMinUpdatedAtMs,
       artifactRequests: options.batchArtifactRequests,
       buildNestedToolPresentation: buildToolPresentation,
-      cwd,
+      cwd: options.cwd,
       data,
-      namespace,
-      networkRoutes,
-      persistentArtifactStore,
-      sessionName,
+      namespace: options.namespace,
+      networkRoutes: options.networkRoutes,
+      persistentArtifactStore: options.persistentArtifactStore,
+      sessionName: options.sessionName,
       summary,
     });
-  } else if (commandInfo.command === "snapshot" && isRecord(data)) {
-    presentation = await buildSnapshotPresentation(data, persistentArtifactStore, artifactManifest);
-  } else {
-    presentation = {
-      artifactVerification,
-      artifacts: artifacts.length > 0 ? artifacts : undefined,
-      content: [
-        {
-          type: "text",
-          text:
-            artifactText ??
-            formatPresentationContentText(commandInfoWithTokens, data, compiledSemanticAction),
-        },
-      ],
-      data: presentationData,
-      summary,
-    };
   }
+  if (options.commandInfo.command === "snapshot" && isRecord(data)) {
+    return buildSnapshotPresentation(
+      data,
+      options.persistentArtifactStore,
+      options.artifactManifest,
+    );
+  }
+  const artifactText =
+    artifacts.length > 0 ? formatArtifactMetadataLines(artifacts).join("\n") : undefined;
+  return {
+    artifactVerification,
+    artifacts: artifacts.length > 0 ? artifacts : undefined,
+    content: [
+      {
+        type: "text",
+        text:
+          artifactText ??
+          formatPresentationContentText(
+            commandInfoWithTokens,
+            data,
+            options.compiledSemanticAction,
+          ),
+      },
+    ],
+    data: context.presentationData,
+    summary,
+  };
+}
 
-  if (
-    networkRouteDiagnostics &&
-    networkRouteDiagnostics.length > 0 &&
-    presentation.content[0]?.type === "text"
-  ) {
-    const diagnosticText = formatNetworkRouteDiagnosticsText(networkRouteDiagnostics);
-    if (diagnosticText)
-      presentation.content[0] = {
-        ...presentation.content[0],
-        text: `${diagnosticText}\n\n${presentation.content[0].text}`,
-      };
-    presentation.networkRouteDiagnostics = networkRouteDiagnostics;
-  }
+function attachNetworkRouteDiagnostics(
+  presentation: ToolPresentation,
+  networkRouteDiagnostics: NetworkRouteDiagnostic[] | undefined,
+): void {
+  if (!networkRouteDiagnostics || networkRouteDiagnostics.length === 0) return;
+  if (presentation.content[0]?.type !== "text") return;
+  const diagnosticText = formatNetworkRouteDiagnosticsText(networkRouteDiagnostics);
+  if (diagnosticText) prependPrimaryText(presentation, diagnosticText);
+  presentation.networkRouteDiagnostics = networkRouteDiagnostics;
+}
+
+function attachSavedFile(
+  presentation: ToolPresentation,
+  commandInfo: CommandInfo,
+  data: RuntimeValue,
+): void {
+  if (!isRecord(data)) return;
+  const savedFile = getSavedFileDetails(commandInfo, data);
+  if (!savedFile) return;
+  presentation.savedFile = savedFile;
+  presentation.savedFilePath = savedFile.path;
+}
+
+async function buildDecoratedPresentation(
+  context: ToolPresentationContext,
+): Promise<ToolPresentation> {
+  const { artifacts, commandInfoWithTokens, data, options } = context;
+  const artifactVerification = buildArtifactVerificationSummary(artifacts);
+  const summary =
+    formatArtifactSummary(artifacts) ??
+    formatPresentationSummary(commandInfoWithTokens, data, options.compiledSemanticAction);
+  const presentation = await buildCommandPresentation(context, summary, artifactVerification);
+  attachNetworkRouteDiagnostics(presentation, options.networkRouteDiagnostics);
   if (artifacts.length > 0 && !presentation.artifacts) {
     presentation.artifacts = artifacts;
   }
   presentation.artifactVerification = presentation.artifactVerification ?? artifactVerification;
-  if (isRecord(data)) {
-    const savedFile = getSavedFileDetails(commandInfo, data);
-    if (savedFile) {
-      presentation.savedFile = savedFile;
-      presentation.savedFilePath = savedFile.path;
-    }
+  attachSavedFile(presentation, options.commandInfo, data);
+  if (shouldAddAnnotatedScreenshotGuidance(options.commandInfo, options.args)) {
+    appendPrimaryText(presentation, ANNOTATED_SCREENSHOT_GUIDANCE);
   }
+  return presentation;
+}
 
-  if (
-    shouldAddAnnotatedScreenshotGuidance(commandInfo, args) &&
-    presentation.content[0]?.type === "text"
-  ) {
-    const guidance =
-      "Annotated screenshot note: dense pages can produce overlapping labels. If the labels are noisy, capture a scoped element screenshot, take a non-annotated screenshot, or use snapshot -i high-value refs as the machine-readable map.";
-    presentation.content[0] = {
-      ...presentation.content[0],
-      text: `${presentation.content[0].text}\n\n${guidance}`,
-    };
-  }
-
-  const imagePath = artifactRequest?.absolutePath ?? extractImagePath(commandInfo, cwd, data);
+async function finalizePresentationArtifacts(
+  context: ToolPresentationContext,
+  presentation: ToolPresentation,
+): Promise<ToolPresentation> {
+  const { artifacts, options } = context;
+  const imagePath =
+    options.artifactRequest?.absolutePath ??
+    extractImagePath(options.commandInfo, options.cwd, context.data);
   const presentationWithImage = imagePath
     ? await attachInlineImage(presentation, imagePath)
     : presentation;
   const compactedPresentation = await compactLargePresentationOutput({
-    artifactManifest,
-    commandInfo,
-    data: presentationData,
-    persistentArtifactStore,
+    artifactManifest: options.artifactManifest,
+    commandInfo: options.commandInfo,
+    data: context.presentationData,
+    persistentArtifactStore: options.persistentArtifactStore,
     presentation: presentationWithImage,
   });
   const presentationWithManifest = applyArtifactManifest(
     compactedPresentation,
-    compactedPresentation.artifactManifest ?? artifactManifest,
+    compactedPresentation.artifactManifest ?? options.artifactManifest,
     buildManifestEntriesForFileArtifacts(artifacts.filter(isManifestFileArtifact)),
   );
   const currentSpillPaths = new Set(
@@ -243,96 +259,162 @@ export async function buildToolPresentation(options: {
       presentationWithManifest.artifactManifest,
       currentSpillPaths,
     ) ?? presentationWithManifest.artifactVerification;
+  return presentationWithManifest;
+}
 
-  const confirmationRequired = detectConfirmationRequired(data);
-  const missingArtifactFailureText = formatMissingArtifactFailureText(
-    presentationWithManifest.artifacts,
-  );
-  if (missingArtifactFailureText && hasMissingFileArtifact(presentationWithManifest.artifacts)) {
-    presentationWithManifest.resultCategory = "failure";
-    presentationWithManifest.failureCategory = "artifact-missing";
-    presentationWithManifest.successCategory = undefined;
-    presentationWithManifest.summary = missingArtifactFailureText;
-    if (presentationWithManifest.content[0]?.type === "text") {
-      presentationWithManifest.content[0] = {
-        ...presentationWithManifest.content[0],
-        text: `${missingArtifactFailureText}\n\n${presentationWithManifest.content[0].text}`,
-      };
-    } else {
-      presentationWithManifest.content.unshift({ type: "text", text: missingArtifactFailureText });
-    }
+function applyMissingArtifactFailure(presentation: ToolPresentation): void {
+  const missingArtifactFailureText = formatMissingArtifactFailureText(presentation.artifacts);
+  if (!missingArtifactFailureText || !hasMissingFileArtifact(presentation.artifacts)) return;
+  presentation.resultCategory = "failure";
+  presentation.failureCategory = "artifact-missing";
+  presentation.successCategory = undefined;
+  presentation.summary = missingArtifactFailureText;
+  if (presentation.content[0]?.type === "text") {
+    prependPrimaryText(presentation, missingArtifactFailureText);
+  } else {
+    presentation.content.unshift({ type: "text", text: missingArtifactFailureText });
   }
+}
 
-  if (!presentationWithManifest.resultCategory) {
+function classifyArtifactSuccess(
+  presentation: ToolPresentation,
+): ToolPresentation["successCategory"] {
+  return classifyPresentationSuccessCategory({
+    artifactVerification: presentation.artifactVerification,
+    artifacts: presentation.artifacts,
+    savedFile: presentation.savedFile,
+  });
+}
+
+function applyResultCategories(
+  presentation: ToolPresentation,
+  context: ToolPresentationContext,
+  confirmationRequired: boolean,
+): void {
+  const { envelope } = context.options;
+  if (!presentation.resultCategory) {
     const categoryDetails = buildAgentBrowserResultCategoryDetails({
-      artifacts: presentationWithManifest.artifacts,
-      command: presentationCommandInfo.command,
-      confirmationRequired: confirmationRequired !== undefined,
-      errorText: envelope?.success === false ? presentationWithManifest.summary : undefined,
-      savedFile: presentationWithManifest.savedFile,
+      artifacts: presentation.artifacts,
+      command: context.presentationCommandInfo.command,
+      confirmationRequired,
+      errorText: envelope?.success === false ? presentation.summary : undefined,
+      savedFile: presentation.savedFile,
       succeeded: envelope?.success !== false,
     });
-    presentationWithManifest.resultCategory = categoryDetails.resultCategory;
-    presentationWithManifest.successCategory =
+    presentation.resultCategory = categoryDetails.resultCategory;
+    presentation.successCategory =
       categoryDetails.resultCategory === "success"
-        ? classifyPresentationSuccessCategory({
-            artifactVerification: presentationWithManifest.artifactVerification,
-            artifacts: presentationWithManifest.artifacts,
-            savedFile: presentationWithManifest.savedFile,
-          })
+        ? classifyArtifactSuccess(presentation)
         : categoryDetails.successCategory;
-    presentationWithManifest.failureCategory = categoryDetails.failureCategory;
+    presentation.failureCategory = categoryDetails.failureCategory;
   }
-  if (presentationWithManifest.resultCategory === "success") {
-    presentationWithManifest.successCategory = classifyPresentationSuccessCategory({
-      artifactVerification: presentationWithManifest.artifactVerification,
-      artifacts: presentationWithManifest.artifacts,
-      savedFile: presentationWithManifest.savedFile,
-    });
+  if (presentation.resultCategory === "success") {
+    presentation.successCategory = classifyArtifactSuccess(presentation);
   }
+}
 
-  const genericNextActions = presentationWithManifest.nextActions
+function buildSuccessDiagnosticNextActions(
+  presentation: ToolPresentation,
+  context: ToolPresentationContext,
+): Array<AgentBrowserNextAction[] | undefined> {
+  if (presentation.resultCategory !== "success") return [undefined, undefined];
+  const { commandInfoWithTokens, data } = context;
+  const { sessionName } = context.options;
+  const networkNextActions =
+    commandInfoWithTokens.command === "network" && commandInfoWithTokens.subcommand === "requests"
+      ? buildNetworkRequestsNextActions(data, sessionName, presentation.networkRouteDiagnostics)
+      : undefined;
+  return [networkNextActions, buildStreamNextActions(commandInfoWithTokens, data, sessionName)];
+}
+
+function attachNextActions(
+  presentation: ToolPresentation,
+  context: ToolPresentationContext,
+  confirmationId: string | undefined,
+): void {
+  const { args, sessionName } = context.options;
+  const genericNextActions = presentation.nextActions
     ? undefined
     : buildAgentBrowserNextActions({
-        artifacts: presentationWithManifest.artifacts,
+        artifacts: presentation.artifacts,
         args,
-        command: presentationCommandInfo.command,
-        confirmationId: confirmationRequired?.id,
-        failureCategory: presentationWithManifest.failureCategory,
-        resultCategory: presentationWithManifest.resultCategory ?? "success",
-        savedFilePath: presentationWithManifest.savedFilePath,
+        command: context.presentationCommandInfo.command,
+        confirmationId,
+        failureCategory: presentation.failureCategory,
+        resultCategory: presentation.resultCategory ?? "success",
+        savedFilePath: presentation.savedFilePath,
         sessionName,
-        successCategory: presentationWithManifest.successCategory,
+        successCategory: presentation.successCategory,
       });
-  const networkNextActions =
-    commandInfoWithTokens.command === "network" &&
-    commandInfoWithTokens.subcommand === "requests" &&
-    presentationWithManifest.resultCategory === "success"
-      ? buildNetworkRequestsNextActions(
-          data,
-          sessionName,
-          presentationWithManifest.networkRouteDiagnostics,
-        )
-      : undefined;
-  const streamNextActions =
-    presentationWithManifest.resultCategory === "success"
-      ? buildStreamNextActions(commandInfoWithTokens, data, sessionName)
-      : undefined;
-  presentationWithManifest.nextActions = mergeNextActions(
-    presentationWithManifest.nextActions,
+  presentation.nextActions = mergeNextActions(
+    presentation.nextActions,
     genericNextActions,
-    networkNextActions,
-    streamNextActions,
+    ...buildSuccessDiagnosticNextActions(presentation, context),
   );
-  presentationWithManifest.pageChangeSummary =
-    presentationWithManifest.pageChangeSummary ??
+}
+
+async function buildToolPresentationContext(
+  options: ToolPresentationOptions,
+  commandInfoWithTokens: CommandInfo,
+  presentationCommandInfo: CommandInfo,
+): Promise<ToolPresentationContext> {
+  const data = enrichStreamStatusData(commandInfoWithTokens, options.envelope?.data);
+  const presentationData = redactPresentationData(commandInfoWithTokens, data);
+  const artifacts = await extractFileArtifacts({
+    artifactManifest: options.artifactManifest,
+    artifactMaxUpdatedAtMs: options.artifactMaxUpdatedAtMs,
+    artifactMinUpdatedAtMs: options.artifactMinUpdatedAtMs,
+    artifactRequest: options.artifactRequest,
+    commandInfo: presentationCommandInfo,
+    cwd: options.cwd,
+    data,
+    namespace: options.namespace,
+    sessionName: options.sessionName,
+  });
+  return {
+    artifacts,
+    commandInfoWithTokens,
+    data,
+    options,
+    presentationCommandInfo,
+    presentationData,
+  };
+}
+
+export async function buildToolPresentation(
+  options: ToolPresentationOptions,
+): Promise<ToolPresentation> {
+  const { args, commandInfo, errorText, sessionName } = options;
+  const commandInfoWithTokens = withCommandTokens(commandInfo, args);
+  const presentationCommandInfo = resolvePresentationCommandInfo(
+    commandInfoWithTokens,
+    options.compiledSemanticAction,
+  );
+  if (errorText) {
+    return buildErrorPresentation({ args, commandInfo, errorText, sessionName });
+  }
+  const context = await buildToolPresentationContext(
+    options,
+    commandInfoWithTokens,
+    presentationCommandInfo,
+  );
+  const presentation = await finalizePresentationArtifacts(
+    context,
+    await buildDecoratedPresentation(context),
+  );
+  const confirmationRequired = detectConfirmationRequired(context.data);
+  applyMissingArtifactFailure(presentation);
+  applyResultCategories(presentation, context, confirmationRequired !== undefined);
+  attachNextActions(presentation, context, confirmationRequired?.id);
+  presentation.pageChangeSummary =
+    presentation.pageChangeSummary ??
     buildPageChangeSummary({
-      artifacts: presentationWithManifest.artifacts,
+      artifacts: presentation.artifacts,
       commandInfo: presentationCommandInfo,
-      data,
-      nextActions: presentationWithManifest.nextActions,
-      savedFilePath: presentationWithManifest.savedFilePath,
-      summary: presentationWithManifest.summary,
+      data: context.data,
+      nextActions: presentation.nextActions,
+      savedFilePath: presentation.savedFilePath,
+      summary: presentation.summary,
     });
-  return sanitizeModelFacingPresentation(presentationWithManifest);
+  return sanitizeModelFacingPresentation(presentation);
 }

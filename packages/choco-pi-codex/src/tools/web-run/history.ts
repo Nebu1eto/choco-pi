@@ -1,3 +1,4 @@
+import { isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import type { BoundaryValue } from "@choco-pi/code-mode/tools/boundary";
 import { isObjectValue, isStringValue } from "@choco-pi/code-mode/tools/boundary";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -15,7 +16,7 @@ function visibleText(message: BoundaryValue): string[] {
   if (!message || !isObjectValue(message) || !("content" in message)) return [];
   const content = message.content;
   if (isStringValue(content)) return [content];
-  if (!Array.isArray(content)) return [];
+  if (!isBoundaryArray(content)) return [];
   return content.flatMap((part) =>
     part &&
     isObjectValue(part) &&

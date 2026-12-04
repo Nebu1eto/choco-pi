@@ -27,35 +27,36 @@ function hasAny(haystack: string, hints: string[]): boolean {
   return hints.some((h) => haystack.includes(h));
 }
 
+const CORRECTNESS_HINTS = ["no-", "return", "constructor"];
+const SAFETY_HINTS = [
+  "unsafe",
+  "security",
+  "ssrf",
+  "path-traversal",
+  "deserial",
+  "auth-bypass",
+  "crypto",
+];
+const STYLE_HINTS = ["style", "format"];
+
+const DEFECT_CLASS_BY_HINTS: ReadonlyArray<readonly [string[], DefectClass]> = [
+  [SILENT_ERROR_HINTS, "silent-error"],
+  [INJECTION_HINTS, "injection"],
+  [SECRET_HINTS, "secrets"],
+  [ASYNC_HINTS, "async-misuse"],
+  [CORRECTNESS_HINTS, "correctness"],
+  [SAFETY_HINTS, "safety"],
+  [STYLE_HINTS, "style"],
+];
+
 export function classifyDefect(
   rule: string | undefined,
   tool: string | undefined,
   message: string | undefined,
 ): DefectClass {
   const text = `${rule ?? ""} ${tool ?? ""} ${message ?? ""}`.toLowerCase();
-
-  if (hasAny(text, SILENT_ERROR_HINTS)) return "silent-error";
-  if (hasAny(text, INJECTION_HINTS)) return "injection";
-  if (hasAny(text, SECRET_HINTS)) return "secrets";
-  if (hasAny(text, ASYNC_HINTS)) return "async-misuse";
-
-  if (text.includes("no-") || text.includes("return") || text.includes("constructor")) {
-    return "correctness";
-  }
-
-  if (
-    text.includes("unsafe") ||
-    text.includes("security") ||
-    text.includes("ssrf") ||
-    text.includes("path-traversal") ||
-    text.includes("deserial") ||
-    text.includes("auth-bypass") ||
-    text.includes("crypto")
-  )
-    return "safety";
-  if (text.includes("style") || text.includes("format")) return "style";
-
-  return "unknown";
+  const match = DEFECT_CLASS_BY_HINTS.find(([hints]) => hasAny(text, hints));
+  return match?.[1] ?? "unknown";
 }
 
 export function classifyDiagnostic(d: Pick<Diagnostic, "rule" | "tool" | "message">): DefectClass {

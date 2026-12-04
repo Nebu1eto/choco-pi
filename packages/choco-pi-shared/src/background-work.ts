@@ -1,7 +1,7 @@
 import { compile, num, obj, oneOf, str } from "@earendil-works/pi-schema";
-import type { RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeArray, isRuntimeMap, type RuntimeValue } from "./runtime-values.ts";
 
-export const BACKGROUND_WORK_PROTOCOL = "choco-pi:background-work/v1";
+const BACKGROUND_WORK_PROTOCOL = "choco-pi:background-work/v1";
 export const BACKGROUND_WORK_REGISTRY_KEY = Symbol.for(BACKGROUND_WORK_PROTOCOL);
 export const BACKGROUND_WORK_CHANGED_CHANNEL = "choco-pi:background-work/v1/changed";
 
@@ -65,8 +65,8 @@ function currentSlot(): RegistrySlot {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
   if (descriptor === undefined) return { state: "absent" };
   if (!("value" in descriptor)) return { state: "foreign" };
-  const value: RuntimeValue = descriptor.value;
-  if (value instanceof Map) return { state: "registry", registry: value };
+  const value: unknown = descriptor.value;
+  if (isRuntimeMap(value)) return { state: "registry", registry: value };
   return { state: "foreign" };
 }
 
@@ -107,11 +107,11 @@ export function registerBackgroundWorkParticipant(
 function participantItems(entry: RuntimeValue, rootSessionId: string): BackgroundWorkItem[] {
   if (entry === null || entry === undefined) return [];
   try {
-    const candidate: ParticipantCandidate = Object(entry);
+    const candidate: ParticipantCandidate = entry;
     const probe = candidate.outstanding;
     if (!(probe instanceof Function)) return [];
-    const reported: RuntimeValue = probe.call(candidate, rootSessionId);
-    if (!Array.isArray(reported)) return [];
+    const reported: unknown = probe.call(candidate, rootSessionId);
+    if (!isRuntimeArray(reported)) return [];
     const items: BackgroundWorkItem[] = [];
     for (const item of reported) {
       if (isBackgroundWorkItem(item)) {
@@ -124,6 +124,12 @@ function participantItems(entry: RuntimeValue, rootSessionId: string): Backgroun
   }
 }
 
+function outstandingItems(rootSessionId: string): BackgroundWorkItem[] {
+  const registry = currentRegistry();
+  if (registry === undefined) return [];
+  return Array.from(registry.values()).flatMap((entry) => participantItems(entry, rootSessionId));
+}
+
 export function readBackgroundWork(rootSessionId: string): BackgroundWorkSnapshot {
   const counts = {
     subagent: 0,
@@ -131,18 +137,12 @@ export function readBackgroundWork(rootSessionId: string): BackgroundWorkSnapsho
     notification: 0,
     shell: 0,
   } satisfies Record<BackgroundWorkKind, number>;
-  const items: BackgroundWorkItem[] = [];
+  const items = outstandingItems(rootSessionId);
   let oldestStartedAt: number | null = null;
-  const registry = currentRegistry();
-  if (registry !== undefined) {
-    for (const entry of registry.values()) {
-      for (const item of participantItems(entry, rootSessionId)) {
-        items.push(item);
-        counts[item.kind] += 1;
-        if (oldestStartedAt === null || item.startedAt < oldestStartedAt) {
-          oldestStartedAt = item.startedAt;
-        }
-      }
+  for (const item of items) {
+    counts[item.kind] += 1;
+    if (oldestStartedAt === null || item.startedAt < oldestStartedAt) {
+      oldestStartedAt = item.startedAt;
     }
   }
   return { items, total: items.length, counts, oldestStartedAt };

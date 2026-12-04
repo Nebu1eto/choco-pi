@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { compile } from "@earendil-works/pi-schema";
+import { jsonObjectOf } from "@choco-pi/shared/json";
 import {
   FigmaComponentImplementationHintsParams,
   FigmaExtractAssetsParams,
@@ -14,6 +15,15 @@ import {
   FigmaSingleFileParams,
 } from "../figma/src/figma-schemas.ts";
 import { hostParams } from "../figma/src/schema-bridge.ts";
+import { parseFigmaJson } from "../figma/src/figma-values.ts";
+
+test("Figma JSON bodies decode deep trees and reject non-finite numbers", () => {
+  const depth = 50_000;
+  const deep = parseFigmaJson(`{"document":${"[".repeat(depth)}${"]".repeat(depth)}}`);
+  assert.ok(jsonObjectOf(deep));
+  assert.throws(() => parseFigmaJson('{"x":1e400}'), SyntaxError);
+  assert.throws(() => parseFigmaJson("not json"), SyntaxError);
+});
 
 test("required fields are enforced and optional fields may be omitted", () => {
   const parseUrl = compile(FigmaParseUrlParams);

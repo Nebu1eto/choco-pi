@@ -15,7 +15,7 @@ import {
   readLiveState,
   type LiveSessionState,
 } from "../../../../packages/choco-pi-editor-context/src/live-session-client.ts";
-import { isNumber, isString, type RuntimeValue } from "../runtime-values.ts";
+import { isNumber, isRuntimeRecord, isString } from "../runtime-values.ts";
 import {
   effectiveSessionDeliveryMode,
   limitSessionWait,
@@ -29,7 +29,6 @@ import {
   delay,
   errorMessage,
   formatIncomingMessage,
-  isRecord,
   isThinkingLevel,
   MAX_READ_LIMIT,
   releaseManagedAdmission,
@@ -50,7 +49,9 @@ async function findProjectSession(cwd: string, sessionId: string): Promise<Sessi
   return session;
 }
 
-export function resolveModel(ctx: ExtensionContext, requested?: string): Model<Api> {
+type SessionModel = NonNullable<ExtensionContext["model"]>;
+
+export function resolveModel(ctx: ExtensionContext, requested?: string): SessionModel {
   if (!requested) {
     if (!ctx.model) throw new Error("No current model is available.");
     return ctx.model;
@@ -89,9 +90,9 @@ export function startManagedTask(
   managed.status = "busy";
   managed.error = undefined;
   return operation()
-    .catch((error) => {
-      managed.error = errorMessage(error);
-      throw error;
+    .catch((cause: unknown) => {
+      managed.error = errorMessage(cause);
+      throw cause;
     })
     .finally(() => {
       managed.status = managed.session.isIdle ? "idle" : "busy";
@@ -160,9 +161,11 @@ async function admitManagedDelivery(
   managed.deliveryTracker.deliveries.add(delivery);
   void delivery.then(
     () => managed.deliveryTracker.deliveries.delete(delivery),
-    (error: RuntimeValue) => {
+    (cause: unknown) => {
       managed.deliveryTracker.deliveries.delete(delivery);
-      managed.deliveryTracker.onError(error instanceof Error ? error : new Error(String(error)));
+      managed.deliveryTracker.onError(
+        cause instanceof Error ? cause : new Error(errorMessage(cause)),
+      );
     },
   );
   try {
@@ -235,7 +238,7 @@ function transcriptItem(
   entry: ReturnType<SessionManager["getBranch"]>[number],
   includeTools: boolean,
 ): TranscriptItem | undefined {
-  if (entry.type !== "message" || !isRecord(entry.message)) return undefined;
+  if (entry.type !== "message" || !isRuntimeRecord(entry.message)) return undefined;
   const role = isString(entry.message.role) ? entry.message.role : "unknown";
   if (!includeTools && role === "toolResult") return undefined;
   const text = contentText(entry.message.content, includeTools).trim();
@@ -244,6 +247,22 @@ function transcriptItem(
     ? new Date(entry.message.timestamp).toISOString()
     : undefined;
   return { entryId: entry.id, role, timestamp, text };
+}
+
+type SessionActivity = Pick<SessionSnapshot, "model" | "effort" | "status">;
+
+function sessionActivity(
+  live: LiveSessionState | undefined,
+  context: ReturnType<SessionManager["buildSessionContext"]>,
+): SessionActivity {
+  const contextModel = context.model
+    ? `${context.model.provider}/${context.model.modelId}`
+    : undefined;
+  return {
+    model: live?.model ?? contextModel,
+    effort: live?.effort ?? context.thinkingLevel,
+    status: live?.status ?? "inactive",
+  };
 }
 
 function storedSessionSnapshot(
@@ -265,11 +284,7 @@ function storedSessionSnapshot(
     updatedAt: lastTimestamp,
     messageCount: messages.length,
     cursor: manager.getLeafId(),
-    model:
-      currentLive?.model ??
-      (context.model ? `${context.model.provider}/${context.model.modelId}` : undefined),
-    effort: currentLive?.effort ?? context.thinkingLevel,
-    status: currentLive?.status ?? "inactive",
+    ...sessionActivity(currentLive, context),
   };
 }
 
@@ -396,7 +411,10 @@ async function sessionSnapshotReader(
 ): Promise<() => Promise<SessionSnapshot>> {
   const managed = bridgeState().runtimes.get(sessionId);
   if (managed?.session.sessionManager.getCwd() === cwd) {
-    return async () => managedSessionSnapshot(managed);
+    return () =>
+      new Promise<SessionSnapshot>((resolve) => {
+        resolve(managedSessionSnapshot(managed));
+      });
   }
 
   const initialLive = await readLiveState(sessionId);

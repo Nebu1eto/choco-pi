@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
-import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { compile } from "@earendil-works/pi-schema";
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { toActParams, type WireUiAction } from "../src/tool-params.ts";
 import { isJsonObject, isString, type JsonObject, type JsonValue } from "../src/json.ts";
+import { withRegisteredTools } from "./helpers/registered-tools.ts";
 
 function objectAt(value: JsonValue | undefined, key: string): JsonObject | undefined {
   if (!isJsonObject(value)) return undefined;
@@ -46,157 +44,161 @@ const examples: WireUiAction[] = [
   { action: "move_mouse", x: 10, y: 20 },
 ];
 
+type SchemaCheck = ReturnType<typeof compile>["check"];
+
+function assertRejectsMalformedActions(check: SchemaCheck): void {
+  assert.equal(
+    check({
+      actions: [
+        {
+          action: "drag",
+          path: [
+            [10, 20],
+            [30, 40],
+          ],
+        },
+      ],
+    }),
+    false,
+    "drag only accepts object points",
+  );
+  assert.equal(
+    check({
+      actions: [{ action: "click", ref: "@e1", click_count: 1.5 }],
+    }),
+    false,
+    "click_count must be an integer",
+  );
+
+  assert.equal(check({ actions: [{ action: "press", ref: "@e1", extra: 1 }] }), false);
+  assert.equal(check({ actions: [{ action: "press", ref: "@e1" }], extra: true }), false);
+  assert.equal(check({ stateId: "s1", actions: [{ action: "press", ref: "@e1" }] }), false);
+  assert.equal(
+    check({ actions: [{ action: "click", ref: "@e1", clickCount: 2 }] }),
+    false,
+    "clickCount was renamed",
+  );
+  assert.equal(
+    check({ actions: [{ action: "scroll", ref: "@e1", scrollX: 1 }] }),
+    false,
+    "scrollX was renamed",
+  );
+}
+
+function assertValidatesExpectAndEnvelope(check: SchemaCheck): void {
+  assert.equal(
+    check({ expect: { timeoutMs: 100 }, actions: [{ action: "press", ref: "@e1" }] }),
+    false,
+  );
+  assert.equal(
+    check({ expect: { scopeRef: "@e1" }, actions: [{ action: "press", ref: "@e1" }] }),
+    false,
+  );
+  for (const former of ["setText", "typeText", "moveMouse"])
+    assert.equal(
+      check({ actions: [{ action: former, ref: "@e1", text: "t", x: 1, y: 2 }] }),
+      false,
+      `${former} was renamed`,
+    );
+  assert.equal(check({ state_id: "s1", actions: [{ action: "move_mouse", x: 1, y: 2 }] }), true);
+  assert.equal(check({ state_id: "s1" }), false, "actions required");
+  assert.equal(check({ actions: [] }), false, "actions minItems");
+  assert.equal(check({ actions: [{ action: "click", ref: "@e1", click_count: 4 }] }), false);
+  assert.equal(check({ actions: [{ action: "click", button: "back" }] }), false, "button enum");
+  assert.equal(check({ actions: [{ action: "nope" }] }), false, "unknown action");
+  assert.equal(check({ actions: [{ action: "move_mouse", x: "1", y: 2 }] }), false);
+  assert.equal(check({ actions: [{ action: "press" }] }), false, "press needs ref");
+  assert.equal(
+    check({ expect: { timeout_ms: 50 }, actions: [{ action: "press", ref: "@e1" }] }),
+    false,
+  );
+  assert.equal(
+    check({
+      expect: { until: "absent", timeout_ms: 100 },
+      actions: [{ action: "press", ref: "@e1" }],
+    }),
+    true,
+  );
+}
+
+function assertLeavesTargetChoiceToRuntime(check: SchemaCheck): void {
+  const invalidTargets: WireUiAction[] = [
+    { action: "click" },
+    { action: "click", ref: "@e1", x: 10, y: 20 },
+    { action: "click", x: 10 },
+    { action: "click", y: 20 },
+  ];
+  for (const action of invalidTargets) {
+    assert.equal(check({ actions: [action] }), true);
+  }
+}
+
+function assertKeyboardRefDescriptions(described: string): void {
+  assert.doesNotMatch(described, /Required unless an earlier action/);
+  assert.match(described, /omit to send keys to the target app's focused element/);
+  assert.match(described, /omit to type into the target app's focused element/);
+  const serialized = parseJsonValue(described);
+  assert.equal(
+    actionDescription(serialized, "type_text", "ref"),
+    "Input to focus first; omit to type into the target app's focused element (headless desktop mode requires ref)",
+  );
+  assert.equal(
+    actionDescription(serialized, "keypress", "ref"),
+    "Control to focus first; omit to send keys to the target app's focused element (headless desktop mode requires ref)",
+  );
+  assert.equal(
+    actionDescription(serialized, "keypress", "keys"),
+    'Modifiers then one key form one chord, e.g. ["cmd","shift","z"]; otherwise keys are pressed in order. Chord strings like "cmd+a" are desktop-only; browser pages reject them and take DOM key values (one character or a name such as "Enter" or "ArrowRight") with modifiers as separate keys. On macOS, Cmd editing shortcuts (select all, copy, cut, paste, undo, redo) do not run on browser pages; use set_text to replace a field\'s text',
+  );
+  assert.doesNotMatch(described, /\(headless requires ref\)/);
+  assert.doesNotMatch(described, /each may be a chord/);
+}
+
+function assertActGuidelines(guidelines: readonly string[]): void {
+  assert.ok(
+    guidelines.some((line) => line.includes("type_text/keypress without ref go to")),
+    "the act guideline describes ref-less keyboard input",
+  );
+  assert.ok(
+    guidelines.some((line) => line.includes("Headless desktop mode requires ref.")),
+    "the headless ref rule is limited to desktop delivery",
+  );
+  const statuses = guidelines.find((line) => line.includes('Result status "partial"'));
+  assert.ok(statuses, "the act guideline documents the partial status");
+  for (const status of [
+    "foreground_required",
+    "cancelled",
+    "owned_by_other_session",
+    "target_closed",
+    "post_action_observation_failed",
+  ])
+    assert.ok(statuses.includes(status), `the act guideline names ${status}`);
+  assert.match(statuses, /act_ui action N \(<action>\): … Nothing was sent\./);
+}
+
 test("registered act_ui schema accepts every action shape", async () => {
-  const cwd = await mkdtemp(path.join(os.tmpdir(), "computer-use-schema-"));
-  try {
-    const extensionPath = new URL("../extensions/computer-use.ts", import.meta.url).pathname;
-    const loaded = await discoverAndLoadExtensions([extensionPath], cwd, cwd);
-    assert.deepEqual(loaded.errors, []);
-    const act = loaded.extensions
-      .flatMap((extension) => [...extension.tools.values()])
-      .find((tool) => tool.definition.name === "act_ui");
+  await withRegisteredTools((definitions) => {
+    const act = definitions.find((definition) => definition.name === "act_ui");
     assert.ok(act);
-    const schema = act.definition.parameters;
+    const schema = act.parameters;
     const { check } = compile(schema);
     for (const action of examples) {
       assert.equal(check({ actions: [action] }), true, JSON.stringify(action));
     }
-    assert.equal(
-      check({
-        actions: [
-          {
-            action: "drag",
-            path: [
-              [10, 20],
-              [30, 40],
-            ],
-          },
-        ],
-      }),
-      false,
-      "drag only accepts object points",
-    );
-    assert.equal(
-      check({
-        actions: [{ action: "click", ref: "@e1", click_count: 1.5 }],
-      }),
-      false,
-      "click_count must be an integer",
-    );
-
-    assert.equal(check({ actions: [{ action: "press", ref: "@e1", extra: 1 }] }), false);
-    assert.equal(check({ actions: [{ action: "press", ref: "@e1" }], extra: true }), false);
-    assert.equal(check({ stateId: "s1", actions: [{ action: "press", ref: "@e1" }] }), false);
-    assert.equal(
-      check({ actions: [{ action: "click", ref: "@e1", clickCount: 2 }] }),
-      false,
-      "clickCount was renamed",
-    );
-    assert.equal(
-      check({ actions: [{ action: "scroll", ref: "@e1", scrollX: 1 }] }),
-      false,
-      "scrollX was renamed",
-    );
-    assert.equal(
-      check({ expect: { timeoutMs: 100 }, actions: [{ action: "press", ref: "@e1" }] }),
-      false,
-    );
-    assert.equal(
-      check({ expect: { scopeRef: "@e1" }, actions: [{ action: "press", ref: "@e1" }] }),
-      false,
-    );
-    for (const former of ["setText", "typeText", "moveMouse"])
-      assert.equal(
-        check({ actions: [{ action: former, ref: "@e1", text: "t", x: 1, y: 2 }] }),
-        false,
-        `${former} was renamed`,
-      );
-    assert.equal(check({ state_id: "s1", actions: [{ action: "move_mouse", x: 1, y: 2 }] }), true);
-    assert.equal(check({ state_id: "s1" }), false, "actions required");
-    assert.equal(check({ actions: [] }), false, "actions minItems");
-    assert.equal(check({ actions: [{ action: "click", ref: "@e1", click_count: 4 }] }), false);
-    assert.equal(check({ actions: [{ action: "click", button: "back" }] }), false, "button enum");
-    assert.equal(check({ actions: [{ action: "nope" }] }), false, "unknown action");
-    assert.equal(check({ actions: [{ action: "move_mouse", x: "1", y: 2 }] }), false);
-    assert.equal(check({ actions: [{ action: "press" }] }), false, "press needs ref");
-    assert.equal(
-      check({ expect: { timeout_ms: 50 }, actions: [{ action: "press", ref: "@e1" }] }),
-      false,
-    );
-    assert.equal(
-      check({
-        expect: { until: "absent", timeout_ms: 100 },
-        actions: [{ action: "press", ref: "@e1" }],
-      }),
-      true,
-    );
-
-    const invalidTargets: WireUiAction[] = [
-      { action: "click" },
-      { action: "click", ref: "@e1", x: 10, y: 20 },
-      { action: "click", x: 10 },
-      { action: "click", y: 20 },
-    ];
-    for (const action of invalidTargets) {
-      assert.equal(check({ actions: [action] }), true);
-    }
-
-    const described = JSON.stringify(schema);
-    assert.doesNotMatch(described, /Required unless an earlier action/);
-    assert.match(described, /omit to send keys to the target app's focused element/);
-    assert.match(described, /omit to type into the target app's focused element/);
-    const serialized: JsonValue = JSON.parse(described);
-    assert.equal(
-      actionDescription(serialized, "type_text", "ref"),
-      "Input to focus first; omit to type into the target app's focused element (headless desktop mode requires ref)",
-    );
-    assert.equal(
-      actionDescription(serialized, "keypress", "ref"),
-      "Control to focus first; omit to send keys to the target app's focused element (headless desktop mode requires ref)",
-    );
-    assert.equal(
-      actionDescription(serialized, "keypress", "keys"),
-      'Modifiers then one key form one chord, e.g. ["cmd","shift","z"]; otherwise keys are pressed in order. Chord strings like "cmd+a" are desktop-only; browser pages reject them and take DOM key values (one character or a name such as "Enter" or "ArrowRight") with modifiers as separate keys. On macOS, Cmd editing shortcuts (select all, copy, cut, paste, undo, redo) do not run on browser pages; use set_text to replace a field\'s text',
-    );
-    assert.doesNotMatch(described, /\(headless requires ref\)/);
-    assert.doesNotMatch(described, /each may be a chord/);
-    const guidelines = act.definition.promptGuidelines ?? [];
-    assert.ok(
-      guidelines.some((line) => line.includes("type_text/keypress without ref go to")),
-      "the act guideline describes ref-less keyboard input",
-    );
-    assert.ok(
-      guidelines.some((line) => line.includes("Headless desktop mode requires ref.")),
-      "the headless ref rule is limited to desktop delivery",
-    );
-    const statuses = guidelines.find((line) => line.includes('Result status "partial"'));
-    assert.ok(statuses, "the act guideline documents the partial status");
-    for (const status of [
-      "foreground_required",
-      "cancelled",
-      "owned_by_other_session",
-      "target_closed",
-      "post_action_observation_failed",
-    ])
-      assert.ok(statuses.includes(status), `the act guideline names ${status}`);
-    assert.match(statuses, /act_ui action N \(<action>\): … Nothing was sent\./);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
+    assertRejectsMalformedActions(check);
+    assertValidatesExpectAndEnvelope(check);
+    assertLeavesTargetChoiceToRuntime(check);
+    assertKeyboardRefDescriptions(JSON.stringify(schema));
+    assertActGuidelines(act.promptGuidelines ?? []);
+  });
 });
 
 test("registered read-side tool schemas keep bounds, optionality and closed objects", async () => {
-  const cwd = await mkdtemp(path.join(os.tmpdir(), "computer-use-schema-"));
-  try {
-    const extensionPath = new URL("../extensions/computer-use.ts", import.meta.url).pathname;
-    const loaded = await discoverAndLoadExtensions([extensionPath], cwd, cwd);
-    assert.deepEqual(loaded.errors, []);
+  await withRegisteredTools((definitions) => {
     const checkFor = (name: string) => {
-      const tool = loaded.extensions
-        .flatMap((extension) => [...extension.tools.values()])
-        .find((candidate) => candidate.definition.name === name);
+      const tool = definitions.find((definition) => definition.name === name);
       assert.ok(tool, name);
-      return compile(tool.definition.parameters).check;
+      return compile(tool.parameters).check;
     };
     const findRoots = checkFor("find_roots");
     assert.equal(findRoots({}), true, "every find_roots field is optional");
@@ -230,9 +232,7 @@ test("registered read-side tool schemas keep bounds, optionality and closed obje
     assert.equal(evaluate({ stateId: "s", expression: "1" }), false, "stateId was renamed");
     assert.equal(evaluate({ state_id: "s", expression: "1" }), true);
     assert.equal(evaluate({ state_id: "s", expression: "x".repeat(65_537) }), false);
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
+  });
 });
 
 test("tool parameters convert to the internal action contract", () => {

@@ -1,14 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type {
+import {
   CreateElicitationRequest,
-  CreateElicitationResponse,
   ElicitationPropertySchema,
-  RequestPermissionResponse,
-  SessionNotification,
-  SessionUpdate,
-  StringPropertySchema,
-} from "@agentclientprotocol/sdk";
+  type CreateElicitationResponse,
+  type RequestPermissionResponse,
+  type SessionNotification,
+  type SessionUpdate,
+  type StringPropertySchema,
+} from "@agentclientprotocol/sdk/unstable";
 import {
   DEFAULT_PI_ACP_SESSION_IDLE_MS,
   PiAcpSession,
@@ -32,17 +32,19 @@ import type { AcpConnectionLike } from "./helpers-fakes.ts";
 class UiConnection implements AcpConnectionLike {
   readonly updates: SessionNotification[] = [];
   readonly elicitations: CreateElicitationRequest[] = [];
-  handler: (request: CreateElicitationRequest) => Promise<CreateElicitationResponse> =
-    async () => ({
+  handler: (request: CreateElicitationRequest) => Promise<CreateElicitationResponse> = () =>
+    Promise.resolve({
       action: "cancel",
     });
 
-  async sessionUpdate(update: SessionNotification): Promise<void> {
+  sessionUpdate(update: SessionNotification): Promise<void> {
     this.updates.push(update);
+
+    return Promise.resolve();
   }
 
-  async requestPermission(): Promise<RequestPermissionResponse> {
-    throw new Error("these extension UI tests never request tool permission");
+  requestPermission(): Promise<RequestPermissionResponse> {
+    return Promise.reject(new Error("these extension UI tests never request tool permission"));
   }
 
   async unstable_createElicitation(
@@ -80,14 +82,14 @@ class UiProcess implements PiRpcProcessLike {
     this.responses.push(response);
   }
 
-  async prompt(message: string): Promise<PiPromptDisposition> {
+  prompt(message: string): Promise<PiPromptDisposition> {
     this.promptCalls.push(message);
-    return "started";
+    return Promise.resolve("started");
   }
 
-  async shutdown(graceMs?: number): Promise<PiRpcExit> {
+  shutdown(graceMs?: number): Promise<PiRpcExit> {
     this.shutdownCalls.push(graceMs);
-    return { code: 0, signal: null };
+    return Promise.resolve({ code: 0, signal: null });
   }
 }
 
@@ -103,13 +105,16 @@ function responseValue(response: PiExtensionUiResponse): string {
 function formProperties(
   request: CreateElicitationRequest,
 ): Record<string, ElicitationPropertySchema> {
-  assert.ok(request.mode === "form", "extension UI elicitations use form mode");
+  assert.ok(CreateElicitationRequest.isForm(request), "extension UI elicitations use form mode");
   return request.requestedSchema.properties ?? {};
 }
 
 function stringProperty(request: CreateElicitationRequest, key: string): StringPropertySchema {
   const property = formProperties(request)[key];
-  assert.ok(property?.type === "string", `elicitation property \`${key}\` is a string field`);
+  assert.ok(
+    property !== undefined && ElicitationPropertySchema.isString(property),
+    `elicitation property \`${key}\` is a string field`,
+  );
   return property;
 }
 
@@ -152,13 +157,14 @@ test("session idle timeout defaults and clamps to one through 120 minutes", () =
 
 test("extension UI maps accepted form values and settles duplicate requests once", async () => {
   const { conn, proc } = makeSession();
-  conn.handler = async (request): Promise<CreateElicitationResponse> => {
+  conn.handler = (request): Promise<CreateElicitationResponse> => {
     const properties = formProperties(request);
-    if (properties.confirmed) return { action: "accept", content: { confirmed: false } };
+    if (properties.confirmed)
+      return Promise.resolve({ action: "accept", content: { confirmed: false } });
     if (stringProperty(request, "value").oneOf) {
-      return { action: "accept", content: { value: "choice-1" } };
+      return Promise.resolve({ action: "accept", content: { value: "choice-1" } });
     }
-    return { action: "accept", content: { value: "written text" } };
+    return Promise.resolve({ action: "accept", content: { value: "written text" } });
   };
 
   proc.emit({
@@ -191,18 +197,18 @@ test("extension UI maps accepted form values and settles duplicate requests once
     { id: "input", value: "written text" },
   ]);
   assert.equal(conn.elicitations.length, 3);
-  assert.equal(conn.elicitations[0]!.message, "Pick");
-  assert.deepEqual(stringProperty(conn.elicitations[0]!, "value").oneOf, [
+  assert.equal(conn.elicitations[0].message, "Pick");
+  assert.deepEqual(stringProperty(conn.elicitations[0], "value").oneOf, [
     { const: "choice-0", title: "Alpha" },
     { const: "choice-1", title: "Beta" },
   ]);
-  assert.equal(stringProperty(conn.elicitations[2]!, "value").description, "Type here");
-  assert.equal(stringProperty(conn.elicitations[2]!, "value").maxLength, 10_000);
+  assert.equal(stringProperty(conn.elicitations[2], "value").description, "Type here");
+  assert.equal(stringProperty(conn.elicitations[2], "value").maxLength, 10_000);
 });
 
 test("a form shows the request's title once: as its message, never again as the field's title", async () => {
   const { conn, proc } = makeSession();
-  conn.handler = async () => ({ action: "cancel" });
+  conn.handler = () => Promise.resolve({ action: "cancel" });
   const requests: PiExtensionUiRequestEvent[] = [
     {
       type: "extension_ui_request",
@@ -237,14 +243,14 @@ test("a form shows the request's title once: as its message, never again as the 
   );
   for (const request of conn.elicitations) {
     const [key, field] = Object.entries(formProperties(request))[0] ?? [];
-    assert.ok(key === "value" || key === "confirmed", String(key));
+    assert.ok(key === "value" || key === "confirmed", key);
     assert.notEqual(field?.title, request.message, request.message);
   }
 });
 
 test("extension UI accepts Zed selection IDs carried in elicitation metadata", async () => {
   const { conn, proc } = makeSession();
-  conn.handler = async () => ({ action: "accept", _meta: { optionId: "choice-1" } });
+  conn.handler = () => Promise.resolve({ action: "accept", _meta: { optionId: "choice-1" } });
 
   proc.emit({
     type: "extension_ui_request",
@@ -260,10 +266,10 @@ test("extension UI accepts Zed selection IDs carried in elicitation metadata", a
 
 test("extension UI bounds editor defaults and accepted text to its schema maximum", async () => {
   const { conn, proc } = makeSession();
-  conn.handler = async (request) => {
+  conn.handler = (request) => {
     const maxLength = stringProperty(request, "value").maxLength;
     assert.ok(maxLength !== undefined && maxLength !== null, "editor schema bounds its length");
-    return { action: "accept", content: { value: "r".repeat(maxLength + 1) } };
+    return Promise.resolve({ action: "accept", content: { value: "r".repeat(maxLength + 1) } });
   };
 
   proc.emit({
@@ -275,10 +281,10 @@ test("extension UI bounds editor defaults and accepted text to its schema maximu
   });
   await tick();
 
-  const schema = stringProperty(conn.elicitations[0]!, "value");
+  const schema = stringProperty(conn.elicitations[0], "value");
   assert.equal(schema.maxLength, 10_000);
   assert.equal(schema.default?.length, schema.maxLength);
-  assert.equal(responseValue(proc.responses[0]!).length, schema.maxLength);
+  assert.equal(responseValue(proc.responses[0]).length, schema.maxLength);
 });
 
 test("extension UI decline, cancel, error, timeout, and shutdown each settle once", async () => {
@@ -288,10 +294,10 @@ test("extension UI decline, cancel, error, timeout, and shutdown each settle onc
     if (request.message === "Decline") return { action: "decline" };
     if (request.message === "Error") throw new Error("client failed");
     if (request.message === "Late")
-      return await new Promise((resolve) => {
+      return new Promise((resolve) => {
         resolveLate = resolve;
       });
-    return await new Promise(() => {});
+    return new Promise(() => {});
   };
 
   proc.emit({ type: "extension_ui_request", id: "decline", method: "confirm", title: "Decline" });
@@ -364,7 +370,7 @@ test("extension UI tombstones use exact FIFO eviction without rejecting unseen I
     proc.emit({ type: "extension_ui_request", id: `notify-${index}`, method: "notify" });
   }
   proc.emit({ type: "extension_ui_request", id: "notify-0", method: "notify" });
-  conn.handler = async () => await new Promise(() => {});
+  conn.handler = async () => new Promise(() => {});
   proc.emit({
     type: "extension_ui_request",
     id: "notify-485231",
@@ -384,7 +390,7 @@ test("shutdown reaches the subprocess when extension UI delivery never settles",
   const conn = new UiConnection();
   const proc = new UiProcess();
   const manager = new SessionManager();
-  conn.handler = async () => await new Promise(() => {});
+  conn.handler = async () => new Promise(() => {});
   proc.hangResponses = true;
   manager.getOrCreate("s-hanging-ui", {
     cwd: process.cwd(),
@@ -413,7 +419,7 @@ test("shutdown reaches the subprocess when extension UI delivery never settles",
 
 test("extension UI records one cancelled attempt when the Pi transport disconnects", async () => {
   const { conn, proc } = makeSession();
-  conn.handler = async () => ({ action: "cancel" });
+  conn.handler = () => Promise.resolve({ action: "cancel" });
   proc.failResponses = true;
 
   proc.emit({
@@ -439,7 +445,7 @@ test("idle reaping cancels pending dialogs before shutting down and unregisterin
   const conn = new UiConnection();
   const proc = new UiProcess();
   const manager = new SessionManager({ sessionIdleMs: 10 });
-  conn.handler = async () => await new Promise(() => {});
+  conn.handler = async () => new Promise(() => {});
   manager.getOrCreate("s-idle-dialog", {
     cwd: process.cwd(),
     mcpServers: [],

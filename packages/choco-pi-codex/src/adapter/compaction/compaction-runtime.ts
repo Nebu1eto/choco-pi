@@ -86,7 +86,7 @@ function normalizeConfiguredProviderSet(values: readonly string[] | undefined): 
 
 export function normalizeBaseUrl(baseUrl: string | undefined | null): string | undefined {
   const normalized = baseUrl?.trim().replace(/\/+$/, "");
-  return normalized ? normalized : undefined;
+  return normalized === "" ? undefined : normalized;
 }
 
 async function resolveRequestAuth(
@@ -117,9 +117,7 @@ async function resolveRequestAuth(
   }
 
   const auth = await modelRegistry.getApiKeyAndHeaders(model);
-  return auth && auth.ok
-    ? { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl }
-    : {};
+  return auth?.ok ? { apiKey: auth.apiKey, headers: auth.headers, baseUrl: auth.baseUrl } : {};
 }
 
 export function isSupportedApi(api: string): api is DefaultSupportedApi {
@@ -134,7 +132,7 @@ export function isResponsesCompatiblePayload(
   }
 
   const candidate = payload;
-  return isString(candidate["model"]!) && Array.isArray(candidate["input"]!);
+  return isString(candidate.model!) && Array.isArray(candidate.input!);
 }
 
 interface RuntimeModelDescriptor {
@@ -159,125 +157,112 @@ export function getRuntimeModelDescriptor(model: RuntimeModel | undefined): Runt
   return descriptor;
 }
 
+interface SupportedCompactionIdentity {
+  provider: string;
+  api: DefaultSupportedApi;
+  model: string;
+}
+
+interface SupportedCompactionModel {
+  ok: true;
+  currentModel: RuntimeModel;
+  descriptor: RuntimeModelDescriptor;
+  identity: SupportedCompactionIdentity;
+  providerSupported: boolean;
+}
+
+type CompactionPayloadResolution =
+  | { ok: true; payload: ResponsesCompatibleRequestPayload | undefined }
+  | { ok: false; reason: "unsupported-payload" | "payload-model-mismatch" };
+
+function compactionFailure(
+  reason: NativeCompactionFailureReason,
+  descriptor?: RuntimeModelDescriptor,
+): NativeCompactionEnvironmentFailure {
+  return { ok: false, reason, ...descriptor };
+}
+
+function resolveSupportedCompactionModel(
+  ctx: ExtensionContext,
+  options: NativeCompactionSupportOptions,
+): SupportedCompactionModel | NativeCompactionEnvironmentFailure {
+  const currentModel = ctx.model;
+  const descriptor = getRuntimeModelDescriptor(currentModel);
+  const { provider, api, model } = descriptor;
+  if (!currentModel || !provider || !api || !model) {
+    return compactionFailure("missing-model", descriptor);
+  }
+  const supportedApis = normalizeConfiguredSet(options.supportedApis, DEFAULT_SUPPORTED_APIS);
+  if (!supportedApis.has(api) || !isSupportedApi(api)) {
+    return compactionFailure("unsupported-api", descriptor);
+  }
+  const supportedProviders = normalizeConfiguredProviderSet(options.supportedProviders);
+  const providerSupported = supportedProviders.has(provider.trim().toLowerCase());
+  if (!providerSupported && !isCanonicalCodexSubscriptionModel(currentModel)) {
+    return compactionFailure("unsupported-provider", descriptor);
+  }
+  if (isOpenAISubscriptionSignInModel(currentModel, ctx.modelRegistry)) {
+    return compactionFailure("openai-subscription-sign-in", descriptor);
+  }
+  return {
+    ok: true,
+    currentModel,
+    descriptor,
+    identity: { provider, api, model },
+    providerSupported,
+  };
+}
+
+function resolveCompactionPayload(
+  payload: BoundaryValue | undefined,
+  model: string,
+): CompactionPayloadResolution {
+  if (payload === undefined) return { ok: true, payload: undefined };
+  if (!isResponsesCompatiblePayload(payload)) return { ok: false, reason: "unsupported-payload" };
+  if (payload.model !== model) return { ok: false, reason: "payload-model-mismatch" };
+  return { ok: true, payload };
+}
+
 export async function resolveNativeCompactionEnvironment(
   ctx: ExtensionContext,
   options: NativeCompactionSupportOptions = {},
   payload?: BoundaryValue,
 ): Promise<NativeCompactionEnvironmentResolution> {
-  if (options.enabled === false) {
-    return {
-      ok: false,
-      reason: "disabled",
-    };
-  }
-
-  const currentModel = ctx.model;
-  const descriptor = getRuntimeModelDescriptor(currentModel);
-  if (!currentModel || !descriptor.provider || !descriptor.api || !descriptor.model) {
-    return {
-      ok: false,
-      reason: "missing-model",
-      ...descriptor,
-    };
-  }
-
-  const supportedApis = normalizeConfiguredSet(options.supportedApis, DEFAULT_SUPPORTED_APIS);
-  if (!supportedApis.has(descriptor.api)) {
-    return {
-      ok: false,
-      reason: "unsupported-api",
-      ...descriptor,
-    };
-  }
-
-  if (!isSupportedApi(descriptor.api)) {
-    return {
-      ok: false,
-      reason: "unsupported-api",
-      ...descriptor,
-    };
-  }
-  const supportedProviders = normalizeConfiguredProviderSet(options.supportedProviders);
-  const providerSupported = supportedProviders.has(descriptor.provider.trim().toLowerCase());
-  if (!providerSupported && !isCanonicalCodexSubscriptionModel(currentModel)) {
-    return {
-      ok: false,
-      reason: "unsupported-provider",
-      ...descriptor,
-    };
-  }
-  if (isOpenAISubscriptionSignInModel(currentModel, ctx.modelRegistry)) {
-    return {
-      ok: false,
-      reason: "openai-subscription-sign-in",
-      ...descriptor,
-    };
-  }
+  if (options.enabled === false) return compactionFailure("disabled");
+  const supported = resolveSupportedCompactionModel(ctx, options);
+  if (!supported.ok) return supported;
+  const { currentModel, descriptor, identity } = supported;
 
   const { apiKey, headers, baseUrl: authBaseUrl } = await resolveRequestAuth(ctx, currentModel);
   const effectiveBaseUrl = normalizeBaseUrl(authBaseUrl) ?? descriptor.baseUrl;
-  if (!effectiveBaseUrl) {
-    return {
-      ok: false,
-      reason: "missing-base-url",
-      ...descriptor,
-    };
-  }
+  if (!effectiveBaseUrl) return compactionFailure("missing-base-url", descriptor);
   const canonicalSubscription = isCanonicalCodexSubscriptionModel({
     ...currentModel,
     baseUrl: effectiveBaseUrl,
   });
-  if (!canonicalSubscription && !providerSupported) {
-    return {
-      ok: false,
-      reason: "unsupported-provider",
-      ...descriptor,
-    };
+  if (!canonicalSubscription && !supported.providerSupported) {
+    return compactionFailure("unsupported-provider", descriptor);
   }
   const codexTransport = isOpenAICodexModel(currentModel) || canonicalSubscription;
 
-  let requestPayload: ResponsesCompatibleRequestPayload | undefined;
-  if (payload !== undefined) {
-    if (!isResponsesCompatiblePayload(payload)) {
-      return {
-        ok: false,
-        reason: "unsupported-payload",
-        ...descriptor,
-      };
-    }
-
-    if (payload.model !== descriptor.model) {
-      return {
-        ok: false,
-        reason: "payload-model-mismatch",
-        ...descriptor,
-      };
-    }
-
-    requestPayload = payload;
-  }
+  const requestPayload = resolveCompactionPayload(payload, identity.model);
+  if (!requestPayload.ok) return compactionFailure(requestPayload.reason, descriptor);
 
   const resolvedApiKey = apiKey ?? bearerToken(headers);
-  if (!resolvedApiKey) {
-    return {
-      ok: false,
-      reason: "missing-api-key",
-      ...descriptor,
-    };
-  }
+  if (!resolvedApiKey) return compactionFailure("missing-api-key", descriptor);
 
   return {
     ok: true,
     runtime: {
-      provider: descriptor.provider,
-      api: descriptor.api,
-      apiFamily: descriptor.api,
+      provider: identity.provider,
+      api: identity.api,
+      apiFamily: identity.api,
       codexTransport,
-      model: descriptor.model,
+      model: identity.model,
       baseUrl: effectiveBaseUrl,
       apiKey: resolvedApiKey,
       headers,
-      payload: requestPayload,
+      payload: requestPayload.payload,
       currentModel: authBaseUrl ? { ...currentModel, baseUrl: effectiveBaseUrl } : currentModel,
     },
   };
@@ -286,7 +271,7 @@ export async function resolveNativeCompactionEnvironment(
 function bearerToken(headers: ProviderHeaders | undefined): string | undefined {
   for (const [key, value] of Object.entries(headers ?? {})) {
     if (key.toLowerCase() !== "authorization" || !isString(value)) continue;
-    const match = value.trim().match(/^Bearer\s+(.+)$/i);
+    const match = /^Bearer\s+(.+)$/i.exec(value.trim());
     if (match?.[1]?.trim()) return match[1].trim();
   }
   return undefined;

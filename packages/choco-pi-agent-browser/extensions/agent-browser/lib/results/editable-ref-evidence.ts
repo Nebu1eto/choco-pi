@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { hasRuntimeType } from "../parsing.ts";
 
 const EDITABLE_REF_EVIDENCE_KEYS = [
@@ -11,7 +13,7 @@ const EDITABLE_ASSIGNMENT_TEXT_PATTERN =
   /\b(contenteditable|editable)\s*=\s*("[^"]*"|'[^']*'|[^\s,\]]+)/gi;
 const EDITABLE_BARE_TEXT_PATTERN = /\b(?:contenteditable|editable)\b(?!\s*=)/i;
 
-function parseEditableEvidenceValue<Value>(value: Value): boolean | undefined {
+function parseEditableEvidenceValue(value: RuntimeValue): boolean | undefined {
   if (hasRuntimeType(value, "boolean")) return value;
   if (hasRuntimeType(value, "number")) {
     if (value === 1) return true;

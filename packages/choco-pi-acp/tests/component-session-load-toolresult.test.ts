@@ -28,27 +28,28 @@ class FakeStore implements SessionStoreLike {
 
 test("PiAcpAgent: loadSession replays toolResult as tool_call + tool_call_update", async () => {
   const spawner: ProcessSpawner = PiRpcProcess;
-  const originalSpawn = spawner.spawn;
-  spawner.spawn = async () => {
+  const originalSpawn = spawner.spawn.bind(spawner);
+  spawner.spawn = () => {
     const fakeProcess: PiRpcProcessLike = {
       onEvent: () => () => {},
-      prompt: async (): Promise<PiPromptDisposition> => "started",
-      getMessages: async (): Promise<PiMessages> => ({
-        messages: [
-          {
-            role: "toolResult",
-            toolCallId: "call_1",
-            toolName: "bash",
-            args: { command: "echo hello" },
-            content: [{ type: "text", text: "hello from bash" }],
-            isError: false,
-          },
-        ],
-      }),
-      getAvailableModels: async () => ({ models: [] }),
-      getState: async () => ({ thinkingLevel: "medium" }),
+      prompt: (): Promise<PiPromptDisposition> => Promise.resolve("started"),
+      getMessages: (): Promise<PiMessages> =>
+        Promise.resolve({
+          messages: [
+            {
+              role: "toolResult",
+              toolCallId: "call_1",
+              toolName: "bash",
+              args: { command: "echo hello" },
+              content: [{ type: "text", text: "hello from bash" }],
+              isError: false,
+            },
+          ],
+        }),
+      getAvailableModels: () => Promise.resolve({ models: [] }),
+      getState: () => Promise.resolve({ thinkingLevel: "medium" }),
     };
-    return fakeProcess;
+    return Promise.resolve(fakeProcess);
   };
 
   try {

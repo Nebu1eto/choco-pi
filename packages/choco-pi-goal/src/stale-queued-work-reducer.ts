@@ -189,19 +189,23 @@ function consumeCleanupAgentEnd(cleanup: TerminalCleanup, messages: AgentEndMess
   return consumePendingStaleAgentEnd(cleanup, messages);
 }
 
+function abortReleaseEffects(
+  hasPendingCleanup: boolean,
+  includeRefresh: boolean,
+): StaleQueuedWorkPlan["effects"] {
+  const effects: StaleQueuedWorkPlan["effects"] = [];
+  if (hasPendingCleanup) effects.push({ type: "clearAccounting" });
+  if (includeRefresh) effects.push({ type: "refreshUi" });
+  return effects;
+}
+
 function releaseAbortingTurn(
   state: Extract<StaleQueuedWorkState, { kind: "abortingTurn" }>,
   includeRefresh: boolean,
 ): StaleQueuedWorkTransitionResult {
   const cleanup = cloneTerminalCleanup(state.terminalCleanup);
   const nextState = awaitingFromCleanup(cleanup);
-  const effects: StaleQueuedWorkPlan["effects"] = terminalCleanupHasPending(cleanup)
-    ? includeRefresh
-      ? [{ type: "clearAccounting" }, { type: "refreshUi" }]
-      : [{ type: "clearAccounting" }]
-    : includeRefresh
-      ? [{ type: "refreshUi" }]
-      : [];
+  const effects = abortReleaseEffects(terminalCleanupHasPending(cleanup), includeRefresh);
   return transition(nextState, { skip: false, effects });
 }
 
@@ -257,6 +261,17 @@ function reduceIdleState(
     case "runnableWorkStarted":
     case "staleWorkStarted":
       return reduceStartWorkFromIdleOrAwaiting(draft, event);
+    case "agentEnd":
+    case "beforeAgentStartClearAbort":
+    case "contextAbort":
+    case "extensionContinuationClearAbort":
+    case "sessionBeforeCompact":
+    case "sessionCompact":
+    case "sessionShutdown":
+    case "toolExecutionEnd":
+    case "turnEnd":
+    case "turnStart":
+    case "userInputClearAbort":
     default:
       return applyDefaultTransition(draft, event, IDLE_EVENT_DEFAULTS, draft.kind);
   }
@@ -305,9 +320,46 @@ function reduceObservingTurnState(
       return reduceTerminalCleanupEvent(draft, event);
     case "sessionShutdown":
       return transition({ kind: "idle" }, emptyPlan());
+    case "beforeAgentStartClearAbort":
+    case "extensionContinuationClearAbort":
+    case "sessionBeforeCompact":
+    case "sessionCompact":
+    case "toolExecutionEnd":
+    case "userInputClearAbort":
     default:
       return applyDefaultTransition(draft, event, OBSERVING_TURN_EVENT_DEFAULTS, draft.kind);
   }
+}
+
+function reduceAbortingTurnEnd(
+  draft: Extract<StaleQueuedWorkState, { kind: "abortingTurn" }>,
+  turnIndex: number | null,
+): StaleQueuedWorkTransitionResult {
+  if (turnIndex !== null && draft.activeTurnIndex === turnIndex) {
+    draft.terminalCleanup.pendingTurnEndIndexes.delete(turnIndex);
+    return transition(draft, skipClearAccountingRefreshPlan());
+  }
+  if (consumeCleanupTurnEnd(draft.terminalCleanup, turnIndex)) {
+    return transition(draft, skipRefreshPlan());
+  }
+  return transition(draft, emptyPlan());
+}
+
+function reduceAbortingAgentEnd(
+  draft: Extract<StaleQueuedWorkState, { kind: "abortingTurn" }>,
+  messages: AgentEndMessage[],
+): StaleQueuedWorkTransitionResult {
+  const result = consumeAbortingAgentEnd(draft, messages);
+  if (result.consumedActive) {
+    return finishActiveAbortingLifecycle(draft);
+  }
+  if (result.consumedOlder) {
+    return transition(draft, skipRefreshPlan());
+  }
+  if (result.activePending) {
+    return transition(draft, emptyPlan());
+  }
+  return finishActiveAbortingLifecycle(draft);
 }
 
 function reduceAbortingTurnState(
@@ -327,31 +379,14 @@ function reduceAbortingTurnState(
     case "sessionBeforeCompact":
     case "sessionCompact":
       return transition(draft, skipClearAccountingRefreshPlan());
-    case "turnEnd": {
-      if (event.turnIndex !== null && draft.activeTurnIndex === event.turnIndex) {
-        draft.terminalCleanup.pendingTurnEndIndexes.delete(event.turnIndex);
-        return transition(draft, skipClearAccountingRefreshPlan());
-      }
-      if (consumeCleanupTurnEnd(draft.terminalCleanup, event.turnIndex)) {
-        return transition(draft, skipRefreshPlan());
-      }
-      return transition(draft, emptyPlan());
-    }
-    case "agentEnd": {
-      const result = consumeAbortingAgentEnd(draft, event.messages);
-      if (result.consumedActive) {
-        return finishActiveAbortingLifecycle(draft);
-      }
-      if (result.consumedOlder) {
-        return transition(draft, skipRefreshPlan());
-      }
-      if (result.activePending) {
-        return transition(draft, emptyPlan());
-      }
-      return finishActiveAbortingLifecycle(draft);
-    }
+    case "turnEnd":
+      return reduceAbortingTurnEnd(draft, event.turnIndex);
+    case "agentEnd":
+      return reduceAbortingAgentEnd(draft, event.messages);
     case "sessionShutdown":
       return transition({ kind: "idle" }, { skip: false, effects: [{ type: "clearAccounting" }] });
+    case "runnableWorkStarted":
+    case "staleWorkStarted":
     default:
       return applyDefaultTransition(draft, event, ABORTING_TURN_EVENT_DEFAULTS, draft.kind);
   }
@@ -370,6 +405,14 @@ function reduceAwaitingTerminalCleanupState(
       return reduceTerminalCleanupEvent(draft, event);
     case "sessionShutdown":
       return transition({ kind: "idle" }, emptyPlan());
+    case "beforeAgentStartClearAbort":
+    case "contextAbort":
+    case "extensionContinuationClearAbort":
+    case "sessionBeforeCompact":
+    case "sessionCompact":
+    case "toolExecutionEnd":
+    case "turnStart":
+    case "userInputClearAbort":
     default:
       return applyDefaultTransition(
         draft,

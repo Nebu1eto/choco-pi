@@ -20,7 +20,7 @@ export function createAgentEventHandlers(deps: GoalRuntimeAgentHandlerContext) {
   const { runtimeState, stateController, continuation, goalAccounting, resetErrorRecovery } = deps;
 
   return {
-    onAgentStart: (async (_event, ctx) => {
+    onAgentStart: ((_event, ctx) => {
       runtimeState.agentRunSequence += 1;
       runtimeState.agentRunning = true;
       runtimeState.agentRunFromContinuation = false;
@@ -28,7 +28,7 @@ export function createAgentEventHandlers(deps: GoalRuntimeAgentHandlerContext) {
       goalAccounting.syncAccounting(ctx);
     }) satisfies ExtensionHandler<AgentStartEvent>,
 
-    onAgentEnd: (async (event, ctx) => {
+    onAgentEnd: ((event, ctx) => {
       runtimeState.agentRunning = false;
       continuation.clearPassthroughContinuationInput();
       const noActionRun = isNoActionContinuationRun(

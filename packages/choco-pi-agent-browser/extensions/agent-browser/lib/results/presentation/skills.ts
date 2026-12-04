@@ -1,8 +1,10 @@
-import { hasRuntimeType, isRecord } from "../../parsing.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
+import { hasRuntimeType, isRecord, isRuntimeArray } from "../../parsing.ts";
 import type { CommandInfo } from "../../runtime.ts";
 import { getStringField, redactModelFacingText, stringifyModelFacing } from "./common.ts";
 
-function formatSkillsListText<Value>(skills: Value[]): string {
+function formatSkillsListText(skills: RuntimeValue[]): string {
   if (skills.length === 0) return "No agent-browser skills found.";
   return skills
     .map((item, index) => {
@@ -16,63 +18,83 @@ function formatSkillsListText<Value>(skills: Value[]): string {
     .join("\n");
 }
 
-function getSkillContent<Value>(data: Value): string | undefined {
+function getSkillContent(data: RuntimeValue): string | undefined {
   if (hasRuntimeType(data, "string")) return data;
   if (isRecord(data) && hasRuntimeType(data.content, "string")) return data.content;
-  if (!Array.isArray(data)) return undefined;
+  if (!isRuntimeArray(data)) return undefined;
   const content = data.flatMap((item) =>
     isRecord(item) && hasRuntimeType(item.content, "string") ? [item.content] : [],
   );
   return content.length > 0 ? content.join("\n\n") : undefined;
 }
 
-function splitShellWords(input: string): string[] | undefined {
-  const words: string[] = [];
-  let current = "";
-  let quote: "single" | "double" | undefined;
-  for (let index = 0; index < input.length; index += 1) {
-    const char = input[index];
-    if (quote === "single") {
-      if (char === "'") quote = undefined;
-      else current += char;
-      continue;
-    }
-    if (quote === "double") {
-      if (char === '"') quote = undefined;
-      else if (char === "\\" && index + 1 < input.length) {
-        index += 1;
-        current += input[index];
-      } else current += char;
-      continue;
-    }
-    if (char === "'") {
-      quote = "single";
-      continue;
-    }
-    if (char === '"') {
-      quote = "double";
-      continue;
-    }
-    if (char === "\\" && index + 1 < input.length) {
-      index += 1;
-      current += input[index];
-      continue;
-    }
-    if (char === "#" && current.length === 0) {
-      break;
-    }
-    if (/\s/.test(char)) {
-      if (current.length > 0) {
-        words.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += char;
+type ShellQuote = "double" | "single";
+
+interface ShellWordScan {
+  current: string;
+  input: string;
+  quote: ShellQuote | undefined;
+  words: string[];
+}
+
+function consumeSingleQuotedShellChar(scan: ShellWordScan, index: number): number {
+  const char = scan.input[index];
+  if (char === "'") scan.quote = undefined;
+  else scan.current += char;
+  return index + 1;
+}
+
+function consumeDoubleQuotedShellChar(scan: ShellWordScan, index: number): number {
+  const char = scan.input[index];
+  if (char === '"') {
+    scan.quote = undefined;
+    return index + 1;
   }
-  if (quote) return undefined;
-  if (current.length > 0) words.push(current);
-  return words;
+  if (char === "\\" && index + 1 < scan.input.length) {
+    scan.current += scan.input[index + 1];
+    return index + 2;
+  }
+  scan.current += char;
+  return index + 1;
+}
+
+function consumeUnquotedShellChar(scan: ShellWordScan, index: number): number | undefined {
+  const char = scan.input[index];
+  if (char === "'" || char === '"') {
+    scan.quote = char === "'" ? "single" : "double";
+    return index + 1;
+  }
+  if (char === "\\" && index + 1 < scan.input.length) {
+    scan.current += scan.input[index + 1];
+    return index + 2;
+  }
+  if (char === "#" && scan.current.length === 0) return undefined;
+  if (/\s/.test(char)) {
+    if (scan.current.length > 0) {
+      scan.words.push(scan.current);
+      scan.current = "";
+    }
+    return index + 1;
+  }
+  scan.current += char;
+  return index + 1;
+}
+
+function consumeShellChar(scan: ShellWordScan, index: number): number | undefined {
+  if (scan.quote === "single") return consumeSingleQuotedShellChar(scan, index);
+  if (scan.quote === "double") return consumeDoubleQuotedShellChar(scan, index);
+  return consumeUnquotedShellChar(scan, index);
+}
+
+function splitShellWords(input: string): string[] | undefined {
+  const scan: ShellWordScan = { current: "", input, quote: undefined, words: [] };
+  let index: number | undefined = 0;
+  while (index !== undefined && index < input.length) {
+    index = consumeShellChar(scan, index);
+  }
+  if (scan.quote) return undefined;
+  if (scan.current.length > 0) scan.words.push(scan.current);
+  return scan.words;
 }
 
 function formatNativeAgentBrowserCall(args: string[], stdin?: string): string {
@@ -127,11 +149,11 @@ function formatNativeSkillContent(content: string): string {
   return output.join("\n");
 }
 
-export function formatSkillsText<Value>(commandInfo: CommandInfo, data: Value): string | undefined {
+export function formatSkillsText(commandInfo: CommandInfo, data: RuntimeValue): string | undefined {
   if (commandInfo.command !== "skills") return undefined;
   if (commandInfo.subcommand === "path")
     return hasRuntimeType(data, "string") ? redactModelFacingText(data) : undefined;
-  if (commandInfo.subcommand === "list" && Array.isArray(data)) return formatSkillsListText(data);
+  if (commandInfo.subcommand === "list" && isRuntimeArray(data)) return formatSkillsListText(data);
   const content = getSkillContent(data);
   if (content) {
     const note = [

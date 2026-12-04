@@ -53,6 +53,7 @@ function decorate(value: string, kind: Decoration): string {
     case "padded":
       return `  ${value}\t`;
   }
+  throw new Error(`unknown decoration ${JSON.stringify(kind)}`);
 }
 
 function headerPath(value: string, kind: Decoration): string {
@@ -101,8 +102,8 @@ function renderPatch(
   const lines = ["*** Begin Patch"];
   const expected: ParsedPatchAction[] = [];
   actions.forEach((action, index) => {
-    const target = paths[index]!;
-    const kind = decorations[index]!;
+    const target = paths[index];
+    const kind = decorations[index];
     const header = decorate(target, kind);
     const reported = headerPath(target, kind);
     switch (action.type) {
@@ -191,6 +192,7 @@ function spell(value: string, kind: Spelling): string {
     case "carriageReturn":
       return `${value}\r`;
   }
+  throw new Error(`unknown spelling ${JSON.stringify(kind)}`);
 }
 
 test("parsePatchActions rejects two update headers that name the same file", () => {
@@ -206,7 +208,7 @@ test("parsePatchActions rejects two update headers that name the same file", () 
       ].join("\n");
       assert.throws(
         () => parsePatchActions({ text }),
-        (error: Error) => error instanceof DiffError && /Duplicate Path/.test(error.message),
+        (error: Error) => error instanceof DiffError && error.message.includes("Duplicate Path"),
       );
     }),
     RUNS,
@@ -370,7 +372,7 @@ test(
           ].join("\n");
           const failure = await executePatchWithRust({ cwd: dir, patchText: update }).then(
             () => undefined,
-            (error: Error) => error,
+            (cause: unknown) => cause,
           );
           assert.ok(failure instanceof ExecutePatchError, String(failure));
           const [action] = parsePatchActions({ text: update });

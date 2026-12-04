@@ -173,9 +173,13 @@ export async function createOwnerCore(
     delivered: deliveredAdoptionsFor(spec.ownerKey),
     modelBudget: ownerModelBudget(spec),
     tokenCounter: ownerTokenCounter(spec, options),
-    onCandidateFailure: (failure) => journalCandidateFailure(state, failure),
+    onCandidateFailure: (failure) => {
+      journalCandidateFailure(state, failure);
+    },
     cutSalt: (backendId) => cutSaltOf(state, backendId),
-    onSuppressed: (event) => journalSuppressed(state, event),
+    onSuppressed: (event) => {
+      journalSuppressed(state, event);
+    },
   });
   return assembleCore(state, coordinator, [...backends.keys()]);
 }
@@ -290,7 +294,9 @@ function assembleCore(
     bumpBranch: () => {
       state.branchEpoch += 1;
     },
-    observeUsage: (usage) => observeUsage(state, coordinator, usage),
+    observeUsage: (usage) => {
+      observeUsage(state, coordinator, usage);
+    },
     vet: (draft, branch) => vetDraft(state, draft, branch),
     settle: () => settleCommits(spec, coordinator),
     dispose: () => {
@@ -426,6 +432,33 @@ function refusedCut(
   return { ok: false, reason: "no-legal-cut", retryable, detail };
 }
 
+function recordUsage(state: OwnerCoreState, contextWindow: number, tokens: number): number {
+  const settings = state.spec.settings;
+  const trigger = Math.max(1, contextWindow - settings.reserveTokens);
+  state.headroom = Math.max(0, trigger - tokens);
+  const ratio = tokens / trigger;
+  if (ratio < settings.prepareAt - settings.hysteresis) state.armed = true;
+  return ratio;
+}
+
+function readyForThreshold(
+  state: OwnerCoreState,
+  status: DetailedCoordinatorStatus,
+  ratio: number,
+): boolean {
+  if (!state.armed || ratio < state.spec.settings.prepareAt) return false;
+  if (now(state) < state.retryAfter) return false;
+  return !OUTSTANDING.has(status.state);
+}
+
+function thresholdPosition(state: OwnerCoreState, lane: string): string | undefined {
+  if (state.unsupportedLanes.has(lane)) return undefined;
+  const position = contextPosition(state);
+  if (state.failedAt === position && state.failedLanes.has(lane)) return undefined;
+  if (yieldsToOpaque(state, lane)) return undefined;
+  return position;
+}
+
 function observeUsage(
   state: OwnerCoreState,
   coordinator: CoordinatorHandle,
@@ -433,16 +466,12 @@ function observeUsage(
 ): void {
   const backendId = state.backendId;
   if (!state.spec.isOwnerCurrent() || backendId === undefined) return;
-  if (usage === undefined || usage.tokens === null) return;
-  const settings = state.spec.settings;
-  const trigger = Math.max(1, usage.contextWindow - settings.reserveTokens);
-  state.headroom = Math.max(0, trigger - usage.tokens);
-  const ratio = usage.tokens / trigger;
-  if (ratio < settings.prepareAt - settings.hysteresis) state.armed = true;
+  if (usage === undefined) return;
+  if (usage.tokens === null) return;
+  const ratio = recordUsage(state, usage.contextWindow, usage.tokens);
   const status = coordinator.status();
   rearmAfterFailure(state, status);
-  if (!state.armed || ratio < settings.prepareAt || now(state) < state.retryAfter) return;
-  if (OUTSTANDING.has(status.state)) return;
+  if (!readyForThreshold(state, status, ratio)) return;
   const anthropicDisabled = state.spec.anthropicDisabled();
   const lane = thresholdLane({
     selected: backendId,
@@ -451,10 +480,8 @@ function observeUsage(
     anthropicDisabled,
     status,
   });
-  if (state.unsupportedLanes.has(lane)) return;
-  const position = contextPosition(state);
-  if (state.failedAt === position && state.failedLanes.has(lane)) return;
-  if (yieldsToOpaque(state, lane)) return;
+  const position = thresholdPosition(state, lane);
+  if (position === undefined) return;
   if (anthropicDisabled && backendId === ANTHROPIC_BACKEND_ID && lane === TEXT_BACKEND_ID) {
     announceDisabledYield(state);
   }
@@ -572,8 +599,12 @@ function requestThresholdPreparation(
     report(`preparation failed unexpectedly: ${errorText(cause)}`);
   });
   requested.then(
-    (result) => recordPreparationRequest(state, request, result),
-    (cause: unknown) => report(`preparation request failed: ${errorText(cause)}`),
+    (result) => {
+      recordPreparationRequest(state, request, result);
+    },
+    (cause: unknown) => {
+      report(`preparation request failed: ${errorText(cause)}`);
+    },
   );
 }
 

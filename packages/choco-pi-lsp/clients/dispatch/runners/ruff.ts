@@ -5,7 +5,8 @@ import { stripAnsi } from "../../sanitize.ts";
 import { getAutofixCapability, getLinterPolicyForCwd, ruffConfigArgs } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
-import { parseRuffOutput } from "./utils/diagnostic-parsers.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
+import { parseRuffOutput, toolAutofixFields } from "./utils/diagnostic-parsers.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 
 const ruff = createAvailabilityChecker("ruff", ".exe");
@@ -35,27 +36,24 @@ const isRuffJson = compile(RuffJsonSchema).check;
 
 function parseRuffJson(raw: string, filePath: string): Diagnostic[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isRuffJson(parsed)) return [];
 
     const autofix = getAutofixCapability("ruff");
     return parsed.map((item, index) => {
       const severity = item.severity === "error" ? "error" : "warning";
-      const code = item.code || "ruff";
-      const toolFixable = Boolean(item.fix);
+      const code = nonEmpty(item.code) ?? "ruff";
       return {
         id: `ruff-${code}-${item.location?.row ?? index + 1}`,
-        message: item.message || code,
-        filePath: item.filename || filePath,
+        message: nonEmpty(item.message) ?? code,
+        filePath: nonEmpty(item.filename) ?? filePath,
         line: item.location?.row ?? 1,
         column: item.location?.column ?? 1,
         severity,
         semantic: severity === "error" ? "blocking" : "warning",
         tool: "ruff",
         rule: code,
-        fixable: toolFixable,
-        autoFixAvailable: toolFixable && (autofix?.safePipelineAutofix ?? false),
-        fixKind: toolFixable && autofix?.fixKind !== "none" ? autofix?.fixKind : undefined,
+        ...toolAutofixFields(Boolean(item.fix), autofix),
       };
     });
   } catch {

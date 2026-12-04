@@ -1,0 +1,14 @@
+[
+  "<borderMuted>───────────────────────────────────────────────────────────────────────────────────────",
+  "  *Appearance*<muted> / <muted>Editor<muted> / <muted>User messages<muted> / <muted>Working line<mut",
+  "<borderMuted>───────────────────────────────────────────────────────────────────────────────────────",
+  "> [Selector borders      ]  {enabled}",
+  "  Selector border style   zentui",
+  "  Selector border colors  theme",
+  "  Icon mode               auto",
+  "",
+  "~  Enable or disable choco-ui borders around Pi selectors.",
+  "",
+  "<muted>  Enter/Space to change · ←/→ to switch sections · / to search · Esc to close",
+  "<borderMuted>───────────────────────────────────────────────────────────────────────────────────────"
+]

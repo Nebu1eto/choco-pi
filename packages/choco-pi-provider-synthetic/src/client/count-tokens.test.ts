@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { stringValue } from "@choco-pi/shared/value-guards";
 import {
   countSyntheticTokens,
   type CountSyntheticTokensOptions,
@@ -22,7 +23,7 @@ function jsonResponse(body: string, status = 200): Response {
 function stubFetch(respond: (request: CapturedRequest) => Response | Promise<Response>) {
   const calls: CapturedRequest[] = [];
   const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = { url: String(input), init: init ?? {} };
+    const request = { url: input instanceof Request ? input.url : String(input), init: init ?? {} };
     calls.push(request);
     return respond(request);
   });
@@ -35,7 +36,14 @@ function hangingFetch() {
       new Promise<Response>((_resolve, reject) => {
         const signal = init?.signal;
         if (!signal) return;
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        signal.addEventListener(
+          "abort",
+          () => {
+            const reason: unknown = signal.reason;
+            reject(reason instanceof Error ? reason : new Error("aborted"));
+          },
+          { once: true },
+        );
       }),
   );
 }
@@ -116,7 +124,7 @@ describe("countSyntheticTokens", () => {
       Authorization: "Bearer syn-key",
       "anthropic-version": "2023-06-01",
     });
-    expect(JSON.parse(String(call.init.body))).toEqual({
+    expect(JSON.parse(stringValue(call.init.body) ?? "")).toEqual({
       model: "hf:zai-org/GLM-5.3",
       system: "You summarize.",
       messages: [
@@ -162,7 +170,9 @@ describe("countSyntheticTokens", () => {
     const result = await countSyntheticTokens(baseOptions({ fetch: stub.fetch }));
     expect(result).toEqual({ ok: false, code, status, message: `failure ${status}` });
   });
+});
 
+describe("countSyntheticTokens failures", () => {
   it("does not leak the API key into error messages and truncates long bodies", async () => {
     const stub = stubFetch(() => new Response("x".repeat(5000), { status: 500 }));
     const result = await countSyntheticTokens(baseOptions({ fetch: stub.fetch }));

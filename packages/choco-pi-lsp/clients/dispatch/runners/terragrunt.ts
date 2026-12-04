@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import * as path from "node:path";
 import { arr, obj, opt, str, union, compile } from "@earendil-works/pi-schema";
 import { finiteNum, isFiniteNumber } from "../../lsp/schema-guards.ts";
@@ -66,10 +67,37 @@ function normalizeSeverity(raw: TerragruntDiagnostic["severity"]): "error" | "wa
   return "warning";
 }
 
-function toRawDiagnostics<T>(parsed: T): TerragruntDiagnostic[] {
+function toRawDiagnostics(parsed: RuntimeValue): TerragruntDiagnostic[] {
   if (!isTerragruntOutput(parsed)) return [];
   if (Array.isArray(parsed)) return parsed;
   return (parsed.invalid_files ?? []).flatMap((file) => file.diagnostics ?? []);
+}
+
+function targetsUnitFile(d: TerragruntDiagnostic, unitDir: string, absPath: string): boolean {
+  const diagFile = d.range?.filename;
+  return !diagFile || pathsEqual(path.resolve(unitDir, diagFile), absPath);
+}
+
+function toTerragruntDiagnostic(d: TerragruntDiagnostic, filePath: string): Diagnostic {
+  const line = d.range?.start?.line ?? 1;
+  const column = d.range?.start?.column ?? 1;
+  const severity = normalizeSeverity(d.severity);
+  const message = d.summary ?? d.detail ?? "terragrunt hcl validate error";
+  const idMessage = message
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 80);
+  return {
+    id: `terragrunt-hclvalidate-${line}-${column}-${idMessage}`,
+    message,
+    filePath,
+    line,
+    column,
+    severity,
+    semantic: severity === "error" ? "blocking" : "warning",
+    tool: "terragrunt",
+    fixable: false,
+  };
 }
 
 export function parseTerragruntOutput(
@@ -86,31 +114,9 @@ export function parseTerragruntOutput(
   }
 
   const unitDir = path.dirname(absPath);
-  const diagnostics: Diagnostic[] = [];
-  for (const d of toRawDiagnostics(parsed)) {
-    const diagFile = d.range?.filename;
-    if (diagFile && !pathsEqual(path.resolve(unitDir, diagFile), absPath)) continue;
-    const line = d.range?.start?.line ?? 1;
-    const column = d.range?.start?.column ?? 1;
-    const severity = normalizeSeverity(d.severity);
-    const message = d.summary ?? d.detail ?? "terragrunt hcl validate error";
-    const idMessage = message
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .slice(0, 80);
-    diagnostics.push({
-      id: `terragrunt-hclvalidate-${line}-${column}-${idMessage}`,
-      message,
-      filePath,
-      line,
-      column,
-      severity,
-      semantic: severity === "error" ? "blocking" : "warning",
-      tool: "terragrunt",
-      fixable: false,
-    });
-  }
-  return diagnostics;
+  return toRawDiagnostics(parsed)
+    .filter((d) => targetsUnitFile(d, unitDir, absPath))
+    .map((d) => toTerragruntDiagnostic(d, filePath));
 }
 
 const SKIPPED: RunnerResult = {

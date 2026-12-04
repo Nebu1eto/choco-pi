@@ -14,7 +14,7 @@ function errored(errorMessage: string): RecordValue {
 }
 
 function classify(events: RecordValue[], requests: RecordValue[] = [], code = 0, stderr = "") {
-  return environmentBlock({ code, stderr, events, requests: async () => requests });
+  return environmentBlock({ code, stderr, events, requests: () => Promise.resolve(requests) });
 }
 
 test("a provider authentication failure before any helper request is provider-auth, not a product result", async () => {

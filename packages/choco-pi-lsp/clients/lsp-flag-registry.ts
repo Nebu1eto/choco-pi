@@ -1,6 +1,7 @@
 import {
   isBoolean,
   isObjectRecord,
+  readObjectProperty,
   type LspBoundaryValue,
   type LspDictionaryValue,
 } from "./runtime-guards.ts";
@@ -16,7 +17,7 @@ export interface LensFlagSpec {
   scope: LensFlagScope;
   env?: string;
 
-  readGlobal?: (config: Record<string, LspDictionaryValue>) => boolean | undefined;
+  readGlobal?: (config: LspBoundaryValue) => boolean | undefined;
 }
 
 export const LENS_FLAGS: readonly LensFlagSpec[] = [
@@ -66,12 +67,7 @@ export const LENS_FLAGS: readonly LensFlagSpec[] = [
     default: false,
     scope: "global",
     readGlobal: (config) => {
-      const format = config.format;
-
-      if (!format || !isObjectRecord(format)) return undefined;
-
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const mode = (format as Record<string, LspDictionaryValue>).mode;
+      const mode = readObjectProperty(readObjectProperty(config, "format"), "mode");
       if (mode !== "immediate" && mode !== "deferred") return undefined;
       return mode === "immediate";
     },
@@ -237,8 +233,7 @@ export function flagConfigSectionKeys(flags: readonly LensFlagSpec[]): string[] 
 
 function asConfigObject(value: LspBoundaryValue): Record<string, LspDictionaryValue> | undefined {
   if (!value || !isObjectRecord(value) || Array.isArray(value)) return undefined;
-  // SAFETY: TypeBox established a non-array object, so string-key access preserves its runtime values.
-  return value as Record<string, LspDictionaryValue>;
+  return value;
 }
 
 interface FlagConfigPath {
@@ -246,8 +241,21 @@ interface FlagConfigPath {
   segments: string[];
 }
 
+export interface MutableConfigDictionary extends Record<string, LspDictionaryValue> {}
+
+export function ensureConfigSection(
+  target: MutableConfigDictionary,
+  key: string,
+): MutableConfigDictionary {
+  const existing = asConfigObject(target[key]);
+  if (existing) return existing;
+  const created: MutableConfigDictionary = {};
+  target[key] = created;
+  return created;
+}
+
 function resolveFlagConfigPath(
-  raw: Record<string, LspDictionaryValue>,
+  raw: LspBoundaryValue,
   configKey: string,
   warnInvalid?: (reason: string) => void,
 ): FlagConfigPath | undefined {
@@ -280,8 +288,7 @@ export function readFlagConfigValue(
   config: LspBoundaryValue,
   configKey: string,
 ): boolean | undefined {
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const path = resolveFlagConfigPath(config as Record<string, LspDictionaryValue>, configKey);
+  const path = resolveFlagConfigPath(config, configKey);
   if (!path) return undefined;
 
   const leaf = path.segments[path.segments.length - 1];
@@ -306,10 +313,7 @@ export function assignFlagConfigSection(
 
   let target = out;
   for (const segment of path.segments.slice(0, -1)) {
-    target[segment] ??= {};
-
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    target = target[segment] as Record<string, LspDictionaryValue>;
+    target = ensureConfigSection(target, segment);
   }
 
   const leaf = path.segments[path.segments.length - 1];

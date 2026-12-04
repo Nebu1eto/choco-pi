@@ -1,3 +1,4 @@
+import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PrototypeTurn } from "../src/prototype/protocol.ts";
@@ -43,14 +44,16 @@ test("async dispatch precedes text and delivers the result exactly once on its o
   ]);
   assert.equal(server.sent.length, 2);
   assert.equal(server.sent[1]?.previous_response_id, "r1");
-  const input = server.sent[1]?.input;
+  const input = server.sent[1].input;
   assert.ok(Array.isArray(input));
   assert.equal(input.length, 1);
   const result = input[0];
   assert.ok(result && "call_id" in result);
   assert.equal(result.call_id, "call-1");
   assert.equal(result.type, "function_call_output");
-  assert.equal(JSON.parse(result.output).source, "synthetic");
+  const output: unknown = JSON.parse(result.output);
+  assert.ok(isJsonObject(output));
+  assert.equal(output.source, "synthetic");
 });
 
 test("remote steering failure is terminal, never retried or replayed", async () => {

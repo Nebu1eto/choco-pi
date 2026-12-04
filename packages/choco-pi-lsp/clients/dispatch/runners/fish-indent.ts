@@ -32,7 +32,7 @@ const fishIndentRunner: RunnerDefinition = {
 
     const stderrLine = (result.stderr ?? "").split("\n").find((l) => l.trim());
     if (stderrLine) {
-      const lineMatch = stderrLine.match(/\(line\s+(\d+)\)/);
+      const lineMatch = /\(line\s+(\d+)\)/.exec(stderrLine);
       const line = lineMatch ? Number(lineMatch[1]) : 1;
       const diagnostics: Diagnostic[] = [
         {

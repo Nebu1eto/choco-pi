@@ -1,10 +1,27 @@
-import { isJsonRecord, reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
+import { isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInChildSessionContext } from "../packages/choco-pi-subagents/src/child-context.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionCommandContext,
+  ExtensionContext,
+  ExtensionUIContext,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import {
+  FixtureModelRegistry,
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeTui,
+  plainEditorTheme,
+  testKeybindings,
+} from "./helpers/host-fixtures.ts";
+import { globalPropertyValue, ownPropertyValue } from "./helpers/runtime-load.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
@@ -20,123 +37,183 @@ import {
 
 type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
+function editorFactory(render: () => string[]): EditorFactory {
+  return () => ({
+    render,
+    invalidate: () => undefined,
+    handleInput: () => undefined,
+    getText: () => "",
+    setText: () => undefined,
+  });
+}
+
 test("OpenAI model overrides set only context windows without overriding stock authentication", async () => {
-  const models: unknown = JSON.parse(await readFile("profile/models.json", "utf8"));
-  assert.ok(isJsonRecord(models));
-  assert.ok(isJsonRecord(models.providers));
-  const openai = models.providers.openai;
-  assert.ok(isJsonRecord(openai));
+  const models = jsonObjectOf(parseJsonValue(await readFile("profile/models.json", "utf8")));
+  const providers = jsonObjectOf(models?.providers);
+  assert.ok(providers);
+  const openai = jsonObjectOf(providers.openai);
+  assert.ok(openai);
   assert.deepEqual(Object.keys(openai), ["modelOverrides"]);
-  assert.ok(isJsonRecord(openai.modelOverrides));
-  for (const override of Object.values(openai.modelOverrides)) {
-    assert.ok(isJsonRecord(override));
+  const modelOverrides = jsonObjectOf(openai.modelOverrides);
+  assert.ok(modelOverrides);
+  for (const entry of Object.values(modelOverrides)) {
+    const override = jsonObjectOf(entry);
+    assert.ok(override);
     assert.deepEqual(Object.keys(override), ["contextWindow"]);
   }
-  assert.ok(isJsonRecord(models.providers["openai-codex"]), "legacy provider stays opt-in");
+  assert.ok(jsonObjectOf(providers["openai-codex"]), "legacy provider stays opt-in");
 });
 
-function fastModeSession(id: string, enabled?: boolean, oauth = false) {
-  const handlers = new Map<string, (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue>();
-  const commands = new Map<string, (args: string, ctx: RuntimeValue) => Promise<void>>();
-  const notices: string[] = [];
-  const entries =
-    enabled === undefined
-      ? []
-      : [{ type: "custom", customType: "choco-pi-fast-mode", data: { enabled } }];
-  const ctx = {
-    mode: "rpc",
-    model: model("openai"),
-    sessionManager: { getBranch: () => entries, getSessionId: () => id },
-    modelRegistry: { isUsingOAuth: () => oauth },
-    ui: { notify: (message: string) => notices.push(message), setStatus: () => {} },
+function customEntry(customType: string, data: RuntimeValue): SessionEntry {
+  return {
+    type: "custom",
+    id: `${customType}-entry`,
+    parentId: null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    customType,
+    data,
   };
-  modelControls(
-    reinterpretHostValue<import("@earendil-works/pi-coding-agent").ExtensionAPI>({
-      on: (name: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-        handlers.set(name, handler),
-      registerCommand: (
-        name: string,
-        options: { handler: (args: string, context: RuntimeValue) => Promise<void> },
-      ) => commands.set(name, options.handler),
-      appendEntry: () => {},
+}
+
+class SignInRegistry extends FixtureModelRegistry {
+  readonly #oauth: boolean;
+
+  constructor(oauth: boolean) {
+    super([]);
+    this.#oauth = oauth;
+  }
+
+  override isUsingOAuth(): boolean {
+    return this.#oauth;
+  }
+}
+
+interface ControlsSessionOptions {
+  id: string;
+  entries?: SessionEntry[];
+  oauth?: boolean;
+  model?: Model<Api>;
+  ui?: Partial<ExtensionUIContext>;
+  onAppend?: () => void;
+}
+
+async function controlsSession(options: ControlsSessionOptions) {
+  const notices: string[] = [];
+  const ctx = makeExtensionCommandContext({
+    mode: "rpc",
+    model: options.model ?? model("openai"),
+    sessionManager: makeReadonlySessionManager({
+      getBranch: () => options.entries ?? [],
+      getSessionId: () => options.id,
     }),
-  );
+    modelRegistry: new SignInRegistry(options.oauth ?? false),
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+      setStatus: () => undefined,
+      ...options.ui,
+    }),
+  });
+  const fixture = await loadFixtureExtension(modelControls, {
+    appendEntry: () => {
+      options.onAppend?.();
+    },
+  });
+  const send = async (event: string, payload: RuntimeValue, context: ExtensionContext = ctx) => {
+    const [result] = await fixture.emit(event, payload, context);
+    return result;
+  };
+  const fast = fixture.command("fast");
   return {
     notices,
-    handlers,
     ctx,
-    start: () => handlers.get("session_start")?.({}, ctx),
-    stop: () => handlers.get("session_shutdown")?.({}, ctx),
-    toggle: (action: string) => commands.get("fast")?.(action, ctx),
+    send,
+    start: () => send("session_start", {}),
+    stop: () => send("session_shutdown", {}),
+    toggle: (action: string, context: ExtensionCommandContext = ctx) =>
+      fast.handler(action, context),
     request: (provider: "openai" | "openai-codex" | "synthetic" = "openai") =>
-      handlers.get("before_provider_request")?.(
+      send(
+        "before_provider_request",
         { payload: { model: "test", service_tier: "auto" } },
         { ...ctx, model: model(provider) },
       ),
   };
 }
 
+function fastModeSession(id: string, enabled?: boolean, oauth = false) {
+  const entries = enabled === undefined ? [] : [customEntry("choco-pi-fast-mode", { enabled })];
+  return controlsSession({ id, entries, oauth });
+}
+
 test("sessions keep independent explicit preferences and emit standard when off", async () => {
-  const root = fastModeSession("fast-root", true);
-  const child = await runInChildSessionContext(async () => fastModeSession("fast-child", false));
-  root.start();
-  child.start();
+  const root = await fastModeSession("fast-root", true);
+  const child = await runInChildSessionContext(() => fastModeSession("fast-child", false));
+  await root.start();
+  await child.start();
   try {
     const priority = { model: "test", service_tier: "priority" };
     const standard = { model: "test" };
-    assert.deepEqual(root.request(), priority);
-    assert.deepEqual(child.request(), standard);
-    assert.deepEqual(child.request("openai"), standard);
-    assert.deepEqual(root.request("openai-codex"), priority);
-    assert.deepEqual(child.request("openai-codex"), standard);
-    assert.equal(child.request("synthetic"), undefined);
+    assert.deepEqual(await root.request(), priority);
+    assert.deepEqual(await child.request(), standard);
+    assert.deepEqual(await child.request("openai"), standard);
+    assert.deepEqual(await root.request("openai-codex"), priority);
+    assert.deepEqual(await child.request("openai-codex"), standard);
+    assert.equal(await child.request("synthetic"), undefined);
     await root.toggle("off");
-    assert.deepEqual(root.request(), standard);
-    assert.deepEqual(child.request(), standard);
+    assert.deepEqual(await root.request(), standard);
+    assert.deepEqual(await child.request(), standard);
     await child.toggle("on");
-    assert.deepEqual(child.request(), priority);
-    assert.deepEqual(root.request(), standard);
+    assert.deepEqual(await child.request(), priority);
+    assert.deepEqual(await root.request(), standard);
   } finally {
-    child.stop();
-    root.stop();
+    await child.stop();
+    await root.stop();
   }
 });
 
 test("openai sign-in sends no service_tier and /fast names the reason; codex keeps priority", async () => {
-  const session = fastModeSession("fast-sign-in", true, true);
-  session.start();
+  const session = await fastModeSession("fast-sign-in", true, true);
+  await session.start();
   try {
-    assert.deepEqual(session.request(), { model: "test" });
-    assert.deepEqual(session.request("openai-codex"), { model: "test", service_tier: "priority" });
+    assert.deepEqual(await session.request(), { model: "test" });
+    assert.deepEqual(await session.request("openai-codex"), {
+      model: "test",
+      service_tier: "priority",
+    });
     await session.toggle("status");
     assert.equal(
       session.notices.at(-1),
       "Fast mode: on (saved; accepted but not honored by api.openai.com subscription sign-in)",
     );
   } finally {
-    session.stop();
+    await session.stop();
   }
-  const keyed = fastModeSession("fast-api-key", true, false);
-  keyed.start();
+  const keyed = await fastModeSession("fast-api-key", true, false);
+  await keyed.start();
   try {
-    assert.deepEqual(keyed.request(), { model: "test", service_tier: "priority" });
+    assert.deepEqual(await keyed.request(), { model: "test", service_tier: "priority" });
   } finally {
-    keyed.stop();
+    await keyed.stop();
   }
 });
 
-function model(provider: "openai" | "openai-codex" | "synthetic"): Model<Api> {
+type FixtureProvider = "openai" | "openai-codex" | "synthetic";
+
+const FIXTURE_BASE_URLS = {
+  openai: "https://api.openai.com/v1",
+  "openai-codex": "https://chatgpt.com/backend-api/codex",
+  synthetic: "https://example.com",
+} satisfies Record<FixtureProvider, string>;
+
+function model(provider: FixtureProvider): Model<Api> {
   return {
     id: "gpt-5.6-sol",
     name: "GPT-5.6 Sol",
     provider,
     api: provider === "openai-codex" ? "openai-codex-responses" : "openai-responses",
-    baseUrl:
-      provider === "openai"
-        ? "https://api.openai.com/v1"
-        : provider === "openai-codex"
-          ? "https://chatgpt.com/backend-api/codex"
-          : "https://example.com",
+    baseUrl: FIXTURE_BASE_URLS[provider],
     reasoning: true,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -146,8 +223,8 @@ function model(provider: "openai" | "openai-codex" | "synthetic"): Model<Api> {
 }
 
 test("xAI grok-4.7 Fast swaps the request model, reprices confirmed turns, and names other models", async () => {
-  const session = fastModeSession("fast-xai", true);
-  session.start();
+  const session = await fastModeSession("fast-xai", true);
+  await session.start();
   const grok = (id: string): Model<Api> => ({
     ...model("synthetic"),
     id,
@@ -155,18 +232,20 @@ test("xAI grok-4.7 Fast swaps the request model, reprices confirmed turns, and n
     baseUrl: "https://api.x.ai/v1",
   });
   const request = (id: string) =>
-    session.handlers.get("before_provider_request")?.(
+    session.send(
+      "before_provider_request",
       { payload: { model: id, input: [] } },
       { ...session.ctx, model: grok(id) },
     );
   try {
-    assert.deepEqual(request("grok-4.7"), { model: "grok-4.7-build-fast", input: [] });
-    assert.equal(request("grok-4.5"), undefined);
+    assert.deepEqual(await request("grok-4.7"), { model: "grok-4.7-build-fast", input: [] });
+    assert.equal(await request("grok-4.5"), undefined);
     await session.toggle("off");
-    assert.equal(request("grok-4.7"), undefined);
+    assert.equal(await request("grok-4.7"), undefined);
     await session.toggle("on");
 
-    session.handlers.get("provider_stream_event")?.(
+    await session.send(
+      "provider_stream_event",
       {
         provider: "xai",
         data: {
@@ -177,7 +256,8 @@ test("xAI grok-4.7 Fast swaps the request model, reprices confirmed turns, and n
       session.ctx,
     );
     const cost = { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0, total: 3.5 };
-    const result = session.handlers.get("message_end")?.(
+    const result = await session.send(
+      "message_end",
       {
         message: {
           role: "assistant",
@@ -189,9 +269,9 @@ test("xAI grok-4.7 Fast swaps the request model, reprices confirmed turns, and n
       },
       session.ctx,
     );
-    assert.ok(isJsonRecord(result) && isJsonRecord(result.message));
+    assert.ok(isRuntimeRecord(result) && isRuntimeRecord(result.message));
     assert.equal(result.message.responseModel, "grok-4.7-build-fast");
-    assert.ok(isJsonRecord(result.message.usage));
+    assert.ok(isRuntimeRecord(result.message.usage));
     assert.deepEqual(result.message.usage.cost, {
       input: 2,
       output: 4,
@@ -207,13 +287,13 @@ test("xAI grok-4.7 Fast swaps the request model, reprices confirmed turns, and n
       "Fast mode: on (saved; xAI Fast exists only for grok-4.7)",
     );
   } finally {
-    session.stop();
+    await session.stop();
   }
 });
 
 test("Synthetic Fast prefixes requests on api.synthetic.new, skips infinite:, and shows editor badge", async () => {
-  const session = fastModeSession("fast-synthetic", true);
-  session.start();
+  const session = await fastModeSession("fast-synthetic", true);
+  await session.start();
   const syn = (id: string, baseUrl = "https://api.synthetic.new/openai/v1"): Model<Api> => ({
     ...model("synthetic"),
     id,
@@ -221,21 +301,22 @@ test("Synthetic Fast prefixes requests on api.synthetic.new, skips infinite:, an
     baseUrl,
   });
   const request = (id: string, baseUrl?: string) =>
-    session.handlers.get("before_provider_request")?.(
+    session.send(
+      "before_provider_request",
       { payload: { model: id, messages: [] } },
       { ...session.ctx, model: syn(id, baseUrl) },
     );
   try {
-    assert.deepEqual(request("hf:moonshotai/Kimi-K3.1-Pro"), {
+    assert.deepEqual(await request("hf:moonshotai/Kimi-K3.1-Pro"), {
       model: "fast:hf:moonshotai/Kimi-K3.1-Pro",
       messages: [],
     });
-    assert.deepEqual(request("syn:large:text"), {
+    assert.deepEqual(await request("syn:large:text"), {
       model: "fast:syn:large:text",
       messages: [],
     });
-    assert.equal(request("infinite:small:vision"), undefined);
-    assert.equal(request("syn:large:text", "https://proxy.example/openai/v1"), undefined);
+    assert.equal(await request("infinite:small:vision"), undefined);
+    assert.equal(await request("syn:large:text", "https://proxy.example/openai/v1"), undefined);
 
     session.ctx.model = syn("infinite:small:vision");
     await session.toggle("status");
@@ -255,7 +336,7 @@ test("Synthetic Fast prefixes requests on api.synthetic.new, skips infinite:, an
     );
     assert.doesNotMatch(infiniteDecorated[2] ?? "", /fast/);
   } finally {
-    session.stop();
+    await session.stop();
   }
 });
 
@@ -275,23 +356,16 @@ test("wrapped editor updates fast mode and preserves Zentui ownership", () => {
   let enabled = false;
   const owner = Symbol("zentui-owner");
   const ownerKey = Symbol.for("pi-zentui.editor-owner");
-  const baseFactory = reinterpretHostValue<EditorFactory & { [ownerKey]?: symbol }>(
-    (_tui: never, _theme: never, _keybindings: never) => ({
-      render: () => [" gpt-5.6-sol  OpenAI  high"],
-      invalidate: () => {},
-      handleInput: () => {},
-      getText: () => "",
-      setText: () => {},
-    }),
+  const baseFactory = Object.assign(
+    editorFactory(() => [" gpt-5.6-sol  OpenAI  high"]),
+    { [ownerKey]: owner },
   );
-  baseFactory[ownerKey] = owner;
   const wrapped = wrapFastModeEditorFactory(baseFactory, {
     getModel: () => model("openai-codex"),
     isEnabled: () => enabled,
     style: (text) => text,
   });
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const editor = wrapped(undefined as never, undefined as never, undefined as never);
+  const editor = wrapped(makeTui(), plainEditorTheme(), testKeybindings());
 
   assert.equal(stripTerminalSequences(editor.render(80)[0] ?? ""), " gpt-5.6-sol  OpenAI  high");
   enabled = true;
@@ -299,25 +373,13 @@ test("wrapped editor updates fast mode and preserves Zentui ownership", () => {
     stripTerminalSequences(editor.render(80)[0] ?? ""),
     /^ gpt-5\.6-sol  OpenAI  high +fast {2}$/,
   );
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal((wrapped as typeof baseFactory)[ownerKey], owner);
+  assert.equal(ownPropertyValue(wrapped, ownerKey), owner);
 });
 
 test("editor installation waits until Zentui owns the factory", () => {
   const zentuiKey = Symbol.for("pi-zentui.editor-factory");
-  const plainFactory = reinterpretHostValue<EditorFactory>(() => ({
-    render: () => [],
-    invalidate: () => {},
-    handleInput: () => {},
-    getText: () => "",
-    setText: () => {},
-  }));
-  const zentuiFactory = Object.assign(
-    reinterpretHostValue<EditorFactory>(plainFactory.bind(undefined)),
-    {
-      [zentuiKey]: true,
-    },
-  );
+  const plainFactory = editorFactory(() => []);
+  const zentuiFactory = Object.assign(plainFactory.bind(undefined), { [zentuiKey]: true });
   let currentFactory = plainFactory;
   const scheduled: Array<() => void> = [];
   installFastModeEditorWhenReady(
@@ -343,83 +405,55 @@ test("editor installation waits until Zentui owns the factory", () => {
   currentFactory = zentuiFactory;
   scheduled.shift()?.();
   assert.notEqual(currentFactory, zentuiFactory);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal((currentFactory as { [zentuiKey]?: boolean })[zentuiKey], true);
+  assert.equal(ownPropertyValue(currentFactory, zentuiKey), true);
 });
 
 test("Fast mode state restores from the latest session entry", () => {
   const entries = [
-    { type: "custom", customType: "choco-pi-fast-mode", data: { enabled: true } },
-    { type: "custom", customType: "other", data: { enabled: true } },
-    { type: "custom", customType: "choco-pi-fast-mode", data: { enabled: false } },
+    customEntry("choco-pi-fast-mode", { enabled: true }),
+    customEntry("other", { enabled: true }),
+    customEntry("choco-pi-fast-mode", { enabled: false }),
   ];
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal(restoreFastMode(entries as never), false);
+  assert.equal(restoreFastMode(entries), false);
 });
 
 test("effective Fast mode is the session preference, not a process-global override", () => {
   const symbol = Symbol.for("choco-pi.codex-fast-mode");
-  const store = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const previous = store[symbol];
+  const previous = globalPropertyValue(symbol);
   try {
-    delete store[symbol];
+    Reflect.deleteProperty(globalThis, symbol);
     assert.equal(isEffectiveFastModeEnabled(false), false);
     assert.equal(isEffectiveFastModeEnabled(true), true);
 
-    store[symbol] = { enabled: true };
+    Reflect.set(globalThis, symbol, { enabled: true });
     assert.equal(isEffectiveFastModeEnabled(false), false);
 
-    store[symbol] = { enabled: false };
+    Reflect.set(globalThis, symbol, { enabled: false });
     assert.equal(isEffectiveFastModeEnabled(true), true);
 
-    store[symbol] = { enabled: "invalid" };
+    Reflect.set(globalThis, symbol, { enabled: "invalid" });
     assert.equal(isEffectiveFastModeEnabled(false), false);
   } finally {
-    if (previous === undefined) delete store[symbol];
-    else store[symbol] = previous;
+    if (previous === undefined) Reflect.deleteProperty(globalThis, symbol);
+    else Reflect.set(globalThis, symbol, previous);
   }
 });
 
 test("legacy process-global Codex state cannot seed a new session", async () => {
   const symbol = Symbol.for("choco-pi.codex-fast-mode");
-  const store = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const previous = store[symbol];
-  let fastHandler: ((args: string, ctx: RuntimeValue) => Promise<void>) | undefined;
-  const notifications: string[] = [];
-  const handlers = new Map<string, (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue>();
-  const pi = reinterpretHostValue<import("@earendil-works/pi-coding-agent").ExtensionAPI>({
-    on: (name: string, handler: (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue) =>
-      handlers.set(name, handler),
-    registerCommand: (
-      name: string,
-      options: { handler: (args: string, ctx: RuntimeValue) => Promise<void> },
-    ) => {
-      if (name === "fast") fastHandler = options.handler;
-    },
-    appendEntry: () => {},
-  });
-  const ctx = {
-    mode: "rpc",
-    model: model("openai-codex"),
-    sessionManager: { getBranch: () => [], getSessionId: () => "default-session" },
-    ui: {
-      notify: (message: string) => notifications.push(message),
-      setStatus: () => {},
-    },
-  };
-
+  const previous = globalPropertyValue(symbol);
   try {
-    store[symbol] = { enabled: true };
-    modelControls(pi);
-    handlers.get("session_start")?.({}, ctx);
-    await fastHandler?.("status", ctx);
-    await fastHandler?.("off", ctx);
-    await fastHandler?.("status", ctx);
-    assert.deepEqual(notifications, ["Fast mode: off", "Fast mode: off", "Fast mode: off"]);
-    handlers.get("session_shutdown")?.({}, ctx);
+    Reflect.set(globalThis, symbol, { enabled: true });
+    const session = await controlsSession({ id: "default-session", model: model("openai-codex") });
+    await session.start();
+    await session.toggle("status");
+    await session.toggle("off");
+    await session.toggle("status");
+    assert.deepEqual(session.notices, ["Fast mode: off", "Fast mode: off", "Fast mode: off"]);
+    await session.stop();
   } finally {
-    if (previous === undefined) delete store[symbol];
-    else store[symbol] = previous;
+    if (previous === undefined) Reflect.deleteProperty(globalThis, symbol);
+    else Reflect.set(globalThis, symbol, previous);
   }
 });
 
@@ -484,52 +518,33 @@ test("focused editor metadata follows the child model and active support state",
 });
 
 test("fast toggles rerender without appending a scrollback status row", async () => {
-  let fastHandler: ((args: string, ctx: RuntimeValue) => Promise<void>) | undefined;
   let entries = 0;
-  const handlers = new Map<string, (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue>();
-  const pi = reinterpretHostValue<import("@earendil-works/pi-coding-agent").ExtensionAPI>({
-    on: (name: string, handler: (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue) =>
-      handlers.set(name, handler),
-    registerCommand: (
-      name: string,
-      options: { handler: (args: string, ctx: RuntimeValue) => Promise<void> },
-    ) => {
-      if (name === "fast") fastHandler = options.handler;
-    },
-    appendEntry: () => {
+  let renders = 0;
+  const session = await controlsSession({
+    id: "render-session",
+    model: model("openai-codex"),
+    onAppend: () => {
       entries++;
     },
-  });
-  modelControls(pi);
-
-  const notifications: string[] = [];
-  let renders = 0;
-  const ctx = {
-    mode: "rpc",
-    model: model("openai-codex"),
-    sessionManager: { getBranch: () => [], getSessionId: () => "render-session" },
     ui: {
-      notify: (message: string) => {
-        notifications.push(message);
-      },
-      setStatus: (_key: string, value: string | undefined) => {
+      setStatus: (_key, value) => {
         assert.equal(value, undefined);
         renders++;
       },
     },
-  };
-  handlers.get("session_start")?.({}, ctx);
-  await fastHandler?.("on", { ...ctx, mode: "tui" });
+  });
+  await session.start();
+  await session.toggle("on", { ...session.ctx, mode: "tui" });
 
   assert.equal(entries, 1);
-  assert.deepEqual(notifications, []);
+  assert.deepEqual(session.notices, []);
   assert.equal(renders, 1);
 
-  await fastHandler?.("off", ctx);
+  await session.toggle("off");
   assert.equal(entries, 2);
-  assert.deepEqual(notifications, ["Fast mode: off"]);
+  assert.deepEqual(session.notices, ["Fast mode: off"]);
   assert.equal(renders, 2);
-  handlers.get("session_shutdown")?.({}, ctx);
+  await session.stop();
 });
 
 test("root Daybreak editor badge shows grants and names each denial", () => {
@@ -660,23 +675,14 @@ test("wrapped editor reads the focused runtime Daybreak projection", () => {
   const host: typeof globalThis & {
     [key: symbol]: { current(): Projection | undefined } | undefined;
   } = globalThis;
-  const baseFactory = reinterpretHostValue<EditorFactory>(
-    (_tui: never, _theme: never, _keybindings: never) => ({
-      render: () => [" parent  OpenAI  high"],
-      invalidate: () => {},
-    }),
-  );
+  const baseFactory = editorFactory(() => [" parent  OpenAI  high"]);
   const factory = wrapFastModeEditorFactory(baseFactory, {
     getModel: () => ({ ...model("openai-codex"), id: "parent", name: "Parent" }),
     isEnabled: () => false,
     style: (text) => text,
     getDaybreak: () => ({ requested: true, outcome: "blue" }),
   });
-  const editor = factory(
-    reinterpretHostValue<Parameters<EditorFactory>[0]>({}),
-    reinterpretHostValue<Parameters<EditorFactory>[1]>({}),
-    reinterpretHostValue<Parameters<EditorFactory>[2]>({}),
-  );
+  const editor = factory(makeTui(), plainEditorTheme(), testKeybindings());
   const projection: Projection = {
     modelId: "gpt-child",
     provider: "openai-codex",

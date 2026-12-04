@@ -3,15 +3,20 @@ export function combineAbortSignals(
 ): AbortSignal | undefined {
   const live = signals.filter((s): s is AbortSignal => s !== undefined);
   if (live.length <= 1) return live[0];
-  const combine = AbortSignal.any;
-  if (combine instanceof Function) return combine(live);
+  if (AbortSignal.any instanceof Function) return AbortSignal.any(live);
   const controller = new AbortController();
   for (const s of live) {
     if (s.aborted) {
       controller.abort(s.reason);
       break;
     }
-    s.addEventListener("abort", () => controller.abort(s.reason), { once: true });
+    s.addEventListener(
+      "abort",
+      () => {
+        controller.abort(s.reason);
+      },
+      { once: true },
+    );
   }
   return controller.signal;
 }

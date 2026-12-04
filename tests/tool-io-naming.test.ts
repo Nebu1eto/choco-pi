@@ -7,10 +7,13 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { compile, map, obj, str, unknown } from "@earendil-works/pi-schema";
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import { OUTPUT_PREFIX } from "./helpers/collect-tool-schemas.ts";
 import {
-  isJsonRecord,
+  isRuntimeRecord,
+  isRuntimeArray,
   isString,
+  type RuntimeRecord,
   type RuntimeValue,
 } from "../profile/extensions/lib/runtime-values.ts";
 
@@ -80,45 +83,78 @@ const NESTED_SCHEMA_KEYS = [
 const SCHEMA_LIST_KEYS = ["anyOf", "oneOf", "allOf", "prefixItems"];
 const SCHEMA_MAP_KEYS = ["$defs", "definitions", "patternProperties"];
 
+type SchemaVisitor = (node: RuntimeValue, at: string) => void;
+
+type NamingScan = {
+  tool: string;
+  violations: string[];
+  visit: SchemaVisitor;
+};
+
+function joinSchemaPath(at: string, key: string): string {
+  return at ? at + "." + key : key;
+}
+
+function scanProperties(scan: NamingScan, node: RuntimeRecord, at: string): void {
+  const properties = node.properties;
+  if (!isRuntimeRecord(properties)) return;
+  for (const [key, child] of Object.entries(properties)) {
+    const childPath = joinSchemaPath(at, key);
+    if (!SNAKE_KEY.test(key)) scan.violations.push(scan.tool + ": property " + childPath);
+    if (!PASS_THROUGH_SUBTREES.has(scan.tool + ":" + childPath)) scan.visit(child, childPath);
+  }
+}
+
+function scanRequired(scan: NamingScan, node: RuntimeRecord, at: string): void {
+  if (!isRuntimeArray(node.required)) return;
+  for (const key of node.required) {
+    if (isString(key) && !SNAKE_KEY.test(key)) {
+      scan.violations.push(scan.tool + ": required " + joinSchemaPath(at, key));
+    }
+  }
+}
+
+function declaredValues(node: RuntimeRecord): RuntimeValue[] {
+  const values: RuntimeValue[] = isRuntimeArray(node.enum) ? [...node.enum] : [];
+  if (node.const !== undefined) values.push(node.const);
+  return values;
+}
+
+function scanValues(scan: NamingScan, node: RuntimeRecord, at: string): void {
+  for (const value of declaredValues(node)) {
+    if (!isString(value) || OPTION_VALUE.test(value)) continue;
+    if (ALLOWED_VALUES.has(scan.tool + ":" + at + "=" + value)) continue;
+    scan.violations.push(scan.tool + ": value " + at + "=" + JSON.stringify(value));
+  }
+}
+
+function scanSubschemas(scan: NamingScan, node: RuntimeRecord, at: string): void {
+  for (const key of NESTED_SCHEMA_KEYS) scan.visit(node[key], key === "items" ? at + "[]" : at);
+  for (const key of SCHEMA_LIST_KEYS) scan.visit(node[key], at);
+  for (const key of SCHEMA_MAP_KEYS) {
+    const entries = node[key];
+    if (isRuntimeRecord(entries)) for (const child of Object.values(entries)) scan.visit(child, at);
+  }
+}
+
 export function namingViolations(tool: string, schema: RuntimeValue): string[] {
-  const violations: string[] = [];
-  const visit = (node: RuntimeValue, at: string): void => {
+  const scan: NamingScan = { tool, violations: [], visit: visitSchema };
+  function visitSchema(node: RuntimeValue, at: string): void {
     if (Array.isArray(node)) {
-      for (const item of node) visit(item, at);
+      for (const item of node) {
+        const child: unknown = item;
+        visitSchema(child, at);
+      }
       return;
     }
-    if (!isJsonRecord(node)) return;
-    const properties = node.properties;
-    if (isJsonRecord(properties)) {
-      for (const [key, child] of Object.entries(properties)) {
-        const childPath = at ? at + "." + key : key;
-        if (!SNAKE_KEY.test(key)) violations.push(tool + ": property " + childPath);
-        if (!PASS_THROUGH_SUBTREES.has(tool + ":" + childPath)) visit(child, childPath);
-      }
-    }
-    if (Array.isArray(node.required)) {
-      for (const key of node.required) {
-        if (isString(key) && !SNAKE_KEY.test(key)) {
-          violations.push(tool + ": required " + (at ? at + "." : "") + key);
-        }
-      }
-    }
-    const values = Array.isArray(node.enum) ? [...node.enum] : [];
-    if (node.const !== undefined) values.push(node.const);
-    for (const value of values) {
-      if (!isString(value) || OPTION_VALUE.test(value)) continue;
-      if (ALLOWED_VALUES.has(tool + ":" + at + "=" + value)) continue;
-      violations.push(tool + ": value " + at + "=" + JSON.stringify(value));
-    }
-    for (const key of NESTED_SCHEMA_KEYS) visit(node[key], key === "items" ? at + "[]" : at);
-    for (const key of SCHEMA_LIST_KEYS) visit(node[key], at);
-    for (const key of SCHEMA_MAP_KEYS) {
-      const entries = node[key];
-      if (isJsonRecord(entries)) for (const child of Object.values(entries)) visit(child, at);
-    }
-  };
-  visit(schema, "");
-  return violations;
+    if (!isRuntimeRecord(node)) return;
+    scanProperties(scan, node, at);
+    scanRequired(scan, node, at);
+    scanValues(scan, node, at);
+    scanSubschemas(scan, node, at);
+  }
+  visitSchema(schema, "");
+  return scan.violations;
 }
 
 async function collect() {
@@ -175,11 +211,12 @@ test("every tool parameter name and option value is snake_case", async () => {
 test("the checker flags an injected camelCase key, required name and value", async () => {
   const { tools } = await collected;
   const original = tools.get_search_content?.parameters;
-  assert.ok(isJsonRecord(original), "get_search_content schema missing");
-  const copy = structuredClone(original);
+  assert.ok(isRuntimeRecord(original), "get_search_content schema missing");
+  const copy = jsonObjectOf(parseJsonValue(JSON.stringify(original)));
+  assert.ok(copy);
   assert.deepEqual(namingViolations("get_search_content", copy), []);
-  const properties = copy.properties;
-  assert.ok(isJsonRecord(properties));
+  const properties = jsonObjectOf(copy.properties);
+  assert.ok(properties);
   properties.responseId = { type: "string" };
   copy.required = ["responseId"];
   properties.find_mode = { enum: ["exact", "caseInsensitive"] };

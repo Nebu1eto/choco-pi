@@ -1,5 +1,4 @@
-import { access, mkdir, realpath, writeFile } from "node:fs/promises";
-import { arch } from "node:os";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   createExtensionRuntime,
@@ -15,12 +14,13 @@ import {
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonObject,
   type JsonValue,
 } from "../../src/json.ts";
 import { unregisterFixture } from "../desktop.ts";
 import { buildFixture, fixtureApps } from "../fixture/build.ts";
-import { socketBusy } from "../preflight.ts";
+import { preflightProblemText, runnerPreflight } from "./runner-checks.ts";
 import { parseScreens, type Screen } from "./displays-score.ts";
 import { FixtureSet, frontApp, sweepFixtureProcesses, type FrontApp } from "./fixtures.ts";
 import { GuardProxy } from "./guard-proxy.ts";
@@ -38,7 +38,6 @@ import {
   type SpacesState,
 } from "./offspace-score.ts";
 import { checkHelper } from "./scenarios.ts";
-import { isMainHelper } from "./score.ts";
 import { sanitize } from "./ts-layer.ts";
 import { RequestLog, Wire } from "./wire.ts";
 
@@ -85,22 +84,13 @@ function parse(argv: string[]): Options {
   };
 }
 
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function createContext(cwd: string): Promise<ExtensionContext> {
   const runtime = await ModelRuntime.create({
     credentials: {
-      read: async () => undefined,
-      list: async () => [],
-      modify: async () => undefined,
-      delete: async () => undefined,
+      read: () => Promise.resolve(undefined),
+      list: () => Promise.resolve([]),
+      modify: () => Promise.resolve(undefined),
+      delete: () => Promise.resolve(undefined),
     },
     modelsPath: null,
     allowModelNetwork: false,
@@ -168,7 +158,7 @@ async function loadTs(
   const run = async <T>(call: () => Promise<AgentToolResult<T>>): Promise<Outcome> => {
     try {
       const result = await call();
-      const parsed: JsonValue = JSON.parse(JSON.stringify(result.details ?? null));
+      const parsed: unknown = JSON.parse(JSON.stringify(result.details ?? null));
       const text = result.content
         .flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("\n");
@@ -336,17 +326,7 @@ class Run {
       ? spacesUnchangedCheck(step + ": every display's current Space unchanged", baseline, state)
       : { name: step + ": baseline", ok: false };
     checks.push(spaces);
-    const front = await frontApp();
-    const frontOk = front?.pid !== undefined && front.pid === this.frontBefore?.pid;
-    checks.push({
-      name: step + ": frontmost pid unchanged",
-      ok: frontOk,
-      detail: {
-        before: this.frontBefore?.pid ?? null,
-        after: front?.pid ?? null,
-        fixtureFrontPid: state?.frontPid ?? null,
-      },
-    });
+    const frontOk = await this.frontUnchanged(checks, step, state);
     const activations = frontmostRows(await this.allRows());
     checks.push({
       name: step + ": no fixture frontmost row",
@@ -362,6 +342,25 @@ class Run {
     return state;
   }
 
+  async frontUnchanged(
+    checks: Check[],
+    step: string,
+    state: SpacesState | undefined,
+  ): Promise<boolean> {
+    const front = await frontApp();
+    const frontOk = front?.pid !== undefined && front.pid === this.frontBefore?.pid;
+    checks.push({
+      name: step + ": frontmost pid unchanged",
+      ok: frontOk,
+      detail: {
+        before: this.frontBefore?.pid ?? null,
+        after: front?.pid ?? null,
+        fixtureFrontPid: state?.frontPid ?? null,
+      },
+    });
+    return frontOk;
+  }
+
   expect(checks: Check[], name: string, ok: boolean, detail?: JsonObject): void {
     checks.push(detail ? { name, ok, detail } : { name, ok });
     if (!ok) throw new StepFailed(name);
@@ -370,7 +369,7 @@ class Run {
   async moveOffSpace(label: string): Promise<void> {
     await this.fixtures.trigger(".cu-space-" + label, "auto\n");
     const moved = await this.fixtures.waitFor(label, (row) => row.event === "spaceMove", 4_000);
-    if (!moved || moved.moved !== true || moved.space === -1)
+    if (moved?.moved !== true || moved.space === -1)
       throw new Skip(
         "no desktop Space of display " +
           this.screen.id +
@@ -384,7 +383,7 @@ class Run {
   async launchedOffSpace(label: string): Promise<number> {
     const pid = await this.launch(label, { CU_FIXTURE_SPACE: "auto" });
     const moved = await this.fixtures.waitFor(label, (row) => row.event === "spaceMove", 4_000);
-    if (!moved || moved.moved !== true || moved.space === -1)
+    if (moved?.moved !== true || moved.space === -1)
       throw new Skip(
         "no desktop Space of display " +
           this.screen.id +
@@ -433,8 +432,18 @@ async function scenario(
   }
 }
 
-async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void> {
-  const pid = await run.launch("seen");
+interface Stage {
+  run: Run;
+  checks: Check[];
+  notes: JsonObject;
+}
+
+function rootJson(root: JsonObject | undefined): JsonObject {
+  return { root: root ? (sanitize(root) ?? null) : null };
+}
+
+async function seenWhileShown(stage: Stage, pid: number): Promise<void> {
+  const { run, checks, notes } = stage;
   run.baseline = await run.spaces("seen");
   notes.baseline = run.baseline
     ? {
@@ -454,6 +463,10 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
     "seen.0 listed on screen while shown",
     visibleRoot?.isOnscreen === true && visibleRoot.off_space === undefined,
   );
+}
+
+async function seenReadOffSpace(stage: Stage, pid: number): Promise<JsonObject | undefined> {
+  const { run, checks, notes } = stage;
   await run.moveOffSpace("seen");
   await run.guard(checks, "seen", "seen.1 moved off-Space");
   const found = await run.ts.find(pid);
@@ -463,10 +476,15 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
     checks,
     "seen.2 find_roots lists it off_space, not on screen, readable",
     root?.off_space === true && root.isOnscreen === false && root.off_space_access === "readable",
-    { root: root ? (sanitize(root) ?? null) : null },
+    rootJson(root),
   );
   await run.guard(checks, "seen", "seen.2 find_roots");
-  const observed = await run.ts.observe(String(root?.windowRef));
+  return root;
+}
+
+async function seenObserve(stage: Stage, root: JsonObject | undefined): Promise<Outcome> {
+  const { run, checks, notes } = stage;
+  const observed = await run.ts.observe(jsonText(root?.windowRef));
   notes.observe = reduce(observed);
   const offSpace = observed.details?.off_space;
   run.expect(
@@ -476,6 +494,11 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
     { error: observed.error ?? null },
   );
   await run.guard(checks, "seen", "seen.3 observe_ui");
+  return observed;
+}
+
+async function seenPress(stage: Stage, observed: Outcome): Promise<void> {
+  const { run, checks, notes } = stage;
   const increment = nodeOf(observed, "cu-increment");
   const field = nodeOf(observed, "cu-field");
   const stateId = stateIdOf(observed);
@@ -485,7 +508,7 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
     isString(increment?.ref) && isString(field?.ref) && stateId !== undefined,
   );
   const pressed = await run.ts.act(String(stateId), [
-    { action: "click", ref: String(increment?.ref) },
+    { action: "click", ref: jsonText(increment?.ref) },
   ]);
   notes.press = reduce(pressed);
   await pause(400);
@@ -497,11 +520,15 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
     { error: pressed.error ?? null, increments: countEvents(afterPress, "increment") },
   );
   await run.guard(checks, "seen", "seen.4 press");
-  const again = await run.ts.observe(String(root?.windowRef));
+}
+
+async function seenSetText(stage: Stage, root: JsonObject | undefined): Promise<void> {
+  const { run, checks, notes } = stage;
+  const again = await run.ts.observe(jsonText(root?.windowRef));
   const setState = stateIdOf(again);
   const setField = nodeOf(again, "cu-field");
   const set = await run.ts.act(String(setState), [
-    { action: "setText", ref: String(setField?.ref), text: SET_TEXT },
+    { action: "setText", ref: jsonText(setField?.ref), text: SET_TEXT },
   ]);
   notes.setText = reduce(set);
   await pause(400);
@@ -516,13 +543,18 @@ async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void>
   );
 }
 
-async function never(
-  run: Run,
-  checks: Check[],
-  notes: JsonObject,
-  extendedUsable: boolean,
-): Promise<void> {
-  const pid = await run.launchedOffSpace("never");
+async function seen(run: Run, checks: Check[], notes: JsonObject): Promise<void> {
+  const stage: Stage = { run, checks, notes };
+  const pid = await run.launch("seen");
+  await seenWhileShown(stage, pid);
+  const root = await seenReadOffSpace(stage, pid);
+  const observed = await seenObserve(stage, root);
+  await seenPress(stage, observed);
+  await seenSetText(stage, root);
+}
+
+async function neverStandard(stage: Stage, pid: number): Promise<JsonObject | undefined> {
+  const { run, checks, notes } = stage;
   await run.guard(checks, "never", "never.0 launched off-Space");
   await run.ts.configure({});
   const found = await run.ts.find(pid);
@@ -534,10 +566,10 @@ async function never(
     root?.off_space === true &&
       root.isOnscreen === false &&
       root.off_space_access === "needs_discovery",
-    { root: root ? (sanitize(root) ?? null) : null },
+    rootJson(root),
   );
   await run.guard(checks, "never", "never.1 find_roots");
-  const refused = await run.ts.observe(String(root?.windowRef));
+  const refused = await run.ts.observe(jsonText(root?.windowRef));
   notes.observeStandard = reduce(refused);
   run.expect(
     checks,
@@ -551,12 +583,13 @@ async function never(
     "never.2 standard mode never activated the app",
     countEvents(await run.fixtures.rows("never"), "appActive") === 0,
   );
-  if (!extendedUsable)
-    throw new Skip(
-      "the helper reports no discovery activation or no extended delivery; the extended half was not run",
-    );
+  return root;
+}
+
+async function neverDiscover(stage: Stage, root: JsonObject | undefined): Promise<Outcome> {
+  const { run, checks, notes } = stage;
   await run.ts.configure({ background_delivery: "extended" });
-  const observed = await run.ts.observe(String(root?.windowRef));
+  const observed = await run.ts.observe(jsonText(root?.windowRef));
   notes.observeExtended = reduce(observed);
   const offSpace = observed.details?.off_space;
   run.expect(
@@ -575,6 +608,11 @@ async function never(
     { appActive: countEvents(afterDiscovery, "appActive"), last: lastActivation(afterDiscovery) },
   );
   await run.guard(checks, "never", "never.3 extended observe_ui");
+  return observed;
+}
+
+async function neverClick(stage: Stage, observed: Outcome): Promise<void> {
+  const { run, checks, notes } = stage;
   const custom = centreOf(nodeOf(observed, "cu-custom-view"));
   const stateId = stateIdOf(observed);
   run.expect(
@@ -601,10 +639,14 @@ async function never(
     lastActivation(afterClick) === "appInactive",
   );
   await run.guard(checks, "never", "never.4 coordinate click");
-  const again = await run.ts.observe(String(root?.windowRef));
+}
+
+async function neverType(stage: Stage, root: JsonObject | undefined): Promise<void> {
+  const { run, checks, notes } = stage;
+  const again = await run.ts.observe(jsonText(root?.windowRef));
   const field = nodeOf(again, "cu-field");
   const typed = await run.ts.act(String(stateIdOf(again)), [
-    { action: "typeText", ref: String(field?.ref), text: TYPED },
+    { action: "typeText", ref: jsonText(field?.ref), text: TYPED },
   ]);
   notes.typeText = reduce(typed);
   await pause(600);
@@ -619,9 +661,26 @@ async function never(
   await run.guard(checks, "never", "never.5 type_text");
 }
 
-async function blocked(run: Run, checks: Check[], notes: JsonObject): Promise<void> {
-  const pid = await run.launchedOffSpace("blocked");
-  await run.guard(checks, "blocked", "blocked.0 launched off-Space");
+async function never(
+  run: Run,
+  checks: Check[],
+  notes: JsonObject,
+  extendedUsable: boolean,
+): Promise<void> {
+  const stage: Stage = { run, checks, notes };
+  const pid = await run.launchedOffSpace("never");
+  const root = await neverStandard(stage, pid);
+  if (!extendedUsable)
+    throw new Skip(
+      "the helper reports no discovery activation or no extended delivery; the extended half was not run",
+    );
+  const observed = await neverDiscover(stage, root);
+  await neverClick(stage, observed);
+  await neverType(stage, root);
+}
+
+async function blockedWireLook(stage: Stage): Promise<void> {
+  const { run, checks, notes } = stage;
   const windowId = run.windowNumber(await run.fixtures.rows("blocked"));
   run.expect(checks, "blocked.0 the fixture reported its window number", windowId !== undefined);
   const { reply } = await run.wire.send("look", {
@@ -640,6 +699,14 @@ async function blocked(run: Run, checks: Check[], notes: JsonObject): Promise<vo
     { code: error?.code ?? null },
   );
   await run.guard(checks, "blocked", "blocked.1 wire look");
+}
+
+function refusedAsBlocked(error: string | undefined): boolean {
+  return (error ?? "").includes("app_blocked") || (error ?? "").includes("not allowed to operate");
+}
+
+async function blockedTsLayer(stage: Stage, pid: number): Promise<void> {
+  const { run, checks, notes } = stage;
   await run.ts.configure({ blocked_apps: [TARGET_BUNDLE], background_delivery: "extended" });
   const before = run.tsRows("look").length;
   const found = await run.ts.find(pid);
@@ -649,23 +716,27 @@ async function blocked(run: Run, checks: Check[], notes: JsonObject): Promise<vo
     checks,
     "blocked.2 find_roots flags it blocked and off_space, with no accessibility read",
     root?.blocked === true && root.off_space === true && root.off_space_access === "unchecked",
-    { root: root ? (sanitize(root) ?? null) : null },
+    rootJson(root),
   );
-  const observed = await run.ts.observe(String(root?.windowRef));
+  const observed = await run.ts.observe(jsonText(root?.windowRef));
   notes.observe = reduce(observed);
-  run.expect(
-    checks,
-    "blocked.3 observe_ui refused",
-    (observed.error ?? "").includes("app_blocked") ||
-      (observed.error ?? "").includes("not allowed to operate"),
-    { error: observed.error ?? null },
-  );
+  run.expect(checks, "blocked.3 observe_ui refused", refusedAsBlocked(observed.error), {
+    error: observed.error ?? null,
+  });
   run.expect(
     checks,
     "blocked.3 no look request reached the helper",
     run.tsRows("look").length === before,
   );
   await run.guard(checks, "blocked", "blocked.3 observe_ui");
+}
+
+async function blocked(run: Run, checks: Check[], notes: JsonObject): Promise<void> {
+  const stage: Stage = { run, checks, notes };
+  const pid = await run.launchedOffSpace("blocked");
+  await run.guard(checks, "blocked", "blocked.0 launched off-Space");
+  await blockedWireLook(stage);
+  await blockedTsLayer(stage, pid);
   run.expect(
     checks,
     "blocked.4 the app was never activated",
@@ -673,28 +744,7 @@ async function blocked(run: Run, checks: Check[], notes: JsonObject): Promise<vo
   );
 }
 
-async function foreground(
-  run: Run,
-  checks: Check[],
-  notes: JsonObject,
-  capable: boolean,
-): Promise<void> {
-  if (!capable)
-    throw new Skip(
-      "the helper reports no off-Space capability; the granted foreground step is not run, because such a helper would activate the target and switch the user's Space",
-    );
-  if (!run.fixtures.instances.has("seen")) throw new Skip("the seen fixture did not run");
-  const pid = run.fixtures.pid("seen");
-  await run.guard(checks, "seen", "foreground.0 before");
-  const windowId = run.windowNumber(await run.fixtures.rows("seen"));
-  await run.ts.reset();
-  const look = await run.wire.send("look", {
-    windowId: windowId ?? 0,
-    includeImage: false,
-    readText: "never",
-  });
-  const result = isJsonObject(look.reply.result) ? look.reply.result : undefined;
-  const outline = result?.outline;
+function incrementRefOf(outline: JsonValue | undefined): string | undefined {
   let incrementRef: string | undefined;
   const queue: JsonValue[] = outline === undefined ? [] : [outline];
   while (queue.length > 0) {
@@ -703,41 +753,75 @@ async function foreground(
     if (node.identifier === "cu-increment" && isString(node.ref)) incrementRef = node.ref;
     if (Array.isArray(node.children)) queue.push(...node.children);
   }
+  return incrementRef;
+}
+
+interface WireTarget {
+  result: JsonObject | undefined;
+  incrementRef: string | undefined;
+}
+
+async function foregroundWireLook(stage: Stage): Promise<WireTarget> {
+  const { run, checks } = stage;
+  const windowId = run.windowNumber(await run.fixtures.rows("seen"));
+  await run.ts.reset();
+  const look = await run.wire.send("look", {
+    windowId: windowId ?? 0,
+    includeImage: false,
+    readText: "never",
+  });
+  const result = isJsonObject(look.reply.result) ? look.reply.result : undefined;
+  const incrementRef = incrementRefOf(result?.outline);
   run.expect(
     checks,
     "foreground.1 wire look of the off-Space window",
     look.reply.ok === true && isString(result?.lookId) && incrementRef !== undefined,
   );
+  return { result, incrementRef };
+}
+
+function wireActNote(reply: JsonObject, error: JsonObject | undefined): JsonObject {
+  return {
+    ok: reply.ok ?? null,
+    code: error?.code ?? null,
+    inputSent: error?.inputSent ?? null,
+    activationAttempted: error?.activationAttempted ?? null,
+  };
+}
+
+async function foregroundWireAct(stage: Stage, pid: number, target: WireTarget): Promise<void> {
+  const { run, checks, notes } = stage;
+  const { reply } = await run.wire.send("act", {
+    ...run.wire.actEnvelope(15_000),
+    lookId: jsonText(target.result?.lookId),
+    pid,
+    action: "press",
+    target: { ref: String(target.incrementRef) },
+    params: { delivery: "hid" },
+    policy: "foreground",
+    foregroundGrant: true,
+  });
+  const error = isJsonObject(reply.error) ? reply.error : undefined;
+  notes.wireAct = wireActNote(reply, error);
+  run.expect(
+    checks,
+    "foreground.2 granted foreground act refused off_space_foreground with no input",
+    reply.ok === false &&
+      error?.code === "off_space_foreground" &&
+      error.inputSent === false &&
+      error.activationAttempted === false,
+    { code: error?.code ?? null },
+  );
+}
+
+async function foregroundRefused(stage: Stage, pid: number): Promise<void> {
+  const { run, checks } = stage;
+  const target = await foregroundWireLook(stage);
   const increments = countEvents(await run.fixtures.rows("seen"), "increment");
   const claim = await run.wire.send("claim", { session: { ...run.wire.session } });
   run.expect(checks, "foreground.2 claim", claim.reply.ok === true);
   try {
-    const { reply } = await run.wire.send("act", {
-      ...run.wire.actEnvelope(15_000),
-      lookId: String(result?.lookId),
-      pid,
-      action: "press",
-      target: { ref: String(incrementRef) },
-      params: { delivery: "hid" },
-      policy: "foreground",
-      foregroundGrant: true,
-    });
-    const error = isJsonObject(reply.error) ? reply.error : undefined;
-    notes.wireAct = {
-      ok: reply.ok ?? null,
-      code: error?.code ?? null,
-      inputSent: error?.inputSent ?? null,
-      activationAttempted: error?.activationAttempted ?? null,
-    };
-    run.expect(
-      checks,
-      "foreground.2 granted foreground act refused off_space_foreground with no input",
-      reply.ok === false &&
-        error?.code === "off_space_foreground" &&
-        error.inputSent === false &&
-        error.activationAttempted === false,
-      { code: error?.code ?? null },
-    );
+    await foregroundWireAct(stage, pid, target);
   } finally {
     await run.wire
       .send("release", { session: { ...run.wire.session } }, { timeoutMs: 3_000 })
@@ -751,10 +835,20 @@ async function foreground(
     countEvents(rows, "increment") === increments && countEvents(rows, "appActive") === 0,
   );
   await run.guard(checks, "seen", "foreground.2 wire act");
+}
+
+function foregroundActCount(run: Run): number {
+  return run
+    .tsRows("act")
+    .filter((row) => row.policy === "foreground" || row.foregroundGrant === true).length;
+}
+
+async function foregroundGranted(stage: Stage, pid: number): Promise<void> {
+  const { run, checks, notes } = stage;
   await run.ts.configure({ foreground_grant: [TARGET_BUNDLE] });
   const found = await run.ts.find(pid);
   const root = rootOf(found, pid);
-  const observed = await run.ts.observe(String(root?.windowRef));
+  const observed = await run.ts.observe(jsonText(root?.windowRef));
   const custom = centreOf(nodeOf(observed, "cu-custom-view"));
   run.expect(
     checks,
@@ -762,10 +856,7 @@ async function foreground(
     !observed.error && custom !== undefined,
     { error: observed.error ?? null },
   );
-  const foregroundActs = (): number =>
-    run.tsRows("act").filter((row) => row.policy === "foreground" || row.foregroundGrant === true)
-      .length;
-  const before = foregroundActs();
+  const before = foregroundActCount(run);
   const clicked = await run.ts.act(String(stateIdOf(observed)), [
     { action: "click", x: custom?.x ?? 0, y: custom?.y ?? 0 },
   ]);
@@ -774,8 +865,8 @@ async function foreground(
   run.expect(
     checks,
     "foreground.3 act_ui with a grant sent no foreground act and no focus request",
-    foregroundActs() === before && run.tsRows("focusWindow").length === 0,
-    { foregroundActs: foregroundActs() - before },
+    foregroundActCount(run) === before && run.tsRows("focusWindow").length === 0,
+    { foregroundActs: foregroundActCount(run) - before },
   );
   run.expect(
     checks,
@@ -783,6 +874,218 @@ async function foreground(
     countEvents(await run.fixtures.rows("seen"), "appActive") === 0,
   );
   await run.guard(checks, "seen", "foreground.3 act_ui with a grant");
+}
+
+async function foreground(
+  run: Run,
+  checks: Check[],
+  notes: JsonObject,
+  capable: boolean,
+): Promise<void> {
+  if (!capable)
+    throw new Skip(
+      "the helper reports no off-Space capability; the granted foreground step is not run, because such a helper would activate the target and switch the user's Space",
+    );
+  if (!run.fixtures.instances.has("seen")) throw new Skip("the seen fixture did not run");
+  const stage: Stage = { run, checks, notes };
+  const pid = run.fixtures.pid("seen");
+  await run.guard(checks, "seen", "foreground.0 before");
+  await foregroundRefused(stage, pid);
+  await foregroundGranted(stage, pid);
+}
+
+async function startupProblem(options: Options, summaryPath: string): Promise<string | undefined> {
+  const failure = await runnerPreflight(options, summaryPath);
+  return failure ? preflightProblemText(failure, "the off-Space check") : undefined;
+}
+
+function frontJson(front: FrontApp | undefined): JsonObject | null {
+  return front ? { pid: front.pid ?? null, bundleId: front.bundleId ?? null } : null;
+}
+
+interface Capability {
+  capable: boolean;
+  extendedUsable: boolean;
+}
+
+function diagnosticsPart(diagnostics: JsonValue | undefined, key: string): JsonObject | undefined {
+  if (!isJsonObject(diagnostics)) return undefined;
+  const part = diagnostics[key];
+  return isJsonObject(part) ? part : undefined;
+}
+
+async function readCapability(wire: Wire, summary: JsonObject): Promise<Capability> {
+  const diagnostics = (await wire.send("diagnostics", {}, { timeoutMs: 3_000 })).reply.result;
+  const offSpace = diagnosticsPart(diagnostics, "offSpace");
+  const extended = diagnosticsPart(diagnostics, "extendedDelivery");
+  summary.offSpaceCapability = offSpace ? (sanitize(offSpace) ?? null) : null;
+  summary.extendedDelivery = extended ? (sanitize(extended) ?? null) : null;
+  const capable = offSpace?.available === true;
+  const extendedUsable =
+    capable && offSpace?.discoveryAvailable === true && extended?.available === true;
+  return { capable, extendedUsable };
+}
+
+async function listScreens(fixtures: FixtureSet, summary: JsonObject): Promise<Screen[]> {
+  await fixtures.launch({
+    label: "screens",
+    role: "target",
+    env: { CU_FIXTURE_SCREENS_ONLY: "1" },
+  });
+  const screensRow = await fixtures.waitFor("screens", (row) => row.event === "screens", 5_000);
+  const screens = parseScreens(screensRow?.screens);
+  summary.screens = screens.map((screen) => ({
+    id: screen.id,
+    name: screen.name,
+    primary: screen.primary,
+  }));
+  return screens;
+}
+
+function chosenScreen(options: Options, screens: Screen[], summary: JsonObject): Screen {
+  if (options.display === undefined)
+    throw new Error(
+      "LIST(pass --display <id> for a display that shows a desktop Space with another desktop Space next to it)",
+    );
+  const screen = screens.find((candidate) => candidate.id === options.display);
+  if (!screen) throw new Error("BLOCKED(unknown display id " + options.display + ")");
+  summary.display = { id: screen.id, name: screen.name };
+  return screen;
+}
+
+type ScenarioBody = (checks: Check[], notes: JsonObject) => Promise<void>;
+
+function skipped(id: string, reason: string): ScenarioResult {
+  return { id, verdict: "SKIP", reason, checks: [], notes: {} };
+}
+
+async function runScenarios(
+  run: Run,
+  steps: [string, ScenarioBody][],
+  results: ScenarioResult[],
+): Promise<void> {
+  for (const [id, body] of steps) {
+    if (id !== "seen" && !run.baseline) {
+      results.push(skipped(id, "no baseline Space state (the seen fixture did not report)"));
+      continue;
+    }
+    results.push(await scenario(id, body));
+    const first = results[0];
+    if (id === "seen" && first?.verdict === "SKIP") {
+      for (const rest of steps.slice(1)) results.push(skipped(rest[0], first.reason ?? "skipped"));
+      return;
+    }
+  }
+}
+
+interface OffSpaceSession {
+  options: Options;
+  helperAppReal: string;
+  log: RequestLog;
+  tsLog: RequestLog;
+  wire: Wire;
+  frontBefore: FrontApp | undefined;
+  fixtures: FixtureSet;
+  proxy: GuardProxy;
+}
+
+interface OffSpaceState {
+  summary: JsonObject;
+  results: ScenarioResult[];
+  listed: Screen[];
+  ts?: TsLayer;
+}
+
+async function runOffSpace(session: OffSpaceSession, state: OffSpaceState): Promise<void> {
+  const { options, log, wire, fixtures, proxy } = session;
+  const { summary } = state;
+  const checked = await checkHelper(options.helperSocket, session.helperAppReal, log);
+  summary.diagnostics = checked.diagnostics ?? null;
+  if (checked.blocked) throw new Error("BLOCKED(" + checked.blocked + ")");
+  const { capable, extendedUsable } = await readCapability(wire, summary);
+  const screens = await listScreens(fixtures, summary);
+  state.listed = screens;
+  const screen = chosenScreen(options, screens, summary);
+  await proxy.start();
+  const ts = await loadTs(
+    proxy.listen,
+    options.helperApp,
+    join(options.out, "agent"),
+    join(options.out, "cwd"),
+  );
+  state.ts = ts;
+  const run = new Run(wire, fixtures, ts, session.tsLog, session.frontBefore, screen);
+  await runScenarios(
+    run,
+    [
+      ["seen", (checks, notes) => seen(run, checks, notes)],
+      ["never", (checks, notes) => never(run, checks, notes, extendedUsable)],
+      ["blocked", (checks, notes) => blocked(run, checks, notes)],
+      ["foreground", (checks, notes) => foreground(run, checks, notes, capable)],
+    ],
+    state.results,
+  );
+}
+
+function offSpaceVerdict(status: string, verdicts: string[]): string {
+  if (status.startsWith("LIST")) return "LIST";
+  if (status !== "complete") return status.startsWith("BLOCKED") ? "BLOCKED" : "FAIL";
+  if (verdicts.includes("FAIL")) return "FAIL";
+  if (verdicts.every((entry) => entry === "SKIP")) return "SKIP";
+  return verdicts.includes("SKIP") ? "PARTIAL" : "PASS";
+}
+
+function scenarioSummary(result: ScenarioResult): JsonObject {
+  return {
+    id: result.id,
+    verdict: result.verdict,
+    reason: result.reason ?? null,
+    firstFailure: result.checks.find((check) => !check.ok)?.name ?? null,
+    checks: result.checks.map((check) => ({ ...check })),
+    notes: result.notes,
+  };
+}
+
+function printOffSpace(state: OffSpaceState, verdict: string): void {
+  for (const result of state.results)
+    console.log(
+      "offspace " +
+        result.id +
+        ": " +
+        result.verdict +
+        (result.reason ? " (" + result.reason + ")" : ""),
+    );
+  if (verdict !== "LIST") return;
+  for (const screen of state.listed)
+    console.log(
+      "  display " +
+        screen.id +
+        " " +
+        screen.name +
+        " at " +
+        screen.bounds.x +
+        "," +
+        screen.bounds.y,
+    );
+}
+
+function initialSummary(
+  options: Options,
+  fixtures: FixtureSet,
+  frontBefore: FrontApp | undefined,
+): JsonObject {
+  const build = fixtures.build;
+  return {
+    startedAt: new Date().toISOString(),
+    helper: { app: options.helperApp, socket: options.helperSocket },
+    fixture: { hash: build.hash, dir: build.dir, logs: fixtures.dir },
+    frontBefore: frontJson(frontBefore),
+    typedText: {
+      setText: SET_TEXT,
+      typeText: TYPED,
+      note: "digits only, so the result does not depend on the keyboard input source",
+    },
+  };
 }
 
 async function main(): Promise<number> {
@@ -793,21 +1096,10 @@ async function main(): Promise<number> {
     console.error("ARGUMENT " + (error instanceof Error ? error.message : String(error)));
     return 2;
   }
-  if (isMainHelper(options.helperApp, options.helperSocket)) {
-    console.error("HELPER_IS_MAIN the off-Space check must not use the main helper app or socket");
-    return 2;
-  }
-  if (process.platform !== "darwin" || arch() !== "arm64") {
-    console.error("ARCH_UNSUPPORTED " + process.platform + "/" + arch());
-    return 2;
-  }
   const summaryPath = join(options.out, "summary.json");
-  if (await exists(summaryPath)) {
-    console.error("OUT_NOT_FRESH " + summaryPath + " exists; choose a new --out");
-    return 2;
-  }
-  if (!(await socketBusy(options.helperSocket))) {
-    console.error("HELPER_SOCKET no daemon listening at " + options.helperSocket);
+  const problem = await startupProblem(options, summaryPath);
+  if (problem) {
+    console.error(problem);
     return 2;
   }
   await mkdir(options.out, { recursive: true });
@@ -821,178 +1113,50 @@ async function main(): Promise<number> {
   await fixtures.prepare();
   const proxy = new GuardProxy(join(options.out, "ts.sock"), options.helperSocket);
   proxy.log = tsLog;
-  const summary: JsonObject = {
-    startedAt: new Date().toISOString(),
-    helper: { app: options.helperApp, socket: options.helperSocket },
-    fixture: { hash: build.hash, dir: build.dir, logs: fixtures.dir },
-    frontBefore: frontBefore
-      ? { pid: frontBefore.pid ?? null, bundleId: frontBefore.bundleId ?? null }
-      : null,
-    typedText: {
-      setText: SET_TEXT,
-      typeText: TYPED,
-      note: "digits only, so the result does not depend on the keyboard input source",
-    },
-  };
-  const results: ScenarioResult[] = [];
-  let listed: Screen[] = [];
+  const summary = initialSummary(options, fixtures, frontBefore);
+  const state: OffSpaceState = { summary, results: [], listed: [] };
+  const { results } = state;
   let status = "complete";
-  let ts: TsLayer | undefined;
   try {
-    const checked = await checkHelper(options.helperSocket, helperAppReal, log);
-    summary.diagnostics = checked.diagnostics ?? null;
-    if (checked.blocked) throw new Error("BLOCKED(" + checked.blocked + ")");
-    const diagnostics = (await wire.send("diagnostics", {}, { timeoutMs: 3_000 })).reply.result;
-    const offSpace =
-      isJsonObject(diagnostics) && isJsonObject(diagnostics.offSpace)
-        ? diagnostics.offSpace
-        : undefined;
-    const extended =
-      isJsonObject(diagnostics) && isJsonObject(diagnostics.extendedDelivery)
-        ? diagnostics.extendedDelivery
-        : undefined;
-    summary.offSpaceCapability = offSpace ? (sanitize(offSpace) ?? null) : null;
-    summary.extendedDelivery = extended ? (sanitize(extended) ?? null) : null;
-    const capable = offSpace?.available === true;
-    const extendedUsable =
-      capable && offSpace?.discoveryAvailable === true && extended?.available === true;
-    await fixtures.launch({
-      label: "screens",
-      role: "target",
-      env: { CU_FIXTURE_SCREENS_ONLY: "1" },
-    });
-    const screensRow = await fixtures.waitFor("screens", (row) => row.event === "screens", 5_000);
-    const screens = parseScreens(screensRow?.screens);
-    listed = screens;
-    summary.screens = screens.map((screen) => ({
-      id: screen.id,
-      name: screen.name,
-      primary: screen.primary,
-    }));
-    if (options.display === undefined)
-      throw new Error(
-        "LIST(pass --display <id> for a display that shows a desktop Space with another desktop Space next to it)",
-      );
-    const screen = screens.find((candidate) => candidate.id === options.display);
-    if (!screen) throw new Error("BLOCKED(unknown display id " + options.display + ")");
-    summary.display = { id: screen.id, name: screen.name };
-    await proxy.start();
-    ts = await loadTs(
-      proxy.listen,
-      options.helperApp,
-      join(options.out, "agent"),
-      join(options.out, "cwd"),
+    await runOffSpace(
+      { options, helperAppReal, log, tsLog, wire, frontBefore, fixtures, proxy },
+      state,
     );
-    const run = new Run(wire, fixtures, ts, tsLog, frontBefore, screen);
-    const steps: [string, (checks: Check[], notes: JsonObject) => Promise<void>][] = [
-      ["seen", (checks, notes) => seen(run, checks, notes)],
-      ["never", (checks, notes) => never(run, checks, notes, extendedUsable)],
-      ["blocked", (checks, notes) => blocked(run, checks, notes)],
-      ["foreground", (checks, notes) => foreground(run, checks, notes, capable)],
-    ];
-    for (const [id, body] of steps) {
-      if (id !== "seen" && !run.baseline) {
-        results.push({
-          id,
-          verdict: "SKIP",
-          reason: "no baseline Space state (the seen fixture did not report)",
-          checks: [],
-          notes: {},
-        });
-        continue;
-      }
-      results.push(await scenario(id, body));
-      if (id === "seen" && results[0]?.verdict === "SKIP") {
-        for (const rest of steps.slice(1))
-          results.push({
-            id: rest[0],
-            verdict: "SKIP",
-            reason: results[0].reason ?? "skipped",
-            checks: [],
-            notes: {},
-          });
-        break;
-      }
-    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof Abort) {
-      const partial = error.partial;
-      if (partial)
-        results.push({
-          id: partial.id,
-          verdict: "FAIL",
-          reason: message,
-          checks: partial.checks,
-          notes: partial.notes,
-        });
-      status = "ABORTED(" + message + ")";
-    } else
-      status =
-        message.startsWith("BLOCKED") || message.startsWith("LIST")
-          ? message
-          : "ABORTED(" + message + ")";
+    const partial = error instanceof Abort ? error.partial : undefined;
+    if (partial)
+      results.push({
+        id: partial.id,
+        verdict: "FAIL",
+        reason: message,
+        checks: partial.checks,
+        notes: partial.notes,
+      });
+    if (error instanceof Abort) status = "ABORTED(" + message + ")";
+    else if (message.startsWith("BLOCKED") || message.startsWith("LIST")) status = message;
+    else status = "ABORTED(" + message + ")";
   } finally {
-    await ts?.reset().catch(() => undefined);
+    await state.ts?.reset().catch(() => undefined);
     await proxy.stop().catch(() => undefined);
     summary.cleanup = await fixtures.quitAll();
     summary.sweptFixturePids = await sweepFixtureProcesses(build);
     await unregisterFixture(build).catch(() => undefined);
-    const frontAfter = await frontApp();
-    summary.frontAfter = frontAfter
-      ? { pid: frontAfter.pid ?? null, bundleId: frontAfter.bundleId ?? null }
-      : null;
+    summary.frontAfter = frontJson(await frontApp());
     summary.forbiddenTsRequests = proxy.blocked.map((entry) => ({ ...entry }));
     await log.flush();
     await tsLog.flush();
   }
-  const verdicts = results.map((result) => result.verdict);
-  const verdict =
-    status !== "complete"
-      ? status.startsWith("LIST")
-        ? "LIST"
-        : status.startsWith("BLOCKED")
-          ? "BLOCKED"
-          : "FAIL"
-      : verdicts.includes("FAIL")
-        ? "FAIL"
-        : verdicts.every((entry) => entry === "SKIP")
-          ? "SKIP"
-          : verdicts.includes("SKIP")
-            ? "PARTIAL"
-            : "PASS";
+  const verdict = offSpaceVerdict(
+    status,
+    results.map((result) => result.verdict),
+  );
   summary.status = status;
   summary.verdict = verdict;
-  summary.scenarios = results.map((result) => ({
-    id: result.id,
-    verdict: result.verdict,
-    reason: result.reason ?? null,
-    firstFailure: result.checks.find((check) => !check.ok)?.name ?? null,
-    checks: result.checks.map((check) => ({ ...check })),
-    notes: result.notes,
-  }));
+  summary.scenarios = results.map(scenarioSummary);
   summary.finishedAt = new Date().toISOString();
   await writeFile(summaryPath, JSON.stringify(summary, null, 2) + "\n");
-  for (const result of results)
-    console.log(
-      "offspace " +
-        result.id +
-        ": " +
-        result.verdict +
-        (result.reason ? " (" + result.reason + ")" : ""),
-    );
-  if (verdict === "LIST")
-    for (const screen of listed)
-      console.log(
-        "  display " +
-          screen.id +
-          " " +
-          screen.name +
-          " at " +
-          screen.bounds.x +
-          "," +
-          screen.bounds.y,
-      );
+  printOffSpace(state, verdict);
   console.log("offspace " + verdict + " " + status + " (" + summaryPath + ")");
   return verdict === "PASS" || verdict === "SKIP" ? 0 : 1;
 }

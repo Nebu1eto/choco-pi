@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { compile } from "@earendil-works/pi-schema";
-import { isJsonRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import {
   defaultMcpConfigPath,
   translateMcpConfig,
@@ -45,16 +45,12 @@ const translatorPath = fileURLToPath(
 );
 
 async function publishedSchemaCheck() {
-  const schema: unknown = JSON.parse(
-    await readFile(
-      new URL(
-        "../node_modules/@earendil-works/pi-coding-agent/schemas/mcp.schema.json",
-        import.meta.url,
-      ),
-      "utf8",
-    ),
+  const schemaUrl = new URL(
+    "../node_modules/@earendil-works/pi-coding-agent/schemas/mcp.schema.json",
+    import.meta.url,
   );
-  assert.ok(isJsonRecord(schema));
+  const schema = jsonObjectOf(parseJsonValue(await readFile(schemaUrl, "utf8")));
+  assert.ok(schema);
   return compile(schema).check;
 }
 

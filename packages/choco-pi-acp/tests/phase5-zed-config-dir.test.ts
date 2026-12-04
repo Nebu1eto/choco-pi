@@ -14,8 +14,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { isBoundaryArray, isBoundaryRecord, isString, parseJsonLine } from "../src/boundary.ts";
+import {
+  type BoundaryValue,
+  isBoundaryArray,
+  isBoundaryRecord,
+  isString,
+  parseJsonLine,
+} from "../src/boundary.ts";
 import { parseZedTasks } from "../src/zed/setup.ts";
+
+type ZedTask = ReturnType<typeof parseZedTasks>[number];
 
 const adapterCli = fileURLToPath(new URL("../bin/choco-pi-acp.ts", import.meta.url));
 
@@ -36,7 +44,9 @@ function runAdapter(
     child.stdout.on("data", (chunk: string) => (stdout += chunk));
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
     child.once("error", reject);
-    child.once("close", (code) => resolveRun({ code, stderr, stdout }));
+    child.once("close", (code) => {
+      resolveRun({ code, stderr, stdout });
+    });
   });
 }
 
@@ -49,42 +59,56 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-test("real Zed CLI targets a resolved isolated config directory for its full lifecycle", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "choco-pi-phase5-zed-config-"));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const relativeConfigDirectory = join("profile", "config");
-  const configDirectory = resolve(await realpath(root), relativeConfigDirectory);
-  const settingsPath = join(configDirectory, "settings.json");
-  const tasksPath = join(configDirectory, "tasks.json");
+type ZedConfigFixture = {
+  root: string;
+  relativeConfigDirectory: string;
+  configDirectory: string;
+  settingsPath: string;
+  tasksPath: string;
+};
 
+type AdapterRun = Awaited<ReturnType<typeof runAdapter>>;
+
+function assertSucceeded(run: AdapterRun): void {
+  assert.equal(run.code, 0, run.stderr || run.stdout);
+}
+
+function chocoPiAgentServer(settings: BoundaryValue): BoundaryValue {
+  const agentServers = isBoundaryRecord(settings) ? settings.agent_servers : undefined;
+  return isBoundaryRecord(agentServers) ? agentServers["choco-pi"] : undefined;
+}
+
+async function assertDryRunLeavesConfigAbsent(fixture: ZedConfigFixture): Promise<void> {
+  const { root, relativeConfigDirectory, configDirectory } = fixture;
   const dryRun = await runAdapter(root, [
     "setup",
     "--dry-run",
     "--zed-config-dir",
     relativeConfigDirectory,
   ]);
-  assert.equal(dryRun.code, 0, dryRun.stderr || dryRun.stdout);
+  assertSucceeded(dryRun);
   assert.match(dryRun.stdout, new RegExp(`Zed config directory: ${configDirectory}`));
-  assert.match(dryRun.stdout, new RegExp(`Zed settings: ${settingsPath}`));
-  assert.match(dryRun.stdout, new RegExp(`Zed tasks: ${tasksPath}`));
+  assert.match(dryRun.stdout, new RegExp(`Zed settings: ${fixture.settingsPath}`));
+  assert.match(dryRun.stdout, new RegExp(`Zed tasks: ${fixture.tasksPath}`));
   assert.equal(await pathExists(configDirectory), false);
 
   const missingDoctor = await runAdapter(root, ["doctor", "--zed-config-dir", configDirectory]);
   assert.equal(missingDoctor.code, 1);
   assert.match(missingDoctor.stdout, /Status: setup required/);
   assert.equal(await pathExists(configDirectory), false);
+}
 
-  const apply = await runAdapter(root, [
+async function assertSetupWritesDefinitions(fixture: ZedConfigFixture): Promise<ZedTask[]> {
+  const apply = await runAdapter(fixture.root, [
     "setup",
     "--apply",
     "--zed-config-dir",
-    relativeConfigDirectory,
+    fixture.relativeConfigDirectory,
   ]);
-  assert.equal(apply.code, 0, apply.stderr || apply.stdout);
-  const settings = parseJsonLine(await readFile(settingsPath, "utf8"));
-  const tasks = parseZedTasks(await readFile(tasksPath, "utf8"));
-  const agentServers = isBoundaryRecord(settings) ? settings.agent_servers : undefined;
-  const chocoPi = isBoundaryRecord(agentServers) ? agentServers["choco-pi"] : undefined;
+  assertSucceeded(apply);
+  const settings = parseJsonLine(await readFile(fixture.settingsPath, "utf8"));
+  const tasks = parseZedTasks(await readFile(fixture.tasksPath, "utf8"));
+  const chocoPi = chocoPiAgentServer(settings);
   assert.equal(isBoundaryRecord(chocoPi) ? chocoPi.type : undefined, "custom");
   const privateTask = tasks.find(
     (task) => task.label === "Choco Pi: Sync Focused Context (No Selection)",
@@ -95,35 +119,43 @@ test("real Zed CLI targets a resolved isolated config directory for its full lif
   assert.equal(privateTaskArgs.includes("--no-selection-text"), true);
   assert.equal(privateTaskArgs.includes("--selection-env"), false);
   assert.deepEqual(privateTask?.env, {});
+  return tasks;
+}
 
+async function assertConflictRequiresReplace(
+  fixture: ZedConfigFixture,
+  tasks: readonly ZedTask[],
+): Promise<void> {
   const conflictingTasks = tasks.map((task) =>
     task.label === "Choco Pi: Sync Focused Context"
       ? { ...task, command: "conflicting-command" }
       : task,
   );
-  await writeFile(tasksPath, `${JSON.stringify(conflictingTasks, null, 2)}\n`);
-  const conflict = await runAdapter(root, [
-    "setup",
-    "--apply",
-    "--zed-config-dir",
-    relativeConfigDirectory,
-  ]);
+  await writeFile(fixture.tasksPath, `${JSON.stringify(conflictingTasks, null, 2)}\n`);
+  const setupArgs = ["setup", "--apply", "--zed-config-dir", fixture.relativeConfigDirectory];
+  const conflict = await runAdapter(fixture.root, setupArgs);
   assert.equal(conflict.code, 1);
   assert.match(conflict.stdout, /Refusing to replace/);
-  const replace = await runAdapter(root, [
+  const replace = await runAdapter(fixture.root, [
     "setup",
     "--apply",
     "--replace",
     "--zed-config-dir",
-    relativeConfigDirectory,
+    fixture.relativeConfigDirectory,
   ]);
-  assert.equal(replace.code, 0, replace.stderr || replace.stdout);
+  assertSucceeded(replace);
+}
 
-  const doctor = await runAdapter(root, ["doctor", "--zed-config-dir", configDirectory]);
-  assert.equal(doctor.code, 0, doctor.stderr || doctor.stdout);
+async function assertDoctorConfigured(fixture: ZedConfigFixture): Promise<void> {
+  const { configDirectory } = fixture;
+  const doctor = await runAdapter(fixture.root, ["doctor", "--zed-config-dir", configDirectory]);
+  assertSucceeded(doctor);
   assert.match(doctor.stdout, /Status: configured/);
   assert.match(doctor.stdout, new RegExp(`Zed config directory: ${configDirectory}`));
+}
 
+async function assertRemoveCleansDefinitions(fixture: ZedConfigFixture): Promise<void> {
+  const { root, configDirectory, settingsPath, tasksPath } = fixture;
   const configuredSettings = await readFile(settingsPath, "utf8");
   const configuredTasks = await readFile(tasksPath, "utf8");
   const removeDryRun = await runAdapter(root, [
@@ -132,25 +164,39 @@ test("real Zed CLI targets a resolved isolated config directory for its full lif
     "--zed-config-dir",
     configDirectory,
   ]);
-  assert.equal(removeDryRun.code, 0, removeDryRun.stderr || removeDryRun.stdout);
+  assertSucceeded(removeDryRun);
   assert.equal(await readFile(settingsPath, "utf8"), configuredSettings);
   assert.equal(await readFile(tasksPath, "utf8"), configuredTasks);
 
   const remove = await runAdapter(root, ["remove", "--apply", "--zed-config-dir", configDirectory]);
-  assert.equal(remove.code, 0, remove.stderr || remove.stdout);
+  assertSucceeded(remove);
   const removedSettings = parseJsonLine(await readFile(settingsPath, "utf8"));
   const removedTasks = parseZedTasks(await readFile(tasksPath, "utf8"));
-  const removedAgentServers = isBoundaryRecord(removedSettings)
-    ? removedSettings.agent_servers
-    : undefined;
-  assert.equal(
-    isBoundaryRecord(removedAgentServers) ? removedAgentServers["choco-pi"] : undefined,
-    undefined,
-  );
+  assert.equal(chocoPiAgentServer(removedSettings), undefined);
   assert.equal(
     removedTasks.some((task) => isString(task.label) && task.label.startsWith("Choco Pi:")),
     false,
   );
+}
+
+test("real Zed CLI targets a resolved isolated config directory for its full lifecycle", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-phase5-zed-config-"));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const relativeConfigDirectory = join("profile", "config");
+  const configDirectory = resolve(await realpath(root), relativeConfigDirectory);
+  const fixture: ZedConfigFixture = {
+    root,
+    relativeConfigDirectory,
+    configDirectory,
+    settingsPath: join(configDirectory, "settings.json"),
+    tasksPath: join(configDirectory, "tasks.json"),
+  };
+
+  await assertDryRunLeavesConfigAbsent(fixture);
+  const tasks = await assertSetupWritesDefinitions(fixture);
+  await assertConflictRequiresReplace(fixture, tasks);
+  await assertDoctorConfigured(fixture);
+  await assertRemoveCleansDefinitions(fixture);
 });
 
 test("Zed config directory validation accepts fresh directories and ordinary files", async (t) => {

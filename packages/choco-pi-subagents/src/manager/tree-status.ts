@@ -30,7 +30,7 @@ export function steer(mgr: ManagerState, id: string, message: string): boolean {
   if (record.session) {
     record.session.steer(message).catch(() => {});
   } else {
-    if (!record.pendingSteers) record.pendingSteers = [];
+    record.pendingSteers ??= [];
     record.pendingSteers.push(message);
   }
   return true;
@@ -89,30 +89,41 @@ export function workflowStepAliasRoot(
   return undefined;
 }
 
-export function resolveMention(mgr: ManagerState, name: string): MentionResolution | undefined {
-  const wanted = name.toLowerCase();
+function answersTo(record: AgentRecord, wanted: string): boolean {
+  return record.handle?.toLowerCase() === wanted || record.alias?.toLowerCase() === wanted;
+}
+
+function liveMentionTarget(mgr: ManagerState, wanted: string): AgentRecord | undefined {
   let fallback: AgentRecord | undefined;
   for (const record of mgr.agents.values()) {
-    if (record.parentAgentId !== undefined) continue;
-    if (record.handle?.toLowerCase() !== wanted && record.alias?.toLowerCase() !== wanted) continue;
-    if (isRunningStatus(record.status) || record.status === "queued")
-      return { kind: "live", record };
+    if (record.parentAgentId !== undefined || !answersTo(record, wanted)) continue;
+    if (isRunningStatus(record.status) || record.status === "queued") return record;
     if (!fallback || record.startedAt > fallback.startedAt) fallback = record;
   }
-  if (fallback) return { kind: "live", record: fallback };
-  const byId = mgr.agents.get(name);
-  if (byId?.parentAgentId === undefined && byId !== undefined)
-    return { kind: "live", record: byId };
+  return fallback;
+}
+
+function tombstoneMentionTarget(mgr: ManagerState, name: string, wanted: string) {
   for (const entry of mgr.tombstones.values()) {
     if (
       entry.handle.toLowerCase() === wanted ||
       entry.alias?.toLowerCase() === wanted ||
       entry.id === name
     ) {
-      return { kind: "tombstone", entry };
+      return entry;
     }
   }
   return undefined;
+}
+
+export function resolveMention(mgr: ManagerState, name: string): MentionResolution | undefined {
+  const wanted = name.toLowerCase();
+  const live = liveMentionTarget(mgr, wanted);
+  if (live) return { kind: "live", record: live };
+  const byId = mgr.agents.get(name);
+  if (byId !== undefined && byId.parentAgentId === undefined) return { kind: "live", record: byId };
+  const entry = tombstoneMentionTarget(mgr, name, wanted);
+  return entry === undefined ? undefined : { kind: "tombstone", entry };
 }
 
 export function dropTombstone(mgr: ManagerState, handle: string): void {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { computeHunkId } from "../profile/extensions/lib/changes/patch.ts";
 import type { ReviewChat, ReviewChatOptions } from "../profile/extensions/review/core/ask.ts";
@@ -23,6 +23,14 @@ import {
   type ReviewViewResult,
 } from "../profile/extensions/review/ui/review-view.ts";
 import { unavailableZentuiLoader } from "./zentui-build.ts";
+import { makeTerminal, makeTui } from "./helpers/host-fixtures.ts";
+import { mountingCustom } from "./test-fixtures.ts";
+
+export function settle<T>(work: () => T): Promise<T> {
+  return new Promise((resolve) => {
+    resolve(work());
+  });
+}
 
 export const NOW = "2026-03-03T02:00:00.000Z";
 
@@ -32,12 +40,99 @@ export const CONFIG: ResolvedReviewConfig = {
   heuristics: { riskPatterns: [], collapsePatterns: [] },
 };
 
-export const PLAIN_THEME =
-  // SAFETY: The fixture supplies every Theme member the review view calls.
-  {
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  } as Theme;
+type ThemeArguments = ConstructorParameters<typeof Theme>;
+
+const PLAIN_FOREGROUND: ThemeArguments[0] = {
+  accent: "",
+  border: "",
+  borderAccent: "",
+  borderMuted: "",
+  success: "",
+  error: "",
+  warning: "",
+  muted: "",
+  dim: "",
+  text: "",
+  thinkingText: "",
+  scrollbarTrack: "",
+  scrollbarThumb: "",
+  searchMatchText: "",
+  userMessageText: "",
+  customMessageText: "",
+  customMessageLabel: "",
+  toolTitle: "",
+  toolOutput: "",
+  mdHeading: "",
+  mdLink: "",
+  mdLinkUrl: "",
+  mdCode: "",
+  mdCodeBlock: "",
+  mdCodeBlockBorder: "",
+  mdQuote: "",
+  mdQuoteBorder: "",
+  mdHr: "",
+  mdListBullet: "",
+  toolDiffAdded: "",
+  toolDiffRemoved: "",
+  toolDiffContext: "",
+  syntaxComment: "",
+  syntaxKeyword: "",
+  syntaxFunction: "",
+  syntaxVariable: "",
+  syntaxString: "",
+  syntaxNumber: "",
+  syntaxType: "",
+  syntaxOperator: "",
+  syntaxPunctuation: "",
+  thinkingOff: "",
+  thinkingMinimal: "",
+  thinkingLow: "",
+  thinkingMedium: "",
+  thinkingHigh: "",
+  thinkingXhigh: "",
+  thinkingMax: "",
+  bashMode: "",
+};
+
+const PLAIN_BACKGROUND: ThemeArguments[1] = {
+  selectedBg: "",
+  searchMatchBg: "",
+  userMessageBg: "",
+  customMessageBg: "",
+  toolPendingBg: "",
+  toolSuccessBg: "",
+  toolErrorBg: "",
+};
+
+const unstyled = (text: string): string => text;
+
+export class StubTheme extends Theme {
+  readonly #paint: (text: string) => string;
+  readonly #embolden: (text: string) => string;
+
+  constructor(
+    paint: (text: string) => string = unstyled,
+    embolden: (text: string) => string = paint,
+  ) {
+    super(PLAIN_FOREGROUND, PLAIN_BACKGROUND, "truecolor");
+    this.#paint = paint;
+    this.#embolden = embolden;
+  }
+
+  override fg(_color: ThemeColor, text: string): string {
+    return this.#paint(text);
+  }
+
+  override bold(text: string): string {
+    return this.#embolden(text);
+  }
+
+  override inverse(text: string): string {
+    return text;
+  }
+}
+
+export const PLAIN_THEME: Theme = new StubTheme();
 
 export function textHunk(path: string, lines: DiffLine[], section = ""): DiffHunk {
   const header = `@@ -1,${lines.filter((line) => line.kind !== "add").length} +1,${lines.filter((line) => line.kind !== "del").length} @@${section ? ` ${section}` : ""}`;
@@ -112,11 +207,11 @@ export type Mounted = {
   savedRecords: ReviewRecord[];
   result: Promise<ReviewViewResult | undefined>;
   closed: Promise<RuntimeValue>;
-  render(width: number): readonly string[];
-  press(...keys: string[]): Promise<void>;
+  render: (width: number) => readonly string[];
+  press: (...keys: string[]) => Promise<void>;
 };
 
-export async function mount(options: {
+export type MountOptions = {
   model: DiffModel;
   record?: ReviewRecord;
   assessments?: DiffAssessment;
@@ -126,55 +221,58 @@ export async function mount(options: {
   spawnEditor?: SpawnEditor;
   theme?: Theme;
   rows?: number;
-}): Promise<Mounted> {
-  let component: Component | undefined;
+};
+
+type MountRecorders = Pick<Mounted, "notifications" | "selects" | "editorTexts" | "savedRecords">;
+
+function settledSignal() {
   let finish: ((value: RuntimeValue) => void) | undefined;
   const settled = new Promise<RuntimeValue>((resolve) => {
     finish = resolve;
   });
-  let ready!: () => void;
-  const isReady = new Promise<void>((resolve) => {
-    ready = resolve;
-  });
-  const notifications: string[] = [];
-  const selects: string[][] = [];
-  const editorTexts: string[] = [];
-  const savedRecords: ReviewRecord[] = [];
-  const host: ReviewViewHost = {
-    custom: async (factory) => {
-      component = await factory(
-        // SAFETY: The fixture supplies every TUI member the review view calls.
-        {
-          terminal: { rows: options.rows ?? 30 },
-          requestRender: () => {},
-          stop: () => {},
-          start: () => {},
-        } as never,
-        options.theme ?? PLAIN_THEME,
-        // SAFETY: The review view does not read key bindings.
-        {} as never,
-        (value) => finish?.(value),
-      );
-      ready();
-      // SAFETY: The view resolves with its own result type.
-      return (await settled) as never;
+  return {
+    settled,
+    finish: (value: RuntimeValue) => {
+      finish?.(value);
     },
-    input: async () => undefined,
-    notify: (message) => notifications.push(message),
-    select: async (_title, choices) => {
-      selects.push(choices);
-      return undefined;
-    },
-    setEditorText: (text) => editorTexts.push(text),
   };
+}
+
+function recordingHost(
+  showView: ReturnType<typeof mountingCustom>,
+  recorders: MountRecorders,
+  finish: (value: RuntimeValue) => void,
+): ReviewViewHost {
+  return {
+    custom: (factory, customOptions) =>
+      showView(factory, customOptions).then((result) => {
+        finish(result);
+        return result;
+      }),
+    input: () => Promise.resolve(undefined),
+    notify: (message) => recorders.notifications.push(message),
+    select: (_title, choices) => {
+      recorders.selects.push(choices);
+      return Promise.resolve(undefined);
+    },
+    setEditorText: (text) => recorders.editorTexts.push(text),
+  };
+}
+
+function reviewViewOptions(
+  options: MountOptions,
+  host: ReviewViewHost,
+  savedRecords: ReviewRecord[],
+): OpenReviewViewOptions {
   const model = options.model;
   const viewOptions: OpenReviewViewOptions = {
     host,
     store: {
-      load: async () => undefined,
-      list: async () => [],
-      save: async (record) => {
+      load: () => Promise.resolve(undefined),
+      list: () => Promise.resolve([]),
+      save: (record) => {
         savedRecords.push(structuredClone(record));
+        return Promise.resolve();
       },
     },
     styler: { fg: (_color, text) => text, inverse: (text) => text },
@@ -190,15 +288,42 @@ export async function mount(options: {
   if (options.pullRequest) viewOptions.pullRequest = options.pullRequest;
   if (options.createReviewChat) viewOptions.createReviewChat = options.createReviewChat;
   if (options.spawnEditor) viewOptions.spawnEditor = options.spawnEditor;
-  const result = openReviewView(viewOptions);
+  return viewOptions;
+}
+
+interface MountedComponentSlot {
+  component?: Component;
+}
+
+export async function mount(options: MountOptions): Promise<Mounted> {
+  const mountedView: MountedComponentSlot = {};
+  const { settled, finish } = settledSignal();
+  let ready!: () => void;
+  const isReady = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const recorders: MountRecorders = {
+    notifications: [],
+    selects: [],
+    editorTexts: [],
+    savedRecords: [],
+  };
+  const showView = mountingCustom({
+    tui: makeTui(makeTerminal({ rows: options.rows ?? 30 })),
+    theme: options.theme ?? PLAIN_THEME,
+    drive: (mountedComponent) => {
+      mountedView.component = mountedComponent;
+      ready();
+    },
+  });
+  const host = recordingHost(showView, recorders, finish);
+  const result = openReviewView(reviewViewOptions(options, host, recorders.savedRecords));
   await isReady;
-  assert.ok(component?.handleInput);
-  const mounted: Mounted = {
+  const component = mountedView.component;
+  assert.ok(component?.handleInput !== undefined);
+  return {
     component,
-    notifications,
-    selects,
-    editorTexts,
-    savedRecords,
+    ...recorders,
     result,
     closed: settled,
     render: (width) => component?.render(width) ?? [],
@@ -209,7 +334,6 @@ export async function mount(options: {
       }
     },
   };
-  return mounted;
 }
 
 export const NASTY = "a\u001b[31mred\u001b]52;c;SGVsbG8=\u0007b\rc\nd\u009be\u202ef";

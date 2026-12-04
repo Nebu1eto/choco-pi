@@ -1,5 +1,4 @@
 import { readFile } from "node:fs/promises";
-import { emitBounded } from "../../bounded-telemetry.ts";
 import { withTimeout } from "../../deadline-utils.ts";
 import { incrementDegradationCount } from "../../degradation-ledger.ts";
 import { hashDiagnosticContent } from "../diagnostic-binding.ts";
@@ -19,158 +18,84 @@ import {
 } from "./diagnostics-store.ts";
 import { isClientAlive } from "./process.ts";
 import {
-  armLateAnswerTelemetry,
   clientRequestPullDiagnostics,
   isPullTimeoutError,
   recordPullFailure,
-  recordPullTimeoutTelemetry,
+  recordPullSkippedForBudget,
+  recordPullTimeout,
 } from "./pull-diagnostics.ts";
 import { safeSendRequest } from "./transport.ts";
 import type { LSPClientState, LSPDiagnostic } from "./types.ts";
 
+interface WorkspaceDiagnosticEntry {
+  filePath: string;
+  diagnostics: LSPDiagnostic[];
+  contentHash?: string;
+}
+
+interface WorkspaceReportItem {
+  uri?: string;
+  kind?: string;
+  resultId?: string;
+  items?: LSPDiagnostic[];
+}
+
+interface WorkspaceDiagnosticReport {
+  items?: WorkspaceReportItem[];
+}
+
+interface WorkspaceItemTarget {
+  uri: string;
+  filePath: string;
+  normalizedPath: string;
+}
+
+interface PullWaitOptions {
+  minVersion?: number;
+  pullOnly?: boolean;
+  pullSettleSource?: "pull" | "pull-warmup";
+}
+
 export async function clientRequestWorkspaceDiagnostics(
   state: LSPClientState,
   budgetMs: number,
-): Promise<
-  | Array<{
-      filePath: string;
-      diagnostics: LSPDiagnostic[];
-      contentHash?: string;
-    }>
-  | undefined
-> {
+): Promise<WorkspaceDiagnosticEntry[] | undefined> {
   if (!isClientAlive(state)) return undefined;
   if (!state.workspaceDiagnosticsSupport.workspaceDiagnostics) return undefined;
-  const previousResultIds = Array.from(state.workspacePullResultCache.values()).map((entry) => ({
-    uri: entry.uri,
-    value: entry.resultId,
-  }));
+  const previousResultIds = cachedWorkspaceResultIds(state);
   if (budgetMs < PULL_MIN_USABLE_BUDGET_MS) {
-    emitBounded(
-      "lsp_pull_skipped_budget_exhausted",
-      `${state.serverId}::${WORKSPACE_PULL_SCOPE}`,
-      {
-        type: "phase",
-        filePath: WORKSPACE_PULL_SCOPE,
-        durationMs: 0,
-        metadata: {
-          identifier: "bare",
-          remainingBudgetMs: budgetMs,
-          server: state.serverId,
-        },
-      },
-      {
-        ledgerKind: "lsp-pull-skipped-budget-exhausted",
-        reason: `workspace pull skipped on ${state.serverId}: budget already exhausted (${budgetMs}ms remaining)`,
-      },
-    );
+    recordPullSkippedForBudget({
+      server: state.serverId,
+      scope: WORKSPACE_PULL_SCOPE,
+      subject: WORKSPACE_PULL_SCOPE,
+      identifier: undefined,
+      budgetMs,
+      label: "workspace pull",
+    });
     return undefined;
   }
-  const workspacePullStartedAt = Date.now();
-  const workspacePullTimeoutMs = Math.max(1, budgetMs);
-  const workspaceRequestPromise = safeSendRequest<{
-    items?: Array<{
-      uri?: string;
-      kind?: string;
-      resultId?: string;
-      items?: LSPDiagnostic[];
-    }>;
-  }>(state.connection, "workspace/diagnostic", { previousResultIds });
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(1, budgetMs);
+  const requestPromise = safeSendRequest<WorkspaceDiagnosticReport>(
+    state.connection,
+    "workspace/diagnostic",
+    { previousResultIds },
+  );
   try {
-    const report = await withTimeout(workspaceRequestPromise, workspacePullTimeoutMs);
+    const report = await withTimeout(requestPromise, timeoutMs);
     if (!report || !Array.isArray(report.items)) return undefined;
-    const out: Array<{
-      filePath: string;
-      diagnostics: LSPDiagnostic[];
-      contentHash?: string;
-    }> = [];
     const fallbackPullDeadline = Date.now() + Math.max(1, budgetMs);
-    for (const item of report.items) {
-      if (!item?.uri) continue;
-      const filePath = uriToPath(item.uri);
-      const normalizedPath = normalizeMapKey(filePath);
-      if (item.kind === "unchanged") {
-        const prior = state.workspacePullResultCache.get(normalizedPath);
-        if (!prior) {
-          const remainingMs = fallbackPullDeadline - Date.now();
-          if (remainingMs <= 0) {
-            incrementDegradationCount({
-              kind: "lsp-pull-unconfirmed",
-              subject: state.serverId,
-              reason:
-                "unchanged report with no workspacePullResultCache basis; the shared fallback-pull deadline was already exhausted by earlier files this sweep",
-            });
-            continue;
-          }
-          const outcome = await clientRequestPullDiagnostics(state, filePath, remainingMs);
-          if (outcome.status === "found") {
-            out.push({
-              filePath,
-              diagnostics: state.documentPullDiagnostics.get(normalizedPath) ?? [],
-              contentHash: state.diagnosticBindings.get(normalizedPath)?.contentHash,
-            });
-          } else if (outcome.status === "unavailable") {
-            incrementDegradationCount({
-              kind: "lsp-pull-unconfirmed",
-              subject: state.serverId,
-              reason:
-                "unchanged report with no workspacePullResultCache basis, and the per-file fallback pull was unavailable",
-            });
-          }
-          continue;
-        }
-        if (item.resultId !== undefined) {
-          state.workspacePullResultCache.set(normalizedPath, {
-            ...prior,
-            resultId: item.resultId,
-          });
-        }
-        out.push({
-          filePath,
-          diagnostics: prior.diagnostics,
-          contentHash: prior.contentHash,
-        });
-        continue;
-      }
-      const diagnostics = normalizeLspDiagnostics(item.items ?? []);
-      let contentHash: string | undefined;
-      try {
-        contentHash = hashDiagnosticContent(await readFile(filePath, "utf-8"));
-      } catch {
-        contentHash = undefined;
-      }
-      if (item.resultId !== undefined) {
-        if (state.workspacePullResultCache.size >= WORKSPACE_PULL_RESULT_CACHE_MAX) {
-          state.workspacePullResultCache.clear();
-        }
-        state.workspacePullResultCache.set(normalizedPath, {
-          uri: item.uri,
-          resultId: item.resultId,
-          diagnostics,
-          contentHash,
-        });
-      } else {
-        state.workspacePullResultCache.delete(normalizedPath);
-      }
-      out.push({ filePath, diagnostics, contentHash });
-    }
-    return out;
+    return await collectWorkspaceItems(state, report.items, fallbackPullDeadline);
   } catch (err) {
-    if (isPullTimeoutError(err, workspacePullTimeoutMs)) {
-      recordPullTimeoutTelemetry({
-        scope: WORKSPACE_PULL_SCOPE,
-        identifier: undefined,
-        effectiveBudgetMs: workspacePullTimeoutMs,
-        hadPreviousResultId: previousResultIds.length > 0,
-        elapsedMs: Date.now() - workspacePullStartedAt,
-        server: state.serverId,
-      });
-      armLateAnswerTelemetry({
-        requestPromise: workspaceRequestPromise,
+    if (isPullTimeoutError(err, timeoutMs)) {
+      recordPullTimeout({
+        requestPromise,
         scope: WORKSPACE_PULL_SCOPE,
         identifier: undefined,
         subject: WORKSPACE_PULL_SCOPE,
-        requestStartedAt: workspacePullStartedAt,
+        effectiveBudgetMs: timeoutMs,
+        hadPreviousResultId: previousResultIds.length > 0,
+        requestStartedAt: startedAt,
         server: state.serverId,
       });
     }
@@ -179,105 +104,226 @@ export async function clientRequestWorkspaceDiagnostics(
   }
 }
 
+function cachedWorkspaceResultIds(state: LSPClientState): Array<{ uri: string; value: string }> {
+  return Array.from(state.workspacePullResultCache.values()).map((entry) => ({
+    uri: entry.uri,
+    value: entry.resultId,
+  }));
+}
+
+async function collectWorkspaceItems(
+  state: LSPClientState,
+  items: WorkspaceReportItem[],
+  fallbackPullDeadline: number,
+): Promise<WorkspaceDiagnosticEntry[]> {
+  const entries: WorkspaceDiagnosticEntry[] = [];
+  for (const item of items) {
+    if (!item?.uri) continue;
+    const target = workspaceItemTarget(item.uri);
+    if (item.kind !== "unchanged") {
+      entries.push(await storeFullWorkspaceItem(state, item, target));
+      continue;
+    }
+    const replayed = replayCachedWorkspaceItem(state, item, target);
+    const entry =
+      replayed ?? (await pullUncachedWorkspaceItem(state, target, fallbackPullDeadline));
+    if (entry) entries.push(entry);
+  }
+  return entries;
+}
+
+function workspaceItemTarget(uri: string): WorkspaceItemTarget {
+  const filePath = uriToPath(uri);
+  return { uri, filePath, normalizedPath: normalizeMapKey(filePath) };
+}
+
+function replayCachedWorkspaceItem(
+  state: LSPClientState,
+  item: WorkspaceReportItem,
+  target: WorkspaceItemTarget,
+): WorkspaceDiagnosticEntry | undefined {
+  const prior = state.workspacePullResultCache.get(target.normalizedPath);
+  if (!prior) return undefined;
+  if (item.resultId !== undefined) {
+    state.workspacePullResultCache.set(target.normalizedPath, {
+      ...prior,
+      resultId: item.resultId,
+    });
+  }
+  return {
+    filePath: target.filePath,
+    diagnostics: prior.diagnostics,
+    contentHash: prior.contentHash,
+  };
+}
+
+async function pullUncachedWorkspaceItem(
+  state: LSPClientState,
+  target: WorkspaceItemTarget,
+  fallbackPullDeadline: number,
+): Promise<WorkspaceDiagnosticEntry | undefined> {
+  const remainingMs = fallbackPullDeadline - Date.now();
+  if (remainingMs <= 0) {
+    recordUnconfirmedWorkspacePull(
+      state,
+      "unchanged report with no workspacePullResultCache basis; the shared fallback-pull deadline was already exhausted by earlier files this sweep",
+    );
+    return undefined;
+  }
+  const outcome = await clientRequestPullDiagnostics(state, target.filePath, remainingMs);
+  if (outcome.status === "found") {
+    return {
+      filePath: target.filePath,
+      diagnostics: state.documentPullDiagnostics.get(target.normalizedPath) ?? [],
+      contentHash: state.diagnosticBindings.get(target.normalizedPath)?.contentHash,
+    };
+  }
+  if (outcome.status === "unavailable") {
+    recordUnconfirmedWorkspacePull(
+      state,
+      "unchanged report with no workspacePullResultCache basis, and the per-file fallback pull was unavailable",
+    );
+  }
+  return undefined;
+}
+
+function recordUnconfirmedWorkspacePull(state: LSPClientState, reason: string): void {
+  incrementDegradationCount({ kind: "lsp-pull-unconfirmed", subject: state.serverId, reason });
+}
+
+async function storeFullWorkspaceItem(
+  state: LSPClientState,
+  item: WorkspaceReportItem,
+  target: WorkspaceItemTarget,
+): Promise<WorkspaceDiagnosticEntry> {
+  const diagnostics = normalizeLspDiagnostics(item.items ?? []);
+  const contentHash = await hashFileContent(target.filePath);
+  if (item.resultId !== undefined) {
+    if (state.workspacePullResultCache.size >= WORKSPACE_PULL_RESULT_CACHE_MAX) {
+      state.workspacePullResultCache.clear();
+    }
+    state.workspacePullResultCache.set(target.normalizedPath, {
+      uri: target.uri,
+      resultId: item.resultId,
+      diagnostics,
+      contentHash,
+    });
+  } else {
+    state.workspacePullResultCache.delete(target.normalizedPath);
+  }
+  return { filePath: target.filePath, diagnostics, contentHash };
+}
+
+async function hashFileContent(filePath: string): Promise<string | undefined> {
+  try {
+    return hashDiagnosticContent(await readFile(filePath, "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
 export async function clientWaitForDiagnostics(
   state: LSPClientState,
   filePath: string,
   timeoutMs: number,
-  options: {
-    minVersion?: number;
-    pullOnly?: boolean;
-    pullSettleSource?: "pull" | "pull-warmup";
-  } = {},
+  options: PullWaitOptions = {},
 ): Promise<void> {
   const normalizedPath = normalizeMapKey(filePath);
-  const minVersion = options.minVersion;
-  const pullSettleSource = options.pullSettleSource ?? "pull";
-  const hasFreshDiagnostics = (): boolean =>
-    minVersion === undefined || diagnosticsVersionForPath(state, normalizedPath) > minVersion;
-
-  const isVersionStale = (): boolean => {
-    const cachedVersion = state.diagnosticDocVersions?.get(normalizedPath);
-    if (cachedVersion === undefined) return false;
-    const currentVersion = state.documentVersions?.get(normalizedPath);
-    return currentVersion !== undefined && cachedVersion < currentVersion;
-  };
-
+  const { minVersion } = options;
   if (state.workspaceDiagnosticsSupport.mode === "pull") {
-    const pullSettleStartedAt = Date.now();
-    let outcome = await clientRequestPullDiagnostics(state, filePath, timeoutMs);
-    if (outcome.status === "found") {
-      logTypeScriptPullSettle(
-        state,
-        normalizedPath,
-        Date.now() - pullSettleStartedAt,
-        pullSettleSource,
-      );
-      return;
-    }
-    let sawClean = outcome.status === "clean";
-
-    const strategy = getStrategy(state.serverId, state.launchVariant);
-    const retryBudgetMs =
-      strategy.pullRetryBudgetMs > 0 ? Math.min(timeoutMs, strategy.pullRetryBudgetMs) : 0;
-    const startedAt = Date.now();
-
-    while (outcome.status !== "found" && Date.now() - startedAt < retryBudgetMs) {
-      await new Promise((resolve) => setTimeout(resolve, PULL_DIAGNOSTICS_RETRY_INTERVAL_MS));
-      outcome = await clientRequestPullDiagnostics(
-        state,
-        filePath,
-        Math.max(0, retryBudgetMs - (Date.now() - startedAt)),
-      );
-      if (outcome.status === "clean") sawClean = true;
-    }
-    if (options.pullOnly) {
-      if (outcome.status === "found" || sawClean) {
-        logTypeScriptPullSettle(
-          state,
-          normalizedPath,
-          Date.now() - pullSettleStartedAt,
-          pullSettleSource,
-        );
-      }
-      return;
-    }
-    if (outcome.status === "found" || sawClean) {
-      logTypeScriptPullSettle(
-        state,
-        normalizedPath,
-        Date.now() - pullSettleStartedAt,
-        pullSettleSource,
-      );
-      return;
-    }
+    const settled = await settleThroughPull(
+      state,
+      filePath,
+      timeoutMs,
+      options.pullSettleSource ?? "pull",
+    );
+    if (settled || options.pullOnly) return;
   }
-
   if (
-    hasFreshDiagnostics() &&
-    !isVersionStale() &&
+    hasFreshDiagnostics(state, normalizedPath, minVersion) &&
+    !isDiagnosticVersionStale(state, normalizedPath) &&
     getMergedDiagnosticsForPath(state, normalizedPath).length > 0
   ) {
     return;
   }
+  return waitForPushedDiagnostics(state, normalizedPath, timeoutMs, minVersion);
+}
 
+function hasFreshDiagnostics(
+  state: LSPClientState,
+  normalizedPath: string,
+  minVersion: number | undefined,
+): boolean {
+  return minVersion === undefined || diagnosticsVersionForPath(state, normalizedPath) > minVersion;
+}
+
+function isDiagnosticVersionStale(state: LSPClientState, normalizedPath: string): boolean {
+  const cachedVersion = state.diagnosticDocVersions?.get(normalizedPath);
+  if (cachedVersion === undefined) return false;
+  const currentVersion = state.documentVersions?.get(normalizedPath);
+  return currentVersion !== undefined && cachedVersion < currentVersion;
+}
+
+async function settleThroughPull(
+  state: LSPClientState,
+  filePath: string,
+  timeoutMs: number,
+  settleSource: "pull" | "pull-warmup",
+): Promise<boolean> {
+  const startedAt = Date.now();
+  const settled = await pullUntilSettled(state, filePath, timeoutMs);
+  if (settled) {
+    logTypeScriptPullSettle(state, normalizeMapKey(filePath), Date.now() - startedAt, settleSource);
+  }
+  return settled;
+}
+
+async function pullUntilSettled(
+  state: LSPClientState,
+  filePath: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  let outcome = await clientRequestPullDiagnostics(state, filePath, timeoutMs);
+  if (outcome.status === "found") return true;
+  let sawClean = outcome.status === "clean";
+  const strategy = getStrategy(state.serverId, state.launchVariant);
+  const retryBudgetMs =
+    strategy.pullRetryBudgetMs > 0 ? Math.min(timeoutMs, strategy.pullRetryBudgetMs) : 0;
+  const startedAt = Date.now();
+  while (outcome.status !== "found" && Date.now() - startedAt < retryBudgetMs) {
+    await new Promise((resolve) => setTimeout(resolve, PULL_DIAGNOSTICS_RETRY_INTERVAL_MS));
+    outcome = await clientRequestPullDiagnostics(
+      state,
+      filePath,
+      Math.max(0, retryBudgetMs - (Date.now() - startedAt)),
+    );
+    if (outcome.status === "clean") sawClean = true;
+  }
+  return outcome.status === "found" || sawClean;
+}
+
+function waitForPushedDiagnostics(
+  state: LSPClientState,
+  normalizedPath: string,
+  timeoutMs: number,
+  minVersion: number | undefined,
+): Promise<void> {
   return new Promise<void>((resolve) => {
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
     const onDiagnostics = (fp: string) => {
       if (normalizeMapKey(fp) !== normalizedPath) return;
-      if (!hasFreshDiagnostics() || isVersionStale()) return;
+      if (!hasFreshDiagnostics(state, normalizedPath, minVersion)) return;
+      if (isDiagnosticVersionStale(state, normalizedPath)) return;
       if (debounceTimer) clearTimeout(debounceTimer);
-
-      const strategy = getStrategy(state.serverId, state.launchVariant);
-      const hit = state.pushDiagnosticTimestamps.get(normalizedPath);
-      const timeSincePush = hit ? Date.now() - hit : Infinity;
-      const remaining = Math.max(0, strategy.debounceMs - timeSincePush);
-
-      debounceTimer = setTimeout(() => {
-        state.diagnosticEmitter.off("diagnostics", onDiagnostics);
-        clearTimeout(timeout);
-        resolve();
-      }, remaining);
+      debounceTimer = setTimeout(
+        () => {
+          state.diagnosticEmitter.off("diagnostics", onDiagnostics);
+          clearTimeout(timeout);
+          resolve();
+        },
+        remainingPushDebounceMs(state, normalizedPath),
+      );
     };
 
     state.diagnosticEmitter.on("diagnostics", onDiagnostics);
@@ -288,4 +334,11 @@ export async function clientWaitForDiagnostics(
       resolve();
     }, timeoutMs);
   });
+}
+
+function remainingPushDebounceMs(state: LSPClientState, normalizedPath: string): number {
+  const strategy = getStrategy(state.serverId, state.launchVariant);
+  const hit = state.pushDiagnosticTimestamps.get(normalizedPath);
+  const timeSincePush = hit ? Date.now() - hit : Infinity;
+  return Math.max(0, strategy.debounceMs - timeSincePush);
 }

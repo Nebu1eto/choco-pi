@@ -110,7 +110,7 @@ export default function diagramPolicy(pi: ExtensionAPI): void {
   });
 
   pi.on("context", (event) => {
-    if (!reminderPending) return;
+    if (!reminderPending) return undefined;
     reminderPending = false;
     return {
       messages: [

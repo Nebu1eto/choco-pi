@@ -5,6 +5,21 @@ interface LspSeverityMap {
   [severity: number]: "error" | "warning" | "hint";
 }
 
+interface LspSemanticMap {
+  [severity: number]: "blocking" | "warning";
+}
+
+const SEVERITY_BY_LSP_LEVEL: LspSeverityMap = {
+  1: "error",
+  2: "warning",
+  4: "hint",
+};
+
+const SEMANTIC_BY_LSP_LEVEL: LspSemanticMap = {
+  1: "blocking",
+  2: "warning",
+};
+
 export interface ConvertLspDiagnosticsOptions {
   tool?: string;
   scanOrigin?: string;
@@ -20,13 +35,9 @@ export function convertLspDiagnostics(
   return diags
     .filter((d) => d.range?.start?.line !== undefined)
     .map((d, idx) => {
-      const severityMap: LspSeverityMap = {
-        1: "error",
-        2: "warning",
-        4: "hint",
-      };
-      const severity: "error" | "warning" | "info" | "hint" = severityMap[d.severity] ?? "info";
-      const semantic = d.severity === 1 ? "blocking" : d.severity === 2 ? "warning" : "none";
+      const severity: "error" | "warning" | "info" | "hint" =
+        SEVERITY_BY_LSP_LEVEL[d.severity] ?? "info";
+      const semantic = SEMANTIC_BY_LSP_LEVEL[d.severity] ?? "none";
       const code = String(d.code ?? "unknown");
       const source = d.source ?? tool;
       const hasSuggestion = options.fixSuggestionByIndex?.has(idx) ?? false;

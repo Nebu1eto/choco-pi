@@ -1,13 +1,18 @@
-import type { ProtocolDictionary } from "../../tools/runtime-values.ts";
-import type { RuntimeValue } from "../../tools/runtime-values.ts";
-import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "../../tools/runtime-values.ts";
+import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
+import { isRuntimeNumber, isRuntimeString } from "../../tools/runtime-values.ts";
+import { isObjectRecord, type LspBoundaryValue } from "../runtime-guards.ts";
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { recordDegradationOnce } from "../degradation-ledger.ts";
 import { commitDurableStoreAsync } from "../durable-store.ts";
-import { pmBinary, resolveNodePackageManager, updateArgs } from "../package-manager.ts";
-import { safeSpawnAsync } from "../safe-spawn.ts";
+import {
+  pmBinary,
+  resolveNodePackageManager,
+  updateArgs,
+  type NodePackageManager,
+} from "../package-manager.ts";
+import { safeSpawnAsync, type SpawnResult } from "../safe-spawn.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import {
   getManagedToolsDir,
@@ -77,36 +82,28 @@ export function getManagedToolRefreshStatePath(): string {
   return path.join(getManagedToolsDir(), STATE_FILENAME);
 }
 
-function parseEntry(value: RuntimeValue): ManagedToolRefreshEntry | undefined {
-  if (!value || !isRuntimeObject(value) || Array.isArray(value)) {
-    return undefined;
-  }
-  // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-  const candidate = value as ProtocolDictionary;
-  if (!isRuntimeNumber(candidate.checkedAt)) return undefined;
-  if (!Number.isFinite(candidate.checkedAt)) return undefined;
+function parseEntry(value: LspBoundaryValue): ManagedToolRefreshEntry | undefined {
+  if (!isObjectRecord(value)) return undefined;
+  const { checkedAt, version, failed } = value;
+  if (!isRuntimeNumber(checkedAt) || !Number.isFinite(checkedAt)) return undefined;
   return {
-    checkedAt: candidate.checkedAt,
-    ...(isRuntimeString(candidate.version) && {
-      version: candidate.version,
-    }),
-    ...(candidate.failed === true && { failed: true }),
+    checkedAt,
+    ...(isRuntimeString(version) && { version }),
+    ...(failed === true && { failed: true }),
   };
 }
 
 function parseState(contents: string): ManagedToolRefreshState {
   const parsed: unknown = JSON.parse(contents);
-  if (!parsed || !isRuntimeObject(parsed) || Array.isArray(parsed)) {
+  if (!isObjectRecord(parsed)) {
     throw new Error("refresh-state root is not an object");
   }
-  // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-  const rawTools = (parsed as { tools?: unknown }).tools;
-  if (!rawTools || !isRuntimeObject(rawTools) || Array.isArray(rawTools)) {
+  const rawTools = parsed.tools;
+  if (!isObjectRecord(rawTools)) {
     throw new Error("refresh-state.tools is not an object");
   }
   const tools: Record<string, ManagedToolRefreshEntry> = {};
-  // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-  for (const [toolId, value] of Object.entries(rawTools as ProtocolDictionary)) {
+  for (const [toolId, value] of Object.entries(rawTools)) {
     const entry = parseEntry(value);
     if (entry) tools[toolId] = entry;
   }
@@ -118,16 +115,14 @@ export async function readManagedToolRefreshState(): Promise<ManagedToolRefreshS
   try {
     contents = await fs.readFile(getManagedToolRefreshStatePath(), "utf-8");
   } catch (err) {
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    const code = (err as NodeJS.ErrnoException).code;
+    const code = errorCode(err);
     if (code === "ENOENT") return { status: "empty", state: emptyState() };
     return { status: "unreadable", reason: code ?? "read error" };
   }
   try {
     return { status: "ok", state: parseState(contents) };
   } catch (err) {
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    return { status: "unreadable", reason: (err as Error).message };
+    return { status: "unreadable", reason: errorMessage(err) };
   }
 }
 
@@ -164,13 +159,9 @@ async function writeRefreshStamp(toolId: string, entry: ManagedToolRefreshEntry)
     recordDegradationOnce({
       kind: "managed-tool-refresh",
       subject: toolId,
-      // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-      reason: `stamp write failed: ${(err as Error).message}`,
+      reason: `stamp write failed: ${errorMessage(err)}`,
     });
-    logSessionStart(
-      // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-      `managed-tool-refresh ${toolId}: stamp write failed (${(err as Error).message})`,
-    );
+    logSessionStart(`managed-tool-refresh ${toolId}: stamp write failed (${errorMessage(err)})`);
   }
 }
 
@@ -231,9 +222,8 @@ async function readInstalledVersion(packageName: string): Promise<string | undef
       "utf-8",
     );
     const parsed: unknown = JSON.parse(raw);
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    const version = (parsed as { version?: unknown } | null)?.version;
-    return isRuntimeString(version) ? version : undefined;
+    if (!isObjectRecord(parsed)) return undefined;
+    return isRuntimeString(parsed.version) ? parsed.version : undefined;
   } catch {
     return undefined;
   }
@@ -261,13 +251,41 @@ export interface ManagedToolRefreshOutcome {
   refreshed: ManagedToolRefreshResult[];
 }
 
-async function refreshOne(
+interface RefreshRun {
+  candidate: RefreshCandidate;
+  now: number;
+  pm: NodePackageManager;
+  previousVersion: string | undefined;
+  elapsedMs: number;
+}
+
+interface PackageUpdateOutcome {
+  spawned: SpawnResult;
+  elapsedMs: number;
+}
+
+function refreshResult(
+  run: RefreshRun,
+  currentVersion: string | undefined,
+  changed: boolean,
+  verified: boolean,
+): ManagedToolRefreshResult {
+  return {
+    toolId: run.candidate.toolId,
+    packageName: run.candidate.packageName,
+    previousVersion: run.previousVersion,
+    currentVersion,
+    changed,
+    verified,
+    ok: verified,
+  };
+}
+
+async function runPackageUpdate(
   candidate: RefreshCandidate,
-  now: number,
-): Promise<ManagedToolRefreshResult> {
-  const toolsDir = getManagedToolsDir();
-  const previousVersion = await readInstalledVersion(candidate.packageName);
-  const pm = await resolveNodePackageManager(toolsDir);
+  pm: NodePackageManager,
+  toolsDir: string,
+): Promise<PackageUpdateOutcome> {
   const testNpmScript =
     process.env.CHOCO_PI_LSP_TEST_MODE === "1"
       ? process.env.CHOCO_PI_LSP_TEST_NPM_SCRIPT
@@ -287,35 +305,78 @@ async function refreshOne(
     ignoreAmbientSignal: true,
     lifetimeCoupled: true,
   });
-  const elapsedMs = Date.now() - startedAt;
+  return { spawned, elapsedMs: Date.now() - startedAt };
+}
 
-  if (spawned.status !== 0 || spawned.error) {
-    const reason = (spawned.error?.message ?? spawned.stderr ?? "").slice(0, 200);
-    const onDisk = await readInstalledVersion(candidate.packageName);
-    invalidateManagedToolResolution(candidate.toolId);
-    recordDegradationOnce({
-      kind: "managed-tool-refresh",
-      subject: candidate.toolId,
-      reason: `${pm} update failed: ${reason || "non-zero exit"}`,
-    });
-    logSessionStart(
-      `managed-tool-refresh ${candidate.toolId}: ${pm} update failed after ${elapsedMs}ms — on disk now ${onDisk ?? "unreadable"} (was ${previousVersion ?? "unknown"}); resolution cache cleared for re-probe (${reason || "non-zero exit"})`,
-    );
-    await writeRefreshStamp(candidate.toolId, {
-      checkedAt: now,
-      failed: true,
-      ...(onDisk !== undefined && { version: onDisk }),
-    });
-    return {
-      toolId: candidate.toolId,
-      packageName: candidate.packageName,
-      previousVersion,
-      currentVersion: onDisk,
-      changed: onDisk !== undefined && onDisk !== previousVersion,
-      verified: false,
-      ok: false,
-    };
+async function recordFailedUpdate(
+  run: RefreshRun,
+  spawned: SpawnResult,
+): Promise<ManagedToolRefreshResult> {
+  const { candidate, pm } = run;
+  const reason = (spawned.error?.message ?? spawned.stderr ?? "").slice(0, 200);
+  const onDisk = await readInstalledVersion(candidate.packageName);
+  invalidateManagedToolResolution(candidate.toolId);
+  recordDegradationOnce({
+    kind: "managed-tool-refresh",
+    subject: candidate.toolId,
+    reason: `${pm} update failed: ${reason || "non-zero exit"}`,
+  });
+  logSessionStart(
+    `managed-tool-refresh ${candidate.toolId}: ${pm} update failed after ${run.elapsedMs}ms — on disk now ${onDisk ?? "unreadable"} (was ${run.previousVersion ?? "unknown"}); resolution cache cleared for re-probe (${reason || "non-zero exit"})`,
+  );
+  await writeRefreshStamp(candidate.toolId, {
+    checkedAt: run.now,
+    failed: true,
+    ...(onDisk !== undefined && { version: onDisk }),
+  });
+  const changed = onDisk !== undefined && onDisk !== run.previousVersion;
+  return refreshResult(run, onDisk, changed, false);
+}
+
+async function recordUnverifiedUpdate(
+  run: RefreshRun,
+  binPath: string,
+  currentVersion: string | undefined,
+): Promise<void> {
+  const { candidate, pm } = run;
+  recordDegradationOnce({
+    kind: "managed-tool-refresh",
+    subject: candidate.toolId,
+    reason: `binary failed verification after ${pm} update (${run.previousVersion ?? "unknown"} → ${currentVersion ?? "unknown"})`,
+  });
+  logSessionStart(
+    `managed-tool-refresh ${candidate.toolId}: ${pm} update ran but ${binPath} failed verification — resolution cache cleared for re-probe (${run.elapsedMs}ms)`,
+  );
+  await writeRefreshStamp(candidate.toolId, {
+    checkedAt: run.now,
+    failed: true,
+    ...(currentVersion !== undefined && { version: currentVersion }),
+  });
+}
+
+function verifiedUpdateMessage(
+  run: RefreshRun,
+  currentVersion: string | undefined,
+  changed: boolean,
+): string {
+  const toolId = run.candidate.toolId;
+  if (changed) {
+    return `managed-tool-refresh ${toolId}: ${run.previousVersion ?? "unknown"} → ${currentVersion} via ${run.pm} update, verified (${run.elapsedMs}ms)`;
   }
+  return `managed-tool-refresh ${toolId}: unchanged at ${currentVersion ?? run.previousVersion ?? "unknown"} (${run.elapsedMs}ms)`;
+}
+
+async function refreshOne(
+  candidate: RefreshCandidate,
+  now: number,
+): Promise<ManagedToolRefreshResult> {
+  const toolsDir = getManagedToolsDir();
+  const previousVersion = await readInstalledVersion(candidate.packageName);
+  const pm = await resolveNodePackageManager(toolsDir);
+  const { spawned, elapsedMs } = await runPackageUpdate(candidate, pm, toolsDir);
+  const run: RefreshRun = { candidate, now, pm, previousVersion, elapsedMs };
+
+  if (spawned.status !== 0 || spawned.error) return recordFailedUpdate(run, spawned);
 
   const currentVersion = await readInstalledVersion(candidate.packageName);
   const changed = currentVersion !== undefined && currentVersion !== previousVersion;
@@ -325,48 +386,16 @@ async function refreshOne(
   const binPath = resolveManagedNpmBinPath(candidate.binaryName);
   const verified = await verifyToolBinary(binPath);
   if (!verified) {
-    recordDegradationOnce({
-      kind: "managed-tool-refresh",
-      subject: candidate.toolId,
-      reason: `binary failed verification after ${pm} update (${previousVersion ?? "unknown"} → ${currentVersion ?? "unknown"})`,
-    });
-    logSessionStart(
-      `managed-tool-refresh ${candidate.toolId}: ${pm} update ran but ${binPath} failed verification — resolution cache cleared for re-probe (${elapsedMs}ms)`,
-    );
-    await writeRefreshStamp(candidate.toolId, {
-      checkedAt: now,
-      failed: true,
-      ...(currentVersion !== undefined && { version: currentVersion }),
-    });
-    return {
-      toolId: candidate.toolId,
-      packageName: candidate.packageName,
-      previousVersion,
-      currentVersion,
-      changed,
-      verified: false,
-      ok: false,
-    };
+    await recordUnverifiedUpdate(run, binPath, currentVersion);
+    return refreshResult(run, currentVersion, changed, false);
   }
 
   await writeRefreshStamp(candidate.toolId, {
     checkedAt: now,
     ...(currentVersion !== undefined && { version: currentVersion }),
   });
-  logSessionStart(
-    changed
-      ? `managed-tool-refresh ${candidate.toolId}: ${previousVersion ?? "unknown"} → ${currentVersion} via ${pm} update, verified (${elapsedMs}ms)`
-      : `managed-tool-refresh ${candidate.toolId}: unchanged at ${currentVersion ?? previousVersion ?? "unknown"} (${elapsedMs}ms)`,
-  );
-  return {
-    toolId: candidate.toolId,
-    packageName: candidate.packageName,
-    previousVersion,
-    currentVersion,
-    changed,
-    verified: true,
-    ok: true,
-  };
+  logSessionStart(verifiedUpdateMessage(run, currentVersion, changed));
+  return refreshResult(run, currentVersion, changed, true);
 }
 
 let refreshInFlight: Promise<ManagedToolRefreshOutcome> | null = null;
@@ -445,8 +474,7 @@ async function executeManagedToolRefresh(now: number): Promise<ManagedToolRefres
         recordDegradationOnce({
           kind: "managed-tool-refresh",
           subject: candidate.toolId,
-          // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-          reason: `refresh threw: ${(err as Error).message}`,
+          reason: `refresh threw: ${errorMessage(err)}`,
         });
       }
     }

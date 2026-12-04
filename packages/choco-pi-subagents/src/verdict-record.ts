@@ -135,88 +135,128 @@ export function failedVerdictLine(agentType: string, reason: string): string {
   return `${VERDICT_RECORD_PREFIX} FAILED - ${oneLine(reason)}; ${unrecorded(roundClassOf(agentType) ?? "review")}`;
 }
 
+type ParsedRecord = Extract<Parsed, { status: "parsed" }>;
+
+interface ParseRecordJob {
+  input: VerdictRecordInput;
+  recordsDir: string;
+  completedAt: string;
+  roundClass: RoundClass;
+  reparse: () => Parsed;
+  concluded: () => boolean;
+}
+
+type PersistedParse =
+  | { kind: "written"; parsed: Parsed; path: string }
+  | { kind: "failed"; outcome: VerdictRecordOutcome };
+
+function verdictInputRefusal(input: VerdictRecordInput): VerdictRecordOutcome | undefined {
+  if (!isValidWorkTask(input.workTask)) {
+    return {
+      status: "failed",
+      line: failedVerdictLine(input.agentType, `work task "${input.workTask}" is not a valid id`),
+    };
+  }
+  if (!isAbsolute(input.scratchDir)) {
+    return {
+      status: "failed",
+      line: failedVerdictLine(input.agentType, "the scratch directory is not an absolute path"),
+    };
+  }
+  return undefined;
+}
+
+function writeParseRecord(job: ParseRecordJob, parsed: Parsed): Promise<string> {
+  const { input } = job;
+  const record: AgentParseRecord = {
+    schema: 1,
+    agentId: input.agentId,
+    agentType: input.agentType,
+    workTask: input.workTask,
+    completedAt: job.completedAt,
+    status: parsed.status,
+  };
+  if (parsed.status !== "parsed") record.error = parsed.reason;
+  else if (parsed.review !== undefined) record.review = parsed.review;
+  else if (parsed.verdict !== undefined) record.verdict = parsed.verdict;
+  return writeAgentParseRecord(job.recordsDir, record);
+}
+
+async function persistParse(job: ParseRecordJob, initial: Parsed): Promise<PersistedParse> {
+  let parsed = initial;
+  let parsedOnDisk = false;
+  try {
+    let path = await writeParseRecord(job, parsed);
+    parsedOnDisk = parsed.status === "parsed";
+    if (parsed.status === "parsed" && !job.concluded()) {
+      parsed = job.reparse();
+      path = await writeParseRecord(job, parsed);
+      parsedOnDisk = false;
+    }
+    return { kind: "written", parsed, path };
+  } catch (error) {
+    const stale = parsedOnDisk ? "; the agent record may still read parsed" : "";
+    return {
+      kind: "failed",
+      outcome: {
+        status: "failed",
+        line: `${VERDICT_RECORD_PREFIX} FAILED - could not write the record (${messageOf(error)})${stale}; ${unrecorded(job.roundClass)}`,
+      },
+    };
+  }
+}
+
+function parsedSummary(parsed: ParsedRecord): string {
+  if (parsed.review !== undefined) return describeReview(parsed.review);
+  if (parsed.verdict !== undefined) return describeVerdict(parsed.verdict);
+  return "parsed";
+}
+
+function persistedOutcome(
+  parsed: Parsed,
+  path: string,
+  roundClass: RoundClass,
+): VerdictRecordOutcome {
+  if (parsed.status === "missing") {
+    return {
+      status: "missing",
+      line: `${VERDICT_RECORD_PREFIX} MISSING - ${parsed.reason}; ${unrecorded(roundClass)} -> ${path}`,
+      path,
+    };
+  }
+  if (parsed.status === "invalid") {
+    return {
+      status: "invalid",
+      line: `${VERDICT_RECORD_PREFIX} INVALID - ${oneLine(parsed.reason)}; ${unrecorded(roundClass)} -> ${path}`,
+      path,
+    };
+  }
+  return {
+    status: "parsed",
+    line: `${VERDICT_RECORD_PREFIX} parsed (${parsedSummary(parsed)}) -> ${path}`,
+    path,
+  };
+}
+
 export async function recordVerdict(input: VerdictRecordInput): Promise<VerdictRecordOutcome> {
   const roundClass = roundClassOf(input.agentType) ?? "review";
   const current = (): { status: string; error?: string } =>
     input.outcome?.() ?? { status: input.status, error: input.error };
   const concluded = (): boolean => CONCLUDED_STATUSES.has(current().status);
+  const reparse = (): Parsed => parseFor(roundClass, { ...input, ...current() });
   try {
-    if (!isValidWorkTask(input.workTask)) {
-      return {
-        status: "failed",
-        line: failedVerdictLine(input.agentType, `work task "${input.workTask}" is not a valid id`),
-      };
-    }
-    if (!isAbsolute(input.scratchDir)) {
-      return {
-        status: "failed",
-        line: failedVerdictLine(input.agentType, "the scratch directory is not an absolute path"),
-      };
-    }
+    const refusal = verdictInputRefusal(input);
+    if (refusal !== undefined) return refusal;
     const completedAt = (input.now ?? new Date()).toISOString();
     const recordsDir = verdictRecordsDirectory(input.scratchDir, input.workTask);
-    let parsed = parseFor(roundClass, { ...input, ...current() });
-    if (parsed.status === "parsed" && !concluded()) {
-      parsed = parseFor(roundClass, { ...input, ...current() });
-    }
-
-    const write = (): Promise<string> => {
-      const record: AgentParseRecord = {
-        schema: 1,
-        agentId: input.agentId,
-        agentType: input.agentType,
-        workTask: input.workTask,
-        completedAt,
-        status: parsed.status,
-      };
-      if (parsed.status !== "parsed") record.error = parsed.reason;
-      else if (parsed.review !== undefined) record.review = parsed.review;
-      else if (parsed.verdict !== undefined) record.verdict = parsed.verdict;
-      return writeAgentParseRecord(recordsDir, record);
-    };
-    let path: string;
-    let parsedOnDisk = false;
-    try {
-      path = await write();
-      parsedOnDisk = parsed.status === "parsed";
-      if (parsed.status === "parsed" && !concluded()) {
-        parsed = parseFor(roundClass, { ...input, ...current() });
-        path = await write();
-        parsedOnDisk = false;
-      }
-    } catch (error) {
-      const stale = parsedOnDisk ? "; the agent record may still read parsed" : "";
-      return {
-        status: "failed",
-        line: `${VERDICT_RECORD_PREFIX} FAILED - could not write the record (${messageOf(error)})${stale}; ${unrecorded(roundClass)}`,
-      };
-    }
-
-    if (parsed.status === "missing") {
-      return {
-        status: "missing",
-        line: `${VERDICT_RECORD_PREFIX} MISSING - ${parsed.reason}; ${unrecorded(roundClass)} -> ${path}`,
-        path,
-      };
-    }
-    if (parsed.status === "invalid") {
-      return {
-        status: "invalid",
-        line: `${VERDICT_RECORD_PREFIX} INVALID - ${oneLine(parsed.reason)}; ${unrecorded(roundClass)} -> ${path}`,
-        path,
-      };
-    }
-    const summary =
-      parsed.review !== undefined
-        ? describeReview(parsed.review)
-        : parsed.verdict !== undefined
-          ? describeVerdict(parsed.verdict)
-          : "parsed";
-    return {
-      status: "parsed",
-      line: `${VERDICT_RECORD_PREFIX} parsed (${summary}) -> ${path}`,
-      path,
-    };
+    let parsed = reparse();
+    if (parsed.status === "parsed" && !concluded()) parsed = reparse();
+    const persisted = await persistParse(
+      { input, recordsDir, completedAt, roundClass, reparse, concluded },
+      parsed,
+    );
+    if (persisted.kind === "failed") return persisted.outcome;
+    return persistedOutcome(persisted.parsed, persisted.path, roundClass);
   } catch (error) {
     return { status: "failed", line: failedVerdictLine(input.agentType, messageOf(error)) };
   }

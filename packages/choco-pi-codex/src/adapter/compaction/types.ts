@@ -1,11 +1,29 @@
-import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
 import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
-import { jsonValueType, isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
-import { compile, int, lit, obj, opt, str } from "@earendil-works/pi-schema";
+import {
+  cloneJsonData,
+  describeJsonDataViolation,
+  isJsonData,
+  isJsonObject,
+} from "@choco-pi/shared/json";
+import {
+  arr,
+  bool,
+  compile,
+  int,
+  lit,
+  map,
+  num,
+  obj,
+  oneOf,
+  opt,
+  str,
+  unknown,
+} from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import type { CompactionEntry, CompactionResult } from "@earendil-works/pi-coding-agent";
-import { isCodexCompactionDiagnostic, type CodexCompactionDiagnostic } from "./diagnostics.ts";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { CodexCompactionDiagnosticSchema } from "./diagnostics.ts";
 
 const LEGACY_NATIVE_COMPACTION_STRATEGY = "openai-native-compact-v1";
 export const NATIVE_COMPACTION_STRATEGY = "openai-responses-compaction-v2";
@@ -26,29 +44,51 @@ export type NativeCompactionDisplayEntry = {
 };
 
 export type NativeCompactionStrategy = typeof NATIVE_COMPACTION_STRATEGY;
-type PersistedNativeCompactionStrategy =
-  | NativeCompactionStrategy
-  | typeof LEGACY_NATIVE_COMPACTION_STRATEGY;
-export type NativeCompactionRequestMeta = {
-  tokensBefore?: number | undefined;
-  previousSummaryPresent?: boolean | undefined;
-  compactedKeptWindow?: boolean | undefined;
-};
+const OPEN = { open: true } as const;
 
-export type NativeCompactionUsage = {
-  inputTokens: number;
-  cachedInputTokens: number;
-  cacheWriteInputTokens: number;
-  outputTokens: number;
-  diagnostic?: CodexCompactionDiagnostic | undefined;
-};
+type OptionalKeys<Value> = {
+  [Key in keyof Value]-?: Partial<Pick<Value, Key>> extends Pick<Value, Key> ? Key : never;
+}[keyof Value];
 
-export type NativeCompactionIdentity = {
-  provider: string;
-  api: string;
-  model: string;
-  baseUrl: string;
+type WithUndefinedOptionals<Value> = Omit<Value, OptionalKeys<Value>> & {
+  [Key in OptionalKeys<Value>]?: Value[Key] | undefined;
 };
+const nonEmptyText = str({ minLength: 1, pattern: "\\S" });
+const nonNegativeCount = num({ minimum: 0 });
+
+export const NativeCompactionRequestMetaSchema = obj(
+  {
+    tokensBefore: opt(nonNegativeCount),
+    previousSummaryPresent: opt(bool()),
+    compactedKeptWindow: opt(bool()),
+  },
+  OPEN,
+);
+export type NativeCompactionRequestMeta = WithUndefinedOptionals<
+  Static<typeof NativeCompactionRequestMetaSchema>
+>;
+
+export const NativeCompactionUsageSchema = obj(
+  {
+    inputTokens: nonNegativeCount,
+    cachedInputTokens: nonNegativeCount,
+    cacheWriteInputTokens: nonNegativeCount,
+    outputTokens: nonNegativeCount,
+    diagnostic: opt(CodexCompactionDiagnosticSchema),
+  },
+  OPEN,
+);
+export type NativeCompactionUsage = WithUndefinedOptionals<
+  Static<typeof NativeCompactionUsageSchema>
+>;
+
+const nativeCompactionIdentitySchema = obj({
+  provider: nonEmptyText,
+  api: nonEmptyText,
+  model: nonEmptyText,
+  baseUrl: nonEmptyText,
+});
+export type NativeCompactionIdentity = Static<typeof nativeCompactionIdentitySchema>;
 
 export const BackgroundNativeMetadataSchema = obj({
   sessionId: str({ minLength: 1 }),
@@ -64,8 +104,35 @@ export const BackgroundNativeMetadataSchema = obj({
     accountScope: opt(str({ minLength: 1 })),
   }),
 });
-const isBackgroundNativeMetadata = compile(BackgroundNativeMetadataSchema).check;
 export type BackgroundNativeMetadata = Static<typeof BackgroundNativeMetadataSchema>;
+
+const nativeCompactionDetailsSchema = obj(
+  {
+    provider: nonEmptyText,
+    api: nonEmptyText,
+    model: nonEmptyText,
+    baseUrl: nonEmptyText,
+    strategy: oneOf([NATIVE_COMPACTION_STRATEGY, LEGACY_NATIVE_COMPACTION_STRATEGY]),
+    compactedWindow: arr(map(unknown())),
+    createdAt: nonEmptyText,
+    compactResponseId: opt(nonEmptyText),
+    requestMeta: opt(NativeCompactionRequestMetaSchema),
+    usage: opt(NativeCompactionUsageSchema),
+    schemaVersion: opt(lit(1)),
+    candidateId: opt(nonEmptyText),
+    prefixFingerprint: opt(nonEmptyText),
+    background: opt(BackgroundNativeMetadataSchema),
+  },
+  OPEN,
+);
+
+export type NativeCompactionDetails = WithUndefinedOptionals<
+  Omit<Static<typeof nativeCompactionDetailsSchema>, "compactedWindow" | "requestMeta" | "usage">
+> & {
+  compactedWindow: BoundaryValue[];
+  requestMeta?: NativeCompactionRequestMeta | undefined;
+  usage?: NativeCompactionUsage | undefined;
+};
 
 export type BackgroundNativeCompactionDetails = NativeCompactionDetails & {
   compactedWindow: JsonObject[];
@@ -73,19 +140,6 @@ export type BackgroundNativeCompactionDetails = NativeCompactionDetails & {
   candidateId: string;
   prefixFingerprint: string;
   background: BackgroundNativeMetadata;
-};
-
-export type NativeCompactionDetails = NativeCompactionIdentity & {
-  schemaVersion?: 1 | undefined;
-  candidateId?: string | undefined;
-  prefixFingerprint?: string | undefined;
-  background?: BackgroundNativeMetadata | undefined;
-  strategy: PersistedNativeCompactionStrategy;
-  compactedWindow: BoundaryValue[];
-  compactResponseId?: string | undefined;
-  createdAt: string;
-  requestMeta?: NativeCompactionRequestMeta | undefined;
-  usage?: NativeCompactionUsage | undefined;
 };
 
 export type NativeCompactionEntry = CompactionEntry<NativeCompactionDetails>;
@@ -105,131 +159,38 @@ export type CreateNativeCompactionShimResultInput = {
   details: NativeCompactionDetails;
 };
 
-function isRecord(value: BoundaryValue): value is JsonObject {
-  return isJsonObject(value);
-}
+const NonEmptyText = compile(nonEmptyText);
+const NativeCompactionDetailsValidator = compile(nativeCompactionDetailsSchema);
 
-function isNonEmptyString(value: BoundaryValue): value is string {
-  return isString(value) && value.trim().length > 0;
-}
-
-function isFiniteNonNegativeNumber(value: BoundaryValue): value is number {
-  return isNumber(value) && Number.isFinite(value) && value >= 0;
-}
-
-function normalizeString(value: string): string {
-  return value.trim();
-}
-
-function isStructuredValue(value: BoundaryValue): boolean {
-  if (value === null || isString(value) || isNumber(value) || isBoolean(value)) {
-    return true;
-  }
-
-  if (Array.isArray(value)) {
-    return value.every(isStructuredValue);
-  }
-
-  if (isRecord(value)) {
-    return Object.values(value).every(isStructuredValue);
-  }
-
-  return false;
-}
-
-function cloneStructuredValue(value: BoundaryValue): BoundaryValue {
-  if (value === null || isString(value) || isNumber(value) || isBoolean(value)) {
-    return value;
-  }
-
-  if (Array.isArray(value)) {
-    return value.map(cloneStructuredValue);
-  }
-
-  if (isRecord(value)) {
-    const clone: JsonObject = {};
-    for (const [key, nested] of Object.entries(value)) {
-      clone[key] = cloneStructuredValue(nested);
-    }
-    return clone;
-  }
-
-  throw new Error(`Unsupported structured value: ${jsonValueType(value)}`);
-}
-
-function isCompactedWindowItem(value: BoundaryValue): value is JsonObject {
-  return isRecord(value) && Object.values(value).every(isStructuredValue);
-}
-
-export function isNativeCompactionRequestMeta(
-  value: BoundaryValue,
-): value is NativeCompactionRequestMeta {
-  if (!isRecord(value)) {
-    return false;
-  }
-
-  const { tokensBefore, previousSummaryPresent, compactedKeptWindow } = value;
-  if (tokensBefore !== undefined && !isFiniteNonNegativeNumber(tokensBefore)) {
-    return false;
-  }
-
-  if (previousSummaryPresent !== undefined && !isBoolean(previousSummaryPresent)) {
-    return false;
-  }
-
-  if (compactedKeptWindow !== undefined && !isBoolean(compactedKeptWindow)) {
-    return false;
-  }
-
-  return true;
-}
-
-export function isNativeCompactionUsage(value: BoundaryValue): value is NativeCompactionUsage {
-  if (!isRecord(value)) return false;
-  return (
-    [
-      value["inputTokens"],
-      value["cachedInputTokens"],
-      value["cacheWriteInputTokens"],
-      value["outputTokens"],
-    ].every(isFiniteNonNegativeNumber) &&
-    (value["diagnostic"] === undefined || isCodexCompactionDiagnostic(value["diagnostic"]))
-  );
-}
+export const isNativeCompactionRequestMeta = compile(NativeCompactionRequestMetaSchema).check;
+export const isNativeCompactionUsage = compile(NativeCompactionUsageSchema).check;
 
 export function isNativeCompactionDetails(value: BoundaryValue): value is NativeCompactionDetails {
-  if (!isRecord(value)) {
-    return false;
-  }
-  const candidate = value;
-
   return (
-    (candidate["strategy"] === NATIVE_COMPACTION_STRATEGY ||
-      candidate["strategy"] === LEGACY_NATIVE_COMPACTION_STRATEGY) &&
-    isNonEmptyString(candidate["provider"]) &&
-    isNonEmptyString(candidate["api"]) &&
-    isNonEmptyString(candidate["model"]) &&
-    isNonEmptyString(candidate["baseUrl"]) &&
-    Array.isArray(candidate["compactedWindow"]) &&
-    candidate["compactedWindow"].every(isCompactedWindowItem) &&
-    isNonEmptyString(candidate["createdAt"]) &&
-    (candidate["compactResponseId"] === undefined ||
-      isNonEmptyString(candidate["compactResponseId"])) &&
-    (candidate["requestMeta"] === undefined ||
-      isNativeCompactionRequestMeta(candidate["requestMeta"])) &&
-    (candidate["usage"] === undefined || isNativeCompactionUsage(candidate["usage"])) &&
-    (candidate["schemaVersion"] === undefined || candidate["schemaVersion"] === 1) &&
-    (candidate["candidateId"] === undefined || isNonEmptyString(candidate["candidateId"])) &&
-    (candidate["prefixFingerprint"] === undefined ||
-      isNonEmptyString(candidate["prefixFingerprint"])) &&
-    (candidate["background"] === undefined || isBackgroundNativeMetadata(candidate["background"]))
+    NativeCompactionDetailsValidator.check(value) &&
+    value.compactedWindow.every((item) => isJsonObject(item))
   );
 }
 
 export function isNativeCompactionEntry(value: BoundaryValue): value is NativeCompactionEntry {
   return (
-    isRecord(value) && value["type"] === "compaction" && isNativeCompactionDetails(value["details"])
+    isRuntimeRecord(value) &&
+    value.type === "compaction" &&
+    isNativeCompactionDetails(value.details)
   );
+}
+
+function clonedWindowItem(item: BoundaryValue): BoundaryValue {
+  if (!isJsonData(item)) {
+    throw new Error(
+      `Unsupported structured value: ${describeJsonDataViolation(item) ?? "not JSON"}`,
+    );
+  }
+  return cloneJsonData(item);
+}
+
+function optionalText(value: string | undefined): string | undefined {
+  return NonEmptyText.check(value) ? value.trim() : undefined;
 }
 
 export function createNativeCompactionDetails(
@@ -237,27 +198,22 @@ export function createNativeCompactionDetails(
 ): NativeCompactionDetails {
   return {
     strategy: NATIVE_COMPACTION_STRATEGY,
-    provider: normalizeString(input.provider),
-    api: normalizeString(input.api),
-    model: normalizeString(input.model),
-    baseUrl: normalizeString(input.baseUrl),
-    compactedWindow: input.compactedWindow.map((item) => cloneStructuredValue(item)),
-    compactResponseId: isNonEmptyString(input.compactResponseId)
-      ? normalizeString(input.compactResponseId)
-      : undefined,
-    createdAt: isNonEmptyString(input.createdAt)
-      ? normalizeString(input.createdAt)
-      : new Date().toISOString(),
+    provider: input.provider.trim(),
+    api: input.api.trim(),
+    model: input.model.trim(),
+    baseUrl: input.baseUrl.trim(),
+    compactedWindow: input.compactedWindow.map(clonedWindowItem),
+    compactResponseId: optionalText(input.compactResponseId),
+    createdAt: optionalText(input.createdAt) ?? new Date().toISOString(),
     requestMeta: input.requestMeta
       ? {
-          ...conditionalProperties(Boolean(input.requestMeta.tokensBefore !== undefined), {
+          ...conditionalProperties(input.requestMeta.tokensBefore !== undefined, {
             tokensBefore: input.requestMeta.tokensBefore,
           }),
-          ...conditionalProperties(
-            Boolean(input.requestMeta.previousSummaryPresent !== undefined),
-            { previousSummaryPresent: input.requestMeta.previousSummaryPresent },
-          ),
-          ...conditionalProperties(Boolean(input.requestMeta.compactedKeptWindow !== undefined), {
+          ...conditionalProperties(input.requestMeta.previousSummaryPresent !== undefined, {
+            previousSummaryPresent: input.requestMeta.previousSummaryPresent,
+          }),
+          ...conditionalProperties(input.requestMeta.compactedKeptWindow !== undefined, {
             compactedKeptWindow: input.requestMeta.compactedKeptWindow,
           }),
         }

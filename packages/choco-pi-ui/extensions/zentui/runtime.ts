@@ -115,11 +115,11 @@ function matchesDetection(
   env: RuntimeEnvironment,
 ): boolean {
   if (spec.excludedFiles && hasAnyFile(cwd, spec.excludedFiles)) return false;
-  return Boolean(
-    (spec.files && hasAnyFile(cwd, spec.files)) ||
-    (spec.folders && hasAnyFolder(cwd, spec.folders)) ||
-    (spec.extensions && hasAnyExtension(entries, spec.extensions)) ||
-    spec.env?.(env),
+  return (
+    (spec.files !== undefined && hasAnyFile(cwd, spec.files)) ||
+    (spec.folders !== undefined && hasAnyFolder(cwd, spec.folders)) ||
+    (spec.extensions !== undefined && hasAnyExtension(entries, spec.extensions)) ||
+    Boolean(spec.env?.(env))
   );
 }
 
@@ -804,7 +804,7 @@ export async function readRuntimeInfo(cwd: string): Promise<RuntimeReadResult> {
   const fingerprint = topLevelFingerprint(entries);
   const cacheKey = `${cwd}\0${fingerprint}`;
   const cached = runtimeInfoCache.get(cacheKey);
-  if (cached && cached.fingerprint === fingerprint) {
+  if (cached?.fingerprint === fingerprint) {
     return { kind: "ok", runtime: cached.runtime };
   }
 

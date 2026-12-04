@@ -1,12 +1,20 @@
 import { arr, bool, compile, map, obj, opt, str } from "@earendil-works/pi-schema";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
-import { finite, hasErrorCode, isString, isStringArray } from "./runtime-guards.ts";
+import {
+  finite,
+  hasErrorCode,
+  isObjectRecord,
+  isString,
+  isStringArray,
+  type LspBoundaryValue,
+} from "./runtime-guards.ts";
 import type { CacheManager } from "./cache-manager.ts";
-import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
+import type { InlineBlockerRecord, RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { isPathIgnoredByProject } from "./file-utils.ts";
 import { tokenizeShellCommand } from "./bash-file-access.ts";
 import { logLatency } from "./latency-logger.ts";
+import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import {
   advisoryFileHash,
   advisoryPathKey,
@@ -30,7 +38,9 @@ const TurnEndFindingsCacheSchema = obj(
   },
   { open: true },
 );
-const isTurnEndFindingsCacheRecord = compile(TurnEndFindingsCacheSchema).check;
+export const isTurnEndFindingsCache: RuntimeGuard<TurnEndFindingsCache> = compile(
+  TurnEndFindingsCacheSchema,
+).check;
 
 export interface TurnEndFindingsCache {
   content: string;
@@ -111,19 +121,9 @@ function hasCompleteBlockingProvenance(
   );
 }
 
-function getShellCommand<T>(input: T): string {
-  if (
-    input === null ||
-    Object(input) !== input ||
-    Array.isArray(input) ||
-    input instanceof Function
-  ) {
-    return "";
-  }
-  // SAFETY: The structural check above permits reading the two host input aliases this path consumes.
-  const hostInput = input as { command?: unknown; cmd?: unknown };
-  const command = hostInput.command;
-  const cmd = hostInput.cmd;
+function getShellCommand(input: LspBoundaryValue): string {
+  if (!isObjectRecord(input)) return "";
+  const { command, cmd } = input;
   if (isString(command) && command.trim()) return command;
   if (isString(cmd) && cmd.trim()) return cmd;
   if (isString(command)) return command;
@@ -152,42 +152,72 @@ function isCommandStringWrapper(value: string): boolean {
   return COMMAND_STRING_WRAPPERS.has(executableName(value));
 }
 
-function canonicalizeGuardCommand(command: string): string {
+type QuoteKind = "single" | "double";
+
+const OPENING_QUOTES = new Map<string, QuoteKind>([
+  ["'", "single"],
+  ['"', "double"],
+]);
+
+const CLOSING_QUOTE_CHAR = { single: "'", double: '"' } satisfies Record<QuoteKind, string>;
+
+interface QuoteScan {
+  quote: QuoteKind | undefined;
+  escaped: boolean;
+}
+
+function advanceInsideQuotes(scan: QuoteScan, ch: string): void {
+  if (scan.quote === "single") {
+    if (ch === "'") scan.quote = undefined;
+    return;
+  }
+  if (scan.escaped) scan.escaped = false;
+  else if (ch === "\\") scan.escaped = true;
+  else if (ch === '"') scan.quote = undefined;
+}
+
+function ifsExpansionAt(command: string, index: number): string | undefined {
+  const rest = command.slice(index);
+  return /^\$\{IFS[^}]*\}/.exec(rest)?.[0] ?? /^\$IFS(?:\$[0-9]+)?/.exec(rest)?.[0];
+}
+
+function replaceIfsExpansions(command: string): string {
   let result = "";
-  let quote: "single" | "double" | undefined;
-  let escaped = false;
+  const scan: QuoteScan = { quote: undefined, escaped: false };
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "single") {
+    const ch = command.charAt(i);
+    if (scan.quote) {
       result += ch;
-      if (ch === "'") quote = undefined;
+      advanceInsideQuotes(scan, ch);
       continue;
     }
-    if (quote === "double") {
-      result += ch;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') quote = undefined;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch === "'" ? "single" : "double";
+    const opening = OPENING_QUOTES.get(ch);
+    if (opening) {
+      scan.quote = opening;
       result += ch;
       continue;
     }
-    const parameter = command.slice(i).match(/^\$\{IFS[^}]*\}/)?.[0];
-    const positional = command.slice(i).match(/^\$IFS(?:\$[0-9]+)?/)?.[0];
-    if (parameter || positional) {
+    const ifs = ifsExpansionAt(command, i);
+    if (ifs) {
       result += " ";
-      i += (parameter ?? positional ?? "").length - 1;
+      i += ifs.length - 1;
       continue;
     }
     result += ch;
   }
+  return result;
+}
+
+function quoteAfter(quote: QuoteKind | undefined, ch: string): QuoteKind | undefined {
+  if (!quote) return OPENING_QUOTES.get(ch);
+  return CLOSING_QUOTE_CHAR[quote] === ch ? undefined : quote;
+}
+
+function collapseUnquotedWhitespace(text: string): string {
   let collapsed = "";
   let pendingSpace = false;
-  quote = undefined;
-  for (const ch of result) {
+  let quote: QuoteKind | undefined;
+  for (const ch of text) {
     if (!quote && /\s/.test(ch)) {
       pendingSpace = collapsed.length > 0;
       continue;
@@ -195,13 +225,13 @@ function canonicalizeGuardCommand(command: string): string {
     if (pendingSpace) collapsed += " ";
     pendingSpace = false;
     collapsed += ch;
-    if (!quote && (ch === "'" || ch === '"')) {
-      quote = ch === "'" ? "single" : "double";
-    } else if ((quote === "single" && ch === "'") || (quote === "double" && ch === '"')) {
-      quote = undefined;
-    }
+    quote = quoteAfter(quote, ch);
   }
   return collapsed.trim();
+}
+
+function canonicalizeGuardCommand(command: string): string {
+  return collapseUnquotedWhitespace(replaceIfsExpansions(command));
 }
 
 function normalizeGuardVerbToken(value: string): string {
@@ -215,37 +245,43 @@ function expandGuardVerbToken(value: string): string[] {
   return normalizeGuardVerbToken(value).trim().split(/\s+/).filter(Boolean);
 }
 
+function consumesQuotedOrEscaped(scan: QuoteScan, ch: string): boolean {
+  if (scan.quote === "single") {
+    if (ch === "'") scan.quote = undefined;
+    return true;
+  }
+  if (scan.quote === "double" && ch === '"') {
+    scan.quote = undefined;
+    return true;
+  }
+  if (scan.escaped) {
+    scan.escaped = false;
+    return true;
+  }
+  if (ch === "\\") {
+    scan.escaped = true;
+    return true;
+  }
+  const opening = OPENING_QUOTES.get(ch);
+  if (opening) scan.quote = opening;
+  return opening !== undefined;
+}
+
+interface Substitution {
+  body: string;
+  end: number;
+}
+
 function delimitedSubstitutionBody(
   command: string,
   start: number,
   opener: string,
   closer: string,
-): { body: string; end: number } | undefined {
+): Substitution | undefined {
   let depth = 1;
-  let quote: "single" | "double" | undefined;
-  let escaped = false;
+  const scan: QuoteScan = { quote: undefined, escaped: false };
   for (let i = start + opener.length; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "single") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "double" && ch === '"') {
-      quote = undefined;
-      continue;
-    }
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch === "'" ? "single" : "double";
-      continue;
-    }
+    if (consumesQuotedOrEscaped(scan, command.charAt(i))) continue;
     if (command.startsWith(opener, i)) {
       depth += 1;
       i += opener.length - 1;
@@ -258,159 +294,153 @@ function delimitedSubstitutionBody(
   return undefined;
 }
 
+const SUBSTITUTION_OPENERS = ["$(", "<(", ">("];
+
+function substitutionAt(command: string, index: number): Substitution | undefined {
+  const opener = SUBSTITUTION_OPENERS.find((candidate) => command.startsWith(candidate, index));
+  if (opener) return delimitedSubstitutionBody(command, index, opener, ")");
+  if (command.charAt(index) !== "`") return undefined;
+  const end = command.indexOf("`", index + 1);
+  return { body: command.slice(index + 1, end), end };
+}
+
+function segmentsContainCommitOrPush(canonicalCommand: string, depth: number): boolean {
+  return tokenizeShellCommand(canonicalCommand).some((segment) =>
+    containsCommitOrPush(segment.tokens, depth),
+  );
+}
+
+function substitutionIsGuarded(body: string, depth: number): boolean {
+  const nested = canonicalizeGuardCommand(body);
+  return containsGuardedSubstitution(nested, depth) || segmentsContainCommitOrPush(nested, depth);
+}
+
 function containsGuardedSubstitution(command: string, depth: number): boolean {
   if (depth > 3) return false;
-  let quote: "single" | "double" | undefined;
-  let escaped = false;
+  const scan: QuoteScan = { quote: undefined, escaped: false };
   for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "single") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "double" && ch === '"') {
-      quote = undefined;
-      continue;
-    }
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch === "'" ? "single" : "double";
-      continue;
-    }
-    const substitution = command.startsWith("$(", i)
-      ? delimitedSubstitutionBody(command, i, "$(", ")")
-      : command.startsWith("<(", i)
-        ? delimitedSubstitutionBody(command, i, "<(", ")")
-        : command.startsWith(">(", i)
-          ? delimitedSubstitutionBody(command, i, ">(", ")")
-          : ch === "`"
-            ? {
-                body: command.slice(i + 1, command.indexOf("`", i + 1)),
-                end: command.indexOf("`", i + 1),
-              }
-            : undefined;
-    if (substitution && substitution.end >= 0) {
-      const nested = canonicalizeGuardCommand(substitution.body);
-      if (
-        containsGuardedSubstitution(nested, depth + 1) ||
-        tokenizeShellCommand(nested).some((segment) =>
-          containsCommitOrPush(segment.tokens, depth + 1),
-        )
-      ) {
-        return true;
-      }
-      i = substitution.end;
-    }
+    if (consumesQuotedOrEscaped(scan, command.charAt(i))) continue;
+    const substitution = substitutionAt(command, i);
+    if (!substitution || substitution.end < 0) continue;
+    if (substitutionIsGuarded(substitution.body, depth + 1)) return true;
+    i = substitution.end;
   }
   return false;
 }
 
-function containsCommitOrPush(tokens: string[], depth: number): boolean {
-  if (depth > 3 || tokens.length === 0) return false;
-  let commandTokens = tokens;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(commandTokens[0] ?? "")) {
-    commandTokens = commandTokens.slice(1);
-  }
-  if (commandTokens.length === 0) return false;
-  const expandedHead = expandGuardVerbToken(commandTokens[0] ?? "");
-  if (expandedHead.length > 1) {
-    commandTokens = [...expandedHead, ...commandTokens.slice(1)];
-  }
-  if (isCommandStringWrapper(commandTokens[0] ?? "")) {
-    const lower = commandTokens.slice(1).map((token) => token.toLowerCase());
-    const runIndex = lower.findIndex((token) => token === "--run");
-    if (runIndex >= 0 && runIndex + 1 < commandTokens.length) {
-      const nestedCommand = commandTokens.slice(runIndex + 2).join(" ");
-      return tokenizeShellCommand(canonicalizeGuardCommand(nestedCommand)).some((segment) =>
-        containsCommitOrPush(segment.tokens, depth + 1),
-      );
-    }
-  }
-  if (["echo", "printf", "grep"].includes(executableName(commandTokens[0] ?? ""))) {
-    return false;
-  }
-  const gitIndex = commandTokens.findIndex((token) => isGitExecutable(token));
-  if (gitIndex >= 0) {
-    if (gitIndex > 0) return true;
-    const gitTokens = commandTokens.slice(gitIndex);
-    let i = 1;
-    const takesValue = new Set([
-      "-C",
-      "-c",
-      "--config-env",
-      "--git-dir",
-      "--work-tree",
-      "--exec-path",
-      "--namespace",
-    ]);
-    while (i < gitTokens.length && gitTokens[i].startsWith("-")) {
-      const option = gitTokens[i];
-      if (["--help", "-h", "--version", "-v", "-V"].includes(option)) return false;
-      if (option === "--") return gitTokens[i + 1] === "commit" || gitTokens[i + 1] === "push";
-      if (
-        ["-C", "-c"].some((prefix) => option.startsWith(prefix) && option.length > prefix.length)
-      ) {
-        i += 1;
-        continue;
-      }
-      if (
-        ["--config-env", "--git-dir", "--work-tree", "--exec-path", "--namespace"].some((prefix) =>
-          option.startsWith(`${prefix}=`),
-        )
-      ) {
-        i += 1;
-        continue;
-      }
-      i += takesValue.has(option) ? 2 : 1;
-    }
-    const verbs = expandGuardVerbToken(gitTokens[i] ?? "");
-    return verbs.length === 1 && (verbs[0] === "commit" || verbs[0] === "push");
-  }
-  const leadingExecutable = commandTokens[0] ?? "";
-  const knownCommandStringWrapper =
-    isShellWrapper(leadingExecutable) || isCommandStringWrapper(leadingExecutable);
-  if (!knownCommandStringWrapper) {
-    const unknownSwitchIndex = commandTokens
-      .slice(1)
-      .findIndex((token) => (token.startsWith("-") || token.startsWith("/")) && token.length > 1);
-    if (unknownSwitchIndex < 0) return false;
-    const commandIndex = unknownSwitchIndex + 2;
-    if (commandIndex >= commandTokens.length) return false;
-    const nestedCommand = commandTokens.slice(commandIndex).join(" ");
-    return tokenizeShellCommand(canonicalizeGuardCommand(nestedCommand)).some((segment) =>
-      containsCommitOrPush(segment.tokens, depth + 1),
-    );
-  }
-  const lower = commandTokens.slice(1).map((token) => token.toLowerCase());
-  const switchIndex = lower.findIndex(
-    (token) =>
-      token === "-c" ||
-      token === "--run" ||
-      token === "-lc" ||
-      (/^-[^-]*c$/.test(token) && !token.startsWith("--")) ||
-      token === "/c" ||
-      token === "-command" ||
-      token === "-command:" ||
-      token === "-encodedcommand",
-  );
-  if (switchIndex < 0 || switchIndex + 1 >= commandTokens.length) return false;
-  if (lower[switchIndex] === "-encodedcommand") return false;
-  let commandIndex = switchIndex + 2;
-  if (commandTokens[commandIndex] === "--") commandIndex += 1;
-  const nestedCommand = commandTokens.slice(commandIndex).join(" ");
-  return tokenizeShellCommand(canonicalizeGuardCommand(nestedCommand)).some((segment) =>
-    containsCommitOrPush(segment.tokens, depth + 1),
-  );
+const TEXT_ONLY_COMMANDS = new Set(["echo", "printf", "grep"]);
+const GUARDED_GIT_VERBS = new Set(["commit", "push"]);
+const GIT_INFO_OPTIONS = new Set(["--help", "-h", "--version", "-v", "-V"]);
+const GIT_ATTACHED_VALUE_OPTIONS = ["-C", "-c"];
+const GIT_INLINE_VALUE_OPTIONS = [
+  "--config-env",
+  "--git-dir",
+  "--work-tree",
+  "--exec-path",
+  "--namespace",
+];
+const GIT_SEPARATE_VALUE_OPTIONS = new Set([
+  ...GIT_ATTACHED_VALUE_OPTIONS,
+  ...GIT_INLINE_VALUE_OPTIONS,
+]);
+const SHELL_COMMAND_SWITCHES = new Set([
+  "-c",
+  "--run",
+  "-lc",
+  "/c",
+  "-command",
+  "-command:",
+  "-encodedcommand",
+]);
+
+function withoutEnvAssignments(tokens: string[]): string[] {
+  const commandStart = tokens.findIndex((token) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(token));
+  return commandStart < 0 ? [] : tokens.slice(commandStart);
 }
 
-export function isGitCommitOrPushAttempt<T>(toolName: string, input: T): boolean {
+function withExpandedHead(tokens: string[]): string[] {
+  const expandedHead = expandGuardVerbToken(tokens[0] ?? "");
+  return expandedHead.length > 1 ? [...expandedHead, ...tokens.slice(1)] : tokens;
+}
+
+function runSwitchCommand(commandTokens: string[]): string | undefined {
+  const runIndex = commandTokens.slice(1).findIndex((token) => token.toLowerCase() === "--run");
+  if (runIndex < 0 || runIndex + 1 >= commandTokens.length) return undefined;
+  return commandTokens.slice(runIndex + 2).join(" ");
+}
+
+function gitOptionWidth(option: string): number {
+  const attachedValue = GIT_ATTACHED_VALUE_OPTIONS.some(
+    (prefix) => option.startsWith(prefix) && option.length > prefix.length,
+  );
+  const inlineValue = GIT_INLINE_VALUE_OPTIONS.some((prefix) => option.startsWith(`${prefix}=`));
+  if (attachedValue || inlineValue) return 1;
+  return GIT_SEPARATE_VALUE_OPTIONS.has(option) ? 2 : 1;
+}
+
+function gitVerbIsCommitOrPush(gitTokens: string[]): boolean {
+  let i = 1;
+  while (i < gitTokens.length && gitTokens[i].startsWith("-")) {
+    const option = gitTokens[i];
+    if (GIT_INFO_OPTIONS.has(option)) return false;
+    if (option === "--") return GUARDED_GIT_VERBS.has(gitTokens[i + 1] ?? "");
+    i += gitOptionWidth(option);
+  }
+  const verbs = expandGuardVerbToken(gitTokens[i] ?? "");
+  return verbs.length === 1 && GUARDED_GIT_VERBS.has(verbs[0] ?? "");
+}
+
+function unknownWrapperCommand(commandTokens: string[]): string | undefined {
+  const unknownSwitchIndex = commandTokens
+    .slice(1)
+    .findIndex((token) => (token.startsWith("-") || token.startsWith("/")) && token.length > 1);
+  if (unknownSwitchIndex < 0) return undefined;
+  const commandIndex = unknownSwitchIndex + 2;
+  if (commandIndex >= commandTokens.length) return undefined;
+  return commandTokens.slice(commandIndex).join(" ");
+}
+
+function isShellCommandSwitch(token: string): boolean {
+  return SHELL_COMMAND_SWITCHES.has(token) || (/^-[^-]*c$/.test(token) && !token.startsWith("--"));
+}
+
+function shellWrapperCommand(commandTokens: string[]): string | undefined {
+  const lower = commandTokens.slice(1).map((token) => token.toLowerCase());
+  const switchIndex = lower.findIndex(isShellCommandSwitch);
+  if (switchIndex < 0 || switchIndex + 1 >= commandTokens.length) return undefined;
+  if (lower[switchIndex] === "-encodedcommand") return undefined;
+  let commandIndex = switchIndex + 2;
+  if (commandTokens[commandIndex] === "--") commandIndex += 1;
+  return commandTokens.slice(commandIndex).join(" ");
+}
+
+function wrappedCommand(commandTokens: string[]): string | undefined {
+  const head = commandTokens[0] ?? "";
+  if (isShellWrapper(head) || isCommandStringWrapper(head)) {
+    return shellWrapperCommand(commandTokens);
+  }
+  return unknownWrapperCommand(commandTokens);
+}
+
+function containsCommitOrPush(tokens: string[], depth: number): boolean {
+  if (depth > 3 || tokens.length === 0) return false;
+  const commandTokens = withExpandedHead(withoutEnvAssignments(tokens));
+  if (commandTokens.length === 0) return false;
+  const head = commandTokens[0] ?? "";
+  const runCommand = isCommandStringWrapper(head) ? runSwitchCommand(commandTokens) : undefined;
+  if (runCommand !== undefined) {
+    return segmentsContainCommitOrPush(canonicalizeGuardCommand(runCommand), depth + 1);
+  }
+  if (TEXT_ONLY_COMMANDS.has(executableName(head))) return false;
+  const gitIndex = commandTokens.findIndex((token) => isGitExecutable(token));
+  if (gitIndex > 0) return true;
+  if (gitIndex === 0) return gitVerbIsCommitOrPush(commandTokens);
+  const nestedCommand = wrappedCommand(commandTokens);
+  if (nestedCommand === undefined) return false;
+  return segmentsContainCommitOrPush(canonicalizeGuardCommand(nestedCommand), depth + 1);
+}
+
+export function isGitCommitOrPushAttempt(toolName: string, input: LspBoundaryValue): boolean {
   if (toolName !== "bash") return false;
   const command = getShellCommand(input);
   if (!command) return false;
@@ -419,13 +449,8 @@ export function isGitCommitOrPushAttempt<T>(toolName: string, input: T): boolean
   return tokenizeShellCommand(canonical).some((segment) => containsCommitOrPush(segment.tokens, 0));
 }
 
-function isTurnEndFindingsCache<T>(value: T): value is T & TurnEndFindingsCache {
-  return isTurnEndFindingsCacheRecord(value);
-}
-
 function cacheRecord(cacheManager: CacheManager, cwd: string): TurnEndFindingsCache | undefined {
-  const entry = cacheManager.readCache<unknown>("turn-end-findings", cwd);
-  return entry && isTurnEndFindingsCache(entry.data) ? entry.data : undefined;
+  return cacheManager.readCache("turn-end-findings", cwd, isTurnEndFindingsCache)?.data;
 }
 
 function markCacheUnknown(runtime: RuntimeCoordinator, reason: string): void {
@@ -445,9 +470,7 @@ export function writeGitGuardRecord(
   const fileSeqByPath = { ...record.fileSeqByPath };
   for (const file of capped.files) {
     const key = guardPathKey(file, cwd);
-    if (fileSeqByPath[key] === undefined) {
-      fileSeqByPath[key] = runtime.getFileSeq(resolveGuardPath(file, cwd));
-    }
+    fileSeqByPath[key] ??= runtime.getFileSeq(resolveGuardPath(file, cwd));
   }
   const currentProvenance = snapshotAdvisoryProvenance({
     cwd,
@@ -537,62 +560,73 @@ export function retireInlineBlockerAndResyncGuard(args: {
   return true;
 }
 
-export function syncGitGuardRecord(
+function guardFileSeqByPath(runtime: RuntimeCoordinator, cwd: string) {
+  const entries = runtime.getFileSeqEntries?.() ?? [];
+  return Object.fromEntries(entries.map(([filePath, seq]) => [guardPathKey(filePath, cwd), seq]));
+}
+
+function untrustedGuardCacheReason(
   runtime: RuntimeCoordinator,
-  cacheManager: CacheManager,
-  cwd: string,
-  editedFilePath?: string,
-): void {
-  const entries = runtime.getInlineBlockersSnapshot?.() ?? [];
-  const inspection = cacheManager.inspectCache("turn-end-findings", cwd);
-  const existing = cacheRecord(cacheManager, cwd);
-  if (existing && existing.sessionId !== runtime.telemetrySessionId && entries.length === 0) {
-    markCacheUnknown(runtime, "session_mismatch");
-    return;
-  }
-  if (!existing && inspection !== "missing" && entries.length === 0) {
-    markCacheUnknown(runtime, `cache_${inspection}`);
-    return;
-  }
-  const fileSeqByPath: Record<string, number> = {};
-  for (const [filePath, seq] of runtime.getFileSeqEntries?.() ?? []) {
-    fileSeqByPath[guardPathKey(filePath, cwd)] = seq;
-  }
-  const inlineFiles = entries.map((entry) => resolveGuardPath(entry.filePath, cwd));
-  const existingBlockingFiles = existing?.blockingFiles ?? [];
-  const provenanceComplete = existing?.blockerContent
-    ? hasCompleteBlockingProvenance(existing.blockerContent, existingBlockingFiles, cwd)
-    : true;
-  if (existing?.blockerContent && !provenanceComplete) {
-    markCacheUnknown(runtime, "blocking_provenance_untrusted");
-    return;
-  }
-  const editedKey = editedFilePath ? guardPathKey(editedFilePath, cwd) : undefined;
-  const testFiles = existing?.testFailureFiles ?? [];
-  const remainingBlockingFiles =
-    editedKey && existingBlockingFiles.length > 0
-      ? existingBlockingFiles.filter((file) => guardPathKey(file, cwd) !== editedKey)
-      : existingBlockingFiles;
-  let affectedFiles = [...(existing?.affectedFiles ?? []), ...inlineFiles];
-  if (!entries.length && editedKey && existing) {
-    const isStillTestFailure = testFiles.some((file) => guardPathKey(file, cwd) === editedKey);
-    const isUnknownBlockingPath = existingBlockingFiles.length === 0 && !!existing.blockerContent;
-    if (!isStillTestFailure && !isUnknownBlockingPath) {
-      affectedFiles = affectedFiles.filter((file) => guardPathKey(file, cwd) !== editedKey);
-    }
+  existing: TurnEndFindingsCache | undefined,
+  inspection: string,
+  hasInlineBlockers: boolean,
+): string | undefined {
+  if (hasInlineBlockers) return undefined;
+  if (existing && existing.sessionId !== runtime.telemetrySessionId) return "session_mismatch";
+  if (!existing && inspection !== "missing") return `cache_${inspection}`;
+  return undefined;
+}
+
+interface GuardRecordSync {
+  readonly cwd: string;
+  readonly existing: TurnEndFindingsCache | undefined;
+  readonly inlineBlockers: readonly InlineBlockerRecord[];
+  readonly inlineFiles: string[];
+  readonly existingBlockingFiles: string[];
+  readonly editedKey: string | undefined;
+}
+
+function blockingFilesAfterEdit(sync: GuardRecordSync): string[] {
+  const { cwd, editedKey, existingBlockingFiles } = sync;
+  if (!editedKey || existingBlockingFiles.length === 0) return existingBlockingFiles;
+  return existingBlockingFiles.filter((file) => guardPathKey(file, cwd) !== editedKey);
+}
+
+function affectedFilesAfterEdit(sync: GuardRecordSync): string[] {
+  const { cwd, existing, editedKey } = sync;
+  const affectedFiles = [...(existing?.affectedFiles ?? []), ...sync.inlineFiles];
+  if (sync.inlineBlockers.length > 0 || !editedKey || !existing) return affectedFiles;
+  const testFiles = existing.testFailureFiles ?? [];
+  const isStillTestFailure = testFiles.some((file) => guardPathKey(file, cwd) === editedKey);
+  const isUnknownBlockingPath =
+    sync.existingBlockingFiles.length === 0 && !!existing.blockerContent;
+  if (isStillTestFailure || isUnknownBlockingPath) return affectedFiles;
+  return affectedFiles.filter((file) => guardPathKey(file, cwd) !== editedKey);
+}
+
+function blockerContentAfterEdit(
+  sync: GuardRecordSync,
+  remainingBlockingFiles: string[],
+): string | undefined {
+  if (sync.inlineBlockers.length > 0) {
+    return sync.inlineBlockers.map((entry) => `${entry.filePath}: ${entry.summary}`).join("\n");
   }
   const clearedLastKnownBlocker =
-    !entries.length &&
-    !!editedKey &&
-    provenanceComplete &&
-    existingBlockingFiles.length > 0 &&
+    !!sync.editedKey &&
+    sync.existingBlockingFiles.length > 0 &&
     remainingBlockingFiles.length === 0;
-  const blockerContent =
-    entries.length > 0
-      ? entries.map((entry) => `${entry.filePath}: ${entry.summary}`).join("\n")
-      : clearedLastKnownBlocker
-        ? undefined
-        : existing?.blockerContent;
+  return clearedLastKnownBlocker ? undefined : sync.existing?.blockerContent;
+}
+
+function writeSyncedGuardRecord(
+  runtime: RuntimeCoordinator,
+  cacheManager: CacheManager,
+  sync: GuardRecordSync,
+  fileSeqByPath: Record<string, number>,
+): void {
+  const { cwd, existing } = sync;
+  const remainingBlockingFiles = blockingFilesAfterEdit(sync);
+  const blockerContent = blockerContentAfterEdit(sync, remainingBlockingFiles);
   const hasTestFailures = existing?.testFailures === true;
   const hasBlockers = !!blockerContent || hasTestFailures;
   const content = [blockerContent, hasTestFailures ? existing?.testFailureContent : undefined]
@@ -603,11 +637,11 @@ export function syncGitGuardRecord(
     return;
   }
   writeGitGuardRecord(cacheManager, runtime, cwd, {
-    content: content || existing?.content || "",
+    content: content || (existing?.content ?? ""),
     blockerContent,
-    blockingFiles: entries.length > 0 ? inlineFiles : remainingBlockingFiles,
+    blockingFiles: sync.inlineBlockers.length > 0 ? sync.inlineFiles : remainingBlockingFiles,
     hasBlockers,
-    affectedFiles,
+    affectedFiles: affectedFilesAfterEdit(sync),
     sessionId: runtime.telemetrySessionId,
     projectSeqStart: runtime.turnStartProjectSeq,
     projectSeqEnd: runtime.projectSeq,
@@ -620,6 +654,44 @@ export function syncGitGuardRecord(
   });
 }
 
+export function syncGitGuardRecord(
+  runtime: RuntimeCoordinator,
+  cacheManager: CacheManager,
+  cwd: string,
+  editedFilePath?: string,
+): void {
+  const inlineBlockers = runtime.getInlineBlockersSnapshot?.() ?? [];
+  const inspection = cacheManager.inspectCache("turn-end-findings", cwd);
+  const existing = cacheRecord(cacheManager, cwd);
+  const untrustedReason = untrustedGuardCacheReason(
+    runtime,
+    existing,
+    inspection,
+    inlineBlockers.length > 0,
+  );
+  if (untrustedReason) {
+    markCacheUnknown(runtime, untrustedReason);
+    return;
+  }
+  const fileSeqByPath = guardFileSeqByPath(runtime, cwd);
+  const sync: GuardRecordSync = {
+    cwd,
+    existing,
+    inlineBlockers,
+    inlineFiles: inlineBlockers.map((entry) => resolveGuardPath(entry.filePath, cwd)),
+    existingBlockingFiles: existing?.blockingFiles ?? [],
+    editedKey: editedFilePath ? guardPathKey(editedFilePath, cwd) : undefined,
+  };
+  if (
+    existing?.blockerContent &&
+    !hasCompleteBlockingProvenance(existing.blockerContent, sync.existingBlockingFiles, cwd)
+  ) {
+    markCacheUnknown(runtime, "blocking_provenance_untrusted");
+    return;
+  }
+  writeSyncedGuardRecord(runtime, cacheManager, sync, fileSeqByPath);
+}
+
 export function mergeGitGuardTestFailure(
   cacheManager: CacheManager,
   cwd: string,
@@ -628,10 +700,7 @@ export function mergeGitGuardTestFailure(
   files: string[],
 ): void {
   const existing = cacheRecord(cacheManager, cwd);
-  const fileSeqByPath: Record<string, number> = {};
-  for (const [filePath, seq] of runtime.getFileSeqEntries?.() ?? []) {
-    fileSeqByPath[guardPathKey(filePath, cwd)] = seq;
-  }
+  const fileSeqByPath = guardFileSeqByPath(runtime, cwd);
   const failedFiles = files.map((file) => resolveGuardPath(file, cwd));
   const blockerContent = existing?.blockerContent;
   const testFailureFiles = [...(existing?.testFailureFiles ?? []), ...failedFiles].filter(
@@ -705,96 +774,138 @@ export function clearGitGuardTestFailure(
   });
 }
 
-export function evaluateGitGuard(
+const COMMIT_BLOCKED_REASON =
+  "🔴 COMMIT BLOCKED (--lens-guard): unresolved blockers must be fixed before commit/push.";
+const COMMIT_BLOCKED_HINT = "Run diagnostics_report mode=all for full details, then commit again.";
+
+function runtimeBlockerDecision(
   runtime: RuntimeCoordinator,
-  cacheManager: CacheManager,
   cwd: string,
-): GuardDecision {
+): GuardDecision | undefined {
   if (runtime.gitGuardHasBlockers) {
-    logDecision(cwd, "blocked", "runtime_blockers", {
-      projectSeq: runtime.projectSeq,
-    });
+    logDecision(cwd, "blocked", "runtime_blockers", { projectSeq: runtime.projectSeq });
     const detail = runtime.gitGuardSummary ? `\n${runtime.gitGuardSummary}` : "";
-    return {
-      block: true,
-      reason: `🔴 COMMIT BLOCKED (--lens-guard): unresolved blockers must be fixed before commit/push.${detail}\nRun diagnostics_report mode=all for full details, then commit again.`,
-    };
+    return { block: true, reason: `${COMMIT_BLOCKED_REASON}${detail}\n${COMMIT_BLOCKED_HINT}` };
   }
   if (runtime.gitGuardCacheUnknownReason) {
     return unknown(cwd, runtime.gitGuardCacheUnknownReason);
   }
+  return undefined;
+}
 
+type GuardRecordRead = { decision: GuardDecision } | { record: TurnEndFindingsCache };
+
+function readBlockingRecord(cacheManager: CacheManager, cwd: string): GuardRecordRead {
   const inspection = cacheManager.inspectCache("turn-end-findings", cwd);
   if (inspection === "missing") {
     logDecision(cwd, "allowed", "no_record");
-    return { block: false };
+    return { decision: { block: false } };
   }
-  if (inspection !== "fresh") return unknown(cwd, `cache_${inspection}`);
-  const pending = cacheManager.readCache<unknown>("turn-end-findings", cwd);
-  if (!pending || !isTurnEndFindingsCache(pending.data)) {
-    return unknown(cwd, "cache_malformed");
-  }
-  const record = pending.data;
-  if (!record.hasBlockers) {
+  if (inspection !== "fresh") return { decision: unknown(cwd, `cache_${inspection}`) };
+  const pending = cacheManager.readCache("turn-end-findings", cwd, isTurnEndFindingsCache);
+  if (!pending) return { decision: unknown(cwd, "cache_malformed") };
+  if (!pending.data.hasBlockers) {
     logDecision(cwd, "allowed", "advisory_only");
-    return { block: false };
+    return { decision: { block: false } };
   }
-  if (record.affectedFilesTruncated) {
-    return unknown(cwd, "affected_files_truncated");
-  }
-  if (record.sessionId !== runtime.telemetrySessionId) {
-    return unknown(cwd, "session_mismatch");
-  }
+  return { record: pending.data };
+}
+
+function recordRevisionMismatch(
+  record: TurnEndFindingsCache,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+): GuardDecision | undefined {
+  if (record.affectedFilesTruncated) return unknown(cwd, "affected_files_truncated");
+  if (record.sessionId !== runtime.telemetrySessionId) return unknown(cwd, "session_mismatch");
   if (record.projectSeqEnd !== runtime.projectSeq) {
     return unknown(cwd, "project_sequence_mismatch", {
       recordedProjectSeq: record.projectSeqEnd,
       currentProjectSeq: runtime.projectSeq,
     });
   }
-  const liveFiles: string[] = [];
+  return undefined;
+}
+
+function contentHashChanged(expectedHash: string | undefined, currentHash: string): boolean {
+  return (
+    !expectedHash ||
+    expectedHash.startsWith("unreadable:") ||
+    currentHash.startsWith("unreadable:") ||
+    expectedHash !== currentHash
+  );
+}
+
+type AffectedFileCheck = { decision: GuardDecision } | { live: boolean };
+
+function liveAffectedFileCheck(
+  resolved: string,
+  expectedHash: string | undefined,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+): AffectedFileCheck {
+  if (isPathIgnoredByProject(resolved, runtime.projectRoot || cwd, false)) return { live: false };
+  const currentHash = currentFileFingerprint(resolved);
+  if (currentHash === "missing") return { live: false };
+  if (contentHashChanged(expectedHash, currentHash)) {
+    return { decision: unknown(cwd, "file_content_changed", { file: resolved }) };
+  }
+  return { live: true };
+}
+
+function checkAffectedFile(
+  file: string,
+  record: TurnEndFindingsCache,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+): AffectedFileCheck {
+  const resolved = resolveGuardPath(file, cwd);
+  const key = guardPathKey(resolved, cwd);
+  const recordedSeq = record.fileSeqByPath[key];
+  if (recordedSeq === undefined || recordedSeq !== (runtime.getFileSeq?.(resolved) ?? 0)) {
+    return { decision: unknown(cwd, "file_sequence_mismatch", { file: resolved }) };
+  }
+  try {
+    return liveAffectedFileCheck(resolved, record.fileContentHashes[key], runtime, cwd);
+  } catch {
+    return { decision: unknown(cwd, "file_unreadable", { file: resolved }) };
+  }
+}
+
+function affectedFilesDecision(
+  record: TurnEndFindingsCache,
+  runtime: RuntimeCoordinator,
+  cwd: string,
+): GuardDecision {
+  let liveFileCount = 0;
   for (const file of record.affectedFiles) {
-    const resolved = resolveGuardPath(file, cwd);
-    const key = guardPathKey(resolved, cwd);
-    const recordedSeq = record.fileSeqByPath[key];
-    if (recordedSeq === undefined || recordedSeq !== (runtime.getFileSeq?.(resolved) ?? 0)) {
-      return unknown(cwd, "file_sequence_mismatch", { file: resolved });
-    }
-    try {
-      if (!isPathIgnoredByProject(resolved, runtime.projectRoot || cwd, false)) {
-        const currentHash = currentFileFingerprint(resolved);
-        if (currentHash !== "missing") {
-          liveFiles.push(resolved);
-          const expectedHash = record.fileContentHashes[key];
-          if (
-            !expectedHash ||
-            expectedHash.startsWith("unreadable:") ||
-            currentHash.startsWith("unreadable:") ||
-            expectedHash !== currentHash
-          ) {
-            return unknown(cwd, "file_content_changed", { file: resolved });
-          }
-        }
-      }
-    } catch {
-      return unknown(cwd, "file_unreadable", { file: resolved });
-    }
+    const check = checkAffectedFile(file, record, runtime, cwd);
+    if ("decision" in check) return check.decision;
+    if (check.live) liveFileCount += 1;
   }
-  if (record.hasBlockers && record.affectedFiles.length === 0) {
-    return unknown(cwd, "blocker_without_affected_file");
-  }
-  if (record.hasBlockers && liveFiles.length === 0 && record.affectedFiles.length > 0) {
-    logDecision(cwd, "allowed", "affected_files_resolved", {
-      projectSeq: record.projectSeqEnd,
-    });
+  if (record.affectedFiles.length === 0) return unknown(cwd, "blocker_without_affected_file");
+  if (liveFileCount === 0) {
+    logDecision(cwd, "allowed", "affected_files_resolved", { projectSeq: record.projectSeqEnd });
     return { block: false };
   }
   logDecision(cwd, "blocked", "cache_blockers", {
     projectSeq: record.projectSeqEnd,
     affectedFileCount: record.affectedFiles.length,
   });
-  return {
-    block: true,
-    reason:
-      "🔴 COMMIT BLOCKED (--lens-guard): unresolved blockers must be fixed before commit/push.\nRun diagnostics_report mode=all for full details, then commit again.",
-  };
+  return { block: true, reason: `${COMMIT_BLOCKED_REASON}\n${COMMIT_BLOCKED_HINT}` };
+}
+
+export function evaluateGitGuard(
+  runtime: RuntimeCoordinator,
+  cacheManager: CacheManager,
+  cwd: string,
+): GuardDecision {
+  const runtimeDecision = runtimeBlockerDecision(runtime, cwd);
+  if (runtimeDecision) return runtimeDecision;
+  const read = readBlockingRecord(cacheManager, cwd);
+  if ("decision" in read) return read.decision;
+  return (
+    recordRevisionMismatch(read.record, runtime, cwd) ??
+    affectedFilesDecision(read.record, runtime, cwd)
+  );
 }

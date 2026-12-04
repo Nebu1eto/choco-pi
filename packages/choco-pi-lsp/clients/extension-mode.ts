@@ -3,7 +3,7 @@ export type ExtensionRunMode = "tui" | "rpc" | "json" | "print" | "unknown";
 const ExtensionModeContextSchema = obj({ mode: str() }, { open: true });
 const isExtensionModeContext = compile(ExtensionModeContextSchema).check;
 
-export function readExtensionMode<T>(ctx: T): ExtensionRunMode {
+export function readExtensionMode(ctx: LspBoundaryValue): ExtensionRunMode {
   try {
     if (!isExtensionModeContext(ctx)) return "unknown";
     switch (ctx.mode) {
@@ -32,3 +32,4 @@ export function modeSuppressionNote(mode: ExtensionRunMode): string {
   return `suppressed in "${mode}" mode (no interactive TUI)`;
 }
 import { compile, obj, str } from "@earendil-works/pi-schema";
+import type { LspBoundaryValue } from "./runtime-guards.ts";

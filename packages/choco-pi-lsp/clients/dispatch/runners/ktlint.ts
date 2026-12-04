@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import * as path from "node:path";
 import { arr, obj, opt, str, union, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
@@ -5,6 +6,7 @@ import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getAutofixCapability, getLinterPolicyForCwd } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import {
   createAvailabilityChecker,
   resolveToolCommandWithInstallFallback,
@@ -44,14 +46,15 @@ const KtlintResultSchema = obj(
 const KtlintOutputSchema = union([KtlintResultSchema, arr(KtlintResultSchema)]);
 const isKtlintOutput = compile(KtlintOutputSchema).check;
 
-function normalizeKtlintResults<T>(parsed: T): KtlintResult[] | null {
+function normalizeKtlintResults(parsed: RuntimeValue): KtlintResult[] | null {
   if (!isKtlintOutput(parsed)) return null;
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
 function parseKtlintOutput(raw: string, filePath: string): Diagnostic[] | null {
   try {
-    const parsed = normalizeKtlintResults(JSON.parse(raw));
+    const decoded: unknown = JSON.parse(raw);
+    const parsed = normalizeKtlintResults(decoded);
     if (!parsed) return null;
 
     const autofix = getAutofixCapability("ktlint");
@@ -81,7 +84,48 @@ function parseKtlintOutput(raw: string, filePath: string): Diagnostic[] | null {
 }
 
 function firstOutputLine(result: { stdout?: string; stderr?: string }): string {
-  return (result.stderr || result.stdout || "").trim().split(/\r?\n/, 1)[0].slice(0, 200);
+  return (nonEmpty(result.stderr) ?? result.stdout ?? "").trim().split(/\r?\n/, 1)[0].slice(0, 200);
+}
+
+async function resolveKtlintCommand(cwd: string): Promise<string | null> {
+  if (await ktlint.isAvailableAsync(cwd)) return ktlint.getCommand(cwd);
+  return resolveToolCommandWithInstallFallback(cwd, "ktlint");
+}
+
+function ktlintWarningResult(id: string, message: string, filePath: string): RunnerResult {
+  return {
+    status: "failed",
+    diagnostics: [
+      {
+        id,
+        message,
+        filePath,
+        severity: "warning",
+        semantic: "warning",
+        tool: "ktlint",
+        fixable: false,
+        autoFixAvailable: false,
+      },
+    ],
+    semantic: "warning",
+  };
+}
+
+function ktlintDiagnosticsResult(
+  diagnostics: Diagnostic[],
+  result: Awaited<ReturnType<typeof safeSpawnAsync>>,
+  filePath: string,
+): RunnerResult {
+  const exitedNonZero = Boolean(result.status && result.status !== 0);
+  if (diagnostics.length > 0) {
+    return { status: exitedNonZero ? "failed" : "succeeded", diagnostics, semantic: "warning" };
+  }
+  if (!exitedNonZero) return { status: "succeeded", diagnostics: [], semantic: "none" };
+  return ktlintWarningResult(
+    "ktlint-nonzero-no-diagnostics",
+    firstOutputLine(result) || "ktlint exited non-zero without JSON diagnostics",
+    filePath,
+  );
 }
 
 const ktlintRunner: RunnerDefinition = {
@@ -98,13 +142,7 @@ const ktlintRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    let cmd: string | null = null;
-    if (await ktlint.isAvailableAsync(cwd)) {
-      cmd = ktlint.getCommand(cwd);
-    } else {
-      cmd = await resolveToolCommandWithInstallFallback(cwd, "ktlint");
-    }
-
+    const cmd = await resolveKtlintCommand(cwd);
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
     const absPath = path.resolve(cwd, ctx.filePath);
@@ -119,51 +157,13 @@ const ktlintRunner: RunnerDefinition = {
 
     const diagnostics = parseKtlintOutput(result.stdout || "", ctx.filePath);
     if (diagnostics === null) {
-      const detail = firstOutputLine(result) || "Unknown ktlint output";
-      return {
-        status: "failed",
-        diagnostics: [
-          {
-            id: "ktlint-output-unparseable",
-            message: `Unable to parse ktlint output: ${detail}`,
-            filePath: ctx.filePath,
-            severity: "warning",
-            semantic: "warning",
-            tool: "ktlint",
-            fixable: false,
-            autoFixAvailable: false,
-          },
-        ],
-        semantic: "warning",
-      };
+      return ktlintWarningResult(
+        "ktlint-output-unparseable",
+        `Unable to parse ktlint output: ${firstOutputLine(result) || "Unknown ktlint output"}`,
+        ctx.filePath,
+      );
     }
-    if (diagnostics.length === 0) {
-      if (result.status && result.status !== 0) {
-        return {
-          status: "failed",
-          diagnostics: [
-            {
-              id: "ktlint-nonzero-no-diagnostics",
-              message: firstOutputLine(result) || "ktlint exited non-zero without JSON diagnostics",
-              filePath: ctx.filePath,
-              severity: "warning",
-              semantic: "warning",
-              tool: "ktlint",
-              fixable: false,
-              autoFixAvailable: false,
-            },
-          ],
-          semantic: "warning",
-        };
-      }
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    return {
-      status: result.status && result.status !== 0 ? "failed" : "succeeded",
-      diagnostics,
-      semantic: "warning",
-    };
+    return ktlintDiagnosticsResult(diagnostics, result, ctx.filePath);
   },
 };
 

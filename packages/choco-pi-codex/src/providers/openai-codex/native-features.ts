@@ -1,6 +1,11 @@
-import { arr, compile, lit, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, compile, lit, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { nativeRuntime } from "./native-runtime.ts";
-import type { ProtocolValue, ResponsesBody, ProviderOutputItem } from "./types.ts";
+import {
+  protocolValueSchema,
+  type ProtocolValue,
+  type ResponsesBody,
+  type ProviderOutputItem,
+} from "./types.ts";
 
 const toolValidator = compile(
   obj(
@@ -13,7 +18,7 @@ const toolValidator = compile(
   ),
 );
 const namespaceValidator = compile(
-  obj({ type: lit("namespace"), tools: arr(unknown()) }, { open: true }),
+  obj({ type: lit("namespace"), tools: arr(protocolValueSchema) }, { open: true }),
 );
 const asyncExecValidator = compile(
   obj(
@@ -37,8 +42,7 @@ export function supportsNativeResponsesModel(modelId: string | undefined): boole
 export function supportsNativeSteeringTools(body: ResponsesBody): boolean {
   const clientOwned = (tool: ProtocolValue): boolean => {
     if (namespaceValidator.check(tool)) {
-      // SAFETY: Namespace children are provider protocol values from the existing tool serializer.
-      return (tool.tools as ProtocolValue[]).every(clientOwned);
+      return tool.tools.every(clientOwned);
     }
     return toolValidator.check(tool) && (tool.type === "function" || tool.type === "custom");
   };
@@ -55,8 +59,7 @@ export function withAsyncCodeMode(body: ResponsesBody, enabled: boolean): Respon
     return body;
   const decorate = (tool: ProtocolValue): ProtocolValue => {
     if (namespaceValidator.check(tool)) {
-      // SAFETY: ResponsesBody tools are already provider protocol values; retain namespace children verbatim except direct exec.
-      return { ...tool, tools: (tool.tools as ProtocolValue[]).map(decorate) };
+      return { ...tool, tools: tool.tools.map(decorate) };
     }
     if (
       toolValidator.check(tool) &&

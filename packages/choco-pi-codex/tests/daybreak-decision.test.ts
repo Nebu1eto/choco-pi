@@ -182,7 +182,8 @@ const decompress = promisify(zstdDecompress);
 
 async function requestText(init: RequestInit | undefined): Promise<string> {
   const body = init?.body;
-  if (!(body instanceof Uint8Array)) return String(body);
+  if (body === undefined || body === null) return String(body);
+  if (!(body instanceof Uint8Array)) return new Response(body).text();
   const encoding = new Headers(init?.headers).get("content-encoding");
   const bytes = encoding === "zstd" ? await decompress(body) : body;
   return new TextDecoder().decode(bytes);
@@ -278,15 +279,17 @@ function fakeLookup(respond: () => Response | Promise<Response>, now?: () => num
   if (now) overrides.now = now;
   configureCodexDaybreakEntitlementForTest(overrides);
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () =>
-      Response.json({
-        models: [
-          {
-            slug: model.id,
-            available_access_programs: { cyber: ["daybreak_blue", "daybreak_red"] },
-          },
-        ],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          models: [
+            {
+              slug: model.id,
+              available_access_programs: { cyber: ["daybreak_blue", "daybreak_red"] },
+            },
+          ],
+        }),
+      ),
   });
   return calls;
 }
@@ -320,31 +323,30 @@ function cleanup() {
   configureCodexDaybreakModelSupportForTest(undefined);
 }
 
+const INACTIVE_CYBER_PAYLOAD = {
+  programs: [
+    {
+      program: "cyber",
+      state: "inactive",
+      grants: [],
+      individual_blue_security_setup_required: false,
+    },
+  ],
+};
+
+const ELIGIBILITY_RESPONSES = {
+  blue: () => Response.json(grantsPayload("tac1")),
+  red: () => Response.json(grantsPayload("tac3")),
+  none: () => Response.json(grantsPayload()),
+  inactive: () => Response.json(INACTIVE_CYBER_PAYLOAD),
+  failure: () => new Response(null, { status: 503 }),
+};
+
 test("auto and on both follow the catalog gate; verified_access only picks red over blue", async (t) => {
   t.after(cleanup);
   const bridge = installBridge();
-  const inactivePayload = {
-    programs: [
-      {
-        program: "cyber",
-        state: "inactive",
-        grants: [],
-        individual_blue_security_setup_required: false,
-      },
-    ],
-  };
   for (const eligibility of ["blue", "red", "none", "inactive", "failure"] as const) {
-    fakeLookup(() =>
-      eligibility === "failure"
-        ? new Response(null, { status: 503 })
-        : eligibility === "inactive"
-          ? Response.json(inactivePayload)
-          : Response.json(
-              grantsPayload(
-                ...(eligibility === "none" ? [] : [eligibility === "red" ? "tac3" : "tac1"]),
-              ),
-            ),
-    );
+    fakeLookup(ELIGIBILITY_RESPONSES[eligibility]);
     const id = `auto-${eligibility}`;
     bridge.add(id, "auto");
     const decision = await resolve(ticket(id));
@@ -356,7 +358,9 @@ test("auto and on both follow the catalog gate; verified_access only picks red o
     assert.equal((await resolve(ticket(`on-${eligibility}`))).outcome, expected);
   }
   const calls = fakeLookup(() => Response.json(grantsPayload("tac3")));
-  configureCodexDaybreakModelSupportForTest({ fetch: async () => Response.json({ models: [] }) });
+  configureCodexDaybreakModelSupportForTest({
+    fetch: () => Promise.resolve(Response.json({ models: [] })),
+  });
   bridge.add("auto-unsupported", "auto");
   assert.equal((await resolve(ticket("auto-unsupported"))).outcome, "model-not-supported");
   assert.equal(calls.length, 0, "unsupported models skip the entitlement lookup");
@@ -407,163 +411,164 @@ test("off never looks up and every finalizer strips stale or forged access_progr
   assert.equal(calls.length, 0);
 });
 
+const VERIFIED_ACCESS_CASES: Array<readonly [string, () => Response, DaybreakOutcome]> = [
+  ["tac1", () => Response.json(grantsPayload("tac1")), "blue"],
+  ["tac2", () => Response.json(grantsPayload("tac2")), "blue"],
+  ["tac1+tac3", () => Response.json(grantsPayload("tac1", "tac3")), "red"],
+  ["government", () => Response.json(grantsPayload("government")), "red"],
+  ["no grants", () => Response.json(grantsPayload()), "blue"],
+  [
+    "security-key sign-in required without a grant",
+    () =>
+      Response.json({
+        programs: [
+          {
+            program: "cyber",
+            state: "inactive",
+            grants: [],
+            individual_blue_security_setup_required: false,
+            individual_blue_security_signin_required: true,
+          },
+        ],
+      }),
+    "security-key-required",
+  ],
+  [
+    "security key not set up",
+    () =>
+      Response.json({
+        programs: [
+          {
+            program: "cyber",
+            state: "inactive",
+            grants: [],
+            individual_blue_security_setup_required: true,
+          },
+        ],
+      }),
+    "security-key-required",
+  ],
+  [
+    "both flags false (live after a security-key sign-in)",
+    () =>
+      Response.json({
+        programs: [
+          {
+            program: "cyber",
+            state: "inactive",
+            grants: [],
+            individual_blue_security_setup_required: false,
+            individual_blue_security_signin_required: false,
+          },
+        ],
+      }),
+    "blue",
+  ],
+  [
+    "an active grant outranks the sign-in flag",
+    () =>
+      Response.json({
+        programs: [
+          {
+            program: "cyber",
+            state: "active",
+            grants: [{ level: "tac1", source: "organization" }],
+            individual_blue_security_signin_required: true,
+          },
+        ],
+      }),
+    "blue",
+  ],
+  [
+    "sign-in flag on a non-cyber program",
+    () =>
+      Response.json({
+        programs: [
+          { program: "bio", state: "inactive", individual_blue_security_signin_required: true },
+        ],
+      }),
+    "blue",
+  ],
+  ["unknown grant", () => Response.json(grantsPayload("other")), "blue"],
+  [
+    "grants omitted",
+    () => Response.json({ programs: [{ program: "cyber", state: "active" }] }),
+    "blue",
+  ],
+  [
+    "inactive with tac3",
+    () =>
+      Response.json({
+        programs: [{ program: "cyber", state: "pending", grants: [{ level: "tac3" }] }],
+      }),
+    "blue",
+  ],
+  [
+    "unavailable",
+    () =>
+      Response.json({
+        programs: [{ program: "cyber", state: "unavailable", grants: [{ level: "tac1" }] }],
+      }),
+    "blue",
+  ],
+  [
+    "non-cyber program",
+    () =>
+      Response.json({
+        programs: [{ program: "bio", state: "active", grants: [{ level: "tac1" }] }],
+      }),
+    "blue",
+  ],
+  [
+    "later active entry",
+    () =>
+      Response.json({
+        programs: [
+          { program: "cyber", state: "revoked", grants: [{ level: "tac3" }] },
+          { program: "cyber", state: "active", grants: [{ level: "tac1" }], since: "2026" },
+        ],
+      }),
+    "blue",
+  ],
+  [
+    "red across entries",
+    () =>
+      Response.json({
+        programs: [
+          { program: "cyber", state: "active", grants: [{ level: "tac1" }] },
+          { program: "cyber", state: "active", grants: [{ level: "government" }] },
+        ],
+      }),
+    "red",
+  ],
+  ["programs not array", () => Response.json({ programs: "cyber" }), "blue"],
+  ["missing programs", () => Response.json({}), "blue"],
+  [
+    "program missing state",
+    () => Response.json({ programs: [{ program: "cyber", grants: [{ level: "tac1" }] }] }),
+    "blue",
+  ],
+  [
+    "non-string grant",
+    () => Response.json({ programs: [{ program: "cyber", state: "active", grants: [1] }] }),
+    "blue",
+  ],
+  [
+    "object grant",
+    () =>
+      Response.json({
+        programs: [{ program: "cyber", state: "active", grants: [{ grant: "tac1" }] }],
+      }),
+    "blue",
+  ],
+  ["invalid json", () => new Response("{not json", { status: 200 }), "blue"],
+  ["server error", () => new Response("down", { status: 500 }), "blue"],
+];
+
 test("verified_access picks red over blue; anything else defaults to blue (catalog gates)", async (t) => {
   t.after(cleanup);
   const bridge = installBridge();
-  const cases: Array<readonly [string, () => Response, DaybreakOutcome]> = [
-    ["tac1", () => Response.json(grantsPayload("tac1")), "blue"],
-    ["tac2", () => Response.json(grantsPayload("tac2")), "blue"],
-    ["tac1+tac3", () => Response.json(grantsPayload("tac1", "tac3")), "red"],
-    ["government", () => Response.json(grantsPayload("government")), "red"],
-    ["no grants", () => Response.json(grantsPayload()), "blue"],
-    [
-      "security-key sign-in required without a grant",
-      () =>
-        Response.json({
-          programs: [
-            {
-              program: "cyber",
-              state: "inactive",
-              grants: [],
-              individual_blue_security_setup_required: false,
-              individual_blue_security_signin_required: true,
-            },
-          ],
-        }),
-      "security-key-required",
-    ],
-    [
-      "security key not set up",
-      () =>
-        Response.json({
-          programs: [
-            {
-              program: "cyber",
-              state: "inactive",
-              grants: [],
-              individual_blue_security_setup_required: true,
-            },
-          ],
-        }),
-      "security-key-required",
-    ],
-    [
-      "both flags false (live after a security-key sign-in)",
-      () =>
-        Response.json({
-          programs: [
-            {
-              program: "cyber",
-              state: "inactive",
-              grants: [],
-              individual_blue_security_setup_required: false,
-              individual_blue_security_signin_required: false,
-            },
-          ],
-        }),
-      "blue",
-    ],
-    [
-      "an active grant outranks the sign-in flag",
-      () =>
-        Response.json({
-          programs: [
-            {
-              program: "cyber",
-              state: "active",
-              grants: [{ level: "tac1", source: "organization" }],
-              individual_blue_security_signin_required: true,
-            },
-          ],
-        }),
-      "blue",
-    ],
-    [
-      "sign-in flag on a non-cyber program",
-      () =>
-        Response.json({
-          programs: [
-            { program: "bio", state: "inactive", individual_blue_security_signin_required: true },
-          ],
-        }),
-      "blue",
-    ],
-    ["unknown grant", () => Response.json(grantsPayload("other")), "blue"],
-    [
-      "grants omitted",
-      () => Response.json({ programs: [{ program: "cyber", state: "active" }] }),
-      "blue",
-    ],
-    [
-      "inactive with tac3",
-      () =>
-        Response.json({
-          programs: [{ program: "cyber", state: "pending", grants: [{ level: "tac3" }] }],
-        }),
-      "blue",
-    ],
-    [
-      "unavailable",
-      () =>
-        Response.json({
-          programs: [{ program: "cyber", state: "unavailable", grants: [{ level: "tac1" }] }],
-        }),
-      "blue",
-    ],
-    [
-      "non-cyber program",
-      () =>
-        Response.json({
-          programs: [{ program: "bio", state: "active", grants: [{ level: "tac1" }] }],
-        }),
-      "blue",
-    ],
-    [
-      "later active entry",
-      () =>
-        Response.json({
-          programs: [
-            { program: "cyber", state: "revoked", grants: [{ level: "tac3" }] },
-            { program: "cyber", state: "active", grants: [{ level: "tac1" }], since: "2026" },
-          ],
-        }),
-      "blue",
-    ],
-    [
-      "red across entries",
-      () =>
-        Response.json({
-          programs: [
-            { program: "cyber", state: "active", grants: [{ level: "tac1" }] },
-            { program: "cyber", state: "active", grants: [{ level: "government" }] },
-          ],
-        }),
-      "red",
-    ],
-    ["programs not array", () => Response.json({ programs: "cyber" }), "blue"],
-    ["missing programs", () => Response.json({}), "blue"],
-    [
-      "program missing state",
-      () => Response.json({ programs: [{ program: "cyber", grants: [{ level: "tac1" }] }] }),
-      "blue",
-    ],
-    [
-      "non-string grant",
-      () => Response.json({ programs: [{ program: "cyber", state: "active", grants: [1] }] }),
-      "blue",
-    ],
-    [
-      "object grant",
-      () =>
-        Response.json({
-          programs: [{ program: "cyber", state: "active", grants: [{ grant: "tac1" }] }],
-        }),
-      "blue",
-    ],
-    ["invalid json", () => new Response("{not json", { status: 200 }), "blue"],
-    ["server error", () => new Response("down", { status: 500 }), "blue"],
-  ];
-  for (const [name, respond, expected] of cases) {
+  for (const [name, respond, expected] of VERIFIED_ACCESS_CASES) {
     const calls = fakeLookup(respond);
     const session = `matrix-${name}`;
     const fake = bridge.add(session, true);
@@ -588,8 +593,8 @@ test("lookup uses canonical URL with auth headers only and times out safely", as
     }),
   );
   assert.equal(calls[0]?.url, "https://chatgpt.com/backend-api/accounts/verified_access");
-  assert.equal(calls[0]?.accept, "application/json");
-  const names = calls[0]?.headerNames ?? [];
+  assert.equal(calls[0].accept, "application/json");
+  const names = calls[0].headerNames;
   for (const required of ["authorization", "chatgpt-account-id", "originator", "x-extra"])
     assert.ok(names.includes(required), required);
   for (const forbidden of ["openai-beta", "session-id", "content-type", "x-client-request-id"])
@@ -600,9 +605,15 @@ test("lookup uses canonical URL with auth headers only and times out safely", as
     timeoutMs: 20,
     fetch: (_input, init) =>
       new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-          once: true,
-        });
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("aborted"));
+          },
+          {
+            once: true,
+          },
+        );
       }),
   });
   const started = Date.now();
@@ -617,17 +628,19 @@ test("model availability gates; the grant only selects red and never blocks", as
   const bridge = installBridge();
   const entitlementCalls = fakeLookup(() => Response.json(grantsPayload()));
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () => Response.json({ models: [] }),
+    fetch: () => Promise.resolve(Response.json({ models: [] })),
   });
   bridge.add("unsupported-first", true);
   assert.equal((await resolve(ticket("unsupported-first"))).outcome, "model-not-supported");
   assert.equal(entitlementCalls.length, 0);
 
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () =>
-      Response.json({
-        models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
+        }),
+      ),
   });
   for (const [name, respond, expected] of [
     ["denied", () => Response.json(grantsPayload()), "blue"],
@@ -642,7 +655,7 @@ test("model availability gates; the grant only selects red and never blocks", as
 
   fakeLookup(() => Response.json(grantsPayload("tac1")));
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () => new Response("failed", { status: 500 }),
+    fetch: () => Promise.resolve(new Response("failed", { status: 500 })),
   });
   bridge.add("models-failed", true);
   const decision = await resolve(ticket("models-failed"));
@@ -656,10 +669,12 @@ test("model availability gates; the grant only selects red and never blocks", as
 
   fakeLookup(() => Response.json(grantsPayload("tac3")));
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () =>
-      Response.json({
-        models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
+        }),
+      ),
   });
   bridge.add("red-on-blue-only", true);
   const fallback = await resolve(ticket("red-on-blue-only"));
@@ -674,13 +689,15 @@ test("toggle-on refreshes cached model support and stale owners never enable an 
   let modelsCalls = 0;
   let supported = false;
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () => {
+    fetch: () => {
       modelsCalls++;
-      return Response.json({
-        models: supported
-          ? [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }]
-          : [],
-      });
+      return Promise.resolve(
+        Response.json({
+          models: supported
+            ? [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }]
+            : [],
+        }),
+      );
     },
   });
   const fake = bridge.add("models-toggle", true);
@@ -799,15 +816,17 @@ test("toggle-on and invalidation drop pending flights that cannot refill the cac
   t.after(cleanup);
   const bridge = installBridge();
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () =>
-      Response.json({
-        models: [
-          {
-            slug: model.id,
-            available_access_programs: { cyber: ["daybreak_blue", "daybreak_red"] },
-          },
-        ],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          models: [
+            {
+              slug: model.id,
+              available_access_programs: { cyber: ["daybreak_blue", "daybreak_red"] },
+            },
+          ],
+        }),
+      ),
   });
   const gates: Array<ReturnType<typeof deferred<void>>> = [];
   const grants = ["tac1", "tac3"];
@@ -915,9 +934,10 @@ test("HTTP and normalized WebSocket terminal echoes never change the Daybreak ou
       const response: CodexStreamEvent["response"] = { status: "completed" };
       if (echo !== "absent")
         response.access_programs = echo === "malformed" ? { cyber: 5 } : { cyber: echo };
-      async function* events(): AsyncIterable<CodexStreamEvent> {
-        yield { type: transport === "http" ? "response.done" : "response.completed", response };
-      }
+      const events = (): AsyncIterable<CodexStreamEvent> =>
+        ReadableStream.from<CodexStreamEvent>([
+          { type: transport === "http" ? "response.done" : "response.completed", response },
+        ]);
       const process =
         transport === "http" ? processCodexResponsesStream : processMappedCodexResponsesStream;
       await process(events(), assistantOutput(), createAssistantMessageEventStream(), model, {
@@ -975,16 +995,17 @@ test("an incomplete completion keeps Daybreak", async (t) => {
   const requestTicket = ticket("incomplete-echo");
   await resolve(requestTicket);
   const output = assistantOutput();
-  async function* events(): AsyncIterable<CodexStreamEvent> {
-    yield {
-      type: "response.incomplete",
-      response: {
-        status: "incomplete",
-        access_programs: { cyber: "standard" },
-        incomplete_details: { reason: "steered" },
+  const events = (): AsyncIterable<CodexStreamEvent> =>
+    ReadableStream.from<CodexStreamEvent>([
+      {
+        type: "response.incomplete",
+        response: {
+          status: "incomplete",
+          access_programs: { cyber: "standard" },
+          incomplete_details: { reason: "steered" },
+        },
       },
-    };
-  }
+    ]);
   await processMappedCodexResponsesStream(
     events(),
     output,
@@ -1013,7 +1034,7 @@ test("a steered incomplete rewrite keeps Daybreak", async (t) => {
     const iterator = connection.responseEvents(controller.signal, 1_000)[Symbol.asyncIterator]();
     socket.emit({ type: "response.created", response: { id: "r1" } });
     const created = await iterator.next();
-    assert.equal(created.value?.type, "response.created");
+    assert.equal(created.done ? undefined : created.value.type, "response.created");
     assert.equal(steerNativeResponse(owner, "change the plan"), true);
     socket.emit({
       type: "response.incomplete",
@@ -1025,10 +1046,13 @@ test("a steered incomplete rewrite keeps Daybreak", async (t) => {
       },
     });
     const rewritten = await iterator.next();
-    assert.equal(rewritten.value?.type, "response.completed", "steered incomplete is rewritten");
-    async function* rewrittenEvents(): AsyncIterable<CodexStreamEvent> {
-      if (rewritten.value) yield rewritten.value;
-    }
+    assert.equal(
+      rewritten.done ? undefined : rewritten.value.type,
+      "response.completed",
+      "steered incomplete is rewritten",
+    );
+    const rewrittenEvents = (): AsyncIterable<CodexStreamEvent> =>
+      ReadableStream.from<CodexStreamEvent>(rewritten.value ? [rewritten.value] : []);
     await processMappedCodexResponsesStream(
       rewrittenEvents(),
       assistantOutput(),
@@ -1051,12 +1075,13 @@ test("a downgraded echo on a red request keeps sending red", async (t) => {
   const fake = bridge.add("red-echo", true);
   const first = ticket("red-echo");
   assert.equal((await resolve(first)).outcome, "red");
-  async function* events(): AsyncIterable<CodexStreamEvent> {
-    yield {
-      type: "response.completed",
-      response: { status: "completed", access_programs: { cyber: "standard" } },
-    };
-  }
+  const events = (): AsyncIterable<CodexStreamEvent> =>
+    ReadableStream.from<CodexStreamEvent>([
+      {
+        type: "response.completed",
+        response: { status: "completed", access_programs: { cyber: "standard" } },
+      },
+    ]);
   await processMappedCodexResponsesStream(
     events(),
     assistantOutput(),
@@ -1075,10 +1100,12 @@ test("switching to an unsupported model and back resumes Daybreak without a togg
   const bridge = installBridge();
   fakeLookup(() => Response.json(grantsPayload("tac1")));
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () =>
-      Response.json({
-        models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          models: [{ slug: model.id, available_access_programs: { cyber: ["daybreak_blue"] } }],
+        }),
+      ),
   });
   const other: Model<Api> = { ...model, id: "codex-without-daybreak" };
   const fake = bridge.add("switch", true);
@@ -1140,7 +1167,9 @@ test("HTTP provider path applies after payload hooks and 401 invalidates entitle
   await run("http-on");
   assert.equal(lookups.length, 2, "an inference 401 forces a fresh entitlement lookup");
 
-  configureCodexDaybreakModelSupportForTest({ fetch: async () => Response.json({ models: [] }) });
+  configureCodexDaybreakModelSupportForTest({
+    fetch: () => Promise.resolve(Response.json({ models: [] })),
+  });
   const unsupported = bridge.add("http-unsupported", true);
   assert.equal(hasAccessPrograms(await run("http-unsupported")), false);
   assert.equal(unsupported.state.outcome, "model-not-supported");
@@ -1163,9 +1192,9 @@ test("prewarm preparedBody branch replaces or removes the field and skips stale 
       {
         preparedBody: prepared,
         useResponsesLite: () => false,
-        prewarmTransport: async (_url, body) => {
+        prewarmTransport: (_url, body) => {
           transported = structuredClone(body);
-          return { socketReused: false };
+          return Promise.resolve({ socketReused: false });
         },
       },
     );
@@ -1180,7 +1209,9 @@ test("prewarm preparedBody branch replaces or removes the field and skips stale 
   assert.equal(hasAccessPrograms(off), false);
   assert.equal(lookups.length, 1);
 
-  configureCodexDaybreakModelSupportForTest({ fetch: async () => Response.json({ models: [] }) });
+  configureCodexDaybreakModelSupportForTest({
+    fetch: () => Promise.resolve(Response.json({ models: [] })),
+  });
   const unsupported = bridge.add("prewarm-unsupported", true);
   const unsupportedBody = await prewarm("prewarm-unsupported");
   assert.ok(unsupportedBody);
@@ -1309,7 +1340,7 @@ test("remote compaction v2 through the registered Codex stream applies the froze
       retryDelayMs: 0,
     });
     const parsed = parseWire(sent.at(-1));
-    assert.ok(JSON.stringify(parsed["input"]).includes("compaction_trigger"));
+    assert.ok(JSON.stringify(parsed.input).includes("compaction_trigger"));
     return parsed;
   };
   bridge.add("compact-on", true);
@@ -1327,7 +1358,7 @@ test("WebSocket 401/403 invalidates entitlement before a non-auth HTTP fallback"
   const bridge = installBridge();
   const lookups = fakeLookup(() => Response.json(grantsPayload("tac1")));
   const apiKey = token("acct-1");
-  globalThis.fetch = async () => new Response("stop", { status: 400 });
+  globalThis.fetch = () => Promise.resolve(new Response("stop", { status: 400 }));
   for (const status of [401, 403]) {
     const sessionId = `ws-auth-${status}`;
     bridge.add(sessionId, true);
@@ -1339,10 +1370,9 @@ test("WebSocket 401/403 invalidates entitlement before a non-auth HTTP fallback"
       context,
       { apiKey, sessionId, transport: "websocket", maxRetries: 0 },
       {
-        prepareRequestBody: async () => buildRequestBody(model, context, {}),
-        processWebSocketStream: async () => {
-          throw new Error(`Unexpected server response: ${status}`);
-        },
+        prepareRequestBody: () => Promise.resolve(buildRequestBody(model, context, {})),
+        processWebSocketStream: () =>
+          Promise.reject(new Error(`Unexpected server response: ${status}`)),
       },
     );
     for await (const _event of stream);
@@ -1418,9 +1448,8 @@ test("prewarm 401/403 invalidates entitlement so the next request refreshes it",
         {
           preparedBody: buildRequestBody(model, context, {}),
           useResponsesLite: () => false,
-          prewarmTransport: async () => {
-            throw new Error(`Unexpected server response: ${status}`);
-          },
+          prewarmTransport: () =>
+            Promise.reject(new Error(`Unexpected server response: ${status}`)),
         },
       ),
     );

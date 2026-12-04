@@ -1,3 +1,4 @@
+import { requestUrl } from "./request-url.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ImageApi, ImageModel, ImagesOptions } from "@earendil-works/pi-ai";
@@ -53,7 +54,7 @@ function fetchReturning(
 ): NonNullable<ImagesOptions["fetch"]> {
   return async (input, init) => {
     requests.push({
-      url: String(input),
+      url: requestUrl(input),
       headers: new Headers(init?.headers),
       body: await new Response(init?.body).text(),
     });
@@ -144,7 +145,7 @@ test("openai-images edits on the OpenAI Platform with data URL inputs and usage 
   assert.equal(request.headers.get("authorization"), "Bearer sk-test");
   assert.equal(request.headers.has("chatgpt-account-id"), false);
   assert.equal(result.usage?.totalTokens, 1100);
-  assert.equal(result.usage?.cost.output, 0.032);
+  assert.equal(result.usage.cost.output, 0.032);
 });
 
 test("aspect ratios map to supported image sizes", () => {
@@ -180,10 +181,11 @@ test("image requests resolve with error and aborted results instead of rejecting
   const aborted = await openAIImages.generateImages(model, context, {
     apiKey: "sk-test",
     signal: controller.signal,
-    fetch: async (_input, init) => {
-      init?.signal?.throwIfAborted();
-      return new Response("{}");
-    },
+    fetch: (_input, init) =>
+      new Promise<Response>((resolve) => {
+        init?.signal?.throwIfAborted();
+        resolve(new Response("{}"));
+      }),
   });
   assert.equal(aborted.stopReason, "aborted");
   assert.deepEqual(aborted.output, []);

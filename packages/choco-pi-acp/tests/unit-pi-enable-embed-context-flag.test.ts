@@ -1,6 +1,6 @@
 import test, { afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import type { InitializeRequest } from "@agentclientprotocol/sdk";
+import type { InitializeRequest } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent } from "../src/acp/agent.ts";
 import { FakeAgentSideConnection, asAgentConn } from "./helpers-fakes.ts";
 

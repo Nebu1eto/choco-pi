@@ -8,7 +8,7 @@ import type {
 
 import type { LaneId, LaneRecordInput, LaneRoute } from "./background/lane-journal.ts";
 import type { CompactionModes } from "./background-host/runtime.ts";
-import { isNonNegativeInteger, isRecord, readProperty } from "./guards.ts";
+import { isNonNegativeInteger, isRuntimeRecord, readProperty } from "./guards.ts";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
 import { type OpaqueBlock, pendingOpaqueBlock, pendingOpaqueBlocks } from "./opaque-block.ts";
 import {
@@ -195,7 +195,7 @@ const ISOLATED_SLOTS = new WeakSet<OverlaySlot>();
 
 function isOverlaySlot<T>(value: T): value is T & OverlaySlot {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     readProperty(value, "version") === 3 &&
     isNonNegativeInteger(readProperty(value, "generation")) &&
     readProperty(value, "overlays") instanceof WeakSet &&
@@ -255,35 +255,86 @@ export function installOpaqueBlockProvider(
   host: OpaqueBlockProviderHost,
 ): OpaqueBlockProvider {
   const overlay = createOpaqueBlockOverlay(pi, host);
-  pi.on("session_start", (_event, ctx) => overlay.sync(ctx));
-  pi.on("model_select", (_event, ctx) => overlay.sync(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    overlay.sync(ctx);
+  });
+  pi.on("model_select", (_event, ctx) => {
+    overlay.sync(ctx);
+  });
   pi.on("context", (_event, ctx) => {
     overlay.sync(ctx);
     return undefined;
   });
-  pi.on("session_shutdown", () => overlay.release());
+  pi.on("session_shutdown", () => {
+    overlay.release();
+  });
   return overlay;
 }
 
-export function createOpaqueBlockOverlay<C extends OverlayContext>(
-  pi: OverlayHostApi,
-  host: OpaqueBlockProviderHost<C>,
-): OpaqueBlockProvider<C> {
-  const slot = overlaySlot();
-  let current: ProviderOverlay | undefined;
-  let owned: { readonly sessionId: string; readonly entry: SessionOwnerEntry } | undefined;
-  const announced = new Map<string, Set<string>>();
-  const token: RegistrationToken = { registration: true };
-  let serving: string | undefined;
+type OverlayModel = NonNullable<OverlayContext["model"]>;
 
-  const serve = (provider: string | undefined): void => {
-    if (serving === provider) return;
-    if (serving !== undefined) {
-      const previous = slot.users.get(serving);
+function restoreOverlay(pi: OverlayHostApi, overlay: ProviderOverlay): void {
+  if (overlay.kind === "native") {
+    if (overlay.registry.getRegisteredNativeProvider(overlay.provider) !== overlay.wrapper) return;
+    pi.registerProvider(overlay.previous);
+    return;
+  }
+  const config = overlay.registry.getRegisteredProviderConfig(overlay.provider);
+  if (config === undefined || config.streamSimple !== overlay.stream) return;
+  const previous = overlay.previous;
+  if (previous?.streamSimple !== undefined && previous.api !== undefined) {
+    pi.registerProvider(overlay.provider, {
+      api: previous.api,
+      streamSimple: previous.streamSimple,
+    });
+    return;
+  }
+  const restored: ProviderRegistration = { ...config };
+  delete restored.streamSimple;
+  if (previous?.api === undefined) delete restored.api;
+  else restored.api = previous.api;
+  pi.unregisterProvider(overlay.provider);
+  if (Object.keys(restored).length > 0) pi.registerProvider(overlay.provider, restored);
+}
+
+function isOverlayInstalled(overlay: ProviderOverlay): boolean {
+  if (overlay.kind === "native") {
+    return overlay.registry.getRegisteredNativeProvider(overlay.provider) === overlay.wrapper;
+  }
+  return (
+    overlay.registry.getRegisteredProviderConfig(overlay.provider)?.streamSimple === overlay.stream
+  );
+}
+
+function isStaleOverlay(overlay: ProviderOverlay, model: OverlayModel): boolean {
+  if (overlay.provider !== model.provider) return true;
+  return overlay.kind === "config" && overlay.api !== model.api;
+}
+
+class OpaqueBlockOverlay<C extends OverlayContext> {
+  private readonly pi: OverlayHostApi;
+  private readonly host: OpaqueBlockProviderHost<C>;
+  private readonly slot = overlaySlot();
+  private readonly announced = new Map<string, Set<string>>();
+  private readonly token: RegistrationToken = { registration: true };
+  private current: ProviderOverlay | undefined;
+  private owned: { readonly sessionId: string; readonly entry: SessionOwnerEntry } | undefined;
+  private serving: string | undefined;
+
+  constructor(pi: OverlayHostApi, host: OpaqueBlockProviderHost<C>) {
+    this.pi = pi;
+    this.host = host;
+  }
+
+  private serve(provider: string | undefined): void {
+    if (this.serving === provider) return;
+    const { slot, token } = this;
+    if (this.serving !== undefined) {
+      const previous = slot.users.get(this.serving);
       previous?.delete(token);
-      if (previous?.size === 0) slot.users.delete(serving);
+      if (previous?.size === 0) slot.users.delete(this.serving);
     }
-    serving = provider;
+    this.serving = provider;
     if (provider !== undefined) {
       let users = slot.users.get(provider);
       if (users === undefined) {
@@ -293,24 +344,26 @@ export function createOpaqueBlockOverlay<C extends OverlayContext>(
       users.add(token);
     }
     slot.generation += 1;
-  };
+  }
 
-  const ownSession = (ctx: C): void => {
-    const sessionId = sessionIdOf(ctx);
-    if (sessionId === undefined) return;
-    if (owned !== undefined && owned.sessionId !== sessionId) withdraw();
-    const changed = owned === undefined || slot.owners.get(sessionId) !== owned.entry;
-    const entry: SessionOwnerEntry = {
+  private firstAnnouncement(sessionId: string, key: string): boolean {
+    let keys = this.announced.get(sessionId);
+    if (keys === undefined) {
+      keys = new Set();
+      this.announced.set(sessionId, keys);
+    }
+    if (keys.has(key)) return false;
+    keys.add(key);
+    return true;
+  }
+
+  private ownerEntry(sessionId: string, ctx: C): SessionOwnerEntry {
+    const host = this.host;
+    return {
       allowLoss: () => host.modes().opaqueHistory === "allow-loss",
       announce: (event, block, text, detail) => {
         const key = `${block.entryId}|${event}|${detail ?? ""}`;
-        let keys = announced.get(sessionId);
-        if (keys === undefined) {
-          keys = new Set();
-          announced.set(sessionId, keys);
-        }
-        if (keys.has(key)) return;
-        keys.add(key);
+        if (!this.firstAnnouncement(sessionId, key)) return;
         const record: OpaqueGuardRecord = {
           at: (host.now ?? Date.now)(),
           sessionId,
@@ -325,19 +378,30 @@ export function createOpaqueBlockOverlay<C extends OverlayContext>(
         host.announce(ctx, record, text);
       },
     };
-    slot.owners.set(sessionId, entry);
-    owned = { sessionId, entry };
-    if (changed) slot.generation += 1;
-  };
+  }
 
-  const withdraw = (): void => {
-    if (owned !== undefined && slot.owners.get(owned.sessionId) === owned.entry) {
-      slot.owners.delete(owned.sessionId);
+  private ownSession(ctx: C): void {
+    const sessionId = sessionIdOf(ctx);
+    if (sessionId === undefined) return;
+    if (this.owned !== undefined && this.owned.sessionId !== sessionId) this.withdraw();
+    const changed =
+      this.owned === undefined || this.slot.owners.get(sessionId) !== this.owned.entry;
+    const entry = this.ownerEntry(sessionId, ctx);
+    this.slot.owners.set(sessionId, entry);
+    this.owned = { sessionId, entry };
+    if (changed) this.slot.generation += 1;
+  }
+
+  private withdraw(): void {
+    const owned = this.owned;
+    if (owned !== undefined && this.slot.owners.get(owned.sessionId) === owned.entry) {
+      this.slot.owners.delete(owned.sessionId);
     }
-    owned = undefined;
-  };
+    this.owned = undefined;
+  }
 
-  const enforce: StreamGate = (provider, model, options) => {
+  private readonly enforce: StreamGate = (provider, model, options) => {
+    const slot = this.slot;
     const sessionId = options?.sessionId;
     if (sessionId === undefined) {
       enforceUnattributed(slot, provider, model);
@@ -350,75 +414,36 @@ export function createOpaqueBlockOverlay<C extends OverlayContext>(
     refuse(model, block, owner, undefined);
   };
 
-  const restore = (overlay: ProviderOverlay): void => {
-    if (overlay.kind === "native") {
-      if (overlay.registry.getRegisteredNativeProvider(overlay.provider) !== overlay.wrapper)
-        return;
-      pi.registerProvider(overlay.previous);
-      return;
-    }
-    const config = overlay.registry.getRegisteredProviderConfig(overlay.provider);
-    if (config === undefined || config.streamSimple !== overlay.stream) return;
-    const previous = overlay.previous;
-    if (previous?.streamSimple !== undefined && previous.api !== undefined) {
-      pi.registerProvider(overlay.provider, {
-        api: previous.api,
-        streamSimple: previous.streamSimple,
-      });
-      return;
-    }
-    const restored: ProviderRegistration = { ...config };
-    delete restored.streamSimple;
-    if (previous?.api === undefined) delete restored.api;
-    else restored.api = previous.api;
-    pi.unregisterProvider(overlay.provider);
-    if (Object.keys(restored).length > 0) pi.registerProvider(overlay.provider, restored);
-  };
+  private dropStaleOverlay(model: OverlayModel): void {
+    const current = this.current;
+    if (current === undefined || !isStaleOverlay(current, model)) return;
+    restoreOverlay(this.pi, current);
+    this.current = undefined;
+  }
 
-  const installed = (overlay: ProviderOverlay): boolean =>
-    overlay.kind === "native"
-      ? overlay.registry.getRegisteredNativeProvider(overlay.provider) === overlay.wrapper
-      : overlay.registry.getRegisteredProviderConfig(overlay.provider)?.streamSimple ===
-        overlay.stream;
+  private installNative(native: Provider, provider: string, registry: OverlayRegistry): void {
+    if (this.slot.overlays.has(native)) return;
+    const wrapper = enforcingProvider(native, provider, this.enforce);
+    this.slot.overlays.add(wrapper);
+    this.pi.registerProvider(wrapper);
+    this.current = { kind: "native", provider, previous: native, wrapper, registry };
+  }
 
-  const sync = (ctx: C): void => {
-    ownSession(ctx);
-    const model = ctx.model;
-    if (model === undefined) return;
-    serve(model.provider);
-    const registry = ctx.modelRegistry;
-    if (
-      current !== undefined &&
-      (current.provider !== model.provider ||
-        (current.kind === "config" && current.api !== model.api))
-    ) {
-      restore(current);
-      current = undefined;
-    }
-    if (current !== undefined && installed(current)) return;
-    current = undefined;
-    const native = registry.getRegisteredNativeProvider(model.provider);
-    if (native !== undefined) {
-      if (slot.overlays.has(native)) return;
-      const wrapper = enforcingProvider(native, model.provider, enforce);
-      slot.overlays.add(wrapper);
-      pi.registerProvider(wrapper);
-      current = { kind: "native", provider: model.provider, previous: native, wrapper, registry };
-      return;
-    }
+  private installConfig(model: OverlayModel, registry: OverlayRegistry): void {
     const config = registry.getRegisteredProviderConfig(model.provider);
-    if (config?.streamSimple !== undefined && slot.overlays.has(config.streamSimple)) return;
-    if (config?.streamSimple !== undefined && config.api !== model.api) return;
+    const configured = config?.streamSimple;
+    if (configured !== undefined && this.slot.overlays.has(configured)) return;
+    if (configured !== undefined && config?.api !== model.api) return;
     const fallback = registry.getProvider(model.provider);
     if (fallback === undefined) return;
     const provider = model.provider;
     const stream: ProviderStream = (streamModel, context, options) => {
-      enforce(provider, streamModel, options);
+      this.enforce(provider, streamModel, options);
       return fallback.streamSimple(streamModel, context, options);
     };
-    slot.overlays.add(stream);
-    pi.registerProvider(model.provider, { api: model.api, streamSimple: stream });
-    current = {
+    this.slot.overlays.add(stream);
+    this.pi.registerProvider(model.provider, { api: model.api, streamSimple: stream });
+    this.current = {
       kind: "config",
       provider: model.provider,
       api: model.api,
@@ -426,17 +451,44 @@ export function createOpaqueBlockOverlay<C extends OverlayContext>(
       registry,
       stream,
     };
-  };
+  }
 
-  const release = (): void => {
-    if (current !== undefined) restore(current);
-    current = undefined;
-    serve(undefined);
-    withdraw();
-    announced.clear();
-  };
+  sync(ctx: C): void {
+    this.ownSession(ctx);
+    const model = ctx.model;
+    if (model === undefined) return;
+    this.serve(model.provider);
+    this.dropStaleOverlay(model);
+    if (this.current !== undefined && isOverlayInstalled(this.current)) return;
+    this.current = undefined;
+    const registry = ctx.modelRegistry;
+    const native = registry.getRegisteredNativeProvider(model.provider);
+    if (native !== undefined) this.installNative(native, model.provider, registry);
+    else this.installConfig(model, registry);
+  }
 
-  return { sync, release };
+  release(): void {
+    if (this.current !== undefined) restoreOverlay(this.pi, this.current);
+    this.current = undefined;
+    this.serve(undefined);
+    this.withdraw();
+    this.announced.clear();
+  }
+}
+
+export function createOpaqueBlockOverlay<C extends OverlayContext>(
+  pi: OverlayHostApi,
+  host: OpaqueBlockProviderHost<C>,
+): OpaqueBlockProvider<C> {
+  const overlay = new OpaqueBlockOverlay(pi, host);
+  return {
+    sync: (ctx) => {
+      overlay.sync(ctx);
+    },
+    release: () => {
+      overlay.release();
+    },
+  };
 }
 
 function enforceUnattributed(

@@ -7,6 +7,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createUsageLimitPolicy } from "../../../profile/extensions/lib/usage-limit.ts";
 import { ResumeModelError } from "../src/agent-manager.ts";
 import { closeUntil, ProviderUnavailableError } from "../src/provider-health.ts";
+import type { AgentRecord } from "../src/types.ts";
 import {
   CODEX_USAGE_LIMIT_ENTRY,
   accountIdWithPolicy,
@@ -25,6 +26,7 @@ import {
   type FakePolicyState,
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const HOUR = 3_600_000;
 const SOL = "openai/gpt-5.6-sol";
@@ -36,7 +38,9 @@ const background = { description: "usage limit", isBackground: true, isolated: t
 
 async function setup(t: TestContext): Promise<{ env: UsageLimitEnv; session: AgentSession }> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   return { env, session: await env.childSession() };
 }
 
@@ -64,7 +68,7 @@ test("a billing failure through the real classifier is reported with a suggestio
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "auto-resume",
+    readPreference: () => promiseFrom(() => "auto-resume"),
     fallbacks: { tiers: { workhorse: { primary: [OPUS, SOL] } }, lastResort: [] },
   });
   const installed = installPolicyObject(policy, env.owner);
@@ -128,7 +132,7 @@ test("the owner policy's account keys both the spawn gate and the closure writes
       () => manager.spawn(env.pi, env.context(), "implementer", "refused", onCodex),
       (error: Error) =>
         error instanceof ProviderUnavailableError &&
-        /Provider openai-codex unavailable/.test(error.message),
+        error.message.includes("Provider openai-codex unavailable"),
     );
     assert.equal(runs.length, 0);
     assert.equal(manager.isProviderAvailable("openai-codex", env.owner), false);
@@ -281,6 +285,29 @@ for (const ending of ["continuation", "stop"] as const) {
   });
 }
 
+function assertCodexEntryOutcome(
+  state: FakePolicyState,
+  record: AgentRecord | undefined,
+  expected: { fresh: boolean; resetAt: number },
+): void {
+  const sent = state.corroborated[0];
+  if (!expected.fresh) {
+    assert.equal(sent?.confidence, "inferred", "a stale entry describes another failure");
+    assert.equal(sent?.accountId, undefined);
+    assert.equal(record?.status, "error");
+    assert.equal(record?.usageLimit, undefined, "uncorroborated inferred limit is transient");
+    return;
+  }
+  const { resetAt } = expected;
+  assert.equal(sent?.confidence, "structured");
+  assert.equal(sent?.resetAt, resetAt);
+  assert.equal(sent?.accountId, "acct-C");
+  assert.equal(record?.status, "waiting_for_reset");
+  assert.equal(record?.usageLimit?.resetAt, resetAt);
+  assert.equal(record?.usageLimit?.accountId, "acct-C");
+  assert.deepEqual(state.closed, [["openai-codex", "acct-C", resetAt]]);
+}
+
 for (const fresh of [true, false]) {
   test(`the child's own Codex limit entry upgrades the classification (${fresh ? "fresh" : "stale"})`, async (t) => {
     const { env } = await setup(t);
@@ -328,22 +355,7 @@ for (const fresh of [true, false]) {
         failure: "Codex usage limit reached (plus plan).",
       });
       await promise;
-      const record = manager.getRecord(id);
-      const sent = state.corroborated[0];
-      if (fresh) {
-        assert.equal(sent?.confidence, "structured");
-        assert.equal(sent?.resetAt, resetAt);
-        assert.equal(sent?.accountId, "acct-C");
-        assert.equal(record?.status, "waiting_for_reset");
-        assert.equal(record?.usageLimit?.resetAt, resetAt);
-        assert.equal(record?.usageLimit?.accountId, "acct-C");
-        assert.deepEqual(state.closed, [["openai-codex", "acct-C", resetAt]]);
-      } else {
-        assert.equal(sent?.confidence, "inferred", "a stale entry describes another failure");
-        assert.equal(sent?.accountId, undefined);
-        assert.equal(record?.status, "error");
-        assert.equal(record?.usageLimit, undefined, "uncorroborated inferred limit is transient");
-      }
+      assertCodexEntryOutcome(state, manager.getRecord(id), { fresh, resetAt });
     } finally {
       manager.dispose();
       installed.remove();
@@ -390,9 +402,9 @@ test("seam: Codex entries are validated structurally and accountId is optional",
   const base = {
     owner: "o",
     generation: 1,
-    preference: async () => "none",
+    preference: () => promiseFrom(() => "none"),
     classify: () => undefined,
-    corroborate: async () => undefined,
+    corroborate: () => promiseFrom(() => undefined),
     pickFallback: () => undefined,
     closeProvider: () => undefined,
     isClosed: () => false,

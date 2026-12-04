@@ -2,9 +2,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isRuntimeRecord } from "../../lib/runtime-values.ts";
 import {
   assertSafeKey as safeKey,
-  isRecordObject as isObject,
   isStoredReviewRecord,
   parseReviewRecord as parseRecord,
   refuseRealStoreUnderTest,
@@ -36,7 +36,7 @@ async function readRecordFile(path: string): Promise<RecordRead> {
   try {
     text = await readFile(path, "utf8");
   } catch (error) {
-    if (isObject(error) && error.code === "ENOENT") return { kind: "missing" };
+    if (isRuntimeRecord(error) && error.code === "ENOENT") return { kind: "missing" };
     throw error;
   }
   let value: unknown;
@@ -59,10 +59,29 @@ export function stopReviewRecordCleanup(): void {
   sessionCleanup().stop();
 }
 
-const pathCommits = new Map<
-  string,
-  { started: number; committed: number; chain: Promise<void>; active: number }
->();
+type PathCommit = { started: number; committed: number; chain: Promise<void>; active: number };
+
+type RecordWrite = {
+  path: string;
+  repositoryDirectory: string;
+  record: ReviewRecord;
+  commits: PathCommit;
+  sequence: number;
+  options: ReviewStoreOptions;
+};
+
+const pathCommits = new Map<string, PathCommit>();
+
+function pathCommit(path: string): PathCommit {
+  const commits = pathCommits.get(path) ?? {
+    started: 0,
+    committed: 0,
+    chain: Promise.resolve(),
+    active: 0,
+  };
+  pathCommits.set(path, commits);
+  return commits;
+}
 
 async function writeTemporary(path: string, record: ReviewRecord): Promise<string> {
   const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
@@ -78,6 +97,99 @@ async function writeTemporary(path: string, record: ReviewRecord): Promise<strin
   return temporaryPath;
 }
 
+async function commitTemporary(write: RecordWrite, temporaryPath: string): Promise<void> {
+  const { commits, sequence, path } = write;
+  if (sequence <= commits.committed) {
+    await unlink(temporaryPath).catch(() => undefined);
+    return;
+  }
+  try {
+    await rename(temporaryPath, path);
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => undefined);
+    throw error;
+  }
+  commits.committed = sequence;
+}
+
+async function writeRecordInOrder(write: RecordWrite): Promise<void> {
+  const { commits } = write;
+  await write.options.beforeWrite?.(write.repositoryDirectory);
+  const temporaryPath = await writeTemporary(write.path, write.record);
+  const step = commits.chain.then(() => commitTemporary(write, temporaryPath));
+  commits.chain = step.catch(() => undefined);
+  await step;
+}
+
+async function persistRecord(
+  repositoryDirectory: string,
+  path: string,
+  record: ReviewRecord,
+  options: ReviewStoreOptions,
+): Promise<void> {
+  const commits = pathCommit(path);
+  const sequence = (commits.started += 1);
+  commits.active += 1;
+  const write: RecordWrite = { path, repositoryDirectory, record, commits, sequence, options };
+  try {
+    await mkdir(repositoryDirectory, { recursive: true, mode: 0o700 });
+    try {
+      await writeRecordInOrder(write);
+    } catch (error) {
+      if (!(isRuntimeRecord(error) && error.code === "ENOENT")) throw error;
+      await mkdir(repositoryDirectory, { recursive: true, mode: 0o700 });
+      await writeRecordInOrder(write);
+    }
+  } finally {
+    commits.active -= 1;
+    if (commits.active === 0 && pathCommits.get(path) === commits) pathCommits.delete(path);
+  }
+}
+
+async function readSettledRecord(
+  path: string,
+  fileName: string,
+  watching: ReviewQuarantineWatch | undefined,
+): Promise<RecordRead> {
+  const first = await readRecordFile(path);
+  if (first.kind !== "missing" || !watching?.names().includes(fileName)) return first;
+  await watching.settled(fileName);
+  return readRecordFile(path);
+}
+
+async function readRepositoryRecords(
+  repositoryDirectory: string,
+  watching: ReviewQuarantineWatch | undefined,
+  warn: (warning: ReviewListWarning) => void,
+): Promise<ReviewRecord[]> {
+  let names: string[];
+  try {
+    names = await readdir(repositoryDirectory);
+  } catch (error) {
+    if (isRuntimeRecord(error) && error.code === "ENOENT") return [];
+    throw error;
+  }
+  const found = new Map<string, ReviewRecord>();
+  const readName = async (name: string): Promise<void> => {
+    try {
+      const read = await readSettledRecord(join(repositoryDirectory, name), name, watching);
+      if (read.kind === "missing") return;
+      if (read.record) found.set(name, read.record);
+      else warn({ fileName: name, error: new Error("Invalid or corrupt review record.") });
+    } catch (error) {
+      warn({ fileName: name, error });
+    }
+  };
+  const listed = new Set(names.filter((name) => name.endsWith(".json")));
+  for (const name of listed) await readName(name);
+  for (const name of watching?.names() ?? []) {
+    if (!listed.has(name)) await readName(name);
+  }
+  return [...found.entries()]
+    .sort(([left], [right]) => compareCodeUnits(left, right))
+    .map(([, record]) => record);
+}
+
 export type ReviewListWarning = {
   fileName: string;
   error: unknown;
@@ -87,6 +199,11 @@ export type ReviewStoreOptions = {
   cleanup?: ReviewCleanupSession | false;
   beforeWrite?: (repositoryDirectory: string) => Promise<void>;
 };
+
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) return -1;
+  return left > right ? 1 : 0;
+}
 
 export function createReviewStore(
   baseDirectory?: string,
@@ -131,17 +248,6 @@ export function createReviewStore(
     }
   }
 
-  async function readSettled(
-    path: string,
-    fileName: string,
-    watching: ReviewQuarantineWatch | undefined,
-  ): Promise<RecordRead> {
-    const first = await readRecordFile(path);
-    if (first.kind !== "missing" || !watching?.names().includes(fileName)) return first;
-    await watching.settled(fileName);
-    return readRecordFile(path);
-  }
-
   return {
     async load(repository: string, target: string): Promise<ReviewRecord | undefined> {
       safeKey(repository, "repoKey");
@@ -151,7 +257,7 @@ export function createReviewStore(
       const path = join(use(directory()), repository, fileName);
       const watching = watch(repository);
       try {
-        const read = await readSettled(path, fileName, watching);
+        const read = await readSettledRecord(path, fileName, watching);
         return read.kind === "read" ? read.record : undefined;
       } finally {
         watching?.close();
@@ -164,47 +270,7 @@ export function createReviewStore(
       openedRecords.add(`${record.repoKey}/${fileName}`);
       const repositoryDirectory = join(use(directory()), record.repoKey);
       const path = join(repositoryDirectory, fileName);
-      const commits = pathCommits.get(path) ?? {
-        started: 0,
-        committed: 0,
-        chain: Promise.resolve(),
-        active: 0,
-      };
-      pathCommits.set(path, commits);
-      const sequence = (commits.started += 1);
-      commits.active += 1;
-      const write = async (): Promise<void> => {
-        await options.beforeWrite?.(repositoryDirectory);
-        const temporaryPath = await writeTemporary(path, record);
-        const step = commits.chain.then(async () => {
-          if (sequence <= commits.committed) {
-            await unlink(temporaryPath).catch(() => undefined);
-            return;
-          }
-          try {
-            await rename(temporaryPath, path);
-          } catch (error) {
-            await unlink(temporaryPath).catch(() => undefined);
-            throw error;
-          }
-          commits.committed = sequence;
-        });
-        commits.chain = step.catch(() => undefined);
-        await step;
-      };
-      try {
-        await mkdir(repositoryDirectory, { recursive: true, mode: 0o700 });
-        try {
-          await write();
-        } catch (error) {
-          if (!(isObject(error) && error.code === "ENOENT")) throw error;
-          await mkdir(repositoryDirectory, { recursive: true, mode: 0o700 });
-          await write();
-        }
-      } finally {
-        commits.active -= 1;
-        if (commits.active === 0 && pathCommits.get(path) === commits) pathCommits.delete(path);
-      }
+      await persistRecord(repositoryDirectory, path, record, options);
     },
 
     async list(repository: string): Promise<ReviewRecord[]> {
@@ -213,32 +279,7 @@ export function createReviewStore(
       const repositoryDirectory = join(use(directory()), repository);
       const watching = watch(repository);
       try {
-        let names: string[];
-        try {
-          names = await readdir(repositoryDirectory);
-        } catch (error) {
-          if (isObject(error) && error.code === "ENOENT") return [];
-          throw error;
-        }
-        const found = new Map<string, ReviewRecord>();
-        const readName = async (name: string): Promise<void> => {
-          try {
-            const read = await readSettled(join(repositoryDirectory, name), name, watching);
-            if (read.kind === "missing") return;
-            if (read.record) found.set(name, read.record);
-            else warn({ fileName: name, error: new Error("Invalid or corrupt review record.") });
-          } catch (error) {
-            warn({ fileName: name, error });
-          }
-        };
-        const listed = new Set(names.filter((name) => name.endsWith(".json")));
-        for (const name of listed) await readName(name);
-        for (const name of watching?.names() ?? []) {
-          if (!listed.has(name)) await readName(name);
-        }
-        return [...found.entries()]
-          .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-          .map(([, record]) => record);
+        return await readRepositoryRecords(repositoryDirectory, watching, warn);
       } finally {
         watching?.close();
       }

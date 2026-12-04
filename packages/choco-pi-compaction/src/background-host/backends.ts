@@ -33,7 +33,7 @@ import {
   type CountTokensNegativeCache,
   createProviderTokenCounter,
 } from "./token-counters.ts";
-import { isNonEmptyString, isRecord, readProperty } from "../guards.ts";
+import { isNonEmptyString, isRuntimeRecord, readProperty } from "../guards.ts";
 
 export type BackendOwnerSpec = Pick<
   OwnerSpec,
@@ -64,10 +64,10 @@ const RESOLVING_OWNERS_SYMBOL = Symbol.for("choco-pi:compaction-resolving-owners
 function isOwnerInputsEntry<T>(value: T): value is T & OwnerBackendInputs {
   const spec = readProperty(value, "spec");
   return (
-    isRecord(value) &&
-    isRecord(spec) &&
+    isRuntimeRecord(value) &&
+    isRuntimeRecord(spec) &&
     isNonEmptyString(readProperty(spec, "ownerKey")) &&
-    isRecord(readProperty(value, "options"))
+    isRuntimeRecord(readProperty(value, "options"))
   );
 }
 

@@ -2,24 +2,33 @@ import { createRequire } from "node:module";
 
 const _require = createRequire(import.meta.url);
 
+const AST_GREP_NATIVE_PACKAGES: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
+  [
+    "win32",
+    new Map([
+      ["x64", "@ast-grep/cli-win32-x64-msvc"],
+      ["arm64", "@ast-grep/cli-win32-arm64-msvc"],
+      ["ia32", "@ast-grep/cli-win32-ia32-msvc"],
+    ]),
+  ],
+  [
+    "darwin",
+    new Map([
+      ["arm64", "@ast-grep/cli-darwin-arm64"],
+      ["x64", "@ast-grep/cli-darwin-x64"],
+    ]),
+  ],
+  [
+    "linux",
+    new Map([
+      ["x64", "@ast-grep/cli-linux-x64-gnu"],
+      ["arm64", "@ast-grep/cli-linux-arm64-gnu"],
+    ]),
+  ],
+]);
+
 function astGrepNativePackageName(platform: NodeJS.Platform, arch: string): string | undefined {
-  switch (platform) {
-    case "win32":
-      if (arch === "x64") return "@ast-grep/cli-win32-x64-msvc";
-      if (arch === "arm64") return "@ast-grep/cli-win32-arm64-msvc";
-      if (arch === "ia32") return "@ast-grep/cli-win32-ia32-msvc";
-      return undefined;
-    case "darwin":
-      if (arch === "arm64") return "@ast-grep/cli-darwin-arm64";
-      if (arch === "x64") return "@ast-grep/cli-darwin-x64";
-      return undefined;
-    case "linux":
-      if (arch === "x64") return "@ast-grep/cli-linux-x64-gnu";
-      if (arch === "arm64") return "@ast-grep/cli-linux-arm64-gnu";
-      return undefined;
-    default:
-      return undefined;
-  }
+  return AST_GREP_NATIVE_PACKAGES.get(platform)?.get(arch);
 }
 
 export function resolveAstGrepNativeExe(

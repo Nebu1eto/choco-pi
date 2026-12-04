@@ -18,7 +18,7 @@ export const CODE_MODE_TOOLS_ROOT_DIR = dirname(dirname(fileURLToPath(import.met
 export function getBundledToolBinaryPath(
   toolName: string,
   target: { platform?: NodeJS.Platform; arch?: string } = {},
-  customDir?: string | undefined,
+  customDir?: string,
   toolsRootDir: string = CODE_MODE_TOOLS_ROOT_DIR,
 ): string | undefined {
   const toolDir = TOOL_DIRS[toolName] ?? toolName;

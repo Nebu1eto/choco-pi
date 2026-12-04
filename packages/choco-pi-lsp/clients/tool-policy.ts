@@ -1,10 +1,15 @@
-import { type LspDictionaryValue } from "./runtime-guards.ts";
+import { isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TERRAGRUNT_FILENAMES } from "./file-kinds.ts";
 import { logLatency } from "./latency-logger.ts";
 import { resolvePackagePath } from "./package-root.ts";
 import { findNearestContaining, walkUpDirs } from "./path-utils.ts";
+import {
+  manifestDependencyValue,
+  parsePackageManifest,
+  type PackageManifest,
+} from "./package-manifest.ts";
 import type { ProjectConventions } from "./project-conventions.ts";
 import { loadProjectSnapshotWithoutWordIndex } from "./project-snapshot.ts";
 
@@ -1199,267 +1204,151 @@ export interface AutofixPolicyContext {
   hasKtlintConfig?: boolean;
 }
 
+const JSTS_EXTENSIONS = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"];
+
+type LinterPolicyBuilder = (context: LinterPolicyContext) => LinterPolicy;
+
+function smartDefaultLinter(runner: LintRunnerName): LinterPolicy {
+  return {
+    runnerNames: [runner],
+    preferredRunners: [runner],
+    defaultRunner: runner,
+    defaultWhenUnconfigured: true,
+    gate: "smart-default",
+  };
+}
+
+function configFirstLinter(
+  runner: LintRunnerName,
+  preferredRunners: LintRunnerName[],
+): LinterPolicy {
+  return {
+    runnerNames: [runner],
+    preferredRunners,
+    defaultRunner: runner,
+    defaultWhenUnconfigured: false,
+    gate: "config-first",
+  };
+}
+
+function runnersWhenConfigured(
+  runner: LintRunnerName,
+  configured: boolean | undefined,
+): LintRunnerName[] {
+  return configured ? [runner] : [];
+}
+
+function jstsLinterPolicy(context: LinterPolicyContext): LinterPolicy {
+  const policy = getJstsLintPolicy({
+    hasEslintConfig: context.hasEslintConfig,
+    hasOxlintConfig: context.hasOxlintConfig,
+    hasBiomeConfig: context.hasBiomeConfig,
+  });
+  return {
+    runnerNames: ["eslint", "oxlint", "biome-check-json"],
+    preferredRunners: policy.preferredRunners,
+    defaultRunner: policy.preferredRunners[0],
+    defaultWhenUnconfigured: !policy.hasEslintConfig && !policy.hasOxlintConfig,
+    gate: policy.hasEslintConfig ? "config-first" : "smart-default",
+  };
+}
+
+function pythonLinterPolicy(context: LinterPolicyContext): LinterPolicy {
+  const preferredRunners: LintRunnerName[] = ["ruff-lint"];
+  if (context.hasMypyConfig) preferredRunners.push("mypy");
+  return {
+    runnerNames: ["ruff-lint", "mypy"],
+    preferredRunners,
+    defaultRunner: "ruff-lint",
+    defaultWhenUnconfigured: true,
+    gate: context.hasMypyConfig ? "mixed" : "smart-default",
+  };
+}
+
+function kotlinLinterGate(context: LinterPolicyContext): ToolGate {
+  if (context.hasKtfmtConfig) return "config-first";
+  return context.hasDetektConfig ? "mixed" : "smart-default";
+}
+
+function kotlinLinterPolicy(context: LinterPolicyContext): LinterPolicy {
+  const preferredRunners: LintRunnerName[] = [];
+  if (!context.hasKtfmtConfig) preferredRunners.push("ktlint");
+  if (context.hasDetektConfig) preferredRunners.push("detekt");
+  return {
+    runnerNames: ["ktlint", "detekt"],
+    preferredRunners,
+    defaultRunner: preferredRunners[0],
+    defaultWhenUnconfigured: true,
+    gate: kotlinLinterGate(context),
+  };
+}
+
+function tflintLinterPolicy(context: LinterPolicyContext): LinterPolicy {
+  return {
+    ...smartDefaultLinter("tflint"),
+    gate: context.hasTflintConfig ? "config-first" : "smart-default",
+  };
+}
+
+function smartDefaultLinterFor(runner: LintRunnerName): LinterPolicyBuilder {
+  return () => smartDefaultLinter(runner);
+}
+
+const LINTER_POLICY_BUILDERS: ReadonlyArray<readonly [readonly string[], LinterPolicyBuilder]> = [
+  [JSTS_EXTENSIONS, jstsLinterPolicy],
+  [[".py", ".pyi"], pythonLinterPolicy],
+  [[".css", ".scss", ".sass", ".less"], smartDefaultLinterFor("stylelint")],
+  [[".sql"], () => configFirstLinter("sqlfluff", ["sqlfluff"])],
+  [[".rb", ".rake", ".gemspec", ".ru"], smartDefaultLinterFor("rubocop")],
+  [[".yaml", ".yml"], smartDefaultLinterFor("yamllint")],
+  [[".md", ".mdx"], smartDefaultLinterFor("markdownlint")],
+  [[".html", ".htm"], smartDefaultLinterFor("htmlhint")],
+  [[".kt", ".kts"], kotlinLinterPolicy],
+  [[".toml"], smartDefaultLinterFor("taplo")],
+  [
+    [".go"],
+    (context) =>
+      configFirstLinter(
+        "golangci-lint",
+        runnersWhenConfigured("golangci-lint", context.hasGolangciConfig),
+      ),
+  ],
+  [
+    [".php"],
+    (context) =>
+      configFirstLinter("phpstan", runnersWhenConfigured("phpstan", context.hasPhpstanConfig)),
+  ],
+  [[".rs"], smartDefaultLinterFor("rust-clippy")],
+  [[".sh", ".bash"], smartDefaultLinterFor("shellcheck")],
+  [[".fish"], smartDefaultLinterFor("fish-indent")],
+  [[".tf", ".tfvars"], tflintLinterPolicy],
+  [[".ex", ".exs", ".eex", ".heex", ".leex"], smartDefaultLinterFor("credo")],
+  [[".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".ino"], smartDefaultLinterFor("cpp-check")],
+  [[".dart"], smartDefaultLinterFor("dart-analyze")],
+  [[".gleam"], smartDefaultLinterFor("gleam-check")],
+  [[".ps1", ".psm1", ".psd1"], smartDefaultLinterFor("psscriptanalyzer")],
+  [[".prisma"], smartDefaultLinterFor("prisma-validate")],
+];
+
+const LINTER_POLICY_BY_EXTENSION = new Map<string, LinterPolicyBuilder>(
+  LINTER_POLICY_BUILDERS.flatMap(([extensions, build]) =>
+    extensions.map((extension): [string, LinterPolicyBuilder] => [extension, build]),
+  ),
+);
+
+function linterPolicyForFileName(fileName: string): LinterPolicy | undefined {
+  if (fileName === "dockerfile") return smartDefaultLinter("hadolint");
+  if (TERRAGRUNT_FILENAMES.includes(fileName)) return smartDefaultLinter("terragrunt");
+  return undefined;
+}
+
 export function getLinterPolicyForFile(
   filePath: string,
   context: LinterPolicyContext = {},
 ): LinterPolicy | undefined {
-  const ext = path.extname(filePath).toLowerCase();
-
-  if ([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].includes(ext)) {
-    const policy = getJstsLintPolicy({
-      hasEslintConfig: context.hasEslintConfig,
-      hasOxlintConfig: context.hasOxlintConfig,
-      hasBiomeConfig: context.hasBiomeConfig,
-    });
-    return {
-      runnerNames: ["eslint", "oxlint", "biome-check-json"],
-      preferredRunners: policy.preferredRunners,
-      defaultRunner: policy.preferredRunners[0],
-      defaultWhenUnconfigured: !policy.hasEslintConfig && !policy.hasOxlintConfig,
-      gate: policy.hasEslintConfig ? "config-first" : "smart-default",
-    };
-  }
-
-  if ([".py", ".pyi"].includes(ext)) {
-    const preferredRunners: LintRunnerName[] = ["ruff-lint"];
-    if (context.hasMypyConfig) preferredRunners.push("mypy");
-    return {
-      runnerNames: ["ruff-lint", "mypy"],
-      preferredRunners,
-      defaultRunner: "ruff-lint",
-      defaultWhenUnconfigured: true,
-      gate: context.hasMypyConfig ? "mixed" : "smart-default",
-    };
-  }
-
-  if ([".css", ".scss", ".sass", ".less"].includes(ext)) {
-    return {
-      runnerNames: ["stylelint"],
-      preferredRunners: ["stylelint"],
-      defaultRunner: "stylelint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".sql") {
-    return {
-      runnerNames: ["sqlfluff"],
-      preferredRunners: ["sqlfluff"],
-      defaultRunner: "sqlfluff",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-    };
-  }
-
-  if ([".rb", ".rake", ".gemspec", ".ru"].includes(ext)) {
-    return {
-      runnerNames: ["rubocop"],
-      preferredRunners: ["rubocop"],
-      defaultRunner: "rubocop",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".yaml", ".yml"].includes(ext)) {
-    return {
-      runnerNames: ["yamllint"],
-      preferredRunners: ["yamllint"],
-      defaultRunner: "yamllint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".md", ".mdx"].includes(ext)) {
-    return {
-      runnerNames: ["markdownlint"],
-      preferredRunners: ["markdownlint"],
-      defaultRunner: "markdownlint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".html", ".htm"].includes(ext)) {
-    return {
-      runnerNames: ["htmlhint"],
-      preferredRunners: ["htmlhint"],
-      defaultRunner: "htmlhint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (path.basename(filePath).toLowerCase() === "dockerfile") {
-    return {
-      runnerNames: ["hadolint"],
-      preferredRunners: ["hadolint"],
-      defaultRunner: "hadolint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (TERRAGRUNT_FILENAMES.includes(path.basename(filePath).toLowerCase())) {
-    return {
-      runnerNames: ["terragrunt"],
-      preferredRunners: ["terragrunt"],
-      defaultRunner: "terragrunt",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".kt", ".kts"].includes(ext)) {
-    const preferredRunners: LintRunnerName[] = [];
-    if (!context.hasKtfmtConfig) preferredRunners.push("ktlint");
-    if (context.hasDetektConfig) preferredRunners.push("detekt");
-    return {
-      runnerNames: ["ktlint", "detekt"],
-      preferredRunners,
-      defaultRunner: preferredRunners[0],
-      defaultWhenUnconfigured: true,
-      gate: context.hasKtfmtConfig
-        ? "config-first"
-        : context.hasDetektConfig
-          ? "mixed"
-          : "smart-default",
-    };
-  }
-
-  if (ext === ".toml") {
-    return {
-      runnerNames: ["taplo"],
-      preferredRunners: ["taplo"],
-      defaultRunner: "taplo",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".go") {
-    return {
-      runnerNames: ["golangci-lint"],
-      preferredRunners: context.hasGolangciConfig ? ["golangci-lint"] : [],
-      defaultRunner: "golangci-lint",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-    };
-  }
-
-  if (ext === ".php") {
-    return {
-      runnerNames: ["phpstan"],
-      preferredRunners: context.hasPhpstanConfig ? ["phpstan"] : [],
-      defaultRunner: "phpstan",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-    };
-  }
-
-  if (ext === ".rs") {
-    return {
-      runnerNames: ["rust-clippy"],
-      preferredRunners: ["rust-clippy"],
-      defaultRunner: "rust-clippy",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".sh", ".bash"].includes(ext)) {
-    return {
-      runnerNames: ["shellcheck"],
-      preferredRunners: ["shellcheck"],
-      defaultRunner: "shellcheck",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".fish") {
-    return {
-      runnerNames: ["fish-indent"],
-      preferredRunners: ["fish-indent"],
-      defaultRunner: "fish-indent",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".tf", ".tfvars"].includes(ext)) {
-    return {
-      runnerNames: ["tflint"],
-      preferredRunners: ["tflint"],
-      defaultRunner: "tflint",
-      defaultWhenUnconfigured: true,
-      gate: context.hasTflintConfig ? "config-first" : "smart-default",
-    };
-  }
-
-  if ([".ex", ".exs", ".eex", ".heex", ".leex"].includes(ext)) {
-    return {
-      runnerNames: ["credo"],
-      preferredRunners: ["credo"],
-      defaultRunner: "credo",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".ino"].includes(ext)) {
-    return {
-      runnerNames: ["cpp-check"],
-      preferredRunners: ["cpp-check"],
-      defaultRunner: "cpp-check",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".dart") {
-    return {
-      runnerNames: ["dart-analyze"],
-      preferredRunners: ["dart-analyze"],
-      defaultRunner: "dart-analyze",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".gleam") {
-    return {
-      runnerNames: ["gleam-check"],
-      preferredRunners: ["gleam-check"],
-      defaultRunner: "gleam-check",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if ([".ps1", ".psm1", ".psd1"].includes(ext)) {
-    return {
-      runnerNames: ["psscriptanalyzer"],
-      preferredRunners: ["psscriptanalyzer"],
-      defaultRunner: "psscriptanalyzer",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  if (ext === ".prisma") {
-    return {
-      runnerNames: ["prisma-validate"],
-      preferredRunners: ["prisma-validate"],
-      defaultRunner: "prisma-validate",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-    };
-  }
-
-  return undefined;
+  const buildForExtension = LINTER_POLICY_BY_EXTENSION.get(path.extname(filePath).toLowerCase());
+  if (buildForExtension) return buildForExtension(context);
+  return linterPolicyForFileName(path.basename(filePath).toLowerCase());
 }
 
 export function getCachedProjectConventions(cwd: string): ProjectConventions | undefined {
@@ -1507,189 +1396,108 @@ export function getLinterPolicyForCwd(filePath: string, cwd: string): LinterPoli
   return policy;
 }
 
+type AutofixPolicyBuilder = (context: AutofixPolicyContext) => AutofixPolicy | undefined;
+
+function smartDefaultAutofix(tool: AutofixToolName): AutofixPolicy {
+  return {
+    toolNames: [tool],
+    preferredTools: [tool],
+    defaultTool: tool,
+    defaultWhenUnconfigured: true,
+    gate: "smart-default",
+    safe: true,
+  };
+}
+
+function configFirstAutofix(
+  defaultTool: AutofixToolName,
+  toolNames: AutofixToolName[] = [defaultTool],
+  preferredTools: AutofixToolName[] = [defaultTool],
+): AutofixPolicy {
+  return {
+    toolNames,
+    preferredTools,
+    defaultTool,
+    defaultWhenUnconfigured: false,
+    gate: "config-first",
+    safe: true,
+  };
+}
+
+function smartDefaultAutofixFor(tool: AutofixToolName): AutofixPolicyBuilder {
+  return () => smartDefaultAutofix(tool);
+}
+
+function jstsAutofixTools(): AutofixToolName[] {
+  return ["eslint", "oxlint", "biome"];
+}
+
+function jstsAutofixPolicy(context: AutofixPolicyContext): AutofixPolicy {
+  if (context.hasEslintConfig) return configFirstAutofix("eslint", jstsAutofixTools());
+  if (context.hasOxlintConfig) {
+    return {
+      toolNames: jstsAutofixTools(),
+      preferredTools: ["oxlint"],
+      defaultTool: "oxlint",
+      defaultWhenUnconfigured: false,
+      gate: "smart-default",
+      safe: true,
+    };
+  }
+  return {
+    toolNames: jstsAutofixTools(),
+    preferredTools: ["biome"],
+    defaultTool: "biome",
+    defaultWhenUnconfigured: true,
+    gate: "smart-default",
+    safe: true,
+    scope: "cargo-project",
+  };
+}
+
+function kotlinAutofixPolicy(context: AutofixPolicyContext): AutofixPolicy {
+  if (context.hasKtlintConfig) return configFirstAutofix("ktlint", ["ktlint", "ktfmt", "detekt"]);
+  if (context.hasKtfmtConfig) return configFirstAutofix("ktfmt", ["ktfmt", "detekt", "ktlint"]);
+  if (context.hasDetektConfig) return configFirstAutofix("detekt", ["detekt", "ktlint"]);
+  return { ...smartDefaultAutofix("ktlint"), toolNames: ["ktlint", "detekt"] };
+}
+
+const AUTOFIX_POLICY_BUILDERS: ReadonlyArray<readonly [readonly string[], AutofixPolicyBuilder]> = [
+  [JSTS_EXTENSIONS, jstsAutofixPolicy],
+  [
+    [".json", ".jsonc"],
+    (context) => (context.hasBiomeConfig ? configFirstAutofix("biome") : undefined),
+  ],
+  [[".py", ".pyi"], smartDefaultAutofixFor("ruff")],
+  [[".css", ".scss", ".sass", ".less"], smartDefaultAutofixFor("stylelint")],
+  [[".sql"], () => configFirstAutofix("sqlfluff")],
+  [[".rb", ".rake", ".gemspec", ".ru"], smartDefaultAutofixFor("rubocop")],
+  [[".kt", ".kts"], kotlinAutofixPolicy],
+  [
+    [".go"],
+    (context) =>
+      configFirstAutofix(
+        "golangci-lint",
+        ["golangci-lint"],
+        context.hasGolangciConfig ? ["golangci-lint"] : [],
+      ),
+  ],
+  [[".md", ".mdx"], smartDefaultAutofixFor("markdownlint")],
+  [[".rs"], smartDefaultAutofixFor("rust-clippy")],
+  [[".dart"], () => ({ ...smartDefaultAutofix("dart-analyze"), scope: "dart-project" })],
+];
+
+const AUTOFIX_POLICY_BY_EXTENSION = new Map<string, AutofixPolicyBuilder>(
+  AUTOFIX_POLICY_BUILDERS.flatMap(([extensions, build]) =>
+    extensions.map((extension): [string, AutofixPolicyBuilder] => [extension, build]),
+  ),
+);
+
 export function getAutofixPolicyForFile(
   filePath: string,
   context: AutofixPolicyContext = {},
 ): AutofixPolicy | undefined {
-  const ext = path.extname(filePath).toLowerCase();
-
-  if ([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].includes(ext)) {
-    if (context.hasEslintConfig) {
-      return {
-        toolNames: ["eslint", "oxlint", "biome"],
-        preferredTools: ["eslint"],
-        defaultTool: "eslint",
-        defaultWhenUnconfigured: false,
-        gate: "config-first",
-        safe: true,
-      };
-    }
-    if (context.hasOxlintConfig) {
-      return {
-        toolNames: ["eslint", "oxlint", "biome"],
-        preferredTools: ["oxlint"],
-        defaultTool: "oxlint",
-        defaultWhenUnconfigured: false,
-        gate: "smart-default",
-        safe: true,
-      };
-    }
-    return {
-      toolNames: ["eslint", "oxlint", "biome"],
-      preferredTools: ["biome"],
-      defaultTool: "biome",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-      scope: "cargo-project",
-    };
-  }
-
-  if ([".json", ".jsonc"].includes(ext)) {
-    if (!context.hasBiomeConfig) {
-      return undefined;
-    }
-    return {
-      toolNames: ["biome"],
-      preferredTools: ["biome"],
-      defaultTool: "biome",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-      safe: true,
-    };
-  }
-
-  if ([".py", ".pyi"].includes(ext)) {
-    return {
-      toolNames: ["ruff"],
-      preferredTools: ["ruff"],
-      defaultTool: "ruff",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if ([".css", ".scss", ".sass", ".less"].includes(ext)) {
-    return {
-      toolNames: ["stylelint"],
-      preferredTools: ["stylelint"],
-      defaultTool: "stylelint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if (ext === ".sql") {
-    return {
-      toolNames: ["sqlfluff"],
-      preferredTools: ["sqlfluff"],
-      defaultTool: "sqlfluff",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-      safe: true,
-    };
-  }
-
-  if ([".rb", ".rake", ".gemspec", ".ru"].includes(ext)) {
-    return {
-      toolNames: ["rubocop"],
-      preferredTools: ["rubocop"],
-      defaultTool: "rubocop",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if ([".kt", ".kts"].includes(ext)) {
-    if (context.hasKtlintConfig) {
-      return {
-        toolNames: ["ktlint", "ktfmt", "detekt"],
-        preferredTools: ["ktlint"],
-        defaultTool: "ktlint",
-        defaultWhenUnconfigured: false,
-        gate: "config-first",
-        safe: true,
-      };
-    }
-    if (context.hasKtfmtConfig) {
-      return {
-        toolNames: ["ktfmt", "detekt", "ktlint"],
-        preferredTools: ["ktfmt"],
-        defaultTool: "ktfmt",
-        defaultWhenUnconfigured: false,
-        gate: "config-first",
-        safe: true,
-      };
-    }
-    if (context.hasDetektConfig) {
-      return {
-        toolNames: ["detekt", "ktlint"],
-        preferredTools: ["detekt"],
-        defaultTool: "detekt",
-        defaultWhenUnconfigured: false,
-        gate: "config-first",
-        safe: true,
-      };
-    }
-    return {
-      toolNames: ["ktlint", "detekt"],
-      preferredTools: ["ktlint"],
-      defaultTool: "ktlint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if (ext === ".go") {
-    return {
-      toolNames: ["golangci-lint"],
-      preferredTools: context.hasGolangciConfig ? ["golangci-lint"] : [],
-      defaultTool: "golangci-lint",
-      defaultWhenUnconfigured: false,
-      gate: "config-first",
-      safe: true,
-    };
-  }
-
-  if ([".md", ".mdx"].includes(ext)) {
-    return {
-      toolNames: ["markdownlint"],
-      preferredTools: ["markdownlint"],
-      defaultTool: "markdownlint",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if (ext === ".rs") {
-    return {
-      toolNames: ["rust-clippy"],
-      preferredTools: ["rust-clippy"],
-      defaultTool: "rust-clippy",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-    };
-  }
-
-  if (ext === ".dart") {
-    return {
-      toolNames: ["dart-analyze"],
-      preferredTools: ["dart-analyze"],
-      defaultTool: "dart-analyze",
-      defaultWhenUnconfigured: true,
-      gate: "smart-default",
-      safe: true,
-      scope: "dart-project",
-    };
-  }
-
-  return undefined;
+  return AUTOFIX_POLICY_BY_EXTENSION.get(path.extname(filePath).toLowerCase())?.(context);
 }
 
 export function getPreferredAutofixTools(
@@ -1733,42 +1541,109 @@ function findNearestPackageJsonPath(cwd: string): string | undefined {
   return undefined;
 }
 
+function readJsonObjectAt(filePath: string): PackageManifest | undefined {
+  try {
+    return parsePackageManifest(fs.readFileSync(filePath, "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function readExistingJsonObject(filePath: string): PackageManifest | undefined {
+  return fs.existsSync(filePath) ? readJsonObjectAt(filePath) : undefined;
+}
+
+function declaresAnyDependency(
+  manifest: PackageManifest | undefined,
+  dependencyNames: readonly string[],
+): boolean {
+  return dependencyNames.some((name) =>
+    Boolean(manifestDependencyValue(manifest, name, ["devDependencies", "dependencies"])),
+  );
+}
+
 export function hasNearestPackageJsonDependency(cwd: string, dependencyName: string): boolean {
   const pkgPath = findNearestPackageJsonPath(cwd);
   if (!pkgPath) return false;
-  try {
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
-    return Boolean(pkg.dependencies?.[dependencyName] ?? pkg.devDependencies?.[dependencyName]);
-  } catch {}
-  return false;
+  return Boolean(manifestDependencyValue(readJsonObjectAt(pkgPath), dependencyName));
 }
 
 export function hasNearestPackageJsonField(cwd: string, fieldName: string): boolean {
   const pkgPath = findNearestPackageJsonPath(cwd);
   if (!pkgPath) return false;
+  return readJsonObjectAt(pkgPath)?.[fieldName] !== undefined;
+}
+
+function readTextFile(filePath: string): string | undefined {
   try {
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<string, LspDictionaryValue>;
-    return pkg[fieldName] !== undefined;
-  } catch {}
+    return fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+function fileIncludes(filePath: string, needle: string): boolean {
+  return readTextFile(filePath)?.includes(needle) === true;
+}
+
+function fileMentionsCaseInsensitive(filePath: string, lowercaseNeedle: string): boolean {
+  return readTextFile(filePath)?.toLowerCase().includes(lowercaseNeedle) === true;
+}
+
+function anyFileExistsIn(dir: string, fileNames: readonly string[]): boolean {
+  return fileNames.some((fileName) => fs.existsSync(path.join(dir, fileName)));
+}
+
+function readPackageJsonRecord(dir: string): Record<string, LspBoundaryValue> | undefined {
+  const text = readTextFile(path.join(dir, "package.json"));
+  if (text === undefined) return undefined;
+  try {
+    const pkg: LspBoundaryValue = JSON.parse(text);
+    return isObjectRecord(pkg) ? pkg : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function configFileDeclaresTool(configPath: string, requiredSection: string | undefined): boolean {
+  if (!fs.existsSync(configPath)) return false;
+  return requiredSection === undefined || fileIncludes(configPath, requiredSection);
+}
+
+function hasSectionedConfig(
+  cwd: string,
+  configFiles: readonly string[],
+  requiredSections: ReadonlyMap<string, string>,
+): boolean {
+  for (const dir of walkUpDirs(cwd)) {
+    const declared = configFiles.some((configFile) =>
+      configFileDeclaresTool(path.join(dir, configFile), requiredSections.get(configFile)),
+    );
+    if (declared) return true;
+  }
+  return false;
+}
+
+const PYTHON_DEPENDENCY_FILES = ["requirements.txt", "Pipfile", "pyproject.toml"];
+
+function hasDependencyMention(
+  cwd: string,
+  dependencyFiles: readonly string[],
+  dependencyName: string,
+): boolean {
+  for (const dir of walkUpDirs(cwd)) {
+    const mentioned = dependencyFiles.some((dependencyFile) =>
+      fileMentionsCaseInsensitive(path.join(dir, dependencyFile), dependencyName),
+    );
+    if (mentioned) return true;
+  }
   return false;
 }
 
 export function hasEslintConfig(cwd: string): boolean {
   for (const dir of walkUpDirsUntilPackageJson(cwd)) {
-    for (const cfg of ESLINT_CONFIGS) {
-      if (fs.existsSync(path.join(dir, cfg))) return true;
-    }
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) {
-      try {
-        if (JSON.parse(fs.readFileSync(pkgPath, "utf-8")).eslintConfig) return true;
-      } catch {}
-    }
+    if (anyFileExistsIn(dir, ESLINT_CONFIGS)) return true;
+    if (readPackageJsonRecord(dir)?.eslintConfig) return true;
   }
   return false;
 }
@@ -1792,24 +1667,8 @@ export function hasOxfmtConfig(cwd: string): boolean {
     if (fs.existsSync(path.join(dir, "oxfmt.toml"))) return true;
     if (fs.existsSync(path.join(dir, ".oxfmtrc.json"))) return true;
     if (hasVitePlusConfig(dir)) return true;
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) {
-      try {
-        // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as Record<
-          string,
-          LspDictionaryValue
-        >;
-        const deps = {
-          // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-          ...(pkg.dependencies as Record<string, LspDictionaryValue> | undefined),
-
-          // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-          ...(pkg.devDependencies as Record<string, LspDictionaryValue> | undefined),
-        };
-        if (deps["oxfmt"] || deps["@oxc-project/oxfmt"]) return true;
-      } catch {}
-    }
+    const pkg = readExistingJsonObject(path.join(dir, "package.json"));
+    if (declaresAnyDependency(pkg, ["oxfmt", "@oxc-project/oxfmt"])) return true;
   }
   return false;
 }
@@ -1819,155 +1678,70 @@ const OXFMT_SVELTE_TOML_TRUE = /(^|\n)\s*svelte\s*=\s*true\s*(\s*#.*)?(\r?\n|$)/
 export function hasOxfmtSvelteConfig(cwd: string): boolean {
   if (!hasNearestPackageJsonDependency(cwd, "svelte")) return false;
   for (const dir of walkUpDirs(cwd)) {
-    const rcPath = path.join(dir, ".oxfmtrc.json");
-    if (fs.existsSync(rcPath)) {
-      try {
-        // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-        const cfg = JSON.parse(fs.readFileSync(rcPath, "utf-8")) as Record<
-          string,
-          LspDictionaryValue
-        >;
-        if (cfg.svelte === true) return true;
-      } catch {}
-    }
-    const tomlPath = path.join(dir, "oxfmt.toml");
-    if (fs.existsSync(tomlPath)) {
-      try {
-        const content = fs.readFileSync(tomlPath, "utf-8");
-        if (OXFMT_SVELTE_TOML_TRUE.test(content)) return true;
-      } catch {}
-    }
+    if (readExistingJsonObject(path.join(dir, ".oxfmtrc.json"))?.svelte === true) return true;
+    if (fileContentMatches(path.join(dir, "oxfmt.toml"), OXFMT_SVELTE_TOML_TRUE)) return true;
   }
   return false;
+}
+
+function fileContentMatches(filePath: string, pattern: RegExp): boolean {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    return pattern.test(fs.readFileSync(filePath, "utf-8"));
+  } catch {
+    return false;
+  }
 }
 
 export function hasStylelintConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    if (STYLELINT_CONFIGS.some((cfg) => fs.existsSync(path.join(dir, cfg)))) {
-      return true;
-    }
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
-        if (pkg.stylelint) return true;
-      } catch {}
-    }
+    if (anyFileExistsIn(dir, STYLELINT_CONFIGS)) return true;
+    if (readPackageJsonRecord(dir)?.stylelint) return true;
   }
   return false;
 }
 
+const SQLFLUFF_CONFIG_SECTIONS = new Map([
+  ["pyproject.toml", "[tool.sqlfluff]"],
+  ["setup.cfg", "[sqlfluff]"],
+  ["tox.ini", "[sqlfluff]"],
+]);
+
 export function hasSqlfluffConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const cfg of SQLFLUFF_CONFIGS) {
-      const cfgPath = path.join(dir, cfg);
-      if (!fs.existsSync(cfgPath)) continue;
-      if (cfg === "pyproject.toml") {
-        try {
-          const content = fs.readFileSync(cfgPath, "utf-8");
-          if (content.includes("[tool.sqlfluff]")) return true;
-        } catch {}
-        continue;
-      }
-      if (cfg === "setup.cfg" || cfg === "tox.ini") {
-        try {
-          const content = fs.readFileSync(cfgPath, "utf-8");
-          if (content.includes("[sqlfluff]")) return true;
-        } catch {}
-        continue;
-      }
-      return true;
-    }
-  }
-
-  for (const dir of walkUpDirs(cwd)) {
-    for (const depFile of ["requirements.txt", "Pipfile", "pyproject.toml"]) {
-      const depPath = path.join(dir, depFile);
-      if (!fs.existsSync(depPath)) continue;
-      try {
-        const content = fs.readFileSync(depPath, "utf-8").toLowerCase();
-        if (content.includes("sqlfluff")) return true;
-      } catch {}
-    }
-  }
-
-  return false;
+  return (
+    hasSectionedConfig(cwd, SQLFLUFF_CONFIGS, SQLFLUFF_CONFIG_SECTIONS) ||
+    hasDependencyMention(cwd, PYTHON_DEPENDENCY_FILES, "sqlfluff")
+  );
 }
 
 export function hasRubocopConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    for (const cfg of RUBOCOP_CONFIGS) {
-      if (fs.existsSync(path.join(dir, cfg))) return true;
-    }
-    const gemfile = path.join(dir, "Gemfile");
-    if (fs.existsSync(gemfile)) {
-      try {
-        const content = fs.readFileSync(gemfile, "utf-8");
-        if (content.includes("rubocop")) return true;
-      } catch {}
-    }
+    if (anyFileExistsIn(dir, RUBOCOP_CONFIGS)) return true;
+    if (fileIncludes(path.join(dir, "Gemfile"), "rubocop")) return true;
   }
   return false;
 }
+
+const MYPY_CONFIG_SECTIONS = new Map([
+  ["setup.cfg", "[mypy]"],
+  ["pyproject.toml", "[tool.mypy]"],
+]);
 
 export function hasMypyConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const cfg of MYPY_CONFIGS) {
-      const cfgPath = path.join(dir, cfg);
-      if (!fs.existsSync(cfgPath)) continue;
-      if (cfg === "setup.cfg") {
-        try {
-          if (fs.readFileSync(cfgPath, "utf-8").includes("[mypy]")) return true;
-        } catch {}
-        continue;
-      }
-      if (cfg === "pyproject.toml") {
-        try {
-          if (fs.readFileSync(cfgPath, "utf-8").includes("[tool.mypy]")) return true;
-        } catch {}
-        continue;
-      }
-      return true;
-    }
-  }
-  return false;
+  return hasSectionedConfig(cwd, MYPY_CONFIGS, MYPY_CONFIG_SECTIONS);
 }
 
+const YAMLLINT_CONFIG_SECTIONS = new Map([
+  ["pyproject.toml", "[tool.yamllint]"],
+  ["setup.cfg", "[yamllint]"],
+  ["tox.ini", "[yamllint]"],
+]);
+
 export function hasYamllintConfig(cwd: string): boolean {
-  for (const dir of walkUpDirs(cwd)) {
-    for (const cfg of YAMLLINT_CONFIGS) {
-      const cfgPath = path.join(dir, cfg);
-      if (!fs.existsSync(cfgPath)) continue;
-      if (cfg === "pyproject.toml") {
-        try {
-          const content = fs.readFileSync(cfgPath, "utf-8");
-          if (content.includes("[tool.yamllint]")) return true;
-        } catch {}
-        continue;
-      }
-      if (cfg === "setup.cfg" || cfg === "tox.ini") {
-        try {
-          const content = fs.readFileSync(cfgPath, "utf-8");
-          if (content.includes("[yamllint]")) return true;
-        } catch {}
-        continue;
-      }
-      return true;
-    }
-  }
-
-  for (const dir of walkUpDirs(cwd)) {
-    for (const depFile of ["requirements.txt", "Pipfile", "pyproject.toml"]) {
-      const depPath = path.join(dir, depFile);
-      if (!fs.existsSync(depPath)) continue;
-      try {
-        const content = fs.readFileSync(depPath, "utf-8").toLowerCase();
-        if (content.includes("yamllint")) return true;
-      } catch {}
-    }
-  }
-
-  return false;
+  return (
+    hasSectionedConfig(cwd, YAMLLINT_CONFIGS, YAMLLINT_CONFIG_SECTIONS) ||
+    hasDependencyMention(cwd, PYTHON_DEPENDENCY_FILES, "yamllint")
+  );
 }
 
 export function hasMarkdownlintConfig(cwd: string): boolean {
@@ -1976,52 +1750,24 @@ export function hasMarkdownlintConfig(cwd: string): boolean {
 
 export function hasPrettierConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    if (PRETTIER_CONFIGS.some((cfg) => fs.existsSync(path.join(dir, cfg)))) return true;
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
-        if (Object.hasOwn(pkg, "prettier")) return true;
-      } catch {}
-    }
+    if (anyFileExistsIn(dir, PRETTIER_CONFIGS)) return true;
+    const pkg = readPackageJsonRecord(dir);
+    if (pkg && Object.hasOwn(pkg, "prettier")) return true;
   }
   return false;
 }
 
 export function hasBlackConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    const pyproject = path.join(dir, "pyproject.toml");
-    if (fs.existsSync(pyproject)) {
-      try {
-        if (fs.readFileSync(pyproject, "utf-8").includes("[tool.black]")) return true;
-      } catch {}
-    }
+    if (fileIncludes(path.join(dir, "pyproject.toml"), "[tool.black]")) return true;
   }
-
-  for (const dir of walkUpDirs(cwd)) {
-    for (const depFile of ["requirements.txt", "Pipfile"]) {
-      const depPath = path.join(dir, depFile);
-      if (!fs.existsSync(depPath)) continue;
-      try {
-        if (fs.readFileSync(depPath, "utf-8").toLowerCase().includes("black")) return true;
-      } catch {}
-    }
-  }
-
-  return false;
+  return hasDependencyMention(cwd, ["requirements.txt", "Pipfile"], "black");
 }
 
 export function hasRuffConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    for (const cfg of RUFF_PROJECT_CONFIGS) {
-      if (fs.existsSync(path.join(dir, cfg))) return true;
-    }
-    const pyproject = path.join(dir, "pyproject.toml");
-    if (fs.existsSync(pyproject)) {
-      try {
-        if (fs.readFileSync(pyproject, "utf-8").includes("[tool.ruff]")) return true;
-      } catch {}
-    }
+    if (anyFileExistsIn(dir, RUFF_PROJECT_CONFIGS)) return true;
+    if (fileIncludes(path.join(dir, "pyproject.toml"), "[tool.ruff]")) return true;
   }
   return false;
 }
@@ -2197,67 +1943,96 @@ export function _getSpotlessGradleReadCountForTests(): number {
   return spotlessGradleReadCount;
 }
 
-function stripGradleCommentsAndStrings(source: string): string {
-  let result = "";
-  let state: "code" | "line-comment" | "block-comment" | "string" = "code";
-  let quote = "";
-  for (let index = 0; index < source.length; index += 1) {
-    const char = source[index];
-    const next = source[index + 1];
-    if (state === "code") {
-      if (char === "/" && next === "/") {
-        result += "  ";
-        index += 1;
-        state = "line-comment";
-      } else if (char === "/" && next === "*") {
-        result += "  ";
-        index += 1;
-        state = "block-comment";
-      } else if (char === '"' || char === "'") {
-        result += " ";
-        quote = char;
-        state = "string";
-      } else {
-        result += char;
-      }
-      continue;
-    }
+type GradleLexState = "code" | "line-comment" | "block-comment" | "string";
 
-    if (state === "line-comment") {
-      if (char === "\n" || char === "\r") {
-        result += char;
-        state = "code";
-      } else {
-        result += " ";
-      }
-      continue;
-    }
+interface GradleScan {
+  readonly source: string;
+  index: number;
+  state: GradleLexState;
+  quote: string;
+  result: string;
+}
 
-    if (state === "block-comment") {
-      if (char === "*" && next === "/") {
-        result += "  ";
-        index += 1;
-        state = "code";
-      } else {
-        result += char === "\n" || char === "\r" ? char : " ";
-      }
-      continue;
-    }
+function isLineBreak(char: string): boolean {
+  return char === "\n" || char === "\r";
+}
 
-    if (char === "\\") {
-      result += " ";
-      if (index + 1 < source.length) {
-        result += source[index + 1] === "\n" ? "\n" : " ";
-        index += 1;
-      }
-    } else if (char === quote) {
-      result += " ";
-      state = "code";
-    } else {
-      result += char === "\n" || char === "\r" ? char : " ";
-    }
+function blankUnlessLineBreak(char: string): string {
+  return isLineBreak(char) ? char : " ";
+}
+
+function blankTwoCharsAndEnter(scan: GradleScan, state: GradleLexState): void {
+  scan.result += "  ";
+  scan.index += 1;
+  scan.state = state;
+}
+
+function scanGradleCode(scan: GradleScan, char: string, next: string): void {
+  if (char === "/" && next === "/") {
+    blankTwoCharsAndEnter(scan, "line-comment");
+    return;
   }
-  return result;
+  if (char === "/" && next === "*") {
+    blankTwoCharsAndEnter(scan, "block-comment");
+    return;
+  }
+  if (char === '"' || char === "'") {
+    scan.result += " ";
+    scan.quote = char;
+    scan.state = "string";
+    return;
+  }
+  scan.result += char;
+}
+
+function scanGradleLineComment(scan: GradleScan, char: string): void {
+  if (!isLineBreak(char)) {
+    scan.result += " ";
+    return;
+  }
+  scan.result += char;
+  scan.state = "code";
+}
+
+function scanGradleBlockComment(scan: GradleScan, char: string, next: string): void {
+  if (char === "*" && next === "/") {
+    blankTwoCharsAndEnter(scan, "code");
+    return;
+  }
+  scan.result += blankUnlessLineBreak(char);
+}
+
+function scanGradleString(scan: GradleScan, char: string): void {
+  if (char === "\\") {
+    scan.result += " ";
+    if (scan.index + 1 >= scan.source.length) return;
+    scan.result += scan.source.charAt(scan.index + 1) === "\n" ? "\n" : " ";
+    scan.index += 1;
+    return;
+  }
+  if (char === scan.quote) {
+    scan.result += " ";
+    scan.state = "code";
+    return;
+  }
+  scan.result += blankUnlessLineBreak(char);
+}
+
+type GradleScanner = (scan: GradleScan, char: string, next: string) => void;
+
+const GRADLE_SCANNERS = {
+  code: scanGradleCode,
+  "line-comment": scanGradleLineComment,
+  "block-comment": scanGradleBlockComment,
+  string: scanGradleString,
+} satisfies Record<GradleLexState, GradleScanner>;
+
+function stripGradleCommentsAndStrings(source: string): string {
+  const scan: GradleScan = { source, index: 0, state: "code", quote: "", result: "" };
+  for (; scan.index < source.length; scan.index += 1) {
+    GRADLE_SCANNERS[scan.state](scan, source.charAt(scan.index), source.charAt(scan.index + 1));
+  }
+  return scan.result;
 }
 
 function namedGradleBlockBodies(source: string, name: string): string[] {
@@ -2280,30 +2055,47 @@ function namedGradleBlockBodies(source: string, name: string): string[] {
 
 export type SpotlessKotlinFormatter = "ktlint" | "ktfmt";
 
+function readSpotlessKotlinConfig(gradlePath: string): SpotlessKotlinConfigCacheEntry {
+  const mtime = fs.statSync(gradlePath).mtimeMs;
+  const cached = spotlessKotlinConfigCache.get(gradlePath);
+  if (cached?.mtime === mtime) return cached;
+  const source = stripGradleCommentsAndStrings(fs.readFileSync(gradlePath, "utf-8"));
+  spotlessGradleReadCount += 1;
+  const kotlinBodies = namedGradleBlockBodies(source, "spotless").flatMap((spotless) =>
+    namedGradleBlockBodies(spotless, "kotlin"),
+  );
+  const config = {
+    mtime,
+    ktlintConfig: kotlinBodies.some((body) => /\bktlint\s*\(/.test(body)),
+    ktfmtConfig: kotlinBodies.some((body) => /\bktfmt\s*\(/.test(body)),
+  };
+  spotlessKotlinConfigCache.set(gradlePath, config);
+  return config;
+}
+
+function tryReadSpotlessKotlinConfig(
+  gradlePath: string,
+): SpotlessKotlinConfigCacheEntry | undefined {
+  try {
+    return readSpotlessKotlinConfig(gradlePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function spotlessKotlinFormatterIn(gradlePath: string): SpotlessKotlinFormatter | undefined {
+  if (!fs.existsSync(gradlePath)) return undefined;
+  const config = tryReadSpotlessKotlinConfig(gradlePath);
+  if (config?.ktlintConfig) return "ktlint";
+  if (config?.ktfmtConfig) return "ktfmt";
+  return undefined;
+}
+
 export function getSpotlessKotlinFormatter(cwd: string): SpotlessKotlinFormatter | undefined {
   for (const dir of walkUpDirs(cwd)) {
     for (const gradle of KOTLIN_GRADLE_FILES) {
-      const filePath = path.join(dir, gradle);
-      if (!fs.existsSync(filePath)) continue;
-      try {
-        const mtime = fs.statSync(filePath).mtimeMs;
-        let config = spotlessKotlinConfigCache.get(filePath);
-        if (!config || config.mtime !== mtime) {
-          const source = stripGradleCommentsAndStrings(fs.readFileSync(filePath, "utf-8"));
-          spotlessGradleReadCount += 1;
-          const kotlinBodies = namedGradleBlockBodies(source, "spotless").flatMap((spotless) =>
-            namedGradleBlockBodies(spotless, "kotlin"),
-          );
-          config = {
-            mtime,
-            ktlintConfig: kotlinBodies.some((body) => /\bktlint\s*\(/.test(body)),
-            ktfmtConfig: kotlinBodies.some((body) => /\bktfmt\s*\(/.test(body)),
-          };
-          spotlessKotlinConfigCache.set(filePath, config);
-        }
-        if (config.ktlintConfig) return "ktlint";
-        if (config.ktfmtConfig) return "ktfmt";
-      } catch {}
+      const formatter = spotlessKotlinFormatterIn(path.join(dir, gradle));
+      if (formatter) return formatter;
     }
   }
   return undefined;
@@ -2313,19 +2105,17 @@ export function hasKtlintConfig(cwd: string): boolean {
   return getSpotlessKotlinFormatter(cwd) === "ktlint";
 }
 
+const KTFMT_GRADLE_REFERENCE = /ktfmt|com\.facebook\.ktfmt/i;
+
 export function hasKtfmtConfig(cwd: string): boolean {
   const spotlessFormatter = getSpotlessKotlinFormatter(cwd);
   if (spotlessFormatter) return spotlessFormatter === "ktfmt";
   for (const dir of walkUpDirs(cwd)) {
-    if (KTFMT_CONFIG_FILES.some((cfg) => fs.existsSync(path.join(dir, cfg)))) return true;
-    for (const gradle of KTFMT_GRADLE_FILES) {
-      const p = path.join(dir, gradle);
-      if (fs.existsSync(p)) {
-        try {
-          if (/ktfmt|com\.facebook\.ktfmt/i.test(fs.readFileSync(p, "utf-8"))) return true;
-        } catch {}
-      }
-    }
+    if (anyFileExistsIn(dir, KTFMT_CONFIG_FILES)) return true;
+    const gradleMentionsKtfmt = KTFMT_GRADLE_FILES.some((gradle) =>
+      fileContentMatches(path.join(dir, gradle), KTFMT_GRADLE_REFERENCE),
+    );
+    if (gradleMentionsKtfmt) return true;
   }
   return false;
 }
@@ -2364,54 +2154,25 @@ export function findCompiledClassesDir(cwd: string): string | undefined {
 
 export function hasStandardrbConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
-    const gemfile = path.join(dir, "Gemfile");
-    if (fs.existsSync(gemfile)) {
-      try {
-        if (fs.readFileSync(gemfile, "utf-8").includes("standard")) return true;
-      } catch {}
-    }
+    if (fileIncludes(path.join(dir, "Gemfile"), "standard")) return true;
   }
   return false;
 }
 
 export function getRubocopCommand(cwd: string): GetRubocopCommandResultContract {
-  const gemfile = path.join(cwd, "Gemfile");
-  if (fs.existsSync(gemfile)) {
-    try {
-      const content = fs.readFileSync(gemfile, "utf-8");
-      if (content.includes("rubocop")) {
-        return { cmd: "bundle", args: ["exec", "rubocop"] };
-      }
-    } catch {}
+  if (fileIncludes(path.join(cwd, "Gemfile"), "rubocop")) {
+    return { cmd: "bundle", args: ["exec", "rubocop"] };
   }
-
   return { cmd: "rubocop", args: [] };
 }
 
 export function hasVitePlusConfig(cwd: string): boolean {
   for (const dir of walkUpDirs(cwd)) {
     if (fs.existsSync(path.join(dir, "vite-plus.json"))) return true;
-    const pkgPath = path.join(dir, "package.json");
-    if (fs.existsSync(pkgPath)) {
-      try {
-        // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-          dependencies?: Record<string, string>;
-          devDependencies?: Record<string, string>;
-        };
-        const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-        if (deps["vite-plus"] || deps["@voidzero-dev/vite-plus-core"]) {
-          return true;
-        }
-      } catch {}
-    }
-    for (const cfg of VITE_CONFIGS) {
-      const cfgPath = path.join(dir, cfg);
-      if (!fs.existsSync(cfgPath)) continue;
-      try {
-        const content = fs.readFileSync(cfgPath, "utf-8");
-        if (content.includes("vite-plus")) return true;
-      } catch {}
+    const pkg = readExistingJsonObject(path.join(dir, "package.json"));
+    if (declaresAnyDependency(pkg, ["vite-plus", "@voidzero-dev/vite-plus-core"])) return true;
+    if (VITE_CONFIGS.some((cfg) => fileContentMatches(path.join(dir, cfg), /vite-plus/))) {
+      return true;
     }
   }
   return false;

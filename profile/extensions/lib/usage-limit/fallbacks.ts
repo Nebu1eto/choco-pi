@@ -45,7 +45,7 @@ async function readJson(path: string): Promise<{ found: boolean; value: RuntimeV
     throw error;
   }
   try {
-    const value: RuntimeValue = JSON.parse(text);
+    const value: unknown = JSON.parse(text);
     return { found: true, value };
   } catch {
     throw new Error(`Malformed JSON in ${path}`);

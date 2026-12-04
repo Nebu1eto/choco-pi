@@ -1,4 +1,4 @@
-import { arr, obj, opt, str, compile } from "@earendil-works/pi-schema";
+import { arr, obj, opt, str, compile, type Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getLinterPolicyForCwd, hasSqlfluffConfig } from "../../tool-policy.ts";
@@ -13,23 +13,21 @@ const sqlfluff = createAvailabilityChecker("sqlfluff", ".exe");
 
 export { hasSqlfluffConfig };
 
+const SqlfluffViolationSchema = obj(
+  {
+    code: opt(str()),
+    description: opt(str()),
+    line_no: opt(finiteNum()),
+    line_pos: opt(finiteNum()),
+  },
+  { open: true },
+);
+type SqlfluffViolation = Static<typeof SqlfluffViolationSchema>;
 const SqlfluffJsonSchema = arr(
   obj(
     {
       filepath: opt(str()),
-      violations: opt(
-        arr(
-          obj(
-            {
-              code: opt(str()),
-              description: opt(str()),
-              line_no: opt(finiteNum()),
-              line_pos: opt(finiteNum()),
-            },
-            { open: true },
-          ),
-        ),
-      ),
+      violations: opt(arr(SqlfluffViolationSchema)),
     },
     { open: true },
   ),
@@ -75,36 +73,42 @@ const SQLFLUFF_FIXABLE_RULES = new Set<string>([
   "ST02",
 ]);
 
+function toSqlfluffDiagnostic(
+  violation: SqlfluffViolation,
+  description: string,
+  filePath: string,
+): Diagnostic {
+  const code = violation.code ?? "SQL";
+  const fixable = SQLFLUFF_FIXABLE_RULES.has(code);
+  return {
+    id: `sqlfluff-${violation.line_no ?? 1}-${violation.line_pos ?? 1}-${code}`,
+    message: `[${code}] ${description}`,
+    filePath,
+    line: violation.line_no ?? 1,
+    column: violation.line_pos ?? 1,
+    severity: "warning",
+    semantic: "warning",
+    tool: "sqlfluff",
+    rule: code,
+    fixable,
+    fixSuggestion: fixable
+      ? "Run `sqlfluff fix` to apply the deterministic auto-correction for this rule."
+      : undefined,
+  };
+}
+
 function parseSqlfluffOutput(raw: string, filePath: string): Diagnostic[] {
   if (!raw.trim()) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isSqlfluffJson(parsed)) return [];
-
-    const diagnostics: Diagnostic[] = [];
-    for (const item of parsed) {
-      for (const v of item.violations ?? []) {
-        if (!v.description) continue;
-        const code = v.code ?? "SQL";
-        const fixable = SQLFLUFF_FIXABLE_RULES.has(code);
-        diagnostics.push({
-          id: `sqlfluff-${v.line_no ?? 1}-${v.line_pos ?? 1}-${code}`,
-          message: `[${code}] ${v.description}`,
-          filePath,
-          line: v.line_no ?? 1,
-          column: v.line_pos ?? 1,
-          severity: "warning",
-          semantic: "warning",
-          tool: "sqlfluff",
-          rule: code,
-          fixable,
-          fixSuggestion: fixable
-            ? "Run `sqlfluff fix` to apply the deterministic auto-correction for this rule."
-            : undefined,
-        });
-      }
-    }
-    return diagnostics;
+    return parsed.flatMap((item) =>
+      (item.violations ?? []).flatMap((violation) =>
+        violation.description
+          ? [toSqlfluffDiagnostic(violation, violation.description, filePath)]
+          : [],
+      ),
+    );
   } catch {
     return [];
   }

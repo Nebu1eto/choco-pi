@@ -25,7 +25,7 @@ function patch(header: string, alpha = "alpha"): string {
 
 test("comment anchors contain side-specific verbatim context and a content hash", () => {
   const model = parseGitDiff(patch("@@ -10,4 +10,4 @@ function example"), "base", "head");
-  const hunk = model.files[0]!.hunks[0]!;
+  const hunk = model.files[0].hunks[0];
   const anchor = buildCommentAnchor(hunk, "RIGHT", 11);
 
   assert.equal(anchor.hunkHash, hunk.id);
@@ -54,7 +54,7 @@ function rangePatch(): string {
 }
 
 test("a range anchor covers the whole range and round-trips to both of its ends", () => {
-  const hunk = parseGitDiff(rangePatch(), "base", "head").files[0]!.hunks[0]!;
+  const hunk = parseGitDiff(rangePatch(), "base", "head").files[0].hunks[0];
   const range = buildCommentAnchor(hunk, "RIGHT", 4, 3);
   const single = buildCommentAnchor(hunk, "RIGHT", 4);
 
@@ -82,8 +82,8 @@ test("a range anchor covers the whole range and round-trips to both of its ends"
 test("a comment is located in its hunk after line numbers move, by its text", () => {
   const original = parseGitDiff(patch("@@ -10,4 +10,4 @@ function example"), "base", "head-1");
   const moved = parseGitDiff(patch("@@ -20,4 +30,4 @@ function example"), "base", "head-2");
-  const anchor = buildCommentAnchor(original.files[0]!.hunks[0]!, "RIGHT", 11);
-  assert.equal(moved.files[0]!.hunks[0]!.id, anchor.hunkHash);
+  const anchor = buildCommentAnchor(original.files[0].hunks[0], "RIGHT", 11);
+  assert.equal(moved.files[0].hunks[0].id, anchor.hunkHash);
   assert.deepEqual(locateComment({ path: "example.txt", side: "RIGHT", line: 11, anchor }, moved), {
     status: "placed",
     side: "RIGHT",
@@ -96,13 +96,13 @@ test("a comment is located in its hunk after line numbers move, by its text", ()
 
 test("when another line of its hunk changed, the comment is found in the new hunk by its exact text", () => {
   const original = parseGitDiff(patch("@@ -10,4 +10,4 @@ function example"), "base", "head");
-  const anchor = buildCommentAnchor(original.files[0]!.hunks[0]!, "RIGHT", 13);
+  const anchor = buildCommentAnchor(original.files[0].hunks[0], "RIGHT", 13);
   const changed = parseGitDiff(
     patch("@@ -10,4 +10,4 @@ function example", "alpha!"),
     "base",
     "head",
   );
-  const hunk = changed.files[0]!.hunks[0]!;
+  const hunk = changed.files[0].hunks[0];
   assert.notEqual(hunk.id, anchor.hunkHash);
   assert.deepEqual(
     locateComment({ path: "example.txt", side: "RIGHT", line: 13, anchor }, changed),
@@ -119,7 +119,7 @@ test("when another line of its hunk changed, the comment is found in the new hun
 
 test("a snippet whose context changed is outdated, never matched on part of it", () => {
   const model = parseGitDiff(patch("@@ -10,4 +10,4 @@ function example"), "base", "head");
-  const anchor = buildCommentAnchor(model.files[0]!.hunks[0]!, "RIGHT", 11);
+  const anchor = buildCommentAnchor(model.files[0].hunks[0], "RIGHT", 11);
   const changed = parseGitDiff(
     patch("@@ -10,4 +10,4 @@ function example", "alpha changed"),
     "base",
@@ -132,7 +132,7 @@ test("a snippet whose context changed is outdated, never matched on part of it",
 
 test("a snippet found twice in its file is ambiguous; a file not in the comparison is gone", () => {
   const model = parseGitDiff(patch("@@ -10,4 +10,4 @@ function example"), "base", "head");
-  const anchor = buildCommentAnchor(model.files[0]!.hunks[0]!, "RIGHT", 11);
+  const anchor = buildCommentAnchor(model.files[0].hunks[0], "RIGHT", 11);
   const twice = parseGitDiff(
     [
       patch("@@ -10,4 +10,4 @@ function example", "beta").trimEnd(),

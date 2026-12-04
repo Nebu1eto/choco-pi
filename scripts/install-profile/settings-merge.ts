@@ -1,8 +1,14 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { arr, compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import {
+  agentSettingsPath,
+  CHOCO_PI_SETTINGS_KEY,
+  updateAgentSettings,
+  type SettingsObject,
+} from "@choco-pi/shared/agent-settings";
+import { isJsonData, jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
 
-import { isJsonRecord, type JsonRecord } from "../../profile/extensions/lib/runtime-values.ts";
 import { profileMarkerPath } from "../../profile/extensions/lib/profile-marker.ts";
 import {
   DEFAULT_PROFILE_EXTENSIONS,
@@ -26,7 +32,7 @@ const SettingsSchema = obj(
   { open: true },
 );
 const isSettings = compile(SettingsSchema).check;
-export type Settings = Static<typeof SettingsSchema> & JsonRecord;
+export type Settings = Static<typeof SettingsSchema> & JsonObject;
 export type ProjectSettings = Settings & { packages: string[] };
 
 const ManifestSupersedesSchema = obj(
@@ -48,22 +54,49 @@ export async function readJson(target: string, fallback?: Settings): Promise<Set
   }
   const contents = await readFile(target, "utf8");
   try {
-    const parsed: unknown = JSON.parse(contents);
-    if (!isJsonRecord(parsed) || !isSettings(parsed)) throw new Error("invalid settings shape");
-    return parsed;
+    const settings = jsonObjectOf(parseJsonValue(contents));
+    if (settings === undefined || !isSettings(settings)) throw new Error("invalid settings shape");
+    return settings;
   } catch (error) {
     throw new Error(`${target} does not contain valid JSON`, { cause: error });
   }
 }
 
-export async function writeSettings(target: string, settings: Settings): Promise<void> {
-  await mkdir(path.dirname(target), { recursive: true });
-  const temporary = `${target}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`, {
-    mode: 0o600,
+const INSTALLER_SETTING_KEYS = [
+  "modelThinkingLevels",
+  "packages",
+  "extensions",
+  "skills",
+  "prompts",
+];
+
+export function installerOwnedSettingKeys(project: ProjectSettings): string[] {
+  return [...new Set([...Object.keys(project), ...INSTALLER_SETTING_KEYS])].filter(
+    (key) => key !== CHOCO_PI_SETTINGS_KEY,
+  );
+}
+
+export async function writeOwnedSettings(
+  agentDir: string,
+  keys: readonly string[],
+  build: (current: Settings) => Settings,
+): Promise<void> {
+  await updateAgentSettings(agentDir, (current) => {
+    if (!isSettings(current)) {
+      throw new Error(
+        `${agentSettingsPath(agentDir)} does not contain valid JSON: invalid settings shape`,
+      );
+    }
+    const built = build(current);
+    const next: SettingsObject = { ...current };
+    for (const key of keys) {
+      if (!Object.hasOwn(built, key)) continue;
+      const value = built[key];
+      if (!isJsonData(value)) throw new Error(`settings key ${key} is not JSON data`);
+      next[key] = value;
+    }
+    return next;
   });
-  await chmod(temporary, 0o600);
-  await rename(temporary, target);
 }
 
 function unique(values: string[]): string[] {
@@ -71,7 +104,7 @@ function unique(values: string[]): string[] {
 }
 
 function builtinOverrideName(entry: string): string | undefined {
-  return /^[+\-!]builtin:(.+)$/.exec(String(entry))?.[1];
+  return /^[+\-!]builtin:(.+)$/.exec(entry)?.[1];
 }
 
 function withProfileExtensionPolicy(extensions: readonly string[] | undefined): string[] {
@@ -121,7 +154,7 @@ function packageIdentity(
   root: string,
   bundledNames: ReadonlySet<string> = new Set(),
 ): string {
-  const relativeMatch = spec.match(/^\.\/packages\/([^/]+)$/);
+  const relativeMatch = /^\.\/packages\/([^/]+)$/.exec(spec);
   if (relativeMatch) return `local:${relativeMatch[1]}`;
   if (path.isAbsolute(spec)) {
     const resolved = path.resolve(spec);
@@ -149,7 +182,7 @@ function npmPackageName(raw: string): string {
 
 function specVersion(spec: string): string | undefined {
   if (!spec.startsWith("npm:")) return undefined;
-  const match = spec.slice(4).match(/@(\d[^@/]*)$/);
+  const match = /@(\d[^@/]*)$/.exec(spec.slice(4));
   return match?.[1];
 }
 
@@ -358,7 +391,6 @@ export async function readProfileSettings(
     };
   }
   return {
-    ...existingSettings,
     packages: withNewlyBundledPackages(unique(packages), root, offeredPackageNames),
     extensions: withProfileExtensionPolicy(existingSettings.extensions),
     modelThinkingLevels: { ...DEFAULT_PROFILE_MODEL_THINKING_LEVELS },

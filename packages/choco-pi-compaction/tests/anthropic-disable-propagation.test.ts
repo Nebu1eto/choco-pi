@@ -1,5 +1,6 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,20 +8,16 @@ import test from "node:test";
 import {
   type Api,
   InMemoryCredentialStore,
-  InMemoryModelsStore,
   type JsonObject,
   type Model,
 } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CompactionEntry,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
   ModelRegistry,
   ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { ANTHROPIC_BACKEND_ID } from "../src/anthropic/backend.ts";
@@ -35,6 +32,15 @@ import type { TextSummarizer } from "../src/background/text-backend.ts";
 import { type BackendOwnerSpec, resolveBackends } from "../src/background-host/backends.ts";
 import registerCompaction from "../src/index.ts";
 import { mainOwnerKey } from "../src/ownership.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  quietCompactionSettings,
+  recordNotices,
+  registerSealedAnthropic,
+  startBoundSession,
+  writeLaneSidecar,
+} from "./bound-session.ts";
 
 const OAUTH_KEY = "sk-ant-oat01-disable-propagation-non-secret-placeholder";
 const MODEL: Model<"anthropic-messages"> = {
@@ -157,7 +163,9 @@ function deferred(): Deferred {
 
 function heldUntil(gate: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const abort = (): void => reject(new DOMException("aborted", "AbortError"));
+    const abort = (): void => {
+      reject(new DOMException("aborted", "AbortError"));
+    };
     if (signal?.aborted === true) {
       abort();
       return;
@@ -197,97 +205,50 @@ interface RigOptions {
 
 async function createRig(options: RigOptions): Promise<Rig> {
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-disable-propagation-"));
-  const sidecar = join(dir, "background-compaction.json");
-  await writeFile(
-    sidecar,
-    JSON.stringify({
-      enabled: true,
-      text: true,
-      anthropicNative: true,
-      prepareAt: 0.99,
-      hysteresis: 0,
-      reserveTokens: 0,
-      retryBaseMs: 0,
-      cooldownMs: 0,
-      timeoutMs: 20_000,
-      maxOutputTokens: 1_000,
-      ...options.sidecar,
-    }),
-  );
+  const sidecar = await writeLaneSidecar(dir, options.sidecar);
   const foreground = recordingFetch(options.foreground);
   const lane = recordingFetch(options.lane);
   const summarized = { count: 0 };
   const summarizer: TextSummarizer = {
     scope: { provider: MODEL.provider, model: MODEL.id, baseUrl: MODEL.baseUrl },
-    summarize: async () => {
+    summarize: () => {
       summarized.count += 1;
-      return { text: "## Goal\nDISABLE-TEXT-SUMMARY", usage, stopReason: "stop", toolCallCount: 0 };
+      return Promise.resolve({
+        text: "## Goal\nDISABLE-TEXT-SUMMARY",
+        usage,
+        stopReason: "stop",
+        toolCallCount: 0,
+      });
     },
   };
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
-  runtime.registerProvider("anthropic", {
-    api: "anthropic-messages",
-    apiKey: OAUTH_KEY,
-    models: [MODEL, OTHER_MODEL],
-    streamSimple: () => {
-      throw new Error("unwrapped provider stream used");
-    },
-  });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  const runtime = await createOfflineModelRuntime();
+  registerSealedAnthropic(runtime, OAUTH_KEY, [MODEL, OTHER_MODEL]);
+  const settings = quietCompactionSettings();
   const notices: string[] = [];
-  const extension = (pi: ExtensionAPI): void => {
-    pi.on("session_start", (_event, ctx) => {
-      ctx.ui.notify = (message) => {
-        notices.push(message);
-      };
-    });
+  const compaction = (pi: ExtensionAPI): void => {
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => [sidecar],
         createTextSummarizer: () => summarizer,
         anthropic: {
-          readMode: async () => "server-side",
+          readMode: () => Promise.resolve("server-side"),
           fetch: lane.fetch,
           capture: { fetch: foreground.fetch },
         },
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [extension],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model: MODEL,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [recordNotices(notices), compaction],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,
@@ -356,7 +317,7 @@ function foregroundScript() {
   const state = {
     reject: false,
     tokens: 0,
-    beforeReject: async (): Promise<void> => undefined,
+    beforeReject: (): Promise<void> => Promise.resolve(),
   };
   const respond: Respond = async (index) => {
     if (state.reject) {
@@ -513,7 +474,7 @@ test(
       );
 
       await rig.session.setModel(MODEL);
-      script.state.beforeReject = async () => undefined;
+      script.state.beforeReject = () => Promise.resolve();
       script.state.reject = true;
       await rig.session.prompt(`DISABLE-FRESH ${PADDING}`);
       assert.equal(

@@ -139,6 +139,15 @@ function editorThinkingStyle(config: ZentuiConfig, level: string): string | unde
 
 type RenderedMetadataVariable = { plain: string; styled: string };
 
+const METADATA_VALUE_READERS = new Map<string, (values: EditorMetadataValues) => string>([
+  ["model", (values) => values.model],
+  ["model_id", (values) => values.modelId],
+  ["model_name", (values) => values.modelName],
+  ["provider", (values) => values.provider],
+  ["thinking", (values) => (values.thinking.toLowerCase() === "off" ? "" : values.thinking)],
+  ["session_name", (values) => values.sessionName],
+]);
+
 function renderVariable(
   name: string,
   values: EditorMetadataValues,
@@ -146,22 +155,7 @@ function renderVariable(
   config: ZentuiConfig,
 ): RenderedMetadataVariable {
   const colorSource = config.components.editor.colorSource;
-  const thinking = values.thinking.toLowerCase() === "off" ? "" : values.thinking;
-  const raw =
-    name === "model"
-      ? values.model
-      : name === "model_id"
-        ? values.modelId
-        : name === "model_name"
-          ? values.modelName
-          : name === "provider"
-            ? values.provider
-            : name === "thinking"
-              ? thinking
-              : name === "session_name"
-                ? values.sessionName
-                : "";
-  const plain = sanitizeEditorMetadataText(raw);
+  const plain = sanitizeEditorMetadataText(METADATA_VALUE_READERS.get(name)?.(values) ?? "");
   if (!plain) return { plain: "", styled: "" };
 
   if (name === "model" || name === "model_id" || name === "model_name") {

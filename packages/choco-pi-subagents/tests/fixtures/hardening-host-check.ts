@@ -1,46 +1,66 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  arr,
+  bool,
+  compile,
+  num,
+  obj,
+  opt,
+  str,
+  union,
+  type Static,
+} from "@earendil-works/pi-schema";
+import { parseJson } from "./parse-json.ts";
 
 const [tracePath, sessionDir] = process.argv.slice(2);
 if (!tracePath || !sessionDir) {
   throw new Error("usage: node hardening-host-check.ts <trace.jsonl> <session-dir>");
 }
 
-interface TraceEntry {
-  event?: string;
-  mode?: string;
-  child?: boolean;
-  signalAborted?: boolean;
-  resultConsumed?: boolean;
-  terminalResultGeneration?: number;
-  toolName?: string;
-  customType?: string;
-  content?: string;
-  result?: string;
-  args?: string;
-  id?: string;
-  generation?: string;
-  status?: string;
-  pendingSteers?: number;
-  sessionHasQueuedMessages?: boolean;
-}
+const TraceEntrySchema = obj(
+  {
+    event: opt(str()),
+    mode: opt(str()),
+    child: opt(bool()),
+    signalAborted: opt(bool()),
+    resultConsumed: opt(bool()),
+    terminalResultGeneration: opt(num()),
+    toolName: opt(str()),
+    customType: opt(str()),
+    content: opt(str()),
+    result: opt(str()),
+    args: opt(str()),
+    id: opt(str()),
+    generation: opt(union([str(), num()])),
+    status: opt(str()),
+    pendingSteers: opt(num()),
+    sessionHasQueuedMessages: opt(bool()),
+  },
+  { open: true },
+);
+type TraceEntry = Static<typeof TraceEntrySchema>;
+const traceEntryValidator = compile(TraceEntrySchema);
 
-interface SessionEntry {
-  type?: string;
-  customType?: string;
-  content?: string | Array<{ type?: string; text?: string }>;
-  message?: {
-    role?: string;
-    toolName?: string;
-    content?: string | Array<{ type?: string; text?: string }>;
-  };
-}
-
-function parseLine<T>(line: string): T {
-  const parsed: unknown = JSON.parse(line);
-  // SAFETY: Callers consume only optional fields and strictly validate every required value.
-  return parsed as T;
-}
+const ContentSchema = union([
+  str(),
+  arr(obj({ type: opt(str()), text: opt(str()) }, { open: true })),
+]);
+const SessionEntrySchema = obj(
+  {
+    type: opt(str()),
+    customType: opt(str()),
+    content: opt(ContentSchema),
+    message: opt(
+      obj({ role: opt(str()), toolName: opt(str()), content: opt(ContentSchema) }, { open: true }),
+    ),
+  },
+  { open: true },
+);
+type SessionEntry = Static<typeof SessionEntrySchema>;
+const sessionEntryValidator = compile(SessionEntrySchema);
+const agentArgumentsValidator = compile(obj({ agent_id: opt(str()) }, { open: true }));
+const parseSessionEntry = (line: string): SessionEntry => parseJson(line, sessionEntryValidator);
 
 function contentText(content: SessionEntry["content"]): string {
   if (!content) return "";
@@ -58,14 +78,14 @@ const entries = (await readFile(tracePath, "utf8"))
   .trim()
   .split("\n")
   .filter(Boolean)
-  .map((line) => parseLine<TraceEntry>(line));
+  .map((line) => parseJson(line, traceEntryValidator));
 const requireEvidence = (condition: boolean, message: string) => {
   if (!condition) throw new Error(`hardening host check failed: ${message}`);
 };
 const one = (predicate: (entry: TraceEntry) => boolean, message: string) => {
   const matches = entries.filter(predicate);
   requireEvidence(matches.length === 1, message);
-  return matches[0]!;
+  return matches[0];
 };
 const position = (entry: TraceEntry) => entries.indexOf(entry);
 
@@ -124,7 +144,7 @@ requireEvidence(settled.pendingSteers === 0, "production pending steer queue was
 requireEvidence(settled.sessionHasQueuedMessages === false, "host queued messages were not empty");
 requireEvidence(
   [started, steer, aborted, settled, sent, seen, consumed, continued].every(
-    (entry, index, ordered) => index === 0 || position(ordered[index - 1]!) < position(entry),
+    (entry, index, ordered) => index === 0 || position(ordered[index - 1]) < position(entry),
   ),
   "required start/steer/abort/settle/send/seen/consume/continue ordering was violated",
 );
@@ -151,7 +171,7 @@ requireEvidence(
   "steer was not addressed to the same child",
 );
 requireEvidence(
-  contentText(parseLine<SessionEntry>(consumed.result ?? "{}").content).includes(
+  contentText(parseSessionEntry(consumed.result ?? "{}").content).includes(
     `Status: ${expectedStatus}`,
   ),
   "actual get_subagent_result output lacks expected status",
@@ -173,7 +193,7 @@ for (const path of await sessionFiles(sessionDir)) {
     ...(await readFile(path, "utf8"))
       .split("\n")
       .filter(Boolean)
-      .map((line) => parseLine<SessionEntry>(line)),
+      .map((line) => parseSessionEntry(line)),
   );
 }
 const persistedNotifications = sessionEntries.filter(
@@ -183,7 +203,7 @@ requireEvidence(
   persistedNotifications.length === 1,
   "persisted terminal notification is not unique",
 );
-const persistedXml = contentText(persistedNotifications[0]!.content);
+const persistedXml = contentText(persistedNotifications[0].content);
 requireEvidence(
   xmlValue(persistedXml, "task-id") === childId,
   "persisted notification child ID mismatch",
@@ -208,8 +228,8 @@ requireEvidence(
   "persisted get_subagent_result result is not unique",
 );
 requireEvidence(
-  contentText(persistedResults[0]!.message?.content).includes(`Status: ${expectedStatus}`) &&
-    contentText(persistedResults[0]!.message?.content).includes(`Agent: ${childId}\n`),
+  contentText(persistedResults[0].message?.content).includes(`Status: ${expectedStatus}`) &&
+    contentText(persistedResults[0].message?.content).includes(`Agent: ${childId}\n`),
   "persisted get_subagent_result output lacks expected status or child ID",
 );
 
@@ -258,27 +278,27 @@ if (mode === "manual-stop") {
   );
   const ordered = [
     steer,
-    stopStarts[0]!,
+    stopStarts[0],
     cancellation,
     stoppedEvent,
-    stopEnds[0]!,
-    stopStarts[1]!,
-    stopEnds[1]!,
+    stopEnds[0],
+    stopStarts[1],
+    stopEnds[1],
     pending,
     released,
     aborted,
   ];
   requireEvidence(
-    ordered.every((entry, index) => index === 0 || position(ordered[index - 1]!) < position(entry)),
+    ordered.every((entry, index) => index === 0 || position(ordered[index - 1]) < position(entry)),
     "manual stop handshake ordering violated",
   );
   for (const start of stopStarts)
     requireEvidence(
-      parseLine<{ agent_id?: string }>(start.args ?? "{}").agent_id === childId,
+      parseJson(start.args ?? "{}", agentArgumentsValidator).agent_id === childId,
       "stop child ID mismatch",
     );
   for (const content of [
-    ...stopEnds.map((entry) => parseLine<SessionEntry>(entry.result ?? "{}").content),
+    ...stopEnds.map((entry) => parseSessionEntry(entry.result ?? "{}").content),
     ...persistedStops.map((entry) => entry.message?.content),
   ]) {
     const text = contentText(content);

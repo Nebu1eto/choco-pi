@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "../guards.ts";
 import { fingerprintEntries, prefixReferences, prefixTouchScan } from "./snapshot.ts";
 import {
   type AdmissionRecord,
@@ -74,7 +75,7 @@ export function buildRecord(
   return parseRecord(record);
 }
 
-export function parseRecord<T>(value: T): CandidateRecord | undefined {
+export function parseRecord(value: RuntimeValue): CandidateRecord | undefined {
   return isCandidateRecord(value) ? structuredClone(value) : undefined;
 }
 

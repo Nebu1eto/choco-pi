@@ -22,7 +22,9 @@ const CHILD_FILE = "/tmp/choco-pi-journal-test/child.jsonl";
 
 async function setup(t: TestContext): Promise<{ env: UsageLimitEnv; session: AgentSession }> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session = await env.childSession();
   return { env, session };
 }
@@ -105,23 +107,25 @@ test("every transition of a background run is journaled with its fields", async 
     assert.equal(entry.suspended, false);
   }
   const queued = entries.find((entry) => entry.agent.id === second);
-  assert.equal(queued?.agent.prompt, "task two");
-  assert.equal(queued?.agent.result, undefined, "no result before a terminal status");
+  assert.ok(queued);
+  assert.equal(queued.agent.prompt, "task two");
+  assert.equal(queued.agent.result, undefined, "no result before a terminal status");
   const final = lastOf(entries, second)?.agent;
-  assert.equal(final?.type, "implementer");
-  assert.equal(final?.description, "journal probe");
-  assert.equal(final?.depth, 1);
-  assert.equal(final?.handle, manager.getRecord(second)?.handle);
-  assert.deepEqual(final?.model, { provider: "anthropic", id: "claude-opus-4-5" });
-  assert.equal(final?.options.readOnly, true, "readOnly survives into the journal");
-  assert.equal(final?.options.isBackground, true);
-  assert.equal(final?.options.maxTurns, 7);
-  assert.deepEqual(final?.options.budgets, { timeoutMs: 60_000 });
-  assert.equal(final?.options.isolated, true);
-  assert.equal(final?.revivals, 0);
-  assert.equal(final?.resultConsumed, false);
-  assert.equal(final?.stoppedByUser, undefined);
-  assert.equal(final?.result, "second done");
+  assert.ok(final);
+  assert.equal(final.type, "implementer");
+  assert.equal(final.description, "journal probe");
+  assert.equal(final.depth, 1);
+  assert.equal(final.handle, manager.getRecord(second)?.handle);
+  assert.deepEqual(final.model, { provider: "anthropic", id: "claude-opus-4-5" });
+  assert.equal(final.options.readOnly, true, "readOnly survives into the journal");
+  assert.equal(final.options.isBackground, true);
+  assert.equal(final.options.maxTurns, 7);
+  assert.deepEqual(final.options.budgets, { timeoutMs: 60_000 });
+  assert.equal(final.options.isolated, true);
+  assert.equal(final.revivals, 0);
+  assert.equal(final.resultConsumed, false);
+  assert.equal(final.stoppedByUser, undefined);
+  assert.equal(final.result, "second done");
 });
 
 test("a failing sink never breaks the run and is reported once per record", async (t) => {
@@ -232,7 +236,9 @@ test("a usage-limit park journals waiting_for_reset with usageWait, then queued 
     corroborate: () => ({ ready: false, resetAt, evidence: "confirmed" }),
   });
   const installed = installPolicy(state, env.owner);
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const { manager, runs } = managed(t);
   const { entries } = journal(manager, env.owner);
 
@@ -241,13 +247,16 @@ test("a usage-limit park journals waiting_for_reset with usageWait, then queued 
   await flush();
   assert.equal(manager.getRecord(id)?.status, "waiting_for_reset");
   const parked = lastOf(entries, id)?.agent;
-  assert.equal(parked?.status, "waiting_for_reset");
-  assert.equal(parked?.usageWait?.providerKey, "anthropic");
-  assert.equal(parked?.usageWait?.resetAt, resetAt);
-  assert.equal(parked?.usageWait?.classification.kind, "quota");
-  assert.equal(parked?.usageWait?.classification.provider, "anthropic");
-  assert.deepEqual(parked?.usageWait?.steers, []);
-  assert.equal(parked?.error, undefined, "a parked record carries no terminal text");
+  assert.ok(parked);
+  assert.equal(parked.status, "waiting_for_reset");
+  const usageWait = parked.usageWait;
+  assert.ok(usageWait);
+  assert.equal(usageWait.providerKey, "anthropic");
+  assert.equal(usageWait.resetAt, resetAt);
+  assert.equal(usageWait.classification.kind, "quota");
+  assert.equal(usageWait.classification.provider, "anthropic");
+  assert.deepEqual(usageWait.steers, []);
+  assert.equal(parked.error, undefined, "a parked record carries no terminal text");
 
   assert.equal(manager.steer(id, "also check the tests"), true);
   await flush();

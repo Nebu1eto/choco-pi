@@ -29,12 +29,10 @@ function resolveSubscription(ctx: ExtensionContext): boolean | undefined {
   if (model.provider === "kimi-coding") return true;
 
   try {
-    // SAFETY: the preceding runtime guard validates the members used through this structural view.
-    const registry = ctx.modelRegistry as {
-      isUsingOAuth?: (candidate: typeof model) => BoundaryValue;
-    };
-    if (!isCallable(registry?.isUsingOAuth)) return undefined;
-    const result = registry.isUsingOAuth(model);
+    const registry = ctx.modelRegistry;
+    const resolved = registry.find(model.provider, model.id);
+    if (!resolved) return undefined;
+    const result: BoundaryValue = registry.isUsingOAuth(resolved);
     return isBoolean(result) ? result : undefined;
   } catch {
     return undefined;

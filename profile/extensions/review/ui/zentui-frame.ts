@@ -1,8 +1,9 @@
+import { isStringArray } from "@choco-pi/shared/value-guards";
 import { propertiesWhen } from "../../lib/runtime-values.ts";
 import {
   isBoolean,
   isFunction,
-  isObject,
+  isRuntimeRecord,
   isString,
   type RuntimeValue,
 } from "../../lib/runtime-values.ts";
@@ -21,6 +22,10 @@ import {
 import { parseEditorRule } from "./review-input.ts";
 
 export { resolveZentuiFile };
+
+function hasCount(count: string | undefined): boolean {
+  return count !== undefined && count !== "";
+}
 
 export type FrameModel = {
   label: string;
@@ -43,7 +48,7 @@ export type ZentuiFrameAdapter = {
   frame(options: FrameOptions): string[];
 };
 
-export type ZentuiLoader = () => Promise<ZentuiModules | undefined>;
+export type ZentuiLoader = () => Promise<RuntimeValue>;
 
 type MinimalistEditorMetadata = {
   cwd: string;
@@ -100,45 +105,49 @@ export type ZentuiModules = {
 export const FRAME_BORDER_WIDTH = 4;
 export const FRAME_BORDER_ROWS = 2;
 
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null;
-}
-
-function isStringArray(value: RuntimeValue): value is string[] {
-  return Array.isArray(value) && value.every((entry) => isString(entry));
-}
-
 function unframed(options: FrameOptions): string[] {
   return options.autocompleteLines?.length
     ? [...options.editorLines, ...options.autocompleteLines]
     : options.editorLines;
 }
 
+function isMinimalistFrameRenderer(
+  value: RuntimeValue,
+): value is ZentuiModules["renderMinimalistFrame"] {
+  return isFunction(value);
+}
+
+function isZentuiConfigLoader(value: RuntimeValue): value is ZentuiModules["loadConfig"] {
+  return isFunction(value);
+}
+
+function isPolishedEditorFrameRenderer(
+  value: RuntimeValue,
+): value is NonNullable<ZentuiModules["renderPolishedEditorFrame"]> {
+  return isFunction(value);
+}
+
+function isProviderLabelFormatter(
+  value: RuntimeValue,
+): value is NonNullable<ZentuiModules["formatProviderLabel"]> {
+  return isFunction(value);
+}
+
 function validateModules(candidate: RuntimeValue): ZentuiModules | undefined {
-  if (!isRecord(candidate)) return undefined;
-  const renderMinimalistFrame = candidate["renderMinimalistFrame"];
-  const loadConfig = candidate["loadConfig"];
-  if (!isFunction(renderMinimalistFrame) || !isFunction(loadConfig)) {
+  if (!isRuntimeRecord(candidate)) return undefined;
+  const { renderMinimalistFrame, loadConfig, renderPolishedEditorFrame, formatProviderLabel } =
+    candidate;
+  if (!isMinimalistFrameRenderer(renderMinimalistFrame) || !isZentuiConfigLoader(loadConfig)) {
     return undefined;
   }
-  const renderPolishedEditorFrame = candidate["renderPolishedEditorFrame"];
-  const formatProviderLabel = candidate["formatProviderLabel"];
-  return {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    renderMinimalistFrame: renderMinimalistFrame as ZentuiModules["renderMinimalistFrame"],
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    loadConfig: loadConfig as ZentuiModules["loadConfig"],
-    ...propertiesWhen(isFunction(renderPolishedEditorFrame), () => ({
-      // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      renderPolishedEditorFrame: renderPolishedEditorFrame as NonNullable<
-        ZentuiModules["renderPolishedEditorFrame"]
-      >,
-    })),
-    ...propertiesWhen(isFunction(formatProviderLabel), () => ({
-      // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      formatProviderLabel: formatProviderLabel as NonNullable<ZentuiModules["formatProviderLabel"]>,
-    })),
-  };
+  const modules: ZentuiModules = { renderMinimalistFrame, loadConfig };
+  if (isPolishedEditorFrameRenderer(renderPolishedEditorFrame)) {
+    modules.renderPolishedEditorFrame = renderPolishedEditorFrame;
+  }
+  if (isProviderLabelFormatter(formatProviderLabel)) {
+    modules.formatProviderLabel = formatProviderLabel;
+  }
+  return modules;
 }
 
 const defaultLoader: ZentuiLoader = async () => {
@@ -153,30 +162,30 @@ const defaultLoader: ZentuiLoader = async () => {
     importZentuiModule(ZENTUI_UI),
     importZentuiModule(ZENTUI_FORMAT),
   ]);
-  if (!isRecord(editor) || !isRecord(config)) return undefined;
-  return validateModules({
-    renderMinimalistFrame: editor["renderMinimalistFrame"],
-    loadConfig: config["loadConfig"],
-    renderPolishedEditorFrame: ui?.["renderPolishedEditorFrame"],
-    formatProviderLabel: format?.["formatProviderLabel"],
-  });
+  if (!isRuntimeRecord(editor) || !isRuntimeRecord(config)) return undefined;
+  return {
+    renderMinimalistFrame: editor.renderMinimalistFrame,
+    loadConfig: config.loadConfig,
+    renderPolishedEditorFrame: ui?.renderPolishedEditorFrame,
+    formatProviderLabel: format?.formatProviderLabel,
+  };
 };
 
 function editorConfig(config: ZentuiConfig): Record<string, RuntimeValue> {
-  const components = config["components"];
-  const editor = isRecord(components) ? components["editor"] : undefined;
-  return isRecord(editor) ? editor : {};
+  const components = config.components;
+  const editor = isRuntimeRecord(components) ? components.editor : undefined;
+  return isRuntimeRecord(editor) ? editor : {};
 }
 
 function editorStyle(config: ZentuiConfig): string {
-  const style = editorConfig(config)["style"];
+  const style = editorConfig(config).style;
   return isString(style) ? style : "opencode";
 }
 
 function polishedRailWidth(config: ZentuiConfig): number {
-  const icons = config["icons"];
+  const icons = config.icons;
   const icon = (name: string): string => {
-    const value = isRecord(icons) ? icons[name] : undefined;
+    const value = isRuntimeRecord(icons) ? icons[name] : undefined;
     return isString(value) ? value : "";
   };
   if (editorStyle(config) === "opencode-copy-friendly") {
@@ -187,7 +196,7 @@ function polishedRailWidth(config: ZentuiConfig): number {
 }
 
 function viewportIndicatorsEnabled(config: ZentuiConfig): boolean {
-  const enabled = editorConfig(config)["viewportIndicators"];
+  const enabled = editorConfig(config).viewportIndicators;
   return isBoolean(enabled) ? enabled : true;
 }
 
@@ -199,98 +208,156 @@ function createFallbackAdapter(): ZentuiFrameAdapter {
   };
 }
 
+type PolishedFrame = {
+  render: NonNullable<ZentuiModules["renderPolishedEditorFrame"]>;
+  railWidth: number;
+};
+
+type LoadedZentui = { modules: ZentuiModules; config: ZentuiConfig };
+
+type FrameRenderer = LoadedZentui & {
+  polished: PolishedFrame | undefined;
+  viewportIndicators: boolean;
+};
+
+type EditorViewport = { above?: string; below?: string };
+
+type EditorFrameBase = {
+  width: number;
+  editorLines: string[];
+  autocompleteLines?: string[];
+  viewport?: EditorViewport;
+};
+
+async function loadZentui(loader: ZentuiLoader): Promise<LoadedZentui | undefined> {
+  let modules: ZentuiModules | undefined;
+  try {
+    modules = validateModules(await loader());
+  } catch {
+    return undefined;
+  }
+  if (!modules) return undefined;
+  try {
+    const loaded = modules.loadConfig();
+    return isRuntimeRecord(loaded) ? { modules, config: loaded } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function polishedFrame({ modules, config }: LoadedZentui): PolishedFrame | undefined {
+  if (editorStyle(config) === "minimalist" || !modules.renderPolishedEditorFrame) return undefined;
+  return { render: modules.renderPolishedEditorFrame, railWidth: polishedRailWidth(config) };
+}
+
+function editorFrameBase(
+  renderer: FrameRenderer,
+  options: FrameOptions,
+  above: NonNullable<ReturnType<typeof parseEditorRule>>,
+  below: NonNullable<ReturnType<typeof parseEditorRule>>,
+): EditorFrameBase {
+  const { autocompleteLines } = options;
+  const viewport = renderer.viewportIndicators
+    ? {
+        ...propertiesWhen(above.count, () => ({ above: above.count })),
+        ...propertiesWhen(below.count, () => ({ below: below.count })),
+      }
+    : {};
+  return {
+    width: options.width,
+    editorLines: options.editorLines.slice(1, -1),
+    ...propertiesWhen(autocompleteLines?.length, () => ({ autocompleteLines })),
+    ...propertiesWhen(hasCount(above.count) || hasCount(below.count), () => ({ viewport })),
+  };
+}
+
+function polishedModelMeta(
+  modules: ZentuiModules,
+  model: FrameModel | undefined,
+): PolishedEditorMeta {
+  return {
+    modelLabel: model?.label ?? "",
+    ...propertiesWhen(model?.label, () => ({
+      modelId: model!.label,
+      modelName: model!.label,
+    })),
+    providerLabel: model?.provider
+      ? (modules.formatProviderLabel?.(model.provider) ?? model.provider)
+      : "",
+  };
+}
+
+function renderPolishedFrame(
+  renderer: FrameRenderer,
+  polished: PolishedFrame,
+  options: FrameOptions,
+  base: EditorFrameBase,
+): string[] {
+  const { model } = options;
+  return polished.render({
+    ...base,
+    uiTheme: options.uiTheme,
+    config: renderer.config,
+    modelMeta: polishedModelMeta(renderer.modules, model),
+    ...propertiesWhen(model?.thinkingLevel, () => ({ thinkingLevel: model!.thinkingLevel })),
+  });
+}
+
+function renderMinimalistFrame(
+  renderer: FrameRenderer,
+  options: FrameOptions,
+  base: EditorFrameBase,
+): string[] {
+  const { model, cwd } = options;
+  return renderer.modules.renderMinimalistFrame({
+    ...base,
+    inputText: "",
+    metadata: {
+      cwd,
+      projectRoot: cwd,
+      ...propertiesWhen(model?.label, () => ({ modelLabel: model!.label })),
+      ...propertiesWhen(model?.thinkingLevel, () => ({ thinkingLevel: model!.thinkingLevel })),
+    },
+    uiTheme: options.uiTheme,
+    config: renderer.config,
+  });
+}
+
+function frameEditor(renderer: FrameRenderer, options: FrameOptions): string[] {
+  const { width, editorLines } = options;
+  if (width <= FRAME_BORDER_WIDTH || editorLines.length < FRAME_BORDER_ROWS)
+    return unframed(options);
+  const above = parseEditorRule(editorLines[0], "above");
+  const below = parseEditorRule(editorLines.at(-1), "below");
+  if (!above || !below) return unframed(options);
+  const base = editorFrameBase(renderer, options, above, below);
+  try {
+    const framed = renderer.polished
+      ? renderPolishedFrame(renderer, renderer.polished, options, base)
+      : renderMinimalistFrame(renderer, options, base);
+    return isStringArray(framed) && framed.length > 0 ? framed : unframed(options);
+  } catch {
+    return unframed(options);
+  }
+}
+
 export async function createZentuiFrameAdapter(
   loader: ZentuiLoader = defaultLoader,
 ): Promise<ZentuiFrameAdapter> {
-  let zentui: ZentuiModules | undefined;
-  let config: ZentuiConfig;
-  try {
-    zentui = validateModules(await loader());
-  } catch {
-    return createFallbackAdapter();
-  }
-  if (!zentui) return createFallbackAdapter();
-  try {
-    const loaded = zentui.loadConfig();
-    if (!isRecord(loaded)) return createFallbackAdapter();
-    config = loaded;
-  } catch {
-    return createFallbackAdapter();
-  }
-  const viewportIndicators = viewportIndicatorsEnabled(config);
-  const modules = zentui;
-  const polished =
-    editorStyle(config) !== "minimalist" && modules.renderPolishedEditorFrame
-      ? { render: modules.renderPolishedEditorFrame, railWidth: polishedRailWidth(config) }
-      : undefined;
-
+  const loaded = await loadZentui(loader);
+  if (!loaded) return createFallbackAdapter();
+  const renderer: FrameRenderer = {
+    ...loaded,
+    polished: polishedFrame(loaded),
+    viewportIndicators: viewportIndicatorsEnabled(loaded.config),
+  };
+  const { polished } = renderer;
   return {
     available: true,
     editorWidth: (width) => {
       const chrome = polished ? polished.railWidth : FRAME_BORDER_WIDTH;
       return width > chrome ? width - chrome : width;
     },
-    frame: (options) => {
-      const { width, editorLines, autocompleteLines, cwd, uiTheme, model } = options;
-      if (width <= FRAME_BORDER_WIDTH || editorLines.length < FRAME_BORDER_ROWS) {
-        return unframed(options);
-      }
-      const above = parseEditorRule(editorLines[0], "above");
-      const below = parseEditorRule(editorLines.at(-1), "below");
-      if (!above || !below) return unframed(options);
-      const viewport = viewportIndicators
-        ? {
-            ...propertiesWhen(above.count, () => ({ above: above.count })),
-            ...propertiesWhen(below.count, () => ({ below: below.count })),
-          }
-        : {};
-      const text = editorLines.slice(1, -1);
-      try {
-        if (polished) {
-          const framed = polished.render({
-            width,
-            editorLines: text,
-            ...propertiesWhen(autocompleteLines?.length, () => ({ autocompleteLines })),
-            ...propertiesWhen(above.count || below.count, () => ({ viewport })),
-            uiTheme,
-            config,
-            modelMeta: {
-              modelLabel: model?.label ?? "",
-              ...propertiesWhen(model?.label, () => ({
-                modelId: model!.label,
-                modelName: model!.label,
-              })),
-              providerLabel: model?.provider
-                ? (modules.formatProviderLabel?.(model.provider) ?? model.provider)
-                : "",
-            },
-            ...propertiesWhen(model?.thinkingLevel, () => ({
-              thinkingLevel: model!.thinkingLevel,
-            })),
-          });
-          return isStringArray(framed) && framed.length > 0 ? framed : unframed(options);
-        }
-        const framed = modules.renderMinimalistFrame({
-          width,
-          editorLines: text,
-          ...propertiesWhen(autocompleteLines?.length, () => ({ autocompleteLines })),
-          ...propertiesWhen(above.count || below.count, () => ({ viewport })),
-          inputText: "",
-          metadata: {
-            cwd,
-            projectRoot: cwd,
-            ...propertiesWhen(model?.label, () => ({ modelLabel: model!.label })),
-            ...propertiesWhen(model?.thinkingLevel, () => ({
-              thinkingLevel: model!.thinkingLevel,
-            })),
-          },
-          uiTheme,
-          config,
-        });
-        return isStringArray(framed) && framed.length > 0 ? framed : unframed(options);
-      } catch {
-        return unframed(options);
-      }
-    },
+    frame: (options) => frameEditor(renderer, options),
   };
 }

@@ -1,8 +1,9 @@
-import { AgentSideConnection, ndJsonStream } from "@agentclientprotocol/sdk";
+import { ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { PiAcpAgent } from "./acp/agent.ts";
+import type { PiAcpAgent } from "./acp/agent.ts";
+import { createPiAcpAgentApp } from "./acp/agent-app.ts";
 import { type BoundaryValue, errorMessage, isNumber } from "./boundary.ts";
 import { resolvePiLaunch } from "./pi-rpc/command.ts";
 
@@ -73,11 +74,13 @@ if (trustArgIndex >= 0) {
 
 function writeStdout(chunk: Uint8Array): Promise<void> {
   return new Promise<void>((resolve) => {
-    if (process.stdout.destroyed || !process.stdout.writable) return resolve();
+    if (process.stdout.destroyed || !process.stdout.writable) {
+      resolve();
+      return;
+    }
 
     try {
-      process.stdout.write(chunk, (err) => {
-        void err;
+      process.stdout.write(chunk, () => {
         resolve();
       });
     } catch {
@@ -125,97 +128,123 @@ async function rejectInboundFrame(
   await shutdown(1);
 }
 
+class InboundFrameReader {
+  private readonly controller: ReadableStreamDefaultController<Uint8Array>;
+  private readonly decoder = new TextDecoder("utf-8", { fatal: true });
+  private frameParts: Uint8Array[] = [];
+  private frameBytes = 0;
+  private stopped = false;
+
+  constructor(controller: ReadableStreamDefaultController<Uint8Array>) {
+    this.controller = controller;
+  }
+
+  attach(): void {
+    process.stdin.on("data", this.onData);
+    process.stdin.on("end", this.onEnd);
+    process.stdin.on("error", this.onError);
+  }
+
+  detach(): void {
+    process.stdin.off("data", this.onData);
+    process.stdin.off("end", this.onEnd);
+    process.stdin.off("error", this.onError);
+  }
+
+  private readonly onData = (chunk: Buffer): void => {
+    if (this.stopped) return;
+    let start = 0;
+    for (let index = 0; index < chunk.byteLength; index += 1) {
+      if (chunk[index] !== 0x0a) continue;
+      if (!this.append(chunk.subarray(start, index)) || !this.emitFrame(true)) return;
+      start = index + 1;
+    }
+    this.append(chunk.subarray(start));
+  };
+
+  private readonly onEnd = (): void => {
+    if (this.stopped) return;
+    if (this.frameBytes > 0 && !this.emitFrame(false)) return;
+    this.stopped = true;
+    this.detach();
+    this.controller.close();
+  };
+
+  private readonly onError = (error: Error): void => {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.detach();
+    this.controller.error(error);
+  };
+
+  private fail(reason: InboundFrameViolation, byteLength: number): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    inboundFrameRejected = true;
+    this.detach();
+    process.stdin.pause();
+    this.controller.error(new Error(`Invalid inbound ACP frame (${reason}, bytes=${byteLength})`));
+    void rejectInboundFrame(reason, byteLength);
+  }
+
+  private append(part: Uint8Array): boolean {
+    const nextBytes = this.frameBytes + part.byteLength;
+    if (nextBytes > ACP_MAX_INBOUND_FRAME_BYTES) {
+      this.fail("frame_too_large", nextBytes);
+      return false;
+    }
+    if (part.byteLength > 0) this.frameParts.push(new Uint8Array(part));
+    this.frameBytes = nextBytes;
+    return true;
+  }
+
+  private joinedFrame(): Uint8Array {
+    const frame = new Uint8Array(this.frameBytes);
+    let offset = 0;
+    for (const part of this.frameParts) {
+      frame.set(part, offset);
+      offset += part.byteLength;
+    }
+    return frame;
+  }
+
+  private isWellFormedJson(frame: Uint8Array): boolean {
+    try {
+      const text = this.decoder.decode(frame).trim();
+      if (text) JSON.parse(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private emitFrame(newline: boolean): boolean {
+    const frame = this.joinedFrame();
+    if (!this.isWellFormedJson(frame)) {
+      this.fail("malformed_json", this.frameBytes);
+      return false;
+    }
+
+    const forwarded = new Uint8Array(this.frameBytes + (newline ? 1 : 0));
+    forwarded.set(frame);
+    if (newline) forwarded[this.frameBytes] = 0x0a;
+    this.controller.enqueue(forwarded);
+    this.frameParts = [];
+    this.frameBytes = 0;
+    return true;
+  }
+}
+
 function boundedAcpInput(): ReadableStream<Uint8Array> {
-  let cleanup = () => {};
+  let reader: InboundFrameReader | undefined;
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      let frameParts: Uint8Array[] = [];
-      let frameBytes = 0;
-      let stopped = false;
-
-      const fail = (reason: InboundFrameViolation, byteLength: number) => {
-        if (stopped) return;
-        stopped = true;
-        inboundFrameRejected = true;
-        cleanup();
-        process.stdin.pause();
-        controller.error(new Error(`Invalid inbound ACP frame (${reason}, bytes=${byteLength})`));
-        void rejectInboundFrame(reason, byteLength);
-      };
-
-      const append = (part: Uint8Array): boolean => {
-        const nextBytes = frameBytes + part.byteLength;
-        if (nextBytes > ACP_MAX_INBOUND_FRAME_BYTES) {
-          fail("frame_too_large", nextBytes);
-          return false;
-        }
-        if (part.byteLength > 0) frameParts.push(new Uint8Array(part));
-        frameBytes = nextBytes;
-        return true;
-      };
-
-      const emitFrame = (newline: boolean): boolean => {
-        const frame = new Uint8Array(frameBytes);
-        let offset = 0;
-        for (const part of frameParts) {
-          frame.set(part, offset);
-          offset += part.byteLength;
-        }
-
-        try {
-          const text = decoder.decode(frame).trim();
-          if (text) JSON.parse(text);
-        } catch {
-          fail("malformed_json", frameBytes);
-          return false;
-        }
-
-        const forwarded = new Uint8Array(frameBytes + (newline ? 1 : 0));
-        forwarded.set(frame);
-        if (newline) forwarded[frameBytes] = 0x0a;
-        controller.enqueue(forwarded);
-        frameParts = [];
-        frameBytes = 0;
-        return true;
-      };
-
-      const onData = (chunk: Buffer) => {
-        if (stopped) return;
-        let start = 0;
-        for (let index = 0; index < chunk.byteLength; index += 1) {
-          if (chunk[index] !== 0x0a) continue;
-          if (!append(chunk.subarray(start, index)) || !emitFrame(true)) return;
-          start = index + 1;
-        }
-        append(chunk.subarray(start));
-      };
-      const onEnd = () => {
-        if (stopped) return;
-        if (frameBytes > 0 && !emitFrame(false)) return;
-        stopped = true;
-        cleanup();
-        controller.close();
-      };
-      const onError = (error: Error) => {
-        if (stopped) return;
-        stopped = true;
-        cleanup();
-        controller.error(error);
-      };
-      cleanup = () => {
-        process.stdin.off("data", onData);
-        process.stdin.off("end", onEnd);
-        process.stdin.off("error", onError);
-      };
-
-      process.stdin.on("data", onData);
-      process.stdin.on("end", onEnd);
-      process.stdin.on("error", onError);
+      reader = new InboundFrameReader(controller);
+      reader.attach();
     },
     cancel() {
-      cleanup();
+      reader?.detach();
     },
   });
 }
@@ -225,11 +254,11 @@ const output = boundedAcpInput();
 
 const stream = ndJsonStream(input, output);
 
-new AgentSideConnection((conn) => {
-  const instance = new PiAcpAgent(conn);
-  currentAgent = instance;
-  return instance;
-}, stream);
+createPiAcpAgentApp({
+  onAgent: (instance) => {
+    currentAgent = instance;
+  },
+}).connect(stream);
 
 process.stdin.on("end", () => {
   if (!inboundFrameRejected) void shutdown();

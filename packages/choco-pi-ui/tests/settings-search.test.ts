@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../../../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 type PreferencesSectionChange =
   | { kind: "update" }
@@ -42,15 +40,20 @@ type SettingsCommandModule = {
   createZentuiPreferencesComponent: (deps: RuntimeValue, options: RuntimeValue) => PanelHandle;
 };
 
+function isSettingsCommandModule(
+  module: ZentuiModuleRecord,
+): module is ZentuiModuleRecord & SettingsCommandModule {
+  return exportsFunctions(module, ["createZentuiPreferencesComponent"]);
+}
+
 async function settingsModule(): Promise<SettingsCommandModule> {
-  return reinterpretHostValue<SettingsCommandModule>(await loadZentuiModule("settings-command.js"));
+  const module = await loadZentuiModule("settings-command.js");
+  assert.ok(isSettingsCommandModule(module), "settings-command.js exports the preferences panel");
+  return module;
 }
 
 async function zentuiConfig(): Promise<RuntimeValue> {
-  const config = reinterpretHostValue<{ defaultConfig: RuntimeValue }>(
-    await loadZentuiModule("config.js"),
-  );
-  return config.defaultConfig;
+  return (await loadZentuiModule("config.js")).defaultConfig;
 }
 
 const noopTheme = {
@@ -62,7 +65,7 @@ const noopTheme = {
 
 function makeDeps(config: RuntimeValue) {
   const deps = {
-    sessionLifecycle: { defer: () => () => {} },
+    sessionLifecycle: { defer: () => () => {}, currentGeneration: () => 1, isCurrent: () => true },
     getConfig: () => config,
     setEditorComponent: () => ({ applied: true }),
     setMinimalist: () => {},

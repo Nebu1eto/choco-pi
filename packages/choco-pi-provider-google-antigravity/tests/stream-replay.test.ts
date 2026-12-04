@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { stringValue } from "@choco-pi/shared/value-guards";
 import type { AssistantMessage, JsonValue, Message, Tool } from "@earendil-works/pi-ai";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import { streamGoogleAntigravityWith } from "../src/stream/index.ts";
@@ -74,7 +75,7 @@ async function signedAssistant(): Promise<AssistantMessage> {
 
 function toolCallId(message: AssistantMessage): string {
   const call = message.content.find((block) => block.type === "toolCall");
-  assert.ok(call && call.type === "toolCall");
+  assert.ok(call?.type === "toolCall");
   return call.id;
 }
 
@@ -156,7 +157,9 @@ describe("thought signature replay", () => {
     ]);
     assert.deepEqual(at(otherProvider.contents, 1), expectedModelTurn);
   });
+});
 
+describe("thought signature replay after compaction", () => {
   it("keeps signatures when a compacted retained tail starts with a model functionCall turn", async () => {
     const assistant = await signedAssistant();
     const id = toolCallId(assistant);
@@ -179,7 +182,10 @@ describe("thought signature replay", () => {
       contents.map((_, index) => at(contents, index, "role")),
       ["user", "model", "user", "model", "user"],
     );
-    assert.match(String(at(contents, 0, "parts", 0, "text")), /Earlier work summarized\./u);
+    assert.match(
+      stringValue(at(contents, 0, "parts", 0, "text")) ?? "",
+      /Earlier work summarized\./u,
+    );
     assert.equal(at(contents, 1, "parts", 0, "thoughtSignature"), SIG_A);
     assert.equal(at(contents, 1, "parts", 1, "thoughtSignature"), SIG_B);
     assert.equal(at(contents, 3, "parts", 0, "thoughtSignature"), SIG_A);

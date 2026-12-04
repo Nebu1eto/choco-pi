@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -7,13 +6,15 @@ import { test } from "node:test";
 
 import { sanitizeInlineDataUris } from "../data-uri-sanitize.ts";
 
+type DataUriOmission = ReturnType<typeof sanitizeInlineDataUris>["omissions"][number];
+
 const DATA_URI_MARKER_PREFIX = "[pi-web-access inline data URI omitted;";
 
-function markerCount(text) {
+function markerCount(text: string) {
   return text.split(DATA_URI_MARKER_PREFIX).length - 1;
 }
 
-function assertRequiredMarkerFields(markerText, ordinal, sourcePath) {
+function assertRequiredMarkerFields(markerText: string, ordinal: number, sourcePath: string) {
   assert.match(markerText, new RegExp(`ordinal=${ordinal}(?:;|\\])`));
   assert.ok(markerText.includes(`source=${sourcePath};`));
   assert.match(markerText, /mime=[a-z0-9!#$&^_.+/-]+;/);
@@ -110,18 +111,23 @@ test("data URI variants are handled without payload-bearing errors", () => {
     invalidBase64: "data:image/png;base64,***not-base64***",
     mixedCase: "DATA:IMAGE/PNG;BASE64,UE5H",
   };
-  const byKey = new Map();
+  const byKey = new Map<string, { omission: DataUriOmission | undefined; text: string }>();
+  const omissionFor = (key: string) => {
+    const entry = byKey.get(key);
+    assert.ok(entry?.omission);
+    return { omission: entry.omission, text: entry.text };
+  };
   for (const [key, input] of Object.entries(fixtures)) {
     const result = sanitizeInlineDataUris(input, key);
     assert.equal(result.omissions.length, 1, `expected one omission for ${key}`);
     assert.doesNotMatch(result.text, /data:/i);
     byKey.set(key, { omission: result.omissions[0], text: result.text });
   }
-  assert.equal(byKey.get("missingMime").omission.mimeType, "text/plain");
-  assert.equal(byKey.get("missingMime").omission.encoding, "base64");
-  assert.equal(byKey.get("parameters").omission.decodedBytes, 11);
-  assert.equal(byKey.get("mixedCase").omission.mimeType, "image/png");
-  const invalid = byKey.get("invalidBase64");
+  assert.equal(omissionFor("missingMime").omission.mimeType, "text/plain");
+  assert.equal(omissionFor("missingMime").omission.encoding, "base64");
+  assert.equal(omissionFor("parameters").omission.decodedBytes, 11);
+  assert.equal(omissionFor("mixedCase").omission.mimeType, "image/png");
+  const invalid = omissionFor("invalidBase64");
   assert.equal(invalid.omission.decodedBytes, null);
   assert.equal(invalid.omission.digestBasis, "encoded");
   assert.equal(invalid.omission.decodeError, "invalid-base64-character");
@@ -196,7 +202,7 @@ test(
   "malformed comma-less candidates scale linearly and are explicitly marked",
   { timeout: 15_000 },
   () => {
-    function measure(count) {
+    function measure(count: number) {
       const input = Array.from({ length: count }, () => "data:x;").join(" ");
       const started = performance.now();
       const result = sanitizeInlineDataUris(input, "urls[0].content");

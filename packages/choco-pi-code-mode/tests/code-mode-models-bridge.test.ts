@@ -9,10 +9,18 @@ import type {
   ImageModel,
   ImageApi,
   ImagesContext,
+  Model,
+  Api,
+  ModelType,
+  ModelTypeMap,
   Usage,
 } from "@earendil-works/pi-ai";
-import type { ExtensionToolContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import {
+  FixtureModelRegistry,
+  makeReadonlySessionManager,
+} from "../../../tests/helpers/host-fixtures.ts";
+import { isJsonObject } from "../src/adapter/runtime-values.ts";
 import type { BoundaryValue } from "../src/tools/boundary.ts";
 import { codeModeHostBinaryPath } from "../src/tools/code-mode/binary.ts";
 import { CodeModeHostClient } from "../src/tools/code-mode/host-client.ts";
@@ -24,34 +32,64 @@ import {
 import type { RuntimeResponse } from "../src/tools/code-mode/types.ts";
 import { createToolContextFixture } from "./tool-context-fixture.ts";
 
+function field(value: BoundaryValue, ...path: string[]): BoundaryValue {
+  let current = value;
+  for (const key of path) current = isJsonObject(current) ? current[key] : undefined;
+  return current;
+}
+
 const PIXEL =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
-const IMAGE_MODEL = {
+const ACME_BASE_URL = "https://acme.invalid";
+const FREE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const IMAGE_MODEL: ImageModel<ImageApi> = {
   type: "image",
   provider: "acme",
   id: "painter",
   name: "Painter",
   api: "pi-image",
+  baseUrl: ACME_BASE_URL,
   input: ["text"],
   output: ["image"],
+  cost: FREE,
   headers: { authorization: "secret" },
 };
-const CHAT_MODEL = {
+const CHAT_MODEL: Model<Api> = {
   provider: "acme",
   id: "talker",
   name: "Talker",
   api: "openai-completions",
+  baseUrl: ACME_BASE_URL,
+  reasoning: false,
   input: ["text"],
+  cost: FREE,
+  contextWindow: 32000,
+  maxTokens: 4096,
 };
-const CLASSIFIER_MODEL = {
+const CLASSIFIER_MODEL: ClassifierModel<ClassifierApi> = {
   type: "classifier",
   provider: "acme",
   id: "judge",
   name: "Judge",
   api: "pi-decision",
+  baseUrl: ACME_BASE_URL,
   input: ["text", "image"],
+  cost: FREE,
   contextWindow: 32000,
   headers: { authorization: "secret" },
+};
+
+type ModelsByType = { [Type in ModelType]: ModelTypeMap[Type][] };
+
+const LISTED_MODELS: ModelsByType = {
+  chat: [CHAT_MODEL],
+  image: [IMAGE_MODEL],
+  classifier: [CLASSIFIER_MODEL],
+};
+const AVAILABLE_MODELS: ModelsByType = {
+  chat: [],
+  image: [IMAGE_MODEL],
+  classifier: [CLASSIFIER_MODEL],
 };
 
 interface ImagesCall {
@@ -120,56 +158,69 @@ function classifierResult(
   };
 }
 
+type ImagesHandler = (call: ImagesCall) => Promise<AssistantImages>;
+type ClassifierHandler = (call: ClassifierCall) => Promise<ClassifierResult>;
+
+class BridgeModelRegistry extends FixtureModelRegistry {
+  readonly imageCalls: ImagesCall[] = [];
+  readonly classifyCalls: ClassifierCall[] = [];
+  readonly #generate: ImagesHandler;
+  readonly #classify: ClassifierHandler;
+
+  constructor(generate: ImagesHandler, classify: ClassifierHandler) {
+    super([]);
+    this.#generate = generate;
+    this.#classify = classify;
+  }
+
+  override getModelsOfType<TType extends ModelType>(type: TType): readonly ModelTypeMap[TType][] {
+    return LISTED_MODELS[type];
+  }
+
+  override getAvailableOfType<TType extends ModelType>(
+    type: TType,
+    _provider?: string,
+    options?: Parameters<ModelRegistry["getAvailableOfType"]>[2],
+  ): Promise<readonly ModelTypeMap[TType][]> {
+    assert.ok(options?.signal instanceof AbortSignal);
+    return Promise.resolve(AVAILABLE_MODELS[type]);
+  }
+
+  override getModelOfType<TType extends ModelType>(
+    type: TType,
+    provider: string,
+    modelId: string,
+  ): ModelTypeMap[TType] | undefined {
+    return LISTED_MODELS[type].find((model) => model.provider === provider && model.id === modelId);
+  }
+
+  override classify(
+    _model: ClassifierModel<ClassifierApi>,
+    context: ClassifierContext,
+    options?: Omit<ClassifierCall, "context">,
+  ): Promise<ClassifierResult> {
+    const call: ClassifierCall = { context, ...options };
+    this.classifyCalls.push(call);
+    return this.#classify(call);
+  }
+
+  override generateImages(
+    _model: ImageModel<ImageApi>,
+    context: ImagesContext,
+    options?: Omit<ImagesCall, "context">,
+  ): Promise<AssistantImages> {
+    const call: ImagesCall = { context, ...options };
+    this.imageCalls.push(call);
+    return this.#generate(call);
+  }
+}
+
 function fakeRegistry(
-  generate: (call: ImagesCall) => Promise<AssistantImages>,
-  classifyImpl: (call: ClassifierCall) => Promise<ClassifierResult> = async () =>
-    classifierResult(),
+  generate: ImagesHandler,
+  classifyImpl: ClassifierHandler = () => Promise.resolve(classifierResult()),
 ) {
-  const calls: ImagesCall[] = [];
-  const classifyCalls: ClassifierCall[] = [];
-  const registry = reinterpretHostValue<ModelRegistry>({
-    getModelsOfType: (type: string) =>
-      type === "image"
-        ? [IMAGE_MODEL]
-        : type === "chat"
-          ? [CHAT_MODEL]
-          : type === "classifier"
-            ? [CLASSIFIER_MODEL]
-            : [],
-    getAvailableOfType: async (
-      type: string,
-      _provider: string | undefined,
-      options: { signal?: AbortSignal },
-    ) => {
-      assert.ok(options.signal instanceof AbortSignal);
-      return type === "image" ? [IMAGE_MODEL] : type === "classifier" ? [CLASSIFIER_MODEL] : [];
-    },
-    getModelOfType: (type: string, provider: string, id: string) => {
-      if (type === "image" && provider === "acme" && id === "painter") return IMAGE_MODEL;
-      if (type === "chat" && provider === "acme" && id === "talker") return CHAT_MODEL;
-      if (type === "classifier" && provider === "acme" && id === "judge") return CLASSIFIER_MODEL;
-      return undefined;
-    },
-    classify: (
-      _model: ClassifierModel<ClassifierApi>,
-      context: ClassifierContext,
-      options?: Omit<ClassifierCall, "context">,
-    ) => {
-      const call: ClassifierCall = { context, ...options };
-      classifyCalls.push(call);
-      return classifyImpl(call);
-    },
-    generateImages: (
-      _model: ImageModel<ImageApi>,
-      context: ImagesContext,
-      options: Omit<ImagesCall, "context">,
-    ) => {
-      const call = { context, ...options };
-      calls.push(call);
-      return generate(call);
-    },
-  });
-  return { registry, calls, classifyCalls };
+  const registry = new BridgeModelRegistry(generate, classifyImpl);
+  return { registry, calls: registry.imageCalls, classifyCalls: registry.classifyCalls };
 }
 
 async function runCell(
@@ -181,9 +232,7 @@ async function runCell(
   t.after(() => client.shutdown());
   const extensionContext = createToolContextFixture({
     modelRegistry: registry,
-    sessionManager: reinterpretHostValue<ExtensionToolContext["sessionManager"]>({
-      getSessionId: () => "session-models",
-    }),
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "session-models" }),
   });
   const response = await client.execute(`// @exec: {"yield_time_ms":20000}\n${source}`, {
     cwd: process.cwd(),
@@ -205,7 +254,7 @@ function scriptError(response: RuntimeResponse): string {
 }
 
 test("models discovery mirrors the registry, strips headers, and hides the transport", async (t) => {
-  const { registry } = fakeRegistry(async () => imagesResult());
+  const { registry } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const response = await runCell(
     t,
     registry,
@@ -229,7 +278,7 @@ test("models discovery mirrors the registry, strips headers, and hides the trans
 });
 
 test("models.generateImages rejects malformed context, options, and model types before dispatch", async (t) => {
-  const { registry, calls } = fakeRegistry(async () => imagesResult());
+  const { registry, calls } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const cases: Array<[string, RegExp]> = [
     [
       'await models.generateImages({provider: "acme", id: "painter"}, {prompt: "cat"})',
@@ -255,7 +304,7 @@ test("models.generateImages rejects malformed context, options, and model types 
 });
 
 test("models.generateImages dispatches trimmed options, aggregates usage, and records a model-only trace", async (t) => {
-  const { registry, calls } = fakeRegistry(async () => imagesResult());
+  const { registry, calls } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const response = await runCell(
     t,
     registry,
@@ -269,11 +318,11 @@ test("models.generateImages dispatches trimmed options, aggregates usage, and re
   assert.equal(scriptError(response), "");
   assert.equal(calls.length, 2);
   assert.equal(calls[0]?.aspectRatio, "1:1");
-  assert.deepEqual(calls[0]?.context, { input: [{ type: "text", text: "a red pixel" }] });
+  assert.deepEqual(calls[0].context, { input: [{ type: "text", text: "a red pixel" }] });
   assert.ok(calls.every((call) => call.signal instanceof AbortSignal));
   assert.equal(response.contentItems.filter((item) => item.type === "input_image").length, 2);
   assert.equal(response.usage?.cost.total, 1);
-  assert.equal(response.usage?.totalTokens, 6);
+  assert.equal(response.usage.totalTokens, 6);
   assert.deepEqual(
     response.traces?.map(({ name, input, status }) => ({ name, input, status })),
     [
@@ -288,7 +337,7 @@ test("models.generateImages dispatches trimmed options, aggregates usage, and re
 });
 
 test("a cell that never shows its generated images gets a reminder", async (t) => {
-  const { registry } = fakeRegistry(async () => imagesResult());
+  const { registry } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const response = await runCell(
     t,
     registry,
@@ -312,9 +361,18 @@ test("model calls run at most four at once per cell and pass cancellation throug
         active -= 1;
         resolve(imagesResult(stopReason));
       };
-      releases.push(() => finish("stop"));
+      releases.push(() => {
+        finish("stop");
+      });
       if (signal?.aborted) finish("aborted");
-      else signal?.addEventListener("abort", () => finish("aborted"), { once: true });
+      else
+        signal?.addEventListener(
+          "abort",
+          () => {
+            finish("aborted");
+          },
+          { once: true },
+        );
     });
   });
   const calls = new CodeModeModelCalls();
@@ -361,7 +419,7 @@ test("modelsGlobalPreamble exposes classify and stays single-line", () => {
 });
 
 test("models.classify dispatches choice, score, and bool questions with state, images, responseId, usage, and trace", async (t) => {
-  const { registry, classifyCalls } = fakeRegistry(async () => imagesResult());
+  const { registry, classifyCalls } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const response = await runCell(
     t,
     registry,
@@ -394,7 +452,7 @@ test("models.classify dispatches choice, score, and bool questions with state, i
   assert.equal(scriptError(response), "");
   assert.equal(classifyCalls.length, 1);
   assert.ok(classifyCalls[0]?.signal instanceof AbortSignal);
-  assert.deepEqual(classifyCalls[0]?.context, {
+  assert.deepEqual(classifyCalls[0].context, {
     state: { message: "great release", retries: 2, flags: [true, null] },
     images: [{ type: "image", data: PIXEL, mimeType: "image/png" }],
     questions: {
@@ -416,15 +474,15 @@ test("models.classify dispatches choice, score, and bool questions with state, i
     },
   });
   const { headers: _headers, ...visibleClassifier } = CLASSIFIER_MODEL;
-  const payload = JSON.parse(texts(response)[0] ?? "{}");
-  assert.deepEqual(payload.model, visibleClassifier);
-  assert.equal(payload.result.responseId, "resp-classify-1");
-  assert.equal(payload.result.stopReason, "stop");
-  assert.equal(payload.result.answers.sentiment.choice, "positive");
-  assert.equal(payload.result.answers.urgency.score, 1.5);
-  assert.equal(payload.result.answers.broken.probability, 0.25);
+  const payload: unknown = JSON.parse(texts(response)[0] ?? "{}");
+  assert.deepEqual(field(payload, "model"), visibleClassifier);
+  assert.equal(field(payload, "result", "responseId"), "resp-classify-1");
+  assert.equal(field(payload, "result", "stopReason"), "stop");
+  assert.equal(field(payload, "result", "answers", "sentiment", "choice"), "positive");
+  assert.equal(field(payload, "result", "answers", "urgency", "score"), 1.5);
+  assert.equal(field(payload, "result", "answers", "broken", "probability"), 0.25);
   assert.equal(response.usage?.cost.total, 0.25);
-  assert.equal(response.usage?.totalTokens, 3);
+  assert.equal(response.usage.totalTokens, 3);
   assert.deepEqual(
     response.traces?.map(({ name, input, status }) => ({ name, input, status })),
     [{ name: "models.classify", input: "acme/judge", status: "done" }],
@@ -437,12 +495,14 @@ test("models.classify dispatches choice, score, and bool questions with state, i
 
 test("models.classify passes provider error results through without throwing", async (t) => {
   const { registry, classifyCalls } = fakeRegistry(
-    async () => imagesResult(),
-    async () =>
-      classifierResult("error", {
-        errorMessage: "Classifier model does not support images",
-        responseId: "resp-err-1",
-      }),
+    () => Promise.resolve(imagesResult()),
+    () =>
+      Promise.resolve(
+        classifierResult("error", {
+          errorMessage: "Classifier model does not support images",
+          responseId: "resp-err-1",
+        }),
+      ),
   );
   const response = await runCell(
     t,
@@ -457,10 +517,10 @@ test("models.classify passes provider error results through without throwing", a
   );
   assert.equal(scriptError(response), "");
   assert.equal(classifyCalls.length, 1);
-  const parsed = JSON.parse(texts(response)[0] ?? "{}");
-  assert.equal(parsed.stopReason, "error");
-  assert.equal(parsed.errorMessage, "Classifier model does not support images");
-  assert.equal(parsed.responseId, "resp-err-1");
+  const parsed: unknown = JSON.parse(texts(response)[0] ?? "{}");
+  assert.equal(field(parsed, "stopReason"), "error");
+  assert.equal(field(parsed, "errorMessage"), "Classifier model does not support images");
+  assert.equal(field(parsed, "responseId"), "resp-err-1");
   assert.equal(response.usage?.cost.total, 0.25);
   assert.deepEqual(
     response.traces?.map(({ name, input, status, error }) => ({ name, input, status, error })),
@@ -476,7 +536,7 @@ test("models.classify passes provider error results through without throwing", a
 });
 
 test("models.classify rejects malformed context, questions, images, and model types before dispatch", async (t) => {
-  const { registry, classifyCalls } = fakeRegistry(async () => imagesResult());
+  const { registry, classifyCalls } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const validQuestion =
     '{ ok: { type: "bool", instructions: "ok?", criteria: { true: "yes", false: "no" } } }';
   const cases: Array<[string, RegExp]> = [
@@ -542,41 +602,43 @@ test("models.classify rejects malformed context, questions, images, and model ty
   assert.equal(classifyCalls.length, 0);
 });
 
-test("models.classify shares the per-cell concurrency limit and usage accounting with models.generateImages", async () => {
-  let active = 0;
-  let peak = 0;
-  const releases: Array<() => void> = [];
-  const { registry } = fakeRegistry(
-    ({ signal }) => {
-      active += 1;
-      peak = Math.max(peak, active);
-      return new Promise((resolve) => {
-        const finish = (stopReason: AssistantImages["stopReason"]) => {
-          active -= 1;
-          resolve(imagesResult(stopReason));
-        };
-        releases.push(() => finish("stop"));
-        if (signal?.aborted) finish("aborted");
-        else signal?.addEventListener("abort", () => finish("aborted"), { once: true });
+class GatedModelCalls {
+  active = 0;
+  peak = 0;
+  private readonly releases: Array<() => void> = [];
+
+  hold<Result>(
+    signal: AbortSignal | undefined,
+    settle: (stopReason: "stop" | "aborted") => Result,
+  ): Promise<Result> {
+    this.active += 1;
+    this.peak = Math.max(this.peak, this.active);
+    return new Promise((resolve) => {
+      const finish = (stopReason: "stop" | "aborted") => {
+        this.active -= 1;
+        resolve(settle(stopReason));
+      };
+      this.releases.push(() => {
+        finish("stop");
       });
-    },
-    ({ signal }) => {
-      active += 1;
-      peak = Math.max(peak, active);
-      return new Promise((resolve) => {
-        const finish = (stopReason: ClassifierResult["stopReason"]) => {
-          active -= 1;
-          resolve(classifierResult(stopReason));
-        };
-        releases.push(() => finish("stop"));
-        if (signal?.aborted) finish("aborted");
-        else signal?.addEventListener("abort", () => finish("aborted"), { once: true });
-      });
-    },
-  );
-  const calls = new CodeModeModelCalls();
-  const recorded: Array<{ name: string; model: string; status: string }> = [];
-  const controller = new AbortController();
+      if (signal?.aborted) finish("aborted");
+      else
+        signal?.addEventListener(
+          "abort",
+          () => {
+            finish("aborted");
+          },
+          { once: true },
+        );
+    });
+  }
+
+  releaseNext(): void {
+    this.releases.shift()?.();
+  }
+}
+
+function mixedModelRequests() {
   const classifyRequest = {
     method: "classify",
     args: [
@@ -593,14 +655,30 @@ test("models.classify shares the per-cell concurrency limit and usage accounting
     method: "generateImages",
     args: [{ provider: "acme", id: "painter" }, { input: [{ type: "text", text: "cat" }] }],
   };
-  const pending = [
+  return [
     classifyRequest,
     imageRequest,
     classifyRequest,
     imageRequest,
     classifyRequest,
     imageRequest,
-  ].map((request) =>
+  ];
+}
+
+function settleBriefly(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+test("models.classify shares the per-cell concurrency limit and usage accounting with models.generateImages", async () => {
+  const gate = new GatedModelCalls();
+  const { registry } = fakeRegistry(
+    ({ signal }) => gate.hold(signal, imagesResult),
+    ({ signal }) => gate.hold(signal, classifierResult),
+  );
+  const calls = new CodeModeModelCalls();
+  const recorded: Array<{ name: string; model: string; status: string }> = [];
+  const controller = new AbortController();
+  const pending = mixedModelRequests().map((request) =>
     calls.invoke(
       "cell-mixed",
       registry,
@@ -612,35 +690,35 @@ test("models.classify shares the per-cell concurrency limit and usage accounting
       },
     ),
   );
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(active, MAX_CONCURRENT_MODEL_CALLS);
-  releases.shift()?.();
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(active, MAX_CONCURRENT_MODEL_CALLS);
+  await settleBriefly();
+  assert.equal(gate.active, MAX_CONCURRENT_MODEL_CALLS);
+  gate.releaseNext();
+  await settleBriefly();
+  assert.equal(gate.active, MAX_CONCURRENT_MODEL_CALLS);
   controller.abort();
   await Promise.all(pending);
-  assert.equal(peak, MAX_CONCURRENT_MODEL_CALLS);
+  assert.equal(gate.peak, MAX_CONCURRENT_MODEL_CALLS);
   assert.equal(recorded.filter((entry) => entry.name === "models.classify").length, 3);
   assert.equal(recorded.filter((entry) => entry.name === "models.generateImages").length, 3);
   assert.equal(recorded.filter((entry) => entry.status === "ok").length, 1);
   assert.equal(recorded.filter((entry) => entry.status === "cancelled").length, 5);
   const attached = calls.attach({ kind: "result", cellId: "cell-mixed", contentItems: [] });
   assert.equal(attached.usage?.cost.total, 2.25);
-  assert.equal(attached.usage?.totalTokens, 18);
+  assert.equal(attached.usage.totalTokens, 18);
 });
 
 test("models.classify preserves own __proto__ keys in state, questions, and choice criteria", async () => {
   let receivedContext: ClassifierContext | undefined;
   const { registry } = fakeRegistry(
-    async () => imagesResult("stop"),
-    async (call) => {
+    () => Promise.resolve(imagesResult("stop")),
+    (call) => {
       receivedContext = call.context;
-      return classifierResult("stop");
+      return Promise.resolve(classifierResult("stop"));
     },
   );
   const calls = new CodeModeModelCalls();
-  const parsedState: BoundaryValue = JSON.parse('{"__proto__":{"safe":true},"ok":1}');
-  const parsedQuestions: BoundaryValue = JSON.parse(
+  const parsedState: unknown = JSON.parse('{"__proto__":{"safe":true},"ok":1}');
+  const parsedQuestions: unknown = JSON.parse(
     '{"__proto__":{"type":"choice","instructions":"pick","criteria":{"__proto__":"proto choice","other":"other choice"}}}',
   );
   await calls.invoke(
@@ -659,18 +737,18 @@ test("models.classify preserves own __proto__ keys in state, questions, and choi
   );
   assert.ok(receivedContext);
   assert.equal(Object.prototype.hasOwnProperty.call(receivedContext.state, "__proto__"), true);
-  assert.deepEqual(receivedContext.state["__proto__"], { safe: true });
+  assert.deepEqual(receivedContext.state.__proto__, { safe: true });
   assert.equal(Object.getPrototypeOf(receivedContext.state), Object.prototype);
   assert.equal("safe" in {}, false);
   assert.equal(Object.prototype.hasOwnProperty.call(receivedContext.questions, "__proto__"), true);
-  const protoQuestion = receivedContext.questions["__proto__"];
-  assert.ok(protoQuestion && protoQuestion.type === "choice");
+  const protoQuestion = receivedContext.questions.__proto__;
+  assert.ok(protoQuestion?.type === "choice");
   assert.equal(Object.prototype.hasOwnProperty.call(protoQuestion.criteria, "__proto__"), true);
-  assert.equal(protoQuestion.criteria["__proto__"], "proto choice");
+  assert.equal(protoQuestion.criteria.__proto__, "proto choice");
 });
 
 test("models.classify and models.generateImages forward the current session id only when one exists", async (t) => {
-  const { registry, calls, classifyCalls } = fakeRegistry(async () => imagesResult());
+  const { registry, calls, classifyCalls } = fakeRegistry(() => Promise.resolve(imagesResult()));
   const classifyArgs = {
     state: { item: "x" },
     questions: {

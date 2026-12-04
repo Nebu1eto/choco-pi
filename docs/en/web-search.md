@@ -29,7 +29,7 @@ The OpenAI Codex and OpenAI Responses routes are separate transports within the 
 
 A request's `provider` field takes precedence over all other routing. It accepts `auto`, `all`, one family, or a non-empty list of families. The public families are `openai`, `exa`, `kagi`, `synthetic`, `brave`, `google`, and `xai`. An explicit list of families and `all` fan out: they query every listed provider. `searchRouting.providers`, by contrast, is an ordered fallback sequence and does not fan out.
 
-When a request does not override the provider, `web-search.json` can set either a fixed `searchProvider` (the legacy `provider` key is also accepted) or `searchRouting`. Setting both is an error. This check is a deliberate breaking change: if your configuration contains both `searchProvider`/`provider` and `searchRouting`, remove `searchRouting` to keep the old fixed provider, or remove the fixed provider key to use ordered routing.
+When a request does not override the provider, the web search settings can set either a fixed `searchProvider` (the legacy `provider` key is also accepted) or `searchRouting`. Setting both is an error. This check is a deliberate breaking change: if your configuration contains both `searchProvider`/`provider` and `searchRouting`, remove `searchRouting` to keep the old fixed provider, or remove the fixed provider key to use ordered routing.
 
 If neither is configured, automatic routing prefers families in this order:
 
@@ -41,15 +41,19 @@ If neither is configured, automatic routing prefers families in this order:
 
 Within that order, which backend is actually tried depends on adapter availability, the capabilities the request needs, and transport priority. Synthetic search is never enabled automatically; its own extension setting and entitlement still apply.
 
-The configuration file is `$PI_CODING_AGENT_DIR/web-search.json` when `PI_CODING_AGENT_DIR` is set, `$XDG_CONFIG_HOME/pi/web-search.json` when only `XDG_CONFIG_HOME` is set, and `~/.pi/web-search.json` otherwise. The standalone `choco-pi` launcher always sets `PI_CODING_AGENT_DIR`, so there the file is `$CHOCO_PI_HOME/agent/web-search.json` (by default `~/.choco-pi/agent/web-search.json`), and the XDG and `~/.pi` fallbacks never apply. For example:
+Web search settings live under `chocoPi.webSearch` in the agent directory's `settings.json`: `$PI_CODING_AGENT_DIR/settings.json` when `PI_CODING_AGENT_DIR` is set, and `~/.pi/agent/settings.json` otherwise. The standalone `choco-pi` launcher always sets `PI_CODING_AGENT_DIR`, so there it is `$CHOCO_PI_HOME/agent/settings.json` (by default `~/.choco-pi/agent/settings.json`). A former `web-search.json` is moved into that section once, the first time the extension starts without the section, and renamed to `web-search.json.migrated`; an existing section is never overwritten. The migration looks for the old file at `$PI_CODING_AGENT_DIR/web-search.json` when `PI_CODING_AGENT_DIR` is set, and otherwise at `$XDG_CONFIG_HOME/pi/web-search.json` (when `XDG_CONFIG_HOME` is set) and then `~/.pi/web-search.json`. The standalone launcher never reads the XDG or `~/.pi` locations. For example:
 
 ```json
 {
-  "searchRouting": {
-    "providers": ["openai", "exa", "kagi"],
-    "fallbackOn": ["transient", "network", "invalid-response"]
-  },
-  "allowBilledApiFallback": false
+  "chocoPi": {
+    "webSearch": {
+      "searchRouting": {
+        "providers": ["openai", "exa", "kagi"],
+        "fallbackOn": ["transient", "network", "invalid-response"]
+      },
+      "allowBilledApiFallback": false
+    }
+  }
 }
 ```
 
@@ -83,7 +87,7 @@ Error messages list the backends that were tried and never include credentials. 
 
 Queries and the filters you enable are sent to the selected backend. Page extraction may then contact the result URLs. A direct page fetch connects only to DNS addresses that passed the private-network check, and each redirect is checked again. Review each provider's privacy and billing terms before you enable it, and keep secrets out of queries.
 
-Search results are stored in the current Pi session with both the generated summary and full raw query results, so `get_search_content` and `source_check` can retrieve full answers, snippets, or diagnostics on demand. Provider results stored in the legacy format remain readable. Search references belong to their session and are not accepted in another one. Provider and model priority (`priority`, e.g. `["google/gemini-3.5-flash-lite", "openai-codex/gpt-6.1-terra", "exa"]`) is configured in `web-search.json` or under `/preferences` → Tools → Web search, with automatic fallback across timeout, transient, network, quota, auth, entitlement, and billing boundaries within the configured priority list.
+Search results are stored in the current Pi session with both the generated summary and full raw query results, so `get_search_content` and `source_check` can retrieve full answers, snippets, or diagnostics on demand. Provider results stored in the legacy format remain readable. Search references belong to their session and are not accepted in another one. Provider and model priority (`priority`, e.g. `["google/gemini-3.5-flash-lite", "openai-codex/gpt-6.1-terra", "exa"]`) is configured in `chocoPi.webSearch` or under `/preferences` → Tools → Web search, with automatic fallback across timeout, transient, network, quota, auth, entitlement, and billing boundaries within the configured priority list.
 
 ## Standalone compatibility
 

@@ -42,6 +42,7 @@ import {
   verifyXaiReplayTransport,
   xaiReplayRejectionCode,
 } from "../src/xai/replay.ts";
+import { requestBodyText, requestUrl } from "./request-body.ts";
 
 const ITEM = {
   type: "compaction",
@@ -280,9 +281,9 @@ function client(
     maxResultBytes: 4_096,
     fetch: async (input, init) => {
       calls.push({
-        url: String(input),
+        url: requestUrl(input),
         headers: new Headers(init?.headers),
-        body: String(init?.body),
+        body: requestBodyText(init, "undefined"),
       });
       return respond(init?.signal ?? undefined);
     },
@@ -374,7 +375,13 @@ test("compact client: the deadline aborts the request as a timeout", async () =>
   const { request } = client(
     (signal) =>
       new Promise((_resolve, reject) => {
-        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("aborted"));
+          },
+          { once: true },
+        );
       }),
     { deadlineMs: Date.now() + 30 },
   );
@@ -388,7 +395,13 @@ test("compact client: caller abort, oversize, malformed, missing auth, network e
   const aborted = client(
     (signal) =>
       new Promise((_resolve, reject) => {
-        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("aborted"));
+          },
+          { once: true },
+        );
         controller.abort();
       }),
     { signal: controller.signal },

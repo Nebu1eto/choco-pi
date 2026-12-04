@@ -12,7 +12,6 @@ import {
   isBoundaryRecord,
   isNumber,
   isString,
-  parseBoundaryValue,
 } from "./runtime-values.ts";
 import { DEFAULT_TOOL_LABELS, resolveFinishedToolLabel, resolveToolLabel } from "./tool-labels.ts";
 
@@ -28,8 +27,9 @@ type ToolResultLike = {
   details?: BoundaryValue | undefined;
 };
 
-type PatchedSessionPrototype = AgentSession & {
+type PatchedSessionPrototype = Omit<AgentSession, "getToolDefinition"> & {
   __chocoPiZentuiToolRenderingApplied?: boolean;
+  getToolDefinition: (this: AgentSession, name: string) => ToolDefinition | undefined;
 };
 
 const decorations = new WeakMap<object, ToolDefinition>();
@@ -77,7 +77,7 @@ function summarizeToolSearch(
   result: ToolResultLike,
   expanded: boolean,
 ): string {
-  const loaded = details?.["loaded"];
+  const loaded = details?.loaded;
   if (Array.isArray(loaded)) {
     const names = loaded.filter(isString);
     if (names.length === 0) return "No matching tools";
@@ -111,161 +111,231 @@ function idSummary(
 function pathSummary(args: BoundaryRecord | undefined): string | undefined {
   const path = stringField(args, "path");
   if (path) return compact(path, 100);
-  const paths = args?.["paths"];
+  const paths = args?.paths;
   return Array.isArray(paths) ? `${paths.length} paths` : undefined;
 }
 
-export function summarizeToolInput(name: string, value: BoundaryValue): string {
-  const args = record(value);
-  if (name.startsWith("mcp__")) {
-    const [server, ...tool] = name.slice("mcp__".length).split("__");
-    return join([server, readableKey(tool.join("__"))]);
-  }
-  switch (name) {
-    case "tool_search":
-      return join([
-        compact(stringField(args, "query") ?? "", 100),
-        numberField(args, "limit") ? `limit ${numberField(args, "limit")}` : undefined,
-      ]);
-    case "get_subagent_result":
-      return join([
+type ToolArgs = BoundaryRecord | undefined;
+type InputSummary = (args: ToolArgs) => string;
+
+function compactField(args: ToolArgs, key: string, max: number, fallback = ""): string {
+  return compact(stringField(args, key) ?? fallback, max);
+}
+
+function flag(args: ToolArgs, key: string, label: string): string | undefined {
+  return booleanField(args, key) ? label : undefined;
+}
+
+function countLabel(args: ToolArgs, key: string, noun: string): string | undefined {
+  const count = arrayCount(args, key);
+  return count === undefined ? undefined : `${count} ${noun}`;
+}
+
+function nonEmptyCountLabel(args: ToolArgs, key: string, noun: string): string | undefined {
+  const count = arrayCount(args, key);
+  return count ? `${count} ${noun}` : undefined;
+}
+
+function limitLabel(args: ToolArgs): string | undefined {
+  const limit = numberField(args, "limit");
+  return limit ? `limit ${limit}` : undefined;
+}
+
+function prefixedField(
+  args: ToolArgs,
+  key: string,
+  prefix: string,
+  max: number,
+): string | undefined {
+  const value = stringField(args, key);
+  return value ? `${prefix} ${compact(value, max)}` : undefined;
+}
+
+function suffixedNumber(
+  args: ToolArgs,
+  key: string,
+  format: (value: number) => string,
+): string | undefined {
+  const value = numberField(args, key);
+  return value === undefined ? undefined : format(value);
+}
+
+const AGENT_INPUT_SUMMARIES: [string, InputSummary][] = [
+  ["tool_search", (args) => join([compactField(args, "query", 100), limitLabel(args)])],
+  [
+    "get_subagent_result",
+    (args) =>
+      join([
         idSummary(args, "agent_id", "Agent"),
-        booleanField(args, "wait") ? "wait" : undefined,
-        booleanField(args, "verbose") ? "verbose" : undefined,
-      ]);
-    case "agent_message":
-      return join([
+        flag(args, "wait", "wait"),
+        flag(args, "verbose", "verbose"),
+      ]),
+  ],
+  [
+    "agent_message",
+    (args) =>
+      join([
         idSummary(args, "to", "To"),
         stringField(args, "type"),
-        booleanField(args, "wait_for_reply") ? "wait for reply" : undefined,
-        compact(stringField(args, "message") ?? "", 90),
-      ]);
-    case "workflow_run":
-      return join([
+        flag(args, "wait_for_reply", "wait for reply"),
+        compactField(args, "message", 90),
+      ]),
+  ],
+  [
+    "workflow_run",
+    (args) =>
+      join([
         stringField(args, "name"),
-        arrayCount(args, "steps") === undefined ? undefined : `${arrayCount(args, "steps")} steps`,
-        booleanField(args, "dynamic") ? "dynamic" : undefined,
-      ]);
-    case "workflow_update":
-      return join([
+        countLabel(args, "steps", "steps"),
+        flag(args, "dynamic", "dynamic"),
+      ]),
+  ],
+  [
+    "workflow_update",
+    (args) =>
+      join([
         idSummary(args, "workflow_id", "Workflow"),
-        arrayCount(args, "steps") === undefined ? undefined : `${arrayCount(args, "steps")} steps`,
-        booleanField(args, "finish") ? "finish" : undefined,
-      ]);
-    case "get_workflow_result":
-      return join([
-        idSummary(args, "workflow_id", "Workflow"),
-        booleanField(args, "wait") ? "wait" : undefined,
-      ]);
-    case "workflow_cancel":
-      return idSummary(args, "workflow_id", "Workflow") ?? "Current workflow";
-    case "session_create":
-      return join([
+        countLabel(args, "steps", "steps"),
+        flag(args, "finish", "finish"),
+      ]),
+  ],
+  [
+    "get_workflow_result",
+    (args) => join([idSummary(args, "workflow_id", "Workflow"), flag(args, "wait", "wait")]),
+  ],
+  ["workflow_cancel", (args) => idSummary(args, "workflow_id", "Workflow") ?? "Current workflow"],
+];
+
+const SESSION_INPUT_SUMMARIES: [string, InputSummary][] = [
+  [
+    "session_create",
+    (args) =>
+      join([
         stringField(args, "name") ?? "New conversation",
         stringField(args, "model"),
         stringField(args, "effort"),
-        compact(stringField(args, "initial_prompt") ?? "", 80),
-      ]);
-    case "session_send":
-      return join([
+        compactField(args, "initial_prompt", 80),
+      ]),
+  ],
+  [
+    "session_send",
+    (args) =>
+      join([
         idSummary(args, "session_id", "Session"),
         stringField(args, "mode"),
-        compact(stringField(args, "message") ?? "", 80),
-      ]);
-    case "session_list":
-      return "Current project";
-    case "session_read":
-      return join([
+        compactField(args, "message", 80),
+      ]),
+  ],
+  ["session_list", () => "Current project"],
+  [
+    "session_read",
+    (args) =>
+      join([
         idSummary(args, "session_id", "Session"),
-        numberField(args, "limit") ? `limit ${numberField(args, "limit")}` : undefined,
-        booleanField(args, "include_tools") ? "with tools" : undefined,
-      ]);
-    case "session_wait":
-      return join([
+        limitLabel(args),
+        flag(args, "include_tools", "with tools"),
+      ]),
+  ],
+  [
+    "session_wait",
+    (args) =>
+      join([
         idSummary(args, "session_id", "Session"),
-        numberField(args, "timeout_ms") === undefined
-          ? undefined
-          : `${numberField(args, "timeout_ms")}ms`,
+        suffixedNumber(args, "timeout_ms", (timeout) => `${timeout}ms`),
         stringField(args, "after_cursor") ? "after cursor" : undefined,
-      ]);
-    case "create_goal":
-      return compact(stringField(args, "objective") ?? "", 100);
-    case "update_goal":
-      return (
-        join([
-          stringField(args, "status"),
-          compact(stringField(args, "reason") ?? "", 60),
-          stringField(args, "objective")
-            ? `objective ${compact(stringField(args, "objective")!, 70)}`
-            : undefined,
-        ]) || "Current goal"
-      );
-    case "get_goal":
-      return "Current goal";
-    case "web_search": {
-      const queries = arrayCount(args, "queries");
-      return join([
-        queries ? `${queries} queries` : compact(stringField(args, "query") ?? "", 100),
-        stringField(args, "provider"),
-      ]);
-    }
-    case "source_check":
-      return join([
-        compact(stringField(args, "claim") ?? "", 100),
-        arrayCount(args, "queries") ? `${arrayCount(args, "queries")} queries` : undefined,
-      ]);
-    case "fetch_content":
-      return join([
-        arrayCount(args, "urls")
-          ? `${arrayCount(args, "urls")} URLs`
-          : compact(stringField(args, "url") ?? "", 100),
+      ]),
+  ],
+  ["create_goal", (args) => compactField(args, "objective", 100)],
+  [
+    "update_goal",
+    (args) =>
+      join([
+        stringField(args, "status"),
+        compactField(args, "reason", 60),
+        prefixedField(args, "objective", "objective", 70),
+      ]) || "Current goal",
+  ],
+  ["get_goal", () => "Current goal"],
+];
+
+function searchQueryLabel(args: ToolArgs): string {
+  const queries = arrayCount(args, "queries");
+  return queries ? `${queries} queries` : compactField(args, "query", 100);
+}
+
+const RESEARCH_INPUT_SUMMARIES: [string, InputSummary][] = [
+  ["web_search", (args) => join([searchQueryLabel(args), stringField(args, "provider")])],
+  [
+    "source_check",
+    (args) =>
+      join([compactField(args, "claim", 100), nonEmptyCountLabel(args, "queries", "queries")]),
+  ],
+  [
+    "fetch_content",
+    (args) =>
+      join([
+        nonEmptyCountLabel(args, "urls", "URLs") ?? compactField(args, "url", 100),
         stringField(args, "mode"),
-      ]);
-    case "get_search_content":
-      return join([
-        compact(stringField(args, "response_id") ?? "", 48),
-        stringField(args, "find_text")
-          ? `find ${compact(stringField(args, "find_text")!, 60)}`
-          : undefined,
-      ]);
-    case "symbol_search":
-      return join([compact(stringField(args, "query") ?? "", 100), stringField(args, "lang")]);
-    case "project_report":
-      return join([
-        compact(stringField(args, "focus") ?? "Project structure", 90),
-        stringField(args, "view"),
-      ]);
-    case "module_report":
-      return join([pathSummary(args), compact(stringField(args, "focus") ?? "", 70)]);
-    case "read_symbol":
-      return join([pathSummary(args), stringField(args, "symbol")]);
-    case "read_enclosing":
-      return join([
-        pathSummary(args),
-        numberField(args, "line") === undefined ? undefined : `line ${numberField(args, "line")}`,
-      ]);
-    case "lsp_diagnostics":
-      return join([
-        pathSummary(args),
-        stringField(args, "severity"),
-        stringField(args, "server_scope"),
-      ]);
-    case "diagnostics_report":
-      return join([
+      ]),
+  ],
+  [
+    "get_search_content",
+    (args) =>
+      join([compactField(args, "response_id", 48), prefixedField(args, "find_text", "find", 60)]),
+  ],
+];
+
+const CODE_INPUT_SUMMARIES: [string, InputSummary][] = [
+  ["symbol_search", (args) => join([compactField(args, "query", 100), stringField(args, "lang")])],
+  [
+    "project_report",
+    (args) =>
+      join([compactField(args, "focus", 90, "Project structure"), stringField(args, "view")]),
+  ],
+  ["module_report", (args) => join([pathSummary(args), compactField(args, "focus", 70)])],
+  ["read_symbol", (args) => join([pathSummary(args), stringField(args, "symbol")])],
+  [
+    "read_enclosing",
+    (args) => join([pathSummary(args), suffixedNumber(args, "line", (line) => `line ${line}`)]),
+  ],
+  [
+    "lsp_diagnostics",
+    (args) =>
+      join([pathSummary(args), stringField(args, "severity"), stringField(args, "server_scope")]),
+  ],
+  [
+    "diagnostics_report",
+    (args) =>
+      join([
         stringField(args, "mode") ?? "delta",
         pathSummary(args),
         stringField(args, "severity"),
-      ]);
-    default:
-      return "";
-  }
+      ]),
+  ],
+];
+
+const TOOL_INPUT_SUMMARIES = new Map<string, InputSummary>([
+  ...AGENT_INPUT_SUMMARIES,
+  ...SESSION_INPUT_SUMMARIES,
+  ...RESEARCH_INPUT_SUMMARIES,
+  ...CODE_INPUT_SUMMARIES,
+]);
+
+function summarizeMcpInput(name: string): string {
+  const [server, ...tool] = name.slice("mcp__".length).split("__");
+  return join([server, readableKey(tool.join("__"))]);
+}
+
+export function summarizeToolInput(name: string, value: BoundaryValue): string {
+  if (name.startsWith("mcp__")) return summarizeMcpInput(name);
+  return TOOL_INPUT_SUMMARIES.get(name)?.(record(value)) ?? "";
 }
 
 function textContent(result: ToolResultLike): string {
   return result.content
     .flatMap((item) => {
       const entry = record(item);
-      return entry?.["type"] === "text" && isString(entry["text"]) ? [entry["text"]] : [];
+      return entry?.type === "text" && isString(entry.text) ? [entry.text] : [];
     })
     .join("\n");
 }
@@ -276,7 +346,8 @@ function parseJsonText(text: string): BoundaryValue | undefined {
   const start = starts.length > 0 ? Math.min(...starts) : -1;
   if (start < 0) return undefined;
   try {
-    return parseBoundaryValue(JSON.parse(trimmed.slice(start)));
+    const parsed: unknown = JSON.parse(trimmed.slice(start));
+    return parsed;
   } catch {
     return undefined;
   }
@@ -366,6 +437,53 @@ function errorText(text: string, expanded: boolean): string {
     .join("\n");
 }
 
+type ResultContext = {
+  readonly name: string;
+  readonly result: ToolResultLike;
+  readonly details: BoundaryRecord | undefined;
+  readonly expanded: boolean;
+  readonly isError: boolean;
+};
+
+function summarizeSourceCheck(details: BoundaryRecord | undefined): string {
+  return (
+    join([
+      suffixedNumber(details, "sourceCount", (count) => `${count} sources`),
+      suffixedNumber(details, "passageCount", (count) => `${count} passages`),
+      idSummary(details, "responseId", "Response"),
+    ]) || "Source check complete"
+  );
+}
+
+function summarizeGoalResult(context: ResultContext): string {
+  if (context.isError) {
+    return errorText(textContent(context.result), context.expanded) || "Goal tool failed";
+  }
+  const goal = record(context.details?.goal);
+  if (!goal) return "No goal";
+  const status = stringField(goal, "status");
+  const pauseReason = status === "paused" ? stringField(goal, "pause_reason") : undefined;
+  return join([
+    status,
+    pauseReason ? compact(pauseReason, 60) : undefined,
+    compactField(goal, "objective", 110),
+  ]);
+}
+
+function summarizeSpecialResult(context: ResultContext): string | undefined {
+  const { name, result, details } = context;
+  if (name === "tool_search") return summarizeToolSearch(details, result, context.expanded);
+  if (name === "source_check") return summarizeSourceCheck(details);
+  if (name === "session_list" && Array.isArray(result.details)) {
+    return `${result.details.length} conversations`;
+  }
+  if (name.startsWith("session_") && details) {
+    return summarizeRecord(details) || "Session operation complete";
+  }
+  if (name.endsWith("goal")) return summarizeGoalResult(context);
+  return undefined;
+}
+
 export function summarizeToolResult(
   name: string,
   result: ToolResultLike,
@@ -373,38 +491,8 @@ export function summarizeToolResult(
   isError = false,
 ): string {
   const details = record(result.details);
-  if (name === "tool_search") {
-    return summarizeToolSearch(details, result, expanded);
-  }
-  if (name === "source_check") {
-    return (
-      join([
-        numberField(details, "sourceCount") === undefined
-          ? undefined
-          : `${numberField(details, "sourceCount")} sources`,
-        numberField(details, "passageCount") === undefined
-          ? undefined
-          : `${numberField(details, "passageCount")} passages`,
-        idSummary(details, "responseId", "Response"),
-      ]) || "Source check complete"
-    );
-  }
-  if (name === "session_list" && Array.isArray(result.details))
-    return `${result.details.length} conversations`;
-  if (name.startsWith("session_") && details)
-    return summarizeRecord(details) || "Session operation complete";
-  if (name.endsWith("goal")) {
-    if (isError) return errorText(textContent(result), expanded) || "Goal tool failed";
-    const goal = record(details?.["goal"]);
-    if (!goal) return "No goal";
-    const status = stringField(goal, "status");
-    const pauseReason = status === "paused" ? stringField(goal, "pause_reason") : undefined;
-    return join([
-      status,
-      pauseReason ? compact(pauseReason, 60) : undefined,
-      compact(stringField(goal, "objective") ?? "", 110),
-    ]);
-  }
+  const special = summarizeSpecialResult({ name, result, details, expanded, isError });
+  if (special !== undefined) return special;
   const detailSummary = details ? summarizeRecord(details) : "";
   if (detailSummary) return detailSummary;
   return semanticText(textContent(result), expanded) || "Completed";
@@ -439,16 +527,9 @@ export function decorateToolDefinition(definition: ToolDefinition): ToolDefiniti
   const cached = decorations.get(definition);
   if (cached) return cached;
 
-  // SAFETY: the clone preserves the host definition; only missing renderer callbacks are added.
-  const next = { ...definition } as ToolDefinition;
-  if (!next.renderCall) {
-    // SAFETY: the callback uses the documented renderer argument and component shapes.
-    next.renderCall = callRenderer(definition.name) as ToolDefinition["renderCall"];
-  }
-  if (!next.renderResult) {
-    // SAFETY: the callback uses the documented renderer argument and component shapes.
-    next.renderResult = resultRenderer(definition.name) as ToolDefinition["renderResult"];
-  }
+  const next: ToolDefinition = { ...definition };
+  next.renderCall ??= callRenderer(definition.name);
+  next.renderResult ??= resultRenderer(definition.name);
   decorations.set(definition, next);
   return next;
 }

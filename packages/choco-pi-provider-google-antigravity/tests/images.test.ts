@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { isString } from "@choco-pi/shared/value-guards";
 import type { ImageApi, ImageModel, ImagesOptions, ProviderResponse } from "@earendil-works/pi-ai";
 import type { JsonValue } from "@earendil-works/pi-ai";
 import { googleAntigravityProviderConfig } from "../extensions/provider/index.ts";
@@ -31,13 +32,18 @@ interface Call {
   headers: Headers;
 }
 
+function requestUrl(input: string | URL | Request): string {
+  if (isString(input)) return input;
+  return input instanceof URL ? input.href : input.url;
+}
+
 function recorder(route: (call: Call, index: number) => Response | Promise<Response>) {
   const calls: Call[] = [];
   const fetch: typeof globalThis.fetch = async (input, init) => {
     init?.signal?.throwIfAborted();
     const call = {
-      url: String(input),
-      body: init?.body === undefined || init.body === null ? "" : String(init.body),
+      url: requestUrl(input),
+      body: isString(init?.body) ? init.body : "",
       headers: new Headers(init?.headers),
     };
     calls.push(call);
@@ -83,7 +89,7 @@ const SUCCESS: JsonValue = {
   traceId: "trace-1",
 };
 
-const noSleep = async () => undefined;
+const noSleep = () => Promise.resolve();
 
 test("an image request carries text, input images, aspect ratio and size, and parses the response", async () => {
   const { fetch, calls } = recorder(() => jsonResponse(200, SUCCESS));

@@ -1,10 +1,11 @@
 import {
-  isFiniteNumber,
+  isBoolean,
   isObjectRecord,
   isString,
   type LspBoundaryValue,
   type LspDictionaryValue,
 } from "./runtime-guards.ts";
+import { arr, compile, map, num, unknown } from "@earendil-works/pi-schema";
 import { logExtension } from "./extension-log.ts";
 import { notifyUserDegradation } from "./user-notify.ts";
 import * as fs from "node:fs";
@@ -27,6 +28,10 @@ import { findPiLensConfigMarkerInDir } from "./workspace-topology.ts";
 type ParseRulePolicyListResultContract = { list: string[]; invalid: boolean };
 
 const PROJECT_CONFIG_BASENAMES = [".choco-pi-lsp.json", "choco-pi-lsp.json"];
+
+const isConfigSection = compile(map(unknown())).check;
+const isPositiveFinite = compile(num({ exclusiveMinimum: 0, maximum: Number.MAX_VALUE })).check;
+const isListInput = compile(arr(unknown())).check;
 
 const PROJECT_OWN_CONFIG_KEYS = [
   "ignore",
@@ -248,7 +253,7 @@ function parseRulePolicyList(
 
   value: LspBoundaryValue,
 ): ParseRulePolicyListResultContract {
-  if (!Array.isArray(value)) {
+  if (!isListInput(value)) {
     warnInvalidConfigOnce(configPath, `rules.${ruleId}.${key} must be an array of strings`);
 
     return { list: [], invalid: true };
@@ -275,121 +280,113 @@ function parseRulePolicyList(
   return { list, invalid: false };
 }
 
-function parseConfigFile(configPath: string): PiLensProjectConfig {
-  let raw: unknown;
+function readProjectConfigJson(configPath: string): LspBoundaryValue {
   try {
     const text = fs.readFileSync(configPath, "utf-8");
-    raw = JSON.parse(text);
+    const parsed: LspBoundaryValue = JSON.parse(text);
+    return parsed;
   } catch (error) {
     warnInvalidConfigOnce(
       configPath,
       error instanceof Error ? error.message : "failed to parse JSON",
     );
-    return EMPTY_PROJECT_CONFIG;
+    return undefined;
   }
+}
 
-  if (!raw || !isObjectRecord(raw) || Array.isArray(raw)) {
-    warnInvalidConfigOnce(configPath, "top-level value must be an object");
-    return EMPTY_PROJECT_CONFIG;
+function parseRulePolicies(
+  configPath: string,
+  ruleId: string,
+  r: Record<string, LspBoundaryValue>,
+  entry: PiLensProjectRuleConfig,
+): void {
+  if ("disable" in r) {
+    const parsed = parseRulePolicyList(configPath, ruleId, "disable", r.disable);
+    if (!parsed.invalid && parsed.list.length > 0) entry.disable = parsed.list;
   }
+  if ("select" in r) {
+    const parsed = parseRulePolicyList(configPath, ruleId, "select", r.select);
+    if (!parsed.invalid && parsed.list.length > 0) entry.select = parsed.list;
+  }
+}
 
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const obj = raw as Record<string, LspDictionaryValue>;
-
-  const ignore = Array.isArray(obj.ignore)
-    ? obj.ignore.filter((p): p is string => isString(p))
-    : [];
-
-  const mutations: Record<string, LspDictionaryValue> = {};
-  for (const spec of PROJECT_SCOPED_LENS_FLAGS) {
-    assignFlagConfigSection(obj, mutations, spec.configKey, (reason) =>
-      warnInvalidConfigOnce(configPath, reason),
+function parseProjectRule(
+  configPath: string,
+  ruleId: string,
+  ruleCfg: LspBoundaryValue,
+): PiLensProjectRuleConfig | undefined {
+  if (!isConfigSection(ruleCfg)) {
+    warnInvalidConfigOnce(
+      configPath,
+      `rules.${ruleId} must be an object with threshold, disable, or select; ignored`,
+    );
+    return undefined;
+  }
+  const entry: PiLensProjectRuleConfig = {};
+  if (isPositiveFinite(ruleCfg.threshold)) {
+    entry.threshold = ruleCfg.threshold;
+  } else if ("threshold" in ruleCfg) {
+    warnInvalidConfigOnce(configPath, `rules.${ruleId}.threshold must be a positive finite number`);
+  }
+  parseRulePolicies(configPath, ruleId, ruleCfg, entry);
+  if (entry.threshold !== undefined || entry.disable || entry.select) return entry;
+  if (!("threshold" in ruleCfg) && !("disable" in ruleCfg) && !("select" in ruleCfg)) {
+    warnInvalidConfigOnce(
+      configPath,
+      `rules.${ruleId} has no recognized setting (threshold, disable, select); ignored`,
     );
   }
+  return undefined;
+}
 
-  const rules: Record<string, PiLensProjectRuleConfig> = {};
-
-  if (obj.rules && isObjectRecord(obj.rules) && !Array.isArray(obj.rules)) {
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    const rawRules = obj.rules as Record<string, LspDictionaryValue>;
-    for (const [ruleId, ruleCfg] of Object.entries(rawRules)) {
-      if (!ruleCfg || !isObjectRecord(ruleCfg) || Array.isArray(ruleCfg)) {
-        warnInvalidConfigOnce(
-          configPath,
-          `rules.${ruleId} must be an object with threshold, disable, or select; ignored`,
-        );
-        continue;
-      }
-
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const r = ruleCfg as Record<string, LspDictionaryValue>;
-      const entry: PiLensProjectRuleConfig = {};
-
-      if (isFiniteNumber(r.threshold) && Number.isFinite(r.threshold) && r.threshold > 0) {
-        entry.threshold = r.threshold;
-      } else if ("threshold" in r) {
-        warnInvalidConfigOnce(
-          configPath,
-          `rules.${ruleId}.threshold must be a positive finite number`,
-        );
-      }
-      if ("disable" in r) {
-        const parsed = parseRulePolicyList(configPath, ruleId, "disable", r.disable);
-        if (!parsed.invalid && parsed.list.length > 0) entry.disable = parsed.list;
-      }
-      if ("select" in r) {
-        const parsed = parseRulePolicyList(configPath, ruleId, "select", r.select);
-        if (!parsed.invalid && parsed.list.length > 0) entry.select = parsed.list;
-      }
-      if (entry.threshold !== undefined || entry.disable || entry.select) {
-        rules[ruleId] = entry;
-      } else if (!("threshold" in r) && !("disable" in r) && !("select" in r)) {
-        warnInvalidConfigOnce(
-          configPath,
-          `rules.${ruleId} has no recognized setting (threshold, disable, select); ignored`,
-        );
-      }
-    }
+function parseProjectRules(
+  configPath: string,
+  rulesValue: LspBoundaryValue,
+): PiLensProjectConfig["rules"] {
+  const rules: PiLensProjectConfig["rules"] = {};
+  if (!isConfigSection(rulesValue)) return rules;
+  for (const [ruleId, ruleCfg] of Object.entries(rulesValue)) {
+    const entry = parseProjectRule(configPath, ruleId, ruleCfg);
+    if (entry) rules[ruleId] = entry;
   }
+  return rules;
+}
 
-  let maxProjectFiles: number | undefined;
-  if ("maxProjectFiles" in obj) {
-    if (
-      isFiniteNumber(obj.maxProjectFiles) &&
-      Number.isFinite(obj.maxProjectFiles) &&
-      obj.maxProjectFiles > 0
-    ) {
-      maxProjectFiles = obj.maxProjectFiles;
-    } else {
-      warnInvalidConfigOnce(configPath, "maxProjectFiles must be a positive finite number");
-    }
+function parseMaxProjectFiles(
+  configPath: string,
+  configured: boolean,
+  value: LspBoundaryValue,
+): number | undefined {
+  if (!configured) return undefined;
+  if (isPositiveFinite(value)) return value;
+  warnInvalidConfigOnce(configPath, "maxProjectFiles must be a positive finite number");
+  return undefined;
+}
+
+function parseReviewGraphConfig(
+  configPath: string,
+  value: LspBoundaryValue,
+): PiLensProjectReviewGraphConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isConfigSection(value)) {
+    warnInvalidConfigOnce(configPath, "reviewGraph must be an object");
+    return undefined;
   }
-
-  let reviewGraph: PiLensProjectReviewGraphConfig | undefined;
-  if (obj.reviewGraph !== undefined) {
-    if (!obj.reviewGraph || !isObjectRecord(obj.reviewGraph) || Array.isArray(obj.reviewGraph)) {
-      warnInvalidConfigOnce(configPath, "reviewGraph must be an object");
-    } else {
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const rg = obj.reviewGraph as Record<string, LspDictionaryValue>;
-      if ("maxFiles" in rg) {
-        const parsed = toPositiveFinite(rg.maxFiles);
-        if (parsed > 0) {
-          const clamped = Math.min(
-            REVIEW_GRAPH_MAX_FILES_MAX,
-            Math.max(REVIEW_GRAPH_MAX_FILES_MIN, Math.floor(parsed)),
-          );
-          reviewGraph = { maxFiles: clamped };
-        } else {
-          warnInvalidConfigOnce(
-            configPath,
-            "reviewGraph.maxFiles must be a positive finite number",
-          );
-        }
-      }
-    }
+  if (!("maxFiles" in value)) return undefined;
+  const parsed = toPositiveFinite(value.maxFiles);
+  if (parsed > 0) {
+    return {
+      maxFiles: Math.min(
+        REVIEW_GRAPH_MAX_FILES_MAX,
+        Math.max(REVIEW_GRAPH_MAX_FILES_MIN, Math.floor(parsed)),
+      ),
+    };
   }
+  warnInvalidConfigOnce(configPath, "reviewGraph.maxFiles must be a positive finite number");
+  return undefined;
+}
 
+function warnUnrecognizedProjectKeys(configPath: string, keys: readonly string[]): void {
   const knownProjectKeys = new Set<string>([
     ...PROJECT_OWN_CONFIG_KEYS,
     ...flagConfigSectionKeys(PROJECT_SCOPED_LENS_FLAGS),
@@ -400,7 +397,7 @@ function parseConfigFile(configPath: string): PiLensProjectConfig {
       (key) => !knownProjectKeys.has(key),
     ),
   );
-  for (const key of Object.keys(obj)) {
+  for (const key of keys) {
     if (knownProjectKeys.has(key)) continue;
     if (globalScopeOnlyKeys.has(key)) {
       warnInvalidConfigOnce(
@@ -414,13 +411,64 @@ function parseConfigFile(configPath: string): PiLensProjectConfig {
       );
     }
   }
+}
+
+type ProjectMutationSections = Pick<
+  PiLensProjectConfig,
+  "format" | "autofix" | "actionableWarnings"
+>;
+
+function readMutationSection(section: LspDictionaryValue): PiLensProjectMutationConfig | undefined {
+  if (!isObjectRecord(section)) return undefined;
+  return { enabled: isBoolean(section.enabled) ? section.enabled : undefined };
+}
+
+function parseProjectMutations(
+  configPath: string,
+  raw: Record<string, LspDictionaryValue>,
+): ProjectMutationSections {
+  const sections: Record<string, LspDictionaryValue> = {};
+  for (const spec of PROJECT_SCOPED_LENS_FLAGS) {
+    assignFlagConfigSection(raw, sections, spec.configKey, (reason) => {
+      warnInvalidConfigOnce(configPath, reason);
+    });
+  }
+  const parsed: ProjectMutationSections = {};
+  const format = readMutationSection(sections.format);
+  if (format) parsed.format = format;
+  const autofix = readMutationSection(sections.autofix);
+  if (autofix) parsed.autofix = autofix;
+  const actionableWarnings = sections.actionableWarnings;
+  if (isObjectRecord(actionableWarnings)) {
+    parsed.actionableWarnings = { autoFix: readMutationSection(actionableWarnings.autoFix) };
+  }
+  return parsed;
+}
+
+function parseConfigFile(configPath: string): PiLensProjectConfig {
+  const raw = readProjectConfigJson(configPath);
+  if (raw === undefined) return EMPTY_PROJECT_CONFIG;
+  if (!isConfigSection(raw)) {
+    warnInvalidConfigOnce(configPath, "top-level value must be an object");
+    return EMPTY_PROJECT_CONFIG;
+  }
+
+  const obj = raw;
+  const ignore = isListInput(obj.ignore) ? obj.ignore.filter((p) => isString(p)) : [];
+  const mutations = parseProjectMutations(configPath, obj);
+  const rules = parseProjectRules(configPath, obj.rules);
+  const maxProjectFiles = parseMaxProjectFiles(
+    configPath,
+    "maxProjectFiles" in obj,
+    obj.maxProjectFiles,
+  );
+  const reviewGraph = parseReviewGraphConfig(configPath, obj.reviewGraph);
+  warnUnrecognizedProjectKeys(configPath, Object.keys(obj));
 
   return {
     ignore,
     rules,
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    ...(mutations as Pick<PiLensProjectConfig, "format" | "autofix" | "actionableWarnings">),
+    ...mutations,
     maxProjectFiles,
     reviewGraph,
     raw,

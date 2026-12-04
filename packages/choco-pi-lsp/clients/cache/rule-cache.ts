@@ -1,4 +1,10 @@
-import type { ProtocolDictionary } from "../../tools/runtime-values.ts";
+import { arr, bool, compile, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import {
+  isProtocolDictionary,
+  UnverifiedProtocolDictionarySchema,
+  type ProtocolDictionary,
+  type RuntimeGuard,
+} from "../../tools/runtime-values.ts";
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -18,6 +24,31 @@ function isBundledRuleFile(resolvedFile: string): boolean {
   );
 }
 
+const CachedQuerySchema = obj(
+  {
+    id: str(),
+    name: str(),
+    severity: str(),
+    language: str(),
+    message: str(),
+    query: str(),
+    metavars: arr(str()),
+    post_filter: opt(str()),
+    post_filter_params: opt(UnverifiedProtocolDictionarySchema),
+    defect_class: opt(str()),
+    inline_tier: opt(oneOf(["blocking", "warning", "review"])),
+    skip_test_files: opt(bool()),
+    has_fix: opt(bool()),
+    fix_action: opt(str()),
+    filePath: opt(str()),
+  },
+  { open: true },
+);
+
+const QueryCacheEntrySchema = obj(
+  { version: str(), timestamp: num(), ruleHash: str(), queries: arr(CachedQuerySchema) },
+  { open: true },
+);
 export interface QueryCacheEntry {
   version: string;
   timestamp: number;
@@ -41,10 +72,19 @@ export interface QueryCacheEntry {
   }>;
 }
 
+const isQueryCacheRecord = compile(QueryCacheEntrySchema).check;
+
+const isQueryCacheEntry: RuntimeGuard<QueryCacheEntry> = (value): value is QueryCacheEntry =>
+  isQueryCacheRecord(value) &&
+  value.queries.every(
+    (query) =>
+      query.post_filter_params === undefined || isProtocolDictionary(query.post_filter_params),
+  );
+
 export class RuleCache {
-  private cacheFile: string;
-  private cacheDir: string;
-  private language: string;
+  private readonly cacheFile: string;
+  private readonly cacheDir: string;
+  private readonly language: string;
 
   constructor(language: string, rootDir = process.cwd()) {
     this.language = language;
@@ -79,12 +119,9 @@ export class RuleCache {
 
       const currentHash = this.computeRuleHash(ruleFiles);
       const cached = readJsonCache<QueryCacheEntry>(this.cacheFile, (parsed) => {
-        // SAFETY: The cache parser establishes this persisted diagnostic shape, and the adjacent validity checks reject malformed entries.
-        const entry = parsed as QueryCacheEntry;
-        if (entry.version !== CACHE_VERSION || entry.ruleHash !== currentHash) {
-          return undefined;
-        }
-        return entry;
+        if (!isQueryCacheEntry(parsed)) return undefined;
+        if (parsed.version !== CACHE_VERSION || parsed.ruleHash !== currentHash) return undefined;
+        return parsed;
       });
       return cached ?? null;
     } catch {

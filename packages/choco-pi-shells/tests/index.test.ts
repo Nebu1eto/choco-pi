@@ -2,47 +2,94 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import {
+  DefaultResourceLoader,
+  type EventBus,
+  type Extension,
+  type ExtensionContext,
+  type ExtensionUIContext,
+  type ExtensionWidgetOptions,
+  type RegisteredCommand,
+  type RegisteredTool,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { arr, bool, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { isString, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import { toSnakeCaseKeys } from "../../../profile/extensions/lib/tool-output-keys.ts";
 import { runInChildSessionContext } from "../../choco-pi-subagents/src/child-context.ts";
 import shellsExtension, {
-  type ShellCompletionDetails,
   type ShellNotificationTheme,
   renderShellCompletion,
 } from "../src/index.ts";
-import type { ShellLifecyclePayload } from "../src/lifecycle-events.ts";
-import { ShellManager, type ShellResult } from "../src/shell-manager.ts";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
-import type { ShellCustomOptions, ShellViewerKeybindings } from "../src/ui/shells-overlay.ts";
+import { ShellManager } from "../src/shell-manager.ts";
 import type {
   ShellSectionProvider,
   ShellSectionRegistration,
 } from "../../choco-pi-subagents/src/ui/shell-section-contract.ts";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
+import {
+  type DeliveryOptionsView,
+  isDeliveryOptions,
+  isErrorDetails,
+  isListDetails,
+  isReadDetails,
+  isShellCompletionDetails,
+  isShellDetails,
+  isShellLifecyclePayload,
+  isToolResult,
+  type ShellCompletionDetailsView,
+  type ShellLifecyclePayloadView,
+  type ToolResultView,
+} from "./helpers/shell-schemas.ts";
 
 const managerKey = Symbol.for("choco-pi-shells:manager");
 const subagentsManagerKey = Symbol.for("pi-subagents:manager");
 const packageCwd = resolve(import.meta.dirname, "..");
+const host = createHostFixtures(packageCwd);
+const KNOWN_EVENTS = new Set([
+  "session_start",
+  "tool_execution_start",
+  "agent_start",
+  "agent_end",
+  "turn_end",
+  "agent_before_settle",
+  "session_shutdown",
+]);
 
-interface ToolResult {
-  content: Array<{ type: "text"; text: string }>;
-  details: object;
-}
+type ToolResult = ToolResultView;
 
-interface SchemaField {
-  type?: string;
-  description?: string;
-  minimum?: number;
-  maximum?: number;
-}
+const ToolParametersSchema = obj(
+  {
+    type: opt(str()),
+    properties: opt(
+      map(
+        obj(
+          {
+            type: opt(str()),
+            description: opt(str()),
+            minimum: opt(finiteNum()),
+            maximum: opt(finiteNum()),
+          },
+          { open: true },
+        ),
+      ),
+    ),
+    required: opt(arr(str())),
+    additionalProperties: opt(bool()),
+  },
+  { open: true },
+);
 
-interface ToolParameters {
-  type?: string;
-  properties?: Record<string, SchemaField>;
-  required?: string[];
-  additionalProperties?: boolean;
-}
+const isToolParameters = compile(ToolParametersSchema).check;
+const isCompletionWire = compile(obj({ shells: arr(map(unknown())) }, { open: true })).check;
+const isReadWire = compile(
+  obj({ shell: map(unknown()), stdout: map(unknown()) }, { open: true }),
+).check;
+
+type HostHandler = NonNullable<ReturnType<Extension["handlers"]["get"]>>[number];
 
 interface ShellToolParams {
   command?: string;
@@ -58,14 +105,22 @@ interface TestContext {
   cwd: string;
   hasUI: boolean;
   mode: "tui" | "print" | "json" | "rpc";
-  sessionManager: { getSessionId(): string; getEntries(): RuntimeValue[] };
+  sessionManager: { getSessionId(): string };
   ui: TestUI;
 }
 
 interface ToolDefinition {
   name: string;
   description: string;
-  parameters: ToolParameters;
+  parameters: {
+    type?: string;
+    properties?: Record<
+      string,
+      { type?: string; description?: string; minimum?: number; maximum?: number }
+    >;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
   execute(
     toolCallId: string,
     params: ShellToolParams,
@@ -91,7 +146,7 @@ interface SessionEventFixture {
 type LifecycleHandler = (
   event: SessionEventFixture | ShutdownEventFixture,
   ctx: TestContext,
-) => Promise<void> | void;
+) => Promise<void>;
 
 interface Notice {
   message: string;
@@ -100,7 +155,8 @@ interface Notice {
 
 interface Activation {
   tools: Map<string, ToolDefinition>;
-  events: Array<{ channel: string; payload: ShellLifecyclePayload }>;
+  events: Array<{ channel: string; payload: ShellLifecyclePayloadView }>;
+  otherEvents: Array<{ channel: string; payload: unknown }>;
   emitError?: Error;
   emitAttempts: number;
   messages: Array<{
@@ -108,18 +164,10 @@ interface Activation {
       customType: string;
       content: string;
       display: boolean;
-      details: ShellCompletionDetails;
+      details: ShellCompletionDetailsView;
     };
-    options?: { triggerTurn?: boolean; deliverAs?: string };
+    options?: DeliveryOptionsView;
   }>;
-  renderers: Map<
-    string,
-    (
-      message: { details?: ShellCompletionDetails },
-      options: MessageRenderOptionsFixture,
-      theme: Theme,
-    ) => Component | undefined
-  >;
   command?: CommandDefinition;
   sessionStart?: LifecycleHandler;
   toolExecutionStart?: LifecycleHandler;
@@ -137,51 +185,23 @@ interface GlobalFixtureRegistry {
     | { isChildSessionId(id: string): boolean };
 }
 
-interface MessageRenderOptionsFixture {
-  expanded?: boolean;
-}
-
-interface ExtensionFixture {
-  registerTool(tool: ToolDefinition): void;
-  registerCommand(name: string, command: CommandDefinition): void;
-  on(event: string, handler: LifecycleHandler): void;
-  events: {
-    emit(channel: string, payload: ShellLifecyclePayload): void;
-    on(channel: string, handler: (payload: RuntimeValue) => void): () => void;
-  };
-  appendEntry(type: string, data: { keys: string[]; shells: ShellResult[] }): void;
-  sendMessage(
-    message: {
-      customType: string;
-      content: string;
-      display: boolean;
-      details: ShellCompletionDetails;
-    },
-    options?: { triggerTurn?: boolean; deliverAs?: string },
-  ): void;
-  registerMessageRenderer(
-    type: string,
-    renderer: (
-      message: { details?: ShellCompletionDetails },
-      options: MessageRenderOptionsFixture,
-      theme: Theme,
-    ) => Component | undefined,
-  ): void;
-}
+type WidgetFactory = (tui: TUI, theme: Theme) => Component;
 
 interface WidgetCall {
   key: string;
-  content: undefined | ((tui: TUI, theme: Theme) => Component);
-  placement?: "aboveEditor" | "belowEditor";
+  content: undefined | WidgetFactory;
+  placement?: ExtensionWidgetOptions["placement"];
 }
+
+type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
+
+type CustomOptions = Parameters<ExtensionUIContext["custom"]>[1];
 
 class TestUI {
   readonly notices: Notice[];
   readonly widgetCalls: WidgetCall[] = [];
-  readonly customOptions: (ShellCustomOptions | undefined)[] = [];
-  readonly inputHandlers = new Set<
-    (data: string) => { consume?: boolean; data?: string } | undefined
-  >();
+  readonly customOptions: CustomOptions[] = [];
+  readonly inputHandlers = new Set<TerminalInputHandler>();
   editorText = "";
 
   constructor(notices: Notice[] = []) {
@@ -194,15 +214,13 @@ class TestUI {
 
   setWidget(
     key: string,
-    content: undefined | ((tui: TUI, theme: Theme) => Component),
-    options?: { placement?: "aboveEditor" | "belowEditor" },
+    content: undefined | WidgetFactory,
+    options?: ExtensionWidgetOptions,
   ): void {
     this.widgetCalls.push({ key, content, placement: options?.placement });
   }
 
-  onTerminalInput(
-    handler: (data: string) => { consume?: boolean; data?: string } | undefined,
-  ): () => void {
+  onTerminalInput(handler: TerminalInputHandler): () => void {
     this.inputHandlers.add(handler);
     return () => this.inputHandlers.delete(handler);
   }
@@ -217,78 +235,172 @@ class TestUI {
     return handler?.(data);
   }
 
-  async custom<T>(
-    _factory: (
-      tui: TUI,
-      theme: Theme,
-      keybindings: ShellViewerKeybindings | undefined,
-      done: (result: T) => void,
-    ) => Component,
-    options?: ShellCustomOptions,
-  ): Promise<T> {
+  recordCustom(options: CustomOptions): void {
     this.customOptions.push(options);
-    // SAFETY: The overlay treats undefined as cancellation for every custom result used here.
-    return undefined as T;
   }
 }
 
-function asExtensionAPI(fixture: ExtensionFixture): ExtensionAPI {
-  // @ts-expect-error -- SAFETY: The fixture implements every API method exercised by this extension.
-  return fixture as ExtensionAPI;
+function hostUi(ui: TestUI): ExtensionUIContext {
+  const cancelling = host.makeUi();
+  return host.makeUi({
+    notify: (message, type) => {
+      ui.notify(message, type);
+    },
+    setWidget: (
+      key: string,
+      content: string[] | WidgetFactory | undefined,
+      options?: ExtensionWidgetOptions,
+    ) => {
+      assert.ok(!Array.isArray(content));
+      ui.setWidget(key, content, options);
+    },
+    onTerminalInput: (handler) => ui.onTerminalInput(handler),
+    getEditorText: () => ui.getEditorText(),
+    custom: (factory, options) => {
+      ui.recordCustom(options);
+      return cancelling.custom(factory, options);
+    },
+  });
 }
 
-function activate(child: boolean): Promise<Activation> {
+function contextView(ctx: TestContext): Partial<ExtensionContext> {
+  return {
+    get cwd() {
+      return ctx.cwd;
+    },
+    get hasUI() {
+      return ctx.hasUI;
+    },
+    get mode() {
+      return ctx.mode;
+    },
+    get sessionManager() {
+      const sessionManager = ctx.sessionManager;
+      return host.makeSessionManager({
+        getSessionId: () => sessionManager.getSessionId(),
+        getEntries: () => [],
+      });
+    },
+    get ui() {
+      return hostUi(ctx.ui);
+    },
+  };
+}
+
+function adaptTool(registered: RegisteredTool): ToolDefinition {
+  const definition = registered.definition;
+  const parameters: unknown = definition.parameters;
+  assert.ok(isToolParameters(parameters));
+  return {
+    name: definition.name,
+    description: definition.description,
+    parameters,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const result: unknown = await definition.execute(
+        toolCallId,
+        params,
+        signal,
+        onUpdate,
+        host.makeToolContext(contextView(ctx)),
+      );
+      assert.ok(isToolResult(result));
+      return result;
+    },
+  };
+}
+
+function adaptCommand(command: RegisteredCommand): CommandDefinition {
+  return {
+    description: command.description ?? "",
+    handler: (args, ctx) => command.handler(args, host.makeCommandContext(contextView(ctx))),
+  };
+}
+
+function adaptHandler(handler: HostHandler): LifecycleHandler {
+  return async (event, ctx) => {
+    await handler(event, host.makeContext(contextView(ctx)));
+  };
+}
+
+async function loadShellsExtension(bus: EventBus) {
+  const loader = new DefaultResourceLoader({
+    cwd: packageCwd,
+    agentDir: packageCwd,
+    eventBus: bus,
+    extensionFactories: [{ name: "shells-test", factory: shellsExtension }],
+    noExtensions: true,
+    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  const extension = loaded.extensions.find((entry) => entry.path === "<inline:shells-test>");
+  assert.ok(extension);
+  return { extension, runtime: loaded.runtime };
+}
+
+async function activate(child: boolean): Promise<Activation> {
   const activation: Activation = {
     tools: new Map(),
     events: [],
+    otherEvents: [],
     emitAttempts: 0,
     messages: [],
-    renderers: new Map(),
   };
-  const fixture: ExtensionFixture = {
-    registerTool(tool: ToolDefinition) {
-      activation.tools.set(tool.name, tool);
-    },
-    registerCommand(name: string, command: CommandDefinition) {
-      assert.equal(name, "shells");
-      activation.command = command;
-    },
-    on(event: string, handler: LifecycleHandler) {
-      if (event === "session_start") activation.sessionStart = handler;
-      else if (event === "tool_execution_start") {
-        activation.toolExecutionStart = handler;
-      } else if (event === "agent_start") {
-        activation.agentStart = handler;
-      } else if (event === "agent_end") {
-        activation.agentEnd = handler;
-      } else if (event === "turn_end") {
-        activation.turnEnd = handler;
-      } else if (event === "agent_before_settle") {
-        activation.agentBeforeSettle = handler;
-      } else if (event === "session_shutdown") activation.shutdown = handler;
-      else assert.fail(`unexpected event ${event}`);
-    },
-    events: {
-      emit(channel, payload) {
-        activation.emitAttempts += 1;
-        if (activation.emitError) throw activation.emitError;
+  const bus: EventBus = {
+    emit(channel, payload) {
+      activation.emitAttempts += 1;
+      if (activation.emitError) throw activation.emitError;
+      if (channel.startsWith("shells:")) {
+        assert.ok(isShellLifecyclePayload(payload));
         activation.events.push({ channel, payload });
-      },
-      on() {
-        return () => {};
-      },
+      } else {
+        activation.otherEvents.push({ channel, payload });
+      }
     },
-    appendEntry() {},
-    sendMessage(message, options) {
-      activation.messages.push({ message, options });
-    },
-    registerMessageRenderer(type, renderer) {
-      activation.renderers.set(type, renderer);
+    on() {
+      return () => {};
     },
   };
-  const extensionFixture = asExtensionAPI(fixture);
-  const register = async () => shellsExtension(extensionFixture);
-  return (child ? runInChildSessionContext(register) : register()).then(() => activation);
+  const { extension, runtime } = await (child
+    ? runInChildSessionContext(() => loadShellsExtension(bus))
+    : loadShellsExtension(bus));
+  runtime.appendEntry = () => {};
+  runtime.sendMessage = (message, options) => {
+    const details: unknown = message.details;
+    const content: unknown = message.content;
+    assert.ok(isShellCompletionDetails(details));
+    assert.ok(isString(content));
+    assert.ok(options === undefined || isDeliveryOptions(options));
+    activation.messages.push({
+      message: { customType: message.customType, content, display: message.display, details },
+      options,
+    });
+  };
+  for (const [name, registered] of extension.tools)
+    activation.tools.set(name, adaptTool(registered));
+  for (const [name, command] of extension.commands) {
+    assert.equal(name, "shells");
+    activation.command = adaptCommand(command);
+  }
+  for (const [event, handlers] of extension.handlers) {
+    assert.ok(KNOWN_EVENTS.has(event), `unexpected event ${event}`);
+    const handler = handlers.at(-1);
+    if (!handler) continue;
+    const adapted = adaptHandler(handler);
+    if (event === "session_start") activation.sessionStart = adapted;
+    else if (event === "tool_execution_start") activation.toolExecutionStart = adapted;
+    else if (event === "agent_start") activation.agentStart = adapted;
+    else if (event === "agent_end") activation.agentEnd = adapted;
+    else if (event === "turn_end") activation.turnEnd = adapted;
+    else if (event === "agent_before_settle") activation.agentBeforeSettle = adapted;
+    else activation.shutdown = adapted;
+  }
+  return activation;
 }
 
 function context(
@@ -303,8 +415,32 @@ function context(
     cwd,
     hasUI,
     mode,
-    sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+    sessionManager: { getSessionId: () => sessionId },
     ui,
+  };
+}
+
+function staleGuardedContext(target: TestContext, isCurrent: () => boolean): TestContext {
+  const current = <Key extends keyof TestContext>(key: Key): TestContext[Key] => {
+    if (!isCurrent()) throw new Error("Context is no longer valid after session shutdown");
+    return target[key];
+  };
+  return {
+    get cwd() {
+      return current("cwd");
+    },
+    get hasUI() {
+      return current("hasUI");
+    },
+    get mode() {
+      return current("mode");
+    },
+    get sessionManager() {
+      return current("sessionManager");
+    },
+    get ui() {
+      return current("ui");
+    },
   };
 }
 
@@ -330,73 +466,90 @@ async function execute(
   );
 }
 
-function details<Details extends object>(result: ToolResult): Details {
+function details<Details>(
+  result: ToolResult,
+  matches: (value: ToolResult["details"]) => value is ToolResult["details"] & Details,
+): Details {
   assert.equal(result.content.length, 1);
   const content = result.content[0];
   assert.ok(content);
   assert.equal(content.type, "text");
   assert.deepEqual(JSON.parse(content.text), toSnakeCaseKeys(result.details));
-  // SAFETY: The serialized content and details were compared above; callers provide the expected fixture type.
-  return result.details as Details;
+  const value = result.details;
+  assert.ok(matches(value));
+  return value;
 }
 
 function registry(): typeof globalThis & GlobalFixtureRegistry {
   // SAFETY: The production extension owns this Symbol.for slot and stores only a ShellManager there.
-  return globalThis as typeof globalThis & GlobalFixtureRegistry;
+  return globalThis;
+}
+
+function assertPortableToolSchemas(root: Activation): void {
+  assert.deepEqual(
+    [...root.tools.keys()],
+    ["shell_start", "shell_read", "shell_stop", "shell_list"],
+  );
+  const expectedSchemas = new Map<string, { properties: string[]; required: string[] }>([
+    ["shell_start", { properties: ["command", "cwd", "name"], required: ["command"] }],
+    [
+      "shell_read",
+      {
+        properties: ["shell_id", "stdout_offset", "stderr_offset", "max_bytes"],
+        required: ["shell_id"],
+      },
+    ],
+    ["shell_stop", { properties: ["shell_id"], required: ["shell_id"] }],
+    ["shell_list", { properties: [], required: [] }],
+  ]);
+  for (const [name, expectedSchema] of expectedSchemas) {
+    const schema = tool(root, name).parameters;
+    assert.equal(schema.type, "object");
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(Object.keys(schema.properties ?? {}), expectedSchema.properties);
+    assert.deepEqual(schema.required ?? [], expectedSchema.required);
+  }
+}
+
+function parameterDescription(root: Activation, toolName: string, property: string): string {
+  return tool(root, toolName).parameters.properties?.[property]?.description ?? "";
+}
+
+function assertToolGuidance(root: Activation): void {
+  assert.equal(
+    tool(root, "shell_start").description,
+    "Start a managed long-running background process. Exit is delivered as a shell-completion notification; do not poll. Keep stdout and stderr on the process (no `> file` redirection); the manager captures both and the Shells viewer shows them live.",
+  );
+  assert.match(parameterDescription(root, "shell_start", "command"), /long-running/i);
+  assert.match(parameterDescription(root, "shell_start", "command"), /unredirected/);
+  assert.match(parameterDescription(root, "shell_start", "cwd"), /calling session cwd/);
+  assert.match(parameterDescription(root, "shell_read", "stdout_offset"), /next_offset/);
+  assert.match(parameterDescription(root, "shell_read", "stderr_offset"), /next_offset/);
+  assert.equal(tool(root, "shell_read").parameters.properties?.max_bytes?.maximum, 262_144);
+  assert.equal(root.command?.description, "List, read, or stop managed shells");
+}
+
+async function assertCommandUsageNotices(root: Activation): Promise<void> {
+  const notices: Notice[] = [];
+  const commandContext = context("root", notices);
+  assert.ok(root.command);
+  await root.command.handler("read", commandContext);
+  await root.command.handler("nonsense", commandContext);
+  await root.command.handler("read missing-shell", commandContext);
+  assert.deepEqual(notices, [
+    { message: "Usage: /shells read <id>", level: "warning" },
+    { message: "Usage: /shells [list | read <id> | stop <id>]", level: "warning" },
+    { message: "Shell not found: missing-shell", level: "error" },
+  ]);
 }
 
 test("extension registers documented portable tool schemas and the /shells command", async () => {
   assert.equal(registry()[managerKey], undefined);
   const root = await activate(false);
   try {
-    assert.deepEqual(
-      [...root.tools.keys()],
-      ["shell_start", "shell_read", "shell_stop", "shell_list"],
-    );
-    const expectedSchemas = new Map<string, { properties: string[]; required: string[] }>([
-      ["shell_start", { properties: ["command", "cwd", "name"], required: ["command"] }],
-      [
-        "shell_read",
-        {
-          properties: ["shell_id", "stdout_offset", "stderr_offset", "max_bytes"],
-          required: ["shell_id"],
-        },
-      ],
-      ["shell_stop", { properties: ["shell_id"], required: ["shell_id"] }],
-      ["shell_list", { properties: [], required: [] }],
-    ]);
-    for (const [name, expectedSchema] of expectedSchemas) {
-      const schema = tool(root, name).parameters;
-      assert.equal(schema.type, "object");
-      assert.equal(schema.additionalProperties, false);
-      assert.deepEqual(Object.keys(schema.properties ?? {}), expectedSchema.properties);
-      assert.deepEqual(schema.required ?? [], expectedSchema.required);
-    }
-    const startTool = tool(root, "shell_start");
-    const readTool = tool(root, "shell_read");
-    assert.equal(
-      startTool.description,
-      "Start a managed long-running background process. Exit is delivered as a shell-completion notification; do not poll. Keep stdout and stderr on the process (no `> file` redirection); the manager captures both and the Shells viewer shows them live.",
-    );
-    assert.match(startTool.parameters.properties?.command?.description ?? "", /long-running/i);
-    assert.match(startTool.parameters.properties?.command?.description ?? "", /unredirected/);
-    assert.match(startTool.parameters.properties?.cwd?.description ?? "", /calling session cwd/);
-    assert.match(readTool.parameters.properties?.stdout_offset?.description ?? "", /next_offset/);
-    assert.match(readTool.parameters.properties?.stderr_offset?.description ?? "", /next_offset/);
-    assert.equal(readTool.parameters.properties?.max_bytes?.maximum, 262_144);
-    assert.equal(root.command?.description, "List, read, or stop managed shells");
-
-    const notices: Notice[] = [];
-    const commandContext = context("root", notices);
-    assert.ok(root.command);
-    await root.command.handler("read", commandContext);
-    await root.command.handler("nonsense", commandContext);
-    await root.command.handler("read missing-shell", commandContext);
-    assert.deepEqual(notices, [
-      { message: "Usage: /shells read <id>", level: "warning" },
-      { message: "Usage: /shells [list | read <id> | stop <id>]", level: "warning" },
-      { message: "Shell not found: missing-shell", level: "error" },
-    ]);
+    assertPortableToolSchemas(root);
+    assertToolGuidance(root);
+    await assertCommandUsageNotices(root);
   } finally {
     assert.ok(root.shutdown);
     await root.shutdown({ reason: "quit" }, context("root"));
@@ -447,13 +600,14 @@ test("root UI registers one shell section per session with admin controls", asyn
     assert.equal(rootUI.widgetCalls.length, 0);
     assert.equal(rootUI.inputHandlers.size, 0);
     assert.equal(registrations.length, 1);
-    const started = details<{ shellId: string; ownerId: string }>(
+    const started = details(
       await execute(
         child,
         "shell_start",
         { command: "while :; do sleep 1; done", name: "nested shell" },
         "nested-session",
       ),
+      isShellDetails,
     );
 
     assert.equal(started.ownerId, "nested-session");
@@ -572,37 +726,46 @@ test("terminal shells steer a compact grouped completion callback to their owner
         0,
       ) < 500,
     );
-    const tailed = notification.shells.find((shell) => shell.stdout.tail.length > 0);
-    assert.match(tailed?.stdout.tail ?? "", /stdout-tail/);
-    assert.match(tailed?.stderr.tail ?? "", /stderr-tail/);
-    assert.equal(tailed?.stdout.nextOffset, tailed?.stdout.endOffset);
-    assert.equal(tailed?.stderr.nextOffset, tailed?.stderr.endOffset);
-    assert.match(completion?.message.content ?? "", /Use shell_read/);
-    assert.match(completion?.message.content ?? "", /stdout\.next_offset as stdout_offset/);
-    const wrapped = /<shell-completion>(.*)<\/shell-completion>/.exec(
-      completion?.message.content ?? "",
-    );
-    const wire: { shells: Array<Record<string, { next_offset?: number } | number | string>> } =
-      JSON.parse(wrapped?.[1] ?? "null");
-    assert.ok(wire.shells.every((shell) => "shell_id" in shell && !("shellId" in shell)));
-    assert.ok(wire.shells.some((shell) => shell.exit_code === 7));
-    assert.ok(wire.shells.every((shell) => !("exitCode" in shell)));
-    assert.equal(wrapped?.[1]?.includes("nextOffset"), false);
-    assert.equal(wrapped?.[1]?.includes("next_offset"), true);
-
-    const notificationTheme: ShellNotificationTheme = {
-      fg: (_color, text) => text,
-      bold: (text) => text,
-      getBgAnsi: () => "",
-    };
-    const rendered = renderShellCompletion(notification, notificationTheme);
-    assert.match(rendered, /Shell: Completed/);
-    assert.match(rendered, /stdout-tail/);
+    assertCompletionTails(notification);
+    assertCompletionWire(completion.message.content);
+    assertRendersCompletion(notification);
   } finally {
     assert.ok(root.shutdown);
     await root.shutdown({ reason: "quit" }, context("root-session"));
   }
 });
+
+function assertCompletionTails(notification: ShellCompletionDetailsView): void {
+  const tailed = notification.shells.find((shell) => shell.stdout.tail.length > 0);
+  assert.match(tailed?.stdout.tail ?? "", /stdout-tail/);
+  assert.match(tailed?.stderr.tail ?? "", /stderr-tail/);
+  assert.equal(tailed?.stdout.nextOffset, tailed?.stdout.endOffset);
+  assert.equal(tailed?.stderr.nextOffset, tailed?.stderr.endOffset);
+}
+
+function assertCompletionWire(content: string): void {
+  assert.match(content, /Use shell_read/);
+  assert.match(content, /stdout\.next_offset as stdout_offset/);
+  const wrapped = /<shell-completion>(.*)<\/shell-completion>/.exec(content);
+  const wire: unknown = JSON.parse(wrapped?.[1] ?? "null");
+  assert.ok(isCompletionWire(wire));
+  assert.ok(wire.shells.every((shell) => "shell_id" in shell && !("shellId" in shell)));
+  assert.ok(wire.shells.some((shell) => shell.exit_code === 7));
+  assert.ok(wire.shells.every((shell) => !("exitCode" in shell)));
+  assert.equal(wrapped?.[1]?.includes("nextOffset"), false);
+  assert.equal(wrapped?.[1]?.includes("next_offset"), true);
+}
+
+function assertRendersCompletion(notification: ShellCompletionDetailsView): void {
+  const notificationTheme: ShellNotificationTheme = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+    getBgAnsi: () => "",
+  };
+  const rendered = renderShellCompletion(notification, notificationTheme);
+  assert.match(rendered, /Shell: Completed/);
+  assert.match(rendered, /stdout-tail/);
+}
 
 test("five streaming completions produce one grouped steer at turn_end", async () => {
   assert.equal(registry()[managerKey], undefined);
@@ -714,15 +877,7 @@ test("/shells stop notifies only while its activation remains current", async ()
   assert.deepEqual(currentNotices, [{ message: "manager stop failed", level: "error" }]);
 
   let contextIsCurrent = true;
-  const staleContext = new Proxy(context("root"), {
-    get(target, property, _receiver) {
-      if (!contextIsCurrent) {
-        throw new Error("Context is no longer valid after session shutdown");
-      }
-      // SAFETY: TestContext is a plain fixture object, and proxy reads use only its declared keys.
-      return target[property as keyof TestContext];
-    },
-  });
+  const staleContext = staleGuardedContext(context("root"), () => contextIsCurrent);
   const staleStop = root.command.handler("stop deferred-shell", staleContext);
   assert.ok(rejectStop);
 
@@ -741,7 +896,7 @@ test("child shell_start resolves relative cwd from its tool context", async () =
   try {
     const childContextCwd = resolve(packageCwd, "tests");
     assert.notEqual(childContextCwd, process.cwd());
-    const started = details<{ cwd: string; state: string }>(
+    const started = details(
       await execute(
         child,
         "shell_start",
@@ -749,6 +904,7 @@ test("child shell_start resolves relative cwd from its tool context", async () =
         "child-relative-cwd",
         childContextCwd,
       ),
+      isShellDetails,
     );
     assert.equal(started.cwd, resolve(childContextCwd, ".."));
     assert.equal(started.state, "running");
@@ -764,17 +920,18 @@ test("shell_start reports an invalid cwd as an error without retaining a running
   assert.equal(registry()[managerKey], undefined);
   const root = await activate(false);
   try {
-    const result = details<{ error: string }>(
+    const result = details(
       await execute(
         root,
         "shell_start",
         { command: "while :; do sleep 1; done", cwd: "missing-directory" },
         "root-session",
       ),
+      isErrorDetails,
     );
     assert.match(result.error, /cwd is not an existing directory/);
     assert.deepEqual(
-      details<{ shells: object[] }>(await execute(root, "shell_list", {}, "root-session")).shells,
+      details(await execute(root, "shell_list", {}, "root-session"), isListDetails).shells,
       [],
     );
   } finally {
@@ -783,65 +940,96 @@ test("shell_start reports an invalid cwd as an error without retaining a running
   }
 });
 
+interface OwnedShellIds {
+  rootShellId: string;
+  childShellId: string;
+}
+
+async function startShellPerOwner(root: Activation, child: Activation): Promise<OwnedShellIds> {
+  const rootStarted = details(
+    await execute(
+      root,
+      "shell_start",
+      { command: "while :; do sleep 1; done", name: "root-shell" },
+      "root-session",
+    ),
+    isShellDetails,
+  );
+  const childStarted = details(
+    await execute(
+      child,
+      "shell_start",
+      { command: "while :; do sleep 1; done", name: "child-shell" },
+      "child-session",
+    ),
+    isShellDetails,
+  );
+  assert.equal(rootStarted.ownerId, "root-session");
+  assert.equal(childStarted.ownerId, "child-session");
+  return { rootShellId: rootStarted.shellId, childShellId: childStarted.shellId };
+}
+
+async function assertChildSeesOnlyItsShells(child: Activation, ids: OwnedShellIds): Promise<void> {
+  const childList = details(await execute(child, "shell_list", {}, "child-session"), isListDetails);
+  assert.deepEqual(
+    childList.shells.map((shell) => shell.shellId),
+    [ids.childShellId],
+  );
+
+  const denied = details(
+    await execute(child, "shell_read", { shell_id: ids.rootShellId }, "child-session"),
+    isErrorDetails,
+  );
+  assert.match(denied.error, /Access denied/);
+  const missing = details(
+    await execute(child, "shell_stop", { shell_id: "missing" }, "child-session"),
+    isErrorDetails,
+  );
+  assert.equal(missing.error, "Shell not found: missing");
+}
+
+async function assertRootReadsChildShellInSnakeCase(
+  root: Activation,
+  childShellId: string,
+): Promise<void> {
+  const rootRead = details(
+    await execute(root, "shell_read", { shell_id: childShellId }, "root-session"),
+    isReadDetails,
+  );
+  assert.equal(rootRead.shell.ownerId, "child-session");
+  const readWire: unknown = JSON.parse(
+    (await execute(root, "shell_read", { shell_id: childShellId }, "root-session")).content[0]
+      ?.text ?? "null",
+  );
+  assert.ok(isReadWire(readWire));
+  assert.deepEqual(Object.keys(readWire.stdout).sort(), [
+    "data",
+    "dropped",
+    "end_offset",
+    "next_offset",
+    "start_offset",
+  ]);
+  assert.equal(readWire.shell.owner_id, "child-session");
+  assert.equal(readWire.shell.ownerId, undefined);
+}
+
+async function shellStateAfterChildShutdown(
+  root: Activation,
+  shellId: string,
+): Promise<string | undefined> {
+  const listed = details(await execute(root, "shell_list", {}, "root-session"), isListDetails);
+  return listed.shells.find((shell) => shell.shellId === shellId)?.state;
+}
+
 test("tool and command handlers preserve ownership and defensively handle direct child shutdown", async () => {
   assert.equal(registry()[managerKey], undefined);
   const root = await activate(false);
   let child: Activation | undefined;
   try {
     child = await activate(true);
-    const rootStarted = details<{ shellId: string; ownerId: string; state: string }>(
-      await execute(
-        root,
-        "shell_start",
-        { command: "while :; do sleep 1; done", name: "root-shell" },
-        "root-session",
-      ),
-    );
-    const childStarted = details<{ shellId: string; ownerId: string; state: string }>(
-      await execute(
-        child,
-        "shell_start",
-        { command: "while :; do sleep 1; done", name: "child-shell" },
-        "child-session",
-      ),
-    );
-    assert.equal(rootStarted.ownerId, "root-session");
-    assert.equal(childStarted.ownerId, "child-session");
-
-    const childList = details<{ shells: Array<{ shellId: string }> }>(
-      await execute(child, "shell_list", {}, "child-session"),
-    );
-    assert.deepEqual(
-      childList.shells.map((shell) => shell.shellId),
-      [childStarted.shellId],
-    );
-
-    const denied = details<{ error: string }>(
-      await execute(child, "shell_read", { shell_id: rootStarted.shellId }, "child-session"),
-    );
-    assert.match(denied.error, /Access denied/);
-    const missing = details<{ error: string }>(
-      await execute(child, "shell_stop", { shell_id: "missing" }, "child-session"),
-    );
-    assert.equal(missing.error, "Shell not found: missing");
-
-    const rootRead = details<{ shell: { shellId: string; ownerId: string } }>(
-      await execute(root, "shell_read", { shell_id: childStarted.shellId }, "root-session"),
-    );
-    assert.equal(rootRead.shell.ownerId, "child-session");
-    const readWire = JSON.parse(
-      (await execute(root, "shell_read", { shell_id: childStarted.shellId }, "root-session"))
-        .content[0]?.text ?? "null",
-    );
-    assert.deepEqual(Object.keys(readWire.stdout).sort(), [
-      "data",
-      "dropped",
-      "end_offset",
-      "next_offset",
-      "start_offset",
-    ]);
-    assert.equal(readWire.shell.owner_id, "child-session");
-    assert.equal(readWire.shell.ownerId, undefined);
+    const ids = await startShellPerOwner(root, child);
+    await assertChildSeesOnlyItsShells(child, ids);
+    await assertRootReadsChildShellInSnakeCase(root, ids.childShellId);
 
     const commandNotices: Notice[] = [];
     const commandUI = new TestUI(commandNotices);
@@ -849,28 +1037,19 @@ test("tool and command handlers preserve ownership and defensively handle direct
     assert.ok(root.command);
     await root.command.handler("", commandContext);
     await root.command.handler("list", commandContext);
-    await root.command.handler(`read ${childStarted.shellId}`, commandContext);
+    await root.command.handler(`read ${ids.childShellId}`, commandContext);
     assert.equal(commandUI.customOptions.length, 2);
     assert.ok(commandUI.customOptions.every((options) => options?.overlay === true));
     assert.equal(commandNotices.length, 1);
     assert.equal(commandNotices[0]?.level, "info");
-    assert.match(commandNotices[0]?.message ?? "", new RegExp(childStarted.shellId));
+    assert.match(commandNotices[0]?.message ?? "", new RegExp(ids.childShellId));
 
     assert.ok(child.shutdown);
     await child.shutdown({ reason: "quit" }, context("child-session"));
-    const afterChildShutdown = details<{ shells: Array<{ shellId: string; state: string }> }>(
-      await execute(root, "shell_list", {}, "root-session"),
-    );
-    assert.equal(
-      afterChildShutdown.shells.find((shell) => shell.shellId === childStarted.shellId)?.state,
-      "stopped",
-    );
-    assert.equal(
-      afterChildShutdown.shells.find((shell) => shell.shellId === rootStarted.shellId)?.state,
-      "running",
-    );
+    assert.equal(await shellStateAfterChildShutdown(root, ids.childShellId), "stopped");
+    assert.equal(await shellStateAfterChildShutdown(root, ids.rootShellId), "running");
 
-    await root.command.handler(`stop ${rootStarted.shellId}`, commandContext);
+    await root.command.handler(`stop ${ids.rootShellId}`, commandContext);
     assert.equal(commandNotices[1]?.level, "info");
     assert.match(commandNotices[1]?.message ?? "", /"state": "stopped"/);
   } finally {
@@ -901,13 +1080,14 @@ test("root session replacement preserves the process manager and quit removes an
   await current.sessionStart({}, context("root-session", [], packageCwd, currentUI));
   const originalManager = registry()[managerKey];
   assert.ok(originalManager);
-  const started = details<{ shellId: string; state: string }>(
+  const started = details(
     await execute(
       current,
       "shell_start",
       { command: "while :; do sleep 1; done", name: "surviving shell" },
       "root-session",
     ),
+    isShellDetails,
   );
   assert.equal(registrations[0]?.provider.rows(Date.now())[0]?.label, "surviving shell");
 
@@ -923,8 +1103,9 @@ test("root session replacement preserves the process manager and quit removes an
       assert.ok(successor.sessionStart);
       await successor.sessionStart({}, context("successor-session", [], packageCwd, successorUI));
       assert.equal(registrations.at(-1)?.provider.rows(Date.now())[0]?.label, "surviving shell");
-      const listed = details<{ shells: Array<{ shellId: string; state: string }> }>(
+      const listed = details(
         await execute(successor, "shell_list", {}, "successor-session"),
+        isListDetails,
       );
       assert.equal(
         listed.shells.find((shell) => shell.shellId === started.shellId)?.state,
@@ -979,7 +1160,7 @@ async function startShell(
   params: ShellToolParams,
   sessionId: string,
 ): Promise<{ shellId: string; startedAt: number; pid?: number }> {
-  return details<{ shellId: string; startedAt: number; pid?: number }>(
+  return details(
     await tool(activation, "shell_start").execute(
       toolCallId,
       params,
@@ -987,6 +1168,7 @@ async function startShell(
       () => {},
       context(sessionId),
     ),
+    isShellDetails,
   );
 }
 
@@ -1287,8 +1469,9 @@ test("a child identified only by the subagents registry never disposes the root 
       { command: "while :; do sleep 1; done" },
       "registry-child",
     );
-    const childVisible = details<{ shells: Array<{ shellId: string }> }>(
+    const childVisible = details(
       await execute(child, "shell_list", {}, "registry-child"),
+      isListDetails,
     ).shells.map((shell) => shell.shellId);
     assert.deepEqual(childVisible, [childShell.shellId], "child is not admin");
 
@@ -1309,8 +1492,9 @@ test("a child identified only by the subagents registry never disposes the root 
       "root-session",
     );
     await waitFor(() => eventsFor(root, after.shellId).includes("shells:exited"), "root exit");
-    const read = details<{ stdout: { data: string } }>(
+    const read = details(
       await execute(root, "shell_read", { shell_id: after.shellId }, "root-session"),
+      isReadDetails,
     );
     assert.equal(read.stdout.data, "ok");
   } finally {
@@ -1348,9 +1532,9 @@ test("a root quit whose manager no longer owns the process slot leaves the slot 
 
 test("shell_start exports the scratch environment and warns about a /tmp cwd outside scratch", async () => {
   assert.equal(registry()[managerKey], undefined);
-  const inheritedRoot = process.env["PI_ROOT_SESSION_ID"];
-  delete process.env["PI_ROOT_SESSION_ID"];
-  delete process.env["PI_SCRATCH_DIR"];
+  const inheritedRoot = process.env.PI_ROOT_SESSION_ID;
+  delete process.env.PI_ROOT_SESSION_ID;
+  delete process.env.PI_SCRATCH_DIR;
   const root = await activate(false);
   const stray = await mkdtemp("/tmp/shell-scratch-stray-");
   try {
@@ -1361,30 +1545,34 @@ test("shell_start exports the scratch environment and warns about a /tmp cwd out
       "root-scratch",
     );
     await waitFor(() => eventsFor(root, printed.shellId).includes("shells:exited"), "scratch exit");
-    const read = details<{ stdout: { data: string } }>(
+    const read = details(
       await execute(root, "shell_read", { shell_id: printed.shellId }, "root-scratch"),
+      isReadDetails,
     );
     assert.equal(read.stdout.data, "root-scratch|/tmp/choco-pi/root-scratch/");
 
-    const inside = details<{ warnings?: string[] }>(
+    const inside = details(
       await execute(root, "shell_start", { command: "exit 0", cwd: packageCwd }, "root-scratch"),
+      isShellDetails,
     );
     assert.equal(inside.warnings, undefined);
-    const warned = details<{ warnings?: string[] }>(
+    const warned = details(
       await execute(root, "shell_start", { command: "exit 0", cwd: stray }, "root-scratch"),
+      isShellDetails,
     );
     assert.deepEqual(warned.warnings, [
       `Scratch path warning: ${stray} is outside this session's scratch directory /tmp/choco-pi/root-scratch/. Use /tmp/choco-pi/root-scratch/ for temporary files unless the user granted this path.`,
     ]);
-    const again = details<{ warnings?: string[] }>(
+    const again = details(
       await execute(root, "shell_start", { command: "exit 0", cwd: stray }, "root-scratch"),
+      isShellDetails,
     );
     assert.equal(again.warnings, undefined);
   } finally {
     assert.ok(root.shutdown);
     await root.shutdown({ reason: "quit" }, context("root-scratch"));
     await rm(stray, { recursive: true, force: true });
-    if (inheritedRoot !== undefined) process.env["PI_ROOT_SESSION_ID"] = inheritedRoot;
+    if (inheritedRoot !== undefined) process.env.PI_ROOT_SESSION_ID = inheritedRoot;
   }
 });
 

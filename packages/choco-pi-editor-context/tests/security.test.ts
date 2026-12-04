@@ -45,55 +45,59 @@ function options(
 }
 
 function codes(
-  result: ReturnType<typeof validateEditorContextDocument>,
+  result: Awaited<ReturnType<typeof validateEditorContextDocument>>,
 ): readonly EditorContextDiagnostic["code"][] {
   assert.equal(result.ok, false);
   return result.diagnostics.map((diagnostic) => diagnostic.code);
 }
 
-function expectsCode(
+async function expectsCode(
   document: BoundaryValue,
   expected: EditorContextDiagnostic["code"],
   validationOptions = options(),
-): void {
-  assert.ok(codes(validateEditorContextDocument(document, validationOptions)).includes(expected));
+): Promise<void> {
+  assert.ok(
+    codes(await validateEditorContextDocument(document, validationOptions)).includes(expected),
+  );
 }
 
-test("accepts a canonical valid document", () => {
-  const result = validateEditorContextDocument(fixture(), options());
+test("accepts a canonical valid document", async () => {
+  const result = await validateEditorContextDocument(fixture(), options());
   assert.deepEqual(result, { ok: true, document: fixture(), fileSecurity: "not-applicable" });
 });
 
-test("rejects an unsupported schema version", () => {
-  expectsCode({ ...fixture(), version: 2 }, "UNSUPPORTED_VERSION");
+test("rejects an unsupported schema version", async () => {
+  await expectsCode({ ...fixture(), version: 2 }, "UNSUPPORTED_VERSION");
 });
 
-test("rejects invalid request, session, and owner identifiers", () => {
-  expectsCode({ ...fixture(), requestId: "not/valid" }, "INVALID_REQUEST_ID");
-  expectsCode(
+test("rejects invalid request, session, and owner identifiers", async () => {
+  await expectsCode({ ...fixture(), requestId: "not/valid" }, "INVALID_REQUEST_ID");
+  await expectsCode(
     { ...fixture(), session: { ...fixture().session, sessionId: "not/valid" } },
     "INVALID_SESSION_ID",
   );
-  expectsCode(
+  await expectsCode(
     { ...fixture(), session: { ...fixture().session, ownerId: "not.valid" } },
     "INVALID_OWNER_ID",
   );
 });
 
-test("rejects relative workspace and buffer paths", () => {
-  expectsCode({ ...fixture(), workspace: { root: "project" } }, "PATH_NOT_ABSOLUTE");
-  expectsCode({ ...fixture(), buffer: { path: "src/example.ts" } }, "PATH_NOT_ABSOLUTE");
+test("rejects relative workspace and buffer paths", async () => {
+  await expectsCode({ ...fixture(), workspace: { root: "project" } }, "PATH_NOT_ABSOLUTE");
+  await expectsCode({ ...fixture(), buffer: { path: "src/example.ts" } }, "PATH_NOT_ABSOLUTE");
 });
 
-test("normalizes and accepts Windows-native absolute paths", () => {
+test("normalizes and accepts Windows-native absolute paths", async () => {
   const document = fixture({
     workspace: { root: "C:\\a\\project\\." },
     buffer: { path: "C:\\a\\project\\src\\example.ts" },
   });
   assert.equal(
-    validateEditorContextDocument(
-      document,
-      options({ cwd: "C:\\a\\project", pathPlatform: "win32" }),
+    (
+      await validateEditorContextDocument(
+        document,
+        options({ cwd: "C:\\a\\project", pathPlatform: "win32" }),
+      )
     ).ok,
     true,
   );
@@ -111,7 +115,7 @@ test("matches symlinked and real workspace roots in both directions", async (t) 
     [linkedRoot, realRoot],
     [realRoot, linkedRoot],
   ]) {
-    const result = validateEditorContextDocument(
+    const result = await validateEditorContextDocument(
       fixture({ workspace: { root: workspaceRoot }, buffer: undefined }),
       options({ cwd: approvedRoot, realpath: undefined }),
     );
@@ -128,12 +132,12 @@ test("rejects unresolvable and genuinely different workspace roots", async (t) =
   await Promise.all([mkdir(approvedRoot), mkdir(otherRoot)]);
   await symlink(otherRoot, linkedOther, "dir");
 
-  expectsCode(
+  await expectsCode(
     fixture({ workspace: { root: join(root, "missing") }, buffer: undefined }),
     "WORKSPACE_ROOT_UNRESOLVABLE",
     options({ cwd: approvedRoot, realpath: undefined }),
   );
-  expectsCode(
+  await expectsCode(
     fixture({ workspace: { root: linkedOther }, buffer: undefined }),
     "WORKSPACE_NOT_APPROVED",
     options({ cwd: approvedRoot, realpath: undefined }),
@@ -150,7 +154,7 @@ test("realpath containment rejects symlink escapes and permits a new buffer file
   await writeFile(join(outside, "escaped.ts"), "escaped\n");
   await symlink(outside, join(workspace, "linked-outside"), "dir");
 
-  expectsCode(
+  await expectsCode(
     fixture({
       workspace: { root: workspace },
       buffer: { path: join(workspace, "linked-outside", "escaped.ts") },
@@ -159,125 +163,140 @@ test("realpath containment rejects symlink escapes and permits a new buffer file
     options({ cwd: workspace, realpath: undefined }),
   );
   assert.equal(
-    validateEditorContextDocument(
-      fixture({
-        workspace: { root: workspace },
-        buffer: { path: join(source, "not-created-yet.ts") },
-      }),
-      options({ cwd: workspace, realpath: undefined }),
+    (
+      await validateEditorContextDocument(
+        fixture({
+          workspace: { root: workspace },
+          buffer: { path: join(source, "not-created-yet.ts") },
+        }),
+        options({ cwd: workspace, realpath: undefined }),
+      )
     ).ok,
     true,
   );
 });
 
-test("rejects a buffer when no ancestor can be resolved", () => {
-  expectsCode(fixture(), "BUFFER_PATH_UNRESOLVABLE", options({ realpath: () => undefined }));
+test("rejects a buffer when no ancestor can be resolved", async () => {
+  await expectsCode(fixture(), "BUFFER_PATH_UNRESOLVABLE", options({ realpath: () => undefined }));
 });
 
-test("rejects cross-project roots without accepting shared prefixes", () => {
-  expectsCode({ ...fixture(), workspace: { root: "/a/project2" } }, "WORKSPACE_NOT_APPROVED");
-  expectsCode(
+test("rejects cross-project roots without accepting shared prefixes", async () => {
+  await expectsCode({ ...fixture(), workspace: { root: "/a/project2" } }, "WORKSPACE_NOT_APPROVED");
+  await expectsCode(
     { ...fixture(), workspace: { root: "/a/project2" }, buffer: { path: "/a/project2/file.ts" } },
     "WORKSPACE_NOT_APPROVED",
   );
 });
 
-test("accepts an explicitly approved additional workspace root", () => {
+test("accepts an explicitly approved additional workspace root", async () => {
   const document = fixture({
     workspace: { root: "/a/other" },
     buffer: { path: "/a/other/file.ts" },
   });
   assert.equal(
-    validateEditorContextDocument(document, options({ approvedWorkspaceRoots: ["/a/other"] })).ok,
+    (
+      await validateEditorContextDocument(
+        document,
+        options({ approvedWorkspaceRoots: ["/a/other"] }),
+      )
+    ).ok,
     true,
   );
 });
 
-test("rejects runtime session and owner mismatches", () => {
-  expectsCode(
+test("rejects runtime session and owner mismatches", async () => {
+  await expectsCode(
     { ...fixture(), session: { ...fixture().session, sessionId: "other.1" } },
     "SESSION_MISMATCH",
   );
-  expectsCode(
+  await expectsCode(
     { ...fixture(), session: { ...fixture().session, ownerId: "other-1" } },
     "OWNER_MISMATCH",
   );
 });
 
-test("rejects a stale generation", () => {
-  expectsCode(
+test("rejects a stale generation", async () => {
+  await expectsCode(
     { ...fixture(), session: { ...fixture().session, generation: 6 } },
     "GENERATION_MISMATCH",
   );
 });
 
-test("rejects invalid, reversed, expired, and future timestamps", () => {
-  expectsCode({ ...fixture(), capturedAt: "not-a-time" }, "TIMESTAMP_INVALID");
-  expectsCode(
+test("rejects invalid, reversed, expired, and future timestamps", async () => {
+  await expectsCode({ ...fixture(), capturedAt: "not-a-time" }, "TIMESTAMP_INVALID");
+  await expectsCode(
     fixture({ capturedAt: "2026-01-01T00:00:05.000Z", expiresAt: "2026-01-01T00:00:05.000Z" }),
     "EXPIRY_NOT_AFTER_CAPTURE",
   );
-  expectsCode(fixture({ expiresAt: "2025-12-31T23:59:59.000Z" }), "CONTEXT_EXPIRED");
-  expectsCode(
+  await expectsCode(fixture({ expiresAt: "2025-12-31T23:59:59.000Z" }), "CONTEXT_EXPIRED");
+  await expectsCode(
     fixture({ capturedAt: "2026-01-01T00:00:31.000Z", expiresAt: "2026-01-01T00:01:00.000Z" }),
     "CAPTURE_TIME_IN_FUTURE",
   );
 });
 
-test("uses the injected clock for a not-yet-expired document", () => {
+test("uses the injected clock for a not-yet-expired document", async () => {
   assert.equal(
-    validateEditorContextDocument(fixture(), options({ now: () => NOW - 1_000 })).ok,
+    (await validateEditorContextDocument(fixture(), options({ now: () => NOW - 1_000 }))).ok,
     true,
   );
 });
 
-test("accepts one-based positions and rejects zero, negative, and fractional values", () => {
-  assert.equal(validateEditorContextDocument(fixture(), options()).ok, true);
+test("accepts one-based positions and rejects zero, negative, and fractional values", async () => {
+  assert.equal((await validateEditorContextDocument(fixture(), options())).ok, true);
   for (const line of [0, -1, 1.5]) {
-    expectsCode(fixture({ cursor: { line, column: 1 } }), "INVALID_POSITION");
+    await expectsCode(fixture({ cursor: { line, column: 1 } }), "INVALID_POSITION");
   }
   for (const column of [0, -1, 1.5]) {
-    expectsCode(fixture({ cursor: { line: 1, column } }), "INVALID_POSITION");
+    await expectsCode(fixture({ cursor: { line: 1, column } }), "INVALID_POSITION");
   }
 });
 
-test("rejects a selection whose end precedes its start", () => {
-  expectsCode(
+test("rejects a selection whose end precedes its start", async () => {
+  await expectsCode(
     fixture({ selection: { start: { line: 4, column: 1 }, end: { line: 3, column: 99 } } }),
     "SELECTION_RANGE_INVALID",
   );
 });
 
-test("enforces the selection-text byte limit at its boundary", () => {
+test("enforces the selection-text byte limit at its boundary", async () => {
   const validationOptions = options({ limits: { selectionTextBytes: 4 } });
   assert.equal(
-    validateEditorContextDocument(fixture({ selection: { text: "four" } }), validationOptions).ok,
+    (
+      await validateEditorContextDocument(
+        fixture({ selection: { text: "four" } }),
+        validationOptions,
+      )
+    ).ok,
     true,
   );
-  expectsCode(
+  await expectsCode(
     fixture({ selection: { text: "five!" } }),
     "SELECTION_TEXT_TOO_LARGE",
     validationOptions,
   );
 });
 
-test("rejects payloads over the configured serialized limit", () => {
-  expectsCode(
+test("rejects payloads over the configured serialized limit", async () => {
+  await expectsCode(
     fixture({ editor: { name: "z".repeat(100) } }),
     "PAYLOAD_TOO_LARGE",
     options({ limits: { payloadBytes: 64 } }),
   );
 });
 
-test("rejects paths over the configured length limit", () => {
-  expectsCode(fixture(), "PATH_TOO_LONG", options({ limits: { pathLength: 4 } }));
+test("rejects paths over the configured length limit", async () => {
+  await expectsCode(fixture(), "PATH_TOO_LONG", options({ limits: { pathLength: 4 } }));
 });
 
-test("rejects a buffer outside the validated workspace", () => {
-  expectsCode(fixture({ buffer: { path: "/a/elsewhere/file.ts" } }), "BUFFER_OUTSIDE_WORKSPACE");
+test("rejects a buffer outside the validated workspace", async () => {
+  await expectsCode(
+    fixture({ buffer: { path: "/a/elsewhere/file.ts" } }),
+    "BUFFER_OUTSIDE_WORKSPACE",
+  );
 });
 
-test("rejects symlink and foreign-owner context files through the injectable lstat", () => {
+test("rejects symlink and foreign-owner context files through the injectable lstat", async () => {
   const symlinkOptions = options({
     contextFile: {
       path: "/tmp/context.json",
@@ -285,7 +304,7 @@ test("rejects symlink and foreign-owner context files through the injectable lst
       lstat: () => ({ uid: 501, isSymbolicLink: () => true }),
     },
   });
-  expectsCode(fixture(), "CONTEXT_FILE_SYMLINK", symlinkOptions);
+  await expectsCode(fixture(), "CONTEXT_FILE_SYMLINK", symlinkOptions);
   const foreignOwnerOptions = options({
     contextFile: {
       path: "/tmp/context.json",
@@ -293,12 +312,12 @@ test("rejects symlink and foreign-owner context files through the injectable lst
       lstat: () => ({ uid: 502, isSymbolicLink: () => false }),
     },
   });
-  expectsCode(fixture(), "CONTEXT_FILE_FOREIGN_OWNER", foreignOwnerOptions);
+  await expectsCode(fixture(), "CONTEXT_FILE_FOREIGN_OWNER", foreignOwnerOptions);
 });
 
-test("rejection diagnostics never retain selection text", () => {
+test("rejection diagnostics never retain selection text", async () => {
   const sentinel = "SUPERSECRET-SENTINEL-VALUE";
-  const result = validateEditorContextDocument(
+  const result = await validateEditorContextDocument(
     fixture({
       requestId: "invalid/id",
       workspace: { root: "relative" },

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -9,10 +9,11 @@ const savedEnv = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
 const root = await mkdtemp(join(tmpdir(), "pi-ssrf-config-"));
 process.env.PI_CODING_AGENT_DIR = root;
 delete process.env.XDG_CONFIG_HOME;
-const configPath = join(root, "web-search.json");
+const settingsPath = join(root, "settings.json");
 
 const { loadSsrfConfig } = await import("../extract.ts");
 const { loadFetchContentDomainPolicy } = await import("../ssrf-protection.ts");
+const { loadWebSearchConfig } = await import("../config-loader.ts");
 
 after(async () => {
   for (const [key, value] of savedEnv) {
@@ -22,15 +23,18 @@ after(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-let mtimeSeconds = Math.floor(Date.now() / 1000);
-async function writeConfig(content: string): Promise<void> {
-  await writeFile(configPath, content, "utf8");
-  mtimeSeconds += 10;
-  await utimes(configPath, mtimeSeconds, mtimeSeconds);
+async function refreshConfig(): Promise<void> {
+  await loadWebSearchConfig({ fresh: true }).catch(() => undefined);
+}
+
+async function writeConfig(sectionText: string): Promise<void> {
+  await writeFile(settingsPath, `{ "chocoPi": { "webSearch": ${sectionText} } }\n`, "utf8");
+  await refreshConfig();
 }
 
 async function removeConfig(): Promise<void> {
-  await rm(configPath, { force: true });
+  await rm(settingsPath, { force: true });
+  await refreshConfig();
 }
 
 function errorOf(load: () => void): string {
@@ -39,7 +43,7 @@ function errorOf(load: () => void): string {
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
-  assert.fail("expected the config load to throw");
+  return assert.fail("expected the config load to throw");
 }
 
 test("loadSsrfConfig defaults trustEnvProxy to false", async () => {
@@ -122,5 +126,5 @@ test("loadSsrfConfig().allowRanges returns [] when ssrf.allowRanges is unset", a
 
 test("loadSsrfConfig().allowRanges reports malformed config JSON", async () => {
   await writeConfig("{ not valid json");
-  assert.match(errorOf(loadSsrfConfig), /Failed to parse .*web-search\.json/);
+  assert.match(errorOf(loadSsrfConfig), /Failed to parse .*settings\.json/);
 });

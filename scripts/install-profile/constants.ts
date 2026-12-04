@@ -19,9 +19,9 @@ export const PROFILE_LINKS: readonly (readonly [string, string])[] = [
   ["profile/extensions/review.json", "extensions/review.json"],
 ];
 
-export const PROFILE_SEEDS: readonly (readonly [string, string])[] = [
-  ["profile/choco-pi-codex.json", "choco-pi-codex.json"],
-  ["profile/zentui.json", "choco-pi-ui.json"],
+export const PROFILE_SEEDS: readonly (readonly [source: string, section: string])[] = [
+  ["profile/choco-pi-codex.json", "codex"],
+  ["profile/zentui.json", "ui"],
 ];
 
 export const MIGRATED_SIDECARS: readonly string[] = ["extensions/background-compaction.json"];

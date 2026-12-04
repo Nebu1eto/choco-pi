@@ -1,10 +1,11 @@
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import { createReadStream } from "node:fs";
 import { opendir, stat } from "node:fs/promises";
 import path from "node:path";
+import { isString } from "../lib/runtime-values.ts";
 import {
   createTaskSessionSnapshot,
   emptyFindings,
-  isRecord,
   parseBoundary,
   parseHeader,
   parseOutcome,
@@ -29,6 +30,8 @@ import {
   type FindingCounts,
   type JsonValue,
   type OutcomeCandidate,
+  type ParticipantRetryRecord,
+  type ParticipantStartRecord,
   type ParsedLine,
   type ParticipantSummary,
   type RetryCandidate,
@@ -43,7 +46,7 @@ import {
 } from "./types.ts";
 
 async function firstJsonLine(filePath: string, maxBytes: number): Promise<JsonValue | undefined> {
-  const stablePath = String(filePath);
+  const stablePath = filePath;
   const stableMax = Math.max(1, Math.floor(maxBytes));
   let bytes = Buffer.alloc(0);
   const stream = createReadStream(stablePath, { start: 0, end: stableMax - 1 });
@@ -61,18 +64,47 @@ async function firstJsonLine(filePath: string, maxBytes: number): Promise<JsonVa
   }
   if (bytes.length === 0 || bytes.length >= stableMax) return undefined;
   try {
-    const parsed: JsonValue = JSON.parse(bytes.toString("utf8"));
-    return parsed;
+    return parseJsonValue(bytes.toString("utf8"));
   } catch {
     return undefined;
   }
+}
+
+type ListedSessions = {
+  sessions: SessionJsonlHeader[];
+  unavailable: UnavailableSessionHeader[];
+  truncated: boolean;
+};
+
+async function collectDirectoryJsonl(
+  current: string,
+  pending: string[],
+  files: string[],
+  limit: number,
+): Promise<boolean> {
+  let handle;
+  try {
+    handle = await opendir(current);
+  } catch {
+    return false;
+  }
+  for await (const entry of handle) {
+    if (entry.isDirectory()) {
+      pending.push(path.join(current, entry.name));
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    files.push(path.join(current, entry.name));
+    if (files.length >= limit) return true;
+  }
+  return false;
 }
 
 async function collectJsonlFiles(
   directory: string,
   limit: number,
 ): Promise<{ files: string[]; truncated: boolean }> {
-  const root = path.resolve(String(directory));
+  const root = path.resolve(directory);
   const stableLimit = Math.max(1, Math.min(MAX_SESSIONS, Math.floor(limit)));
   const files: string[] = [];
   const pending = [root];
@@ -80,43 +112,49 @@ async function collectJsonlFiles(
   while (pending.length > 0 && !truncated) {
     const current = pending.pop();
     if (!current) break;
-    let handle;
-    try {
-      handle = await opendir(current);
-    } catch {
-      continue;
-    }
-    for await (const entry of handle) {
-      if (entry.isDirectory()) {
-        pending.push(path.join(current, entry.name));
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        files.push(path.join(current, entry.name));
-        if (files.length >= stableLimit) {
-          truncated = true;
-          break;
-        }
-      }
-    }
+    truncated = await collectDirectoryJsonl(current, pending, files, stableLimit);
   }
   files.sort((left, right) => left.localeCompare(right));
   return { files, truncated };
+}
+
+function unavailableHeader(
+  filePath: string,
+  firstLine: JsonValue | undefined,
+): UnavailableSessionHeader {
+  const header: UnavailableSessionHeader = { filePath, reason: "session-header-unavailable" };
+  const record = jsonObjectOf(firstLine);
+  if (!record) return header;
+  const sessionId = safeIdentifier(record.id);
+  if (sessionId) header.sessionId = sessionId;
+  return header;
+}
+
+function supersedes(header: SessionJsonlHeader, previous: SessionJsonlHeader | undefined): boolean {
+  if (!previous || previous.cursor < header.cursor) return true;
+  return previous.cursor === header.cursor && previous.filePath > header.filePath;
+}
+
+async function fileSize(filePath: string): Promise<number | undefined> {
+  try {
+    const metadata = await stat(filePath);
+    return metadata.size;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function listProjectSessionJsonl(
   projectSessionDirectory: string,
   limit = MAX_SESSIONS,
   sessionFiles: readonly string[] = [],
-): Promise<{
-  sessions: SessionJsonlHeader[];
-  unavailable: UnavailableSessionHeader[];
-  truncated: boolean;
-}> {
-  const directory = path.resolve(String(projectSessionDirectory));
+): Promise<ListedSessions> {
+  const directory = path.resolve(projectSessionDirectory);
   const boundedLimit = Math.max(1, Math.min(MAX_SESSIONS, Math.floor(limit)));
   const listing = await collectJsonlFiles(directory, boundedLimit);
   const listed = new Set(listing.files);
   for (const sessionFile of sessionFiles) {
-    const resolved = path.resolve(String(sessionFile));
+    const resolved = path.resolve(sessionFile);
     if (listed.has(resolved)) continue;
     listed.add(resolved);
     listing.files.push(resolved);
@@ -124,36 +162,16 @@ export async function listProjectSessionJsonl(
   const byId = new Map<string, SessionJsonlHeader>();
   const unavailable: UnavailableSessionHeader[] = [];
   for (const filePath of listing.files) {
-    let size: number;
-    try {
-      const metadata = await stat(filePath);
-      size = metadata.size;
-    } catch {
-      continue;
-    }
+    const size = await fileSize(filePath);
+    if (size === undefined) continue;
     const cursor = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, size));
     const firstLine = await firstJsonLine(filePath, Math.min(MAX_HEADER_BYTES, cursor + 1));
     const header = parseHeader(firstLine, filePath, cursor);
     if (!header) {
-      const unavailableHeader: UnavailableSessionHeader = {
-        filePath,
-        reason: "session-header-unavailable",
-      };
-      if (firstLine !== undefined && isRecord(firstLine)) {
-        const sessionId = safeIdentifier(firstLine["id"]);
-        if (sessionId) unavailableHeader.sessionId = sessionId;
-      }
-      unavailable.push(unavailableHeader);
+      unavailable.push(unavailableHeader(filePath, firstLine));
       continue;
     }
-    const previous = byId.get(header.sessionId);
-    if (
-      !previous ||
-      previous.cursor < header.cursor ||
-      (previous.cursor === header.cursor && previous.filePath > header.filePath)
-    ) {
-      byId.set(header.sessionId, header);
-    }
+    if (supersedes(header, byId.get(header.sessionId))) byId.set(header.sessionId, header);
   }
   return {
     sessions: [...byId.values()].sort((left, right) =>
@@ -170,12 +188,55 @@ export async function snapshotProjectSessions(
   sessionFile?: string,
   limit = MAX_SESSIONS,
 ): Promise<TaskSessionSnapshot> {
-  const directory = path.resolve(String(projectSessionDirectory));
-  const timestamp = String(capturedAt);
+  const directory = path.resolve(projectSessionDirectory);
+  const timestamp = capturedAt;
   const boundedLimit = Math.max(1, Math.min(MAX_SESSIONS, Math.floor(limit)));
-  const sessionFiles = sessionFile === undefined ? [] : [String(sessionFile)];
+  const sessionFiles = sessionFile === undefined ? [] : [sessionFile];
   const listing = await listProjectSessionJsonl(directory, boundedLimit, sessionFiles);
   return createTaskSessionSnapshot(listing, timestamp);
+}
+
+type LineAssembly = {
+  buffered: Buffer;
+  discarding: boolean;
+  lineStart: number;
+  position: number;
+};
+
+function appendLinePiece(assembly: LineAssembly, piece: Buffer): void {
+  assembly.position += piece.length;
+  if (assembly.discarding) return;
+  if (assembly.buffered.length + piece.length <= MAX_JSONL_LINE_BYTES) {
+    assembly.buffered = Buffer.concat([assembly.buffered, piece]);
+    return;
+  }
+  assembly.buffered = Buffer.alloc(0);
+  assembly.discarding = true;
+}
+
+function assembledLine(assembly: LineAssembly): ParsedLine | undefined {
+  if (assembly.discarding || assembly.buffered.length === 0) return undefined;
+  try {
+    const value = jsonObjectOf(parseJsonValue(assembly.buffered.toString("utf8")));
+    if (value) return { value, start: assembly.lineStart, end: assembly.position };
+  } catch {}
+  return undefined;
+}
+
+function* chunkLines(assembly: LineAssembly, chunk: Buffer): Generator<ParsedLine> {
+  let rest = chunk;
+  while (rest.length > 0) {
+    const newline = rest.indexOf(0x0a);
+    appendLinePiece(assembly, newline === -1 ? rest : rest.subarray(0, newline));
+    if (newline === -1) return;
+    assembly.position += 1;
+    const line = assembledLine(assembly);
+    if (line) yield line;
+    assembly.buffered = Buffer.alloc(0);
+    assembly.discarding = false;
+    assembly.lineStart = assembly.position;
+    rest = rest.subarray(newline + 1);
+  }
 }
 
 async function* readJsonLines(
@@ -183,57 +244,35 @@ async function* readJsonLines(
   maxBytes: number,
   startOffset = 0,
 ): AsyncGenerator<ParsedLine> {
-  const stablePath = String(filePath);
+  const stablePath = filePath;
   const stableMaximum = Math.max(0, Math.floor(maxBytes));
   const stableStart = Math.max(0, Math.floor(startOffset));
   if (stableStart >= stableMaximum) return;
   const stream = createReadStream(stablePath, { start: stableStart, end: stableMaximum - 1 });
-  let buffered = Buffer.alloc(0);
-  let discarding = false;
-  let lineStart = stableStart;
-  let position = stableStart;
+  const assembly: LineAssembly = {
+    buffered: Buffer.alloc(0),
+    discarding: false,
+    lineStart: stableStart,
+    position: stableStart,
+  };
   try {
-    for await (const rawChunk of stream) {
-      let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-      while (chunk.length > 0) {
-        const newline = chunk.indexOf(0x0a);
-        const piece = newline === -1 ? chunk : chunk.subarray(0, newline);
-        position += piece.length;
-        if (!discarding) {
-          if (buffered.length + piece.length <= MAX_JSONL_LINE_BYTES)
-            buffered = Buffer.concat([buffered, piece]);
-          else {
-            buffered = Buffer.alloc(0);
-            discarding = true;
-          }
-        }
-        if (newline === -1) break;
-        position += 1;
-        if (!discarding && buffered.length > 0) {
-          try {
-            const value: JsonValue = JSON.parse(buffered.toString("utf8"));
-            if (isRecord(value)) yield { value, start: lineStart, end: position };
-          } catch {}
-        }
-        buffered = Buffer.alloc(0);
-        discarding = false;
-        lineStart = position;
-        chunk = chunk.subarray(newline + 1);
-      }
+    const chunks: AsyncIterable<Buffer | string> = stream;
+    for await (const rawChunk of chunks) {
+      yield* chunkLines(assembly, Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk));
     }
-    if (!discarding && buffered.length > 0) {
-      try {
-        const value: JsonValue = JSON.parse(buffered.toString("utf8"));
-        if (isRecord(value)) yield { value, start: lineStart, end: position };
-      } catch {}
-    }
+    const lastLine = assembledLine(assembly);
+    if (lastLine) yield lastLine;
   } catch {
     return;
   }
 }
 
+function recordTypeLabel(value: JsonValue): string {
+  return isString(value) ? value : JSON.stringify(value);
+}
+
 function recordIdentity(record: RuntimeRecord, fallback: string): string {
-  return safeString(record["id"]) ?? fallback;
+  return safeString(record.id) ?? fallback;
 }
 
 async function findTaskStart(
@@ -242,13 +281,13 @@ async function findTaskStart(
   rootSessionId: string,
 ): Promise<TaskBoundaryRecord & { event: "start" }> {
   const stableHeader = { ...header };
-  const stableTaskId = String(taskId);
-  const stableRootId = String(rootSessionId);
+  const stableTaskId = taskId;
+  const stableRootId = rootSessionId;
   let found: (TaskBoundaryRecord & { event: "start" }) | undefined;
   for await (const line of readJsonLines(stableHeader.filePath, stableHeader.cursor)) {
-    if (line.value["type"] !== "custom" || line.value["customType"] !== TASK_BOUNDARY_CUSTOM_TYPE)
+    if (line.value.type !== "custom" || line.value.customType !== TASK_BOUNDARY_CUSTOM_TYPE)
       continue;
-    const boundary = parseBoundary(line.value["data"]);
+    const boundary = parseBoundary(line.value.data);
     if (
       boundary?.event === "start" &&
       boundary.taskId === stableTaskId &&
@@ -264,41 +303,98 @@ async function findTaskStart(
   return found;
 }
 
+function recordedCost(usage: JsonValue): number | undefined {
+  const cost = jsonObjectOf(jsonObjectOf(usage)?.cost);
+  if (!cost) return undefined;
+  return safeNonNegativeNumber(cost.total) ?? 0;
+}
+
+function messageCost(record: RuntimeRecord): number {
+  const message = jsonObjectOf(record.message);
+  if (!message) return 0;
+  const { role, usage } = message;
+  if (role !== "assistant" && role !== "toolResult") return 0;
+  return recordedCost(usage) ?? 0;
+}
+
 function usageCost(record: RuntimeRecord): number {
-  if (record["type"] === "message" && isRecord(record["message"])) {
-    const message = record["message"];
-    if (
-      message["role"] === "assistant" &&
-      isRecord(message["usage"]) &&
-      isRecord(message["usage"]["cost"])
-    ) {
-      return safeNonNegativeNumber(message["usage"]["cost"]["total"]) ?? 0;
-    }
-    if (
-      message["role"] === "toolResult" &&
-      isRecord(message["usage"]) &&
-      isRecord(message["usage"]["cost"])
-    ) {
-      return safeNonNegativeNumber(message["usage"]["cost"]["total"]) ?? 0;
-    }
-  }
-  if (
-    (record["type"] === "compaction" || record["type"] === "branch_summary") &&
-    isRecord(record["usage"]) &&
-    isRecord(record["usage"]["cost"])
-  ) {
-    return safeNonNegativeNumber(record["usage"]["cost"]["total"]) ?? 0;
+  if (record.type === "message") return messageCost(record);
+  if (record.type === "compaction" || record.type === "branch_summary") {
+    return recordedCost(record.usage) ?? 0;
   }
   return 0;
 }
 
 function isToolFailure(record: RuntimeRecord): boolean {
-  return (
-    record["type"] === "message" &&
-    isRecord(record["message"]) &&
-    record["message"]["role"] === "toolResult" &&
-    record["message"]["isError"] === true
-  );
+  const message = jsonObjectOf(record.message);
+  return record.type === "message" && message?.role === "toolResult" && message.isError === true;
+}
+
+type SessionScanState = {
+  scan: SessionScan;
+  taskId: string;
+  archived: boolean;
+  spawnOccurrence: number;
+};
+
+function discoveredParticipant(participant: ParticipantStartRecord): DiscoveredParticipant {
+  const discovered: DiscoveredParticipant = {
+    toolCallId: participant.toolCallId,
+    role: participant.role,
+    purpose: participant.purpose,
+    auditWorker: participant.auditWorker,
+  };
+  if (participant.reviewRevision !== undefined)
+    discovered.reviewRevision = participant.reviewRevision;
+  return discovered;
+}
+
+function retryCandidate(participant: ParticipantRetryRecord, identity: string): RetryCandidate {
+  const retry: RetryCandidate = { participantKey: participant.toolCallId, recordKey: identity };
+  if (participant.retryCount !== undefined) retry.retryCount = participant.retryCount;
+  return retry;
+}
+
+function scanBoundary(state: SessionScanState, data: JsonValue): void {
+  const boundary = parseBoundary(data);
+  if (boundary?.taskId !== state.taskId || boundary.event !== "archive") return;
+  state.scan.archiveAt = boundary.archivedAt;
+  state.scan.archiveOutcome = boundary.outcome;
+  state.archived = true;
+}
+
+function scanParticipant(state: SessionScanState, data: JsonValue, identity: string): void {
+  const participant = parseParticipant(data);
+  if (!participant || participant.taskId !== state.taskId) return;
+  const { scan } = state;
+  if (participant.event === "spawn") {
+    scan.expected.push({ ...participant, occurrence: state.spawnOccurrence });
+    state.spawnOccurrence += 1;
+    return;
+  }
+  if (participant.event === "start") {
+    scan.participant = discoveredParticipant(participant);
+    if (participant.auditWorker) scan.auditWorker = true;
+    return;
+  }
+  scan.retries.push(retryCandidate(participant, identity));
+}
+
+function scanOutcome(state: SessionScanState, record: RuntimeRecord, identity: string): void {
+  const outcome = parseOutcome(record.data);
+  if (!outcome || outcome.taskId !== state.taskId) return;
+  state.scan.outcomes.push({
+    ...outcome,
+    recordKey: identity,
+    timestamp: safeTimestamp(record.timestamp) ?? outcome.finishedAt,
+  });
+}
+
+function scanCustomRecord(state: SessionScanState, record: RuntimeRecord, identity: string): void {
+  if (record.customType === TASK_BOUNDARY_CUSTOM_TYPE) scanBoundary(state, record.data);
+  else if (record.customType === TASK_PARTICIPANT_CUSTOM_TYPE)
+    scanParticipant(state, record.data, identity);
+  else if (record.customType === TASK_OUTCOME_CUSTOM_TYPE) scanOutcome(state, record, identity);
 }
 
 async function scanSession(
@@ -307,78 +403,34 @@ async function scanSession(
   lowerCursor: number,
 ): Promise<SessionScan> {
   const stableHeader = { ...header };
-  const stableTaskId = String(taskId);
   const stableLower = Math.max(0, Math.min(stableHeader.cursor, Math.floor(lowerCursor)));
-  const scan: SessionScan = {
-    auditWorker: false,
-    expected: [],
-    outcomes: [],
-    retries: [],
-    usageCost: 0,
-    toolResultFailures: 0,
+  const state: SessionScanState = {
+    scan: {
+      auditWorker: false,
+      expected: [],
+      outcomes: [],
+      retries: [],
+      usageCost: 0,
+      toolResultFailures: 0,
+    },
+    taskId,
+    archived: false,
+    spawnOccurrence: 0,
   };
   const seenRecords = new Set<string>();
-  let archived = false;
-  let spawnOccurrence = 0;
   for await (const line of readJsonLines(stableHeader.filePath, stableHeader.cursor, stableLower)) {
     const record = line.value;
-    const fallback = `${record["type"] ?? "unknown"}:${line.start}:${line.end}`;
+    const fallback = `${recordTypeLabel(record.type ?? "unknown")}:${line.start}:${line.end}`;
     const identity = recordIdentity(record, fallback);
     if (seenRecords.has(identity)) continue;
     seenRecords.add(identity);
-    if (!archived) {
-      scan.usageCost += usageCost(record);
-      if (isToolFailure(record)) scan.toolResultFailures += 1;
+    if (!state.archived) {
+      state.scan.usageCost += usageCost(record);
+      if (isToolFailure(record)) state.scan.toolResultFailures += 1;
     }
-    if (record["type"] !== "custom") continue;
-    if (record["customType"] === TASK_BOUNDARY_CUSTOM_TYPE) {
-      const boundary = parseBoundary(record["data"]);
-      if (boundary?.taskId === stableTaskId && boundary.event === "archive") {
-        scan.archiveAt = boundary.archivedAt;
-        scan.archiveOutcome = boundary.outcome;
-        archived = true;
-      }
-      continue;
-    }
-    if (record["customType"] === TASK_PARTICIPANT_CUSTOM_TYPE) {
-      const participant = parseParticipant(record["data"]);
-      if (!participant || participant.taskId !== stableTaskId) continue;
-      if (participant.event === "spawn") {
-        const expected: ExpectedSpawn = { ...participant, occurrence: spawnOccurrence };
-        spawnOccurrence += 1;
-        scan.expected.push(expected);
-      } else if (participant.event === "start") {
-        const discovered: DiscoveredParticipant = {
-          toolCallId: participant.toolCallId,
-          role: participant.role,
-          purpose: participant.purpose,
-          auditWorker: participant.auditWorker,
-        };
-        if (participant.reviewRevision !== undefined)
-          discovered.reviewRevision = participant.reviewRevision;
-        scan.participant = discovered;
-        if (participant.auditWorker) scan.auditWorker = true;
-      } else {
-        const retry: RetryCandidate = {
-          participantKey: participant.toolCallId,
-          recordKey: identity,
-        };
-        if (participant.retryCount !== undefined) retry.retryCount = participant.retryCount;
-        scan.retries.push(retry);
-      }
-      continue;
-    }
-    if (record["customType"] === TASK_OUTCOME_CUSTOM_TYPE) {
-      const outcome = parseOutcome(record["data"]);
-      if (!outcome || outcome.taskId !== stableTaskId) continue;
-      scan.outcomes.push({
-        ...outcome,
-        recordKey: identity,
-        timestamp: safeTimestamp(record["timestamp"]) ?? outcome.finishedAt,
-      });
-    }
+    if (record.type === "custom") scanCustomRecord(state, record, identity);
   }
-  return scan;
+  return state.scan;
 }
 
 function parentSessionId(
@@ -415,18 +467,81 @@ function addFindings(target: FindingCounts, source: FindingCounts): void {
   target.info += source.info;
 }
 
-export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskLineageSummary> {
-  const directory = path.resolve(String(options.projectSessionDirectory));
-  const sessionFiles = options.sessionFile === undefined ? [] : [String(options.sessionFile)];
-  const taskId = String(options.taskId);
-  const rootSessionId = String(options.rootSessionId);
-  const requestedUpdatedAt =
-    options.updatedAt === undefined ? new Date().toISOString() : String(options.updatedAt);
+type TaskStart = TaskBoundaryRecord & { event: "start" };
+
+type AuditRequest = {
+  directory: string;
+  sessionFiles: string[];
+  taskId: string;
+  rootSessionId: string;
+  updatedAt: string;
+};
+
+type LineageGraph = {
+  taskId: string;
+  rootSessionId: string;
+  listing: ListedSessions;
+  headers: Map<string, SessionJsonlHeader>;
+  start: TaskStart;
+  snapshotCursors: Map<string, number>;
+  children: Map<string, string[]>;
+};
+
+type LineageWalk = LineageGraph & {
+  scans: Map<string, SessionScan>;
+  eligibleIds: string[];
+  assignments: Map<string, SessionAssignment>;
+  usedSessionIds: Set<string>;
+  queue: string[];
+  coverageByToolCall: Map<string, CoverageEntry>;
+};
+
+type ChildCursor = { directChildren: string[]; directIndex: number };
+
+type ScanTotals = {
+  outcomesByParticipant: Map<string, OutcomeCandidate>;
+  retryEvents: Map<string, Set<string>>;
+  retryCounters: Map<string, number>;
+  usageCost: number;
+  toolResultFailures: number;
+  completedAt: string | undefined;
+};
+
+function auditRequest(options: AuditTaskOptions): AuditRequest {
+  const directory = path.resolve(options.projectSessionDirectory);
+  const sessionFiles = options.sessionFile === undefined ? [] : [options.sessionFile];
+  const { taskId, rootSessionId } = options;
+  const requestedUpdatedAt = options.updatedAt ?? new Date().toISOString();
   const updatedAt = safeTimestamp(requestedUpdatedAt);
   if (!safeIdentifier(taskId) || !safeIdentifier(rootSessionId) || !updatedAt)
     throw new TypeError("invalid audit options");
+  return { directory, sessionFiles, taskId, rootSessionId, updatedAt };
+}
 
-  const listing = await listProjectSessionJsonl(directory, MAX_SESSIONS, sessionFiles);
+function childrenByParent(listing: ListedSessions, knownIds: Set<string>): Map<string, string[]> {
+  const byPath = new Map(
+    listing.sessions.map((header) => [path.resolve(header.filePath), header.sessionId]),
+  );
+  const children = new Map<string, string[]>();
+  for (const header of listing.sessions) {
+    const parent = parentSessionId(header, byPath, knownIds);
+    if (!parent) continue;
+    const siblings = children.get(parent) ?? [];
+    siblings.push(header.sessionId);
+    children.set(parent, siblings);
+  }
+  for (const siblings of children.values())
+    siblings.sort((left, right) => left.localeCompare(right));
+  return children;
+}
+
+async function loadLineageGraph(request: AuditRequest): Promise<LineageGraph> {
+  const { taskId, rootSessionId } = request;
+  const listing = await listProjectSessionJsonl(
+    request.directory,
+    MAX_SESSIONS,
+    request.sessionFiles,
+  );
   if (listing.truncated)
     throw new TaskLineageOperationalError(
       "audit-listing-truncated",
@@ -443,162 +558,211 @@ export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskL
   const snapshotCursors = new Map(
     start.snapshot.sessions.map((entry) => [entry.sessionId, entry.cursor]),
   );
+  const children = childrenByParent(listing, new Set(headers.keys()));
+  return { taskId, rootSessionId, listing, headers, start, snapshotCursors, children };
+}
 
-  const byPath = new Map(
-    listing.sessions.map((header) => [path.resolve(header.filePath), header.sessionId]),
-  );
-  const knownIds = new Set(headers.keys());
-  const children = new Map<string, string[]>();
-  for (const header of listing.sessions) {
-    const parent = parentSessionId(header, byPath, knownIds);
-    if (!parent) continue;
-    const siblings = children.get(parent) ?? [];
-    siblings.push(header.sessionId);
-    children.set(parent, siblings);
+async function scanForSession(
+  walk: LineageWalk,
+  sessionId: string,
+): Promise<SessionScan | undefined> {
+  const existing = walk.scans.get(sessionId);
+  if (existing) return existing;
+  const header = walk.headers.get(sessionId);
+  if (!header) return undefined;
+  const scanned = await scanSession(header, walk.taskId, walk.snapshotCursors.get(sessionId) ?? 0);
+  walk.scans.set(sessionId, scanned);
+  return scanned;
+}
+
+function unclaimedChildren(walk: LineageWalk, sessionId: string): string[] {
+  return (walk.children.get(sessionId) ?? [])
+    .filter((childId) => !walk.snapshotCursors.has(childId) && !walk.usedSessionIds.has(childId))
+    .sort((leftId, rightId) => {
+      const left = walk.headers.get(leftId);
+      const right = walk.headers.get(rightId);
+      const byTime = (left?.timestamp ?? "").localeCompare(right?.timestamp ?? "");
+      return byTime === 0 ? leftId.localeCompare(rightId) : byTime;
+    });
+}
+
+async function linkedChild(
+  walk: LineageWalk,
+  cursor: ChildCursor,
+  toolCallId: string,
+): Promise<string | undefined> {
+  for (const childId of cursor.directChildren) {
+    if (walk.usedSessionIds.has(childId)) continue;
+    const childScan = await scanForSession(walk, childId);
+    if (childScan?.participant?.toolCallId === toolCallId) return childId;
   }
-  for (const siblings of children.values())
-    siblings.sort((left, right) => left.localeCompare(right));
+  return undefined;
+}
 
-  const scans = new Map<string, SessionScan>();
-  const scanForSession = async (sessionId: string): Promise<SessionScan | undefined> => {
-    const existing = scans.get(sessionId);
-    if (existing) return existing;
-    const header = headers.get(sessionId);
-    if (!header) return undefined;
-    const scanned = await scanSession(header, taskId, snapshotCursors.get(sessionId) ?? 0);
-    scans.set(sessionId, scanned);
-    return scanned;
+function nextDirectChild(walk: LineageWalk, cursor: ChildCursor): string | undefined {
+  let candidate = cursor.directChildren[cursor.directIndex];
+  while (candidate && walk.usedSessionIds.has(candidate)) {
+    cursor.directIndex += 1;
+    candidate = cursor.directChildren[cursor.directIndex];
+  }
+  const target = cursor.directChildren[cursor.directIndex];
+  cursor.directIndex += 1;
+  return target;
+}
+
+async function spawnTarget(
+  walk: LineageWalk,
+  cursor: ChildCursor,
+  expected: ExpectedSpawn,
+): Promise<string | undefined> {
+  const linked = expected.linkedSessionId;
+  if (linked && walk.headers.has(linked)) return linked;
+  if (linked) return linkedChild(walk, cursor, expected.toolCallId);
+  return nextDirectChild(walk, cursor);
+}
+
+function unavailableReason(
+  listing: ListedSessions,
+  expected: ExpectedSpawn,
+): NonNullable<CoverageEntry["reason"]> {
+  const linked = expected.linkedSessionId;
+  const rejectedLinkedSession = linked
+    ? listing.unavailable.some((entry) => entry.sessionId === linked)
+    : false;
+  return rejectedLinkedSession || (!linked && listing.unavailable.length > 0)
+    ? "session-header-unavailable"
+    : "session-jsonl-unavailable";
+}
+
+function spawnCoverage(
+  listing: ListedSessions,
+  expected: ExpectedSpawn,
+  targetSessionId: string | undefined,
+): CoverageEntry {
+  const coverage: CoverageEntry = {
+    toolCallId: expected.toolCallId,
+    role: expected.role,
+    status: targetSessionId ? "available" : "unavailable",
   };
-  const eligibleIds: string[] = [];
-  const assignments = new Map<string, SessionAssignment>([[rootSessionId, {}]]);
-  const usedSessionIds = new Set<string>([rootSessionId]);
-  const queue = [rootSessionId];
-  const coverageByToolCall = new Map<string, CoverageEntry>();
+  if (expected.reviewRevision !== undefined) coverage.reviewRevision = expected.reviewRevision;
+  if (targetSessionId) coverage.sessionId = targetSessionId;
+  else coverage.reason = unavailableReason(listing, expected);
+  return coverage;
+}
 
-  while (queue.length > 0) {
-    const sessionId = queue.shift();
-    if (!sessionId) continue;
-    const scan = await scanForSession(sessionId);
-    if (!scan) continue;
-    if (sessionId !== rootSessionId && scan.auditWorker) {
-      const assignedSpawn = assignments.get(sessionId)?.spawn;
-      if (assignedSpawn) coverageByToolCall.delete(assignedSpawn.toolCallId);
-      continue;
-    }
-    eligibleIds.push(sessionId);
-
-    const directChildren = (children.get(sessionId) ?? [])
-      .filter((childId) => !snapshotCursors.has(childId) && !usedSessionIds.has(childId))
-      .sort((leftId, rightId) => {
-        const left = headers.get(leftId);
-        const right = headers.get(rightId);
-        const byTime = (left?.timestamp ?? "").localeCompare(right?.timestamp ?? "");
-        return byTime === 0 ? leftId.localeCompare(rightId) : byTime;
-      });
-    let directIndex = 0;
-
-    for (const expected of scan.expected.sort(
-      (left, right) => left.occurrence - right.occurrence,
-    )) {
-      if (coverageByToolCall.has(expected.toolCallId)) continue;
-      let targetSessionId: string | undefined;
-      if (expected.linkedSessionId && headers.has(expected.linkedSessionId)) {
-        targetSessionId = expected.linkedSessionId;
-      } else if (expected.linkedSessionId) {
-        for (const childId of directChildren) {
-          if (usedSessionIds.has(childId)) continue;
-          const childScan = await scanForSession(childId);
-          if (childScan?.participant?.toolCallId === expected.toolCallId) {
-            targetSessionId = childId;
-            break;
-          }
-        }
-      } else if (!expected.linkedSessionId) {
-        let directCandidate = directChildren[directIndex];
-        while (directCandidate && usedSessionIds.has(directCandidate)) {
-          directIndex += 1;
-          directCandidate = directChildren[directIndex];
-        }
-        targetSessionId = directChildren[directIndex];
-        directIndex += 1;
-      }
-
-      if (expected.auditWorker) {
-        if (targetSessionId) usedSessionIds.add(targetSessionId);
-        continue;
-      }
-
-      const coverage: CoverageEntry = {
-        toolCallId: expected.toolCallId,
-        role: expected.role,
-        status: targetSessionId ? "available" : "unavailable",
-      };
-      if (expected.reviewRevision !== undefined) coverage.reviewRevision = expected.reviewRevision;
-      if (targetSessionId) coverage.sessionId = targetSessionId;
-      else {
-        const rejectedLinkedSession = expected.linkedSessionId
-          ? listing.unavailable.some((entry) => entry.sessionId === expected.linkedSessionId)
-          : false;
-        coverage.reason =
-          rejectedLinkedSession || (!expected.linkedSessionId && listing.unavailable.length > 0)
-            ? "session-header-unavailable"
-            : "session-jsonl-unavailable";
-      }
-      coverageByToolCall.set(expected.toolCallId, coverage);
-
-      if (!targetSessionId || usedSessionIds.has(targetSessionId)) continue;
-      usedSessionIds.add(targetSessionId);
-      assignments.set(targetSessionId, { spawn: expected });
-      queue.push(targetSessionId);
-    }
-
-    for (const childId of directChildren.slice(directIndex)) {
-      if (usedSessionIds.has(childId)) continue;
-      usedSessionIds.add(childId);
-      assignments.set(childId, {});
-      queue.push(childId);
-    }
+async function assignSpawn(
+  walk: LineageWalk,
+  cursor: ChildCursor,
+  expected: ExpectedSpawn,
+): Promise<void> {
+  if (walk.coverageByToolCall.has(expected.toolCallId)) return;
+  const targetSessionId = await spawnTarget(walk, cursor, expected);
+  if (expected.auditWorker) {
+    if (targetSessionId) walk.usedSessionIds.add(targetSessionId);
+    return;
   }
+  walk.coverageByToolCall.set(
+    expected.toolCallId,
+    spawnCoverage(walk.listing, expected, targetSessionId),
+  );
+  if (!targetSessionId || walk.usedSessionIds.has(targetSessionId)) return;
+  walk.usedSessionIds.add(targetSessionId);
+  walk.assignments.set(targetSessionId, { spawn: expected });
+  walk.queue.push(targetSessionId);
+}
 
-  const outcomesByParticipant = new Map<string, OutcomeCandidate>();
-  const retryEvents = new Map<string, Set<string>>();
-  const retryCounters = new Map<string, number>();
-  let usageCost = 0;
-  let toolResultFailures = 0;
-  let completedAt: string | undefined;
-
-  for (const sessionId of eligibleIds) {
-    const scan = scans.get(sessionId);
-    if (!scan) continue;
-    usageCost += scan.usageCost;
-    toolResultFailures += scan.toolResultFailures;
-    if (scan.archiveAt && (!completedAt || scan.archiveAt > completedAt))
-      completedAt = scan.archiveAt;
-    for (const outcome of scan.outcomes)
-      outcomesByParticipant.set(
-        outcome.participantKey,
-        laterOutcome(outcomesByParticipant.get(outcome.participantKey), outcome),
-      );
-    for (const retry of scan.retries) {
-      if (retry.retryCount !== undefined)
-        retryCounters.set(
-          retry.participantKey,
-          Math.max(retryCounters.get(retry.participantKey) ?? 0, retry.retryCount),
-        );
-      else {
-        const events = retryEvents.get(retry.participantKey) ?? new Set<string>();
-        events.add(retry.recordKey);
-        retryEvents.set(retry.participantKey, events);
-      }
-    }
+function enqueueRemainingChildren(walk: LineageWalk, cursor: ChildCursor): void {
+  for (const childId of cursor.directChildren.slice(cursor.directIndex)) {
+    if (walk.usedSessionIds.has(childId)) continue;
+    walk.usedSessionIds.add(childId);
+    walk.assignments.set(childId, {});
+    walk.queue.push(childId);
   }
+}
 
-  const findings = emptyFindings();
-  let participantDurationMs = 0;
+async function visitSession(walk: LineageWalk, sessionId: string): Promise<void> {
+  const scan = await scanForSession(walk, sessionId);
+  if (!scan) return;
+  if (sessionId !== walk.rootSessionId && scan.auditWorker) {
+    const assignedSpawn = walk.assignments.get(sessionId)?.spawn;
+    if (assignedSpawn) walk.coverageByToolCall.delete(assignedSpawn.toolCallId);
+    return;
+  }
+  walk.eligibleIds.push(sessionId);
+  const cursor: ChildCursor = {
+    directChildren: unclaimedChildren(walk, sessionId),
+    directIndex: 0,
+  };
+  for (const expected of scan.expected.sort((left, right) => left.occurrence - right.occurrence)) {
+    await assignSpawn(walk, cursor, expected);
+  }
+  enqueueRemainingChildren(walk, cursor);
+}
+
+async function walkLineage(graph: LineageGraph): Promise<LineageWalk> {
+  const { rootSessionId } = graph;
+  const walk: LineageWalk = {
+    ...graph,
+    scans: new Map(),
+    eligibleIds: [],
+    assignments: new Map([[rootSessionId, {}]]),
+    usedSessionIds: new Set([rootSessionId]),
+    queue: [rootSessionId],
+    coverageByToolCall: new Map(),
+  };
+  while (walk.queue.length > 0) {
+    const sessionId = walk.queue.shift();
+    if (sessionId) await visitSession(walk, sessionId);
+  }
+  return walk;
+}
+
+function addRetry(totals: ScanTotals, retry: RetryCandidate): void {
+  if (retry.retryCount !== undefined) {
+    totals.retryCounters.set(
+      retry.participantKey,
+      Math.max(totals.retryCounters.get(retry.participantKey) ?? 0, retry.retryCount),
+    );
+    return;
+  }
+  const events = totals.retryEvents.get(retry.participantKey) ?? new Set<string>();
+  events.add(retry.recordKey);
+  totals.retryEvents.set(retry.participantKey, events);
+}
+
+function addScan(totals: ScanTotals, scan: SessionScan): void {
+  totals.usageCost += scan.usageCost;
+  totals.toolResultFailures += scan.toolResultFailures;
+  if (scan.archiveAt && (!totals.completedAt || scan.archiveAt > totals.completedAt))
+    totals.completedAt = scan.archiveAt;
+  for (const outcome of scan.outcomes)
+    totals.outcomesByParticipant.set(
+      outcome.participantKey,
+      laterOutcome(totals.outcomesByParticipant.get(outcome.participantKey), outcome),
+    );
+  for (const retry of scan.retries) addRetry(totals, retry);
+}
+
+function totalScans(walk: LineageWalk): ScanTotals {
+  const totals: ScanTotals = {
+    outcomesByParticipant: new Map(),
+    retryEvents: new Map(),
+    retryCounters: new Map(),
+    usageCost: 0,
+    toolResultFailures: 0,
+    completedAt: undefined,
+  };
+  for (const sessionId of walk.eligibleIds) {
+    const scan = walk.scans.get(sessionId);
+    if (scan) addScan(totals, scan);
+  }
+  return totals;
+}
+
+function countRetries(totals: ScanTotals): number {
+  const { outcomesByParticipant, retryCounters, retryEvents } = totals;
   let retries = 0;
   for (const [participantKey, outcome] of outcomesByParticipant) {
-    participantDurationMs += outcome.durationMs;
-    addFindings(findings, outcome.findings);
     const explicit = Math.max(outcome.retryCount, retryCounters.get(participantKey) ?? 0);
     retries += Math.max(explicit, retryEvents.get(participantKey)?.size ?? 0);
   }
@@ -610,36 +774,89 @@ export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskL
     if (!outcomesByParticipant.has(participantKey) && !retryCounters.has(participantKey))
       retries += events.size;
   }
+  return retries;
+}
 
-  const participants: ParticipantSummary[] = eligibleIds.map((sessionId) => {
-    const spawn = assignments.get(sessionId)?.spawn;
-    const fallback = scans.get(sessionId)?.participant;
-    const role =
-      sessionId === rootSessionId ? start.role : (spawn?.role ?? fallback?.role ?? "independent");
-    const purpose =
-      sessionId === rootSessionId
-        ? start.purpose
-        : (spawn?.purpose ?? fallback?.purpose ?? "coordination");
-    const toolCallId = spawn?.toolCallId ?? fallback?.toolCallId;
-    const outcome =
-      outcomesByParticipant.get(sessionId)?.outcome ??
-      (toolCallId ? outcomesByParticipant.get(toolCallId)?.outcome : undefined);
-    const summary: ParticipantSummary = { sessionId, role, purpose };
-    if (toolCallId !== undefined) summary.toolCallId = toolCallId;
-    const reviewRevision = spawn?.reviewRevision ?? fallback?.reviewRevision;
-    if (reviewRevision !== undefined) summary.reviewRevision = reviewRevision;
-    if (outcome !== undefined) summary.outcome = outcome;
-    return summary;
-  });
+function taskMetrics(totals: ScanTotals): TaskLineageSummary["metrics"] {
+  const findings = emptyFindings();
+  let participantDurationMs = 0;
+  for (const outcome of totals.outcomesByParticipant.values()) {
+    participantDurationMs += outcome.durationMs;
+    addFindings(findings, outcome.findings);
+  }
+  return {
+    participantDurationMs,
+    usageCost: totals.usageCost,
+    toolResultFailures: totals.toolResultFailures,
+    retries: countRetries(totals),
+    findings,
+  };
+}
+
+function participantRole(
+  walk: LineageWalk,
+  sessionId: string,
+  spawn: ExpectedSpawn | undefined,
+  fallback: DiscoveredParticipant | undefined,
+): Pick<ParticipantSummary, "role" | "purpose"> {
+  if (sessionId === walk.rootSessionId)
+    return { role: walk.start.role, purpose: walk.start.purpose };
+  return {
+    role: spawn?.role ?? fallback?.role ?? "independent",
+    purpose: spawn?.purpose ?? fallback?.purpose ?? "coordination",
+  };
+}
+
+function participantOutcome(
+  totals: ScanTotals,
+  sessionId: string,
+  toolCallId: string | undefined,
+): ParticipantSummary["outcome"] {
+  const bySession = totals.outcomesByParticipant.get(sessionId)?.outcome;
+  if (bySession !== undefined || !toolCallId) return bySession;
+  return totals.outcomesByParticipant.get(toolCallId)?.outcome;
+}
+
+function participantSummary(
+  walk: LineageWalk,
+  totals: ScanTotals,
+  sessionId: string,
+): ParticipantSummary {
+  const spawn = walk.assignments.get(sessionId)?.spawn;
+  const fallback = walk.scans.get(sessionId)?.participant;
+  const { role, purpose } = participantRole(walk, sessionId, spawn, fallback);
+  const toolCallId = spawn?.toolCallId ?? fallback?.toolCallId;
+  const outcome = participantOutcome(totals, sessionId, toolCallId);
+  const summary: ParticipantSummary = { sessionId, role, purpose };
+  if (toolCallId !== undefined) summary.toolCallId = toolCallId;
+  const reviewRevision = spawn?.reviewRevision ?? fallback?.reviewRevision;
+  if (reviewRevision !== undefined) summary.reviewRevision = reviewRevision;
+  if (outcome !== undefined) summary.outcome = outcome;
+  return summary;
+}
+
+function coverageSummary(walk: LineageWalk): TaskLineageSummary["coverage"] {
+  const entries = [...walk.coverageByToolCall.values()];
+  entries.sort((left, right) => left.toolCallId.localeCompare(right.toolCallId));
+  const available = entries.filter((entry) => entry.status === "available").length;
+  return { expected: entries.length, available, unavailable: entries.length - available, entries };
+}
+
+export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskLineageSummary> {
+  const request = auditRequest(options);
+  const walk = await walkLineage(await loadLineageGraph(request));
+  const { start, taskId, rootSessionId } = walk;
+  const totals = totalScans(walk);
+  const metrics = taskMetrics(totals);
+  const participants = walk.eligibleIds.map((sessionId) =>
+    participantSummary(walk, totals, sessionId),
+  );
   participants.sort((left, right) => left.sessionId.localeCompare(right.sessionId));
-
-  const coverageEntries = [...coverageByToolCall.values()];
-  coverageEntries.sort((left, right) => left.toolCallId.localeCompare(right.toolCallId));
-  const available = coverageEntries.filter((entry) => entry.status === "available").length;
+  const coverage = coverageSummary(walk);
   const roles = [...new Set(participants.map((participant) => participant.role))].sort(
     (left, right) => left.localeCompare(right),
   );
-  const terminalOutcome = scans.get(rootSessionId)?.archiveOutcome;
+  const terminalOutcome = walk.scans.get(rootSessionId)?.archiveOutcome;
 
   const summary: TaskLineageSummary = {
     schemaVersion: 1,
@@ -649,19 +866,14 @@ export async function auditTaskLineage(options: AuditTaskOptions): Promise<TaskL
     role: start.role,
     purpose: start.purpose,
     startedAt: start.startedAt,
-    updatedAt,
+    updatedAt: request.updatedAt,
     roles,
     participants,
-    metrics: { participantDurationMs, usageCost, toolResultFailures, retries, findings },
-    coverage: {
-      expected: coverageEntries.length,
-      available,
-      unavailable: coverageEntries.length - available,
-      entries: coverageEntries,
-    },
+    metrics,
+    coverage,
   };
   if (start.reviewRevision !== undefined) summary.reviewRevision = start.reviewRevision;
-  if (completedAt !== undefined) summary.completedAt = completedAt;
+  if (totals.completedAt !== undefined) summary.completedAt = totals.completedAt;
   if (terminalOutcome !== undefined) summary.terminalOutcome = terminalOutcome;
   return summary;
 }

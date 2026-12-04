@@ -14,6 +14,15 @@ function isRecord<Value>(value: Value): value is Value & RuntimeRecord {
   return value !== null && Object(value) === value && !Array.isArray(value);
 }
 
+function isJsonDocument<Value>(value: Value): value is Value & RuntimeValue {
+  if (value === null) return true;
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object String]" || tag === "[object Number]" || tag === "[object Boolean]")
+    return true;
+  if (Array.isArray(value)) return value.every((item) => isJsonDocument(item));
+  return isRecord(value) && Object.values(value).every((item) => isJsonDocument(item));
+}
+
 function parseLimit(value: string | undefined, label: string): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`Invalid ${label}.`);
@@ -25,7 +34,7 @@ const maxCumulativeBytes = parseLimit(process.argv[3], "script IPC cumulative li
 let cumulativeBytes = 0;
 let inputBuffer = Buffer.alloc(0);
 let started = false;
-const sandbox: Context = Object.create(null);
+const sandbox: Context = { __proto__: null };
 const context = createContext(sandbox, {
   codeGeneration: { strings: false, wasm: false },
   name: "agent-browser-script",
@@ -110,10 +119,16 @@ runInContext(
   context,
   { timeout: 1_000 },
 );
-// SAFETY: The preceding fixed VM bootstrap defines `${stateName}.deliver` as a frozen single-string callback.
-const deliver = runInContext(`${stateName}.deliver`, context, { timeout: 1_000 }) as (
-  json: string,
-) => void;
+type DeliverCallback = (json: string) => void;
+
+function isDeliverCallback<Value>(value: Value): value is Value & DeliverCallback {
+  return Object.prototype.toString.call(value) === "[object Function]";
+}
+
+const deliverCandidate: unknown = runInContext(`${stateName}.deliver`, context, { timeout: 1_000 });
+if (!isDeliverCallback(deliverCandidate))
+  throw new Error("Script bootstrap did not define its delivery callback.");
+const deliver: DeliverCallback = deliverCandidate;
 
 function fail(name: string, message: string): void {
   hostSend(JSON.stringify({ type: "complete", error: { name, message } }));
@@ -156,7 +171,9 @@ function handleLine(line: string): void {
   cumulativeBytes += bytes;
   let message: RuntimeValue;
   try {
-    message = JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
+    if (!isJsonDocument(parsed)) throw new Error("Invalid parent IPC message.");
+    message = parsed;
   } catch {
     fail("Error", "Invalid parent IPC message.");
     return;

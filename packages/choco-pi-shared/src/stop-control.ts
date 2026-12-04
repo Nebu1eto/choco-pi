@@ -117,6 +117,7 @@ export const isStopReport = compile(
 ).check;
 
 interface RegistryCandidate {
+  protocol: string;
   state?: unknown;
 }
 
@@ -126,7 +127,7 @@ export function readStopState(rootSessionId: string): StopState {
     STOP_CONTROL_REGISTRY_KEY,
   )?.value;
   if (!isStopRegistry(entry)) return OPEN_STATE;
-  const candidate: RegistryCandidate = Object(entry);
+  const candidate: RegistryCandidate = entry;
   const probe = candidate.state;
   if (!(probe instanceof Function)) return OPEN_STATE;
   try {

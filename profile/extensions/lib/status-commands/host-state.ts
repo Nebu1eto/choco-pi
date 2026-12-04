@@ -6,7 +6,9 @@ import type {
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import type { CacheWarmingInfo } from "../../session-status.ts";
-import { reinterpretHostValue } from "../runtime-values.ts";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { writeGlobalSlot } from "../global-slots.ts";
+import { isFunction, isRuntimeRecord, type RuntimeValue } from "../runtime-values.ts";
 import { sessionsRoots } from "../stats/report.ts";
 
 export type ToolInventory = Pick<ExtensionAPI, "getAllTools" | "getActiveTools"> &
@@ -20,17 +22,36 @@ export type CacheWarmingSource = {
   readonly settingsManager: { getCacheWarmingMode(): CacheWarmingMode };
 };
 
+function isOptionalFunction(value: RuntimeValue): boolean {
+  return value === undefined || isFunction(value);
+}
+
+function isCacheWarmingSource(value: RuntimeValue): value is CacheWarmingSource {
+  return (
+    isRuntimeRecord(value) &&
+    isRuntimeRecord(value.session) &&
+    isRuntimeRecord(value.settingsManager) &&
+    isFunction(value.settingsManager.getCacheWarmingMode)
+  );
+}
+
+function isToolInventory(value: RuntimeValue): value is ToolInventory {
+  return (
+    isRuntimeRecord(value) &&
+    isFunction(value.getAllTools) &&
+    isFunction(value.getActiveTools) &&
+    isOptionalFunction(value.getMcpServers) &&
+    isOptionalFunction(value.getSettings)
+  );
+}
+
 export function setCacheWarmingSource(source: CacheWarmingSource): void {
-  reinterpretHostValue<{ [CACHE_WARMING_SOURCE_KEY]?: CacheWarmingSource }>(globalThis)[
-    CACHE_WARMING_SOURCE_KEY
-  ] = source;
+  writeGlobalSlot(CACHE_WARMING_SOURCE_KEY, source);
 }
 
 export function currentCacheWarming(): CacheWarmingInfo | undefined {
-  const source = reinterpretHostValue<{
-    [CACHE_WARMING_SOURCE_KEY]?: CacheWarmingSource;
-  }>(globalThis)[CACHE_WARMING_SOURCE_KEY];
-  if (!source) return undefined;
+  const source = readGlobalSlot(CACHE_WARMING_SOURCE_KEY);
+  if (!isCacheWarmingSource(source)) return undefined;
   return {
     mode: source.settingsManager.getCacheWarmingMode(),
     status: source.session.cacheWarmingStatus,
@@ -38,14 +59,12 @@ export function currentCacheWarming(): CacheWarmingInfo | undefined {
 }
 
 export function getToolInventory(): ToolInventory | undefined {
-  return reinterpretHostValue<{ [TOOL_INVENTORY_KEY]?: ToolInventory }>(globalThis)[
-    TOOL_INVENTORY_KEY
-  ];
+  const inventory = readGlobalSlot(TOOL_INVENTORY_KEY);
+  return isToolInventory(inventory) ? inventory : undefined;
 }
 
 export function setToolInventory(inventory: ToolInventory): void {
-  reinterpretHostValue<{ [TOOL_INVENTORY_KEY]?: ToolInventory }>(globalThis)[TOOL_INVENTORY_KEY] =
-    inventory;
+  writeGlobalSlot(TOOL_INVENTORY_KEY, inventory);
 }
 
 export function statsRoots(): string[] {

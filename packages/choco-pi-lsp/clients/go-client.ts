@@ -24,7 +24,7 @@ const GO_UNIX_PATHS = ["/usr/local/go/bin/go", "/usr/bin/go", "go"];
 
 export class GoClient {
   private readonly availability: ToolchainAvailability;
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("go") : () => {};
@@ -35,7 +35,9 @@ export class GoClient {
       unixPaths: GO_UNIX_PATHS,
       probeArgs: ["version"],
       budgetMs: PROBE_TIMEOUT_MS,
-      log: (msg) => this.log(msg),
+      log: (msg) => {
+        this.log(msg);
+      },
     });
   }
 

@@ -42,15 +42,18 @@ export interface PlatformPackageSpec {
   binaries: string[];
 }
 
-function archAssetMatch(table: {
-  linux?: { x64?: string; arm64?: string };
-  darwin?: { x64?: string; arm64?: string };
-  win32?: { x64?: string; arm64?: string };
-}): (platform: string, arch: string) => string | undefined {
+type AssetPlatform = "linux" | "darwin" | "win32";
+
+function isAssetPlatform(platform: string): platform is AssetPlatform {
+  return platform === "linux" || platform === "darwin" || platform === "win32";
+}
+
+function archAssetMatch(
+  table: Partial<Record<AssetPlatform, { x64?: string; arm64?: string }>>,
+): (platform: string, arch: string) => string | undefined {
   return (platform, arch) => {
-    if (arch !== "x64" && arch !== "arm64") return undefined;
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    return table[platform as "linux" | "darwin" | "win32"]?.[arch];
+    if ((arch !== "x64" && arch !== "arm64") || !isAssetPlatform(platform)) return undefined;
+    return table[platform]?.[arch];
   };
 }
 

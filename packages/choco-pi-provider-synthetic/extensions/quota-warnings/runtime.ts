@@ -36,128 +36,146 @@ const DEFAULT_DEPENDENCIES: QuotaWarningsDependencies = {
   request: requestQuotas,
 };
 
-export async function activateQuotaWarnings(
-  pi: ExtensionAPI,
-  dependencies: QuotaWarningsDependencies = DEFAULT_DEPENDENCIES,
-): Promise<void> {
-  let enabled = (await dependencies.ensureConfig()).quotaWarnings;
-  let generation = 0;
-  let activeGeneration: number | undefined;
+type SyntheticConfig = Awaited<ReturnType<typeof ensureSyntheticConfig>>;
 
-  function startSession(): number {
-    activeGeneration = ++generation;
-    return activeGeneration;
+class QuotaWarningsRuntime {
+  private readonly pi: ExtensionAPI;
+  private readonly dependencies: QuotaWarningsDependencies;
+  private readonly notifier: ReturnType<QuotaWarningsDependencies["createNotifier"]>;
+  private readonly history: ReturnType<QuotaWarningsDependencies["createHistory"]>;
+  private enabled: boolean;
+  private generation = 0;
+  private activeGeneration: number | undefined;
+  private historyReady: Promise<void> = Promise.resolve();
+
+  constructor(pi: ExtensionAPI, dependencies: QuotaWarningsDependencies, enabled: boolean) {
+    this.pi = pi;
+    this.dependencies = dependencies;
+    this.enabled = enabled;
+    this.notifier = dependencies.createNotifier();
+    this.history = dependencies.createHistory();
   }
 
-  function invalidateSession(): void {
-    generation += 1;
-    activeGeneration = undefined;
+  async initialize(): Promise<void> {
+    if (!this.enabled) return;
+    this.historyReady = this.history.initialize();
+    await this.historyReady;
   }
 
-  function isCurrent(capturedGeneration: number): boolean {
-    return activeGeneration === capturedGeneration;
+  private isCurrent(capturedGeneration: number): boolean {
+    return this.activeGeneration === capturedGeneration;
   }
 
-  const notifier = dependencies.createNotifier();
-  const history = dependencies.createHistory();
-  let historyReady = Promise.resolve();
-  if (enabled) {
-    historyReady = history.initialize();
-    await historyReady;
-  }
-
-  async function evaluateSnapshot(
+  private async evaluateSnapshot(
     snapshot: SyntheticQuotasSnapshotPayload,
     ctx: ExtensionContext,
     capturedGeneration: number,
   ): Promise<void> {
-    await historyReady;
-    if (!isCurrent(capturedGeneration)) return;
-    if (!enabled || ctx.model?.provider !== "synthetic") return;
-
-    history.record(snapshot);
-    const projections = dependencies.buildProjections(history.getSnapshots());
-    notifier.evaluate(
+    await this.historyReady;
+    if (!this.isCurrent(capturedGeneration)) return;
+    if (!this.enabled || ctx.model?.provider !== "synthetic") return;
+    this.history.record(snapshot);
+    const projections = this.dependencies.buildProjections(this.history.getSnapshots());
+    this.notifier.evaluate(
       snapshot.quotas,
       (message, level) => {
-        if (!isCurrent(capturedGeneration)) return;
+        if (!this.isCurrent(capturedGeneration)) return;
         ctx.ui.notify(message, level);
       },
       projections,
     );
   }
 
-  function evaluateFromStoreOrRefresh(ctx: ExtensionContext): void {
-    const capturedGeneration = activeGeneration;
-    if (capturedGeneration === undefined || !isCurrent(capturedGeneration)) return;
-    if (!enabled || ctx.model?.provider !== "synthetic") return;
-    dependencies.read(pi, (snapshot) => {
-      if (!isCurrent(capturedGeneration)) return;
+  private evaluateLater(
+    snapshot: SyntheticQuotasSnapshotPayload,
+    ctx: ExtensionContext,
+    capturedGeneration: number,
+  ): void {
+    this.evaluateSnapshot(snapshot, ctx, capturedGeneration).catch(() => undefined);
+  }
+
+  evaluateFromStoreOrRefresh(ctx: ExtensionContext): void {
+    const capturedGeneration = this.activeGeneration;
+    if (capturedGeneration === undefined || !this.isCurrent(capturedGeneration)) return;
+    if (!this.enabled || ctx.model?.provider !== "synthetic") return;
+    this.dependencies.read(this.pi, (snapshot) => {
+      if (!this.isCurrent(capturedGeneration)) return;
       if (snapshot) {
-        evaluateSnapshot(snapshot, ctx, capturedGeneration).catch(() => undefined);
-      } else {
-        dependencies.request(pi, (refreshed) => {
-          if (!isCurrent(capturedGeneration)) return;
-          if (!refreshed) return;
-          evaluateSnapshot(refreshed, ctx, capturedGeneration).catch(() => undefined);
-        });
+        this.evaluateLater(snapshot, ctx, capturedGeneration);
+        return;
       }
+      this.dependencies.request(this.pi, (refreshed) => {
+        if (!this.isCurrent(capturedGeneration) || !refreshed) return;
+        this.evaluateLater(refreshed, ctx, capturedGeneration);
+      });
     });
   }
 
-  pi.events.on(SYNTHETIC_QUOTAS_UPDATED_EVENT, (data) => {
-    if (!isSyntheticQuotasUpdatedPayload(data) || !enabled) return;
-    const snapshot = data;
-    historyReady
+  private onQuotasUpdated(snapshot: SyntheticQuotasSnapshotPayload): void {
+    if (!this.enabled) return;
+    this.historyReady
       .then(() => {
-        if (enabled) history.record(snapshot);
+        if (this.enabled) this.history.record(snapshot);
       })
       .catch(() => undefined);
-  });
+  }
 
-  pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
-    if (!isSyntheticConfigUpdatedPayload(data)) return;
-    const wasEnabled = enabled;
-    enabled = data.config.quotaWarnings;
-    dependencies.publishConfig(data.config);
+  private onConfigUpdated(config: SyntheticConfig): void {
+    const wasEnabled = this.enabled;
+    this.enabled = config.quotaWarnings;
+    this.dependencies.publishConfig(config);
+    if (wasEnabled === this.enabled) return;
+    this.notifier.clearAlertState();
+    if (this.enabled) this.historyReady = this.history.initialize();
+  }
 
-    if (wasEnabled !== enabled) {
-      notifier.clearAlertState();
-      if (enabled) historyReady = history.initialize();
-    }
-  });
-
-  pi.on("session_start", (_event, ctx) => {
-    startSession();
-    evaluateFromStoreOrRefresh(ctx);
-  });
-
-  pi.on("model_select", (_event, ctx) => {
-    evaluateFromStoreOrRefresh(ctx);
-  });
-
-  pi.on("agent_end", (_event, ctx) => {
-    evaluateFromStoreOrRefresh(ctx);
-  });
-
-  pi.on("turn_end", (_event, ctx) => {
-    evaluateFromStoreOrRefresh(ctx);
-  });
-
-  pi.on("session_before_switch", async () => {
-    await history.flush();
-  });
-
-  pi.on("session_shutdown", async () => {
-    invalidateSession();
-    await history.flush();
-  });
-
-  pi.events.on(SYNTHETIC_EXTENSIONS_REQUEST_EVENT, () => {
-    pi.events.emit(SYNTHETIC_EXTENSIONS_REGISTER_EVENT, {
-      feature: "quotaWarnings",
+  register(): void {
+    const pi = this.pi;
+    pi.events.on(SYNTHETIC_QUOTAS_UPDATED_EVENT, (data) => {
+      if (!isSyntheticQuotasUpdatedPayload(data)) return;
+      this.onQuotasUpdated(data);
     });
-  });
+    pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
+      if (!isSyntheticConfigUpdatedPayload(data)) return;
+      this.onConfigUpdated(data.config);
+    });
+    pi.on("session_start", (_event, ctx) => {
+      this.activeGeneration = ++this.generation;
+      this.evaluateFromStoreOrRefresh(ctx);
+    });
+    pi.on("model_select", (_event, ctx) => {
+      this.evaluateFromStoreOrRefresh(ctx);
+    });
+    pi.on("agent_end", (_event, ctx) => {
+      this.evaluateFromStoreOrRefresh(ctx);
+    });
+    pi.on("turn_end", (_event, ctx) => {
+      this.evaluateFromStoreOrRefresh(ctx);
+    });
+    pi.on("session_before_switch", async () => {
+      await this.history.flush();
+    });
+    pi.on("session_shutdown", async () => {
+      this.generation += 1;
+      this.activeGeneration = undefined;
+      await this.history.flush();
+    });
+    pi.events.on(SYNTHETIC_EXTENSIONS_REQUEST_EVENT, () => {
+      pi.events.emit(SYNTHETIC_EXTENSIONS_REGISTER_EVENT, {
+        feature: "quotaWarnings",
+      });
+    });
+  }
+}
+
+export async function activateQuotaWarnings(
+  pi: ExtensionAPI,
+  dependencies: QuotaWarningsDependencies = DEFAULT_DEPENDENCIES,
+): Promise<void> {
+  const enabled = (await dependencies.ensureConfig()).quotaWarnings;
+  const runtime = new QuotaWarningsRuntime(pi, dependencies, enabled);
+  await runtime.initialize();
+  runtime.register();
 }
 
 export default activateQuotaWarnings;

@@ -1,30 +1,58 @@
 import { Buffer } from "node:buffer";
 import { createRequire } from "node:module";
+import { compile, num, obj } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
+type ImageDecoder = (bytes: Uint8Array) => RuntimeValue;
+type ModuleExport = (...args: RuntimeValue[]) => RuntimeValue;
 
 interface ImageCodecs {
-  decodeJpeg(
-    bytes: Uint8Array,
-    options: { formatAsRGBA: true; tolerantDecoding: true },
-  ): DecodedImage;
-  readPng(bytes: Uint8Array): DecodedImage;
+  decodeJpeg: ImageDecoder;
+  readPng: ImageDecoder;
 }
+
+const JPEG_DECODE_OPTIONS = { formatAsRGBA: true, tolerantDecoding: true };
+const hasImageDimensions = compile(obj({ width: num(), height: num() }, { open: true })).check;
 
 const require = createRequire(import.meta.url);
 let imageCodecs: ImageCodecs | undefined;
 
 function getImageCodecs(): ImageCodecs {
   if (imageCodecs) return imageCodecs;
-  // SAFETY: The pinned jpeg-js module exposes decode with this documented result shape.
-  const jpeg = require("jpeg-js") as {
-    decode(
-      bytes: Uint8Array,
-      options: { formatAsRGBA: true; tolerantDecoding: true },
-    ): DecodedImage;
-  };
-  // SAFETY: The pinned pngjs module exposes PNG.sync.read with this documented result shape.
-  const png = require("pngjs") as { PNG: { sync: { read(bytes: Uint8Array): DecodedImage } } };
-  imageCodecs = { decodeJpeg: jpeg.decode, readPng: png.PNG.sync.read };
+  imageCodecs = { decodeJpeg: loadJpegDecoder(), readPng: loadPngReader() };
   return imageCodecs;
+}
+
+function loadCodecModule(moduleId: string): RuntimeValue {
+  const loaded: unknown = require(moduleId);
+  return loaded;
+}
+
+function isModuleExport(value: RuntimeValue): value is ModuleExport {
+  return value instanceof Function;
+}
+
+function loadJpegDecoder(): ImageDecoder {
+  const jpeg = loadCodecModule("jpeg-js");
+  const decode = jpeg instanceof Object && "decode" in jpeg ? jpeg.decode : undefined;
+  if (!isModuleExport(decode)) throw new Error("jpeg-js does not export decode");
+  return (bytes) => decode(bytes, JPEG_DECODE_OPTIONS);
+}
+
+function loadPngReader(): ImageDecoder {
+  const pngjs = loadCodecModule("pngjs");
+  const png = pngjs instanceof Object && "PNG" in pngjs ? pngjs.PNG : undefined;
+  const sync = png instanceof Object && "sync" in png ? png.sync : undefined;
+  const read = sync instanceof Object && "read" in sync ? sync.read : undefined;
+  if (!isModuleExport(read)) throw new Error("pngjs does not export PNG.sync.read");
+  return (bytes) => read(bytes);
+}
+
+function toDecodedImage(image: RuntimeValue): DecodedImage | undefined {
+  if (!hasImageDimensions(image) || !("data" in image)) return undefined;
+  if (!(image.data instanceof Uint8Array)) return undefined;
+  const decoded = { width: image.width, height: image.height, data: image.data };
+  return isDecodedImage(decoded) ? decoded : undefined;
 }
 
 const DEFAULT_MAX_WIDTH_CELLS = 80;
@@ -67,7 +95,7 @@ interface TargetDimensions {
 }
 
 function imageMimeType(mimeType: string): "png" | "jpeg" | undefined {
-  switch (mimeType.split(";", 1)[0]?.trim().toLowerCase()) {
+  switch (mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "") {
     case "image/png":
       return "png";
     case "image/jpeg":
@@ -93,14 +121,7 @@ export function decodeBase64Image(base64Data: string, mimeType: string): Decoded
     const bytes = Buffer.from(base64Data, "base64");
     if (bytes.length === 0) return undefined;
     const { decodeJpeg, readPng } = getImageCodecs();
-    if (format === "png") {
-      const image = readPng(bytes);
-      const decoded = { width: image.width, height: image.height, data: image.data };
-      return isDecodedImage(decoded) ? decoded : undefined;
-    }
-    const image = decodeJpeg(bytes, { formatAsRGBA: true, tolerantDecoding: true });
-    const decoded = { width: image.width, height: image.height, data: image.data };
-    return isDecodedImage(decoded) ? decoded : undefined;
+    return toDecodedImage(format === "png" ? readPng(bytes) : decodeJpeg(bytes));
   } catch {
     return undefined;
   }
@@ -227,7 +248,7 @@ export function hasTrueColor(colorterm: string | undefined): boolean {
 }
 
 function mosaicDisabled(value: string | undefined): boolean {
-  switch (value?.trim().toLowerCase()) {
+  switch (value?.trim().toLowerCase() ?? "") {
     case "off":
     case "0":
     case "false":

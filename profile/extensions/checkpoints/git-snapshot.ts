@@ -1,4 +1,4 @@
-import type { ExecFileException } from "node:child_process";
+import type { ExecException } from "node:child_process";
 import { copyFile, mkdtemp, readdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -7,6 +7,7 @@ import {
   isSpawnFailure,
   type CapturedExec,
 } from "../lib/changes/git/exec.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { isNumber, isString, propertiesWhen, type RuntimeValue } from "../lib/runtime-values.ts";
 
 const MAX_BUFFER = 128 * 1024 * 1024;
@@ -60,7 +61,7 @@ function identityEnvironment(indexFile?: string): GitEnvironment {
 }
 
 function describeGitFailure(error: RuntimeValue): string {
-  if (!(error instanceof Error)) return String(error);
+  if (!(error instanceof Error)) return errorMessage(error);
   const stderr = "stderr" in error && isString(error.stderr) ? error.stderr.trim() : "";
   const detail = stderr || error.message;
   return (
@@ -71,7 +72,9 @@ function describeGitFailure(error: RuntimeValue): string {
   );
 }
 
-function failureWithOutput<Output>(result: CapturedExec<Output>): ExecFileException | undefined {
+function failureWithOutput<Output>(
+  result: CapturedExec<Output>,
+): (Error & ExecException) | undefined {
   const { error, stdout, stderr } = result;
   if (!error) return undefined;
   return Object.assign(error, { stdout, stderr });

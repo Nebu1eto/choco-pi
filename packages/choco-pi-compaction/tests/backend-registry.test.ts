@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type Api, InMemoryCredentialStore, type Model } from "@earendil-works/pi-ai";
@@ -41,10 +42,12 @@ const SETTINGS = parseBackgroundSettings(
 function backend(id: string, supported: boolean): Backend {
   return {
     id,
-    capability: async () =>
-      supported ? { supported: true } : { supported: false, reason: "unsupported" },
+    capability: () =>
+      Promise.resolve(
+        supported ? { supported: true } : { supported: false, reason: "unsupported" },
+      ),
     isLegalCut: () => ({ legal: false, reason: "unsupported" }),
-    prepare: async () => ({ ok: false, reason: "unsupported", retryable: false }),
+    prepare: () => Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
   };
 }
 
@@ -122,9 +125,9 @@ test("a registered backend is enabled, resolved for foreign-allowed owners, and 
 
 test("foreground handlers answer in order after earlier ones decline", async () => {
   const calls: string[] = [];
-  const handler = (name: string, answer: string | undefined) => async (event: string) => {
+  const handler = (name: string, answer: string | undefined) => (event: string) => {
     calls.push(name + ":" + event);
-    return answer;
+    return Promise.resolve(answer);
   };
   assert.equal(
     await firstForegroundAnswer([handler("a", undefined), handler("b", undefined)], "e", 0),
@@ -144,8 +147,8 @@ test("foreground handlers answer in order after earlier ones decline", async () 
 });
 
 test("registered foreground handlers: newest per id, and a stale unregister keeps the newer", () => {
-  const older: ForegroundCompactHandler = async () => ({ cancel: true });
-  const newer: ForegroundCompactHandler = async () => undefined;
+  const older: ForegroundCompactHandler = () => Promise.resolve({ cancel: true });
+  const newer: ForegroundCompactHandler = () => Promise.resolve(undefined);
   const first = registerCompactionBackendProvider({
     id: "acme-foreground",
     foregroundCompact: older,

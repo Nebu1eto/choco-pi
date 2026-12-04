@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
+import type { JsonObject } from "@choco-pi/shared/json";
 import {
   readNativeContextWindow,
   NATIVE_CONTEXT_WINDOW_KEY,
@@ -17,12 +18,11 @@ import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
 import { loadModelFallbacks, MODEL_FALLBACKS_FILE } from "../profile/extensions/lib/usage-limit.ts";
 import {
   isString,
-  type JsonRecord,
-  type JsonValue,
+  type RuntimeRecord,
   type RuntimeValue,
 } from "../profile/extensions/lib/runtime-values.ts";
 
-type FallbackFile = JsonRecord | string;
+type FallbackFile = JsonObject | string;
 import {
   parseSubagentUsageLimit,
   parseUsageLimitPendingEntry,
@@ -144,7 +144,7 @@ describe("source guards (function members are predicates, data is pi-schema)", (
     Object.defineProperty(globalThis, symbol, { value, configurable: true });
   }
 
-  const record = (id: string, extra: JsonRecord = {}) => ({
+  const record = (id: string, extra: RuntimeRecord = {}) => ({
     id,
     type: "general",
     description: "d",
@@ -154,7 +154,7 @@ describe("source guards (function members are predicates, data is pi-schema)", (
     lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
     ...extra,
   });
-  const registry = (records: JsonRecord[], overrides: { stop?: JsonValue } = {}) => ({
+  const registry = (records: RuntimeRecord[], overrides: { stop?: RuntimeValue } = {}) => ({
     getAllRecords: () => records,
     stop: () => true,
     isChildSessionContext: () => false,
@@ -187,7 +187,7 @@ describe("source guards (function members are predicates, data is pi-schema)", (
   });
 
   it("shell list results are open; entries missing a field make the list empty", () => {
-    const shell = (overrides: JsonRecord = {}) => ({
+    const shell = (overrides: RuntimeRecord = {}) => ({
       shellId: "s1",
       ownerId: "root",
       command: "echo",
@@ -196,7 +196,7 @@ describe("source guards (function members are predicates, data is pi-schema)", (
       startedAt: 1,
       ...overrides,
     });
-    const manager = (listed: JsonRecord) => ({
+    const manager = (listed: RuntimeRecord) => ({
       list: () => listed,
       read: () => ({ stdout: { endOffset: 1 }, stderr: { endOffset: 2, extra: true } }),
       stop: () => undefined,
@@ -235,7 +235,7 @@ describe("usage-limit contract validators keep open objects", () => {
 
 describe("native context window record", () => {
   it("requires positive integers on both fields; extra keys are tolerated", () => {
-    const model = (record: JsonRecord, contextWindow = 100) =>
+    const model = (record: RuntimeRecord, contextWindow = 100) =>
       Object.defineProperty({ contextWindow }, NATIVE_CONTEXT_WINDOW_KEY, {
         value: record,
         enumerable: true,

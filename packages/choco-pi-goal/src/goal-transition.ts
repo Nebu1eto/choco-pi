@@ -155,10 +155,10 @@ function deriveResumedGoal(current: ThreadGoal): ThreadGoal {
   return next;
 }
 
-function requireUnchanged<K extends keyof ThreadGoal>(
+function requireUnchanged(
   current: ThreadGoal,
   nextGoal: ThreadGoal,
-  field: K,
+  field: keyof ThreadGoal,
   kind: string,
 ): void {
   if (current[field] !== nextGoal[field]) {

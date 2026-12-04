@@ -48,9 +48,9 @@ function registryWith(state: RegistryState) {
   return {
     modelRegistry: {
       ...signInRegistry(() => (state.configured ? (state.signIn ?? "oauth") : "none")),
-      getApiKeyForProvider: async () => {
+      getApiKeyForProvider: () => {
         state.reads += 1;
-        return undefined;
+        return Promise.resolve(undefined);
       },
     },
   };

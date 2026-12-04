@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
 
 import type {
@@ -16,6 +15,7 @@ import {
   type ShellSectionManager,
 } from "../src/ui/shell-section.ts";
 import type { ShellStreamChunk } from "../src/ui/shells-overlay.ts";
+import { quietTui } from "./helpers/tui.ts";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
@@ -40,8 +40,8 @@ class ManagerFixture implements ShellSectionManager {
   readonly listeners = new Set<(event: ShellChangeEvent) => void>();
   readonly stopCalls: StopShellInput[] = [];
   shells: ShellResult[] = [];
-  stopResult: (input: StopShellInput) => Promise<ShellResult> = async (input) =>
-    shell({ shellId: input.shellId, state: "stopped" });
+  stopResult: (input: StopShellInput) => Promise<ShellResult> = (input) =>
+    Promise.resolve(shell({ shellId: input.shellId, state: "stopped" }));
 
   list() {
     return { shells: [...this.shells] };
@@ -71,13 +71,11 @@ class ManagerFixture implements ShellSectionManager {
 class ViewerHostFixture implements ShellViewerHost {
   options: Parameters<ShellViewerHost["custom"]>[1];
   component: ReturnType<Parameters<ShellViewerHost["custom"]>[0]> | undefined;
-  renders = 0;
-  // SAFETY: The viewer constructor only reads requestRender before this test closes it.
-  readonly tui = Object.assign(Object.create(null), {
-    requestRender: () => this.renders++,
-  }) as TUI;
-  // SAFETY: The viewer constructor stores the theme, but this test closes it before rendering.
-  readonly theme = {} as Theme;
+  readonly tui: TUI = quietTui();
+  readonly theme: Parameters<Parameters<ShellViewerHost["custom"]>[0]>[1] = {
+    fg: (_color, text) => text,
+    bold: (text) => text,
+  };
 
   custom<T>(
     factory: (
@@ -171,8 +169,8 @@ test("stop uses root administrator authority and preserves rejection", async () 
   assert.deepEqual(manager.stopCalls, [{ requesterId: "root", isAdmin: true, shellId: "target" }]);
 
   const failure = new Error("stop failed");
-  manager.stopResult = async () => {
-    throw failure;
+  manager.stopResult = () => {
+    return Promise.reject(failure);
   };
   await assert.rejects(provider.stop("target"), (error) => error === failure);
   provider.dispose();

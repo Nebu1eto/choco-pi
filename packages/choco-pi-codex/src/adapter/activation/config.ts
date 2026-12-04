@@ -1,5 +1,5 @@
 import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
-import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
+import { conditionalProperties, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { normalizeExecutionMode, type ExecutionMode } from "./execution-mode.ts";
@@ -139,15 +139,14 @@ export function normalizeV2UserMessageRetention(
 }
 
 export function normalizeProviderList(value: BoundaryValue): string[] {
-  if (!Array.isArray(value)) return [];
-  return [
-    ...new Set(
-      value
-        .filter((entry): entry is string => isString(entry))
-        .map((entry) => entry.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  ];
+  if (!isBoundaryArray(value)) return [];
+  const providers = new Set<string>();
+  for (const entry of value) {
+    if (!isString(entry)) continue;
+    const normalized = entry.trim().toLowerCase();
+    if (normalized) providers.add(normalized);
+  }
+  return [...providers];
 }
 
 function bool(value: BoundaryValue, fallback: boolean): boolean {
@@ -177,111 +176,104 @@ export function normalizeCustomRustBinariesDir(value: BoundaryValue): string {
 
 export function normalizeCodexConversionConfig(value: BoundaryValue): CodexConversionConfig {
   if (!isObject(value)) return structuredClone(DEFAULT_CODEX_CONVERSION_CONFIG);
-  const prompt = isObject(value["prompt"]) ? value["prompt"] : {};
-  const scope = isObject(value["scope"]) ? value["scope"] : {};
-  const tools = isObject(value["tools"]) ? value["tools"] : {};
-  const ui = isObject(value["ui"]) ? value["ui"] : {};
-  const compaction = isObject(value["compaction"]) ? value["compaction"] : {};
-  const notebook = isObject(value["notebook"]) ? value["notebook"] : {};
-  const openai = isObject(value["openai"]) ? value["openai"] : {};
-  const notebookProfile = normalizeNotebookProfile(notebook["profile"]);
-  const executionMode =
-    normalizeExecutionMode(value["executionMode"]) ?? DEFAULT_CODEX_CONVERSION_CONFIG.executionMode;
   return {
-    executionMode,
+    executionMode:
+      normalizeExecutionMode(value.executionMode) ?? DEFAULT_CODEX_CONVERSION_CONFIG.executionMode,
     voiceFeaturesOnly: bool(
-      value["voiceFeaturesOnly"],
+      value.voiceFeaturesOnly,
       DEFAULT_CODEX_CONVERSION_CONFIG.voiceFeaturesOnly,
     ),
-    prompt: {
-      heavySystemPromptOverwrite: bool(
-        prompt["heavySystemPromptOverwrite"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.prompt.heavySystemPromptOverwrite,
-      ),
-    },
-    scope: {
-      allProviders:
-        normalizeAllProvidersMode(scope["allProviders"]) ??
-        DEFAULT_CODEX_CONVERSION_CONFIG.scope["allProviders"],
-      additionalProviders: normalizeProviderList(scope["additionalProviders"]),
-    },
-    tools: {
-      customRustBinariesDir: normalizeCustomRustBinariesDir(tools["customRustBinariesDir"]),
-      webRun: bool(tools["webRun"], DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRun"]),
-      viewImageFallback: bool(
-        tools["viewImageFallback"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageFallback"],
-      ),
-      applyPatchOnly: bool(
-        tools["applyPatchOnly"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.tools["applyPatchOnly"],
-      ),
-      viewImageOnly: bool(
-        tools["viewImageOnly"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.tools["viewImageOnly"],
-      ),
-      webRunOnly: bool(tools["webRunOnly"], DEFAULT_CODEX_CONVERSION_CONFIG.tools["webRunOnly"]),
-    },
-    ui: {
-      statusLine: bool(ui["statusLine"], DEFAULT_CODEX_CONVERSION_CONFIG.ui["statusLine"]),
-      toolRenaming: bool(
-        ui["toolRenaming"],
-        bool(ui["toolRendering"], DEFAULT_CODEX_CONVERSION_CONFIG.ui["toolRenaming"]),
-      ),
-      compactTools: bool(ui["compactTools"], DEFAULT_CODEX_CONVERSION_CONFIG.ui["compactTools"]),
-      codeModeDetails: bool(
-        ui["codeModeDetails"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.ui["codeModeDetails"],
-      ),
-      steeringDeliveryStatus: bool(
-        ui["steeringDeliveryStatus"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.ui.steeringDeliveryStatus,
-      ),
-    },
-    compaction: {
-      responsesCompaction: bool(
-        compaction["responsesCompaction"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.compaction["responsesCompaction"],
-      ),
-      v2UserMessageRetention:
-        normalizeV2UserMessageRetention(compaction["v2UserMessageRetention"]) ??
-        DEFAULT_CODEX_CONVERSION_CONFIG.compaction.v2UserMessageRetention,
-    },
-    notebook: {
-      maxHeapMiB: integerInRange(
-        notebook["maxHeapMiB"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.notebook.maxHeapMiB,
-        MIN_NOTEBOOK_HEAP_MIB,
-        MAX_NOTEBOOK_HEAP_MIB,
-      ),
-      ...conditionalProperties(Boolean(notebookProfile), { profile: notebookProfile }),
-    },
-    openai: {
-      fast: bool(openai["fast"], DEFAULT_CODEX_CONVERSION_CONFIG.openai["fast"]),
-      verbosity:
-        normalizeCodexVerbosity(openai["verbosity"]) ??
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai["verbosity"],
-      cacheKeepalive: bool(
-        openai["cacheKeepalive"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai["cacheKeepalive"],
-      ),
-      proxyResponsesLite: bool(
-        openai["proxyResponsesLite"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai.proxyResponsesLite,
-      ),
-      forceCachedWebSockets: bool(
-        openai["forceCachedWebSockets"],
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai["forceCachedWebSockets"],
-      ),
-      midTurnSteering: bool(openai["midTurnSteering"], true),
-      asyncCodeMode: bool(openai["asyncCodeMode"], true),
-      cacheDiagnostics:
-        normalizeCacheDiagnosticsMode(openai["cacheDiagnostics"]) ??
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai.cacheDiagnostics,
-      webSearchModel:
-        normalizeWebSearchModel(openai["webSearchModel"]) ??
-        DEFAULT_CODEX_CONVERSION_CONFIG.openai["webSearchModel"],
-    },
+    prompt: normalizePromptSection(objectOrEmpty(value.prompt)),
+    scope: normalizeScopeSection(objectOrEmpty(value.scope)),
+    tools: normalizeToolsSection(objectOrEmpty(value.tools)),
+    ui: normalizeUiSection(objectOrEmpty(value.ui)),
+    compaction: normalizeCompactionSection(objectOrEmpty(value.compaction)),
+    notebook: normalizeNotebookSection(objectOrEmpty(value.notebook)),
+    openai: normalizeOpenAISection(objectOrEmpty(value.openai)),
+  };
+}
+
+function objectOrEmpty(value: BoundaryValue): JsonObject {
+  return isObject(value) ? value : {};
+}
+
+function normalizePromptSection(prompt: JsonObject): CodexConversionConfig["prompt"] {
+  return {
+    heavySystemPromptOverwrite: bool(
+      prompt.heavySystemPromptOverwrite,
+      DEFAULT_CODEX_CONVERSION_CONFIG.prompt.heavySystemPromptOverwrite,
+    ),
+  };
+}
+
+function normalizeScopeSection(scope: JsonObject): CodexConversionConfig["scope"] {
+  return {
+    allProviders:
+      normalizeAllProvidersMode(scope.allProviders) ??
+      DEFAULT_CODEX_CONVERSION_CONFIG.scope.allProviders,
+    additionalProviders: normalizeProviderList(scope.additionalProviders),
+  };
+}
+
+function normalizeToolsSection(tools: JsonObject): CodexConversionConfig["tools"] {
+  const defaults = DEFAULT_CODEX_CONVERSION_CONFIG.tools;
+  return {
+    customRustBinariesDir: normalizeCustomRustBinariesDir(tools.customRustBinariesDir),
+    webRun: bool(tools.webRun, defaults.webRun),
+    viewImageFallback: bool(tools.viewImageFallback, defaults.viewImageFallback),
+    applyPatchOnly: bool(tools.applyPatchOnly, defaults.applyPatchOnly),
+    viewImageOnly: bool(tools.viewImageOnly, defaults.viewImageOnly),
+    webRunOnly: bool(tools.webRunOnly, defaults.webRunOnly),
+  };
+}
+
+function normalizeUiSection(ui: JsonObject): CodexConversionConfig["ui"] {
+  const defaults = DEFAULT_CODEX_CONVERSION_CONFIG.ui;
+  return {
+    statusLine: bool(ui.statusLine, defaults.statusLine),
+    toolRenaming: bool(ui.toolRenaming, bool(ui.toolRendering, defaults.toolRenaming)),
+    compactTools: bool(ui.compactTools, defaults.compactTools),
+    codeModeDetails: bool(ui.codeModeDetails, defaults.codeModeDetails),
+    steeringDeliveryStatus: bool(ui.steeringDeliveryStatus, defaults.steeringDeliveryStatus),
+  };
+}
+
+function normalizeCompactionSection(compaction: JsonObject): CodexConversionConfig["compaction"] {
+  const defaults = DEFAULT_CODEX_CONVERSION_CONFIG.compaction;
+  return {
+    responsesCompaction: bool(compaction.responsesCompaction, defaults.responsesCompaction),
+    v2UserMessageRetention:
+      normalizeV2UserMessageRetention(compaction.v2UserMessageRetention) ??
+      defaults.v2UserMessageRetention,
+  };
+}
+
+function normalizeNotebookSection(notebook: JsonObject): CodexConversionConfig["notebook"] {
+  const notebookProfile = normalizeNotebookProfile(notebook.profile);
+  return {
+    maxHeapMiB: integerInRange(
+      notebook.maxHeapMiB,
+      DEFAULT_CODEX_CONVERSION_CONFIG.notebook.maxHeapMiB,
+      MIN_NOTEBOOK_HEAP_MIB,
+      MAX_NOTEBOOK_HEAP_MIB,
+    ),
+    ...conditionalProperties(Boolean(notebookProfile), { profile: notebookProfile }),
+  };
+}
+
+function normalizeOpenAISection(openai: JsonObject): CodexConversionConfig["openai"] {
+  const defaults = DEFAULT_CODEX_CONVERSION_CONFIG.openai;
+  return {
+    fast: bool(openai.fast, defaults.fast),
+    verbosity: normalizeCodexVerbosity(openai.verbosity) ?? defaults.verbosity,
+    cacheKeepalive: bool(openai.cacheKeepalive, defaults.cacheKeepalive),
+    proxyResponsesLite: bool(openai.proxyResponsesLite, defaults.proxyResponsesLite),
+    forceCachedWebSockets: bool(openai.forceCachedWebSockets, defaults.forceCachedWebSockets),
+    midTurnSteering: bool(openai.midTurnSteering, true),
+    asyncCodeMode: bool(openai.asyncCodeMode, true),
+    cacheDiagnostics:
+      normalizeCacheDiagnosticsMode(openai.cacheDiagnostics) ?? defaults.cacheDiagnostics,
+    webSearchModel: normalizeWebSearchModel(openai.webSearchModel) ?? defaults.webSearchModel,
   };
 }
 

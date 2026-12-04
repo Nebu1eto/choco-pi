@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../src/adapter/activation/config.ts";
 import type { AdapterState } from "../src/adapter/activation/state.ts";
 import { createCodexTurnState } from "../src/providers/openai-codex/turn-state.ts";
 import { registerCodexCommand } from "../src/ui/settings/command.ts";
 import { CODEX_PREFERENCES_PROVIDER_SYMBOL } from "../src/ui/settings/preferences-sections.ts";
+import { makeExtensionAPI } from "../../../tests/helpers/host-fixtures.ts";
 
 const SUBAGENTS_MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
@@ -22,13 +22,8 @@ function withChildRegistry(inChild: () => boolean, restore: (cleanup: () => void
   });
 }
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: registration only calls registerCommand on the API supplied here.
-  return fixture as T;
-}
-
 function register(): void {
-  const pi = partialFixture<ExtensionAPI>({ registerCommand: () => {} });
+  const pi = makeExtensionAPI({ registerCommand: () => {} });
   const state: AdapterState = {
     enabled: false,
     cwd: process.cwd(),
@@ -53,7 +48,9 @@ test("a subagent child load leaves the main session's Codex preferences provider
   let inChild = false;
   withChildRegistry(
     () => inChild,
-    (cleanup) => t.after(cleanup),
+    (cleanup) => {
+      t.after(cleanup);
+    },
   );
 
   Reflect.deleteProperty(globalThis, CODEX_PREFERENCES_PROVIDER_SYMBOL);

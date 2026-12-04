@@ -1,3 +1,4 @@
+import { nonEmptyString } from "./value-guards.ts";
 import {
   closeSync,
   existsSync,
@@ -157,7 +158,7 @@ function isString(value: ConfigValue | undefined): value is string {
 }
 
 function normalizeEnabled(value: ConfigValue | undefined, fallback: boolean): boolean {
-  return value === true ? true : value === false ? false : fallback;
+  return value === true || value === false ? value : fallback;
 }
 
 function normalizePositiveNumber(value: ConfigValue | undefined, fallback: number): number {
@@ -168,9 +169,12 @@ function normalizePositiveNumber(value: ConfigValue | undefined, fallback: numbe
 function expandPath(value: string): string {
   let expanded = value;
   if (expanded.startsWith("~/") || expanded === "~") {
-    expanded = expanded.replace(/^~/, process.env.HOME || process.env.USERPROFILE || "");
+    expanded = expanded.replace(
+      /^~/,
+      nonEmptyString(process.env.HOME) ?? nonEmptyString(process.env.USERPROFILE) ?? "",
+    );
   }
-  expanded = expanded.replace(/\$([A-Z_][A-Z0-9_]*)/gi, (match, varName) => {
+  expanded = expanded.replace(/\$([A-Z_][A-Z0-9_]*)/gi, (match: string, varName: string) => {
     return process.env[varName] ?? match;
   });
   return expanded;
@@ -240,57 +244,72 @@ const NON_CODE_SEGMENTS = new Set([
   "insights",
 ]);
 
-export function parseGitHubUrl(url: string): GitHubUrlInfo | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
+const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
-  const host = parsed.hostname.toLowerCase();
-  if (host !== "github.com" && host !== "www.github.com") return null;
-
+function decodedPathSegments(pathname: string): string[] | null {
   const segments: string[] = [];
-  for (const segment of parsed.pathname.split("/").filter(Boolean)) {
+  for (const segment of pathname.split("/").filter(Boolean)) {
     try {
       segments.push(decodeURIComponent(segment));
     } catch {
       return null;
     }
   }
-  if (segments.length < 2) return null;
+  return segments;
+}
 
-  const owner = segments[0];
-  const repo = segments[1].replace(/\.git$/, "");
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner)) return null;
-  if (owner.includes("--")) return null;
-  if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === "." || repo === "..") return null;
+function isValidOwner(owner: string): boolean {
+  return GITHUB_OWNER_PATTERN.test(owner) && !owner.includes("--");
+}
 
-  if (NON_CODE_SEGMENTS.has(segments[2]?.toLowerCase())) return null;
+function isValidRepo(repo: string): boolean {
+  return GITHUB_REPO_PATTERN.test(repo) && repo !== "." && repo !== "..";
+}
 
-  if (segments.length === 2) {
-    return { owner, repo, refIsFullSha: false, type: "root" };
+function isValidRef(ref: string): boolean {
+  return ref.length > 0 && ref.length <= 1024 && !hasAsciiControlCharacter(ref);
+}
+
+function githubHostPath(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
   }
+  const host = parsed.hostname.toLowerCase();
+  return host === "github.com" || host === "www.github.com" ? parsed.pathname : null;
+}
 
+function parseRefLocation(owner: string, repo: string, segments: string[]): GitHubUrlInfo | null {
   const action = segments[2];
   if (action !== "blob" && action !== "tree") return null;
   if (segments.length < 4) return null;
-
   const ref = segments[3];
-  if (ref.length === 0 || ref.length > 1024 || hasAsciiControlCharacter(ref)) return null;
-  const refIsFullSha = /^[0-9a-f]{40}$/.test(ref);
-  const pathParts = segments.slice(4);
-  const path = pathParts.length > 0 ? pathParts.join("/") : "";
-
+  if (!isValidRef(ref)) return null;
   return {
     owner,
     repo,
     ref,
-    refIsFullSha,
-    path,
+    refIsFullSha: /^[0-9a-f]{40}$/.test(ref),
+    path: segments.slice(4).join("/"),
     type: action,
   };
+}
+
+export function parseGitHubUrl(url: string): GitHubUrlInfo | null {
+  const pathname = githubHostPath(url);
+  if (pathname === null) return null;
+  const segments = decodedPathSegments(pathname);
+  if (!segments || segments.length < 2) return null;
+
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/, "");
+  if (!isValidOwner(owner) || !isValidRepo(repo)) return null;
+  if (NON_CODE_SEGMENTS.has(segments[2]?.toLowerCase())) return null;
+  if (segments.length === 2) return { owner, repo, refIsFullSha: false, type: "root" };
+  return parseRefLocation(owner, repo, segments);
 }
 
 function cacheKey(owner: string, repo: string, ref?: string): string {
@@ -405,10 +424,16 @@ function execClone(
       windowsHide: true,
     });
 
-    child.once("error", () => finish(false));
-    child.once("close", (code) => finish(code === 0));
+    child.once("error", () => {
+      finish(false);
+    });
+    child.once("close", (code) => {
+      finish(code === 0);
+    });
 
-    timeout = setTimeout(() => terminateProcessTree(child), timeoutMs);
+    timeout = setTimeout(() => {
+      terminateProcessTree(child);
+    }, timeoutMs);
     timeout.unref();
 
     if (signal) {
@@ -627,130 +652,213 @@ function readReadme(localPath: string): string | null {
   return null;
 }
 
+const EXPLORE_HINT = "Use `read` and `bash` tools at the path above to explore further.";
+
+function missingPathLines(localPath: string, path: string): string[] {
+  return [
+    `Path \`${path}\` not found in clone. Showing repository root instead.`,
+    "",
+    "## Structure",
+    buildTree(localPath),
+  ];
+}
+
+function rootContentLines(localPath: string): string[] {
+  const tree = buildTree(localPath);
+  const readme = readReadme(localPath);
+  const readmeLines = readme ? ["## README.md", readme, ""] : [];
+  return ["## Structure", tree, "", ...readmeLines, EXPLORE_HINT];
+}
+
+function treeContentLines(localPath: string, dirPath: string): string[] {
+  const fullDirPath = resolveWithinRepo(localPath, dirPath);
+  const listing =
+    !fullDirPath || !existsSync(fullDirPath)
+      ? missingPathLines(localPath, dirPath)
+      : [`## ${dirPath || "/"}`, buildDirListing(localPath, dirPath)];
+  return [...listing, "", EXPLORE_HINT];
+}
+
+function fileTextLines(fullFilePath: string, filePath: string): string[] {
+  const content = readTextFile(fullFilePath);
+  if (content === null) {
+    return [`Could not read \`${filePath}\` as UTF-8 text.`, "", EXPLORE_HINT];
+  }
+  const body =
+    content.length > MAX_INLINE_FILE_CHARS
+      ? [
+          content.slice(0, MAX_INLINE_FILE_CHARS),
+          "",
+          `[File truncated at 100K chars. Full file: ${fullFilePath}]`,
+        ]
+      : [content];
+  return [`## ${filePath}`, ...body, "", EXPLORE_HINT];
+}
+
+function blobContentLines(localPath: string, filePath: string): string[] {
+  const fullFilePath = resolveWithinRepo(localPath, filePath);
+  if (!fullFilePath || !existsSync(fullFilePath)) {
+    return [...missingPathLines(localPath, filePath), "", EXPLORE_HINT];
+  }
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(fullFilePath);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    return [`Could not inspect \`${filePath}\`: ${message}`, "", EXPLORE_HINT];
+  }
+  if (stat.isDirectory()) {
+    return [`## ${filePath || "/"}`, buildDirListing(localPath, filePath), "", EXPLORE_HINT];
+  }
+  if (isBinaryFile(fullFilePath)) {
+    const ext = extname(filePath).replace(".", "");
+    return [
+      `## ${filePath}`,
+      `Binary file (${ext}, ${formatFileSize(stat.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`,
+    ];
+  }
+  return fileTextLines(fullFilePath, filePath);
+}
+
+function contentLinesFor(localPath: string, info: GitHubUrlInfo): string[] {
+  if (info.type === "root") return rootContentLines(localPath);
+  if (info.type === "tree") return treeContentLines(localPath, info.path ?? "");
+  return blobContentLines(localPath, info.path ?? "");
+}
+
 function generateContent(localPath: string, info: GitHubUrlInfo): string {
-  const lines: string[] = [];
-  lines.push(`Repository cloned to: ${localPath}`);
-  lines.push("");
+  return [`Repository cloned to: ${localPath}`, "", ...contentLinesFor(localPath, info)].join("\n");
+}
 
-  if (info.type === "root") {
-    lines.push("## Structure");
-    lines.push(buildTree(localPath));
-    lines.push("");
-
-    const readme = readReadme(localPath);
-    if (readme) {
-      lines.push("## README.md");
-      lines.push(readme);
-      lines.push("");
-    }
-
-    lines.push("Use `read` and `bash` tools at the path above to explore further.");
-    return lines.join("\n");
-  }
-
-  if (info.type === "tree") {
-    const dirPath = info.path || "";
-    const fullDirPath = resolveWithinRepo(localPath, dirPath);
-
-    if (!fullDirPath || !existsSync(fullDirPath)) {
-      lines.push(`Path \`${dirPath}\` not found in clone. Showing repository root instead.`);
-      lines.push("");
-      lines.push("## Structure");
-      lines.push(buildTree(localPath));
-    } else {
-      lines.push(`## ${dirPath || "/"}`);
-      lines.push(buildDirListing(localPath, dirPath));
-    }
-
-    lines.push("");
-    lines.push("Use `read` and `bash` tools at the path above to explore further.");
-    return lines.join("\n");
-  }
-
-  if (info.type === "blob") {
-    const filePath = info.path || "";
-    const fullFilePath = resolveWithinRepo(localPath, filePath);
-
-    if (!fullFilePath || !existsSync(fullFilePath)) {
-      lines.push(`Path \`${filePath}\` not found in clone. Showing repository root instead.`);
-      lines.push("");
-      lines.push("## Structure");
-      lines.push(buildTree(localPath));
-      lines.push("");
-      lines.push("Use `read` and `bash` tools at the path above to explore further.");
-      return lines.join("\n");
-    }
-
-    let stat: ReturnType<typeof statSync>;
-    try {
-      stat = statSync(fullFilePath);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      lines.push(`Could not inspect \`${filePath}\`: ${message}`);
-      lines.push("");
-      lines.push("Use `read` and `bash` tools at the path above to explore further.");
-      return lines.join("\n");
-    }
-
-    if (stat.isDirectory()) {
-      lines.push(`## ${filePath || "/"}`);
-      lines.push(buildDirListing(localPath, filePath));
-      lines.push("");
-      lines.push("Use `read` and `bash` tools at the path above to explore further.");
-      return lines.join("\n");
-    }
-
-    if (isBinaryFile(fullFilePath)) {
-      const ext = extname(filePath).replace(".", "");
-      lines.push(`## ${filePath}`);
-      lines.push(
-        `Binary file (${ext}, ${formatFileSize(stat.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`,
-      );
-      return lines.join("\n");
-    }
-
-    const content = readTextFile(fullFilePath);
-    if (content === null) {
-      lines.push(`Could not read \`${filePath}\` as UTF-8 text.`);
-      lines.push("");
-      lines.push("Use `read` and `bash` tools at the path above to explore further.");
-      return lines.join("\n");
-    }
-    lines.push(`## ${filePath}`);
-
-    if (content.length > MAX_INLINE_FILE_CHARS) {
-      lines.push(content.slice(0, MAX_INLINE_FILE_CHARS));
-      lines.push("");
-      lines.push(`[File truncated at 100K chars. Full file: ${fullFilePath}]`);
-    } else {
-      lines.push(content);
-    }
-
-    lines.push("");
-    lines.push("Use `read` and `bash` tools at the path above to explore further.");
-    return lines.join("\n");
-  }
-
-  return lines.join("\n");
+function clonedContent(url: string, localPath: string, info: GitHubUrlInfo): ExtractedContent {
+  const title = info.path
+    ? `${info.owner}/${info.repo} - ${info.path}`
+    : `${info.owner}/${info.repo}`;
+  return { url, title, content: generateContent(localPath, info), error: null };
 }
 
 async function awaitCachedClone(
   cached: CachedClone,
   url: string,
-  owner: string,
-  repo: string,
   info: GitHubUrlInfo,
   signal?: AbortSignal,
 ): Promise<ExtractedContent | null> {
   if (signal?.aborted) return null;
   const result = await cached.clonePromise;
   if (signal?.aborted) return null;
-  if (result) {
-    const content = generateContent(result, info);
-    const title = info.path ? `${owner}/${repo} - ${info.path}` : `${owner}/${repo}`;
-    return { url, title, content, error: null };
+  if (result) return clonedContent(url, result, info);
+  return fetchViaApi(url, info.owner, info.repo, info);
+}
+
+type RepoSizeGate = { proceed: true } | { proceed: false; result: ExtractedContent | null };
+
+function abortedExtraction(activityId: string): null {
+  activityMonitor.logComplete(activityId, 0);
+  return null;
+}
+
+async function settleWithApiFallback(
+  url: string,
+  info: GitHubUrlInfo,
+  activityId: string,
+  failureReason: string,
+  sizeNote?: string,
+): Promise<ExtractedContent | null> {
+  const apiView = await fetchViaApi(url, info.owner, info.repo, info, sizeNote);
+  if (apiView) activityMonitor.logComplete(activityId, 200);
+  else activityMonitor.logError(activityId, failureReason);
+  return apiView;
+}
+
+async function repoSizeGate(
+  url: string,
+  info: GitHubUrlInfo,
+  config: GitHubCloneConfig,
+  activityId: string,
+  signal: AbortSignal | undefined,
+): Promise<RepoSizeGate> {
+  const sizeKB = await checkRepoSize(info.owner, info.repo);
+  if (signal?.aborted) return { proceed: false, result: abortedExtraction(activityId) };
+  if (sizeKB === null) return { proceed: true };
+  const sizeMB = sizeKB / 1024;
+  if (sizeMB <= config.maxRepoSizeMB) return { proceed: true };
+  const sizeNote =
+    `Note: Repository is ${Math.round(sizeMB)}MB (threshold: ${config.maxRepoSizeMB}MB). ` +
+    `Showing API-fetched content instead of full clone. Ask the user if they'd like to clone the full repo -- ` +
+    `if yes, call fetch_content again with the same URL and add force_clone: true to the params.`;
+  const result = await settleWithApiFallback(
+    url,
+    info,
+    activityId,
+    "api fallback unavailable for oversized repository",
+    sizeNote,
+  );
+  return { proceed: false, result };
+}
+
+async function awaitCachedCloneWithActivity(
+  cached: CachedClone,
+  url: string,
+  info: GitHubUrlInfo,
+  activityId: string,
+  signal: AbortSignal | undefined,
+): Promise<ExtractedContent | null> {
+  const cachedResult = await awaitCachedClone(cached, url, info, signal);
+  if (signal?.aborted) activityMonitor.logComplete(activityId, 0);
+  else if (cachedResult) activityMonitor.logComplete(activityId, 200);
+  else activityMonitor.logError(activityId, "clone failed");
+  return cachedResult;
+}
+
+async function cloneAndRender(
+  url: string,
+  info: GitHubUrlInfo,
+  config: GitHubCloneConfig,
+  activityId: string,
+  signal: AbortSignal | undefined,
+): Promise<ExtractedContent | null> {
+  const destination = cloneDestination(config, info.owner, info.repo, info.ref);
+  if (!destination) {
+    return settleWithApiFallback(url, info, activityId, "invalid clone destination");
   }
-  return fetchViaApi(url, owner, repo, info);
+  const key = cacheKey(info.owner, info.repo, info.ref);
+  const clonePromise = cloneRepo(info.owner, info.repo, info.ref, config, destination, signal);
+  cloneCache.set(key, { destination, clonePromise });
+
+  const result = await clonePromise;
+  if (signal?.aborted) {
+    if (!result) cloneCache.delete(key);
+    return abortedExtraction(activityId);
+  }
+  if (!result) {
+    cloneCache.delete(key);
+    return settleWithApiFallback(url, info, activityId, "clone and API fallback failed");
+  }
+  activityMonitor.logComplete(activityId, 200);
+  return clonedContent(url, result, info);
+}
+
+async function extractClonedRepository(
+  url: string,
+  info: GitHubUrlInfo,
+  config: GitHubCloneConfig,
+  forceClone: boolean | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ExtractedContent | null> {
+  const activityId = activityMonitor.logStart({
+    type: "fetch",
+    url: `github.com/${info.owner}/${info.repo}`,
+  });
+  if (!forceClone) {
+    const gate = await repoSizeGate(url, info, config, activityId, signal);
+    if (!gate.proceed) return gate.result;
+  }
+  if (signal?.aborted) return abortedExtraction(activityId);
+  const cachedAfterSizeCheck = cloneCache.get(cacheKey(info.owner, info.repo, info.ref));
+  if (cachedAfterSizeCheck) {
+    return awaitCachedCloneWithActivity(cachedAfterSizeCheck, url, info, activityId, signal);
+  }
+  return cloneAndRender(url, info, config, activityId, signal);
 }
 
 export async function extractGitHub(
@@ -759,121 +867,19 @@ export async function extractGitHub(
   forceClone?: boolean,
 ): Promise<ExtractedContent | null> {
   const info = parseGitHubUrl(url);
-  if (!info) return null;
-
-  if (signal?.aborted) return null;
+  if (!info || signal?.aborted) return null;
 
   const config = loadGitHubConfig();
   if (!config.enabled) return null;
 
-  const { owner, repo } = info;
-  const key = cacheKey(owner, repo, info.ref);
-
-  const cached = cloneCache.get(key);
-  if (cached) return awaitCachedClone(cached, url, owner, repo, info, signal);
+  const cached = cloneCache.get(cacheKey(info.owner, info.repo, info.ref));
+  if (cached) return awaitCachedClone(cached, url, info, signal);
 
   if (info.refIsFullSha) {
-    if (signal?.aborted) return null;
     const sizeNote = `Note: Commit SHA URLs use the GitHub API instead of cloning.`;
-    return fetchViaApi(url, owner, repo, info, sizeNote);
+    return fetchViaApi(url, info.owner, info.repo, info, sizeNote);
   }
-
-  const activityId = activityMonitor.logStart({
-    type: "fetch",
-    url: `github.com/${owner}/${repo}`,
-  });
-
-  if (!forceClone) {
-    const sizeKB = await checkRepoSize(owner, repo);
-    if (signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      return null;
-    }
-    if (sizeKB !== null) {
-      const sizeMB = sizeKB / 1024;
-      if (sizeMB > config.maxRepoSizeMB) {
-        if (signal?.aborted) {
-          activityMonitor.logComplete(activityId, 0);
-          return null;
-        }
-        const sizeNote =
-          `Note: Repository is ${Math.round(sizeMB)}MB (threshold: ${config.maxRepoSizeMB}MB). ` +
-          `Showing API-fetched content instead of full clone. Ask the user if they'd like to clone the full repo -- ` +
-          `if yes, call fetch_content again with the same URL and add force_clone: true to the params.`;
-        const apiView = await fetchViaApi(url, owner, repo, info, sizeNote);
-        if (apiView) {
-          activityMonitor.logComplete(activityId, 200);
-          return apiView;
-        }
-        activityMonitor.logError(activityId, "api fallback unavailable for oversized repository");
-        return null;
-      }
-    }
-  }
-
-  if (signal?.aborted) {
-    activityMonitor.logComplete(activityId, 0);
-    return null;
-  }
-
-  const cachedAfterSizeCheck = cloneCache.get(key);
-  if (cachedAfterSizeCheck) {
-    const cachedResult = await awaitCachedClone(
-      cachedAfterSizeCheck,
-      url,
-      owner,
-      repo,
-      info,
-      signal,
-    );
-    if (signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-    } else if (cachedResult) {
-      activityMonitor.logComplete(activityId, 200);
-    } else {
-      activityMonitor.logError(activityId, "clone failed");
-    }
-    return cachedResult;
-  }
-
-  const destination = cloneDestination(config, owner, repo, info.ref);
-  if (!destination) {
-    const apiFallback = await fetchViaApi(url, owner, repo, info);
-    if (apiFallback) activityMonitor.logComplete(activityId, 200);
-    else activityMonitor.logError(activityId, "invalid clone destination");
-    return apiFallback;
-  }
-  const clonePromise = cloneRepo(owner, repo, info.ref, config, destination, signal);
-  cloneCache.set(key, { destination, clonePromise });
-
-  const result = await clonePromise;
-  if (signal?.aborted) {
-    if (!result) cloneCache.delete(key);
-    activityMonitor.logComplete(activityId, 0);
-    return null;
-  }
-
-  if (!result) {
-    cloneCache.delete(key);
-    if (signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      return null;
-    }
-
-    const apiFallback = await fetchViaApi(url, owner, repo, info);
-    if (apiFallback) {
-      activityMonitor.logComplete(activityId, 200);
-      return apiFallback;
-    }
-
-    activityMonitor.logError(activityId, "clone and API fallback failed");
-    return null;
-  }
-
-  activityMonitor.logComplete(activityId, 200);
-  const content = generateContent(result, info);
-  const title = info.path ? `${owner}/${repo} - ${info.path}` : `${owner}/${repo}`;
-  return { url, title, content, error: null };
+  return extractClonedRepository(url, info, config, forceClone, signal);
 }
 
 export function clearCloneCache(): void {

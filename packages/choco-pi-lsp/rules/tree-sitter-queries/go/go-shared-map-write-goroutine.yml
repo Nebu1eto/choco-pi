@@ -20,9 +20,10 @@ query: |
     (call_expression
       function: (func_literal
         body: (block
-          (assignment_statement
-            left: (expression_list (index_expression) @MAPWRITE)
-            right: (expression_list (_) @VALUE))))
+          (statement_list
+            (assignment_statement
+              left: (expression_list (index_expression) @MAPWRITE)
+              right: (expression_list (_) @VALUE)))))
       arguments: (argument_list) @ARGS))
 
 metavars:

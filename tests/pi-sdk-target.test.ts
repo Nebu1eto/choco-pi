@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
+import { compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import {
   PI_SDK_RANGE,
   isSupportedPiVersion,
 } from "../profile/skills/check/scripts/check-harness.ts";
+import { parseJsonAs } from "./helpers/runtime-load.ts";
 
-interface PackageManifest {
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  peerDependencies?: Record<string, string>;
-  optionalDependencies?: Record<string, string>;
-}
+const PackageManifestSchema = obj(
+  {
+    dependencies: opt(map(str())),
+    devDependencies: opt(map(str())),
+    peerDependencies: opt(map(str())),
+    optionalDependencies: opt(map(str())),
+  },
+  { open: true },
+);
+const PackageManifest = compile(PackageManifestSchema);
+type Manifest = Static<typeof PackageManifestSchema>;
 
 const ROOT = new URL("../", import.meta.url);
 const RANGE = "~1.8.0";
@@ -23,34 +30,45 @@ const PACKAGE_PATHS = [
     .map((entry) => `packages/${entry.name}/`),
 ];
 
+function sdkKey(name: string): string {
+  return `@earendil-works/${name}`;
+}
+
+function assertDeclaredSdkUsesRange(path: string, manifest: Manifest): void {
+  const sections = [
+    manifest.dependencies,
+    manifest.devDependencies,
+    manifest.peerDependencies,
+    manifest.optionalDependencies,
+  ];
+  for (const section of sections) {
+    for (const name of SDK_NAMES) {
+      const version = section?.[sdkKey(name)];
+      if (version !== undefined) assert.equal(version, RANGE, `${path}${name}`);
+    }
+  }
+}
+
+function assertRootDeclaresEverySdk(manifest: Manifest): void {
+  for (const name of SDK_NAMES) {
+    const declared =
+      manifest.dependencies?.[sdkKey(name)] ?? manifest.devDependencies?.[sdkKey(name)];
+    assert.equal(declared, RANGE, name);
+  }
+  for (const name of ["pi-coding-agent", "pi-schema"]) {
+    assert.equal(manifest.dependencies?.[sdkKey(name)], RANGE, `runtime ${name}`);
+  }
+}
+
 test("every direct Pi SDK contract declares the harness patch range", async () => {
   assert.equal(PI_SDK_RANGE, RANGE, "readiness range");
   for (const path of PACKAGE_PATHS) {
-    const manifest: PackageManifest = JSON.parse(
+    const manifest = parseJsonAs(
+      PackageManifest,
       await readFile(new URL(`${path}package.json`, ROOT), "utf8"),
     );
-    for (const section of [
-      manifest.dependencies,
-      manifest.devDependencies,
-      manifest.peerDependencies,
-      manifest.optionalDependencies,
-    ]) {
-      for (const name of SDK_NAMES) {
-        const version = section?.[`@earendil-works/${name}`];
-        if (version !== undefined) assert.equal(version, RANGE, `${path}${name}`);
-      }
-    }
-    if (path === "") {
-      for (const name of SDK_NAMES) {
-        const declared =
-          manifest.dependencies?.[`@earendil-works/${name}`] ??
-          manifest.devDependencies?.[`@earendil-works/${name}`];
-        assert.equal(declared, RANGE, name);
-      }
-      for (const name of ["pi-coding-agent", "pi-schema"]) {
-        assert.equal(manifest.dependencies?.[`@earendil-works/${name}`], RANGE, `runtime ${name}`);
-      }
-    }
+    assertDeclaredSdkUsesRange(path, manifest);
+    if (path === "") assertRootDeclaresEverySdk(manifest);
   }
 });
 
@@ -65,7 +83,8 @@ test("every frozen lock resolves only supported SDK releases", async () => {
         /@earendil-works\/(?:pi-ai|pi-agent-core|pi-codemode|pi-coding-agent|pi-mcp|pi-tui|pi-telemetry|chord)@([^\s'"():]+)/g,
       ),
     ];
-    const manifest: PackageManifest = JSON.parse(
+    const manifest = parseJsonAs(
+      PackageManifest,
       await readFile(new URL(`${path}package.json`, ROOT), "utf8"),
     );
     const declaresSdk = [

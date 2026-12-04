@@ -1,4 +1,5 @@
 import type { ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { promiseFrom } from "../../src/promise-from.ts";
 
 type ToolCallOutcome = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
 
@@ -40,23 +41,33 @@ export function toolContext(
     get signal() {
       return base.signal;
     },
-    abort: () => base.abort(),
+    abort: () => {
+      base.abort();
+    },
     hasPendingMessages: () => base.hasPendingMessages(),
-    shutdown: () => base.shutdown(),
+    shutdown: () => {
+      base.shutdown();
+    },
     getContextUsage: () => base.getContextUsage(),
-    compact: (options) => base.compact(options),
+    compact: (options) => {
+      base.compact(options);
+    },
     getSystemPrompt: () => base.getSystemPrompt(),
     tools: [],
-    async executeTool(name): Promise<ToolCallOutcome> {
-      nestedCalls += 1;
-      return {
-        toolCall: { type: "toolCall", id: `${toolCallId}/${nestedCalls}`, name, arguments: {} },
-        result: {
-          content: [{ type: "text", text: "Nested tool calls are not available in this context" }],
-          details: {},
-        },
-        isError: true,
-      };
+    executeTool(name): Promise<ToolCallOutcome> {
+      return promiseFrom(() => {
+        nestedCalls += 1;
+        return {
+          toolCall: { type: "toolCall", id: `${toolCallId}/${nestedCalls}`, name, arguments: {} },
+          result: {
+            content: [
+              { type: "text", text: "Nested tool calls are not available in this context" },
+            ],
+            details: {},
+          },
+          isError: true,
+        };
+      });
     },
   };
 }

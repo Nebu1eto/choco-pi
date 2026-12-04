@@ -154,7 +154,7 @@ export function getCachedRules(ruleDir: string, severityFilter?: "error"): YamlR
 
   const cache = severityFilter === "error" ? blockingRulesCache : rulesCache;
   const cached = cache.get(ruleDir);
-  if (cached && cached.mtime === currentMtime) {
+  if (cached?.mtime === currentMtime) {
     return cached.rules;
   }
 
@@ -225,8 +225,8 @@ export function isOverlyBroadPattern(pattern: string | YamlRichPattern | undefin
 
 export function isValidCondition(condition: YamlRuleCondition | undefined): boolean {
   if (!condition) return false;
-  if (condition.all !== undefined && condition.all.length === 0) return false;
-  if (condition.any !== undefined && condition.any.length === 0) return false;
+  if (condition.all?.length === 0) return false;
+  if (condition.any?.length === 0) return false;
   if (isOverlyBroadPattern(condition.pattern)) return false;
   return true;
 }
@@ -234,14 +234,14 @@ export function isValidCondition(condition: YamlRuleCondition | undefined): bool
 export function isStructuredRule(rule: YamlRule): boolean {
   if (!rule.rule) return false;
   const hasRichPattern = isYamlRichPattern(rule.rule.pattern);
-  return !!(
-    hasRichPattern ||
-    rule.rule.has ||
-    rule.rule.any ||
-    rule.rule.all ||
-    rule.rule.not ||
-    rule.rule.regex
-  );
+  return [
+    hasRichPattern,
+    rule.rule.has,
+    rule.rule.any,
+    rule.rule.all,
+    rule.rule.not,
+    rule.rule.regex,
+  ].some(Boolean);
 }
 
 export function calculateRuleComplexity(condition: YamlRuleCondition | undefined): number {

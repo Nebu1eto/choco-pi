@@ -1,4 +1,4 @@
-import { type LspBoundaryValue } from "./runtime-guards.ts";
+import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import { logExtension } from "./extension-log.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
 import { logBusEvent } from "./bus-events-logger.ts";
@@ -95,8 +95,8 @@ export function _resetForTests(): void {
 
 function emitLensEvent(eventName: LensEventName, payload: LspBoundaryValue): void {
   setImmediate(() => {
-    // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-    const rawCwd = (payload as { cwd?: string }).cwd ?? process.cwd();
+    const payloadCwd = readObjectProperty(payload, "cwd");
+    const rawCwd = isString(payloadCwd) ? payloadCwd : process.cwd();
     const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
       event: eventName,
       cwd: normalizeFilePath(rawCwd),

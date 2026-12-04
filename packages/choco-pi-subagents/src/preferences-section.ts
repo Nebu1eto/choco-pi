@@ -1,8 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SettingItem } from "@earendil-works/pi-tui";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { MAX_CONCURRENT_SANITY_CAP, SUBAGENT_DEPTH_CEILING } from "./limits.ts";
-import { GRACE_TURNS_CEILING, MAX_TURNS_CEILING } from "./settings.ts";
+import { GRACE_TURNS_CEILING, MAX_TURNS_CEILING, type SubagentSettingKey } from "./settings.ts";
 import type { AgentMentionMode, JoinMode, WidgetMode } from "./types.ts";
+
+const AGENT_MENTION_NOTICES = {
+  off: "Agent mentions disabled",
+  model: "Agent mentions on — a conversation clone starts a mentioned agent off-screen",
+  direct: "Agent mentions on — a mentioned agent starts here, with no model call",
+} satisfies Record<AgentMentionMode, string>;
 
 export const SUBAGENTS_PREFERENCES_PROVIDER_SYMBOL = Symbol.for(
   "choco-pi.subagents-preferences-provider",
@@ -58,7 +65,7 @@ export interface SubagentSettingsController {
   setRememberAgents: (value: boolean) => void;
   getWidgetMode: () => WidgetMode;
   setWidgetMode: (value: WidgetMode) => void;
-  notifyApplied: (message: string) => void;
+  notifyApplied: (setting: SubagentSettingKey, message: string) => void;
   notifyInfo: (message: string) => void;
 }
 
@@ -127,6 +134,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_CONCURRENT_SANITY_CAP) return;
       controller.setMaxConcurrent(parsed);
       controller.notifyApplied(
+        "maxConcurrent",
         parsed === 0 ? "Max concurrency set to unlimited" : `Max concurrency set to ${parsed}`,
       );
     },
@@ -144,6 +152,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_TURNS_CEILING) return;
       controller.setDefaultMaxTurns(parsed === 0 ? undefined : parsed);
       controller.notifyApplied(
+        "defaultMaxTurns",
         parsed === 0 ? "Default max turns set to unlimited" : `Default max turns set to ${parsed}`,
       );
     },
@@ -160,7 +169,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       const parsed = Number(value);
       if (!Number.isInteger(parsed) || parsed < 1 || parsed > GRACE_TURNS_CEILING) return;
       controller.setGraceTurns(parsed);
-      controller.notifyApplied(`Grace turns set to ${parsed}`);
+      controller.notifyApplied("graceTurns", `Grace turns set to ${parsed}`);
     },
   },
   {
@@ -177,6 +186,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > SUBAGENT_DEPTH_CEILING) return;
       controller.setMaxSubagentDepth(parsed);
       controller.notifyApplied(
+        "maxSubagentDepth",
         parsed <= 1
           ? "Nested delegation disabled"
           : `Nested depth set to ${parsed}. Applies to agents started from now on.`,
@@ -192,7 +202,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       if (value !== "smart" && value !== "async" && value !== "group") return;
       controller.setDefaultJoinMode(value);
-      controller.notifyApplied(`Default join mode set to ${value}`);
+      controller.notifyApplied("defaultJoinMode", `Default join mode set to ${value}`);
     },
   },
   {
@@ -211,6 +221,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       controller.setSchedulingEnabled(enabled);
       if (!enabled) controller.stopScheduler();
       controller.notifyApplied(
+        "schedulingEnabled",
         `Scheduling ${enabled ? "enabled" : "disabled"}. Tool spec change takes effect on next pi session.`,
       );
     },
@@ -224,7 +235,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       const enabled = value === "on";
       controller.setScopeModelsEnabled(enabled);
-      controller.notifyApplied(`Scope models ${enabled ? "enabled" : "disabled"}`);
+      controller.notifyApplied("scopeModels", `Scope models ${enabled ? "enabled" : "disabled"}`);
     },
   },
   {
@@ -238,6 +249,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       const enabled = value === "on";
       controller.setStrictAgentFiles(enabled);
       controller.notifyApplied(
+        "strictAgentFiles",
         `Strict agent files ${enabled ? "enabled" : "disabled"}. Takes effect on next pi session.`,
       );
     },
@@ -253,6 +265,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       const enabled = value === "on";
       controller.setDisableDefaultAgents(enabled);
       controller.notifyApplied(
+        "disableDefaultAgents",
         `Default agents ${enabled ? "disabled" : "enabled"}. Tool spec change takes effect on next pi session.`,
       );
     },
@@ -269,6 +282,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       controller.setFallbackSubagent(value);
       controller.notifyApplied(
+        "fallbackSubagent",
         value === controller.noFallbackValue
           ? "Unknown or disabled agent types will now be rejected"
           : `Unknown agent types will fall back to ${value}`,
@@ -285,7 +299,10 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       const enabled = value === "on";
       controller.setOutputTranscriptDefault(enabled);
-      controller.notifyApplied(`Output transcript ${enabled ? "enabled" : "disabled"} by default`);
+      controller.notifyApplied(
+        "outputTranscript",
+        `Output transcript ${enabled ? "enabled" : "disabled"} by default`,
+      );
     },
   },
   {
@@ -299,6 +316,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
       const enabled = value === "on";
       controller.setWorktreeIsolationEnabled(enabled);
       controller.notifyApplied(
+        "worktreeIsolation",
         `Worktree isolation ${enabled ? "enabled" : "disabled"}. Tool parameter updates on next pi session.`,
       );
     },
@@ -313,7 +331,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       const enabled = value === "on";
       controller.setFleetViewEnabled(enabled);
-      controller.notifyApplied(`Fleet view ${enabled ? "enabled" : "disabled"}`);
+      controller.notifyApplied("fleetView", `Fleet view ${enabled ? "enabled" : "disabled"}`);
     },
   },
   {
@@ -326,13 +344,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       const mode: AgentMentionMode = value === "direct" || value === "off" ? value : "model";
       controller.setAgentMentionMode(mode);
-      controller.notifyApplied(
-        mode === "off"
-          ? "Agent mentions disabled"
-          : mode === "model"
-            ? "Agent mentions on — a conversation clone starts a mentioned agent off-screen"
-            : "Agent mentions on — a mentioned agent starts here, with no model call",
-      );
+      controller.notifyApplied("agentMentions", AGENT_MENTION_NOTICES[mode]);
     },
   },
   {
@@ -345,7 +357,10 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       const enabled = value === "on";
       controller.setRememberAgents(enabled);
-      controller.notifyApplied(`Remember agents ${enabled ? "enabled" : "disabled"}`);
+      controller.notifyApplied(
+        "rememberAgents",
+        `Remember agents ${enabled ? "enabled" : "disabled"}`,
+      );
     },
   },
   {
@@ -358,7 +373,7 @@ export const SUBAGENT_SETTING_DEFINITIONS: readonly SubagentSettingDefinition[] 
     apply: (value, controller) => {
       if (value !== "all" && value !== "background" && value !== "off") return;
       controller.setWidgetMode(value);
-      controller.notifyApplied(`Widget set to ${value}`);
+      controller.notifyApplied("widgetMode", `Widget set to ${value}`);
     },
   },
 ];
@@ -411,8 +426,13 @@ export function buildSubagentPreferencesSection(
 export function registerSubagentPreferencesProvider(
   createController: (ctx: ExtensionContext) => SubagentSettingsController,
 ): (() => void) | undefined {
-  const registeredProvider = () =>
-    Object.getOwnPropertyDescriptor(globalThis, SUBAGENTS_PREFERENCES_PROVIDER_SYMBOL)?.value;
+  const registeredProvider = (): RuntimeValue => {
+    const value: unknown = Object.getOwnPropertyDescriptor(
+      globalThis,
+      SUBAGENTS_PREFERENCES_PROVIDER_SYMBOL,
+    )?.value;
+    return value;
+  };
   if (registeredProvider() !== undefined) return undefined;
 
   const provider: SubagentPreferencesProvider = {

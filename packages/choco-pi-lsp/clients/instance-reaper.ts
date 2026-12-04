@@ -13,6 +13,7 @@ import {
   readInstanceRegistry,
 } from "./instance-registry.ts";
 import { logLatency } from "./latency-logger.ts";
+import { isFiniteNumber, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 const isWindows = process.platform === "win32";
 
@@ -191,10 +192,48 @@ async function findPidsByMarkerWindows(marker: string): Promise<number[]> {
     .filter((n) => Number.isFinite(n) && n > 0);
 }
 
+function digitRunEnd(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && text.charAt(end) >= "0" && text.charAt(end) <= "9") end++;
+  return end;
+}
+
+function blankRunEnd(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && (text.charAt(end) === " " || text.charAt(end) === "\t")) end++;
+  return end;
+}
+
+function isPositivePid(pid: number): boolean {
+  return Number.isFinite(pid) && pid > 0;
+}
+
+function windowsCommandLines(out: string): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const line of out.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const pid = Number(line.slice(0, tab).trim());
+    if (isPositivePid(pid)) map.set(pid, line.slice(tab + 1));
+  }
+  return map;
+}
+
+function posixCommandLines(out: string): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const line of out.split(/\r?\n/)) {
+    const trimmed = line.trimStart();
+    const pidEnd = digitRunEnd(trimmed, 0);
+    if (pidEnd === 0) continue;
+    const pid = Number(trimmed.slice(0, pidEnd));
+    if (isPositivePid(pid)) map.set(pid, trimmed.slice(blankRunEnd(trimmed, pidEnd)));
+  }
+  return map;
+}
+
 async function queryCommandLines(pids: number[]): Promise<Map<number, string>> {
   const valid = [...new Set(pids.filter((p) => Number.isFinite(p) && p > 0))];
-  const map = new Map<number, string>();
-  if (valid.length === 0) return map;
+  if (valid.length === 0) return new Map<number, string>();
   if (isWindows) {
     const filter = valid.map((p) => `ProcessId=${p}`).join(" OR ");
     const psScript =
@@ -206,31 +245,13 @@ async function queryCommandLines(pids: number[]): Promise<Map<number, string>> {
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
     );
-    for (const line of out.split(/\r?\n/)) {
-      const tab = line.indexOf("\t");
-      if (tab <= 0) continue;
-      const pid = Number(line.slice(0, tab).trim());
-      if (Number.isFinite(pid) && pid > 0) map.set(pid, line.slice(tab + 1));
-    }
-    return map;
+    return windowsCommandLines(out);
   }
   const out = await spawnCollectStdout(posixPsPath(), ["-p", valid.join(","), "-o", "pid=,args="], {
     shell: false,
     stdio: ["ignore", "pipe", "ignore"],
   });
-  for (const line of out.split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    if (!trimmed) continue;
-    let i = 0;
-    while (i < trimmed.length && trimmed[i] >= "0" && trimmed[i] <= "9") i++;
-    if (i === 0) continue;
-    const pidStr = trimmed.slice(0, i);
-    let j = i;
-    while (j < trimmed.length && (trimmed[j] === " " || trimmed[j] === "\t")) j++;
-    const pid = Number(pidStr);
-    if (Number.isFinite(pid) && pid > 0) map.set(pid, trimmed.slice(j));
-  }
-  return map;
+  return posixCommandLines(out);
 }
 
 export function buildIdentityMatcher(
@@ -258,8 +279,12 @@ async function killPidTree(pid: number): Promise<void> {
       });
       unrefChildAndPipes(killer);
       await new Promise<void>((resolve) => {
-        killer.once("close", () => resolve());
-        killer.once("error", () => resolve());
+        killer.once("close", () => {
+          resolve();
+        });
+        killer.once("error", () => {
+          resolve();
+        });
       });
     } catch {}
     return;
@@ -311,6 +336,47 @@ export function decideBackstopOrphanReaping(
   return out;
 }
 
+function parseWindowsProcessLine(line: string): OsProcessInfo | undefined {
+  const firstTab = line.indexOf("\t");
+  if (firstTab <= 0) return undefined;
+  const secondTab = line.indexOf("\t", firstTab + 1);
+  if (secondTab <= 0) return undefined;
+  const pid = Number(line.slice(0, firstTab).trim());
+  const parentPid = Number(line.slice(firstTab + 1, secondTab).trim());
+  const command = line.slice(secondTab + 1);
+  return isPositivePid(pid) ? { pid, parentPid, command } : undefined;
+}
+
+function parsePosixProcessLine(line: string): OsProcessInfo | undefined {
+  const trimmed = line.trimStart();
+  const pidEnd = digitRunEnd(trimmed, 0);
+  if (pidEnd === 0) return undefined;
+  const pid = Number(trimmed.slice(0, pidEnd));
+  const rest = trimmed.slice(blankRunEnd(trimmed, pidEnd));
+  const parentPidEnd = digitRunEnd(rest, 0);
+  if (parentPidEnd === 0) return undefined;
+  const parentPid = Number(rest.slice(0, parentPidEnd));
+  const command = rest.slice(blankRunEnd(rest, parentPidEnd));
+  return isPositivePid(pid) ? { pid, parentPid, command } : undefined;
+}
+
+function isManagedCommand(command: string): boolean {
+  const lowerArgs = command.toLowerCase();
+  return MANAGED_BINARY_NAMES.some((name) => lowerArgs.includes(name.toLowerCase()));
+}
+
+function parsedProcesses(
+  out: string,
+  parseLine: (line: string) => OsProcessInfo | undefined,
+): OsProcessInfo[] {
+  const results: OsProcessInfo[] = [];
+  for (const line of out.split(/\r?\n/)) {
+    const info = parseLine(line);
+    if (info) results.push(info);
+  }
+  return results;
+}
+
 async function enumerateManagedProcesses(): Promise<OsProcessInfo[]> {
   if (isWindows) {
     const clauses = MANAGED_BINARY_NAMES.map(
@@ -325,51 +391,22 @@ async function enumerateManagedProcesses(): Promise<OsProcessInfo[]> {
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       { shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
     );
-    const results: OsProcessInfo[] = [];
-    for (const line of out.split(/\r?\n/)) {
-      const firstTab = line.indexOf("\t");
-      if (firstTab <= 0) continue;
-      const secondTab = line.indexOf("\t", firstTab + 1);
-      if (secondTab <= 0) continue;
-      const pid = Number(line.slice(0, firstTab).trim());
-      const parentPid = Number(line.slice(firstTab + 1, secondTab).trim());
-      const command = line.slice(secondTab + 1);
-      if (Number.isFinite(pid) && pid > 0) {
-        results.push({ pid, parentPid, command });
-      }
-    }
-    return results;
+    return parsedProcesses(out, parseWindowsProcessLine);
   }
   const out = await spawnCollectStdout(posixPsPath(), ["-eo", "pid=,ppid=,args="], {
     shell: false,
     stdio: ["ignore", "pipe", "ignore"],
   });
-  const results: OsProcessInfo[] = [];
-  for (const line of out.split(/\r?\n/)) {
-    const trimmed = line.trimStart();
-    if (!trimmed) continue;
-    let i = 0;
-    while (i < trimmed.length && trimmed[i] >= "0" && trimmed[i] <= "9") i++;
-    if (i === 0) continue;
-    const pid = Number(trimmed.slice(0, i));
-    let rest = trimmed.slice(i);
-    let k = 0;
-    while (k < rest.length && (rest[k] === " " || rest[k] === "\t")) k++;
-    rest = rest.slice(k);
-    let j = 0;
-    while (j < rest.length && rest[j] >= "0" && rest[j] <= "9") j++;
-    if (j === 0) continue;
-    const parentPid = Number(rest.slice(0, j));
-    let m = j;
-    while (m < rest.length && (rest[m] === " " || rest[m] === "\t")) m++;
-    const args = rest.slice(m);
-    if (!Number.isFinite(pid) || pid <= 0) continue;
-    const lowerArgs = args.toLowerCase();
-    if (MANAGED_BINARY_NAMES.some((name) => lowerArgs.includes(name.toLowerCase()))) {
-      results.push({ pid, parentPid, command: args });
-    }
+  return parsedProcesses(out, parsePosixProcessLine).filter((info) =>
+    isManagedCommand(info.command),
+  );
+}
+
+async function killMarkerProcesses(marker: string, onKilled: () => void): Promise<void> {
+  for (const pid of await findPidsByMarkerWindows(marker)) {
+    await killPidTree(pid);
+    onKilled();
   }
-  return results;
 }
 
 export async function sweepUntrackedOrphans(): Promise<void> {
@@ -431,12 +468,10 @@ export async function sweepOrphans(): Promise<void> {
 
     for (const search of decision.markerSearches) {
       try {
-        const pids = await findPidsByMarkerWindows(search.marker);
-        for (const pid of pids) {
-          await killPidTree(pid);
+        await killMarkerProcesses(search.marker, () => {
           killedCount++;
           killedServerIds.push(search.serverId);
-        }
+        });
       } catch {}
     }
 
@@ -472,10 +507,13 @@ export async function pruneDeadInstances(deadPids: Set<number>): Promise<void> {
   const target = path.join(getGlobalPiLensDir(), "instances.json");
   try {
     const raw = await fs.promises.readFile(target, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.instances)) return;
-    const remaining = parsed.instances.filter((entry: InstanceEntry) => !deadPids.has(entry.pid));
-    if (remaining.length === parsed.instances.length) return;
+    const parsed: LspBoundaryValue = JSON.parse(raw);
+    if (!isObjectRecord(parsed) || !Array.isArray(parsed.instances)) return;
+    const instances: LspBoundaryValue[] = parsed.instances;
+    const remaining = instances.filter(
+      (entry) => !(isObjectRecord(entry) && isFiniteNumber(entry.pid) && deadPids.has(entry.pid)),
+    );
+    if (remaining.length === instances.length) return;
     await fs.promises.mkdir(getGlobalPiLensDir(), { recursive: true });
     await writeFileAtomicAsync(target, JSON.stringify({ instances: remaining }));
   } catch {}

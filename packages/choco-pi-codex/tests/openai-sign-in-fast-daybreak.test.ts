@@ -157,9 +157,9 @@ test("sk- openai, omitted sign-in, and openai-codex keep the paid priority tier"
 
 test("openai sign-in Daybreak is unavailable with a reason and performs zero fetches", async (t) => {
   let fetches = 0;
-  const counted: typeof fetch = async () => {
+  const counted: typeof fetch = () => {
     fetches++;
-    return Response.json({});
+    return Promise.resolve(Response.json({}));
   };
   t.mock.method(globalThis, "fetch", counted);
   configureCodexDaybreakEntitlementForTest({ fetch: counted });
@@ -191,14 +191,14 @@ test("openai sign-in Daybreak is unavailable with a reason and performs zero fet
     });
     const resolved = await resolveCodexDaybreakTicket(ticket);
     assert.equal(resolved?.outcome, "auth-not-eligible");
-    assert.equal(resolved?.cyber, undefined);
+    assert.equal(resolved.cyber, undefined);
     await probe.bind({
       model: openai,
       sessionManager: { getSessionId: () => sessionId },
       modelRegistry: {
-        getApiKeyAndHeaders: async () => {
+        getApiKeyAndHeaders: () => {
           credentialReads++;
-          return { ok: true, apiKey: signInToken, headers: {} };
+          return Promise.resolve({ ok: true, apiKey: signInToken, headers: {} });
         },
       },
     });

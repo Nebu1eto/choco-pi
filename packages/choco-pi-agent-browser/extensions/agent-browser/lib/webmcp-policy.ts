@@ -1,16 +1,14 @@
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { hasRuntimeType, isRecord, type RuntimeValue } from "./parsing.ts";
+import { isJsonObject, type JsonData, type JsonObject } from "@choco-pi/shared/json";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+
+import { hasRuntimeType } from "./parsing.ts";
 
 export const WEBMCP_PARAMS_MAX_BYTES = 1_048_576;
 const SENSITIVE_KEY =
   /(?:authorization|cookie|credential|password|secret|token|api[-_]?key|private[-_]?key)/i;
-
-export type WebMcpJson = boolean | null | number | string | WebMcpJson[] | WebMcpJsonObject;
-export interface WebMcpJsonObject {
-  [key: string]: WebMcpJson;
-}
 
 export interface WebMcpOwner {
   frame?: string;
@@ -24,40 +22,21 @@ export interface WebMcpInvocationOwnership extends WebMcpOwner {
 }
 
 export interface WebMcpParamsPreflight {
-  params: WebMcpJsonObject;
+  params: JsonObject;
   source: "file" | "inline";
   summary: string;
 }
 
-function parseJsonValue(value: RuntimeValue): WebMcpJson {
-  if (value === null || hasRuntimeType(value, "boolean") || hasRuntimeType(value, "string"))
-    return value;
-  if (hasRuntimeType(value, "number")) {
-    if (!Number.isFinite(value)) throw new Error("WebMCP --params contains a non-finite number.");
-    return value;
-  }
-  if (Array.isArray(value)) return value.map(parseJsonValue);
-  if (!isRecord(value)) throw new Error("WebMCP --params contains an unsupported JSON value.");
-  const parsed: WebMcpJsonObject = {};
-  for (const [key, item] of Object.entries(value)) parsed[key] = parseJsonValue(item);
-  return parsed;
-}
-
-function parseParamsJson(text: string): WebMcpJsonObject {
-  let value: RuntimeValue;
+function parseParamsJson(text: string): JsonObject {
+  let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
     throw new Error("WebMCP --params must contain valid JSON.");
   }
-  if (!isRecord(value) || Array.isArray(value))
-    throw new Error("WebMCP --params must be a JSON object.");
-  const parsed = parseJsonValue(value);
-  if (!isRecord(parsed) || Array.isArray(parsed))
-    throw new Error("WebMCP --params must be a JSON object.");
-  const object: WebMcpJsonObject = {};
-  for (const [key, item] of Object.entries(parsed)) object[key] = parseJsonValue(item);
-  return object;
+  if (!isRuntimeRecord(value)) throw new Error("WebMCP --params must be a JSON object.");
+  if (!isJsonObject(value)) throw new Error("WebMCP --params contains a non-finite number.");
+  return value;
 }
 
 export async function preflightWebMcpParams(
@@ -94,7 +73,7 @@ export async function preflightWebMcpParams(
   };
 }
 
-export function redactWebMcpMetadata(value: WebMcpJson): WebMcpJson {
+export function redactWebMcpMetadata(value: JsonData): JsonData {
   if (Array.isArray(value)) return value.map(redactWebMcpMetadata);
   if (
     value === null ||
@@ -103,7 +82,7 @@ export function redactWebMcpMetadata(value: WebMcpJson): WebMcpJson {
     hasRuntimeType(value, "string")
   )
     return value;
-  const redacted: WebMcpJsonObject = {};
+  const redacted: JsonObject = {};
   for (const [key, item] of Object.entries(value))
     redacted[key] = SENSITIVE_KEY.test(key) ? "[REDACTED]" : redactWebMcpMetadata(item);
   return redacted;
@@ -151,7 +130,7 @@ export class WebMcpInvocationRegistry {
   }
 }
 
-export function getWebMcpInvocationId(value: WebMcpJsonObject): string | undefined {
+export function getWebMcpInvocationId(value: JsonObject): string | undefined {
   return hasRuntimeType(value.invocationId, "string") && value.invocationId.length > 0
     ? value.invocationId
     : undefined;

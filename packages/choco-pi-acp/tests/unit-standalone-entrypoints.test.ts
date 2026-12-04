@@ -13,7 +13,7 @@ import {
 import { getAuthMethods } from "../src/acp/auth.ts";
 import { getPiAcpDir, getPiAcpSessionMapPath } from "../src/acp/paths.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
-import { isBoundaryArray, isBoundaryRecord, parseJsonLine } from "../src/boundary.ts";
+import { boundaryText, isBoundaryArray, isBoundaryRecord, parseJsonLine } from "../src/boundary.ts";
 import { defaultPiCommand, resolvePiLaunch } from "../src/pi-rpc/command.ts";
 import type { PiRpcEvent, PiRpcProcessLike } from "../src/pi-rpc/process.ts";
 import type {
@@ -196,7 +196,7 @@ test("standalone: Zed setup dry run names the launcher with self acp", async (t)
 
   const tasks = parseZedTasks(intended(lines, "Intended tasks"));
   assert.equal(tasks.length, 6);
-  for (const task of tasks) assert.equal(task.command, fixture.launcher, String(task.label));
+  for (const task of tasks) assert.equal(task.command, fixture.launcher, boundaryText(task.label));
   for (const task of tasks.slice(0, 5)) {
     assert.ok(isBoundaryArray(task.args));
     assert.deepEqual(task.args.slice(0, 4), [
@@ -276,8 +276,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {
@@ -304,16 +304,16 @@ class SingleModelProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return { models: [{ provider: "test", id: "model", name: "model" }] };
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve({ models: [{ provider: "test", id: "model", name: "model" }] });
   }
 
-  async getState(): Promise<PiState> {
-    return { thinkingLevel: "medium", model: { provider: "test", id: "model" } };
+  getState(): Promise<PiState> {
+    return Promise.resolve({ thinkingLevel: "medium", model: { provider: "test", id: "model" } });
   }
 }
 
@@ -350,7 +350,7 @@ test("standalone: session/new startup info comes from the launcher and CHOCO_PI_
   Object.assign(agent, { sessions });
 
   const response = await agent.newSession({ cwd, mcpServers: [] });
-  const startupInfo = String(response._meta.piAcp.startupInfo ?? "");
+  const startupInfo = response._meta.piAcp.startupInfo ?? "";
   assert.match(startupInfo, /^pi v1\.8\.0$/m);
   assert.match(startupInfo, /^- \/sentinel-prompt$/m);
   assert.ok(startupInfo.includes(join(agentDir, "extensions", "sentinel-ext.ts")), startupInfo);

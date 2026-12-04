@@ -34,53 +34,58 @@ async function readCachedModels(context: RefreshModelsContext): Promise<CachedMo
   }
 }
 
+function isFreshCache(
+  cached: CachedModels | undefined,
+  context: RefreshModelsContext,
+): cached is CachedModels {
+  if (!cached || context.force) return false;
+  return Date.now() - cached.checkedAt < MODEL_STORE_TTL_MS;
+}
+
+async function persistQuietly(context: RefreshModelsContext, models: BuiltModels): Promise<void> {
+  try {
+    await persistModels(context, { models, checkedAt: Date.now() });
+  } catch {
+    return;
+  }
+}
+
+function isAbortFailure(context: RefreshModelsContext, error: Error | undefined): boolean {
+  if (context.signal?.aborted) return true;
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
 export function createSyntheticRefreshModels(
   staticModels: StaticModels,
   fetchApiModels: FetchSyntheticApiModels,
   buildFromApi: typeof buildSyntheticProviderModelsFromApi,
   buildFromStore: typeof buildSyntheticProviderModelsFromStore,
 ): (context: RefreshModelsContext) => Promise<BuiltModels> {
+  const fromCacheOrStatic = (cached: CachedModels | undefined): BuiltModels =>
+    cached ? buildFromStore(cached.models) : staticModels;
+
+  const fetchLive = async (context: RefreshModelsContext): Promise<BuiltModels> => {
+    const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
+    const apiModels = await fetchApiModels(apiKey, context.signal);
+    if (apiModels.length === 0) {
+      throw new Error("Synthetic models API returned an empty model list");
+    }
+    const models = buildFromApi(apiModels);
+    context.signal?.throwIfAborted();
+    await persistQuietly(context, models);
+    return models;
+  };
+
   return async (context) => {
     const cached = await readCachedModels(context);
-
     try {
-      if (!context.allowNetwork) {
-        return cached ? buildFromStore(cached.models) : staticModels;
-      }
-
-      if (cached && !context.force && Date.now() - cached.checkedAt < MODEL_STORE_TTL_MS) {
-        return buildFromStore(cached.models);
-      }
-
-      const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
-      const apiModels = await fetchApiModels(apiKey, context.signal);
-      if (apiModels.length === 0) {
-        throw new Error("Synthetic models API returned an empty model list");
-      }
-
-      const models = buildFromApi(apiModels);
-
-      context.signal?.throwIfAborted();
-
-      try {
-        await persistModels(context, {
-          models,
-          checkedAt: Date.now(),
-        });
-      } catch {
-        void 0;
-      }
-
-      return models;
+      if (!context.allowNetwork) return fromCacheOrStatic(cached);
+      if (isFreshCache(cached, context)) return buildFromStore(cached.models);
+      return await fetchLive(context);
     } catch (error) {
-      if (
-        context.signal?.aborted ||
-        (error instanceof DOMException && error.name === "AbortError")
-      ) {
-        throw error;
-      }
+      if (isAbortFailure(context, error instanceof Error ? error : undefined)) throw error;
       try {
-        return cached ? buildFromStore(cached.models) : staticModels;
+        return fromCacheOrStatic(cached);
       } catch {
         return staticModels;
       }

@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   chatToolGuard,
   hiddenFileRefusal,
@@ -15,10 +14,8 @@ import {
   type ReviewChatOptions,
   type ReviewChatSessionRequest,
 } from "../profile/extensions/review/core/ask.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { defaultExtensionContext, loadFixtureExtension } from "./helpers/host-fixtures.ts";
 import { changedFile, mount } from "./review-safety-fakes.ts";
 
 const SECRET = "TOKEN=guard-secret-4242";
@@ -107,20 +104,13 @@ test("a shell command naming the hidden path or its base name is refused; others
 test("the extension refuses before the call runs, with no file content, and reads the hidden set live", async (t) => {
   const { root } = await repository(t);
   let hidden: string[] = [".env"];
-  type ToolCallHandler = (event: {
-    toolName: string;
-    input: RuntimeValue;
-  }) => Promise<RuntimeValue>;
-  const handlers: ToolCallHandler[] = [];
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: ToolCallHandler) => {
-      if (event === "tool_call") handlers.push(handler);
-    },
-  });
-  chatToolGuard(root, () => hidden)(pi);
+  const extension = await loadFixtureExtension(chatToolGuard(root, () => hidden));
+  const handlers = extension.handlers("tool_call");
   assert.equal(handlers.length, 1);
-  const handler = handlers[0];
-  assert.ok(handler);
+  const [toolCallHandler] = handlers;
+  assert.ok(toolCallHandler);
+  const ctx = defaultExtensionContext();
+  const handler = (event: { toolName: string; input: RuntimeValue }) => toolCallHandler(event, ctx);
 
   const result = await handler({ toolName: "read", input: { path: ".env" } });
   assert.deepEqual(result, { block: true, reason: hiddenFileRefusal(".env", "read") });
@@ -147,14 +137,14 @@ test("the chat hands the review's live hidden set to its session", async () => {
   const chat = createReviewChat({
     cwd: "/repo",
     hiddenPaths: () => hidden,
-    createSession: async (made) => {
+    createSession: (made) => {
       request = made;
-      return {
+      return Promise.resolve({
         sendUserMessage: async () => {},
         subscribe: () => () => {},
         abort: async () => {},
         dispose: () => {},
-      };
+      });
     },
   });
   await chat.prepare("/repo");
@@ -165,7 +155,7 @@ test("the chat hands the review's live hidden set to its session", async () => {
 });
 
 test("the review's chat sees a file as hidden until v reveals it", async () => {
-  const full = changedFile(".env", "TOKEN=old", `${SECRET}`);
+  const full = changedFile(".env", "TOKEN=old", SECRET);
   const model = {
     baseSha: "b",
     headSha: "h",
@@ -175,17 +165,18 @@ test("the review's chat sees a file as hidden until v reveals it", async () => {
   let options: ReviewChatOptions | undefined;
   const view = await mount({
     model,
-    revealFile: async () => ({ file: full }),
+    revealFile: () => Promise.resolve({ file: full }),
     createReviewChat: (given): ReviewChat => {
       options = given;
       return createReviewChat({
         ...given,
-        createSession: async () => ({
-          sendUserMessage: async () => {},
-          subscribe: () => () => {},
-          abort: async () => {},
-          dispose: () => {},
-        }),
+        createSession: () =>
+          Promise.resolve({
+            sendUserMessage: async () => {},
+            subscribe: () => () => {},
+            abort: async () => {},
+            dispose: () => {},
+          }),
       });
     },
   });
@@ -322,7 +313,7 @@ test("names with shell-special characters, written quoted or escaped in each she
     "secrets/a\tb.txt",
     "secrets/-dash",
     "secrets/~tilde",
-    ...[..."$`*?[!#;&|(<"].map((special) => `secrets/s${special}x.txt`),
+    ..."$`*?[!#;&|(<".split("").map((special) => `secrets/s${special}x.txt`),
   ];
   const target = async (input: RuntimeValue) => hiddenTargetOf(root, input, hidden, "bash");
   const refused: Array<[string, string]> = [

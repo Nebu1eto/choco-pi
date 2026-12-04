@@ -1,0 +1,150 @@
+exports[`preferences section rejects invalid changes and rolls back failed saves 1`] = `
+{
+  "rejected": [
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    }
+  ],
+  "accepted": [
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    },
+    {
+      "kind": "rebuild"
+    }
+  ],
+  "saved": [
+    {
+      "updates": "{}",
+      "removeKeys": [
+        "summaryModel"
+      ]
+    },
+    {
+      "updates": "{\\"summaryModel\\":\\"openai/gpt\\"}"
+    },
+    {
+      "updates": "{}",
+      "removeKeys": [
+        "priority",
+        "searchRouting"
+      ]
+    },
+    {
+      "updates": "{\\"attemptTimeoutMs\\":120000}"
+    }
+  ],
+  "state": {
+    "priority": [],
+    "summaryEnabled": true,
+    "summaryModel": "openai/gpt",
+    "attemptTimeoutSeconds": 120,
+    "allowBilledApiFallback": false
+  }
+}
+`;
+
+exports[`priority editor navigation, reordering, removal, reset, and saving 1`] = `
+[
+  {
+    "frames": [
+      "down\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> 2. kagi\\n  3. brave\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "shift+down\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n  2. brave\\n> 3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "D\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n  2. brave\\n> 3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "]\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n  2. brave\\n> 3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "up\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> 2. brave\\n  3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "shift+up\\nWeb search priority order (auto-fallback top to bottom):\\n> 1. brave\\n  2. exa\\n  3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "U\\nWeb search priority order (auto-fallback top to bottom):\\n> 1. brave\\n  2. exa\\n  3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "[\\nWeb search priority order (auto-fallback top to bottom):\\n> 1. brave\\n  2. exa\\n  3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "up\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "up\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n> 3. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "down\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "x\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "backspace\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "delete\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "X\\nWeb search priority order (auto-fallback top to bottom):\\n  1. brave\\n  2. exa\\n  3. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "enter\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ openai-codex/gpt-6.1-terra\\u001b[39m"
+    ],
+    "finished": []
+  },
+  {
+    "frames": [
+      "R\\nWeb search priority order (auto-fallback top to bottom):\\n  (auto: default provider order)\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "r\\nWeb search priority order (auto-fallback top to bottom):\\n  (auto: default provider order)\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "escape\\nWeb search priority order (auto-fallback top to bottom):\\n  (auto: default provider order)\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "escape\\nWeb search priority order (auto-fallback top to bottom):\\n  (auto: default provider order)\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m"
+    ],
+    "finished": [
+      "__AUTO__"
+    ]
+  },
+  {
+    "frames": [
+      "x\\nWeb search priority order (auto-fallback top to bottom):\\n> 1. kagi\\n  2. brave\\n  3. custom\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "down\\nWeb search priority order (auto-fallback top to bottom):\\n  1. kagi\\n> 2. brave\\n  3. custom\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "backspace\\nWeb search priority order (auto-fallback top to bottom):\\n  1. kagi\\n> 2. custom\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "delete\\nWeb search priority order (auto-fallback top to bottom):\\n  1. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "X\\nWeb search priority order (auto-fallback top to bottom):\\n  1. kagi\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "enter\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ exa\\u001b[39m\\n  openai-codex/gpt-6.1-terra"
+    ],
+    "finished": []
+  },
+  {
+    "frames": [
+      "down\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> 2. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "enter\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> 2. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m"
+    ],
+    "finished": [
+      "exa, kagi"
+    ]
+  },
+  {
+    "frames": [
+      "escape\\nWeb search priority order (auto-fallback top to bottom):\\n> 1. exa\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m"
+    ],
+    "finished": [
+      null
+    ]
+  },
+  {
+    "frames": [
+      "up\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "enter\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ kagi\\u001b[39m\\n  openai-codex/gpt-6.1-terra",
+      "escape\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "A\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ kagi\\u001b[39m\\n  openai-codex/gpt-6.1-terra",
+      "enter\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n> 2. kagi\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "a\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ openai-codex/gpt-6.1-terra\\u001b[39m",
+      "down\\nAdd search provider or provider/model (Esc to go back)\\nAdd provider or provider/model: \\u001b_pi:c\\u0007\\u001b_pi:fc\\u0007 \\u001b_pi:/fc\\u0007                                               \\n\\u001b[38;2;167;152;215m→ openai-codex/gpt-6.1-terra\\u001b[39m",
+      "enter\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n  2. kagi\\n> 3. openai-codex/gpt-6.1-terra\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m",
+      "enter\\nWeb search priority order (auto-fallback top to bottom):\\n  1. exa\\n  2. kagi\\n> 3. openai-codex/gpt-6.1-terra\\n  + Add provider or provider/model\\n  Keys: a/Enter add · u/d or [/] reorder · x/Backspace remove · r reset auto \\u001b[0m...\\u001b[0m"
+    ],
+    "finished": [
+      "exa, kagi, openai-codex/gpt-6.1-terra"
+    ]
+  }
+]
+`;

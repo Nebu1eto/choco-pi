@@ -1,3 +1,4 @@
+import "./helpers/hermetic-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -53,6 +54,9 @@ const CODE_MODE_WITH_READ_GREP = {
   ],
 };
 
+const CALL_PI_TOOLS =
+  "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest";
+
 test("Code Mode guidance reflects available tools inside exec and mentions searchTools()", () => {
   const fullBlock = subAgentBlock(
     buildAgentPrompt(CONFIG, "/repo", ENV, "PARENT", { toolSurface: CODE_MODE_WITH_READ_GREP }),
@@ -74,53 +78,61 @@ test("Code Mode guidance reflects available tools inside exec and mentions searc
   assert.match(block, /tools\.exec_command \(rg, sed -n\) inside exec/);
   assert.match(block, /Edit files with tools\.apply_patch inside exec/);
   assert.match(block, /searchTools\(\) or tool_search finds the rest/);
+});
 
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read", "grep"] }), [
-    "Read and search files with tools.read and tools.grep inside exec",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read", "exec_command"] }), [
-    "Read files with tools.read and search files with tools.exec_command (rg) inside exec",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "read"] }), [
-    "Read files with tools.read inside exec",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "grep", "exec_command"] }), [
-    "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec", "grep"] }), [
-    "Search files with tools.grep inside exec",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(buildToolGuidance({ codeMode: true, tools: ["exec"] }), [
-    "Code Mode has no read or grep tool",
-    "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-  ]);
-  assert.deepEqual(
-    buildToolGuidance({
-      codeMode: true,
-      tools: ["exec", "read", "grep", "exec_command", "ast_grep_search", "tool_search"],
-    }),
+const CODE_MODE_GUIDANCE: ReadonlyArray<[tools: string[], guidance: string[]]> = [
+  [
+    ["exec", "read", "grep"],
+    ["Read and search files with tools.read and tools.grep inside exec", CALL_PI_TOOLS],
+  ],
+  [
+    ["exec", "read", "exec_command"],
+    [
+      "Read files with tools.read and search files with tools.exec_command (rg) inside exec",
+      CALL_PI_TOOLS,
+    ],
+  ],
+  [
+    ["exec", "read"],
+    ["Read files with tools.read inside exec", CALL_PI_TOOLS],
+  ],
+  [
+    ["exec", "grep", "exec_command"],
+    [
+      "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec",
+      CALL_PI_TOOLS,
+    ],
+  ],
+  [
+    ["exec", "grep"],
+    ["Search files with tools.grep inside exec", CALL_PI_TOOLS],
+  ],
+  [["exec"], ["Code Mode has no read or grep tool", CALL_PI_TOOLS]],
+  [
+    ["exec", "read", "grep", "exec_command", "ast_grep_search", "tool_search"],
     [
       "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec",
       "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches",
       "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest",
     ],
-  );
-  assert.deepEqual(
-    buildToolGuidance({
-      codeMode: true,
-      tools: ["exec", "read", "ast_grep_search"],
-    }),
+  ],
+  [
+    ["exec", "read", "ast_grep_search"],
     [
       "Read files with tools.read inside exec",
       "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) inside exec",
-      "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+      CALL_PI_TOOLS,
     ],
-  );
+  ],
+];
+
+test("Code Mode tool guidance names exactly the read and search tools present", () => {
+  for (const [tools, guidance] of CODE_MODE_GUIDANCE) {
+    assert.deepEqual(buildToolGuidance({ codeMode: true, tools }), guidance, tools.join(", "));
+  }
+});
+
+test("tool guidance equality ignores tool order but not tool presence", () => {
   assert.equal(
     sameToolGuidance(
       { codeMode: true, tools: ["exec", "read", "grep", "ast_grep_search"] },

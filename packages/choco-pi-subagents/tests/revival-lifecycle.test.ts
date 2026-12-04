@@ -9,7 +9,6 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   SessionManager,
-  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
@@ -24,7 +23,13 @@ import {
   reduceJournal,
   SUBAGENT_JOURNAL_ENTRY,
   type SubagentJournalData,
+  subagentJournalDataValidator,
 } from "../src/revival-journal.ts";
+import {
+  loadExtension,
+  type LoadedExtension,
+  type LoadedHandler,
+} from "./fixtures/load-extension.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
 import {
   cleanupProviders,
@@ -38,16 +43,19 @@ import {
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
 import { setRequireExplicitModel } from "../src/invocation-config.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { compile, obj, str } from "@earendil-works/pi-schema";
+import { isString } from "@choco-pi/shared/runtime-values";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 const REVIVAL_WAIT_MS = 600;
 const MARKER = "Your last tool call may have run partly or fully.";
 
-type RuntimeValue = {} | null | undefined;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
+const inputResultValidator = compile(obj({ action: str() }));
 
-function reinterpret<Target>(value: RuntimeValue): Target {
-  // SAFETY: Test host fixtures implement exactly the members the extension exercises.
-  return value as Target;
+function messageText(content: Parameters<ExtensionAPI["sendMessage"]>[0]["content"]): string {
+  if (isString(content)) return content;
+  return content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -73,15 +81,14 @@ interface RunCall {
 }
 
 interface Activation {
-  handlers: Map<string, LifecycleHandler>;
-  tools: Map<string, ToolDefinition>;
+  handlers: Map<string, LoadedHandler>;
   sent: SentMessage[];
   notices: string[];
   ctx: ExtensionContext;
   start(reason?: string): Promise<void>;
   shutdown(reason?: string): Promise<void>;
   tool(name: string, params: ToolParams): Promise<string>;
-  mention(text: string): Promise<RuntimeValue>;
+  mention(text: string): Promise<{ action: string }>;
 }
 
 interface Env {
@@ -114,27 +121,106 @@ function snap(id: string, overrides: Partial<JournalAgentSnapshot> = {}): Journa
   };
 }
 
-async function setup(t: TestContext): Promise<Env> {
-  const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
-  t.after(() => cleanupProviders());
-  const dir = await mkdtemp(join(tmpdir(), "choco-pi-lifecycle-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const sm = SessionManager.create(dir, join(dir, "sessions"));
-  const runs: RunCall[] = [];
-  const aborted: string[] = [];
-  const atAbort = new Map<string, SubagentJournalData | undefined>();
-  const pending: Array<() => void> = [];
-  const readiness = new Map<string, Deferred<void>[]>();
-  const started = new Map<string, number>();
-  const managers: AgentManager[] = [];
-  const childSessions = new Map<string, AgentSession>();
+type RunResult = Awaited<ReturnType<AgentManagerRunner["runAgent"]>>;
 
-  function readySlot(id: string, run: number): Deferred<void> {
-    let slots = readiness.get(id);
+interface ActivationLifecycle {
+  handlers: Map<string, LoadedHandler>;
+  open: boolean;
+}
+
+interface ActivateOptions {
+  mode?: ExtensionContext["mode"];
+  sm?: SessionManager;
+}
+
+function journalEntriesOf(id: string, manager: SessionManager): SubagentJournalData[] {
+  return manager
+    .getEntries()
+    .flatMap((entry) => {
+      if (entry.type !== "custom" || entry.customType !== SUBAGENT_JOURNAL_ENTRY) return [];
+      assert.ok(
+        subagentJournalDataValidator.check(entry.data),
+        "journal entries must match the schema",
+      );
+      return [entry.data];
+    })
+    .filter((data) => data.agent.id === id);
+}
+
+function activationOf(
+  lifecycle: ActivationLifecycle,
+  loaded: LoadedExtension,
+  ctx: ExtensionContext,
+  messages: { sent: SentMessage[]; notices: string[] },
+): Activation {
+  const handlers = lifecycle.handlers;
+  const tuiCtx: ExtensionContext = { ...ctx, mode: "tui" };
+  return {
+    handlers,
+    sent: messages.sent,
+    notices: messages.notices,
+    ctx,
+    async start(reason = "startup") {
+      const handler = handlers.get("session_start");
+      assert.ok(handler);
+      lifecycle.open = true;
+      await handler({ type: "session_start", reason }, ctx);
+    },
+    async shutdown(reason = "quit") {
+      const handler = handlers.get("session_shutdown");
+      assert.ok(handler);
+      lifecycle.open = false;
+      await handler({ type: "session_shutdown", reason });
+    },
+    async tool(name, params) {
+      const tool = loaded.tool(name);
+      assert.ok(tool, `tool ${name}`);
+      const result = await tool.execute(
+        "fixture-call",
+        params,
+        undefined,
+        undefined,
+        toolContext(ctx),
+      );
+      const first = result.content[0];
+      return first?.type === "text" ? first.text : "";
+    },
+    async mention(text) {
+      const handler = handlers.get("input");
+      assert.ok(handler);
+      const result = await handler({ type: "input", text, source: "interactive" }, tuiCtx);
+      assert.ok(inputResultValidator.check(result), "the input handler must return an action");
+      return result;
+    },
+  };
+}
+
+class LifecycleHarness {
+  readonly runs: RunCall[] = [];
+  readonly aborted: string[] = [];
+  readonly atAbort = new Map<string, SubagentJournalData | undefined>();
+  readonly pending: Array<() => void> = [];
+  private readonly readiness = new Map<string, Deferred<void>[]>();
+  private readonly started = new Map<string, number>();
+  private readonly managers: AgentManager[] = [];
+  private readonly childSessions = new Map<string, AgentSession>();
+  private readonly t: TestContext;
+  private readonly env: UsageLimitEnv;
+  private readonly dir: string;
+  private readonly sm: SessionManager;
+
+  constructor(t: TestContext, env: UsageLimitEnv, dir: string, sm: SessionManager) {
+    this.t = t;
+    this.env = env;
+    this.dir = dir;
+    this.sm = sm;
+  }
+
+  readySlot(id: string, run: number): Deferred<void> {
+    let slots = this.readiness.get(id);
     if (slots === undefined) {
       slots = [];
-      readiness.set(id, slots);
+      this.readiness.set(id, slots);
     }
     while (slots.length < run) slots.push(deferred<void>());
     const slot = slots[run - 1];
@@ -142,109 +228,97 @@ async function setup(t: TestContext): Promise<Env> {
     return slot;
   }
 
-  const journalOf = (id: string, manager = sm) =>
-    manager
-      .getEntries()
-      .flatMap((entry) =>
-        entry.type === "custom" && entry.customType === SUBAGENT_JOURNAL_ENTRY
-          ? [reinterpret<SubagentJournalData>(reinterpret<RuntimeValue>(entry.data))]
-          : [],
-      )
-      .filter((data) => data.agent.id === id);
-
-  async function childFile(name: string): Promise<string> {
-    const file = join(dir, name);
+  async childFile(name: string): Promise<string> {
+    const file = join(this.dir, name);
     await writeFile(file, '{"type":"session"}\n');
     return file;
   }
 
-  const runner: AgentManagerRunner = {
-    async runAgent(_ctx, _type, prompt, options) {
-      runs.push({ prompt, options });
-      const id = options.agentId ?? "unknown";
-      const ordinal = (started.get(id) ?? 0) + 1;
-      started.set(id, ordinal);
-      const file = options.resumeSessionFile ?? (await childFile(`child-${id}.jsonl`));
-      let session = childSessions.get(file);
-      if (session === undefined) {
-        session = await env.childSession();
-        session.sessionManager.getSessionFile = () => file;
-        childSessions.set(file, session);
-      }
-      const live = session;
-      options.onSessionCreated?.(live);
-      options.onTurnEnd?.(1);
-      return new Promise((resolve) => {
-        const signal = options.signal;
-        const settle = (aborted: boolean) =>
-          resolve({ responseText: aborted ? "" : "done", session: live, aborted, steered: false });
-        const onAbort = () => {
-          aborted.push(id);
-          atAbort.set(id, journalOf(id).at(-1));
-          settle(true);
-        };
-        if (signal?.aborted === true) onAbort();
-        else signal?.addEventListener("abort", onAbort, { once: true });
-        pending.push(() => settle(false));
-        readySlot(id, ordinal).resolve();
+  finishAll(): void {
+    for (const settle of this.pending.splice(0)) settle();
+  }
+
+  private async childSessionFor(file: string): Promise<AgentSession> {
+    let session = this.childSessions.get(file);
+    if (session === undefined) {
+      session = await this.env.childSession();
+      session.sessionManager.getSessionFile = () => file;
+      this.childSessions.set(file, session);
+    }
+    return session;
+  }
+
+  private awaitSettle(
+    id: string,
+    ordinal: number,
+    live: AgentSession,
+    signal: AbortSignal | undefined,
+  ): Promise<RunResult> {
+    return new Promise((resolve) => {
+      const settle = (aborted: boolean) => {
+        resolve({ responseText: aborted ? "" : "done", session: live, aborted, steered: false });
+      };
+      const onAbort = () => {
+        this.aborted.push(id);
+        this.atAbort.set(id, journalEntriesOf(id, this.sm).at(-1));
+        settle(true);
+      };
+      if (signal?.aborted === true) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.push(() => {
+        settle(false);
       });
-    },
-    async resumeAgent() {
-      throw new Error("unexpected in-memory resume");
-    },
-  };
-
-  const setSink = AgentManager.prototype.setJournalSink;
-  t.mock.method(
-    AgentManager.prototype,
-    "setJournalSink",
-    function (this: AgentManager, ...args: Parameters<AgentManager["setJournalSink"]>) {
-      if (!managers.includes(this)) {
-        managers.push(this);
-        assert.equal(Reflect.set(this, "runner", runner), true);
-      }
-      return setSink.apply(this, args);
-    },
-  );
-  t.after(() => {
-    for (const manager of managers) manager.dispose();
-  });
-
-  async function activate(
-    options: { mode?: ExtensionContext["mode"]; sm?: SessionManager } = {},
-  ): Promise<Activation> {
-    const handlers = new Map<string, LifecycleHandler>();
-    let open = false;
-    t.after(async () => {
-      if (!open) return;
-      for (const settle of pending.splice(0)) settle();
-      await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" });
+      this.readySlot(id, ordinal).resolve();
     });
-    const tools = new Map<string, ToolDefinition>();
-    const sent: SentMessage[] = [];
-    const notices: string[] = [];
-    const session = options.sm ?? sm;
-    const pi = reinterpret<ExtensionAPI>({
-      events: { emit: () => undefined, on: () => () => undefined },
-      on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
-      registerCommand: () => undefined,
-      registerMessageRenderer: () => undefined,
-      registerTool: (tool: ToolDefinition) => {
-        tools.set(tool.name, tool);
+  }
+
+  private async runAgent(prompt: string, options: RunAgentOptions): Promise<RunResult> {
+    this.runs.push({ prompt, options });
+    const id = options.agentId ?? "unknown";
+    const ordinal = (this.started.get(id) ?? 0) + 1;
+    this.started.set(id, ordinal);
+    const file = options.resumeSessionFile ?? (await this.childFile(`child-${id}.jsonl`));
+    const live = await this.childSessionFor(file);
+    options.onSessionCreated?.(live);
+    options.onTurnEnd?.(1);
+    return this.awaitSettle(id, ordinal, live, options.signal);
+  }
+
+  installRunner(): void {
+    const runner: AgentManagerRunner = {
+      runAgent: (_ctx, _type, prompt, options) => this.runAgent(prompt, options),
+      resumeAgent() {
+        return promiseFrom(() => {
+          throw new Error("unexpected in-memory resume");
+        });
       },
-      appendEntry: (customType: string, data: RuntimeValue) => {
-        session.appendCustomEntry(customType, data);
+    };
+    const managers = this.managers;
+    const setSink = ownMethod(AgentManager.prototype, "setJournalSink");
+    this.t.mock.method(
+      AgentManager.prototype,
+      "setJournalSink",
+      function (this: AgentManager, ...args: Parameters<AgentManager["setJournalSink"]>) {
+        if (!managers.includes(this)) {
+          managers.push(this);
+          assert.equal(Reflect.set(this, "runner", runner), true);
+        }
+        setSink.apply(this, args);
       },
-      sendMessage: (message: SentMessage) => {
-        sent.push({ customType: message.customType, content: message.content });
-      },
-      getSettings: () => ({}),
+    );
+    this.t.after(() => {
+      for (const manager of managers) manager.dispose();
     });
-    await subagentsExtension(pi);
-    const base = env.context({ sessionManager: session });
-    const mode = options.mode ?? "rpc";
-    const ui = env.base.ui;
-    t.mock.method(ui, "notify", (message: string) => {
+  }
+
+  private activationContext(
+    session: SessionManager,
+    mode: ExtensionContext["mode"],
+    notices: string[],
+  ) {
+    const base = this.env.context({ sessionManager: session });
+    const ui = this.env.base.ui;
+    this.t.mock.method(ui, "notify", (message: string) => {
       notices.push(message);
     });
     const ctx: ExtensionContext = {
@@ -255,65 +329,71 @@ async function setup(t: TestContext): Promise<Env> {
       sessionManager: session,
       modelRegistry: base.modelRegistry,
     };
-    const tuiCtx: ExtensionContext = { ...ctx, mode: "tui" };
-    return {
-      handlers,
-      tools,
-      sent,
-      notices,
-      ctx,
-      async start(reason = "startup") {
-        const handler = handlers.get("session_start");
-        assert.ok(handler);
-        open = true;
-        await handler({ type: "session_start", reason }, ctx);
-      },
-      async shutdown(reason = "quit") {
-        const handler = handlers.get("session_shutdown");
-        assert.ok(handler);
-        open = false;
-        await handler({ type: "session_shutdown", reason });
-      },
-      async tool(name, params) {
-        const tool = tools.get(name);
-        assert.ok(tool, `tool ${name}`);
-        const result = await tool.execute(
-          "fixture-call",
-          params,
-          undefined,
-          undefined,
-          toolContext(ctx),
-        );
-        const first = result.content[0];
-        return first?.type === "text" ? first.text : "";
-      },
-      async mention(text) {
-        const handler = handlers.get("input");
-        assert.ok(handler);
-        return handler({ type: "input", text, source: "interactive" }, tuiCtx);
-      },
-    };
+    return ctx;
   }
 
+  async activate(options: ActivateOptions = {}): Promise<Activation> {
+    const lifecycle: ActivationLifecycle = { handlers: new Map(), open: false };
+    this.t.after(async () => {
+      if (!lifecycle.open) return;
+      this.finishAll();
+      await lifecycle.handlers.get("session_shutdown")?.({
+        type: "session_shutdown",
+        reason: "quit",
+      });
+    });
+    const sent: SentMessage[] = [];
+    const notices: string[] = [];
+    const session = options.sm ?? this.sm;
+    const loaded = await loadExtension(subagentsExtension, {
+      registerCommand: () => undefined,
+      registerMessageRenderer: () => undefined,
+      appendEntry: (customType, data) => {
+        session.appendCustomEntry(customType, data);
+      },
+      sendMessage: (message) => {
+        sent.push({ customType: message.customType, content: messageText(message.content) });
+      },
+      getSettings: () => ({}),
+    });
+    lifecycle.handlers = loaded.handlers;
+    const ctx = this.activationContext(session, options.mode ?? "rpc", notices);
+    return activationOf(lifecycle, loaded, ctx, { sent, notices });
+  }
+}
+
+async function setup(t: TestContext): Promise<Env> {
+  const env = await createUsageLimitEnv();
+  t.after(() => {
+    env.dispose();
+  });
+  t.after(() => {
+    cleanupProviders();
+  });
+  const dir = await mkdtemp(join(tmpdir(), "choco-pi-lifecycle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sm = SessionManager.create(dir, join(dir, "sessions"));
+  const harness = new LifecycleHarness(t, env, dir, sm);
+  harness.installRunner();
   return {
     env,
     dir,
-    runs,
-    aborted,
-    atAbort,
+    runs: harness.runs,
+    aborted: harness.aborted,
+    atAbort: harness.atAbort,
     sm,
-    activate,
-    journal: journalOf,
+    activate: (options) => harness.activate(options),
+    journal: (id, manager = sm) => journalEntriesOf(id, manager),
     seed(agent, suspended) {
       sm.appendCustomEntry(
         SUBAGENT_JOURNAL_ENTRY,
         buildJournalData({ rootSessionId: sm.getSessionId(), suspended, agent }),
       );
     },
-    childFile,
-    ready: (id, run = 1) => readySlot(id, run).promise,
-    finishAll() {
-      for (const settle of pending.splice(0)) settle();
+    childFile: (name) => harness.childFile(name),
+    ready: (id, run = 1) => harness.readySlot(id, run).promise,
+    finishAll: () => {
+      harness.finishAll();
     },
   };
 }
@@ -421,17 +501,15 @@ test("print mode and in-memory roots do not journal and abort as before", async 
 
 test("a child-session activation registers no lifecycle handlers and never revives", async (t) => {
   const s = await setup(t);
-  const handlers = new Map<string, LifecycleHandler>();
-  const pi = reinterpret<ExtensionAPI>({
-    events: { emit: () => undefined, on: () => () => undefined },
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
-    registerCommand: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: () => undefined,
-    appendEntry: () => undefined,
-    sendMessage: () => undefined,
-  });
-  await runInChildSessionContext(async () => subagentsExtension(pi));
+  const { handlers } = await runInChildSessionContext(() =>
+    loadExtension(subagentsExtension, {
+      registerCommand: () => undefined,
+      registerMessageRenderer: () => undefined,
+      registerTool: () => undefined,
+      appendEntry: () => undefined,
+      sendMessage: () => undefined,
+    }),
+  );
   assert.equal(handlers.has("session_start"), false);
   assert.equal(handlers.has("session_shutdown"), false);
   assert.equal(s.runs.length, 0);
@@ -576,7 +654,9 @@ test("Agent resume of a dormant agent with model: switches and journals, or refu
     policyState({ isClosed: (providerKey) => providerKey === "moonshotai" }),
     s.sm.getSessionId(),
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   await a.start();
 
   const refused = await a.tool("Agent", {
@@ -608,6 +688,61 @@ test("Agent resume of a dormant agent with model: switches and journals, or refu
     assert.deepEqual(entry.agent.model, { provider: "openai", id: "gpt-5.6-sol" });
   }
   s.finishAll();
+  await sleep(50);
+  await a.shutdown("quit");
+});
+
+async function rawInput(a: Activation, text: string, mode: ExtensionContext["mode"]) {
+  const handler = a.handlers.get("input");
+  assert.ok(handler);
+  return handler({ type: "input", text, source: "interactive" }, { ...a.ctx, mode });
+}
+
+test("mention input passes plain text through and rewrites the reserved @main handle", async (t) => {
+  const s = await setup(t);
+  const a = await s.activate();
+  await a.start();
+  assert.deepEqual(await rawInput(a, "no mention here", "tui"), { action: "continue" });
+  assert.deepEqual(await rawInput(a, "@main summarize this", "tui"), {
+    action: "transform",
+    text: "summarize this",
+  });
+  assert.deepEqual(await rawInput(a, "@nobody-known hello", "tui"), { action: "continue" });
+  await a.shutdown("quit");
+});
+
+test("mention input steers a running agent in the TUI and defers to the model elsewhere", async (t) => {
+  const s = await setup(t);
+  const a = await s.activate();
+  await a.start();
+  const id = await spawnBackground(a);
+  await s.ready(id);
+  const handle = s.journal(id).at(-1)?.agent.handle;
+  assert.ok(handle);
+
+  assert.deepEqual(await rawInput(a, `@${handle} keep going`, "rpc"), { action: "continue" });
+  assert.deepEqual(await a.mention(`@${handle} keep going`), { action: "handled" });
+  assert.ok(a.notices.includes(`Sent to @${handle}`), a.notices.join("\n"));
+
+  s.finishAll();
+  await sleep(50);
+  await a.shutdown("quit");
+});
+
+test("mention input resumes a finished live agent from its session in the background", async (t) => {
+  const s = await setup(t);
+  const a = await s.activate();
+  await a.start();
+  const id = await spawnBackground(a);
+  await s.ready(id);
+  s.finishAll();
+  await sleep(50);
+  const handle = s.journal(id).at(-1)?.agent.handle;
+  assert.ok(handle);
+  assert.equal(s.journal(id).at(-1)?.agent.status, "completed");
+
+  assert.deepEqual(await a.mention(`@${handle} one more thing`), { action: "handled" });
+  assert.ok(a.notices.includes(`Resuming @${handle}`), a.notices.join("\n"));
   await sleep(50);
   await a.shutdown("quit");
 });

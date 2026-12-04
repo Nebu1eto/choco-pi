@@ -1,11 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createCodexResetClient, runCodexResetFlow } from "../codex-resets.ts";
-import { recordOf, type RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeRecord, recordOf, type RuntimeValue } from "../runtime-values.ts";
 import { fetchUsageJson, identityKey, type UsageCache } from "../usage-cache.ts";
 import {
   dateValue,
   formatCredits,
-  isRecord,
   numberValue,
   parseJwtPayload,
   providerConfigured,
@@ -37,23 +36,22 @@ const CODEX_RESET_SIGNED_OUT = "ChatGPT Codex login (openai-codex) is not signed
 export function codexAccountId(token: string): string | undefined {
   const payload = parseJwtPayload(token);
   const auth = payload?.[OPENAI_AUTH_CLAIM];
-  return isRecord(auth) ? stringValue(auth.chatgpt_account_id) : undefined;
+  return isRuntimeRecord(auth) ? stringValue(auth.chatgpt_account_id) : undefined;
+}
+
+function windowLengthLabel(seconds: number | undefined, label: string): string {
+  if (seconds === undefined) return label;
+  if (seconds % DAY_SECONDS === 0) return `${seconds / DAY_SECONDS}d`;
+  if (seconds % HOUR_SECONDS === 0) return `${seconds / HOUR_SECONDS}h`;
+  return label;
 }
 
 function codexWindow(value: RuntimeValue, label: string): UsageWindow | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
   const percent = numberValue(value.used_percent);
   if (percent === undefined) return undefined;
   const seconds = numberValue(value.limit_window_seconds);
-  const rawLabel =
-    seconds === undefined
-      ? label
-      : seconds % DAY_SECONDS === 0
-        ? `${seconds / DAY_SECONDS}d`
-        : seconds % HOUR_SECONDS === 0
-          ? `${seconds / HOUR_SECONDS}h`
-          : label;
-  const resolvedLabel = usageWindowPeriodLabel(rawLabel);
+  const resolvedLabel = usageWindowPeriodLabel(windowLengthLabel(seconds, label));
   const window: UsageWindow = {
     label: resolvedLabel,
     percent: clampPercent(percent),
@@ -96,16 +94,16 @@ export function codexPlanLabel(planType: string | undefined): string | undefined
 }
 
 export function normalizeCodexUsage(payload: RuntimeValue): ProviderUsage {
-  if (!isRecord(payload)) throw new Error("Unexpected response");
-  const rateLimit = isRecord(payload.rate_limit) ? payload.rate_limit : {};
+  if (!isRuntimeRecord(payload)) throw new Error("Unexpected response");
+  const rateLimit = isRuntimeRecord(payload.rate_limit) ? payload.rate_limit : {};
   const windows = [
     codexWindow(rateLimit.primary_window, "5-hours"),
     codexWindow(rateLimit.secondary_window, "Weekly"),
   ].filter((window): window is UsageWindow => window !== undefined);
   const plan = codexPlanLabel(stringValue(payload.plan_type));
-  const credits = isRecord(payload.credits) ? payload.credits : undefined;
+  const credits = isRuntimeRecord(payload.credits) ? payload.credits : undefined;
   const balance = credits ? formatCredits(credits.balance) : undefined;
-  const resetCredits = isRecord(payload.rate_limit_reset_credits)
+  const resetCredits = isRuntimeRecord(payload.rate_limit_reset_credits)
     ? payload.rate_limit_reset_credits
     : undefined;
   const resetCount = numberValue(resetCredits?.available_count);
@@ -192,7 +190,7 @@ export async function resetCodexUsage(
   const registry = ctx.modelRegistry;
   if (!registry.getProviderAuthStatus("openai-codex").configured) return CODEX_RESET_SIGNED_OUT;
   const token = await registry.getApiKeyForProvider("openai-codex");
-  if (!isCurrent()) return;
+  if (!isCurrent()) return undefined;
   if (!token) return CODEX_RESET_SIGNED_OUT;
   const accountId = codexAccountId(token);
   if (!accountId) return "OAuth account ID is unavailable.";

@@ -21,7 +21,6 @@ import {
   OPENAI_CODEX_IMAGES_API,
   openAICodexImageModelConfigs,
 } from "../images/openai-image-models.ts";
-import { supportsResponsesLiteModel } from "./openai-codex/responses-lite-model.ts";
 import {
   applyResponsesLiteRequest,
   applyResponsesLiteWebSocketMetadata,
@@ -66,8 +65,10 @@ import { normalizeResponsesToolHistory } from "./openai-responses/tool-history.t
 import {
   createCodexTransportStream,
   getEffectiveCodexTransport,
+  usesResponsesLite,
   type CodexProviderRuntimeConfig,
 } from "./openai-codex/transport-recovery.ts";
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 
 export { buildRequestBody } from "./openai-codex/request-body.ts";
 export { parseSSE } from "./openai-codex/sse.ts";
@@ -93,7 +94,7 @@ export async function prepareCodexRequestBody<TApi extends Api>(
     body = await prepareResponsesLiteRequestImages(body);
   }
   if (!body.previous_response_id) {
-    const input = normalizeResponsesToolHistory(body.input ?? []);
+    const input = normalizeResponsesToolHistory(body.input);
     if (input !== body.input) body = { ...body, input };
   }
   const daybreak = await resolveCodexDaybreakTicket(daybreakTicket);
@@ -129,19 +130,105 @@ function applyFrozenFastModeDecision(
   return standard;
 }
 
+interface CodexWebSocketPrewarmDependencies {
+  getConfig?: () => CodexProviderRuntimeConfig | undefined;
+  useResponsesLite?: (model: Model<Api>) => boolean;
+  turnState?: CodexTurnState | undefined;
+  getDiagnostics?: (() => CodexDiagnosticsSink | undefined) | undefined;
+  preparedBody?: ResponsesBody | undefined;
+  preserveContinuation?: boolean | undefined;
+  prewarmTransport?: typeof prewarmWebSocket | undefined;
+}
+
+function prewarmStreamOptions(
+  options: OpenAICodexStreamOptions,
+  runtimeConfig: CodexProviderRuntimeConfig | undefined,
+  grammarToolInputProperties: OpenAICodexStreamOptions["grammarToolInputProperties"],
+): OpenAICodexStreamOptions {
+  const effectiveOptions = runtimeConfig?.compaction?.responsesCompaction
+    ? {
+        ...options,
+        grammarToolInputProperties,
+        headers: withRemoteCompactionV2Feature(options.headers),
+      }
+    : { ...options, grammarToolInputProperties };
+  effectiveOptions.asyncCodeMode =
+    runtimeConfig?.executionMode === "code" && runtimeConfig.openai.asyncCodeMode;
+  return effectiveOptions;
+}
+
+function prewarmHeaders<TApi extends Api>(
+  model: Model<TApi>,
+  effectiveOptions: OpenAICodexStreamOptions,
+  identity: { readonly accountId: string; readonly apiKey: string; readonly sessionId: string },
+  body: ResponsesBody,
+): ReturnType<typeof buildWebSocketHeaders> {
+  const routing = resolveCodexRequestRouting({
+    model: body.model,
+    serviceTier: body.service_tier === null ? undefined : body.service_tier,
+  });
+  return buildWebSocketHeaders(
+    model.headers,
+    effectiveOptions.headers,
+    identity.accountId,
+    identity.apiKey,
+    identity.sessionId,
+    routing.originator,
+    routing.routingHint,
+    {
+      requestKind: "prewarm",
+      model: body.model,
+      reasoningEffort: body.reasoning?.effort ?? undefined,
+    },
+  );
+}
+
+function recoverPrewarmFailure<TApi extends Api>(
+  error: BoundaryValue,
+  model: Model<TApi>,
+  options: OpenAICodexStreamOptions,
+  identity: { readonly apiKey: string; readonly sessionId: string },
+): boolean {
+  if (isWebSocketUnauthorizedError(error) || isWebSocketForbiddenError(error))
+    invalidateCodexDaybreakEntitlement(identity.apiKey, model.baseUrl);
+  if (
+    options.signal?.aborted ||
+    (!isWebSocketUpgradeRequiredError(error) && !isWebSocketMessageTooBigError(error))
+  )
+    return false;
+  recordWebSocketSseFallback(identity.sessionId);
+  return true;
+}
+
+async function resolvePrewarmBody<TApi extends Api>(
+  model: Model<TApi>,
+  context: TranscriptContext,
+  effectiveOptions: OpenAICodexStreamOptions,
+  request: {
+    readonly preparedBody: ResponsesBody | undefined;
+    readonly responsesLite: boolean;
+    readonly fastModeDecision: CodexFastModeDecision;
+    readonly daybreakTicket: CodexDaybreakTicket;
+  },
+): Promise<ResponsesBody | undefined> {
+  const preparedBody = request.preparedBody
+    ? structuredClone(request.preparedBody)
+    : await prepareCodexRequestBody(model, context, effectiveOptions, request.responsesLite);
+  const daybreak = await resolveCodexDaybreakTicket(request.daybreakTicket);
+  const body = applyCodexDaybreakAccessPrograms(
+    applyFrozenFastModeDecision(preparedBody, request.fastModeDecision),
+    daybreak,
+  );
+  if (!isCurrentCodexFastModeDecision(request.fastModeDecision)) return undefined;
+  if (!daybreak || !isCurrentCodexDaybreakDecision(daybreak)) return undefined;
+  return body;
+}
+
 export async function prewarmOpenAICodexWebSocket<TApi extends Api>(
   model: Model<TApi>,
   context: TranscriptContext,
   options: OpenAICodexStreamOptions,
-  deps: {
-    getConfig?: () => CodexProviderRuntimeConfig | undefined;
-    useResponsesLite?: (model: Model<Api>) => boolean;
-    turnState?: CodexTurnState | undefined;
-    getDiagnostics?: (() => CodexDiagnosticsSink | undefined) | undefined;
-    preparedBody?: ResponsesBody | undefined;
-    preserveContinuation?: boolean | undefined;
-    prewarmTransport?: typeof prewarmWebSocket | undefined;
-  },
+  deps: CodexWebSocketPrewarmDependencies,
 ): Promise<CodexPrewarmResult | undefined> {
   const runtimeConfig = deps.getConfig?.();
   const fastModeDecision = snapshotCodexFastModeDecision(
@@ -161,54 +248,24 @@ export async function prewarmOpenAICodexWebSocket<TApi extends Api>(
     getEffectiveCodexTransport(options.transport, runtimeConfig?.openai, options.sessionId) ===
     "sse"
   )
-    return;
-  if (!options.apiKey || !options.sessionId) return;
-  const responsesLite =
-    deps.useResponsesLite?.(model) ??
-    ((runtimeConfig?.executionMode === "code" || runtimeConfig?.executionMode === "notebook") &&
-      supportsResponsesLiteModel(model.id));
+    return undefined;
+  const { apiKey, sessionId } = options;
+  if (!apiKey || !sessionId) return undefined;
+  const responsesLite = usesResponsesLite(model, deps.useResponsesLite, runtimeConfig, false);
   const grammarToolInputProperties = createGrammarToolInputProperties(
     getDeclaredTools(context.messages),
     responsesLite,
   );
-  const effectiveOptions = runtimeConfig?.compaction?.responsesCompaction
-    ? {
-        ...options,
-        grammarToolInputProperties,
-        headers: withRemoteCompactionV2Feature(options.headers),
-      }
-    : { ...options, grammarToolInputProperties };
-  effectiveOptions.asyncCodeMode =
-    runtimeConfig?.executionMode === "code" && runtimeConfig.openai.asyncCodeMode === true;
-  const preparedBody = deps.preparedBody
-    ? structuredClone(deps.preparedBody)
-    : await prepareCodexRequestBody(model, context, effectiveOptions, responsesLite);
-  const daybreak = await resolveCodexDaybreakTicket(daybreakTicket);
-  const body = applyCodexDaybreakAccessPrograms(
-    applyFrozenFastModeDecision(preparedBody, fastModeDecision),
-    daybreak,
-  );
-  if (!isCurrentCodexFastModeDecision(fastModeDecision)) return;
-  if (!daybreak || !isCurrentCodexDaybreakDecision(daybreak)) return;
-  const accountId = extractAccountId(options.apiKey);
-  const routing = resolveCodexRequestRouting({
-    model: body.model,
-    serviceTier: body.service_tier === null ? undefined : body.service_tier,
+  const effectiveOptions = prewarmStreamOptions(options, runtimeConfig, grammarToolInputProperties);
+  const body = await resolvePrewarmBody(model, context, effectiveOptions, {
+    preparedBody: deps.preparedBody,
+    responsesLite,
+    fastModeDecision,
+    daybreakTicket,
   });
-  const headers = buildWebSocketHeaders(
-    model.headers,
-    effectiveOptions.headers,
-    accountId,
-    options.apiKey,
-    options.sessionId,
-    routing.originator,
-    routing.routingHint,
-    {
-      requestKind: "prewarm",
-      model: body.model,
-      reasoningEffort: body.reasoning?.effort ?? undefined,
-    },
-  );
+  if (!body) return undefined;
+  const accountId = extractAccountId(apiKey);
+  const headers = prewarmHeaders(model, effectiveOptions, { accountId, apiKey, sessionId }, body);
   const turnState = deps.preserveContinuation ? undefined : deps.turnState;
   const websocketBody = withCodexTurnState(
     responsesLite ? applyResponsesLiteWebSocketMetadata(body) : body,
@@ -227,15 +284,7 @@ export async function prewarmOpenAICodexWebSocket<TApi extends Api>(
       deps.preserveContinuation,
     );
   } catch (error) {
-    if (isWebSocketUnauthorizedError(error) || isWebSocketForbiddenError(error))
-      invalidateCodexDaybreakEntitlement(options.apiKey, model.baseUrl);
-    if (
-      !options.signal?.aborted &&
-      (isWebSocketUpgradeRequiredError(error) || isWebSocketMessageTooBigError(error))
-    ) {
-      recordWebSocketSseFallback(options.sessionId);
-      return;
-    }
+    if (recoverPrewarmFailure(error, model, options, { apiKey, sessionId })) return undefined;
     throw error;
   }
 }

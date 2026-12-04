@@ -208,7 +208,9 @@ function classifyFailure(result: Extract<RemoteCompactionV2Result, { ok: false }
 function withAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   let abort: (() => void) | undefined;
   const canceled = new Promise<never>((_resolve, reject) => {
-    abort = () => reject(new Error("Codex background preparation aborted"));
+    abort = () => {
+      reject(new Error("Codex background preparation aborted"));
+    };
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
   });
@@ -223,14 +225,14 @@ function acceptLegalCutItem(
   seen: Set<string>,
 ): boolean {
   if (!isJsonRecord(item)) return false;
-  if (item["type"] === "compaction_trigger" || item["status"] === "in_progress") return false;
-  if (item["type"] === "function_call" || item["type"] === "custom_tool_call") {
-    if (!isNonEmptyString(item["call_id"]) || seen.has(item["call_id"])) return false;
-    seen.add(item["call_id"]);
-    open.add(item["call_id"]);
+  if (item.type === "compaction_trigger" || item.status === "in_progress") return false;
+  if (item.type === "function_call" || item.type === "custom_tool_call") {
+    if (!isNonEmptyString(item.call_id) || seen.has(item.call_id)) return false;
+    seen.add(item.call_id);
+    open.add(item.call_id);
   }
-  if (item["type"] === "function_call_output" || item["type"] === "custom_tool_call_output")
-    return isString(item["call_id"]) && open.delete(item["call_id"]);
+  if (item.type === "function_call_output" || item.type === "custom_tool_call_output")
+    return isString(item.call_id) && open.delete(item.call_id);
   return true;
 }
 
@@ -374,7 +376,9 @@ interface PreparationLane {
 function openPreparationLane(callerSignal: AbortSignal, remainingMs: number): PreparationLane {
   const deadline = new AbortController();
   const timer = setTimeout(
-    () => deadline.abort(),
+    () => {
+      deadline.abort();
+    },
     Math.min(Math.ceil(remainingMs), MAX_TIMER_DELAY_MS),
   );
   const lane = new AbortController();
@@ -470,7 +474,9 @@ async function runLaneCompaction(
     customInstructions: frozen.customInstructions,
   });
   return withAbort(
-    operation.finally(() => cleanupOpenAICodexTransportSession(laneSessionId)),
+    operation.finally(() => {
+      cleanupOpenAICodexTransportSession(laneSessionId);
+    }),
     signal,
   );
 }

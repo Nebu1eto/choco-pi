@@ -2,25 +2,57 @@ import type { CacheManager } from "../clients/cache-manager.ts";
 import type { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
 import { arr, bool, num, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
-import type { LSPServiceLike } from "./diagnostics-report.ts";
-import { compactRenderResult } from "./render-compact.ts";
+import type {
+  createLensDiagnosticsTool as createDiagnosticsImplementation,
+  LSPServiceLike,
+} from "./diagnostics-report.ts";
+import { renderDiagnosticsReportResult } from "./diagnostics-report-render.ts";
 import type { ProtocolDictionary, RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeString } from "./runtime-values.ts";
-import { scanningSummaryLine } from "./scan-progress.ts";
 
 const MAX_PATHS_ENTRIES = 200;
 
-type DiagnosticsExecute = (
-  toolCallId: string,
-  params: ProtocolDictionary,
-  signal: AbortSignal | undefined,
-  onUpdate: RuntimeValue,
-  ctx: { cwd?: string; signal?: AbortSignal },
-) => Promise<RuntimeValue>;
+type DiagnosticsExecutable = ReturnType<typeof createDiagnosticsImplementation>;
 
-interface DiagnosticsExecutable {
-  execute: DiagnosticsExecute;
-}
+const DIAGNOSTICS_REPORT_PARAMETERS = hostParams(
+  obj({
+    mode: opt(
+      oneOf(["delta", "all", "full"], {
+        description: "Scan current-turn, edited-file, or project-wide diagnostics.",
+      }),
+    ),
+    refresh_runners: opt(
+      union([bool(), oneOf(["cached", "cheap", "all", "none"])], {
+        description: "Project analyzer refresh level for full mode.",
+      }),
+    ),
+    max_project_files: opt(
+      num({
+        description: "Project-file cap for cheap analyzers.",
+      }),
+    ),
+    max_lsp_files: opt(
+      num({
+        description: "File cap for the full LSP sweep.",
+      }),
+    ),
+    include_generated: opt(
+      bool({
+        description: "Include generated-looking files in project analyzers.",
+      }),
+    ),
+    severity: opt(
+      oneOf(["error", "warning", "all"], {
+        description: "Filter by severity (default: all).",
+      }),
+    ),
+    paths: opt(
+      arr(str(), {
+        maxItems: MAX_PATHS_ENTRIES,
+        description: `Limit diagnostics to at most ${MAX_PATHS_ENTRIES} files or directories.`,
+      }),
+    ),
+  }),
+);
 
 export function createLensDiagnosticsTool(
   cacheManager: CacheManager,
@@ -38,93 +70,8 @@ export function createLensDiagnosticsTool(
     label: "Project diagnostics",
     description: "Query cached, edited-file, or project-wide diagnostic state.",
     promptSnippet: "Review cached or project-wide diagnostics.",
-    renderResult: compactRenderResult<{
-      mode?: string;
-      phase?: string;
-      completed?: number;
-      total?: number;
-      actionableWarnings?: number;
-      qualityIssues?: number;
-      projectDiagnostics?: number;
-      filesWithIssues?: number;
-      filesChecked?: number;
-      totalBlocking?: number;
-      totalErrors?: number;
-      totalWarnings?: number;
-      coldRunners?: string[];
-      failedAnalyzers?: { id: string; summary: string }[];
-    }>(({ details, args, isError, text }) => {
-      const scanning = scanningSummaryLine(details, text);
-      if (scanning) return scanning;
-      const mode = details?.mode ?? (isRuntimeString(args.mode) ? args.mode : "delta");
-      if (isError) {
-        return `diagnostics_report ${mode} — ${text.split("\n")[0] ?? "error"}`;
-      }
-      const coldSuffix =
-        details?.coldRunners && details.coldRunners.length > 0
-          ? ` (${details.coldRunners.length} cold: ${details.coldRunners.join(", ")})`
-          : "";
-      const failedSuffix =
-        details?.failedAnalyzers && details.failedAnalyzers.length > 0
-          ? ` (${details.failedAnalyzers.length} failed: ${details.failedAnalyzers.map((item) => item.id).join(", ")})`
-          : "";
-      if (mode === "delta") {
-        const aw = details?.actionableWarnings ?? 0;
-        const cq = details?.qualityIssues ?? 0;
-        const pd = details?.projectDiagnostics ?? 0;
-        if (aw + cq + pd === 0)
-          return `diagnostics_report delta — clean${coldSuffix}${failedSuffix}`;
-        return `diagnostics_report delta — ${aw} actionable · ${cq} quality · ${pd} project${coldSuffix}${failedSuffix}`;
-      }
-      const b = details?.totalBlocking ?? 0;
-      const e = details?.totalErrors ?? 0;
-      const w = details?.totalWarnings ?? 0;
-      const files = details?.filesWithIssues ?? details?.filesChecked ?? 0;
-      if (b + e + w === 0) {
-        return `diagnostics_report ${mode} — clean (${files} files)${coldSuffix}${failedSuffix}`;
-      }
-      return `diagnostics_report ${mode} — ${b} blocking · ${e} errors · ${w} warnings (${files} files)${coldSuffix}${failedSuffix}`;
-    }),
-    parameters: hostParams(
-      obj({
-        mode: opt(
-          oneOf(["delta", "all", "full"], {
-            description: "Scan current-turn, edited-file, or project-wide diagnostics.",
-          }),
-        ),
-        refresh_runners: opt(
-          union([bool(), oneOf(["cached", "cheap", "all", "none"])], {
-            description: "Project analyzer refresh level for full mode.",
-          }),
-        ),
-        max_project_files: opt(
-          num({
-            description: "Project-file cap for cheap analyzers.",
-          }),
-        ),
-        max_lsp_files: opt(
-          num({
-            description: "File cap for the full LSP sweep.",
-          }),
-        ),
-        include_generated: opt(
-          bool({
-            description: "Include generated-looking files in project analyzers.",
-          }),
-        ),
-        severity: opt(
-          oneOf(["error", "warning", "all"], {
-            description: "Filter by severity (default: all).",
-          }),
-        ),
-        paths: opt(
-          arr(str(), {
-            maxItems: MAX_PATHS_ENTRIES,
-            description: `Limit diagnostics to at most ${MAX_PATHS_ENTRIES} files or directories.`,
-          }),
-        ),
-      }),
-    ),
+    renderResult: renderDiagnosticsReportResult,
+    parameters: DIAGNOSTICS_REPORT_PARAMETERS,
     async execute(
       toolCallId: string,
       params: ProtocolDictionary,

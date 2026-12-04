@@ -1,4 +1,4 @@
-import { type LspBoundaryValue } from "./runtime-guards.ts";
+import { readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import { logLatency } from "./latency-logger.ts";
 
 export type ToolSetMutationReason =
@@ -13,14 +13,8 @@ export interface ToolSetMutation {
   deferralApplies: boolean;
 }
 
-type DeferredToolModel = {
-  compat?: {
-    supportsToolReferences?: boolean;
-  };
-};
-
-export function supportsDeferredTools(model: DeferredToolModel | undefined): boolean {
-  return model?.compat?.supportsToolReferences === true;
+export function supportsDeferredTools(model: LspBoundaryValue): boolean {
+  return readObjectProperty(readObjectProperty(model, "compat"), "supportsToolReferences") === true;
 }
 
 export function isFreshSessionStart(reason: LspBoundaryValue): boolean {

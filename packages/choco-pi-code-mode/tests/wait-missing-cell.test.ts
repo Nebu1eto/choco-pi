@@ -2,14 +2,21 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type {
-  CodeModeExecutionClient,
+import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { compile } from "@earendil-works/pi-schema";
+import type { HostSchema } from "../src/schema-bridge.ts";
+import type { BoundaryValue } from "../src/tools/boundary.ts";
+import {
   SharedCodeModeRuntime,
+  type CodeModeExecutionClient,
 } from "../src/tools/code-mode/shared-runtime.ts";
 import type { RuntimeResponse } from "../src/tools/code-mode/types.ts";
 import type { CodeModeToolDefinition } from "../src/tools/code-mode/types.ts";
 import { WAIT_DESCRIPTION } from "../src/tools/code-mode/custom-tool-prompt.ts";
+import {
+  makeExtensionAPI,
+  makeExtensionToolContext,
+} from "../../../tests/helpers/host-fixtures.ts";
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -23,70 +30,70 @@ registerHooks({
 
 const { registerPublicCodeModeTools } = await import("../src/tools/code-mode/public-tools.ts");
 
-type WaitResult = {
-  content: Array<{ type: string; text?: string }>;
-  details: { codeMode: boolean; cellId: string; status: string };
-  isError?: boolean;
-};
-
-type WaitTool = {
-  name: string;
-  execute(
-    id: string,
-    params: { cell_id: string; yield_time_ms?: number; terminate?: boolean },
-    signal: AbortSignal | undefined,
-    onUpdate: undefined,
-    context: { cwd: string },
-  ): Promise<WaitResult>;
-};
-
-interface StubRegisterApi {
-  registerTool(tool: WaitTool): void;
-  events: ExtensionAPI["events"];
-  on(event: string, handler: () => void): void;
+interface WaitTool {
+  run(id: string, params: BoundaryValue): Promise<AgentToolResult<unknown>>;
 }
 
-type StubEvents = Pick<ExtensionAPI["events"], "on" | "emit">;
+class FixtureCodeModeRuntime extends SharedCodeModeRuntime {
+  readonly #client: CodeModeExecutionClient;
+  readonly #nestedTools: CodeModeToolDefinition[];
 
-type RuntimeStub = Pick<
-  SharedCodeModeRuntime,
-  "getClient" | "collectTools" | "collectRenderTools" | "useRichRendering"
->;
+  constructor(client: CodeModeExecutionClient, nestedTools: CodeModeToolDefinition[]) {
+    super();
+    this.#client = client;
+    this.#nestedTools = nestedTools;
+  }
+
+  override getClient(): Promise<CodeModeExecutionClient> {
+    return Promise.resolve(this.#client);
+  }
+
+  override collectTools(): CodeModeToolDefinition[] {
+    return this.#nestedTools;
+  }
+
+  override collectRenderTools(): CodeModeToolDefinition[] {
+    return [];
+  }
+
+  override useRichRendering(): boolean {
+    return false;
+  }
+}
+
+function waitToolFrom<TParams extends HostSchema, TDetails, TState>(
+  tool: ToolDefinition<TParams, TDetails, TState>,
+): WaitTool {
+  const validator = compile(tool.parameters);
+  const isWaitParams = (value: BoundaryValue): value is Parameters<typeof tool.execute>[1] =>
+    validator.check(value);
+  const ctx = makeExtensionToolContext({ cwd: "/work" });
+  return {
+    run(id, params) {
+      assert.ok(isWaitParams(params), "wait parameters must match the registered schema");
+      return tool.execute(id, params, undefined, undefined, ctx);
+    },
+  };
+}
 
 function registerWaitTool(
   client: CodeModeExecutionClient,
   nestedTools: CodeModeToolDefinition[] = [],
 ): WaitTool {
-  const tools: WaitTool[] = [];
-  const stubEvents: StubEvents = {
-    on: () => () => {},
-    emit() {},
-  };
-  const stubPi: StubRegisterApi = {
-    registerTool(tool) {
-      tools.push(tool);
+  let wait: WaitTool | undefined;
+  const pi = makeExtensionAPI({
+    registerTool: (tool) => {
+      if (tool.name === "wait") wait = waitToolFrom(tool);
     },
-    // SAFETY: The fixture supplies the on and emit members the preflight broker exercises.
-    events: stubEvents as ExtensionAPI["events"],
-    on() {},
-  };
-  // SAFETY: The fixture supplies the registerTool member registerPublicCodeModeTools exercises.
-  const pi = stubPi as ExtensionAPI;
-  const runtimeStub: RuntimeStub = {
-    getClient: () => Promise.resolve(client),
-    collectTools: () => nestedTools,
-    collectRenderTools: () => [],
-    useRichRendering: () => false,
-  };
-  // SAFETY: The fixture supplies every SharedCodeModeRuntime member the wait tool exercises.
-  const runtime = runtimeStub as SharedCodeModeRuntime;
-
-  registerPublicCodeModeTools(pi, runtime);
-  const wait = tools.find((tool) => tool.name === "wait");
+  });
+  registerPublicCodeModeTools(pi, new FixtureCodeModeRuntime(client, nestedTools));
   assert.ok(wait);
   return wait;
 }
 
+function textOf(item: AgentToolResult<unknown>["content"][number]): string | undefined {
+  return item.type === "text" ? item.text : undefined;
+}
 function response(kind: RuntimeResponse["kind"], cellId: string): RuntimeResponse {
   if (kind === "yielded") return { kind, cellId, contentItems: [] };
   if (kind === "terminated") return { kind, cellId, contentItems: [] };
@@ -96,8 +103,7 @@ function response(kind: RuntimeResponse["kind"], cellId: string): RuntimeRespons
 test("missing wait cell returns guidance and clears adaptive wait attempts", async () => {
   const waits: number[] = [];
   let waitCount = 0;
-  // SAFETY: The fixture implements every execution-client method and each exercised response shape.
-  const client = {
+  const client: CodeModeExecutionClient = {
     execute: () => Promise.reject(new Error("not used")),
     wait(cellId: string, yieldTimeMs: number) {
       waits.push(yieldTimeMs);
@@ -111,30 +117,12 @@ test("missing wait cell returns guidance and clears adaptive wait attempts", asy
     },
     terminate: () => Promise.reject(new Error("not used")),
     shutdown: () => Promise.resolve(),
-  } as CodeModeExecutionClient;
+  };
   const wait = registerWaitTool(client);
 
-  await wait.execute(
-    "wait-1",
-    { cell_id: "stale-cell", yield_time_ms: 1_000 },
-    undefined,
-    undefined,
-    { cwd: "/work" },
-  );
-  const missing = await wait.execute(
-    "wait-2",
-    { cell_id: "stale-cell", yield_time_ms: 1_000 },
-    undefined,
-    undefined,
-    { cwd: "/work" },
-  );
-  await wait.execute(
-    "wait-3",
-    { cell_id: "stale-cell", yield_time_ms: 1_000 },
-    undefined,
-    undefined,
-    { cwd: "/work" },
-  );
+  await wait.run("wait-1", { cell_id: "stale-cell", yield_time_ms: 1_000 });
+  const missing = await wait.run("wait-2", { cell_id: "stale-cell", yield_time_ms: 1_000 });
+  await wait.run("wait-3", { cell_id: "stale-cell", yield_time_ms: 1_000 });
 
   assert.deepEqual(waits, [5_000, 10_000, 5_000]);
   assert.deepEqual(missing, {
@@ -154,8 +142,7 @@ test("missing wait cell returns guidance and clears adaptive wait attempts", asy
 });
 
 test("terminating a missing cell reports that it is already gone", async () => {
-  // SAFETY: The fixture implements every execution-client method and the exercised response shape.
-  const client = {
+  const client: CodeModeExecutionClient = {
     execute: () => Promise.reject(new Error("not used")),
     wait: () => Promise.reject(new Error("not used")),
     terminate(cellId: string) {
@@ -166,16 +153,10 @@ test("terminating a missing cell reports that it is already gone", async () => {
       });
     },
     shutdown: () => Promise.resolve(),
-  } as CodeModeExecutionClient;
+  };
   const wait = registerWaitTool(client);
 
-  const result = await wait.execute(
-    "wait-terminate",
-    { cell_id: "gone-cell", terminate: true },
-    undefined,
-    undefined,
-    { cwd: "/work" },
-  );
+  const result = await wait.run("wait-terminate", { cell_id: "gone-cell", terminate: true });
 
   assert.deepEqual(result, {
     content: [{ type: "text", text: 'Exec cell "gone-cell" is already gone.' }],
@@ -200,9 +181,9 @@ test("numeric missing cell resumes an available exec session exactly once", asyn
     usage: "await tools.write_stdin({ session_id: 7 })",
     deferLoading: false,
     kind: "function",
-    async invoke(input) {
+    invoke(input) {
       invocations.push(input);
-      return { output: "resumed output", exit_code: 0 };
+      return Promise.resolve({ output: "resumed output", exit_code: 0 });
     },
   };
   const client: CodeModeExecutionClient = {
@@ -224,32 +205,20 @@ test("numeric missing cell resumes an available exec session exactly once", asyn
     },
   };
   const wait = registerWaitTool(client, [writeStdin]);
-  const resumed = await wait.execute(
-    "wait-resume",
-    { cell_id: "7", yield_time_ms: 1_000 },
-    undefined,
-    undefined,
-    { cwd: "/work" },
-  );
+  const resumed = await wait.run("wait-resume", { cell_id: "7", yield_time_ms: 1_000 });
 
   assert.deepEqual(invocations, [{ session_id: 7, yield_time_ms: 1_000 }]);
-  assert.deepEqual(
-    resumed.content.map((item) => item.text),
-    [
-      "Recovered wait cell_id 7 as exec_command session_id 7 and continued it with write_stdin",
-      "resumed output",
-      "Process exited with code 0",
-    ],
-  );
+  assert.deepEqual(resumed.content.map(textOf), [
+    "Recovered wait cell_id 7 as exec_command session_id 7 and continued it with write_stdin",
+    "resumed output",
+    "Process exited with code 0",
+  ]);
 
   const denied = registerWaitTool(client);
-  const missing = await denied.execute(
-    "wait-denied",
-    { cell_id: "7", yield_time_ms: 1_000 },
-    undefined,
-    undefined,
-    { cwd: "/work" },
+  const missing = await denied.run("wait-denied", { cell_id: "7", yield_time_ms: 1_000 });
+  assert.match(
+    (missing.content[0] ? textOf(missing.content[0]) : undefined) ?? "",
+    /does not exist in this session/,
   );
-  assert.match(missing.content[0]?.text ?? "", /does not exist in this session/);
   assert.equal(invocations.length, 1);
 });

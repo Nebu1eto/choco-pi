@@ -182,42 +182,25 @@ export function parseFindQueryAndPath(args: string[]): [string | undefined, stri
   return [query, path];
 }
 
+const HEAD_LINE_COUNT = /^[0-9]+$/;
+const TAIL_LINE_COUNT = /^\+?[0-9]+$/;
+
 export function readPathFromHeadTail(args: string[], tool: "head" | "tail"): string | undefined {
   if (args.length === 1 && !args[0]!.startsWith("-")) return args[0]!;
-  if (tool === "head") {
-    const hasValidN =
-      args[0] === "-n"
-        ? /^[0-9]+$/.test(args[1] ?? "")
-        : (args[0]?.startsWith("-n") ?? false) && /^[0-9]+$/.test(args[0]!.slice(2));
-    if (hasValidN) {
-      const candidates: string[] = [];
-      for (let index = 0; index < args.length; index++) {
-        if (index === 0 && args[index] === "-n" && /^[0-9]+$/.test(args[index + 1] ?? "")) {
-          index += 1;
-          continue;
-        }
-        candidates.push(args[index]!);
-      }
-      return candidates.find((candidate) => !candidate.startsWith("-"));
-    }
-    return undefined;
-  }
-  const hasValidN =
-    args[0] === "-n"
-      ? /^\+?[0-9]+$/.test(args[1] ?? "")
-      : (args[0]?.startsWith("-n") ?? false) && /^\+?[0-9]+$/.test(args[0]!.slice(2));
-  if (hasValidN) {
-    const candidates: string[] = [];
-    for (let index = 0; index < args.length; index++) {
-      if (index === 0 && args[index] === "-n" && /^\+?[0-9]+$/.test(args[index + 1] ?? "")) {
-        index += 1;
-        continue;
-      }
-      candidates.push(args[index]!);
-    }
-    return candidates.find((candidate) => !candidate.startsWith("-"));
-  }
-  return undefined;
+  const countPattern = tool === "head" ? HEAD_LINE_COUNT : TAIL_LINE_COUNT;
+  if (!hasLineCountOption(args, countPattern)) return undefined;
+  const operands = isSeparateLineCount(args, countPattern) ? args.slice(2) : args;
+  return operands.find((candidate) => !candidate.startsWith("-"));
+}
+
+function isSeparateLineCount(args: string[], countPattern: RegExp): boolean {
+  return args[0] === "-n" && countPattern.test(args[1] ?? "");
+}
+
+function hasLineCountOption(args: string[], countPattern: RegExp): boolean {
+  const first = args[0];
+  if (first === "-n") return countPattern.test(args[1] ?? "");
+  return first !== undefined && first.startsWith("-n") && countPattern.test(first.slice(2));
 }
 
 function isValidSedRange(value: string | undefined): boolean {
@@ -237,7 +220,7 @@ export function sedReadPath(args: string[]): string | undefined {
   let hasRangeScript = false;
   for (let index = 0; index < trimmed.length; index++) {
     const token = trimmed[index]!;
-    if ((token === "-e" || token === "--expression") && isValidSedRange(trimmed[index + 1]!)) {
+    if ((token === "-e" || token === "--expression") && isValidSedRange(trimmed[index + 1])) {
       hasRangeScript = true;
     }
     if (!token.startsWith("-") && isValidSedRange(token)) {
@@ -248,6 +231,6 @@ export function sedReadPath(args: string[]): string | undefined {
   const candidates = skipFlagValues(trimmed, ["-e", "-f", "--expression", "--file"]);
   const nonFlags = candidates.filter((token) => !token.startsWith("-"));
   if (nonFlags.length === 0) return undefined;
-  if (isValidSedRange(nonFlags[0]!)) return nonFlags[1]!;
+  if (isValidSedRange(nonFlags[0])) return nonFlags[1]!;
   return nonFlags[0]!;
 }

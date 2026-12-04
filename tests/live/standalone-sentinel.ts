@@ -50,11 +50,12 @@ function installProbe(roots: readonly string[], logFile: string | undefined): vo
     for (const name of Object.keys(target)) {
       if (/^[A-Z]/.test(name) || name === "promises" || name === "constants") continue;
       const descriptor = Object.getOwnPropertyDescriptor(target, name);
-      const original = descriptor?.value;
+      const original: unknown = descriptor?.value;
       if (!(original instanceof Function) || descriptor?.configurable !== true) continue;
       const wrapped = (...args: unknown[]) => {
         report(`${prefix}${name}`, args);
-        return original.apply(target, args);
+        const result: unknown = original.apply(target, args);
+        return result;
       };
       Object.defineProperty(target, name, { ...descriptor, value: wrapped });
     }
@@ -237,7 +238,10 @@ async function exchange(
   stdin.end();
   const exited = new Promise<number | null>((resolve) => {
     if (child.exitCode !== null) resolve(child.exitCode);
-    else child.once("exit", (code) => resolve(code));
+    else
+      child.once("exit", (code) => {
+        resolve(code);
+      });
   });
   const killer = setTimeout(() => child.kill("SIGTERM"), 15_000);
   const exitCode = await exited;
@@ -249,11 +253,12 @@ async function exchange(
 function jsonField(line: string | undefined, key: string): string | boolean | null {
   if (line === undefined) return null;
   const parsed: unknown = JSON.parse(line);
-  const value =
+  const value: unknown =
     parsed instanceof Object ? Object.getOwnPropertyDescriptor(parsed, key)?.value : undefined;
+  if (Object(value) instanceof String) return String(value);
   if (value === undefined || value === null) return null;
   if (value === true || value === false) return value;
-  return value instanceof Object ? JSON.stringify(value) : String(value);
+  return JSON.stringify(value);
 }
 
 function rpcId(line: string): string | null {
@@ -295,17 +300,9 @@ async function runRpc(options: Options, environment: NodeJS.ProcessEnv, stderrFi
   };
 }
 
-async function main(): Promise<number> {
-  const options = parseOptions(process.argv.slice(2));
-  const piDir = path.join(options.home, ".pi");
-  const realPiDir = path.join(await fsPromises.realpath(options.home), ".pi");
-  const work = path.join(options.home, "..", `sentinel-${process.pid}`);
-  await fsPromises.mkdir(work, { recursive: true });
-  await fsPromises.mkdir(options.project, { recursive: true });
-  await preparePoison(piDir);
-  await backdatePoisonAtimes(piDir);
-  const before = await listing(piDir);
-  const logFile = path.join(work, "hits.log");
+type RpcRun = Awaited<ReturnType<typeof runRpc>>;
+
+function sentinelEnvironment(options: Options, roots: readonly string[], logFile: string) {
   const environment: NodeJS.ProcessEnv = {
     HOME: options.home,
     PATH: options.searchPath,
@@ -313,14 +310,15 @@ async function main(): Promise<number> {
     PI_OFFLINE: "1",
     NODE_OPTIONS: `--import=${SELF}`,
     BUN_OPTIONS: `--preload=${SELF}`,
-    [ROOTS_VARIABLE]: [...new Set([piDir, realPiDir])].join(path.delimiter),
+    [ROOTS_VARIABLE]: [...new Set(roots)].join(path.delimiter),
     [LOG_VARIABLE]: logFile,
   };
   if (options.runtime !== null) environment.CHOCO_PI_RUNTIME = options.runtime;
-  const runtime = await resolvedRuntime(options, environment);
+  return environment;
+}
 
-  const rpc = await runRpc(options, environment, path.join(work, "rpc.stderr"));
-  const acp = await exchange(
+function runAcp(options: Options, environment: NodeJS.ProcessEnv, stderrFile: string) {
+  return exchange(
     options,
     environment,
     ["self", "acp"],
@@ -339,65 +337,119 @@ async function main(): Promise<number> {
       }),
     ],
     acpId,
-    path.join(work, "acp.stderr"),
+    stderrFile,
   );
-  const afterFirst = await listing(piDir);
+}
 
+async function runRpcWithLockedProfile(
+  options: Options,
+  environment: NodeJS.ProcessEnv,
+  piDir: string,
+  stderrFile: string,
+): Promise<RpcRun> {
   const originalMode = (await fsPromises.stat(piDir)).mode & 0o7777;
   await fsPromises.chmod(piDir, 0o000);
-  let locked;
   try {
-    locked = await runRpc(options, environment, path.join(work, "rpc-locked.stderr"));
+    return await runRpc(options, environment, stderrFile);
   } finally {
     await fsPromises.chmod(piDir, originalMode);
   }
-  const afterLocked = await listing(piDir);
-  const readFiles = await readPoisonFiles(piDir);
-  const logged = (await exists(logFile)) ? await fsPromises.readFile(logFile, "utf8") : "";
-  const hits = [
+}
+
+function sentinelHits(texts: readonly string[]): string[] {
+  return [
     ...new Set(
-      [rpc.result.stderr, acp.stderr, locked.result.stderr, logged]
-        .flatMap((text) => text.split("\n"))
-        .filter((line) => line.startsWith(HIT_PREFIX)),
+      texts.flatMap((text) => text.split("\n")).filter((line) => line.startsWith(HIT_PREFIX)),
     ),
   ];
-  const acpSession = acp.responses.get("2");
-  const summary = {
-    runtime,
-    hits,
-    read_files: readFiles,
-    listing_unchanged: before === afterFirst && before === afterLocked,
+}
+
+function extensionErrors(stderrs: readonly string[]): string[] {
+  return stderrs
+    .flatMap((text) => text.split("\n"))
+    .filter((line) => /Failed to load extension|Error:/.test(line) && !line.startsWith(HIT_PREFIX));
+}
+
+function acpSessionState(response: string | undefined): string {
+  if (response === undefined) return "no response";
+  if (jsonField(response, "error") === null) return "created";
+  return response.slice(0, 300);
+}
+
+type SentinelRuns = { rpc: RpcRun; acp: Exchange; locked: RpcRun };
+
+function sentinelSummary(
+  runs: SentinelRuns,
+  evidence: { runtime: string; hits: string[]; readFiles: string[]; listingUnchanged: boolean },
+  work: string,
+) {
+  const { rpc, acp, locked } = runs;
+  return {
+    runtime: evidence.runtime,
+    hits: evidence.hits,
+    read_files: evidence.readFiles,
+    listing_unchanged: evidence.listingUnchanged,
     rpc_started: rpc.started,
     rpc_commands_listed: rpc.commandsListed,
     sentinel_loaded: rpc.sentinelLoaded,
     rpc_exit: rpc.result.exitCode,
     acp_initialized: jsonField(acp.responses.get("1"), "result") !== null,
-    acp_session:
-      acpSession === undefined
-        ? "no response"
-        : jsonField(acpSession, "error") === null
-          ? "created"
-          : acpSession.slice(0, 300),
+    acp_session: acpSessionState(acp.responses.get("2")),
     locked_started: locked.started,
     locked_eacces: /EACCES|EPERM/.test(locked.result.stderr),
-    extension_errors: [rpc.result.stderr, acp.stderr, locked.result.stderr]
-      .flatMap((text) => text.split("\n"))
-      .filter(
-        (line) => /Failed to load extension|Error:/.test(line) && !line.startsWith(HIT_PREFIX),
-      ),
+    extension_errors: extensionErrors([rpc.result.stderr, acp.stderr, locked.result.stderr]),
     work,
   };
-  const pass =
-    hits.length === 0 &&
-    readFiles.length === 0 &&
-    (options.runtime === null || runtime.includes(`"name":"${options.runtime}"`)) &&
+}
+
+function sentinelPassed(options: Options, summary: ReturnType<typeof sentinelSummary>): boolean {
+  return (
+    summary.hits.length === 0 &&
+    summary.read_files.length === 0 &&
+    (options.runtime === null || summary.runtime.includes(`"name":"${options.runtime}"`)) &&
     summary.listing_unchanged &&
     summary.rpc_started &&
     summary.rpc_commands_listed &&
     !summary.sentinel_loaded &&
     summary.acp_initialized &&
     summary.locked_started &&
-    !summary.locked_eacces;
+    !summary.locked_eacces
+  );
+}
+
+async function main(): Promise<number> {
+  const options = parseOptions(process.argv.slice(2));
+  const piDir = path.join(options.home, ".pi");
+  const realPiDir = path.join(await fsPromises.realpath(options.home), ".pi");
+  const work = path.join(options.home, "..", `sentinel-${process.pid}`);
+  await fsPromises.mkdir(work, { recursive: true });
+  await fsPromises.mkdir(options.project, { recursive: true });
+  await preparePoison(piDir);
+  await backdatePoisonAtimes(piDir);
+  const before = await listing(piDir);
+  const logFile = path.join(work, "hits.log");
+  const environment = sentinelEnvironment(options, [piDir, realPiDir], logFile);
+  const runtime = await resolvedRuntime(options, environment);
+
+  const rpc = await runRpc(options, environment, path.join(work, "rpc.stderr"));
+  const acp = await runAcp(options, environment, path.join(work, "acp.stderr"));
+  const afterFirst = await listing(piDir);
+  const locked = await runRpcWithLockedProfile(
+    options,
+    environment,
+    piDir,
+    path.join(work, "rpc-locked.stderr"),
+  );
+  const afterLocked = await listing(piDir);
+  const readFiles = await readPoisonFiles(piDir);
+  const logged = (await exists(logFile)) ? await fsPromises.readFile(logFile, "utf8") : "";
+  const hits = sentinelHits([rpc.result.stderr, acp.stderr, locked.result.stderr, logged]);
+  const summary = sentinelSummary(
+    { rpc, acp, locked },
+    { runtime, hits, readFiles, listingUnchanged: before === afterFirst && before === afterLocked },
+    work,
+  );
+  const pass = sentinelPassed(options, summary);
   console.log(JSON.stringify({ pass, ...summary }, null, 2));
   return pass ? 0 : 1;
 }

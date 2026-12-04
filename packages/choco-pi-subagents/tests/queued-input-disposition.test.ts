@@ -14,6 +14,7 @@ import { hostParams } from "../src/schema-bridge.ts";
 import { type AgentMessageRecord, deliverAgentMessage } from "../src/agent-message.ts";
 import { createMentionCloneAgentTool } from "../src/mention-clone.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const consumeAllInput: ExtensionFactory = (pi) => {
   pi.on("input", () => ({ action: "handled" }));
@@ -100,11 +101,12 @@ test("the mention clone runs the Agent tool on the main session with the clone c
     label: "Agent",
     description: "probe",
     parameters: hostParams(obj({ run_in_background: opt(bool()) }, { open: true })),
-    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-      received = ctx;
-      assert.equal(params.run_in_background, true);
-      return { content: [{ type: "text", text: "started" }], details: undefined };
-    },
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) =>
+      promiseFrom(() => {
+        received = ctx;
+        assert.equal(params.run_in_background, true);
+        return { content: [{ type: "text", text: "started" }], details: undefined };
+      }),
   });
   const mainSession: AgentSession = main.session;
   const mainCtx: ExtensionContext = main.ctx;

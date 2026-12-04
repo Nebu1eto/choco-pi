@@ -1,11 +1,11 @@
-import type { RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeArray, type RuntimeValue } from "./runtime-values.ts";
 
 const CAPITAL = /[A-Z]/g;
 
 function isPlainRecord(value: RuntimeValue): value is { [key: string]: RuntimeValue } {
   if (value === null || value === undefined) return false;
   if (Object(value) !== value) return false;
-  const prototype = Object.getPrototypeOf(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
@@ -14,7 +14,7 @@ export function snakeCaseKey(key: string): string {
 }
 
 export function toSnakeCaseKeys(value: RuntimeValue): RuntimeValue {
-  if (Array.isArray(value)) return value.map((item) => toSnakeCaseKeys(item));
+  if (isRuntimeArray(value)) return value.map((item) => toSnakeCaseKeys(item));
   if (!isPlainRecord(value)) return value;
   const converted: { [key: string]: RuntimeValue } = {};
   for (const [key, entry] of Object.entries(value)) {

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { compile, obj, str } from "@earendil-works/pi-schema";
 import runtimeModelPrompt from "../profile/extensions/runtime-model-prompt.ts";
 import {
   composeModelGuidancePrompt,
   MODEL_GUIDANCE_START,
   parseModelGuidance,
 } from "../profile/extensions/lib/model-guidance.ts";
+import { loadFixtureExtension, makeExtensionContext, testModel } from "./helpers/host-fixtures.ts";
 
 const guidanceSource = readFileSync(
   new URL("../profile/model-guidance.md", import.meta.url),
@@ -27,27 +28,21 @@ const [first, second] = [...guidance.models.entries()]
 assert.ok(first && second, "the guidance file configures at least two distinct sections");
 const keyOf = (model: { provider: string; id: string }) => model.provider + "/" + model.id;
 
-interface MockBeforeAgentStartResult {
-  systemPrompt: string;
-}
+const BeforeAgentStartResult = compile(obj({ systemPrompt: str() }, { open: true }));
 
-type MockBeforeAgentStartHandler = (
-  event: { type: "before_agent_start"; prompt: string; systemPrompt: string },
-  context: { model?: { provider: string; id: string } },
-) => MockBeforeAgentStartResult;
+const extension = await loadFixtureExtension(runtimeModelPrompt);
+const [beforeAgentStart] = extension.handlers("before_agent_start");
+assert.ok(beforeAgentStart, "the extension registers a before_agent_start hook");
 
 function runtimeResult(systemPrompt: string, model?: { provider: string; id: string }): string {
-  let handler: MockBeforeAgentStartHandler | undefined;
-  const mockApi = {
-    on(event: string, registered: MockBeforeAgentStartHandler) {
-      assert.equal(event, "before_agent_start");
-      handler = registered;
-    },
-  };
-  // SAFETY: The production extension uses only the modeled `on` registration surface in this test.
-  runtimeModelPrompt(mockApi as ExtensionAPI);
-  assert.ok(handler);
-  const result = handler({ type: "before_agent_start", prompt: "test", systemPrompt }, { model });
+  const ctx = makeExtensionContext({
+    model: model ? testModel(model.provider, model.id) : undefined,
+  });
+  const result: unknown = beforeAgentStart(
+    { type: "before_agent_start", prompt: "test", systemPrompt },
+    ctx,
+  );
+  assert.ok(BeforeAgentStartResult.check(result), "the hook returns a system prompt synchronously");
   return result.systemPrompt;
 }
 

@@ -136,80 +136,115 @@ async function makeRoot(): Promise<{ root: string; project: string }> {
   return { root, project };
 }
 
+function rewoundParentEntries() {
+  return [
+    header("parent", "/work/app", 0),
+    user("u1", null, 1000),
+    assistant("a1", "u1", 2000, { toolCalls: ["read"] }),
+    toolResult("t1", "a1", 3000, "read"),
+    assistant("a2", "t1", 4000),
+    assistant("a3", "u1", 5000, { usage: usage(10, 5, 0, 0, 0.1) }),
+    {
+      type: "compaction",
+      id: "c1",
+      parentId: "a2",
+      timestamp: iso(6000),
+      summary: "s",
+      firstKeptEntryId: "a2",
+      tokensBefore: 1,
+      usage: usage(1, 1, 0, 0, 0.01),
+    },
+    {
+      type: "branch_summary",
+      id: "b1",
+      parentId: "c1",
+      timestamp: iso(6500),
+      fromId: "a3",
+      summary: "s",
+      usage: usage(2, 2, 0, 0, 0.02),
+    },
+    {
+      type: "usage",
+      id: "w1",
+      parentId: "b1",
+      timestamp: iso(7000),
+      kind: "cache_warm",
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      usage: usage(0, 0, 500, 0, 0.05),
+    },
+    toolResult("t2", "b1", 7500, "advisor", { usage: usage(300, 100, 0, 0, 0.3) }),
+    assistant("a4", "u1", 8000, { usage: usage(0, 0, 0, 0, 0), stopReason: "error" }),
+  ];
+}
+
+function subagentChildEntries(parentFile: string) {
+  return [
+    header("child", "/work/app", 1_800_000, parentFile),
+    {
+      type: "custom",
+      id: "m1",
+      parentId: null,
+      timestamp: iso(1_800_000),
+      customType: SUBAGENT_MARKER_TYPE,
+      data: { agentId: "x", agentType: "explore", parentSessionId: "parent" },
+    },
+    user("u2", "m1", 1_801_000),
+    assistant("a6", "u2", 1_802_000, { toolCalls: ["exec"] }),
+    toolResult("t3", "a6", 1_803_000, "exec", { nested: ["mcp__github__get_file_contents"] }),
+    assistant("a7", "t3", 1_804_000),
+  ];
+}
+
+async function writeRewindForkAndChild(project: string): Promise<string> {
+  const parentFile = path.join(project, "2026-10-20T10-00-00-000Z_parent.jsonl");
+  const parentEntries = rewoundParentEntries();
+  await writeFile(parentFile, lines(parentEntries));
+  const forkFile = path.join(project, "2026-10-20T11-00-00-000Z_fork.jsonl");
+  await writeFile(
+    forkFile,
+    lines([
+      header("fork", "/work/app", 3_600_000, parentFile),
+      ...parentEntries.slice(1, 5),
+      assistant("a5", "a2", 3_700_000),
+    ]),
+  );
+  const childFile = path.join(project, "2026-10-20T10-30-00-000Z_child.jsonl");
+  await writeFile(childFile, lines(subagentChildEntries(parentFile)));
+  await writeFile(path.join(project, "2026-10-20T12-00-00-000Z_empty.jsonl"), "");
+  return parentFile;
+}
+
+type BilledRecord = ReturnType<typeof billedRecords>[number];
+
+function assertCallFeatures(byId: Map<string | undefined, BilledRecord>): void {
+  assert.equal(byId.get("a1")?.feature, FEATURE_CONVERSATION);
+  assert.equal(byId.get("a2")?.feature, "built-in tools");
+  assert.equal(
+    byId.get("a3")?.feature,
+    FEATURE_CONVERSATION,
+    "the abandoned branch is a real call",
+  );
+  assert.equal(byId.get("c1")?.feature, FEATURE_COMPACTION);
+  assert.equal(byId.get("c1")?.provider, "anthropic", "a summary inherits the last model seen");
+  assert.equal(byId.get("b1")?.kind, "branch_summary");
+  assert.equal(byId.get("w1")?.feature, FEATURE_CACHE_WARMING);
+  assert.equal(byId.get("t2")?.feature, FEATURE_TOOL_INTERNAL);
+  assert.equal(byId.get("a4")?.failed, true);
+  assert.equal(byId.get("a6")?.isSubagent, true);
+  assert.equal(byId.get("a7")?.isSubagent, true);
+  assert.equal(
+    byId.get("a7")?.feature,
+    "MCP: github",
+    "code mode reaching an MCP server charges the server",
+  );
+  assert.equal(byId.get("a5")?.cwd, "/work/app");
+}
+
 test("counts every billed call once across a rewind branch, a fork copy, and a subagent child", async () => {
   const { root, project } = await makeRoot();
   try {
-    const parentFile = path.join(project, "2026-10-20T10-00-00-000Z_parent.jsonl");
-    const parentEntries = [
-      header("parent", "/work/app", 0),
-      user("u1", null, 1000),
-      assistant("a1", "u1", 2000, { toolCalls: ["read"] }),
-      toolResult("t1", "a1", 3000, "read"),
-      assistant("a2", "t1", 4000),
-      assistant("a3", "u1", 5000, { usage: usage(10, 5, 0, 0, 0.1) }),
-      {
-        type: "compaction",
-        id: "c1",
-        parentId: "a2",
-        timestamp: iso(6000),
-        summary: "s",
-        firstKeptEntryId: "a2",
-        tokensBefore: 1,
-        usage: usage(1, 1, 0, 0, 0.01),
-      },
-      {
-        type: "branch_summary",
-        id: "b1",
-        parentId: "c1",
-        timestamp: iso(6500),
-        fromId: "a3",
-        summary: "s",
-        usage: usage(2, 2, 0, 0, 0.02),
-      },
-      {
-        type: "usage",
-        id: "w1",
-        parentId: "b1",
-        timestamp: iso(7000),
-        kind: "cache_warm",
-        provider: "anthropic",
-        model: "claude-opus-5-5",
-        usage: usage(0, 0, 500, 0, 0.05),
-      },
-      toolResult("t2", "b1", 7500, "advisor", { usage: usage(300, 100, 0, 0, 0.3) }),
-      assistant("a4", "u1", 8000, { usage: usage(0, 0, 0, 0, 0), stopReason: "error" }),
-    ];
-    await writeFile(parentFile, lines(parentEntries));
-    const forkFile = path.join(project, "2026-10-20T11-00-00-000Z_fork.jsonl");
-    await writeFile(
-      forkFile,
-      lines([
-        header("fork", "/work/app", 3_600_000, parentFile),
-        ...parentEntries.slice(1, 5),
-        assistant("a5", "a2", 3_700_000),
-      ]),
-    );
-    const childFile = path.join(project, "2026-10-20T10-30-00-000Z_child.jsonl");
-    await writeFile(
-      childFile,
-      lines([
-        header("child", "/work/app", 1_800_000, parentFile),
-        {
-          type: "custom",
-          id: "m1",
-          parentId: null,
-          timestamp: iso(1_800_000),
-          customType: SUBAGENT_MARKER_TYPE,
-          data: { agentId: "x", agentType: "explore", parentSessionId: "parent" },
-        },
-        user("u2", "m1", 1_801_000),
-        assistant("a6", "u2", 1_802_000, { toolCalls: ["exec"] }),
-        toolResult("t3", "a6", 1_803_000, "exec", { nested: ["mcp__github__get_file_contents"] }),
-        assistant("a7", "t3", 1_804_000),
-      ]),
-    );
-    await writeFile(path.join(project, "2026-10-20T12-00-00-000Z_empty.jsonl"), "");
-
+    const parentFile = await writeRewindForkAndChild(project);
     const cache: ScanCache = new Map();
     const scanned = await scanSessions([root], cache);
     assert.equal(scanned.files, 4);
@@ -223,28 +258,7 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
     const keys = all.records.map((record) => record.key.split("|")[0]);
     assert.deepEqual(keys, ["a1", "a2", "a3", "c1", "b1", "w1", "t2", "a4", "a6", "a7", "a5"]);
 
-    const byId = new Map(all.records.map((record) => [record.key.split("|")[0], record]));
-    assert.equal(byId.get("a1")?.feature, FEATURE_CONVERSATION);
-    assert.equal(byId.get("a2")?.feature, "built-in tools");
-    assert.equal(
-      byId.get("a3")?.feature,
-      FEATURE_CONVERSATION,
-      "the abandoned branch is a real call",
-    );
-    assert.equal(byId.get("c1")?.feature, FEATURE_COMPACTION);
-    assert.equal(byId.get("c1")?.provider, "anthropic", "a summary inherits the last model seen");
-    assert.equal(byId.get("b1")?.kind, "branch_summary");
-    assert.equal(byId.get("w1")?.feature, FEATURE_CACHE_WARMING);
-    assert.equal(byId.get("t2")?.feature, FEATURE_TOOL_INTERNAL);
-    assert.equal(byId.get("a4")?.failed, true);
-    assert.equal(byId.get("a6")?.isSubagent, true);
-    assert.equal(byId.get("a7")?.isSubagent, true);
-    assert.equal(
-      byId.get("a7")?.feature,
-      "MCP: github",
-      "code mode reaching an MCP server charges the server",
-    );
-    assert.equal(byId.get("a5")?.cwd, "/work/app");
+    assertCallFeatures(new Map(all.records.map((record) => [record.key.split("|")[0], record])));
     assert.ok(all.records.every((record) => record.key.includes("|")));
 
     assert.ok(scanned.sessions.every((session) => session.cwd === "/work/app"));
@@ -258,85 +272,99 @@ test("counts every billed call once across a rewind branch, a fork copy, and a s
   }
 });
 
+function subagentMarker(
+  id: string,
+  offsetMs: number,
+  parentSessionId: string,
+  rootSessionId?: string,
+) {
+  return {
+    type: "custom",
+    id,
+    parentId: null,
+    timestamp: iso(offsetMs),
+    customType: SUBAGENT_MARKER_TYPE,
+    data: { agentId: id, agentType: "explore", parentSessionId, rootSessionId },
+  };
+}
+
+function subagentUsageReport(id: string, offsetMs: number, note: string, cost: number) {
+  return {
+    type: "usage",
+    id,
+    parentId: "ra1",
+    timestamp: iso(offsetMs),
+    kind: "subagent",
+    provider: "openai",
+    model: "gpt-5.6-sol",
+    note,
+    usage: usage(10, 5, 0, 0, cost),
+  };
+}
+
+async function writeReportedSubagentTree(project: string): Promise<void> {
+  const rootFile = path.join(project, "2026-10-20T10-00-00-000Z_root.jsonl");
+  await writeFile(
+    rootFile,
+    lines([
+      header("root", "/work/app", 0),
+      user("ru1", null, 1000),
+      assistant("ra1", "ru1", 2000),
+      subagentUsageReport("s1", 9000, "persisted", 0.3),
+      subagentUsageReport("s2", 9100, "in-memory", 0.2),
+      subagentUsageReport("s3", 9200, "nested", 0.1),
+      subagentUsageReport("s4", 9300, "under-in-memory", 0.05),
+    ]),
+  );
+  const childFile = path.join(project, "2026-10-20T10-00-03-000Z_child.jsonl");
+  await writeFile(
+    childFile,
+    lines([
+      header("child", "/work/app", 3000, rootFile),
+      subagentMarker("cm", 3000, "root"),
+      user("cu1", "cm", 3100),
+      assistant("ca1", "cu1", 3200, { usage: usage(10, 5, 0, 0, 0.3) }),
+      toolResult("ct1", "ca1", 3300, "advisor", { usage: usage(2, 2, 0, 0, 0.02) }),
+    ]),
+  );
+  await writeFile(
+    path.join(project, "2026-10-20T10-00-04-000Z_grand.jsonl"),
+    lines([
+      header("grand", "/work/app", 4000, childFile),
+      subagentMarker("gm", 4000, "child"),
+      assistant("ga1", "gm", 4100, { usage: usage(10, 5, 0, 0, 0.1) }),
+    ]),
+  );
+  await writeFile(
+    path.join(project, "2026-10-20T10-00-05-000Z_orphan.jsonl"),
+    lines([
+      header("orphan", "/work/app", 5000),
+      subagentMarker("om", 5000, "in-memory-middle", "root"),
+      assistant("oa1", "om", 5100, { usage: usage(10, 5, 0, 0, 0.05) }),
+    ]),
+  );
+}
+
+async function writeLegacySubagentPair(project: string): Promise<void> {
+  await writeFile(
+    path.join(project, "2026-10-20T09-00-00-000Z_legacy.jsonl"),
+    lines([header("legacy", "/work/app", -3_600_000), assistant("la1", null, -3_599_000)]),
+  );
+  await writeFile(
+    path.join(project, "2026-10-20T09-00-01-000Z_legacy-child.jsonl"),
+    lines([
+      header("legacy-child", "/work/app", -3_599_000),
+      subagentMarker("dm", -3_599_000, "legacy"),
+      assistant("da1", "dm", -3_598_000),
+    ]),
+  );
+}
+
 test("bills subagent runs from the root's usage entries instead of the child sessions", async () => {
   const { root, project } = await makeRoot();
   try {
-    const marker = (
-      id: string,
-      offsetMs: number,
-      parentSessionId: string,
-      rootSessionId?: string,
-    ) => ({
-      type: "custom",
-      id,
-      parentId: null,
-      timestamp: iso(offsetMs),
-      customType: SUBAGENT_MARKER_TYPE,
-      data: { agentId: id, agentType: "explore", parentSessionId, rootSessionId },
-    });
-    const report = (id: string, offsetMs: number, note: string, cost: number) => ({
-      type: "usage",
-      id,
-      parentId: "ra1",
-      timestamp: iso(offsetMs),
-      kind: "subagent",
-      provider: "openai",
-      model: "gpt-5.6-sol",
-      note,
-      usage: usage(10, 5, 0, 0, cost),
-    });
-    const rootFile = path.join(project, "2026-10-20T10-00-00-000Z_root.jsonl");
-    await writeFile(
-      rootFile,
-      lines([
-        header("root", "/work/app", 0),
-        user("ru1", null, 1000),
-        assistant("ra1", "ru1", 2000),
-        report("s1", 9000, "persisted", 0.3),
-        report("s2", 9100, "in-memory", 0.2),
-        report("s3", 9200, "nested", 0.1),
-        report("s4", 9300, "under-in-memory", 0.05),
-      ]),
-    );
-    const childFile = path.join(project, "2026-10-20T10-00-03-000Z_child.jsonl");
-    await writeFile(
-      childFile,
-      lines([
-        header("child", "/work/app", 3000, rootFile),
-        marker("cm", 3000, "root"),
-        user("cu1", "cm", 3100),
-        assistant("ca1", "cu1", 3200, { usage: usage(10, 5, 0, 0, 0.3) }),
-        toolResult("ct1", "ca1", 3300, "advisor", { usage: usage(2, 2, 0, 0, 0.02) }),
-      ]),
-    );
-    await writeFile(
-      path.join(project, "2026-10-20T10-00-04-000Z_grand.jsonl"),
-      lines([
-        header("grand", "/work/app", 4000, childFile),
-        marker("gm", 4000, "child"),
-        assistant("ga1", "gm", 4100, { usage: usage(10, 5, 0, 0, 0.1) }),
-      ]),
-    );
-    await writeFile(
-      path.join(project, "2026-10-20T10-00-05-000Z_orphan.jsonl"),
-      lines([
-        header("orphan", "/work/app", 5000),
-        marker("om", 5000, "in-memory-middle", "root"),
-        assistant("oa1", "om", 5100, { usage: usage(10, 5, 0, 0, 0.05) }),
-      ]),
-    );
-    await writeFile(
-      path.join(project, "2026-10-20T09-00-00-000Z_legacy.jsonl"),
-      lines([header("legacy", "/work/app", -3_600_000), assistant("la1", null, -3_599_000)]),
-    );
-    await writeFile(
-      path.join(project, "2026-10-20T09-00-01-000Z_legacy-child.jsonl"),
-      lines([
-        header("legacy-child", "/work/app", -3_599_000),
-        marker("dm", -3_599_000, "legacy"),
-        assistant("da1", "dm", -3_598_000),
-      ]),
-    );
+    await writeReportedSubagentTree(project);
+    await writeLegacySubagentPair(project);
 
     const scanned = await scanSessions([root], new Map());
     const billed = dedupeRecords(billedRecords([...scanned.sessions].reverse())).records;
@@ -683,99 +711,79 @@ test("parses lines longer than a read chunk and multi-byte text split across chu
   }
 });
 
+function customEntry<Data>(
+  id: string,
+  parentId: string | null,
+  offsetMs: number,
+  customType: string,
+  data: Data,
+) {
+  return { type: "custom", id, parentId, timestamp: iso(offsetMs), customType, data };
+}
+
+function compactionEntry(
+  id: string,
+  parentId: string,
+  offsetMs: number,
+  tokensBefore: number,
+  details?: Record<string, string | number>,
+) {
+  const entry = {
+    type: "compaction",
+    id,
+    parentId,
+    timestamp: iso(offsetMs),
+    summary: "…",
+    firstKeptEntryId: "a1",
+    tokensBefore,
+  };
+  if (details === undefined) return entry;
+  return { ...entry, fromHook: true, details };
+}
+
+function compactionJournalEntries() {
+  return [
+    header("compact", "/work/app", 0),
+    user("u1", null, 1000),
+    assistant("a1", "u1", 2000, { provider: "xai", model: "grok-4.7" }),
+    customEntry("c1", "a1", 3000, COMPACTION_CANDIDATE_TYPE, {
+      candidateId: "cand-1",
+      backendId: "text",
+      identity: { providerScope: { provider: "anthropic", model: "claude-opus-5-5" } },
+    }),
+    customEntry("l1", "c1", 3500, COMPACTION_LANE_TYPE, {
+      provider: "anthropic",
+      route: "threshold",
+      event: "fallback",
+      from: "anthropic-native",
+      reason: "oversized",
+      candidateId: "cand-1",
+      at: T0 + 3500,
+    }),
+    compactionEntry("k1", "l1", 4000, 400_000, {
+      strategy: "local-reconciled",
+      schemaVersion: 1,
+      candidateId: "cand-1",
+    }),
+    compactionEntry("k2", "k1", 5000, 300_000),
+    compactionEntry("k3", "k2", 6000, 200_000, {
+      strategy: "xai-responses-compaction-v1",
+      candidateId: "cand-9",
+    }),
+    compactionEntry("k4", "k3", 7000, 100_000, {
+      strategy: "local-reconciled",
+      trigger: "overflow",
+      candidateId: "cand-1",
+    }),
+    compactionEntry("k5", "k4", 8000, 90_000, { strategy: "local-reconciled", trigger: "someday" }),
+  ];
+}
+
 test("compaction checkpoints become events with method, provider, and trigger from the journal", async () => {
   const { root, project } = await makeRoot();
   try {
     const file = path.join(project, "2026-10-20T10-00-00-000Z_compact.jsonl");
-    await writeFile(
-      file,
-      lines([
-        header("compact", "/work/app", 0),
-        user("u1", null, 1000),
-        assistant("a1", "u1", 2000, { provider: "xai", model: "grok-4.7" }),
-        {
-          type: "custom",
-          id: "c1",
-          parentId: "a1",
-          timestamp: iso(3000),
-          customType: COMPACTION_CANDIDATE_TYPE,
-          data: {
-            candidateId: "cand-1",
-            backendId: "text",
-            identity: { providerScope: { provider: "anthropic", model: "claude-opus-5-5" } },
-          },
-        },
-        {
-          type: "custom",
-          id: "l1",
-          parentId: "c1",
-          timestamp: iso(3500),
-          customType: COMPACTION_LANE_TYPE,
-          data: {
-            provider: "anthropic",
-            route: "threshold",
-            event: "fallback",
-            from: "anthropic-native",
-            reason: "oversized",
-            candidateId: "cand-1",
-            at: T0 + 3500,
-          },
-        },
-        {
-          type: "compaction",
-          id: "k1",
-          parentId: "l1",
-          timestamp: iso(4000),
-          summary: "…",
-          firstKeptEntryId: "a1",
-          tokensBefore: 400_000,
-          fromHook: true,
-          details: { strategy: "local-reconciled", schemaVersion: 1, candidateId: "cand-1" },
-        },
-        {
-          type: "compaction",
-          id: "k2",
-          parentId: "k1",
-          timestamp: iso(5000),
-          summary: "…",
-          firstKeptEntryId: "a1",
-          tokensBefore: 300_000,
-        },
-        {
-          type: "compaction",
-          id: "k3",
-          parentId: "k2",
-          timestamp: iso(6000),
-          summary: "…",
-          firstKeptEntryId: "a1",
-          tokensBefore: 200_000,
-          fromHook: true,
-          details: { strategy: "xai-responses-compaction-v1", candidateId: "cand-9" },
-        },
-        {
-          type: "compaction",
-          id: "k4",
-          parentId: "k3",
-          timestamp: iso(7000),
-          summary: "…",
-          firstKeptEntryId: "a1",
-          tokensBefore: 100_000,
-          fromHook: true,
-          details: { strategy: "local-reconciled", trigger: "overflow", candidateId: "cand-1" },
-        },
-        {
-          type: "compaction",
-          id: "k5",
-          parentId: "k4",
-          timestamp: iso(8000),
-          summary: "…",
-          firstKeptEntryId: "a1",
-          tokensBefore: 90_000,
-          fromHook: true,
-          details: { strategy: "local-reconciled", trigger: "someday" },
-        },
-      ]),
-    );
+    await writeFile(file, lines(compactionJournalEntries()));
     const scanned = await scanSessions([root], new Map());
     const session = scanned.sessions[0];
     assert.deepEqual(
@@ -807,78 +815,80 @@ test("compaction checkpoints become events with method, provider, and trigger fr
   }
 });
 
+function syntheticTimingEntry(
+  id: string,
+  parentId: string,
+  offsetMs: number,
+  at: number,
+  model: string,
+  ttftMs: number,
+) {
+  return customEntry(id, parentId, offsetMs, TIMING_ENTRY_TYPE, {
+    v: 1,
+    at,
+    provider: "synthetic",
+    model,
+    ttftMs,
+    firstEvent: "text_delta",
+  });
+}
+
+function syntheticSessionEntries() {
+  const glmEntry = assistant("a1", "t1", 2_000, {
+    provider: "synthetic",
+    model: "hf:zai-org/GLM-4.7-Flash",
+  });
+  const infEntry = assistant("a2", "a1", 3_000, {
+    provider: "synthetic",
+    model: "infinite:small:vision",
+    usage: {
+      input: 100,
+      output: 20,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 120,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  });
+  return [
+    header("s-syn", "/proj", 0),
+    customEntry("f1", null, 1_000, FAST_MODE_ENTRY_TYPE, {
+      enabled: true,
+      source: "explicit",
+      revision: 1,
+    }),
+    syntheticTimingEntry(
+      "t1",
+      "f1",
+      2_000,
+      glmEntry.message.timestamp,
+      "zai-org/GLM-4.7-Flash",
+      180,
+    ),
+    {
+      ...glmEntry,
+      message: { ...glmEntry.message, responseModel: "zai-org/GLM-4.7-Flash" },
+    },
+    {
+      ...infEntry,
+      message: { ...infEntry.message, responseModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+    },
+    syntheticTimingEntry(
+      "t2",
+      "a2",
+      3_100,
+      infEntry.message.timestamp,
+      "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      420,
+    ),
+  ];
+}
+
 test("Synthetic calls preserve requested model id and join both current and historical responseModel timings", async () => {
   const { root, project } = await makeRoot();
   try {
     const file = path.join(project, "2026-10-20T10-00-00-000Z_syn.jsonl");
-    const glmEntry = assistant("a1", "t1", 2_000, {
-      provider: "synthetic",
-      model: "hf:zai-org/GLM-4.7-Flash",
-    });
-    const infEntry = assistant("a2", "a1", 3_000, {
-      provider: "synthetic",
-      model: "infinite:small:vision",
-      usage: {
-        input: 100,
-        output: 20,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 120,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-    });
-    await writeFile(
-      file,
-      lines([
-        header("s-syn", "/proj", 0),
-        {
-          type: "custom",
-          id: "f1",
-          parentId: null,
-          timestamp: iso(1_000),
-          customType: FAST_MODE_ENTRY_TYPE,
-          data: { enabled: true, source: "explicit", revision: 1 },
-        },
-        {
-          type: "custom",
-          id: "t1",
-          parentId: "f1",
-          timestamp: iso(2_000),
-          customType: TIMING_ENTRY_TYPE,
-          data: {
-            v: 1,
-            at: glmEntry.message.timestamp,
-            provider: "synthetic",
-            model: "zai-org/GLM-4.7-Flash",
-            ttftMs: 180,
-            firstEvent: "text_delta",
-          },
-        },
-        {
-          ...glmEntry,
-          message: { ...glmEntry.message, responseModel: "zai-org/GLM-4.7-Flash" },
-        },
-        {
-          ...infEntry,
-          message: { ...infEntry.message, responseModel: "deepseek-ai/DeepSeek-V4.1-Flash-1017" },
-        },
-        {
-          type: "custom",
-          id: "t2",
-          parentId: "a2",
-          timestamp: iso(3_100),
-          customType: TIMING_ENTRY_TYPE,
-          data: {
-            v: 1,
-            at: infEntry.message.timestamp,
-            provider: "synthetic",
-            model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            ttftMs: 420,
-            firstEvent: "text_delta",
-          },
-        },
-      ]),
-    );
+    await writeFile(file, lines(syntheticSessionEntries()));
     const scanned = await scanSessions([root], new Map());
     const records = scanned.sessions[0]?.records ?? [];
     assert.equal(records.length, 2);

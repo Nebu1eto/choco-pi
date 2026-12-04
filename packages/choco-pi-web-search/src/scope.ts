@@ -20,38 +20,42 @@ import { isObjectValue, isSharedSearchErrorSnapshot } from "./schema.ts";
 
 const SHARED_DIRECTORY_VERSION = 1 as const;
 
-type ProcessObject = Record<never, never>;
 type ProcessValue = {} | null | undefined;
 
-function isProcessObject<Value>(value: Value): value is Value & ProcessObject {
+function isProcessObject<Value>(value: Value): value is Value & object {
   return isObjectValue(value);
 }
 
-function hasFunctionMember<Value extends ProcessObject, Key extends string>(
+function hasFunctionMember<Value, Key extends string>(
   value: Value,
   key: Key,
 ): value is Value & Record<Key, Function> {
-  const member: ProcessValue = Object(value)[key];
-  return member instanceof Function;
-}
-
-function memberOf<Owner extends ProcessObject>(owner: Owner, key: string): ProcessValue {
-  return key in owner ? Object(owner)[key] : undefined;
+  let owner: unknown = value;
+  while (owner !== null && owner !== undefined) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+    if (descriptor) {
+      return descriptor.get
+        ? descriptor.get.call(value) instanceof Function
+        : descriptor.value instanceof Function;
+    }
+    owner = Object.getPrototypeOf(owner);
+  }
+  return false;
 }
 
 interface SharedSearchDirectory {
   readonly version: typeof SHARED_DIRECTORY_VERSION;
-  getScopeByEvents(owner: ProcessObject): ProcessObject | undefined;
-  setScopeByEvents(owner: ProcessObject, scope: ProcessObject): void;
-  getScopeByManager(owner: ProcessObject): ProcessObject | undefined;
-  setScopeByManager(owner: ProcessObject, scope: ProcessObject): void;
-  deleteScopeByManager(owner: ProcessObject): void;
-  brandScope(scope: ProcessObject): void;
-  brandSession(session: ProcessObject): void;
-  brandError(error: ProcessObject): void;
-  isScope(scope: ProcessObject): boolean;
-  isSession(session: ProcessObject): boolean;
-  isError(error: ProcessObject): boolean;
+  getScopeByEvents(owner: EventBus): SearchScope | undefined;
+  setScopeByEvents(owner: EventBus, scope: SearchScope): void;
+  getScopeByManager(owner: ReadonlySessionManager): SearchScope | undefined;
+  setScopeByManager(owner: ReadonlySessionManager, scope: SearchScope): void;
+  deleteScopeByManager(owner: ReadonlySessionManager): void;
+  brandScope(scope: SearchScope): void;
+  brandSession(session: SearchSession): void;
+  brandError(error: SearchError): void;
+  isScope(candidate: WeakKey): boolean;
+  isSession(candidate: WeakKey): boolean;
+  isError(candidate: WeakKey): boolean;
 }
 
 const SHARED_DIRECTORY_METHODS = [
@@ -90,11 +94,11 @@ function getSharedSearchDirectory(): SharedSearchDirectory {
     }
     return current;
   }
-  const scopesByEvents = new WeakMap<ProcessObject, ProcessObject>();
-  const scopesByManagers = new WeakMap<ProcessObject, ProcessObject>();
-  const scopeBrands = new WeakSet<ProcessObject>();
-  const sessionBrands = new WeakSet<ProcessObject>();
-  const errorBrands = new WeakSet<ProcessObject>();
+  const scopesByEvents = new WeakMap<EventBus, SearchScope>();
+  const scopesByManagers = new WeakMap<ReadonlySessionManager, SearchScope>();
+  const scopeBrands = new WeakSet();
+  const sessionBrands = new WeakSet();
+  const errorBrands = new WeakSet();
   const created: SharedSearchDirectory = Object.freeze<SharedSearchDirectory>({
     version: SHARED_DIRECTORY_VERSION,
     getScopeByEvents: (owner) => scopesByEvents.get(owner),
@@ -257,37 +261,30 @@ interface SearchErrorFields {
   readonly attempts: ProcessValue;
 }
 
-function hasSharedSearchErrorFields(value: ProcessObject): boolean {
-  const snapshot: SearchErrorFields = {
-    name: memberOf(value, "name"),
-    message: memberOf(value, "message"),
-    kind: memberOf(value, "kind"),
-    family: memberOf(value, "family"),
-    adapterId: memberOf(value, "adapterId"),
-    transport: memberOf(value, "transport"),
-    billing: memberOf(value, "billing"),
-    status: memberOf(value, "status"),
-    retryable: memberOf(value, "retryable"),
-    deadlineKind: memberOf(value, "deadlineKind"),
-    attempts: memberOf(value, "attempts"),
-  };
-  return isSharedSearchErrorSnapshot(snapshot);
-}
-
-export function isSearchScope(value: ProcessObject | undefined): value is SearchScope {
+export function isSearchScope(value: WeakKey | undefined): value is SearchScope {
   return value !== undefined && sharedSearchDirectory.isScope(value);
 }
 
-export function isSearchSession(value: ProcessObject | undefined): value is SearchSession {
+export function isSearchSession(value: WeakKey | undefined): value is SearchSession {
   return value !== undefined && sharedSearchDirectory.isSession(value);
 }
 
 export function isSearchError<Value>(value: Value): value is Value & SearchError {
-  return (
-    isProcessObject(value) &&
-    sharedSearchDirectory.isError(value) &&
-    hasSharedSearchErrorFields(value)
-  );
+  if (!isProcessObject(value) || !sharedSearchDirectory.isError(value)) return false;
+  const snapshot: SearchErrorFields = {
+    name: "name" in value ? value.name : undefined,
+    message: "message" in value ? value.message : undefined,
+    kind: "kind" in value ? value.kind : undefined,
+    family: "family" in value ? value.family : undefined,
+    adapterId: "adapterId" in value ? value.adapterId : undefined,
+    transport: "transport" in value ? value.transport : undefined,
+    billing: "billing" in value ? value.billing : undefined,
+    status: "status" in value ? value.status : undefined,
+    retryable: "retryable" in value ? value.retryable : undefined,
+    deadlineKind: "deadlineKind" in value ? value.deadlineKind : undefined,
+    attempts: "attempts" in value ? value.attempts : undefined,
+  };
+  return isSharedSearchErrorSnapshot(snapshot);
 }
 
 const SCOPE_RENDEZVOUS_CHANNEL = "choco-pi-web-search:scope-rendezvous:v1";

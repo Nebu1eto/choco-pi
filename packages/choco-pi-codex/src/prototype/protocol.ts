@@ -15,20 +15,54 @@ export interface PrototypeTransport {
 }
 export type PrototypeMode = "steering" | "async";
 
+interface PrototypeRunOptions {
+  prompt: string;
+  signal: AbortSignal;
+  onText: (text: string) => void;
+  onCreated?: () => void;
+  onUsage?: (usage: WireUsage) => void;
+}
+
+type PrototypeSettings = Pick<
+  WireRequest,
+  "model" | "store" | "instructions" | "reasoning" | "tools"
+>;
+
+interface PrototypeRun extends PrototypeRunOptions {
+  readonly settings: PrototypeSettings;
+  events: number;
+  textLength: number;
+}
+
+type EventOutcome = "continue" | "done";
+
+const REMOTE_FAILURE_TYPES: ReadonlySet<string> = new Set([
+  "error",
+  "response.failed",
+  "response.steer.failed",
+]);
+
+function remoteFailure(type: string, event: WireEvent): Error {
+  const code = event.error?.code ?? "";
+  return new Error(
+    `prototype_remote_failure:${type}:${/^[a-z_]{1,80}$/.test(code) ? code : "unspecified"}`,
+  );
+}
+
 export class PrototypeTurn {
   readonly trace: string[] = [];
   readonly steeringInputs: string[] = [];
   responseId = "";
-  private transport: PrototypeTransport;
-  private mode: PrototypeMode;
+  private readonly transport: PrototypeTransport;
+  private readonly mode: PrototypeMode;
   private active = true;
   private steeringSent = false;
   private steeringAccepted = false;
   private steeringId = "";
   private steeringTarget = "";
-  private calls = new Set<string>();
+  private readonly calls = new Set<string>();
   private job: Promise<string> | undefined;
-  private jobOwner = new AbortController();
+  private readonly jobOwner = new AbortController();
   private jobFinished = false;
   private marker = "";
   private continuationText = "";
@@ -59,26 +93,14 @@ export class PrototypeTurn {
     this.transport.close();
   }
 
-  async run(options: {
-    prompt: string;
-    signal: AbortSignal;
-    onText: (text: string) => void;
-    onCreated?: () => void;
-    onUsage?: (usage: WireUsage) => void;
-  }): Promise<void> {
-    const { signal, onText, onCreated, onUsage, prompt } = options;
-    const transport = this.transport;
-    const abort = () => this.close();
+  async run(options: PrototypeRunOptions): Promise<void> {
+    const { signal, prompt } = options;
+    const abort = () => {
+      this.close();
+    };
     signal.throwIfAborted();
     signal.addEventListener("abort", abort, { once: true });
-    const settings = {
-      model: "gpt-6-astra",
-      store: false,
-      instructions:
-        "You are a bounded protocol experiment. Follow the user. Never invent tool output.",
-      reasoning: { effort: "low" },
-      tools: this.mode === "async" ? [demoTool] : [],
-    };
+    const settings = this.requestSettings();
     try {
       const request: WireRequest = {
         type: "response.create",
@@ -86,120 +108,12 @@ export class PrototypeTurn {
         input: [{ role: "user", content: prompt }],
       };
       if (this.mode === "async") request.tool_choice = { type: "function", name: demoTool.name };
-      transport.send(request);
-      let events = 0;
-      let textLength = 0;
-      for await (const event of transport.events) {
-        signal.throwIfAborted();
-        if (!this.active) throw new Error("prototype_closed");
-        if (++events > 10000) throw new Error("prototype_event_limit");
-        const type = event.type;
-        const response = event.response;
-        const id = response?.id ?? "";
-        if (type === "error" || type === "response.failed" || type === "response.steer.failed") {
-          const code = event.error?.code ?? "";
-          throw new Error(
-            `prototype_remote_failure:${type}:${/^[a-z_]{1,80}$/.test(code) ? code : "unspecified"}`,
-          );
-        }
-        if (type === "response.created") {
-          if (!id) throw new Error("prototype_missing_response_id");
-          this.responseId = id;
-          this.trace.push("response_created");
-          onCreated?.();
-        } else if (type === "response.steer.accepted") {
-          const steer = event.steer;
-          if (!this.steeringSent || steer?.previous_response_id !== this.steeringTarget) {
-            throw new Error("prototype_unmatched_steer");
-          }
-          this.steeringId = steer.id ?? "";
-          if (!this.steeringId) throw new Error("prototype_missing_steer_id");
-          this.steeringAccepted = true;
-          this.trace.push("steer_accepted");
-        } else if (type === "response.steer.pending") {
-          throw new Error("prototype_unexpected_required_input");
-        } else if (type === "response.output_text.delta") {
-          const delta = event.delta ?? "";
-          textLength += delta.length;
-          if (textLength > 24000) throw new Error("prototype_text_limit");
-          if (this.job && !this.jobFinished && !this.trace.includes("text_before_result")) {
-            this.trace.push("text_before_result");
-          }
-          if (this.delivered) this.continuationText += delta;
-          onText(delta);
-        } else if (type === "response.output_item.done") {
-          const item = event.item;
-          if (item?.type === "function_call" || item?.type === "custom_tool_call") {
-            if (
-              this.mode !== "async" ||
-              item.type !== "function_call" ||
-              item.name !== demoTool.name ||
-              item.async !== true
-            ) {
-              throw new Error("prototype_not_native_async");
-            }
-            const callId = item.call_id ?? "";
-            if (!callId || this.calls.has(callId) || this.calls.size >= 1) {
-              throw new Error("prototype_duplicate_or_extra_call");
-            }
-            if (!isEmptyArguments(JSON.parse(item.arguments ?? "null"))) {
-              throw new Error("prototype_invalid_tool_arguments");
-            }
-            this.calls.add(callId);
-            this.callId = callId;
-            this.trace.push("tool_started");
-            this.marker = randomUUID();
-            this.job = delay(1500, JSON.stringify({ marker: this.marker, source: "synthetic" }), {
-              signal: AbortSignal.any([signal, this.jobOwner.signal]),
-            }).then((output) => {
-              this.jobFinished = true;
-              return output;
-            });
-            void this.job.catch(() => {});
-          }
-        } else if (type === "response.incomplete" || type === "response.completed") {
-          if (id !== this.responseId) throw new Error("prototype_unmatched_completion");
-          if (response?.usage) onUsage?.(response.usage);
-          if (type === "response.incomplete") {
-            if (
-              !this.steeringSent ||
-              id !== this.steeringTarget ||
-              response?.incomplete_details?.reason !== "steered"
-            ) {
-              throw new Error("prototype_incomplete");
-            }
-            this.trace.push("response_steered");
-            continue;
-          }
-          this.trace.push("response_completed");
-          if (this.mode === "steering") {
-            if (this.steeringSent && id === this.steeringTarget) continue;
-            if (!this.steeringAccepted || id === this.steeringTarget) {
-              throw new Error("prototype_steering_not_proven");
-            }
-            this.trace.push("steering_successor_completed");
-            return;
-          }
-          if (!this.job) throw new Error("prototype_missing_async_call");
-          if (this.delivered) {
-            if (!this.continuationText.includes(this.marker))
-              throw new Error("prototype_result_not_used");
-            this.trace.push("async_continuation_completed");
-            return;
-          }
-          const output = await this.job;
-          signal.throwIfAborted();
-          if (!this.active) throw new Error("prototype_closed");
-          this.delivered = true;
-          this.trace.push("tool_result_delivered");
-          transport.send({
-            type: "response.create",
-            ...settings,
-            tool_choice: "none",
-            previous_response_id: id,
-            input: [{ type: "function_call_output", call_id: this.callId, output }],
-          });
-        }
+      this.transport.send(request);
+      const run: PrototypeRun = { ...options, settings, events: 0, textLength: 0 };
+      for await (const event of this.transport.events) {
+        this.assertRunnable(run);
+        if (++run.events > 10000) throw new Error("prototype_event_limit");
+        if ((await this.handleEvent(event, run)) === "done") return;
       }
       signal.throwIfAborted();
       throw new Error("prototype_connection_closed_before_completion");
@@ -207,5 +121,158 @@ export class PrototypeTurn {
       signal.removeEventListener("abort", abort);
       this.close();
     }
+  }
+
+  private requestSettings(): PrototypeSettings {
+    return {
+      model: "gpt-6-astra",
+      store: false,
+      instructions:
+        "You are a bounded protocol experiment. Follow the user. Never invent tool output.",
+      reasoning: { effort: "low" },
+      tools: this.mode === "async" ? [demoTool] : [],
+    };
+  }
+
+  private assertRunnable(run: PrototypeRun): void {
+    run.signal.throwIfAborted();
+    if (!this.active) throw new Error("prototype_closed");
+  }
+
+  private async handleEvent(event: WireEvent, run: PrototypeRun): Promise<EventOutcome> {
+    const type = event.type;
+    if (REMOTE_FAILURE_TYPES.has(type)) throw remoteFailure(type, event);
+    if (type === "response.created") this.onResponseCreated(event, run);
+    else if (type === "response.steer.accepted") this.onSteerAccepted(event);
+    else if (type === "response.steer.pending") {
+      throw new Error("prototype_unexpected_required_input");
+    } else if (type === "response.output_text.delta") this.onTextDelta(event, run);
+    else if (type === "response.output_item.done") this.onOutputItemDone(event, run);
+    else if (type === "response.incomplete") this.onResponseIncomplete(event, run);
+    else if (type === "response.completed") return this.onResponseCompleted(event, run);
+    return "continue";
+  }
+
+  private onResponseCreated(event: WireEvent, run: PrototypeRun): void {
+    const id = event.response?.id ?? "";
+    if (!id) throw new Error("prototype_missing_response_id");
+    this.responseId = id;
+    this.trace.push("response_created");
+    run.onCreated?.();
+  }
+
+  private onSteerAccepted(event: WireEvent): void {
+    const steer = event.steer;
+    if (!this.steeringSent || steer?.previous_response_id !== this.steeringTarget) {
+      throw new Error("prototype_unmatched_steer");
+    }
+    this.steeringId = steer.id ?? "";
+    if (!this.steeringId) throw new Error("prototype_missing_steer_id");
+    this.steeringAccepted = true;
+    this.trace.push("steer_accepted");
+  }
+
+  private onTextDelta(event: WireEvent, run: PrototypeRun): void {
+    const delta = event.delta ?? "";
+    run.textLength += delta.length;
+    if (run.textLength > 24000) throw new Error("prototype_text_limit");
+    if (this.job && !this.jobFinished && !this.trace.includes("text_before_result")) {
+      this.trace.push("text_before_result");
+    }
+    if (this.delivered) this.continuationText += delta;
+    run.onText(delta);
+  }
+
+  private onOutputItemDone(event: WireEvent, run: PrototypeRun): void {
+    const item = event.item;
+    if (item?.type !== "function_call" && item?.type !== "custom_tool_call") return;
+    if (
+      this.mode !== "async" ||
+      item.type !== "function_call" ||
+      item.name !== demoTool.name ||
+      item.async !== true
+    ) {
+      throw new Error("prototype_not_native_async");
+    }
+    const callId = item.call_id ?? "";
+    if (!callId || this.calls.has(callId) || this.calls.size >= 1) {
+      throw new Error("prototype_duplicate_or_extra_call");
+    }
+    if (!isEmptyArguments(JSON.parse(item.arguments ?? "null"))) {
+      throw new Error("prototype_invalid_tool_arguments");
+    }
+    this.startAsyncJob(callId, run.signal);
+  }
+
+  private startAsyncJob(callId: string, signal: AbortSignal): void {
+    this.calls.add(callId);
+    this.callId = callId;
+    this.trace.push("tool_started");
+    this.marker = randomUUID();
+    this.job = delay(1500, JSON.stringify({ marker: this.marker, source: "synthetic" }), {
+      signal: AbortSignal.any([signal, this.jobOwner.signal]),
+    }).then((output) => {
+      this.jobFinished = true;
+      return output;
+    });
+    void this.job.catch(() => {});
+  }
+
+  private acceptTerminalResponse(event: WireEvent, run: PrototypeRun): string {
+    const response = event.response;
+    const id = response?.id ?? "";
+    if (id !== this.responseId) throw new Error("prototype_unmatched_completion");
+    if (response?.usage) run.onUsage?.(response.usage);
+    return id;
+  }
+
+  private onResponseIncomplete(event: WireEvent, run: PrototypeRun): void {
+    const id = this.acceptTerminalResponse(event, run);
+    if (
+      !this.steeringSent ||
+      id !== this.steeringTarget ||
+      event.response?.incomplete_details?.reason !== "steered"
+    ) {
+      throw new Error("prototype_incomplete");
+    }
+    this.trace.push("response_steered");
+  }
+
+  private async onResponseCompleted(event: WireEvent, run: PrototypeRun): Promise<EventOutcome> {
+    const id = this.acceptTerminalResponse(event, run);
+    this.trace.push("response_completed");
+    if (this.mode === "steering") return this.completeSteeringResponse(id);
+    return this.completeAsyncResponse(id, run);
+  }
+
+  private completeSteeringResponse(id: string): EventOutcome {
+    if (this.steeringSent && id === this.steeringTarget) return "continue";
+    if (!this.steeringAccepted || id === this.steeringTarget) {
+      throw new Error("prototype_steering_not_proven");
+    }
+    this.trace.push("steering_successor_completed");
+    return "done";
+  }
+
+  private async completeAsyncResponse(id: string, run: PrototypeRun): Promise<EventOutcome> {
+    if (!this.job) throw new Error("prototype_missing_async_call");
+    if (this.delivered) {
+      if (!this.continuationText.includes(this.marker))
+        throw new Error("prototype_result_not_used");
+      this.trace.push("async_continuation_completed");
+      return "done";
+    }
+    const output = await this.job;
+    this.assertRunnable(run);
+    this.delivered = true;
+    this.trace.push("tool_result_delivered");
+    this.transport.send({
+      type: "response.create",
+      ...run.settings,
+      tool_choice: "none",
+      previous_response_id: id,
+      input: [{ type: "function_call_output", call_id: this.callId, output }],
+    });
+    return "continue";
   }
 }

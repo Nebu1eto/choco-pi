@@ -7,7 +7,7 @@ import {
   isNonEmptyString,
   isNonNegativeInteger,
   isOptional,
-  isRecord,
+  isRuntimeRecord,
   isString,
   readProperty,
 } from "../guards.ts";
@@ -51,7 +51,7 @@ type CounterTable = Map<string, CompactionTokenCounter[]>;
 
 function isCounter<T>(value: T): value is T & CompactionTokenCounter {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     isFunction(readProperty(value, "countTokens")) &&
     isOptional(readProperty(value, "optInEnv"), isString)
   );
@@ -120,7 +120,7 @@ export function registeredOptInEnvs(): readonly string[] {
 const isStatus = compile(finiteInt(0)).check;
 
 export function isTokenCountOutcome<T>(value: T): value is T & CompactionTokenCountOutcome {
-  if (!isRecord(value)) return false;
+  if (!isRuntimeRecord(value)) return false;
   if (readProperty(value, "skipped") === true) return true;
   const ok = readProperty(value, "ok");
   if (ok === true) return isNonNegativeInteger(readProperty(value, "inputTokens"));

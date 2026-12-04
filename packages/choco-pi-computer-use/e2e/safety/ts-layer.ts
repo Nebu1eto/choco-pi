@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { parseJsonValue } from "@choco-pi/shared/json";
 import {
   createExtensionRuntime,
   type AgentToolResult,
@@ -14,10 +15,10 @@ import { isJsonObject, isString, type JsonObject, type JsonValue } from "../../s
 export async function createContext(cwd: string): Promise<ExtensionContext> {
   const runtime = await ModelRuntime.create({
     credentials: {
-      read: async () => undefined,
-      list: async () => [],
-      modify: async () => undefined,
-      delete: async () => undefined,
+      read: () => Promise.resolve(undefined),
+      list: () => Promise.resolve([]),
+      modify: () => Promise.resolve(undefined),
+      delete: () => Promise.resolve(undefined),
     },
     modelsPath: null,
     allowModelNetwork: false,
@@ -65,9 +66,7 @@ function textOf<T>(result: AgentToolResult<T>): string {
 }
 
 function detailsOf<T>(result: AgentToolResult<T>): JsonValue | undefined {
-  const raw = JSON.stringify(result.details ?? null);
-  const parsed: JsonValue = JSON.parse(raw);
-  return parsed;
+  return parseJsonValue(JSON.stringify(result.details ?? null));
 }
 
 export interface TsLayer {

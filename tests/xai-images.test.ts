@@ -9,6 +9,7 @@ import {
   XAI_PROVIDER,
   registerXaiPlatformImages,
 } from "../profile/extensions/xai-images.ts";
+import { bodyText, fetchInputText } from "./helpers/runtime-load.ts";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
 
@@ -37,14 +38,14 @@ interface Recorder {
 
 function recordingFetch(response: () => Response): Recorder {
   const sent: Sent[] = [];
-  const fetch: typeof globalThis.fetch = async (input, init) => {
+  const fetch: typeof globalThis.fetch = (input, init) => {
     const headers = new Headers(init?.headers);
     sent.push({
-      url: String(input),
-      body: String(init?.body),
+      url: fetchInputText(input),
+      body: bodyText(init?.body),
       authorization: headers.get("authorization"),
     });
-    return response();
+    return Promise.resolve(response());
   };
   return { sent, fetch };
 }
@@ -130,8 +131,8 @@ test("HTTP errors, network failures, and aborts resolve to error results", async
   assert.equal(failure.stopReason, "error");
   assert.match(failure.errorMessage ?? "", /HTTP 401: bad key/);
 
-  const broken: typeof fetch = async () => {
-    throw new Error("socket closed");
+  const broken: typeof fetch = () => {
+    return Promise.reject(new Error("socket closed"));
   };
   const network = await generateXaiImages(MODEL, context, { apiKey: "key", fetch: broken });
   assert.equal(network.errorMessage, "socket closed");
@@ -149,10 +150,9 @@ test("HTTP errors, network failures, and aborts resolve to error results", async
 test("registering on xai keeps every built-in chat model and survives a capture overlay", async () => {
   const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
   const registry = new ModelRegistry(runtime);
-  const registered = registerXaiPlatformImages(
-    (name, config) => runtime.registerProvider(name, config),
-    registry,
-  );
+  const registered = registerXaiPlatformImages((name, config) => {
+    runtime.registerProvider(name, config);
+  }, registry);
   assert.equal(registered, true);
   runtime.registerProvider(XAI_PROVIDER, {
     api: "openai-responses",

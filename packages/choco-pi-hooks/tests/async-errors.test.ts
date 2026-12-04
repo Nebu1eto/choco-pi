@@ -23,9 +23,9 @@ test("rejecting async result delivery is reported without an unhandled rejection
       },
     ],
     {
-      command: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-      onAsyncResult: async () => {
-        throw new Error("delivery rejected");
+      command: () => Promise.resolve({ exitCode: 0, stdout: "", stderr: "" }),
+      onAsyncResult: () => {
+        return Promise.reject(new Error("delivery rejected"));
       },
     },
   );
@@ -44,11 +44,11 @@ test("rejected execution backends become hook failures", async () => {
       type === "command" ? { type, command: "unused" } : { type, url: "http://unused.invalid" },
       input,
       {
-        command: async () => {
-          throw new Error("command rejected");
+        command: () => {
+          return Promise.reject(new Error("command rejected"));
         },
-        http: async () => {
-          throw new Error("http rejected");
+        http: () => {
+          return Promise.reject(new Error("http rejected"));
         },
       },
     );

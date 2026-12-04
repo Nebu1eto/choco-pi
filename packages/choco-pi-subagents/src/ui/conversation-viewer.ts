@@ -15,6 +15,8 @@ import {
   getMarkdownTheme,
   type MarkdownTransformer,
   ToolExecutionComponent,
+  type TruncationResult,
+  truncateTail,
   UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -36,6 +38,7 @@ import type { Static } from "@earendil-works/pi-schema";
 import { isBoolean, isFiniteNumber, isString } from "../value-guards.ts";
 import { renderAgentName } from "../agent-color.ts";
 import { extractText } from "../context.ts";
+import { nonEmptyText } from "../non-empty-text.ts";
 import { parseAgentMessage } from "../messaging.ts";
 import type { AgentRecord } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
@@ -61,6 +64,20 @@ type AssistantMessage = Extract<AgentSession["messages"][number], { role: "assis
 type ToolRendererDefinition = ConstructorParameters<typeof ToolExecutionComponent>[4];
 type MessageLayout = { component: Component; y: number; height: number };
 type MessageRender = { width: number; lines: string[]; layout: MessageLayout[] };
+type TranscriptMessage = AgentSession["messages"][number];
+type UserTranscriptMessage = Extract<TranscriptMessage, { role: "user" }>;
+type CustomTranscriptMessage = Extract<TranscriptMessage, { role: "custom" }>;
+type ToolResultTranscriptMessage = Extract<TranscriptMessage, { role: "toolResult" }>;
+type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
+type ScrollMove = { offset: number; autoScroll: boolean };
+type OverlayViewport = { total: number; height: number; start: number };
+type OverlayFrame = {
+  innerW: number;
+  row: (content: string) => string;
+  top: string;
+  bottom: string;
+  rule: string;
+};
 
 interface HostBashExecutionTrace {
   role?: any;
@@ -152,6 +169,20 @@ function parseBashExecution(message: HostBashExecutionTrace): BashExecutionTrace
   };
 }
 
+function bashTruncation(bash: BashExecutionTrace): TruncationResult | undefined {
+  if (!bash.truncated) return undefined;
+  return { ...truncateTail(bash.output ?? ""), truncated: true };
+}
+
+function padToWidth(text: string, width: number): string {
+  return text + " ".repeat(Math.max(0, width - visibleWidth(text)));
+}
+
+function scrollPercent({ total, height, start }: OverlayViewport): string {
+  if (total <= height) return "100%";
+  return `${Math.round(((start + height) / total) * 100)}%`;
+}
+
 export type ConversationViewerOptions = {
   profile?: "overlay" | "focus";
   onFocus?: () => void;
@@ -170,44 +201,44 @@ export class ConversationViewer implements Component {
   private lastInnerW = 0;
   private closed = false;
   private stopArmed = false;
-  private keys: ViewerKeys;
+  private readonly keys: ViewerKeys;
   private composer: Editor | undefined;
 
-  private messageComponents = new Map<object, Component[]>();
-  private messageLineCache = new Map<object, MessageRender>();
+  private readonly messageComponents = new Map<object, Component[]>();
+  private readonly messageLineCache = new Map<object, MessageRender>();
   private mouseLayout: Array<MessageLayout & { msg: object }> = [];
-  private toolComponents = new Map<string, ToolExecutionComponent>();
-  private builtInToolDefinitions = new Map<string, ToolRendererDefinition>();
-  private expandableComponents = new Set<
+  private readonly toolComponents = new Map<string, ToolExecutionComponent>();
+  private readonly builtInToolDefinitions = new Map<string, ToolRendererDefinition>();
+  private readonly expandableComponents = new Set<
     ToolExecutionComponent | BashExecutionComponent | CustomMessageComponent
   >();
   private toolOutputExpanded: boolean;
   private hideThinkingBlock: boolean;
-  private hostMarkdownTransformers: readonly MarkdownTransformer[];
-  private settledTools = new Set<string>();
-  private completedToolArgs = new Set<string>();
-  private toolOwners = new Map<string, object>();
+  private readonly hostMarkdownTransformers: readonly MarkdownTransformer[];
+  private readonly settledTools = new Set<string>();
+  private readonly completedToolArgs = new Set<string>();
+  private readonly toolOwners = new Map<string, object>();
 
   private lastTailRenderAt = 0;
-  private fastAssistantHeads = new Set<object>();
+  private readonly fastAssistantHeads = new Set<object>();
 
   private contentCache: { width: number; lines: string[] } | undefined;
   private contentDirty = true;
 
   private wasRunning: boolean;
 
-  private tui: TUI;
-  private session: AgentSession;
-  private record: AgentRecord;
-  private activity: AgentActivity | undefined;
-  private theme: Theme;
-  private done: (result: undefined) => void;
-  private onStop?: () => void;
-  private onSteer?: (message: string) => void;
-  private profile: "overlay" | "focus";
-  private onFocus?: () => void;
-  private allowReplyWhenFinished: boolean;
-  private replyLabel: "steer" | "reply";
+  private readonly tui: TUI;
+  private readonly session: AgentSession;
+  private readonly record: AgentRecord;
+  private readonly activity: AgentActivity | undefined;
+  private readonly theme: Theme;
+  private readonly done: (result: undefined) => void;
+  private readonly onStop?: () => void;
+  private readonly onSteer?: (message: string) => void;
+  private readonly profile: "overlay" | "focus";
+  private readonly onFocus?: () => void;
+  private readonly allowReplyWhenFinished: boolean;
+  private readonly replyLabel: "steer" | "reply";
 
   constructor(
     tui: TUI,
@@ -241,76 +272,88 @@ export class ConversationViewer implements Component {
     if (streamingMessage?.role === "assistant") this.liveAssistant = streamingMessage;
     this.wasRunning = isRunningStatus(this.record.status);
     this.keys = createViewerKeys(keybindings);
-    this.unsubscribe = session.subscribe((event) => this.handleSessionEvent(event));
+    this.unsubscribe = session.subscribe((event) => {
+      this.handleSessionEvent(event);
+    });
   }
 
   handleInput(data: string): void {
     if (this.composer) {
-      if (matchesKey(data, "escape") && !this.composer.isShowingAutocomplete()) {
-        this.composer = undefined;
-      } else {
-        this.composer.handleInput(data);
-      }
-      this.tui.requestRender();
+      this.handleComposerInput(this.composer, data);
       return;
     }
+    if (this.handleCommandKey(data)) return;
+    if (this.stopArmed) this.stopArmed = false;
+    this.scrollForKey(data);
+  }
 
+  private handleComposerInput(composer: Editor, data: string): void {
+    if (matchesKey(data, "escape") && !composer.isShowingAutocomplete()) {
+      this.composer = undefined;
+    } else {
+      composer.handleInput(data);
+    }
+    this.tui.requestRender();
+  }
+
+  private handleCommandKey(data: string): boolean {
     if (matchesKey(data, "escape") || matchesKey(data, "q")) {
-      this.closed = true;
-      this.done(undefined);
-      return;
+      this.close();
+      return true;
     }
-
     if (matchesKey(data, "f") && this.onFocus) {
-      this.closed = true;
-      this.done(undefined);
+      this.close();
       this.onFocus();
-      return;
+      return true;
     }
-
     if (matchesKey(data, "enter") && this.canSteer()) {
       this.stopArmed = false;
       this.openComposer();
-      return;
+      return true;
     }
-
     if (matchesKey(data, "x")) {
-      if (this.isStoppable()) {
-        if (this.stopArmed) {
-          this.stopArmed = false;
-          this.onStop?.();
-        } else {
-          this.stopArmed = true;
-        }
-        this.tui.requestRender();
-      }
-      return;
+      this.pressStop();
+      return true;
     }
-    if (this.stopArmed) this.stopArmed = false;
+    return false;
+  }
 
+  private close(): void {
+    this.closed = true;
+    this.done(undefined);
+  }
+
+  private pressStop(): void {
+    if (!this.isStoppable()) return;
+    const confirmed = this.stopArmed;
+    this.stopArmed = !confirmed;
+    if (confirmed) this.onStop?.();
+    this.tui.requestRender();
+  }
+
+  private scrollForKey(data: string): void {
     const totalLines = this.buildContentLines(this.lastInnerW).length;
     const viewportHeight = this.viewportHeight();
     const maxScroll = Math.max(0, totalLines - viewportHeight);
+    const move = this.scrollMove(data, viewportHeight, maxScroll);
+    if (move === undefined) return;
+    this.scrollOffset = move.offset;
+    this.autoScroll = move.autoScroll;
+  }
 
-    if (this.keys.scrollUp(data)) {
-      this.scrollOffset = Math.max(0, this.scrollOffset - 1);
-      this.autoScroll = this.scrollOffset >= maxScroll;
-    } else if (this.keys.scrollDown(data)) {
-      this.scrollOffset = Math.min(maxScroll, this.scrollOffset + 1);
-      this.autoScroll = this.scrollOffset >= maxScroll;
-    } else if (this.keys.pageUp(data)) {
-      this.scrollOffset = Math.max(0, this.scrollOffset - viewportHeight);
-      this.autoScroll = false;
-    } else if (this.keys.pageDown(data)) {
-      this.scrollOffset = Math.min(maxScroll, this.scrollOffset + viewportHeight);
-      this.autoScroll = this.scrollOffset >= maxScroll;
-    } else if (matchesKey(data, "home")) {
-      this.scrollOffset = 0;
-      this.autoScroll = false;
-    } else if (matchesKey(data, "end")) {
-      this.scrollOffset = maxScroll;
-      this.autoScroll = true;
-    }
+  private scrollMove(data: string, page: number, maxScroll: number): ScrollMove | undefined {
+    const offset = this.scrollOffset;
+    const following = (next: number): ScrollMove => ({
+      offset: next,
+      autoScroll: next >= maxScroll,
+    });
+    if (this.keys.scrollUp(data)) return following(Math.max(0, offset - 1));
+    if (this.keys.scrollDown(data)) return following(Math.min(maxScroll, offset + 1));
+    if (this.keys.pageUp(data)) return { offset: Math.max(0, offset - page), autoScroll: false };
+    if (this.keys.pageDown(data)) return following(Math.min(maxScroll, offset + page));
+    if (matchesKey(data, "home")) return { offset: 0, autoScroll: false };
+    if (matchesKey(data, "end")) return { offset: maxScroll, autoScroll: true };
+    return undefined;
   }
 
   render(width: number): string[] {
@@ -371,107 +414,124 @@ export class ConversationViewer implements Component {
   }
 
   private renderOverlay(width: number): string[] {
-    const th = this.theme;
     const innerW = width - 4;
     this.lastInnerW = innerW;
-    const lines: string[] = [];
-
-    const pad = (s: string, len: number) => {
-      const vis = visibleWidth(s);
-      return s + " ".repeat(Math.max(0, len - vis));
-    };
-    const row = (content: string) =>
-      th.fg("border", "│") +
-      " " +
-      truncateToWidth(pad(content, innerW), innerW, "...", true) +
-      " " +
-      th.fg("border", "│");
-    const hrTop = th.fg("border", `╭${"─".repeat(width - 2)}╮`);
-    const hrBot = th.fg("border", `╰${"─".repeat(width - 2)}╯`);
-    const hrMid = row(th.fg("dim", "─".repeat(innerW)));
-
-    lines.push(hrTop);
-    let statusIcon: string;
-    if (isRunningStatus(this.record.status)) statusIcon = th.fg("accent", "●");
-    else if (this.record.status === "completed") statusIcon = th.fg("success", "✓");
-    else if (this.record.status === "error") statusIcon = th.fg("error", "✗");
-    else statusIcon = th.fg("dim", "○");
-    const duration = formatDuration(this.record.startedAt, this.record.completedAt);
-
-    const headerParts: string[] = [duration];
-    const toolUses = this.activity?.toolUses ?? this.record.toolUses;
-    if (toolUses > 0) headerParts.unshift(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);
-    const tokens = getLifetimeTotal(this.activity?.lifetimeUsage);
-    if (tokens > 0) {
-      const percent = getSessionContextPercent(this.activity?.session);
-      headerParts.push(formatSessionTokens(tokens, percent, th, this.record.compactionCount));
-    }
-
-    const sideTag = this.record.sideConversation ? `${th.fg("accent", "[btw]")} ` : "";
-    lines.push(
-      row(
-        `${statusIcon} ${sideTag}${renderAgentName(this.record.type, th, { bold: true })}  ${th.fg("muted", this.record.description)} ${th.fg("dim", "·")} ${fgPreservingNestedStyles(th, "dim", headerParts.join(" · "))}`,
-      ),
-    );
+    const frame = this.overlayFrame(width, innerW);
+    const lines = [frame.top, frame.row(this.overlayTitle())];
     const invocationLine = this.invocationLine();
-    if (invocationLine) lines.push(row(invocationLine));
-    lines.push(hrMid);
+    if (invocationLine) lines.push(frame.row(invocationLine));
+    lines.push(frame.rule);
 
     const contentLines = this.buildContentLines(innerW);
     const composerLines = this.composer
       ? fitComposerLines(this.composer.render(innerW), this.composerRowBudget())
       : [];
-    const viewportHeight = this.viewportHeight(composerLines.length);
-    const maxScroll = Math.max(0, contentLines.length - viewportHeight);
-
-    if (this.autoScroll) {
-      this.scrollOffset = maxScroll;
+    const height = this.viewportHeight(composerLines.length);
+    const viewport: OverlayViewport = {
+      total: contentLines.length,
+      height,
+      start: this.settleScrollOffset(contentLines.length, height),
+    };
+    const visible = contentLines.slice(viewport.start, viewport.start + viewport.height);
+    for (let i = 0; i < viewport.height; i++) {
+      lines.push(frame.row(visible[i] ?? ""));
     }
 
-    const visibleStart = Math.min(this.scrollOffset, maxScroll);
-    const visible = contentLines.slice(visibleStart, visibleStart + viewportHeight);
-
-    for (let i = 0; i < viewportHeight; i++) {
-      lines.push(row(visible[i] ?? ""));
-    }
-
-    lines.push(hrMid);
-    if (this.composer) {
-      for (const line of composerLines) lines.push(row(line));
-      const composeHint = th.fg("dim", "Enter send · Shift+Enter newline · Esc cancel");
-      const composeLeft = th.fg("accent", `✎ ${this.replyLabel}`);
-      const composeGap = Math.max(
-        1,
-        innerW - visibleWidth(composeLeft) - visibleWidth(composeHint),
-      );
-      lines.push(row(composeLeft + " ".repeat(composeGap) + composeHint));
-    } else {
-      const sep = th.fg("dim", " · ");
-      const actions: string[] = [];
-      if (this.canSteer()) actions.push(th.fg("dim", `Enter ${this.replyLabel}`));
-      if (this.onFocus) actions.push(th.fg("dim", "f focus"));
-      if (this.isStoppable()) {
-        actions.push(this.stopArmed ? th.fg("error", "x again to STOP") : th.fg("dim", "x stop"));
-      }
-      const footerRight = th.fg("dim", "↑↓ scroll · PgUp/PgDn or Shift+↑↓ · Esc close");
-
-      const scrollPct =
-        contentLines.length <= viewportHeight
-          ? "100%"
-          : `${Math.round(((visibleStart + viewportHeight) / contentLines.length) * 100)}%`;
-      const count = th.fg("dim", `${contentLines.length} lines · ${scrollPct}`);
-      const withCount = [count, ...actions].join(sep);
-      const footerLeft =
-        visibleWidth(withCount) + visibleWidth(footerRight) + 1 <= innerW
-          ? withCount
-          : actions.join(sep);
-
-      const footerGap = Math.max(1, innerW - visibleWidth(footerLeft) - visibleWidth(footerRight));
-      lines.push(row(footerLeft + " ".repeat(footerGap) + footerRight));
-    }
-    lines.push(hrBot);
-
+    lines.push(frame.rule);
+    if (this.composer) lines.push(...this.composerRows(frame, composerLines));
+    else lines.push(frame.row(this.overlayFooter(frame, viewport)));
+    lines.push(frame.bottom);
     return lines;
+  }
+
+  private overlayFrame(width: number, innerW: number): OverlayFrame {
+    const th = this.theme;
+    const row = (content: string) =>
+      th.fg("border", "│") +
+      " " +
+      truncateToWidth(padToWidth(content, innerW), innerW, "...", true) +
+      " " +
+      th.fg("border", "│");
+    return {
+      innerW,
+      row,
+      top: th.fg("border", `╭${"─".repeat(width - 2)}╮`),
+      bottom: th.fg("border", `╰${"─".repeat(width - 2)}╯`),
+      rule: row(th.fg("dim", "─".repeat(innerW))),
+    };
+  }
+
+  private overlayTitle(): string {
+    const th = this.theme;
+    const sideTag = this.record.sideConversation ? `${th.fg("accent", "[btw]")} ` : "";
+    const name = renderAgentName(this.record.type, th, { bold: true });
+    const header = fgPreservingNestedStyles(th, "dim", this.headerParts().join(" · "));
+    return `${this.statusIcon()} ${sideTag}${name}  ${th.fg("muted", this.record.description)} ${th.fg("dim", "·")} ${header}`;
+  }
+
+  private statusIcon(): string {
+    const th = this.theme;
+    if (isRunningStatus(this.record.status)) return th.fg("accent", "●");
+    if (this.record.status === "completed") return th.fg("success", "✓");
+    if (this.record.status === "error") return th.fg("error", "✗");
+    return th.fg("dim", "○");
+  }
+
+  private headerParts(): string[] {
+    const parts = [formatDuration(this.record.startedAt, this.record.completedAt)];
+    const toolUses = this.activity?.toolUses ?? this.record.toolUses;
+    if (toolUses > 0) parts.unshift(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);
+    const tokens = getLifetimeTotal(this.activity?.lifetimeUsage);
+    if (tokens > 0) {
+      const percent = getSessionContextPercent(this.activity?.session);
+      parts.push(formatSessionTokens(tokens, percent, this.theme, this.record.compactionCount));
+    }
+    return parts;
+  }
+
+  private settleScrollOffset(total: number, height: number): number {
+    const maxScroll = Math.max(0, total - height);
+    if (this.autoScroll) this.scrollOffset = maxScroll;
+    return Math.min(this.scrollOffset, maxScroll);
+  }
+
+  private composerRows(frame: OverlayFrame, composerLines: string[]): string[] {
+    const th = this.theme;
+    const innerRows = composerLines.map((line) => frame.row(line));
+    const composeHint = th.fg("dim", "Enter send · Shift+Enter newline · Esc cancel");
+    const composeLeft = th.fg("accent", `✎ ${this.replyLabel}`);
+    const composeGap = Math.max(
+      1,
+      frame.innerW - visibleWidth(composeLeft) - visibleWidth(composeHint),
+    );
+    return [...innerRows, frame.row(composeLeft + " ".repeat(composeGap) + composeHint)];
+  }
+
+  private overlayFooter(frame: OverlayFrame, viewport: OverlayViewport): string {
+    const innerW = frame.innerW;
+    const th = this.theme;
+    const sep = th.fg("dim", " · ");
+    const actions = this.footerActions();
+    const footerRight = th.fg("dim", "↑↓ scroll · PgUp/PgDn or Shift+↑↓ · Esc close");
+    const count = th.fg("dim", `${viewport.total} lines · ${scrollPercent(viewport)}`);
+    const withCount = [count, ...actions].join(sep);
+    const footerLeft =
+      visibleWidth(withCount) + visibleWidth(footerRight) + 1 <= innerW
+        ? withCount
+        : actions.join(sep);
+    const footerGap = Math.max(1, innerW - visibleWidth(footerLeft) - visibleWidth(footerRight));
+    return footerLeft + " ".repeat(footerGap) + footerRight;
+  }
+
+  private footerActions(): string[] {
+    const th = this.theme;
+    const actions: string[] = [];
+    if (this.canSteer()) actions.push(th.fg("dim", `Enter ${this.replyLabel}`));
+    if (this.onFocus) actions.push(th.fg("dim", "f focus"));
+    if (this.isStoppable()) {
+      actions.push(this.stopArmed ? th.fg("error", "x again to STOP") : th.fg("dim", "x stop"));
+    }
+    return actions;
   }
 
   private isAgentActive(): boolean {
@@ -546,25 +606,18 @@ export class ConversationViewer implements Component {
 
   private handleSessionEvent(event: AgentSessionEvent): void {
     if (this.closed) return;
-    switch (event.type) {
-      case "message_start":
-      case "message_update":
-        if (event.message.role === "assistant") this.trackLiveAssistant(event.message);
-        break;
-      case "message_end":
-        if (event.message.role === "assistant") this.commitLiveAssistant(event.message);
-        break;
-      case "tool_execution_start":
-        this.syncComponents(false);
-        this.toolComponents.get(event.toolCallId)?.markExecutionStarted();
-        break;
-      case "tool_execution_update": {
-        this.syncComponents(false);
-        const partialResult: unknown = event.partialResult;
-        if (isPartialToolResult(partialResult)) {
-          this.applyPartialToolResult(event.toolCallId, partialResult);
-        }
-        break;
+    if (event.type === "message_start" || event.type === "message_update") {
+      if (event.message.role === "assistant") this.trackLiveAssistant(event.message);
+    } else if (event.type === "message_end") {
+      if (event.message.role === "assistant") this.commitLiveAssistant(event.message);
+    } else if (event.type === "tool_execution_start") {
+      this.syncComponents(false);
+      this.toolComponents.get(event.toolCallId)?.markExecutionStarted();
+    } else if (event.type === "tool_execution_update") {
+      this.syncComponents(false);
+      const partialResult: unknown = event.partialResult;
+      if (isPartialToolResult(partialResult)) {
+        this.applyPartialToolResult(event.toolCallId, partialResult);
       }
     }
     this.contentDirty = true;
@@ -654,7 +707,7 @@ export class ConversationViewer implements Component {
     const renderTail = streaming && now - this.lastTailRenderAt >= TAIL_RENDER_INTERVAL_MS;
     if (renderTail) this.contentDirty = true;
 
-    if (!this.contentDirty && this.contentCache && this.contentCache.width === width) {
+    if (!this.contentDirty && this.contentCache?.width === width) {
       return this.contentCache.lines;
     }
     this.contentDirty = false;
@@ -713,162 +766,186 @@ export class ConversationViewer implements Component {
   private syncComponents(renderTail: boolean): void {
     const messages = this.transcriptMessages();
     const streaming = isRunningStatus(this.record.status);
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      const isTail = streaming && i === messages.length - 1;
+    messages.forEach((msg, index) => {
+      const isTail = streaming && index === messages.length - 1;
+      this.syncMessageComponents(msg, isTail && renderTail, isTail);
+    });
+  }
 
-      if (msg.role === "user") {
-        const text = Array.isArray(msg.content) ? extractText(msg.content) : msg.content;
-        if (!text.trim()) continue;
-        if (!this.messageComponents.has(msg)) {
-          const envelope = parseAgentMessage(text.trim());
-          this.messageComponents.set(
-            msg,
-            envelope
-              ? [
-                  new Text(this.theme.fg("accent", `✉ ${envelope.from} [${envelope.type}]`), 0, 0),
-                  new Text(envelope.body, 2, 0),
-                ]
-              : [
-                  new UserMessageComponent(
-                    text.trim(),
-                    getMarkdownTheme(),
-                    1,
-                    this.markdownTransformers(),
-                  ),
-                ],
-          );
-        }
-        continue;
-      }
-
-      if (msg.role === "custom") {
-        if (msg.display && !this.messageComponents.has(msg)) {
-          const renderer = this.session.extensionRunner?.getMessageRenderer(msg.customType);
-          const component = new CustomMessageComponent(msg, renderer, getMarkdownTheme(), 1);
-          component.setExpanded(this.toolOutputExpanded);
-          this.messageComponents.set(msg, [component]);
-          this.expandableComponents.add(component);
-        }
-        continue;
-      }
-
-      if (msg.role === "assistant") {
-        let components = this.messageComponents.get(msg);
-        const wantFastTheme = isTail && msg === this.liveAssistant;
-        if (!components || this.fastAssistantHeads.has(msg) !== wantFastTheme) {
-          components = [
-            new AssistantMessageComponent(
-              msg,
-              this.hideThinkingBlock,
-              this.markdownThemeFor(wantFastTheme),
-              undefined,
-              1,
-              this.markdownTransformers(),
-            ),
-          ];
-          if (wantFastTheme) this.fastAssistantHeads.add(msg);
-          else this.fastAssistantHeads.delete(msg);
-          this.messageLineCache.delete(msg);
-          this.messageComponents.set(msg, components);
-        }
-        for (const content of msg.content) {
-          if (content.type !== "toolCall") continue;
-          let tool = this.toolComponents.get(content.id);
-          if (!tool) {
-            tool = new ToolExecutionComponent(
-              content.name,
-              content.id,
-              content.arguments,
-              undefined,
-              this.toolDefinition(content.name),
-              this.tui,
-              this.cwd(),
-            );
-            if (msg !== this.liveAssistant) {
-              tool.setArgsComplete();
-              this.completedToolArgs.add(content.id);
-              tool.markExecutionStarted();
-            }
-            tool.setExpanded(this.toolOutputExpanded);
-            this.toolComponents.set(content.id, tool);
-            this.expandableComponents.add(tool);
-          } else if (msg === this.liveAssistant) {
-            tool.updateArgs(content.arguments);
-          } else if (!this.completedToolArgs.has(content.id)) {
-            tool.setArgsComplete();
-            this.completedToolArgs.add(content.id);
-          }
-          this.toolOwners.set(content.id, msg);
-          if (!components.includes(tool)) {
-            components.push(tool);
-            this.messageLineCache.delete(msg);
-          }
-        }
-        const head = components[0];
-        if (wantFastTheme && renderTail && head instanceof AssistantMessageComponent) {
-          head.updateContent(msg, true);
-        }
-        if (msg.stopReason === "aborted" || msg.stopReason === "error") {
-          const errorText =
-            msg.stopReason === "error" ? msg.errorMessage || "Error" : "Operation aborted";
-          for (const content of msg.content) {
-            if (content.type !== "toolCall" || this.settledTools.has(content.id)) continue;
-            this.toolComponents
-              .get(content.id)
-              ?.updateResult(
-                { content: [{ type: "text", text: errorText }], isError: true },
-                false,
-              );
-            this.settledTools.add(content.id);
-          }
-        }
-        continue;
-      }
-
-      if (msg.role === "toolResult") {
-        const tool = this.toolComponents.get(msg.toolCallId);
-        if (tool && !this.settledTools.has(msg.toolCallId)) {
-          tool.updateResult(
-            {
-              // SAFETY: pi-ai tool results carry exactly this content-item shape.
-              content: msg.content as Array<{ type: string; text?: string; data?: string }>,
-              details: msg.details,
-              isError: msg.isError,
-            },
-            false,
-          );
-          this.settledTools.add(msg.toolCallId);
-          const owner = this.toolOwners.get(msg.toolCallId);
-          if (owner) this.messageLineCache.delete(owner);
-        }
-        continue;
-      }
-
-      const bash = parseBashExecution(msg);
-      if (!bash) continue;
-      if (!this.messageComponents.has(msg) || (isTail && renderTail)) {
-        const previous = this.messageComponents.get(msg)?.[0];
-        if (previous instanceof BashExecutionComponent) {
-          this.expandableComponents.delete(previous);
-        }
-        const component = new BashExecutionComponent(
-          bash.command,
-          this.tui,
-          bash.excludeFromContext,
-        );
-        if (bash.output) component.appendOutput(bash.output);
-        // SAFETY: the wire message carries only the truncated flag, and the
-        const truncation = bash.truncated
-          ? ({ truncated: true } as Parameters<BashExecutionComponent["setComplete"]>[2])
-          : undefined;
-        component.setComplete(bash.exitCode, bash.cancelled, truncation, bash.fullOutputPath);
-        component.setExpanded(this.toolOutputExpanded);
-        this.messageComponents.set(msg, [component]);
-        this.expandableComponents.add(component);
-        this.messageLineCache.delete(msg);
-      }
+  private syncMessageComponents(
+    msg: TranscriptMessage,
+    refreshTail: boolean,
+    isTail: boolean,
+  ): void {
+    switch (msg.role) {
+      case "user":
+        this.syncUserMessage(msg);
+        return;
+      case "custom":
+        this.syncCustomMessage(msg);
+        return;
+      case "assistant":
+        this.syncAssistantMessage(msg, isTail, refreshTail);
+        return;
+      case "toolResult":
+        this.syncToolResult(msg);
+        return;
+      case "bashExecution":
+        this.syncBashExecution(msg, refreshTail);
+        return;
+      case "branchSummary":
+      case "compactionSummary":
+      case "system":
+        return;
     }
+  }
+
+  private syncUserMessage(msg: UserTranscriptMessage): void {
+    const text = Array.isArray(msg.content) ? extractText(msg.content) : msg.content;
+    if (!text.trim() || this.messageComponents.has(msg)) return;
+    this.messageComponents.set(msg, this.userMessageComponents(text.trim()));
+  }
+
+  private userMessageComponents(text: string): Component[] {
+    const envelope = parseAgentMessage(text);
+    if (!envelope) {
+      return [new UserMessageComponent(text, getMarkdownTheme(), 1, this.markdownTransformers())];
+    }
+    return [
+      new Text(this.theme.fg("accent", `✉ ${envelope.from} [${envelope.type}]`), 0, 0),
+      new Text(envelope.body, 2, 0),
+    ];
+  }
+
+  private syncCustomMessage(msg: CustomTranscriptMessage): void {
+    if (!msg.display || this.messageComponents.has(msg)) return;
+    const renderer = this.session.extensionRunner?.getMessageRenderer(msg.customType);
+    const component = new CustomMessageComponent(msg, renderer, getMarkdownTheme(), 1);
+    component.setExpanded(this.toolOutputExpanded);
+    this.messageComponents.set(msg, [component]);
+    this.expandableComponents.add(component);
+  }
+
+  private syncAssistantMessage(msg: AssistantMessage, isTail: boolean, refreshTail: boolean): void {
+    const wantFastTheme = isTail && msg === this.liveAssistant;
+    const components = this.assistantComponents(msg, wantFastTheme);
+    for (const content of msg.content) {
+      if (content.type === "toolCall") this.attachToolCall(msg, components, content);
+    }
+    const head = components[0];
+    if (wantFastTheme && refreshTail && head instanceof AssistantMessageComponent) {
+      head.updateContent(msg, true);
+    }
+    this.settleInterruptedToolCalls(msg);
+  }
+
+  private assistantComponents(msg: AssistantMessage, wantFastTheme: boolean): Component[] {
+    const existing = this.messageComponents.get(msg);
+    if (existing && this.fastAssistantHeads.has(msg) === wantFastTheme) return existing;
+    const components: Component[] = [
+      new AssistantMessageComponent(
+        msg,
+        this.hideThinkingBlock,
+        this.markdownThemeFor(wantFastTheme),
+        undefined,
+        1,
+        this.markdownTransformers(),
+      ),
+    ];
+    if (wantFastTheme) this.fastAssistantHeads.add(msg);
+    else this.fastAssistantHeads.delete(msg);
+    this.messageLineCache.delete(msg);
+    this.messageComponents.set(msg, components);
+    return components;
+  }
+
+  private attachToolCall(
+    msg: AssistantMessage,
+    components: Component[],
+    content: ToolCallContent,
+  ): void {
+    const tool = this.syncToolCall(msg, content);
+    this.toolOwners.set(content.id, msg);
+    if (components.includes(tool)) return;
+    components.push(tool);
+    this.messageLineCache.delete(msg);
+  }
+
+  private syncToolCall(msg: AssistantMessage, content: ToolCallContent): ToolExecutionComponent {
+    const tool = this.toolComponents.get(content.id);
+    if (!tool) return this.createToolComponent(msg, content);
+    if (msg === this.liveAssistant) {
+      tool.updateArgs(content.arguments);
+    } else if (!this.completedToolArgs.has(content.id)) {
+      tool.setArgsComplete();
+      this.completedToolArgs.add(content.id);
+    }
+    return tool;
+  }
+
+  private createToolComponent(
+    msg: AssistantMessage,
+    content: ToolCallContent,
+  ): ToolExecutionComponent {
+    const tool = new ToolExecutionComponent(
+      content.name,
+      content.id,
+      content.arguments,
+      undefined,
+      this.toolDefinition(content.name),
+      this.tui,
+      this.cwd(),
+    );
+    if (msg !== this.liveAssistant) {
+      tool.setArgsComplete();
+      this.completedToolArgs.add(content.id);
+      tool.markExecutionStarted();
+    }
+    tool.setExpanded(this.toolOutputExpanded);
+    this.toolComponents.set(content.id, tool);
+    this.expandableComponents.add(tool);
+    return tool;
+  }
+
+  private settleInterruptedToolCalls(msg: AssistantMessage): void {
+    if (msg.stopReason !== "aborted" && msg.stopReason !== "error") return;
+    const errorText =
+      msg.stopReason === "error"
+        ? (nonEmptyText(msg.errorMessage) ?? "Error")
+        : "Operation aborted";
+    for (const content of msg.content) {
+      if (content.type !== "toolCall" || this.settledTools.has(content.id)) continue;
+      this.toolComponents
+        .get(content.id)
+        ?.updateResult({ content: [{ type: "text", text: errorText }], isError: true }, false);
+      this.settledTools.add(content.id);
+    }
+  }
+
+  private syncToolResult(msg: ToolResultTranscriptMessage): void {
+    const tool = this.toolComponents.get(msg.toolCallId);
+    if (!tool || this.settledTools.has(msg.toolCallId)) return;
+    tool.updateResult({ content: msg.content, details: msg.details, isError: msg.isError }, false);
+    this.settledTools.add(msg.toolCallId);
+    const owner = this.toolOwners.get(msg.toolCallId);
+    if (owner) this.messageLineCache.delete(owner);
+  }
+
+  private syncBashExecution(msg: HostBashExecutionTrace, refreshTail: boolean): void {
+    const bash = parseBashExecution(msg);
+    if (!bash) return;
+    if (this.messageComponents.has(msg) && !refreshTail) return;
+    const previous = this.messageComponents.get(msg)?.[0];
+    if (previous instanceof BashExecutionComponent) {
+      this.expandableComponents.delete(previous);
+    }
+    const component = new BashExecutionComponent(bash.command, this.tui, bash.excludeFromContext);
+    if (bash.output) component.appendOutput(bash.output);
+    component.setComplete(bash.exitCode, bash.cancelled, bashTruncation(bash), bash.fullOutputPath);
+    component.setExpanded(this.toolOutputExpanded);
+    this.messageComponents.set(msg, [component]);
+    this.expandableComponents.add(component);
+    this.messageLineCache.delete(msg);
   }
 
   private renderMessage(msg: AgentSession["messages"][number], width: number): MessageRender {

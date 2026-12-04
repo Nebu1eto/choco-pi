@@ -42,8 +42,12 @@ function getTokenEncoder(): Promise<TokenEncoder> {
   return tokenEncoderPromise;
 }
 
+function jsonTextOf(value: BoundaryValue): string | undefined {
+  return JSON.stringify(value);
+}
+
 function estimateTokenCount(value: BoundaryValue, encoding: TokenEncoder): number {
-  const serialized = isString(value) ? value : (JSON.stringify(value) ?? "");
+  const serialized = isString(value) ? value : (jsonTextOf(value) ?? "");
   try {
     return encoding.encode(serialized).length;
   } catch {
@@ -58,8 +62,8 @@ type RewrittenToolOutputItem =
 function rewriteToolOutputItem(item: ResponsesInputItem): RewrittenToolOutputItem {
   if (!isRecord(item)) return { recognized: false, item };
   const record: JsonObject = item;
-  if (record["type"] === "function_call_output" || record["type"] === "custom_tool_call_output") {
-    if (record["output"] === COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE)
+  if (record.type === "function_call_output" || record.type === "custom_tool_call_output") {
+    if (record.output === COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE)
       return { recognized: true, item };
     return {
       recognized: true,
@@ -67,9 +71,8 @@ function rewriteToolOutputItem(item: ResponsesInputItem): RewrittenToolOutputIte
       item: { ...record, output: COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE } as ResponsesInputItem,
     };
   }
-  if (record["type"] === "tool_search_output") {
-    if (Array.isArray(record["tools"]) && record["tools"].length === 0)
-      return { recognized: true, item };
+  if (record.type === "tool_search_output") {
+    if (Array.isArray(record.tools) && record.tools.length === 0) return { recognized: true, item };
     const rewritten = { ...record, tools: [] };
     // SAFETY: The tool_search_output discriminator was parsed above; replacing only its tools array preserves the Responses item variant.
     return { recognized: true, item: rewritten as ResponsesInputItem };
@@ -142,8 +145,8 @@ function isCompactionItem(item: ResponsesInputItem): boolean {
 function isUserMessage(item: ResponsesInputItem): boolean {
   if (!isRecord(item)) return false;
   const record: JsonObject = item;
-  const type = record["type"];
-  return (type === undefined || type === "message") && record["role"] === "user";
+  const type = record.type;
+  return (type === undefined || type === "message") && record.role === "user";
 }
 
 function keptFromCut(input: readonly ResponsesInputItem[], cut: number): number[] {
@@ -180,16 +183,20 @@ function trimOldestTurns(
   return kept.map((index) => input[index]!);
 }
 
+function shouldShrinkForBudget(
+  options: ShrinkNativeCompactionRequestOptions,
+  budgetTokens: number,
+): boolean {
+  if (options.force === true) return true;
+  return Number.isFinite(options.tokensBefore) && options.tokensBefore > budgetTokens;
+}
+
 export async function shrinkNativeCompactionRequestForEndpoint(
   request: NativeCompactionRequestBody,
   options: ShrinkNativeCompactionRequestOptions,
 ): Promise<NativeCompactionShrinkResult> {
   const budgetTokens = compactRequestBudget(options);
-  if (
-    budgetTokens === undefined ||
-    (options.force !== true &&
-      (!Number.isFinite(options.tokensBefore) || options.tokensBefore <= budgetTokens))
-  ) {
+  if (budgetTokens === undefined || !shouldShrinkForBudget(options, budgetTokens)) {
     return { request, rewrittenOutputs: 0, droppedItems: 0 };
   }
 

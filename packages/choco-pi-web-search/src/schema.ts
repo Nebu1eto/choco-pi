@@ -1,3 +1,4 @@
+import { isRuntimeArray, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   arr,
   bool,
@@ -156,12 +157,12 @@ const isRuntimeSearchRequestBase = compile({
   $defs: JsonValueDefinitions,
 }).check;
 
-export function isRuntimeSearchRequest<Value>(value: Value): boolean {
+export function isRuntimeSearchRequest(value: RuntimeValue): boolean {
   if (!isRuntimeSearchRequestBase(value)) return false;
   if (!isObjectValue(value)) return false;
-  const provider = "provider" in value ? Object(value).provider : undefined;
+  const provider = "provider" in value ? value.provider : undefined;
   if (provider === undefined || provider === "auto" || provider === "all") return true;
-  if (Array.isArray(provider)) {
+  if (isRuntimeArray(provider)) {
     return provider.every((entry) => isValidSearchProviderFamily(entry));
   }
   return isValidSearchProviderFamily(provider);

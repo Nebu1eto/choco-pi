@@ -1,15 +1,28 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { errorCode, isRecord } from "@choco-pi/shared/value-guards";
-import { getWebSearchConfigPath } from "./utils.ts";
+import {
+  migrateLegacySettings,
+  patchChocoPiSection,
+  readChocoPiSectionResult,
+  type LegacyMigrationResult,
+  type SettingsPatch,
+  type SettingsValue,
+} from "@choco-pi/shared/agent-settings";
+import { isJsonObject, parseJsonValue } from "@choco-pi/shared/json";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import {
+  getLegacyWebSearchConfigPaths,
+  getWebSearchAgentDir,
+  getWebSearchConfigLocation,
+} from "./utils.ts";
+
+export const WEB_SEARCH_SETTINGS_SECTION = "webSearch";
 
 export type ConfigValue = null | boolean | number | string | ConfigValue[] | ConfigObject;
 export interface ConfigObject {
   [key: string]: ConfigValue | undefined;
 }
 
-export function isConfigObject<Value>(value: Value): value is Value & ConfigObject {
-  return isRecord(value);
+export function isConfigObject(value: ConfigValue | undefined): value is ConfigObject {
+  return isRuntimeRecord(value);
 }
 
 export interface ConfigReadResult {
@@ -17,37 +30,23 @@ export interface ConfigReadResult {
   error?: Error;
 }
 
-async function readConfigFile(configPath: string): Promise<ConfigReadResult> {
-  let raw: string;
-  try {
-    raw = await readFile(configPath, "utf-8");
-  } catch (err) {
-    if (errorCode(err) === "ENOENT") return { config: {} };
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      config: {},
-      error: new Error(`Failed to read ${configPath}: ${message}`),
-    };
-  }
-  try {
-    // SAFETY: JSON.parse returns only valid JSON values (ConfigValue).
-    const parsed = JSON.parse(raw) as ConfigValue;
-    if (!isConfigObject(parsed)) {
-      throw new Error("expected a JSON object");
-    }
-    return { config: parsed };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      config: {},
-      error: new Error(`Failed to parse ${configPath}: ${message}`),
-    };
-  }
+function readFailure(message: string): ConfigReadResult {
+  return { config: {}, error: new Error(message) };
 }
 
-const INITIAL_CONFIG_PATH = getWebSearchConfigPath();
-let cachedPath = INITIAL_CONFIG_PATH;
-let cachedResult: ConfigReadResult = await readConfigFile(INITIAL_CONFIG_PATH);
+async function readConfigSection(agentDir: string): Promise<ConfigReadResult> {
+  const read = await readChocoPiSectionResult(agentDir, WEB_SEARCH_SETTINGS_SECTION);
+  if (read.kind === "absent") return { config: {} };
+  if (read.kind === "invalid") return readFailure(`Failed to parse ${read.diagnostic}`);
+  if (isJsonObject(read.value)) return { config: read.value };
+  return readFailure(
+    `Failed to parse ${getWebSearchConfigLocation(agentDir)}: expected a JSON object`,
+  );
+}
+
+const INITIAL_AGENT_DIR = getWebSearchAgentDir();
+let cachedAgentDir = INITIAL_AGENT_DIR;
+let cachedResult: ConfigReadResult = await readConfigSection(INITIAL_AGENT_DIR);
 let inflightLoad: Promise<ConfigReadResult> | null = null;
 
 export function getCachedWebSearchConfig(): ConfigObject {
@@ -57,16 +56,16 @@ export function getCachedWebSearchConfig(): ConfigObject {
 
 export async function loadWebSearchConfig(options?: {
   fresh?: boolean;
-  configPath?: string;
+  agentDir?: string;
 }): Promise<ConfigObject> {
-  const targetPath = options?.configPath ?? getWebSearchConfigPath();
-  if (!options?.fresh && targetPath === cachedPath) {
+  const targetAgentDir = options?.agentDir ?? getWebSearchAgentDir();
+  if (!options?.fresh && targetAgentDir === cachedAgentDir) {
     return getCachedWebSearchConfig();
   }
-  if (options?.fresh || targetPath !== cachedPath || !inflightLoad) {
-    inflightLoad = readConfigFile(targetPath).then((result) => {
-      if (targetPath === getWebSearchConfigPath()) {
-        cachedPath = targetPath;
+  if (options?.fresh || targetAgentDir !== cachedAgentDir || !inflightLoad) {
+    inflightLoad = readConfigSection(targetAgentDir).then((result) => {
+      if (targetAgentDir === getWebSearchAgentDir()) {
+        cachedAgentDir = targetAgentDir;
         cachedResult = result;
       }
       inflightLoad = null;
@@ -78,28 +77,54 @@ export async function loadWebSearchConfig(options?: {
   return result.config;
 }
 
-export async function readWebSearchConfigStrict(configPath?: string): Promise<ConfigObject> {
-  const result = await readConfigFile(configPath ?? getWebSearchConfigPath());
+export async function readWebSearchConfigStrict(agentDir?: string): Promise<ConfigObject> {
+  const result = await readConfigSection(agentDir ?? getWebSearchAgentDir());
   if (result.error) throw result.error;
   return result.config;
 }
 
+export function migrateLegacyWebSearchConfig(options?: {
+  agentDir?: string;
+  legacyPaths?: readonly string[];
+}): Promise<LegacyMigrationResult> {
+  return migrateLegacySettings({
+    agentDir: options?.agentDir ?? getWebSearchAgentDir(),
+    section: WEB_SEARCH_SETTINGS_SECTION,
+    legacyPaths: options?.legacyPaths ?? getLegacyWebSearchConfigPaths(),
+    convert: (legacy) =>
+      isJsonObject(legacy)
+        ? { kind: "converted", value: legacy }
+        : { kind: "rejected", reason: "it is not a JSON object" },
+  });
+}
+
 let saveQueue: Promise<void> = Promise.resolve();
+
+function settingsValueOf(value: ConfigValue | undefined): SettingsValue | undefined {
+  return value === undefined ? undefined : parseJsonValue(JSON.stringify(value));
+}
+
+function settingsPatchOf(patch: ConfigObject, removeKeys: readonly string[] = []): SettingsPatch {
+  const entries = Object.entries(patch).map(([key, value]): [string, SettingsValue | undefined] => [
+    key,
+    settingsValueOf(value),
+  ]);
+  for (const key of removeKeys) entries.push([key, undefined]);
+  return Object.fromEntries(entries);
+}
 
 async function persistConfigPatch(
   patch: ConfigObject,
   removeKeys?: readonly string[],
 ): Promise<ConfigObject> {
-  const targetPath = getWebSearchConfigPath();
-  const current = await readWebSearchConfigStrict(targetPath);
-  const next: ConfigObject = { ...current, ...patch };
-  if (removeKeys) {
-    for (const key of removeKeys) delete next[key];
-  }
-  await mkdir(dirname(targetPath), { recursive: true });
-  await writeFile(targetPath, JSON.stringify(next, null, 2) + "\n", "utf-8");
-  if (targetPath === getWebSearchConfigPath()) {
-    cachedPath = targetPath;
+  const agentDir = getWebSearchAgentDir();
+  const next = await patchChocoPiSection(
+    agentDir,
+    WEB_SEARCH_SETTINGS_SECTION,
+    settingsPatchOf(patch, removeKeys),
+  );
+  if (agentDir === getWebSearchAgentDir()) {
+    cachedAgentDir = agentDir;
     cachedResult = { config: next };
   }
   return next;

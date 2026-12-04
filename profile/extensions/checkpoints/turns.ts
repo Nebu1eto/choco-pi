@@ -1,11 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import {
-  isNumber,
-  isObject,
-  isString,
-  propertiesWhen,
-  type RuntimeValue,
-} from "../lib/runtime-values.ts";
+import { compile, lit, num, obj, str, union } from "@earendil-works/pi-schema";
+import { isObject, isString, propertiesWhen, type RuntimeValue } from "../lib/runtime-values.ts";
 import {
   summarizeChanges,
   type ChangeSummary,
@@ -43,29 +38,34 @@ function textParts(part: RuntimeValue): string[] {
   return "text" in part && isString(part.text) ? [part.text] : [];
 }
 
+function messageContentText(content: RuntimeValue): string {
+  if (isString(content)) return content;
+  if (Array.isArray(content)) return content.flatMap(textParts).join(" ");
+  return "";
+}
+
 export function messageContentLabel(content: RuntimeValue): string {
-  const text = isString(content)
-    ? content
-    : Array.isArray(content)
-      ? content.flatMap(textParts).join(" ")
-      : "";
+  const text = messageContentText(content);
   return text.replaceAll(/\s+/g, " ").trim().slice(0, 240) || "User turn";
 }
 
+const checkpointFields = {
+  worktreeTree: str(),
+  timestamp: str(),
+  turnIndex: num(),
+  label: str(),
+};
+
+const isCheckpointRecord = compile(
+  union([
+    obj({ version: lit(1), indexTree: str(), ...checkpointFields }, { open: true }),
+    obj({ version: lit(2), ...checkpointFields }, { open: true }),
+  ]),
+).check;
+
 function parseCheckpoint(data: RuntimeValue): FileCheckpoint | undefined {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const value = data as Partial<FileCheckpoint> | undefined;
-  if (!value) return undefined;
-  const versioned = value.version === 1 || value.version === 2;
-  if (!versioned) return undefined;
-  if (!isString(value.worktreeTree)) return undefined;
-  if (!isString(value.timestamp) || !isNumber(value.turnIndex) || !isString(value.label)) {
-    return undefined;
-  }
-  if (value.label === "Before rewind") return undefined;
-  if (value.version === 1 && !isString(value.indexTree)) return undefined;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return value as FileCheckpoint;
+  if (!isCheckpointRecord(data) || data.label === "Before rewind") return undefined;
+  return data;
 }
 
 export function sessionTurnsFromEntries(entries: readonly SessionEntry[]): SessionTurn[] {

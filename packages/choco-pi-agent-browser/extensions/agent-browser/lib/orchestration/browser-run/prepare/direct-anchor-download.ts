@@ -1,7 +1,12 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-import { hasRuntimeType, isRecord } from "../../../parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../../../parsing.ts";
 import { buildAgentBrowserResultCategoryDetails } from "../../../results/categories.ts";
 import {
   formatSessionArtifactRetentionSummary,
@@ -47,7 +52,7 @@ function isLoopbackHttpUrl(url: URL): boolean {
   );
 }
 
-export async function tryDirectAnchorDownload(options: {
+interface DirectAnchorDownloadOptions {
   artifactManifest?: SessionArtifactManifest;
   commandTokens: string[];
   compatibilityWorkaround?: CompatibilityWorkaround;
@@ -60,168 +65,270 @@ export async function tryDirectAnchorDownload(options: {
   sessionName?: string;
   signal?: AbortSignal;
   usedImplicitSession: boolean;
-}): Promise<DirectAnchorDownloadResult | undefined> {
-  const request = getDirectDownloadRequest(options.commandTokens);
-  if (!request || !options.sessionName) return undefined;
-  try {
-    const probeData = await runSessionCommandData({
-      args: ["eval", "--stdin"],
-      cwd: options.cwd,
-      namespace: options.namespace,
-      sessionName: options.sessionName,
-      signal: options.signal,
-      stdin: buildAnchorDownloadProbe(request.selector),
-    });
-    const probe = isRecord(probeData) && isRecord(probeData.result) ? probeData.result : probeData;
-    if (
-      !isRecord(probe) ||
-      probe.status !== "fetched-anchor" ||
-      !hasRuntimeType(probe.href, "string") ||
-      !hasRuntimeType(probe.pageUrl, "string") ||
-      !hasRuntimeType(probe.bodyBase64, "string")
-    )
-      return undefined;
-    const href = new URL(probe.href);
-    const pageUrl = new URL(probe.pageUrl);
-    const responseUrl = hasRuntimeType(probe.responseUrl, "string")
-      ? new URL(probe.responseUrl)
-      : href;
-    if (
-      !isLoopbackHttpUrl(pageUrl) ||
-      !isLoopbackHttpUrl(href) ||
-      !isLoopbackHttpUrl(responseUrl) ||
-      href.origin !== pageUrl.origin ||
-      responseUrl.origin !== pageUrl.origin
-    )
-      return undefined;
-    const body = Buffer.from(probe.bodyBase64, "base64");
-    if (body.byteLength > DIRECT_ANCHOR_DOWNLOAD_MAX_BYTES) return undefined;
-    if (hasRuntimeType(probe.sizeBytes, "number") && probe.sizeBytes !== body.byteLength)
-      return undefined;
-    const absolutePath = resolve(options.cwd, request.path);
-    await mkdir(dirname(absolutePath), { recursive: true });
-    await writeFile(absolutePath, body);
-    const fileStat = await stat(absolutePath);
-    const mediaType =
-      hasRuntimeType(probe.contentType, "string") && probe.contentType.length > 0
-        ? probe.contentType
-        : undefined;
-    const manifestEntry: SessionArtifactManifestEntry = {
-      absolutePath,
-      command: "download",
-      createdAtMs: Date.now(),
-      cwd: options.cwd,
-      exists: true,
-      kind: "download",
-      mediaType,
-      path: absolutePath,
-      requestedPath: request.path,
-      retentionState: "live",
-      session: options.sessionName,
-      sizeBytes: fileStat.size,
-      storageScope: "explicit-path",
-    };
-    const artifactManifest = mergeSessionArtifactManifest({
-      base: options.artifactManifest,
-      entries: [manifestEntry],
-    });
-    const artifactRetentionSummary = artifactManifest
-      ? formatSessionArtifactRetentionSummary(artifactManifest)
-      : undefined;
-    const artifact = {
-      absolutePath,
-      artifactType: "download" as const,
-      command: "download",
-      cwd: options.cwd,
-      exists: true,
-      kind: "download" as const,
-      mediaType,
-      path: absolutePath,
-      requestedPath: request.path,
-      session: options.sessionName,
-      sizeBytes: fileStat.size,
-      status: "saved" as const,
-    };
-    const artifactVerification = {
-      artifacts: [
-        {
-          absolutePath,
-          exists: true,
-          kind: "download" as const,
-          mediaType,
-          path: absolutePath,
-          requestedPath: request.path,
-          sizeBytes: fileStat.size,
-          state: "verified" as const,
-          status: "saved" as const,
-        },
-      ],
-      missingCount: 0,
-      pendingCount: 0,
-      unverifiedCount: 0,
-      verified: true,
-      verifiedCount: 1,
-    };
-    const savedFile = {
-      command: "download" as const,
-      kind: "download" as const,
-      metadata: {
-        download: probe.download,
-        href: redactSensitiveText(href.href),
-        method: "direct-anchor-fetch",
+}
+
+type SessionDownloadOptions = DirectAnchorDownloadOptions & { sessionName: string };
+
+interface DownloadRequest {
+  path: string;
+  selector: string;
+}
+
+interface VerifiedAnchorFetch {
+  body: Buffer;
+  href: URL;
+  probe: RuntimeRecord<RuntimeValue>;
+}
+
+interface SavedDownload {
+  absolutePath: string;
+  mediaType: string | undefined;
+  sizeBytes: number;
+}
+
+type FetchedAnchorProbe = RuntimeRecord<RuntimeValue> & {
+  bodyBase64: string;
+  href: string;
+  pageUrl: string;
+};
+
+type AnchorProbeData = Awaited<ReturnType<typeof runSessionCommandData>>;
+
+function isFetchedAnchorProbe(probe: AnchorProbeData): probe is FetchedAnchorProbe {
+  return (
+    isRecord(probe) &&
+    probe.status === "fetched-anchor" &&
+    hasRuntimeType(probe.href, "string") &&
+    hasRuntimeType(probe.pageUrl, "string") &&
+    hasRuntimeType(probe.bodyBase64, "string")
+  );
+}
+
+async function runAnchorDownloadProbe(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+): Promise<FetchedAnchorProbe | undefined> {
+  const probeData = await runSessionCommandData({
+    args: ["eval", "--stdin"],
+    cwd: options.cwd,
+    namespace: options.namespace,
+    sessionName: options.sessionName,
+    signal: options.signal,
+    stdin: buildAnchorDownloadProbe(request.selector),
+  });
+  const probe = isRecord(probeData) && isRecord(probeData.result) ? probeData.result : probeData;
+  return isFetchedAnchorProbe(probe) ? probe : undefined;
+}
+
+function isSameOriginLoopbackFetch(pageUrl: URL, href: URL, responseUrl: URL): boolean {
+  return (
+    isLoopbackHttpUrl(pageUrl) &&
+    isLoopbackHttpUrl(href) &&
+    isLoopbackHttpUrl(responseUrl) &&
+    href.origin === pageUrl.origin &&
+    responseUrl.origin === pageUrl.origin
+  );
+}
+
+function verifyAnchorFetch(probe: FetchedAnchorProbe): VerifiedAnchorFetch | undefined {
+  const href = new URL(probe.href);
+  const pageUrl = new URL(probe.pageUrl);
+  const responseUrl = hasRuntimeType(probe.responseUrl, "string")
+    ? new URL(probe.responseUrl)
+    : href;
+  if (!isSameOriginLoopbackFetch(pageUrl, href, responseUrl)) return undefined;
+  const body = Buffer.from(probe.bodyBase64, "base64");
+  if (body.byteLength > DIRECT_ANCHOR_DOWNLOAD_MAX_BYTES) return undefined;
+  if (hasRuntimeType(probe.sizeBytes, "number") && probe.sizeBytes !== body.byteLength)
+    return undefined;
+  return { body, href, probe };
+}
+
+async function saveDownload(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+  fetched: VerifiedAnchorFetch,
+): Promise<SavedDownload> {
+  const absolutePath = resolve(options.cwd, request.path);
+  await mkdir(dirname(absolutePath), { recursive: true });
+  await writeFile(absolutePath, fetched.body);
+  const fileStat = await stat(absolutePath);
+  const { contentType } = fetched.probe;
+  return {
+    absolutePath,
+    mediaType:
+      hasRuntimeType(contentType, "string") && contentType.length > 0 ? contentType : undefined,
+    sizeBytes: fileStat.size,
+  };
+}
+
+function recordDownloadManifest(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+  saved: SavedDownload,
+): SessionArtifactManifest | undefined {
+  const manifestEntry: SessionArtifactManifestEntry = {
+    absolutePath: saved.absolutePath,
+    command: "download",
+    createdAtMs: Date.now(),
+    cwd: options.cwd,
+    exists: true,
+    kind: "download",
+    mediaType: saved.mediaType,
+    path: saved.absolutePath,
+    requestedPath: request.path,
+    retentionState: "live",
+    session: options.sessionName,
+    sizeBytes: saved.sizeBytes,
+    storageScope: "explicit-path",
+  };
+  return mergeSessionArtifactManifest({ base: options.artifactManifest, entries: [manifestEntry] });
+}
+
+function buildDownloadArtifact(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+  saved: SavedDownload,
+) {
+  return {
+    absolutePath: saved.absolutePath,
+    artifactType: "download" as const,
+    command: "download",
+    cwd: options.cwd,
+    exists: true,
+    kind: "download" as const,
+    mediaType: saved.mediaType,
+    path: saved.absolutePath,
+    requestedPath: request.path,
+    session: options.sessionName,
+    sizeBytes: saved.sizeBytes,
+    status: "saved" as const,
+  };
+}
+
+function buildDownloadVerification(request: DownloadRequest, saved: SavedDownload) {
+  return {
+    artifacts: [
+      {
+        absolutePath: saved.absolutePath,
+        exists: true,
+        kind: "download" as const,
+        mediaType: saved.mediaType,
+        path: saved.absolutePath,
+        requestedPath: request.path,
+        sizeBytes: saved.sizeBytes,
+        state: "verified" as const,
+        status: "saved" as const,
       },
-      path: absolutePath,
-    };
-    return {
-      artifactManifest,
-      result: {
-        content: [
-          {
-            type: "text",
-            text: [
-              `Download completed: ${absolutePath}`,
-              `Requested path: ${request.path}`,
-              `Source: ${redactSensitiveText(href.href)}`,
-              `Size: ${fileStat.size} bytes`,
-              "Method: direct anchor fetch before upstream download fallback.",
-            ].join("\n"),
-          },
-        ],
-        details: {
-          args: options.redactedArgs,
-          artifactManifest,
-          artifactRetentionSummary,
+    ],
+    missingCount: 0,
+    pendingCount: 0,
+    unverifiedCount: 0,
+    verified: true,
+    verifiedCount: 1,
+  };
+}
+
+function buildSavedFile(fetched: VerifiedAnchorFetch, saved: SavedDownload) {
+  return {
+    command: "download" as const,
+    kind: "download" as const,
+    metadata: {
+      download: fetched.probe.download,
+      href: redactSensitiveText(fetched.href.href),
+      method: "direct-anchor-fetch",
+    },
+    path: saved.absolutePath,
+  };
+}
+
+function buildDownloadText(
+  request: DownloadRequest,
+  fetched: VerifiedAnchorFetch,
+  saved: SavedDownload,
+) {
+  return [
+    `Download completed: ${saved.absolutePath}`,
+    `Requested path: ${request.path}`,
+    `Source: ${redactSensitiveText(fetched.href.href)}`,
+    `Size: ${saved.sizeBytes} bytes`,
+    "Method: direct anchor fetch before upstream download fallback.",
+  ].join("\n");
+}
+
+function buildDirectDownloadResult(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+  fetched: VerifiedAnchorFetch,
+  saved: SavedDownload,
+): DirectAnchorDownloadResult {
+  const artifactManifest = recordDownloadManifest(options, request, saved);
+  const artifactRetentionSummary = artifactManifest
+    ? formatSessionArtifactRetentionSummary(artifactManifest)
+    : undefined;
+  const artifact = buildDownloadArtifact(options, request, saved);
+  const savedFile = buildSavedFile(fetched, saved);
+  const sourceHref = redactSensitiveText(fetched.href.href);
+  return {
+    artifactManifest,
+    result: {
+      content: [{ type: "text", text: buildDownloadText(request, fetched, saved) }],
+      details: {
+        args: options.redactedArgs,
+        artifactManifest,
+        artifactRetentionSummary,
+        artifacts: [artifact],
+        artifactVerification: buildDownloadVerification(request, saved),
+        command: "download",
+        compatibilityWorkaround: options.compatibilityWorkaround,
+        downloadRecovery: {
+          href: sourceHref,
+          method: "direct-anchor-fetch",
+          selector: request.selector,
+        },
+        effectiveArgs: options.effectiveArgs,
+        savedFile,
+        savedFilePath: saved.absolutePath,
+        sessionMode: options.sessionMode,
+        ...buildAgentBrowserResultCategoryDetails({
           artifacts: [artifact],
-          artifactVerification,
+          args: options.effectiveArgs,
           command: "download",
-          compatibilityWorkaround: options.compatibilityWorkaround,
-          downloadRecovery: {
-            href: redactSensitiveText(href.href),
-            method: "direct-anchor-fetch",
-            selector: request.selector,
-          },
-          effectiveArgs: options.effectiveArgs,
           savedFile,
-          savedFilePath: absolutePath,
-          sessionMode: options.sessionMode,
-          ...buildAgentBrowserResultCategoryDetails({
-            artifacts: [artifact],
-            args: options.effectiveArgs,
-            command: "download",
-            savedFile,
-            succeeded: true,
-          }),
-          ...buildSessionDetailFields(
-            options.sessionName,
-            options.usedImplicitSession,
-            options.namespace,
-            options.managedSessionRestoreDisabled(),
-          ),
-          summary: `Download completed: ${absolutePath}`,
-        },
-        isError: false,
+          succeeded: true,
+        }),
+        ...buildSessionDetailFields(
+          options.sessionName,
+          options.usedImplicitSession,
+          options.namespace,
+          options.managedSessionRestoreDisabled(),
+        ),
+        summary: `Download completed: ${saved.absolutePath}`,
       },
-    };
+      isError: false,
+    },
+  };
+}
+
+async function downloadAnchorDirectly(
+  options: SessionDownloadOptions,
+  request: DownloadRequest,
+): Promise<DirectAnchorDownloadResult | undefined> {
+  const probe = await runAnchorDownloadProbe(options, request);
+  const fetched = probe ? verifyAnchorFetch(probe) : undefined;
+  if (!fetched) return undefined;
+  const saved = await saveDownload(options, request, fetched);
+  return buildDirectDownloadResult(options, request, fetched, saved);
+}
+
+export async function tryDirectAnchorDownload(
+  options: DirectAnchorDownloadOptions,
+): Promise<DirectAnchorDownloadResult | undefined> {
+  const request = getDirectDownloadRequest(options.commandTokens);
+  const { sessionName } = options;
+  if (!request || !sessionName) return undefined;
+  try {
+    return await downloadAnchorDirectly({ ...options, sessionName }, request);
   } catch {
     return undefined;
   }

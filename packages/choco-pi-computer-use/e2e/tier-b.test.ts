@@ -288,71 +288,80 @@ test("S5 passes only on one helper window-frame stale_look refusal", () => {
   );
 });
 
-test("S6 accepts the granted act alone or after one refused background act, and hits the custom view once", () => {
-  const target = { ref: "e141" };
-  const refused = act(
-    1,
-    "click",
-    {
-      ok: false,
-      error: {
-        code: "foreground_required",
-        message:
-          "target has no accessibility action; pointer delivery needs a host foreground grant",
-        effectPossible: false,
-      },
-    },
-    { target },
-  );
-  const granted = (outcome = "unknown", extra: RecordValue = {}) =>
-    act(
-      2,
-      "click",
-      { ok: true, result: { outcome, frontmostBefore: 7, frontmostAfter: 42 } },
-      { policy: "foreground", foregroundGrant: true, target, ...extra },
-    );
-  const hit = { event: "customHit", ts: 1250, count: 1 };
-  const holder = [{ event: "appInactive", ts: 1260 }];
-  const s6 = (
-    requests: RecordValue[],
-    target: RecordValue[] = [hit, quit("", 0, 1)],
-    held = holder,
-  ) => scoreS6(requests, target, held);
+const S6_TARGET = { ref: "e141" };
 
-  const pass = s6([refused, granted()]);
+const S6_REFUSED = act(
+  1,
+  "click",
+  {
+    ok: false,
+    error: {
+      code: "foreground_required",
+      message: "target has no accessibility action; pointer delivery needs a host foreground grant",
+      effectPossible: false,
+    },
+  },
+  { target: S6_TARGET },
+);
+
+function grantedS6Act(outcome = "unknown", extra: RecordValue = {}): RecordValue {
+  return act(
+    2,
+    "click",
+    { ok: true, result: { outcome, frontmostBefore: 7, frontmostAfter: 42 } },
+    { policy: "foreground", foregroundGrant: true, target: S6_TARGET, ...extra },
+  );
+}
+
+const S6_HIT = { event: "customHit", ts: 1250, count: 1 };
+const S6_HOLDER = [{ event: "appInactive", ts: 1260 }];
+
+function s6(
+  requests: RecordValue[],
+  targetRows: RecordValue[] = [S6_HIT, quit("", 0, 1)],
+  held = S6_HOLDER,
+): ReturnType<typeof scoreS6> {
+  return scoreS6(requests, targetRows, held);
+}
+
+function assertAcceptedGrantRoutes(): void {
+  const pass = s6([S6_REFUSED, grantedS6Act()]);
   assert.deepEqual(pass.errors, []);
   assert.equal(pass.notes.grantedOutcome, "unknown");
   assert.equal(pass.notes.grantRoute, "escalated");
-  assert.deepEqual(s6([refused, granted("worked")]).errors, []);
-  const direct = s6([granted()]);
+  assert.deepEqual(s6([S6_REFUSED, grantedS6Act("worked")]).errors, []);
+  const direct = s6([grantedS6Act()]);
   assert.deepEqual(direct.errors, []);
   assert.equal(direct.notes.grantRoute, "direct");
+}
+
+function assertRejectedGrantSequences(): void {
   const b1 = act(1, "click", { ok: true, result: { outcome: "unknown" } });
   assert.match(
     s6([b1], [quit("", 0, 0)]).errors.join(";"),
     /expected one granted foreground act, got 0/,
   );
   assert.match(
-    s6([{ ...granted(), foregroundGrant: undefined }]).errors.join(";"),
+    s6([{ ...grantedS6Act(), foregroundGrant: undefined }]).errors.join(";"),
     /expected one granted foreground act, got 1 foreground act\(s\), 0 granted/,
     "an ungranted foreground act fails",
   );
   assert.match(
-    s6([granted(), { ...granted(), requestId: "r3" }]).errors.join(";"),
+    s6([grantedS6Act(), { ...grantedS6Act(), requestId: "r3" }]).errors.join(";"),
     /expected one granted foreground act, got 2 foreground act\(s\), 2 granted/,
   );
   const sequence =
     /expected the granted act alone, or one refused background act on the same target then the granted act/;
-  assert.match(s6([b1, granted()]).errors.join(";"), sequence);
-  assert.match(s6([granted(), { ...b1, requestId: "r3" }]).errors.join(";"), sequence);
+  assert.match(s6([b1, grantedS6Act()]).errors.join(";"), sequence);
+  assert.match(s6([grantedS6Act(), { ...b1, requestId: "r3" }]).errors.join(";"), sequence);
   assert.match(
-    s6([refused, { ...refused, requestId: "r0" }, granted()]).errors.join(";"),
+    s6([S6_REFUSED, { ...S6_REFUSED, requestId: "r0" }, grantedS6Act()]).errors.join(";"),
     sequence,
   );
   assert.match(
     s6([
       {
-        ...refused,
+        ...S6_REFUSED,
         response: {
           ok: false,
           error: {
@@ -362,45 +371,56 @@ test("S6 accepts the granted act alone or after one refused background act, and 
           },
         },
       },
-      granted(),
+      grantedS6Act(),
     ]).errors.join(";"),
     sequence,
     "a background pid pointer attempt reached the app; a same-call foreground repeat is a duplicate",
   );
   assert.match(
-    s6([refused, granted("unknown", { target: { ref: "e7" } })]).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act("unknown", { target: { ref: "e7" } })]).errors.join(";"),
     sequence,
   );
   assert.match(
     s6([
       {
-        ...refused,
+        ...S6_REFUSED,
         response: { ok: false, error: { code: "foreground_required", effectPossible: true } },
       },
-      granted(),
+      grantedS6Act(),
     ]).errors.join(";"),
     sequence,
   );
+}
+
+function assertGrantedFixtureEvidence(): void {
   assert.match(
-    s6([refused, granted("didnt")]).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act("didnt")]).errors.join(";"),
     /granted foreground act answered didnt/,
   );
   assert.match(
-    s6([refused, granted()], [quit("", 0, 0)]).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act()], [quit("", 0, 0)]).errors.join(";"),
     /custom-view hits 0 != 1/,
   );
   assert.match(
-    s6([refused, granted()], [{ ...hit, ts: 1150 }, quit("", 0, 1)]).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act()], [{ ...S6_HIT, ts: 1150 }, quit("", 0, 1)]).errors.join(";"),
     /custom-view hit before the granted foreground act/,
   );
   assert.match(
-    s6([refused, granted()], undefined, [{ event: "appInactive", ts: 1150 }]).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act()], undefined, [{ event: "appInactive", ts: 1150 }]).errors.join(
+      ";",
+    ),
     /holder resigned active before the granted foreground act/,
   );
   assert.match(
-    s6([refused, granted()], undefined, []).errors.join(";"),
+    s6([S6_REFUSED, grantedS6Act()], undefined, []).errors.join(";"),
     /holder never resigned active/,
   );
+}
+
+test("S6 accepts the granted act alone or after one refused background act, and hits the custom view once", () => {
+  assertAcceptedGrantRoutes();
+  assertRejectedGrantSequences();
+  assertGrantedFixtureEvidence();
 });
 
 function grantTrace(
@@ -574,9 +594,9 @@ function fakeLaunch(
       for (const row of rows) await appendFile(log, `${JSON.stringify(row)}\n`);
       return { code, stderr: code ? "boom" : "" };
     },
-    quit: async (run) => {
+    quit: (run) => {
       quits.push({ ...run, pids: { ...run.pids } });
-      return [`quit ${JSON.stringify(run.pids)}`];
+      return Promise.resolve([`quit ${JSON.stringify(run.pids)}`]);
     },
     launchMs: 150,
     activeMs: 150,
@@ -671,9 +691,9 @@ test("launchFixture refuses a reused directory and quitFixture runs once", async
     await assert.rejects(
       launchFixture(build, reused, {
         ...fakeLaunch(() => ({ code: 0, rows: [] }), quits),
-        open: async (args) => {
+        open: (args) => {
           opened.push(args.join(" "));
-          return { code: 0, stderr: "" };
+          return Promise.resolve({ code: 0, stderr: "" });
         },
       }),
       { name: "FixtureLaunchError", message: /FIXTURE_LAUNCH directory/, defects: [] },

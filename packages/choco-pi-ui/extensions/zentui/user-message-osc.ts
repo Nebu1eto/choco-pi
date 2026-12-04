@@ -141,75 +141,107 @@ function updateOsc8Balance(payload: string, state: { open: boolean; invalid: boo
   state.open = true;
 }
 
-function filterUserMessageTerminalText(text: string, options: FilterOptions): FilterResult {
-  let output = "";
-  let index = 0;
-  const osc8 = { open: false, invalid: false };
-  while (index < text.length) {
-    const oscStartLength = anyOscStartLength(text, index);
-    if (oscStartLength > 0) {
-      const payloadStart = index + oscStartLength;
-      const boundary = findOscBoundary(text, payloadStart);
-      if (boundary?.kind === "terminator") {
-        const end = boundary.index + boundary.length;
-        const payload = text.slice(payloadStart, boundary.index);
-        if (
-          options.preserveValidOsc8 &&
-          oscStartLength === 2 &&
-          boundary.safeOsc8Terminator &&
-          isValidUserMessageOsc8Payload(payload)
-        ) {
-          updateOsc8Balance(payload, osc8);
-          output += text.slice(index, end);
-        }
-        index = end;
-        continue;
-      }
+const C1_CONTROL_STRING_STARTS = new Set([C1_DCS, C1_SOS, C1_PM, C1_APC]);
 
-      const payloadEnd = boundary?.index ?? text.length;
-      const payload = text.slice(payloadStart, payloadEnd);
-      index = payloadStart + incompleteOsc133PrefixLength(payload);
-      continue;
-    }
+type OscTerminator = Extract<ControlBoundary, { kind: "terminator" }>;
 
-    const code = text.charCodeAt(index);
-    if (code === ESC.charCodeAt(0)) {
-      if (text[index + 1] === "[") {
-        const end = consumeCsi(text, index + 2);
-        const sequence = text.slice(index, end);
-        if (options.preserveSgr && isSafeSgr(sequence)) output += sequence;
-        index = end;
-        continue;
-      }
-      index = consumeEscape(text, index);
-      continue;
-    }
-    if (text[index] === C1_CSI) {
-      index = consumeCsi(text, index + 1);
-      continue;
-    }
-    if (
-      text[index] === C1_DCS ||
-      text[index] === C1_SOS ||
-      text[index] === C1_PM ||
-      text[index] === C1_APC
-    ) {
-      index = consumeControlString(text, index + 1, false);
-      continue;
-    }
-    if (code === 0x09 || code === 0x0a) {
-      if (options.preserveSourceWhitespace) output += text[index];
-      index += 1;
-      continue;
-    }
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
-      index += 1;
-      continue;
-    }
-    output += text[index];
-    index += 1;
+class TerminalTextFilter {
+  readonly #text: string;
+  readonly #options: FilterOptions;
+  readonly #osc8 = { open: false, invalid: false };
+  #output = "";
+  #index = 0;
+
+  constructor(text: string, options: FilterOptions) {
+    this.#text = text;
+    this.#options = options;
   }
-  return { text: output, balancedOsc8: !osc8.open && !osc8.invalid };
+
+  run(): FilterResult {
+    while (this.#index < this.#text.length) this.#step();
+    return { text: this.#output, balancedOsc8: !this.#osc8.open && !this.#osc8.invalid };
+  }
+
+  #step(): void {
+    const text = this.#text;
+    const oscStartLength = anyOscStartLength(text, this.#index);
+    if (oscStartLength > 0) {
+      this.#consumeOsc(oscStartLength);
+      return;
+    }
+    const character = text[this.#index] ?? "";
+    if (character === ESC) {
+      this.#consumeEscapeSequence();
+      return;
+    }
+    if (character === C1_CSI) {
+      this.#index = consumeCsi(text, this.#index + 1);
+      return;
+    }
+    if (C1_CONTROL_STRING_STARTS.has(character)) {
+      this.#index = consumeControlString(text, this.#index + 1, false);
+      return;
+    }
+    this.#consumeCharacter(character);
+  }
+
+  #consumeOsc(oscStartLength: number): void {
+    const payloadStart = this.#index + oscStartLength;
+    const boundary = findOscBoundary(this.#text, payloadStart);
+    if (boundary?.kind === "terminator") {
+      this.#consumeTerminatedOsc(boundary, payloadStart, oscStartLength);
+      return;
+    }
+    const payloadEnd = boundary?.index ?? this.#text.length;
+    const payload = this.#text.slice(payloadStart, payloadEnd);
+    this.#index = payloadStart + incompleteOsc133PrefixLength(payload);
+  }
+
+  #consumeTerminatedOsc(
+    boundary: OscTerminator,
+    payloadStart: number,
+    oscStartLength: number,
+  ): void {
+    const end = boundary.index + boundary.length;
+    const payload = this.#text.slice(payloadStart, boundary.index);
+    const keep =
+      this.#options.preserveValidOsc8 &&
+      oscStartLength === 2 &&
+      boundary.safeOsc8Terminator &&
+      isValidUserMessageOsc8Payload(payload);
+    if (keep) {
+      updateOsc8Balance(payload, this.#osc8);
+      this.#output += this.#text.slice(this.#index, end);
+    }
+    this.#index = end;
+  }
+
+  #consumeEscapeSequence(): void {
+    const text = this.#text;
+    if (text[this.#index + 1] !== "[") {
+      this.#index = consumeEscape(text, this.#index);
+      return;
+    }
+    const end = consumeCsi(text, this.#index + 2);
+    const sequence = text.slice(this.#index, end);
+    if (this.#options.preserveSgr && isSafeSgr(sequence)) this.#output += sequence;
+    this.#index = end;
+  }
+
+  #consumeCharacter(character: string): void {
+    const code = character.charCodeAt(0);
+    this.#index += 1;
+    if (code === 0x09 || code === 0x0a) {
+      if (this.#options.preserveSourceWhitespace) this.#output += character;
+      return;
+    }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return;
+    this.#output += character;
+  }
+}
+
+function filterUserMessageTerminalText(text: string, options: FilterOptions): FilterResult {
+  return new TerminalTextFilter(text, options).run();
 }
 
 function filterBalancedUserMessageTerminalText(text: string, options: FilterOptions): string {

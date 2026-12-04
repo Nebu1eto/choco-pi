@@ -1,3 +1,5 @@
+import { nonEmptyText } from "./non-empty-text.ts";
+
 export const MENTION_TRIGGER = /(^|[\s。、？！])@([\w-]*)$/;
 
 const MENTION_SEND = /^@([\w-]+)\s+([\s\S]+)$/;
@@ -74,7 +76,7 @@ export function resolveHandleToType(handle: string, types: readonly string[]): s
 
 export function stripAgentPrefix(handle: string): string | undefined {
   const rest = /^agent-(.+)$/i.exec(handle)?.[1];
-  return rest || undefined;
+  return nonEmptyText(rest);
 }
 
 export function describeMention(message: string): string {

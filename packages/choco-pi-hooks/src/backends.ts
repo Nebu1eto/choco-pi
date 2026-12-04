@@ -3,13 +3,17 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { HookBackends, RawExecution } from "./executor.ts";
 import type { HookInput, ModelHook } from "./types.ts";
 
+function firstText(...values: Array<string | undefined>): string | undefined {
+  return values.find((value) => value !== undefined && value !== "");
+}
+
 function runPiEvaluator(
   hook: ModelHook,
   input: HookInput,
   signal: AbortSignal,
 ): Promise<RawExecution> {
   return new Promise((resolve) => {
-    const executable = process.env.CHOCO_PI_HOOKS_PI_BIN || "pi";
+    const executable = firstText(process.env.CHOCO_PI_HOOKS_PI_BIN) ?? "pi";
     const args = [
       "--no-extensions",
       "--no-skills",
@@ -53,9 +57,12 @@ export function createPiHookBackends(pi: ExtensionAPI): HookBackends {
       const content = [...result.additionalContext, ...result.systemMessages].join("\n");
       if (!content && !rewake) return;
       if (rewake) {
-        pi.sendUserMessage(content || result.reason || "An async hook requested attention.", {
-          deliverAs: "followUp",
-        });
+        pi.sendUserMessage(
+          firstText(content, result.reason) ?? "An async hook requested attention.",
+          {
+            deliverAs: "followUp",
+          },
+        );
         return;
       }
       pi.sendMessage(

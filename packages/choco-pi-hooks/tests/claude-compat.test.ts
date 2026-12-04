@@ -11,6 +11,7 @@ import { HookEngine, matchesIf, mergeResults, parseOutput } from "../src/index.t
 import { parseAsyncOutput, sessionEndTimeouts } from "../src/executor.ts";
 import type { HookInput, HookOutput, HookSource, JsonObject, RawExecution } from "../src/index.ts";
 import { isStringValue } from "../src/validation.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 
 const input = (event: HookInput["hook_event_name"], extra = {}): HookInput => ({
   session_id: "s",
@@ -45,7 +46,7 @@ test("stdout is JSON only as one object; other object-shaped text is a parse fai
 test("unparsable stdout is never added as context", async () => {
   const engine = new HookEngine(
     [source({ SessionStart: [{ hooks: [{ type: "command", command: "x" }] }] })],
-    { command: async () => raw(0, "{ broken }") },
+    { command: () => Promise.resolve(raw(0, "{ broken }")) },
   );
   const result = await engine.run(input("SessionStart", { source: "startup" }));
   assert.deepEqual(result.additionalContext, []);
@@ -56,7 +57,7 @@ test('onFailure "block" turns a failed hook into a block except on continuation 
   const failing = { type: "command" as const, command: "missing", onFailure: "block" as const };
   const engine = new HookEngine(
     [source({ PreToolUse: [{ hooks: [failing] }], Stop: [{ hooks: [failing] }] })],
-    { command: async () => raw(127, "", "sh: missing: not found") },
+    { command: () => Promise.resolve(raw(127, "", "sh: missing: not found")) },
   );
   const pre = await engine.run(input("PreToolUse", { tool_name: "Bash", tool_input: {} }));
   assert.equal(pre.blocked, true);
@@ -68,7 +69,9 @@ test('onFailure "block" turns a failed hook into a block except on continuation 
 test("a Stop hook whose script is missing does not block", async () => {
   const engine = new HookEngine(
     [source({ Stop: [{ hooks: [{ type: "command", command: "x" }] }] })],
-    { command: async () => raw(2, "", "/bin/sh: /hooks/x.sh: No such file or directory") },
+    {
+      command: () => Promise.resolve(raw(2, "", "/bin/sh: /hooks/x.sh: No such file or directory")),
+    },
   );
   assert.equal((await engine.run(input("Stop"))).blocked, false);
 });
@@ -82,7 +85,7 @@ test("prompt hooks map ok:false to each event's own outcome", async () => {
   const no: HookOutput = { ok: false, reason: "not allowed" };
   const run = async (event: HookInput["hook_event_name"], continueOnBlock?: boolean) =>
     new HookEngine([source({ [event]: [{ hooks: [prompt(continueOnBlock)] }] })], {
-      model: async () => raw(0, JSON.stringify(no)),
+      model: () => Promise.resolve(raw(0, JSON.stringify(no))),
     }).run(input(event, { tool_name: "Bash", tool_input: { command: "ls" } }));
   const denied = await run("PreToolUse");
   assert.equal(denied.permissionDecision, "deny");
@@ -100,9 +103,9 @@ test("an identical handler in several settings files runs once; plugin copies st
   const engine = new HookEngine(
     [source(hooks, "user"), source(hooks, "project"), source(hooks, "plugin", "p")],
     {
-      command: async () => {
+      command: () => {
         calls++;
-        return raw(0);
+        return Promise.resolve(raw(0));
       },
     },
   );
@@ -144,21 +147,49 @@ test("SessionEnd shares a budget raised by per-hook timeouts up to 60 seconds", 
 
 const SUBAGENTS_MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
+const host = createHostFixtures();
+
+const SUBAGENT_MARKER: CustomEntry = {
+  type: "custom",
+  id: "marker",
+  parentId: null,
+  timestamp: "",
+  customType: "choco-pi:subagent",
+  data: { parentSessionId: "root", agentId: "agent-1", agentType: "reviewer" },
+};
+
+function childSessionContext(cwd: string): ExtensionContext {
+  return host.makeContext({
+    cwd,
+    mode: "json",
+    thinkingLevel: "off",
+    hasUI: false,
+    sessionManager: host.makeSessionManager({
+      getSessionId: () => "child",
+      getSessionFile: () => "/sessions/child.jsonl",
+      getSessionName: () => undefined,
+      getEntries: () => [SUBAGENT_MARKER],
+    }),
+  });
+}
+
 test("a subagent runs SubagentStop instead of Stop and a block keeps it working", async (t) => {
   const inputs: HookInput[] = [];
-  t.mock.method(HookEngine.prototype, "run", async (hookInput: HookInput) => {
+  t.mock.method(HookEngine.prototype, "run", (hookInput: HookInput) => {
     inputs.push(hookInput);
     if (hookInput.hook_event_name !== "SubagentStop")
-      return mergeResults(hookInput.hook_event_name, []);
-    return mergeResults("SubagentStop", [
-      {
-        source: { id: "test", kind: "session", hooks: {} },
-        handler: { type: "command", command: "test" },
-        status: "success",
-        exitCode: 0,
-        output: { decision: "block", reason: "run the tests first" },
-      },
-    ]);
+      return Promise.resolve(mergeResults(hookInput.hook_event_name, []));
+    return Promise.resolve(
+      mergeResults("SubagentStop", [
+        {
+          source: { id: "test", kind: "session", hooks: {} },
+          handler: { type: "command", command: "test" },
+          status: "success",
+          exitCode: 0,
+          output: { decision: "block", reason: "run the tests first" },
+        },
+      ]),
+    );
   });
   Object.defineProperty(globalThis, SUBAGENTS_MANAGER_KEY, {
     configurable: true,
@@ -187,28 +218,10 @@ test("a subagent runs SubagentStop instead of Stop and a block keeps it working"
     assert.ok(isStringValue(content));
     followUps.push(content);
   };
-  t.after(() => loaded.runtime.invalidate());
-  const marker: CustomEntry = {
-    type: "custom",
-    id: "marker",
-    parentId: null,
-    timestamp: "",
-    customType: "choco-pi:subagent",
-    data: { parentSessionId: "root", agentId: "agent-1", agentType: "reviewer" },
-  };
-  // SAFETY: The double supplies every context member the lifecycle handlers under test read.
-  const ctx = {
-    cwd,
-    mode: "json",
-    thinkingLevel: "off",
-    hasUI: false,
-    sessionManager: {
-      getSessionId: () => "child",
-      getSessionFile: () => "/sessions/child.jsonl",
-      getSessionName: () => undefined,
-      getEntries: () => [marker],
-    },
-  } as ExtensionContext;
+  t.after(() => {
+    loaded.runtime.invalidate();
+  });
+  const ctx = childSessionContext(cwd);
   const emit = async (name: string, event: JsonObject) => {
     for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };
@@ -257,7 +270,11 @@ test("an untimed async hook is cancelled at teardown instead of blocking it", as
   await engine.run({ ...input("SessionStart", { source: "startup" }), cwd: process.cwd() });
   const settled = await Promise.race([
     engine.waitForBackground().then(() => true),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_500)),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => {
+        resolve(false);
+      }, 1_500),
+    ),
   ]);
   assert.equal(settled, false);
   engine.cancelBackground();

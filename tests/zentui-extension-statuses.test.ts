@@ -1,36 +1,59 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
+import { isJsonObject } from "@choco-pi/shared/json";
+import { arr, compile, obj, oneOf, str } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { awaitedPromise, hasFunctions } from "./helpers/runtime-load.ts";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "./zentui-build.ts";
 
-type Placement = "off" | "left" | "middle" | "right";
+const CONFIG_QUERIES = ["mergeConfig", "getExtensionStatusPlacement"] as const;
+const CONFIG_WRITERS = ["saveExtensionStatusPlacement", "clearExtensionStatusPlacement"] as const;
 
-type ConfigModule = {
-  mergeConfig: (parsed: RuntimeValue) => RuntimeValue;
-  getExtensionStatusPlacement: (config: RuntimeValue, key: string) => Placement;
-  saveExtensionStatusPlacement: (key: string, placement: Placement, file: string) => RuntimeValue;
-  clearExtensionStatusPlacement: (key: string, file: string) => RuntimeValue;
-};
+const Segment = obj(
+  { key: str(), text: str(), placement: oneOf(["off", "left", "middle", "right"]) },
+  { open: true },
+);
+const SegmentsByPlacement = compile(
+  obj({ left: arr(Segment), middle: arr(Segment), right: arr(Segment) }, { open: true }),
+);
 
-type Segment = { key: string; text: string; placement: Placement };
+const SAVED_PLACEMENTS_PATH = [
+  "components",
+  "footer",
+  "styles",
+  "starship",
+  "extensionStatuses",
+  "placements",
+] as const;
 
-type SegmentsByPlacement = { left: Segment[]; middle: Segment[]; right: Segment[] };
+async function configModule() {
+  const module = await loadZentuiModule("config.js");
+  assert.ok(
+    hasFunctions(module, [...CONFIG_QUERIES, ...CONFIG_WRITERS]),
+    "config.js exports the placement API",
+  );
+  return module;
+}
 
-type ExtensionStatusModule = {
-  collectExtensionStatusSegments: (
-    statuses: ReadonlyMap<string, string>,
-    config: RuntimeValue,
-  ) => SegmentsByPlacement;
-};
+async function collectSegments(statuses: ReadonlyMap<string, string>, config: RuntimeValue) {
+  const module = await loadZentuiModule("extension-status.js");
+  assert.ok(hasFunctions(module, ["collectExtensionStatusSegments"]));
+  const segments = module.collectExtensionStatusSegments(statuses, config);
+  assert.ok(SegmentsByPlacement.check(segments), "segments are grouped by placement");
+  return segments;
+}
 
-async function configModule(): Promise<ConfigModule> {
-  return reinterpretHostValue<ConfigModule>(await loadZentuiModule("config.js"));
+function valueAtPath(root: RuntimeValue, keys: readonly string[]): RuntimeValue {
+  let current = root;
+  for (const key of keys) {
+    if (!isJsonObject(current)) return undefined;
+    current = current[key];
+  }
+  return current;
 }
 
 const footerStatuses = new Map([
@@ -38,16 +61,11 @@ const footerStatuses = new Map([
   ["subagents", "3 running agents"],
 ]);
 
-type SavedConfig = {
-  components?: {
-    footer?: { styles?: { starship?: { extensionStatuses?: { placements?: RuntimeValue } } } };
-  };
-};
-
-function placementsOf(file: string): RuntimeValue {
-  const parsed: RuntimeValue = JSON.parse(readFileSync(file, "utf8"));
-  const saved = reinterpretHostValue<SavedConfig>(parsed);
-  return saved.components?.footer?.styles?.starship?.extensionStatuses?.placements;
+async function placementsOf(agentDir: string): Promise<RuntimeValue> {
+  const section = await readChocoPiSectionResult(agentDir, "ui");
+  if (section.kind !== "ok")
+    assert.fail(`settings.json holds no valid ui section: ${section.kind}`);
+  return valueAtPath(section.value, SAVED_PLACEMENTS_PATH);
 }
 
 test(
@@ -55,9 +73,6 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const { mergeConfig, getExtensionStatusPlacement } = await configModule();
-    const { collectExtensionStatusSegments } = reinterpretHostValue<ExtensionStatusModule>(
-      await loadZentuiModule("extension-status.js"),
-    );
 
     const config = mergeConfig({
       components: {
@@ -82,7 +97,7 @@ test(
       "a status without an override keeps the default placement",
     );
 
-    const segments = collectExtensionStatusSegments(
+    const segments = await collectSegments(
       new Map([...footerStatuses, ["choco-pi-lsp", "LSP Active"]]),
       config,
     );
@@ -105,36 +120,39 @@ test(
       saveExtensionStatusPlacement,
       clearExtensionStatusPlacement,
     } = await configModule();
-    const directory = mkdtempSync(path.join(tmpdir(), "choco-pi-ui-statuses-"));
-    const file = path.join(directory, "choco-pi-ui.json");
+    const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-ui-statuses-"));
     try {
-      const off = saveExtensionStatusPlacement("subagents", "off", file);
+      const save = (key: string, placement: string) =>
+        awaitedPromise(saveExtensionStatusPlacement(key, placement, agentDir), "save");
+      const clear = (key: string) =>
+        awaitedPromise(clearExtensionStatusPlacement(key, agentDir), "clear");
+      const off = await save("subagents", "off");
       assert.equal(getExtensionStatusPlacement(off, "subagents"), "off");
-      assert.deepEqual(placementsOf(file), { subagents: "off" });
+      assert.deepEqual(await placementsOf(agentDir), { subagents: "off" });
 
-      const on = clearExtensionStatusPlacement("subagents", file);
+      const on = await clear("subagents");
       assert.equal(
         getExtensionStatusPlacement(on, "subagents"),
         "right",
         "the status follows the default placement again",
       );
       assert.deepEqual(
-        placementsOf(file),
+        await placementsOf(agentDir),
         {},
-        "the override is gone from the file, not just from the loaded config",
+        "the override is gone from settings.json, not just from the loaded config",
       );
 
-      const moved = saveExtensionStatusPlacement("mcp", "left", file);
+      const moved = await save("mcp", "left");
       assert.equal(getExtensionStatusPlacement(moved, "mcp"), "left");
-      saveExtensionStatusPlacement("subagents", "off", file);
-      clearExtensionStatusPlacement("subagents", file);
+      await save("subagents", "off");
+      await clear("subagents");
       assert.deepEqual(
-        placementsOf(file),
+        await placementsOf(agentDir),
         { mcp: "left" },
         "clearing one status leaves every other override untouched",
       );
     } finally {
-      rmSync(directory, { recursive: true, force: true });
+      await rm(agentDir, { recursive: true, force: true });
     }
   },
 );

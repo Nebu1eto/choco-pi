@@ -1,6 +1,5 @@
 import { isTestFile } from "../../file-utils.ts";
 import type { FactRule } from "../fact-provider-types.ts";
-import type { FunctionSummary } from "../facts/function-facts.ts";
 import type { Diagnostic } from "../types.ts";
 
 export const asyncNoiseRule: FactRule = {
@@ -10,7 +9,7 @@ export const asyncNoiseRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath) && !isTestFile(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const summaries = store.getFileFact<FunctionSummary[]>(ctx.filePath, "file.functionSummaries");
+    const summaries = store.getFileFact(ctx.filePath, "file.functionSummaries");
     if (!summaries) return [];
 
     const diagnostics: Diagnostic[] = [];

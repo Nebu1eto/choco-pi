@@ -22,12 +22,15 @@ export function javaTooOld(major: number): string {
 }
 
 export function defaultToolsDir(env: NodeJS.ProcessEnv): string {
-  const cache = env.XDG_CACHE_HOME || path.join(homedir(), ".cache");
+  const configured = env.XDG_CACHE_HOME;
+  const cache =
+    configured === undefined || configured === "" ? path.join(homedir(), ".cache") : configured;
   return path.join(cache, "choco-pi", "formal");
 }
 
 export function javaCommand(env: NodeJS.ProcessEnv): string {
-  return env.CHOCO_PI_JAVA || "java";
+  const configured = env.CHOCO_PI_JAVA;
+  return configured === undefined || configured === "" ? "java" : configured;
 }
 
 export async function sha256File(file: string): Promise<string> {
@@ -60,14 +63,8 @@ export async function killActive(): Promise<void> {
   await Promise.all([...active].map((kill) => kill()));
 }
 
-export function runProcess(
-  command: string,
-  args: readonly string[],
-  options: RunOptions,
-): Promise<ProcessResult> {
-  const startedAt = Date.now();
-  const remaining = options.deadline - startedAt;
-  const base = {
+function unstartedResult(): Omit<ProcessResult, "timedOut"> {
+  return {
     exitCode: null,
     signal: null,
     stdout: "",
@@ -76,6 +73,16 @@ export function runProcess(
     spawnError: undefined,
     elapsedMs: 0,
   };
+}
+
+export function runProcess(
+  command: string,
+  args: readonly string[],
+  options: RunOptions,
+): Promise<ProcessResult> {
+  const startedAt = Date.now();
+  const remaining = options.deadline - startedAt;
+  const base = unstartedResult();
   if (remaining <= 0) return Promise.resolve({ ...base, timedOut: true });
   return new Promise((resolve) => {
     const child = spawn(command, args, {
@@ -90,7 +97,11 @@ export function runProcess(
     let overflow = false;
     let settled = false;
     let exited: Promise<void> | undefined;
-    const closed = new Promise<void>((done) => child.once("close", () => done()));
+    const closed = new Promise<void>((done) =>
+      child.once("close", () => {
+        done();
+      }),
+    );
     const kill = () => {
       exited ??= (async () => {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -132,7 +143,9 @@ export function runProcess(
     child.once("error", (error) => {
       if (child.pid === undefined) finish({ spawnError: error.message });
     });
-    child.once("close", (exitCode, signal) => finish({ exitCode, signal }));
+    child.once("close", (exitCode, signal) => {
+      finish({ exitCode, signal });
+    });
   });
 }
 

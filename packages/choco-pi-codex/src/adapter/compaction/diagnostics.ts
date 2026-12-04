@@ -1,44 +1,7 @@
-import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
-import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
-import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
-export type CodexCompactionInputSource = "canonical" | "reconstructed";
-
-export type CodexCompactionContinuation =
-  | "disabled"
-  | "native_steering_full"
-  | "no_session_cache_entry"
-  | "no_continuation"
-  | "body_mismatch"
-  | "input_shorter_than_baseline"
-  | "input_prefix_mismatch"
-  | "missing_previous_response_id"
-  | "delta";
-
-export type CodexCompactionReplayDecision =
-  | "validated"
-  | "not_applicable"
-  | "no_state"
-  | "model_mismatch"
-  | "identity_mismatch"
-  | "input_shorter_than_baseline"
-  | "request_prefix_mismatch"
-  | "response_prefix_mismatch";
-
-export type CodexCompactionDiagnostic = {
-  model?: string | undefined;
-  inputSource: CodexCompactionInputSource;
-  canonicalReplay: CodexCompactionReplayDecision;
-  checkpointReused: boolean;
-  checkpointModel?: string | undefined;
-  transport?: "websocket" | "sse" | undefined;
-  continuation?: CodexCompactionContinuation | undefined;
-  previousResponseId?: boolean | undefined;
-  fullInputItems?: number | undefined;
-  sentInputItems?: number | undefined;
-  rewrittenToolOutputs?: number | undefined;
-};
+import { bool, compile, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 
 const COMPACTION_INPUT_SOURCES = ["canonical", "reconstructed"] as const;
+const COMPACTION_TRANSPORTS = ["websocket", "sse"] as const;
 const COMPACTION_CONTINUATIONS = [
   "disabled",
   "native_steering_full",
@@ -61,43 +24,32 @@ const COMPACTION_REPLAY_DECISIONS = [
   "response_prefix_mismatch",
 ] as const;
 
-function isRecord(value: BoundaryValue): value is JsonObject {
-  return isJsonObject(value);
-}
+export type CodexCompactionInputSource = (typeof COMPACTION_INPUT_SOURCES)[number];
+export type CodexCompactionContinuation = (typeof COMPACTION_CONTINUATIONS)[number];
+export type CodexCompactionReplayDecision = (typeof COMPACTION_REPLAY_DECISIONS)[number];
 
-function isOneOf<T extends string>(values: readonly T[], value: BoundaryValue): value is T {
-  return values.some((candidate) => candidate === value);
-}
+const optionalCount = opt(num({ minimum: 0 }));
 
-function isOptionalString(value: BoundaryValue): value is string | undefined {
-  return value === undefined || isString(value);
-}
+export const CodexCompactionDiagnosticSchema = obj(
+  {
+    model: opt(str()),
+    inputSource: oneOf(COMPACTION_INPUT_SOURCES),
+    canonicalReplay: oneOf(COMPACTION_REPLAY_DECISIONS),
+    checkpointReused: bool(),
+    checkpointModel: opt(str()),
+    transport: opt(oneOf(COMPACTION_TRANSPORTS)),
+    continuation: opt(oneOf(COMPACTION_CONTINUATIONS)),
+    previousResponseId: opt(bool()),
+    fullInputItems: optionalCount,
+    sentInputItems: optionalCount,
+    rewrittenToolOutputs: optionalCount,
+  },
+  { open: true },
+);
 
-function isOptionalNonNegativeNumber(value: BoundaryValue): value is number | undefined {
-  return value === undefined || (isNumber(value) && Number.isFinite(value) && value >= 0);
-}
+export type CodexCompactionDiagnostic = Static<typeof CodexCompactionDiagnosticSchema>;
 
-export function isCodexCompactionDiagnostic(
-  value: BoundaryValue,
-): value is CodexCompactionDiagnostic {
-  if (!isRecord(value)) return false;
-  return (
-    isOneOf(COMPACTION_INPUT_SOURCES, value["inputSource"]) &&
-    isOneOf(COMPACTION_REPLAY_DECISIONS, value["canonicalReplay"]) &&
-    isBoolean(value["checkpointReused"]) &&
-    isOptionalString(value["model"]) &&
-    isOptionalString(value["checkpointModel"]) &&
-    (value["transport"] === undefined ||
-      value["transport"] === "websocket" ||
-      value["transport"] === "sse") &&
-    (value["continuation"] === undefined ||
-      isOneOf(COMPACTION_CONTINUATIONS, value["continuation"])) &&
-    (value["previousResponseId"] === undefined || isBoolean(value["previousResponseId"])) &&
-    isOptionalNonNegativeNumber(value["fullInputItems"]) &&
-    isOptionalNonNegativeNumber(value["sentInputItems"]) &&
-    isOptionalNonNegativeNumber(value["rewrittenToolOutputs"])
-  );
-}
+export const isCodexCompactionDiagnostic = compile(CodexCompactionDiagnosticSchema).check;
 
 export const COMPACTION_CACHE_DIAGNOSTIC_THRESHOLD = 0.8;
 

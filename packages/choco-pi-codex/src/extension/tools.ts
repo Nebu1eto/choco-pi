@@ -24,7 +24,7 @@ export function isExplicitlyConfiguredToolProvider(
   model: Model<Api> | undefined,
   config: CodexConversionConfig,
 ): boolean {
-  const provider = model?.provider?.trim().toLowerCase();
+  const provider = model?.provider.trim().toLowerCase();
   return Boolean(
     isResponsesModel(model) &&
     provider &&
@@ -44,18 +44,20 @@ export function registerCodexTools(
   const renderOptions = (config: CodexConversionConfig) => ({
     customRendering: config.ui.toolRenaming,
   });
-  const registerApplyPatch = (config: CodexConversionConfig) =>
+  const registerApplyPatch = (config: CodexConversionConfig) => {
     registerApplyPatchTool(pi, {
       customRustBinariesDir: config.tools.customRustBinariesDir,
       showDiffWhenCollapsed: !config.ui.compactTools,
     });
-  const registerViewImage = (config: CodexConversionConfig) =>
+  };
+  const registerViewImage = (config: CodexConversionConfig) => {
     registerViewImageTool(pi, {
       customRustBinariesDir: config.tools.customRustBinariesDir,
       describeForTextModels: config.tools.viewImageFallback,
       describeImage: openAIImageDescribeFallback,
       ...renderOptions(config),
     });
+  };
   const registerCore = (config: CodexConversionConfig) => {
     if (!coreTools) return;
     registerApplyPatch(config);

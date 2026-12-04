@@ -1,11 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import {
-  isFunction,
-  isString,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../../runtime-values.ts";
+import { isFunction, isString, type RuntimeValue } from "../../runtime-values.ts";
 import {
   importZentuiModule,
   isZentuiModule,
@@ -90,7 +85,7 @@ const defaultHeaderBoxLoader: HeaderBoxLoader = async () => {
     importZentuiModule(ZENTUI_CONFIG),
   ]);
   if (!editor || !config) return undefined;
-  return { renderLabeledBox: editor["renderLabeledBox"], loadConfig: config["loadConfig"] };
+  return { renderLabeledBox: editor.renderLabeledBox, loadConfig: config.loadConfig };
 };
 
 type LabeledBoxOptions = {
@@ -104,6 +99,18 @@ type LabeledBoxOptions = {
   config: ZentuiModule;
   borderColor?: (text: string) => string;
 };
+
+type LabeledBoxRenderer = (options: LabeledBoxOptions) => RuntimeValue;
+
+type ZentuiConfigLoader = () => RuntimeValue;
+
+function isLabeledBoxRenderer(value: RuntimeValue): value is LabeledBoxRenderer {
+  return isFunction(value);
+}
+
+function isZentuiConfigLoader(value: RuntimeValue): value is ZentuiConfigLoader {
+  return isFunction(value);
+}
 
 function isStringArray(value: RuntimeValue): value is string[] {
   return Array.isArray(value) && value.every((entry: RuntimeValue) => isString(entry));
@@ -119,19 +126,17 @@ export async function loadZentuiHeaderBox(
   } catch {
     return undefined;
   }
-  const renderLabeledBox = modules?.renderLabeledBox;
+  const render = modules?.renderLabeledBox;
   const loadConfig = modules?.loadConfig;
-  if (!isFunction(renderLabeledBox) || !isFunction(loadConfig)) return undefined;
+  if (!isLabeledBoxRenderer(render) || !isZentuiConfigLoader(loadConfig)) return undefined;
   let config: RuntimeValue;
   try {
-    config = reinterpretHostValue<() => RuntimeValue>(loadConfig)();
+    config = loadConfig();
   } catch {
     return undefined;
   }
   if (!isZentuiModule(config)) return undefined;
   const zentuiConfig = config;
-  const render =
-    reinterpretHostValue<(options: LabeledBoxOptions) => RuntimeValue>(renderLabeledBox);
   return (box) => {
     try {
       const uiTheme = theme();

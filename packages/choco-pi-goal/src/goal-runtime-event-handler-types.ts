@@ -33,7 +33,7 @@ export interface GoalRuntimeEventHandlers {
   onContext: ExtensionHandler<ContextEvent, ContextEventResult | undefined>;
   onSessionStart: ExtensionHandler<SessionStartEvent>;
   onSessionTree: ExtensionHandler<SessionTreeEvent>;
-  onBeforeAgentStart: ExtensionHandler<BeforeAgentStartEvent, undefined>;
+  onBeforeAgentStart: ExtensionHandler<BeforeAgentStartEvent>;
   onAgentStart: ExtensionHandler<AgentStartEvent>;
   onMessageStart: ExtensionHandler<MessageStartEvent>;
   onTurnStart: ExtensionHandler<TurnStartEvent>;

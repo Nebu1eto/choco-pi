@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import type { ExecRunner, ResolvedReviewConfig } from "../profile/extensions/review/core/types.ts";
 import { presentHeadlessReview } from "../profile/extensions/review/headless.ts";
+import { settle } from "./review-safety-fakes.ts";
 
 const execFileAsync = promisify(execFile);
 const TEMP = tmpdir();
@@ -66,17 +67,21 @@ test("on branch feature, the headless picker offers a base other than feature an
     sessionId: "session",
     ui: {
       notify: (message) => sent.push(message),
-      select: async (_title, options) => {
+      select: (_title, options) => {
         offered.push(...options);
-        return undefined;
+        return Promise.resolve(undefined);
       },
     },
     dependencies: {
-      store: { load: async () => undefined, save: async () => {}, list: async () => [] },
+      store: {
+        load: () => Promise.resolve(undefined),
+        save: async () => {},
+        list: () => Promise.resolve([]),
+      },
       runner,
-      loadConfig: async () => config,
-      checkpointProvider: { listTurns: async () => [] },
-      readTargetDiff: async () => assert.fail("nothing was picked"),
+      loadConfig: () => Promise.resolve(config),
+      checkpointProvider: { listTurns: () => Promise.resolve([]) },
+      readTargetDiff: () => settle(() => assert.fail("nothing was picked")),
       isCurrent: () => true,
       env: {},
     },

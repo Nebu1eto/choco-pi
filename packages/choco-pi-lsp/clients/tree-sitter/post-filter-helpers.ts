@@ -1,5 +1,58 @@
 import type { TreeSitterNode } from "./shared.ts";
 
+const NESTED_FUNCTION_TYPES = new Set([
+  "function_declaration",
+  "function_expression",
+  "arrow_function",
+  "method_definition",
+  "generator_function",
+  "generator_function_declaration",
+  "class_declaration",
+]);
+
+const LOOP_EXIT_SCOPES = new Set([
+  "for_statement",
+  "for_in_statement",
+  "while_statement",
+  "do_statement",
+  "switch_statement",
+]);
+
+const TERMINATING_STATEMENTS = new Set([
+  "break_statement",
+  "return_statement",
+  "throw_statement",
+  "continue_statement",
+]);
+
+const BLOCK_STATEMENTS = new Set([
+  "statement_block",
+  "else_clause",
+  "catch_clause",
+  "finally_clause",
+]);
+
+const BINDING_SEARCH_BOUNDARIES = new Set([
+  "statement_block",
+  "program",
+  "function_declaration",
+  "function_expression",
+  "arrow_function",
+  "method_definition",
+]);
+
+const ASSIGNMENT_TYPES = new Set(["assignment_expression", "augmented_assignment_expression"]);
+
+const FALLTHROUGH_COMMENT_VISIT_LIMIT = 500;
+
+function isComment(node: TreeSitterNode): boolean {
+  return node.type.includes("comment");
+}
+
+function significantChildren(node: TreeSitterNode): TreeSitterNode[] {
+  return (node.children ?? []).filter((child) => child.isNamed && !isComment(child));
+}
+
 export function hasChildToken(node: TreeSitterNode, token: string): boolean {
   return node.children?.some((child) => child.type === token || child.text === token);
 }
@@ -56,88 +109,75 @@ export function isLikelySqlAlchemyReceiver(text: string): boolean {
 
 export function switchCaseBodyStatements(caseNode: TreeSitterNode): TreeSitterNode[] {
   const named = (caseNode.children ?? []).filter(
-    (c: any) => c.isNamed && !c.type.includes("comment"),
+    (c: TreeSitterNode) => c.isNamed && !c.type.includes("comment"),
   );
   return named.slice(1);
 }
 
-export function hasFallthroughMarker(caseNode: TreeSitterNode): boolean {
+function nextNamedSibling(caseNode: TreeSitterNode): TreeSitterNode | undefined {
+  const siblings = (caseNode.parent?.children ?? []).filter((sibling) => sibling.isNamed);
+  const index = siblings.findIndex((sibling) => sibling.startIndex === caseNode.startIndex);
+  return index >= 0 ? siblings[index + 1] : undefined;
+}
+
+function commentsWithin(statement: TreeSitterNode): TreeSitterNode[] {
   const comments: TreeSitterNode[] = [];
+  const stack: TreeSitterNode[] = [statement];
+  for (let visited = 0; stack.length > 0 && visited < FALLTHROUGH_COMMENT_VISIT_LIMIT; visited++) {
+    const node = stack.pop();
+    if (!node) break;
+    if (isComment(node)) comments.push(node);
+    if (!NESTED_FUNCTION_TYPES.has(node.type)) stack.push(...(node.children ?? []));
+  }
+  return comments;
+}
+
+export function hasFallthroughMarker(caseNode: TreeSitterNode): boolean {
   const body = switchCaseBodyStatements(caseNode);
   const last = body[body.length - 1];
   const lastEnd = last?.endIndex ?? caseNode.startIndex;
-  for (const c of caseNode.children ?? []) {
-    if (c.type.includes("comment") && c.startIndex >= lastEnd) {
-      comments.push(c);
-    }
+  const comments = (caseNode.children ?? []).filter(
+    (child) => isComment(child) && child.startIndex >= lastEnd,
+  );
+  const next = nextNamedSibling(caseNode);
+  if (next && isComment(next)) comments.push(next);
+  if (last) comments.push(...commentsWithin(last));
+  return comments.some((comment) => /falls?\s?through/i.test(comment.text));
+}
+
+function blockTerminates(block: TreeSitterNode, depth: number): boolean {
+  const inner = significantChildren(block);
+  const last = inner[inner.length - 1];
+  if (!last) return false;
+  return statementTerminates(last, depth + 1);
+}
+
+function tryStatementTerminates(node: TreeSitterNode, depth: number): boolean {
+  const children = node.children ?? [];
+  const tryBody = children.find((child) => child.type === "statement_block");
+  const bodyTerminates = tryBody ? statementTerminates(tryBody, depth + 1) : false;
+  const catches = children.filter((child) => child.type === "catch_clause");
+  const finallyClause = children.find((child) => child.type === "finally_clause");
+  if (bodyTerminates) {
+    return catches.every((catchClause) => statementTerminates(catchClause, depth + 1));
   }
-  const siblings = (caseNode.parent?.children ?? []).filter((c) => c.isNamed);
-  const index = siblings.findIndex((c) => c.startIndex === caseNode.startIndex);
-  const next = index >= 0 ? siblings[index + 1] : undefined;
-  if (next?.type.includes("comment")) comments.push(next);
-  if (last) {
-    const NESTED_FN = new Set([
-      "function_declaration",
-      "function_expression",
-      "arrow_function",
-      "method_definition",
-      "generator_function",
-      "generator_function_declaration",
-      "class_declaration",
-    ]);
-    const stack: TreeSitterNode[] = [last];
-    for (let visited = 0; stack.length > 0 && visited < 500; visited++) {
-      const node = stack.pop();
-      if (!node) break;
-      if (node.type.includes("comment")) comments.push(node);
-      if (!NESTED_FN.has(node.type)) {
-        stack.push(...(node.children ?? []));
-      }
-    }
-  }
-  return comments.some((c) => /falls?\s?through/i.test(c.text));
+  return !!finallyClause && statementTerminates(finallyClause, depth + 1);
+}
+
+function ifStatementTerminates(node: TreeSitterNode, depth: number): boolean {
+  const named = significantChildren(node);
+  const consequence = named[1];
+  const alternative = named[2];
+  if (!consequence || !alternative) return false;
+  return statementTerminates(consequence, depth + 1) && statementTerminates(alternative, depth + 1);
 }
 
 export function statementTerminates(node: TreeSitterNode, depth = 0): boolean {
   if (depth > 20) return false;
-  const t = node.type;
-  const TERMINATORS = new Set([
-    "break_statement",
-    "return_statement",
-    "throw_statement",
-    "continue_statement",
-  ]);
-  if (TERMINATORS.has(t)) return true;
-  if (
-    t === "statement_block" ||
-    t === "else_clause" ||
-    t === "catch_clause" ||
-    t === "finally_clause"
-  ) {
-    const inner = (node.children ?? []).filter((c) => c.isNamed && !c.type.includes("comment"));
-    const last = inner[inner.length - 1];
-    if (!last) return false;
-    return statementTerminates(last, depth + 1);
-  }
-  if (t === "try_statement") {
-    const tryBody = (node.children ?? []).find((c) => c.type === "statement_block");
-    const tryTerminates = tryBody ? statementTerminates(tryBody, depth + 1) : false;
-    const catches = (node.children ?? []).filter((c) => c.type === "catch_clause");
-    const fin = (node.children ?? []).find((c) => c.type === "finally_clause");
-    if (tryTerminates) {
-      return catches.every((c) => statementTerminates(c, depth + 1));
-    }
-    return !!fin && statementTerminates(fin, depth + 1);
-  }
-  if (t === "if_statement") {
-    const named = (node.children ?? []).filter((c) => c.isNamed && !c.type.includes("comment"));
-    const consequence = named[1];
-    const alternative = named[2];
-    if (!consequence || !alternative) return false;
-    return (
-      statementTerminates(consequence, depth + 1) && statementTerminates(alternative, depth + 1)
-    );
-  }
+  if (TERMINATING_STATEMENTS.has(node.type)) return true;
+  if (BLOCK_STATEMENTS.has(node.type)) return blockTerminates(node, depth);
+  if (node.type === "try_statement") return tryStatementTerminates(node, depth);
+  if (node.type === "if_statement") return ifStatementTerminates(node, depth);
   return false;
 }
 
@@ -151,58 +191,35 @@ export function nextSiblingIsSwitchLabel(caseNode: TreeSitterNode): boolean {
 }
 
 export function bodyHasLoopExit(node: TreeSitterNode, insideNestedLoop: boolean): boolean {
-  const NESTS_BREAK = new Set([
-    "for_statement",
-    "for_in_statement",
-    "while_statement",
-    "do_statement",
-    "switch_statement",
-  ]);
-  const NESTED_FN = new Set([
-    "function_declaration",
-    "function_expression",
-    "arrow_function",
-    "method_definition",
-    "generator_function",
-    "generator_function_declaration",
-    "class_declaration",
-  ]);
   for (const child of node.children ?? []) {
     const t = child.type;
-    if (NESTED_FN.has(t)) continue;
+    if (NESTED_FUNCTION_TYPES.has(t)) continue;
     if (t === "return_statement" || t === "throw_statement") return true;
     if (t === "break_statement") {
       const labeled = (child.children ?? []).some((c) => c.isNamed);
       if (!insideNestedLoop || labeled) return true;
     }
-    if (bodyHasLoopExit(child, insideNestedLoop || NESTS_BREAK.has(t))) {
+    if (bodyHasLoopExit(child, insideNestedLoop || LOOP_EXIT_SCOPES.has(t))) {
       return true;
     }
   }
   return false;
 }
 
+function bindingNameAt(node: TreeSitterNode): string | undefined {
+  if (node.type === "variable_declarator") {
+    return node.children?.find((child) => child.isNamed)?.text ?? "";
+  }
+  if (node.type === "assignment_expression") return node.children?.[0]?.text ?? "";
+  if (BINDING_SEARCH_BOUNDARIES.has(node.type)) return "";
+  return undefined;
+}
+
 export function enclosingBindingName(node: TreeSitterNode | undefined): string {
   let cur: TreeSitterNode | null | undefined = node?.parent;
   for (let depth = 0; cur && depth < 12; depth++) {
-    const t = cur.type;
-    if (t === "variable_declarator") {
-      const name = cur.children?.find((c) => c.isNamed);
-      return name?.text ?? "";
-    }
-    if (t === "assignment_expression") {
-      return cur.children?.[0]?.text ?? "";
-    }
-    if (
-      t === "statement_block" ||
-      t === "program" ||
-      t === "function_declaration" ||
-      t === "function_expression" ||
-      t === "arrow_function" ||
-      t === "method_definition"
-    ) {
-      return "";
-    }
+    const name = bindingNameAt(cur);
+    if (name !== undefined) return name;
     cur = cur.parent;
   }
   return "";
@@ -214,55 +231,73 @@ export function resolvesToFileLiteralConst(name: string, rootNode: TreeSitterNod
   return isFixedUrlLiteralExpr(valueNode);
 }
 
-function resolveFileConstValueNode(name: string, rootNode: TreeSitterNode): TreeSitterNode | null {
-  const constDeclarators: TreeSitterNode[] = [];
-  let hasNonConstBinding = false;
-  let hasReassignment = false;
+interface ConstBindingScan {
+  constDeclarators: TreeSitterNode[];
+  hasNonConstBinding: boolean;
+  hasReassignment: boolean;
+}
 
+function isConstDeclaration(declaration: TreeSitterNode | null): boolean {
+  return (
+    declaration?.type === "lexical_declaration" &&
+    (declaration.children ?? []).some((child) => child.type === "const")
+  );
+}
+
+function recordDeclarator(declarator: TreeSitterNode, name: string, scan: ConstBindingScan): void {
+  const nameNode = declarator.childForFieldName?.("name");
+  if (nameNode?.type !== "identifier" || nameNode.text !== name) return;
+  if (isConstDeclaration(declarator.parent)) {
+    scan.constDeclarators.push(declarator);
+  } else {
+    scan.hasNonConstBinding = true;
+  }
+}
+
+function isPropertyWriteOn(left: TreeSitterNode, name: string): boolean {
+  if (left.type !== "member_expression" && left.type !== "subscript_expression") return false;
+  const object = left.childForFieldName?.("object");
+  return object?.type === "identifier" && object.text === name;
+}
+
+function assignmentMutates(left: TreeSitterNode | null | undefined, name: string): boolean {
+  if (!left) return false;
+  if (left.type === "identifier") return left.text === name;
+  if (!isPropertyWriteOn(left, name)) return false;
+  const searchOnly =
+    left.type === "member_expression" && left.childForFieldName?.("property")?.text === "search";
+  return !searchOnly;
+}
+
+function scanConstBinding(name: string, rootNode: TreeSitterNode): ConstBindingScan {
+  const scan: ConstBindingScan = {
+    constDeclarators: [],
+    hasNonConstBinding: false,
+    hasReassignment: false,
+  };
   const stack: TreeSitterNode[] = [rootNode];
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node) continue;
     if (node.type === "variable_declarator") {
-      const nameNode = node.childForFieldName?.("name");
-      if (nameNode?.type === "identifier" && nameNode.text === name) {
-        const decl = node.parent;
-        const isConst =
-          decl?.type === "lexical_declaration" &&
-          (decl.children ?? []).some((c) => c.type === "const");
-        if (isConst) {
-          constDeclarators.push(node);
-        } else {
-          hasNonConstBinding = true;
-        }
-      }
+      recordDeclarator(node, name, scan);
     } else if (
-      node.type === "assignment_expression" ||
-      node.type === "augmented_assignment_expression"
+      ASSIGNMENT_TYPES.has(node.type) &&
+      assignmentMutates(node.childForFieldName?.("left"), name)
     ) {
-      const left = node.childForFieldName?.("left");
-      if (left?.type === "identifier" && left.text === name) {
-        hasReassignment = true;
-      } else if (
-        (left?.type === "member_expression" || left?.type === "subscript_expression") &&
-        left.childForFieldName?.("object")?.type === "identifier" &&
-        left.childForFieldName?.("object")?.text === name
-      ) {
-        const searchOnly =
-          left.type === "member_expression" &&
-          left.childForFieldName?.("property")?.text === "search";
-        if (!searchOnly) {
-          hasReassignment = true;
-        }
-      }
+      scan.hasReassignment = true;
     }
     for (const child of node.children ?? []) stack.push(child);
   }
+  return scan;
+}
 
-  if (hasNonConstBinding || hasReassignment || constDeclarators.length !== 1) {
+function resolveFileConstValueNode(name: string, rootNode: TreeSitterNode): TreeSitterNode | null {
+  const scan = scanConstBinding(name, rootNode);
+  if (scan.hasNonConstBinding || scan.hasReassignment || scan.constDeclarators.length !== 1) {
     return null;
   }
-  return constDeclarators[0].childForFieldName?.("value") ?? null;
+  return scan.constDeclarators[0].childForFieldName?.("value") ?? null;
 }
 
 function isFixedUrlLiteralExpr(node: TreeSitterNode): boolean {
@@ -277,21 +312,30 @@ function isImportedBinding(name: string, rootNode: TreeSitterNode): boolean {
   return importedAs(name, rootNode) !== null;
 }
 
+interface ImportBinding {
+  importedName: string | null;
+}
+
+function importBindingAt(node: TreeSitterNode, name: string): ImportBinding | undefined {
+  if (node.type === "import_specifier") {
+    const nameNode = node.childForFieldName?.("name");
+    const local = (node.childForFieldName?.("alias") ?? nameNode)?.text;
+    return local === name ? { importedName: nameNode?.text ?? null } : undefined;
+  }
+  if (node.type !== "namespace_import" && node.type !== "import_clause") return undefined;
+  const bindsName = (node.children ?? []).some(
+    (child) => child.type === "identifier" && child.text === name,
+  );
+  return bindsName ? { importedName: name } : undefined;
+}
+
 function importedAs(name: string, rootNode: TreeSitterNode): string | null {
   const stack: TreeSitterNode[] = [rootNode];
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node) continue;
-    if (node.type === "import_specifier") {
-      const nameNode = node.childForFieldName?.("name");
-      const aliasNode = node.childForFieldName?.("alias");
-      const local = (aliasNode ?? nameNode)?.text;
-      if (local === name) return nameNode?.text ?? null;
-    } else if (node.type === "namespace_import" || node.type === "import_clause") {
-      for (const c of node.children ?? []) {
-        if (c.type === "identifier" && c.text === name) return name;
-      }
-    }
+    const binding = importBindingAt(node, name);
+    if (binding) return binding.importedName;
     for (const child of node.children ?? []) stack.push(child);
   }
   return null;
@@ -306,7 +350,7 @@ function isFixedUrlBaseExpr(base: TreeSitterNode, rootNode: TreeSitterNode): boo
     for (const child of base.children ?? []) {
       if (child.type !== "template_substitution") continue;
       const inner = (child.children ?? []).find((c) => c.isNamed);
-      if (!inner || inner.type !== "identifier" || !isFixedBaseIdentifier(inner, rootNode)) {
+      if (inner?.type !== "identifier" || !isFixedBaseIdentifier(inner, rootNode)) {
         return false;
       }
     }
@@ -379,19 +423,26 @@ function patternBindsName(pattern: TreeSitterNode, name: string): boolean {
   return false;
 }
 
+function isUrlConstructor(
+  ctor: TreeSitterNode | null | undefined,
+  rootNode: TreeSitterNode,
+): boolean {
+  const ctorName = ctor?.text ?? "";
+  if (ctorName === "URL") return true;
+  return ctor?.type === "identifier" && importedAs(ctorName, rootNode) === "URL";
+}
+
+function newExpressionArguments(expression: TreeSitterNode): TreeSitterNode[] {
+  return (expression.childForFieldName?.("arguments")?.children ?? []).filter(
+    (child) => child.isNamed && child.type !== "comment",
+  );
+}
+
 export function resolvesToFixedNewUrlConst(name: string, rootNode: TreeSitterNode): boolean {
   const value = resolveFileConstValueNode(name, rootNode);
-  if (!value || value.type !== "new_expression") return false;
-
-  const ctor = value.childForFieldName?.("constructor");
-  const ctorName = ctor?.text ?? "";
-  const isUrlCtor =
-    ctorName === "URL" || (ctor?.type === "identifier" && importedAs(ctorName, rootNode) === "URL");
-  if (!isUrlCtor) return false;
-
-  const args = (value.childForFieldName?.("arguments")?.children ?? []).filter(
-    (c) => c.isNamed && c.type !== "comment",
-  );
+  if (value?.type !== "new_expression") return false;
+  if (!isUrlConstructor(value.childForFieldName?.("constructor"), rootNode)) return false;
+  const args = newExpressionArguments(value);
   if (args.length === 0) return false;
   if (!isFixedUrlLiteralExpr(args[0])) return false;
   if (args.length === 1) return true;
@@ -405,7 +456,7 @@ export function newUrlBaseVarName(urlNode: TreeSitterNode): string | null {
   } else if (urlNode.type === "member_expression") {
     member = urlNode;
   }
-  if (!member || member.type !== "member_expression") return null;
+  if (member?.type !== "member_expression") return null;
   const prop = member.childForFieldName?.("property")?.text;
   if (prop !== "toString" && prop !== "href") return null;
   const object = member.childForFieldName?.("object");

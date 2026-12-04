@@ -50,7 +50,9 @@ test("loadContext quotes the working tree for working-tree sources, capped and c
   const root = await repository(t);
   await writeFile(join(root, "a.txt"), numbered(60, "work"));
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const revision = await ready(store);
   const first = await store.loadContext("a.txt", 3, 5);
   assert.deepEqual(first, {
@@ -84,7 +86,9 @@ test("loadContext reads the head tree for a range source, and refuses files that
     cwd: root,
     source: { kind: "range", base: "HEAD~1", head: "HEAD", label: "last commit" },
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await ready(store);
   assert.deepEqual((await store.loadContext("a.txt", 10, 11)).excerpt, {
     kind: "lines",
@@ -102,7 +106,9 @@ test("loadContext does not read a file over the body size limit", async (t) => {
   const root = await repository(t);
   await writeFile(join(root, "a.txt"), numbered(2000, "big"));
   const store = createDiffStore({ cwd: root, limits: { maxFileBytes: 1024 } });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await ready(store);
   assert.deepEqual((await store.loadContext("a.txt", 1, 2)).excerpt, {
     kind: "unavailable",

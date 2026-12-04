@@ -17,8 +17,10 @@ import {
 } from "../src/review-rounds.ts";
 import type { AgentRecord } from "../src/types.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
 import { createUsageLimitEnv } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const REPO_ROOT = join(import.meta.dirname, "..", "..", "..");
 type ToolValue = string | boolean | ToolValue[] | { [key: string]: ToolValue };
@@ -49,9 +51,13 @@ async function topLevel(t: TestContext): Promise<TopLevel> {
   await symlink(join(REPO_ROOT, "profile", "agents"), join(dir, "agents"));
   const previousCwd = process.cwd();
   process.chdir(REPO_ROOT);
-  t.after(() => process.chdir(previousCwd));
+  t.after(() => {
+    process.chdir(previousCwd);
+  });
   const parent = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => parent.session.dispose());
+  t.after(() => {
+    parent.session.dispose();
+  });
   const spawns: TopLevel["spawns"] = [];
   const throwOnce = { value: false };
   t.mock.method(
@@ -67,7 +73,9 @@ async function topLevel(t: TestContext): Promise<TopLevel> {
     },
   );
   setRequireExplicitModel(false);
-  t.after(() => setRequireExplicitModel(true));
+  t.after(() => {
+    setRequireExplicitModel(true);
+  });
   const runner = parent.session.extensionRunner;
   const call = async (name: string, params: ToolArgs): Promise<string> => {
     const definition = runner.getToolDefinition(name);
@@ -243,8 +251,11 @@ interface NestedSetup {
 }
 
 async function nested(t: TestContext, rootSessionId: string, dir?: string): Promise<NestedSetup> {
+  await useProfileAgents(t);
   const env = await createUsageLimitEnv(["anthropic"]);
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const root = dir ?? (await mkdtemp(join(tmpdir(), "choco-pi-review-nested-")));
   if (dir === undefined) t.after(() => rm(root, { recursive: true, force: true }));
   const store = new ReviewRoundStore(root);
@@ -278,7 +289,7 @@ async function nested(t: TestContext, rootSessionId: string, dir?: string): Prom
     getScheduledActiveCount: () => 1,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    resume: async () => undefined,
+    resume: () => promiseFrom(() => undefined),
   };
   const [agentTool] = await createNestedSubagentTools({
     manager,

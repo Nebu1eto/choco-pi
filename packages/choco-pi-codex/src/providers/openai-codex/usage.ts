@@ -7,6 +7,13 @@ function getServiceTierCostMultiplier(model: Model<Api>, serviceTier: ServiceTie
       return 0.5;
     case "priority":
       return model.id === "gpt-5.5" ? 2.5 : 2;
+    case undefined:
+    case null:
+    case "auto":
+    case "default":
+    case "fast":
+    case "scale":
+    case "ultrafast":
     default:
       return 1;
   }

@@ -3,13 +3,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
 import { featureHintMetadata } from "../../feature-hints.ts";
-import { detectFileKind } from "../../file-kinds.ts";
+import { detectFileKind, type FileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
 import { getOpenDocumentSymbols } from "../../lsp-document-symbols.ts";
 import { normalizeMapKey, toProjectRelativePath } from "../../path-utils.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
 import type { ReviewGraph, ReviewGraphEdge } from "../types.ts";
-import { getFreshReviewGraphFileIr, reviewGraphIrContentHash } from "../shared-extraction-ir.ts";
+import {
+  getFreshReviewGraphFileIr,
+  reviewGraphIrContentHash,
+  type JsTsReviewGraphIr,
+  type ReviewGraphStructuralIr,
+} from "../shared-extraction-ir.ts";
 import { addEdge, addNode, rebuildIndexes } from "./graph-state.ts";
 import { addJsTsFile, ensureReviewGraphFacts, upsertChangedSymbols } from "./js-ts-file.ts";
 import {
@@ -58,24 +63,10 @@ function resolveCxxInclude(cwd: string, filePath: string, source: string): strin
   return undefined;
 }
 
+const LOCAL_CXX_INCLUDE = /^[ \t]*#[ \t]*include[ \t]+"([^"]+)"/;
+
 function parseLocalCxxInclude(line: string): string | undefined {
-  let i = 0;
-  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
-  if (line[i] !== "#") return undefined;
-  i += 1;
-  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
-  if (!line.startsWith("include", i)) return undefined;
-  i += "include".length;
-  if (i >= line.length || (line[i] !== " " && line[i] !== "\t")) {
-    return undefined;
-  }
-  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
-  if (line[i] !== '"') return undefined;
-  i += 1;
-  const start = i;
-  while (i < line.length && line[i] !== '"') i += 1;
-  if (i >= line.length || i === start) return undefined;
-  return line.slice(start, i);
+  return LOCAL_CXX_INCLUDE.exec(line)?.[1];
 }
 
 function addCxxIncludeEdges(
@@ -139,6 +130,89 @@ export function removeFileOwnedGraphData(graph: ReviewGraph, filePath: string): 
   return preservedIncomingSymbolEdges;
 }
 
+interface FileGraphUpdate {
+  graph: ReviewGraph;
+  cwd: string;
+  file: string;
+  facts: FactStore;
+  ignoredIds: ReadonlySet<string> | undefined;
+  contentOverride: string | null | undefined;
+  sharedIr: ReviewGraphStructuralIr | undefined;
+}
+
+function freshStructuralIr(
+  cwd: string,
+  file: string,
+  contentOverride: string | null | undefined,
+): ReviewGraphStructuralIr | undefined {
+  if (!isRuntimeString(contentOverride)) return undefined;
+  const contentHash = reviewGraphIrContentHash(contentOverride);
+  return contentHash ? getFreshReviewGraphFileIr(cwd, file, contentHash)?.structural : undefined;
+}
+
+function seedJsTsFactsFromIr(update: FileGraphUpdate, ir: JsTsReviewGraphIr): void {
+  const { facts, file } = update;
+  facts.setFileFact(file, "file.content", update.contentOverride ?? "");
+  facts.setFileFact(file, "file.imports", ir.imports);
+  facts.setFileFact(file, "file.reexports", ir.reexports);
+  facts.setFileFact(file, "file.functionSummaries", ir.functionSummaries);
+  facts.setFileFact(file, "file.functionFactsCoverage", ir.coverage.calls);
+  facts.setFileFact(file, "file.importFactsCoverage", ir.coverage.imports);
+}
+
+async function addJsTsFileToGraph(update: FileGraphUpdate): Promise<void> {
+  const { graph, cwd, file, facts, contentOverride, sharedIr } = update;
+  const dispatchOwnsContent =
+    facts.getFileFact(file, "file.content") !== undefined && contentOverride == null;
+  try {
+    if (sharedIr?.kind === "jsts") {
+      seedJsTsFactsFromIr(update, sharedIr);
+    } else {
+      await ensureReviewGraphFacts(file, cwd, facts, contentOverride);
+    }
+    addJsTsFile(graph, cwd, file, facts, update.ignoredIds);
+  } finally {
+    if (!dispatchOwnsContent) facts.deleteFileFact(file, "file.content");
+  }
+}
+
+function lspFallbackReason(responded: boolean, added: number): string {
+  if (!responded) return "unavailable-or-failed";
+  return added > 0 ? "added" : "empty-response";
+}
+
+async function addLspSymbolFallback(update: FileGraphUpdate, languageId: string): Promise<void> {
+  const lspSymbols = await getOpenDocumentSymbols(update.file);
+  const added = lspSymbols
+    ? addLspFallbackSymbols(update.graph, update.file, languageId, lspSymbols)
+    : 0;
+  logReviewGraph({
+    phase: "lsp_symbol_fallback",
+    cwd: update.cwd,
+    reason: lspFallbackReason(!!lspSymbols, added),
+    nodes: added,
+  });
+}
+
+async function addTreeSitterFileToGraph(update: FileGraphUpdate, kind: FileKind): Promise<void> {
+  const { graph, cwd, file, ignoredIds, contentOverride, sharedIr } = update;
+  const languageId = mapKindToTreeSitterLanguage(kind, file);
+  if (!languageId) return;
+  const irExtracted =
+    sharedIr?.kind === "tree-sitter" && sharedIr.languageId === languageId
+      ? sharedIr.extracted
+      : undefined;
+  const extracted =
+    irExtracted ?? (await extractTreeSitterSymbols(file, languageId, contentOverride));
+  addTreeSitterFile(graph, cwd, file, languageId, extracted, ignoredIds);
+  if (extracted.symbols.length === 0) {
+    await addLspSymbolFallback(update, languageId);
+  }
+  if (kind === "cxx") {
+    addCxxIncludeEdges(graph, cwd, file, ignoredIds, contentOverride);
+  }
+}
+
 export async function addFileToGraph(
   graph: ReviewGraph,
   cwd: string,
@@ -150,54 +224,20 @@ export async function addFileToGraph(
   const kind = detectFileKind(file);
   if (!kind || !MAIN_KINDS.has(kind)) return;
   if (detectFileRole(file) === "test") return;
-  const contentHash = isRuntimeString(contentOverride)
-    ? reviewGraphIrContentHash(contentOverride)
-    : undefined;
-  const sharedIr = contentHash
-    ? getFreshReviewGraphFileIr(cwd, file, contentHash)?.structural
-    : undefined;
+  const update: FileGraphUpdate = {
+    graph,
+    cwd,
+    file,
+    facts,
+    ignoredIds,
+    contentOverride,
+    sharedIr: freshStructuralIr(cwd, file, contentOverride),
+  };
   if (kind === "jsts") {
-    const dispatchOwnsContent =
-      facts.getFileFact<string>(file, "file.content") !== undefined && contentOverride == null;
-    try {
-      if (sharedIr?.kind === "jsts") {
-        facts.setFileFact(file, "file.content", contentOverride ?? "");
-        facts.setFileFact(file, "file.imports", sharedIr.imports);
-        facts.setFileFact(file, "file.reexports", sharedIr.reexports);
-        facts.setFileFact(file, "file.functionSummaries", sharedIr.functionSummaries);
-        facts.setFileFact(file, "file.functionFactsCoverage", sharedIr.coverage.calls);
-        facts.setFileFact(file, "file.importFactsCoverage", sharedIr.coverage.imports);
-      } else {
-        await ensureReviewGraphFacts(file, cwd, facts, contentOverride);
-      }
-      addJsTsFile(graph, cwd, file, facts, ignoredIds);
-    } finally {
-      if (!dispatchOwnsContent) facts.deleteFileFact(file, "file.content");
-    }
+    await addJsTsFileToGraph(update);
     return;
   }
-  const languageId = mapKindToTreeSitterLanguage(kind, file);
-  if (!languageId) return;
-  const irExtracted =
-    sharedIr?.kind === "tree-sitter" && sharedIr.languageId === languageId
-      ? sharedIr.extracted
-      : undefined;
-  const extracted =
-    irExtracted ?? (await extractTreeSitterSymbols(file, languageId, contentOverride));
-  addTreeSitterFile(graph, cwd, file, languageId, extracted, ignoredIds);
-  if (extracted.symbols.length === 0) {
-    const lspSymbols = await getOpenDocumentSymbols(file);
-    const added = lspSymbols ? addLspFallbackSymbols(graph, file, languageId, lspSymbols) : 0;
-    logReviewGraph({
-      phase: "lsp_symbol_fallback",
-      cwd,
-      reason: lspSymbols ? (added > 0 ? "added" : "empty-response") : "unavailable-or-failed",
-      nodes: added,
-    });
-  }
-  if (kind === "cxx") {
-    addCxxIncludeEdges(graph, cwd, file, ignoredIds, contentOverride);
-  }
+  await addTreeSitterFileToGraph(update, kind);
 }
 
 function restoreValidIncomingEdges(graph: ReviewGraph, edges: ReviewGraphEdge[]): void {
@@ -295,8 +335,8 @@ export function resolveDeferredSymbolEdges(graph: ReviewGraph, rebuild = true): 
     const targetNode = graph.nodes.get(edge.to);
     if (!targetNode?.metadata?.unresolvedName) return edge;
     const candidates = symbolNameToIds.get(targetNode.symbolName ?? "") ?? [];
-    // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-    const importHintFile = edge.metadata?.importHintFile as string | undefined;
+    const importHint = edge.metadata?.importHintFile;
+    const importHintFile = isRuntimeString(importHint) ? importHint : undefined;
     if (importHintFile) {
       const scoped = candidates.filter((id) => graph.nodes.get(id)?.filePath === importHintFile);
       if (scoped.length === 1) {

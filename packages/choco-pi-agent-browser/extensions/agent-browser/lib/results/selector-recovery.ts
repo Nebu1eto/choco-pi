@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { hasRuntimeType, isRecord } from "../parsing.ts";
 import { extractRefSnapshotFromData, type SessionRefSnapshot } from "../session-page-state.ts";
 import { getEditableRefEvidence } from "./editable-ref-evidence.ts";
@@ -117,6 +119,62 @@ function collectFindTrailingValues(args: string[], startIndex: number): string[]
   return values;
 }
 
+const LOCATOR_FILL_FALLBACK_ROLES = new Map([
+  ["text", ["searchbox", "textbox"]],
+  ["label", ["textbox"]],
+  ["placeholder", ["searchbox", "textbox"]],
+]);
+
+function getSelectFallbackTarget(
+  args: string[],
+  findIndex: number,
+  locator: string,
+  value: string,
+): VisibleRefFallbackTarget | undefined {
+  const optionValues = collectFindTrailingValues(args, findIndex + 4);
+  if (locator === "label") {
+    return { action: "select", optionValues, roles: ["combobox", "listbox"], targetName: value };
+  }
+  if (locator !== "role" || !/^(?:combobox|listbox)$/i.test(value)) return undefined;
+  const targetName = getFindNameFlagValue(args, findIndex + 4);
+  return targetName
+    ? { action: "select", optionValues, roles: [value.toLowerCase()], targetName }
+    : undefined;
+}
+
+function getLocatorFallbackTarget(
+  args: string[],
+  findIndex: number,
+  locator: string,
+  value: string,
+  action: SelectorRecoveryActionName,
+): VisibleRefFallbackTarget | undefined {
+  const text = action === "fill" ? args[findIndex + 4] : undefined;
+  if (locator === "role") {
+    const targetName = getFindNameFlagValue(args, findIndex + 4);
+    return targetName ? { action, roles: [value], targetName, text } : undefined;
+  }
+  if (action === "click") {
+    return locator === "text"
+      ? { action, roles: ["button", "link"], targetName: value }
+      : undefined;
+  }
+  if (action !== "fill") return undefined;
+  const roles = LOCATOR_FILL_FALLBACK_ROLES.get(locator);
+  return roles ? { action, roles: [...roles], targetName: value, text } : undefined;
+}
+
+function hasUsableFillText(
+  text: string | undefined,
+  options: { allowLeadingDashFillText?: boolean },
+): boolean {
+  return (
+    text !== undefined &&
+    text.length > 0 &&
+    (options.allowLeadingDashFillText === true || !text.startsWith("-"))
+  );
+}
+
 function getFindVisibleRefFallbackTarget(
   args: string[],
   options: { allowLeadingDashFillText?: boolean } = {},
@@ -127,40 +185,9 @@ function getFindVisibleRefFallbackTarget(
   const value = args[findIndex + 2];
   const action = args[findIndex + 3];
   if (!locator || !value || !isSelectorRecoveryActionName(action)) return undefined;
-  if (action === "select") {
-    const optionValues = collectFindTrailingValues(args, findIndex + 4);
-    if (locator === "role") {
-      if (!/^(?:combobox|listbox)$/i.test(value)) return undefined;
-      const targetName = getFindNameFlagValue(args, findIndex + 4);
-      return targetName
-        ? { action, optionValues, roles: [value.toLowerCase()], targetName }
-        : undefined;
-    }
-    if (locator === "label") {
-      return { action, optionValues, roles: ["combobox", "listbox"], targetName: value };
-    }
-    return undefined;
-  }
-  const text = action === "fill" ? args[findIndex + 4] : undefined;
-  if (action === "fill" && (!text || (!options.allowLeadingDashFillText && text.startsWith("-"))))
-    return undefined;
-  if (locator === "role") {
-    const targetName = getFindNameFlagValue(args, findIndex + 4);
-    return targetName ? { action, roles: [value], targetName, text } : undefined;
-  }
-  if (locator === "text" && action === "click") {
-    return { action, roles: ["button", "link"], targetName: value };
-  }
-  if (locator === "text" && action === "fill") {
-    return { action, roles: ["searchbox", "textbox"], targetName: value, text };
-  }
-  if (locator === "label" && action === "fill") {
-    return { action, roles: ["textbox"], targetName: value, text };
-  }
-  if (locator === "placeholder" && action === "fill") {
-    return { action, roles: ["searchbox", "textbox"], targetName: value, text };
-  }
-  return undefined;
+  if (action === "select") return getSelectFallbackTarget(args, findIndex, locator, value);
+  if (action === "fill" && !hasUsableFillText(args[findIndex + 4], options)) return undefined;
+  return getLocatorFallbackTarget(args, findIndex, locator, value, action);
 }
 
 export function getVisibleRefFallbackTarget(options: {
@@ -177,64 +204,86 @@ export function getVisibleRefFallbackTarget(options: {
   );
 }
 
-function getVisibleRefFallbackCandidates<Value>(
+function getDirectRefArgs(target: VisibleRefFallbackTarget, ref: string): string[] | undefined {
+  if (target.action === "fill") return undefined;
+  if (target.action !== "select") return [target.action, `@${ref}`];
+  return target.optionValues && target.optionValues.length > 0
+    ? ["select", `@${ref}`, ...target.optionValues]
+    : undefined;
+}
+
+function createVisibleRefFallbackCandidate(
+  base: Omit<VisibleRefFallbackCandidate, "args" | "editableEvidence">,
+  args: string[] | undefined,
+  editableEvidence: boolean | undefined,
+): VisibleRefFallbackCandidate {
+  const { action, name, reason, ref, role } = base;
+  if (args && editableEvidence !== undefined) {
+    return { action, args, name, reason, ref, role, editableEvidence };
+  }
+  if (args) return { action, args, name, reason, ref, role };
+  if (editableEvidence !== undefined) return { action, name, reason, ref, role, editableEvidence };
+  return { action, name, reason, ref, role };
+}
+
+interface VisibleRefCandidateSearch {
+  roleOrder: string[];
+  snapshotLineByRef: Map<string, string>;
+  target: VisibleRefFallbackTarget;
+  targetName: string;
+}
+
+function findVisibleRefCandidate(
+  search: VisibleRefCandidateSearch,
+  ref: string,
+  entry: RuntimeValue,
+): VisibleRefFallbackCandidate | undefined {
+  if (!/^e\d+$/.test(ref) || !isRecord(entry)) return undefined;
+  const { roleOrder, target, targetName } = search;
+  const editableEvidence = getEditableRefEvidence({
+    ref: entry,
+    text: search.snapshotLineByRef.get(ref),
+  });
+  const role = getSnapshotRefRole(entry, editableEvidence);
+  const name = hasRuntimeType(entry.name, "string") ? entry.name : undefined;
+  if (
+    !role ||
+    !name ||
+    !roleOrder.includes(role.toLowerCase()) ||
+    normalizeSemanticActionAccessibleName(name) !== targetName
+  )
+    return undefined;
+  if (
+    target.action === "fill" &&
+    editableEvidence === false &&
+    EDITABLE_CONTROL_ROLES.has(role.toLowerCase())
+  )
+    return undefined;
+  const reason = `Current snapshot shows ${role} ${JSON.stringify(name)} at @${ref}, matching the failed ${target.action} locator exactly.`;
+  return createVisibleRefFallbackCandidate(
+    { action: target.action, name, reason, ref: `@${ref}`, role },
+    getDirectRefArgs(target, ref),
+    editableEvidence,
+  );
+}
+
+function getVisibleRefFallbackCandidates(
   target: VisibleRefFallbackTarget,
-  snapshotData: Value,
+  snapshotData: RuntimeValue,
 ): VisibleRefFallbackCandidate[] {
   const refs = getSnapshotRefRecord(snapshotData);
   if (!refs) return [];
-  const snapshotLineByRef = getSnapshotLineTextByRef(snapshotData);
-  const roleOrder = target.roles.map((role) => role.toLowerCase());
-  const targetName = normalizeSemanticActionAccessibleName(target.targetName);
-  const candidates = Object.entries(refs).flatMap(([ref, entry]): VisibleRefFallbackCandidate[] => {
-    if (!/^e\d+$/.test(ref) || !isRecord(entry)) return [];
-    const snapshotLine = snapshotLineByRef.get(ref);
-    const editableEvidence = getEditableRefEvidence({ ref: entry, text: snapshotLine });
-    const role = getSnapshotRefRole(entry, editableEvidence);
-    const name = hasRuntimeType(entry.name, "string") ? entry.name : undefined;
-    if (
-      !role ||
-      !name ||
-      !roleOrder.includes(role.toLowerCase()) ||
-      normalizeSemanticActionAccessibleName(name) !== targetName
-    )
-      return [];
-    if (
-      target.action === "fill" &&
-      editableEvidence === false &&
-      EDITABLE_CONTROL_ROLES.has(role.toLowerCase())
-    )
-      return [];
-    const directRefArgs =
-      target.action === "fill"
-        ? undefined
-        : target.action === "select" && target.optionValues && target.optionValues.length > 0
-          ? ["select", `@${ref}`, ...target.optionValues]
-          : target.action === "select"
-            ? undefined
-            : [target.action, `@${ref}`];
-    const reason = `Current snapshot shows ${role} ${JSON.stringify(name)} at @${ref}, matching the failed ${target.action} locator exactly.`;
-    if (directRefArgs && editableEvidence !== undefined) {
-      return [
-        {
-          action: target.action,
-          args: directRefArgs,
-          name,
-          reason,
-          ref: `@${ref}`,
-          role,
-          editableEvidence,
-        },
-      ];
-    }
-    if (directRefArgs) {
-      return [{ action: target.action, args: directRefArgs, name, reason, ref: `@${ref}`, role }];
-    }
-    if (editableEvidence !== undefined) {
-      return [{ action: target.action, name, reason, ref: `@${ref}`, role, editableEvidence }];
-    }
-    return [{ action: target.action, name, reason, ref: `@${ref}`, role }];
+  const search: VisibleRefCandidateSearch = {
+    roleOrder: target.roles.map((role) => role.toLowerCase()),
+    snapshotLineByRef: getSnapshotLineTextByRef(snapshotData),
+    target,
+    targetName: normalizeSemanticActionAccessibleName(target.targetName),
+  };
+  const candidates = Object.entries(refs).flatMap(([ref, entry]) => {
+    const candidate = findVisibleRefCandidate(search, ref, entry);
+    return candidate ? [candidate] : [];
   });
+  const { roleOrder } = search;
   candidates.sort(
     (left, right) =>
       roleOrder.indexOf(left.role.toLowerCase()) - roleOrder.indexOf(right.role.toLowerCase()) ||
@@ -271,6 +320,44 @@ export interface VisibleRefActionResolution {
   snapshot: SessionRefSnapshot;
 }
 
+function resolveVisibleRefFill(
+  candidates: VisibleRefFallbackCandidate[],
+  text: string | undefined,
+  allowFill: boolean | undefined,
+): string[] | undefined {
+  if (!allowFill || candidates.length !== 1 || text === undefined) return undefined;
+  const [candidate] = candidates;
+  if (
+    !candidate ||
+    candidate.editableEvidence === false ||
+    !EDITABLE_CONTROL_ROLES.has(candidate.role.toLowerCase())
+  )
+    return undefined;
+  return ["fill", candidate.ref, text];
+}
+
+function resolveVisibleRefSelect(
+  candidates: VisibleRefFallbackCandidate[],
+  selectOptionValues: string[] | undefined,
+): string[] | undefined {
+  if (candidates.length !== 1 || !selectOptionValues || selectOptionValues.length === 0)
+    return undefined;
+  const [candidate] = candidates;
+  return candidate ? ["select", candidate.ref, ...selectOptionValues] : undefined;
+}
+
+function resolveVisibleRefArgs(
+  target: VisibleRefFallbackTarget,
+  candidates: VisibleRefFallbackCandidate[],
+  options: { allowFill?: boolean; selectOptionValues: string[] | undefined },
+): string[] | undefined {
+  if (target.action === "fill")
+    return resolveVisibleRefFill(candidates, target.text, options.allowFill);
+  if (target.action === "select")
+    return resolveVisibleRefSelect(candidates, options.selectOptionValues);
+  return candidates.find((item) => item.args !== undefined)?.args;
+}
+
 export function resolveVisibleRefActionFromSnapshot(options: {
   allowFill?: boolean;
   compiledAction: SelectorRecoveryCompiledAction;
@@ -291,28 +378,11 @@ export function resolveVisibleRefActionFromSnapshot(options: {
       ? { ...target, optionValues: selectOptionValues }
       : target;
   const candidates = getVisibleRefFallbackCandidates(effectiveTarget, options.snapshotData);
-  if (effectiveTarget.action === "fill") {
-    if (!options.allowFill || candidates.length !== 1 || effectiveTarget.text === undefined)
-      return undefined;
-    const [candidate] = candidates;
-    if (
-      !candidate ||
-      candidate.editableEvidence === false ||
-      !EDITABLE_CONTROL_ROLES.has(candidate.role.toLowerCase())
-    )
-      return undefined;
-    return { args: ["fill", candidate.ref, effectiveTarget.text], snapshot };
-  }
-  if (effectiveTarget.action === "select") {
-    if (candidates.length !== 1 || !selectOptionValues || selectOptionValues.length === 0)
-      return undefined;
-    const [candidate] = candidates;
-    if (!candidate) return undefined;
-    return { args: ["select", candidate.ref, ...selectOptionValues], snapshot };
-  }
-  const candidate = candidates.find((item) => item.args !== undefined);
-  if (!candidate?.args) return undefined;
-  return { args: candidate.args, snapshot };
+  const args = resolveVisibleRefArgs(effectiveTarget, candidates, {
+    allowFill: options.allowFill,
+    selectOptionValues,
+  });
+  return args ? { args, snapshot } : undefined;
 }
 
 export function buildVisibleRefFallbackNextActions(options: {
@@ -374,7 +444,7 @@ function isRichInputRecoveryCandidate(candidate: VisibleRefFallbackCandidate): b
 export function buildRichInputRecoveryDiagnostic(
   diagnostic: VisibleRefFallbackDiagnostic | undefined,
 ): RichInputRecoveryDiagnostic | undefined {
-  if (!diagnostic || diagnostic.target.action !== "fill") return undefined;
+  if (diagnostic?.target.action !== "fill") return undefined;
   const candidates = diagnostic.candidates
     .filter(isRichInputRecoveryCandidate)
     .map((candidate): RichInputRecoveryCandidate => ({

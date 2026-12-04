@@ -145,92 +145,127 @@ function quotaFailure(
   };
 }
 
-export function createSyntheticSearchBackend(
-  dependencies: SyntheticSearchBackendDependencies,
-): SyntheticSearchBackend {
-  let generation = 0;
-  let controller = new AbortController();
-  let eligibilityCache: EligibilityCacheEntry | undefined;
+function cacheKeysEqual(left: EligibilityCacheKey, right: EligibilityCacheKey): boolean {
+  return (
+    left.apiKey === right.apiKey &&
+    left.eligibilityRevision === right.eligibilityRevision &&
+    left.proxyUrl === right.proxyUrl &&
+    left.requiresAuth === right.requiresAuth
+  );
+}
 
-  function isCurrent(owner: number): boolean {
-    return owner === generation;
+type ClientOptions = NonNullable<Awaited<ReturnType<typeof resolveSyntheticClientOptions>>>;
+type ConnectionOutcome = ResolvedConnection | SyntheticSearchAvailability | SyntheticSearchFailure;
+type UnavailableStatus = Exclude<SyntheticSearchAvailability, { status: "available" }>;
+
+const CONNECTION_FAILED: SyntheticSearchFailure = {
+  kind: "request",
+  message: "Synthetic web search connection could not be established.",
+  retryable: true,
+};
+
+const SEARCH_FAILED: SyntheticSearchFailure = {
+  kind: "request",
+  message: "Synthetic web search request failed.",
+  retryable: true,
+};
+
+function unavailableFailure(availability: UnavailableStatus): SyntheticSearchFailure {
+  if (availability.status === "error") return availability.error;
+  return { kind: availability.status, message: availability.reason, retryable: false };
+}
+
+function eligibilityFromQuotas(
+  quotas: Parameters<typeof detectBillingMode>[0],
+): EligibilityCacheEntry["availability"] {
+  const entitlement: SyntheticSearchEntitlement = detectBillingMode(quotas);
+  if (entitlement === "subscription") return { status: "available" };
+  return {
+    status: "ineligible",
+    reason: "Synthetic web search requires an eligible subscription; PAYG is not auto-enabled.",
+  };
+}
+
+class SyntheticSearchSession {
+  private readonly dependencies: SyntheticSearchBackendDependencies;
+  private generation = 0;
+  private controller = new AbortController();
+  private eligibilityCache: EligibilityCacheEntry | undefined;
+
+  constructor(dependencies: SyntheticSearchBackendDependencies) {
+    this.dependencies = dependencies;
   }
 
-  function failureForSignal(
-    owner: number,
-    signal: AbortSignal,
-  ): SyntheticSearchFailure | undefined {
-    if (!isCurrent(owner)) return STALE_FAILURE;
+  private isCurrent(owner: number): boolean {
+    return owner === this.generation;
+  }
+
+  private failureForSignal(owner: number, signal: AbortSignal): SyntheticSearchFailure | undefined {
+    if (!this.isCurrent(owner)) return STALE_FAILURE;
     if (signal.aborted) return ABORTED_FAILURE;
     return undefined;
   }
 
-  function requestSignal(signal?: AbortSignal): AbortSignal {
-    return signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+  private requestSignal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal;
   }
 
-  function cacheKeysEqual(left: EligibilityCacheKey, right: EligibilityCacheKey): boolean {
-    return (
-      left.apiKey === right.apiKey &&
-      left.eligibilityRevision === right.eligibilityRevision &&
-      left.proxyUrl === right.proxyUrl &&
-      left.requiresAuth === right.requiresAuth
-    );
-  }
-
-  async function resolveConnection(
+  private async loadConfig(
     owner: number,
     signal: AbortSignal,
-  ): Promise<ResolvedConnection | SyntheticSearchAvailability | SyntheticSearchFailure> {
-    if (signal.aborted) return ABORTED_FAILURE;
-
-    const loadConfig = dependencies.loadConfig;
-    let config: SyntheticSearchBackendConfig;
+  ): Promise<SyntheticSearchBackendConfig | SyntheticSearchFailure> {
+    const loadConfig = this.dependencies.loadConfig;
     try {
-      config = await loadConfig();
+      const config = await loadConfig();
+      return this.failureForSignal(owner, signal) ?? config;
     } catch {
-      const interrupted = failureForSignal(owner, signal);
       return (
-        interrupted ?? {
+        this.failureForSignal(owner, signal) ?? {
           kind: "request",
           message: "Synthetic web search configuration could not be loaded.",
           retryable: true,
         }
       );
     }
-    const interruptedAfterConfig = failureForSignal(owner, signal);
-    if (interruptedAfterConfig) return interruptedAfterConfig;
-    if (!config.webSearch) {
-      return {
-        status: "disabled",
-        reason: "Synthetic web search is disabled by configuration.",
-      };
-    }
+  }
 
-    const getApiKey = dependencies.getApiKey;
+  private async clientOptions(
+    config: SyntheticSearchBackendConfig,
+    owner: number,
+    signal: AbortSignal,
+  ): Promise<ClientOptions | SyntheticSearchAvailability | SyntheticSearchFailure> {
+    const getApiKey = this.dependencies.getApiKey;
     let options: Awaited<ReturnType<typeof resolveSyntheticClientOptions>>;
     try {
       options = await resolveSyntheticClientOptions(config, getApiKey);
     } catch {
-      const interrupted = failureForSignal(owner, signal);
       return (
-        interrupted ?? {
+        this.failureForSignal(owner, signal) ?? {
           kind: "auth",
           message: "Synthetic credentials could not be resolved.",
           retryable: true,
         }
       );
     }
-    const interruptedAfterCredentials = failureForSignal(owner, signal);
-    if (interruptedAfterCredentials) return interruptedAfterCredentials;
-    if (!options) {
-      return {
-        status: "unconfigured",
-        reason: "Synthetic web search requires Synthetic credentials or an unauthenticated proxy.",
-      };
-    }
+    const interrupted = this.failureForSignal(owner, signal);
+    if (interrupted) return interrupted;
+    if (options) return options;
+    return {
+      status: "unconfigured",
+      reason: "Synthetic web search requires Synthetic credentials or an unauthenticated proxy.",
+    };
+  }
 
-    const createClient = dependencies.createClient ?? ((value) => new SyntheticClient(value));
+  private async resolveConnection(owner: number, signal: AbortSignal): Promise<ConnectionOutcome> {
+    if (signal.aborted) return ABORTED_FAILURE;
+    const config = await this.loadConfig(owner, signal);
+    if ("kind" in config) return config;
+    if (!config.webSearch) {
+      return { status: "disabled", reason: "Synthetic web search is disabled by configuration." };
+    }
+    const options = await this.clientOptions(config, owner, signal);
+    if ("kind" in options || "status" in options) return options;
+    const createClient = this.dependencies.createClient ?? ((value) => new SyntheticClient(value));
     return {
       cacheKey: {
         apiKey: options.apiKey,
@@ -242,144 +277,110 @@ export function createSyntheticSearchBackend(
     };
   }
 
-  async function availabilityForConnection(
+  private async availabilityForConnection(
     connection: ResolvedConnection,
     owner: number,
     signal: AbortSignal,
   ): Promise<SyntheticSearchAvailability> {
-    if (eligibilityCache && cacheKeysEqual(eligibilityCache.key, connection.cacheKey)) {
-      return eligibilityCache.availability;
-    }
+    const cached = this.eligibilityCache;
+    if (cached && cacheKeysEqual(cached.key, connection.cacheKey)) return cached.availability;
     const quotaResult = await connection.client.quotas({ signal });
-    const interruptedAfterQuota = failureForSignal(owner, signal);
-    if (interruptedAfterQuota) {
-      return { status: "error", error: interruptedAfterQuota };
-    }
+    const interrupted = this.failureForSignal(owner, signal);
+    if (interrupted) return { status: "error", error: interrupted };
     if (!quotaResult.success) {
       return {
         status: "error",
         error: quotaFailure(quotaResult.error.kind, quotaResult.error.status),
       };
     }
-
-    const entitlement: SyntheticSearchEntitlement = detectBillingMode(quotaResult.data.quotas);
-    const availability: EligibilityCacheEntry["availability"] =
-      entitlement === "subscription"
-        ? { status: "available" }
-        : {
-            status: "ineligible",
-            reason:
-              "Synthetic web search requires an eligible subscription; PAYG is not auto-enabled.",
-          };
-    eligibilityCache = { key: connection.cacheKey, availability };
+    const availability = eligibilityFromQuotas(quotaResult.data.quotas);
+    this.eligibilityCache = { key: connection.cacheKey, availability };
     return availability;
   }
 
-  async function resolveAvailability(
-    externalSignal?: AbortSignal,
-  ): Promise<SyntheticSearchAvailability> {
-    const owner = generation;
-    const signal = requestSignal(externalSignal);
-    const connection = await resolveConnection(owner, signal);
-    if ("kind" in connection) {
-      return { status: "error", error: connection };
-    }
+  async resolveAvailability(externalSignal?: AbortSignal): Promise<SyntheticSearchAvailability> {
+    const owner = this.generation;
+    const signal = this.requestSignal(externalSignal);
+    const connection = await this.resolveConnection(owner, signal);
+    if ("kind" in connection) return { status: "error", error: connection };
     if ("status" in connection) return connection;
-    return availabilityForConnection(connection, owner, signal);
+    return this.availabilityForConnection(connection, owner, signal);
   }
 
+  private searchErrorFailure(
+    error: Error | undefined,
+    owner: number,
+    signal: AbortSignal,
+  ): SyntheticSearchFailure {
+    if (!this.isCurrent(owner)) return STALE_FAILURE;
+    if (signal.aborted || (error !== undefined && isAbortError(error))) return ABORTED_FAILURE;
+    if (error instanceof SyntheticSearchClientError) {
+      return { kind: error.kind, message: error.message, retryable: error.retryable };
+    }
+    return SEARCH_FAILED;
+  }
+
+  private async runSearch(
+    connection: ResolvedConnection,
+    query: string,
+    owner: number,
+    signal: AbortSignal,
+  ): Promise<SyntheticSearchExecution> {
+    try {
+      const response = await connection.client.search(query, { signal });
+      const interrupted = this.failureForSignal(owner, signal);
+      if (interrupted) return { ok: false, error: interrupted };
+      return {
+        ok: true,
+        backend: {
+          adapterId: SYNTHETIC_SEARCH_ADAPTER_ID,
+          providerFamily: SYNTHETIC_SEARCH_PROVIDER_FAMILY,
+          transport: "synthetic-v2-search",
+        },
+        results: response.results,
+      };
+    } catch (error: unknown) {
+      const failure = error instanceof Error ? error : undefined;
+      return { ok: false, error: this.searchErrorFailure(failure, owner, signal) };
+    }
+  }
+
+  async search(query: string, externalSignal?: AbortSignal): Promise<SyntheticSearchExecution> {
+    const owner = this.generation;
+    const signal = this.requestSignal(externalSignal);
+    if (signal.aborted) return { ok: false, error: ABORTED_FAILURE };
+    const connection = await this.resolveConnection(owner, signal);
+    if ("kind" in connection) return { ok: false, error: connection };
+    if ("status" in connection) {
+      if (connection.status === "available") return { ok: false, error: CONNECTION_FAILED };
+      return { ok: false, error: unavailableFailure(connection) };
+    }
+    const availability = await this.availabilityForConnection(connection, owner, signal);
+    if (availability.status !== "available") {
+      return { ok: false, error: unavailableFailure(availability) };
+    }
+    return this.runSearch(connection, query, owner, signal);
+  }
+
+  invalidate(): void {
+    this.generation++;
+    this.controller.abort();
+    this.controller = new AbortController();
+    this.eligibilityCache = undefined;
+  }
+}
+
+export function createSyntheticSearchBackend(
+  dependencies: SyntheticSearchBackendDependencies,
+): SyntheticSearchBackend {
+  const session = new SyntheticSearchSession(dependencies);
   return {
     adapterId: SYNTHETIC_SEARCH_ADAPTER_ID,
     providerFamily: SYNTHETIC_SEARCH_PROVIDER_FAMILY,
-    resolveAvailability,
-    async search(query, externalSignal) {
-      const owner = generation;
-      const signal = requestSignal(externalSignal);
-      if (signal.aborted) return { ok: false, error: ABORTED_FAILURE };
-
-      const connection = await resolveConnection(owner, signal);
-      if ("kind" in connection) return { ok: false, error: connection };
-      if ("status" in connection) {
-        if (connection.status === "error") {
-          return { ok: false, error: connection.error };
-        }
-        if (connection.status === "available") {
-          return {
-            ok: false,
-            error: {
-              kind: "request",
-              message: "Synthetic web search connection could not be established.",
-              retryable: true,
-            },
-          };
-        }
-        return {
-          ok: false,
-          error: {
-            kind: connection.status,
-            message: connection.reason,
-            retryable: false,
-          },
-        };
-      }
-
-      const availability = await availabilityForConnection(connection, owner, signal);
-      if (availability.status === "error") {
-        return { ok: false, error: availability.error };
-      }
-      if (availability.status !== "available") {
-        return {
-          ok: false,
-          error: {
-            kind: availability.status,
-            message: availability.reason,
-            retryable: false,
-          },
-        };
-      }
-
-      try {
-        const response = await connection.client.search(query, { signal });
-        const interruptedAfterSearch = failureForSignal(owner, signal);
-        if (interruptedAfterSearch) return { ok: false, error: interruptedAfterSearch };
-        return {
-          ok: true,
-          backend: {
-            adapterId: SYNTHETIC_SEARCH_ADAPTER_ID,
-            providerFamily: SYNTHETIC_SEARCH_PROVIDER_FAMILY,
-            transport: "synthetic-v2-search",
-          },
-          results: response.results,
-        };
-      } catch (error: unknown) {
-        if (!isCurrent(owner)) return { ok: false, error: STALE_FAILURE };
-        if (signal.aborted || (error instanceof Error && isAbortError(error)))
-          return { ok: false, error: ABORTED_FAILURE };
-        if (error instanceof SyntheticSearchClientError) {
-          return {
-            ok: false,
-            error: {
-              kind: error.kind,
-              message: error.message,
-              retryable: error.retryable,
-            },
-          };
-        }
-        return {
-          ok: false,
-          error: {
-            kind: "request",
-            message: "Synthetic web search request failed.",
-            retryable: true,
-          },
-        };
-      }
-    },
-    invalidate() {
-      generation++;
-      controller.abort();
-      controller = new AbortController();
-      eligibilityCache = undefined;
+    resolveAvailability: (signal) => session.resolveAvailability(signal),
+    search: (query, signal) => session.search(query, signal),
+    invalidate: () => {
+      session.invalidate();
     },
   };
 }

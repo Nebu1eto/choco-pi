@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isString } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
 import { shortHash } from "./signatures.ts";
@@ -16,33 +17,29 @@ function isRecord<T>(value: T): value is Extract<T, object> & HistoryRecord {
   return isJsonObject(value);
 }
 
-function callId<T>(item: T): string | undefined {
-  return isRecord(item) && isString(item["call_id"]) ? item["call_id"] : undefined;
+function callId(item: BoundaryValue): string | undefined {
+  return isRecord(item) && isString(item.call_id) ? item.call_id : undefined;
 }
 
-function callFamily<T>(item: T): ToolFamily | undefined {
+function callFamily(item: BoundaryValue): ToolFamily | undefined {
   if (!isRecord(item)) return undefined;
-  if (item["type"] === "function_call" || item["type"] === "local_shell_call") return "function";
-  if (item["type"] === "custom_tool_call") return "custom";
-  if (item["type"] === "tool_search_call") return "search";
+  if (item.type === "function_call" || item.type === "local_shell_call") return "function";
+  if (item.type === "custom_tool_call") return "custom";
+  if (item.type === "tool_search_call") return "search";
   return undefined;
 }
 
-function outputFamily<T>(item: T): ToolFamily | undefined {
+function outputFamily(item: BoundaryValue): ToolFamily | undefined {
   if (!isRecord(item)) return undefined;
-  if (item["type"] === "function_call_output") return "function";
-  if (item["type"] === "custom_tool_call_output") return "custom";
-  if (
-    item["type"] === "tool_search_output" &&
-    item["execution"] !== "server" &&
-    isString(item["call_id"])
-  )
+  if (item.type === "function_call_output") return "function";
+  if (item.type === "custom_tool_call_output") return "custom";
+  if (item.type === "tool_search_output" && item.execution !== "server" && isString(item.call_id))
     return "search";
   return undefined;
 }
 
 function syntheticOutputId(prefix: string, call: HistoryRecord): string | undefined {
-  const sourceId = call["id"];
+  const sourceId = call.id;
   return isString(sourceId) && sourceId !== ""
     ? `${prefix}_${shortHash(`${prefix}:${sourceId}`)}`
     : undefined;
@@ -68,7 +65,7 @@ interface SyntheticFunctionToolOutput {
   call_id: string;
   output: string;
 }
-type SyntheticToolOutput =
+export type SyntheticToolOutput =
   | SyntheticCustomToolOutput
   | SyntheticSearchToolOutput
   | SyntheticFunctionToolOutput;
@@ -106,59 +103,89 @@ function syntheticOutput(call: HistoryRecord, family: ToolFamily, id: string): S
   return output;
 }
 
-function itemAt<T>(input: T[], index: number): T {
-  // SAFETY: Every caller supplies an index from a loop bounded by this same array's length.
-  return input[index] as T;
+interface ToolCallPairing {
+  calls: Map<string, PairedCall>;
+  validCalls: Set<number>;
+  droppedCalls: Set<number>;
 }
 
-export function normalizeResponsesToolHistory<T>(input: T[]): (T | SyntheticToolOutput)[] {
-  const calls = new Map<string, PairedCall>();
-  const validCalls = new Set<number>();
-  const droppedCalls = new Set<number>();
-  for (let index = 0; index < input.length; index++) {
-    const item = itemAt(input, index);
+interface ToolOutputMatching {
+  matchedCalls: Set<string>;
+  droppedOutputs: Set<number>;
+}
+
+function pairToolCalls(input: readonly BoundaryValue[]): ToolCallPairing {
+  const pairing: ToolCallPairing = {
+    calls: new Map(),
+    validCalls: new Set(),
+    droppedCalls: new Set(),
+  };
+  for (const [index, item] of input.entries()) {
     const family = callFamily(item);
     const id = callId(item);
     if (!family || id === undefined) continue;
-    if (id === "" || !isRecord(item) || calls.has(id)) {
-      droppedCalls.add(index);
+    if (id === "" || !isRecord(item) || pairing.calls.has(id)) {
+      pairing.droppedCalls.add(index);
       continue;
     }
-    calls.set(id, { family, id, index });
-    validCalls.add(index);
+    pairing.calls.set(id, { family, id, index });
+    pairing.validCalls.add(index);
   }
+  return pairing;
+}
 
-  const matchedCalls = new Set<string>();
-  const droppedOutputs = new Set<number>();
-  for (let index = 0; index < input.length; index++) {
-    const item = itemAt(input, index);
+function matchToolOutputs(
+  input: readonly BoundaryValue[],
+  calls: ReadonlyMap<string, PairedCall>,
+): ToolOutputMatching {
+  const matching: ToolOutputMatching = { matchedCalls: new Set(), droppedOutputs: new Set() };
+  for (const [index, item] of input.entries()) {
     const family = outputFamily(item);
-    const id = callId(item);
     if (!family) continue;
+    const id = callId(item);
     const call = id === undefined ? undefined : calls.get(id);
-    if (!call || call.family !== family || call.index >= index || matchedCalls.has(call.id)) {
-      droppedOutputs.add(index);
+    if (
+      !call ||
+      call.family !== family ||
+      call.index >= index ||
+      matching.matchedCalls.has(call.id)
+    ) {
+      matching.droppedOutputs.add(index);
       continue;
     }
-    matchedCalls.add(call.id);
+    matching.matchedCalls.add(call.id);
   }
+  return matching;
+}
 
+function missingToolOutput(
+  item: BoundaryValue,
+  index: number,
+  pairing: ToolCallPairing,
+  matching: ToolOutputMatching,
+): SyntheticToolOutput | undefined {
+  const family = callFamily(item);
+  const id = callId(item);
+  if (!family || !pairing.validCalls.has(index) || !isRecord(item) || id === undefined)
+    return undefined;
+  if (matching.matchedCalls.has(id)) return undefined;
+  return syntheticOutput(item, family, id);
+}
+
+export function normalizeResponsesToolHistory<T>(input: T[]): (T | SyntheticToolOutput)[] {
+  const pairing = pairToolCalls(input);
+  const matching = matchToolOutputs(input, pairing.calls);
   let normalized: (T | SyntheticToolOutput)[] | undefined;
-  for (let index = 0; index < input.length; index++) {
-    const item = itemAt(input, index);
-    const family = callFamily(item);
-    const drop = droppedCalls.has(index) || droppedOutputs.has(index);
-    if (drop) {
+  for (const [index, item] of input.entries()) {
+    if (pairing.droppedCalls.has(index) || matching.droppedOutputs.has(index)) {
       normalized ??= input.slice(0, index);
       continue;
     }
     if (normalized) normalized.push(item);
-    const id = callId(item);
-    if (!family || !validCalls.has(index) || !isRecord(item) || id === undefined) continue;
-    if (matchedCalls.has(id)) continue;
+    const missing = missingToolOutput(item, index, pairing, matching);
+    if (!missing) continue;
     normalized ??= input.slice(0, index + 1);
-    normalized.push(syntheticOutput(item, family, id));
+    normalized.push(missing);
   }
-
   return normalized ?? input;
 }

@@ -29,7 +29,8 @@ export function validateSyntheticUtilityApiProxyUrl(value: string): string | nul
 }
 
 export function resolveSyntheticUtilityApiBaseUrl(proxyUrl?: string): string {
-  const raw = proxyUrl?.trim() || DEFAULT_SYNTHETIC_API_BASE_URL;
+  const trimmed = proxyUrl?.trim();
+  const raw = trimmed === undefined || trimmed === "" ? DEFAULT_SYNTHETIC_API_BASE_URL : trimmed;
   const error = validateSyntheticUtilityApiProxyUrl(raw);
   if (error) {
     throw new Error(`Synthetic utility API: ${error}`);

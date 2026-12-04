@@ -6,6 +6,7 @@ import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   normalizeContext,
+  type AssistantMessage,
   type Message,
   type Model,
   type UserMessage,
@@ -29,6 +30,7 @@ import { RuntimeCoordinator } from "../clients/runtime-coordinator.ts";
 import {
   INJECTED_ADVISORIES_CUSTOM_TYPE,
   registerContextHook,
+  type InjectedAdvisoriesEntry,
   SESSION_GUIDANCE_CUSTOM_TYPE,
   type ContextHookContext,
   type ContextHookPi,
@@ -38,6 +40,7 @@ import {
   type AgentEndHookContext,
   type TurnHooksPi,
 } from "../extension/turn-hooks.ts";
+import type { RuntimeGuard, RuntimeValue } from "../tools/runtime-values.ts";
 import { buildRequestBody } from "../../choco-pi-codex/src/providers/openai-codex/request-body.ts";
 import { buildCachedWebSocketRequestBody } from "../../choco-pi-codex/src/providers/openai-codex/websocket-continuation.ts";
 import { createInitialAssistantMessage } from "../../choco-pi-codex/src/providers/openai-codex/types.ts";
@@ -51,61 +54,49 @@ const user = (content: string, timestamp = 1): UserMessage => ({
 class ThrowingCacheManager extends CacheManager {
   failReads = false;
 
-  override readCache<T>(name: string, cwd: string) {
+  override readCache<T extends RuntimeValue>(
+    name: string,
+    cwd: string,
+    isRecord: RuntimeGuard<T>,
+    maxAgeMs?: number,
+  ) {
     if (this.failReads && name === "turn-end-findings") {
       throw new Error("collector failed");
     }
-    return super.readCache<T>(name, cwd);
+    return super.readCache(name, cwd, isRecord, maxAgeMs);
   }
 }
 
-function createContextHarness(options: {
-  cwd: string;
-  sessionId?: string;
-  branch?: SessionEntry[];
-  cacheManager?: CacheManager;
-}) {
-  const history = new ContextInjectionHistory<{ role: string; content: unknown }>();
-  const cacheManager = options.cacheManager ?? new CacheManager();
-  const runtime = new RuntimeCoordinator();
-  let sendMessageCalls = 0;
+interface ContextEventMap {
+  session_compact: (event: { type: "session_compact" }, ctx: ContextHookContext) => void;
+  session_tree: (event: { type: "session_tree" }, ctx: ContextHookContext) => void;
+  before_agent_start: (
+    event: { type: "before_agent_start" },
+    ctx: ContextHookContext,
+  ) => BeforeAgentStartEventResult | undefined | Promise<BeforeAgentStartEventResult | undefined>;
+  context: (
+    event: { type: "context"; messages?: AgentMessage[] },
+    ctx: ContextHookContext,
+  ) => ContextEventResult | undefined | Promise<ContextEventResult | undefined>;
+}
 
-  interface ContextEventMap {
-    session_compact: (event: { type: "session_compact" }, ctx: ContextHookContext) => void;
-    session_tree: (event: { type: "session_tree" }, ctx: ContextHookContext) => void;
-    before_agent_start: (
-      event: { type: "before_agent_start" },
-      ctx: ContextHookContext,
-    ) => BeforeAgentStartEventResult | undefined | Promise<BeforeAgentStartEventResult | undefined>;
-    context: (
-      event: { type: "context"; messages?: AgentMessage[] },
-      ctx: ContextHookContext,
-    ) => ContextEventResult | undefined | Promise<ContextEventResult | undefined>;
-  }
-  const contextHandlers: Partial<ContextEventMap> = {};
-  function onContextEvent<K extends keyof ContextEventMap>(
-    event: K,
-    handler: ContextEventMap[K],
-  ): () => void {
-    contextHandlers[event] = handler;
+interface TurnEventMap {
+  turn_start: (event: TurnStartEvent, ctx: ExtensionContext) => void;
+  agent_end: (event: AgentEndEvent, ctx: AgentEndHookContext) => void | Promise<void>;
+  turn_end: (event: TurnEndEvent, ctx: ExtensionContext) => void | Promise<void>;
+}
+
+function createHandlerRegistry<EventMap>() {
+  const handlers: Partial<EventMap> = {};
+  function on<K extends keyof EventMap>(event: K, handler: EventMap[K]): () => void {
+    handlers[event] = handler;
     return () => {};
   }
+  return { handlers, on };
+}
 
-  interface TurnEventMap {
-    turn_start: (event: TurnStartEvent, ctx: ExtensionContext) => void;
-    agent_end: (event: AgentEndEvent, ctx: AgentEndHookContext) => void | Promise<void>;
-    turn_end: (event: TurnEndEvent, ctx: ExtensionContext) => void | Promise<void>;
-  }
-  const turnHandlers: Partial<TurnEventMap> = {};
-  function onTurnEvent<K extends keyof TurnEventMap>(
-    event: K,
-    handler: TurnEventMap[K],
-  ): () => void {
-    turnHandlers[event] = handler;
-    return () => {};
-  }
-
-  const activationState = {
+function createActivationState() {
+  return {
     ownEventCtx: undefined,
     renderInvalidator: undefined,
     lensEnabled: true,
@@ -115,12 +106,18 @@ function createContextHarness(options: {
     widgetMountFailureLogged: false,
     pendingForkSnapshot: undefined,
     pendingForkReadGuard: undefined,
+    sessionToken: 0,
   };
+}
 
-  let branch: SessionEntry[] = options.branch ?? [];
-  const contextPi: ContextHookPi = {
-    on: onContextEvent,
-    appendEntry: (customType, data) => {
+function createBranchStore(initial: SessionEntry[]) {
+  let branch = initial;
+  return {
+    get: () => branch,
+    set: (next: SessionEntry[]) => {
+      branch = next;
+    },
+    append: (customType: string, data: InjectedAdvisoriesEntry) => {
       branch = [
         ...branch,
         {
@@ -134,6 +131,29 @@ function createContextHarness(options: {
       ];
     },
   };
+}
+
+function requireHandler<Handler>(handler: Handler | undefined): Handler {
+  assert.ok(handler);
+  return handler;
+}
+
+function createContextHarness(options: {
+  cwd: string;
+  sessionId?: string;
+  branch?: SessionEntry[];
+  cacheManager?: CacheManager;
+}) {
+  const history = new ContextInjectionHistory<{ role: string; content: unknown }>();
+  const cacheManager = options.cacheManager ?? new CacheManager();
+  const runtime = new RuntimeCoordinator();
+  const contextEvents = createHandlerRegistry<ContextEventMap>();
+  const turnEvents = createHandlerRegistry<TurnEventMap>();
+  const activationState = createActivationState();
+  const branch = createBranchStore(options.branch ?? []);
+  let sendMessageCalls = 0;
+
+  const contextPi: ContextHookPi = { on: contextEvents.on, appendEntry: branch.append };
   registerContextHook({
     pi: contextPi,
     runtime,
@@ -141,9 +161,8 @@ function createContextHarness(options: {
     cacheManager,
     activationState,
   });
-
   const turnPi: TurnHooksPi & { sendMessage: () => void } = {
-    on: onTurnEvent,
+    on: turnEvents.on,
     sendMessage: () => {
       sendMessageCalls += 1;
     },
@@ -166,43 +185,72 @@ function createContextHarness(options: {
     cwd: options.cwd,
     sessionManager: {
       getSessionId: () => sessionId,
-      getBranch: () => branch,
+      getBranch: branch.get,
     },
   });
+  const context = contextEvents.handlers;
 
   return {
     history,
     cacheManager,
-    setBranch(next: SessionEntry[]) {
-      branch = next;
-    },
-    getBranch: () => branch,
+    setBranch: branch.set,
+    getBranch: branch.get,
     getSendMessageCalls: () => sendMessageCalls,
-    runBeforeAgentStart: async () => {
-      const handler = contextHandlers.before_agent_start;
-      assert.ok(handler);
-      return await handler({ type: "before_agent_start" }, makeCtx());
-    },
-    runContext: async (messages: AgentMessage[]) => {
-      const handler = contextHandlers.context;
-      assert.ok(handler);
-      return await handler({ type: "context", messages }, makeCtx());
-    },
+    runBeforeAgentStart: async () =>
+      requireHandler(context.before_agent_start)({ type: "before_agent_start" }, makeCtx()),
+    runContext: async (messages: AgentMessage[]) =>
+      requireHandler(context.context)({ type: "context", messages }, makeCtx()),
     runAgentEnd: async (messages: AgentMessage[]) => {
-      const handler = turnHandlers.agent_end;
-      assert.ok(handler);
-      await handler({ type: "agent_end", messages }, { cwd: options.cwd });
+      await requireHandler(turnEvents.handlers.agent_end)(
+        { type: "agent_end", messages },
+        { cwd: options.cwd },
+      );
     },
     runSessionCompact: () => {
-      const handler = contextHandlers.session_compact;
-      assert.ok(handler);
-      handler({ type: "session_compact" }, makeCtx());
+      requireHandler(context.session_compact)({ type: "session_compact" }, makeCtx());
     },
     runSessionTree: () => {
-      const handler = contextHandlers.session_tree;
-      assert.ok(handler);
-      handler({ type: "session_tree" }, makeCtx());
+      requireHandler(context.session_tree)({ type: "session_tree" }, makeCtx());
     },
+  };
+}
+
+type ContextHarness = ReturnType<typeof createContextHarness>;
+
+function assistantMessage(
+  content: AssistantMessage["content"],
+  timestamp: number,
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content,
+    api: "openai-codex-responses",
+    provider: "openai-codex",
+    model: "gpt-6-astra",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp,
+  };
+}
+
+type GuidanceContent = Extract<SessionEntry, { type: "custom_message" }>["content"];
+
+function guidanceEntry(content: GuidanceContent): SessionEntry {
+  return {
+    type: "custom_message",
+    id: "e-guidance",
+    parentId: null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+    content,
+    display: false,
   };
 }
 
@@ -220,27 +268,7 @@ test("the actual context handler retains delivered guidance when a findings coll
     assert.ok(first?.messages);
     assert.equal(first.messages.length, initial.length + 1);
     cacheManager.failReads = true;
-    const next: AgentMessage[] = [
-      ...initial,
-      {
-        role: "assistant",
-        content: [],
-        api: "openai-codex-responses",
-        provider: "openai-codex",
-        model: "gpt-6-astra",
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: "stop",
-        timestamp: 3,
-      },
-      user("steer", 4),
-    ];
+    const next: AgentMessage[] = [...initial, assistantMessage([], 3), user("steer", 4)];
     const recovered = await harness.runContext(next);
     assert.ok(recovered?.messages);
     assert.deepEqual(recovered.messages, [...first.messages, ...next.slice(initial.length)]);
@@ -249,36 +277,54 @@ test("the actual context handler retains delivered guidance when a findings coll
   }
 });
 
+async function deliverStartupGuidance(harness: ContextHarness): Promise<AgentMessage> {
+  const beforeTurn1 = await harness.runBeforeAgentStart();
+  assert.equal(beforeTurn1?.message?.customType, SESSION_GUIDANCE_CUSTOM_TYPE);
+  assert.equal(beforeTurn1?.message?.display, false);
+  assert.ok(beforeTurn1?.message);
+  const guidanceContent = beforeTurn1.message.content;
+  harness.setBranch([guidanceEntry(guidanceContent)]);
+  return {
+    role: "custom",
+    customType: SESSION_GUIDANCE_CUSTOM_TYPE,
+    content: guidanceContent,
+    display: false,
+    timestamp: 2,
+  };
+}
+
+async function assertResumedSessionsReplayInjection(
+  harness: ContextHarness,
+  cwd: string,
+  turn2Base: AgentMessage[],
+  turn2Messages: AgentMessage[],
+) {
+  const persisted = harness.getBranch().filter((entry) => entry.type === "custom");
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]?.customType, INJECTED_ADVISORIES_CUSTOM_TYPE);
+  const malformed: SessionEntry = {
+    type: "custom",
+    id: "e-malformed",
+    parentId: "e-custom-1",
+    timestamp: "2026-01-01T00:04:00.000Z",
+    customType: INJECTED_ADVISORIES_CUSTOM_TYPE,
+    data: { index: "2", messages: [null] },
+  };
+  const resumed = createContextHarness({ cwd, branch: [...harness.getBranch(), malformed] });
+  const resumedTurn2 = await resumed.runContext(turn2Base);
+  assert.deepEqual(resumedTurn2?.messages, turn2Messages);
+  assert.deepEqual(await resumed.runContext(turn2Base), resumedTurn2);
+
+  const diverged = createContextHarness({ cwd, branch: harness.getBranch() });
+  assert.equal(await diverged.runContext([user("rewritten"), ...turn2Base.slice(1)]), undefined);
+}
+
 test("agent_end on completion and retry preserves append-only prefix without waking idle agent", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "choco-pi-lsp-ctx-"));
   try {
     const harness = createContextHarness({ cwd });
     harness.cacheManager.writeCache("session-start-guidance", { content: "startup guidance" }, cwd);
-
-    const beforeTurn1 = await harness.runBeforeAgentStart();
-    assert.equal(beforeTurn1?.message?.customType, SESSION_GUIDANCE_CUSTOM_TYPE);
-    assert.equal(beforeTurn1?.message?.display, false);
-    assert.ok(beforeTurn1?.message);
-    const guidanceContent = beforeTurn1.message.content;
-
-    const guidanceMsg: AgentMessage = {
-      role: "custom",
-      customType: SESSION_GUIDANCE_CUSTOM_TYPE,
-      content: guidanceContent,
-      display: false,
-      timestamp: 2,
-    };
-    harness.setBranch([
-      {
-        type: "custom_message",
-        id: "e-guidance",
-        parentId: null,
-        timestamp: "2026-01-01T00:00:00.000Z",
-        customType: SESSION_GUIDANCE_CUSTOM_TYPE,
-        content: guidanceContent,
-        display: false,
-      },
-    ]);
+    const guidanceMsg = await deliverStartupGuidance(harness);
 
     const turn1Base: AgentMessage[] = [user("turn 1", 1), guidanceMsg];
     harness.cacheManager.writeCache(
@@ -303,23 +349,7 @@ test("agent_end on completion and retry preserves append-only prefix without wak
 
     const turn2Base: AgentMessage[] = [
       ...turn1Base,
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "done" }],
-        api: "openai-codex-responses",
-        provider: "openai-codex",
-        model: "gpt-6-astra",
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: "stop",
-        timestamp: 3,
-      },
+      assistantMessage([{ type: "text", text: "done" }], 3),
       user("turn 2", 4),
     ];
     const turn2 = await harness.runContext(turn2Base);
@@ -329,25 +359,7 @@ test("agent_end on completion and retry preserves append-only prefix without wak
       turn1Attempt1.messages,
     );
     assert.deepEqual(turn2.messages.slice(turn1Attempt1.messages.length), turn2Base.slice(2));
-
-    const persisted = harness.getBranch().filter((entry) => entry.type === "custom");
-    assert.equal(persisted.length, 1);
-    assert.equal(persisted[0]?.customType, INJECTED_ADVISORIES_CUSTOM_TYPE);
-    const malformed: SessionEntry = {
-      type: "custom",
-      id: "e-malformed",
-      parentId: "e-custom-1",
-      timestamp: "2026-01-01T00:04:00.000Z",
-      customType: INJECTED_ADVISORIES_CUSTOM_TYPE,
-      data: { index: "2", messages: [null] },
-    };
-    const resumed = createContextHarness({ cwd, branch: [...harness.getBranch(), malformed] });
-    const resumedTurn2 = await resumed.runContext(turn2Base);
-    assert.deepEqual(resumedTurn2?.messages, turn2.messages);
-    assert.deepEqual(await resumed.runContext(turn2Base), resumedTurn2);
-
-    const diverged = createContextHarness({ cwd, branch: harness.getBranch() });
-    assert.equal(await diverged.runContext([user("rewritten"), ...turn2Base.slice(1)]), undefined);
+    await assertResumedSessionsReplayInjection(harness, cwd, turn2Base, turn2.messages);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

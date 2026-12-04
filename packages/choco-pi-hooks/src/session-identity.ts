@@ -1,4 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { compile, obj, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { JsonObject } from "./types.ts";
 import { isStringValue, parseRuntimeRecord } from "./validation.ts";
 
@@ -21,16 +23,15 @@ export interface RootSession {
 }
 
 interface ChildSessionRegistry {
-  isChildSessionId(sessionId: string): boolean;
+  isChildSessionId(sessionId: string): RuntimeValue;
 }
 
+const matchesChildSessionRegistry = compile(
+  obj({ isChildSessionId: unknown() }, { open: true }),
+).check;
+
 function isChildSessionRegistry<T>(value: T): value is T & ChildSessionRegistry {
-  return (
-    Object(value) === value &&
-    !(value instanceof Function) &&
-    "isChildSessionId" in Object(value) &&
-    Object(value).isChildSessionId instanceof Function
-  );
+  return matchesChildSessionRegistry(value) && value.isChildSessionId instanceof Function;
 }
 
 function subagentSessionRoots(): Map<string, string> {
@@ -47,6 +48,17 @@ function rootSessions(): Map<string, RootSession> {
   return slot[ROOT_SESSIONS_KEY];
 }
 
+function nonEmptyText(value: RuntimeValue): string | undefined {
+  return isStringValue(value) && value ? value : undefined;
+}
+
+function subagentMarker(ctx: ExtensionContext) {
+  const marker = ctx.sessionManager
+    .getEntries()
+    .findLast((entry) => entry.type === "custom" && entry.customType === SUBAGENT_SESSION_MARKER);
+  return parseRuntimeRecord(marker?.type === "custom" ? marker.data : undefined);
+}
+
 export function resolveSubagentIdentity(
   sessionId: string,
   ctx: ExtensionContext,
@@ -57,18 +69,13 @@ export function resolveSubagentIdentity(
   )?.value;
   if (!isChildSessionRegistry(registry)) return undefined;
   if (registry.isChildSessionId(sessionId) !== true) return undefined;
-  const marker = ctx.sessionManager
-    .getEntries()
-    .findLast((entry) => entry.type === "custom" && entry.customType === SUBAGENT_SESSION_MARKER);
-  const record = parseRuntimeRecord(marker?.type === "custom" ? marker.data : undefined);
-  const parent = record?.parentSessionId;
-  if (!isStringValue(parent) || !parent) return undefined;
-  const agentId = record?.agentId;
-  const agentType = record?.agentType;
+  const record = subagentMarker(ctx);
+  const parent = nonEmptyText(record?.parentSessionId);
+  if (!parent) return undefined;
   return {
     rootSessionId: subagentSessionRoots().get(parent) ?? parent,
-    agentId: isStringValue(agentId) && agentId ? agentId : undefined,
-    agentType: isStringValue(agentType) && agentType ? agentType : undefined,
+    agentId: nonEmptyText(record?.agentId),
+    agentType: nonEmptyText(record?.agentType),
   };
 }
 

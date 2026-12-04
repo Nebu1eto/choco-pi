@@ -22,7 +22,7 @@ Run the read-only doctor manually with `node scripts/doctor.ts`. Manage package 
 ## Verification
 
 ```bash
-cd packages/choco-pi-agent-browser && npx tsc --noEmit
+cd packages/choco-pi-agent-browser && ../../node_modules/.bin/tsrs --noEmit
 cd <repo-root> && node --test packages/choco-pi-agent-browser/tests/*.test.ts
 ```
 

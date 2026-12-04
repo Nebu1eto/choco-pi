@@ -1,20 +1,21 @@
-const SUBAGENTS_MANAGER_KEY = Symbol.for("pi-subagents:manager");
+import { compile, obj, unknown } from "@earendil-works/pi-schema";
 
-type ChildContextRegistry = { isChildSessionContext: () => boolean };
+const SUBAGENTS_MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
 type RegistryCandidate = {} | null | undefined;
 
+type ChildContextRegistry = { isChildSessionContext: () => RegistryCandidate };
+
+const matchesChildContextRegistry = compile(
+  obj({ isChildSessionContext: unknown() }, { open: true }),
+).check;
+
 function isChildContextRegistry(entry: RegistryCandidate): entry is ChildContextRegistry {
-  const boxed: { isChildSessionContext?: RegistryCandidate } = Object(entry);
-  if (boxed !== entry || boxed instanceof Function) return false;
-  return boxed.isChildSessionContext instanceof Function;
+  return matchesChildContextRegistry(entry) && entry.isChildSessionContext instanceof Function;
 }
 
 export function inSubagentChildLoad(): boolean {
-  const entry: RegistryCandidate = Object.getOwnPropertyDescriptor(
-    globalThis,
-    SUBAGENTS_MANAGER_KEY,
-  )?.value;
+  const entry: unknown = Object.getOwnPropertyDescriptor(globalThis, SUBAGENTS_MANAGER_KEY)?.value;
   if (!isChildContextRegistry(entry)) return false;
   return entry.isChildSessionContext() === true;
 }

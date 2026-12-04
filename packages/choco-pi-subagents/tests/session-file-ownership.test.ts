@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   claimSessionFile,
   releaseSessionFile,
@@ -80,19 +81,32 @@ test("wait aborts, including an already-aborted signal", async () => {
   releaseSessionFile(file, "a");
 });
 
+function reloadedExport<Value>(module: RuntimeValue, name: string, counterpart: Value): Value {
+  const descriptor: TypedPropertyDescriptor<Value> | undefined = Object.getOwnPropertyDescriptor(
+    module,
+    name,
+  );
+  const value = descriptor?.value;
+  assert.ok(value !== undefined && value !== counterpart, `reloaded module exports ${name}`);
+  return value;
+}
+
 test("ownership state survives module re-import (reload)", async () => {
   const file = freshFile();
   assert.equal(claimSessionFile(file, "old-instance"), true);
   const specifier = `${new URL("../src/session-file-ownership.ts", import.meta.url).href}?reload=1`;
-  const reloaded: typeof import("../src/session-file-ownership.ts") = await import(specifier);
-  assert.ok(reloaded.claimSessionFile instanceof Function);
-  assert.ok(reloaded.releaseSessionFile instanceof Function);
-  assert.ok(reloaded.sessionFileOwner instanceof Function);
-  assert.equal(reloaded.sessionFileOwner(file), "old-instance");
-  assert.equal(reloaded.claimSessionFile(file, "new-instance"), false);
+  const reloaded: unknown = await import(specifier);
+  const reloadedClaim = reloadedExport(reloaded, "claimSessionFile", claimSessionFile);
+  const reloadedRelease = reloadedExport(reloaded, "releaseSessionFile", releaseSessionFile);
+  const reloadedOwner = reloadedExport(reloaded, "sessionFileOwner", sessionFileOwner);
+  assert.ok(reloadedClaim instanceof Function);
+  assert.ok(reloadedRelease instanceof Function);
+  assert.ok(reloadedOwner instanceof Function);
+  assert.equal(reloadedOwner(file), "old-instance");
+  assert.equal(reloadedClaim(file, "new-instance"), false);
   const waiting = waitForSessionFileRelease(file, { timeoutMs: 10_000 });
   releaseSessionFile(file, "old-instance");
   assert.equal(await waiting, "released");
-  assert.equal(reloaded.claimSessionFile(file, "new-instance"), true);
-  reloaded.releaseSessionFile(file, "new-instance");
+  assert.equal(reloadedClaim(file, "new-instance"), true);
+  reloadedRelease(file, "new-instance");
 });

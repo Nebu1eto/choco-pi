@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { compile } from "@earendil-works/pi-schema";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { AstGrepClient } from "../clients/ast-grep-client.ts";
 import { CacheManager } from "../clients/cache-manager.ts";
 import { createAstGrepDumpTool } from "../tools/ast-dump.ts";
@@ -43,7 +44,7 @@ function isDictionary<T>(value: T): value is T & ProtocolDictionary {
 }
 
 async function manifestSchemas(): Promise<Map<string, ProtocolDictionary>> {
-  const manifest: ProtocolValue = JSON.parse(
+  const manifest: unknown = JSON.parse(
     await readFile(new URL("../registration-manifest.json", import.meta.url), "utf8"),
   );
   assert.ok(isDictionary(manifest) && Array.isArray(manifest.tools));
@@ -59,7 +60,9 @@ async function manifestSchemas(): Promise<Map<string, ProtocolDictionary>> {
 
 function schemaNaming(value: ProtocolValue | undefined, at: string, failures: string[]): void {
   if (Array.isArray(value)) {
-    value.forEach((item, index) => schemaNaming(item, `${at}[${index}]`, failures));
+    value.forEach((item, index) => {
+      schemaNaming(item, `${at}[${index}]`, failures);
+    });
     return;
   }
   if (!isDictionary(value)) return;
@@ -86,8 +89,10 @@ function hostParse(schema: ProtocolDictionary, args: ProtocolDictionary): boolea
   return compile(schema, { coerce: true }).parse(structuredClone(args)).ok;
 }
 
-function plainSchema<T>(parameters: T): ProtocolValue {
-  return JSON.parse(JSON.stringify(parameters));
+function plainSchema(parameters: HostValue): ProtocolDictionary {
+  const parsed: unknown = JSON.parse(JSON.stringify(parameters));
+  assert.ok(isDictionary(parsed));
+  return parsed;
 }
 
 function propertyKeys(schema: ProtocolValue): string[] {
@@ -95,7 +100,7 @@ function propertyKeys(schema: ProtocolValue): string[] {
   return Object.keys(schema.properties).sort();
 }
 
-function firstText<T extends { content: Array<{ text: string }> }>(result: T): string {
+function firstText(result: { content: Array<{ text: string }> }): string {
   return result.content[0]?.text ?? "";
 }
 
@@ -288,19 +293,25 @@ test("lsp_navigation envelope keys are snake_case while LSP results stay verbati
 test("lsp_navigation rejects camelCase operations and reports snake_case names", async () => {
   const tool = createLspNavigationTool(() => undefined);
   const signal = new AbortController().signal;
-  const invalid = JSON.parse(
+  const invalid: unknown = JSON.parse(
     firstText(await tool.execute("id", { operation: "typeDefinition" }, signal, undefined, {})),
   );
+  assert.ok(isDictionary(invalid) && isDictionary(invalid.metadata));
+  const validOperations = invalid.metadata.valid_operations;
+  assert.ok(Array.isArray(validOperations) && Array.isArray(invalid.errors));
   assert.equal(invalid.status, "bad_input");
   assert.equal(invalid.result_count, 0);
   assert.equal(invalid.metadata.raw_operation, "typeDefinition");
-  assert.ok(invalid.metadata.valid_operations.includes("type_definition"));
-  assert.ok(!invalid.metadata.valid_operations.includes("typeDefinition"));
-  assert.match(invalid.errors[0], /Valid operations: definition, type_definition,/);
+  assert.ok(validOperations.includes("type_definition"));
+  assert.ok(!validOperations.includes("typeDefinition"));
+  const firstError = invalid.errors[0];
+  assert.ok(isRuntimeString(firstError));
+  assert.match(firstError, /Valid operations: definition, type_definition,/);
 
-  const missingPath = JSON.parse(
+  const missingPath: unknown = JSON.parse(
     firstText(await tool.execute("id", { operation: "type_definition" }, signal, undefined, {})),
   );
+  assert.ok(isDictionary(missingPath));
   assert.equal(missingPath.operation, "type_definition");
   assert.equal(missingPath.file_path, "(workspace)");
   assert.deepEqual(missingPath.errors, ["path is required for type_definition"]);
@@ -334,7 +345,7 @@ test("module_report JSON and read_enclosing outlines use snake_case keys", async
     const reportText = firstText(
       await report.execute("id", { path: file }, undefined, undefined, { cwd: dir }),
     );
-    const parsed: ProtocolValue = JSON.parse(reportText);
+    const parsed: unknown = JSON.parse(reportText);
     assert.ok(isDictionary(parsed));
     assert.ok("recommended_reads" in parsed && !("recommendedReads" in parsed));
     assert.ok("line_count" in parsed);

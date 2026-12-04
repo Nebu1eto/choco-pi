@@ -2,7 +2,7 @@ import type { BoundaryValue } from "../boundary.ts";
 import { memoizedImport } from "../../memoized-import.ts";
 import { isObjectValue, isStringValue } from "../boundary.ts";
 import { obj, str } from "@earendil-works/pi-schema";
-import { hostParams } from "../../schema-bridge.ts";
+import { hostBoundaryParams } from "../../schema-bridge.ts";
 import { type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { getExperimentalToolSampling } from "../tool-sampling.ts";
@@ -12,12 +12,11 @@ import {
   renderApplyPatchCallFromState,
   setApplyPatchRenderState,
   summarizePatchCounts,
-  type ApplyPatchToolDetails,
 } from "./render-state.ts";
 
 const loadExecution = memoizedImport(() => import("./execute.ts"));
 
-const APPLY_PATCH_PARAMETERS = hostParams(
+const APPLY_PATCH_PARAMETERS = hostBoundaryParams(
   obj(
     {
       input: str({
@@ -37,20 +36,13 @@ interface ApplyPatchRenderContextLike {
   argsComplete?: boolean | undefined;
 }
 
-type ApplyPatchToolDefinition = ToolDefinition<
-  typeof APPLY_PATCH_PARAMETERS,
-  ApplyPatchToolDetails
->;
+type ApplyPatchToolDefinition = ToolDefinition<typeof APPLY_PATCH_PARAMETERS>;
 
 export type ApplyPatchRenderCall = NonNullable<ApplyPatchToolDefinition["renderCall"]>;
 export type ApplyPatchRenderResult = NonNullable<ApplyPatchToolDefinition["renderResult"]>;
 
 interface ParsedApplyPatchParams {
   patchText: string;
-}
-
-interface PreparedApplyPatchInput {
-  input: string;
 }
 
 export interface ApplyPatchToolOptions {
@@ -68,14 +60,13 @@ function parseApplyPatchParams(params: BoundaryValue): ParsedApplyPatchParams {
   return { patchText: params.input };
 }
 
-function prepareApplyPatchArguments(args: BoundaryValue): PreparedApplyPatchInput {
+function prepareApplyPatchArguments(args: BoundaryValue): BoundaryValue {
   if (args && isObjectValue(args)) {
     if ("input" in args && isStringValue(args.input)) return { input: args.input };
     if ("patchText" in args && isStringValue(args.patchText)) return { input: args.patchText };
     if ("patch" in args && isStringValue(args.patch)) return { input: args.patch };
   }
-  // SAFETY: prepareArguments runs before schema validation; parseApplyPatchParams verifies input before execution or binary I/O.
-  return args as PreparedApplyPatchInput;
+  return args;
 }
 
 export type { ExecutePatchResult } from "../../patch/types.ts";
@@ -87,13 +78,13 @@ export type {
 export { clearApplyPatchRenderState, isApplyPatchToolDetails } from "./render-state.ts";
 
 const renderApplyPatchCallWithOptionalContext = (
-  args: { input?: unknown | undefined },
+  args: BoundaryValue,
   theme: { fg(role: string, text: string): string; bold(text: string): string },
   context?: ApplyPatchRenderContextLike,
   options: ApplyPatchToolOptions = {},
 ) =>
   new Text(
-    renderApplyPatchCallFromState(args, theme, {
+    renderApplyPatchCallFromState(isObjectValue(args) ? args : {}, theme, {
       ...context,
       showCollapsedDiff: options.showDiffWhenCollapsed,
     }),

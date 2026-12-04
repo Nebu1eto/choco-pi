@@ -126,60 +126,84 @@ export function graphCoverage(
   };
 }
 
-export function capGraphForPersist(
-  cwd: string,
-  graph: ReviewGraph,
-  cap: number,
-  options: {
-    sourceFileCount?: number;
-    sourceFilesTruncated?: boolean;
-    sourceFilePaths?: Iterable<string>;
-  } = {},
-): ReviewGraph {
-  const totalElements = graph.nodes.size + graph.edges.length;
-  const nodeBudget = Math.max(1, Math.floor((cap * graph.nodes.size) / totalElements));
-  const reverseDeps = buildReverseDependencyIndexFromGraph({ cwd, graph });
-  const rankedFiles = rankFilesByReverseDependencyCentrality(reverseDeps);
-  const nodeIdsByFile = new Map<string, string[]>();
+interface PersistCapOptions {
+  sourceFileCount?: number;
+  sourceFilesTruncated?: boolean;
+  sourceFilePaths?: Iterable<string>;
+}
+
+function nodeIdsByFile(graph: ReviewGraph): Map<string, string[]> {
+  const byFile = new Map<string, string[]>();
   for (const [id, node] of graph.nodes) {
     if (!node.filePath) continue;
-    const ids = nodeIdsByFile.get(node.filePath) ?? [];
+    const ids = byFile.get(node.filePath) ?? [];
     ids.push(id);
-    nodeIdsByFile.set(node.filePath, ids);
+    byFile.set(node.filePath, ids);
   }
+  return byFile;
+}
 
+function keptNodeIds(
+  rankedFiles: Iterable<string>,
+  idsByFile: Map<string, string[]>,
+  nodeBudget: number,
+  cap: number,
+): Set<string> {
   const keptIds = new Set<string>();
   for (const filePath of rankedFiles) {
-    const ids = nodeIdsByFile.get(filePath) ?? [];
+    const ids = idsByFile.get(filePath) ?? [];
     if (ids.length === 0) continue;
     const effectiveNodeBudget =
       keptIds.size === 0 ? Math.max(nodeBudget, Math.min(cap, ids.length)) : nodeBudget;
     if (keptIds.size + ids.length > effectiveNodeBudget) continue;
     for (const id of ids) keptIds.add(id);
   }
+  return keptIds;
+}
+
+function cappedCoverage(
+  graph: ReviewGraph,
+  cap: number,
+  persisted: { nodes: number; edges: number },
+  options: PersistCapOptions,
+): ReviewGraphPersistCoverage {
+  const prior = graph.persistCoverage;
+  return {
+    partial: true,
+    cap,
+    totalNodes: graph.nodes.size,
+    totalEdges: graph.edges.length,
+    persistedNodes: persisted.nodes,
+    persistedEdges: persisted.edges,
+    totalFiles: options.sourceFileCount ?? prior?.totalFiles ?? graph.fileNodes.size,
+    persistedFiles: 0,
+    ...includePropertiesWhen(
+      options.sourceFilesTruncated === true || prior?.sourceFilesTruncated === true,
+      () => ({ sourceFilesTruncated: true as const }),
+    ),
+    ...includePropertiesWhen(prior?.inProgress, () => ({
+      inProgress: true as const,
+    })),
+  };
+}
+
+export function capGraphForPersist(
+  cwd: string,
+  graph: ReviewGraph,
+  cap: number,
+  options: PersistCapOptions = {},
+): ReviewGraph {
+  const totalElements = graph.nodes.size + graph.edges.length;
+  const nodeBudget = Math.max(1, Math.floor((cap * graph.nodes.size) / totalElements));
+  const reverseDeps = buildReverseDependencyIndexFromGraph({ cwd, graph });
+  const rankedFiles = rankFilesByReverseDependencyCentrality(reverseDeps);
+  const keptIds = keptNodeIds(rankedFiles, nodeIdsByFile(graph), nodeBudget, cap);
   const nodes = new Map([...graph.nodes].filter(([id]) => keptIds.has(id)));
   const edgeBudget = Math.max(0, cap - nodes.size);
   const edges = graph.edges
     .filter((edge) => keptIds.has(edge.from) && keptIds.has(edge.to))
     .slice(0, edgeBudget);
-  const coverage: ReviewGraphPersistCoverage = {
-    partial: true,
-    cap,
-    totalNodes: graph.nodes.size,
-    totalEdges: graph.edges.length,
-    persistedNodes: nodes.size,
-    persistedEdges: edges.length,
-    totalFiles:
-      options.sourceFileCount ?? graph.persistCoverage?.totalFiles ?? graph.fileNodes.size,
-    persistedFiles: 0,
-    ...includePropertiesWhen(
-      options.sourceFilesTruncated || graph.persistCoverage?.sourceFilesTruncated,
-      () => ({ sourceFilesTruncated: true as const }),
-    ),
-    ...includePropertiesWhen(graph.persistCoverage?.inProgress, () => ({
-      inProgress: true as const,
-    })),
-  };
+  const coverage = cappedCoverage(graph, cap, { nodes: nodes.size, edges: edges.length }, options);
   const capped: ReviewGraph = {
     ...graph,
     nodes,

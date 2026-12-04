@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compile } from "@earendil-works/pi-schema";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { JsonSchema } from "@earendil-works/pi-schema";
 import { registerClaudeTaskTools } from "../src/tasks.ts";
 import {
@@ -10,6 +9,7 @@ import {
   isStringValue,
   parseRuntimeRecord,
 } from "../src/validation.ts";
+import { makeExtensionApi } from "./host-fixtures.ts";
 
 test("primitive guards accept primitives and reject boxed or foreign values", () => {
   assert.equal(isStringValue("a"), true);
@@ -29,7 +29,7 @@ test("primitive guards accept primitives and reject boxed or foreign values", ()
 test("parseRuntimeRecord accepts property bags and rejects arrays, null, functions, primitives", () => {
   const bag = { id: "x", extra: 1 };
   assert.equal(parseRuntimeRecord(bag), bag);
-  const bare = Object.create(null);
+  const bare: unknown = Object.create(null);
   assert.equal(parseRuntimeRecord(bare), bare);
   assert.equal(parseRuntimeRecord([]), undefined);
   assert.equal(parseRuntimeRecord(null), undefined);
@@ -43,13 +43,12 @@ test("parseRuntimeRecord accepts property bags and rejects arrays, null, functio
 
 function registeredParameters(): Map<string, JsonSchema> {
   const registered = new Map<string, JsonSchema>();
-  const pi: Partial<ExtensionAPI> = {
+  const pi = makeExtensionApi({
     registerTool: (tool: { name: string; parameters: JsonSchema }) => {
       registered.set(tool.name, tool.parameters);
     },
-  };
-  // SAFETY: registerClaudeTaskTools only calls registerTool on the API.
-  registerClaudeTaskTools(pi as ExtensionAPI, () =>
+  });
+  registerClaudeTaskTools(pi, () =>
     Promise.reject(new Error("dispatch is not used by schema checks")),
   );
   return registered;

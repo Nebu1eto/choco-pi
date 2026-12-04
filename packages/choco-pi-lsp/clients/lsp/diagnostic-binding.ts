@@ -38,6 +38,14 @@ export interface TouchVerdict {
   inconclusiveReason?: TouchInconclusiveReason;
 }
 
+function inconclusiveReasonFor(
+  notifyTimedOut: boolean,
+  diagnosticsTimedOut: boolean,
+): TouchInconclusiveReason {
+  if (notifyTimedOut && diagnosticsTimedOut) return "mixed";
+  return notifyTimedOut ? "notify-write" : "diagnostics-wait";
+}
+
 export function resolveTouchVerdict(input: TouchVerdictInput): TouchVerdict {
   const notifyIds = [...new Set(input.primaryNotifyWriteTimedOutServerIds)];
   const waitIds = input.diagnosticsTimedOut
@@ -47,12 +55,7 @@ export function resolveTouchVerdict(input: TouchVerdictInput): TouchVerdict {
     return { inconclusive: false };
   }
   const serverIds = [...new Set([...notifyIds, ...waitIds])];
-  const reason: TouchInconclusiveReason =
-    notifyIds.length > 0 && input.diagnosticsTimedOut
-      ? "mixed"
-      : notifyIds.length > 0
-        ? "notify-write"
-        : "diagnostics-wait";
+  const reason = inconclusiveReasonFor(notifyIds.length > 0, input.diagnosticsTimedOut);
   return {
     inconclusive: true,
     ...(serverIds.length > 0 && { inconclusiveServerIds: serverIds }),

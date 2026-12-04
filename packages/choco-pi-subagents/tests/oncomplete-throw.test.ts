@@ -13,6 +13,7 @@ import {
   type Deferred,
   type RunResult,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const background = { description: "oncomplete throw", isBackground: true, isolated: true };
 
@@ -30,8 +31,10 @@ function throwingHarness(throwFor: Set<string>) {
       runs.push(run);
       return run.promise;
     },
-    async resumeAgent() {
-      throw new Error("unexpected resume");
+    resumeAgent() {
+      return promiseFrom(() => {
+        throw new Error("unexpected resume");
+      });
     },
   };
   const manager = new AgentManager(
@@ -55,7 +58,7 @@ interface UnhandledCapture {
 function captureUnhandled(): UnhandledCapture {
   const reasons: string[] = [];
   const listener = (reason: Error | string) => {
-    reasons.push(reason instanceof Error ? reason.message : String(reason));
+    reasons.push(reason instanceof Error ? reason.message : reason);
   };
   process.on("unhandledRejection", listener);
   return { reasons, remove: () => process.off("unhandledRejection", listener) };
@@ -67,7 +70,9 @@ function countFor(completions: Completion[], id: string): number {
 
 test("a throwing onComplete on the spawn .catch path still drains the queue", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session: AgentSession = await env.childSession();
   const throwFor = new Set<string>();
   const { manager, runs, completions } = throwingHarness(throwFor);
@@ -103,7 +108,9 @@ test("a throwing onComplete on the spawn .catch path still drains the queue", as
 
 test("a throwing onComplete in drainQueue's provider refusal keeps draining", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session: AgentSession = await env.childSession();
   const throwFor = new Set<string>();
   const { manager, runs, completions } = throwingHarness(throwFor);
@@ -143,6 +150,34 @@ test("a throwing onComplete in drainQueue's provider refusal keeps draining", as
     assert.deepEqual(unhandled.reasons, [], "no unhandled rejection after drain");
   } finally {
     unhandled.remove();
+    manager.dispose();
+    cleanupProviders();
+  }
+});
+
+test("a foreground run whose runner rejects settles once as a consumed error", async (t) => {
+  const env = await createUsageLimitEnv();
+  t.after(() => {
+    env.dispose();
+  });
+  const { manager, runs, completions } = throwingHarness(new Set<string>());
+  try {
+    const waited = manager.spawnAndWait(env.pi, env.context(), "implementer", "foreground", {
+      description: "foreground failure",
+      isolated: true,
+    });
+    await flush();
+    assert.equal(runs.length, 1);
+    runs[0].reject(new Error("runner crashed"));
+    const { id, record } = await waited;
+
+    assert.equal(record.status, "error");
+    assert.equal(record.error, "runner crashed");
+    assert.equal(record.resultConsumed, true, "a foreground result is consumed by its caller");
+    assert.equal(record.consumedResultGeneration, record.resultGeneration);
+    assert.equal(countFor(completions, id), 1, "the failed run completes exactly once");
+    assert.equal(manager.getRecord(id)?.status, "error");
+  } finally {
     manager.dispose();
     cleanupProviders();
   }

@@ -7,7 +7,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isJsonObject, isString, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString } from "../src/json.ts";
 import { resolveMacosHelperAppPath } from "../src/platform/macos/helper-path.ts";
 import {
   helperSourceHash,
@@ -55,7 +55,7 @@ function normalizeArch(arch: string): HelperArch {
 }
 
 async function packageVersion(): Promise<string> {
-  const packageJson: JsonValue = JSON.parse(await fs.readFile(packageJsonPath, "utf8"));
+  const packageJson: unknown = JSON.parse(await fs.readFile(packageJsonPath, "utf8"));
   const version = isJsonObject(packageJson) ? packageJson.version : undefined;
   if (!isString(version) || version.length === 0) {
     throw new Error(`Could not read package version from ${packageJsonPath}.`);
@@ -108,8 +108,8 @@ export function parseCodeSigningIdentities(
 ): string[] {
   return output
     .split("\n")
-    .map((line) => line.match(/^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"/i))
-    .filter((match): match is RegExpMatchArray => match?.[2] === commonName)
+    .map((line) => /^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"/i.exec(line))
+    .filter((match): match is RegExpExecArray => match?.[2] === commonName)
     .map((match) => match[1].toUpperCase());
 }
 
@@ -191,11 +191,98 @@ async function ensureLocalSigningIdentity(): Promise<string | undefined> {
   const keychain = await loginKeychainPath();
   if (!keychain) return undefined;
 
-  return await ensureIdentityOnce(
-    findLocalSigningIdentity,
-    createLocalSigningIdentity,
-    (callback) => withDirectoryLock(localSigningLockPath, callback),
+  return ensureIdentityOnce(findLocalSigningIdentity, createLocalSigningIdentity, (callback) =>
+    withDirectoryLock(localSigningLockPath, callback),
   );
+}
+
+interface SigningFiles {
+  configPath: string;
+  keyPath: string;
+  certPath: string;
+  p12Path: string;
+}
+
+function signingFiles(tempDir: string): SigningFiles {
+  return {
+    configPath: path.join(tempDir, "req.cnf"),
+    keyPath: path.join(tempDir, "key.pem"),
+    certPath: path.join(tempDir, "cert.pem"),
+    p12Path: path.join(tempDir, "id.p12"),
+  };
+}
+
+async function writeCertificateRequestConfig(configPath: string): Promise<void> {
+  await fs.writeFile(
+    configPath,
+    [
+      "[req]",
+      "distinguished_name=dn",
+      "x509_extensions=ext",
+      "prompt=no",
+      "[dn]",
+      `CN=${localCodeSignCommonName}`,
+      "[ext]",
+      "basicConstraints=critical,CA:FALSE",
+      "keyUsage=critical,digitalSignature",
+      "extendedKeyUsage=critical,codeSigning",
+      "",
+    ].join("\n"),
+  );
+}
+
+async function generateSelfSignedCertificate(files: SigningFiles): Promise<void> {
+  await execFile("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-keyout",
+    files.keyPath,
+    "-out",
+    files.certPath,
+    "-days",
+    "3650",
+    "-nodes",
+    "-config",
+    files.configPath,
+  ]);
+}
+
+async function exportPkcs12(files: SigningFiles, password: string, legacy: boolean): Promise<void> {
+  await execFile("openssl", [
+    "pkcs12",
+    "-export",
+    ...(legacy ? ["-legacy"] : []),
+    "-inkey",
+    files.keyPath,
+    "-in",
+    files.certPath,
+    "-out",
+    files.p12Path,
+    "-passout",
+    `pass:${password}`,
+    "-name",
+    localCodeSignCommonName,
+  ]);
+}
+
+async function importSigningIdentity(
+  files: SigningFiles,
+  keychain: string,
+  password: string,
+): Promise<void> {
+  await execFile("security", [
+    "import",
+    files.p12Path,
+    "-k",
+    keychain,
+    "-P",
+    password,
+    "-A",
+    "-T",
+    "/usr/bin/codesign",
+  ]);
 }
 
 async function createLocalSigningIdentity(): Promise<string | undefined> {
@@ -204,82 +291,13 @@ async function createLocalSigningIdentity(): Promise<string | undefined> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-computer-use-signing-"));
   const password = `pi-computer-use-local-${process.pid}-${Date.now()}`;
   try {
-    const configPath = path.join(tempDir, "req.cnf");
-    await fs.writeFile(
-      configPath,
-      [
-        "[req]",
-        "distinguished_name=dn",
-        "x509_extensions=ext",
-        "prompt=no",
-        "[dn]",
-        `CN=${localCodeSignCommonName}`,
-        "[ext]",
-        "basicConstraints=critical,CA:FALSE",
-        "keyUsage=critical,digitalSignature",
-        "extendedKeyUsage=critical,codeSigning",
-        "",
-      ].join("\n"),
-    );
-    const keyPath = path.join(tempDir, "key.pem");
-    const certPath = path.join(tempDir, "cert.pem");
-    const p12Path = path.join(tempDir, "id.p12");
-    await execFile("openssl", [
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-keyout",
-      keyPath,
-      "-out",
-      certPath,
-      "-days",
-      "3650",
-      "-nodes",
-      "-config",
-      configPath,
-    ]);
-    await execFile("openssl", [
-      "pkcs12",
-      "-export",
-      "-legacy",
-      "-inkey",
-      keyPath,
-      "-in",
-      certPath,
-      "-out",
-      p12Path,
-      "-passout",
-      `pass:${password}`,
-      "-name",
-      localCodeSignCommonName,
-    ]).catch(async () => {
-      await execFile("openssl", [
-        "pkcs12",
-        "-export",
-        "-inkey",
-        keyPath,
-        "-in",
-        certPath,
-        "-out",
-        p12Path,
-        "-passout",
-        `pass:${password}`,
-        "-name",
-        localCodeSignCommonName,
-      ]);
+    const files = signingFiles(tempDir);
+    await writeCertificateRequestConfig(files.configPath);
+    await generateSelfSignedCertificate(files);
+    await exportPkcs12(files, password, true).catch(async () => {
+      await exportPkcs12(files, password, false);
     });
-    await execFile("security", [
-      "import",
-      p12Path,
-      "-k",
-      keychain,
-      "-P",
-      password,
-      "-A",
-      "-T",
-      "/usr/bin/codesign",
-    ]);
+    await importSigningIdentity(files, keychain, password);
     const identity = await findLocalSigningIdentity();
     if (!identity)
       throw new Error("Imported local signing certificate is not a valid code-signing identity.");
@@ -340,8 +358,10 @@ async function helperHasAdhocSignature(): Promise<boolean> {
     });
     output = `${result.stdout}\n${result.stderr}`;
   } catch (error) {
-    const stdout = error instanceof Error && "stdout" in error ? String(error.stdout ?? "") : "";
-    const stderr = error instanceof Error && "stderr" in error ? String(error.stderr ?? "") : "";
+    const stdout =
+      error instanceof Error && "stdout" in error && isString(error.stdout) ? error.stdout : "";
+    const stderr =
+      error instanceof Error && "stderr" in error && isString(error.stderr) ? error.stderr : "";
     output = `${stdout}\n${stderr}`;
   }
   return /Signature=adhoc/i.test(output);

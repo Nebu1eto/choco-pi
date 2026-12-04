@@ -9,13 +9,20 @@ import {
 } from "../src/child-session-cleanup.ts";
 import { publishTerminalResult } from "../src/result-read.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { createModellessSession, modellessHost, type SdkHost } from "./sdk-fixture.ts";
 
-function sessionFixture(sessionId: string, dispose: () => void = () => {}): AgentSession {
-  // SAFETY: AgentManager disposal uses only sessionManager.getSessionId and dispose from this fixture.
-  return {
-    sessionManager: { getSessionId: () => sessionId },
-    dispose,
-  } as AgentSession;
+async function sessionFixture(
+  sessionId: string,
+  dispose: () => void = () => {},
+): Promise<AgentSession> {
+  const session = await createModellessSession();
+  session.sessionManager.getSessionId = () => sessionId;
+  const disposeSession = session.dispose.bind(session);
+  session.dispose = () => {
+    dispose();
+    disposeSession();
+  };
+  return session;
 }
 
 type CleanupFixture =
@@ -36,7 +43,7 @@ const setShellManager = (value: CleanupFixture) => setCleanupCandidate(SHELL_MAN
 const setCodexCleanup = (value: CleanupFixture) =>
   setCleanupCandidate(CODEX_TRANSPORT_CLEANUP_SYMBOL, value);
 
-function addCompletedRecord(manager: AgentManager, session: AgentSession): string {
+function addCompletedRecord(manager: AgentManager, session: AgentSession, host: SdkHost): string {
   Object.defineProperty(manager, "startAgent", {
     configurable: true,
     value: (_id: string, record: AgentRecord) => {
@@ -47,14 +54,14 @@ function addCompletedRecord(manager: AgentManager, session: AgentSession): strin
       record.promise = Promise.resolve("");
     },
   });
-  // SAFETY: The patched startAgent does not observe the placeholder host objects.
-  return manager.spawn({} as never, {} as never, "general-purpose", "done", {
+  return manager.spawn(host.pi, host.ctx, "general-purpose", "done", {
     description: "done",
     isBackground: false,
   });
 }
 
-test("disposeSettledRecord removes only settled records through the cleanup bridge", () => {
+test("disposeSettledRecord removes only settled records through the cleanup bridge", async (t) => {
+  const host = await modellessHost(t);
   const events: string[] = [];
   const restoreCodex = setCodexCleanup({
     cleanupOwner: (ownerId: string) => {
@@ -66,21 +73,24 @@ test("disposeSettledRecord removes only settled records through the cleanup brid
   try {
     const settledId = addCompletedRecord(
       manager,
-      sessionFixture("child-settled", () => events.push("dispose:settled")),
+      await sessionFixture("child-settled", () => events.push("dispose:settled")),
+      host,
     );
     assert.equal(manager.disposeSettledRecord(settledId), true);
     assert.deepEqual(events, ["codex:child-settled", "dispose:settled"]);
 
+    const unsettledSession = await sessionFixture("child-unsettled", () =>
+      events.push("dispose:unsettled"),
+    );
     Object.defineProperty(manager, "startAgent", {
       configurable: true,
       value: (_id: string, record: AgentRecord) => {
         record.status = "completed";
-        record.session = sessionFixture("child-unsettled", () => events.push("dispose:unsettled"));
+        record.session = unsettledSession;
         record.promise = new Promise(() => {});
       },
     });
-    // SAFETY: The patched startAgent above never observes the placeholder host objects.
-    const unsettledId = manager.spawn({} as never, {} as never, "general-purpose", "pending", {
+    const unsettledId = manager.spawn(host.pi, host.ctx, "general-purpose", "pending", {
       description: "pending",
       isBackground: false,
     });
@@ -106,11 +116,15 @@ test("cleanup bridge ignores missing and malformed registries", () => {
     },
   };
   try {
-    assert.doesNotThrow(() => cleanupChildSessionOwner(session));
+    assert.doesNotThrow(() => {
+      cleanupChildSessionOwner(session);
+    });
     for (const malformed of [null, {}, { cleanupOwner: "not callable" }]) {
       Reflect.set(globalThis, SHELL_MANAGER_SYMBOL, malformed);
       Reflect.set(globalThis, CODEX_TRANSPORT_CLEANUP_SYMBOL, malformed);
-      assert.doesNotThrow(() => cleanupChildSessionOwner(session));
+      assert.doesNotThrow(() => {
+        cleanupChildSessionOwner(session);
+      });
     }
     assert.equal(sessionIdReads, 0);
   } finally {
@@ -131,7 +145,7 @@ test("cleanup bridge contains one rejection and still calls the other candidate"
     },
   });
   try {
-    cleanupChildSessionOwner(sessionFixture("child-rejection"));
+    cleanupChildSessionOwner(await sessionFixture("child-rejection"));
     assert.deepEqual(calls, ["child-rejection"]);
     await new Promise<void>((resolve) => setImmediate(resolve));
   } finally {
@@ -140,7 +154,8 @@ test("cleanup bridge contains one rejection and still calls the other candidate"
   }
 });
 
-test("removeRecord eviction starts both child cleanups before disposing without waiting", () => {
+test("removeRecord eviction starts both child cleanups before disposing without waiting", async (t) => {
+  const host = await modellessHost(t);
   const events: string[] = [];
   const restoreShell = setShellManager({
     cleanupOwner: (ownerId: string) => {
@@ -158,7 +173,8 @@ test("removeRecord eviction starts both child cleanups before disposing without 
   try {
     addCompletedRecord(
       manager,
-      sessionFixture("child-evicted", () => events.push("dispose")),
+      await sessionFixture("child-evicted", () => events.push("dispose")),
+      host,
     );
     manager.clearCompleted();
     assert.deepEqual(events, ["shell:child-evicted", "codex:child-evicted", "dispose"]);
@@ -169,7 +185,8 @@ test("removeRecord eviction starts both child cleanups before disposing without 
   }
 });
 
-test("whole-manager disposal still invokes Codex cleanup when the shell registry is malformed", () => {
+test("whole-manager disposal still invokes Codex cleanup when the shell registry is malformed", async (t) => {
+  const host = await modellessHost(t);
   const events: string[] = [];
   const restoreShell = setShellManager({ cleanupOwner: "malformed" });
   const restoreCodex = setCodexCleanup({
@@ -182,7 +199,8 @@ test("whole-manager disposal still invokes Codex cleanup when the shell registry
   try {
     addCompletedRecord(
       manager,
-      sessionFixture("child-manager", () => events.push("dispose")),
+      await sessionFixture("child-manager", () => events.push("dispose")),
+      host,
     );
     manager.dispose();
     assert.deepEqual(events, ["codex:child-manager", "dispose"]);

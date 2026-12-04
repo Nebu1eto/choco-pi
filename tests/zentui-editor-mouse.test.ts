@@ -86,10 +86,16 @@ test(
     const seen: TuiMouseEvent[] = [];
     const base = {
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
-      handleInput: (data: string) => inner.handleInput(data),
+      invalidate: () => {
+        inner.invalidate();
+      },
+      handleInput: (data: string) => {
+        inner.handleInput(data);
+      },
       getText: () => inner.getText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getCursor: () => inner.getCursor(),
     };
     const editor = make.wrapped(base);

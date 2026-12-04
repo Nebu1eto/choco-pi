@@ -51,13 +51,15 @@ export function captureHostIdentity(input: {
   };
 }
 
-export async function readImportedSdkVersion(): Promise<RuntimeVersionObservation> {
-  return {
-    source: "imported-sdk",
-    version: VERSION,
-    path: getPackageDir(),
-    authoritative: true,
-  };
+export function readImportedSdkVersion(): Promise<RuntimeVersionObservation> {
+  return new Promise((resolve) => {
+    resolve({
+      source: "imported-sdk",
+      version: VERSION,
+      path: getPackageDir(),
+      authoritative: true,
+    });
+  });
 }
 
 export async function probeLauncherVersion(options: {
@@ -67,7 +69,9 @@ export async function probeLauncherVersion(options: {
   signal?: AbortSignal;
   env?: Readonly<Record<string, string | undefined>>;
 }): Promise<RuntimeVersionObservation> {
-  const executable = options.executable ?? ((options.env ?? process.env).CHOCO_PI_LAUNCHER || "pi");
+  const launcher = (options.env ?? process.env).CHOCO_PI_LAUNCHER;
+  const executable =
+    options.executable ?? (launcher === undefined || launcher === "" ? "pi" : launcher);
   try {
     const result = await options.runCommand(executable, ["--version"], {
       signal: options.signal,
@@ -120,24 +124,23 @@ function parseVersion(value: string): Semver | undefined {
   };
 }
 
+function compareIdentifiers(a: string, b: string): -1 | 1 {
+  const aNumeric = /^\d+$/.test(a);
+  const bNumeric = /^\d+$/.test(b);
+  if (aNumeric && bNumeric && a.length !== b.length) return a.length < b.length ? -1 : 1;
+  if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+  return a < b ? -1 : 1;
+}
+
 function comparePrerelease(left: readonly string[], right: readonly string[]): -1 | 0 | 1 {
-  if (left.length === 0 || right.length === 0) {
-    if (left.length === right.length) return 0;
-    return left.length === 0 ? 1 : -1;
-  }
+  if (left.length === 0 && right.length === 0) return 0;
+  if (left.length === 0) return 1;
+  if (right.length === 0) return -1;
   for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
     const a = left[index];
     const b = right[index];
     if (a === undefined || b === undefined) return a === undefined ? -1 : 1;
-    if (a === b) continue;
-    const aNumeric = /^\d+$/.test(a);
-    const bNumeric = /^\d+$/.test(b);
-    if (aNumeric && bNumeric) {
-      if (a.length !== b.length) return a.length < b.length ? -1 : 1;
-      return a < b ? -1 : 1;
-    }
-    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
-    return a < b ? -1 : 1;
+    if (a !== b) return compareIdentifiers(a, b);
   }
   return 0;
 }

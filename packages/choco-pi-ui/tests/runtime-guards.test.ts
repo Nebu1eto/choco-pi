@@ -10,7 +10,6 @@ import {
   isObjectValue,
   isString,
   isSymbol,
-  parseBoundaryValue,
 } from "../extensions/zentui/runtime-values.ts";
 
 const KEY = Symbol.for("pi-subagents:manager");
@@ -29,17 +28,22 @@ function withRegistry(value: FakeRegistry | undefined, body: () => void): void {
 }
 
 test("zentui runtime-value primitives accept raw values and reject boxed wrappers", () => {
-  assert.ok(isString("a") && !isString(Object("a")) && !isString(1));
-  assert.ok(isBoolean(true) && isBoolean(false) && !isBoolean(Object(true)) && !isBoolean(0));
-  assert.ok(isBigInt(1n) && !isBigInt(Object(1n)) && !isBigInt(1));
+  const boxedString: unknown = Object("a");
+  const boxedBoolean: unknown = Object(true);
+  const boxedBigInt: unknown = Object(1n);
+  assert.ok(isString("a") && !isString(boxedString) && !isString(1));
+  assert.ok(isBoolean(true) && isBoolean(false) && !isBoolean(boxedBoolean) && !isBoolean(0));
+  assert.ok(isBigInt(1n) && !isBigInt(boxedBigInt) && !isBigInt(1));
   const symbol = Symbol("s");
-  assert.ok(isSymbol(symbol) && !isSymbol(Object(symbol)) && !isSymbol("s"));
+  const boxedSymbol: unknown = Object(symbol);
+  assert.ok(isSymbol(symbol) && !isSymbol(boxedSymbol) && !isSymbol("s"));
   assert.ok(isCallable(() => 1) && !isCallable({}));
 });
 
 test("zentui isNumber admits NaN and infinities but not boxed or numeric strings", () => {
   for (const n of [0, -0, 1.5, Number.NaN, Infinity, -Infinity]) assert.ok(isNumber(n));
-  assert.ok(!isNumber(Object(1)) && !isNumber("1") && !isNumber(1n));
+  const boxedNumber: unknown = Object(1);
+  assert.ok(!isNumber(boxedNumber) && !isNumber("1") && !isNumber(1n));
 });
 
 test("zentui object/boundary guards keep their shallow behaviour", () => {
@@ -48,7 +52,6 @@ test("zentui object/boundary guards keep their shallow behaviour", () => {
   for (const v of [undefined, null, 1, "s", true, 1n, Symbol("x"), [], {}, () => 1]) {
     assert.ok(isBoundaryValue(v));
   }
-  assert.equal(parseBoundaryValue("x"), "x");
 });
 
 test("inSubagentChildLoad accepts open registries and rejects malformed ones", () => {
@@ -67,7 +70,11 @@ test("inSubagentChildLoad accepts open registries and rejects malformed ones", (
     { isChildSessionContext: null },
   ];
   for (const bad of malformed) {
-    withRegistry(bad, () => assert.equal(inSubagentChildLoad(), false));
+    withRegistry(bad, () => {
+      assert.equal(inSubagentChildLoad(), false);
+    });
   }
-  withRegistry(undefined, () => assert.equal(inSubagentChildLoad(), false));
+  withRegistry(undefined, () => {
+    assert.equal(inSubagentChildLoad(), false);
+  });
 });

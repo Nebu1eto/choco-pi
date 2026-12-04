@@ -125,6 +125,176 @@ function verifyLine(
   }
 }
 
+interface DiagnosticMarkRequest {
+  filePath: string;
+  line: number;
+  message: string;
+  disposition: Disposition;
+  rule: string | undefined;
+  tool: string | undefined;
+  reason: string | undefined;
+}
+
+type MarkIdentity = { model?: string; provider?: string };
+
+const DISPOSITION_VERBS = {
+  suppress: (line: number) =>
+    `suppressed (inline choco-pi-lsp-ignore comment written above line ${line})`,
+  defer: () => "deferred for this session",
+  flagged: () => "flagged to fix",
+  "false-positive": () => "marked false-positive",
+} satisfies Record<Disposition, (line: number) => string>;
+
+function isDisposition(value: ProtocolDictionary[string]): value is Disposition {
+  return DISPOSITIONS.some((disposition) => disposition === value);
+}
+
+function optionalString(value: ProtocolDictionary[string]): string | undefined {
+  return isRuntimeString(value) ? value : undefined;
+}
+
+function toolError(text: string) {
+  return { content: [{ type: "text" as const, text }], isError: true, details: {} };
+}
+
+function parseMarkRequest(
+  params: ProtocolDictionary,
+): { request: DiagnosticMarkRequest } | { error: string } {
+  const { file_path: filePath, line, message, disposition } = params;
+  if (
+    !isRuntimeString(filePath) ||
+    !isRuntimeNumber(line) ||
+    !isRuntimeString(message) ||
+    !isDisposition(disposition)
+  ) {
+    return { error: "file_path, line, message, and a valid disposition are required." };
+  }
+  const rule = optionalString(params.rule);
+  if (disposition === "suppress" && !rule) {
+    return {
+      error:
+        "disposition=suppress requires `rule` — the inline choco-pi-lsp-ignore comment names a rule id.",
+    };
+  }
+  return {
+    request: {
+      filePath,
+      line,
+      message,
+      disposition,
+      rule,
+      tool: optionalString(params.tool),
+      reason: optionalString(params.reason),
+    },
+  };
+}
+
+function resolveMarkLine(
+  content: string,
+  absPath: string,
+  request: DiagnosticMarkRequest,
+  cwd: string,
+): { line: number; note?: string } | { error: string } {
+  const refusal = (detail: string) =>
+    `Refusing to suppress at ${path.relative(cwd, absPath)}:${request.line} — ${detail}`;
+  const suppressing = request.disposition === "suppress";
+  let verification: LineVerification;
+  try {
+    verification = verifyLine(
+      content,
+      absPath,
+      request.tool,
+      request.rule,
+      request.message,
+      request.line,
+    );
+  } catch {
+    if (!suppressing) return { line: request.line };
+    return {
+      error: refusal("could not verify the line; re-run diagnostics_report and retry."),
+    };
+  }
+  if (!("error" in verification)) return { line: verification.line, note: verification.note };
+  if (suppressing) return { error: refusal(verification.error) };
+  return { line: request.line };
+}
+
+async function readMarkTarget(absPath: string): Promise<{ content: string } | { error: string }> {
+  try {
+    return { content: await fs.readFile(absPath, "utf-8") };
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    return { error: `Could not read ${absPath}: ${detail}` };
+  }
+}
+
+async function writeSuppressComment(
+  content: string,
+  absPath: string,
+  line: number,
+  rule: string,
+): Promise<string | undefined> {
+  let updated: string;
+  try {
+    updated = insertSuppressComment(content, absPath, line, rule);
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+  await fs.writeFile(absPath, updated, "utf-8");
+  return undefined;
+}
+
+async function markDiagnostic(
+  cwd: string,
+  request: DiagnosticMarkRequest,
+  getIdentity: (() => MarkIdentity) | undefined,
+) {
+  const absPath = path.isAbsolute(request.filePath)
+    ? request.filePath
+    : path.resolve(cwd, request.filePath);
+  const target = await readMarkTarget(absPath);
+  if ("error" in target) return toolError(target.error);
+  const { content } = target;
+
+  const resolved = resolveMarkLine(content, absPath, request, cwd);
+  if ("error" in resolved) return toolError(resolved.error);
+  const verifiedLine = resolved.line;
+
+  const suppressRule = request.disposition === "suppress" ? request.rule : undefined;
+  if (suppressRule) {
+    const writeError = await writeSuppressComment(content, absPath, verifiedLine, suppressRule);
+    if (writeError !== undefined) return toolError(writeError);
+  }
+
+  const anchor = markDisposition(
+    cwd,
+    {
+      cwd,
+      filePath: absPath,
+      tool: request.tool,
+      rule: request.rule,
+      message: request.message,
+      line: verifiedLine,
+      content,
+    },
+    request.disposition,
+    request.reason,
+    getIdentity?.(),
+  );
+
+  const verb = DISPOSITION_VERBS[request.disposition](verifiedLine);
+  const reanchorSuffix = resolved.note ? ` (${resolved.note})` : "";
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${path.relative(cwd, absPath)}:${verifiedLine} ${verb}.${reanchorSuffix}`,
+      },
+    ],
+    details: { anchor, disposition: request.disposition, line: verifiedLine },
+  };
+}
+
 export function createLensDiagnosticMarkTool(
   getCwd: () => string,
   getIdentity?: () => { model?: string; provider?: string },
@@ -176,157 +346,9 @@ export function createLensDiagnosticMarkTool(
       _onUpdate: RuntimeValue,
       ctx: { cwd?: string },
     ) {
-      const cwd = ctx.cwd ?? getCwd();
-      const filePathArg = params.file_path;
-      const line = params.line;
-      const message = params.message;
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const disposition = params.disposition as Disposition;
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const rule = params.rule as string | undefined;
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const tool = params.tool as string | undefined;
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const reason = params.reason as string | undefined;
-
-      if (
-        !isRuntimeString(filePathArg) ||
-        !isRuntimeNumber(line) ||
-        !isRuntimeString(message) ||
-        // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-        !DISPOSITIONS.includes(disposition as (typeof DISPOSITIONS)[number])
-      ) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "file_path, line, message, and a valid disposition are required.",
-            },
-          ],
-          isError: true,
-          details: {},
-        };
-      }
-      if (disposition === "suppress" && !rule) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "disposition=suppress requires `rule` — the inline choco-pi-lsp-ignore comment names a rule id.",
-            },
-          ],
-          isError: true,
-          details: {},
-        };
-      }
-
-      const absPath = path.isAbsolute(filePathArg) ? filePathArg : path.resolve(cwd, filePathArg);
-
-      let content: string;
-      try {
-        content = await fs.readFile(absPath, "utf-8");
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Could not read ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
-          isError: true,
-          details: {},
-        };
-      }
-
-      let verifiedLine = line;
-      let reanchorNote: string | undefined;
-      try {
-        const verification = verifyLine(content, absPath, tool, rule, message, line);
-        if ("error" in verification) {
-          if (disposition === "suppress") {
-            return {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `Refusing to suppress at ${path.relative(cwd, absPath)}:${line} — ${verification.error}`,
-                },
-              ],
-              isError: true,
-              details: {},
-            };
-          }
-        } else {
-          verifiedLine = verification.line;
-          reanchorNote = verification.note;
-        }
-      } catch {
-        if (disposition === "suppress") {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Refusing to suppress at ${path.relative(cwd, absPath)}:${line} — could not verify the line; re-run diagnostics_report and retry.`,
-              },
-            ],
-            isError: true,
-            details: {},
-          };
-        }
-      }
-
-      if (disposition === "suppress") {
-        let updated: string;
-        try {
-          updated = insertSuppressComment(content, absPath, verifiedLine, rule!);
-        } catch (err) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: err instanceof Error ? err.message : String(err),
-              },
-            ],
-            isError: true,
-            details: {},
-          };
-        }
-        await fs.writeFile(absPath, updated, "utf-8");
-      }
-
-      const anchor = markDisposition(
-        cwd,
-        {
-          cwd,
-          filePath: absPath,
-          tool,
-          rule,
-          message,
-          line: verifiedLine,
-          content,
-        },
-        disposition,
-        reason,
-        getIdentity?.(),
-      );
-
-      const verb =
-        disposition === "suppress"
-          ? `suppressed (inline choco-pi-lsp-ignore comment written above line ${verifiedLine})`
-          : disposition === "defer"
-            ? "deferred for this session"
-            : disposition === "flagged"
-              ? "flagged to fix"
-              : "marked false-positive";
-      const reanchorSuffix = reanchorNote ? ` (${reanchorNote})` : "";
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `${path.relative(cwd, absPath)}:${verifiedLine} ${verb}.${reanchorSuffix}`,
-          },
-        ],
-        details: { anchor, disposition, line: verifiedLine },
-      };
+      const parsed = parseMarkRequest(params);
+      if ("error" in parsed) return toolError(parsed.error);
+      return markDiagnostic(ctx.cwd ?? getCwd(), parsed.request, getIdentity);
     },
   };
 }

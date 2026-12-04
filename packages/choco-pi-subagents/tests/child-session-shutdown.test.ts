@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { emitChildSessionShutdown } from "../src/child-session-cleanup.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 test("emits session_shutdown(quit) to the child's extension runner before disposal", async () => {
   const events: Array<{ type: string; reason: string }> = [];
   await emitChildSessionShutdown({
     extensionRunner: {
       hasHandlers: (event) => event === "session_shutdown",
-      emit: async (event) => {
-        events.push(event);
-      },
+      emit: (event) =>
+        promiseFrom(() => {
+          events.push(event);
+        }),
     },
   });
   assert.deepEqual(events, [{ type: "session_shutdown", reason: "quit" }]);
@@ -20,9 +22,10 @@ test("skips sessions without handlers and swallows handler failures", async () =
   const skipped = emitChildSessionShutdown({
     extensionRunner: {
       hasHandlers: () => false,
-      emit: async () => {
-        emitted++;
-      },
+      emit: () =>
+        promiseFrom(() => {
+          emitted++;
+        }),
     },
   });
   assert.equal(skipped, undefined, "no handlers: synchronous");
@@ -30,9 +33,10 @@ test("skips sessions without handlers and swallows handler failures", async () =
   await emitChildSessionShutdown({
     extensionRunner: {
       hasHandlers: () => true,
-      emit: async () => {
-        throw new Error("handler failed");
-      },
+      emit: () =>
+        promiseFrom(() => {
+          throw new Error("handler failed");
+        }),
     },
   });
   assert.equal(emitChildSessionShutdown({}), undefined, "no runner: synchronous");

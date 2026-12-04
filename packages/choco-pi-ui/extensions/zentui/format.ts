@@ -8,6 +8,7 @@ import type {
   ContextThresholds,
   GitBranchMaxLength,
   PathDisplayMode,
+  PolishedTuiColors,
 } from "./config.ts";
 import type { GitCommitInfo, GitMetricsInfo } from "./git.ts";
 import type { IconMode } from "./icons.ts";
@@ -301,6 +302,18 @@ export function contextColorTier(
   if (percent >= thresholds.error) return "error";
   if (percent >= thresholds.warning) return "warning";
   return "normal";
+}
+
+export function contextTierColor(
+  tier: ContextColorTier,
+  colors: Pick<PolishedTuiColors, "contextError" | "contextWarning" | "contextNormal">,
+): ColorSpec {
+  const colorsByTier = {
+    error: colors.contextError,
+    warning: colors.contextWarning,
+    normal: colors.contextNormal,
+  } satisfies Record<ContextColorTier, ColorSpec>;
+  return colorsByTier[tier];
 }
 
 export function buildContextGauge(percent: number, width = 10, ascii = false): string {

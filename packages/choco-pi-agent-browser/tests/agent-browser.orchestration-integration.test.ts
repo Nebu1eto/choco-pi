@@ -7,6 +7,7 @@ import {
 } from "../extensions/agent-browser/lib/orchestration/browser-run/process-output.ts";
 import type { AgentBrowserProcessResult } from "../extensions/agent-browser/lib/orchestration/browser-run/types.ts";
 import type { RuntimeValue } from "../extensions/agent-browser/lib/parsing.ts";
+import { formatAsStringConversion } from "../extensions/agent-browser/lib/results/text.ts";
 import { extractRefSnapshotFromData } from "../extensions/agent-browser/lib/session-page-state.ts";
 import {
   SnapshotRevisionStore,
@@ -95,8 +96,8 @@ test("production option identity normalizes aliases and equals forms", () => {
 
 test("production normalization publishes full, delta, and unchanged refs", async () => {
   const store = new SnapshotRevisionStore();
-  const runRefresh = async () => processResult();
-  const parseRefresh = async () => ({ envelope: { success: true, data: full() } });
+  const runRefresh = () => Promise.resolve(processResult());
+  const parseRefresh = () => Promise.resolve({ envelope: { success: true, data: full() } });
   const normalize = (data: RuntimeValue) =>
     normalizeSnapshotEnvelopeForBrowserRun({
       context,
@@ -139,9 +140,9 @@ test("production normalization retains legacy snapshot refs", async () => {
       },
     },
     isCurrent: () => true,
-    parseRefresh: async () => ({ envelope: undefined }),
+    parseRefresh: () => Promise.resolve({ envelope: undefined }),
     refreshArgs: [],
-    runRefresh: async () => processResult(),
+    runRefresh: () => Promise.resolve(processResult()),
     store: new SnapshotRevisionStore(),
   });
   assert.equal(extractRefSnapshotFromData(envelope.data)?.refs?.e1?.name, "Legacy");
@@ -156,11 +157,11 @@ test("missing baseline performs one read-only refresh and never replays mutation
       data: { origin: context.url, snapshot: { baseRevision: 4, kind: "unchanged", revision: 5 } },
     },
     isCurrent: () => true,
-    parseRefresh: async () => ({ envelope: { success: true, data: full(5) } }),
+    parseRefresh: () => Promise.resolve({ envelope: { success: true, data: full(5) } }),
     refreshArgs: ["--session", context.session, "snapshot", "--delta", "--full"],
-    runRefresh: async (args) => {
+    runRefresh: (args) => {
       calls.push(args);
-      return processResult();
+      return Promise.resolve(processResult());
     },
     store: new SnapshotRevisionStore(),
   });
@@ -179,11 +180,11 @@ test("owner invalidation during refresh discards parsed data and cannot repopula
       data: { origin: context.url, snapshot: { baseRevision: 1, kind: "unchanged", revision: 2 } },
     },
     isCurrent: () => current,
-    parseRefresh: async () => ({ envelope: { success: true, data: full() } }),
+    parseRefresh: () => Promise.resolve({ envelope: { success: true, data: full() } }),
     refreshArgs: ["snapshot", "--delta", "--full"],
-    runRefresh: async () => {
+    runRefresh: () => {
       current = false;
-      return processResult();
+      return Promise.resolve(processResult());
     },
     store,
   });
@@ -208,12 +209,12 @@ test("owner invalidation during refresh parsing discards data before cache publi
       data: { origin: context.url, snapshot: { baseRevision: 1, kind: "unchanged", revision: 2 } },
     },
     isCurrent: () => current,
-    parseRefresh: async () => {
+    parseRefresh: () => {
       current = false;
-      return { envelope: { success: true, data: full() } };
+      return Promise.resolve({ envelope: { success: true, data: full() } });
     },
     refreshArgs: ["snapshot", "--delta", "--full"],
-    runRefresh: async () => processResult(),
+    runRefresh: () => Promise.resolve(processResult()),
     store,
   });
   assert.equal(envelope.success, false);
@@ -232,13 +233,13 @@ test("unrecognized snapshot contracts cannot become zero-ref successes", async (
     context,
     envelope: { success: true, data: { origin: context.url, snapshot: { kind: "future" } } },
     isCurrent: () => true,
-    parseRefresh: async () => ({ envelope: undefined }),
+    parseRefresh: () => Promise.resolve({ envelope: undefined }),
     refreshArgs: [],
-    runRefresh: async () => processResult(),
+    runRefresh: () => Promise.resolve(processResult()),
     store: new SnapshotRevisionStore(),
   });
   assert.equal(envelope.success, false);
-  assert.match(String(envelope.error ?? ""), /did not match/u);
+  assert.match(formatAsStringConversion(envelope.error ?? ""), /did not match/u);
 });
 
 test("runtime compatibility gate warns for future versions and preserves pinned executable", async () => {
@@ -254,7 +255,7 @@ test("runtime compatibility gate warns for future versions and preserves pinned 
     const profile = await withAgentBrowserExecutableContext(fingerprint, async () => {
       const observed = await probeAgentBrowserCompatibility({
         fingerprint,
-        runVersion: async () => processResult("agent-browser 1.0.0"),
+        runVersion: () => Promise.resolve(processResult("agent-browser 1.0.0")),
       });
       process.env.PATH = "/changed-after-probe";
       assert.equal(getAgentBrowserExecutableContext()?.realPath, fingerprint.realPath);
@@ -271,14 +272,15 @@ test("runtime compatibility gate warns for future versions and preserves pinned 
 test("script sandbox starts under Node permissions and dispatches before completion", async () => {
   const run = await runAgentBrowserScript({
     code: 'const result = await browser({ args: ["get", "title"] }); emit(result.summary);',
-    dispatch: async () => ({
-      data: { title: "Fixture" },
-      ok: true,
-      resultCategory: "success",
-      successCategory: "inspection",
-      summary: "Fixture",
-      text: "Fixture",
-    }),
+    dispatch: () =>
+      Promise.resolve({
+        data: { title: "Fixture" },
+        ok: true,
+        resultCategory: "success",
+        successCategory: "inspection",
+        summary: "Fixture",
+        text: "Fixture",
+      }),
     timeoutMs: 5_000,
   });
   assert.equal(run.ok, true);
@@ -290,7 +292,7 @@ test("script failures surface the typed diagnostic to the script and the final t
   const run = await runAgentBrowserScript({
     code: 'const result = await browser({ args: ["get", "title"] }); emit({ ok: result.ok, code: result.diagnostic?.code });',
     dispatch: async ({ args }) =>
-      await buildScriptBrowserEnvelope(
+      buildScriptBrowserEnvelope(
         buildValidationFailureResult({
           kind: "invalid",
           redactedArgs: args,

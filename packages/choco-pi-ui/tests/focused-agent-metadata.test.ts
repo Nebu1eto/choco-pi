@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { compile, obj, str, type Static } from "@earendil-works/pi-schema";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { ZentuiConfig } from "../extensions/zentui/config.ts";
+import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 const FOCUSED_AGENT_RUNTIME_SYMBOL = Symbol.for("choco-pi.subagents.focused-agent-runtime");
 
@@ -24,11 +26,34 @@ interface FocusedAgentRuntimeRegistry {
   [FOCUSED_AGENT_RUNTIME_SYMBOL]?: FocusedAgentRuntimeSource;
 }
 
+const EditableEditorConfigSchema = obj(
+  {
+    components: obj(
+      {
+        editor: obj(
+          {
+            styles: obj(
+              { opencode: obj({ metadataFormat: str() }, { open: true }) },
+              { open: true },
+            ),
+          },
+          { open: true },
+        ),
+      },
+      { open: true },
+    ),
+  },
+  { open: true },
+);
+const isEditableEditorConfig = compile(EditableEditorConfigSchema).check;
+
+type EditableEditorConfig = Static<typeof EditableEditorConfigSchema>;
+
 type EditorFrameInput = {
   width: number;
   editorLines: string[];
-  uiTheme: Theme;
-  config: ZentuiConfig;
+  uiTheme: Pick<Theme, "fg" | "bold">;
+  config: EditableEditorConfig;
   modelMeta: {
     modelLabel: string;
     modelId: string;
@@ -43,46 +68,31 @@ type UiModule = {
   renderPolishedEditorFrame: (input: EditorFrameInput) => string[];
 };
 
-type ConfigModule = {
-  defaultConfig: ZentuiConfig;
-};
-
-type ZentuiBuildModule = {
-  loadZentuiModule: (file: string) => Promise<UiModule | ConfigModule>;
-  SKIP_WITHOUT_ZENTUI: false | string;
-};
-
-async function loadZentuiBuild(): Promise<ZentuiBuildModule> {
-  const buildModuleUrl = new URL("../../../tests/zentui-build.ts", import.meta.url);
-  // SAFETY: The repository helper exports the loader and skip marker declared above.
-  return (await import(buildModuleUrl.href)) as ZentuiBuildModule;
+function isUiModule(module: ZentuiModuleRecord): module is ZentuiModuleRecord & UiModule {
+  return exportsFunctions(module, ["renderPolishedEditorFrame"]);
 }
 
 function runtimeRegistry(): typeof globalThis & FocusedAgentRuntimeRegistry {
   // SAFETY: This test writes only the independently declared optional seam slot.
-  return globalThis as typeof globalThis & FocusedAgentRuntimeRegistry;
+  return globalThis;
 }
 
 test("focused runtime overrides editor metadata and an empty seam preserves the main runtime", async (t) => {
-  const { loadZentuiModule, SKIP_WITHOUT_ZENTUI } = await loadZentuiBuild();
   if (SKIP_WITHOUT_ZENTUI) {
     t.skip(SKIP_WITHOUT_ZENTUI);
     return;
   }
   const uiModule = await loadZentuiModule("ui.js");
-  const configModule = await loadZentuiModule("config.js");
-  // SAFETY: The compiled modules export the two shapes declared above.
-  const { renderPolishedEditorFrame } = uiModule as UiModule;
-  // SAFETY: config.js exports the package's complete default ZentuiConfig.
-  const { defaultConfig } = configModule as ConfigModule;
-  const config = structuredClone(defaultConfig);
+  assert.ok(isUiModule(uiModule), "ui.js exports renderPolishedEditorFrame");
+  const { renderPolishedEditorFrame } = uiModule;
+  const config = structuredClone((await loadZentuiModule("config.js")).defaultConfig);
+  assert.ok(isEditableEditorConfig(config), "config.js exports an editable default config");
   config.components.editor.styles.opencode.metadataFormat = "$model  $provider  $thinking";
   const themeFixture = {
     fg: (_role: string, text: string) => text,
     bold: (text: string) => text,
   };
-  // SAFETY: The frame path exercised here calls only fg and bold on the theme.
-  const uiTheme = themeFixture as Theme;
+  const uiTheme = themeFixture;
   const registry = runtimeRegistry();
   t.after(() => {
     delete registry[FOCUSED_AGENT_RUNTIME_SYMBOL];

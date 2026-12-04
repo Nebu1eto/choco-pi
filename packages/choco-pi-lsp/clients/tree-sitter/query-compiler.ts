@@ -11,6 +11,7 @@ import {
 } from "./internals.ts";
 import { dbg } from "./runtime.ts";
 import {
+  type CompiledQueryEntry,
   QUERY_BATCH_MAX_LOAD_FAILURES,
   type GetInlinePatternResultContract,
   type PatternToQueryResultContract,
@@ -31,15 +32,14 @@ function queryBatchCacheCap(): number {
   return Number.isSafeInteger(value) && value > 0 ? value : QUERY_BATCH_CACHE_MAX_ENTRIES;
 }
 
-function cacheQuery(core: TreeSitterClientInternals, key: string, value: any): void {
+function cacheQuery(core: TreeSitterClientInternals, key: string, value: CompiledQueryEntry): void {
   core.queryCache.delete(key);
   core.queryCache.set(key, value);
   while (core.queryCache.size > queryCacheCap()) {
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    const oldest = core.queryCache.entries().next().value as [string, any] | undefined;
+    const oldest = core.queryCache.entries().next().value;
     if (!oldest) break;
     core.queryCache.delete(oldest[0]);
-    oldest[1]?.query?.delete?.();
+    oldest[1].query.delete();
   }
 }
 
@@ -51,13 +51,10 @@ function cacheQueryBatch(
   core.queryBatchCache.delete(key);
   core.queryBatchCache.set(key, value);
   while (core.queryBatchCache.size > queryBatchCacheCap()) {
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    const oldest = core.queryBatchCache.entries().next().value as
-      | [string, QueryBatch | null]
-      | undefined;
+    const oldest = core.queryBatchCache.entries().next().value;
     if (!oldest) break;
     core.queryBatchCache.delete(oldest[0]);
-    oldest[1]?.query?.delete?.();
+    oldest[1]?.query.delete();
   }
 }
 
@@ -98,13 +95,12 @@ export async function compileQueryBatch(
     for (const queryDef of queryDefs) {
       let patternCount: number;
       try {
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        const probe = new Query(language as any, queryDef.query);
+        const probe = new Query(language, queryDef.query);
         patternCount = probe.patternCount();
-        probe.delete?.();
+        probe.delete();
       } catch (err) {
         if (core.client.reportWasmAbort(err)) return null;
-        dbg(core, `Batch: skipping ${queryDef.id} for ${languageId}: ${err}`);
+        dbg(core, `Batch: skipping ${queryDef.id} for ${languageId}: ${String(err)}`);
         reportQueryCompileFailure(core, queryDef.id, languageId, err);
         continue;
       }
@@ -121,8 +117,7 @@ export async function compileQueryBatch(
     if (entries.length === 0) return null;
 
     try {
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      const query = new Query(language as any, sources.join("\n"));
+      const query = new Query(language, sources.join("\n"));
       if (query.patternCount() !== ownerOfPattern.length) {
         dbg(
           core,
@@ -133,7 +128,7 @@ export async function compileQueryBatch(
       return { query, entries, ownerOfPattern };
     } catch (err) {
       if (core.client.reportWasmAbort(err)) return null;
-      dbg(core, `Batch compile failed for ${languageId}: ${err}`);
+      dbg(core, `Batch compile failed for ${languageId}: ${String(err)}`);
       return null;
     }
   };
@@ -221,7 +216,7 @@ function getInlinePattern(pattern: string): GetInlinePatternResultContract {
     };
   }
 
-  const simpleMatch = pattern.match(/\$([A-Z_][A-Z0-9_]*)/);
+  const simpleMatch = /\$([A-Z_][A-Z0-9_]*)/.exec(pattern);
   if (simpleMatch) {
     const name = simpleMatch[1];
 
@@ -242,17 +237,12 @@ export async function compileQuery(
   core: TreeSitterClientInternals,
   pattern: string,
   languageId: string,
-): Promise<{
-  query: any;
-  metavars: string[];
-  postFilter?: string;
-  postFilterParams?: unknown;
-} | null> {
+): Promise<CompiledQueryEntry | null> {
   const cacheKey = getQueryCacheKey(pattern, languageId);
 
-  if (core.queryCache.has(cacheKey)) {
+  const cached = core.queryCache.get(cacheKey);
+  if (cached !== undefined) {
     dbg(core, `Query cache hit: ${cacheKey}`);
-    const cached = core.queryCache.get(cacheKey);
     core.queryCache.delete(cacheKey);
     core.queryCache.set(cacheKey, cached);
     return cached;
@@ -275,8 +265,7 @@ export async function compileQuery(
   try {
     const Query = (await loadWebTreeSitter()).Query;
 
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    const query = new Query(language as any, queryStr);
+    const query = new Query(language, queryStr);
     dbg(core, `Query compiled with ${query.patternCount()} patterns`);
 
     const result = { query, metavars, postFilter, postFilterParams };
@@ -284,7 +273,7 @@ export async function compileQuery(
     return result;
   } catch (err) {
     core.client.reportWasmAbort(err);
-    dbg(core, `Query compilation failed: ${err}`);
+    dbg(core, `Query compilation failed: ${String(err)}`);
     return null;
   }
 }
@@ -298,16 +287,11 @@ export async function compileRawQuery(
   postFilter?: string,
 
   postFilterParams?: LspBoundaryValue,
-): Promise<{
-  query: any;
-  metavars: string[];
-  postFilter?: string;
-  postFilterParams?: unknown;
-} | null> {
+): Promise<CompiledQueryEntry | null> {
   const cacheKey = getQueryCacheKey(`raw:${queryId}:${queryStr}`, languageId);
 
-  if (core.queryCache.has(cacheKey)) {
-    const cached = core.queryCache.get(cacheKey);
+  const cached = core.queryCache.get(cacheKey);
+  if (cached !== undefined) {
     core.queryCache.delete(cacheKey);
     core.queryCache.set(cacheKey, cached);
     return cached;
@@ -319,14 +303,13 @@ export async function compileRawQuery(
   try {
     const Query = (await loadWebTreeSitter()).Query;
 
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    const query = new Query(language as any, queryStr);
+    const query = new Query(language, queryStr);
     const result = { query, metavars, postFilter, postFilterParams };
     cacheQuery(core, cacheKey, result);
     return result;
   } catch (err) {
     core.client.reportWasmAbort(err);
-    dbg(core, `Raw query compilation failed (${queryId}): ${err}`);
+    dbg(core, `Raw query compilation failed (${queryId}): ${String(err)}`);
     reportQueryCompileFailure(core, queryId, languageId, err);
     return null;
   }
@@ -347,7 +330,7 @@ function reportQueryCompileFailure(
     message:
       `tree-sitter rule '${ruleId}' failed to compile against '${languageId}' — ` +
       `matches for this rule are silently dropped rather than reported. ` +
-      `Fix the query in the rule definition to re-enable it. (${err})`,
+      `Fix the query in the rule definition to re-enable it. (${String(err)})`,
     metadata: { ruleId },
   });
 }

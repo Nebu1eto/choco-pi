@@ -11,8 +11,67 @@ import { escapeXml } from "./notification-format.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { SubagentsRuntime } from "./runtime.ts";
 
+type WorkflowAdmission = { root: string | undefined; epoch: number };
+
+function stepStatusSummary(result: WorkflowResult): string {
+  const counts = new Map<string, number>();
+  for (const step of result.steps) counts.set(step.status, (counts.get(step.status) ?? 0) + 1);
+  return [...counts].map(([status, count]) => `${count} ${status}`).join(", ");
+}
+
+function workflowNoticeStatus(result: WorkflowResult): NotificationDetails["status"] {
+  if (result.status === "cancelled") return "stopped";
+  const failed = result.status === "error" || result.status === "completed_with_errors";
+  return failed ? "error" : "completed";
+}
+
+function workflowNoticeContent(result: WorkflowResult, summary: string): string {
+  return (
+    `<workflow-notification>\n` +
+    `<workflow-id>${escapeXml(result.workflowId)}</workflow-id>\n` +
+    `<status>${escapeXml(result.status)}</status>\n` +
+    `<summary>Workflow "${escapeXml(result.name)}" ${escapeXml(result.status)}: ${escapeXml(summary)}</summary>\n` +
+    `</workflow-notification>\nUse get_workflow_result for per-step outputs.`
+  );
+}
+
+function sendWorkflowNotice(
+  pi: ExtensionAPI,
+  rt: SubagentsRuntime,
+  result: WorkflowResult,
+  admission: WorkflowAdmission | undefined,
+): void {
+  const summary = stepStatusSummary(result);
+  const workflowTriggerTurn = mayTriggerTurn(
+    admission?.root ?? rt.state.activeRootSessionId,
+    admission?.epoch,
+  );
+  if (workflowTriggerTurn) rt.state.programStatus?.hold.expectWake();
+  pi.sendMessage<NotificationDetails>(
+    {
+      customType: "subagent-notification",
+      content: workflowNoticeContent(result, summary),
+      display: true,
+      details: {
+        id: result.workflowId,
+        description: `Workflow: ${result.name}`,
+        status: workflowNoticeStatus(result),
+        toolUses: 0,
+        turnCount: 0,
+        totalTokens: 0,
+        durationMs: (result.completedAt ?? Date.now()) - result.startedAt,
+        resultPreview: summary,
+      },
+    },
+    {
+      deliverAs: "steer",
+      triggerTurn: workflowTriggerTurn,
+    },
+  );
+}
+
 export function installWorkflowManager(pi: ExtensionAPI, rt: SubagentsRuntime) {
-  const workflowAdmissions = new Map<string, { root: string | undefined; epoch: number }>();
+  const workflowAdmissions = new Map<string, WorkflowAdmission>();
 
   function writeWorkflowJournal(workflowId: string, event: WorkflowJournalEvent): void {
     const root = rt.state.activeRootSessionId;
@@ -36,42 +95,7 @@ export function installWorkflowManager(pi: ExtensionAPI, rt: SubagentsRuntime) {
         markNotified(result.workflowId);
         return;
       }
-      const counts = new Map<string, number>();
-      for (const step of result.steps) counts.set(step.status, (counts.get(step.status) ?? 0) + 1);
-      const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(", ");
-      const cancelled = result.status === "cancelled";
-      const failed = result.status === "error" || result.status === "completed_with_errors";
-      const workflowTriggerTurn = mayTriggerTurn(
-        admission?.root ?? rt.state.activeRootSessionId,
-        admission?.epoch,
-      );
-      if (workflowTriggerTurn) rt.state.programStatus?.hold.expectWake();
-      pi.sendMessage<NotificationDetails>(
-        {
-          customType: "subagent-notification",
-          content:
-            `<workflow-notification>\n` +
-            `<workflow-id>${escapeXml(result.workflowId)}</workflow-id>\n` +
-            `<status>${escapeXml(result.status)}</status>\n` +
-            `<summary>Workflow "${escapeXml(result.name)}" ${escapeXml(result.status)}: ${escapeXml(summary)}</summary>\n` +
-            `</workflow-notification>\nUse get_workflow_result for per-step outputs.`,
-          display: true,
-          details: {
-            id: result.workflowId,
-            description: `Workflow: ${result.name}`,
-            status: cancelled ? "stopped" : failed ? "error" : "completed",
-            toolUses: 0,
-            turnCount: 0,
-            totalTokens: 0,
-            durationMs: (result.completedAt ?? Date.now()) - result.startedAt,
-            resultPreview: summary,
-          },
-        },
-        {
-          deliverAs: "steer",
-          triggerTurn: workflowTriggerTurn,
-        },
-      );
+      sendWorkflowNotice(pi, rt, result, admission);
       markNotified(result.workflowId);
       rt.state.completionDeliveries += 1;
     });

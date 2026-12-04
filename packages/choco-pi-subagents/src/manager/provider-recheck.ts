@@ -100,6 +100,22 @@ export function closureRecheck(
   return recheck;
 }
 
+type RecheckResult = NonNullable<Awaited<ReturnType<typeof recheckWithPolicy>>>;
+
+type ClosureEntry = ReturnType<typeof usageLimitClosuresFor>[number];
+
+type InForceState = NonNullable<RecheckResult["inForce"]>[number];
+
+function latestClosedAt(entries: ClosureEntry[]): number | undefined {
+  let since: number | undefined;
+  for (const { closure } of entries) {
+    if (closure.closedAt !== undefined && (since === undefined || closure.closedAt > since)) {
+      since = closure.closedAt;
+    }
+  }
+  return since;
+}
+
 export async function recheckClosure(
   mgr: ManagerState,
   policy: UsageLimitPolicy,
@@ -107,12 +123,7 @@ export async function recheckClosure(
   modelId: string | undefined,
 ): Promise<void> {
   const before = usageLimitClosuresFor(key, modelId);
-  let since: number | undefined;
-  for (const { closure } of before) {
-    if (closure.closedAt !== undefined && (since === undefined || closure.closedAt > since)) {
-      since = closure.closedAt;
-    }
-  }
+  const since = latestClosedAt(before);
   const result = await recheckWithPolicy(policy, key.providerKey, key.accountId, since, modelId);
   if (mgr.disposed || readUsageLimitPolicy(key.owner) !== policy || result === undefined) return;
   if (closuresRewritten(before, usageLimitClosuresFor(key, modelId))) return;
@@ -120,24 +131,38 @@ export async function recheckClosure(
     for (const entry of before) clearUsageLimitClosure(entry.key);
     return;
   }
-  const inForce = result.inForce ?? [{ scope: result.scope, until: result.until }];
+  applyRecheckedClosures(key, before, result);
+}
+
+function applyRecheckedClosures(
+  key: UsageLimitClosureKey,
+  before: ClosureEntry[],
+  result: RecheckResult,
+): void {
+  const inForce: InForceState[] = result.inForce ?? [{ scope: result.scope, until: result.until }];
   const states = new Map(inForce.map((state) => [scopeKey(state.scope), state]));
-  for (const entry of before) {
-    const state = states.get(scopeKey(entry.key.scope));
-    if (state === undefined) {
-      if (result.inForce !== undefined || entry.key.scope === undefined) {
-        clearUsageLimitClosure(entry.key);
-      }
-      continue;
-    }
-    states.delete(scopeKey(entry.key.scope));
-    confirmUsageLimitClosure(entry.key, state.until, result.detail);
-  }
+  for (const entry of before) reconcileClosure(entry, states, result);
   for (const state of states.values()) {
     const confirmed: UsageLimitClosureKey = { ...key };
     if (state.scope !== undefined) confirmed.scope = state.scope;
     confirmUsageLimitClosure(confirmed, state.until, result.detail);
   }
+}
+
+function reconcileClosure(
+  entry: ClosureEntry,
+  states: Map<string, InForceState>,
+  result: RecheckResult,
+): void {
+  const state = states.get(scopeKey(entry.key.scope));
+  if (state === undefined) {
+    if (result.inForce !== undefined || entry.key.scope === undefined) {
+      clearUsageLimitClosure(entry.key);
+    }
+    return;
+  }
+  states.delete(scopeKey(entry.key.scope));
+  confirmUsageLimitClosure(entry.key, state.until, result.detail);
 }
 
 export function spawnOwner(
@@ -172,32 +197,52 @@ export async function refreshResumeProvider(
   await resumeRecheck(mgr, id, model, ctx);
 }
 
+interface ModelTarget {
+  provider: string;
+  id: string;
+}
+
+function parseModelTarget(model: string | undefined): ModelTarget | undefined {
+  if (model === undefined) return undefined;
+  const slash = model.indexOf("/");
+  if (slash <= 0) return undefined;
+  return { provider: model.slice(0, slash), id: model.slice(slash + 1) };
+}
+
+interface RecheckTarget {
+  provider: string;
+  modelId: string | undefined;
+}
+
+function recheckTarget(
+  requested: ModelTarget | undefined,
+  fallback: ModelTarget | undefined,
+): RecheckTarget | undefined {
+  const provider = requested?.provider ?? fallback?.provider;
+  if (provider === undefined) return undefined;
+  return { provider, modelId: requested === undefined ? fallback?.id : requested.id };
+}
+
 export function resumeRecheck(
   mgr: ManagerState,
   id: string,
   model: string | undefined,
   ctx: ExtensionContext | undefined,
 ): Promise<void> | undefined {
-  const slash = model?.indexOf("/") ?? -1;
-  const target = model !== undefined && slash > 0 ? model.slice(0, slash) : undefined;
-  const targetId = model !== undefined && slash > 0 ? model.slice(slash + 1) : undefined;
+  const requested = parseModelTarget(model);
   const record = mgr.agents.get(id);
   if (record !== undefined) {
-    const current = record.session?.model;
-    const provider = target ?? current?.provider;
-    if (provider === undefined) return undefined;
-    const modelId = target === undefined ? current?.id : targetId;
-    return closureRecheck(mgr, provider, mgr.usageScopes.get(id)?.owner, modelId);
+    const target = recheckTarget(requested, record.session?.model);
+    if (target === undefined) return undefined;
+    return closureRecheck(mgr, target.provider, mgr.usageScopes.get(id)?.owner, target.modelId);
   }
   const saved = getDormant(mgr, id);
   if (saved === undefined) return undefined;
-  const fallback = saved.model ?? ctx?.model;
-  const provider = target ?? fallback?.provider;
-  if (provider === undefined) return undefined;
-  const modelId = target === undefined ? fallback?.id : targetId;
+  const target = recheckTarget(requested, saved.model ?? ctx?.model);
+  if (target === undefined) return undefined;
   const owner =
     mgr.journalSink?.rootSessionId ?? (ctx === undefined ? undefined : sessionRootOf(ctx));
-  return closureRecheck(mgr, provider, owner, modelId);
+  return closureRecheck(mgr, target.provider, owner, target.modelId);
 }
 
 export function reopenAfterSuccess(

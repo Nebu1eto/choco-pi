@@ -10,8 +10,9 @@ function clock() {
   let time = 0;
   return {
     now: () => time,
-    sleep: async (ms: number) => {
+    sleep: (ms: number) => {
       time += ms;
+      return Promise.resolve();
     },
   };
 }
@@ -23,8 +24,9 @@ test("shells: returns at once when nothing is pending", async () => {
     deliveries: () => 0,
     isCancelled: () => false,
     maxWaitMs: 1_000,
-    sleep: async () => {
+    sleep: () => {
       slept = true;
+      return Promise.resolve();
     },
   });
   assert.equal(outcome, "idle");
@@ -85,8 +87,9 @@ test("shells: stops at the cap and on cancellation", async () => {
     deliveries: () => 0,
     isCancelled: () => cancelled,
     maxWaitMs: 10_000,
-    sleep: async () => {
+    sleep: () => {
       cancelled = true;
+      return Promise.resolve();
     },
   });
   assert.equal(stopped, "cancelled");

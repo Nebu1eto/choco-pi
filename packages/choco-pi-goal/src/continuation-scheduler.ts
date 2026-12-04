@@ -30,111 +30,123 @@ interface PostCompactContinuationOptions {
   prepareContinuation?: () => boolean;
 }
 
-export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
-  let continuationQueuedFor: string | null = null;
-  let continuationScheduledFor: string | null = null;
-  let continuationScheduledDelayMs: number | null = null;
-  let continuationTimer: ReturnType<typeof setTimeout> | null = null;
-  let postCompactContinuationTimer: ReturnType<typeof setTimeout> | null = null;
-  let compactionContextGoalId: string | null = null;
-  let compactionContextTimer: ReturnType<typeof setTimeout> | null = null;
-  let passthroughContinuationInput: { text: string; turnIndex: number | null } | null = null;
+type Timer = ReturnType<typeof setTimeout>;
 
-  const clearContinuationTimer = (): void => {
-    if (continuationTimer) {
-      clearTimeout(continuationTimer);
-      continuationTimer = null;
+interface PassthroughContinuationInput {
+  text: string;
+  turnIndex: number | null;
+}
+
+class ContinuationScheduler {
+  private readonly deps: ContinuationSchedulerDeps;
+  private continuationQueuedFor: string | null = null;
+  private continuationScheduledFor: string | null = null;
+  private continuationScheduledDelayMs: number | null = null;
+  private continuationTimer: Timer | null = null;
+  private postCompactContinuationTimer: Timer | null = null;
+  private compactionContextGoalId: string | null = null;
+  private compactionContextTimer: Timer | null = null;
+  private passthroughContinuationInput: PassthroughContinuationInput | null = null;
+
+  constructor(deps: ContinuationSchedulerDeps) {
+    this.deps = deps;
+  }
+
+  clearContinuationTimer(): void {
+    if (this.continuationTimer) {
+      clearTimeout(this.continuationTimer);
+      this.continuationTimer = null;
     }
-    continuationScheduledFor = null;
-    continuationScheduledDelayMs = null;
-  };
+    this.continuationScheduledFor = null;
+    this.continuationScheduledDelayMs = null;
+  }
 
-  const clearPostCompactContinuationFallback = (): void => {
-    if (!postCompactContinuationTimer) {
+  clearPostCompactContinuationFallback(): void {
+    if (!this.postCompactContinuationTimer) {
       return;
     }
-    clearTimeout(postCompactContinuationTimer);
-    postCompactContinuationTimer = null;
-  };
+    clearTimeout(this.postCompactContinuationTimer);
+    this.postCompactContinuationTimer = null;
+  }
 
-  const clearCompactionContext = (): void => {
-    compactionContextGoalId = null;
-    if (compactionContextTimer) {
-      clearTimeout(compactionContextTimer);
-      compactionContextTimer = null;
+  clearCompactionContext(): void {
+    this.compactionContextGoalId = null;
+    if (this.compactionContextTimer) {
+      clearTimeout(this.compactionContextTimer);
+      this.compactionContextTimer = null;
     }
-  };
+  }
 
-  const clearContinuationState = (): void => {
-    clearContinuationTimer();
-    continuationQueuedFor = null;
-  };
+  clearContinuationState(): void {
+    this.clearContinuationTimer();
+    this.continuationQueuedFor = null;
+  }
 
-  const clearContinuationStateFor = (goalId: string): void => {
-    if (continuationQueuedFor === goalId) {
-      continuationQueuedFor = null;
+  clearContinuationStateFor(goalId: string): void {
+    if (this.continuationQueuedFor === goalId) {
+      this.continuationQueuedFor = null;
     }
-    if (continuationScheduledFor === goalId) {
-      clearContinuationTimer();
+    if (this.continuationScheduledFor === goalId) {
+      this.clearContinuationTimer();
     }
-  };
+  }
 
-  const markContinuationQueued = (goalId: string): void => {
-    continuationQueuedFor = goalId;
-  };
+  markContinuationQueued(goalId: string): void {
+    this.continuationQueuedFor = goalId;
+  }
 
-  const clearPassthroughContinuationInput = (): void => {
-    passthroughContinuationInput = null;
-  };
+  clearPassthroughContinuationInput(): void {
+    this.passthroughContinuationInput = null;
+  }
 
-  const bindPassthroughContinuationInputToTurn = (turnIndex: number): void => {
-    if (!passthroughContinuationInput) {
+  bindPassthroughContinuationInputToTurn(turnIndex: number): void {
+    const input = this.passthroughContinuationInput;
+    if (!input) {
       return;
     }
-    if (passthroughContinuationInput.turnIndex === null) {
-      passthroughContinuationInput = { ...passthroughContinuationInput, turnIndex };
+    if (input.turnIndex === null) {
+      this.passthroughContinuationInput = { ...input, turnIndex };
       return;
     }
-    if (passthroughContinuationInput.turnIndex !== turnIndex) {
-      clearPassthroughContinuationInput();
+    if (input.turnIndex !== turnIndex) {
+      this.clearPassthroughContinuationInput();
     }
-  };
+  }
 
-  const isPassthroughContinuationInput = (text: string): boolean => {
-    if (!passthroughContinuationInput || passthroughContinuationInput.text !== text) {
+  private isPassthroughContinuationInput(text: string): boolean {
+    const input = this.passthroughContinuationInput;
+    if (!input || input.text !== text) {
       return false;
     }
-    const currentTurnIndex = deps.getCurrentTurnIndex();
-    return (
-      passthroughContinuationInput.turnIndex === null ||
-      passthroughContinuationInput.turnIndex === currentTurnIndex
-    );
-  };
+    const currentTurnIndex = this.deps.getCurrentTurnIndex();
+    return input.turnIndex === null || input.turnIndex === currentTurnIndex;
+  }
 
-  const continuationGoalIdFromRuntimePrompt = (prompt: string): string | null => {
-    if (isPassthroughContinuationInput(prompt)) {
+  continuationGoalIdFromRuntimePrompt(prompt: string): string | null {
+    if (this.isPassthroughContinuationInput(prompt)) {
       return null;
     }
     return continuationGoalIdFromPrompt(prompt);
-  };
+  }
 
-  const notePassthroughContinuationInput = (text: string): void => {
-    passthroughContinuationInput = { text, turnIndex: null };
-  };
+  notePassthroughContinuationInput(text: string): void {
+    this.passthroughContinuationInput = { text, turnIndex: null };
+  }
 
-  const hasPendingRecoveryAttention = (): boolean => {
-    const goal = deps.getGoal();
-    return Boolean(
-      goal?.status === "active" && isRecoveryPendingAttention(deps.getRecoveryState().attention),
+  private hasPendingRecoveryAttention(): boolean {
+    const goal = this.deps.getGoal();
+    return (
+      goal?.status === "active" &&
+      isRecoveryPendingAttention(this.deps.getRecoveryState().attention)
     );
-  };
+  }
 
-  const sendContinuation = (goalToContinue: ThreadGoal): void => {
-    continuationQueuedFor = goalToContinue.goalId;
-    if (compactionContextGoalId === goalToContinue.goalId) {
-      clearCompactionContext();
+  private sendContinuation(goalToContinue: ThreadGoal): void {
+    this.continuationQueuedFor = goalToContinue.goalId;
+    if (this.compactionContextGoalId === goalToContinue.goalId) {
+      this.clearCompactionContext();
     }
-    deps.pi.sendMessage(
+    this.deps.pi.sendMessage(
       {
         customType: CUSTOM_ENTRY_TYPE,
         content: compactContinuationPrompt(goalToContinue),
@@ -143,197 +155,256 @@ export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
       },
       { triggerTurn: true, deliverAs: "followUp" },
     );
-  };
+  }
 
-  const canPlanContinuationFor = (goal: ThreadGoal | null): goal is ThreadGoal => {
-    return Boolean(
-      !deps.staleQueuedWorkGuard.isBlockingContinuation() &&
-      goal &&
-      goal.status === "active" &&
-      continuationQueuedFor !== goal.goalId &&
-      !hasPendingRecoveryAttention() &&
-      !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase) &&
-      !deps.isBackgroundBusy(),
+  private isContinuationCandidate(goal: ThreadGoal | null): goal is ThreadGoal {
+    return (
+      !this.deps.staleQueuedWorkGuard.isBlockingContinuation() &&
+      goal?.status === "active" &&
+      this.continuationQueuedFor !== goal.goalId &&
+      !this.hasPendingRecoveryAttention()
     );
-  };
+  }
 
-  const scheduleContinuationCheck = (
-    goalId: string,
-    ctx: ExtensionContext,
-    delayMs: number,
-  ): void => {
-    if (continuationTimer && continuationScheduledFor === goalId) {
-      if (continuationScheduledDelayMs !== null && delayMs >= continuationScheduledDelayMs) {
+  private canPlanContinuationFor(goal: ThreadGoal | null): goal is ThreadGoal {
+    return (
+      this.isContinuationCandidate(goal) &&
+      !recoveryPhaseBlocksContinuation(this.deps.getRecoveryState().phase) &&
+      !this.deps.isBackgroundBusy()
+    );
+  }
+
+  private isScheduledNoLaterThan(goalId: string, delayMs: number): boolean {
+    return (
+      this.continuationScheduledFor === goalId &&
+      this.continuationScheduledDelayMs !== null &&
+      delayMs >= this.continuationScheduledDelayMs
+    );
+  }
+
+  private scheduleContinuationCheck(goalId: string, ctx: ExtensionContext, delayMs: number): void {
+    if (this.continuationTimer) {
+      if (this.isScheduledNoLaterThan(goalId, delayMs)) {
         return;
       }
-      clearContinuationTimer();
-    } else if (continuationTimer) {
-      clearContinuationTimer();
+      this.clearContinuationTimer();
     }
 
-    continuationScheduledFor = goalId;
-    continuationScheduledDelayMs = delayMs;
-    continuationTimer = setTimeout(() => {
-      continuationTimer = null;
-      continuationScheduledFor = null;
-      continuationScheduledDelayMs = null;
-      maybeContinue(ctx);
+    this.continuationScheduledFor = goalId;
+    this.continuationScheduledDelayMs = delayMs;
+    this.continuationTimer = setTimeout(() => {
+      this.continuationTimer = null;
+      this.continuationScheduledFor = null;
+      this.continuationScheduledDelayMs = null;
+      this.maybeContinue(ctx);
     }, delayMs);
-    continuationTimer.unref?.();
-  };
+    this.continuationTimer.unref?.();
+  }
 
-  const maybeContinue = (ctx: ExtensionContext): void => {
-    const goal = deps.getGoal();
-    if (!canPlanContinuationFor(goal)) {
+  maybeContinue(ctx: ExtensionContext): void {
+    const goal = this.deps.getGoal();
+    if (!this.canPlanContinuationFor(goal)) {
       return;
     }
 
     const goalId = goal.goalId;
     if (!ctx.isIdle() || ctx.hasPendingMessages()) {
-      scheduleContinuationCheck(goalId, ctx, CONTINUATION_RETRY_MS);
+      this.scheduleContinuationCheck(goalId, ctx, CONTINUATION_RETRY_MS);
       return;
     }
 
-    clearContinuationTimer();
-    const currentGoal = deps.getGoal();
-    if (!currentGoal || currentGoal.status !== "active" || currentGoal.goalId !== goalId) {
+    this.clearContinuationTimer();
+    const currentGoal = this.deps.getGoal();
+    if (currentGoal?.status !== "active" || currentGoal.goalId !== goalId) {
       return;
     }
-    sendContinuation(currentGoal);
-  };
+    this.sendContinuation(currentGoal);
+  }
 
-  const maybeContinueAfterCurrentEvent = (ctx: ExtensionContext): void => {
-    const goal = deps.getGoal();
-    if (!canPlanContinuationFor(goal)) {
+  maybeContinueAfterCurrentEvent(ctx: ExtensionContext): void {
+    const goal = this.deps.getGoal();
+    if (!this.canPlanContinuationFor(goal)) {
       return;
     }
-    scheduleContinuationCheck(goal.goalId, ctx, 0);
-  };
+    this.scheduleContinuationCheck(goal.goalId, ctx, 0);
+  }
 
-  const canSchedulePostCompactFallbackFor = (
+  private canSchedulePostCompactFallbackFor(
     goal: ThreadGoal | null,
     prepareContinuation?: () => boolean,
-  ): goal is ThreadGoal => {
-    return Boolean(
-      !deps.staleQueuedWorkGuard.isBlockingContinuation() &&
-      goal &&
-      goal.status === "active" &&
-      continuationQueuedFor !== goal.goalId &&
-      !hasPendingRecoveryAttention() &&
-      (prepareContinuation || !recoveryPhaseBlocksContinuation(deps.getRecoveryState().phase)) &&
-      !deps.isBackgroundBusy(),
+  ): goal is ThreadGoal {
+    return (
+      this.isContinuationCandidate(goal) &&
+      (prepareContinuation !== undefined ||
+        !recoveryPhaseBlocksContinuation(this.deps.getRecoveryState().phase)) &&
+      !this.deps.isBackgroundBusy()
     );
-  };
+  }
 
-  const maybeContinueAfterPostCompactFallback = (
+  private postCompactFallbackStillApplies(
+    goalId: string,
+    options: PostCompactContinuationOptions,
+  ): boolean {
+    const currentGoal = this.deps.getGoal();
+    if (currentGoal?.status !== "active" || currentGoal.goalId !== goalId) {
+      return false;
+    }
+    if (this.deps.getCurrentTurnIndex() !== options.turnIndex) {
+      return false;
+    }
+    return this.deps.getAgentRunSequence() === options.agentRunSequence;
+  }
+
+  private armPostCompactFallback(
+    ctx: ExtensionContext,
+    goalId: string,
+    options: PostCompactContinuationOptions,
+  ): void {
+    this.postCompactContinuationTimer = setTimeout(() => {
+      this.runPostCompactFallback(ctx, goalId, options);
+    }, CONTINUATION_RETRY_MS);
+    this.postCompactContinuationTimer.unref?.();
+  }
+
+  private runPostCompactFallback(
+    ctx: ExtensionContext,
+    goalId: string,
+    options: PostCompactContinuationOptions,
+  ): void {
+    this.postCompactContinuationTimer = null;
+    if (!this.postCompactFallbackStillApplies(goalId, options)) {
+      return;
+    }
+    if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+      this.armPostCompactFallback(ctx, goalId, options);
+      return;
+    }
+    if (options.prepareContinuation && !options.prepareContinuation()) {
+      return;
+    }
+    this.maybeContinue(ctx);
+  }
+
+  maybeContinueAfterPostCompactFallback(
     ctx: ExtensionContext,
     options: PostCompactContinuationOptions,
-  ): void => {
-    clearPostCompactContinuationFallback();
-    const goal = deps.getGoal();
-    if (!canSchedulePostCompactFallbackFor(goal, options.prepareContinuation)) {
+  ): void {
+    this.clearPostCompactContinuationFallback();
+    const goal = this.deps.getGoal();
+    if (!this.canSchedulePostCompactFallbackFor(goal, options.prepareContinuation)) {
       return;
     }
+    this.armPostCompactFallback(ctx, goal.goalId, options);
+  }
 
-    const goalId = goal.goalId;
-    const runFallback = (): void => {
-      postCompactContinuationTimer = null;
-      const currentGoal = deps.getGoal();
-      if (!currentGoal || currentGoal.status !== "active" || currentGoal.goalId !== goalId) {
-        return;
-      }
-      if (deps.getCurrentTurnIndex() !== options.turnIndex) {
-        return;
-      }
-      if (deps.getAgentRunSequence() !== options.agentRunSequence) {
-        return;
-      }
-      if (!ctx.isIdle() || ctx.hasPendingMessages()) {
-        postCompactContinuationTimer = setTimeout(runFallback, CONTINUATION_RETRY_MS);
-        postCompactContinuationTimer.unref?.();
-        return;
-      }
-      if (options.prepareContinuation && !options.prepareContinuation()) {
-        return;
-      }
-      maybeContinue(ctx);
-    };
-
-    postCompactContinuationTimer = setTimeout(runFallback, CONTINUATION_RETRY_MS);
-    postCompactContinuationTimer.unref?.();
-  };
-
-  const scheduleCompactionContextFlush = (ctx: ExtensionContext, delayMs: number): void => {
-    if (compactionContextTimer) {
-      clearTimeout(compactionContextTimer);
+  private scheduleCompactionContextFlush(ctx: ExtensionContext, delayMs: number): void {
+    if (this.compactionContextTimer) {
+      clearTimeout(this.compactionContextTimer);
     }
-    compactionContextTimer = setTimeout(() => {
-      compactionContextTimer = null;
-      flushCompactionContext(ctx);
+    this.compactionContextTimer = setTimeout(() => {
+      this.compactionContextTimer = null;
+      this.flushCompactionContext(ctx);
     }, delayMs);
-    compactionContextTimer.unref?.();
-  };
+    this.compactionContextTimer.unref?.();
+  }
 
-  const flushCompactionContext = (ctx: ExtensionContext): void => {
-    const goalId = compactionContextGoalId;
-    if (goalId === null) {
-      return;
-    }
-    const goal = deps.getGoal();
-    if (!goal || goal.status !== "active" || goal.goalId !== goalId) {
-      clearCompactionContext();
-      return;
-    }
-    if (!ctx.isIdle()) {
-      scheduleCompactionContextFlush(ctx, CONTINUATION_RETRY_MS);
-      return;
-    }
-    if (!ctx.hasPendingMessages() && canPlanContinuationFor(goal)) {
-      clearContinuationTimer();
-      sendContinuation(goal);
-      return;
-    }
-    clearCompactionContext();
-    deps.pi.sendMessage(
+  private sendCompactionContext(goal: ThreadGoal): void {
+    this.deps.pi.sendMessage(
       {
         customType: CUSTOM_ENTRY_TYPE,
         content: compactionContextPrompt(goal, {
-          backgroundWorkOutstanding: deps.isBackgroundBusy(),
+          backgroundWorkOutstanding: this.deps.isBackgroundBusy(),
         }),
         display: false,
         details: { kind: "compaction_context", goalId: goal.goalId },
       },
       { deliverAs: "steer" },
     );
-  };
+  }
 
-  const requestCompactionContext = (
-    ctx: ExtensionContext,
-    options: { deferUntilIdle: boolean },
-  ): void => {
-    const goal = deps.getGoal();
-    if (!goal || goal.status !== "active") {
-      clearCompactionContext();
+  private flushCompactionContext(ctx: ExtensionContext): void {
+    const goalId = this.compactionContextGoalId;
+    if (goalId === null) {
       return;
     }
-    compactionContextGoalId = goal.goalId;
-    scheduleCompactionContextFlush(ctx, options.deferUntilIdle ? CONTINUATION_RETRY_MS : 0);
-  };
+    const goal = this.deps.getGoal();
+    if (goal?.status !== "active" || goal.goalId !== goalId) {
+      this.clearCompactionContext();
+      return;
+    }
+    if (!ctx.isIdle()) {
+      this.scheduleCompactionContextFlush(ctx, CONTINUATION_RETRY_MS);
+      return;
+    }
+    if (!ctx.hasPendingMessages() && this.canPlanContinuationFor(goal)) {
+      this.clearContinuationTimer();
+      this.sendContinuation(goal);
+      return;
+    }
+    this.clearCompactionContext();
+    this.sendCompactionContext(goal);
+  }
 
+  requestCompactionContext(ctx: ExtensionContext, options: { deferUntilIdle: boolean }): void {
+    const goal = this.deps.getGoal();
+    if (goal?.status !== "active") {
+      this.clearCompactionContext();
+      return;
+    }
+    this.compactionContextGoalId = goal.goalId;
+    this.scheduleCompactionContextFlush(ctx, options.deferUntilIdle ? CONTINUATION_RETRY_MS : 0);
+  }
+}
+
+export function createContinuationScheduler(deps: ContinuationSchedulerDeps) {
+  const scheduler = new ContinuationScheduler(deps);
   return {
-    bindPassthroughContinuationInputToTurn,
-    clearCompactionContext,
-    clearContinuationState,
-    clearContinuationStateFor,
-    clearContinuationTimer,
-    clearPostCompactContinuationFallback,
-    clearPassthroughContinuationInput,
-    continuationGoalIdFromRuntimePrompt,
-    markContinuationQueued,
-    maybeContinue,
-    maybeContinueAfterCurrentEvent,
-    maybeContinueAfterPostCompactFallback,
-    notePassthroughContinuationInput,
-    requestCompactionContext,
+    bindPassthroughContinuationInputToTurn: (turnIndex: number): void => {
+      scheduler.bindPassthroughContinuationInputToTurn(turnIndex);
+    },
+    clearCompactionContext: (): void => {
+      scheduler.clearCompactionContext();
+    },
+    clearContinuationState: (): void => {
+      scheduler.clearContinuationState();
+    },
+    clearContinuationStateFor: (goalId: string): void => {
+      scheduler.clearContinuationStateFor(goalId);
+    },
+    clearContinuationTimer: (): void => {
+      scheduler.clearContinuationTimer();
+    },
+    clearPostCompactContinuationFallback: (): void => {
+      scheduler.clearPostCompactContinuationFallback();
+    },
+    clearPassthroughContinuationInput: (): void => {
+      scheduler.clearPassthroughContinuationInput();
+    },
+    continuationGoalIdFromRuntimePrompt: (prompt: string): string | null =>
+      scheduler.continuationGoalIdFromRuntimePrompt(prompt),
+    markContinuationQueued: (goalId: string): void => {
+      scheduler.markContinuationQueued(goalId);
+    },
+    maybeContinue: (ctx: ExtensionContext): void => {
+      scheduler.maybeContinue(ctx);
+    },
+    maybeContinueAfterCurrentEvent: (ctx: ExtensionContext): void => {
+      scheduler.maybeContinueAfterCurrentEvent(ctx);
+    },
+    maybeContinueAfterPostCompactFallback: (
+      ctx: ExtensionContext,
+      options: PostCompactContinuationOptions,
+    ): void => {
+      scheduler.maybeContinueAfterPostCompactFallback(ctx, options);
+    },
+    notePassthroughContinuationInput: (text: string): void => {
+      scheduler.notePassthroughContinuationInput(text);
+    },
+    requestCompactionContext: (
+      ctx: ExtensionContext,
+      options: { deferUntilIdle: boolean },
+    ): void => {
+      scheduler.requestCompactionContext(ctx, options);
+    },
   };
 }

@@ -66,7 +66,7 @@ test("the exec grammar contract is a pure leaf module", async () => {
   assert.deepEqual([...source.matchAll(SPECIFIER_PATTERN)], []);
 });
 
-test("the scanner sees every import form it guards", async () => {
+test("the scanner sees every import form it guards", () => {
   const source = [
     'import { a } from "@choco-pi/codex/x";',
     'import type { B } from "./b.ts";',

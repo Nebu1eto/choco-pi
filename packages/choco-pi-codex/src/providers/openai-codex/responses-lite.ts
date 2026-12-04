@@ -1,5 +1,10 @@
 import { isString } from "@choco-pi/code-mode/value-guards";
-import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
+import {
+  isJsonObject,
+  type BoundaryValue,
+  type JsonObject,
+  isBoundaryArray,
+} from "@choco-pi/code-mode/runtime-values";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
 import {
@@ -39,7 +44,7 @@ export function supportsResponsesLiteModel(model: Model<Api> | undefined): boole
 }
 
 export function isResponsesLiteRequest(body: ResponsesLiteCompatibleBody): boolean {
-  return isRecord(body.input[0]) && body.input[0]["type"] === "additional_tools";
+  return isRecord(body.input[0]) && body.input[0].type === "additional_tools";
 }
 
 type ProtocolRecord = JsonObject;
@@ -48,11 +53,15 @@ function isRecord<T>(value: T): value is Extract<T, object> & ProtocolRecord {
   return isJsonObject(value);
 }
 
+function isContentRecord(value: BoundaryValue): value is ProtocolRecord {
+  return isJsonObject(value);
+}
+
 function prepareLiteContent<T>(content: T) {
-  if (!Array.isArray(content)) return content;
+  if (!isBoundaryArray(content)) return content;
   return content.map((item) => {
-    if (!isRecord(item) || item["type"] !== "input_image") return item;
-    const imageUrl = item["image_url"];
+    if (!isContentRecord(item) || item.type !== "input_image") return item;
+    const imageUrl = item.image_url;
     if (isString(imageUrl) && /^https?:\/\//i.test(imageUrl)) {
       return {
         type: "input_text",
@@ -68,28 +77,28 @@ function prepareLiteInput(input: readonly ProtocolValue[]): ProtocolValue[] {
   const prepared = input.map((item) => {
     if (!isRecord(item)) return item;
     if (
-      item["type"] === "message" ||
-      item["role"] === "user" ||
-      item["role"] === "developer" ||
-      item["role"] === "system"
+      item.type === "message" ||
+      item.role === "user" ||
+      item.role === "developer" ||
+      item.role === "system"
     ) {
-      return { ...item, content: prepareLiteContent(item["content"]) };
+      return { ...item, content: prepareLiteContent(item.content) };
     }
-    const output = item["output"];
+    const output = item.output;
     if (
-      (item["type"] === "function_call_output" || item["type"] === "custom_tool_call_output") &&
+      (item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
       isRecord(output)
     ) {
       return {
         ...item,
-        output: Object.assign({}, output, { content: prepareLiteContent(output["content"]) }),
+        output: Object.assign({}, output, { content: prepareLiteContent(output.content) }),
       };
     }
     if (
-      (item["type"] === "function_call_output" || item["type"] === "custom_tool_call_output") &&
-      Array.isArray(item["output"])
+      (item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
+      Array.isArray(item.output)
     ) {
-      return { ...item, output: prepareLiteContent(item["output"]) };
+      return { ...item, output: prepareLiteContent(item.output) };
     }
     return item;
   });
@@ -126,13 +135,13 @@ async function prepareDataImageUrl(imageUrl: string): Promise<string | undefined
 }
 
 async function prepareLiteImageContent<T>(content: T) {
-  if (!Array.isArray(content)) return content;
+  if (!isBoundaryArray(content)) return content;
   return Promise.all(
     content.map(async (item) => {
-      if (!isRecord(item) || item["type"] !== "input_image" || !isString(item["image_url"]))
+      if (!isContentRecord(item) || item.type !== "input_image" || !isString(item.image_url))
         return item;
-      if (!/^data:/i.test(item["image_url"])) return item;
-      const imageUrl = await prepareDataImageUrl(item["image_url"]);
+      if (!/^data:/i.test(item.image_url)) return item;
+      const imageUrl = await prepareDataImageUrl(item.image_url);
       return imageUrl
         ? { ...item, image_url: imageUrl }
         : { type: "input_text", text: IMAGE_PROCESSING_PLACEHOLDER };
@@ -147,31 +156,31 @@ export async function prepareResponsesLiteRequestImages<TBody extends ResponsesL
     body.input.map(async (item) => {
       if (!isRecord(item)) return item;
       if (
-        (item["type"] === "message" ||
-          item["role"] === "user" ||
-          item["role"] === "developer" ||
-          item["role"] === "system") &&
+        (item.type === "message" ||
+          item.role === "user" ||
+          item.role === "developer" ||
+          item.role === "system") &&
         "content" in item
       ) {
-        return { ...item, content: await prepareLiteImageContent(item["content"]) };
+        return { ...item, content: await prepareLiteImageContent(item.content) };
       }
-      const output = item["output"];
+      const output = item.output;
       if (
-        (item["type"] === "function_call_output" || item["type"] === "custom_tool_call_output") &&
+        (item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
         isRecord(output)
       ) {
         return {
           ...item,
           output: Object.assign({}, output, {
-            content: await prepareLiteImageContent(output["content"]),
+            content: await prepareLiteImageContent(output.content),
           }),
         };
       }
       if (
-        (item["type"] === "function_call_output" || item["type"] === "custom_tool_call_output") &&
-        Array.isArray(item["output"])
+        (item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
+        Array.isArray(item.output)
       ) {
-        return { ...item, output: await prepareLiteImageContent(item["output"]) };
+        return { ...item, output: await prepareLiteImageContent(item.output) };
       }
       return item;
     }),
@@ -200,16 +209,17 @@ export function applyResponsesLiteRequest<TBody extends ResponsesLiteCompatibleB
         ]
       : []),
   ];
-  const { instructions: _instructions, tools: _tools, ...rest } = body;
   const reasoning: ProtocolRecord = isRecord(body.reasoning) ? { ...body.reasoning } : {};
-  reasoning["context"] = "all_turns";
-  // SAFETY: The constructed value preserves every TBody property except the intentionally omitted
-  return {
-    ...rest,
+  reasoning.context = "all_turns";
+  const liteBody = {
+    ...body,
     input: [...prefix, ...prepareLiteInput(body.input)],
     parallel_tool_calls: false,
     reasoning,
-  } as TBody;
+  };
+  delete liteBody.instructions;
+  delete liteBody.tools;
+  return liteBody;
 }
 
 export function namespaceExistingResponsesLiteRequest<TBody extends ResponsesLiteCompatibleBody>(

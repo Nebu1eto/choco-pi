@@ -25,7 +25,7 @@ function parseHtmlhintOutput(raw: string, filePath: string): Diagnostic[] {
   const lineRe = /^.+?:(\d+):(\d+): (.+?) \[(error|warning)\/([^\]]+)\]/;
 
   for (const line of raw.split("\n")) {
-    const match = line.match(lineRe);
+    const match = lineRe.exec(line);
     if (!match) continue;
 
     const lineNum = parseInt(match[1], 10);

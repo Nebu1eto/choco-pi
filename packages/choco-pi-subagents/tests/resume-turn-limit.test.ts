@@ -12,9 +12,10 @@ import {
 } from "../src/agent-runner.ts";
 import { getAgentConfig, registerAgents } from "../src/agent-types.ts";
 import { createNestedSubagentTools, type NestedAgentManager } from "../src/nested-tools.ts";
-import type { AgentRecord } from "../src/types.ts";
+import type { AgentConfig, AgentRecord } from "../src/types.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 async function turnFixture(wrapUp: boolean) {
   const fixture = await createSdkFixture();
@@ -49,29 +50,32 @@ async function turnFixture(wrapUp: boolean) {
       },
     },
     steer: {
-      value: async (text: string) => {
-        steers.push({ turn: turns, message: text });
-        return "queued";
-      },
+      value: (text: string) =>
+        promiseFrom(() => {
+          steers.push({ turn: turns, message: text });
+          return "queued";
+        }),
     },
     abort: {
-      value: async () => {
-        aborted = true;
-      },
+      value: () =>
+        promiseFrom(() => {
+          aborted = true;
+        }),
     },
     prompt: {
-      value: async () => {
-        turns = 0;
-        aborted = false;
-        steers.length = 0;
-        while (turns < 8 && !aborted) {
-          turns++;
-          for (const listener of listeners)
-            listener({ type: "turn_end", message, toolResults: [] });
-          if (wrapUp && steers.length > 0) break;
-        }
-        fixture.session.messages.push(message);
-      },
+      value: () =>
+        promiseFrom(() => {
+          turns = 0;
+          aborted = false;
+          steers.length = 0;
+          while (turns < 8 && !aborted) {
+            turns++;
+            for (const listener of listeners)
+              listener({ type: "turn_end", message, toolResults: [] });
+            if (wrapUp && steers.length > 0) break;
+          }
+          fixture.session.messages.push(message);
+        }),
     },
   });
   return { ...fixture, listeners, steers, turns: () => turns };
@@ -149,12 +153,21 @@ for (const isBackground of [false, true]) {
     const config = getAgentConfig("general-purpose");
     const forwarded: (number | undefined)[] = [];
     const manager = new AgentManager(undefined, 4, undefined, undefined, {
-      async runAgent() {
-        return { session: fixture.session, responseText: "ready", aborted: false, steered: false };
+      runAgent() {
+        return promiseFrom(() => {
+          return {
+            session: fixture.session,
+            responseText: "ready",
+            aborted: false,
+            steered: false,
+          };
+        });
       },
-      async resumeAgent(_session, _prompt, options) {
-        forwarded.push(options?.maxTurns);
-        return { text: "resumed", aborted: false, steered: false };
+      resumeAgent(_session, _prompt, options) {
+        return promiseFrom(() => {
+          forwarded.push(options?.maxTurns);
+          return { text: "resumed", aborted: false, steered: false };
+        });
       },
     });
     try {
@@ -195,7 +208,7 @@ for (const isBackground of [false, true]) {
     } finally {
       manager.dispose();
       setDefaultMaxTurns(savedDefault);
-      registerAgents(config ? new Map([[config.name, config]]) : new Map());
+      registerAgents(config ? new Map([[config.name, config]]) : new Map<string, AgentConfig>());
     }
   });
 }
@@ -217,16 +230,18 @@ test("nested resume forwards max_turns for manager-side resolution", async () =>
   const forwarded: (number | undefined)[] = [];
   const manager: NestedAgentManager = {
     spawn: () => assert.fail("must resume"),
-    spawnAndWait: async () => assert.fail("must resume"),
+    spawnAndWait: () => promiseFrom(() => assert.fail("must resume")),
     getRecord: (id) => (id === child.id ? child : undefined),
     listAgents: () => [child],
     getActiveCount: () => 0,
     getScheduledActiveCount: () => 0,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    async resume(_id, _prompt, _signal, options) {
-      forwarded.push(options?.maxTurns);
-      return child;
+    resume(_id, _prompt, _signal, options) {
+      return promiseFrom(() => {
+        forwarded.push(options?.maxTurns);
+        return child;
+      });
     },
   };
   try {

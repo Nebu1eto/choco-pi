@@ -82,7 +82,9 @@ describe("buildProjectionHints", () => {
     ];
     expect(buildProjectionHints(snapshots).size).toBe(0);
   });
+});
 
+describe("buildProjectionHints rolling five-hour projection", () => {
   it("reports stable when remaining is flat (refill covers usage)", () => {
     const snapshots = [snap(2000, 0), snap(2000, 10 * MINUTE)];
     const hints = buildProjectionHints(snapshots);
@@ -141,102 +143,101 @@ describe("buildProjectionHints", () => {
     const snapshots = [snap(2000, 0), snap(2000, 73 * 60 * MINUTE + 1)];
     expect(buildProjectionHints(snapshots).size).toBe(0);
   });
+});
 
-  describe("weekly credits", () => {
-    it("requires at least one day of history", () => {
-      const hints = buildProjectionHints([
-        weeklySnap(4.536, 0),
-        weeklySnap(2.8728, 6 * 60 * MINUTE),
-      ]);
-      expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
-    });
+describe("buildProjectionHints weekly credits", () => {
+  it("requires at least one day of history", () => {
+    const hints = buildProjectionHints([weeklySnap(4.536, 0), weeklySnap(2.8728, 6 * 60 * MINUTE)]);
+    expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
+  });
 
-    it("reports stable when daily regen covers daily usage", () => {
-      const hints = buildProjectionHints([weeklySnap(2.8728, 0), weeklySnap(2.8728, DAY)]);
-      expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toEqual({ kind: "stable" });
-    });
+  it("reports stable when daily regen covers daily usage", () => {
+    const hints = buildProjectionHints([weeklySnap(2.8728, 0), weeklySnap(2.8728, DAY)]);
+    expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toEqual({ kind: "stable" });
+  });
 
-    it("projects one day ahead from the net daily drain", () => {
-      const hints = buildProjectionHints([weeklySnap(4.536, 0), weeklySnap(2.8728, DAY)]);
-      const hint = hints.get(WEEKLY_TOKEN_LIMIT_ID);
-      expect(hint).toMatchObject({
-        kind: "projected",
-        usedPercent: 92,
-        horizonMs: DAY,
-      });
-      if (hint?.kind === "projected") {
-        expect(hint.timeToEmptyMs).toBeGreaterThan(DAY);
-      }
+  it("projects one day ahead from the net daily drain", () => {
+    const hints = buildProjectionHints([weeklySnap(4.536, 0), weeklySnap(2.8728, DAY)]);
+    const hint = hints.get(WEEKLY_TOKEN_LIMIT_ID);
+    expect(hint).toMatchObject({
+      kind: "projected",
+      usedPercent: 92,
+      horizonMs: DAY,
     });
+    if (hint?.kind === "projected") {
+      expect(hint.timeToEmptyMs).toBeGreaterThan(DAY);
+    }
+  });
 
-    it("skips a sparse interval whose refill may have hit capacity", () => {
-      const hints = buildProjectionHints([weeklySnap(6, 0), weeklySnap(3, 7 * DAY)]);
-      expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
-    });
+  it("skips a sparse interval whose refill may have hit capacity", () => {
+    const hints = buildProjectionHints([weeklySnap(6, 0), weeklySnap(3, 7 * DAY)]);
+    expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
+  });
 
-    it("uses a daily median so one noisy reading does not dominate", () => {
-      const hour = 60 * MINUTE;
-      const hints = buildProjectionHints([
-        weeklySnap(6, 0),
-        weeklySnap(6, hour),
-        weeklySnap(0, DAY),
-        weeklySnap(4.5, DAY + hour),
-        weeklySnap(4.5, DAY + 2 * hour),
-      ]);
-      expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
-        kind: "projected",
-        usedPercent: 80,
-        horizonMs: DAY,
-      });
+  it("uses a daily median so one noisy reading does not dominate", () => {
+    const hour = 60 * MINUTE;
+    const hints = buildProjectionHints([
+      weeklySnap(6, 0),
+      weeklySnap(6, hour),
+      weeklySnap(0, DAY),
+      weeklySnap(4.5, DAY + hour),
+      weeklySnap(4.5, DAY + 2 * hour),
+    ]);
+    expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
+      kind: "projected",
+      usedPercent: 80,
+      horizonMs: DAY,
     });
+  });
+});
 
-    it("does not extrapolate a sample less than one day old", () => {
-      const currentAt = 2 * DAY;
-      const hints = buildProjectionHints([
-        weeklySnap(4.5, currentAt - DAY),
-        weeklySnap(15, currentAt - 23 * 60 * MINUTE),
-        weeklySnap(3, currentAt),
-      ]);
-      expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
-        kind: "projected",
-        usedPercent: 90,
-        horizonMs: DAY,
-      });
+describe("buildProjectionHints weekly credits edge samples", () => {
+  it("does not extrapolate a sample less than one day old", () => {
+    const currentAt = 2 * DAY;
+    const hints = buildProjectionHints([
+      weeklySnap(4.5, currentAt - DAY),
+      weeklySnap(15, currentAt - 23 * 60 * MINUTE),
+      weeklySnap(3, currentAt),
+    ]);
+    expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
+      kind: "projected",
+      usedPercent: 90,
+      horizonMs: DAY,
     });
+  });
 
-    it("uses older-capacity burn with the current capacity refill rate", () => {
-      const oldCapacity = 10;
-      const oldRemainingAfterOneDay = 8 + oldCapacity / 7 - 4;
-      const hints = buildProjectionHints([
-        weeklySnap(8, 0, oldCapacity),
-        weeklySnap(oldRemainingAfterOneDay, DAY, oldCapacity),
-        weeklySnap(3, DAY + DAY / 2),
-      ]);
-      expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
-        kind: "projected",
-        usedPercent: 92,
-        horizonMs: DAY,
-      });
+  it("uses older-capacity burn with the current capacity refill rate", () => {
+    const oldCapacity = 10;
+    const oldRemainingAfterOneDay = 8 + oldCapacity / 7 - 4;
+    const hints = buildProjectionHints([
+      weeklySnap(8, 0, oldCapacity),
+      weeklySnap(oldRemainingAfterOneDay, DAY, oldCapacity),
+      weeklySnap(3, DAY + DAY / 2),
+    ]);
+    expect(hints.get(WEEKLY_TOKEN_LIMIT_ID)).toMatchObject({
+      kind: "projected",
+      usedPercent: 92,
+      horizonMs: DAY,
     });
+  });
 
-    it("does not treat a capacity transition as credit burn", () => {
-      const currentAt = 2 * DAY;
-      const hints = buildProjectionHints([weeklySnap(6, 0, 10), weeklySnap(3, currentAt)]);
-      expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
-    });
+  it("does not treat a capacity transition as credit burn", () => {
+    const currentAt = 2 * DAY;
+    const hints = buildProjectionHints([weeklySnap(6, 0, 10), weeklySnap(3, currentAt)]);
+    expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
+  });
 
-    it("does not infer burn from refill hidden by a full quota", () => {
-      const hints = buildProjectionHints([
-        weeklySnap(100, 0, 100),
-        weeklySnap(100, DAY, 100),
-        weeklySnap(10, DAY + DAY / 2, 50),
-      ]);
-      expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
-    });
+  it("does not infer burn from refill hidden by a full quota", () => {
+    const hints = buildProjectionHints([
+      weeklySnap(100, 0, 100),
+      weeklySnap(100, DAY, 100),
+      weeklySnap(10, DAY + DAY / 2, 50),
+    ]);
+    expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
+  });
 
-    it("rejects weekly samples older than the retained 14-day window", () => {
-      const hints = buildProjectionHints([weeklySnap(6, 0), weeklySnap(3, 14 * DAY + 1)]);
-      expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
-    });
+  it("rejects weekly samples older than the retained 14-day window", () => {
+    const hints = buildProjectionHints([weeklySnap(6, 0), weeklySnap(3, 14 * DAY + 1)]);
+    expect(hints.has(WEEKLY_TOKEN_LIMIT_ID)).toBe(false);
   });
 });

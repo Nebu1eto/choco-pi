@@ -2,13 +2,17 @@ import { isString, type RuntimeValue } from "../profile/extensions/lib/runtime-v
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { compile, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { parseJsonRecord, readJsonRecord } from "./helpers/runtime-load.ts";
 
 const execFileAsync = promisify(execFile);
+
+const execFailureValidator = compile(obj({ code: opt(num()), stderr: opt(str()) }, { open: true }));
 const script = path.resolve("profile/scripts/checkout-mutation-lease.ts");
 
 type LeaseResult = { code: number; payload: Record<string, RuntimeValue> };
@@ -71,11 +75,10 @@ async function runLease(
   if (options.sessionId) env.PI_SESSION_ID = options.sessionId;
   try {
     const { stdout } = await execFileAsync(process.execPath, args, { env, encoding: "utf8" });
-    return { code: 0, payload: JSON.parse(stdout) };
+    return { code: 0, payload: parseJsonRecord(stdout) };
   } catch (error: unknown) {
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const failure = error as { code?: number; stderr?: string };
-    return { code: failure.code ?? 1, payload: JSON.parse(failure.stderr ?? "{}") };
+    const failure = execFailureValidator.check(error) ? error : {};
+    return { code: failure.code ?? 1, payload: parseJsonRecord(failure.stderr ?? "{}") };
   }
 }
 
@@ -123,7 +126,7 @@ async function readLeaseOwner(options: {
   const status = await runLease("status", options);
   const lockDir = status.payload.leaseDir;
   assert.ok(isString(lockDir));
-  return JSON.parse(await readFile(path.join(lockDir, "owner.json"), "utf8"));
+  return readJsonRecord(path.join(lockDir, "owner.json"));
 }
 
 async function createLeaseFixture(context: TestContext): Promise<{

@@ -32,7 +32,7 @@ export type ReviewViewDependencies = {
   styler: DiffStyler;
   spawnEditor?: SpawnEditor;
   now?: () => string;
-  copyText?(text: string): Promise<void>;
+  copyText?: (text: string) => Promise<void>;
   createCommentId?: () => string;
   createReviewChat?: typeof createDefaultReviewChat;
   execRunner?: ExecRunner;

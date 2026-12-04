@@ -53,7 +53,9 @@ async function activate() {
     messages,
     end: () => emit("agent_end", { messages: [] }),
     input: (source = "interactive") => emit("input", { source, text: "new task", images: [] }),
-    dispose: () => loaded.runtime.invalidate(),
+    dispose: () => {
+      loaded.runtime.invalidate();
+    },
   };
 }
 
@@ -74,19 +76,22 @@ for (const [name, outputs] of [
     });
     const inputs: HookInput[] = [];
     let index = 0;
-    t.mock.method(HookEngine.prototype, "run", async (input: HookInput) => {
-      if (input.hook_event_name !== "Stop") return mergeResults(input.hook_event_name, []);
+    t.mock.method(HookEngine.prototype, "run", (input: HookInput) => {
+      if (input.hook_event_name !== "Stop")
+        return Promise.resolve(mergeResults(input.hook_event_name, []));
       inputs.push(input);
       const output = outputs[index++ % outputs.length];
       assert.ok(output);
-      return mergeResults("Stop", [
-        {
-          source: { id: "test", kind: "session", hooks: {} },
-          handler: { type: "command", command: "test" },
-          status: "success",
-          output,
-        },
-      ]);
+      return Promise.resolve(
+        mergeResults("Stop", [
+          {
+            source: { id: "test", kind: "session", hooks: {} },
+            handler: { type: "command", command: "test" },
+            status: "success",
+            output,
+          },
+        ]),
+      );
     });
     const hooks = await activate();
     try {

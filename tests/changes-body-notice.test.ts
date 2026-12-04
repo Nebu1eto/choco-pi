@@ -13,7 +13,8 @@ async function read(t: { after(fn: () => Promise<void>): void }, patch: string[]
   const root = await mkdtemp(join(tmpdir(), "changes-body-notice-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, "a.txt"), "new\n");
-  const runner: ExecRunner = async () => ({ stdout: patch.join("\n") + "\n", stderr: "", code: 0 });
+  const runner: ExecRunner = () =>
+    Promise.resolve({ stdout: patch.join("\n") + "\n", stderr: "", code: 0 });
   return readFileBody(
     { runner, repoRoot: root, base: "HEAD", limits: DEFAULT_DIFF_LIMITS },
     { summary: file("a.txt"), key: "k", submodule: false, untrackedDirectory: false },

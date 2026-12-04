@@ -12,6 +12,9 @@ import {
   parseJsonLine,
 } from "../src/boundary.ts";
 
+const boxedBigInt: unknown = Object(10n);
+const nullPrototype: unknown = Object.create(null);
+
 const samples: BoundaryValue[] = [
   undefined,
   null,
@@ -33,8 +36,8 @@ const samples: BoundaryValue[] = [
   new String("a"),
   new Number(1),
   new Boolean(true),
-  Object(10n),
-  Object.create(null),
+  boxedBigInt,
+  nullPrototype,
   {
     toString() {
       throw new Error("x");
@@ -48,7 +51,7 @@ function accepted(guard: (value: BoundaryValue) => boolean): BoundaryValue[] {
 
 test("primitive guards return false without throwing for hostile objects", () => {
   const hostile: BoundaryValue[] = [
-    Object.create(null),
+    nullPrototype,
     {
       toString() {
         throw new Error("x");

@@ -1,6 +1,5 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { updateChocoPiSection } from "@choco-pi/shared/agent-settings";
 import { obj, str } from "@earendil-works/pi-schema";
 import { matches } from "../schema-check.ts";
 import { routeToBackgroundAdoption } from "../../../../profile/extensions/model-context-cap.ts";
@@ -79,17 +78,16 @@ function manualSummaryCarriesInstructions(host: Host, fromRequest: number): bool
   });
 }
 
-async function manualInstructions(host: Host): Promise<Observation[]> {
-  await host.session.prompt("HARNESS-ARBITRATION-BEFORE-MANUAL");
-  const ready = await prepare(host);
-  const discarded = candidateId(host);
-  const before = { checkpoints: checkpoints(host).length, requests: host.requestBranches.length };
-  let rejection = "";
+async function compactRejection(host: Host, instructions: string): Promise<string> {
   try {
-    await host.session.compact(MANUAL_INSTRUCTIONS);
+    await host.session.compact(instructions);
+    return "";
   } catch (cause) {
-    rejection = cause instanceof Error ? cause.message : String(cause);
+    return cause instanceof Error ? cause.message : String(cause);
   }
+}
+
+async function awaitCoordinatorSettled(host: Host): Promise<void> {
   const deadline = performance.now() + ROUTE_TIMEOUT_MS;
   while (performance.now() < deadline) {
     const status = host.mainCoordinator()?.status();
@@ -97,6 +95,15 @@ async function manualInstructions(host: Host): Promise<Observation[]> {
     await setTimeout(5);
   }
   while (host.session.isCompacting && performance.now() < deadline) await setTimeout(5);
+}
+
+async function manualInstructions(host: Host): Promise<Observation[]> {
+  await host.session.prompt("HARNESS-ARBITRATION-BEFORE-MANUAL");
+  const ready = await prepare(host);
+  const discarded = candidateId(host);
+  const before = { checkpoints: checkpoints(host).length, requests: host.requestBranches.length };
+  const rejection = await compactRejection(host, MANUAL_INSTRUCTIONS);
+  await awaitCoordinatorSettled(host);
   const added = newCheckpoints(host, before.checkpoints);
   const status = host.mainCoordinator()?.status();
   const ref = host.recorder.record("arbitration-manual", {
@@ -164,8 +171,7 @@ async function disableNoLateInstall(host: Host): Promise<Observation[]> {
   await host.session.prompt("HARNESS-ARBITRATION-BEFORE-DISABLE");
   const ready = await prepare(host);
   const sidecar = { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, ...SETTINGS, enabled: false };
-  const path = join(host.projectDir, ".pi", "extensions", "background-compaction.json");
-  await writeFile(path, `${JSON.stringify(sidecar)}\n`, { mode: 0o600 });
+  await updateChocoPiSection(host.agentDir, "backgroundCompaction", () => sidecar);
   await host.reload();
   const before = checkpoints(host).length;
   await host.session.prompt("HARNESS-ARBITRATION-DISABLED");

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import promisesModule from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isJsonObject, isString, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../src/json.ts";
 import type { ComputerUsePlatformBackend } from "../src/platform/types.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import {
@@ -80,7 +81,7 @@ function wireBackend(): ComputerUsePlatformBackend {
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
   };
 }
 
@@ -112,8 +113,6 @@ interface ReadGate {
 }
 
 function gateReads(file: string): ReadGate {
-  const require = createRequire(import.meta.url);
-  const promisesModule: typeof import("node:fs/promises") = require("node:fs/promises");
   const original = promisesModule.readFile;
   let markEntered = () => {};
   const entered = new Promise<void>((resolve) => {
@@ -124,11 +123,11 @@ function gateReads(file: string): ReadGate {
     release = resolve;
   });
   const gated = async (...args: Parameters<typeof original>) => {
-    if (String(args[0]) === file) {
+    if (args[0] === file) {
       markEntered();
       await gate;
     }
-    return await original(...args);
+    return original(...args);
   };
   Object.defineProperty(promisesModule, "readFile", {
     configurable: true,
@@ -138,7 +137,9 @@ function gateReads(file: string): ReadGate {
   syncBuiltinESMExports();
   const control: ReadGate = {
     entered,
-    open: () => release(),
+    open: () => {
+      release();
+    },
     restore: () => {
       Object.defineProperty(promisesModule, "readFile", {
         configurable: true,
@@ -161,7 +162,7 @@ async function prepare(cwd: string, app: string, title: string): Promise<Prepare
   const signal = new AbortController().signal;
   const ctx = await createTestExtensionContext(cwd);
   const found = await bridge.executeFind("find", { app }, signal, undefined, ctx);
-  const parsed: JsonValue = JSON.parse(JSON.stringify(found.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(found.details));
   assert.ok(isJsonObject(parsed) && Array.isArray(parsed.windows));
   const window = parsed.windows.find((entry) => isJsonObject(entry) && entry.windowTitle === title);
   assert.ok(isJsonObject(window) && isString(window.windowRef), "root " + title);
@@ -188,7 +189,7 @@ async function clickCustomView(prepared: Prepared): Promise<JsonObject> {
     undefined,
     prepared.ctx,
   );
-  const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(result.details));
   assert.ok(isJsonObject(parsed));
   return parsed;
 }

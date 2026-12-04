@@ -51,7 +51,10 @@ test("descendants are found transitively regardless of table order", () => {
     { pid: 11, parentPid: 10, processGroupId: 10 },
     { pid: 20, parentPid: 1, processGroupId: 20 },
   ];
-  assert.deepEqual([...descendantPids(table, 10)].sort(), [10, 11, 12, 13]);
+  assert.deepEqual(
+    [...descendantPids(table, 10)].sort((left, right) => left - right),
+    [10, 11, 12, 13],
+  );
 });
 
 test("groups to kill exclude the root's own entry and the caller's group", () => {
@@ -87,7 +90,8 @@ test(
     });
     let sleeper = 0;
     try {
-      const [line] = await once(shell.stdout.setEncoding("utf8"), "data");
+      const chunks: unknown[] = await once(shell.stdout.setEncoding("utf8"), "data");
+      const [line] = chunks;
       sleeper = Number(String(line).trim());
       assert.ok(shell.pid && sleeper > 0);
       assert.equal(isAlive(sleeper), true);

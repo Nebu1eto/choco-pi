@@ -14,7 +14,7 @@
   "main": "src/index.ts",
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*"

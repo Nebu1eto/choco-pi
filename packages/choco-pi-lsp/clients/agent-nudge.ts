@@ -3,6 +3,7 @@ import type { FilesTouchedPayload } from "./bus-publish.ts";
 import { logLatency } from "./latency-logger.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import type { ReadGuard } from "./read-guard.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 const BUS_FILES_TOUCHED_EVENT = "pilens:files:touched";
 const FilesTouchedPayloadSchema = obj(
@@ -39,9 +40,7 @@ export function _resetAgentNudgeForTests(): void {
 let _enabledCache: boolean | undefined;
 
 export function isAgentNudgeEnabled(): boolean {
-  if (_enabledCache === undefined) {
-    _enabledCache = process.env.CHOCO_PI_LSP_AGENT_NUDGE !== "0";
-  }
+  _enabledCache ??= process.env.CHOCO_PI_LSP_AGENT_NUDGE !== "0";
   return _enabledCache;
 }
 
@@ -109,7 +108,7 @@ export function noteAuthoritativeContentAttachment(filePath: string, attached: b
 
 export interface WireAgentNudgeSubscriberArgs {
   events:
-    | { on?: (channel: string, handler: (data: FilesTouchedPayload) => void) => () => void }
+    | { on?: (channel: string, handler: (data: LspBoundaryValue) => void) => () => void }
     | undefined;
   getReadGuard: () => ReadGuard | undefined;
   dbg?: (msg: string) => void;
@@ -120,18 +119,29 @@ export function wireAgentNudgeSubscriber(args: WireAgentNudgeSubscriberArgs): vo
   if (!events?.on) return;
 
   try {
-    events.on(BUS_FILES_TOUCHED_EVENT, (data: FilesTouchedPayload) => {
+    events.on(BUS_FILES_TOUCHED_EVENT, (data: LspBoundaryValue) => {
       if (!isAgentNudgeEnabled()) return;
       if (!isValidPayload(data)) return;
       try {
         recordTouchedEvent(data, getReadGuard);
       } catch (err) {
-        dbg?.(`agent-nudge: failed to record touched event: ${err}`);
+        dbg?.(`agent-nudge: failed to record touched event: ${String(err)}`);
       }
     });
   } catch (err) {
-    dbg?.(`agent-nudge: subscribe failed (older pi host?): ${err}`);
+    dbg?.(`agent-nudge: subscribe failed (older pi host?): ${String(err)}`);
   }
+}
+
+function nudgeVerbLabel(reasons: ReadonlySet<FilesTouchedPayload["reason"]>): string {
+  if (reasons.size > 1) return "autofixed/reformatted";
+  return reasons.has("format") ? "reformatted" : "autofixed";
+}
+
+function nudgeAttribution(localCount: number, crossProcessCount: number): string {
+  if (localCount === 0) return "by an automatic run outside your turn";
+  if (crossProcessCount === 0) return "after your last turn";
+  return `after your last turn (${crossProcessCount} of them by an automatic run outside it)`;
 }
 
 export function consumeAgentNudge(
@@ -156,12 +166,7 @@ export function consumeAgentNudge(
     for (const e of entries) {
       for (const r of e.reasons) allReasons.add(r);
     }
-    const verbLabel =
-      allReasons.size > 1
-        ? "autofixed/reformatted"
-        : allReasons.has("format")
-          ? "reformatted"
-          : "autofixed";
+    const verbLabel = nudgeVerbLabel(allReasons);
 
     const names = shown.map((e) => e.displayPath);
     const nameList =
@@ -188,12 +193,7 @@ export function consumeAgentNudge(
 
     if (filesTotal === 0) return undefined;
 
-    const attribution =
-      localCount === 0
-        ? "by an automatic run outside your turn"
-        : crossProcessCount === 0
-          ? "after your last turn"
-          : `after your last turn (${crossProcessCount} of them by an automatic run outside it)`;
+    const attribution = nudgeAttribution(localCount, crossProcessCount);
     const message = `choco-pi-lsp: ${filesTotal} file(s) were ${verbLabel} ${attribution}: ${nameList} — working-tree changes to these are expected; re-read before editing.`;
 
     return {
@@ -205,7 +205,7 @@ export function consumeAgentNudge(
       ],
     };
   } catch (err) {
-    dbg?.(`agent-nudge: consume failed: ${err}`);
+    dbg?.(`agent-nudge: consume failed: ${String(err)}`);
     return undefined;
   }
 }

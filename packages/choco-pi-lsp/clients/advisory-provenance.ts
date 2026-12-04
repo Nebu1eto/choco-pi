@@ -2,7 +2,7 @@ import { arr, bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-sch
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { finite, hasErrorCode, isFiniteNumber } from "./runtime-guards.ts";
+import { finite, hasErrorCode, isFiniteNumber, type LspBoundaryValue } from "./runtime-guards.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import { logLatency } from "./latency-logger.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
@@ -11,36 +11,48 @@ import { MTIME_DRIFT_TOLERANCE_MS } from "./blocker-freshness.ts";
 
 export type AdvisoryFileRole = "source" | "test" | "affected";
 
-const AdvisoryProvenanceSchema = obj(
-  {
-    revision: obj(
-      {
-        sessionId: str(),
-        projectSeq: finite(),
-        turnIndex: finite(),
-        generation: finite(),
-        capturedAt: finite(),
-      },
-      { open: true },
-    ),
-    files: arr(
-      obj(
+function advisoryProvenanceSchema(fileRules: { minFiles: number; sha256Pattern: string }) {
+  return obj(
+    {
+      revision: obj(
         {
-          path: str(),
-          role: oneOf(["source", "test", "affected"]),
-          mtimeMs: finite(),
-          size: finite(),
-          sha256: str({ pattern: "^(?:[a-f0-9]{64}|missing|unreadable:.*)$" }),
+          sessionId: str(),
+          projectSeq: finite(),
+          turnIndex: finite(),
+          generation: finite(),
+          capturedAt: finite(),
         },
         { open: true },
       ),
-      { minItems: 1 },
-    ),
-    truncated: opt(bool()),
-  },
-  { open: true },
-);
+      files: arr(
+        obj(
+          {
+            path: str(),
+            role: oneOf(["source", "test", "affected"]),
+            mtimeMs: finite(),
+            size: finite(),
+            sha256: str({ pattern: fileRules.sha256Pattern }),
+          },
+          { open: true },
+        ),
+        { minItems: fileRules.minFiles },
+      ),
+      truncated: opt(bool()),
+    },
+    { open: true },
+  );
+}
+
+const AdvisoryProvenanceSchema = advisoryProvenanceSchema({
+  minFiles: 1,
+  sha256Pattern: "^(?:[a-f0-9]{64}|missing|unreadable:.*)$",
+});
 const isAdvisoryProvenanceRecord = compile(AdvisoryProvenanceSchema).check;
+
+export const CachedAdvisoryProvenanceSchema = advisoryProvenanceSchema({
+  minFiles: 0,
+  sha256Pattern: "",
+});
 
 export interface AdvisoryFileProvenance {
   path: string;
@@ -141,8 +153,63 @@ export function snapshotAdvisoryProvenance(args: {
   return provenance;
 }
 
-function parseAdvisoryProvenance<T>(value: T): AdvisoryProvenance | undefined {
+function parseAdvisoryProvenance(value: LspBoundaryValue): AdvisoryProvenance | undefined {
   return isAdvisoryProvenanceRecord(value) ? value : undefined;
+}
+
+interface CapturedFileCheck {
+  readonly key: string;
+  readonly reasons: string[];
+  readonly unknown: boolean;
+  readonly deleted: boolean;
+}
+
+function unstattableFileCheck(
+  captured: AdvisoryFileProvenance,
+  key: string,
+  code: string,
+): CapturedFileCheck {
+  if (code !== "ENOENT") {
+    return { key, reasons: [`unreadable:${key}:${code}`], unknown: true, deleted: false };
+  }
+  if (captured.sha256 === "missing") return { key, reasons: [], unknown: false, deleted: false };
+  return { key, reasons: [`missing:${key}`], unknown: false, deleted: true };
+}
+
+function capturedContentCheck(
+  captured: AdvisoryFileProvenance,
+  resolved: string,
+  key: string,
+  stat: fs.Stats,
+): CapturedFileCheck {
+  const reasons: string[] = [];
+  if (stat.mtimeMs !== captured.mtimeMs || stat.size !== captured.size) {
+    reasons.push(`metadata-changed:${key}`);
+  }
+  const currentHash = advisoryFileHash(resolved);
+  const unknown = currentHash.startsWith("unreadable:");
+  if (unknown) reasons.push(`${currentHash}:${key}`);
+  else if (currentHash !== captured.sha256) reasons.push(`content-changed:${key}`);
+  return { key, reasons, unknown, deleted: false };
+}
+
+function checkCapturedFile(captured: AdvisoryFileProvenance, cwd: string): CapturedFileCheck {
+  const resolved = path.resolve(cwd, captured.path);
+  const key = advisoryPathKey(resolved, cwd);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch (error) {
+    const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
+    return unstattableFileCheck(captured, key, code);
+  }
+  if (captured.sha256.startsWith("unreadable:")) {
+    return { key, reasons: [`capture-unreadable:${key}`], unknown: true, deleted: false };
+  }
+  if (captured.sha256 === "missing") {
+    return { key, reasons: [`created:${key}`], unknown: false, deleted: false };
+  }
+  return capturedContentCheck(captured, resolved, key, stat);
 }
 
 export function validateAdvisoryProvenance(
@@ -162,55 +229,17 @@ export function validateAdvisoryProvenance(
   const reasons: string[] = [];
   let unknown = provenance.truncated === true;
   if (unknown) reasons.push("truncated-provenance");
-  if (runtime) {
-    if (provenance.revision.sessionId !== runtime.telemetrySessionId)
-      reasons.push("session-mismatch");
+  if (runtime && provenance.revision.sessionId !== runtime.telemetrySessionId) {
+    reasons.push("session-mismatch");
   }
   let deletedFiles = 0;
   const changedPaths = new Set<string>();
   for (const captured of provenance.files) {
-    const resolved = path.resolve(cwd, captured.path);
-    const reasonsBefore = reasons.length;
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(resolved);
-    } catch (error) {
-      const code = hasErrorCode(error) ? (error.code ?? "unknown") : "unknown";
-      if (code === "ENOENT") {
-        if (captured.sha256 !== "missing") {
-          deletedFiles += 1;
-          reasons.push(`missing:${advisoryPathKey(resolved, cwd)}`);
-          changedPaths.add(advisoryPathKey(resolved, cwd));
-        }
-      } else {
-        unknown = true;
-        reasons.push(`unreadable:${advisoryPathKey(resolved, cwd)}:${code}`);
-        changedPaths.add(advisoryPathKey(resolved, cwd));
-      }
-      continue;
-    }
-    if (captured.sha256.startsWith("unreadable:")) {
-      unknown = true;
-      reasons.push(`capture-unreadable:${advisoryPathKey(resolved, cwd)}`);
-      changedPaths.add(advisoryPathKey(resolved, cwd));
-      continue;
-    }
-    if (captured.sha256 === "missing") {
-      reasons.push(`created:${advisoryPathKey(resolved, cwd)}`);
-      changedPaths.add(advisoryPathKey(resolved, cwd));
-      continue;
-    }
-    if (stat.mtimeMs !== captured.mtimeMs || stat.size !== captured.size) {
-      reasons.push(`metadata-changed:${advisoryPathKey(resolved, cwd)}`);
-    }
-    const currentHash = advisoryFileHash(resolved);
-    if (currentHash.startsWith("unreadable:")) {
-      unknown = true;
-      reasons.push(`${currentHash}:${advisoryPathKey(resolved, cwd)}`);
-    } else if (currentHash !== captured.sha256) {
-      reasons.push(`content-changed:${advisoryPathKey(resolved, cwd)}`);
-    }
-    if (reasons.length > reasonsBefore) changedPaths.add(advisoryPathKey(resolved, cwd));
+    const check = checkCapturedFile(captured, cwd);
+    reasons.push(...check.reasons);
+    if (check.unknown) unknown = true;
+    if (check.deleted) deletedFiles += 1;
+    if (check.reasons.length > 0) changedPaths.add(check.key);
   }
   const allFilesDeleted = deletedFiles === provenance.files.length;
   if (unknown)
@@ -247,8 +276,8 @@ export function findingPathFreshness(
 }
 
 export function findingPathExistence(resolvedPath: string): FindingPathExistence {
-  // SAFETY: Omitting scannedAt disables the only branch that can return "stale".
-  return findingPathFreshness(resolvedPath) as FindingPathExistence;
+  const freshness = findingPathFreshness(resolvedPath);
+  return freshness === "stale" ? "live" : freshness;
 }
 
 export function parseScannedAtMs(scannedAt: string | number | undefined): number | undefined {
@@ -269,6 +298,33 @@ export interface FindingPathPartition<T> {
   truncated: boolean;
 }
 
+interface CitedPathProbe {
+  readonly limit: number;
+  readonly probe: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
+  readonly scannedAtMs: number | undefined;
+  readonly onMissing: FindingMissingPolicy;
+  readonly verdicts: Map<string, FindingPathFreshness>;
+  readonly deadPaths: string[];
+  readonly stalePaths: string[];
+  truncated: boolean;
+}
+
+function probeCitedPath(state: CitedPathProbe, cwd: string, cited: string): FindingPathFreshness {
+  const resolved = resolveRunnerPath(cwd, cited);
+  const known = state.verdicts.get(resolved);
+  if (known !== undefined) return known;
+  if (state.verdicts.size >= state.limit) {
+    state.truncated = true;
+    return "live";
+  }
+  let verdict = state.probe(resolved, state.scannedAtMs);
+  if (verdict === "missing" && state.onMissing === "demote") verdict = "stale";
+  state.verdicts.set(resolved, verdict);
+  if (verdict === "missing") state.deadPaths.push(resolved);
+  else if (verdict === "stale") state.stalePaths.push(resolved);
+  return verdict;
+}
+
 export function partitionFindingsByCitedPath<T>(args: {
   findings: readonly T[];
   cwd: string;
@@ -278,18 +334,20 @@ export function partitionFindingsByCitedPath<T>(args: {
   onMissing?: FindingMissingPolicy;
   existence?: (resolvedPath: string, scannedAtMs?: number) => FindingPathFreshness;
 }): FindingPathPartition<T> {
-  const limit = args.maxUniquePaths ?? MAX_FINDING_PATH_STATS;
-  const probe = args.existence ?? findingPathFreshness;
-  const scannedAtMs = parseScannedAtMs(args.scannedAt);
-  const onMissing = args.onMissing ?? "drop";
+  const state: CitedPathProbe = {
+    limit: args.maxUniquePaths ?? MAX_FINDING_PATH_STATS,
+    probe: args.existence ?? findingPathFreshness,
+    scannedAtMs: parseScannedAtMs(args.scannedAt),
+    onMissing: args.onMissing ?? "drop",
+    verdicts: new Map(),
+    deadPaths: [],
+    stalePaths: [],
+    truncated: false,
+  };
   const rawVerdicts = new Map<string, FindingPathFreshness>();
-  const verdicts = new Map<string, FindingPathFreshness>();
   const live: T[] = [];
   const stale: T[] = [];
   const dropped: T[] = [];
-  const deadPaths: string[] = [];
-  const stalePaths: string[] = [];
-  let truncated = false;
   for (const finding of args.findings) {
     const cited = args.citedPath(finding);
     if (!cited) {
@@ -298,23 +356,7 @@ export function partitionFindingsByCitedPath<T>(args: {
     }
     let verdict = rawVerdicts.get(cited);
     if (verdict === undefined) {
-      const resolved = resolveRunnerPath(args.cwd, cited);
-      const key = resolved;
-      verdict = verdicts.get(key);
-      if (verdict === undefined) {
-        if (verdicts.size >= limit) {
-          truncated = true;
-          verdict = "live";
-        } else {
-          verdict = probe(resolved, scannedAtMs);
-          if (verdict === "missing" && onMissing === "demote") {
-            verdict = "stale";
-          }
-          verdicts.set(key, verdict);
-          if (verdict === "missing") deadPaths.push(resolved);
-          else if (verdict === "stale") stalePaths.push(resolved);
-        }
-      }
+      verdict = probeCitedPath(state, args.cwd, cited);
       rawVerdicts.set(cited, verdict);
     }
     if (verdict === "missing") dropped.push(finding);
@@ -325,10 +367,10 @@ export function partitionFindingsByCitedPath<T>(args: {
     live,
     stale,
     dropped,
-    deadPaths,
-    stalePaths,
-    statCount: verdicts.size,
-    truncated,
+    deadPaths: state.deadPaths,
+    stalePaths: state.stalePaths,
+    statCount: state.verdicts.size,
+    truncated: state.truncated,
   };
 }
 
@@ -441,7 +483,7 @@ function emitStaleLineDemoteRecord<T>(
   });
 }
 
-export function provenanceStamp<T>(provenance: T): string {
+export function provenanceStamp(provenance: LspBoundaryValue): string {
   const parsed = parseAdvisoryProvenance(provenance);
   if (!parsed) return "session unknown / turn unknown / generation unknown";
   return `session ${parsed.revision.sessionId} / turn ${parsed.revision.turnIndex} / generation ${parsed.revision.generation}`;

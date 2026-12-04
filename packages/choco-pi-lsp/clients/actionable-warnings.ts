@@ -1,12 +1,28 @@
-import { compile, map, nullable, obj, opt, unknown } from "@earendil-works/pi-schema";
+import {
+  compile,
+  map,
+  nullable,
+  num,
+  obj,
+  oneOf,
+  opt,
+  str,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
-import { isFiniteNumber } from "./runtime-guards.ts";
+import { isFiniteNumber, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { CacheManager, ModifiedRange } from "./cache-manager.ts";
 import type { Diagnostic } from "./dispatch/types.ts";
 import type { LSPCodeAction, LSPDiagnostic } from "./lsp/client.ts";
-import { applyWorkspaceEdit } from "./lsp/edits.ts";
+import {
+  applyWorkspaceEdit,
+  isWorkspaceEditEnvelope,
+  partialAppliedWorkspaceEdit,
+  type AppliedWorkspaceEdit,
+} from "./lsp/edits.ts";
 import { getLSPService } from "./lsp/index.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { recordLspMutationBatch, type LspMutationContext } from "./lsp-mutation.ts";
@@ -72,14 +88,20 @@ export interface ActionableWarningsReport {
   };
 }
 
-interface WarningSuppressionEntry {
-  status?: "suppressed" | "active" | "resolved";
-  reason?: string;
-  firstSeenAt?: string;
-  lastSeenAt?: string;
-  resolvedAt?: string;
-  seenCount?: number;
-}
+const WarningSuppressionEntrySchema = obj(
+  {
+    status: opt(oneOf(["suppressed", "active", "resolved"])),
+    reason: opt(str()),
+    firstSeenAt: opt(str()),
+    lastSeenAt: opt(str()),
+    resolvedAt: opt(str()),
+    seenCount: opt(num()),
+  },
+  { open: true },
+);
+const isWarningSuppressionEntry = compile(WarningSuppressionEntrySchema).check;
+
+type WarningSuppressionEntry = Static<typeof WarningSuppressionEntrySchema>;
 
 interface WarningStateFile {
   warnings?: Record<string, WarningSuppressionEntry>;
@@ -151,11 +173,24 @@ function serializeAction(action: LSPCodeAction): ActionableWarningAction {
   };
 }
 
+type ParsedWarningStateFile = Static<typeof WarningStateFileSchema>;
+
+function validSuppressionEntries(
+  warnings: ParsedWarningStateFile["warnings"],
+): Record<string, WarningSuppressionEntry> | undefined {
+  if (!warnings) return undefined;
+  const entries: Record<string, WarningSuppressionEntry> = {};
+  for (const [id, entry] of Object.entries(warnings)) {
+    if (isWarningSuppressionEntry(entry)) entries[id] = entry;
+  }
+  return entries;
+}
+
 function deserializeSuppressionState(contents: string | undefined): WarningStateFile {
   try {
-    const parsed = JSON.parse(contents ?? "");
-    // SAFETY: The shallow schema matches the legacy loader; individual fields remain guarded at use sites.
-    return isWarningStateFile(parsed) ? (parsed as WarningStateFile) : {};
+    const parsed: LspBoundaryValue = JSON.parse(contents ?? "");
+    if (!isWarningStateFile(parsed)) return {};
+    return { ...parsed, warnings: validSuppressionEntries(parsed.warnings) };
   } catch {
     return {};
   }
@@ -199,11 +234,12 @@ function updateWarningState(cwd: string, warnings: ActionableWarningRecord[]): v
     retryMs: 10,
     timeoutMessage: "timed out acquiring actionable warning store lock",
     onContention: "skip-log",
-    logContention: () =>
+    logContention: () => {
       logActionableWarningsEvent({
         event: "warning_state_write_dropped",
         metadata: { reason: "lock_contention" },
-      }),
+      });
+    },
   });
 }
 
@@ -309,7 +345,7 @@ function mergeWarnings(records: ActionableWarningRecord[]): ActionableWarningRec
     existing.origin = existing.origin === record.origin ? existing.origin : "merged";
     existing.fixSuggestion ??= record.fixSuggestion;
     existing.fixKind ??= record.fixKind;
-    existing.autoFixAvailable ||= record.autoFixAvailable;
+    if (existing.autoFixAvailable !== true) existing.autoFixAvailable = record.autoFixAvailable;
     const seenActions = new Set(existing.actions.map((a) => `${a.kind ?? ""}|${a.title}`));
     for (const action of record.actions) {
       const key = `${action.kind ?? ""}|${action.title}`;
@@ -324,7 +360,7 @@ function mergeWarnings(records: ActionableWarningRecord[]): ActionableWarningRec
   );
 }
 
-export async function buildActionableWarningsReport(args: {
+interface ActionableWarningsRequest {
   cwd: string;
   sessionId: string;
   turnIndex: number;
@@ -337,10 +373,174 @@ export async function buildActionableWarningsReport(args: {
   fileSeqByPath?: Map<string, number>;
   deltaOnly?: boolean;
   dbg?: (msg: string) => void;
-}): Promise<ActionableWarningsReport> {
+}
+
+interface WarningCollection {
+  readonly request: ActionableWarningsRequest;
+  readonly cwd: string;
+  readonly lspService: ReturnType<typeof getLSPService>;
+  readonly records: ActionableWarningRecord[];
+}
+
+interface FileLspDiagnostics {
+  readonly diags: LSPDiagnostic[];
+  readonly lspSource: "cache" | "fresh";
+}
+
+function readCurrentContent(filePath: string): string | undefined {
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf-8") : undefined;
+}
+
+async function fileLspDiagnostics(
+  collection: WarningCollection,
+  filePath: string,
+): Promise<FileLspDiagnostics | undefined> {
+  const { lspService, request } = collection;
+  const currentContent = readCurrentContent(filePath);
+  const contentHash =
+    currentContent !== undefined
+      ? createHash("sha256").update(currentContent).digest("hex")
+      : undefined;
+  const cached =
+    contentHash !== undefined
+      ? lspService.getLastKnownDiagnostics(filePath, contentHash)
+      : undefined;
+  if (cached !== undefined) return { diags: cached, lspSource: "cache" };
+  try {
+    if (currentContent) await lspService.openFile(filePath, currentContent);
+    return { diags: await lspService.getDiagnostics(filePath), lspSource: "fresh" };
+  } catch (err) {
+    request.dbg?.(`actionable_warnings: LSP diagnostics failed for ${filePath}: ${String(err)}`);
+    logActionableWarningsEvent({
+      event: "lsp_file_skipped",
+      sessionId: request.sessionId,
+      filePath,
+      metadata: { reason: "lsp_error", error: String(err) },
+    });
+    return undefined;
+  }
+}
+
+async function warningWithCodeActions(
+  collection: WarningCollection,
+  filePath: string,
+  diag: LSPDiagnostic,
+): Promise<ActionableWarningRecord> {
+  const record = recordFromLspDiagnostic(diag, filePath, collection.cwd);
+  try {
+    const actions = await collection.lspService.codeAction(
+      filePath,
+      diag.range.start.line,
+      diag.range.start.character,
+      diag.range.end.line,
+      diag.range.end.character,
+    );
+    record.actions = actions.map(serializeAction).slice(0, 5);
+  } catch (err) {
+    collection.request.dbg?.(
+      `actionable_warnings: LSP codeAction failed for ${filePath}: ${String(err)}`,
+    );
+  }
+  return record;
+}
+
+async function collectLspFileWarnings(collection: WarningCollection, file: string): Promise<void> {
+  const { request } = collection;
+  const filePath = path.resolve(collection.cwd, file);
+  if (!collection.lspService.supportsLSP(filePath)) {
+    logActionableWarningsEvent({
+      event: "lsp_file_skipped",
+      sessionId: request.sessionId,
+      filePath,
+      metadata: { reason: "no_lsp_support" },
+    });
+    return;
+  }
+  const lsp = await fileLspDiagnostics(collection, filePath);
+  if (!lsp) return;
+  const ranges = request.modifiedRangesByFile.get(normalizeMapKey(filePath)) ?? [];
+  const diagsWarning = lsp.diags.filter((d) => d.severity === 2);
+  let deltaFiltered = 0;
+  let enriched = 0;
+  for (const diag of diagsWarning) {
+    const line = diag.range.start.line + 1;
+    if (request.deltaOnly !== false && !lineInModifiedRanges(line, ranges)) {
+      deltaFiltered++;
+      continue;
+    }
+    const record = await warningWithCodeActions(collection, filePath, diag);
+    if (record.actions.length === 0) continue;
+    collection.records.push(record);
+    enriched++;
+  }
+  logActionableWarningsEvent({
+    event: "lsp_file_checked",
+    sessionId: request.sessionId,
+    filePath,
+    metadata: {
+      diagsTotal: lsp.diags.length,
+      diagsWarning: diagsWarning.length,
+      deltaFiltered,
+      enriched,
+      modifiedRangesCount: ranges.length,
+      lspSource: lsp.lspSource,
+    },
+  });
+}
+
+function warningsByFile(
+  cwd: string,
+  merged: ActionableWarningRecord[],
+  fileSeqByPath: Map<string, number> | undefined,
+): ActionableWarningsReport["files"] {
+  const byFile = new Map<string, ActionableWarningRecord[]>();
+  for (const warning of merged) {
+    const arr = byFile.get(warning.filePath) ?? [];
+    arr.push(warning);
+    byFile.set(warning.filePath, arr);
+  }
+  return [...byFile.entries()].map(([filePath, warnings]) => ({
+    filePath,
+    displayPath: toRunnerDisplayPath(cwd, filePath),
+    fileSeq: fileSeqByPath?.get(normalizeMapKey(filePath)),
+    warnings,
+  }));
+}
+
+function summarizeWarnings(
+  merged: ActionableWarningRecord[],
+  fileCount: number,
+): ActionableWarningsReport["summary"] {
+  const allActions = merged.flatMap((warning) => warning.actions);
+  const unsuppressed = merged.filter((warning) => !warning.suppressed);
+  const countTier = (tier: ActionableWarningRecord["severity"]): number =>
+    unsuppressed.filter((warning) => warning.severity === tier).length;
+  return {
+    warnings: merged.length,
+    unsuppressed: unsuppressed.length,
+    byTier: {
+      error: countTier("error"),
+      warning: countTier("warning"),
+      info: countTier("info"),
+      hint: countTier("hint"),
+    },
+    suppressed: merged.filter((warning) => warning.suppressed).length,
+    files: fileCount,
+    actions: allActions.length,
+    autoFixEligible: allActions.filter((action) => action.autoFixEligible).length,
+  };
+}
+
+export async function buildActionableWarningsReport(
+  args: ActionableWarningsRequest,
+): Promise<ActionableWarningsReport> {
   const cwd = path.resolve(args.cwd);
-  const records: ActionableWarningRecord[] = [...args.dispatchWarnings];
-  const lspService = getLSPService();
+  const collection: WarningCollection = {
+    request: args,
+    cwd,
+    records: [...args.dispatchWarnings],
+    lspService: getLSPService(),
+  };
 
   logActionableWarningsEvent({
     event: "report_started",
@@ -355,124 +555,13 @@ export async function buildActionableWarningsReport(args: {
   });
 
   if (args.includeLspCodeActions) {
-    for (const file of args.files) {
-      const filePath = path.resolve(cwd, file);
-      if (!lspService.supportsLSP(filePath)) {
-        logActionableWarningsEvent({
-          event: "lsp_file_skipped",
-          sessionId: args.sessionId,
-          filePath,
-          metadata: { reason: "no_lsp_support" },
-        });
-        continue;
-      }
-      let diags: LSPDiagnostic[] | undefined;
-      let lspSource: "cache" | "fresh" = "cache";
-      const currentContent = fs.existsSync(filePath)
-        ? fs.readFileSync(filePath, "utf-8")
-        : undefined;
-      const contentHash =
-        currentContent !== undefined
-          ? createHash("sha256").update(currentContent).digest("hex")
-          : undefined;
-      const cached =
-        contentHash !== undefined
-          ? lspService.getLastKnownDiagnostics(filePath, contentHash)
-          : undefined;
-      if (cached !== undefined) {
-        diags = cached;
-      } else {
-        try {
-          if (currentContent) await lspService.openFile(filePath, currentContent);
-          diags = await lspService.getDiagnostics(filePath);
-          lspSource = "fresh";
-        } catch (err) {
-          args.dbg?.(`actionable_warnings: LSP diagnostics failed for ${filePath}: ${err}`);
-          logActionableWarningsEvent({
-            event: "lsp_file_skipped",
-            sessionId: args.sessionId,
-            filePath,
-            metadata: { reason: "lsp_error", error: String(err) },
-          });
-          continue;
-        }
-      }
-      const ranges = args.modifiedRangesByFile.get(normalizeMapKey(filePath)) ?? [];
-      const diagsWarning = diags.filter((d) => d.severity === 2);
-      let deltaFiltered = 0;
-      let enriched = 0;
-      for (const diag of diagsWarning) {
-        const line = diag.range.start.line + 1;
-        if (args.deltaOnly !== false && !lineInModifiedRanges(line, ranges)) {
-          deltaFiltered++;
-          continue;
-        }
-        const record = recordFromLspDiagnostic(diag, filePath, cwd);
-        try {
-          const actions = await lspService.codeAction(
-            filePath,
-            diag.range.start.line,
-            diag.range.start.character,
-            diag.range.end.line,
-            diag.range.end.character,
-          );
-          record.actions = actions.map(serializeAction).slice(0, 5);
-        } catch (err) {
-          args.dbg?.(`actionable_warnings: LSP codeAction failed for ${filePath}: ${err}`);
-        }
-        if (record.actions.length > 0) {
-          records.push(record);
-          enriched++;
-        }
-      }
-      logActionableWarningsEvent({
-        event: "lsp_file_checked",
-        sessionId: args.sessionId,
-        filePath,
-        metadata: {
-          diagsTotal: diags.length,
-          diagsWarning: diagsWarning.length,
-          deltaFiltered,
-          enriched,
-          modifiedRangesCount: ranges.length,
-          lspSource,
-        },
-      });
-    }
+    for (const file of args.files) await collectLspFileWarnings(collection, file);
   }
 
-  const merged = mergeWarnings(records);
+  const merged = mergeWarnings(collection.records);
   updateWarningState(cwd, merged);
-  const byFile = new Map<string, ActionableWarningRecord[]>();
-  for (const warning of merged) {
-    const arr = byFile.get(warning.filePath) ?? [];
-    arr.push(warning);
-    byFile.set(warning.filePath, arr);
-  }
-  const files = [...byFile.entries()].map(([filePath, warnings]) => ({
-    filePath,
-    displayPath: toRunnerDisplayPath(cwd, filePath),
-    fileSeq: args.fileSeqByPath?.get(normalizeMapKey(filePath)),
-    warnings,
-  }));
-  const allActions = merged.flatMap((warning) => warning.actions);
-  const unsuppressed = merged.filter((warning) => !warning.suppressed);
-  const countTier = (tier: ActionableWarningRecord["severity"]): number =>
-    unsuppressed.filter((warning) => warning.severity === tier).length;
-  const summary = {
-    warnings: merged.length,
-    unsuppressed: unsuppressed.length,
-    byTier: {
-      error: countTier("error"),
-      warning: countTier("warning"),
-      info: countTier("info"),
-      hint: countTier("hint"),
-    },
-    suppressed: merged.filter((warning) => warning.suppressed).length,
-    files: files.length,
-    actions: allActions.length,
-    autoFixEligible: allActions.filter((action) => action.autoFixEligible).length,
-  };
+  const files = warningsByFile(cwd, merged, args.fileSeqByPath);
+  const summary = summarizeWarnings(merged, files.length);
 
   logActionableWarningsEvent({
     event: "report_complete",
@@ -641,120 +730,156 @@ export function checkActionableWarningsReportFresh(args: {
   };
 }
 
-export async function applyConservativeActionableWarningFixes(args: {
+type LspService = ReturnType<typeof getLSPService>;
+
+interface AutofixArgs {
   cwd: string;
   report: ActionableWarningsReport;
   maxFixes?: number;
   dbg?: (msg: string) => void;
   mutationContext?: LspMutationContext;
-}): Promise<ActionableWarningsAutofixSummary> {
-  const summary: ActionableWarningsAutofixSummary = {
-    considered: 0,
-    applied: 0,
-    changedFiles: [],
-    skipped: [],
+}
+
+interface AutofixRun {
+  summary: ActionableWarningsAutofixSummary;
+  changedFiles: Set<string>;
+  appliedResults: AppliedWorkspaceEdit[];
+  failedCount: number;
+}
+
+type WarningActionOutcome = { skipReason: string } | { applied: AppliedWorkspaceEdit };
+
+export async function applyConservativeActionableWarningFixes(
+  args: AutofixArgs,
+): Promise<ActionableWarningsAutofixSummary> {
+  const run: AutofixRun = {
+    summary: { considered: 0, applied: 0, changedFiles: [], skipped: [] },
+    changedFiles: new Set<string>(),
+    appliedResults: [],
+    failedCount: 0,
   };
-  const changedFiles = new Set<string>();
-  const appliedResults: Array<Awaited<ReturnType<typeof applyWorkspaceEdit>>> = [];
-  let failedCount = 0;
   const lspService = getLSPService();
   const maxFixes = Math.max(0, args.maxFixes ?? 5);
-  for (const file of args.report.files) {
-    if (summary.applied >= maxFixes) break;
-    for (const warning of file.warnings) {
-      if (summary.applied >= maxFixes) break;
-      if (warning.suppressed) continue;
-      const eligibleActions = warning.actions.filter((action) => action.autoFixEligible);
-      if (eligibleActions.length !== 1) {
-        if (eligibleActions.length > 1)
-          summary.skipped.push({
-            id: warning.id,
-            reason: "multiple_eligible_actions",
-          });
-        continue;
-      }
-      summary.considered++;
-      if (!warning.line || !warning.column) {
-        summary.skipped.push({ id: warning.id, reason: "missing_position" });
-        continue;
-      }
-      if (!lspService.supportsLSP(warning.filePath)) {
-        summary.skipped.push({ id: warning.id, reason: "no_lsp" });
-        continue;
-      }
-      try {
-        const content = fs.existsSync(warning.filePath)
-          ? fs.readFileSync(warning.filePath, "utf-8")
-          : undefined;
-        if (content) await lspService.openFile(warning.filePath, content);
-        const line = warning.line - 1;
-        const character = warning.column - 1;
-        const actions = await lspService.codeAction(
-          warning.filePath,
-          line,
-          character,
-          line,
-          character,
-        );
-        const title = eligibleActions[0]?.title;
-        const selected = actions.find((action) => action.title === title);
-        if (!selected) {
-          summary.skipped.push({ id: warning.id, reason: "action_not_found" });
-          continue;
-        }
-        const safety = actionSafety(selected);
-        if (!safety.eligible) {
-          summary.skipped.push({
-            id: warning.id,
-            reason: safety.reason ?? "not_safe",
-          });
-          continue;
-        }
-        // SAFETY: actionSafety returned eligible only after verifying selected.edit is present;
-        const edit = selected.edit as Parameters<typeof applyWorkspaceEdit>[0];
-        const applied = await applyWorkspaceEdit(
-          edit,
-          args.cwd,
-          args.mutationContext
-            ? { mutationContext: { ...args.mutationContext, emitSummary: false } }
-            : undefined,
-        );
-        appliedResults.push(applied);
-        for (const changedFile of applied.files) changedFiles.add(changedFile);
-        summary.applied++;
-      } catch (err) {
-        failedCount++;
-        // SAFETY: applyWorkspaceEdit's failure path attaches the exact partial result under this
-        const partial =
-          err instanceof Error && "appliedWorkspaceEdit" in err
-            ? (
-                err as {
-                  appliedWorkspaceEdit?: Awaited<ReturnType<typeof applyWorkspaceEdit>>;
-                }
-              ).appliedWorkspaceEdit
-            : undefined;
-        if (partial) {
-          appliedResults.push(partial);
-          for (const changedFile of partial.files) changedFiles.add(changedFile);
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        args.dbg?.(`actionable_warnings_autofix failed for ${warning.id}: ${message}`);
-        summary.skipped.push({ id: warning.id, reason: "apply_failed" });
-      }
+  for (const warning of args.report.files.flatMap((file) => file.warnings)) {
+    if (run.summary.applied >= maxFixes) break;
+    await autofixWarning(run, warning, lspService, args);
+  }
+  run.summary.changedFiles = [...run.changedFiles];
+  recordAutofixBatch(run, args.mutationContext);
+  return run.summary;
+}
+
+type AutofixTarget = { skipReason: string } | { line: number; character: number };
+
+function autofixTarget(warning: ActionableWarningRecord, lspService: LspService): AutofixTarget {
+  if (!warning.line || !warning.column) return { skipReason: "missing_position" };
+  if (!lspService.supportsLSP(warning.filePath)) return { skipReason: "no_lsp" };
+  return { line: warning.line - 1, character: warning.column - 1 };
+}
+
+async function autofixWarning(
+  run: AutofixRun,
+  warning: ActionableWarningRecord,
+  lspService: LspService,
+  args: AutofixArgs,
+): Promise<void> {
+  if (warning.suppressed) return;
+  const eligibleActions = warning.actions.filter((action) => action.autoFixEligible);
+  if (eligibleActions.length !== 1) {
+    if (eligibleActions.length > 1) {
+      run.summary.skipped.push({ id: warning.id, reason: "multiple_eligible_actions" });
     }
+    return;
   }
-  summary.changedFiles = [...changedFiles];
-  if (args.mutationContext && (summary.considered > 0 || appliedResults.length > 0)) {
-    recordLspMutationBatch(args.mutationContext, {
-      results: appliedResults,
-      considered: summary.considered,
-      completed: summary.applied,
-      failedCount,
-      status: failedCount > 0 ? "failed" : appliedResults.length > 0 ? "success" : "skipped",
-      bookkeep: false,
+  run.summary.considered++;
+  const target = autofixTarget(warning, lspService);
+  if ("skipReason" in target) {
+    run.summary.skipped.push({ id: warning.id, reason: target.skipReason });
+    return;
+  }
+  try {
+    const outcome = await applyWarningAction(warning, target, eligibleActions[0]?.title, {
+      lspService,
+      args,
     });
+    if ("skipReason" in outcome) {
+      run.summary.skipped.push({ id: warning.id, reason: outcome.skipReason });
+      return;
+    }
+    recordAppliedEdit(run, outcome.applied);
+    run.summary.applied++;
+  } catch (err) {
+    recordAutofixFailure(run, warning, err, args.dbg);
   }
-  return summary;
+}
+
+async function applyWarningAction(
+  warning: ActionableWarningRecord,
+  position: { line: number; character: number },
+  title: string | undefined,
+  { lspService, args }: { lspService: LspService; args: AutofixArgs },
+): Promise<WarningActionOutcome> {
+  const content = fs.existsSync(warning.filePath)
+    ? fs.readFileSync(warning.filePath, "utf-8")
+    : undefined;
+  if (content) await lspService.openFile(warning.filePath, content);
+  const { line, character } = position;
+  const actions = await lspService.codeAction(warning.filePath, line, character, line, character);
+  const selected = actions.find((action) => action.title === title);
+  if (!selected) return { skipReason: "action_not_found" };
+  const safety = actionSafety(selected);
+  if (!safety.eligible) return { skipReason: safety.reason ?? "not_safe" };
+  if (!isWorkspaceEditEnvelope(selected.edit)) {
+    throw new Error("selected quickfix edit is not a workspace edit");
+  }
+  const applied = await applyWorkspaceEdit(
+    selected.edit,
+    args.cwd,
+    args.mutationContext
+      ? { mutationContext: { ...args.mutationContext, emitSummary: false } }
+      : undefined,
+  );
+  return { applied };
+}
+
+function recordAppliedEdit(run: AutofixRun, applied: AppliedWorkspaceEdit): void {
+  run.appliedResults.push(applied);
+  for (const changedFile of applied.files) run.changedFiles.add(changedFile);
+}
+
+function recordAutofixFailure(
+  run: AutofixRun,
+  warning: ActionableWarningRecord,
+  cause: unknown,
+  dbg: ((msg: string) => void) | undefined,
+): void {
+  run.failedCount++;
+  const partial = partialAppliedWorkspaceEdit(cause);
+  if (partial) recordAppliedEdit(run, partial);
+  const message = cause instanceof Error ? cause.message : String(cause);
+  dbg?.(`actionable_warnings_autofix failed for ${warning.id}: ${message}`);
+  run.summary.skipped.push({ id: warning.id, reason: "apply_failed" });
+}
+
+function autofixBatchStatus(run: AutofixRun): "failed" | "success" | "skipped" {
+  if (run.failedCount > 0) return "failed";
+  return run.appliedResults.length > 0 ? "success" : "skipped";
+}
+
+function recordAutofixBatch(
+  run: AutofixRun,
+  mutationContext: LspMutationContext | undefined,
+): void {
+  if (!mutationContext) return;
+  if (run.summary.considered === 0 && run.appliedResults.length === 0) return;
+  recordLspMutationBatch(mutationContext, {
+    results: run.appliedResults,
+    considered: run.summary.considered,
+    completed: run.summary.applied,
+    failedCount: run.failedCount,
+    status: autofixBatchStatus(run),
+    bookkeep: false,
+  });
 }
 
 export function formatActionableWarningsAdvisory(

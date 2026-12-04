@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { buildComponentImplementationHints } from "../figma/src/figma-component-hints.ts";
 import { getImplementationContext, summarizeNode } from "../figma/src/figma-summarizer.ts";
-import { parseFigmaJson, type FigmaValue } from "../figma/src/figma-values.ts";
+import { figmaString, parseFigmaJson, type FigmaValue } from "../figma/src/figma-values.ts";
 
 async function fixture(name: string): Promise<FigmaValue> {
   return parseFigmaJson(
@@ -34,6 +34,6 @@ test("buildComponentImplementationHints combines summary, variants, accessibilit
       (hint) => hint.role === "dialog" || hint.role === "button",
     ),
   );
-  assert.match(String(hints.frameworkHints?.snippet), /export function SettingsModal/);
+  assert.match(figmaString(hints.frameworkHints?.snippet), /export function SettingsModal/);
   assert.ok(hints.metadata.nextSteps.some((step) => step.includes("Code Connect")));
 });

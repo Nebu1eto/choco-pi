@@ -6,6 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 import { mayTriggerTurn } from "@choco-pi/shared/stop-control";
 import {
   AGENT_MESSAGE_TYPES,
@@ -104,6 +105,8 @@ function formatReplyWaitResult(result: ReplyWaitResult, address: string, timeout
         `Question ${result.requestId} to ${address} was not delivered: ${result.error}`,
         true,
       );
+    default:
+      return assertNever(result, "reply wait result");
   }
 }
 
@@ -183,6 +186,214 @@ async function deliverQuestion(
   return formatReplyWaitResult(await pending, recipient.address, timeoutMs);
 }
 
+type ToolResult = ReturnType<typeof textResult>;
+type ResolvedRecipient = Extract<RecipientResolution<AgentMessageRecord>, { ok: true }>;
+type AgentRecipient = Extract<ResolvedRecipient, { kind: "agent" }>;
+type RootRecipient = Extract<ResolvedRecipient, { kind: "root" }>;
+type MessageDelivery = ReturnType<typeof classifyMessageDelivery>;
+type SenderLookup = { ok: true; sender: SenderView } | { ok: false; result: ToolResult };
+type SteerOutcome =
+  | { ok: true; disposition: QueuedInputDisposition }
+  | { ok: false; result: ToolResult };
+
+interface OutgoingMessage {
+  sender: SenderView;
+  type: AgentMessageType;
+  envelope: string;
+}
+
+function resolveSender(context: AgentMessageToolContext): SenderLookup {
+  const sender: SenderView = { identity: ROOT_AGENT_PATH };
+  if (!context.senderAgentId) return { ok: true, sender };
+  const record = context.manager.getRecord(context.senderAgentId);
+  if (!record) {
+    return {
+      ok: false,
+      result: textResult(`Calling agent not found: "${context.senderAgentId}".`, true),
+    };
+  }
+  try {
+    sender.identity = getAgentIdentity(record);
+    sender.root = record.admissionRoot;
+    sender.epoch = record.admissionEpoch;
+  } catch {
+    return {
+      ok: false,
+      result: textResult(`Calling agent identity unavailable: "${context.senderAgentId}".`, true),
+    };
+  }
+  return { ok: true, sender };
+}
+
+function steeredResult(address: string): ToolResult {
+  return textResult(
+    `Message steered to ${address}; it arrives at the recipient's next safe boundary.`,
+  );
+}
+
+function sendToRoot(
+  context: AgentMessageToolContext,
+  recipient: RootRecipient,
+  outgoing: OutgoingMessage,
+): ToolResult {
+  const { sender, type, envelope } = outgoing;
+  context.pi.sendMessage(
+    { customType: "subagent-message", content: envelope, display: true },
+    {
+      deliverAs: "steer",
+      triggerTurn: mayTriggerTurn(sender.root, sender.epoch),
+    },
+  );
+  context.pi.events.emit("subagents:message", {
+    from: sender.identity,
+    to: recipient.address,
+    toId: undefined,
+    type,
+    queued: false,
+  });
+  return steeredResult(recipient.address);
+}
+
+function deliveryRefusal(
+  recipient: AgentRecipient,
+  delivery: MessageDelivery,
+): ToolResult | undefined {
+  if (delivery === "closing") {
+    return textResult(
+      `Agent ${recipient.address} is cancelling and cannot receive new work.`,
+      true,
+    );
+  }
+  if (delivery === "finished") {
+    return textResult(
+      `Agent ${recipient.address} already finished (status: ${recipient.record.status}).`,
+      true,
+    );
+  }
+  return undefined;
+}
+
+function resolvePendingReplyFor(
+  context: AgentMessageToolContext,
+  params: AgentMessageParams,
+  sender: SenderView,
+  recipient: AgentRecipient,
+): ToolResult | undefined {
+  const recipientId = recipient.record.id;
+  const resolvedRequest = context.manager.resolvePendingReply?.({
+    requesterId: recipientId,
+    responderId: context.senderAgentId ?? ROOT_AGENT_PATH,
+    responderIdentity: sender.identity,
+    replyTo: params.reply_to,
+    message: params.message,
+  });
+  if (resolvedRequest === undefined) return undefined;
+  context.pi.events.emit("subagents:message", {
+    from: sender.identity,
+    to: recipient.address,
+    toId: recipientId,
+    type: "REPLY",
+    queued: false,
+    replyTo: resolvedRequest,
+  });
+  return textResult(`Resolved pending request ${resolvedRequest} for ${recipient.address}.`);
+}
+
+function isStaleDelivery(
+  context: AgentMessageToolContext,
+  recipient: AgentRecipient,
+  session: SteerableAgentSession,
+  generation: number,
+): boolean {
+  const current = context.manager.getRecord(recipient.record.id);
+  return (
+    current !== recipient.record ||
+    (current.resultGeneration ?? 1) !== generation ||
+    current.session !== session ||
+    current.cancellation?.generation === generation ||
+    classifyMessageDelivery(current) !== "running"
+  );
+}
+
+async function steerRecipient(
+  context: AgentMessageToolContext,
+  recipient: AgentRecipient,
+  session: SteerableAgentSession,
+  envelope: string,
+): Promise<SteerOutcome> {
+  const generation = recipient.record.resultGeneration ?? 1;
+  let disposition: QueuedInputDisposition;
+  try {
+    disposition = await session.steer(envelope);
+  } catch (error) {
+    return {
+      ok: false,
+      result: textResult(
+        `Failed to deliver to ${recipient.address}: ${error instanceof Error ? error.message : String(error)}`,
+        true,
+      ),
+    };
+  }
+  if (isStaleDelivery(context, recipient, session, generation)) {
+    return {
+      ok: false,
+      result: textResult(
+        `Delivery to ${recipient.address} is stale: the recipient was replaced, cancelled, or shut down while the message was in flight.`,
+        true,
+      ),
+    };
+  }
+  return { ok: true, disposition };
+}
+
+function deliveredResult(
+  address: string,
+  held: boolean,
+  disposition: QueuedInputDisposition | undefined,
+): ToolResult {
+  if (held) return textResult(`Message held for ${address} until its session starts.`);
+  if (disposition === "handled") {
+    return textResult(
+      `Message to ${address} was handled by an input handler in the recipient's session and was not queued; the recipient's model will not receive it as a message.`,
+    );
+  }
+  return steeredResult(address);
+}
+
+async function deliverToAgent(
+  context: AgentMessageToolContext,
+  params: AgentMessageParams,
+  recipient: AgentRecipient,
+  outgoing: OutgoingMessage,
+): Promise<ToolResult> {
+  const delivery = classifyMessageDelivery(recipient.record);
+  const refusal = deliveryRefusal(recipient, delivery);
+  if (refusal !== undefined) return refusal;
+  const replied = resolvePendingReplyFor(context, params, outgoing.sender, recipient);
+  if (replied !== undefined) return replied;
+
+  const session = recipient.record.session;
+  const held = delivery === "queued" || !session;
+  let disposition: QueuedInputDisposition | undefined;
+  if (held) {
+    recipient.record.pendingSteers ??= [];
+    recipient.record.pendingSteers.push(outgoing.envelope);
+  } else {
+    const steered = await steerRecipient(context, recipient, session, outgoing.envelope);
+    if (!steered.ok) return steered.result;
+    disposition = steered.disposition;
+  }
+
+  context.pi.events.emit("subagents:message", {
+    from: outgoing.sender.identity,
+    to: recipient.address,
+    toId: recipient.record.id,
+    type: outgoing.type,
+    queued: held,
+  });
+  return deliveredResult(recipient.address, held, disposition);
+}
+
 export async function deliverAgentMessage(
   context: AgentMessageToolContext,
   params: AgentMessageParams,
@@ -190,21 +401,9 @@ export async function deliverAgentMessage(
   if (params.reply_to !== undefined && !isValidRequestId(params.reply_to)) {
     return textResult("Invalid reply_to: expected 1-64 characters matching [A-Za-z0-9_-].", true);
   }
-  const lookup = (id: string) => context.manager.getRecord(id);
-  const sender: SenderView = { identity: ROOT_AGENT_PATH };
-  if (context.senderAgentId) {
-    const record = lookup(context.senderAgentId);
-    if (!record) {
-      return textResult(`Calling agent not found: "${context.senderAgentId}".`, true);
-    }
-    try {
-      sender.identity = getAgentIdentity(record);
-      sender.root = record.admissionRoot;
-      sender.epoch = record.admissionEpoch;
-    } catch {
-      return textResult(`Calling agent identity unavailable: "${context.senderAgentId}".`, true);
-    }
-  }
+  const senderLookup = resolveSender(context);
+  if (!senderLookup.ok) return senderLookup.result;
+  const sender = senderLookup.sender;
 
   const recipient = resolveMessageRecipient(params.to, context.manager.listAgents());
   if (!recipient.ok) return textResult(recipient.error, true);
@@ -218,108 +417,9 @@ export async function deliverAgentMessage(
     type,
     params.reply_to === undefined ? {} : { replyTo: params.reply_to },
   );
-
-  if (recipient.kind === "root") {
-    context.pi.sendMessage(
-      { customType: "subagent-message", content: envelope, display: true },
-      {
-        deliverAs: "steer",
-        triggerTurn: mayTriggerTurn(sender.root, sender.epoch),
-      },
-    );
-    context.pi.events.emit("subagents:message", {
-      from: sender.identity,
-      to: recipient.address,
-      toId: undefined,
-      type,
-      queued: false,
-    });
-    return textResult(
-      `Message steered to ${recipient.address}; it arrives at the recipient's next safe boundary.`,
-    );
-  }
-
-  const delivery = classifyMessageDelivery(recipient.record);
-  if (delivery === "closing") {
-    return textResult(
-      `Agent ${recipient.address} is cancelling and cannot receive new work.`,
-      true,
-    );
-  }
-  if (delivery === "finished") {
-    return textResult(
-      `Agent ${recipient.address} already finished (status: ${recipient.record.status}).`,
-      true,
-    );
-  }
-
-  const recipientId = recipient.record.id;
-  const resolvedRequest = context.manager.resolvePendingReply?.({
-    requesterId: recipientId,
-    responderId: context.senderAgentId ?? ROOT_AGENT_PATH,
-    responderIdentity: sender.identity,
-    replyTo: params.reply_to,
-    message: params.message,
-  });
-  if (resolvedRequest !== undefined) {
-    context.pi.events.emit("subagents:message", {
-      from: sender.identity,
-      to: recipient.address,
-      toId: recipientId,
-      type: "REPLY",
-      queued: false,
-      replyTo: resolvedRequest,
-    });
-    return textResult(`Resolved pending request ${resolvedRequest} for ${recipient.address}.`);
-  }
-
-  const session = recipient.record.session;
-  const held = delivery === "queued" || !session;
-  const generation = recipient.record.resultGeneration ?? 1;
-  let disposition: QueuedInputDisposition | undefined;
-  if (held) {
-    recipient.record.pendingSteers ??= [];
-    recipient.record.pendingSteers.push(envelope);
-  } else {
-    try {
-      disposition = await session.steer(envelope);
-    } catch (error) {
-      return textResult(
-        `Failed to deliver to ${recipient.address}: ${error instanceof Error ? error.message : String(error)}`,
-        true,
-      );
-    }
-    const current = context.manager.getRecord(recipientId);
-    if (
-      current !== recipient.record ||
-      (current.resultGeneration ?? 1) !== generation ||
-      current.session !== session ||
-      current.cancellation?.generation === generation ||
-      classifyMessageDelivery(current) !== "running"
-    ) {
-      return textResult(
-        `Delivery to ${recipient.address} is stale: the recipient was replaced, cancelled, or shut down while the message was in flight.`,
-        true,
-      );
-    }
-  }
-
-  context.pi.events.emit("subagents:message", {
-    from: sender.identity,
-    to: recipient.address,
-    toId: recipientId,
-    type,
-    queued: held,
-  });
-  if (held) return textResult(`Message held for ${recipient.address} until its session starts.`);
-  if (disposition === "handled") {
-    return textResult(
-      `Message to ${recipient.address} was handled by an input handler in the recipient's session and was not queued; the recipient's model will not receive it as a message.`,
-    );
-  }
-  return textResult(
-    `Message steered to ${recipient.address}; it arrives at the recipient's next safe boundary.`,
-  );
+  const outgoing: OutgoingMessage = { sender, type, envelope };
+  if (recipient.kind === "root") return sendToRoot(context, recipient, outgoing);
+  return deliverToAgent(context, params, recipient, outgoing);
 }
 
 export function createAgentMessageTool(context: AgentMessageToolContext): ToolDefinition {

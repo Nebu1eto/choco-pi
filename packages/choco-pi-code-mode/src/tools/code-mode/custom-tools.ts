@@ -1,5 +1,10 @@
 import type { BoundaryValue } from "../boundary.ts";
-import { isBooleanValue, isObjectValue, isStringValue } from "../boundary.ts";
+import {
+  isBooleanValue,
+  isMutableBoundaryArray,
+  isObjectValue,
+  isStringValue,
+} from "../boundary.ts";
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -42,7 +47,7 @@ function optionalString(value: BoundaryValue, field: string, path: string): stri
 
 function stringArray(value: BoundaryValue, field: string, path: string): string[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.some((entry) => !isStringValue(entry)))
+  if (!isMutableBoundaryArray(value) || !value.every((entry) => isStringValue(entry)))
     throw new Error(`${path}: ${field} must be an array of strings`);
   return [...value];
 }
@@ -91,8 +96,8 @@ export function parseCustomTool(path: string, text: string): CustomToolDefinitio
     throw new Error(
       `${path}: unknown field${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}`,
     );
-  const command = requiredString(value["command"], "command", path);
-  const args = stringArray(value["args"], "args", path);
+  const command = requiredString(value.command, "command", path);
+  const args = stringArray(value.args, "args", path);
   const resolvedCommand =
     !isAbsolute(command) && (command.includes("/") || command.includes("\\"))
       ? resolve(dirname(path), command)
@@ -100,14 +105,14 @@ export function parseCustomTool(path: string, text: string): CustomToolDefinitio
   const nodeScript = isAbsolute(resolvedCommand) && NODE_SCRIPT_PATTERN.test(resolvedCommand);
   return {
     name,
-    usage: requiredString(value["usage"], "usage", path),
-    description: optionalString(value["description"], "description", path),
-    output: optionalString(value["output"], "output", path),
-    deferLoading: deferLoading(value["defer_loading"], path),
+    usage: requiredString(value.usage, "usage", path),
+    description: optionalString(value.description, "description", path),
+    output: optionalString(value.output, "output", path),
+    deferLoading: deferLoading(value.defer_loading, path),
     command: nodeScript ? nodeExecutable() : resolvedCommand,
     args: nodeScript ? [resolvedCommand, ...args] : args,
-    input: inputMode(value["input"], path),
-    yieldTimeMs: optionalNonNegativeInteger(value["yield_time_ms"], "yield_time_ms", path),
+    input: inputMode(value.input, path),
+    yieldTimeMs: optionalNonNegativeInteger(value.yield_time_ms, "yield_time_ms", path),
     sourcePath: path,
   };
 }

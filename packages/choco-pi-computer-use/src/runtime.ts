@@ -152,7 +152,7 @@ export class ResourceScheduler {
     resourceKey: string,
     work: (epoch: number) => Promise<T>,
   ): Promise<{ value: T; epoch: number }> {
-    return await this.enqueue(resourceKey, async (record) => ({
+    return this.enqueue(resourceKey, async (record) => ({
       value: await work(record.epoch),
       epoch: record.epoch,
     }));
@@ -163,7 +163,7 @@ export class ResourceScheduler {
     expectedEpoch: number,
     work: (epoch: number) => Promise<T>,
   ): Promise<{ value: T; epoch: number }> {
-    return await this.enqueue(resourceKey, async (record) => {
+    return this.enqueue(resourceKey, async (record) => {
       if (record.epoch !== expectedEpoch)
         throw new StaleResourceStateError(resourceKey, expectedEpoch, record.epoch);
       return { value: await work(record.epoch), epoch: record.epoch };
@@ -175,7 +175,7 @@ export class ResourceScheduler {
     baseEpoch: number,
     work: (nextEpoch: number) => Promise<T>,
   ): Promise<{ value: T; epoch: number }> {
-    return await this.enqueue(resourceKey, async (record) => {
+    return this.enqueue(resourceKey, async (record) => {
       if (record.epoch !== baseEpoch)
         throw new StaleResourceStateError(resourceKey, baseEpoch, record.epoch);
       const nextEpoch = record.epoch + 1;

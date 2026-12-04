@@ -44,7 +44,8 @@ export async function selectAdvisorModel<M extends ModelIdentity>(
   session: ModelIdentity | undefined,
   registry: AdvisorModelRegistry<M>,
   loadCandidates: () => Promise<ModelIdentity[]>,
-  loadVariants: () => Promise<ReadonlyMap<string, string>> = async () => new Map(),
+  loadVariants: () => Promise<ReadonlyMap<string, string>> = () =>
+    Promise.resolve(new Map<string, string>()),
 ): Promise<AdvisorModelSelection<M>> {
   const variants = lowerKeys(await loadVariants());
   const available = registry.getAvailable();

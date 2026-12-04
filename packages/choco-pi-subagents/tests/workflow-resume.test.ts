@@ -28,7 +28,7 @@ class Runner implements WorkflowStepRunner {
   starts: string[] = [];
   adopted: { id: string; agentId: string; prompt: string }[] = [];
   prompts = new Map<string, string>();
-  private pending = new Map<string, (result: WorkflowRunnerResult) => void>();
+  private readonly pending = new Map<string, (result: WorkflowRunnerResult) => void>();
 
   run(step: WorkflowStepDefinition, prompt: string, context: WorkflowRunnerContext) {
     this.starts.push(step.id);

@@ -1,3 +1,6 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { stringValue } from "@choco-pi/shared/value-guards";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -167,7 +170,7 @@ type ScriptParentMessage =
   | { envelope: AgentBrowserScriptBrowserEnvelopeView; id: number; type: "response" };
 
 export interface AgentBrowserScriptBrowserEnvelopeView {
-  data: AgentBrowserScriptBrowserEnvelope["data"] | ToolOutputValue;
+  data: AgentBrowserScriptBrowserEnvelope["data"];
   details: AgentBrowserScriptBrowserEnvelope["details"] | ToolOutputValue;
   diagnostic: AgentBrowserScriptBrowserEnvelope["diagnostic"] | ToolOutputValue;
   error: string | undefined;
@@ -198,8 +201,8 @@ export function toScriptBrowserEnvelopeView(
   };
 }
 
-export function compileAgentBrowserScript<Input>(
-  input: Input,
+export function compileAgentBrowserScript(
+  input: RuntimeValue,
 ): CompilationResult<CompiledAgentBrowserScript> {
   if (!isString(input)) return { error: "script must be a string." };
   const bytes = Buffer.byteLength(input, "utf8");
@@ -238,8 +241,8 @@ function getScriptCallPolicyError(args: string[]): string | undefined {
   return undefined;
 }
 
-export function validateAgentBrowserScriptBrowserParams<Input>(
-  input: Input,
+export function validateAgentBrowserScriptBrowserParams(
+  input: RuntimeValue,
 ): AgentBrowserScriptBrowserParamsValidation {
   if (!isInputRecord(input)) return { error: "script browser(params) requires an object." };
   const unsupportedField = Object.keys(input).find(
@@ -361,7 +364,8 @@ function buildFailedRun(options: {
 function describeScriptError(
   error: { message?: InputRecord[string]; name?: InputRecord[string] } | undefined,
 ): string {
-  const name = isString(error?.name) && error.name.length > 0 ? error.name.slice(0, 80) : "Error";
+  const rawName = stringValue(error?.name);
+  const name = rawName !== undefined && rawName.length > 0 ? rawName.slice(0, 80) : "Error";
   const message =
     isString(error?.message) && error.message.length > 0
       ? error.message.replace(/[\r\n]+/g, " ").slice(0, 400)
@@ -381,8 +385,12 @@ function isScriptChildMessage<Value>(value: Value): value is Value & ScriptChild
 function waitForChildExit(child: ChildProcessWithoutNullStreams): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
-    child.once("exit", () => resolve());
-    child.once("error", () => resolve());
+    child.once("exit", () => {
+      resolve();
+    });
+    child.once("error", () => {
+      resolve();
+    });
   });
 }
 
@@ -405,68 +413,79 @@ async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promi
   if (timer) clearTimeout(timer);
 }
 
-function serializeFinalOutput<Value>(value: Value): string | undefined {
+function serializeFinalOutput(value: RuntimeValue): string | undefined {
   if (value === undefined) return undefined;
   return JSON.stringify(value);
 }
 
-export async function runAgentBrowserScript(
+type ScriptCallMessage = Extract<ScriptChildMessage, { type: "call" }>;
+type ScriptCompleteMessage = Extract<ScriptChildMessage, { type: "complete" }>;
+type ScriptEmitMessage = Extract<ScriptChildMessage, { type: "emit" }>;
+
+interface ScriptFailureFlags {
+  aborted?: boolean;
+  timedOut?: boolean;
+}
+
+interface ScriptFailure {
+  error: string;
+  failureCategory: AgentBrowserFailureCategory;
+}
+
+interface ScriptRunPlan {
+  timeoutMs: number;
+  workerPath: string;
+}
+
+function buildPreflightFailure(
+  error: string,
+  failureCategory: AgentBrowserFailureCategory,
+  flags: ScriptFailureFlags = {},
+): AgentBrowserScriptRunResult {
+  return buildFailedRun({
+    ...flags,
+    callCount: 0,
+    emitCount: 0,
+    error,
+    failureCategory,
+    rejectedCallCount: 0,
+    steps: [],
+  });
+}
+
+function isValidScriptTimeout(timeoutMs: number): boolean {
+  return (
+    Number.isSafeInteger(timeoutMs) &&
+    timeoutMs > 0 &&
+    timeoutMs <= AGENT_BROWSER_SCRIPT_MAX_TIMEOUT_MS
+  );
+}
+
+function prepareScriptRun(
   options: RunAgentBrowserScriptOptions,
-): Promise<AgentBrowserScriptRunResult> {
+): ScriptRunPlan | AgentBrowserScriptRunResult {
   const compiled = compileAgentBrowserScript(options.code);
-  if (compiled.error) {
-    return buildFailedRun({
-      callCount: 0,
-      emitCount: 0,
-      error: compiled.error,
-      failureCategory: "validation-error",
-      rejectedCallCount: 0,
-      steps: [],
-    });
-  }
+  if (compiled.error) return buildPreflightFailure(compiled.error, "validation-error");
   const timeoutMs = options.timeoutMs ?? AGENT_BROWSER_SCRIPT_DEFAULT_TIMEOUT_MS;
-  if (
-    !Number.isSafeInteger(timeoutMs) ||
-    timeoutMs <= 0 ||
-    timeoutMs > AGENT_BROWSER_SCRIPT_MAX_TIMEOUT_MS
-  ) {
-    return buildFailedRun({
-      callCount: 0,
-      emitCount: 0,
-      error: `script timeout_ms must be between 1 and ${AGENT_BROWSER_SCRIPT_MAX_TIMEOUT_MS}.`,
-      failureCategory: "validation-error",
-      rejectedCallCount: 0,
-      steps: [],
-    });
+  if (!isValidScriptTimeout(timeoutMs)) {
+    return buildPreflightFailure(
+      `script timeout_ms must be between 1 and ${AGENT_BROWSER_SCRIPT_MAX_TIMEOUT_MS}.`,
+      "validation-error",
+    );
   }
   if (options.signal?.aborted) {
-    return buildFailedRun({
-      aborted: true,
-      callCount: 0,
-      emitCount: 0,
-      error: "Script execution was aborted.",
-      failureCategory: "aborted",
-      rejectedCallCount: 0,
-      steps: [],
-    });
+    return buildPreflightFailure("Script execution was aborted.", "aborted", { aborted: true });
   }
-
-  let workerPath: string;
   try {
-    workerPath = resolveScriptWorkerPath();
+    return { timeoutMs, workerPath: resolveScriptWorkerPath() };
   } catch (error) {
     const message = error instanceof Error ? error.message : "Compiled script worker is missing.";
-    return buildFailedRun({
-      callCount: 0,
-      emitCount: 0,
-      error: message,
-      failureCategory: "missing-binary",
-      rejectedCallCount: 0,
-      steps: [],
-    });
+    return buildPreflightFailure(message, "missing-binary");
   }
+}
 
-  const child = spawn(
+function spawnScriptWorker(workerPath: string): ChildProcessWithoutNullStreams {
+  return spawn(
     nodeExecutable(),
     [
       "--permission",
@@ -481,274 +500,360 @@ export async function runAgentBrowserScript(
       stdio: ["pipe", "pipe", "pipe"],
     },
   );
-  child.stdin.on("error", () => undefined);
-  let stdoutBuffer = Buffer.alloc(0);
-  let stderrBytes = 0;
-  let cumulativeBytes = 0;
-  let callCount = 0;
-  let rejectedCallCount = 0;
-  let leaseStarted = false;
-  let ready = false;
-  let stopping = false;
-  let activeCallController: AbortController | undefined;
-  const emissions: unknown[] = [];
-  const steps: AgentBrowserScriptStepSummary[] = [];
-  const messages: ScriptChildMessage[] = [];
-  let draining = false;
-  let drainPromise = Promise.resolve();
-  let resolveResult!: (result: AgentBrowserScriptRunResult) => void;
-  const resultPromise = new Promise<AgentBrowserScriptRunResult>((resolve) => {
-    resolveResult = resolve;
-  });
-  const childExit = waitForChildExit(child);
-  let timeout: NodeJS.Timeout | undefined;
-  let killTimer: NodeJS.Timeout | undefined;
+}
 
-  const sendParentMessage = async (message: ScriptParentMessage): Promise<void> => {
+function getFinalOutputError(data: RuntimeValue): string | undefined {
+  let serialized: string | undefined;
+  try {
+    serialized = serializeFinalOutput(data);
+  } catch {
+    return "Final script output must be JSON-serializable.";
+  }
+  if (
+    serialized !== undefined &&
+    Buffer.byteLength(serialized, "utf8") > AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES
+  ) {
+    return `Final script output exceeds ${AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES} bytes.`;
+  }
+  return undefined;
+}
+
+class AgentBrowserScriptSandboxRun {
+  private activeCallController: AbortController | undefined;
+  private callCount = 0;
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly childExit: Promise<void>;
+  private cumulativeBytes = 0;
+  private drainPromise = Promise.resolve();
+  private draining = false;
+  private readonly emissions: unknown[] = [];
+  private leaseStarted = false;
+  private readonly messages: ScriptChildMessage[] = [];
+  private readonly options: RunAgentBrowserScriptOptions;
+  private ready = false;
+  private rejectedCallCount = 0;
+  private resolveResult: (result: AgentBrowserScriptRunResult) => void = () => undefined;
+  private readonly resultPromise: Promise<AgentBrowserScriptRunResult>;
+  private stderrBytes = 0;
+  private stdoutBuffer = Buffer.alloc(0);
+  private readonly steps: AgentBrowserScriptStepSummary[] = [];
+  private stopping = false;
+  private timeout: NodeJS.Timeout | undefined;
+  private readonly timeoutMs: number;
+
+  constructor(
+    options: RunAgentBrowserScriptOptions,
+    child: ChildProcessWithoutNullStreams,
+    timeoutMs: number,
+  ) {
+    this.options = options;
+    this.child = child;
+    this.timeoutMs = timeoutMs;
+    child.stdin.on("error", () => undefined);
+    this.resultPromise = new Promise<AgentBrowserScriptRunResult>((resolve) => {
+      this.resolveResult = resolve;
+    });
+    this.childExit = waitForChildExit(child);
+  }
+
+  start(): Promise<AgentBrowserScriptRunResult> {
+    this.options.signal?.addEventListener("abort", this.abortListener, { once: true });
+    this.timeout = setTimeout(() => {
+      void this.fail(
+        `Script execution timed out after ${this.timeoutMs}ms.`,
+        "timeout",
+        { timedOut: true },
+        true,
+      );
+    }, this.timeoutMs);
+    this.child.stdout.on("data", (chunk: Buffer) => {
+      this.handleStdout(chunk);
+    });
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      this.handleStderr(chunk);
+    });
+    this.child.once("error", () => {
+      if (!this.stopping)
+        void this.fail("Unable to start the script sandbox.", "upstream-error", {}, true);
+    });
+    this.child.once("exit", () => {
+      if (!this.stopping)
+        void this.fail("Script sandbox exited before completion.", "upstream-error", {}, true);
+    });
+    return this.resultPromise;
+  }
+
+  private readonly abortListener = (): void => {
+    void this.fail("Script execution was aborted.", "aborted", { aborted: true }, true);
+  };
+
+  private async sendParentMessage(message: ScriptParentMessage): Promise<void> {
     const line = `${JSON.stringify(message)}\n`;
     const bytes = Buffer.byteLength(line, "utf8");
     if (
       bytes > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES ||
-      cumulativeBytes + bytes > AGENT_BROWSER_SCRIPT_IPC_CUMULATIVE_MAX_BYTES
+      this.cumulativeBytes + bytes > AGENT_BROWSER_SCRIPT_IPC_CUMULATIVE_MAX_BYTES
     ) {
       throw new Error("Script IPC limit exceeded.");
     }
-    cumulativeBytes += bytes;
+    this.cumulativeBytes += bytes;
     await new Promise<void>((resolve, reject) => {
-      child.stdin.write(line, (error) => (error ? reject(error) : resolve()));
+      this.child.stdin.write(line, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
     });
-  };
+  }
 
-  const finish = async (
-    result: AgentBrowserScriptRunResult,
-    waitForDrain: boolean,
-  ): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    if (timeout) clearTimeout(timeout);
-    options.signal?.removeEventListener("abort", abortListener);
-    activeCallController?.abort();
-    killTimer = terminateChild(child);
-    if (waitForDrain) await settleWithin(drainPromise, 5_000);
-    await settleWithin(childExit, 1_000);
+  private async finish(result: AgentBrowserScriptRunResult, waitForDrain: boolean): Promise<void> {
+    if (this.stopping) return;
+    this.stopping = true;
+    if (this.timeout) clearTimeout(this.timeout);
+    this.options.signal?.removeEventListener("abort", this.abortListener);
+    this.activeCallController?.abort();
+    const killTimer = terminateChild(this.child);
+    if (waitForDrain) await settleWithin(this.drainPromise, 5_000);
+    await settleWithin(this.childExit, 1_000);
     clearTimeout(killTimer);
-    resolveResult(result);
-  };
+    this.resolveResult(result);
+  }
 
-  const fail = (
+  private fail(
     error: string,
     failureCategory: AgentBrowserFailureCategory,
-    flags: { aborted?: boolean; timedOut?: boolean } = {},
+    flags: ScriptFailureFlags = {},
     waitForDrain = false,
-  ): Promise<void> =>
-    finish(
+  ): Promise<void> {
+    return this.finish(
       buildFailedRun({
         ...flags,
-        callCount,
-        emitCount: emissions.length,
+        callCount: this.callCount,
+        emitCount: this.emissions.length,
         error,
         failureCategory,
-        rejectedCallCount,
-        steps,
+        rejectedCallCount: this.rejectedCallCount,
+        steps: this.steps,
       }),
       waitForDrain,
     );
-
-  const abortListener = () => {
-    void fail("Script execution was aborted.", "aborted", { aborted: true }, true);
-  };
-  options.signal?.addEventListener("abort", abortListener, { once: true });
-  timeout = setTimeout(() => {
-    void fail(
-      `Script execution timed out after ${timeoutMs}ms.`,
-      "timeout",
-      { timedOut: true },
-      true,
-    );
-  }, timeoutMs);
-
-  const drainMessages = async (): Promise<void> => {
-    if (draining) return;
-    draining = true;
-    try {
-      while (!stopping && messages.length > 0) {
-        const message = messages.shift();
-        if (!message) continue;
-        if (message.type === "ready") {
-          if (ready) {
-            await fail("Sandbox sent a duplicate ready message.", "upstream-error");
-            return;
-          }
-          ready = true;
-          try {
-            await sendParentMessage({ code: options.code, type: "start" });
-          } catch {
-            await fail("Unable to start the script sandbox.", "upstream-error");
-            return;
-          }
-          continue;
-        }
-        if (!ready) {
-          await fail("Sandbox sent a message before it was ready.", "upstream-error");
-          return;
-        }
-        if (message.type === "emit") {
-          if (!Object.hasOwn(message, "value")) {
-            await fail(
-              "emit(value) requires a JSON-serializable value; undefined and functions are not supported.",
-              "validation-error",
-            );
-            return;
-          }
-          emissions.push(message.value);
-          continue;
-        }
-        if (message.type === "complete") {
-          if (message.error) {
-            await fail(describeScriptError(message.error), "script-error");
-            return;
-          }
-          const data =
-            emissions.length === 0
-              ? message.hasValue
-                ? message.value
-                : undefined
-              : emissions.length === 1
-                ? emissions[0]
-                : emissions;
-          let serialized: string | undefined;
-          try {
-            serialized = serializeFinalOutput(data);
-          } catch {
-            await fail("Final script output must be JSON-serializable.", "validation-error");
-            return;
-          }
-          if (
-            serialized !== undefined &&
-            Buffer.byteLength(serialized, "utf8") > AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES
-          ) {
-            await fail(
-              `Final script output exceeds ${AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES} bytes.`,
-              "validation-error",
-            );
-            return;
-          }
-          await finish(
-            { callCount, data, emitCount: emissions.length, ok: true, rejectedCallCount, steps },
-            false,
-          );
-          return;
-        }
-
-        callCount += 1;
-        if (callCount > AGENT_BROWSER_SCRIPT_MAX_CALLS) {
-          await fail(
-            `Script browser call limit exceeded (${AGENT_BROWSER_SCRIPT_MAX_CALLS}).`,
-            "validation-error",
-          );
-          return;
-        }
-        const validated = validateAgentBrowserScriptBrowserParams(message.params);
-        let envelope: AgentBrowserScriptBrowserEnvelope;
-        if (!validated.params) {
-          rejectedCallCount += 1;
-          envelope = buildRejectedCallEnvelope(
-            validated.error ?? "Invalid script browser call.",
-            validated.policyBlocked === true,
-          );
-        } else {
-          if (!leaseStarted) {
-            try {
-              options.beforeFirstCall?.();
-              leaseStarted = true;
-            } catch {
-              await fail("Unable to persist the isolated script session lease.", "upstream-error");
-              return;
-            }
-          }
-          activeCallController = new AbortController();
-          try {
-            envelope = normalizeBrowserEnvelope(
-              await options.dispatch(validated.params, activeCallController.signal),
-            );
-          } catch {
-            envelope = buildRejectedCallEnvelope(
-              "The ordinary agent_browser executor failed while dispatching this call.",
-              false,
-            );
-          } finally {
-            activeCallController = undefined;
-          }
-          if (stopping) return;
-        }
-        steps.push(buildStepSummary(callCount - 1, envelope));
-        try {
-          await sendParentMessage({
-            envelope: toScriptBrowserEnvelopeView(envelope),
-            id: message.id,
-            type: "response",
-          });
-        } catch {
-          await fail("Unable to return a browser result to the script sandbox.", "upstream-error");
-          return;
-        }
-      }
-    } finally {
-      draining = false;
-      if (!stopping && messages.length > 0) scheduleDrain();
-    }
-  };
-
-  function scheduleDrain(): void {
-    if (draining || stopping) return;
-    drainPromise = drainMessages();
   }
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    if (stopping) return;
-    stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
-    if (stdoutBuffer.length > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES) {
-      void fail("Script IPC message limit exceeded.", "validation-error", {}, true);
+  private scheduleDrain(): void {
+    if (this.draining || this.stopping) return;
+    this.drainPromise = this.drainMessages();
+  }
+
+  private async drainMessages(): Promise<void> {
+    if (this.draining) return;
+    this.draining = true;
+    try {
+      while (!this.stopping && this.messages.length > 0) {
+        const message = this.messages.shift();
+        if (message) await this.handleMessage(message);
+      }
+    } finally {
+      this.draining = false;
+      if (!this.stopping && this.messages.length > 0) this.scheduleDrain();
+    }
+  }
+
+  private handleMessage(message: ScriptChildMessage): Promise<void> {
+    if (message.type === "ready") return this.handleReady();
+    if (!this.ready) {
+      return this.fail("Sandbox sent a message before it was ready.", "upstream-error");
+    }
+    if (message.type === "emit") return this.handleEmit(message);
+    if (message.type === "complete") return this.handleComplete(message);
+    return this.handleCall(message);
+  }
+
+  private async handleReady(): Promise<void> {
+    if (this.ready) {
+      await this.fail("Sandbox sent a duplicate ready message.", "upstream-error");
       return;
     }
-    for (;;) {
-      const newline = stdoutBuffer.indexOf(10);
-      if (newline < 0) break;
-      const lineBuffer = stdoutBuffer.subarray(0, newline);
-      stdoutBuffer = stdoutBuffer.subarray(newline + 1);
-      const bytes = lineBuffer.length + 1;
-      if (
-        bytes > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES ||
-        cumulativeBytes + bytes > AGENT_BROWSER_SCRIPT_IPC_CUMULATIVE_MAX_BYTES
-      ) {
-        void fail("Script IPC limit exceeded.", "validation-error", {}, true);
-        return;
-      }
-      cumulativeBytes += bytes;
-      try {
-        const parsed: InputRecord[string] = JSON.parse(lineBuffer.toString("utf8"));
-        if (!isScriptChildMessage(parsed)) throw new Error("invalid message");
-        messages.push(parsed);
-      } catch {
-        void fail("Sandbox returned an invalid IPC message.", "upstream-error", {}, true);
-        return;
-      }
+    this.ready = true;
+    try {
+      await this.sendParentMessage({ code: this.options.code, type: "start" });
+    } catch {
+      await this.fail("Unable to start the script sandbox.", "upstream-error");
     }
-    scheduleDrain();
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderrBytes += chunk.length;
-    if (stderrBytes > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES && !stopping) {
-      void fail("Sandbox stderr limit exceeded.", "upstream-error", {}, true);
-    }
-  });
-  child.once("error", () => {
-    if (!stopping) void fail("Unable to start the script sandbox.", "upstream-error", {}, true);
-  });
-  child.once("exit", () => {
-    if (!stopping)
-      void fail("Script sandbox exited before completion.", "upstream-error", {}, true);
-  });
+  }
 
-  return await resultPromise;
+  private async handleEmit(message: ScriptEmitMessage): Promise<void> {
+    if (!Object.hasOwn(message, "value")) {
+      await this.fail(
+        "emit(value) requires a JSON-serializable value; undefined and functions are not supported.",
+        "validation-error",
+      );
+      return;
+    }
+    this.emissions.push(message.value);
+  }
+
+  private async handleComplete(message: ScriptCompleteMessage): Promise<void> {
+    if (message.error) {
+      await this.fail(describeScriptError(message.error), "script-error");
+      return;
+    }
+    let data = message.hasValue ? message.value : undefined;
+    if (this.emissions.length === 1) data = this.emissions[0];
+    if (this.emissions.length > 1) data = this.emissions;
+    const outputError = getFinalOutputError(data);
+    if (outputError) {
+      await this.fail(outputError, "validation-error");
+      return;
+    }
+    await this.finish(
+      {
+        callCount: this.callCount,
+        data,
+        emitCount: this.emissions.length,
+        ok: true,
+        rejectedCallCount: this.rejectedCallCount,
+        steps: this.steps,
+      },
+      false,
+    );
+  }
+
+  private async handleCall(message: ScriptCallMessage): Promise<void> {
+    this.callCount += 1;
+    if (this.callCount > AGENT_BROWSER_SCRIPT_MAX_CALLS) {
+      await this.fail(
+        `Script browser call limit exceeded (${AGENT_BROWSER_SCRIPT_MAX_CALLS}).`,
+        "validation-error",
+      );
+      return;
+    }
+    const envelope = await this.resolveCallEnvelope(message);
+    if (!envelope) return;
+    this.steps.push(buildStepSummary(this.callCount - 1, envelope));
+    try {
+      await this.sendParentMessage({
+        envelope: toScriptBrowserEnvelopeView(envelope),
+        id: message.id,
+        type: "response",
+      });
+    } catch {
+      await this.fail("Unable to return a browser result to the script sandbox.", "upstream-error");
+    }
+  }
+
+  private async resolveCallEnvelope(
+    message: ScriptCallMessage,
+  ): Promise<AgentBrowserScriptBrowserEnvelope | undefined> {
+    const validated = validateAgentBrowserScriptBrowserParams(message.params);
+    if (!validated.params) {
+      this.rejectedCallCount += 1;
+      return buildRejectedCallEnvelope(
+        validated.error ?? "Invalid script browser call.",
+        validated.policyBlocked === true,
+      );
+    }
+    if (!(await this.ensureLeaseStarted())) return undefined;
+    const envelope = await this.dispatchCall(validated.params);
+    return this.stopping ? undefined : envelope;
+  }
+
+  private async ensureLeaseStarted(): Promise<boolean> {
+    if (this.leaseStarted) return true;
+    try {
+      this.options.beforeFirstCall?.();
+      this.leaseStarted = true;
+      return true;
+    } catch {
+      await this.fail("Unable to persist the isolated script session lease.", "upstream-error");
+      return false;
+    }
+  }
+
+  private async dispatchCall(
+    params: AgentBrowserScriptBrowserParams,
+  ): Promise<AgentBrowserScriptBrowserEnvelope> {
+    this.activeCallController = new AbortController();
+    try {
+      return normalizeBrowserEnvelope(
+        await this.options.dispatch(params, this.activeCallController.signal),
+      );
+    } catch {
+      return buildRejectedCallEnvelope(
+        "The ordinary agent_browser executor failed while dispatching this call.",
+        false,
+      );
+    } finally {
+      this.activeCallController = undefined;
+    }
+  }
+
+  private handleStdout(chunk: Buffer): void {
+    if (this.stopping) return;
+    this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
+    if (this.stdoutBuffer.length > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES) {
+      void this.fail("Script IPC message limit exceeded.", "validation-error", {}, true);
+      return;
+    }
+    const failure = this.consumeStdoutLines();
+    if (failure) {
+      void this.fail(failure.error, failure.failureCategory, {}, true);
+      return;
+    }
+    this.scheduleDrain();
+  }
+
+  private consumeStdoutLines(): ScriptFailure | undefined {
+    for (
+      let newline = this.stdoutBuffer.indexOf(10);
+      newline >= 0;
+      newline = this.stdoutBuffer.indexOf(10)
+    ) {
+      const lineBuffer = this.stdoutBuffer.subarray(0, newline);
+      this.stdoutBuffer = this.stdoutBuffer.subarray(newline + 1);
+      const failure = this.acceptStdoutLine(lineBuffer);
+      if (failure) return failure;
+    }
+    return undefined;
+  }
+
+  private acceptStdoutLine(lineBuffer: Buffer): ScriptFailure | undefined {
+    const bytes = lineBuffer.length + 1;
+    if (
+      bytes > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES ||
+      this.cumulativeBytes + bytes > AGENT_BROWSER_SCRIPT_IPC_CUMULATIVE_MAX_BYTES
+    ) {
+      return { error: "Script IPC limit exceeded.", failureCategory: "validation-error" };
+    }
+    this.cumulativeBytes += bytes;
+    try {
+      const parsed = parseJsonValue(lineBuffer.toString("utf8"));
+      if (!isScriptChildMessage(parsed)) throw new Error("invalid message");
+      this.messages.push(parsed);
+      return undefined;
+    } catch {
+      return {
+        error: "Sandbox returned an invalid IPC message.",
+        failureCategory: "upstream-error",
+      };
+    }
+  }
+
+  private handleStderr(chunk: Buffer): void {
+    this.stderrBytes += chunk.length;
+    if (this.stderrBytes > AGENT_BROWSER_SCRIPT_IPC_MESSAGE_MAX_BYTES && !this.stopping) {
+      void this.fail("Sandbox stderr limit exceeded.", "upstream-error", {}, true);
+    }
+  }
+}
+
+export async function runAgentBrowserScript(
+  options: RunAgentBrowserScriptOptions,
+): Promise<AgentBrowserScriptRunResult> {
+  const plan = prepareScriptRun(options);
+  if (!("workerPath" in plan)) return plan;
+  const run = new AgentBrowserScriptSandboxRun(
+    options,
+    spawnScriptWorker(plan.workerPath),
+    plan.timeoutMs,
+  );
+  return run.start();
 }

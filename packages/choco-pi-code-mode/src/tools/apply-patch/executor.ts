@@ -101,16 +101,8 @@ export async function executePatchWithRust({
     return parsed.result;
   }
 
-  const result = parsed.result ?? {
-    changedFiles: [],
-    createdFiles: [],
-    deletedFiles: [],
-    movedFiles: [],
-    fuzz: 0,
-  };
-  const errorMessage = collapseDuplicatedError(
-    parsed.error ?? child.stderr ?? "apply_patch failed",
-  );
+  const result = parsed.result;
+  const errorMessage = collapseDuplicatedError(parsed.error ?? child.stderr);
   let parsedActions: ReturnType<typeof parsePatchActions> = [];
   try {
     parsedActions = parsePatchActions({ text: patchText }).map((action) => ({

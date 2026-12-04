@@ -1,86 +1,108 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  arr,
+  bool,
+  compile,
+  num,
+  obj,
+  opt,
+  str,
+  union,
+  type Static,
+} from "@earendil-works/pi-schema";
+import { parseJson } from "./parse-json.ts";
 
 const [tracePath, sessionDir] = process.argv.slice(2);
 if (!tracePath || !sessionDir) {
   throw new Error("usage: node coordination-host-check.ts <trace.jsonl> <session-dir>");
 }
 
-interface TraceEntry {
-  sequence?: number;
-  event?: string;
-  marker?: string;
-  childAlias?: string;
-  model?: string;
-  id?: string;
-  alias?: string;
-  generation?: number;
-  status?: string;
-  sessionFile?: string;
-  customType?: string;
-  content?: string;
-  deliverAs?: string;
-  triggerTurn?: boolean;
-  from?: string;
-  to?: string;
-  type?: string;
-  queued?: boolean;
-  toolName?: string;
-  args?: string;
-  result?: string;
-  eventData?: string;
-  isError?: boolean;
-  coordination?: number;
-  terminal?: number;
-  complete?: boolean;
-  count?: number;
-}
+const TraceEntrySchema = obj(
+  {
+    sequence: opt(num()),
+    event: opt(str()),
+    marker: opt(str()),
+    childAlias: opt(str()),
+    model: opt(str()),
+    id: opt(str()),
+    alias: opt(str()),
+    generation: opt(num()),
+    status: opt(str()),
+    sessionFile: opt(str()),
+    customType: opt(str()),
+    content: opt(str()),
+    deliverAs: opt(str()),
+    triggerTurn: opt(bool()),
+    from: opt(str()),
+    to: opt(str()),
+    type: opt(str()),
+    queued: opt(bool()),
+    toolName: opt(str()),
+    args: opt(str()),
+    result: opt(str()),
+    eventData: opt(str()),
+    isError: opt(bool()),
+    coordination: opt(num()),
+    terminal: opt(num()),
+    complete: opt(bool()),
+    count: opt(num()),
+  },
+  { open: true },
+);
+type TraceEntry = Static<typeof TraceEntrySchema>;
+const traceEntryValidator = compile(TraceEntrySchema);
 
-interface ContentBlock {
-  type?: string;
-  text?: string;
-  name?: string;
-  arguments?: ToolArguments;
-}
+const ToolArgumentsSchema = obj(
+  {
+    agent_id: opt(str()),
+    prompt: opt(str()),
+    description: opt(str()),
+    name: opt(str()),
+    subagent_type: opt(str()),
+    model: opt(str()),
+    thinking: opt(str()),
+    max_turns: opt(num()),
+    timeout_ms: opt(num()),
+    max_tool_calls: opt(num()),
+    run_in_background: opt(bool()),
+    isolated: opt(bool()),
+    to: opt(str()),
+    message: opt(str()),
+    type: opt(str()),
+  },
+  { open: true },
+);
+const toolArgumentsValidator = compile(ToolArgumentsSchema);
 
-interface ToolArguments {
-  agent_id?: string;
-  prompt?: string;
-  description?: string;
-  name?: string;
-  subagent_type?: string;
-  model?: string;
-  thinking?: string;
-  max_turns?: number;
-  timeout_ms?: number;
-  max_tool_calls?: number;
-  run_in_background?: boolean;
-  isolated?: boolean;
-  to?: string;
-  message?: string;
-  type?: string;
-}
+const ContentBlockSchema = obj(
+  { type: opt(str()), text: opt(str()), name: opt(str()), arguments: opt(ToolArgumentsSchema) },
+  { open: true },
+);
+type ContentBlock = Static<typeof ContentBlockSchema>;
+const ContentSchema = union([str(), arr(ContentBlockSchema)]);
 
-interface CompletedEventData {
-  id?: string;
-  status?: string;
-}
+const completedEventDataValidator = compile(
+  obj({ id: opt(str()), status: opt(str()) }, { open: true }),
+);
+const agentArgumentsValidator = compile(obj({ agent_id: opt(str()) }, { open: true }));
+const toolContentValidator = compile(
+  obj({ content: opt(arr(ContentBlockSchema)) }, { open: true }),
+);
 
-interface SessionEntry {
-  type?: string;
-  customType?: string;
-  content?: string | ContentBlock[];
-  message?: {
-    role?: string;
-    toolName?: string;
-    content?: string | ContentBlock[];
-  };
-}
-
-function parseLine<T>(line: string): T {
-  // SAFETY: Every consumed optional field is checked against exact acceptance values below.
-  return JSON.parse(line) as T;
-}
+const SessionEntrySchema = obj(
+  {
+    type: opt(str()),
+    customType: opt(str()),
+    content: opt(ContentSchema),
+    message: opt(
+      obj({ role: opt(str()), toolName: opt(str()), content: opt(ContentSchema) }, { open: true }),
+    ),
+  },
+  { open: true },
+);
+type SessionEntry = Static<typeof SessionEntrySchema>;
+const sessionEntryValidator = compile(SessionEntrySchema);
 
 function requireEvidence(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`coordination host check failed: ${message}`);
@@ -97,7 +119,7 @@ function xmlValue(xml: string, element: string): string | undefined {
 }
 
 const traceLines = (await readFile(tracePath, "utf8")).split("\n").filter(Boolean);
-const entries = traceLines.map((line) => parseLine<TraceEntry>(line));
+const entries = traceLines.map((line) => parseJson(line, traceEntryValidator));
 requireEvidence(entries.length > 0, "trace is empty");
 requireEvidence(
   entries.every((entry, index) => entry.sequence === index + 1),
@@ -111,7 +133,7 @@ function matches(predicate: (entry: TraceEntry) => boolean): TraceEntry[] {
 function one(predicate: (entry: TraceEntry) => boolean, message: string): TraceEntry {
   const found = matches(predicate);
   requireEvidence(found.length === 1, message);
-  return found[0]!;
+  return found[0];
 }
 
 function position(entry: TraceEntry): number {
@@ -148,7 +170,7 @@ const agentStart = one(
   (entry) => entry.event === "tool_start" && entry.toolName === "Agent",
   "native Agent tool did not start exactly once",
 );
-const agentArgs = parseLine<ToolArguments>(agentStart.args ?? "{}");
+const agentArgs = parseJson(agentStart.args ?? "{}", toolArgumentsValidator);
 requireEvidence(
   agentArgs.model === "coordination-fixture/child",
   "Agent used the wrong child model",
@@ -227,7 +249,7 @@ const settlementReleased = one(
   (entry) => entry.event === "settlement_barrier_released",
   "settlement barrier did not release exactly once",
 );
-const publicationEvent = parseLine<CompletedEventData>(publication.eventData ?? "{}");
+const publicationEvent = parseJson(publication.eventData ?? "{}", completedEventDataValidator);
 
 for (const entry of [
   deliveryStarted,
@@ -295,11 +317,11 @@ const resultEnd = one(
 );
 requireEvidence(resultStart.args !== undefined, "get_subagent_result arguments missing");
 requireEvidence(
-  parseLine<{ agent_id?: string }>(resultStart.args).agent_id === childId,
+  parseJson(resultStart.args, agentArgumentsValidator).agent_id === childId,
   "get_subagent_result child ID mismatch",
 );
 requireEvidence(resultEnd.isError === false, "get_subagent_result returned an error");
-const resultPayload = parseLine<{ content?: ContentBlock[] }>(resultEnd.result ?? "{}");
+const resultPayload = parseJson(resultEnd.result ?? "{}", toolContentValidator);
 requireEvidence(
   contentText(resultPayload.content).includes(`Agent: ${childId}\n`) &&
     contentText(resultPayload.content).includes("Status: completed"),
@@ -350,7 +372,7 @@ for (const path of discoveredSessionFiles) {
     (await readFile(path, "utf8"))
       .split("\n")
       .filter(Boolean)
-      .map((line) => parseLine<SessionEntry>(line)),
+      .map((line) => parseJson(line, sessionEntryValidator)),
   );
 }
 requireEvidence(sessions.size > 0, "no persisted session JSONL found");
@@ -374,11 +396,11 @@ requireEvidence(
   rootSessions.length === 1,
   "could not identify one root session from its Agent call",
 );
-const rootEntries = rootSessions[0]![1];
+const rootEntries = rootSessions[0][1];
 const persistedAgentCalls = toolCalls(rootEntries, "Agent");
 requireEvidence(persistedAgentCalls.length === 1, "persisted Agent call is not unique");
 requireEvidence(
-  !JSON.stringify(persistedAgentCalls[0]!.arguments).includes(marker),
+  !JSON.stringify(persistedAgentCalls[0].arguments).includes(marker),
   "marker leaked into persisted Agent arguments",
 );
 
@@ -396,7 +418,7 @@ const persistedMessages = rootEntries.filter(
 );
 requireEvidence(persistedMessages.length === 1, "persisted coordination message is not unique");
 requireEvidence(
-  contentText(persistedMessages[0]!.content) === messageSend.content,
+  contentText(persistedMessages[0].content) === messageSend.content,
   "persisted coordination envelope differs from the actual send",
 );
 const persistedNotices = rootEntries.filter(
@@ -404,8 +426,8 @@ const persistedNotices = rootEntries.filter(
 );
 requireEvidence(persistedNotices.length === 1, "persisted terminal notification is not unique");
 requireEvidence(
-  xmlValue(contentText(persistedNotices[0]!.content), "task-id") === childId &&
-    Number(xmlValue(contentText(persistedNotices[0]!.content), "generation")) === generation,
+  xmlValue(contentText(persistedNotices[0].content), "task-id") === childId &&
+    Number(xmlValue(contentText(persistedNotices[0].content), "generation")) === generation,
   "persisted terminal notification identity or generation mismatch",
 );
 
@@ -417,8 +439,8 @@ const persistedResults = rootEntries.filter(
 );
 requireEvidence(persistedResults.length === 1, "persisted result consumption is not unique");
 requireEvidence(
-  contentText(persistedResults[0]!.message?.content).includes(`Agent: ${childId}\n`) &&
-    contentText(persistedResults[0]!.message?.content).includes("Status: completed"),
+  contentText(persistedResults[0].message?.content).includes(`Agent: ${childId}\n`) &&
+    contentText(persistedResults[0].message?.content).includes("Status: completed"),
   "persisted terminal result lacks the completed child identity",
 );
 

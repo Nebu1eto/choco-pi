@@ -289,26 +289,28 @@ function isUiFeatureKey(value: string): value is keyof UiFeaturesConfig {
   return value === "editor" || value === "statusLine" || value === "viewportIndicators";
 }
 
+const FOOTER_SEGMENT_KEYS: ReadonlySet<string> = new Set([
+  "cwd",
+  "sessionName",
+  "gitBranch",
+  "gitStatus",
+  "gitCounts",
+  "runtime",
+  "modelInfo",
+  "context",
+  "tokens",
+  "cost",
+  "sessionDuration",
+  "username",
+  "time",
+  "os",
+  "packageVersion",
+  "gitCommit",
+  "gitMetrics",
+] satisfies (keyof FooterSegmentsConfig)[]);
+
 function isFooterSegmentKey(value: string): value is keyof FooterSegmentsConfig {
-  return (
-    value === "cwd" ||
-    value === "sessionName" ||
-    value === "gitBranch" ||
-    value === "gitStatus" ||
-    value === "gitCounts" ||
-    value === "runtime" ||
-    value === "modelInfo" ||
-    value === "context" ||
-    value === "tokens" ||
-    value === "cost" ||
-    value === "sessionDuration" ||
-    value === "username" ||
-    value === "time" ||
-    value === "os" ||
-    value === "packageVersion" ||
-    value === "gitCommit" ||
-    value === "gitMetrics"
-  );
+  return FOOTER_SEGMENT_KEYS.has(value);
 }
 
 export function validColorSourceEntries(record: BoundaryRecord): Partial<ColorSourcesConfig> {

@@ -1,8 +1,10 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 
 import { getAgentBrowserSessionIdentityKey } from "../../argv-grammar.ts";
-import { hasRuntimeType, isRecord, parsePositiveInteger } from "../../parsing.ts";
+import { hasRuntimeType, isRecord, parsePositiveInteger, isRuntimeArray } from "../../parsing.ts";
 import type { CommandInfo } from "../../runtime.ts";
 import {
   formatSessionArtifactRetentionSummary,
@@ -17,7 +19,6 @@ import type {
   ArtifactVerificationSummary,
   FileArtifactKind,
   FileArtifactMetadata,
-  SavedFileMetadata,
   SavedFilePresentationDetails,
   SessionArtifactManifest,
   SessionArtifactManifestEntry,
@@ -136,22 +137,31 @@ function isDownloadWaitSubcommand(subcommand: string | undefined): boolean {
   return subcommand === "--download" || subcommand === "-d";
 }
 
+const COMMAND_ARTIFACT_KINDS = new Map<string, FileArtifactKind>([
+  ["screenshot", "image"],
+  ["pdf", "pdf"],
+  ["download", "download"],
+  ["trace", "trace"],
+  ["profiler", "profile"],
+]);
+
+function isContactSheetPath(path: string | undefined): boolean {
+  const lowerPath = path?.toLowerCase();
+  return (
+    lowerPath?.endsWith(".contact-sheet.png") === true ||
+    lowerPath?.endsWith("-contact-sheet.png") === true
+  );
+}
+
 function getArtifactKind(commandInfo: CommandInfo, path?: string): FileArtifactKind | undefined {
-  if (commandInfo.command === "screenshot") return "image";
-  if (commandInfo.command === "diff" && commandInfo.subcommand === "screenshot") return "image";
-  if (commandInfo.command === "pdf") return "pdf";
-  if (commandInfo.command === "download") return "download";
-  if (commandInfo.command === "wait" && isDownloadWaitSubcommand(commandInfo.subcommand))
-    return "download";
-  if (commandInfo.command === "state" && commandInfo.subcommand === "save") return "file";
-  if (commandInfo.command === "trace") return "trace";
-  if (commandInfo.command === "profiler") return "profile";
-  if (commandInfo.command === "record")
-    return path?.toLowerCase().endsWith(".contact-sheet.png") ||
-      path?.toLowerCase().endsWith("-contact-sheet.png")
-      ? "image"
-      : "video";
-  if (commandInfo.command === "network" && commandInfo.subcommand === "har") return "har";
+  const { command, subcommand } = commandInfo;
+  const commandKind = COMMAND_ARTIFACT_KINDS.get(command ?? "");
+  if (commandKind) return commandKind;
+  if (command === "diff") return subcommand === "screenshot" ? "image" : undefined;
+  if (command === "wait") return isDownloadWaitSubcommand(subcommand) ? "download" : undefined;
+  if (command === "state") return subcommand === "save" ? "file" : undefined;
+  if (command === "record") return isContactSheetPath(path) ? "image" : "video";
+  if (command === "network") return subcommand === "har" ? "har" : undefined;
   return undefined;
 }
 
@@ -159,37 +169,28 @@ function isNonFileArtifactPathCandidate(path: string): boolean {
   return /^(?:data|blob|https?|javascript|mailto):/i.test(path.trim());
 }
 
-function extractPathStrings<Value>(data: Value): string[] {
+function isFilePathCandidate(value: RuntimeValue): value is string {
+  return (
+    hasRuntimeType(value, "string") &&
+    value.trim().length > 0 &&
+    !isNonFileArtifactPathCandidate(value)
+  );
+}
+
+function extractPathStrings(data: RuntimeValue): string[] {
   if (hasRuntimeType(data, "string")) {
     return data.trim().length > 0 && !isNonFileArtifactPathCandidate(data) ? [data] : [];
   }
   if (!isRecord(data)) {
     return [];
   }
-
-  const paths: string[] = [];
+  const paths = new Set<string>();
   for (const key of PATH_FIELD_CANDIDATES) {
     const value = data[key];
-    if (
-      hasRuntimeType(value, "string") &&
-      value.trim().length > 0 &&
-      !isNonFileArtifactPathCandidate(value)
-    ) {
-      paths.push(value);
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (
-          hasRuntimeType(item, "string") &&
-          item.trim().length > 0 &&
-          !isNonFileArtifactPathCandidate(item)
-        ) {
-          paths.push(item);
-        }
-      }
-    }
+    const candidates = isRuntimeArray(value) ? value : [value];
+    for (const candidate of candidates) if (isFilePathCandidate(candidate)) paths.add(candidate);
   }
-  return [...new Set(paths)];
+  return [...paths];
 }
 
 export interface ArtifactRequestContext {
@@ -211,7 +212,7 @@ function artifactMtimeIsOutsideCommandWindow(
   );
 }
 
-async function buildFileArtifactMetadata(options: {
+interface FileArtifactRequest {
   artifactMaxUpdatedAtMs?: number;
   artifactMinUpdatedAtMs?: number;
   artifactRequest?: ArtifactRequestContext;
@@ -220,76 +221,99 @@ async function buildFileArtifactMetadata(options: {
   namespace?: string;
   path: string;
   sessionName?: string;
-}): Promise<FileArtifactMetadata | undefined> {
+}
+
+interface ArtifactFileState {
+  exists: boolean | undefined;
+  sizeBytes: number | undefined;
+  stale: boolean;
+  updatedAtMs: number | undefined;
+}
+
+async function inspectArtifactFile(
+  absolutePath: string,
+  options: FileArtifactRequest,
+): Promise<ArtifactFileState> {
+  try {
+    const fileStats = await stat(absolutePath);
+    const commandCreatesArtifact = !isDownloadWaitCommand(options.commandInfo);
+    return {
+      exists: true,
+      sizeBytes: fileStats.size,
+      stale:
+        commandCreatesArtifact &&
+        artifactMtimeIsOutsideCommandWindow(
+          fileStats.mtimeMs,
+          options.artifactMinUpdatedAtMs,
+          options.artifactMaxUpdatedAtMs,
+        ),
+      updatedAtMs: fileStats.mtimeMs,
+    };
+  } catch {
+    return { exists: false, sizeBytes: undefined, stale: false, updatedAtMs: undefined };
+  }
+}
+
+function getFileArtifactStatus(
+  pendingRecording: boolean,
+  fileState: ArtifactFileState,
+  requestStatus: FileArtifactMetadata["status"],
+): FileArtifactMetadata["status"] {
+  if (pendingRecording) return "pending";
+  if (fileState.exists === false) return "missing";
+  if (fileState.stale) return "stale";
+  return requestStatus ?? "saved";
+}
+
+const PENDING_ARTIFACT_FILE_STATE: ArtifactFileState = {
+  exists: undefined,
+  sizeBytes: undefined,
+  stale: false,
+  updatedAtMs: undefined,
+};
+
+async function buildFileArtifactMetadata(
+  options: FileArtifactRequest,
+): Promise<FileArtifactMetadata | undefined> {
   const kind = getArtifactKind(options.commandInfo, options.path);
   if (!kind) {
     return undefined;
   }
-
-  const absolutePath = options.artifactRequest?.absolutePath ?? resolve(options.cwd, options.path);
-  const displayPath = options.artifactRequest?.path ?? options.path;
+  const { artifactRequest, commandInfo } = options;
+  const absolutePath = artifactRequest?.absolutePath ?? resolve(options.cwd, options.path);
   const extension = extname(absolutePath || options.path).toLowerCase() || undefined;
   const pendingRecording = isPendingRecordingCommand(
-    options.commandInfo.command,
-    options.commandInfo.subcommand,
+    commandInfo.command,
+    commandInfo.subcommand,
     kind,
   );
-  let exists: boolean | undefined;
-  let sizeBytes: number | undefined;
-  let stale = false;
-  let updatedAtMs: number | undefined;
-  if (!pendingRecording) {
-    try {
-      const fileStats = await stat(absolutePath);
-      exists = true;
-      sizeBytes = fileStats.size;
-      updatedAtMs = fileStats.mtimeMs;
-      const commandCreatesArtifact = !(
-        options.commandInfo.command === "wait" &&
-        isDownloadWaitSubcommand(options.commandInfo.subcommand)
-      );
-      stale =
-        commandCreatesArtifact &&
-        artifactMtimeIsOutsideCommandWindow(
-          updatedAtMs,
-          options.artifactMinUpdatedAtMs,
-          options.artifactMaxUpdatedAtMs,
-        );
-    } catch {
-      exists = false;
-    }
-  }
-
+  const fileState = pendingRecording
+    ? PENDING_ARTIFACT_FILE_STATE
+    : await inspectArtifactFile(absolutePath, options);
   return {
     absolutePath,
     artifactType: kind,
-    command: options.commandInfo.command,
+    command: commandInfo.command,
     cwd: options.cwd,
-    exists,
+    exists: fileState.exists,
     extension,
     kind,
     mediaType: extension ? ARTIFACT_EXTENSION_TO_MEDIA_TYPE[extension] : undefined,
     namespace: options.namespace,
-    path: displayPath,
+    path: artifactRequest?.path ?? options.path,
     recordingState: pendingRecording ? "openRecording" : undefined,
-    requestedPath: options.artifactRequest?.path,
+    requestedPath: artifactRequest?.path,
     session: options.sessionName,
-    sizeBytes,
-    status: pendingRecording
-      ? "pending"
-      : exists === false
-        ? "missing"
-        : stale
-          ? "stale"
-          : (options.artifactRequest?.status ?? "saved"),
-    subcommand: options.commandInfo.subcommand,
-    tempPath: options.artifactRequest?.tempPath,
-    updatedAtMs,
+    sizeBytes: fileState.sizeBytes,
+    status: getFileArtifactStatus(pendingRecording, fileState, artifactRequest?.status),
+    subcommand: commandInfo.subcommand,
+    tempPath: artifactRequest?.tempPath,
+    updatedAtMs: fileState.updatedAtMs,
     willExistOnStop: pendingRecording ? true : undefined,
   };
 }
 
-async function buildPreviousRestartRecordingArtifact(options: {
+interface PreviousRecordingRequest {
   artifactManifest?: SessionArtifactManifest;
   artifactMaxUpdatedAtMs?: number;
   artifactMinUpdatedAtMs?: number;
@@ -297,24 +321,62 @@ async function buildPreviousRestartRecordingArtifact(options: {
   cwd: string;
   namespace?: string;
   sessionName?: string;
-}): Promise<FileArtifactMetadata | undefined> {
-  if (options.commandInfo.command !== "record" || options.commandInfo.subcommand !== "restart")
-    return undefined;
+}
+
+function isPreviousRecordingEntry(
+  entry: SessionArtifactManifestEntry,
+  sessionKey: string | undefined,
+): boolean {
+  if (entry.command !== "record" || entry.kind !== "video") return false;
+  if (entry.subcommand !== "start" && entry.subcommand !== "restart") return false;
+  if (!sessionKey) return true;
+  return Boolean(
+    entry.session &&
+    getAgentBrowserSessionIdentityKey(entry.session, entry.namespace) === sessionKey,
+  );
+}
+
+function findPreviousRecording(
+  options: PreviousRecordingRequest,
+): SessionArtifactManifestEntry | undefined {
   const sessionKey = options.sessionName
     ? getAgentBrowserSessionIdentityKey(options.sessionName, options.namespace)
     : undefined;
-  const previousRecording = options.artifactManifest?.entries.find(
-    (entry) =>
-      entry.command === "record" &&
-      (entry.subcommand === "start" || entry.subcommand === "restart") &&
-      entry.kind === "video" &&
-      (!sessionKey ||
-        (entry.session &&
-          getAgentBrowserSessionIdentityKey(entry.session, entry.namespace) === sessionKey)),
+  return options.artifactManifest?.entries.find((entry) =>
+    isPreviousRecordingEntry(entry, sessionKey),
   );
+}
+
+interface PreviousRecordingIdentity {
+  cwd: string;
+  extension: string | undefined;
+  namespace: string | undefined;
+  session: string | undefined;
+}
+
+function getPreviousRecordingIdentity(
+  previousRecording: SessionArtifactManifestEntry,
+  options: PreviousRecordingRequest,
+  absolutePath: string,
+): PreviousRecordingIdentity {
+  return {
+    cwd: previousRecording.cwd ?? options.cwd,
+    extension: previousRecording.extension ?? (extname(absolutePath).toLowerCase() || undefined),
+    namespace: previousRecording.namespace ?? options.namespace,
+    session: previousRecording.session ?? options.sessionName,
+  };
+}
+
+async function buildPreviousRestartRecordingArtifact(
+  options: PreviousRecordingRequest,
+): Promise<FileArtifactMetadata | undefined> {
+  if (options.commandInfo.command !== "record" || options.commandInfo.subcommand !== "restart")
+    return undefined;
+  const previousRecording = findPreviousRecording(options);
   if (!previousRecording) return undefined;
   const absolutePath =
     previousRecording.absolutePath ?? resolve(options.cwd, previousRecording.path);
+  const identity = getPreviousRecordingIdentity(previousRecording, options, absolutePath);
   try {
     const fileStats = await stat(absolutePath);
     const stale = artifactMtimeIsOutsideCommandWindow(
@@ -326,15 +388,15 @@ async function buildPreviousRestartRecordingArtifact(options: {
       absolutePath,
       artifactType: "video",
       command: "record",
-      cwd: previousRecording.cwd ?? options.cwd,
+      cwd: identity.cwd,
       exists: true,
-      extension: previousRecording.extension ?? (extname(absolutePath).toLowerCase() || undefined),
+      extension: identity.extension,
       kind: "video",
       mediaType: previousRecording.mediaType,
-      namespace: previousRecording.namespace ?? options.namespace,
+      namespace: identity.namespace,
       path: previousRecording.path,
       requestedPath: previousRecording.requestedPath,
-      session: previousRecording.session ?? options.sessionName,
+      session: identity.session,
       sizeBytes: fileStats.size,
       status: stale ? "stale" : "saved",
       subcommand: "restart-previous",
@@ -345,15 +407,15 @@ async function buildPreviousRestartRecordingArtifact(options: {
       absolutePath,
       artifactType: "video",
       command: "record",
-      cwd: previousRecording.cwd ?? options.cwd,
+      cwd: identity.cwd,
       exists: false,
-      extension: previousRecording.extension ?? (extname(absolutePath).toLowerCase() || undefined),
+      extension: identity.extension,
       kind: "video",
       mediaType: previousRecording.mediaType,
-      namespace: previousRecording.namespace ?? options.namespace,
+      namespace: identity.namespace,
       path: previousRecording.path,
       requestedPath: previousRecording.requestedPath,
-      session: previousRecording.session ?? options.sessionName,
+      session: identity.session,
       status: "missing",
       subcommand: "restart-previous",
     };
@@ -426,45 +488,56 @@ export function isManifestFileArtifact(artifact: FileArtifactMetadata): boolean 
     : !isPendingRecordingArtifact(artifact);
 }
 
-function getArtifactVerificationEntry(artifact: FileArtifactMetadata): ArtifactVerificationEntry {
-  if (isPendingRecordingArtifact(artifact)) {
-    return {
-      absolutePath: artifact.absolutePath,
-      exists: artifact.exists,
-      kind: artifact.kind,
-      limitation: "Recording output is pending until record stop completes.",
-      mediaType: artifact.mediaType,
-      path: artifact.path,
-      recordingState: artifact.recordingState ?? "openRecording",
-      requestedPath: artifact.requestedPath,
-      retentionState: undefined,
-      sizeBytes: artifact.sizeBytes,
-      state: "pending",
-      status: artifact.status ?? "pending",
-      storageScope: undefined,
-      willExistOnStop: artifact.willExistOnStop ?? true,
-    };
-  }
-  const state =
-    artifact.status === "stale"
-      ? "unverified"
-      : artifact.exists === true
-        ? "verified"
-        : artifact.exists === false
-          ? "missing"
-          : "unverified";
+function getArtifactVerificationState(
+  artifact: FileArtifactMetadata,
+): ArtifactVerificationEntry["state"] {
+  if (artifact.status === "stale") return "unverified";
+  if (artifact.exists === true) return "verified";
+  return artifact.exists === false ? "missing" : "unverified";
+}
+
+function getArtifactVerificationLimitation(
+  artifact: FileArtifactMetadata,
+  state: ArtifactVerificationEntry["state"],
+): string | undefined {
+  if (artifact.status === "stale")
+    return "The reported path's modification time fell outside this command's bounded artifact window. Treat the artifact as stale until regenerated.";
+  if (state === "missing")
+    return "The wrapper did not find the reported artifact at absolutePath. Treat the path as unverified until recovered or regenerated.";
+  if (state === "unverified")
+    return "The wrapper could not prove local filesystem existence for this artifact.";
+  return undefined;
+}
+
+function getPendingRecordingVerificationEntry(
+  artifact: FileArtifactMetadata,
+): ArtifactVerificationEntry {
   return {
     absolutePath: artifact.absolutePath,
     exists: artifact.exists,
     kind: artifact.kind,
-    limitation:
-      artifact.status === "stale"
-        ? "The reported path's modification time fell outside this command's bounded artifact window. Treat the artifact as stale until regenerated."
-        : state === "missing"
-          ? "The wrapper did not find the reported artifact at absolutePath. Treat the path as unverified until recovered or regenerated."
-          : state === "unverified"
-            ? "The wrapper could not prove local filesystem existence for this artifact."
-            : undefined,
+    limitation: "Recording output is pending until record stop completes.",
+    mediaType: artifact.mediaType,
+    path: artifact.path,
+    recordingState: artifact.recordingState ?? "openRecording",
+    requestedPath: artifact.requestedPath,
+    retentionState: undefined,
+    sizeBytes: artifact.sizeBytes,
+    state: "pending",
+    status: artifact.status ?? "pending",
+    storageScope: undefined,
+    willExistOnStop: artifact.willExistOnStop ?? true,
+  };
+}
+
+function getArtifactVerificationEntry(artifact: FileArtifactMetadata): ArtifactVerificationEntry {
+  if (isPendingRecordingArtifact(artifact)) return getPendingRecordingVerificationEntry(artifact);
+  const state = getArtifactVerificationState(artifact);
+  return {
+    absolutePath: artifact.absolutePath,
+    exists: artifact.exists,
+    kind: artifact.kind,
+    limitation: getArtifactVerificationLimitation(artifact, state),
     mediaType: artifact.mediaType,
     path: artifact.path,
     requestedPath: artifact.requestedPath,
@@ -477,32 +550,38 @@ function getArtifactVerificationEntry(artifact: FileArtifactMetadata): ArtifactV
   };
 }
 
+const MANIFEST_RETENTION_VERIFICATION_STATES = new Map<
+  SessionArtifactManifestEntry["retentionState"],
+  ArtifactVerificationEntry["state"]
+>([
+  ["live", "verified"],
+  ["missing", "missing"],
+  ["evicted", "missing"],
+]);
+
+const MANIFEST_RETENTION_LIMITATIONS = new Map<
+  SessionArtifactManifestEntry["retentionState"],
+  string
+>([
+  ["ephemeral", "This spill file is process-temporary and may not survive reload or restart."],
+  ["evicted", "This persisted spill file was evicted from the bounded session artifact store."],
+]);
+
 function getManifestVerificationEntry(
   entry: SessionArtifactManifestEntry,
 ): ArtifactVerificationEntry | undefined {
   if (entry.storageScope === "explicit-path") return undefined;
-  const state =
-    entry.retentionState === "live"
-      ? "verified"
-      : entry.retentionState === "missing" || entry.retentionState === "evicted"
-        ? "missing"
-        : "unverified";
   return {
     absolutePath: entry.absolutePath,
     exists: entry.exists,
     kind: entry.kind,
-    limitation:
-      entry.retentionState === "ephemeral"
-        ? "This spill file is process-temporary and may not survive reload or restart."
-        : entry.retentionState === "evicted"
-          ? "This persisted spill file was evicted from the bounded session artifact store."
-          : undefined,
+    limitation: MANIFEST_RETENTION_LIMITATIONS.get(entry.retentionState),
     mediaType: entry.mediaType,
     path: entry.path,
     requestedPath: entry.requestedPath,
     retentionState: entry.retentionState,
     sizeBytes: entry.sizeBytes,
-    state,
+    state: MANIFEST_RETENTION_VERIFICATION_STATES.get(entry.retentionState) ?? "unverified",
     storageScope: entry.storageScope,
   };
 }
@@ -576,46 +655,53 @@ export function classifyPresentationSuccessCategory(options: {
   return classifyAgentBrowserSuccessCategory(options);
 }
 
-function formatArtifactLabel(artifact: FileArtifactMetadata): string {
-  switch (artifact.kind) {
-    case "download":
-      if (artifact.exists !== true) {
-        return artifact.command === "wait" && isDownloadWaitSubcommand(artifact.subcommand)
-          ? "Download event reported; file not verified"
-          : "Download reported; file not verified";
-      }
-      return artifact.command === "wait" && isDownloadWaitSubcommand(artifact.subcommand)
-        ? "Download saved and verified"
-        : "Downloaded file verified";
-    case "file":
-      return artifact.command === "state" ? "State file" : "Saved file";
-    case "har":
-      return "Saved HAR";
-    case "image":
-      if (artifact.exists !== true)
-        return artifact.command === "diff" && artifact.subcommand === "screenshot"
-          ? "Diff image reported; file not verified"
-          : "Image reported; file not verified";
-      return artifact.command === "diff" && artifact.subcommand === "screenshot"
-        ? "Saved diff image"
-        : "Saved image";
-    case "pdf":
-      return "Saved PDF";
-    case "profile":
-      return "Saved profile";
-    case "trace":
-      return "Saved trace";
-    case "video":
-      if (artifact.command === "record" && artifact.subcommand === "restart-previous") {
-        if (artifact.status === "stale") return "Previous recording stale";
-        if (artifact.exists === false) return "Previous recording missing";
-        return "Previous recording saved";
-      }
-      if (!isPendingRecordingArtifact(artifact)) return "Saved recording";
-      return artifact.subcommand === "restart"
-        ? "Recording restarted; output will be written on stop"
-        : "Recording started in a fresh active page; output will be written on stop";
+function formatDownloadArtifactLabel(artifact: FileArtifactMetadata): string {
+  const fromDownloadWait =
+    artifact.command === "wait" && isDownloadWaitSubcommand(artifact.subcommand);
+  if (artifact.exists !== true) {
+    return fromDownloadWait
+      ? "Download event reported; file not verified"
+      : "Download reported; file not verified";
   }
+  return fromDownloadWait ? "Download saved and verified" : "Downloaded file verified";
+}
+
+function formatImageArtifactLabel(artifact: FileArtifactMetadata): string {
+  const isDiffImage = artifact.command === "diff" && artifact.subcommand === "screenshot";
+  if (artifact.exists !== true)
+    return isDiffImage
+      ? "Diff image reported; file not verified"
+      : "Image reported; file not verified";
+  return isDiffImage ? "Saved diff image" : "Saved image";
+}
+
+function formatVideoArtifactLabel(artifact: FileArtifactMetadata): string {
+  if (artifact.command === "record" && artifact.subcommand === "restart-previous") {
+    if (artifact.status === "stale") return "Previous recording stale";
+    if (artifact.exists === false) return "Previous recording missing";
+    return "Previous recording saved";
+  }
+  if (!isPendingRecordingArtifact(artifact)) return "Saved recording";
+  return artifact.subcommand === "restart"
+    ? "Recording restarted; output will be written on stop"
+    : "Recording started in a fresh active page; output will be written on stop";
+}
+
+type ArtifactLabelFormatter = (artifact: FileArtifactMetadata) => string;
+
+const ARTIFACT_LABEL_FORMATTERS = {
+  download: formatDownloadArtifactLabel,
+  file: (artifact) => (artifact.command === "state" ? "State file" : "Saved file"),
+  har: () => "Saved HAR",
+  image: formatImageArtifactLabel,
+  pdf: () => "Saved PDF",
+  profile: () => "Saved profile",
+  trace: () => "Saved trace",
+  video: formatVideoArtifactLabel,
+} satisfies { [Kind in FileArtifactKind]: ArtifactLabelFormatter };
+
+function formatArtifactLabel(artifact: FileArtifactMetadata): string {
+  return ARTIFACT_LABEL_FORMATTERS[artifact.kind](artifact);
 }
 
 export function formatArtifactSummary(artifacts: FileArtifactMetadata[]): string | undefined {
@@ -640,52 +726,59 @@ export function formatArtifactSummary(artifacts: FileArtifactMetadata[]): string
   return `Saved ${artifacts.length} artifacts: ${artifacts.map((artifact) => `${artifact.kind} ${artifact.path}`).join(", ")}`;
 }
 
-export function formatArtifactMetadataLines(artifacts: FileArtifactMetadata[]): string[] {
-  return artifacts.map((artifact, index) => {
-    if (isPendingRecordingArtifact(artifact)) {
-      return [
-        `${formatArtifactLabel(artifact)}: ${artifact.path}`,
-        `Artifact type: ${artifact.kind}`,
-        `Requested path: ${artifact.requestedPath ?? artifact.path}`,
-        `Absolute path: ${artifact.absolutePath}`,
-        "Exists: pending until record stop",
-        `Status: ${artifact.status ?? "pending"}`,
-        `Recording state: ${artifact.recordingState ?? "openRecording"}`,
-        `Will exist on stop: ${artifact.willExistOnStop !== false}`,
-        artifact.subcommand === "start"
-          ? "Page state: record start uses a fresh active page for video capture; prior in-page DOM and JavaScript state does not carry over. Take a fresh snapshot before continuing."
-          : undefined,
-        artifact.session ? `Session: ${artifact.session}` : undefined,
-        artifact.cwd ? `CWD: ${artifact.cwd}` : undefined,
-        `Machine data: details.artifacts[${index}]`,
-      ]
-        .filter((item): item is string => item !== undefined)
-        .join("\n");
-    }
+function joinDefinedLines(lines: (string | undefined)[]): string {
+  return lines.filter((item): item is string => item !== undefined).join("\n");
+}
 
-    return [
-      `${formatArtifactLabel(artifact)}: ${artifact.path}`,
-      `Artifact type: ${artifact.kind}`,
-      `Requested path: ${artifact.requestedPath ?? artifact.path}`,
-      `Absolute path: ${artifact.absolutePath}`,
-      `Exists: ${artifact.exists === true}`,
-      artifact.exists === false ? "not found on disk" : undefined,
-      hasRuntimeType(artifact.sizeBytes, "number")
-        ? `Size: ${formatByteCount(artifact.sizeBytes)}`
-        : undefined,
-      hasRuntimeType(artifact.sizeBytes, "number")
-        ? `Size bytes: ${artifact.sizeBytes}`
-        : undefined,
-      `Status: ${artifact.status ?? (artifact.exists === false ? "missing" : "saved")}`,
-      artifact.tempPath ? `Temp path: ${artifact.tempPath}` : undefined,
-      artifact.mediaType ? `Media type: ${artifact.mediaType}` : undefined,
-      artifact.session ? `Session: ${artifact.session}` : undefined,
-      artifact.cwd ? `CWD: ${artifact.cwd}` : undefined,
-      `Machine data: details.artifacts[${index}]`,
-    ]
-      .filter((item): item is string => item !== undefined)
-      .join("\n");
-  });
+function formatPendingRecordingMetadata(artifact: FileArtifactMetadata, index: number): string {
+  return joinDefinedLines([
+    `${formatArtifactLabel(artifact)}: ${artifact.path}`,
+    `Artifact type: ${artifact.kind}`,
+    `Requested path: ${artifact.requestedPath ?? artifact.path}`,
+    `Absolute path: ${artifact.absolutePath}`,
+    "Exists: pending until record stop",
+    `Status: ${artifact.status ?? "pending"}`,
+    `Recording state: ${artifact.recordingState ?? "openRecording"}`,
+    `Will exist on stop: ${artifact.willExistOnStop !== false}`,
+    artifact.subcommand === "start"
+      ? "Page state: record start uses a fresh active page for video capture; prior in-page DOM and JavaScript state does not carry over. Take a fresh snapshot before continuing."
+      : undefined,
+    artifact.session ? `Session: ${artifact.session}` : undefined,
+    artifact.cwd ? `CWD: ${artifact.cwd}` : undefined,
+    `Machine data: details.artifacts[${index}]`,
+  ]);
+}
+
+function formatArtifactSizeLines(sizeBytes: number | undefined): (string | undefined)[] {
+  if (!hasRuntimeType(sizeBytes, "number")) return [undefined, undefined];
+  return [`Size: ${formatByteCount(sizeBytes)}`, `Size bytes: ${sizeBytes}`];
+}
+
+function formatSavedArtifactMetadata(artifact: FileArtifactMetadata, index: number): string {
+  const missing = artifact.exists === false;
+  return joinDefinedLines([
+    `${formatArtifactLabel(artifact)}: ${artifact.path}`,
+    `Artifact type: ${artifact.kind}`,
+    `Requested path: ${artifact.requestedPath ?? artifact.path}`,
+    `Absolute path: ${artifact.absolutePath}`,
+    `Exists: ${artifact.exists === true}`,
+    missing ? "not found on disk" : undefined,
+    ...formatArtifactSizeLines(artifact.sizeBytes),
+    `Status: ${artifact.status ?? (missing ? "missing" : "saved")}`,
+    artifact.tempPath ? `Temp path: ${artifact.tempPath}` : undefined,
+    artifact.mediaType ? `Media type: ${artifact.mediaType}` : undefined,
+    artifact.session ? `Session: ${artifact.session}` : undefined,
+    artifact.cwd ? `CWD: ${artifact.cwd}` : undefined,
+    `Machine data: details.artifacts[${index}]`,
+  ]);
+}
+
+export function formatArtifactMetadataLines(artifacts: FileArtifactMetadata[]): string[] {
+  return artifacts.map((artifact, index) =>
+    isPendingRecordingArtifact(artifact)
+      ? formatPendingRecordingMetadata(artifact, index)
+      : formatSavedArtifactMetadata(artifact, index),
+  );
 }
 
 function isDownloadWaitCommand(commandInfo: CommandInfo): boolean {
@@ -696,6 +789,15 @@ function extractSavedFilePath<Value>(data: Record<string, Value>): string | unde
   return hasRuntimeType(data.path, "string") && data.path.trim().length > 0 ? data.path : undefined;
 }
 
+function getSavedFileCommand(
+  commandInfo: CommandInfo,
+): SavedFilePresentationDetails["command"] | undefined {
+  if (isDownloadWaitCommand(commandInfo)) return "wait";
+  if (commandInfo.command === "download" || commandInfo.command === "pdf")
+    return commandInfo.command;
+  return undefined;
+}
+
 export function getSavedFileDetails<Value>(
   commandInfo: CommandInfo,
   data: Record<string, Value>,
@@ -704,11 +806,7 @@ export function getSavedFileDetails<Value>(
   if (!path || isNonFileArtifactPathCandidate(path)) {
     return undefined;
   }
-  const savedFileCommand = isDownloadWaitCommand(commandInfo)
-    ? "wait"
-    : commandInfo.command === "download" || commandInfo.command === "pdf"
-      ? commandInfo.command
-      : undefined;
+  const savedFileCommand = getSavedFileCommand(commandInfo);
   if (!savedFileCommand) {
     return undefined;
   }
@@ -721,7 +819,7 @@ export function getSavedFileDetails<Value>(
   };
   if (Object.keys(metadata).length > 0) {
     // SAFETY: this is the upstream saved-file JSON payload with only the validated path field removed; known metadata fields follow the CLI contract and extension fields remain intact at runtime.
-    details.metadata = metadata as SavedFileMetadata;
+    details.metadata = metadata;
   }
   if (commandInfo.subcommand) {
     details.subcommand = commandInfo.subcommand;
@@ -733,10 +831,10 @@ function isTrustedScreenshotOutput(commandInfo: CommandInfo): boolean {
   return commandInfo.command === "screenshot";
 }
 
-export function extractImagePath<Value>(
+export function extractImagePath(
   commandInfo: CommandInfo,
   cwd: string,
-  data: Value,
+  data: RuntimeValue,
 ): string | undefined {
   if (!isTrustedScreenshotOutput(commandInfo)) {
     return undefined;

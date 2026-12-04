@@ -135,13 +135,12 @@ export function analyzeMiddleMan(
     if (bodyLines.length !== 1) continue;
     const match = forwardRe.exec(bodyLines[0]);
     if (!match) continue;
-    const [, field, calledMethod, argsText] = match;
+    const [, field, , argsText] = match;
     const paramNames = paramNamesFromSignature(member.signature, languageId);
     if (paramNames === undefined) continue;
     const args = splitArgs(argsText);
     if (args.length !== paramNames.length) continue;
     if (!args.every((a, i) => a === paramNames[i])) continue;
-    void calledMethod;
     forwardingCount += 1;
     fieldCounts.set(field, (fieldCounts.get(field) ?? 0) + 1);
   }

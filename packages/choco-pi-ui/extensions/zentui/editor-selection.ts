@@ -4,6 +4,7 @@ import {
   decodePrintableKey,
   getKeybindings,
   isKeyRelease,
+  type Keybinding,
   type KeyId,
   matchesKey,
   stripTerminalSequences,
@@ -76,54 +77,78 @@ function segmentsOf(line: string): Segment[] {
   return merged;
 }
 
+class LineWrapper {
+  private readonly chunks: Chunk[] = [];
+  private width = 0;
+  private chunkStart = 0;
+  private wrapAt = -1;
+  private wrapWidth = 0;
+
+  constructor(
+    private readonly line: string,
+    private readonly maxWidth: number,
+  ) {}
+
+  wrap(segments: Segment[]): Chunk[] {
+    segments.forEach(({ segment, index }, at) => {
+      this.place(segment, index, segments[at + 1]);
+    });
+    this.cut(this.chunkStart, this.line.length);
+    return this.chunks;
+  }
+
+  private place(segment: string, index: number, next: Segment | undefined): void {
+    const segmentWidth = visibleWidth(segment);
+    if (this.width + segmentWidth > this.maxWidth) this.breakBefore(index, segmentWidth);
+    const inner = segmentWidth > this.maxWidth ? graphemesOf(segment) : [];
+    if (inner.length > 1) {
+      this.placeOversized(segment, index, inner);
+      return;
+    }
+    this.width += segmentWidth;
+    if (next && breaksBetween(segment, next.segment)) {
+      this.wrapAt = next.index;
+      this.wrapWidth = this.width;
+    }
+  }
+
+  private breakBefore(index: number, segmentWidth: number): void {
+    if (this.wrapAt >= 0 && this.width - this.wrapWidth + segmentWidth <= this.maxWidth) {
+      this.cut(this.chunkStart, this.wrapAt);
+      this.chunkStart = this.wrapAt;
+      this.width -= this.wrapWidth;
+    } else if (this.chunkStart < index) {
+      this.cut(this.chunkStart, index);
+      this.chunkStart = index;
+      this.width = 0;
+    }
+    this.wrapAt = -1;
+  }
+
+  private placeOversized(segment: string, index: number, inner: Segment[]): void {
+    const parts = wrapLine(segment, this.maxWidth, inner);
+    for (const part of parts.slice(0, -1)) this.cut(index + part.start, index + part.end);
+    const tail = parts.at(-1);
+    this.chunkStart = index + (tail?.start ?? 0);
+    this.width = visibleWidth(tail?.text ?? "");
+    this.wrapAt = -1;
+  }
+
+  private cut(start: number, end: number): void {
+    this.chunks.push({ text: this.line.slice(start, end), start, end });
+  }
+}
+
+function breaksBetween(segment: string, next: string): boolean {
+  const breaksAfterSpace = isSpace(segment) && !isSpace(next);
+  const breaksBesideCjk = !isSpace(segment) && !/\s/.test(next) && (isCjk(segment) || isCjk(next));
+  return breaksAfterSpace || breaksBesideCjk;
+}
+
 function wrapLine(line: string, maxWidth: number, segments: Segment[]): Chunk[] {
   if (!line || maxWidth <= 0) return [{ text: "", start: 0, end: 0 }];
   if (visibleWidth(line) <= maxWidth) return [{ text: line, start: 0, end: line.length }];
-  const chunks: Chunk[] = [];
-  const cut = (start: number, end: number) => {
-    chunks.push({ text: line.slice(start, end), start, end });
-  };
-  let width = 0;
-  let chunkStart = 0;
-  let wrapAt = -1;
-  let wrapWidth = 0;
-  segments.forEach(({ segment, index }, at) => {
-    const segmentWidth = visibleWidth(segment);
-    if (width + segmentWidth > maxWidth) {
-      if (wrapAt >= 0 && width - wrapWidth + segmentWidth <= maxWidth) {
-        cut(chunkStart, wrapAt);
-        chunkStart = wrapAt;
-        width -= wrapWidth;
-      } else if (chunkStart < index) {
-        cut(chunkStart, index);
-        chunkStart = index;
-        width = 0;
-      }
-      wrapAt = -1;
-    }
-    const inner = segmentWidth > maxWidth ? graphemesOf(segment) : [];
-    if (inner.length > 1) {
-      const parts = wrapLine(segment, maxWidth, inner);
-      for (const part of parts.slice(0, -1)) cut(index + part.start, index + part.end);
-      const tail = parts.at(-1);
-      chunkStart = index + (tail?.start ?? 0);
-      width = visibleWidth(tail?.text ?? "");
-      wrapAt = -1;
-      return;
-    }
-    width += segmentWidth;
-    const next = segments[at + 1];
-    if (!next) return;
-    const breaksAfterSpace = isSpace(segment) && !isSpace(next.segment);
-    const breaksBesideCjk =
-      !isSpace(segment) && !/\s/.test(next.segment) && (isCjk(segment) || isCjk(next.segment));
-    if (breaksAfterSpace || breaksBesideCjk) {
-      wrapAt = next.index;
-      wrapWidth = width;
-    }
-  });
-  cut(chunkStart, line.length);
-  return chunks;
+  return new LineWrapper(line, maxWidth).wrap(segments);
 }
 
 export function visualLines(lines: readonly string[], width: number): VisualLine[] {
@@ -229,9 +254,11 @@ const ESCAPE = "\x1b";
 
 export type TextOrigin = { top: number; left: number };
 
+type Drag = { rows: number; width: number; row: number; col: number };
+
 export class EditorSelection {
   private selection: Selection | undefined;
-  private drag: { rows: number; width: number; row: number; col: number } | undefined;
+  private drag: Drag | undefined;
   private drawn: { width: number; frame: readonly string[] } | undefined;
 
   constructor(
@@ -259,23 +286,33 @@ export class EditorSelection {
   mouse(event: TuiMouseEvent, origin: TextOrigin): TuiMouseEventResult | undefined {
     const drag = this.drag;
     if (drag && (event.type === "drag" || event.type === "release")) {
-      const row = Math.max(0, Math.min(drag.rows - 1, event.y - origin.top));
-      const col = Math.max(0, Math.min(drag.width - 1, event.x - origin.left));
-      const moved = row !== drag.row || col !== drag.col;
-      if (moved && this.selection) {
-        const focus = this.probe(event, row, col, drag.width);
-        if (focus) this.selection.focus = focus;
-        else this.selection = undefined;
-        this.drag = { ...drag, row, col };
-      }
-      if (event.type === "release") {
-        this.drag = undefined;
-        if (!this.range()) this.selection = undefined;
-        else if (this.clipboard.copyOnSelect()) this.copy();
-      }
-      return { handled: true, render: moved || event.type === "release" };
+      return this.continueDrag(event, origin, drag);
     }
     if (event.type !== "press" || event.button !== "left") return undefined;
+    return this.startDrag(event, origin);
+  }
+
+  private continueDrag(event: TuiMouseEvent, origin: TextOrigin, drag: Drag): TuiMouseEventResult {
+    const row = clamp(event.y - origin.top, drag.rows - 1);
+    const col = clamp(event.x - origin.left, drag.width - 1);
+    const moved = row !== drag.row || col !== drag.col;
+    if (moved && this.selection) {
+      const focus = this.probe(event, row, col, drag.width);
+      if (focus) this.selection.focus = focus;
+      else this.selection = undefined;
+      this.drag = { ...drag, row, col };
+    }
+    if (event.type === "release") this.finishDrag();
+    return { handled: true, render: moved || event.type === "release" };
+  }
+
+  private finishDrag(): void {
+    this.drag = undefined;
+    if (!this.range()) this.selection = undefined;
+    else if (this.clipboard.copyOnSelect()) this.copy();
+  }
+
+  private startDrag(event: TuiMouseEvent, origin: TextOrigin): TuiMouseEventResult | undefined {
     const selected = this.selection !== undefined;
     this.selection = undefined;
     this.drag = undefined;
@@ -283,10 +320,8 @@ export class EditorSelection {
     const drawn = this.drawn;
     const row = event.y - origin.top;
     const col = event.x - origin.left;
-    const at =
-      shown && drawn && row >= 0 && row < shown.rows.length && col >= 0
-        ? this.probe(event, row, col, drawn.width)
-        : undefined;
+    const inside = shown && drawn && row >= 0 && row < shown.rows.length && col >= 0;
+    const at = inside ? this.probe(event, row, col, drawn.width) : undefined;
     const lines = this.editor.lines();
     if (!at || !lines || !shown || !drawn) {
       return selected ? { handled: true, focus: true, render: true } : undefined;
@@ -338,32 +373,37 @@ export class EditorSelection {
     if (!lines) return;
     const text = lines.join("\n");
     if (text === "") return;
-    const keys = getKeybindings();
-    if (this.editor.menuOpen() && keys.matches(ESCAPE, "tui.select.cancel")) {
-      this.editor.input(ESCAPE);
-    }
+    this.dismissMenu();
     if (this.editor.menuOpen()) return;
     const lastLine = lines.length - 1;
     const end: TextPosition = { line: lastLine, col: lines[lastLine]?.length ?? 0 };
-    const down = downKey();
-    let cursor = this.editor.cursor();
-    while (cursor && cursor.line < lastLine) {
-      if (!down) return;
-      this.editor.input(down);
-      const moved = this.editor.cursor();
-      if (!moved || compare(moved, cursor) <= 0) return;
-      cursor = moved;
-    }
-    if (
-      cursor &&
-      compare(cursor, end) !== 0 &&
-      keys.matches(LINE_END, "tui.editor.cursorLineEnd")
-    ) {
+    const cursor = this.moveToLine(lastLine);
+    if (cursor === false) return;
+    if (cursor && compare(cursor, end) !== 0 && bindsTo(LINE_END, "tui.editor.cursorLineEnd")) {
       this.editor.input(LINE_END);
     }
     const placed = this.editor.cursor();
     if (!placed || compare(placed, end) !== 0 || this.editor.lines()?.join("\n") !== text) return;
     this.selection = { anchor: { line: 0, col: 0 }, focus: end, text };
+  }
+
+  private dismissMenu(): void {
+    if (this.editor.menuOpen() && bindsTo(ESCAPE, "tui.select.cancel")) {
+      this.editor.input(ESCAPE);
+    }
+  }
+
+  private moveToLine(target: number): TextPosition | undefined | false {
+    const down = downKey();
+    let cursor = this.editor.cursor();
+    while (cursor && cursor.line < target) {
+      if (!down) return false;
+      this.editor.input(down);
+      const moved = this.editor.cursor();
+      if (!moved || compare(moved, cursor) <= 0) return false;
+      cursor = moved;
+    }
+    return cursor;
   }
 
   private extend(arrow: (typeof ARROWS)[number]): boolean {
@@ -388,30 +428,35 @@ export class EditorSelection {
   }
 
   private cursorKey(
+    arrow: (typeof ARROWS)[number],
+    lines: readonly string[],
+    cursor: TextPosition,
+  ): string | undefined {
+    const lastLine = lines.length - 1;
+    if (arrow.arrow === "left") {
+      return cursor.line === 0 && cursor.col === 0 ? undefined : boundKey(arrow.key, arrow.binding);
+    }
+    if (arrow.arrow === "right") {
+      const atEnd = cursor.line === lastLine && cursor.col === (lines[lastLine]?.length ?? 0);
+      return atEnd ? undefined : boundKey(arrow.key, arrow.binding);
+    }
+    return this.verticalKey(arrow, lines, cursor);
+  }
+
+  private verticalKey(
     { arrow, key, binding }: (typeof ARROWS)[number],
     lines: readonly string[],
     cursor: TextPosition,
   ): string | undefined {
-    const keys = getKeybindings();
-    const bound = (data: string, to: CursorBinding) => (keys.matches(data, to) ? data : undefined);
-    const lastLine = lines.length - 1;
-    if (arrow === "left") {
-      return cursor.line === 0 && cursor.col === 0 ? undefined : bound(key, binding);
-    }
-    if (arrow === "right") {
-      const atEnd = cursor.line === lastLine && cursor.col === (lines[lastLine]?.length ?? 0);
-      return atEnd ? undefined : bound(key, binding);
-    }
     const layout = this.layout();
     const up = arrow === "up";
     const row = layout?.cursorLine ?? cursor.line;
     const lastRow = (layout?.all.length ?? lines.length) - 1;
-    if (row !== (up ? 0 : lastRow)) return bound(key, binding);
-    const atEnd = cursor.col === (up ? 0 : (lines[cursor.line]?.length ?? 0));
-    if (atEnd) return undefined;
-    return up
-      ? bound(LINE_START, "tui.editor.cursorLineStart")
-      : bound(LINE_END, "tui.editor.cursorLineEnd");
+    if (row !== (up ? 0 : lastRow)) return boundKey(key, binding);
+    if (up)
+      return cursor.col === 0 ? undefined : boundKey(LINE_START, "tui.editor.cursorLineStart");
+    const atEnd = cursor.col === (lines[cursor.line]?.length ?? 0);
+    return atEnd ? undefined : boundKey(LINE_END, "tui.editor.cursorLineEnd");
   }
 
   private probe(
@@ -449,7 +494,7 @@ export class EditorSelection {
     return selection;
   }
 
-  private range(): { start: TextPosition; end: TextPosition } | undefined {
+  private range(): SelectedRange | undefined {
     const selection = this.held();
     if (!selection) return undefined;
     const order = compare(selection.anchor, selection.focus);
@@ -532,43 +577,76 @@ export class EditorSelection {
     const before = this.editor.lines();
     const cursor = this.editor.cursor();
     if (!range || !before || !cursor) return;
-    const keys = getKeybindings();
-    const backward = compare(cursor, range.end) === 0;
-    const one = backward ? BACKSPACE : FORWARD_DELETE;
-    const line = backward ? KILL_TO_LINE_START : KILL_TO_LINE_END;
-    if (!keys.matches(one, backward ? DELETING[0] : DELETING[1])) return;
-    const kills = keys.matches(line, backward ? DELETING[4] : DELETING[5]);
-    const kept = backward
-      ? unitsBefore(before, range.start)
-      : unitsIn(before) - unitsBefore(before, range.end);
-    const left = (): { units: number; inLine: number } | undefined => {
-      const lines = this.editor.lines();
-      const at = this.editor.cursor();
-      if (!lines || !at) return undefined;
-      const beforeCursor = unitsBefore(lines, at);
-      return backward
-        ? { units: beforeCursor - kept, inLine: at.col }
-        : {
-            units: unitsIn(lines) - beforeCursor - kept,
-            inLine: (lines[at.line]?.length ?? 0) - at.col,
-          };
-    };
-    let remaining = left();
+    const plan = deletionPlan(range, before, cursor);
+    if (plan) this.erase(plan);
+  }
+
+  private erase(plan: DeletionPlan): void {
+    let remaining = this.remainingDeletion(plan);
     for (let budget = remaining?.units ?? 0; remaining && remaining.units > 0 && budget > 0;) {
       budget -= 1;
-      const wholeLine = kills && remaining.inLine > 0 && remaining.inLine <= remaining.units;
-      this.editor.input(wholeLine ? line : one);
-      const next = left();
+      const wholeLine = plan.kills && remaining.inLine > 0 && remaining.inLine <= remaining.units;
+      this.editor.input(wholeLine ? plan.line : plan.one);
+      const next = this.remainingDeletion(plan);
       if (!next || next.units >= remaining.units) return;
       remaining = next;
     }
   }
+
+  private remainingDeletion(plan: DeletionPlan): RemainingDeletion | undefined {
+    const lines = this.editor.lines();
+    const at = this.editor.cursor();
+    if (!lines || !at) return undefined;
+    const beforeCursor = unitsBefore(lines, at);
+    if (plan.backward) return { units: beforeCursor - plan.kept, inLine: at.col };
+    return {
+      units: unitsIn(lines) - beforeCursor - plan.kept,
+      inLine: (lines[at.line]?.length ?? 0) - at.col,
+    };
+  }
+}
+
+type DeletionPlan = {
+  backward: boolean;
+  one: string;
+  line: string;
+  kills: boolean;
+  kept: number;
+};
+
+type RemainingDeletion = { units: number; inLine: number };
+
+function deletionPlan(
+  range: SelectedRange,
+  before: readonly string[],
+  cursor: TextPosition,
+): DeletionPlan | undefined {
+  const backward = compare(cursor, range.end) === 0;
+  const one = backward ? BACKSPACE : FORWARD_DELETE;
+  const line = backward ? KILL_TO_LINE_START : KILL_TO_LINE_END;
+  if (!bindsTo(one, backward ? DELETING[0] : DELETING[1])) return undefined;
+  const kills = bindsTo(line, backward ? DELETING[4] : DELETING[5]);
+  const kept = backward
+    ? unitsBefore(before, range.start)
+    : unitsIn(before) - unitsBefore(before, range.end);
+  return { backward, one, line, kills, kept };
+}
+
+function clamp(value: number, max: number): number {
+  return Math.max(0, Math.min(max, value));
+}
+
+function bindsTo(data: string, binding: Keybinding): boolean {
+  return getKeybindings().matches(data, binding);
+}
+
+function boundKey(data: string, binding: CursorBinding): string | undefined {
+  return bindsTo(data, binding) ? data : undefined;
 }
 
 function downKey(): string | undefined {
-  const keys = getKeybindings();
-  if (keys.matches(PAGE_DOWN, "tui.editor.pageDown")) return PAGE_DOWN;
-  return keys.matches(DOWN, "tui.editor.cursorDown") ? DOWN : undefined;
+  if (bindsTo(PAGE_DOWN, "tui.editor.pageDown")) return PAGE_DOWN;
+  return bindsTo(DOWN, "tui.editor.cursorDown") ? DOWN : undefined;
 }
 
 function drawnAs(frameRow: string, row: VisualLine, pad: number): boolean {
@@ -577,47 +655,80 @@ function drawnAs(frameRow: string, row: VisualLine, pad: number): boolean {
   return text.startsWith(lead) && text.slice(lead.length).trim() === "";
 }
 
+type SelectedRange = { start: TextPosition; end: TextPosition };
+type Insert = { at: number; text: string };
+type RowSpan = { first: number; last: number; lineBreak: number };
+
+function rowSpan(row: VisualLine, { start, end }: SelectedRange): RowSpan {
+  let from = Infinity;
+  if (start.line < row.line) from = row.start;
+  else if (start.line === row.line) from = start.col;
+  let to = -1;
+  if (end.line > row.line) to = row.end;
+  else if (end.line === row.line) to = end.col;
+  const lineBreak = row.last && end.line > row.line && from <= row.end ? 1 : 0;
+  return { first: Math.max(from, row.start), last: Math.min(to, row.end), lineBreak };
+}
+
+function containsCursor(row: VisualLine, cursor: TextPosition): boolean {
+  return cursor.line === row.line && cursor.col >= row.start && (row.last || cursor.col < row.end);
+}
+
+function selectionInserts(row: VisualLine, span: RowSpan, pad: number, length: number): Insert[] {
+  const { first, last, lineBreak } = span;
+  const hasText = first < last;
+  if (!hasText && lineBreak === 0) return [];
+  const begin = pad + (hasText ? first : row.end) - row.start;
+  const stop = Math.min(length, pad + (hasText ? last : row.end) - row.start + lineBreak);
+  return begin < stop
+    ? [
+        { at: begin, text: SELECTED },
+        { at: stop, text: UNSELECTED },
+      ]
+    : [];
+}
+
+function applyInserts(text: string, inserts: Insert[]): string {
+  let drawn = "";
+  let done = 0;
+  for (const insert of inserts.toSorted((a, b) => a.at - b.at)) {
+    drawn += text.slice(done, insert.at) + insert.text;
+    done = insert.at;
+  }
+  return drawn + text.slice(done);
+}
+
+function highlightRow(
+  original: string,
+  row: VisualLine,
+  shown: Shown,
+  range: SelectedRange,
+  cursor: TextPosition,
+): string | undefined {
+  const text = stripTerminalSequences(original);
+  const span = rowSpan(row, range);
+  const hasCursor = containsCursor(row, cursor);
+  if (span.first >= span.last && span.lineBreak === 0 && !hasCursor) return undefined;
+  const inserts = selectionInserts(row, span, shown.pad, text.length);
+  if (hasCursor && original.includes(CURSOR_MARKER)) {
+    inserts.push({
+      at: Math.min(text.length, shown.pad + cursor.col - row.start),
+      text: CURSOR_MARKER,
+    });
+  }
+  return applyInserts(text, inserts);
+}
+
 function highlight(
   frame: readonly string[],
   shown: Shown,
-  range: { start: TextPosition; end: TextPosition },
+  range: SelectedRange,
   cursor: TextPosition,
 ): string[] {
-  const { start, end } = range;
   const lines = [...frame];
   shown.rows.forEach((row, index) => {
-    const original = frame[index + 1] ?? "";
-    const text = stripTerminalSequences(original);
-    const from = start.line < row.line ? row.start : start.line === row.line ? start.col : Infinity;
-    const to = end.line > row.line ? row.end : end.line === row.line ? end.col : -1;
-    const first = Math.max(from, row.start);
-    const last = Math.min(to, row.end);
-    const lineBreak = row.last && end.line > row.line && from <= row.end ? 1 : 0;
-    const hasCursor =
-      cursor.line === row.line && cursor.col >= row.start && (row.last || cursor.col < row.end);
-    if (first >= last && lineBreak === 0 && !hasCursor) return;
-    const inserts: { at: number; text: string }[] = [];
-    if (first < last || lineBreak > 0) {
-      const begin = shown.pad + (first < last ? first : row.end) - row.start;
-      const stop = Math.min(
-        text.length,
-        shown.pad + (first < last ? last : row.end) - row.start + lineBreak,
-      );
-      if (begin < stop) inserts.push({ at: begin, text: SELECTED }, { at: stop, text: UNSELECTED });
-    }
-    if (hasCursor && original.includes(CURSOR_MARKER)) {
-      inserts.push({
-        at: Math.min(text.length, shown.pad + cursor.col - row.start),
-        text: CURSOR_MARKER,
-      });
-    }
-    let drawn = "";
-    let done = 0;
-    for (const insert of inserts.toSorted((a, b) => a.at - b.at)) {
-      drawn += text.slice(done, insert.at) + insert.text;
-      done = insert.at;
-    }
-    lines[index + 1] = drawn + text.slice(done);
+    const drawn = highlightRow(frame[index + 1] ?? "", row, shown, range, cursor);
+    if (drawn !== undefined) lines[index + 1] = drawn;
   });
   return lines;
 }

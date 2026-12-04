@@ -28,7 +28,7 @@ export type TransportProbeRecord = Static<typeof transportProbeRecordSchema>;
 function hasPublish<Value>(
   value: Value,
 ): value is Value & { publish(record: TransportProbeRecord): void } {
-  return isJsonObject(value) && isFunction(value["publish"]);
+  return isJsonObject(value) && isFunction(value.publish);
 }
 
 export function publishTransportProbe(record: TransportProbeRecord): void {

@@ -1,4 +1,4 @@
-import { finite } from "./runtime-guards.ts";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, bool, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
@@ -7,7 +7,12 @@ import * as path from "node:path";
 import { AstGrepRuleManager } from "./ast-grep-rule-manager.ts";
 import type { AstGrepDiagnostic, AstGrepMatch, RuleDescription } from "./ast-grep-types.ts";
 import { resolvePackagePath } from "./package-root.ts";
-import { SgRunner, type SgExecutionOptions, type SgScanResult } from "./sg-runner.ts";
+import {
+  SgRunner,
+  type SgExecutionOptions,
+  type SgRawResult,
+  type SgScanResult,
+} from "./sg-runner.ts";
 
 function extractDebugAst(raw: string): string | undefined {
   const lines = raw.split(/\r?\n/);
@@ -137,11 +142,6 @@ export interface AstGrepOutlineFile {
   items: AstGrepOutlineItem[];
 }
 
-interface AstGrepValidation {
-  valid: boolean;
-  warning?: string;
-}
-
 const AstGrepPositionSchema = obj({ line: finite(), column: finite() }, { open: true });
 const AstGrepOutlineItemSchema = obj(
   {
@@ -179,16 +179,104 @@ function isAstGrepOutline<T>(value: T): value is T & AstGrepOutlineFile[] {
   );
 }
 
+interface PatternValidationOptions extends SgExecutionOptions {
+  selector?: string;
+  strictness?: string;
+}
+
+function patternValidationArgs(
+  pattern: string,
+  lang: string,
+  tmpFile: string,
+  options: PatternValidationOptions | undefined,
+): string[] {
+  const args = ["run", "-p", pattern, "--lang", lang, "--json=compact"];
+  if (options?.selector) args.push("--selector", options.selector);
+  if (options?.strictness) args.push("--strictness", options.strictness);
+  args.push(tmpFile);
+  return args;
+}
+
+interface PatternValidationResult {
+  valid: boolean;
+  warning?: string;
+  error?: string;
+}
+
+function interpretPatternValidation(result: SgRawResult): PatternValidationResult {
+  const stderr = result.stderr.trim();
+  const stdout = result.stdout.trim();
+  if (result.error) return { valid: false, error: result.error };
+  if (result.status !== 0 && !(result.status === 1 && !stderr)) {
+    return {
+      valid: false,
+      error: stderr || `ast-grep validation failed with exit code ${result.status}`,
+    };
+  }
+  if (result.outputTruncated) {
+    return {
+      valid: false,
+      error: "ast-grep validation output was truncated",
+    };
+  }
+  if (stderrHasError(stderr)) return { valid: false, error: stderr };
+  const warning = stderr || stdout || undefined;
+  return warning ? { valid: true, warning } : { valid: true };
+}
+
+interface AstGrepOutlineOptions {
+  lang?: string;
+  items?: string;
+  view?: string;
+  types?: string[];
+  match?: string;
+  pubMembers?: boolean;
+  globs?: string[];
+}
+
+function outlineArgs(paths: string[], options: AstGrepOutlineOptions): string[] {
+  const args = ["outline", "--json=compact", "--color", "never"];
+  if (options.lang) args.push("--lang", options.lang);
+  if (options.items) args.push("--items", options.items);
+  if (options.view) args.push("--view", options.view);
+  if (options.types?.length) args.push("--type", options.types.join(","));
+  if (options.match) args.push("--match", options.match);
+  if (options.pubMembers) args.push("--pub-members");
+  for (const glob of options.globs ?? []) args.push("--globs", glob);
+  args.push(...paths);
+  return args;
+}
+
+interface AstGrepOutlineResult {
+  output?: AstGrepOutlineFile[];
+  error?: string;
+}
+
+function parseOutlineOutput(raw: string): AstGrepOutlineResult {
+  try {
+    const parsed: LspBoundaryValue = JSON.parse(raw);
+    return isAstGrepOutline(parsed)
+      ? { output: parsed }
+      : { output: [], error: "ast-grep outline returned malformed JSON" };
+  } catch (err) {
+    return {
+      error: `failed to parse ast-grep outline JSON: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
+}
+
 export class AstGrepClient {
-  private ruleDir: string;
-  private log: (msg: string) => void;
-  private ruleManager: AstGrepRuleManager;
-  private runner: SgRunner;
+  private readonly ruleDir: string;
+  private readonly log: (msg: string) => void;
+  private readonly ruleManager: AstGrepRuleManager;
+  private readonly runner: SgRunner;
 
   constructor(ruleDir?: string, verbose = false) {
     const projectRuleDir = path.join(process.cwd(), "rules");
     this.ruleDir =
-      ruleDir ||
+      (ruleDir ?? "") ||
       (fs.existsSync(projectRuleDir)
         ? projectRuleDir
         : resolvePackagePath(import.meta.url, "rules"));
@@ -297,7 +385,8 @@ export class AstGrepClient {
             matches: allMatches,
             totalMatches: allMatches.length,
             error:
-              results.error || `ast-grep scan failed (${results.failure ?? "unknown failure"})`,
+              (results.error ?? "") ||
+              `ast-grep scan failed (${results.failure ?? "unknown failure"})`,
           };
         }
         allMatches.push(...results.matches);
@@ -336,7 +425,7 @@ export class AstGrepClient {
       if (tree) return { output: formatDebugAst(tree, source) };
       return {
         error:
-          result.error ||
+          (result.error ?? "") ||
           result.stderr.trim() ||
           result.stdout.trim() ||
           `ast-grep did not return a debug AST for language ${lang}`,
@@ -349,10 +438,7 @@ export class AstGrepClient {
   async validatePattern(
     pattern: string,
     lang: string,
-    options?: {
-      selector?: string;
-      strictness?: string;
-    } & SgExecutionOptions,
+    options?: PatternValidationOptions,
   ): Promise<{ valid: boolean; warning?: string; error?: string }> {
     const validationError = validateInputConstraints(
       pattern,
@@ -366,31 +452,8 @@ export class AstGrepClient {
     const tmpFile = path.join(tmpDir, `snippet.${snippet.ext}`);
     try {
       fs.writeFileSync(tmpFile, snippet.source, "utf-8");
-      const args = ["run", "-p", pattern, "--lang", lang, "--json=compact"];
-      if (options?.selector) args.push("--selector", options.selector);
-      if (options?.strictness) args.push("--strictness", options.strictness);
-      args.push(tmpFile);
-      const result = await this.runner.execRaw(args, 10_000, options);
-      const stderr = result.stderr.trim();
-      const stdout = result.stdout.trim();
-      if (result.error) return { valid: false, error: result.error };
-      if (result.status !== 0 && !(result.status === 1 && !stderr)) {
-        return {
-          valid: false,
-          error: stderr || `ast-grep validation failed with exit code ${result.status}`,
-        };
-      }
-      if (result.outputTruncated) {
-        return {
-          valid: false,
-          error: "ast-grep validation output was truncated",
-        };
-      }
-      if (stderrHasError(stderr)) return { valid: false, error: stderr };
-      const warning = stderr || stdout || undefined;
-      let validation: AstGrepValidation = { valid: true };
-      if (warning) validation = { ...validation, warning };
-      return validation;
+      const args = patternValidationArgs(pattern, lang, tmpFile, options);
+      return interpretPatternValidation(await this.runner.execRaw(args, 10_000, options));
     } finally {
       try {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -415,7 +478,7 @@ export class AstGrepClient {
         return {
           valid: false,
           error:
-            result.error ||
+            (result.error ?? "") ||
             `ast-grep rule validation failed (${result.failure ?? "unknown failure"})`,
         };
       }
@@ -431,45 +494,20 @@ export class AstGrepClient {
 
   async outline(
     paths: string[],
-    options: {
-      lang?: string;
-      items?: string;
-      view?: string;
-      types?: string[];
-      match?: string;
-      pubMembers?: boolean;
-      globs?: string[];
-    } = {},
+    options: AstGrepOutlineOptions = {},
   ): Promise<{ output?: AstGrepOutlineFile[]; error?: string }> {
     if (paths.length === 0) return { error: "no paths provided" };
-    const args = ["outline", "--json=compact", "--color", "never"];
-    if (options.lang) args.push("--lang", options.lang);
-    if (options.items) args.push("--items", options.items);
-    if (options.view) args.push("--view", options.view);
-    if (options.types?.length) args.push("--type", options.types.join(","));
-    if (options.match) args.push("--match", options.match);
-    if (options.pubMembers) args.push("--pub-members");
-    for (const glob of options.globs ?? []) args.push("--globs", glob);
-    args.push(...paths);
-    const result = await this.runner.execRaw(args);
+    const result = await this.runner.execRaw(outlineArgs(paths, options));
     const raw = (result.stdout ?? "").trim();
     if (!raw) {
       return {
-        error: result.error || result.stderr?.trim() || "ast-grep outline returned no output",
+        error:
+          (result.error ?? "") ||
+          (result.stderr?.trim() ?? "") ||
+          "ast-grep outline returned no output",
       };
     }
-    try {
-      const parsed = JSON.parse(raw);
-      return isAstGrepOutline(parsed)
-        ? { output: parsed }
-        : { output: [], error: "ast-grep outline returned malformed JSON" };
-    } catch (err) {
-      return {
-        error: `failed to parse ast-grep outline JSON: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      };
-    }
+    return parseOutlineOutput(raw);
   }
 
   async search(
@@ -621,7 +659,8 @@ message: found
       if (!name) continue;
 
       const signature = this.normalizeFunction(item.text);
-      const line = (item.range?.start?.line || item.labels?.[0]?.range?.start?.line || 0) + 1;
+      const line =
+        ((item.range?.start?.line ?? 0) || (item.labels?.[0]?.range?.start?.line ?? 0)) + 1;
 
       const group = grouped.get(signature) ?? [];
       group.push({ name, file: item.file, line });
@@ -634,7 +673,7 @@ message: found
   }
 
   private extractFunctionName(text: string): string | null {
-    return text.match(/function\s+(\w+)/)?.[1] ?? null;
+    return /function\s+(\w+)/.exec(text)?.[1] ?? null;
   }
 
   private normalizeFunction(text: string): string {
@@ -650,7 +689,7 @@ message: found
       .replace(/\s+/g, " ")
       .trim();
 
-    const bodyMatch = normalizedText.match(/\{(.*)\}/);
+    const bodyMatch = /\{(.*)\}/.exec(normalizedText);
     const body = bodyMatch ? bodyMatch[1].trim() : normalizedText;
 
     return body.slice(0, 200);
@@ -671,7 +710,7 @@ message: found
 
     for (const item of matches) {
       const text = item.text || "";
-      const nameMatch = text.match(/function\s+(\w+)/);
+      const nameMatch = /function\s+(\w+)/.exec(text);
       if (nameMatch?.[1]) {
         this.log(`scanExports found: ${nameMatch[1]} in ${item.file}`);
         exports.set(nameMatch[1], item.file);

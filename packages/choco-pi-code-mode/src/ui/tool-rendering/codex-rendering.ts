@@ -151,60 +151,71 @@ function skillNameFromSkillPath(path: string): string | undefined {
   return skillDir && skillDir !== ".system" ? skillDir : undefined;
 }
 
+type ReadAction = Extract<ShellAction, { kind: "read" }>;
+
+function isReadAction(action: ShellAction): action is ReadAction {
+  return action.kind === "read";
+}
+
 function coalesceReadGroups(actionGroups: ShellAction[][]): ShellAction[] {
   const flattened: ShellAction[] = [];
-
-  for (let index = 0; index < actionGroups.length; index += 1) {
+  let index = 0;
+  while (index < actionGroups.length) {
     const actions = actionGroups[index]!;
-    if (actions.every((action) => action.kind === "read")) {
-      const reads: Extract<ShellAction, { kind: "read" }>[] = [];
-      const seenPaths = new Set<string>();
-      let lastRead: Extract<ShellAction, { kind: "read" }> | undefined;
-
-      for (let readIndex = index; readIndex < actionGroups.length; readIndex += 1) {
-        const readActions = actionGroups[readIndex]!;
-        if (!readActions.every((action) => action.kind === "read")) {
-          break;
-        }
-
-        for (const action of readActions) {
-          if (action.kind !== "read") continue;
-          lastRead = action;
-          if (seenPaths.has(action.path)) continue;
-          seenPaths.add(action.path);
-          reads.push(action);
-        }
-
-        index = readIndex;
-      }
-
-      if (lastRead) {
-        const duplicateLabels = new Set<string>();
-        const seenLabels = new Set<string>();
-        for (const read of reads) {
-          const label = formatReadLabel(read);
-          if (seenLabels.has(label)) {
-            duplicateLabels.add(label);
-            continue;
-          }
-          seenLabels.add(label);
-        }
-        const labels = reads.map((read) => {
-          const label = formatReadLabel(read);
-          return duplicateLabels.has(label) ? read.path : label;
-        });
-        flattened.push({
-          kind: "read",
-          command: labels.join(" && "),
-          name: labels.join(", "),
-          path: "",
-        });
-      }
+    if (!actions.every(isReadAction)) {
+      flattened.push(...actions);
+      index += 1;
       continue;
     }
-
-    flattened.push(...actions);
+    const run = collectReadRun(actionGroups, index);
+    if (run.reads.length > 0) flattened.push(mergeReadActions(run.reads));
+    index = run.nextIndex;
   }
-
   return flattened;
+}
+
+interface ReadRun {
+  reads: ReadAction[];
+  nextIndex: number;
+}
+
+function collectReadRun(actionGroups: ShellAction[][], start: number): ReadRun {
+  const reads: ReadAction[] = [];
+  const seenPaths = new Set<string>();
+  let index = start;
+  for (; index < actionGroups.length; index += 1) {
+    const readActions = actionGroups[index]!;
+    if (!readActions.every(isReadAction)) break;
+    for (const action of readActions) {
+      if (seenPaths.has(action.path)) continue;
+      seenPaths.add(action.path);
+      reads.push(action);
+    }
+  }
+  return { reads, nextIndex: index };
+}
+
+function duplicatedReadLabels(reads: ReadAction[]): Set<string> {
+  const duplicateLabels = new Set<string>();
+  const seenLabels = new Set<string>();
+  for (const read of reads) {
+    const label = formatReadLabel(read);
+    if (seenLabels.has(label)) duplicateLabels.add(label);
+    seenLabels.add(label);
+  }
+  return duplicateLabels;
+}
+
+function mergeReadActions(reads: ReadAction[]): ReadAction {
+  const duplicateLabels = duplicatedReadLabels(reads);
+  const labels = reads.map((read) => {
+    const label = formatReadLabel(read);
+    return duplicateLabels.has(label) ? read.path : label;
+  });
+  return {
+    kind: "read",
+    command: labels.join(" && "),
+    name: labels.join(", "),
+    path: "",
+  };
 }

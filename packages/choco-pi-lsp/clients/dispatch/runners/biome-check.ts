@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { arr, compile, nullable, obj, opt, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import {
   biomeConfigArgs,
@@ -9,28 +11,45 @@ import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 
 import { resolveToolCommandWithInstallFallback } from "./utils/runner-helpers.ts";
+import { semanticFromDiagnostics } from "./utils/runner-result.ts";
 
-interface BiomeDiagnostic {
-  severity: "error" | "warning" | "information" | "hint";
-  category: string;
-  message: string;
-  location: {
-    source: string;
-    start: { line: number; column: number };
-    end: { line: number; column: number };
-  };
-  tags?: string[];
-}
+const BiomePositionSchema = obj({ line: finiteNum(), column: finiteNum() }, { open: true });
+
+const BiomeOutputSchema = obj(
+  {
+    diagnostics: opt(
+      nullable(
+        arr(
+          obj(
+            {
+              severity: str(),
+              category: str(),
+              message: str(),
+              location: obj({ start: BiomePositionSchema }, { open: true }),
+              tags: opt(arr(str())),
+            },
+            { open: true },
+          ),
+        ),
+      ),
+    ),
+  },
+  { open: true },
+);
+const isBiomeOutput = compile(BiomeOutputSchema).check;
 
 interface BiomeParseResult {
   diagnostics: Diagnostic[];
   parseError?: string;
 }
 
-function parseBiomeJson(raw: string, filePath: string): BiomeParseResult {
+export function parseBiomeJson(raw: string, filePath: string): BiomeParseResult {
   try {
-    const result = JSON.parse(raw);
-    const diagnostics: BiomeDiagnostic[] = result.diagnostics || [];
+    const result: unknown = JSON.parse(raw);
+    if (!isBiomeOutput(result)) {
+      return { diagnostics: [], parseError: "unexpected Biome JSON output shape" };
+    }
+    const diagnostics = result.diagnostics ?? [];
     const autofix = getAutofixCapability("biome");
 
     return {
@@ -57,6 +76,46 @@ function parseBiomeJson(raw: string, filePath: string): BiomeParseResult {
       parseError: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+function biomeParseFailureResult(
+  parseError: string,
+  checkResult: { stdout: string; stderr: string },
+  filePath: string,
+): RunnerResult {
+  const raw = checkResult.stdout || checkResult.stderr || "";
+  const preview = raw.replace(/\s+/g, " ").slice(0, 160);
+  return {
+    status: "failed",
+    diagnostics: [
+      {
+        id: "biome:parse-error:1",
+        message:
+          "Biome JSON parse failed: " +
+          parseError +
+          (preview ? " (output preview: " + preview + ")" : ""),
+        filePath,
+        line: 1,
+        column: 1,
+        severity: "warning",
+        semantic: "warning",
+        tool: "biome",
+      },
+    ],
+    semantic: "warning",
+  };
+}
+
+function biomeDiagnosticsResult(diagnostics: Diagnostic[]): RunnerResult {
+  const semantic = semanticFromDiagnostics(
+    diagnostics.some((d) => d.semantic === "blocking"),
+    diagnostics.length,
+  );
+  return {
+    status: semantic === "blocking" ? "failed" : "succeeded",
+    diagnostics,
+    semantic,
+  };
 }
 
 const biomeCheckJsonRunner: RunnerDefinition = {
@@ -96,42 +155,10 @@ const biomeCheckJsonRunner: RunnerDefinition = {
         : { diagnostics: [] };
 
     if (parsed.parseError) {
-      const raw = checkResult.stdout || checkResult.stderr || "";
-      const preview = raw.replace(/\s+/g, " ").slice(0, 160);
-      return {
-        status: "failed",
-        diagnostics: [
-          {
-            id: "biome:parse-error:1",
-            message:
-              "Biome JSON parse failed: " +
-              parsed.parseError +
-              (preview ? " (output preview: " + preview + ")" : ""),
-            filePath: ctx.filePath,
-            line: 1,
-            column: 1,
-            severity: "warning",
-            semantic: "warning",
-            tool: "biome",
-          },
-        ],
-        semantic: "warning",
-      };
+      return biomeParseFailureResult(parsed.parseError, checkResult, ctx.filePath);
     }
 
-    const diagnostics = parsed.diagnostics;
-    let semantic: RunnerResult["semantic"] = "none";
-    if (diagnostics.some((d) => d.semantic === "blocking")) {
-      semantic = "blocking";
-    } else if (diagnostics.length > 0) {
-      semantic = "warning";
-    }
-
-    return {
-      status: semantic === "blocking" ? "failed" : "succeeded",
-      diagnostics,
-      semantic,
-    };
+    return biomeDiagnosticsResult(parsed.diagnostics);
   },
 };
 

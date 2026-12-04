@@ -1,0 +1,79 @@
+exports[`search command deletes the selected result 1`] = `
+{
+  "prompts": [
+    "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+    "Result f2dddd\\nView details\\nDelete"
+  ],
+  "notices": [
+    "Deleted f2dddd"
+  ]
+}
+`;
+
+exports[`search command lists and details every stored result kind 1`] = `
+[
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result s1aaaa\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: s1aaaa\\nType: search\\nAge: 5m\\n\\nSummary:\\nSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS...\\n\\nQueries:\\n- \\"query 0\\" (1 results)\\n- \\"query 1\\" (1 results)\\n- \\"query 2\\" (1 results)\\n- \\"query 3\\" (1 results)\\n- \\"query 4\\" (1 results)\\n- \\"query 5\\" (1 results)\\n- \\"query 6\\" (1 results)\\n- \\"query 7\\" (1 results)\\n- \\"query 8\\" (1 results)\\n- \\"query 9\\" (1 results)\\n... and 2 more\\n"
+    ]
+  },
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result s2bbbb\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: s2bbbb\\nType: search\\nAge: 0m\\n\\nSummary:\\nshort summary\\n\\nQueries:\\n"
+    ]
+  },
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result f1cccc\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: f1cccc\\nType: fetch\\nAge: 180m\\n\\nURLs:\\n- https://example.test/segment/0 (0 chars)\\n- https://example.test/segment/segment/segment/se... (1 chars)\\n- https://example.test/segment/2 (2 chars)\\n- https://example.test/segment/segment/segment/se... (blocked)\\n- https://example.test/segment/4 (4 chars)\\n- https://example.test/segment/segment/segment/se... (5 chars)\\n- https://example.test/segment/6 (6 chars)\\n- https://example.test/segment/segment/segment/se... (7 chars)\\n- https://example.test/segment/8 (8 chars)\\n- https://example.test/segment/segment/segment/se... (9 chars)\\n... and 1 more\\n"
+    ]
+  },
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result f2dddd\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: f2dddd\\nType: fetch\\nAge: 2m\\n\\nURLs:\\n- https://meta.test/ (42 chars)\\n"
+    ]
+  },
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result f3eeee\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: f3eeee\\nType: fetch\\nAge: 0m\\n\\n"
+    ]
+  },
+  {
+    "prompts": [
+      "Stored Search Results\\n[s1aaaa] \\"query 0\\" (12 queries) - 5m ago\\n[s2bbbb] \\"unknown\\" (0 queries) - 0m ago\\n[f1cccc] 11 URLs fetched - 3h ago\\n[f2dddd] 1 URLs fetched - 2m ago\\n[f3eeee] fetch - 0m ago\\n[r1ffff] research - 0m ago",
+      "Result r1ffff\\nView details\\nDelete"
+    ],
+    "notices": [
+      "ID: r1ffff\\nType: research\\nAge: 0m\\n\\n"
+    ]
+  }
+]
+`;
+
+exports[`search command stops on cancelled or unmatched choices 1`] = `
+[
+  [],
+  [],
+  [],
+  []
+]
+`;

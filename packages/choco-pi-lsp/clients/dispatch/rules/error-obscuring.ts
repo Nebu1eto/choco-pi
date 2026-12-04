@@ -1,6 +1,5 @@
 import type { FactRule } from "../fact-provider-types.ts";
 import type { Diagnostic } from "../types.ts";
-import type { TryCatchSummary } from "../facts/try-catch-facts.ts";
 
 export const errorObscuringRule: FactRule = {
   id: "error-obscuring",
@@ -9,7 +8,7 @@ export const errorObscuringRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const summaries = store.getFileFact<TryCatchSummary[]>(ctx.filePath, "file.tryCatchSummaries");
+    const summaries = store.getFileFact(ctx.filePath, "file.tryCatchSummaries");
     if (!summaries) return [];
 
     const diagnostics: Diagnostic[] = [];

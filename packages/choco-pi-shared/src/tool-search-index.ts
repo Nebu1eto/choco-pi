@@ -1,9 +1,10 @@
 import {
   isBoolean,
-  isJsonRecord,
   isNumber,
+  isRuntimeArray,
+  isRuntimeRecord,
   isString,
-  type JsonRecord,
+  type RuntimeRecord,
   type RuntimeValue,
 } from "./runtime-values.ts";
 
@@ -213,7 +214,7 @@ function countTerms(text: string): TermCounts {
   return { counts, length };
 }
 
-function resolveSchemaRef(ref: string, root: RuntimeValue): JsonRecord | undefined {
+function resolveSchemaRef(ref: string, root: RuntimeValue): RuntimeRecord | undefined {
   if (ref !== "#" && !ref.startsWith("#/")) return undefined;
   let current: RuntimeValue = root;
   const segments = ref === "#" ? [] : ref.slice(2).split("/").filter(Boolean);
@@ -225,16 +226,16 @@ function resolveSchemaRef(ref: string, root: RuntimeValue): JsonRecord | undefin
       return undefined;
     }
     const key = decoded.replaceAll("~1", "/").replaceAll("~0", "~");
-    if (!isJsonRecord(current) || !Object.hasOwn(current, key)) return undefined;
+    if (!isRuntimeRecord(current) || !Object.hasOwn(current, key)) return undefined;
     current = current[key];
   }
-  return isJsonRecord(current) ? current : undefined;
+  return isRuntimeRecord(current) ? current : undefined;
 }
 
-function followSchemaRef(schema: RuntimeValue, root: RuntimeValue): JsonRecord | undefined {
-  if (!isJsonRecord(schema)) return undefined;
-  const seen = new Set<JsonRecord>();
-  let current: JsonRecord = schema;
+function followSchemaRef(schema: RuntimeValue, root: RuntimeValue): RuntimeRecord | undefined {
+  if (!isRuntimeRecord(schema)) return undefined;
+  const seen = new Set<RuntimeRecord>();
+  let current: RuntimeRecord = schema;
   while (!seen.has(current)) {
     const ref = current.$ref;
     if (!isString(ref)) break;
@@ -260,9 +261,9 @@ function extractSchemaText(
   schema: RuntimeValue,
   root: RuntimeValue,
   parts: string[],
-  seen: Set<JsonRecord>,
+  seen: Set<RuntimeRecord>,
 ): void {
-  if (!isJsonRecord(schema) || seen.has(schema)) return;
+  if (!isRuntimeRecord(schema) || seen.has(schema)) return;
   seen.add(schema);
   if (isString(schema.$ref)) {
     const target = resolveSchemaRef(schema.$ref, root);
@@ -270,23 +271,32 @@ function extractSchemaText(
   }
   if (isString(schema.description)) parts.push(schema.description);
   if (Object.hasOwn(schema, "const")) pushScalarText(schema.const, parts);
-  if (Array.isArray(schema.enum)) {
+  if (isRuntimeArray(schema.enum)) {
     for (const value of schema.enum) pushScalarText(value, parts);
   }
-  if (isJsonRecord(schema.properties)) {
+  extractNestedSchemaText(schema, root, parts, seen);
+}
+
+function extractNestedSchemaText(
+  schema: RuntimeRecord,
+  root: RuntimeValue,
+  parts: string[],
+  seen: Set<RuntimeRecord>,
+): void {
+  if (isRuntimeRecord(schema.properties)) {
     for (const [name, property] of Object.entries(schema.properties)) {
       parts.push(name);
       extractSchemaText(property, root, parts, seen);
     }
   }
-  if (Array.isArray(schema.items)) {
+  if (isRuntimeArray(schema.items)) {
     for (const item of schema.items) extractSchemaText(item, root, parts, seen);
   } else {
     extractSchemaText(schema.items, root, parts, seen);
   }
   for (const key of ["anyOf", "oneOf", "allOf"] as const) {
     const variants = schema[key];
-    if (Array.isArray(variants)) {
+    if (isRuntimeArray(variants)) {
       for (const variant of variants) extractSchemaText(variant, root, parts, seen);
     }
   }
@@ -329,7 +339,7 @@ function buildIndexedDocument(entry: ToolSearchEntry): IndexedToolDocument {
   }
   const descriptionTokens = countTerms(descriptionParts.join(" "));
   const schemaParts: string[] = [];
-  extractSchemaText(entry.parameters, entry.parameters, schemaParts, new Set<JsonRecord>());
+  extractSchemaText(entry.parameters, entry.parameters, schemaParts, new Set<RuntimeRecord>());
   const schemaTokens = countTerms(schemaParts.join(" "));
   const namespaceParts: string[] = [];
   if (entry.namespace !== undefined) {
@@ -361,6 +371,12 @@ function formatLiteralList(rendered: readonly string[]): string | undefined {
   return rendered.join("|");
 }
 
+function literalVariants(schema: RuntimeRecord): RuntimeValue[] | undefined {
+  if (isRuntimeArray(schema.anyOf)) return schema.anyOf;
+  if (isRuntimeArray(schema.oneOf)) return schema.oneOf;
+  return undefined;
+}
+
 function formatPropertyLiterals(property: RuntimeValue, root: RuntimeValue): string | undefined {
   const resolved = followSchemaRef(property, root);
   if (resolved === undefined) return undefined;
@@ -377,11 +393,7 @@ function formatPropertyLiterals(property: RuntimeValue, root: RuntimeValue): str
     }
     return formatLiteralList(rendered);
   }
-  const variants = Array.isArray(resolved.anyOf)
-    ? resolved.anyOf
-    : Array.isArray(resolved.oneOf)
-      ? resolved.oneOf
-      : undefined;
+  const variants = literalVariants(resolved);
   if (variants === undefined) return undefined;
   const rendered: string[] = [];
   for (const branch of variants) {
@@ -408,7 +420,7 @@ export function toCodemodeIdentifier(name: string): string {
 export function formatToolUsageSignature(name: string, parameters: RuntimeValue): string {
   const access = VALID_IDENTIFIER.test(name) ? `tools.${name}` : `tools[${JSON.stringify(name)}]`;
   const resolved = followSchemaRef(parameters, parameters);
-  if (resolved === undefined || !isJsonRecord(resolved.properties)) {
+  if (resolved === undefined || !isRuntimeRecord(resolved.properties)) {
     return `${access}()`;
   }
   const required = new Set<string>(
@@ -433,96 +445,120 @@ export function formatToolUsageSignature(name: string, parameters: RuntimeValue)
   return `${access}({ ${compact.join(", ")} })`;
 }
 
+interface MutableNamespaceGroup {
+  readonly name: string;
+  readonly aliases: Set<string>;
+  description?: string;
+  instructions?: string;
+  readonly documents: IndexedToolDocument[];
+}
+
+interface BuiltNamespaceGroup {
+  name: string;
+  aliases: readonly string[];
+  description?: string;
+  instructions?: string;
+  documents: readonly IndexedToolDocument[];
+}
+
+function namespaceGroupFor(
+  groups: Map<string, MutableNamespaceGroup>,
+  namespace: ToolSearchNamespace,
+): MutableNamespaceGroup {
+  const key = namespace.name.trim().toLowerCase();
+  const existing = groups.get(key);
+  if (existing !== undefined) return existing;
+  const group: MutableNamespaceGroup = {
+    name: namespace.name,
+    aliases: new Set<string>(),
+    documents: [],
+  };
+  groups.set(key, group);
+  return group;
+}
+
+function addToNamespaceGroup(
+  groups: Map<string, MutableNamespaceGroup>,
+  namespace: ToolSearchNamespace,
+  doc: IndexedToolDocument,
+): void {
+  const group = namespaceGroupFor(groups, namespace);
+  if (group.description === undefined && namespace.description !== undefined) {
+    group.description = namespace.description;
+  }
+  if (group.instructions === undefined && namespace.instructions !== undefined) {
+    group.instructions = namespace.instructions;
+  }
+  if (namespace.aliases !== undefined) {
+    for (const alias of namespace.aliases) group.aliases.add(alias);
+  }
+  group.documents.push(doc);
+}
+
+function buildNamespaceGroup(group: MutableNamespaceGroup): IndexedNamespaceGroup {
+  const built: BuiltNamespaceGroup = {
+    name: group.name,
+    aliases: [...group.aliases],
+    documents: group.documents,
+  };
+  if (group.description !== undefined) built.description = group.description;
+  if (group.instructions !== undefined) built.instructions = group.instructions;
+  return built;
+}
+
 /** Build an immutable, stateless BM25 search and description index over tool entries. */
 export function createToolSearchIndex(entries: readonly ToolSearchEntry[]): ToolSearchIndex {
   const documents: IndexedToolDocument[] = [];
   const byName = new Map<string, IndexedToolDocument>();
   const byIdentifier = new Map<string, IndexedToolDocument>();
-  interface MutableNamespaceGroup {
-    readonly name: string;
-    readonly aliases: Set<string>;
-    description?: string;
-    instructions?: string;
-    readonly documents: IndexedToolDocument[];
-  }
   const namespaceGroups = new Map<string, MutableNamespaceGroup>();
   for (const entry of entries) {
     const doc = buildIndexedDocument(entry);
     documents.push(doc);
     if (!byName.has(entry.name)) byName.set(entry.name, doc);
     if (!byIdentifier.has(doc.identifier)) byIdentifier.set(doc.identifier, doc);
-    if (entry.namespace !== undefined) {
-      const key = entry.namespace.name.trim().toLowerCase();
-      let group = namespaceGroups.get(key);
-      if (group === undefined) {
-        group = {
-          name: entry.namespace.name,
-          aliases: new Set<string>(),
-          documents: [],
-        };
-        namespaceGroups.set(key, group);
-      }
-      if (group.description === undefined && entry.namespace.description !== undefined) {
-        group.description = entry.namespace.description;
-      }
-      if (group.instructions === undefined && entry.namespace.instructions !== undefined) {
-        group.instructions = entry.namespace.instructions;
-      }
-      if (entry.namespace.aliases !== undefined) {
-        for (const alias of entry.namespace.aliases) group.aliases.add(alias);
-      }
-      group.documents.push(doc);
-    }
-  }
-  const namespaces: IndexedNamespaceGroup[] = [];
-  interface BuiltNamespaceGroup {
-    name: string;
-    aliases: readonly string[];
-    description?: string;
-    instructions?: string;
-    documents: readonly IndexedToolDocument[];
-  }
-  for (const group of namespaceGroups.values()) {
-    const built: BuiltNamespaceGroup = {
-      name: group.name,
-      aliases: [...group.aliases],
-      documents: group.documents,
-    };
-    if (group.description !== undefined) built.description = group.description;
-    if (group.instructions !== undefined) built.instructions = group.instructions;
-    namespaces.push(built);
+    if (entry.namespace !== undefined) addToNamespaceGroup(namespaceGroups, entry.namespace, doc);
   }
   return {
     size: documents.length,
     documents,
     byName,
     byIdentifier,
-    namespaces,
+    namespaces: Array.from(namespaceGroups.values(), buildNamespaceGroup),
   };
 }
 
-/** Rank indexed tools for a query using Okapi BM25, field weights, and optional namespace filtering. */
-export function searchToolIndex(
+interface FieldLengthAverages {
+  readonly description: number;
+  readonly schema: number;
+}
+
+interface ScoringContext {
+  readonly queryTerms: ReadonlySet<string>;
+  readonly idf: ReadonlyMap<string, number>;
+  readonly fullNameBonus: number;
+  readonly exactQuery: string;
+  readonly averageLengths: FieldLengthAverages;
+}
+
+interface ScoredDocument {
+  readonly doc: IndexedToolDocument;
+  readonly score: number;
+  readonly covered: number;
+  readonly exact: boolean;
+}
+
+function namespaceCandidates(
   index: ToolSearchIndex,
-  query: string,
-  options?: ToolSearchOptions,
-): ToolSearchMatch[] {
-  const limit = options?.limit ?? DEFAULT_SEARCH_LIMIT;
-  if (!Number.isFinite(limit) || limit <= 0) return [];
-  const queryTerms = new Set(tokenize(query));
-  if (queryTerms.size === 0 || index.documents.length === 0) return [];
-  const namespaceFilter = options?.namespace;
-  let candidates = index.documents;
-  if (namespaceFilter !== undefined && namespaceFilter.trim().length > 0) {
-    const matchedDocs: IndexedToolDocument[] = [];
-    for (const group of index.namespaces) {
-      if (matchesNamespaceQuery(group, namespaceFilter)) {
-        matchedDocs.push(...group.documents);
-      }
-    }
-    candidates = matchedDocs;
-  }
-  if (candidates.length === 0) return [];
+  namespaceFilter: string | undefined,
+): readonly IndexedToolDocument[] {
+  if (namespaceFilter === undefined || namespaceFilter.trim().length === 0) return index.documents;
+  return index.namespaces
+    .filter((group) => matchesNamespaceQuery(group, namespaceFilter))
+    .flatMap((group) => group.documents);
+}
+
+function averageFieldLengths(candidates: readonly IndexedToolDocument[]): FieldLengthAverages {
   let descriptionLengthSum = 0;
   let descriptionDocs = 0;
   let schemaLengthSum = 0;
@@ -537,86 +573,137 @@ export function searchToolIndex(
       schemaDocs += 1;
     }
   }
-  const averageDescriptionLength = descriptionDocs > 0 ? descriptionLengthSum / descriptionDocs : 1;
-  const averageSchemaLength = schemaDocs > 0 ? schemaLengthSum / schemaDocs : 1;
+  return {
+    description: descriptionDocs > 0 ? descriptionLengthSum / descriptionDocs : 1,
+    schema: schemaDocs > 0 ? schemaLengthSum / schemaDocs : 1,
+  };
+}
+
+function documentHasTerm(doc: IndexedToolDocument, term: string): boolean {
+  return (
+    doc.nameTerms.has(term) ||
+    doc.descriptionCounts.has(term) ||
+    doc.schemaCounts.has(term) ||
+    doc.namespaceTerms.has(term)
+  );
+}
+
+function inverseDocumentFrequencies(
+  queryTerms: ReadonlySet<string>,
+  candidates: readonly IndexedToolDocument[],
+): Map<string, number> {
   const idf = new Map<string, number>();
   for (const term of queryTerms) {
     let frequency = 0;
     for (const doc of candidates) {
-      if (
-        doc.nameTerms.has(term) ||
-        doc.descriptionCounts.has(term) ||
-        doc.schemaCounts.has(term) ||
-        doc.namespaceTerms.has(term)
-      ) {
-        frequency += 1;
-      }
+      if (documentHasTerm(doc, term)) frequency += 1;
     }
     idf.set(term, Math.log(1 + (candidates.length - frequency + 0.5) / (frequency + 0.5)));
   }
+  return idf;
+}
+
+function bm25FieldNorm(fieldLength: number, averageLength: number): number {
+  return BM25_K1 * (1 - BM25_B + (BM25_B * fieldLength) / averageLength);
+}
+
+function bm25FieldScore(weight: number, count: number, norm: number): number {
+  return count > 0 ? (weight * count * (BM25_K1 + 1)) / (count + norm) : 0;
+}
+
+function termWeight(
+  doc: IndexedToolDocument,
+  term: string,
+  descriptionNorm: number,
+  schemaNorm: number,
+): number {
+  const descriptionScore = bm25FieldScore(
+    DESCRIPTION_WEIGHT,
+    doc.descriptionCounts.get(term) ?? 0,
+    descriptionNorm,
+  );
+  const schemaScore = bm25FieldScore(SCHEMA_WEIGHT, doc.schemaCounts.get(term) ?? 0, schemaNorm);
+  const nameScore =
+    (doc.nameTerms.has(term) ? NAME_WEIGHT : 0) +
+    (doc.localNameTerms.includes(term) ? LOCAL_NAME_WEIGHT : 0);
+  const namespaceScore = doc.namespaceTerms.has(term) ? NAMESPACE_WEIGHT : 0;
+  return nameScore + descriptionScore + schemaScore + namespaceScore;
+}
+
+function coversWholeLocalName(doc: IndexedToolDocument, queryTerms: ReadonlySet<string>): boolean {
+  return doc.localNameTerms.length > 0 && doc.localNameTerms.every((term) => queryTerms.has(term));
+}
+
+function scoreDocument(
+  doc: IndexedToolDocument,
+  context: ScoringContext,
+): ScoredDocument | undefined {
+  const descriptionNorm = bm25FieldNorm(doc.descriptionLength, context.averageLengths.description);
+  const schemaNorm = bm25FieldNorm(doc.schemaLength, context.averageLengths.schema);
+  let score = 0;
+  let covered = 0;
+  for (const term of context.queryTerms) {
+    const weight = termWeight(doc, term, descriptionNorm, schemaNorm);
+    if (weight > 0) covered += 1;
+    score += (context.idf.get(term) ?? 0) * weight;
+  }
+  if (score === 0) return undefined;
+  if (coversWholeLocalName(doc, context.queryTerms)) score += context.fullNameBonus;
+  return { doc, score, covered, exact: isExactNameQuery(context.exactQuery, doc.entry.name) };
+}
+
+function compareScoredDocuments(left: ScoredDocument, right: ScoredDocument): number {
+  return (
+    Number(right.exact) - Number(left.exact) ||
+    right.covered - left.covered ||
+    right.score - left.score ||
+    left.doc.entry.name.localeCompare(right.doc.entry.name)
+  );
+}
+
+function toSearchMatch({ doc, score }: ScoredDocument): ToolSearchMatch {
+  const result: MutableToolSearchMatch = {
+    name: doc.entry.name,
+    identifier: doc.identifier,
+    description: doc.entry.description,
+    score,
+  };
+  if (doc.entry.namespace !== undefined) result.namespace = doc.entry.namespace.name;
+  return result;
+}
+
+function scoringContext(
+  query: string,
+  queryTerms: ReadonlySet<string>,
+  candidates: readonly IndexedToolDocument[],
+): ScoringContext {
+  const averageLengths = averageFieldLengths(candidates);
+  const idf = inverseDocumentFrequencies(queryTerms, candidates);
   let fullNameBonus = 0;
   for (const value of idf.values()) fullNameBonus += value;
-  const exactQuery = normalizeName(query);
-  const matches: Array<{
-    doc: IndexedToolDocument;
-    score: number;
-    covered: number;
-    exact: boolean;
-  }> = [];
+  return { queryTerms, idf, fullNameBonus, exactQuery: normalizeName(query), averageLengths };
+}
+
+/** Rank indexed tools for a query using Okapi BM25, field weights, and optional namespace filtering. */
+export function searchToolIndex(
+  index: ToolSearchIndex,
+  query: string,
+  options?: ToolSearchOptions,
+): ToolSearchMatch[] {
+  const limit = options?.limit ?? DEFAULT_SEARCH_LIMIT;
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const queryTerms = new Set(tokenize(query));
+  if (queryTerms.size === 0 || index.documents.length === 0) return [];
+  const candidates = namespaceCandidates(index, options?.namespace);
+  if (candidates.length === 0) return [];
+  const context = scoringContext(query, queryTerms, candidates);
+  const matches: ScoredDocument[] = [];
   for (const doc of candidates) {
-    const descriptionNorm =
-      BM25_K1 * (1 - BM25_B + (BM25_B * doc.descriptionLength) / averageDescriptionLength);
-    const schemaNorm = BM25_K1 * (1 - BM25_B + (BM25_B * doc.schemaLength) / averageSchemaLength);
-    let score = 0;
-    let covered = 0;
-    for (const term of queryTerms) {
-      const descriptionCount = doc.descriptionCounts.get(term) ?? 0;
-      const schemaCount = doc.schemaCounts.get(term) ?? 0;
-      const descriptionScore =
-        descriptionCount > 0
-          ? (DESCRIPTION_WEIGHT * descriptionCount * (BM25_K1 + 1)) /
-            (descriptionCount + descriptionNorm)
-          : 0;
-      const schemaScore =
-        schemaCount > 0
-          ? (SCHEMA_WEIGHT * schemaCount * (BM25_K1 + 1)) / (schemaCount + schemaNorm)
-          : 0;
-      const nameScore =
-        (doc.nameTerms.has(term) ? NAME_WEIGHT : 0) +
-        (doc.localNameTerms.includes(term) ? LOCAL_NAME_WEIGHT : 0);
-      const namespaceScore = doc.namespaceTerms.has(term) ? NAMESPACE_WEIGHT : 0;
-      const weight = nameScore + descriptionScore + schemaScore + namespaceScore;
-      if (weight > 0) covered += 1;
-      score += (idf.get(term) ?? 0) * weight;
-    }
-    if (score === 0) continue;
-    if (doc.localNameTerms.length > 0 && doc.localNameTerms.every((term) => queryTerms.has(term))) {
-      score += fullNameBonus;
-    }
-    matches.push({
-      doc,
-      score,
-      covered,
-      exact: isExactNameQuery(exactQuery, doc.entry.name),
-    });
+    const scored = scoreDocument(doc, context);
+    if (scored !== undefined) matches.push(scored);
   }
-  matches.sort(
-    (left, right) =>
-      Number(right.exact) - Number(left.exact) ||
-      right.covered - left.covered ||
-      right.score - left.score ||
-      left.doc.entry.name.localeCompare(right.doc.entry.name),
-  );
-  return matches.slice(0, Math.floor(limit)).map(({ doc, score }) => {
-    const result: MutableToolSearchMatch = {
-      name: doc.entry.name,
-      identifier: doc.identifier,
-      description: doc.entry.description,
-      score,
-    };
-    if (doc.entry.namespace !== undefined) result.namespace = doc.entry.namespace.name;
-    return result;
-  });
+  matches.sort(compareScoredDocuments);
+  return matches.slice(0, Math.floor(limit)).map(toSearchMatch);
 }
 
 /** Look up a tool description record by exact tool name or codemode identifier. */

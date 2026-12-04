@@ -411,8 +411,9 @@ test("stop all: ack, shells owners, abort when busy, settles once after every pa
     assert.deepEqual(h.messages, [ACK_ALL]);
 
     const requestId = requestIdOf(h.bus);
-    const emit = (report: Omit<ParticipantReport, "requestId">, to: string = requestId) =>
+    const emit = (report: Omit<ParticipantReport, "requestId">, to: string = requestId) => {
       h.bus.emit(STOP_REPORT_CHANNEL, reportOf(report, to));
+    };
     emit(
       { participant: "subagents", phase: "settled", retainedWorktrees: ["/wt/a", "/wt/b"] },
       "foreign-request",

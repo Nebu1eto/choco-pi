@@ -188,10 +188,9 @@ function collectBindings(tokens: readonly SourceToken[]): Set<string> {
     const value = tokens[index]!.value;
     if (BINDING_KEYWORDS.has(value)) {
       const next = tokens[index + 1]?.value;
-      if (isIdentifier(next)) bindings.add(next);
-      else if (next === "{" || next === "[") {
+      if (next === "{" || next === "[") {
         collectDestructuredBindings(tokens, index + 1, bindings);
-      }
+      } else if (isIdentifier(next)) bindings.add(next);
     }
     if (value === "function") {
       if (isIdentifier(tokens[index + 1]?.value)) bindings.add(tokens[index + 1]!.value);
@@ -206,6 +205,9 @@ function collectBindings(tokens: readonly SourceToken[]): Set<string> {
   return bindings;
 }
 
+const DESTRUCTURING_OPENERS: ReadonlySet<string> = new Set(["{", "["]);
+const DESTRUCTURING_CLOSERS: ReadonlySet<string> = new Set(["}", "]"]);
+
 function collectDestructuredBindings(
   tokens: readonly SourceToken[],
   openIndex: number,
@@ -216,15 +218,20 @@ function collectDestructuredBindings(
   let inDefault = false;
   for (let index = openIndex; index < tokens.length; index += 1) {
     const value = tokens[index]!.value;
-    if (value === "{" || value === "[") depth += 1;
-    else if (value === "}" || value === "]") {
+    if (DESTRUCTURING_OPENERS.has(value)) {
+      depth += 1;
+      continue;
+    }
+    if (DESTRUCTURING_CLOSERS.has(value)) {
       depth -= 1;
       if (depth === 0 && value === closing) return;
-    } else if (value === "=" && depth === 1) inDefault = true;
-    else if (value === "," && depth === 1) inDefault = false;
-    else if (!inDefault && isIdentifier(value) && tokens[index + 1]?.value !== ":") {
-      bindings.add(value);
+      continue;
     }
+    if (depth === 1 && (value === "=" || value === ",")) {
+      inDefault = value === "=";
+      continue;
+    }
+    if (!inDefault && isIdentifier(value) && tokens[index + 1]?.value !== ":") bindings.add(value);
   }
 }
 
@@ -257,11 +264,10 @@ function collectArrowBindings(
   bindings: Set<string>,
 ): void {
   const previous = tokens[arrowIndex - 1]?.value;
-  if (isIdentifier(previous)) {
-    bindings.add(previous);
+  if (previous !== ")") {
+    if (isIdentifier(previous)) bindings.add(previous);
     return;
   }
-  if (previous !== ")") return;
   let depth = 0;
   for (let index = arrowIndex - 1; index >= 0; index -= 1) {
     const value = tokens[index]!.value;

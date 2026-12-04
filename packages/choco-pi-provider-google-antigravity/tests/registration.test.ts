@@ -20,7 +20,7 @@ test("the provider registers as google with oauth, fallback models and its own t
   assert.equal(config?.api, "google-generative-ai");
   assert.equal(config?.oauth?.name, "Google Antigravity");
   assert.equal(config?.oauth?.isSubscription, true);
-  assert.ok(config?.streamSimple && config.refreshModels);
+  assert.ok(config?.streamSimple !== undefined && config.refreshModels !== undefined);
   assert.ok(config.images?.["google-antigravity-images"]);
   assert.deepEqual(
     config?.models?.map((model) => model.id),
@@ -36,9 +36,9 @@ test("the provider registers as google with oauth, fallback models and its own t
 
 test("the registered transport refuses a Gemini API key before any request", async () => {
   let requests = 0;
-  const fetch: typeof globalThis.fetch = async () => {
+  const fetch: typeof globalThis.fetch = () => {
     requests += 1;
-    return new Response("", { status: 500 });
+    return Promise.resolve(new Response("", { status: 500 }));
   };
   const stream = googleAntigravityProviderConfig().streamSimple?.(
     testModel(),

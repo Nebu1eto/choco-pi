@@ -1,5 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  manifestDependencyValue,
+  parsePackageManifest,
+  type PackageManifest,
+} from "./package-manifest.ts";
 
 export type FrameworkConfidence = "high" | "medium" | "low";
 
@@ -21,20 +26,10 @@ export interface ProjectConventions {
   agentDocs: AgentDocSummary[];
 }
 
-interface PackageManifest {
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  peerDependencies?: Record<string, string>;
-  scripts?: Record<string, string>;
-}
-
 function readPackageJson(cwd: string): PackageManifest | undefined {
   const pkgPath = path.join(cwd, "package.json");
   try {
-    const raw = fs.readFileSync(pkgPath, "utf-8");
-
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    return JSON.parse(raw) as PackageManifest;
+    return parsePackageManifest(fs.readFileSync(pkgPath, "utf-8"));
   } catch {
     return undefined;
   }
@@ -43,7 +38,7 @@ function readPackageJson(cwd: string): PackageManifest | undefined {
 function hasDep(pkg: PackageManifest | undefined, name: string): boolean {
   if (!pkg) return false;
   return Boolean(
-    pkg.dependencies?.[name] ?? pkg.devDependencies?.[name] ?? pkg.peerDependencies?.[name],
+    manifestDependencyValue(pkg, name, ["dependencies", "devDependencies", "peerDependencies"]),
   );
 }
 
@@ -94,13 +89,12 @@ function detectNext(
   if (dirExists(cwd, "src", "app")) signals.push("src/app/");
   else if (dirExists(cwd, "app")) signals.push("app/");
   if (signals.length === 0) return undefined;
-  const confidence: FrameworkConfidence =
-    hasDep(pkg, "next") && signals.some((s) => s.startsWith("next.config."))
-      ? "high"
-      : hasDep(pkg, "next")
-        ? "medium"
-        : "low";
-  return { id: "next", confidence, signals };
+  return { id: "next", confidence: nextConfidence(hasDep(pkg, "next"), signals), signals };
+}
+
+function nextConfidence(hasNextDep: boolean, signals: readonly string[]): FrameworkConfidence {
+  if (!hasNextDep) return "low";
+  return signals.some((s) => s.startsWith("next.config.")) ? "high" : "medium";
 }
 
 function detectVite(

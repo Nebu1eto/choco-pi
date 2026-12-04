@@ -10,6 +10,8 @@ import type { ResolvedSyntheticConfig } from "../../src/config.ts";
 import {
   createSyntheticSearchBackend,
   SYNTHETIC_SEARCH_ADAPTER_ID,
+  type SyntheticSearchAvailability,
+  type SyntheticSearchExecution,
   type SyntheticSearchFailure,
 } from "./backend.ts";
 
@@ -44,6 +46,10 @@ function coreErrorKind(failure: SyntheticSearchFailure): SearchErrorKind {
       return failure.kind;
     case "request":
       return failure.retryable ? "transient" : "invalid-response";
+    default: {
+      const unhandled: never = failure.kind;
+      return unhandled;
+    }
   }
 }
 
@@ -77,26 +83,84 @@ function queryFor(request: SearchRequest): string {
   });
 }
 
+type SearchBackend = ReturnType<typeof createSyntheticSearchBackend>;
+type SearchSuccess = Extract<SyntheticSearchExecution, { ok: true }>;
+
+function adapterAvailability(availability: SyntheticSearchAvailability) {
+  if (availability.status === "error") throwCoreError(availability.error);
+  if (availability.status === "available") {
+    return {
+      status: "available",
+      transport: "synthetic-v2-search",
+      billing: "subscription",
+    } as const;
+  }
+  return {
+    status: availability.status === "disabled" ? "disabled" : "unavailable",
+    reason: availability.reason,
+    transport: "synthetic-v2-search",
+    billing: "subscription",
+  } as const;
+}
+
+function snippetBudget(resultCount: number): number {
+  if (resultCount === 0) return 0;
+  return Math.min(MAX_RESULT_SNIPPET_BYTES, Math.floor(MAX_TOTAL_SNIPPET_BYTES / resultCount));
+}
+
+function searchWarnings(total: number, selected: number, excerpted: number): string[] {
+  const warnings: string[] = [];
+  if (selected < total) {
+    warnings.push(`Synthetic returned ${total} results; limited to ${selected} by numResults.`);
+  }
+  if (excerpted > 0) {
+    warnings.push(
+      `${excerpted} Synthetic result snippet(s) were excerpted to the shared 20KB response budget.`,
+    );
+  }
+  return warnings;
+}
+
+function adapterResponse(request: SearchRequest, execution: SearchSuccess) {
+  const resultLimit = request.numResults ?? execution.results.length;
+  const selected = execution.results.slice(0, resultLimit);
+  const maxSnippetBytes = snippetBudget(selected.length);
+  let excerpted = 0;
+  const results = selected.map((result) => {
+    const snippet = truncateUtf8(result.text, maxSnippetBytes);
+    if (snippet !== result.text) excerpted++;
+    return { title: result.title, url: result.url, snippet };
+  });
+  return {
+    answer: "",
+    results,
+    warnings: searchWarnings(execution.results.length, selected.length, excerpted),
+    native: {
+      backend: SYNTHETIC_SEARCH_ADAPTER_ID,
+      providerFamily: "synthetic",
+      published: selected.map((result) => result.published),
+    },
+  };
+}
+
 export function createSyntheticSearchAdapter(
   dependencies: SyntheticSearchAdapterDependencies,
 ): SearchAdapter {
-  const contextBackends = new WeakMap<
-    ExtensionContext,
-    ReturnType<typeof createSyntheticSearchBackend>
-  >();
-  let contextlessBackend: ReturnType<typeof createSyntheticSearchBackend> | undefined;
+  const contextBackends = new WeakMap<ExtensionContext, SearchBackend>();
+  let contextlessBackend: SearchBackend | undefined;
 
-  function createBackend(context: ExtensionContext | undefined) {
+  function createBackend(context: ExtensionContext | undefined): SearchBackend {
     return createSyntheticSearchBackend({
-      loadConfig: async () => ({
-        ...dependencies.getConfig(),
-        eligibilityRevision: dependencies.getConfigRevision(),
-      }),
+      loadConfig: () =>
+        Promise.resolve({
+          ...dependencies.getConfig(),
+          eligibilityRevision: dependencies.getConfigRevision(),
+        }),
       getApiKey: async () => getApiKey(context),
     });
   }
 
-  function backendFor(context: ExtensionContext | undefined) {
+  function backendFor(context: ExtensionContext | undefined): SearchBackend {
     if (!context) {
       contextlessBackend ??= createBackend(undefined);
       return contextlessBackend;
@@ -119,63 +183,13 @@ export function createSyntheticSearchAdapter(
     },
     async availability(context: SearchAdapterContext) {
       const backend = backendFor(context.context);
-      const availability = await backend.resolveAvailability(context.signal);
-      if (availability.status === "error") throwCoreError(availability.error);
-      if (availability.status === "available") {
-        return {
-          status: "available",
-          transport: "synthetic-v2-search",
-          billing: "subscription",
-        } as const;
-      }
-      return {
-        status: availability.status === "disabled" ? "disabled" : "unavailable",
-        reason: availability.reason,
-        transport: "synthetic-v2-search",
-        billing: "subscription",
-      } as const;
+      return adapterAvailability(await backend.resolveAvailability(context.signal));
     },
     async execute(request, context) {
       const backend = backendFor(context.context);
       const execution = await backend.search(queryFor(request), context.signal);
       if (!execution.ok) throwCoreError(execution.error);
-
-      const resultLimit = request.numResults ?? execution.results.length;
-      const selected = execution.results.slice(0, resultLimit);
-      const maxSnippetBytes =
-        selected.length === 0
-          ? 0
-          : Math.min(
-              MAX_RESULT_SNIPPET_BYTES,
-              Math.floor(MAX_TOTAL_SNIPPET_BYTES / selected.length),
-            );
-      let excerpted = 0;
-      const results = selected.map((result) => {
-        const snippet = truncateUtf8(result.text, maxSnippetBytes);
-        if (snippet !== result.text) excerpted++;
-        return { title: result.title, url: result.url, snippet };
-      });
-      const warnings: string[] = [];
-      if (selected.length < execution.results.length) {
-        warnings.push(
-          `Synthetic returned ${execution.results.length} results; limited to ${selected.length} by numResults.`,
-        );
-      }
-      if (excerpted > 0) {
-        warnings.push(
-          `${excerpted} Synthetic result snippet(s) were excerpted to the shared 20KB response budget.`,
-        );
-      }
-      return {
-        answer: "",
-        results,
-        warnings,
-        native: {
-          backend: SYNTHETIC_SEARCH_ADAPTER_ID,
-          providerFamily: "synthetic",
-          published: selected.map((result) => result.published),
-        },
-      };
+      return adapterResponse(request, execution);
     },
   };
 }

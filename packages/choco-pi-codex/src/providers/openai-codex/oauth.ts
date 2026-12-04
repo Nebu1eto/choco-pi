@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { randomBytes, createHash } from "node:crypto";
 import type { OAuthDeviceCodeInfo } from "@earendil-works/pi-ai/oauth";
 import { isString } from "@choco-pi/code-mode/value-guards";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { compile, map, num, obj, opt, str, union, unknown } from "@earendil-works/pi-schema";
@@ -50,7 +51,8 @@ const deviceCodeResponseValidator = compile(
 );
 
 function getCallbackHost(): string {
-  return process.env["PI_OAUTH_CALLBACK_HOST"] || "127.0.0.1";
+  const host = process.env.PI_OAUTH_CALLBACK_HOST;
+  return host === undefined || host === "" ? "127.0.0.1" : host;
 }
 function base64Url(bytes: Buffer): string {
   return bytes.toString("base64url");
@@ -58,15 +60,15 @@ function base64Url(bytes: Buffer): string {
 function createState(): string {
   return randomBytes(16).toString("hex");
 }
-async function createPkce(): Promise<{ verifier: string; challenge: string }> {
+function createPkce(): Promise<{ verifier: string; challenge: string }> {
   const verifier = base64Url(randomBytes(32));
   const challenge = createHash("sha256").update(verifier).digest("base64url");
-  return { verifier, challenge };
+  return Promise.resolve({ verifier, challenge });
 }
 
 function decodeJwt(token: string): JwtPayload | null {
   try {
-    const parsed: object = JSON.parse(
+    const parsed: unknown = JSON.parse(
       Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"),
     );
     return jwtPayloadValidator.check(parsed) ? parsed : null;
@@ -96,7 +98,7 @@ interface AuthorizationInput {
 
 function compactCodeState(
   code: string | null | undefined,
-  state?: string | null | undefined,
+  state?: string | null,
 ): AuthorizationInput {
   const result: AuthorizationInput = {};
   if (code) result.code = code;
@@ -202,7 +204,7 @@ function startLocalOAuthServer(state: string): Promise<{
   });
   server = createServer((req, res) => {
     try {
-      const url = new URL(req.url || "", "http://localhost");
+      const url = new URL(req.url ?? "", "http://localhost");
       if (url.pathname !== "/auth/callback") {
         res.statusCode = 404;
         res.end(oauthErrorHtml("Callback route not found."));
@@ -230,7 +232,7 @@ function startLocalOAuthServer(state: string): Promise<{
   });
   return new Promise((resolve) => {
     server
-      .listen(1455, getCallbackHost(), () =>
+      .listen(1455, getCallbackHost(), () => {
         resolve({
           close: () => {
             server.close();
@@ -238,65 +240,87 @@ function startLocalOAuthServer(state: string): Promise<{
           },
           cancelWait: () => settleWait?.(null),
           waitForCode: () => waitForCodePromise,
-        }),
-      )
-      .on("error", () =>
-        resolve({ close: () => {}, cancelWait: () => {}, waitForCode: async () => null }),
-      );
+        });
+      })
+      .on("error", () => {
+        resolve({
+          close: () => {},
+          cancelWait: () => {},
+          waitForCode: () => Promise.resolve(null),
+        });
+      });
   });
+}
+
+interface ManualCodeInput {
+  input: string | undefined;
+  error: Error | undefined;
+}
+
+function watchManualCodeInput(
+  callbacks: OAuthCallbacks,
+  server: Pick<Awaited<ReturnType<typeof startLocalOAuthServer>>, "cancelWait">,
+): ManualCodeInput {
+  const manual: ManualCodeInput = { input: undefined, error: undefined };
+  if (!callbacks.onManualCodeInput) return manual;
+  void callbacks
+    .onManualCodeInput()
+    .then((value) => {
+      manual.input = value;
+      server.cancelWait();
+    })
+    .catch((cause: unknown) => {
+      manual.error = cause instanceof Error ? cause : new Error(errorMessage(cause));
+      server.cancelWait();
+    });
+  return manual;
+}
+
+function authorizationCodeFrom(input: string, state: string): string | undefined {
+  const parsed = parseAuthorizationInput(input);
+  if (parsed.state && parsed.state !== state) throw new Error("State mismatch");
+  return parsed.code;
+}
+
+function throwIfAuthenticationCancelled(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  throw signal.reason instanceof Error
+    ? signal.reason
+    : new Error("OpenAI authentication was cancelled");
 }
 
 async function loginBrowser(callbacks: OAuthCallbacks): Promise<OAuthCredentials> {
   const { verifier, state, url } = await createOpenAICodexNativeAuthorizationFlow("pi");
   const server = await startLocalOAuthServer(state);
   const signal = callbacks.signal ?? new AbortController().signal;
-  const onAbort = () => server.cancelWait();
+  const onAbort = () => {
+    server.cancelWait();
+  };
   signal.addEventListener("abort", onAbort, { once: true });
   if (signal.aborted) onAbort();
   callbacks.onAuth({
     url,
     instructions: "A browser window should open. Complete login to finish.",
   });
+  let code: string | undefined;
   try {
-    let manualInput: string | undefined;
-    let manualError: Error | undefined;
-    if (callbacks.onManualCodeInput) {
-      void callbacks
-        .onManualCodeInput()
-        .then((value) => {
-          manualInput = value;
-          server.cancelWait();
-        })
-        .catch((error) => {
-          manualError = error instanceof Error ? error : new Error(String(error));
-          server.cancelWait();
-        });
-    }
-    let code = (await server.waitForCode())?.code;
-    if (signal.aborted)
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new Error("OpenAI authentication was cancelled");
-    if (manualError) throw manualError;
-    if (!code && manualInput) {
-      const parsed = parseAuthorizationInput(manualInput);
-      if (parsed.state && parsed.state !== state) throw new Error("State mismatch");
-      code = parsed.code;
-    }
+    const manual = watchManualCodeInput(callbacks, server);
+    code = (await server.waitForCode())?.code;
+    throwIfAuthenticationCancelled(signal);
+    if (manual.error) throw manual.error;
+    if (!code && manual.input) code = authorizationCodeFrom(manual.input, state);
     if (!code) {
       const input = await callbacks.onPrompt({
         message: "Paste the authorization code (or full redirect URL):",
       });
-      const parsed = parseAuthorizationInput(input);
-      if (parsed.state && parsed.state !== state) throw new Error("State mismatch");
-      code = parsed.code;
+      code = authorizationCodeFrom(input, state);
     }
-    if (!code) throw new Error("Missing authorization code");
-    return exchangeAuthorizationCode(code, verifier, REDIRECT_URI, signal);
   } finally {
     signal.removeEventListener("abort", onAbort);
     server.close();
   }
+  if (!code) throw new Error("Missing authorization code");
+  return exchangeAuthorizationCode(code, verifier, REDIRECT_URI, signal);
 }
 
 export async function parseOpenAICodexDeviceAuthPollResponse(
@@ -319,7 +343,7 @@ export async function parseOpenAICodexDeviceAuthPollResponse(
   const responseBody = await response.text().catch(() => "");
   let errorCode: string | undefined;
   try {
-    const json: object | null = JSON.parse(responseBody);
+    const json: unknown = JSON.parse(responseBody);
     if (deviceAuthErrorValidator.check(json)) {
       const error = json.error;
       errorCode = isString(error) ? error : error?.code;
@@ -382,12 +406,9 @@ async function loginDeviceCode(callbacks: OAuthCallbacks): Promise<OAuthCredenti
   );
 }
 
-export const openaiCodexNativeOAuthProvider: NonNullable<ProviderConfig["oauth"]> & {
-  usesCallbackServer: true;
-} = {
+export const openaiCodexNativeOAuthProvider: NonNullable<ProviderConfig["oauth"]> = {
   name: "ChatGPT Plus/Pro (Codex Subscription)",
   isSubscription: true,
-  usesCallbackServer: true,
   async login(callbacks) {
     const method = await callbacks.onSelect({
       message: "Select OpenAI Codex login method:",

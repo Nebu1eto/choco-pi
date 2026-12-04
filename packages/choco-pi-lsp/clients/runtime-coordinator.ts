@@ -1,4 +1,4 @@
-import { isString, type LspBoundaryValue } from "./runtime-guards.ts";
+import { isString, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -93,11 +93,11 @@ export class RuntimeCoordinator {
   private _sessionGeneration = 0;
   private _sessionStartedAt = Date.now();
   private _errorDebtBaseline: ErrorDebtBaseline | null = null;
-  private _pipelineCrashCounts = new Map<string, number>();
-  private _cachedExports = new Map<string, string>();
-  private _startupScansInFlight = new Map<string, number>();
+  private readonly _pipelineCrashCounts = new Map<string, number>();
+  private readonly _cachedExports = new Map<string, string>();
+  private readonly _startupScansInFlight = new Map<string, number>();
   private _cascadeRuns: CascadeRun[] = [];
-  private _turnEndCascadeSettleStarts = new Map<number, number>();
+  private readonly _turnEndCascadeSettleStarts = new Map<number, number>();
   private _nextCascadeSettleToken = 0;
   private _pendingCascadeRuns: Promise<CascadeRun>[] = [];
   private _cascadeSessionStats: CascadeSessionStats = {
@@ -105,7 +105,7 @@ export class RuntimeCoordinator {
     diagnosticsSurfaced: 0,
     coldSnapshotTouches: 0,
   };
-  private _complexityBaselines = new Map<string, FileComplexity>();
+  private readonly _complexityBaselines = new Map<string, FileComplexity>();
   private readonly _fixedThisTurn = new PathKeyedMap<true>(normalizeMapKey);
   private readonly _writtenThisTurn = new PathKeyedMap<true>(normalizeMapKey);
   private readonly _autofixDemotedThisTurn = new PathKeyedMap<true>(normalizeMapKey);
@@ -304,7 +304,7 @@ export class RuntimeCoordinator {
   }
 
   setTelemetryIdentity(identity: { sessionId?: string; model?: string; provider?: string }): void {
-    if (identity.sessionId && identity.sessionId.trim()) {
+    if (identity.sessionId?.trim()) {
       this._telemetrySessionId = identity.sessionId.trim();
     }
     const model = identity.model?.trim();
@@ -330,7 +330,7 @@ export class RuntimeCoordinator {
   }
 
   setSessionLifecycle(args: { sessionId?: string; reason?: string }): void {
-    if (args.sessionId && args.sessionId.trim()) {
+    if (args.sessionId?.trim()) {
       this._telemetrySessionId = args.sessionId.trim();
       this._hasStableSessionId = true;
     }
@@ -695,7 +695,9 @@ export class RuntimeCoordinator {
       },
       has: (filePath) => this._fixedThisTurn.has(filePath),
       delete: (filePath) => this._fixedThisTurn.delete(filePath),
-      clear: () => this._fixedThisTurn.clear(),
+      clear: () => {
+        this._fixedThisTurn.clear();
+      },
     };
     return facade;
   }
@@ -902,13 +904,12 @@ export class RuntimeCoordinator {
 
 export function readHostModelIdentity(ctx: LspBoundaryValue): ReadHostModelIdentityResultContract {
   try {
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const model = (ctx as { model?: { id?: unknown; provider?: unknown } } | null)?.model;
-
+    const model = readObjectProperty(ctx, "model");
+    const id = readObjectProperty(model, "id");
+    const provider = readObjectProperty(model, "provider");
     return {
-      model: isString(model?.id) ? model.id : undefined,
-
-      provider: isString(model?.provider) ? model.provider : undefined,
+      model: isString(id) ? id : undefined,
+      provider: isString(provider) ? provider : undefined,
     };
   } catch {
     return {};

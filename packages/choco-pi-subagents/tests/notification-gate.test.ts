@@ -204,7 +204,9 @@ test("stale delivery stops scheduling but unrelated failures allow later deliver
     });
     gate.start("owner");
     gate.enqueue("a");
-    assert.doesNotThrow(() => t.mock.timers.tick(200));
+    assert.doesNotThrow(() => {
+      t.mock.timers.tick(200);
+    });
     assert.deepEqual(errors, stale ? [] : [failure]);
     gate.enqueue("b");
     t.mock.timers.tick(199);

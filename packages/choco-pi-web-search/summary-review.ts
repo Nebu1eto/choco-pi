@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   clampThinkingLevel,
   type ModelThinkingLevel,
@@ -75,10 +76,15 @@ export interface SummaryMeta {
   edited?: boolean;
 }
 
-export type SummaryGenerationContext = Pick<
-  ExtensionContext,
-  "model" | "modelRegistry" | "cwd" | "isProjectTrusted"
->;
+type HostModelRegistry = ExtensionContext["modelRegistry"];
+
+export interface SummaryGenerationContext {
+  readonly model?: { readonly provider: string; readonly id: string } | undefined;
+  readonly modelRegistry: Pick<HostModelRegistry, "find" | "getAvailable" | "getApiKeyAndHeaders"> &
+    Partial<Pick<HostModelRegistry, "complete">>;
+  readonly cwd: string;
+  isProjectTrusted(): boolean;
+}
 
 function estimateTokens(text: string): number {
   const trimmed = text.trim();
@@ -320,51 +326,57 @@ function isString<Value>(value: Value): value is Value & string {
   return Object.prototype.toString.call(value) === "[object String]";
 }
 
-function getTextFromContentPart<Part>(part: Part): string {
+function getTextFromContentPart(part: RuntimeValue): string {
   if (!isObject(part)) return "";
   if ("text" in part && isString(part.text)) return part.text;
   if ("refusal" in part && isString(part.refusal)) return part.refusal;
   return "";
 }
 
-function getContentPartType<Part>(part: Part): string {
+function getContentPartType(part: RuntimeValue): string {
   return isObject(part) && "type" in part && isString(part.type) ? part.type : "unknown";
 }
 
-export async function generateSummaryDraft(
-  results: QueryResultData[],
-  ctx: SummaryGenerationContext,
-  signal?: AbortSignal,
-  modelOverride?: string,
-  feedback?: string,
-  completeFn?: CompleteFunction,
-  deadlineMs = SUMMARY_GENERATION_DEADLINE_MS,
-): Promise<SummaryDraft> {
-  if (!ctx || !ctx.modelRegistry) {
-    throw new Error("Summary generation context unavailable");
-  }
+interface SummaryDeadline {
+  controller: AbortController;
+  marker: Error;
+  completionSignal: AbortSignal;
+  race<T>(operation: Promise<T>): Promise<T>;
+  dispose(): void;
+}
 
-  const suppliedCompleteFn = completeFn;
-  const registryComplete = ctx.modelRegistry.complete;
-  const usesRegistryComplete = suppliedCompleteFn === undefined && registryComplete !== undefined;
+interface SummaryRun {
+  results: QueryResultData[];
+  prompt: string;
+  signal: AbortSignal | undefined;
+  deadline: SummaryDeadline;
+  generationStartedAt: number;
+  suppliedCompleteFn: CompleteFunction | undefined;
+  registryComplete: HostModelRegistry["complete"] | undefined;
+  usesRegistryComplete: boolean;
+}
 
-  const generationStartedAt = Date.now();
+type SummaryResponse = Awaited<ReturnType<CompleteFunction>>;
+
+function startSummaryDeadline(
+  deadlineMs: number,
+  signal: AbortSignal | undefined,
+): SummaryDeadline {
   const deadlineController = new AbortController();
-  const deadlineMarker = Symbol("summary-generation-deadline");
+  const marker = new Error("summary-generation-deadline");
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  let resolveDeadline!: () => void;
-  const deadlinePromise = new Promise<typeof deadlineMarker>((resolve) => {
-    resolveDeadline = () => resolve(deadlineMarker);
+  const deadlinePromise = new Promise<Error>((resolve) => {
     deadlineTimer = setTimeout(() => {
       deadlineController.abort();
-      resolveDeadline();
+      resolve(marker);
     }, deadlineMs);
   });
-
   let callerAbortListener: (() => void) | undefined;
   const callerAbortPromise = signal
     ? new Promise<never>((_, reject) => {
-        callerAbortListener = () => reject(new Error("Aborted"));
+        callerAbortListener = () => {
+          reject(new Error("Aborted"));
+        };
         if (signal.aborted) callerAbortListener();
         else signal.addEventListener("abort", callerAbortListener, { once: true });
       })
@@ -373,7 +385,7 @@ export async function generateSummaryDraft(
     ? AbortSignal.any([signal, deadlineController.signal])
     : deadlineController.signal;
 
-  async function raceSummaryOperation<T>(operation: Promise<T>): Promise<T> {
+  async function race<T>(operation: Promise<T>): Promise<T> {
     void operation.then(
       () => undefined,
       () => undefined,
@@ -385,125 +397,174 @@ export async function generateSummaryDraft(
     const result = await Promise.race(contenders);
     if (result.kind === "deadline") {
       if (signal?.aborted) throw new Error("Aborted");
-      throw deadlineMarker;
+      throw marker;
     }
     return result.value;
   }
 
-  try {
-    if (signal?.aborted) throw new Error("Aborted");
-    const prompt = buildSummaryPrompt(results, feedback);
-    let resolved: Awaited<ReturnType<typeof resolveSummaryModelCandidates>>;
-    try {
-      resolved = await raceSummaryOperation(resolveSummaryModelCandidates(ctx, modelOverride));
-    } catch (err) {
-      if (signal?.aborted) throw new Error("Aborted");
-      if (err === deadlineMarker || deadlineController.signal.aborted) {
-        return buildFallbackSummary(
-          results,
-          "summary-generation-timeout",
-          Date.now() - generationStartedAt,
-        );
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      return buildFallbackSummary(
-        results,
-        `summary-model-settings-error: ${message}`,
-        Date.now() - generationStartedAt,
-      );
-    }
-
-    let lastError = resolved.errors.at(-1);
-    for (const { model, apiKey, headers, thinkingLevel } of resolved.candidates) {
-      const startedAt = Date.now();
-      try {
-        const userMessage: Message = {
-          role: "user",
-          content: [{ type: "text", text: prompt }],
-          timestamp: Date.now(),
-        };
-        const requestedThinkingLevel = resolveThinkingLevel(model, thinkingLevel);
-        const enabledThinkingLevel: ThinkingLevel | undefined =
-          requestedThinkingLevel && requestedThinkingLevel !== "off"
-            ? requestedThinkingLevel
-            : undefined;
-        const completionOptions: CompleteOptions = { signal: completionSignal };
-        if (!usesRegistryComplete) {
-          completionOptions.apiKey = apiKey;
-          completionOptions.headers = headers;
-        }
-        if (requestedThinkingLevel) completionOptions.reasoning = requestedThinkingLevel;
-        if (enabledThinkingLevel) completionOptions.reasoningEffort = enabledThinkingLevel;
-
-        const simpleOptions: CompleteSimpleOptions = { apiKey, headers, signal: completionSignal };
-        if (enabledThinkingLevel) simpleOptions.reasoning = enabledThinkingLevel;
-        const completion =
-          thinkingLevel !== undefined &&
-          suppliedCompleteFn === undefined &&
-          registryComplete === undefined
-            ? completeSimple(model, { messages: [userMessage] }, simpleOptions)
-            : suppliedCompleteFn === undefined
-              ? registryComplete === undefined
-                ? complete(model, { messages: [userMessage] }, completionOptions)
-                : registryComplete.call(
-                    ctx.modelRegistry,
-                    model,
-                    { messages: [userMessage] },
-                    completionOptions,
-                  )
-              : suppliedCompleteFn(model, { messages: [userMessage] }, completionOptions);
-
-        const response = await raceSummaryOperation(Promise.resolve(completion));
-        if (response.stopReason === "aborted") {
-          throw new Error("Aborted");
-        }
-
-        const contentParts = Array.isArray(response.content) ? response.content : [];
-        const summary = contentParts
-          .map(getTextFromContentPart)
-          .filter((text) => text.trim().length > 0)
-          .join("\n")
-          .trim();
-
-        if (summary.length === 0) {
-          const partTypes = contentParts.map(getContentPartType);
-          const typesLabel = partTypes.length > 0 ? partTypes.join(", ") : "none";
-          throw new Error(`Summary model returned empty response (content parts: ${typesLabel})`);
-        }
-
-        return {
-          summary,
-          meta: {
-            model: `${model.provider}/${model.id}`,
-            durationMs: Math.max(0, Date.now() - startedAt),
-            tokenEstimate: estimateTokens(summary),
-            fallbackUsed: false,
-            phase: "summary-model",
-            edited: false,
-          },
-        };
-      } catch (err) {
-        if (signal?.aborted) throw new Error("Aborted");
-        if (err === deadlineMarker || deadlineController.signal.aborted) {
-          return buildFallbackSummary(
-            results,
-            "summary-generation-timeout",
-            Date.now() - generationStartedAt,
-          );
-        }
-        if (isAbortError(err)) throw err;
-        lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    return buildFallbackSummary(
-      results,
-      lastError ? `summary-model-unavailable: ${lastError}` : "summary-model-unavailable",
-      Date.now() - generationStartedAt,
-    );
-  } finally {
+  function dispose(): void {
     if (deadlineTimer) clearTimeout(deadlineTimer);
     if (signal && callerAbortListener) signal.removeEventListener("abort", callerAbortListener);
+  }
+
+  return { controller: deadlineController, marker, completionSignal, race, dispose };
+}
+
+function isDeadlineFailure(deadline: SummaryDeadline, cause: unknown): boolean {
+  return cause === deadline.marker || deadline.controller.signal.aborted;
+}
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function elapsedFallback(run: SummaryRun, reason: string): SummaryDraft {
+  return buildFallbackSummary(run.results, reason, Date.now() - run.generationStartedAt);
+}
+
+async function resolveCandidatesBeforeDeadline(
+  run: SummaryRun,
+  ctx: SummaryGenerationContext,
+  modelOverride: string | undefined,
+): Promise<{ resolved: SummaryModelCandidates } | { fallback: SummaryDraft }> {
+  try {
+    return { resolved: await run.deadline.race(resolveSummaryModelCandidates(ctx, modelOverride)) };
+  } catch (cause) {
+    if (run.signal?.aborted) throw new Error("Aborted");
+    if (isDeadlineFailure(run.deadline, cause)) {
+      return { fallback: elapsedFallback(run, "summary-generation-timeout") };
+    }
+    return {
+      fallback: elapsedFallback(run, `summary-model-settings-error: ${errorMessage(cause)}`),
+    };
+  }
+}
+
+function enabledThinking(level: ModelThinkingLevel | undefined): ThinkingLevel | undefined {
+  return level && level !== "off" ? level : undefined;
+}
+
+function startCompletion(
+  run: SummaryRun,
+  candidate: SummaryModelCandidate,
+  userMessage: Message,
+): ReturnType<CompleteFunction> {
+  const { model, apiKey, headers, thinkingLevel } = candidate;
+  const requestedThinkingLevel = resolveThinkingLevel(model, thinkingLevel);
+  const enabledThinkingLevel = enabledThinking(requestedThinkingLevel);
+  const completionSignal = run.deadline.completionSignal;
+  const completionOptions: CompleteOptions = { signal: completionSignal };
+  if (!run.usesRegistryComplete) {
+    completionOptions.apiKey = apiKey;
+    completionOptions.headers = headers;
+  }
+  if (requestedThinkingLevel) completionOptions.reasoning = requestedThinkingLevel;
+  if (enabledThinkingLevel) completionOptions.reasoningEffort = enabledThinkingLevel;
+  const simpleOptions: CompleteSimpleOptions = { apiKey, headers, signal: completionSignal };
+  if (enabledThinkingLevel) simpleOptions.reasoning = enabledThinkingLevel;
+  const context = { messages: [userMessage] };
+  if (run.suppliedCompleteFn) return run.suppliedCompleteFn(model, context, completionOptions);
+  if (run.registryComplete) return run.registryComplete(model, context, completionOptions);
+  if (thinkingLevel !== undefined) return completeSimple(model, context, simpleOptions);
+  return complete(model, context, completionOptions);
+}
+
+function summaryTextFrom(response: SummaryResponse): string {
+  const contentParts = Array.isArray(response.content) ? response.content : [];
+  const summary = contentParts
+    .map(getTextFromContentPart)
+    .filter((text) => text.trim().length > 0)
+    .join("\n")
+    .trim();
+  if (summary.length > 0) return summary;
+  const partTypes = contentParts.map(getContentPartType);
+  const typesLabel = partTypes.length > 0 ? partTypes.join(", ") : "none";
+  throw new Error(`Summary model returned empty response (content parts: ${typesLabel})`);
+}
+
+async function summarizeWithCandidate(
+  run: SummaryRun,
+  candidate: SummaryModelCandidate,
+  startedAt: number,
+): Promise<SummaryDraft> {
+  const userMessage: Message = {
+    role: "user",
+    content: [{ type: "text", text: run.prompt }],
+    timestamp: Date.now(),
+  };
+  const completion = startCompletion(run, candidate, userMessage);
+  const response = await run.deadline.race(Promise.resolve(completion));
+  if (response.stopReason === "aborted") throw new Error("Aborted");
+  const summary = summaryTextFrom(response);
+  return {
+    summary,
+    meta: {
+      model: `${candidate.model.provider}/${candidate.model.id}`,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      tokenEstimate: estimateTokens(summary),
+      fallbackUsed: false,
+      phase: "summary-model",
+      edited: false,
+    },
+  };
+}
+
+async function summarizeWithCandidates(
+  run: SummaryRun,
+  resolved: SummaryModelCandidates,
+): Promise<SummaryDraft> {
+  let lastError = resolved.errors.at(-1);
+  for (const candidate of resolved.candidates) {
+    const startedAt = Date.now();
+    try {
+      return await summarizeWithCandidate(run, candidate, startedAt);
+    } catch (cause) {
+      if (run.signal?.aborted) throw new Error("Aborted");
+      if (isDeadlineFailure(run.deadline, cause)) {
+        return elapsedFallback(run, "summary-generation-timeout");
+      }
+      if (isAbortError(cause)) throw cause;
+      lastError = errorMessage(cause);
+    }
+  }
+  return elapsedFallback(
+    run,
+    lastError ? `summary-model-unavailable: ${lastError}` : "summary-model-unavailable",
+  );
+}
+
+export async function generateSummaryDraft(
+  results: QueryResultData[],
+  ctx: SummaryGenerationContext,
+  signal?: AbortSignal,
+  modelOverride?: string,
+  feedback?: string,
+  completeFn?: CompleteFunction,
+  deadlineMs = SUMMARY_GENERATION_DEADLINE_MS,
+): Promise<SummaryDraft> {
+  if (!ctx?.modelRegistry) {
+    throw new Error("Summary generation context unavailable");
+  }
+  const registryComplete = ctx.modelRegistry.complete?.bind(ctx.modelRegistry);
+  const generationStartedAt = Date.now();
+  const deadline = startSummaryDeadline(deadlineMs, signal);
+  try {
+    if (signal?.aborted) throw new Error("Aborted");
+    const run: SummaryRun = {
+      results,
+      prompt: buildSummaryPrompt(results, feedback),
+      signal,
+      deadline,
+      generationStartedAt,
+      suppliedCompleteFn: completeFn,
+      registryComplete,
+      usesRegistryComplete: completeFn === undefined && registryComplete !== undefined,
+    };
+    const candidates = await resolveCandidatesBeforeDeadline(run, ctx, modelOverride);
+    if ("fallback" in candidates) return candidates.fallback;
+    return await summarizeWithCandidates(run, candidates.resolved);
+  } finally {
+    deadline.dispose();
   }
 }
 import { isAbortError } from "./value-guards.ts";

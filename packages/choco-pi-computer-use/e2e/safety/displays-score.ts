@@ -189,32 +189,67 @@ export interface CursorState {
   capture?: { bounds?: Rect; opaquePixels: number; error?: string; tip?: Point };
 }
 
+function parseCaptureState(raw: JsonValue | undefined): CursorState["capture"] {
+  if (!isJsonObject(raw)) return undefined;
+  return {
+    bounds: rectOf(raw.bounds),
+    opaquePixels: isNumber(raw.opaquePixels) ? raw.opaquePixels : 0,
+    error: isString(raw.error) ? raw.error : undefined,
+    tip: pointOf(raw.tip),
+  };
+}
+
+function numberIn(record: JsonObject | undefined, key: string): number | undefined {
+  const value = record?.[key];
+  return isNumber(value) ? value : undefined;
+}
+
 export function parseCursorState(result: JsonValue | undefined): CursorState | undefined {
   if (!isJsonObject(result)) return undefined;
   const overlay = isJsonObject(result.overlay) ? result.overlay : undefined;
   const pointer = isJsonObject(result.pointer) ? result.pointer : undefined;
-  const capture = isJsonObject(result.capture) ? result.capture : undefined;
   return {
-    displayId: overlay && isNumber(overlay.displayId) ? overlay.displayId : undefined,
-    windowNumber: overlay && isNumber(overlay.windowNumber) ? overlay.windowNumber : undefined,
+    displayId: numberIn(overlay, "displayId"),
+    windowNumber: numberIn(overlay, "windowNumber"),
     windowServerBounds: overlay ? rectOf(overlay.windowServerBounds) : undefined,
     target: pointer ? pointOf(pointer.target) : undefined,
     local: pointer ? pointOf(pointer.local) : undefined,
     animating: pointer?.animating === true,
-    capture: capture
-      ? {
-          bounds: rectOf(capture.bounds),
-          opaquePixels: isNumber(capture.opaquePixels) ? capture.opaquePixels : 0,
-          error: isString(capture.error) ? capture.error : undefined,
-          tip: pointOf(capture.tip),
-        }
-      : undefined,
+    capture: parseCaptureState(result.capture),
   };
 }
 
 export const POINTER_MAX_EXTENT = 40;
 export const POINTER_SLACK = 4;
 export const TIP_SLACK = 1.5;
+
+function pointerPixelsCover(bounds: Rect | undefined, local: Point): boolean {
+  return (
+    bounds !== undefined &&
+    bounds.w <= POINTER_MAX_EXTENT &&
+    bounds.h <= POINTER_MAX_EXTENT &&
+    local.x >= bounds.x - POINTER_SLACK &&
+    local.x <= bounds.x + bounds.w + POINTER_SLACK &&
+    local.y >= bounds.y - POINTER_SLACK &&
+    local.y <= bounds.y + bounds.h + POINTER_SLACK
+  );
+}
+
+function drawnPixelsCheck(capture: CursorState["capture"], local: Point): Check {
+  const bounds = capture?.bounds;
+  let ok: boolean | null = null;
+  if (capture) ok = capture.error ? false : pointerPixelsCover(bounds, local);
+  return {
+    name: "drawn_pixels",
+    ok,
+    detail: {
+      pointerBounds: bounds ? rectJson(bounds) : null,
+      opaquePixels: capture?.opaquePixels ?? 0,
+      expectedLocal: { ...local },
+      error: capture?.error ?? (capture === undefined ? "not captured" : null),
+    },
+  };
+}
 
 export function scoreCursorState(
   state: CursorState | undefined,
@@ -255,25 +290,7 @@ export function scoreCursorState(
     },
   ];
   const capture = state.capture;
-  const bounds = capture?.bounds;
-  const pixelsOk =
-    bounds !== undefined &&
-    bounds.w <= POINTER_MAX_EXTENT &&
-    bounds.h <= POINTER_MAX_EXTENT &&
-    local.x >= bounds.x - POINTER_SLACK &&
-    local.x <= bounds.x + bounds.w + POINTER_SLACK &&
-    local.y >= bounds.y - POINTER_SLACK &&
-    local.y <= bounds.y + bounds.h + POINTER_SLACK;
-  checks.push({
-    name: "drawn_pixels",
-    ok: capture === undefined ? null : capture.error ? false : pixelsOk,
-    detail: {
-      pointerBounds: bounds ? rectJson(bounds) : null,
-      opaquePixels: capture?.opaquePixels ?? 0,
-      expectedLocal: { ...local },
-      error: capture?.error ?? (capture === undefined ? "not captured" : null),
-    },
-  });
+  checks.push(drawnPixelsCheck(capture, local));
   if (capture?.tip)
     checks.push({
       name: "drawn_tip",

@@ -1,5 +1,11 @@
 import { propertiesWhen } from "../../lib/runtime-values.ts";
-import { isObject, isString, type RuntimeValue } from "../../lib/runtime-values.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "../../lib/runtime-values.ts";
 
 import type { DiffSide } from "./types.ts";
 import type { HiddenPaths } from "./chat-guard.ts";
@@ -146,408 +152,409 @@ export function buildReviewChatPrompt(question: string, context: ReviewChatConte
   return lines.join("\n");
 }
 
-export function createReviewChat(options: ReviewChatOptions): ReviewChat {
-  const createSession = options.createSession ?? createDefaultReviewSession;
-  const messages: ReviewChatMessage[] = [];
-  const listeners = new Set<() => void>();
+function closeSession(active: ReviewChatSession): void {
+  void Promise.resolve()
+    .then(() => active.abort())
+    .catch(() => undefined)
+    .then(() => {
+      try {
+        active.dispose();
+      } catch {}
+    });
+}
 
-  let session: ReviewChatSession | undefined;
-  let sessionPromise: Promise<ReviewChatSession> | undefined;
-  let unsubscribe: (() => void) | undefined;
-  let pendingCount = 0;
-  let disposed = false;
-  let queue: Promise<void> = Promise.resolve();
-  let desiredModel = options.model;
-  let desiredThinking = parseThinkingLevel(options.thinkingLevel);
+class ReviewChatEngine {
+  readonly messages: ReviewChatMessage[] = [];
+  readonly listeners = new Set<() => void>();
+  pendingCount = 0;
+  disposed = false;
+  session: ReviewChatSession | undefined;
+  desiredModel: string | undefined;
+  desiredThinking: ReviewChatThinkingLevel | undefined;
+  private readonly options: ReviewChatOptions;
+  private readonly createSession: ReviewChatSessionFactory;
+  private sessionPromise: Promise<ReviewChatSession> | undefined;
+  private unsubscribe: (() => void) | undefined;
+  private queue: Promise<void> = Promise.resolve();
+  private activeAssistant: number | undefined;
+  private endedAssistant: number | undefined;
+  private retryEntry: number | undefined;
+  private retryUnfilled = false;
+  private turnProducedText = false;
+  private turnFailure: string | undefined;
 
-  let activeAssistant: number | undefined;
-  let endedAssistant: number | undefined;
-  let retryEntry: number | undefined;
-  let retryUnfilled = false;
-  let turnProducedText = false;
-  let turnFailure: string | undefined;
+  constructor(options: ReviewChatOptions) {
+    this.options = options;
+    this.createSession = options.createSession ?? createDefaultReviewSession;
+    this.desiredModel = options.model;
+    this.desiredThinking = parseThinkingLevel(options.thinkingLevel);
+  }
 
-  function notify(): void {
-    for (const listener of Array.from(listeners)) {
+  notify(): void {
+    for (const listener of Array.from(this.listeners)) {
       try {
         listener();
       } catch {}
     }
   }
 
-  function push(role: ReviewChatTextMessage["role"], text: string): number {
-    messages.push({ role, text });
-    return messages.length - 1;
+  push(role: ReviewChatTextMessage["role"], text: string): number {
+    this.messages.push({ role, text });
+    return this.messages.length - 1;
   }
 
-  function toolEntry(toolCallId: string): ReviewChatToolCall | undefined {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
+  private toolEntry(toolCallId: string): ReviewChatToolCall | undefined {
+    for (let index = this.messages.length - 1; index >= 0; index -= 1) {
+      const message = this.messages[index];
       if (message?.role === "tool" && message.toolCallId === toolCallId) return message;
     }
     return undefined;
   }
 
-  function handleToolEvent(event: ReviewChatSessionEvent): boolean {
-    if (!isString(event.toolCallId)) return false;
-    if (event.type === "tool_execution_start") {
-      if (!isString(event.toolName)) return true;
-      messages.push({
-        role: "tool",
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        args: event.args,
-        done: false,
-      });
-      notify();
-      return true;
-    }
-    if (event.type === "tool_execution_update") {
-      const entry = toolEntry(event.toolCallId);
-      if (entry && event.partialResult !== undefined) {
-        entry.result = event.partialResult;
-        notify();
-      }
-      return true;
-    }
-    if (event.type === "tool_execution_end") {
-      const entry = toolEntry(event.toolCallId);
-      if (entry) {
-        entry.result = event.result;
-        entry.isError = event.isError === true;
-        entry.done = true;
-        notify();
-      }
-      return true;
-    }
-    return false;
+  private startTool(event: ReviewChatSessionEvent, toolCallId: string): void {
+    if (!isString(event.toolName)) return;
+    this.messages.push({
+      role: "tool",
+      toolCallId,
+      toolName: event.toolName,
+      args: event.args,
+      done: false,
+    });
+    this.notify();
   }
 
-  function handleEvent(event: ReviewChatSessionEvent): void {
-    if (disposed) return;
-    if (handleToolEvent(event)) return;
+  private updateTool(event: ReviewChatSessionEvent, toolCallId: string): void {
+    const entry = this.toolEntry(toolCallId);
+    if (!entry || event.partialResult === undefined) return;
+    entry.result = event.partialResult;
+    this.notify();
+  }
+
+  private endTool(event: ReviewChatSessionEvent, toolCallId: string): void {
+    const entry = this.toolEntry(toolCallId);
+    if (!entry) return;
+    entry.result = event.result;
+    entry.isError = event.isError === true;
+    entry.done = true;
+    this.notify();
+  }
+
+  private handleToolEvent(event: ReviewChatSessionEvent): boolean {
+    const { toolCallId } = event;
+    if (!isString(toolCallId)) return false;
+    if (event.type === "tool_execution_start") this.startTool(event, toolCallId);
+    else if (event.type === "tool_execution_update") this.updateTool(event, toolCallId);
+    else if (event.type === "tool_execution_end") this.endTool(event, toolCallId);
+    else return false;
+    return true;
+  }
+
+  private startMessage(event: ReviewChatSessionEvent): void {
+    const retrying = this.retryEntry !== undefined && isAssistantMessage(event.message);
+    this.activeAssistant = retrying ? this.retryEntry : undefined;
+    this.retryUnfilled = retrying;
+    if (retrying) this.retryEntry = undefined;
+  }
+
+  private showAssistantText(text: string): void {
+    if (!text) return;
+    this.turnProducedText = true;
+    this.retryUnfilled = false;
+    if (this.activeAssistant === undefined) {
+      this.activeAssistant = this.push("assistant", text);
+      this.notify();
+      return;
+    }
+    const existing = this.messages[this.activeAssistant];
+    if (existing?.role === "assistant" && existing.text === text) return;
+    this.messages[this.activeAssistant] = { role: "assistant", text };
+    this.notify();
+  }
+
+  private endMessage(event: ReviewChatSessionEvent): void {
+    const failure = messageFailure(event.message);
+    if (failure) this.turnFailure = failure;
+    if (
+      this.retryUnfilled &&
+      this.activeAssistant !== undefined &&
+      this.activeAssistant === this.messages.length - 1
+    ) {
+      this.messages.pop();
+      this.activeAssistant = undefined;
+      this.notify();
+    }
+    this.retryUnfilled = false;
+    this.endedAssistant = this.activeAssistant;
+    this.activeAssistant = undefined;
+  }
+
+  private handleEvent(event: ReviewChatSessionEvent): void {
+    if (this.disposed) return;
+    if (this.handleToolEvent(event)) return;
     if (event.type === "auto_retry_start") {
-      retryEntry = endedAssistant;
-      turnFailure = undefined;
+      this.retryEntry = this.endedAssistant;
+      this.turnFailure = undefined;
       return;
     }
     if (event.type === "message_start") {
-      const retrying = retryEntry !== undefined && isAssistantMessage(event.message);
-      activeAssistant = retrying ? retryEntry : undefined;
-      retryUnfilled = retrying;
-      if (retrying) retryEntry = undefined;
+      this.startMessage(event);
       return;
     }
     if (event.type !== "message_update" && event.type !== "message_end") return;
-
-    const text = assistantText(event.message);
-    if (text) {
-      turnProducedText = true;
-      retryUnfilled = false;
-      if (activeAssistant === undefined) {
-        activeAssistant = push("assistant", text);
-        notify();
-      } else {
-        const existing = messages[activeAssistant];
-        if (!(existing?.role === "assistant" && existing.text === text)) {
-          messages[activeAssistant] = { role: "assistant", text };
-          notify();
-        }
-      }
-    }
-    if (event.type === "message_end") {
-      const failure = messageFailure(event.message);
-      if (failure) turnFailure = failure;
-      if (
-        retryUnfilled &&
-        activeAssistant !== undefined &&
-        activeAssistant === messages.length - 1
-      ) {
-        messages.pop();
-        activeAssistant = undefined;
-        notify();
-      }
-      retryUnfilled = false;
-      endedAssistant = activeAssistant;
-      activeAssistant = undefined;
-    }
+    this.showAssistantText(assistantText(event.message));
+    if (event.type === "message_end") this.endMessage(event);
   }
 
-  async function ensureSession(reviewRoot: string): Promise<ReviewChatSession | undefined> {
-    if (session) return session;
-    if (!sessionPromise) {
-      sessionPromise = Promise.resolve()
-        .then(() =>
-          createSession({
-            cwd: options.cwd,
-            model: desiredModel,
-            ...propertiesWhen(desiredThinking, () => ({ thinkingLevel: desiredThinking })),
-            ...propertiesWhen(options.hiddenPaths, () => ({ hiddenPaths: options.hiddenPaths })),
-            reviewRoot: reviewRoot || options.cwd,
-          }),
-        )
-        .catch((error: RuntimeValue) => {
-          sessionPromise = undefined;
-          throw error;
-        });
-    }
-    const created = await sessionPromise;
-    if (disposed) {
+  private requestSession(reviewRoot: string): Promise<ReviewChatSession> {
+    const { options } = this;
+    this.sessionPromise ??= Promise.resolve()
+      .then(() =>
+        this.createSession({
+          cwd: options.cwd,
+          model: this.desiredModel,
+          ...propertiesWhen(this.desiredThinking, () => ({ thinkingLevel: this.desiredThinking })),
+          ...propertiesWhen(options.hiddenPaths, () => ({ hiddenPaths: options.hiddenPaths })),
+          reviewRoot: reviewRoot || options.cwd,
+        }),
+      )
+      .catch((cause: unknown) => {
+        this.sessionPromise = undefined;
+        throw cause;
+      });
+    return this.sessionPromise;
+  }
+
+  async ensureSession(reviewRoot: string): Promise<ReviewChatSession | undefined> {
+    if (this.session) return this.session;
+    const created = await this.requestSession(reviewRoot);
+    if (this.disposed) {
       closeSession(created);
       return undefined;
     }
-    if (!session) {
-      session = created;
-      unsubscribe = created.subscribe(handleEvent);
-    }
-    return session;
-  }
-
-  async function runTurn(question: string, context: ReviewChatContext): Promise<void> {
-    try {
-      if (disposed) return;
-      const active = await ensureSession(context.reviewRoot);
-      if (!active || disposed) return;
-
-      activeAssistant = undefined;
-      endedAssistant = undefined;
-      retryEntry = undefined;
-      turnProducedText = false;
-      turnFailure = undefined;
-
-      await active.sendUserMessage(buildReviewChatPrompt(question, context));
-      if (disposed) return;
-
-      if (turnFailure) push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${turnFailure}`);
-      else if (!turnProducedText) {
-        push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}the model returned no answer.`);
-      } else if (messages.at(-1)?.role === "tool") {
-        push(
-          "assistant",
-          `${REVIEW_CHAT_FAILURE_PREFIX}the model ended its turn after a tool call without a final answer. Ask again to continue.`,
-        );
-      }
-    } catch (error) {
-      if (!disposed) push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${describeError(error)}`);
-    } finally {
-      pendingCount = Math.max(0, pendingCount - 1);
-      notify();
-    }
-  }
-
-  function closeSession(active: ReviewChatSession): void {
-    void Promise.resolve()
-      .then(() => active.abort())
-      .catch(() => undefined)
-      .then(() => {
-        try {
-          active.dispose();
-        } catch {}
+    if (!this.session) {
+      this.session = created;
+      this.unsubscribe = created.subscribe((event) => {
+        this.handleEvent(event);
       });
+    }
+    return this.session;
   }
 
-  async function runCommandTurn(text: string, reviewRoot: string): Promise<void> {
+  private resetTurnState(): void {
+    this.activeAssistant = undefined;
+    this.endedAssistant = undefined;
+    this.retryEntry = undefined;
+    this.turnProducedText = false;
+    this.turnFailure = undefined;
+  }
+
+  private reportTurnEnd(): void {
+    if (this.turnFailure) {
+      this.push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${this.turnFailure}`);
+      return;
+    }
+    if (!this.turnProducedText) {
+      this.push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}the model returned no answer.`);
+      return;
+    }
+    if (this.messages.at(-1)?.role !== "tool") return;
+    this.push(
+      "assistant",
+      `${REVIEW_CHAT_FAILURE_PREFIX}the model ended its turn after a tool call without a final answer. Ask again to continue.`,
+    );
+  }
+
+  private async runTurn(question: string, context: ReviewChatContext): Promise<void> {
     try {
-      if (disposed) return;
-      const active = await ensureSession(reviewRoot);
-      if (!active || disposed) return;
-      if (!active.runCommand) throw new Error("This chat session cannot run commands.");
-
-      activeAssistant = undefined;
-      endedAssistant = undefined;
-      retryEntry = undefined;
-      turnProducedText = false;
-      turnFailure = undefined;
-
-      await active.runCommand(text);
-      if (disposed) return;
-      if (turnFailure) push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${turnFailure}`);
+      if (this.disposed) return;
+      const active = await this.ensureSession(context.reviewRoot);
+      if (!active || this.disposed) return;
+      this.resetTurnState();
+      await active.sendUserMessage(buildReviewChatPrompt(question, context));
+      if (this.disposed) return;
+      this.reportTurnEnd();
     } catch (error) {
-      if (!disposed) push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${describeError(error)}`);
+      if (!this.disposed)
+        this.push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${describeError(error)}`);
     } finally {
-      pendingCount = Math.max(0, pendingCount - 1);
-      notify();
+      this.pendingCount = Math.max(0, this.pendingCount - 1);
+      this.notify();
     }
   }
 
-  return {
-    async ask(question: string, context: ReviewChatContext): Promise<void> {
-      if (disposed) return;
-      const trimmed = question.trim();
-      if (!trimmed) return;
+  private async runCommandTurn(text: string, reviewRoot: string): Promise<void> {
+    try {
+      if (this.disposed) return;
+      const active = await this.ensureSession(reviewRoot);
+      if (!active || this.disposed) return;
+      if (!active.runCommand) throw new Error("This chat session cannot run commands.");
+      this.resetTurnState();
+      await active.runCommand(text);
+      if (this.disposed) return;
+      if (this.turnFailure)
+        this.push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${this.turnFailure}`);
+    } catch (error) {
+      if (!this.disposed)
+        this.push("assistant", `${REVIEW_CHAT_FAILURE_PREFIX}${describeError(error)}`);
+    } finally {
+      this.pendingCount = Math.max(0, this.pendingCount - 1);
+      this.notify();
+    }
+  }
 
-      push("user", trimmed);
-      pendingCount += 1;
-      notify();
+  private async enqueue(userText: string, turn: () => Promise<void>): Promise<void> {
+    this.push("user", userText);
+    this.pendingCount += 1;
+    this.notify();
+    const run = this.queue.then(turn);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
+  }
 
-      const run = queue.then(() => runTurn(trimmed, context));
-      queue = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      await run;
-    },
+  async ask(question: string, context: ReviewChatContext): Promise<void> {
+    if (this.disposed) return;
+    const trimmed = question.trim();
+    if (!trimmed) return;
+    await this.enqueue(trimmed, () => this.runTurn(trimmed, context));
+  }
 
-    get messages(): readonly ReviewChatMessage[] {
-      return messages;
-    },
+  async runCommand(text: string, reviewRoot: string): Promise<void> {
+    if (this.disposed) return;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("/")) return;
+    await this.enqueue(trimmed, () => this.runCommandTurn(trimmed, reviewRoot));
+  }
 
-    onUpdate(listener: () => void): () => void {
-      if (disposed) return () => undefined;
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+  status(): ReviewChatStatus {
+    const live = this.session?.describeModel?.();
+    const model = live?.model ?? this.desiredModel;
+    const thinkingLevel = live?.thinkingLevel ?? this.desiredThinking;
+    return {
+      ...propertiesWhen(model, () => ({ model })),
+      ...propertiesWhen(thinkingLevel, () => ({ thinkingLevel })),
+    };
+  }
 
-    get pending(): boolean {
-      return pendingCount > 0;
-    },
+  async setModel(query: string): Promise<string> {
+    const trimmed = query.trim();
+    if (!trimmed) throw new Error("Give a model query, for example /model claude-fable-5.");
+    if (this.session) {
+      if (!this.session.setModel) throw new Error("This chat session cannot switch models.");
+      this.desiredModel = await this.session.setModel(trimmed);
+    } else {
+      this.desiredModel = trimmed;
+    }
+    this.notify();
+    return this.desiredModel;
+  }
 
-    get status(): ReviewChatStatus {
-      const live = session?.describeModel?.();
-      const model = live?.model ?? desiredModel;
-      const thinkingLevel = live?.thinkingLevel ?? desiredThinking;
-      return {
-        ...propertiesWhen(model, () => ({ model })),
-        ...propertiesWhen(thinkingLevel, () => ({ thinkingLevel })),
-      };
-    },
-
-    async setModel(query: string): Promise<string> {
-      const trimmed = query.trim();
-      if (!trimmed) throw new Error("Give a model query, for example /model claude-fable-5.");
-      if (session) {
-        if (!session.setModel) throw new Error("This chat session cannot switch models.");
-        desiredModel = await session.setModel(trimmed);
-      } else {
-        desiredModel = trimmed;
-      }
-      notify();
-      return desiredModel;
-    },
-
-    async setThinkingLevel(level: string): Promise<string> {
+  setThinkingLevel(level: string): Promise<string> {
+    return new Promise<string>((resolve) => {
       const parsed = parseThinkingLevel(level.trim());
       if (!parsed) {
         throw new Error(
           `Unknown thinking level "${level.trim()}". Use one of: ${REVIEW_CHAT_THINKING_LEVELS.join(", ")}.`,
         );
       }
-      if (session) {
-        if (!session.setThinkingLevel)
-          throw new Error("This chat session cannot change its thinking level.");
-        desiredThinking = parseThinkingLevel(session.setThinkingLevel(parsed)) ?? parsed;
-      } else desiredThinking = parsed;
-      notify();
-      return desiredThinking;
-    },
+      this.desiredThinking = this.appliedThinkingLevel(parsed);
+      this.notify();
+      resolve(this.desiredThinking);
+    });
+  }
 
-    async reload(): Promise<void> {
-      if (disposed) return;
-      if (pendingCount > 0) {
-        throw new Error("Wait for the current reply to finish before reloading the chat.");
-      }
-      if (!session) return;
-      if (!session.reload) throw new Error("This chat session cannot reload resources.");
-      await session.reload();
-      notify();
-    },
+  private appliedThinkingLevel(parsed: ReviewChatThinkingLevel): ReviewChatThinkingLevel {
+    if (!this.session) return parsed;
+    if (!this.session.setThinkingLevel)
+      throw new Error("This chat session cannot change its thinking level.");
+    return parseThinkingLevel(this.session.setThinkingLevel(parsed)) ?? parsed;
+  }
 
+  async reload(): Promise<void> {
+    if (this.disposed) return;
+    if (this.pendingCount > 0) {
+      throw new Error("Wait for the current reply to finish before reloading the chat.");
+    }
+    if (!this.session) return;
+    if (!this.session.reload) throw new Error("This chat session cannot reload resources.");
+    await this.session.reload();
+    this.notify();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.listeners.clear();
+    const active = this.session;
+    this.session = undefined;
+    if (active) closeSession(active);
+  }
+}
+
+export function createReviewChat(options: ReviewChatOptions): ReviewChat {
+  const engine = new ReviewChatEngine(options);
+  return {
+    ask: (question, context) => engine.ask(question, context),
+    get messages(): readonly ReviewChatMessage[] {
+      return engine.messages;
+    },
+    onUpdate(listener: () => void): () => void {
+      if (engine.disposed) return () => undefined;
+      engine.listeners.add(listener);
+      return () => {
+        engine.listeners.delete(listener);
+      };
+    },
+    get pending(): boolean {
+      return engine.pendingCount > 0;
+    },
+    get status(): ReviewChatStatus {
+      return engine.status();
+    },
+    setModel: (query) => engine.setModel(query),
+    setThinkingLevel: (level) => engine.setThinkingLevel(level),
+    reload: () => engine.reload(),
     async prepare(reviewRoot: string): Promise<void> {
-      await ensureSession(reviewRoot);
-      notify();
+      await engine.ensureSession(reviewRoot);
+      engine.notify();
     },
-
-    commands(): ReviewChatCommandInfo[] {
-      return session?.listCommands?.() ?? [];
-    },
-
-    toolDefinition(name: string): RuntimeValue {
-      return session?.getToolDefinition?.(name);
-    },
-
-    async runCommand(text: string, reviewRoot: string): Promise<void> {
-      if (disposed) return;
-      const trimmed = text.trim();
-      if (!trimmed.startsWith("/")) return;
-      push("user", trimmed);
-      pendingCount += 1;
-      notify();
-      const run = queue.then(() => runCommandTurn(trimmed, reviewRoot));
-      queue = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      await run;
-    },
-
-    dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      unsubscribe?.();
-      unsubscribe = undefined;
-      listeners.clear();
-      const active = session;
-      session = undefined;
-      if (active) closeSession(active);
+    commands: () => engine.session?.listCommands?.() ?? [],
+    toolDefinition: (name) => engine.session?.getToolDefinition?.(name),
+    runCommand: (text, reviewRoot) => engine.runCommand(text, reviewRoot),
+    dispose: () => {
+      engine.dispose();
     },
   };
 }
 
-async function createDefaultReviewSession(
-  request: ReviewChatSessionRequest,
-): Promise<ReviewChatSession> {
-  const { ModelRuntime, SessionManager, createAgentSession, resolveCliModel } =
-    await import("@earendil-works/pi-coding-agent");
-  const { createToolSearchResourceLoader } = await import("../../lib/tool-surface.ts");
-  const { chatToolGuard } = await import("./chat-guard.ts");
+type PiCodingAgent = typeof import("@earendil-works/pi-coding-agent");
 
-  const root = request.reviewRoot || request.cwd;
-  const modelRuntime = await ModelRuntime.create();
-  const hiddenPaths = request.hiddenPaths;
-  const resourceLoader = await createToolSearchResourceLoader(root, {
-    extensionFactories: hiddenPaths ? [chatToolGuard(root, hiddenPaths)] : [],
-  });
+type ReviewModelRuntime = Awaited<ReturnType<PiCodingAgent["ModelRuntime"]["create"]>>;
 
-  let model: Awaited<ReturnType<typeof resolveCliModel>>["model"];
-  let deferredModelQuery: string | undefined;
-  if (request.model) {
-    const resolved = resolveCliModel({ cliModel: request.model, modelRuntime });
-    if (resolved.model) model = resolved.model;
-    else deferredModelQuery = request.model;
-  }
+type CreatedAgentSession = Awaited<ReturnType<PiCodingAgent["createAgentSession"]>>;
 
-  const { session, extensionsResult } = await createAgentSession({
-    cwd: root,
-    model,
-    modelRuntime,
-    ...propertiesWhen(request.thinkingLevel, () => ({ thinkingLevel: request.thinkingLevel })),
-    sessionManager: SessionManager.inMemory(root),
-    resourceLoader,
-  });
+type ModelResolver = PiCodingAgent["resolveCliModel"];
 
-  try {
-    await session.bindExtensions({ mode: "print" });
-  } catch (error) {
-    session.dispose();
-    throw error;
-  }
-
-  if (deferredModelQuery) {
-    const resolved = resolveCliModel({ cliModel: deferredModelQuery, modelRuntime });
-    if (resolved.error || !resolved.model) {
-      session.dispose();
-      throw new Error(resolved.error ?? `No model matched ${deferredModelQuery}.`);
-    }
-    await session.setModel(resolved.model);
-  }
-
+function chatSessionAdapter(
+  created: CreatedAgentSession,
+  modelRuntime: ReviewModelRuntime,
+  resolveCliModel: ModelResolver,
+): ReviewChatSession {
+  const { session, extensionsResult } = created;
   return {
     sendUserMessage: (content) => session.sendUserMessage(content),
-    subscribe: (listener) => session.subscribe((event) => listener(event)),
+    subscribe: (listener) =>
+      session.subscribe((event) => {
+        listener(event);
+      }),
     abort: () => session.abort(),
-    dispose: () => session.dispose(),
+    dispose: () => {
+      session.dispose();
+    },
     describeModel: () => ({
       ...propertiesWhen(session.model, () => ({
         model: `${session.model!.provider}/${session.model!.id}`,
@@ -588,32 +595,80 @@ async function createDefaultReviewSession(
   };
 }
 
+async function createDefaultReviewSession(
+  request: ReviewChatSessionRequest,
+): Promise<ReviewChatSession> {
+  const { ModelRuntime, SessionManager, createAgentSession, resolveCliModel } =
+    await import("@earendil-works/pi-coding-agent");
+  const { createToolSearchResourceLoader } = await import("../../lib/tool-surface.ts");
+  const { chatToolGuard } = await import("./chat-guard.ts");
+
+  const root = request.reviewRoot || request.cwd;
+  const modelRuntime = await ModelRuntime.create();
+  const hiddenPaths = request.hiddenPaths;
+  const resourceLoader = await createToolSearchResourceLoader(root, {
+    extensionFactories: hiddenPaths ? [chatToolGuard(root, hiddenPaths)] : [],
+  });
+
+  let model: Awaited<ReturnType<typeof resolveCliModel>>["model"];
+  let deferredModelQuery: string | undefined;
+  if (request.model) {
+    const resolved = resolveCliModel({ cliModel: request.model, modelRuntime });
+    if (resolved.model) model = resolved.model;
+    else deferredModelQuery = request.model;
+  }
+
+  const created = await createAgentSession({
+    cwd: root,
+    model,
+    modelRuntime,
+    ...propertiesWhen(request.thinkingLevel, () => ({ thinkingLevel: request.thinkingLevel })),
+    sessionManager: SessionManager.inMemory(root),
+    resourceLoader,
+  });
+  const { session } = created;
+
+  try {
+    await session.bindExtensions({ mode: "print" });
+  } catch (error) {
+    session.dispose();
+    throw error;
+  }
+
+  if (deferredModelQuery) {
+    const resolved = resolveCliModel({ cliModel: deferredModelQuery, modelRuntime });
+    if (resolved.error || !resolved.model) {
+      session.dispose();
+      throw new Error(resolved.error ?? `No model matched ${deferredModelQuery}.`);
+    }
+    await session.setModel(resolved.model);
+  }
+
+  return chatSessionAdapter(created, modelRuntime, resolveCliModel);
+}
+
 function parseThinkingLevel(level: string | undefined): ReviewChatThinkingLevel | undefined {
   return REVIEW_CHAT_THINKING_LEVELS.find((candidate) => candidate === level);
 }
 
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null;
-}
-
 function isAssistantMessage(message: RuntimeValue): boolean {
-  return isRecord(message) && message.role === "assistant";
+  return isRuntimeRecord(message) && message.role === "assistant";
 }
 
 function assistantText(message: RuntimeValue): string {
-  if (!isRecord(message) || message.role !== "assistant") return "";
+  if (!isRuntimeRecord(message) || message.role !== "assistant") return "";
   const content = message.content;
   if (isString(content)) return content;
-  if (!Array.isArray(content)) return "";
+  if (!isRuntimeArray(content)) return "";
   let text = "";
   for (const part of content) {
-    if (isRecord(part) && part.type === "text" && isString(part.text)) text += part.text;
+    if (isRuntimeRecord(part) && part.type === "text" && isString(part.text)) text += part.text;
   }
   return text;
 }
 
 function messageFailure(message: RuntimeValue): string | undefined {
-  if (!isRecord(message) || message.role !== "assistant") return undefined;
+  if (!isRuntimeRecord(message) || message.role !== "assistant") return undefined;
   if (message.stopReason === "error") {
     return isString(message.errorMessage) && message.errorMessage.trim()
       ? message.errorMessage.trim()
@@ -625,6 +680,6 @@ function messageFailure(message: RuntimeValue): string | undefined {
 
 function describeError(error: RuntimeValue): string {
   if (error instanceof Error && error.message.trim()) return error.message.trim();
-  const text = String(error).trim();
+  const text = (error instanceof Error ? error.toString() : errorMessage(error)).trim();
   return text || "unknown failure.";
 }

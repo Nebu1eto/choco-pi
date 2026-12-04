@@ -1,32 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import {
-  isJsonRecord,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { TIMING_ENTRY_TYPE } from "../profile/extensions/lib/stats/scan.ts";
 import { registerStatsTiming } from "../profile/extensions/lib/stats/timing.ts";
+import { defaultExtensionContext, loadFixtureExtension } from "./helpers/host-fixtures.ts";
 
-type Handler = (event: RuntimeValue) => void;
-
-function fakePi() {
-  const handlers = new Map<string, Handler[]>();
+async function timingHarness(now: () => number) {
   const entries: Array<{ type: string; data: RuntimeValue }> = [];
-  const pi = reinterpretHostValue<Pick<ExtensionAPI, "on" | "appendEntry">>({
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-      return () => {};
+  let writtenCount = () => 0;
+  const fixture = await loadFixtureExtension(
+    (pi) => {
+      writtenCount = registerStatsTiming(pi, now);
     },
-    appendEntry: (type: string, data: RuntimeValue) => {
-      entries.push({ type, data });
+    {
+      appendEntry: (type: string, data?: RuntimeValue) => {
+        entries.push({ type, data });
+      },
     },
-  });
+  );
+  const ctx = defaultExtensionContext();
   const emit = (event: string, payload: RuntimeValue): void => {
-    for (const handler of handlers.get(event) ?? []) handler(payload);
+    for (const handler of fixture.handlers(event)) void handler(payload, ctx);
   };
-  return { pi, emit, entries };
+  return { emit, entries, written: () => writtenCount() };
 }
 
 function assistant(
@@ -53,10 +49,9 @@ function assistant(
   };
 }
 
-test("records one timing entry per assistant response from its first content event", () => {
-  const { pi, emit, entries } = fakePi();
+test("records one timing entry per assistant response from its first content event", async () => {
   let clock = 1_000;
-  const written = registerStatsTiming(pi, () => clock);
+  const { emit, entries, written } = await timingHarness(() => clock);
   const message = assistant(1_000, { responseModel: "claude-opus-5-5-20261001" });
 
   emit("message_start", { type: "message_start", message });
@@ -110,10 +105,9 @@ test("records one timing entry per assistant response from its first content eve
   assert.equal(written(), 1);
 });
 
-test("writes nothing for user messages, responses without usage, or responses that never streamed a token", () => {
-  const { pi, emit, entries } = fakePi();
+test("writes nothing for user messages, responses without usage, or responses that never streamed a token", async () => {
   let clock = 0;
-  registerStatsTiming(pi, () => clock);
+  const { emit, entries } = await timingHarness(() => clock);
 
   const user = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 5 };
   emit("message_start", { type: "message_start", message: user });
@@ -155,9 +149,8 @@ test("writes nothing for user messages, responses without usage, or responses th
   assert.deepEqual(entries, []);
 });
 
-test("a clock that lags the request start clamps TTFT at zero", () => {
-  const { pi, emit, entries } = fakePi();
-  registerStatsTiming(pi, () => 90);
+test("a clock that lags the request start clamps TTFT at zero", async () => {
+  const { emit, entries } = await timingHarness(() => 90);
   const message = assistant(100);
   emit("message_start", { type: "message_start", message });
   emit("message_update", {
@@ -168,14 +161,13 @@ test("a clock that lags the request start clamps TTFT at zero", () => {
   emit("message_end", { type: "message_end", message });
   assert.equal(entries.length, 1);
   const data = entries[0]?.data;
-  assert.ok(isJsonRecord(data));
-  assert.equal(data["ttftMs"], 0);
+  assert.ok(isRuntimeRecord(data));
+  assert.equal(data.ttftMs, 0);
 });
 
-test("Synthetic timing preserves the requested model id instead of Synthetic's stripped responseModel", () => {
-  const { pi, emit, entries } = fakePi();
+test("Synthetic timing preserves the requested model id instead of Synthetic's stripped responseModel", async () => {
   let clock = 2_000;
-  registerStatsTiming(pi, () => clock);
+  const { emit, entries } = await timingHarness(() => clock);
   const message = {
     ...assistant(2_000, { responseModel: "zai-org/GLM-4.7-Flash" }),
     provider: "synthetic",
@@ -191,7 +183,7 @@ test("Synthetic timing preserves the requested model id instead of Synthetic's s
   emit("message_end", { type: "message_end", message });
   assert.equal(entries.length, 1);
   const data = entries[0]?.data;
-  assert.ok(isJsonRecord(data));
-  assert.equal(data["model"], "hf:zai-org/GLM-4.7-Flash");
-  assert.equal(data["ttftMs"], 250);
+  assert.ok(isRuntimeRecord(data));
+  assert.equal(data.model, "hf:zai-org/GLM-4.7-Flash");
+  assert.equal(data.ttftMs, 250);
 });

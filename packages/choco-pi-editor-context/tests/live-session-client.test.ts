@@ -154,7 +154,8 @@ test("atomic JSON writes preserve modes and never expose partial files", async (
   const reader = (async () => {
     while (writing) {
       try {
-        const parsed: BoundaryValue = JSON.parse(await readFile(atomicPath, "utf8"));
+        const raw: unknown = JSON.parse(await readFile(atomicPath, "utf8"));
+        const parsed: BoundaryValue = raw;
         assert.equal(isBoundaryRecord(parsed), true);
         if (!isBoundaryRecord(parsed)) throw new TypeError("Atomic payload is not an object.");
         assert.equal(isNumber(parsed.iteration), true);
@@ -164,7 +165,7 @@ test("atomic JSON writes preserve modes and never expose partial files", async (
         reads += 1;
       } catch (error) {
         // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
-        if (errorCode(error as BoundaryValue) !== "ENOENT") throw error;
+        if (errorCode(error) !== "ENOENT") throw error;
       }
     }
   })();

@@ -6,12 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 
-import type {
-  AgentSession,
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import subagentsExtension from "../src/index.ts";
@@ -26,6 +21,7 @@ import {
 } from "@choco-pi/shared/stop-control";
 import type { StopWorkflowPort } from "../src/types.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
 import {
   cleanupProviders,
   createUsageLimitEnv,
@@ -34,6 +30,9 @@ import {
   type Harness,
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
+import { loadExtensionHost } from "./fixtures/extension-host.ts";
 
 const run = promisify(execFile);
 const background = { description: "stop", isBackground: true, isolated: true };
@@ -67,7 +66,9 @@ interface Setup {
 
 async function setup(t: TestContext, maxConcurrent = 4): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const h = harness({ maxConcurrent });
   t.after(() => {
     h.manager.dispose();
@@ -264,7 +265,9 @@ test("resume is refused while closed, before and after a barrier-released model 
     resumeAgent: () => new Promise(() => undefined),
     setSessionModel: () => gate.promise,
   });
-  t.after(() => switching.dispose());
+  t.after(() => {
+    switching.dispose();
+  });
   const sid = switching.spawn(s.env.pi, s.env.context(), "implementer", "p", background);
   const ssession = await s.env.childSession();
   const srecord = switching.getRecord(sid);
@@ -278,7 +281,7 @@ test("resume is refused while closed, before and after a barrier-released model 
   });
   const outcome = attempt.then(
     () => "resolved",
-    (error) => (error instanceof Error ? error.message : String(error)),
+    (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
   );
   s.latches.set(s.root, { epoch: 3, closed: true });
   gate.resolve();
@@ -399,7 +402,6 @@ test("a worktree run stopped by the user reports its retained path and makes no 
 
 type RuntimeValue = {} | null | undefined;
 type BusHandler = (data: RuntimeValue) => void;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
 
 interface Bus {
   on: (channel: string, handler: BusHandler) => () => void;
@@ -423,25 +425,44 @@ function createBus(): Bus {
   };
 }
 
-function partial<T extends object>(value: Partial<T>): T {
-  // SAFETY: Fixtures supply only the host members the registered extension exercises.
-  return value as T;
-}
-
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The host fixture implements the registration and delivery members exercised here.
-  return value as ExtensionAPI;
-}
-
 interface Delivery {
   triggerTurn?: boolean;
   deliverAs?: string;
 }
 
+function injectPendingRunner(t: TestContext, session: AgentSession, pending: Array<() => void>) {
+  const runner: Pick<AgentManagerRunner, "runAgent" | "resumeAgent"> = {
+    runAgent(_ctx, _type, _prompt, options) {
+      return new Promise((resolve) => {
+        pending.push(() => {
+          resolve({
+            responseText: "preserved partial output",
+            session,
+            aborted: options.signal?.aborted === true,
+            steered: false,
+          });
+        });
+      });
+    },
+    resumeAgent() {
+      return promiseFrom(() => {
+        throw new Error("unexpected resume");
+      });
+    },
+  };
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
+  t.mock.method(
+    AgentManager.prototype,
+    "spawn",
+    function (this: AgentManager, ...args: Parameters<AgentManager["spawn"]>) {
+      Object.defineProperty(this, "runner", { value: runner, configurable: true, writable: true });
+      return spawn.apply(this, args);
+    },
+  );
+}
+
 async function extensionFixture(t: TestContext, latches: Map<string, Latch>) {
   installRegistry(t, latches);
-  const lifecycle = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
   const bus = createBus();
   const deliveries: Array<Delivery | undefined> = [];
   const notices: RuntimeValue[] = [];
@@ -451,68 +472,29 @@ async function extensionFixture(t: TestContext, latches: Map<string, Latch>) {
     assert.ok(isStopReport(data), "reports match the contract");
     reports.push(data);
   });
-  const pi = asExtensionAPI({
-    events: {
-      emit: (channel: string, data: RuntimeValue) => {
-        if (channel.startsWith("subagents:")) lifecycleEvents.push(channel);
-        bus.emit(channel, data);
-      },
-      on: (channel: string, handler: BusHandler) => bus.on(channel, handler),
-    },
-    on: (name: string, handler: LifecycleHandler) => {
-      lifecycle.set(name, handler);
-    },
-    registerCommand: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: (tool: ToolDefinition) => {
-      tools.set(tool.name, tool);
-    },
-    appendEntry: () => undefined,
-    sendMessage: (message: RuntimeValue, options: Delivery | undefined) => {
-      notices.push(message);
-      deliveries.push(options);
-    },
-  });
-  await subagentsExtension(pi);
-
-  const runner: Pick<AgentManagerRunner, "runAgent" | "resumeAgent"> = {
-    runAgent(_ctx, _type, _prompt, options) {
-      return new Promise((resolve) => {
-        const finish = () =>
-          resolve({
-            responseText: "preserved partial output",
-            session: partial<AgentSession>({ dispose: () => undefined }),
-            aborted: options.signal?.aborted === true,
-            steered: false,
-          });
-        pending.push(finish);
-      });
-    },
-    async resumeAgent() {
-      throw new Error("unexpected resume");
-    },
-  };
-  const pending: Array<() => void> = [];
-  const spawn = AgentManager.prototype.spawn;
-  t.mock.method(
-    AgentManager.prototype,
-    "spawn",
-    function (this: AgentManager, ...args: Parameters<AgentManager["spawn"]>) {
-      Object.defineProperty(this, "runner", { value: runner, configurable: true, writable: true });
-      return spawn.apply(this, args);
-    },
-  );
   const root = "p4b2-root";
-  const ctx = partial<ExtensionContext>({
-    cwd: process.cwd(),
-    sessionManager: partial<ExtensionContext["sessionManager"]>({
-      getSessionId: () => root,
-      getEntries: () => [],
-    }),
+  const loaded = await loadExtensionHost(t, subagentsExtension, {
+    sessionId: root,
+    overrides: {
+      events: {
+        emit: (channel: string, data: RuntimeValue) => {
+          if (channel.startsWith("subagents:")) lifecycleEvents.push(channel);
+          bus.emit(channel, data);
+        },
+        on: (channel: string, handler: BusHandler) => bus.on(channel, handler),
+      },
+      appendEntry: () => undefined,
+      sendMessage: (message, options) => {
+        notices.push(message);
+        deliveries.push(options);
+      },
+    },
   });
-  const start = lifecycle.get("session_start");
-  assert.ok(start);
-  await start({}, ctx);
+  const { pi, ctx, session } = loaded;
+  session.dispose = () => undefined;
+  const pending: Array<() => void> = [];
+  injectPendingRunner(t, session, pending);
+  await loaded.start();
   const key = Symbol.for("pi-subagents:manager");
   // SAFETY: Root activation owns this documented manager slot in this isolated test process.
   const registry = globalThis as typeof globalThis & {
@@ -530,7 +512,7 @@ async function extensionFixture(t: TestContext, latches: Map<string, Latch>) {
     pending,
     pi,
     ctx,
-    tools,
+    tool: loaded.tool,
     toolCtx: toolContext(ctx),
     lifecycleEvents,
     spawnAgent: () =>
@@ -542,9 +524,7 @@ async function extensionFixture(t: TestContext, latches: Map<string, Latch>) {
     async close() {
       for (const finish of pending) finish();
       await manager.waitForAll();
-      const shutdown = lifecycle.get("session_shutdown");
-      assert.ok(shutdown);
-      await shutdown();
+      await loaded.shutdown();
     },
   };
 }
@@ -646,7 +626,7 @@ test("a completion from a stopped epoch is delivered but never triggers a turn; 
     assert.ok(host.notices.length >= 1, "the notification is still delivered");
     assert.deepEqual(host.deliveries.at(-1), { deliverAs: "steer", triggerTurn: false });
 
-    const read = host.tools.get("get_subagent_result");
+    const read = host.tool("get_subagent_result");
     assert.ok(read);
     const first = await read.execute("r", { agent_id: id }, undefined, undefined, host.toolCtx);
     const firstText = first.content[0];
@@ -685,10 +665,11 @@ test("a reopened epoch does not relabel old work: an old-epoch completion still 
 });
 
 test("workflow_run is refused while closed and an old-epoch aggregate never triggers a turn", async (t) => {
+  await useProfileAgents(t);
   const latches = new Map<string, Latch>();
   const host = await extensionFixture(t, latches);
   try {
-    const tool = host.tools.get("workflow_run");
+    const tool = host.tool("workflow_run");
     assert.ok(tool);
     latches.set(host.root, { epoch: 1, closed: true });
     const refused = await tool.execute(

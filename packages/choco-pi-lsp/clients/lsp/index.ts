@@ -325,9 +325,7 @@ let globalLSPService: LSPService | null = null;
 let globalLSPGenerationHandoff: Promise<void> | undefined;
 
 export function getLSPService(): LSPService {
-  if (!globalLSPService) {
-    globalLSPService = new LSPService(globalLSPGenerationHandoff);
-  }
+  globalLSPService ??= new LSPService(globalLSPGenerationHandoff);
   return globalLSPService;
 }
 

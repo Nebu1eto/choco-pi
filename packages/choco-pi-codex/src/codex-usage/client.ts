@@ -1,4 +1,4 @@
-import { isFunction, isString } from "@choco-pi/code-mode/value-guards";
+import { isString } from "@choco-pi/code-mode/value-guards";
 import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
@@ -72,11 +72,9 @@ function extractAccountId(token: string): string | undefined {
   try {
     const parts = token.split(".");
     if (parts.length !== 3) return undefined;
-    const payload: BoundaryValue = JSON.parse(
-      Buffer.from(parts[1] ?? "", "base64").toString("utf8"),
-    );
+    const payload: unknown = JSON.parse(Buffer.from(parts[1] ?? "", "base64").toString("utf8"));
     const authClaims = isRecord(payload) ? payload[JWT_CLAIM_PATH]! : undefined;
-    const accountId = isRecord(authClaims) ? authClaims["chatgpt_account_id"]! : undefined;
+    const accountId = isRecord(authClaims) ? authClaims.chatgpt_account_id! : undefined;
     return stringValue(accountId);
   } catch {
     return undefined;
@@ -92,7 +90,7 @@ async function buildCodexUsageHeaders(
   }
   const resolved = await ctx.modelRegistry.getProviderAuth(model.provider);
   const token = resolved?.auth.apiKey;
-  if (!token || !isCanonicalCodexBaseUrl(resolved?.auth.baseUrl ?? model.baseUrl)) {
+  if (!token || !isCanonicalCodexBaseUrl(resolved.auth.baseUrl ?? model.baseUrl)) {
     throw new Error("Canonical OpenAI Codex subscription auth is required.");
   }
   const accountId = extractAccountId(token);
@@ -108,7 +106,8 @@ async function buildCodexUsageHeaders(
 }
 
 function resetCreditsCacheKey(headers: Headers): string | undefined {
-  return headers.get("chatgpt-account-id")?.trim() || undefined;
+  const accountId = headers.get("chatgpt-account-id")?.trim();
+  return accountId === "" ? undefined : accountId;
 }
 
 function usageCacheKey(headers: Headers): string | undefined {
@@ -122,15 +121,10 @@ function usageCacheKey(headers: Headers): string | undefined {
 
 async function fetchCodexRateLimitResetCreditsWithHeaders(
   headers: Headers,
-  signal?: AbortSignal | undefined,
+  signal?: AbortSignal,
 ): Promise<CodexRateLimitResetCredits | undefined> {
   const cacheKey = resetCreditsCacheKey(headers);
-  if (
-    cacheKey &&
-    resetCreditsCache &&
-    resetCreditsCache.key === cacheKey &&
-    resetCreditsCache.expiresAt > Date.now()
-  )
+  if (cacheKey && resetCreditsCache?.key === cacheKey && resetCreditsCache.expiresAt > Date.now())
     return resetCreditsCache.promise;
   const promise = (async () => {
     const response = await fetch(buildCodexRateLimitResetCreditsUrl(), {
@@ -139,7 +133,8 @@ async function fetchCodexRateLimitResetCreditsWithHeaders(
       ...conditionalProperties(Boolean(signal), { signal }),
     });
     if (!response.ok) return undefined;
-    return parseCodexRateLimitResetCreditsPayload(JSON.parse(await response.text()));
+    const parsed: unknown = JSON.parse(await response.text());
+    return parseCodexRateLimitResetCreditsPayload(parsed);
   })();
   if (cacheKey)
     resetCreditsCache = { key: cacheKey, expiresAt: Date.now() + RESET_CREDITS_CACHE_MS, promise };
@@ -148,7 +143,7 @@ async function fetchCodexRateLimitResetCreditsWithHeaders(
 
 async function fetchCodexUsageWithHeaders(
   headers: Headers,
-  signal?: AbortSignal | undefined,
+  signal?: AbortSignal,
   includeDetailedResetCredits = true,
 ): Promise<CodexUsageSnapshot> {
   const response = await fetch(buildCodexUsageUrl(), {
@@ -159,7 +154,8 @@ async function fetchCodexUsageWithHeaders(
   const text = await response.text();
   if (!response.ok)
     throw new Error(`Usage request failed (${response.status}): ${text || response.statusText}`);
-  const snapshot = parseCodexUsagePayload(JSON.parse(text));
+  const parsed: unknown = JSON.parse(text);
+  const snapshot = parseCodexUsagePayload(parsed);
   if (
     includeDetailedResetCredits &&
     (!snapshot.resetCredits || snapshot.resetCredits.availableCount > 0)
@@ -226,7 +222,7 @@ export async function fetchCodexWeeklyUsageLeft(
     weeklyUsageKeyByModel.set(model, key);
     const cached = weeklyUsageCache.get(key);
     if (cached?.expiresAt && cached.expiresAt > Date.now()) return cached.value;
-    if (cached?.promise) return cached.promise;
+    if (cached?.promise) return await cached.promise;
     const entry = cached ?? { expiresAt: 0 };
     const previous = entry.value;
     const promise = (async () => {
@@ -244,26 +240,35 @@ export async function fetchCodexWeeklyUsageLeft(
     })();
     entry.promise = promise;
     weeklyUsageCache.set(key, entry);
-    return promise;
+    return await promise;
   } catch {
     const previousKey = weeklyUsageKeyByModel.get(model);
     return previousKey ? weeklyUsageCache.get(previousKey)?.value : undefined;
   }
 }
 
+function abortReasonRejection(signal: AbortSignal): Promise<never> {
+  return new Promise<never>(() => {
+    signal.throwIfAborted();
+    throw new Error("Abort signal is not aborted");
+  });
+}
+
 function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) return abortReasonRejection(signal);
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => {
+      resolve(abortReasonRejection(signal));
+    };
     signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
   });
 }
 
 export function createCodexRateLimitResetRedeemRequestId(): string {
-  return isFunction(globalThis.crypto?.randomUUID)
-    ? globalThis.crypto.randomUUID()
-    : `pi_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  return globalThis.crypto.randomUUID();
 }
 
 export async function consumeCodexRateLimitResetCredit(
@@ -290,7 +295,8 @@ export async function consumeCodexRateLimitResetCredit(
   if (!response.ok)
     throw new Error(`Reset request failed (${response.status}): ${text || response.statusText}`);
   resetCreditsCache = undefined;
-  const result = parseCodexRateLimitResetConsumePayload(JSON.parse(text));
+  const parsed: unknown = JSON.parse(text);
+  const result = parseCodexRateLimitResetConsumePayload(parsed);
   if (result.outcome === "reset" || result.outcome === "already_redeemed") {
     const key = usageCacheKey(headers);
     if (key) weeklyUsageCache.delete(key);

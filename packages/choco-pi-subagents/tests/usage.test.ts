@@ -15,6 +15,7 @@ import {
   type SessionStatsLike,
 } from "../src/usage.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 function session(stats: () => SessionStatsLike): SessionLike {
   return { getSessionStats: stats };
@@ -70,15 +71,14 @@ test("malformed or unavailable session stats return null without throwing", () =
   assert.equal(getSessionCostBaseline(failed), null);
   assert.deepEqual(getSessionContextUsage(failed), { percent: null, contextWindow: null });
 
-  const malformed = session(
-    () =>
-      // SAFETY: This fixture deliberately violates the declared stats value invariants.
-      ({
-        sessionId: "",
-        cost: Number.NaN,
-        tokens: { input: 0, output: 0, cacheWrite: 0 },
-        contextUsage: { percent: Number.POSITIVE_INFINITY, contextWindow: -1 },
-      }) as SessionStatsLike,
+  const malformed = session(() =>
+    // SAFETY: This fixture deliberately violates the declared stats value invariants.
+    ({
+      sessionId: "",
+      cost: Number.NaN,
+      tokens: { input: 0, output: 0, cacheWrite: 0 },
+      contextUsage: { percent: Number.POSITIVE_INFINITY, contextWindow: -1 },
+    }),
   );
   assert.equal(getSessionCost(malformed), null);
   assert.equal(getSessionCostBaseline(malformed), null);
@@ -125,6 +125,54 @@ function modelUsage(input: number, messages: number, cost: number) {
   };
 }
 
+type SdkFixture = Awaited<ReturnType<typeof createSdkFixture>>;
+
+function scriptedUsageRunner(
+  child: SdkFixture,
+  runs: HostAssistantTrace[][],
+  runRoots: (string | undefined)[],
+): AgentManagerRunner {
+  const emit = (report: ((usage: AssistantUsage) => void) | undefined) => {
+    for (const trace of runs.shift() ?? []) {
+      const usage = assistantUsage(trace);
+      assert.ok(usage);
+      report?.(usage);
+    }
+  };
+  return {
+    runAgent(_ctx, _type, _prompt, options) {
+      return promiseFrom(() => {
+        runRoots.push(options.rootSessionId);
+        options.onSessionCreated?.(child.session);
+        emit(options.onAssistantUsage);
+        return { responseText: "done", session: child.session, aborted: false, steered: false };
+      });
+    },
+    resumeAgent(_session, _prompt, options = {}) {
+      return promiseFrom(() => {
+        emit(options.onAssistantUsage);
+        return { text: "resumed" };
+      });
+    },
+  };
+}
+
+function usageEntriesOf(parent: SdkFixture) {
+  return parent.ctx.sessionManager.getEntries().flatMap((entry) =>
+    entry.type === "usage"
+      ? [
+          {
+            kind: entry.kind,
+            provider: entry.provider,
+            model: entry.model,
+            usage: entry.usage,
+            note: entry.note,
+          },
+        ]
+      : [],
+  );
+}
+
 test("finished runs append per-model subagent usage once and a resume appends only its delta", async () => {
   const parent = await createSdkFixture();
   const child = await createSdkFixture();
@@ -137,43 +185,17 @@ test("finished runs append per-model subagent usage once and a resume appends on
     [assistantTrace("openai", "gpt", 3, 0.75)],
     [assistantTrace("openai", "gpt", 4, 0.5)],
   ];
-  const emit = (report: ((usage: AssistantUsage) => void) | undefined) => {
-    for (const trace of runs.shift() ?? []) {
-      const usage = assistantUsage(trace);
-      assert.ok(usage);
-      report?.(usage);
-    }
-  };
   const runRoots: (string | undefined)[] = [];
-  const runner: AgentManagerRunner = {
-    async runAgent(_ctx, _type, _prompt, options) {
-      runRoots.push(options.rootSessionId);
-      options.onSessionCreated?.(child.session);
-      emit(options.onAssistantUsage);
-      return { responseText: "done", session: child.session, aborted: false, steered: false };
-    },
-    async resumeAgent(_session, _prompt, options = {}) {
-      emit(options.onAssistantUsage);
-      return { text: "resumed" };
-    },
-  };
+  const runner = scriptedUsageRunner(child, runs, runRoots);
   const manager = new AgentManager(undefined, 4, undefined, undefined, runner);
   const rootSessionId = parent.ctx.sessionManager.getSessionId();
-  manager.setUsageSink({ rootSessionId, append: (record) => parent.pi.appendUsage(record) });
-  const usageEntries = () =>
-    parent.ctx.sessionManager.getEntries().flatMap((entry) =>
-      entry.type === "usage"
-        ? [
-            {
-              kind: entry.kind,
-              provider: entry.provider,
-              model: entry.model,
-              usage: entry.usage,
-              note: entry.note,
-            },
-          ]
-        : [],
-    );
+  manager.setUsageSink({
+    rootSessionId,
+    append: (record) => {
+      parent.pi.appendUsage(record);
+    },
+  });
+  const usageEntries = () => usageEntriesOf(parent);
   try {
     const id = manager.spawn(parent.pi, parent.ctx, "implementer", "work", {
       description: "usage probe",

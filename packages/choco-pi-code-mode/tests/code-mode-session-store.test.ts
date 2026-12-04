@@ -3,7 +3,13 @@ import test from "node:test";
 import vm from "node:vm";
 import type { CustomEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readCodemodeStore } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/execute.js";
-import type { BoundaryRecord, BoundaryValue } from "../src/tools/boundary.ts";
+import { jsonValueType } from "../src/adapter/runtime-values.ts";
+import {
+  isObjectValue,
+  isStringValue,
+  type BoundaryRecord,
+  type BoundaryValue,
+} from "../src/tools/boundary.ts";
 import {
   CODEMODE_STORE_ENTRY_TYPE,
   MAX_STORE_BYTES,
@@ -17,8 +23,23 @@ import {
   wrapRestrictedCodeModeSource,
 } from "../src/tools/code-mode/session-store.ts";
 
-const AsyncFunction: new (...args: string[]) => (...values: BoundaryValue[]) => Promise<void> =
-  Object.getPrototypeOf(async function () {}).constructor;
+type AsyncFunctionConstructor = new (
+  ...args: string[]
+) => (...values: BoundaryValue[]) => Promise<void>;
+
+function isAsyncFunctionConstructor(value: BoundaryValue): value is AsyncFunctionConstructor {
+  return value instanceof Function && value.name === "AsyncFunction";
+}
+
+const asyncFunctionCandidate = async function () {}.constructor;
+if (!isAsyncFunctionConstructor(asyncFunctionCandidate)) {
+  throw new Error("AsyncFunction constructor is unavailable");
+}
+const AsyncFunction = asyncFunctionCandidate;
+
+function emittedText(value: BoundaryValue): string {
+  return isStringValue(value) ? value : `[non-string ${jsonValueType(value)}]`;
+}
 
 function customEntry(id: string, customType: string, data: BoundaryValue): CustomEntry {
   return {
@@ -84,16 +105,22 @@ test("StagedStoreManager stages per cell, commits, discards, and enforces limits
     manager.stage("limit-keys", `k${i}`, i);
   }
   manager.stage("limit-keys", "k0", 999);
-  assert.throws(() => manager.stage("limit-keys", "overflow", 1), /Store key limit exceeded/);
+  assert.throws(() => {
+    manager.stage("limit-keys", "overflow", 1);
+  }, /Store key limit exceeded/);
   manager.discard("limit-keys");
 
   const oversized = "a".repeat(MAX_STORE_BYTES);
-  assert.throws(() => manager.stage("limit-bytes", "big", oversized), /Store size limit exceeded/);
+  assert.throws(() => {
+    manager.stage("limit-bytes", "big", oversized);
+  }, /Store size limit exceeded/);
   assert.equal(manager.takeCommitted("limit-bytes"), undefined);
 
   const circular: BoundaryRecord = {};
-  circular["self"] = circular;
-  assert.throws(() => manager.stage("bad", "circ", circular), /JSON-serializable/);
+  circular.self = circular;
+  assert.throws(() => {
+    manager.stage("bad", "circ", circular);
+  }, /JSON-serializable/);
 });
 
 test("storeBridgeToolDefinition validates input and stages into manager", async () => {
@@ -166,13 +193,13 @@ test("wrapRestrictedCodeModeSource executes store/load, console, yield_control, 
     const wrapped = wrapRestrictedCodeModeSource(userCode, initialStore);
     const fn = new AsyncFunction("text", "yield_control", "exit", "tools", wrapped);
     const mockTools: BoundaryRecord = {
-      [STORE_BRIDGE_TOOL_NAME]: async (payload: BoundaryValue) => {
+      [STORE_BRIDGE_TOOL_NAME]: (payload: BoundaryValue) => {
         stagedCalls.push(payload);
-        return { ok: true };
+        return Promise.resolve({ ok: true });
       },
     };
     await fn(
-      (value: BoundaryValue) => emitted.push(String(value)),
+      (value: BoundaryValue) => emitted.push(emittedText(value)),
       () => {
         yieldCount += 1;
       },
@@ -231,7 +258,7 @@ test("wrapRestrictedCodeModeSource executes store/load, console, yield_control, 
   await assert.rejects(
     () =>
       errorFn(
-        (v: BoundaryValue) => errorEmitted.push(String(v)),
+        (v: BoundaryValue) => errorEmitted.push(emittedText(v)),
         () => {},
         () => {},
         {},
@@ -260,13 +287,15 @@ test("codemode-store { set, delete } entries replay identically in Pi 1.7.0 read
 });
 
 test("session-store preserves own __proto__ JSON keys across replay, wrapper, and exit flush", async () => {
-  const protoSet: BoundaryRecord = JSON.parse('{"__proto__":{"safe":1},"ok":2}');
+  const parsedProtoSet: unknown = JSON.parse('{"__proto__":{"safe":1},"ok":2}');
+  assert.ok(isObjectValue(parsedProtoSet));
+  const protoSet: BoundaryRecord = parsedProtoSet;
   const branch: SessionEntry[] = [
     customEntry("e1", CODEMODE_STORE_ENTRY_TYPE, { set: protoSet, delete: [] }),
   ];
   const replayed = readBranchStore(branch);
   assert.equal(Object.prototype.hasOwnProperty.call(replayed, "__proto__"), true);
-  assert.deepEqual(replayed["__proto__"], { safe: 1 });
+  assert.deepEqual(replayed.__proto__, { safe: 1 });
   assert.equal(Object.getPrototypeOf(replayed), Object.prototype);
   assert.equal("safe" in {}, false);
 
@@ -284,7 +313,7 @@ test("session-store preserves own __proto__ JSON keys across replay, wrapper, an
   );
   const fn = new AsyncFunction("text", "yield_control", "exit", "tools", wrapped);
   await fn(
-    (value: BoundaryValue) => emitted.push(String(value)),
+    (value: BoundaryValue) => emitted.push(emittedText(value)),
     () => {},
     () => {},
     {},
@@ -296,7 +325,7 @@ test("session-store preserves own __proto__ JSON keys across replay, wrapper, an
   assert.equal(extracted.stripped, true);
   assert.ok(extracted.flushed);
   assert.equal(Object.prototype.hasOwnProperty.call(extracted.flushed.set, "__proto__"), true);
-  assert.deepEqual(extracted.flushed.set["__proto__"], { safe: 2 });
+  assert.deepEqual(extracted.flushed.set.__proto__, { safe: 2 });
   assert.deepEqual(extracted.flushed.del, ["ok"]);
 
   const manager = new StagedStoreManager();
@@ -305,7 +334,7 @@ test("session-store preserves own __proto__ JSON keys across replay, wrapper, an
   const committed = manager.takeCommitted("c");
   assert.ok(committed);
   assert.equal(Object.prototype.hasOwnProperty.call(committed.set, "__proto__"), true);
-  assert.deepEqual(committed.set["__proto__"], { safe: 2 });
+  assert.deepEqual(committed.set.__proto__, { safe: 2 });
   assert.deepEqual(committed.delete, ["ok"]);
 });
 
@@ -324,7 +353,7 @@ test("wrapRestrictedCodeModeSource allows user code to declare const load, store
   assert.equal(/[\n\r\u2028\u2029]/.test(prefix), false);
   const fn = new AsyncFunction("text", "yield_control", "exit", "tools", wrapped);
   await fn(
-    (value: BoundaryValue) => emitted.push(String(value)),
+    (value: BoundaryValue) => emitted.push(emittedText(value)),
     () => {},
     () => {},
     {},

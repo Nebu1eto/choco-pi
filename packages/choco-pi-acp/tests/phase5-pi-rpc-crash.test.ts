@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { PiAcpAgent } from "../src/acp/agent.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
+import { isBoundaryRecord } from "../src/boundary.ts";
 import { PiRpcProcess } from "../src/pi-rpc/process.ts";
 import { FakeAgentSideConnection, asAgentConn } from "./helpers-fakes.ts";
 
@@ -115,7 +116,9 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), 1_000);
+        timer = setTimeout(() => {
+          reject(new Error(`timed out: ${label}`));
+        }, 1_000);
       }),
     ]);
   } finally {
@@ -178,7 +181,8 @@ for (const kind of ["exit", "signal"] as const) {
           kind === "exit" ? { code: 23, signal: null } : { code: null, signal: "SIGTERM" },
         );
 
-        const pid = Number(JSON.parse(readFileSync(recordsPath, "utf8").trim()).pid);
+        const record: unknown = JSON.parse(readFileSync(recordsPath, "utf8").trim());
+        const pid = Number(isBoundaryRecord(record) ? record.pid : undefined);
         assert.throws(
           () => process.kill(pid, 0),
           (error: NodeJS.ErrnoException) => error.code === "ESRCH",

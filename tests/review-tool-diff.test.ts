@@ -1,4 +1,3 @@
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { runtimeTypeOf } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
@@ -10,13 +9,15 @@ import {
   AgentSession,
   createEditToolDefinition,
   createWriteToolDefinition,
-  type EditToolDetails,
   generateUnifiedPatch,
   type Theme,
+  type ThemeBg,
+  type ThemeColor,
+  type ExtensionFactory,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import { obj, str } from "@earendil-works/pi-schema";
+import { compile, obj, str } from "@earendil-works/pi-schema";
 import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
 import type { ResolvedReviewConfig } from "../profile/extensions/review/core/types.ts";
 import {
@@ -31,6 +32,13 @@ import {
 } from "../profile/extensions/review/ui/tool-diff.ts";
 
 import { parsePatchActions } from "../packages/choco-pi-code-mode/src/patch/parser.ts";
+import {
+  defaultExtensionToolContext,
+  loadFixtureExtension,
+  makeExtensionToolContext,
+  PlainTheme,
+} from "./helpers/host-fixtures.ts";
+import { ownPropertyValue } from "./helpers/runtime-load.ts";
 
 const plainConfig: ResolvedReviewConfig = {
   editor: { command: ["true"], mode: "gui" },
@@ -44,27 +52,42 @@ type SessionPrototype = typeof AgentSession.prototype & {
 
 // SAFETY: The fixture supplies every host member exercised by this test.
 const prototype = AgentSession.prototype as SessionPrototype;
-const stockGetToolDefinition = prototype.getToolDefinition;
+const stockGetToolDefinition = Object.getOwnPropertyDescriptor(prototype, "getToolDefinition");
+
+function restoreStockGetToolDefinition(): void {
+  assert.ok(stockGetToolDefinition);
+  Object.defineProperty(prototype, "getToolDefinition", stockGetToolDefinition);
+}
 
 installToolDiffRendering({ config: () => plainConfig });
-prototype.getToolDefinition = stockGetToolDefinition;
+restoreStockGetToolDefinition();
 delete prototype.__chocoPiToolDiffApplied;
 
-const theme = reinterpretHostValue<Theme>({
-  fg: (_color: string, text: string) => text,
-  bg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-  inverse: (text: string) => text,
-});
+class BackgroundlessTheme extends PlainTheme {
+  override getBgAnsi(_color: ThemeBg): string {
+    return "";
+  }
+}
 
-const throwingTheme = reinterpretHostValue<Theme>({
-  fg: () => {
+const theme = new BackgroundlessTheme();
+
+class UnavailableForegroundTheme extends BackgroundlessTheme {
+  override fg(_color: ThemeColor, _text: string): string {
     throw new Error("theme unavailable");
-  },
-  bg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-  inverse: (text: string) => text,
-});
+  }
+}
+
+const throwingTheme = new UnavailableForegroundTheme();
+
+const EditDetails = compile(obj({ patch: str() }, { open: true }));
+
+async function hostedToolDefinition(
+  register: ExtensionFactory,
+  name: string,
+): Promise<ToolDefinition> {
+  const extension = await loadFixtureExtension(register);
+  return extension.tool(name);
+}
 
 class Marker implements Component {
   id: string;
@@ -77,52 +100,55 @@ class Marker implements Component {
   }
 }
 
-type RenderContext = {
-  args?: unknown;
-  toolCallId?: string;
-  lastComponent?: Component | undefined;
-  cwd?: string;
-  argsComplete?: boolean;
-  isPartial?: boolean;
-  expanded?: boolean;
-  isError?: boolean;
-};
+type CallRenderer = NonNullable<ToolDefinition["renderCall"]>;
+type ResultRenderer = NonNullable<ToolDefinition["renderResult"]>;
+type RenderContext = Parameters<CallRenderer>[2];
+type ToolResult = Parameters<ResultRenderer>[0];
 
-function context(overrides: RenderContext = {}): RenderContext {
+function context(overrides: Partial<RenderContext> = {}): RenderContext {
   return {
     args: {},
     toolCallId: "call-1",
+    invalidate: () => undefined,
     lastComponent: undefined,
+    state: undefined,
     cwd: process.cwd(),
+    executionStarted: false,
     argsComplete: true,
     isPartial: false,
     expanded: true,
+    showImages: false,
     isError: false,
+    durationMs: undefined,
+    outputPad: 0,
+    keyText: () => "",
+    keyHint: () => "",
     ...overrides,
   };
 }
 
-type Calls = { call: unknown[][]; result: unknown[][] };
+type Calls = { call: Parameters<CallRenderer>[]; result: Parameters<ResultRenderer>[] };
 type ToolFixture = { tool: ToolDefinition; calls: Calls };
 
 function definition(name: string, extra: Partial<ToolDefinition> = {}): ToolFixture {
   const calls: Calls = { call: [], result: [] };
-  const tool = reinterpretHostValue<ToolDefinition>({
+  const tool: ToolDefinition = {
     name,
     label: name,
     description: `${name} description`,
     parameters: hostParams(obj({ path: str() }, { open: true })),
-    execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-    renderCall: (...args: unknown[]) => {
+    execute: () =>
+      Promise.resolve({ content: [{ type: "text" as const, text: "ok" }], details: undefined }),
+    renderCall: (...args) => {
       calls.call.push(args);
       return new Marker(`stock-call:${name}`);
     },
-    renderResult: (...args: unknown[]) => {
+    renderResult: (...args) => {
       calls.result.push(args);
       return new Marker(`stock-result:${name}`);
     },
     ...extra,
-  });
+  };
   return { tool, calls };
 }
 
@@ -132,27 +158,18 @@ function renderCall(
   ctx: RenderContext,
   theming: Theme = theme,
 ): Component {
-  const render = reinterpretHostValue<(a: RuntimeValue, t: Theme, c: RenderContext) => Component>(
-    tool.renderCall,
-  );
-  return render(args, theming, ctx);
+  assert.ok(tool.renderCall, `${tool.name} renders its calls`);
+  return tool.renderCall(args, theming, ctx);
 }
 
 function renderResult(
   tool: ToolDefinition,
-  result: { content: unknown[]; details?: unknown },
+  result: ToolResult,
   ctx: RenderContext,
   theming: Theme = theme,
 ): Component {
-  const render = reinterpretHostValue<
-    (
-      r: RuntimeValue,
-      o: { expanded: boolean; isPartial: boolean },
-      t: Theme,
-      c: RenderContext,
-    ) => Component
-  >(tool.renderResult);
-  return render(result, { expanded: ctx.expanded === true, isPartial: false }, theming, ctx);
+  assert.ok(tool.renderResult, `${tool.name} renders its results`);
+  return tool.renderResult(result, { expanded: ctx.expanded, isPartial: false }, theming, ctx);
 }
 
 test("patches AgentSession.getToolDefinition exactly once and passes other tools through by identity", () => {
@@ -171,24 +188,30 @@ test("patches AgentSession.getToolDefinition exactly once and passes other tools
   delete prototype.__chocoPiToolDiffApplied;
   try {
     installToolDiffRendering({ config: () => plainConfig });
-    const patched = prototype.getToolDefinition;
-    assert.notEqual(patched, base);
+    const patched = Object.getOwnPropertyDescriptor(prototype, "getToolDefinition");
+    assert.ok(prototype.getToolDefinition !== base);
     assert.equal(prototype.__chocoPiToolDiffApplied, true);
 
     installToolDiffRendering({ config: () => plainConfig });
     installToolDiffRendering({ config: () => plainConfig });
-    assert.equal(prototype.getToolDefinition, patched, "repeated installs must not stack wrappers");
+    assert.deepEqual(
+      Object.getOwnPropertyDescriptor(prototype, "getToolDefinition"),
+      patched,
+      "repeated installs must not stack wrappers",
+    );
 
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const session = {} as AgentSession;
-    assert.equal(patched.call(session, "read"), read, "unrelated tools pass through by identity");
-    assert.equal(patched.call(session, "missing"), undefined);
+    assert.equal(
+      prototype.getToolDefinition("read"),
+      read,
+      "unrelated tools pass through by identity",
+    );
+    assert.equal(prototype.getToolDefinition("missing"), undefined);
 
-    const decorated = patched.call(session, "write");
+    const decorated = prototype.getToolDefinition("write");
     assert.notEqual(decorated, write);
-    assert.equal(patched.call(session, "write"), decorated, "decoration identity is stable");
+    assert.equal(prototype.getToolDefinition("write"), decorated, "decoration identity is stable");
   } finally {
-    prototype.getToolDefinition = stockGetToolDefinition;
+    restoreStockGetToolDefinition();
     delete prototype.__chocoPiToolDiffApplied;
   }
 });
@@ -241,14 +264,14 @@ test("preserves every non-render field, including renderShell and execute", () =
   for (const key of Object.keys(tool)) {
     if (renderKeys.has(key)) continue;
     assert.equal(
-      reinterpretHostValue<Record<string, RuntimeValue>>(decorated)[key],
-      reinterpretHostValue<Record<string, RuntimeValue>>(tool)[key],
+      ownPropertyValue(decorated, key),
+      ownPropertyValue(tool, key),
       `field ${key} must be preserved by reference`,
     );
   }
 
   assert.deepEqual({ ...tool }, snapshot);
-  assert.equal(decorated.execute, tool.execute);
+  assert.ok(decorated.execute === tool.execute);
   assert.notEqual(decorated.renderCall, tool.renderCall);
   assert.notEqual(decorated.renderResult, tool.renderResult);
 });
@@ -270,17 +293,22 @@ test("leaves the renderers it does not own untouched", () => {
 test("execute still runs the original implementation", async () => {
   let executed = 0;
   const { tool } = definition("write", {
-    execute: async () => {
+    execute: () => {
       executed += 1;
-      return {
+      return Promise.resolve({
         content: [{ type: "text" as const, text: "written" }],
         details: undefined,
-      };
+      });
     },
   });
   const decorated = decorateToolDefinition(tool);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const result = await decorated.execute("id", {} as never, undefined, undefined, {} as never);
+  const result = await decorated.execute(
+    "id",
+    {},
+    undefined,
+    undefined,
+    defaultExtensionToolContext(),
+  );
   assert.equal(executed, 1);
   assert.deepEqual(result.content, [{ type: "text", text: "written" }]);
 });
@@ -291,8 +319,8 @@ test("builds a whole-file added diff for write", () => {
   assert.equal(file.additions, 3);
   assert.equal(file.deletions, 0);
   assert.equal(file.hunks.length, 1);
-  assert.equal(file.hunks[0]!.header, "@@ -0,0 +1,3 @@");
-  assert.deepEqual(file.hunks[0]!.lines, [
+  assert.equal(file.hunks[0].header, "@@ -0,0 +1,3 @@");
+  assert.deepEqual(file.hunks[0].lines, [
     { kind: "add", newLine: 1, text: "one" },
     { kind: "add", newLine: 2, text: "two" },
     { kind: "add", newLine: 3, text: "three" },
@@ -305,11 +333,11 @@ test("parses the unified patch the edit tool reports", () => {
   const after = "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\n";
   const files = parseEditPatch(generateUnifiedPatch("src/a.ts", before, after), "src/a.ts");
   assert.equal(files.length, 1);
-  assert.equal(files[0]!.path, "src/a.ts");
-  assert.equal(files[0]!.kind, "modified");
-  assert.equal(files[0]!.additions, 1);
-  assert.equal(files[0]!.deletions, 1);
-  const changed = files[0]!.hunks[0]!.lines.filter((line) => line.kind !== "context");
+  assert.equal(files[0].path, "src/a.ts");
+  assert.equal(files[0].kind, "modified");
+  assert.equal(files[0].additions, 1);
+  assert.equal(files[0].deletions, 1);
+  const changed = files[0].hunks[0].lines.filter((line) => line.kind !== "context");
   assert.deepEqual(changed, [
     { kind: "del", oldLine: 5, text: "five" },
     { kind: "add", newLine: 5, text: "FIVE" },
@@ -318,7 +346,7 @@ test("parses the unified patch the edit tool reports", () => {
 
 test("keeps a repository path that itself starts with a/ intact", () => {
   const files = parseEditPatch(generateUnifiedPatch("a/b.ts", "x\n", "y\n"), "a/b.ts");
-  assert.equal(files[0]!.path, "a/b.ts");
+  assert.equal(files[0].path, "a/b.ts");
 });
 
 test("reports no files for an edit patch without a hunk", () => {
@@ -343,10 +371,10 @@ test("resolves apply_patch line numbers against the file on disk", () => {
 
     const files = buildApplyPatchDiffFiles(envelope, dir);
     assert.equal(files.length, 1);
-    assert.equal(files[0]!.path, "a.ts");
-    assert.equal(files[0]!.kind, "modified");
-    assert.equal(files[0]!.hunks[0]!.header, "@@ -2,3 +2,3 @@ section");
-    assert.deepEqual(files[0]!.hunks[0]!.lines, [
+    assert.equal(files[0].path, "a.ts");
+    assert.equal(files[0].kind, "modified");
+    assert.equal(files[0].hunks[0].header, "@@ -2,3 +2,3 @@ section");
+    assert.deepEqual(files[0].hunks[0].lines, [
       { kind: "context", oldLine: 2, newLine: 2, text: "two" },
       { kind: "del", oldLine: 3, text: "three" },
       { kind: "add", newLine: 3, text: "THREE" },
@@ -370,8 +398,8 @@ test("renders apply_patch hunks with blank gutters when the file cannot be locat
     envelope,
     mkdtempSync(join(tmpdir(), "choco-pi-tool-diff-")),
   );
-  assert.equal(files[0]!.hunks[0]!.header, "@@");
-  assert.deepEqual(files[0]!.hunks[0]!.lines, [
+  assert.equal(files[0].hunks[0].header, "@@");
+  assert.deepEqual(files[0].hunks[0].lines, [
     { kind: "del", oldLine: undefined, text: "gone" },
     { kind: "add", newLine: undefined, text: "here" },
   ]);
@@ -406,8 +434,8 @@ test("covers add, delete and move actions in an apply_patch envelope", () => {
         ["new.ts", "renamed", 1, 1],
       ],
     );
-    assert.equal(files[2]!.oldPath, "old.ts");
-    assert.deepEqual(files[1]!.hunks[0]!.lines, [{ kind: "del", oldLine: 1, text: "bye" }]);
+    assert.equal(files[2].oldPath, "old.ts");
+    assert.deepEqual(files[1].hunks[0].lines, [{ kind: "del", oldLine: 1, text: "bye" }]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -659,8 +687,7 @@ test("never hands one of its own components back to the stock renderer", () => {
   const badArgs = { path: "src/a.ts", content: 42 };
   renderCall(decorated, badArgs, context({ args: badArgs, lastComponent: mine }));
   assert.equal(calls.call.length, 1);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal((calls.call[0]![2] as RenderContext).lastComponent, undefined);
+  assert.equal(calls.call[0]?.[2].lastComponent, undefined);
 });
 
 test("degrades to plain text instead of throwing when the theme fails mid-render", () => {
@@ -694,10 +721,14 @@ test("decorating Pi's real edit tool changes rendering and nothing else", async 
     writeFileSync(target, original, "utf8");
 
     const stock = createEditToolDefinition(dir);
-    const decorated = decorateToolDefinition(reinterpretHostValue<ToolDefinition>(stock));
+    const decorated = decorateToolDefinition(
+      await hostedToolDefinition((pi) => {
+        pi.registerTool(stock);
+      }, "edit"),
+    );
     assert.notEqual(decorated, stock);
     assert.equal(decorated.renderShell, "self", "renderShell must survive decoration");
-    assert.equal(decorated.execute, stock.execute);
+    assert.ok(decorated.execute === stock.execute);
     assert.equal(decorated.parameters, stock.parameters);
     assert.equal(decorated.description, stock.description);
 
@@ -707,12 +738,10 @@ test("decorating Pi's real edit tool changes rendering and nothing else", async 
     };
     const result = await decorated.execute(
       "call-real",
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      args as never,
+      args,
       undefined,
       undefined,
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {} as never,
+      makeExtensionToolContext({ cwd: dir }),
     );
 
     assert.equal(
@@ -721,9 +750,9 @@ test("decorating Pi's real edit tool changes rendering and nothing else", async 
       "BOM, CRLF endings and exact-match replacement stay with Pi",
     );
 
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const details = result.details as EditToolDetails | undefined;
-    assert.equal(runtimeTypeOf(details?.patch), "string");
+    const details = result.details;
+    assert.ok(EditDetails.check(details), "the edit tool reports its patch");
+    assert.equal(runtimeTypeOf(details.patch), "string");
     const rendered = renderResult(
       decorated,
       { content: result.content, details },
@@ -744,17 +773,26 @@ test("decorating Pi's real write tool changes rendering and nothing else", async
   const dir = mkdtempSync(join(tmpdir(), "choco-pi-tool-diff-"));
   try {
     const stock = createWriteToolDefinition(dir);
-    const decorated = decorateToolDefinition(reinterpretHostValue<ToolDefinition>(stock));
+    const decorated = decorateToolDefinition(
+      await hostedToolDefinition((pi) => {
+        pi.registerTool(stock);
+      }, "write"),
+    );
     assert.equal(decorated.renderShell, stock.renderShell);
-    assert.equal(decorated.execute, stock.execute);
+    assert.ok(decorated.execute === stock.execute);
     assert.equal(decorated.renderResult, stock.renderResult);
 
     const args = {
       path: "nested/created.ts",
       content: "export const value = 1;\n",
     };
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    await decorated.execute("call-real-write", args as never, undefined, undefined, {} as never);
+    await decorated.execute(
+      "call-real-write",
+      args,
+      undefined,
+      undefined,
+      makeExtensionToolContext({ cwd: dir }),
+    );
     assert.equal(readFileSync(join(dir, "nested/created.ts"), "utf8"), "export const value = 1;\n");
 
     const rendered = renderCall(decorated, args, context({ args, cwd: dir })).render(72);

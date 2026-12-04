@@ -15,6 +15,7 @@ import {
 import {
   hasRuntimeType,
   isRecord,
+  isRuntimeArray,
   type RuntimeValue,
 } from "../extensions/agent-browser/lib/parsing.ts";
 import { parseJsonPreviewString } from "../extensions/agent-browser/lib/results/presentation/common.ts";
@@ -131,20 +132,60 @@ export async function checkAgentBrowserVersion(
   }
 }
 
-async function checkPiVersion(): Promise<DoctorCheck> {
-  let importedVersion: string | undefined;
-  let identityError: string | undefined;
+interface ImportedPiIdentity {
+  identityError?: string;
+  importedVersion?: string;
+}
+
+async function loadImportedPiIdentity(): Promise<ImportedPiIdentity> {
   try {
     const sdk = await import("@earendil-works/pi-coding-agent");
-    importedVersion = sdk.VERSION;
+    return { importedVersion: sdk.VERSION };
   } catch (error: unknown) {
     const optionalModuleMissing =
       error instanceof Error &&
       error.message.includes("@earendil-works/pi-coding-agent") &&
       /cannot find (?:module|package)|module not found/iu.test(error.message);
-    if (!optionalModuleMissing)
-      identityError = error instanceof Error ? error.message : String(error);
+    if (optionalModuleMissing) return {};
+    return { identityError: error instanceof Error ? error.message : String(error) };
   }
+}
+
+function classifyPiLauncherVersion(
+  output: string,
+  importedVersion: string | undefined,
+  importedSupported: boolean | undefined,
+): DoctorCheck {
+  const supported = versionAtLeast(output, MINIMUM_PI_VERSION);
+  if (supported === false && importedSupported !== true)
+    return {
+      status: "fail",
+      title: `Pi ${MINIMUM_PI_VERSION} or newer is required; launcher reported ${output}.`,
+      lines: [],
+    };
+  if (supported === false)
+    return {
+      status: "warn",
+      title: `PATH launcher ${output} is below the package floor, while imported SDK ${importedVersion} is available.`,
+      lines: [
+        "The unrelated PATH launcher is advisory; use the active host/imported SDK identity for runtime diagnosis.",
+      ],
+    };
+  if (supported === undefined)
+    return {
+      status: "warn",
+      title: `Could not parse Pi launcher version: ${output}.`,
+      lines: [],
+    };
+  return {
+    status: "pass",
+    title: `Pi launcher satisfies package floor: ${output}.`,
+    lines: importedVersion ? [`Imported SDK observation: ${importedVersion}.`] : [],
+  };
+}
+
+async function checkPiVersion(): Promise<DoctorCheck> {
+  const { identityError, importedVersion } = await loadImportedPiIdentity();
   if (identityError)
     return {
       status: "fail",
@@ -161,33 +202,7 @@ async function checkPiVersion(): Promise<DoctorCheck> {
       lines: [],
     };
   try {
-    const output = await runVersion("pi");
-    const supported = versionAtLeast(output, MINIMUM_PI_VERSION);
-    if (supported === false && importedSupported !== true)
-      return {
-        status: "fail",
-        title: `Pi ${MINIMUM_PI_VERSION} or newer is required; launcher reported ${output}.`,
-        lines: [],
-      };
-    if (supported === false && importedSupported === true)
-      return {
-        status: "warn",
-        title: `PATH launcher ${output} is below the package floor, while imported SDK ${importedVersion} is available.`,
-        lines: [
-          "The unrelated PATH launcher is advisory; use the active host/imported SDK identity for runtime diagnosis.",
-        ],
-      };
-    if (supported === undefined)
-      return {
-        status: "warn",
-        title: `Could not parse Pi launcher version: ${output}.`,
-        lines: [],
-      };
-    return {
-      status: "pass",
-      title: `Pi launcher satisfies package floor: ${output}.`,
-      lines: importedVersion ? [`Imported SDK observation: ${importedVersion}.`] : [],
-    };
+    return classifyPiLauncherVersion(await runVersion("pi"), importedVersion, importedSupported);
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : "unknown error";
     return {
@@ -198,50 +213,77 @@ async function checkPiVersion(): Promise<DoctorCheck> {
   }
 }
 
-function stripJsonComments(text: string): string {
-  let result = "";
-  let inString = false;
-  let escaped = false;
-  let quote = "";
-  let lineComment = false;
-  let blockComment = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const character = text[index] ?? "";
-    const next = text[index + 1];
-    if (lineComment) {
-      if (character === "\n") {
-        lineComment = false;
-        result += character;
-      }
-      continue;
-    }
-    if (blockComment) {
-      if (character === "*" && next === "/") {
-        blockComment = false;
-        index += 1;
-      }
-      continue;
-    }
-    if (inString) {
-      result += character;
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === quote) inString = false;
-      continue;
-    }
-    if (character === '"' || character === "'") {
-      inString = true;
-      quote = character;
-      result += character;
-    } else if (character === "/" && next === "/") {
-      lineComment = true;
-      index += 1;
-    } else if (character === "/" && next === "*") {
-      blockComment = true;
-      index += 1;
-    } else result += character;
+class JsonCommentStripper {
+  private blockComment = false;
+  private escaped = false;
+  private inString = false;
+  private lineComment = false;
+  private quote = "";
+  private result = "";
+  private readonly text: string;
+
+  constructor(text: string) {
+    this.text = text;
   }
-  return result;
+
+  strip(): string {
+    for (let index = 0; index < this.text.length; index += 1) {
+      index += this.consume(this.text[index] ?? "", this.text[index + 1]);
+    }
+    return this.result;
+  }
+
+  private consume(character: string, next: string | undefined): number {
+    if (this.lineComment) return this.consumeLineComment(character);
+    if (this.blockComment) return this.consumeBlockComment(character, next);
+    if (this.inString) return this.consumeString(character);
+    return this.consumeCode(character, next);
+  }
+
+  private consumeLineComment(character: string): number {
+    if (character === "\n") {
+      this.lineComment = false;
+      this.result += character;
+    }
+    return 0;
+  }
+
+  private consumeBlockComment(character: string, next: string | undefined): number {
+    if (character !== "*" || next !== "/") return 0;
+    this.blockComment = false;
+    return 1;
+  }
+
+  private consumeString(character: string): number {
+    this.result += character;
+    if (this.escaped) this.escaped = false;
+    else if (character === "\\") this.escaped = true;
+    else if (character === this.quote) this.inString = false;
+    return 0;
+  }
+
+  private consumeCode(character: string, next: string | undefined): number {
+    if (character === '"' || character === "'") {
+      this.inString = true;
+      this.quote = character;
+      this.result += character;
+      return 0;
+    }
+    if (character === "/" && next === "/") {
+      this.lineComment = true;
+      return 1;
+    }
+    if (character === "/" && next === "*") {
+      this.blockComment = true;
+      return 1;
+    }
+    this.result += character;
+    return 0;
+  }
+}
+
+function stripJsonComments(text: string): string {
+  return new JsonCommentStripper(text).strip();
 }
 
 interface ConfiguredSource {
@@ -257,18 +299,17 @@ function entrySource(value: RuntimeValue): string | undefined {
   return undefined;
 }
 
+function expandHomePath(source: string): string {
+  if (source === "~") return homedir();
+  return source.startsWith("~/") ? resolve(homedir(), source.slice(2)) : source;
+}
+
 function sourceMatches(source: string, cwd: string, base: string): boolean {
   if (/^(?:npm:)?(?:choco-pi-agent-browser|pi-agent-browser-native)(?:@|$)/u.test(source))
     return true;
   if (source.includes("github.com/fitchmultz/pi-agent-browser-native")) return true;
   if (!source.startsWith(".") && !source.startsWith("/") && !source.startsWith("~")) return false;
-  const expanded =
-    source === "~"
-      ? homedir()
-      : source.startsWith("~/")
-        ? resolve(homedir(), source.slice(2))
-        : source;
-  const candidate = resolve(base, expanded);
+  const candidate = resolve(base, expandHomePath(source));
   const roots = [cwd, resolve(dirname(fileURLToPath(import.meta.url)), "..")];
   return roots.some(
     (root) =>
@@ -287,7 +328,7 @@ function collectConfiguredSources(
   const sources: ConfiguredSource[] = [];
   for (const field of ["packages", "extensions"] as const) {
     const entries = parsed[field];
-    if (!Array.isArray(entries)) continue;
+    if (!isRuntimeArray(entries)) continue;
     entries.forEach((entry, index) => {
       const source = entrySource(entry);
       if (source && sourceMatches(source, cwd, dirname(path)))

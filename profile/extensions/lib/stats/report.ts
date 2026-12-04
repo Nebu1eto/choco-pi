@@ -110,7 +110,7 @@ export function sessionsRoots(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const roots = [resolve(getAgentDir(), "sessions")];
-  const fromEnv = env["PI_CODING_AGENT_SESSION_DIR"];
+  const fromEnv = env.PI_CODING_AGENT_SESSION_DIR;
   const configured = fromEnv !== undefined && fromEnv.length > 0 ? fromEnv : sessionDirSetting;
   if (configured === undefined || configured.length === 0) return roots;
   const normalized = SettingsManager.inMemory({ sessionDir: configured }).getSessionDir();

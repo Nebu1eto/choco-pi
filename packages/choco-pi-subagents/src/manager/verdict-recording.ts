@@ -7,6 +7,10 @@ export function recordsVerdict(mgr: ManagerState, record: AgentRecord): boolean 
   return record.verdictTask !== undefined && isVerdictRole(record.type);
 }
 
+export function resultWithVerdict(result: string | undefined, verdictLine: string): string {
+  return result === undefined ? verdictLine : `${result}\n\n${verdictLine}`;
+}
+
 export function setVerdictScratchResolver(
   mgr: ManagerState,
   resolver: ((rootSessionId: string) => string) | undefined,

@@ -257,7 +257,9 @@ test("agent files: a symlinked or identical duplicate does not warn as shadowing
 
 test("root Agent tool refuses a fresh spawn without model/thinking but not a resume", async (t) => {
   const parent = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => parent.session.dispose());
+  t.after(() => {
+    parent.session.dispose();
+  });
   let spawns = 0;
   t.mock.method(AgentManager.prototype, "spawn", () => {
     spawns += 1;

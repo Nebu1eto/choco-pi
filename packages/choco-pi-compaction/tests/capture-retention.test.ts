@@ -1,24 +1,17 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type JsonObject, type Model } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
   type ExtensionContext,
-  ModelRuntime,
+  type ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { hasMethods } from "../src/guards.ts";
 
@@ -32,6 +25,14 @@ import { BACKGROUND_COMPACTION_PREFERENCES_PROVIDER_SYMBOL } from "../src/prefer
 import { releaseXaiSessionCaptures, xaiCapturesFor } from "../src/xai/capture.ts";
 import { readXaiCompactionMode } from "../src/xai/mode.ts";
 import { textResponse as xaiTextResponse } from "./xai-rig.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  quietCompactionSettings,
+  registerSealedAnthropic,
+  startBoundSession,
+  writeLaneSidecar,
+} from "./bound-session.ts";
 
 const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
 const OAUTH_KEY = "sk-ant-oat01-capture-retention-non-secret-placeholder";
@@ -132,55 +133,36 @@ interface RigOptions {
   readonly anthropicNative?: boolean;
 }
 
-async function createRig(options: RigOptions = {}): Promise<Rig> {
-  const dir = await mkdtemp(join(tmpdir(), "choco-pi-capture-retention-"));
-  const previousAgentDir = process.env[AGENT_DIR_ENV];
-  process.env[AGENT_DIR_ENV] = dir;
-  const sidecar = join(dir, "background-compaction.json");
-  const anthropicNative = options.anthropicNative ?? true;
-  await writeFile(
-    sidecar,
-    JSON.stringify({
-      enabled: true,
-      text: !anthropicNative,
-      anthropicNative,
-      prepareAt: 0.99,
-      hysteresis: 0,
-      reserveTokens: 0,
-      retryBaseMs: 0,
-      cooldownMs: 0,
-      timeoutMs: 20_000,
-      maxOutputTokens: 1_000,
-    }),
-  );
+interface RetentionFetches {
+  readonly lane: { count: number };
+  readonly laneFetch: typeof globalThis.fetch;
+  readonly foregroundFetch: typeof globalThis.fetch;
+  readonly xaiSent: { count: number };
+  readonly xaiFetch: typeof globalThis.fetch;
+}
+
+function retentionFetches(): RetentionFetches {
   const lane = { count: 0 };
-  const laneFetch: typeof globalThis.fetch = async () => {
+  const laneFetch: typeof globalThis.fetch = () => {
     lane.count += 1;
-    return reply(BLOCK, "compaction");
+    return Promise.resolve(reply(BLOCK, "compaction"));
   };
   let foregroundIndex = 0;
-  const foregroundFetch: typeof globalThis.fetch = async () =>
-    reply({ type: "text", text: `RETENTION-ACK-${foregroundIndex++} ${PADDING}` }, "end_turn");
+  const foregroundFetch: typeof globalThis.fetch = () =>
+    Promise.resolve(
+      reply({ type: "text", text: `RETENTION-ACK-${foregroundIndex++} ${PADDING}` }, "end_turn"),
+    );
   const xaiSent = { count: 0 };
-  const xaiFetch: typeof globalThis.fetch = async () => {
+  const xaiFetch: typeof globalThis.fetch = () => {
     xaiSent.count += 1;
-    return xaiTextResponse(`RETENTION-XAI-${xaiSent.count} ${PADDING}`);
+    return Promise.resolve(xaiTextResponse(`RETENTION-XAI-${xaiSent.count} ${PADDING}`));
   };
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
-  runtime.registerProvider("anthropic", {
-    api: "anthropic-messages",
-    apiKey: OAUTH_KEY,
-    models: [MODEL, OTHER_MODEL],
-    streamSimple: () => {
-      throw new Error("unwrapped provider stream used");
-    },
-  });
+  return { lane, laneFetch, foregroundFetch, xaiSent, xaiFetch };
+}
+
+async function retentionRuntime(): Promise<ModelRuntime> {
+  const runtime = await createOfflineModelRuntime();
+  registerSealedAnthropic(runtime, OAUTH_KEY, [MODEL, OTHER_MODEL]);
   runtime.registerProvider("xai", {
     api: "openai-responses",
     apiKey: XAI_KEY,
@@ -189,10 +171,18 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
       throw new Error("unwrapped xAI provider stream used");
     },
   });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  return runtime;
+}
+
+async function createRig(options: RigOptions = {}): Promise<Rig> {
+  const dir = await mkdtemp(join(tmpdir(), "choco-pi-capture-retention-"));
+  const previousAgentDir = process.env[AGENT_DIR_ENV];
+  process.env[AGENT_DIR_ENV] = dir;
+  const anthropicNative = options.anthropicNative ?? true;
+  const sidecar = await writeLaneSidecar(dir, { text: !anthropicNative, anthropicNative });
+  const { lane, laneFetch, foregroundFetch, xaiSent, xaiFetch } = retentionFetches();
+  const runtime = await retentionRuntime();
+  const settings = quietCompactionSettings();
   let latestCtx: ExtensionContext | undefined;
   const extension = (pi: ExtensionAPI): void => {
     pi.on("session_start", (_event, ctx) => {
@@ -200,7 +190,7 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
       ctx.ui.notify = () => undefined;
     });
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => [sidecar],
@@ -213,30 +203,15 @@ async function createRig(options: RigOptions = {}): Promise<Rig> {
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [extension],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model: MODEL,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [extension],
   });
-  await session.bindExtensions({});
   const firstSessionId = manager.getSessionId();
   return {
     session,

@@ -19,6 +19,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { arr, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
+import { requestUrl, settle } from "./test-support.ts";
 
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const isolatedAgentDir = await mkdtemp(join(tmpdir(), "choco-pi-source-check-agent-"));
@@ -30,8 +31,8 @@ process.env.HTTPS_PROXY = "http://fixture-proxy.test:8080";
 process.env.NO_PROXY = "";
 process.env.no_proxy = "";
 await writeFile(
-  join(isolatedAgentDir, "web-search.json"),
-  JSON.stringify({ ssrf: { trustEnvProxy: true } }),
+  join(isolatedAgentDir, "settings.json"),
+  JSON.stringify({ chocoPi: { webSearch: { ssrf: { trustEnvProxy: true } } } }),
 );
 
 const { default: initializeExtension } = await import("../extension.ts");
@@ -157,7 +158,7 @@ async function createSourceCheckHost(t: TestContext): Promise<SourceCheckHost> {
     },
     refreshTools: () => undefined,
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => settle(() => true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => undefined,
   } satisfies ExtensionActions;
@@ -303,24 +304,25 @@ test("source_check executes a successful OpenAI provider response with runtime c
   const previousFetch = globalThis.fetch;
   const previousKey = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = "source-check-test-key";
-  globalThis.fetch = async (input) => {
-    assert.equal(String(input), "https://api.openai.com/v1/responses");
-    return new Response(
-      JSON.stringify({
-        output: [
-          {
-            type: "web_search_call",
-            action: { sources: [{ title: "API docs", url: "https://docs.example.com/api" }] },
-          },
-          {
-            type: "message",
-            content: [{ type: "output_text", text: "The API supports streaming responses." }],
-          },
-        ],
-      }),
-      { status: 200 },
-    );
-  };
+  globalThis.fetch = (input) =>
+    settle(() => {
+      assert.equal(requestUrl(input), "https://api.openai.com/v1/responses");
+      return new Response(
+        JSON.stringify({
+          output: [
+            {
+              type: "web_search_call",
+              action: { sources: [{ title: "API docs", url: "https://docs.example.com/api" }] },
+            },
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "The API supports streaming responses." }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
   try {
     const host = await createSourceCheckHost(t);
     const details = await executeSourceCheck(host, {
@@ -343,11 +345,12 @@ test("source_check stops on cancellation instead of continuing queries", async (
   let calls = 0;
   const controller = new AbortController();
   process.env.OPENAI_API_KEY = "source-check-test-key";
-  globalThis.fetch = async () => {
-    calls++;
-    controller.abort();
-    throw new DOMException("canceled", "AbortError");
-  };
+  globalThis.fetch = () =>
+    settle(() => {
+      calls++;
+      controller.abort();
+      throw new DOMException("canceled", "AbortError");
+    });
   try {
     const host = await createSourceCheckHost(t);
     const details = await executeSourceCheck(
@@ -368,22 +371,23 @@ test("source_check retains a rejected page fetch in the artifact", async (t) => 
   const previousFetch = globalThis.fetch;
   const previousKey = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = "source-check-test-key";
-  globalThis.fetch = async (input) => {
-    if (String(input) === "https://api.openai.com/v1/responses") {
-      return new Response(
-        JSON.stringify({
-          output: [
-            {
-              type: "web_search_call",
-              action: { sources: [{ title: "API docs", url: "https://example.com/api" }] },
-            },
-          ],
-        }),
-        { status: 200 },
-      );
-    }
-    throw new Error("fetch rejected");
-  };
+  globalThis.fetch = (input) =>
+    settle(() => {
+      if (requestUrl(input) === "https://api.openai.com/v1/responses") {
+        return new Response(
+          JSON.stringify({
+            output: [
+              {
+                type: "web_search_call",
+                action: { sources: [{ title: "API docs", url: "https://example.com/api" }] },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error("fetch rejected");
+    });
   try {
     const host = await createSourceCheckHost(t);
     const details = await executeSourceCheck(host, {

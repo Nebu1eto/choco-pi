@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  DefaultResourceLoader,
+  type EventBus,
+  type ExtensionContext,
+  type ExtensionFactory,
+  type Extension,
+  type RegisteredTool,
+} from "@earendil-works/pi-coding-agent";
+import { compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import { runInChildSessionContext } from "../../choco-pi-subagents/src/child-context.ts";
 import {
@@ -9,50 +18,67 @@ import {
   BACKGROUND_WORK_REGISTRY_KEY,
   readBackgroundWork,
 } from "@choco-pi/shared/background-work";
-import { reinterpretHostValue, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isString, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { STOP_CONTROL_PROTOCOL, STOP_CONTROL_REGISTRY_KEY } from "@choco-pi/shared/stop-control";
-import { createShellsExtension, type ShellReminderDetails } from "../src/index.ts";
-import type { ShellManager } from "../src/shell-manager.ts";
+import { createShellsExtension } from "../src/index.ts";
+import { ShellManager } from "../src/shell-manager.ts";
 import {
   DEFAULT_SHELL_REMINDER_INTERVAL_MS,
   nextReminderAt,
   SHELL_REMINDER_TYPE,
   shellReminderIntervalMs,
 } from "../src/shell-reminder.ts";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const managerKey = Symbol.for("choco-pi-shells:manager");
 const packageCwd = resolve(import.meta.dirname, "..");
+const host = createHostFixtures(packageCwd);
 const INTERVAL_MS = 1_000;
 
-interface ContextFixture {
-  cwd: string;
-  hasUI: boolean;
-  mode: "print";
-  sessionManager: { getSessionId(): string; getEntries(): RuntimeValue[] };
-  ui: { notify(message: string, level: string): void };
-}
+const ReminderStreamSchema = obj({ tail: str(), next_offset: finiteNum() }, { open: true });
+const isReminderView = compile(
+  obj(
+    {
+      shell_id: str(),
+      elapsed_ms: finiteNum(),
+      elapsed: str(),
+      command: str(),
+      stdout: ReminderStreamSchema,
+      stderr: ReminderStreamSchema,
+    },
+    { open: true },
+  ),
+).check;
 
-interface ToolFixture {
-  name: string;
-  execute(
-    toolCallId: string,
-    params: Record<string, string>,
-    signal: AbortSignal,
-    onUpdate: () => void,
-    ctx: ContextFixture,
-  ): Promise<{ details: { shellId?: string; error?: string } }>;
-}
+const ReminderOffsetsSchema = obj(
+  { nextOffset: finiteNum(), endOffset: finiteNum() },
+  { open: true },
+);
+const ReminderDetailsSchema = obj(
+  { elapsedMs: finiteNum(), stdout: ReminderOffsetsSchema, stderr: ReminderOffsetsSchema },
+  { open: true },
+);
+const isReminderDetails = compile(ReminderDetailsSchema).check;
+const isToolDetails = compile(
+  obj({ details: obj({ shellId: opt(str()), error: opt(str()) }, { open: true }) }, { open: true }),
+).check;
 
-type Handler = (event: { reason?: string }, ctx: ContextFixture) => Promise<void> | void;
+type ReminderDetailsView = Static<typeof ReminderDetailsSchema>;
+type HostHandler = NonNullable<ReturnType<Extension["handlers"]["get"]>>[number];
 
 interface SentMessage {
-  message: { customType: string; content: string; display: boolean; details: RuntimeValue };
+  message: {
+    customType: string;
+    content: string;
+    display: boolean | undefined;
+    details: RuntimeValue;
+  };
   options?: { deliverAs?: string; triggerTurn?: boolean };
 }
 
 interface Activation {
-  tools: Map<string, ToolFixture>;
-  handlers: Map<string, Handler>;
+  tools: Map<string, RegisteredTool>;
+  handlers: Map<string, HostHandler>;
   events: Array<{ channel: string; payload: RuntimeValue }>;
   messages: SentMessage[];
 }
@@ -95,14 +121,39 @@ class ManualClock {
   }
 }
 
-function context(sessionId: string): ContextFixture {
-  return {
+function context(sessionId: string): ExtensionContext {
+  return host.makeContext({
     cwd: packageCwd,
     hasUI: false,
     mode: "print",
-    sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
-    ui: { notify() {} },
-  };
+    sessionManager: host.makeSessionManager({
+      getSessionId: () => sessionId,
+      getEntries: () => [],
+    }),
+  });
+}
+
+async function loadShells(factory: ExtensionFactory, bus: EventBus) {
+  const loader = new DefaultResourceLoader({
+    cwd: packageCwd,
+    agentDir: packageCwd,
+    eventBus: bus,
+    extensionFactories: [{ name: "shells-reminder-test", factory }],
+    noExtensions: true,
+    disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  const extension = loaded.extensions.find(
+    (entry) => entry.path === "<inline:shells-reminder-test>",
+  );
+  assert.ok(extension);
+  return { extension, runtime: loaded.runtime };
 }
 
 async function activate(child: boolean, clock?: ManualClock): Promise<Activation> {
@@ -112,26 +163,12 @@ async function activate(child: boolean, clock?: ManualClock): Promise<Activation
     events: [],
     messages: [],
   };
-  const fixture = {
-    registerTool(tool: ToolFixture) {
-      activation.tools.set(tool.name, tool);
+  const bus: EventBus = {
+    emit(channel, payload) {
+      activation.events.push({ channel, payload });
     },
-    registerCommand() {},
-    registerMessageRenderer() {},
-    on(event: string, handler: Handler) {
-      activation.handlers.set(event, handler);
-    },
-    events: {
-      emit(channel: string, payload: RuntimeValue) {
-        activation.events.push({ channel, payload });
-      },
-      on() {
-        return () => {};
-      },
-    },
-    appendEntry() {},
-    sendMessage(message: SentMessage["message"], options?: SentMessage["options"]) {
-      activation.messages.push({ message, options });
+    on() {
+      return () => {};
     },
   };
   const factory = createShellsExtension(
@@ -139,8 +176,28 @@ async function activate(child: boolean, clock?: ManualClock): Promise<Activation
       ? {}
       : { reminderIntervalMs: INTERVAL_MS, now: clock.now, scheduleTimer: clock.schedule },
   );
-  const register = async () => factory(reinterpretHostValue<ExtensionAPI>(fixture));
-  await (child ? runInChildSessionContext(register) : register());
+  const { extension, runtime } = await (child
+    ? runInChildSessionContext(() => loadShells(factory, bus))
+    : loadShells(factory, bus));
+  runtime.appendEntry = () => {};
+  runtime.sendMessage = (message, options) => {
+    const content: unknown = message.content;
+    assert.ok(isString(content));
+    activation.messages.push({
+      message: {
+        customType: message.customType,
+        content,
+        display: message.display,
+        details: message.details,
+      },
+      options,
+    });
+  };
+  for (const [name, registered] of extension.tools) activation.tools.set(name, registered);
+  for (const [event, handlers] of extension.handlers) {
+    const handler = handlers.at(-1);
+    if (handler) activation.handlers.set(event, handler);
+  }
   return activation;
 }
 
@@ -161,15 +218,16 @@ async function runTool(
   params: Record<string, string>,
   sessionId: string,
 ): Promise<{ shellId?: string; error?: string }> {
-  const definition = activation.tools.get(name);
-  assert.ok(definition, `missing tool ${name}`);
-  const result = await definition.execute(
+  const registered = activation.tools.get(name);
+  assert.ok(registered, `missing tool ${name}`);
+  const result: unknown = await registered.definition.execute(
     "call-id",
     params,
     new AbortController().signal,
     () => {},
-    context(sessionId),
+    host.makeToolContext(context(sessionId)),
   );
+  assert.ok(isToolDetails(result));
   return result.details;
 }
 
@@ -181,9 +239,9 @@ async function startShell(activation: Activation, command: string, sessionId: st
 }
 
 function manager(): ShellManager {
-  const value: RuntimeValue = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
-  assert.ok(value !== undefined && value !== null);
-  return reinterpretHostValue<ShellManager>(value);
+  const value: unknown = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
+  assert.ok(value instanceof ShellManager);
+  return value;
 }
 
 function startedAt(shellId: string, ownerId: string): number {
@@ -211,9 +269,11 @@ function reminders(activation: Activation): SentMessage[] {
   return activation.messages.filter((sent) => sent.message.customType === SHELL_REMINDER_TYPE);
 }
 
-function reminderDetails(sent: SentMessage | undefined): ShellReminderDetails {
+function reminderDetails(sent: SentMessage | undefined): ReminderDetailsView {
   assert.ok(sent);
-  return reinterpretHostValue<ShellReminderDetails>(sent.message.details);
+  const details = sent.message.details;
+  assert.ok(isReminderDetails(details));
+  return details;
 }
 
 const stopStates = new Map<string, { epoch: number; closed: boolean }>();
@@ -232,9 +292,8 @@ function installStopRegistry(): void {
 }
 
 async function cleanup(): Promise<void> {
-  const value: RuntimeValue = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
-  if (value !== undefined && value !== null)
-    await reinterpretHostValue<ShellManager>(value).dispose();
+  const value: unknown = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
+  if (value instanceof ShellManager) await value.dispose();
   Reflect.deleteProperty(globalThis, managerKey);
   Reflect.deleteProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY);
   Reflect.deleteProperty(globalThis, STOP_CONTROL_REGISTRY_KEY);
@@ -340,9 +399,10 @@ test("long-running shells remind their owner at each interval until they end", a
     assert.match(content, /shell_stop/);
     assert.match(content, /shell_read/);
     assert.match(content, /long-lived service/);
-    const view = JSON.parse(
+    const view: unknown = JSON.parse(
       content.slice("<shell-reminder>".length, content.indexOf("</shell-reminder>")),
     );
+    assert.ok(isReminderView(view));
     assert.equal(view.shell_id, shellId);
     assert.equal(view.elapsed_ms, INTERVAL_MS);
     assert.equal(view.elapsed, "1s");

@@ -74,7 +74,7 @@ const shfmtRunner: RunnerDefinition = {
 
     const diffOutput = result.stdout ?? result.stderr ?? "";
     let line = 1;
-    const lineMatch = diffOutput.match(/^@@\s+-(\d+)/m);
+    const lineMatch = /^@@\s+-(\d+)/m.exec(diffOutput);
     if (lineMatch) line = Number(lineMatch[1]);
 
     const diagnostics: Diagnostic[] = [

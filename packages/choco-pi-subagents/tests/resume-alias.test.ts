@@ -1,59 +1,61 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import test, { type TestContext } from "node:test";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import { formatModelLine } from "../src/invocation-config.ts";
 import { publishTerminalResult } from "../src/result-read.ts";
 import type { AgentRecord } from "../src/types.ts";
-import { createSdkFixture } from "./sdk-fixture.ts";
+import { createSdkFixture, modellessHost, type SdkHost } from "./sdk-fixture.ts";
+import { testModel } from "../../../tests/helpers/host-fixtures.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { makeAssistantMessage } from "./fixtures/messages.ts";
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the exact session slice exercised by resumeAgent.
-  return fixture as T;
-}
+const RESUME_SESSION_POOL_SIZE = 4;
 
-function sessionFixture(): AgentSession {
-  const messages: AgentSession["messages"] = [];
-  return partialFixture<AgentSession>({
-    messages,
-    async prompt(prompt: string) {
-      messages.push(
-        partialFixture<AssistantMessage>({
-          role: "assistant",
-          content: [{ type: "text", text: `reply:${prompt}` }],
-          stopReason: "stop",
-        }),
+async function resumeSession(t: TestContext): Promise<AgentSession> {
+  const { session } = await modellessHost(t);
+  session.prompt = (prompt: string) =>
+    promiseFrom(() => {
+      session.messages.push(
+        makeAssistantMessage({ content: [{ type: "text", text: `reply:${prompt}` }] }),
       );
-    },
-    subscribe: () => () => {},
-    abort: async () => {},
-    clearQueue: () => ({ steering: [], followUp: [] }),
-    dispose: () => {},
-    sessionManager: partialFixture<AgentSession["sessionManager"]>({
-      getSessionId: () => "resume-alias-session",
-    }),
-  });
+    });
+  session.subscribe = () => () => {};
+  session.abort = () => Promise.resolve();
+  session.clearQueue = () => ({ steering: [], followUp: [] });
+  session.dispose = () => {};
+  session.sessionManager.getSessionId = () => "resume-alias-session";
+  return session;
 }
 
-function managerWithResumeRecords(): AgentManager {
+interface ResumeFixture {
+  manager: AgentManager;
+  host: SdkHost;
+}
+
+async function managerWithResumeRecords(t: TestContext): Promise<ResumeFixture> {
+  const host = await modellessHost(t);
+  const sessions = await Promise.all(
+    Array.from({ length: RESUME_SESSION_POOL_SIZE }, () => resumeSession(t)),
+  );
   const manager = new AgentManager(undefined, 8);
   Object.defineProperty(manager, "startAgent", {
     value: (_id: string, record: AgentRecord) => {
+      const session = sessions.shift();
+      assert.ok(session, "the resume session pool is exhausted");
       record.status = "completed";
       record.completedAt = Date.now();
-      record.session = sessionFixture();
+      record.session = session;
       record.sessionFile = `/tmp/${record.id}.jsonl`;
       publishTerminalResult(record);
       record.promise = Promise.resolve("");
     },
   });
-  return manager;
+  return { manager, host };
 }
 
-function spawnCompleted(manager: AgentManager, name: string): string {
-  // SAFETY: managerWithResumeRecords replaces startAgent before this placeholder host is observed.
-  return manager.spawn({} as never, {} as never, "implementer", name, {
+function spawnCompleted({ manager, host }: ResumeFixture, name: string): string {
+  return manager.spawn(host.pi, host.ctx, "implementer", name, {
     description: name,
     name,
     isBackground: false,
@@ -65,10 +67,11 @@ function resolvedLiveId(manager: AgentManager, name: string): string | undefined
   return resolved?.kind === "live" ? resolved.record.id : undefined;
 }
 
-test("successful foreground resume rebinds the alias without changing record identity", async () => {
-  const manager = managerWithResumeRecords();
+test("successful foreground resume rebinds the alias without changing record identity", async (t) => {
+  const fixture = await managerWithResumeRecords(t);
+  const { manager } = fixture;
   try {
-    const id = spawnCompleted(manager, "implementer-medpath-mise");
+    const id = spawnCompleted(fixture, "implementer-medpath-mise");
     const original = manager.getRecord(id);
     assert.ok(original);
     const stableHandle = original.handle;
@@ -99,22 +102,21 @@ test("successful foreground resume rebinds the alias without changing record ide
   }
 });
 
-test("reclaimed record rename moves its own tombstone alias without duplicate resolution", async () => {
-  const manager = managerWithResumeRecords();
+test("reclaimed record rename moves its own tombstone alias without duplicate resolution", async (t) => {
+  const fixture = await managerWithResumeRecords(t);
+  const { manager } = fixture;
   try {
-    const originalId = spawnCompleted(manager, "reclaimed-a");
+    const originalId = spawnCompleted(fixture, "reclaimed-a");
     const original = manager.getRecord(originalId);
     assert.ok(original?.handle && original.alias && original.sessionFile);
     original.completedAt = 0;
-    // SAFETY: This invokes the manager's real age-based eviction seam to retain the resumable tombstone.
-    Object.getPrototypeOf(manager).cleanup.call(manager);
+    manager.cleanup();
 
     const evicted = manager.resolveMention("reclaimed-a");
     assert.equal(evicted?.kind, "tombstone");
     if (evicted?.kind !== "tombstone") assert.fail("expected reclaimed-a tombstone");
 
-    // SAFETY: managerWithResumeRecords replaces startAgent before these placeholder hosts are observed.
-    const reclaimedId = manager.spawn({} as never, {} as never, "implementer", "reopen", {
+    const reclaimedId = manager.spawn(fixture.host.pi, fixture.host.ctx, "implementer", "reopen", {
       description: evicted.entry.description,
       reclaim: { handle: evicted.entry.handle, alias: evicted.entry.alias },
       resumeSessionFile: evicted.entry.sessionFile,
@@ -144,12 +146,13 @@ test("reclaimed record rename moves its own tombstone alias without duplicate re
   }
 });
 
-test("resume alias collisions include live records and tombstones deterministically", async () => {
-  const manager = managerWithResumeRecords();
+test("resume alias collisions include live records and tombstones deterministically", async (t) => {
+  const fixture = await managerWithResumeRecords(t);
+  const { manager } = fixture;
   try {
-    const resumedId = spawnCompleted(manager, "original-name");
-    const liveCollisionId = spawnCompleted(manager, "rename-target");
-    const tombstoneCollisionId = spawnCompleted(manager, "rename-target");
+    const resumedId = spawnCompleted(fixture, "original-name");
+    const liveCollisionId = spawnCompleted(fixture, "rename-target");
+    const tombstoneCollisionId = spawnCompleted(fixture, "rename-target");
     const resumed = manager.getRecord(resumedId);
     const liveCollision = manager.getRecord(liveCollisionId);
     const tombstoneCollision = manager.getRecord(tombstoneCollisionId);
@@ -160,8 +163,7 @@ test("resume alias collisions include live records and tombstones deterministica
     resumed.status = "running";
     liveCollision.status = "running";
     tombstoneCollision.completedAt = 0;
-    // SAFETY: This invokes the manager's real age-based eviction seam to create a retained tombstone.
-    Object.getPrototypeOf(manager).cleanup.call(manager);
+    manager.cleanup();
     resumed.status = "completed";
     liveCollision.status = "completed";
 
@@ -172,10 +174,11 @@ test("resume alias collisions include live records and tombstones deterministica
   }
 });
 
-test("accepted background resume rebinds, while refused resumes preserve the alias", async () => {
-  const manager = managerWithResumeRecords();
+test("accepted background resume rebinds, while refused resumes preserve the alias", async (t) => {
+  const fixture = await managerWithResumeRecords(t);
+  const { manager } = fixture;
   try {
-    const id = spawnCompleted(manager, "background-old");
+    const id = spawnCompleted(fixture, "background-old");
     const record = manager.getRecord(id);
     assert.ok(record);
 
@@ -207,10 +210,11 @@ test("accepted background resume rebinds, while refused resumes preserve the ali
   }
 });
 
-test("resume with the child's current model does not switch; a different one does", async () => {
-  const manager = managerWithResumeRecords();
+test("resume with the child's current model does not switch; a different one does", async (t) => {
+  const fixture = await managerWithResumeRecords(t);
+  const { manager } = fixture;
   try {
-    const id = spawnCompleted(manager, "same-model");
+    const id = spawnCompleted(fixture, "same-model");
     const record = manager.getRecord(id);
     assert.ok(record?.session);
     Object.defineProperty(record.session, "model", {
@@ -218,9 +222,10 @@ test("resume with the child's current model does not switch; a different one doe
     });
     let switches = 0;
     Object.defineProperty(manager, "applyResumeModel", {
-      value: async () => {
-        switches += 1;
-      },
+      value: () =>
+        promiseFrom(() => {
+          switches += 1;
+        }),
     });
 
     const resumed = await manager.resume(id, "same", undefined, { model: "prov/current" });
@@ -235,9 +240,7 @@ test("resume with the child's current model does not switch; a different one doe
 });
 
 test("a model-switching resume refreshes the reported provenance; a same-model resume keeps it", async (t) => {
-  const host = await createSdkFixture();
-  t.after(() => host.session.dispose());
-  const manager = managerWithResumeRecords();
+  const { manager, host } = await managerWithResumeRecords(t);
   try {
     const id = manager.spawn(host.pi, host.ctx, "implementer", "work", {
       description: "work",
@@ -253,11 +256,13 @@ test("a model-switching resume refreshes the reported provenance; a same-model r
     assert.ok(record?.session);
     let live = { provider: "prov", id: "a" };
     Object.defineProperty(record.session, "model", { get: () => live });
+    Object.defineProperty(record.session, "thinkingLevel", { value: "medium" });
     Object.defineProperty(manager, "applyResumeModel", {
-      value: async (_record: AgentRecord, _session: AgentSession, input: string) => {
-        const [provider = "", modelId = ""] = input.split("/");
-        live = { provider, id: modelId };
-      },
+      value: (_record: AgentRecord, _session: AgentSession, input: string) =>
+        promiseFrom(() => {
+          const [provider = "", modelId = ""] = input.split("/");
+          live = { provider, id: modelId };
+        }),
     });
 
     await manager.resume(id, "switch", undefined, { model: "prov/b" });
@@ -286,15 +291,15 @@ test("a model-switching resume refreshes the reported provenance; a same-model r
 
 test("session creation refreshes a fresh spawn's provenance to the thinking the session runs", async (t) => {
   const host = await createSdkFixture();
-  t.after(() => host.session.dispose());
-  const created = partialFixture<AgentSession>({
-    model: partialFixture<NonNullable<AgentSession["model"]>>({ provider: "prov", id: "a" }),
-    thinkingLevel: "off",
-    sessionManager: partialFixture<AgentSession["sessionManager"]>({
-      getSessionFile: () => undefined,
-    }),
-    dispose: () => {},
+  t.after(() => {
+    host.session.dispose();
   });
+  const createdHost = await createSdkFixture(testModel("prov", "a"));
+  const created = createdHost.session;
+  const disposeCreated = created.dispose.bind(created);
+  t.after(disposeCreated);
+  created.sessionManager.getSessionFile = () => undefined;
+  created.dispose = () => {};
   let requestedAtCreation: string | undefined;
   let manager: AgentManager | undefined;
   const runner: AgentManagerRunner = {
@@ -345,7 +350,9 @@ test("session creation refreshes a fresh spawn's provenance to the thinking the 
 
 test("a synchronous start failure reports the created record's id and alias before rethrowing", async (t) => {
   const host = await createSdkFixture();
-  t.after(() => host.session.dispose());
+  t.after(() => {
+    host.session.dispose();
+  });
   const manager = new AgentManager(undefined, 8);
   Object.defineProperty(manager, "startAgent", {
     value: () => {

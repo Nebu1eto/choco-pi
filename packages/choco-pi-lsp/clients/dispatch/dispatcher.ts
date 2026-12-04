@@ -40,6 +40,7 @@ import type {
   RunnerResult,
 } from "./types.ts";
 import { formatDiagnostics } from "./utils/format-utils.ts";
+import { nonEmpty } from "./utils/falsy-fallback.ts";
 
 export class RunnerRegistry implements RunnerRegistryContract {
   private readonly runners = new Map<string, RunnerDefinition>();
@@ -76,28 +77,32 @@ export class RunnerRegistry implements RunnerRegistryContract {
   }
 }
 
-export function normalizeCacheKey(cmd: string): string {
+export function normalizeCacheKey(cmd: string): `session.toolCache.${string}` {
   const normalized = cmd.replace(/\.(cmd|exe)$/i, "").toLowerCase();
   return `session.toolCache.${normalized}`;
 }
 
 const TOOL_PROBE_TIMEOUT_MS = 5000;
 
-function transientRetryKey(command: string): string {
+function toolAvailabilityKey(command: string): `session.toolCache.${string}.available` {
+  return `${normalizeCacheKey(command)}.available`;
+}
+
+function transientRetryKey(command: string): `session.toolCache.${string}.retryAt` {
   return `${normalizeCacheKey(command)}.retryAt`;
 }
 
-function transientAttemptsKey(command: string): string {
+function transientAttemptsKey(command: string): `session.toolCache.${string}.transientAttempts` {
   return `${normalizeCacheKey(command)}.transientAttempts`;
 }
 
 export async function checkToolAvailability(command: string, facts: FactStore): Promise<boolean> {
-  const key = normalizeCacheKey(command);
-  const cached = facts.getSessionFact<boolean>(key);
+  const key = toolAvailabilityKey(command);
+  const cached = facts.getSessionFact(key);
   if (cached !== undefined) {
     return cached;
   }
-  const retryAt = facts.getSessionFact<number>(transientRetryKey(command));
+  const retryAt = facts.getSessionFact(transientRetryKey(command));
   if (retryAt !== undefined && Date.now() < retryAt) return false;
   if (!(await isSpawnableCommand(command))) {
     facts.setSessionFact(key, false);
@@ -138,7 +143,7 @@ export async function checkToolAvailability(command: string, facts: FactStore): 
     });
     let retryAfterMs: number | undefined;
     if (outcome === "transient") {
-      const attempts = (facts.getSessionFact<number>(transientAttemptsKey(command)) ?? 0) + 1;
+      const attempts = (facts.getSessionFact(transientAttemptsKey(command)) ?? 0) + 1;
       facts.setSessionFact(transientAttemptsKey(command), attempts);
       retryAfterMs = transientRetryDelayMs(attempts, cause);
       facts.setSessionFact(transientRetryKey(command), Date.now() + retryAfterMs);
@@ -268,7 +273,7 @@ function dedupeOverlappingDiagnostics(diagnostics: Diagnostic[]): Diagnostic[] {
     const defectClass = d.defectClass ?? classifyDiagnostic(d);
     const line = d.line ?? 1;
     const column = d.column ?? 1;
-    const ruleKey = d.rule || d.id || "unknown";
+    const ruleKey = nonEmpty(d.rule) ?? nonEmpty(d.id) ?? "unknown";
     const key = `${d.filePath}:${line}:${column}:${defectClass}:${ruleKey}`;
     const current = byKey.get(key);
     if (!current) {
@@ -340,7 +345,7 @@ function isUnusedValueDiagnostic(d: Diagnostic): boolean {
   if (raw.includes("no-unused")) return true;
   if (/\b(6133|6192|6196)\b/.test(raw)) return true;
 
-  const rule = String(d.rule ?? "").toLowerCase();
+  const rule = (d.rule ?? "").toLowerCase();
   if (rule.includes("unused")) return true;
 
   const message = d.message.toLowerCase();
@@ -466,11 +471,18 @@ export function clearCoverageNoticeState(): void {
   coverageNoticeSeen.clear();
 }
 
+function slowRunnerMarker(durationMs: number): string {
+  if (durationMs > 500) return " 🔥";
+  return durationMs > 100 ? " ⚡" : "";
+}
+
 export function formatLatencyReport(report: DispatchLatencyReport): string {
   const lines: string[] = [];
   lines.push(`\n═══════════════════════════════════════════════════════════════`);
   lines.push(`📊 DISPATCH LATENCY REPORT: ${report.filePath.split("/").pop()}`);
-  lines.push(`   Kind: ${report.fileKind || "unknown"} | Total: ${report.totalDurationMs}ms`);
+  lines.push(
+    `   Kind: ${nonEmpty(report.fileKind) ?? "unknown"} | Total: ${report.totalDurationMs}ms`,
+  );
   lines.push(`───────────────────────────────────────────────────────────────`);
   lines.push(`Runner                          Duration  Status    Issues  Semantic`);
   lines.push(`───────────────────────────────────────────────────────────────`);
@@ -481,7 +493,7 @@ export function formatLatencyReport(report: DispatchLatencyReport): string {
     const status = r.status.padStart(9);
     const issues = String(r.diagnosticCount).padStart(6);
     const sem = r.semantic.padStart(8);
-    const slowMarker = r.durationMs > 500 ? " 🔥" : r.durationMs > 100 ? " ⚡" : "";
+    const slowMarker = slowRunnerMarker(r.durationMs);
     lines.push(`${name}${dur}${status}${issues}${sem}${slowMarker}`);
   }
 
@@ -511,6 +523,145 @@ interface GroupResult {
   hadBlocker: boolean;
 }
 
+function eligibleRunnerIds(
+  ctx: DispatchContext,
+  group: RunnerGroup,
+  registry: RunnerRegistryContract,
+): string[] {
+  if (!group.filterKinds) return group.runnerIds;
+  return group.runnerIds.filter((id) => {
+    const runner = registry.get(id);
+    return runner && ctx.kind && group.filterKinds?.includes(ctx.kind);
+  });
+}
+
+function recordUnregisteredRunner(
+  ctx: DispatchContext,
+  latencies: RunnerLatency[],
+  runnerId: string,
+  runnerStart: number,
+): void {
+  latencies.push({
+    runnerId,
+    startTime: runnerStart,
+    endTime: Date.now(),
+    durationMs: 0,
+    status: "skipped",
+    diagnosticCount: 0,
+    semantic: "unknown",
+  });
+  logLatency({
+    type: "runner",
+    filePath: ctx.filePath,
+    runnerId,
+    durationMs: 0,
+    status: "not_registered",
+    diagnosticCount: 0,
+    semantic: "unknown",
+  });
+}
+
+function recordPreconditionSkip(
+  ctx: DispatchContext,
+  latencies: RunnerLatency[],
+  runner: RunnerDefinition,
+  runnerStart: number,
+): void {
+  latencies.push({
+    runnerId: runner.id,
+    startTime: runnerStart,
+    endTime: Date.now(),
+    durationMs: Date.now() - runnerStart,
+    status: "when_skipped",
+    diagnosticCount: 0,
+    semantic: runner.id,
+  });
+  logLatency({
+    type: "runner",
+    filePath: ctx.filePath,
+    runnerId: runner.id,
+    durationMs: 0,
+    status: "when_skipped",
+    diagnosticCount: 0,
+    semantic: "when_condition",
+  });
+}
+
+async function passesPrecondition(
+  ctx: DispatchContext,
+  runner: RunnerDefinition,
+  when: NonNullable<RunnerDefinition["when"]>,
+): Promise<boolean> {
+  try {
+    return await when(ctx);
+  } catch (error) {
+    ctx.log(`Runner ${runner.id} precondition failed: ${String(error)}`);
+    return false;
+  }
+}
+
+function runnerFailureMetadata(result: RunnerResult) {
+  if (result.status !== "failed" || !result.failureKind) return undefined;
+  return { failureKind: result.failureKind, failureMessage: result.failureMessage };
+}
+
+function recordRunnerOutcome(
+  ctx: DispatchContext,
+  latencies: RunnerLatency[],
+  runnerId: string,
+  runnerStart: number,
+  result: RunnerResult,
+  semantic: OutputSemantic,
+): void {
+  const runnerEnd = Date.now();
+  const duration = runnerEnd - runnerStart;
+  latencies.push({
+    runnerId,
+    startTime: runnerStart,
+    endTime: runnerEnd,
+    durationMs: duration,
+    status: result.status,
+    diagnosticCount: result.diagnostics.length,
+    semantic: result.semantic ?? semantic,
+  });
+  logLatency({
+    type: "runner",
+    filePath: ctx.filePath,
+    runnerId,
+    startedAt: new Date(runnerStart).toISOString(),
+    durationMs: duration,
+    status: result.status,
+    diagnosticCount: result.diagnostics.length,
+    semantic: result.semantic ?? semantic,
+    diagnostics:
+      result.diagnostics.length > 0
+        ? result.diagnostics.map((d) => ({
+            rule: d.rule,
+            message: d.message.slice(0, 120),
+            line: d.line,
+            semantic: d.semantic,
+          }))
+        : undefined,
+    metadata: runnerFailureMetadata(result),
+  });
+  recordRunner(
+    ctx.filePath,
+    runnerId,
+    result.status,
+    result.diagnostics.length,
+    duration,
+    ctx.writeIndex,
+  );
+}
+
+function isBlockingResult(result: RunnerResult, semantic: OutputSemantic): boolean {
+  const resultSemantic = result.semantic ?? semantic;
+  return (
+    (resultSemantic === "blocking" && result.diagnostics.length > 0) ||
+    result.diagnostics.some((d) => d.semantic === "blocking")
+  );
+}
+
 async function runGroup(
   ctx: DispatchContext,
   group: RunnerGroup,
@@ -520,206 +671,86 @@ async function runGroup(
   const diagnostics: Diagnostic[] = [];
   const latencies: RunnerLatency[] = [];
   let hadBlocker = false;
-
-  const runnerIds = group.filterKinds
-    ? group.runnerIds.filter((id) => {
-        const runner = registry.get(id);
-        return runner && ctx.kind && group.filterKinds?.includes(ctx.kind);
-      })
-    : group.runnerIds;
-
   const semantic = group.semantic ?? "warning";
 
-  for (const runnerId of runnerIds) {
+  for (const runnerId of eligibleRunnerIds(ctx, group, registry)) {
     const runnerStart = Date.now();
     const runner = registry.get(runnerId);
-
     if (!runner) {
-      latencies.push({
-        runnerId,
-        startTime: runnerStart,
-        endTime: Date.now(),
-        durationMs: 0,
-        status: "skipped",
-        diagnosticCount: 0,
-        semantic: "unknown",
-      });
-      logLatency({
-        type: "runner",
-        filePath: ctx.filePath,
-        runnerId,
-        durationMs: 0,
-        status: "not_registered",
-        diagnosticCount: 0,
-        semantic: "unknown",
-      });
+      recordUnregisteredRunner(ctx, latencies, runnerId, runnerStart);
       continue;
     }
 
-    let shouldRun = true;
-    if (runner.when) {
-      try {
-        shouldRun = await runner.when(ctx);
-      } catch (error) {
-        ctx.log(`Runner ${runner.id} precondition failed: ${error}`);
-        shouldRun = false;
-      }
-    }
+    const shouldRun = runner.when ? await passesPrecondition(ctx, runner, runner.when) : true;
     if (!shouldRun) {
-      latencies.push({
-        runnerId,
-        startTime: runnerStart,
-        endTime: Date.now(),
-        durationMs: Date.now() - runnerStart,
-        status: "when_skipped",
-        diagnosticCount: 0,
-        semantic: runner.id,
-      });
-      logLatency({
-        type: "runner",
-        filePath: ctx.filePath,
-        runnerId,
-        durationMs: 0,
-        status: "when_skipped",
-        diagnosticCount: 0,
-        semantic: "when_condition",
-      });
+      recordPreconditionSkip(ctx, latencies, runner, runnerStart);
       continue;
     }
 
     const result = await runRunner(ctx, runner, semantic);
     onRunnerResult?.(runnerId, result);
-    const runnerEnd = Date.now();
-    const duration = runnerEnd - runnerStart;
-
-    latencies.push({
-      runnerId,
-      startTime: runnerStart,
-      endTime: runnerEnd,
-      durationMs: duration,
-      status: result.status,
-      diagnosticCount: result.diagnostics.length,
-      semantic: result.semantic ?? semantic,
-    });
-    logLatency({
-      type: "runner",
-      filePath: ctx.filePath,
-      runnerId,
-      startedAt: new Date(runnerStart).toISOString(),
-      durationMs: duration,
-      status: result.status,
-      diagnosticCount: result.diagnostics.length,
-      semantic: result.semantic ?? semantic,
-      diagnostics:
-        result.diagnostics.length > 0
-          ? result.diagnostics.map((d) => ({
-              rule: d.rule,
-              message: d.message.slice(0, 120),
-              line: d.line,
-              semantic: d.semantic,
-            }))
-          : undefined,
-      metadata:
-        result.status === "failed" && result.failureKind
-          ? {
-              failureKind: result.failureKind,
-              failureMessage: result.failureMessage,
-            }
-          : undefined,
-    });
-    recordRunner(
-      ctx.filePath,
-      runnerId,
-      result.status,
-      result.diagnostics.length,
-      duration,
-      ctx.writeIndex,
-    );
-
+    recordRunnerOutcome(ctx, latencies, runnerId, runnerStart, result, semantic);
     diagnostics.push(...result.diagnostics);
-
-    const resultSemantic = result.semantic ?? semantic;
-    if (
-      (resultSemantic === "blocking" && result.diagnostics.length > 0) ||
-      result.diagnostics.some((d) => d.semantic === "blocking")
-    ) {
-      hadBlocker = true;
-    }
-
-    if (group.mode === "fallback" && result.status === "succeeded") {
-      break;
-    }
+    if (isBlockingResult(result, semantic)) hadBlocker = true;
+    if (group.mode === "fallback" && result.status === "succeeded") break;
   }
 
   return { diagnostics, latencies, hadBlocker };
 }
 
-export async function dispatchForFile(
-  ctx: DispatchContext,
-  groups: RunnerGroup[],
-  registry: RunnerRegistryContract,
-  onRunnerResult?: RunnerResultSink,
-): Promise<DispatchResult> {
-  const _overallStart = Date.now();
-  if (ctx.fileRole === "generated") {
-    return {
-      diagnostics: [],
-      blockers: [],
-      warnings: [],
-      baselineWarningCount: 0,
-      fixed: [],
-      resolvedCount: 0,
-      output: "",
-      blockerOutput: "",
-      hasBlockers: false,
-    };
+function emptyDispatchResult(): DispatchResult {
+  return {
+    diagnostics: [],
+    blockers: [],
+    warnings: [],
+    baselineWarningCount: 0,
+    fixed: [],
+    resolvedCount: 0,
+    output: "",
+    blockerOutput: "",
+    hasBlockers: false,
+  };
+}
+
+interface MergedGroupResults {
+  diagnostics: Diagnostic[];
+  latencies: RunnerLatency[];
+  stopped: boolean;
+}
+
+function mergeGroupResults(groupResults: GroupResult[]): MergedGroupResults {
+  const merged: MergedGroupResults = { diagnostics: [], latencies: [], stopped: false };
+  for (const { diagnostics, latencies, hadBlocker } of groupResults) {
+    merged.latencies.push(...latencies);
+    merged.diagnostics.push(...diagnostics);
+    if (hadBlocker) merged.stopped = true;
   }
-  const allDiagnostics: Diagnostic[] = [];
-  let stopped = false;
-  const runnerLatencies: RunnerLatency[] = [];
+  return merged;
+}
 
-  const allRunnerIds = groups.flatMap((g) => g.runnerIds);
-  logLatency({
-    type: "phase",
-    filePath: ctx.filePath,
-    phase: "dispatch_start",
-    durationMs: 0,
-    metadata: {
-      groupCount: groups.length,
-      kind: ctx.kind,
-      runners: allRunnerIds.join(","),
-    },
-  });
+interface SessionBaselineKeys {
+  absolute: `session.baseline.${string}`;
+  relative: `session.baseline.${string}`;
+}
 
-  const groupResults = await Promise.all(
-    groups.map((group) => runGroup(ctx, group, registry, onRunnerResult)),
-  );
-
+function sessionBaselineKeys(ctx: DispatchContext): SessionBaselineKeys {
   const relativeKey = path.relative(ctx.cwd, ctx.filePath).replace(/\\/g, "/");
-  const baselineAbsKey = `session.baseline.${normalizeMapKey(ctx.filePath)}`;
-  const baselineRelKey = `session.baseline.${normalizeMapKey(relativeKey)}`;
-  const previousBaseline = ctx.deltaMode
-    ? (ctx.facts.getSessionFact<Diagnostic[]>(baselineAbsKey) ??
-      ctx.facts.getSessionFact<Diagnostic[]>(baselineRelKey))
-    : undefined;
-  const baselineWarnings = previousBaseline?.filter(
-    (d) => d.semantic === "warning" || d.semantic === "none",
-  );
-  const baselineWarningCount = baselineWarnings?.length ?? 0;
+  return {
+    absolute: `session.baseline.${normalizeMapKey(ctx.filePath)}`,
+    relative: `session.baseline.${normalizeMapKey(relativeKey)}`,
+  };
+}
 
-  for (const { diagnostics: groupDiags, latencies, hadBlocker } of groupResults) {
-    runnerLatencies.push(...latencies);
+function isWarningLike(d: Diagnostic): boolean {
+  return d.semantic === "warning" || d.semantic === "none";
+}
 
-    allDiagnostics.push(...groupDiags);
-    if (hadBlocker) stopped = true;
-  }
-
-  const dedupedDiagnostics = dedupeOverlappingDiagnostics(allDiagnostics);
-  const fileContent = ctx.facts.getFileFact<string>(ctx.filePath, "file.content") ?? "";
+function createOutputFilter(ctx: DispatchContext): (diags: Diagnostic[]) => Diagnostic[] {
+  const fileContent = ctx.facts.getFileFact(ctx.filePath, "file.content") ?? "";
   const rulePolicy = rulePolicyMapFromConfig(
     loadPiLensProjectConfig(ctx.projectRoot ?? ctx.cwd).rules,
   );
-  const applyOutputFilters = (diags: Diagnostic[]): Diagnostic[] => {
+  return (diags) => {
     const dockerOverlap = suppressTrivyConfigDockerOverlap(diags);
     const overlap = suppressLintOverlapsWithLsp(dockerOverlap);
     const inline = applyInlineSuppressions(overlap, fileContent);
@@ -731,80 +762,41 @@ export async function dispatchForFile(
     );
     return applyRulePolicy(disposition, rulePolicy);
   };
-  let visibleDiagnostics = applyOutputFilters(dedupedDiagnostics);
-  let resolvedCount = 0;
-  if (ctx.deltaMode && previousBaseline) {
-    const filtered = filterDelta(
-      visibleDiagnostics,
-      applyOutputFilters(previousBaseline),
-      (d) => d.id,
-    );
-    visibleDiagnostics = promoteDeltaUnusedToBlockers(filtered.new);
-    resolvedCount = filtered.fixed.length;
-  }
+}
 
-  if (ctx.deltaMode) {
-    ctx.facts.setSessionFact(baselineAbsKey, [...dedupedDiagnostics]);
-    ctx.facts.setSessionFact(baselineRelKey, [...dedupedDiagnostics]);
-  }
+function queueWorklogAppend(ctx: DispatchContext, diagnostics: Diagnostic[], fixed: boolean): void {
+  if (diagnostics.length === 0) return;
+  const worklogIdentity = { model: ctx.telemetryModel, provider: ctx.telemetryProvider };
+  import("../fix-worklog.ts")
+    .then(({ appendToWorklog }) => {
+      appendToWorklog(ctx.cwd, diagnostics, fixed, worklogIdentity);
+    })
+    .catch(() => {});
+}
 
-  const blockers = visibleDiagnostics.filter((d) => d.semantic === "blocking");
-  const warnings = visibleDiagnostics.filter(
-    (d) => d.semantic === "warning" || d.semantic === "none",
-  );
-  const fixedItems = visibleDiagnostics.filter((d) => d.semantic === "fixed");
-
-  const worklogIdentity = {
-    model: ctx.telemetryModel,
-    provider: ctx.telemetryProvider,
-  };
-  if (fixedItems.length > 0) {
-    import("../fix-worklog.ts")
-      .then(({ appendToWorklog }) => {
-        appendToWorklog(ctx.cwd, fixedItems, true, worklogIdentity);
-      })
-      .catch(() => {});
-  }
-  const fixableWarnings = warnings.filter((d) => d.fixable);
-  if (fixableWarnings.length > 0) {
-    import("../fix-worklog.ts")
-      .then(({ appendToWorklog }) => {
-        appendToWorklog(ctx.cwd, fixableWarnings, false, worklogIdentity);
-      })
-      .catch(() => {});
-  }
-
-  const inlineBlockers = blockers;
-  const inlineFixed = fixedItems;
-  const coverageNotice = buildCoverageNotice(ctx, runnerLatencies);
-
-  const blockerOutput = formatDiagnostics(inlineBlockers, "blocking");
-  let output = blockerOutput;
-  output += formatDiagnostics(inlineFixed, "fixed");
-  if (coverageNotice) {
-    output += formatDiagnostics([coverageNotice], "warning", 1);
-    warnings.push(coverageNotice);
-  }
-
+function recordDispatchLatency(
+  ctx: DispatchContext,
+  overallStart: number,
+  merged: MergedGroupResults,
+  counts: { total: number; blockers: number; warnings: number },
+): void {
+  const runnerLatencies = merged.latencies;
   const overallEnd = Date.now();
   const latencyReport: DispatchLatencyReport = {
     filePath: ctx.filePath,
     fileKind: ctx.kind,
-    overallStartMs: _overallStart,
+    overallStartMs: overallStart,
     overallEndMs: overallEnd,
-    totalDurationMs: overallEnd - _overallStart,
+    totalDurationMs: overallEnd - overallStart,
     runners: runnerLatencies,
-    stoppedEarly: stopped,
-    totalDiagnostics: visibleDiagnostics.length,
-    blockers: blockers.length,
-    warnings: warnings.length,
+    stoppedEarly: merged.stopped,
+    totalDiagnostics: counts.total,
+    blockers: counts.blockers,
+    warnings: counts.warnings,
   };
 
   latencyReports.push(latencyReport);
-
-  if (latencyReports.length > 100) {
-    latencyReports.shift();
-  }
+  if (latencyReports.length > 100) latencyReports.shift();
 
   const sumMs = runnerLatencies.reduce((s, r) => s + r.durationMs, 0);
   const wallClockMs = latencyReport.totalDurationMs;
@@ -823,18 +815,102 @@ export async function dispatchForFile(
         duration: r.durationMs,
         status: r.status,
       })),
-      totalDiagnostics: visibleDiagnostics.length,
-      blockers: blockers.length,
+      totalDiagnostics: counts.total,
+      blockers: counts.blockers,
+    },
+  });
+}
+
+interface VisibleDiagnostics {
+  diagnostics: Diagnostic[];
+  resolvedCount: number;
+  baselineWarningCount: number;
+}
+
+function applySessionBaseline(
+  ctx: DispatchContext,
+  dedupedDiagnostics: Diagnostic[],
+): VisibleDiagnostics {
+  const keys = sessionBaselineKeys(ctx);
+  const previousBaseline = ctx.deltaMode
+    ? (ctx.facts.getSessionFact(keys.absolute) ?? ctx.facts.getSessionFact(keys.relative))
+    : undefined;
+  const baselineWarningCount = previousBaseline?.filter(isWarningLike).length ?? 0;
+
+  const applyOutputFilters = createOutputFilter(ctx);
+  let diagnostics = applyOutputFilters(dedupedDiagnostics);
+  let resolvedCount = 0;
+  if (ctx.deltaMode && previousBaseline) {
+    const filtered = filterDelta(diagnostics, applyOutputFilters(previousBaseline), (d) => d.id);
+    diagnostics = promoteDeltaUnusedToBlockers(filtered.new);
+    resolvedCount = filtered.fixed.length;
+  }
+
+  if (ctx.deltaMode) {
+    ctx.facts.setSessionFact(keys.absolute, [...dedupedDiagnostics]);
+    ctx.facts.setSessionFact(keys.relative, [...dedupedDiagnostics]);
+  }
+  return { diagnostics, resolvedCount, baselineWarningCount };
+}
+
+export async function dispatchForFile(
+  ctx: DispatchContext,
+  groups: RunnerGroup[],
+  registry: RunnerRegistryContract,
+  onRunnerResult?: RunnerResultSink,
+): Promise<DispatchResult> {
+  const overallStart = Date.now();
+  if (ctx.fileRole === "generated") return emptyDispatchResult();
+
+  logLatency({
+    type: "phase",
+    filePath: ctx.filePath,
+    phase: "dispatch_start",
+    durationMs: 0,
+    metadata: {
+      groupCount: groups.length,
+      kind: ctx.kind,
+      runners: groups.flatMap((g) => g.runnerIds).join(","),
     },
   });
 
+  const groupResults = await Promise.all(
+    groups.map((group) => runGroup(ctx, group, registry, onRunnerResult)),
+  );
+  const merged = mergeGroupResults(groupResults);
+  const visible = applySessionBaseline(ctx, dedupeOverlappingDiagnostics(merged.diagnostics));
+
+  const blockers = visible.diagnostics.filter((d) => d.semantic === "blocking");
+  const warnings = visible.diagnostics.filter(isWarningLike);
+  const fixedItems = visible.diagnostics.filter((d) => d.semantic === "fixed");
+  queueWorklogAppend(ctx, fixedItems, true);
+  queueWorklogAppend(
+    ctx,
+    warnings.filter((d) => d.fixable),
+    false,
+  );
+
+  const coverageNotice = buildCoverageNotice(ctx, merged.latencies);
+  const blockerOutput = formatDiagnostics(blockers, "blocking");
+  let output = blockerOutput + formatDiagnostics(fixedItems, "fixed");
+  if (coverageNotice) {
+    output += formatDiagnostics([coverageNotice], "warning", 1);
+    warnings.push(coverageNotice);
+  }
+
+  recordDispatchLatency(ctx, overallStart, merged, {
+    total: visible.diagnostics.length,
+    blockers: blockers.length,
+    warnings: warnings.length,
+  });
+
   return {
-    diagnostics: visibleDiagnostics,
+    diagnostics: visible.diagnostics,
     blockers,
     warnings,
-    baselineWarningCount,
+    baselineWarningCount: visible.baselineWarningCount,
     fixed: fixedItems,
-    resolvedCount,
+    resolvedCount: visible.resolvedCount,
     output,
     blockerOutput,
     hasBlockers: blockers.length > 0,
@@ -868,7 +944,7 @@ function normalizeDiagnosticFilePath(ctx: DispatchContext, rawPath?: string): st
     return resolveRunnerPath(ctx.cwd, ctx.filePath);
   }
 
-  return resolveRunnerPath(ctx.cwd, rawPath || ctx.filePath);
+  return resolveRunnerPath(ctx.cwd, nonEmpty(rawPath) ?? ctx.filePath);
 }
 
 async function runRunner(
@@ -880,12 +956,13 @@ async function runRunner(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
-      runner.run(ctx).finally(() => clearTimeout(timer)),
+      runner.run(ctx).finally(() => {
+        clearTimeout(timer);
+      }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`Runner ${runner.id} timed out after ${timeoutMs}ms`)),
-          timeoutMs,
-        );
+        timer = setTimeout(() => {
+          reject(new Error(`Runner ${runner.id} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
       }),
     ]);
 
@@ -901,7 +978,7 @@ async function runRunner(
     };
   } catch (error) {
     clearTimeout(timer);
-    ctx.log(`Runner ${runner.id} failed: ${error}`);
+    ctx.log(`Runner ${runner.id} failed: ${String(error)}`);
     const message = error instanceof Error ? error.message : String(error);
     return {
       status: "failed",

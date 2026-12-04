@@ -22,7 +22,9 @@ export class WatchedFilesQueue {
   enqueue(uri: string, type: number): void {
     this.pending.set(uri, type);
     if (this.timer) return;
-    this.timer = setTimeout(() => this.flush(), this.debounceMs);
+    this.timer = setTimeout(() => {
+      this.flush();
+    }, this.debounceMs);
     this.timer.unref?.();
   }
 

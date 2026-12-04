@@ -57,19 +57,21 @@ const TEST_BACKGROUNDS = {
   toolErrorBg: "\u001b[48;2;56;20;20m",
 } satisfies Record<DiffStyleBackground, string>;
 
+const FG_SGR_CODES = new Map<string, number>([
+  ["toolDiffAdded", 32],
+  ["toolDiffRemoved", 31],
+]);
+
+const FG_TRUECOLOR = new Map<string, string>([
+  ["toolDiffAdded", "\u001b[38;2;100;220;100m"],
+  ["toolDiffRemoved", "\u001b[38;2;230;100;100m"],
+]);
+
 const testStyler: DiffStyler = {
-  fg: (color, text) => {
-    const code = color === "toolDiffAdded" ? 32 : color === "toolDiffRemoved" ? 31 : 36;
-    return `\u001b[${code}m${text}\u001b[39m`;
-  },
+  fg: (color, text) => `\u001b[${FG_SGR_CODES.get(color) ?? 36}m${text}\u001b[39m`,
   bg: (color, text) => `${TEST_BACKGROUNDS[color]}${text}\u001b[49m`,
   inverse: (text) => `\u001b[7m${text}\u001b[27m`,
-  getFgAnsi: (color) =>
-    color === "toolDiffAdded"
-      ? "\u001b[38;2;100;220;100m"
-      : color === "toolDiffRemoved"
-        ? "\u001b[38;2;230;100;100m"
-        : "\u001b[38;2;180;180;180m",
+  getFgAnsi: (color) => FG_TRUECOLOR.get(color) ?? "\u001b[38;2;180;180;180m",
   getBgAnsi: (color) => TEST_BACKGROUNDS[color],
   getColorMode: () => "truecolor",
 };
@@ -95,6 +97,33 @@ const ESCAPE_SEQUENCE = new RegExp(String.raw`\u001b`);
 
 type BackgroundScan = { columns: string[]; final: string };
 
+function sgrValues(parameters: string): number[] {
+  return parameters === "" ? [0] : parameters.split(";").map(Number);
+}
+
+function backgroundAfterSgr(active: string, values: readonly number[]): string {
+  let background = active;
+  for (let parameter = 0; parameter < values.length; parameter += 1) {
+    const value = values[parameter];
+    if (value === 0 || value === 49) {
+      background = "default";
+      continue;
+    }
+    if (value !== 38 && value !== 48) continue;
+    const colorKind = values[parameter + 1];
+    if (colorKind === 2) {
+      if (value === 48) {
+        background = `rgb:${values[parameter + 2]},${values[parameter + 3]},${values[parameter + 4]}`;
+      }
+      parameter += 4;
+    } else if (colorKind === 5) {
+      if (value === 48) background = `ansi256:${values[parameter + 2]}`;
+      parameter += 2;
+    }
+  }
+  return background;
+}
+
 function scanBackgrounds(line: string): BackgroundScan {
   const columns: string[] = [];
   let active = "default";
@@ -103,22 +132,7 @@ function scanBackgrounds(line: string): BackgroundScan {
     if (line[index] === "\u001b") {
       const match = line.slice(index).match(ANSI_AT_START);
       assert.ok(match, `partial escape in ${JSON.stringify(line)}`);
-      if (match[2] === "m") {
-        const values = match[1] === "" ? [0] : match[1]!.split(";").map(Number);
-        for (let parameter = 0; parameter < values.length; parameter += 1) {
-          const value = values[parameter];
-          if (value === 0 || value === 49) active = "default";
-          else if ((value === 38 || value === 48) && values[parameter + 1] === 2) {
-            if (value === 48) {
-              active = `rgb:${values[parameter + 2]},${values[parameter + 3]},${values[parameter + 4]}`;
-            }
-            parameter += 4;
-          } else if ((value === 38 || value === 48) && values[parameter + 1] === 5) {
-            if (value === 48) active = `ansi256:${values[parameter + 2]}`;
-            parameter += 2;
-          }
-        }
-      }
+      if (match[2] === "m") active = backgroundAfterSgr(active, sgrValues(match[1]));
       index += match[0].length;
       continue;
     }
@@ -174,8 +188,8 @@ test("a minimal styler renders the complete diff without optional color capabili
   };
   const rendered = renderDiffFile(file, options(), minimalStyler);
   assert.equal(rendered.length, 6);
-  assert.match(rendered[3]!, /^2   │ -   return colour/);
-  assert.match(rendered[4]!, /^  2 │ \+   return color/);
+  assert.match(rendered[3], /^2   │ -   return colour/);
+  assert.match(rendered[4], /^  2 │ \+   return color/);
   for (const line of rendered) {
     assertNoPartialEscape(line);
     assert.doesNotMatch(line, ESCAPE_SEQUENCE);
@@ -210,7 +224,7 @@ test("unified additions and removals fill the render width and emphasize changed
   const width = 48;
   const rendered = renderDiffFile(file, options({ width }), testStyler);
   for (const lineIndex of [3, 4]) {
-    const scan = scanBackgrounds(rendered[lineIndex]!);
+    const scan = scanBackgrounds(rendered[lineIndex]);
     assert.equal(scan.columns.length, width);
     assert.equal(scan.columns.includes("default"), false);
     assert.ok(new Set(scan.columns).size >= 2, "changed span should use a stronger background");
@@ -223,7 +237,7 @@ test("split additions and removals fill their own columns, not the divider", () 
   const leftWidth = Math.floor((width - 3) / 2);
   const rightWidth = width - 3 - leftWidth;
   const rendered = renderDiffFile(file, options({ mode: "split", width }), testStyler);
-  const scan = scanBackgrounds(rendered[3]!);
+  const scan = scanBackgrounds(rendered[3]);
   assert.equal(scan.columns.length, width);
   assert.equal(scan.columns.slice(0, leftWidth).includes("default"), false);
   assert.deepEqual(scan.columns.slice(leftWidth, leftWidth + 3), ["default", "default", "default"]);
@@ -247,7 +261,7 @@ test("line backgrounds resume after syntax highlighting resets", () => {
       );
   const rendered = renderDiffFile(file, options({ highlight, width: 52 }), testStyler);
   for (const lineIndex of [3, 4]) {
-    const scan = scanBackgrounds(rendered[lineIndex]!);
+    const scan = scanBackgrounds(rendered[lineIndex]);
     assert.equal(scan.columns.length, 52);
     assert.equal(scan.columns.includes("default"), false);
     assert.equal(scan.final, "default");

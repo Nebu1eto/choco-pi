@@ -130,6 +130,12 @@ interface NestedCalls {
 type MessageEntry = Extract<SessionEntry, { type: "message" }>;
 type ToolResultEntryMessage = Extract<MessageEntry["message"], { role: "toolResult" }>;
 
+const NESTED_CALL_STATUS_BY_TRACE_STATUS = {
+  done: "ok",
+  running: "unfinished",
+  error: "error",
+} as const satisfies Record<(typeof CODE_MODE_TRACE_STATUSES)[number], NestedCall["status"]>;
+
 function nestedCallsOf(message: ToolResultEntryMessage): NestedCalls | undefined {
   const details = message.details;
   if (isCodeModeDetails(details) && details.traces) {
@@ -137,8 +143,7 @@ function nestedCallsOf(message: ToolResultEntryMessage): NestedCalls | undefined
       calls: details.traces.map((trace) => ({
         name: trace.name,
         args: trace.input,
-        status:
-          trace.status === "done" ? "ok" : trace.status === "running" ? "unfinished" : "error",
+        status: NESTED_CALL_STATUS_BY_TRACE_STATUS[trace.status],
         error: trace.error,
       })),
       dropped: details.droppedTraceCount ?? 0,

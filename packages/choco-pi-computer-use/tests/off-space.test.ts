@@ -5,7 +5,7 @@ import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { UiAction } from "../src/contract.ts";
-import { isJsonObject, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../src/json.ts";
 import type { ComputerUsePlatformBackend } from "../src/platform/types.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import {
@@ -90,7 +90,7 @@ function wireBackend(): ComputerUsePlatformBackend {
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
   };
 }
 
@@ -99,7 +99,7 @@ function textOf<T>(result: AgentToolResult<T>): string {
 }
 
 function detailsOf<T>(result: AgentToolResult<T>): JsonObject {
-  const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(result.details));
   assert.ok(isJsonObject(parsed));
   return parsed;
 }
@@ -125,7 +125,7 @@ async function rejection<T>(promise: Promise<T>): Promise<Error> {
     assert.ok(error instanceof Error, "the call rejects with an Error");
     return error;
   }
-  assert.fail("expected the call to reject");
+  return assert.fail("expected the call to reject");
 }
 
 interface Session {
@@ -157,11 +157,11 @@ async function withSession(
     await body({
       fake: started,
       find: async () =>
-        await bridge.executeFind("find", { app: FAKE_APP.appName }, signal, undefined, ctx),
+        bridge.executeFind("find", { app: FAKE_APP.appName }, signal, undefined, ctx),
       observe: async () =>
-        await bridge.executeObserve("observe", { root: "@r1" }, signal, undefined, ctx),
+        bridge.executeObserve("observe", { root: "@r1" }, signal, undefined, ctx),
       act: async (stateId, actions) =>
-        await bridge.executeAct("act", { stateId, actions }, signal, undefined, ctx),
+        bridge.executeAct("act", { stateId, actions }, signal, undefined, ctx),
     });
   } finally {
     await bridge.shutdownComputerUseSession();
@@ -205,7 +205,7 @@ test("an off-Space window the app exposed is listed off_space, observed and pres
     assert.match(textOf(acted), /without switching Spaces, and no discovery activation was used/);
     const acts = session.fake.requests.filter((request) => request.cmd === "act");
     assert.equal(acts.length, 1);
-    assert.equal(acts[0]!.policy, "background");
+    assert.equal(acts[0].policy, "background");
     assert.equal(session.fake.offSpaceDiscoveries(), 0);
   });
 });
@@ -240,7 +240,7 @@ test("background_delivery extended observes a never-shown off-Space window after
       assert.equal(field(details, "off_space").discovery_activation, true);
       assert.match(textOf(observed), /after a one-time discovery activation/);
       const looks = session.fake.requests.filter((request) => request.cmd === "look");
-      assert.equal(looks[0]!.backgroundDelivery, "extended");
+      assert.equal(looks[0].backgroundDelivery, "extended");
       const again = detailsOf(await session.observe());
       assert.equal(field(again, "off_space").discovery_activation, false);
       assert.equal(session.fake.offSpaceDiscoveries(), 1);
@@ -310,8 +310,9 @@ test("a foreground grant is not used for an off-Space window: no foreground act 
         assert.equal(act.foregroundGrant, undefined);
       }
       assert.equal(
-        session.fake.requests.filter((request) =>
-          ["focusWindow", "restoreUserFocus"].includes(String(request.cmd)),
+        session.fake.requests.filter(
+          (request) =>
+            isString(request.cmd) && ["focusWindow", "restoreUserFocus"].includes(request.cmd),
         ).length,
         0,
       );
@@ -344,7 +345,6 @@ test("the helper's off_space_foreground refusal reaches the client with its code
     assert.equal(error.code, "off_space_foreground");
     assert.equal(error.effectPossible, false);
     assert.match(error.message, /switch the user's Space/);
-    void session;
   });
 });
 

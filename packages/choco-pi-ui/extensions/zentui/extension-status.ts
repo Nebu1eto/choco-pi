@@ -23,7 +23,9 @@ const safeSgrPattern = new RegExp(String.raw`\x1b\[[0-9;:]*m`, "g");
 const sgrPlaceholderPattern = /__ZENTUI_SGR_(\d+)__/g;
 
 function compareKeys(a: ExtensionStatusSegment, b: ExtensionStatusSegment): number {
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  if (a.key < b.key) return -1;
+  if (a.key > b.key) return 1;
+  return 0;
 }
 
 function normalizeStatusWhitespace(value: string): string {

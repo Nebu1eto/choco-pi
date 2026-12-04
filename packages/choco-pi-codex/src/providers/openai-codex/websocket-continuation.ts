@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import { compile, obj, oneOf, str } from "@earendil-works/pi-schema";
 import type {
@@ -61,7 +62,7 @@ function canonicalResponseValue(value: ProtocolPropertyValue): ProtocolPropertyV
     if (key === "internal_chat_message_metadata_passthrough") continue;
     if (
       key === "logprobs" &&
-      value["type"] === "output_text" &&
+      value.type === "output_text" &&
       Array.isArray(value[key]) &&
       value[key].length === 0
     )
@@ -69,7 +70,7 @@ function canonicalResponseValue(value: ProtocolPropertyValue): ProtocolPropertyV
     if (
       key === "status" &&
       value[key] === "completed" &&
-      (value["type"] === "function_call" || value["type"] === "custom_tool_call")
+      (value.type === "function_call" || value.type === "custom_tool_call")
     )
       continue;
     canonical[key] = canonicalResponseValue(value[key]);
@@ -87,11 +88,11 @@ function requestBodiesMatchExceptInput(a: ResponsesBody, b: ResponsesBody): bool
   return responsesValuesEqual(left, right);
 }
 
-function getFunctionCallId<T>(item: T): string | undefined {
+function getFunctionCallId(item: BoundaryValue): string | undefined {
   return functionCallValidator.check(item) ? item.call_id : undefined;
 }
 
-function getFunctionCallOutputId<T>(item: T): string | undefined {
+function getFunctionCallOutputId(item: BoundaryValue): string | undefined {
   return functionCallOutputValidator.check(item) ? item.call_id : undefined;
 }
 
@@ -105,7 +106,7 @@ function getPendingToolOutputDelta(
   if (pendingCallIds.length === 0) return undefined;
 
   const pending = new Set(pendingCallIds);
-  const currentInput = body.input ?? [];
+  const currentInput = body.input;
   let firstOutputIndex: number | undefined;
   for (const [index, item] of currentInput.entries()) {
     const callId = getFunctionCallOutputId(item);
@@ -132,11 +133,8 @@ function getCachedWebSocketInputDelta(
     return { decision: "body_mismatch" };
   }
 
-  const currentInput = body.input ?? [];
-  const baseline = [
-    ...(continuation.lastRequestBody.input ?? []),
-    ...continuation.lastResponseItems,
-  ];
+  const currentInput = body.input;
+  const baseline = [...continuation.lastRequestBody.input, ...continuation.lastResponseItems];
   if (currentInput.length < baseline.length) {
     return { decision: "input_shorter_than_baseline" };
   }

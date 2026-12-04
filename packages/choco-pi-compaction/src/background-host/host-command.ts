@@ -1,5 +1,5 @@
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
-import { hasMethods, isRecord, isString, readProperty } from "../guards.ts";
+import { hasMethods, isRuntimeRecord, isString, readProperty } from "../guards.ts";
 
 const BRIDGE_SYMBOL: unique symbol = Symbol.for("choco-pi:compaction-compact-command-bridge");
 
@@ -25,17 +25,27 @@ interface CompactCommandPrototype {
 
 function isCompactCommandHost<T>(value: T): value is T & CompactCommandHost {
   const session = readProperty(value, "session");
-  return isRecord(value) && isRecord(session) && isString(readProperty(session, "sessionId"));
+  return (
+    isRuntimeRecord(value) &&
+    isRuntimeRecord(session) &&
+    isString(readProperty(session, "sessionId"))
+  );
 }
 
 function isBridge<T>(value: T): value is T & CompactCommandBridge {
   return hasMethods(value, ["original"]) && readProperty(value, "defers") instanceof Set;
 }
 
+function isCompactCommandPrototype<T>(value: T): value is T & CompactCommandPrototype {
+  return hasMethods(value, ["handleCompactCommand"]);
+}
+
 function hostPrototype(): CompactCommandPrototype {
   const prototype: object = InteractiveMode.prototype;
-  // SAFETY: the host declares `handleCompactCommand` privately with this signature.
-  return prototype as CompactCommandPrototype;
+  if (!isCompactCommandPrototype(prototype)) {
+    throw new Error("InteractiveMode.handleCompactCommand is unavailable");
+  }
+  return prototype;
 }
 
 function readBridge(): CompactCommandBridge | undefined {

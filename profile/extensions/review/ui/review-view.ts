@@ -83,29 +83,36 @@ type ReviewComponent = {
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 };
 
-function mountReviewView(
-  session: ReviewSession,
-  tui: TUI,
-  theme: Theme,
-  done: (result: ReviewViewResult | undefined) => void,
-): ReviewComponent {
-  const { options } = session;
-  session.terminalRows = tui.terminal.rows;
-  const styler = paneStyler(session, theme);
-  const actions: PaneActions = {
-    unfocus: () => leave(ctx),
-    close: () => leave(ctx),
+function reviewPaneActions(tui: TUI, context: () => ReviewContext): PaneActions {
+  return {
+    unfocus: () => {
+      leave(context());
+    },
+    close: () => {
+      leave(context());
+    },
     resizeBy: () => {},
     refresh: () => {
-      void refresh(ctx, "manual");
+      void refresh(context(), "manual");
     },
-    requestRender: () => tui.requestRender(),
+    requestRender: () => {
+      tui.requestRender();
+    },
     isToggleKey: () => false,
     isFocusKey: () => false,
-    copy: (target) => copySelection(ctx, target),
+    copy: (target) => {
+      copySelection(context(), target);
+    },
   };
+}
 
-  const changes = new ChangesView({
+function reviewChangesView(
+  session: ReviewSession,
+  styler: ReturnType<typeof paneStyler>,
+  actions: PaneActions,
+  context: () => ReviewContext,
+): ChangesView {
+  return new ChangesView({
     store: session.store,
     styler,
     actions,
@@ -116,38 +123,22 @@ function mountReviewView(
     keys: REVIEW_KEYS,
     title: "Review",
     cursor: "line",
-    fileOrder: (files) => riskOrder(ctx, files),
-    rowBadges: (path) => riskBadges(ctx, path),
-    foldReason: (hunkId) => foldReason(ctx, hunkId),
+    fileOrder: (files) => riskOrder(context(), files),
+    rowBadges: (path) => riskBadges(context(), path),
+    foldReason: (hunkId) => foldReason(context(), hunkId),
     reviewedHunks: () => new Set(session.record.cursor.reviewedHunkIds),
     mode: () => session.mode,
     search: (query) => changedLineMatches(session.store.model().files, query),
     expandContext: (hunk) => hunkWithExpandedContext(hunk, session.expansions.get(hunk.id)),
-    annotations: (path, hunks, width) => annotations(ctx, path, hunks, width),
-    fileTrailer: (path, hunks, width) => fileTrailer(ctx, path, hunks, width),
-    rowDetails: (path, expanded) => rowDetails(ctx, path, expanded),
-    trailer: (width) => trailer(ctx, width),
+    annotations: (path, hunks, width) => annotations(context(), path, hunks, width),
+    fileTrailer: (path, hunks, width) => fileTrailer(context(), path, hunks, width),
+    rowDetails: (path, expanded) => rowDetails(context(), path, expanded),
+    trailer: (width) => trailer(context(), width),
   });
-  session.view = changes;
-  session.repaint = () => tui.requestRender();
+}
 
-  const editorTheme = reviewEditorTheme(theme);
-  const commentInput = new ReviewInput(tui, editorTheme, { root: options.reviewRoot });
-  const chatCommands = createChatCommands(session);
-  const chatInput = new ReviewInput(tui, editorTheme, {
-    root: options.reviewRoot,
-    commands: chatCommands,
-  });
-
-  const ctx: ReviewContext = Object.assign(session, {
-    tui,
-    theme,
-    done,
-    styler,
-    changes,
-    commentInput,
-    chatInput,
-    chatCommands,
+function initialViewState(session: ReviewSession) {
+  return {
     busy: false,
     phase: { kind: "open" } as const,
     tokens: 0,
@@ -168,7 +159,10 @@ function mountReviewView(
     chatScrollOffset: 0,
     contextRestore: 0,
     renderFailure: undefined,
-  });
+  };
+}
+
+function wireReviewControls(ctx: ReviewContext): void {
   const scroller: PaneScroller = {
     top: () => ctx.scrollTop,
     viewportHeight: () => ctx.lastBodyHeight,
@@ -179,10 +173,17 @@ function mountReviewView(
       ctx.scrollTop = Math.max(0, ctx.scrollTop + lines);
     },
   };
-  changes.attachScroller(scroller);
-  commentInput.onSubmit = (body) => submitComment(ctx, body);
-  chatInput.onSubmit = (question) => submitChat(ctx, question);
+  ctx.changes.attachScroller(scroller);
+  ctx.commentInput.onSubmit = (body) => {
+    submitComment(ctx, body);
+  };
+  ctx.chatInput.onSubmit = (question) => {
+    submitChat(ctx, question);
+  };
+}
 
+function startReviewView(session: ReviewSession, ctx: ReviewContext): void {
+  const { tui } = ctx;
   followComments(ctx);
   restoreCommentContext(ctx);
   session.afterWork = () => {
@@ -198,9 +199,47 @@ function mountReviewView(
     tui.requestRender();
   });
   void reloadFindings(ctx);
-  return guardedComponent(ctx);
 }
 
+function mountReviewView(
+  session: ReviewSession,
+  tui: TUI,
+  theme: Theme,
+  done: (result: ReviewViewResult | undefined) => void,
+): ReviewComponent {
+  const { options } = session;
+  session.terminalRows = tui.terminal.rows;
+  const styler = paneStyler(session, theme);
+  const context = (): ReviewContext => ctx;
+  const changes = reviewChangesView(session, styler, reviewPaneActions(tui, context), context);
+  session.view = changes;
+  session.repaint = () => {
+    tui.requestRender();
+  };
+
+  const editorTheme = reviewEditorTheme(theme);
+  const commentInput = new ReviewInput(tui, editorTheme, { root: options.reviewRoot });
+  const chatCommands = createChatCommands(session);
+  const chatInput = new ReviewInput(tui, editorTheme, {
+    root: options.reviewRoot,
+    commands: chatCommands,
+  });
+
+  const ctx: ReviewContext = Object.assign(session, {
+    tui,
+    theme,
+    done,
+    styler,
+    changes,
+    commentInput,
+    chatInput,
+    chatCommands,
+    ...initialViewState(session),
+  });
+  wireReviewControls(ctx);
+  startReviewView(session, ctx);
+  return guardedComponent(ctx);
+}
 function guardedComponent(ctx: ReviewContext): ReviewComponent {
   const invalidate = () => {
     ctx.changes.invalidate();

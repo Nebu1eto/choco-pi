@@ -113,9 +113,15 @@ export function createCoordinator(deps: CoordinatorDependencies): CoordinatorHan
     ownerGeneration: state.ownerGeneration,
     requestPreparation: (request = { trigger: "threshold" }) =>
       Promise.resolve(requestPreparation(state, request)),
-    cancel: (reason = "canceled") => finishCurrent(state, "canceled", reason),
-    invalidate: (reason) => invalidate(state, reason),
-    setEnabled: (value) => setEnabled(state, value),
+    cancel: (reason = "canceled") => {
+      finishCurrent(state, "canceled", reason);
+    },
+    invalidate: (reason) => {
+      invalidate(state, reason);
+    },
+    setEnabled: (value) => {
+      setEnabled(state, value);
+    },
     status: () => status(state),
     arbitrateHostCompaction: (event = { reason: "threshold" }) => arbitrate(state, event),
     arbitrateManualCompact: (customInstructions) =>
@@ -126,6 +132,8 @@ export function createCoordinator(deps: CoordinatorDependencies): CoordinatorHan
     recover: (records) => containStaleOwner(state, () => recoverNewestFirst(state, records), false),
     registerConsumer: (consumer) => registerById(state.consumers, consumer),
     registerParticipant: (participant) => registerById(state.participants, participant),
-    dispose: () => dispose(state),
+    dispose: () => {
+      dispose(state);
+    },
   };
 }

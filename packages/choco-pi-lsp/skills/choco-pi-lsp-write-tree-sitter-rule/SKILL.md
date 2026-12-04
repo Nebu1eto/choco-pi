@@ -96,10 +96,11 @@ predicates:
    it may not compile under the WASM grammar — prefer the child form.
 
 ❌ The bundled WASM grammar ≠ the playground / @ast-grep/napi grammar (version skew)
-   Real example: WASM tree-sitter-typescript wraps the for-loop condition in an
-   `expression_statement` and exposes NO `condition:` field:
-     (for_statement condition: (binary_expression ...))   ← 0 matches (no such field)
-     (for_statement (expression_statement (binary_expression ...)))  ← correct
+   Real example: the bundled tree-sitter-typescript 0.23.2 exposes the for-loop test
+   directly in the `condition:` field, while an older WASM build wrapped it in an
+   `expression_statement` with no `condition:` field:
+     (for_statement condition: (binary_expression ...))   ← correct (bundled grammar)
+     (for_statement (expression_statement (binary_expression ...)))  ← 0 matches now
    Always verify field names / nesting against the WASM grammar, not the playground.
 
 ❌ A query that fails to compile returns 0 matches SILENTLY (no error thrown).
@@ -121,9 +122,10 @@ predicates:
 ✅ JS files also run typescript/ rules (shared grammar) — one rule in
    rules/tree-sitter-queries/typescript/ covers BOTH .ts and .js. No -js copy needed.
 
-✅ Match a header-field child precisely without a field name by relying on direct
-   children: for_statement's children are lexical_declaration (init),
-   expression_statement (condition), update_expression (increment), statement_block
-   (body) — so a binary_expression nested in the condition's expression_statement is
-   unambiguous, and the body's nodes are inside statement_block (not matched).
+✅ Match a header-field child precisely with its field name: in TypeScript,
+   for_statement's fields are initializer (lexical_declaration), condition (the
+   expression itself, e.g. binary_expression, followed by the ";" token; an empty
+   condition is an empty_statement), increment (update_expression), and body
+   (statement_block) — so (for_statement condition: (binary_expression ...)) matches
+   only the loop test, and the body's nodes sit under statement_block (not matched).
 ```

@@ -1,30 +1,13 @@
-import { memoizedImport } from "@choco-pi/code-mode/memoized-import";
-import {
-  conditionalProperties,
-  isBoundaryValue,
-  type BoundaryValue,
-} from "@choco-pi/code-mode/runtime-values";
-import {
-  buildSessionContext,
-  convertToLlm,
-  type ExtensionAPI,
-  type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
-import { normalizeContext, type Context } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { dirname } from "node:path";
 import type { CodexConversionConfig } from "../adapter/activation/config.ts";
 import {
   getCodexConversionConfigPath,
   readEffectiveCodexConversionConfig,
 } from "../adapter/activation/config-store.ts";
-import {
-  isAdapterRuntime,
-  resolveCodexRuntimePlan,
-  resolveCodexRuntimePlanForState,
-} from "../adapter/activation/runtime-plan.ts";
+import { resolveCodexRuntimePlanForState } from "../adapter/activation/runtime-plan.ts";
 import type { AdapterState } from "../adapter/activation/state.ts";
 import { getPiCodexRuntimeShell } from "@choco-pi/code-mode/runtime-shell";
-import { isProviderContextExcludedMessage } from "../adapter/prompt/context-filter.ts";
 import {
   buildCodexSystemPrompt,
   type PiSystemPromptOptions,
@@ -34,30 +17,27 @@ import {
   resetOpenAICodexTransportSession,
 } from "../providers/openai-codex/transport-cleanup.ts";
 import { createCodexTurnState } from "../providers/openai-codex/turn-state.ts";
-import type {
-  CodexPrewarmUsage,
-  OpenAICodexStreamOptions,
-  ResponsesBody,
-} from "../providers/openai-codex/types.ts";
+import type { ResponsesBody } from "../providers/openai-codex/types.ts";
 import { createExecCommandTracker } from "@choco-pi/code-mode/tools/exec/command-state";
 import { createLazyExecSessionManager } from "@choco-pi/code-mode/tools/exec/lazy-session-manager";
 import type { ExecSessionManager } from "@choco-pi/code-mode/tools/exec/session-manager";
 import { getBundledToolBinaryPath } from "@choco-pi/code-mode/tools/native/binary";
-import { getActiveToolsInActiveOrder } from "../adapter/active-tools.ts";
 import { createLazyCodexDiagnostics } from "../diagnostics/lazy.ts";
 import type { CodexDiagnosticsSink } from "../providers/openai-codex/types.ts";
-import { withLiveCtx } from "./live-context.ts";
-import { projectForcedPromptContext } from "../adapter/forced-prompt-projection.ts";
 import type { CodeModePorts } from "@choco-pi/code-mode/ports";
 import { createCodexCodeModePorts } from "./code-mode-ports.ts";
+import {
+  createPrewarmScheduler,
+  type CodexContext,
+  type CodexPrewarmResult,
+} from "./runtime-prewarm.ts";
 
-export type CodexContext = ExtensionContext;
-
-export type CodexPrewarmResult =
-  | { status: "ready"; usage?: CodexPrewarmUsage | undefined; socketReused?: boolean | undefined }
-  | { status: "skipped" }
-  | { status: "aborted" }
-  | { status: "failed"; error: Error };
+export {
+  captureSessionOwnedKeepaliveRequest,
+  normalizePrewarmContext,
+  type CodexContext,
+  type CodexPrewarmResult,
+} from "./runtime-prewarm.ts";
 
 export interface CodexExtensionRuntime {
   state: AdapterState;
@@ -95,49 +75,14 @@ export interface CodexExtensionRuntimeOptions {
   cacheKeepaliveIntervalMs?: number | undefined;
 }
 
-const loadOpenAICodexProvider = memoizedImport(
-  () => import("../providers/openai-codex-custom-provider.ts"),
-);
-const loadProviderRequest = memoizedImport(() => import("../adapter/provider-request.ts"));
-
 const CACHE_KEEPALIVE_INTERVAL_MS = 25 * 60 * 1000;
 
-export function captureSessionOwnedKeepaliveRequest(
-  current: ResponsesBody | undefined,
-  ownerSessionId: string | undefined,
-  payload: ResponsesBody,
-): ResponsesBody | undefined {
-  if (!ownerSessionId || payload.client_metadata?.["session_id"] !== ownerSessionId) return current;
-  return structuredClone(payload);
-}
-
-function activeToolContext(pi: ExtensionAPI): NonNullable<Context["tools"]> {
-  return getActiveToolsInActiveOrder(pi, true);
-}
-
-export function normalizePrewarmContext(
-  systemPrompt: string,
-  tools: NonNullable<Context["tools"]>,
-  messages: Context["messages"],
-): ReturnType<typeof normalizeContext> {
-  return projectForcedPromptContext(systemPrompt, tools, messages);
-}
-
-function prewarmReasoningOption(
-  level: ReturnType<ExtensionAPI["getThinkingLevel"]>,
-): Pick<OpenAICodexStreamOptions, "reasoning"> | Record<never, never> {
-  return level === "off" ? {} : { reasoning: level };
-}
-
-export function createCodexExtensionRuntime(
-  pi: ExtensionAPI,
-  options: CodexExtensionRuntimeOptions = {},
-): CodexExtensionRuntime {
+function createInitialAdapterState(): AdapterState {
   const initialConfig = readEffectiveCodexConversionConfig({
     cwd: process.cwd(),
     projectTrusted: false,
   });
-  const state: AdapterState = {
+  return {
     enabled: false,
     cwd: process.cwd(),
     promptSkills: [],
@@ -145,284 +90,31 @@ export function createCodexExtensionRuntime(
     executionMode: initialConfig.executionMode,
     codexTurnState: createCodexTurnState(),
   };
-  const tracker = createExecCommandTracker();
-  const sessions = createLazyExecSessionManager({
+}
+
+function createExecSessions(state: AdapterState): ExecSessionManager {
+  return createLazyExecSessionManager({
     env: { ...process.env, PI_CODEX_MODEL: state.config.openai.webSearchModel },
     bridgeBinaryPath: () =>
       getBundledToolBinaryPath("exec_bridge", {}, state.config.tools.customRustBinariesDir),
   });
-  let prewarmController: AbortController | undefined;
-  let prewarmPromise: Promise<CodexPrewarmResult> | undefined;
-  let prewarmTransportSettlement: Promise<BoundaryValue> | undefined;
-  let pendingPrewarmKey: string | undefined;
-  let prewarmedIdentity: string | undefined;
-  let activePrewarmKind: "ordinary" | "keepalive" | undefined;
-  let cacheKeepaliveTimer: ReturnType<typeof setTimeout> | undefined;
-  let cacheKeepaliveEpoch = 0;
-  let cacheKeepaliveRequest: ResponsesBody | undefined;
-  let owningSessionId: string | undefined;
+}
+
+export function createCodexExtensionRuntime(
+  pi: ExtensionAPI,
+  options: CodexExtensionRuntimeOptions = {},
+): CodexExtensionRuntime {
+  const state = createInitialAdapterState();
+  const tracker = createExecCommandTracker();
+  const sessions = createExecSessions(state);
   const diagnostics = createLazyCodexDiagnostics();
-  const buildPrewarmPlan = (
-    ctx: CodexContext,
-    systemPrompt: string,
-    prepared: boolean,
-    messages: Context["messages"],
-    rewriteFinalRequest: boolean,
-  ) => {
-    const model = ctx.model;
-    const config = structuredClone(state.config);
-    const executionMode = state.executionMode;
-    const runtimePlan = resolveCodexRuntimePlan(ctx, config, executionMode);
-    if (
-      !model ||
-      !runtimePlan.codexTransport ||
-      !isAdapterRuntime(runtimePlan) ||
-      !config.openai.forceCachedWebSockets
-    )
-      return undefined;
-    const preparedSystemPrompt = prepared
-      ? systemPrompt
-      : runtime.codexSystemPrompt(systemPrompt, ctx);
-    const tools = activeToolContext(pi);
-    const reasoning = prewarmReasoningOption(pi.getThinkingLevel());
-    const identity = JSON.stringify({
-      model: { provider: model.provider, id: model.id, api: model.api, baseUrl: model.baseUrl },
-      systemPrompt: preparedSystemPrompt,
-      tools,
-      reasoning,
-      openai: config.openai,
-      compaction: config.compaction,
-      executionMode,
-    });
-    const key = JSON.stringify({
-      identity,
-      messages,
-      rewriteFinalRequest,
-    });
-    return {
-      model,
-      config,
-      executionMode,
-      preparedSystemPrompt,
-      tools,
-      reasoning,
-      identity,
-      key,
-    };
-  };
-  const startPrewarm = (
-    ctx: CodexContext,
-    systemPrompt = ctx.getSystemPrompt(),
-    prepared = false,
-    messages: Context["messages"] = [],
-    rewriteFinalRequest = false,
-    force = false,
-    kind: "ordinary" | "keepalive" = "ordinary",
-    preparedBody?: ResponsesBody,
-  ): Promise<CodexPrewarmResult> | undefined => {
-    const plan = buildPrewarmPlan(ctx, systemPrompt, prepared, messages, rewriteFinalRequest);
-    if (!plan) return undefined;
-    const {
-      model,
-      config,
-      executionMode,
-      preparedSystemPrompt,
-      tools,
-      reasoning,
-      identity,
-      key: prewarmKey,
-    } = plan;
-    if (pendingPrewarmKey === prewarmKey) return prewarmPromise;
-    if (!force && !pendingPrewarmKey && prewarmedIdentity === identity) return undefined;
-    const previousTransportSettlement = prewarmTransportSettlement;
-    prewarmedIdentity = undefined;
-    prewarmController?.abort();
-    const controller = new AbortController();
-    prewarmController = controller;
-    activePrewarmKind = kind;
-    pendingPrewarmKey = prewarmKey;
-    const promise = (async () => {
-      if (previousTransportSettlement) await previousTransportSettlement.catch(() => undefined);
-      if (controller.signal.aborted) return { status: "aborted" } as const;
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-      if (controller.signal.aborted) return { status: "aborted" } as const;
-      if (!auth.ok) return { status: "failed", error: new Error(auth.error) } as const;
-      if (!auth.apiKey)
-        return {
-          status: "failed",
-          error: new Error(`No API key found for "${model.provider}"`),
-        } as const;
-      const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-      try {
-        const [{ prewarmOpenAICodexWebSocket }, providerRequest] = await Promise.all([
-          loadOpenAICodexProvider(),
-          loadProviderRequest(),
-        ]);
-        const transportSettlement = prewarmOpenAICodexWebSocket(
-          requestModel,
-          normalizePrewarmContext(preparedSystemPrompt, tools, messages),
-          {
-            apiKey: auth.apiKey,
-            ...conditionalProperties(Boolean(auth.headers), { headers: auth.headers }),
-            ...conditionalProperties(Boolean(auth.env), { env: auth.env }),
-            sessionId: ctx.sessionManager.getSessionId(),
-            signal: controller.signal,
-            ...reasoning,
-            textVerbosity: config.openai.verbosity,
-            onPayload: (body) => {
-              if (!isBoundaryValue(body)) return undefined;
-              return rewriteFinalRequest
-                ? providerRequest.rewriteCodexProviderRequest(body, ctx, {
-                    ...state,
-                    config,
-                    executionMode,
-                  })
-                : providerRequest.rewriteCodexPrewarmProviderRequest(body, ctx, {
-                    ...state,
-                    config,
-                    executionMode,
-                  });
-            },
-          },
-          {
-            getConfig: () => ({
-              executionMode,
-              openai: config.openai,
-              compaction: config.compaction,
-            }),
-            useResponsesLite: (currentModel) =>
-              resolveCodexRuntimePlan({ model: currentModel }, config, executionMode).transport ===
-              "responses-lite",
-            turnState: state.codexTurnState,
-            getDiagnostics: () => diagnostics.sink(),
-            ...conditionalProperties(Boolean(preparedBody), {
-              preparedBody,
-              preserveContinuation: true,
-            }),
-          },
-        );
-        prewarmTransportSettlement = transportSettlement;
-        try {
-          const result = await transportSettlement;
-          if (controller.signal.aborted) return { status: "aborted" } as const;
-          if (!result) return { status: "skipped" } as const;
-          prewarmedIdentity = identity;
-          return {
-            status: "ready",
-            ...conditionalProperties(Boolean(result.usage), { usage: result.usage }),
-            socketReused: result.socketReused,
-          } as const;
-        } finally {
-          if (prewarmTransportSettlement === transportSettlement)
-            prewarmTransportSettlement = undefined;
-        }
-      } catch (error) {
-        if (controller.signal.aborted) return { status: "aborted" } as const;
-        const failure = error instanceof Error ? error : new Error(String(error));
-        if (process.env["PI_DEBUG"] === "1") {
-          console.warn(`[pi-codex-conversion] WebSocket prewarm failed: ${failure.message}`);
-        }
-        return { status: "failed", error: failure } as const;
-      }
-    })().finally(() => {
-      if (prewarmPromise === promise) {
-        prewarmPromise = undefined;
-        if (pendingPrewarmKey === prewarmKey) pendingPrewarmKey = undefined;
-      }
-      if (prewarmController === controller) {
-        prewarmController = undefined;
-        activePrewarmKind = undefined;
-      }
-    });
-    prewarmPromise = promise;
-    return promise;
-  };
-
-  const currentContextPrewarm = (ctx: CodexContext, force: boolean) => {
-    if (force && cacheKeepaliveRequest) {
-      return startPrewarm(
-        ctx,
-        state.activeProviderSystemPrompt ?? ctx.getSystemPrompt(),
-        state.activeProviderSystemPrompt !== undefined,
-        [],
-        false,
-        true,
-        "keepalive",
-        cacheKeepaliveRequest,
-      );
-    }
-    const messages = buildSessionContext(ctx.sessionManager.getBranch()).messages.filter(
-      (message) => !isProviderContextExcludedMessage(message),
-    );
-    const activeSystemPrompt = state.activeProviderSystemPrompt;
-    return startPrewarm(
-      ctx,
-      activeSystemPrompt ?? ctx.getSystemPrompt(),
-      activeSystemPrompt !== undefined,
-      convertToLlm(messages),
-      true,
-      force,
-      force ? "keepalive" : "ordinary",
-    );
-  };
-
-  const cancelCacheKeepalive = () => {
-    cacheKeepaliveEpoch++;
-    if (cacheKeepaliveTimer) clearTimeout(cacheKeepaliveTimer);
-    cacheKeepaliveTimer = undefined;
-    if (activePrewarmKind === "keepalive") prewarmController?.abort();
-  };
-
-  const scheduleCacheKeepalive = (ctx: CodexContext, epoch: number) => {
-    if (!state.config.openai.cacheKeepalive) return;
-    if (cacheKeepaliveTimer) clearTimeout(cacheKeepaliveTimer);
-    cacheKeepaliveTimer = setTimeout(() => {
-      try {
-        const completed = withLiveCtx(() => {
-          cacheKeepaliveTimer = undefined;
-          if (epoch !== cacheKeepaliveEpoch || !ctx.isIdle()) return true;
-          const keepalive = currentContextPrewarm(ctx, true);
-          if (!keepalive) return true;
-          void keepalive
-            .then((result) => {
-              const continuationCompleted = withLiveCtx(() => {
-                if (
-                  epoch !== cacheKeepaliveEpoch ||
-                  result.status === "aborted" ||
-                  result.status === "skipped"
-                )
-                  return true;
-                if (result.status === "failed") {
-                  ctx.ui.notify(`Codex cache keepalive failed: ${result.error.message}`, "warning");
-                  scheduleCacheKeepalive(ctx, epoch);
-                  return true;
-                }
-                ctx.ui.notify(
-                  `Codex cache keepalive refreshed · WS ${result.socketReused ? "reused" : "new"}`,
-                  "info",
-                );
-                scheduleCacheKeepalive(ctx, epoch);
-                return true;
-              });
-              if (!continuationCompleted) cancelCacheKeepalive();
-            })
-            .catch(() => {
-              cancelCacheKeepalive();
-            });
-          return true;
-        });
-        if (!completed) cancelCacheKeepalive();
-      } catch {
-        cancelCacheKeepalive();
-      }
-    }, options.cacheKeepaliveIntervalMs ?? CACHE_KEEPALIVE_INTERVAL_MS);
-    cacheKeepaliveTimer.unref?.();
-  };
-
-  const armCacheKeepalive = (ctx: CodexContext) => {
-    cancelCacheKeepalive();
-    scheduleCacheKeepalive(ctx, cacheKeepaliveEpoch);
-  };
+  const prewarm = createPrewarmScheduler({
+    pi,
+    state,
+    diagnostics,
+    keepaliveIntervalMs: options.cacheKeepaliveIntervalMs ?? CACHE_KEEPALIVE_INTERVAL_MS,
+    codexSystemPrompt: (systemPrompt, ctx) => runtime.codexSystemPrompt(systemPrompt, ctx),
+  });
 
   const runtime: CodexExtensionRuntime = {
     state,
@@ -442,38 +134,20 @@ export function createCodexExtensionRuntime(
         systemPromptOptions,
       });
     },
-    startPrewarm(ctx, systemPrompt, prepared) {
-      return startPrewarm(ctx, systemPrompt, prepared);
+    startPrewarm: (ctx, systemPrompt, prepared) => prewarm.start(ctx, systemPrompt, prepared),
+    startCompactionPrewarm: (ctx) => prewarm.startCurrentContext(ctx, false),
+    startKeepalivePrewarm: (ctx) => prewarm.startCurrentContext(ctx, true),
+    armCacheKeepalive: (ctx) => {
+      prewarm.armKeepalive(ctx);
     },
-    startCompactionPrewarm(ctx) {
-      return currentContextPrewarm(ctx, false);
+    cancelCacheKeepalive: () => {
+      prewarm.cancelKeepalive();
     },
-    startKeepalivePrewarm(ctx) {
-      return currentContextPrewarm(ctx, true);
-    },
-    armCacheKeepalive(ctx) {
-      armCacheKeepalive(ctx);
-    },
-    cancelCacheKeepalive() {
-      cancelCacheKeepalive();
-    },
-    captureCacheKeepaliveRequest(payload) {
-      if (state.config.openai.cacheKeepalive) {
-        cacheKeepaliveRequest = captureSessionOwnedKeepaliveRequest(
-          cacheKeepaliveRequest,
-          owningSessionId,
-          payload,
-        );
-      }
+    captureCacheKeepaliveRequest: (payload) => {
+      prewarm.captureKeepaliveRequest(payload);
     },
     resetTransport(sessionId) {
-      owningSessionId = sessionId;
-      cancelCacheKeepalive();
-      prewarmController?.abort();
-      prewarmController = undefined;
-      pendingPrewarmKey = undefined;
-      prewarmedIdentity = undefined;
-      cacheKeepaliveRequest = undefined;
+      prewarm.reset(sessionId);
       state.codexTurnState.reset();
       resetOpenAICodexTransportSession(sessionId);
     },
@@ -487,9 +161,7 @@ export function createCodexExtensionRuntime(
     waitForPrewarm(ctx, systemPrompt) {
       return runtime.startPrewarm(ctx, systemPrompt, true);
     },
-    prewarmIdentity(ctx, systemPrompt) {
-      return buildPrewarmPlan(ctx, systemPrompt, true, [], false)?.identity;
-    },
+    prewarmIdentity: (ctx, systemPrompt) => prewarm.identity(ctx, systemPrompt),
     configureDiagnostics(ctx, announceLog = false) {
       return diagnostics.configure({
         mode: state.config.openai.cacheDiagnostics,
@@ -499,12 +171,8 @@ export function createCodexExtensionRuntime(
         announceLog,
       });
     },
-    diagnosticsSink() {
-      return diagnostics.sink();
-    },
-    shutdownDiagnostics() {
-      return diagnostics.shutdown();
-    },
+    diagnosticsSink: () => diagnostics.sink(),
+    shutdownDiagnostics: () => diagnostics.shutdown(),
   };
   return runtime;
 }

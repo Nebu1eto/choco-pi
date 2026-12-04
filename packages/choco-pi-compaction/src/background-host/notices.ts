@@ -14,7 +14,9 @@ export function errorText(cause: unknown): string {
 
 export function createNotifier(): Notifier {
   const notified = new Set<string>();
-  return (ctx, message) => notifyOnce(notified, ctx, message);
+  return (ctx, message) => {
+    notifyOnce(notified, ctx, message);
+  };
 }
 
 function notifyOnce(
@@ -33,11 +35,17 @@ export function tell(ctx: ExtensionContext, message: string, type: NoticeLevel):
   showNotice(ctx, `${NOTICE_PREFIX}: ${message}`, type);
 }
 
-function showNotice(ctx: ExtensionContext, text: string, type: NoticeLevel): void {
+export function showNotice(ctx: ExtensionContext, text: string, type: NoticeLevel): void {
+  deliverNotice(ctx, text, type);
+}
+
+export function deliverNotice(ctx: ExtensionContext, text: string, type: NoticeLevel): boolean {
   try {
     ctx.ui.notify(text, type);
+    return true;
   } catch (cause) {
     if (!(cause instanceof Error && isStaleContextError(cause))) throw cause;
+    return false;
   }
 }
 
@@ -81,7 +89,14 @@ export function announce(
 ): void {
   let notify: (() => void) | undefined;
   if (ctx !== undefined) {
-    notify = policy === "always" ? () => showNotice(ctx, text, level) : () => rt.notify(ctx, text);
+    notify =
+      policy === "always"
+        ? () => {
+            showNotice(ctx, text, level);
+          }
+        : () => {
+            rt.notify(ctx, text);
+          };
   }
   announceVia(rt, record, policy, notify);
 }

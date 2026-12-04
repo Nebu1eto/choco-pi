@@ -1,5 +1,20 @@
-import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
-import { isObjectValue, isStringValue } from "../boundary.ts";
+import {
+  arr,
+  compile,
+  int,
+  lit,
+  map,
+  nullable,
+  obj,
+  oneOf,
+  opt,
+  str,
+  union,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
+import type { BoundaryValue } from "../boundary.ts";
+import { isObjectValue } from "../boundary.ts";
 import { formatCodeModeToolHelp } from "./custom-tool-prompt.ts";
 import { codeModeNameForToolIdentity, resolveCodeModeToolIdentity } from "./tool-identity.ts";
 import type {
@@ -56,9 +71,9 @@ export function parseExecSource(source: string): ParsedExecSource {
       throw new Error(`Unsupported exec pragma field: ${key}`);
   return {
     code: rest.join("\n"),
-    yieldTimeMs: parseInteger(options["yield_time_ms"], "yield_time_ms"),
+    yieldTimeMs: parseInteger(options.yield_time_ms, "yield_time_ms"),
     maxOutputTokens: parseInteger(
-      options["max_output_tokens"],
+      options.max_output_tokens,
       "max_output_tokens",
       1,
       MAX_CODE_MODE_OUTPUT_TOKENS,
@@ -66,68 +81,93 @@ export function parseExecSource(source: string): ParsedExecSource {
   };
 }
 
+const OPEN = { open: true } as const;
+const messageIdSchema = int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const imageDetailSchema = nullable(oneOf(["auto", "low", "high", "original"]));
+
+const runtimeBodySchema = obj(
+  { cell_id: str(), content_items: opt(arr(unknown())), error_text: opt(unknown()) },
+  OPEN,
+);
+const contentItemSchema = union([
+  obj({ type: lit("input_text"), text: str() }, OPEN),
+  obj({ type: lit("input_image"), image_url: str(), detail: opt(imageDetailSchema) }, OPEN),
+]);
+const hostResultSchema = union([
+  obj({ status: lit("ok"), value: opt(unknown()) }, OPEN),
+  obj({ status: lit("error"), message: str() }, OPEN),
+]);
+const toolInvocationSchema = obj(
+  {
+    cell_id: str(),
+    runtime_tool_call_id: str(),
+    input: opt(unknown()),
+    tool_name: obj({ name: str(), namespace: opt(nullable(str())) }, OPEN),
+  },
+  OPEN,
+);
+const notificationSchema = obj(
+  { type: lit("notification/send"), cellId: str(), text: str() },
+  OPEN,
+);
+
+const hostRecordSchema = map(unknown());
+const RecordValue = compile(hostRecordSchema);
+const TextValue = compile(str());
+const MessageId = compile(messageIdSchema);
+const RuntimeBody = compile(runtimeBodySchema);
+const ContentItem = compile(contentItemSchema);
+const AudioContentItem = compile(obj({ type: lit("input_audio") }, OPEN));
+const HostResultMessage = compile(obj({ result: hostResultSchema }, OPEN));
+const ConnectionReady = compile(obj({ selectedVersion: lit(1), capabilities: arr(str()) }, OPEN));
+const CellClosed = compile(obj({ cellId: str() }, OPEN));
+const DelegateRequest = compile(obj({ request: obj({ type: str() }, OPEN) }, OPEN));
+const Notification = compile(notificationSchema);
+const ToolInvocationRequest = compile(
+  obj({ type: lit("tool/invoke"), invocation: toolInvocationSchema }, OPEN),
+);
+
+type ValidatedInvocation = Static<typeof toolInvocationSchema>;
+
+const RUNTIME_RESPONSE_KINDS = [
+  ["Yielded", "yielded"],
+  ["Terminated", "terminated"],
+  ["Result", "result"],
+] as const;
+
+function invalidRuntimeResponse(): Error {
+  return new Error("Code-mode host returned an invalid runtime response");
+}
+
 export function parseRuntimeResponse(value: BoundaryValue): RuntimeResponse {
-  if (!isRecord(value)) throw new Error("Code-mode host returned an invalid runtime response");
-  const kind = isRecord(value["Yielded"])
-    ? "yielded"
-    : isRecord(value["Terminated"])
-      ? "terminated"
-      : isRecord(value["Result"])
-        ? "result"
-        : undefined;
-  if (!kind) throw new Error("Code-mode host returned an invalid runtime response");
-  const body =
-    value[kind === "yielded" ? "Yielded" : kind === "terminated" ? "Terminated" : "Result"];
-  if (!isRecord(body) || !isStringValue(body["cell_id"]))
-    throw new Error("Code-mode host returned an invalid runtime response");
-  const contentItems = parseContentItems(body["content_items"]);
-  if (kind === "yielded") return { kind, cellId: body["cell_id"], contentItems };
-  if (kind === "terminated") return { kind, cellId: body["cell_id"], contentItems };
+  if (!RecordValue.check(value)) throw invalidRuntimeResponse();
+  const match = RUNTIME_RESPONSE_KINDS.find(([key]) => RecordValue.check(value[key]));
+  if (!match) throw invalidRuntimeResponse();
+  const [key, kind] = match;
+  const body = value[key];
+  if (!RuntimeBody.check(body)) throw invalidRuntimeResponse();
+  const contentItems = parseContentItems(body.content_items);
+  if (kind !== "result") return { kind, cellId: body.cell_id, contentItems };
   const response: Extract<RuntimeResponse, { kind: "result" }> = {
     kind,
-    cellId: body["cell_id"],
+    cellId: body.cell_id,
     contentItems,
   };
-  if (isStringValue(body["error_text"])) response.errorText = body["error_text"];
+  if (TextValue.check(body.error_text)) response.errorText = body.error_text;
   return response;
 }
 
-function parseContentItems(value: BoundaryValue): RuntimeContentItem[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new Error("Code-mode host returned invalid content items");
-  return value.map((item) => {
-    if (!isRecord(item)) throw new Error("Code-mode host returned an invalid content item");
-    if (item["type"] === "input_text" && isStringValue(item["text"]))
-      return { type: "input_text", text: item["text"] };
-    if (
-      item["type"] === "input_image" &&
-      isStringValue(item["image_url"]) &&
-      isImageDetail(item["detail"])
-    ) {
-      const content: RuntimeContentItem = {
-        type: "input_image",
-        image_url: item["image_url"],
-      };
-      if (item["detail"] !== undefined) content.detail = item["detail"];
-      return content;
-    }
-    if (item["type"] === "input_audio")
+function parseContentItems(value: readonly unknown[] | undefined): RuntimeContentItem[] {
+  return (value ?? []).map((item) => {
+    if (AudioContentItem.check(item))
       throw new Error("Code-mode audio output is not supported by Pi");
-    throw new Error("Code-mode host returned an invalid content item");
+    if (!ContentItem.check(item))
+      throw new Error("Code-mode host returned an invalid content item");
+    if (item.type === "input_text") return { type: "input_text", text: item.text };
+    const content: RuntimeContentItem = { type: "input_image", image_url: item.image_url };
+    if (item.detail !== undefined) content.detail = item.detail;
+    return content;
   });
-}
-
-function isImageDetail(
-  value: BoundaryValue,
-): value is "auto" | "low" | "high" | "original" | null | undefined {
-  return (
-    value === undefined ||
-    value === null ||
-    value === "auto" ||
-    value === "low" ||
-    value === "high" ||
-    value === "original"
-  );
 }
 
 function parseInteger(
@@ -140,10 +180,6 @@ function parseInteger(
   if (!Number.isSafeInteger(value) || Number(value) < minimum || Number(value) > maximum)
     throw new Error(`${name} must be a safe integer from ${minimum} to ${maximum}`);
   return Number(value);
-}
-
-function isRecord(value: BoundaryValue): value is BoundaryRecord {
-  return Boolean(value && isObjectValue(value) && !Array.isArray(value));
 }
 
 export type HostMessage =
@@ -172,98 +208,97 @@ export interface DelegateRequestMessage {
 
 export type HostResult = { status: "ok"; value: unknown } | { status: "error"; message: string };
 
+type HostMessageRecord = Static<typeof hostRecordSchema>;
+
+function messageId(value: HostMessageRecord): number {
+  if (!MessageId.check(value.id)) throw new Error("Code-mode host returned an invalid message id");
+  return value.id;
+}
+
+function hostResult(value: HostMessageRecord): HostResult {
+  if (!HostResultMessage.check(value))
+    throw new Error("Code-mode host returned an invalid operation result");
+  const { result } = value;
+  return result.status === "ok"
+    ? { status: "ok", value: result.value }
+    : { status: "error", message: result.message };
+}
+
+function connectionReady(value: HostMessageRecord): HostMessage {
+  if (!ConnectionReady.check(value))
+    throw new Error("Code-mode host negotiated an invalid protocol");
+  return { type: "connection/ready", selectedVersion: 1, capabilities: [...value.capabilities] };
+}
+
+function cellClosed(value: HostMessageRecord): HostMessage {
+  if (!CellClosed.check(value)) throw new Error("Code-mode host returned an invalid cell closure");
+  return { type: "cell/closed", cellId: value.cellId };
+}
+
 export function parseHostMessage(value: BoundaryValue): HostMessage {
-  if (!isRecord(value) || !isStringValue(value["type"]))
+  if (!RecordValue.check(value) || !TextValue.check(value.type))
     throw new Error("Code-mode host returned an invalid message");
-  const type = value["type"];
-  if (type === "connection/ready") {
-    if (value["selectedVersion"] !== 1 || !isStringArray(value["capabilities"]))
-      throw new Error("Code-mode host negotiated an invalid protocol");
-    return { type, selectedVersion: 1, capabilities: value["capabilities"] };
-  }
-  if (type === "connection/rejected") return { type, reason: value["reason"] };
+  return parseTypedHostMessage(value, value.type);
+}
+
+function parseTypedHostMessage(value: HostMessageRecord, type: string): HostMessage {
+  if (type === "connection/ready") return connectionReady(value);
+  if (type === "connection/rejected") return { type, reason: value.reason };
   if (type === "operation/response" || type === "execute/initialResponse")
-    return { type, id: parseMessageId(value["id"]), result: parseHostResult(value["result"]) };
-  if (type === "delegate/cancel") return { type, id: parseMessageId(value["id"]) };
-  if (type === "cell/closed") {
-    if (!isStringValue(value["cellId"]))
-      throw new Error("Code-mode host returned an invalid cell closure");
-    return { type, cellId: value["cellId"] };
-  }
+    return { type, id: messageId(value), result: hostResult(value) };
+  if (type === "delegate/cancel") return { type, id: messageId(value) };
+  if (type === "cell/closed") return cellClosed(value);
   if (type === "delegate/request") return { type, ...parseDelegateRequest(value) };
   throw new Error(`Code-mode host returned an unsupported message: ${type}`);
 }
 
 export function executionCellId(value: BoundaryValue): string | undefined {
-  return isRecord(value) && value["type"] === "execution/started" && isStringValue(value["cellId"])
-    ? value["cellId"]
+  return RecordValue.check(value) &&
+    value.type === "execution/started" &&
+    TextValue.check(value.cellId)
+    ? value.cellId
     : undefined;
 }
 
 export function runtimeOutcome(value: BoundaryValue): BoundaryValue {
-  if (!isRecord(value) || !isRecord(value["outcome"])) return undefined;
-  return value["outcome"]["LiveCell"] ?? value["outcome"]["MissingCell"];
+  if (!RecordValue.check(value) || !RecordValue.check(value.outcome)) return undefined;
+  return value.outcome.LiveCell ?? value.outcome.MissingCell;
 }
 
 export function isMissingRuntimeOutcome(value: BoundaryValue): boolean {
-  return Boolean(
-    isRecord(value) && isRecord(value["outcome"]) && "MissingCell" in value["outcome"],
+  return (
+    RecordValue.check(value) && RecordValue.check(value.outcome) && "MissingCell" in value.outcome
   );
 }
 
-function parseDelegateRequest(value: BoundaryRecord): DelegateRequestMessage {
-  const id = parseMessageId(value["id"]);
-  const request = value["request"];
-  if (!isRecord(request) || !isStringValue(request["type"]))
+function parseDelegateRequest(value: HostMessageRecord): DelegateRequestMessage {
+  const id = messageId(value);
+  if (!DelegateRequest.check(value))
     throw new Error("Code-mode host returned an invalid delegate request");
-  if (request["type"] === "notification/send") {
-    if (!isStringValue(request["cellId"]) || !isStringValue(request["text"]))
+  const { request } = value;
+  if (request.type === "notification/send") {
+    if (!Notification.check(request))
       throw new Error("Code-mode host returned an invalid notification");
-    return {
-      id,
-      request: { type: "notification/send", cellId: request["cellId"], text: request["text"] },
-    };
+    return { id, request: { type: request.type, cellId: request.cellId, text: request.text } };
   }
-  if (request["type"] !== "tool/invoke" || !isRecord(request["invocation"]))
+  if (!ToolInvocationRequest.check(request))
     throw new Error("Code-mode host returned an invalid tool invocation");
-  const invocation = request["invocation"];
-  const toolName = invocation["tool_name"];
-  const namespace = isRecord(toolName) ? toolName["namespace"] : undefined;
-  if (
-    !isStringValue(invocation["cell_id"]) ||
-    !isStringValue(invocation["runtime_tool_call_id"]) ||
-    !isRecord(toolName) ||
-    !isStringValue(toolName["name"]) ||
-    (namespace !== undefined && namespace !== null && !isStringValue(namespace))
-  )
-    throw new Error("Code-mode host returned an invalid tool invocation");
-  const parsedInvocation: Extract<
-    DelegateRequestMessage["request"],
-    { type: "tool/invoke" }
-  >["invocation"] = {
-    cell_id: invocation["cell_id"],
-    runtime_tool_call_id: invocation["runtime_tool_call_id"],
-    tool_name: { name: toolName["name"] },
+  return { id, request: { type: "tool/invoke", invocation: hostInvocation(request.invocation) } };
+}
+
+function hostInvocation(invocation: ValidatedInvocation): ToolInvocation {
+  const { name, namespace } = invocation.tool_name;
+  const parsed: ToolInvocation = {
+    cell_id: invocation.cell_id,
+    runtime_tool_call_id: invocation.runtime_tool_call_id,
+    tool_name: { name },
   };
-  if (isStringValue(namespace)) parsedInvocation.tool_name.namespace = namespace;
-  if (invocation["input"] !== undefined) parsedInvocation.input = invocation["input"];
-  return { id, request: { type: "tool/invoke", invocation: parsedInvocation } };
+  if (TextValue.check(namespace)) parsed.tool_name.namespace = namespace;
+  if (invocation.input !== undefined) parsed.input = invocation.input;
+  return parsed;
 }
 
-function parseHostResult(value: BoundaryValue): HostResult {
-  if (!isRecord(value)) throw new Error("Code-mode host returned an invalid operation result");
-  if (value["status"] === "ok") return { status: "ok", value: value["value"] };
-  if (value["status"] === "error" && isStringValue(value["message"]))
-    return { status: "error", message: value["message"] };
-  throw new Error("Code-mode host returned an invalid operation result");
-}
-
-function parseMessageId(value: BoundaryValue): number {
-  if (!Number.isSafeInteger(value) || Number(value) < 0)
-    throw new Error("Code-mode host returned an invalid message id");
-  return Number(value);
-}
-
-function isStringArray(value: BoundaryValue): value is string[] {
-  return Array.isArray(value) && value.every((entry) => isStringValue(entry));
-}
+type ToolInvocation = Extract<
+  DelegateRequestMessage["request"],
+  { type: "tool/invoke" }
+>["invocation"];

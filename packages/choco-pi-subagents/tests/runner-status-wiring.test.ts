@@ -1,38 +1,58 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  InlineExtension,
+import {
+  createExtensionRuntime,
+  createSyntheticSourceInfo,
+  DefaultResourceLoader,
+  SettingsManager,
+  type Extension,
+  type ExtensionFactory,
+  type InlineExtension,
 } from "@earendil-works/pi-coding-agent";
 
 import { registerAgents } from "../src/agent-types.ts";
 import { runAgent, type RunOptions } from "../src/agent-runner.ts";
 import type { AgentConfig } from "../src/types.ts";
+import type { NestedAgentManager } from "../src/nested-tools.ts";
+import { createModellessSdk, makeExtensionAPI, makeExtensionContext } from "./sdk-fixture.ts";
 
 type LoaderOptions = Parameters<NonNullable<RunOptions["createResourceLoader"]>>[0];
-type RuntimeValue = {} | null | undefined;
-interface StatusMessageResult {
-  message: { customType: string; content: string; display: boolean };
-}
-type BeforeAgentStartHandler = (event: {
-  prompt: string;
-  systemPrompt: string;
-}) => StatusMessageResult | undefined;
-interface NamedInlineFactory {
-  name: string;
-  hidden?: boolean;
-  factory(pi: ExtensionAPI): void | Promise<void>;
-}
+type NamedInlineFactory = Exclude<InlineExtension, ExtensionFactory>;
 
 function isNamedInlineFactory(value: InlineExtension): value is NamedInlineFactory {
-  return !(value instanceof Function) && "factory" in value && "name" in value;
+  return "factory" in value;
 }
 
-function reinterpretHostValue<Target>(value: RuntimeValue): Target {
-  // SAFETY: RuntimeValue covers the host fixtures, and each caller supplies the exact slice reached by the probe.
-  return value as Target;
+function nestedManagerFixture(): NestedAgentManager {
+  const unexpected = (): never => {
+    throw new Error("nested manager member not used by the loader probe");
+  };
+  return {
+    spawn: unexpected,
+    spawnAndWait: unexpected,
+    getRecord: () => undefined,
+    listAgents: () => [],
+    getActiveCount: () => 2,
+    getScheduledActiveCount: () => 1,
+    getMaxConcurrent: () => 4,
+    abort: () => false,
+    resume: unexpected,
+  };
+}
+
+function extensionAt(path: string): Extension {
+  return {
+    path,
+    resolvedPath: path,
+    sourceInfo: createSyntheticSourceInfo(path, { source: "test" }),
+    handlers: new Map(),
+    tools: new Map(),
+    messageRenderers: new Map(),
+    commands: new Map(),
+    flags: new Map(),
+    shortcuts: new Map(),
+  };
 }
 
 function config(
@@ -56,18 +76,16 @@ async function captureLoaderOptions(agentConfig: AgentConfig): Promise<LoaderOpt
   registerAgents(new Map([[agentConfig.name, agentConfig]]));
   let captured: LoaderOptions | undefined;
   const stop = new Error("loader options captured");
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+  const host = await createModellessSdk();
+  const pi = makeExtensionAPI(host.pi, {
+    exec: () =>
+      Promise.resolve({ code: 1, stdout: "", stderr: "", killed: false, truncated: false }),
   });
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  const ctx = makeExtensionContext(host.ctx, {
     cwd: process.cwd(),
     getSystemPrompt: () => "parent system",
   });
-  const manager = reinterpretHostValue<NonNullable<RunOptions["nestedRuntime"]>["manager"]>({
-    getActiveCount: () => 2,
-    getScheduledActiveCount: () => 1,
-    getMaxConcurrent: () => 4,
-  });
+  const manager = nestedManagerFixture();
 
   await assert.rejects(
     runAgent(ctx, agentConfig.name, "probe", {
@@ -86,20 +104,22 @@ async function captureLoaderOptions(agentConfig: AgentConfig): Promise<LoaderOpt
     }),
     stop,
   );
+  host.session.dispose();
   assert.ok(captured, "runAgent must reach the DefaultResourceLoader options seam");
   return captured;
 }
 
 function extensionPathsAfterOverride(options: LoaderOptions): string[] {
   const extensions = [
-    { path: "<inline:subagent-status>" },
-    { path: "/tmp/extensions/alpha.ts" },
-    { path: "/tmp/extensions/beta.ts" },
+    extensionAt("<inline:subagent-status>"),
+    extensionAt("/tmp/extensions/alpha.ts"),
+    extensionAt("/tmp/extensions/beta.ts"),
   ];
-  const base = reinterpretHostValue<
-    Parameters<NonNullable<LoaderOptions["extensionsOverride"]>>[0]
-  >({ extensions, errors: [], runtime: {} });
-  const result = options.extensionsOverride?.(base);
+  const result = options.extensionsOverride?.({
+    extensions,
+    errors: [],
+    runtime: createExtensionRuntime(),
+  });
   assert.ok(result, "the allowlist or exclude must install an extension override");
   return result.extensions.map((extension) => extension.path);
 }
@@ -107,19 +127,25 @@ function extensionPathsAfterOverride(options: LoaderOptions): string[] {
 async function invokeStatusFactory(options: LoaderOptions) {
   const inline = options.extensionFactories?.find((factory) => factory.name === "subagent-status");
   assert.ok(inline, "runAgent must pass the subagent-status factory to the child loader");
-  const statusFactory = reinterpretHostValue<NamedInlineFactory>(inline);
-  assert.equal(statusFactory.hidden, true);
-  const handlers = new Map<string, BeforeAgentStartHandler>();
-  await statusFactory.factory(
-    reinterpretHostValue<ExtensionAPI>({
-      on: (event: string, handler: BeforeAgentStartHandler) => {
-        handlers.set(event, handler);
-      },
-    }),
-  );
-  const handler = handlers.get("before_agent_start");
+  assert.ok(isNamedInlineFactory(inline), "subagent-status must use named metadata");
+  assert.equal(inline.hidden, true);
+  const loader = new DefaultResourceLoader({
+    cwd: process.cwd(),
+    agentDir: process.cwd(),
+    settingsManager: SettingsManager.inMemory({}),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [inline],
+  });
+  await loader.reload();
+  const [handler] = loader
+    .getExtensions()
+    .extensions.flatMap((extension) => extension.handlers.get("before_agent_start") ?? []);
   assert.ok(handler, "the child inline factory must register before_agent_start");
-  assert.deepEqual(handler({ prompt: "next", systemPrompt: "system" }), {
+  assert.deepEqual(await handler({ prompt: "next", systemPrompt: "system" }), {
     message: {
       customType: "subagent-status",
       content:

@@ -79,7 +79,9 @@ async function activate() {
       emit("agent_end", {
         messages: stopReason === undefined ? [] : [{ role: "assistant", stopReason, content: [] }],
       }),
-    dispose: () => loaded.runtime.invalidate(),
+    dispose: () => {
+      loaded.runtime.invalidate();
+    },
   };
 }
 
@@ -87,18 +89,21 @@ const blockedOutput: HookOutput = { decision: "block", reason: "blocked continua
 
 function mockStop(t: test.TestContext, beforeReturn?: () => void): HookInput[] {
   const inputs: HookInput[] = [];
-  t.mock.method(HookEngine.prototype, "run", async (input: HookInput) => {
-    if (input.hook_event_name !== "Stop") return mergeResults(input.hook_event_name, []);
+  t.mock.method(HookEngine.prototype, "run", (input: HookInput) => {
+    if (input.hook_event_name !== "Stop")
+      return Promise.resolve(mergeResults(input.hook_event_name, []));
     inputs.push(input);
     beforeReturn?.();
-    return mergeResults("Stop", [
-      {
-        source: { id: "test", kind: "session", hooks: {} },
-        handler: { type: "command", command: "test" },
-        status: "success",
-        output: blockedOutput,
-      },
-    ]);
+    return Promise.resolve(
+      mergeResults("Stop", [
+        {
+          source: { id: "test", kind: "session", hooks: {} },
+          handler: { type: "command", command: "test" },
+          status: "success",
+          output: blockedOutput,
+        },
+      ]),
+    );
   });
   return inputs;
 }

@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+
 import {
   appendPersonaDefinitions,
   DEFAULT_PERSONA,
@@ -11,62 +16,62 @@ import {
   renderLanguageReminder,
   renderPersonaAnnouncement,
 } from "../profile/extensions/lib/agent-preferences.ts";
-import { runtimeTypeOf, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import runtimeAgentPreferences from "../profile/extensions/runtime-agent-preferences.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  type LoadedFixtureExtension,
+  type LoadedHandler,
+} from "./helpers/host-fixtures.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 
-type Handler = (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue;
+const beforeAgentStartResultSchema = obj(
+  {
+    systemPrompt: opt(str()),
+    message: opt(obj({ customType: str(), content: str(), display: bool() })),
+  },
+  { open: true },
+);
 
-interface ApiFixture {
-  handlers: Map<string, Handler>;
-  allHandlers: Map<string, Handler[]>;
-  api: RuntimeValue;
-}
+const beforeAgentStartResultValidator = compile(beforeAgentStartResultSchema);
 
-interface BeforeAgentStartResult {
-  systemPrompt?: string;
-  message?: { customType: string; content: string; display: boolean };
-}
+type BeforeAgentStartResult = Static<typeof beforeAgentStartResultSchema>;
 
 const SYSTEM_PROMPT_WITH_PERSONAS = "BASE PROMPT\n\n## Agent persona\n\nExisting definitions.";
 
 function asBeforeAgentStartResult(value: RuntimeValue): BeforeAgentStartResult | undefined {
   if (value === undefined) return undefined;
-  assert.equal(runtimeTypeOf(value), "object");
-  // SAFETY: the captured handler's documented patch shape is checked before its fields are read.
-  return value as BeforeAgentStartResult;
+  return assertValid(beforeAgentStartResultValidator, value, "before_agent_start result");
 }
 
-function registerExtension(api: RuntimeValue): void {
-  // SAFETY: `createApi` supplies the single `on` member this extension uses.
-  runtimeAgentPreferences(api as never);
+function loadPreferences(): Promise<LoadedFixtureExtension> {
+  return loadFixtureExtension(runtimeAgentPreferences);
 }
 
-function createApi(): ApiFixture {
-  const handlers = new Map<string, Handler>();
-  const allHandlers = new Map<string, Handler[]>();
-  return {
-    handlers,
-    allHandlers,
-    api: {
-      on: (event: string, handler: Handler) => {
-        if (!handlers.has(event)) handlers.set(event, handler);
-        allHandlers.set(event, [...(allHandlers.get(event) ?? []), handler]);
-      },
-    },
-  };
+function firstHandler(fixture: LoadedFixtureExtension, event: string): LoadedHandler {
+  const [handler] = fixture.handlers(event);
+  assert.ok(handler, `the extension registers a ${event} handler`);
+  return handler;
 }
 
-function withAgentDir(run: (agentDir: string) => void): () => void {
-  return () => {
-    const root = mkdtempSync(path.join(tmpdir(), "agent-preferences-ext-"));
+function promptContext(cwd: string): ExtensionContext {
+  return makeExtensionContext({ cwd });
+}
+
+function withAgentDir(run: (agentDir: string) => Promise<void>): () => Promise<void> {
+  return async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "agent-preferences-ext-"));
     const previous = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = root;
     try {
-      run(root);
+      await run(root);
     } finally {
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previous;
-      rmSync(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
     }
   };
 }
@@ -84,18 +89,16 @@ function writeUserStyle(agentDir: string, name: string, body: string): void {
 
 test(
   "the extension appends language and user style to the live system prompt",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentLanguage: "Korean", agentStyle: "house-style" });
     writeUserStyle(agentDir, "house-style", "Always answer with a numbered checklist.");
 
-    const { handlers, api } = createApi();
-    registerExtension(api);
+    const fixture = await loadPreferences();
 
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
-    const result = handler(
+    const handler = firstHandler(fixture, "before_agent_start");
+    const result = await handler(
       { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-      { cwd: agentDir },
+      promptContext(agentDir),
     );
     const patched = asBeforeAgentStartResult(result)?.systemPrompt;
     assert.ok(patched);
@@ -105,9 +108,9 @@ test(
     assert.ok(patched.includes("Agent style: house-style"));
     assert.ok(patched.includes("Always answer with a numbered checklist."));
 
-    const repeated = handler(
+    const repeated = await handler(
       { messageType: "user", prompt: "Next request", systemPrompt: patched },
-      { cwd: agentDir },
+      promptContext(agentDir),
     );
     assert.equal(
       asBeforeAgentStartResult(repeated)?.systemPrompt,
@@ -119,17 +122,15 @@ test(
 
 test(
   "the extension injects a shipped preset style by name",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentStyle: "concise" });
-    const { handlers, api } = createApi();
-    registerExtension(api);
+    const fixture = await loadPreferences();
 
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+    const handler = firstHandler(fixture, "before_agent_start");
     const patched = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     )?.systemPrompt;
     assert.ok(patched);
@@ -140,17 +141,15 @@ test(
 
 test(
   "an unset persona injects only the default style and a missing style warns once at session start",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentPersona: "unset" });
-    const { handlers, api } = createApi();
-    registerExtension(api);
+    const fixture = await loadPreferences();
 
-    const before = handlers.get("before_agent_start");
-    assert.ok(before);
+    const before = firstHandler(fixture, "before_agent_start");
     const defaulted = asBeforeAgentStartResult(
-      before(
+      await before(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.equal(defaulted?.message, undefined);
@@ -161,23 +160,26 @@ test(
 
     writeSettings(agentDir, { agentPersona: "unset", agentStyle: "does-not-exist" });
     assert.equal(
-      before(
+      await before(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
       undefined,
     );
 
     const notices: string[] = [];
-    const sessionStart = handlers.get("session_start");
-    assert.ok(sessionStart);
-    sessionStart(
+    const sessionStart = firstHandler(fixture, "session_start");
+    await sessionStart(
       {},
-      {
+      makeExtensionContext({
         hasUI: true,
-        sessionManager: { getSessionId: () => "preferences-fixture" },
-        ui: { notify: (message: string) => notices.push(message) },
-      },
+        sessionManager: makeReadonlySessionManager({ getSessionId: () => "preferences-fixture" }),
+        ui: makeExtensionUIContext({
+          notify: (message) => {
+            notices.push(message);
+          },
+        }),
+      }),
     );
     assert.equal(notices.length, 1);
     assert.match(notices[0], /does-not-exist/);
@@ -186,18 +188,16 @@ test(
 
 test(
   "an unreadable settings file degrades to the default persona",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     mkdirSync(agentDir, { recursive: true });
     writeFileSync(path.join(agentDir, "settings.json"), "{ not json");
-    const { handlers, api } = createApi();
-    registerExtension(api);
+    const fixture = await loadPreferences();
 
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+    const handler = firstHandler(fixture, "before_agent_start");
     const result = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.ok(result?.message);
@@ -211,18 +211,16 @@ test(
 
 test(
   "the on-usage-limit preference is persisted only and never enters the prompt",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentOnUsageLimit: "auto-resume", agentLanguage: "Korean" });
     assert.equal(readAgentPreferences(agentDir).onUsageLimit, "auto-resume");
-    const { handlers, api } = createApi();
-    registerExtension(api);
+    const fixture = await loadPreferences();
 
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+    const handler = firstHandler(fixture, "before_agent_start");
     const result = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.ok(result);
@@ -240,16 +238,14 @@ test(
 
 test(
   "the root announces the configured or default persona as a hidden message",
-  withAgentDir((agentDir) => {
-    const { handlers, api } = createApi();
-    registerExtension(api);
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+  withAgentDir(async (agentDir) => {
+    const fixture = await loadPreferences();
+    const handler = firstHandler(fixture, "before_agent_start");
 
     const defaultResult = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.ok(defaultResult?.message);
@@ -262,18 +258,18 @@ test(
     const configured = DEFAULT_PERSONA === "critical" ? "pessimistic" : "critical";
     writeSettings(agentDir, { agentPersona: configured });
     const configuredResult = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.equal(configuredResult?.message?.content, renderPersonaAnnouncement(configured));
 
     writeSettings(agentDir, { agentPersona: "unset" });
     const unsetResult = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Root request", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.equal(unsetResult?.message, undefined);
@@ -282,15 +278,16 @@ test(
 
 test(
   "an inherited preferences block does not suppress the persona message",
-  withAgentDir((agentDir) => {
-    const { handlers, api } = createApi();
-    registerExtension(api);
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+  withAgentDir(async (agentDir) => {
+    const fixture = await loadPreferences();
+    const handler = firstHandler(fixture, "before_agent_start");
     const systemPrompt = `${SYSTEM_PROMPT_WITH_PERSONAS}\n\n<choco_pi_agent_preferences>\nInherited\n</choco_pi_agent_preferences>`;
 
     const result = asBeforeAgentStartResult(
-      handler({ messageType: "user", prompt: "Root request", systemPrompt }, { cwd: agentDir }),
+      await handler(
+        { messageType: "user", prompt: "Root request", systemPrompt },
+        promptContext(agentDir),
+      ),
     );
     assert.ok(result?.message);
     assert.equal(result.systemPrompt, undefined);
@@ -300,32 +297,30 @@ test(
 
 test(
   "leaf persona directives override agent frontmatter",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     const projectDir = path.join(agentDir, "project");
     const agentFile = path.join(projectDir, ".pi", "agents", "reviewer.md");
     mkdirSync(path.dirname(agentFile), { recursive: true });
     writeFileSync(agentFile, "---\npersona: critical\n---\n\nReview the change.\n");
 
-    const { handlers, api } = createApi();
-    registerExtension(api);
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
-    const invoke = (directive = "") =>
+    const fixture = await loadPreferences();
+    const handler = firstHandler(fixture, "before_agent_start");
+    const invoke = async (directive = "") =>
       asBeforeAgentStartResult(
-        handler(
+        await handler(
           {
             messageType: "user",
             prompt: directive || "Review the change.",
             systemPrompt: `${SYSTEM_PROMPT_WITH_PERSONAS}\n\n<active_agent name="reviewer"/>`,
           },
-          { cwd: projectDir },
+          promptContext(projectDir),
         ),
       );
 
-    assert.equal(invoke()?.message?.content, renderPersonaAnnouncement("critical"));
-    assert.equal(invoke("Persona: unset")?.message, undefined);
+    assert.equal((await invoke())?.message?.content, renderPersonaAnnouncement("critical"));
+    assert.equal((await invoke("Persona: unset"))?.message, undefined);
     assert.equal(
-      invoke("Persona: pessimistic")?.message?.content,
+      (await invoke("Persona: pessimistic"))?.message?.content,
       renderPersonaAnnouncement("pessimistic"),
     );
   }),
@@ -333,18 +328,16 @@ test(
 
 test(
   "replace-mode prompts receive persona definitions exactly once",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentPersona: "unset" });
-    const { handlers, api } = createApi();
-    registerExtension(api);
-    const handler = handlers.get("before_agent_start");
-    assert.ok(handler);
+    const fixture = await loadPreferences();
+    const handler = firstHandler(fixture, "before_agent_start");
     const replaceSystemPrompt = 'REPLACE BASE\n\n<active_agent name="reviewer"/>';
 
     const first = asBeforeAgentStartResult(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Review the change.", systemPrompt: replaceSystemPrompt },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
     );
     assert.ok(first?.systemPrompt);
@@ -356,30 +349,28 @@ test(
     assert.equal(first.systemPrompt.split("## Agent persona").length - 1, 1);
 
     assert.equal(
-      handler(
+      await handler(
         { messageType: "user", prompt: "Review the change.", systemPrompt: first.systemPrompt },
-        { cwd: agentDir },
+        promptContext(agentDir),
       ),
       undefined,
     );
   }),
 );
 
-function languageHandler(allHandlers: Map<string, Handler[]>): Handler {
-  const handlers = allHandlers.get("before_agent_start") ?? [];
+function languageHandler(fixture: LoadedFixtureExtension): LoadedHandler {
+  const handlers = fixture.handlers("before_agent_start");
   assert.equal(handlers.length, 2, "persona and language reminders need separate handlers");
   const handler = handlers[1];
-  assert.ok(handler);
   return handler;
 }
 
 test(
   "a configured language adds one stable hidden reminder per run, user or extension-triggered",
-  withAgentDir((agentDir) => {
+  withAgentDir(async (agentDir) => {
     writeSettings(agentDir, { agentLanguage: "English" });
-    const { handlers, allHandlers, api } = createApi();
-    registerExtension(api);
-    const reminder = languageHandler(allHandlers);
+    const fixture = await loadPreferences();
+    const reminder = languageHandler(fixture);
     const expected = {
       message: {
         customType: LANGUAGE_MESSAGE_TYPE,
@@ -389,33 +380,32 @@ test(
     };
     assert.equal(LANGUAGE_MESSAGE_TYPE, "choco-pi-agent-language");
 
-    const first = reminder(
+    const first = await reminder(
       { messageType: "user", prompt: "첫 번째 요청", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-      { cwd: agentDir },
+      promptContext(agentDir),
     );
-    const second = reminder(
+    const second = await reminder(
       { messageType: "user", prompt: "Another request", systemPrompt: "changed prompt" },
-      { cwd: agentDir },
+      promptContext(agentDir),
     );
-    const custom = reminder(
+    const custom = await reminder(
       { messageType: "custom", systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS },
-      { cwd: agentDir },
+      promptContext(agentDir),
     );
     assert.deepEqual(first, expected);
     assert.deepEqual(second, expected, "the reminder must be byte-identical across turns");
     assert.deepEqual(custom, expected, "extension-triggered runs also reply to the user");
 
-    const persona = handlers.get("before_agent_start");
-    assert.ok(persona);
+    const persona = firstHandler(fixture, "before_agent_start");
     assert.deepEqual(
       asBeforeAgentStartResult(
-        persona(
+        await persona(
           {
             messageType: "user",
             prompt: "Root request",
             systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS,
           },
-          { cwd: agentDir },
+          promptContext(agentDir),
         ),
       )?.message,
       {
@@ -430,20 +420,19 @@ test(
 
 test(
   "no configured language or an unreadable settings file adds no language reminder",
-  withAgentDir((agentDir) => {
-    const { allHandlers, api } = createApi();
-    registerExtension(api);
-    const reminder = languageHandler(allHandlers);
+  withAgentDir(async (agentDir) => {
+    const fixture = await loadPreferences();
+    const reminder = languageHandler(fixture);
     const event = {
       messageType: "user",
       prompt: "Root request",
       systemPrompt: SYSTEM_PROMPT_WITH_PERSONAS,
     };
 
-    assert.equal(reminder(event, { cwd: agentDir }), undefined);
+    assert.equal(await reminder(event, promptContext(agentDir)), undefined);
     writeSettings(agentDir, { agentLanguage: "" });
-    assert.equal(reminder(event, { cwd: agentDir }), undefined);
+    assert.equal(await reminder(event, promptContext(agentDir)), undefined);
     writeFileSync(path.join(agentDir, "settings.json"), "{ not json");
-    assert.equal(reminder(event, { cwd: agentDir }), undefined);
+    assert.equal(await reminder(event, promptContext(agentDir)), undefined);
   }),
 );

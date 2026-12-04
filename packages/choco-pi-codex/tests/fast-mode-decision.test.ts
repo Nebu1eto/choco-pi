@@ -142,9 +142,9 @@ test("frozen explicit off wins after the real provider payload hook", async () =
       {
         preparedBody: { ...body, service_tier: "priority" },
         useResponsesLite: () => false,
-        prewarmTransport: async (_url, prepared) => {
+        prewarmTransport: (_url, prepared) => {
           prewarmHasTier = Object.hasOwn(prepared, "service_tier");
-          return { socketReused: false };
+          return Promise.resolve({ socketReused: false });
         },
       },
     );

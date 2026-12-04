@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   type CompilationResult,
   type InputRecord,
@@ -97,124 +98,150 @@ function onlyAllowedElectronFields(
     : undefined;
 }
 
-export function compileAgentBrowserElectron<Input>(
-  input: Input,
-): CompilationResult<CompiledAgentBrowserElectron> {
-  if (!isInputRecord(input)) return { error: "electron must be an object." };
-  const action = input.action;
-  if (!isOneOf(action, AGENT_BROWSER_ELECTRON_ACTIONS)) {
-    return {
-      error: `electron.action must be one of: ${AGENT_BROWSER_ELECTRON_ACTIONS.join(", ")}.`,
-    };
-  }
-  for (const fieldName of [
-    "query",
-    "app_path",
-    "app_name",
-    "bundle_id",
-    "executable_path",
-    "launch_id",
-  ] as const) {
-    const validation = validateOptionalNonEmptyString(input, fieldName);
-    if (validation.error) return { error: validation.error };
-  }
-  for (const fieldName of ["app_args", "allow", "deny"] as const) {
-    const validation = validateOptionalElectronStringArray(input, fieldName);
-    if (validation.error) return { error: validation.error };
-  }
-  const handoff = validateOptionalElectronEnum(input, "handoff", AGENT_BROWSER_ELECTRON_HANDOFFS);
-  if (handoff.error) return { error: handoff.error };
-  const targetType = validateOptionalElectronEnum(
-    input,
-    "target_type",
-    AGENT_BROWSER_ELECTRON_TARGET_TYPES,
-  );
-  if (targetType.error) return { error: targetType.error };
-  for (const fieldName of ["max_results", "timeout_ms"] as const) {
-    const validation = validateOptionalElectronPositiveInteger(input, fieldName);
-    if (validation.error) return { error: validation.error };
+type ElectronCompilationResult = CompilationResult<CompiledAgentBrowserElectron>;
+
+type ElectronAction = (typeof AGENT_BROWSER_ELECTRON_ACTIONS)[number];
+
+const ELECTRON_STRING_FIELDS = [
+  "query",
+  "app_path",
+  "app_name",
+  "bundle_id",
+  "executable_path",
+  "launch_id",
+] as const;
+
+const ELECTRON_LAUNCH_FIELDS: ReadonlySet<string> = new Set([
+  "action",
+  "allow",
+  "app_args",
+  "app_name",
+  "app_path",
+  "bundle_id",
+  "deny",
+  "executable_path",
+  "handoff",
+  "target_type",
+  "timeout_ms",
+]);
+
+const ELECTRON_SESSION_FIELDS: ReadonlySet<string> = new Set([
+  "action",
+  "all",
+  "launch_id",
+  "timeout_ms",
+]);
+
+const ELECTRON_LAUNCH_TARGET_FIELDS = [
+  "app_path",
+  "app_name",
+  "bundle_id",
+  "executable_path",
+] as const;
+
+function getElectronFieldValidationError(input: InputRecord): string | undefined {
+  const validations = [
+    ...ELECTRON_STRING_FIELDS.map(
+      (fieldName) => () => validateOptionalNonEmptyString(input, fieldName).error,
+    ),
+    ...(["app_args", "allow", "deny"] as const).map(
+      (fieldName) => () => validateOptionalElectronStringArray(input, fieldName).error,
+    ),
+    () => validateOptionalElectronEnum(input, "handoff", AGENT_BROWSER_ELECTRON_HANDOFFS).error,
+    () =>
+      validateOptionalElectronEnum(input, "target_type", AGENT_BROWSER_ELECTRON_TARGET_TYPES).error,
+    () => validateOptionalElectronPositiveInteger(input, "max_results").error,
+    () => validateOptionalElectronPositiveInteger(input, "timeout_ms").error,
+  ];
+  for (const validate of validations) {
+    const error = validate();
+    if (error) return error;
   }
   if (input.all !== undefined && input.all !== true) {
-    return { error: "electron.all must be true when provided." };
+    return "electron.all must be true when provided.";
   }
-  if (action === "list") {
-    const unsupportedListField = Object.keys(input).find(
-      (fieldName) => !AGENT_BROWSER_ELECTRON_LIST_FIELDS.has(fieldName),
-    );
-    if (unsupportedListField) {
-      return {
-        error: `electron.list only supports query and max_results; remove electron.${unsupportedListField}.`,
-      };
-    }
+  return undefined;
+}
+
+function findUnsupportedField(
+  input: InputRecord,
+  allowedFields: ReadonlySet<string>,
+): string | undefined {
+  return Object.keys(input).find((fieldName) => !allowedFields.has(fieldName));
+}
+
+function compileElectronList(input: InputRecord): ElectronCompilationResult {
+  const unsupportedListField = findUnsupportedField(input, AGENT_BROWSER_ELECTRON_LIST_FIELDS);
+  if (unsupportedListField) {
     return {
-      compiled: {
-        action: "list",
-        maxResults: validateOptionalElectronPositiveInteger(input, "max_results").value,
-        query: validateOptionalNonEmptyString(input, "query").value,
-      },
+      error: `electron.list only supports query and max_results; remove electron.${unsupportedListField}.`,
     };
   }
-  if (action === "probe") {
-    const unsupportedProbeField = Object.keys(input).find(
-      (fieldName) => !AGENT_BROWSER_ELECTRON_PROBE_FIELDS.has(fieldName),
-    );
-    if (unsupportedProbeField) {
-      return {
-        error: `electron.probe only supports action, launch_id, and timeout_ms; remove electron.${unsupportedProbeField}.`,
-      };
-    }
-    const launchId = validateOptionalNonEmptyString(input, "launch_id").value;
-    const timeoutMs = validateOptionalElectronPositiveInteger(input, "timeout_ms").value;
-    const compiled: CompiledAgentBrowserElectron = { action: "probe" };
-    if (launchId) compiled.launchId = launchId;
-    if (timeoutMs) compiled.timeoutMs = timeoutMs;
-    return { compiled };
-  }
-  if (action === "launch") {
-    const allowedFields = new Set([
-      "action",
-      "allow",
-      "app_args",
-      "app_name",
-      "app_path",
-      "bundle_id",
-      "deny",
-      "executable_path",
-      "handoff",
-      "target_type",
-      "timeout_ms",
-    ]);
-    const unsupportedFieldError = onlyAllowedElectronFields(input, action, allowedFields);
-    if (unsupportedFieldError) return { error: unsupportedFieldError };
-    const appArgs = validateOptionalElectronStringArray(input, "app_args").value;
-    const appArgsError = validateElectronLaunchAppArgs(appArgs);
-    if (appArgsError) return { error: appArgsError };
-    const targetFields = ["app_path", "app_name", "bundle_id", "executable_path"] as const;
-    const providedTargets = targetFields.filter((fieldName) => input[fieldName] !== undefined);
-    if (providedTargets.length !== 1) {
-      return {
-        error:
-          "electron.launch requires exactly one of app_path, app_name, bundle_id, or executable_path.",
-      };
-    }
+  return {
+    compiled: {
+      action: "list",
+      maxResults: validateOptionalElectronPositiveInteger(input, "max_results").value,
+      query: validateOptionalNonEmptyString(input, "query").value,
+    },
+  };
+}
+
+function compileElectronProbe(input: InputRecord): ElectronCompilationResult {
+  const unsupportedProbeField = findUnsupportedField(input, AGENT_BROWSER_ELECTRON_PROBE_FIELDS);
+  if (unsupportedProbeField) {
     return {
-      compiled: {
-        action: "launch",
-        allow: validateOptionalElectronStringArray(input, "allow").value,
-        appArgs,
-        deny: validateOptionalElectronStringArray(input, "deny").value,
-        appName: validateOptionalNonEmptyString(input, "app_name").value,
-        appPath: validateOptionalNonEmptyString(input, "app_path").value,
-        bundleId: validateOptionalNonEmptyString(input, "bundle_id").value,
-        executablePath: validateOptionalNonEmptyString(input, "executable_path").value,
-        handoff: handoff.value ?? "snapshot",
-        targetType: targetType.value ?? "page",
-        timeoutMs: validateOptionalElectronPositiveInteger(input, "timeout_ms").value,
-      },
+      error: `electron.probe only supports action, launch_id, and timeout_ms; remove electron.${unsupportedProbeField}.`,
     };
   }
-  const allowedFields = new Set(["action", "all", "launch_id", "timeout_ms"]);
-  const unsupportedFieldError = onlyAllowedElectronFields(input, action, allowedFields);
+  const launchId = validateOptionalNonEmptyString(input, "launch_id").value;
+  const timeoutMs = validateOptionalElectronPositiveInteger(input, "timeout_ms").value;
+  const compiled: CompiledAgentBrowserElectron = { action: "probe" };
+  if (launchId) compiled.launchId = launchId;
+  if (timeoutMs) compiled.timeoutMs = timeoutMs;
+  return { compiled };
+}
+
+function compileElectronLaunch(input: InputRecord): ElectronCompilationResult {
+  const unsupportedFieldError = onlyAllowedElectronFields(input, "launch", ELECTRON_LAUNCH_FIELDS);
+  if (unsupportedFieldError) return { error: unsupportedFieldError };
+  const appArgs = validateOptionalElectronStringArray(input, "app_args").value;
+  const appArgsError = validateElectronLaunchAppArgs(appArgs);
+  if (appArgsError) return { error: appArgsError };
+  const providedTargets = ELECTRON_LAUNCH_TARGET_FIELDS.filter(
+    (fieldName) => input[fieldName] !== undefined,
+  );
+  if (providedTargets.length !== 1) {
+    return {
+      error:
+        "electron.launch requires exactly one of app_path, app_name, bundle_id, or executable_path.",
+    };
+  }
+  return {
+    compiled: {
+      action: "launch",
+      allow: validateOptionalElectronStringArray(input, "allow").value,
+      appArgs,
+      deny: validateOptionalElectronStringArray(input, "deny").value,
+      appName: validateOptionalNonEmptyString(input, "app_name").value,
+      appPath: validateOptionalNonEmptyString(input, "app_path").value,
+      bundleId: validateOptionalNonEmptyString(input, "bundle_id").value,
+      executablePath: validateOptionalNonEmptyString(input, "executable_path").value,
+      handoff:
+        validateOptionalElectronEnum(input, "handoff", AGENT_BROWSER_ELECTRON_HANDOFFS).value ??
+        "snapshot",
+      targetType:
+        validateOptionalElectronEnum(input, "target_type", AGENT_BROWSER_ELECTRON_TARGET_TYPES)
+          .value ?? "page",
+      timeoutMs: validateOptionalElectronPositiveInteger(input, "timeout_ms").value,
+    },
+  };
+}
+
+function compileElectronSessionAction(
+  input: InputRecord,
+  action: Exclude<ElectronAction, "launch" | "list" | "probe">,
+): ElectronCompilationResult {
+  const unsupportedFieldError = onlyAllowedElectronFields(input, action, ELECTRON_SESSION_FIELDS);
   if (unsupportedFieldError) return { error: unsupportedFieldError };
   if (input.all === true && input.launch_id !== undefined) {
     return { error: `electron.${action} accepts launch_id or all, not both.` };
@@ -227,4 +254,20 @@ export function compileAgentBrowserElectron<Input>(
       timeoutMs: validateOptionalElectronPositiveInteger(input, "timeout_ms").value,
     },
   };
+}
+
+export function compileAgentBrowserElectron(input: RuntimeValue): ElectronCompilationResult {
+  if (!isInputRecord(input)) return { error: "electron must be an object." };
+  const action = input.action;
+  if (!isOneOf(action, AGENT_BROWSER_ELECTRON_ACTIONS)) {
+    return {
+      error: `electron.action must be one of: ${AGENT_BROWSER_ELECTRON_ACTIONS.join(", ")}.`,
+    };
+  }
+  const fieldError = getElectronFieldValidationError(input);
+  if (fieldError) return { error: fieldError };
+  if (action === "list") return compileElectronList(input);
+  if (action === "probe") return compileElectronProbe(input);
+  if (action === "launch") return compileElectronLaunch(input);
+  return compileElectronSessionAction(input, action);
 }

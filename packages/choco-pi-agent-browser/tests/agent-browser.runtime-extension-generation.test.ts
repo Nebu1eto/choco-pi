@@ -48,10 +48,12 @@ test("stale queued tree restore stops before touching its context", async () => 
     generation,
     isCurrent: (candidate: number) => candidate === generation,
     managedSessionQueue,
-    recover: async () => {
-      recoverCalls += 1;
-      void ctx.cwd;
-    },
+    recover: () =>
+      new Promise<void>((resolve) => {
+        recoverCalls += 1;
+        assert.ok(ctx.cwd);
+        resolve();
+      }),
     restore: () => {
       restoreCalls += 1;
       return ctx.cwd;
@@ -77,15 +79,17 @@ test("stale queued tree restore stops before touching its context", async () => 
     generation,
     isCurrent: (candidate: number) => candidate === generation,
     managedSessionQueue,
-    recover: async (cwd: string) => {
-      recoverCalls += 1;
-      assert.equal(cwd, "/current");
-    },
+    recover: (cwd: string) =>
+      new Promise<void>((resolve) => {
+        recoverCalls += 1;
+        assert.equal(cwd, "/current");
+        resolve();
+      }),
     restore: () => {
       restoreCalls += 1;
       return ctx.cwd;
     },
-    waitForActiveScripts: async () => undefined,
+    waitForActiveScripts: () => Promise.resolve(undefined),
   });
 
   assert.equal(restoreCalls, 1);

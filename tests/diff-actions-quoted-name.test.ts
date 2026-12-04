@@ -30,7 +30,9 @@ const QUOTED = 'q"b\\c\td é.txt';
 const UNTRACKED = 'new "\\\tü.txt';
 const WIDTH = 70;
 
-test("a C-quoted file name survives from the store through the rendered row and body", async (t) => {
+type Cleanup = { after(fn: () => void | Promise<void>): void };
+
+async function quotedNameRepository(t: Cleanup): Promise<string> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "diff-actions-quoted-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   await git(root, "init", "-q", "-b", "main");
@@ -42,15 +44,11 @@ test("a C-quoted file name survives from the store through the rendered row and 
   await git(root, "commit", "-qm", "base");
   await writeFile(join(root, QUOTED), "one\nadded line\n");
   await writeFile(join(root, UNTRACKED), "fresh\n");
-  assert.match(
-    await git(root, "diff", "--name-only"),
-    /^"q\\"b\\\\c\\td \\303\\251\.txt"/u,
-    "git quotes it",
-  );
+  return root;
+}
 
-  const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
-  let renders = 0;
+function mountPane(t: Cleanup, store: ReturnType<typeof createDiffStore>) {
+  const counter = { renders: 0 };
   const view = new PaneView({
     store,
     styler: plainPaneStyler,
@@ -61,13 +59,52 @@ test("a C-quoted file name survives from the store through the rendered row and 
       resizeBy: () => {},
       refresh: () => {},
       requestRender: () => {
-        renders += 1;
+        counter.renders += 1;
       },
       isToggleKey: () => false,
       isFocusKey: () => false,
     },
   });
-  t.after(() => view.dispose());
+  t.after(() => {
+    view.dispose();
+  });
+  return { view, counter };
+}
+
+function assertRowsShowDecodedNames(lines: readonly string[]): void {
+  assert.ok(
+    lines.some((line) => line.includes('q"b\\c␉d é.txt')),
+    "row shows the name, tab as ␉",
+  );
+  assert.ok(
+    lines.some((line) => line.includes('new "\\␉ü.txt')),
+    "untracked row too",
+  );
+  assert.ok(
+    lines.some((line) => line.includes("+ added line")),
+    "body of the quoted file",
+  );
+  assert.ok(
+    lines.some((line) => line.includes("+ fresh")),
+    "body of the untracked file",
+  );
+  assert.equal(lines.filter((line) => line.includes("\t")).length, 0, "no raw tab drawn");
+  assert.equal(lines.filter((line) => visibleWidth(line) > WIDTH).length, 0);
+}
+
+test("a C-quoted file name survives from the store through the rendered row and body", async (t) => {
+  const root = await quotedNameRepository(t);
+  assert.match(
+    await git(root, "diff", "--name-only"),
+    /^"q\\"b\\\\c\\td \\303\\251\.txt"/u,
+    "git quotes it",
+  );
+
+  const store = createDiffStore({ cwd: root });
+  t.after(() => {
+    store.dispose();
+  });
+  const { view, counter } = mountPane(t, store);
   await store.refreshNow();
   view.setState(store.getState());
   assert.deepEqual(
@@ -94,25 +131,7 @@ test("a C-quoted file name survives from the store through the rendered row and 
     view.select(index);
     view.toggleExpanded();
   }
-  await until(() => view.bodies.size === 2 && renders >= 2, "both bodies loaded");
+  await until(() => view.bodies.size === 2 && counter.renders >= 2, "both bodies loaded");
   await flush();
-  const lines = view.renderBody(WIDTH, true);
-  assert.ok(
-    lines.some((line) => line.includes('q"b\\c␉d é.txt')),
-    "row shows the name, tab as ␉",
-  );
-  assert.ok(
-    lines.some((line) => line.includes('new "\\␉ü.txt')),
-    "untracked row too",
-  );
-  assert.ok(
-    lines.some((line) => line.includes("+ added line")),
-    "body of the quoted file",
-  );
-  assert.ok(
-    lines.some((line) => line.includes("+ fresh")),
-    "body of the untracked file",
-  );
-  assert.equal(lines.filter((line) => line.includes("\t")).length, 0, "no raw tab drawn");
-  assert.equal(lines.filter((line) => visibleWidth(line) > WIDTH).length, 0);
+  assertRowsShowDecodedNames(view.renderBody(WIDTH, true));
 });

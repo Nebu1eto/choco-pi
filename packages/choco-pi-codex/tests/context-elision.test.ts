@@ -4,12 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import {
-  SessionManager,
-  type ExtensionAPI,
-  type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import type { Api, Message, Model, ToolResultMessage } from "@earendil-works/pi-ai";
+import { arr, compile, num, obj, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { COMPACTION_TRUNCATED_TOOL_OUTPUT_MESSAGE } from "../src/adapter/compaction/request-shrink.ts";
 import {
   isAdapterRuntime,
@@ -24,7 +22,19 @@ import {
 } from "../src/extension/context-elision.ts";
 import { rewriteCodexProviderRequest } from "../src/adapter/provider-request.ts";
 import { registerCodexEvents } from "../src/extension/events.ts";
-import { createCodexExtensionRuntime } from "../src/extension/runtime.ts";
+import {
+  createCodexExtensionRuntime,
+  type CodexExtensionRuntime,
+} from "../src/extension/runtime.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+} from "../../../tests/helpers/host-fixtures.ts";
+import {
+  defaultCodexEventDependencies,
+  makeCodexModel,
+  textMessages,
+} from "./codex-host-fixtures.ts";
 import {
   closeNativeSteering,
   openNativeSteering,
@@ -37,7 +47,7 @@ import type {
   WebSocketLike,
 } from "../src/providers/openai-codex/types.ts";
 
-const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 1 });
+const user = (content: string): Message => ({ role: "user", content, timestamp: 1 });
 const result = (text: string, overrides: Partial<ToolResultMessage> = {}): ToolResultMessage => ({
   role: "toolResult",
   toolCallId: "call-1",
@@ -47,7 +57,7 @@ const result = (text: string, overrides: Partial<ToolResultMessage> = {}): ToolR
   content: [{ type: "text", text }],
   ...overrides,
 });
-const history = (text = "x".repeat(ELISION_STEP_CHARS)): AgentMessage[] => [
+const history = (text = "x".repeat(ELISION_STEP_CHARS)): Message[] => [
   user("first"),
   result(text),
   user("second"),
@@ -125,7 +135,9 @@ test("request copies preserve pairing, non-text blocks, last two turns and input
   Object.freeze(messages);
   const rewritten = elideToolResults(messages, cutFor(messages));
   assert.deepEqual(messages, original);
-  rewritten.forEach((message, index) => assert.notEqual(message, messages[index]));
+  rewritten.forEach((message, index) => {
+    assert.notEqual(message, messages[index]);
+  });
   assert.deepEqual(rewritten.slice(2), messages.slice(2));
   const old = rewritten[1];
   assert.ok(old?.role === "toolResult");
@@ -175,70 +187,77 @@ test("errors, encrypted web outputs and small results neither count nor change",
   }
 });
 
-type FixtureValue = {} | null | undefined;
-type Handler = (event: FixtureValue, ctx: ExtensionContext) => FixtureValue | Promise<FixtureValue>;
-function fixture<T>(value: FixtureValue): T {
-  // SAFETY: Fixtures provide the host members reached by registered handlers only.
-  return value as T;
+function hostModel(fields: Pick<Model<Api>, "provider" | "api" | "id" | "input">): Model<Api> {
+  return makeCodexModel({ ...fields, name: fields.id, baseUrl: "https://example.invalid" });
 }
 
-function harness(manager = SessionManager.inMemory()) {
-  const handlers = new Map<string, Handler[]>();
-  const pi = fixture<ExtensionAPI>({
-    on(name: string, handler: Handler) {
-      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+const isUsageLimitEntryData = compile(obj({ observedAt: num() })).check;
+const isContextResult = compile(obj({ messages: arr(unknown()) }, { open: true })).check;
+
+function contextMessages(response: RuntimeValue): unknown[] {
+  assert.ok(isContextResult(response), "context must return messages");
+  return response.messages;
+}
+
+async function harness(manager = SessionManager.inMemory()) {
+  let runtime: CodexExtensionRuntime | undefined;
+  const dependencies = defaultCodexEventDependencies();
+  const loaded = await loadFixtureExtension(
+    (pi) => {
+      const created = createCodexExtensionRuntime(pi);
+      created.configureDiagnostics = () => Promise.resolve();
+      created.startPrewarm = () => undefined;
+      created.execEnv = () => ({});
+      runtime = created;
+      registerCodexEvents(
+        pi,
+        created,
+        dependencies.tools,
+        dependencies.ui,
+        dependencies.codeMode,
+        dependencies.proxyProvider,
+      );
     },
-    appendEntry(name: string, data: FixtureValue) {
-      manager.appendCustomEntry(name, data);
+    {
+      appendEntry: (customType, data) => {
+        manager.appendCustomEntry(customType, data);
+      },
+      getActiveTools: () => [],
+      setActiveTools: () => undefined,
     },
-    getActiveTools: () => [],
-    setActiveTools() {},
-  });
-  const runtime = createCodexExtensionRuntime(pi);
-  runtime.configureDiagnostics = () => Promise.resolve();
-  runtime.startPrewarm = () => undefined;
-  runtime.execEnv = () => ({});
-  const ctx = fixture<ExtensionContext>({
+  );
+  assert.ok(runtime);
+  const codexRuntime = runtime;
+  const ctx = makeExtensionContext({
     sessionManager: manager,
     cwd: process.cwd(),
     hasUI: false,
     isProjectTrusted: () => false,
     getSystemPrompt: () => "system",
-    modelRegistry: {},
     model: undefined,
   });
-  registerCodexEvents(
-    pi,
-    runtime,
-    fixture({ ensureOptionalTools() {} }),
-    fixture({ invalidateUsageStatus() {}, refreshUsageStatus: () => Promise.resolve() }),
-    fixture({
-      prepare: () => Promise.resolve(),
-      shutdownHost: () => Promise.resolve(),
-      refreshPromptTools: (prompt: string) => prompt,
-    }),
-    fixture({ applyConfig() {} }),
-  );
-  const invoke = (name: string, event: FixtureValue = {}) => {
-    const registered = handlers.get(name);
-    assert.ok(registered?.length);
+  const invoke = (name: string, event: RuntimeValue = {}) => {
+    const registered = loaded.handlers(name);
+    assert.ok(registered.length);
     return registered.map((handler) => handler(event, ctx)).at(-1);
   };
   const activate = () => {
-    ctx.model = fixture({
-      provider: "openai-codex",
-      api: "openai-codex-responses",
-      id: "gpt-6-astra",
-      input: ["text", "image"],
-    });
-    runtime.state.config.voiceFeaturesOnly = false;
+    ctx.model = makeCodexModel();
+    codexRuntime.state.config.voiceFeaturesOnly = false;
   };
   const context = () => {
-    const response = invoke("context", { messages: manager.buildSessionContext().messages });
+    const response: RuntimeValue = invoke("context", {
+      messages: manager.buildSessionContext().messages,
+    });
     assert.ok(!(response instanceof Promise), "context elision must stay synchronous");
-    return fixture<{ messages: AgentMessage[] }>(response).messages;
+    return contextMessages(response);
   };
-  return { manager, runtime, ctx, invoke, activate, context };
+  const invokeSync = (name: string, event: RuntimeValue = {}) => {
+    const result: unknown = invoke(name, event);
+    assert.ok(!(result instanceof Promise), name + " must stay synchronous");
+    return result;
+  };
+  return { manager, runtime: codexRuntime, ctx, invoke, invokeSync, activate, context };
 }
 
 async function withIsolatedAgentDir(run: () => Promise<void>): Promise<void> {
@@ -256,8 +275,8 @@ async function withIsolatedAgentDir(run: () => Promise<void>): Promise<void> {
 
 test("wire hooks persist once, restore maximum epoch cut, and reset after compaction", async () => {
   await withIsolatedAgentDir(async () => {
-    const first = harness();
-    for (const message of history()) first.manager.appendMessage(fixture(message));
+    const first = await harness();
+    for (const message of history()) first.manager.appendMessage(message);
     await first.invoke("session_start", { reason: "resume" });
     first.activate();
     const originals = first.manager.buildSessionContext().messages;
@@ -268,12 +287,12 @@ test("wire hooks persist once, restore maximum epoch cut, and reset after compac
     assert.deepEqual(persisted.data, { epoch: "", cut: 2 });
     const rewritten = first.context();
     assert.notDeepEqual(rewritten[1], originals[1]);
-    first.invoke("turn_start");
+    await first.invoke("turn_start");
     assert.equal(first.manager.getLeafEntry(), persisted);
     assert.deepEqual(first.manager.buildSessionContext().messages, originals);
     first.manager.appendCustomEntry("codex-context-elision", { epoch: "", cut: 0 });
     first.manager.appendCustomEntry("codex-context-elision", { epoch: "unrelated", cut: 999 });
-    const resumed = harness(first.manager);
+    const resumed = await harness(first.manager);
     await resumed.invoke("session_start", { reason: "resume" });
     resumed.activate();
     assert.deepEqual(resumed.context(), rewritten);
@@ -285,11 +304,11 @@ test("wire hooks persist once, restore maximum epoch cut, and reset after compac
       fromExtension: false,
     });
     assert.deepEqual(resumed.context(), first.manager.buildSessionContext().messages);
-    resumed.invoke("turn_start");
+    await resumed.invoke("turn_start");
     const next = first.manager.getLeafEntry();
     assert.ok(next?.type === "custom");
     assert.deepEqual(next.data, { epoch: compactionId, cut: 3 });
-    const afterCompaction = harness(first.manager);
+    const afterCompaction = await harness(first.manager);
     await afterCompaction.invoke("session_start", { reason: "resume" });
     afterCompaction.activate();
     assert.deepEqual(afterCompaction.context(), resumed.context());
@@ -298,12 +317,12 @@ test("wire hooks persist once, restore maximum epoch cut, and reset after compac
 
 test("branch navigation cannot carry a cut from a different branch", async () => {
   await withIsolatedAgentDir(async () => {
-    const host = harness();
-    for (const message of history()) host.manager.appendMessage(fixture(message));
+    const host = await harness();
+    for (const message of history()) host.manager.appendMessage(message);
     const branchPoint = host.manager.getLeafId();
     assert.ok(branchPoint);
     host.activate();
-    host.invoke("turn_start");
+    await host.invoke("turn_start");
     const elidedLeaf = host.manager.getLeafId();
     assert.ok(elidedLeaf);
     const rewritten = host.context();
@@ -335,10 +354,10 @@ class Socket implements WebSocketLike {
 }
 
 test("pending native steering preserves frozen elision and blocks cut advancement", async () => {
-  const host = harness();
-  for (const message of history()) host.manager.appendMessage(fixture(message));
+  const host = await harness();
+  for (const message of history()) host.manager.appendMessage(message);
   host.activate();
-  host.invoke("turn_start");
+  await host.invoke("turn_start");
   const rewritten = host.context();
   const owner = host.manager.getSessionId();
   const socket = new Socket();
@@ -353,7 +372,7 @@ test("pending native steering preserves frozen elision and blocks cut advancemen
     tool_choice: "auto",
     parallel_tool_calls: true,
   };
-  let pending: AgentMessage[] | undefined;
+  let pending: unknown[] | undefined;
   try {
     connection.begin(body);
     const events = connection.responseEvents(undefined, 1000)[Symbol.asyncIterator]();
@@ -362,9 +381,9 @@ test("pending native steering preserves frozen elision and blocks cut advancemen
     assert.equal(steerNativeResponse(owner, "follow up"), true);
     pending = host.context();
     assert.deepEqual(pending, rewritten);
-    host.manager.appendMessage(fixture(user("next")));
+    host.manager.appendMessage(user("next"));
     const leaf = host.manager.getLeafEntry();
-    host.invoke("turn_start");
+    await host.invoke("turn_start");
     assert.equal(host.manager.getLeafEntry(), leaf);
   } finally {
     closeNativeSteering(owner);
@@ -373,20 +392,19 @@ test("pending native steering preserves frozen elision and blocks cut advancemen
   assert.deepEqual(cleared, rewritten);
   assert.ok(pending);
   const sequenceEligibleChars = [rewritten, pending, cleared].map((messages) =>
-    messages.reduce((total, message) => total + eligibleToolResultChars(message), 0),
+    textMessages(messages).reduce((total, message) => total + eligibleToolResultChars(message), 0),
   );
   assert.deepEqual(
     sequenceEligibleChars,
     [...sequenceEligibleChars].sort((a, b) => b - a),
   );
 });
-
-test("inactive runtimes bypass context elision and cut advancement", () => {
-  const host = harness();
-  for (const message of history()) host.manager.appendMessage(fixture(message));
+test("inactive runtimes bypass context elision and cut advancement", async () => {
+  const host = await harness();
+  for (const message of history()) host.manager.appendMessage(message);
   host.activate();
-  host.invoke("turn_start");
-  host.ctx.model = fixture({
+  host.invokeSync("turn_start");
+  host.ctx.model = hostModel({
     provider: "anthropic",
     api: "anthropic-messages",
     id: "claude-sonnet-4-5",
@@ -395,34 +413,34 @@ test("inactive runtimes bypass context elision and cut advancement", () => {
   host.runtime.state.config.scope.allProviders = "off";
   assert.deepEqual(host.context(), host.manager.buildSessionContext().messages);
   const leaf = host.manager.getLeafEntry();
-  host.invoke("turn_start");
+  host.invokeSync("turn_start");
   assert.equal(host.manager.getLeafEntry(), leaf);
 });
 
-test("non-Codex prompt-cached adapter providers never elide or advance the cut", () => {
+test("non-Codex prompt-cached adapter providers never elide or advance the cut", async () => {
   for (const model of [
     { provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-4-5" },
     { provider: "google", api: "google-generative-ai", id: "gemini-2.5-pro" },
     { provider: "xai", api: "openai-responses", id: "grok-4" },
   ]) {
-    const host = harness();
-    for (const message of history()) host.manager.appendMessage(fixture(message));
+    const host = await harness();
+    for (const message of history()) host.manager.appendMessage(message);
     host.activate();
-    host.invoke("turn_start");
-    host.ctx.model = fixture({ ...model, input: ["text"] });
+    host.invokeSync("turn_start");
+    host.ctx.model = hostModel({ ...model, input: ["text"] });
     assert.ok(isAdapterRuntime(resolveCodexRuntimePlan(host.ctx, host.runtime.state.config)));
     assert.deepEqual(host.context(), host.manager.buildSessionContext().messages);
-    host.manager.appendMessage(fixture(user("next")));
+    host.manager.appendMessage(user("next"));
     const leaf = host.manager.getLeafEntry();
-    host.invoke("turn_start");
+    host.invokeSync("turn_start");
     assert.equal(host.manager.getLeafEntry(), leaf);
   }
 });
 
-test("message_end persists an observedAt-only usage-limit entry for openai sign-in", () => {
-  const host = harness();
+test("message_end persists an observedAt-only usage-limit entry for openai sign-in", async () => {
+  const host = await harness();
   const before = Date.now();
-  host.invoke("message_end", {
+  host.invokeSync("message_end", {
     message: {
       role: "assistant",
       content: [],
@@ -437,10 +455,10 @@ test("message_end persists an observedAt-only usage-limit entry for openai sign-
   const entry = host.manager.getLeafEntry();
   assert.ok(entry?.type === "custom");
   assert.equal(entry.customType, "choco-pi-codex-usage-limit");
-  const data = fixture<{ observedAt: number }>(entry.data);
-  assert.deepEqual(Object.keys(data), ["observedAt"]);
+  const data = entry.data;
+  assert.ok(isUsageLimitEntryData(data));
   assert.ok(data.observedAt >= before && data.observedAt <= Date.now());
-  host.invoke("message_end", {
+  host.invokeSync("message_end", {
     message: {
       role: "assistant",
       content: [],
@@ -457,8 +475,8 @@ test("message_end persists an observedAt-only usage-limit entry for openai sign-
 
 test("a cancelled session switch keeps the legacy request rewrite while background compaction is off", async () => {
   await withIsolatedAgentDir(async () => {
-    const host = harness();
-    host.manager.appendMessage(fixture(user("hello")));
+    const host = await harness();
+    host.manager.appendMessage(user("hello"));
     await host.invoke("session_start", { reason: "resume" });
     host.activate();
     const payload = () => ({
@@ -470,7 +488,7 @@ test("a cancelled session switch keeps the legacy request rewrite while backgrou
     });
     const expected = await rewriteCodexProviderRequest(payload(), host.ctx, host.runtime.state);
     assert.notEqual(expected, undefined);
-    host.invoke("session_before_switch", { reason: "new" });
+    await host.invoke("session_before_switch", { reason: "new" });
     const actual = await host.invoke("before_provider_request", { payload: payload() });
     assert.deepEqual(actual, expected);
   });

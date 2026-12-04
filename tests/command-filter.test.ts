@@ -1,24 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ExtensionRunner } from "@earendil-works/pi-coding-agent";
+import { ExtensionRunner, type AutocompleteProviderFactory } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import commandFilter from "../profile/extensions/command-filter.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  makeExtensionAPI,
+  makeExtensionContext,
+  makeExtensionUIContext,
+} from "./helpers/host-fixtures.ts";
+import { ownPropertyValue } from "./helpers/runtime-load.ts";
 
-type Handler = (event: RuntimeValue, ctx: RuntimeValue) => void;
-type AutocompleteFactory = (current: RuntimeValue) => RuntimeValue;
+const APPLIED_FLAG = "__chocoPiCommandFilterApplied";
 
-function createPi(handlers: Handler[]) {
-  return { on: (_event: string, handler: Handler) => handlers.push(handler) };
+function suggestionsOf(provider: AutocompleteProvider) {
+  return provider.getSuggestions(["/mod"], 0, 4, { signal: AbortSignal.timeout(5000) });
 }
 
 test("hides internal commands from completion without blocking execution", () => {
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const prototype = ExtensionRunner.prototype as any;
-  const originalRegistered = prototype.getRegisteredCommands;
-  const originalGetCommand = prototype.getCommand;
+  const prototype = ExtensionRunner.prototype;
+  const originalRegistered = Object.getOwnPropertyDescriptor(prototype, "getRegisteredCommands");
+  const originalGetCommand = Object.getOwnPropertyDescriptor(prototype, "getCommand");
+  assert.ok(originalRegistered && originalGetCommand);
   const commands = [
     "llama",
     "apex-refresh",
@@ -28,74 +31,85 @@ test("hides internal commands from completion without blocking execution", () =>
     "usage",
   ].map((name) => ({ name, sourceInfo: { path: "test" } }));
 
-  prototype.getRegisteredCommands = () => commands;
-  prototype.__chocoPiCommandFilterApplied = false;
+  Object.defineProperty(prototype, "getRegisteredCommands", { value: () => commands });
+  Reflect.set(prototype, "__chocoPiCommandFilterApplied", false);
   try {
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    commandFilter(createPi([]) as any);
+    commandFilter(makeExtensionAPI());
 
     assert.deepEqual(
-      prototype.getRegisteredCommands.call({}).map((command: { name: string }) => command.name),
+      prototype.getRegisteredCommands.call({}).map((command) => command.name),
       ["usage"],
     );
-    assert.equal(prototype.getCommand, originalGetCommand);
+    assert.equal(
+      Object.getOwnPropertyDescriptor(prototype, "getCommand")?.value,
+      originalGetCommand.value,
+    );
   } finally {
-    prototype.getRegisteredCommands = originalRegistered;
-    delete prototype.__chocoPiCommandFilterApplied;
+    Object.defineProperty(prototype, "getRegisteredCommands", originalRegistered);
+    Reflect.deleteProperty(prototype, "__chocoPiCommandFilterApplied");
   }
 });
 
 test("hides built-in commands from the editor without blocking execution", async () => {
-  const handlers: Handler[] = [];
-  const prototype = reinterpretHostValue<Record<string, RuntimeValue>>(ExtensionRunner.prototype);
-  const originalApplied = prototype["__chocoPiCommandFilterApplied"];
-  prototype["__chocoPiCommandFilterApplied"] = true;
+  const originalApplied = ownPropertyValue(ExtensionRunner.prototype, APPLIED_FLAG);
+  Reflect.set(ExtensionRunner.prototype, APPLIED_FLAG, true);
   try {
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    commandFilter(createPi(handlers) as never);
-    assert.equal(handlers.length, 1, "the filter must register a session_start handler");
+    const fixture = await loadFixtureExtension(commandFilter);
+    const registered = [...fixture.extension.handlers.values()].flat();
+    assert.equal(registered.length, 1, "the filter must register a session_start handler");
 
-    let factory: AutocompleteFactory | undefined;
-    handlers[0]?.(undefined, {
-      mode: "tui",
-      ui: { addAutocompleteProvider: (value: AutocompleteFactory) => (factory = value) },
-    });
+    let factory: AutocompleteProviderFactory | undefined;
+    await fixture.handler("session_start")(
+      undefined,
+      makeExtensionContext({
+        mode: "tui",
+        ui: makeExtensionUIContext({
+          addAutocompleteProvider: (value) => {
+            factory = value;
+          },
+        }),
+      }),
+    );
     assert.ok(factory, "a TUI session must receive the wrapper");
 
-    const base = {
-      getSuggestions: async () => ({
-        items: [
-          { value: "model", label: "model" },
-          { value: "scoped-models", label: "scoped-models" },
-        ],
-        prefix: "/mod",
-      }),
+    const base: AutocompleteProvider = {
+      getSuggestions: () =>
+        Promise.resolve({
+          items: [
+            { value: "model", label: "model" },
+            { value: "scoped-models", label: "scoped-models" },
+          ],
+          prefix: "/mod",
+        }),
       applyCompletion: () => ({ lines: ["done"], cursorLine: 0, cursorCol: 0 }),
     };
-    // SAFETY: the wrapper returns the provider shape the editor calls, delegating to `base`.
-    const wrapped = factory(base) as {
-      getSuggestions: () => Promise<{ items: { value: string }[] } | null>;
-      applyCompletion: () => { lines: string[] };
-    };
-    const suggestions = await wrapped.getSuggestions();
+    const wrapped = factory(base);
+    const suggestions = await suggestionsOf(wrapped);
     assert.deepEqual(
       suggestions?.items.map((item) => item.value),
       ["model"],
     );
-    assert.deepEqual(wrapped.applyCompletion().lines, ["done"], "completion still delegates");
+    assert.deepEqual(
+      wrapped.applyCompletion(["/mod"], 0, 4, { value: "model", label: "model" }, "/mod").lines,
+      ["done"],
+      "completion still delegates",
+    );
 
-    const paths = {
+    const paths: AutocompleteProvider = {
       ...base,
-      getSuggestions: async () => ({ items: [{ value: "scoped-models" }], prefix: "./scoped" }),
+      getSuggestions: () =>
+        Promise.resolve({
+          items: [{ value: "scoped-models", label: "scoped-models" }],
+          prefix: "./scoped",
+        }),
     };
-    // SAFETY: same wrapper shape, over a provider that answers a path prefix.
-    const wrappedPaths = factory(paths) as { getSuggestions: () => Promise<RuntimeValue> };
-    assert.deepEqual(await wrappedPaths.getSuggestions(), {
-      items: [{ value: "scoped-models" }],
+    assert.deepEqual(await suggestionsOf(factory(paths)), {
+      items: [{ value: "scoped-models", label: "scoped-models" }],
       prefix: "./scoped",
     });
   } finally {
-    if (originalApplied === undefined) delete prototype["__chocoPiCommandFilterApplied"];
-    else prototype["__chocoPiCommandFilterApplied"] = originalApplied;
+    if (originalApplied === undefined)
+      Reflect.deleteProperty(ExtensionRunner.prototype, APPLIED_FLAG);
+    else Reflect.set(ExtensionRunner.prototype, APPLIED_FLAG, originalApplied);
   }
 });

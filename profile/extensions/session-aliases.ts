@@ -1,23 +1,25 @@
 import { unlink } from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { errorCode } from "@choco-pi/shared/value-guards";
 
 export async function deleteSessionRecord(sessionFile: string | undefined): Promise<void> {
   if (!sessionFile) return;
   try {
     await unlink(sessionFile);
   } catch (error) {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (errorCode(error) !== "ENOENT") throw error;
   }
 }
 
 export default function sessionAliases(pi: ExtensionAPI): void {
   pi.registerCommand("exit", {
     description: "Quit choco-pi (alias for /quit)",
-    handler: async (_args, ctx) => {
-      if (ctx.mode !== "tui") ctx.ui.notify("Exiting Pi.", "info");
-      ctx.shutdown();
-    },
+    handler: (_args, ctx) =>
+      new Promise<void>((resolve) => {
+        if (ctx.mode !== "tui") ctx.ui.notify("Exiting Pi.", "info");
+        ctx.shutdown();
+        resolve();
+      }),
   });
 
   pi.registerCommand("clear", {
@@ -28,9 +30,11 @@ export default function sessionAliases(pi: ExtensionAPI): void {
         ctx.mode === "tui"
           ? undefined
           : {
-              withSession: async (fresh) => {
-                fresh.ui.notify("Started a new session.", "info");
-              },
+              withSession: (fresh) =>
+                new Promise<void>((resolve) => {
+                  fresh.ui.notify("Started a new session.", "info");
+                  resolve();
+                }),
             },
       );
       if (result.cancelled) {

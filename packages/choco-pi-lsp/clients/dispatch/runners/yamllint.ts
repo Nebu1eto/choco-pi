@@ -15,9 +15,7 @@ function parseYamllintParsable(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const match = line.match(
-      /^(.*?):(\d+):(\d+):\s*\[(error|warning)\]\s*(.*?)\s*\(([^)]+)\)\s*$/i,
-    );
+    const match = /^(.*?):(\d+):(\d+):\s*\[(error|warning)\]\s*(.*?)\s*\(([^)]+)\)\s*$/i.exec(line);
     if (!match) continue;
 
     const severity = match[4].toLowerCase() === "error" ? "error" : "warning";

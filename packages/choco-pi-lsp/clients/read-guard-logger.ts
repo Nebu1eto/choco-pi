@@ -2,6 +2,7 @@ import {
   isFiniteNumber,
   isObjectRecord,
   isString,
+  readObjectProperty,
   type LspBoundaryValue,
   type LspDictionaryValue,
 } from "./runtime-guards.ts";
@@ -82,18 +83,14 @@ export function sanitizeCorrelationId(value: LspBoundaryValue): string | undefin
 }
 
 export function getReadGuardCorrelationId(event: LspBoundaryValue): string {
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const value = (event ?? {}) as Record<string, LspDictionaryValue>;
-
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const details = (value.details ?? {}) as Record<string, LspDictionaryValue>;
+  const details = readObjectProperty(event, "details");
   for (const candidate of [
-    details.readGuardCorrelationId,
-    details.toolCallId,
-    value.toolCallId,
-    value.callId,
-    value.requestId,
-    value.id,
+    readObjectProperty(details, "readGuardCorrelationId"),
+    readObjectProperty(details, "toolCallId"),
+    readObjectProperty(event, "toolCallId"),
+    readObjectProperty(event, "callId"),
+    readObjectProperty(event, "requestId"),
+    readObjectProperty(event, "id"),
   ]) {
     const sanitized = sanitizeCorrelationId(candidate);
     if (sanitized) return sanitized;
@@ -121,7 +118,7 @@ export function formatBoundedEditIndexes(indexes: number[]): string {
     .join(", ");
 }
 
-export function createReadGuardEditBatchSummary(args: {
+export interface ReadGuardEditBatchInput {
   requestedIndexes: number[];
   requestedTotal?: number;
   resolvedIndexes?: number[];
@@ -136,59 +133,101 @@ export function createReadGuardEditBatchSummary(args: {
   postEditStatus?: ReadGuardEditBatchSummary["postEditStatus"];
   terminalStatus?: ReadGuardEditBatchSummary["terminalStatus"];
   durationMs?: number;
-}): ReadGuardEditBatchSummary {
-  const requestedSource = validIndexes(args.requestedIndexes);
-  const resolvedSource = validIndexes(args.resolvedIndexes ?? []);
-  const rejectedSource = (args.rejectedReasons ?? []).filter(
-    (entry) => Number.isInteger(entry.index) && entry.index >= 0,
-  );
-  const appliedSource = validIndexes(args.appliedIndexes ?? []);
-  const requestedIndexes = boundedEditIndexes(requestedSource);
-  const resolvedIndexes = boundedEditIndexes(resolvedSource);
-  const rejectedReasons = rejectedSource.slice(0, MAX_EDIT_BATCH_ITEMS);
-  const rejectedIndexes = boundedEditIndexes(rejectedSource.map((entry) => entry.index));
-  const appliedIndexes = boundedEditIndexes(appliedSource);
-  const participantSource = (args.participantIds ?? []).filter(
-    (id): id is string => isString(id) && id.length > 0,
-  );
-  const participantIds = [...new Set(participantSource)].slice(0, MAX_EDIT_BATCH_ITEMS);
+}
+
+interface EditBatchSources {
+  readonly requested: number[];
+  readonly resolved: number[];
+  readonly rejected: EditBatchRejection[];
+  readonly applied: number[];
+  readonly participants: string[];
+}
+
+function editBatchSources(args: ReadGuardEditBatchInput): EditBatchSources {
+  return {
+    requested: validIndexes(args.requestedIndexes),
+    resolved: validIndexes(args.resolvedIndexes ?? []),
+    rejected: (args.rejectedReasons ?? []).filter(
+      (entry) => Number.isInteger(entry.index) && entry.index >= 0,
+    ),
+    applied: validIndexes(args.appliedIndexes ?? []),
+    participants: (args.participantIds ?? []).filter(
+      (id): id is string => isString(id) && id.length > 0,
+    ),
+  };
+}
+
+interface EditBatchTotals {
+  readonly requested: number;
+  readonly resolved: number;
+  readonly rejected: number;
+  readonly applied: number;
+  readonly participants: number;
+}
+
+function editBatchTotals(
+  args: ReadGuardEditBatchInput,
+  sources: EditBatchSources,
+): EditBatchTotals {
+  return {
+    requested: args.requestedTotal ?? sources.requested.length,
+    resolved: args.resolvedTotal ?? sources.resolved.length,
+    rejected: args.rejectedTotal ?? sources.rejected.length,
+    applied: args.appliedTotal ?? sources.applied.length,
+    participants: args.participantTotal ?? sources.participants.length,
+  };
+}
+
+function derivedTerminalStatus(
+  commitStatus: ReadGuardEditBatchSummary["commitStatus"],
+  postEditStatus: ReadGuardEditBatchSummary["postEditStatus"],
+  hasRejections: boolean,
+): ReadGuardEditBatchSummary["terminalStatus"] {
+  if (postEditStatus === "failed" || commitStatus === "failed") return "failed";
+  if (commitStatus === "not_attempted" && hasRejections) return "blocked";
+  return commitStatus === "no_changes" ? "skipped" : "success";
+}
+
+export function createReadGuardEditBatchSummary(
+  args: ReadGuardEditBatchInput,
+): ReadGuardEditBatchSummary {
+  const sources = editBatchSources(args);
+  const totals = editBatchTotals(args, sources);
+  const requestedIndexes = boundedEditIndexes(sources.requested);
+  const resolvedIndexes = boundedEditIndexes(sources.resolved);
+  const rejectedReasons = sources.rejected.slice(0, MAX_EDIT_BATCH_ITEMS);
+  const rejectedIndexes = boundedEditIndexes(sources.rejected.map((entry) => entry.index));
+  const appliedIndexes = boundedEditIndexes(sources.applied);
+  const participantIds = [...new Set(sources.participants)].slice(0, MAX_EDIT_BATCH_ITEMS);
   const commitStatus = args.commitStatus ?? "not_attempted";
   const postEditStatus = args.postEditStatus ?? "not_run";
-  const terminalStatus =
-    args.terminalStatus ??
-    (postEditStatus === "failed" || commitStatus === "failed"
-      ? "failed"
-      : commitStatus === "not_attempted" && rejectedSource.length > 0
-        ? "blocked"
-        : commitStatus === "no_changes"
-          ? "skipped"
-          : "success");
   return {
-    requestedCount: requestedSource.length,
-    requestedTotal: args.requestedTotal ?? requestedSource.length,
+    requestedCount: sources.requested.length,
+    requestedTotal: totals.requested,
     requestedIndexes,
-    resolvedCount: resolvedSource.length,
-    resolvedTotal: args.resolvedTotal ?? resolvedSource.length,
+    resolvedCount: sources.resolved.length,
+    resolvedTotal: totals.resolved,
     resolvedIndexes,
-    rejectedCount: rejectedSource.length,
-    rejectedTotal: args.rejectedTotal ?? rejectedSource.length,
+    rejectedCount: sources.rejected.length,
+    rejectedTotal: totals.rejected,
     rejectedIndexes,
     rejectedReasons,
-    appliedCount: appliedSource.length,
-    appliedTotal: args.appliedTotal ?? appliedSource.length,
+    appliedCount: sources.applied.length,
+    appliedTotal: totals.applied,
     appliedIndexes,
     participantIds,
-    participantTotal: args.participantTotal ?? participantSource.length,
-    participantIdsTruncated:
-      (args.participantTotal ?? participantSource.length) > participantIds.length,
+    participantTotal: totals.participants,
+    participantIdsTruncated: totals.participants > participantIds.length,
     indexesTruncated:
-      (args.requestedTotal ?? requestedSource.length) > requestedIndexes.length ||
-      (args.resolvedTotal ?? resolvedSource.length) > resolvedIndexes.length ||
-      (args.rejectedTotal ?? rejectedSource.length) > rejectedIndexes.length ||
-      (args.appliedTotal ?? appliedSource.length) > appliedIndexes.length,
+      totals.requested > requestedIndexes.length ||
+      totals.resolved > resolvedIndexes.length ||
+      totals.rejected > rejectedIndexes.length ||
+      totals.applied > appliedIndexes.length,
     commitStatus,
     postEditStatus,
-    terminalStatus,
+    terminalStatus:
+      args.terminalStatus ??
+      derivedTerminalStatus(commitStatus, postEditStatus, sources.rejected.length > 0),
     durationMs: Math.max(0, Math.min(args.durationMs ?? 0, 86_400_000)),
   };
 }
@@ -210,28 +249,30 @@ export interface ReadGuardLogEntry {
   metadata?: Record<string, LspDictionaryValue>;
 }
 
+const ALWAYS_LOGGED_EVENTS = new Set([
+  "edit_blocked",
+  "edit_warned",
+  "exemption_added",
+  "oldtext_not_found",
+  "oldtext_duplicate",
+  "oldtext_indent_autopatched",
+  "oldtext_trailing_ws_autopatched",
+  "oldtext_escape_autopatched",
+  "edit_range_relocated",
+  "edit_preflight_blocked",
+  "edit_partial_apply",
+  "edit_partial_apply_skipped",
+  "edit_post_edit_pipeline_failed",
+  "edit_batch_summary",
+  "edit_batch_summary_overflow",
+  "touched_lines_missing",
+]);
+
 function shouldLogEvent(event: string): boolean {
   if (VERBOSE_READ_GUARD_LOG) return true;
   if (event === "edit_allowed") return LOG_ALLOWED_EDITS;
   if (event === "range_snapshot_validation") return LOG_SNAPSHOT_VALIDATION;
-  return (
-    event === "edit_blocked" ||
-    event === "edit_warned" ||
-    event === "exemption_added" ||
-    event === "oldtext_not_found" ||
-    event === "oldtext_duplicate" ||
-    event === "oldtext_indent_autopatched" ||
-    event === "oldtext_trailing_ws_autopatched" ||
-    event === "oldtext_escape_autopatched" ||
-    event === "edit_range_relocated" ||
-    event === "edit_preflight_blocked" ||
-    event === "edit_partial_apply" ||
-    event === "edit_partial_apply_skipped" ||
-    event === "edit_post_edit_pipeline_failed" ||
-    event === "edit_batch_summary" ||
-    event === "edit_batch_summary_overflow" ||
-    event === "touched_lines_missing"
-  );
+  return ALWAYS_LOGGED_EVENTS.has(event);
 }
 
 const MAX_TELEMETRY_STRING = 512;
@@ -304,8 +345,7 @@ export function logReadGuardEvent(entry: ReadGuardLogEntry): void {
 
   let metadata: Record<string, LspDictionaryValue> | undefined;
   if (bounded.value && isObjectRecord(bounded.value)) {
-    // SAFETY: TypeBox established a non-null object before string-keyed telemetry access.
-    const boundedMetadata = bounded.value as Record<string, LspDictionaryValue>;
+    const boundedMetadata = bounded.value;
     metadata = bounded.truncated
       ? {
           ...boundedMetadata,

@@ -36,6 +36,8 @@ import {
 } from "../../packages/choco-pi-provider-synthetic/src/config-events.ts";
 import unifiedWebSearch from "../../packages/choco-pi-web-search/extension.ts";
 import { getSearchScope, hasCanonicalSearch } from "../../packages/choco-pi-web-search/index.ts";
+import { parseJsonRecord } from "../helpers/runtime-load.ts";
+import { isString } from "../../profile/extensions/lib/runtime-values.ts";
 
 const LEGACY_SEARCH_NAMES = [
   "web_run",
@@ -60,16 +62,18 @@ class MemoryCredentialStore implements CredentialStore {
     }
   }
 
-  async read(providerId: string, _options?: AuthOperationOptions): Promise<Credential | undefined> {
+  read(providerId: string, _options?: AuthOperationOptions): Promise<Credential | undefined> {
     this.reads.push(providerId);
-    return this.#credentials.get(providerId);
+    return Promise.resolve(this.#credentials.get(providerId));
   }
 
-  async list(_options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-    return [...this.#credentials].map(([providerId, credential]) => ({
-      providerId,
-      type: credential.type,
-    }));
+  list(_options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    return Promise.resolve(
+      [...this.#credentials].map(([providerId, credential]) => ({
+        providerId,
+        type: credential.type,
+      })),
+    );
   }
 
   async modify(
@@ -83,8 +87,9 @@ class MemoryCredentialStore implements CredentialStore {
     return next ?? current;
   }
 
-  async delete(providerId: string, _options?: AuthOperationOptions): Promise<void> {
+  delete(providerId: string, _options?: AuthOperationOptions): Promise<void> {
     this.#credentials.delete(providerId);
+    return Promise.resolve();
   }
 }
 
@@ -145,11 +150,11 @@ const legacySearchFactory: ExtensionFactory = (pi) => {
       description: `Legacy web search tool ${name}`,
       promptSnippet: `Use ${name} for legacy web search`,
       parameters: hostParams(obj({ query: opt(str()) }, { open: true })),
-      async execute() {
-        return {
+      execute() {
+        return Promise.resolve({
           content: [{ type: "text", text: name }],
           details: { legacyName: name },
-        };
+        });
       },
     });
   }
@@ -163,8 +168,8 @@ const deferredResearchFactory: ExtensionFactory = (pi) => {
     description: "Summarize a research web search digest",
     parameters: hostParams(obj({ query: opt(str()) }, { open: true })),
     exposure: "deferred",
-    async execute() {
-      return { content: [{ type: "text", text: "digest" }], details: {} };
+    execute() {
+      return Promise.resolve({ content: [{ type: "text", text: "digest" }], details: {} });
     },
   });
 };
@@ -186,7 +191,7 @@ function browserSearchFactory(): ExtensionFactory {
       includeProjectConfig: false,
     });
     registerAgentBrowserSearchAdapters(scope, {
-      loadConfigState: async () => state,
+      loadConfigState: () => Promise.resolve(state),
     });
   };
 }
@@ -215,51 +220,68 @@ function findConversationModel(runtime: ModelRuntime, provider: "anthropic" | "s
   } satisfies Model<Api>;
 }
 
-async function createHarness(
-  provider: "anthropic" | "synthetic",
-  root: string,
+type EventBus = ReturnType<typeof createEventBus>;
+type LoadedExtensions = ReturnType<DefaultResourceLoader["getExtensions"]>;
+
+interface HarnessDirectories {
+  cwd: string;
+  agentDir: string;
+  eventBus: EventBus;
+  settingsManager: SettingsManager;
+}
+
+interface HarnessSessionState {
+  currentModel: Model<Api>;
+  currentSignal: AbortSignal | undefined;
+  activeTools: string[];
+  sessionName: string | undefined;
+}
+
+const ISOLATED_LOADER_OPTIONS = {
+  noContextFiles: true,
+  noExtensions: true,
+  noPromptTemplates: true,
+  noSkills: true,
+  noThemes: true,
+} as const;
+
+function harnessExtensionFactories(
   coreFirst: boolean,
-  syntheticSearch: "disabled" | "enabled" = "disabled",
-): Promise<Harness> {
-  const cwd = path.join(
-    root,
-    `${provider}-${coreFirst ? "core-first" : "late-core"}-${syntheticSearch}`,
-  );
-  const agentDir = path.join(cwd, "agent");
-  await mkdir(agentDir, { recursive: true });
-  const eventBus = createEventBus();
-  const extensionFactories = coreFirst
-    ? [
-        { factory: unifiedWebSearch, name: "web-search" },
-        { factory: toolSearch, name: "tool-search" },
-      ]
-    : [
-        { factory: toolSearch, name: "tool-search" },
-        { factory: unifiedWebSearch, name: "web-search" },
-      ];
-  extensionFactories.push(
+): { factory: ExtensionFactory; name: string }[] {
+  const webSearch = { factory: unifiedWebSearch, name: "web-search" };
+  const search = { factory: toolSearch, name: "tool-search" };
+  return [
+    ...(coreFirst ? [webSearch, search] : [search, webSearch]),
     { factory: codexSearchFactory(), name: "codex-search-registration" },
     { factory: browserSearchFactory(), name: "browser-search-registration" },
     { factory: legacySearchFactory, name: "late-legacy-discovery-fixture" },
     { factory: deferredResearchFactory, name: "deferred-research-fixture" },
-  );
-  const settingsManager = SettingsManager.inMemory();
+  ];
+}
+
+async function loadHarnessExtensions(
+  directories: HarnessDirectories,
+  coreFirst: boolean,
+): Promise<LoadedExtensions> {
+  const { agentDir, cwd, eventBus, settingsManager } = directories;
   const loader = new DefaultResourceLoader({
     agentDir,
     cwd,
     eventBus,
-    extensionFactories,
-    noContextFiles: true,
-    noExtensions: true,
-    noPromptTemplates: true,
-    noSkills: true,
-    noThemes: true,
+    extensionFactories: harnessExtensionFactories(coreFirst),
+    ...ISOLATED_LOADER_OPTIONS,
     settingsManager,
   });
   await loader.reload();
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors, []);
+  return loaded;
+}
 
+async function loadSyntheticSearchExtension(
+  directories: HarnessDirectories,
+): Promise<LoadedExtensions> {
+  const { agentDir, cwd, eventBus, settingsManager } = directories;
   const syntheticExtensionPath = fileURLToPath(
     new URL(
       "../../packages/choco-pi-provider-synthetic/extensions/web-search/index.ts",
@@ -271,11 +293,7 @@ async function createHarness(
     cwd,
     eventBus,
     additionalExtensionPaths: [syntheticExtensionPath],
-    noContextFiles: true,
-    noExtensions: true,
-    noPromptTemplates: true,
-    noSkills: true,
-    noThemes: true,
+    ...ISOLATED_LOADER_OPTIONS,
     settingsManager,
   });
   await syntheticLoader.reload();
@@ -286,7 +304,10 @@ async function createHarness(
     syntheticLoaded.extensions.some((extension) => extension.tools.has("synthetic_web_search")),
     false,
   );
+  return syntheticLoaded;
+}
 
+function publishSyntheticConfig(eventBus: EventBus, syntheticSearch: "disabled" | "enabled"): void {
   const syntheticConfig = {
     configVersion: "integration-fixture",
     webSearch: syntheticSearch === "enabled",
@@ -298,8 +319,10 @@ async function createHarness(
     proxyRequiresAuth: true,
   } satisfies SyntheticConfig;
   eventBus.emit(SYNTHETIC_CONFIG_UPDATED_EVENT, { config: syntheticConfig });
+}
 
-  const credentials = new MemoryCredentialStore({
+function fixtureCredentials(): MemoryCredentialStore {
+  return new MemoryCredentialStore({
     anthropic: { type: "api_key", key: CONVERSATION_KEY },
     synthetic: { type: "api_key", key: CONVERSATION_KEY },
     "openai-codex": {
@@ -309,12 +332,9 @@ async function createHarness(
       expires: Date.now() + 3_600_000,
     },
   });
-  const modelRuntime = await ModelRuntime.create({
-    credentials,
-    modelsPath: null,
-    refreshOnCreate: false,
-  });
-  const modelRegistry = new FixtureModelRegistry(modelRuntime, credentials);
+}
+
+function sessionWithLegacyResult(cwd: string): SessionManager {
   const manager = SessionManager.inMemory(cwd, {
     id: "shared-native-session-id",
   });
@@ -339,18 +359,16 @@ async function createHarness(
       },
     ],
   });
-  let currentModel = findConversationModel(modelRuntime, provider);
-  let currentSignal: AbortSignal | undefined;
-  let activeTools: string[] = [];
-  let sessionName: string | undefined;
-  const runner = new ExtensionRunner(
-    [...loaded.extensions, ...syntheticLoaded.extensions],
-    loaded.runtime,
-    cwd,
-    manager,
-    modelRegistry,
-  );
-  const actions: ExtensionActions = {
+  return manager;
+}
+
+function harnessActions(
+  state: HarnessSessionState,
+  manager: SessionManager,
+  runner: ExtensionRunner,
+  settingsManager: SettingsManager,
+): ExtensionActions {
+  return {
     sendMessage: () => undefined,
     sendUserMessage: () => undefined,
     appendEntry: (customType, data) => {
@@ -360,31 +378,34 @@ async function createHarness(
       manager.appendUsage(kind, provider, model, usage, note);
     },
     setSessionName: (name) => {
-      sessionName = name;
+      state.sessionName = name;
     },
-    getSessionName: () => sessionName,
+    getSessionName: () => state.sessionName,
     setLabel: (entryId, label) => manager.appendLabelChange(entryId, label),
-    getActiveTools: () => [...activeTools],
+    getActiveTools: () => [...state.activeTools],
     getAllTools: () => toolInfo(runner),
     getSettings: () => settingsManager.getSettings(),
     setActiveTools: (names) => {
-      activeTools = [...names];
+      state.activeTools = [...names];
     },
     refreshTools: () => undefined,
     getCommands: () => [],
-    setModel: async (model) => {
-      currentModel = model;
-      return true;
+    setModel: (model: Model<Api>) => {
+      state.currentModel = model;
+      return Promise.resolve(true);
     },
     getThinkingLevel: () => "off",
     setThinkingLevel: () => undefined,
   };
-  const contextActions: ExtensionContextActions = {
-    getModel: () => currentModel,
+}
+
+function harnessContextActions(state: HarnessSessionState): ExtensionContextActions {
+  return {
+    getModel: () => state.currentModel,
     getScopedModels: () => [],
     isIdle: () => true,
     isProjectTrusted: () => false,
-    getSignal: () => currentSignal,
+    getSignal: () => state.currentSignal,
     abort: () => undefined,
     hasPendingMessages: () => false,
     shutdown: () => undefined,
@@ -392,8 +413,10 @@ async function createHarness(
     compact: () => undefined,
     getSystemPrompt: () => "",
   };
-  runner.bindCore(actions, contextActions);
-  activeTools = runner
+}
+
+function defaultActiveTools(runner: ExtensionRunner): string[] {
+  return runner
     .getAllRegisteredTools()
     .filter(
       ({ definition }) =>
@@ -402,9 +425,9 @@ async function createHarness(
         definition.exposure !== "codemode",
     )
     .map(({ definition }) => definition.name);
-  await runner.emit({ type: "session_start", reason: "startup" });
-  await runner.emitBeforeAgentStart({ messageType: "user", prompt: "" }, { cwd });
+}
 
+function assertUnifiedSearchScope(eventBus: EventBus, runner: ExtensionRunner): string {
   const scope = getSearchScope(eventBus);
   assert.equal(hasCanonicalSearch(scope), true);
   assert.ok(scope.session);
@@ -424,15 +447,66 @@ async function createHarness(
   );
   assert.ok(runner.getActiveTools().includes("tool_search"), "choco-pi tool_search is declared");
   assert.ok(!runner.getActiveTools().includes(DEFERRED_RESEARCH_TOOL));
+  return scope.session.id;
+}
+
+async function createHarness(
+  provider: "anthropic" | "synthetic",
+  root: string,
+  coreFirst: boolean,
+  syntheticSearch: "disabled" | "enabled" = "disabled",
+): Promise<Harness> {
+  const cwd = path.join(
+    root,
+    `${provider}-${coreFirst ? "core-first" : "late-core"}-${syntheticSearch}`,
+  );
+  const agentDir = path.join(cwd, "agent");
+  await mkdir(agentDir, { recursive: true });
+  const eventBus = createEventBus();
+  const settingsManager = SettingsManager.inMemory();
+  const directories = { cwd, agentDir, eventBus, settingsManager };
+  const loaded = await loadHarnessExtensions(directories, coreFirst);
+  const syntheticLoaded = await loadSyntheticSearchExtension(directories);
+  publishSyntheticConfig(eventBus, syntheticSearch);
+
+  const credentials = fixtureCredentials();
+  const modelRuntime = await ModelRuntime.create({
+    credentials,
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  const modelRegistry = new FixtureModelRegistry(modelRuntime, credentials);
+  const manager = sessionWithLegacyResult(cwd);
+  const state: HarnessSessionState = {
+    currentModel: findConversationModel(modelRuntime, provider),
+    currentSignal: undefined,
+    activeTools: [],
+    sessionName: undefined,
+  };
+  const runner = new ExtensionRunner(
+    [...loaded.extensions, ...syntheticLoaded.extensions],
+    loaded.runtime,
+    cwd,
+    manager,
+    modelRegistry,
+  );
+  runner.bindCore(
+    harnessActions(state, manager, runner, settingsManager),
+    harnessContextActions(state),
+  );
+  state.activeTools = defaultActiveTools(runner);
+  await runner.emit({ type: "session_start", reason: "startup" });
+  await runner.emitBeforeAgentStart({ messageType: "user", prompt: "" }, { cwd });
+
   return {
     runner,
-    scopeSessionId: scope.session.id,
+    scopeSessionId: assertUnifiedSearchScope(eventBus, runner),
     credentials,
     setModel(model) {
-      currentModel = model;
+      state.currentModel = model;
     },
     setSignal(signal) {
-      currentSignal = signal;
+      state.currentSignal = signal;
     },
   };
 }
@@ -465,8 +539,10 @@ async function nativeQueries(logPath: string): Promise<string[]> {
     return content
       .split("\n")
       .filter(Boolean)
-      .map((line) => JSON.parse(line))
-      .map((entry) => String(entry.query));
+      .map((line) => {
+        const query = parseJsonRecord(line).query;
+        return isString(query) ? query : JSON.stringify(query);
+      });
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
     throw error;
@@ -701,7 +777,9 @@ assert.equal(synthetic.credentials.reads.includes("synthetic"), false);
     { query: "cancel", summary: false },
     controller.signal,
   );
-  setTimeout(() => controller.abort(), 50);
+  setTimeout(() => {
+    controller.abort();
+  }, 50);
   await assert.rejects(pending, /cancel/i);
   assert.equal(fetchCalls.length, beforeFetch);
 }

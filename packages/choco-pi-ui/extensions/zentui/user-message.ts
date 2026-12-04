@@ -16,6 +16,7 @@ import {
   isNumber,
   isObjectValue,
   isString,
+  isRuntimeArray,
 } from "./runtime-values.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -25,6 +26,12 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 type PatchableUserMessagePrototype = {
   children?: BoundaryValue[];
 };
+
+function isPatchableUserMessage(value: BoundaryValue): value is PatchableUserMessagePrototype {
+  if (!(value instanceof Object)) return false;
+  const children = "children" in value ? value.children : undefined;
+  return children === undefined || isRuntimeArray(children);
+}
 
 type Cleanup = () => void;
 
@@ -52,7 +59,7 @@ function findMarkdownText(value: BoundaryValue): string | undefined {
   if (isString(value.text)) return value.text;
 
   const children = value.children;
-  if (!Array.isArray(children)) return undefined;
+  if (!isRuntimeArray(children)) return undefined;
 
   for (const child of children) {
     const text = findMarkdownText(child);
@@ -125,7 +132,7 @@ function withPromptZoneMarkers(lines: string[]): string[] {
 
 function sanitizePredecessorRender(result: BoundaryValue): BoundaryValue {
   if (isString(result)) return sanitizeRenderedUserMessageText(result);
-  if (!Array.isArray(result)) return result;
+  if (!isRuntimeArray(result)) return result;
   const stringRows: string[] = [];
   for (const line of result) {
     if (!isString(line))
@@ -184,23 +191,13 @@ export function installUserMessageStyle(
         const renderPredecessor = () =>
           sanitizePredecessorRender(invokeWithReceiver(predecessor, receiver, args));
         const width = args[0];
-        if (!isNumber(width)) return renderPredecessor();
+        if (!isNumber(width) || !isPatchableUserMessage(receiver)) return renderPredecessor();
         try {
-          const lines = renderZentuiUserMessage(
-            // SAFETY: the host TUI runtime supplies this shape and adjacent capability checks validate accessed members.
-            receiver as PatchableUserMessagePrototype,
-            width,
-            getTheme(),
-            getConfig(),
-          );
+          const lines = renderZentuiUserMessage(receiver, width, getTheme(), getConfig());
           if (!lines) return renderPredecessor();
           return lines.length ? withPromptZoneMarkers(lines) : lines;
         } catch {
-          const safeFallback = renderSafeSourceFallback(
-            // SAFETY: the host TUI runtime supplies this shape and adjacent capability checks validate accessed members.
-            receiver as PatchableUserMessagePrototype,
-            width,
-          );
+          const safeFallback = renderSafeSourceFallback(receiver, width);
           return safeFallback ?? renderPredecessor();
         }
       },

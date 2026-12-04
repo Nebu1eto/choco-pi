@@ -23,9 +23,13 @@ export async function ensureSyntheticConfig(): Promise<ResolvedSyntheticConfig> 
   if (current) return current;
 
   loadingPromise ??= (async () => {
-    const { configLoader } = await import("./config.ts");
-    await configLoader.load();
-    const config = configLoader.getConfig();
+    const [{ getAgentDir }, { loadSyntheticConfig, migrateLegacySyntheticSettings }] =
+      await Promise.all([import("@earendil-works/pi-coding-agent"), import("./settings-store.ts")]);
+    const agentDir = getAgentDir();
+    await migrateLegacySyntheticSettings(agentDir);
+    const { config } = await loadSyntheticConfig(agentDir);
+    const published = getSyntheticConfigState();
+    if (published) return published;
     publishSyntheticConfig(config);
     return config;
   })();

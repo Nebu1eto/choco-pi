@@ -1,4 +1,3 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
   matchesKey,
@@ -8,7 +7,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
-import { sanitizeShellText, ShellOutputViewer } from "./shell-viewer.ts";
+import { sanitizeShellText, ShellOutputViewer, type ShellTheme } from "./shell-viewer.ts";
 
 export const SHELLS_OVERLAY_HEIGHT_PCT = 70;
 
@@ -68,7 +67,7 @@ export interface ShellsUICtx {
   custom<T>(
     factory: (
       tui: TUI,
-      theme: Theme,
+      theme: ShellTheme,
       keybindings: ShellViewerKeybindings | undefined,
       done: (result: T) => void,
     ) => Component,
@@ -102,11 +101,34 @@ function elapsed(shell: ShellSummary): string {
   return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
-function stateMark(shell: ShellSummary, theme: Theme): string {
+function stateMark(shell: ShellSummary, theme: ShellTheme): string {
   if (shell.state === "running") return theme.fg("accent", "●");
   if (shell.state === "exited") return theme.fg("success", "✓");
   if (shell.state === "failed") return theme.fg("error", "✗");
   return theme.fg("muted", "○");
+}
+
+function firstVisibleEntry(entries: string[][], selectedIndex: number, maxRows: number): number {
+  let start = selectedIndex;
+  let used = entries[start]?.length ?? 0;
+  while (start > 0) {
+    const height = entries[start - 1]?.length ?? 0;
+    if (used + height > maxRows) break;
+    used += height;
+    start -= 1;
+  }
+  return start;
+}
+
+function visibleEntryCount(entries: string[][], start: number, maxRows: number): number {
+  let height = 0;
+  let count = 0;
+  for (const entry of entries.slice(start)) {
+    if (height + entry.length > maxRows) break;
+    height += entry.length;
+    count += 1;
+  }
+  return count;
 }
 
 export class ShellsOverlay implements Component {
@@ -118,18 +140,18 @@ export class ShellsOverlay implements Component {
   private unsubscribe: (() => void) | undefined;
   private lastHeight = 8;
 
-  private tui: TUI;
-  private manager: ShellsManager;
-  private requesterId: string;
-  private theme: Theme;
-  private done: (result: ShellSummary | undefined) => void;
-  private keybindings: ShellViewerKeybindings | undefined;
+  private readonly tui: TUI;
+  private readonly manager: ShellsManager;
+  private readonly requesterId: string;
+  private readonly theme: ShellTheme;
+  private readonly done: (result: ShellSummary | undefined) => void;
+  private readonly keybindings: ShellViewerKeybindings | undefined;
 
   constructor(
     tui: TUI,
     manager: ShellsManager,
     requesterId: string,
-    theme: Theme,
+    theme: ShellTheme,
     done: (result: ShellSummary | undefined) => void,
     keybindings?: ShellViewerKeybindings,
   ) {
@@ -157,62 +179,99 @@ export class ShellsOverlay implements Component {
       return;
     }
     if (matchesKey(data, "x")) {
-      const selected = shells[this.selectedIndex];
-      if (selected?.state !== "running") return;
-      if (!this.stopArmed) {
-        this.stopArmed = true;
-        this.tui.requestRender();
-        return;
-      }
-      this.stopArmed = false;
-      void this.manager
-        .stop({ requesterId: this.requesterId, isAdmin: true, shellId: selected.shellId })
-        .then(() => {
-          this.actionError = undefined;
-        })
-        .catch((error) => {
-          this.actionError = `Stop failed: ${error instanceof Error ? error.message : String(error)}`;
-        })
-        .finally(() => this.tui.requestRender());
+      this.handleStopKey(shells[this.selectedIndex]);
       return;
     }
-
-    const page = Math.max(1, this.lastHeight);
-    let next = this.selectedIndex;
-    if (viewerKey(data, this.keybindings, "tui.select.up", "up") || matchesKey(data, "k")) {
-      next = Math.max(0, next - 1);
-    } else if (
-      viewerKey(data, this.keybindings, "tui.select.down", "down") ||
-      matchesKey(data, "j")
-    ) {
-      next = Math.min(shells.length - 1, next + 1);
-    } else if (
-      viewerKey(data, this.keybindings, "tui.select.pageUp", "pageUp") ||
-      matchesKey(data, "shift+up")
-    ) {
-      next = Math.max(0, next - page);
-    } else if (
-      viewerKey(data, this.keybindings, "tui.select.pageDown", "pageDown") ||
-      matchesKey(data, "shift+down")
-    ) {
-      next = Math.min(shells.length - 1, next + page);
-    } else if (matchesKey(data, "home")) {
-      next = 0;
-    } else if (matchesKey(data, "end")) {
-      next = shells.length - 1;
-    } else {
-      if (this.stopArmed) {
-        this.stopArmed = false;
-        this.tui.requestRender();
-      }
+    const next = this.selectionTarget(data, shells.length);
+    if (next === undefined) {
+      this.disarmStop();
       return;
     }
-
     this.stopArmed = false;
     if (next !== this.selectedIndex) {
       this.selectedIndex = next;
       this.tui.requestRender();
     }
+  }
+
+  private handleStopKey(selected: ShellSummary | undefined): void {
+    if (selected?.state !== "running") return;
+    if (!this.stopArmed) {
+      this.stopArmed = true;
+      this.tui.requestRender();
+      return;
+    }
+    this.stopArmed = false;
+    void this.manager
+      .stop({ requesterId: this.requesterId, isAdmin: true, shellId: selected.shellId })
+      .then(() => {
+        this.actionError = undefined;
+      })
+      .catch((cause: unknown) => {
+        this.actionError = `Stop failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+      })
+      .finally(() => {
+        this.tui.requestRender();
+      });
+  }
+
+  private disarmStop(): void {
+    if (!this.stopArmed) return;
+    this.stopArmed = false;
+    this.tui.requestRender();
+  }
+
+  private selectionTarget(data: string, count: number): number | undefined {
+    const current = this.selectedIndex;
+    const last = count - 1;
+    const page = Math.max(1, this.lastHeight);
+    const bindings = this.keybindings;
+    if (viewerKey(data, bindings, "tui.select.up", "up") || matchesKey(data, "k")) {
+      return Math.max(0, current - 1);
+    }
+    if (viewerKey(data, bindings, "tui.select.down", "down") || matchesKey(data, "j")) {
+      return Math.min(last, current + 1);
+    }
+    if (viewerKey(data, bindings, "tui.select.pageUp", "pageUp") || matchesKey(data, "shift+up")) {
+      return Math.max(0, current - page);
+    }
+    if (
+      viewerKey(data, bindings, "tui.select.pageDown", "pageDown") ||
+      matchesKey(data, "shift+down")
+    ) {
+      return Math.min(last, current + page);
+    }
+    if (matchesKey(data, "home")) return 0;
+    if (matchesKey(data, "end")) return last;
+    return undefined;
+  }
+
+  private pushEntry(
+    lines: string[],
+    shell: ShellSummary,
+    entry: string[],
+    selected: boolean,
+    inner: number,
+  ): void {
+    const bullet = selected ? this.theme.fg("accent", "●") : " ";
+    for (let line = 0; line < entry.length; line++) {
+      const prefix =
+        line === 0 ? `${bullet} ${stateMark(shell, this.theme)} ` : " ".repeat(ROW_PREFIX_WIDTH);
+      lines.push(this.row(`${prefix}${entry[line] ?? ""}`, inner));
+    }
+  }
+
+  private footerHint(selected: ShellSummary | undefined): string {
+    const errorText = this.actionError ?? this.listError;
+    const error = errorText ? this.theme.fg("error", errorText) : "";
+    return [error || this.stopHint(selected), "↑↓/kj move · PgUp/PgDn · Enter view · Esc/q close"]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  private stopHint(selected: ShellSummary | undefined): string {
+    if (selected?.state !== "running") return "";
+    return this.stopArmed ? this.theme.fg("error", "x again to STOP") : "x stop";
   }
 
   render(width: number): string[] {
@@ -226,55 +285,21 @@ export class ShellsOverlay implements Component {
     );
     const bodyWidth = Math.max(1, inner - ROW_PREFIX_WIDTH);
     const entries = shells.map((shell) => this.entryLines(shell, bodyWidth, maxRows));
-    let start = this.selectedIndex;
-    let used = entries[start]?.length ?? 0;
-    while (start > 0) {
-      const height = entries[start - 1]?.length ?? 0;
-      if (used + height > maxRows) break;
-      used += height;
-      start -= 1;
-    }
-    let height = 0;
-    const visible: ShellSummary[] = [];
-    for (const [offset, shell] of shells.slice(start).entries()) {
-      const next = entries[start + offset]?.length ?? 0;
-      if (height + next > maxRows) break;
-      height += next;
-      visible.push(shell);
-    }
-    this.lastHeight = Math.max(1, visible.length);
+    const start = firstVisibleEntry(entries, this.selectedIndex, maxRows);
+    const visibleCount = visibleEntryCount(entries, start, maxRows);
+    this.lastHeight = Math.max(1, visibleCount);
     const lines = [this.theme.fg("border", `╭${"─".repeat(width - 2)}╮`)];
     lines.push(this.row(`Shells (${shells.length})`, inner));
     lines.push(this.row(this.theme.fg("dim", "─".repeat(inner)), inner));
-    if (visible.length === 0) lines.push(this.row(this.theme.fg("dim", "(no shells)"), inner));
-    for (let index = 0; index < visible.length; index++) {
-      const shell = visible[index];
+    if (visibleCount === 0) lines.push(this.row(this.theme.fg("dim", "(no shells)"), inner));
+    for (let position = start; position < start + visibleCount; position++) {
+      const shell = shells[position];
       if (!shell) continue;
-      const selected = start + index === this.selectedIndex;
-      const bullet = selected ? this.theme.fg("accent", "●") : " ";
-      const entry = entries[start + index] ?? [];
-      for (let line = 0; line < entry.length; line++) {
-        const prefix =
-          line === 0 ? `${bullet} ${stateMark(shell, this.theme)} ` : " ".repeat(ROW_PREFIX_WIDTH);
-        lines.push(this.row(`${prefix}${entry[line] ?? ""}`, inner));
-      }
+      const entry = entries[position] ?? [];
+      this.pushEntry(lines, shell, entry, position === this.selectedIndex, inner);
     }
     lines.push(this.row(this.theme.fg("dim", "─".repeat(inner)), inner));
-    const selected = shells[this.selectedIndex];
-    let action = "";
-    if (selected?.state === "running") {
-      action = this.stopArmed ? this.theme.fg("error", "x again to STOP") : "x stop";
-    }
-    const errorText = this.actionError ?? this.listError;
-    const error = errorText ? this.theme.fg("error", errorText) : "";
-    lines.push(
-      this.row(
-        [error || action, "↑↓/kj move · PgUp/PgDn · Enter view · Esc/q close"]
-          .filter(Boolean)
-          .join(" · "),
-        inner,
-      ),
-    );
+    lines.push(this.row(this.footerHint(shells[this.selectedIndex]), inner));
     lines.push(this.theme.fg("border", `╰${"─".repeat(width - 2)}╯`));
     return lines;
   }

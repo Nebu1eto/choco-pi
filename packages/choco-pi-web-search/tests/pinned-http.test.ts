@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import dns from "node:dns";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
 import type { AddressInfo } from "node:net";
@@ -15,10 +15,11 @@ import { test } from "node:test";
 import { approveRemoteUrl, fetchRemoteUrl } from "../ssrf-protection.ts";
 import { pinnedLookup } from "../pinned-http.ts";
 import { fetchAuthenticatedRemoteUrl, readPDFResponseBuffer } from "../extract.ts";
+import { requestUrl, settle } from "./test-support.ts";
 
 const run = promisify(execFile);
 const allowed = [{ address: "127.0.0.1", family: 4 }];
-const policy = { allowRanges: ["127.0.0.1/32"], lookup: async () => allowed };
+const policy = { allowRanges: ["127.0.0.1/32"], lookup: () => settle(() => allowed) };
 
 function isBoundAddress(address: string | AddressInfo | null): address is AddressInfo {
   return address !== null && Object.prototype.toString.call(address) === "[object Object]";
@@ -36,7 +37,10 @@ async function close(server: Server): Promise<void> {
   if (!server.listening) return;
   server.closeAllConnections();
   await new Promise<void>((resolve, reject) =>
-    server.close((error) => (error ? reject(error) : resolve())),
+    server.close((error) => {
+      if (error) reject(error);
+      else resolve();
+    }),
   );
 }
 
@@ -59,10 +63,11 @@ test("direct requests pin one immutable DNS snapshot and redirects reject rebind
     await once(forbidden, "listening");
     t.mock.method(dns, "lookup", pinnedLookup("pinned.test", [{ address: "::1", family: 6 }]));
     let lookups = 0;
-    const lookup = async () => {
-      lookups++;
-      return lookups === 1 ? allowed : [{ address: "127.0.0.2", family: 4 }];
-    };
+    const lookup = () =>
+      settle(() => {
+        lookups++;
+        return lookups === 1 ? allowed : [{ address: "127.0.0.2", family: 4 }];
+      });
     const response = await fetchRemoteUrl(
       `http://pinned.test:${port}/one#fragment`,
       {},
@@ -90,22 +95,27 @@ test("direct requests pin one immutable DNS snapshot and redirects reject rebind
   }
 });
 
-test("lookup refuses unapproved hosts and families and supports all addresses", async () => {
-  const lookup = pinnedLookup("pinned.test", [
-    { address: "127.0.0.1", family: 4 },
-    { address: "::1", family: 6 },
-  ]);
-  lookup("other.test", {}, (error) => assert.match(error?.message ?? "", /unapproved/));
-  lookup("pinned.test", { family: 6, all: true }, (error, addresses) => {
-    assert.equal(error, null);
-    assert.deepEqual(addresses, [{ address: "::1", family: 6 }]);
-  });
-  pinnedLookup("pinned.test", [{ address: "127.0.0.1", family: 4 }])(
-    "pinned.test",
-    { family: 6 },
-    (error) => assert.ok(error),
-  );
-});
+test("lookup refuses unapproved hosts and families and supports all addresses", () =>
+  settle(() => {
+    const lookup = pinnedLookup("pinned.test", [
+      { address: "127.0.0.1", family: 4 },
+      { address: "::1", family: 6 },
+    ]);
+    lookup("other.test", {}, (error) => {
+      assert.match(error?.message ?? "", /unapproved/);
+    });
+    lookup("pinned.test", { family: 6, all: true }, (error, addresses) => {
+      assert.equal(error, null);
+      assert.deepEqual(addresses, [{ address: "::1", family: 6 }]);
+    });
+    pinnedLookup("pinned.test", [{ address: "127.0.0.1", family: 4 }])(
+      "pinned.test",
+      { family: 6 },
+      (error) => {
+        assert.ok(error);
+      },
+    );
+  }));
 
 test("redirects re-pin, POST transitions discard body headers, 307 retains JSON, cross-origin strips credentials", async () => {
   const observed: {
@@ -115,7 +125,12 @@ test("redirects re-pin, POST transitions discard body headers, 307 retains JSON,
     cookie?: string;
     contentType?: string;
   }[] = [];
-  const server = createServer(async (request, response) => {
+  const server = createServer((request, response) => {
+    void recordRequest(request, response).catch((cause: unknown) => {
+      response.destroy(cause instanceof Error ? cause : new Error(String(cause)));
+    });
+  });
+  async function recordRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     let body = "";
     for await (const chunk of request) body += String(chunk);
     observed.push({
@@ -130,16 +145,17 @@ test("redirects re-pin, POST transitions discard body headers, 307 retains JSON,
     else if (request.url === "/cross")
       response.writeHead(302, { location: `http://other.test:${port}/end` });
     response.end("ok");
-  });
+  }
   const port = await listen(server);
   try {
     let lookups = 0;
     const options = {
       ...policy,
-      lookup: async () => {
-        lookups++;
-        return allowed;
-      },
+      lookup: () =>
+        settle(() => {
+          lookups++;
+          return allowed;
+        }),
     };
     const init = {
       method: "POST",
@@ -294,21 +310,24 @@ test("trusted environment proxy keeps the native fetch path without local DNS", 
     else process.env.no_proxy = previousLowerNoProxy;
   });
   const requested: string[] = [];
-  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-    requested.push(String(input));
-    assert.equal(init?.redirect, "manual");
-    return requested.length === 1
-      ? new Response("", { status: 302, headers: { location: "/next" } })
-      : new Response("proxied");
-  });
+  t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    settle(() => {
+      requested.push(requestUrl(input));
+      assert.equal(init?.redirect, "manual");
+      return requested.length === 1
+        ? new Response("", { status: 302, headers: { location: "/next" } })
+        : new Response("proxied");
+    }),
+  );
   const response = await fetchRemoteUrl(
     "https://proxy-target.test/start",
     {},
     {
       trustEnvProxy: true,
-      lookup: async () => {
-        throw new Error("No local DNS for trusted proxy");
-      },
+      lookup: () =>
+        settle(() => {
+          throw new Error("No local DNS for trusted proxy");
+        }),
     },
   );
   assert.equal(await response.text(), "proxied");
@@ -325,7 +344,7 @@ test("IPv6 snapshots connect without hostname DNS", async () => {
     const response = await fetchRemoteUrl(
       `http://pinned.test:${port}/`,
       {},
-      { allowRanges: ["::1/128"], lookup: async () => [{ address: "::1", family: 6 }] },
+      { allowRanges: ["::1/128"], lookup: () => settle(() => [{ address: "::1", family: 6 }]) },
     );
     assert.equal(await response.text(), "ipv6");
     const local = await fetchRemoteUrl(
@@ -333,7 +352,7 @@ test("IPv6 snapshots connect without hostname DNS", async () => {
       {},
       {
         allowLoopback: true,
-        lookup: async () => [{ address: "::1", family: 6 }],
+        lookup: () => settle(() => [{ address: "::1", family: 6 }]),
       },
     );
     assert.equal(await local.text(), "ipv6");
@@ -342,42 +361,152 @@ test("IPv6 snapshots connect without hostname DNS", async () => {
   }
 });
 
+interface TlsRequestLog {
+  requests: number;
+  cookies: string[];
+}
+
+async function selfSignedPinnedCertificate(root: string): Promise<{ key: Buffer; cert: string }> {
+  const keyPath = join(root, "key.pem");
+  const certPath = join(root, "cert.pem");
+  await run("openssl", [
+    "req",
+    "-x509",
+    "-newkey",
+    "rsa:2048",
+    "-nodes",
+    "-keyout",
+    keyPath,
+    "-out",
+    certPath,
+    "-days",
+    "1",
+    "-subj",
+    "/CN=pinned.test",
+    "-addext",
+    "subjectAltName=DNS:pinned.test",
+  ]);
+  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath, "utf8")]);
+  return { key, cert };
+}
+
+function pinnedTlsServer(key: Buffer, cert: string, log: TlsRequestLog): Server {
+  return createTlsServer({ key, cert }, (request, response) => {
+    log.requests++;
+    assert.ok(request.socket instanceof TLSSocket);
+    assert.equal(request.socket.servername, "pinned.test");
+    assert.match(request.headers.host ?? "", /^pinned\.test:/);
+    log.cookies.push(request.headers.cookie ?? "");
+    if (request.url === "/start") response.writeHead(302, { location: "/next" });
+    response.end("secure");
+  });
+}
+
+function authValidation<Lookup>(lookup: Lookup) {
+  return {
+    ssrf: { allowRanges: policy.allowRanges, trustEnvProxy: false },
+    domainPolicy: { allow: [], deny: [] },
+    lookup,
+  };
+}
+
+const PINNED_PROFILE = {
+  name: "local",
+  hosts: ["pinned.test"],
+  redirects: "same-origin",
+  cache: "off",
+} as const;
+
+function pinnedProfile() {
+  return { ...PINNED_PROFILE, hosts: [...PINNED_PROFILE.hosts] };
+}
+
+async function assertApprovalSurvivesCookieAwait(url: string, log: TlsRequestLog): Promise<void> {
+  let lookups = 0;
+  let acquired = false;
+  const lookup = () =>
+    settle(() => {
+      lookups++;
+      return acquired ? [{ address: "127.0.0.2", family: 4 }] : allowed;
+    });
+  const cookieProvider = async () => {
+    await Promise.resolve();
+    acquired = true;
+    return "session=local";
+  };
+  const auth = await fetchAuthenticatedRemoteUrl(
+    `${url}/private`,
+    { headers: {} },
+    authValidation(lookup),
+    pinnedProfile(),
+    cookieProvider,
+  );
+  assert.equal(await auth.text(), "secure");
+  assert.equal(lookups, 1);
+  acquired = false;
+  lookups = 0;
+  await assert.rejects(
+    fetchAuthenticatedRemoteUrl(
+      `${url}/start`,
+      { headers: {} },
+      authValidation(lookup),
+      pinnedProfile(),
+      cookieProvider,
+    ),
+    /Blocked internal address/,
+  );
+  assert.equal(lookups, 2);
+  assert.equal(log.requests, 3);
+  assert.deepEqual(log.cookies, ["", "session=local", "session=local"]);
+}
+
+async function assertPathScopedRedirectCookies(url: string, log: TlsRequestLog): Promise<void> {
+  const cookiePaths: string[] = [];
+  const redirected = await fetchAuthenticatedRemoteUrl(
+    `${url}/start`,
+    { headers: {} },
+    authValidation(policy.lookup),
+    pinnedProfile(),
+    async (target) => {
+      const path = target instanceof URL ? target.pathname : new URL(target).pathname;
+      cookiePaths.push(path);
+      await Promise.resolve();
+      return `path=${path}`;
+    },
+  );
+  assert.equal(await redirected.text(), "secure");
+  assert.equal(redirected.url, `${url}/next`);
+  assert.equal(redirected.redirected, false);
+  assert.deepEqual(cookiePaths, ["/start", "/next"]);
+  assert.deepEqual(log.cookies.slice(-2), ["path=/start", "path=/next"]);
+}
+
+async function assertAbortDuringCookieLookup(url: string): Promise<void> {
+  const controller = new AbortController();
+  await assert.rejects(
+    fetchAuthenticatedRemoteUrl(
+      `${url}/private`,
+      { headers: {}, signal: controller.signal },
+      authValidation(policy.lookup),
+      pinnedProfile(),
+      async () => {
+        controller.abort();
+        await Promise.resolve();
+        return "late=cookie";
+      },
+    ),
+    /abort/i,
+  );
+}
+
 test("HTTPS preserves Host/SNI, verifies certificates, and auth retains approval across cookie awaits", async () => {
   const root = await mkdtemp(join(tmpdir(), "pinned-http-"));
   const previousCAs = getCACertificates("default");
   let server: Server | undefined;
   try {
-    const keyPath = join(root, "key.pem");
-    const certPath = join(root, "cert.pem");
-    await run("openssl", [
-      "req",
-      "-x509",
-      "-newkey",
-      "rsa:2048",
-      "-nodes",
-      "-keyout",
-      keyPath,
-      "-out",
-      certPath,
-      "-days",
-      "1",
-      "-subj",
-      "/CN=pinned.test",
-      "-addext",
-      "subjectAltName=DNS:pinned.test",
-    ]);
-    const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath, "utf8")]);
-    let requests = 0;
-    const cookies: string[] = [];
-    server = createTlsServer({ key, cert }, (request, response) => {
-      requests++;
-      assert.ok(request.socket instanceof TLSSocket);
-      assert.equal(request.socket.servername, "pinned.test");
-      assert.match(request.headers.host ?? "", /^pinned\.test:/);
-      cookies.push(request.headers.cookie ?? "");
-      if (request.url === "/start") response.writeHead(302, { location: "/next" });
-      response.end("secure");
-    });
+    const { key, cert } = await selfSignedPinnedCertificate(root);
+    const log: TlsRequestLog = { requests: 0, cookies: [] };
+    server = pinnedTlsServer(key, cert, log);
     const port = await listen(server);
     const url = `https://pinned.test:${port}`;
     await assert.rejects(fetchRemoteUrl(`${url}/`, {}, policy), /self-signed certificate/);
@@ -387,94 +516,10 @@ test("HTTPS preserves Host/SNI, verifies certificates, and auth retains approval
       fetchRemoteUrl(`https://wrong.test:${port}/`, {}, policy),
       /certificate|Hostname\/IP/,
     );
-    const profile = {
-      name: "local",
-      hosts: ["pinned.test"],
-      redirects: "same-origin",
-      cache: "off",
-    } as const;
-    let lookups = 0;
-    let acquired = false;
-    const lookup = async () => {
-      lookups++;
-      return acquired ? [{ address: "127.0.0.2", family: 4 }] : allowed;
-    };
-    const cookieProvider = async () => {
-      await Promise.resolve();
-      acquired = true;
-      return "session=local";
-    };
-    const auth = await fetchAuthenticatedRemoteUrl(
-      `${url}/private`,
-      { headers: {} },
-      {
-        ssrf: { allowRanges: policy.allowRanges, trustEnvProxy: false },
-        domainPolicy: { allow: [], deny: [] },
-        lookup,
-      },
-      { ...profile, hosts: [...profile.hosts] },
-      cookieProvider,
-    );
-    assert.equal(await auth.text(), "secure");
-    assert.equal(lookups, 1);
-    acquired = false;
-    lookups = 0;
-    await assert.rejects(
-      fetchAuthenticatedRemoteUrl(
-        `${url}/start`,
-        { headers: {} },
-        {
-          ssrf: { allowRanges: policy.allowRanges, trustEnvProxy: false },
-          domainPolicy: { allow: [], deny: [] },
-          lookup,
-        },
-        { ...profile, hosts: [...profile.hosts] },
-        cookieProvider,
-      ),
-      /Blocked internal address/,
-    );
-    assert.equal(lookups, 2);
-    assert.equal(requests, 3);
-    assert.deepEqual(cookies, ["", "session=local", "session=local"]);
-    const validation = {
-      ssrf: { allowRanges: policy.allowRanges, trustEnvProxy: false },
-      domainPolicy: { allow: [], deny: [] },
-      lookup: policy.lookup,
-    };
-    const cookiePaths: string[] = [];
-    const redirected = await fetchAuthenticatedRemoteUrl(
-      `${url}/start`,
-      { headers: {} },
-      validation,
-      { ...profile, hosts: [...profile.hosts] },
-      async (target) => {
-        const path = target instanceof URL ? target.pathname : new URL(target).pathname;
-        cookiePaths.push(path);
-        await Promise.resolve();
-        return `path=${path}`;
-      },
-    );
-    assert.equal(await redirected.text(), "secure");
-    assert.equal(redirected.url, `${url}/next`);
-    assert.equal(redirected.redirected, false);
-    assert.deepEqual(cookiePaths, ["/start", "/next"]);
-    assert.deepEqual(cookies.slice(-2), ["path=/start", "path=/next"]);
-    const controller = new AbortController();
-    await assert.rejects(
-      fetchAuthenticatedRemoteUrl(
-        `${url}/private`,
-        { headers: {}, signal: controller.signal },
-        validation,
-        { ...profile, hosts: [...profile.hosts] },
-        async () => {
-          controller.abort();
-          await Promise.resolve();
-          return "late=cookie";
-        },
-      ),
-      /abort/i,
-    );
-    assert.equal(requests, 5);
+    await assertApprovalSurvivesCookieAwait(url, log);
+    await assertPathScopedRedirectCookies(url, log);
+    await assertAbortDuringCookieLookup(url);
+    assert.equal(log.requests, 5);
   } finally {
     if (server) await close(server);
     setDefaultCACertificates(previousCAs);

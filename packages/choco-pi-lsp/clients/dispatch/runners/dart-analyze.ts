@@ -123,7 +123,46 @@ function parseDartMachineOutput(raw: string, filePath: string): Diagnostic[] {
 }
 
 function firstOutputLine(result: { stdout?: string; stderr?: string }): string {
-  return `${result.stderr || ""}\n${result.stdout || ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
+  return `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
+}
+
+async function resolveDartAnalyzeInvocation(
+  cwd: string,
+  absPath: string,
+): Promise<{ cmd: string; args: string[] } | undefined> {
+  if (await dart.isAvailableAsync(cwd)) {
+    return { cmd: dart.getCommand(cwd)!, args: ["analyze", "--format=machine", absPath] };
+  }
+  if (await flutter.isAvailableAsync(cwd)) {
+    return { cmd: flutter.getCommand(cwd)!, args: ["analyze", "--machine", absPath] };
+  }
+  return undefined;
+}
+
+function dartResultWithoutDiagnostics(
+  result: { status: number | null; stdout?: string; stderr?: string },
+  filePath: string,
+): RunnerResult {
+  if (!result.status || result.status === 0) {
+    return { status: "succeeded", diagnostics: [], semantic: "none" };
+  }
+  return {
+    status: "failed",
+    diagnostics: [
+      {
+        id: "dart-analyze-nonzero-no-diagnostics",
+        message:
+          firstOutputLine(result) || "dart analyze exited non-zero without machine diagnostics",
+        filePath,
+        severity: "warning",
+        semantic: "warning",
+        tool: "dart",
+        rule: "dart-analyze",
+        fixable: false,
+      },
+    ],
+    semantic: "warning",
+  };
 }
 
 const dartAnalyzeRunner: RunnerDefinition = {
@@ -136,17 +175,12 @@ const dartAnalyzeRunner: RunnerDefinition = {
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
     const absPath = path.resolve(cwd, ctx.filePath);
-    const dartAvailable = await dart.isAvailableAsync(cwd);
-    const flutterAvailable = !dartAvailable && (await flutter.isAvailableAsync(cwd));
-    if (!dartAvailable && !flutterAvailable) {
+    const invocation = await resolveDartAnalyzeInvocation(cwd, absPath);
+    if (!invocation) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
-    const cmd = dartAvailable ? dart.getCommand(cwd)! : flutter.getCommand(cwd)!;
-    const args = dartAvailable
-      ? ["analyze", "--format=machine", absPath]
-      : ["analyze", "--machine", absPath];
 
-    const result = await safeSpawnAsync(cmd, args, { cwd, timeout: 30000 });
+    const result = await safeSpawnAsync(invocation.cmd, invocation.args, { cwd, timeout: 30000 });
 
     if (result.error && !result.stdout && !result.stderr) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
@@ -156,27 +190,7 @@ const dartAnalyzeRunner: RunnerDefinition = {
     const diagnostics = parseDartMachineOutput(raw, ctx.filePath);
 
     if (diagnostics.length === 0) {
-      if (result.status && result.status !== 0) {
-        return {
-          status: "failed",
-          diagnostics: [
-            {
-              id: "dart-analyze-nonzero-no-diagnostics",
-              message:
-                firstOutputLine(result) ||
-                "dart analyze exited non-zero without machine diagnostics",
-              filePath: ctx.filePath,
-              severity: "warning",
-              semantic: "warning",
-              tool: "dart",
-              rule: "dart-analyze",
-              fixable: false,
-            },
-          ],
-          semantic: "warning",
-        };
-      }
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
+      return dartResultWithoutDiagnostics(result, ctx.filePath);
     }
 
     const hasErrors = diagnostics.some((d) => d.severity === "error");

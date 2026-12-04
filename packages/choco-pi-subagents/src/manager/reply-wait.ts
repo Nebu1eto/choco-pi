@@ -52,13 +52,7 @@ export function findWaitCycle(
   }
 }
 
-export function replyWaitRejection(
-  mgr: ManagerState,
-  request: ReplyWaitRequest,
-): string | undefined {
-  if (mgr.disposed) return "The agent manager is shutting down; reply waits are unavailable.";
-  const record = mgr.agents.get(request.requesterId);
-  if (record === undefined) return `Calling agent not found: "${request.requesterId}".`;
+function requesterRejection(mgr: ManagerState, record: AgentRecord): string | undefined {
   const generation = record.resultGeneration ?? 1;
   if (
     record.cancellation?.generation === generation ||
@@ -74,6 +68,14 @@ export function replyWaitRejection(
   if (active !== undefined) {
     return `Calling agent already waits on request ${active.requestId}; only one reply wait may be active.`;
   }
+  return undefined;
+}
+
+function responderRejection(
+  mgr: ManagerState,
+  request: ReplyWaitRequest,
+  record: AgentRecord,
+): string | undefined {
   if (request.responderId === record.id) return "An agent cannot wait for a reply from itself.";
   if (request.responderId === ROOT_AGENT_PATH) return undefined;
   const responder = mgr.agents.get(request.responderId);
@@ -85,6 +87,16 @@ export function replyWaitRejection(
     return `Reply wait rejected: it would deadlock the wait cycle ${cycle.map((id) => labelOf(mgr, id)).join(" -> ")}.`;
   }
   return undefined;
+}
+
+export function replyWaitRejection(
+  mgr: ManagerState,
+  request: ReplyWaitRequest,
+): string | undefined {
+  if (mgr.disposed) return "The agent manager is shutting down; reply waits are unavailable.";
+  const record = mgr.agents.get(request.requesterId);
+  if (record === undefined) return `Calling agent not found: "${request.requesterId}".`;
+  return requesterRejection(mgr, record) ?? responderRejection(mgr, request, record);
 }
 
 function reacquireSlot(
@@ -132,18 +144,29 @@ function reacquireSlot(
   });
 }
 
-export async function awaitReply(
-  mgr: ManagerState,
+interface OpenReplyWait {
+  requestId: string;
+  generation: number;
+  pending: PendingReply;
+  settled: Promise<ReplyWaitOutcome>;
+  releasedSlot: RunSlot | undefined;
+  budget: ReturnType<ManagerState["runBudgets"]["get"]>;
+  timer: ReturnType<typeof setTimeout>;
+  signal: AbortSignal | undefined;
+  onAbort: () => void;
+}
+
+interface PendingReplyHandle {
+  pending: PendingReply;
+  settled: Promise<ReplyWaitOutcome>;
+}
+
+function createPendingReply(
+  record: AgentRecord,
   request: ReplyWaitRequest,
-  deliver: (requestId: string) => Promise<string | undefined>,
-): Promise<ReplyWaitResult> {
-  const rejection = replyWaitRejection(mgr, request);
-  const record = mgr.agents.get(request.requesterId);
-  if (rejection !== undefined || record === undefined) {
-    return { kind: "rejected", error: rejection ?? "Calling agent not found." };
-  }
-  const generation = record.resultGeneration ?? 1;
-  const requestId = `req-${randomUUID().slice(0, 8)}`;
+  requestId: string,
+  generation: number,
+): PendingReplyHandle {
   let resolveOutcome: (outcome: ReplyWaitOutcome) => void = () => undefined;
   const settled = new Promise<ReplyWaitOutcome>((resolve) => {
     resolveOutcome = resolve;
@@ -162,22 +185,34 @@ export async function awaitReply(
       return true;
     },
   };
+  return { pending, settled };
+}
+
+function releaseSlotForWait(
+  mgr: ManagerState,
+  record: AgentRecord,
+  generation: number,
+): RunSlot | undefined {
+  const slot = mgr.runSlots.get(record.id);
+  if (slot?.generation !== generation || !slot.held || slot.retired) return undefined;
+  if (!occupiesPoolSlot(record)) return undefined;
+  slot.held = false;
+  mgr.runningBackground--;
+  return slot;
+}
+
+function openReplyWait(
+  mgr: ManagerState,
+  record: AgentRecord,
+  request: ReplyWaitRequest,
+): OpenReplyWait {
+  const generation = record.resultGeneration ?? 1;
+  const requestId = `req-${randomUUID().slice(0, 8)}`;
+  const { pending, settled } = createPendingReply(record, request, requestId, generation);
   mgr.pendingReplies.set(requestId, pending);
   mgr.activeWaitByRequester.set(record.id, pending);
   transition(mgr, record, "waiting_for_reply");
-  const slot = mgr.runSlots.get(record.id);
-  let releasedSlot: RunSlot | undefined;
-  if (
-    slot !== undefined &&
-    slot.generation === generation &&
-    slot.held &&
-    !slot.retired &&
-    occupiesPoolSlot(record)
-  ) {
-    slot.held = false;
-    mgr.runningBackground--;
-    releasedSlot = slot;
-  }
+  const releasedSlot = releaseSlotForWait(mgr, record, generation);
   const budget = mgr.runBudgets.get(record.id);
   budget?.enterExternalWait();
   const timer = setTimeout(() => pending.settle({ kind: "timeout", requestId }), request.timeoutMs);
@@ -193,36 +228,64 @@ export async function awaitReply(
   if (signal?.aborted === true) onAbort();
   else signal?.addEventListener("abort", onAbort, { once: true });
   if (releasedSlot !== undefined) drainQueue(mgr);
+  return { requestId, generation, pending, settled, releasedSlot, budget, timer, signal, onAbort };
+}
+
+function deliverReplyRequest(
+  pending: PendingReply,
+  deliver: (requestId: string) => Promise<string | undefined>,
+): void {
+  const requestId = pending.requestId;
+  void (async () => {
+    try {
+      const failure = await deliver(requestId);
+      if (failure !== undefined) {
+        pending.settle({ kind: "undeliverable", requestId, error: failure });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      pending.settle({ kind: "undeliverable", requestId, error: message });
+    }
+  })();
+}
+
+function closeReplyWait(mgr: ManagerState, record: AgentRecord, wait: OpenReplyWait): void {
+  clearTimeout(wait.timer);
+  wait.signal?.removeEventListener("abort", wait.onAbort);
+  if (mgr.pendingReplies.get(wait.requestId) === wait.pending) {
+    mgr.pendingReplies.delete(wait.requestId);
+  }
+  if (mgr.activeWaitByRequester.get(record.id) === wait.pending) {
+    mgr.activeWaitByRequester.delete(record.id);
+  }
+}
+
+export async function awaitReply(
+  mgr: ManagerState,
+  request: ReplyWaitRequest,
+  deliver: (requestId: string) => Promise<string | undefined>,
+): Promise<ReplyWaitResult> {
+  const rejection = replyWaitRejection(mgr, request);
+  const record = mgr.agents.get(request.requesterId);
+  if (rejection !== undefined || record === undefined) {
+    return { kind: "rejected", error: rejection ?? "Calling agent not found." };
+  }
+  const wait = openReplyWait(mgr, record, request);
   let outcome: ReplyWaitOutcome;
   try {
     try {
-      void (async () => {
-        try {
-          const failure = await deliver(requestId);
-          if (failure !== undefined) {
-            pending.settle({ kind: "undeliverable", requestId, error: failure });
-          }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          pending.settle({ kind: "undeliverable", requestId, error: message });
-        }
-      })();
-      outcome = await settled;
+      deliverReplyRequest(wait.pending, deliver);
+      outcome = await wait.settled;
     } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      if (mgr.pendingReplies.get(requestId) === pending) mgr.pendingReplies.delete(requestId);
-      if (mgr.activeWaitByRequester.get(record.id) === pending) {
-        mgr.activeWaitByRequester.delete(record.id);
-      }
+      closeReplyWait(mgr, record, wait);
     }
-    if (releasedSlot !== undefined) {
-      await reacquireSlot(mgr, record, generation, releasedSlot, signal);
+    if (wait.releasedSlot !== undefined) {
+      await reacquireSlot(mgr, record, wait.generation, wait.releasedSlot, wait.signal);
     }
   } finally {
-    budget?.leaveExternalWait();
+    wait.budget?.leaveExternalWait();
   }
-  if (isCurrentRun(mgr, record, generation) && record.status === "waiting_for_reply") {
+  if (isCurrentRun(mgr, record, wait.generation) && record.status === "waiting_for_reply") {
     transition(mgr, record, "running");
   }
   return outcome;

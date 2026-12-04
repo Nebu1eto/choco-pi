@@ -95,6 +95,65 @@ export function closeOpenAICodexWebSocketSessions(sessionId?: string): void {
   websocketSseFallbackSessions.clear();
 }
 
+type SocketReusable = (socket: SessionWebSocketCacheEntry["socket"]) => boolean;
+
+function uncachedSocket(socket: SessionWebSocketCacheEntry["socket"]): AcquiredWebSocket {
+  return {
+    socket,
+    reused: false,
+    release: () => {
+      closeWebSocketSilently(socket);
+    },
+  };
+}
+
+function forgetCachedEntry(
+  sessionId: string,
+  routeKey: string,
+  entry: SessionWebSocketCacheEntry,
+): void {
+  const currentEntries = websocketSessionCache.get(sessionId);
+  if (currentEntries?.get(routeKey) === entry) currentEntries.delete(routeKey);
+  if (currentEntries?.size === 0) websocketSessionCache.delete(sessionId);
+}
+
+function cachedEntryRelease(
+  sessionId: string,
+  routeKey: string,
+  entry: SessionWebSocketCacheEntry,
+  isReusable: SocketReusable,
+): AcquiredWebSocket["release"] {
+  return (options) => {
+    if (!options?.keep || !isReusable(entry.socket)) {
+      closeWebSocketSilently(entry.socket);
+      forgetCachedEntry(sessionId, routeKey, entry);
+      return;
+    }
+    entry.busy = false;
+  };
+}
+
+function cacheNewSocket(
+  sessionId: string,
+  routeKey: string,
+  socket: SessionWebSocketCacheEntry["socket"],
+  isReusable: SocketReusable,
+): AcquiredWebSocket {
+  const entry: SessionWebSocketCacheEntry = { socket, busy: true };
+  let routeEntries = websocketSessionCache.get(sessionId);
+  if (!routeEntries) {
+    routeEntries = new Map();
+    websocketSessionCache.set(sessionId, routeEntries);
+  }
+  routeEntries.set(routeKey, entry);
+  return {
+    socket,
+    entry,
+    reused: false,
+    release: cachedEntryRelease(sessionId, routeKey, entry, isReusable),
+  };
+}
+
 export async function acquireWebSocket(
   url: string,
   headers: Headers,
@@ -105,83 +164,26 @@ export async function acquireWebSocket(
   env?: ProviderEnv,
 ): Promise<AcquiredWebSocket> {
   const { connectWebSocket, isWebSocketReusable } = await loadWebSocketConnection();
-  if (!sessionId) {
-    const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-    return {
-      socket,
-      reused: false,
-      release: ({ keep } = {}) => {
-        if (keep === false) {
-          closeWebSocketSilently(socket);
-          return;
-        }
-        closeWebSocketSilently(socket);
-      },
-    };
-  }
+  const connect = () => connectWebSocket(url, headers, signal, connectTimeoutMs, env);
+  if (!sessionId) return uncachedSocket(await connect());
 
   const routeKey = await websocketRouteKey(url, headers, accountId, env);
-  let routeEntries = websocketSessionCache.get(sessionId);
+  const routeEntries = websocketSessionCache.get(sessionId);
   const cached = routeEntries?.get(routeKey);
-  if (cached) {
-    if (!cached.busy && isWebSocketReusable(cached.socket)) {
-      cached.busy = true;
-      return {
-        socket: cached.socket,
-        entry: cached,
-        reused: true,
-        release: ({ keep } = {}) => {
-          if (!keep || !isWebSocketReusable(cached.socket)) {
-            closeWebSocketSilently(cached.socket);
-            const currentEntries = websocketSessionCache.get(sessionId);
-            if (currentEntries?.get(routeKey) === cached) currentEntries.delete(routeKey);
-            if (currentEntries?.size === 0) websocketSessionCache.delete(sessionId);
-            return;
-          }
-          cached.busy = false;
-        },
-      };
-    }
-
-    if (cached.busy) {
-      const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-      return {
-        socket,
-        reused: false,
-        release: () => {
-          closeWebSocketSilently(socket);
-        },
-      };
-    }
-
-    if (!isWebSocketReusable(cached.socket)) {
-      closeWebSocketSilently(cached.socket);
-      routeEntries?.delete(routeKey);
-      if (routeEntries?.size === 0) websocketSessionCache.delete(sessionId);
-    }
+  if (cached && !cached.busy && isWebSocketReusable(cached.socket)) {
+    cached.busy = true;
+    return {
+      socket: cached.socket,
+      entry: cached,
+      reused: true,
+      release: cachedEntryRelease(sessionId, routeKey, cached, isWebSocketReusable),
+    };
   }
-
-  const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-  const entry: SessionWebSocketCacheEntry = { socket, busy: true };
-  routeEntries = websocketSessionCache.get(sessionId);
-  if (!routeEntries) {
-    routeEntries = new Map();
-    websocketSessionCache.set(sessionId, routeEntries);
+  if (cached?.busy) return uncachedSocket(await connect());
+  if (cached && !isWebSocketReusable(cached.socket)) {
+    closeWebSocketSilently(cached.socket);
+    routeEntries?.delete(routeKey);
+    if (routeEntries?.size === 0) websocketSessionCache.delete(sessionId);
   }
-  routeEntries.set(routeKey, entry);
-  return {
-    socket,
-    entry,
-    reused: false,
-    release: ({ keep } = {}) => {
-      if (!keep || !isWebSocketReusable(entry.socket)) {
-        closeWebSocketSilently(entry.socket);
-        const currentEntries = websocketSessionCache.get(sessionId);
-        if (currentEntries?.get(routeKey) === entry) currentEntries.delete(routeKey);
-        if (currentEntries?.size === 0) websocketSessionCache.delete(sessionId);
-        return;
-      }
-      entry.busy = false;
-    },
-  };
+  return cacheNewSocket(sessionId, routeKey, await connect(), isWebSocketReusable);
 }

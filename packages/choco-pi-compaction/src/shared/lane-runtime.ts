@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import type { ProjectedSessionEntry } from "@earendil-works/pi-coding-agent";
 
-import { isNonNegativeInteger, isRecord, readProperty } from "../guards.ts";
+import { isNonNegativeInteger, isRuntimeRecord, readProperty } from "../guards.ts";
 
 export const MAX_SESSIONS = 64;
 
@@ -21,10 +21,10 @@ function isLaneRuntime<TCall, TCapture, TRefusal, T>(
   value: T,
 ): value is T & LaneRuntime<TCall, TCapture, TRefusal> {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     readProperty(value, "schemaVersion") === 1 &&
     Array.isArray(readProperty(value, "refusals")) &&
-    isRecord(readProperty(value, "counter")) &&
+    isRuntimeRecord(readProperty(value, "counter")) &&
     isNonNegativeInteger(readProperty(readProperty(value, "counter"), "value")) &&
     readProperty(value, "calls") instanceof AsyncLocalStorage &&
     readProperty(value, "captures") instanceof Map &&
@@ -56,13 +56,17 @@ export function laneRuntime<TCall, TCapture, TRefusal>(
   return created;
 }
 
+function isResponseRing<TResponse, T>(value: T): value is T & Map<string, TResponse[]> {
+  return value instanceof Map;
+}
+
 export function responseRingSlot<TResponse>(
   symbol: symbol,
   label: string,
 ): Map<string, TResponse[]> {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol);
   const found: unknown = descriptor?.value;
-  if (found instanceof Map) return found;
+  if (isResponseRing<TResponse, unknown>(found)) return found;
   if (descriptor !== undefined) throw new Error(`Invalid ${label} native response ring slot`);
   const created = new Map<string, TResponse[]>();
   Object.defineProperty(globalThis, symbol, { value: created, configurable: true });

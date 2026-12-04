@@ -9,12 +9,16 @@ import {
   type PromptSuggestionController,
   type PromptSuggestionSlot,
 } from "./lib/prompt-suggestion.ts";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import {
   isBoolean,
-  isJsonRecord,
+  isFunction,
+  isRuntimeRecord,
   isNumber,
+  isRuntimeArray,
+  isRuntimeMap,
   isString,
-  reinterpretHostValue,
   type RuntimeValue,
 } from "./lib/runtime-values.ts";
 import {
@@ -82,11 +86,6 @@ type PromptEditorState = {
   suggestion?: PromptSuggestionSlot;
 };
 
-type PromptEditorFactory = EditorFactory & {
-  [factoryState]?: PromptEditorState;
-  [symbol: symbol]: RuntimeValue;
-};
-
 type EditorFactoryUi = {
   getEditorComponent(): EditorFactory | undefined;
   setEditorComponent(factory: EditorFactory): void;
@@ -109,8 +108,27 @@ type DecoratedEditor = EditorInternals & { [decoratedEditor]?: true };
 type StashRecord = { stash?: RuntimeValue };
 
 function propertyOf(value: RuntimeValue, key: string): RuntimeValue {
-  if (value === undefined || value === null) return undefined;
-  return reinterpretHostValue<Record<string, RuntimeValue>>(value)[key];
+  return isRuntimeRecord(value) ? value[key] : undefined;
+}
+
+function ownValue(owner: EditorFactory, key: PropertyKey): RuntimeValue {
+  const value: unknown = Object.getOwnPropertyDescriptor(owner, key)?.value;
+  return value;
+}
+
+function isPromptEditorState(value: RuntimeValue): value is PromptEditorState {
+  return isRuntimeRecord(value) && isFunction(value.onStashChange);
+}
+
+function hasEditorInternals(editor: EditorComponent): editor is DecoratedEditor {
+  return (
+    isRuntimeRecord(editor) &&
+    isRuntimeRecord(editor.state) &&
+    isRuntimeMap(editor.pastes) &&
+    isNumber(editor.pasteCounter) &&
+    isRuntimeRecord(editor.undoStack) &&
+    isFunction(editor.undoStack.clear)
+  );
 }
 
 function isIndex(value: RuntimeValue): value is number {
@@ -118,18 +136,18 @@ function isIndex(value: RuntimeValue): value is number {
 }
 
 export function readPromptStash(value: RuntimeValue): PromptStash | undefined {
-  if (!isJsonRecord(value)) return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
   const state = propertyOf(value, "state");
   const rawLines = propertyOf(state, "lines");
   const cursorLine = propertyOf(state, "cursorLine");
   const cursorCol = propertyOf(state, "cursorCol");
   const rawPastes = propertyOf(value, "pastes");
   const pasteCounter = propertyOf(value, "pasteCounter");
-  if (!Array.isArray(rawLines) || !isIndex(cursorLine) || !isIndex(cursorCol)) return undefined;
-  if (!isIndex(pasteCounter) || !(rawPastes instanceof Map)) return undefined;
+  if (!isRuntimeArray(rawLines) || !isIndex(cursorLine) || !isIndex(cursorCol)) return undefined;
+  if (!isIndex(pasteCounter) || !isRuntimeMap(rawPastes)) return undefined;
 
   const lines: string[] = [];
-  for (const line of reinterpretHostValue<RuntimeValue[]>(rawLines)) {
+  for (const line of rawLines) {
     if (!isString(line)) return undefined;
     lines.push(line);
   }
@@ -137,7 +155,7 @@ export function readPromptStash(value: RuntimeValue): PromptStash | undefined {
   if (cursorText === undefined || cursorCol > cursorText.length) return undefined;
 
   const pastes = new Map<number, string>();
-  for (const [id, text] of reinterpretHostValue<Map<RuntimeValue, RuntimeValue>>(rawPastes)) {
+  for (const [id, text] of rawPastes) {
     if (!isIndex(id) || !isString(text)) return undefined;
     pastes.set(id, text);
   }
@@ -145,9 +163,8 @@ export function readPromptStash(value: RuntimeValue): PromptStash | undefined {
 }
 
 function globalStashRecord(): StashRecord {
-  const existing =
-    reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis)[stashStoreKey];
-  if (isJsonRecord(existing)) return reinterpretHostValue<StashRecord>(existing);
+  const existing = readGlobalSlot(stashStoreKey);
+  if (isRuntimeRecord(existing)) return existing;
   const record: StashRecord = {};
   Object.defineProperty(globalThis, stashStoreKey, {
     configurable: true,
@@ -197,9 +214,8 @@ export function decoratePromptEditor(
   binding?: PromptStashBinding,
   suggestion?: PromptSuggestionSlot,
 ): EditorComponent {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const target = editor as DecoratedEditor;
-  if (target[decoratedEditor]) return editor;
+  if (!hasEditorInternals(editor) || editor[decoratedEditor]) return editor;
+  const target = editor;
 
   const store = binding?.store ?? globalPromptStashStore;
   const handleInput = editor.handleInput.bind(editor);
@@ -279,37 +295,37 @@ export function decoratePromptEditor(
 }
 
 function factoryStateOf(factory: EditorFactory | undefined): PromptEditorState | undefined {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return factory ? (factory as PromptEditorFactory)[factoryState] : undefined;
+  if (!factory) return undefined;
+  const state = ownValue(factory, factoryState);
+  return isPromptEditorState(state) ? state : undefined;
 }
 
 function isZentuiFactory(factory: EditorFactory | undefined): boolean {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return factory ? Boolean((factory as PromptEditorFactory)[zentuiEditorFactory]) : false;
+  return factory ? Boolean(ownValue(factory, zentuiEditorFactory)) : false;
 }
 
 export function wrapPromptEditorFactory(
   baseFactory: EditorFactory,
   state: PromptEditorState,
 ): EditorFactory {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const existing = (baseFactory as PromptEditorFactory)[factoryState];
+  const existing = factoryStateOf(baseFactory);
   if (existing) {
     Object.assign(existing, state);
     return baseFactory;
   }
 
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const wrappedFactory = ((...args: Parameters<EditorFactory>) => {
+  const wrappedFactory: EditorFactory = (...args) => {
     const editor = baseFactory(...args);
     return decoratePromptEditor(
       editor,
       state.onStashChange,
-      () => args[0].requestRender(),
+      () => {
+        args[0].requestRender();
+      },
       state.binding,
       state.suggestion,
     );
-  }) as PromptEditorFactory;
+  };
   Object.defineProperty(wrappedFactory, factoryState, { value: state });
 
   for (const symbol of Object.getOwnPropertySymbols(baseFactory)) {
@@ -352,8 +368,8 @@ export function installPromptEditorWhenReady(
 function readFuzzyMentionsFlag(settingsPath: string): boolean | undefined {
   if (!existsSync(settingsPath)) return undefined;
   try {
-    const settings: RuntimeValue = JSON.parse(readFileSync(settingsPath, "utf8"));
-    if (!isJsonRecord(settings)) return undefined;
+    const settings = jsonObjectOf(parseJsonValue(readFileSync(settingsPath, "utf8")));
+    if (settings === undefined) return undefined;
     const enabled = settings[FUZZY_FILE_MENTIONS_SETTING];
     return isBoolean(enabled) ? enabled : undefined;
   } catch {
@@ -377,6 +393,111 @@ export type PromptEditorOptions = {
   suggestions?: PromptSuggestionController;
 };
 
+type PromptEditorRuntime = {
+  store: PromptStashStore;
+  agentDir: () => string;
+  installOptions: EditorInstallOptions;
+  controller: PromptStashController;
+  suggestions: PromptSuggestionController;
+  activeFileCache: IgnoreAwareFileCache | undefined;
+  zentuiInstall: { state: PromptEditorState; isCurrent: () => boolean } | undefined;
+};
+
+function stashIndicator(ctx: ExtensionContext, isCurrent: () => boolean) {
+  return (stashed: boolean): void => {
+    if (!isCurrent()) return;
+    try {
+      ctx.ui.setWidget(
+        "prompt-stash",
+        stashed ? ["Prompt stashed - Ctrl+S to restore"] : undefined,
+        { placement: "aboveEditor" },
+      );
+    } catch (error) {
+      rethrowUnlessStaleContext(error);
+    }
+  };
+}
+
+function installFuzzyMentionEditor(
+  runtime: PromptEditorRuntime,
+  ctx: ExtensionContext,
+  state: PromptEditorState,
+  isCurrent: () => boolean,
+): void {
+  const cwd = ctx.cwd;
+  const cache = new IgnoreAwareFileCache(cwd);
+  runtime.activeFileCache = cache;
+  const factory: EditorFactory = (tui, theme, keybindings) =>
+    decoratePromptEditor(
+      new FuzzyMentionEditor(tui, theme, keybindings, { cwd, cache, isCurrent }),
+      state.onStashChange,
+      () => {
+        tui.requestRender();
+      },
+      state.binding,
+      state.suggestion,
+    );
+  Object.defineProperty(factory, factoryState, { value: state });
+  ctx.ui.setEditorComponent(factory);
+}
+
+function resetPromptEditorSession(runtime: PromptEditorRuntime): void {
+  runtime.activeFileCache?.invalidate();
+  runtime.activeFileCache = undefined;
+  runtime.zentuiInstall = undefined;
+}
+
+function startPromptEditorSession(runtime: PromptEditorRuntime, ctx: ExtensionContext): void {
+  const { controller, suggestions, store } = runtime;
+  resetPromptEditorSession(runtime);
+  const generation = controller.advance();
+  suggestions.stop();
+  if (ctx.mode !== "tui") return;
+  suggestions.start(ctx.sessionManager.getSessionId());
+  const isCurrent = (): boolean => controller.isCurrent(generation);
+  const showStash = stashIndicator(ctx, isCurrent);
+  const state: PromptEditorState = {
+    onStashChange: showStash,
+    binding: { store, controller, generation },
+    suggestion: suggestions.slot,
+  };
+  showStash(store.get() !== undefined);
+  if (fuzzyFileMentionsEnabled(runtime.agentDir(), ctx.cwd)) {
+    installFuzzyMentionEditor(runtime, ctx, state, isCurrent);
+    return;
+  }
+  runtime.zentuiInstall = { state, isCurrent };
+  installPromptEditorWhenReady(ctx.ui, state, isCurrent, runtime.installOptions);
+}
+
+function restoreStashOnInput(runtime: PromptEditorRuntime, ctx: ExtensionContext): void {
+  const { controller } = runtime;
+  const generation = controller.generation;
+  let factory: EditorFactory | undefined;
+  try {
+    factory = ctx.ui.getEditorComponent();
+  } catch (error) {
+    rethrowUnlessStaleContext(error);
+    return;
+  }
+  if (!controller.isCurrent(generation)) return;
+  if (factoryStateOf(factory)?.binding?.controller !== controller) return;
+  controller.restore();
+}
+
+function reinstallAfterPrompt(runtime: PromptEditorRuntime, ctx: ExtensionContext): void {
+  const install = runtime.zentuiInstall;
+  if (!install?.isCurrent()) return;
+  try {
+    const factory = ctx.ui.getEditorComponent();
+    if (!isZentuiFactory(factory)) return;
+    if (factoryStateOf(factory)?.binding?.controller === runtime.controller) return;
+    installPromptEditorWhenReady(ctx.ui, install.state, install.isCurrent, runtime.installOptions);
+  } catch (error) {
+    rethrowUnlessStaleContext(error);
+  }
+}
+
 export function createPromptEditor(options: PromptEditorOptions = {}): (pi: ExtensionAPI) => void {
   const store = options.store ?? globalPromptStashStore;
   const agentDir = options.agentDir ?? getAgentDir;
@@ -385,106 +506,42 @@ export function createPromptEditor(options: PromptEditorOptions = {}): (pi: Exte
     : {};
 
   return (pi) => {
-    const controller = createPromptStashController();
-    const suggestions = options.suggestions ?? createPromptSuggestionController();
-    let activeFileCache: IgnoreAwareFileCache | undefined;
-    let zentuiInstall: { state: PromptEditorState; isCurrent: () => boolean } | undefined;
+    const runtime: PromptEditorRuntime = {
+      store,
+      agentDir,
+      installOptions,
+      controller: createPromptStashController(),
+      suggestions: options.suggestions ?? createPromptSuggestionController(),
+      activeFileCache: undefined,
+      zentuiInstall: undefined,
+    };
+    const { controller, suggestions } = runtime;
 
     pi.on("session_start", (_event, ctx) => {
-      activeFileCache?.invalidate();
-      activeFileCache = undefined;
-      zentuiInstall = undefined;
-      const generation = controller.advance();
-      suggestions.stop();
-      if (ctx.mode !== "tui") return;
-      suggestions.start(ctx.sessionManager.getSessionId());
-      const cwd = ctx.cwd;
-      const isCurrent = (): boolean => controller.isCurrent(generation);
-      const showStash = (stashed: boolean): void => {
-        if (!isCurrent()) return;
-        try {
-          ctx.ui.setWidget(
-            "prompt-stash",
-            stashed ? ["Prompt stashed - Ctrl+S to restore"] : undefined,
-            { placement: "aboveEditor" },
-          );
-        } catch (error) {
-          rethrowUnlessStaleContext(error);
-        }
-      };
-      const state: PromptEditorState = {
-        onStashChange: showStash,
-        binding: { store, controller, generation },
-        suggestion: suggestions.slot,
-      };
-      showStash(store.get() !== undefined);
-
-      if (fuzzyFileMentionsEnabled(agentDir(), cwd)) {
-        const cache = new IgnoreAwareFileCache(cwd);
-        activeFileCache = cache;
-        const factory: EditorFactory = (tui, theme, keybindings) =>
-          decoratePromptEditor(
-            new FuzzyMentionEditor(tui, theme, keybindings, { cwd, cache, isCurrent }),
-            showStash,
-            () => tui.requestRender(),
-            state.binding,
-            state.suggestion,
-          );
-        Object.defineProperty(factory, factoryState, { value: state });
-        ctx.ui.setEditorComponent(factory);
-        return;
-      }
-
-      zentuiInstall = { state, isCurrent };
-      installPromptEditorWhenReady(ctx.ui, state, isCurrent, installOptions);
+      startPromptEditorSession(runtime, ctx);
     });
-
     pi.on("input", (event, ctx) => {
       suggestions.invalidate();
       if (event.source !== "interactive") return undefined;
-      const generation = controller.generation;
-      let factory: EditorFactory | undefined;
-      try {
-        factory = ctx.ui.getEditorComponent();
-      } catch (error) {
-        rethrowUnlessStaleContext(error);
-        return undefined;
-      }
-      if (!controller.isCurrent(generation)) return undefined;
-      if (factoryStateOf(factory)?.binding?.controller !== controller) return undefined;
-      controller.restore();
+      restoreStashOnInput(runtime, ctx);
       return undefined;
     });
-
     pi.on("agent_start", () => {
       suggestions.invalidate();
     });
-
     pi.on("agent_settled", (_event, ctx) => {
       void suggestions.settled(ctx);
     });
-
     pi.on("ui_prompt_end", (_event, ctx) => {
-      const install = zentuiInstall;
-      if (!install?.isCurrent()) return;
-      try {
-        const factory = ctx.ui.getEditorComponent();
-        if (!isZentuiFactory(factory)) return;
-        if (factoryStateOf(factory)?.binding?.controller === controller) return;
-        installPromptEditorWhenReady(ctx.ui, install.state, install.isCurrent, installOptions);
-      } catch (error) {
-        rethrowUnlessStaleContext(error);
-      }
+      reinstallAfterPrompt(runtime, ctx);
     });
-
     pi.on("session_shutdown", () => {
       controller.advance();
       suggestions.stop();
-      zentuiInstall = undefined;
-      activeFileCache?.invalidate();
-      activeFileCache = undefined;
+      runtime.zentuiInstall = undefined;
+      runtime.activeFileCache?.invalidate();
+      runtime.activeFileCache = undefined;
     });
   };
 }
-
 export default createPromptEditor();

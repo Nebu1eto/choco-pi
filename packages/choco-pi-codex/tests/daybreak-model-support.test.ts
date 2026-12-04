@@ -1,3 +1,4 @@
+import { requestUrl } from "./request-url.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -57,9 +58,9 @@ function cleanup() {
 test("catalog schema tolerates extra fields, skips malformed entries, and checks exact program", async (t) => {
   t.after(cleanup);
   configureCodexDaybreakModelSupportForTest({
-    fetch: async (input, init) => {
+    fetch: (input, init) => {
       assert.equal(
-        String(input),
+        requestUrl(input),
         "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
       );
       const headers = new Headers(init?.headers);
@@ -67,7 +68,7 @@ test("catalog schema tolerates extra fields, skips malformed entries, and checks
       assert.equal(headers.get("authorization"), `Bearer ${credentials().apiKey}`);
       assert.ok(headers.get("originator"));
       assert.equal(headers.get("accept"), "application/json");
-      return Response.json(catalog());
+      return Promise.resolve(Response.json(catalog()));
     },
   });
   const account = accountFor();
@@ -140,13 +141,15 @@ test("catalog auth rejection invalidates the granted entitlement too", async (t)
   const auth = credentials();
   const account = accountFor(auth);
   configureCodexDaybreakEntitlementForTest({
-    fetch: async () =>
-      Response.json({
-        programs: [{ program: "cyber", state: "active", grants: [{ level: "tac1" }] }],
-      }),
+    fetch: () =>
+      Promise.resolve(
+        Response.json({
+          programs: [{ program: "cyber", state: "active", grants: [{ level: "tac1" }] }],
+        }),
+      ),
   });
   configureCodexDaybreakModelSupportForTest({
-    fetch: async () => new Response("denied", { status: 401 }),
+    fetch: () => Promise.resolve(new Response("denied", { status: 401 })),
   });
   assert.equal((await lookupCodexDaybreakEntitlement(account, auth, false)).entitlement, "blue");
   assert.equal(hasCodexDaybreakEntitlementEntry(account), true);
@@ -163,16 +166,24 @@ test("malformed catalog and timeout fail closed; invalidated pending flights can
   const account = accountFor(auth);
   const lookup = () => lookupCodexDaybreakModelSupport(account, auth, "blue", "daybreak_blue");
   for (const payload of [{}, { models: "wrong" }, null]) {
-    configureCodexDaybreakModelSupportForTest({ fetch: async () => Response.json(payload) });
+    configureCodexDaybreakModelSupportForTest({
+      fetch: () => Promise.resolve(Response.json(payload)),
+    });
     assert.equal(await lookup(), "lookup-failed");
   }
-  configureCodexDaybreakModelSupportForTest({ fetch: async () => new Response("{bad") });
+  configureCodexDaybreakModelSupportForTest({ fetch: () => Promise.resolve(new Response("{bad")) });
   assert.equal(await lookup(), "lookup-failed");
   configureCodexDaybreakModelSupportForTest({
     timeoutMs: 10,
     fetch: (_input, init) =>
       new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(new Error("timeout")), { once: true });
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("timeout"));
+          },
+          { once: true },
+        );
       }),
   });
   assert.equal(await lookup(), "lookup-failed");

@@ -4,6 +4,8 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, bool, num, opt, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const exaUrl = new URL("../exa.ts", import.meta.url).href;
 const kagiUrl = new URL("../kagi.ts", import.meta.url).href;
@@ -45,20 +47,27 @@ test("Exa API raw helper forwards hard filters and inline-content request", asyn
     `,
     {},
   );
-  const output: {
-    capabilities: { domainFilter: string; recencyFilter: string; inlineContent: boolean };
-    request: {
-      url: string;
-      body: {
-        numResults: number;
-        includeDomains: string[];
-        excludeDomains: string[];
-        startPublishedDate: string;
-        contents: { text: boolean; highlights: boolean };
-      };
-    };
-    response: { inlineContent?: Array<{ content: string }> };
-  } = JSON.parse(stdout.trim());
+  const output = decodeJson(
+    openObject({
+      capabilities: openObject({
+        domainFilter: str(),
+        recencyFilter: str(),
+        inlineContent: bool(),
+      }),
+      request: openObject({
+        url: str(),
+        body: openObject({
+          numResults: num(),
+          includeDomains: arr(str()),
+          excludeDomains: arr(str()),
+          startPublishedDate: str(),
+          contents: openObject({ text: bool(), highlights: bool() }),
+        }),
+      }),
+      response: openObject({ inlineContent: opt(arr(openObject({ content: str() }))) }),
+    }),
+    stdout.trim(),
+  );
   assert.equal(output.capabilities.domainFilter, "hard");
   assert.equal(output.capabilities.recencyFilter, "hard");
   assert.equal(output.capabilities.inlineContent, true);
@@ -85,10 +94,17 @@ test("Kagi capabilities expose unsupported filters while raw helper forwards res
     `,
     {},
   );
-  const output: {
-    capabilities: { domainFilter: string; recencyFilter: string; inlineContent: boolean };
-    request: { url: string; body: { query: string; limit: number } };
-  } = JSON.parse(stdout.trim());
+  const output = decodeJson(
+    openObject({
+      capabilities: openObject({
+        domainFilter: str(),
+        recencyFilter: str(),
+        inlineContent: bool(),
+      }),
+      request: openObject({ url: str(), body: openObject({ query: str(), limit: num() }) }),
+    }),
+    stdout.trim(),
+  );
   assert.deepEqual(output.capabilities, {
     answer: true,
     results: true,
@@ -119,15 +135,23 @@ test("Exa MCP advanced helper forwards exclusions without basic-tool degradation
     `,
     {},
   );
-  const output: {
-    capabilities: { domainFilter: string; domainExclusions: string };
-    requests: Array<{
-      url: string;
-      body: {
-        params: { name: string; arguments: { includeDomains: string[]; excludeDomains: string[] } };
-      };
-    }>;
-  } = JSON.parse(stdout.trim());
+  const output = decodeJson(
+    openObject({
+      capabilities: openObject({ domainFilter: str(), domainExclusions: str() }),
+      requests: arr(
+        openObject({
+          url: str(),
+          body: openObject({
+            params: openObject({
+              name: str(),
+              arguments: openObject({ includeDomains: arr(str()), excludeDomains: arr(str()) }),
+            }),
+          }),
+        }),
+      ),
+    }),
+    stdout.trim(),
+  );
   assert.equal(output.capabilities.domainFilter, "hard");
   assert.equal(output.capabilities.domainExclusions, "hard");
   assert.equal(output.requests.length, 1);
@@ -156,8 +180,10 @@ test("raw HTTP helpers expose typed auth and quota failures without credentials"
     {},
   );
   assert.doesNotMatch(stdout, /exa-secret|kagi-secret/);
-  const failures: Array<{ name: string; kind: string; status: number; message: string }> =
-    JSON.parse(stdout.trim());
+  const failures = decodeJson(
+    arr(openObject({ name: str(), kind: str(), status: num(), message: str() })),
+    stdout.trim(),
+  );
   assert.deepEqual(
     failures.map(({ name, kind, status }) => ({ name, kind, status })),
     [

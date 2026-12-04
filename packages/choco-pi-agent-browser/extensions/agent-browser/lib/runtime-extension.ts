@@ -85,7 +85,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     execute(toolCallId, params, signal, onUpdate, ctx): Promise<AgentBrowserToolResult> {
       return executeAgentBrowserTool(
         state,
-        agentBrowserTool.execute,
+        agentBrowserTool.execute.bind(agentBrowserTool),
         toolCallId,
         params,
         signal,

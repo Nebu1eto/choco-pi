@@ -83,7 +83,16 @@ export function readPin(text: string, key: string): string | null {
   return null;
 }
 
-export function parseRuntimePins(text: string): RuntimePins {
+type PinValues = ReadonlyMap<string, string>;
+type PlatformPinSpec<Platform extends string> = {
+  prefix: string;
+  label: string;
+  isPlatform: (value: string) => value is Platform;
+  platforms: readonly Platform[];
+  validate: (key: string, value: string) => void;
+};
+
+function pinLines(text: string): PinValues {
   const values = new Map<string, string>();
   for (const raw of text.split("\n")) {
     const line = raw.trim();
@@ -93,46 +102,62 @@ export function parseRuntimePins(text: string): RuntimePins {
     if (values.has(match[1])) throw new Error(`duplicate runtime pin: ${match[1]}`);
     values.set(match[1], match[2]);
   }
-  const required = (key: string): string => {
-    const value = values.get(key);
-    if (value === undefined) throw new Error(`missing runtime pin: ${key}`);
-    return value;
-  };
+  return values;
+}
+
+function requiredPin(values: PinValues, key: string): string {
+  const value = values.get(key);
+  if (value === undefined) throw new Error(`missing runtime pin: ${key}`);
+  return value;
+}
+
+function platformPins<Platform extends string>(
+  values: PinValues,
+  spec: PlatformPinSpec<Platform>,
+): Map<Platform, string> {
+  const pins = new Map<Platform, string>();
+  for (const [key, value] of values) {
+    if (!key.startsWith(spec.prefix)) continue;
+    const platform = key.slice(spec.prefix.length);
+    if (!spec.isPlatform(platform))
+      throw new Error(`unsupported ${spec.label} platform pin: ${key}`);
+    spec.validate(key, value);
+    pins.set(platform, value);
+  }
+  for (const platform of spec.platforms) {
+    if (!pins.has(platform)) throw new Error(`missing runtime pin: ${spec.prefix}${platform}`);
+  }
+  return pins;
+}
+
+function requireSha256(key: string, value: string): void {
+  if (!/^[a-f0-9]{64}$/.test(value)) throw new Error(`${key} is not a sha256 hex digest`);
+}
+
+function installerProtocolPin(values: PinValues): number {
   const protocolText = values.get("installer_protocol") ?? "1";
   if (!/^[1-9]\d{0,8}$/.test(protocolText))
     throw new Error(`installer_protocol is not a positive integer: ${protocolText}`);
-  const installerProtocol = Number.parseInt(protocolText, 10);
-  const nodeVersion = required("node_version");
+  return Number.parseInt(protocolText, 10);
+}
+
+function nodeVersionPin(values: PinValues): string {
+  const nodeVersion = requiredPin(values, "node_version");
   if (!/^24\.\d+\.\d+$/.test(nodeVersion))
     throw new Error(`node_version must be 24.x.y: ${nodeVersion}`);
-  const nodeSha256 = new Map<NodePlatform, string>();
-  for (const [key, value] of values) {
-    if (!key.startsWith("node_sha256_")) continue;
-    const platform = key.slice("node_sha256_".length);
-    if (!isNodePlatform(platform)) throw new Error(`unsupported Node platform pin: ${key}`);
-    if (!/^[a-f0-9]{64}$/.test(value)) throw new Error(`${key} is not a sha256 hex digest`);
-    nodeSha256.set(platform, value);
-  }
-  for (const platform of NODE_PLATFORMS) {
-    if (!nodeSha256.has(platform)) throw new Error(`missing runtime pin: node_sha256_${platform}`);
-  }
-  const pnpmVersion = required("pnpm_version");
+  return nodeVersion;
+}
+
+function pnpmVersionPin(values: PinValues): string {
+  const pnpmVersion = requiredPin(values, "pnpm_version");
   if (!/^\d+\.\d+\.\d+$/.test(pnpmVersion))
     throw new Error(`pnpm_version is not exact: ${pnpmVersion}`);
-  const pnpmIntegrity = new Map<PnpmPlatform, string>();
-  for (const [key, value] of values) {
-    if (!key.startsWith("pnpm_integrity_")) continue;
-    const platform = key.slice("pnpm_integrity_".length);
-    if (!isNodePlatform(platform)) throw new Error(`unsupported pnpm platform pin: ${key}`);
-    parseIntegrity(value);
-    pnpmIntegrity.set(platform, value);
-  }
-  for (const platform of PNPM_PLATFORMS) {
-    if (!pnpmIntegrity.has(platform))
-      throw new Error(`missing runtime pin: pnpm_integrity_${platform}`);
-  }
-  const bunVersion = required("bun_version");
-  const bunMinimumVersion = required("bun_minimum_version");
+  return pnpmVersion;
+}
+
+function bunVersionPins(values: PinValues) {
+  const bunVersion = requiredPin(values, "bun_version");
+  const bunMinimumVersion = requiredPin(values, "bun_minimum_version");
   for (const [key, value] of [
     ["bun_version", bunVersion],
     ["bun_minimum_version", bunMinimumVersion],
@@ -141,17 +166,38 @@ export function parseRuntimePins(text: string): RuntimePins {
   }
   if (compareVersions(bunVersion, bunMinimumVersion) < 0)
     throw new Error("bun_version is older than bun_minimum_version");
-  const bunSha256 = new Map<BunPlatform, string>();
-  for (const [key, value] of values) {
-    if (!key.startsWith("bun_sha256_")) continue;
-    const platform = key.slice("bun_sha256_".length);
-    if (!isBunPlatform(platform)) throw new Error(`unsupported Bun platform pin: ${key}`);
-    if (!/^[a-f0-9]{64}$/.test(value)) throw new Error(`${key} is not a sha256 hex digest`);
-    bunSha256.set(platform, value);
-  }
-  for (const platform of BUN_PLATFORMS) {
-    if (!bunSha256.has(platform)) throw new Error(`missing runtime pin: bun_sha256_${platform}`);
-  }
+  return { bunVersion, bunMinimumVersion };
+}
+
+export function parseRuntimePins(text: string): RuntimePins {
+  const values = pinLines(text);
+  const installerProtocol = installerProtocolPin(values);
+  const nodeVersion = nodeVersionPin(values);
+  const nodeSha256 = platformPins(values, {
+    prefix: "node_sha256_",
+    label: "Node",
+    isPlatform: isNodePlatform,
+    platforms: NODE_PLATFORMS,
+    validate: requireSha256,
+  });
+  const pnpmVersion = pnpmVersionPin(values);
+  const pnpmIntegrity = platformPins(values, {
+    prefix: "pnpm_integrity_",
+    label: "pnpm",
+    isPlatform: isNodePlatform,
+    platforms: PNPM_PLATFORMS,
+    validate: (_key, value) => {
+      parseIntegrity(value);
+    },
+  });
+  const { bunVersion, bunMinimumVersion } = bunVersionPins(values);
+  const bunSha256 = platformPins(values, {
+    prefix: "bun_sha256_",
+    label: "Bun",
+    isPlatform: isBunPlatform,
+    platforms: BUN_PLATFORMS,
+    validate: requireSha256,
+  });
   return {
     installerProtocol,
     nodeVersion,
@@ -340,12 +386,19 @@ async function isMuslLinux(): Promise<boolean> {
   }
 }
 
+type BunCpu = "aarch64" | "x64";
+
+const BUN_CPU_NAMES: ReadonlyMap<string, BunCpu> = new Map([
+  ["arm64", "aarch64"],
+  ["x64", "x64"],
+] as const);
+
 export async function currentBunPlatform(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): Promise<BunPlatform | null> {
-  const cpu = arch === "arm64" ? "aarch64" : arch === "x64" ? "x64" : null;
-  if (cpu === null) return null;
+  const cpu = BUN_CPU_NAMES.get(arch);
+  if (cpu === undefined) return null;
   if (platform === "darwin") return `darwin-${cpu}`;
   if (platform === "linux" && !(await isMuslLinux())) return `linux-${cpu}`;
   return null;
@@ -496,20 +549,26 @@ export function pnpmTarballUrl(registry: string, platform: PnpmPlatform, version
   return `${registry.replace(/\/+$/, "")}/@pnpm/${name}/-/${name}-${version}.tgz`;
 }
 
-export async function provisionPrivatePnpm(
+function runnableLabel(version: string | null): string {
+  return version === null ? "nothing runnable" : JSON.stringify(version);
+}
+
+async function hasQualifyingPrivatePnpm(
+  pnpmDirectory: string,
+  binary: string,
   runtimeDirectory: string,
   pins: RuntimePins,
+): Promise<boolean> {
+  if (!(await isNativePnpmLayout(pnpmDirectory))) return false;
+  if (!(await isExecutable(binary))) return false;
+  const version = await probePnpmVersion(binary, runtimeDirectory);
+  return pnpmVersionQualifies(version ?? "", pins.pnpmVersion);
+}
+
+async function pinnedPnpmTarget(
+  pins: RuntimePins,
   options: PnpmProvisionOptions,
-): Promise<Provisioned> {
-  const pnpmDirectory = path.join(runtimeDirectory, "pnpm");
-  const binary = path.join(pnpmDirectory, PRIVATE_PNPM_BINARY);
-  await mkdir(runtimeDirectory, { recursive: true });
-  if (
-    (await isNativePnpmLayout(pnpmDirectory)) &&
-    (await isExecutable(binary)) &&
-    pnpmVersionQualifies((await probePnpmVersion(binary, runtimeDirectory)) ?? "", pins.pnpmVersion)
-  )
-    return { path: binary, created: [] };
+): Promise<{ platform: PnpmPlatform; integrity: string }> {
   const platform = options.platform === undefined ? await currentPnpmPlatform() : options.platform;
   if (platform === null) {
     throw new Error(
@@ -518,43 +577,78 @@ export async function provisionPrivatePnpm(
   }
   const integrity = pins.pnpmIntegrity.get(platform);
   if (integrity === undefined) throw new Error(`missing runtime pin: pnpm_integrity_${platform}`);
-  const url = pnpmTarballUrl(options.registry, platform, pins.pnpmVersion);
+  return { platform, integrity };
+}
+
+type PnpmStaging = {
+  url: string;
+  integrity: string;
+  archive: string;
+  unpacked: string;
+  staged: string;
+};
+
+async function stagePnpmBinary(
+  staging: PnpmStaging,
+  runtimeDirectory: string,
+  pnpmDirectory: string,
+  pins: RuntimePins,
+): Promise<void> {
+  const { url, archive, unpacked, staged } = staging;
+  await download(url, archive);
+  await verifyArchive(archive, parseIntegrity(staging.integrity));
+  await mkdir(unpacked);
+  await runFile("tar", ["-xzf", archive, "-C", unpacked, "package/pnpm"], {
+    maxBuffer: 1024 * 1024,
+  });
+  const extracted = path.join(unpacked, "package", PRIVATE_PNPM_BINARY);
+  if (!(await lstat(extracted)).isFile())
+    throw new Error(`${url}: package/pnpm is not a regular file`);
+  await mkdir(staged);
+  const stagedBinary = path.join(staged, PRIVATE_PNPM_BINARY);
+  await rename(extracted, stagedBinary);
+  await chmod(stagedBinary, 0o755);
+  const version = await probePnpmVersion(stagedBinary, runtimeDirectory);
+  if (version === null || !pnpmVersionQualifies(version, pins.pnpmVersion)) {
+    throw new Error(
+      `${url} did not contain a working pnpm ${pins.pnpmVersion} (got ${runnableLabel(version)}); ${pnpmDirectory} is unchanged`,
+    );
+  }
+}
+
+export async function provisionPrivatePnpm(
+  runtimeDirectory: string,
+  pins: RuntimePins,
+  options: PnpmProvisionOptions,
+): Promise<Provisioned> {
+  const pnpmDirectory = path.join(runtimeDirectory, "pnpm");
+  const binary = path.join(pnpmDirectory, PRIVATE_PNPM_BINARY);
+  await mkdir(runtimeDirectory, { recursive: true });
+  if (await hasQualifyingPrivatePnpm(pnpmDirectory, binary, runtimeDirectory, pins))
+    return { path: binary, created: [] };
+  const { platform, integrity } = await pinnedPnpmTarget(pins, options);
   const id = randomUUID();
-  const archive = path.join(runtimeDirectory, `.pnpm-${pins.pnpmVersion}-${id}.tgz`);
-  const unpacked = path.join(runtimeDirectory, `.pnpm-unpacked-${id}`);
-  const staged = path.join(runtimeDirectory, `.pnpm-staged-${id}`);
+  const staging: PnpmStaging = {
+    url: pnpmTarballUrl(options.registry, platform, pins.pnpmVersion),
+    integrity,
+    archive: path.join(runtimeDirectory, `.pnpm-${pins.pnpmVersion}-${id}.tgz`),
+    unpacked: path.join(runtimeDirectory, `.pnpm-unpacked-${id}`),
+    staged: path.join(runtimeDirectory, `.pnpm-staged-${id}`),
+  };
   try {
-    await download(url, archive);
-    await verifyArchive(archive, parseIntegrity(integrity));
-    await mkdir(unpacked);
-    await runFile("tar", ["-xzf", archive, "-C", unpacked, "package/pnpm"], {
-      maxBuffer: 1024 * 1024,
-    });
-    const extracted = path.join(unpacked, "package", PRIVATE_PNPM_BINARY);
-    if (!(await lstat(extracted)).isFile())
-      throw new Error(`${url}: package/pnpm is not a regular file`);
-    await mkdir(staged);
-    const stagedBinary = path.join(staged, PRIVATE_PNPM_BINARY);
-    await rename(extracted, stagedBinary);
-    await chmod(stagedBinary, 0o755);
-    const version = await probePnpmVersion(stagedBinary, runtimeDirectory);
-    if (version === null || !pnpmVersionQualifies(version, pins.pnpmVersion)) {
-      throw new Error(
-        `${url} did not contain a working pnpm ${pins.pnpmVersion} (got ${version === null ? "nothing runnable" : JSON.stringify(version)}); ${pnpmDirectory} is unchanged`,
-      );
-    }
+    await stagePnpmBinary(staging, runtimeDirectory, pnpmDirectory, pins);
     await rm(pnpmDirectory, { recursive: true, force: true });
-    await rename(staged, pnpmDirectory);
+    await rename(staging.staged, pnpmDirectory);
     await options.onCreated?.(pnpmDirectory);
   } finally {
-    await rm(archive, { force: true });
-    await rm(unpacked, { recursive: true, force: true });
-    await rm(staged, { recursive: true, force: true });
+    await rm(staging.archive, { force: true });
+    await rm(staging.unpacked, { recursive: true, force: true });
+    await rm(staging.staged, { recursive: true, force: true });
   }
   const installed = await probePnpmVersion(binary, runtimeDirectory);
   if (installed === null || !pnpmVersionQualifies(installed, pins.pnpmVersion)) {
     throw new Error(
-      `${binary} does not run as pnpm ${pins.pnpmVersion} (got ${installed === null ? "nothing runnable" : JSON.stringify(installed)})`,
+      `${binary} does not run as pnpm ${pins.pnpmVersion} (got ${runnableLabel(installed)})`,
     );
   }
   return { path: binary, created: [pnpmDirectory] };

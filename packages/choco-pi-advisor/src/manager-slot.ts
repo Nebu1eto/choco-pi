@@ -1,5 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isFunction, isObject, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { AdvisorEffort } from "./settings.ts";
 
 export interface AdvisorSpawnOptions {
@@ -28,19 +29,14 @@ export interface AdvisorManager {
   disposeSettledRecord?: (id: string) => boolean;
 }
 
-type ManagerCandidate = {} | null | undefined;
-interface ManagerMethods {
-  spawnInternal: Function;
-  getRecord: Function;
-}
-
-function hasManagerMethods(value: ManagerCandidate): value is ManagerMethods {
+function isAdvisorManager(value: RuntimeValue): value is AdvisorManager {
   return (
-    value instanceof Object &&
+    isObject(value) &&
+    value !== null &&
     "spawnInternal" in value &&
-    value.spawnInternal instanceof Function &&
+    isFunction(value.spawnInternal) &&
     "getRecord" in value &&
-    value.getRecord instanceof Function
+    isFunction(value.getRecord)
   );
 }
 
@@ -49,7 +45,5 @@ export function resolveAdvisorManager(): AdvisorManager | undefined {
     globalThis,
     Symbol.for("pi-subagents:manager"),
   )?.value;
-  if (!hasManagerMethods(candidate)) return undefined;
-  // SAFETY: hasManagerMethods establishes both callable methods; their signatures are the
-  return candidate as AdvisorManager;
+  return isAdvisorManager(candidate) ? candidate : undefined;
 }

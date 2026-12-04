@@ -1,12 +1,65 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { getFastModeBridge } from "../../../profile/extensions/lib/fast-mode-state.ts";
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import { createChildFastModeExtension } from "../src/fast-mode-bridge.ts";
 import { executeFocusedFastMode } from "../src/ui/focus-mode.ts";
 import { focusedAgentRuntime } from "../src/ui/focused-runtime.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+
+const openAiModel: Model<Api> = {
+  id: "gpt-test",
+  name: "GPT Test",
+  provider: "openai-codex",
+  api: "openai-codex-responses",
+  baseUrl: "https://chatgpt.com/backend-api/codex",
+  reasoning: true,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 200_000,
+  maxTokens: 32_000,
+};
+
+function assertLegacyFocusedControlsAbsent(): void {
+  const focusedControlsSymbol: unique symbol = Symbol.for(
+    "choco-pi.model-controls.focused-sessions",
+  );
+  const globalRegistry: typeof globalThis & { [focusedControlsSymbol]?: object } = globalThis;
+  assert.equal(
+    globalRegistry[focusedControlsSymbol],
+    undefined,
+    "the optional legacy focused-controls registry is absent",
+  );
+}
+
+interface GatedRunner {
+  runner: AgentManagerRunner;
+  settle: () => void;
+}
+
+function gatedRunner(childSession: AgentSession): GatedRunner {
+  let release: (() => void) | undefined;
+  const runner: AgentManagerRunner = {
+    runAgent(_ctx, _type, _prompt, options) {
+      options.onSessionCreated?.(childSession);
+      return new Promise((resolve) => {
+        release = () => {
+          resolve({ responseText: "done", session: childSession, aborted: false, steered: false });
+        };
+      });
+    },
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
+  };
+  return {
+    runner,
+    settle: () => {
+      release?.();
+    },
+  };
+}
 
 test("focused fast commands use the isolated inline controller without legacy UI controls", async () => {
   const bridge = getFastModeBridge();
@@ -19,18 +72,6 @@ test("focused fast commands use the isolated inline controller without legacy UI
   });
   const owner = {};
 
-  const openAiModel: Model<Api> = {
-    id: "gpt-test",
-    name: "GPT Test",
-    provider: "openai-codex",
-    api: "openai-codex-responses",
-    baseUrl: "https://chatgpt.com/backend-api/codex",
-    reasoning: true,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
-    maxTokens: 32_000,
-  };
   const fixture = await createSdkFixture(openAiModel, [
     createChildFastModeExtension(owner, 1, {
       requested: false,
@@ -41,28 +82,10 @@ test("focused fast commands use the isolated inline controller without legacy UI
   const childSession = fixture.session;
   const childSessionId = fixture.ctx.sessionManager.getSessionId();
   assert.ok(bridge.get(childSessionId), "inline factory registered canonical state");
-  const focusedControlsSymbol: unique symbol = Symbol.for(
-    "choco-pi.model-controls.focused-sessions",
-  );
-  const globalRegistry: typeof globalThis & { [focusedControlsSymbol]?: object } = globalThis;
-  assert.equal(
-    globalRegistry[focusedControlsSymbol],
-    undefined,
-    "the optional legacy focused-controls registry is absent",
-  );
+  assertLegacyFocusedControlsAbsent();
 
-  let settle: (() => void) | undefined;
-  const runner: AgentManagerRunner = {
-    runAgent(_ctx, _type, _prompt, options) {
-      options.onSessionCreated?.(childSession);
-      return new Promise((resolve) => {
-        settle = () =>
-          resolve({ responseText: "done", session: childSession, aborted: false, steered: false });
-      });
-    },
-    resumeAgent: async () => ({ text: "unused" }),
-  };
-  const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
+  const gate = gatedRunner(childSession);
+  const manager = new AgentManager(undefined, 1, undefined, undefined, gate.runner);
   try {
     const id = manager.spawn(fixture.pi, fixture.ctx, "implementer", "probe", {
       description: "probe",
@@ -100,7 +123,7 @@ test("focused fast commands use the isolated inline controller without legacy UI
       "canonical updates persist through the inline extension",
     );
 
-    settle?.();
+    gate.settle();
     await record.promise;
   } finally {
     manager.dispose();

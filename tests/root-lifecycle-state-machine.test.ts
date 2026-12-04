@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
-  ExtensionAPI,
+  CustomEntry,
   ExtensionCommandContext,
-  RegisteredCommand,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { submitSessionDelivery } from "../profile/extensions/lib/session-communication.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import type {
   ExecRunner,
@@ -19,6 +18,14 @@ import {
   type ReviewExtensionDependencies,
 } from "../profile/extensions/review/index.ts";
 import type { ReviewViewResult } from "../profile/extensions/review/ui/review-view.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  plainTheme,
+} from "./helpers/host-fixtures.ts";
+import { makeMessageEntry, makeUserMessage } from "./test-fixtures.ts";
 
 const STALE_CONTEXT_MESSAGE =
   "This extension ctx is stale after session replacement or reload. Do not use the old owner.";
@@ -58,8 +65,8 @@ function deferred<Value>(): Deferred<Value> {
 const TREE_1 = "1".repeat(40);
 const TREE_2 = "2".repeat(40);
 
-function checkpointEntries(): RuntimeValue[] {
-  const checkpoint = (id: string, turnIndex: number, tree: string) => ({
+function checkpointEntries(): SessionEntry[] {
+  const checkpoint = (id: string, turnIndex: number, tree: string): CustomEntry => ({
     type: "custom",
     id,
     parentId: null,
@@ -75,13 +82,11 @@ function checkpointEntries(): RuntimeValue[] {
       label: `Turn ${turnIndex}`,
     },
   });
-  const user = (id: string) => ({
-    type: "message",
-    id,
-    parentId: null,
-    timestamp: "2026-01-01T00:00:00.000Z",
-    message: { role: "user", content: id, timestamp: 1 },
-  });
+  const user = (id: string) =>
+    makeMessageEntry(makeUserMessage({ content: id, timestamp: 1 }), {
+      id,
+      timestamp: "2026-01-01T00:00:00.000Z",
+    });
   return [
     checkpoint("checkpoint-1", 1, TREE_1),
     user("user-1"),
@@ -90,7 +95,7 @@ function checkpointEntries(): RuntimeValue[] {
   ];
 }
 
-function context(waitForIdle: () => Promise<void> = async () => undefined) {
+function context(waitForIdle: () => Promise<void> = () => Promise.resolve(undefined)) {
   let stale = false;
   let accesses = 0;
   const notifications: string[] = [];
@@ -100,28 +105,52 @@ function context(waitForIdle: () => Promise<void> = async () => undefined) {
     if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
     return value;
   };
-  const ui = {
-    theme: { fg: (_color: string, text: string) => text, inverse: (text: string) => text },
-    notify: (message: string) => notifications.push(message),
-    setWidget: (_key: string, value?: string[]) => widgets.push(value?.[0]),
-  };
-  const sessionManager = {
+  const ui = makeExtensionUIContext({
+    theme: plainTheme(),
+    notify: (message) => {
+      notifications.push(message);
+    },
+    setWidget: (_key, content) => {
+      widgets.push(Array.isArray(content) ? content[0] : undefined);
+    },
+  });
+  const sessionManager = makeReadonlySessionManager({
     getSessionId: () => sessionId,
     getBranch: () => checkpointEntries(),
-  };
-  // SAFETY: The fixture defines every command-context property exercised by the review extension.
-  const fixture = Object.create(null) as ExtensionCommandContext;
-  Object.defineProperties(fixture, {
-    cwd: { get: () => read(root) },
-    mode: { get: () => read("tui") },
-    hasUI: { get: () => read(true) },
-    ui: { get: () => read(ui) },
-    sessionManager: { get: () => read(sessionManager) },
-    waitForIdle: { get: () => read(waitForIdle) },
-    model: { get: () => read(undefined) },
-    thinkingLevel: { get: () => read(undefined) },
-    modelRegistry: { get: () => read({ getAvailable: () => [] }) },
   });
+  const host = makeExtensionCommandContext();
+  const fixture: ExtensionCommandContext = {
+    ...host,
+    get cwd() {
+      return read(root);
+    },
+    get mode() {
+      return read("tui" as const);
+    },
+    get hasUI() {
+      return read(true);
+    },
+    get ui() {
+      return read(ui);
+    },
+    get sessionManager() {
+      return read(sessionManager);
+    },
+    get waitForIdle() {
+      return read(waitForIdle);
+    },
+    get model() {
+      read(undefined);
+      return undefined;
+    },
+    get thinkingLevel() {
+      read(undefined);
+      return undefined;
+    },
+    get modelRegistry() {
+      return read(host.modelRegistry);
+    },
+  };
   return {
     ctx: fixture,
     notifications,
@@ -135,50 +164,55 @@ function context(waitForIdle: () => Promise<void> = async () => undefined) {
   };
 }
 
+function promised<T>(work: () => T): Promise<T> {
+  return new Promise((resolve) => {
+    resolve(work());
+  });
+}
+
 function runner(): ExecRunner {
-  return async (_command, args) => {
-    if (args.includes("--show-toplevel")) return { stdout: `${root}\n`, stderr: "", code: 0 };
-    if (args.includes("diff-tree")) return { stdout: "", stderr: "", code: 0 };
-    if (args.includes("diff")) return { stdout: patch, stderr: "", code: 0 };
-    throw new Error(`Unexpected runner arguments: ${args.join(" ")}`);
-  };
+  return (_command, args) =>
+    promised(() => {
+      if (args.includes("--show-toplevel")) return { stdout: `${root}\n`, stderr: "", code: 0 };
+      if (args.includes("diff-tree")) return { stdout: "", stderr: "", code: 0 };
+      if (args.includes("diff")) return { stdout: patch, stderr: "", code: 0 };
+      throw new Error(`Unexpected runner arguments: ${args.join(" ")}`);
+    });
 }
 
 function store(): ReviewStore {
-  return { load: async () => undefined, save: async () => undefined, list: async () => [] };
+  return {
+    load: () => Promise.resolve(undefined),
+    save: () => Promise.resolve(undefined),
+    list: () => Promise.resolve([]),
+  };
 }
 
-function activate(dependencies: Partial<ReviewExtensionDependencies> = {}) {
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, ctx: ExtensionCommandContext) => RuntimeValue
-  >();
-  let command: Omit<RegisteredCommand, "name" | "sourceInfo"> | undefined;
+async function activate(dependencies: Partial<ReviewExtensionDependencies> = {}) {
   const appended: RuntimeValue[] = [];
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on(
-      event: string,
-      handler: (event: RuntimeValue, ctx: ExtensionCommandContext) => RuntimeValue,
-    ) {
-      handlers.set(event, handler);
+  const fixture = await loadFixtureExtension(
+    (pi) => {
+      registerReviewExtension(pi, {
+        runner: runner(),
+        store: store(),
+        loadConfig: () => Promise.resolve(config),
+        openView: () => Promise.resolve(undefined),
+        now: () => "2026-01-01T00:00:00.000Z",
+        ...dependencies,
+      });
     },
-    registerCommand(_name: string, registered: Omit<RegisteredCommand, "name" | "sourceInfo">) {
-      command = registered;
+    {
+      appendEntry: (_type: string, value?: RuntimeValue) => {
+        appended.push(value);
+      },
     },
-    appendEntry(_type: string, value: RuntimeValue) {
-      appended.push(value);
-    },
-  });
-  registerReviewExtension(pi, {
-    runner: runner(),
-    store: store(),
-    loadConfig: async () => config,
-    openView: async () => undefined,
-    now: () => "2026-01-01T00:00:00.000Z",
-    ...dependencies,
-  });
+  );
+  const [command] = fixture.extension.commands.values();
   assert.ok(command);
-  return { command, handlers, appended };
+  const dispatch = (event: string, ctx: ExtensionCommandContext): void => {
+    for (const handler of fixture.handlers(event)) void handler({ type: event }, ctx);
+  };
+  return { command, dispatch, appended };
 }
 
 function settle(): Promise<void> {
@@ -188,17 +222,17 @@ function settle(): Promise<void> {
 test("reload during awaited review work rejects the old context and UI owner", async () => {
   const idle = deferred<void>();
   let views = 0;
-  const extension = activate({
-    openView: async () => {
+  const extension = await activate({
+    openView: () => {
       views += 1;
-      return undefined;
+      return Promise.resolve(undefined);
     },
   });
   const oldOwner = context(() => idle.promise);
   const pending = extension.command.handler("session", oldOwner.ctx);
   await settle();
 
-  extension.handlers.get("session_start")?.({}, context().ctx);
+  extension.dispatch("session_start", context().ctx);
   oldOwner.markStale();
   const before = oldOwner.accessCount();
   idle.resolve();
@@ -217,11 +251,11 @@ test("session shutdown contains canonical stale rejection but propagates unrelat
   ] as const) {
     await t.test(name, async () => {
       const lookup = deferred<{ stdout: string; stderr: string; code: number }>();
-      const extension = activate({ runner: async () => lookup.promise });
+      const extension = await activate({ runner: () => Promise.resolve(lookup.promise) });
       const oldOwner = context();
       const pending = extension.command.handler("session", oldOwner.ctx);
       await settle();
-      extension.handlers.get("session_shutdown")?.({}, context().ctx);
+      extension.dispatch("session_shutdown", context().ctx);
       oldOwner.markStale();
       const before = oldOwner.accessCount();
       lookup.reject(error);
@@ -236,7 +270,7 @@ test("review cancellation before completion is ignored; completion before shutdo
   await t.test("cancelled by owner replacement", async () => {
     const view = deferred<ReviewViewResult | undefined>();
     const entered = deferred<void>();
-    const extension = activate({
+    const extension = await activate({
       openView: () => {
         entered.resolve();
         return view.promise;
@@ -245,7 +279,7 @@ test("review cancellation before completion is ignored; completion before shutdo
     const oldOwner = context();
     const pending = extension.command.handler("session turn 1", oldOwner.ctx);
     await entered.promise;
-    extension.handlers.get("session_start")?.({}, context().ctx);
+    extension.dispatch("session_start", context().ctx);
     oldOwner.markStale();
     const before = oldOwner.accessCount();
     view.resolve(undefined);
@@ -256,17 +290,17 @@ test("review cancellation before completion is ignored; completion before shutdo
 
   await t.test("completed before shutdown", async () => {
     let resultRecord: ReviewRecord | undefined;
-    const extension = activate({
-      openView: async (options) => {
+    const extension = await activate({
+      openView: (options) => {
         resultRecord = options.record;
-        return { action: "save", record: options.record };
+        return Promise.resolve({ action: "save", record: options.record });
       },
     });
     const owner = context();
     await extension.command.handler("session turn 1", owner.ctx);
     assert.ok(resultRecord);
     assert.equal(extension.appended.length, 1);
-    extension.handlers.get("session_shutdown")?.({}, context().ctx);
+    extension.dispatch("session_shutdown", context().ctx);
     assert.equal(extension.appended.length, 1);
   });
 });
@@ -287,8 +321,9 @@ test("accepted asynchronous delivery survives rejection and does not block the n
 
   first.reject(new Error("receiver rejected after acceptance"));
   await Promise.resolve();
-  submitSessionDelivery(tracker, async () => {
+  submitSessionDelivery(tracker, () => {
     starts += 1;
+    return Promise.resolve();
   });
   await Promise.resolve();
   assert.equal(starts, 2);

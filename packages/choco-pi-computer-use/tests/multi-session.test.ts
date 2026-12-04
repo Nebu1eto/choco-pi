@@ -6,7 +6,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { UiAction } from "../src/contract.ts";
-import { isJsonObject, isNumber, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isNumber, isString, type JsonField, type JsonObject } from "../src/json.ts";
 import type { ComputerUsePlatformBackend, PlatformRequestSession } from "../src/platform/types.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import {
@@ -16,6 +16,7 @@ import {
   type FakeHelperDaemon,
   type FakeHelperDaemonOptions,
 } from "./helpers/fake-helper-daemon.ts";
+import { actResult, objectResult } from "./helpers/helper-results.ts";
 
 const scratch = await mkdtemp(path.join(os.tmpdir(), "cu-multi-"));
 const socketPath = path.join(scratch, "bridge.sock");
@@ -67,8 +68,8 @@ async function client(id: string): Promise<{ client: Client; session: PlatformRe
 }
 
 async function look(c: Client, pid = FAKE_APP.pid): Promise<string> {
-  const result = await c.command<{ lookId?: string }>("look", { pid });
-  assert.ok(result.lookId);
+  const result = objectResult(await c.command("look", { pid }));
+  assert.ok(isString(result.lookId));
   return result.lookId;
 }
 
@@ -96,7 +97,7 @@ async function rejection<T>(promise: Promise<T>): Promise<Error> {
     assert.ok(error instanceof Error);
     return error;
   }
-  assert.fail("expected the helper command to reject");
+  return assert.fail("expected the helper command to reject");
 }
 
 interface Span {
@@ -109,7 +110,7 @@ interface Span {
 
 function spans(fake: FakeHelperDaemon): Span[] {
   return fake.actSpans.map((span) => ({
-    session: String(span.session),
+    session: isString(span.session) ? span.session : "",
     pid: isNumber(span.pid) ? span.pid : -1,
     foreground: span.foreground === true,
     start: isNumber(span.start) ? span.start : 0,
@@ -131,8 +132,8 @@ test("acts of two sessions on one app are serialized", async () => {
   const b = await client("session-b");
   const [lookA, lookB] = await Promise.all([look(a.client), look(b.client)]);
   const results = await Promise.all([
-    a.client.command<{ outcome?: string }>("act", act(a.session, lookA, FAKE_APP.pid)),
-    b.client.command<{ outcome?: string }>("act", act(b.session, lookB, FAKE_APP.pid)),
+    a.client.command("act", act(a.session, lookA, FAKE_APP.pid)).then(actResult),
+    b.client.command("act", act(b.session, lookB, FAKE_APP.pid)).then(actResult),
   ]);
   assert.deepEqual(
     results.map((result) => result.outcome),
@@ -164,10 +165,12 @@ test("a session cannot act on another session's look or cancel its request", asy
   );
   assert.ok(cancel instanceof helper.HelperCommandError);
   assert.equal(cancel.code, "not_request_owner");
-  const ack = await a.client.command<{ state?: string }>("cancel", {
-    target: request.requestId,
-    session: a.session,
-  });
+  const ack = objectResult(
+    await a.client.command("cancel", {
+      target: request.requestId,
+      session: a.session,
+    }),
+  );
   assert.equal(ack.state, "stopped");
   await typing;
 });
@@ -181,10 +184,7 @@ test("a session's looks survive other sessions' observations and waiting for the
   const lookB = await look(b.client);
   const busy = b.client.command("act", act(b.session, lookB, FAKE_APP.pid));
   await pause(20);
-  const waited = await a.client.command<{ outcome?: string }>(
-    "act",
-    act(a.session, lookA, FAKE_APP.pid),
-  );
+  const waited = actResult(await a.client.command("act", act(a.session, lookA, FAKE_APP.pid)));
   assert.equal(waited.outcome, "worked", "the first act after waiting still has its look");
   await busy;
 });
@@ -200,14 +200,12 @@ test("a session that stops heart-beating expires alone: its section goes, its lo
     await pause(60);
     await live.client.command("act", act(live.session, liveLook, FAKE_APP_B.pid));
   }
-  const foreground = await live.client.command<{ outcome?: string }>(
-    "act",
-    act(live.session, liveLook, FAKE_APP_B.pid, granted),
+  const foreground = actResult(
+    await live.client.command("act", act(live.session, liveLook, FAKE_APP_B.pid, granted)),
   );
   assert.equal(foreground.outcome, "worked", "the expired session's foreground section is gone");
-  const back = await dead.client.command<{ outcome?: string }>(
-    "act",
-    act(dead.session, deadLook, FAKE_APP.pid),
+  const back = actResult(
+    await dead.client.command("act", act(dead.session, deadLook, FAKE_APP.pid)),
   );
   assert.equal(back.outcome, "worked", "liveness expiry does not drop the session's looks");
 });
@@ -225,10 +223,7 @@ test("a session's looks are reclaimed by its release and by a newer generation, 
   const older = await rejection(a.client.command("act", act(a.session, lookA, FAKE_APP.pid)));
   assert.ok(older instanceof helper.HelperCommandError);
   assert.equal(older.code, "owned_by_other_session", "the older generation is refused as before");
-  const kept = await b.client.command<{ outcome?: string }>(
-    "act",
-    act(b.session, lookB, FAKE_APP_B.pid),
-  );
+  const kept = actResult(await b.client.command("act", act(b.session, lookB, FAKE_APP_B.pid)));
   assert.equal(kept.outcome, "worked");
   assert.equal(await b.client.release(), true);
   const released = await rejection(b.client.command("act", act(b.session, lookB, FAKE_APP_B.pid)));
@@ -242,15 +237,17 @@ test("release ends only the caller's session, and is refused while that session 
   const b = await client("session-b");
   const lookA = await look(a.client);
   await look(b.client);
-  const typing = a.client.command<{ outcome?: string }>(
-    "act",
-    act(a.session, lookA, FAKE_APP.pid, {
-      action: "typeText",
-      target: { ref: "field-1" },
-      params: { text: "abcd" },
-    }),
-    { timeoutMs: 30_000 },
-  );
+  const typing = a.client
+    .command(
+      "act",
+      act(a.session, lookA, FAKE_APP.pid, {
+        action: "typeText",
+        target: { ref: "field-1" },
+        params: { text: "abcd" },
+      }),
+      { timeoutMs: 30_000 },
+    )
+    .then(actResult);
   await pause(80);
   assert.equal(await b.client.release(), true, "another session releases while this one is busy");
   const busy = await rejection(a.client.command("release", { session: a.session }));
@@ -298,7 +295,7 @@ function backend(): ComputerUsePlatformBackend {
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
   };
 }
 
@@ -350,7 +347,7 @@ async function actThroughBridge(
       undefined,
       ctx,
     );
-    const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+    const parsed: unknown = JSON.parse(JSON.stringify(result.details));
     assert.ok(isJsonObject(parsed));
     return { details: parsed, text: textOf(result.content) };
   } finally {
@@ -392,7 +389,7 @@ test("bridge: a target held past the wait answers target_busy, nothing sent, ret
   await startDaemon({ actHoldMs: 700, coordinationWaitMs: 150 });
   const other = await client("other-process");
   const otherLook = await look(other.client);
-  let slow: Promise<JsonValue> | undefined;
+  let slow: Promise<JsonField> | undefined;
   const { details, text } = await actThroughBridge(
     (observed) => [{ action: "press", ref: refFor(observed, "Increment") }],
     {
@@ -444,8 +441,8 @@ test("bridge: a granted foreground act runs inside the helper's foreground secti
     sections.map((request) => request.op),
     ["acquire", "release"],
   );
-  const acquireAt = fake.requests.indexOf(sections[0]!);
+  const acquireAt = fake.requests.indexOf(sections[0]);
   const actAt = fake.requests.findIndex((request) => request.cmd === "act");
-  const releaseAt = fake.requests.indexOf(sections[1]!);
+  const releaseAt = fake.requests.indexOf(sections[1]);
   assert.ok(acquireAt < actAt && actAt < releaseAt, "the act ran inside the section");
 });

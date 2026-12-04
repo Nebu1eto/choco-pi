@@ -60,13 +60,11 @@ test("malformed, auth and rate-limit failures resolve to typed results", async (
 
 test("timeout and abort resolve instead of throwing", async () => {
   const hang = fakeFetch(
-    (call) =>
+    () =>
       new Promise<Response>((_resolve, reject) => {
-        void call;
-        setTimeout(
-          () => reject(new DOMException("The operation was aborted", "TimeoutError")),
-          100,
-        );
+        setTimeout(() => {
+          reject(new DOMException("The operation was aborted", "TimeoutError"));
+        }, 100);
       }),
   );
   const timedOut = await count(hang.fetch, undefined, 20);

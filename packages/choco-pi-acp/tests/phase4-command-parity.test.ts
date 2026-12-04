@@ -42,11 +42,13 @@ type Settled<T> =
 async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<Settled<T>> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<Settled<T>>((resolve) => {
-    timer = setTimeout(() => resolve({ kind: "deadline" }), timeoutMs);
+    timer = setTimeout(() => {
+      resolve({ kind: "deadline" });
+    }, timeoutMs);
   });
   const settled = promise.then<Settled<T>, Settled<T>>(
     (value) => ({ kind: "resolved", value }),
-    (error: BoundaryValue) => ({ kind: "rejected", error }),
+    (cause: unknown) => ({ kind: "rejected", error: cause }),
   );
   const outcome = await Promise.race([settled, deadline]);
   if (timer) clearTimeout(timer);
@@ -55,6 +57,51 @@ async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<
 
 function commandName(message: string): string {
   return message.slice(1).split(/[\t ]/, 1)[0] ?? "";
+}
+
+function fixtureSource(name: string): CommandInfo["source"] {
+  if (name === "check" || name === "review") return "prompt";
+  return name.startsWith("skill:") ? "skill" : "extension";
+}
+
+function assertVisibleFeedback(
+  visibleText: string,
+  command: string,
+  expected: ExpectedBehavior,
+): void {
+  if (expected === "executes") {
+    assert.match(visibleText, new RegExp(`${command} completed through RPC`));
+    assert.doesNotMatch(visibleText, /custom UI request is not supported/);
+    assert.doesNotMatch(visibleText, /Open a Terminal Thread/);
+    return;
+  }
+  if (command === "/preferences") {
+    assert.match(visibleText, /Run \/preferences in the interactive TUI to change preferences/);
+    return;
+  }
+  assert.match(visibleText, /custom UI request is not supported/);
+  assert.match(visibleText, /Open a Terminal Thread/);
+}
+
+function assertReviewAssistResolved(outcome: Settled<PromptResult>): void {
+  assert.equal(
+    outcome.kind,
+    "resolved",
+    `/review-assist must resolve through real Pi${
+      outcome.kind === "rejected" ? `: ${errorMessage(outcome.error)}` : ""
+    }`,
+  );
+  if (outcome.kind === "resolved") {
+    assert.ok(outcome.value.stopReason, "/review-assist resolved without a stop reason");
+  }
+}
+
+function assertExplainedOutcome(command: string, outcome: Settled<PromptResult>): void {
+  if (outcome.kind === "rejected") {
+    assert.ok(errorMessage(outcome.error).trim(), `${command} rejected without an explanation`);
+  } else if (outcome.kind === "resolved") {
+    assert.ok(outcome.value.stopReason, `${command} resolved without a stop reason`);
+  }
 }
 
 class MatrixPiProcess implements PiRpcProcessLike {
@@ -66,13 +113,7 @@ class MatrixPiProcess implements PiRpcProcessLike {
 
   readonly commands: CommandInfo[] = COMMAND_MATRIX.map(({ command }) => {
     const name = command.slice(1);
-    const source =
-      name === "check" || name === "review"
-        ? "prompt"
-        : name.startsWith("skill:")
-          ? "skill"
-          : "extension";
-    return { name, description: `Parity fixture for ${command}`, source };
+    return { name, description: `Parity fixture for ${command}`, source: fixtureSource(name) };
   });
 
   onEvent(handler: (event: PiRpcEvent) => void): () => void {
@@ -86,11 +127,11 @@ class MatrixPiProcess implements PiRpcProcessLike {
     for (const handler of this.handlers) handler(event);
   }
 
-  async getCommands(): Promise<PiCommands> {
-    return { commands: this.commands };
+  getCommands(): Promise<PiCommands> {
+    return Promise.resolve({ commands: this.commands });
   }
 
-  async prompt(
+  prompt(
     message: string,
     attachments: PiPromptImage[],
     hooks: PiPromptHooks = {},
@@ -125,12 +166,16 @@ class MatrixPiProcess implements PiRpcProcessLike {
     }
 
     hooks.onResponseFrame?.();
-    queueMicrotask(() => this.emit({ type: "agent_settled" }));
-    return "started";
+    queueMicrotask(() => {
+      this.emit({ type: "agent_settled" });
+    });
+    return Promise.resolve("started");
   }
 
-  async sendExtensionUiResponse(response: PiExtensionUiResponse): Promise<void> {
+  sendExtensionUiResponse(response: PiExtensionUiResponse): Promise<void> {
     this.extensionUiResponses.push(response);
+
+    return Promise.resolve();
   }
 
   async abort(): Promise<void> {}
@@ -201,23 +246,7 @@ test(
         );
         await new Promise<void>((resolve) => setImmediate(resolve));
 
-        if (expected === "fallback") {
-          const visibleText = messageTexts(client, updateIndex).join("\n");
-          if (command === "/preferences") {
-            assert.match(
-              visibleText,
-              /Run \/preferences in the interactive TUI to change preferences/,
-            );
-          } else {
-            assert.match(visibleText, /custom UI request is not supported/);
-            assert.match(visibleText, /Open a Terminal Thread/);
-          }
-        } else {
-          const visibleText = messageTexts(client, updateIndex).join("\n");
-          assert.match(visibleText, new RegExp(`${command} completed through RPC`));
-          assert.doesNotMatch(visibleText, /custom UI request is not supported/);
-          assert.doesNotMatch(visibleText, /Open a Terminal Thread/);
-        }
+        assertVisibleFeedback(messageTexts(client, updateIndex).join("\n"), command, expected);
       }
     } finally {
       sessions.close("phase4-parity");
@@ -248,27 +277,8 @@ test(
           5_000,
         );
         assert.notEqual(outcome.kind, "deadline", `${command} hung against real Pi`);
-        if (command === "/review-assist") {
-          assert.equal(
-            outcome.kind,
-            "resolved",
-            `/review-assist must resolve through real Pi${
-              outcome.kind === "rejected" ? `: ${errorMessage(outcome.error)}` : ""
-            }`,
-          );
-          if (outcome.kind === "resolved") {
-            assert.ok(outcome.value.stopReason, "/review-assist resolved without a stop reason");
-          }
-          continue;
-        }
-        if (outcome.kind === "rejected") {
-          assert.ok(
-            errorMessage(outcome.error).trim(),
-            `${command} rejected without an explanation`,
-          );
-        } else if (outcome.kind === "resolved") {
-          assert.ok(outcome.value.stopReason, `${command} resolved without a stop reason`);
-        }
+        if (command === "/review-assist") assertReviewAssistResolved(outcome);
+        else assertExplainedOutcome(command, outcome);
       }
     } finally {
       const shutdown = await settleWithin(harness.agent.shutdown(1_000), 2_000);

@@ -1,5 +1,5 @@
 import { getAgentBrowserSessionIdentityKey } from "../argv-grammar.ts";
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import { hasRuntimeType, isAbsentOr, isRecord, type RuntimeValue } from "../parsing.ts";
 import type {
   FileArtifactKind,
   FileArtifactMetadata,
@@ -42,43 +42,61 @@ export function getSessionArtifactManifestMaxEntries(env: NodeJS.ProcessEnv = pr
   );
 }
 
+const MANIFEST_RETENTION_STATES = ["evicted", "ephemeral", "live", "missing"];
+const MANIFEST_STORAGE_SCOPES = ["explicit-path", "persistent-session", "process-temp"];
+const OPTIONAL_MANIFEST_STRING_KEYS = [
+  "absolutePath",
+  "command",
+  "cwd",
+  "extension",
+  "mediaType",
+  "namespace",
+  "requestedPath",
+  "session",
+  "subcommand",
+] as const;
+
+function isNonBlankString<Value>(value: Value): value is Value & string {
+  return hasRuntimeType(value, "string") && value.trim().length > 0;
+}
+
+function isFiniteNumber<Value>(value: Value): value is Value & number {
+  return hasRuntimeType(value, "number") && Number.isFinite(value);
+}
+
+function isNonNegativeFiniteNumber<Value>(value: Value): value is Value & number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function isNonNegativeSafeInteger<Value>(value: Value): value is Value & number {
+  return hasRuntimeType(value, "number") && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOneOf(value: RuntimeValue, allowed: readonly string[]): boolean {
+  return hasRuntimeType(value, "string") && allowed.includes(value);
+}
+
+function isString<Value>(value: Value): value is Value & string {
+  return hasRuntimeType(value, "string");
+}
+
+function isBoolean<Value>(value: Value): value is Value & boolean {
+  return hasRuntimeType(value, "boolean");
+}
+
 function isManifestEntry<Value>(value: Value): value is Value & SessionArtifactManifestEntry {
   if (!isRecord(value)) return false;
-  if (!hasRuntimeType(value.path, "string") || value.path.trim().length === 0) return false;
-  if (!hasRuntimeType(value.createdAtMs, "number") || !Number.isFinite(value.createdAtMs))
-    return false;
-  if (!["evicted", "ephemeral", "live", "missing"].includes(String(value.retentionState)))
-    return false;
-  if (!["explicit-path", "persistent-session", "process-temp"].includes(String(value.storageScope)))
-    return false;
-  if (!hasRuntimeType(value.kind, "string") || value.kind.trim().length === 0) return false;
-  for (const key of [
-    "absolutePath",
-    "command",
-    "cwd",
-    "extension",
-    "mediaType",
-    "namespace",
-    "requestedPath",
-    "session",
-    "subcommand",
-  ] as const) {
-    if (value[key] !== undefined && !hasRuntimeType(value[key], "string")) return false;
-  }
-  if (
-    value.evictedAtMs !== undefined &&
-    (!hasRuntimeType(value.evictedAtMs, "number") || !Number.isFinite(value.evictedAtMs))
-  )
-    return false;
-  if (value.exists !== undefined && !hasRuntimeType(value.exists, "boolean")) return false;
-  if (
-    value.sizeBytes !== undefined &&
-    (!hasRuntimeType(value.sizeBytes, "number") ||
-      !Number.isFinite(value.sizeBytes) ||
-      value.sizeBytes < 0)
-  )
-    return false;
-  return true;
+  return (
+    isNonBlankString(value.path) &&
+    isFiniteNumber(value.createdAtMs) &&
+    isOneOf(value.retentionState, MANIFEST_RETENTION_STATES) &&
+    isOneOf(value.storageScope, MANIFEST_STORAGE_SCOPES) &&
+    isNonBlankString(value.kind) &&
+    OPTIONAL_MANIFEST_STRING_KEYS.every((key) => isAbsentOr(value[key], isString)) &&
+    isAbsentOr(value.evictedAtMs, isFiniteNumber) &&
+    isAbsentOr(value.exists, isBoolean) &&
+    isAbsentOr(value.sizeBytes, isNonNegativeFiniteNumber)
+  );
 }
 
 export function isSessionArtifactManifest<Value>(
@@ -86,28 +104,15 @@ export function isSessionArtifactManifest<Value>(
 ): value is Value & SessionArtifactManifest {
   if (!isRecord(value)) return false;
   if (value.version !== SESSION_ARTIFACT_MANIFEST_VERSION) return false;
-  if (!Array.isArray(value.entries) || !value.entries.every(isManifestEntry)) return false;
-  if (!hasRuntimeType(value.updatedAtMs, "number") || !Number.isFinite(value.updatedAtMs))
-    return false;
-  if (
-    !hasRuntimeType(value.maxEntries, "number") ||
-    !Number.isSafeInteger(value.maxEntries) ||
-    value.maxEntries <= 0
-  )
-    return false;
-  if (
-    !hasRuntimeType(value.liveCount, "number") ||
-    !Number.isSafeInteger(value.liveCount) ||
-    value.liveCount < 0
-  )
-    return false;
-  if (
-    !hasRuntimeType(value.evictedCount, "number") ||
-    !Number.isSafeInteger(value.evictedCount) ||
-    value.evictedCount < 0
-  )
-    return false;
-  return true;
+  return (
+    Array.isArray(value.entries) &&
+    value.entries.every(isManifestEntry) &&
+    isFiniteNumber(value.updatedAtMs) &&
+    isNonNegativeSafeInteger(value.maxEntries) &&
+    value.maxEntries > 0 &&
+    isNonNegativeSafeInteger(value.liveCount) &&
+    isNonNegativeSafeInteger(value.evictedCount)
+  );
 }
 
 export function buildEvictedSessionArtifactEntries(
@@ -182,6 +187,84 @@ export function retirePendingRecordingManifestEntries(
   };
 }
 
+function isRecordingVideoEntry(entry: SessionArtifactManifestEntry): boolean {
+  return entry.command === "record" && entry.kind === "video";
+}
+
+function getRecordingSessionKey(entry: SessionArtifactManifestEntry): string | undefined {
+  return entry.session
+    ? getAgentBrowserSessionIdentityKey(entry.session, entry.namespace)
+    : undefined;
+}
+
+function isSameRecordingSession(
+  candidate: SessionArtifactManifestEntry,
+  entrySessionKey: string | undefined,
+): boolean {
+  if (entrySessionKey === undefined) return candidate.session === undefined;
+  return (
+    candidate.session !== undefined &&
+    getAgentBrowserSessionIdentityKey(candidate.session, candidate.namespace) === entrySessionKey
+  );
+}
+
+function dropSupersededPendingRecordings(
+  byPath: Map<string, SessionArtifactManifestEntry>,
+  entry: SessionArtifactManifestEntry,
+  key: string,
+): void {
+  const entrySessionKey = getRecordingSessionKey(entry);
+  for (const [candidateKey, candidate] of byPath) {
+    if (
+      candidateKey !== key &&
+      isSameRecordingSession(candidate, entrySessionKey) &&
+      candidate.kind === "video" &&
+      isPendingRecordingCommand(candidate.command, candidate.subcommand, candidate.kind)
+    ) {
+      byPath.delete(candidateKey);
+    }
+  }
+}
+
+function mergeManifestEntry(
+  existing: SessionArtifactManifestEntry | undefined,
+  entry: SessionArtifactManifestEntry,
+  nowMs: number,
+): SessionArtifactManifestEntry {
+  return {
+    ...existing,
+    ...entry,
+    createdAtMs: isRecordingVideoEntry(entry)
+      ? entry.createdAtMs
+      : (existing?.createdAtMs ?? entry.createdAtMs),
+    evictedAtMs:
+      entry.retentionState === "evicted" ? (entry.evictedAtMs ?? nowMs) : entry.evictedAtMs,
+  };
+}
+
+function sortByCreation(entries: SessionArtifactManifestEntry[]): SessionArtifactManifestEntry[] {
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort(
+      (left, right) => left.entry.createdAtMs - right.entry.createdAtMs || left.index - right.index,
+    )
+    .map(({ entry }) => entry);
+}
+
+function compareForRetention(
+  left: SessionArtifactManifestEntry,
+  right: SessionArtifactManifestEntry,
+): number {
+  const leftTime = left.evictedAtMs ?? left.createdAtMs;
+  const rightTime = right.evictedAtMs ?? right.createdAtMs;
+  return (
+    rightTime - leftTime ||
+    Number(isPendingRecordingCommand(right.command, right.subcommand, right.kind)) -
+      Number(isPendingRecordingCommand(left.command, left.subcommand, left.kind)) ||
+    left.path.localeCompare(right.path)
+  );
+}
+
 export function mergeSessionArtifactManifest(options: {
   base?: SessionArtifactManifest;
   entries?: SessionArtifactManifestEntry[];
@@ -193,60 +276,13 @@ export function mergeSessionArtifactManifest(options: {
   for (const entry of options.base?.entries ?? []) {
     byPath.set(getSessionArtifactManifestEntryKey(entry), entry);
   }
-  const orderedEntries = (options.entries ?? [])
-    .map((entry, index) => ({ entry, index }))
-    .sort(
-      (left, right) => left.entry.createdAtMs - right.entry.createdAtMs || left.index - right.index,
-    )
-    .map(({ entry }) => entry);
-  for (const entry of orderedEntries) {
+  for (const entry of sortByCreation(options.entries ?? [])) {
     const key = getSessionArtifactManifestEntryKey(entry);
-    if (entry.command === "record" && entry.kind === "video") {
-      const entrySessionKey = entry.session
-        ? getAgentBrowserSessionIdentityKey(entry.session, entry.namespace)
-        : undefined;
-      for (const [candidateKey, candidate] of byPath) {
-        const sameRecordingSession =
-          entrySessionKey === undefined
-            ? candidate.session === undefined
-            : candidate.session !== undefined &&
-              getAgentBrowserSessionIdentityKey(candidate.session, candidate.namespace) ===
-                entrySessionKey;
-        if (
-          candidateKey !== key &&
-          sameRecordingSession &&
-          candidate.kind === "video" &&
-          isPendingRecordingCommand(candidate.command, candidate.subcommand, candidate.kind)
-        ) {
-          byPath.delete(candidateKey);
-        }
-      }
-    }
-    const existing = byPath.get(key);
-    byPath.set(key, {
-      ...existing,
-      ...entry,
-      createdAtMs:
-        entry.command === "record" && entry.kind === "video"
-          ? entry.createdAtMs
-          : (existing?.createdAtMs ?? entry.createdAtMs),
-      evictedAtMs:
-        entry.retentionState === "evicted" ? (entry.evictedAtMs ?? nowMs) : entry.evictedAtMs,
-    });
+    if (isRecordingVideoEntry(entry)) dropSupersededPendingRecordings(byPath, entry, key);
+    byPath.set(key, mergeManifestEntry(byPath.get(key), entry, nowMs));
   }
   if (byPath.size === 0) return undefined;
-  const entries = [...byPath.values()]
-    .sort((left, right) => {
-      const leftTime = left.evictedAtMs ?? left.createdAtMs;
-      const rightTime = right.evictedAtMs ?? right.createdAtMs;
-      return (
-        rightTime - leftTime ||
-        Number(isPendingRecordingCommand(right.command, right.subcommand, right.kind)) -
-          Number(isPendingRecordingCommand(left.command, left.subcommand, left.kind)) ||
-        left.path.localeCompare(right.path)
-      );
-    })
-    .slice(0, maxEntries);
+  const entries = [...byPath.values()].sort(compareForRetention).slice(0, maxEntries);
   return {
     entries,
     evictedCount: entries.filter((entry) => entry.retentionState === "evicted").length,

@@ -11,6 +11,7 @@ import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { findNearestDirWithMarker } from "../../workspace-topology.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import { describeUnavailability } from "./utils/availability-policy.ts";
 import { failedResult, isWithin } from "./utils/helm-shared.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
@@ -283,13 +284,14 @@ function collectRenderedFiles(root: string): RenderedFileCollection {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
-      } else if (entry.isFile() && /\.ya?ml$/i.test(entry.name)) {
-        if (files.length >= MAX_RENDERED_FILES) {
-          truncated = true;
-          break;
-        }
-        files.push(full);
+        continue;
       }
+      if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
+      if (files.length >= MAX_RENDERED_FILES) {
+        truncated = true;
+        break;
+      }
+      files.push(full);
     }
   }
   return {
@@ -389,8 +391,9 @@ function logRenderPass(
 export function discardScratchDir(
   outputDir: string,
   filePath: string,
-  remove: (target: string) => void = (target) =>
-    fs.rmSync(target, { recursive: true, force: true }),
+  remove: (target: string) => void = (target) => {
+    fs.rmSync(target, { recursive: true, force: true });
+  },
 ): void {
   try {
     remove(outputDir);
@@ -408,12 +411,112 @@ export function discardScratchDir(
   }
 }
 
+interface RenderPass {
+  chartRoot: string;
+  filePath: string;
+  startedAt: number;
+}
+
+type HelmSpawnResult = Awaited<ReturnType<typeof safeSpawnAsync>>;
+
+function renderFailureResult(
+  pass: RenderPass,
+  render: HelmSpawnResult,
+  renderOutput: string,
+): RunnerResult {
+  const ourFlag = rejectedOurInvocation(renderOutput);
+  if (ourFlag) {
+    logRenderPass(pass.filePath, pass.chartRoot, pass.startedAt, {
+      outcome: "runner-failed",
+      failureKind: "invocation_rejected",
+      flag: ourFlag,
+    });
+    return failedResult(
+      "invocation_rejected",
+      `helm rejected choco-pi-lsp's own invocation (${ourFlag}); this is a helm/choco-pi-lsp compatibility problem, not a chart defect: ${renderOutput.trim().slice(0, 160)}`,
+    );
+  }
+  const diagnostics = parseHelmTemplateFailure(renderOutput, pass.chartRoot);
+  if (render.outputTruncated) {
+    diagnostics.push(
+      coverageGap(
+        pass.chartRoot,
+        "render-truncated",
+        "helm template output was truncated, so this failure report may be incomplete.",
+      ),
+    );
+  }
+  logRenderPass(pass.filePath, pass.chartRoot, pass.startedAt, {
+    outcome: "render-failed",
+    diagnostics: diagnostics.length,
+  });
+  return summarize(diagnostics);
+}
+
+function renderedTreeCoverageGaps(tree: RenderedTree, chartRoot: string): Diagnostic[] {
+  const gaps: Diagnostic[] = [];
+  if (tree.truncated) {
+    gaps.push(
+      coverageGap(
+        chartRoot,
+        "render-truncated",
+        `This chart rendered more than ${MAX_RENDERED_FILES} manifests; only the first ${MAX_RENDERED_FILES} were validated, so the rest are UNCHECKED rather than clean.`,
+      ),
+    );
+  }
+  if (tree.unreadable > 0) {
+    gaps.push(
+      coverageGap(
+        chartRoot,
+        "rendered-file-unreadable",
+        `${tree.unreadable} rendered manifest(s) could not be read back from the scratch directory and are UNCHECKED rather than clean.`,
+      ),
+    );
+  }
+  if (tree.manifests.length === 0) {
+    gaps.push(
+      coverageGap(
+        chartRoot,
+        "render-empty",
+        "helm template succeeded but produced no manifests to validate, so this chart is UNVALIDATED rather than clean. Check whether the chart's values disable every template.",
+      ),
+    );
+  }
+  return gaps;
+}
+
+function validateRenderedOutput(pass: RenderPass, outputDir: string): RunnerResult {
+  const tree = readRenderedTree(outputDir, pass.chartRoot);
+  const diagnostics: Diagnostic[] = [
+    ...tree.manifests.flatMap((manifest) =>
+      validateRenderedManifests({
+        renderedContent: manifest.content,
+        renderedRelativePath: manifest.relativePath,
+        sourcePath: manifest.sourcePath,
+        sourceMapped: manifest.sourceMapped,
+      }),
+    ),
+    ...renderedTreeCoverageGaps(tree, pass.chartRoot),
+  ];
+
+  const iacRequested = false;
+  logRenderPass(pass.filePath, pass.chartRoot, pass.startedAt, {
+    outcome: "rendered",
+    manifests: tree.manifests.length,
+    truncated: tree.truncated,
+    unreadable: tree.unreadable,
+    iacRequested,
+    diagnostics: diagnostics.length,
+  });
+  return summarize(diagnostics);
+}
+
 async function renderAndValidate(
   chartRoot: string,
   cwd: string,
   filePath: string,
 ): Promise<RunnerResult> {
-  const startedAt = Date.now();
+  const pass: RenderPass = { chartRoot, filePath, startedAt: Date.now() };
   const helmCmd = await resolveAvailableOrInstall(helm, "helm", cwd);
   if (!helmCmd) return helmUnavailableResult(cwd);
 
@@ -432,96 +535,18 @@ async function renderAndValidate(
 
     const startupFailure = spawnFailureKind(render);
     if (startupFailure) {
-      logRenderPass(filePath, chartRoot, startedAt, {
+      logRenderPass(filePath, chartRoot, pass.startedAt, {
         outcome: "runner-failed",
         failureKind: startupFailure,
       });
       return failedResult(
         startupFailure,
-        render.error?.message || `helm template ${startupFailure}`,
+        nonEmpty(render.error?.message) ?? `helm template ${startupFailure}`,
       );
     }
     const renderOutput = [render.stdout, render.stderr].filter(Boolean).join("\n");
-    if (render.status !== 0) {
-      const ourFlag = rejectedOurInvocation(renderOutput);
-      if (ourFlag) {
-        logRenderPass(filePath, chartRoot, startedAt, {
-          outcome: "runner-failed",
-          failureKind: "invocation_rejected",
-          flag: ourFlag,
-        });
-        return failedResult(
-          "invocation_rejected",
-          `helm rejected choco-pi-lsp's own invocation (${ourFlag}); this is a helm/choco-pi-lsp compatibility problem, not a chart defect: ${renderOutput.trim().slice(0, 160)}`,
-        );
-      }
-      const diagnostics = parseHelmTemplateFailure(renderOutput, chartRoot);
-      if (render.outputTruncated) {
-        diagnostics.push(
-          coverageGap(
-            chartRoot,
-            "render-truncated",
-            "helm template output was truncated, so this failure report may be incomplete.",
-          ),
-        );
-      }
-      logRenderPass(filePath, chartRoot, startedAt, {
-        outcome: "render-failed",
-        diagnostics: diagnostics.length,
-      });
-      return summarize(diagnostics);
-    }
-
-    const tree = readRenderedTree(outputDir, chartRoot);
-    const diagnostics: Diagnostic[] = [];
-    for (const manifest of tree.manifests) {
-      diagnostics.push(
-        ...validateRenderedManifests({
-          renderedContent: manifest.content,
-          renderedRelativePath: manifest.relativePath,
-          sourcePath: manifest.sourcePath,
-          sourceMapped: manifest.sourceMapped,
-        }),
-      );
-    }
-    if (tree.truncated) {
-      diagnostics.push(
-        coverageGap(
-          chartRoot,
-          "render-truncated",
-          `This chart rendered more than ${MAX_RENDERED_FILES} manifests; only the first ${MAX_RENDERED_FILES} were validated, so the rest are UNCHECKED rather than clean.`,
-        ),
-      );
-    }
-    if (tree.unreadable > 0) {
-      diagnostics.push(
-        coverageGap(
-          chartRoot,
-          "rendered-file-unreadable",
-          `${tree.unreadable} rendered manifest(s) could not be read back from the scratch directory and are UNCHECKED rather than clean.`,
-        ),
-      );
-    }
-    if (tree.manifests.length === 0) {
-      diagnostics.push(
-        coverageGap(
-          chartRoot,
-          "render-empty",
-          "helm template succeeded but produced no manifests to validate, so this chart is UNVALIDATED rather than clean. Check whether the chart's values disable every template.",
-        ),
-      );
-    }
-
-    const iacRequested = false;
-    logRenderPass(filePath, chartRoot, startedAt, {
-      outcome: "rendered",
-      manifests: tree.manifests.length,
-      truncated: tree.truncated,
-      unreadable: tree.unreadable,
-      iacRequested,
-      diagnostics: diagnostics.length,
-    });
-    return summarize(diagnostics);
+    if (render.status !== 0) return renderFailureResult(pass, render, renderOutput);
+    return validateRenderedOutput(pass, outputDir);
   } finally {
     discardScratchDir(outputDir, filePath);
   }

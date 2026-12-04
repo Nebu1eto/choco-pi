@@ -379,7 +379,7 @@ function loadProjectSnapshotInternal(
   const cacheKey = body.path;
   const cached = snapshotParseCache.get(cacheKey);
   if (cached && cached.mtimeMs === body.mtimeMs && cached.size === body.size) {
-    if (!requireWordIndex || !cached.snapshot || cached.snapshot.wordIndex) {
+    if (!requireWordIndex || !cached.snapshot || cached.snapshot.wordIndex !== undefined) {
       return cached.snapshot;
     }
   }
@@ -541,9 +541,9 @@ function dispatchMainThreadWriteThroughSeam(
   reason: string | undefined,
 ): void {
   if (_snapshotPromotionSeamForTests) {
-    void _snapshotPromotionSeamForTests().then(() =>
-      writeSnapshotBodyOnMainThread(pending, reason),
-    );
+    void _snapshotPromotionSeamForTests().then(() => {
+      writeSnapshotBodyOnMainThread(pending, reason);
+    });
     return;
   }
   writeSnapshotBodyOnMainThread(pending, reason);
@@ -880,6 +880,29 @@ export function hydrateRuntimeFromProjectSnapshot(
   runtime.wordIndex = deserializeWordIndex(snapshot.wordIndex);
 }
 
+function resolveSnapshotConventions(
+  cwd: string,
+  conventions: ProjectConventions | undefined,
+  dbg: ((msg: string) => void) | undefined,
+): ProjectConventions | undefined {
+  if (conventions) return conventions;
+  try {
+    return detectProjectConventions(cwd);
+  } catch (err) {
+    dbg?.(`project_snapshot: convention detection failed: ${String(err)}`);
+    return undefined;
+  }
+}
+
+function carryForwardSnapshotState(snapshot: ProjectSnapshot, existing: ProjectSnapshot): void {
+  snapshot.files = existing.files ?? {};
+  snapshot.symbols = existing.symbols ?? {};
+  snapshot.reverseDeps = existing.reverseDeps ?? {};
+  if (!snapshot.wordIndex && existing.wordIndex && existing.seq === snapshot.seq) {
+    snapshot.wordIndex = existing.wordIndex;
+  }
+}
+
 export function saveRuntimeProjectSnapshot(args: {
   cwd: string;
   runtime: RuntimeCoordinator;
@@ -891,33 +914,23 @@ export function saveRuntimeProjectSnapshot(args: {
   try {
     if (!isFiniteNumber(args.runtime.projectSeq)) return;
     const existing = loadProjectSnapshot(args.cwd);
-    let conventions = args.conventions ?? existing?.conventions;
-    if (!conventions) {
-      try {
-        conventions = detectProjectConventions(args.cwd);
-      } catch (err) {
-        args.dbg?.(`project_snapshot: convention detection failed: ${err}`);
-      }
-    }
+    const conventions = resolveSnapshotConventions(
+      args.cwd,
+      args.conventions ?? existing?.conventions,
+      args.dbg,
+    );
     const snapshot = buildProjectSnapshotFromRuntime({
       ...args,
       startupScan: args.startupScan ?? existing?.startupScan,
       languageProfile: args.languageProfile ?? existing?.languageProfile,
       conventions,
     });
-    if (existing) {
-      snapshot.files = existing.files ?? {};
-      snapshot.symbols = existing.symbols ?? {};
-      snapshot.reverseDeps = existing.reverseDeps ?? {};
-      if (!snapshot.wordIndex && existing.wordIndex && existing.seq === snapshot.seq) {
-        snapshot.wordIndex = existing.wordIndex;
-      }
-    }
+    if (existing) carryForwardSnapshotState(snapshot, existing);
     saveProjectSnapshot(args.cwd, snapshot);
     args.dbg?.(
       `project_snapshot: saved seq=${snapshot.seq} exports=${snapshot.cachedExports.length}`,
     );
   } catch (err) {
-    args.dbg?.(`project_snapshot: save failed: ${err}`);
+    args.dbg?.(`project_snapshot: save failed: ${String(err)}`);
   }
 }

@@ -76,7 +76,7 @@ export interface BridgeSessionRuntime {
 function setClosedExitCode(session: BridgeExecSession, code: number | null | undefined): void {
   if (session.exitCode !== undefined && session.exitCode !== null) return;
   if (session.terminating) {
-    session.exitCode = code ? code : 143;
+    session.exitCode = code === undefined || code === null || code === 0 ? 143 : code;
     return;
   }
   session.exitCode = code ?? 1;
@@ -197,13 +197,20 @@ function newBridgeExecSession(id: number, input: BridgeExecInput): BridgeExecSes
 }
 
 async function waitForStartup(session: BridgeExecSession, signal?: AbortSignal): Promise<void> {
-  if (!signal) return session.startup;
+  if (!signal) {
+    await session.startup;
+    return;
+  }
   if (signal.aborted) throw new Error("exec_command aborted");
   let removeAbortListener = () => {};
   const aborted = new Promise<never>((_, reject) => {
-    const onAbort = () => reject(new Error("exec_command aborted"));
+    const onAbort = () => {
+      reject(new Error("exec_command aborted"));
+    };
     signal.addEventListener("abort", onAbort, { once: true });
-    removeAbortListener = () => signal.removeEventListener("abort", onAbort);
+    removeAbortListener = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
   });
   try {
     await Promise.race([session.startup, aborted]);
@@ -212,29 +219,32 @@ async function waitForStartup(session: BridgeExecSession, signal?: AbortSignal):
   }
 }
 
+function createSerialRunner(): (task: () => Promise<void>) => Promise<void> {
+  let queue = Promise.resolve();
+  return async (task) => {
+    const previous = queue;
+    let release!: () => void;
+    queue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      await task();
+    } finally {
+      release();
+    }
+  };
+}
+
 export function createBridgeSessionRuntime(
   binaryPath?: () => string | undefined,
 ): BridgeSessionRuntime {
   const bridge = createExecBridgeClient(binaryPath);
   const poll = createSessionPoller(bridge);
-  let pollQueue = Promise.resolve();
+  const runSerially = createSerialRunner();
 
-  async function pollBackground(
-    session: BridgeExecSession,
-    hooks: BridgeSessionHooks,
-  ): Promise<void> {
-    const previous = pollQueue;
-    let release!: () => void;
-    pollQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      await poll(session, hooks, 250);
-    } finally {
-      release();
-    }
-  }
+  const pollBackground = (session: BridgeExecSession, hooks: BridgeSessionHooks): Promise<void> =>
+    runSerially(() => poll(session, hooks, 250));
 
   async function pollLoop(session: BridgeExecSession, hooks: BridgeSessionHooks): Promise<void> {
     while (

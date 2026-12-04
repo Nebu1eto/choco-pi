@@ -21,7 +21,14 @@ import {
   searchQueries,
   selectWebSearchModel,
 } from "./request.ts";
-import { groundingResponseValidator, isGroundingFailure, normalizeGrounding } from "./response.ts";
+import {
+  groundingResponseValidator,
+  isGroundingFailure,
+  normalizeGrounding,
+  type GroundingFailure,
+  type GroundingResponse,
+  type NormalizedGrounding,
+} from "./response.ts";
 
 export const GOOGLE_SEARCH_ADAPTER_ID = "google-antigravity.grounding";
 export const GOOGLE_SEARCH_TRANSPORT = "v1internal-generate-content";
@@ -145,20 +152,190 @@ async function resolveCredential(
   }
 }
 
-export function createGoogleSearchAdapter(options: GoogleSearchAdapterOptions = {}): SearchAdapter {
-  const timeoutMs = options.timeoutMs ?? GOOGLE_SEARCH_TIMEOUT_MS;
-  const now = options.now ?? Date.now;
-  const getModelIds = options.getModelIds ?? (() => getActiveCatalog().webSearchModelIds);
-  const getRegistry = options.getRegistry ?? defaultRegistry;
+type GoogleSearchRequest = Parameters<SearchAdapter["execute"]>[0];
 
-  function registryFor(context: SearchAdapterContext): GoogleSearchRegistry | undefined {
-    try {
-      return getRegistry(context);
-    } catch (cause) {
-      throw searchError("config", "Pi model registry is unavailable for Google search", { cause });
-    }
+interface GoogleSearchRuntime {
+  timeoutMs: number;
+  now: () => number;
+  getModelIds: () => readonly string[];
+  getRegistry: (context: SearchAdapterContext) => GoogleSearchRegistry | undefined;
+  fetch: FetchLike | undefined;
+  endpoints: readonly string[] | undefined;
+}
+
+function searchRuntime(options: GoogleSearchAdapterOptions): GoogleSearchRuntime {
+  return {
+    timeoutMs: options.timeoutMs ?? GOOGLE_SEARCH_TIMEOUT_MS,
+    now: options.now ?? Date.now,
+    getModelIds: options.getModelIds ?? (() => getActiveCatalog().webSearchModelIds),
+    getRegistry: options.getRegistry ?? defaultRegistry,
+    fetch: options.fetch,
+    endpoints: options.endpoints,
+  };
+}
+
+function registryFor(
+  runtime: GoogleSearchRuntime,
+  context: SearchAdapterContext,
+): GoogleSearchRegistry | undefined {
+  try {
+    return runtime.getRegistry(context);
+  } catch (cause) {
+    throw searchError("config", "Pi model registry is unavailable for Google search", { cause });
   }
+}
 
+function searchAvailability(
+  runtime: GoogleSearchRuntime,
+  context: SearchAdapterContext,
+): SearchAvailability {
+  assertCurrent(context, context.generation);
+  const registry = registryFor(runtime, context);
+  if (!registry)
+    return unavailable("Google search requires a Pi host context with a model registry");
+  let configured: boolean;
+  try {
+    configured = registry.getProviderAuthStatus(PROVIDER_ID).configured;
+  } catch {
+    return unavailable("Google Antigravity sign-in status could not be read");
+  }
+  if (!configured) return unavailable(`Google Antigravity is not signed in; ${SIGN_IN_HINT}`);
+  if (!hasAntigravitySignIn(registry)) {
+    return unavailable(
+      `Google is not signed in with Google Antigravity OAuth and a Gemini API key is not used; ${SIGN_IN_HINT}`,
+    );
+  }
+  return { status: "available", transport: GOOGLE_SEARCH_TRANSPORT, billing: "subscription" };
+}
+
+function requireRegistry(
+  runtime: GoogleSearchRuntime,
+  context: SearchAdapterContext,
+): GoogleSearchRegistry {
+  const registry = registryFor(runtime, context);
+  if (!registry) {
+    throw searchError("config", "Google search requires a Pi host context with a model registry");
+  }
+  return registry;
+}
+
+function searchModel(runtime: GoogleSearchRuntime, context: SearchAdapterContext): string {
+  const requestedModel = context.targetModel?.trim();
+  if (requestedModel && requestedModel.length > 0) return requestedModel;
+  return selectWebSearchModel(runtime.getModelIds());
+}
+
+interface GroundingCall {
+  body: ReturnType<typeof buildGroundingRequest>;
+  token: string;
+  generation: number;
+}
+
+async function postGrounding(
+  runtime: GoogleSearchRuntime,
+  context: SearchAdapterContext,
+  call: GroundingCall,
+): Promise<GroundingResponse> {
+  try {
+    return await postV1Internal("generateContent", call.body, {
+      token: call.token,
+      validator: groundingResponseValidator,
+      signal: context.signal,
+      timeoutMs: runtime.timeoutMs,
+      fetch: runtime.fetch,
+      endpoints: runtime.endpoints,
+    });
+  } catch (cause) {
+    assertCurrent(context, call.generation);
+    if (cause instanceof AntigravityError) throw searchErrorFromAntigravity(cause);
+    throw searchError("invalid-response", "Google search failed unexpectedly", {
+      cause,
+      retryable: true,
+    });
+  }
+}
+
+function groundingFailureError(failure: GroundingFailure): SearchError {
+  if (failure.kind === "blocked") {
+    return searchError("invalid-response", `Google search was blocked (${failure.reason})`, {
+      retryable: false,
+    });
+  }
+  const finish = failure.finishReason ? ` (finish reason ${failure.finishReason})` : "";
+  return searchError("invalid-response", `Google search returned no answer or sources${finish}`, {
+    retryable: true,
+  });
+}
+
+function groundingWarnings(normalized: NormalizedGrounding, limit: number): string[] {
+  const warnings: string[] = [];
+  if (normalized.ungrounded) {
+    warnings.push(
+      "Google returned an answer without grounding metadata; it may not reflect a web search.",
+    );
+  }
+  if (normalized.finishReason === "MAX_TOKENS") {
+    warnings.push("Google search answer hit the output limit and may be truncated.");
+  }
+  if (normalized.results.length > limit) {
+    warnings.push(`Google returned ${normalized.results.length} sources; limited to ${limit}.`);
+  }
+  return warnings;
+}
+
+function groundedSearchResponse(
+  normalized: NormalizedGrounding,
+  model: string,
+  limit: number,
+): SearchAdapterResponse {
+  const response: SearchAdapterResponse = {
+    answer: normalized.answer,
+    results: normalized.results.slice(0, limit),
+    native: {
+      backend: GOOGLE_SEARCH_ADAPTER_ID,
+      providerFamily: "google",
+      model,
+      webSearchQueries: normalized.webSearchQueries,
+      citations: normalized.citations.map((citation) => ({
+        text: citation.text,
+        sources: [...citation.sources],
+      })),
+    },
+  };
+  const warnings = groundingWarnings(normalized, limit);
+  if (warnings.length > 0) response.warnings = warnings;
+  return response;
+}
+
+async function executeGoogleSearch(
+  runtime: GoogleSearchRuntime,
+  request: GoogleSearchRequest,
+  context: SearchAdapterContext,
+): Promise<SearchAdapterResponse> {
+  const generation = context.generation;
+  assertCurrent(context, generation);
+  const queries = searchQueries(request);
+  if (queries.length === 0) throw searchError("invalid-request", "Google search requires a query");
+  const registry = requireRegistry(runtime, context);
+  const credential = await resolveCredential(registry, context, generation);
+  const startedAt = runtime.now();
+  const model = searchModel(runtime, context);
+  const body = buildGroundingRequest({
+    projectId: credential.projectId,
+    model,
+    queries,
+    tool: buildGoogleSearchTool(request, startedAt),
+    now: startedAt,
+  });
+  const raw = await postGrounding(runtime, context, { body, token: credential.token, generation });
+  assertCurrent(context, generation);
+  const normalized = normalizeGrounding(raw);
+  if (isGroundingFailure(normalized)) throw groundingFailureError(normalized);
+  return groundedSearchResponse(normalized, model, request.numResults ?? DEFAULT_RESULT_LIMIT);
+}
+
+export function createGoogleSearchAdapter(options: GoogleSearchAdapterOptions = {}): SearchAdapter {
+  const runtime = searchRuntime(options);
   return {
     id: GOOGLE_SEARCH_ADAPTER_ID,
     family: "google",
@@ -176,107 +353,10 @@ export function createGoogleSearchAdapter(options: GoogleSearchAdapterOptions = 
       },
     },
     availability(context): SearchAvailability {
-      assertCurrent(context, context.generation);
-      const registry = registryFor(context);
-      if (!registry)
-        return unavailable("Google search requires a Pi host context with a model registry");
-      let configured: boolean;
-      try {
-        configured = registry.getProviderAuthStatus(PROVIDER_ID).configured;
-      } catch {
-        return unavailable("Google Antigravity sign-in status could not be read");
-      }
-      if (!configured) return unavailable(`Google Antigravity is not signed in; ${SIGN_IN_HINT}`);
-      if (!hasAntigravitySignIn(registry)) {
-        return unavailable(
-          `Google is not signed in with Google Antigravity OAuth and a Gemini API key is not used; ${SIGN_IN_HINT}`,
-        );
-      }
-      return { status: "available", transport: GOOGLE_SEARCH_TRANSPORT, billing: "subscription" };
+      return searchAvailability(runtime, context);
     },
-    async execute(request, context): Promise<SearchAdapterResponse> {
-      const generation = context.generation;
-      assertCurrent(context, generation);
-      const queries = searchQueries(request);
-      if (queries.length === 0)
-        throw searchError("invalid-request", "Google search requires a query");
-      const registry = registryFor(context);
-      if (!registry) {
-        throw searchError(
-          "config",
-          "Google search requires a Pi host context with a model registry",
-        );
-      }
-      const credential = await resolveCredential(registry, context, generation);
-      const startedAt = now();
-      const requestedModel = context.targetModel?.trim();
-      const model =
-        requestedModel && requestedModel.length > 0
-          ? requestedModel
-          : selectWebSearchModel(getModelIds());
-      const body = buildGroundingRequest({
-        projectId: credential.projectId,
-        model,
-        queries,
-        tool: buildGoogleSearchTool(request, startedAt),
-        now: startedAt,
-      });
-      let raw;
-      try {
-        raw = await postV1Internal("generateContent", body, {
-          token: credential.token,
-          validator: groundingResponseValidator,
-          signal: context.signal,
-          timeoutMs,
-          fetch: options.fetch,
-          endpoints: options.endpoints,
-        });
-      } catch (cause) {
-        assertCurrent(context, generation);
-        if (cause instanceof AntigravityError) throw searchErrorFromAntigravity(cause);
-        throw searchError("invalid-response", "Google search failed unexpectedly", {
-          cause,
-          retryable: true,
-        });
-      }
-      assertCurrent(context, generation);
-      const normalized = normalizeGrounding(raw);
-      if (isGroundingFailure(normalized)) {
-        const message =
-          normalized.kind === "blocked"
-            ? `Google search was blocked (${normalized.reason})`
-            : `Google search returned no answer or sources${normalized.finishReason ? ` (finish reason ${normalized.finishReason})` : ""}`;
-        throw searchError("invalid-response", message, { retryable: normalized.kind === "empty" });
-      }
-      const warnings: string[] = [];
-      if (normalized.ungrounded) {
-        warnings.push(
-          "Google returned an answer without grounding metadata; it may not reflect a web search.",
-        );
-      }
-      if (normalized.finishReason === "MAX_TOKENS") {
-        warnings.push("Google search answer hit the output limit and may be truncated.");
-      }
-      const limit = request.numResults ?? DEFAULT_RESULT_LIMIT;
-      if (normalized.results.length > limit) {
-        warnings.push(`Google returned ${normalized.results.length} sources; limited to ${limit}.`);
-      }
-      const response: SearchAdapterResponse = {
-        answer: normalized.answer,
-        results: normalized.results.slice(0, limit),
-        native: {
-          backend: GOOGLE_SEARCH_ADAPTER_ID,
-          providerFamily: "google",
-          model,
-          webSearchQueries: normalized.webSearchQueries,
-          citations: normalized.citations.map((citation) => ({
-            text: citation.text,
-            sources: [...citation.sources],
-          })),
-        },
-      };
-      if (warnings.length > 0) response.warnings = warnings;
-      return response;
+    execute(request, context): Promise<SearchAdapterResponse> {
+      return executeGoogleSearch(runtime, request, context);
     },
   };
 }

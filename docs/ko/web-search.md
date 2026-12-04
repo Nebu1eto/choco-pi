@@ -29,7 +29,7 @@ OpenAI Codex 경로와 OpenAI Responses 경로는 같은 `openai` 계열에 속�
 
 라우팅에서 가장 우선하는 것은 요청의 `provider` 필드입니다. 이 필드에는 `auto`, `all`, 계열 하나, 또는 비어 있지 않은 계열 목록을 넣을 수 있습니다. 공개된 계열은 `openai`, `exa`, `kagi`, `synthetic`, `brave`, `google`, `xai`입니다. 계열 목록을 명시하거나 `all`을 쓰면 나열된 공급자 모두에 동시에 요청합니다(fan out). 반면 `searchRouting.providers`는 순서대로 하나씩 시도하는 fallback 목록이며, 동시에 요청하지 않습니다.
 
-요청에서 공급자를 지정하지 않았다면 `web-search.json`에 고정 공급자 `searchProvider`(예전 키인 `provider`도 허용)와 `searchRouting` 중 하나를 설정할 수 있습니다. 둘 다 설정하면 오류입니다. 이 검사는 의도적으로 하위 호환성을 깬 부분입니다. 지금 설정에 `searchProvider`/`provider`와 `searchRouting`이 모두 있다면, 기존 고정 공급자를 계속 쓰려면 `searchRouting`을 지우고, 순서대로 시도하는 라우팅을 쓰려면 고정 공급자 키를 지우세요.
+요청에서 공급자를 지정하지 않았다면 웹 검색 설정에 고정 공급자 `searchProvider`(예전 키인 `provider`도 허용)와 `searchRouting` 중 하나를 설정할 수 있습니다. 둘 다 설정하면 오류입니다. 이 검사는 의도적으로 하위 호환성을 깬 부분입니다. 지금 설정에 `searchProvider`/`provider`와 `searchRouting`이 모두 있다면, 기존 고정 공급자를 계속 쓰려면 `searchRouting`을 지우고, 순서대로 시도하는 라우팅을 쓰려면 고정 공급자 키를 지우세요.
 
 둘 다 설정하지 않으면 자동 라우팅이 다음 순서로 계열을 고릅니다.
 
@@ -41,15 +41,19 @@ OpenAI Codex 경로와 OpenAI Responses 경로는 같은 `openai` 계열에 속�
 
 이 순서 안에서 실제로 어떤 백엔드를 시도할지는 어댑터를 쓸 수 있는지, 요청에 필요한 기능을 지원하는지, 전송 방식 우선순위가 어떤지에 따라 정해집니다. Synthetic 검색은 자동으로 켜지지 않으며, Synthetic 확장 자체의 설정과 사용 권한(entitlement) 조건도 그대로 적용됩니다.
 
-설정 파일 위치는 환경 변수에 따라 다릅니다. `PI_CODING_AGENT_DIR`이 설정되어 있으면 `$PI_CODING_AGENT_DIR/web-search.json`, `XDG_CONFIG_HOME`만 설정되어 있으면 `$XDG_CONFIG_HOME/pi/web-search.json`, 둘 다 없으면 `~/.pi/web-search.json`입니다. 독립 실행형 `choco-pi` 실행기는 항상 `PI_CODING_AGENT_DIR`을 설정하므로, 이때 설정 파일은 `$CHOCO_PI_HOME/agent/web-search.json`(기본값 `~/.choco-pi/agent/web-search.json`)이고 XDG 경로와 `~/.pi` 경로는 쓰이지 않습니다. 설정 예시는 다음과 같습니다.
+웹 검색 설정은 에이전트 디렉터리에 있는 `settings.json`의 `chocoPi.webSearch`에 둡니다. `PI_CODING_AGENT_DIR`이 설정되어 있으면 `$PI_CODING_AGENT_DIR/settings.json`, 없으면 `~/.pi/agent/settings.json`입니다. 독립 실행형 `choco-pi` 실행기는 항상 `PI_CODING_AGENT_DIR`을 설정하므로 이때는 `$CHOCO_PI_HOME/agent/settings.json`(기본값 `~/.choco-pi/agent/settings.json`)입니다. 예전 `web-search.json`이 있으면 이 섹션 없이 확장이 처음 시작될 때 한 번만 섹션으로 옮기고 파일 이름을 `web-search.json.migrated`로 바꿉니다. 이미 있는 섹션은 덮어쓰지 않습니다. 옮길 예전 파일은 `PI_CODING_AGENT_DIR`이 설정되어 있으면 `$PI_CODING_AGENT_DIR/web-search.json`에서, 없으면 `$XDG_CONFIG_HOME/pi/web-search.json`(`XDG_CONFIG_HOME`이 설정된 경우)과 `~/.pi/web-search.json`에서 차례로 찾습니다. 독립 실행형 실행기는 XDG 경로와 `~/.pi` 경로를 읽지 않습니다. 설정 예시는 다음과 같습니다.
 
 ```json
 {
-  "searchRouting": {
-    "providers": ["openai", "exa", "kagi"],
-    "fallbackOn": ["transient", "network", "invalid-response"]
-  },
-  "allowBilledApiFallback": false
+  "chocoPi": {
+    "webSearch": {
+      "searchRouting": {
+        "providers": ["openai", "exa", "kagi"],
+        "fallbackOn": ["transient", "network", "invalid-response"]
+      },
+      "allowBilledApiFallback": false
+    }
+  }
 }
 ```
 
@@ -83,7 +87,7 @@ fallback은 설정된 공급자와 기한 안에서만 일어납니다. 코어�
 
 검색어와 켜 둔 필터는 선택된 백엔드로 전송됩니다. 그 뒤 페이지를 추출하는 과정에서 결과 URL에 접속할 수 있습니다. 페이지를 직접 가져올 때는 사설 네트워크 검사를 통과한 DNS 주소로만 연결하며, 리디렉션될 때마다 다시 검사합니다. 공급자를 켜기 전에 각 공급자의 개인정보 처리 방침과 요금 조건을 확인하고, 검색어에 비밀 정보를 넣지 마세요.
 
-검색 결과는 생성된 요약과 전체 원본을 함께 현재 Pi 세션에 저장하므로, 요약만으로 부족할 때 `get_search_content`와 `source_check`로 전체 답변·스니펫·진단 정보를 다시 조회할 수 있습니다. 예전 형식으로 저장한 공급자 결과도 계속 읽을 수 있습니다. 검색 참조는 그것을 만든 세션에 속하므로 다른 세션에서는 받아들이지 않습니다. 공급자·모델 우선순위(`priority`, 예: `["google/gemini-3.5-flash-lite", "openai-codex/gpt-6.1-terra", "exa"]`)는 `web-search.json`이나 `/preferences` → Tools → Web search에서 설정하며, 우선순위 목록 내에서는 타임아웃·일시 오류·네트워크·할당량·인증·권한·과금 경계를 넘어 자동으로 다음 순위로 fallback합니다.
+검색 결과는 생성된 요약과 전체 원본을 함께 현재 Pi 세션에 저장하므로, 요약만으로 부족할 때 `get_search_content`와 `source_check`로 전체 답변·스니펫·진단 정보를 다시 조회할 수 있습니다. 예전 형식으로 저장한 공급자 결과도 계속 읽을 수 있습니다. 검색 참조는 그것을 만든 세션에 속하므로 다른 세션에서는 받아들이지 않습니다. 공급자·모델 우선순위(`priority`, 예: `["google/gemini-3.5-flash-lite", "openai-codex/gpt-6.1-terra", "exa"]`)는 `chocoPi.webSearch`나 `/preferences` → Tools → Web search에서 설정하며, 우선순위 목록 내에서는 타임아웃·일시 오류·네트워크·할당량·인증·권한·과금 경계를 넘어 자동으로 다음 순위로 fallback합니다.
 
 ## 패키지 단독 사용 시 호환성
 

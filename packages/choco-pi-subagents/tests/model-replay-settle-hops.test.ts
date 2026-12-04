@@ -27,7 +27,9 @@ const RESUME_SETTLE_TURNS = 3;
 
 test("a non-verdict run's settle takes no extra microtask turns", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session: AgentSession = await env.childSession();
   const h = harness({ maxConcurrent: 4 });
   try {

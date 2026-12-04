@@ -12,6 +12,7 @@ import {
   installPolicy,
   policyState,
 } from "./usage-limit-fixture.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 const HOUR = 3_600_000;
 const LIMIT = "Codex usage limit reached (plus plan). Resets in ~60m.";
@@ -24,7 +25,9 @@ async function microtasks(count: number): Promise<void> {
 
 test("a stop at any microtask during usage-limit evaluation is never parked or revived", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const sessions: AgentSession[] = [];
   for (let offset = 0; offset <= MAX_OFFSET; offset++) sessions.push(await env.childSession());
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
@@ -40,7 +43,7 @@ test("a stop at any microtask during usage-limit evaluation is never parked or r
     });
     const installed = installPolicy(state, env.owner);
     const held = deferred<undefined>();
-    const corroborate = installed.policy.corroborate;
+    const corroborate = ownMethod(installed.policy, "corroborate");
     let calls = 0;
     installed.policy.corroborate = async (classification) => {
       calls++;

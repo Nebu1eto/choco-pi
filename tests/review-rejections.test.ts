@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
 import type {
@@ -20,11 +19,11 @@ import {
   type OpenReviewViewOptions,
   type ReviewViewHost,
 } from "../profile/extensions/review/ui/review-view.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { unavailableZentuiLoader } from "./zentui-build.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
+import { makeTerminal, makeTui, plainTheme } from "./helpers/host-fixtures.ts";
+import { mountingCustom } from "./test-fixtures.ts";
 
 initTheme("dark", false);
 const NOW = "2026-03-03T02:00:00.000Z";
@@ -73,15 +72,12 @@ const RECORD: ReviewRecord = {
   createdAt: NOW,
   updatedAt: NOW,
 };
-const PLAIN_THEME = reinterpretHostValue<Theme>({
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-});
+const PLAIN_THEME = plainTheme();
 
 function watchRejections(t: { after(fn: () => void): void }) {
   const seen: string[] = [];
   const listener = (reason: RuntimeValue) => {
-    seen.push(reason instanceof Error ? reason.message : String(reason));
+    seen.push(errorMessage(reason));
   };
   process.on("unhandledRejection", listener);
   t.after(() => {
@@ -103,8 +99,9 @@ class FailingChat implements ReviewChat {
   askError: Error | undefined;
   modelError: Error | undefined;
   private readonly listeners = new Set<() => void>();
-  async ask(_question: string, _context: ReviewChatContext): Promise<void> {
-    if (this.askError) throw this.askError;
+  ask(_question: string, _context: ReviewChatContext): Promise<void> {
+    if (this.askError) return Promise.reject(this.askError);
+    return Promise.resolve();
   }
   onUpdate(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -113,12 +110,12 @@ class FailingChat implements ReviewChat {
   emit(): void {
     for (const listener of this.listeners) listener();
   }
-  async setModel(query: string): Promise<string> {
-    if (this.modelError) throw this.modelError;
-    return query;
+  setModel(query: string): Promise<string> {
+    if (this.modelError) return Promise.reject(this.modelError);
+    return Promise.resolve(query);
   }
-  async setThinkingLevel(level: string): Promise<string> {
-    return level;
+  setThinkingLevel(level: string): Promise<string> {
+    return Promise.resolve(level);
   }
   async reload(): Promise<void> {}
   async prepare(): Promise<void> {}
@@ -140,50 +137,42 @@ async function mount(options: Partial<OpenReviewViewOptions> = {}) {
   const completions: RuntimeValue[] = [];
   const failure: HostFailure = {};
   let component: Component | undefined;
-  let finish: ((value: RuntimeValue) => void) | undefined;
   let ready: (() => void) | undefined;
   const mounted = new Promise<void>((resolve) => {
     ready = resolve;
   });
   const host: ReviewViewHost = {
-    custom: async (factory) => {
-      const result = new Promise<RuntimeValue>((resolve) => {
-        finish = resolve;
-      });
-      const tui = reinterpretHostValue<Parameters<typeof factory>[0]>({
-        terminal: { rows: 30 },
-        requestRender: () => {},
-        stop: () => {},
-        start: () => {},
-      });
-      component = await factory(
-        tui,
-        PLAIN_THEME,
-        reinterpretHostValue<Parameters<typeof factory>[2]>({}),
-        (value) => {
-          completions.push(value);
-          finish?.(value);
-        },
-      );
-      ready?.();
-      return reinterpretHostValue(await result);
-    },
-    input: async () => {
-      if (failure.input) throw failure.input;
-      return undefined;
+    custom: mountingCustom({
+      tui: makeTui(makeTerminal({ rows: 30 })),
+      theme: PLAIN_THEME,
+      drive: (mountedComponent) => {
+        component = mountedComponent;
+        ready?.();
+      },
+      onDone: (value) => {
+        completions.push(value);
+      },
+    }),
+    input: () => {
+      if (failure.input) return Promise.reject(failure.input);
+      return Promise.resolve(undefined);
     },
     notify: (message) => {
       if (failure.notify) throw failure.notify;
       notices.push(message);
     },
-    select: async () => undefined,
+    select: () => Promise.resolve(undefined),
     setEditorText: (text) => {
       editorTexts.push(text);
     },
   };
   const completion = openReviewView({
     host,
-    store: { load: async () => undefined, save: async () => {}, list: async () => [] },
+    store: {
+      load: () => Promise.resolve(undefined),
+      save: async () => {},
+      list: () => Promise.resolve([]),
+    },
     styler: { fg: (_color, text) => text, inverse: (text) => text },
     model: MODEL,
     assessments: ASSESSMENTS,
@@ -217,9 +206,9 @@ test("a failed refresh is on the message line and, as an error, in Pi's notifica
   const noRejections = watchRejections(t);
   let reloadError: Error | undefined = new Error("git gone");
   const review = await mount({
-    reload: async () => {
-      if (reloadError) throw reloadError;
-      return MODEL;
+    reload: () => {
+      if (reloadError) return Promise.reject(reloadError);
+      return Promise.resolve(MODEL);
     },
   });
   review.failure.notify = new Error("notify broke");
@@ -258,11 +247,11 @@ test("a findings read that fails with a host that cannot notify stays in the vie
   const noRejections = watchRejections(t);
   let calls = 0;
   const review = await mount({
-    loadFindings: async () => {
+    loadFindings: () => {
       calls += 1;
-      throw new Error("records gone");
+      return Promise.reject(new Error("records gone"));
     },
-    reload: async () => MODEL,
+    reload: () => Promise.resolve(MODEL),
   });
   await noRejections("initial findings read");
   review.failure.notify = new Error("notify broke");
@@ -278,9 +267,7 @@ test("a side-chat tool call that triggers a failing refresh never rejects", asyn
   const chat = new FailingChat();
   const review = await mount({
     createReviewChat: () => chat,
-    reload: async () => {
-      throw new Error("git gone");
-    },
+    reload: () => Promise.reject(new Error("git gone")),
   });
   review.key("a");
   review.failure.notify = new Error("notify broke");
@@ -343,7 +330,9 @@ test("a chat command that settles after the review closed reports nothing", asyn
   let release: (() => void) | undefined;
   chat.setModel = (query: string) =>
     new Promise<string>((resolve) => {
-      release = () => resolve(query);
+      release = () => {
+        resolve(query);
+      };
     });
   const review = await mount({ createReviewChat: () => chat });
   review.key("a");

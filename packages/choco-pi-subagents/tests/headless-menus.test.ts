@@ -9,6 +9,7 @@ import {
   type HeadlessUI,
 } from "../src/ui/headless-menus.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 type Answer = string | undefined;
 
@@ -16,15 +17,17 @@ function scriptedUI(selects: Answer[], inputs: Answer[] = []) {
   const prompts: string[] = [];
   const notices: string[] = [];
   const ui: HeadlessUI = {
-    select: async (title, options) => {
-      prompts.push(`select:${title}`);
-      const wanted = selects.shift();
-      return wanted === undefined ? undefined : options.find((option) => option.includes(wanted));
-    },
-    input: async (title) => {
-      prompts.push(`input:${title}`);
-      return inputs.shift();
-    },
+    select: (title, options) =>
+      promiseFrom(() => {
+        prompts.push(`select:${title}`);
+        const wanted = selects.shift();
+        return wanted === undefined ? undefined : options.find((option) => option.includes(wanted));
+      }),
+    input: (title) =>
+      promiseFrom(() => {
+        prompts.push(`input:${title}`);
+        return inputs.shift();
+      }),
     notify: (message) => {
       notices.push(message);
     },

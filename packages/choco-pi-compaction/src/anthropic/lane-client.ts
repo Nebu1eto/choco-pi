@@ -11,7 +11,7 @@ import {
   isJsonValue,
   withJsonValueDefs,
 } from "../background/contract.ts";
-import { finiteInt, finiteNum } from "../guards.ts";
+import { finiteInt, finiteNum, type RuntimeValue } from "../guards.ts";
 import { type WireBody, wireBlockMember } from "./capture.ts";
 import { COMPACT_BETA, type CompactionBlock, isCompactionBlock } from "./details.ts";
 import { ERROR_BODY_LIMIT, readBoundedText } from "../shared/http.ts";
@@ -37,7 +37,7 @@ interface LanePayloadOptions {
 export const MAX_COMPACTION_INSTRUCTIONS = 16_384;
 
 export function instructionLength(text: string): number {
-  return [...text].length;
+  return Array.from(text).length;
 }
 
 interface LanePayload {
@@ -75,6 +75,36 @@ function copyWithout(record: Readonly<JsonObject>, omitted: string): JsonObject 
   return copy;
 }
 
+function carriedFieldValue(
+  name: string,
+  value: RuntimeValue,
+  removed: string[],
+): JsonValue | undefined {
+  if (REPLACED_KEYS.has(name)) {
+    if (name === "stop_sequences" || name === "context_management") removed.push(name);
+    return undefined;
+  }
+  if (name === "tool_choice" && isForcedToolChoice(value)) {
+    removed.push("tool_choice");
+    return undefined;
+  }
+  if (!isJsonValue(value)) return undefined;
+  if (name === "output_config") return compactionOutputConfig(value, removed);
+  return structuredClone(value);
+}
+
+function compactionDirective(instructions: string | undefined): JsonValue {
+  if (instructions === undefined || instructions.trim().length === 0) {
+    return { type: "summarize" };
+  }
+  if (instructionLength(instructions) > MAX_COMPACTION_INSTRUCTIONS) {
+    throw new RangeError(
+      `compaction instructions exceed ${MAX_COMPACTION_INSTRUCTIONS} characters`,
+    );
+  }
+  return { type: "summarize", instructions };
+}
+
 export function buildLanePayload(
   body: WireBody,
   prefixLength: number,
@@ -89,33 +119,11 @@ export function buildLanePayload(
     messages: structuredClone(body.messages.slice(0, prefixLength)),
   };
   for (const [name, value] of Object.entries(body)) {
-    if (REPLACED_KEYS.has(name)) {
-      if (name === "stop_sequences" || name === "context_management") removed.push(name);
-      continue;
-    }
-    if (name === "tool_choice" && isForcedToolChoice(value)) {
-      removed.push("tool_choice");
-      continue;
-    }
-    if (name === "output_config" && isJsonValue(value)) {
-      const config = compactionOutputConfig(value, removed);
-      if (config !== undefined) payload[name] = config;
-      continue;
-    }
-    if (isJsonValue(value)) payload[name] = structuredClone(value);
+    const carried = carriedFieldValue(name, value, removed);
+    if (carried !== undefined) payload[name] = carried;
   }
   payload.max_tokens = options.maxOutputTokens;
-  const instructions = options.instructions;
-  if (instructions !== undefined && instructions.trim().length > 0) {
-    if (instructionLength(instructions) > MAX_COMPACTION_INSTRUCTIONS) {
-      throw new RangeError(
-        `compaction instructions exceed ${MAX_COMPACTION_INSTRUCTIONS} characters`,
-      );
-    }
-    payload.compaction = { type: "summarize", instructions };
-  } else {
-    payload.compaction = { type: "summarize" };
-  }
+  payload.compaction = compactionDirective(options.instructions);
   const betas = [...new Set([...options.betas, COMPACT_BETA])];
   payload.betas = [...betas];
   return { payload, betas, removed };
@@ -455,53 +463,81 @@ function classifyStream(
   };
 }
 
-function collect<T>(state: StreamState, data: T, maxResultBytes: number): void {
+type EventCollector = (state: StreamState, data: RuntimeValue) => boolean;
+
+function collectMessageStart(state: StreamState, data: RuntimeValue): boolean {
+  if (!isMessageStart(data)) return false;
+  const usage = data.message.usage;
+  if (usage !== undefined) {
+    state.topInput = inputOf(usage);
+    state.topOutput = usage.output_tokens ?? 0;
+  }
+  return true;
+}
+
+function collectBlockStart(state: StreamState, data: RuntimeValue): boolean {
+  if (!isBlockStart(data)) return false;
+  const block = data.content_block;
+  if (block.type !== "compaction") {
+    state.otherBlocks += 1;
+    return true;
+  }
+  state.compactionBlocks += 1;
+  const copy = structuredClone(block);
+  if (isCompactionBlock(copy)) {
+    state.block = copy;
+    state.blockIndex = data.index;
+  } else {
+    state.invalidEvent = true;
+  }
+  return true;
+}
+
+function collectIndexedEvent(state: StreamState, data: RuntimeValue): boolean {
+  if (!isIndexedEvent(data)) return false;
+  if (data.index !== state.blockIndex) return true;
+  if (data.type === "content_block_delta") state.deltaOnBlock = true;
+  else state.blockStopped = true;
+  return true;
+}
+
+function collectMessageDelta(state: StreamState, data: RuntimeValue): boolean {
+  if (!isMessageDelta(data)) return false;
+  if (data.delta.stop_reason !== undefined && data.delta.stop_reason !== null) {
+    state.stopReason = data.delta.stop_reason;
+  }
+  const usage = data.usage;
+  if (usage === undefined) return true;
+  if (usage.input_tokens !== undefined && usage.input_tokens !== null) {
+    state.topInput = inputOf(usage);
+  }
+  if (usage.output_tokens !== undefined && usage.output_tokens !== null) {
+    state.topOutput = usage.output_tokens;
+  }
+  if (usage.iterations !== undefined) {
+    state.iterations = usage.iterations.map((iteration) => ({
+      input: inputOf(iteration),
+      output: iteration.output_tokens ?? 0,
+    }));
+  }
+  return true;
+}
+
+const EVENT_COLLECTORS: readonly EventCollector[] = [
+  collectMessageStart,
+  collectBlockStart,
+  collectIndexedEvent,
+  collectMessageDelta,
+];
+
+function collect(state: StreamState, data: RuntimeValue, maxResultBytes: number): void {
   state.bytes += Buffer.byteLength(JSON.stringify(data) ?? "");
   if (state.bytes > maxResultBytes) state.oversized = true;
   if (!isKnownEvent(data)) return;
-  if (isMessageStart(data)) {
-    const usage = data.message.usage;
-    if (usage !== undefined) {
-      state.topInput = inputOf(usage);
-      state.topOutput = usage.output_tokens ?? 0;
-    }
-  } else if (isBlockStart(data)) {
-    const block = data.content_block;
-    if (block.type !== "compaction") {
-      state.otherBlocks += 1;
-      return;
-    }
-    state.compactionBlocks += 1;
-    const copy = structuredClone(block);
-    if (isCompactionBlock(copy)) {
-      state.block = copy;
-      state.blockIndex = data.index;
-    } else {
-      state.invalidEvent = true;
-    }
-  } else if (isIndexedEvent(data)) {
-    if (data.index !== state.blockIndex) return;
-    if (data.type === "content_block_delta") state.deltaOnBlock = true;
-    else state.blockStopped = true;
-  } else if (isMessageDelta(data)) {
-    if (data.delta.stop_reason !== undefined && data.delta.stop_reason !== null) {
-      state.stopReason = data.delta.stop_reason;
-    }
-    const usage = data.usage;
-    if (usage === undefined) return;
-    if (usage.input_tokens !== undefined && usage.input_tokens !== null) {
-      state.topInput = inputOf(usage);
-    }
-    if (usage.output_tokens !== undefined && usage.output_tokens !== null) {
-      state.topOutput = usage.output_tokens;
-    }
-    if (usage.iterations !== undefined) {
-      state.iterations = usage.iterations.map((iteration) => ({
-        input: inputOf(iteration),
-        output: iteration.output_tokens ?? 0,
-      }));
-    }
-  } else if (data.type !== "message_stop" && data.type !== "content_block_delta") {
+  for (const collectEvent of EVENT_COLLECTORS) {
+    if (collectEvent(state, data)) return;
+  }
+  if (data.type !== "message_stop" && data.type !== "content_block_delta") {
     state.invalidEvent = true;
   }
 }
@@ -556,12 +592,16 @@ class LaneAbortScope {
   private expired = false;
   private readonly signal: AbortSignal;
   private readonly timer: ReturnType<typeof setTimeout>;
-  private readonly forwardAbort = (): void => this.controller.abort();
+  private readonly forwardAbort = (): void => {
+    this.controller.abort();
+  };
 
   constructor(signal: AbortSignal, remainingMs: number) {
     this.signal = signal;
     this.signal.addEventListener("abort", this.forwardAbort, { once: true });
-    this.timer = setTimeout(() => this.expire(), remainingMs);
+    this.timer = setTimeout(() => {
+      this.expire();
+    }, remainingMs);
   }
 
   get timedOut(): boolean {
@@ -627,7 +667,11 @@ interface LaneStreamContext {
   readonly now: () => number;
 }
 
-function collectStreamEvent<T>(context: LaneStreamContext, data: T, maxResultBytes: number): void {
+function collectStreamEvent(
+  context: LaneStreamContext,
+  data: RuntimeValue,
+  maxResultBytes: number,
+): void {
   collect(context.state, data, maxResultBytes);
   if (context.state.oversized) context.controller.abort();
 }
@@ -648,7 +692,9 @@ async function streamLane(request: LaneRequest, context: LaneStreamContext): Pro
       signal: controller.signal,
       maxRetries: 0,
       onPayload: () => structuredClone(payload),
-      onProviderStreamEvent: (data) => collectStreamEvent(context, data, request.maxResultBytes),
+      onProviderStreamEvent: (data) => {
+        collectStreamEvent(context, data, request.maxResultBytes);
+      },
     });
     for await (const event of events) {
       if (event.type === "done") terminal = { kind: "done" };

@@ -133,10 +133,10 @@ function goalExtension(probe: GoalProbe) {
   } satisfies GoalRuntimeSessionHandlerContext;
   const handlers = createSessionEventHandlers(deps);
   return (pi: ExtensionAPI): void => {
-    pi.on("session_start", (event, ctx) => handlers.onSessionStart(event, ctx));
-    pi.on("session_before_compact", (event, ctx) => handlers.onSessionBeforeCompact(event, ctx));
-    pi.on("session_compact", (event, ctx) => handlers.onSessionCompact(event, ctx));
-    pi.on("session_shutdown", (event, ctx) => handlers.onSessionShutdown(event, ctx));
+    pi.on("session_start", handlers.onSessionStart);
+    pi.on("session_before_compact", handlers.onSessionBeforeCompact);
+    pi.on("session_compact", handlers.onSessionCompact);
+    pi.on("session_shutdown", handlers.onSessionShutdown);
   };
 }
 
@@ -185,10 +185,17 @@ async function setup(
   const host = await createHost({
     contextWindow: 100_000,
     extensions: [goal, compaction],
-    respond: async (index) => await respond(index, state),
+    respond: async (index) => respond(index, state),
   });
   ownerKey = mainOwnerKey(host.manager.getSessionId());
-  return { host, probe, release: () => resolve(), state };
+  return {
+    host,
+    probe,
+    release: () => {
+      resolve();
+    },
+    state,
+  };
 }
 
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {

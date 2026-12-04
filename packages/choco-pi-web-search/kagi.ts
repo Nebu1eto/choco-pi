@@ -1,4 +1,5 @@
 import { getCachedWebSearchConfig, loadWebSearchConfig } from "./config-loader.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { isNumberValue, isStringValue } from "./value-guards.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
@@ -12,11 +13,11 @@ import {
   validateRemoteUrl,
   type SsrfConfig,
 } from "./ssrf-protection.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
 
 const KAGI_SEARCH_URL = "https://kagi.com/api/v1/search";
 const KAGI_EXTRACT_URL = "https://kagi.com/api/v1/extract";
-const CONFIG_PATH = getWebSearchConfigPath();
+const CONFIG_LOCATION = getWebSearchConfigLocation();
 const SEARCH_TIMEOUT_MS = 60_000;
 
 type KagiScalar = boolean | number | string | null;
@@ -61,7 +62,7 @@ async function requireApiKey(signal?: AbortSignal): Promise<string> {
   if (!apiKey) {
     throw new Error(
       "Kagi API key not found. Either:\n" +
-        `  1. Create ${CONFIG_PATH} with { "kagiApiKey": "your-key" }\n` +
+        `  1. Set "kagiApiKey" in ${CONFIG_LOCATION}\n` +
         "  2. Set KAGI_API_KEY environment variable\n" +
         "Create a key at https://kagi.com/settings?p=api",
     );
@@ -123,6 +124,7 @@ function parseErrors(value: KagiValue): string | null {
   const rawErrors = envelope.errors ?? envelope.error;
   if (!Array.isArray(rawErrors)) return null;
   const messages = rawErrors.map((entry) => {
+    if (Array.isArray(entry)) return JSON.stringify(entry);
     if (!isKagiObject(entry)) return String(entry);
     return firstString(entry.message, entry.msg, entry.code) ?? JSON.stringify(entry);
   });
@@ -240,7 +242,7 @@ export async function searchWithKagiApi(
   }
   let rawData: KagiValue;
   try {
-    rawData = await response.json();
+    rawData = parseJsonValue(await response.text());
   } catch (err) {
     activityMonitor.logComplete(activityId, response.status);
     throw new SearchTransportError(
@@ -328,7 +330,7 @@ export async function extractWithKagi(
   }
   let rawData: KagiValue;
   try {
-    rawData = await response.json();
+    rawData = parseJsonValue(await response.text());
   } catch (err) {
     activityMonitor.logComplete(activityId, response.status);
     throw new Error(`Kagi Extract API returned invalid JSON: ${errorMessage(err)}`);

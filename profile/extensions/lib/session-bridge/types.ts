@@ -7,7 +7,14 @@ import {
   BRIDGE_VERSION,
   type LiveSessionState,
 } from "../../../../packages/choco-pi-editor-context/src/live-session-client.ts";
-import { isObject, isString, runtimeTypeOf, type RuntimeValue } from "../runtime-values.ts";
+import { errorMessage as describeRuntimeError } from "@choco-pi/shared/value-guards";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  runtimeTypeOf,
+  type RuntimeValue,
+} from "../runtime-values.ts";
 import type { SessionDeliveryTracker } from "../session-communication.ts";
 import type { SubmittedMailboxClaim } from "../session-mailbox-delivery.ts";
 
@@ -143,19 +150,15 @@ export function bridgeState(): BridgeState {
   return globalBridge.__chocoPiSessionBridge;
 }
 
-export function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
-
 export function errorMessage(error: RuntimeValue): string {
-  return error instanceof Error ? error.message : String(error);
+  return describeRuntimeError(error);
 }
 
 export function deliveryErrorDetails(
   stage: DeliveryStage,
   error: RuntimeValue,
 ): DeliveryErrorDetails {
-  const code = isRecord(error) && isString(error.code) ? error.code : null;
+  const code = isRuntimeRecord(error) && isString(error.code) ? error.code : null;
   return {
     stage,
     errorName: error instanceof Error ? error.name : runtimeTypeOf(error),
@@ -183,7 +186,7 @@ export function mailboxPath(sessionId: string): string {
 }
 
 export function parseMailboxMessage(value: RuntimeValue): MailboxMessage | undefined {
-  if (!isRecord(value) || value.version !== BRIDGE_VERSION) return undefined;
+  if (!isRuntimeRecord(value) || value.version !== BRIDGE_VERSION) return undefined;
   if (
     !isString(value.id) ||
     !/^[A-Za-z0-9-]{1,128}$/.test(value.id) ||
@@ -224,10 +227,10 @@ export function formatIncomingMessage(
 
 export function contentText(content: RuntimeValue, includeTools: boolean): string {
   if (isString(content)) return content;
-  if (!Array.isArray(content)) return "";
+  if (!isRuntimeArray(content)) return "";
   const parts: string[] = [];
   for (const item of content) {
-    if (!isRecord(item)) continue;
+    if (!isRuntimeRecord(item)) continue;
     if (item.type === "text" && isString(item.text)) parts.push(item.text);
     if (includeTools && item.type === "toolCall" && isString(item.name)) {
       parts.push(`[tool: ${item.name}]`);

@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isString, isNumber } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
 import type {
@@ -8,15 +9,15 @@ import type {
 
 type DiagnosticRecord = JsonObject;
 
-function record<T>(value: T): DiagnosticRecord | undefined {
+function record(value: BoundaryValue): DiagnosticRecord | undefined {
   return isJsonObject(value) ? value : undefined;
 }
 
-function safeCode<T>(value: T): string | undefined {
+function safeCode(value: BoundaryValue): string | undefined {
   return isString(value) && /^[a-z0-9_.-]{1,64}$/i.test(value) ? value : undefined;
 }
 
-function statusCode<T>(value: T): number | undefined {
+function statusCode(value: BoundaryValue): number | undefined {
   const parsed = isString(value) && /^\d{3}$/.test(value) ? Number(value) : value;
   return isNumber(parsed) && Number.isInteger(parsed) && parsed >= 100 && parsed <= 599
     ? parsed
@@ -41,23 +42,46 @@ function category(description: string): CodexDiagnosticsFailureCategory {
   return "unknown";
 }
 
-export function codexDiagnosticsFailure<T>(error: T): CodexDiagnosticsFailure {
+interface DiagnosticLayers {
+  readonly outer: DiagnosticRecord | undefined;
+  readonly payload: DiagnosticRecord | undefined;
+  readonly responseError: DiagnosticRecord | undefined;
+}
+
+function diagnosticLayers(error: BoundaryValue): DiagnosticLayers {
   const outer = record(error);
-  const payload = record(outer?.["payload"]);
-  const response = record(payload?.["response"]);
-  const responseError = record(response?.["error"]);
-  const code =
-    safeCode(outer?.["code"]) ??
-    safeCode(payload?.["code"]) ??
-    safeCode(responseError?.["code"]) ??
-    safeCode(responseError?.["type"]);
-  const status =
-    statusCode(outer?.["status"]) ??
-    statusCode(payload?.["status"]) ??
-    statusCode(responseError?.["status"]);
+  const payload = record(outer?.payload);
+  const response = record(payload?.response);
+  return { outer, payload, responseError: record(response?.error) };
+}
+
+function failureCode({ outer, payload, responseError }: DiagnosticLayers): string | undefined {
+  return (
+    safeCode(outer?.code) ??
+    safeCode(payload?.code) ??
+    safeCode(responseError?.code) ??
+    safeCode(responseError?.type)
+  );
+}
+
+function failureStatus({ outer, payload, responseError }: DiagnosticLayers): number | undefined {
+  return (
+    statusCode(outer?.status) ?? statusCode(payload?.status) ?? statusCode(responseError?.status)
+  );
+}
+
+function errorText(error: BoundaryValue): string | undefined {
+  if (error instanceof Error) return error.message;
+  return isString(error) ? error : undefined;
+}
+
+export function codexDiagnosticsFailure(error: BoundaryValue): CodexDiagnosticsFailure {
+  const layers = diagnosticLayers(error);
+  const code = failureCode(layers);
+  const status = failureStatus(layers);
   const description = [
     error instanceof Error ? error.name : undefined,
-    error instanceof Error ? error.message : isString(error) ? error : undefined,
+    errorText(error),
     code,
     status,
   ]

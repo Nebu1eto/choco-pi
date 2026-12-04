@@ -15,110 +15,118 @@ import {
 import { registerSyntheticWebSearchTool } from "./tool.ts";
 import { hasCanonicalSearch } from "../../../choco-pi-web-search/index.ts";
 
-export default async function (pi: ExtensionAPI) {
-  let config = await ensureSyntheticConfig();
-  let entitlement: WebSearchEntitlement = "unknown";
-  let getApiKey: (() => Promise<string | undefined>) | undefined;
-  let quotaCheckId = 0;
-  let quotaCheckController: AbortController | undefined;
+type SyntheticConfig = Awaited<ReturnType<typeof ensureSyntheticConfig>>;
 
-  registerSyntheticWebSearchTool(pi);
+class WebSearchActivation {
+  private readonly pi: ExtensionAPI;
+  private config: SyntheticConfig;
+  private entitlement: WebSearchEntitlement = "unknown";
+  private getApiKey: (() => Promise<string | undefined>) | undefined;
+  private quotaCheckId = 0;
+  private quotaCheckController: AbortController | undefined;
 
-  function syncActivation(): void {
-    syncToolActivation(pi, shouldActivateWebSearch(config.webSearch, entitlement));
+  constructor(pi: ExtensionAPI, config: SyntheticConfig) {
+    this.pi = pi;
+    this.config = config;
   }
 
-  function cancelQuotaCheck(): void {
-    quotaCheckId++;
-    quotaCheckController?.abort();
-    quotaCheckController = undefined;
+  syncActivation(): void {
+    syncToolActivation(this.pi, shouldActivateWebSearch(this.config.webSearch, this.entitlement));
   }
 
-  function refreshEntitlement(): void {
-    cancelQuotaCheck();
-    const checkId = quotaCheckId;
+  cancelQuotaCheck(): void {
+    this.quotaCheckId++;
+    this.quotaCheckController?.abort();
+    this.quotaCheckController = undefined;
+  }
+
+  detach(): void {
+    this.cancelQuotaCheck();
+    this.getApiKey = undefined;
+  }
+
+  private refreshEntitlement(): void {
+    this.cancelQuotaCheck();
+    const checkId = this.quotaCheckId;
     const controller = new AbortController();
-    quotaCheckController = controller;
-
-    void (async () => {
-      try {
-        const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await Promise.all([
-          import("../../src/client/utility-api.ts"),
-          import("../../src/client/synthetic-client.ts"),
-        ]);
-        const options = await resolveSyntheticClientOptions(config, () =>
-          getApiKey ? getApiKey() : Promise.resolve(undefined),
-        );
-        if (!options || checkId !== quotaCheckId) return;
-
-        const result = await new SyntheticClient(options).quotas({
-          signal: controller.signal,
-        });
-        if (checkId !== quotaCheckId || !result.success) return;
-
-        entitlement =
-          detectBillingMode(result.data.quotas) === "subscription"
-            ? "subscription"
-            : "pay-as-you-go";
-        syncActivation();
-      } catch (error) {
-        void error;
-      }
-    })();
+    this.quotaCheckController = controller;
+    this.loadEntitlement(checkId, controller.signal).catch(() => undefined);
   }
 
-  pi.on("session_start", async (_event, ctx) => {
-    cancelQuotaCheck();
-    entitlement = "unknown";
-    if (hasCanonicalSearch(pi.events)) {
-      getApiKey = undefined;
-      syncActivation();
+  private async loadEntitlement(checkId: number, signal: AbortSignal): Promise<void> {
+    const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await Promise.all([
+      import("../../src/client/utility-api.ts"),
+      import("../../src/client/synthetic-client.ts"),
+    ]);
+    const options = await resolveSyntheticClientOptions(this.config, () =>
+      this.getApiKey ? this.getApiKey() : Promise.resolve(undefined),
+    );
+    if (!options || checkId !== this.quotaCheckId) return;
+    const result = await new SyntheticClient(options).quotas({ signal });
+    if (checkId !== this.quotaCheckId || !result.success) return;
+    this.entitlement =
+      detectBillingMode(result.data.quotas) === "subscription" ? "subscription" : "pay-as-you-go";
+    this.syncActivation();
+  }
+
+  private releaseToCanonicalSearch(): void {
+    this.getApiKey = undefined;
+    this.syncActivation();
+  }
+
+  onSessionStart(getApiKey: () => Promise<string | undefined>): void {
+    this.cancelQuotaCheck();
+    this.entitlement = "unknown";
+    if (hasCanonicalSearch(this.pi.events)) {
+      this.releaseToCanonicalSearch();
       return;
     }
-    getApiKey = () => ctx.modelRegistry.getApiKeyForProvider("synthetic");
-    syncActivation();
-    refreshEntitlement();
-  });
+    this.getApiKey = getApiKey;
+    this.syncActivation();
+    this.refreshEntitlement();
+  }
 
-  pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
-    if (!isSyntheticConfigUpdatedPayload(data)) return;
-    const nextConfig = data.config;
+  onConfigUpdated(nextConfig: SyntheticConfig): void {
+    const config = this.config;
     const connectionChanged =
       nextConfig.proxyUrl !== config.proxyUrl ||
       nextConfig.proxyRequiresAuth !== config.proxyRequiresAuth;
     const becameEnabled = !config.webSearch && nextConfig.webSearch;
-
-    config = nextConfig;
+    this.config = nextConfig;
     publishSyntheticConfig(nextConfig);
-
-    if (hasCanonicalSearch(pi.events)) {
-      cancelQuotaCheck();
-      entitlement = "unknown";
-      getApiKey = undefined;
-      syncActivation();
+    if (hasCanonicalSearch(this.pi.events)) {
+      this.cancelQuotaCheck();
+      this.entitlement = "unknown";
+      this.releaseToCanonicalSearch();
       return;
     }
-
-    if (connectionChanged || (becameEnabled && entitlement === "unknown")) {
-      entitlement = "unknown";
-      syncActivation();
-      refreshEntitlement();
+    if (connectionChanged || (becameEnabled && this.entitlement === "unknown")) {
+      this.entitlement = "unknown";
+      this.syncActivation();
+      this.refreshEntitlement();
       return;
     }
+    this.syncActivation();
+  }
+}
 
-    syncActivation();
+export default async function (pi: ExtensionAPI) {
+  const activation = new WebSearchActivation(pi, await ensureSyntheticConfig());
+  registerSyntheticWebSearchTool(pi);
+
+  pi.on("session_start", (_event, ctx) => {
+    activation.onSessionStart(() => ctx.modelRegistry.getApiKeyForProvider("synthetic"));
   });
-
+  pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
+    if (!isSyntheticConfigUpdatedPayload(data)) return;
+    activation.onConfigUpdated(data.config);
+  });
   pi.on("session_before_switch", () => {
-    cancelQuotaCheck();
-    getApiKey = undefined;
+    activation.detach();
   });
-
   pi.on("session_shutdown", () => {
-    cancelQuotaCheck();
-    getApiKey = undefined;
+    activation.detach();
   });
-
   pi.events.on(SYNTHETIC_EXTENSIONS_REQUEST_EVENT, () => {
     pi.events.emit(SYNTHETIC_EXTENSIONS_REGISTER_EVENT, {
       feature: "webSearch",

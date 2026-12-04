@@ -1,18 +1,28 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { arr, bool, map, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const exaUrl = new URL("../exa.ts", import.meta.url).href;
 const kagiUrl = new URL("../kagi.ts", import.meta.url).href;
 const openaiUrl = new URL("../openai-search.ts", import.meta.url).href;
 
-async function run(config, script, env = {}) {
+async function run(
+  config: RuntimeValue,
+  script: string,
+  env: Readonly<Record<string, string>> = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-provider-credentials-"));
-  if (config) await writeFile(join(root, "web-search.json"), JSON.stringify(config));
+  if (config)
+    await writeFile(
+      join(root, "settings.json"),
+      `{"chocoPi":{"webSearch":${JSON.stringify(config)}}}`,
+    );
   return spawnSync(process.execPath, ["--input-type=module"], {
     input: script,
     encoding: "utf8",
@@ -39,10 +49,16 @@ test("Exa and Kagi resolve command credential sources lazily", async () => {
 	`,
   );
   assert.equal(result.status, 0, result.stderr);
-  const output = JSON.parse(result.stdout.trim());
+  const output = decodeJson(
+    openObject({
+      before: openObject({ exa: bool(), kagi: bool() }),
+      calls: arr(openObject({ url: str(), headers: map(str()) })),
+    }),
+    result.stdout.trim(),
+  );
   assert.deepEqual(output.before, { exa: true, kagi: true });
-  assert.equal(output.calls[0].headers["x-api-key"], "exa-command-key");
-  assert.equal(output.calls[1].headers.Authorization, "Bearer kagi-command-key");
+  assert.equal(output.calls[0]?.headers["x-api-key"], "exa-command-key");
+  assert.equal(output.calls[1]?.headers.Authorization, "Bearer kagi-command-key");
 });
 
 test("OpenAI falls back to OPENAI_API_KEY without an extension context", async () => {
@@ -55,7 +71,10 @@ test("OpenAI falls back to OPENAI_API_KEY without an extension context", async (
     { OPENAI_API_KEY: "openai-env-key" },
   );
   assert.equal(result.status, 0, result.stderr);
-  const auth = JSON.parse(result.stdout.trim());
+  const auth = decodeJson(
+    openObject({ provider: str(), apiKey: str(), responsesUrl: str() }),
+    result.stdout.trim(),
+  );
   assert.equal(auth.provider, "openai");
   assert.equal(auth.apiKey, "openai-env-key");
   assert.equal(auth.responsesUrl, "https://api.openai.com/v1/responses");
@@ -80,7 +99,10 @@ test("OpenAI Codex subscription auth uses Pi model registry and Codex responses 
 	`,
   );
   assert.equal(result.status, 0, result.stderr);
-  const captured = JSON.parse(result.stdout.trim());
+  const captured = decodeJson(
+    openObject({ url: str(), headers: map(str()), body: openObject({ model: str() }) }),
+    result.stdout.trim(),
+  );
   assert.equal(captured.url, "https://chatgpt.com/backend-api/codex/responses");
   assert.equal(captured.headers.Authorization, "Bearer codex-subscription-token");
   assert.equal(captured.headers["x-test"], "registry");

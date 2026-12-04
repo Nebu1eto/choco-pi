@@ -207,7 +207,9 @@ function deadlineSignal(request: XaiCompactRequest, now: number): Deadline {
   return {
     signal: AbortSignal.any([request.signal, controller.signal]),
     timedOut: () => timedOut,
-    clear: () => clearTimeout(timer),
+    clear: () => {
+      clearTimeout(timer);
+    },
   };
 }
 

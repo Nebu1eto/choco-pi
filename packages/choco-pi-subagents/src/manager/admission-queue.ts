@@ -25,7 +25,8 @@ import {
 import { finishDeferredWorktreeThen } from "./worktree-lifecycle.ts";
 import { providerBlock } from "./provider-recheck.ts";
 import { getDormant } from "./revival-journal.ts";
-import { startResume, canResumeDormant } from "./resume-execution.ts";
+import { startResume } from "./background-resume-run.ts";
+import { canResumeDormant } from "./resume-execution.ts";
 import { startRevivedContinuation } from "./suspend-revival.ts";
 import { drainReplyResumeQueue } from "./reply-wait.ts";
 
@@ -302,7 +303,7 @@ export function drainQueue(mgr: ManagerState) {
   while (mgr.queue.length > 0 && mgr.runningBackground < getSchedulingMaxConcurrent(mgr)) {
     const next = mgr.queue.shift()!;
     const record = mgr.agents.get(next.id);
-    if (!record || record.status !== "queued") continue;
+    if (record?.status !== "queued") continue;
     const owner = mgr.usageScopes.get(next.id)?.owner;
     if (!isAdmissionOpen(recordRoot(mgr, record))) {
       refuseClosedStart(mgr, record, next.finalize);

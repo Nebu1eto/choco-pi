@@ -165,8 +165,8 @@ function buildFileDegrees(graph: ReviewGraph): FileDegrees {
     if (edge.from === edge.to) continue;
     const fromNode = graph.nodes.get(edge.from);
     const toNode = graph.nodes.get(edge.to);
-    if (!fromNode || fromNode.kind !== "file") continue;
-    if (!toNode || toNode.kind !== "file") continue;
+    if (fromNode?.kind !== "file") continue;
+    if (toNode?.kind !== "file") continue;
     let outSet = fanOut.get(edge.from);
     if (!outSet) {
       outSet = new Set();
@@ -183,6 +183,54 @@ function buildFileDegrees(graph: ReviewGraph): FileDegrees {
   return { fanIn, fanOut };
 }
 
+interface ResolutionCounts {
+  exact: number;
+  import: number;
+  receiverType: number;
+  nameOnly: number;
+}
+
+const RESOLUTION_COUNT_KEYS = new Map<string, keyof ResolutionCounts>([
+  ["exact", "exact"],
+  ["import", "import"],
+  ["receiver-type", "receiverType"],
+  ["name-only", "nameOnly"],
+]);
+
+function countEdgeResolutions(graph: ReviewGraph): ResolutionCounts {
+  const counts: ResolutionCounts = { exact: 0, import: 0, receiverType: 0, nameOnly: 0 };
+  for (const edge of graph.edges) {
+    if (edge.kind !== "calls" && edge.kind !== "references") continue;
+    const key =
+      edge.resolution === undefined ? undefined : RESOLUTION_COUNT_KEYS.get(edge.resolution);
+    if (key) counts[key] += 1;
+  }
+  return counts;
+}
+
+function staleGraphNote(ageMs: number): string {
+  const ageMin = Math.round(ageMs / 60_000);
+  return `Graph is stale: built ${ageMin}m ago. Sections below may miss recent edits — run pilens_rebuild or re-analyze to refresh.`;
+}
+
+function lowCoverageNote(
+  graph: ReviewGraph,
+  filesCovered: number,
+  filesTotal: number,
+  coverage: number,
+): string {
+  const p = graph.persistCoverage;
+  if (!p?.partial) {
+    return `Low coverage: only ${filesCovered}/${filesTotal} project files (${Math.round(coverage * 100)}%) are in the graph — whole subsystems may be invisible below.`;
+  }
+  const totalFiles = p.totalFiles ?? filesCovered;
+  const persistedFiles = p.persistedFiles ?? filesCovered;
+  if (p.sourceFilesTruncated) {
+    return `Partial source walk: at least ${totalFiles} source files were represented before the visited-entry budget stopped enumeration; ${persistedFiles} files are in this graph.`;
+  }
+  return `Partial persisted graph: ${p.persistedNodes}/${p.totalNodes} nodes, ${p.persistedEdges}/${p.totalEdges} edges, and ${persistedFiles}/${totalFiles} files were retained under the ${p.cap}-element cap — whole subsystems may be invisible below.`;
+}
+
 function computeTrust(graph: ReviewGraph, cwd: string): ProjectReportTrust {
   const filesCovered = graph.fileNodes.size;
   const snapshot = loadProjectSnapshotWithoutWordIndex(cwd);
@@ -191,30 +239,8 @@ function computeTrust(graph: ReviewGraph, cwd: string): ProjectReportTrust {
   const filesTotal = Math.max(filesCovered, snapshotFileCount, persistedTotal);
   const coverage = filesTotal > 0 ? filesCovered / filesTotal : 1;
 
-  let exact = 0;
-  let imp = 0;
-  let receiverType = 0;
-  let nameOnly = 0;
-  for (const edge of graph.edges) {
-    if (edge.kind !== "calls" && edge.kind !== "references") continue;
-    switch (edge.resolution) {
-      case "exact":
-        exact += 1;
-        break;
-      case "import":
-        imp += 1;
-        break;
-      case "receiver-type":
-        receiverType += 1;
-        break;
-      case "name-only":
-        nameOnly += 1;
-        break;
-      default:
-        break;
-    }
-  }
-  const sampleSize = exact + imp + receiverType + nameOnly;
+  const counts = countEdgeResolutions(graph);
+  const sampleSize = counts.exact + counts.import + counts.receiverType + counts.nameOnly;
   const frac = (n: number) => (sampleSize > 0 ? n / sampleSize : 0);
 
   const ageMs = Date.now() - Date.parse(graph.builtAt);
@@ -222,32 +248,8 @@ function computeTrust(graph: ReviewGraph, cwd: string): ProjectReportTrust {
   const lowCoverage = coverage < LOW_COVERAGE_THRESHOLD || graph.persistCoverage?.partial === true;
 
   const notes: string[] = [];
-  if (stale) {
-    const ageMin = Math.round(ageMs / 60_000);
-    notes.push(
-      `Graph is stale: built ${ageMin}m ago. Sections below may miss recent edits — run pilens_rebuild or re-analyze to refresh.`,
-    );
-  }
-  if (lowCoverage) {
-    if (graph.persistCoverage?.partial) {
-      const p = graph.persistCoverage;
-      const totalFiles = p.totalFiles ?? filesCovered;
-      const persistedFiles = p.persistedFiles ?? filesCovered;
-      if (p.sourceFilesTruncated) {
-        notes.push(
-          `Partial source walk: at least ${totalFiles} source files were represented before the visited-entry budget stopped enumeration; ${persistedFiles} files are in this graph.`,
-        );
-      } else {
-        notes.push(
-          `Partial persisted graph: ${p.persistedNodes}/${p.totalNodes} nodes, ${p.persistedEdges}/${p.totalEdges} edges, and ${persistedFiles}/${totalFiles} files were retained under the ${p.cap}-element cap — whole subsystems may be invisible below.`,
-        );
-      }
-    } else {
-      notes.push(
-        `Low coverage: only ${filesCovered}/${filesTotal} project files (${Math.round(coverage * 100)}%) are in the graph — whole subsystems may be invisible below.`,
-      );
-    }
-  }
+  if (stale) notes.push(staleGraphNote(ageMs));
+  if (lowCoverage) notes.push(lowCoverageNote(graph, filesCovered, filesTotal, coverage));
 
   return {
     graphBuiltAt: graph.builtAt,
@@ -255,10 +257,10 @@ function computeTrust(graph: ReviewGraph, cwd: string): ProjectReportTrust {
     filesTotal,
     coverage,
     resolution: {
-      exact: frac(exact),
-      import: frac(imp),
-      receiverType: frac(receiverType),
-      nameOnly: frac(nameOnly),
+      exact: frac(counts.exact),
+      import: frac(counts.import),
+      receiverType: frac(counts.receiverType),
+      nameOnly: frac(counts.nameOnly),
       sampleSize,
     },
     stale,
@@ -428,15 +430,15 @@ function tarjanSCCs(nodes: string[], adjacency: Map<string, Set<string>>): strin
   return sccs;
 }
 
-function computeSubsystems(graph: ReviewGraph, cwd: string, limit: number): SubsystemMap {
-  const filePaths = [...graph.fileNodes.keys()];
-  const clusterOf = directoryClusters(filePaths, cwd);
+function crossClusterEdgeCounts(
+  graph: ReviewGraph,
+  clusterOf: Map<string, string>,
+): Map<string, number> {
   const fileNodeIdToCluster = new Map<string, string>();
   for (const [filePath, nodeId] of graph.fileNodes) {
     const cluster = clusterOf.get(filePath);
     if (cluster) fileNodeIdToCluster.set(nodeId, cluster);
   }
-
   const edgeCounts = new Map<string, number>();
   for (const edge of graph.edges) {
     if (edge.kind !== "imports") continue;
@@ -446,7 +448,57 @@ function computeSubsystems(graph: ReviewGraph, cwd: string, limit: number): Subs
     const key = `${fromCluster}|${toCluster}`;
     edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
   }
+  return edgeCounts;
+}
 
+function layeringViolation(edge: DirectoryEdge, reverseCount: number): LayeringViolation {
+  if (edge.count < reverseCount) {
+    return { from: edge.from, to: edge.to, count: edge.count, dominantCount: reverseCount };
+  }
+  return { from: edge.to, to: edge.from, count: reverseCount, dominantCount: edge.count };
+}
+
+function layeringViolations(
+  edges: readonly DirectoryEdge[],
+  edgeCounts: Map<string, number>,
+): LayeringViolation[] {
+  const seenPairs = new Set<string>();
+  const violations: LayeringViolation[] = [];
+  for (const edge of edges) {
+    const pairKey = [edge.from, edge.to].sort((a, b) => a.localeCompare(b)).join("|");
+    if (seenPairs.has(pairKey)) continue;
+    const reverseCount = edgeCounts.get(`${edge.to}|${edge.from}`);
+    if (reverseCount === undefined || reverseCount === edge.count) continue;
+    seenPairs.add(pairKey);
+    violations.push(layeringViolation(edge, reverseCount));
+  }
+  return violations.sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
+}
+
+function directoryCycles(
+  directories: readonly string[],
+  edges: readonly DirectoryEdge[],
+): DirectoryCycle[] {
+  const adjacency = new Map<string, Set<string>>();
+  for (const dir of directories) adjacency.set(dir, new Set());
+  for (const edge of edges) {
+    adjacency.get(edge.from)?.add(edge.to);
+  }
+  return tarjanSCCs([...directories], adjacency)
+    .filter((scc) => scc.length > 1)
+    .map((scc) => {
+      const members = new Set(scc);
+      const edgeCount = edges
+        .filter((edge) => members.has(edge.from) && members.has(edge.to))
+        .reduce((sum, edge) => sum + edge.count, 0);
+      return { dirs: [...scc].sort((a, b) => a.localeCompare(b)), edgeCount };
+    })
+    .sort((a, b) => b.edgeCount - a.edgeCount);
+}
+
+function computeSubsystems(graph: ReviewGraph, cwd: string, limit: number): SubsystemMap {
+  const clusterOf = directoryClusters([...graph.fileNodes.keys()], cwd);
+  const edgeCounts = crossClusterEdgeCounts(graph, clusterOf);
   const directories = [...new Set(clusterOf.values())].sort((a, b) => a.localeCompare(b));
   const edges: DirectoryEdge[] = [...edgeCounts.entries()]
     .map(([key, count]) => {
@@ -455,55 +507,11 @@ function computeSubsystems(graph: ReviewGraph, cwd: string, limit: number): Subs
     })
     .sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
 
-  const seenPairs = new Set<string>();
-  const violations: LayeringViolation[] = [];
-  for (const edge of edges) {
-    const pairKey = [edge.from, edge.to].sort((a, b) => a.localeCompare(b)).join("|");
-    if (seenPairs.has(pairKey)) continue;
-    const reverseKey = `${edge.to}|${edge.from}`;
-    const reverseCount = edgeCounts.get(reverseKey);
-    if (reverseCount === undefined || reverseCount === edge.count) continue;
-    seenPairs.add(pairKey);
-    if (edge.count < reverseCount) {
-      violations.push({
-        from: edge.from,
-        to: edge.to,
-        count: edge.count,
-        dominantCount: reverseCount,
-      });
-    } else {
-      violations.push({
-        from: edge.to,
-        to: edge.from,
-        count: reverseCount,
-        dominantCount: edge.count,
-      });
-    }
-  }
-  violations.sort((a, b) => b.count - a.count || a.from.localeCompare(b.from));
-
-  const adjacency = new Map<string, Set<string>>();
-  for (const dir of directories) adjacency.set(dir, new Set());
-  for (const edge of edges) {
-    adjacency.get(edge.from)?.add(edge.to);
-  }
-  const sccs = tarjanSCCs(directories, adjacency).filter((scc) => scc.length > 1);
-  const cycles: DirectoryCycle[] = sccs
-    .map((scc) => {
-      const members = new Set(scc);
-      let edgeCount = 0;
-      for (const edge of edges) {
-        if (members.has(edge.from) && members.has(edge.to)) edgeCount += edge.count;
-      }
-      return { dirs: [...scc].sort((a, b) => a.localeCompare(b)), edgeCount };
-    })
-    .sort((a, b) => b.edgeCount - a.edgeCount);
-
   return {
     directories,
     edges: edges.slice(0, limit),
-    cycles: cycles.slice(0, limit),
-    violations: violations.slice(0, limit),
+    cycles: directoryCycles(directories, edges).slice(0, limit),
+    violations: layeringViolations(edges, edgeCounts).slice(0, limit),
   };
 }
 
@@ -600,6 +608,70 @@ function triggerBackgroundGraphBuild(cwd: string): boolean {
   return true;
 }
 
+type ReviewGraphBuilder = typeof import("./review-graph/builder.ts");
+type ReviewGraphBuildAttempt = ReturnType<ReviewGraphBuilder["getLastReviewGraphBuildAttempt"]>;
+
+function valueOrUndefined<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+function withBuildContext<T extends object>(
+  report: T,
+  lastBuildAttempt: ReviewGraphBuildAttempt,
+  view: ProjectReportOptions["view"],
+) {
+  return assignOptionalProperties(
+    assignOptionalProperties(report, lastBuildAttempt, () => ({ lastBuildAttempt })),
+    view,
+    () => ({ view }),
+  );
+}
+
+function sizeSkipHint(maxFileCount: number): string {
+  return (
+    `review graph disabled: project has more than ${maxFileCount} files ` +
+    `(cap ${maxFileCount}) — raise maxProjectFiles in .choco-pi-lsp.json ` +
+    "or set CHOCO_PI_LSP_REVIEW_GRAPH_MAX_FILES; for CI/cron, run " +
+    "npx choco-pi-lsp build-graph after configuring the cap"
+  );
+}
+
+function missingGraphHint(lastBuildAttempt: ReviewGraphBuildAttempt, kickedOff: boolean): string {
+  if (lastBuildAttempt?.outcome === "failed" || lastBuildAttempt?.outcome === "skipped") {
+    return `Review graph unavailable: ${lastBuildAttempt.reason ?? lastBuildAttempt.outcome}. A retry was ${kickedOff ? "started" : "not started"}.`;
+  }
+  return kickedOff
+    ? "No review graph cached for this workspace yet — a build was kicked off in the background; retry this call shortly."
+    : "No review graph cached for this workspace yet — the background build is still running; retry this call shortly.";
+}
+
+function unavailableProjectReport(
+  cwd: string,
+  view: ProjectReportOptions["view"],
+  builder: ReviewGraphBuilder,
+): ProjectReport {
+  const sizeSkip = valueOrUndefined(() => builder.getReviewGraphSizeSkipVerdict(cwd));
+  if (sizeSkip) {
+    return withBuildContext(
+      { available: false, hint: sizeSkipHint(sizeSkip.maxFileCount) },
+      builder.getLastReviewGraphBuildAttempt(cwd),
+      view,
+    );
+  }
+  const previousAttempt = builder.getLastReviewGraphBuildAttempt(cwd);
+  const kickedOff = triggerBackgroundGraphBuild(cwd);
+  const lastBuildAttempt = previousAttempt ?? builder.getLastReviewGraphBuildAttempt(cwd);
+  return withBuildContext(
+    { available: false, hint: missingGraphHint(lastBuildAttempt, kickedOff) },
+    lastBuildAttempt,
+    view,
+  );
+}
+
 export async function projectReport(
   cwd: string,
   options?: ProjectReportOptions,
@@ -608,62 +680,9 @@ export async function projectReport(
   const focusTerms = normalizeFocus(options?.focus);
   const view = options?.view;
 
-  const { getCachedReviewGraph, getReviewGraphSizeSkipVerdict, getLastReviewGraphBuildAttempt } =
-    await import("./review-graph/builder.ts");
-  let graph: ReviewGraph | undefined;
-  try {
-    graph = getCachedReviewGraph(cwd);
-  } catch {
-    graph = undefined;
-  }
-
-  if (!graph) {
-    let sizeSkip: ReturnType<typeof getReviewGraphSizeSkipVerdict>;
-    try {
-      sizeSkip = getReviewGraphSizeSkipVerdict(cwd);
-    } catch {
-      sizeSkip = undefined;
-    }
-    if (sizeSkip) {
-      const lastBuildAttempt = getLastReviewGraphBuildAttempt(cwd);
-      return assignOptionalProperties(
-        assignOptionalProperties(
-          {
-            available: false,
-            hint:
-              `review graph disabled: project has more than ${sizeSkip.maxFileCount} files ` +
-              `(cap ${sizeSkip.maxFileCount}) — raise maxProjectFiles in .choco-pi-lsp.json ` +
-              "or set CHOCO_PI_LSP_REVIEW_GRAPH_MAX_FILES; for CI/cron, run " +
-              "npx choco-pi-lsp build-graph after configuring the cap",
-          },
-          lastBuildAttempt,
-          () => ({ lastBuildAttempt }),
-        ),
-        view,
-        () => ({ view }),
-      );
-    }
-    const previousAttempt = getLastReviewGraphBuildAttempt(cwd);
-    const kickedOff = triggerBackgroundGraphBuild(cwd);
-    const lastBuildAttempt = previousAttempt ?? getLastReviewGraphBuildAttempt(cwd);
-    return assignOptionalProperties(
-      assignOptionalProperties(
-        {
-          available: false,
-          hint:
-            lastBuildAttempt?.outcome === "failed" || lastBuildAttempt?.outcome === "skipped"
-              ? `Review graph unavailable: ${lastBuildAttempt.reason ?? lastBuildAttempt.outcome}. A retry was ${kickedOff ? "started" : "not started"}.`
-              : kickedOff
-                ? "No review graph cached for this workspace yet — a build was kicked off in the background; retry this call shortly."
-                : "No review graph cached for this workspace yet — the background build is still running; retry this call shortly.",
-        },
-        lastBuildAttempt,
-        () => ({ lastBuildAttempt }),
-      ),
-      view,
-      () => ({ view }),
-    );
-  }
+  const builder = await import("./review-graph/builder.ts");
+  const graph = valueOrUndefined(() => builder.getCachedReviewGraph(cwd));
+  if (!graph) return unavailableProjectReport(cwd, view, builder);
 
   const degrees = buildFileDegrees(graph);
   const trust = computeTrust(graph, cwd);
@@ -678,22 +697,86 @@ export async function projectReport(
   const subsystems = computeSubsystems(graph, cwd, limit);
   const riskHotspots = computeRiskHotspots(graph, degrees, cwd, limit, focusTerms);
   const deadWeight = computeDeadWeight(graph, degrees, entryPointFiles, cwd, limit);
-  const lastBuildAttempt = getLastReviewGraphBuildAttempt(cwd);
+  const lastBuildAttempt = builder.getLastReviewGraphBuildAttempt(cwd);
 
-  return Object.assign(
-    assignOptionalProperties(
-      assignOptionalProperties({ available: true }, lastBuildAttempt, () => ({
-        lastBuildAttempt,
-      })),
-      view,
-      () => ({ view }),
-    ),
-    { trust, hubs, entryPoints, subsystems, riskHotspots, deadWeight },
-  );
+  return Object.assign(withBuildContext({ available: true }, lastBuildAttempt, view), {
+    trust,
+    hubs,
+    entryPoints,
+    subsystems,
+    riskHotspots,
+    deadWeight,
+  });
 }
 
 function fmtPct(n: number): string {
   return `${Math.round(n * 100)}%`;
+}
+
+function trustLines(t: ProjectReportTrust): string[] {
+  const resolution =
+    t.resolution.sampleSize > 0
+      ? ` — resolution: exact ${fmtPct(t.resolution.exact)}, import ${fmtPct(t.resolution.import)}, receiver-type ${fmtPct(t.resolution.receiverType)}, name-only ${fmtPct(t.resolution.nameOnly)}`
+      : " — no resolution-tagged edges yet";
+  return [
+    `TRUST: built ${t.graphBuiltAt} — ${t.filesCovered}/${t.filesTotal} files (${fmtPct(t.coverage)} coverage)` +
+      resolution,
+    ...t.notes.map((note) => `  ! ${note}`),
+  ];
+}
+
+function hubLines(hubs: readonly ProjectReportHub[]): string[] {
+  return [
+    "HUBS:",
+    ...hubs.map((h) => {
+      const role = h.role ? ` — ${h.role}` : "";
+      return `  ${h.file}${role}; ${h.fanIn} importer(s), blast_radius ${h.blastRadius}`;
+    }),
+  ];
+}
+
+function entryPointLines(entryPoints: readonly ProjectReportEntryPoint[]): string[] {
+  return ["ENTRY POINTS:", ...entryPoints.map((e) => `  ${e.file}; fan-out ${e.fanOut}`)];
+}
+
+function subsystemLines(s: SubsystemMap): string[] {
+  const lines = [
+    `SUBSYSTEMS: ${s.directories.length} directories, ${s.edges.length} cross-dir edge group(s)`,
+  ];
+  if (s.cycles.length > 0) {
+    lines.push(
+      "  CYCLES:",
+      ...s.cycles.map((c) => `    ${c.dirs.join(" <-> ")} (${c.edgeCount} edges)`),
+    );
+  }
+  if (s.violations.length > 0) {
+    lines.push(
+      "  LAYERING VIOLATIONS:",
+      ...s.violations.map(
+        (v) =>
+          `    ${v.from} -> ${v.to} (${v.count} edge(s), against the dominant ${v.to} -> ${v.from} direction, ${v.dominantCount} edge(s))`,
+      ),
+    );
+  }
+  return lines;
+}
+
+function riskHotspotLines(hotspots: readonly RiskHotspot[]): string[] {
+  return [
+    "RISK HOTSPOTS:",
+    ...hotspots.map(
+      (r) => `  ${r.file}; fan-in ${r.fanIn} × max complexity ${r.maxComplexity} = ${r.score}`,
+    ),
+  ];
+}
+
+function deadWeightLines(deadWeight: NonNullable<ProjectReport["deadWeight"]>): string[] {
+  const lines = [
+    `DEAD WEIGHT (${deadWeight.disclaimer}):`,
+    ...deadWeight.files.map((d) => `  ${d.file}`),
+  ];
+  if (deadWeight.files.length === 0) lines.push("  (none found)");
+  return lines;
 }
 
 export function renderCompactProjectReport(report: ProjectReport): string {
@@ -701,64 +784,12 @@ export function renderCompactProjectReport(report: ProjectReport): string {
     return `project_report — unavailable${report.hint ? `: ${report.hint}` : ""}`;
   }
   const lines: string[] = [];
-  if (report.lastBuildAttempt?.reason) {
-    lines.push(`! build: ${report.lastBuildAttempt.reason}`);
-  }
-  const t = report.trust;
-  if (t) {
-    lines.push(
-      `TRUST: built ${t.graphBuiltAt} — ${t.filesCovered}/${t.filesTotal} files (${fmtPct(t.coverage)} coverage)` +
-        (t.resolution.sampleSize > 0
-          ? ` — resolution: exact ${fmtPct(t.resolution.exact)}, import ${fmtPct(t.resolution.import)}, receiver-type ${fmtPct(t.resolution.receiverType)}, name-only ${fmtPct(t.resolution.nameOnly)}`
-          : " — no resolution-tagged edges yet"),
-    );
-    for (const note of t.notes) lines.push(`  ! ${note}`);
-  }
-  if (report.hubs?.length) {
-    lines.push("HUBS:");
-    for (const h of report.hubs) {
-      const role = h.role ? ` — ${h.role}` : "";
-      lines.push(`  ${h.file}${role}; ${h.fanIn} importer(s), blast_radius ${h.blastRadius}`);
-    }
-  }
-  if (report.entryPoints?.length) {
-    lines.push("ENTRY POINTS:");
-    for (const e of report.entryPoints) {
-      lines.push(`  ${e.file}; fan-out ${e.fanOut}`);
-    }
-  }
-  if (report.subsystems) {
-    const s = report.subsystems;
-    lines.push(
-      `SUBSYSTEMS: ${s.directories.length} directories, ${s.edges.length} cross-dir edge group(s)`,
-    );
-    if (s.cycles.length > 0) {
-      lines.push("  CYCLES:");
-      for (const c of s.cycles) {
-        lines.push(`    ${c.dirs.join(" <-> ")} (${c.edgeCount} edges)`);
-      }
-    }
-    if (s.violations.length > 0) {
-      lines.push("  LAYERING VIOLATIONS:");
-      for (const v of s.violations) {
-        lines.push(
-          `    ${v.from} -> ${v.to} (${v.count} edge(s), against the dominant ${v.to} -> ${v.from} direction, ${v.dominantCount} edge(s))`,
-        );
-      }
-    }
-  }
-  if (report.riskHotspots?.length) {
-    lines.push("RISK HOTSPOTS:");
-    for (const r of report.riskHotspots) {
-      lines.push(`  ${r.file}; fan-in ${r.fanIn} × max complexity ${r.maxComplexity} = ${r.score}`);
-    }
-  }
-  if (report.deadWeight) {
-    lines.push(`DEAD WEIGHT (${report.deadWeight.disclaimer}):`);
-    for (const d of report.deadWeight.files) {
-      lines.push(`  ${d.file}`);
-    }
-    if (report.deadWeight.files.length === 0) lines.push("  (none found)");
-  }
+  if (report.lastBuildAttempt?.reason) lines.push(`! build: ${report.lastBuildAttempt.reason}`);
+  if (report.trust) lines.push(...trustLines(report.trust));
+  if (report.hubs?.length) lines.push(...hubLines(report.hubs));
+  if (report.entryPoints?.length) lines.push(...entryPointLines(report.entryPoints));
+  if (report.subsystems) lines.push(...subsystemLines(report.subsystems));
+  if (report.riskHotspots?.length) lines.push(...riskHotspotLines(report.riskHotspots));
+  if (report.deadWeight) lines.push(...deadWeightLines(report.deadWeight));
   return lines.join("\n");
 }

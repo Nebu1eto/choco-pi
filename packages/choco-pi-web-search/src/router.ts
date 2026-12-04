@@ -58,13 +58,18 @@ interface SearchInvocation {
   context: ExtensionContext | undefined;
 }
 
-function resolveInvocation(options: SearchOptions): SearchInvocation {
+function sessionOnlyScope(options: SearchOptions): SearchScope | undefined {
+  if (options.scope || options.context || !isSearchSession(options.session)) return undefined;
+  return resolveSearchScope({ sessionManager: options.session.manager });
+}
+
+function invocationScope(options: SearchOptions): SearchScope | undefined {
   const contextScope = options.context ? resolveSearchScope(options.context) : undefined;
-  const sessionScope =
-    !options.scope && !options.context && isSearchSession(options.session)
-      ? resolveSearchScope({ sessionManager: options.session.manager })
-      : undefined;
-  const scope = options.scope ?? contextScope ?? sessionScope;
+  return options.scope ?? contextScope ?? sessionOnlyScope(options);
+}
+
+function resolveInvocation(options: SearchOptions): SearchInvocation {
+  const scope = invocationScope(options);
   const session =
     options.session ?? (options.context ? resolveSearchSession(options.context) : scope?.session);
   if (
@@ -87,44 +92,50 @@ function assertCurrent(scope: SearchScope, session: SearchSession, generation: n
   }
 }
 
-function validateRequest(request: SearchRequest): void {
-  if (!isRuntimeSearchRequest(request)) {
-    throw new SearchError("invalid-request", "Search request does not match canonicalSearchParams");
+type SearchAction = ReturnType<typeof actionFor>;
+
+type RequirementCheck = (request: SearchRequest) => string | null;
+
+const ACTION_REQUIREMENTS = new Map<SearchAction, RequirementCheck>([
+  [
+    "search",
+    (request) =>
+      request.query || request.queries?.length ? null : "Search requires query or queries",
+  ],
+  [
+    "image",
+    (request) =>
+      request.imageQuery || request.query ? null : "Image search requires image_query or query",
+  ],
+  [
+    "open",
+    (request) =>
+      request.url || request.reference ? null : "open requires an http(s) URL or owned reference",
+  ],
+  ["click", (request) => (request.reference ? null : "click requires an owned reference")],
+  ["find", (request) => (request.reference ? null : "find requires an owned reference")],
+]);
+
+function validateRequestUrl(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch (cause) {
+    throw new SearchError("invalid-request", "url must be a valid absolute http(s) URL", {
+      cause,
+    });
   }
-  const action = actionFor(request);
-  if (action === "search" && !request.query && !request.queries?.length) {
-    throw new SearchError("invalid-request", "Search requires query or queries");
+  const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+  if (!isHttp || parsed.username || parsed.password) {
+    throw new SearchError(
+      "invalid-request",
+      "url must be an http(s) URL without embedded credentials",
+    );
   }
-  if (action === "image" && !request.imageQuery && !request.query) {
-    throw new SearchError("invalid-request", "Image search requires image_query or query");
-  }
-  if (action === "open" && !request.url && !request.reference) {
-    throw new SearchError("invalid-request", "open requires an http(s) URL or owned reference");
-  }
-  if ((action === "click" || action === "find") && !request.reference) {
-    throw new SearchError("invalid-request", `${action} requires an owned reference`);
-  }
-  if (request.url) {
-    let parsed: URL;
-    try {
-      parsed = new URL(request.url);
-    } catch (cause) {
-      throw new SearchError("invalid-request", "url must be a valid absolute http(s) URL", {
-        cause,
-      });
-    }
-    if (
-      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-      parsed.username ||
-      parsed.password
-    ) {
-      throw new SearchError(
-        "invalid-request",
-        "url must be an http(s) URL without embedded credentials",
-      );
-    }
-  }
-  for (const domain of request.domainFilter ?? []) {
+}
+
+function validateDomainFilter(domains: readonly string[]): void {
+  for (const domain of domains) {
     if (!isValidDomain(domain)) {
       throw new SearchError(
         "invalid-request",
@@ -132,6 +143,17 @@ function validateRequest(request: SearchRequest): void {
       );
     }
   }
+}
+
+function validateRequest(request: SearchRequest): void {
+  if (!isRuntimeSearchRequest(request)) {
+    throw new SearchError("invalid-request", "Search request does not match canonicalSearchParams");
+  }
+  const action = actionFor(request);
+  const missingRequirement = ACTION_REQUIREMENTS.get(action)?.(request);
+  if (missingRequirement) throw new SearchError("invalid-request", missingRequirement);
+  if (request.url) validateRequestUrl(request.url);
+  validateDomainFilter(request.domainFilter ?? []);
   if (request.lineno !== undefined && action !== "open") {
     throw new SearchError("invalid-request", "lineno is only valid for open");
   }
@@ -193,89 +215,59 @@ function defaultFamiliesForScope(scope: SearchScope): SearchProviderFamily[] {
   return [...defaultSearchFamilyOrder, ...customFamilies];
 }
 
+function assertRoutingFamilies(families: readonly SearchProviderFamily[]): void {
+  if (families.length === 0) {
+    throw new SearchError("config", "search routing providers must be non-empty");
+  }
+  for (const family of families) {
+    if (!isValidSearchProviderFamily(family)) {
+      throw new SearchError("config", `Invalid search routing provider family: ${String(family)}`);
+    }
+  }
+}
+
+function routedPlan(routing: SearchRouting): SearchPlan {
+  const configuredPriority = routing.configuredPriority === true;
+  const routed = { fanout: false, explicit: false, implicit: false, configuredPriority };
+  if (routing.targets !== undefined) {
+    assertRoutingFamilies(routing.targets.map((target) => target.family));
+    return {
+      families: routing.targets.map((target) => target.family),
+      targets: [...routing.targets],
+      ...routed,
+    };
+  }
+  assertRoutingFamilies(routing.providers);
+  return { families: [...routing.providers], ...routed };
+}
+
+function automaticPlan(options: SearchOptions, scope: SearchScope): SearchPlan {
+  if (options.routing) return routedPlan(options.routing);
+  return {
+    families: defaultFamiliesForScope(scope),
+    fanout: false,
+    explicit: false,
+    implicit: true,
+    configuredPriority: false,
+  };
+}
+
 function createSearchPlan(
   request: SearchRequest,
   options: SearchOptions,
   scope: SearchScope,
 ): SearchPlan {
-  if (request.provider === undefined || request.provider === "auto") {
-    if (!options.routing) {
-      return {
-        families: defaultFamiliesForScope(scope),
-        fanout: false,
-        explicit: false,
-        implicit: true,
-        configuredPriority: false,
-      };
-    }
-    const configuredPriority = options.routing.configuredPriority === true;
-    if (options.routing.targets !== undefined) {
-      if (options.routing.targets.length === 0) {
-        throw new SearchError("config", "search routing providers must be non-empty");
-      }
-      for (const target of options.routing.targets) {
-        if (!isValidSearchProviderFamily(target.family)) {
-          throw new SearchError(
-            "config",
-            `Invalid search routing provider family: ${String(target.family)}`,
-          );
-        }
-      }
-      return {
-        families: options.routing.targets.map((target) => target.family),
-        targets: [...options.routing.targets],
-        fanout: false,
-        explicit: false,
-        implicit: false,
-        configuredPriority,
-      };
-    }
-    if (options.routing.providers.length === 0) {
-      throw new SearchError("config", "search routing providers must be non-empty");
-    }
-    for (const family of options.routing.providers) {
-      if (!isValidSearchProviderFamily(family)) {
-        throw new SearchError(
-          "config",
-          `Invalid search routing provider family: ${String(family)}`,
-        );
-      }
-    }
-    return {
-      families: [...options.routing.providers],
-      fanout: false,
-      explicit: false,
-      implicit: false,
-      configuredPriority,
-    };
+  const provider = request.provider;
+  if (provider === undefined || provider === "auto") return automaticPlan(options, scope);
+  const explicit = { explicit: true, configuredPriority: false };
+  if (provider === "all") {
+    return { families: defaultFamiliesForScope(scope), fanout: true, implicit: true, ...explicit };
   }
-  if (request.provider === "all") {
-    return {
-      families: defaultFamiliesForScope(scope),
-      fanout: true,
-      explicit: true,
-      implicit: true,
-      configuredPriority: false,
-    };
+  if (Array.isArray(provider)) {
+    if (provider.length === 0) throw new SearchError("config", "provider list must be non-empty");
+    return { families: [...provider], fanout: true, implicit: false, ...explicit };
   }
-  if (Array.isArray(request.provider)) {
-    if (request.provider.length === 0)
-      throw new SearchError("config", "provider list must be non-empty");
-    return {
-      families: [...request.provider],
-      fanout: true,
-      explicit: true,
-      implicit: false,
-      configuredPriority: false,
-    };
-  }
-  return {
-    families: [request.provider],
-    fanout: false,
-    explicit: true,
-    implicit: false,
-    configuredPriority: false,
-  };
+  return { families: [provider], fanout: false, implicit: false, ...explicit };
 }
 
 function candidates(
@@ -332,23 +324,30 @@ function awaitWithAbort<Value>(
     );
     return Promise.reject(interruptionError(attempt, adapter));
   }
-  return new Promise<Value>((resolve, reject) => {
-    const onAbort = () => reject(interruptionError(attempt, adapter));
+  return new Promise<SettledOperation<Value>>((resolve, reject) => {
+    const onAbort = () => {
+      reject(interruptionError(attempt, adapter));
+    };
     attempt.signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {
         attempt.signal.removeEventListener("abort", onAbort);
         if (attempt.signal.aborted) reject(interruptionError(attempt, adapter));
-        else resolve(value);
+        else resolve({ ok: true, value });
       },
-      (cause: Error) => {
+      (cause: unknown) => {
         attempt.signal.removeEventListener("abort", onAbort);
         if (attempt.signal.aborted) reject(interruptionError(attempt, adapter, cause));
-        else reject(cause);
+        else resolve({ ok: false, cause });
       },
     );
+  }).then((settled) => {
+    if (settled.ok) return settled.value;
+    throw settled.cause;
   });
 }
+
+type SettledOperation<Value> = { ok: true; value: Value } | { ok: false; cause: unknown };
 
 function ensureNotInterrupted(attempt: AttemptSignal, adapter: SearchAdapter): void {
   if (attempt.signal.aborted) throw interruptionError(attempt, adapter);
@@ -398,11 +397,15 @@ interface TotalSignal {
 
 function makeTotalSignal(options: SearchOptions): TotalSignal {
   const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(new Error("Search total deadline exceeded")),
-    options.totalDeadlineMs ?? DEFAULT_TOTAL_DEADLINE_MS,
-  );
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
+  const timeout = setTimeout(() => {
+    controller.abort(new Error("Search total deadline exceeded"));
+  }, options.totalDeadlineMs ?? DEFAULT_TOTAL_DEADLINE_MS);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timeout);
+    },
+  };
 }
 
 function ownedReference(
@@ -567,18 +570,150 @@ function resolvedAdapterError(
   return new SearchError(error.kind, error.message, options);
 }
 
-async function attemptAdapter(
-  adapter: SearchAdapter,
-  request: SearchRequest,
+interface AdapterAttempt {
+  adapter: SearchAdapter;
+  request: SearchRequest;
+  invocation: SearchInvocation;
+  options: SearchOptions;
+  attempts: SearchAttemptDiagnostic[];
+  billingState: { attemptedSubscription: boolean };
+  configuredPriority: boolean;
+  generation: number;
+  storedReference: ReturnType<typeof ownedReference>;
+  attemptSignal: ReturnType<typeof createAttemptSignal>;
+  adapterContext: SearchAdapterContext;
+  availability: SearchAvailability | undefined;
+}
+
+function adapterErrorOptions(adapter: SearchAdapter): SearchErrorOptions {
+  return { family: adapter.family, adapterId: adapter.id };
+}
+
+function adapterContextFor(
   invocation: SearchInvocation,
-  options: SearchOptions,
-  totalSignal: AbortSignal,
-  attempts: SearchAttemptDiagnostic[],
-  billingState: { attemptedSubscription: boolean },
-  configuredPriority: boolean,
-  target?: SearchRouteTarget,
+  generation: number,
+  signal: AbortSignal,
+  storedReference: ReturnType<typeof ownedReference>,
+  target: SearchRouteTarget | undefined,
+): SearchAdapterContext {
+  const adapterContext: SearchAdapterContext = { session: invocation.session, generation, signal };
+  if (invocation.context !== undefined) adapterContext.context = invocation.context;
+  if (storedReference) adapterContext.reference = storedReference.nativeReference;
+  if (target?.model !== undefined) adapterContext.targetModel = target.model;
+  if (target?.authProvider !== undefined) adapterContext.targetAuthProvider = target.authProvider;
+  return adapterContext;
+}
+
+function recordUnavailableAdapter(attempt: AdapterAttempt, availability: SearchAvailability): void {
+  const { adapter } = attempt;
+  if (availability.status === "error") {
+    throw new SearchError(
+      "config",
+      availability.reason ?? `Adapter ${adapter.id} availability failed`,
+      adapterErrorOptions(adapter),
+    );
+  }
+  const diagnostic: SearchAttemptDiagnostic = {
+    adapterId: adapter.id,
+    family: adapter.family,
+    transport: availability.transport ?? adapter.transport,
+    outcome: availability.status === "disabled" ? "disabled" : "unavailable",
+  };
+  if (availability.reason !== undefined) diagnostic.reason = availability.reason;
+  attempt.attempts.push(diagnostic);
+}
+
+function blocksBilledApiFallback(attempt: AdapterAttempt, billing: string | undefined): boolean {
+  return (
+    attempt.billingState.attemptedSubscription &&
+    !attempt.options.allowBilledApiFallback &&
+    !attempt.configuredPriority &&
+    billing === "api"
+  );
+}
+
+function numResultsWarnings(adapter: SearchAdapter, request: SearchRequest): string[] {
+  const nonBinding =
+    request.numResults !== undefined &&
+    !request.requiredCapabilities?.includes("numResults") &&
+    adapter.capabilities.constraints?.numResults !== true;
+  return nonBinding ? [`${adapter.id} treats num_results as a non-binding hint`] : [];
+}
+
+async function availableAdapter(attempt: AdapterAttempt): Promise<SearchAvailability> {
+  const { adapter, attemptSignal, invocation } = attempt;
+  ensureNotInterrupted(attemptSignal, adapter);
+  const availability = await awaitWithAbort(
+    adapter.availability(attempt.adapterContext),
+    attemptSignal,
+    adapter,
+  );
+  attempt.availability = availability;
+  assertCurrent(invocation.scope, invocation.session, attempt.generation);
+  if (!isAvailability(availability)) {
+    throw new SearchError(
+      "invalid-response",
+      `Adapter ${adapter.id} returned invalid availability`,
+      adapterErrorOptions(adapter),
+    );
+  }
+  return availability;
+}
+
+async function executeAvailableAdapter(
+  attempt: AdapterAttempt,
 ): Promise<SearchResponse | undefined> {
-  const { scope, session, context } = invocation;
+  const { adapter, attemptSignal, invocation, request, storedReference } = attempt;
+  const availability = await availableAdapter(attempt);
+  if (availability.status !== "available") {
+    recordUnavailableAdapter(attempt, availability);
+    return undefined;
+  }
+  const resolvedBilling = availability.billing ?? adapter.billing;
+  const transport = availability.transport ?? adapter.transport;
+  if (blocksBilledApiFallback(attempt, resolvedBilling)) {
+    attempt.attempts.push({
+      adapterId: adapter.id,
+      family: adapter.family,
+      transport,
+      outcome: "disabled",
+      reason: "billed API fallback is disabled after a subscription attempt",
+    });
+    return undefined;
+  }
+  if (storedReference && storedReference.publicReference.transport !== transport) {
+    throw new SearchError(
+      "stale-context",
+      "Search reference transport no longer matches",
+      adapterErrorOptions(adapter),
+    );
+  }
+  ensureNotInterrupted(attemptSignal, adapter);
+  if (resolvedBilling === "subscription") attempt.billingState.attemptedSubscription = true;
+  const raw = await awaitWithAbort(
+    adapter.execute(normalizeSearchRequest(request), attempt.adapterContext),
+    attemptSignal,
+    adapter,
+  );
+  assertCurrent(invocation.scope, invocation.session, attempt.generation);
+  const warnings = [...(raw.warnings ?? []), ...numResultsWarnings(adapter, request)];
+  return responseFromAdapter(
+    adapter,
+    availability,
+    { ...raw, warnings },
+    invocation.session,
+    attempt.attempts,
+  );
+}
+
+async function attemptAdapter(
+  run: SearchRun,
+  adapter: SearchAdapter,
+  route: FamilyRoute,
+  billingState: BillingState,
+): Promise<SearchResponse | undefined> {
+  const { request, invocation, options, attempts } = run;
+  const { scope, session } = invocation;
   const generation = session.generation;
   const incompatible = incompatibility(adapter, request);
   if (incompatible) {
@@ -594,114 +729,47 @@ async function attemptAdapter(
   const storedReference = ownedReference(session, request);
   if (storedReference && storedReference.publicReference.adapterId !== adapter.id) return undefined;
   if (storedReference && storedReference.publicReference.transport !== adapter.transport) {
-    throw new SearchError("stale-context", "Search reference transport is no longer registered", {
-      family: adapter.family,
-      adapterId: adapter.id,
-    });
+    throw new SearchError(
+      "stale-context",
+      "Search reference transport is no longer registered",
+      adapterErrorOptions(adapter),
+    );
   }
-  const attemptSignal = createAttemptSignal(session, options, totalSignal);
-  const adapterContext: SearchAdapterContext = {
-    session,
+  const attemptSignal = createAttemptSignal(session, options, run.totalSignal);
+  const attempt: AdapterAttempt = {
+    adapter,
+    request,
+    invocation,
+    options,
+    attempts,
+    billingState,
+    configuredPriority: route.configuredPriority,
     generation,
-    signal: attemptSignal.signal,
+    storedReference,
+    attemptSignal,
+    adapterContext: adapterContextFor(
+      invocation,
+      generation,
+      attemptSignal.signal,
+      storedReference,
+      route.target,
+    ),
+    availability: undefined,
   };
-  if (context !== undefined) adapterContext.context = context;
-  if (storedReference) adapterContext.reference = storedReference.nativeReference;
-  if (target?.model !== undefined) adapterContext.targetModel = target.model;
-  if (target?.authProvider !== undefined) adapterContext.targetAuthProvider = target.authProvider;
-  let resolvedAvailability: SearchAvailability | undefined;
   try {
-    ensureNotInterrupted(attemptSignal, adapter);
-    const availability = await awaitWithAbort(
-      adapter.availability(adapterContext),
-      attemptSignal,
-      adapter,
-    );
-    resolvedAvailability = availability;
-    assertCurrent(scope, session, generation);
-    if (!isAvailability(availability)) {
-      throw new SearchError(
-        "invalid-response",
-        `Adapter ${adapter.id} returned invalid availability`,
-        { family: adapter.family, adapterId: adapter.id },
-      );
-    }
-    if (availability.status !== "available") {
-      if (availability.status === "error") {
-        throw new SearchError(
-          "config",
-          availability.reason ?? `Adapter ${adapter.id} availability failed`,
-          {
-            family: adapter.family,
-            adapterId: adapter.id,
-          },
-        );
-      }
-      const diagnostic: SearchAttemptDiagnostic = {
-        adapterId: adapter.id,
-        family: adapter.family,
-        transport: availability.transport ?? adapter.transport,
-        outcome: availability.status === "disabled" ? "disabled" : "unavailable",
-      };
-      if (availability.reason !== undefined) diagnostic.reason = availability.reason;
-      attempts.push(diagnostic);
-      return undefined;
-    }
-    const resolvedBilling = availability.billing ?? adapter.billing;
-    if (
-      billingState.attemptedSubscription &&
-      !options.allowBilledApiFallback &&
-      !configuredPriority &&
-      resolvedBilling === "api"
-    ) {
-      attempts.push({
-        adapterId: adapter.id,
-        family: adapter.family,
-        transport: availability.transport ?? adapter.transport,
-        outcome: "disabled",
-        reason: "billed API fallback is disabled after a subscription attempt",
-      });
-      return undefined;
-    }
-    if (
-      storedReference &&
-      storedReference.publicReference.transport !== (availability.transport ?? adapter.transport)
-    ) {
-      throw new SearchError("stale-context", "Search reference transport no longer matches", {
-        family: adapter.family,
-        adapterId: adapter.id,
-      });
-    }
-    ensureNotInterrupted(attemptSignal, adapter);
-    if (resolvedBilling === "subscription") billingState.attemptedSubscription = true;
-    const raw = await awaitWithAbort(
-      adapter.execute(normalizeSearchRequest(request), adapterContext),
-      attemptSignal,
-      adapter,
-    );
-    assertCurrent(scope, session, generation);
-    const numResultsWarning =
-      request.numResults !== undefined &&
-      !request.requiredCapabilities?.includes("numResults") &&
-      adapter.capabilities.constraints?.numResults !== true
-        ? [`${adapter.id} treats num_results as a non-binding hint`]
-        : [];
-    return responseFromAdapter(
-      adapter,
-      availability,
-      { ...raw, warnings: [...(raw.warnings ?? []), ...numResultsWarning] },
-      session,
-      attempts,
-    );
+    return await executeAvailableAdapter(attempt);
   } catch (cause) {
     if (!session.active || scope.session !== session || scope.generation !== generation) {
       throw new SearchError(
         "stale-context",
         "Search session changed while the adapter was running",
-        { family: adapter.family, adapterId: adapter.id, cause },
+        {
+          ...adapterErrorOptions(adapter),
+          cause,
+        },
       );
     }
-    throw resolvedAdapterError(cause, adapter, resolvedAvailability);
+    throw resolvedAdapterError(cause, adapter, attempt.availability);
   } finally {
     attemptSignal.cleanup();
   }
@@ -730,40 +798,25 @@ function implicitFamilies(
 }
 
 async function searchFamily(
-  family: SearchProviderFamily,
-  request: SearchRequest,
-  invocation: SearchInvocation,
-  options: SearchOptions,
-  totalSignal: AbortSignal,
-  attempts: SearchAttemptDiagnostic[],
-  billingState: { attemptedSubscription: boolean },
-  implicit: boolean,
-  configuredPriority: boolean,
-  target?: SearchRouteTarget,
+  run: SearchRun,
+  route: FamilyRoute,
+  billingState: BillingState,
 ): Promise<SearchResponse> {
-  const familyCandidates = candidates(invocation.scope, [family], implicit);
+  const { family, configuredPriority } = route;
+  const { invocation } = run;
+  const familyCandidates = candidates(invocation.scope, [family], run.implicit);
   if (familyCandidates.length === 0)
     throw new SearchRouteMiss(family, `No ${family} search adapter is registered`);
-  const allowed = retryKinds(options, configuredPriority);
+  const allowed = retryKinds(run.options, configuredPriority);
   let lastError: SearchError | undefined;
   for (const adapter of familyCandidates) {
     try {
-      const response = await attemptAdapter(
-        adapter,
-        request,
-        invocation,
-        options,
-        totalSignal,
-        attempts,
-        billingState,
-        configuredPriority,
-        target,
-      );
+      const response = await attemptAdapter(run, adapter, route, billingState);
       assertCurrent(invocation.scope, invocation.session, invocation.session.generation);
       if (response) return response;
     } catch (cause) {
       const error = normalizeError(cause, adapter);
-      attempts.push({
+      run.attempts.push({
         adapterId: adapter.id,
         family,
         transport: error.transport ?? adapter.transport,
@@ -777,6 +830,115 @@ async function searchFamily(
   }
   if (lastError) throw lastError;
   throw new SearchRouteMiss(family, `No compatible available ${family} search transport`);
+}
+
+type BillingState = { attemptedSubscription: boolean };
+
+interface FamilyRoute {
+  readonly family: SearchProviderFamily;
+  readonly configuredPriority: boolean;
+  readonly target?: SearchRouteTarget;
+}
+
+interface SearchRun {
+  request: SearchRequest;
+  invocation: SearchInvocation;
+  options: SearchOptions;
+  totalSignal: AbortSignal;
+  attempts: SearchAttemptDiagnostic[];
+  implicit: boolean;
+  generation: number;
+}
+
+interface FanoutFailure {
+  provider: SearchProviderFamily;
+  error: string;
+  kind: SearchErrorKind;
+}
+
+function isFatalFanoutError(error: SearchError): boolean {
+  return (
+    error.kind === "cancelled" ||
+    error.kind === "stale-context" ||
+    (error.kind === "deadline" && error.deadlineKind !== "attempt")
+  );
+}
+
+function searchFamilyOnce(run: SearchRun, family: SearchProviderFamily): Promise<SearchResponse> {
+  return searchFamily(run, { family, configuredPriority: false }, { attemptedSubscription: false });
+}
+
+async function searchFanoutFamily(
+  run: SearchRun,
+  family: SearchProviderFamily,
+): Promise<{ response: SearchResponse } | { failure: FanoutFailure }> {
+  try {
+    const response = await searchFamilyOnce(run, family);
+    assertCurrent(run.invocation.scope, run.invocation.session, run.generation);
+    return { response };
+  } catch (cause) {
+    const error = normalizeError(cause);
+    if (isFatalFanoutError(error)) throw error;
+    return { failure: { provider: family, error: error.message, kind: error.kind } };
+  }
+}
+
+async function searchFanout(
+  run: SearchRun,
+  families: readonly SearchProviderFamily[],
+): Promise<SearchResponse> {
+  const responses: SearchResponse[] = [];
+  const failures: FanoutFailure[] = [];
+  for (const family of families) {
+    const outcome = await searchFanoutFamily(run, family);
+    if ("response" in outcome) responses.push(outcome.response);
+    else failures.push(outcome.failure);
+  }
+  if (responses.length === 0) {
+    const summary = failures.map((failure) => `${failure.provider}: ${failure.error}`).join("; ");
+    throw new SearchError("config", `No selected search provider succeeded: ${summary}`);
+  }
+  return combineResponses(responses, failures, run.attempts);
+}
+
+function searchExplicitFamily(
+  run: SearchRun,
+  families: readonly SearchProviderFamily[],
+): Promise<SearchResponse> {
+  const family = families[0];
+  if (!family) throw new SearchError("config", "provider selection must be non-empty");
+  return searchFamilyOnce(run, family);
+}
+
+async function searchRoutedFamilies(
+  run: SearchRun,
+  plan: SearchPlan,
+  families: readonly SearchProviderFamily[],
+): Promise<SearchResponse> {
+  const { configuredPriority } = plan;
+  const billingState: BillingState = { attemptedSubscription: false };
+  let substantiveError: SearchError | undefined;
+  let routeMiss: SearchError | undefined;
+  const routeTargets: readonly SearchRouteTarget[] =
+    plan.targets ?? families.map((family) => ({ family }));
+  const allowed = retryKinds(run.options, configuredPriority);
+  for (const target of routeTargets) {
+    try {
+      const route: FamilyRoute = { family: target.family, configuredPriority, target };
+      return await searchFamily(run, route, billingState);
+    } catch (cause) {
+      const error = normalizeError(cause);
+      if (error instanceof SearchRouteMiss) {
+        routeMiss = error;
+        continue;
+      }
+      substantiveError ??= error;
+      if (!shouldFallback(error, allowed, configuredPriority)) throw error;
+    }
+  }
+  throw (
+    substantiveError ?? routeMiss ?? new SearchError("config", "No search adapter is available")
+  );
 }
 
 export async function search(
@@ -794,101 +956,22 @@ export async function search(
       request,
       invocation,
     );
-    const { fanout, implicit } = plan;
-    const { configuredPriority } = plan;
+    const { implicit } = plan;
     const families = implicit
       ? implicitFamilies(invocation.scope, plan.families, attempts)
       : plan.families;
-    if (fanout) {
-      const responses: SearchResponse[] = [];
-      const failures: Array<{
-        provider: SearchProviderFamily;
-        error: string;
-        kind: SearchErrorKind;
-      }> = [];
-      for (const family of families) {
-        try {
-          responses.push(
-            await searchFamily(
-              family,
-              request,
-              invocation,
-              options,
-              total.signal,
-              attempts,
-              { attemptedSubscription: false },
-              implicit,
-              false,
-            ),
-          );
-          assertCurrent(invocation.scope, invocation.session, generation);
-        } catch (cause) {
-          const error = normalizeError(cause);
-          if (
-            error.kind === "cancelled" ||
-            error.kind === "stale-context" ||
-            (error.kind === "deadline" && error.deadlineKind !== "attempt")
-          )
-            throw error;
-          failures.push({ provider: family, error: error.message, kind: error.kind });
-        }
-      }
-      if (responses.length === 0) {
-        throw new SearchError(
-          "config",
-          `No selected search provider succeeded: ${failures.map((failure) => `${failure.provider}: ${failure.error}`).join("; ")}`,
-        );
-      }
-      return combineResponses(responses, failures, attempts);
-    }
-    if (plan.explicit) {
-      const family = families[0];
-      if (!family) throw new SearchError("config", "provider selection must be non-empty");
-      return await searchFamily(
-        family,
-        request,
-        invocation,
-        options,
-        total.signal,
-        attempts,
-        { attemptedSubscription: false },
-        implicit,
-        false,
-      );
-    }
-    const billingState = { attemptedSubscription: false };
-    let substantiveError: SearchError | undefined;
-    let routeMiss: SearchError | undefined;
-    const routeTargets: readonly SearchRouteTarget[] =
-      plan.targets ?? families.map((family) => ({ family }));
-    const allowed = retryKinds(options, configuredPriority);
-    for (const target of routeTargets) {
-      try {
-        return await searchFamily(
-          target.family,
-          request,
-          invocation,
-          options,
-          total.signal,
-          attempts,
-          billingState,
-          implicit,
-          configuredPriority,
-          target,
-        );
-      } catch (cause) {
-        const error = normalizeError(cause);
-        if (error instanceof SearchRouteMiss) {
-          routeMiss = error;
-          continue;
-        }
-        substantiveError ??= error;
-        if (!shouldFallback(error, allowed, configuredPriority)) throw error;
-      }
-    }
-    throw (
-      substantiveError ?? routeMiss ?? new SearchError("config", "No search adapter is available")
-    );
+    const run: SearchRun = {
+      request,
+      invocation,
+      options,
+      totalSignal: total.signal,
+      attempts,
+      implicit,
+      generation,
+    };
+    if (plan.fanout) return await searchFanout(run, families);
+    if (plan.explicit) return await searchExplicitFamily(run, families);
+    return await searchRoutedFamilies(run, plan, families);
   } catch (cause) {
     throw errorWithAttempts(normalizeError(cause), attempts);
   } finally {

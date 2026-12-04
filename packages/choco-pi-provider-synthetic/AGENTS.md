@@ -5,7 +5,7 @@ Pi extension providing models available through the Synthetic provider.
 ## Stack
 
 - TypeScript (strict mode)
-- pnpm 12.21.0, pinned with Node.js by the root `mise.toml`
+- pnpm and Node.js, both pinned by the root `mise.toml`
 - oxlint for linting and oxfmt for formatting, using the choco-pi root configs
 - Changesets for versioning
 - Vitest for testing
@@ -65,7 +65,10 @@ src/
     quota-store.test.ts         # Tests
     quota-warnings.ts           # Pi-agnostic transition-based warning evaluator
     quota-warnings.test.ts      # Tests
-  config.ts                     # Feature settings, /synthetic:settings command, config migrations
+  config.ts                     # Settings schema, defaults, resolved config, config events
+  config-state.ts               # Process-wide resolved config slot shared by the extensions
+  settings-store.ts             # settings.json -> chocoPi.synthetic loader/writer, legacy migration, project-file notice
+  preferences-section.ts        # Synthetic section in the /preferences Model → Providers submenu
   types/
     quotas.ts                   # Quotas API types, event constants, parseQuotaHeader
     quotas.test.ts              # Tests
@@ -80,6 +83,8 @@ src/
 
 ## Conventions
 
+- Settings live only in the agent directory's `settings.json` under `chocoPi.synthetic`, read and written through `@choco-pi/shared/agent-settings`; users change them in `/preferences` → **Model** → **Providers** → **Synthetic** (shortcut `/preferences providers`; there is no separate settings command). The provider publishes the section through `globalThis[Symbol.for("choco-pi.synthetic-preferences-provider")]`. The legacy `<agentDir>/extensions/synthetic.json` is migrated once; a project `.pi/extensions/synthetic.json` is never read and only triggers a one-time notice
+- Tests that load an extension or call `ensureSyntheticConfig` must point `PI_CODING_AGENT_DIR` at a temp directory (or publish a config first): loading migrates and writes the real agent directory's `settings.json`
 - Credentials come from Pi's provider auth resolution: `~/.pi/agent/auth.json` (recommended), `SYNTHETIC_API_KEY` environment variable, or the `apiKey: "$SYNTHETIC_API_KEY"` configured on the provider
 - Provider uses OpenAI-compatible API at `https://api.synthetic.new/openai/v1`
 - Non-provider Synthetic endpoints (`/v2/quotas`, `/v2/search`, `/openai/v1/models`) go through `src/client/synthetic-client.ts`
@@ -147,6 +152,8 @@ The `syn:large:text`, `syn:small:text`, `syn:large:vision`, and `syn:small:visio
 ## Versioning
 
 Uses changesets. Run `pnpm changeset` before committing user-facing changes.
+
+`pnpm version` runs `changeset version`, which exits 1 when `.changeset/` holds no pending changesets (Changesets 3); an empty queue is not an error to suppress.
 
 - `patch`: bug fixes, model updates
 - `minor`: new models, features

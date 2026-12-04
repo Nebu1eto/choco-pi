@@ -46,97 +46,110 @@ function replaceOnce(content: string, oldText: string, newText: string): Replace
   };
 }
 
-export async function applyPartiallyApplicableEdits(args: {
+interface PartialEditApplyArgs {
   filePath: string;
   edits: PartiallyApplicableEdit[];
   afterWrite?: () => Promise<string | undefined>;
   summary?: ReadGuardEditBatchSummary;
   correlationId?: string;
-}): Promise<PartialEditApplyResult> {
-  const startedAt = Date.now();
-  const raw = fs.readFileSync(args.filePath, "utf-8");
-  const ending = detectLineEnding(raw);
-  let content = normalizeToLF(raw);
-  const applied: number[] = [];
-  const skipped: number[] = [];
+}
 
-  for (const edit of args.edits) {
+interface ReplaceOnceOutcome {
+  content: string;
+  applied: number[];
+  skipped: number[];
+}
+
+interface PostEditOutcome {
+  postEditOutput: string | undefined;
+  postEditStatus: ReadGuardEditBatchSummary["postEditStatus"];
+}
+
+function replaceEachOnce(content: string, edits: PartiallyApplicableEdit[]): ReplaceOnceOutcome {
+  const outcome: ReplaceOnceOutcome = { content, applied: [], skipped: [] };
+  for (const edit of edits) {
     const oldText = normalizeToLF(edit.oldText);
     const newText = normalizeToLF(edit.newText ?? "");
-    const replaced = replaceOnce(content, oldText, newText);
+    const replaced = replaceOnce(outcome.content, oldText, newText);
     if (!replaced.changed) {
-      skipped.push(edit.originalIndex);
+      outcome.skipped.push(edit.originalIndex);
       continue;
     }
-    content = replaced.content;
-    applied.push(edit.originalIndex);
+    outcome.content = replaced.content;
+    outcome.applied.push(edit.originalIndex);
   }
+  return outcome;
+}
 
-  let commitStatus: ReadGuardEditBatchSummary["commitStatus"] =
-    applied.length > 0 ? "committed" : "no_changes";
+function requestedEditIndexes(edits: PartiallyApplicableEdit[]): number[] {
+  return boundedEditIndexes(edits.slice(0, 100).map((edit) => edit.originalIndex));
+}
+
+function wantsBatchSummary(args: PartialEditApplyArgs): boolean {
+  return args.summary !== undefined || Boolean(args.correlationId);
+}
+
+function logCommitFailure(args: PartialEditApplyArgs, startedAt: number): void {
+  const summary = createReadGuardEditBatchSummary({
+    ...(args.summary ?? {
+      requestedIndexes: requestedEditIndexes(args.edits),
+      requestedTotal: args.edits.length,
+    }),
+    appliedIndexes: [],
+    appliedTotal: 0,
+    participantIds: args.correlationId ? [args.correlationId] : undefined,
+    participantTotal: args.correlationId ? 1 : undefined,
+    commitStatus: "failed",
+    terminalStatus: "failed",
+    durationMs: Date.now() - startedAt,
+  });
+  logReadGuardEvent({
+    event: "edit_batch_summary",
+    correlationId: args.correlationId,
+    filePath: args.filePath,
+    metadata: { tool: "edit", editBatchSummary: summary },
+  });
+}
+
+async function runPostEdit(
+  args: PartialEditApplyArgs,
+  appliedCount: number,
+): Promise<PostEditOutcome> {
+  if (appliedCount === 0 || !args.afterWrite) {
+    return { postEditOutput: undefined, postEditStatus: "not_run" };
+  }
   try {
-    if (applied.length > 0) {
-      fs.writeFileSync(args.filePath, restoreLineEndings(content, ending), "utf-8");
-    }
+    return { postEditOutput: await args.afterWrite(), postEditStatus: "succeeded" };
   } catch (error) {
-    commitStatus = "failed";
-    if (args.summary || args.correlationId) {
-      const summary = createReadGuardEditBatchSummary({
-        ...(args.summary ?? {
-          requestedIndexes: boundedEditIndexes(
-            args.edits.slice(0, 100).map((edit) => edit.originalIndex),
-          ),
-          requestedTotal: args.edits.length,
-        }),
-        appliedIndexes: [],
-        appliedTotal: 0,
-        participantIds: args.correlationId ? [args.correlationId] : undefined,
-        participantTotal: args.correlationId ? 1 : undefined,
-        commitStatus,
-        terminalStatus: "failed",
-        durationMs: Date.now() - startedAt,
-      });
-      logReadGuardEvent({
-        event: "edit_batch_summary",
-        correlationId: args.correlationId,
-        filePath: args.filePath,
-        metadata: { tool: "edit", editBatchSummary: summary },
-      });
-    }
-    throw error;
+    if (!wantsBatchSummary(args)) throw error;
+    return { postEditOutput: undefined, postEditStatus: "failed" };
   }
+}
 
-  let postEditOutput: string | undefined;
-  let postEditStatus: ReadGuardEditBatchSummary["postEditStatus"] = "not_run";
-  if (applied.length > 0 && args.afterWrite) {
-    try {
-      postEditOutput = await args.afterWrite();
-      postEditStatus = "succeeded";
-    } catch (error) {
-      postEditStatus = "failed";
-      if (!args.summary && !args.correlationId) throw error;
-    }
-  }
-  if (!args.summary && !args.correlationId) {
-    return {
-      appliedCount: applied.length,
-      appliedIndices: formatBoundedEditIndexes(applied),
-      postEditOutput,
-    };
-  }
+function partialTerminalStatus(
+  postEditStatus: ReadGuardEditBatchSummary["postEditStatus"],
+  appliedCount: number,
+): ReadGuardEditBatchSummary["terminalStatus"] {
+  if (postEditStatus === "failed") return "failed";
+  return appliedCount === 0 ? "skipped" : "success";
+}
+
+function partialBatchSummary(
+  args: PartialEditApplyArgs,
+  replaced: ReplaceOnceOutcome,
+  postEditStatus: ReadGuardEditBatchSummary["postEditStatus"],
+  startedAt: number,
+): ReadGuardEditBatchSummary {
+  const { applied, skipped } = replaced;
   const baseSummary =
     args.summary ??
     createReadGuardEditBatchSummary({
-      requestedIndexes: boundedEditIndexes(
-        args.edits.slice(0, 100).map((edit) => edit.originalIndex),
-      ),
+      requestedIndexes: requestedEditIndexes(args.edits),
       requestedTotal: args.edits.length,
-      resolvedIndexes: boundedEditIndexes(
-        args.edits.slice(0, 100).map((edit) => edit.originalIndex),
-      ),
+      resolvedIndexes: requestedEditIndexes(args.edits),
       resolvedTotal: args.edits.length,
     });
-  const summary = createReadGuardEditBatchSummary({
+  return createReadGuardEditBatchSummary({
     ...baseSummary,
     rejectedReasons: [
       ...baseSummary.rejectedReasons,
@@ -154,12 +167,42 @@ export async function applyPartiallyApplicableEdits(args: {
     participantTotal: args.correlationId
       ? baseSummary.participantTotal + 1
       : baseSummary.participantTotal,
-    commitStatus,
+    commitStatus: applied.length > 0 ? "committed" : "no_changes",
     postEditStatus,
-    terminalStatus:
-      postEditStatus === "failed" ? "failed" : applied.length === 0 ? "skipped" : "success",
+    terminalStatus: partialTerminalStatus(postEditStatus, applied.length),
     durationMs: Date.now() - startedAt,
   });
+}
+
+export async function applyPartiallyApplicableEdits(
+  args: PartialEditApplyArgs,
+): Promise<PartialEditApplyResult> {
+  const startedAt = Date.now();
+  const raw = fs.readFileSync(args.filePath, "utf-8");
+  const ending = detectLineEnding(raw);
+  const replaced = replaceEachOnce(normalizeToLF(raw), args.edits);
+  const { applied, skipped } = replaced;
+
+  const commitStatus: ReadGuardEditBatchSummary["commitStatus"] =
+    applied.length > 0 ? "committed" : "no_changes";
+  try {
+    if (applied.length > 0) {
+      fs.writeFileSync(args.filePath, restoreLineEndings(replaced.content, ending), "utf-8");
+    }
+  } catch (error) {
+    if (wantsBatchSummary(args)) logCommitFailure(args, startedAt);
+    throw error;
+  }
+
+  const { postEditOutput, postEditStatus } = await runPostEdit(args, applied.length);
+  if (!wantsBatchSummary(args)) {
+    return {
+      appliedCount: applied.length,
+      appliedIndices: formatBoundedEditIndexes(applied),
+      postEditOutput,
+    };
+  }
+  const summary = partialBatchSummary(args, replaced, postEditStatus, startedAt);
   if (postEditStatus === "failed") {
     logReadGuardEvent({
       event: "edit_post_edit_pipeline_failed",

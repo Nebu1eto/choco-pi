@@ -73,123 +73,145 @@ async function fetchModelIds(
   throw new Error("Anthropic model list exceeded the page limit");
 }
 
-export default function anthropicEntitlement(pi: ExtensionAPI): void {
-  const entitlements = new Map<string, Entitlement>();
-  let installed: Provider | undefined;
-  let registry: ExtensionContext["modelRegistry"] | undefined;
+type ModelAllowance = <M extends { readonly id: string }>(
+  models: readonly M[],
+  credential: Credential | undefined,
+) => readonly M[];
 
-  const republish = (): void => {
-    if (registry === undefined) return;
+function forwardGetter(wrapper: Provider, base: Provider, key: "baseUrl" | "headers"): void {
+  if (!(key in base)) return;
+  Object.defineProperty(wrapper, key, {
+    get: () => base[key],
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function forwardOptionalMethods(wrapper: Provider, base: Provider, allow: ModelAllowance): void {
+  if (base.getAllModels !== undefined) wrapper.getAllModels = base.getAllModels.bind(base);
+  if (base.refreshModels !== undefined) wrapper.refreshModels = base.refreshModels.bind(base);
+  const baseFilterAll = base.filterAllModels?.bind(base);
+  if (baseFilterAll !== undefined) {
+    wrapper.filterAllModels = (models, credential) =>
+      allow(baseFilterAll(models, credential), credential);
+  }
+  if (base.fetchDeferred !== undefined) wrapper.fetchDeferred = base.fetchDeferred.bind(base);
+  if (base.cancelDeferred !== undefined) wrapper.cancelDeferred = base.cancelDeferred.bind(base);
+  if (base.generateImages !== undefined) wrapper.generateImages = base.generateImages.bind(base);
+  if (base.classify !== undefined) wrapper.classify = base.classify.bind(base);
+}
+
+function entitlementGatedProvider(base: Provider, allow: ModelAllowance): Provider {
+  const baseFilter = base.filterModels?.bind(base);
+  const wrapper: Provider = {
+    get id() {
+      return base.id;
+    },
+    get name() {
+      return base.name;
+    },
+    get auth() {
+      return base.auth;
+    },
+    getModels: () => base.getModels(),
+    stream: (model, context, options) => base.stream(model, context, options),
+    streamSimple: (model, context, options) => base.streamSimple(model, context, options),
+    filterModels: (models, credential) =>
+      allow(baseFilter ? baseFilter(models, credential) : models, credential),
+  };
+  forwardGetter(wrapper, base, "baseUrl");
+  forwardGetter(wrapper, base, "headers");
+  forwardOptionalMethods(wrapper, base, allow);
+  Object.setPrototypeOf(wrapper, base);
+  return wrapper;
+}
+
+class AnthropicEntitlements {
+  private readonly pi: ExtensionAPI;
+  private readonly entitlements = new Map<string, Entitlement>();
+  private installed: Provider | undefined;
+  private registry: ExtensionContext["modelRegistry"] | undefined;
+
+  constructor(pi: ExtensionAPI) {
+    this.pi = pi;
+  }
+
+  private republish(): void {
+    if (this.registry === undefined) return;
     let pending: Promise<unknown>;
     try {
-      pending = registry.refresh({ allowNetwork: false, providers: [PROVIDER] });
+      pending = this.registry.refresh({ allowNetwork: false, providers: [PROVIDER] });
     } catch (error) {
       rethrowUnlessStaleContext(error);
       return;
     }
     void pending.catch(rethrowUnlessStaleContext);
-  };
+  }
 
-  const entitledIds = (credential: Credential | undefined): ReadonlySet<string> | undefined => {
-    const key = credentialKey(credential);
-    if (key === undefined || credential === undefined) return undefined;
-    const entry = entitlements.get(key);
-    if (entry?.state === "known") return entry.ids;
-    if (entry?.state === "pending") return undefined;
-    if (entry?.state === "failed" && Date.now() - entry.at < RETRY_AFTER_MS) return undefined;
-    const headers = authHeaders(credential);
-    if (headers === undefined) return undefined;
-    entitlements.set(key, { state: "pending" });
+  private shouldFetch(entry: Entitlement | undefined): boolean {
+    if (entry?.state === "known" || entry?.state === "pending") return false;
+    return !(entry?.state === "failed" && Date.now() - entry.at < RETRY_AFTER_MS);
+  }
+
+  private fetchEntitlement(key: string, headers: Record<string, string>): void {
+    this.entitlements.set(key, { state: "pending" });
     void fetchModelIds(headers, AbortSignal.timeout(FETCH_TIMEOUT_MS)).then(
       (ids) => {
-        entitlements.set(key, { state: "known", ids });
-        if ([...GATED_MODEL_IDS].some((id) => ids.has(id))) republish();
+        this.entitlements.set(key, { state: "known", ids });
+        if ([...GATED_MODEL_IDS].some((id) => ids.has(id))) this.republish();
       },
       () => {
-        entitlements.set(key, { state: "failed", at: Date.now() });
+        this.entitlements.set(key, { state: "failed", at: Date.now() });
       },
     );
-    return undefined;
-  };
+  }
 
-  const allow = <M extends { readonly id: string }>(
-    models: readonly M[],
-    credential: Credential | undefined,
-  ): readonly M[] => {
+  private entitledIds(credential: Credential | undefined): ReadonlySet<string> | undefined {
+    const key = credentialKey(credential);
+    if (key === undefined || credential === undefined) return undefined;
+    const entry = this.entitlements.get(key);
+    if (entry?.state === "known") return entry.ids;
+    if (!this.shouldFetch(entry)) return undefined;
+    const headers = authHeaders(credential);
+    if (headers !== undefined) this.fetchEntitlement(key, headers);
+    return undefined;
+  }
+
+  readonly allow: ModelAllowance = (models, credential) => {
     if (!models.some((model) => GATED_MODEL_IDS.has(model.id))) return models;
-    const ids = entitledIds(credential);
+    const ids = this.entitledIds(credential);
     return models.filter((model) => !GATED_MODEL_IDS.has(model.id) || ids?.has(model.id) === true);
   };
 
-  const wrap = (base: Provider): Provider => {
-    const baseFilter = base.filterModels?.bind(base);
-    const wrapper: Provider = {
-      get id() {
-        return base.id;
-      },
-      get name() {
-        return base.name;
-      },
-      get auth() {
-        return base.auth;
-      },
-      getModels: () => base.getModels(),
-      stream: (model, context, options) => base.stream(model, context, options),
-      streamSimple: (model, context, options) => base.streamSimple(model, context, options),
-      filterModels: (models, credential) =>
-        allow(baseFilter ? baseFilter(models, credential) : models, credential),
-    };
-    if ("baseUrl" in base) {
-      Object.defineProperty(wrapper, "baseUrl", {
-        get: () => base.baseUrl,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    if ("headers" in base) {
-      Object.defineProperty(wrapper, "headers", {
-        get: () => base.headers,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    if (base.getAllModels !== undefined) wrapper.getAllModels = base.getAllModels.bind(base);
-    if (base.refreshModels !== undefined) wrapper.refreshModels = base.refreshModels.bind(base);
-    const baseFilterAll = base.filterAllModels?.bind(base);
-    if (baseFilterAll !== undefined) {
-      wrapper.filterAllModels = (models, credential) =>
-        allow(baseFilterAll(models, credential), credential);
-    }
-    if (base.fetchDeferred !== undefined) wrapper.fetchDeferred = base.fetchDeferred.bind(base);
-    if (base.cancelDeferred !== undefined) wrapper.cancelDeferred = base.cancelDeferred.bind(base);
-    if (base.generateImages !== undefined) wrapper.generateImages = base.generateImages.bind(base);
-    if (base.classify !== undefined) wrapper.classify = base.classify.bind(base);
-    Object.setPrototypeOf(wrapper, base);
-    return wrapper;
-  };
+  private inChain(native: Provider | undefined): boolean {
+    const installed = this.installed;
+    return (
+      installed !== undefined &&
+      native !== undefined &&
+      (native === installed || Object.prototype.isPrototypeOf.call(installed, native))
+    );
+  }
 
-  const inChain = (native: Provider | undefined): boolean =>
-    installed !== undefined &&
-    native !== undefined &&
-    (native === installed || Object.prototype.isPrototypeOf.call(installed, native));
-
-  const ensure = (ctx: ExtensionContext): void => {
+  ensure(ctx: ExtensionContext): void {
     const current = ctx.modelRegistry;
-    registry = current;
-    if (inChain(current.getRegisteredNativeProvider(PROVIDER))) return;
+    this.registry = current;
+    if (this.inChain(current.getRegisteredNativeProvider(PROVIDER))) return;
     const base = current.getProvider(PROVIDER);
     if (base === undefined) return;
-    installed = wrap(base);
-    pi.registerProvider(installed);
-  };
+    this.installed = entitlementGatedProvider(base, this.allow);
+    this.pi.registerProvider(this.installed);
+  }
+}
 
+export default function anthropicEntitlement(pi: ExtensionAPI): void {
+  const entitlements = new AnthropicEntitlements(pi);
   pi.on("session_start", (_event, ctx) => {
-    ensure(ctx);
+    entitlements.ensure(ctx);
   });
   pi.on("model_select", (_event, ctx) => {
-    ensure(ctx);
+    entitlements.ensure(ctx);
   });
   pi.on("before_agent_start", (_event, ctx) => {
-    ensure(ctx);
+    entitlements.ensure(ctx);
   });
 }

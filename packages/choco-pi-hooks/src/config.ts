@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { HookSource, HooksConfiguration, SettingsWithHooks } from "./types.ts";
+import type { HookGroup, HookSource, HooksConfiguration, SettingsWithHooks } from "./types.ts";
 
 export interface LoadHooksOptions {
   cwd: string;
@@ -53,7 +53,7 @@ function readSettings(file: string): SettingsWithHooks | undefined {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!(parsed instanceof Object) || Array.isArray(parsed)) return undefined;
     // SAFETY: JSON parsing and the non-array object check establish the settings property bag boundary.
-    return parsed as SettingsWithHooks;
+    return parsed;
   } catch {
     return undefined;
   }
@@ -119,12 +119,10 @@ export function loadHookSources(options: LoadHooksOptions): LoadedHookSources {
 }
 
 export function mergeHooks(sources: HookSource[]): HooksConfiguration {
-  const merged: HooksConfiguration = {};
+  const merged: Record<string, HookGroup[]> = {};
   for (const sourceItem of sources) {
     for (const [event, groups] of Object.entries(sourceItem.hooks)) {
-      // SAFETY: Every source hook key originates from a HooksConfiguration settings object.
-      const key = event as keyof HooksConfiguration;
-      merged[key] = [...(merged[key] ?? []), ...(groups ?? [])];
+      merged[event] = [...(merged[event] ?? []), ...(groups ?? [])];
     }
   }
   return merged;

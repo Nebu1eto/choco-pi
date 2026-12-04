@@ -3,6 +3,7 @@ import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ProviderUsageSnapshot } from "../profile/extensions/provider-usage.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { hasFunctions } from "./helpers/runtime-load.ts";
 import {
   CODEX_USAGE_LIMIT_ENTRY,
   getUsageLimitPolicy,
@@ -87,7 +88,9 @@ class Gate {
     this.held = new Promise<void>((resolve) => {
       this.open = resolve;
     });
-    return () => this.release();
+    return () => {
+      this.release();
+    };
   }
 
   release(): void {
@@ -128,15 +131,12 @@ class Harness implements UsageLimitHost<ModelStub, HarnessContext> {
   idle = true;
   clock = T0;
   thinking: ThinkingLevel = "medium";
+  afterPreferenceRead: (() => void) | undefined;
   private ids = 0;
 
   readonly events = {
     emit: (_channel: string, payload: RuntimeValue): void => {
-      if (
-        payload instanceof Object &&
-        "respond" in payload &&
-        payload.respond instanceof Function
-      ) {
+      if (hasFunctions(payload, ["respond"])) {
         payload.respond(this.synthetic);
       }
     },
@@ -217,7 +217,11 @@ class Harness implements UsageLimitHost<ModelStub, HarnessContext> {
       createId: () => `rec-${++this.ids}`,
       readPreference: async () => {
         await this.preferenceGate.wait();
-        return this.nextPreference();
+        const preference = this.nextPreference();
+        const afterRead = this.afterPreferenceRead;
+        this.afterPreferenceRead = undefined;
+        afterRead?.();
+        return preference;
       },
       createPolicy: ({ ctx: _ctx, ...options }) =>
         createUsageLimitPolicy({
@@ -234,9 +238,9 @@ class Harness implements UsageLimitHost<ModelStub, HarnessContext> {
         this.goalOwners.push(owner);
         return this.goal;
       },
-      lookupAccountId: async (_ctx, provider) => {
+      lookupAccountId: (_ctx, provider) => {
         this.accountLookups.push(provider);
-        return this.accountIds.get(provider);
+        return Promise.resolve(this.accountIds.get(provider));
       },
       onPreferenceChange: (listener) => {
         this.preferenceListeners.add(listener);
@@ -612,91 +616,46 @@ function pendingEntry(recoveryId: string, resetAt: number): UsageLimitPendingEnt
   };
 }
 
+async function replayedAutoResume(
+  reason: Parameters<Harness["start"]>[0],
+  entries: readonly SessionEntry[],
+): Promise<Harness> {
+  const harness = new Harness();
+  harness.preferences = ["auto-resume"];
+  harness.register();
+  harness.branch.push(...entries);
+  await harness.start(reason);
+  return harness;
+}
+
+function pendingCustom(id: string, recoveryId: string, resetAt: number): SessionEntry {
+  return customEntry(id, USAGE_LIMIT_PENDING_ENTRY, pendingEntry(recoveryId, resetAt));
+}
+
+function resolvedCustom(id: string, recoveryId: string, outcome: string): SessionEntry {
+  return customEntry(id, USAGE_LIMIT_RESOLVED_ENTRY, { recoveryId, outcome });
+}
+
 test("replay re-arms only an unresolved pending entry; a passed reset re-checks after the grace", async () => {
-  const replayed = new Harness();
-  replayed.preferences = ["auto-resume"];
-  replayed.register();
-  replayed.branch.push(
-    {
-      type: "custom",
-      id: "p1",
-      parentId: null,
-      timestamp: "",
-      customType: USAGE_LIMIT_PENDING_ENTRY,
-      data: pendingEntry("old", T0 + HOUR_MS),
-    },
-    {
-      type: "custom",
-      id: "r1",
-      parentId: null,
-      timestamp: "",
-      customType: USAGE_LIMIT_RESOLVED_ENTRY,
-      data: { recoveryId: "old", outcome: "cancelled" },
-    },
-    {
-      type: "custom",
-      id: "p2",
-      parentId: null,
-      timestamp: "",
-      customType: USAGE_LIMIT_PENDING_ENTRY,
-      data: pendingEntry("live", T0 + HOUR_MS),
-    },
-  );
-  await replayed.start("startup");
+  const replayed = await replayedAutoResume("startup", [
+    pendingCustom("p1", "old", T0 + HOUR_MS),
+    resolvedCustom("r1", "old", "cancelled"),
+    pendingCustom("p2", "live", T0 + HOUR_MS),
+  ]);
   assert.equal(replayed.liveTimers.length, 1);
   assert.equal(replayed.liveTimers[0]?.at, T0 + HOUR_MS + RESET_MARGIN_MS);
 
-  const past = new Harness();
-  past.preferences = ["auto-resume"];
-  past.register();
-  past.branch.push({
-    type: "custom",
-    id: "p1",
-    parentId: null,
-    timestamp: "",
-    customType: USAGE_LIMIT_PENDING_ENTRY,
-    data: pendingEntry("stale", T0 - 1),
-  });
-  await past.start("resume");
+  const past = await replayedAutoResume("resume", [pendingCustom("p1", "stale", T0 - 1)]);
   assert.equal(past.liveTimers.length, 1, "a passed reset is re-checked, not skipped");
   assert.equal(past.liveTimers[0]?.delay, REPLAY_GRACE_MS);
 
-  const resolvedOnly = new Harness();
-  resolvedOnly.preferences = ["auto-resume"];
-  resolvedOnly.register();
-  resolvedOnly.branch.push(
-    {
-      type: "custom",
-      id: "p1",
-      parentId: null,
-      timestamp: "",
-      customType: USAGE_LIMIT_PENDING_ENTRY,
-      data: pendingEntry("done", T0 + HOUR_MS),
-    },
-    {
-      type: "custom",
-      id: "r1",
-      parentId: null,
-      timestamp: "",
-      customType: USAGE_LIMIT_RESOLVED_ENTRY,
-      data: { recoveryId: "done", outcome: "continued" },
-    },
-  );
-  await resolvedOnly.start("startup");
+  const resolvedOnly = await replayedAutoResume("startup", [
+    pendingCustom("p1", "done", T0 + HOUR_MS),
+    resolvedCustom("r1", "done", "continued"),
+  ]);
   assert.equal(resolvedOnly.liveTimers.length, 0);
 
-  const freshSession = new Harness();
-  freshSession.preferences = ["auto-resume"];
-  freshSession.register();
-  freshSession.branch.push({
-    type: "custom",
-    id: "p1",
-    parentId: null,
-    timestamp: "",
-    customType: USAGE_LIMIT_PENDING_ENTRY,
-    data: pendingEntry("new", T0 + HOUR_MS),
-  });
-  await freshSession.start("new");
+  const freshSession = await replayedAutoResume("new", [pendingCustom("p1", "new", T0 + HOUR_MS)]);
   assert.equal(freshSession.liveTimers.length, 0, "only startup/reload/resume replay");
   await freshSession.start("fork");
   assert.equal(freshSession.liveTimers.length, 0, "a fork does not replay");
@@ -1370,4 +1329,47 @@ test("a successful turn that started after a closure reopens the provider", asyn
   harness.pushAssistant("anthropic", "claude-opus-5-5");
   await harness.settle();
   assert.equal(policy?.isClosed("anthropic", "default", T0 + 2_000), false);
+});
+
+function afterMicrotasks(depth: number, run: () => void): void {
+  queueMicrotask(
+    depth === 0
+      ? run
+      : () => {
+          afterMicrotasks(depth - 1, run);
+        },
+  );
+}
+
+test("a shutdown while an armed settle resumes never reopens the closed provider", async () => {
+  for (let depth = 0; depth < 12; depth += 1) {
+    const sessionId = `settle-gap-${depth}`;
+    const harness = await started((h) => {
+      h.preferences = ["auto-resume"];
+      h.sessionId = sessionId;
+    });
+    harness.snapshot = exhausted(T0 + HOUR_MS, T0);
+    harness.pushAssistant("anthropic", "claude-opus-5-5", ANTHROPIC_429);
+    await harness.settle();
+    const policy = getUsageLimitPolicy(sessionId);
+    assert.equal(harness.pending().length, 1, "the limit armed a recovery");
+    harness.pushAssistant("anthropic", "claude-opus-5-5");
+    harness.preferences = ["auto-resume"];
+    let closedAtShutdown = false;
+    harness.afterPreferenceRead = () => {
+      afterMicrotasks(depth, () => {
+        closedAtShutdown = policy?.isClosed("anthropic", "default", T0 + 1) ?? false;
+        void harness.shutdown("quit");
+      });
+    };
+    await harness.settle();
+    await harness.flush();
+    if (closedAtShutdown) {
+      assert.equal(
+        policy?.isClosed("anthropic", "default", T0 + 1),
+        true,
+        `a settle invalidated ${depth} microtasks after its preference read reopened the provider`,
+      );
+    }
+  }
 });

@@ -10,7 +10,11 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import {
+  makeExtensionContext,
+  makeExtensionUIContext,
+} from "../../../tests/helpers/host-fixtures.ts";
+import { makeToolInfo } from "./host-fixtures.ts";
 import { loadExtensionFromFactory } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
 import { createNestedTools } from "../src/adapter/code-mode.ts";
 import {
@@ -21,7 +25,7 @@ import {
 import { registerStandaloneCodeMode, type StandaloneCodeMode } from "../src/standalone.ts";
 
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-standalone-host-selection-"));
-process.env["PI_CODING_AGENT_DIR"] = agentDir;
+process.env.PI_CODING_AGENT_DIR = agentDir;
 test.after(() => rm(agentDir, { recursive: true, force: true }));
 
 const REGISTERED_TOOLS = [
@@ -51,14 +55,14 @@ interface Harness {
 function contextWithNotifications(notifications: Notification[]): ExtensionContext {
   const model = getBuiltinModels("anthropic")[0];
   if (!model) throw new Error("no builtin anthropic model");
-  return reinterpretHostValue<ExtensionContext>({
+  return makeExtensionContext({
     model,
     hasUI: true,
-    ui: {
-      notify: (message: string, level?: string) => {
+    ui: makeExtensionUIContext({
+      notify: (message, level) => {
         notifications.push({ message, level });
       },
-    },
+    }),
   });
 }
 
@@ -79,10 +83,7 @@ async function harness(initialActive: string[]): Promise<Harness> {
   runtime.setActiveTools = (names: string[]) => {
     active = [...names];
   };
-  runtime.getAllTools = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getAllTools"]>>(
-      REGISTERED_TOOLS.map((name) => ({ name })),
-    );
+  runtime.getAllTools = () => REGISTERED_TOOLS.map((name) => makeToolInfo(name));
   const source = {
     getActiveTools: () => [...active],
     getAllTools: () => REGISTERED_TOOLS.map((name) => ({ name })),

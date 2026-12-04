@@ -11,7 +11,7 @@ for (const mode of ["steering", "async"] as const) {
     let executions = 0;
     const host = await createPrototypeHost({
       mode,
-      connect: async () => server.transport,
+      connect: () => Promise.resolve(server.transport),
       onCreated() {
         if (mode === "steering" && !steer) {
           steer = host.session.prompt("Change direction", { streamingBehavior: "steer" });
@@ -30,11 +30,7 @@ for (const mode of ["steering", "async"] as const) {
       await steer;
       const output = host.session.messages.at(-1);
       assert.equal(output?.role, "assistant");
-      assert.equal(
-        output?.role === "assistant" && output.stopReason,
-        "stop",
-        JSON.stringify(output),
-      );
+      assert.equal(output.stopReason, "stop", JSON.stringify(output));
       assert.equal(executions, 0);
       assert.ok(
         trace.includes(

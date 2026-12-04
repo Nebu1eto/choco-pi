@@ -97,36 +97,53 @@ function flagsFor(command: string): readonly string[] | undefined {
   }
 }
 
-export function parseArgs(argv: readonly string[]): Args {
-  const [command, ...rest] = argv;
-  if (command === undefined || command === "help" || command === "--help" || command === "-h") {
-    return { command: "help" };
+type ParsedFlags = { values: Map<string, string>; files: string[] | undefined };
+
+const HELP_COMMANDS: ReadonlySet<string> = new Set(["help", "--help", "-h"]);
+
+function readFileList(rest: readonly string[], flagIndex: number): string[] {
+  const files: string[] = [];
+  for (let i = flagIndex + 1; i < rest.length && !(rest[i] ?? "").startsWith("--"); i += 1) {
+    files.push(rest[i] ?? "");
   }
+  if (files.length === 0) throw new UsageError("--files needs at least one path");
+  return files;
+}
+
+function setFlagValue(values: Map<string, string>, flag: string, value: string | undefined): void {
+  if (value === undefined || value.startsWith("--")) throw new UsageError(`${flag} needs a value`);
+  if (values.has(flag)) throw new UsageError(`${flag} given twice`);
+  values.set(flag, value);
+}
+
+function readFlags(rest: readonly string[], flags: readonly string[]): ParsedFlags {
   const values = new Map<string, string>();
   let files: string[] | undefined;
-  const flags = flagsFor(command);
-  if (flags === undefined) throw new UsageError(`unknown command "${command}"`);
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     if (flag === undefined || !flags.includes(flag))
       throw new UsageError(`unexpected argument "${flag ?? ""}"`);
     if (flag === "--files") {
       if (files !== undefined) throw new UsageError("--files given twice");
-      files = [];
-      while (i + 1 < rest.length && !(rest[i + 1] ?? "").startsWith("--")) {
-        i += 1;
-        files.push(rest[i] ?? "");
-      }
-      if (files.length === 0) throw new UsageError("--files needs at least one path");
+      files = readFileList(rest, i);
+      i += files.length;
       continue;
     }
-    const value = rest[i + 1];
-    if (value === undefined || value.startsWith("--"))
-      throw new UsageError(`${flag} needs a value`);
-    if (values.has(flag)) throw new UsageError(`${flag} given twice`);
-    values.set(flag, value);
+    setFlagValue(values, flag, rest[i + 1]);
     i += 1;
   }
+  return { values, files };
+}
+
+export function parseArgs(argv: readonly string[]): Args {
+  const [command, ...rest] = argv;
+  if (command === undefined || HELP_COMMANDS.has(command)) return { command: "help" };
+  const flags = flagsFor(command);
+  if (flags === undefined) throw new UsageError(`unknown command "${command}"`);
+  return commandArgs(command, readFlags(rest, flags));
+}
+
+function commandArgs(command: string, { values, files }: ParsedFlags): Args {
   const root = values.get("--root");
   if (command === "check") return { command, root };
   if (command === "affected") {

@@ -39,6 +39,7 @@ import {
   isCallable,
   isNumber,
   isString,
+  isRuntimeArray,
 } from "./runtime-values.ts";
 import {
   EDITOR_ACCENT_FALLBACK,
@@ -86,6 +87,19 @@ type AutocompleteEditorInternals = {
   autocompleteList?: AutocompleteListInternals;
   isShowingAutocomplete?: () => boolean;
 };
+
+function hasRenderMethod(value: BoundaryValue): boolean {
+  return value instanceof Object && "render" in value && isCallable(value.render);
+}
+
+function isAutocompleteEditorInternals(value: BoundaryValue): value is AutocompleteEditorInternals {
+  if (!(value instanceof Object)) return false;
+  const list = "autocompleteList" in value ? value.autocompleteList : undefined;
+  const showing = "isShowingAutocomplete" in value ? value.isShowingAutocomplete : undefined;
+  return (
+    (list === undefined || hasRenderMethod(list)) && (showing === undefined || isCallable(showing))
+  );
+}
 
 type AutocompleteCapture = {
   compatible: boolean;
@@ -225,13 +239,18 @@ export function editorMouseEvent(
   };
 }
 
+function mouseTarget(event: TuiMouseEvent, frame: MouseFrame): TuiMouseEvent | undefined {
+  if (frame === "base") return event;
+  if (frame === "opaque") return undefined;
+  return editorMouseEvent(event, frame);
+}
+
 function frameMouse(
   event: TuiMouseEvent,
   frame: MouseFrame,
   base: (event: TuiMouseEvent) => TuiMouseEventResult | undefined,
 ): TuiMouseEventResult | undefined {
-  const target =
-    frame === "base" ? event : frame === "opaque" ? undefined : editorMouseEvent(event, frame);
+  const target = mouseTarget(event, frame);
   const result = target ? base(target) : undefined;
   if (result) return result;
   return event.type === "click" && event.button === "left"
@@ -256,12 +275,11 @@ type MinimalistFrameAdapterOptions = {
 type AutocompleteCount = { known: true; count: number } | { known: false };
 
 function autocompleteEditorInternals(editor: BoundaryValue): AutocompleteEditorInternals {
-  // SAFETY: CustomEditor host instances own the autocomplete members described by this private host adapter.
-  return editor as AutocompleteEditorInternals;
+  return isAutocompleteEditorInternals(editor) ? editor : {};
 }
 
 function isStringArray(value: BoundaryValue): value is string[] {
-  return Array.isArray(value) && value.every((line) => isString(line));
+  return isRuntimeArray(value) && value.every((line) => isString(line));
 }
 
 function isViewportCounts(value: BoundaryValue): value is ViewportCounts {
@@ -307,37 +325,51 @@ function autocompleteCount(
   }
 }
 
-export function renderWithAutocompleteCapture<T>(
-  source: AutocompleteEditorInternals,
-  render: () => T,
-): AutocompleteRenderResult<T> {
-  let showing = false;
-  try {
-    showing = isCallable(source.isShowingAutocomplete) && source.isShowingAutocomplete.call(source);
-  } catch {
-    return { value: render() };
-  }
-  if (!showing) return { value: render(), capture: { compatible: true, called: 0, rows: [] } };
+type ListRender = (...args: BoundaryValue[]) => BoundaryValue;
 
-  let list: AutocompleteListInternals;
-  let own: PropertyDescriptor | undefined;
-  let predecessor: (...args: BoundaryValue[]) => BoundaryValue;
+type PatchableList = {
+  list: AutocompleteListInternals;
+  own: PropertyDescriptor | undefined;
+  predecessor: ListRender;
+};
+
+type RenderSlot = {
+  known: boolean;
+  descriptor: PropertyDescriptor | undefined;
+  value: BoundaryValue;
+};
+
+function autocompleteShowing(source: AutocompleteEditorInternals): boolean | undefined {
+  try {
+    return isCallable(source.isShowingAutocomplete) && source.isShowingAutocomplete.call(source);
+  } catch {
+    return undefined;
+  }
+}
+
+function canReplaceRender(
+  candidate: AutocompleteListInternals,
+  own: PropertyDescriptor | undefined,
+): boolean {
+  if (own) return "value" in own && own.writable === true;
+  return Object.isExtensible(candidate);
+}
+
+function patchableAutocompleteList(source: AutocompleteEditorInternals): PatchableList | undefined {
   try {
     const candidate = source.autocompleteList;
-    if (!candidate) return { value: render() };
-    own = Object.getOwnPropertyDescriptor(candidate, "render");
-    const current = candidate.render;
-    if (!isCallable(current)) return { value: render() };
-    if (own && (!("value" in own) || own.writable !== true)) return { value: render() };
-    if (!own && !Object.isExtensible(candidate)) return { value: render() };
-    list = candidate;
-    predecessor = current;
+    if (!candidate) return undefined;
+    const own = Object.getOwnPropertyDescriptor(candidate, "render");
+    const predecessor = candidate.render;
+    if (!isCallable(predecessor) || !canReplaceRender(candidate, own)) return undefined;
+    return { list: candidate, own, predecessor };
   } catch {
-    return { value: render() };
+    return undefined;
   }
+}
 
-  const capture: AutocompleteCapture = { compatible: true, called: 0, rows: [] };
-  const wrapper = function (this: AutocompleteListInternals, ...args: BoundaryValue[]) {
+function capturingRender(predecessor: ListRender, capture: AutocompleteCapture) {
+  return function (this: AutocompleteListInternals, ...args: BoundaryValue[]) {
     const result = invokeWithReceiver(predecessor, this, args);
     capture.called++;
     if (!isStringArray(result)) {
@@ -347,51 +379,89 @@ export function renderWithAutocompleteCapture<T>(
     capture.rows = [...result];
     return result;
   };
-  const installedDescriptor: PropertyDescriptor = {
-    ...(own ?? { configurable: true, enumerable: false, writable: true }),
+}
+
+function readRenderSlot(list: AutocompleteListInternals): RenderSlot {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(list, "render");
+    const value: unknown = descriptor && "value" in descriptor ? descriptor.value : list.render;
+    return { known: true, descriptor, value };
+  } catch {
+    return { known: false, descriptor: undefined, value: readRenderValue(list) };
+  }
+}
+
+function readRenderValue(list: AutocompleteListInternals): BoundaryValue {
+  try {
+    return list.render;
+  } catch {
+    return undefined;
+  }
+}
+
+function keepsInstalledAttributes(
+  slot: RenderSlot,
+  installed: PropertyDescriptor,
+): slot is RenderSlot & { descriptor: PropertyDescriptor } {
+  const current = slot.descriptor;
+  return (
+    slot.known &&
+    current !== undefined &&
+    current.configurable === installed.configurable &&
+    current.enumerable === installed.enumerable &&
+    current.writable === installed.writable
+  );
+}
+
+function restoreRender(
+  patch: PatchableList,
+  wrapper: ListRender,
+  installed: PropertyDescriptor,
+  capture: AutocompleteCapture,
+): void {
+  const slot = readRenderSlot(patch.list);
+  if (slot.value !== wrapper) {
+    capture.compatible = false;
+    return;
+  }
+  if (!keepsInstalledAttributes(slot, installed)) capture.compatible = false;
+  try {
+    if (patch.own) Object.defineProperty(patch.list, "render", patch.own);
+    else Reflect.deleteProperty(patch.list, "render");
+  } catch {
+    capture.compatible = false;
+  }
+}
+
+function installRender(list: AutocompleteListInternals, descriptor: PropertyDescriptor): boolean {
+  try {
+    Object.defineProperty(list, "render", descriptor);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renderWithAutocompleteCapture<T>(
+  source: AutocompleteEditorInternals,
+  render: () => T,
+): AutocompleteRenderResult<T> {
+  const showing = autocompleteShowing(source);
+  if (showing === undefined) return { value: render() };
+  if (!showing) return { value: render(), capture: { compatible: true, called: 0, rows: [] } };
+  const patch = patchableAutocompleteList(source);
+  if (!patch) return { value: render() };
+  const capture: AutocompleteCapture = { compatible: true, called: 0, rows: [] };
+  const wrapper = capturingRender(patch.predecessor, capture);
+  const installed: PropertyDescriptor = {
+    ...(patch.own ?? { configurable: true, enumerable: false, writable: true }),
     value: wrapper,
   };
-  try {
-    Object.defineProperty(list, "render", installedDescriptor);
-  } catch {
-    return { value: render() };
-  }
-
+  if (!installRender(patch.list, installed)) return { value: render() };
   try {
     return { value: render(), capture };
   } finally {
-    let current: PropertyDescriptor | undefined;
-    let currentValue: BoundaryValue;
-    let descriptorKnown = true;
-    try {
-      current = Object.getOwnPropertyDescriptor(list, "render");
-      currentValue = current && "value" in current ? current.value : list.render;
-    } catch {
-      descriptorKnown = false;
-      try {
-        currentValue = list.render;
-      } catch {
-        currentValue = undefined;
-      }
-    }
-    if (currentValue === wrapper) {
-      if (
-        !descriptorKnown ||
-        !current ||
-        current.configurable !== installedDescriptor.configurable ||
-        current.enumerable !== installedDescriptor.enumerable ||
-        current.writable !== installedDescriptor.writable
-      )
-        capture.compatible = false;
-      try {
-        if (own) Object.defineProperty(list, "render", own);
-        else Reflect.deleteProperty(list, "render");
-      } catch {
-        capture.compatible = false;
-      }
-    } else {
-      capture.compatible = false;
-    }
+    restoreRender(patch, wrapper, installed, capture);
   }
 }
 
@@ -418,6 +488,10 @@ function selectedPolishedConfig(config: ZentuiConfig) {
       return config.components.editor.styles["opencode-copy-friendly"];
     case "minimalist":
       return undefined;
+    default: {
+      const unhandled: never = config.components.editor.style;
+      return unhandled;
+    }
   }
 }
 
@@ -499,50 +573,59 @@ function renderEditorBorder(
   return `${indicator}${"─".repeat(Math.max(0, width - visibleWidth(indicator)))}`;
 }
 
+type UnwrappedFrame = { editorLines: string[]; viewport: ViewportCounts };
+
+function isBlankRendered(line: string | undefined): boolean {
+  return plainRenderedText(line ?? "").trim() === "";
+}
+
+function unwrapLowRailInterior(
+  interior: string[],
+  config: ZentuiConfig,
+  uiTheme: Theme,
+): string[] | undefined {
+  if (!isBlankRendered(interior[0]) || !isBlankRendered(interior.at(-2))) return undefined;
+  if (!(interior.at(-1) ?? "").startsWith(" ")) return undefined;
+  const { prompt, promptWidth } = getEditorChromeWidths(config, uiTheme, "\x1b[0m");
+  const continuation = " ".repeat(promptWidth);
+  const unwrapped: string[] = [];
+  for (const [index, line] of interior.slice(1, -2).entries()) {
+    const prefix = index === 0 ? prompt : continuation;
+    if (prefix && !line.startsWith(prefix)) return undefined;
+    unwrapped.push(prefix ? line.slice(prefix.length) : line);
+  }
+  return unwrapped;
+}
+
+function unwrapRailedInterior(
+  interior: string[],
+  config: ZentuiConfig,
+  uiTheme: Theme,
+): string[] | undefined {
+  const { rail } = getEditorChromeWidths(config, uiTheme, "\x1b[0m");
+  if (!rail || interior.some((line) => !line.startsWith(rail))) return undefined;
+  const unrailed = interior.map((line) => line.slice(rail.length));
+  if (!isBlankRendered(unrailed[0]) || !isBlankRendered(unrailed.at(-2))) return undefined;
+  return unrailed.slice(1, -2);
+}
+
 function unwrapPolishedFrameOnly(
   lines: readonly string[],
   config: ZentuiConfig,
   uiTheme: Theme,
-): { editorLines: string[]; viewport: ViewportCounts } | undefined {
+): UnwrappedFrame | undefined {
   if (lines.length < 5) return undefined;
   const top = parseEditorBorder(lines[0] ?? "", "above");
   const bottom = parseEditorBorder(lines.at(-1) ?? "", "below");
   if (!top || !bottom) return undefined;
-
-  const viewport = { above: top.count, below: bottom.count };
   const interior = lines.slice(1, -1);
   if (interior.length < 3) return undefined;
-
-  if (isLowRailPolishedStyle(config.components.editor.style)) {
-    if (
-      plainRenderedText(interior[0] ?? "").trim() !== "" ||
-      plainRenderedText(interior.at(-2) ?? "").trim() !== "" ||
-      !(interior.at(-1) ?? "").startsWith(" ")
-    )
-      return undefined;
-
-    const { prompt, promptWidth } = getEditorChromeWidths(config, uiTheme, "\x1b[0m");
-    const continuation = " ".repeat(promptWidth);
-    const content = interior.slice(1, -2);
-    const unwrapped: string[] = [];
-    for (let index = 0; index < content.length; index++) {
-      const prefix = index === 0 ? prompt : continuation;
-      const line = content[index] ?? "";
-      if (prefix && !line.startsWith(prefix)) return undefined;
-      unwrapped.push(prefix ? line.slice(prefix.length) : line);
-    }
-    return { editorLines: unwrapped, viewport };
-  }
-
-  const { rail } = getEditorChromeWidths(config, uiTheme, "\x1b[0m");
-  if (!rail || interior.some((line) => !line.startsWith(rail))) return undefined;
-  const unrailed = interior.map((line) => line.slice(rail.length));
-  if (
-    plainRenderedText(unrailed[0] ?? "").trim() !== "" ||
-    plainRenderedText(unrailed.at(-2) ?? "").trim() !== ""
-  )
-    return undefined;
-  return { editorLines: unrailed.slice(1, -2), viewport };
+  const editorLines = isLowRailPolishedStyle(config.components.editor.style)
+    ? unwrapLowRailInterior(interior, config, uiTheme)
+    : unwrapRailedInterior(interior, config, uiTheme);
+  return editorLines
+    ? { editorLines, viewport: { above: top.count, below: bottom.count } }
+    : undefined;
 }
 
 function splitPolishedFrame(
@@ -606,140 +689,93 @@ function readVimStatus(editor: WrappedEditor, uiTheme: Theme): string | undefine
   return safeThemeFg(uiTheme, vimModeColor(normalized), label);
 }
 
-function renderMinimalistFrameFromBase({
-  width,
-  baseRendered,
-  autocompleteSource,
-  autocompleteCapture,
-  uiTheme,
-  config,
-  inputText,
-  metadata,
-  ownedFrame,
-  trustedBaseFrame = false,
-  borderColor,
-}: MinimalistFrameAdapterOptions): PolishedFrameResult {
-  if (width <= 4 || baseRendered.length < 2) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  if (ownedFrame && !isPolishedFrameSplit(ownedFrame, baseRendered.length)) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  const autocomplete = ownedFrame
-    ? { known: true as const, count: ownedFrame.trailingLines.length }
-    : autocompleteCount(autocompleteSource, autocompleteCapture, baseRendered.length);
-  if (!autocomplete.known) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  const editorFrame =
-    !ownedFrame && autocomplete.count > 0
-      ? baseRendered.slice(0, -autocomplete.count)
-      : baseRendered;
-  const autocompleteLines = ownedFrame
-    ? ownedFrame.trailingLines
-    : autocomplete.count > 0
-      ? baseRendered.slice(-autocomplete.count)
-      : [];
-  if (editorFrame.length < 2) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
+type BaseFrameSource = {
+  baseRendered: readonly string[];
+  autocompleteSource: AutocompleteEditorInternals;
+  autocompleteCapture?: AutocompleteCapture;
+  ownedFrame?: PolishedFrameSplit;
+  trustedBaseFrame?: boolean;
+};
+
+function splitUnownedFrame(source: BaseFrameSource): PolishedFrameSplit | undefined {
+  const { baseRendered } = source;
+  const autocomplete = autocompleteCount(
+    source.autocompleteSource,
+    source.autocompleteCapture,
+    baseRendered.length,
+  );
+  if (!autocomplete.known) return undefined;
+  const count = autocomplete.count;
+  const editorFrame = count > 0 ? baseRendered.slice(0, -count) : baseRendered;
+  if (editorFrame.length < 2) return undefined;
   const parsedTop = parseEditorBorder(editorFrame[0] ?? "", "above");
   const parsedBottom = parseEditorBorder(editorFrame.at(-1) ?? "", "below");
-  if (!ownedFrame && !trustedBaseFrame && (!parsedTop || !parsedBottom)) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  const viewport = ownedFrame?.viewport ?? {
-    above: parsedTop?.count,
-    below: parsedBottom?.count,
-  };
-  const editorLines = ownedFrame?.editorLines ?? editorFrame.slice(1, -1);
+  if (!source.trustedBaseFrame && (!parsedTop || !parsedBottom)) return undefined;
   return {
-    lines: renderMinimalistFrame({
-      width,
-      editorLines,
-      autocompleteLines,
-      viewport: config.components.editor.viewportIndicators ? viewport : undefined,
-      inputText,
-      metadata,
-      uiTheme,
-      config,
-      borderColor,
-    }),
-    decorated: true,
-    geometry: ownedFrame ? undefined : minimalistFrameGeometry(width, editorLines.length),
+    editorLines: editorFrame.slice(1, -1),
+    trailingLines: count > 0 ? baseRendered.slice(-count) : [],
+    viewport: { above: parsedTop?.count, below: parsedBottom?.count },
   };
 }
 
-function renderPolishedFrame({
-  width,
-  baseRendered,
-  autocompleteSource,
-  autocompleteCapture,
-  uiTheme,
-  config,
-  modelMeta,
-  thinkingLevel,
-  rightStatus,
-  ownedFrame,
-  trustedBaseFrame = false,
-  borderColor,
-}: PolishedFrameOptions): PolishedFrameResult {
-  if (width <= 2) return { lines: clampRenderedLines(baseRendered, width), decorated: false };
+function splitBaseFrame(source: BaseFrameSource): PolishedFrameSplit | undefined {
+  const { baseRendered, ownedFrame } = source;
+  if (baseRendered.length < 2) return undefined;
+  if (!ownedFrame) return splitUnownedFrame(source);
+  return isPolishedFrameSplit(ownedFrame, baseRendered.length) ? ownedFrame : undefined;
+}
 
-  if (baseRendered.length < 2) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  if (ownedFrame && !isPolishedFrameSplit(ownedFrame, baseRendered.length)) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
+function undecorated(baseRendered: readonly string[], width: number): PolishedFrameResult {
+  return { lines: clampRenderedLines(baseRendered, width), decorated: false };
+}
 
-  const autocomplete = ownedFrame
-    ? { known: true, count: ownedFrame.trailingLines.length }
-    : autocompleteCount(autocompleteSource, autocompleteCapture, baseRendered.length);
-  if (!autocomplete.known) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  const editorFrame =
-    !ownedFrame && autocomplete.count > 0
-      ? baseRendered.slice(0, -autocomplete.count)
-      : baseRendered;
-  const autocompleteLines = ownedFrame
-    ? ownedFrame.trailingLines
-    : autocomplete.count > 0
-      ? baseRendered.slice(-autocomplete.count)
-      : [];
-  if (editorFrame.length < 2) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-
-  const parsedTop = parseEditorBorder(editorFrame[0] ?? "", "above");
-  const parsedBottom = parseEditorBorder(editorFrame.at(-1) ?? "", "below");
-  if (!ownedFrame && !trustedBaseFrame && (!parsedTop || !parsedBottom)) {
-    return { lines: clampRenderedLines(baseRendered, width), decorated: false };
-  }
-  const editorLines = ownedFrame?.editorLines ?? editorFrame.slice(1, -1);
-  const viewport = ownedFrame?.viewport ?? {
-    above: parsedTop?.count,
-    below: parsedBottom?.count,
+function renderMinimalistFrameFromBase(
+  options: MinimalistFrameAdapterOptions,
+): PolishedFrameResult {
+  const { width, baseRendered, config, ownedFrame } = options;
+  if (width <= 4) return undecorated(baseRendered, width);
+  const split = splitBaseFrame(options);
+  if (!split) return undecorated(baseRendered, width);
+  return {
+    lines: renderMinimalistFrame({
+      width,
+      editorLines: split.editorLines,
+      autocompleteLines: split.trailingLines,
+      viewport: config.components.editor.viewportIndicators ? split.viewport : undefined,
+      inputText: options.inputText,
+      metadata: options.metadata,
+      uiTheme: options.uiTheme,
+      config,
+      borderColor: options.borderColor,
+    }),
+    decorated: true,
+    geometry: ownedFrame ? undefined : minimalistFrameGeometry(width, split.editorLines.length),
   };
+}
+
+function renderPolishedFrame(options: PolishedFrameOptions): PolishedFrameResult {
+  const { width, baseRendered, ownedFrame } = options;
+  if (width <= 2) return undecorated(baseRendered, width);
+  const split = splitBaseFrame(options);
+  if (!split) return undecorated(baseRendered, width);
   const { lines, geometry } = composePolishedEditorFrame({
     width,
-    editorLines,
-    autocompleteLines,
-    viewport,
-    uiTheme,
-    config,
-    modelMeta,
-    thinkingLevel,
-    rightStatus,
-    borderColor,
+    editorLines: split.editorLines,
+    autocompleteLines: split.trailingLines,
+    viewport: split.viewport,
+    uiTheme: options.uiTheme,
+    config: options.config,
+    modelMeta: options.modelMeta,
+    thinkingLevel: options.thinkingLevel,
+    rightStatus: options.rightStatus,
+    borderColor: options.borderColor,
   });
   POLISHED_FRAME_SPLITS.set(lines, {
     rows: Object.freeze([...lines]),
     split: {
-      editorLines,
-      trailingLines: autocompleteLines,
-      viewport,
+      editorLines: split.editorLines,
+      trailingLines: split.trailingLines,
+      viewport: split.viewport,
     },
   });
   return { lines, decorated: true, geometry: ownedFrame ? undefined : geometry };
@@ -747,6 +783,115 @@ function renderPolishedFrame({
 
 export function renderPolishedEditorFrame(options: PolishedEditorFrameOptions): string[] {
   return composePolishedEditorFrame(options).lines;
+}
+
+type FocusedEditorMeta = { modelMeta: EditorMeta; thinkingLevel: string | undefined };
+
+function focusedEditorMeta(
+  config: ZentuiConfig,
+  modelMeta: EditorMeta,
+  thinkingLevel: string | undefined,
+): FocusedEditorMeta {
+  const focusedRuntime = readFocusedAgentRuntime();
+  if (!focusedRuntime) return { modelMeta, thinkingLevel };
+  const modelLabel =
+    config.components.editor.modelLabel === "name"
+      ? focusedRuntime.modelName || focusedRuntime.modelId || "no-model"
+      : focusedRuntime.modelId || "no-model";
+  return {
+    modelMeta: {
+      modelLabel,
+      modelId: focusedRuntime.modelId,
+      modelName: focusedRuntime.modelName,
+      providerLabel: formatProviderLabel(focusedRuntime.provider),
+      sessionName: modelMeta.sessionName,
+    },
+    thinkingLevel: focusedRuntime.thinking,
+  };
+}
+
+function editorMetadata(
+  config: ZentuiConfig,
+  uiTheme: Theme,
+  modelMeta: EditorMeta,
+  thinkingLevel: string | undefined,
+): string {
+  const focused = focusedEditorMeta(config, modelMeta, thinkingLevel);
+  return renderEditorMetadataFormat(
+    selectedPolishedConfig(config)?.metadataFormat ??
+      config.components.editor.styles.opencode.metadataFormat,
+    {
+      model: focused.modelMeta.modelLabel,
+      modelId: focused.modelMeta.modelId ?? "",
+      modelName: focused.modelMeta.modelName ?? "",
+      provider: focused.modelMeta.providerLabel,
+      thinking: focused.thinkingLevel ?? "",
+      sessionName: focused.modelMeta.sessionName ?? "",
+    },
+    uiTheme,
+    config,
+  );
+}
+
+function editorBorderPainter(
+  config: ZentuiConfig,
+  uiTheme: Theme,
+  borderColor: ((text: string) => string) | undefined,
+): (text: string) => string {
+  const paintStatic = (text: string) =>
+    renderStyleForSourceOrFallback(
+      uiTheme,
+      config.components.editor.colorSource,
+      config.colors.editorBorder,
+      EDITOR_BORDER_FALLBACK,
+      text,
+    );
+  if (config.components.editor.borderColorMode !== "adaptive" || !isCallable(borderColor)) {
+    return paintStatic;
+  }
+  return (text) => {
+    try {
+      const rendered = borderColor(text);
+      return isString(rendered) ? rendered : paintStatic(text);
+    } catch {
+      return paintStatic(text);
+    }
+  };
+}
+
+type FrameBody = {
+  width: number;
+  innerWidth: number;
+  editorLines: string[];
+  meta: string;
+  rightStatus: string | undefined;
+  padTop: boolean;
+  padBottom: boolean;
+};
+
+function lowRailBody(body: FrameBody, prompt: string, promptWidth: number): string[] {
+  const continuation = " ".repeat(promptWidth);
+  const metaWidth = Math.max(0, body.width - 1);
+  const meta = composeMetadataLine(body.meta, body.rightStatus, metaWidth);
+  return [
+    ...(body.padTop ? [""] : []),
+    ...body.editorLines.map(
+      (line, index) => `${index === 0 ? prompt : continuation}${fillLine(line, body.innerWidth)}`,
+    ),
+    ...(body.padBottom ? [""] : []),
+    ` ${truncateToWidth(meta, metaWidth, "")}`,
+  ];
+}
+
+function railedBody(body: FrameBody, rail: string): string[] {
+  const meta = composeMetadataLine(body.meta, body.rightStatus, body.innerWidth);
+  const rows = [
+    ...(body.padTop ? [""] : []),
+    ...body.editorLines,
+    ...(body.padBottom ? [""] : []),
+    meta,
+  ];
+  return rows.map((line) => `${rail}${fillLine(line, body.innerWidth)}`);
 }
 
 function composePolishedEditorFrame({
@@ -762,105 +907,27 @@ function composePolishedEditorFrame({
   borderColor,
 }: PolishedEditorFrameOptions): ComposedEditorFrame {
   if (width <= 2) return { lines: clampRenderedLines(editorLines, width) };
-  const reset = "\x1b[0m";
-  const colorSource = config.components.editor.colorSource;
-  const { prompt, promptWidth, rail, railWidth } = getEditorChromeWidths(config, uiTheme, reset);
-  const innerWidth = Math.max(0, width - railWidth);
-  const lowRailContinuation = " ".repeat(promptWidth);
-  const focusedRuntime = readFocusedAgentRuntime();
-  let effectiveModelMeta = modelMeta;
-  let effectiveThinkingLevel = thinkingLevel;
-  if (focusedRuntime) {
-    let modelLabel = focusedRuntime.modelId || "no-model";
-    if (config.components.editor.modelLabel === "name") {
-      modelLabel = focusedRuntime.modelName || focusedRuntime.modelId || "no-model";
-    }
-    effectiveModelMeta = {
-      modelLabel,
-      modelId: focusedRuntime.modelId,
-      modelName: focusedRuntime.modelName,
-      providerLabel: formatProviderLabel(focusedRuntime.provider),
-      sessionName: modelMeta.sessionName,
-    };
-    effectiveThinkingLevel = focusedRuntime.thinking;
-  }
-  const meta = renderEditorMetadataFormat(
-    selectedPolishedConfig(config)?.metadataFormat ??
-      config.components.editor.styles.opencode.metadataFormat,
-    {
-      model: effectiveModelMeta.modelLabel,
-      modelId: effectiveModelMeta.modelId ?? "",
-      modelName: effectiveModelMeta.modelName ?? "",
-      provider: effectiveModelMeta.providerLabel,
-      thinking: effectiveThinkingLevel ?? "",
-      sessionName: effectiveModelMeta.sessionName ?? "",
-    },
-    uiTheme,
+  const editor = config.components.editor;
+  const { prompt, promptWidth, rail, railWidth } = getEditorChromeWidths(
     config,
+    uiTheme,
+    "\x1b[0m",
   );
-  const lowRailMeta = composeMetadataLine(meta, rightStatus, Math.max(0, width - 1));
-  const railedMeta = composeMetadataLine(meta, rightStatus, innerWidth);
-
-  const renderStaticBorder = (text: string) =>
-    renderStyleForSourceOrFallback(
-      uiTheme,
-      colorSource,
-      config.colors.editorBorder,
-      EDITOR_BORDER_FALLBACK,
-      text,
-    );
-  const renderBorder = (text: string) => {
-    if (config.components.editor.borderColorMode !== "adaptive" || !isCallable(borderColor)) {
-      return renderStaticBorder(text);
-    }
-    try {
-      const rendered = borderColor(text);
-      return isString(rendered) ? rendered : renderStaticBorder(text);
-    } catch {
-      return renderStaticBorder(text);
-    }
-  };
-  const top = renderBorder(
-    renderEditorBorder(
-      width,
-      "above",
-      config.components.editor.viewportIndicators ? viewport.above : undefined,
-    ),
-  );
-  const bottom = renderBorder(
-    renderEditorBorder(
-      width,
-      "below",
-      config.components.editor.viewportIndicators ? viewport.below : undefined,
-    ),
-  );
-  const paddingRows = config.components.editor.paddingRows;
-  const padTop = padsTop(paddingRows);
-  const padBottom = padsBottom(paddingRows);
-  const lines = [...(padTop ? [""] : []), ...editorLines, ...(padBottom ? [""] : []), railedMeta];
-  const renderedLines = isLowRailPolishedStyle(config.components.editor.style)
-    ? [
-        top,
-        ...(padTop ? [""] : []),
-        ...editorLines.map(
-          (line, index) =>
-            `${index === 0 ? prompt : lowRailContinuation}${fillLine(line, innerWidth)}`,
-        ),
-        ...(padBottom ? [""] : []),
-        ` ${truncateToWidth(lowRailMeta, Math.max(0, width - 1), "")}`,
-        bottom,
-        ...autocompleteLines,
-      ]
-    : [
-        top,
-        ...lines.map((line) => `${rail}${fillLine(line, innerWidth)}`),
-        bottom,
-        ...autocompleteLines,
-      ];
-
+  const innerWidth = Math.max(0, width - railWidth);
+  const meta = editorMetadata(config, uiTheme, modelMeta, thinkingLevel);
+  const paintBorder = editorBorderPainter(config, uiTheme, borderColor);
+  const viewportCounts = editor.viewportIndicators ? viewport : {};
+  const top = paintBorder(renderEditorBorder(width, "above", viewportCounts.above));
+  const bottom = paintBorder(renderEditorBorder(width, "below", viewportCounts.below));
+  const padTop = padsTop(editor.paddingRows);
+  const padBottom = padsBottom(editor.paddingRows);
+  const body: FrameBody = { width, innerWidth, editorLines, meta, rightStatus, padTop, padBottom };
+  const bodyRows = isLowRailPolishedStyle(editor.style)
+    ? lowRailBody(body, prompt, promptWidth)
+    : railedBody(body, rail);
   const editorTop = 1 + (padTop ? 1 : 0);
   return {
-    lines: clampRenderedLines(renderedLines, width),
+    lines: clampRenderedLines([top, ...bodyRows, bottom, ...autocompleteLines], width),
     geometry: {
       editorTop,
       editorRows: editorLines.length,
@@ -881,7 +948,9 @@ export class PolishedEditor extends CustomEditor {
   private readonly uiTheme: Theme;
   private mouseFrame: MouseFrame = "base";
   private readonly selection: EditorSelection;
-  private readonly mouseTail = new MouseReportTailFilter((text) => this.acceptInput(text));
+  private readonly mouseTail = new MouseReportTailFilter((text) => {
+    this.acceptInput(text);
+  });
 
   constructor(
     tui: TUI,
@@ -909,7 +978,9 @@ export class PolishedEditor extends CustomEditor {
         cursor: () => this.getCursor(),
         paddingX: () => this.getPaddingX(),
         mouse: (event) => super.handleMouse(event),
-        input: (data) => super.handleInput(data),
+        input: (data) => {
+          super.handleInput(data);
+        },
         menuOpen: () => this.isShowingAutocomplete(),
       },
       clipboard,
@@ -1015,7 +1086,9 @@ export class WrappedPolishedEditor implements EditorComponent {
   declare readonly setAutocompleteMaxVisible?: (maxVisible: number) => void;
   private mouseFrame: MouseFrame = "base";
   private readonly selection: EditorSelection;
-  private readonly mouseTail = new MouseReportTailFilter((text) => this.acceptInput(text));
+  private readonly mouseTail = new MouseReportTailFilter((text) => {
+    this.acceptInput(text);
+  });
 
   constructor(
     private readonly base: WrappedEditor,
@@ -1048,7 +1121,9 @@ export class WrappedPolishedEditor implements EditorComponent {
         cursor: () => textPosition(base.getCursor?.()),
         paddingX: () => base.getPaddingX?.() ?? 0,
         mouse: (event) => base.handleMouse?.(event),
-        input: (data) => base.handleInput(data),
+        input: (data) => {
+          base.handleInput(data);
+        },
         menuOpen: () => base.isShowingAutocomplete?.() === true,
       },
       clipboard,
@@ -1155,62 +1230,35 @@ export class WrappedPolishedEditor implements EditorComponent {
       this.reportMinimalistDecoration(false);
       return clampRenderedLines(this.renderBase(width), width);
     }
-    if (config.components.editor.style === "minimalist") {
-      if (width <= 4) {
-        this.reportMinimalistDecoration(false);
-        return clampRenderedLines(this.renderBase(width), width);
-      }
-      let captured: { value: readonly string[]; capture?: AutocompleteCapture };
-      try {
-        captured = renderWithAutocompleteCapture(this.base, () =>
-          this.renderBase(Math.max(0, width - 4)),
-        );
-      } catch {
-        this.reportMinimalistDecoration(false);
-        return clampRenderedLines(this.renderBase(width), width);
-      }
-      try {
-        const provenance = inspectPolishedFrameProvenance(
-          this.base,
-          captured.value,
-          config,
-          this.uiTheme,
-        );
-        if (provenance.safe) {
-          const result = renderMinimalistFrameFromBase({
-            width,
-            baseRendered: captured.value,
-            autocompleteSource: this.base,
-            autocompleteCapture: captured.capture,
-            uiTheme: this.uiTheme,
-            config,
-            inputText: this.base.getText(),
-            metadata: focusScopedMinimalistMetadata(this.getMinimalistMetadata()),
-            ownedFrame: provenance.ownedFrame,
-            borderColor: this.borderColor,
-          });
-          if (result.decorated) {
-            this.reportMinimalistDecoration(true);
-            this.mouseFrame = result.geometry ?? "opaque";
-            return result.lines;
-          }
-        }
-      } catch {}
-      this.reportMinimalistDecoration(false);
-      return clampRenderedLines(this.renderBase(width), width);
-    }
+    if (config.components.editor.style === "minimalist")
+      return this.renderMinimalist(width, config);
     this.reportMinimalistDecoration(false);
     if (width <= 2) return clampRenderedLines(this.renderBase(width), width);
+    return this.renderPolished(width, config);
+  }
 
-    const { railWidth } = getEditorChromeWidths(config, this.uiTheme, "\x1b[0m");
-    const innerWidth = Math.max(0, width - railWidth);
-    let captured: { value: readonly string[]; capture?: AutocompleteCapture };
+  private captureBase(width: number): AutocompleteRenderResult<readonly string[]> | undefined {
     try {
-      captured = renderWithAutocompleteCapture(this.base, () => this.renderBase(innerWidth));
+      return renderWithAutocompleteCapture(this.base, () => this.renderBase(width));
     } catch {
-      return clampRenderedLines(this.renderBase(width), width);
+      return undefined;
     }
-    let result: PolishedFrameResult | undefined;
+  }
+
+  private renderMinimalist(width: number, config: ZentuiConfig): string[] {
+    const captured = width > 4 ? this.captureBase(Math.max(0, width - 4)) : undefined;
+    const result = captured ? this.decorateMinimalist(width, config, captured) : undefined;
+    this.reportMinimalistDecoration(result !== undefined);
+    if (!result) return clampRenderedLines(this.renderBase(width), width);
+    this.mouseFrame = result.geometry ?? "opaque";
+    return result.lines;
+  }
+
+  private decorateMinimalist(
+    width: number,
+    config: ZentuiConfig,
+    captured: AutocompleteRenderResult<readonly string[]>,
+  ): PolishedFrameResult | undefined {
     try {
       const provenance = inspectPolishedFrameProvenance(
         this.base,
@@ -1218,27 +1266,64 @@ export class WrappedPolishedEditor implements EditorComponent {
         config,
         this.uiTheme,
       );
-      if (provenance.safe) {
-        result = renderPolishedFrame({
-          width,
-          baseRendered: captured.value,
-          autocompleteSource: this.base,
-          autocompleteCapture: captured.capture,
-          uiTheme: this.uiTheme,
-          config,
-          modelMeta: this.getModelMeta(),
-          thinkingLevel: this.getThinkingLevel(),
-          rightStatus: readVimStatus(this.base, this.uiTheme),
-          ownedFrame: provenance.ownedFrame,
-          borderColor: this.borderColor,
-        });
-      }
-    } catch {}
-    if (result?.decorated) {
-      this.mouseFrame = result.geometry ?? "opaque";
-      return result.lines;
+      if (!provenance.safe) return undefined;
+      const result = renderMinimalistFrameFromBase({
+        width,
+        baseRendered: captured.value,
+        autocompleteSource: this.base,
+        autocompleteCapture: captured.capture,
+        uiTheme: this.uiTheme,
+        config,
+        inputText: this.base.getText(),
+        metadata: focusScopedMinimalistMetadata(this.getMinimalistMetadata()),
+        ownedFrame: provenance.ownedFrame,
+        borderColor: this.borderColor,
+      });
+      return result.decorated ? result : undefined;
+    } catch {
+      return undefined;
     }
-    return clampRenderedLines(this.renderBase(width), width);
+  }
+
+  private renderPolished(width: number, config: ZentuiConfig): string[] {
+    const { railWidth } = getEditorChromeWidths(config, this.uiTheme, "\x1b[0m");
+    const captured = this.captureBase(Math.max(0, width - railWidth));
+    const result = captured ? this.decoratePolished(width, config, captured) : undefined;
+    if (!result) return clampRenderedLines(this.renderBase(width), width);
+    this.mouseFrame = result.geometry ?? "opaque";
+    return result.lines;
+  }
+
+  private decoratePolished(
+    width: number,
+    config: ZentuiConfig,
+    captured: AutocompleteRenderResult<readonly string[]>,
+  ): PolishedFrameResult | undefined {
+    try {
+      const provenance = inspectPolishedFrameProvenance(
+        this.base,
+        captured.value,
+        config,
+        this.uiTheme,
+      );
+      if (!provenance.safe) return undefined;
+      const result = renderPolishedFrame({
+        width,
+        baseRendered: captured.value,
+        autocompleteSource: this.base,
+        autocompleteCapture: captured.capture,
+        uiTheme: this.uiTheme,
+        config,
+        modelMeta: this.getModelMeta(),
+        thinkingLevel: this.getThinkingLevel(),
+        rightStatus: readVimStatus(this.base, this.uiTheme),
+        ownedFrame: provenance.ownedFrame,
+        borderColor: this.borderColor,
+      });
+      return result.decorated ? result : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   invalidate(): void {

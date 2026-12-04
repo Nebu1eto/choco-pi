@@ -1,3 +1,4 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { BoundaryValue } from "../boundary.ts";
 import type { CodeModeHostSession } from "./host-session.ts";
 
@@ -27,5 +28,5 @@ export function throwIfAborted(signal?: AbortSignal): void {
 }
 
 export function toError(error: BoundaryValue): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  return error instanceof Error ? error : new Error(errorMessage(error));
 }

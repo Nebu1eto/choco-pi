@@ -5,6 +5,7 @@ import {
   isNonEmptyString,
   isNonNegativeInteger,
   readProperty,
+  type RuntimeValue,
 } from "../guards.ts";
 import type { BackendFactory, CoordinatorApi } from "./contract.ts";
 
@@ -45,7 +46,7 @@ function isCoordinatorMap<T>(value: T): value is T & Map<string, CoordinatorApi>
   return (
     value instanceof Map &&
     [...value].every(
-      ([key, coordinator]) =>
+      ([key, coordinator]: readonly [RuntimeValue, RuntimeValue]) =>
         isNonEmptyString(key) && isCoordinator(coordinator) && key === coordinator.ownerKey,
     )
   );
@@ -99,9 +100,7 @@ export function deliveredAdoptionsFor(ownerKey: string): Map<string, Set<string>
   if (availability.status !== "available") return new Map();
   const ledger = availability.registry.delivered;
   let owned = ledger.get(ownerKey);
-  if (owned === undefined) {
-    owned = new Map();
-  }
+  owned ??= new Map();
   ledger.delete(ownerKey);
   ledger.set(ownerKey, owned);
   return owned;

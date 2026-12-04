@@ -5,7 +5,6 @@ import type {
   BuildSystemPromptOptions,
   ExtensionCommandContext,
   RegisteredMcpServer,
-  ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import statusCommands, {
   buildStatusReport,
@@ -24,27 +23,37 @@ import {
 } from "../profile/extensions/lib/host-bridge/report-schema.ts";
 import { REPORT_STATUS_KEY } from "../profile/extensions/lib/host-bridge/schema.ts";
 import { ProfileMarkerSchema } from "../profile/extensions/lib/profile-marker.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  defaultExtensionCommandContext,
+  loadFixtureExtension,
+  makeExtensionAPI,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  modelRegistryWith,
+  testModel,
+} from "./helpers/host-fixtures.ts";
+import { makeToolInfo } from "./test-fixtures.ts";
+
+const BUILTIN_SOURCE = {
+  path: "builtin:read",
+  source: "builtin",
+  scope: "temporary",
+  origin: "top-level",
+} as const;
 
 const TOOLS = [
-  {
-    name: "read",
-    description: "Read a file",
-    parameters: {},
-    sourceInfo: { source: "builtin" },
-  },
-  ...["mcp__alpha__read", "mcp__alpha__search", "mcp__beta__list"].map((name) => ({
-    name,
-    description: "Built-in MCP server tool",
-    parameters: {},
-    sourceInfo: { source: "builtin", path: "builtin:mcp" },
-  })),
+  makeToolInfo("read", { description: "Read a file", sourceInfo: BUILTIN_SOURCE }),
+  ...["mcp__alpha__read", "mcp__alpha__search", "mcp__beta__list"].map((name) =>
+    makeToolInfo(name, {
+      description: "Built-in MCP server tool",
+      sourceInfo: { ...BUILTIN_SOURCE, path: "builtin:mcp" },
+    }),
+  ),
 ];
 
-const PROMPT_OPTIONS = {
+const PROMPT_OPTIONS: BuildSystemPromptOptions = {
   cwd: process.cwd(),
   contextFiles: [{ path: "AGENTS.md", content: "project policy" }],
   skills: [],
@@ -58,44 +67,39 @@ type UiCall = {
 
 function fixture(mode: "rpc" | "tui" = "rpc") {
   const calls: UiCall[] = [];
-  const ctx = {
+  const modelRegistry = modelRegistryWith([]);
+  modelRegistry.getProviderAuthStatus = () => ({ configured: false });
+  modelRegistry.getApiKeyForProvider = () => Promise.resolve(undefined);
+  const ctx = makeExtensionCommandContext({
     cwd: process.cwd(),
     mode,
-    model: { provider: "test", id: "test-model", contextWindow: 200_000 },
-    sessionManager: {
+    model: testModel("test", "test-model"),
+    sessionManager: makeReadonlySessionManager({
       getEntries: () => [],
       getSessionName: () => undefined,
       getSessionId: () => "session-report",
       getSessionFile: () => undefined,
       getHeader: () => null,
       buildContextEntries: () => [],
-    },
+    }),
     getContextUsage: () => ({
       tokens: 50_000,
       contextWindow: 200_000,
       percent: 25,
     }),
-    modelRegistry: {
-      find: () => undefined,
-      getProviderAuthStatus: () => ({ configured: false }),
-      getApiKeyForProvider: async () => undefined,
-    },
+    modelRegistry,
     getSystemPrompt: () => "system prompt",
     getSystemPromptOptions: () => PROMPT_OPTIONS,
-    ui: {
-      theme: {
-        fg: (_color: string, text: string) => text,
-        bold: (text: string) => text,
-      },
-      setStatus: (key: string, text: string | undefined) => {
+    ui: makeExtensionUIContext({
+      setStatus: (key, text) => {
         calls.push({ method: "setStatus", key, text });
       },
-      notify: (text: string) => {
+      notify: (text) => {
         calls.push({ method: "notify", text });
       },
-    },
-  };
-  return { ctx: reinterpretHostValue<ExtensionCommandContext>(ctx), calls };
+    }),
+  });
+  return { ctx, calls };
 }
 
 const MCP_SERVERS: RegisteredMcpServer[] = [
@@ -112,7 +116,7 @@ const MCP_SERVERS: RegisteredMcpServer[] = [
 ];
 
 const inventory = {
-  getAllTools: () => reinterpretHostValue<ToolInfo[]>(TOOLS),
+  getAllTools: () => TOOLS,
   getActiveTools: () => ["read"],
   getMcpServers: () => MCP_SERVERS,
 };
@@ -196,15 +200,14 @@ test("buildContextReport yields a schema-valid frame whose typed block matches t
 
 test("context reports carry no measurement before the model has answered", () => {
   const { ctx } = fixture();
-  const unmeasured = reinterpretHostValue<ExtensionCommandContext>({
+  const unmeasured: ExtensionCommandContext = {
     ...ctx,
-    sessionManager: ctx.sessionManager,
     getContextUsage: () => ({
       tokens: null,
       contextWindow: 200_000,
       percent: null,
     }),
-  });
+  };
   const frame = buildContextReport(inventory, unmeasured, PROMPT_OPTIONS, undefined);
   assert.ok(checkSchema(ReportFrameSchema, frame));
   assert.equal(frame.context?.measuredTokens, null);
@@ -213,9 +216,7 @@ test("context reports carry no measurement before the model has answered", () =>
 
 test("rpc /status and /context publish the report before the plain-text notice", async () => {
   statusCommands(
-    reinterpretHostValue<Parameters<typeof statusCommands>[0]>({
-      on: () => undefined,
-      registerCommand: () => undefined,
+    makeExtensionAPI({
       getThinkingLevel: () => "medium",
       ...inventory,
     }),
@@ -337,14 +338,8 @@ test("usageReportFrame yields a schema-valid frame with a typed block and generi
 test("rpc /usage and /quota publish the usage report before the plain-text notice", async () => {
   const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => Promise<void>>();
   statusCommands(
-    reinterpretHostValue<Parameters<typeof statusCommands>[0]>({
-      on: () => undefined,
-      registerCommand: (
-        name: string,
-        command: {
-          handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-        },
-      ) => {
+    makeExtensionAPI({
+      registerCommand: (name, command) => {
         commands.set(name, command.handler);
       },
       getThinkingLevel: () => "medium",
@@ -375,33 +370,25 @@ test("rpc /usage and /quota publish the usage report before the plain-text notic
 });
 
 type HookPayload = Readonly<Record<string, RuntimeValue>>;
-type Handler = (event: HookPayload, ctx: ExtensionCommandContext) => void;
 
 const NO_USAGE: ProviderUsageReport = {
   observedAt: USAGE_AT,
   providers: [{ ok: false, name: "Claude", error: "HTTP 500" }],
 };
 
-function publisherHarness(
+async function publisherHarness(
   host: string | undefined,
   extra: Pick<ReportAutoPublishOptions, "readUsage" | "now"> = {},
 ) {
-  const handlers = new Map<string, Handler[]>();
   const timers: Array<{
     callback: () => void;
     ms: number;
     cancelled: boolean;
   }> = [];
   const warnings: string[] = [];
-  const api = reinterpretHostValue<Parameters<typeof registerReportAutoPublish>[0]>({
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    ...inventory,
-  });
-  registerReportAutoPublish(api, {
+  const options: ReportAutoPublishOptions = {
     host,
-    readUsage: async () => NO_USAGE,
+    readUsage: () => Promise.resolve(NO_USAGE),
     ...extra,
     setTimer: (callback, ms) => {
       const timer = { callback, ms, cancelled: false };
@@ -411,9 +398,15 @@ function publisherHarness(
       };
     },
     warn: (message) => warnings.push(message),
-  });
+  };
+  const extension = await loadFixtureExtension(
+    (pi) => {
+      registerReportAutoPublish(pi, options);
+    },
+    { ...inventory, getSettings: () => makeExtensionAPI().getSettings() },
+  );
   const emit = (event: string, payload: HookPayload, ctx: ExtensionCommandContext): void => {
-    for (const handler of handlers.get(event) ?? []) handler(payload, ctx);
+    for (const handler of extension.handlers(event)) void handler(payload, ctx);
   };
   const flush = (): void => {
     for (const timer of timers.splice(0)) if (!timer.cancelled) timer.callback();
@@ -425,11 +418,11 @@ const BEFORE_AGENT_START = {
   type: "before_agent_start",
   prompt: "hi",
   systemPrompt: "system prompt",
-  systemPromptOptions: reinterpretHostValue<BuildSystemPromptOptions>(PROMPT_OPTIONS),
+  systemPromptOptions: PROMPT_OPTIONS,
 };
 
-test("auto-publish sends one debounced context report per burst under an rpc bridge host", () => {
-  const harness = publisherHarness("waku");
+test("auto-publish sends one debounced context report per burst under an rpc bridge host", async () => {
+  const harness = await publisherHarness("waku");
   const { ctx, calls } = fixture("rpc");
   harness.emit("session_start", { reason: "startup" }, ctx);
   harness.emit("before_agent_start", BEFORE_AGENT_START, ctx);
@@ -453,11 +446,11 @@ test("auto-publish sends a usage report on the first turn end, then at most ever
   let clock = 1_000_000;
   let queries = 0;
   let next: ProviderUsageReport = USAGE_FIXTURE;
-  const harness = publisherHarness("waku", {
+  const harness = await publisherHarness("waku", {
     now: () => clock,
-    readUsage: async () => {
+    readUsage: () => {
       queries += 1;
-      return next;
+      return Promise.resolve(next);
     },
   });
   const { ctx, calls } = fixture("rpc");
@@ -506,7 +499,7 @@ test("auto-publish sends a usage report on the first turn end, then at most ever
 
 test("auto-publish drops a usage report that resolves after a session switch", async () => {
   let release: (report: ProviderUsageReport) => void = () => undefined;
-  const harness = publisherHarness("waku", {
+  const harness = await publisherHarness("waku", {
     now: () => 0,
     readUsage: () =>
       new Promise<ProviderUsageReport>((resolve) => {
@@ -526,12 +519,12 @@ test("auto-publish drops a usage report that resolves after a session switch", a
   );
 });
 
-test("auto-publish stays off in tui mode and without CHOCO_PI_HOST", () => {
+test("auto-publish stays off in tui mode and without CHOCO_PI_HOST", async () => {
   for (const [host, mode] of [
     ["waku", "tui"],
     [undefined, "rpc"],
   ] as const) {
-    const harness = publisherHarness(host);
+    const harness = await publisherHarness(host);
     const { ctx, calls } = fixture(mode);
     harness.emit("session_start", { reason: "startup" }, ctx);
     harness.emit("before_agent_start", BEFORE_AGENT_START, ctx);
@@ -543,8 +536,8 @@ test("auto-publish stays off in tui mode and without CHOCO_PI_HOST", () => {
   }
 });
 
-test("auto-publish drops a report scheduled before shutdown or a session switch", () => {
-  const harness = publisherHarness("waku");
+test("auto-publish drops a report scheduled before shutdown or a session switch", async () => {
+  const harness = await publisherHarness("waku");
   const { ctx, calls } = fixture("rpc");
   harness.emit("session_start", { reason: "startup" }, ctx);
   harness.emit("before_agent_start", BEFORE_AGENT_START, ctx);
@@ -555,20 +548,23 @@ test("auto-publish drops a report scheduled before shutdown or a session switch"
   assert.deepEqual(calls, []);
 });
 
-test("auto-publish contains a stale context instead of throwing from its timer", () => {
-  const harness = publisherHarness("waku");
+test("auto-publish contains a stale context instead of throwing from its timer", async () => {
+  const harness = await publisherHarness("waku");
   const { ctx, calls } = fixture("rpc");
   harness.emit("session_start", { reason: "startup" }, ctx);
   harness.emit("before_agent_start", BEFORE_AGENT_START, ctx);
-  const stale = reinterpretHostValue<ExtensionCommandContext>({
+  const stale: ExtensionCommandContext = {
+    ...defaultExtensionCommandContext(),
     mode: "rpc",
     get sessionManager(): never {
       throw new Error("This extension ctx is stale after session replacement or reload.");
     },
-  });
+  };
   harness.emit("turn_end", { type: "turn_end" }, ctx);
   harness.emit("turn_end", { type: "turn_end" }, stale);
-  assert.doesNotThrow(() => harness.flush());
+  assert.doesNotThrow(() => {
+    harness.flush();
+  });
   assert.equal(calls.length, 1, "the pending report for the live context still goes out");
   assert.deepEqual(harness.warnings, []);
 });

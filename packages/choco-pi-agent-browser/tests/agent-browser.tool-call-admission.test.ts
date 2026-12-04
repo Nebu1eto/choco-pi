@@ -22,8 +22,9 @@ async function admittedCall(
   const admission = getCurrentToolCallAdmission();
   await delay(preflightMs);
   if (admission) await admission.ready;
-  const pending = queue.run("session", undefined, async () => {
+  const pending = queue.run("session", undefined, () => {
     ran.push(label);
+    return Promise.resolve();
   });
   admission?.release();
   await pending;
@@ -87,9 +88,7 @@ test("a call that releases its turn can run nested calls through the same gate",
 test("a failing call releases its turn", async () => {
   const gate = new ToolCallAdmissionGate();
   await assert.rejects(
-    gate.run(async () => {
-      throw new Error("boom");
-    }),
+    gate.run(() => Promise.reject(new Error("boom"))),
     /boom/,
   );
   const next = gate.reserve();

@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,9 +43,9 @@ function countingSummarizer(
 ): TextSummarizer {
   return {
     scope: { provider: model.provider, model: model.id, baseUrl: model.baseUrl },
-    summarize: async () => {
+    summarize: () => {
       onCall();
-      return {
+      return Promise.resolve({
         text: SUMMARY,
         usage: {
           input: 10,
@@ -56,7 +57,7 @@ function countingSummarizer(
         },
         stopReason: "stop",
         toolCallCount: 0,
-      };
+      });
     },
   };
 }
@@ -103,7 +104,8 @@ test("a pre-registered backend factory is used instead of the default", async ()
   const host = await createHost({
     contextWindow: 100_000,
     extensions: [compactionWithSidecar(file)],
-    respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 1 }),
+    respond: (index) =>
+      Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 1 })),
   });
   try {
     ownerKey = mainOwnerKey(host.manager.getSessionId());

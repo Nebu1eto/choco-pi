@@ -1,4 +1,4 @@
-import { isFiniteNumber, isFunction, type LspDictionaryValue } from "./runtime-guards.ts";
+import { isFiniteNumber, type LspDictionaryValue } from "./runtime-guards.ts";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
 import type { PiLensFlagSource } from "./lsp-config.ts";
@@ -12,6 +12,7 @@ import {
   type CodeQualityWarningRecord,
 } from "./code-quality-warnings.ts";
 import type { BiomeClient } from "./biome-client.ts";
+import type { ClientSlot } from "./bootstrap.ts";
 import { recordDiagnostics } from "./widget-state.ts";
 import { getDiagnosticLogger } from "./diagnostic-logger.ts";
 import { getDiagnosticTracker } from "./diagnostic-tracker.ts";
@@ -72,6 +73,8 @@ import {
   hasSqlfluffConfig,
   hasStylelintConfig,
   markdownlintConfigArgs,
+  type AutofixPolicyContext,
+  type AutofixToolName,
 } from "./tool-policy.ts";
 import type { PathSetLike } from "./runtime-coordinator.ts";
 
@@ -209,9 +212,9 @@ export interface PipelineContext {
 }
 
 export interface PipelineDeps {
-  biomeClient: BiomeClient;
-  ruffClient: RuffClient;
-  metricsClient: MetricsClient;
+  biomeClient: ClientSlot<BiomeClient>;
+  ruffClient: ClientSlot<RuffClient>;
+  metricsClient: ClientSlot<MetricsClient>;
   getFormatService: () => FormatService;
   fixedThisTurn: PathSetLike;
 }
@@ -492,56 +495,146 @@ async function tryDartFix(filePath: string): Promise<string[]> {
   return diffProjectSnapshot(pubspecDir, before);
 }
 
-export async function runAutofix(
-  filePath: string,
-  cwd: string,
-  getFlag: PipelineContext["getFlag"],
-  dbg: PipelineContext["dbg"],
-  deps: Pick<PipelineDeps, "biomeClient" | "ruffClient" | "fixedThisTurn">,
-  getFlagSource?: PipelineContext["getFlagSource"],
-): Promise<{
+interface AutofixResult {
   fixedCount: number;
   autofixTools: string[];
   attemptedTools: string[];
   changedFiles: string[];
   needsContentRefresh: boolean;
   skipReason?: string;
-}> {
-  const { biomeClient, ruffClient, fixedThisTurn } = deps;
-  const noAutofix = getFlag("no-autofix", filePath);
-  let fixedCount = 0;
-  const autofixTools: string[] = [];
-  const attemptedTools: string[] = [];
-  const changedFiles = new Set<string>();
-  const markTargetChanged = () => changedFiles.add(path.resolve(filePath));
-  let needsContentRefresh = false;
+}
 
-  if (fixedThisTurn.has(filePath)) {
-    dbg(`autofix: skipped for ${filePath} (already fixed this turn)`);
+interface AutofixTarget {
+  readonly filePath: string;
+  readonly cwd: string;
+  readonly dbg: PipelineContext["dbg"];
+  readonly biomeClient: ClientSlot<BiomeClient>;
+  readonly ruffClient: ClientSlot<RuffClient>;
+}
+
+interface AutofixFix {
+  fixed: number;
+  projectChangedFiles?: string[];
+  message: string;
+}
+
+type AutofixRunner = (target: AutofixTarget) => Promise<AutofixFix | undefined>;
+
+function issuesFixedMessage(tool: string, fixed: number, filePath: string): string {
+  return `autofix: ${tool} fixed ${fixed} issue(s) in ${filePath}`;
+}
+
+function countedAutofix(
+  tool: string,
+  attempt: (filePath: string, cwd: string) => Promise<number>,
+  describe: (fixed: number, filePath: string) => string = (fixed, filePath) =>
+    issuesFixedMessage(tool, fixed, filePath),
+): AutofixRunner {
+  return async ({ filePath, cwd }) => {
+    const fixed = await attempt(filePath, cwd);
+    return { fixed, message: describe(fixed, filePath) };
+  };
+}
+
+function projectAutofix(
+  attempt: (filePath: string) => Promise<string[]>,
+  label: string,
+): AutofixRunner {
+  return async ({ filePath }) => {
+    const projectChangedFiles = await attempt(filePath);
     return {
-      fixedCount,
-      autofixTools,
-      attemptedTools,
-      changedFiles: [],
-      needsContentRefresh,
-      skipReason: "already_fixed_this_turn",
+      fixed: projectChangedFiles.length,
+      projectChangedFiles,
+      message: `autofix: ${label} changed ${projectChangedFiles.length} file(s) from ${filePath}`,
     };
-  }
+  };
+}
 
-  if (noAutofix) {
-    const source = getFlagSource?.("no-autofix", filePath);
-    dbg(`autofix: skipped for ${filePath} (--no-autofix${source ? `, source=${source}` : ""})`);
-    return {
-      fixedCount,
-      autofixTools,
-      attemptedTools,
-      changedFiles: [],
-      needsContentRefresh,
-      skipReason: "disabled_by_flag",
-    };
+const runRuffAutofix: AutofixRunner = async ({ filePath, cwd, dbg, ruffClient }) => {
+  const ruff = ruffClient.kind === "ready" ? ruffClient.client : undefined;
+  const ruffReady = ruff?.isPythonFile(filePath) ? await ruff.ensureAvailable() : false;
+  if (!ruff || !ruffReady) {
+    dbg(`autofix: ruff unavailable for ${filePath}`);
+    return undefined;
   }
+  const result = await ruff.fixFileAsync(filePath, cwd);
+  const fixed = result.success ? result.fixed : 0;
+  return { fixed, message: issuesFixedMessage("ruff", fixed, filePath) };
+};
 
-  const autofixContext = {
+const runBiomeAutofix: AutofixRunner = async ({ filePath, cwd, dbg, biomeClient }) => {
+  const biome = biomeClient.kind === "ready" ? biomeClient.client : undefined;
+  const biomeReady = biome?.isSupportedFile(filePath) ? await biome.ensureAvailable() : false;
+  if (!biome || !biomeReady) {
+    dbg(`autofix: biome unavailable or unsupported for ${filePath}`);
+    return undefined;
+  }
+  const result = await biome.fixFileAsync(filePath, cwd);
+  const fixed = result.success ? result.fixed : 0;
+  return { fixed, message: issuesFixedMessage("biome", fixed, filePath) };
+};
+
+const AUTOFIX_RUNNERS = new Map<string, AutofixRunner>([
+  ["ruff", runRuffAutofix],
+  ["biome", runBiomeAutofix],
+  ["eslint", countedAutofix("eslint", tryEslintFix)],
+  ["stylelint", countedAutofix("stylelint", tryStylelintFix)],
+  ["sqlfluff", countedAutofix("sqlfluff", trySqlfluffFix)],
+  ["rubocop", countedAutofix("rubocop", tryRubocopFix)],
+  ["ktlint", countedAutofix("ktlint", tryKtlintFix)],
+  ["rust-clippy", projectAutofix(tryRustClippyFix, "rust-clippy")],
+  ["dart-analyze", projectAutofix(tryDartFix, "dart fix")],
+  [
+    "golangci-lint",
+    countedAutofix(
+      "golangci-lint",
+      tryGolangciLintFix,
+      (_, filePath) => `autofix: golangci-lint fixed ${filePath}`,
+    ),
+  ],
+  [
+    "detekt",
+    countedAutofix(
+      "detekt",
+      tryDetektFix,
+      (_, filePath) => `autofix: detekt --auto-correct fixed ${filePath}`,
+    ),
+  ],
+  [
+    "ktfmt",
+    countedAutofix("ktfmt", tryKtfmtFix, (_, filePath) => `autofix: ktfmt formatted ${filePath}`),
+  ],
+  [
+    "markdownlint",
+    countedAutofix(
+      "markdownlint",
+      tryMarkdownlintFix,
+      (_, filePath) => `autofix: markdownlint --fix fixed ${filePath}`,
+    ),
+  ],
+  [
+    "oxlint",
+    countedAutofix(
+      "oxlint",
+      tryOxlintFix,
+      (_, filePath) => `autofix: oxlint --fix fixed ${filePath}`,
+    ),
+  ],
+]);
+
+function skippedAutofix(skipReason: string): AutofixResult {
+  return {
+    fixedCount: 0,
+    autofixTools: [],
+    attemptedTools: [],
+    changedFiles: [],
+    needsContentRefresh: false,
+    skipReason,
+  };
+}
+
+function autofixContextFor(cwd: string): AutofixPolicyContext {
+  return {
     hasEslintConfig: hasEslintConfig(cwd),
     hasStylelintConfig: hasStylelintConfig(cwd),
     hasSqlfluffConfig: hasSqlfluffConfig(cwd),
@@ -553,251 +646,177 @@ export async function runAutofix(
     hasKtlintConfig: hasKtlintConfig(cwd),
     hasOxlintConfig: hasOxlintConfig(cwd),
   };
+}
+
+function selectAutofixTools(
+  filePath: string,
+  cwd: string,
+  dbg: PipelineContext["dbg"],
+): AutofixToolName[] | AutofixResult {
+  const autofixContext = autofixContextFor(cwd);
   const autofixPolicy = getAutofixPolicyForFile(filePath, autofixContext);
   const preferredAutofixTools = autofixPolicy?.safe
     ? getPreferredAutofixTools(filePath, autofixContext)
     : [];
-
   dbg(
     `autofix: policy for ${filePath} -> ${autofixPolicy?.defaultTool ?? "none"} ` +
       `(preferred: ${preferredAutofixTools.join(",") || "none"}, gate: ${autofixPolicy?.gate ?? "none"}, safe: ${autofixPolicy?.safe ? "yes" : "no"})`,
   );
-
   if (!autofixPolicy) {
     dbg(`autofix: no policy for ${filePath}`);
-    return {
-      fixedCount,
-      autofixTools,
-      attemptedTools,
-      changedFiles: [],
-      needsContentRefresh,
-      skipReason: "no_policy",
-    };
+    return skippedAutofix("no_policy");
   }
-
   if (!autofixPolicy.safe || preferredAutofixTools.length === 0) {
     dbg(`autofix: no safe preferred tools for ${filePath}`);
-    return {
-      fixedCount,
-      autofixTools,
-      attemptedTools,
-      changedFiles: [],
-      needsContentRefresh,
-      skipReason: "no_safe_tools",
-    };
+    return skippedAutofix("no_safe_tools");
+  }
+  return preferredAutofixTools;
+}
+
+interface AutofixProgress {
+  fixedCount: number;
+  autofixTools: string[];
+  attemptedTools: string[];
+  changedFiles: Set<string>;
+  needsContentRefresh: boolean;
+}
+
+function recordAutofix(
+  result: AutofixProgress,
+  toolName: string,
+  fix: AutofixFix,
+  target: AutofixTarget,
+): void {
+  result.fixedCount += fix.fixed;
+  result.autofixTools.push(`${toolName}:${fix.fixed}`);
+  if (fix.projectChangedFiles) {
+    for (const changedFile of fix.projectChangedFiles) result.changedFiles.add(changedFile);
+  } else {
+    result.changedFiles.add(path.resolve(target.filePath));
+  }
+  target.dbg(fix.message);
+  result.needsContentRefresh = true;
+}
+
+export async function runAutofix(
+  filePath: string,
+  cwd: string,
+  getFlag: PipelineContext["getFlag"],
+  dbg: PipelineContext["dbg"],
+  deps: Pick<PipelineDeps, "biomeClient" | "ruffClient" | "fixedThisTurn">,
+  getFlagSource?: PipelineContext["getFlagSource"],
+): Promise<AutofixResult> {
+  const { biomeClient, ruffClient, fixedThisTurn } = deps;
+  const noAutofix = getFlag("no-autofix", filePath);
+  if (fixedThisTurn.has(filePath)) {
+    dbg(`autofix: skipped for ${filePath} (already fixed this turn)`);
+    return skippedAutofix("already_fixed_this_turn");
+  }
+  if (noAutofix) {
+    const source = getFlagSource?.("no-autofix", filePath);
+    dbg(`autofix: skipped for ${filePath} (--no-autofix${source ? `, source=${source}` : ""})`);
+    return skippedAutofix("disabled_by_flag");
+  }
+  const selection = selectAutofixTools(filePath, cwd, dbg);
+  if (!Array.isArray(selection)) return selection;
+
+  const target: AutofixTarget = { filePath, cwd, dbg, biomeClient, ruffClient };
+  const result: AutofixProgress = {
+    fixedCount: 0,
+    autofixTools: [],
+    attemptedTools: [],
+    changedFiles: new Set<string>(),
+    needsContentRefresh: false,
+  };
+  for (const toolName of selection) {
+    result.attemptedTools.push(toolName);
+    const fix = await AUTOFIX_RUNNERS.get(toolName)?.(target);
+    if (!fix || fix.fixed <= 0) continue;
+    fixedThisTurn.add(filePath);
+    recordAutofix(result, toolName, fix, target);
   }
 
-  for (const toolName of preferredAutofixTools) {
-    attemptedTools.push(toolName);
-    if (toolName === "ruff") {
-      const ruffReady = ruffClient.isPythonFile(filePath)
-        ? await ruffClient.ensureAvailable()
-        : false;
-      if (!ruffReady) {
-        dbg(`autofix: ruff unavailable for ${filePath}`);
-        continue;
-      }
-      const result = await ruffClient.fixFileAsync(filePath, cwd);
-      if (result.success && result.fixed > 0) {
-        fixedCount += result.fixed;
-        autofixTools.push(`ruff:${result.fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: ruff fixed ${result.fixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "biome") {
-      const biomeReady = biomeClient.isSupportedFile(filePath)
-        ? await biomeClient.ensureAvailable()
-        : false;
-      if (!biomeReady) {
-        dbg(`autofix: biome unavailable or unsupported for ${filePath}`);
-        continue;
-      }
-      const result = await biomeClient.fixFileAsync(filePath, cwd);
-      if (result.success && result.fixed > 0) {
-        fixedCount += result.fixed;
-        autofixTools.push(`biome:${result.fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: biome fixed ${result.fixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "eslint") {
-      const eslintFixed = await tryEslintFix(filePath, cwd);
-      if (eslintFixed > 0) {
-        fixedCount += eslintFixed;
-        autofixTools.push(`eslint:${eslintFixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: eslint fixed ${eslintFixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "stylelint") {
-      const stylelintFixed = await tryStylelintFix(filePath, cwd);
-      if (stylelintFixed > 0) {
-        fixedCount += stylelintFixed;
-        autofixTools.push(`stylelint:${stylelintFixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: stylelint fixed ${stylelintFixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "sqlfluff") {
-      const sqlfluffFixed = await trySqlfluffFix(filePath, cwd);
-      if (sqlfluffFixed > 0) {
-        fixedCount += sqlfluffFixed;
-        autofixTools.push(`sqlfluff:${sqlfluffFixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: sqlfluff fixed ${sqlfluffFixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "rubocop") {
-      const rubocopFixed = await tryRubocopFix(filePath, cwd);
-      if (rubocopFixed > 0) {
-        fixedCount += rubocopFixed;
-        autofixTools.push(`rubocop:${rubocopFixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: rubocop fixed ${rubocopFixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "ktlint") {
-      const ktlintFixed = await tryKtlintFix(filePath, cwd);
-      if (ktlintFixed > 0) {
-        fixedCount += ktlintFixed;
-        autofixTools.push(`ktlint:${ktlintFixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: ktlint fixed ${ktlintFixed} issue(s) in ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "rust-clippy") {
-      const clippyChangedFiles = await tryRustClippyFix(filePath);
-      if (clippyChangedFiles.length > 0) {
-        fixedCount += clippyChangedFiles.length;
-        autofixTools.push(`rust-clippy:${clippyChangedFiles.length}`);
-        fixedThisTurn.add(filePath);
-        for (const changedFile of clippyChangedFiles) changedFiles.add(changedFile);
-        dbg(`autofix: rust-clippy changed ${clippyChangedFiles.length} file(s) from ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "dart-analyze") {
-      const dartChangedFiles = await tryDartFix(filePath);
-      if (dartChangedFiles.length > 0) {
-        fixedCount += dartChangedFiles.length;
-        autofixTools.push(`dart-analyze:${dartChangedFiles.length}`);
-        fixedThisTurn.add(filePath);
-        for (const changedFile of dartChangedFiles) changedFiles.add(changedFile);
-        dbg(`autofix: dart fix changed ${dartChangedFiles.length} file(s) from ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "golangci-lint") {
-      const fixed = await tryGolangciLintFix(filePath, cwd);
-      if (fixed > 0) {
-        fixedCount += fixed;
-        autofixTools.push(`golangci-lint:${fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: golangci-lint fixed ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "detekt") {
-      const fixed = await tryDetektFix(filePath, cwd);
-      if (fixed > 0) {
-        fixedCount += fixed;
-        autofixTools.push(`detekt:${fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: detekt --auto-correct fixed ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "ktfmt") {
-      const fixed = await tryKtfmtFix(filePath, cwd);
-      if (fixed > 0) {
-        fixedCount += fixed;
-        autofixTools.push(`ktfmt:${fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: ktfmt formatted ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "markdownlint") {
-      const fixed = await tryMarkdownlintFix(filePath, cwd);
-      if (fixed > 0) {
-        fixedCount += fixed;
-        autofixTools.push(`markdownlint:${fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: markdownlint --fix fixed ${filePath}`);
-        needsContentRefresh = true;
-      }
-      continue;
-    }
-
-    if (toolName === "oxlint") {
-      const fixed = await tryOxlintFix(filePath, cwd);
-      if (fixed > 0) {
-        fixedCount += fixed;
-        autofixTools.push(`oxlint:${fixed}`);
-        fixedThisTurn.add(filePath);
-        markTargetChanged();
-        dbg(`autofix: oxlint --fix fixed ${filePath}`);
-        needsContentRefresh = true;
-      }
-    }
-  }
-
-  if (attemptedTools.length > 0 && autofixTools.length === 0) {
+  if (result.attemptedTools.length > 0 && result.autofixTools.length === 0) {
     dbg(
-      `autofix: attempted ${attemptedTools.join(",")} for ${filePath}, but no fixes were applied`,
+      `autofix: attempted ${result.attemptedTools.join(",")} for ${filePath}, but no fixes were applied`,
     );
   }
+  return { ...result, changedFiles: [...result.changedFiles] };
+}
 
-  return {
-    fixedCount,
-    autofixTools,
-    attemptedTools,
-    changedFiles: [...changedFiles],
-    needsContentRefresh,
-  };
+type LspServiceHandle = ReturnType<Awaited<ReturnType<typeof loadLspService>>["getLSPService"]>;
+
+function lspSyncAbandonReason(aborted: boolean, spawnInFlight: boolean): string {
+  if (aborted) return "aborted";
+  return spawnInFlight ? "spawn-in-flight" : "timeout";
+}
+
+function lspSyncAbandonCause(aborted: boolean, spawnInFlight: boolean, budgetMs: number): string {
+  if (aborted) return "aborted (Escape)";
+  if (spawnInFlight) {
+    return `timed out after ${budgetMs}ms; reason: spawn-in-flight (server still cold-spawning)`;
+  }
+  return `timed out after ${budgetMs}ms; server slow/wedged`;
+}
+
+function bailWhenAborted(bail: AbortSignal | undefined): Promise<"bailed"> {
+  return new Promise<"bailed">((resolve) => {
+    if (!bail || bail.aborted) {
+      resolve("bailed");
+      return;
+    }
+    bail.addEventListener(
+      "abort",
+      () => {
+        resolve("bailed");
+      },
+      { once: true },
+    );
+  });
+}
+
+async function touchWithinBudget(
+  lspService: LspServiceHandle,
+  filePath: string,
+  fileContent: string,
+  dbg: PipelineContext["dbg"],
+): Promise<void> {
+  const budgetMs = lspSyncBudgetMs();
+  const abort = getAmbientAbortSignal();
+  if (abort?.aborted) return;
+  const bail = combineAbortSignals(abort, AbortSignal.timeout(budgetMs));
+  const startedAt = Date.now();
+  const touch = lspService
+    .touchFile(filePath, fileContent, {
+      diagnostics: "none",
+      source: "lsp_sync",
+      clientScope: "primary",
+      maxClientWaitMs: LSP_SPAWN_BUDGET_MS,
+    })
+    .then(() => "done" as const)
+    .catch((cause: unknown) => {
+      dbg(`LSP resync after autofix error: ${String(cause)}`);
+      return "done" as const;
+    });
+  const outcome = await Promise.race([touch, bailWhenAborted(bail)]);
+  if (outcome !== "bailed") return;
+  const aborted = abort?.aborted === true;
+  const spawnInFlight =
+    !aborted &&
+    lspService.isSpawnInFlight instanceof Function &&
+    lspService.isSpawnInFlight(filePath);
+  logLatency({
+    type: "phase",
+    phase: "lsp_sync_abandoned",
+    filePath,
+    durationMs: Date.now() - startedAt,
+    metadata: {
+      source: "lsp_sync",
+      reason: lspSyncAbandonReason(aborted, spawnInFlight),
+      budgetMs,
+    },
+  });
+  dbg(`LSP resync ${lspSyncAbandonCause(aborted, spawnInFlight, budgetMs)} for ${filePath}`);
 }
 
 export async function resyncLspFile(
@@ -810,62 +829,15 @@ export async function resyncLspFile(
 ): Promise<void> {
   if (getFlag("no-lsp")) return;
   if (!needsContentRefresh && lspSyncCompleted) return;
-
-  const limitCheck = exceedsLspSyncLimits(filePath, fileContent);
-  if (limitCheck.tooLarge) return;
+  if (exceedsLspSyncLimits(filePath, fileContent).tooLarge) return;
 
   try {
     const lspService = (await loadLspService()).getLSPService();
     if (lspService.supportsLSP(filePath)) {
-      const budgetMs = lspSyncBudgetMs();
-      const abort = getAmbientAbortSignal();
-      if (abort?.aborted) return;
-      const bail = combineAbortSignals(abort, AbortSignal.timeout(budgetMs));
-      const startedAt = Date.now();
-      const touch = lspService
-        .touchFile(filePath, fileContent, {
-          diagnostics: "none",
-          source: "lsp_sync",
-          clientScope: "primary",
-          maxClientWaitMs: LSP_SPAWN_BUDGET_MS,
-        })
-        .then(() => "done" as const)
-        .catch((err) => {
-          dbg(`LSP resync after autofix error: ${err}`);
-          return "done" as const;
-        });
-      const bailed = new Promise<"bailed">((resolve) => {
-        if (!bail || bail.aborted) return resolve("bailed");
-        bail.addEventListener("abort", () => resolve("bailed"), { once: true });
-      });
-      const outcome = await Promise.race([touch, bailed]);
-      if (outcome === "bailed") {
-        const spawnInFlight =
-          !abort?.aborted &&
-          isFunction(lspService.isSpawnInFlight) &&
-          lspService.isSpawnInFlight(filePath);
-        const reason = abort?.aborted ? "aborted" : spawnInFlight ? "spawn-in-flight" : "timeout";
-        logLatency({
-          type: "phase",
-          phase: "lsp_sync_abandoned",
-          filePath,
-          durationMs: Date.now() - startedAt,
-          metadata: {
-            source: "lsp_sync",
-            reason,
-            budgetMs,
-          },
-        });
-        const cause = abort?.aborted
-          ? "aborted (Escape)"
-          : spawnInFlight
-            ? `timed out after ${budgetMs}ms; reason: spawn-in-flight (server still cold-spawning)`
-            : `timed out after ${budgetMs}ms; server slow/wedged`;
-        dbg(`LSP resync ${cause} for ${filePath}`);
-      }
+      await touchWithinBudget(lspService, filePath, fileContent, dbg);
     }
   } catch (err) {
-    dbg(`LSP resync after autofix error: ${err}`);
+    dbg(`LSP resync after autofix error: ${String(err)}`);
   }
 }
 
@@ -956,7 +928,7 @@ export async function runFormatPhase(
       reason: message,
     });
     formatFailures.push(message);
-    dbg(`autoformat error: ${err}`);
+    dbg(`autoformat error: ${String(err)}`);
   }
 
   try {
@@ -993,54 +965,68 @@ function buildEnrichedBlockerOutput(blockers: Diagnostic[], fileContent: string)
   return out;
 }
 
-export async function runPipeline(
-  ctx: PipelineContext,
-  deps: PipelineDeps,
-): Promise<PipelineResult> {
-  const { filePath, cwd, toolName, getFlag, getFlagSource, dbg } = ctx;
-  const { getFormatService } = deps;
+interface PipelineRun {
+  readonly ctx: PipelineContext;
+  readonly deps: PipelineDeps;
+  readonly phase: PhaseTracker;
+  readonly piChangedFiles: Set<string>;
+  fileContent: string | undefined;
+}
 
-  const phase = createPhaseTracker(toolName, filePath);
-  const pipelineStart = Date.now();
-  clearGraphCache();
-  phase.start("total");
+interface FormatOutcome {
+  formatChanged: boolean;
+  formattersUsed: string[];
+  formatFailures: string[];
+}
 
-  phase.start("read_file");
-  let fileContent: string | undefined;
+type DispatchIntegration = Awaited<ReturnType<typeof loadDispatchIntegration>>;
+type CascadeRun = import("./cascade-types.ts").CascadeRun;
+
+function readFileContent(filePath: string): string | undefined {
   try {
-    fileContent = nodeFs.readFileSync(filePath, "utf-8");
-  } catch {}
-  phase.end("read_file");
+    return nodeFs.readFileSync(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
 
-  phase.start("format");
-  let formatChanged = false;
-  let formattersUsed: string[] = [];
-  let formatFailures: string[] = [];
-  const piChangedFiles = new Set<string>();
+function telemetryDefaults(ctx: PipelineContext) {
+  return {
+    model: ctx.telemetry?.model ?? "unknown",
+    sessionId: ctx.telemetry?.sessionId ?? "unknown",
+    turnIndex: ctx.telemetry?.turnIndex ?? 0,
+    writeIndex: ctx.telemetry?.writeIndex ?? 0,
+  };
+}
+
+async function formatImmediately(run: PipelineRun, outcome: FormatOutcome): Promise<void> {
+  const { filePath, cwd, dbg } = run.ctx;
+  const formatResult = await runFormatPhase(filePath, run.deps.getFormatService, dbg);
+  outcome.formatChanged = formatResult.formatChanged;
+  outcome.formattersUsed = formatResult.formattersUsed;
+  outcome.formatFailures = formatResult.formatFailures;
+  run.fileContent = formatResult.fileContent;
+  if (!outcome.formatChanged) return;
+  const absPath = path.resolve(filePath);
+  run.piChangedFiles.add(absPath);
+  publishFilesTouched({
+    reason: "format",
+    paths: [absPath],
+    cwd,
+    dbg,
+    fixes: outcome.formattersUsed.map((tool) => ({ path: absPath, tool, kind: "format" })),
+  });
+}
+
+async function formatPipelinePhase(run: PipelineRun): Promise<FormatOutcome> {
+  const { filePath, getFlag, getFlagSource, dbg } = run.ctx;
+  run.phase.start("format");
+  const outcome: FormatOutcome = { formatChanged: false, formattersUsed: [], formatFailures: [] };
   const autoformatDisabled = !!getFlag("no-autoformat", filePath);
   const immediateFormat = !!getFlag("immediate-format");
-  const formatDeferred = !autoformatDisabled && !immediateFormat && !!fileContent;
-  if (!autoformatDisabled && immediateFormat && fileContent) {
-    const formatResult = await runFormatPhase(filePath, getFormatService, dbg);
-    formatChanged = formatResult.formatChanged;
-    formattersUsed = formatResult.formattersUsed;
-    formatFailures = formatResult.formatFailures;
-    fileContent = formatResult.fileContent;
-    if (formatChanged) {
-      const absPath = path.resolve(filePath);
-      piChangedFiles.add(absPath);
-      publishFilesTouched({
-        reason: "format",
-        paths: [absPath],
-        cwd,
-        dbg,
-        fixes: formattersUsed.map((tool) => ({
-          path: absPath,
-          tool,
-          kind: "format",
-        })),
-      });
-    }
+  const formatDeferred = !autoformatDisabled && !immediateFormat && !!run.fileContent;
+  if (!autoformatDisabled && immediateFormat && run.fileContent) {
+    await formatImmediately(run, outcome);
   } else if (formatDeferred) {
     dbg(`autoformat: deferred until agent_end for ${filePath}`);
   } else if (autoformatDisabled) {
@@ -1049,88 +1035,130 @@ export async function runPipeline(
       `autoformat: skipped for ${filePath} (--no-autoformat${source ? `, source=${source}` : ""})`,
     );
   }
-  phase.end("format", {
-    formattersUsed,
-    formatChanged,
+  run.phase.end("format", {
+    formattersUsed: outcome.formattersUsed,
+    formatChanged: outcome.formatChanged,
     deferred: formatDeferred,
   });
+  return outcome;
+}
 
-  phase.start("autofix");
-  let fixedCount = 0;
-  let autofixTools: string[] = [];
-  let attemptedTools: string[] = [];
-  let autofixChangedFiles: string[] = [];
-  let fixRefresh = false;
-  let autofixSkipReason: string | undefined;
-  if (ctx.autofixMode === "deferred") {
-    autofixSkipReason = "deferred_to_agent_end";
-    dbg(`autofix: deferred until agent_end for ${filePath}`);
-  } else
-    ({
-      fixedCount,
-      autofixTools,
-      attemptedTools,
-      changedFiles: autofixChangedFiles,
-      needsContentRefresh: fixRefresh,
-      skipReason: autofixSkipReason,
-    } = await runAutofix(filePath, cwd, getFlag, dbg, deps, getFlagSource));
-  for (const changedFile of autofixChangedFiles) {
-    piChangedFiles.add(path.resolve(changedFile));
-  }
-  if (autofixChangedFiles.length > 0) {
-    const absChangedFiles = autofixChangedFiles.map((f) => path.resolve(f));
-    const toolNames = autofixTools.map((t) => t.split(":")[0]);
-    publishFilesTouched({
-      reason: "autofix",
-      paths: absChangedFiles,
-      cwd,
-      dbg,
-      fixes: absChangedFiles.flatMap((p) =>
-        toolNames.map((tool) => ({ path: p, tool, kind: "autofix" as const })),
-      ),
-    });
-  }
-  if (fixRefresh) {
-    try {
-      fileContent = nodeFs.readFileSync(filePath, "utf-8");
-    } catch {
-      fileContent = undefined;
-    }
-  }
-  phase.end("autofix", {
-    fixedCount,
-    tools: autofixTools,
-    attemptedTools,
-    skipReason: autofixSkipReason,
+function deferredAutofix(ctx: PipelineContext): AutofixResult {
+  ctx.dbg(`autofix: deferred until agent_end for ${ctx.filePath}`);
+  return {
+    fixedCount: 0,
+    autofixTools: [],
+    attemptedTools: [],
+    changedFiles: [],
+    needsContentRefresh: false,
+    skipReason: "deferred_to_agent_end",
+  };
+}
+
+function publishAutofixChanges(run: PipelineRun, autofix: AutofixResult): void {
+  const { cwd, dbg } = run.ctx;
+  const absChangedFiles = autofix.changedFiles.map((f) => path.resolve(f));
+  const toolNames = autofix.autofixTools.map((t) => t.split(":")[0]);
+  publishFilesTouched({
+    reason: "autofix",
+    paths: absChangedFiles,
+    cwd,
+    dbg,
+    fixes: absChangedFiles.flatMap((p) =>
+      toolNames.map((tool) => ({ path: p, tool, kind: "autofix" as const })),
+    ),
   });
+}
 
-  phase.start("lsp_sync");
+async function autofixPipelinePhase(run: PipelineRun): Promise<AutofixResult> {
+  const { ctx, deps } = run;
+  const { filePath, cwd, getFlag, getFlagSource, dbg } = ctx;
+  run.phase.start("autofix");
+  const autofix =
+    ctx.autofixMode === "deferred"
+      ? deferredAutofix(ctx)
+      : await runAutofix(filePath, cwd, getFlag, dbg, deps, getFlagSource);
+  for (const changedFile of autofix.changedFiles) {
+    run.piChangedFiles.add(path.resolve(changedFile));
+  }
+  if (autofix.changedFiles.length > 0) publishAutofixChanges(run, autofix);
+  if (autofix.needsContentRefresh) run.fileContent = readFileContent(filePath);
+  run.phase.end("autofix", {
+    fixedCount: autofix.fixedCount,
+    tools: autofix.autofixTools,
+    attemptedTools: autofix.attemptedTools,
+    skipReason: autofix.skipReason,
+  });
+  return autofix;
+}
+
+async function lspSyncPipelinePhase(run: PipelineRun): Promise<void> {
+  const { filePath, getFlag, dbg } = run.ctx;
+  run.phase.start("lsp_sync");
   let lspSyncCompleted = false;
-  if (fileContent) {
-    await resyncLspFile(filePath, fileContent, true, false, getFlag, dbg);
+  if (run.fileContent) {
+    await resyncLspFile(filePath, run.fileContent, true, false, getFlag, dbg);
     lspSyncCompleted = true;
   }
-  phase.end("lsp_sync", { completed: lspSyncCompleted, finalContent: true });
+  run.phase.end("lsp_sync", { completed: lspSyncCompleted, finalContent: true });
+}
 
-  phase.start("dispatch_lint");
+function publishFileDiagnostics(run: PipelineRun, dispatchResult: DispatchResult): void {
+  const { filePath, cwd, dbg } = run.ctx;
+  const absPath = path.resolve(filePath);
+  const wasDirty = wasPreviouslyReportedDirty(absPath);
+  if (dispatchResult.diagnostics.length === 0 && !wasDirty) return;
+  publishDiagnostics({
+    cwd,
+    files: [
+      {
+        path: absPath,
+        diagnostics: dispatchResult.diagnostics.map(toPilensDiagnosticEntry),
+      },
+    ],
+    dbg,
+  });
+}
+
+function diagnosticIdentity(d: Diagnostic): string {
+  return [
+    d.tool || "",
+    d.id || "",
+    d.rule ?? "",
+    d.filePath || "",
+    d.line ?? 0,
+    d.column ?? 0,
+  ].join("|");
+}
+
+function logShownDiagnostics(ctx: PipelineContext, dispatchResult: DispatchResult): void {
+  if (dispatchResult.diagnostics.length === 0) return;
+  const logger = getDiagnosticLogger();
+  const tracker = getDiagnosticTracker();
+  tracker.trackShown(dispatchResult.diagnostics);
+  const inlineKeys = new Set(
+    [...dispatchResult.blockers, ...dispatchResult.fixed].map(diagnosticIdentity),
+  );
+  for (const d of dispatchResult.diagnostics) {
+    logger.logCaught(d, telemetryDefaults(ctx), inlineKeys.has(diagnosticIdentity(d)));
+  }
+}
+
+async function dispatchLintForFile(
+  run: PipelineRun,
+): Promise<{ dispatchResult: DispatchResult; integration: DispatchIntegration }> {
+  const { ctx } = run;
+  const { filePath, cwd, getFlag, dbg } = ctx;
+  run.phase.start("dispatch_lint");
   dbg(`dispatch: running lint tools for ${filePath}`);
-
-  const piApi: PiAgentAPI = {
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    getFlag: getFlag as (flag: string) => boolean | string | undefined,
-  };
-  const { dispatchLintWithResult, computeCascadeForFile } = await loadDispatchIntegration();
-  const dispatchResult = await dispatchLintWithResult(
+  const piApi: PiAgentAPI = { getFlag };
+  const integration = await loadDispatchIntegration();
+  const dispatchResult = await integration.dispatchLintWithResult(
     filePath,
     cwd,
     piApi,
     ctx.modifiedRanges,
-    {
-      model: ctx.telemetry?.model ?? "unknown",
-      sessionId: ctx.telemetry?.sessionId ?? "unknown",
-      turnIndex: ctx.telemetry?.turnIndex ?? 0,
-      writeIndex: ctx.telemetry?.writeIndex ?? 0,
-    },
+    telemetryDefaults(ctx),
     {
       projectRoot: ctx.projectRoot,
       writeIndex: ctx.telemetry?.writeIndex,
@@ -1139,151 +1167,218 @@ export async function runPipeline(
     },
   );
   recordDiagnostics(filePath, dispatchResult.diagnostics, ctx.telemetry?.writeIndex);
-  {
-    const absPath = path.resolve(filePath);
-    const wasDirty = wasPreviouslyReportedDirty(absPath);
-    if (dispatchResult.diagnostics.length > 0 || wasDirty) {
-      publishDiagnostics({
-        cwd,
-        files: [
-          {
-            path: absPath,
-            diagnostics: dispatchResult.diagnostics.map(toPilensDiagnosticEntry),
-          },
-        ],
-        dbg,
-      });
-    }
+  publishFileDiagnostics(run, dispatchResult);
+  return { dispatchResult, integration };
+}
+
+function dispatchOutput(dispatchResult: DispatchResult, fileContent: string | undefined): string {
+  if (dispatchResult.hasBlockers && fileContent) {
+    const rest = dispatchResult.output.slice(dispatchResult.blockerOutput.length);
+    return buildEnrichedBlockerOutput(dispatchResult.blockers, fileContent) + rest;
   }
-  const hasBlockers = dispatchResult.hasBlockers;
+  return dispatchResult.output ? `\n\n${dispatchResult.output}` : "";
+}
+
+function formatFailureNote(formatFailures: string[]): string {
+  const details = formatFailures.slice(0, 3).join("; ");
+  const suffix = formatFailures.length > 3 ? `; ... and ${formatFailures.length - 3} more` : "";
+  return `\n\n⚠️ Auto-format failed: ${details}${suffix}`;
+}
+
+function changedFileList(run: PipelineRun): string {
+  const changedList = [...run.piChangedFiles].map((changedFile) =>
+    toRunnerDisplayPath(run.ctx.cwd, changedFile),
+  );
+  if (changedList.length === 0) return "";
+  const topFiles = changedList
+    .slice(0, 8)
+    .map((f) => "  - " + f)
+    .join("\n");
+  const overflow =
+    changedList.length > 8 ? "\n  - ... and " + (changedList.length - 8) + " more" : "";
+  return "\nModified files:\n" + topFiles + overflow;
+}
+
+function autofixedTarget(ctx: PipelineContext, autofix: AutofixResult): boolean {
+  return (
+    ctx.autofixMode !== "deferred" &&
+    autofix.changedFiles.some(
+      (changedFile) => path.resolve(changedFile) === path.resolve(ctx.filePath),
+    )
+  );
+}
+
+function modifiedFilesNote(run: PipelineRun, autofix: AutofixResult): string {
+  const { ctx } = run;
+  const fileList = changedFileList(run);
+  if (autofixedTarget(ctx, autofix)) {
+    return `\n\n⚠️ **The attached full content for ${toRunnerDisplayPath(ctx.cwd, ctx.filePath)} is authoritative after autofix. You MUST re-read any other modified side-effect files before editing them.**${fileList}`;
+  }
+  return `\n\n⚠️ **File was modified by auto-format/fix. You MUST re-read modified file(s) before making any further edits — the content on disk has changed (whitespace, indentation, quotes, or code). Editing from memory will produce mismatches.**${fileList}`;
+}
+
+function composePipelineOutput(
+  run: PipelineRun,
+  dispatchResult: DispatchResult,
+  format: FormatOutcome,
+  autofix: AutofixResult,
+): string {
+  let output = dispatchOutput(dispatchResult, run.fileContent);
+  if (autofix.fixedCount > 0) {
+    const detail = autofix.autofixTools.length > 0 ? ` (${autofix.autofixTools.join(", ")})` : "";
+    output += `\n\n✅ Auto-fixed ${autofix.fixedCount} issue(s)${detail}`;
+  }
+  if (format.formatFailures.length > 0) output += formatFailureNote(format.formatFailures);
+  if (format.formatChanged || autofix.fixedCount > 0) output += modifiedFilesNote(run, autofix);
+  return output;
+}
+
+function failedCascade(filePath: string, origin: CascadeRun["origin"]): CascadeRun {
+  return {
+    filePath,
+    origin,
+    result: undefined,
+    neighborCount: 0,
+    diagnosticCount: 0,
+    skipReason: "error",
+    indeterminate: { reason: "error", detail: "cascade computation failed" },
+  };
+}
+
+function startCascade(
+  run: PipelineRun,
+  computeCascadeForFile: DispatchIntegration["computeCascadeForFile"],
+  hasBlockers: boolean,
+): Promise<CascadeRun> | undefined {
+  const { ctx } = run;
+  const { filePath, cwd, dbg } = ctx;
+  const cascadeOrigin = {
+    turnSeq: ctx.telemetry?.turnIndex,
+    writeSeq: ctx.telemetry?.writeIndex,
+    projectSeq: ctx.seqState?.projectSeq(),
+  };
+  if (ctx.getFlag("no-lsp")) return undefined;
+  return computeCascadeForFile(filePath, cwd, {
+    hasBlockers,
+    dbg,
+    turnSeq: ctx.telemetry?.turnIndex,
+    writeSeq: ctx.telemetry?.writeIndex,
+    seqState: ctx.seqState,
+    turnEndCascadeSettleStart: ctx.turnEndCascadeSettleStart,
+    fileContent: run.fileContent,
+    wordIndex: ctx.wordIndex,
+    onWordIndexUpdated: ctx.onWordIndexUpdated,
+  })
+    .then((cascade) => ({ ...cascade, origin: cascadeOrigin }))
+    .catch((cause: unknown): CascadeRun => {
+      dbg(`cascade compute failed for ${filePath}: ${String(cause)}`);
+      return failedCascade(filePath, cascadeOrigin);
+    });
+}
+
+function inlineBlockerFields(dispatchResult: DispatchResult, filePath: string) {
+  if (!dispatchResult.hasBlockers) {
+    return {
+      inlineBlockerSummary: undefined,
+      inlineBlockerSources: undefined,
+      inlineBlockerLines: undefined,
+    };
+  }
+  return {
+    inlineBlockerSummary: dispatchResult.blockerOutput.trim() || undefined,
+    inlineBlockerSources: [
+      ...new Set(dispatchResult.blockers.map((d) => d.tool?.trim() || "unknown")),
+    ],
+    inlineBlockerLines: dispatchResult.blockers
+      .filter((d) => normalizeEphemeralMapKey(d.filePath) === normalizeEphemeralMapKey(filePath))
+      .map((d) => d.line)
+      .filter((line): line is number => isFiniteNumber(line)),
+  };
+}
+
+function postMutationFor(run: PipelineRun, autofix: AutofixResult): PipelineResult["postMutation"] {
+  const { ctx, fileContent } = run;
+  if (!autofixedTarget(ctx, autofix) || fileContent === undefined) return undefined;
+  return { filePath: path.resolve(ctx.filePath), content: fileContent, source: "autofix" };
+}
+
+interface DispatchReport {
+  dispatchResult: DispatchResult;
+  output: string;
+  cascadePromise: Promise<CascadeRun> | undefined;
+  actionableWarnings: ActionableWarningRecord[];
+  codeQualityWarnings: CodeQualityWarningRecord[];
+}
+
+async function lintPipelinePhase(
+  run: PipelineRun,
+  format: FormatOutcome,
+  autofix: AutofixResult,
+): Promise<DispatchReport> {
+  const { cwd } = run.ctx;
+  const { dispatchResult, integration } = await dispatchLintForFile(run);
   const actionableWarnings = dispatchResult.warnings
     .map((diagnostic) => recordFromDispatchDiagnostic(diagnostic, cwd))
     .filter((warning): warning is ActionableWarningRecord => Boolean(warning));
   const codeQualityWarnings = dispatchResult.warnings
     .map((diagnostic) => recordFromCodeQualityDiagnostic(diagnostic, cwd))
     .filter((warning): warning is CodeQualityWarningRecord => Boolean(warning));
-
-  if (dispatchResult.diagnostics.length > 0) {
-    const logger = getDiagnosticLogger();
-    const tracker = getDiagnosticTracker();
-    tracker.trackShown(dispatchResult.diagnostics);
-    const toKey = (d: (typeof dispatchResult.diagnostics)[number]) =>
-      [d.tool || "", d.id || "", d.rule || "", d.filePath || "", d.line || 0, d.column || 0].join(
-        "|",
-      );
-    const inlineKeys = new Set([...dispatchResult.blockers, ...dispatchResult.fixed].map(toKey));
-    for (const d of dispatchResult.diagnostics) {
-      logger.logCaught(
-        d,
-        {
-          model: ctx.telemetry?.model ?? "unknown",
-          sessionId: ctx.telemetry?.sessionId ?? "unknown",
-          turnIndex: ctx.telemetry?.turnIndex ?? 0,
-          writeIndex: ctx.telemetry?.writeIndex ?? 0,
-        },
-        inlineKeys.has(toKey(d)),
-      );
-    }
-  }
-
-  if (fixedCount > 0) getDiagnosticTracker().trackAutoFixed(fixedCount);
-  if (dispatchResult.resolvedCount > 0)
+  logShownDiagnostics(run.ctx, dispatchResult);
+  if (autofix.fixedCount > 0) getDiagnosticTracker().trackAutoFixed(autofix.fixedCount);
+  if (dispatchResult.resolvedCount > 0) {
     getDiagnosticTracker().trackAgentFixed(dispatchResult.resolvedCount);
-
-  let output = "";
-  if (dispatchResult.hasBlockers && fileContent) {
-    output += buildEnrichedBlockerOutput(dispatchResult.blockers, fileContent);
-    const rest = dispatchResult.output.slice(dispatchResult.blockerOutput.length);
-    if (rest) output += rest;
-  } else if (dispatchResult.output) {
-    output += `\n\n${dispatchResult.output}`;
   }
-  if (fixedCount > 0) {
-    const detail = autofixTools.length > 0 ? ` (${autofixTools.join(", ")})` : "";
-    output += `\n\n✅ Auto-fixed ${fixedCount} issue(s)${detail}`;
-  }
-  if (formatFailures.length > 0) {
-    const details = formatFailures.slice(0, 3).join("; ");
-    const suffix = formatFailures.length > 3 ? `; ... and ${formatFailures.length - 3} more` : "";
-    output += `\n\n⚠️ Auto-format failed: ${details}${suffix}`;
-  }
-  if (formatChanged || fixedCount > 0) {
-    const changedList = [...piChangedFiles].map((changedFile) =>
-      toRunnerDisplayPath(cwd, changedFile),
-    );
-    const topFiles = changedList
-      .slice(0, 8)
-      .map((f) => "  - " + f)
-      .join("\n");
-    const overflow =
-      changedList.length > 8 ? "\n  - ... and " + (changedList.length - 8) + " more" : "";
-    const fileList = changedList.length ? "\nModified files:\n" + topFiles + overflow : "";
-    const targetHasAuthoritativeAttachment =
-      ctx.autofixMode !== "deferred" &&
-      autofixChangedFiles.some(
-        (changedFile) => path.resolve(changedFile) === path.resolve(filePath),
-      );
-    output += targetHasAuthoritativeAttachment
-      ? `\n\n⚠️ **The attached full content for ${toRunnerDisplayPath(cwd, filePath)} is authoritative after autofix. You MUST re-read any other modified side-effect files before editing them.**${fileList}`
-      : `\n\n⚠️ **File was modified by auto-format/fix. You MUST re-read modified file(s) before making any further edits — the content on disk has changed (whitespace, indentation, quotes, or code). Editing from memory will produce mismatches.**${fileList}`;
-  }
-  phase.end("dispatch_lint", {
+  const output = composePipelineOutput(run, dispatchResult, format, autofix);
+  run.phase.end("dispatch_lint", {
     hasOutput: !!dispatchResult.output,
     diagnosticCount: dispatchResult.diagnostics.length,
   });
+  const cascadePromise = startCascade(
+    run,
+    integration.computeCascadeForFile,
+    dispatchResult.hasBlockers,
+  );
+  return { dispatchResult, output, cascadePromise, actionableWarnings, codeQualityWarnings };
+}
 
-  const cascadeOrigin = {
-    turnSeq: ctx.telemetry?.turnIndex,
-    writeSeq: ctx.telemetry?.writeIndex,
-    projectSeq: ctx.seqState?.projectSeq(),
+export async function runPipeline(
+  ctx: PipelineContext,
+  deps: PipelineDeps,
+): Promise<PipelineResult> {
+  const { filePath, cwd, toolName } = ctx;
+  const phase = createPhaseTracker(toolName, filePath);
+  const pipelineStart = Date.now();
+  clearGraphCache();
+  phase.start("total");
+
+  phase.start("read_file");
+  const run: PipelineRun = {
+    ctx,
+    deps,
+    phase,
+    piChangedFiles: new Set<string>(),
+    fileContent: readFileContent(filePath),
   };
-  const cascadePromise = getFlag("no-lsp")
-    ? undefined
-    : computeCascadeForFile(filePath, cwd, {
-        hasBlockers,
-        dbg,
-        turnSeq: ctx.telemetry?.turnIndex,
-        writeSeq: ctx.telemetry?.writeIndex,
-        seqState: ctx.seqState,
-        turnEndCascadeSettleStart: ctx.turnEndCascadeSettleStart,
-        fileContent,
-        wordIndex: ctx.wordIndex,
-        onWordIndexUpdated: ctx.onWordIndexUpdated,
-      })
-        .then((run) => ({ ...run, origin: cascadeOrigin }))
-        .catch((err): import("./cascade-types.ts").CascadeRun => {
-          dbg(`cascade compute failed for ${filePath}: ${err}`);
-          return {
-            filePath,
-            origin: cascadeOrigin,
-            result: undefined,
-            neighborCount: 0,
-            diagnosticCount: 0,
-            skipReason: "error",
-            indeterminate: {
-              reason: "error",
-              detail: "cascade computation failed",
-            },
-          };
-        });
+  phase.end("read_file");
+
+  const format = await formatPipelinePhase(run);
+  const autofix = await autofixPipelinePhase(run);
+  await lspSyncPipelinePhase(run);
+  const report = await lintPipelinePhase(run, format, autofix);
+  const { dispatchResult } = report;
+  const hasBlockers = dispatchResult.hasBlockers;
 
   const elapsed = Date.now() - pipelineStart;
-  if (!output) {
-    output = buildAllClearOutput(dispatchResult, elapsed, filePath);
-  }
-
+  const output = report.output || buildAllClearOutput(dispatchResult, elapsed, filePath);
   phase.end("total", { hasOutput: !!output });
 
-  const fileModified = formatChanged || fixedCount > 0;
-  const changedFiles = [...piChangedFiles];
+  const fileModified = format.formatChanged || autofix.fixedCount > 0;
+  const changedFiles = [...run.piChangedFiles];
   emitLensAnalysisComplete({
     cwd,
     filePath,
     toolName,
-    model: ctx.telemetry?.model ?? "unknown",
-    sessionId: ctx.telemetry?.sessionId ?? "unknown",
-    turnIndex: ctx.telemetry?.turnIndex ?? 0,
-    writeIndex: ctx.telemetry?.writeIndex ?? 0,
+    ...telemetryDefaults(ctx),
     diagnostics: dispatchResult.diagnostics,
     blockers: dispatchResult.blockers,
     warnings: dispatchResult.warnings,
@@ -1298,36 +1393,17 @@ export async function runPipeline(
   return {
     output,
     hasBlockers,
-    cascadePromise,
+    cascadePromise: report.cascadePromise,
     isError: false,
     fileModified,
     changedFiles,
-    inlineBlockerSummary: dispatchResult.hasBlockers
-      ? dispatchResult.blockerOutput.trim() || undefined
-      : undefined,
-    inlineBlockerSources: dispatchResult.hasBlockers
-      ? [...new Set(dispatchResult.blockers.map((d) => d.tool?.trim() || "unknown"))]
-      : undefined,
-    inlineBlockerLines: dispatchResult.hasBlockers
-      ? dispatchResult.blockers
-          .filter(
-            (d) => normalizeEphemeralMapKey(d.filePath) === normalizeEphemeralMapKey(filePath),
-          )
-          .map((d) => d.line)
-
-          .filter((line): line is number => isFiniteNumber(line))
-      : undefined,
-    actionableWarnings,
-    codeQualityWarnings,
+    ...inlineBlockerFields(dispatchResult, filePath),
+    actionableWarnings: report.actionableWarnings,
+    codeQualityWarnings: report.codeQualityWarnings,
     diagnostics: dispatchResult.diagnostics,
-    formattersUsed,
-    fixedCount,
-    autofixTools,
-    postMutation:
-      ctx.autofixMode !== "deferred" &&
-      autofixChangedFiles.some((f) => path.resolve(f) === path.resolve(filePath)) &&
-      fileContent !== undefined
-        ? { filePath: path.resolve(filePath), content: fileContent, source: "autofix" }
-        : undefined,
+    formattersUsed: format.formattersUsed,
+    fixedCount: autofix.fixedCount,
+    autofixTools: autofix.autofixTools,
+    postMutation: postMutationFor(run, autofix),
   };
 }

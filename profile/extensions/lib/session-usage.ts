@@ -2,8 +2,9 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { jsonObjectOf, parseJsonValue, type JsonData } from "@choco-pi/shared/json";
 import { describePath } from "../session-status.ts";
-import { isJsonRecord, isNumber, isString, type RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeRecord, isNumber, isString, type RuntimeValue } from "./runtime-values.ts";
 import type { ReportRow } from "./host-bridge/report-schema.ts";
 
 export type UsageTotals = {
@@ -154,6 +155,53 @@ const CACHE_MISS_MATERIALITY_RATIO = 0.01;
 
 type PreviousRequest = { promptTokens: number; reportedCache: boolean };
 
+type SessionAssistantMessage = Extract<
+  Extract<SessionEntry, { type: "message" }>["message"],
+  { role: "assistant" }
+>;
+
+function materialMissTokens(
+  previousPrompt: number,
+  promptTokens: number,
+  cacheRead: number,
+): number | undefined {
+  const reusableTokens = Math.min(previousPrompt, promptTokens);
+  const missed = reusableTokens - cacheRead;
+  const material =
+    missed > CACHE_NOISE_FLOOR_TOKENS && missed / reusableTokens > CACHE_MISS_MATERIALITY_RATIO;
+  return material ? missed : undefined;
+}
+
+function missPremiumPerToken(message: SessionAssistantMessage, models: CachePriceSource): number {
+  const usage = message.usage;
+  const paidTokens = usage.input + usage.cacheWrite;
+  const paidPerToken = paidTokens > 0 ? (usage.cost.input + usage.cost.cacheWrite) / paidTokens : 0;
+  const readPerToken =
+    usage.cacheRead > 0
+      ? usage.cost.cacheRead / usage.cacheRead
+      : (models.find(message.provider, message.model)?.cost.cacheRead ?? 0) / 1_000_000;
+  return Math.max(0, paidPerToken - readPerToken);
+}
+
+function recordCacheMiss(
+  waste: CacheWaste,
+  previous: PreviousRequest | undefined,
+  message: SessionAssistantMessage,
+  models: CachePriceSource,
+): void {
+  const usage = message.usage;
+  const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+  const cacheActivity = usage.cacheRead + usage.cacheWrite;
+  const comparable =
+    previous !== undefined && promptTokens > 0 && (cacheActivity > 0 || previous.reportedCache);
+  if (!comparable) return;
+  const missed = materialMissTokens(previous.promptTokens, promptTokens, usage.cacheRead);
+  if (missed === undefined) return;
+  waste.missedTokens += missed;
+  waste.missedCost += missed * missPremiumPerToken(message, models);
+  waste.missCount += 1;
+}
+
 export function computeCacheWaste(
   entries: readonly SessionEntry[],
   models: CachePriceSource,
@@ -168,31 +216,13 @@ export function computeCacheWaste(
     }
     if (entry.type !== "message" || entry.message.role !== "assistant") continue;
     const message = entry.message;
+    recordCacheMiss(waste, previous, message, models);
     const usage = message.usage;
     const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-    const cacheActivity = usage.cacheRead + usage.cacheWrite;
-    if (previous && promptTokens > 0 && (cacheActivity > 0 || previous.reportedCache)) {
-      const reusableTokens = Math.min(previous.promptTokens, promptTokens);
-      const missed = reusableTokens - usage.cacheRead;
-      const isMaterialMiss =
-        missed > CACHE_NOISE_FLOOR_TOKENS && missed / reusableTokens > CACHE_MISS_MATERIALITY_RATIO;
-      if (isMaterialMiss) {
-        const paidTokens = usage.input + usage.cacheWrite;
-        const paidPerToken =
-          paidTokens > 0 ? (usage.cost.input + usage.cost.cacheWrite) / paidTokens : 0;
-        const readPerToken =
-          usage.cacheRead > 0
-            ? usage.cost.cacheRead / usage.cacheRead
-            : (models.find(message.provider, message.model)?.cost.cacheRead ?? 0) / 1_000_000;
-        waste.missedTokens += missed;
-        waste.missedCost += missed * Math.max(0, paidPerToken - readPerToken);
-        waste.missCount += 1;
-      }
-    }
     if (promptTokens > 0) {
       previous = {
         promptTokens,
-        reportedCache: (previous?.reportedCache ?? false) || cacheActivity > 0,
+        reportedCache: (previous?.reportedCache ?? false) || usage.cacheRead + usage.cacheWrite > 0,
       };
     }
   }
@@ -201,13 +231,13 @@ export function computeCacheWaste(
 }
 
 function readUsage(value: RuntimeValue): UsageRecord | undefined {
-  if (!isJsonRecord(value)) return undefined;
-  const cost = value["cost"];
-  if (!isJsonRecord(cost)) return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
+  const cost = value.cost;
+  if (!isRuntimeRecord(cost)) return undefined;
   const buckets = ["input", "output", "cacheRead", "cacheWrite"] as const;
   const tokens = buckets.map((bucket) => value[bucket]);
   const costs = buckets.map((bucket) => cost[bucket]);
-  const total = cost["total"];
+  const total = cost.total;
   if (!isNumber(total) || !tokens.every(isNumber) || !costs.every(isNumber)) return undefined;
   const [input, output, cacheRead, cacheWrite] = tokens;
   const [costInput, costOutput, costCacheRead, costCacheWrite] = costs;
@@ -227,10 +257,10 @@ function readUsage(value: RuntimeValue): UsageRecord | undefined {
 }
 
 function transcriptModelKey(message: RuntimeValue): string {
-  if (!isJsonRecord(message)) return OTHER_USAGE_KEY;
-  const provider = message["provider"];
-  const responseModel = message["responseModel"];
-  const model = isString(responseModel) ? responseModel : message["model"];
+  if (!isRuntimeRecord(message)) return OTHER_USAGE_KEY;
+  const provider = message.provider;
+  const responseModel = message.responseModel;
+  const model = isString(responseModel) ? responseModel : message.model;
   if (!isString(provider) || !isString(model)) return OTHER_USAGE_KEY;
   return `${provider}/${model}`;
 }
@@ -293,16 +323,15 @@ export function summarizeSubagentUsage(sessionId: string): SubagentUsage {
     let counted = false;
     for (const line of contents.split("\n")) {
       if (line.length === 0 || !line.includes('"usage"')) continue;
-      let parsed: RuntimeValue;
+      let parsed: JsonData;
       try {
-        parsed = JSON.parse(line);
+        parsed = parseJsonValue(line);
       } catch {
         continue;
       }
-      if (!isJsonRecord(parsed)) continue;
-      const message = parsed["message"];
-      if (!isJsonRecord(message)) continue;
-      const usage = readUsage(message["usage"]);
+      const message = jsonObjectOf(jsonObjectOf(parsed)?.message);
+      if (message === undefined) continue;
+      const usage = readUsage(message.usage);
       if (!usage) continue;
       addUsage(totals, usage);
       accumulate(byKey, transcriptModelKey(message), usage);
@@ -461,46 +490,84 @@ function subagentSourceLabel(sub: SubagentUsage): string {
   return `sub (${agentLabel}; ${sub.source === "entries" ? "run reports" : "transcripts"})`;
 }
 
-export function formatSessionInfo(
-  input: SessionInfoInput,
-  style?: SessionInfoStyle,
-  expanded = true,
-): string {
-  const paint = painter(style);
-  const lines: string[] = [paint.head("Session Info"), ""];
-
-  if (input.sessionName)
-    lines.push(`${sessionLabel("Name", paint)}${paint.value(input.sessionName)}`);
-  const file = input.sessionFile
+function sessionFileText(input: SessionInfoInput): string {
+  return input.sessionFile
     ? describePath(input.sessionFile, input.cwd ?? process.cwd())
     : "In-memory";
-  lines.push(`${sessionLabel("File", paint)}${paint.value(file)}`);
-  lines.push(`${sessionLabel("ID", paint)}${paint.value(input.sessionId)}`, "");
+}
 
-  const counts = input.main.counts;
-  lines.push(
-    `${sessionLabel("Messages", paint)}${paint.value(counts.total.toString())} ${paint.dim(
-      "total · ",
-    )}${paint.value(counts.user.toString())} ${paint.dim("user · ")}${paint.value(
-      counts.assistant.toString(),
-    )} ${paint.dim("assistant · ")}${paint.value(counts.toolCalls.toString())} ${paint.dim(
-      "tool calls",
-    )}`,
+function promptTokensOf(totals: UsageTotals): number {
+  return totals.input + totals.cacheRead + totals.cacheWrite;
+}
+
+function cacheHitRate(totals: UsageTotals): number | undefined {
+  const promptTokens = promptTokensOf(totals);
+  const cached = promptTokens > 0 && totals.cacheRead + totals.cacheWrite > 0;
+  return cached ? (totals.cacheRead / promptTokens) * 100 : undefined;
+}
+
+function refreshCountText(count: number): string {
+  return count === 1 ? "1 refresh" : `${count} refreshes`;
+}
+
+function missCountText(waste: CacheWaste): string {
+  return waste.missCount === 1 ? "1 miss" : `${waste.missCount} misses`;
+}
+
+function missedCostText(waste: CacheWaste): string {
+  return waste.missedCost >= 0.0001 ? `${formatCost(waste.missedCost)} · ` : "";
+}
+
+function hasSubagentUsage(sub: SubagentUsage): boolean {
+  return sub.agents > 0 || sub.totals.cost > 0;
+}
+
+function hasCostSection(input: SessionInfoInput): boolean {
+  return (
+    input.main.totals.cost > 0 ||
+    hasSubagentUsage(input.subagents) ||
+    input.cacheWaste.missedTokens > 0
   );
+}
 
-  const totals = input.main.totals;
-  const promptTokens = totals.input + totals.cacheRead + totals.cacheWrite;
-  const tokenLine = [
-    `${sessionLabel("Tokens", paint)}${paint.value(formatCompactTokens(promptTokens))} ${paint.dim("in")}`,
-  ];
-  if (promptTokens > 0 && totals.cacheRead + totals.cacheWrite > 0) {
-    const hitRate = (totals.cacheRead / promptTokens) * 100;
-    tokenLine.push(`${cacheRate(paint, hitRate)} ${paint.dim("cached")}`);
+function costTotalNote(input: SessionInfoInput): string {
+  return input.main.warming.count > 0 ? "total (excl. warming)" : "total";
+}
+
+function identityLines(input: SessionInfoInput, paint: Painter): string[] {
+  const lines: string[] = [];
+  if (input.sessionName) {
+    lines.push(`${sessionLabel("Name", paint)}${paint.value(input.sessionName)}`);
   }
-  tokenLine.push(`${paint.value(formatCompactTokens(totals.output))} ${paint.dim("out")}`);
-  lines.push(tokenLine.join(paint.dim(" · ")));
+  lines.push(`${sessionLabel("File", paint)}${paint.value(sessionFileText(input))}`);
+  lines.push(`${sessionLabel("ID", paint)}${paint.value(input.sessionId)}`, "");
+  return lines;
+}
 
-  lines.push(`${sessionLabel("Cache warming", paint)}${paint.value(input.cacheWarming.summary)}`);
+function messagesLine(counts: MessageCounts, paint: Painter): string {
+  return `${sessionLabel("Messages", paint)}${paint.value(counts.total.toString())} ${paint.dim(
+    "total · ",
+  )}${paint.value(counts.user.toString())} ${paint.dim("user · ")}${paint.value(
+    counts.assistant.toString(),
+  )} ${paint.dim("assistant · ")}${paint.value(counts.toolCalls.toString())} ${paint.dim(
+    "tool calls",
+  )}`;
+}
+
+function tokensLine(totals: UsageTotals, paint: Painter): string {
+  const tokenLine = [
+    `${sessionLabel("Tokens", paint)}${paint.value(formatCompactTokens(promptTokensOf(totals)))} ${paint.dim("in")}`,
+  ];
+  const hitRate = cacheHitRate(totals);
+  if (hitRate !== undefined) tokenLine.push(`${cacheRate(paint, hitRate)} ${paint.dim("cached")}`);
+  tokenLine.push(`${paint.value(formatCompactTokens(totals.output))} ${paint.dim("out")}`);
+  return tokenLine.join(paint.dim(" · "));
+}
+
+function warmingLines(input: SessionInfoInput, paint: Painter, expanded: boolean): string[] {
+  const lines = [
+    `${sessionLabel("Cache warming", paint)}${paint.value(input.cacheWarming.summary)}`,
+  ];
   if (expanded && input.cacheWarming.missCost !== undefined) {
     lines.push(
       `${sessionLabel("Miss penalty", paint)}${paint.money(`$${input.cacheWarming.missCost.toFixed(3)}`)}`,
@@ -509,53 +576,67 @@ export function formatSessionInfo(
   }
   const warming = input.main.warming;
   if (warming.count > 0) {
-    const refreshes = warming.count === 1 ? "1 refresh" : `${warming.count} refreshes`;
     lines.push(
-      `${sessionLabel("Warming usage", paint)}${paint.value(refreshes)}, ${paint.money(`$${warming.cost.toFixed(3)}`)}`,
+      `${sessionLabel("Warming usage", paint)}${paint.value(refreshCountText(warming.count))}, ${paint.money(`$${warming.cost.toFixed(3)}`)}`,
     );
   }
+  return lines;
+}
 
+function costLines(input: SessionInfoInput, paint: Painter): string[] {
+  const totals = input.main.totals;
   const sub = input.subagents;
-  const hasSubagents = sub.agents > 0 || sub.totals.cost > 0;
-  const waste = input.cacheWaste;
-  if (totals.cost > 0 || hasSubagents || waste.missedTokens > 0) {
+  const lines = [
+    "",
+    `${sessionLabel("Cost", paint)}${paint.money(formatCost(totals.cost + sub.totals.cost))} ${paint.dim(
+      costTotalNote(input),
+    )}`,
+  ];
+  if (input.main.breakdown.length > 0) {
+    lines.push(...input.main.breakdown.map((entry) => costEntryLine(entry, paint, "main", "  ")));
+  } else if (totals.cost > 0) {
     lines.push(
-      "",
-      `${sessionLabel("Cost", paint)}${paint.money(formatCost(totals.cost + sub.totals.cost))} ${paint.dim(
-        warming.count > 0 ? "total (excl. warming)" : "total",
+      `  ${paint.label("main")}  ${paint.money(formatCost(totals.cost))} ${paint.dim(
+        `· ${formatCompactTokens(totalTokens(totals))} tok`,
       )}`,
     );
-    if (input.main.breakdown.length > 0) {
-      lines.push(...input.main.breakdown.map((entry) => costEntryLine(entry, paint, "main", "  ")));
-    } else if (totals.cost > 0) {
-      lines.push(
-        `  ${paint.label("main")}  ${paint.money(formatCost(totals.cost))} ${paint.dim(
-          `· ${formatCompactTokens(totalTokens(totals))} tok`,
-        )}`,
-      );
-    }
-    if (hasSubagents) {
-      lines.push(
-        `  ${paint.label(subagentSourceLabel(sub))}  ${paint.money(
-          formatCost(sub.totals.cost),
-        )} ${paint.dim(`· ${formatCompactTokens(totalTokens(sub.totals))} tok`)}`,
-      );
-      lines.push(...sub.breakdown.map((entry) => costEntryLine(entry, paint, "", "    ")));
-    }
-    if (waste.missedTokens > 0) {
-      const missLabel = waste.missCount === 1 ? "1 miss" : `${waste.missCount} misses`;
-      const amount = waste.missedCost >= 0.0001 ? `${formatCost(waste.missedCost)} · ` : "";
-      lines.push(
-        `  ${paint.warn("cache re-billed")}  ${paint.money(amount)}${paint.warn(
-          `${formatCompactTokens(waste.missedTokens)} tok · ${missLabel}`,
-        )}`,
-      );
-    }
   }
+  if (hasSubagentUsage(sub)) {
+    lines.push(
+      `  ${paint.label(subagentSourceLabel(sub))}  ${paint.money(
+        formatCost(sub.totals.cost),
+      )} ${paint.dim(`· ${formatCompactTokens(totalTokens(sub.totals))} tok`)}`,
+    );
+    lines.push(...sub.breakdown.map((entry) => costEntryLine(entry, paint, "", "    ")));
+  }
+  const waste = input.cacheWaste;
+  if (waste.missedTokens > 0) {
+    lines.push(
+      `  ${paint.warn("cache re-billed")}  ${paint.money(missedCostText(waste))}${paint.warn(
+        `${formatCompactTokens(waste.missedTokens)} tok · ${missCountText(waste)}`,
+      )}`,
+    );
+  }
+  return lines;
+}
 
+export function formatSessionInfo(
+  input: SessionInfoInput,
+  style?: SessionInfoStyle,
+  expanded = true,
+): string {
+  const paint = painter(style);
+  const lines: string[] = [
+    paint.head("Session Info"),
+    "",
+    ...identityLines(input, paint),
+    messagesLine(input.main.counts, paint),
+    tokensLine(input.main.totals, paint),
+    ...warmingLines(input, paint, expanded),
+  ];
+  if (hasCostSection(input)) lines.push(...costLines(input, paint));
   const notes = expanded ? subagentNotes(input) : [];
   if (notes.length > 0) lines.push("", ...notes.map((note) => paint.dim(note)));
-
   return lines.join("\n");
 }
 
@@ -580,30 +661,54 @@ function subagentNotes(input: SessionInfoInput): string[] {
   return notes;
 }
 
-export function sessionInfoRows(input: SessionInfoInput): ReportRow[] {
-  const paint = painter(undefined);
-  const rows: ReportRow[] = [];
-  if (input.sessionName) rows.push({ label: "Name", value: input.sessionName });
-  rows.push({
-    label: "File",
-    value: input.sessionFile
-      ? describePath(input.sessionFile, input.cwd ?? process.cwd())
-      : "In-memory",
-  });
-  rows.push({ label: "ID", value: input.sessionId });
-  const counts = input.main.counts;
-  rows.push({
-    label: "Messages",
-    value: `${counts.total} total · ${counts.user} user · ${counts.assistant} assistant · ${counts.toolCalls} tool calls`,
-  });
+function costDetailLines(input: SessionInfoInput, paint: Painter): string[] {
   const totals = input.main.totals;
-  const promptTokens = totals.input + totals.cacheRead + totals.cacheWrite;
-  const tokenParts = [`${formatCompactTokens(promptTokens)} in`];
-  if (promptTokens > 0 && totals.cacheRead + totals.cacheWrite > 0)
-    tokenParts.push(`${cacheRate(paint, (totals.cacheRead / promptTokens) * 100)} cached`);
-  tokenParts.push(`${formatCompactTokens(totals.output)} out`);
-  rows.push({ label: "Tokens", value: tokenParts.join(" · ") });
-  rows.push({ label: "Cache warming", value: input.cacheWarming.summary });
+  const sub = input.subagents;
+  const detail: string[] = [];
+  if (input.main.breakdown.length > 0) {
+    detail.push(...input.main.breakdown.map((entry) => costEntryLine(entry, paint, "main")));
+  } else if (totals.cost > 0) {
+    detail.push(
+      `main  ${formatCost(totals.cost)} · ${formatCompactTokens(totalTokens(totals))} tok`,
+    );
+  }
+  if (hasSubagentUsage(sub)) {
+    detail.push(
+      `${subagentSourceLabel(sub)}  ${formatCost(sub.totals.cost)} · ${formatCompactTokens(totalTokens(sub.totals))} tok`,
+    );
+    detail.push(...sub.breakdown.map((entry) => costEntryLine(entry, paint, "", "  ")));
+  }
+  const waste = input.cacheWaste;
+  if (waste.missedTokens > 0) {
+    detail.push(
+      `cache re-billed  ${missedCostText(waste)}${formatCompactTokens(waste.missedTokens)} tok · ${missCountText(waste)}`,
+    );
+  }
+  detail.push(...subagentNotes(input));
+  return detail;
+}
+
+function costRow(input: SessionInfoInput, paint: Painter): ReportRow {
+  const detail = costDetailLines(input, paint);
+  const total = input.main.totals.cost + input.subagents.totals.cost;
+  const row: ReportRow = {
+    label: "Cost",
+    value: `${formatCost(total)} ${costTotalNote(input)}`,
+  };
+  if (detail.length > 0) row.hint = detail.join("\n");
+  return row;
+}
+
+function tokenParts(totals: UsageTotals, paint: Painter): string[] {
+  const parts = [`${formatCompactTokens(promptTokensOf(totals))} in`];
+  const hitRate = cacheHitRate(totals);
+  if (hitRate !== undefined) parts.push(`${cacheRate(paint, hitRate)} cached`);
+  parts.push(`${formatCompactTokens(totals.output)} out`);
+  return parts;
+}
+
+function warmingRows(input: SessionInfoInput): ReportRow[] {
+  const rows: ReportRow[] = [{ label: "Cache warming", value: input.cacheWarming.summary }];
   if (input.cacheWarming.missCost !== undefined) {
     rows.push(
       { label: "Miss penalty", value: `$${input.cacheWarming.missCost.toFixed(3)}` },
@@ -615,44 +720,32 @@ export function sessionInfoRows(input: SessionInfoInput): ReportRow[] {
   }
   const warming = input.main.warming;
   if (warming.count > 0) {
-    const refreshes = warming.count === 1 ? "1 refresh" : `${warming.count} refreshes`;
-    rows.push({ label: "Warming usage", value: `${refreshes}, $${warming.cost.toFixed(3)}` });
+    rows.push({
+      label: "Warming usage",
+      value: `${refreshCountText(warming.count)}, $${warming.cost.toFixed(3)}`,
+    });
   }
-  const sub = input.subagents;
-  const hasSubagents = sub.agents > 0 || sub.totals.cost > 0;
-  const waste = input.cacheWaste;
-  if (totals.cost > 0 || hasSubagents || waste.missedTokens > 0) {
-    const detail: string[] = [];
-    if (input.main.breakdown.length > 0) {
-      detail.push(...input.main.breakdown.map((entry) => costEntryLine(entry, paint, "main")));
-    } else if (totals.cost > 0) {
-      detail.push(
-        `main  ${formatCost(totals.cost)} · ${formatCompactTokens(totalTokens(totals))} tok`,
-      );
-    }
-    if (hasSubagents) {
-      detail.push(
-        `${subagentSourceLabel(sub)}  ${formatCost(sub.totals.cost)} · ${formatCompactTokens(totalTokens(sub.totals))} tok`,
-      );
-      detail.push(...sub.breakdown.map((entry) => costEntryLine(entry, paint, "", "  ")));
-    }
-    if (waste.missedTokens > 0) {
-      const missLabel = waste.missCount === 1 ? "1 miss" : `${waste.missCount} misses`;
-      const amount = waste.missedCost >= 0.0001 ? `${formatCost(waste.missedCost)} · ` : "";
-      detail.push(
-        `cache re-billed  ${amount}${formatCompactTokens(waste.missedTokens)} tok · ${missLabel}`,
-      );
-    }
-    detail.push(...subagentNotes(input));
-    const row: ReportRow = {
-      label: "Cost",
-      value: `${formatCost(totals.cost + sub.totals.cost)} ${warming.count > 0 ? "total (excl. warming)" : "total"}`,
-    };
-    if (detail.length > 0) row.hint = detail.join("\n");
-    rows.push(row);
-  } else {
-    const notes = subagentNotes(input);
-    if (notes.length > 0) rows.push({ label: "Sub-agents", value: notes.join(" ") });
+  return rows;
+}
+
+export function sessionInfoRows(input: SessionInfoInput): ReportRow[] {
+  const paint = painter(undefined);
+  const rows: ReportRow[] = [];
+  if (input.sessionName) rows.push({ label: "Name", value: input.sessionName });
+  rows.push({ label: "File", value: sessionFileText(input) });
+  rows.push({ label: "ID", value: input.sessionId });
+  const counts = input.main.counts;
+  rows.push({
+    label: "Messages",
+    value: `${counts.total} total · ${counts.user} user · ${counts.assistant} assistant · ${counts.toolCalls} tool calls`,
+  });
+  rows.push({ label: "Tokens", value: tokenParts(input.main.totals, paint).join(" · ") });
+  rows.push(...warmingRows(input));
+  if (hasCostSection(input)) {
+    rows.push(costRow(input, paint));
+    return rows;
   }
+  const notes = subagentNotes(input);
+  if (notes.length > 0) rows.push({ label: "Sub-agents", value: notes.join(" ") });
   return rows;
 }

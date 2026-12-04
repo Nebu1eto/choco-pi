@@ -73,7 +73,9 @@ export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetR
   widgetUnsubscribe = null;
   activityMonitor.clear();
   if (widgetVisible) {
-    widgetUnsubscribe = activityMonitor.onUpdate(() => updateWidget(ctx));
+    widgetUnsubscribe = activityMonitor.onUpdate(() => {
+      updateWidget(ctx);
+    });
     updateWidget(ctx);
   }
 }
@@ -81,7 +83,9 @@ export function handleSessionChange(ctx: ExtensionContext, reason: ResultsResetR
 export function toggleActivityWidget(ctx: ExtensionContext): void {
   widgetVisible = !widgetVisible;
   if (widgetVisible) {
-    widgetUnsubscribe = activityMonitor.onUpdate(() => updateWidget(ctx));
+    widgetUnsubscribe = activityMonitor.onUpdate(() => {
+      updateWidget(ctx);
+    });
     updateWidget(ctx);
   } else {
     widgetUnsubscribe?.();
@@ -118,323 +122,382 @@ export interface SummaryModelChoices {
   defaultSummaryModel: string | null;
 }
 
-export function createSearchRuntime(pi: ExtensionAPI, toolNames: ToolNames) {
-  const coreReferenceIds = new Map<string, string>();
-  const publicReferenceIds = new Map<string, string>();
+interface PublishedReferenceIds {
+  core: Map<string, string>;
+  published: Map<string, string>;
+}
 
-  function clearPublishedReferences(): void {
-    coreReferenceIds.clear();
-    publicReferenceIds.clear();
-  }
-
-  function publishReferences(
-    references: SearchReference[] | undefined,
-  ): SearchReference[] | undefined {
-    if (!references?.length) return undefined;
-    return references.map((reference) => {
-      let publicId = publicReferenceIds.get(reference.id);
-      if (!publicId) {
-        publicId = `webref:${randomUUID()}`;
-        publicReferenceIds.set(reference.id, publicId);
-        coreReferenceIds.set(publicId, reference.id);
-      }
-      return { ...reference, id: publicId };
-    });
-  }
-
-  function publishAttributedReferences(
-    response: AttributedSearchResponse,
-  ): AttributedSearchResponse {
-    const published = { ...response, references: publishReferences(response.references) };
-    if (response.providerResponses) {
-      published.providerResponses = response.providerResponses.map((providerResponse) => ({
-        ...providerResponse,
-        references: publishReferences(providerResponse.references),
-      }));
+function publishReferences(
+  ids: PublishedReferenceIds,
+  references: SearchReference[] | undefined,
+): SearchReference[] | undefined {
+  if (!references?.length) return undefined;
+  return references.map((reference) => {
+    let publicId = ids.published.get(reference.id);
+    if (!publicId) {
+      publicId = `webref:${randomUUID()}`;
+      ids.published.set(reference.id, publicId);
+      ids.core.set(publicId, reference.id);
     }
-    return published;
+    return { ...reference, id: publicId };
+  });
+}
+
+function publishAttributedReferences(
+  ids: PublishedReferenceIds,
+  response: AttributedSearchResponse,
+): AttributedSearchResponse {
+  const published = { ...response, references: publishReferences(ids, response.references) };
+  if (response.providerResponses) {
+    published.providerResponses = response.providerResponses.map((providerResponse) => ({
+      ...providerResponse,
+      references: publishReferences(ids, providerResponse.references),
+    }));
   }
+  return published;
+}
 
-  function resolveCoreReference(request: UnifiedSearchRequest): void {
-    if (!request.reference) return;
-    const coreId = coreReferenceIds.get(request.reference.id);
-    if (!coreId) throw new Error("Search reference does not belong to this live session");
-    request.reference = { id: coreId };
-  }
+function resolveCoreReference(ids: PublishedReferenceIds, request: UnifiedSearchRequest): void {
+  if (!request.reference) return;
+  const coreId = ids.core.get(request.reference.id);
+  if (!coreId) throw new Error("Search reference does not belong to this live session");
+  request.reference = { id: coreId };
+}
 
-  function startBackgroundFetch(urls: string[]): string | null {
-    if (urls.length === 0) return null;
-    const fetchId = generateId();
-    const controller = new AbortController();
-    pendingFetches.set(fetchId, controller);
-    fetchAllContent(urls, controller.signal)
-      .then((fetched) => {
-        if (!sessionActive || !pendingFetches.has(fetchId)) return;
-        const data = {
-          id: fetchId,
-          type: "fetch",
-          timestamp: Date.now(),
-          urls: stripThumbnails(fetched),
-        } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
-        pi.appendEntry("web-search-results", storeFetchedContentResult(fetchId, data));
-        const ok = fetched.filter((f) => !f.error).length;
-        const availability =
-          ok === fetched.length
-            ? "Full page content now available."
-            : ok > 0
-              ? "Partial page content now available."
-              : "No page content was fetched. Stored fetch diagnostics are available.";
-        pi.sendMessage(
-          {
-            customType: "web-search-content-ready",
-            content: `Content fetched for ${ok}/${fetched.length} URLs [${fetchId}]. ${availability}`,
-            display: true,
-          },
-          { triggerTurn: true },
-        );
-      })
-      .catch((err) => {
-        if (!sessionActive || !pendingFetches.has(fetchId)) return;
-        const message = err instanceof Error ? err.message : String(err);
-        const isAbort =
-          (err instanceof Error && err.name === "AbortError") ||
-          message.toLowerCase().includes("abort");
-        if (!isAbort) {
-          pi.sendMessage(
-            {
-              customType: "web-search-error",
-              content: `Content fetch failed [${fetchId}]: ${message}`,
-              display: true,
-            },
-            { triggerTurn: false },
-          );
-        }
-      })
-      .finally(() => {
-        pendingFetches.delete(fetchId);
-      });
-    return fetchId;
-  }
+function contentAvailabilityNote(ok: number, total: number): string {
+  if (ok === total) return "Full page content now available.";
+  if (ok > 0) return "Partial page content now available.";
+  return "No page content was fetched. Stored fetch diagnostics are available.";
+}
 
-  function storeAndPublishSearch(
-    results: QueryResultData[],
-    summary?: string,
-    summaryMeta?: SummaryMeta,
-  ): string {
-    const id = generateId();
-    const data: StoredSearchData = {
-      id,
-      type: "search",
-      timestamp: Date.now(),
-      queries: results,
-    };
-    if (summary !== undefined && summary.length > 0) data.summary = summary;
-    if (summaryMeta !== undefined) data.summaryMeta = summaryMeta;
-    storeResult(id, data);
-    pi.appendEntry("web-search-results", data);
-    return id;
-  }
+function isAbortFailure(cause: unknown, message: string): boolean {
+  return (
+    (cause instanceof Error && cause.name === "AbortError") ||
+    message.toLowerCase().includes("abort")
+  );
+}
 
-  async function loadSummaryModelChoices(
-    summaryContext: SummaryGenerationContext,
-  ): Promise<SummaryModelChoices> {
-    const summaryModels: Array<{ value: string; label: string }> = [];
-    const seen = new Set<string>();
-    const availableValues = new Set<string>();
-
-    const addModel = (provider: string, id: string) => {
-      const value = `${provider}/${id}`;
-      if (seen.has(value)) return;
-      seen.add(value);
-      summaryModels.push({ value, label: value });
-    };
-
-    let enabledModelPatterns: string[] | null = null;
-    let scopeLoaded = true;
-    try {
-      enabledModelPatterns = loadEnabledModelPatterns(summaryContext);
-      const availableModels = summaryContext.modelRegistry.getAvailable();
-      for (const model of availableModels) {
-        if (!modelMatchesEnabledPatterns(model, enabledModelPatterns)) continue;
-        const value = `${model.provider}/${model.id}`;
-        availableValues.add(value);
-        addModel(model.provider, model.id);
-      }
-    } catch (err) {
-      scopeLoaded = false;
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`Failed to load summary models: ${message}`);
-    }
-
-    const currentModelValue = summaryContext.model
-      ? `${summaryContext.model.provider}/${summaryContext.model.id}`
-      : null;
-    if (
-      scopeLoaded &&
-      summaryContext.model &&
-      currentModelValue &&
-      !seen.has(currentModelValue) &&
-      modelMatchesEnabledPatterns(summaryContext.model, enabledModelPatterns)
-    ) {
-      addModel(summaryContext.model.provider, summaryContext.model.id);
-    }
-
-    const configuredSummaryModel = getConfiguredSummaryModel() ?? "";
-    const preferredDefaults = [
-      { provider: "anthropic", id: "claude-haiku-5-5" },
-      { provider: "openai", id: "gpt-6-luna" },
-      { provider: "openai-codex", id: "gpt-6-luna" },
-      { provider: "synthetic", id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
-      { provider: "anthropic", id: "claude-haiku-4-5" },
-      { provider: "openai", id: "gpt-5.6-luna" },
-      { provider: "openai", id: "gpt-6.1-terra" },
-      { provider: "openai-codex", id: "gpt-5.6-luna" },
-      { provider: "openai-codex", id: "gpt-6.1-terra" },
-      { provider: "google", id: "gemini-3.6-flash" },
-      { provider: "openai", id: "gpt-5-mini" },
-      { provider: "deepseek", id: "deepseek-v4-flash" },
-    ];
-
-    const resolveAvailableModelValue = (selector: string): string | null => {
-      const parsed = splitThinkingSuffix(selector);
-      const slashIndex = parsed.value.indexOf("/");
-      if (slashIndex <= 0 || slashIndex >= parsed.value.length - 1) return null;
-      const model = findModelWithProviderRouting(
-        summaryContext.modelRegistry,
-        parsed.value.slice(0, slashIndex),
-        parsed.value.slice(slashIndex + 1),
-      );
-      if (!model) return null;
-      const value = `${model.provider}/${model.id}`;
-      if (!availableValues.has(value)) return null;
-      if (selector !== value && !seen.has(selector)) {
-        seen.add(selector);
-        summaryModels.push({ value: selector, label: selector });
-      }
-      return selector;
-    };
-
-    let defaultSummaryModel: string | null = null;
-    if (scopeLoaded && configuredSummaryModel.length > 0) {
-      defaultSummaryModel = availableValues.has(configuredSummaryModel)
-        ? configuredSummaryModel
-        : resolveAvailableModelValue(configuredSummaryModel);
-    }
-    if (scopeLoaded && !defaultSummaryModel) {
-      for (const preferred of preferredDefaults) {
-        const model = findModelWithProviderRouting(
-          summaryContext.modelRegistry,
-          preferred.provider,
-          preferred.id,
-        );
-        const value = model ? `${model.provider}/${model.id}` : null;
-        if (value && availableValues.has(value)) {
-          defaultSummaryModel = value;
-          break;
-        }
-      }
-    }
-    return { summaryModels, defaultSummaryModel };
-  }
-
-  function buildSearchReturn(opts: SearchReturnOptions): AgentToolResult<DetailObject> {
-    const sc = opts.results.filter((r) => !r.error).length;
-    const tr = opts.results.reduce((sum, r) => sum + r.results.length, 0);
-
-    const approvedSummary = isStringValue(opts.approvedSummary) ? opts.approvedSummary.trim() : "";
-    const hasApprovedSummary = approvedSummary.length > 0;
-    const searchId = storeAndPublishSearch(
-      opts.results,
-      hasApprovedSummary ? approvedSummary : undefined,
-      hasApprovedSummary ? opts.summaryMeta : undefined,
-    );
-
-    let output = "";
-    if (hasApprovedSummary) {
-      output = approvedSummary;
-    } else {
-      for (const queryData of opts.results) {
-        const { query, error } = queryData;
-        if (opts.queryList.length > 1) {
-          output += `## Query: "${query}"\n\n`;
-        }
-        if (error) {
-          output += `Error: ${error}\n`;
-          const diagnostics = formatSearchDiagnostics(queryData);
-          if (diagnostics.length > 0)
-            output += `\n**Search diagnostics:**\n${diagnostics.join("\n")}\n`;
-          output += "\n";
-        } else output += formatSearchSummary(queryData) + "\n\n";
-      }
-    }
-
-    const hasInlineReady = hasFullInlineCoverage(opts.urls, opts.inlineContent);
-    let fetchId: string | null = null;
-    if (hasInlineReady && opts.inlineContent) {
-      fetchId = generateId();
+function startBackgroundFetch(pi: ExtensionAPI, urls: string[]): string | null {
+  if (urls.length === 0) return null;
+  const fetchId = generateId();
+  const controller = new AbortController();
+  pendingFetches.set(fetchId, controller);
+  const isCurrentFetch = () => sessionActive && pendingFetches.has(fetchId);
+  fetchAllContent(urls, controller.signal)
+    .then((fetched) => {
+      if (!isCurrentFetch()) return;
       const data = {
         id: fetchId,
         type: "fetch",
         timestamp: Date.now(),
-        urls: opts.inlineContent,
+        urls: stripThumbnails(fetched),
       } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
       pi.appendEntry("web-search-results", storeFetchedContentResult(fetchId, data));
-      output += `\n\n---\nFull content for ${opts.inlineContent.length} sources available [${fetchId}].`;
-    } else if (opts.includeContent) {
-      fetchId = startBackgroundFetch(opts.urls);
-      if (fetchId) {
-        output += `\n\n---\nContent fetching in background [${fetchId}]. Will notify when ready.`;
-      }
-    }
-
-    if (hasApprovedSummary && opts.getSearchContentEnabled !== false) {
-      const queryHint =
-        opts.results.length > 1
-          ? `query_index=0..${opts.results.length - 1} or find_text="..."`
-          : `query_index=0 or find_text="..."`;
-      output += `\n\n---\nFull raw search results stored [response_id: ${searchId}]. Call ${toolNames.getSearchContent}({ response_id: "${searchId}" }) (${queryHint}) if the summary is not enough.`;
-    }
-
-    const isBackgroundFetch = fetchId !== null && !hasInlineReady;
-
-    const details: DetailObject = {};
-    Object.assign(details, {
-      queries: opts.queryList,
-      queryCount: opts.queryList.length,
-      successfulQueries: sc,
-      totalResults: tr,
-      includeContent: opts.includeContent,
-      fetchId,
-      fetchUrls: isBackgroundFetch ? opts.urls : undefined,
-      searchId,
-      searchDiagnostics: opts.results.map(searchDiagnosticDetails),
+      const ok = fetched.filter((f) => !f.error).length;
+      pi.sendMessage(
+        {
+          customType: "web-search-content-ready",
+          content: `Content fetched for ${ok}/${fetched.length} URLs [${fetchId}]. ${contentAvailabilityNote(ok, fetched.length)}`,
+          display: true,
+        },
+        { triggerTurn: true },
+      );
+    })
+    .catch((cause: unknown) => {
+      if (!isCurrentFetch()) return;
+      const message = cause instanceof Error ? cause.message : String(cause);
+      if (isAbortFailure(cause, message)) return;
+      pi.sendMessage(
+        {
+          customType: "web-search-error",
+          content: `Content fetch failed [${fetchId}]: ${message}`,
+          display: true,
+        },
+        { triggerTurn: false },
+      );
+    })
+    .finally(() => {
+      pendingFetches.delete(fetchId);
     });
-    if (opts.workflow && hasApprovedSummary) {
-      details.summary = {
-        text: approvedSummary,
-        workflow: opts.workflow,
-        model: opts.summaryMeta?.model ?? null,
-        durationMs: opts.summaryMeta?.durationMs ?? 0,
-        tokenEstimate: opts.summaryMeta?.tokenEstimate ?? 0,
-        fallbackUsed: opts.summaryMeta?.fallbackUsed === true,
-        fallbackReason: opts.summaryMeta?.fallbackReason,
-        phase: opts.summaryMeta?.phase,
-        edited: opts.summaryMeta?.edited === true,
-      };
+  return fetchId;
+}
+
+function storeAndPublishSearch(
+  pi: ExtensionAPI,
+  results: QueryResultData[],
+  summary?: string,
+  summaryMeta?: SummaryMeta,
+): string {
+  const id = generateId();
+  const data: StoredSearchData = {
+    id,
+    type: "search",
+    timestamp: Date.now(),
+    queries: results,
+  };
+  if (summary !== undefined && summary.length > 0) data.summary = summary;
+  if (summaryMeta !== undefined) data.summaryMeta = summaryMeta;
+  storeResult(id, data);
+  pi.appendEntry("web-search-results", data);
+  return id;
+}
+
+const PREFERRED_SUMMARY_DEFAULTS = [
+  { provider: "anthropic", id: "claude-haiku-5-5" },
+  { provider: "openai", id: "gpt-6-luna" },
+  { provider: "openai-codex", id: "gpt-6-luna" },
+  { provider: "synthetic", id: "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+  { provider: "anthropic", id: "claude-haiku-4-5" },
+  { provider: "openai", id: "gpt-5.6-luna" },
+  { provider: "openai", id: "gpt-6.1-terra" },
+  { provider: "openai-codex", id: "gpt-5.6-luna" },
+  { provider: "openai-codex", id: "gpt-6.1-terra" },
+  { provider: "google", id: "gemini-3.6-flash" },
+  { provider: "openai", id: "gpt-5-mini" },
+  { provider: "deepseek", id: "deepseek-v4-flash" },
+];
+
+interface SummaryModelCatalog {
+  summaryModels: Array<{ value: string; label: string }>;
+  seen: Set<string>;
+  availableValues: Set<string>;
+  enabledModelPatterns: string[] | null;
+  scopeLoaded: boolean;
+}
+
+function addSummaryModel(catalog: SummaryModelCatalog, value: string): void {
+  if (catalog.seen.has(value)) return;
+  catalog.seen.add(value);
+  catalog.summaryModels.push({ value, label: value });
+}
+
+function loadScopedSummaryModels(summaryContext: SummaryGenerationContext): SummaryModelCatalog {
+  const catalog: SummaryModelCatalog = {
+    summaryModels: [],
+    seen: new Set(),
+    availableValues: new Set(),
+    enabledModelPatterns: null,
+    scopeLoaded: true,
+  };
+  try {
+    const enabledModelPatterns = loadEnabledModelPatterns(summaryContext);
+    catalog.enabledModelPatterns = enabledModelPatterns;
+    for (const model of summaryContext.modelRegistry.getAvailable()) {
+      if (!modelMatchesEnabledPatterns(model, enabledModelPatterns)) continue;
+      const value = `${model.provider}/${model.id}`;
+      catalog.availableValues.add(value);
+      addSummaryModel(catalog, value);
     }
-    return {
-      content: [{ type: "text", text: output.trim() }],
-      details,
-    };
+  } catch (cause) {
+    catalog.scopeLoaded = false;
+    const message = cause instanceof Error ? cause.message : String(cause);
+    console.error(`Failed to load summary models: ${message}`);
+  }
+  return catalog;
+}
+
+function addCurrentSummaryModel(
+  catalog: SummaryModelCatalog,
+  summaryContext: SummaryGenerationContext,
+): void {
+  const current = summaryContext.model;
+  if (!catalog.scopeLoaded || !current) return;
+  const value = `${current.provider}/${current.id}`;
+  if (catalog.seen.has(value)) return;
+  if (!modelMatchesEnabledPatterns(current, catalog.enabledModelPatterns)) return;
+  addSummaryModel(catalog, value);
+}
+
+function resolveAvailableModelValue(
+  catalog: SummaryModelCatalog,
+  summaryContext: SummaryGenerationContext,
+  selector: string,
+): string | null {
+  const parsed = splitThinkingSuffix(selector);
+  const slashIndex = parsed.value.indexOf("/");
+  if (slashIndex <= 0 || slashIndex >= parsed.value.length - 1) return null;
+  const model = findModelWithProviderRouting(
+    summaryContext.modelRegistry,
+    parsed.value.slice(0, slashIndex),
+    parsed.value.slice(slashIndex + 1),
+  );
+  if (!model) return null;
+  const value = `${model.provider}/${model.id}`;
+  if (!catalog.availableValues.has(value)) return null;
+  if (selector !== value) addSummaryModel(catalog, selector);
+  return selector;
+}
+
+function configuredDefaultSummaryModel(
+  catalog: SummaryModelCatalog,
+  summaryContext: SummaryGenerationContext,
+  configured: string,
+): string | null {
+  if (configured.length === 0) return null;
+  if (catalog.availableValues.has(configured)) return configured;
+  return resolveAvailableModelValue(catalog, summaryContext, configured);
+}
+
+function preferredDefaultSummaryModel(
+  catalog: SummaryModelCatalog,
+  summaryContext: SummaryGenerationContext,
+): string | null {
+  for (const preferred of PREFERRED_SUMMARY_DEFAULTS) {
+    const model = findModelWithProviderRouting(
+      summaryContext.modelRegistry,
+      preferred.provider,
+      preferred.id,
+    );
+    const value = model ? `${model.provider}/${model.id}` : null;
+    if (value && catalog.availableValues.has(value)) return value;
+  }
+  return null;
+}
+
+function buildSummaryModelChoices(summaryContext: SummaryGenerationContext): SummaryModelChoices {
+  const catalog = loadScopedSummaryModels(summaryContext);
+  addCurrentSummaryModel(catalog, summaryContext);
+  const configuredSummaryModel = getConfiguredSummaryModel() ?? "";
+  if (!catalog.scopeLoaded)
+    return { summaryModels: catalog.summaryModels, defaultSummaryModel: null };
+  const defaultSummaryModel =
+    configuredDefaultSummaryModel(catalog, summaryContext, configuredSummaryModel) ??
+    preferredDefaultSummaryModel(catalog, summaryContext);
+  return { summaryModels: catalog.summaryModels, defaultSummaryModel };
+}
+
+function loadSummaryModelChoices(
+  summaryContext: SummaryGenerationContext,
+): Promise<SummaryModelChoices> {
+  return new Promise((resolve) => {
+    resolve(buildSummaryModelChoices(summaryContext));
+  });
+}
+
+function queryResultText(queryData: QueryResultData, multipleQueries: boolean): string {
+  const heading = multipleQueries ? `## Query: "${queryData.query}"\n\n` : "";
+  if (!queryData.error) return heading + formatSearchSummary(queryData) + "\n\n";
+  const diagnostics = formatSearchDiagnostics(queryData);
+  const diagnosticText =
+    diagnostics.length > 0 ? `\n**Search diagnostics:**\n${diagnostics.join("\n")}\n` : "";
+  return `${heading}Error: ${queryData.error}\n${diagnosticText}\n`;
+}
+
+interface ContentAttachment {
+  text: string;
+  fetchId: string | null;
+  hasInlineReady: boolean;
+}
+
+function attachFetchedContent(pi: ExtensionAPI, opts: SearchReturnOptions): ContentAttachment {
+  const hasInlineReady = hasFullInlineCoverage(opts.urls, opts.inlineContent);
+  if (hasInlineReady && opts.inlineContent) {
+    const fetchId = generateId();
+    const data = {
+      id: fetchId,
+      type: "fetch",
+      timestamp: Date.now(),
+      urls: opts.inlineContent,
+    } satisfies StoredSearchData & { type: "fetch"; urls: ExtractedContent[] };
+    pi.appendEntry("web-search-results", storeFetchedContentResult(fetchId, data));
+    const text = `\n\n---\nFull content for ${opts.inlineContent.length} sources available [${fetchId}].`;
+    return { text, fetchId, hasInlineReady };
+  }
+  if (!opts.includeContent) return { text: "", fetchId: null, hasInlineReady };
+  const fetchId = startBackgroundFetch(pi, opts.urls);
+  const text = fetchId
+    ? `\n\n---\nContent fetching in background [${fetchId}]. Will notify when ready.`
+    : "";
+  return { text, fetchId, hasInlineReady };
+}
+
+function storedResultsHint(toolNames: ToolNames, searchId: string, resultCount: number): string {
+  const queryHint =
+    resultCount > 1
+      ? `query_index=0..${resultCount - 1} or find_text="..."`
+      : `query_index=0 or find_text="..."`;
+  return `\n\n---\nFull raw search results stored [response_id: ${searchId}]. Call ${toolNames.getSearchContent}({ response_id: "${searchId}" }) (${queryHint}) if the summary is not enough.`;
+}
+
+function approvedSummaryDetails(
+  text: string,
+  workflow: SummaryWorkflow,
+  summaryMeta: SummaryMeta | undefined,
+): DetailObject {
+  return {
+    text,
+    workflow,
+    model: summaryMeta?.model ?? null,
+    durationMs: summaryMeta?.durationMs ?? 0,
+    tokenEstimate: summaryMeta?.tokenEstimate ?? 0,
+    fallbackUsed: summaryMeta?.fallbackUsed === true,
+    fallbackReason: summaryMeta?.fallbackReason,
+    phase: summaryMeta?.phase,
+    edited: summaryMeta?.edited === true,
+  };
+}
+
+function buildSearchReturn(
+  pi: ExtensionAPI,
+  toolNames: ToolNames,
+  opts: SearchReturnOptions,
+): AgentToolResult<DetailObject> {
+  const approvedSummary = isStringValue(opts.approvedSummary) ? opts.approvedSummary.trim() : "";
+  const hasApprovedSummary = approvedSummary.length > 0;
+  const searchId = storeAndPublishSearch(
+    pi,
+    opts.results,
+    hasApprovedSummary ? approvedSummary : undefined,
+    hasApprovedSummary ? opts.summaryMeta : undefined,
+  );
+  const multipleQueries = opts.queryList.length > 1;
+  let output = hasApprovedSummary
+    ? approvedSummary
+    : opts.results.map((queryData) => queryResultText(queryData, multipleQueries)).join("");
+  const attachment = attachFetchedContent(pi, opts);
+  output += attachment.text;
+  if (hasApprovedSummary && opts.getSearchContentEnabled !== false) {
+    output += storedResultsHint(toolNames, searchId, opts.results.length);
   }
 
+  const isBackgroundFetch = attachment.fetchId !== null && !attachment.hasInlineReady;
+  const details: DetailObject = {};
+  Object.assign(details, {
+    queries: opts.queryList,
+    queryCount: opts.queryList.length,
+    successfulQueries: opts.results.filter((r) => !r.error).length,
+    totalResults: opts.results.reduce((sum, r) => sum + r.results.length, 0),
+    includeContent: opts.includeContent,
+    fetchId: attachment.fetchId,
+    fetchUrls: isBackgroundFetch ? opts.urls : undefined,
+    searchId,
+    searchDiagnostics: opts.results.map(searchDiagnosticDetails),
+  });
+  if (opts.workflow && hasApprovedSummary) {
+    details.summary = approvedSummaryDetails(approvedSummary, opts.workflow, opts.summaryMeta);
+  }
   return {
-    clearPublishedReferences,
-    publishReferences,
-    publishAttributedReferences,
-    resolveCoreReference,
+    content: [{ type: "text", text: output.trim() }],
+    details,
+  };
+}
+
+export function createSearchRuntime(pi: ExtensionAPI, toolNames: ToolNames) {
+  const ids: PublishedReferenceIds = { core: new Map(), published: new Map() };
+  return {
+    clearPublishedReferences(): void {
+      ids.core.clear();
+      ids.published.clear();
+    },
+    publishReferences: (references: SearchReference[] | undefined) =>
+      publishReferences(ids, references),
+    publishAttributedReferences: (response: AttributedSearchResponse) =>
+      publishAttributedReferences(ids, response),
+    resolveCoreReference(request: UnifiedSearchRequest): void {
+      resolveCoreReference(ids, request);
+    },
     loadSummaryModelChoices,
-    buildSearchReturn,
+    buildSearchReturn: (opts: SearchReturnOptions) => buildSearchReturn(pi, toolNames, opts),
   };
 }
 

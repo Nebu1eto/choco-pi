@@ -1,8 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { CompactionSettings } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import {
+  createSyntheticSourceInfo,
+  type CompactionSettings,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type SessionEntry,
+  type SourceInfo,
+  type ToolInfo,
+} from "@earendil-works/pi-coding-agent";
 import { renderContext, usageBar } from "../profile/extensions/lib/context-report.ts";
 import statusCommands, { tabBody } from "../profile/extensions/status-commands.ts";
+import { isString } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  makeExtensionAPI,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  plainTheme,
+  testModel,
+} from "./helpers/host-fixtures.ts";
+import { hasFunctions, importModuleRecord } from "./helpers/runtime-load.ts";
 
 const GRID_ROWS = 10;
 const GRID_COLUMNS = 10;
@@ -52,38 +72,68 @@ test("zero window renders a bounded grid", () => {
   assert.equal(rows.flatMap((row) => row.split(" ")).length, GRID_ROWS * GRID_COLUMNS);
 });
 
-const TOOLS = [
-  { name: "read", description: "Read a file", parameters: {}, sourceInfo: { source: "builtin" } },
-  {
-    name: "figma_get_file",
-    description: "Native Figma tool",
-    parameters: {},
-    sourceInfo: { source: "choco-pi-mcp" },
-  },
+function toolInfo(name: string, description: string, sourceInfo: SourceInfo): ToolInfo {
+  return { name, description, parameters: {}, exposure: "direct", sourceInfo };
+}
+
+const TOOLS: ToolInfo[] = [
+  toolInfo("read", "Read a file", createSyntheticSourceInfo("builtin:read", { source: "builtin" })),
+  toolInfo(
+    "figma_get_file",
+    "Native Figma tool",
+    createSyntheticSourceInfo("<inline:choco-pi-mcp>", { source: "choco-pi-mcp" }),
+  ),
   ...["mcp__alpha__read", "mcp__alpha__search", "mcp__beta__list", "read_mcp_resource"].map(
-    (name) => ({
-      name,
-      description: "Built-in MCP server tool",
-      parameters: {},
-      sourceInfo: { source: "builtin", path: "builtin:mcp" },
-    }),
+    (name) =>
+      toolInfo(
+        name,
+        "Built-in MCP server tool",
+        createSyntheticSourceInfo("builtin:mcp", { source: "builtin" }),
+      ),
   ),
 ];
 
-function contextTabContext() {
+const INVENTORY: Pick<ExtensionAPI, "getAllTools" | "getActiveTools"> = {
+  getAllTools: () => TOOLS,
+  getActiveTools: () => ["read"],
+};
+
+function contextModel(contextWindow: number, provider = "test"): Model<Api> {
+  return { ...testModel(provider, "test-model"), contextWindow };
+}
+
+function contextEntries(entries: SessionEntry[]): ExtensionContext["sessionManager"] {
+  return makeReadonlySessionManager({ buildContextEntries: () => entries });
+}
+
+function userEntry(content: string): SessionEntry {
   return {
+    type: "message",
+    id: "user",
+    parentId: null,
+    timestamp: "2026-09-01T00:00:00.000Z",
+    message: { role: "user", content, timestamp: 0 },
+  };
+}
+
+function contextTabContext(
+  overrides: Partial<ExtensionCommandContext> = {},
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
     cwd: process.cwd(),
     mode: "tui",
-    model: { id: "test-model", contextWindow: 200_000 },
+    model: contextModel(200_000),
     getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000, percent: 25 }),
     getSystemPrompt: () => "system prompt",
     getSystemPromptOptions: () => ({
+      cwd: process.cwd(),
       contextFiles: [{ path: "AGENTS.md", content: "project policy" }],
       skills: [],
     }),
-    sessionManager: { buildContextEntries: () => [] },
-    ui: { theme: { fg: (_color: string, text: string) => text, bold: (text: string) => text } },
-  };
+    sessionManager: contextEntries([]),
+    ui: makeExtensionUIContext({ theme: plainTheme() }),
+    ...overrides,
+  });
 }
 
 function usage(totalTokens: number) {
@@ -98,20 +148,10 @@ function usage(totalTokens: number) {
 }
 
 test("the Context tab is concise by default and expands its inventories on request", async () => {
-  // SAFETY: The fixture supplies every host member the registration path touches.
-  statusCommands({
-    on: () => {},
-    registerCommand: () => {},
-    getThinkingLevel: () => "medium",
-    getAllTools: () => TOOLS,
-    getActiveTools: () => ["read"],
-  } as never);
+  statusCommands(makeExtensionAPI({ getThinkingLevel: () => "medium", ...INVENTORY }));
   const ctx = contextTabContext();
-
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const concise = await tabBody(ctx as never, "medium", "context", false);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const expanded = await tabBody(ctx as never, "medium", "context", false, true);
+  const concise = await tabBody(ctx, "medium", "context", false);
+  const expanded = await tabBody(ctx, "medium", "context", false, true);
 
   assert.match(concise, /^Context Usage\n/);
   assert.match(concise, /^Tools: 1 active · 5 deferred$/m);
@@ -131,31 +171,16 @@ test("the Context tab is concise by default and expands its inventories on reque
 });
 
 test("measured usage caps message estimates and keeps categories inside the window", () => {
-  const ctx = {
-    ...contextTabContext(),
-    model: { id: "test-model", contextWindow: 20_000 },
+  const ctx = contextTabContext({
+    model: contextModel(20_000),
     getContextUsage: () => ({ tokens: 1_000, contextWindow: 20_000, percent: 5 }),
-    sessionManager: {
-      buildContextEntries: () => [
-        {
-          type: "message",
-          message: { role: "user", content: "x".repeat(100_000), timestamp: 0 },
-        },
-      ],
-    },
-  };
-
-  // SAFETY: the fixture supplies every host member exercised by renderContext.
-  const rendered = renderContext(
-    {
-      getAllTools: () => TOOLS,
-      getActiveTools: () => ["read"],
-    } as never,
-    ctx as never,
-    false,
-    false,
-    { systemTokens: 100, toolsTokens: 60, toolCount: 1 },
-  );
+    sessionManager: contextEntries([userEntry("x".repeat(100_000))]),
+  });
+  const rendered = renderContext(INVENTORY, ctx, false, false, {
+    systemTokens: 100,
+    toolsTokens: 60,
+    toolCount: 1,
+  });
 
   assert.match(rendered, /1\.0k\/20k tokens/);
   assert.match(rendered, /Messages: 99\d tokens/);
@@ -170,19 +195,17 @@ type ReserveInventory = {
 };
 
 test("the compaction reserve follows the effective settings and per-model overrides", () => {
-  const ctx = {
-    ...contextTabContext(),
-    model: { provider: "test", id: "test-model", contextWindow: 20_000 },
+  const ctx = contextTabContext({
+    model: contextModel(20_000),
     getContextUsage: () => ({ tokens: 1_000, contextWindow: 20_000, percent: 5 }),
-  };
+  });
   const render = (compaction?: CompactionSettings) => {
     const inventory: ReserveInventory = {
       getAllTools: () => TOOLS,
       getActiveTools: () => ["read"],
     };
     if (compaction !== undefined) inventory.getSettings = () => ({ compaction });
-    // SAFETY: the fixture supplies every host member exercised by renderContext.
-    return renderContext(inventory as never, ctx as never, false, false, {
+    return renderContext(inventory, ctx, false, false, {
       systemTokens: 100,
       toolsTokens: 60,
       toolCount: 1,
@@ -203,23 +226,14 @@ test("the compaction reserve follows the effective settings and per-model overri
 
 for (const withMetrics of [false, true]) {
   test(`overestimated overhead preserves messages (provider metrics: ${withMetrics})`, () => {
-    const ctx = {
-      ...contextTabContext(),
+    const ctx = contextTabContext({
       getContextUsage: () => ({ tokens: 100, contextWindow: 20_000, percent: 0.5 }),
       getSystemPrompt: () => "system".repeat(1_000),
-      sessionManager: {
-        buildContextEntries: () => [
-          {
-            type: "message",
-            message: { role: "user", content: "hello?", timestamp: 0 },
-          },
-        ],
-      },
-    };
-    // SAFETY: the fixture supplies every host member exercised by renderContext.
+      sessionManager: contextEntries([userEntry("hello?")]),
+    });
     const rendered = renderContext(
-      { getAllTools: () => TOOLS, getActiveTools: () => ["read"] } as never,
-      ctx as never,
+      INVENTORY,
+      ctx,
       false,
       false,
       withMetrics ? { systemTokens: 1_500, toolsTokens: 60, toolCount: 1 } : undefined,
@@ -240,130 +254,97 @@ for (const withMetrics of [false, true]) {
 }
 
 test("empty unmeasured history has no message tokens", () => {
-  const ctx = { ...contextTabContext(), getContextUsage: () => undefined };
-  // SAFETY: the fixture supplies every host member exercised by renderContext.
-  const rendered = renderContext(
-    { getAllTools: () => TOOLS, getActiveTools: () => ["read"] } as never,
-    ctx as never,
-    false,
-    false,
-    undefined,
-  );
+  const ctx = contextTabContext({ getContextUsage: () => undefined });
+  const rendered = renderContext(INVENTORY, ctx, false, false, undefined);
   assert.match(rendered, /Messages: 0 tokens/);
 });
 
 test("base system prompt is not reduced by separately listed context files", () => {
-  const ctx = {
-    ...contextTabContext(),
+  const ctx = contextTabContext({
     getContextUsage: () => ({ tokens: 500, contextWindow: 20_000, percent: 2.5 }),
-  };
-
-  // SAFETY: the fixture supplies every host member exercised by renderContext.
-  const rendered = renderContext(
-    {
-      getAllTools: () => TOOLS,
-      getActiveTools: () => ["read"],
-    } as never,
-    ctx as never,
-    false,
-    false,
-    undefined,
-  );
+  });
+  const rendered = renderContext(INVENTORY, ctx, false, false, undefined);
 
   assert.match(rendered, /System prompt: 4 tokens/);
   assert.match(rendered, /Context files: 4 tokens/);
 });
 
 test("a measured sample retained across compaction falls back to an estimated total", () => {
-  const ctx = {
-    ...contextTabContext(),
-    sessionManager: {
-      buildContextEntries: () => [
-        {
-          type: "compaction",
-          id: "compact",
-          parentId: "old-assistant",
-          timestamp: "2026-09-01T00:00:01.000Z",
-          summary: "Short compacted context",
-          firstKeptEntryId: "old-assistant",
-          tokensBefore: 50_000,
+  const ctx = contextTabContext({
+    sessionManager: contextEntries([
+      {
+        type: "compaction",
+        id: "compact",
+        parentId: "old-assistant",
+        timestamp: "2026-09-01T00:00:01.000Z",
+        summary: "Short compacted context",
+        firstKeptEntryId: "old-assistant",
+        tokensBefore: 50_000,
+      },
+      {
+        type: "message",
+        id: "old-assistant",
+        parentId: "old-user",
+        timestamp: "2026-09-01T00:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "retained answer" }],
+          api: "anthropic-messages",
+          provider: "anthropic",
+          model: "test-model",
+          usage: usage(50_000),
+          stopReason: "stop",
+          timestamp: 0,
         },
-        {
-          type: "message",
-          id: "old-assistant",
-          parentId: "old-user",
-          timestamp: "2026-09-01T00:00:00.000Z",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "retained answer" }],
-            api: "anthropic-messages",
-            provider: "anthropic",
-            model: "test-model",
-            usage: usage(50_000),
-            stopReason: "stop",
-            timestamp: 0,
-          },
-        },
-      ],
-    },
-  };
-
-  // SAFETY: the fixture supplies every host member exercised by renderContext.
-  const rendered = renderContext(
-    { getAllTools: () => TOOLS, getActiveTools: () => ["read"] } as never,
-    ctx as never,
-    false,
-    false,
-    { systemTokens: 100, toolsTokens: 60, toolCount: 1 },
-  );
+      },
+    ]),
+  });
+  const rendered = renderContext(INVENTORY, ctx, false, false, {
+    systemTokens: 100,
+    toolsTokens: 60,
+    toolCount: 1,
+  });
 
   assert.doesNotMatch(rendered, /50k\/200k tokens/);
   assert.match(rendered, /\/200k tokens \([^\n]*; estimated\)/);
 });
 
 test("fresh measured usage after compaction removes the estimated label", () => {
-  const ctx = {
-    ...contextTabContext(),
+  const ctx = contextTabContext({
     getContextUsage: () => ({ tokens: 12_345, contextWindow: 200_000, percent: 6.2 }),
-    sessionManager: {
-      buildContextEntries: () => [
-        {
-          type: "compaction",
-          id: "compact",
-          parentId: "old-assistant",
-          timestamp: "2026-09-01T00:00:01.000Z",
-          summary: "Short compacted context",
-          firstKeptEntryId: "old-assistant",
-          tokensBefore: 50_000,
+    sessionManager: contextEntries([
+      {
+        type: "compaction",
+        id: "compact",
+        parentId: "old-assistant",
+        timestamp: "2026-09-01T00:00:01.000Z",
+        summary: "Short compacted context",
+        firstKeptEntryId: "old-assistant",
+        tokensBefore: 50_000,
+      },
+      {
+        type: "message",
+        id: "fresh-assistant",
+        parentId: "compact",
+        timestamp: "2026-09-01T00:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "fresh answer" }],
+          api: "anthropic-messages",
+          provider: "anthropic",
+          model: "test-model",
+          usage: usage(12_345),
+          stopReason: "stop",
+          timestamp: 2,
         },
-        {
-          type: "message",
-          id: "fresh-assistant",
-          parentId: "compact",
-          timestamp: "2026-09-01T00:00:02.000Z",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "fresh answer" }],
-            api: "anthropic-messages",
-            provider: "anthropic",
-            model: "test-model",
-            usage: usage(12_345),
-            stopReason: "stop",
-            timestamp: 2,
-          },
-        },
-      ],
-    },
-  };
-
-  // SAFETY: the fixture supplies every host member exercised by renderContext.
-  const rendered = renderContext(
-    { getAllTools: () => TOOLS, getActiveTools: () => ["read"] } as never,
-    ctx as never,
-    false,
-    false,
-    { systemTokens: 100, toolsTokens: 60, toolCount: 1 },
-  );
+      },
+    ]),
+  });
+  const rendered = renderContext(INVENTORY, ctx, false, false, {
+    systemTokens: 100,
+    toolsTokens: 60,
+    toolCount: 1,
+  });
 
   assert.match(rendered, /12k\/200k tokens \(6\.2%\)/);
   assert.doesNotMatch(rendered, /12k\/200k tokens \([^\n]*estimated/);
@@ -371,20 +352,19 @@ test("fresh measured usage after compaction removes the estimated label", () => 
 
 test("a reloaded status module refreshes the inventory used by an older handler", async () => {
   const moduleUrl = new URL("../profile/extensions/status-commands.ts", import.meta.url).href;
-  const older = await import(`${moduleUrl}?context-before-reload`);
-  const reloaded = await import(`${moduleUrl}?context-after-reload`);
-  // SAFETY: the fixture supplies every extension API member statusCommands registers against.
+  const older = await importModuleRecord(`${moduleUrl}?context-before-reload`);
+  const reloaded = await importModuleRecord(`${moduleUrl}?context-after-reload`);
+  assert.ok(hasFunctions(older, ["tabBody"]) && hasFunctions(reloaded, ["default"]));
   reloaded.default({
     on: () => {},
     registerCommand: () => {},
     getThinkingLevel: () => "medium",
     getAllTools: () => TOOLS,
     getActiveTools: () => ["read"],
-  } as never);
+  });
+  const body = older.tabBody(contextTabContext(), "medium", "context", false);
 
-  // SAFETY: the fixture supplies every host member exercised by the Context tab.
-  const body = await older.tabBody(contextTabContext() as never, "medium", "context", false);
-
+  assert.ok(isString(body));
   assert.match(body, /^Context Usage\n/);
   assert.doesNotMatch(body, /unavailable in this session/);
 });

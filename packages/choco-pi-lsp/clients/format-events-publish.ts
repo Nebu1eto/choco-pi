@@ -144,7 +144,7 @@ export function publishFormatQueued(args: PublishFormatQueuedArgs): void {
       hasLoggedQueuedFailure = true;
       recordStaleBusFailure(BUS_FORMAT_QUEUED_EVENT, err);
       args.dbg?.(
-        `format-events-publish: pilens:format:queued emit failed (further failures suppressed): ${err}`,
+        `format-events-publish: pilens:format:queued emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }
@@ -218,7 +218,7 @@ export function publishFormatStart(args: PublishFormatStartArgs): void {
       hasLoggedStartFailure = true;
       recordStaleBusFailure(BUS_FORMAT_START_EVENT, err);
       args.dbg?.(
-        `format-events-publish: pilens:format:start emit failed (further failures suppressed): ${err}`,
+        `format-events-publish: pilens:format:start emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }
@@ -292,7 +292,7 @@ export function publishAutofixStart(args: PublishAutofixStartArgs): void {
       hasLoggedAutofixStartFailure = true;
       recordStaleBusFailure(BUS_AUTOFIX_START_EVENT, err);
       args.dbg?.(
-        `format-events-publish: pilens:autofix:start emit failed (further failures suppressed): ${err}`,
+        `format-events-publish: pilens:autofix:start emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }

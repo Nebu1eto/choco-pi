@@ -1,4 +1,10 @@
-import { isJsonRecord, isString } from "../../lib/runtime-values.ts";
+import {
+  isFunction,
+  isRuntimeRecord,
+  isRuntimeArray,
+  isString,
+  type RuntimeValue,
+} from "../../lib/runtime-values.ts";
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -12,7 +18,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import type { ReviewChatToolCall } from "../core/ask.ts";
-import { COLLAPSED_TOOL_RENDER_WIDTH, terminalSafeValue } from "./review-view-format.ts";
+import {
+  COLLAPSED_TOOL_RENDER_WIDTH,
+  terminalSafeText,
+  terminalSafeValue,
+} from "./review-view-format.ts";
 import type { ReviewContext, ToolExecutionDefinition } from "./review-view-state.ts";
 
 function withBuiltInRenderers(
@@ -67,6 +77,28 @@ function withBuiltInRenderers(
   };
 }
 
+function isOptionalRenderer(value: RuntimeValue): boolean {
+  return value === undefined || isFunction(value);
+}
+
+function isToolRendererSource(value: RuntimeValue): value is NonNullable<ToolExecutionDefinition> {
+  return (
+    isRuntimeRecord(value) &&
+    isOptionalRenderer(value.renderShell) &&
+    isOptionalRenderer(value.renderCall) &&
+    isOptionalRenderer(value.renderResult)
+  );
+}
+
+function registeredToolDefinition(ctx: ReviewContext, toolName: string): ToolExecutionDefinition {
+  try {
+    const candidate = ctx.chat?.toolDefinition(toolName);
+    return isToolRendererSource(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function renderToolEntry(
   ctx: ReviewContext,
   entry: ReviewChatToolCall,
@@ -74,16 +106,9 @@ export function renderToolEntry(
 ): readonly string[] {
   let toolView = ctx.toolViews.get(entry.toolCallId);
   if (!toolView) {
-    let registeredDefinition: ToolExecutionDefinition;
-    try {
-      // SAFETY: ReviewChat exposes the host definition consumed by ToolExecutionComponent.
-      registeredDefinition = ctx.chat?.toolDefinition(entry.toolName) as ToolExecutionDefinition;
-    } catch {
-      registeredDefinition = undefined;
-    }
     const definition = withBuiltInRenderers(
       entry.toolName,
-      registeredDefinition,
+      registeredToolDefinition(ctx, entry.toolName),
       ctx.options.reviewRoot,
       ctx.builtInToolDefinitions,
     );
@@ -102,20 +127,22 @@ export function renderToolEntry(
     toolView = { component };
     ctx.toolViews.set(entry.toolCallId, toolView);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const result = entry.result as { content?: unknown; details?: unknown } | undefined;
+  const result = entry.result;
   if (
-    result &&
-    Array.isArray(result.content) &&
+    isRuntimeRecord(result) &&
+    isRuntimeArray(result.content) &&
     (toolView.result !== entry.result || toolView.done !== entry.done)
   ) {
     toolView.component.updateResult(
       {
-        content: result.content.map((item) =>
-          isJsonRecord(item) && isString(item.text)
-            ? { ...item, text: terminalSafeValue(item.text) }
-            : item,
-        ),
+        content: result.content.flatMap((item: RuntimeValue) => {
+          if (!isRuntimeRecord(item) || !isString(item.type)) return [];
+          return [
+            isString(item.text)
+              ? { ...item, type: item.type, text: terminalSafeText(item.text) }
+              : { ...item, type: item.type },
+          ];
+        }),
         details: terminalSafeValue(result.details),
         isError: entry.isError === true,
       },

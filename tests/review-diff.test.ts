@@ -53,13 +53,14 @@ async function workingModel(root: string, base: string) {
   return loaded.model;
 }
 
-test("real git patches parse text, path, binary, and metadata edge cases", async (t) => {
-  const root = await repository(t);
-  await put(
-    root,
-    "modified.txt",
-    Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join("\n") + "\n",
-  );
+type ParsedFiles = Map<string, ReturnType<typeof parseGitDiff>["files"][number]>;
+
+function thirtyLines(): string[] {
+  return Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
+}
+
+async function commitEdgeCaseBase(root: string): Promise<string> {
+  await put(root, "modified.txt", thirtyLines().join("\n") + "\n");
   await put(root, "deleted.txt", "remove me\n");
   await put(root, "rename old.txt", "rename content\n");
   await put(root, "copy source.txt", "copy content\n");
@@ -68,9 +69,11 @@ test("real git patches parse text, path, binary, and metadata edge cases", async
   await put(root, "sp ace-日本語.txt", "before\n");
   await put(root, "crlf.txt", "first\r\nsecond\r\n");
   await put(root, "no-newline.txt", "old");
-  const baseSha = await commitAll(root, "base");
+  return commitAll(root, "base");
+}
 
-  const modified = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
+async function commitEdgeCaseChanges(root: string): Promise<string> {
+  const modified = thirtyLines();
   modified[3] = "line four changed";
   modified[24] = "line twenty-five changed";
   await put(root, "modified.txt", modified.join("\n") + "\n");
@@ -84,12 +87,10 @@ test("real git patches parse text, path, binary, and metadata edge cases", async
   await put(root, "crlf.txt", "first\r\nchanged\r\n");
   await put(root, "no-newline.txt", "new");
   await put(root, "added file.txt", "added\n");
-  const headSha = await commitAll(root, "changed");
+  return commitAll(root, "changed");
+}
 
-  const raw = await readRawDiff(root, baseSha, headSha);
-  const model = parseGitDiff(raw, baseSha, headSha);
-  const byPath = new Map(model.files.map((file) => [file.path, file]));
-
+function assertKindAndPathEdgeCases(byPath: ParsedFiles): void {
   assert.equal(
     byPath.get("added file.txt")?.kind,
     "added",
@@ -109,6 +110,13 @@ test("real git patches parse text, path, binary, and metadata edge cases", async
     "modified",
     JSON.stringify(byPath.get("sp ace-日本語.txt")),
   );
+}
+
+function hunkLines(byPath: ParsedFiles, path: string) {
+  return byPath.get(path)?.hunks.flatMap((hunk) => hunk.lines);
+}
+
+function assertLineEdgeCases(byPath: ParsedFiles): void {
   assert.equal(byPath.get("modified.txt")?.hunks.length, 2);
   assert.deepEqual(
     {
@@ -117,40 +125,48 @@ test("real git patches parse text, path, binary, and metadata edge cases", async
     },
     { additions: 2, deletions: 2 },
   );
-  assert.ok(
-    byPath
-      .get("crlf.txt")
-      ?.hunks.flatMap((hunk) => hunk.lines)
-      .every((line) => !line.text.endsWith("\r")),
-  );
+  assert.ok(hunkLines(byPath, "crlf.txt")?.every((line) => !line.text.endsWith("\r")));
   assert.deepEqual(
-    byPath
-      .get("no-newline.txt")
-      ?.hunks.flatMap((hunk) => hunk.lines)
-      .map((line) => line.text),
+    hunkLines(byPath, "no-newline.txt")?.map((line) => line.text),
     ["old", "new"],
   );
+}
 
+function assertCopyIsParsed(byPath: ParsedFiles): void {
   const copied = byPath.get("copied destination.txt");
   if (copied?.kind === "copied") {
     assert.equal(copied.oldPath, "copy source.txt");
-  } else {
-    const fixture = [
-      "diff --git a/copy source.txt b/copied destination.txt",
-      "similarity index 100%",
-      "copy from copy source.txt",
-      "copy to copied destination.txt",
-      "",
-    ].join("\n");
-    assert.deepEqual(parseGitDiff(fixture, "base", "head").files[0], {
-      path: "copied destination.txt",
-      oldPath: "copy source.txt",
-      kind: "copied",
-      hunks: [],
-      additions: 0,
-      deletions: 0,
-    });
+    return;
   }
+  const fixture = [
+    "diff --git a/copy source.txt b/copied destination.txt",
+    "similarity index 100%",
+    "copy from copy source.txt",
+    "copy to copied destination.txt",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseGitDiff(fixture, "base", "head").files[0], {
+    path: "copied destination.txt",
+    oldPath: "copy source.txt",
+    kind: "copied",
+    hunks: [],
+    additions: 0,
+    deletions: 0,
+  });
+}
+
+test("real git patches parse text, path, binary, and metadata edge cases", async (t) => {
+  const root = await repository(t);
+  const baseSha = await commitEdgeCaseBase(root);
+  const headSha = await commitEdgeCaseChanges(root);
+
+  const raw = await readRawDiff(root, baseSha, headSha);
+  const model = parseGitDiff(raw, baseSha, headSha);
+  const byPath = new Map(model.files.map((file) => [file.path, file]));
+
+  assertKindAndPathEdgeCases(byPath);
+  assertLineEdgeCases(byPath);
+  assertCopyIsParsed(byPath);
 });
 
 test("real git patches with C-quoted file names parse to the decoded paths", async (t) => {

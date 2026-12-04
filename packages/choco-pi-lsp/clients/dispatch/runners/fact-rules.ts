@@ -8,23 +8,27 @@ const factRulesRunner: RunnerDefinition = {
   priority: PRIORITY.GENERAL_ANALYSIS + 1,
   enabledByDefault: true,
 
-  async run(ctx: DispatchContext): Promise<RunnerResult> {
-    const diagnostics = evaluateRules(ctx);
-
-    if (diagnostics.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some(
-      (d) => d.semantic === "blocking" || d.severity === "error",
-    );
-
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+  run(ctx: DispatchContext): Promise<RunnerResult> {
+    return new Promise((resolve) => {
+      resolve(runFactRules(ctx));
+    });
   },
 };
+
+function runFactRules(ctx: DispatchContext): RunnerResult {
+  const diagnostics = evaluateRules(ctx);
+
+  if (diagnostics.length === 0) {
+    return { status: "succeeded", diagnostics: [], semantic: "none" };
+  }
+
+  const hasBlocking = diagnostics.some((d) => d.semantic === "blocking" || d.severity === "error");
+
+  return {
+    status: hasBlocking ? "failed" : "succeeded",
+    diagnostics,
+    semantic: hasBlocking ? "blocking" : "warning",
+  };
+}
 
 export default factRulesRunner;

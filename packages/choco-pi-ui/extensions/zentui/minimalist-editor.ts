@@ -7,6 +7,7 @@ import { isString } from "./runtime-values.ts";
 import {
   buildContextGauge,
   contextColorTier,
+  contextTierColor,
   formatCount,
   formatCwdLabel,
   formatElapsedDuration,
@@ -106,6 +107,13 @@ function thinkingStyle(config: ZentuiConfig, level: string): string | undefined 
   }
 }
 
+function bashModeOf(inputText: string): "no-context" | "shell" | "" {
+  const trimmed = inputText.trimStart();
+  if (trimmed.startsWith("!!")) return "no-context";
+  if (trimmed.startsWith("!")) return "shell";
+  return "";
+}
+
 function renderTopLeft(
   inputText: string,
   metadata: MinimalistEditorMetadata,
@@ -114,8 +122,7 @@ function renderTopLeft(
   includeSessionName = true,
 ): string {
   const source = config.components.editor.colorSource;
-  const trimmed = inputText.trimStart();
-  const bashMode = trimmed.startsWith("!!") ? "no-context" : trimmed.startsWith("!") ? "shell" : "";
+  const bashMode = bashModeOf(inputText);
   const parts: string[] = [];
   if (bashMode) {
     parts.push(
@@ -150,6 +157,90 @@ function renderTopLeft(
   return joinStyled(parts, safeThemeFg(uiTheme, "muted", " · "));
 }
 
+function renderCostPart(
+  metadata: MinimalistEditorMetadata,
+  uiTheme: Theme,
+  config: ZentuiConfig,
+): string | undefined {
+  if (!config.components.editor.styles.minimalist.showCost) return undefined;
+  const cost = sanitizeEditorMetadataText(metadata.costLabel ?? "");
+  if (!cost) return undefined;
+  return renderStyleForSource(
+    uiTheme,
+    config.components.editor.colorSource,
+    config.colors.cost,
+    cost,
+  );
+}
+
+function renderModelPart(
+  metadata: MinimalistEditorMetadata,
+  uiTheme: Theme,
+  config: ZentuiConfig,
+): string | undefined {
+  const model = sanitizeEditorMetadataText(metadata.modelLabel ?? "");
+  if (!model) return undefined;
+  return renderStyleForSourceOrFallback(
+    uiTheme,
+    config.components.editor.colorSource,
+    config.colors.editorModel,
+    EDITOR_ACCENT_FALLBACK,
+    model,
+  );
+}
+
+function renderThinkingPart(
+  metadata: MinimalistEditorMetadata,
+  uiTheme: Theme,
+  config: ZentuiConfig,
+): string | undefined {
+  const thinking = sanitizeEditorMetadataText(metadata.thinkingLevel ?? "");
+  if (!thinking || thinking.toLowerCase() === "off") return undefined;
+  return renderStyleForSourceOrFallback(
+    uiTheme,
+    config.components.editor.colorSource,
+    thinkingStyle(config, thinking),
+    "muted",
+    thinking,
+  );
+}
+
+function contextTotalSuffix(metadata: MinimalistEditorMetadata, config: ZentuiConfig): string {
+  const contextWindow = metadata.contextWindow;
+  const showsTotal =
+    config.components.editor.styles.minimalist.contextFormat === "percent-total" &&
+    contextWindow !== undefined &&
+    Number.isFinite(contextWindow) &&
+    contextWindow > 0;
+  return showsTotal ? `/${formatCount(contextWindow)}` : "";
+}
+
+function renderContextPart(
+  metadata: MinimalistEditorMetadata,
+  uiTheme: Theme,
+  config: ZentuiConfig,
+  fits: (candidate: string) => boolean,
+): string | undefined {
+  const contextPercent = metadata.contextPercent;
+  if (contextPercent === undefined || !Number.isFinite(contextPercent)) return undefined;
+  const minimalist = config.components.editor.styles.minimalist;
+  const source = config.components.editor.colorSource;
+  const percent = Math.round(Math.max(0, Math.min(999, contextPercent)));
+  const style = contextTierColor(
+    contextColorTier(percent, minimalist.contextThresholds),
+    config.colors,
+  );
+  const text = `${percent}%${contextTotalSuffix(metadata, config)}`;
+  const plain = renderStyleForSource(uiTheme, source, style, text);
+  if (!minimalist.contextGauge) return plain;
+  for (const gaugeWidth of [5, 3]) {
+    const gauge = `[${buildContextGauge(percent, gaugeWidth, config.icons.mode === "ascii")}] ${text}`;
+    const styledGauge = renderStyleForSource(uiTheme, source, style, gauge);
+    if (fits(styledGauge)) return styledGauge;
+  }
+  return plain;
+}
+
 function renderTopRight(
   metadata: MinimalistEditorMetadata,
   uiTheme: Theme,
@@ -157,74 +248,20 @@ function renderTopRight(
   availableWidth: number,
   renderBorder: (text: string) => string,
 ): string {
-  const source = config.components.editor.colorSource;
-  const parts: string[] = [];
   const joinParts = (values: string[]) =>
     values.map((part, index) => (index > 0 ? `${renderBorder(" – ")}${part}` : part)).join("");
-  const cost = config.components.editor.styles.minimalist.showCost
-    ? sanitizeEditorMetadataText(metadata.costLabel ?? "")
-    : "";
-  if (cost) {
-    parts.push(renderStyleForSource(uiTheme, source, config.colors.cost, cost));
-  }
-  const model = sanitizeEditorMetadataText(metadata.modelLabel ?? "");
-  if (model) {
-    parts.push(
-      renderStyleForSourceOrFallback(
-        uiTheme,
-        source,
-        config.colors.editorModel,
-        EDITOR_ACCENT_FALLBACK,
-        model,
-      ),
-    );
-  }
-  const thinking = sanitizeEditorMetadataText(metadata.thinkingLevel ?? "");
-  if (thinking && thinking.toLowerCase() !== "off") {
-    parts.push(
-      renderStyleForSourceOrFallback(
-        uiTheme,
-        source,
-        thinkingStyle(config, thinking),
-        "muted",
-        thinking,
-      ),
-    );
-  }
-  if (metadata.contextPercent !== undefined && Number.isFinite(metadata.contextPercent)) {
-    const percent = Math.round(Math.max(0, Math.min(999, metadata.contextPercent)));
-    const tier = contextColorTier(
-      percent,
-      config.components.editor.styles.minimalist.contextThresholds,
-    );
-    const style =
-      tier === "error"
-        ? config.colors.contextError
-        : tier === "warning"
-          ? config.colors.contextWarning
-          : config.colors.contextNormal;
-    const total =
-      config.components.editor.styles.minimalist.contextFormat === "percent-total" &&
-      metadata.contextWindow !== undefined &&
-      Number.isFinite(metadata.contextWindow) &&
-      metadata.contextWindow > 0
-        ? `/${formatCount(metadata.contextWindow)}`
-        : "";
-    const text = `${percent}%${total}`;
-    let context = renderStyleForSource(uiTheme, source, style, text);
-    if (config.components.editor.styles.minimalist.contextGauge) {
-      for (const gaugeWidth of [5, 3]) {
-        const gauge = `[${buildContextGauge(percent, gaugeWidth, config.icons.mode === "ascii")}] ${text}`;
-        const styledGauge = renderStyleForSource(uiTheme, source, style, gauge);
-        const candidate = joinParts([...parts, styledGauge]);
-        if (visibleWidth(candidate) <= availableWidth) {
-          context = styledGauge;
-          break;
-        }
-      }
-    }
-    parts.push(context);
-  }
+  const parts = [
+    renderCostPart(metadata, uiTheme, config),
+    renderModelPart(metadata, uiTheme, config),
+    renderThinkingPart(metadata, uiTheme, config),
+  ].filter((part) => part !== undefined);
+  const context = renderContextPart(
+    metadata,
+    uiTheme,
+    config,
+    (candidate) => visibleWidth(joinParts([...parts, candidate])) <= availableWidth,
+  );
+  if (context !== undefined) parts.push(context);
   return joinParts(parts);
 }
 

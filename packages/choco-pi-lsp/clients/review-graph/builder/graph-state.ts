@@ -56,7 +56,7 @@ export function makeCtx(filePath: string, cwd: string, facts: FactStore): Dispat
     facts,
     blockingOnly: false,
     modifiedRanges: undefined,
-    hasTool: async () => false,
+    hasTool: () => Promise.resolve(false),
     log: () => {},
   };
 }

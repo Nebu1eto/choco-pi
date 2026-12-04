@@ -12,7 +12,6 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSession,
-  type ExtensionAPI,
   type ExtensionFactory,
   type FileEntry,
   type ToolExposure,
@@ -24,23 +23,37 @@ import {
   InMemoryCredentialStore,
   InMemoryModelsStore,
 } from "@earendil-works/pi-ai";
-import { obj } from "@earendil-works/pi-schema";
+import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
 import toolSearch, {
   ALWAYS_ACTIVE_TOOL_NAMES,
   LEAN_SURFACE_SYMBOL,
-  type LeanSurfacePolicy,
 } from "../profile/extensions/tool-search.ts";
 import { isPrefixLocked } from "../profile/extensions/lib/prefix-lock.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
+import { assertStringArray, globalPropertyValue, hasFunctions } from "./helpers/runtime-load.ts";
+import {
+  defaultExtensionToolContext,
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
+import { makeToolInfo } from "./test-fixtures.ts";
+
+const LoadedTools = compile(obj({ loaded: arr(str()) }, { open: true }));
+const CodeModeSearch = compile(
+  obj(
+    {
+      mode: str(),
+      loaded: arr(str()),
+      tools: arr(obj({ name: str(), call: str() }, { open: true })),
+    },
+    { open: true },
+  ),
+);
 
 interface FakeTool {
   name: string;
   exposure?: ToolExposure;
-}
-
-interface FakeContext {
-  sessionManager: { getBranch(): [] };
 }
 
 interface FakeHost {
@@ -51,50 +64,48 @@ interface FakeHost {
   emit(event: "session_start" | "before_agent_start" | "model_select"): void;
 }
 
-function fakeHost(tools: FakeTool[], active: string[]): FakeHost {
-  const handlers = new Map<string, (event: { type: string }, ctx: FakeContext) => void>();
-  const ctx: FakeContext = { sessionManager: { getBranch: () => [] } };
+async function fakeHost(tools: FakeTool[], active: string[]): Promise<FakeHost> {
+  const ctx = makeExtensionContext({
+    sessionManager: makeReadonlySessionManager({ getBranch: () => [] }),
+  });
+  let emitLoaded: (event: string) => void = () => undefined;
   const host: FakeHost = {
     tools,
     active,
     commits: [],
     registered: [],
-    emit: (event) => handlers.get(event)?.({ type: event }, ctx),
+    emit: (event) => {
+      emitLoaded(event);
+    },
   };
-  toolSearch(
-    // SAFETY: The fixture supplies every host member the policy reads.
-    reinterpretHostValue<ExtensionAPI>({
-      registerTool: (tool: { name: string }) => host.registered.push(tool.name),
-      getAllTools: () =>
-        host.tools.map((tool) => ({
-          name: tool.name,
-          description: tool.name,
-          parameters: {},
-          exposure: tool.exposure ?? "direct",
-          sourceInfo: { source: "extension", path: tool.name },
-        })),
-      getActiveTools: () => host.active,
-      setActiveTools: (names: string[]) => {
-        host.commits.push([...names]);
-        host.active = [...names];
-      },
-      events: createEventBus(),
-      on: (name: string, handler: (event: { type: string }, ctx: FakeContext) => void) =>
-        handlers.set(name, handler),
-    }),
-  );
+  const extension = await loadFixtureExtension(toolSearch, {
+    registerTool: (tool) => {
+      host.registered.push(tool.name);
+    },
+    getAllTools: () =>
+      host.tools.map((tool) => makeToolInfo(tool.name, { exposure: tool.exposure ?? "direct" })),
+    getActiveTools: () => host.active,
+    setActiveTools: (names) => {
+      host.commits.push([...names]);
+      host.active = [...names];
+    },
+    events: createEventBus(),
+  });
+  emitLoaded = (event) => {
+    for (const handler of extension.handlers(event)) void handler({ type: event }, ctx);
+  };
   return host;
 }
 
 const searchTool: FakeTool = { name: "tool_search", exposure: "model-only" };
 
-test("registers choco-pi's tool_search, which replaces Pi's built-in", () => {
-  const host = fakeHost([searchTool], []);
+test("registers choco-pi's tool_search, which replaces Pi's built-in", async () => {
+  const host = await fakeHost([searchTool], []);
   assert.deepEqual(host.registered, ["tool_search"]);
 });
 
 test("activates tool_search with the lean surface before the first request", async () => {
-  const host = fakeHost(
+  const host = await fakeHost(
     [{ name: "read" }, { name: "deferred_probe" }, { name: "apply_patch" }, searchTool],
     ["deferred_probe"],
   );
@@ -108,15 +119,15 @@ test("activates tool_search with the lean surface before the first request", asy
   assert.equal(host.commits.length, 1, "the cancelled deferred commit must not run");
 });
 
-test("omits tool_search when it is not registered", () => {
-  const host = fakeHost([{ name: "read" }], []);
+test("omits tool_search when it is not registered", async () => {
+  const host = await fakeHost([{ name: "read" }], []);
   host.emit("session_start");
   host.emit("before_agent_start");
   assert.deepEqual(host.active, ["read"]);
 });
 
 test("search loads after the lock survive later turns and model changes", async () => {
-  const host = fakeHost(
+  const host = await fakeHost(
     [{ name: "read" }, searchTool, { name: "mcp__radius__issues", exposure: "deferred" }],
     [],
   );
@@ -134,8 +145,8 @@ test("search loads after the lock survive later turns and model changes", async 
   assert.deepEqual(host.active, ["read", "mcp__radius__issues", "tool_search"]);
 });
 
-test("a fresh session start carries search-loaded tools but not inactive-by-policy direct tools", () => {
-  const host = fakeHost(
+test("a fresh session start carries search-loaded tools but not inactive-by-policy direct tools", async () => {
+  const host = await fakeHost(
     [
       { name: "read" },
       searchTool,
@@ -150,22 +161,25 @@ test("a fresh session start carries search-loaded tools but not inactive-by-poli
   assert.deepEqual(host.active, ["read", "mcp__radius__issues", "tool_search"]);
 });
 
-test("keeps tool_search with exposure model-only declarable on the lean surface", () => {
-  const host = fakeHost([{ name: "read" }, { name: "tool_search", exposure: "model-only" }], []);
+test("keeps tool_search with exposure model-only declarable on the lean surface", async () => {
+  const host = await fakeHost(
+    [{ name: "read" }, { name: "tool_search", exposure: "model-only" }],
+    [],
+  );
   host.emit("session_start");
   host.emit("before_agent_start");
   assert.deepEqual(host.active, ["read", "tool_search"]);
 });
 
-test("omits grep from the default lean surface because it is not always-active", () => {
-  const host = fakeHost([{ name: "read" }, { name: "grep" }, searchTool], ["read", "grep"]);
+test("omits grep from the default lean surface because it is not always-active", async () => {
+  const host = await fakeHost([{ name: "read" }, { name: "grep" }, searchTool], ["read", "grep"]);
   host.emit("session_start");
   host.emit("before_agent_start");
   assert.ok(!host.active.includes("grep"));
 });
 
-test("an always-active name with no registered tool does not corrupt the active set", () => {
-  const host = fakeHost([{ name: "read" }, searchTool], []);
+test("an always-active name with no registered tool does not corrupt the active set", async () => {
+  const host = await fakeHost([{ name: "read" }, searchTool], []);
   host.emit("session_start");
   host.emit("before_agent_start");
   for (const name of host.active) {
@@ -176,15 +190,16 @@ test("an always-active name with no registered tool does not corrupt the active 
   }
 });
 
-test("publishes the lean surface for sub-agents under a stable symbol", () => {
-  fakeHost([], []);
-  const policy = Object.getOwnPropertyDescriptor(globalThis, LEAN_SURFACE_SYMBOL)?.value;
-  // SAFETY: The descriptor was just written by publishLeanSurface.
-  const typed = reinterpretHostValue<LeanSurfacePolicy>(policy);
+test("publishes the lean surface for sub-agents under a stable symbol", async () => {
+  await fakeHost([], []);
+  const policy = globalPropertyValue(LEAN_SURFACE_SYMBOL);
+  assert.ok(hasFunctions(policy, ["alwaysActive"]), "the lean surface policy is published");
+  const alwaysActive = policy.alwaysActive();
+  assertStringArray(alwaysActive, "the policy lists the always-active tools");
   assert.equal(LEAN_SURFACE_SYMBOL, Symbol.for("choco-pi.tool-search.lean-surface"));
-  assert.ok(typed.alwaysActive().includes("tool_search"));
+  assert.ok(alwaysActive.includes("tool_search"));
   for (const name of ["session_create", "shell_stop"]) {
-    assert.ok(!typed.alwaysActive().includes(name), `${name} must be bridge-only`);
+    assert.ok(!alwaysActive.includes(name), `${name} must be bridge-only`);
   }
 });
 
@@ -283,28 +298,30 @@ async function runToolSearch(session: AgentSession, query: string): Promise<stri
     { query },
     undefined,
     undefined,
-    // SAFETY: tool_search ignores its context.
-    reinterpretHostValue<Parameters<typeof definition.execute>[4]>({}),
+    defaultExtensionToolContext(),
   );
-  const details = reinterpretHostValue<{ loaded: string[] }>(result.details);
+  const details = result.details;
+  assert.ok(LoadedTools.check(details), "tool_search reports the tools it loaded");
   return details.loaded;
 }
 
 test("real Pi session: tool_search is active on turn one and loads late deferred tools", async () => {
   let registerLate: (() => void) | undefined;
   const lateDeferred: ExtensionFactory = (pi) => {
-    registerLate = () =>
+    registerLate = () => {
       pi.registerTool({
         name: "mcp__radius__list_issues",
         label: "list issues",
         description: "List Radius issues for a project",
         parameters: hostParams(obj({}, { open: true })),
         exposure: "deferred",
-        execute: async () => ({
-          content: [{ type: "text", text: "issues" }],
-          details: {},
-        }),
+        execute: () =>
+          Promise.resolve({
+            content: [{ type: "text", text: "issues" }],
+            details: {},
+          }),
       });
+    };
   };
   const fixture = await sdkSession([toolSearch, lateDeferred]);
   try {
@@ -366,23 +383,26 @@ async function lateToolFixture(options: LateToolOptions = {}): Promise<LateToolF
       label: "extra direct",
       description: "A direct tool the lean surface leaves inactive",
       parameters: hostParams(obj({}, { open: true })),
-      execute: async () => ({
-        content: [{ type: "text", text: "extra" }],
-        details: {},
-      }),
+      execute: () =>
+        Promise.resolve({
+          content: [{ type: "text", text: "extra" }],
+          details: {},
+        }),
     });
-    registerLate = () =>
+    registerLate = () => {
       pi.registerTool({
         name: LATE_TOOL,
         label: "late probe",
         description: "A recorded tool whose server connects late",
         parameters: hostParams(obj({}, { open: true })),
         exposure: "deferred",
-        execute: async () => ({
-          content: [{ type: "text", text: "late" }],
-          details: {},
-        }),
+        execute: () =>
+          Promise.resolve({
+            content: [{ type: "text", text: "late" }],
+            details: {},
+          }),
       });
+    };
   };
   const search = options.toolSearch === false ? createToolSearchExtension() : toolSearch;
   const fixture = await sdkSession([search, fixtureTools], options.resume, options.tools);
@@ -394,12 +414,14 @@ async function lateToolFixture(options: LateToolOptions = {}): Promise<LateToolF
   return {
     session,
     started: session.getActiveToolNames(),
-    registerLate: () => registerLate(),
+    registerLate: () => {
+      registerLate();
+    },
     prompt: async (text) => {
       faux.setResponses([fauxAssistantMessage([fauxText("done")])]);
       await session.prompt(text);
     },
-    close: fixture.close,
+    close: () => fixture.close(),
   };
 }
 
@@ -558,7 +580,7 @@ test("real Pi session: a tool the transcript removed stays inactive after resume
   }
 });
 
-test("loading for a subagent child registers no tool_search; the child gets its scoped copy", () => {
+test("loading for a subagent child registers no tool_search; the child gets its scoped copy", async () => {
   const slot = Symbol.for("pi-subagents:manager");
   const previous = Object.getOwnPropertyDescriptor(globalThis, slot);
   Object.defineProperty(globalThis, slot, {
@@ -567,7 +589,7 @@ test("loading for a subagent child registers no tool_search; the child gets its 
     value: { isChildSessionContext: () => true, isChildSessionId: () => false },
   });
   try {
-    assert.deepEqual(fakeHost([searchTool], []).registered, []);
+    assert.deepEqual((await fakeHost([searchTool], [])).registered, []);
   } finally {
     if (previous) Object.defineProperty(globalThis, slot, previous);
     else Reflect.deleteProperty(globalThis, slot);
@@ -600,7 +622,7 @@ test("real Pi session: in Code Mode tool_search lists exec-callable tools and lo
         label: name,
         description: name,
         parameters: hostParams(obj({}, { open: true })),
-        execute: async () => ({ content: [{ type: "text", text: name }], details: {} }),
+        execute: () => Promise.resolve({ content: [{ type: "text", text: name }], details: {} }),
       });
     }
   };
@@ -617,14 +639,10 @@ test("real Pi session: in Code Mode tool_search lists exec-callable tools and lo
       { query: "symbol_search" },
       undefined,
       undefined,
-      // SAFETY: tool_search ignores its context.
-      reinterpretHostValue<Parameters<typeof definition.execute>[4]>({}),
+      defaultExtensionToolContext(),
     );
-    const details = reinterpretHostValue<{
-      mode: string;
-      loaded: string[];
-      tools: Array<{ name: string; call: string }>;
-    }>(result.details);
+    const details = result.details;
+    assert.ok(CodeModeSearch.check(details), "Code Mode search reports its matches");
     assert.equal(details.mode, "code");
     assert.deepEqual(details.loaded, []);
     assert.equal(details.tools[0]?.name, "symbol_search");

@@ -25,3 +25,13 @@ export const LANGUAGES = [
   "typescript",
   "yaml",
 ] as const;
+
+export function nonEmptyOr(value: string | undefined, fallback: string): string {
+  return value === undefined || value.length === 0 ? fallback : value;
+}
+
+export function settleAsync<T>(run: () => T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    resolve(run());
+  });
+}

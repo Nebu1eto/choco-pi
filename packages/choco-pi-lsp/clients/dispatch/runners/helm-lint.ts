@@ -5,7 +5,9 @@ import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { findNearestDirWithMarker } from "../../workspace-topology.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import { failedResult, isWithin } from "./utils/helm-shared.ts";
+import { semanticFromDiagnostics } from "./utils/runner-result.ts";
 import {
   createAvailabilityChecker,
   resolveAvailableOrInstall,
@@ -29,8 +31,8 @@ interface DiagnosticLocation {
 }
 
 function diagnosticLocation(message: string, chartRoot: string): DiagnosticLocation {
-  const location = message.match(
-    /(?:^|\s)([^:\r\n]+\.(?:ya?ml|tpl|json))(?::(\d+))?(?::\d+)?(?::|\s)/i,
+  const location = /(?:^|\s)([^:\r\n]+\.(?:ya?ml|tpl|json))(?::(\d+))?(?::\d+)?(?::|\s)/i.exec(
+    message,
   );
   if (!location) {
     return { filePath: path.join(chartRoot, "Chart.yaml"), message };
@@ -46,7 +48,7 @@ function diagnosticLocation(message: string, chartRoot: string): DiagnosticLocat
 export function parseHelmLintOutput(raw: string, chartRoot: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    const match = line.trim().match(/^\[(INFO|WARNING|ERROR)\]\s*(.+)$/);
+    const match = /^\[(INFO|WARNING|ERROR)\]\s*(.+)$/.exec(line.trim());
     if (!match) {
       const last = diagnostics[diagnostics.length - 1];
       if (last && /^\s+\S/.test(line)) {
@@ -57,7 +59,7 @@ ${line.trim()}`;
     }
     const level = match[1];
     const location = diagnosticLocation(match[2].trim(), chartRoot);
-    const severity = level === "ERROR" ? "error" : level === "WARNING" ? "warning" : "info";
+    const severity = helmLevelSeverity(level);
     diagnostics.push({
       id: `helm-lint-${diagnostics.length + 1}-${level.toLowerCase()}`,
       message: location.message,
@@ -72,6 +74,44 @@ ${line.trim()}`;
     });
   }
   return diagnostics;
+}
+
+function helmLevelSeverity(level: string): Diagnostic["severity"] {
+  if (level === "ERROR") return "error";
+  if (level === "WARNING") return "warning";
+  return "info";
+}
+
+type HelmSpawnResult = Awaited<ReturnType<typeof safeSpawnAsync>>;
+
+function typedSpawnFailureKind(
+  typedFailure: string,
+  failure: HelmSpawnResult["failure"],
+): Parameters<typeof failedResult>[0] {
+  if (typedFailure === "tool-not-found") return "unavailable";
+  if (typedFailure === "timeout") return "timeout";
+  if (typedFailure === "killed" && failure === "aborted") return "aborted";
+  return "server_error";
+}
+
+function helmLintSpawnFailure(result: HelmSpawnResult): RunnerResult | undefined {
+  const typedFailure = result.spawnFailure?.kind;
+  if (typedFailure) {
+    return failedResult(
+      typedSpawnFailureKind(typedFailure, result.failure),
+      nonEmpty(result.error?.message) ?? `helm lint ${typedFailure}`,
+    );
+  }
+  if (result.failure) {
+    return failedResult(
+      result.failure === "timeout" ? "timeout" : result.failure,
+      nonEmpty(result.error?.message) ?? `helm lint ${result.failure}`,
+    );
+  }
+  if (result.outputTruncated) {
+    return failedResult("parser_error", "helm lint output was truncated before parsing completed");
+  }
+  return undefined;
 }
 
 async function lintChart(chartRoot: string, cwd: string): Promise<RunnerResult> {
@@ -95,27 +135,8 @@ async function lintChart(chartRoot: string, cwd: string): Promise<RunnerResult> 
   });
   const output = [result.stdout, result.stderr].filter(Boolean).join("\n");
   const diagnostics = parseHelmLintOutput(output, chartRoot);
-  const typedFailure = result.spawnFailure?.kind;
-  if (typedFailure) {
-    const failureKind =
-      typedFailure === "tool-not-found"
-        ? "unavailable"
-        : typedFailure === "timeout"
-          ? "timeout"
-          : typedFailure === "killed" && result.failure === "aborted"
-            ? "aborted"
-            : "server_error";
-    return failedResult(failureKind, result.error?.message || `helm lint ${typedFailure}`);
-  }
-  if (result.failure) {
-    return failedResult(
-      result.failure === "timeout" ? "timeout" : result.failure,
-      result.error?.message || `helm lint ${result.failure}`,
-    );
-  }
-  if (result.outputTruncated) {
-    return failedResult("parser_error", "helm lint output was truncated before parsing completed");
-  }
+  const spawnFailure = helmLintSpawnFailure(result);
+  if (spawnFailure) return spawnFailure;
   const hasErrorDiagnostic = diagnostics.some((diagnostic) => diagnostic.severity === "error");
   if (result.status !== 0 && !hasErrorDiagnostic) {
     return failedResult(
@@ -126,11 +147,7 @@ async function lintChart(chartRoot: string, cwd: string): Promise<RunnerResult> 
   return {
     status: "succeeded",
     diagnostics,
-    semantic: diagnostics.some((item) => item.severity === "error")
-      ? "blocking"
-      : diagnostics.length > 0
-        ? "warning"
-        : "none",
+    semantic: semanticFromDiagnostics(hasErrorDiagnostic, diagnostics.length),
   };
 }
 

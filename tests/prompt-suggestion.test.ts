@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { StopReason } from "@earendil-works/pi-ai";
 import {
   CURSOR_MARKER,
   Editor,
   stripTerminalSequences,
   visibleWidth,
-  type TUI,
 } from "@earendil-works/pi-tui";
 import { createPromptEditor, decoratePromptEditor } from "../profile/extensions/prompt-editor.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   createPromptSuggestionController,
   PROMPT_SUGGESTION_FALLBACK_MODEL,
@@ -22,15 +21,21 @@ import {
   type PromptSuggestionGenerator,
   type PromptSuggestionSlot,
 } from "../profile/extensions/lib/prompt-suggestion.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeTui,
+} from "./helpers/host-fixtures.ts";
+import { globalPropertyValue } from "./helpers/runtime-load.ts";
+import { makeAssistantMessage, makeMessageEntry, makeUserMessage } from "./test-fixtures.ts";
 
 const TAB = "\t";
 
 function realEditor(): Editor {
-  const tui = reinterpretHostValue<TUI>({ terminal: { rows: 40 }, requestRender: () => {} });
+  const tui = makeTui();
   const editor = new Editor(tui, {
     borderColor: (text) => text,
     selectList: {
@@ -140,33 +145,27 @@ test("sanitizing keeps one clean line and rejects NONE or overlong output", () =
   assert.equal(sanitizePromptSuggestion("Yes, add a unit test"), "Yes, add a unit test");
 });
 
-type Entry = {
-  type: string;
-  message: { role: string; content: Array<{ type: string; text: string }>; stopReason?: string };
-};
-
-function message(role: "user" | "assistant", text: string, stopReason = "stop"): Entry {
-  const entry: Entry = { type: "message", message: { role, content: [{ type: "text", text }] } };
-  if (role === "assistant") entry.message.stopReason = stopReason;
-  return entry;
-}
-
-function entries(list: Entry[]): Parameters<typeof suggestionTranscript>[0] {
-  return reinterpretHostValue<Parameters<typeof suggestionTranscript>[0]>(list);
+function message(
+  role: "user" | "assistant",
+  text: string,
+  stopReason: StopReason = "stop",
+): SessionEntry {
+  const content = [{ type: "text" as const, text }];
+  if (role === "user") return makeMessageEntry(makeUserMessage({ content }));
+  return makeMessageEntry(makeAssistantMessage({ content, stopReason }));
 }
 
 test("transcripts require a completed final reply and include user turns", () => {
-  const done = suggestionTranscript(
-    entries([message("user", "Fix the bug"), message("assistant", "Fixed. Run tests?")]),
-  );
+  const done = suggestionTranscript([
+    message("user", "Fix the bug"),
+    message("assistant", "Fixed. Run tests?"),
+  ]);
   assert.equal(done, "USER:\nFix the bug\n\nAGENT:\nFixed. Run tests?");
   assert.equal(
-    suggestionTranscript(
-      entries([message("user", "Fix"), message("assistant", "partial", "aborted")]),
-    ),
+    suggestionTranscript([message("user", "Fix"), message("assistant", "partial", "aborted")]),
     undefined,
   );
-  assert.equal(suggestionTranscript(entries([message("assistant", "hello")])), undefined);
+  assert.equal(suggestionTranscript([message("assistant", "hello")]), undefined);
 });
 
 function settleHarness(
@@ -175,17 +174,18 @@ function settleHarness(
     editorText?: string;
     language?: string;
     pending?: boolean;
-    branch?: Entry[];
+    branch?: SessionEntry[];
   } = {},
 ) {
   let sessionId = "session-a";
-  const branch = entries(
-    options.branch ?? [message("user", "Fix the bug"), message("assistant", "Fixed.")],
-  );
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  const branch = options.branch ?? [message("user", "Fix the bug"), message("assistant", "Fixed.")];
+  const ctx = makeExtensionContext({
     mode: "tui",
-    sessionManager: { getSessionId: () => sessionId, getBranch: () => branch },
-    ui: { getEditorText: () => options.editorText ?? "" },
+    sessionManager: makeReadonlySessionManager({
+      getSessionId: () => sessionId,
+      getBranch: () => branch,
+    }),
+    ui: makeExtensionUIContext({ getEditorText: () => options.editorText ?? "" }),
     hasPendingMessages: () => options.pending ?? false,
   });
   return {
@@ -193,16 +193,17 @@ function settleHarness(
     switchSession(next: string) {
       sessionId = next;
     },
-    readPreferences: async () => ({ enabled: options.enabled ?? true, language: options.language }),
+    readPreferences: () =>
+      Promise.resolve({ enabled: options.enabled ?? true, language: options.language }),
   };
 }
 
 test("a settled run fills the slot, falling back when the primary model fails", async () => {
   const calls: string[] = [];
-  const generate: PromptSuggestionGenerator = async ({ modelName }) => {
+  const generate: PromptSuggestionGenerator = ({ modelName }) => {
     calls.push(modelName);
-    if (modelName === PROMPT_SUGGESTION_MODEL) throw new Error("unavailable");
-    return "Run the tests";
+    if (modelName === PROMPT_SUGGESTION_MODEL) return Promise.reject(new Error("unavailable"));
+    return Promise.resolve("Run the tests");
   };
   const harness = settleHarness();
   const controller = createPromptSuggestionController({
@@ -226,9 +227,9 @@ test("a settled run fills the slot, falling back when the primary model fails", 
 
 test("disabled preference, a typed draft, or another session skips the request", async () => {
   const calls: string[] = [];
-  const generate: PromptSuggestionGenerator = async ({ modelName }) => {
+  const generate: PromptSuggestionGenerator = ({ modelName }) => {
     calls.push(modelName);
-    return "unused";
+    return Promise.resolve("unused");
   };
   for (const harness of [settleHarness({ enabled: false }), settleHarness({ editorText: "dra" })]) {
     const controller = createPromptSuggestionController({
@@ -285,14 +286,11 @@ test("the agent_settled handler returns without waiting for the model", async ()
     generate,
     readPreferences: harness.readPreferences,
   });
-  const handlers = new Map<string, (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue>();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (name: string, handler: (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue) =>
-      handlers.set(name, handler),
-  });
-  createPromptEditor({ suggestions })(pi);
+  const extension = await loadFixtureExtension(createPromptEditor({ suggestions }));
   suggestions.start("session-a");
-  const returned = handlers.get("agent_settled")?.({ type: "agent_settled" }, harness.ctx);
+  const [settledHandler] = extension.handlers("agent_settled");
+  assert.ok(settledHandler);
+  const returned: unknown = settledHandler({ type: "agent_settled" }, harness.ctx);
   assert.equal(returned, undefined);
   await new Promise<RuntimeValue>((resolve) => setImmediate(resolve));
   assert.equal(started, true);
@@ -315,7 +313,7 @@ async function settleOnce(
 test("a suggestion in a script the user and preference never use is dropped", async () => {
   const korean = [message("user", "버그 고쳐 줘"), message("assistant", "Fixed. Add a test?")];
   const shown = async (suggestion: string, language?: string) =>
-    settleOnce(settleHarness({ branch: korean, language }), async () => suggestion);
+    settleOnce(settleHarness({ branch: korean, language }), () => Promise.resolve(suggestion));
   assert.equal(await shown("네, 테스트 추가해 줘", "English"), "네, 테스트 추가해 줘");
   assert.equal(
     await shown("Yes, add tests in prompt-suggestion.test.ts", "English"),
@@ -330,39 +328,36 @@ test("a suggestion in a script the user and preference never use is dropped", as
 
 test("the preferred language reaches the request and its system prompt", async () => {
   let seen: string | undefined;
-  await settleOnce(settleHarness({ language: "Korean" }), async ({ language }) => {
+  await settleOnce(settleHarness({ language: "Korean" }), ({ language }) => {
     seen = language;
-    return undefined;
+    return Promise.resolve(undefined);
   });
   assert.equal(seen, "Korean");
   assert.ok(promptSuggestionSystemPrompt("Korean").includes("Preferred response language: Korean"));
   assert.equal(promptSuggestionSystemPrompt(undefined), PROMPT_SUGGESTION_SYSTEM_PROMPT);
 });
 
-type GlobalSlots = { [slot: symbol]: RuntimeValue };
-
 async function withGlobalSlot<T>(
   key: string,
   value: RuntimeValue,
   run: () => Promise<T>,
 ): Promise<T> {
-  const slots = reinterpretHostValue<GlobalSlots>(globalThis);
   const symbol = Symbol.for(key);
-  const previous = slots[symbol];
-  slots[symbol] = value;
+  const previous = globalPropertyValue(symbol);
+  Reflect.set(globalThis, symbol, value);
   try {
     return await run();
   } finally {
     if (previous === undefined) Reflect.deleteProperty(globalThis, symbol);
-    else slots[symbol] = previous;
+    else Reflect.set(globalThis, symbol, previous);
   }
 }
 
 test("no suggestion is requested while the agent will resume on its own", async () => {
   const calls: string[] = [];
-  const generate: PromptSuggestionGenerator = async ({ modelName }) => {
+  const generate: PromptSuggestionGenerator = ({ modelName }) => {
     calls.push(modelName);
-    return "Run the tests";
+    return Promise.resolve("Run the tests");
   };
   assert.equal(await settleOnce(settleHarness({ pending: true }), generate), undefined);
 

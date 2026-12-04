@@ -8,21 +8,28 @@ import {
 
 function commandIo(ctx: ExtensionCommandContext): StopCommandIo {
   return {
-    notify: (message, level) => ctx.ui.notify(message, level),
+    notify: (message, level) => {
+      ctx.ui.notify(message, level);
+    },
     isIdle: () => ctx.isIdle(),
-    abort: () => ctx.abort(),
+    abort: () => {
+      ctx.abort();
+    },
   };
 }
 
 export default function stopControl(pi: ExtensionAPI): void {
   const controller: StopController = createStopController({
     events: pi.events,
-    appendState: (state) => pi.appendEntry(STOP_ENTRY_TYPE, state),
-    sendNotice: (content) =>
+    appendState: (state) => {
+      pi.appendEntry(STOP_ENTRY_TYPE, state);
+    },
+    sendNotice: (content) => {
       pi.sendMessage(
         { customType: STOP_ENTRY_TYPE, content, display: true },
         { triggerTurn: false },
-      ),
+      );
+    },
   });
 
   pi.on("session_start", (_event, ctx) => {
@@ -35,10 +42,18 @@ export default function stopControl(pi: ExtensionAPI): void {
   pi.registerCommand("stop", {
     description:
       "Stop all agents, workflows, shells and automatic turns; /stop agent <ref> stops one agent",
-    handler: async (args, ctx) => controller.stop(args, commandIo(ctx)),
+    handler: (args, ctx) =>
+      new Promise<void>((resolve) => {
+        controller.stop(args, commandIo(ctx));
+        resolve();
+      }),
   });
   pi.registerCommand("resume-work", {
     description: "Reopen work after /stop and resume the agents and workflows it stopped",
-    handler: async (_args, ctx) => controller.resume(commandIo(ctx)),
+    handler: (_args, ctx) =>
+      new Promise<void>((resolve) => {
+        controller.resume(commandIo(ctx));
+        resolve();
+      }),
   });
 }

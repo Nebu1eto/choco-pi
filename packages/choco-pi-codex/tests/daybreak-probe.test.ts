@@ -49,7 +49,7 @@ function fixture(t: test.TestContext, requested = false) {
     const url = new URL(input instanceof Request ? input.url : String(input));
     urls.push(url.pathname);
     assert.equal(init?.method, "GET");
-    assert.equal(new Headers(init?.headers).get("x-probe-header"), "fixture");
+    assert.equal(new Headers(init.headers).get("x-probe-header"), "fixture");
     if (url.pathname.endsWith("/models")) {
       return (
         modelResponse ??
@@ -88,9 +88,9 @@ function fixture(t: test.TestContext, requested = false) {
     model,
     sessionManager: { getSessionId: () => sessionId },
     modelRegistry: {
-      getApiKeyAndHeaders: async (selected) => {
+      getApiKeyAndHeaders: (selected) => {
         credentialModels.push(selected.id);
-        return { ok: true, apiKey, headers: { "x-probe-header": "fixture" } };
+        return Promise.resolve({ ok: true, apiKey, headers: { "x-probe-header": "fixture" } });
       },
     },
   };
@@ -137,7 +137,9 @@ test("missing credentials use the decision pipeline's auth-not-eligible outcome"
   const f = fixture(t, true);
   await f.probe.bind({
     ...f.ctx,
-    modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: false, error: "not configured" }) },
+    modelRegistry: {
+      getApiKeyAndHeaders: () => Promise.resolve({ ok: false, error: "not configured" }),
+    },
   });
   assert.equal(f.controller.getState().outcome, "auth-not-eligible");
   assert.deepEqual(f.urls, []);
@@ -155,20 +157,24 @@ test("real SDK session-start and model-select events run the eager probe", async
     }),
     (pi) => {
       pi.on("session_start", (_event, ctx) => {
-        t.mock.method(ctx.modelRegistry, "getApiKeyAndHeaders", async () => ({
-          ok: true,
-          apiKey,
-          headers: { "x-probe-header": "fixture" },
-        }));
+        t.mock.method(ctx.modelRegistry, "getApiKeyAndHeaders", () =>
+          Promise.resolve({
+            ok: true,
+            apiKey,
+            headers: { "x-probe-header": "fixture" },
+          }),
+        );
       });
     },
   ]);
-  t.after(() => sdk.session.dispose());
+  t.after(() => {
+    sdk.session.dispose();
+  });
   const controller = bridge.get(sdk.ctx.sessionManager.getSessionId());
   assert.ok(controller);
   await waitFor(() => controller.getState().outcome === "blue");
   assert.equal(controller.getState().outcome, "blue");
-  t.mock.method(sdk.session.modelRuntime, "checkAuth", async () => true);
+  t.mock.method(sdk.session.modelRuntime, "checkAuth", () => Promise.resolve(true));
   await sdk.session.setModel({ ...model, id: "standard" });
   await waitFor(() => controller.getState().outcome === "model-not-supported");
   assert.equal(controller.getState().outcome, "model-not-supported");
@@ -273,7 +279,9 @@ test("session replacement during credential resolution drops the old owner", asy
     generation: 1,
     initial: { requested: true, source: "inherited" },
   });
-  t.after(() => controller.dispose());
+  t.after(() => {
+    controller.dispose();
+  });
   const next = f.probe.bind({ ...f.ctx, sessionManager: { getSessionId: () => sessionId } });
   blocked.resolve({ ok: true, apiKey });
   await Promise.all([first, next]);

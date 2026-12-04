@@ -17,8 +17,8 @@ export interface SessionMetrics {
 }
 
 export class MetricsClient {
-  private log: (msg: string) => void;
-  private fileBaselines: Map<string, { content: string; entropy: number }> = new Map();
+  private readonly log: (msg: string) => void;
+  private readonly fileBaselines: Map<string, { content: string; entropy: number }> = new Map();
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("metrics") : () => {};
@@ -94,7 +94,7 @@ export class MetricsClient {
 
     const freq = new Map<string, number>();
     for (const char of text) {
-      freq.set(char, (freq.get(char) || 0) + 1);
+      freq.set(char, (freq.get(char) ?? 0) + 1);
     }
 
     let entropy = 0;

@@ -58,23 +58,11 @@ function parseTokenSlice(
     }
 
     if (ch === "$") {
-      TOKEN_REGEX.lastIndex = index;
-      const match = TOKEN_REGEX.exec(format);
-      if (match && match.index === index && match.index < end) {
-        const full = match[0];
-        const matchEnd = match.index + full.length;
-        if (matchEnd > end) {
-          index += 1;
-          continue;
-        }
+      const variable = readVariableToken(format, index, end);
+      if (variable) {
         flushText(index);
-        const name = match[1] ?? match[2] ?? "";
-        if (name === "fill") {
-          tokens.push({ kind: "fill" });
-        } else {
-          tokens.push({ kind: "var", name });
-        }
-        index = matchEnd;
+        tokens.push(variable.token);
+        index = variable.end;
         textStart = index;
         continue;
       }
@@ -85,6 +73,21 @@ function parseTokenSlice(
 
   flushText(end);
   return { tokens, nextIndex: end };
+}
+
+function readVariableToken(
+  format: string,
+  index: number,
+  end: number,
+): { token: FormatToken; end: number } | undefined {
+  TOKEN_REGEX.lastIndex = index;
+  const match = TOKEN_REGEX.exec(format);
+  if (match?.index !== index || match.index >= end) return undefined;
+  const matchEnd = match.index + match[0].length;
+  if (matchEnd > end) return undefined;
+  const name = match[1] ?? match[2] ?? "";
+  const token: FormatToken = name === "fill" ? { kind: "fill" } : { kind: "var", name };
+  return { token, end: matchEnd };
 }
 
 export function renderFormatSplit(

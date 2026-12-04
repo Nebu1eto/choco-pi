@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compile } from "@earendil-works/pi-schema";
@@ -56,10 +57,7 @@ test("searchProviderSchema accepts a selection or a unique family list only", ()
   assert.equal(searchProviderSchema("d").description, "d");
 });
 
-function adapterWith<Response, Availability>(
-  response: Response,
-  availability: Availability,
-): SearchAdapter {
+function adapterWith(response: RuntimeValue, availability: RuntimeValue): SearchAdapter {
   const valid: SearchAdapter = {
     id: "schema.probe",
     family: "synthetic",
@@ -74,16 +72,13 @@ function adapterWith<Response, Availability>(
   });
 }
 
-async function run<Response, Availability = { status: "available" }>(
-  response: Response,
-  availability?: Availability,
+async function run(
+  response: RuntimeValue,
+  availability: RuntimeValue = { status: "available" },
 ): Promise<SearchResponse | SearchError> {
   const scope = createSearchScope();
   bindSearchSession(scope, SessionManager.inMemory("/tmp/choco-pi-web-search-schema"));
-  registerSearchAdapter(
-    scope,
-    adapterWith(response, availability === undefined ? { status: "available" } : availability),
-  );
+  registerSearchAdapter(scope, adapterWith(response, availability));
   try {
     return await search({ query: "q" }, { scope });
   } catch (cause) {

@@ -15,16 +15,16 @@
   "type": "module",
   "main": "./index.ts",
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
-    "@ast-grep/napi": "0.45.1",
+    "@ast-grep/napi": "0.51.3",
     "@choco-pi/shared": "workspace:*",
-    "js-yaml": "5.2.3",
-    "minimatch": "10.2.6",
-    "pidusage": "4.0.1",
-    "vscode-jsonrpc": "9.0.1",
-    "web-tree-sitter": "0.25.10"
+    "js-yaml": "5.5.0",
+    "minimatch": "11.0.10",
+    "pidusage": "4.1.0",
+    "vscode-jsonrpc": "10.0.2",
+    "web-tree-sitter": "0.27.2"
   },
   "devDependencies": {
     "@types/pidusage": "2.0.5"

@@ -19,6 +19,14 @@ export function isBoundaryValue<T>(value: T): value is T & BoundaryValue {
   return Object.is(value, value);
 }
 
+export function isBoundaryArray(value: BoundaryValue): value is readonly BoundaryValue[] {
+  return Array.isArray(value);
+}
+
+export function isMutableBoundaryArray(value: BoundaryValue): value is BoundaryValue[] {
+  return Array.isArray(value);
+}
+
 export type JsonObject = KeyedValues<BoundaryValue>;
 
 export function isJsonObject<T>(value: T): value is T & JsonObject {
@@ -51,17 +59,17 @@ type JsonValueTypeName =
   | "undefined";
 
 function isPrimitiveString(value: BoundaryValue): boolean {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof String;
 }
 
 function isPrimitiveBigInt(value: BoundaryValue): boolean {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof BigInt;
 }
 
 function isPrimitiveSymbol(value: BoundaryValue): boolean {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof Symbol;
 }
 

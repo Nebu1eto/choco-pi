@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { makeExtensionAPI } from "../../../tests/helpers/host-fixtures.ts";
 import {
   CODEX_TRANSPORT_CLEANUP_SYMBOL,
   registerCodexTransportCleanup,
@@ -205,11 +205,14 @@ test("scoped cleanup reclaims bare and keepalive transport state without touchin
     assert.equal(await laneWasReused(candidateOwner), false);
     assert.equal(await laneWasReused(`${candidateOwner}:cache-keepalive`), false);
 
-    // SAFETY: Transport reset does not inspect the ExtensionAPI fixture.
-    const runtime = createCodexExtensionRuntime({} as ExtensionAPI);
+    const runtime = createCodexExtensionRuntime(makeExtensionAPI());
     const actions = [
-      (sessionId: string) => runtime.resetTransport(sessionId),
-      (sessionId: string) => runtime.shutdownTransport(sessionId),
+      (sessionId: string) => {
+        runtime.resetTransport(sessionId);
+      },
+      (sessionId: string) => {
+        runtime.shutdownTransport(sessionId);
+      },
     ];
     for (const [index, action] of actions.entries()) {
       const sessionId = `runtime-${index}`;

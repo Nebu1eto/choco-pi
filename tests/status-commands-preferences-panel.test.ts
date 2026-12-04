@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import statusCommands, {
@@ -15,73 +15,130 @@ import statusCommands, {
   type TextTabId,
   renderTabBody,
 } from "../profile/extensions/status-commands.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
 import { STATS_CACHE_TTL_MS } from "../profile/extensions/lib/stats/report.ts";
 import { STATS_SECTION_ROWS } from "../profile/extensions/lib/stats/format.ts";
+import {
+  defaultExtensionUIContext,
+  makeExtensionAPI,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeTerminal,
+  makeTui,
+  PlainTheme,
+} from "./helpers/host-fixtures.ts";
+import { globalPropertyValue } from "./helpers/runtime-load.ts";
+import { mountingCustom, type MountedComponent } from "./test-fixtures.ts";
 
-function openDialog(tab: TextTabId, terminalRows = 200) {
-  let color = 31;
-  let component: (Component & { dispose?: () => void }) | undefined;
-  let close = (): void => {};
-  const theme = {
-    fg: (_name: string, value: string) => `\u001b[${color}m${value}\u001b[0m`,
-    bold: (value: string) => value,
-  };
-  statusCommands(
-    reinterpretHostValue<Parameters<typeof statusCommands>[0]>({
-      on: () => {},
-      registerCommand: () => {},
-      getThinkingLevel: () => "medium",
-      getAllTools: () => [],
-      getActiveTools: () => [],
-    }),
-  );
-  type Factory = Parameters<ExtensionCommandContext["ui"]["custom"]>[0];
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
+class AnsiColorTheme extends PlainTheme {
+  color = 31;
+
+  override fg(_color: ThemeColor, text: string): string {
+    return `\u001b[${this.color}m${text}\u001b[0m`;
+  }
+}
+
+class AnsiBoldTheme extends AnsiColorTheme {
+  override bold(text: string): string {
+    return `\u001b[1m${text}\u001b[22m`;
+  }
+}
+
+function statusSessionManager(sessionId: string) {
+  return makeReadonlySessionManager({
+    getEntries: () => [],
+    buildContextEntries: () => [],
+    getSessionName: () => undefined,
+    getSessionId: () => sessionId,
+    getSessionFile: () => undefined,
+    getHeader: () => null,
+  });
+}
+
+function rejectTerminalComponents(): Promise<never> {
+  return Promise.reject(new Error("RPC has no terminal components"));
+}
+
+type Notice = { message: string; level: string | undefined };
+
+function rpcContext(
+  sessionId: string,
+  theme: PlainTheme,
+  notices: Notice[],
+  statusKeys: string[],
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
     cwd: process.cwd(),
-    mode: "tui",
+    mode: "rpc",
+    hasUI: true,
     model: undefined,
-    sessionManager: {
-      getEntries: () => [],
-      buildContextEntries: () => [],
-      getSessionName: () => undefined,
-      getSessionId: () => "panel-test",
-      getSessionFile: () => undefined,
-      getHeader: () => null,
-    },
+    sessionManager: statusSessionManager(sessionId),
     getContextUsage: () => undefined,
     getSystemPrompt: () => "system prompt",
     getSystemPromptOptions: () => ({ cwd: process.cwd(), contextFiles: [], skills: [] }),
-    modelRegistry: { find: () => undefined },
-    ui: {
+    ui: makeExtensionUIContext({
       theme,
-      custom: (factory: Factory) =>
-        new Promise<unknown>((resolve) => {
-          const result = factory(
-            reinterpretHostValue<Parameters<Factory>[0]>({
-              requestRender: () => {},
-              terminal: { rows: terminalRows },
-            }),
-            reinterpretHostValue<Parameters<Factory>[1]>(theme),
-            reinterpretHostValue<Parameters<Factory>[2]>({}),
-            resolve,
-          );
-          assert.ok(!(result instanceof Promise));
-          component = result;
-          close = () => resolve(undefined);
-        }),
+      notify: (message, level) => {
+        notices.push({ message, level });
+      },
+      setStatus: (key) => {
+        statusKeys.push(key);
+      },
+      custom: rejectTerminalComponents,
+    }),
+  });
+}
+
+async function openDialog(tab: TextTabId, terminalRows = 200) {
+  const theme = new AnsiColorTheme();
+  let component: MountedComponent | undefined;
+  let mounted = (): void => {};
+  const shown = new Promise<void>((resolve) => {
+    mounted = resolve;
+  });
+  let close = (): void => {};
+  const closed = new Promise<void>((resolve) => {
+    close = resolve;
+  });
+  statusCommands(
+    makeExtensionAPI({
+      getThinkingLevel: () => "medium",
+    }),
+  );
+  const noUi = defaultExtensionUIContext();
+  const showDialog = mountingCustom({
+    tui: makeTui(makeTerminal({ rows: terminalRows })),
+    theme,
+    drive: (mountedComponent) => {
+      component = mountedComponent;
+      mounted();
     },
   });
+  const ctx: ExtensionCommandContext = makeExtensionCommandContext({
+    cwd: process.cwd(),
+    mode: "tui",
+    model: undefined,
+    sessionManager: statusSessionManager("panel-test"),
+    getContextUsage: () => undefined,
+    getSystemPrompt: () => "system prompt",
+    getSystemPromptOptions: () => ({ cwd: process.cwd(), contextFiles: [], skills: [] }),
+    ui: makeExtensionUIContext({
+      theme,
+      custom: (factory, options) =>
+        Promise.race([
+          showDialog(factory, options),
+          closed.then(() => noUi.custom(factory, options)),
+        ]),
+    }),
+  });
   const completion = openStatusTab(ctx, "medium", tab);
+  await shown;
   assert.ok(component);
   const dialog = component;
   return {
     dialog,
     setColor: (next: number) => {
-      color = next;
+      theme.color = next;
     },
     close: async () => {
       dialog.dispose?.();
@@ -95,7 +152,7 @@ test("preferences wrapper bounds ANSI and wide-character rows, including the una
   const tab = STATUS_TABS[0];
   const title = tab.title;
   tab.title = "\u001b[35m状态設定\u001b[0m";
-  const view = openDialog("context");
+  const view = await openDialog("context");
   try {
     view.dialog.handleInput?.("4");
     for (const width of [1, 20, 30, 48]) {
@@ -113,7 +170,7 @@ test("preferences wrapper bounds ANSI and wide-character rows, including the una
 
 for (const tab of ["status", "context"] as const) {
   test(`${tab} invalidation immediately recolors header, body and hint without switching tabs`, async () => {
-    const view = openDialog(tab);
+    const view = await openDialog(tab);
     try {
       const before = view.dialog.render(200).join("\n");
       assert.ok(before.includes("\u001b[31m"));
@@ -167,34 +224,7 @@ test("invalidation rejects pending old-theme loads and drops inactive styled cac
 test("RPC status tabs post plain-text notices without terminal escape codes", async () => {
   const notices: { message: string; level: string | undefined }[] = [];
   const statusKeys: string[] = [];
-  const theme = {
-    fg: (_name: string, value: string) => `\u001b[31m${value}\u001b[0m`,
-    bold: (value: string) => `\u001b[1m${value}\u001b[22m`,
-  };
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    cwd: process.cwd(),
-    mode: "rpc",
-    hasUI: true,
-    model: undefined,
-    sessionManager: {
-      getEntries: () => [],
-      buildContextEntries: () => [],
-      getSessionName: () => undefined,
-      getSessionId: () => "rpc-test",
-      getSessionFile: () => undefined,
-      getHeader: () => null,
-    },
-    getContextUsage: () => undefined,
-    getSystemPrompt: () => "system prompt",
-    getSystemPromptOptions: () => ({ cwd: process.cwd(), contextFiles: [], skills: [] }),
-    modelRegistry: { find: () => undefined },
-    ui: {
-      theme,
-      notify: (message: string, level?: string) => notices.push({ message, level }),
-      setStatus: (key: string) => statusKeys.push(key),
-      custom: () => Promise.reject(new Error("RPC has no terminal components")),
-    },
-  });
+  const ctx = rpcContext("rpc-test", new AnsiBoldTheme(), notices, statusKeys);
   await openStatusTab(ctx, "medium", "context");
   await openStatusTab(ctx, "medium", "status");
   assert.equal(notices.length, 2);
@@ -271,10 +301,10 @@ async function addStatsSession(agentDir: string, id: string): Promise<void> {
 }
 
 test("the Statistics tab scans the agent's session root, cycles period and scope, and bounds every row", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const view = openDialog("stats");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const view = await openDialog("stats");
   try {
     const rendered = (width: number): string => view.dialog.render(width).join("\n");
     assert.ok(rendered(120).includes("Loading…"));
@@ -324,17 +354,17 @@ test("the Statistics tab scans the agent's session root, cycles period and scope
     assert.ok(!rendered(120).includes("Loading…"));
   } finally {
     await view.close();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
 test("Ctrl+O and the sub-menu reuse the statistics on screen; a new period reuses the scan", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const view = openDialog("stats");
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const view = await openDialog("stats");
   try {
     const plain = (): string => stripVTControlCharacters(view.dialog.render(120).join("\n"));
     await settle(() => plain().includes("Scanned 1 sessions"));
@@ -356,17 +386,17 @@ test("Ctrl+O and the sub-menu reuse the statistics on screen; a new period reuse
     assert.ok(plain().includes("By Model"), "the section survives a period change");
   } finally {
     await view.close();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
 test("the Statistics body scrolls inside a fixed-height window under the tab header and hint", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const view = openDialog("stats", 20);
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const view = await openDialog("stats", 20);
   try {
     const plain = (): string[] =>
       view.dialog.render(100).map((row) => stripVTControlCharacters(row).trimEnd());
@@ -407,42 +437,19 @@ test("the Statistics body scrolls inside a fixed-height window under the tab hea
     assert.equal(expanded.length, first.length, "the window height does not change");
   } finally {
     await view.close();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
 test("RPC /stats posts the plain-text statistics without a report frame", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
   const notices: { message: string; level: string | undefined }[] = [];
   const statusKeys: string[] = [];
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    cwd: process.cwd(),
-    mode: "rpc",
-    hasUI: true,
-    model: undefined,
-    sessionManager: {
-      getEntries: () => [],
-      buildContextEntries: () => [],
-      getSessionName: () => undefined,
-      getSessionId: () => "rpc-stats",
-      getSessionFile: () => undefined,
-      getHeader: () => null,
-    },
-    modelRegistry: { find: () => undefined },
-    ui: {
-      theme: {
-        fg: (_name: string, value: string) => `\u001b[31m${value}\u001b[0m`,
-        bold: (value: string) => value,
-      },
-      notify: (message: string, level?: string) => notices.push({ message, level }),
-      setStatus: (key: string) => statusKeys.push(key),
-      custom: () => Promise.reject(new Error("RPC has no terminal components")),
-    },
-  });
+  const ctx = rpcContext("rpc-stats", new AnsiColorTheme(), notices, statusKeys);
   try {
     await openStatusTab(ctx, "medium", "stats");
     assert.equal(notices.length, 1);
@@ -454,44 +461,46 @@ test("RPC /stats posts the plain-text statistics without a report frame", async 
     assert.ok(notice.message.includes("Scanned 1 sessions"));
     assert.ok(!notice.message.includes("\u001b"));
   } finally {
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
-test("the Statistics dialog leaves Pi's footer its rows when the header and hint wrap", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
-  const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+async function assertStatsDialogFits(rows: number): Promise<void> {
+  const view = await openDialog("stats", rows);
   try {
-    for (const rows of [20, 24, 40]) {
-      const view = openDialog("stats", rows);
-      try {
-        await settle(() =>
-          stripVTControlCharacters(view.dialog.render(80).join("\n")).includes("Scanned"),
-        );
-        for (const width of [40, 54, 80, 140]) {
-          const rendered = view.dialog.render(width);
-          assert.ok(rendered.length <= rows - 4, `${rendered.length} rows at ${width}×${rows}`);
-          const text = rendered.map((row) => stripVTControlCharacters(row).trim()).join(" ");
-          assert.ok(text.includes("Enter/Esc closes"), `the whole hint shows at ${width}×${rows}`);
-        }
-      } finally {
-        await view.close();
-      }
+    await settle(() =>
+      stripVTControlCharacters(view.dialog.render(80).join("\n")).includes("Scanned"),
+    );
+    for (const width of [40, 54, 80, 140]) {
+      const rendered = view.dialog.render(width);
+      assert.ok(rendered.length <= rows - 4, `${rendered.length} rows at ${width}×${rows}`);
+      const text = rendered.map((row) => stripVTControlCharacters(row).trim()).join(" ");
+      assert.ok(text.includes("Enter/Esc closes"), `the whole hint shows at ${width}×${rows}`);
     }
   } finally {
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    await view.close();
+  }
+}
+
+test("the Statistics dialog leaves Pi's footer its rows when the header and hint wrap", async () => {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await statsAgentDir();
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    for (const rows of [20, 24, 40]) await assertStatsDialogFits(rows);
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
 test("a slow load from an expired scan never replaces newer statistics under Ctrl+O", async (t) => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
   const fs = (await import("node:fs/promises")).default;
   const { syncBuiltinESMExports } = await import("node:module");
   const readdir = fs.readdir.bind(fs);
@@ -511,7 +520,7 @@ test("a slow load from an expired scan never replaces newer statistics under Ctr
   syncBuiltinESMExports();
   let clock = Date.now();
   t.mock.method(Date, "now", () => clock);
-  const view = openDialog("stats");
+  const view = await openDialog("stats");
   try {
     const plain = (): string => stripVTControlCharacters(view.dialog.render(140).join("\n"));
     await settle(() => held);
@@ -532,17 +541,17 @@ test("a slow load from an expired scan never replaces newer statistics under Ctr
     await view.close();
     t.mock.restoreAll();
     syncBuiltinESMExports();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
 
 test("every Statistics sub-menu takes the same 25 body rows in a tall terminal", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const view = openDialog("stats", 80);
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const view = await openDialog("stats", 80);
   try {
     const rendered = (): string[] =>
       view.dialog.render(100).map((row) => stripVTControlCharacters(row));
@@ -579,8 +588,8 @@ test("every Statistics sub-menu takes the same 25 body rows in a tall terminal",
     );
   } finally {
     await view.close();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
@@ -621,7 +630,7 @@ function clickAt(dialog: Component, width: number, at: ReturnType<typeof cellOf>
 }
 
 test("a click on a tab title switches tabs; a press on plain text is left to Pi", async () => {
-  const view = openDialog("context");
+  const view = await openDialog("context");
   try {
     const plain = (): string => stripVTControlCharacters(view.dialog.render(120).join("\n"));
     assert.ok(plain().includes("Context Usage"));
@@ -645,10 +654,10 @@ test("a click on a tab title switches tabs; a press on plain text is left to Pi"
 });
 
 test("Statistics: a click on a section title shows it and the wheel scrolls the window", async () => {
-  const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await statsAgentDir();
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
-  const view = openDialog("stats", 20);
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const view = await openDialog("stats", 20);
   try {
     const plain = (): string => stripVTControlCharacters(view.dialog.render(100).join("\n"));
     await settle(() => plain().includes("Statistics · Last 30 days"));
@@ -670,8 +679,8 @@ test("Statistics: a click on a section title shows it and the wheel scrolls the 
     assert.equal(view.dialog.handleMouse?.(mouse("press", gap.x + 1, gap.y)), undefined);
   } finally {
     await view.close();
-    if (previousAgentDir === undefined) delete process.env["PI_CODING_AGENT_DIR"];
-    else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     await rm(agentDir, { recursive: true, force: true });
   }
 });
@@ -679,9 +688,8 @@ test("Statistics: a click on a section title shows it and the wheel scrolls the 
 test("the Preferences tab hands its panel mouse events in the panel's own rows", async () => {
   const seen: TuiMouseEvent[] = [];
   const key = Symbol.for("choco-pi.preferences-provider");
-  const registry = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const previous = registry[key];
-  registry[key] = {
+  const previous = globalPropertyValue(key);
+  Reflect.set(globalThis, key, {
     createPanel: () => ({
       render: () => ["panel row 0", "panel row 1"],
       invalidate: () => {},
@@ -693,10 +701,10 @@ test("the Preferences tab hands its panel mouse events in the panel's own rows",
         return { handled: true };
       },
     }),
-    runOutcome: async () => undefined,
-    resolveArgs: async () => undefined,
-  };
-  const view = openDialog("context");
+    runOutcome: () => Promise.resolve(undefined),
+    resolveArgs: () => Promise.resolve(undefined),
+  });
+  const view = await openDialog("context");
   try {
     view.dialog.handleInput?.("4");
     const row = cellOf(view.dialog, 120, "panel row 1", "row 1");
@@ -711,7 +719,7 @@ test("the Preferences tab hands its panel mouse events in the panel's own rows",
     );
   } finally {
     await view.close();
-    if (previous === undefined) delete registry[key];
-    else registry[key] = previous;
+    if (previous === undefined) Reflect.deleteProperty(globalThis, key);
+    else Reflect.set(globalThis, key, previous);
   }
 });

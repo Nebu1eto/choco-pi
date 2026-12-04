@@ -13,6 +13,8 @@ import { setRequireExplicitModel } from "../src/invocation-config.ts";
 import { publishTerminalResult, TERMINAL_RESULT_RETRIEVAL_GUIDANCE } from "../src/result-read.ts";
 import type { AgentRecord } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 initTheme("dark", false);
 
@@ -63,14 +65,14 @@ function recordFixture(id: string, parentAgentId?: string): AgentRecord {
 function managerFixture(parent: AgentRecord, child: AgentRecord): NestedAgentManager {
   return {
     spawn: () => child.id,
-    spawnAndWait: async () => ({ id: child.id, record: child }),
-    getRecord: (id) => (id === parent.id ? parent : id === child.id ? child : undefined),
+    spawnAndWait: () => promiseFrom(() => ({ id: child.id, record: child })),
+    getRecord: (id) => [parent, child].find((record) => record.id === id),
     listAgents: () => [parent, child],
     getActiveCount: () => 1,
     getScheduledActiveCount: () => 1,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    resume: async () => child,
+    resume: () => promiseFrom(() => child),
   };
 }
 
@@ -78,7 +80,7 @@ function toolContext(ctx: ExtensionContext): ExtensionToolContext {
   return {
     ...ctx,
     tools: [],
-    executeTool: async () => assert.fail("delegation must not execute another tool"),
+    executeTool: () => promiseFrom(() => assert.fail("delegation must not execute another tool")),
   };
 }
 
@@ -102,7 +104,8 @@ const renderContext = {
 };
 
 for (const background of [false, true]) {
-  test(`nested ${background ? "background" : "foreground"} spawn shares root details and card renderers`, async () => {
+  test(`nested ${background ? "background" : "foreground"} spawn shares root details and card renderers`, async (t) => {
+    await useProfileAgents(t);
     const fixture = await createSdkFixture();
     setRequireExplicitModel(false);
     try {

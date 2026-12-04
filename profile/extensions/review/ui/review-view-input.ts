@@ -10,16 +10,97 @@ import { finish } from "./review-view-lifecycle.ts";
 import { notify, setFocus, type ReviewContext } from "./review-view-state.ts";
 import { toggleToolExpansion } from "./review-view-tools.ts";
 
+type ReviewKeyAction = (ctx: ReviewContext) => void;
+
+const REVIEW_KEY_ACTIONS: ReadonlyMap<string, ReviewKeyAction> = new Map<string, ReviewKeyAction>([
+  ["c", startComment],
+  ["a", openChat],
+  ["e", (ctx) => void guarded(ctx, () => editCurrentHunk(ctx))],
+  [
+    "E",
+    (ctx) =>
+      void guarded(ctx, () =>
+        launchEditorProject(
+          ctx.config.editor,
+          ctx.options.reviewRoot,
+          ctx.tui,
+          ctx.options.spawnEditor,
+        ),
+      ),
+  ],
+  ["m", markReviewed],
+  ["S", (ctx) => void guarded(ctx, () => finish(ctx))],
+  ["/", (ctx) => void guarded(ctx, () => search(ctx))],
+  [
+    ">",
+    (ctx) => {
+      ctx.changes.moveSearchMatch(1);
+    },
+  ],
+  [
+    "<",
+    (ctx) => {
+      ctx.changes.moveSearchMatch(-1);
+    },
+  ],
+  ["+", (ctx) => void guarded(ctx, () => expandContext(ctx))],
+  ["-", collapseContext],
+  [SPLIT_TOGGLE_KEY, toggleSplit],
+  [
+    "t",
+    (ctx) => {
+      notify(ctx, "Type information from review is planned for a later phase.", "info");
+    },
+  ],
+]);
+
+function toggleSplit(ctx: ReviewContext): void {
+  ctx.mode = ctx.mode === "unified" ? "split" : "unified";
+  ctx.changes.invalidate();
+}
+
+function handleDraftKey(ctx: ReviewContext, data: string): void {
+  if (matchesKey(data, "escape") && !ctx.commentInput.isShowingAutocomplete()) {
+    stopComment(ctx);
+    return;
+  }
+  ctx.commentInput.handleInput(data);
+  if (ctx.commentDraft)
+    ctx.commentDraft = { ...ctx.commentDraft, body: ctx.commentInput.getText() };
+  ctx.tui.requestRender();
+}
+
+function scrollChat(ctx: ReviewContext, direction: 1 | -1): void {
+  const page = Math.max(1, ctx.lastBodyHeight - 2);
+  ctx.chatScrollOffset =
+    direction > 0 ? ctx.chatScrollOffset + page : Math.max(0, ctx.chatScrollOffset - page);
+  ctx.tui.requestRender();
+}
+
+function handleChatKey(ctx: ReviewContext, data: string): void {
+  if (matchesKey(data, "shift+tab")) setFocus(ctx, "review");
+  else if (matchesKey(data, "escape") && !ctx.chatInput.isShowingAutocomplete()) closeChat(ctx);
+  else if (matchesKey(data, "pageUp")) scrollChat(ctx, 1);
+  else if (matchesKey(data, "pageDown")) scrollChat(ctx, -1);
+  else {
+    ctx.chatInput.handleInput(data);
+    ctx.tui.requestRender();
+  }
+}
+
+function handleReviewCommandKey(ctx: ReviewContext, data: string): void {
+  const action = REVIEW_KEY_ACTIONS.get(data);
+  if (action) action(ctx);
+  else if (matchesKey(data, "right")) moveFile(ctx, 1);
+  else if (matchesKey(data, "left")) moveFile(ctx, -1);
+  else ctx.changes.handleKey(data);
+  ctx.tui.requestRender();
+}
+
 export function handleReviewKey(ctx: ReviewContext, data: string): void {
   if (ctx.closed) return;
   if (ctx.commentDraft) {
-    if (matchesKey(data, "escape") && !ctx.commentInput.isShowingAutocomplete()) stopComment(ctx);
-    else {
-      ctx.commentInput.handleInput(data);
-      if (ctx.commentDraft)
-        ctx.commentDraft = { ...ctx.commentDraft, body: ctx.commentInput.getText() };
-      ctx.tui.requestRender();
-    }
+    handleDraftKey(ctx, data);
     return;
   }
   if (matchesKey(data, "ctrl+o") && ctx.chatOpen) {
@@ -27,21 +108,7 @@ export function handleReviewKey(ctx: ReviewContext, data: string): void {
     return;
   }
   if (ctx.focus === "chat") {
-    if (matchesKey(data, "shift+tab")) setFocus(ctx, "review");
-    else if (matchesKey(data, "escape") && !ctx.chatInput.isShowingAutocomplete()) closeChat(ctx);
-    else if (matchesKey(data, "pageUp")) {
-      ctx.chatScrollOffset += Math.max(1, ctx.lastBodyHeight - 2);
-      ctx.tui.requestRender();
-    } else if (matchesKey(data, "pageDown")) {
-      ctx.chatScrollOffset = Math.max(
-        0,
-        ctx.chatScrollOffset - Math.max(1, ctx.lastBodyHeight - 2),
-      );
-      ctx.tui.requestRender();
-    } else {
-      ctx.chatInput.handleInput(data);
-      ctx.tui.requestRender();
-    }
+    handleChatKey(ctx, data);
     return;
   }
   if ((matchesKey(data, "tab") || matchesKey(data, "shift+tab")) && ctx.chatOpen) {
@@ -54,34 +121,52 @@ export function handleReviewKey(ctx: ReviewContext, data: string): void {
     return;
   }
   if (ctx.busy) return;
-  if (data === "c") startComment(ctx);
-  else if (data === "a") openChat(ctx);
-  else if (data === "e") void guarded(ctx, () => editCurrentHunk(ctx));
-  else if (data === "E")
-    void guarded(ctx, () =>
-      launchEditorProject(
-        ctx.config.editor,
-        ctx.options.reviewRoot,
-        ctx.tui,
-        ctx.options.spawnEditor,
-      ),
-    );
-  else if (data === "m") markReviewed(ctx);
-  else if (data === "S") void guarded(ctx, () => finish(ctx));
-  else if (data === "/") void guarded(ctx, () => search(ctx));
-  else if (data === ">") ctx.changes.moveSearchMatch(1);
-  else if (data === "<") ctx.changes.moveSearchMatch(-1);
-  else if (data === "+") void guarded(ctx, () => expandContext(ctx));
-  else if (data === "-") collapseContext(ctx);
-  else if (data === SPLIT_TOGGLE_KEY) {
-    ctx.mode = ctx.mode === "unified" ? "split" : "unified";
-    ctx.changes.invalidate();
-  } else if (matchesKey(data, "right")) moveFile(ctx, 1);
-  else if (matchesKey(data, "left")) moveFile(ctx, -1);
-  else if (data === "t") {
-    notify(ctx, "Type information from review is planned for a later phase.", "info");
-  } else ctx.changes.handleKey(data);
-  ctx.tui.requestRender();
+  handleReviewCommandKey(ctx, data);
+}
+
+type DiffArea = NonNullable<ReviewContext["diffArea"]>;
+
+function continueSelection(
+  ctx: ReviewContext,
+  area: DiffArea,
+  event: TuiMouseEvent,
+): TuiMouseEventResult {
+  if (event.type === "release") {
+    ctx.selecting = false;
+    return { handled: true };
+  }
+  const visible = Math.max(-1, Math.min(area.rows, event.y - area.top));
+  ctx.changes.pointer({ kind: "drag", row: ctx.scrollTop + visible });
+  return { handled: true };
+}
+
+function isOnDiff(area: DiffArea, event: TuiMouseEvent): boolean {
+  return event.x < area.width && event.y >= area.headerTop && event.y < area.top + area.rows;
+}
+
+function pressDiff(
+  ctx: ReviewContext,
+  event: TuiMouseEvent,
+  row: number | undefined,
+  usable: boolean,
+): TuiMouseEventResult {
+  const onLine =
+    usable && row !== undefined && ctx.changes.pointer({ kind: "press", row, extend: event.shift });
+  if (!onLine) return { handled: true, render: false };
+  ctx.selecting = true;
+  if (ctx.focus !== "review") setFocus(ctx, "review");
+  return { handled: true, capture: true, render: true };
+}
+
+function clickDiff(
+  ctx: ReviewContext,
+  row: number | undefined,
+  usable: boolean,
+): TuiMouseEventResult {
+  if (!usable) return { handled: true, render: false };
+  if (ctx.focus !== "review") setFocus(ctx, "review");
+  if (row !== undefined) ctx.changes.pointer({ kind: "click", row });
+  return { handled: true, render: true };
 }
 
 export function handleReviewMouse(
@@ -91,34 +176,15 @@ export function handleReviewMouse(
   const area = ctx.diffArea;
   if (ctx.closed || !area) return undefined;
   if (ctx.selecting && (event.type === "drag" || event.type === "release")) {
-    if (event.type === "release") ctx.selecting = false;
-    else {
-      const visible = Math.max(-1, Math.min(area.rows, event.y - area.top));
-      ctx.changes.pointer({ kind: "drag", row: ctx.scrollTop + visible });
-    }
-    return { handled: true };
+    return continueSelection(ctx, area, event);
   }
   if (event.button !== "left" || (event.type !== "press" && event.type !== "click")) {
     return undefined;
   }
-  const onDiff =
-    event.x < area.width && event.y >= area.headerTop && event.y < area.top + area.rows;
-  if (!onDiff) return undefined;
+  if (!isOnDiff(area, event)) return undefined;
   const visible = event.y - area.top;
   const row = visible >= 0 ? ctx.scrollTop + visible : undefined;
   const usable = !ctx.commentDraft && !ctx.busy;
-  if (event.type === "press") {
-    const onLine =
-      usable &&
-      row !== undefined &&
-      ctx.changes.pointer({ kind: "press", row, extend: event.shift });
-    if (!onLine) return { handled: true, render: false };
-    ctx.selecting = true;
-    if (ctx.focus !== "review") setFocus(ctx, "review");
-    return { handled: true, capture: true, render: true };
-  }
-  if (!usable) return { handled: true, render: false };
-  if (ctx.focus !== "review") setFocus(ctx, "review");
-  if (row !== undefined) ctx.changes.pointer({ kind: "click", row });
-  return { handled: true, render: true };
+  if (event.type === "press") return pressDiff(ctx, event, row, usable);
+  return clickDiff(ctx, row, usable);
 }

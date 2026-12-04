@@ -41,7 +41,7 @@ const isTaploResult = compile(TaploResultSchema).check;
 
 function parseTaploOutput(raw: string, filePath: string): Diagnostic[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isTaploResult(parsed)) return [];
     const errors = parsed.errors ?? [];
 

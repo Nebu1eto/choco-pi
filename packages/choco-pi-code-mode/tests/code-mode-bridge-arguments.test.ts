@@ -43,9 +43,9 @@ test("invalid bridged arguments are rejected before executor side effects", asyn
     parameters: hostParams(
       obj({ ref: str(), offset: opt(num({ minimum: 0 })), state_id: opt(str()) }, { open: true }),
     ),
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -69,9 +69,9 @@ test("explicit null and missing required arguments are not normalized", async ()
     label: "required",
     description: "required",
     parameters: hostParams(obj({ value: str() }, { open: true })),
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -93,9 +93,9 @@ test("a call without arguments, which the host sends as null, runs with {} on bo
     label: "list_docs",
     description: "A tool that takes no arguments, like an MCP tool with an empty input schema",
     parameters: hostParams(obj({ before: opt(str()) })),
-    async execute(_id, params) {
+    execute(_id, params) {
       received.push(params);
-      return success("listed");
+      return Promise.resolve(success("listed"));
     },
   };
   const tool = bridge(definition);
@@ -114,13 +114,13 @@ test("a call without arguments, which the host sends as null, runs with {} on bo
           label: definition.label,
           description: definition.description,
           parameters: definition.parameters,
-          execute: async () => success("listed"),
+          execute: () => Promise.resolve(success("listed")),
         },
       ],
-      async executeTool(name, args) {
+      executeTool(name, args) {
         sessionArgs.push(args);
         const toolCall = { type: "toolCall" as const, id: "call-1", name, arguments: {} };
-        return { toolCall, result: success("listed"), isError: false };
+        return Promise.resolve({ toolCall, result: success("listed"), isError: false });
       },
     }),
   };
@@ -135,9 +135,9 @@ test("a schema that takes null keeps an explicit null", async () => {
     label: "nullable_root",
     description: "nullable_root",
     parameters: hostParams(nullableSchema(obj({ value: opt(str()) }))),
-    async execute(_id, params) {
+    execute(_id, params) {
       received.push(params);
-      return success("ran");
+      return Promise.resolve(success("ran"));
     },
   });
   assert.equal(await tool.invoke(null, context, new AbortController().signal), "ran");
@@ -156,9 +156,9 @@ test("nullable input still reaches prepareArguments unchanged", async () => {
       sawNull = input === null;
       return input === null ? { value: "from-null" } : input;
     },
-    async execute() {
+    execute() {
       executions += 1;
-      return success("from-null");
+      return Promise.resolve(success("from-null"));
     },
   });
 
@@ -176,9 +176,9 @@ test("valid read_text input preserves UI observation failure", async () => {
     parameters: hostParams(
       obj({ ref: str(), offset: opt(num({ minimum: 0 })), state_id: opt(str()) }, { open: true }),
     ),
-    async execute() {
+    execute() {
       executions += 1;
-      throw new Error("No observation state is available. Call observe_ui first.");
+      return Promise.reject(new Error("No observation state is available. Call observe_ui first."));
     },
   });
 
@@ -200,9 +200,9 @@ test("valid, prepared, and no-argument bridged calls execute exactly once", asyn
     label: "valid",
     description: "valid",
     parameters: hostParams(obj({ value: str() }, { open: true })),
-    async execute() {
+    execute() {
       validExecutions += 1;
-      return success("ok");
+      return Promise.resolve(success("ok"));
     },
   });
   assert.equal(await valid.invoke({ value: "ok" }, context, new AbortController().signal), "ok");
@@ -217,9 +217,9 @@ test("valid, prepared, and no-argument bridged calls execute exactly once", asyn
     prepareArguments() {
       return { value: 7 };
     },
-    async execute() {
+    execute() {
       preparedExecutions += 1;
-      return success("7");
+      return Promise.resolve(success("7"));
     },
   });
   assert.equal(await prepared.invoke({ value: "7" }, context, new AbortController().signal), "7");
@@ -231,10 +231,12 @@ test("valid, prepared, and no-argument bridged calls execute exactly once", asyn
     label: "get_goal",
     description: "get goal",
     parameters: hostParams(obj({}, { open: true })),
-    async execute(_id, input) {
-      noArgExecutions += 1;
-      assert.deepEqual(input, {});
-      return success("goal");
+    execute(_id, input) {
+      return new Promise((resolve) => {
+        noArgExecutions += 1;
+        assert.deepEqual(input, {});
+        resolve(success("goal"));
+      });
     },
   });
   assert.equal(await noArg.invoke(undefined, context, new AbortController().signal), "goal");
@@ -248,9 +250,9 @@ test("bridged runtime rejection remains a single failed execution", async () => 
     label: "fails",
     description: "fails",
     parameters: hostParams(obj({}, { open: true })),
-    async execute() {
+    execute() {
       executions += 1;
-      throw new Error("runtime rejection");
+      return Promise.reject(new Error("runtime rejection"));
     },
   });
 
@@ -266,10 +268,10 @@ function recordingTool(parameters: ToolDefinition["parameters"]) {
     label: "recorded",
     description: "recorded",
     parameters,
-    async execute(_id, input) {
+    execute(_id, input) {
       calls += 1;
       last = input;
-      return success("ok");
+      return Promise.resolve(success("ok"));
     },
   });
   return {
@@ -342,9 +344,9 @@ test("invalid nested arguments report their path without the rejected payload", 
     parameters: hostParams(
       obj({ edits: arr(obj({ oldText: str(), newText: str() }, { open: true })) }, { open: true }),
     ),
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -376,9 +378,9 @@ test("non-validation failures from the native validator propagate without execut
     prepareArguments() {
       return { handler: () => undefined };
     },
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -400,9 +402,9 @@ test("missing required properties are named without executing the tool", async (
     label: "missing",
     description: "missing",
     parameters: ReadSchema,
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -437,8 +439,8 @@ test("object-union failures name the discriminator and its accepted values once"
         { open: true },
       ),
     ),
-    async execute() {
-      return success("unexpected");
+    execute() {
+      return Promise.resolve(success("unexpected"));
     },
   });
 
@@ -484,9 +486,9 @@ test("a guessed argument name is mapped to its declared name and the signature i
         { open: true },
       ),
     ),
-    async execute() {
+    execute() {
       executions += 1;
-      return success("unexpected");
+      return Promise.resolve(success("unexpected"));
     },
   });
 

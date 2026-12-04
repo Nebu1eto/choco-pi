@@ -1,16 +1,27 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { nul, str, union } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const extractUrl = new URL("../extract.ts", import.meta.url).href;
+const ExtractResultSchema = openObject({ error: union([str(), nul()]), title: str() });
 
-async function run(config, script, env = {}) {
+async function run(
+  config: RuntimeValue,
+  script: string,
+  env: Readonly<Record<string, string>> = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-fetch-routing-"));
-  if (config) await writeFile(join(root, "web-search.json"), JSON.stringify(config));
+  if (config)
+    await writeFile(
+      join(root, "settings.json"),
+      `{"chocoPi":{"webSearch":${JSON.stringify(config)}}}`,
+    );
   return spawnSync(process.execPath, ["--input-type=module"], {
     input: script,
     encoding: "utf8",
@@ -29,7 +40,7 @@ test("default fetch routing uses direct HTTP extraction", async () => {
 	`,
   );
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout.trim());
+  const result = decodeJson(ExtractResultSchema, child.stdout.trim());
   assert.equal(result.error, null);
   assert.equal(result.title, "Direct");
 });
@@ -44,7 +55,10 @@ test("fetch routing rejects removed providers", async () => {
 	`,
   );
   assert.equal(child.status, 0, child.stderr);
-  assert.match(JSON.parse(child.stdout.trim()).error, /invalid provider/);
+  assert.match(
+    decodeJson(ExtractResultSchema, child.stdout.trim()).error ?? "",
+    /invalid provider/,
+  );
 });
 
 test("Kagi is the only remote-hosted fetch provider", async () => {
@@ -58,5 +72,8 @@ test("Kagi is the only remote-hosted fetch provider", async () => {
 	`,
   );
   assert.equal(child.status, 0, child.stderr);
-  assert.match(JSON.parse(child.stdout.trim()).error, /Remote hosted fetch providers are disabled/);
+  assert.match(
+    decodeJson(ExtractResultSchema, child.stdout.trim()).error ?? "",
+    /Remote hosted fetch providers are disabled/,
+  );
 });

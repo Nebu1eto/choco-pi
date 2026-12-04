@@ -55,11 +55,11 @@ function formatFindRootsLine(root: FindRootsWindow): string {
 }
 
 export async function listApps(signal?: AbortSignal): Promise<HelperApp[]> {
-  return await currentPlatformBackend.listApps(signal);
+  return currentPlatformBackend.listApps(signal);
 }
 
 export async function listWindows(pid: number, signal?: AbortSignal): Promise<HelperWindow[]> {
-  return await currentPlatformBackend.listRoots({ pid }, signal);
+  return currentPlatformBackend.listRoots({ pid }, signal);
 }
 
 export function appMatchesWindowQuery(app: HelperApp, query: FindParams): boolean {
@@ -94,10 +94,8 @@ export function platformRootPairing(
   };
 }
 
-export function formatWindowLine(window: ListWindowsDetails["windows"][number]): string {
-  if (window.kind === "browser_page")
-    return `- ${window.windowRef} browser_page ${JSON.stringify(window.windowTitle)}${window.url ? ` — ${window.url}` : ""}`;
-  const flags = [
+function windowFlags(window: ListedRoot): string {
+  return [
     window.isFocused ? "focused" : undefined,
     window.isMain ? "main" : undefined,
     window.isModal ? "modal" : undefined,
@@ -112,20 +110,31 @@ export function formatWindowLine(window: ListWindowsDetails["windows"][number]):
   ]
     .filter(Boolean)
     .join(", ");
-  const frame = `${Math.round(window.framePoints.x)},${Math.round(window.framePoints.y)} ${Math.round(window.framePoints.w)}x${Math.round(window.framePoints.h)}`;
-  const id = window.windowId
-    ? `window_id ${window.windowId}`
-    : window.nativeWindowRef
-      ? `native_root_ref ${window.nativeWindowRef}`
-      : "unstable root id";
+}
+
+function windowIdentity(window: ListedRoot): string {
+  if (window.windowId) return `window_id ${window.windowId}`;
+  if (window.nativeWindowRef) return `native_root_ref ${window.nativeWindowRef}`;
+  return "unstable root id";
+}
+
+function windowFrameText(window: ListedRoot): string {
+  const { x, y, w, h } = window.framePoints;
+  return `${Math.round(x)},${Math.round(y)} ${Math.round(w)}x${Math.round(h)}`;
+}
+
+export function formatWindowLine(window: ListedRoot): string {
+  if (window.kind === "browser_page")
+    return `- ${window.windowRef} browser_page ${JSON.stringify(window.windowTitle)}${window.url ? ` — ${window.url}` : ""}`;
+  const flags = windowFlags(window);
   const pairing = window.pairing
     ? `, pairing ${window.pairing.confidence}/${Math.round(window.pairing.score)}`
     : "";
-  return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle || "(untitled)"} (z ${window.zOrder}, ${id}, frame ${frame}${pairing}${flags ? `, ${flags}` : ""})`;
+  return `- ${window.windowRef} ${window.kind} ${window.app} pid ${window.pid} — ${window.windowTitle || "(untitled)"} (z ${window.zOrder}, ${windowIdentity(window)}, frame ${windowFrameText(window)}${pairing}${flags ? `, ${flags}` : ""})`;
 }
 
 export async function getFrontmost(signal?: AbortSignal): Promise<FrontmostResult> {
-  return await currentPlatformBackend.getFrontmost(signal);
+  return currentPlatformBackend.getFrontmost(signal);
 }
 
 export function assertBrowserUseAllowed(target: { appName: string; bundleId?: string }): void {
@@ -295,77 +304,66 @@ export function normalizeWindowSelector(selector: RootSelector | undefined): str
   return undefined;
 }
 
-export async function resolveTargetByWindowSelector(
-  selector: RootSelector,
+function findStoredWindow(
+  fromRef: WindowRefRecord,
+  windows: HelperWindow[],
+): HelperWindow | undefined {
+  const byId = fromRef.windowId
+    ? windows.find((window) => window.windowId === fromRef.windowId)
+    : undefined;
+  if (byId) return byId;
+  const byNativeRef = fromRef.nativeWindowRef
+    ? windows.find((window) => window.windowRef === fromRef.nativeWindowRef)
+    : undefined;
+  if (byNativeRef) return byNativeRef;
+  return windows.find(
+    (window) => normalizeText(window.title || "(untitled)") === normalizeText(fromRef.windowTitle),
+  );
+}
+
+async function resolveStoredWindowRef(
+  normalized: string,
+  fromRef: WindowRefRecord,
   signal?: AbortSignal,
 ): Promise<ResolvedTarget> {
-  const normalized = normalizeWindowSelector(selector);
-  if (!normalized) {
-    throw new Error("root target must be a non-empty @r ref or numeric window_id.");
+  assertAppAllowed(fromRef);
+  const app: HelperApp = {
+    appName: fromRef.appName,
+    bundleId: fromRef.bundleId,
+    pid: fromRef.pid,
+  };
+  const match = findStoredWindow(fromRef, await listWindows(fromRef.pid, signal));
+  if (!match) {
+    throw new Error(
+      `Root ref '${normalized}' is stale. Call find_roots again and choose a current window.`,
+    );
   }
+  const resolved = toResolvedTarget(app, match);
+  setCurrentTarget(resolved);
+  return resolved;
+}
 
-  const current = operationState().currentTarget;
-  if (current?.windowRef === normalized) {
-    return await resolveCurrentTarget(signal);
-  }
-
-  const fromRef = runtimeState.windowRefs.get(normalized);
-  if (fromRef) {
-    assertAppAllowed(fromRef);
-    const app: HelperApp = {
-      appName: fromRef.appName,
-      bundleId: fromRef.bundleId,
-      pid: fromRef.pid,
-    };
-    const windows = await listWindows(fromRef.pid, signal);
-    const match =
-      (fromRef.windowId
-        ? windows.find((window) => window.windowId === fromRef.windowId)
-        : undefined) ??
-      (fromRef.nativeWindowRef
-        ? windows.find((window) => window.windowRef === fromRef.nativeWindowRef)
-        : undefined) ??
-      windows.find(
-        (window) =>
-          normalizeText(window.title || "(untitled)") === normalizeText(fromRef.windowTitle),
-      );
-    if (!match) {
-      throw new Error(
-        `Root ref '${normalized}' is stale. Call find_roots again and choose a current window.`,
-      );
-    }
+async function resolveWindowId(
+  numericWindowId: number,
+  signal?: AbortSignal,
+): Promise<ResolvedTarget> {
+  const apps = await listApps(signal);
+  for (const app of apps) {
+    const windows = await listWindows(app.pid, signal);
+    const match = windows.find((window) => window.windowId === numericWindowId);
+    if (!match) continue;
+    assertAppAllowed(app);
+    assertBrowserUseAllowed(app);
     const resolved = toResolvedTarget(app, match);
     setCurrentTarget(resolved);
     return resolved;
   }
+  throw new Error(
+    `Window id '${numericWindowId}' was not found. Call find_roots again and choose a current window.`,
+  );
+}
 
-  const numericWindowId = Number(normalized);
-  if (Number.isInteger(numericWindowId) && numericWindowId > 0) {
-    const apps = await listApps(signal);
-    for (const app of apps) {
-      const windows = await listWindows(app.pid, signal);
-      const match = windows.find((window) => window.windowId === numericWindowId);
-      if (match) {
-        assertAppAllowed(app);
-        assertBrowserUseAllowed(app);
-        const resolved = toResolvedTarget(app, match);
-        setCurrentTarget(resolved);
-        return resolved;
-      }
-    }
-    throw new Error(
-      `Window id '${numericWindowId}' was not found. Call find_roots again and choose a current window.`,
-    );
-  }
-
-  if (normalized.startsWith("@r")) {
-    throw new Error(
-      `Root ref '${normalized}' is not available in this session. Call find_roots first.`,
-    );
-  }
-
-  const config = getComputerUseConfig();
-  const candidates = await collectWindowDetails(await listApps(signal), config, signal);
+function bestQueryMatch(candidates: ListedRoot[], normalized: string): ListedRoot | undefined {
   const query = normalizeText(normalized);
   const exact = candidates.filter(
     (candidate) =>
@@ -377,9 +375,13 @@ export async function resolveTargetByWindowSelector(
       : candidates.filter((candidate) =>
           `${normalizeText(candidate.app)} ${normalizeText(candidate.windowTitle)}`.includes(query),
         );
-  const match = fuzzy.sort(
-    (a, b) => Number(b.isFocused) - Number(a.isFocused) || a.zOrder - b.zOrder,
-  )[0];
+  return fuzzy.sort((a, b) => Number(b.isFocused) - Number(a.isFocused) || a.zOrder - b.zOrder)[0];
+}
+
+async function resolveRootQuery(normalized: string, signal?: AbortSignal): Promise<ResolvedTarget> {
+  const config = getComputerUseConfig();
+  const candidates = await collectWindowDetails(await listApps(signal), config, signal);
+  const match = bestQueryMatch(candidates, normalized);
   if (!match)
     throw new Error(
       `Root query '${normalized}' did not match any current root. Call find_roots to inspect roots.`,
@@ -397,6 +399,31 @@ export async function resolveTargetByWindowSelector(
   const resolved = toResolvedTarget(app, helperRoot);
   setCurrentTarget(resolved);
   return resolved;
+}
+
+export async function resolveTargetByWindowSelector(
+  selector: RootSelector,
+  signal?: AbortSignal,
+): Promise<ResolvedTarget> {
+  const normalized = normalizeWindowSelector(selector);
+  if (!normalized) {
+    throw new Error("root target must be a non-empty @r ref or numeric window_id.");
+  }
+  const current = operationState().currentTarget;
+  if (current?.windowRef === normalized) {
+    return resolveCurrentTarget(signal);
+  }
+  const fromRef = runtimeState.windowRefs.get(normalized);
+  if (fromRef) return resolveStoredWindowRef(normalized, fromRef, signal);
+  const numericWindowId = Number(normalized);
+  if (Number.isInteger(numericWindowId) && numericWindowId > 0)
+    return resolveWindowId(numericWindowId, signal);
+  if (normalized.startsWith("@r")) {
+    throw new Error(
+      `Root ref '${normalized}' is not available in this session. Call find_roots first.`,
+    );
+  }
+  return resolveRootQuery(normalized, signal);
 }
 
 export async function resolveCurrentTarget(signal?: AbortSignal): Promise<ResolvedTarget> {
@@ -508,8 +535,8 @@ export function matchesObserveSelection(
 
 export async function resolveTargetForObserve(signal?: AbortSignal): Promise<ResolvedTarget> {
   return operationState().currentTarget
-    ? await resolveCurrentTarget(signal)
-    : await resolveFrontmostTarget(signal);
+    ? resolveCurrentTarget(signal)
+    : resolveFrontmostTarget(signal);
 }
 
 export async function ensureTargetWindowId(
@@ -560,14 +587,15 @@ export function windowDetails(
   };
   if (window.offSpace) {
     details.off_space = true;
-    details.off_space_access =
-      window.offSpaceAccess === "resolved"
-        ? "readable"
-        : window.offSpaceAccess === "unresolved"
-          ? "needs_discovery"
-          : "unchecked";
+    details.off_space_access = offSpaceAccessOf(window);
   }
   return details;
+}
+
+function offSpaceAccessOf(window: HelperWindow): ListedRoot["off_space_access"] {
+  if (window.offSpaceAccess === "resolved") return "readable";
+  if (window.offSpaceAccess === "unresolved") return "needs_discovery";
+  return "unchecked";
 }
 
 export function sortWindowDetails(
@@ -621,68 +649,102 @@ export async function windowDetailsForFind(
     return collectBroadWindowDetails(await currentPlatformBackend.listRoots({}, signal), config);
   }
   const apps = (await listApps(signal)).filter((app) => appMatchesWindowQuery(app, query));
-  return await collectWindowDetails(apps, config, signal);
+  return collectWindowDetails(apps, config, signal);
 }
 
-export async function performListWindows(
-  params: FindParams,
-  signal?: AbortSignal,
-): Promise<AgentToolResult<FindRootsDetails>> {
+function findRootsQuery(params: FindParams): FindParams {
   const rawParams = params ?? {};
-  const query: FindParams = {
+  return {
     text: trimOrUndefined(rawParams.text),
     app: trimOrUndefined(rawParams.app),
     bundleId: trimOrUndefined(rawParams.bundleId),
     pid: Number.isFinite(rawParams.pid) ? Math.trunc(rawParams.pid!) : undefined,
     kind: rawParams.kind,
   };
-  const config = getComputerUseConfig();
-  const desktopForest = await windowDetailsForFind(query, config, signal);
-  const includeBrowserPages =
-    !query.pid &&
-    !query.bundleId &&
-    (!query.app || normalizeText(query.app) === "browser") &&
-    config.browser_use;
-  const browserForest: ListWindowsDetails["windows"] = includeBrowserPages
-    ? (await listCdpPageContexts().catch(() => [])).map((page) => ({
-        app: "Browser",
-        pid: 0,
-        kind: "browser_page",
-        windowTitle: page.title || page.url,
-        windowRef: storeBrowserRootRef(page.contextId),
-        framePoints: { x: 0, y: 0, w: 1, h: 1 },
-        scaleFactor: 1,
-        isMinimized: false,
-        isOnscreen: true,
-        isMain: false,
-        isFocused: false,
-        isModal: false,
-        zOrder: Number.MAX_SAFE_INTEGER,
-        browserUseAllowed: true,
-        score: 0,
-        url: page.url,
-      }))
-    : [];
-  const allRoots = [...desktopForest, ...browserForest].map(withAppPolicy);
-  const forest = allRoots.filter((root) => !query.kind || root.kind === query.kind);
-  const ranked = forest
-    .map((root, order) => ({
-      root,
-      order,
-      match: query.text
-        ? rankedTextMatch([root.app, root.windowTitle], query.text)
-        : { reason: "filter" as const, score: 1 },
-    }))
-    .filter((entry) => entry.match)
+}
+
+function includesBrowserPages(
+  query: FindParams,
+  config: ReturnType<typeof getComputerUseConfig>,
+): boolean {
+  if (query.pid || query.bundleId) return false;
+  if (query.app && normalizeText(query.app) !== "browser") return false;
+  return config.browser_use;
+}
+
+async function browserPageRoots(): Promise<ListedRoot[]> {
+  const pages = await listCdpPageContexts().catch(() => []);
+  return pages.map((page) => ({
+    app: "Browser",
+    pid: 0,
+    kind: "browser_page",
+    windowTitle: page.title || page.url,
+    windowRef: storeBrowserRootRef(page.contextId),
+    framePoints: { x: 0, y: 0, w: 1, h: 1 },
+    scaleFactor: 1,
+    isMinimized: false,
+    isOnscreen: true,
+    isMain: false,
+    isFocused: false,
+    isModal: false,
+    zOrder: Number.MAX_SAFE_INTEGER,
+    browserUseAllowed: true,
+    score: 0,
+    url: page.url,
+  }));
+}
+
+interface RankedRoot {
+  root: FindRootsWindow;
+  order: number;
+  score: number;
+}
+
+function rankFindRoots(forest: FindRootsWindow[], text: string | undefined): FindRootsWindow[] {
+  const ranked = forest.flatMap((root, order): RankedRoot[] => {
+    const match = text ? rankedTextMatch([root.app, root.windowTitle], text) : { score: 1 };
+    return match ? [{ root, order, score: match.score }] : [];
+  });
+  return ranked
     .sort(
       (a, b) =>
-        b.match!.score - a.match!.score ||
+        b.score - a.score ||
         Number(b.root.isFocused) - Number(a.root.isFocused) ||
         a.root.zOrder - b.root.zOrder ||
         a.order - b.order,
-    );
+    )
+    .map((entry) => entry.root);
+}
+
+function findRootsText(
+  query: FindParams,
+  totalMatches: number,
+  windows: FindRootsWindow[],
+): string {
+  const lines = windows.map(formatFindRootsLine);
+  if (lines.length > 0) {
+    const plural = totalMatches === 1 ? "" : "s";
+    const more = totalMatches > windows.length ? ". Refine the filters for additional roots" : "";
+    return `Found ${totalMatches} matching root${plural}; returned ${windows.length}${more}. Use @r refs with observe_ui({ root: "@rN" }).\n${lines.join("\n")}`;
+  }
+  if (query.text || query.app || query.bundleId || query.pid || query.kind)
+    return "No roots matched the supplied filters.";
+  return "No roots are currently visible to pi-computer-use.";
+}
+
+export async function performListWindows(
+  params: FindParams,
+  signal?: AbortSignal,
+): Promise<AgentToolResult<FindRootsDetails>> {
+  const query = findRootsQuery(params);
+  const config = getComputerUseConfig();
+  const desktopForest = await windowDetailsForFind(query, config, signal);
+  const browserForest = includesBrowserPages(query, config) ? await browserPageRoots() : [];
+  const allRoots = [...desktopForest, ...browserForest].map(withAppPolicy);
+  const forest = allRoots.filter((root) => !query.kind || root.kind === query.kind);
+  const ranked = rankFindRoots(forest, query.text);
   const totalMatches = ranked.length;
-  const windows = ranked.slice(0, 12).map((entry) => entry.root);
+  const windows = ranked.slice(0, 12);
   const details: FindRootsDetails = {
     tool: "find_roots",
     query,
@@ -692,12 +754,7 @@ export async function performListWindows(
     hasMore: totalMatches > windows.length,
     config,
   };
-  const lines = windows.map(formatFindRootsLine);
-  const text = lines.length
-    ? `Found ${totalMatches} matching root${totalMatches === 1 ? "" : "s"}; returned ${windows.length}${totalMatches > windows.length ? ". Refine the filters for additional roots" : ""}. Use @r refs with observe_ui({ root: "@rN" }).\n${lines.join("\n")}`
-    : query.text || query.app || query.bundleId || query.pid || query.kind
-      ? "No roots matched the supplied filters."
-      : "No roots are currently visible to pi-computer-use.";
+  const text = findRootsText(query, totalMatches, windows);
   return { content: [{ type: "text", text }], details };
 }
 

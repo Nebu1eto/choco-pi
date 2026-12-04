@@ -127,7 +127,9 @@ function entitlementFromVerifiedAccess(
 
 async function fetchVerifiedAccess(url: string, headers: Headers): Promise<DaybreakLookupResult> {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), dependencies.timeoutMs);
+  const timer = setTimeout(() => {
+    abort.abort();
+  }, dependencies.timeoutMs);
   try {
     const response = await dependencies.fetch(url, {
       method: "GET",

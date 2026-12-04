@@ -28,8 +28,15 @@ import {
   registerManagedSession,
   type LiveSessionBridgeDependencies,
 } from "../profile/extensions/session-bridge.ts";
+import { jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
 import { isString } from "../profile/extensions/lib/runtime-values.ts";
 import { createSessionSdkFixture } from "./helpers/session-sdk-fixture.ts";
+
+function parseRecord(text: string): JsonObject {
+  const parsed = jsonObjectOf(parseJsonValue(text));
+  assert.ok(parsed);
+  return parsed;
+}
 
 type Deferred = { promise: Promise<void>; resolve(): void };
 
@@ -45,7 +52,7 @@ const model: Model<Api> = {
   id: "admission",
   name: "admission",
   // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
-  api: "admission-test-api" as Api,
+  api: "admission-test-api",
   provider: "admission-test",
   baseUrl: "http://127.0.0.1.invalid",
   reasoning: false,
@@ -134,7 +141,9 @@ async function targetFixture(
   });
   await loader.reload();
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify("admission-test", async () => ({ type: "api_key", key: "inert" }));
+  await credentials.modify("admission-test", () =>
+    Promise.resolve({ type: "api_key", key: "inert" }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     modelsStore: new InMemoryModelsStore(),
@@ -204,7 +213,7 @@ test("concurrent idle managed sends admit once, then steer in order", async () =
       assert.match(text, /"effective_mode": "steer"/);
       assert.doesNotMatch(text, /effectiveMode/);
       assert.deepEqual(
-        Object.keys(JSON.parse(text)).filter((key) => /[A-Z]/.test(key)),
+        Object.keys(parseRecord(text)).filter((key) => /[A-Z]/.test(key)),
         [],
       );
     }
@@ -245,7 +254,11 @@ test("busy managed sends acknowledge immediately without turn serialization", as
     ]);
     const acknowledged = await Promise.race([
       sends.then(() => true),
-      new Promise<false>((resolve) => setTimeout(() => resolve(false), 100)),
+      new Promise<false>((resolve) =>
+        setTimeout(() => {
+          resolve(false);
+        }, 100),
+      ),
     ]);
     assert.equal(acknowledged, true);
     release.resolve();
@@ -266,13 +279,19 @@ test("mailbox startup admission delivers sequential writes without claim timeout
   let callback: (() => void) | undefined;
   const dependencies: LiveSessionBridgeDependencies = {
     mailboxPath: (sessionId) => join(root, "mailboxes", sessionId),
-    publishLiveState: async () => undefined,
-    removeOwnedLiveState: async () => undefined,
+    publishLiveState: () => Promise.resolve(undefined),
+    removeOwnedLiveState: () => Promise.resolve(undefined),
     watchMailbox: async (_directory, signal, onJsonFile) => {
       callback = onJsonFile;
-      await new Promise<void>((resolve) =>
-        signal.addEventListener("abort", () => resolve(), { once: true }),
-      );
+      await new Promise<void>((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+      });
     },
   };
   const barrier: ExtensionFactory = (pi) => {

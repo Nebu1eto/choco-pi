@@ -136,7 +136,9 @@ describe("stream normalization", () => {
       { type: "text", text: "Hello", textSignature: SIG_B },
     ]);
   });
+});
 
+describe("stream normalization of signatures and tool calls", () => {
   it("starts a new block instead of overwriting a different signature", async () => {
     const { result } = await replay([
       sseEvent({ candidates: [{ content: { parts: [{ text: "a", thoughtSignature: SIG_A }] } }] }),
@@ -197,7 +199,9 @@ describe("stream normalization", () => {
     assert.notEqual(first.id, second.id);
     assert.deepEqual(trailing, { type: "text", text: "", textSignature: SIG_B });
   });
+});
 
+describe("stream normalization of tool-call ids, usage and bare chunks", () => {
   it("keeps backend tool-call ids for Claude and generates valid unique ones when absent or duplicated", async () => {
     const { result } = await replay(
       [
@@ -248,8 +252,9 @@ describe("stream normalization", () => {
     assert.equal(result.usage.cacheRead, 400);
     assert.equal(result.usage.reasoning, 50);
     assert.equal(result.usage.totalTokens, 1060);
-    const close = (actual: number, expected: number) =>
+    const close = (actual: number, expected: number) => {
       assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
+    };
     close(result.usage.cost.input, 600 / 1e6);
     close(result.usage.cost.output, 120 / 1e6);
     close(result.usage.cost.cacheRead, 200 / 1e6);
@@ -262,7 +267,9 @@ describe("stream normalization", () => {
     ]);
     assert.deepEqual(result.content, [{ type: "text", text: "bare" }]);
   });
+});
 
+describe("stream normalization failures", () => {
   for (const [name, data] of [
     ["non-JSON data", "{not json"],
     ["an object with neither response nor error", '{"foo":1}'],

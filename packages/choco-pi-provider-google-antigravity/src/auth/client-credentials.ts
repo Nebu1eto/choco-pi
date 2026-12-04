@@ -10,6 +10,7 @@ import {
   readAntigravityConfig,
   type AntigravityConfigFile,
 } from "../config.ts";
+import { nonEmptyText } from "../text.ts";
 
 export type ClientCredentialSource = "env" | "config" | "agy";
 
@@ -94,10 +95,10 @@ export async function findAgyBinary(
   env: EnvLookup,
   config: AntigravityConfigFile | undefined,
 ): Promise<string | undefined> {
-  const explicit = env[ENV_AGY_PATH]?.trim() || config?.agy_path;
+  const explicit = nonEmptyText(env[ENV_AGY_PATH]?.trim()) ?? config?.agy_path;
   if (explicit) return (await isExecutable(explicit)) ? explicit : undefined;
   const names = process.platform === "win32" ? ["agy.exe", "agy.cmd"] : ["agy"];
-  for (const dir of (env["PATH"] ?? "").split(path.delimiter)) {
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
     if (!dir) continue;
     for (const name of names) {
       const candidate = path.join(dir, name);

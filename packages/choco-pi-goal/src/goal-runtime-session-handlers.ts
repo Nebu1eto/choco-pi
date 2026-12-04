@@ -55,171 +55,206 @@ function resolveAdoptionSignal(): AdoptionSignal | undefined {
   return isAdoptionSignal(found) ? found : undefined;
 }
 
-export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContext) {
-  const {
-    runtimeState,
-    stateController,
-    continuation,
-    goalAccounting,
-    recoveryRuntime,
-    status,
-    resetErrorRecovery,
-  } = deps;
+type Deps = GoalRuntimeSessionHandlerContext;
 
-  const schedulePostCompactContinuationFallback = (
-    ctx: ExtensionContext,
-    options: { clearHostOverflowRecovery: boolean },
-  ): void => {
-    const fallbackOptions = {
-      turnIndex: runtimeState.currentTurnIndex,
-      agentRunSequence: runtimeState.agentRunSequence,
-    };
-    continuation.maybeContinueAfterPostCompactFallback(
-      ctx,
-      options.clearHostOverflowRecovery
-        ? {
-            ...fallbackOptions,
-            prepareContinuation: () => clearHostOverflowRecoveryForContinuation(deps, ctx),
-          }
-        : fallbackOptions,
-    );
+function schedulePostCompactContinuationFallback(
+  deps: Deps,
+  ctx: ExtensionContext,
+  options: { clearHostOverflowRecovery: boolean },
+): void {
+  const fallbackOptions = {
+    turnIndex: deps.runtimeState.currentTurnIndex,
+    agentRunSequence: deps.runtimeState.agentRunSequence,
   };
+  deps.continuation.maybeContinueAfterPostCompactFallback(
+    ctx,
+    options.clearHostOverflowRecovery
+      ? {
+          ...fallbackOptions,
+          prepareContinuation: () => clearHostOverflowRecoveryForContinuation(deps, ctx),
+        }
+      : fallbackOptions,
+  );
+}
 
-  const afterCompaction = (ctx: ExtensionContext, willRetry: boolean): void => {
-    if (runStaleQueuedWorkPlan(runtimeState.staleQueuedWorkGuard.planSessionCompact(), ctx, deps)) {
-      return;
-    }
+function settleCompactedGoal(deps: Deps, ctx: ExtensionContext): boolean {
+  const { runtimeState, stateController } = deps;
+  const activeGoal = stateController.getGoal();
+  if (activeGoal?.status === "active") {
+    deps.continuation.clearContinuationStateFor(activeGoal.goalId);
+  }
+  stateController.flushGoalPersistence("runtime");
+  const wasRecoveringFromHostOverflow = recoveryPhaseBlocksContinuation(
+    runtimeState.recoveryState.phase,
+  );
+  deps.recoveryRuntime.onSessionCompact();
+  deps.status.refreshUi(ctx);
+  return wasRecoveringFromHostOverflow;
+}
 
-    const activeGoal = stateController.getGoal();
-    if (activeGoal?.status === "active") {
-      continuation.clearContinuationStateFor(activeGoal.goalId);
-    }
-    stateController.flushGoalPersistence("runtime");
-    const wasRecoveringFromHostOverflow = recoveryPhaseBlocksContinuation(
-      runtimeState.recoveryState.phase,
-    );
-    recoveryRuntime.onSessionCompact();
-    status.refreshUi(ctx);
-    if (willRetry) {
-      schedulePostCompactContinuationFallback(ctx, {
-        clearHostOverflowRecovery: wasRecoveringFromHostOverflow,
-      });
-      continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
-      return;
-    }
-    if (
-      recoveryPhaseBlocksContinuation(runtimeState.recoveryState.phase) &&
-      wasRecoveringFromHostOverflow
-    ) {
-      schedulePostCompactContinuationFallback(ctx, { clearHostOverflowRecovery: true });
-      continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
-      return;
-    }
-    continuation.requestCompactionContext(ctx, { deferUntilIdle: false });
-  };
+function requestPostCompactionWork(
+  deps: Deps,
+  ctx: ExtensionContext,
+  willRetry: boolean,
+  wasRecoveringFromHostOverflow: boolean,
+): void {
+  const { continuation } = deps;
+  if (willRetry) {
+    schedulePostCompactContinuationFallback(deps, ctx, {
+      clearHostOverflowRecovery: wasRecoveringFromHostOverflow,
+    });
+    continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
+    return;
+  }
+  if (
+    recoveryPhaseBlocksContinuation(deps.runtimeState.recoveryState.phase) &&
+    wasRecoveringFromHostOverflow
+  ) {
+    schedulePostCompactContinuationFallback(deps, ctx, { clearHostOverflowRecovery: true });
+    continuation.requestCompactionContext(ctx, { deferUntilIdle: true });
+    return;
+  }
+  continuation.requestCompactionContext(ctx, { deferUntilIdle: false });
+}
 
-  let adoptionSubscription: { readonly sessionId: string; readonly stop: () => void } | undefined;
-  const handledEntryIds = new Set<string>();
+function afterCompaction(deps: Deps, ctx: ExtensionContext, willRetry: boolean): void {
+  if (
+    runStaleQueuedWorkPlan(deps.runtimeState.staleQueuedWorkGuard.planSessionCompact(), ctx, deps)
+  ) {
+    return;
+  }
+  const wasRecoveringFromHostOverflow = settleCompactedGoal(deps, ctx);
+  requestPostCompactionWork(deps, ctx, willRetry, wasRecoveringFromHostOverflow);
+}
 
-  const afterCompactionOnce = (entryId: string, ctx: ExtensionContext, willRetry: boolean) => {
-    if (handledEntryIds.has(entryId)) return;
-    handledEntryIds.add(entryId);
-    afterCompaction(ctx, willRetry);
-  };
+class AdoptionRelay {
+  private readonly deps: Deps;
+  private subscription: { readonly sessionId: string; readonly stop: () => void } | undefined;
+  private readonly handledEntryIds = new Set<string>();
 
-  const stopAdoptionRelay = (): void => {
-    const current = adoptionSubscription;
-    adoptionSubscription = undefined;
-    handledEntryIds.clear();
+  constructor(deps: Deps) {
+    this.deps = deps;
+  }
+
+  private afterCompactionOnce(entryId: string, ctx: ExtensionContext, willRetry: boolean): void {
+    if (this.handledEntryIds.has(entryId)) return;
+    this.handledEntryIds.add(entryId);
+    afterCompaction(this.deps, ctx, willRetry);
+  }
+
+  stop(): void {
+    const current = this.subscription;
+    this.subscription = undefined;
+    this.handledEntryIds.clear();
     current?.stop();
-  };
+  }
 
-  const startAdoptionRelay = (ctx: ExtensionContext): void => {
-    stopAdoptionRelay();
+  start(ctx: ExtensionContext): void {
+    this.stop();
     const signal = resolveAdoptionSignal();
     if (signal === undefined) return;
     const sessionId = ctx.sessionManager.getSessionId();
     const listener: AdoptionListener = (notice, noticeCtx) => {
-      if (adoptionSubscription?.sessionId !== sessionId) return;
+      if (this.subscription?.sessionId !== sessionId) return;
       if (!isAdoptionNotice(notice) || notice.sessionId !== sessionId) return;
       if (notice.route === "recovered") return;
-      afterCompactionOnce(notice.committedEntryId, noticeCtx, false);
+      this.afterCompactionOnce(notice.committedEntryId, noticeCtx, false);
     };
     const unsubscribe = signal.subscribe(listener);
     if (!isUnsubscribe(unsubscribe)) return;
-    adoptionSubscription = { sessionId, stop: () => unsubscribe() };
-  };
+    this.subscription = {
+      sessionId,
+      stop: () => {
+        unsubscribe();
+      },
+    };
+  }
 
+  onSessionCompact(event: SessionCompactEvent, ctx: ExtensionContext): void {
+    if (this.subscription === undefined) afterCompaction(this.deps, ctx, event.willRetry);
+    else this.afterCompactionOnce(event.compactionEntry.id, ctx, event.willRetry);
+  }
+}
+
+function reloadSessionGoal(deps: Deps, ctx: ExtensionContext): void {
+  deps.continuation.clearPostCompactContinuationFallback();
+  deps.continuation.clearCompactionContext();
+  deps.providerLimitAutoResume.clear();
+  deps.runtimeState.userInputs.clear();
+  deps.stateController.reloadFromSession(ctx);
+  deps.goalAccounting.beginAccounting();
+}
+
+function prepareForCompaction(deps: Deps, ctx: ExtensionContext): void {
+  if (
+    runStaleQueuedWorkPlan(
+      deps.runtimeState.staleQueuedWorkGuard.planSessionBeforeCompact(),
+      ctx,
+      deps,
+    )
+  ) {
+    return;
+  }
+
+  deps.goalAccounting.accountProgress(ctx);
+  deps.stateController.flushGoalPersistence("runtime");
+}
+
+function shutdownSessionGoal(deps: Deps, ctx: ExtensionContext): void {
+  const { continuation } = deps;
+  continuation.clearPostCompactContinuationFallback();
+  continuation.clearCompactionContext();
+  deps.providerLimitAutoResume.clear();
+  continuation.clearPassthroughContinuationInput();
+  continuation.clearContinuationTimer();
+  applyStaleQueuedWorkEffects(
+    deps.runtimeState.staleQueuedWorkGuard.planSessionShutdown().effects,
+    ctx,
+    deps,
+  );
+
+  deps.goalAccounting.accountProgress(ctx);
+  deps.stateController.flushGoalPersistence("runtime");
+  if (hasPendingRecoveryAttention(deps)) {
+    pauseForPendingRecoveryShutdown(ctx, deps);
+  } else {
+    deps.resetErrorRecovery();
+  }
+  deps.status.stopStatusRefresh();
+}
+
+export function createSessionEventHandlers(deps: GoalRuntimeSessionHandlerContext) {
+  const adoptionRelay = new AdoptionRelay(deps);
   let sessionGeneration = 0;
 
   return {
     onSessionStart: (async (event, ctx) => {
       const generation = ++sessionGeneration;
       const isCurrent = (): boolean => generation === sessionGeneration;
-      startAdoptionRelay(ctx);
-      continuation.clearPostCompactContinuationFallback();
-      continuation.clearCompactionContext();
-      deps.providerLimitAutoResume.clear();
-      runtimeState.userInputs.clear();
-      stateController.reloadFromSession(ctx);
-      goalAccounting.beginAccounting();
+      adoptionRelay.start(ctx);
+      reloadSessionGoal(deps, ctx);
       if (await confirmPausedGoalResume(deps, event, ctx, isCurrent)) return;
       if (!isCurrent()) return;
-      continuation.maybeContinue(ctx);
+      deps.continuation.maybeContinue(ctx);
     }) satisfies ExtensionHandler<SessionStartEvent>,
 
-    onSessionTree: (async (_event, ctx) => {
-      continuation.clearPostCompactContinuationFallback();
-      continuation.clearCompactionContext();
-      deps.providerLimitAutoResume.clear();
-      runtimeState.userInputs.clear();
-      stateController.reloadFromSession(ctx);
-      goalAccounting.beginAccounting();
-      continuation.maybeContinue(ctx);
+    onSessionTree: ((_event, ctx) => {
+      reloadSessionGoal(deps, ctx);
+      deps.continuation.maybeContinue(ctx);
     }) satisfies ExtensionHandler<SessionTreeEvent>,
 
-    onSessionBeforeCompact: (async (_event, ctx) => {
-      if (
-        runStaleQueuedWorkPlan(
-          runtimeState.staleQueuedWorkGuard.planSessionBeforeCompact(),
-          ctx,
-          deps,
-        )
-      ) {
-        return;
-      }
-
-      goalAccounting.accountProgress(ctx);
-      stateController.flushGoalPersistence("runtime");
+    onSessionBeforeCompact: ((_event, ctx) => {
+      prepareForCompaction(deps, ctx);
     }) satisfies ExtensionHandler<SessionBeforeCompactEvent>,
 
-    onSessionCompact: (async (event, ctx) => {
-      if (adoptionSubscription === undefined) afterCompaction(ctx, event.willRetry);
-      else afterCompactionOnce(event.compactionEntry.id, ctx, event.willRetry);
+    onSessionCompact: ((event, ctx) => {
+      adoptionRelay.onSessionCompact(event, ctx);
     }) satisfies ExtensionHandler<SessionCompactEvent>,
 
-    onSessionShutdown: (async (_event, ctx) => {
+    onSessionShutdown: ((_event, ctx) => {
       sessionGeneration++;
-      stopAdoptionRelay();
-      continuation.clearPostCompactContinuationFallback();
-      continuation.clearCompactionContext();
-      deps.providerLimitAutoResume.clear();
-      continuation.clearPassthroughContinuationInput();
-      continuation.clearContinuationTimer();
-      applyStaleQueuedWorkEffects(
-        runtimeState.staleQueuedWorkGuard.planSessionShutdown().effects,
-        ctx,
-        deps,
-      );
-
-      goalAccounting.accountProgress(ctx);
-      stateController.flushGoalPersistence("runtime");
-      if (hasPendingRecoveryAttention(deps)) {
-        pauseForPendingRecoveryShutdown(ctx, deps);
-      } else {
-        resetErrorRecovery();
-      }
-      status.stopStatusRefresh();
+      adoptionRelay.stop();
+      shutdownSessionGoal(deps, ctx);
     }) satisfies ExtensionHandler<SessionShutdownEvent>,
   };
 }

@@ -54,29 +54,40 @@ export async function maybeAutoOpen(pane: DiffPaneController, session: Session):
   if (session.autoHinted && dockBlocker(pane, session) !== undefined) return;
   session.autoCheck = "running";
   try {
-    for (;;) {
-      resetToSessionSource(pane, session);
-      const store = ensureStore(pane, session);
-      await store.refreshNow();
-      if (!autoEligible(pane, session)) return;
-      const state = store.getState();
-      const changed =
-        state.kind === "ready" &&
-        state.snapshot.source.kind === "session" &&
-        state.snapshot.files.length + state.snapshot.omittedFiles > 0;
-      if (changed) {
-        const later = dockBlocker(pane, session);
-        const result: OpenResult =
-          later === undefined
-            ? openPane(pane, session, { announce: false, overlay: false })
-            : { opened: false, reason: later };
-        if (!result.opened) autoHint(pane, session, result.reason);
-        return;
-      }
-      if (!rearmCheck(pane, session)) return;
-    }
+    await checkUntilSettled(pane, session);
   } finally {
     session.autoCheck = "idle";
+  }
+}
+
+function hasSessionChanges(state: ReturnType<ReturnType<typeof ensureStore>["getState"]>): boolean {
+  return (
+    state.kind === "ready" &&
+    state.snapshot.source.kind === "session" &&
+    state.snapshot.files.length + state.snapshot.omittedFiles > 0
+  );
+}
+
+function autoOpenChanged(pane: DiffPaneController, session: Session): void {
+  const later = dockBlocker(pane, session);
+  const result: OpenResult =
+    later === undefined
+      ? openPane(pane, session, { announce: false, overlay: false })
+      : { opened: false, reason: later };
+  if (!result.opened) autoHint(pane, session, result.reason);
+}
+
+async function checkUntilSettled(pane: DiffPaneController, session: Session): Promise<void> {
+  for (;;) {
+    resetToSessionSource(pane, session);
+    const store = ensureStore(pane, session);
+    await store.refreshNow();
+    if (!autoEligible(pane, session)) return;
+    if (hasSessionChanges(store.getState())) {
+      autoOpenChanged(pane, session);
+      return;
+    }
+    if (!rearmCheck(pane, session)) return;
   }
 }
 
@@ -89,9 +100,9 @@ export function rearmCheck(pane: DiffPaneController, session: Session): boolean 
 export function autoOpenInBackground(pane: DiffPaneController): void {
   const session = pane.current;
   if (!session) return;
-  void maybeAutoOpen(pane, session).catch((error: RuntimeValue) =>
-    autoOpenFailed(pane, session, error),
-  );
+  void maybeAutoOpen(pane, session).catch((cause: unknown) => {
+    autoOpenFailed(pane, session, cause);
+  });
 }
 
 export function paneFailed(

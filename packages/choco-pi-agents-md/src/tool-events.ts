@@ -47,8 +47,12 @@ function isHostObject(value: HostBoundaryValue): value is HostToolInput {
   );
 }
 
+function isHostArray(value: HostBoundaryValue): value is HostBoundaryValue[] {
+  return Array.isArray(value);
+}
+
 function parseCodeModeDetails(value: HostBoundaryValue): CodeModeDetails | undefined {
-  if (!isHostObject(value) || value.codeMode !== true || !Array.isArray(value.traces)) {
+  if (!isHostObject(value) || value.codeMode !== true || !isHostArray(value.traces)) {
     return undefined;
   }
   return { codeMode: true, traces: value.traces };
@@ -59,7 +63,7 @@ function parseCompletedCodeModeTrace(value: HostBoundaryValue): CompletedCodeMod
     return undefined;
   }
   if (!isHostObject(value.input) || !isHostObject(value.result)) return undefined;
-  if (!Array.isArray(value.result.content)) return undefined;
+  if (!isHostArray(value.result.content)) return undefined;
   return {
     name: value.name,
     input: value.input,
@@ -85,12 +89,12 @@ export interface DiscoveryToolResultEvent {
 
 function parseDiscoveryToolInput(input: HostToolInput): DiscoveryToolInput {
   const parsed: DiscoveryToolInput = {};
-  const pathValue = input["path"];
-  const workdirValue = input["workdir"];
-  const cwdValue = input["cwd"];
-  const workingDirectoryValue = input["working_directory"];
-  const commandValue = input["command"];
-  const cmdValue = input["cmd"];
+  const pathValue = input.path;
+  const workdirValue = input.workdir;
+  const cwdValue = input.cwd;
+  const workingDirectoryValue = input.working_directory;
+  const commandValue = input.command;
+  const cmdValue = input.cmd;
 
   if (isStringValue(pathValue)) parsed.path = pathValue;
   if (isStringValue(workdirValue)) parsed.workdir = workdirValue;

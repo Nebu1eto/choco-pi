@@ -8,6 +8,7 @@ import { writeFile, mkdir } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { CredentialResolutionError } from "./credential-source.ts";
+import { isStringValue, nonEmptyString } from "./value-guards.ts";
 import {
   DEFAULT_DATALAB_TIMEOUT_MS,
   isDatalabApiAvailable,
@@ -57,48 +58,41 @@ function isNumber(value: ConfigValue | undefined): value is number {
   return Object.prototype.toString.call(value) === "[object Number]";
 }
 
-function primitiveString(value: ConfigValue | undefined): string | undefined {
-  return Object.prototype.toString.call(value) === "[object String]" && Object(value) !== value
-    ? String(value)
-    : undefined;
+function descriptorString(descriptor: PropertyDescriptor | undefined): string | undefined {
+  return isStringValue(descriptor?.value) ? descriptor.value : undefined;
+}
+
+function positiveFiniteNumber(value: ConfigValue | undefined): number | undefined {
+  return isNumber(value) && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function isPdfProvider(value: ConfigValue | undefined): value is PDFProvider {
+  return value === "auto" || value === "datalab" || value === "unpdf";
+}
+
+function isDatalabMode(value: ConfigValue | undefined): value is DatalabMode {
+  return value === "fast" || value === "balanced" || value === "accurate";
 }
 
 export function loadPDFConfig(): PDFConfig {
   const root: ConfigObject = getCachedWebSearchConfig();
   const pdf: ConfigObject = isConfigObject(root.pdf) ? root.pdf : {};
-  const enabled = pdf.enabled !== false;
-  const configured = pdf.maxSizeMB;
-  const normalized =
-    isNumber(configured) && Number.isFinite(configured) && configured > 0
-      ? Math.min(configured, MAX_PDF_MAX_SIZE_MB)
-      : DEFAULT_PDF_MAX_SIZE_MB;
-  const configuredMaxPages = pdf.maxPages;
-  const maxPages =
-    isNumber(configuredMaxPages) && Number.isFinite(configuredMaxPages) && configuredMaxPages > 0
-      ? Math.max(1, Math.floor(configuredMaxPages))
-      : DEFAULT_MAX_PAGES;
-
-  const provider: PDFProvider =
-    pdf.provider === "auto" || pdf.provider === "datalab" || pdf.provider === "unpdf"
-      ? pdf.provider
-      : "auto";
-  const datalabMode: DatalabMode =
-    pdf.datalabMode === "fast" || pdf.datalabMode === "balanced" || pdf.datalabMode === "accurate"
-      ? pdf.datalabMode
-      : normalizeDatalabMode(process.env.DATALAB_MODE);
-  const configuredTimeout = pdf.datalabTimeoutMs;
-  const datalabTimeoutMs =
-    isNumber(configuredTimeout) && Number.isFinite(configuredTimeout) && configuredTimeout > 0
-      ? Math.min(configuredTimeout, MAX_DATALAB_TIMEOUT_MS)
-      : DEFAULT_DATALAB_TIMEOUT_MS;
-
+  const maxSizeMB = positiveFiniteNumber(pdf.maxSizeMB);
+  const maxPages = positiveFiniteNumber(pdf.maxPages);
+  const datalabTimeoutMs = positiveFiniteNumber(pdf.datalabTimeoutMs);
   return {
-    enabled,
-    maxSizeMB: normalized,
-    maxPages,
-    provider,
-    datalabMode,
-    datalabTimeoutMs,
+    enabled: pdf.enabled !== false,
+    maxSizeMB:
+      maxSizeMB === undefined ? DEFAULT_PDF_MAX_SIZE_MB : Math.min(maxSizeMB, MAX_PDF_MAX_SIZE_MB),
+    maxPages: maxPages === undefined ? DEFAULT_MAX_PAGES : Math.max(1, Math.floor(maxPages)),
+    provider: isPdfProvider(pdf.provider) ? pdf.provider : "auto",
+    datalabMode: isDatalabMode(pdf.datalabMode)
+      ? pdf.datalabMode
+      : normalizeDatalabMode(process.env.DATALAB_MODE),
+    datalabTimeoutMs:
+      datalabTimeoutMs === undefined
+        ? DEFAULT_DATALAB_TIMEOUT_MS
+        : Math.min(datalabTimeoutMs, MAX_DATALAB_TIMEOUT_MS),
   };
 }
 
@@ -111,12 +105,97 @@ async function getUnpdf() {
   }
 
   const [unpdf, pdfjs] = await Promise.all([import("unpdf"), import("unpdf/pdfjs")]);
-  // SAFETY: unpdf/pdfjs exposes VerbosityLevel at runtime although its declaration omits that re-export.
-  const { VerbosityLevel } = pdfjs as typeof pdfjs & {
-    VerbosityLevel: { ERRORS: number };
-  };
+  return { getDocumentProxy: unpdf.getDocumentProxy, VerbosityLevel: pdfjs.VerbosityLevel };
+}
 
-  return { getDocumentProxy: unpdf.getDocumentProxy, VerbosityLevel };
+type MarkdownResultInput = Parameters<typeof writeMarkdownResult>[0];
+type PdfMarkdownBody = Omit<MarkdownResultInput, "outputDir" | "filename" | "url">;
+type PdfDocument = Awaited<ReturnType<Awaited<ReturnType<typeof getUnpdf>>["getDocumentProxy"]>>;
+
+function effectiveMaxPages(requested: number | undefined, configured: number): number {
+  if (requested === undefined) return configured;
+  return Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : DEFAULT_MAX_PAGES;
+}
+
+async function extractDatalabBody(
+  buffer: ArrayBuffer,
+  pdfConfig: PDFConfig,
+  maxPages: number,
+  title: string,
+  signal: AbortSignal | undefined,
+): Promise<PdfMarkdownBody | undefined> {
+  if (pdfConfig.provider === "unpdf") return undefined;
+  try {
+    if (!isDatalabApiAvailable()) return undefined;
+    const datalabOptions: Parameters<typeof extractPDFViaDatalab>[1] = {
+      maxPages,
+      title,
+      mode: pdfConfig.datalabMode,
+      timeoutMs: pdfConfig.datalabTimeoutMs,
+    };
+    if (signal) datalabOptions.signal = signal;
+    const converted = await extractPDFViaDatalab(buffer, datalabOptions);
+    return { markdownBody: converted.markdown, title, pages: converted.pages };
+  } catch (cause) {
+    if (shouldRethrowExtractionError(cause, signal)) throw cause;
+    return undefined;
+  }
+}
+
+type PdfMetadataInfo = Awaited<ReturnType<PdfDocument["getMetadata"]>>["info"];
+
+function metadataString(info: PdfMetadataInfo | undefined, key: string): string | undefined {
+  return descriptorString(info ? Object.getOwnPropertyDescriptor(info, key) : undefined);
+}
+
+async function readPageTexts(
+  pdf: PdfDocument,
+  pageCount: number,
+): Promise<Array<{ pageNum: number; text: string }>> {
+  const pages: Array<{ pageNum: number; text: string }> = [];
+  for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const textContent = await page.getTextContent();
+    const text = textContent.items
+      .map((item) => ("str" in item ? item.str : ""))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text) pages.push({ pageNum, text });
+  }
+  return pages;
+}
+
+function joinPageTexts(pages: Array<{ pageNum: number; text: string }>): string {
+  return pages
+    .map((page, index) =>
+      index === 0 ? page.text : `\n<!-- Page ${page.pageNum} -->\n\n${page.text}`,
+    )
+    .join("\n");
+}
+
+async function extractUnpdfBody(
+  buffer: ArrayBuffer,
+  maxPages: number,
+  urlTitle: string,
+): Promise<PdfMarkdownBody> {
+  const { getDocumentProxy, VerbosityLevel } = await getUnpdf();
+  const pdf = await getDocumentProxy(new Uint8Array(buffer), {
+    verbosity: VerbosityLevel.ERRORS,
+  });
+  const metadataInfo = (await pdf.getMetadata()).info;
+  const metaTitle = metadataString(metadataInfo, "Title");
+  const metaAuthor = metadataString(metadataInfo, "Author");
+  const pagesToExtract = Math.min(pdf.numPages, maxPages);
+  const pages = await readPageTexts(pdf, pagesToExtract);
+  return {
+    markdownBody: joinPageTexts(pages),
+    title: nonEmptyString(metaTitle?.trim()) ?? urlTitle,
+    pages: pdf.numPages,
+    metaAuthor,
+    truncated: pdf.numPages > maxPages,
+    pagesToExtract,
+  };
 }
 
 export async function extractPDFToMarkdown(
@@ -125,96 +204,13 @@ export async function extractPDFToMarkdown(
   options: PDFExtractOptions = {},
 ): Promise<PDFExtractResult> {
   const { maxPages, outputDir = DEFAULT_OUTPUT_DIR, filename, signal } = options;
-
   const pdfConfig = loadPDFConfig();
-  const safeMaxPages =
-    maxPages === undefined
-      ? pdfConfig.maxPages
-      : Number.isFinite(maxPages)
-        ? Math.max(1, Math.floor(maxPages))
-        : DEFAULT_MAX_PAGES;
+  const safeMaxPages = effectiveMaxPages(maxPages, pdfConfig.maxPages);
   const urlTitle = extractTitleFromURL(url);
-  const provider = pdfConfig.provider;
-
-  if (provider === "auto" || provider === "datalab") {
-    try {
-      if (isDatalabApiAvailable()) {
-        const datalabOptions: Parameters<typeof extractPDFViaDatalab>[1] = {
-          maxPages: safeMaxPages,
-          title: urlTitle,
-          mode: pdfConfig.datalabMode,
-          timeoutMs: pdfConfig.datalabTimeoutMs,
-        };
-        if (signal) datalabOptions.signal = signal;
-        const result = await extractPDFViaDatalab(buffer, datalabOptions);
-        return writeMarkdownResult({
-          markdownBody: result.markdown,
-          title: urlTitle,
-          pages: result.pages,
-          outputDir,
-          filename,
-          url,
-        });
-      }
-    } catch (err) {
-      if (shouldRethrowExtractionError(err, signal)) throw err;
-    }
-  }
-
-  const { getDocumentProxy, VerbosityLevel } = await getUnpdf();
-  const pdf = await getDocumentProxy(new Uint8Array(buffer), {
-    verbosity: VerbosityLevel.ERRORS,
-  });
-  const metadata = await pdf.getMetadata();
-  const metadataInfo = metadata.info;
-  const metaTitleValue = metadataInfo
-    ? Object.getOwnPropertyDescriptor(metadataInfo, "Title")?.value
-    : undefined;
-  const metaAuthorValue = metadataInfo
-    ? Object.getOwnPropertyDescriptor(metadataInfo, "Author")?.value
-    : undefined;
-  const metaTitle = primitiveString(metaTitleValue);
-  const metaAuthor = primitiveString(metaAuthorValue);
-  const title = metaTitle?.trim() || urlTitle;
-  const pagesToExtract = Math.min(pdf.numPages, safeMaxPages);
-  const truncated = pdf.numPages > safeMaxPages;
-  const pages: { pageNum: number; text: string }[] = [];
-
-  for (let i = 1; i <= pagesToExtract; i++) {
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-    const pageText = textContent.items
-      .map((item) => ("str" in item ? item.str : ""))
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    if (pageText) {
-      pages.push({ pageNum: i, text: pageText });
-    }
-  }
-
-  const bodyLines: string[] = [];
-  for (let i = 0; i < pages.length; i++) {
-    if (i > 0) {
-      bodyLines.push("");
-      bodyLines.push(`<!-- Page ${pages[i].pageNum} -->`);
-      bodyLines.push("");
-    }
-    bodyLines.push(pages[i].text);
-  }
-
-  return writeMarkdownResult({
-    markdownBody: bodyLines.join("\n"),
-    title,
-    pages: pdf.numPages,
-    outputDir,
-    filename,
-    url,
-    metaAuthor,
-    truncated,
-    pagesToExtract,
-  });
+  const body =
+    (await extractDatalabBody(buffer, pdfConfig, safeMaxPages, urlTitle, signal)) ??
+    (await extractUnpdfBody(buffer, safeMaxPages, urlTitle));
+  return writeMarkdownResult({ ...body, outputDir, filename, url });
 }
 
 async function writeMarkdownResult(options: {
@@ -251,7 +247,8 @@ async function writeMarkdownResult(options: {
   }
 
   const content = lines.join("\n");
-  const outputFilename = options.filename || sanitizeFilename(options.title) + ".md";
+  const outputFilename =
+    nonEmptyString(options.filename) ?? sanitizeFilename(options.title) + ".md";
   const outputPath = join(options.outputDir, outputFilename);
 
   await mkdir(options.outputDir, { recursive: true });
@@ -280,7 +277,7 @@ function extractTitleFromURL(url: string): string {
     let filename = basename(pathname, ".pdf");
 
     if (urlObj.hostname.includes("arxiv.org")) {
-      const match = pathname.match(/\/(?:pdf|abs)\/(\d+\.\d+)/);
+      const match = /\/(?:pdf|abs)\/(\d+\.\d+)/.exec(pathname);
       if (match) {
         filename = `arxiv-${match[1]}`;
       }

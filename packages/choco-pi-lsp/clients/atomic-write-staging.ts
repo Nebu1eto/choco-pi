@@ -27,9 +27,52 @@ export interface AtomicStageSweepResult {
   truncated: boolean;
 }
 
+interface StagingSweepOptions {
+  maxEntries: number;
+  isPidAlive: (pid: number) => boolean;
+}
+
+async function removeStaleStagingEntry(
+  directory: string,
+  entry: fs.Dirent,
+  options: StagingSweepOptions,
+  result: AtomicStageSweepResult,
+): Promise<void> {
+  if (!entry.isFile()) return;
+  const pid = stageOwnerPidFromName(entry.name);
+  if (pid === undefined) return;
+  if (pid === process.pid || options.isPidAlive(pid)) {
+    result.liveSkipped++;
+    return;
+  }
+  try {
+    await fs.promises.rm(path.join(directory, entry.name), { force: true });
+    result.removed++;
+  } catch {}
+}
+
+async function sweepStagingDirectory(
+  directory: string,
+  handle: fs.Dir,
+  options: StagingSweepOptions,
+  result: AtomicStageSweepResult,
+): Promise<void> {
+  let reachedEntryCap = true;
+  for (let i = 0; i < options.maxEntries; i++) {
+    const entry = await handle.read();
+    if (entry === null) {
+      reachedEntryCap = false;
+      break;
+    }
+    result.scanned++;
+    await removeStaleStagingEntry(directory, entry, options, result);
+  }
+  result.truncated ||= reachedEntryCap;
+}
+
 export async function sweepOwnStagingFiles(
   directories: readonly string[],
-  options: { maxEntries: number; isPidAlive: (pid: number) => boolean },
+  options: StagingSweepOptions,
 ): Promise<AtomicStageSweepResult> {
   const uniqueDirectories = [...new Set(directories)].filter(Boolean);
   const result: AtomicStageSweepResult = {
@@ -47,27 +90,7 @@ export async function sweepOwnStagingFiles(
       continue;
     }
     try {
-      let reachedEntryCap = true;
-      for (let i = 0; i < options.maxEntries; i++) {
-        const entry = await handle.read();
-        if (entry === null) {
-          reachedEntryCap = false;
-          break;
-        }
-        result.scanned++;
-        if (!entry.isFile()) continue;
-        const pid = stageOwnerPidFromName(entry.name);
-        if (pid === undefined) continue;
-        if (pid === process.pid || options.isPidAlive(pid)) {
-          result.liveSkipped++;
-          continue;
-        }
-        try {
-          await fs.promises.rm(path.join(directory, entry.name), { force: true });
-          result.removed++;
-        } catch {}
-      }
-      result.truncated ||= reachedEntryCap;
+      await sweepStagingDirectory(directory, handle, options, result);
     } catch {
     } finally {
       await handle.close().catch(() => {});

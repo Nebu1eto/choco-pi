@@ -1,0 +1,1136 @@
+exports[`web_search rejects missing queries and unsupported direct actions 1`] = `
+{
+  "params": {},
+  "observed": {
+    "text": "Error: No query provided. Use 'query' or 'queries' parameter.",
+    "details": {
+      "error": "No query provided"
+    },
+    "collapsed": "[toolErrorBg] <error>No query provided</error>",
+    "expanded": "<error>No query provided</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search rejects missing queries and unsupported direct actions 2`] = `
+{
+  "params": {
+    "queries": []
+  },
+  "observed": {
+    "text": "Error: No query provided. Use 'query' or 'queries' parameter.",
+    "details": {
+      "error": "No query provided"
+    },
+    "collapsed": "[toolErrorBg] <error>No query provided</error>",
+    "expanded": "<error>No query provided</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search rejects missing queries and unsupported direct actions 3`] = `
+{
+  "params": {
+    "query": "  "
+  },
+  "observed": {
+    "text": "Error: No query provided. Use 'query' or 'queries' parameter.",
+    "details": {
+      "error": "No query provided"
+    },
+    "collapsed": "[toolErrorBg] <error>No query provided</error>",
+    "expanded": "<error>No query provided</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search rejects missing queries and unsupported direct actions 4`] = `
+{
+  "params": {
+    "url": "https://example.com/"
+  },
+  "observed": {
+    "text": "Error: This search action requires unified search core.",
+    "details": {
+      "error": "Direct search action requires unified search core"
+    },
+    "collapsed": "[toolErrorBg] <error>Direct search action requires unified search core</error>",
+    "expanded": "<error>Direct search action requires unified search core</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search rejects missing queries and unsupported direct actions 5`] = `
+{
+  "params": {
+    "action": "open_page",
+    "url": "https://example.com/"
+  },
+  "observed": {
+    "text": "Error: This search action requires unified search core.",
+    "details": {
+      "error": "Direct search action requires unified search core"
+    },
+    "collapsed": "[toolErrorBg] <error>Direct search action requires unified search core</error>",
+    "expanded": "<error>Direct search action requires unified search core</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders call summaries 1`] = `
+{
+  "args": {},
+  "rendered": "<toolTitle><b>search </b></toolTitle><error>(no query)</error>"
+}
+`;
+
+exports[`web_search renders call summaries 2`] = `
+{
+  "args": {
+    "queries": []
+  },
+  "rendered": "<toolTitle><b>search </b></toolTitle><error>(no query)</error>"
+}
+`;
+
+exports[`web_search renders call summaries 3`] = `
+{
+  "args": {
+    "query": "short"
+  },
+  "rendered": "<toolTitle><b>search </b></toolTitle><accent>\\"short\\"</accent>"
+}
+`;
+
+exports[`web_search renders call summaries 4`] = `
+{
+  "args": {
+    "query": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+  },
+  "rendered": "<toolTitle><b>search </b></toolTitle><accent>\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...\\"</accent>"
+}
+`;
+
+exports[`web_search renders call summaries 5`] = `
+{
+  "args": {
+    "queries": [
+      "one",
+      "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt",
+      "three",
+      "four",
+      "five",
+      "six",
+      "seven"
+    ]
+  },
+  "rendered": "<toolTitle><b>search </b></toolTitle><accent>7 queries</accent>\\n<muted>  \\"one\\"</muted>\\n<muted>  \\"ttttttttttttttttttttttttttttttttttttttttttttttt...\\"</muted>\\n<muted>  \\"three\\"</muted>\\n<muted>  \\"four\\"</muted>\\n<muted>  \\"five\\"</muted>\\n<muted>  ... and 2 more</muted>"
+}
+`;
+
+exports[`web_search renders call summaries 6`] = `
+{
+  "args": {
+    "queries": [
+      "a",
+      "b"
+    ],
+    "query": "ignored"
+  },
+  "rendered": "<toolTitle><b>search </b></toolTitle><accent>2 queries</accent>\\n<muted>  \\"a\\"</muted>\\n<muted>  \\"b\\"</muted>"
+}
+`;
+
+exports[`web_search renders progress and error details 1`] = `
+{
+  "details": {
+    "phase": "generating-summary",
+    "progress": 1
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "phase": "generating-summary",
+      "progress": 1
+    },
+    "collapsed": " <success>undefined/undefined queries, 0 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>undefined/undefined queries, 0 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>summarizing search results...</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 2`] = `
+{
+  "details": {
+    "phase": "search",
+    "progress": 0.33,
+    "currentQuery": "short q"
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "phase": "search",
+      "progress": 0.33,
+      "currentQuery": "short q"
+    },
+    "collapsed": " <success>undefined/undefined queries, 0 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>undefined/undefined queries, 0 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>[███░░░░░░░] short q</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 3`] = `
+{
+  "details": {
+    "phase": "search",
+    "progress": 1,
+    "currentQuery": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "phase": "search",
+      "progress": 1,
+      "currentQuery": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "collapsed": " <success>undefined/undefined queries, 0 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>undefined/undefined queries, 0 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>[██████████] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 4`] = `
+{
+  "details": {},
+  "observed": {
+    "text": "body",
+    "details": {},
+    "collapsed": " <success>undefined/undefined queries, 0 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>undefined/undefined queries, 0 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 5`] = `
+{
+  "details": {
+    "phase": "custom"
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "phase": "custom"
+    },
+    "collapsed": " <success>undefined/undefined queries, 0 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>undefined/undefined queries, 0 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>[░░░░░░░░░░] custom</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 6`] = `
+{
+  "details": {
+    "error": "boom"
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "error": "boom"
+    },
+    "collapsed": "[toolErrorBg] <error>boom</error>",
+    "expanded": "<error>boom</error>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 7`] = `
+{
+  "details": {
+    "error": "cancelled search",
+    "cancelled": true,
+    "cancelReason": "user",
+    "browserConnected": false,
+    "lastHeartbeatAgeMs": 4200,
+    "queryCount": 3,
+    "cancelledQueries": [
+      {
+        "query": "q1",
+        "provider": "exa",
+        "error": null,
+        "resultCount": 1
+      },
+      {
+        "query": "q2",
+        "provider": null,
+        "error": "bad",
+        "resultCount": 0
+      }
+    ],
+    "extraLines": [
+      "a",
+      "b",
+      "c"
+    ]
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "error": "cancelled search",
+      "cancelled": true,
+      "cancelReason": "user",
+      "browserConnected": false,
+      "lastHeartbeatAgeMs": 4200,
+      "queryCount": 3,
+      "cancelledQueries": [
+        {
+          "query": "q1",
+          "provider": "exa",
+          "error": null,
+          "resultCount": 1
+        },
+        {
+          "query": "q2",
+          "provider": null,
+          "error": "bad",
+          "resultCount": 0
+        }
+      ],
+      "extraLines": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    "collapsed": "[toolErrorBg] <error>cancelled search</error>\\n[toolErrorBg] <dim>2/3 queries completed; 1 errored; browser never connected.</dim>\\n[toolErrorBg] <muted>... (16 more lines, 18 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>cancelled search</error>\\n<toolOutput></toolOutput>\\n<toolOutput>Diagnostics:</toolOutput>\\n<toolOutput>  cancel reason   : user</toolOutput>\\n<toolOutput>  browser         : never connected</toolOutput>\\n<toolOutput>  last heartbeat  : 4s ago</toolOutput>\\n<toolOutput>  queries started : 3</toolOutput>\\n<toolOutput>  queries done    : 2</toolOutput>\\n<toolOutput>  queries errored : 1</toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Per-query results (gathered before cancel):</toolOutput>\\n<toolOutput>  [ok]  \\"q1\\" (exa) — 1 source</toolOutput>\\n<toolOutput>  [err] \\"q2\\" — bad</toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  a</toolOutput>\\n<toolOutput>  b</toolOutput>\\n<toolOutput>  c</toolOutput>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 8`] = `
+{
+  "details": {
+    "error": "partial",
+    "extraLines": [
+      "only extra"
+    ],
+    "browserConnected": true,
+    "cancelReason": "timeout"
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "error": "partial",
+      "extraLines": [
+        "only extra"
+      ],
+      "browserConnected": true,
+      "cancelReason": "timeout"
+    },
+    "collapsed": "[toolErrorBg] <error>partial</error>\\n[toolErrorBg] <dim>reason: timeout.</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>partial</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  only extra</toolOutput>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders progress and error details 9`] = `
+{
+  "details": {
+    "cancelled": true,
+    "queryCount": 1,
+    "totalResults": 2
+  },
+  "observed": {
+    "text": "body",
+    "details": {
+      "cancelled": true,
+      "queryCount": 1,
+      "totalResults": 2
+    },
+    "collapsed": " <success>2 sources</success>\\n <dim>body</dim>",
+    "expanded": "<success>2 sources</success>\\n<dim>body</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 1`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 3
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 3
+    },
+    "collapsed": " <success>3 sources</success>\\n <dim>Bold first line</dim>\\n <muted>\\n ... (4 more lines, 6 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3 sources</success>\\n<dim>[ref]</dim>\\n<dim># Heading</dim>\\n<dim>---</dim>\\n<dim>**Bold** first line</dim>\\n<dim>second line</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 10`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "fetchId": "f2"
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "fetchId": "f2"
+    },
+    "collapsed": " <success>1 sources</success><muted> (content ready)</muted>\\n <muted>\\n ... (1 more lines, 2 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success><muted> (content ready)</muted>\\n<dim></dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 11`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "fetchId": "f2"
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "fetchId": "f2"
+    },
+    "collapsed": " <success>1 sources</success><muted> (content ready)</muted>\\n <dim>plain\\n wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww...</di\\n m>\\n <muted>\\n ... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success><muted> (content ready)</muted>\\n<dim>plain\\nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nwwwwwwwwww</dim>\\n<dim>more</dim>\\n<dim>lines</dim>\\n<dim>here</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 12`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "fetchId": "f2"
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "fetchId": "f2"
+    },
+    "collapsed": " <success>1 sources</success><muted> (content ready)</muted>\\n <dim>line 0</dim>\\n <muted>\\n ... (29 more lines, 31 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success><muted> (content ready)</muted>\\n<dim>line 0</dim>\\n<dim>line 1</dim>\\n<dim>line 2</dim>\\n<dim>line 3</dim>\\n<dim>line 4</dim>\\n<dim>line 5</dim>\\n<dim>line 6</dim>\\n<dim>line 7</dim>\\n<dim>line 8</dim>\\n<dim>line 9</dim>\\n<dim>line 10</dim>\\n<dim>line 11</dim>\\n<dim>line 12</dim>\\n<dim>line 13</dim>\\n<dim>line 14</dim>\\n<dim>line 15</dim>\\n<dim>line 16</dim>\\n<dim>line 17</dim>\\n<dim>line 18</dim>\\n<dim>line 19</dim>\\n<dim>line 20</dim>\\n<dim>line 21</dim>\\n<dim>line 22</dim>\\n<dim>line 23</dim>\\n<dim>line 24</dim>\\n<dim>line 25</dim>\\n<dim>line 26</dim>\\n<dim>line 27</dim>\\n<dim>line 28</dim>\\n<dim>line 29</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 13`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "summary": {
+      "text": "line one\\nline two",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "summary": {
+        "text": "line one\\nline two",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>1 sources</success>\\n <dim>line one\\n line two</dim>\\n <muted>\\n ... (6 more lines, 8 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n  line one\\n  line two\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 14`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "summary": {
+      "text": "line one\\nline two",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "summary": {
+        "text": "line one\\nline two",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>1 sources</success>\\n <dim>line one\\n line two</dim>\\n <muted>\\n ... (6 more lines, 8 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n  line one\\n  line two\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 15`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "summary": {
+      "text": "line one\\nline two",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "summary": {
+        "text": "line one\\nline two",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>1 sources</success>\\n <dim>line one\\n line two</dim>\\n <muted>\\n ... (6 more lines, 8 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n  line one\\n  line two\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 16`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "summary": {
+      "text": "line one\\nline two",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "summary": {
+        "text": "line one\\nline two",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>1 sources</success>\\n <dim>line one\\n line two</dim>\\n <muted>\\n ... (6 more lines, 8 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n  line one\\n  line two\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 17`] = `
+{
+  "details": {
+    "queryCount": 3,
+    "successfulQueries": 3,
+    "summary": {
+      "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+      "workflow": "auto-summary",
+      "model": null,
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": true,
+      "fallbackReason": "deadline"
+    }
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 3,
+      "successfulQueries": 3,
+      "summary": {
+        "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "workflow": "auto-summary",
+        "model": null,
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": true,
+        "fallbackReason": "deadline"
+      }
+    },
+    "collapsed": " <success>3/3 queries, 0 sources</success>\\n <dim>sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\n ssss...</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3/3 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\nssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\nssssssssss\\n\\n<dim>  model=deterministic · duration=5ms · tokens~9 · fallback=true · reason=deadline</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 18`] = `
+{
+  "details": {
+    "queryCount": 3,
+    "successfulQueries": 3,
+    "summary": {
+      "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+      "workflow": "auto-summary",
+      "model": null,
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": true,
+      "fallbackReason": "deadline"
+    }
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 3,
+      "successfulQueries": 3,
+      "summary": {
+        "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "workflow": "auto-summary",
+        "model": null,
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": true,
+        "fallbackReason": "deadline"
+      }
+    },
+    "collapsed": " <success>3/3 queries, 0 sources</success>\\n <dim>sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\n ssss...</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3/3 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\nssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\nssssssssss\\n\\n<dim>  model=deterministic · duration=5ms · tokens~9 · fallback=true · reason=deadline</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 19`] = `
+{
+  "details": {
+    "queryCount": 3,
+    "successfulQueries": 3,
+    "summary": {
+      "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+      "workflow": "auto-summary",
+      "model": null,
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": true,
+      "fallbackReason": "deadline"
+    }
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 3,
+      "successfulQueries": 3,
+      "summary": {
+        "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "workflow": "auto-summary",
+        "model": null,
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": true,
+        "fallbackReason": "deadline"
+      }
+    },
+    "collapsed": " <success>3/3 queries, 0 sources</success>\\n <dim>sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\n ssss...</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3/3 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\nssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\nssssssssss\\n\\n<dim>  model=deterministic · duration=5ms · tokens~9 · fallback=true · reason=deadline</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 2`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 3
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 3
+    },
+    "collapsed": " <success>3 sources</success>\\n <muted>\\n ... (1 more lines, 2 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3 sources</success>\\n<dim></dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 20`] = `
+{
+  "details": {
+    "queryCount": 3,
+    "successfulQueries": 3,
+    "summary": {
+      "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+      "workflow": "auto-summary",
+      "model": null,
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": true,
+      "fallbackReason": "deadline"
+    }
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 3,
+      "successfulQueries": 3,
+      "summary": {
+        "text": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "workflow": "auto-summary",
+        "model": null,
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": true,
+        "fallbackReason": "deadline"
+      }
+    },
+    "collapsed": " <success>3/3 queries, 0 sources</success>\\n <dim>sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\n ssss...</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3/3 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\nssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\\nssssssssss\\n\\n<dim>  model=deterministic · duration=5ms · tokens~9 · fallback=true · reason=deadline</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 21`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "summary": {
+      "text": "   ",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 2,
+      "summary": {
+        "text": "   ",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>undefined/2 queries, 0 sources</success>\\n <dim>Bold first line</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>undefined/2 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 22`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "summary": {
+      "text": "   ",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 2,
+      "summary": {
+        "text": "   ",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>undefined/2 queries, 0 sources</success>\\n <muted>\\n ... (6 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>undefined/2 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 23`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "summary": {
+      "text": "   ",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 2,
+      "summary": {
+        "text": "   ",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>undefined/2 queries, 0 sources</success>\\n <dim>plain\\n wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww...</di\\n m>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>undefined/2 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 24`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "summary": {
+      "text": "   ",
+      "workflow": "auto-summary",
+      "model": "provider/model",
+      "durationMs": 5,
+      "tokenEstimate": 9,
+      "fallbackUsed": false
+    }
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 2,
+      "summary": {
+        "text": "   ",
+        "workflow": "auto-summary",
+        "model": "provider/model",
+        "durationMs": 5,
+        "tokenEstimate": 9,
+        "fallbackUsed": false
+      }
+    },
+    "collapsed": " <success>undefined/2 queries, 0 sources</success>\\n <dim>line 0</dim>\\n <muted>\\n ... (5 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>undefined/2 queries, 0 sources</success>\\n\\n<accent>── Summary ────────────────────────────────────────────</accent>\\n\\n\\n\\n<dim>  model=provider/model · duration=5ms · tokens~9 · fallback=false</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 3`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 3
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 3
+    },
+    "collapsed": " <success>3 sources</success>\\n <dim>plain\\n wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww...</di\\n m>\\n <muted>\\n ... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3 sources</success>\\n<dim>plain\\nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nwwwwwwwwww</dim>\\n<dim>more</dim>\\n<dim>lines</dim>\\n<dim>here</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 4`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 3
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 3
+    },
+    "collapsed": " <success>3 sources</success>\\n <dim>line 0</dim>\\n <muted>\\n ... (29 more lines, 31 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>3 sources</success>\\n<dim>line 0</dim>\\n<dim>line 1</dim>\\n<dim>line 2</dim>\\n<dim>line 3</dim>\\n<dim>line 4</dim>\\n<dim>line 5</dim>\\n<dim>line 6</dim>\\n<dim>line 7</dim>\\n<dim>line 8</dim>\\n<dim>line 9</dim>\\n<dim>line 10</dim>\\n<dim>line 11</dim>\\n<dim>line 12</dim>\\n<dim>line 13</dim>\\n<dim>line 14</dim>\\n<dim>line 15</dim>\\n<dim>line 16</dim>\\n<dim>line 17</dim>\\n<dim>line 18</dim>\\n<dim>line 19</dim>\\n<dim>line 20</dim>\\n<dim>line 21</dim>\\n<dim>line 22</dim>\\n<dim>line 23</dim>\\n<dim>line 24</dim>\\n<dim>line 25</dim>\\n<dim>line 26</dim>\\n<dim>line 27</dim>\\n<dim>line 28</dim>\\n<dim>line 29</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 5`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "successfulQueries": 1,
+    "totalResults": 4,
+    "fetchId": "f1",
+    "fetchUrls": [
+      "https://u0.test/",
+      "https://u1.test/pppppppppp",
+      "https://u2.test/pppppppppppppppppppp",
+      "https://u3.test/pppppppppppppppppppppppppppppp",
+      "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+      "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    ]
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 2,
+      "successfulQueries": 1,
+      "totalResults": 4,
+      "fetchId": "f1",
+      "fetchUrls": [
+        "https://u0.test/",
+        "https://u1.test/pppppppppp",
+        "https://u2.test/pppppppppppppppppppp",
+        "https://u3.test/pppppppppppppppppppppppppppppp",
+        "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+        "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+        "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      ]
+    },
+    "collapsed": " <success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n <dim>Bold first line</dim>\\n <muted>\\n ... (11 more lines, 13 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n<dim>[ref]</dim>\\n<dim># Heading</dim>\\n<dim>---</dim>\\n<dim>**Bold** first line</dim>\\n<dim>second line</dim>\\n<muted>Fetching:</muted>\\n<dim>  https://u0.test/</dim>\\n<dim>  https://u1.test/pppppppppp</dim>\\n<dim>  https://u2.test/pppppppppppppppppppp</dim>\\n<dim>  https://u3.test/pppppppppppppppppppppppppppppp</dim>\\n<dim>  https://u4.test/pppppppppppppppppppppppppppppppppppppppp</dim>\\n<dim>  ... and 2 more</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 6`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "successfulQueries": 1,
+    "totalResults": 4,
+    "fetchId": "f1",
+    "fetchUrls": [
+      "https://u0.test/",
+      "https://u1.test/pppppppppp",
+      "https://u2.test/pppppppppppppppppppp",
+      "https://u3.test/pppppppppppppppppppppppppppppp",
+      "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+      "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    ]
+  },
+  "text": "",
+  "observed": {
+    "text": "",
+    "details": {
+      "queryCount": 2,
+      "successfulQueries": 1,
+      "totalResults": 4,
+      "fetchId": "f1",
+      "fetchUrls": [
+        "https://u0.test/",
+        "https://u1.test/pppppppppp",
+        "https://u2.test/pppppppppppppppppppp",
+        "https://u3.test/pppppppppppppppppppppppppppppp",
+        "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+        "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+        "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      ]
+    },
+    "collapsed": " <success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n <muted>\\n ... (8 more lines, 9 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n<dim></dim>\\n<muted>Fetching:</muted>\\n<dim>  https://u0.test/</dim>\\n<dim>  https://u1.test/pppppppppp</dim>\\n<dim>  https://u2.test/pppppppppppppppppppp</dim>\\n<dim>  https://u3.test/pppppppppppppppppppppppppppppp</dim>\\n<dim>  https://u4.test/pppppppppppppppppppppppppppppppppppppppp</dim>\\n<dim>  ... and 2 more</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 7`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "successfulQueries": 1,
+    "totalResults": 4,
+    "fetchId": "f1",
+    "fetchUrls": [
+      "https://u0.test/",
+      "https://u1.test/pppppppppp",
+      "https://u2.test/pppppppppppppppppppp",
+      "https://u3.test/pppppppppppppppppppppppppppppp",
+      "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+      "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    ]
+  },
+  "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+  "observed": {
+    "text": "plain wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nmore\\nlines\\nhere",
+    "details": {
+      "queryCount": 2,
+      "successfulQueries": 1,
+      "totalResults": 4,
+      "fetchId": "f1",
+      "fetchUrls": [
+        "https://u0.test/",
+        "https://u1.test/pppppppppp",
+        "https://u2.test/pppppppppppppppppppp",
+        "https://u3.test/pppppppppppppppppppppppppppppp",
+        "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+        "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+        "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      ]
+    },
+    "collapsed": " <success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n <dim>plain\\n wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww...</di\\n m>\\n <muted>\\n ... (10 more lines, 12 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n<dim>plain\\nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\\nwwwwwwwwww</dim>\\n<dim>more</dim>\\n<dim>lines</dim>\\n<dim>here</dim>\\n<muted>Fetching:</muted>\\n<dim>  https://u0.test/</dim>\\n<dim>  https://u1.test/pppppppppp</dim>\\n<dim>  https://u2.test/pppppppppppppppppppp</dim>\\n<dim>  https://u3.test/pppppppppppppppppppppppppppppp</dim>\\n<dim>  https://u4.test/pppppppppppppppppppppppppppppppppppppppp</dim>\\n<dim>  ... and 2 more</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 8`] = `
+{
+  "details": {
+    "queryCount": 2,
+    "successfulQueries": 1,
+    "totalResults": 4,
+    "fetchId": "f1",
+    "fetchUrls": [
+      "https://u0.test/",
+      "https://u1.test/pppppppppp",
+      "https://u2.test/pppppppppppppppppppp",
+      "https://u3.test/pppppppppppppppppppppppppppppp",
+      "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+      "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    ]
+  },
+  "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+  "observed": {
+    "text": "line 0\\nline 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29",
+    "details": {
+      "queryCount": 2,
+      "successfulQueries": 1,
+      "totalResults": 4,
+      "fetchId": "f1",
+      "fetchUrls": [
+        "https://u0.test/",
+        "https://u1.test/pppppppppp",
+        "https://u2.test/pppppppppppppppppppp",
+        "https://u3.test/pppppppppppppppppppppppppppppp",
+        "https://u4.test/pppppppppppppppppppppppppppppppppppppppp",
+        "https://u5.test/pppppppppppppppppppppppppppppppppppppppppppppppppp",
+        "https://u6.test/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+      ]
+    },
+    "collapsed": " <success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n <dim>line 0</dim>\\n <muted>\\n ... (36 more lines, 38 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1/2 queries, 4 sources</success><muted> (fetching 7 URLs)</muted>\\n<dim>line 0</dim>\\n<dim>line 1</dim>\\n<dim>line 2</dim>\\n<dim>line 3</dim>\\n<dim>line 4</dim>\\n<dim>line 5</dim>\\n<dim>line 6</dim>\\n<dim>line 7</dim>\\n<dim>line 8</dim>\\n<dim>line 9</dim>\\n<dim>line 10</dim>\\n<dim>line 11</dim>\\n<dim>line 12</dim>\\n<dim>line 13</dim>\\n<dim>line 14</dim>\\n<dim>line 15</dim>\\n<dim>line 16</dim>\\n<dim>line 17</dim>\\n<dim>line 18</dim>\\n<dim>line 19</dim>\\n<dim>line 20</dim>\\n<dim>line 21</dim>\\n<dim>line 22</dim>\\n<dim>line 23</dim>\\n<dim>line 24</dim>\\n<dim>line 25</dim>\\n<dim>line 26</dim>\\n<dim>line 27</dim>\\n<dim>line 28</dim>\\n<dim>line 29</dim>\\n<muted>Fetching:</muted>\\n<dim>  https://u0.test/</dim>\\n<dim>  https://u1.test/pppppppppp</dim>\\n<dim>  https://u2.test/pppppppppppppppppppp</dim>\\n<dim>  https://u3.test/pppppppppppppppppppppppppppppp</dim>\\n<dim>  https://u4.test/pppppppppppppppppppppppppppppppppppppppp</dim>\\n<dim>  ... and 2 more</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;
+
+exports[`web_search renders success summaries and previews 9`] = `
+{
+  "details": {
+    "queryCount": 1,
+    "totalResults": 1,
+    "fetchId": "f2"
+  },
+  "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+  "observed": {
+    "text": "[ref]\\n# Heading\\n---\\n**Bold** first line\\nsecond line",
+    "details": {
+      "queryCount": 1,
+      "totalResults": 1,
+      "fetchId": "f2"
+    },
+    "collapsed": " <success>1 sources</success><muted> (content ready)</muted>\\n <dim>Bold first line</dim>\\n <muted>\\n ... (4 more lines, 6 total, ctrl+o to expand)</muted>",
+    "expanded": "<success>1 sources</success><muted> (content ready)</muted>\\n<dim>[ref]</dim>\\n<dim># Heading</dim>\\n<dim>---</dim>\\n<dim>**Bold** first line</dim>\\n<dim>second line</dim>",
+    "partial": "<accent>[░░░░░░░░░░] searching</accent>"
+  }
+}
+`;

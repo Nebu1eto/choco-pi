@@ -193,7 +193,7 @@ test("nested backticks: a quoted example of the block is ambiguous and inline fe
   const parsed = parsedValue(parseReviewBlock(block("choco-pi-review", withInlineFence)));
   assert.equal(parsed.findings[0].reproduction, inline);
 
-  const innerFence = `${"````"}choco-pi-verdict\n{\n${FENCE}\n}\n${"````"}`;
+  const innerFence = `\`\`\`\`choco-pi-verdict\n{\n${FENCE}\n}\n\`\`\`\``;
   assert.equal(parseVerdictBlock(innerFence).status, "invalid");
 });
 

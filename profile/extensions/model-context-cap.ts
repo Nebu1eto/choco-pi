@@ -1,4 +1,5 @@
-import { isJsonRecord, isNumber, type RuntimeValue } from "./lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonData } from "@choco-pi/shared/json";
+import { isRuntimeRecord, isNumber, type RuntimeValue } from "./lib/runtime-values.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -60,7 +61,10 @@ let servesChildSession = false;
 const REAPPLY_DELAYS_MS = [2_000, 5_000, 10_000, 17_000];
 const pendingReapplies = new Set<NodeJS.Timeout>();
 
-function modelKey(model: Model<Api>): string {
+type ModelIdentity = Pick<Model<Api>, "id" | "provider">;
+type CappedModel = Pick<Model<Api>, "contextWindow" | "id" | "provider">;
+
+function modelKey(model: ModelIdentity): string {
   return `${model.provider}/${model.id}`;
 }
 
@@ -73,15 +77,14 @@ async function readHostReserve(cwd: string): Promise<number> {
     join(cwd, ".pi", "settings.json"),
     join(getAgentDir(), "settings.json"),
   ]) {
-    let settings: RuntimeValue;
+    let settings: JsonData;
     try {
-      settings = JSON.parse(await readFile(settingsPath, "utf8"));
+      settings = parseJsonValue(await readFile(settingsPath, "utf8"));
     } catch {
       continue;
     }
-    if (!isJsonRecord(settings)) continue;
-    const compaction = settings.compaction;
-    if (!isJsonRecord(compaction)) continue;
+    const compaction = jsonObjectOf(jsonObjectOf(settings)?.compaction);
+    if (compaction === undefined) continue;
     const reserve = nonNegativeInteger(compaction.reserveTokens);
     if (reserve !== undefined) return reserve;
   }
@@ -107,7 +110,7 @@ async function readPresets(): Promise<void> {
 }
 
 export function resolvePolicy(
-  model: Model<Api>,
+  model: ModelIdentity,
   nativeWindow: number,
   settings: ContextCapSettings,
 ): ResolvedContextPolicy {
@@ -143,7 +146,7 @@ interface AdoptionSignal {
 }
 
 function isAdoptionSignal<T>(value: T): value is T & AdoptionSignal {
-  return isJsonRecord(value) && value.version === 1 && value.adoptReady instanceof Function;
+  return isRuntimeRecord(value) && value.version === 1 && value.adoptReady instanceof Function;
 }
 
 export function routeToBackgroundAdoption(
@@ -155,11 +158,11 @@ export function routeToBackgroundAdoption(
     BACKGROUND_ADOPTION_SIGNAL,
   )?.value;
   if (!isAdoptionSignal(found)) return false;
-  return found.adoptReady(ctx.sessionManager.getSessionId(), ctx, onSettled) === true;
+  return found.adoptReady(ctx.sessionManager.getSessionId(), ctx, onSettled);
 }
 
-function cappedModels(ctx: ExtensionContext, extra?: Model<Api>): Model<Api>[] {
-  const models = ctx.modelRegistry.getAll();
+function cappedModels(ctx: ExtensionContext, extra?: Model<Api>): CappedModel[] {
+  const models: CappedModel[] = ctx.modelRegistry.getAll();
   for (const candidate of [ctx.model, extra]) {
     if (candidate && !models.includes(candidate)) models.push(candidate);
   }
@@ -189,7 +192,7 @@ function applyPolicies(
 }
 
 function restoreNativeWindows(ctx: ExtensionContext): void {
-  let models: Model<Api>[];
+  let models: CappedModel[];
   try {
     models = cappedModels(ctx);
   } catch (error) {

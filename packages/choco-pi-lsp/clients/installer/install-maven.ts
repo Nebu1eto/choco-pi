@@ -1,3 +1,4 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomicAsync } from "../atomic-write.ts";
@@ -35,8 +36,7 @@ export async function installMavenTool(tool: ToolDefinition): Promise<string | u
   try {
     jarBuffer = await httpsGet(url);
   } catch (err) {
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    logSessionStart(`maven-install ${tool.id}: download failed: ${(err as Error).message}`);
+    logSessionStart(`maven-install ${tool.id}: download failed: ${errorMessage(err)}`);
     return undefined;
   }
 
@@ -66,8 +66,7 @@ export async function installMavenTool(tool: ToolDefinition): Promise<string | u
     debugLog(`[maven] installed ${tool.name} → ${launcherPath}`);
     return launcherPath;
   } catch (err) {
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    logSessionStart(`maven-install ${tool.id}: install failed: ${(err as Error).message}`);
+    logSessionStart(`maven-install ${tool.id}: install failed: ${errorMessage(err)}`);
     return undefined;
   }
 }

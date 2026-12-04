@@ -1,4 +1,5 @@
-import { propertiesWhen, type RuntimeValue } from "../../lib/runtime-values.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
+import { propertiesWhen } from "../../lib/runtime-values.ts";
 import type { SlashCommand } from "@earendil-works/pi-tui";
 import { REVIEW_CHAT_THINKING_LEVELS, type ReviewChatContext } from "../core/ask.ts";
 import { refresh } from "./review-view-actions.ts";
@@ -91,7 +92,9 @@ export function openChat(ctx: ReviewContext): void {
       });
       void ctx.chat
         .prepare(ctx.options.reviewRoot)
-        .then(() => refreshChatCommands(ctx))
+        .then(() => {
+          refreshChatCommands(ctx);
+        })
         .catch(() => undefined);
     }
     ctx.chatOpen = true;
@@ -173,36 +176,58 @@ export async function handleChatCommand(
   }
 }
 
+const LOCAL_CHAT_COMMAND = /^\/(model|effort|reload|quit|exit)(?:\s+(.*))?$/;
+
+function localChatCommandKind(name: string | undefined): "model" | "effort" | "reload" {
+  if (name === "model") return "model";
+  return name === "effort" ? "effort" : "reload";
+}
+
+function runLocalChatCommand(
+  ctx: ReviewContext,
+  name: string | undefined,
+  argument: string | undefined,
+): void {
+  ctx.chatInput.setText("");
+  if (name === "quit" || name === "exit") {
+    leave(ctx);
+    return;
+  }
+  void handleChatCommand(ctx, localChatCommandKind(name), argument?.trim() ?? "");
+}
+
+function runSessionChatCommand(
+  ctx: ReviewContext,
+  chat: NonNullable<ReviewContext["chat"]>,
+  prompt: string,
+  name: string | undefined,
+): void {
+  if (!chat.commands().some((info) => info.name === name)) {
+    ctx.chatInput.setText(prompt);
+    notify(ctx, `/${name} is not available in the review chat.`, "warning");
+    ctx.tui.requestRender();
+    return;
+  }
+  ctx.chatInput.setText("");
+  ctx.tui.requestRender();
+  void chat.runCommand(prompt, ctx.options.reviewRoot).catch((cause: unknown) => {
+    notify(ctx, errorMessage(cause), "error");
+    ctx.tui.requestRender();
+  });
+}
+
 export function submitChat(ctx: ReviewContext, question: string): void {
   const prompt = question.trim();
   ctx.chatInput.remember(question);
   if (!ctx.chat || prompt.length === 0) return;
-  const command = prompt.match(/^\/(model|effort|reload|quit|exit)(?:\s+(.*))?$/);
+  const command = LOCAL_CHAT_COMMAND.exec(prompt);
   if (command) {
-    ctx.chatInput.setText("");
-    if (command[1] === "quit" || command[1] === "exit") {
-      leave(ctx);
-      return;
-    }
-    const kind = command[1] === "model" ? "model" : command[1] === "effort" ? "effort" : "reload";
-    void handleChatCommand(ctx, kind, command[2]?.trim() ?? "");
+    runLocalChatCommand(ctx, command[1], command[2]);
     return;
   }
-  const sessionCommand = prompt.match(/^\/(\S+)(?:\s|$)/);
+  const sessionCommand = /^\/(\S+)(?:\s|$)/.exec(prompt);
   if (sessionCommand) {
-    const name = sessionCommand[1]!;
-    if (!ctx.chat.commands().some((info) => info.name === name)) {
-      ctx.chatInput.setText(prompt);
-      notify(ctx, `/${name} is not available in the review chat.`, "warning");
-      ctx.tui.requestRender();
-      return;
-    }
-    ctx.chatInput.setText("");
-    ctx.tui.requestRender();
-    void ctx.chat.runCommand(prompt, ctx.options.reviewRoot).catch((error: RuntimeValue) => {
-      notify(ctx, error instanceof Error ? error.message : String(error), "error");
-      ctx.tui.requestRender();
-    });
+    runSessionChatCommand(ctx, ctx.chat, prompt, sessionCommand[1]);
     return;
   }
   if (ctx.chat.pending) return;
@@ -215,8 +240,8 @@ export function submitChat(ctx: ReviewContext, question: string): void {
   ctx.chatInput.setText("");
   ctx.tui.requestRender();
   try {
-    void ctx.chat.ask(prompt, context).catch((error: RuntimeValue) => {
-      notify(ctx, error instanceof Error ? error.message : String(error), "error");
+    void ctx.chat.ask(prompt, context).catch((cause: unknown) => {
+      notify(ctx, errorMessage(cause), "error");
       ctx.tui.requestRender();
     });
   } catch (error) {

@@ -83,8 +83,8 @@ test("production prompt reflects the real no-shell no-edit permission filter", (
     usage: `await tools.${name}({})`,
     deferLoading: !["apply_patch", "exec_command", "write_stdin", "view_image"].includes(name),
     kind: "function",
-    async invoke() {
-      return undefined;
+    invoke() {
+      return Promise.resolve(undefined);
     },
   }));
   const scoped = scopeCodeModeToolsToSessionPermissions(definitions, new Set(["read", "exec"]));

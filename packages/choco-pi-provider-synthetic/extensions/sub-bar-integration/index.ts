@@ -115,11 +115,11 @@ export function registerSubBarIntegration(pi: ExtensionAPI): void {
     subCoreReady = true;
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     currentProvider = ctx.model?.provider;
   });
 
-  pi.on("model_select", async (_event, ctx) => {
+  pi.on("model_select", (_event, ctx) => {
     currentProvider = ctx.model?.provider;
 
     if (subCoreReady && isSynthetic()) {

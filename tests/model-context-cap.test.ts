@@ -1,11 +1,21 @@
-import { isJsonRecord, reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import {
+  defaultExtensionUIContext,
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  modelRegistryOf,
+  modelRegistryWith,
+  type LoadedHandler,
+} from "./helpers/host-fixtures.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   default as modelContextCap,
@@ -56,19 +66,19 @@ function model(contextWindow: number): Model<Api> {
 }
 
 function overThresholdContext(options: { model: Model<Api>; onCompact: () => void }) {
-  return {
+  return makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: options.model,
-    modelRegistry: { getAll: () => [options.model] },
+    modelRegistry: modelRegistryOf(() => [options.model]),
     getContextUsage: () => ({
       tokens: 550_001,
       contextWindow: 600_000,
       percent: 91.7,
     }),
     compact: options.onCompact,
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
 }
 
 test("standard presets cap a one-million-token model at 600K and compact at 450K", () => {
@@ -122,31 +132,33 @@ test("a context-cap.json left in a project is ignored without a notice", async (
       },
     },
     async (cwd) => {
-      const handlers = registerCap();
+      const handlers = await registerCap();
       const activeModel = model(1_000_000);
       const notices: [string, string][] = [];
       let tokens = 0;
       let compactionRequests = 0;
-      const context = {
+      const context = makeExtensionContext({
         cwd,
-        sessionManager: { getSessionId: () => "root-session" },
+        sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
         model: activeModel,
-        modelRegistry: { getAll: () => [activeModel] },
+        modelRegistry: modelRegistryOf(() => [activeModel]),
         getContextUsage: () => ({ tokens, contextWindow: 600_000, percent: 0 }),
         compact: () => {
           compactionRequests++;
         },
-        ui: {
-          notify: (message: string, level: string) => notices.push([message, level]),
-        },
-      };
+        ui: makeExtensionUIContext({
+          notify: (message, level = "info") => {
+            notices.push([message, level]);
+          },
+        }),
+      });
       await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
       assert.equal(activeModel.contextWindow, 600_000);
       tokens = 500_001;
       await handlers.get("agent_settled")?.({ type: "agent_settled" }, context);
       assert.equal(compactionRequests, 1, "the preset 450K point, not the 500K override, applies");
       assert.deepEqual(notices, []);
-      handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+      void handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
     },
   );
 });
@@ -154,23 +166,23 @@ test("a context-cap.json left in a project is ignored without a notice", async (
 test("changing a preset re-applies the cap without a restart", async (t) => {
   await resetPresets();
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const activeModel = model(1_000_000);
   let registryModel = activeModel;
   let tokens = 0;
   let compactionRequests = 0;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: activeModel,
-    modelRegistry: { getAll: () => [registryModel] },
+    modelRegistry: modelRegistryOf(() => [registryModel]),
     getContextUsage: () => ({ tokens, contextWindow: 600_000, percent: 0 }),
     compact: (options: { onComplete?: () => void }) => {
       compactionRequests++;
       options.onComplete?.();
     },
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   assert.equal(activeModel.contextWindow, 600_000);
 
@@ -188,7 +200,7 @@ test("changing a preset re-applies the cap without a restart", async (t) => {
   t.mock.timers.tick(2_000);
   assert.equal(registryModel.contextWindow, 400_000);
 
-  handlers.get("session_before_switch")?.({ type: "session_before_switch" }, context);
+  void handlers.get("session_before_switch")?.({ type: "session_before_switch" }, context);
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "permissive", agentDir);
   assert.equal(activeModel.contextWindow, 400_000);
   t.mock.timers.tick(20_000);
@@ -197,26 +209,17 @@ test("changing a preset re-applies the cap without a restart", async (t) => {
 });
 
 test("compaction is requested only after the agent run settles", async () => {
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, context: RuntimeValue) => RuntimeValue | Promise<RuntimeValue>
-  >();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-      handlers.set(event, handler),
-    registerCommand: () => {},
-  });
-  modelContextCap(pi);
+  const handlers = await registerCap();
 
   assert.equal(handlers.has("agent_settled"), true);
 
   const activeModel = model(1_000_000);
   let compactionRequests = 0;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: activeModel,
-    modelRegistry: { getAll: () => [activeModel] },
+    modelRegistry: modelRegistryOf(() => [activeModel]),
     getContextUsage: () => ({
       tokens: 550_001,
       contextWindow: 600_000,
@@ -225,8 +228,8 @@ test("compaction is requested only after the agent run settles", async () => {
     compact: () => {
       compactionRequests++;
     },
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
 
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   await handlers.get("turn_end")?.({ type: "turn_end" }, context);
@@ -236,39 +239,30 @@ test("compaction is requested only after the agent run settles", async () => {
 });
 
 test("caps are re-applied to models replaced by a catalog refresh", async () => {
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, context: RuntimeValue) => RuntimeValue | Promise<RuntimeValue>
-  >();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-      handlers.set(event, handler),
-    registerCommand: () => {},
-  });
-  modelContextCap(pi);
+  const handlers = await registerCap();
 
   const startupModel = model(1_000_000);
   let registryModel = startupModel;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: startupModel,
-    modelRegistry: { getAll: () => [registryModel] },
+    modelRegistry: modelRegistryOf(() => [registryModel]),
     getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
 
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   assert.equal(startupModel.contextWindow, 600_000);
 
   registryModel = model(1_000_000);
-  handlers.get("before_agent_start")?.({ type: "before_agent_start" }, context);
+  void handlers.get("before_agent_start")?.({ type: "before_agent_start" }, context);
   assert.equal(registryModel.contextWindow, 600_000);
 
   const selectedModel = model(1_000_000);
   context.model = selectedModel;
-  handlers.get("model_select")?.(
+  void handlers.get("model_select")?.(
     { type: "model_select", model: selectedModel, source: "set" },
     context,
   );
@@ -277,103 +271,90 @@ test("caps are re-applied to models replaced by a catalog refresh", async () => 
 
 test("a model object swapped in mid-run is capped at the next turn boundary", async () => {
   await resetPresets();
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const startupModel = model(1_000_000);
   let registryModel = startupModel;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: startupModel,
-    modelRegistry: { getAll: () => [registryModel] },
+    modelRegistry: modelRegistryOf(() => [registryModel]),
     getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
-  handlers.get("before_agent_start")?.({ type: "before_agent_start" }, context);
+  void handlers.get("before_agent_start")?.({ type: "before_agent_start" }, context);
   assert.equal(startupModel.contextWindow, 600_000);
 
   for (const boundary of ["turn_start", "turn_end"]) {
     registryModel = model(1_000_000);
     context.model = registryModel;
-    handlers.get(boundary)?.({ type: boundary }, context);
+    void handlers.get(boundary)?.({ type: boundary }, context);
     assert.equal(registryModel.contextWindow, 600_000, boundary);
   }
 });
 
 test("a replaced session cancels pending re-applications instead of crashing Pi", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, context: RuntimeValue) => RuntimeValue | Promise<RuntimeValue>
-  >();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-      handlers.set(event, handler),
-    registerCommand: () => {},
-  });
-  modelContextCap(pi);
+  const handlers = await registerCap();
 
   const startupModel = model(1_000_000);
   let stale = false;
   let registryReads = 0;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: startupModel,
-    get modelRegistry() {
+    getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
+    compact: () => {},
+    ui: defaultExtensionUIContext(),
+  });
+  const registry = modelRegistryWith([startupModel]);
+  Object.defineProperty(context, "modelRegistry", {
+    get: () => {
       if (stale)
         throw new Error("This extension ctx is stale after session replacement or reload.");
       registryReads += 1;
-      return { getAll: () => [startupModel] };
+      return registry;
     },
-    getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
-    compact: () => {},
-    ui: { notify: () => {} },
-  };
+  });
 
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   assert.equal(startupModel.contextWindow, 600_000);
 
   stale = true;
   const readsBeforeStaleTick = registryReads;
-  assert.doesNotThrow(() => t.mock.timers.tick(2_000));
-  assert.doesNotThrow(() => t.mock.timers.tick(20_000));
+  assert.doesNotThrow(() => {
+    t.mock.timers.tick(2_000);
+  });
+  assert.doesNotThrow(() => {
+    t.mock.timers.tick(20_000);
+  });
   assert.equal(registryReads, readsBeforeStaleTick);
 });
 
 test("session shutdown stops scheduled re-applications", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, context: RuntimeValue) => RuntimeValue | Promise<RuntimeValue>
-  >();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-      handlers.set(event, handler),
-    registerCommand: () => {},
-  });
-  modelContextCap(pi);
+  const handlers = await registerCap();
 
   const startupModel = model(1_000_000);
   let registryReads = 0;
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: startupModel,
-    modelRegistry: {
-      getAll: () => {
-        registryReads += 1;
-        return [startupModel];
-      },
-    },
+    modelRegistry: modelRegistryOf(() => {
+      registryReads += 1;
+      return [startupModel];
+    }),
     getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
 
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
-  handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+  void handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
   const readsAfterShutdown = registryReads;
   t.mock.timers.tick(20_000);
   assert.equal(registryReads, readsAfterShutdown);
@@ -381,21 +362,21 @@ test("session shutdown stops scheduled re-applications", async (t) => {
 
 test("session end restores native windows so a reloaded module sees them", async () => {
   await resetPresets();
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const activeModel = model(1_000_000);
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: activeModel,
-    modelRegistry: { getAll: () => [activeModel] },
+    modelRegistry: modelRegistryOf(() => [activeModel]),
     getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   assert.equal(activeModel.contextWindow, 600_000);
 
-  handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, context);
+  void handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, context);
   assert.equal(activeModel.contextWindow, 1_000_000);
 
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "permissive", agentDir);
@@ -405,7 +386,7 @@ test("session end restores native windows so a reloaded module sees them", async
     context,
   );
   assert.equal(activeModel.contextWindow, 800_000);
-  reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+  void reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
   await resetPresets();
 });
 
@@ -419,16 +400,17 @@ test("a child session's shutdown leaves the caps its parent and siblings share",
     configurable: true,
   });
   const sharedModel = model(1_000_000);
-  const contextFor = (sessionId: string) => ({
-    cwd: process.cwd(),
-    sessionManager: { getSessionId: () => sessionId },
-    model: sharedModel,
-    modelRegistry: { getAll: () => [sharedModel] },
-    getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
-    compact: () => {},
-    ui: { notify: () => {} },
-  });
-  const parent = registerCap();
+  const contextFor = (sessionId: string) =>
+    makeExtensionContext({
+      cwd: process.cwd(),
+      sessionManager: makeReadonlySessionManager({ getSessionId: () => sessionId }),
+      model: sharedModel,
+      modelRegistry: modelRegistryOf(() => [sharedModel]),
+      getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
+      compact: () => {},
+      ui: defaultExtensionUIContext(),
+    });
+  const parent = await registerCap();
   const child = await registerReloadedCap("child-session");
   try {
     await parent.get("session_start")?.(
@@ -442,10 +424,13 @@ test("a child session's shutdown leaves the caps its parent and siblings share",
     assert.equal(sharedModel.contextWindow, 600_000);
 
     childLive = false;
-    child.get("session_shutdown")?.({ type: "session_shutdown" }, contextFor("child-session"));
+    void child.get("session_shutdown")?.({ type: "session_shutdown" }, contextFor("child-session"));
     assert.equal(sharedModel.contextWindow, 600_000, "the child's shutdown kept the cap");
 
-    parent.get("session_shutdown")?.({ type: "session_shutdown" }, contextFor("parent-session"));
+    void parent.get("session_shutdown")?.(
+      { type: "session_shutdown" },
+      contextFor("parent-session"),
+    );
     assert.equal(sharedModel.contextWindow, 1_000_000, "the parent still hands windows back");
   } finally {
     if (previous) Object.defineProperty(globalThis, MANAGER_SLOT, previous);
@@ -455,17 +440,17 @@ test("a child session's shutdown leaves the caps its parent and siblings share",
 
 test("a reloaded module never takes a capped window for the native one", async () => {
   await resetPresets();
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const activeModel = model(1_000_000);
-  const context = {
+  const context = makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: activeModel,
-    modelRegistry: { getAll: () => [activeModel] },
+    modelRegistry: modelRegistryOf(() => [activeModel]),
     getContextUsage: () => ({ tokens: 0, contextWindow: 600_000, percent: 0 }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
   assert.equal(activeModel.contextWindow, 600_000);
 
@@ -476,38 +461,38 @@ test("a reloaded module never takes a capped window for the native one", async (
     context,
   );
   assert.equal(activeModel.contextWindow, 800_000);
-  reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
-  handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+  void reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+  void handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
   await resetPresets();
 });
 
 function singleModelContext(activeModel: Model<Api>) {
-  return {
+  return makeExtensionContext({
     cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "root-session" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "root-session" }),
     model: activeModel,
-    modelRegistry: { getAll: () => [activeModel] },
+    modelRegistry: modelRegistryOf(() => [activeModel]),
     getContextUsage: () => ({
       tokens: 0,
       contextWindow: activeModel.contextWindow,
       percent: 0,
     }),
     compact: () => {},
-    ui: { notify: () => {} },
-  };
+    ui: defaultExtensionUIContext(),
+  });
 }
 
 test("unlimited restores the native window of a capped model the host persisted and restored", async () => {
   await resetPresets();
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "permissive", agentDir);
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const liveModel = model(1_000_000);
   const liveContext = singleModelContext(liveModel);
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, liveContext);
   assert.equal(liveModel.contextWindow, 800_000);
 
   const persisted = structuredClone(liveModel);
-  handlers.get("session_shutdown")?.({ type: "session_shutdown" }, liveContext);
+  void handlers.get("session_shutdown")?.({ type: "session_shutdown" }, liveContext);
 
   const restoredModel = structuredClone(persisted);
   const restoredContext = singleModelContext(restoredModel);
@@ -520,14 +505,14 @@ test("unlimited restores the native window of a capped model the host persisted 
 
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "unlimited", agentDir);
   assert.equal(restoredModel.contextWindow, 1_000_000, "unlimited returns to the native window");
-  reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, restoredContext);
+  void reloadedHandlers.get("session_shutdown")?.({ type: "session_shutdown" }, restoredContext);
   await resetPresets();
 });
 
 test("a copy of a capped model keeps its native window unless the copy sets its own", async () => {
   await resetPresets();
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "permissive", agentDir);
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const original = model(1_000_000);
   const context = singleModelContext(original);
   await handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, context);
@@ -535,16 +520,22 @@ test("a copy of a capped model keeps its native window unless the copy sets its 
 
   const copy: Model<Api> = { ...original, baseUrl: "https://copy.example.com" };
   const overridden: Model<Api> = { ...original, contextWindow: 500_000 };
-  handlers.get("model_select")?.({ type: "model_select", model: copy, source: "set" }, context);
-  handlers.get("model_select")?.(
+  void handlers.get("model_select")?.(
+    { type: "model_select", model: copy, source: "set" },
+    context,
+  );
+  void handlers.get("model_select")?.(
     { type: "model_select", model: overridden, source: "set" },
     context,
   );
 
   await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, "unlimited", agentDir);
-  handlers.get("model_select")?.({ type: "model_select", model: copy, source: "set" }, context);
+  void handlers.get("model_select")?.(
+    { type: "model_select", model: copy, source: "set" },
+    context,
+  );
   assert.equal(copy.contextWindow, 1_000_000);
-  handlers.get("model_select")?.(
+  void handlers.get("model_select")?.(
     { type: "model_select", model: overridden, source: "set" },
     context,
   );
@@ -552,67 +543,59 @@ test("a copy of a capped model keeps its native window unless the copy sets its 
   assert.equal(original.contextWindow, 1_000_000);
 
   const nativeAtCap = model(800_000);
-  handlers.get("model_select")?.(
+  void handlers.get("model_select")?.(
     { type: "model_select", model: nativeAtCap, source: "set" },
     context,
   );
   assert.equal(nativeAtCap.contextWindow, 800_000);
-  handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
+  void handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
   await resetPresets();
 });
 
-test("the cap registers no command; the presets are its only configuration", () => {
-  const handlers = new Map<
-    string,
-    (event: RuntimeValue, context: RuntimeValue) => RuntimeValue | Promise<RuntimeValue>
-  >();
+test("the cap registers no command; the presets are its only configuration", async () => {
   const commands: string[] = [];
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, context: RuntimeValue) => RuntimeValue) =>
-      handlers.set(event, handler),
-    registerCommand: (name: string) => commands.push(name),
+  const handlers = await capHandlers(modelContextCap, {
+    registerCommand: (name) => {
+      commands.push(name);
+    },
   });
-  modelContextCap(pi);
   assert.deepEqual(commands, [], "the retired /context-cap command must not come back");
   assert.ok(handlers.has("session_start"));
 });
 
-type CapHandler = (
-  event: RuntimeValue,
-  context: RuntimeValue,
-) => RuntimeValue | Promise<RuntimeValue>;
+type CapHandlers = Map<string, LoadedHandler>;
 
-function registerCap(): Map<string, CapHandler> {
-  const handlers = new Map<string, CapHandler>();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: CapHandler) => handlers.set(event, handler),
-    registerCommand: () => {},
-  });
-  modelContextCap(pi);
+async function capHandlers(
+  factory: ExtensionFactory,
+  overrides: Partial<ExtensionAPI> = {},
+): Promise<CapHandlers> {
+  const fixture = await loadFixtureExtension(factory, overrides);
+  const handlers: CapHandlers = new Map();
+  for (const [event, registered] of fixture.extension.handlers) {
+    const last = registered.at(-1);
+    if (last) handlers.set(event, last);
+  }
   return handlers;
+}
+
+function registerCap(): Promise<CapHandlers> {
+  return capHandlers(modelContextCap);
 }
 
 function isCapModule<Candidate>(
   value: Candidate,
 ): value is Candidate & { default: typeof modelContextCap } {
-  return isJsonRecord(value) && value.default instanceof Function;
+  return isRuntimeRecord(value) && value.default instanceof Function;
 }
 
-async function registerReloadedCap(tag: string): Promise<Map<string, CapHandler>> {
+async function registerReloadedCap(tag: string): Promise<CapHandlers> {
   const specifier = new URL(
     `../profile/extensions/model-context-cap.ts?reload=${tag}`,
     import.meta.url,
   ).href;
-  const loaded: RuntimeValue = await import(specifier);
+  const loaded: unknown = await import(specifier);
   assert.ok(isCapModule(loaded), "the reloaded module exports the extension factory");
-  const handlers = new Map<string, CapHandler>();
-  loaded.default(
-    reinterpretHostValue<ExtensionAPI>({
-      on: (event: string, handler: CapHandler) => handlers.set(event, handler),
-      registerCommand: () => {},
-    }),
-  );
-  return handlers;
+  return capHandlers(loaded.default);
 }
 
 const ADOPTION_SLOT = Symbol.for("choco-pi:compaction-background-adoption");
@@ -641,7 +624,7 @@ async function withAdoptionSlot(value: AdoptionSlotValue, run: () => Promise<voi
 }
 
 test("a ready background candidate takes the cap's compaction instead of the summarizer", async () => {
-  const handlers = registerCap();
+  const handlers = await registerCap();
   const routed: { sessionId: string; settle: (adopted: boolean) => void }[] = [];
   let ready = true;
   const signal: AdoptionSlotValue = {
@@ -660,7 +643,7 @@ test("a ready background candidate takes the cap's compaction instead of the sum
         compactionRequests++;
       },
     }),
-    sessionManager: { getSessionId: () => "session-1" },
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "session-1" }),
   };
 
   await withAdoptionSlot(signal, async () => {
@@ -684,7 +667,7 @@ test("a ready background candidate takes the cap's compaction instead of the sum
 });
 
 test("a foreign adoption slot is ignored and the cap compacts as before", async () => {
-  const handlers = registerCap();
+  const handlers = await registerCap();
   let compactionRequests = 0;
   const context = overThresholdContext({
     model: model(1_000_000),

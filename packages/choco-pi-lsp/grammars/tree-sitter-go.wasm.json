@@ -1,5 +1,5 @@
 {
-  "npmPackage": "tree-sitter-wasms",
-  "version": "0.1.13",
-  "sha256": "sha256:9963ca89b616eaf04b08a43bc1fb0f07b85395bec313330851f1f1ead2f755b6"
+  "npmPackage": "tree-sitter-go",
+  "version": "0.25.0",
+  "sha256": "sha256:9504573f352b20be7f2f1911754d710622aedc15afff16d5ed8fb5645681aee7"
 }

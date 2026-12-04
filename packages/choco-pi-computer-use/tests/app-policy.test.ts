@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isJsonObject, isString, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../src/json.ts";
 import type { ComputerUsePlatformBackend } from "../src/platform/types.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
 import {
@@ -73,7 +73,7 @@ function wireBackend(): ComputerUsePlatformBackend {
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
   };
 }
 
@@ -118,7 +118,7 @@ async function setup(
     if (value !== undefined) process.env[key] = value;
   }
   restoreProbe = policy.replaceHostAncestryProbeForTest(
-    options.ancestry ?? (async () => [process.pid]),
+    options.ancestry ?? (() => Promise.resolve([process.pid])),
   );
   restoreBackend = replacePlatformBackendForTest(wireBackend());
   const ctx = await createTestExtensionContext(projectDir);
@@ -154,7 +154,7 @@ function stateIdFromContent<T>(content: AgentToolResult<T>["content"]): string {
 }
 
 function detailsOf<T>(result: AgentToolResult<T>): JsonObject {
-  const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(result.details));
   assert.ok(isJsonObject(parsed));
   return parsed;
 }
@@ -179,7 +179,7 @@ async function assertBlocked(
 }
 
 function commands(fake: FakeHelperDaemon, ...cmds: string[]): JsonObject[] {
-  return fake.requests.filter((request) => cmds.includes(String(request.cmd)));
+  return fake.requests.filter((request) => isString(request.cmd) && cmds.includes(request.cmd));
 }
 
 async function findRoot(
@@ -191,7 +191,7 @@ async function findRoot(
   assert.ok(Array.isArray(windows));
   const roots = windows.filter(isJsonObject);
   assert.equal(roots.length, 1);
-  const root = roots[0]!;
+  const root = roots[0];
   const ref = root.windowRef;
   assert.ok(isString(ref), "find_roots returns an @r ref");
   return { ref, root, text: textOf(found.content) };
@@ -296,7 +296,7 @@ test("blocked_apps from the environment adds a block that the user file cannot l
 test("an ancestor pid of this process is refused, even with a user-file unblock", async () => {
   const { ctx, fake } = await setup({
     user: { unblocked_apps: [FAKE_APP.bundleId] },
-    ancestry: async () => [process.pid, 999_001, FAKE_APP.pid],
+    ancestry: () => Promise.resolve([process.pid, 999_001, FAKE_APP.pid]),
   });
   const { ref, root } = await findRoot(ctx, FAKE_APP.appName);
   assert.equal(root.blocked, true);
@@ -385,9 +385,7 @@ test("an ordinary app is observed and acted on as before", async () => {
 
 test("a failed ancestry lookup falls back to this process and its parent and shows in status", async () => {
   await setup({
-    ancestry: async () => {
-      throw new Error("ps unavailable");
-    },
+    ancestry: () => Promise.reject(new Error("ps unavailable")),
   });
   await config.loadComputerUseConfig(projectDir);
   await policy.ensureAppPolicyReady();
@@ -405,7 +403,7 @@ test("a failed ancestry lookup falls back to this process and its parent and sho
 });
 
 test("unit: helper, SecurityAgent, defaults, the native blocklist, and ps parsing", async () => {
-  const lifted = policy.DEFAULT_BLOCKED_APPS[1]!.bundleId;
+  const lifted = policy.DEFAULT_BLOCKED_APPS[1].bundleId;
   await setup({ user: { unblocked_apps: ["com.apple.SecurityAgent", lifted] } });
   await config.loadComputerUseConfig(projectDir);
   await policy.ensureAppPolicyReady();
@@ -462,7 +460,7 @@ function gatedBackend(): GatedBackend {
         markEntered();
         await gate;
       }
-      return await ensureMacosReady(readyCtx, state, readySignal);
+      return ensureMacosReady(readyCtx, state, readySignal);
     },
   });
   return { entered, open, restore };
@@ -511,7 +509,7 @@ test("the blocklist sent to the helper is the one the call loaded, with this pro
   }
   const looks = commands(fake, "look");
   assert.equal(looks.length, 1);
-  const list = looks[0]!.appBlocklist;
+  const list = looks[0].appBlocklist;
   assert.ok(isJsonObject(list));
   assert.ok(
     Array.isArray(list.bundleIds) && list.bundleIds.includes(elsewhere),
@@ -523,10 +521,10 @@ test("the blocklist sent to the helper is the one the call loaded, with this pro
 test("a failed ancestry lookup is retried on the next tool call", async () => {
   let attempts = 0;
   const { ctx } = await setup({
-    ancestry: async () => {
+    ancestry: () => {
       attempts += 1;
-      if (attempts === 1) throw new Error("ps unavailable");
-      return [process.pid, 999_003, FAKE_APP.pid];
+      if (attempts === 1) return Promise.reject(new Error("ps unavailable"));
+      return Promise.resolve([process.pid, 999_003, FAKE_APP.pid]);
     },
   });
   const first = await findRoot(ctx, FAKE_APP.appName);

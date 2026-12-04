@@ -4,6 +4,7 @@ import {
   isNonNegativeInteger,
 } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { jsonEqual } from "../../../choco-pi-compaction/src/background/json-equal.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -68,13 +69,14 @@ import type { NativeCompactionRuntime } from "../adapter/compaction/compaction-r
 import type { AdapterState } from "../adapter/activation/state.ts";
 import { extractAccountId } from "../providers/openai-codex/headers.ts";
 import { withLiveCtx } from "./live-context.ts";
+import { contextModel } from "../context-model.ts";
 
 export const codexBackgroundOwnerKey = ownerKeyFor;
 
 function isAdoptionSignal<T>(source: T): source is T & {
   readonly willAdopt: (sessionId: string, event: SessionBeforeCompactEvent) => Promise<boolean>;
 } {
-  return isJsonObject(source) && source["version"] === 1 && source["willAdopt"] instanceof Function;
+  return isJsonObject(source) && source.version === 1 && source.willAdopt instanceof Function;
 }
 export async function willAdoptCodexBackgroundCheckpoint(
   sessionId: string,
@@ -105,12 +107,12 @@ export function codexBackgroundAuthToken(
   return undefined;
 }
 
-function readBlockImagesSetting<T>(settings: T): boolean | undefined | "invalid" {
+function readBlockImagesSetting(settings: BoundaryValue): boolean | undefined | "invalid" {
   if (!isJsonObject(settings)) return "invalid";
-  const images = settings["images"];
+  const images = settings.images;
   if (images === undefined) return undefined;
   if (!isJsonObject(images)) return "invalid";
-  const blockImages = images["blockImages"];
+  const blockImages = images.blockImages;
   if (blockImages === undefined) return undefined;
   return isBoolean(blockImages) ? blockImages : "invalid";
 }
@@ -213,7 +215,7 @@ export function recordCodexRequestDecision(sessionId: string, refusal: string | 
 function payloadSessionId(payload: {
   readonly client_metadata?: Readonly<Record<string, string>> | undefined;
 }): string | undefined {
-  return payload.client_metadata?.["session_id"];
+  return payload.client_metadata?.session_id;
 }
 
 export function assertCodexRequestAllowed(payload: {
@@ -239,11 +241,9 @@ interface BindingTable {
 const BINDING_TABLE_SYMBOL = Symbol.for("choco-pi:codex-background-bindings");
 function isBindingTable<T>(value: T): value is T & BindingTable {
   if (!isJsonObject(value)) return false;
-  const counter = value["counter"];
+  const counter = value.counter;
   return (
-    isJsonObject(counter) &&
-    isNonNegativeInteger(counter["value"]) &&
-    value["bindings"] instanceof Map
+    isJsonObject(counter) && isNonNegativeInteger(counter.value) && value.bindings instanceof Map
   );
 }
 function bindingTable(): BindingTable {
@@ -348,7 +348,9 @@ function attachAdoptionConsumer(
   slot.removeConsumer = current.registerConsumer({
     id: `codex-native:${binding.sessionId}`,
     onAdopted: (adoption) => {
-      withLiveCtx(() => consumeCodexBackgroundAdoption(binding, context, adoption, slot.adopted));
+      withLiveCtx(() => {
+        consumeCodexBackgroundAdoption(binding, context, adoption, slot.adopted);
+      });
     },
   });
 }
@@ -361,8 +363,10 @@ function createNativeBackend(
   const nativeOptions: CodexBackgroundBackendOptions = {
     userMessageRetentionTokens: binding.userMessageRetentionTokens,
     modelRegistry: binding.ctx.modelRegistry,
-    resolveRuntime: async () =>
-      binding.isCurrent() ? binding.runtime : { ok: false, reason: "canceled", retryable: false },
+    resolveRuntime: () =>
+      Promise.resolve(
+        binding.isCurrent() ? binding.runtime : { ok: false, reason: "canceled", retryable: false },
+      ),
     isCurrent: (_owner, generation) =>
       binding.isCurrent() &&
       generation === context.ownerGeneration &&
@@ -414,7 +418,9 @@ export function createCapturedCodexBackend(
     removeConsumer: undefined,
     adopted: new Set(),
   };
-  binding.cleanup.add(() => detachAdoptionConsumer(slot));
+  binding.cleanup.add(() => {
+    detachAdoptionConsumer(slot);
+  });
   const native = createNativeBackend(context, binding, slot);
   const capture = (snapshot: FrozenSnapshot): ReturnType<typeof captureFrozenCut> => {
     const known = captures.get(snapshot);
@@ -556,8 +562,12 @@ function journalOnce(
           checkpointEntryId: record.checkpointEntryId,
         };
   if (state.transitions.seen(sessionId, key)) return;
-  appendLaneRecord(append, { at: Date.now(), sessionId, provider: "codex", ...record }, (message) =>
-    ctx.ui.notify(message, "warning"),
+  appendLaneRecord(
+    append,
+    { at: Date.now(), sessionId, provider: "codex", ...record },
+    (message) => {
+      ctx.ui.notify(message, "warning");
+    },
   );
 }
 
@@ -883,7 +893,9 @@ function opaqueCompactionCancel(
         checkpointEntryId: opaque.entryId,
         noticeAttempted: true,
       },
-      (message) => ctx.ui.notify(message, "warning"),
+      (message) => {
+        ctx.ui.notify(message, "warning");
+      },
     );
   return text;
 }
@@ -903,8 +915,8 @@ function hasBackgroundCheckpointMarker(latest: LatestNativeCompaction): boolean 
   const details = latest.ok ? latest.entry.details : latest.latestCompaction?.details;
   return (
     isJsonObject(details) &&
-    details["strategy"] === "openai-responses-compaction-v2" &&
-    details["schemaVersion"] === 1
+    details.strategy === "openai-responses-compaction-v2" &&
+    details.schemaVersion === 1
   );
 }
 
@@ -921,7 +933,7 @@ type AccountIdentity =
     }
   | { readonly ok: false; readonly reason: string };
 function resolveAccountIdentity(auth: ModelAuth): AccountIdentity {
-  if (!auth?.ok) return { ok: false, reason: "account credentials unavailable" };
+  if (!auth.ok) return { ok: false, reason: "account credentials unavailable" };
   const apiKey = codexBackgroundAuthToken(auth.apiKey, auth.headers);
   if (apiKey === undefined) return { ok: false, reason: "account credentials unavailable" };
   let accountId: string;
@@ -1079,24 +1091,78 @@ function scopeAndRuntime(
   return { scope, runtime };
 }
 
+function loadBackgroundSettings(
+  state: IntegrationState,
+  cwd: string,
+  trusted: boolean,
+  openaiServerSide: boolean,
+) {
+  return (
+    state.options.resolveSettings?.(cwd, trusted) ??
+    resolveCodexBackgroundSettings({ cwd, trusted, openaiServerSide })
+  );
+}
+
+function switchesToForegroundReplay(
+  state: IntegrationState,
+  slot: SessionSlot,
+  ctx: CodexBackgroundContext,
+  checkpoint: CommittedBackgroundCheckpoint | undefined,
+  scope: ProviderScope,
+): boolean {
+  const recordedScope = checkpoint?.details.background.providerScope;
+  if (checkpoint === undefined || recordedScope === undefined) return false;
+  if (!onlyModelChanged(recordedScope, scope)) return false;
+  useForegroundReplay(state, slot, ctx, {
+    entryId: checkpoint.entryId,
+    from: recordedScope.model,
+    to: scope.model,
+  });
+  return true;
+}
+
+function bindAndRestoreReplay(
+  state: IntegrationState,
+  slot: SessionSlot,
+  checkpoint: CommittedBackgroundCheckpoint | undefined,
+  bindingRequest: BindingRequest,
+): string | undefined {
+  bindScope(state, slot, bindingRequest);
+  registerCodexBackgroundFactory(true);
+  return restoreCommittedReplay(state, slot, checkpoint, bindingRequest);
+}
+
+function markSlotCompatible(state: IntegrationState, slot: SessionSlot, sessionId: string): void {
+  slot.incompatibleCheckpoint = false;
+  slot.foregroundReplayOnly = false;
+  slot.checkpointEntryId = undefined;
+  state.incompatibilityNotices.delete(sessionId);
+}
+
+function latestCompactionEntryId(latest: LatestNativeCompaction): string | undefined {
+  return latest.ok ? latest.entry.id : latest.latestCompaction?.id;
+}
+
+function openaiServerSideEnabled(state: IntegrationState): boolean {
+  return state.options.openaiServerSide?.() ?? false;
+}
+
 async function refreshIntegration(
   state: IntegrationState,
   ctx: CodexBackgroundContext,
   expectedGeneration: number,
 ): Promise<ProviderScope | undefined> {
   const sessionId = ctx.sessionManager.getSessionId();
-  const model = ctx.model;
+  const model = contextModel(ctx);
   const registry = ctx.modelRegistry;
   const cwd = ctx.cwd;
   const trusted = ctx.isProjectTrusted();
   const slot = state.sessions.get(sessionId);
   if (slot === undefined || slot.generation !== expectedGeneration) return undefined;
   const current = (): boolean => isSlotCurrent(state, slot);
-  const openaiServerSide = state.options.openaiServerSide?.() ?? false;
+  const openaiServerSide = openaiServerSideEnabled(state);
   const settings =
-    slot.settingsSnapshot ??
-    (await (state.options.resolveSettings?.(cwd, trusted) ??
-      resolveCodexBackgroundSettings({ cwd, trusted, openaiServerSide })));
+    slot.settingsSnapshot ?? (await loadBackgroundSettings(state, cwd, trusted, openaiServerSide));
   if (!current()) return undefined;
   slot.settingsSnapshot = settings;
   reportSettingsDiagnostic(state, ctx, sessionId, settings);
@@ -1107,30 +1173,28 @@ async function refreshIntegration(
   const latest = resolveLatestNativeCompactionEntry(ctx.sessionManager.getBranch());
   const checkpoint = committedBackgroundCheckpoint(latest);
   const hasBackgroundCheckpoint = hasBackgroundCheckpointMarker(latest);
-  const entryId = latest.ok ? latest.entry.id : latest.latestCompaction?.id;
-  const incompatible = (reason: string): undefined =>
+  const entryId = latestCompactionEntryId(latest);
+  const incompatible = (reason: string): undefined => {
     markIncompatible(state, slot, ctx, { hasBackgroundCheckpoint, entryId, reason });
-  if (hasBackgroundCheckpoint && checkpoint === undefined)
-    return incompatible("invalid checkpoint metadata");
-  if (model === undefined || model.api !== "openai-codex-responses")
-    return incompatible("provider/model changed");
+  };
+  if (hasBackgroundCheckpoint && checkpoint === undefined) {
+    incompatible("invalid checkpoint metadata");
+    return undefined;
+  }
+  if (model?.api !== "openai-codex-responses") {
+    incompatible("provider/model changed");
+    return undefined;
+  }
   const auth = await registry.getApiKeyAndHeaders(model);
   if (!current()) return undefined;
   const identity = resolveAccountIdentity(auth);
-  if (!identity.ok) return yieldTransientIdentity(state, slot, ctx, identity.reason);
+  if (!identity.ok) {
+    yieldTransientIdentity(state, slot, ctx, identity.reason);
+    return undefined;
+  }
   const { scope, runtime } = scopeAndRuntime(model, identity);
-  const recordedScope = checkpoint?.details.background.providerScope;
-  if (
-    checkpoint !== undefined &&
-    recordedScope !== undefined &&
-    onlyModelChanged(recordedScope, scope)
-  )
-    return useForegroundReplay(state, slot, ctx, {
-      entryId: checkpoint.entryId,
-      from: recordedScope.model,
-      to: scope.model,
-    });
-  const bindingRequest: BindingRequest = {
+  if (switchesToForegroundReplay(state, slot, ctx, checkpoint, scope)) return undefined;
+  const replayFailure = bindAndRestoreReplay(state, slot, checkpoint, {
     sessionId,
     ctx,
     model,
@@ -1139,15 +1203,12 @@ async function refreshIntegration(
     runtime,
     blockImages: settings.blockImages,
     isRefreshCurrent: current,
-  };
-  bindScope(state, slot, bindingRequest);
-  registerCodexBackgroundFactory(true);
-  const replayFailure = restoreCommittedReplay(state, slot, checkpoint, bindingRequest);
-  if (replayFailure !== undefined) return incompatible(replayFailure);
-  slot.incompatibleCheckpoint = false;
-  slot.foregroundReplayOnly = false;
-  slot.checkpointEntryId = undefined;
-  state.incompatibilityNotices.delete(sessionId);
+  });
+  if (replayFailure !== undefined) {
+    incompatible(replayFailure);
+    return undefined;
+  }
+  markSlotCompatible(state, slot, sessionId);
   return scope;
 }
 
@@ -1229,6 +1290,8 @@ export function createCodexBackgroundIntegration(options: CodexBackgroundIntegra
         ctx,
         expectedGeneration ?? slotGeneration(ctx.sessionManager.getSessionId()) ?? 0,
       ),
-    stop: (sessionId?: string) => stopIntegration(state, sessionId),
+    stop: (sessionId?: string) => {
+      stopIntegration(state, sessionId);
+    },
   };
 }

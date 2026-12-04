@@ -1,4 +1,4 @@
-import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { execFile, spawn, type ExecException } from "node:child_process";
 import { isString } from "../../runtime-values.ts";
 import type { ExecRunner } from "../types.ts";
 import type { DiffClock } from "./clock.ts";
@@ -47,7 +47,7 @@ export type CapturedExecOptions = {
 export type CapturedExec<Output> = {
   stdout: Output;
   stderr: Output;
-  error: ExecFileException | null;
+  error: (Error & ExecException) | null;
 };
 
 function captureOptions(options: CapturedExecOptions) {
@@ -70,7 +70,9 @@ export function execFileCapture(
       cmd,
       [...args],
       { ...captureOptions(options), encoding: "utf8" },
-      (error, stdout, stderr) => resolve({ stdout, stderr, error }),
+      (error, stdout, stderr) => {
+        resolve({ stdout, stderr, error });
+      },
     );
     child.stdin?.on("error", () => {});
     child.stdin?.end(options.input ?? "");
@@ -87,14 +89,16 @@ export function execFileCaptureBuffer(
       cmd,
       [...args],
       { ...captureOptions(options), encoding: "buffer" },
-      (error, stdout, stderr) => resolve({ stdout, stderr, error }),
+      (error, stdout, stderr) => {
+        resolve({ stdout, stderr, error });
+      },
     );
     child.stdin?.on("error", () => {});
     child.stdin?.end(options.input ?? "");
   });
 }
 
-export function isSpawnFailure(error: ExecFileException): boolean {
+export function isSpawnFailure(error: ExecException): boolean {
   return isString(error.code) && error.syscall?.startsWith("spawn") === true;
 }
 
@@ -130,88 +134,108 @@ function subcommandOf(args: readonly string[]): string {
   return "git";
 }
 
-export function createGitExecRunner(
-  limits: Pick<DiffLimits, "timeoutMs" | "maxOutputBytes">,
-  signal?: AbortSignal,
-): ExecRunner {
-  return (cmd, args, opts) =>
-    new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new DiffDisposedError());
+type ExecLimits = Pick<DiffLimits, "timeoutMs" | "maxOutputBytes">;
+
+type ExecOutput = Awaited<ReturnType<ExecRunner>>;
+
+type ExecRequest = {
+  cmd: string;
+  args: string[];
+  opts: { cwd?: string; input?: string } | undefined;
+};
+
+const GIT_ENV_OVERRIDES = {
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_PAGER: "cat",
+  PAGER: "cat",
+  LC_ALL: "C",
+};
+
+const MAX_STDERR_BYTES = 64 * 1024;
+
+function spawnGitProcess(request: ExecRequest) {
+  return spawn(request.cmd, request.args, {
+    cwd: request.opts?.cwd,
+    env: { ...process.env, ...GIT_ENV_OVERRIDES },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
+function runLimitedGit(
+  limits: ExecLimits,
+  signal: AbortSignal | undefined,
+  request: ExecRequest,
+): Promise<ExecOutput> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DiffDisposedError());
+      return;
+    }
+    const subcommand = subcommandOf(request.args);
+    const child = spawnGitProcess(request);
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    const finish = (action: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      action();
+    };
+    const killWith = (failure: () => Error) => {
+      finish(() => {
+        child.kill("SIGKILL");
+        reject(failure());
+      });
+    };
+    const abort = () => {
+      killWith(() => new DiffDisposedError());
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => {
+      killWith(() => new DiffGitError(`git ${subcommand} timed out after ${limits.timeoutMs} ms`));
+    }, limits.timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= limits.maxOutputBytes) {
+        stdout.push(chunk);
         return;
       }
-      const child = spawn(cmd, args, {
-        cwd: opts?.cwd,
-        env: {
-          ...process.env,
-          GIT_OPTIONAL_LOCKS: "0",
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_PAGER: "cat",
-          PAGER: "cat",
-          LC_ALL: "C",
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      const stdout: Buffer[] = [];
-      const stderr: Buffer[] = [];
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      let settled = false;
-      const finish = (action: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-        action();
-      };
-      const abort = () =>
-        finish(() => {
-          child.kill("SIGKILL");
-          reject(new DiffDisposedError());
-        });
-      signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(() => {
-        finish(() => {
-          child.kill("SIGKILL");
-          reject(
-            new DiffGitError(`git ${subcommandOf(args)} timed out after ${limits.timeoutMs} ms`),
-          );
-        });
-      }, limits.timeoutMs);
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBytes += chunk.length;
-        if (stdoutBytes > limits.maxOutputBytes) {
-          finish(() => {
-            child.kill("SIGKILL");
-            reject(
-              new DiffGitError(
-                `git ${subcommandOf(args)} output exceeded ${limits.maxOutputBytes} bytes`,
-              ),
-            );
-          });
-          return;
-        }
-        stdout.push(chunk);
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        if (stderrBytes >= 64 * 1024) return;
-        stderrBytes += chunk.length;
-        stderr.push(chunk);
-      });
-      child.on("error", (error) => finish(() => reject(error)));
-      child.on("close", (code) =>
-        finish(() =>
-          resolve({
-            stdout: Buffer.concat(stdout).toString("utf8"),
-            stderr: Buffer.concat(stderr).toString("utf8"),
-            code: code ?? 1,
-          }),
-        ),
+      killWith(
+        () => new DiffGitError(`git ${subcommand} output exceeded ${limits.maxOutputBytes} bytes`),
       );
-      child.stdin.on("error", () => {});
-      child.stdin.end(opts?.input ?? "");
     });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= MAX_STDERR_BYTES) return;
+      stderrBytes += chunk.length;
+      stderr.push(chunk);
+    });
+    child.on("error", (error) => {
+      finish(() => {
+        reject(error);
+      });
+    });
+    child.on("close", (code) => {
+      finish(() => {
+        resolve({
+          stdout: Buffer.concat(stdout).toString("utf8"),
+          stderr: Buffer.concat(stderr).toString("utf8"),
+          code: code ?? 1,
+        });
+      });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(request.opts?.input ?? "");
+  });
+}
+
+export function createGitExecRunner(limits: ExecLimits, signal?: AbortSignal): ExecRunner {
+  return (cmd, args, opts) => runLimitedGit(limits, signal, { cmd, args, opts });
 }
 
 export type PinnedGitRunner = {
@@ -238,17 +262,22 @@ export function createPinnedGitRunner(
         inFlight.delete(cancel);
         action();
       };
-      const cancel = (error: Error) => settle(() => reject(error));
+      const cancel = (error: Error) => {
+        settle(() => {
+          reject(error);
+        });
+      };
       const timer = clock.setTimeout(() => {
         cancel(
           new DiffGitError(`git ${subcommandOf(args)} timed out after ${limits.timeoutMs} ms`),
         );
       }, limits.timeoutMs);
       inFlight.add(cancel);
-      new Promise<Awaited<ReturnType<ExecRunner>>>((start) =>
-        start(exec(cmd, pinnedArgs, opts)),
-      ).then(
-        (result) =>
+      const execution = new Promise<Awaited<ReturnType<ExecRunner>>>((start) => {
+        start(exec(cmd, pinnedArgs, opts));
+      });
+      execution.then(
+        (result) => {
           settle(() => {
             if (Buffer.byteLength(result.stdout, "utf8") > limits.maxOutputBytes) {
               reject(
@@ -259,8 +288,13 @@ export function createPinnedGitRunner(
               return;
             }
             resolve(result);
-          }),
-        (error: Error) => settle(() => reject(error)),
+          });
+        },
+        () => {
+          settle(() => {
+            resolve(execution);
+          });
+        },
       );
     });
   };

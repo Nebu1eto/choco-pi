@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -16,6 +16,9 @@ import {
 } from "../src/subagent-tree.ts";
 import type { AgentRecord } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 function record(id: string, options: Partial<AgentRecord> = {}): AgentRecord {
   const base: AgentRecord = {
@@ -74,7 +77,9 @@ function nestedFixture(session?: AgentSession): AgentRecord[] {
 
 test("subagent_tree view nests descendants with status fields and bounded reasons", async (t) => {
   const live = await createSdkFixture(liveModel);
-  t.after(() => live.session.dispose());
+  t.after(() => {
+    live.session.dispose();
+  });
   const view = buildSubagentTree(nestedFixture(live.session), { now: 10_000 });
   assert.equal(view.kind, "ok");
   if (view.kind !== "ok") return;
@@ -197,19 +202,21 @@ function resultText(result: Awaited<ReturnType<ToolDefinition["execute"]>>): str
   return first?.type === "text" ? first.text : "";
 }
 
-test("registered tree and status tools read records without consuming results", async (t) => {
-  const fixture = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => fixture.session.dispose());
-  await fixture.ctx.modelRegistry.refresh({ allowNetwork: false });
-  const runner: AgentManagerRunner = {
-    runAgent: async () => {
+type ExtensionHost = Awaited<ReturnType<typeof createSdkFixture>>["session"]["extensionRunner"];
+
+const failingTreeRunner: AgentManagerRunner = {
+  runAgent: () =>
+    promiseFrom(() => {
       throw new Error("tree probe failure");
-    },
-    resumeAgent: async () => {
+    }),
+  resumeAgent: () =>
+    promiseFrom(() => {
       throw new Error("tree probe never resumes");
-    },
-  };
-  const spawn = AgentManager.prototype.spawn;
+    }),
+};
+
+function captureSpawningManagers(t: TestContext, runner: AgentManagerRunner): Set<AgentManager> {
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
   const spawningManagers = new Set<AgentManager>();
   t.mock.method(
     AgentManager.prototype,
@@ -220,13 +227,16 @@ test("registered tree and status tools read records without consuming results", 
       return spawn.apply(this, args);
     },
   );
-  const host = fixture.session.extensionRunner;
+  return spawningManagers;
+}
+
+function toolExecutor(host: ExtensionHost) {
   const tool = (name: string): ToolDefinition => {
     const found = host.getToolDefinition(name);
     assert.ok(found, name);
     return found;
   };
-  const execute = (
+  return (
     name: string,
     toolCallId: string,
     params: Record<string, string | boolean | string[]>,
@@ -240,6 +250,17 @@ test("registered tree and status tools read records without consuming results", 
       host.createToolContext(toolCallId, signal),
     );
   };
+}
+
+test("registered tree and status tools read records without consuming results", async (t) => {
+  await useProfileAgents(t);
+  const fixture = await createSdkFixture(undefined, [subagentsExtension]);
+  t.after(() => {
+    fixture.session.dispose();
+  });
+  await fixture.ctx.modelRegistry.refresh({ allowNetwork: false });
+  const spawningManagers = captureSpawningManagers(t, failingTreeRunner);
+  const execute = toolExecutor(fixture.session.extensionRunner);
 
   const started = await execute("Agent", "spawn", {
     prompt: "tree probe",

@@ -60,12 +60,12 @@ export default function runtimeAgentPreferences(pi: ExtensionAPI): void {
     unsubscribeDaybreak = undefined;
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     const preferences = readPreferences();
     const configured = preferences.persona ?? DEFAULT_PERSONA;
     const resolved =
       event.messageType === "user"
-        ? resolvePersona({
+        ? await resolvePersona({
             configured,
             systemPrompt: event.systemPrompt,
             prompt: event.prompt,

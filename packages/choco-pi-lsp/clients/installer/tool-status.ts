@@ -12,6 +12,7 @@ import {
   getArchiveTreeBundlePath,
   getToolPath,
 } from "./tool-resolution.ts";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
 export type ToolSource =
   | "global-path"
@@ -34,118 +35,121 @@ export interface ToolStatus {
   strategy: ToolDefinition["installStrategy"];
 }
 
-export async function getAllToolStatuses(): Promise<ToolStatus[]> {
-  const statuses: ToolStatus[] = [];
+interface ToolLocation {
+  source: ToolSource;
+  path: string;
+}
 
-  for (const tool of TOOLS) {
-    const status: ToolStatus = {
-      id: tool.id,
-      name: tool.name,
-      installed: false,
-      source: "not-installed",
-      strategy: tool.installStrategy,
-    };
+function markInstalled(status: ToolStatus, location: ToolLocation): void {
+  status.installed = true;
+  status.source = location.source;
+  status.path = location.path;
+}
 
-    if (tool.installStrategy === "archive" && !tool.archive?.launcher) {
-      const bundleDir = await getArchiveTreeBundlePath(tool);
-      if (bundleDir) {
-        status.installed = true;
-        status.source = "archive-dist";
-        status.path = bundleDir;
-      }
-      statuses.push(status);
-      continue;
-    }
-
-    if (await isCommandAvailable(tool.checkCommand, tool.checkArgs)) {
-      status.installed = true;
-      status.source = "global-path";
-      status.path = tool.checkCommand;
-      const versionResult = await new Promise<string>((resolve) => {
-        let proc: ReturnType<typeof spawn>;
-        try {
-          proc = spawn(tool.checkCommand, ["--version"], {
-            stdio: ["ignore", "pipe", "pipe"],
-            shell: process.platform === "win32",
-            timeout: 5000,
-          });
-        } catch {
-          resolve("");
-          return;
-        }
-        let out = "";
-        proc.stdout?.on("data", (d) => (out += d));
-        proc.stderr?.on("data", (d) => (out += d));
-        proc.on("exit", () => resolve(out.trim().split("\n")[0]?.slice(0, 30) || ""));
-        proc.on("error", () => resolve(""));
-      });
-      status.version = versionResult || undefined;
-      statuses.push(status);
-      continue;
-    }
-
-    if (tool.installStrategy === "npm") {
-      const npmPath = await findNpmGlobalToolPath(tool.binaryName || tool.id);
-      if (npmPath) {
-        status.installed = true;
-        status.source = "npm-global";
-        status.path = npmPath;
-        statuses.push(status);
-        continue;
-      }
-    }
-
-    if (tool.installStrategy === "pip") {
-      const pipPath = await findPipUserToolPath(tool.binaryName || tool.id);
-      if (pipPath) {
-        status.installed = true;
-        status.source = "pip-user";
-        status.path = pipPath;
-        statuses.push(status);
-        continue;
-      }
-    }
-
-    if (
-      tool.installStrategy === "github" ||
-      tool.installStrategy === "maven" ||
-      tool.installStrategy === "archive"
-    ) {
-      const githubPath = await findGitHubToolPath(tool.binaryName || tool.id);
-      if (githubPath) {
-        status.installed = true;
-        status.source =
-          tool.installStrategy === "maven"
-            ? "maven-jar"
-            : tool.installStrategy === "archive"
-              ? "archive-dist"
-              : "github-release";
-        status.path = githubPath;
-        statuses.push(status);
-        continue;
-      }
-    }
-
-    const localBase = path.join(TOOLS_DIR, "node_modules", ".bin", tool.binaryName || tool.id);
-    const localPath = installerPlatform() === "win32" ? `${localBase}.cmd` : localBase;
+function readCommandVersion(command: string): Promise<string> {
+  return new Promise<string>((resolve) => {
+    let proc: ReturnType<typeof spawn>;
     try {
-      await fs.access(localPath);
-      if (await verifyToolBinary(localPath)) {
-        status.installed = true;
-        status.source = "choco-pi-lsp-auto";
-        status.path = localPath;
-        statuses.push(status);
-        continue;
-      }
-    } catch {}
-
-    if (tool.installStrategy === "npm") {
-      status.source = "npx-fallback";
+      proc = spawn(command, ["--version"], {
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: process.platform === "win32",
+        timeout: 5000,
+      });
+    } catch {
+      resolve("");
+      return;
     }
+    let out = "";
+    proc.stdout?.on("data", (d) => (out += d));
+    proc.stderr?.on("data", (d) => (out += d));
+    proc.on("exit", () => {
+      resolve(out.trim().split("\n")[0]?.slice(0, 30) || "");
+    });
+    proc.on("error", () => {
+      resolve("");
+    });
+  });
+}
 
-    statuses.push(status);
+function releaseSource(strategy: ToolDefinition["installStrategy"]): ToolSource {
+  if (strategy === "maven") return "maven-jar";
+  if (strategy === "archive") return "archive-dist";
+  return "github-release";
+}
+
+async function locateAutoInstalled(tool: ToolDefinition): Promise<ToolLocation | undefined> {
+  const localBase = path.join(
+    TOOLS_DIR,
+    "node_modules",
+    ".bin",
+    nonEmpty(tool.binaryName) ?? tool.id,
+  );
+  const localPath = installerPlatform() === "win32" ? `${localBase}.cmd` : localBase;
+  try {
+    await fs.access(localPath);
+    if (await verifyToolBinary(localPath)) {
+      return { source: "choco-pi-lsp-auto", path: localPath };
+    }
+  } catch {}
+  return undefined;
+}
+
+async function locateInstalledTool(tool: ToolDefinition): Promise<ToolLocation | undefined> {
+  const binaryName = nonEmpty(tool.binaryName) ?? tool.id;
+  if (tool.installStrategy === "npm") {
+    const npmPath = await findNpmGlobalToolPath(binaryName);
+    if (npmPath) return { source: "npm-global", path: npmPath };
+  }
+  if (tool.installStrategy === "pip") {
+    const pipPath = await findPipUserToolPath(binaryName);
+    if (pipPath) return { source: "pip-user", path: pipPath };
+  }
+  if (
+    tool.installStrategy === "github" ||
+    tool.installStrategy === "maven" ||
+    tool.installStrategy === "archive"
+  ) {
+    const githubPath = await findGitHubToolPath(binaryName);
+    if (githubPath) return { source: releaseSource(tool.installStrategy), path: githubPath };
+  }
+  return locateAutoInstalled(tool);
+}
+
+async function resolveToolStatus(tool: ToolDefinition): Promise<ToolStatus> {
+  const status: ToolStatus = {
+    id: tool.id,
+    name: tool.name,
+    installed: false,
+    source: "not-installed",
+    strategy: tool.installStrategy,
+  };
+
+  if (tool.installStrategy === "archive" && !tool.archive?.launcher) {
+    const bundleDir = await getArchiveTreeBundlePath(tool);
+    if (bundleDir) markInstalled(status, { source: "archive-dist", path: bundleDir });
+    return status;
   }
 
+  if (await isCommandAvailable(tool.checkCommand, tool.checkArgs)) {
+    markInstalled(status, { source: "global-path", path: tool.checkCommand });
+    status.version = (await readCommandVersion(tool.checkCommand)) || undefined;
+    return status;
+  }
+
+  const location = await locateInstalledTool(tool);
+  if (location) {
+    markInstalled(status, location);
+  } else if (tool.installStrategy === "npm") {
+    status.source = "npx-fallback";
+  }
+  return status;
+}
+
+export async function getAllToolStatuses(): Promise<ToolStatus[]> {
+  const statuses: ToolStatus[] = [];
+  for (const tool of TOOLS) {
+    statuses.push(await resolveToolStatus(tool));
+  }
   return statuses;
 }
 

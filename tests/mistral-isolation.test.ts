@@ -74,11 +74,36 @@ const usage = {
 const OVERFLOW =
   'Mistral API error (400): {"message":"Prompt 777916 > 262144 maximum context length","type":"invalid_request_prompt_too_long","code":"3059"}';
 
-async function assertUnchanged(key: string): Promise<void> {
-  const { provider, id } = split(key);
-  for (const feature of FEATURES)
-    assert.equal(isMistralTarget({ provider, id }, feature), false, key + " " + feature);
-  const base = {
+type CheckedModel = { key: string; provider: string; id: string };
+
+const EXEC_TOOL_CALL = {
+  type: "toolCall" as const,
+  id: "c1",
+  name: "exec",
+  arguments: { code: 'tools.exec_command({cmd: "x"});' },
+};
+
+const TOOL_RESULTS: ToolResultMessage[] = [
+  {
+    role: "toolResult",
+    toolCallId: "c1",
+    toolName: "bash",
+    content: [{ type: "text", text: "Tool bash not found" }],
+    isError: true,
+    timestamp: 2,
+  },
+  {
+    role: "toolResult",
+    toolCallId: "c1",
+    toolName: "exec",
+    content: [{ type: "text", text: "Script completed" }],
+    isError: false,
+    timestamp: 2,
+  },
+];
+
+function assistantBase({ provider, id }: CheckedModel) {
+  return {
     role: "assistant" as const,
     api: "mistral-conversations",
     provider,
@@ -86,43 +111,21 @@ async function assertUnchanged(key: string): Promise<void> {
     usage,
     timestamp: 1,
   };
+}
+
+function assertOverflowUntouched(model: CheckedModel): void {
   const overflow: AssistantMessage = {
-    ...base,
+    ...assistantBase(model),
     content: [],
     stopReason: "error",
     errorMessage: OVERFLOW,
   };
-  assert.equal(normalizeMistralOverflow(overflow), undefined, key);
-  const toolCall = {
-    type: "toolCall" as const,
-    id: "c1",
-    name: "exec",
-    arguments: { code: 'tools.exec_command({cmd: "x"});' },
-  };
-  const producer: AssistantMessage = {
-    ...base,
-    stopReason: "toolUse",
-    content: [toolCall],
-  };
-  const results: ToolResultMessage[] = [
-    {
-      role: "toolResult",
-      toolCallId: "c1",
-      toolName: "bash",
-      content: [{ type: "text", text: "Tool bash not found" }],
-      isError: true,
-      timestamp: 2,
-    },
-    {
-      role: "toolResult",
-      toolCallId: "c1",
-      toolName: "exec",
-      content: [{ type: "text", text: "Script completed" }],
-      isError: false,
-      timestamp: 2,
-    },
-  ];
-  for (const message of results) {
+  assert.equal(normalizeMistralOverflow(overflow), undefined, model.key);
+}
+
+function assertToolHintsUntouched(model: CheckedModel, producer: AssistantMessage): void {
+  const { key, provider, id } = model;
+  for (const message of TOOL_RESULTS) {
     assert.equal(
       hintMistralToolResult(message, { activeTools: ["exec", "wait"], producer }),
       undefined,
@@ -133,6 +136,9 @@ async function assertUnchanged(key: string): Promise<void> {
     const event = { type: "context" as const, messages: [targetProducer, message] };
     assert.equal(handler(event, { model: { provider, id } }), undefined, key);
   }
+}
+
+function assertTurnLimitSteerUntouched(model: CheckedModel, producer: AssistantMessage): void {
   const steerTurn = {
     type: "context" as const,
     messages: [
@@ -145,16 +151,21 @@ async function assertUnchanged(key: string): Promise<void> {
     ],
   };
   assert.equal(
-    createMistralContextHandler(() => ["exec"])(steerTurn, { model: { provider, id } }),
+    createMistralContextHandler(() => ["exec"])(steerTurn, {
+      model: { provider: model.provider, id: model.id },
+    }),
     undefined,
-    key,
+    model.key,
   );
+}
+
+function turnLimitFixture() {
   const listeners = new Set<AgentSessionEventListener>();
   const steers: string[] = [];
-  let priorCalls = 0;
-  const prior: NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]> = async () => {
-    priorCalls += 1;
-    return undefined;
+  const calls = { prior: 0 };
+  const prior: NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]> = () => {
+    calls.prior += 1;
+    return Promise.resolve(undefined);
   };
   const agent: NonNullable<TurnLimitSession["agent"]> = { beforeToolCall: prior };
   const session: TurnLimitSession = {
@@ -164,24 +175,56 @@ async function assertUnchanged(key: string): Promise<void> {
         listeners.delete(listener);
       };
     },
-    steer: async (text: string) => (steers.push(text), "queued" as const),
+    steer: (text: string) => Promise.resolve((steers.push(text), "queued" as const)),
     abort: async () => {},
     clearQueue: () => ({ steering: [], followUp: [] }),
     agent,
   };
+  return { listeners, steers, calls, agent, session };
+}
+
+async function assertRunnerTurnLimitUntouched(
+  model: CheckedModel,
+  producer: AssistantMessage,
+): Promise<void> {
+  const { listeners, steers, calls, agent, session } = turnLimitFixture();
   const limit = installRunnerTurnLimit(session, { maxTurns: 1 });
   for (let turn = 0; turn < 6; turn += 1)
     for (const listener of listeners)
       listener({ type: "turn_end", message: producer, toolResults: [] });
-  const call = { assistantMessage: producer, toolCall, args: {}, context: { messages: [] } };
-  assert.equal(await agent.beforeToolCall?.(call), undefined, key);
-  assert.equal(priorCalls, 1, key);
+  const call = {
+    assistantMessage: producer,
+    toolCall: EXEC_TOOL_CALL,
+    args: {},
+    context: { messages: [] },
+  };
+  assert.equal(await agent.beforeToolCall?.(call), undefined, model.key);
+  assert.equal(calls.prior, 1, model.key);
   assert.deepEqual(
     steers,
     ["You have reached your turn limit. Wrap up immediately — provide your final answer now."],
-    key,
+    model.key,
   );
   limit.unsubscribe();
+}
+
+async function assertUnchanged(key: string): Promise<void> {
+  const model = { key, ...split(key) };
+  for (const feature of FEATURES)
+    assert.equal(
+      isMistralTarget({ provider: model.provider, id: model.id }, feature),
+      false,
+      key + " " + feature,
+    );
+  assertOverflowUntouched(model);
+  const producer: AssistantMessage = {
+    ...assistantBase(model),
+    stopReason: "toolUse",
+    content: [EXEC_TOOL_CALL],
+  };
+  assertToolHintsUntouched(model, producer);
+  assertTurnLimitSteerUntouched(model, producer);
+  await assertRunnerTurnLimitUntouched(model, producer);
 }
 
 test("every profile model and every look-alike is untouched by the Mistral shims", async () => {

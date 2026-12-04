@@ -4,7 +4,6 @@ import type {
   ShellSectionRow,
   ShellViewerHost,
 } from "../../../choco-pi-subagents/src/ui/shell-section-contract.ts";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { ShellChangeEvent } from "../shell-manager.ts";
 import type { ShellsManager, ShellSummary } from "./shells-overlay.ts";
 import { sanitizeShellText, ShellOutputViewer } from "./shell-viewer.ts";
@@ -22,7 +21,7 @@ export interface ShellSectionManager extends ShellsManager {
 }
 
 interface ShellSectionHost {
-  registerShellSection(provider: ShellSectionProvider): ShellSectionRegistration;
+  registerShellSection: (provider: ShellSectionProvider) => ShellSectionRegistration;
 }
 
 interface ShellSectionRegistry {
@@ -32,6 +31,60 @@ interface ShellSectionRegistry {
 interface DisplayShell {
   shell: ShellSummary;
   settledAt?: number;
+}
+
+function lingeringRows(
+  shells: Map<string, DisplayShell>,
+  now: number,
+  lingerMs: number,
+  rootSessionId: string,
+): ShellSectionRow[] {
+  const rows: ShellSectionRow[] = [];
+  for (const [shellId, display] of shells) {
+    if (display.settledAt !== undefined && now - display.settledAt >= lingerMs) {
+      shells.delete(shellId);
+      continue;
+    }
+    rows.push(toSectionRow(display.shell, rootSessionId));
+  }
+  return rows;
+}
+
+async function openShellViewer(
+  manager: ShellSectionManager,
+  rootSessionId: string,
+  shellId: string,
+  ui: ShellViewerHost,
+  onOpened: (close: () => void) => void,
+): Promise<void> {
+  const summary = manager
+    .list({ requesterId: rootSessionId, isAdmin: true })
+    .shells.find((shell) => shell.shellId === shellId);
+  if (!summary) {
+    const safeShellId = truncateText(sanitizeShellText(shellId).trim(), MAX_DETAIL_LENGTH);
+    throw new Error(`Shell not found: ${safeShellId}`);
+  }
+  await ui.custom<undefined>(
+    (tui, theme, keybindings, done) => {
+      const viewer = new ShellOutputViewer(
+        tui,
+        manager,
+        rootSessionId,
+        summary,
+        theme,
+        done,
+        keybindings,
+      );
+      onOpened(() => {
+        done(undefined);
+      });
+      return viewer;
+    },
+    {
+      overlay: true,
+      overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" },
+    },
+  );
 }
 
 export function createShellSectionProvider(options: {
@@ -62,15 +115,7 @@ export function createShellSectionProvider(options: {
 
   return {
     rows(now) {
-      const rows: ShellSectionRow[] = [];
-      for (const [shellId, display] of shells) {
-        if (display.settledAt !== undefined && now - display.settledAt >= lingerMs) {
-          shells.delete(shellId);
-          continue;
-        }
-        rows.push(toSectionRow(display.shell, rootSessionId));
-      }
-      return rows;
+      return lingeringRows(shells, now, lingerMs, rootSessionId);
     },
     onChange(listener) {
       if (disposed) return () => {};
@@ -82,34 +127,8 @@ export function createShellSectionProvider(options: {
         .stop({ requesterId: rootSessionId, isAdmin: true, shellId })
         .then(() => undefined);
     },
-    async openViewer(shellId, ui: ShellViewerHost, onOpened) {
-      const summary = manager
-        .list({ requesterId: rootSessionId, isAdmin: true })
-        .shells.find((shell) => shell.shellId === shellId);
-      if (!summary) {
-        const safeShellId = truncateText(sanitizeShellText(shellId).trim(), MAX_DETAIL_LENGTH);
-        throw new Error(`Shell not found: ${safeShellId}`);
-      }
-      await ui.custom<undefined>(
-        (tui, theme, keybindings, done) => {
-          // SAFETY: Pi owns ui.custom and supplies its full Theme; the cross-package
-          const viewer = new ShellOutputViewer(
-            tui,
-            manager,
-            rootSessionId,
-            summary,
-            theme as Theme,
-            done,
-            keybindings,
-          );
-          onOpened(() => done(undefined));
-          return viewer;
-        },
-        {
-          overlay: true,
-          overlayOptions: { anchor: "center", width: "90%", maxHeight: "70%" },
-        },
-      );
+    openViewer(shellId, ui: ShellViewerHost, onOpened) {
+      return openShellViewer(manager, rootSessionId, shellId, ui, onOpened);
     },
     dispose() {
       if (disposed) return;

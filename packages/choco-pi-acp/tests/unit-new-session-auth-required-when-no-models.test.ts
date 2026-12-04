@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent, type SessionManagerLike } from "../src/acp/agent.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
 import type { PiRpcEvent, PiRpcProcessLike } from "../src/pi-rpc/process.ts";
@@ -21,8 +21,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {
@@ -51,16 +51,16 @@ class NoModelsProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return { models: [] };
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve({ models: [] });
   }
 
-  async getState(): Promise<PiState> {
-    return { thinkingLevel: "medium" };
+  getState(): Promise<PiState> {
+    return Promise.resolve({ thinkingLevel: "medium" });
   }
 }
 

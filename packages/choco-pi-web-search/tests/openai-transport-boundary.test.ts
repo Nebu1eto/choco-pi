@@ -4,8 +4,11 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, num, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const openaiUrl = new URL("../openai-search.ts", import.meta.url).href;
+const FailureSchema = openObject({ name: str(), kind: str(), message: str() });
 
 interface ChildResult {
   status: number | null;
@@ -19,7 +22,11 @@ async function runChild(
 ): Promise<ChildResult> {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-openai-transport-"));
   if (options.config) {
-    await writeFile(join(root, "web-search.json"), JSON.stringify(options.config), "utf8");
+    await writeFile(
+      join(root, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: options.config } }),
+      "utf8",
+    );
   }
   const child = spawn(process.execPath, ["--input-type=module"], {
     env: {
@@ -82,11 +89,14 @@ for (const conversationProvider of ["anthropic", "synthetic"] as const) {
       { config: { openaiResponsesUrl: "https://responses.example.test/v1/responses" } },
     );
     assert.equal(result.status, 0, result.stderr);
-    const output: {
-      attempted: string[];
-      auth: { providerId: string; transport: string; billing: string };
-      calls: Array<{ url: string; authorization: string }>;
-    } = JSON.parse(result.stdout.trim());
+    const output = decodeJson(
+      openObject({
+        attempted: arr(str()),
+        auth: openObject({ providerId: str(), transport: str(), billing: str() }),
+        calls: arr(openObject({ url: str(), authorization: str() })),
+      }),
+      result.stdout.trim(),
+    );
     assert.deepEqual(output.attempted, ["openai"]);
     assert.deepEqual(output.auth, {
       providerId: "openai",
@@ -118,10 +128,10 @@ test("cancellation during registry auth prevents the HTTP request", async () => 
     console.log(JSON.stringify({ fetchCalls, failure }));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const output: {
-    fetchCalls: number;
-    failure: { name: string; kind: string; message: string };
-  } = JSON.parse(result.stdout.trim());
+  const output = decodeJson(
+    openObject({ fetchCalls: num(), failure: FailureSchema }),
+    result.stdout.trim(),
+  );
   assert.equal(output.fetchCalls, 0);
   assert.equal(output.failure.name, "AbortError");
   assert.equal(output.failure.kind, "cancelled");
@@ -146,9 +156,7 @@ test("stale context during registry auth remains a typed hard stop", async () =>
     console.log(JSON.stringify({ failure }));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const output: { failure: { name: string; kind: string; message: string } } = JSON.parse(
-    result.stdout.trim(),
-  );
+  const output = decodeJson(openObject({ failure: FailureSchema }), result.stdout.trim());
   assert.equal(output.failure.name, "SearchTransportError");
   assert.equal(output.failure.kind, "stale");
   assert.doesNotMatch(output.failure.message, /must-not-be-used/);
@@ -172,7 +180,7 @@ test("resolved-auth request failures redact credentials", async () => {
   `);
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stdout, /api-super-secret/);
-  const failure: { name: string; kind: string; message: string } = JSON.parse(result.stdout.trim());
+  const failure = decodeJson(FailureSchema, result.stdout.trim());
   assert.equal(failure.name, "SearchTransportError");
   assert.equal(failure.kind, "network");
   assert.match(failure.message, /\[redacted\]/);
@@ -200,7 +208,11 @@ test("environment API auth survives a fully unauthenticated built-in OpenAI cata
   );
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stdout, /environment-api-secret/);
-  const output: { attempted: string[]; auth: { providerId: string; billing: string } } = JSON.parse(
+  const output = decodeJson(
+    openObject({
+      attempted: arr(str()),
+      auth: openObject({ providerId: str(), billing: str() }),
+    }),
     result.stdout.trim(),
   );
   assert.deepEqual(output.attempted, ["openai", "openai-codex"]);
@@ -232,10 +244,10 @@ test("registry ok:false is a typed auth hard stop", async () => {
     { env: { OPENAI_API_KEY: "must-not-be-used" } },
   );
   assert.equal(result.status, 0, result.stderr);
-  const output: {
-    attempted: string[];
-    failure: { name: string; kind: string; message: string };
-  } = JSON.parse(result.stdout.trim());
+  const output = decodeJson(
+    openObject({ attempted: arr(str()), failure: FailureSchema }),
+    result.stdout.trim(),
+  );
   assert.deepEqual(output.attempted, ["openai", "openai-codex"]);
   assert.equal(output.failure.name, "SearchTransportError");
   assert.equal(output.failure.kind, "auth");
@@ -255,7 +267,7 @@ test("thrown registry credential failure is a typed auth hard stop", async () =>
     console.log(JSON.stringify(failure));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const failure: { name: string; kind: string; message: string } = JSON.parse(result.stdout.trim());
+  const failure = decodeJson(FailureSchema, result.stdout.trim());
   assert.equal(failure.name, "SearchTransportError");
   assert.equal(failure.kind, "auth");
   assert.match(failure.message, /credential store unavailable/);
@@ -274,7 +286,7 @@ test("thrown registry enumeration failure is a typed config hard stop", async ()
     console.log(JSON.stringify(failure));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const failure: { name: string; kind: string; message: string } = JSON.parse(result.stdout.trim());
+  const failure = decodeJson(FailureSchema, result.stdout.trim());
   assert.equal(failure.name, "SearchTransportError");
   assert.equal(failure.kind, "config");
   assert.match(failure.message, /registry unavailable/);

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compile, type JsonSchema, type Static } from "@earendil-works/pi-schema";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { globalPropertyValue } from "./helpers/runtime-load.ts";
 import {
   CODEX_USAGE_LIMIT_ENTRY,
   CodexUsageLimitEntrySchema,
@@ -38,9 +38,9 @@ function policy(owner: string): UsageLimitPolicy {
   return {
     owner,
     generation: 1,
-    preference: async () => "none",
+    preference: () => Promise.resolve("none"),
     classify: () => undefined,
-    corroborate: async (classification) => ({ ready: false, classification }),
+    corroborate: (classification) => Promise.resolve({ ready: false, classification }),
     pickFallback: () => undefined,
     closeProvider: () => undefined,
     isClosed: () => false,
@@ -48,14 +48,13 @@ function policy(owner: string): UsageLimitPolicy {
 }
 
 function withSlot(symbol: symbol, value: RuntimeValue, run: () => void): void {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
   const hadValue = Object.prototype.hasOwnProperty.call(globalThis, symbol);
-  const previous = slots[symbol];
+  const previous = globalPropertyValue(symbol);
   try {
-    slots[symbol] = value;
+    Reflect.set(globalThis, symbol, value);
     run();
   } finally {
-    if (hadValue) slots[symbol] = previous;
+    if (hadValue) Reflect.set(globalThis, symbol, previous);
     else Reflect.deleteProperty(globalThis, symbol);
   }
 }

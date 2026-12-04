@@ -1,3 +1,5 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { isString, isNumber } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -28,20 +30,20 @@ function isRecord<T>(value: T): value is Extract<T, object> & ErrorRecord {
   return isJsonObject(value);
 }
 
-function asNumber<T>(value: T): number | undefined {
+function asNumber(value: BoundaryValue): number | undefined {
   if (isNumber(value) && Number.isFinite(value)) return value;
   if (!isString(value) || !value.trim()) return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function asString<T>(value: T): string | undefined {
+function asString(value: BoundaryValue): string | undefined {
   return isString(value) && value.trim() ? value.trim() : undefined;
 }
 
 function parseJsonObject(value: string): ErrorRecord | undefined {
   try {
-    const parsed: object = JSON.parse(value);
+    const parsed: unknown = JSON.parse(value);
     return isRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -59,10 +61,10 @@ function extractJsonObjectFromMessage(message: string): ErrorRecord | undefined 
   return undefined;
 }
 
-function normalizeCodexErrorEnvelope<T>(value: T): CodexErrorEnvelope | undefined {
+function normalizeCodexErrorEnvelope(value: BoundaryValue): CodexErrorEnvelope | undefined {
   if (!isRecord(value)) return undefined;
-  const error = isRecord(value["error"]!) ? value["error"]! : undefined;
-  const rawHeaders = value["headers"];
+  const error = isRecord(value.error!) ? value.error : undefined;
+  const rawHeaders = value.headers;
   const headers: Record<string, string | number | undefined> = {};
   if (isRecord(rawHeaders)) {
     for (const [key, headerValue] of Object.entries(rawHeaders)) {
@@ -72,15 +74,15 @@ function normalizeCodexErrorEnvelope<T>(value: T): CodexErrorEnvelope | undefine
     }
   }
   return {
-    status_code: asNumber(value["status_code"]!),
+    status_code: asNumber(value.status_code),
     error: error
       ? {
-          code: asString(error["code"]!),
-          type: asString(error["type"]!),
-          message: asString(error["message"]!),
-          plan_type: asString(error["plan_type"]!),
-          resets_at: asNumber(error["resets_at"]!),
-          resets_in_seconds: asNumber(error["resets_in_seconds"]!),
+          code: asString(error.code),
+          type: asString(error.type),
+          message: asString(error.message),
+          plan_type: asString(error.plan_type),
+          resets_at: asNumber(error.resets_at),
+          resets_in_seconds: asNumber(error.resets_in_seconds),
         }
       : undefined,
     headers: isRecord(rawHeaders) ? headers : undefined,
@@ -158,40 +160,62 @@ function usageLimitDetails(
   return details;
 }
 
-export function parseCodexUsageLimitError<T>(value: T): CodexUsageLimitParseResult | undefined {
-  const envelope = normalizeCodexErrorEnvelope(
+function usageLimitEnvelope(value: BoundaryValue): CodexErrorEnvelope | undefined {
+  return normalizeCodexErrorEnvelope(
     isString(value) ? (parseJsonObject(value) ?? extractJsonObjectFromMessage(value)) : value,
   );
-  if (!envelope) return undefined;
-  const code = envelope.error?.code ?? envelope.error?.type ?? "";
-  if (!isTerminalRateLimitError(`${code} ${envelope.error?.message ?? ""}`)) return undefined;
+}
 
-  const plan = envelope.error?.plan_type ? ` (${envelope.error.plan_type.toLowerCase()} plan)` : "";
+function planSuffix(planType: string | undefined): string {
+  return planType ? ` (${planType.toLowerCase()} plan)` : "";
+}
+
+function labelled(name: string | undefined, prefix: string, fallback: string): string {
+  return name ? `${prefix} ${name}` : fallback;
+}
+
+function usageLimitWindows(
+  headers: CodexErrorEnvelope["headers"],
+): [string | undefined, string | undefined] {
+  const activeLimit = header(headers, "X-Codex-Active-Limit");
+  const main = formatLimitUsage(
+    headers,
+    "X-Codex-",
+    labelled(activeLimit, "Current", "Current limit"),
+  );
+  const extraName = header(headers, "X-Codex-Bengalfox-Limit-Name");
+  const extra = formatLimitUsage(
+    headers,
+    "X-Codex-Bengalfox-",
+    labelled(extraName, "Extra", "Extra limit"),
+  );
+  return [main, extra];
+}
+
+export function parseCodexUsageLimitError(
+  value: BoundaryValue,
+): CodexUsageLimitParseResult | undefined {
+  const envelope = usageLimitEnvelope(value);
+  if (!envelope) return undefined;
+  const error = envelope.error;
+  const code = error?.code ?? error?.type ?? "";
+  if (!isTerminalRateLimitError(`${code} ${error?.message ?? ""}`)) return undefined;
+
+  const plan = planSuffix(error?.plan_type);
   const resetSeconds =
-    envelope.error?.resets_in_seconds ??
+    error?.resets_in_seconds ??
     asNumber(header(envelope.headers, "X-Codex-Primary-Reset-After-Seconds"));
   const resetsAt =
-    envelope.error?.resets_at ?? asNumber(header(envelope.headers, "X-Codex-Primary-Reset-At"));
+    error?.resets_at ?? asNumber(header(envelope.headers, "X-Codex-Primary-Reset-At"));
   const reset = formatReset(resetSeconds, resetsAt);
-  const activeLimit = header(envelope.headers, "X-Codex-Active-Limit");
-  const main = formatLimitUsage(
-    envelope.headers,
-    "X-Codex-",
-    activeLimit ? `Current ${activeLimit}` : "Current limit",
-  );
-  const extraName = header(envelope.headers, "X-Codex-Bengalfox-Limit-Name");
-  const extra = formatLimitUsage(
-    envelope.headers,
-    "X-Codex-Bengalfox-",
-    extraName ? `Extra ${extraName}` : "Extra limit",
-  );
+  const [main, extra] = usageLimitWindows(envelope.headers);
   return {
     message: [`Codex usage limit reached${plan}.`, reset, main, extra].filter(Boolean).join(" "),
-    details: usageLimitDetails(envelope.error?.plan_type, resetSeconds, resetsAt),
+    details: usageLimitDetails(error?.plan_type, resetSeconds, resetsAt),
   };
 }
 
-export function formatCodexUsageLimitError<T>(value: T): string | undefined {
+export function formatCodexUsageLimitError(value: BoundaryValue): string | undefined {
   return parseCodexUsageLimitError(value)?.message;
 }
 
@@ -205,22 +229,24 @@ export function attachCodexUsageLimitDetails<E extends Error>(
   return error;
 }
 
-export function resolveCodexUsageLimitDetails<T>(error: T): CodexUsageLimitDetails | undefined {
+export function resolveCodexUsageLimitDetails(
+  error: BoundaryValue,
+): CodexUsageLimitDetails | undefined {
   if (error instanceof Error) {
     const attached = usageLimitDetailsByError.get(error);
     if (attached) return attached;
   }
   if (isRecord(error)) {
-    const payload = error["payload"]!;
+    const payload = error.payload!;
     if (isRecord(payload)) {
       const fromEvent = parseCodexUsageLimitError(payload);
       if (fromEvent) return fromEvent.details;
-      const response = payload["response"]!;
+      const response = payload.response!;
       const fromResponse = isRecord(response) ? parseCodexUsageLimitError(response) : undefined;
       if (fromResponse) return fromResponse.details;
     }
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   return parseCodexUsageLimitError(message)?.details;
 }
 
@@ -236,9 +262,9 @@ export function isRetryableStreamStatus(status: number): boolean {
   return (status < 200 || status >= 300) && status !== 400 && status !== 401 && status !== 429;
 }
 
-export function buildProviderErrorMessage<T>(error: T): string {
-  const message = error instanceof Error ? error.message : String(error);
-  const code = isRecord(error) ? asString(error["code"]!) : undefined;
+export function buildProviderErrorMessage(error: BoundaryValue): string {
+  const message = errorMessage(error);
+  const code = isRecord(error) ? asString(error.code) : undefined;
   if (code === "invalid_prompt") {
     return "OpenAI blocked this request (invalid_prompt - reason unknown).";
   }
@@ -254,9 +280,9 @@ export function buildProviderErrorMessage<T>(error: T): string {
   return message;
 }
 
-export function createErrorMessage<T>(
+export function createErrorMessage(
   message: AssistantMessage,
-  error: T,
+  error: BoundaryValue,
   aborted: boolean,
 ): AssistantMessage {
   for (const block of message.content) {
@@ -274,41 +300,65 @@ interface ParsedErrorResponse {
   usageLimit?: CodexUsageLimitDetails | undefined;
 }
 
+interface ErrorResponseDetails {
+  message: string;
+  friendlyMessage: string | undefined;
+  code: string | undefined;
+  usageLimit: CodexUsageLimitDetails | undefined;
+}
+
+type CodexErrorBody = NonNullable<CodexErrorEnvelope["error"]>;
+
+function applyRateLimitFallback(details: ErrorResponseDetails, err: CodexErrorBody): void {
+  const plan = planSuffix(err.plan_type);
+  const mins = err.resets_at
+    ? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
+    : undefined;
+  const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
+  details.friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
+  details.usageLimit = usageLimitDetails(err.plan_type, undefined, err.resets_at);
+}
+
+function applyErrorBody(details: ErrorResponseDetails, raw: string, response: Response): void {
+  const parsed = parseJsonObject(raw);
+  if (!parsed) return;
+  const usageLimitResult = parseCodexUsageLimitError({
+    ...parsed,
+    status_code: response.status,
+    headers: Object.fromEntries(response.headers.entries()),
+  });
+  details.friendlyMessage = usageLimitResult?.message;
+  details.usageLimit = usageLimitResult?.details;
+  const err = normalizeCodexErrorEnvelope(parsed)?.error;
+  if (!err) return;
+  details.code = err.code ?? err.type;
+  if (
+    !details.friendlyMessage &&
+    isTerminalRateLimitError(`${details.code ?? ""} ${err.message ?? ""}`)
+  ) {
+    applyRateLimitFallback(details, err);
+  }
+  const friendly = details.friendlyMessage === "" ? undefined : details.friendlyMessage;
+  details.message = friendly ?? err.message ?? details.message;
+}
+
 export async function parseErrorResponse(response: Response): Promise<ParsedErrorResponse> {
   const raw = await response.text();
-  let message = raw || response.statusText || "Request failed";
-  let friendlyMessage: string | undefined;
-  let code: string | undefined;
-  let usageLimit: CodexUsageLimitDetails | undefined;
-
+  const details: ErrorResponseDetails = {
+    message: raw || response.statusText || "Request failed",
+    friendlyMessage: undefined,
+    code: undefined,
+    usageLimit: undefined,
+  };
   try {
-    const parsed = parseJsonObject(raw);
-    if (!parsed) throw new Error("Malformed error response");
-    const usageLimitResult = parseCodexUsageLimitError({
-      ...parsed,
-      status_code: response.status,
-      headers: Object.fromEntries(response.headers.entries()),
-    });
-    friendlyMessage = usageLimitResult?.message;
-    usageLimit = usageLimitResult?.details;
-    const err = normalizeCodexErrorEnvelope(parsed)?.error;
-    if (err) {
-      code = err.code || err.type;
-      if (!friendlyMessage && isTerminalRateLimitError(`${code ?? ""} ${err.message ?? ""}`)) {
-        const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
-        const mins = err.resets_at
-          ? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
-          : undefined;
-        const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
-        friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
-        usageLimit = usageLimitDetails(err.plan_type, undefined, err.resets_at);
-      }
-      message = friendlyMessage || err.message || message;
-    }
+    applyErrorBody(details, raw, response);
   } catch {}
 
-  const result: ParsedErrorResponse = { message, friendlyMessage };
-  if (code) result.code = code;
-  if (usageLimit) result.usageLimit = usageLimit;
+  const result: ParsedErrorResponse = {
+    message: details.message,
+    friendlyMessage: details.friendlyMessage,
+  };
+  if (details.code) result.code = details.code;
+  if (details.usageLimit) result.usageLimit = details.usageLimit;
   return result;
 }

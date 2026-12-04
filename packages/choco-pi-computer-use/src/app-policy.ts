@@ -190,12 +190,15 @@ export function replaceHostAncestryProbeForTest(probe: HostAncestryProbe): () =>
     hostState = { status: "pending", pids: fallbackHostPids() };
   };
   reset(probe);
-  return () => reset(previous);
+  return () => {
+    reset(previous);
+  };
 }
 
 function hostBundleId(): string | undefined {
   const value = process.env[HOST_BUNDLE_ENV]?.trim();
-  return value ? value : undefined;
+  if (!value) return undefined;
+  return value;
 }
 
 function key(bundleId: string): string {
@@ -250,6 +253,13 @@ export function effectiveAppBlocklist(): EffectiveAppBlocklist {
   return { bundleIds, pids: [...hostState.pids], clientPid: process.pid };
 }
 
+function hostAncestryLine(host: HostProcessState): string {
+  const pids = host.pids.join(", ");
+  if (host.status === "resolved") return `pids ${pids}`;
+  if (host.status === "pending") return `lookup pending; blocking pids ${pids} meanwhile`;
+  return `lookup failed (${host.error ?? "unknown error"}); blocking only pids ${pids} plus the static rules`;
+}
+
 export function appPolicyStatusLines(): string[] {
   const settings = getAppPolicySettings();
   const loaded = getLoadedComputerUseConfig();
@@ -265,12 +275,7 @@ export function appPolicyStatusLines(): string[] {
       isHostBundle(bundleId) ||
       !DEFAULT_BLOCKED_APPS.some((app) => key(app.bundleId) === key(bundleId)),
   );
-  const ancestry =
-    host.status === "resolved"
-      ? `pids ${host.pids.join(", ")}`
-      : host.status === "pending"
-        ? `lookup pending; blocking pids ${host.pids.join(", ")} meanwhile`
-        : `lookup failed (${host.error ?? "unknown error"}); blocking only pids ${host.pids.join(", ")} plus the static rules`;
+  const ancestry = hostAncestryLine(host);
   const lines = [
     `blocked apps (default): ${DEFAULT_BLOCKED_APPS.filter((app) => !lifted.includes(app))
       .map((app) => app.bundleId)

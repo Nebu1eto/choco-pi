@@ -9,6 +9,8 @@ import {
   createGunzip,
   createInflate,
   createInflateRaw,
+  type Inflate,
+  type InflateRaw,
 } from "node:zlib";
 
 export interface ApprovedAddress {
@@ -92,7 +94,7 @@ const zlibOptions = {
 };
 
 class InflateStream extends Transform {
-  #inflateStream: ReturnType<typeof createInflate> | undefined;
+  #inflateStream: Inflate | InflateRaw | undefined;
 
   override _transform(chunk: Buffer, encoding: BufferEncoding, callback: TransformCallback): void {
     if (!this.#inflateStream) {
@@ -162,8 +164,8 @@ async function writeRequestBody(
   }
   const reader = body.getReader();
   const cancel = () => {
-    void reader.cancel().catch((error) => {
-      request.destroy(error instanceof Error ? error : new Error(String(error)));
+    void reader.cancel().catch((cause: unknown) => {
+      request.destroy(cause instanceof Error ? cause : new Error(String(cause)));
     });
   };
   request.once("close", cancel);
@@ -176,7 +178,10 @@ async function writeRequestBody(
         break;
       }
       await new Promise<void>((resolve, reject) => {
-        request.write(chunk.value, (error) => (error ? reject(error) : resolve()));
+        request.write(chunk.value, (error) => {
+          if (error) reject(error);
+          else resolve();
+        });
       });
     }
   } finally {
@@ -216,19 +221,21 @@ export async function fetchApprovedRemoteUrl(
     const abort = () =>
       request.destroy(new DOMException("The operation was aborted", "AbortError"));
     input.signal.addEventListener("abort", abort, { once: true });
-    request.once("close", () => input.signal.removeEventListener("abort", abort));
+    request.once("close", () => {
+      input.signal.removeEventListener("abort", abort);
+    });
     request.once("error", reject);
     request.once("response", (message) => {
       try {
         resolve(responseFromMessage(message, input.method, url.href));
       } catch (error) {
         message.destroy();
-        reject(error);
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
     if (input.signal.aborted) abort();
-    void writeRequestBody(request, input.body).catch((error) => {
-      request.destroy(error instanceof Error ? error : new Error(String(error)));
+    void writeRequestBody(request, input.body).catch((cause: unknown) => {
+      request.destroy(cause instanceof Error ? cause : new Error(String(cause)));
     });
   });
 }

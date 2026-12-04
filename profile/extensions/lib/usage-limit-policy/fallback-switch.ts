@@ -61,6 +61,22 @@ async function restoreUserSelection<M extends UsageLimitModel, C extends UsageLi
   }
 }
 
+async function setModelAsSelf<M extends UsageLimitModel, C extends UsageLimitHostContext<M>>(
+  pi: UsageLimitHost<M, C>,
+  state: ControllerState<M, C>,
+  model: M,
+  key: string,
+): Promise<boolean> {
+  try {
+    return await pi.setModel(model);
+  } catch (error) {
+    if (isStaleContextError(error)) throw error;
+    return false;
+  } finally {
+    if (state.selfSelecting === key) state.selfSelecting = undefined;
+  }
+}
+
 export async function switchToFallback<
   M extends UsageLimitModel,
   C extends UsageLimitHostContext<M>,
@@ -105,15 +121,9 @@ export async function switchToFallback<
     const inFlight: InFlightSwitch<M> = {};
     state.selfSelecting = key;
     state.inFlightSwitch = inFlight;
-    let switched = false;
+    let switched: boolean;
     try {
-      try {
-        switched = await pi.setModel(model);
-      } catch (error) {
-        if (isStaleContextError(error)) throw error;
-      } finally {
-        if (state.selfSelecting === key) state.selfSelecting = undefined;
-      }
+      switched = await setModelAsSelf(pi, state, model, key);
       if (!live()) {
         await restoreUserSelection(pi, state, recovery, session, ctx, inFlight);
         return false;

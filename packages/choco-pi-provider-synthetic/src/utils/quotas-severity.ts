@@ -148,16 +148,73 @@ export function getProjectedPercent(usedPercent: number, pacePercent: number | n
   return Math.max(0, (usedPercent / effectivePace) * 100);
 }
 
+interface SeverityThresholds {
+  readonly warn: number;
+  readonly high: number;
+  readonly critical: number;
+}
+
+const FIXED_THRESHOLDS: SeverityThresholds = { warn: 80, high: 90, critical: 100 };
+
+function severityFor(projectedPercent: number, thresholds: SeverityThresholds): RiskSeverity {
+  if (projectedPercent >= thresholds.critical) return "critical";
+  if (projectedPercent >= thresholds.high) return "high";
+  if (projectedPercent >= thresholds.warn) return "warning";
+  return "none";
+}
+
+interface UnpacedOutlook {
+  readonly projectedPercent: number;
+  readonly projectionHorizonMs: number | null;
+  readonly timeToEmptyMs: number | null;
+  readonly severity: RiskSeverity;
+}
+
+function unpacedOutlook(
+  window: QuotaWindow,
+  projectedPercent: number,
+  projection: ProjectionHint | undefined,
+): UnpacedOutlook {
+  const flat = { projectedPercent, projectionHorizonMs: null, timeToEmptyMs: null };
+  if (window.limited) return { ...flat, severity: "critical" };
+  if (!projection) return { ...flat, severity: severityFor(projectedPercent, FIXED_THRESHOLDS) };
+  if (projection.kind === "stable") return { ...flat, severity: "none" };
+  return {
+    projectedPercent: projection.usedPercent,
+    projectionHorizonMs: projection.horizonMs,
+    timeToEmptyMs: projection.timeToEmptyMs ?? null,
+    severity: severityFor(projection.usedPercent, FIXED_THRESHOLDS),
+  };
+}
+
+function pacedThresholds(progress: number): SeverityThresholds & { readonly usedFloor: number } {
+  return {
+    usedFloor: interpolate(THRESHOLDS.usedFloor.start, THRESHOLDS.usedFloor.end, progress),
+    warn: interpolate(THRESHOLDS.warnProjected.start, THRESHOLDS.warnProjected.end, progress),
+    high: interpolate(THRESHOLDS.highProjected.start, THRESHOLDS.highProjected.end, progress),
+    critical: interpolate(
+      THRESHOLDS.criticalProjected.start,
+      THRESHOLDS.criticalProjected.end,
+      progress,
+    ),
+  };
+}
+
+function pacedSeverity(
+  window: QuotaWindow,
+  projectedPercent: number,
+  thresholds: SeverityThresholds & { readonly usedFloor: number },
+): RiskSeverity {
+  if (window.limited) return "critical";
+  if (window.usedPercent < thresholds.usedFloor) return "none";
+  return severityFor(projectedPercent, thresholds);
+}
+
 export function assessWindow(window: QuotaWindow, projection?: ProjectionHint): RiskAssessment {
   const rawPace = window.showPace ? getPacePercent(window) : null;
   const pacePercent = rawPace !== null ? rawPace * (window.paceScale ?? 1) : null;
   const projectedPercent = getProjectedPercent(window.usedPercent, pacePercent);
-
-  let progress: number | null = null;
-  if (pacePercent !== null) {
-    progress = pacePercent / 100;
-  }
-
+  const progress = pacePercent !== null ? pacePercent / 100 : null;
   const base: WindowProjection = {
     pacePercent,
     progress,
@@ -168,86 +225,28 @@ export function assessWindow(window: QuotaWindow, projection?: ProjectionHint): 
   };
 
   if (progress === null) {
-    let severity: RiskSeverity = "none";
-    let effectiveProjected = projectedPercent;
-    let projectionHorizonMs: number | null = null;
-    let timeToEmptyMs: number | null = null;
-
-    if (window.limited) {
-      severity = "critical";
-    } else if (projection) {
-      if (projection.kind === "stable") {
-        severity = "none";
-      } else {
-        effectiveProjected = projection.usedPercent;
-        projectionHorizonMs = projection.horizonMs;
-        timeToEmptyMs = projection.timeToEmptyMs ?? null;
-        if (effectiveProjected >= 100) severity = "critical";
-        else if (effectiveProjected >= 90) severity = "high";
-        else if (effectiveProjected >= 80) severity = "warning";
-      }
-    } else if (projectedPercent >= 100) {
-      severity = "critical";
-    } else if (projectedPercent >= 90) {
-      severity = "high";
-    } else if (projectedPercent >= 80) {
-      severity = "warning";
-    }
-
+    const outlook = unpacedOutlook(window, projectedPercent, projection);
     return {
       ...base,
-      projectedPercent: effectiveProjected,
-      projectionHorizonMs,
-      timeToEmptyMs,
+      projectedPercent: outlook.projectedPercent,
+      projectionHorizonMs: outlook.projectionHorizonMs,
+      timeToEmptyMs: outlook.timeToEmptyMs,
       usedFloorPercent: null,
-      warnProjectedPercent: 80,
-      highProjectedPercent: 90,
-      criticalProjectedPercent: 100,
-      severity,
+      warnProjectedPercent: FIXED_THRESHOLDS.warn,
+      highProjectedPercent: FIXED_THRESHOLDS.high,
+      criticalProjectedPercent: FIXED_THRESHOLDS.critical,
+      severity: outlook.severity,
     };
   }
 
-  const usedFloorPercent = interpolate(
-    THRESHOLDS.usedFloor.start,
-    THRESHOLDS.usedFloor.end,
-    progress,
-  );
-  const warnProjectedPercent = interpolate(
-    THRESHOLDS.warnProjected.start,
-    THRESHOLDS.warnProjected.end,
-    progress,
-  );
-  const highProjectedPercent = interpolate(
-    THRESHOLDS.highProjected.start,
-    THRESHOLDS.highProjected.end,
-    progress,
-  );
-  const criticalProjectedPercent = interpolate(
-    THRESHOLDS.criticalProjected.start,
-    THRESHOLDS.criticalProjected.end,
-    progress,
-  );
-
-  let severity: RiskSeverity = "none";
-  if (window.limited) {
-    severity = "critical";
-  } else if (window.usedPercent >= usedFloorPercent) {
-    if (projectedPercent >= criticalProjectedPercent) {
-      severity = "critical";
-    } else if (projectedPercent >= highProjectedPercent) {
-      severity = "high";
-    } else if (projectedPercent >= warnProjectedPercent) {
-      severity = "warning";
-    }
-  }
-
+  const thresholds = pacedThresholds(progress);
   return {
     ...base,
-    usedFloorPercent,
-    warnProjectedPercent,
-    highProjectedPercent,
-    criticalProjectedPercent,
-    severity,
+    usedFloorPercent: thresholds.usedFloor,
+    warnProjectedPercent: thresholds.warn,
+    highProjectedPercent: thresholds.high,
+    criticalProjectedPercent: thresholds.critical,
+    severity: pacedSeverity(window, projectedPercent, thresholds),
   };
 }
 
@@ -262,14 +261,13 @@ export function formatTimeRemaining(date: Date): string {
   return totalMins >= 1 ? `${totalMins}m` : `${totalSecs}s`;
 }
 
+const SEVERITY_COLORS = {
+  critical: "error",
+  high: "error",
+  warning: "warning",
+  none: "success",
+} satisfies Record<RiskSeverity, "success" | "warning" | "error">;
+
 export function getSeverityColor(severity: RiskSeverity): "success" | "warning" | "error" {
-  switch (severity) {
-    case "critical":
-    case "high":
-      return "error";
-    case "warning":
-      return "warning";
-    default:
-      return "success";
-  }
+  return SEVERITY_COLORS[severity];
 }

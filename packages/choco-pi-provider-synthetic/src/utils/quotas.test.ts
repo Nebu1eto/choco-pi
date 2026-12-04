@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { RuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { detectBillingMode } from "./quotas";
 
 describe("detectBillingMode", () => {
@@ -32,7 +33,9 @@ describe("detectBillingMode", () => {
   });
 
   it("rejects malformed subscription quota windows", () => {
-    expect(detectBillingMode(JSON.parse('{"subscription":{}}'))).toBe("pay-as-you-go");
-    expect(detectBillingMode(JSON.parse('{"weeklyTokenLimit":true}'))).toBe("pay-as-you-go");
+    const emptySubscription: RuntimeRecord = { subscription: {} };
+    const booleanWeeklyLimit: RuntimeRecord = { weeklyTokenLimit: true };
+    expect(detectBillingMode(emptySubscription)).toBe("pay-as-you-go");
+    expect(detectBillingMode(booleanWeeklyLimit)).toBe("pay-as-you-go");
   });
 });

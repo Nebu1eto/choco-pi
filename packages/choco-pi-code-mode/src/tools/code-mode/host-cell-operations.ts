@@ -66,9 +66,9 @@ export class CodeModeHostCellOperations {
     const abort = operationAbort(this.session, id);
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const value = await this.session.requestWithId(id, request, (response) =>
-        this.delegation.bindResponse(response, context),
-      );
+      const value = await this.session.requestWithId(id, request, (response) => {
+        this.delegation.bindResponse(response, context);
+      });
       const wrapped = runtimeOutcome(value);
       if (!wrapped) throw new Error(invalidOutcomeMessage);
       const response = this.delegation.attach(parseRuntimeResponse(wrapped));

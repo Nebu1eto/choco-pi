@@ -1,8 +1,22 @@
+import { compile, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { errorCode } from "@choco-pi/shared/value-guards";
+import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
 import { propertiesWhen } from "../../lib/runtime-values.ts";
 import {
+  isBigInt,
+  isBoolean,
+  isFunction,
+  isRuntimeRecord,
   isNumber,
   isObject,
+  isRuntimeArray,
   isString,
+  isSymbol,
   runtimeTypeOf,
   type RuntimeValue,
 } from "../../lib/runtime-values.ts";
@@ -149,8 +163,7 @@ const GH_UNAUTHENTICATED_MESSAGE =
   "GitHub CLI is not authenticated. Run `gh auth login` and retry; no review was submitted.";
 
 function isMissingBinary(error: RuntimeValue): boolean {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const code = errorCode(error);
   return code === "ENOENT" || code === "EACCES";
 }
 
@@ -179,49 +192,54 @@ function pickString(source: Record<string, RuntimeValue>, key: string): string |
   return isString(value) && value.trim() ? value : undefined;
 }
 
+function embeddedJsonObject(text: string): JsonObject | undefined {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  let parsed: JsonData;
+  try {
+    parsed = parseJsonValue(text.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+  return jsonObjectOf(parsed);
+}
+
+function fieldErrorFrom(
+  entry: RuntimeValue,
+  secrets: readonly string[],
+): GithubFieldError | undefined {
+  if (isString(entry)) {
+    const detail = sanitize(entry, secrets);
+    return detail ? { detail } : undefined;
+  }
+  if (!isRuntimeRecord(entry)) return undefined;
+  const source: Record<string, RuntimeValue> = entry;
+  const resource = pickString(source, "resource");
+  const field = pickString(source, "field");
+  const code = pickString(source, "code");
+  const detail = pickString(source, "message");
+  const error: GithubFieldError = {
+    ...propertiesWhen(!(resource === undefined), () => ({
+      resource: sanitize(resource!, secrets),
+    })),
+    ...propertiesWhen(!(field === undefined), () => ({ field: sanitize(field!, secrets) })),
+    ...propertiesWhen(!(code === undefined), () => ({ code: sanitize(code!, secrets) })),
+    ...propertiesWhen(!(detail === undefined), () => ({ detail: sanitize(detail!, secrets) })),
+  };
+  return Object.keys(error).length > 0 ? error : undefined;
+}
+
 function parseApiErrorBody(
   text: string,
   secrets: readonly string[],
 ): { message?: string; errors: GithubFieldError[] } | undefined {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text.slice(start, end + 1));
-  } catch {
-    return undefined;
-  }
-  if (!isObject(parsed) || parsed === null || Array.isArray(parsed)) return undefined;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const body = parsed as Record<string, RuntimeValue>;
+  const body = embeddedJsonObject(text);
+  if (body === undefined) return undefined;
   const rawMessage = pickString(body, "message");
   const message = rawMessage === undefined ? undefined : sanitize(rawMessage, secrets);
-  const rawErrors = Array.isArray(body.errors) ? body.errors : [];
-  const errors: GithubFieldError[] = [];
-  for (const entry of rawErrors) {
-    if (isString(entry)) {
-      const detail = sanitize(entry, secrets);
-      if (detail) errors.push({ detail });
-      continue;
-    }
-    if (!isObject(entry) || entry === null) continue;
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    const source = entry as Record<string, RuntimeValue>;
-    const resource = pickString(source, "resource");
-    const field = pickString(source, "field");
-    const code = pickString(source, "code");
-    const detail = pickString(source, "message");
-    const error: GithubFieldError = {
-      ...propertiesWhen(!(resource === undefined), () => ({
-        resource: sanitize(resource!, secrets),
-      })),
-      ...propertiesWhen(!(field === undefined), () => ({ field: sanitize(field!, secrets) })),
-      ...propertiesWhen(!(code === undefined), () => ({ code: sanitize(code!, secrets) })),
-      ...propertiesWhen(!(detail === undefined), () => ({ detail: sanitize(detail!, secrets) })),
-    };
-    if (Object.keys(error).length > 0) errors.push(error);
-  }
+  const rawErrors = isRuntimeArray(body.errors) ? body.errors : [];
+  const errors = rawErrors.flatMap((entry) => fieldErrorFrom(entry, secrets) ?? []);
   if (message === undefined && errors.length === 0) return undefined;
   return { ...propertiesWhen(!(message === undefined), () => ({ message })), errors };
 }
@@ -318,17 +336,16 @@ export async function readPullRequestHead(
     ],
     options,
   );
-  let parsed: Partial<PullRequestHead>;
+  let parsed: unknown;
   try {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    parsed = JSON.parse(stdout) as Partial<PullRequestHead>;
+    parsed = JSON.parse(stdout);
   } catch {
     throw new ReviewSubmissionError(
       "gh-response",
       "GitHub returned an unreadable response for the pull request head.",
     );
   }
-  if (!parsed.headSha) {
+  if (!isPullRequestHeadResponse(parsed) || !parsed.headSha) {
     throw new ReviewSubmissionError(
       "gh-response",
       "GitHub returned no head commit for the pull request.",
@@ -342,6 +359,18 @@ export async function readPullRequestHead(
   };
 }
 
+const isPullRequestHeadResponse = compile(
+  obj(
+    {
+      headSha: opt(nullable(str())),
+      baseSha: opt(nullable(str())),
+      headRef: opt(nullable(str())),
+      state: opt(nullable(str())),
+    },
+    { open: true },
+  ),
+).check;
+
 const SUBMISSION_EVENTS: readonly SubmissionEvent[] = [
   "APPROVE",
   "REQUEST_CHANGES",
@@ -354,12 +383,17 @@ function describeEventValue(value: RuntimeValue): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
   if (isObject(value)) return Object.prototype.toString.call(value);
-  return `${runtimeTypeOf(value)} ${String(value)}`;
+  return `${runtimeTypeOf(value)} ${primitiveText(value)}`;
 }
 
-function isSubmissionEvent(value: RuntimeValue): value is SubmissionEvent {
-  return SUBMISSION_EVENTS.some((event) => event === value);
+function primitiveText(value: RuntimeValue): string {
+  if (isNumber(value) || isBoolean(value) || isBigInt(value)) return String(value);
+  if (isSymbol(value)) return value.toString();
+  if (isFunction(value)) return Function.prototype.toString.call(value);
+  return Object.prototype.toString.call(value);
 }
+
+const isSubmissionEvent = compile(oneOf(SUBMISSION_EVENTS)).check;
 
 function assertSubmissionEvent(value: RuntimeValue): SubmissionEvent {
   if (isSubmissionEvent(value)) return value;
@@ -376,7 +410,7 @@ export function eventForVerdict(verdict: ReviewRecord["verdict"]): SubmissionEve
   return "DRAFT";
 }
 
-export function confirmationReasonFor(event: SubmissionEvent): string | undefined {
+export function confirmationReasonFor(event: RuntimeValue): string | undefined {
   const known = assertSubmissionEvent(event);
   if (known === "APPROVE") return "Approving the pull request on your behalf.";
   if (known === "REQUEST_CHANGES") return "Requesting changes on the pull request on your behalf.";
@@ -558,11 +592,23 @@ function payloadComment(comment: PlannedComment, body: string): GithubReviewComm
 export type PlanReviewSubmissionInput = {
   record: ReviewRecord;
   pullRequest: PullRequestRef;
-  event: SubmissionEvent;
+  event: RuntimeValue;
   currentHeadSha: string;
   currentDiff?: DiffModel;
   expandedContext?: ReadonlyMap<string, HunkExpansion>;
 };
+
+function expandedHunkView(
+  expansions: ReadonlyMap<string, HunkExpansion> | undefined,
+): ((hunk: DiffHunk) => DiffHunk) | undefined {
+  if (!expansions) return undefined;
+  return (hunk) => {
+    const expansion = expansions.get(hunk.id);
+    return expansion && revealedContextFits(hunk, expansion)
+      ? hunkWithExpandedContext(hunk, expansion)
+      : hunk;
+  };
+}
 
 export function planReviewSubmission(input: PlanReviewSubmissionInput): ReviewSubmissionPlan {
   const { record, pullRequest, currentHeadSha } = input;
@@ -581,15 +627,9 @@ export function planReviewSubmission(input: PlanReviewSubmissionInput): ReviewSu
       "The pull request's diff is needed to tell which comments GitHub can take inline. Nothing was submitted.",
     );
   }
-  const expansions = diff.baseSha === record.baseSha ? input.expandedContext : undefined;
-  const shown = expansions
-    ? (hunk: DiffHunk) => {
-        const expansion = expansions.get(hunk.id);
-        return expansion && revealedContextFits(hunk, expansion)
-          ? hunkWithExpandedContext(hunk, expansion)
-          : hunk;
-      }
-    : undefined;
+  const shown = expandedHunkView(
+    diff.baseSha === record.baseSha ? input.expandedContext : undefined,
+  );
 
   const hiddenPaths = new Set(diff.hidden ?? []);
   const placements = record.comments.map((comment): CommentPlacement => {
@@ -690,10 +730,7 @@ export async function submitReviewPlan(
 ): Promise<SubmittedReview> {
   const event = assertSubmissionEvent(plan.event);
   const confirmationReason = plan.confirmationReason ?? confirmationReasonFor(event);
-  if (
-    (plan.requiresConfirmation || confirmationReason !== undefined) &&
-    options.confirmed !== true
-  ) {
+  if ((plan.requiresConfirmation || confirmationReason !== undefined) && !options.confirmed) {
     throw new ReviewSubmissionError(
       "unconfirmed",
       `This submission needs explicit confirmation: ${confirmationReason ?? EVENT_LABELS[event]}`,
@@ -722,17 +759,20 @@ export async function submitReviewPlan(
   );
 
   const draft = event === "DRAFT";
-  let parsed: { id?: number; state?: string; html_url?: string };
+  let parsed: JsonData;
   try {
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    parsed = JSON.parse(stdout) as { id?: number; state?: string; html_url?: string };
+    parsed = parseJsonValue(stdout);
   } catch {
     return { draft };
   }
+  const response = jsonObjectOf(parsed) ?? {};
+  const id = isNumber(response.id) ? response.id : undefined;
+  const state = isString(response.state) ? response.state : undefined;
+  const htmlUrl = isString(response.html_url) ? response.html_url : undefined;
   return {
-    ...propertiesWhen(isNumber(parsed.id), () => ({ id: parsed.id })),
-    ...propertiesWhen(isString(parsed.state), () => ({ state: parsed.state })),
-    ...propertiesWhen(isString(parsed.html_url), () => ({ htmlUrl: parsed.html_url })),
+    ...propertiesWhen(id !== undefined, () => ({ id })),
+    ...propertiesWhen(state !== undefined, () => ({ state })),
+    ...propertiesWhen(htmlUrl !== undefined, () => ({ htmlUrl })),
     draft,
   };
 }
@@ -744,11 +784,19 @@ export type PrepareReviewSubmissionDeps = {
   reviewedDiff?: DiffModel;
 };
 
+async function diffForHead(
+  headSha: string,
+  deps: PrepareReviewSubmissionDeps,
+): Promise<DiffModel | undefined> {
+  if (deps.reviewedDiff?.headSha === headSha) return deps.reviewedDiff;
+  return deps.loadHeadDiff ? deps.loadHeadDiff(headSha) : undefined;
+}
+
 export async function prepareReviewSubmission(
   input: {
     record: ReviewRecord;
     pullRequest: PullRequestRef;
-    event: SubmissionEvent;
+    event: RuntimeValue;
     expandedContext?: ReadonlyMap<string, HunkExpansion>;
   },
   deps: PrepareReviewSubmissionDeps = {},
@@ -764,17 +812,12 @@ export async function prepareReviewSubmission(
       `The pull request head moved from ${input.record.headSha} to ${head.headSha}. Refresh the review before submitting.`,
     );
   }
-  assertSubmissionEvent(input.event);
-  const currentDiff =
-    deps.reviewedDiff && deps.reviewedDiff.headSha === head.headSha
-      ? deps.reviewedDiff
-      : deps.loadHeadDiff
-        ? await deps.loadHeadDiff(head.headSha)
-        : undefined;
+  const event = assertSubmissionEvent(input.event);
+  const currentDiff = await diffForHead(head.headSha, deps);
   return planReviewSubmission({
     record: input.record,
     pullRequest: input.pullRequest,
-    event: input.event,
+    event,
     currentHeadSha: head.headSha,
     ...propertiesWhen(!(currentDiff === undefined), () => ({ currentDiff })),
     ...propertiesWhen(input.expandedContext, () => ({ expandedContext: input.expandedContext })),

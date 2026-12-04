@@ -6,23 +6,17 @@ import test from "node:test";
 
 import {
   type AssistantMessage,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
   type JsonObject,
   type Model,
   normalizeContext,
 } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
-  createAgentSession,
-  DefaultResourceLoader,
   defineTool,
   type ExtensionAPI,
   type ExtensionFactory,
-  ModelRuntime,
   type SessionEntry,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { obj, str } from "@earendil-works/pi-schema";
@@ -42,6 +36,12 @@ import {
   type WireCapture,
   isWireBody,
 } from "../src/anthropic/capture.ts";
+import { requestBodyText } from "./request-body.ts";
+import {
+  createOfflineModelRuntime,
+  quietCompactionSettings,
+  startBoundSession,
+} from "./bound-session.ts";
 
 const PROVIDER = "native-capture";
 const API_KEY = "native-non-secret-placeholder-key";
@@ -131,8 +131,11 @@ const STEP_TOOL = defineTool({
   label: "step",
   description: "deterministic step",
   parameters: hostParams(obj({ label: str() })),
-  async execute(_id, params) {
-    return { content: [{ type: "text", text: `result-${params.label}` }], details: {} };
+  execute(_id, params) {
+    return Promise.resolve({
+      content: [{ type: "text", text: `result-${params.label}` }],
+      details: {},
+    });
   },
 });
 
@@ -153,21 +156,15 @@ async function createHost(
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-native-capture-"));
   const model = nativeModel();
   const sent: { url: string; headers: Headers; body: string }[] = [];
-  const baseFetch: typeof globalThis.fetch = async (input, init) => {
+  const baseFetch: typeof globalThis.fetch = (input, init) => {
     sent.push({
       url: input instanceof Request ? input.url : String(input),
       headers: new Headers(init?.headers),
-      body: String(init?.body ?? ""),
+      body: requestBodyText(init),
     });
-    return respond(sent.length - 1);
+    return Promise.resolve(respond(sent.length - 1));
   };
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+  const runtime = await createOfflineModelRuntime();
   runtime.registerProvider(PROVIDER, {
     api: "anthropic-messages",
     apiKey: API_KEY,
@@ -176,10 +173,7 @@ async function createHost(
       throw new Error("unwrapped provider stream used");
     },
   });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  const settings = quietCompactionSettings();
   const wiring = (pi: ExtensionAPI): void => {
     pi.registerTool(STEP_TOOL);
     registerAnthropicCapture(pi, PROVIDER, { fetch: baseFetch });
@@ -188,18 +182,6 @@ async function createHost(
       bindSessionProjection(manager.getSessionId(), () => manager.buildSessionProjection().entries);
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [wiring, ...extensions],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
   const a = manager.appendMessage({ role: "user", content: seedTexts[0], timestamp: 0 });
   const b = manager.appendMessage({
@@ -220,17 +202,14 @@ async function createHost(
     timestamp: 0,
   });
   const c = manager.appendMessage({ role: "user", content: seedTexts[2], timestamp: 0 });
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [wiring, ...extensions],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,
@@ -384,9 +363,9 @@ test(
 test("requests without a session ID or projection are not attributed", async () => {
   const sent: string[] = [];
   const stream = createCapturingStreamSimple({
-    fetch: async (_input, init) => {
-      sent.push(String(init?.body ?? ""));
-      return textReply("OK");
+    fetch: (_input, init) => {
+      sent.push(requestBodyText(init));
+      return Promise.resolve(textReply("OK"));
     },
   });
   const context = normalizeContext({
@@ -427,12 +406,13 @@ test("mapping control: content no projected entry produced is reported", () => {
 test("captured requests stay full: Anthropic message threads are not continued", async () => {
   const sent: WireBody[] = [];
   const stream = createCapturingStreamSimple({
-    fetch: async (_input, init) => {
-      const body = parseWireBody(String(init?.body ?? ""));
-      assert.ok(body, "request body is an Anthropic wire body");
-      sent.push(body);
-      return textReply("OK");
-    },
+    fetch: (_input, init) =>
+      new Promise((resolve) => {
+        const body = parseWireBody(requestBodyText(init));
+        assert.ok(body, "request body is an Anthropic wire body");
+        sent.push(body);
+        resolve(textReply("OK"));
+      }),
   });
   const model = { ...nativeModel(), compat: { supportsMessageThreads: true } };
   const sessionId = "native-thread-session";

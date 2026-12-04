@@ -62,7 +62,9 @@ async function fetchModels(
     credentials.apiKey,
   );
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), io.timeoutMs);
+  const timer = setTimeout(() => {
+    abort.abort();
+  }, io.timeoutMs);
   try {
     const response = await io.fetch(url, { method: "GET", headers, signal: abort.signal });
     if (!response.ok) {

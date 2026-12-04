@@ -1,5 +1,21 @@
-import type { RuntimeValue } from "../../tools/runtime-values.ts";
-import { isRuntimeNumber, isRuntimeObject } from "../../tools/runtime-values.ts";
+import {
+  arr,
+  bool,
+  compile,
+  lit,
+  num,
+  obj,
+  oneOf,
+  opt,
+  str,
+  union,
+  unknown,
+} from "@earendil-works/pi-schema";
+import type { RuntimeGuard, RuntimeValue } from "../../tools/runtime-values.ts";
+import { isRuntimeNumber, isRuntimeString } from "../../tools/runtime-values.ts";
+import { isObjectRecord, type LspBoundaryValue } from "../runtime-guards.ts";
+import { LspDiagnosticSchema } from "../lsp/client/schemas.ts";
+import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
 
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -91,6 +107,99 @@ export type WarmDiagnosticsResult =
   | { available: true; response: WarmDiagnosticsResponse }
   | { available: false; reason: WarmDiagnosticsFailureReason };
 
+const PositionSchema = obj({ line: num(), character: num() }, { open: true });
+const RangeSchema = obj({ start: PositionSchema, end: PositionSchema }, { open: true });
+
+const LspCodeActionSchema = obj(
+  {
+    title: str(),
+    kind: opt(str()),
+    diagnostics: opt(arr(LspDiagnosticSchema)),
+    edit: opt(unknown()),
+    command: opt(unknown()),
+    data: opt(unknown()),
+    isPreferred: opt(bool()),
+    disabled: opt(obj({ reason: opt(str()) }, { open: true })),
+  },
+  { open: true },
+);
+
+const isWarmDiagnosticsResponse: RuntimeGuard<WarmDiagnosticsResponse> = compile(
+  obj(
+    {
+      route: lit("diagnostics"),
+      version: num(),
+      diagnostics: arr(LspDiagnosticSchema),
+      contentHash: str(),
+      servedAt: num(),
+      fresh: bool(),
+      inconclusive: bool(),
+      confirmation: opt(oneOf(["confirmed", "partial"])),
+      unconfirmedServerIds: opt(arr(str())),
+    },
+    { open: true },
+  ),
+).check;
+
+const isWarmCodeActionsResponse: RuntimeGuard<WarmCodeActionsResponse> = compile(
+  obj(
+    {
+      route: lit("code-actions"),
+      version: num(),
+      contentHash: str(),
+      servedAt: num(),
+      actions: arr(arr(LspCodeActionSchema)),
+    },
+    { open: true },
+  ),
+).check;
+
+const isWarmTurnEndResponse: RuntimeGuard<WarmTurnEndResponse> = compile(
+  obj(
+    {
+      route: lit("turn-end"),
+      version: num(),
+      turnEnd: opt(str()),
+      tests: opt(str()),
+      deliveryId: opt(str()),
+    },
+    { open: true },
+  ),
+).check;
+
+const isWarmTurnEndAckResponse: RuntimeGuard<WarmTurnEndAckResponse> = compile(
+  obj({ route: lit("turn-end-ack"), version: num(), acknowledged: bool() }, { open: true }),
+).check;
+
+const WarmDiagnosticsRequestSchema = obj(
+  {
+    route: lit("diagnostics"),
+    version: num(),
+    file: str(),
+    cwd: str(),
+    content: str(),
+    contentHash: str(),
+    deadlineAt: num(),
+  },
+  { open: true },
+);
+
+const WarmCodeActionsRequestSchema = obj(
+  {
+    route: lit("code-actions"),
+    version: num(),
+    file: str(),
+    cwd: str(),
+    contentHash: str(),
+    ranges: arr(RangeSchema),
+    deadlineAt: num(),
+  },
+  { open: true },
+);
+
+export const isWarmLspRequest: RuntimeGuard<WarmDiagnosticsRequest | WarmCodeActionsRequest> =
+  compile(union([WarmDiagnosticsRequestSchema, WarmCodeActionsRequestSchema])).check;
+
 export function contentHash(content: string): string {
   return crypto.createHash("sha256").update(content).digest("hex");
 }
@@ -99,15 +208,42 @@ type WarmIpcOutcome<TResponse> =
   | { available: true; response: TResponse }
   | { available: false; reason: WarmDiagnosticsFailureReason };
 
-function requestOverWarmIpc<TResponse>(
+interface WarmIpcExchange<TResponse extends LspBoundaryValue> {
+  buildRequest: (deadlineAt: number) => RuntimeValue;
+  isResponse: RuntimeGuard<TResponse>;
+  validate: (result: TResponse, deadlineAt: number) => WarmDiagnosticsFailureReason | undefined;
+}
+
+function settleWarmReply<TResponse extends LspBoundaryValue>(
+  reply: LspBoundaryValue,
+  exchange: WarmIpcExchange<TResponse>,
+  deadlineAt: number,
+): WarmIpcOutcome<TResponse> {
+  if (!isObjectRecord(reply)) return { available: false, reason: "schema-mismatch" };
+  const { result, error } = reply;
+  if (error || !result) return { available: false, reason: "ipc-error" };
+  if (!exchange.isResponse(result)) return { available: false, reason: "schema-mismatch" };
+  const reason = exchange.validate(result, deadlineAt);
+  if (reason !== undefined) return { available: false, reason };
+  return { available: true, response: result };
+}
+
+type WarmIpcTransportFailure = "timeout" | "ipc-error" | "schema-mismatch";
+
+interface WarmIpcLineExchange<TResult> {
+  readonly request: (deadlineAt: number) => RuntimeValue;
+  readonly decodeReply: (reply: LspBoundaryValue, deadlineAt: number) => TResult;
+  readonly fail: (reason: WarmIpcTransportFailure) => TResult;
+}
+
+function exchangeWarmIpcLine<TResult>(
   endpoint: string,
   timeoutMs: number,
-  buildRequest: (deadlineAt: number) => RuntimeValue,
-  validate: (result: TResponse, deadlineAt: number) => WarmDiagnosticsFailureReason | undefined,
-): Promise<WarmIpcOutcome<TResponse>> {
+  exchange: WarmIpcLineExchange<TResult>,
+): Promise<TResult> {
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (value: WarmIpcOutcome<TResponse>): void => {
+    const finish = (value: TResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -117,39 +253,42 @@ function requestOverWarmIpc<TResponse>(
     const deadlineAt = Date.now() + timeoutMs;
     const socket = net.createConnection(endpoint);
     socket.setEncoding("utf8");
-    let buffer = "";
-    const timer = setTimeout(() => finish({ available: false, reason: "timeout" }), timeoutMs);
+    const timer = setTimeout(() => {
+      finish(exchange.fail("timeout"));
+    }, timeoutMs);
     timer.unref();
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify(buildRequest(deadlineAt))}\n`);
+      socket.write(`${JSON.stringify(exchange.request(deadlineAt))}\n`);
     });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) return;
-      try {
-        // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-        const message = JSON.parse(buffer.slice(0, newline)) as {
-          result?: TResponse;
-          error?: string;
-        };
-        const result = message.result;
-        if (message.error || !result) {
-          finish({ available: false, reason: "ipc-error" });
-          return;
+    socket.on(
+      "data",
+      createWarmIpcLineReader((line) => {
+        try {
+          const reply: LspBoundaryValue = JSON.parse(line);
+          finish(exchange.decodeReply(reply, deadlineAt));
+        } catch {
+          finish(exchange.fail("schema-mismatch"));
         }
-        const reason = validate(result, deadlineAt);
-        if (reason === undefined) {
-          finish({ available: true, response: result });
-        } else {
-          finish({ available: false, reason });
-        }
-      } catch {
-        finish({ available: false, reason: "schema-mismatch" });
-      }
+      }),
+    );
+    socket.on("error", () => {
+      finish(exchange.fail("ipc-error"));
     });
-    socket.on("error", () => finish({ available: false, reason: "ipc-error" }));
-    socket.on("close", () => finish({ available: false, reason: "ipc-error" }));
+    socket.on("close", () => {
+      finish(exchange.fail("ipc-error"));
+    });
+  });
+}
+
+function requestOverWarmIpc<TResponse extends LspBoundaryValue>(
+  endpoint: string,
+  timeoutMs: number,
+  exchange: WarmIpcExchange<TResponse>,
+): Promise<WarmIpcOutcome<TResponse>> {
+  return exchangeWarmIpcLine<WarmIpcOutcome<TResponse>>(endpoint, timeoutMs, {
+    request: exchange.buildRequest,
+    decodeReply: (reply, deadlineAt) => settleWarmReply(reply, exchange, deadlineAt),
+    fail: (reason) => ({ available: false, reason }),
   });
 }
 
@@ -161,10 +300,8 @@ export function requestWarmDiagnostics(
   timeoutMs: number,
 ): Promise<WarmDiagnosticsResult> {
   const expectedHash = contentHash(content);
-  return requestOverWarmIpc<WarmDiagnosticsResponse>(
-    diagnosticsIpcPathForCwd(cwd, incumbentPid),
-    timeoutMs,
-    (deadlineAt): WarmDiagnosticsRequest => ({
+  return requestOverWarmIpc(diagnosticsIpcPathForCwd(cwd, incumbentPid), timeoutMs, {
+    buildRequest: (deadlineAt): WarmDiagnosticsRequest => ({
       route: "diagnostics",
       version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
       file,
@@ -173,7 +310,8 @@ export function requestWarmDiagnostics(
       contentHash: expectedHash,
       deadlineAt,
     }),
-    (result, deadlineAt) => {
+    isResponse: isWarmDiagnosticsResponse,
+    validate: (result, deadlineAt) => {
       if (result.route !== "diagnostics" || result.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION) {
         return "schema-mismatch";
       }
@@ -187,7 +325,7 @@ export function requestWarmDiagnostics(
       }
       return undefined;
     },
-  );
+  });
 }
 
 export function requestWarmCodeActions(
@@ -198,10 +336,8 @@ export function requestWarmCodeActions(
   ranges: WarmCodeActionRange[],
   timeoutMs: number,
 ): Promise<WarmCodeActionsResult> {
-  return requestOverWarmIpc<WarmCodeActionsResponse>(
-    diagnosticsIpcPathForCwd(cwd, incumbentPid),
-    timeoutMs,
-    (deadlineAt): WarmCodeActionsRequest => ({
+  return requestOverWarmIpc(diagnosticsIpcPathForCwd(cwd, incumbentPid), timeoutMs, {
+    buildRequest: (deadlineAt): WarmCodeActionsRequest => ({
       route: "code-actions",
       version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
       file,
@@ -210,7 +346,8 @@ export function requestWarmCodeActions(
       ranges,
       deadlineAt,
     }),
-    (result, deadlineAt) => {
+    isResponse: isWarmCodeActionsResponse,
+    validate: (result, deadlineAt) => {
       if (
         result.route !== "code-actions" ||
         result.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION ||
@@ -225,7 +362,7 @@ export function requestWarmCodeActions(
       }
       return undefined;
     },
-  );
+  });
 }
 
 export interface WarmAnalyzeRequest {
@@ -271,38 +408,44 @@ export async function requestWarmTurnEnd(
   timeoutMs = 55_000,
 ): Promise<WarmTurnEndResult> {
   const startedAt = Date.now();
-  const first = await requestOverWarmIpc<WarmTurnEndResponse>(
-    ipcPathForCwd(cwd),
-    timeoutMs,
-    (): WarmTurnEndRequest => ({
+  const first = await requestOverWarmIpc(ipcPathForCwd(cwd), timeoutMs, {
+    buildRequest: (): WarmTurnEndRequest => ({
       route: "turn-end",
       version: WARM_TURN_END_SCHEMA_VERSION,
       cwd,
     }),
-    (result) =>
+    isResponse: isWarmTurnEndResponse,
+    validate: (result) =>
       result.route === "turn-end" && result.version === WARM_TURN_END_SCHEMA_VERSION
         ? undefined
         : "schema-mismatch",
-  );
-  if (!first.available || !first.response.deliveryId) return first;
+  });
+  if (!first.available) return first;
+  const { deliveryId } = first.response;
+  if (!deliveryId) return first;
 
   const remainingMs = timeoutMs - (Date.now() - startedAt);
   if (remainingMs <= 0) return { available: false, reason: "timeout" };
-  const ack = await requestOverWarmIpc<WarmTurnEndAckResponse>(
-    ipcPathForCwd(cwd),
-    remainingMs,
-    (): WarmTurnEndAckRequest => ({
+  const ack = await requestOverWarmIpc(ipcPathForCwd(cwd), remainingMs, {
+    buildRequest: (): WarmTurnEndAckRequest => ({
       route: "turn-end-ack",
       version: WARM_TURN_END_SCHEMA_VERSION,
       cwd,
-      deliveryId: first.response.deliveryId!,
+      deliveryId,
     }),
-    (result) =>
-      result.route === "turn-end-ack" && result.acknowledged === true ? undefined : "ipc-error",
-  );
+    isResponse: isWarmTurnEndAckResponse,
+    validate: (result) =>
+      result.route === "turn-end-ack" && result.acknowledged ? undefined : "ipc-error",
+  });
   return ack.available
     ? { available: true, response: first.response }
     : { available: false, reason: ack.reason };
+}
+
+function warmAnalyzeResult(reply: LspBoundaryValue): McpAnalyzeResult | undefined {
+  if (!isObjectRecord(reply) || reply.error) return undefined;
+  const { result } = reply;
+  return isMcpAnalyzeResult(result) ? result : undefined;
 }
 
 export interface TurnEndStatus {
@@ -320,15 +463,15 @@ export function turnEndStatusPathForCwd(cwd: string): string {
 export function readTurnEndStatus(cwd: string): TurnEndStatus | undefined {
   try {
     const raw = fs.readFileSync(turnEndStatusPathForCwd(cwd), "utf8");
-    // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-    const parsed = JSON.parse(raw) as Partial<TurnEndStatus> | null;
-    if (!parsed || !isRuntimeObject(parsed)) return undefined;
+    const parsed: LspBoundaryValue = JSON.parse(raw);
+    if (!isObjectRecord(parsed)) return undefined;
+    const { ran, skipped, lastSkipReason, lastRunAt, lastSkipAt } = parsed;
     return {
-      ran: isRuntimeNumber(parsed.ran) ? parsed.ran : 0,
-      skipped: isRuntimeNumber(parsed.skipped) ? parsed.skipped : 0,
-      lastSkipReason: parsed.lastSkipReason,
-      lastRunAt: parsed.lastRunAt,
-      lastSkipAt: parsed.lastSkipAt,
+      ran: isRuntimeNumber(ran) ? ran : 0,
+      skipped: isRuntimeNumber(skipped) ? skipped : 0,
+      lastSkipReason: isRuntimeString(lastSkipReason) ? lastSkipReason : undefined,
+      lastRunAt: isRuntimeString(lastRunAt) ? lastRunAt : undefined,
+      lastSkipAt: isRuntimeString(lastSkipAt) ? lastSkipAt : undefined,
     };
   } catch {
     return undefined;
@@ -359,47 +502,10 @@ export function requestWarmAnalyze(
   file: string,
   timeoutMs = 30_000,
 ): Promise<McpAnalyzeResult | undefined> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value: McpAnalyzeResult | undefined) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(value);
-    };
-
-    const socket = net.createConnection(ipcPathForCwd(cwd));
-    socket.setEncoding("utf8");
-    let buffer = "";
-
-    const timer = setTimeout(() => {
-      socket.destroy();
-      finish(undefined);
-    }, timeoutMs);
-    timer.unref();
-
-    socket.on("connect", () => {
-      const request: WarmAnalyzeRequest = { file, cwd };
-      socket.write(`${JSON.stringify(request)}\n`);
-    });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) return;
-      try {
-        // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-        const message = JSON.parse(buffer.slice(0, newline)) as {
-          result?: McpAnalyzeResult;
-          error?: string;
-        };
-        finish(message.error ? undefined : message.result);
-      } catch {
-        finish(undefined);
-      }
-      socket.end();
-    });
-    socket.on("error", () => finish(undefined));
-    socket.on("close", () => finish(undefined));
+  return exchangeWarmIpcLine<McpAnalyzeResult | undefined>(ipcPathForCwd(cwd), timeoutMs, {
+    request: (): WarmAnalyzeRequest => ({ file, cwd }),
+    decodeReply: warmAnalyzeResult,
+    fail: () => undefined,
   });
 }
 

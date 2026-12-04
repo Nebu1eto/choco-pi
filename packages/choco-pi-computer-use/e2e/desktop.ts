@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { isJsonObject, isNumber, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isNumber } from "../src/json.ts";
 import type { RecordValue } from "./assertions.ts";
 import { fixtureApps, type FixtureBuild, type FixtureRole } from "./fixture/build.ts";
 import { command } from "./preflight.ts";
@@ -50,7 +50,7 @@ async function rows(path: string): Promise<RecordValue[]> {
   }
   return input.split("\n").flatMap((line) => {
     try {
-      const value: JsonValue = JSON.parse(line);
+      const value: unknown = JSON.parse(line);
       return isJsonObject(value) ? [value] : [];
     } catch {
       return [];
@@ -188,6 +188,33 @@ export async function resizeTarget(run: FixtureRun): Promise<RecordValue> {
   return { ok: true, requestedAt: at, at: done.ts ?? at, from: done.from, to: done.to };
 }
 
+async function waitForExit(pid: number, ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  while (alive(pid) && Date.now() < until) await pause(50);
+}
+
+async function reapFixtureProcess(
+  run: FixtureRun,
+  role: "target" | "holder",
+  defects: string[],
+): Promise<void> {
+  const pid = run.pids[role];
+  if (pid === undefined) return;
+  await waitForExit(pid, 3_000);
+  if (alive(pid)) {
+    signal(pid, "SIGTERM");
+    await waitForExit(pid, 2_000);
+  }
+  if (alive(pid)) {
+    signal(pid, "SIGKILL");
+    await pause(200);
+    defects.push(`fixture ${role} ignored .cu-quit and SIGTERM`);
+  }
+  if (alive(pid)) defects.push(`fixture ${role} pid ${pid} survived SIGKILL`);
+  if (!(await fixtureRows(run, role)).some((row) => row.event === "quitting"))
+    defects.push(`fixture ${role} did not log quitting`);
+}
+
 export async function quitFixture(run: FixtureRun): Promise<string[]> {
   if (run.closed) return [];
   run.closed = true;
@@ -200,25 +227,7 @@ export async function quitFixture(run: FixtureRun): Promise<string[]> {
         `could not write .cu-quit: ${error instanceof Error ? error.message : String(error)}`,
       );
   }
-  for (const role of ["target", "holder"] as const) {
-    const pid = run.pids[role];
-    if (pid === undefined) continue;
-    let until = Date.now() + 3_000;
-    while (alive(pid) && Date.now() < until) await pause(50);
-    if (alive(pid)) {
-      signal(pid, "SIGTERM");
-      until = Date.now() + 2_000;
-      while (alive(pid) && Date.now() < until) await pause(50);
-    }
-    if (alive(pid)) {
-      signal(pid, "SIGKILL");
-      await pause(200);
-      defects.push(`fixture ${role} ignored .cu-quit and SIGTERM`);
-    }
-    if (alive(pid)) defects.push(`fixture ${role} pid ${pid} survived SIGKILL`);
-    if (!(await fixtureRows(run, role)).some((row) => row.event === "quitting"))
-      defects.push(`fixture ${role} did not log quitting`);
-  }
+  for (const role of ["target", "holder"] as const) await reapFixtureProcess(run, role, defects);
   return defects;
 }
 

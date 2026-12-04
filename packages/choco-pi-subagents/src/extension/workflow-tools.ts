@@ -10,14 +10,17 @@ import {
   type WorkflowStepRunner,
   type WorkflowRunnerContext,
   type WorkflowRunnerResult,
+  type WorkflowResult,
   WorkflowDefinitionSchema,
   WorkflowStepSchema,
 } from "../workflow.ts";
 import { buildInterruptionPrompt } from "../revival-journal.ts";
 import { isRunningStatus, type AgentRecord } from "../types.ts";
+import type { ReviewTicket } from "../review-rounds.ts";
 import { resolveAgentInvocationConfig } from "../invocation-config.ts";
 import { isWorktreeIsolationEnabled } from "../worktree.ts";
 import { resolveModel } from "../model-resolver.ts";
+import { promiseFrom } from "../promise-from.ts";
 import { chooseVariant, loadPreferredVariants } from "../model-tiers.ts";
 import { isWithinModelScope, checkModelScope } from "../model-scope.ts";
 import { normalizeMaxTurns, getDefaultMaxTurns } from "../agent-runner.ts";
@@ -42,425 +45,566 @@ import type { SubagentsRuntime } from "./runtime.ts";
 
 export type WorkflowResumeCause = { cause: "restart" } | { cause: "stop"; stoppedEpoch: number };
 
-export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
-  const resolveWorkflowType = (requested: string): string | undefined => {
-    const available = getAvailableTypes();
-    if (available.includes(requested)) return requested;
-    const matches = available.filter((type) => type.toLowerCase() === requested.toLowerCase());
-    return matches.length === 1 ? matches[0] : undefined;
-  };
+type ResolvedStep = ReturnType<typeof resolveWorkflowStepModel>;
+type StepModel = ResolvedStep["model"];
+type ActivityCallbacks = ReturnType<typeof createActivityTracker>["callbacks"];
+type ActivityState = ReturnType<typeof createActivityTracker>["state"];
 
-  const resolveWorkflowStepModel = (ctx: ExtensionContext, step: WorkflowStepDefinition) => {
-    const config = getAgentConfig(step.subagent_type);
-    const resolvedConfig = resolveAgentInvocationConfig(config, step, {
-      worktreeAllowed: isWorktreeIsolationEnabled(),
-    });
-    let model = ctx.model;
-    let fromInput = false;
-    if (resolvedConfig.modelInput) {
-      const resolution = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
-      switch (resolution.tag) {
-        case "error":
-          if (resolvedConfig.modelFromParams) throw new Error(resolution.message);
-          break;
-        case "resolved":
-          model = resolution.model;
-          fromInput = true;
-          break;
-      }
+interface StepSpawn {
+  step: WorkflowStepDefinition;
+  prompt: string;
+  workflowContext: WorkflowRunnerContext;
+  model: StepModel;
+  resolved: ResolvedStep;
+  maxTurns: number | undefined;
+  reviewTicket: ReviewTicket | undefined;
+  callbacks: ActivityCallbacks;
+}
+
+function resolveWorkflowType(requested: string): string | undefined {
+  const available = getAvailableTypes();
+  if (available.includes(requested)) return requested;
+  const matches = available.filter((type) => type.toLowerCase() === requested.toLowerCase());
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function resolveWorkflowStepModel(ctx: ExtensionContext, step: WorkflowStepDefinition) {
+  const config = getAgentConfig(step.subagent_type);
+  const resolvedConfig = resolveAgentInvocationConfig(config, step, {
+    worktreeAllowed: isWorktreeIsolationEnabled(),
+  });
+  let model = ctx.model;
+  let fromInput = false;
+  if (resolvedConfig.modelInput) {
+    const resolution = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
+    switch (resolution.tag) {
+      case "error":
+        if (resolvedConfig.modelFromParams) throw new Error(resolution.message);
+        break;
+      case "resolved":
+        model = resolution.model;
+        fromInput = true;
+        break;
     }
-    return { config, resolvedConfig, model, fromInput };
-  };
+  }
+  return { config, resolvedConfig, model, fromInput };
+}
 
-  const createWorkflowRunner = (
+function sessionOwner(ctx: ExtensionContext): string | undefined {
+  try {
+    return ctx.sessionManager.getSessionId();
+  } catch {
+    return undefined;
+  }
+}
+
+function stepResultStatus(
+  record: AgentRecord,
+  signal: AbortSignal,
+): WorkflowRunnerResult["status"] {
+  if (record.status === "completed" || record.status === "steered") return "completed";
+  return signal.aborted && record.status === "stopped" ? "cancelled" : "error";
+}
+
+function stepInvocation(
+  ctx: ExtensionContext,
+  model: StepModel,
+  resolvedConfig: ResolvedStep["resolvedConfig"],
+): AgentInvocation {
+  const parentModelId = ctx.model?.id;
+  const effectiveModelId = model?.id;
+  return {
+    modelName:
+      effectiveModelId && effectiveModelId !== parentModelId
+        ? (model?.name ?? effectiveModelId).replace(/^Claude\s+/i, "").toLowerCase()
+        : undefined,
+    thinking: resolvedConfig.thinking,
+    maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
+    isolated: resolvedConfig.isolated,
+    inheritContext: false,
+    runInBackground: true,
+    isolation: resolvedConfig.isolation,
+    fastMode: resolvedConfig.fastMode,
+    daybreak: resolvedConfig.daybreak,
+  };
+}
+
+class WorkflowStepLaunch {
+  private readonly pi: ExtensionAPI;
+  private readonly rt: SubagentsRuntime;
+  private readonly ctx: ExtensionContext;
+  private readonly workTask: string | undefined;
+  private readonly stepDescription: string;
+  private readonly owner: string | undefined;
+  private readonly resumeCause: WorkflowResumeCause | undefined;
+
+  constructor(
+    pi: ExtensionAPI,
+    rt: SubagentsRuntime,
     ctx: ExtensionContext,
     workTask: string | undefined,
     workflowName: string,
-    resumeCause?: WorkflowResumeCause,
-  ): WorkflowStepRunner => {
+    resumeCause: WorkflowResumeCause | undefined,
+  ) {
+    this.pi = pi;
+    this.rt = rt;
+    this.ctx = ctx;
+    this.workTask = workTask;
     const trimmedWorkflowName = workflowName.trim();
-    const stepDescription = trimmedWorkflowName
+    this.stepDescription = trimmedWorkflowName
       ? `Workflow: ${trimmedWorkflowName}`
       : "Workflow step";
-    let owner: string | undefined;
-    try {
-      owner = ctx.sessionManager.getSessionId();
-    } catch {
-      owner = undefined;
-    }
-    const awaitStep = async (
-      id: string,
-      record: AgentRecord,
-      workflowContext: WorkflowRunnerContext,
-    ): Promise<WorkflowRunnerResult> => {
-      const abort = () => rt.core.manager.abort(id);
-      workflowContext.signal.addEventListener("abort", abort, { once: true });
-      if (workflowContext.signal.aborted) abort();
-      try {
-        while (record.status === "queued") {
-          await new Promise<void>((resolve) =>
-            setTimeout(resolve, rt.notifications.QUEUE_WAIT_POLL_MS),
-          );
-        }
-        if (record.promise) await record.promise;
-      } finally {
-        workflowContext.signal.removeEventListener("abort", abort);
-      }
+    this.owner = sessionOwner(ctx);
+    this.resumeCause = resumeCause;
+  }
 
-      const successful = record.status === "completed" || record.status === "steered";
-      return {
-        status: successful
-          ? "completed"
-          : workflowContext.signal.aborted && record.status === "stopped"
-            ? "cancelled"
-            : "error",
-        output: record.result,
-        error: successful
+  providerKey(step: WorkflowStepDefinition): string | undefined {
+    try {
+      const model = resolveWorkflowStepModel(this.ctx, step).model;
+      return model === undefined ? "unknown" : `${model.provider.toLowerCase()}/${model.id}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  isProviderAvailable(gateKey: string): boolean {
+    const { provider, modelId } = splitGateKey(gateKey);
+    return this.rt.core.manager.isProviderAvailable(provider, this.owner, modelId);
+  }
+
+  refreshProvider(gateKey: string) {
+    const { provider, modelId } = splitGateKey(gateKey);
+    return this.rt.core.manager.refreshProviderBlock(provider, this.owner, modelId);
+  }
+
+  unavailableMessage(gateKey: string) {
+    const { provider, modelId } = splitGateKey(gateKey);
+    return this.rt.core.manager.providerUnavailableMessage(provider, this.owner, modelId);
+  }
+
+  private async awaitStep(
+    id: string,
+    record: AgentRecord,
+    workflowContext: WorkflowRunnerContext,
+  ): Promise<WorkflowRunnerResult> {
+    const abort = () => this.rt.core.manager.abort(id);
+    workflowContext.signal.addEventListener("abort", abort, { once: true });
+    if (workflowContext.signal.aborted) abort();
+    try {
+      while (record.status === "queued") {
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, this.rt.notifications.QUEUE_WAIT_POLL_MS),
+        );
+      }
+      if (record.promise) await record.promise;
+    } finally {
+      workflowContext.signal.removeEventListener("abort", abort);
+    }
+
+    const status = stepResultStatus(record, workflowContext.signal);
+    return {
+      status,
+      output: record.result,
+      error:
+        status === "completed"
           ? undefined
           : (record.error ?? `Agent ended with status ${record.status}.`),
-        agentId: id,
-      };
+      agentId: id,
+    };
+  }
+
+  private async chooseStepModel(resolved: ResolvedStep): Promise<StepModel> {
+    if (!resolved.fromInput || !resolved.model) return resolved.model;
+    const ctx = this.ctx;
+    return chooseVariant(
+      resolved.model,
+      await loadPreferredVariants(),
+      ctx.modelRegistry,
+      (candidate) => isWithinModelScope(candidate, ctx.cwd, ctx.modelRegistry),
+    ).model;
+  }
+
+  private enforceModelScope(
+    step: WorkflowStepDefinition,
+    resolved: ResolvedStep,
+    model: StepModel,
+  ): void {
+    const scopeVerdict = checkModelScope({
+      model,
+      cwd: this.ctx.cwd,
+      modelRegistry: this.ctx.modelRegistry,
+      callerSupplied: resolved.resolvedConfig.callerOverridesRoleModel,
+      agentLabel: resolved.config?.displayName ?? step.subagent_type,
+      modelInput: resolved.resolvedConfig.modelInput,
+    });
+    if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
+    if (scopeVerdict.kind === "warn") this.ctx.ui.notify(scopeVerdict.message, "warning");
+  }
+
+  private async admitStep(step: WorkflowStepDefinition): Promise<ReviewTicket | undefined> {
+    const admission = await this.rt.registry.admitReviewRound(
+      this.ctx,
+      step.subagent_type,
+      this.workTask,
+      "workflow",
+      this.owner,
+    );
+    if (admission.kind === "refused") throw new Error(admission.message);
+    return this.rt.registry.ticketOf(admission);
+  }
+
+  private async releaseTicket(reviewTicket: ReviewTicket | undefined): Promise<void> {
+    if (reviewTicket !== undefined) await this.rt.registry.reviewRounds.release(reviewTicket);
+  }
+
+  private async spawnStep(spawn: StepSpawn): Promise<string> {
+    const { step, resolved, workflowContext, reviewTicket } = spawn;
+    const resolvedConfig = resolved.resolvedConfig;
+    const invocation = stepInvocation(this.ctx, spawn.model, resolvedConfig);
+    try {
+      return this.rt.core.manager.spawn(this.pi, this.ctx, step.subagent_type, spawn.prompt, {
+        reviewTicket,
+        description: this.stepDescription,
+        name: step.id,
+        model: spawn.model,
+        maxTurns: spawn.maxTurns,
+        isolated: resolvedConfig.isolated,
+        inheritContext: false,
+        thinkingLevel: resolvedConfig.thinking,
+        fastModeRequested: resolvedConfig.fastMode,
+        daybreakRequested: resolvedConfig.daybreak,
+        isBackground: true,
+        isolation: resolvedConfig.isolation,
+        invocation,
+        signal: workflowContext.signal,
+        workflowId: workflowContext.workflowId,
+        workflowStepId: step.id,
+        rootSessionId: this.ctx.sessionManager.getSessionId(),
+        ...spawn.callbacks,
+      });
+    } catch (error) {
+      await this.releaseTicket(reviewTicket);
+      throw error;
+    }
+  }
+
+  private announceStep(
+    record: AgentRecord,
+    step: WorkflowStepDefinition,
+    workflowContext: WorkflowRunnerContext,
+    state: ActivityState,
+  ): void {
+    const id = record.id;
+    this.rt.agentActivity.set(id, state);
+    this.rt.views.fleet.ensureTimer();
+    this.rt.views.fleet.update();
+    this.rt.notifications.emitLifecycle("subagents:created", {
+      id,
+      type: step.subagent_type,
+      description: record.description,
+      isBackground: true,
+      workflowId: workflowContext.workflowId,
+      workflowStepId: step.id,
+    });
+  }
+
+  async run(
+    step: WorkflowStepDefinition,
+    prompt: string,
+    workflowContext: WorkflowRunnerContext,
+  ): Promise<WorkflowRunnerResult> {
+    const ctx = this.ctx;
+    const resolved = resolveWorkflowStepModel(ctx, step);
+    const model = await this.chooseStepModel(resolved);
+    this.enforceModelScope(step, resolved, model);
+
+    const maxTurns = normalizeMaxTurns(resolved.resolvedConfig.maxTurns ?? getDefaultMaxTurns());
+    const { state, callbacks } = createActivityTracker(maxTurns);
+    const outputTranscript = resolved.config?.outputTranscript ?? getOutputTranscriptDefault();
+
+    let id = "";
+    const originalOnSessionCreated = callbacks.onSessionCreated;
+    callbacks.onSessionCreated = (session: AgentSession) => {
+      originalOnSessionCreated(session);
+      const record = this.rt.core.manager.getRecord(id);
+      if (record?.outputFile) {
+        record.outputCleanup = streamToOutputFile(session, record.outputFile, id, ctx.cwd);
+      }
     };
 
-    const runner: WorkflowStepRunner = {
-      providerKey: (step) => {
-        try {
-          const model = resolveWorkflowStepModel(ctx, step).model;
-          return model === undefined ? "unknown" : `${model.provider.toLowerCase()}/${model.id}`;
-        } catch {
-          return undefined;
-        }
-      },
-      isProviderAvailable: (gateKey) => {
-        const { provider, modelId } = splitGateKey(gateKey);
-        return rt.core.manager.isProviderAvailable(provider, owner, modelId);
-      },
-      refreshProvider: (gateKey) => {
-        const { provider, modelId } = splitGateKey(gateKey);
-        return rt.core.manager.refreshProviderBlock(provider, owner, modelId);
-      },
-      unavailableMessage: (gateKey) => {
-        const { provider, modelId } = splitGateKey(gateKey);
-        return rt.core.manager.providerUnavailableMessage(provider, owner, modelId);
-      },
-      run: async (step, prompt, workflowContext) => {
-        const resolved = resolveWorkflowStepModel(ctx, step);
-        const { config, resolvedConfig } = resolved;
-        const model =
-          resolved.fromInput && resolved.model
-            ? chooseVariant(
-                resolved.model,
-                await loadPreferredVariants(),
-                ctx.modelRegistry,
-                (candidate) => isWithinModelScope(candidate, ctx.cwd, ctx.modelRegistry),
-              ).model
-            : resolved.model;
-        const scopeVerdict = checkModelScope({
-          model,
-          cwd: ctx.cwd,
-          modelRegistry: ctx.modelRegistry,
-          callerSupplied: resolvedConfig.callerOverridesRoleModel,
-          agentLabel: config?.displayName ?? step.subagent_type,
-          modelInput: resolvedConfig.modelInput,
-        });
-        if (scopeVerdict.kind === "error") throw new Error(scopeVerdict.message);
-        if (scopeVerdict.kind === "warn") ctx.ui.notify(scopeVerdict.message, "warning");
+    const reviewTicket = await this.admitStep(step);
+    id = await this.spawnStep({
+      step,
+      prompt,
+      workflowContext,
+      model,
+      resolved,
+      maxTurns,
+      reviewTicket,
+      callbacks,
+    });
+    workflowContext.onAgentStarted(id);
 
-        const effectiveMaxTurns = normalizeMaxTurns(
-          resolvedConfig.maxTurns ?? getDefaultMaxTurns(),
-        );
-        const parentModelId = ctx.model?.id;
-        const effectiveModelId = model?.id;
-        const invocation: AgentInvocation = {
-          modelName:
-            effectiveModelId && effectiveModelId !== parentModelId
-              ? (model?.name ?? effectiveModelId).replace(/^Claude\s+/i, "").toLowerCase()
-              : undefined,
-          thinking: resolvedConfig.thinking,
-          maxTurns: normalizeMaxTurns(resolvedConfig.maxTurns),
-          isolated: resolvedConfig.isolated,
-          inheritContext: false,
-          runInBackground: true,
-          isolation: resolvedConfig.isolation,
-          fastMode: resolvedConfig.fastMode,
-          daybreak: resolvedConfig.daybreak,
-        };
-        const { state, callbacks } = createActivityTracker(effectiveMaxTurns);
-        const outputTranscript = config?.outputTranscript ?? getOutputTranscriptDefault();
+    const record = this.rt.core.manager.getRecord(id);
+    if (!record) throw new Error(`Workflow step "${step.id}" disappeared after launch.`);
+    record.resultConsumed = !this.rt.workflowRuntime.workflowManager.shouldNotifySteps(
+      workflowContext.workflowId,
+    );
+    if (outputTranscript) {
+      record.outputFile = createOutputFilePath(ctx.cwd, id, ctx.sessionManager.getSessionId());
+      writeInitialEntry(record.outputFile, id, prompt, ctx.cwd);
+    }
+    this.announceStep(record, step, workflowContext, state);
+    return this.awaitStep(id, record, workflowContext);
+  }
 
-        let id = "";
-        const originalOnSessionCreated = callbacks.onSessionCreated;
-        callbacks.onSessionCreated = (session: AgentSession) => {
-          originalOnSessionCreated(session);
-          const record = rt.core.manager.getRecord(id);
-          if (record?.outputFile) {
-            record.outputCleanup = streamToOutputFile(session, record.outputFile, id, ctx.cwd);
-          }
-        };
-
-        const admission = await rt.registry.admitReviewRound(
-          ctx,
-          step.subagent_type,
-          workTask,
-          "workflow",
-          owner,
-        );
-        if (admission.kind === "refused") throw new Error(admission.message);
-        const reviewTicket = rt.registry.ticketOf(admission);
-        try {
-          id = rt.core.manager.spawn(pi, ctx, step.subagent_type, prompt, {
-            reviewTicket,
-            description: stepDescription,
-            name: step.id,
-            model,
-            maxTurns: effectiveMaxTurns,
-            isolated: resolvedConfig.isolated,
-            inheritContext: false,
-            thinkingLevel: resolvedConfig.thinking,
-            fastModeRequested: resolvedConfig.fastMode,
-            daybreakRequested: resolvedConfig.daybreak,
-            isBackground: true,
-            isolation: resolvedConfig.isolation,
-            invocation,
-            signal: workflowContext.signal,
-            workflowId: workflowContext.workflowId,
-            workflowStepId: step.id,
-            rootSessionId: ctx.sessionManager.getSessionId(),
-            ...callbacks,
-          });
-        } catch (error) {
-          if (reviewTicket !== undefined) await rt.registry.reviewRounds.release(reviewTicket);
-          throw error;
-        }
-        workflowContext.onAgentStarted(id);
-
-        const record = rt.core.manager.getRecord(id);
-        if (!record) throw new Error(`Workflow step "${step.id}" disappeared after launch.`);
-        record.resultConsumed = !rt.workflowRuntime.workflowManager.shouldNotifySteps(
-          workflowContext.workflowId,
-        );
-        if (outputTranscript) {
-          record.outputFile = createOutputFilePath(ctx.cwd, id, ctx.sessionManager.getSessionId());
-          writeInitialEntry(record.outputFile, id, prompt, ctx.cwd);
-        }
-        rt.agentActivity.set(id, state);
-        rt.views.fleet.ensureTimer();
-        rt.views.fleet.update();
-        rt.notifications.emitLifecycle("subagents:created", {
-          id,
-          type: step.subagent_type,
-          description: record.description,
+  private async resumeAdopted(
+    agentId: string,
+    live: AgentRecord | undefined,
+    reviewTicket: ReviewTicket | undefined,
+  ): Promise<AgentRecord | undefined> {
+    const manager = this.rt.core.manager;
+    const continuation = buildInterruptionPrompt({
+      unclean: false,
+      steers: [],
+      cause: this.resumeCause?.cause ?? "restart",
+    });
+    try {
+      if (live !== undefined) {
+        return await manager.resume(agentId, continuation, undefined, {
           isBackground: true,
-          workflowId: workflowContext.workflowId,
-          workflowStepId: step.id,
+          reviewTicket,
         });
+      }
+      return await manager.resumeDormant(
+        agentId,
+        continuation,
+        this.rt.revival.revivalContext(this.ctx, this.rt.state.revivalGeneration),
+        { reviewTicket },
+      );
+    } catch (error) {
+      await this.releaseTicket(reviewTicket);
+      throw error;
+    }
+  }
 
-        return awaitStep(id, record, workflowContext);
-      },
-      adopt: async (step, agentId, prompt, workflowContext) => {
-        const manager = rt.core.manager;
-        const live = manager.getRecord(agentId);
-        if (live !== undefined && (isRunningStatus(live.status) || live.status === "queued")) {
-          workflowContext.onAgentStarted(agentId);
-          return awaitStep(agentId, live, workflowContext);
-        }
-        const resumable =
-          live !== undefined ? live.session !== undefined : manager.canResumeDormant(agentId);
-        if (!resumable) return runner.run(step, prompt, workflowContext);
-        const continuation = buildInterruptionPrompt({
-          unclean: false,
-          steers: [],
-          cause: resumeCause?.cause ?? "restart",
-        });
-        const admission = await rt.registry.admitReviewRound(
-          ctx,
-          step.subagent_type,
-          workTask,
-          "workflow",
-          owner,
-        );
-        if (admission.kind === "refused") throw new Error(admission.message);
-        const reviewTicket = rt.registry.ticketOf(admission);
-        let record: AgentRecord | undefined;
-        try {
-          record =
-            live !== undefined
-              ? await manager.resume(agentId, continuation, undefined, {
-                  isBackground: true,
-                  reviewTicket,
-                })
-              : await manager.resumeDormant(
-                  agentId,
-                  continuation,
-                  rt.revival.revivalContext(ctx, rt.state.revivalGeneration),
-                  { reviewTicket },
-                );
-        } catch (error) {
-          if (reviewTicket !== undefined) await rt.registry.reviewRounds.release(reviewTicket);
-          throw error;
-        }
-        if (record === undefined) {
-          if (reviewTicket !== undefined) await rt.registry.reviewRounds.release(reviewTicket);
-          return runner.run(step, prompt, workflowContext);
-        }
-        workflowContext.onAgentStarted(agentId);
-        record.resultConsumed = !rt.workflowRuntime.workflowManager.shouldNotifySteps(
-          workflowContext.workflowId,
-        );
-        rt.views.fleet.ensureTimer();
-        rt.views.fleet.update();
-        rt.revival.reviveDescendants(
-          ctx,
-          agentId,
-          resumeCause?.cause === "stop" ? resumeCause.stoppedEpoch : undefined,
-        );
-        return awaitStep(agentId, record, workflowContext);
-      },
-    };
-    return runner;
+  async adopt(
+    step: WorkflowStepDefinition,
+    agentId: string,
+    prompt: string,
+    workflowContext: WorkflowRunnerContext,
+  ): Promise<WorkflowRunnerResult> {
+    const manager = this.rt.core.manager;
+    const live = manager.getRecord(agentId);
+    if (live !== undefined && (isRunningStatus(live.status) || live.status === "queued")) {
+      workflowContext.onAgentStarted(agentId);
+      return this.awaitStep(agentId, live, workflowContext);
+    }
+    const resumable =
+      live !== undefined ? live.session !== undefined : manager.canResumeDormant(agentId);
+    if (!resumable) return this.run(step, prompt, workflowContext);
+    const reviewTicket = await this.admitStep(step);
+    const record = await this.resumeAdopted(agentId, live, reviewTicket);
+    if (record === undefined) {
+      await this.releaseTicket(reviewTicket);
+      return this.run(step, prompt, workflowContext);
+    }
+    workflowContext.onAgentStarted(agentId);
+    record.resultConsumed = !this.rt.workflowRuntime.workflowManager.shouldNotifySteps(
+      workflowContext.workflowId,
+    );
+    this.rt.views.fleet.ensureTimer();
+    this.rt.views.fleet.update();
+    this.rt.revival.reviveDescendants(
+      this.ctx,
+      agentId,
+      this.resumeCause?.cause === "stop" ? this.resumeCause.stoppedEpoch : undefined,
+    );
+    return this.awaitStep(agentId, record, workflowContext);
+  }
+}
+
+function createWorkflowRunnerFor(
+  pi: ExtensionAPI,
+  rt: SubagentsRuntime,
+  ctx: ExtensionContext,
+  workTask: string | undefined,
+  workflowName: string,
+  resumeCause?: WorkflowResumeCause,
+): WorkflowStepRunner {
+  const launch = new WorkflowStepLaunch(pi, rt, ctx, workTask, workflowName, resumeCause);
+  return {
+    providerKey: (step) => launch.providerKey(step),
+    isProviderAvailable: (gateKey) => launch.isProviderAvailable(gateKey),
+    refreshProvider: (gateKey) => launch.refreshProvider(gateKey),
+    unavailableMessage: (gateKey) => launch.unavailableMessage(gateKey),
+    run: (step, prompt, workflowContext) => launch.run(step, prompt, workflowContext),
+    adopt: (step, agentId, prompt, workflowContext) =>
+      launch.adopt(step, agentId, prompt, workflowContext),
   };
+}
 
-  pi.registerTool(
-    defineTool({
-      name: "workflow_run",
-      label: "Run workflow",
-      description: "Launch a dependency-aware workflow of subagents.",
-      promptSnippet: "Launch a dynamic DAG workflow of subagents",
-      parameters: hostParams(WorkflowDefinitionSchema),
-      execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-        let runRoot: string | undefined;
-        try {
-          runRoot = ctx.sessionManager.getSessionId();
-        } catch {
-          runRoot = undefined;
-        }
-        if (!(await rt.revival.refreshAgentsForSession())) {
-          return errorResult(
-            "Session changed while agent definitions were loading; the workflow was not started.",
-          );
-        }
-        if (!isAdmissionOpen(runRoot)) return errorResult(ADMISSION_CLOSED_MESSAGE);
-        try {
-          const result = rt.workflowRuntime.workflowManager.start(
-            params,
-            resolveWorkflowType,
-            createWorkflowRunner(ctx, params.work_task, params.name),
-            rt.core.manager.getSchedulingMaxConcurrent(),
-          );
-          rt.workflowRuntime.workflowAdmissions.set(result.workflowId, {
-            root: runRoot,
-            epoch: runRoot === undefined ? 0 : readStopState(runRoot).epoch,
-          });
-          pi.events.emit("subagents:workflow_created", result);
-          return textResult(
-            `Workflow started.\nWorkflow ID: ${result.workflowId}\nName: ${result.name}\n` +
-              `Steps: ${result.steps.length}\nMode: ${result.dynamic ? "dynamic (call workflow_update with finish: true when the plan is complete)" : "automatic"}\n\n` +
-              "You will be notified when the workflow completes. Use get_workflow_result for aggregate status and per-step outputs.",
-          );
-        } catch (error) {
-          return errorResult(error instanceof Error ? error.message : String(error));
-        }
-      },
-    }),
+type WorkflowRunnerFactory = (
+  ctx: ExtensionContext,
+  workTask: string | undefined,
+  workflowName: string,
+  resumeCause?: WorkflowResumeCause,
+) => WorkflowStepRunner;
+
+function workflowStartedText(result: WorkflowResult): string {
+  const mode = result.dynamic
+    ? "dynamic (call workflow_update with finish: true when the plan is complete)"
+    : "automatic";
+  return (
+    `Workflow started.\nWorkflow ID: ${result.workflowId}\nName: ${result.name}\n` +
+    `Steps: ${result.steps.length}\nMode: ${mode}\n\n` +
+    "You will be notified when the workflow completes. Use get_workflow_result for aggregate status and per-step outputs."
   );
+}
 
-  pi.registerTool(
-    defineTool({
-      name: "workflow_update",
-      label: "Update workflow",
-      description:
-        "Add, replace, or finish pending workflow steps; requires steps or finish: true.",
-      promptSnippet: "Adjust a running subagent workflow",
-      parameters: hostParams(
-        obj({
-          workflow_id: str(),
-          steps: opt(arr(WorkflowStepSchema, { minItems: 1 })),
-          finish: opt(bool()),
-        }),
-      ),
-      execute: async (_toolCallId, params) => {
-        if (!(await rt.revival.refreshAgentsForSession())) {
-          return errorResult(
-            "Session changed while agent definitions were loading; the workflow was not updated.",
-          );
-        }
-        if (!params.steps && params.finish !== true) {
-          return errorResult("workflow_update requires `steps` or `finish: true`.");
-        }
-        try {
-          let result = params.steps
-            ? rt.workflowRuntime.workflowManager.update(
-                params.workflow_id,
-                params.steps,
-                resolveWorkflowType,
-              )
-            : rt.workflowRuntime.workflowManager.get(params.workflow_id);
-          if (!result) return errorResult(`Workflow not found: "${params.workflow_id}".`);
-          if (params.finish === true)
-            result = rt.workflowRuntime.workflowManager.finish(params.workflow_id);
-          return textResult(JSON.stringify(workflowResultView(result), null, 2));
-        } catch (error) {
-          return errorResult(error instanceof Error ? error.message : String(error));
-        }
-      },
-    }),
-  );
+function workflowRunTool(
+  pi: ExtensionAPI,
+  rt: SubagentsRuntime,
+  createWorkflowRunner: WorkflowRunnerFactory,
+) {
+  return defineTool({
+    name: "workflow_run",
+    label: "Run workflow",
+    description: "Launch a dependency-aware workflow of subagents.",
+    promptSnippet: "Launch a dynamic DAG workflow of subagents",
+    parameters: hostParams(WorkflowDefinitionSchema),
+    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      const runRoot = sessionOwner(ctx);
+      if (!(await rt.revival.refreshAgentsForSession())) {
+        return errorResult(
+          "Session changed while agent definitions were loading; the workflow was not started.",
+        );
+      }
+      if (!isAdmissionOpen(runRoot)) return errorResult(ADMISSION_CLOSED_MESSAGE);
+      try {
+        const result = rt.workflowRuntime.workflowManager.start(
+          params,
+          resolveWorkflowType,
+          createWorkflowRunner(ctx, params.work_task, params.name),
+          rt.core.manager.getSchedulingMaxConcurrent(),
+        );
+        rt.workflowRuntime.workflowAdmissions.set(result.workflowId, {
+          root: runRoot,
+          epoch: runRoot === undefined ? 0 : readStopState(runRoot).epoch,
+        });
+        pi.events.emit("subagents:workflow_created", result);
+        return textResult(workflowStartedText(result));
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  });
+}
 
-  pi.registerTool(
-    defineTool({
-      name: "get_workflow_result",
-      label: "Get workflow result",
-      description: "Retrieve aggregate workflow status and step outputs.",
-      promptSnippet: "Get aggregate subagent workflow results",
-      parameters: hostParams(
-        obj({
-          workflow_id: str(),
-          wait: opt(bool()),
-        }),
-      ),
-      execute: async (_toolCallId, params, signal) => {
-        let result = rt.workflowRuntime.workflowManager.get(params.workflow_id);
+function workflowUpdateTool(rt: SubagentsRuntime) {
+  return defineTool({
+    name: "workflow_update",
+    label: "Update workflow",
+    description: "Add, replace, or finish pending workflow steps; requires steps or finish: true.",
+    promptSnippet: "Adjust a running subagent workflow",
+    parameters: hostParams(
+      obj({
+        workflow_id: str(),
+        steps: opt(arr(WorkflowStepSchema, { minItems: 1 })),
+        finish: opt(bool()),
+      }),
+    ),
+    execute: async (_toolCallId, params) => {
+      if (!(await rt.revival.refreshAgentsForSession())) {
+        return errorResult(
+          "Session changed while agent definitions were loading; the workflow was not updated.",
+        );
+      }
+      if (!params.steps && params.finish !== true) {
+        return errorResult("workflow_update requires `steps` or `finish: true`.");
+      }
+      const workflows = rt.workflowRuntime.workflowManager;
+      try {
+        let result = params.steps
+          ? workflows.update(params.workflow_id, params.steps, resolveWorkflowType)
+          : workflows.get(params.workflow_id);
         if (!result) return errorResult(`Workflow not found: "${params.workflow_id}".`);
-        if (params.wait && (result.status === "running" || result.status === "waiting")) {
-          const completion = rt.workflowRuntime.workflowManager.wait(params.workflow_id);
-          if (completion) {
-            try {
-              result = await abortable(completion, signal);
-            } catch (error) {
-              if (signal?.aborted) {
-                return textResult(
-                  "Result wait cancelled. The agent continues and its result remains unconsumed.",
-                );
-              }
-              throw error;
-            }
-          }
-        }
-        if (result.completedAt !== undefined) {
-          rt.workflowRuntime.workflowManager.markConsumed(params.workflow_id);
-          rt.notifications.cancelNudge(`workflow:${params.workflow_id}`);
-          rt.workflowRuntime.markNotified(params.workflow_id);
-        }
-        const serialized = JSON.stringify(workflowResultView(result), null, 2);
-        if (params.wait && result.dynamic && !result.sealed && result.status === "waiting") {
-          return textResult(
-            "Workflow is idle and remains open. Add steps with workflow_update, or seal it with workflow_update { finish: true }.\n\n" +
-              serialized,
-          );
-        }
-        return textResult(serialized);
-      },
-    }),
-  );
+        if (params.finish === true) result = workflows.finish(params.workflow_id);
+        return textResult(JSON.stringify(workflowResultView(result), null, 2));
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error));
+      }
+    },
+  });
+}
 
-  pi.registerTool(
-    defineTool({
-      name: "workflow_cancel",
-      label: "Cancel workflow",
-      description: "Cancel pending and running workflow steps.",
-      promptSnippet: "Cancel a running subagent workflow",
-      parameters: hostParams(obj({ workflow_id: str() })),
-      execute: async (_toolCallId, params) => {
+const WAIT_CANCELLED_TEXT =
+  "Result wait cancelled. The agent continues and its result remains unconsumed.";
+
+async function awaitWorkflowResult(
+  rt: SubagentsRuntime,
+  workflowId: string,
+  current: WorkflowResult,
+  signal: AbortSignal | undefined,
+): Promise<WorkflowResult | undefined> {
+  if (current.status !== "running" && current.status !== "waiting") return current;
+  const completion = rt.workflowRuntime.workflowManager.wait(workflowId);
+  if (!completion) return current;
+  try {
+    return await abortable(completion, signal);
+  } catch (error) {
+    if (signal?.aborted) return undefined;
+    throw error;
+  }
+}
+
+function consumeWorkflowResult(rt: SubagentsRuntime, workflowId: string): void {
+  rt.workflowRuntime.workflowManager.markConsumed(workflowId);
+  rt.notifications.cancelNudge(`workflow:${workflowId}`);
+  rt.workflowRuntime.markNotified(workflowId);
+}
+
+function workflowResultTool(rt: SubagentsRuntime) {
+  return defineTool({
+    name: "get_workflow_result",
+    label: "Get workflow result",
+    description: "Retrieve aggregate workflow status and step outputs.",
+    promptSnippet: "Get aggregate subagent workflow results",
+    parameters: hostParams(
+      obj({
+        workflow_id: str(),
+        wait: opt(bool()),
+      }),
+    ),
+    execute: async (_toolCallId, params, signal) => {
+      const current = rt.workflowRuntime.workflowManager.get(params.workflow_id);
+      if (!current) return errorResult(`Workflow not found: "${params.workflow_id}".`);
+      const result = params.wait
+        ? await awaitWorkflowResult(rt, params.workflow_id, current, signal)
+        : current;
+      if (result === undefined) return textResult(WAIT_CANCELLED_TEXT);
+      if (result.completedAt !== undefined) consumeWorkflowResult(rt, params.workflow_id);
+      const serialized = JSON.stringify(workflowResultView(result), null, 2);
+      if (params.wait && result.dynamic && !result.sealed && result.status === "waiting") {
+        return textResult(
+          "Workflow is idle and remains open. Add steps with workflow_update, or seal it with workflow_update { finish: true }.\n\n" +
+            serialized,
+        );
+      }
+      return textResult(serialized);
+    },
+  });
+}
+
+function workflowCancelTool(rt: SubagentsRuntime) {
+  return defineTool({
+    name: "workflow_cancel",
+    label: "Cancel workflow",
+    description: "Cancel pending and running workflow steps.",
+    promptSnippet: "Cancel a running subagent workflow",
+    parameters: hostParams(obj({ workflow_id: str() })),
+    execute: (_toolCallId, params) =>
+      promiseFrom(() => {
         try {
           return textResult(
             JSON.stringify(
@@ -472,9 +616,18 @@ export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
         } catch (error) {
           return errorResult(error instanceof Error ? error.message : String(error));
         }
-      },
-    }),
-  );
+      }),
+  });
+}
+
+export function installWorkflowTools(pi: ExtensionAPI, rt: SubagentsRuntime) {
+  const createWorkflowRunner: WorkflowRunnerFactory = (ctx, workTask, workflowName, resumeCause) =>
+    createWorkflowRunnerFor(pi, rt, ctx, workTask, workflowName, resumeCause);
+
+  pi.registerTool(workflowRunTool(pi, rt, createWorkflowRunner));
+  pi.registerTool(workflowUpdateTool(rt));
+  pi.registerTool(workflowResultTool(rt));
+  pi.registerTool(workflowCancelTool(rt));
 
   return { createWorkflowRunner, resolveWorkflowType };
 }

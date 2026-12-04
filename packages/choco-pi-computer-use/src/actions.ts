@@ -2,6 +2,7 @@ import type { MouseButtonName, UiAction } from "./contract.ts";
 import type { OutlineNode } from "./outline.ts";
 import { toFiniteNumber } from "./platform/coerce.ts";
 import { actionLabel } from "./tool-params.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 
 export type ActionTarget =
   | { ref: string }
@@ -96,7 +97,7 @@ function scrollDelta(value: UiAction["scrollX"]): number {
 function keys(value: UiAction["keys"]): string[] {
   if (!Array.isArray(value) || value.length === 0)
     throw new Error("keypress.keys must contain at least one key.");
-  return value.map((key) => String(key));
+  return value.slice();
 }
 
 function path(value: UiAction["path"], env: ActionEnvironment): Array<{ x: number; y: number }> {
@@ -110,37 +111,51 @@ function path(value: UiAction["path"], env: ActionEnvironment): Array<{ x: numbe
   });
 }
 
-function nativeTarget(
+type PointerClickOperation = "press" | "click";
+type KeyboardOperation = "typeText" | "keypress";
+
+function isPointerClick(operation: PreparedAction["action"]): operation is PointerClickOperation {
+  return operation === "click" || operation === "press";
+}
+
+function isKeyboardOperation(operation: PreparedAction["action"]): operation is KeyboardOperation {
+  return operation === "typeText" || operation === "keypress";
+}
+
+function validatedCenter(node: OutlineNode, env: ActionEnvironment): { x: number; y: number } {
+  const point = env.center(node);
+  env.validatePoint(point.x, point.y);
+  return point;
+}
+
+function hasOnlyIncidentalActions(node: OutlineNode): boolean {
+  return node.actions.every(
+    (candidate) => candidate === "AXShowMenu" || candidate === "AXScrollToVisible",
+  );
+}
+
+function hasClickAffordance(node: OutlineNode): boolean {
+  return node.canPress || node.canFocus || node.canSetValue || !hasOnlyIncidentalActions(node);
+}
+
+function refTarget(
+  node: OutlineNode,
+  operation: PreparedAction["action"],
+  env: ActionEnvironment,
+): ActionTarget {
+  const semanticClick = isPointerClick(operation);
+  if (semanticClick && node.isTextInput && !node.wireRef) return validatedCenter(node, env);
+  const wireRef = node.wireRef;
+  if (wireRef && !node.pictureOnly && (!semanticClick || hasClickAffordance(node)))
+    return { ref: wireRef };
+  return validatedCenter(node, env);
+}
+
+function coordinateTarget(
   action: UiAction,
   operation: PreparedAction["action"],
   env: ActionEnvironment,
 ): ActionTarget {
-  if (action.ref?.trim()) {
-    const node = env.node(action.ref.trim());
-    const semanticClick = operation === "click" || operation === "press";
-    if (semanticClick && node.isTextInput && !node.wireRef) {
-      const point = env.center(node);
-      env.validatePoint(point.x, point.y);
-      return point;
-    }
-    const onlyIncidentalActions = node.actions.every(
-      (candidate) => candidate === "AXShowMenu" || candidate === "AXScrollToVisible",
-    );
-    if (
-      node.wireRef &&
-      !node.pictureOnly &&
-      (!semanticClick ||
-        node.canPress ||
-        node.canFocus ||
-        node.canSetValue ||
-        !onlyIncidentalActions)
-    ) {
-      return { ref: node.wireRef };
-    }
-    const point = env.center(node);
-    env.validatePoint(point.x, point.y);
-    return point;
-  }
   const x = toFiniteNumber(action.x, NaN);
   const y = toFiniteNumber(action.y, NaN);
   if (Number.isFinite(x) && Number.isFinite(y)) {
@@ -148,7 +163,7 @@ function nativeTarget(
     return { x, y };
   }
   if (operation === "drag" && action.path?.length) return path(action.path, env)[0];
-  if (operation === "typeText" || operation === "keypress")
+  if (isKeyboardOperation(operation))
     throw new Error(
       `${actionLabel(operation)} has no usable ref; omit ref to use the app's focused element, or pass an @e ref.`,
     );
@@ -164,9 +179,8 @@ export function headlessKeyboardRefusal(operation: "typeText" | "keypress"): str
   return `${actionLabel(operation)} without ref is unavailable in headless mode: headless delivery cannot send keys to the app's focused element. Pass the @e ref of the control that should receive the input.`;
 }
 
-function refTextInput(ref: string, env: ActionEnvironment): string | undefined {
-  const node = env.node(ref);
-  return node.isTextInput && node.wireRef && !node.pictureOnly ? ref : undefined;
+function isFocusableTextInput(node: OutlineNode): boolean {
+  return node.isTextInput && Boolean(node.wireRef) && !node.pictureOnly;
 }
 
 function lacksAxClickAction(node: OutlineNode): boolean {
@@ -178,52 +192,82 @@ function containsEditable(node: OutlineNode): boolean {
   return node.children.some(containsEditable);
 }
 
-export function prepareAction(
+interface ResolvedActionTarget {
+  target: ActionTarget;
+  element?: { ref: string; node: OutlineNode };
+  implicitFocus: boolean;
+}
+
+function normalizedRef(raw: string | undefined): string | undefined {
+  const ref = raw?.trim();
+  return ref === "" ? undefined : ref;
+}
+
+function resolveActionTarget(
   action: UiAction,
   state: ActionState,
   env: ActionEnvironment,
-): PreparedAction {
+): ResolvedActionTarget {
   const operation = action.action;
-  const keyboard = operation === "typeText" || operation === "keypress";
-  const targetless = keyboard && !action.ref?.trim();
+  const requestedRef = normalizedRef(action.ref);
+  const targetless = isKeyboardOperation(operation) && requestedRef === undefined;
   if (targetless && env.headless) throw new Error(headlessKeyboardRefusal(operation));
   const usesCurrentFocus = targetless && state.currentFocus;
   const implicitFocus = targetless && !state.currentFocus;
   const focusRef = usesCurrentFocus && !env.image ? state.focusRef : undefined;
-  const retargeted = focusRef ? { ...action, ref: focusRef } : action;
-  const target =
-    (usesCurrentFocus && !focusRef) || implicitFocus
-      ? focusedTarget(env)
-      : nativeTarget(retargeted, operation, env);
-  const ref = retargeted.ref?.trim();
-  if (operation === "click" || operation === "press")
-    state.focusRef = ref ? refTextInput(ref, env) : undefined;
-  else if ((operation === "typeText" || operation === "keypress") && ref)
-    state.focusRef = refTextInput(ref, env);
-  const establishesFocus =
-    !env.headless &&
-    Boolean(action.ref) &&
-    (operation === "click" || operation === "press") &&
-    containsEditable(env.node(action.ref!));
-  const wantsForeground =
-    !env.headless && (operation === "click" || operation === "press") && "x" in target;
-  const pointerOnly =
-    (operation === "click" || operation === "press") &&
-    "ref" in target &&
-    ref !== undefined &&
-    lacksAxClickAction(env.node(ref));
+  if ((usesCurrentFocus && !focusRef) || implicitFocus)
+    return { target: focusedTarget(env), implicitFocus };
+  const ref = focusRef ?? requestedRef;
+  if (ref === undefined) return { target: coordinateTarget(action, operation, env), implicitFocus };
+  const node = env.node(ref);
+  return { target: refTarget(node, operation, env), element: { ref, node }, implicitFocus };
+}
 
+function rememberFocusRef(
+  operation: UiAction["action"],
+  element: ResolvedActionTarget["element"],
+  state: ActionState,
+): void {
+  const focusableRef = element && isFocusableTextInput(element.node) ? element.ref : undefined;
+  if (isPointerClick(operation)) {
+    state.focusRef = focusableRef;
+    return;
+  }
+  if (isKeyboardOperation(operation) && element) state.focusRef = focusableRef;
+}
+
+function pointerClickAction(
+  operation: PointerClickOperation,
+  action: UiAction,
+  resolved: ResolvedActionTarget,
+  env: ActionEnvironment,
+): PreparedAction {
+  const { target, element } = resolved;
+  return {
+    action: operation,
+    target,
+    params: { button: mouseButton(action.button), clickCount: clickCount(action.clickCount) },
+    establishesFocus: !env.headless && element !== undefined && containsEditable(element.node),
+    wantsForeground: !env.headless && "x" in target,
+    pointerOnly: "ref" in target && element !== undefined && lacksAxClickAction(element.node),
+  };
+}
+
+function keyboardWantsForeground(resolved: ResolvedActionTarget): boolean {
+  return "focus" in resolved.target && !resolved.implicitFocus;
+}
+
+function preparedForOperation(
+  action: UiAction,
+  resolved: ResolvedActionTarget,
+  env: ActionEnvironment,
+): PreparedAction {
+  const { target, implicitFocus } = resolved;
+  const operation = action.action;
   switch (operation) {
     case "press":
     case "click":
-      return {
-        action: operation,
-        target,
-        params: { button: mouseButton(action.button), clickCount: clickCount(action.clickCount) },
-        establishesFocus,
-        wantsForeground,
-        pointerOnly,
-      };
+      return pointerClickAction(operation, action, resolved, env);
     case "setText":
       return {
         action: operation,
@@ -238,7 +282,7 @@ export function prepareAction(
         target,
         params: { text: action.text ?? "" },
         establishesFocus: false,
-        wantsForeground: "focus" in target && !implicitFocus,
+        wantsForeground: keyboardWantsForeground(resolved),
         implicitFocus,
       };
     case "keypress":
@@ -247,7 +291,7 @@ export function prepareAction(
         target,
         params: { keys: keys(action.keys) },
         establishesFocus: false,
-        wantsForeground: "focus" in target && !implicitFocus,
+        wantsForeground: keyboardWantsForeground(resolved),
         implicitFocus,
       };
     case "scroll":
@@ -275,6 +319,17 @@ export function prepareAction(
         wantsForeground: false,
       };
   }
+  return assertNever(operation);
+}
+
+export function prepareAction(
+  action: UiAction,
+  state: ActionState,
+  env: ActionEnvironment,
+): PreparedAction {
+  const resolved = resolveActionTarget(action, state, env);
+  rememberFocusRef(action.action, resolved.element, state);
+  return preparedForOperation(action, resolved, env);
 }
 
 export function focusEstablishedBy(prepared: PreparedAction, headless: boolean): boolean {

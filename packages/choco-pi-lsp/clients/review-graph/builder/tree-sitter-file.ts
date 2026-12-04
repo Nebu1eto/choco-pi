@@ -2,8 +2,6 @@ import { includePropertiesWhen } from "../../optional-properties.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { FactStore } from "../../dispatch/fact-store.ts";
-import type { FunctionSummary } from "../../dispatch/facts/function-facts.ts";
-import type { ImportEntry, ReExportEntry } from "../../dispatch/facts/import-facts.ts";
 import { featureHintMetadata } from "../../feature-hints.ts";
 import { detectFileKind } from "../../file-kinds.ts";
 import { detectFileRole } from "../../file-role.ts";
@@ -29,48 +27,36 @@ import { addEdge, addNode } from "./graph-state.ts";
 import { ensureReviewGraphFacts } from "./js-ts-file.ts";
 import { MAIN_KINDS, extractorCache } from "./workspace-cache.ts";
 
+const TREE_SITTER_LANGUAGE_BY_KIND: ReadonlyMap<string, string> = new Map([
+  ["python", "python"],
+  ["go", "go"],
+  ["rust", "rust"],
+  ["ruby", "ruby"],
+  ["java", "java"],
+  ["kotlin", "kotlin"],
+  ["dart", "dart"],
+  ["elixir", "elixir"],
+  ["csharp", "csharp"],
+  ["php", "php"],
+  ["swift", "swift"],
+  ["lua", "lua"],
+  ["ocaml", "ocaml"],
+  ["zig", "zig"],
+  ["shell", "bash"],
+]);
+
+function cxxLanguageFor(filePath: string | undefined): string {
+  const ext = filePath ? path.extname(filePath).toLowerCase() : "";
+  return ext === ".c" || ext === ".h" ? "c" : "cpp";
+}
+
 export function mapKindToTreeSitterLanguage(
   kind: string | undefined,
   filePath?: string,
 ): string | undefined {
-  switch (kind) {
-    case "python":
-      return "python";
-    case "go":
-      return "go";
-    case "rust":
-      return "rust";
-    case "ruby":
-      return "ruby";
-    case "cxx": {
-      const ext = filePath ? path.extname(filePath).toLowerCase() : "";
-      return ext === ".c" || ext === ".h" ? "c" : "cpp";
-    }
-    case "java":
-      return "java";
-    case "kotlin":
-      return "kotlin";
-    case "dart":
-      return "dart";
-    case "elixir":
-      return "elixir";
-    case "csharp":
-      return "csharp";
-    case "php":
-      return "php";
-    case "swift":
-      return "swift";
-    case "lua":
-      return "lua";
-    case "ocaml":
-      return "ocaml";
-    case "zig":
-      return "zig";
-    case "shell":
-      return "bash";
-    default:
-      return undefined;
-  }
+  if (kind === undefined) return undefined;
+  if (kind === "cxx") return cxxLanguageFor(filePath);
+  return TREE_SITTER_LANGUAGE_BY_KIND.get(kind);
 }
 
 async function getExtractor(languageId: string): Promise<TreeSitterSymbolExtractor | null> {
@@ -116,57 +102,60 @@ export async function extractTreeSitterSymbols(
   return extracted.parsed ? extracted.value : empty;
 }
 
-export async function captureReviewGraphStructuralIr(
+interface StructuralIrCapture {
+  complete: boolean;
+  structural?: ReviewGraphStructuralIr;
+}
+
+function hasJsTsStructuralFacts(facts: FactStore, filePath: string): boolean {
+  return (
+    facts.hasFileFact(filePath, "file.imports") &&
+    facts.hasFileFact(filePath, "file.reexports") &&
+    facts.hasFileFact(filePath, "file.functionSummaries")
+  );
+}
+
+async function captureJsTsStructuralIr(
   filePath: string,
   cwd: string,
   content: string,
   facts: FactStore,
-): Promise<{ complete: boolean; structural?: ReviewGraphStructuralIr }> {
-  const kind = detectFileKind(filePath);
-  if (!kind || !MAIN_KINDS.has(kind) || detectFileRole(filePath) === "test") {
-    return { complete: true };
+): Promise<StructuralIrCapture> {
+  if (!hasJsTsStructuralFacts(facts, filePath)) {
+    await ensureReviewGraphFacts(filePath, cwd, facts, content);
   }
-  if (kind === "jsts") {
-    if (
-      !facts.hasFileFact(filePath, "file.imports") ||
-      !facts.hasFileFact(filePath, "file.reexports") ||
-      !facts.hasFileFact(filePath, "file.functionSummaries")
-    ) {
-      await ensureReviewGraphFacts(filePath, cwd, facts, content);
-    }
-    const parsed = await withTreeSitterRoot(filePath, content, () => true);
-    if (!parsed.parsed) return { complete: false };
-    const functionCoverage: ReviewGraphExtractionStatus =
-      // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-      (facts.getFileFact<string>(filePath, "file.functionFactsCoverage") as
-        | ReviewGraphExtractionStatus
-        | undefined) ?? "unavailable";
-    const importCoverage: ReviewGraphExtractionStatus =
-      // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-      (facts.getFileFact<string>(filePath, "file.importFactsCoverage") as
-        | ReviewGraphExtractionStatus
-        | undefined) ?? "unavailable";
-    const coverage = {
-      definitions: functionCoverage,
-      references: functionCoverage,
-      imports: importCoverage,
-      calls: functionCoverage,
-    } as const;
-    if (Object.values(coverage).some((status) => status !== "complete")) {
-      return { complete: false };
-    }
-    return {
-      complete: true,
-      structural: {
-        kind: "jsts",
-        imports: facts.getFileFact<ImportEntry[]>(filePath, "file.imports") ?? [],
-        reexports: facts.getFileFact<ReExportEntry[]>(filePath, "file.reexports") ?? [],
-        functionSummaries:
-          facts.getFileFact<FunctionSummary[]>(filePath, "file.functionSummaries") ?? [],
-        coverage,
-      },
-    };
+  const parsed = await withTreeSitterRoot(filePath, content, () => true);
+  if (!parsed.parsed) return { complete: false };
+  const functionCoverage: ReviewGraphExtractionStatus =
+    facts.getFileFact(filePath, "file.functionFactsCoverage") ?? "unavailable";
+  const importCoverage: ReviewGraphExtractionStatus =
+    facts.getFileFact(filePath, "file.importFactsCoverage") ?? "unavailable";
+  const coverage = {
+    definitions: functionCoverage,
+    references: functionCoverage,
+    imports: importCoverage,
+    calls: functionCoverage,
+  } as const;
+  if (Object.values(coverage).some((status) => status !== "complete")) {
+    return { complete: false };
   }
+  return {
+    complete: true,
+    structural: {
+      kind: "jsts",
+      imports: facts.getFileFact(filePath, "file.imports") ?? [],
+      reexports: facts.getFileFact(filePath, "file.reexports") ?? [],
+      functionSummaries: facts.getFileFact(filePath, "file.functionSummaries") ?? [],
+      coverage,
+    },
+  };
+}
+
+async function captureTreeSitterStructuralIr(
+  filePath: string,
+  kind: string,
+  content: string,
+): Promise<StructuralIrCapture> {
   const languageId = mapKindToTreeSitterLanguage(kind, filePath);
   if (!languageId) return { complete: false };
   const client = getSharedTreeSitterClient();
@@ -185,6 +174,20 @@ export async function captureReviewGraphStructuralIr(
       extracted: result.value,
     },
   };
+}
+
+export async function captureReviewGraphStructuralIr(
+  filePath: string,
+  cwd: string,
+  content: string,
+  facts: FactStore,
+): Promise<StructuralIrCapture> {
+  const kind = detectFileKind(filePath);
+  if (!kind || !MAIN_KINDS.has(kind) || detectFileRole(filePath) === "test") {
+    return { complete: true };
+  }
+  if (kind === "jsts") return captureJsTsStructuralIr(filePath, cwd, content, facts);
+  return captureTreeSitterStructuralIr(filePath, kind, content);
 }
 
 interface SymbolKindSpecificity {
@@ -214,35 +217,27 @@ function dedupeSamePositionSymbols(
   return [...bestByKey.values()];
 }
 
-export function addTreeSitterFile(
-  graph: ReviewGraph,
-  cwd: string,
-  filePath: string,
-  languageId: string,
-  extracted: ExtractedSymbols,
-  ignoredIds?: ReadonlySet<string>,
-): void {
-  const normalized = normalizeMapKey(filePath);
-  const hintPath = toProjectRelativePath(normalized, cwd);
-  const fileNodeId = `file:${normalized}`;
-  addNode(graph, {
-    id: fileNodeId,
-    kind: "file",
-    language: languageId,
-    filePath: normalized,
-    metadata: {
-      ...featureHintMetadata(hintPath),
-      extractionCoverage: extracted.coverage,
-    },
-  });
+interface TreeSitterFileContext {
+  graph: ReviewGraph;
+  cwd: string;
+  filePath: string;
+  normalized: string;
+  hintPath: string;
+  fileNodeId: string;
+  languageId: string;
+}
 
-  const dedupedSymbols = dedupeSamePositionSymbols(extracted.symbols);
+function addTreeSitterSymbols(
+  file: TreeSitterFileContext,
+  symbols: ExtractedSymbols["symbols"],
+): void {
+  const { graph, normalized } = file;
+  const dedupedSymbols = dedupeSamePositionSymbols(symbols);
   const containers = dedupedSymbols.map((s) => ({
     name: s.name,
     startLine: s.line,
     endLine: s.endLine ?? s.line,
   }));
-
   for (const symbol of dedupedSymbols) {
     const symbolId = buildSymbolId(normalized, symbol.name, symbol.kind, symbol.line);
     const owner = findOwnerName(containers, symbol.line, symbol.endLine ?? symbol.line);
@@ -250,7 +245,7 @@ export function addTreeSitterFile(
     addNode(graph, {
       id: symbolId,
       kind: "symbol",
-      language: languageId,
+      language: file.languageId,
       filePath: normalized,
       symbolName: symbol.name,
       symbolKind: symbol.kind,
@@ -261,27 +256,30 @@ export function addTreeSitterFile(
         endLine: symbol.endLine,
         column: symbol.column,
         signature: symbol.signature,
-        ...featureHintMetadata(`${symbol.name} ${hintPath}`),
+        ...featureHintMetadata(`${symbol.name} ${file.hintPath}`),
       },
     });
-    addEdge(graph, { from: fileNodeId, to: symbolId, kind: "contains" });
-    addEdge(graph, { from: fileNodeId, to: symbolId, kind: "defines" });
+    addEdge(graph, { from: file.fileNodeId, to: symbolId, kind: "contains" });
+    addEdge(graph, { from: file.fileNodeId, to: symbolId, kind: "defines" });
   }
+}
 
-  for (const ref of extracted.refs) {
+function addReferenceEdges(file: TreeSitterFileContext, refs: ExtractedSymbols["refs"]): void {
+  const { graph } = file;
+  for (const ref of refs) {
     const refName = ref.symbolName ?? ref.symbolId;
     const targetId = `symbol-name:${refName}`;
     if (!graph.nodes.has(targetId)) {
       addNode(graph, {
         id: targetId,
         kind: "symbol",
-        language: languageId,
+        language: file.languageId,
         symbolName: refName,
         metadata: { unresolvedName: refName },
       });
     }
     addEdge(graph, {
-      from: fileNodeId,
+      from: file.fileNodeId,
       to: targetId,
       kind: "references",
       metadata: {
@@ -292,45 +290,102 @@ export function addTreeSitterFile(
       resolution: "name-only",
     });
   }
+}
 
-  for (const imp of extracted.imports) {
-    const resolved = resolveImportToFiles(cwd, filePath, languageId, imp.source).filter(
-      (target) => !ignoredIds?.has(target),
+type ExtractedImport = ExtractedSymbols["imports"][number];
+
+function addResolvedImportEdges(
+  file: TreeSitterFileContext,
+  imp: ExtractedImport,
+  resolved: string[],
+): void {
+  for (const target of resolved) {
+    const toNode = ensureFileNode(
+      file.graph,
+      target,
+      file.cwd,
+      mapKindToTreeSitterLanguage(detectFileKind(target), target) ?? file.languageId,
     );
-    if (resolved.length > 0) {
-      for (const target of resolved) {
-        const toNode = ensureFileNode(
-          graph,
-          target,
-          cwd,
-          mapKindToTreeSitterLanguage(detectFileKind(target), target) ?? languageId,
-        );
-        addEdge(graph, {
-          from: fileNodeId,
-          to: toNode,
-          kind: "imports",
-          metadata: { line: imp.line, source: imp.source },
-        });
-      }
-      continue;
-    }
-    const isRelative = imp.source.startsWith(".");
-    const targetId = `${isRelative ? "module" : "external"}:${imp.source}`;
-    if (!graph.nodes.has(targetId)) {
-      addNode(graph, {
-        id: targetId,
-        kind: isRelative ? "module" : "external",
-        language: languageId,
-        metadata: { source: imp.source },
-      });
-    }
-    addEdge(graph, {
-      from: fileNodeId,
-      to: targetId,
+    addEdge(file.graph, {
+      from: file.fileNodeId,
+      to: toNode,
       kind: "imports",
-      metadata: { line: imp.line },
+      metadata: { line: imp.line, source: imp.source },
     });
   }
+}
+
+function addUnresolvedImportEdge(file: TreeSitterFileContext, imp: ExtractedImport): void {
+  const { graph } = file;
+  const isRelative = imp.source.startsWith(".");
+  const targetId = `${isRelative ? "module" : "external"}:${imp.source}`;
+  if (!graph.nodes.has(targetId)) {
+    addNode(graph, {
+      id: targetId,
+      kind: isRelative ? "module" : "external",
+      language: file.languageId,
+      metadata: { source: imp.source },
+    });
+  }
+  addEdge(graph, {
+    from: file.fileNodeId,
+    to: targetId,
+    kind: "imports",
+    metadata: { line: imp.line },
+  });
+}
+
+function addTreeSitterImportEdges(
+  file: TreeSitterFileContext,
+  imports: ExtractedSymbols["imports"],
+  ignoredIds: ReadonlySet<string> | undefined,
+): void {
+  for (const imp of imports) {
+    const resolved = resolveImportToFiles(
+      file.cwd,
+      file.filePath,
+      file.languageId,
+      imp.source,
+    ).filter((target) => !ignoredIds?.has(target));
+    if (resolved.length > 0) {
+      addResolvedImportEdges(file, imp, resolved);
+    } else {
+      addUnresolvedImportEdge(file, imp);
+    }
+  }
+}
+
+export function addTreeSitterFile(
+  graph: ReviewGraph,
+  cwd: string,
+  filePath: string,
+  languageId: string,
+  extracted: ExtractedSymbols,
+  ignoredIds?: ReadonlySet<string>,
+): void {
+  const normalized = normalizeMapKey(filePath);
+  const file: TreeSitterFileContext = {
+    graph,
+    cwd,
+    filePath,
+    normalized,
+    hintPath: toProjectRelativePath(normalized, cwd),
+    fileNodeId: `file:${normalized}`,
+    languageId,
+  };
+  addNode(graph, {
+    id: file.fileNodeId,
+    kind: "file",
+    language: languageId,
+    filePath: normalized,
+    metadata: {
+      ...featureHintMetadata(file.hintPath),
+      extractionCoverage: extracted.coverage,
+    },
+  });
+  addTreeSitterSymbols(file, extracted.symbols);
+  addReferenceEdges(file, extracted.refs);
+  addTreeSitterImportEdges(file, extracted.imports, ignoredIds);
 }
 
 export function addLspFallbackSymbols(

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { str } from "@earendil-works/pi-schema";
 import {
   createWebAccessScope,
   extractContent,
@@ -10,8 +11,9 @@ import {
   type ContentExtractor,
   type FetchTransport,
 } from "../extract.ts";
+import { decodeJson, openObject, settle } from "./test-support.ts";
 
-const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+const publicLookup = () => settle(() => [{ address: "93.184.216.34", family: 4 }]);
 
 test("getWebAccessScope exposes process-shared scope via Symbol.for", () => {
   const scope = getWebAccessScope();
@@ -36,35 +38,38 @@ test("custom ContentExtractor dispatches by priority and falls through when retu
     priority: 5,
     stage: "pre-fetch",
     match: (ctx) => ctx.url.includes("custom-doc.example"),
-    extract: async (ctx) => {
-      calls.push("low");
-      return {
-        url: ctx.url,
-        title: "Custom Low Priority Winner",
-        content: "Extracted by custom.low",
-        error: null,
-      };
-    },
+    extract: (ctx) =>
+      settle(() => {
+        calls.push("low");
+        return {
+          url: ctx.url,
+          title: "Custom Low Priority Winner",
+          content: "Extracted by custom.low",
+          error: null,
+        };
+      }),
   };
   const skipFirst: ContentExtractor = {
     id: "custom.skip",
     priority: 1,
     stage: "pre-fetch",
     match: (ctx) => ctx.url.includes("custom-doc.example"),
-    extract: async () => {
-      calls.push("skip");
-      return null;
-    },
+    extract: () =>
+      settle(() => {
+        calls.push("skip");
+        return null;
+      }),
   };
   const higherNumber: ContentExtractor = {
     id: "custom.later",
     priority: 20,
     stage: "pre-fetch",
     match: () => true,
-    extract: async () => {
-      calls.push("later");
-      return { url: "", title: "Should not run", content: "", error: null };
-    },
+    extract: () =>
+      settle(() => {
+        calls.push("later");
+        return { url: "", title: "Should not run", content: "", error: null };
+      }),
   };
 
   const unregisterLow = registerContentExtractor(lowPriority, scope);
@@ -95,21 +100,23 @@ test("custom FetchTransport registers, checks availability, and serves fallback 
   const customTransport: FetchTransport = {
     id: "custom-browser",
     hosted: false,
-    available: async () => {
-      calls.push("available");
-      return true;
-    },
-    fetch: async (ctx) => {
-      calls.push("fetch");
-      return {
-        content: {
-          url: ctx.url,
-          title: "Rendered by Custom Browser",
-          content: "Rendered content body",
-          error: null,
-        },
-      };
-    },
+    available: () =>
+      settle(() => {
+        calls.push("available");
+        return true;
+      }),
+    fetch: (ctx) =>
+      settle(() => {
+        calls.push("fetch");
+        return {
+          content: {
+            url: ctx.url,
+            title: "Rendered by Custom Browser",
+            content: "Rendered content body",
+            error: null,
+          },
+        };
+      }),
   };
   registerFetchTransport(customTransport, scope);
 
@@ -118,11 +125,14 @@ test("custom FetchTransport registers, checks availability, and serves fallback 
   const result = await extractContent("https://example.com/spa", undefined, {
     scope,
     lookup: publicLookup,
-    fetch: async () =>
-      new Response("<html><body><div id='app'></div></body></html>", {
-        status: 200,
-        headers: { "content-type": "text/html" },
-      }),
+    fetch: () =>
+      settle(
+        () =>
+          new Response("<html><body><div id='app'></div></body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          }),
+      ),
   });
   assert.equal(result.error, null);
   assert.equal(result.title, "Rendered by Custom Browser");
@@ -131,10 +141,8 @@ test("custom FetchTransport registers, checks availability, and serves fallback 
 });
 
 test("scope is shared across separately evaluated fetch-registry module copies", async () => {
-  const firstHref = new URL("../fetch-registry.ts?instance=1", import.meta.url).href;
-  const secondHref = new URL("../fetch-registry.ts?instance=2", import.meta.url).href;
-  const first: typeof import("../fetch-registry.ts") = await import(firstHref);
-  const second: typeof import("../fetch-registry.ts") = await import(secondHref);
+  const first = await import("../fetch-registry.ts?instance=1");
+  const second = await import("../fetch-registry.ts?instance=2");
   assert.notStrictEqual(first.WebAccessScope, second.WebAccessScope);
 
   const scope1 = first.getWebAccessScope();
@@ -146,13 +154,13 @@ test("scope is shared across separately evaluated fetch-registry module copies",
     id: "cross-copy-transport",
     hosted: false,
     available: () => true,
-    fetch: async () => null,
+    fetch: () => settle(() => null),
   };
   const extractor: ContentExtractor = {
     id: "cross-copy-extractor",
     priority: 99,
     match: () => false,
-    extract: async () => null,
+    extract: () => settle(() => null),
   };
   const unregisterTransport = first.registerFetchTransport(transport);
   const unregisterExtractor = first.registerContentExtractor(extractor);
@@ -170,11 +178,14 @@ test("scope is shared across separately evaluated fetch-registry module copies",
 
 test("response-stage extractor claims non-HTML responses before the plain-text fallback", async () => {
   const jsonBody = JSON.stringify({ name: "fixture", items: [1, 2] });
-  const jsonFetch = async () =>
-    new Response(jsonBody, {
-      status: 200,
-      headers: { "content-type": "application/json; charset=utf-8" },
-    });
+  const jsonFetch = () =>
+    settle(
+      () =>
+        new Response(jsonBody, {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8" },
+        }),
+    );
   const scope = createWebAccessScope();
   const seen: Array<{ stage: string; mimeType?: string }> = [];
   registerContentExtractor(
@@ -186,7 +197,7 @@ test("response-stage extractor claims non-HTML responses before the plain-text f
       extract: async (ctx) => {
         seen.push({ stage: ctx.stage, mimeType: ctx.mimeType });
         const body = ctx.response ? await ctx.response.text() : "";
-        const parsed: { name: string } = JSON.parse(body);
+        const parsed = decodeJson(openObject({ name: str() }), body);
         return { url: ctx.url, title: `JSON ${parsed.name}`, content: "custom json", error: null };
       },
     },

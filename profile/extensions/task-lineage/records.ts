@@ -1,16 +1,17 @@
+import { jsonObjectOf } from "@choco-pi/shared/json";
 import { isString as isRuntimeString } from "../lib/runtime-values.ts";
 import {
   MAX_SESSIONS,
   MAX_TEXT_LENGTH,
   TASK_LINEAGE_SCHEMA_VERSION,
   type FindingCounts,
+  type JsonObject,
   type JsonValue,
   type LineagePurpose,
   type LineageRole,
   type ParticipantRetryRecord,
   type ParticipantSpawnRecord,
   type ParticipantStartRecord,
-  type RuntimeRecord,
   type SessionCursor,
   type SessionJsonlHeader,
   type TaskBoundaryRecord,
@@ -20,10 +21,6 @@ import {
   type TerminalOutcome,
   type WorkflowKind,
 } from "./types.ts";
-
-export function isRecord(value: JsonValue): value is RuntimeRecord {
-  return value !== null && Object(value) === value && !Array.isArray(value);
-}
 
 function isString(value: JsonValue): value is string {
   return isRuntimeString(value);
@@ -133,13 +130,14 @@ export function emptyFindings(): FindingCounts {
   return { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
 }
 
-export function parseFindings(value: JsonValue): FindingCounts | undefined {
-  if (!isRecord(value)) return undefined;
-  const critical = safeCount(value["critical"]);
-  const high = safeCount(value["high"]);
-  const medium = safeCount(value["medium"]);
-  const low = safeCount(value["low"]);
-  const info = safeCount(value["info"]);
+export function parseFindings(raw: JsonValue): FindingCounts | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value) return undefined;
+  const critical = safeCount(value.critical);
+  const high = safeCount(value.high);
+  const medium = safeCount(value.medium);
+  const low = safeCount(value.low);
+  const info = safeCount(value.info);
   if (
     critical === undefined ||
     high === undefined ||
@@ -161,80 +159,85 @@ export function isTerminalOutcome(value: JsonValue): value is TerminalOutcome {
   );
 }
 
-function parseSessionSnapshot(value: JsonValue): TaskSessionSnapshot | undefined {
-  if (!isRecord(value) || !Array.isArray(value["sessions"])) return undefined;
-  const capturedAt = safeTimestamp(value["capturedAt"]);
-  if (!capturedAt || !isBoolean(value["truncated"])) return undefined;
+function parseSessionSnapshot(raw: JsonValue): TaskSessionSnapshot | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value || !Array.isArray(value.sessions)) return undefined;
+  const capturedAt = safeTimestamp(value.capturedAt);
+  if (!capturedAt || !isBoolean(value.truncated)) return undefined;
   const sessions: SessionCursor[] = [];
   const seen = new Set<string>();
-  for (const item of value["sessions"].slice(0, MAX_SESSIONS)) {
-    if (!isRecord(item)) return undefined;
-    const sessionId = safeIdentifier(item["sessionId"]);
-    const cursor = safeCount(item["cursor"]);
+  for (const entry of value.sessions.slice(0, MAX_SESSIONS)) {
+    const item = jsonObjectOf(entry);
+    if (!item) return undefined;
+    const sessionId = safeIdentifier(item.sessionId);
+    const cursor = safeCount(item.cursor);
     if (!sessionId || cursor === undefined) return undefined;
     if (seen.has(sessionId)) continue;
     seen.add(sessionId);
     sessions.push({ sessionId, cursor });
   }
-  return { capturedAt, sessions, truncated: value["truncated"] };
+  return { capturedAt, sessions, truncated: value.truncated };
 }
 
-export function parseBoundary(value: JsonValue): TaskBoundaryRecord | undefined {
-  if (!isRecord(value) || value["schemaVersion"] !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
-  const taskId = safeIdentifier(value["taskId"]);
+function parseStartBoundary(
+  value: JsonObject,
+  taskId: string,
+): (TaskBoundaryRecord & { event: "start" }) | undefined {
+  const rootSessionId = safeIdentifier(value.rootSessionId);
+  const rawParentSessionId = value.parentSessionId;
+  const parentSessionId = rawParentSessionId === null ? null : safeIdentifier(rawParentSessionId);
+  const role = parseRole(value.role);
+  const purpose = parsePurpose(value.purpose);
+  const reviewRevision = safeRevision(value.reviewRevision);
+  const startedAt = safeTimestamp(value.startedAt);
+  const snapshot = parseSessionSnapshot(value.snapshot);
+  if (!rootSessionId || parentSessionId === undefined || !role || !purpose) return undefined;
+  if (reviewRevision === null || !startedAt || !snapshot) return undefined;
+  const start: TaskBoundaryRecord & { event: "start" } = {
+    schemaVersion: 1,
+    event: "start",
+    taskId,
+    rootSessionId,
+    parentSessionId,
+    role,
+    purpose,
+    startedAt,
+    snapshot,
+  };
+  if (reviewRevision !== undefined) start.reviewRevision = reviewRevision;
+  const workflowKind = parseWorkflowKind(value.workflowKind);
+  if (workflowKind !== undefined) start.workflowKind = workflowKind;
+  return start;
+}
+
+function parseArchiveBoundary(
+  value: JsonObject,
+  taskId: string,
+): (TaskBoundaryRecord & { event: "archive" }) | undefined {
+  const archivedAt = safeTimestamp(value.archivedAt);
+  const outcome = value.outcome;
+  if (!archivedAt || !isTerminalOutcome(outcome)) return undefined;
+  const archive: TaskBoundaryRecord & { event: "archive" } = {
+    schemaVersion: 1,
+    event: "archive",
+    taskId,
+    archivedAt,
+    outcome,
+  };
+  const workflowKind = parseWorkflowKind(value.workflowKind);
+  if (workflowKind !== undefined) archive.workflowKind = workflowKind;
+  const changes = safeCount(value.workflowKindChanges);
+  if (changes !== undefined) archive.workflowKindChanges = changes;
+  return archive;
+}
+
+export function parseBoundary(raw: JsonValue): TaskBoundaryRecord | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value || value.schemaVersion !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
+  const taskId = safeIdentifier(value.taskId);
   if (!taskId) return undefined;
-  if (value["event"] === "start") {
-    const rootSessionId = safeIdentifier(value["rootSessionId"]);
-    const rawParentSessionId = value["parentSessionId"];
-    const parentSessionId = rawParentSessionId === null ? null : safeIdentifier(rawParentSessionId);
-    const role = parseRole(value["role"]);
-    const purpose = parsePurpose(value["purpose"]);
-    const reviewRevision = safeRevision(value["reviewRevision"]);
-    const startedAt = safeTimestamp(value["startedAt"]);
-    const snapshot = parseSessionSnapshot(value["snapshot"]);
-    if (
-      !rootSessionId ||
-      parentSessionId === undefined ||
-      !role ||
-      !purpose ||
-      reviewRevision === null ||
-      !startedAt ||
-      !snapshot
-    )
-      return undefined;
-    const start: TaskBoundaryRecord & { event: "start" } = {
-      schemaVersion: 1,
-      event: "start",
-      taskId,
-      rootSessionId,
-      parentSessionId,
-      role,
-      purpose,
-      startedAt,
-      snapshot,
-    };
-    if (reviewRevision !== undefined) start.reviewRevision = reviewRevision;
-    const workflowKind = parseWorkflowKind(value["workflowKind"]);
-    if (workflowKind !== undefined) start.workflowKind = workflowKind;
-    return start;
-  }
-  if (value["event"] === "archive") {
-    const archivedAt = safeTimestamp(value["archivedAt"]);
-    const outcome = value["outcome"];
-    if (!archivedAt || !isTerminalOutcome(outcome)) return undefined;
-    const archive: TaskBoundaryRecord & { event: "archive" } = {
-      schemaVersion: 1,
-      event: "archive",
-      taskId,
-      archivedAt,
-      outcome,
-    };
-    const workflowKind = parseWorkflowKind(value["workflowKind"]);
-    if (workflowKind !== undefined) archive.workflowKind = workflowKind;
-    const changes = safeCount(value["workflowKindChanges"]);
-    if (changes !== undefined) archive.workflowKindChanges = changes;
-    return archive;
-  }
+  if (value.event === "start") return parseStartBoundary(value, taskId);
+  if (value.event === "archive") return parseArchiveBoundary(value, taskId);
   return undefined;
 }
 
@@ -243,66 +246,100 @@ function optionalString(value: JsonValue | undefined): string | undefined | null
   return safeString(value) ?? null;
 }
 
-export function parseParticipant(value: JsonValue): TaskParticipantRecord | undefined {
-  if (!isRecord(value) || value["schemaVersion"] !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
-  const taskId = safeIdentifier(value["taskId"]);
-  const toolCallId = safeIdentifier(value["toolCallId"]);
-  if (!taskId || !toolCallId) return undefined;
-  if (value["event"] === "retry") {
-    const retryCount =
-      value["retryCount"] === undefined ? undefined : safeCount(value["retryCount"]);
-    if (value["retryCount"] !== undefined && retryCount === undefined) return undefined;
-    const retry: ParticipantRetryRecord = { schemaVersion: 1, event: "retry", taskId, toolCallId };
-    if (retryCount !== undefined) retry.retryCount = retryCount;
-    return retry;
-  }
-  if (value["event"] !== "spawn" && value["event"] !== "start") return undefined;
-  const role = parseRole(value["role"]);
-  const purpose = parsePurpose(value["purpose"]);
-  const reviewRevision = safeRevision(value["reviewRevision"]);
-  const auditWorker = value["auditWorker"];
+type ParticipantIdentity = { taskId: string; toolCallId: string };
+
+type ParticipantProfile = Pick<ParticipantStartRecord, "role" | "purpose" | "auditWorker"> & {
+  reviewRevision: string | undefined;
+};
+
+function parseRetryParticipant(
+  value: JsonObject,
+  identity: ParticipantIdentity,
+): ParticipantRetryRecord | undefined {
+  const retryCount = value.retryCount === undefined ? undefined : safeCount(value.retryCount);
+  if (value.retryCount !== undefined && retryCount === undefined) return undefined;
+  const retry: ParticipantRetryRecord = { schemaVersion: 1, event: "retry", ...identity };
+  if (retryCount !== undefined) retry.retryCount = retryCount;
+  return retry;
+}
+
+function participantProfile(value: JsonObject): ParticipantProfile | undefined {
+  const role = parseRole(value.role);
+  const purpose = parsePurpose(value.purpose);
+  const reviewRevision = safeRevision(value.reviewRevision);
+  const auditWorker = value.auditWorker;
   if (!role || !purpose || !isBoolean(auditWorker) || reviewRevision === null) return undefined;
-  if (value["event"] === "start") {
-    const start: ParticipantStartRecord = {
-      schemaVersion: 1,
-      event: "start",
-      taskId,
-      toolCallId,
-      role,
-      purpose,
-      auditWorker,
-    };
-    if (reviewRevision !== undefined) start.reviewRevision = reviewRevision;
-    return start;
-  }
+  return { role, purpose, auditWorker, reviewRevision };
+}
+
+function parseStartParticipant(
+  identity: ParticipantIdentity,
+  profile: ParticipantProfile,
+): ParticipantStartRecord {
+  const { reviewRevision, ...fields } = profile;
+  const start: ParticipantStartRecord = {
+    schemaVersion: 1,
+    event: "start",
+    taskId: identity.taskId,
+    toolCallId: identity.toolCallId,
+    role: fields.role,
+    purpose: fields.purpose,
+    auditWorker: fields.auditWorker,
+  };
+  if (reviewRevision !== undefined) start.reviewRevision = reviewRevision;
+  return start;
+}
+
+function parseSpawnParticipant(
+  value: JsonObject,
+  identity: ParticipantIdentity,
+  profile: ParticipantProfile,
+): ParticipantSpawnRecord | undefined {
   const linkedSessionId =
-    value["linkedSessionId"] === undefined
+    value.linkedSessionId === undefined
       ? undefined
-      : (safeIdentifier(value["linkedSessionId"]) ?? null);
+      : (safeIdentifier(value.linkedSessionId) ?? null);
   if (linkedSessionId === null) return undefined;
+  const { reviewRevision, ...fields } = profile;
   const spawn: ParticipantSpawnRecord = {
     schemaVersion: 1,
     event: "spawn",
-    taskId,
-    toolCallId,
-    role,
-    purpose,
-    auditWorker,
+    taskId: identity.taskId,
+    toolCallId: identity.toolCallId,
+    role: fields.role,
+    purpose: fields.purpose,
+    auditWorker: fields.auditWorker,
   };
   if (reviewRevision !== undefined) spawn.reviewRevision = reviewRevision;
   if (linkedSessionId !== undefined) spawn.linkedSessionId = linkedSessionId;
   return spawn;
 }
 
-export function parseOutcome(value: JsonValue): TaskOutcomeRecord | undefined {
-  if (!isRecord(value) || value["schemaVersion"] !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
-  if (value["event"] !== "terminal") return undefined;
-  const taskId = safeIdentifier(value["taskId"]);
-  const participantKey = safeIdentifier(value["participantKey"]);
-  const finishedAt = safeTimestamp(value["finishedAt"]);
-  const durationMs = safeNonNegativeNumber(value["durationMs"]);
-  const retryCount = safeCount(value["retryCount"]);
-  const findings = parseFindings(value["findings"]);
+export function parseParticipant(raw: JsonValue): TaskParticipantRecord | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value || value.schemaVersion !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
+  const taskId = safeIdentifier(value.taskId);
+  const toolCallId = safeIdentifier(value.toolCallId);
+  if (!taskId || !toolCallId) return undefined;
+  const identity: ParticipantIdentity = { taskId, toolCallId };
+  if (value.event === "retry") return parseRetryParticipant(value, identity);
+  if (value.event !== "spawn" && value.event !== "start") return undefined;
+  const profile = participantProfile(value);
+  if (!profile) return undefined;
+  if (value.event === "start") return parseStartParticipant(identity, profile);
+  return parseSpawnParticipant(value, identity, profile);
+}
+
+export function parseOutcome(raw: JsonValue): TaskOutcomeRecord | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value || value.schemaVersion !== TASK_LINEAGE_SCHEMA_VERSION) return undefined;
+  if (value.event !== "terminal") return undefined;
+  const taskId = safeIdentifier(value.taskId);
+  const participantKey = safeIdentifier(value.participantKey);
+  const finishedAt = safeTimestamp(value.finishedAt);
+  const durationMs = safeNonNegativeNumber(value.durationMs);
+  const retryCount = safeCount(value.retryCount);
+  const findings = parseFindings(value.findings);
   if (
     !taskId ||
     !participantKey ||
@@ -310,7 +347,7 @@ export function parseOutcome(value: JsonValue): TaskOutcomeRecord | undefined {
     durationMs === undefined ||
     retryCount === undefined ||
     !findings ||
-    !isTerminalOutcome(value["outcome"])
+    !isTerminalOutcome(value.outcome)
   ) {
     return undefined;
   }
@@ -319,7 +356,7 @@ export function parseOutcome(value: JsonValue): TaskOutcomeRecord | undefined {
     event: "terminal",
     taskId,
     participantKey,
-    outcome: value["outcome"],
+    outcome: value.outcome,
     finishedAt,
     durationMs,
     retryCount,
@@ -328,15 +365,15 @@ export function parseOutcome(value: JsonValue): TaskOutcomeRecord | undefined {
 }
 
 export function parseHeader(
-  value: JsonValue | undefined,
+  raw: JsonValue | undefined,
   filePath: string,
   cursor: number,
 ): SessionJsonlHeader | undefined {
-  if (value === undefined) return undefined;
-  if (!isRecord(value) || value["type"] !== "session") return undefined;
-  const sessionId = safeIdentifier(value["id"]);
-  const timestamp = safeTimestamp(value["timestamp"]);
-  const parentSession = optionalString(value["parentSession"]);
+  const value = jsonObjectOf(raw);
+  if (value?.type !== "session") return undefined;
+  const sessionId = safeIdentifier(value.id);
+  const timestamp = safeTimestamp(value.timestamp);
+  const parentSession = optionalString(value.parentSession);
   if (!sessionId || !timestamp || parentSession === null) return undefined;
   const header: SessionJsonlHeader = { sessionId, timestamp, filePath, cursor };
   if (parentSession !== undefined) header.parentSession = parentSession;
@@ -372,7 +409,7 @@ export function createTaskStartRecord(input: {
   snapshot: TaskSessionSnapshot;
 }): TaskBoundaryRecord {
   const parsed = parseBoundary({ schemaVersion: 1, event: "start", ...input });
-  if (!parsed || parsed.event !== "start") throw new TypeError("invalid task start record");
+  if (parsed?.event !== "start") throw new TypeError("invalid task start record");
   return parsed;
 }
 
@@ -393,7 +430,7 @@ export function createTaskArchiveRecord(
     outcome,
     ...workflow,
   });
-  if (!parsed || parsed.event !== "archive") throw new TypeError("invalid task archive record");
+  if (parsed?.event !== "archive") throw new TypeError("invalid task archive record");
   return parsed;
 }
 
@@ -401,7 +438,7 @@ export function createParticipantSpawnRecord(
   input: Omit<ParticipantSpawnRecord, "schemaVersion" | "event">,
 ): ParticipantSpawnRecord {
   const parsed = parseParticipant({ schemaVersion: 1, event: "spawn", ...input });
-  if (!parsed || parsed.event !== "spawn") throw new TypeError("invalid participant spawn record");
+  if (parsed?.event !== "spawn") throw new TypeError("invalid participant spawn record");
   return parsed;
 }
 
@@ -409,7 +446,7 @@ export function createParticipantStartRecord(
   input: Omit<ParticipantStartRecord, "schemaVersion" | "event">,
 ): ParticipantStartRecord {
   const parsed = parseParticipant({ schemaVersion: 1, event: "start", ...input });
-  if (!parsed || parsed.event !== "start") throw new TypeError("invalid participant start record");
+  if (parsed?.event !== "start") throw new TypeError("invalid participant start record");
   return parsed;
 }
 
@@ -417,7 +454,7 @@ export function createParticipantRetryRecord(
   input: Omit<ParticipantRetryRecord, "schemaVersion" | "event">,
 ): ParticipantRetryRecord {
   const parsed = parseParticipant({ schemaVersion: 1, event: "retry", ...input });
-  if (!parsed || parsed.event !== "retry") throw new TypeError("invalid participant retry record");
+  if (parsed?.event !== "retry") throw new TypeError("invalid participant retry record");
   return parsed;
 }
 

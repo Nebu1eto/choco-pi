@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeMap, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 import { cloneGoal } from "./state.ts";
 import type { GoalEntrySource, GoalResult, ThreadGoal } from "./types.ts";
@@ -30,12 +30,13 @@ export interface GoalRuntimeAccessPublisher<Ctx extends SessionOwnedContext = Ex
 export { isStaleContextError };
 
 function currentSlot(): RuntimeValue {
-  return Object.getOwnPropertyDescriptor(globalThis, GOAL_RUNTIME_SYMBOL)?.value;
+  const slot: unknown = Object.getOwnPropertyDescriptor(globalThis, GOAL_RUNTIME_SYMBOL)?.value;
+  return slot;
 }
 
 function ensureRegistry(): Map<RuntimeValue, RuntimeValue> | undefined {
   const slot = currentSlot();
-  if (slot instanceof Map) {
+  if (isRuntimeMap(slot)) {
     return slot;
   }
   if (slot !== undefined) {
@@ -80,7 +81,7 @@ export function createGoalRuntimeAccessPublisher<Ctx extends SessionOwnedContext
       return;
     }
     const slot = currentSlot();
-    if (!(slot instanceof Map)) {
+    if (!isRuntimeMap(slot)) {
       return;
     }
     const registry: Map<RuntimeValue, RuntimeValue> = slot;

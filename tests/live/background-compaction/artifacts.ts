@@ -3,8 +3,11 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { compile, int, lit, obj, str } from "@earendil-works/pi-schema";
 import type { Schema } from "@earendil-works/pi-schema";
-import type { RuntimeValue } from "../../../profile/extensions/lib/runtime-values.ts";
-import { isArray, isBoolean, isNumber, isRecord, isString, matches } from "./schema-check.ts";
+import {
+  isRuntimeRecord,
+  type RuntimeValue,
+} from "../../../profile/extensions/lib/runtime-values.ts";
+import { isArray, isBoolean, isNumber, isString, matches } from "./schema-check.ts";
 
 export type ArtifactValue =
   | null
@@ -62,7 +65,7 @@ export function isArtifactInput(value: RuntimeValue): value is ArtifactInput {
 }
 
 export function isArtifactRecord(value: RuntimeValue): value is { [key: string]: ArtifactInput } {
-  return isRecord(value) && Object.values(value).every(isArtifactInput);
+  return isRuntimeRecord(value) && Object.values(value).every(isArtifactInput);
 }
 
 const isArtifactJson = compile(JsonSchema).check;
@@ -91,27 +94,38 @@ export function digest(text: string) {
     bytes: Buffer.byteLength(text),
   };
 }
+function redactedText(value: string, protectedStrings: readonly string[]): ArtifactValue {
+  const sensitive =
+    sensitiveText.test(value) ||
+    protectedStrings.some((secret) => secret.length > 0 && value.includes(secret));
+  return sensitive ? { redacted: true, ...digest(value) } : value;
+}
+
+function redactedSensitiveEntry(key: string, item: ArtifactInput): [string, ArtifactValue] {
+  if (key.endsWith("Redacted") && matches(RedactionSchema, item)) {
+    return [key, { redacted: true, sha256: item.sha256, bytes: item.bytes }];
+  }
+  const serialized = isString(item) ? item : (JSON.stringify(item) ?? "");
+  return [`${key}Redacted`, { redacted: true, ...digest(serialized) }];
+}
+
 export function redact(
   value: ArtifactInput,
   protectedStrings: readonly string[] = [],
 ): ArtifactValue {
   if (!isArtifactInput(value)) throw new Error("Non-serializable artifact input");
   if (value === null || value === undefined) return null;
-  if (isString(value))
-    return sensitiveText.test(value) ||
-      protectedStrings.some((secret) => secret.length > 0 && value.includes(secret))
-      ? { redacted: true, ...digest(value) }
-      : value;
+  if (isString(value)) return redactedText(value, protectedStrings);
   if (isBoolean(value) || isNumber(value)) return value;
   if (Array.isArray(value)) return value.map((item) => redact(item, protectedStrings));
   const result: Record<string, ArtifactValue> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (sensitiveKey.test(key) && key.endsWith("Redacted") && matches(RedactionSchema, item))
-      result[key] = { redacted: true, sha256: item.sha256, bytes: item.bytes };
-    else if (sensitiveKey.test(key)) {
-      const serialized = isString(item) ? item : (JSON.stringify(item) ?? "");
-      result[`${key}Redacted`] = { redacted: true, ...digest(serialized) };
-    } else result[key] = redact(item, protectedStrings);
+    if (!sensitiveKey.test(key)) {
+      result[key] = redact(item, protectedStrings);
+      continue;
+    }
+    const [redactedKey, redacted] = redactedSensitiveEntry(key, item);
+    result[redactedKey] = redacted;
   }
   return result;
 }

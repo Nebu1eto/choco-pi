@@ -21,6 +21,14 @@ const isBoolean = compile(bool()).check;
 
 type StoreBoundaryValue = {} | null | undefined;
 
+type StorePublish = (publication: {
+  persist: SyntheticModelsStoreEntry;
+}) => Promise<StoreBoundaryValue>;
+
+function isStorePublish(value: StoreBoundaryValue): value is StorePublish {
+  return value instanceof Function;
+}
+
 interface LegacyStore {
   read: () => Promise<StoreBoundaryValue>;
   write: (entry: SyntheticModelsStoreEntry) => Promise<StoreBoundaryValue>;
@@ -31,17 +39,13 @@ type LegacyRefreshModelsContext = RefreshModelsContext & {
 };
 
 function isLegacyStore(value: StoreBoundaryValue): value is LegacyStore {
-  if (
-    value === null ||
-    Object(value) !== value ||
-    Array.isArray(value) ||
-    value instanceof Function
-  ) {
-    return false;
-  }
-  // SAFETY: The non-enumerating checks above establish an object whose two consumed members are guarded below.
-  const store = value as { read?: StoreBoundaryValue; write?: StoreBoundaryValue };
-  return store.read instanceof Function && store.write instanceof Function;
+  if (!(value instanceof Object) || Array.isArray(value) || value instanceof Function) return false;
+  return (
+    "read" in value &&
+    value.read instanceof Function &&
+    "write" in value &&
+    value.write instanceof Function
+  );
 }
 
 export async function readStoredModels(
@@ -68,8 +72,9 @@ export async function persistModels(
 ): Promise<boolean> {
   if (!isModelsStoreEntry(entry)) return false;
 
-  const publish: unknown = context.publish;
-  if (publish instanceof Function) {
+  const publish: StoreBoundaryValue =
+    context.publish instanceof Function ? context.publish.bind(context) : undefined;
+  if (isStorePublish(publish)) {
     const result = await publish({ persist: entry });
     return isBoolean(result) && result;
   }

@@ -11,7 +11,7 @@ function parseJavacOutput(raw: string, filePath: string): Diagnostic[] {
   const lines = raw.split(/\r?\n/);
 
   for (const line of lines) {
-    const match = line.match(/^(.*?\.java):(\d+):\s+(error|warning):\s+(.+)$/i);
+    const match = /^(.*?\.java):(\d+):\s+(error|warning):\s+(.+)$/i.exec(line);
     if (!match) continue;
 
     const [, reportedFile, lineStr, severityLabel, message] = match;

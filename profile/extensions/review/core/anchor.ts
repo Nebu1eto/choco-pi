@@ -38,7 +38,7 @@ export function buildCommentAnchor(
   );
   let lastPosition = -1;
   for (let index = sideIndexes.length - 1; index >= 0; index -= 1) {
-    if (lineNumber(hunk, side, sideIndexes[index]!) === line) {
+    if (lineNumber(hunk, side, sideIndexes[index]) === line) {
       lastPosition = index;
       break;
     }
@@ -53,7 +53,7 @@ export function buildCommentAnchor(
   const to = Math.min(sideIndexes.length - 1, lastPosition + contextLines);
   const snippet = sideIndexes
     .slice(from, to + 1)
-    .map((index) => hunk.lines[index]!.text)
+    .map((index) => hunk.lines[index].text)
     .join("\n");
   return {
     hunkHash: hunk.id,

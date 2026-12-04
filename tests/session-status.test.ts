@@ -17,6 +17,10 @@ import {
   summarizeMcpServers,
 } from "../profile/extensions/session-status.ts";
 import { recordNativeContextWindow } from "../profile/extensions/lib/context-policy.ts";
+import {
+  makeExtensionCommandContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
 
 test("MCP status counts merged config and registrations without adapter cache", async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), "choco-pi-status-mcp-"));
@@ -278,21 +282,24 @@ test("agentLabels reports unreadable definitions instead of failing", async (con
 test("summarizeStatusRows includes session and model essentials", async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), "choco-pi-status-rows-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     cwd: directory,
     model: undefined,
-    sessionManager: {
+    sessionManager: makeReadonlySessionManager({
       getSessionName: () => undefined,
       getSessionId: () => "session-1",
       getSessionFile: () => undefined,
-      getHeader: () => ({ timestamp: "2026-08-17T10:00:00Z" }),
-    },
+      getHeader: () => ({
+        type: "session",
+        id: "session-1",
+        timestamp: "2026-08-17T10:00:00Z",
+        cwd: directory,
+      }),
+    }),
     getContextUsage: () => undefined,
-    modelRegistry: { find: () => undefined },
-    getSystemPromptOptions: () => ({ contextFiles: [], skills: [] }),
-  };
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const rows = await summarizeStatusRows(ctx as never, "medium");
+    getSystemPromptOptions: () => ({ cwd: directory, contextFiles: [], skills: [] }),
+  });
+  const rows = summarizeStatusRows(ctx, "medium");
   const rendered = formatStatus(rows);
   assert.match(rendered, /Session ID:\s+session-1/);
   assert.match(rendered, /Model:\s+No model is currently selected/);
@@ -319,27 +326,26 @@ test("condenseStatusRows keeps each row's headline and drops its inventory", () 
 test("context files report a count so the concise Status tab has a headline", async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), "choco-pi-status-files-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     cwd: directory,
     model: undefined,
-    sessionManager: {
+    sessionManager: makeReadonlySessionManager({
       getSessionName: () => undefined,
       getSessionId: () => "session-1",
       getSessionFile: () => undefined,
-      getHeader: () => undefined,
-    },
+      getHeader: () => null,
+    }),
     getContextUsage: () => undefined,
-    modelRegistry: { find: () => undefined },
     getSystemPromptOptions: () => ({
+      cwd: directory,
       contextFiles: [
         { path: path.join(directory, "AGENTS.md"), content: "policy" },
         { path: path.join(directory, "src", "AGENTS.md"), content: "policy" },
       ],
       skills: [],
     }),
-  };
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const rows = await summarizeStatusRows(ctx as never, "medium");
+  });
+  const rows = summarizeStatusRows(ctx, "medium");
   const files = rows.find((row) => row.label === "Context files");
   assert.equal(files?.value.split("\n")[0], "2 loaded");
   assert.match(formatStatus(condenseStatusRows(rows)), /Context files:\s+2 loaded$/m);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { arr, bool, compile, map, obj, unknown } from "@earendil-works/pi-schema";
+import { arr, compile, map, obj, unknown } from "@earendil-works/pi-schema";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
   artifactLeaks,
@@ -144,19 +144,26 @@ function laneRecord(overrides: Record<string, string | number | boolean> = {}) {
   };
 }
 
-test("lane-journal verdicts: one record per observed outcome, budget, schema, no credentials", () => {
+function laneEntries() {
   const fallback = laneRecord();
   const cancel = laneRecord({
     event: "cancel",
     reason: "opaque-checkpoint",
     to: "local",
   });
-  const entries = [
-    { type: "message" },
-    { type: "custom", customType: "choco-compaction-candidate", data: {} },
-    { type: "custom", customType: "choco-compaction-lane", data: fallback },
-    { type: "custom", customType: "choco-compaction-lane", data: cancel },
-  ];
+  return {
+    fallback,
+    entries: [
+      { type: "message" },
+      { type: "custom", customType: "choco-compaction-candidate", data: {} },
+      { type: "custom", customType: "choco-compaction-lane", data: fallback },
+      { type: "custom", customType: "choco-compaction-lane", data: cancel },
+    ],
+  };
+}
+
+test("lane-journal verdicts: one record per observed outcome, within the record budget", () => {
+  const { fallback, entries } = laneEntries();
   const data = laneRecordData(entries);
   assert.equal(data.length, 2, "only lane entries are read");
   assert.deepEqual(journalReasons(data, { events: ["fallback", "cancel"], below: 10 }), []);
@@ -183,6 +190,9 @@ test("lane-journal verdicts: one record per observed outcome, budget, schema, no
   assert.deepEqual(journalReasons(many, { below: MAX_LANE_RECORDS }), [
     `${MAX_LANE_RECORDS} lane records (expected fewer than ${MAX_LANE_RECORDS})`,
   ]);
+});
+
+test("lane-journal verdicts: credential-shaped fields fail while lane vocabulary passes", () => {
   assert.equal(CREDENTIAL_TEXT.source, "Bearer |sk-|xai-|eyJ");
   const own = laneRecord({
     reason: "task-budget-remaining",
@@ -224,6 +234,10 @@ test("lane-journal verdicts: one record per observed outcome, budget, schema, no
   assert.deepEqual(credentialNotices(["plain notice", "key sk-ant-0123"]), [
     "notice 1 looks like a credential",
   ]);
+});
+
+test("lane-journal verdicts: the check passes on recorded evidence and fails without it", () => {
+  const data = laneRecordData(laneEntries().entries);
   const observed = {
     ...emptyEvidence(),
     records: [record("branch")],
@@ -242,26 +256,73 @@ test("lane-journal verdicts: one record per observed outcome, budget, schema, no
   assert.equal(statusOf("lane-journal", emptyEvidence()), "fail", "no journal evidence fails");
 });
 
-test("RPC probe Q5: the switched frame and journal are judged against the frozen checkpoint", () => {
-  type WindowItem = {
-    readonly type: string;
-    readonly encrypted_content?: string;
-  };
-  const checkpoint = (id: string, compactedWindow: readonly WindowItem[]): CompactionEntry => ({
+type WindowItem = {
+  readonly type: string;
+  readonly encrypted_content?: string;
+};
+
+function codexCheckpoint(id: string, compactedWindow: readonly WindowItem[]): CompactionEntry {
+  return {
     id,
     type: "compaction",
     summary: "",
     details: { strategy: "openai-responses-compaction-v2", compactedWindow },
+  };
+}
+
+function switchedFrame(digests: readonly string[]): CodexSend {
+  return {
+    seq: 2,
+    model: "gpt-6-sol",
+    prewarm: false,
+    previousResponseId: false,
+    compactionItems: digests.length,
+    itemDigests: [...digests],
+  };
+}
+
+function replayFallback(checkpointEntryId: string) {
+  return laneRecord({
+    provider: "codex",
+    route: "replay",
+    event: "fallback",
+    from: "codex-native-v2",
+    to: "codex-foreground",
+    reason: "incompatible",
+    detail: "model",
+    checkpointEntryId,
   });
+}
+
+function q5Checkpoints() {
   const itemsA = checkpointDigests(
-    checkpoint("entry-A", [
+    codexCheckpoint("entry-A", [
       { type: "message" },
       { type: "compaction", encrypted_content: "ciphertext-A" },
     ]),
   );
   const itemsB = checkpointDigests(
-    checkpoint("entry-B", [{ type: "compaction_summary", encrypted_content: "ciphertext-B" }]),
+    codexCheckpoint("entry-B", [{ type: "compaction_summary", encrypted_content: "ciphertext-B" }]),
   );
+  return { itemsA, itemsB };
+}
+
+function q5Evidence(itemsA: string[]): ModelSwitchEvidence {
+  return {
+    variant: "background",
+    frozen: { entryId: "entry-A", digests: itemsA },
+    frame: switchedFrame(itemsA),
+    latestAfterSwitch: "entry-A",
+    laneData: [replayFallback("entry-A")],
+    switchedAway: true,
+    switchedBack: true,
+    switchedTurnErrors: 0,
+    backTurnErrors: 0,
+  };
+}
+
+test("RPC probe Q5: only encrypted compaction items of a checkpoint are digested", () => {
+  const { itemsA, itemsB } = q5Checkpoints();
   assert.equal(itemsA.length, 1, "only encrypted compaction items are digested");
   assert.equal(itemsB.length, 1);
   assert.notDeepEqual(itemsA, itemsB);
@@ -271,43 +332,18 @@ test("RPC probe Q5: the switched frame and journal are judged against the frozen
     summary: "text",
   };
   assert.deepEqual(checkpointDigests(text), [], "a text checkpoint has no encrypted items");
-  const frame = (digests: readonly string[]): CodexSend => ({
-    seq: 2,
-    model: "gpt-6-sol",
-    prewarm: false,
-    previousResponseId: false,
-    compactionItems: digests.length,
-    itemDigests: [...digests],
-  });
-  const replay = (checkpointEntryId: string) =>
-    laneRecord({
-      provider: "codex",
-      route: "replay",
-      event: "fallback",
-      from: "codex-native-v2",
-      to: "codex-foreground",
-      reason: "incompatible",
-      detail: "model",
-      checkpointEntryId,
-    });
-  const good: ModelSwitchEvidence = {
-    variant: "background",
-    frozen: { entryId: "entry-A", digests: itemsA },
-    frame: frame(itemsA),
-    latestAfterSwitch: "entry-A",
-    laneData: [replay("entry-A")],
-    switchedAway: true,
-    switchedBack: true,
-    switchedTurnErrors: 0,
-    backTurnErrors: 0,
-  };
+});
+
+test("RPC probe Q5: the switched frame and journal are judged against the frozen checkpoint", () => {
+  const { itemsA, itemsB } = q5Checkpoints();
+  const good = q5Evidence(itemsA);
   assert.deepEqual(modelSwitchVerdict(good).failures, []);
   assert.equal(modelSwitchVerdict(good).verdict, "pass");
   const replaced = modelSwitchVerdict({
     ...good,
-    frame: frame(itemsB),
+    frame: switchedFrame(itemsB),
     latestAfterSwitch: "entry-B",
-    laneData: [replay("entry-B")],
+    laneData: [replayFallback("entry-B")],
   });
   assert.equal(replaced.verdict, "fail");
   assert.equal(replaced.frameCarriesCheckpointItem, false);
@@ -319,7 +355,7 @@ test("RPC probe Q5: the switched frame and journal are judged against the frozen
   ]);
   const onlyB = modelSwitchVerdict({
     ...good,
-    frame: frame(itemsB),
+    frame: switchedFrame(itemsB),
     latestAfterSwitch: "entry-B",
   });
   assert.equal(onlyB.verdict, "fail");
@@ -329,7 +365,7 @@ test("RPC probe Q5: the switched frame and journal are judged against the frozen
   ]);
   const appeared = modelSwitchVerdict({
     ...good,
-    frame: frame([...itemsA, ...itemsB]),
+    frame: switchedFrame([...itemsA, ...itemsB]),
     latestAfterSwitch: "entry-B",
   });
   assert.equal(appeared.verdict, "fail");
@@ -377,14 +413,15 @@ test("RPC probe auto case: an aborted follow-up compaction needs a cancel record
   assert.equal(autoJournalVerdict(adoption, true, []).verdict, "fail", "fallback needs a record");
 });
 
-test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell budgets", async () => {
-  const checkout = process.cwd();
-  const base = ["--logic", "server-side", "--dry-run"];
-  const parse = (...args: string[]) => {
-    const parsed = parseCli([...base, ...args], checkout);
-    if (parsed.help) throw new Error("unexpected help");
-    return parsed.options;
-  };
+const DRY_RUN_BASE = ["--logic", "server-side", "--dry-run"];
+
+function dryRunOptions(...args: string[]) {
+  const parsed = parseCli([...DRY_RUN_BASE, ...args], process.cwd());
+  if (parsed.help) throw new Error("unexpected help");
+  return parsed.options;
+}
+
+test("RPC probe: the xAI lane runs server-side with the text switch on by default", () => {
   assert.deepEqual(nativeLaneFor("xai"), {
     backendId: undefined,
     strategy: "xai-responses-compaction-v1",
@@ -396,8 +433,21 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
   assert.equal(logicSwitches("server-side", false).text, false);
   assert.equal(logicSwitches("server-side", true).compactionXai, "server-side");
   assert.equal(logicSwitches("choco-pi", true).compactionXai, "choco-pi");
-  const xai = parse("--model", "xai/grok-4.7", "--background", "off");
-  assert.equal(xai.text, true);
+  assert.equal(dryRunOptions("--model", "xai/grok-4.7", "--background", "off").text, true);
+  assert.equal(dryRunOptions("--model", "openai-codex/gpt-6-luna", "--text", "off").text, false);
+  assert.throws(
+    () =>
+      parseCli(
+        ["--model", "xai/grok-4.7", "--logic", "choco-pi", "--text", "off", "--dry-run"],
+        process.cwd(),
+      ),
+    /--text off applies/u,
+  );
+});
+
+test("RPC probe: only approved live and switch models run, and a billable run is opt-in", () => {
+  const checkout = process.cwd();
+  const xai = dryRunOptions("--model", "xai/grok-4.7", "--background", "off");
   assert.deepEqual(
     SWITCH_ONLY_LIVE_MODELS,
     ["xai/grok-4.6"],
@@ -405,15 +455,14 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
   );
   assert.equal(xai.switchModel, "xai/grok-4.6", "the approved second xAI model is the default");
   assert.throws(
-    () => parse("--model", "xai/grok-4.7", "--switch-model", "xai/grok-3"),
+    () => dryRunOptions("--model", "xai/grok-4.7", "--switch-model", "xai/grok-3"),
     /Unapproved switch model xai\/grok-3/u,
   );
   assert.equal(
-    parse("--model", "anthropic/claude-fable-5-1", "--point", "manual").switchModel,
+    dryRunOptions("--model", "anthropic/claude-fable-5-1", "--point", "manual").switchModel,
     "anthropic/claude-haiku-5-5",
   );
-  assert.equal(parse("--model", "openai-codex/gpt-6-luna", "--text", "off").text, false);
-  assert.throws(() => parse("--model", "anthropic/claude-fable-5-1"), /manual cells only/u);
+  assert.throws(() => dryRunOptions("--model", "anthropic/claude-fable-5-1"), /manual cells only/u);
   const live = ["--model", "xai/grok-4.7", "--logic", "server-side", "--pi-launcher", "pi"];
   assert.throws(
     () => parseCli([...live, "--capture", "c.jsonl"], checkout, {}),
@@ -426,17 +475,9 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
     }).help,
     false,
   );
-  assert.throws(() => parse("--model", "xai/grok-4.6"), /Unapproved live model/u);
+  assert.throws(() => dryRunOptions("--model", "xai/grok-4.6"), /Unapproved live model/u);
   assert.throws(
-    () =>
-      parseCli(
-        ["--model", "xai/grok-4.7", "--logic", "choco-pi", "--text", "off", "--dry-run"],
-        checkout,
-      ),
-    /--text off applies/u,
-  );
-  assert.throws(
-    () => parse("--model", "xai/grok-4.7", "--switch-model", "anthropic/claude-haiku-5-5"),
+    () => dryRunOptions("--model", "xai/grok-4.7", "--switch-model", "anthropic/claude-haiku-5-5"),
     /another xai model/u,
   );
   assert.throws(() =>
@@ -444,6 +485,9 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
       CHOCO_PI_LIVE_E2E: "1",
     }),
   );
+});
+
+test("RPC probe: every live cell names a budgeted expectation", () => {
   const rows = [
     ["anthropic/claude-fable-5-1", "manual", "rpc-anthropic-fable-manual"],
     ["anthropic/claude-haiku-5-5", "auto", "rpc-anthropic-haiku-auto"],
@@ -456,6 +500,10 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
     assert.ok((LIVE_EXPECTATIONS[key]?.inputTokens ?? 0) > 0, key);
   }
   assert.equal(rpcProbeExpectationKey("anthropic/claude-fable-5-1", "auto"), undefined);
+});
+
+test("RPC probe: the probe agent reads its sidecar and codex config from settings.json", async () => {
+  const xai = dryRunOptions("--model", "xai/grok-4.7", "--background", "off");
   const source = join(scratchRoot, "probe-source");
   await mkdir(source, { recursive: true });
   try {
@@ -464,6 +512,7 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
       JSON.stringify({
         compactionXai: "choco-pi",
         compactionOpaqueHistory: "allow-loss",
+        chocoPi: { codex: { compaction: { additionalProviders: ["probe-provider"] } } },
       }),
     );
     const files = await buildAgentFiles(
@@ -471,13 +520,18 @@ test("RPC probe: xAI lane, text switch, approvals, manual-only models and cell b
       { background: false, reserveTokens: 16_384, sidecarReserveTokens: 0 },
       join(source, "choco-pi-codex.json"),
     );
-    const settings: unknown = JSON.parse(files.settings);
-    assert.ok(isSettingsRecord(settings));
-    assert.equal(settings["compactionXai"], "server-side");
-    assert.equal(settings["compactionOpaqueHistory"], "preserve");
-    const sidecar: unknown = JSON.parse(files.backgroundSidecar);
-    assert.ok(isTextSidecar(sidecar));
-    assert.equal(sidecar.text, true, "--text on keeps the fallback lane");
+    const { settings, backgroundCompaction, codex } = files;
+    assert.equal(settings.compactionXai, "server-side");
+    assert.equal(settings.compactionOpaqueHistory, "preserve");
+    assert.equal(backgroundCompaction.text, true, "--text on keeps the fallback lane");
+    assert.deepEqual(codex, {
+      compaction: { additionalProviders: ["probe-provider"], responsesCompaction: true },
+    });
+    assert.deepEqual(
+      settings.chocoPi,
+      { codex, backgroundCompaction },
+      "the probe agent reads its sidecar and codex config from settings.json",
+    );
   } finally {
     await rm(source, { recursive: true, force: true });
   }
@@ -681,8 +735,6 @@ test("marker mapping follows wire order and refuses ambiguous markers", () => {
   assert.throws(() => mapPayload({ content: "SAME" }, twice), /Ambiguous/u);
 });
 
-const isSettingsRecord = compile(map(unknown())).check;
-const isTextSidecar = compile(obj({ text: bool() }, { open: true })).check;
 const MessagesSchema = obj({ messages: arr(map(unknown())) }, { open: true });
 const isMessages = compile(MessagesSchema).check;
 const isBlockArray = compile(arr(unknown())).check;
@@ -694,7 +746,7 @@ function parseMessages(payload: RuntimeValue) {
 
 function appendLateText(payload: ReturnType<typeof parseMessages>) {
   const last = payload.messages.at(-1);
-  const content = last?.["content"];
+  const content = last?.content;
   if (!last || !isBlockArray(content)) throw new Error("Expected block content");
   const mutated = {
     ...last,
@@ -724,10 +776,12 @@ test(
       assert.equal(process.env.PI_CODING_AGENT_DIR, host.agentDir);
       assert.deepEqual(await host.credentials.list(), []);
       await assert.rejects(
-        host.credentials.modify("anthropic", async () => ({
-          type: "api_key",
-          key: "not-secret",
-        })),
+        host.credentials.modify("anthropic", () =>
+          Promise.resolve({
+            type: "api_key",
+            key: "not-secret",
+          }),
+        ),
       );
       await host.session.prompt(PROMPT);
       const before = host.recorder.records.find((item) => item.kind === "before-provider");

@@ -1,4 +1,15 @@
 import * as path from "node:path";
+import {
+  arr,
+  bool,
+  compile,
+  nullable,
+  obj,
+  opt,
+  str,
+  type Static,
+} from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getLinterPolicyForCwd, hasGolangciConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -7,33 +18,46 @@ import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/ru
 
 const golangci = createAvailabilityChecker("golangci-lint", ".exe");
 
-interface GolangciInlineReplacement {
-  StartCol?: number;
-  Length?: number;
-  NewString?: string;
-}
+const GolangciReplacementSchema = obj(
+  {
+    NeedOnlyDelete: opt(bool()),
+    NewLines: opt(arr(str())),
+    Inline: opt(
+      obj(
+        {
+          StartCol: opt(finiteNum()),
+          Length: opt(finiteNum()),
+          NewString: opt(str()),
+        },
+        { open: true },
+      ),
+    ),
+  },
+  { open: true },
+);
 
-interface GolangciReplacement {
-  NeedOnlyDelete?: boolean;
-  NewLines?: string[];
-  Inline?: GolangciInlineReplacement;
-}
+const GolangciOutputSchema = obj(
+  {
+    Issues: nullable(
+      arr(
+        obj(
+          {
+            FromLinter: str(),
+            Text: str(),
+            Severity: opt(str()),
+            Pos: obj({ Filename: str(), Line: finiteNum(), Column: finiteNum() }, { open: true }),
+            Replacement: opt(nullable(GolangciReplacementSchema)),
+          },
+          { open: true },
+        ),
+      ),
+    ),
+  },
+  { open: true },
+);
+const isGolangciOutput = compile(GolangciOutputSchema).check;
 
-interface GolangciIssue {
-  FromLinter: string;
-  Text: string;
-  Severity?: string;
-  Pos: {
-    Filename: string;
-    Line: number;
-    Column: number;
-  };
-  Replacement?: GolangciReplacement | null;
-}
-
-interface GolangciOutput {
-  Issues: GolangciIssue[] | null;
-}
+type GolangciReplacement = Static<typeof GolangciReplacementSchema>;
 
 function describeReplacement(
   replacement: GolangciReplacement | null | undefined,
@@ -54,8 +78,8 @@ function describeReplacement(
 
 function parseGolangciJson(raw: string, filePath: string): Diagnostic[] {
   try {
-    const output: GolangciOutput = JSON.parse(raw);
-    if (!output.Issues) return [];
+    const output: unknown = JSON.parse(raw);
+    if (!isGolangciOutput(output) || !output.Issues) return [];
 
     const absFile = path.resolve(filePath);
 

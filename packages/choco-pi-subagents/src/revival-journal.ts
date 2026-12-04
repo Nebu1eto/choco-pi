@@ -11,8 +11,9 @@ import {
   union,
 } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
+import { cloneJsonData, jsonObjectOf, parseJsonValue, type JsonData } from "@choco-pi/shared/json";
 import { finiteNum } from "./value-guards.ts";
-import type { AgentRecord } from "./types.ts";
+import { IsolationModeSchema, ThinkingLevelSchema, type AgentRecord } from "./types.ts";
 import type { UsageLimitClassification } from "./usage-limit-seam.ts";
 
 export const SUBAGENT_JOURNAL_ENTRY = "subagent-journal";
@@ -22,10 +23,6 @@ export const JOURNAL_TEXT_CAP_BYTES = 64 * 1024;
 export const MAX_UNCLEAN_REVIVALS = 2;
 
 export const CAPPED_REVIVAL_ERROR = `Automatic revival stopped after ${MAX_UNCLEAN_REVIVALS} automatic revivals ended in unexpected exits; resume manually.`;
-
-const ThinkingLevelSchema = oneOf(["minimal", "low", "medium", "high", "xhigh", "max"]);
-
-const IsolationModeSchema = oneOf(["worktree", "off"]);
 
 const JournalBudgetsSchema = obj(
   {
@@ -177,18 +174,10 @@ export const SubagentJournalDataSchema = obj(
 );
 export type SubagentJournalData = Static<typeof SubagentJournalDataSchema>;
 
-const subagentJournalDataValidator = compile(SubagentJournalDataSchema);
+export const subagentJournalDataValidator = compile(SubagentJournalDataSchema);
 const journalAgentSnapshotValidator = compile(JournalAgentSnapshotSchema);
 
 export const isJournalAgentSnapshot = journalAgentSnapshotValidator.check;
-
-type JournalJson =
-  | string
-  | number
-  | boolean
-  | null
-  | JournalJson[]
-  | { [key: string]: JournalJson };
 
 interface JournalWhitelist {
   readonly [field: string]: JournalWhitelist | null;
@@ -285,21 +274,18 @@ const JOURNAL_DATA_FIELDS: JournalWhitelist = {
   },
 };
 
-function isJsonObject(value: JournalJson): value is { [key: string]: JournalJson } {
-  return value !== null && !Array.isArray(value) && Object(value) === value;
-}
-
-function projectJournalJson(value: JournalJson, whitelist: JournalWhitelist | null): JournalJson {
-  if (whitelist === null || !isJsonObject(value)) return structuredClone(value);
-  const projected: { [key: string]: JournalJson } = {};
+function projectJournalJson(value: JsonData, whitelist: JournalWhitelist | null): JsonData {
+  const fields = jsonObjectOf(value);
+  if (whitelist === null || fields === undefined) return cloneJsonData(value);
+  const projected: { [key: string]: JsonData } = {};
   for (const [field, child] of Object.entries(whitelist)) {
-    if (!Object.hasOwn(value, field)) continue;
-    projected[field] = projectJournalJson(value[field], child);
+    const fieldValue = Object.hasOwn(fields, field) ? fields[field] : undefined;
+    if (fieldValue !== undefined) projected[field] = projectJournalJson(fieldValue, child);
   }
   return projected;
 }
 
-export function projectJournalDataForWrite(value: JournalJson): JournalJson {
+export function projectJournalDataForWrite(value: JsonData): JsonData {
   return projectJournalJson(value, JOURNAL_DATA_FIELDS);
 }
 
@@ -412,9 +398,48 @@ function pickRunOptions(options: JournalRunOptions): JournalRunOptions {
   };
 }
 
-export function buildJournalData(input: JournalDataInput): SubagentJournalData {
+type JournalAgent = JournalDataInput["agent"];
+
+function journalModelOf(agent: JournalAgent): SubagentJournalData["agent"]["model"] {
+  if (agent.model === undefined) return undefined;
+  return { provider: agent.model.provider, id: agent.model.id };
+}
+
+function journalUsageWaitOf(agent: JournalAgent): SubagentJournalData["agent"]["usageWait"] {
+  const wait = agent.usageWait;
+  if (wait === undefined) return undefined;
+  return {
+    providerKey: wait.providerKey,
+    resetAt: wait.resetAt,
+    classification: journalClassificationOf(wait.classification),
+    steers: [...wait.steers],
+  };
+}
+
+function journalWorktreeOf(agent: JournalAgent): SubagentJournalData["agent"]["worktree"] {
+  const worktree = agent.worktree;
+  if (worktree === undefined) return undefined;
+  return {
+    path: worktree.path,
+    branch: worktree.branch,
+    baseSha: worktree.baseSha,
+    repo: worktree.repo,
+    workPath: worktree.workPath,
+    hookManaged: worktree.hookManaged,
+  };
+}
+
+function cappedJournalText(text: string | undefined, sessionFile: string | undefined) {
+  return text === undefined ? undefined : capJournalText(text, sessionFile);
+}
+
+function journalSteersOf(agent: JournalAgent): string[] | undefined {
+  return agent.steers === undefined || agent.steers.length === 0 ? undefined : [...agent.steers];
+}
+
+function pickJournalData(input: JournalDataInput): SubagentJournalData {
   const agent = input.agent;
-  const picked: SubagentJournalData = {
+  return {
     v: 1,
     rootSessionId: input.rootSessionId,
     at: input.at ?? Date.now(),
@@ -429,56 +454,40 @@ export function buildJournalData(input: JournalDataInput): SubagentJournalData {
       depth: agent.depth,
       status: agent.status,
       sessionFile: agent.sessionFile,
-      model:
-        agent.model === undefined
-          ? undefined
-          : { provider: agent.model.provider, id: agent.model.id },
+      model: journalModelOf(agent),
       options: pickRunOptions(agent.options),
       prompt: agent.sessionFile === undefined ? agent.prompt : undefined,
-      usageWait:
-        agent.usageWait === undefined
-          ? undefined
-          : {
-              providerKey: agent.usageWait.providerKey,
-              resetAt: agent.usageWait.resetAt,
-              classification: journalClassificationOf(agent.usageWait.classification),
-              steers: [...agent.usageWait.steers],
-            },
-      worktree:
-        agent.worktree === undefined
-          ? undefined
-          : {
-              path: agent.worktree.path,
-              branch: agent.worktree.branch,
-              baseSha: agent.worktree.baseSha,
-              repo: agent.worktree.repo,
-              workPath: agent.worktree.workPath,
-              hookManaged: agent.worktree.hookManaged,
-            },
+      usageWait: journalUsageWaitOf(agent),
+      worktree: journalWorktreeOf(agent),
       revivals: agent.revivals,
       resultConsumed: agent.resultConsumed,
       stoppedByUser: agent.stoppedByUser,
       stoppedEpoch: agent.stoppedEpoch,
-      result:
-        agent.result === undefined ? undefined : capJournalText(agent.result, agent.sessionFile),
-      error: agent.error === undefined ? undefined : capJournalText(agent.error, agent.sessionFile),
-      steers:
-        agent.steers === undefined || agent.steers.length === 0 ? undefined : [...agent.steers],
+      result: cappedJournalText(agent.result, agent.sessionFile),
+      error: cappedJournalText(agent.error, agent.sessionFile),
+      steers: journalSteersOf(agent),
       inMemorySession: agent.inMemorySession,
       interruptedReplyRequestId: agent.interruptedReplyRequestId,
     },
   };
-  let serialized: JournalJson;
+}
+
+function roundTripJournal(picked: SubagentJournalData, agentId: string): JsonData {
   try {
-    serialized = JSON.parse(JSON.stringify(picked));
+    return parseJsonValue(JSON.stringify(picked));
   } catch (err) {
-    throw new Error(`Subagent journal entry for ${agent.id} is not serializable`, { cause: err });
+    throw new Error(`Subagent journal entry for ${agentId} is not serializable`, { cause: err });
   }
+}
+
+export function buildJournalData(input: JournalDataInput): SubagentJournalData {
+  const agentId = input.agent.id;
+  const serialized = roundTripJournal(pickJournalData(input), agentId);
   const cleaned = projectJournalJson(serialized, JOURNAL_DATA_FIELDS);
   if (!subagentJournalDataValidator.check(cleaned)) {
     const first = subagentJournalDataValidator.errors(cleaned)[0];
     throw new Error(
-      `Invalid subagent journal entry for ${agent.id}: ${first?.path ?? ""} ${first?.message ?? "schema mismatch"}`,
+      `Invalid subagent journal entry for ${agentId}: ${first?.path ?? ""} ${first?.message ?? "schema mismatch"}`,
     );
   }
   return cleaned;
@@ -549,21 +558,26 @@ export interface InterruptedChildRun {
   description: string;
 }
 
-export function buildInterruptionPrompt(input: {
+export interface InterruptionPromptInput {
   unclean: boolean | undefined;
   steers: readonly string[];
   children?: readonly InterruptedChildRun[];
   interruptedReplyRequestId?: string;
   cause?: "restart" | "stop";
-}): string {
-  const cause =
-    input.cause === "stop"
-      ? "The user stopped your previous run with /stop and has now resumed the work with /resume-work."
-      : input.unclean === undefined
-        ? "Your previous run was interrupted before it finished."
-        : input.unclean
-          ? "Your previous run ended unexpectedly (the host process exited or crashed)."
-          : "Your previous run was interrupted when the host process restarted, reloaded, or switched sessions.";
+}
+
+function interruptionCause(input: InterruptionPromptInput): string {
+  if (input.cause === "stop") {
+    return "The user stopped your previous run with /stop and has now resumed the work with /resume-work.";
+  }
+  if (input.unclean === undefined) return "Your previous run was interrupted before it finished.";
+  return input.unclean
+    ? "Your previous run ended unexpectedly (the host process exited or crashed)."
+    : "Your previous run was interrupted when the host process restarted, reloaded, or switched sessions.";
+}
+
+export function buildInterruptionPrompt(input: InterruptionPromptInput): string {
+  const cause = interruptionCause(input);
   const lines = [
     cause,
     "Your last tool call may have run partly or fully. Before repeating any action with side effects, check the current state of the files or system it touched.",

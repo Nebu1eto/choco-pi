@@ -1,5 +1,8 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isFunction, isNumber, isString } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
+import { type ProxyEnvironment, withNpmConfigProxyAliases } from "@choco-pi/shared/proxy-env";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import {
   DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS,
   WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE,
@@ -25,7 +28,19 @@ const PROXY_ENV_KEYS = new Set([
   "npm_config_proxy",
 ]);
 
+const RESOLVER_PROXY_ENV_KEYS = ["all_proxy", "http_proxy", "https_proxy", "no_proxy"].flatMap(
+  (key) => [key, key.toUpperCase()],
+);
+
 type GetProxyForUrl = (url: string) => string;
+
+interface ProxyFromEnvModule {
+  getProxyForUrl: GetProxyForUrl;
+}
+
+function isProxyFromEnvModule(value: BoundaryValue): value is ProxyFromEnvModule {
+  return isJsonObject(value) && isFunction(value.getProxyForUrl);
+}
 
 type ErrorRecord = JsonObject;
 interface ErrorCodeLike {
@@ -54,11 +69,44 @@ function isCloseEvent<T>(value: T): value is T & CloseEventLike {
 
 let proxyFromEnvPromise: Promise<GetProxyForUrl> | undefined;
 async function getProxyFromEnv(): Promise<GetProxyForUrl> {
-  proxyFromEnvPromise ??= dynamicImport("proxy-from-env").then((module) => {
-    const getProxyForUrl: GetProxyForUrl = module.getProxyForUrl;
-    return getProxyForUrl;
-  });
+  proxyFromEnvPromise ??= loadProxyFromEnv();
   return proxyFromEnvPromise;
+}
+
+async function loadProxyFromEnv(): Promise<GetProxyForUrl> {
+  const loaded: unknown = await dynamicImport("proxy-from-env");
+  if (!isProxyFromEnvModule(loaded))
+    throw new Error("proxy-from-env does not export getProxyForUrl");
+  return loaded.getProxyForUrl;
+}
+
+type WebSocketOptionsInput = { headers?: Record<string, string> | undefined } | string | string[];
+
+interface SocketInitOptions {
+  protocols?: string | string[];
+  headers?: Record<string, string>;
+}
+
+function socketInitOptions(options: WebSocketOptionsInput | undefined): SocketInitOptions {
+  if (Array.isArray(options) || isString(options)) return { protocols: options };
+  return options?.headers === undefined ? {} : { headers: options.headers };
+}
+
+interface BunSocketInitOptions extends SocketInitOptions {
+  proxy?: string;
+}
+
+interface NativeWebSocketConstructor {
+  new (url: string, options?: WebSocketOptionsInput | BunSocketInitOptions): WebSocketLike;
+}
+
+function isNativeWebSocketConstructor(value: BoundaryValue): value is NativeWebSocketConstructor {
+  return isFunction(value);
+}
+
+function nativeWebSocketConstructor(): NativeWebSocketConstructor | undefined {
+  const candidate: BoundaryValue = globalThis.WebSocket;
+  return isNativeWebSocketConstructor(candidate) ? candidate : undefined;
 }
 
 let _cachedWebSocket: WebSocketConstructorLike | null = null;
@@ -66,20 +114,17 @@ async function getWebSocketConstructor(
   url: string,
   env?: ProviderEnv,
 ): Promise<WebSocketConstructorLike | null> {
-  if (globalThis.process !== undefined && process.versions["bun"]!) {
+  if (process.versions.bun) {
     if (!env && _cachedWebSocket) return _cachedWebSocket;
+    const BunWebSocket = nativeWebSocketConstructor();
+    if (!BunWebSocket) return null;
     const getProxyForUrl = await getProxyFromEnv();
-    const WebSocketWithProxy = class extends WebSocket {
-      constructor(
-        url: string,
-        options?: { headers?: Record<string, string> | undefined } | string | string[],
-      ) {
+    const WebSocketWithProxy = class extends BunWebSocket {
+      constructor(url: string, options?: WebSocketOptionsInput) {
         const proxy = resolveWebSocketProxyForTargetSync(getProxyForUrl, url, env);
-        const baseOptions =
-          Array.isArray(options) || isString(options) ? { protocols: options } : { ...options };
-        const socketOptions = proxy ? { ...baseOptions, proxy } : baseOptions;
-        // SAFETY: Bun's WebSocket constructor accepts this runtime-checked protocols/options union,
-        super(url, socketOptions as never);
+        const baseOptions = socketInitOptions(options);
+        const socketOptions: BunSocketInitOptions = proxy ? { ...baseOptions, proxy } : baseOptions;
+        super(url, socketOptions);
       }
     };
     if (!env) _cachedWebSocket = WebSocketWithProxy;
@@ -87,25 +132,15 @@ async function getWebSocketConstructor(
   }
   const getProxyForUrl = await getProxyFromEnv();
   const proxy = resolveWebSocketProxyForTargetSync(getProxyForUrl, url, env);
-  if (!proxy) {
-    const ctor = globalThis.WebSocket;
-    if (!isFunction(ctor)) return null;
-    // SAFETY: The runtime function check establishes a WebSocket constructor; the adapter only
-    return ctor as WebSocketConstructorLike;
-  }
+  if (!proxy) return nativeWebSocketConstructor() ?? null;
   const proxyUrl = proxy;
-  const undici: typeof import("undici") = await dynamicImport("undici");
+  const undici = await import("undici");
   const { ProxyAgent, WebSocket: UndiciWebSocket } = undici;
   const WebSocketWithProxy = class extends UndiciWebSocket {
-    constructor(
-      socketUrl: string,
-      options?: { headers?: Record<string, string> | undefined } | string | string[],
-    ) {
-      const baseOptions =
-        Array.isArray(options) || isString(options) ? { protocols: options } : { ...options };
+    constructor(socketUrl: string, options?: WebSocketOptionsInput) {
+      const baseOptions = socketInitOptions(options);
       const dispatcher = new ProxyAgent(proxyUrl);
-      // SAFETY: Undici accepts dispatcher alongside the checked protocols/options union, while its
-      super(socketUrl, { ...baseOptions, dispatcher } as never);
+      super(socketUrl, { ...baseOptions, dispatcher });
       let dispatcherClosed = false;
       const closeDispatcher = () => {
         if (dispatcherClosed) return;
@@ -132,19 +167,24 @@ function scopedProxyEnv(env: ProviderEnv | undefined): Map<string, string> {
   return scoped;
 }
 
-function withScopedProxyEnv<T>(env: ProviderEnv | undefined, run: () => T): T {
-  if (globalThis.process === undefined) return run();
-  const scoped = scopedProxyEnv(env);
-  if (scoped.size === 0) return run();
+function proxyResolutionEnv(env: ProviderEnv | undefined): ProxyEnvironment {
+  const merged: ProxyEnvironment = { ...process.env };
+  for (const [key, value] of scopedProxyEnv(env).entries()) {
+    delete merged[key.toUpperCase()];
+    merged[key] = value;
+  }
+  return withNpmConfigProxyAliases(merged);
+}
 
+function withScopedProxyEnv<T>(env: ProviderEnv | undefined, run: () => T): T {
+  const resolved = proxyResolutionEnv(env);
   const previous = new Map<string, string | undefined>();
-  for (const [key, value] of scoped.entries()) {
-    const upper = key.toUpperCase();
+  for (const key of RESOLVER_PROXY_ENV_KEYS) {
+    const value = resolved[key];
+    if (process.env[key] === value) continue;
     previous.set(key, process.env[key]);
-    previous.set(upper, process.env[upper]);
-    delete process.env[key];
-    delete process.env[upper];
-    process.env[key] = value;
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
   }
 
   try {
@@ -200,43 +240,38 @@ function nestedWebSocketError(error: Error): Error {
   return wrapped;
 }
 
-function webSocketHttpStatus<T>(value: T, seen = new Set<object>()): number | undefined {
+function webSocketHttpStatus(value: BoundaryValue, seen = new Set<object>()): number | undefined {
   if (!isJsonObject(value) || seen.has(value)) return undefined;
   seen.add(value);
   const record: ErrorRecord = value;
-  for (const candidate of [
-    record["status"],
-    record["statusCode"],
-    record["status_code"],
-    record["code"],
-  ]) {
+  for (const candidate of [record.status, record.statusCode, record.status_code, record.code]) {
     const parsed = isString(candidate) && /^\d+$/.test(candidate) ? Number(candidate) : candidate;
     if (isNumber(parsed) && Number.isInteger(parsed) && parsed >= 100 && parsed <= 599)
       return parsed;
   }
   return (
-    webSocketHttpStatus(record["error"], seen) ??
-    webSocketHttpStatus(record["cause"], seen) ??
-    webSocketHttpStatus(record["response"], seen)
+    webSocketHttpStatus(record.error, seen) ??
+    webSocketHttpStatus(record.cause, seen) ??
+    webSocketHttpStatus(record.response, seen)
   );
 }
 
-function webSocketCloseCode<T>(value: T, seen = new Set<object>()): number | undefined {
+function webSocketCloseCode(value: BoundaryValue, seen = new Set<object>()): number | undefined {
   if (!isJsonObject(value) || seen.has(value)) return undefined;
   seen.add(value);
   const record: ErrorRecord = value;
-  for (const candidate of [record["closeCode"], record["code"]]) {
+  for (const candidate of [record.closeCode, record.code]) {
     const parsed = isString(candidate) && /^\d+$/.test(candidate) ? Number(candidate) : candidate;
     if (isNumber(parsed) && Number.isInteger(parsed) && parsed >= 1000 && parsed <= 4999)
       return parsed;
   }
-  return webSocketCloseCode(record["error"], seen) ?? webSocketCloseCode(record["cause"], seen);
+  return webSocketCloseCode(record.error, seen) ?? webSocketCloseCode(record.cause, seen);
 }
 
-function webSocketStatus<T>(error: T): number | undefined {
+function webSocketStatus(error: BoundaryValue): number | undefined {
   const structured = webSocketHttpStatus(error);
   if (structured !== undefined) return structured;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   const match =
     /^(?:WebSocket error:\s*)?(?:Unexpected server response:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+|WebSocket (?:handshake|upgrade)\b[^\n]*?\b)(\d{3})(?:\s+[^\n]*)?$/i.exec(
       message.trim(),
@@ -244,26 +279,26 @@ function webSocketStatus<T>(error: T): number | undefined {
   return match?.[1] ? Number(match[1]) : undefined;
 }
 
-export function isWebSocketUpgradeRequiredError<T>(error: T): boolean {
+export function isWebSocketUpgradeRequiredError(error: BoundaryValue): boolean {
   return webSocketStatus(error) === 426;
 }
 
-export function isWebSocketMessageTooBigError<T>(error: T): boolean {
+export function isWebSocketMessageTooBigError(error: BoundaryValue): boolean {
   if (webSocketCloseCode(error) === WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE) return true;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   return /(?:\b1009\b|message too big)/i.test(message);
 }
 
-export function isPermanentWebSocketError<T>(error: T): boolean {
+export function isPermanentWebSocketError(error: BoundaryValue): boolean {
   const status = webSocketStatus(error);
   return status === 400 || status === 429;
 }
 
-export function isWebSocketUnauthorizedError<T>(error: T): boolean {
+export function isWebSocketUnauthorizedError(error: BoundaryValue): boolean {
   return webSocketStatus(error) === 401;
 }
 
-export function isWebSocketForbiddenError<T>(error: T): boolean {
+export function isWebSocketForbiddenError(error: BoundaryValue): boolean {
   return webSocketStatus(error) === 403;
 }
 
@@ -271,7 +306,7 @@ class WebSocketStatusError extends Error {
   status?: number | undefined;
 }
 
-export function extractWebSocketError<T>(event: T): Error {
+export function extractWebSocketError(event: BoundaryValue): Error {
   if (!isErrorEvent(event)) return new Error("WebSocket error");
   if (isString(event.message) && event.message.length > 0) {
     const error = new WebSocketStatusError(event.message);
@@ -307,7 +342,7 @@ export class WebSocketCloseError extends Error {
   }
 }
 
-export function extractWebSocketCloseError<T>(event: T): Error {
+export function extractWebSocketCloseError(event: BoundaryValue): Error {
   if (!isCloseEvent(event)) return new Error("WebSocket closed");
   const code = isNumber(event.code) ? event.code : undefined;
   const reason = isString(event.reason) ? event.reason : undefined;
@@ -318,7 +353,7 @@ export function extractWebSocketCloseError<T>(event: T): Error {
   }
   return new WebSocketCloseError(`WebSocket closed${codeText}${reasonText}`.trim(), {
     code,
-    reason: reason || undefined,
+    reason: reason === "" ? undefined : reason,
   });
 }
 

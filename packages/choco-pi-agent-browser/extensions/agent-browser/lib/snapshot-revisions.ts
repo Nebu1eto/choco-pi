@@ -1,4 +1,10 @@
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "./parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "./parsing.ts";
 
 export interface SnapshotOptionsIdentity {
   compact?: boolean;
@@ -129,7 +135,7 @@ function applyTreeChange(tree: string, change: RuntimeValue): string | undefined
   const startLine = change.startLine;
   const deleteCount = change.deleteCount;
   if (!isNonNegativeInteger(startLine) || !isNonNegativeInteger(deleteCount)) return undefined;
-  if (!Array.isArray(change.lines)) return undefined;
+  if (!isRuntimeArray(change.lines)) return undefined;
   const lines: string[] = [];
   for (const line of change.lines) {
     if (!hasRuntimeType(line, "string")) return undefined;
@@ -141,35 +147,98 @@ function applyTreeChange(tree: string, change: RuntimeValue): string | undefined
   return current.join("\n");
 }
 
-function applyRefChanges(
-  refs: RuntimeRecord<RuntimeValue>,
-  changes: RuntimeValue,
-): RuntimeRecord<RuntimeValue> | undefined {
-  if (!Array.isArray(changes)) return undefined;
+type RuntimeRefs = RuntimeRecord<RuntimeValue>;
+
+function removeRef(next: RuntimeRefs, ref: string): boolean {
+  if (!(ref in next)) return false;
+  delete next[ref];
+  return true;
+}
+
+function addRef(next: RuntimeRefs, ref: string, node: RuntimeValue): boolean {
+  if (ref in next || !isRecord(node)) return false;
+  next[ref] = cloneRecord(node);
+  return true;
+}
+
+function replaceRefField(next: RuntimeRefs, ref: string, change: RuntimeRefs): boolean {
+  const current = next[ref];
+  if (!isRecord(current)) return false;
+  const field = change.field;
+  if (field !== "role" && field !== "name") return false;
+  const value = change.value;
+  if (value !== null && !hasRuntimeType(value, "string")) return false;
+  const node = cloneRecord(current);
+  if (value === null) delete node[field];
+  else node[field] = value;
+  next[ref] = node;
+  return true;
+}
+
+function applyRefChange(next: RuntimeRefs, change: RuntimeValue): boolean {
+  if (!isRecord(change) || !hasRuntimeType(change.op, "string")) return false;
+  const ref = stripRefPrefix(change.ref);
+  if (!ref) return false;
+  if (change.op === "remove") return removeRef(next, ref);
+  if (change.op === "add") return addRef(next, ref, change.node);
+  if (change.op === "replace") return replaceRefField(next, ref, change);
+  return false;
+}
+
+function applyRefChanges(refs: RuntimeRefs, changes: RuntimeValue): RuntimeRefs | undefined {
+  if (!isRuntimeArray(changes)) return undefined;
   const next = cloneRecord(refs);
   for (const change of changes) {
-    if (!isRecord(change) || !hasRuntimeType(change.op, "string")) return undefined;
-    const ref = stripRefPrefix(change.ref);
-    if (!ref) return undefined;
-    if (change.op === "remove") {
-      if (!(ref in next)) return undefined;
-      delete next[ref];
-      continue;
-    }
-    if (change.op === "add") {
-      if (ref in next || !isRecord(change.node)) return undefined;
-      next[ref] = cloneRecord(change.node);
-      continue;
-    }
-    if (change.op !== "replace" || !isRecord(next[ref])) return undefined;
-    if (change.field !== "role" && change.field !== "name") return undefined;
-    if (change.value !== null && !hasRuntimeType(change.value, "string")) return undefined;
-    const node = cloneRecord(next[ref]);
-    if (change.value === null) delete node[change.field];
-    else node[change.field] = change.value;
-    next[ref] = node;
+    if (!applyRefChange(next, change)) return undefined;
   }
   return next;
+}
+
+type IncrementalRevisionCheck =
+  | { accepted: true; revision: number }
+  | { accepted: false; outcome: SnapshotNormalizationOutcome };
+
+function rejectRevision(outcome: SnapshotNormalizationOutcome): IncrementalRevisionCheck {
+  return { accepted: false, outcome };
+}
+
+function checkIncrementalRevision(
+  snapshot: RuntimeRefs,
+  baseline: SnapshotBaseline,
+  origin: string,
+  context: SnapshotRevisionContext,
+): IncrementalRevisionCheck {
+  const { baseRevision, revision } = snapshot;
+  if (!isPositiveInteger(baseRevision) || !isPositiveInteger(revision)) {
+    return rejectRevision({ kind: "refresh-required", reason: "invalid-delta" });
+  }
+  if (baseRevision !== baseline.revision) {
+    return rejectRevision({
+      expectedBaseRevision: baseline.revision,
+      kind: "refresh-required",
+      reason: baseRevision < baseline.revision ? "out-of-order" : "base-revision-mismatch",
+      receivedBaseRevision: baseRevision,
+    });
+  }
+  if (revision !== baseRevision + 1 || origin !== context.url) {
+    return rejectRevision({ kind: "refresh-required", reason: "out-of-order" });
+  }
+  return { accepted: true, revision };
+}
+
+function normalizeLegacySnapshot(
+  data: RuntimeRefs,
+  origin: string,
+  snapshot: string,
+): SnapshotNormalizationOutcome {
+  if (!isRecord(data.refs)) {
+    return { kind: "unrecognized", reason: "Legacy snapshot has no valid refs object." };
+  }
+  return {
+    data: normalizedData(data, origin, snapshot, data.refs),
+    kind: "normalized",
+    source: "legacy",
+  };
 }
 
 export class SnapshotRevisionStore {
@@ -188,84 +257,76 @@ export class SnapshotRevisionStore {
       return { kind: "unrecognized", reason: "Snapshot result is not an object." };
     const origin = getOrigin(data);
     if (!origin) return { kind: "unrecognized", reason: "Snapshot result has no string origin." };
-
     if (hasRuntimeType(data.snapshot, "string")) {
-      if (!isRecord(data.refs)) {
-        return { kind: "unrecognized", reason: "Legacy snapshot has no valid refs object." };
-      }
-      return {
-        data: normalizedData(data, origin, data.snapshot, data.refs),
-        kind: "normalized",
-        source: "legacy",
-      };
+      return normalizeLegacySnapshot(data, origin, data.snapshot);
     }
-    if (!isRecord(data.snapshot) || !hasRuntimeType(data.snapshot.kind, "string")) {
+    const snapshot = data.snapshot;
+    if (!isRecord(snapshot) || !hasRuntimeType(snapshot.kind, "string")) {
       return { kind: "unrecognized", reason: "Snapshot result has an unknown shape." };
     }
-
-    const snapshot = data.snapshot;
-    if (snapshot.kind === "full") {
-      if (
-        !isPositiveInteger(snapshot.revision) ||
-        !hasRuntimeType(snapshot.tree, "string") ||
-        !isRecord(snapshot.refs)
-      ) {
-        return { kind: "unrecognized", reason: "Full snapshot fields are invalid." };
-      }
-      const result = normalizedData(data, origin, snapshot.tree, snapshot.refs, snapshot.revision);
-      if (context) this.setBaseline(context, result, snapshot.revision);
-      return { data: result, kind: "normalized", source: "full" };
-    }
+    if (snapshot.kind === "full") return this.normalizeFull(data, origin, snapshot, context);
     if (snapshot.kind !== "delta" && snapshot.kind !== "unchanged") {
-      return { kind: "unrecognized", reason: `Unknown snapshot kind: ${String(snapshot.kind)}` };
+      return { kind: "unrecognized", reason: `Unknown snapshot kind: ${snapshot.kind}` };
     }
     if (!context) return { kind: "refresh-required", reason: "missing-baseline" };
+    return this.normalizeIncremental(data, origin, snapshot, context);
+  }
 
+  private normalizeFull(
+    data: RuntimeRefs,
+    origin: string,
+    snapshot: RuntimeRefs,
+    context: SnapshotRevisionContext | undefined,
+  ): SnapshotNormalizationOutcome {
+    if (
+      !isPositiveInteger(snapshot.revision) ||
+      !hasRuntimeType(snapshot.tree, "string") ||
+      !isRecord(snapshot.refs)
+    ) {
+      return { kind: "unrecognized", reason: "Full snapshot fields are invalid." };
+    }
+    const result = normalizedData(data, origin, snapshot.tree, snapshot.refs, snapshot.revision);
+    if (context) this.setBaseline(context, result, snapshot.revision);
+    return { data: result, kind: "normalized", source: "full" };
+  }
+
+  private normalizeIncremental(
+    data: RuntimeRefs,
+    origin: string,
+    snapshot: RuntimeRefs,
+    context: SnapshotRevisionContext,
+  ): SnapshotNormalizationOutcome {
     const baseline = getScopedBaseline(this.baselines, context);
     if ("reason" in baseline) {
       if (baseline.reason === "scope-mismatch")
         this.invalidateSession(context.namespace, context.session);
       return { kind: "refresh-required", reason: baseline.reason };
     }
-    if (!isPositiveInteger(snapshot.baseRevision) || !isPositiveInteger(snapshot.revision)) {
+    const revisionCheck = checkIncrementalRevision(snapshot, baseline, origin, context);
+    if (!revisionCheck.accepted) {
       this.baselines.delete(baseline.contextKey);
-      return { kind: "refresh-required", reason: "invalid-delta" };
+      return revisionCheck.outcome;
     }
-    if (snapshot.baseRevision !== baseline.revision) {
-      this.baselines.delete(baseline.contextKey);
-      return {
-        expectedBaseRevision: baseline.revision,
-        kind: "refresh-required",
-        reason:
-          snapshot.baseRevision < baseline.revision ? "out-of-order" : "base-revision-mismatch",
-        receivedBaseRevision: snapshot.baseRevision,
-      };
-    }
-    if (snapshot.revision !== snapshot.baseRevision + 1 || origin !== context.url) {
-      this.baselines.delete(baseline.contextKey);
-      return { kind: "refresh-required", reason: "out-of-order" };
-    }
-
+    const { revision } = revisionCheck;
     if (snapshot.kind === "unchanged") {
       const result = normalizedData(
         data,
         origin,
         baseline.data.snapshot,
         baseline.data.refs,
-        snapshot.revision,
+        revision,
       );
-      this.setBaseline(context, result, snapshot.revision);
+      this.setBaseline(context, result, revision);
       return { data: result, kind: "normalized", source: "unchanged" };
     }
-
     const tree = applyTreeChange(baseline.data.snapshot, snapshot.treeChange);
     const refs = applyRefChanges(baseline.data.refs, snapshot.changes);
     if (tree === undefined || refs === undefined) {
       this.baselines.delete(baseline.contextKey);
       return { kind: "refresh-required", reason: "invalid-delta" };
     }
-    const result = normalizedData(data, origin, tree, refs, snapshot.revision);
-    this.setBaseline(context, result, snapshot.revision);
+    const result = normalizedData(data, origin, tree, refs, revision);
+    this.setBaseline(context, result, revision);
     return { data: result, kind: "normalized", source: "delta" };
   }
 

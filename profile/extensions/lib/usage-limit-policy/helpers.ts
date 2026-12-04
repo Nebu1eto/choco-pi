@@ -28,7 +28,11 @@ import {
 export function scheduleUnrefTimer(callback: () => void, delayMs: number): TimerHandle {
   const timer = setTimeout(callback, Math.max(0, delayMs));
   timer.unref();
-  return { cancel: () => clearTimeout(timer) };
+  return {
+    cancel: () => {
+      clearTimeout(timer);
+    },
+  };
 }
 
 export async function readOnUsageLimitPreference(): Promise<OnUsageLimit> {

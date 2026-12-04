@@ -1,40 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
   COMPOSED_PROMPT_MARKER,
   registerStableSystemPrompt,
   restoreComposedPrompt,
 } from "../profile/extensions/stable-system-prompt.ts";
-
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue | Promise<RuntimeValue>;
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
 
 const BASE = "Base prompt\n\nGuidelines:\n- read";
 const COMPOSED = `${BASE}\n\n${COMPOSED_PROMPT_MARKER}\nguidance\n</choco_pi_model_guidance>`;
 
-function createHarness() {
-  const handlers = new Map<string, Handler[]>();
+async function createHarness() {
   let sessionId = "session-one";
   let livePrompt = BASE;
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: Handler) => {
-      const registered = handlers.get(event) ?? [];
-      registered.push(handler);
-      handlers.set(event, registered);
-    },
-  });
-  registerStableSystemPrompt(pi);
-  const ctx = reinterpretHostValue<ExtensionContext>({
-    sessionManager: { getSessionId: () => sessionId },
+  const extension = await loadFixtureExtension(registerStableSystemPrompt);
+  const ctx = makeExtensionContext({
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => sessionId }),
     getSystemPrompt: () => livePrompt,
   });
   const emit = async (event: string, payload: RuntimeValue = { type: event }) => {
     let result: RuntimeValue;
-    for (const handler of handlers.get(event) ?? []) result = await handler(payload, ctx);
+    for (const handler of extension.handlers(event)) result = await handler(payload, ctx);
     return result;
   };
   const request = (payload: RuntimeValue) =>
@@ -51,7 +42,7 @@ function createHarness() {
   };
 }
 
-async function userTurn(harness: ReturnType<typeof createHarness>) {
+async function userTurn(harness: Awaited<ReturnType<typeof createHarness>>) {
   await harness.emit("before_agent_start");
   harness.setLivePrompt(COMPOSED);
   await harness.emit("agent_start");
@@ -116,7 +107,7 @@ test("restoreComposedPrompt leaves non-matching payloads untouched", () => {
 });
 
 test("a host-triggered run that fell back to the base prompt sends the composed prompt", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start");
   assert.equal(await harness.request({ instructions: BASE }), undefined);
 
@@ -128,7 +119,7 @@ test("a host-triggered run that fell back to the base prompt sends the composed 
 });
 
 test("side requests with their own system prompt are not rewritten", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start");
   await userTurn(harness);
   harness.setLivePrompt(BASE);
@@ -141,7 +132,7 @@ test("side requests with their own system prompt are not rewritten", async () =>
 });
 
 test("a run that never composed a prompt records nothing", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start");
   await harness.emit("agent_start");
   harness.setLivePrompt(BASE);
@@ -149,7 +140,7 @@ test("a run that never composed a prompt records nothing", async () => {
 });
 
 test("a new session forgets the previous session's composed prompt", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start");
   await userTurn(harness);
   harness.setLivePrompt(BASE);

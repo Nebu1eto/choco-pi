@@ -1,9 +1,15 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
-import { isFunctionValue, isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
+import {
+  isFunctionValue,
+  isNumberValue,
+  isObjectValue,
+  isStringValue,
+  type BoundaryRecord,
+} from "../boundary.ts";
 import type {
   ExtensionAPI,
   ExtensionToolContext,
+  Theme,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
@@ -48,6 +54,18 @@ const DEFAULT_WAIT_MS = 10_000;
 const MIN_ADAPTIVE_WAIT_MS = 5_000;
 const MAX_ADAPTIVE_WAIT_MS = MAX_CODE_MODE_WAIT_MS;
 type RenderTracker = ReturnType<typeof createCodeModeRenderTracker>;
+
+interface PublicToolServices {
+  readonly pi: ExtensionAPI;
+  readonly runtime: SharedCodeModeRuntime;
+  readonly tracker: RenderTracker;
+  readonly renderResult: ReturnType<typeof createResultRenderer>;
+  readonly preflight: NonNullable<ToolExecutionContext["preflight"]>;
+  readonly waitAttempts: Map<string, number>;
+  readonly getHasUI: () => boolean;
+  readonly updateHasUI: (value: boolean) => void;
+}
+
 interface WriteStdinResumeInput {
   session_id: number;
   yield_time_ms: number;
@@ -83,39 +101,60 @@ export function registerPublicCodeModeTools(
   runtime: SharedCodeModeRuntime,
 ): void {
   const tracker = createCodeModeRenderTracker();
-  const waitAttempts = new Map<string, number>();
-  const renderResult = createResultRenderer(runtime, tracker);
-  const preflight = registerCodeModePreflightBroker(pi).run;
   let latestHasUI = true;
-  const getHasUI = () => latestHasUI;
-  const updateHasUI = (value: boolean) => {
-    latestHasUI = value;
+  const services: PublicToolServices = {
+    pi,
+    runtime,
+    tracker,
+    renderResult: createResultRenderer(runtime, tracker),
+    preflight: registerCodeModePreflightBroker(pi).run,
+    waitAttempts: new Map(),
+    getHasUI: () => latestHasUI,
+    updateHasUI: (value) => {
+      latestHasUI = value;
+    },
   };
-  if ("on" in pi && isFunctionValue(pi.on)) {
+  if ("on" in pi && pi.on instanceof Function) {
     pi.on("before_agent_start", (_event, ctx) => {
-      updateHasUI(Boolean(ctx.hasUI));
+      services.updateHasUI(ctx.hasUI);
     });
     pi.on("session_start", (_event, ctx) => {
-      updateHasUI(Boolean(ctx.hasUI));
+      services.updateHasUI(ctx.hasUI);
     });
   }
-  pi.registerTool(
-    createExecTool(pi, runtime, tracker, renderResult, preflight, getHasUI, updateHasUI),
-  );
-  pi.registerTool(
-    createWaitTool(pi, runtime, tracker, renderResult, waitAttempts, preflight, updateHasUI),
-  );
+  pi.registerTool(createExecTool(services));
+  pi.registerTool(createWaitTool(services));
 }
 
-function createExecTool(
+function resolveExecTools(
   pi: ExtensionAPI,
   runtime: SharedCodeModeRuntime,
-  tracker: RenderTracker,
-  renderResult: ReturnType<typeof createResultRenderer>,
-  preflight: NonNullable<ToolExecutionContext["preflight"]>,
-  getHasUI: () => boolean,
-  updateHasUI: (value: boolean) => void,
-): ToolDefinition<typeof EXEC_PARAMETERS> {
+  ctx: ExtensionToolContext,
+  code: string,
+) {
+  const executionKind = runtime.executionKind(ctx);
+  const allTools = readAllTools(pi);
+  const tools = runtime.scopeTools(
+    enrichToolsWithLiveSession(
+      runtime.collectTools(ctx),
+      allTools,
+      ctx,
+      runtime.getRegisteredTools(),
+    ),
+    ctx,
+  );
+  preflightCodeModeSource(code, {
+    mode: executionKind,
+    availableToolNames: tools.map((tool) => tool.name),
+    outsideToolNames: allTools
+      ? catalogToolNames({ getAllTools: () => allTools })
+      : registeredToolNames(registeredToolRunner(ctx)),
+  });
+  return { allTools, tools };
+}
+
+function createExecTool(services: PublicToolServices): ToolDefinition<typeof EXEC_PARAMETERS> {
+  const { pi, runtime, tracker, renderResult, preflight, getHasUI, updateHasUI } = services;
   return {
     name: "exec",
     label: "Exec",
@@ -123,8 +162,7 @@ function createExecTool(
     promptSnippet: "Compose tools with JavaScript",
     parameters: EXEC_PARAMETERS,
     constrainedSampling: CODE_MODE_EXEC_CONSTRAINED_SAMPLING,
-    reachesTools: (input) =>
-      reachesToolsFromSource(isStringValue(input["code"]) ? input["code"] : ""),
+    reachesTools: (input) => reachesToolsFromSource(isStringValue(input.code) ? input.code : ""),
     prepareLoadout: (loadout) => {
       if (Array.isArray(loadout.registered)) {
         runtime.setRegisteredTools(loadout.registered);
@@ -136,28 +174,11 @@ function createExecTool(
       return hidden.length > 0 ? { hiddenDeclarations: hidden } : undefined;
     },
     async execute(id, params, signal, onUpdate, ctx) {
-      updateHasUI(Boolean(ctx.hasUI));
+      updateHasUI(ctx.hasUI);
       const owner = ctx.sessionManager.getSessionId();
       const cwd = ctx.cwd;
       const nativeAsync = runtime.consumeAsyncCall(owner, id);
-      const executionKind = runtime.executionKind(ctx);
-      const allTools = readAllTools(pi);
-      const tools = runtime.scopeTools(
-        enrichToolsWithLiveSession(
-          runtime.collectTools(ctx),
-          allTools,
-          ctx,
-          runtime.getRegisteredTools(),
-        ),
-        ctx,
-      );
-      preflightCodeModeSource(params.code, {
-        mode: executionKind,
-        availableToolNames: tools.map((tool) => tool.name),
-        outsideToolNames: allTools
-          ? catalogToolNames({ getAllTools: () => allTools })
-          : registeredToolNames(registeredToolRunner(ctx)),
-      });
+      const { allTools, tools } = resolveExecTools(pi, runtime, ctx, params.code);
       tracker.start(id);
       try {
         const client = await runtime.getClient(ctx);
@@ -186,27 +207,48 @@ function createExecTool(
         throw error;
       }
     },
-    renderCall: reinterpretHostValue<
-      NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderCall"]>
-    >((args: { code?: unknown }, theme: CodeModeRenderTheme, context: CodeModeRenderContext) =>
-      renderExecCall(args, theme, context, tracker, () => runtime.collectRenderTools()),
-    ),
-    renderResult:
-      reinterpretHostValue<NonNullable<ToolDefinition<typeof EXEC_PARAMETERS>["renderResult"]>>(
-        renderResult,
-      ),
+    renderCall: (
+      args: { code?: unknown },
+      theme: CodeModeRenderTheme,
+      context: CodeModeRenderContext,
+    ) => renderExecCall(args, theme, context, tracker, () => runtime.collectRenderTools()),
+    renderResult,
   };
 }
 
-function createWaitTool(
-  pi: ExtensionAPI,
+type WaitParams = Parameters<ToolDefinition<typeof WAIT_PARAMETERS>["execute"]>[1];
+type CodeModeClient = Awaited<ReturnType<SharedCodeModeRuntime["getClient"]>>;
+
+interface WaitInvocation {
+  readonly params: WaitParams;
+  readonly context: ToolExecutionContext;
+  readonly signal: AbortSignal | undefined;
+}
+
+function requestWaitResponse(client: CodeModeClient, invocation: WaitInvocation, attempt: number) {
+  const { params, context, signal } = invocation;
+  if (params.terminate) return client.terminate(params.cell_id, context, signal);
+  const waitMs = adaptiveWaitMs(params.yield_time_ms ?? DEFAULT_WAIT_MS, attempt);
+  return client.wait(params.cell_id, waitMs, context, signal);
+}
+
+function recoverMistakenWait(
+  invocation: WaitInvocation,
+  missingCell: boolean,
   runtime: SharedCodeModeRuntime,
-  tracker: RenderTracker,
-  renderResult: ReturnType<typeof createResultRenderer>,
-  waitAttempts: Map<string, number>,
-  preflight: NonNullable<ToolExecutionContext["preflight"]>,
-  updateHasUI: (value: boolean) => void,
-): ToolDefinition<typeof WAIT_PARAMETERS> {
+) {
+  const { params } = invocation;
+  if (params.terminate || !missingCell) return Promise.resolve(undefined);
+  return continueExecSessionFromMistakenWait(invocation, runtime);
+}
+
+function missingCellText(cellId: string, terminate: boolean | undefined): string {
+  if (terminate) return `Exec cell "${cellId}" is already gone.`;
+  return `Exec cell "${cellId}" does not exist in this session. Exec cells do not survive a session restart and cannot be referenced across sessions. Re-run the script with exec instead of waiting.`;
+}
+
+function createWaitTool(services: PublicToolServices): ToolDefinition<typeof WAIT_PARAMETERS> {
+  const { pi, runtime, tracker, renderResult, waitAttempts, preflight, updateHasUI } = services;
   const constrainedSampling = getExperimentalToolSampling("wait");
   const tool: ToolDefinition<typeof WAIT_PARAMETERS> = {
     name: "wait",
@@ -215,12 +257,12 @@ function createWaitTool(
     promptSnippet: "Resume or terminate an exec cell",
     parameters: WAIT_PARAMETERS,
     async execute(id, params, signal, onUpdate, ctx) {
-      updateHasUI(Boolean(ctx.hasUI));
+      updateHasUI(ctx.hasUI);
       const owner = readSessionId(ctx);
       tracker.start(id);
       try {
         const client = await runtime.getClient(ctx);
-        const context = {
+        const context: ToolExecutionContext = {
           cwd: ctx.cwd,
           toolCallId: id,
           extensionContext: ctx,
@@ -230,25 +272,13 @@ function createWaitTool(
           onUpdate,
         };
         const attempt = waitAttempts.get(params.cell_id) ?? 0;
-        const response = params.terminate
-          ? await client.terminate(params.cell_id, context, signal)
-          : await client.wait(
-              params.cell_id,
-              adaptiveWaitMs(params.yield_time_ms ?? DEFAULT_WAIT_MS, attempt),
-              context,
-              signal,
-            );
-        const recovered =
-          !params.terminate && response.missingCell === true
-            ? await continueExecSessionFromMistakenWait(
-                params.cell_id,
-                params.yield_time_ms ?? DEFAULT_WAIT_MS,
-                params.max_tokens,
-                runtime,
-                context,
-                signal,
-              )
-            : undefined;
+        const invocation: WaitInvocation = { params, context, signal };
+        const response = await requestWaitResponse(client, invocation, attempt);
+        const recovered = await recoverMistakenWait(
+          invocation,
+          response.missingCell === true,
+          runtime,
+        );
         if (recovered) {
           waitAttempts.delete(params.cell_id);
           tracker.finish(id, recovered.running ? "yielded" : "done");
@@ -258,14 +288,7 @@ function createWaitTool(
           waitAttempts.delete(params.cell_id);
           tracker.finish(id, "done");
           return {
-            content: [
-              {
-                type: "text",
-                text: params.terminate
-                  ? `Exec cell "${params.cell_id}" is already gone.`
-                  : `Exec cell "${params.cell_id}" does not exist in this session. Exec cells do not survive a session restart and cannot be referenced across sessions. Re-run the script with exec instead of waiting.`,
-              },
-            ],
+            content: [{ type: "text", text: missingCellText(params.cell_id, params.terminate) }],
             details: {
               codeMode: true,
               cellId: params.cell_id,
@@ -283,53 +306,49 @@ function createWaitTool(
         throw error;
       }
     },
-    renderCall: reinterpretHostValue<
-      NonNullable<ToolDefinition<typeof WAIT_PARAMETERS>["renderCall"]>
-    >(
-      (
-        args: { cell_id?: unknown; terminate?: unknown },
-        theme: CodeModeRenderTheme,
-        context: CodeModeRenderContext,
-      ) => renderWaitCall(args, theme, context, tracker),
-    ),
-    renderResult:
-      reinterpretHostValue<NonNullable<ToolDefinition<typeof WAIT_PARAMETERS>["renderResult"]>>(
-        renderResult,
-      ),
+    renderCall: (
+      args: { cell_id?: unknown; terminate?: unknown },
+      theme: CodeModeRenderTheme,
+      context: CodeModeRenderContext,
+    ) => renderWaitCall(args, theme, context, tracker),
+    renderResult,
   };
   if (constrainedSampling) tool.constrainedSampling = constrainedSampling;
   return tool;
 }
 
-async function continueExecSessionFromMistakenWait(
-  cellId: string,
-  yieldTimeMs: number,
-  maxOutputTokens: number | undefined,
-  runtime: SharedCodeModeRuntime,
-  context: ToolExecutionContext,
-  signal?: AbortSignal,
-): Promise<
-  | {
-      running: boolean;
-      result: {
-        content: Array<{ type: "text"; text: string }>;
-        details: unknown;
-      };
-    }
-  | undefined
-> {
+interface RecoveredWait {
+  running: boolean;
+  result: {
+    content: Array<{ type: "text"; text: string }>;
+    details: unknown;
+  };
+}
+
+function sessionIdFromCellId(cellId: string): number | undefined {
   if (!/^\d+$/.test(cellId)) return undefined;
   const sessionId = Number(cellId);
   if (!Number.isSafeInteger(sessionId) || String(sessionId) !== cellId) return undefined;
+  return sessionId;
+}
+
+async function continueExecSessionFromMistakenWait(
+  invocation: WaitInvocation,
+  runtime: SharedCodeModeRuntime,
+): Promise<RecoveredWait | undefined> {
+  const { params, context, signal } = invocation;
+  const cellId = params.cell_id;
+  const sessionId = sessionIdFromCellId(cellId);
+  if (sessionId === undefined) return undefined;
   const writeStdin = runtime
     .collectTools(context.extensionContext)
     .find((tool) => tool.name === "write_stdin" && "invoke" in tool);
   if (!writeStdin || !("invoke" in writeStdin)) return undefined;
   const input: WriteStdinResumeInput = {
     session_id: sessionId,
-    yield_time_ms: yieldTimeMs,
+    yield_time_ms: params.yield_time_ms ?? DEFAULT_WAIT_MS,
   };
-  if (maxOutputTokens !== undefined) input.max_output_tokens = maxOutputTokens;
+  if (params.max_tokens !== undefined) input.max_output_tokens = params.max_tokens;
   const nestedSignal = signal ?? new AbortController().signal;
   await runCodeModeToolPreflight(writeStdin.name, input, context, nestedSignal);
   nestedSignal.throwIfAborted();
@@ -343,39 +362,32 @@ async function continueExecSessionFromMistakenWait(
     throw fallbackError;
   }
   if (!value || !isObjectValue(value) || !("output" in value)) return undefined;
+  return recoveredWaitResult(cellId, sessionId, value);
+}
+
+function recoveredWaitResult(
+  cellId: string,
+  sessionId: number,
+  value: BoundaryRecord,
+): RecoveredWait {
   const output = isStringValue(value.output) ? value.output : "";
   const exitCode =
     "exit_code" in value && isNumberValue(value.exit_code) ? value.exit_code : undefined;
   const running = "session_id" in value && isNumberValue(value.session_id);
-  return {
-    running,
-    result: {
-      content: [
-        {
-          type: "text",
-          text: `Recovered wait cell_id ${cellId} as exec_command session_id ${sessionId} and continued it with write_stdin`,
-        },
-        ...(output ? [{ type: "text" as const, text: output }] : []),
-        ...(exitCode === undefined
-          ? []
-          : [
-              {
-                type: "text" as const,
-                text: `Process exited with code ${exitCode}`,
-              },
-            ]),
-        ...(running
-          ? [
-              {
-                type: "text" as const,
-                text: formatRunningExecSessionGuidance(sessionId),
-              },
-            ]
-          : []),
-      ],
-      details: value,
+  const content: RecoveredWait["result"]["content"] = [
+    {
+      type: "text",
+      text: `Recovered wait cell_id ${cellId} as exec_command session_id ${sessionId} and continued it with write_stdin`,
     },
-  };
+  ];
+  if (output) content.push({ type: "text", text: output });
+  if (exitCode !== undefined) {
+    content.push({ type: "text", text: `Process exited with code ${exitCode}` });
+  }
+  if (running) {
+    content.push({ type: "text", text: formatRunningExecSessionGuidance(sessionId) });
+  }
+  return { running, result: { content, details: value } };
 }
 
 function adaptiveWaitMs(requestedMs: number, previousIncompleteWaits: number): number {
@@ -393,7 +405,7 @@ function createResultRenderer(runtime: SharedCodeModeRuntime, tracker: RenderTra
   return (
     result: Parameters<typeof renderTrackedCodeModeResult>[0],
     options: Parameters<typeof renderTrackedCodeModeResult>[1],
-    theme: CodeModeRenderTheme,
+    theme: Theme,
     context: CodeModeRenderContext,
   ) =>
     renderTrackedCodeModeResult(
@@ -407,12 +419,12 @@ function createResultRenderer(runtime: SharedCodeModeRuntime, tracker: RenderTra
 }
 
 function readAllTools(pi: ExtensionAPI): readonly ToolCatalogEntry[] | undefined {
-  return "getAllTools" in pi && isFunctionValue(pi.getAllTools) ? pi.getAllTools() : undefined;
+  return "getAllTools" in pi && pi.getAllTools instanceof Function ? pi.getAllTools() : undefined;
 }
 
 function readSessionId(ctx: ExtensionToolContext): string | undefined {
   const manager = ctx.sessionManager;
-  if (!manager || !isObjectValue(manager)) return undefined;
+  if (!isObjectValue(manager)) return undefined;
   const getSessionId = "getSessionId" in manager ? manager.getSessionId : undefined;
   if (!isFunctionValue(getSessionId)) return undefined;
   const value: unknown = getSessionId.call(manager);
@@ -424,7 +436,7 @@ function createStoreCommitter(
   ctx: ExtensionToolContext,
   expectedOwner: string | undefined,
 ): ((delta: CodemodeStoreEntryData) => void) | undefined {
-  if (!("appendEntry" in pi && isFunctionValue(pi.appendEntry))) return undefined;
+  if (!("appendEntry" in pi && pi.appendEntry instanceof Function)) return undefined;
   return (delta) => {
     if (expectedOwner !== undefined && readSessionId(ctx) !== expectedOwner) return;
     pi.appendEntry(CODEMODE_STORE_ENTRY_TYPE, delta);
@@ -456,7 +468,7 @@ function enrichToolsWithLiveSession(
     description: isStringValue(tool.description) ? tool.description : "",
   }));
   const bridgeOptions: CollectBridgedToolsOptions = {
-    hasUI: Boolean(ctx.hasUI),
+    hasUI: ctx.hasUI,
     excludeEditWrite: true,
   };
   if (Array.isArray(ctx.tools)) bridgeOptions.callableTools = ctx.tools;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent, type SessionManagerLike } from "../src/acp/agent.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
 import { decodePiRpcEvent } from "../src/pi-rpc/protocol.ts";
@@ -15,8 +15,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {

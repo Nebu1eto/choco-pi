@@ -36,6 +36,7 @@ import {
   MAX_COMPACTION_INSTRUCTIONS,
   runLaneRequest,
 } from "./lane-client.ts";
+import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
 
 export const ANTHROPIC_BACKEND_ID = "anthropic-native";
 
@@ -83,52 +84,17 @@ function refused(
 }
 
 export function resolveEntryCut(capture: WireCapture, cutEntryId: string): CutResolution {
-  const mapping = capture.mapping;
-  if (mapping === undefined) return refused("incompatible", "unmapped-capture");
-  const position = new Map(mapping.projection.map((ref, index) => [ref.entryId, index]));
-  const cut = position.get(cutEntryId);
-  if (cut === undefined) return refused("incompatible", "cut-not-captured");
-  const side = (entryId: string): "prefix" | "kept" =>
-    (position.get(entryId) ?? Number.POSITIVE_INFINITY) <= cut ? "prefix" : "kept";
-  for (const message of mapping.messages) {
-    for (const ambiguous of message.ambiguous) {
-      if (ambiguous.outOfOrder) return refused("incompatible", "ambiguous-order");
-      const sides = new Set(ambiguous.candidates.map(side));
-      if (sides.size > 1) return refused("incompatible", "ambiguous-cut");
-    }
-  }
-  const classes = mapping.messages.map((message) => {
-    const sides = new Set(message.entryIds.map(side));
-    if (sides.size === 0) return "neutral";
-    if (sides.size > 1) return "straddle";
-    return sides.has("prefix") ? "prefix" : "kept";
-  });
-  if (classes.includes("straddle")) return refused("no-legal-cut", "straddles-cut");
   const messages = capture.body.messages;
-  const firstKeptIndex = classes.indexOf("kept");
-  const prefixLength = firstKeptIndex < 0 ? messages.length : firstKeptIndex;
-  if (classes.slice(prefixLength).includes("prefix")) return refused("incompatible", "order");
-  const summarized = new Set(
-    mapping.messages.slice(0, prefixLength).flatMap((message) => message.entryIds),
-  );
-  const missing = mapping.projection
-    .slice(0, cut + 1)
-    .some((ref) => ref.keyed && !summarized.has(ref.entryId));
-  if (missing) return refused("incompatible", "prefix-gap");
-  const firstVisibleKept = mapping.projection.slice(cut + 1).find((ref) => ref.visible);
-  if (firstVisibleKept !== undefined) {
-    const placed = mapping.messages[prefixLength]?.entryIds.includes(firstVisibleKept.entryId);
-    if (placed !== true) return refused("incompatible", "first-kept-unplaced");
-  }
+  const mapped = resolveMappedCut(capture.mapping, cutEntryId, messages.length);
+  if (!mapped.ok) return refused(mapped.reason, mapped.code);
+  const { mapping, cut, prefixLength } = mapped;
   const verdict = judgeWireCut(messages, prefixLength);
   if (verdict !== "legal") return refused("no-legal-cut", verdict);
   return {
     ok: true,
     prefixLength,
     projectedSuccessor: mapping.projection[cut + 1]?.entryId,
-    unmappedPrefixKeys: mapping.messages
-      .slice(0, prefixLength)
-      .reduce((total, message) => total + message.unmapped.length, 0),
+    unmappedPrefixKeys: unmappedPrefixKeyCount(mapping, prefixLength),
     keptThinking: messages.slice(prefixLength).some(hasThinking),
   };
 }
@@ -139,7 +105,7 @@ export function chooseLegalCutEntry(
   options: {
     readonly branchExtendsCapture?: boolean;
   } = {},
-): string | "defer" {
+): string {
   const first = legalCutEntries(capture, preferredCutEntryId, options).next();
   return first.done === true ? "defer" : first.value;
 }
@@ -178,8 +144,7 @@ export function selectCapture(
   for (let index = captures.length - 1; index >= 0; index--) {
     const capture = captures[index];
     if (
-      capture !== undefined &&
-      capture.status === 200 &&
+      capture?.status === 200 &&
       captureMatchesWireScope(capture, scope) &&
       capture.mapping?.projection.some((ref) => ref.entryId === cutEntryId) === true
     ) {
@@ -250,9 +215,14 @@ class AnthropicNativeBackend implements Backend<AnthropicDetails> {
     this.deps = deps;
   }
 
-  async capability(scope: ProviderScope): Promise<CapabilityVerdict> {
-    if (this.deps.disabled?.() === true) return { supported: false, reason: "unsupported" };
-    return this.deps.gate.check(scope);
+  capability(scope: ProviderScope): Promise<CapabilityVerdict> {
+    return new Promise((resolve) => {
+      if (this.deps.disabled?.() === true) {
+        resolve({ supported: false, reason: "unsupported" });
+        return;
+      }
+      resolve(this.deps.gate.check(scope));
+    });
   }
 
   private captureFor(snapshot: FrozenSnapshot): WireCapture | undefined {
@@ -351,6 +321,33 @@ interface ResolvedNativeRequest {
   readonly firstKeptEntryId: string;
 }
 
+function matchingCapture(
+  capture: WireCapture | undefined,
+  scope: ProviderScope,
+): WireCapture | PrepareFailure {
+  if (capture === undefined) return prepareFailure("incompatible", false, undefined, "no-capture");
+  if (!captureMatchesWireScope(capture, scope)) {
+    return prepareFailure("incompatible", false, undefined, "scope-mismatch");
+  }
+  return capture;
+}
+
+function firstKeptEntryOf(
+  entryIds: readonly string[],
+  cutEntryId: string,
+  projectedSuccessor: string | undefined,
+): string | undefined {
+  const cutPosition = entryIds.indexOf(cutEntryId);
+  const listedSuccessor = cutPosition >= 0 ? entryIds[cutPosition + 1] : undefined;
+  return listedSuccessor ?? projectedSuccessor;
+}
+
+function exceedsInstructionLimit(instructions: string | undefined): boolean {
+  return (
+    instructions !== undefined && instructionLength(instructions) > MAX_COMPACTION_INSTRUCTIONS
+  );
+}
+
 function resolveNativeRequest(
   deps: AnthropicBackendDeps,
   request: NativeCompactionRequest,
@@ -363,31 +360,99 @@ function resolveNativeRequest(
   if (!verdict.supported) return prepareFailure(verdict.reason, false);
   const authMode = scope.authMode;
   if (authMode !== "oauth" && authMode !== "api-key") return prepareFailure("unsupported", false);
-  const capture = request.capture();
-  if (capture === undefined || !captureMatchesWireScope(capture, scope)) {
-    return prepareFailure(
-      "incompatible",
-      false,
-      undefined,
-      capture === undefined ? "no-capture" : "scope-mismatch",
-    );
-  }
+  const capture = matchingCapture(request.capture(), scope);
+  if ("ok" in capture) return capture;
   const cut = resolveEntryCut(capture, cutEntryId);
   if (!cut.ok) return prepareFailure(cut.reason, false, undefined, cut.code);
-  const cutPosition = entryIds.indexOf(cutEntryId);
-  const firstKeptEntryId =
-    (cutPosition >= 0 ? entryIds[cutPosition + 1] : undefined) ?? cut.projectedSuccessor;
+  const firstKeptEntryId = firstKeptEntryOf(entryIds, cutEntryId, cut.projectedSuccessor);
   if (firstKeptEntryId === undefined || firstKeptEntryId === cutEntryId) {
     return prepareFailure("no-legal-cut", true, undefined, "no-retained-entry");
   }
-  if (
-    request.instructions !== undefined &&
-    instructionLength(request.instructions) > MAX_COMPACTION_INSTRUCTIONS
-  ) {
-    return prepareFailure("oversized", false);
-  }
+  if (exceedsInstructionLimit(request.instructions)) return prepareFailure("oversized", false);
   if (request.budget.deadlineMs <= now()) return prepareFailure("timeout", true);
   return { scope: { ...scope, authMode }, capture, cut, firstKeptEntryId };
+}
+
+type AnthropicAuth = Awaited<ReturnType<AnthropicBackendDeps["resolveAuth"]>>;
+type LaneSuccess = Extract<Awaited<ReturnType<typeof runLaneRequest>>, { readonly ok: true }>;
+
+interface LaneTarget {
+  readonly model: Model<"anthropic-messages">;
+  readonly auth: Extract<AnthropicAuth, { readonly ok: true }>;
+}
+
+function capturedModel(
+  deps: AnthropicBackendDeps,
+  scope: ProviderScope,
+  capture: WireCapture,
+): Model<"anthropic-messages"> | undefined {
+  const found = deps.resolveModel(scope);
+  if (found === undefined || !isAnthropicMessagesModel(found)) return undefined;
+  if (found.provider !== capture.provider || found.id !== capture.modelId) return undefined;
+  return found;
+}
+
+function laneOutputLimit(model: Model<"anthropic-messages">, budget: PreparationBudget): number {
+  return model.maxTokens > 0
+    ? Math.min(budget.maxOutputTokens, model.maxTokens)
+    : budget.maxOutputTokens;
+}
+
+async function resolveLaneTarget(
+  deps: AnthropicBackendDeps,
+  found: Model<"anthropic-messages">,
+  resolved: ResolvedNativeRequest,
+  signal: AbortSignal,
+): Promise<LaneTarget | PrepareFailure> {
+  const { scope, capture } = resolved;
+  const auth = await deps.resolveAuth(found);
+  if (signal.aborted) return prepareFailure("canceled", false);
+  if (!auth.ok) {
+    deps.gate.recordFailure(scope, "auth");
+    return prepareFailure("auth", false);
+  }
+  if (authModeFromAuth(auth) !== scope.authMode) return prepareFailure("unsupported", false);
+  const model: Model<"anthropic-messages"> =
+    auth.baseUrl === undefined ? found : { ...found, baseUrl: auth.baseUrl };
+  if (normalizeBaseUrl(model.baseUrl) !== normalizeBaseUrl(capture.baseUrl)) {
+    return prepareFailure("incompatible", false);
+  }
+  return { model, auth };
+}
+
+function nativeDetails(
+  request: NativeCompactionRequest,
+  resolved: ResolvedNativeRequest,
+  betas: readonly string[],
+  result: LaneSuccess,
+  preparedAt: number,
+) {
+  const { scope, capture, cut, firstKeptEntryId } = resolved;
+  const digests = bindingDigests(capture.body);
+  return {
+    strategy: ANTHROPIC_STRATEGY,
+    schemaVersion: 1,
+    block: result.block,
+    scope: {
+      provider: capture.provider,
+      model: capture.modelId,
+      baseUrl: normalizeBaseUrl(capture.baseUrl),
+      authMode: scope.authMode,
+    },
+    betas: [...betas],
+    cut: { cutEntryId: request.cutEntryId, firstKeptEntryId },
+    wire: {
+      prefixLength: cut.prefixLength,
+      capturedLength: capture.body.messages.length,
+      keptThinking: cut.keptThinking,
+      systemDigest: digests.systemDigest,
+      toolsDigest: digests.toolsDigest,
+      unmappedPrefixKeys: cut.unmappedPrefixKeys,
+    },
+    laneUsage: result.usage,
+    stopReason: "compaction",
+    preparedAt,
+  };
 }
 
 export async function runNativeCompaction(
@@ -398,42 +463,20 @@ export async function runNativeCompaction(
   const { signal, budget } = request;
   const resolved = resolveNativeRequest(deps, request, now);
   if ("ok" in resolved) return failed(resolved);
-  const { scope, capture, cut, firstKeptEntryId } = resolved;
-  const found = deps.resolveModel(scope);
-  if (
-    found === undefined ||
-    !isAnthropicMessagesModel(found) ||
-    found.provider !== capture.provider ||
-    found.id !== capture.modelId
-  ) {
-    return failed(prepareFailure("unsupported", false));
-  }
-  const maxOutputTokens =
-    found.maxTokens > 0
-      ? Math.min(budget.maxOutputTokens, found.maxTokens)
-      : budget.maxOutputTokens;
+  const { scope, capture, cut } = resolved;
+  const found = capturedModel(deps, scope, capture);
+  if (found === undefined) return failed(prepareFailure("unsupported", false));
   const lane = buildLanePayload(capture.body, cut.prefixLength, {
     betas: capture.betas,
-    maxOutputTokens,
+    maxOutputTokens: laneOutputLimit(found, budget),
     instructions: request.instructions,
   });
   if (estimateTokens(JSON.stringify(lane.payload)) > budget.maxInputTokens) {
     return failed(prepareFailure("oversized", false));
   }
-  const auth = await deps.resolveAuth(found);
-  if (signal.aborted) return failed(prepareFailure("canceled", false));
-  if (!auth.ok) {
-    deps.gate.recordFailure(scope, "auth");
-    return failed(prepareFailure("auth", false));
-  }
-  if (authModeFromAuth(auth) !== scope.authMode) {
-    return failed(prepareFailure("unsupported", false));
-  }
-  const model: Model<"anthropic-messages"> =
-    auth.baseUrl === undefined ? found : { ...found, baseUrl: auth.baseUrl };
-  if (normalizeBaseUrl(model.baseUrl) !== normalizeBaseUrl(capture.baseUrl)) {
-    return failed(prepareFailure("incompatible", false));
-  }
+  const target = await resolveLaneTarget(deps, found, resolved, signal);
+  if ("ok" in target) return failed(target);
+  const { model, auth } = target;
   const result = await runLaneRequest({
     model,
     auth: { apiKey: auth.apiKey, headers: auth.headers, env: auth.env },
@@ -453,31 +496,7 @@ export async function runNativeCompaction(
     deps.gate.recordFailure(scope, "oversized");
     return failed(prepareFailure("oversized", false));
   }
-  const digests = bindingDigests(capture.body);
-  const details = {
-    strategy: ANTHROPIC_STRATEGY,
-    schemaVersion: 1,
-    block: result.block,
-    scope: {
-      provider: capture.provider,
-      model: capture.modelId,
-      baseUrl: normalizeBaseUrl(capture.baseUrl),
-      authMode: scope.authMode,
-    },
-    betas: [...lane.betas],
-    cut: { cutEntryId: request.cutEntryId, firstKeptEntryId },
-    wire: {
-      prefixLength: cut.prefixLength,
-      capturedLength: capture.body.messages.length,
-      keptThinking: cut.keptThinking,
-      systemDigest: digests.systemDigest,
-      toolsDigest: digests.toolsDigest,
-      unmappedPrefixKeys: cut.unmappedPrefixKeys,
-    },
-    laneUsage: result.usage,
-    stopReason: "compaction",
-    preparedAt: now(),
-  };
+  const details = nativeDetails(request, resolved, lane.betas, result, now());
   if (!isAnthropicDetails(details)) {
     deps.gate.recordFailure(scope, "malformed");
     return failed(prepareFailure("malformed", false));

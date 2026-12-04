@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 import editorContextExtension, {
   formatRejectedContextDiagnostic,
@@ -15,14 +16,13 @@ import type {
 } from "../src/context-store.ts";
 import type { LiveSessionClient, LiveSessionState } from "../src/live-session-client.ts";
 import type { EditorContextDocument } from "../src/protocol.ts";
-
-type HandlerResult = void | object | Promise<void | object>;
-type Handler = (...args: unknown[]) => HandlerResult;
+import { createHostFixtures, loadTestExtension } from "./host-fixtures.ts";
 
 const TEST_ROOT = await mkdtemp(join(tmpdir(), "choco-pi-context-extension-"));
 const CWD = join(TEST_ROOT, "project");
 await mkdir(CWD);
 after(() => rm(TEST_ROOT, { recursive: true, force: true }));
+const host = createHostFixtures(CWD);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -66,10 +66,10 @@ function storeDouble(overrides: Partial<EditorContextStore> = {}): EditorContext
   return {
     directory: "/tmp/editor-context",
     contextPath: (sessionId, ownerId) => `/tmp/editor-context/${sessionId}.${ownerId}.json`,
-    write: async () => "/tmp/editor-context/context.json",
-    consume: async () => ({ status: "missing" }),
-    cleanup: async () => ({ inspected: 0, removed: 0, retainedLive: 0 }),
-    removeOwned: async () => undefined,
+    write: () => Promise.resolve("/tmp/editor-context/context.json"),
+    consume: () => Promise.resolve({ status: "missing" }),
+    cleanup: () => Promise.resolve({ inspected: 0, removed: 0, retainedLive: 0 }),
+    removeOwned: () => Promise.resolve(undefined),
     ...overrides,
   };
 }
@@ -79,10 +79,10 @@ function liveClientDouble(overrides: Partial<LiveSessionClient> = {}): LiveSessi
     bridgeDirectory: "/tmp/bridge",
     liveDirectory: "/tmp/bridge/live",
     liveStatePath: (sessionId, ownerId) => `/tmp/bridge/live/${sessionId}.${ownerId}.json`,
-    readLiveState: async () => liveState(),
-    listLiveStates: async () => [],
-    publishLiveState: async () => undefined,
-    removeOwnedLiveState: async () => undefined,
+    readLiveState: () => Promise.resolve(liveState()),
+    listLiveStates: () => Promise.resolve([]),
+    publishLiveState: () => Promise.resolve(undefined),
+    removeOwnedLiveState: () => Promise.resolve(undefined),
     ...overrides,
   };
 }
@@ -91,33 +91,27 @@ function context(
   notifications: string[],
   overrides: Partial<ExtensionContext> = {},
 ): ExtensionContext {
-  // SAFETY: Focused tests supply every ExtensionContext member exercised by the extension.
-  return {
-    cwd: CWD,
-    sessionManager: {
-      getSessionId: () => "session-1",
-    },
-    ui: {
-      notify: (message: string) => notifications.push(message),
-    },
+  return host.makeContext({
+    sessionManager: host.makeSessionManager({ getSessionId: () => "session-1" }),
+    ui: host.makeUi({
+      notify: (message: string) => {
+        notifications.push(message);
+      },
+    }),
     ...overrides,
-  } as ExtensionContext;
+  });
 }
 
-function harness(store: EditorContextStore, liveClient: LiveSessionClient) {
-  const handlers = new Map<string, Handler>();
-  // SAFETY: The extension only calls the on registration method supplied by this focused double.
-  const api = {
-    on(event: string, handler: Handler) {
-      handlers.set(event, handler);
-    },
-  } as ExtensionAPI;
-  editorContextExtension(api, { store, liveClient });
+async function harness(store: EditorContextStore, liveClient: LiveSessionClient) {
+  const extension = await loadTestExtension((pi) => {
+    editorContextExtension(pi, { store, liveClient });
+  }, CWD);
   return {
-    async emit(event: string, ...args: unknown[]) {
-      const handler = handlers.get(event);
+    async emit(event: string, ...args: RuntimeValue[]): Promise<RuntimeValue> {
+      const handler = extension.handlers.get(event)?.at(-1);
       assert.ok(handler, `Missing ${event} handler.`);
-      return await handler(...args);
+      const result: RuntimeValue = await handler(...args);
+      return result;
     },
   };
 }
@@ -125,7 +119,7 @@ function harness(store: EditorContextStore, liveClient: LiveSessionClient) {
 test("session start snapshots identity before await and does not touch stale context afterward", async () => {
   const cleanup = deferred<{ inspected: number; removed: number; retainedLive: number }>();
   const store = storeDouble({ cleanup: () => cleanup.promise });
-  const extension = harness(store, liveClientDouble());
+  const extension = await harness(store, liveClientDouble());
   let stale = false;
   let accesses = 0;
   const notifications: string[] = [];
@@ -135,14 +129,13 @@ test("session start snapshots identity before await and does not touch stale con
       if (stale) throw new Error("stale cwd accessed");
       return CWD;
     },
-    // SAFETY: This test exercises only getSessionId on the session manager.
-    sessionManager: {
+    sessionManager: host.makeSessionManager({
       getSessionId() {
         accesses += 1;
         if (stale) throw new Error("stale session manager accessed");
         return "session-1";
       },
-    } as ExtensionContext["sessionManager"],
+    }),
   });
 
   const starting = extension.emit("session_start", {}, ctx);
@@ -157,12 +150,15 @@ test("before-agent work revalidates generation after live-state and consume awai
   const pendingLive = deferred<LiveSessionState | undefined>();
   let consumes = 0;
   const store = storeDouble({
-    consume: async () => {
+    consume: () => {
       consumes += 1;
-      return { status: "consumed", document: document() };
+      return Promise.resolve({ status: "consumed", document: document() });
     },
   });
-  const extension = harness(store, liveClientDouble({ readLiveState: () => pendingLive.promise }));
+  const extension = await harness(
+    store,
+    liveClientDouble({ readLiveState: () => pendingLive.promise }),
+  );
   const ctx = context(notifications);
   await extension.emit("session_start", {}, ctx);
   const pendingBefore = extension.emit("before_agent_start", {}, ctx);
@@ -179,11 +175,12 @@ test("before-agent work revalidates generation after live-state and consume awai
       consumeStarted.resolve();
       return pendingConsume.promise;
     },
-    removeOwned: async (sessionId, ownerId) => {
+    removeOwned: (sessionId, ownerId) => {
       removed.push([sessionId, ownerId]);
+      return Promise.resolve();
     },
   });
-  const second = harness(secondStore, liveClientDouble());
+  const second = await harness(secondStore, liveClientDouble());
   await second.emit("session_start", {}, ctx);
   const consuming = second.emit("before_agent_start", {}, ctx);
   await consumeStarted.promise;
@@ -199,13 +196,13 @@ test("injects each request only once and passes the last consumed request to the
   const results = [first, first, second];
   const lastConsumed: Array<string | undefined> = [];
   const store = storeDouble({
-    consume: async (options) => {
+    consume: (options) => {
       lastConsumed.push(options.lastConsumedRequestId);
       const next = results.shift();
-      return next ? { status: "consumed", document: next } : { status: "missing" };
+      return Promise.resolve(next ? { status: "consumed", document: next } : { status: "missing" });
     },
   });
-  const extension = harness(store, liveClientDouble());
+  const extension = await harness(store, liveClientDouble());
   const notifications: string[] = [];
   const ctx = context(notifications);
   await extension.emit("session_start", {}, ctx);
@@ -229,15 +226,15 @@ test("passes the real ctx cwd as an additional approved workspace root", async (
   t.after(() => rm(linkedCwd, { force: true }));
   const approvedRoots: Array<readonly string[] | undefined> = [];
   const store = storeDouble({
-    consume: async (options) => {
+    consume: (options) => {
       approvedRoots.push(options.approvedWorkspaceRoots);
-      return { status: "missing" };
+      return Promise.resolve({ status: "missing" });
     },
   });
-  const extension = harness(
+  const extension = await harness(
     store,
     liveClientDouble({
-      readLiveState: async () => liveState({ cwd: realCwd }),
+      readLiveState: () => Promise.resolve(liveState({ cwd: realCwd })),
     }),
   );
   const ctx = context([], { cwd: linkedCwd });
@@ -255,9 +252,9 @@ test("rejection notification is bounded to diagnostic codes and never echoes sel
     text: sentinel,
   } as ContextStoreDiagnostic;
   const store = storeDouble({
-    consume: async () => ({ status: "rejected", diagnostics: [maliciousDiagnostic] }),
+    consume: () => Promise.resolve({ status: "rejected", diagnostics: [maliciousDiagnostic] }),
   });
-  const extension = harness(store, liveClientDouble());
+  const extension = await harness(store, liveClientDouble());
   const notifications: string[] = [];
   const ctx = context(notifications);
   await extension.emit("session_start", {}, ctx);
@@ -274,11 +271,12 @@ test("rejection notification is bounded to diagnostic codes and never echoes sel
 test("shutdown removes only the file bound to the current live owner", async () => {
   const removed: Array<[string, string]> = [];
   const store = storeDouble({
-    removeOwned: async (sessionId, ownerId) => {
+    removeOwned: (sessionId, ownerId) => {
       removed.push([sessionId, ownerId]);
+      return Promise.resolve();
     },
   });
-  const extension = harness(store, liveClientDouble());
+  const extension = await harness(store, liveClientDouble());
   const ctx = context([]);
   await extension.emit("session_start", {}, ctx);
   assert.equal(await extension.emit("before_agent_start", {}, ctx), undefined);

@@ -43,7 +43,9 @@ interface Setup {
 
 async function setup(t: TestContext, maxConcurrent = 4): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-verdict-stop-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const scratch = join(dir, "scratch");
@@ -180,7 +182,9 @@ test("a parked reviewer that is stopped is recorded", async (t) => {
     corroborate: () => ({ ready: false }),
   });
   const installed = installPolicy(state, s.env.owner);
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const id = s.h.manager.spawn(s.env.pi, s.env.context(), "reviewer", "p", {
     ...background,
     reviewTicket: await ticket(s.store, "reviewer"),

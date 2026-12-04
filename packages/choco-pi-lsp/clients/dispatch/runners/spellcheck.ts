@@ -3,6 +3,7 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
 
 const typos = createAvailabilityChecker("typos", ".exe");
@@ -33,10 +34,10 @@ function parseTyposOutput(raw: string, filePath: string): Diagnostic[] {
 
   for (const line of lines) {
     try {
-      const parsed = JSON.parse(line);
+      const parsed: unknown = JSON.parse(line);
       if (!isTypo(parsed) || !parsed.typo || !parsed.line_num) continue;
 
-      const corrections = parsed.corrections?.join(", ") || "no suggestions";
+      const corrections = nonEmpty(parsed.corrections?.join(", ")) ?? "no suggestions";
       const message = `Typo: "${parsed.typo}" → ${corrections}`;
 
       diagnostics.push({
@@ -54,9 +55,7 @@ function parseTyposOutput(raw: string, filePath: string): Diagnostic[] {
         fixKind: parsed.corrections?.length ? "suggestion" : undefined,
         fixSuggestion: parsed.corrections?.[0],
       });
-    } catch (err) {
-      void err;
-    }
+    } catch {}
   }
 
   return diagnostics;

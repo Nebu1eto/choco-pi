@@ -1,4 +1,4 @@
-import type { RetryPolicy, StopReason, Usage } from "@earendil-works/pi-ai";
+import type { Api, Model, RetryPolicy, StopReason, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compile, obj } from "@earendil-works/pi-schema";
 
@@ -402,7 +402,9 @@ class PreparationDeadline {
   readonly controller = new AbortController();
   private timedOut = false;
   private readonly timer: ReturnType<typeof setTimeout> | undefined;
-  private readonly forwardAbort = (): void => this.controller.abort();
+  private readonly forwardAbort = (): void => {
+    this.controller.abort();
+  };
   private readonly signal: AbortSignal;
   private readonly deadlineMs: number;
   private readonly now: () => number;
@@ -419,7 +421,9 @@ class PreparationDeadline {
     this.signal.addEventListener("abort", this.forwardAbort, { once: true });
     this.timer =
       options.remainingMs <= MAX_TIMER_DELAY_MS
-        ? setTimeout(() => this.expire(), options.remainingMs)
+        ? setTimeout(() => {
+            this.expire();
+          }, options.remainingMs)
         : undefined;
   }
 
@@ -723,6 +727,10 @@ function validatePass(
       return oversized("summary-truncated");
     case "aborted":
       return failure("canceled", false);
+    case "toolUse":
+    case "error":
+    case "pending":
+    case "deferred":
     default:
       return failure("malformed", true);
   }
@@ -741,7 +749,7 @@ function validatePass(
 
 interface ModelSummarizerDeps {
   readonly modelRegistry: ExtensionContext["modelRegistry"];
-  readonly model: NonNullable<ExtensionContext["model"]>;
+  readonly model: Model<Api>;
   readonly thinkingLevel: SessionThinkingLevel | undefined;
   readonly retry: RetryPolicy | undefined;
 }

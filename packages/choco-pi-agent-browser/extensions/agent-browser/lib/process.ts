@@ -1,9 +1,12 @@
 import { hasRuntimeType } from "./parsing.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import type { Stats } from "node:fs";
 import { lstat, mkdir, readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { env as processEnv, platform as processPlatform } from "node:process";
+
+import { errorCode } from "@choco-pi/shared/value-guards";
 
 import { parseArgvDescriptor } from "./argv-descriptor.ts";
 import type { AgentBrowserExecutableFingerprint } from "./compatibility-contract.ts";
@@ -146,56 +149,80 @@ function quoteWindowsPowerShellArg(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+type LeadingGlobalStep =
+  | { kind: "command" }
+  | { kind: "consume"; tokens: string[]; width: number }
+  | { kind: "unsupported" };
+
+const UNSUPPORTED_LEADING_GLOBAL: LeadingGlobalStep = { kind: "unsupported" };
+
+function consumeLeadingGlobal(tokens: string[], width: number): LeadingGlobalStep {
+  return { kind: "consume", tokens, width };
+}
+
+function readRestoreFlag(args: string[], index: number): LeadingGlobalStep {
+  const token = args[index];
+  const value = args[index + 1];
+  return optionalGlobalValueFlagConsumesNext(token, value)
+    ? consumeLeadingGlobal([`--restore=${value}`], 2)
+    : consumeLeadingGlobal([token], 1);
+}
+
+function readOptionalBooleanFlag(args: string[], index: number): LeadingGlobalStep {
+  const value = args[index + 1];
+  return ["true", "false"].includes(value ?? "")
+    ? consumeLeadingGlobal([args[index], value], 2)
+    : consumeLeadingGlobal([args[index]], 1);
+}
+
+function readValueFlag(args: string[], index: number, flag: string): LeadingGlobalStep {
+  const value = args[index + 1];
+  if (value === undefined) return UNSUPPORTED_LEADING_GLOBAL;
+  if (value === "" && (flag === "--args" || flag === "--namespace"))
+    return consumeLeadingGlobal([], 2);
+  return consumeLeadingGlobal([args[index], value], 2);
+}
+
+function readLeadingGlobal(args: string[], index: number): LeadingGlobalStep {
+  const token = args[index];
+  if (isKnownCommandToken(token)) return { kind: "command" };
+  if (!token.startsWith("-")) return UNSUPPORTED_LEADING_GLOBAL;
+  if (token.startsWith("--restore=")) return consumeLeadingGlobal([token], 1);
+  if (token === "--restore") return readRestoreFlag(args, index);
+  if (token.includes("=")) return UNSUPPORTED_LEADING_GLOBAL;
+  const flag = getFlagName(token);
+  if (GLOBAL_BOOLEAN_FLAGS_WITH_OPTIONAL_VALUES.has(flag))
+    return readOptionalBooleanFlag(args, index);
+  if (GLOBAL_VALUE_FLAGS.some((valueFlag) => valueFlag === flag))
+    return readValueFlag(args, index, flag);
+  return UNSUPPORTED_LEADING_GLOBAL;
+}
+
+function moveLeadingGlobalsAfterCommand(
+  args: string[],
+  commandIndex: number,
+  leadingGlobals: string[],
+): string[] {
+  const command = args[commandIndex];
+  const firstPositional = args[commandIndex + 1];
+  return WINDOWS_COMMANDS_WITH_ADJACENT_SUBCOMMAND.has(command) &&
+    firstPositional &&
+    !firstPositional.startsWith("-")
+    ? [command, firstPositional, ...leadingGlobals, ...args.slice(commandIndex + 2)]
+    : [command, ...leadingGlobals, ...args.slice(commandIndex + 1)];
+}
+
 export function reorderWindowsLeadingGlobalArgs(args: string[]): string[] {
   const leadingGlobals: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const token = args[index]!;
-    if (isKnownCommandToken(token)) {
-      if (index === 0) return args;
-      const firstPositional = args[index + 1];
-      return WINDOWS_COMMANDS_WITH_ADJACENT_SUBCOMMAND.has(token) &&
-        firstPositional &&
-        !firstPositional.startsWith("-")
-        ? [token, firstPositional, ...leadingGlobals, ...args.slice(index + 2)]
-        : [token, ...leadingGlobals, ...args.slice(index + 1)];
+  let index = 0;
+  while (index < args.length) {
+    const step = readLeadingGlobal(args, index);
+    if (step.kind === "unsupported") return args;
+    if (step.kind === "command") {
+      return index === 0 ? args : moveLeadingGlobalsAfterCommand(args, index, leadingGlobals);
     }
-    if (!token.startsWith("-")) return args;
-    if (token.startsWith("--restore=")) {
-      leadingGlobals.push(token);
-      continue;
-    }
-    if (token === "--restore") {
-      const value = args[index + 1];
-      if (optionalGlobalValueFlagConsumesNext(token, value)) {
-        leadingGlobals.push(`--restore=${value}`);
-        index += 1;
-      } else {
-        leadingGlobals.push(token);
-      }
-      continue;
-    }
-    if (token.includes("=")) return args;
-    const flag = getFlagName(token);
-    if (GLOBAL_BOOLEAN_FLAGS_WITH_OPTIONAL_VALUES.has(flag)) {
-      leadingGlobals.push(token);
-      if (["true", "false"].includes(args[index + 1] ?? "")) {
-        leadingGlobals.push(args[index + 1]!);
-        index += 1;
-      }
-      continue;
-    }
-    if (GLOBAL_VALUE_FLAGS.some((valueFlag) => valueFlag === flag)) {
-      const value = args[index + 1];
-      if (value === undefined) return args;
-      if (value === "" && (flag === "--args" || flag === "--namespace")) {
-        index += 1;
-        continue;
-      }
-      leadingGlobals.push(token, value);
-      index += 1;
-      continue;
-    }
-    return args;
+    leadingGlobals.push(...step.tokens);
+    index += step.width;
   }
   return args;
 }
@@ -415,13 +442,17 @@ export function getAgentBrowserSocketDir(
     platform === "android" &&
     termuxPackageName &&
     TERMUX_PACKAGE_NAME_PATTERN.test(termuxPackageName);
-  const prefix =
-    platform === "darwin"
-      ? "/private/tmp/piab"
-      : termuxAppRoot
-        ? `/data/data/${termuxPackageName}/piab`
-        : DEFAULT_AGENT_BROWSER_SOCKET_DIR_PREFIX;
+  const prefix = getSocketDirPrefix(platform, termuxAppRoot ? termuxPackageName : undefined);
   return `${prefix}${!termuxAppRoot && hasRuntimeType(uid, "number") ? `-${uid}` : ""}`;
+}
+
+function getSocketDirPrefix(
+  platform: NodeJS.Platform,
+  termuxPackageName: string | undefined,
+): string {
+  if (platform === "darwin") return "/private/tmp/piab";
+  if (termuxPackageName) return `/data/data/${termuxPackageName}/piab`;
+  return DEFAULT_AGENT_BROWSER_SOCKET_DIR_PREFIX;
 }
 
 export function isTrustedAndroidAppDataRoot(
@@ -473,6 +504,21 @@ async function hasTrustedSocketDirAncestry(socketDir: string, uid: number): Prom
   }
 }
 
+async function socketDirEntryIsOwned(
+  path: string,
+  uid: number,
+  visited: { count: number },
+): Promise<boolean> {
+  try {
+    const metadata = await lstat(path);
+    if (metadata.uid !== uid || metadata.isSymbolicLink()) return false;
+    if (metadata.isDirectory()) return await socketDirEntriesAreOwned(path, uid, visited);
+    return metadata.isFile() || metadata.isSocket();
+  } catch (error: unknown) {
+    return errorCode(error) === "ENOENT";
+  }
+}
+
 async function socketDirEntriesAreOwned(
   socketDir: string,
   uid: number,
@@ -480,21 +526,43 @@ async function socketDirEntriesAreOwned(
 ): Promise<boolean> {
   for (const name of await readdir(socketDir)) {
     if ((visited.count += 1) > 16_384) return false;
-    try {
-      const path = join(socketDir, name);
-      const metadata = await lstat(path);
-      if (metadata.uid !== uid || metadata.isSymbolicLink()) return false;
-      if (metadata.isDirectory()) {
-        if (!(await socketDirEntriesAreOwned(path, uid, visited))) return false;
-      } else if (!metadata.isFile() && !metadata.isSocket()) {
-        return false;
-      }
-    } catch (error) {
-      // SAFETY: realpath rejects filesystem failures as Node ErrnoException values.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-    }
+    if (!(await socketDirEntryIsOwned(join(socketDir, name), uid, visited))) return false;
   }
   return true;
+}
+
+async function createSocketDir(socketDir: string): Promise<string | undefined> {
+  try {
+    await mkdir(socketDir, { mode: 0o700 });
+    return undefined;
+  } catch (error: unknown) {
+    const code = errorCode(error);
+    if (code === "EEXIST") return undefined;
+    return `the directory could not be created (${code ?? "unknown error"})`;
+  }
+}
+
+function getSocketDirMetadataError(metadata: Stats, uid: number): string | undefined {
+  if (!metadata.isDirectory()) return "the path is not a directory";
+  if (metadata.isSymbolicLink()) return "the directory is a symlink";
+  if (metadata.uid !== uid) return `the directory is owned by uid ${metadata.uid}, not uid ${uid}`;
+  if ((metadata.mode & 0o777) !== 0o700)
+    return `the directory mode is ${(metadata.mode & 0o777).toString(8)}, not 700`;
+  return undefined;
+}
+
+async function inspectSocketDir(socketDir: string, uid: number): Promise<string | undefined> {
+  if (!(await hasTrustedSocketDirAncestry(socketDir, uid)))
+    return "an ancestor is writable, foreign-owned, a non-directory, or an untrusted symlink";
+  const creationError = await createSocketDir(socketDir);
+  if (creationError) return creationError;
+  const metadataError = getSocketDirMetadataError(await lstat(socketDir), uid);
+  if (metadataError) return metadataError;
+  if (!(await hasTrustedSocketDirAncestry(socketDir, uid)))
+    return "an ancestor became untrusted during validation";
+  if (!(await socketDirEntriesAreOwned(socketDir, uid)))
+    return "the directory contains a foreign-owned, symlink, special, or excessively deep entry";
+  return undefined;
 }
 
 export async function getAgentBrowserSocketDirValidationError(
@@ -506,31 +574,9 @@ export async function getAgentBrowserSocketDirValidationError(
   if (!isAbsolute(socketDir)) return "the path is not absolute";
   if (!hasRuntimeType(uid, "number")) return "POSIX ownership metadata is unavailable";
   try {
-    if (!(await hasTrustedSocketDirAncestry(socketDir, uid)))
-      return "an ancestor is writable, foreign-owned, a non-directory, or an untrusted symlink";
-    try {
-      await mkdir(socketDir, { mode: 0o700 });
-    } catch (error) {
-      // SAFETY: mkdir rejects filesystem failures as Node ErrnoException values.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST")
-        return `the directory could not be created (${code ?? "unknown error"})`;
-    }
-    const metadata = await lstat(socketDir);
-    if (!metadata.isDirectory()) return "the path is not a directory";
-    if (metadata.isSymbolicLink()) return "the directory is a symlink";
-    if (metadata.uid !== uid)
-      return `the directory is owned by uid ${metadata.uid}, not uid ${uid}`;
-    if ((metadata.mode & 0o777) !== 0o700)
-      return `the directory mode is ${(metadata.mode & 0o777).toString(8)}, not 700`;
-    if (!(await hasTrustedSocketDirAncestry(socketDir, uid)))
-      return "an ancestor became untrusted during validation";
-    if (!(await socketDirEntriesAreOwned(socketDir, uid)))
-      return "the directory contains a foreign-owned, symlink, special, or excessively deep entry";
-    return undefined;
-  } catch (error) {
-    // SAFETY: lstat rejects filesystem failures as Node ErrnoException values.
-    return `the directory could not be inspected (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`;
+    return await inspectSocketDir(socketDir, uid);
+  } catch (error: unknown) {
+    return `the directory could not be inspected (${errorCode(error) ?? "unknown error"})`;
   }
 }
 
@@ -571,7 +617,7 @@ export function getAgentBrowserSocketPathValidationError(options: {
 
 export function buildAgentBrowserProcessEnv(
   baseEnv: NodeJS.ProcessEnv = processEnv,
-  overrides: NodeJS.ProcessEnv | undefined = undefined,
+  overrides?: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
   const childEnv: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(baseEnv)) {
@@ -624,7 +670,7 @@ function getManagedPreSpawnPolicyError(
   });
 }
 
-export async function runAgentBrowserProcess(options: {
+export interface AgentBrowserProcessOptions {
   allowManagedSessionTarget?: boolean;
   args: string[];
   cwd: string;
@@ -638,18 +684,167 @@ export async function runAgentBrowserProcess(options: {
   stdin?: string;
   timeoutMs?: number;
   trustedFirstBatchTabSelection?: boolean;
-}): Promise<ProcessRunResult> {
-  const {
-    allowManagedSessionTarget,
-    cwd,
-    env,
-    managedSessionRestoreState,
-    managedStateCurrentPageUrl,
-    managedStatePageUrlUnknown,
-    signal,
-    stdin,
-    trustedFirstBatchTabSelection,
-  } = options;
+}
+
+interface AgentBrowserSpawnPlan {
+  args: string[];
+  effectiveEnv: NodeJS.ProcessEnv;
+  managedSessionRestoreConfigEnv: NodeJS.ProcessEnv;
+  managedSessionRestoreOptions: ManagedSessionRestoreEnvOptions;
+  options: AgentBrowserProcessOptions;
+  ownedManagedSessionCompatibilityEnv: NodeJS.ProcessEnv;
+  parentEnv: NodeJS.ProcessEnv;
+  preserveAttachedBrowserSession: boolean;
+  timeoutMs: number;
+}
+
+type ProcessPlanOutcome = { result: ProcessRunResult } | { spawnPlan: AgentBrowserSpawnPlan };
+
+type SocketDirOutcome = { result: ProcessRunResult } | { env: NodeJS.ProcessEnv };
+
+function abortedBeforeStartResult(): ProcessRunResult {
+  return {
+    aborted: true,
+    agentBrowserStarted: false,
+    exitCode: 1,
+    stderr: "",
+    stdout: "",
+    timedOut: false,
+  };
+}
+
+function refusedBeforeStartResult(message: string): ProcessRunResult {
+  return {
+    aborted: false,
+    agentBrowserStarted: false,
+    exitCode: 1,
+    spawnError: new Error(message),
+    stderr: "",
+    stdout: "",
+    timedOut: false,
+  };
+}
+
+function getPreSpawnPolicyError(
+  plan: Pick<AgentBrowserSpawnPlan, "managedSessionRestoreOptions" | "options">,
+  effectiveEnv?: NodeJS.ProcessEnv,
+  trustedPinnedEmptyConfig = false,
+): string | undefined {
+  const { options } = plan;
+  return getManagedPreSpawnPolicyError(
+    plan.managedSessionRestoreOptions,
+    effectiveEnv,
+    options.allowManagedSessionTarget,
+    options.managedStateCurrentPageUrl,
+    options.managedStatePageUrlUnknown,
+    options.trustedFirstBatchTabSelection,
+    trustedPinnedEmptyConfig,
+  );
+}
+
+function buildProcessOverrides(
+  args: string[],
+  options: AgentBrowserProcessOptions,
+  parentEnv: NodeJS.ProcessEnv,
+  managedSessionRestoreOptions: ManagedSessionRestoreEnvOptions,
+  restoreEnvs: {
+    compatibilityEnv: NodeJS.ProcessEnv;
+    configEnv: NodeJS.ProcessEnv;
+    restoreEnv: NodeJS.ProcessEnv;
+  },
+): NodeJS.ProcessEnv {
+  return {
+    [AGENT_BROWSER_IDLE_TIMEOUT_ENV]: String(getImplicitSessionIdleTimeoutMs()),
+    ...restoreEnvs.restoreEnv,
+    ...options.env,
+    ...restoreEnvs.configEnv,
+    ...getManagedSessionRestoreProtectedEnv(managedSessionRestoreOptions, restoreEnvs.restoreEnv),
+    ...getOwnedManagedSessionNamespaceEnv(managedSessionRestoreOptions),
+    ...getWindowsExplicitDefaultNamespaceEnv(args, parentEnv.AGENT_BROWSER_NAMESPACE),
+    ...restoreEnvs.compatibilityEnv,
+    AGENT_BROWSER_ALLOW_FILE_ACCESS: undefined,
+    [AGENT_BROWSER_ARGS_ENV]: undefined,
+  };
+}
+
+async function applySocketDirEnv(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  requestedSocketDir: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<SocketDirOutcome> {
+  if (requestedSocketDir === undefined) return { env };
+  const socketDirError =
+    requestedSocketDir.length > 0
+      ? await getAgentBrowserSocketDirValidationError(requestedSocketDir)
+      : "the configured path is empty";
+  if (signal?.aborted) return { result: abortedBeforeStartResult() };
+  const socketPathError = socketDirError
+    ? undefined
+    : getAgentBrowserSocketPathValidationError({ args, env, socketDir: requestedSocketDir });
+  if (socketDirError || socketPathError) {
+    return {
+      result: refusedBeforeStartResult(
+        socketPathError ??
+          `Agent-browser socket storage ${JSON.stringify(requestedSocketDir)} is unusable: ${socketDirError}. Use an absolute directory owned by the current uid with mode 0700 and remove foreign, symlink, or special entries.`,
+      ),
+    };
+  }
+  return { env: { ...env, [AGENT_BROWSER_SOCKET_DIR_ENV]: requestedSocketDir } };
+}
+
+async function resolveSpawnEnvironment(
+  args: string[],
+  options: AgentBrowserProcessOptions,
+  parentEnv: NodeJS.ProcessEnv,
+  managedSessionRestoreOptions: ManagedSessionRestoreEnvOptions,
+): Promise<
+  | { result: ProcessRunResult }
+  | { compatibilityEnv: NodeJS.ProcessEnv; configEnv: NodeJS.ProcessEnv; env: NodeJS.ProcessEnv }
+> {
+  const restoreEnv = getManagedSessionRestoreEnv(managedSessionRestoreOptions);
+  const ownedManagedSessionClose = shouldOmitOwnedManagedSessionRestoreEnv(
+    managedSessionRestoreOptions,
+  );
+  const browserConfigPinRequired =
+    !isPlainTextInspectionArgs(args) && needsManagedSession(parseArgvDescriptor(args));
+  const configEnv = await getManagedSessionRestoreConfigEnv(
+    restoreEnv,
+    ownedManagedSessionClose || browserConfigPinRequired,
+  );
+  if (configEnv === undefined) {
+    return {
+      result: refusedBeforeStartResult(
+        "Browser-backed agent-browser commands require a protected empty config, but secure temp storage was unavailable.",
+      ),
+    };
+  }
+  const compatibilityEnv = getOwnedManagedSessionCompatibilityEnv(managedSessionRestoreOptions);
+  const processOverrides = buildProcessOverrides(
+    args,
+    options,
+    parentEnv,
+    managedSessionRestoreOptions,
+    { compatibilityEnv, configEnv, restoreEnv },
+  );
+  const explicitSocketDir = processOverrides[AGENT_BROWSER_SOCKET_DIR_ENV];
+  let effectiveEnv =
+    explicitSocketDir === undefined
+      ? { ...processOverrides, [AGENT_BROWSER_SOCKET_DIR_ENV]: undefined }
+      : processOverrides;
+  if (ownedManagedSessionClose)
+    effectiveEnv = { ...effectiveEnv, AGENT_BROWSER_RESTORE: undefined };
+  const requestedSocketDir =
+    explicitSocketDir ?? parentEnv[PI_AGENT_BROWSER_SOCKET_DIR_ENV] ?? getAgentBrowserSocketDir();
+  const socketDir = await applySocketDirEnv(args, effectiveEnv, requestedSocketDir, options.signal);
+  if ("result" in socketDir) return socketDir;
+  return { compatibilityEnv, configEnv, env: socketDir.env };
+}
+
+async function planAgentBrowserProcess(
+  options: AgentBrowserProcessOptions,
+): Promise<ProcessPlanOutcome> {
+  const { cwd, env, managedSessionRestoreState, signal, stdin } = options;
   const preserveAttachedBrowserSession =
     options.preserveAttachedBrowserSession === true ||
     attachedBrowserSessionContext.getStore() === true;
@@ -664,29 +859,12 @@ export async function runAgentBrowserProcess(options: {
     stdin,
   });
   const timeoutMs = options.timeoutMs ?? getAgentBrowserProcessTimeoutMs();
-  if (signal?.aborted) {
-    return {
-      aborted: true,
-      agentBrowserStarted: false,
-      exitCode: 1,
-      stderr: "",
-      stdout: "",
-      timedOut: false,
-    };
-  }
+  if (signal?.aborted) return { result: abortedBeforeStartResult() };
   if (
     invocationMayNavigateToLocalFile(args, stdin) &&
     (!ownedManagedSession || preserveAttachedBrowserSession)
   ) {
-    return {
-      aborted: false,
-      agentBrowserStarted: false,
-      exitCode: 1,
-      spawnError: new Error(UNTRUSTED_LOCAL_FILE_SESSION_MESSAGE),
-      stderr: "",
-      stdout: "",
-      timedOut: false,
-    };
+    return { result: refusedBeforeStartResult(UNTRUSTED_LOCAL_FILE_SESSION_MESSAGE) };
   }
   const parentEnv = getAgentBrowserProcessEnvironment();
   const managedSessionRestoreOptions = {
@@ -698,345 +876,302 @@ export async function runAgentBrowserProcess(options: {
     restoreState: managedSessionRestoreState,
     stdin,
   };
-  const planningPolicyError = getManagedPreSpawnPolicyError(
-    managedSessionRestoreOptions,
-    undefined,
-    allowManagedSessionTarget,
-    managedStateCurrentPageUrl,
-    managedStatePageUrlUnknown,
-    trustedFirstBatchTabSelection,
-  );
-  if (planningPolicyError) {
-    return {
-      aborted: false,
-      agentBrowserStarted: false,
-      exitCode: 1,
-      spawnError: new Error(planningPolicyError),
-      stderr: "",
-      stdout: "",
-      timedOut: false,
-    };
-  }
-  const managedSessionRestoreEnv = getManagedSessionRestoreEnv(managedSessionRestoreOptions);
-  const ownedManagedSessionClose = shouldOmitOwnedManagedSessionRestoreEnv(
+  const planningPolicyError = getPreSpawnPolicyError({ managedSessionRestoreOptions, options });
+  if (planningPolicyError) return { result: refusedBeforeStartResult(planningPolicyError) };
+  const spawnEnvironment = await resolveSpawnEnvironment(
+    args,
+    options,
+    parentEnv,
     managedSessionRestoreOptions,
   );
-  const browserConfigPinRequired =
-    !isPlainTextInspectionArgs(args) && needsManagedSession(parseArgvDescriptor(args));
-  const managedSessionRestoreConfigEnv = await getManagedSessionRestoreConfigEnv(
-    managedSessionRestoreEnv,
-    ownedManagedSessionClose || browserConfigPinRequired,
-  );
-  if (managedSessionRestoreConfigEnv === undefined) {
-    return {
-      aborted: false,
-      agentBrowserStarted: false,
-      exitCode: 1,
-      spawnError: new Error(
-        "Browser-backed agent-browser commands require a protected empty config, but secure temp storage was unavailable.",
-      ),
-      stderr: "",
-      stdout: "",
-      timedOut: false,
-    };
-  }
-  const ownedManagedSessionCompatibilityEnv = getOwnedManagedSessionCompatibilityEnv(
-    managedSessionRestoreOptions,
-  );
-  const processOverrides: NodeJS.ProcessEnv = {
-    [AGENT_BROWSER_IDLE_TIMEOUT_ENV]: String(getImplicitSessionIdleTimeoutMs()),
-    ...managedSessionRestoreEnv,
-    ...env,
-    ...managedSessionRestoreConfigEnv,
-    ...getManagedSessionRestoreProtectedEnv(managedSessionRestoreOptions, managedSessionRestoreEnv),
-    ...getOwnedManagedSessionNamespaceEnv(managedSessionRestoreOptions),
-    ...getWindowsExplicitDefaultNamespaceEnv(args, parentEnv.AGENT_BROWSER_NAMESPACE),
-    ...ownedManagedSessionCompatibilityEnv,
-    AGENT_BROWSER_ALLOW_FILE_ACCESS: undefined,
-    [AGENT_BROWSER_ARGS_ENV]: undefined,
-  };
-  const explicitSocketDir = processOverrides[AGENT_BROWSER_SOCKET_DIR_ENV];
-  let effectiveEnv =
-    explicitSocketDir === undefined
-      ? { ...processOverrides, [AGENT_BROWSER_SOCKET_DIR_ENV]: undefined }
-      : processOverrides;
-  if (ownedManagedSessionClose)
-    effectiveEnv = { ...effectiveEnv, AGENT_BROWSER_RESTORE: undefined };
-  const requestedSocketDir =
-    explicitSocketDir ?? parentEnv[PI_AGENT_BROWSER_SOCKET_DIR_ENV] ?? getAgentBrowserSocketDir();
-  if (requestedSocketDir !== undefined) {
-    const socketDirError =
-      requestedSocketDir.length > 0
-        ? await getAgentBrowserSocketDirValidationError(requestedSocketDir)
-        : "the configured path is empty";
-    if (signal?.aborted) {
-      return {
-        aborted: true,
-        agentBrowserStarted: false,
-        exitCode: 1,
-        stderr: "",
-        stdout: "",
-        timedOut: false,
-      };
-    }
-    const socketPathError = socketDirError
-      ? undefined
-      : getAgentBrowserSocketPathValidationError({
-          args,
-          env: effectiveEnv,
-          socketDir: requestedSocketDir,
-        });
-    if (socketDirError || socketPathError) {
-      return {
-        aborted: false,
-        agentBrowserStarted: false,
-        exitCode: 1,
-        spawnError: new Error(
-          socketPathError ??
-            `Agent-browser socket storage ${JSON.stringify(requestedSocketDir)} is unusable: ${socketDirError}. Use an absolute directory owned by the current uid with mode 0700 and remove foreign, symlink, or special entries.`,
-        ),
-        stderr: "",
-        stdout: "",
-        timedOut: false,
-      };
-    }
-    effectiveEnv = { ...effectiveEnv, [AGENT_BROWSER_SOCKET_DIR_ENV]: requestedSocketDir };
-  }
-  if (signal?.aborted) {
-    return {
-      aborted: true,
-      agentBrowserStarted: false,
-      exitCode: 1,
-      stderr: "",
-      stdout: "",
-      timedOut: false,
-    };
-  }
-  return await new Promise<ProcessRunResult>((resolve) => {
-    let aborted = false;
-    let agentBrowserStarted = false;
-    let settled = false;
-    let spawnError: Error | undefined;
-    let stderr = "";
-    let stdoutBuffers: Buffer[] = [];
-    let stdoutBufferedBytes = 0;
-    let stdoutTail = "";
-    let stdoutSpillHandle: Awaited<ReturnType<typeof openSecureTempFile>>["fileHandle"] | undefined;
-    let stdoutSpillPath: string | undefined;
-    let pendingStdoutWrite = Promise.resolve();
-    let stdoutSpillError: Error | undefined;
-    let killTimer: NodeJS.Timeout | undefined;
-    let timeoutTimer: NodeJS.Timeout | undefined;
-    let abortListener: (() => void) | undefined;
-    let timedOut = false;
-    let completionWatcher: SpawnedChildCompletionWatcher | undefined;
-
-    const queueStdoutChunk = (buffer: Buffer) => {
-      stdoutTail = appendTail(stdoutTail, buffer.toString("utf8"), MAX_BUFFERED_STDOUT_TAIL_CHARS);
-      if (stdoutSpillError) return;
-      if (!stdoutSpillPath && stdoutBufferedBytes + buffer.length <= MAX_BUFFERED_STDOUT_BYTES) {
-        stdoutBuffers.push(buffer);
-        stdoutBufferedBytes += buffer.length;
-        return;
-      }
-
-      pendingStdoutWrite = pendingStdoutWrite
-        .then(async () => {
-          if (stdoutSpillError) return;
-          if (!stdoutSpillHandle || !stdoutSpillPath) {
-            const tempFile = await openSecureTempFile(PROCESS_STDOUT_SPILL_FILE_PREFIX, ".json");
-            stdoutSpillHandle = tempFile.fileHandle;
-            stdoutSpillPath = tempFile.path;
-            if (stdoutBuffers.length > 0) {
-              await writeSecureTempChunk({
-                content: Buffer.concat(stdoutBuffers),
-                fileHandle: stdoutSpillHandle,
-                path: stdoutSpillPath,
-              });
-              stdoutBuffers = [];
-              stdoutBufferedBytes = 0;
-            }
-          }
-          await writeSecureTempChunk({
-            content: buffer,
-            fileHandle: stdoutSpillHandle,
-            path: stdoutSpillPath,
-          });
-        })
-        .catch((error) => {
-          stdoutSpillError = error instanceof Error ? error : new Error(String(error));
-        });
-    };
-
-    const removeAbortListener = () => {
-      if (!signal || !abortListener) return;
-      signal.removeEventListener("abort", abortListener);
-      abortListener = undefined;
-    };
-
-    const finish = (exitCode: number) => {
-      if (settled) return;
-      settled = true;
-      void pendingStdoutWrite.finally(async () => {
-        removeAbortListener();
-        if (killTimer) {
-          clearTimeout(killTimer);
-        }
-        if (timeoutTimer) {
-          clearTimeout(timeoutTimer);
-        }
-        completionWatcher?.clear();
-        if (stdoutSpillHandle) {
-          await stdoutSpillHandle.close().catch(() => undefined);
-        }
-        const windowsMissingBinary =
-          processPlatform === "win32" &&
-          exitCode !== 0 &&
-          isWindowsAgentBrowserCommandMissing(stderr);
-        if (processPlatform === "win32" && !windowsMissingBinary && !spawnError)
-          agentBrowserStarted = true;
-        if (windowsMissingBinary && !spawnError) {
-          spawnError = Object.assign(new Error("spawn agent-browser ENOENT"), { code: "ENOENT" });
-        } else if (
-          processPlatform === "win32" &&
-          shouldCommitManagedRestoreAfterWindowsProcess({ exitCode, spawnError, stderr })
-        ) {
-          commitManagedSessionRestoreSuppression(managedSessionRestoreOptions);
-        }
-        if (!spawnError && stdoutSpillError) {
-          spawnError = stdoutSpillError;
-        }
-        destroySpawnedChildStreams(child);
-        resolve({
-          aborted,
-          agentBrowserStarted,
-          exitCode,
-          spawnError,
-          stderr,
-          stdout: stdoutSpillPath ? stdoutTail : Buffer.concat(stdoutBuffers).toString("utf8"),
-          stdoutSpillPath,
-          timedOut,
-          timeoutMs: timedOut ? timeoutMs : undefined,
-        });
-      });
-    };
-
-    const childEnv = buildAgentBrowserProcessEnv(parentEnv, effectiveEnv);
-    const spawnPolicyError = getManagedPreSpawnPolicyError(
+  if ("result" in spawnEnvironment) return spawnEnvironment;
+  if (signal?.aborted) return { result: abortedBeforeStartResult() };
+  return {
+    spawnPlan: {
+      args,
+      effectiveEnv: spawnEnvironment.env,
+      managedSessionRestoreConfigEnv: spawnEnvironment.configEnv,
       managedSessionRestoreOptions,
+      options,
+      ownedManagedSessionCompatibilityEnv: spawnEnvironment.compatibilityEnv,
+      parentEnv,
+      preserveAttachedBrowserSession,
+      timeoutMs,
+    },
+  };
+}
+
+type StdoutSpillFileHandle = Awaited<ReturnType<typeof openSecureTempFile>>["fileHandle"];
+
+class StdoutCapture {
+  pendingWrite: Promise<void> = Promise.resolve();
+  spillError: Error | undefined;
+  spillHandle: StdoutSpillFileHandle | undefined;
+  spillPath: string | undefined;
+  private buffers: Buffer[] = [];
+  private bufferedBytes = 0;
+  private tail = "";
+
+  queue(buffer: Buffer): void {
+    this.tail = appendTail(this.tail, buffer.toString("utf8"), MAX_BUFFERED_STDOUT_TAIL_CHARS);
+    if (this.spillError) return;
+    if (!this.spillPath && this.bufferedBytes + buffer.length <= MAX_BUFFERED_STDOUT_BYTES) {
+      this.buffers.push(buffer);
+      this.bufferedBytes += buffer.length;
+      return;
+    }
+    this.pendingWrite = this.pendingWrite
+      .then(() => this.spill(buffer))
+      .catch((cause: unknown) => {
+        this.spillError = cause instanceof Error ? cause : new Error(String(cause));
+      });
+  }
+
+  text(): string {
+    return this.spillPath ? this.tail : Buffer.concat(this.buffers).toString("utf8");
+  }
+
+  private async spill(buffer: Buffer): Promise<void> {
+    if (this.spillError) return;
+    if (!this.spillHandle || !this.spillPath) {
+      const tempFile = await openSecureTempFile(PROCESS_STDOUT_SPILL_FILE_PREFIX, ".json");
+      this.spillHandle = tempFile.fileHandle;
+      this.spillPath = tempFile.path;
+      if (this.buffers.length > 0) {
+        await writeSecureTempChunk({
+          content: Buffer.concat(this.buffers),
+          fileHandle: this.spillHandle,
+          path: this.spillPath,
+        });
+        this.buffers = [];
+        this.bufferedBytes = 0;
+      }
+    }
+    await writeSecureTempChunk({
+      content: buffer,
+      fileHandle: this.spillHandle,
+      path: this.spillPath,
+    });
+  }
+}
+
+function isIgnorableStdinErrorCode(code: string | undefined): boolean {
+  return code === "EPIPE" || code === "EOF" || code === "ERR_STREAM_DESTROYED";
+}
+
+class AgentBrowserChildRun {
+  private aborted = false;
+  private abortListener: (() => void) | undefined;
+  private agentBrowserStarted = false;
+  private readonly child: ChildProcessWithoutNullStreams;
+  private completionWatcher: SpawnedChildCompletionWatcher | undefined;
+  private killTimer: NodeJS.Timeout | undefined;
+  private readonly plan: AgentBrowserSpawnPlan;
+  private readonly resolve: (result: ProcessRunResult) => void;
+  private settled = false;
+  private spawnError: Error | undefined;
+  private stderr = "";
+  private readonly stdout = new StdoutCapture();
+  private timedOut = false;
+  private timeoutTimer: NodeJS.Timeout | undefined;
+
+  constructor(
+    plan: AgentBrowserSpawnPlan,
+    child: ChildProcessWithoutNullStreams,
+    resolve: (result: ProcessRunResult) => void,
+  ) {
+    this.plan = plan;
+    this.child = child;
+    this.resolve = resolve;
+  }
+
+  start(): void {
+    const { child, plan } = this;
+    if (processPlatform !== "win32") {
+      child.once("spawn", () => {
+        this.agentBrowserStarted = true;
+        commitManagedSessionRestoreSuppression(plan.managedSessionRestoreOptions);
+      });
+    }
+    child.stdin.on("error", this.recordStdinError);
+    child.once("error", (error) => {
+      this.spawnError = error instanceof Error ? error : new Error(String(error));
+      this.finish(
+        resolveSpawnedChildExitCode({
+          useExitFallback: false,
+          timedOut: this.timedOut,
+          spawnError: this.spawnError,
+        }),
+      );
+    });
+    this.completionWatcher = watchSpawnedChildCompletion(child, {
+      graceMs: EXIT_STDIO_GRACE_MS,
+      onComplete: this.finish,
+      getContext: () => ({ timedOut: this.timedOut, spawnError: this.spawnError }),
+    });
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      this.stdout.queue(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      this.stderr = appendTail(this.stderr, chunk.toString(), MAX_BUFFERED_STDERR_CHARS);
+    });
+    this.armTimeout();
+    this.armAbortSignal();
+    this.writeChildStdin();
+  }
+
+  private armTimeout(): void {
+    if (this.plan.timeoutMs <= 0) return;
+    this.timeoutTimer = setTimeout(() => {
+      this.terminateChild("timeout");
+    }, this.plan.timeoutMs);
+    this.timeoutTimer.unref?.();
+  }
+
+  private armAbortSignal(): void {
+    const { signal } = this.plan.options;
+    if (!signal) return;
+    this.abortListener = () => {
+      this.terminateChild("abort");
+    };
+    signal.addEventListener("abort", this.abortListener, { once: true });
+    if (signal.aborted) this.terminateChild("abort");
+  }
+
+  private removeAbortListener(): void {
+    const { signal } = this.plan.options;
+    if (!signal || !this.abortListener) return;
+    signal.removeEventListener("abort", this.abortListener);
+    this.abortListener = undefined;
+  }
+
+  private readonly finish = (exitCode: number): void => {
+    if (this.settled) return;
+    this.settled = true;
+    const settleProcess = () => this.settle(exitCode);
+    void this.stdout.pendingWrite.then(settleProcess, settleProcess);
+  };
+
+  private async settle(exitCode: number): Promise<void> {
+    this.removeAbortListener();
+    if (this.killTimer) {
+      clearTimeout(this.killTimer);
+    }
+    if (this.timeoutTimer) {
+      clearTimeout(this.timeoutTimer);
+    }
+    this.completionWatcher?.clear();
+    if (this.stdout.spillHandle) {
+      await this.stdout.spillHandle.close().catch(() => undefined);
+    }
+    this.reconcileWindowsExit(exitCode);
+    if (!this.spawnError && this.stdout.spillError) {
+      this.spawnError = this.stdout.spillError;
+    }
+    destroySpawnedChildStreams(this.child);
+    this.resolve({
+      aborted: this.aborted,
+      agentBrowserStarted: this.agentBrowserStarted,
+      exitCode,
+      spawnError: this.spawnError,
+      stderr: this.stderr,
+      stdout: this.stdout.text(),
+      stdoutSpillPath: this.stdout.spillPath,
+      timedOut: this.timedOut,
+      timeoutMs: this.timedOut ? this.plan.timeoutMs : undefined,
+    });
+  }
+
+  private reconcileWindowsExit(exitCode: number): void {
+    if (processPlatform !== "win32") return;
+    const windowsMissingBinary = exitCode !== 0 && isWindowsAgentBrowserCommandMissing(this.stderr);
+    if (!windowsMissingBinary && !this.spawnError) this.agentBrowserStarted = true;
+    if (windowsMissingBinary && !this.spawnError) {
+      this.spawnError = Object.assign(new Error("spawn agent-browser ENOENT"), { code: "ENOENT" });
+      return;
+    }
+    if (
+      shouldCommitManagedRestoreAfterWindowsProcess({
+        exitCode,
+        spawnError: this.spawnError,
+        stderr: this.stderr,
+      })
+    ) {
+      commitManagedSessionRestoreSuppression(this.plan.managedSessionRestoreOptions);
+    }
+  }
+
+  private terminateChild(reason: "abort" | "timeout"): void {
+    if (this.settled) return;
+    if (reason === "abort") {
+      this.aborted = true;
+    } else {
+      this.timedOut = true;
+    }
+    terminateSpawnedChild(this.child, "SIGTERM");
+    this.killTimer = setTimeout(() => {
+      terminateSpawnedChild(this.child, "SIGKILL");
+    }, 2_000);
+  }
+
+  private readonly recordStdinError = (cause: unknown): void => {
+    const stdinError = cause instanceof Error ? cause : new Error(String(cause));
+    if (isIgnorableStdinErrorCode(errorCode(stdinError))) return;
+    this.spawnError ??= stdinError;
+  };
+
+  private writeChildStdin(): void {
+    const { stdin } = this.plan.options;
+    if (this.aborted || this.plan.options.signal?.aborted) {
+      this.child.stdin.destroy();
+      return;
+    }
+    try {
+      if (stdin) {
+        this.child.stdin.write(stdin);
+      }
+      this.child.stdin.end();
+    } catch (error) {
+      this.recordStdinError(error);
+      this.child.stdin.destroy();
+    }
+  }
+}
+
+function spawnPlannedAgentBrowserProcess(plan: AgentBrowserSpawnPlan): Promise<ProcessRunResult> {
+  return new Promise<ProcessRunResult>((resolve) => {
+    const childEnv = buildAgentBrowserProcessEnv(plan.parentEnv, plan.effectiveEnv);
+    const spawnPolicyError = getPreSpawnPolicyError(
+      plan,
       childEnv,
-      allowManagedSessionTarget,
-      managedStateCurrentPageUrl,
-      managedStatePageUrlUnknown,
-      trustedFirstBatchTabSelection,
-      managedSessionRestoreConfigEnv.AGENT_BROWSER_CONFIG !== undefined,
+      plan.managedSessionRestoreConfigEnv.AGENT_BROWSER_CONFIG !== undefined,
     );
     if (spawnPolicyError) {
-      resolve({
-        aborted: false,
-        agentBrowserStarted: false,
-        exitCode: 1,
-        spawnError: new Error(spawnPolicyError),
-        stderr: "",
-        stdout: "",
-        timedOut: false,
-      });
+      resolve(refusedBeforeStartResult(spawnPolicyError));
       return;
     }
     const spawnCommand = buildAgentBrowserSpawnCommand(
       pinAgentBrowserFileAccessDisabled(
-        args,
-        ownedManagedSessionCompatibilityEnv.AGENT_BROWSER_USER_AGENT,
-        preserveAttachedBrowserSession,
+        plan.args,
+        plan.ownedManagedSessionCompatibilityEnv.AGENT_BROWSER_USER_AGENT,
+        plan.preserveAttachedBrowserSession,
       ),
       processPlatform,
       agentBrowserExecutableContext.getStore()?.realPath,
     );
     const child = spawn(spawnCommand.command, spawnCommand.args, {
-      cwd,
+      cwd: plan.options.cwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    if (processPlatform !== "win32") {
-      child.once("spawn", () => {
-        agentBrowserStarted = true;
-        commitManagedSessionRestoreSuppression(managedSessionRestoreOptions);
-      });
-    }
-
-    const terminateChild = (reason: "abort" | "timeout") => {
-      if (settled) return;
-      if (reason === "abort") {
-        aborted = true;
-      } else {
-        timedOut = true;
-      }
-      terminateSpawnedChild(child, "SIGTERM");
-      killTimer = setTimeout(() => {
-        terminateSpawnedChild(child, "SIGKILL");
-      }, 2_000);
-    };
-    const recordStdinError = (cause: unknown) => {
-      const stdinError = cause instanceof Error ? cause : new Error(String(cause));
-      // SAFETY: Node stream errors extend Error with an optional errno code.
-      const errorCode = (stdinError as NodeJS.ErrnoException).code;
-      if (errorCode === "EPIPE" || errorCode === "EOF" || errorCode === "ERR_STREAM_DESTROYED") {
-        return;
-      }
-      if (!spawnError) {
-        spawnError = stdinError;
-      }
-    };
-    const writeChildStdin = () => {
-      if (aborted || signal?.aborted) {
-        child.stdin.destroy();
-        return;
-      }
-      try {
-        if (stdin) {
-          child.stdin.write(stdin);
-        }
-        child.stdin.end();
-      } catch (error) {
-        recordStdinError(error);
-        child.stdin.destroy();
-      }
-    };
-
-    child.stdin.on("error", recordStdinError);
-    child.once("error", (error) => {
-      spawnError = error instanceof Error ? error : new Error(String(error));
-      finish(
-        resolveSpawnedChildExitCode({
-          useExitFallback: false,
-          timedOut,
-          spawnError,
-        }),
-      );
-    });
-    completionWatcher = watchSpawnedChildCompletion(child, {
-      graceMs: EXIT_STDIO_GRACE_MS,
-      onComplete: finish,
-      getContext: () => ({ timedOut, spawnError }),
-    });
-    child.stdout.on("data", (chunk: Buffer | string) => {
-      queueStdoutChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    });
-    child.stderr.on("data", (chunk: Buffer | string) => {
-      stderr = appendTail(stderr, chunk.toString(), MAX_BUFFERED_STDERR_CHARS);
-    });
-
-    if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => terminateChild("timeout"), timeoutMs);
-      timeoutTimer.unref?.();
-    }
-
-    if (signal) {
-      abortListener = () => terminateChild("abort");
-      signal.addEventListener("abort", abortListener, { once: true });
-      if (signal.aborted) terminateChild("abort");
-    }
-
-    writeChildStdin();
+    new AgentBrowserChildRun(plan, child, resolve).start();
   });
+}
+
+export async function runAgentBrowserProcess(
+  options: AgentBrowserProcessOptions,
+): Promise<ProcessRunResult> {
+  const outcome = await planAgentBrowserProcess(options);
+  if ("result" in outcome) return outcome.result;
+  return spawnPlannedAgentBrowserProcess(outcome.spawnPlan);
 }

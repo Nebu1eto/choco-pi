@@ -11,6 +11,15 @@ import type { Backend } from "../src/background/contract.ts";
 import { CODEX_BACKEND_SETTING_ID, parseBackgroundSettings } from "../src/background/settings.ts";
 import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
 import type { CodexCompactionSnapshot } from "../src/ownership.ts";
+import { isFunction, readProperty, type RuntimeValue } from "../src/guards.ts";
+
+interface BackendsModule {
+  readonly resolveBackends: typeof resolveBackends;
+}
+
+function isBackendsModule(value: RuntimeValue): value is BackendsModule {
+  return isFunction(readProperty(value, "resolveBackends"));
+}
 
 const MODEL: Model<Api> = {
   id: "claude-haiku-5-5",
@@ -58,9 +67,8 @@ test("a second module copy resolves the text backend registered by the first", a
   const options = { createTextSummarizer: () => undefined };
 
   await resolveBackends(spec, options);
-  const copy: typeof import("../src/background-host/backends.ts") = await import(
-    `../src/background-host/backends.ts?copy=${Date.now()}`
-  );
+  const copy: unknown = await import(`../src/background-host/backends.ts?copy=${Date.now()}`);
+  if (!isBackendsModule(copy)) assert.fail("the module copy exports resolveBackends");
   const backends = await copy.resolveBackends(spec, options);
 
   assert.deepEqual(reports, []);
@@ -70,9 +78,9 @@ test("a second module copy resolves the text backend registered by the first", a
 function stubBackend(id: string): Backend {
   return {
     id,
-    capability: async () => ({ supported: false, reason: "unsupported" }),
+    capability: () => Promise.resolve({ supported: false, reason: "unsupported" }),
     isLegalCut: () => ({ legal: false, reason: "unsupported" }),
-    prepare: async () => ({ ok: false, reason: "unsupported", retryable: false }),
+    prepare: () => Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
   };
 }
 

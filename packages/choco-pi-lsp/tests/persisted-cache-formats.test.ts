@@ -132,7 +132,7 @@ test("cache meta: HEAD-format meta is fresh; wrong types are malformed", async (
 });
 
 test("advisory provenance: legacy or malformed records stay unknown, well-formed ones validate", async () => {
-  await withProject(async (cwd) => {
+  await withProject((cwd) => {
     const unknownResult = validateAdvisoryProvenance({ provenance: { revision: {} } }, cwd);
     assert.equal(unknownResult.status, "unknown");
     assert.deepEqual(unknownResult.reasons, ["malformed-or-legacy-provenance"]);
@@ -165,6 +165,7 @@ test("advisory provenance: legacy or malformed records stay unknown, well-formed
     assert.deepEqual(validateAdvisoryProvenance({ provenance: noFiles }, cwd).reasons, [
       "malformed-or-legacy-provenance",
     ]);
+    return Promise.resolve();
   });
 });
 

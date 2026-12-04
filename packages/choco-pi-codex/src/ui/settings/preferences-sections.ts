@@ -1,25 +1,40 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SettingItem } from "@earendil-works/pi-tui";
-import type { CodexConversionConfig } from "../../adapter/activation/config.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
+import type { SettingsValue } from "@choco-pi/shared/agent-settings";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import {
-  getCodexConversionConfigPath,
+  DEFAULT_CODEX_CONVERSION_CONFIG,
+  type CodexConversionConfig,
+} from "../../adapter/activation/config.ts";
+import {
+  describeGlobalCodexConversionSettings,
   getProjectCodexConversionConfigPath,
   hasFolderCodexConversionConfig,
   readCodexConversionConfig,
+  readGlobalCodexConversionSection,
   readLayeredCodexConversionConfig,
+  refreshCodexConversionConfig,
+  replaceGlobalCodexConversionSection,
   setProjectCodexCacheKeepalive,
+  writeProjectCodexConversionText,
   type CodexConversionConfigScope,
+  type CodexConversionConfigUpdate,
 } from "../../adapter/activation/config-store.ts";
-import type { ExecutionMode } from "../../adapter/activation/execution-mode.ts";
-import { buildConfigSettings, type ConfigSetting } from "./config-items.ts";
+import {
+  captureSessionOwner,
+  ownsSession,
+  type SessionOwner,
+  withLiveCtx,
+} from "../../extension/live-context.ts";
+import { buildConfigSettings, type ConfigSetting, executionModeSetting } from "./config-items.ts";
 
 export const CODEX_PREFERENCES_PROVIDER_SYMBOL = Symbol.for("choco-pi.codex-preferences-provider");
 export const CODEX_SECTION_ID = "codex";
 export const CODEX_OUTCOME_PREFIX = "codex:";
 export const CODEX_EDIT_CONFIG_OUTCOME = `${CODEX_OUTCOME_PREFIX}edit-config`;
 
-const EXECUTION_MODE_ITEM_ID = "executionMode";
 const OPEN_LABEL = "Open";
 
 export type CodexSectionChange =
@@ -47,8 +62,8 @@ export interface CodexPreferencesDeps {
   saveAndApply: (
     ctx: ExtensionContext,
     scope: CodexConversionConfigScope,
-    nextConfig: CodexConversionConfig,
-  ) => boolean;
+    update: CodexConversionConfigUpdate,
+  ) => Promise<boolean>;
   applyEffectiveConfig: (ctx: ExtensionContext, previousConfig: CodexConversionConfig) => void;
   getRunningConfig: () => CodexConversionConfig;
 }
@@ -72,54 +87,85 @@ function withInPlaceEditor(setting: ConfigSetting, path: string): ConfigSetting 
   };
 }
 
+function preferencesScope(ctx: ExtensionContext): CodexConversionConfigScope {
+  return hasFolderCodexConversionConfig(ctx.cwd, ctx.isProjectTrusted()) ? "folder" : "global";
+}
+
+function readScopeDraft(
+  ctx: ExtensionContext,
+  deps: CodexPreferencesDeps,
+  scope: CodexConversionConfigScope,
+): CodexConversionConfig {
+  const selected =
+    scope === "folder"
+      ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
+      : readCodexConversionConfig();
+  return {
+    ...selected,
+    openai: {
+      ...selected.openai,
+      cacheKeepalive: deps.effectiveConfig(ctx).openai.cacheKeepalive,
+    },
+  };
+}
+
+function withCacheKeepalive(enabled: boolean): CodexConversionConfigUpdate {
+  return (config) => ({ ...config, openai: { ...config.openai, cacheKeepalive: enabled } });
+}
+
+async function saveProjectCacheKeepalive(
+  ctx: ExtensionContext,
+  deps: CodexPreferencesDeps,
+  enabled: boolean,
+): Promise<boolean> {
+  const owner = captureSessionOwner(ctx);
+  const result = await setProjectCodexCacheKeepalive(ctx.cwd, ctx.isProjectTrusted(), enabled);
+  if (!ownsSession(owner)) return false;
+  if (!result.ok) {
+    ctx.ui.notify(`Failed to save project cache keepalive: ${result.error}`, "error");
+    return false;
+  }
+  deps.applyEffectiveConfig(ctx, deps.getRunningConfig());
+  return true;
+}
+
+function reportUnsavedChange(ctx: ExtensionContext, message: string): void {
+  withLiveCtx(() => {
+    ctx.ui.notify(`Codex settings were not saved: ${message}`, "error");
+  });
+}
+
 export function buildCodexPreferencesSections(
   ctx: ExtensionContext,
   deps: CodexPreferencesDeps,
 ): CodexPreferencesSection[] {
-  const scope: CodexConversionConfigScope = hasFolderCodexConversionConfig(
-    ctx.cwd,
-    ctx.isProjectTrusted(),
-  )
-    ? "folder"
-    : "global";
+  const scope = preferencesScope(ctx);
+  const pending = new Set<CodexConversionConfigUpdate>();
+  void refreshCodexConversionConfig();
 
   const scopePath = (): string =>
     scope === "folder"
       ? getProjectCodexConversionConfigPath(ctx.cwd)
-      : getCodexConversionConfigPath();
+      : describeGlobalCodexConversionSettings();
 
-  const readDraft = (): CodexConversionConfig => {
-    const selected =
-      scope === "folder"
-        ? readLayeredCodexConversionConfig({ cwd: ctx.cwd, projectTrusted: true })
-        : readCodexConversionConfig();
-    return {
-      ...selected,
-      openai: {
-        ...selected.openai,
-        cacheKeepalive: deps.effectiveConfig(ctx).openai.cacheKeepalive,
+  const readDraft = (): CodexConversionConfig =>
+    [...pending].reduce((config, update) => update(config), readScopeDraft(ctx, deps, scope));
+
+  const trackPending = (update: CodexConversionConfigUpdate, saved: Promise<boolean>): void => {
+    pending.add(update);
+    void saved.then(
+      () => pending.delete(update),
+      (cause: unknown) => {
+        pending.delete(update);
+        reportUnsavedChange(ctx, errorMessage(cause));
       },
-    };
+    );
   };
 
-  let draft = readDraft();
-
-  const buildSettings = (): ConfigSetting[] => {
+  const buildSettings = (draft: CodexConversionConfig): ConfigSetting[] => {
     const theme = ctx.ui.theme;
     return [
-      {
-        item: {
-          id: EXECUTION_MODE_ITEM_ID,
-          label: "Execution mode",
-          currentValue: draft.executionMode,
-          values: ["normal", "code"],
-        },
-        update: (value: string, current: CodexConversionConfig) => ({
-          ...current,
-          // SAFETY: This selector emits only the adjacent "normal" and "code" values.
-          executionMode: value as ExecutionMode,
-        }),
-      },
+      executionModeSetting(draft),
       ...buildConfigSettings("adapter", draft, theme, scopePath()).map((setting) =>
         setting.action === "edit-config" ? withInPlaceEditor(setting, scopePath()) : setting,
       ),
@@ -130,86 +176,125 @@ export function buildCodexPreferencesSections(
   };
 
   const handleChange = (id: string, newValue: string): CodexSectionChange => {
-    const definition = buildSettings().find(({ item }) => item.id === id);
+    const definition = buildSettings(readDraft()).find(({ item }) => item.id === id);
     if (definition?.action === "edit-config") {
       return { kind: "outcome", outcome: CODEX_EDIT_CONFIG_OUTCOME };
     }
     if (definition?.action === "project-cache-keepalive") {
-      const previousConfig = deps.getRunningConfig();
-      const result = setProjectCodexCacheKeepalive(
-        ctx.cwd,
-        ctx.isProjectTrusted(),
-        newValue === "on",
-      );
-      if (result.ok) deps.applyEffectiveConfig(ctx, previousConfig);
-      else ctx.ui.notify(`Failed to save project cache keepalive: ${result.error}`, "error");
-      draft = readDraft();
+      const enabled = newValue === "on";
+      trackPending(withCacheKeepalive(enabled), saveProjectCacheKeepalive(ctx, deps, enabled));
       return { kind: "rebuild" };
     }
-    if (!definition?.update) return { kind: "update" };
-
-    const nextConfig = definition.update(newValue, draft);
-    deps.saveAndApply(ctx, scope, nextConfig);
-    draft = readDraft();
+    const apply = definition?.update;
+    if (!apply) return { kind: "update" };
+    const update: CodexConversionConfigUpdate = (config) => apply(newValue, config);
+    trackPending(update, deps.saveAndApply(ctx, scope, update));
     return { kind: "rebuild" };
   };
 
-  const rows = (): SettingItem[] => {
-    draft = readDraft();
-    return buildSettings()
+  const rows = (): SettingItem[] =>
+    buildSettings(readDraft())
       .map(({ item }) => item)
       .filter((item) => !SCREEN_HEADER_ROW_IDS.has(item.id));
-  };
 
   return [{ id: CODEX_SECTION_ID, label: "Codex", buildItems: rows, handleChange }];
+}
+
+function parseEditedSettings(
+  ctx: ExtensionContext,
+  edited: string,
+): { value: SettingsValue } | undefined {
+  try {
+    return { value: parseJsonValue(edited) };
+  } catch (error) {
+    ctx.ui.notify(
+      `Codex settings not saved, the document is not valid JSON: ${errorMessage(error)}`,
+      "error",
+    );
+    return undefined;
+  }
+}
+
+async function editDocument(
+  owner: SessionOwner,
+  title: string,
+  current: string,
+): Promise<{ text: string; value: SettingsValue } | undefined> {
+  const { ctx } = owner;
+  const edited = await ctx.ui.editor(title, current);
+  if (!ownsSession(owner)) return undefined;
+  if (edited === undefined) {
+    ctx.ui.notify("Codex settings unchanged (edit canceled)", "info");
+    return undefined;
+  }
+  const parsed = parseEditedSettings(ctx, edited);
+  return parsed ? { text: edited, value: parsed.value } : undefined;
+}
+
+function applySavedEdit(owner: SessionOwner, deps: CodexPreferencesDeps): void {
+  deps.applyEffectiveConfig(owner.ctx, deps.getRunningConfig());
+  owner.ctx.ui.notify("Codex settings saved", "info");
+}
+
+async function runGlobalEditConfigOutcome(
+  owner: SessionOwner,
+  deps: CodexPreferencesDeps,
+): Promise<void> {
+  await refreshCodexConversionConfig();
+  if (!ownsSession(owner)) return;
+  const location = describeGlobalCodexConversionSettings();
+  const current = readGlobalCodexConversionSection() ?? readCodexConversionConfig();
+  const edited = await editDocument(
+    owner,
+    `Codex settings (${location})`,
+    `${JSON.stringify(current, null, 2)}\n`,
+  );
+  if (!edited) return;
+  const commit = await replaceGlobalCodexConversionSection(edited.value);
+  if (!ownsSession(owner)) return;
+  if (!commit.ok) {
+    owner.ctx.ui.notify(`Could not write ${location}: ${commit.error}`, "error");
+    return;
+  }
+  applySavedEdit(owner, deps);
+}
+
+async function readFolderDocumentText(filePath: string): Promise<string> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch {
+    return `${JSON.stringify(DEFAULT_CODEX_CONVERSION_CONFIG, null, 2)}\n`;
+  }
+}
+
+async function runFolderEditConfigOutcome(
+  owner: SessionOwner,
+  deps: CodexPreferencesDeps,
+): Promise<void> {
+  const filePath = getProjectCodexConversionConfigPath(owner.ctx.cwd);
+  const current = await readFolderDocumentText(filePath);
+  if (!ownsSession(owner)) return;
+  const edited = await editDocument(owner, `Codex settings (${filePath})`, current);
+  if (!edited) return;
+  const written = await writeProjectCodexConversionText(filePath, edited.text);
+  if (!ownsSession(owner)) return;
+  if (!written.ok) {
+    owner.ctx.ui.notify(`Could not write ${filePath}: ${written.error}`, "error");
+    return;
+  }
+  applySavedEdit(owner, deps);
 }
 
 async function runEditConfigOutcome(
   ctx: ExtensionContext,
   deps: CodexPreferencesDeps,
 ): Promise<void> {
-  const scope: CodexConversionConfigScope = hasFolderCodexConversionConfig(
-    ctx.cwd,
-    ctx.isProjectTrusted(),
-  )
-    ? "folder"
-    : "global";
-  const filePath =
-    scope === "folder"
-      ? getProjectCodexConversionConfigPath(ctx.cwd)
-      : getCodexConversionConfigPath();
-  let current: string;
-  try {
-    current = readFileSync(filePath, "utf8");
-  } catch {
-    current = `${JSON.stringify(readCodexConversionConfig(filePath), null, 2)}\n`;
-  }
-  const edited = await ctx.ui.editor(`Codex settings (${filePath})`, current);
-  if (edited === undefined) {
-    ctx.ui.notify("Codex settings unchanged (edit canceled)", "info");
+  const owner = captureSessionOwner(ctx);
+  if (hasFolderCodexConversionConfig(ctx.cwd, ctx.isProjectTrusted())) {
+    await runFolderEditConfigOutcome(owner, deps);
     return;
   }
-  try {
-    JSON.parse(edited);
-  } catch (error) {
-    ctx.ui.notify(
-      `Codex settings not saved, the document is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      "error",
-    );
-    return;
-  }
-  try {
-    writeFileSync(filePath, edited.endsWith("\n") ? edited : `${edited}\n`, "utf8");
-  } catch (error) {
-    ctx.ui.notify(
-      `Could not write ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-      "error",
-    );
-    return;
-  }
-  if (deps.saveAndApply(ctx, scope, readCodexConversionConfig(filePath))) {
-    ctx.ui.notify("Codex settings saved", "info");
-  }
+  await runGlobalEditConfigOutcome(owner, deps);
 }
 
 export function registerCodexPreferencesProvider(deps: CodexPreferencesDeps): void {

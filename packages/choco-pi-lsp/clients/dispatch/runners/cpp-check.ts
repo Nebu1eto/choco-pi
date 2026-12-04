@@ -105,8 +105,8 @@ async function resolveCompiler(absPath: string, cwd: string): Promise<CompilerSp
 function parseGccLikeOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(
-      /^(.*?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s+(.+)$/i,
+    const match = /^(.*?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s+(.+)$/i.exec(
+      line,
     );
     if (!match) continue;
     const [, sourcePath, lineStr, colStr, severityLabel, message] = match;
@@ -134,9 +134,8 @@ function parseGccLikeOutput(raw: string, filePath: string): Diagnostic[] {
 function parseMsvcOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(
-      /^(.*)\((\d+)(?:,(\d+))?\):\s*(fatal error|error|warning)\s+([A-Z]+\d+):\s+(.+)$/i,
-    );
+    const match =
+      /^(.*)\((\d+)(?:,(\d+))?\):\s*(fatal error|error|warning)\s+([A-Z]+\d+):\s+(.+)$/i.exec(line);
     if (!match) continue;
     const [, sourcePath, lineStr, colStr, severityLabel, rule, message] = match;
     const resolvedSource = path.resolve(sourcePath.trim());

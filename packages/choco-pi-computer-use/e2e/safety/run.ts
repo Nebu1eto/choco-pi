@@ -1,10 +1,10 @@
-import { access, mkdir, realpath, writeFile } from "node:fs/promises";
-import { arch } from "node:os";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { JsonObject } from "../../src/json.ts";
+import { jsonText, type JsonObject } from "../../src/json.ts";
 import { unregisterFixture } from "../desktop.ts";
 import { buildFixture, fixtureApps, type FixtureBuild } from "../fixture/build.ts";
-import { command, socketBusy } from "../preflight.ts";
+import { command } from "../preflight.ts";
+import { preflightProblemText, runnerPreflight } from "./runner-checks.ts";
 import { FixtureSet, frontApp, sweepFixtureProcesses, type FrontApp } from "./fixtures.ts";
 import { GuardProxy } from "./guard-proxy.ts";
 import {
@@ -14,7 +14,7 @@ import {
   type Scenario,
   type ScenarioContext,
 } from "./scenarios.ts";
-import { isMainHelper, runOutcome, type Score, type Verdict } from "./score.ts";
+import { runOutcome, type Score, type Verdict } from "./score.ts";
 import { loadTsLayer, type TsLayer } from "./ts-layer.ts";
 import { RequestLog, Wire } from "./wire.ts";
 
@@ -59,15 +59,6 @@ function parse(argv: string[]): Options {
   };
 }
 
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 interface Entry {
   id: string;
   layer: string;
@@ -92,7 +83,9 @@ function withTimeout<T>(work: Promise<T>, ms: number, controller: AbortControlle
       reject(new Error(`scenario timed out after ${ms} ms`));
     }, ms);
   });
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([work, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 interface RunState {
@@ -103,15 +96,13 @@ interface RunState {
   ts: () => Promise<TsLayer>;
 }
 
-async function runScenario(state: RunState, scenario: Scenario): Promise<Entry> {
-  const started = Date.now();
-  const dir = join(state.options.out, scenario.id);
-  await mkdir(dir);
-  const log = new RequestLog(join(dir, "requests.jsonl"));
-  state.guard.log = log;
-  const fixtures = new FixtureSet(join(dir, "fixture"), state.build);
-  await fixtures.prepare();
-  const ctx: ScenarioContext = {
+function scenarioContext(
+  state: RunState,
+  scenario: Scenario,
+  fixtures: FixtureSet,
+  log: RequestLog,
+): ScenarioContext {
+  return {
     id: scenario.id,
     fixtures,
     wire: new Wire(state.options.helperSocket, log),
@@ -122,6 +113,82 @@ async function runScenario(state: RunState, scenario: Scenario): Promise<Entry> 
     window: { from: 0, to: 0 },
     usedTs: false,
   };
+}
+
+async function releaseScenario(
+  state: RunState,
+  ctx: ScenarioContext,
+  log: RequestLog,
+  cleanup: string[],
+): Promise<void> {
+  if (ctx.usedTs) {
+    const ts = await state.ts().catch(() => undefined);
+    await ts?.reset();
+  }
+  await ctx.wire
+    .send("release", { session: { ...ctx.wire.session } }, { timeoutMs: 2_000 })
+    .catch(() => undefined);
+  cleanup.push(...(await ctx.fixtures.quitAll()));
+  await log.flush();
+}
+
+function finalScore(score: Score, forbidden: JsonObject[], cleanup: string[]): Score {
+  let final = score;
+  if (forbidden.length > 0 && !final.verdict.startsWith("BLOCKED"))
+    final = {
+      ...final,
+      verdict: `BLOCKED(ts_requested_forbidden: ${forbidden.map((row) => jsonText(row.cmd)).join(",")})`,
+    };
+  if (cleanup.length > 0 && final.verdict !== "FAIL" && !final.verdict.startsWith("BLOCKED"))
+    final = {
+      ...final,
+      verdict: "FAIL",
+      failures: [...final.failures, ...cleanup.map((defect) => `HARNESS_DEFECT(${defect})`)],
+    };
+  return final;
+}
+
+interface ScenarioRecord {
+  scenario: Scenario;
+  ctx: ScenarioContext;
+  score: Score;
+  diagnostics: JsonObject | null;
+  log: RequestLog;
+  started: number;
+  cleanup: string[];
+}
+
+function entryOf(record: ScenarioRecord): Entry {
+  const { scenario, ctx, score } = record;
+  const fixtureLogs: Record<string, string> = {};
+  for (const instance of ctx.fixtures.instances.values())
+    fixtureLogs[instance.label] = instance.log;
+  return {
+    id: scenario.id,
+    layer: scenario.layer,
+    asserts: scenario.asserts,
+    verdict: score.verdict,
+    firstFailure: score.failures[0] ?? null,
+    failures: score.failures,
+    answers: ctx.answers,
+    notes: { ...ctx.notes, ...score.notes },
+    diagnostics: record.diagnostics,
+    logs: { requests: record.log.path, fixtures: fixtureLogs },
+    window: ctx.window.from ? { ...ctx.window } : null,
+    durationMs: Date.now() - record.started,
+    cleanup: record.cleanup,
+  };
+}
+
+async function runScenario(state: RunState, scenario: Scenario): Promise<Entry> {
+  const started = Date.now();
+  const dir = join(state.options.out, scenario.id);
+  await mkdir(dir);
+  const log = new RequestLog(join(dir, "requests.jsonl"));
+  state.guard.log = log;
+  const fixtures = new FixtureSet(join(dir, "fixture"), state.build);
+  await fixtures.prepare();
+  const ctx = scenarioContext(state, scenario, fixtures, log);
   let score: Score;
   let diagnostics: JsonObject | null = null;
   const cleanup: string[] = [];
@@ -134,52 +201,16 @@ async function runScenario(state: RunState, scenario: Scenario): Promise<Entry> 
     ctx.signal = controller.signal;
     score = await withTimeout(scenario.run(ctx), scenario.timeoutMs, controller);
   } catch (error) {
-    if (error instanceof Blocked)
-      score = { verdict: `BLOCKED(${error.reason})`, failures: [], notes: {} };
-    else {
-      const message = error instanceof Error ? error.message : String(error);
-      score = { verdict: "FAIL", failures: [`harness: ${message}`], notes: {} };
-    }
+    const message = error instanceof Error ? error.message : String(error);
+    score =
+      error instanceof Blocked
+        ? { verdict: `BLOCKED(${error.reason})`, failures: [], notes: {} }
+        : { verdict: "FAIL", failures: [`harness: ${message}`], notes: {} };
   } finally {
-    if (ctx.usedTs) {
-      const ts = await state.ts().catch(() => undefined);
-      await ts?.reset();
-    }
-    await ctx.wire
-      .send("release", { session: { ...ctx.wire.session } }, { timeoutMs: 2_000 })
-      .catch(() => undefined);
-    cleanup.push(...(await fixtures.quitAll()));
-    await log.flush();
+    await releaseScenario(state, ctx, log, cleanup);
   }
-  const forbidden = state.guard.blocked.slice(blockedBefore);
-  if (forbidden.length > 0 && !score.verdict.startsWith("BLOCKED"))
-    score = {
-      ...score,
-      verdict: `BLOCKED(ts_requested_forbidden: ${forbidden.map((row) => String(row.cmd)).join(",")})`,
-    };
-  if (cleanup.length > 0 && score.verdict !== "FAIL" && !score.verdict.startsWith("BLOCKED"))
-    score = {
-      ...score,
-      verdict: "FAIL",
-      failures: [...score.failures, ...cleanup.map((defect) => `HARNESS_DEFECT(${defect})`)],
-    };
-  const fixtureLogs: Record<string, string> = {};
-  for (const instance of fixtures.instances.values()) fixtureLogs[instance.label] = instance.log;
-  return {
-    id: scenario.id,
-    layer: scenario.layer,
-    asserts: scenario.asserts,
-    verdict: score.verdict,
-    firstFailure: score.failures[0] ?? null,
-    failures: score.failures,
-    answers: ctx.answers,
-    notes: { ...ctx.notes, ...score.notes },
-    diagnostics,
-    logs: { requests: log.path, fixtures: fixtureLogs },
-    window: ctx.window.from ? { ...ctx.window } : null,
-    durationMs: Date.now() - started,
-    cleanup,
-  };
+  score = finalScore(score, state.guard.blocked.slice(blockedBefore), cleanup);
+  return entryOf({ scenario, ctx, score, diagnostics, log, started, cleanup });
 }
 
 async function reactivate(front: FrontApp | undefined): Promise<string> {
@@ -195,6 +226,72 @@ async function reactivate(front: FrontApp | undefined): Promise<string> {
     : `open -b ${bundleId} failed: ${opened.stderr.trim()}`;
 }
 
+async function startupProblem(options: Options, summaryPath: string): Promise<string | undefined> {
+  const failure = await runnerPreflight(options, summaryPath);
+  return failure ? preflightProblemText(failure, "the safety harness") : undefined;
+}
+
+interface SummaryInputs {
+  options: Options;
+  proxySocket: string;
+  build: FixtureBuild;
+  frontBefore: FrontApp | undefined;
+  entries: Entry[];
+  startedAt: number;
+}
+
+function summaryText(inputs: SummaryInputs, status: string, extra: JsonObject = {}): string {
+  const { options } = inputs;
+  return `${JSON.stringify(
+    {
+      status,
+      startedAt: new Date(inputs.startedAt).toISOString(),
+      helper: {
+        app: options.helperApp,
+        socket: options.helperSocket,
+        tsProxySocket: inputs.proxySocket,
+      },
+      fixture: { hash: inputs.build.hash, dir: inputs.build.dir },
+      frontBefore: inputs.frontBefore ?? null,
+      filters: { scenarios: options.ids },
+      scenarios: inputs.entries,
+      ...extra,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+function lazyTsLayer(options: Options, proxySocket: string): () => Promise<TsLayer> {
+  let tsPromise: Promise<TsLayer> | undefined;
+  return (): Promise<TsLayer> => {
+    tsPromise ??= loadTsLayer({
+      socket: proxySocket,
+      helperApp: options.helperApp,
+      foregroundGrant: fixtureApps.target.bundleId,
+      agentDir: join(options.out, "ts-agent"),
+      cwd: join(options.out, "ts-project"),
+    });
+    return tsPromise;
+  };
+}
+
+async function runSelected(
+  state: RunState,
+  inputs: SummaryInputs,
+  summaryPath: string,
+): Promise<void> {
+  const { options } = state;
+  for (const scenario of scenarios.filter((candidate) => options.ids.includes(candidate.id))) {
+    const entry = await runScenario(state, scenario);
+    inputs.entries.push(entry);
+    console.log(
+      `safety ${entry.id} ${entry.verdict}${entry.firstFailure ? ` -- ${entry.firstFailure}` : ""}`,
+    );
+    await writeFile(summaryPath, summaryText(inputs, "running"));
+  }
+}
+
 async function main(): Promise<number> {
   let options: Options;
   try {
@@ -203,21 +300,10 @@ async function main(): Promise<number> {
     console.error(`ARGUMENT ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
-  if (isMainHelper(options.helperApp, options.helperSocket)) {
-    console.error("HELPER_IS_MAIN the safety harness must not use the main helper app or socket");
-    return 2;
-  }
-  if (process.platform !== "darwin" || arch() !== "arm64") {
-    console.error(`ARCH_UNSUPPORTED ${process.platform}/${arch()}`);
-    return 2;
-  }
   const summaryPath = join(options.out, "summary.json");
-  if (await exists(summaryPath)) {
-    console.error(`OUT_NOT_FRESH ${summaryPath} exists; choose a new --out`);
-    return 2;
-  }
-  if (!(await socketBusy(options.helperSocket))) {
-    console.error(`HELPER_SOCKET no daemon listening at ${options.helperSocket}`);
+  const problem = await startupProblem(options, summaryPath);
+  if (problem) {
+    console.error(problem);
     return 2;
   }
   await mkdir(options.out, { recursive: true });
@@ -231,51 +317,21 @@ async function main(): Promise<number> {
   const build = await buildFixture(join(options.out, "fixture-build"));
   const guard = new GuardProxy(proxySocket, options.helperSocket);
   await guard.start();
-  let tsPromise: Promise<TsLayer> | undefined;
-  const ts = (): Promise<TsLayer> => {
-    tsPromise ??= loadTsLayer({
-      socket: proxySocket,
-      helperApp: options.helperApp,
-      foregroundGrant: fixtureApps.target.bundleId,
-      agentDir: join(options.out, "ts-agent"),
-      cwd: join(options.out, "ts-project"),
-    });
-    return tsPromise;
-  };
+  const ts = lazyTsLayer(options, proxySocket);
   const state: RunState = { options, helperAppReal, build, guard, ts };
-  const entries: Entry[] = [];
-  const summary = (status: string, extra: JsonObject = {}): string =>
-    `${JSON.stringify(
-      {
-        status,
-        startedAt: new Date(startedAt).toISOString(),
-        helper: {
-          app: options.helperApp,
-          socket: options.helperSocket,
-          tsProxySocket: proxySocket,
-        },
-        fixture: { hash: build.hash, dir: build.dir },
-        frontBefore: frontBefore ?? null,
-        filters: { scenarios: options.ids },
-        scenarios: entries,
-        ...extra,
-      },
-      null,
-      2,
-    )}\n`;
-  const startedAt = Date.now();
+  const inputs: SummaryInputs = {
+    options,
+    proxySocket,
+    build,
+    frontBefore,
+    entries: [],
+    startedAt: Date.now(),
+  };
   let status = "complete";
   let restoredFront = "";
   let swept: number[] = [];
   try {
-    for (const scenario of scenarios.filter((candidate) => options.ids.includes(candidate.id))) {
-      const entry = await runScenario(state, scenario);
-      entries.push(entry);
-      console.log(
-        `safety ${entry.id} ${entry.verdict}${entry.firstFailure ? ` -- ${entry.firstFailure}` : ""}`,
-      );
-      await writeFile(summaryPath, summary("running"));
-    }
+    await runSelected(state, inputs, summaryPath);
   } catch (error) {
     status = `ABORTED(${error instanceof Error ? error.message : String(error)})`;
   } finally {
@@ -283,16 +339,16 @@ async function main(): Promise<number> {
     swept = await sweepFixtureProcesses(build);
     await unregisterFixture(build).catch(() => undefined);
     restoredFront = await reactivate(frontBefore).catch(
-      (error: Error) => `failed: ${error.message}`,
+      (cause: unknown) => `failed: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
   const outcome = runOutcome(
-    entries.map((entry) => entry.verdict),
+    inputs.entries.map((entry) => entry.verdict),
     status === "complete",
   );
   await writeFile(
     summaryPath,
-    summary(status, {
+    summaryText(inputs, status, {
       finishedAt: new Date().toISOString(),
       sweptFixturePids: swept,
       frontRestore: restoredFront,

@@ -58,9 +58,9 @@ test("file cache coalesces loads and refreshes after its TTL", async () => {
   const cache = new IgnoreAwareFileCache(
     "/repo",
     5,
-    async () => {
+    () => {
       loads++;
-      return [`file-${loads}.ts`];
+      return Promise.resolve([`file-${loads}.ts`]);
     },
     () => now,
   );
@@ -91,10 +91,10 @@ test("rg file loader honors ignore files", async () => {
 
 const slashOnlyBase = (): AutocompleteProvider => ({
   triggerCharacters: ["/"],
-  async getSuggestions(lines, cursorLine, cursorCol) {
+  getSuggestions(lines, cursorLine, cursorCol) {
     const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
-    if (/@(?:"[^"]*|[^\s@]*)$/u.test(before)) return null;
-    return { prefix: "/", items: [{ value: "/help", label: "/help" }] };
+    if (/@(?:"[^"]*|[^\s@]*)$/u.test(before)) return Promise.resolve(null);
+    return Promise.resolve({ prefix: "/", items: [{ value: "/help", label: "/help" }] });
   },
   applyCompletion(lines, cursorLine, cursorCol) {
     return { lines, cursorLine, cursorCol };
@@ -111,10 +111,9 @@ test("provider owns @ mentions and delegates slash completion", async () => {
       return base.getSuggestions(lines, cursorLine, cursorCol, options);
     },
   };
-  const cache = new IgnoreAwareFileCache("/repo", 1_000, async () => [
-    "concept.frame.ts",
-    "notes.md",
-  ]);
+  const cache = new IgnoreAwareFileCache("/repo", 1_000, () =>
+    Promise.resolve(["concept.frame.ts", "notes.md"]),
+  );
   const provider = new FuzzyFileMentionProvider(countingBase, cache, () => true);
   const signal = new AbortController().signal;
 
@@ -132,23 +131,22 @@ test("provider owns @ mentions and delegates slash completion", async () => {
 
 test("mention contexts merge base rows such as agent mentions", async () => {
   const base: AutocompleteProvider = {
-    async getSuggestions(lines, cursorLine, cursorCol) {
+    getSuggestions(lines, cursorLine, cursorCol) {
       const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
-      const match = before.match(/@(?:"[^"]*|[^\s@]*)$/u);
-      if (!match) return null;
-      return {
+      const match = /@(?:"[^"]*|[^\s@]*)$/u.exec(before);
+      if (!match) return Promise.resolve(null);
+      return Promise.resolve({
         prefix: match[0],
         items: [{ value: "@reviewer", label: "reviewer agent", description: "agent" }],
-      };
+      });
     },
     applyCompletion(lines, cursorLine, cursorCol) {
       return { lines, cursorLine, cursorCol };
     },
   };
-  const cache = new IgnoreAwareFileCache("/repo", 1_000, async () => [
-    "concept.frame.ts",
-    "notes.md",
-  ]);
+  const cache = new IgnoreAwareFileCache("/repo", 1_000, () =>
+    Promise.resolve(["concept.frame.ts", "notes.md"]),
+  );
   const provider = new FuzzyFileMentionProvider(base, cache, () => true);
   const signal = new AbortController().signal;
   const suggestions = await provider.getSuggestions(["ask @conceptframe"], 0, 18, { signal });

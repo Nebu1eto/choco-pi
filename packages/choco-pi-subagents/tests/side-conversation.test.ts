@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type {
   Api,
   AssistantMessage,
@@ -29,7 +29,12 @@ import {
   SIDE_CHAT_TYPE,
   SideConversationController,
 } from "../src/ui/side-conversation.ts";
-import { createSdkFixture } from "./sdk-fixture.ts";
+import { createSdkFixture, makeExtensionContext, modellessHost } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { makeTui, testModel } from "../../../tests/helpers/host-fixtures.ts";
+import type { TUI } from "@earendil-works/pi-tui";
+import type { ViewerKeybindings } from "../src/ui/viewer-keys.ts";
+import { ConversationViewer } from "../src/ui/conversation-viewer.ts";
 
 initTheme("dark", false);
 
@@ -37,11 +42,6 @@ const theme = {
   fg: (_color: string, text: string) => text,
   bold: (text: string) => text,
 };
-
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the named slice exercised by its subject.
-  return fixture as T;
-}
 
 function makeUserMessage(content: string): UserMessage {
   return { role: "user", content, timestamp: Date.now() };
@@ -72,7 +72,7 @@ function makeAssistantMessage(
 
 type MainContextFixture = ExtensionContext & { sessionManager: SessionManager };
 
-function makeMainContext(): MainContextFixture {
+function makeMainContext(base: ExtensionContext): MainContextFixture {
   const sessionManager = SessionManager.inMemory("/project");
   sessionManager.appendThinkingLevelChange("high");
   sessionManager.appendModelChange("openai", "main-model");
@@ -99,37 +99,40 @@ function makeMainContext(): MainContextFixture {
     makeAssistantMessage([{ type: "text", text: "The workflow cancel path is under review." }]),
   );
 
-  const context: Partial<MainContextFixture> = {
+  const context = makeExtensionContext(base, {
     cwd: "/project",
-    sessionManager,
-    model: partialFixture<NonNullable<ExtensionContext["model"]>>({
-      provider: "openai",
-      id: "main-model",
-    }),
+    model: testModel("openai", "main-model"),
     thinkingLevel: "high",
     getSystemPrompt: () => "You are the main choco-pi agent.",
-  };
-  // SAFETY: Fork capture reads only the context fields implemented by this fixture.
-  return context as MainContextFixture;
-}
-
-function makeSession(answer = "side answer") {
-  const listeners = new Set<AgentSessionEventListener>();
-  return partialFixture<AgentSession>({
-    messages: [
-      makeUserMessage("quick question"),
-      makeAssistantMessage([{ type: "text", text: answer }]),
-    ],
-    subscribe(listener: AgentSessionEventListener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
   });
+  return { ...context, sessionManager };
 }
 
-function makeRecord(session = makeSession()): AgentRecord {
+async function makeSession(t: TestContext, answer = "side answer"): Promise<AgentSession> {
+  const { session } = await modellessHost(t);
+  session.messages.push(
+    makeUserMessage("quick question"),
+    makeAssistantMessage([{ type: "text", text: answer }]),
+  );
+  const listeners = new Set<AgentSessionEventListener>();
+  session.subscribe = (listener: AgentSessionEventListener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  return session;
+}
+
+function sideManager(t: TestContext): AgentManager {
+  const manager = new AgentManager();
+  t.after(() => {
+    manager.dispose();
+  });
+  return manager;
+}
+
+function makeRecord(session: AgentSession): AgentRecord {
   return {
     id: "btw-1",
     type: "side-chat",
@@ -146,18 +149,27 @@ function makeRecord(session = makeSession()): AgentRecord {
   };
 }
 
+type OverlayComponent = { render(width: number): string[]; invalidate(): void; dispose?(): void };
+
 function overlayHarness(record: AgentRecord) {
-  let component: any;
+  let component: OverlayComponent | undefined;
   const notifications: string[] = [];
   const ui = {
     notify(message: string) {
       notifications.push(message);
     },
-    custom<T>(factory: any): Promise<T> {
+    custom<T>(
+      factory: (
+        tui: TUI,
+        overlayTheme: typeof theme,
+        keybindings: ViewerKeybindings,
+        done: (result: T) => void,
+      ) => OverlayComponent,
+    ): Promise<T> {
       return new Promise<T>((resolve) => {
-        component = factory({ terminal: { rows: 40 }, requestRender() {} }, theme, {}, (value: T) =>
-          resolve(value),
-        );
+        component = factory(makeTui(), theme, { matches: () => false }, (value: T) => {
+          resolve(value);
+        });
       });
     },
   };
@@ -165,6 +177,10 @@ function overlayHarness(record: AgentRecord) {
     ui,
     notifications,
     get component() {
+      assert.ok(
+        component instanceof ConversationViewer,
+        "the overlay renders a conversation viewer",
+      );
       return component;
     },
     record,
@@ -178,7 +194,8 @@ interface CapturedRunOptions {
   rootSessionId?: string;
 }
 
-test("side launch forks the main session state without a context preamble", () => {
+test("side launch forks the main session state without a context preamble", async (t) => {
+  const host = await modellessHost(t);
   const manager = new AgentManager();
   let capturedOptions: CapturedRunOptions | undefined;
   Reflect.set(
@@ -190,10 +207,9 @@ test("side launch forks the main session state without a context preamble", () =
   );
   const controller = new SideConversationController(manager);
 
-  const ctx = makeMainContext();
+  const ctx = makeMainContext(host.ctx);
   const question = "How does focus mode compose?";
-  // SAFETY: The stubbed startAgent path does not inspect the ExtensionAPI fixture.
-  const id = controller.launch({} as never, ctx, "general-purpose", question);
+  const id = controller.launch(host.pi, ctx, "general-purpose", question);
   const record = manager.getRecord(id);
 
   assert.equal(record?.sideConversation, true);
@@ -222,14 +238,15 @@ test("side launch forks the main session state without a context preamble", () =
   );
 
   // SAFETY: Captured launch options contain the two fields buildEffectivePrompt reads.
-  const effectivePrompt = buildEffectivePrompt(ctx, question, capturedOptions as never);
+  const effectivePrompt = buildEffectivePrompt(ctx, question, capturedOptions);
   assert.equal(effectivePrompt, question);
   assert.doesNotMatch(effectivePrompt, /# Parent Conversation Context/);
   manager.dispose();
 });
 
-test("capturing a main-session fork does not move or append to the main branch", () => {
-  const ctx = makeMainContext();
+test("capturing a main-session fork does not move or append to the main branch", async (t) => {
+  const { ctx: base } = await modellessHost(t);
+  const ctx = makeMainContext(base);
   const firstKeptEntryId = ctx.sessionManager
     .getBranch()
     .find((entry) => entry.type === "message")?.id;
@@ -248,18 +265,17 @@ test("capturing a main-session fork does not move or append to the main branch",
   assert.notDeepEqual(fork.sessionManager.getBranch(), parentBranch);
 });
 
-test("side overlay presents the answer and Esc dismisses without stopping the agent", async () => {
-  const record = makeRecord(makeSession("answer visible in overlay"));
+test("side overlay presents the answer and Esc dismisses without stopping the agent", async (t) => {
+  const record = makeRecord(await makeSession(t, "answer visible in overlay"));
   let abortCalls = 0;
-  const manager = partialFixture<AgentManager>({
-    getRecord: () => record,
-    steer: () => true,
-    resume: async () => record,
-    abort: () => {
-      abortCalls++;
-      return true;
-    },
-  });
+  const manager = sideManager(t);
+  manager.getRecord = () => record;
+  manager.steer = () => true;
+  manager.resume = () => promiseFrom(() => record);
+  manager.abort = () => {
+    abortCalls++;
+    return true;
+  };
   const harness = overlayHarness(record);
   const controller = new SideConversationController(manager);
   controller.setUICtx(harness.ui);
@@ -276,18 +292,17 @@ test("side overlay presents the answer and Esc dismisses without stopping the ag
   assert.equal(abortCalls, 0);
 });
 
-test("side overlay composer routes input to the side agent", () => {
-  const record = makeRecord();
+test("side overlay composer routes input to the side agent", async (t) => {
+  const record = makeRecord(await makeSession(t));
   const steers: Array<{ id: string; message: string }> = [];
   const events: Array<{ id: string; message: string }> = [];
-  const manager = partialFixture<AgentManager>({
-    getRecord: () => record,
-    steer(id: string, message: string) {
-      steers.push({ id, message });
-      return true;
-    },
-    resume: async () => record,
-  });
+  const manager = sideManager(t);
+  manager.getRecord = () => record;
+  manager.steer = (id: string, message: string) => {
+    steers.push({ id, message });
+    return true;
+  };
+  manager.resume = () => promiseFrom(() => record);
   const harness = overlayHarness(record);
   const controller = new SideConversationController(manager, {
     onSteered: (id, message) => events.push({ id, message }),
@@ -332,15 +347,18 @@ test("btw type resolution falls through to an available role when defaults are d
   }
 });
 
-test("without a terminal, BTW never opens an overlay and posts the answer as notices", () => {
-  const record = makeRecord(makeSession("rpc answer"));
-  const manager = partialFixture<AgentManager>({ getRecord: () => record });
+test("without a terminal, BTW never opens an overlay and posts the answer as notices", async (t) => {
+  const record = makeRecord(await makeSession(t, "rpc answer"));
+  const manager = sideManager(t);
+  manager.getRecord = () => record;
   const harness = overlayHarness(record);
   let customCalls = 0;
   const controller = new SideConversationController(manager);
   controller.setUICtx(
     {
-      notify: harness.ui.notify,
+      notify: (message) => {
+        harness.ui.notify(message);
+      },
       custom<T>(): Promise<T> {
         customCalls++;
         return Promise.reject(new Error("RPC has no terminal components"));
@@ -427,8 +445,18 @@ test("btw launches are named side-chat, then side-chat-2", async () => {
     agentTypes.registerAgents(new Map([[SIDE_CHAT_TYPE, sideChatConfig()]]));
     const resolved = resolveBtwType();
     assert.ok(resolved.ok);
-    const first = controller.launch(fixture.pi, makeMainContext(), resolved.type, "one?");
-    const second = controller.launch(fixture.pi, makeMainContext(), resolved.type, "two?");
+    const first = controller.launch(
+      fixture.pi,
+      makeMainContext(fixture.ctx),
+      resolved.type,
+      "one?",
+    );
+    const second = controller.launch(
+      fixture.pi,
+      makeMainContext(fixture.ctx),
+      resolved.type,
+      "two?",
+    );
     assert.equal(manager.getRecord(first)?.handle, "side-chat");
     assert.equal(manager.getRecord(second)?.handle, "side-chat-2");
     assert.equal(manager.getRecord(second)?.type, SIDE_CHAT_TYPE);

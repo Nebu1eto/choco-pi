@@ -23,6 +23,11 @@ function goalTransitionEffectKey(effect: GoalTransitionEffect): string {
       return `${effect.type}:${effect.reason}`;
     case "markContinuationQueued":
       return `${effect.type}:${effect.goalId}`;
+    case "clearActiveAccounting":
+    case "clearContinuation":
+    case "clearHostOverflowRecovery":
+    case "resetRecovery":
+    case "stopStatusRefresh":
     default:
       return effect.type;
   }

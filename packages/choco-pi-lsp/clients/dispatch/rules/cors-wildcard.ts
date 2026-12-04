@@ -8,7 +8,7 @@ export const corsWildcardRule: FactRule = {
     return /\.(tsx?|py|go)$/.test(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const content = store.getFileFact<string>(ctx.filePath, "file.content");
+    const content = store.getFileFact(ctx.filePath, "file.content");
     if (!content) return [];
     const diagnostics: Diagnostic[] = [];
 
@@ -19,7 +19,7 @@ export const corsWildcardRule: FactRule = {
       const isWildcard =
         (/["']Access-Control-Allow-Origin["']/.test(line) && /["']\*["']/.test(line)) ||
         /origin\s*:\s*["']\*["']/.test(line) ||
-        (/cors\s*\(/.test(line) && /\*/.test(line)) ||
+        (/cors\s*\(/.test(line) && line.includes("*")) ||
         /(?:allow_origins|origins)\s*=\s*["']\*["']/.test(line) ||
         /(?:allow_origins|origins)\s*=\s*[[(]["']\*["']/.test(line) ||
         /AllowAllOrigins\s*:\s*true/.test(line) ||

@@ -3,14 +3,9 @@ import { mkdir, readFile, readdir, realpath, rename, unlink, writeFile } from "n
 import { isAbsolute, join, normalize, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { compile, lit, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
-import {
-  type BoundaryValue,
-  errorCode,
-  isBoundaryRecord,
-  isNumber,
-  isString,
-} from "./runtime-values.ts";
+import { type BoundaryValue, errorCode } from "./runtime-values.ts";
 
 export const BRIDGE_VERSION = 1 as const;
 export const BRIDGE_DIRECTORY = join(getAgentDir(), "choco-pi", "session-bridge");
@@ -71,40 +66,40 @@ export async function writeJsonAtomic(path: string, value: BoundaryValue): Promi
 
 export async function readJson(path: string): Promise<BoundaryValue | undefined> {
   try {
-    const value: BoundaryValue = JSON.parse(await readFile(path, "utf8"));
+    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    const value: BoundaryValue = parsed;
     return value;
   } catch (error) {
-    // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
-    if (errorCode(error as BoundaryValue) === "ENOENT") return undefined;
+    if (errorCode(error) === "ENOENT") return undefined;
     throw error;
   }
 }
 
-function isThinkingLevel(value: BoundaryValue): value is ThinkingLevel {
-  return THINKING_LEVELS.some((level) => level === value);
-}
+const SESSION_ID_PATTERN = "^[A-Za-z0-9._-]{1,128}$";
+const OWNER_ID_PATTERN = "^[A-Za-z0-9-]{1,128}$";
+
+const LiveStateRecordSchema = obj(
+  {
+    version: lit(BRIDGE_VERSION),
+    sessionId: str({ pattern: SESSION_ID_PATTERN }),
+    sessionFile: str(),
+    cwd: str(),
+    pid: num(),
+    ownerId: str({ pattern: OWNER_ID_PATTERN }),
+    status: oneOf(["busy", "idle"]),
+    updatedAt: str(),
+    model: opt(str()),
+    effort: opt(oneOf(THINKING_LEVELS)),
+  },
+  { open: true },
+);
+const isLiveStateRecord = compile(LiveStateRecordSchema).check;
 
 export function parseLiveState(value: BoundaryValue): LiveSessionState | undefined {
-  if (!isBoundaryRecord(value) || value.version !== BRIDGE_VERSION) return undefined;
-  if (
-    !isString(value.sessionId) ||
-    !/^[A-Za-z0-9._-]{1,128}$/.test(value.sessionId) ||
-    !isString(value.sessionFile) ||
-    !isAbsolute(value.sessionFile) ||
-    !isString(value.cwd) ||
-    !isAbsolute(value.cwd) ||
-    !isNumber(value.pid) ||
-    !Number.isSafeInteger(value.pid) ||
-    value.pid <= 0 ||
-    !isString(value.ownerId) ||
-    !/^[A-Za-z0-9-]{1,128}$/.test(value.ownerId) ||
-    (value.status !== "busy" && value.status !== "idle") ||
-    !isString(value.updatedAt) ||
-    !Number.isFinite(Date.parse(value.updatedAt)) ||
-    (value.model !== undefined && !isString(value.model)) ||
-    (value.effort !== undefined && !isThinkingLevel(value.effort))
-  )
-    return undefined;
+  if (!isLiveStateRecord(value)) return undefined;
+  if (!isAbsolute(value.sessionFile) || !isAbsolute(value.cwd)) return undefined;
+  if (!Number.isSafeInteger(value.pid) || value.pid <= 0) return undefined;
+  if (!Number.isFinite(Date.parse(value.updatedAt))) return undefined;
   return {
     version: BRIDGE_VERSION,
     sessionId: value.sessionId,
@@ -125,6 +120,81 @@ export function isFresh(state: LiveSessionState | undefined): state is LiveSessi
   return Number.isFinite(updatedAt) && Date.now() - updatedAt <= HEARTBEAT_STALE_MS;
 }
 
+function liveStatePathIn(liveDirectory: string, sessionId: string, ownerId: string): string {
+  assertSessionId(sessionId);
+  assertOwnerId(ownerId);
+  return join(liveDirectory, `${sessionId}.${ownerId}.json`);
+}
+
+async function liveStateFiles(
+  liveDirectory: string,
+  include: (file: string) => boolean,
+): Promise<string[] | undefined> {
+  try {
+    return (await readdir(liveDirectory)).filter(include);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function freshStatesIn(
+  liveDirectory: string,
+  files: readonly string[],
+): Promise<LiveSessionState[]> {
+  return (
+    await Promise.all(
+      files.map(async (file) => parseLiveState(await readJson(join(liveDirectory, file)))),
+    )
+  ).filter(isFresh);
+}
+
+async function readLiveStateIn(
+  liveDirectory: string,
+  sessionId: string,
+): Promise<LiveSessionState | undefined> {
+  assertSessionId(sessionId);
+  const files = await liveStateFiles(
+    liveDirectory,
+    (file) =>
+      file === `${sessionId}.json` || (file.startsWith(`${sessionId}.`) && file.endsWith(".json")),
+  );
+  if (files === undefined) return undefined;
+  const states = (await freshStatesIn(liveDirectory, files)).sort(
+    (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
+  );
+  return states[0];
+}
+
+function newestStatePerSession(states: readonly LiveSessionState[]): LiveSessionState[] {
+  const newestBySession = new Map<string, LiveSessionState>();
+  for (const state of states) {
+    const current = newestBySession.get(state.sessionId);
+    if (!current || Date.parse(state.updatedAt) > Date.parse(current.updatedAt)) {
+      newestBySession.set(state.sessionId, state);
+    }
+  }
+  return [...newestBySession.values()];
+}
+
+async function listLiveStatesIn(liveDirectory: string): Promise<LiveSessionState[]> {
+  const files = await liveStateFiles(liveDirectory, (file) => file.endsWith(".json"));
+  if (files === undefined) return [];
+  return newestStatePerSession(await freshStatesIn(liveDirectory, files));
+}
+
+async function removeOwnedLiveStateIn(
+  liveDirectory: string,
+  sessionId: string,
+  ownerId: string,
+): Promise<void> {
+  try {
+    await unlink(liveStatePathIn(liveDirectory, sessionId, ownerId));
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
 export function createLiveSessionClient(
   options: {
     bridgeDirectory?: string;
@@ -134,98 +204,39 @@ export function createLiveSessionClient(
   const liveDirectory = join(bridgeDirectory, "live");
   let liveDirectoryReady: Promise<void> | undefined;
 
-  function liveStatePath(sessionId: string, ownerId: string): string {
-    assertSessionId(sessionId);
-    assertOwnerId(ownerId);
-    return join(liveDirectory, `${sessionId}.${ownerId}.json`);
-  }
-
-  async function readLiveState(sessionId: string): Promise<LiveSessionState | undefined> {
-    assertSessionId(sessionId);
-    let files: string[];
-    try {
-      files = (await readdir(liveDirectory)).filter(
-        (file) =>
-          file === `${sessionId}.json` ||
-          (file.startsWith(`${sessionId}.`) && file.endsWith(".json")),
-      );
-    } catch (error) {
-      // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
-      if (errorCode(error as BoundaryValue) === "ENOENT") return undefined;
-      throw error;
-    }
-    const states = (
-      await Promise.all(
-        files.map(async (file) => parseLiveState(await readJson(join(liveDirectory, file)))),
-      )
-    )
-      .filter(isFresh)
-      .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-    return states[0];
-  }
-
   async function publishLiveState(state: LiveSessionState): Promise<void> {
     liveDirectoryReady ??= mkdir(liveDirectory, { recursive: true, mode: 0o700 })
       .then(() => undefined)
-      .catch((error) => {
+      .catch((cause: unknown) => {
         liveDirectoryReady = undefined;
-        throw error;
+        throw cause;
       });
     await liveDirectoryReady;
-    await writeJsonAtomic(liveStatePath(state.sessionId, state.ownerId), state);
-  }
-
-  async function removeOwnedLiveState(sessionId: string, ownerId: string): Promise<void> {
-    try {
-      await unlink(liveStatePath(sessionId, ownerId));
-    } catch (error) {
-      // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
-      if (errorCode(error as BoundaryValue) !== "ENOENT") throw error;
-    }
-  }
-
-  async function listLiveStates(): Promise<LiveSessionState[]> {
-    let files: string[];
-    try {
-      files = (await readdir(liveDirectory)).filter((file) => file.endsWith(".json"));
-    } catch (error) {
-      // SAFETY: BoundaryValue represents arbitrary runtime values; errorCode performs the shape check.
-      if (errorCode(error as BoundaryValue) === "ENOENT") return [];
-      throw error;
-    }
-    const states = (
-      await Promise.all(
-        files.map(async (file) => parseLiveState(await readJson(join(liveDirectory, file)))),
-      )
-    ).filter(isFresh);
-    const newestBySession = new Map<string, LiveSessionState>();
-    for (const state of states) {
-      const current = newestBySession.get(state.sessionId);
-      if (!current || Date.parse(state.updatedAt) > Date.parse(current.updatedAt)) {
-        newestBySession.set(state.sessionId, state);
-      }
-    }
-    return [...newestBySession.values()];
+    await writeJsonAtomic(liveStatePathIn(liveDirectory, state.sessionId, state.ownerId), state);
   }
 
   return {
     bridgeDirectory,
     liveDirectory,
-    liveStatePath,
-    readLiveState,
-    listLiveStates,
+    liveStatePath: (sessionId, ownerId) => liveStatePathIn(liveDirectory, sessionId, ownerId),
+    readLiveState: (sessionId) => readLiveStateIn(liveDirectory, sessionId),
+    listLiveStates: () => listLiveStatesIn(liveDirectory),
     publishLiveState,
-    removeOwnedLiveState,
+    removeOwnedLiveState: (sessionId, ownerId) =>
+      removeOwnedLiveStateIn(liveDirectory, sessionId, ownerId),
   };
 }
 
 const defaultLiveSessionClient = createLiveSessionClient();
 
-export const liveStatePath = defaultLiveSessionClient.liveStatePath;
-export const readLiveState = defaultLiveSessionClient.readLiveState;
-export const listLiveStates = defaultLiveSessionClient.listLiveStates;
-export const publishLiveState = defaultLiveSessionClient.publishLiveState;
-export const removeOwnedLiveState = defaultLiveSessionClient.removeOwnedLiveState;
+export const liveStatePath = defaultLiveSessionClient.liveStatePath.bind(defaultLiveSessionClient);
+export const readLiveState = defaultLiveSessionClient.readLiveState.bind(defaultLiveSessionClient);
+export const listLiveStates =
+  defaultLiveSessionClient.listLiveStates.bind(defaultLiveSessionClient);
+export const publishLiveState =
+  defaultLiveSessionClient.publishLiveState.bind(defaultLiveSessionClient);
+export const removeOwnedLiveState =
+  defaultLiveSessionClient.removeOwnedLiveState.bind(defaultLiveSessionClient);
 
 async function canonicalCwd(cwd: string): Promise<string | undefined> {
   const resolved = normalize(resolve(cwd));

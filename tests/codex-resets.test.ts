@@ -8,6 +8,8 @@ import {
 } from "../profile/extensions/lib/codex-resets.ts";
 import { formatProviderUsage, normalizeCodexUsage } from "../profile/extensions/provider-usage.ts";
 import { createUsageCache } from "../profile/extensions/lib/usage-cache.ts";
+import { isString } from "../profile/extensions/lib/runtime-values.ts";
+import { fetchInputText } from "./helpers/runtime-load.ts";
 
 test("usage reports saved resets separately from purchased credits", () => {
   for (const count of [0, 1, 4]) {
@@ -33,22 +35,24 @@ test("usage reports saved resets separately from purchased credits", () => {
 
 test("official reset GET/POST contract preserves auth, credit choice and idempotency", async () => {
   const calls: { url: string; init?: RequestInit }[] = [];
-  const client = createCodexResetClient("test-token", "test-account", async (url, init) => {
-    calls.push({ url: String(url), init });
-    return Response.json(
-      init?.method === "POST"
-        ? { code: "reset", windows_reset: 2 }
-        : {
-            available_count: 9,
-            credits: [
-              { id: "later", status: "available", expires_at: "2099-02-01T00:00:00Z" },
-              { id: "expired", status: "available", expires_at: "2000-01-01T00:00:00Z" },
-              { id: "spent", status: "redeemed", expires_at: null },
-              { id: "unknown", expires_at: null },
-              { id: "no-expiry", status: "available", expires_at: null },
-              { id: "first", status: "available", expires_at: "2099-01-01T00:00:00Z" },
-            ],
-          },
+  const client = createCodexResetClient("test-token", "test-account", (url, init) => {
+    calls.push({ url: fetchInputText(url), init });
+    return Promise.resolve(
+      Response.json(
+        init?.method === "POST"
+          ? { code: "reset", windows_reset: 2 }
+          : {
+              available_count: 9,
+              credits: [
+                { id: "later", status: "available", expires_at: "2099-02-01T00:00:00Z" },
+                { id: "expired", status: "available", expires_at: "2000-01-01T00:00:00Z" },
+                { id: "spent", status: "redeemed", expires_at: null },
+                { id: "unknown", expires_at: null },
+                { id: "no-expiry", status: "available", expires_at: null },
+                { id: "first", status: "available", expires_at: "2099-01-01T00:00:00Z" },
+              ],
+            },
+      ),
     );
   });
   assert.deepEqual(
@@ -58,7 +62,9 @@ test("official reset GET/POST contract preserves auth, credit choice and idempot
   assert.equal(await client.consume("first", "request-id"), "reset");
   assert.equal(calls[0]?.url, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits");
   assert.equal(calls[1]?.url, `${calls[0]?.url}/consume`);
-  assert.deepEqual(JSON.parse(String(calls[1]?.init?.body)), {
+  const consumeBody = calls[1]?.init?.body;
+  assert.ok(isString(consumeBody));
+  assert.deepEqual(JSON.parse(consumeBody), {
     credit_id: "first",
     redeem_request_id: "request-id",
   });
@@ -75,7 +81,7 @@ test("transport failures are sanitized and missing result codes never imply succ
     new Response("private upstream body", { status: 403 }),
     new Response("not JSON"),
   ]) {
-    const client = createCodexResetClient("secret", "account", async () => response);
+    const client = createCodexResetClient("secret", "account", () => Promise.resolve(response));
     await assert.rejects(client.consume("credit", "request"), (error: Error) => {
       assert.ok(error instanceof CodexResetError);
       assert.doesNotMatch(error.message, /secret|private upstream|not JSON/);
@@ -90,18 +96,20 @@ function flowFixture(accountId: string, code = "reset") {
   let current = true;
   const client: CodexResetClient = {
     accountId,
-    list: async () => [{ id: "credit", expiresAt: "2099-01-01" }],
-    consume: async (_credit, requestId) => {
+    list: () => Promise.resolve([{ id: "credit", expiresAt: "2099-01-01" }]),
+    consume: (_credit, requestId) => {
       consumed.push(requestId);
-      return code;
+      return Promise.resolve(code);
     },
   };
   const options = {
     client,
-    select: async (_title: string, choices: string[]): Promise<string | undefined> => choices[1],
+    select: (_title: string, choices: string[]): Promise<string | undefined> =>
+      Promise.resolve(choices[1]),
     isCurrent: () => current,
-    refresh: async () => {
+    refresh: () => {
       refreshed++;
+      return Promise.resolve();
     },
   };
   return {
@@ -118,18 +126,18 @@ test("selection and confirmation both default to cancel; cancellation and stale 
   for (const stage of [0, 1]) {
     const fixture = flowFixture(`cancel-${stage}`);
     let calls = 0;
-    fixture.options.select = async (_title, choices) => {
+    fixture.options.select = (_title, choices) => {
       assert.equal(choices[0], "Cancel");
-      return choices[calls++ === stage ? 0 : 1];
+      return Promise.resolve(choices[calls++ === stage ? 0 : 1]);
     };
     assert.equal(await runCodexResetFlow(fixture.options), undefined);
     assert.equal(fixture.consumed.length, 0);
     assert.equal(fixture.refreshed(), 0);
   }
   const fixture = flowFixture("stale");
-  fixture.options.select = async (_title, choices) => {
+  fixture.options.select = (_title, choices) => {
     fixture.invalidate();
-    return choices[1];
+    return Promise.resolve(choices[1]);
   };
   await runCodexResetFlow(fixture.options);
   assert.equal(fixture.consumed.length, 0);
@@ -138,9 +146,9 @@ test("selection and confirmation both default to cancel; cancellation and stale 
 test("saved-reset dialogs use ChatGPT labels", async () => {
   const fixture = flowFixture("dialog-labels");
   const titles: string[] = [];
-  fixture.options.select = async (title, choices) => {
+  fixture.options.select = (title, choices) => {
     titles.push(title);
-    return choices[1];
+    return Promise.resolve(choices[1]);
   };
   assert.equal(await runCodexResetFlow(fixture.options), "ChatGPT reset applied.");
   assert.deepEqual(titles, [
@@ -166,7 +174,7 @@ test("business outcomes refresh usage and never overclaim a reset", async () => 
 
 test("ambiguous failures refresh usage and explicit retry reuses the idempotency key", async () => {
   const fixture = flowFixture("retry");
-  const consume = fixture.options.client.consume;
+  const consume = fixture.options.client.consume.bind(fixture.options.client);
   fixture.options.client.consume = async (id, requestId) => {
     await consume(id, requestId);
     throw new CodexResetError("Reset outcome unknown.");
@@ -201,7 +209,7 @@ test("a stalled post-reset read times out and releases the account guard", async
   await started.promise;
   t.mock.timers.tick(10_000);
   assert.match((await result)!, /ChatGPT reset applied.*Usage refresh failed/);
-  fixture.options.select = async () => undefined;
+  fixture.options.select = () => Promise.resolve(undefined);
   assert.equal(await runCodexResetFlow(fixture.options), undefined);
   assert.equal(fixture.consumed.length, 1);
 });
@@ -211,9 +219,9 @@ test("post-reset refresh waits for older reads and bypasses the normal cache int
   const policy = { minIntervalMs: 60_000, maxStaleMs: 60_000 };
   const gate = Promise.withResolvers<number>();
   const old = cache.request("account", () => gate.promise, policy);
-  const fresh = cache.request("account", async () => 2, policy, true);
+  const fresh = cache.request("account", () => Promise.resolve(2), policy, true);
   gate.resolve(1);
   assert.equal((await old).payload, 1);
   assert.equal((await fresh).payload, 2);
-  assert.equal((await cache.request("account", async () => 3, policy)).payload, 2);
+  assert.equal((await cache.request("account", () => Promise.resolve(3), policy)).payload, 2);
 });

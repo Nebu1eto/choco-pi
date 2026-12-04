@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { AvailableCommand, PromptResponse } from "@agentclientprotocol/sdk";
+import type { AvailableCommand, PromptResponse } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent } from "../src/acp/agent.ts";
 import { buildCommandCatalog, parseSlashInvocation } from "../src/acp/pi-commands.ts";
 import { isBoundaryRecord } from "../src/boundary.ts";
@@ -68,7 +68,7 @@ class CommandSessions {
   }
 
   async create(): Promise<CommandSession> {
-    throw new Error("CommandSessions.create is not used by this test");
+    return Promise.reject(new Error("CommandSessions.create is not used by this test"));
   }
 
   get(sessionId: string): CommandSession {
@@ -89,8 +89,10 @@ class CommandSessions {
     this.sessions.clear();
   }
 
-  async shutdownAll(): Promise<void> {
+  shutdownAll(): Promise<void> {
     this.disposeAll();
+
+    return Promise.resolve();
   }
 
   retainRecent(_sessionId: string, _maxLive: number): void {}
@@ -99,10 +101,8 @@ class CommandSessions {
 function commandSession(
   sessionId: string,
   proc: CommandProcess,
-  promptImpl: (
-    message: string,
-    images: PiPromptImage[],
-  ) => Promise<SessionPromptResult> = async () => "end_turn",
+  promptImpl: (message: string, images: PiPromptImage[]) => Promise<SessionPromptResult> = () =>
+    Promise.resolve("end_turn"),
 ): CommandSession {
   const prompts: Array<{ message: string; images: PiPromptImage[] }> = [];
   return {
@@ -187,7 +187,16 @@ test("command discovery classifies sources and canonically merges collisions", (
   });
 });
 
-test("agent separates immediate extension commands from prompt and skill session turns", async () => {
+type SeparationFixture = {
+  conn: FakeAgentSideConnection;
+  proc: CommandProcess;
+  session: CommandSession;
+  agent: PiAcpAgent;
+  promptCompletion: PromiseWithResolvers<SessionPromptResult>;
+  skillCompletion: PromiseWithResolvers<SessionPromptResult>;
+};
+
+async function createSeparationFixture(): Promise<SeparationFixture> {
   const conn = new FakeAgentSideConnection();
   const sessions = new CommandSessions();
   const proc = new CommandProcess({
@@ -211,7 +220,14 @@ test("agent separates immediate extension commands from prompt and skill session
   const agent = new PiAcpAgent(asAgentConn(conn));
   Object.assign(agent, { sessions } satisfies AgentSessionsState);
   await agent.refreshAvailableCommands("s1");
+  return { conn, proc, session, agent, promptCompletion, skillCompletion };
+}
 
+function promptText(agent: PiAcpAgent, text: string): Promise<PromptResponse> {
+  return agent.prompt({ sessionId: "s1", prompt: [{ type: "text", text }] });
+}
+
+function assertAdvertisesSeparatedCommands(conn: FakeAgentSideConnection): void {
   const advertised = latestAvailableCommands(conn);
   assert.equal(conn.updates.at(-1)?.update.sessionUpdate, "available_commands_update");
   assert.deepEqual(
@@ -222,52 +238,28 @@ test("agent separates immediate extension commands from prompt and skill session
       .map((command: AvailableCommand) => command.name),
     ["extension", "prompt", "skill:test", "review-assist"],
   );
+}
 
-  const extensionResult = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/extension one  " }],
+async function assertSessionTurnWaitsForCompletion(
+  fixture: SeparationFixture,
+  text: string,
+  completion: PromiseWithResolvers<SessionPromptResult>,
+  stopReason: SessionPromptResult,
+): Promise<void> {
+  let settled = false;
+  const resultPromise = promptText(fixture.agent, text).finally(() => {
+    settled = true;
   });
-  assert.equal(extensionResult.stopReason, "end_turn");
-  assert.deepEqual(proc.prompts, [{ message: "/extension one  ", attachments: [] }]);
-  assert.deepEqual(session.prompts, []);
-
-  let promptSettled = false;
-  const promptResultPromise = agent
-    .prompt({
-      sessionId: "s1",
-      prompt: [{ type: "text", text: "/prompt two  " }],
-    })
-    .finally(() => {
-      promptSettled = true;
-    });
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(promptSettled, false);
-  assert.deepEqual(session.prompts, [{ message: "/prompt two  ", images: [] }]);
-  promptCompletion.resolve("max_tokens");
-  assert.equal((await promptResultPromise).stopReason, "max_tokens");
+  assert.equal(settled, false);
+  assert.deepEqual(fixture.session.prompts.at(-1), { message: text, images: [] });
+  completion.resolve(stopReason);
+  assert.equal((await resultPromise).stopReason, stopReason);
+}
 
-  let skillSettled = false;
-  const skillResultPromise = agent
-    .prompt({
-      sessionId: "s1",
-      prompt: [{ type: "text", text: "/skill:test three" }],
-    })
-    .finally(() => {
-      skillSettled = true;
-    });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(skillSettled, false);
-  assert.deepEqual(session.prompts.at(-1), {
-    message: "/skill:test three",
-    images: [],
-  });
-  skillCompletion.resolve("end_turn");
-  assert.equal((await skillResultPromise).stopReason, "end_turn");
-
-  const reviewingResult = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/reviewing" }],
-  });
+async function assertExtensionNamesMatchExactly(fixture: SeparationFixture): Promise<void> {
+  const { agent, proc } = fixture;
+  const reviewingResult = await promptText(agent, "/reviewing");
   assert.equal(reviewingResult.stopReason, "end_turn");
   assert.deepEqual(
     proc.prompts.map((prompt) => prompt.message),
@@ -278,38 +270,33 @@ test("agent separates immediate extension commands from prompt and skill session
     [[], []],
   );
 
-  const reviewResult = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/review-assist branch main" }],
-  });
+  const reviewResult = await promptText(agent, "/review-assist branch main");
   assert.equal(reviewResult.stopReason, "end_turn");
   assert.deepEqual(
     proc.prompts.map((prompt) => prompt.message),
     ["/extension one  ", "/reviewing", "/review-assist branch main"],
   );
   await assert.rejects(
-    agent.prompt({
-      sessionId: "s1",
-      prompt: [{ type: "text", text: "/unknown" }],
-    }),
+    promptText(agent, "/unknown"),
     /Unknown or unavailable slash command: \/unknown/,
   );
+}
 
-  proc.promptImpl = async (message) => {
+async function assertExtensionCommandRefreshesCatalog(fixture: SeparationFixture): Promise<void> {
+  const { agent, proc, conn } = fixture;
+  proc.promptImpl = (message) => {
     if (message === "/extension") {
       proc.commandData = {
         commands: [{ name: "replacement", description: "replacement", source: "prompt" }],
       };
     }
+
+    return Promise.resolve();
   };
-  const refreshResult = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/extension" }],
-  });
+  const refreshResult = await promptText(agent, "/extension");
   assert.equal(refreshResult.stopReason, "end_turn");
-  const refreshed = latestAvailableCommands(conn);
   assert.deepEqual(
-    refreshed.map((command) => command.name),
+    latestAvailableCommands(conn).map((command) => command.name),
     [
       "replacement",
       "compact",
@@ -323,18 +310,39 @@ test("agent separates immediate extension commands from prompt and skill session
     ],
   );
   await assert.rejects(
-    agent.prompt({
-      sessionId: "s1",
-      prompt: [{ type: "text", text: "/extension" }],
-    }),
+    promptText(agent, "/extension"),
     /Unknown or unavailable slash command: \/extension/,
   );
-  const replacement = await agent.prompt({
-    sessionId: "s1",
-    prompt: [{ type: "text", text: "/replacement" }],
-  });
+  const replacement = await promptText(agent, "/replacement");
   assert.equal(replacement.stopReason, "end_turn");
-  assert.equal(lastPromptMessage(session), "/replacement");
+  assert.equal(lastPromptMessage(fixture.session), "/replacement");
+}
+
+test("agent separates immediate extension commands from prompt and skill session turns", async () => {
+  const fixture = await createSeparationFixture();
+  const { agent, proc, session } = fixture;
+  assertAdvertisesSeparatedCommands(fixture.conn);
+
+  const extensionResult = await promptText(agent, "/extension one  ");
+  assert.equal(extensionResult.stopReason, "end_turn");
+  assert.deepEqual(proc.prompts, [{ message: "/extension one  ", attachments: [] }]);
+  assert.deepEqual(session.prompts, []);
+
+  await assertSessionTurnWaitsForCompletion(
+    fixture,
+    "/prompt two  ",
+    fixture.promptCompletion,
+    "max_tokens",
+  );
+  assert.equal(session.prompts.length, 1);
+  await assertSessionTurnWaitsForCompletion(
+    fixture,
+    "/skill:test three",
+    fixture.skillCompletion,
+    "end_turn",
+  );
+  await assertExtensionNamesMatchExactly(fixture);
+  await assertExtensionCommandRefreshesCatalog(fixture);
 });
 
 test("session replacement cannot retain or publish the previous process catalog", async () => {

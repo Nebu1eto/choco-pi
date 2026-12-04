@@ -183,7 +183,7 @@ export interface McpRunnerLatency {
 export interface McpAnalyzeResult {
   filePath: string;
   cwd: string;
-  fileKind: string | undefined;
+  fileKind?: string;
   durationMs: number;
   hasBlockers: boolean;
   counts: {
@@ -256,6 +256,84 @@ async function warmLspForFile(
   } catch {}
 }
 
+type LatencyReport = ReturnType<typeof getLatencyReports>[number];
+
+function registerAnalyzedRange(absPath: string, cwd: string, ownerId: string | undefined): void {
+  try {
+    const lineCount = fs.readFileSync(absPath, "utf8").split("\n").length;
+    new CacheManager().addModifiedRange(
+      absPath,
+      { start: 1, end: lineCount },
+      true,
+      cwd,
+      ownerId ?? MCP_TURN_STATE_OWNER_ID,
+      "mcp",
+    );
+  } catch {}
+}
+
+function refreshWarmWordIndex(cwd: string, absPath: string): void {
+  const warmLease = acquireWarmWordIndex(cwd);
+  const warmIndex = warmLease.index;
+  try {
+    if (!warmIndex) return;
+    try {
+      const content = fs.readFileSync(absPath, "utf8");
+      if (Buffer.byteLength(content, "utf-8") > WORD_INDEX_MAX_BYTES) {
+        removeWordIndexDocument(warmIndex, absPath);
+      } else {
+        updateWordIndexDocument(warmIndex, { path: absPath, content });
+      }
+      scheduleWordIndexPersist(cwd, warmIndex);
+    } catch {}
+  } finally {
+    warmLease.release();
+  }
+}
+
+async function refreshWarmGraphs(cwd: string, absPath: string): Promise<void> {
+  const fileKind = detectFileKind(absPath);
+  if (fileKind && CASCADE_GRAPH_KINDS.has(fileKind)) {
+    try {
+      await buildOrUpdateGraph(cwd, [absPath], warmGraphFacts);
+    } catch {}
+  }
+  refreshWarmWordIndex(cwd, absPath);
+}
+
+function latencyReportFor(reportsBefore: number, absPath: string): LatencyReport | undefined {
+  const newReports = getLatencyReports().slice(reportsBefore);
+  return (
+    newReports.find((report) => path.resolve(report.filePath) === absPath) ??
+    newReports[newReports.length - 1]
+  );
+}
+
+function lspRunSummary(latencyReport: LatencyReport | undefined): McpAnalyzeResult["lsp"] {
+  const lspRunner = latencyReport?.runners.find((runner) => runner.runnerId === "lsp");
+  if (!lspRunner) return undefined;
+  return {
+    ran: lspRunner.status !== "skipped" && lspRunner.status !== "when_skipped",
+    status: lspRunner.status,
+    diagnosticCount: lspRunner.diagnosticCount,
+    durationMs: lspRunner.durationMs,
+  };
+}
+
+function latencySummary(latencyReport: LatencyReport | undefined): McpAnalyzeResult["latency"] {
+  if (!latencyReport) return undefined;
+  return {
+    totalDurationMs: latencyReport.totalDurationMs,
+    stoppedEarly: latencyReport.stoppedEarly,
+    runners: latencyReport.runners.map((runner) => ({
+      runnerId: runner.runnerId,
+      durationMs: runner.durationMs,
+      status: runner.status,
+      diagnosticCount: runner.diagnosticCount,
+    })),
+  };
+}
+
 export async function analyzeFile(
   filePath: string,
   cwd: string,
@@ -281,64 +359,10 @@ export async function analyzeFile(
       getDiagnosticTracker().trackShown(result.diagnostics);
     }
   }
+  if (options.registerTurnState) registerAnalyzedRange(absPath, cwd, options.ownerId);
+  if (options.updateGraph && !result.hasBlockers) await refreshWarmGraphs(cwd, absPath);
 
-  if (options.registerTurnState) {
-    try {
-      const lineCount = fs.readFileSync(absPath, "utf8").split("\n").length;
-      new CacheManager().addModifiedRange(
-        absPath,
-        { start: 1, end: lineCount },
-        true,
-        cwd,
-        options.ownerId ?? MCP_TURN_STATE_OWNER_ID,
-        "mcp",
-      );
-    } catch {}
-  }
-
-  if (options.updateGraph && !result.hasBlockers) {
-    const fileKind = detectFileKind(absPath);
-    if (fileKind && CASCADE_GRAPH_KINDS.has(fileKind)) {
-      try {
-        await buildOrUpdateGraph(cwd, [absPath], warmGraphFacts);
-      } catch {}
-    }
-
-    const warmLease = acquireWarmWordIndex(cwd);
-    const warmIndex = warmLease.index;
-    try {
-      if (warmIndex) {
-        try {
-          const content = fs.readFileSync(absPath, "utf8");
-          const byteLength = Buffer.byteLength(content, "utf-8");
-          if (byteLength > WORD_INDEX_MAX_BYTES) {
-            removeWordIndexDocument(warmIndex, absPath);
-          } else {
-            updateWordIndexDocument(warmIndex, { path: absPath, content });
-          }
-          scheduleWordIndexPersist(cwd, warmIndex);
-        } catch {}
-      }
-    } finally {
-      warmLease.release();
-    }
-  }
-
-  const newReports = getLatencyReports().slice(reportsBefore);
-  const latencyReport =
-    newReports.find((report) => path.resolve(report.filePath) === absPath) ??
-    newReports[newReports.length - 1];
-
-  const lspRunner = latencyReport?.runners.find((runner) => runner.runnerId === "lsp");
-  const lsp = lspRunner
-    ? {
-        ran: lspRunner.status !== "skipped" && lspRunner.status !== "when_skipped",
-        status: lspRunner.status,
-        diagnosticCount: lspRunner.diagnosticCount,
-        durationMs: lspRunner.durationMs,
-      }
-    : undefined;
-
+  const latencyReport = latencyReportFor(reportsBefore, absPath);
   return {
     filePath: absPath,
     cwd,
@@ -351,19 +375,8 @@ export async function analyzeFile(
       warnings: result.warnings.length,
       fixed: result.fixed.length,
     },
-    lsp,
+    lsp: lspRunSummary(latencyReport),
     diagnostics: result.diagnostics.map(toMcpDiagnostic),
-    latency: latencyReport
-      ? {
-          totalDurationMs: latencyReport.totalDurationMs,
-          stoppedEarly: latencyReport.stoppedEarly,
-          runners: latencyReport.runners.map((runner) => ({
-            runnerId: runner.runnerId,
-            durationMs: runner.durationMs,
-            status: runner.status,
-            diagnosticCount: runner.diagnosticCount,
-          })),
-        }
-      : undefined,
+    latency: latencySummary(latencyReport),
   };
 }

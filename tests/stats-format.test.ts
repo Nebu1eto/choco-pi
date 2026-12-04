@@ -111,31 +111,56 @@ const records: CallRecord[] = [
 
 const scan = { sessions: 3, files: 4, calls: 12, duplicates: 2 };
 
+type StatsReport = ReturnType<typeof aggregateStats>;
+type StatsOptions = Parameters<typeof formatStats>[1];
+type Layout<Theme> = { width: number; expanded: boolean; themed: Theme };
+
+const LAYOUT_WIDTHS = [40, 54, 80, 140];
+
+function layouts<Theme>(widths: readonly number[], themes: readonly Theme[]): Layout<Theme>[] {
+  return widths.flatMap((width) =>
+    [false, true].flatMap((expanded) => themes.map((themed) => ({ width, expanded, themed }))),
+  );
+}
+
+function renderAll(report: StatsReport, options: Partial<StatsOptions>): string {
+  return formatStats(report, {
+    period: "all",
+    scope: "all",
+    expanded: false,
+    now: NOW,
+    scan,
+    ...options,
+  });
+}
+
+function assertExpandedRowsFit(report: StatsReport): void {
+  for (const width of LAYOUT_WIDTHS)
+    for (const row of renderAll(report, { expanded: true, width }).split("\n"))
+      assert.ok(visibleWidth(row) <= width, `${width}: ${row}`);
+}
+
 test("every rendered row fits the requested width at 40, 54, 80, and 140 columns", () => {
   const report = aggregateStats(records);
-  for (const width of [40, 54, 80, 140]) {
-    for (const expanded of [false, true]) {
-      for (const themed of [undefined, style]) {
-        const body = formatStats(report, {
-          period: "30d",
-          scope: "all",
-          expanded,
-          style: themed,
-          now: NOW,
-          scan,
-          width,
-        });
-        for (const row of body.split("\n")) {
-          assert.ok(
-            visibleWidth(row) <= width,
-            `${visibleWidth(row)} columns at ${width}: ${row.replace(ANSI, "")}`,
-          );
-        }
-        if (themed === undefined)
-          assert.ok(!body.includes("\u001b"), "plain output carries no escape codes");
-        else assert.ok(body.includes("\u001b[1m"), "styled output uses the theme");
-      }
+  for (const { width, expanded, themed } of layouts(LAYOUT_WIDTHS, [undefined, style])) {
+    const body = formatStats(report, {
+      period: "30d",
+      scope: "all",
+      expanded,
+      style: themed,
+      now: NOW,
+      scan,
+      width,
+    });
+    for (const row of body.split("\n")) {
+      assert.ok(
+        visibleWidth(row) <= width,
+        `${visibleWidth(row)} columns at ${width}: ${row.replace(ANSI, "")}`,
+      );
     }
+    if (themed === undefined)
+      assert.ok(!body.includes("\u001b"), "plain output carries no escape codes");
+    else assert.ok(body.includes("\u001b[1m"), "styled output uses the theme");
   }
 });
 
@@ -701,28 +726,33 @@ test("the label column grows to show the longest model name whole at 54 columns,
   );
 });
 
-test("code mode nests what its scripts executed: top rows collapsed, all rows expanded, split by result size", () => {
-  const codeCall = (key: string, nestedCalls: CallRecord["nestedCalls"]) =>
-    record({
-      key,
-      feature: FEATURE_CODE_MODE,
-      nestedCalls,
-      tokens: { input: 0, output: 1000, cacheRead: 0, cacheWrite: 0 },
-      cost: { input: 0, output: 1, cacheRead: 0, cacheWrite: 0, total: 1 },
-    });
-  const report = aggregateStats([
-    codeCall("c1", [
+function codeModeCall(key: string, nestedCalls: CallRecord["nestedCalls"]): CallRecord {
+  return record({
+    key,
+    feature: FEATURE_CODE_MODE,
+    nestedCalls,
+    tokens: { input: 0, output: 1000, cacheRead: 0, cacheWrite: 0 },
+    cost: { input: 0, output: 1, cacheRead: 0, cacheWrite: 0, total: 1 },
+  });
+}
+
+function codeModeReport(): StatsReport {
+  return aggregateStats([
+    codeModeCall("c1", [
       { name: "exec_command", size: 900 },
       { name: "read", size: 100 },
     ]),
-    codeCall("c2", [
+    codeModeCall("c2", [
       { name: "lsp_diagnostics", size: 0 },
       { name: "act_ui", size: 0 },
     ]),
-    codeCall("c3", [{ name: "mcp__linear__get_issue", size: 50 }]),
-    codeCall("c4", []),
+    codeModeCall("c3", [{ name: "mcp__linear__get_issue", size: 50 }]),
+    codeModeCall("c4", []),
     record({ key: "chat", tokens: { input: 0, output: 1000, cacheRead: 0, cacheWrite: 0 } }),
   ]);
+}
+
+function assertCodeModeSplit(report: StatsReport): void {
   const rows = new Map(report.byCodeMode.map((row) => [row.key, row]));
   assert.deepEqual(
     [...rows.keys()],
@@ -743,15 +773,16 @@ test("code mode nests what its scripts executed: top rows collapsed, all rows ex
   const total = report.byCodeMode.reduce((sum, row) => sum + row.tokens.output, 0);
   assert.equal(total, 4000, "the split reconciles with the code-mode row");
   assert.ok(Math.abs(report.byCodeMode.reduce((sum, row) => sum + row.cost, 0) - 4) < 1e-9);
-  const collapsed = formatStats(report, {
-    period: "all",
-    scope: "all",
-    expanded: false,
-    now: NOW,
-    scan,
-    width: 80,
-  });
-  const features = collapsed.split("By Feature")[1]?.split("\nThroughput")[0] ?? "";
+}
+
+function featureSection(body: string): string {
+  return body.split("By Feature")[1]?.split("\nThroughput")[0] ?? "";
+}
+
+test("code mode nests what its scripts executed: top rows collapsed, all rows expanded, split by result size", () => {
+  const report = codeModeReport();
+  assertCodeModeSplit(report);
+  const features = featureSection(renderAll(report, { width: 80 }));
   assert.match(features, /^  ● code mode\s+[█░]+\s+80\.0%/m);
   assert.match(features, /^    └ exec\/shell\s+[█░]+\s+18\.0%\s+900\s+\$0\.90$/m);
   assert.match(features, /^    └ MCP: linear\s+[█░]+\s+20\.0%/m);
@@ -762,34 +793,17 @@ test("code mode nests what its scripts executed: top rows collapsed, all rows ex
     "collapsed shows three nested rows and counts the rest",
   );
   assert.doesNotMatch(features, /└ LSP/);
-  const expanded = formatStats(report, {
-    period: "all",
-    scope: "all",
-    expanded: true,
-    now: NOW,
-    scan,
-    width: 80,
-  });
-  const all = expanded.split("By Feature")[1]?.split("\nThroughput")[0] ?? "";
+  const all = featureSection(renderAll(report, { expanded: true, width: 80 }));
   for (const key of [CODE_MODE_LSP, CODE_MODE_BROWSER, CODE_MODE_FILES])
     assert.match(all, new RegExp(`^    └ ${key}\\s`, "m"));
   assert.doesNotMatch(all, /more \(/);
-  for (const width of [40, 54, 80, 140])
-    for (const row of formatStats(report, {
-      period: "all",
-      scope: "all",
-      expanded: true,
-      now: NOW,
-      scan,
-      width,
-    }).split("\n"))
-      assert.ok(visibleWidth(row) <= width, `${width}: ${row}`);
+  assertExpandedRowsFit(report);
 });
 
-test("Context & Compaction lays out aligned rows and lists providers, collapsed too", () => {
+function contextReport(): StatsReport {
   const big = (key: string, cacheRead: number) =>
     record({ key, tokens: { input: 100, output: 10, cacheRead, cacheWrite: 0 } });
-  const report = aggregateStats(
+  return aggregateStats(
     [big("a", 50_000), big("b", 150_000), big("c", 250_000), big("d", 450_000)],
     {
       compactions: [
@@ -838,15 +852,18 @@ test("Context & Compaction lays out aligned rows and lists providers, collapsed 
       ],
     },
   );
-  const collapsed = formatStats(report, {
-    period: "all",
-    scope: "all",
-    expanded: false,
-    now: NOW,
-    scan,
-    width: 100,
-  });
-  const section = collapsed.split("Context & Compaction")[1]?.split("\nThroughput")[0] ?? "";
+}
+
+function contextSection(body: string): string {
+  return body.split("Context & Compaction")[1]?.split("\nThroughput")[0] ?? "";
+}
+
+function barStart(line: string): number {
+  return line.includes("█") ? line.indexOf("█") : line.indexOf("░");
+}
+
+function assertCollapsedContextRows(collapsed: string): void {
+  const section = contextSection(collapsed);
   assert.match(section, /^  ● ≥100K\s+█+░*\s+75\.0%\s+3 calls$/m, "share bar, percent, calls");
   assert.match(section, /^  ● ≥200K\s+[█░]+\s+50\.0%\s+2 calls$/m);
   assert.match(section, /^  ● ≥400K\s+[█░]+\s+25\.0%\s+1 calls$/m);
@@ -857,8 +874,6 @@ test("Context & Compaction lays out aligned rows and lists providers, collapsed 
     section,
     /^                 0 native→built-in fallbacks · 1 no-ops \(nothing to summarize\)$/m,
   );
-  const barStart = (line: string) =>
-    line.indexOf("█") >= 0 ? line.indexOf("█") : line.indexOf("░");
   const bars = section
     .split("\n")
     .filter((line) => line.includes("● ≥"))
@@ -871,29 +886,17 @@ test("Context & Compaction lays out aligned rows and lists providers, collapsed 
   assert.match(section, /By provider\n\s+built-in\s+server\s+host\s+unknown\s+fallbk\s+no-op\n/);
   assert.match(section, /^  ● Anthropic\s+1\s+0\s+0\s+0\s+0\s+1$/m, "providers show collapsed");
   assert.doesNotMatch(section, /recorded trigger/, "the method note waits for Ctrl+O");
-  const expanded = formatStats(report, {
-    period: "all",
-    scope: "all",
-    expanded: true,
-    now: NOW,
-    scan,
-    width: 100,
-  });
-  const table = expanded.split("Context & Compaction")[1]?.split("\nThroughput")[0] ?? "";
+}
+
+test("Context & Compaction lays out aligned rows and lists providers, collapsed too", () => {
+  const report = contextReport();
+  assertCollapsedContextRows(renderAll(report, { width: 100 }));
+  const table = contextSection(renderAll(report, { expanded: true, width: 100 }));
   assert.match(table, /By provider\n\s+built-in\s+server\s+host\s+unknown\s+fallbk\s+no-op\n/);
   assert.match(table, /^  ● Anthropic\s+1\s+0\s+0\s+0\s+0\s+1$/m);
   assert.match(table, /^  ● OpenAI Codex\s+0\s+1\s+0\s+0\s+0\s+0$/m);
   assert.match(table.replace(/\n/g, " "), /trigger from the checkpoint's recorded trigger/);
-  for (const width of [40, 54, 80, 140])
-    for (const row of formatStats(report, {
-      period: "all",
-      scope: "all",
-      expanded: true,
-      now: NOW,
-      scan,
-      width,
-    }).split("\n"))
-      assert.ok(visibleWidth(row) <= width, `${width}: ${row}`);
+  assertExpandedRowsFit(report);
 });
 
 test("low-sample wording is long when the labels still fit, short otherwise; thin rows dim; labels show whole", () => {
@@ -993,28 +996,42 @@ test("Context & Compaction never wraps at 40, 54, 80, or 140 columns", () => {
       laneEvents: [lane("l1", undefined), lane("l2", "nothing-to-summarize")],
     },
   );
-  for (const width of [40, 54, 80, 140])
-    for (const expanded of [false, true])
-      for (const themed of [undefined, style]) {
-        const body = formatStats(report, {
-          period: "all",
-          scope: "all",
-          expanded,
-          now: NOW,
-          scan,
-          width,
-          style: themed,
-        });
-        const section = body.split("Context & Compaction")[1]?.split("\nThroughput")[0] ?? "";
-        for (const line of section.split("\n").slice(1)) {
-          assert.ok(visibleWidth(line) <= width, `${width}/${expanded}: ${line}`);
-          assert.ok(
-            line === "" || line.startsWith("  ") || line.startsWith("\u001b"),
-            `${width}/${expanded} wrapped: ${line}`,
-          );
-        }
-      }
+  for (const { width, expanded, themed } of layouts(LAYOUT_WIDTHS, [undefined, style])) {
+    const section = contextSection(renderAll(report, { expanded, width, style: themed }));
+    for (const line of section.split("\n").slice(1)) {
+      assert.ok(visibleWidth(line) <= width, `${width}/${expanded}: ${line}`);
+      assert.ok(
+        line === "" || line.startsWith("  ") || line.startsWith("\u001b"),
+        `${width}/${expanded} wrapped: ${line}`,
+      );
+    }
+  }
 });
+
+function rowsUnderHeader(lines: readonly string[], header: string): string[] {
+  return lines
+    .slice(lines.indexOf(header) + 1)
+    .filter(
+      (line, index, all) =>
+        line.startsWith("  ●") && all.slice(0, index).every((l) => l.startsWith("  ●")),
+    );
+}
+
+function assertRowsAlignUnderHeader(header: string, rows: readonly string[], width: number): void {
+  const callsEnd = header.indexOf("calls") + 5;
+  const rateEnd = header.indexOf("tok/s") + 5;
+  for (const row of rows) {
+    const calls = /\s(\d[\d,]*)\s/.exec(row.slice(0, callsEnd + 1));
+    assert.ok(calls, `${width}: calls in ${row}`);
+    assert.equal(
+      (calls.index ?? 0) + calls[0].length - 1,
+      callsEnd,
+      `${width}: calls right-aligned under header in ${row}`,
+    );
+    const rate = row.slice(callsEnd, rateEnd);
+    assert.match(rate, /\d\.\d$/, `${width}: tok/s ends under its header in ${row}`);
+  }
+}
 
 test("Throughput has no bars and keeps headers over right-aligned values at 40, 54, 80, and 140", () => {
   const report = aggregateStats([
@@ -1026,50 +1043,24 @@ test("Throughput has no bars and keeps headers over right-aligned values at 40, 
     }),
     record({ key: "c", provider: "xai", model: "grok-4.7", fastRequested: true }),
   ]);
-  for (const width of [40, 54, 80, 140])
-    for (const expanded of [false, true]) {
-      const body = formatStats(report, {
-        period: "all",
-        scope: "all",
-        expanded,
-        now: NOW,
-        scan,
-        width,
-      });
-      const section = body.split("\nThroughput")[1]?.split("\nCost is")[0] ?? "";
-      const lines = section.split("\n").slice(1);
-      for (const line of lines) {
-        assert.ok(!/[█░]/.test(line), `${width}/${expanded} bar glyph: ${line}`);
-        assert.ok(visibleWidth(line) <= width, `${width}/${expanded} wide: ${line}`);
-      }
-      const headers = lines.filter((line) => /\bcalls\s+tok\/s/.test(line));
-      assert.ok(headers.length >= 1);
-      for (const header of headers) {
-        const at = lines.indexOf(header);
-        const rows = lines
-          .slice(at + 1)
-          .filter(
-            (line, index, all) =>
-              line.startsWith("  ●") && all.slice(0, index).every((l) => l.startsWith("  ●")),
-          );
-        assert.ok(rows.length >= 1, `${width}/${expanded} rows under header`);
-        const callsEnd = header.indexOf("calls") + 5;
-        const rateEnd = header.indexOf("tok/s") + 5;
-        for (const row of rows) {
-          const calls = /\s(\d[\d,]*)\s/.exec(row.slice(0, callsEnd + 1));
-          assert.ok(calls, `${width}: calls in ${row}`);
-          assert.equal(
-            (calls.index ?? 0) + calls[0].length - 1,
-            callsEnd,
-            `${width}: calls right-aligned under header in ${row}`,
-          );
-          const rate = row.slice(callsEnd, rateEnd);
-          assert.match(rate, /\d\.\d$/, `${width}: tok/s ends under its header in ${row}`);
-        }
-      }
-      assert.match(section, /● Claude Sonnet 5\.5/, `${width}: whole model name`);
-      assert.match(section, /● Grok 4\.7( \(xAI\))? (· )?fast\?/, `${width}: fast tag`);
+  for (const { width, expanded } of layouts(LAYOUT_WIDTHS, [undefined])) {
+    const body = renderAll(report, { expanded, width });
+    const section = body.split("\nThroughput")[1]?.split("\nCost is")[0] ?? "";
+    const lines = section.split("\n").slice(1);
+    for (const line of lines) {
+      assert.ok(!/[█░]/.test(line), `${width}/${expanded} bar glyph: ${line}`);
+      assert.ok(visibleWidth(line) <= width, `${width}/${expanded} wide: ${line}`);
     }
+    const headers = lines.filter((line) => /\bcalls\s+tok\/s/.test(line));
+    assert.ok(headers.length >= 1);
+    for (const header of headers) {
+      const rows = rowsUnderHeader(lines, header);
+      assert.ok(rows.length >= 1, `${width}/${expanded} rows under header`);
+      assertRowsAlignUnderHeader(header, rows, width);
+    }
+    assert.match(section, /● Claude Sonnet 5\.5/, `${width}: whole model name`);
+    assert.match(section, /● Grok 4\.7( \(xAI\))? (· )?fast\?/, `${width}: fast tag`);
+  }
 });
 
 test("By model and Throughput agree on provider suffixes at 40, 54, 80, 100, and 140", () => {
@@ -1125,50 +1116,66 @@ test("By model and Throughput agree on provider suffixes at 40, 54, 80, 100, and
   );
 });
 
+const SECTION_BAR_TITLES = "Summary / By Model / By Feature / Context & Compaction / Throughput";
+
+const SECTION_OWNERS = {
+  summary: { has: ["Total tokens", "Tokens per day"], lacks: ["By Model", "Throughput"] },
+  models: { has: ["By Model", "Claude Opus 5.5"], lacks: ["Tokens per day", "By Feature"] },
+  features: { has: ["By Feature", "code mode"], lacks: ["By Model", "Median context"] },
+  context: { has: ["Context & Compaction", "Median context"], lacks: ["By Feature"] },
+  throughput: { has: ["Throughput", "tok/s", "Throughput per day"], lacks: ["Total tokens"] },
+} satisfies Record<StatsSection, { has: string[]; lacks: string[] }>;
+
+function assertSectionBar(bar: string, width: number): void {
+  if (width >= 80) assert.equal(bar, `  ${SECTION_BAR_TITLES}`, "every sub-menu is named");
+  else
+    assert.match(
+      bar,
+      new RegExp(`\\(\\d/${STATS_SECTIONS.length}\\)$`),
+      "narrow bars name the position",
+    );
+}
+
+function assertSectionContent(id: StatsSection, content: string): void {
+  for (const text of SECTION_OWNERS[id].has)
+    assert.ok(content.includes(text), `${id} shows ${text}`);
+  for (const text of SECTION_OWNERS[id].lacks)
+    assert.ok(!content.includes(text), `${id} leaves ${text} to another section`);
+}
+
+function assertSectionView(
+  report: StatsReport,
+  section: (typeof STATS_SECTIONS)[number],
+  width: number,
+  expanded: boolean,
+): void {
+  const { id, title } = section;
+  const body = formatStats(report, {
+    period: "30d",
+    scope: "all",
+    expanded,
+    now: NOW,
+    scan,
+    width,
+    section: id,
+    style,
+  });
+  for (const row of body.split("\n"))
+    assert.ok(visibleWidth(row) <= width, `${id} at ${width}: ${row.replace(ANSI, "")}`);
+  const plain = body.replace(ANSI, "").split("\n");
+  assert.equal(plain[0], "Statistics · Last 30 days · all projects");
+  assert.match(plain.slice(1, 3).join(" "), /Scanned 3 sessions \(4 files\)/);
+  const bar = plain.find((row) => row.includes(title) && row.startsWith("  ")) ?? "";
+  assertSectionBar(bar, width);
+  const content = plain.slice(plain.indexOf(bar) + 1).join("\n");
+  if (width >= 80) assertSectionContent(id, content);
+}
+
 test("a section renders under the sub-menu bar, below the unchanged two-line header", () => {
   const report = aggregateStats(records);
-  const titles = "Summary / By Model / By Feature / Context & Compaction / Throughput";
-  const owners = {
-    summary: { has: ["Total tokens", "Tokens per day"], lacks: ["By Model", "Throughput"] },
-    models: { has: ["By Model", "Claude Opus 5.5"], lacks: ["Tokens per day", "By Feature"] },
-    features: { has: ["By Feature", "code mode"], lacks: ["By Model", "Median context"] },
-    context: { has: ["Context & Compaction", "Median context"], lacks: ["By Feature"] },
-    throughput: { has: ["Throughput", "tok/s", "Throughput per day"], lacks: ["Total tokens"] },
-  } satisfies Record<StatsSection, { has: string[]; lacks: string[] }>;
-  for (const { id, title } of STATS_SECTIONS) {
-    for (const width of [40, 80, 140]) {
-      for (const expanded of [false, true]) {
-        const body = formatStats(report, {
-          period: "30d",
-          scope: "all",
-          expanded,
-          now: NOW,
-          scan,
-          width,
-          section: id,
-          style,
-        });
-        for (const row of body.split("\n"))
-          assert.ok(visibleWidth(row) <= width, `${id} at ${width}: ${row.replace(ANSI, "")}`);
-        const plain = body.replace(ANSI, "").split("\n");
-        assert.equal(plain[0], "Statistics · Last 30 days · all projects");
-        assert.match(plain.slice(1, 3).join(" "), /Scanned 3 sessions \(4 files\)/);
-        const bar = plain.find((row) => row.includes(title) && row.startsWith("  ")) ?? "";
-        if (width >= 80) assert.equal(bar, `  ${titles}`, "every sub-menu is named");
-        else
-          assert.match(
-            bar,
-            new RegExp(`\\(\\d/${STATS_SECTIONS.length}\\)$`),
-            "narrow bars name the position",
-          );
-        const content = plain.slice(plain.indexOf(bar) + 1).join("\n");
-        if (width >= 80) {
-          for (const text of owners[id].has)
-            assert.ok(content.includes(text), `${id} shows ${text}`);
-          for (const text of owners[id].lacks)
-            assert.ok(!content.includes(text), `${id} leaves ${text} to another section`);
-        }
-      }
+  for (const section of STATS_SECTIONS) {
+    for (const { width, expanded } of layouts([40, 80, 140], [undefined])) {
+      assertSectionView(report, section, width, expanded);
     }
   }
   assert.equal(stepStatsSection("summary", -1), "throughput", "← wraps to the last section");
@@ -1180,7 +1187,10 @@ test("a section renders under the sub-menu bar, below the unchanged two-line hea
     now: NOW,
     scan,
   });
-  assert.ok(!full.includes(titles), "without a section, every section shows and no bar is drawn");
+  assert.ok(
+    !full.includes(SECTION_BAR_TITLES),
+    "without a section, every section shows and no bar is drawn",
+  );
   const order = ["Summary", "Tokens per day", "By Model", "By Feature", "Context & Compaction"];
   const positions = [...order, "\nThroughput", "Throughput per day"].map((text) =>
     full.indexOf(text),
@@ -1323,7 +1333,7 @@ test("collapsed By Model and By Feature fill the 25-row section with as many row
     width: 100,
     section: "models",
   });
-  assert.ok(!/ more \(/.test(few), "a short list shows every row");
+  assert.ok(!few.includes(" more ("), "a short list shows every row");
   const full = formatStats(report, {
     period: "30d",
     scope: "all",

@@ -10,7 +10,7 @@ import {
   TUI_KEYBINDINGS,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { isJsonRecord, isNumber } from "../profile/extensions/lib/runtime-values.ts";
+import { isNumber, isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
 import { SKIP_WITHOUT_ZENTUI } from "./zentui-build.ts";
 import {
   at,
@@ -136,14 +136,18 @@ test(
     const received: string[] = [];
     const wantsReleases = make.wrapped({
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
+      invalidate: () => {
+        inner.invalidate();
+      },
       handleInput: (data: string) => {
         received.push(data);
         if (!isKeyRelease(data)) inner.handleInput(data);
       },
       handleMouse: (event: TuiMouseEvent) => inner.handleMouse(event),
       getText: () => inner.getText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getLines: () => inner.getLines(),
       getCursor: () => inner.getCursor(),
       getPaddingX: () => inner.getPaddingX(),
@@ -338,14 +342,18 @@ test(
         inner.focused = value;
       },
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
+      invalidate: () => {
+        inner.invalidate();
+      },
       handleInput: (data: string) => {
         keys += 1;
         inner.handleInput(data);
       },
       handleMouse: (event: TuiMouseEvent) => inner.handleMouse(event),
       getText: () => inner.getText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getLines: () => inner.getLines(),
       getCursor: () => inner.getCursor(),
       getPaddingX: () => inner.getPaddingX(),
@@ -377,7 +385,7 @@ const LINE_END = "\x05";
 
 function cursorOf(editor: FramedEditor) {
   const cursor = editor.getCursor();
-  assert.ok(isJsonRecord(cursor));
+  assert.ok(isRuntimeRecord(cursor));
   const { line, col } = cursor;
   assert.ok(isNumber(line) && isNumber(col));
   return { line, col };
@@ -513,14 +521,18 @@ test(
     let menuOpen = false;
     const editor = make.wrapped({
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
+      invalidate: () => {
+        inner.invalidate();
+      },
       handleInput: (data: string) => {
         received.push(data);
         inner.handleInput(data);
       },
       handleMouse: (event: TuiMouseEvent) => inner.handleMouse(event),
       getText: () => inner.getText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getLines: () => inner.getLines(),
       getCursor: () => inner.getCursor(),
       getPaddingX: () => inner.getPaddingX(),
@@ -647,7 +659,9 @@ async function recordedEditor(clipboard: ReturnType<typeof testClipboard>["clipb
   const editor = make.wrapped(
     {
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
+      invalidate: () => {
+        inner.invalidate();
+      },
       handleInput: (data: string) => {
         received.push(data);
         inner.handleInput(data);
@@ -655,7 +669,9 @@ async function recordedEditor(clipboard: ReturnType<typeof testClipboard>["clipb
       handleMouse: (event: TuiMouseEvent) => inner.handleMouse(event),
       getText: () => inner.getText(),
       getExpandedText: () => inner.getExpandedText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getLines: () => inner.getLines(),
       getCursor: () => inner.getCursor(),
       getPaddingX: () => inner.getPaddingX(),
@@ -780,7 +796,9 @@ test(
       const { editor } = await recordedEditor(rejecting.clipboard);
       editor.setText(TEXT);
       drag(editor, "world", "line");
-      assert.doesNotThrow(() => editor.handleInput(CTRL_C));
+      assert.doesNotThrow(() => {
+        editor.handleInput(CTRL_C);
+      });
       await settled();
       assert.deepEqual(rejecting.copied, ["world\nsecond "]);
       assert.deepEqual(rejecting.reports, [
@@ -800,7 +818,9 @@ test(
       });
       throwing.editor.setText(TEXT);
       drag(throwing.editor, "world", "line");
-      assert.doesNotThrow(() => throwing.editor.handleInput(CTRL_C));
+      assert.doesNotThrow(() => {
+        throwing.editor.handleInput(CTRL_C);
+      });
       await settled();
       await settled();
       assert.equal(unhandled, 0);
@@ -828,11 +848,133 @@ test(
   },
 );
 
+const WRAPPED_DRAFT = `${"word ".repeat(30)}end\nlast line`;
+
+type SelectAllSubject = {
+  name: string;
+  editor: FramedEditor;
+  clipboard: ReturnType<typeof testClipboard>;
+  received: string[];
+};
+
+type SelectCutKeys = readonly [selectKey: string, cutKey: string];
+
+async function selectAllSubjects(): Promise<SelectAllSubject[]> {
+  const make = await zentui("opencode", "both");
+  const wrappedClipboard = testClipboard();
+  const recorded = await recordedEditor(wrappedClipboard.clipboard);
+  const polishedClipboard = testClipboard();
+  const polished = make.polished(polishedClipboard.clipboard);
+  const polishedReceived: string[] = [];
+  polished.onExtensionShortcut = (data) => {
+    polishedReceived.push(data);
+    return false;
+  };
+  polished.focused = true;
+  return [
+    {
+      name: "wrapped",
+      editor: recorded.editor,
+      clipboard: wrappedClipboard,
+      received: recorded.received,
+    },
+    {
+      name: "polished",
+      editor: polished,
+      clipboard: polishedClipboard,
+      received: polishedReceived,
+    },
+  ];
+}
+
+async function assertSelectAllThenCut(
+  subject: SelectAllSubject,
+  platform: NodeJS.Platform,
+  [selectKey, cutKey]: SelectCutKeys,
+  draft: string,
+): Promise<void> {
+  const { name, editor, clipboard, received } = subject;
+  const where = `${name} on ${platform}, ${JSON.stringify(selectKey)} then ${JSON.stringify(cutKey)}`;
+  editor.setText(draft);
+  editor.handleMouse(at(editor, draft === TEXT ? "world" : "word"));
+  received.length = 0;
+  clipboard.copied.length = 0;
+  editor.handleInput(selectKey);
+  assert.deepEqual(
+    received,
+    [PAGE_DOWN, LINE_END],
+    `${where}: one Page Down covers the wrapped rows, not one Down per row`,
+  );
+  const lines = draft.split("\n");
+  assert.deepEqual(
+    editor.getCursor(),
+    { line: lines.length - 1, col: lines.at(-1)?.length },
+    `${where}: the cursor is at the end`,
+  );
+  if (draft === TEXT) {
+    assert.deepEqual(selected(editor), ["hello world ", "second line"], where);
+  }
+  editor.handleInput(CTRL_C);
+  assert.deepEqual(clipboard.copied, [draft], `${where}: Ctrl+C copies it all`);
+  assert.equal(editor.getText(), draft, `${where}: a copy keeps the draft`);
+  editor.handleInput(cutKey);
+  assert.deepEqual(clipboard.copied, [draft, draft], `${where}: the cut copies`);
+  assert.equal(editor.getText(), "", `${where}: the cut removes it`);
+  assert.deepEqual(selected(editor), [], where);
+  assert.deepEqual(
+    received.filter((key) => key === selectKey || key === cutKey || key === CTRL_C),
+    [],
+    `${where}: the keys go no further`,
+  );
+  await settled();
+  assert.deepEqual(clipboard.reports.slice(-2), Array(2).fill({ copied: true }));
+}
+
+function assertEmptySelectAllAndHome({ name, editor, received }: SelectAllSubject): void {
+  editor.setText("");
+  received.length = 0;
+  editor.handleInput(SUPER_A);
+  assert.equal(editor.getText(), "", name);
+  assert.deepEqual(received, [], `${name}: an empty select-all goes no further`);
+
+  editor.setText(TEXT);
+  editor.handleInput("\x1b[H");
+  assert.deepEqual(editor.getCursor(), { line: 1, col: 0 }, `${name}: Home`);
+}
+
+function assertDarwinCtrlAIsLineStart({ name, editor, received }: SelectAllSubject): void {
+  for (const lineStart of [CTRL_A, KITTY_CTRL_A, REX_CTRL_A]) {
+    const where = `${name} on darwin, ${JSON.stringify(lineStart)}`;
+    editor.setText(TEXT);
+    received.length = 0;
+    editor.handleInput(lineStart);
+    assert.deepEqual(editor.getCursor(), { line: 1, col: 0 }, `${where}: line start`);
+    assert.deepEqual(selected(editor), [], `${where}: nothing selected`);
+    assert.deepEqual(received, [lineStart], `${where}: the key reaches the editor`);
+  }
+}
+
+async function selectAndCut(
+  platform: NodeJS.Platform,
+  keyPairs: readonly SelectCutKeys[],
+): Promise<void> {
+  await withPiKeybindings(async () => {
+    for (const subject of await selectAllSubjects()) {
+      for (const keys of keyPairs) {
+        for (const draft of [TEXT, WRAPPED_DRAFT]) {
+          await assertSelectAllThenCut(subject, platform, keys, draft);
+        }
+      }
+      assertEmptySelectAllAndHome(subject);
+      if (platform === "darwin") assertDarwinCtrlAIsLineStart(subject);
+    }
+  });
+}
+
 test(
   "Cmd+A, or Ctrl+A outside macOS, selects the whole draft, and Ctrl+X or Cmd+X cuts it",
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
-    const WRAPPED = `${"word ".repeat(30)}end\nlast line`;
     const cases = [
       {
         platform: "darwin",
@@ -855,90 +997,6 @@ test(
     for (const { platform, keyPairs } of cases) {
       await onPlatform(platform, () => selectAndCut(platform, keyPairs));
     }
-
-    async function selectAndCut(
-      platform: NodeJS.Platform,
-      keyPairs: readonly (readonly [string, string])[],
-    ): Promise<void> {
-      await withPiKeybindings(async () => {
-        const make = await zentui("opencode", "both");
-        const wrappedClipboard = testClipboard();
-        const recorded = await recordedEditor(wrappedClipboard.clipboard);
-        const polishedClipboard = testClipboard();
-        const polished = make.polished(polishedClipboard.clipboard);
-        const polishedReceived: string[] = [];
-        polished.onExtensionShortcut = (data) => {
-          polishedReceived.push(data);
-          return false;
-        };
-        polished.focused = true;
-        for (const [name, editor, clipboard, received] of [
-          ["wrapped", recorded.editor, wrappedClipboard, recorded.received],
-          ["polished", polished, polishedClipboard, polishedReceived],
-        ] as const) {
-          for (const [selectKey, cutKey] of keyPairs) {
-            for (const draft of [TEXT, WRAPPED]) {
-              const where = `${name} on ${platform}, ${JSON.stringify(selectKey)} then ${JSON.stringify(cutKey)}`;
-              editor.setText(draft);
-              editor.handleMouse(at(editor, draft === TEXT ? "world" : "word"));
-              received.length = 0;
-              clipboard.copied.length = 0;
-              editor.handleInput(selectKey);
-              assert.deepEqual(
-                received,
-                [PAGE_DOWN, LINE_END],
-                `${where}: one Page Down covers the wrapped rows, not one Down per row`,
-              );
-              const lines = draft.split("\n");
-              assert.deepEqual(
-                editor.getCursor(),
-                { line: lines.length - 1, col: lines.at(-1)?.length },
-                `${where}: the cursor is at the end`,
-              );
-              if (draft === TEXT) {
-                assert.deepEqual(selected(editor), ["hello world ", "second line"], where);
-              }
-              editor.handleInput(CTRL_C);
-              assert.deepEqual(clipboard.copied, [draft], `${where}: Ctrl+C copies it all`);
-              assert.equal(editor.getText(), draft, `${where}: a copy keeps the draft`);
-              editor.handleInput(cutKey);
-              assert.deepEqual(clipboard.copied, [draft, draft], `${where}: the cut copies`);
-              assert.equal(editor.getText(), "", `${where}: the cut removes it`);
-              assert.deepEqual(selected(editor), [], where);
-              assert.deepEqual(
-                received.filter((key) => key === selectKey || key === cutKey || key === CTRL_C),
-                [],
-                `${where}: the keys go no further`,
-              );
-              await settled();
-              assert.deepEqual(clipboard.reports.slice(-2), Array(2).fill({ copied: true }));
-            }
-          }
-
-          editor.setText("");
-          received.length = 0;
-          editor.handleInput(SUPER_A);
-          assert.equal(editor.getText(), "", name);
-          assert.deepEqual(received, [], `${name}: an empty select-all goes no further`);
-
-          editor.setText(TEXT);
-          editor.handleInput("\x1b[H");
-          assert.deepEqual(editor.getCursor(), { line: 1, col: 0 }, `${name}: Home`);
-
-          if (platform === "darwin") {
-            for (const lineStart of [CTRL_A, KITTY_CTRL_A, REX_CTRL_A]) {
-              const where = `${name} on darwin, ${JSON.stringify(lineStart)}`;
-              editor.setText(TEXT);
-              received.length = 0;
-              editor.handleInput(lineStart);
-              assert.deepEqual(editor.getCursor(), { line: 1, col: 0 }, `${where}: line start`);
-              assert.deepEqual(selected(editor), [], `${where}: nothing selected`);
-              assert.deepEqual(received, [lineStart], `${where}: the key reaches the editor`);
-            }
-          }
-        }
-      });
-    }
   },
 );
 
@@ -953,7 +1011,9 @@ test(
     let escapeCloses = true;
     const editor = make.wrapped({
       render: (width: number) => inner.render(width),
-      invalidate: () => inner.invalidate(),
+      invalidate: () => {
+        inner.invalidate();
+      },
       handleInput: (data: string) => {
         received.push(data);
         if (menuOpen) {
@@ -964,7 +1024,9 @@ test(
       },
       handleMouse: (event: TuiMouseEvent) => inner.handleMouse(event),
       getText: () => inner.getText(),
-      setText: (text: string) => inner.setText(text),
+      setText: (text: string) => {
+        inner.setText(text);
+      },
       getLines: () => inner.getLines(),
       getCursor: () => inner.getCursor(),
       getPaddingX: () => inner.getPaddingX(),

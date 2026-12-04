@@ -45,7 +45,9 @@ export function registerCodeModeToolPreflight(
       broker = undefined;
     },
   };
-  pi.on("session_shutdown", () => registration.dispose());
+  pi.on("session_shutdown", () => {
+    registration.dispose();
+  });
   pi.events.emit(PREFLIGHT_REQUEST_CHANNEL, { protocol: PREFLIGHT_PROTOCOL });
   return registration;
 }

@@ -18,6 +18,7 @@ import {
   type UsageLimitPolicy,
 } from "../src/usage-limit-seam.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 export type RunResult = Awaited<ReturnType<AgentManagerRunner["runAgent"]>>;
 export type ResumeResult = Awaited<ReturnType<AgentManagerRunner["resumeAgent"]>>;
@@ -121,11 +122,17 @@ export async function createUsageLimitEnv(
       get signal() {
         return base.signal;
       },
-      abort: () => base.abort(),
+      abort: () => {
+        base.abort();
+      },
       hasPendingMessages: () => base.hasPendingMessages(),
-      shutdown: () => base.shutdown(),
+      shutdown: () => {
+        base.shutdown();
+      },
       getContextUsage: () => base.getContextUsage(),
-      compact: (options) => base.compact(options),
+      compact: (options) => {
+        base.compact(options);
+      },
       getSystemPrompt: () => base.getSystemPrompt(),
     };
   }
@@ -206,22 +213,23 @@ export function installPolicy(state: FakePolicyState, owner: string): InstalledP
   const policy: UsageLimitPolicy = {
     owner,
     generation: 1,
-    preference: async () => state.preference,
+    preference: () => promiseFrom(() => state.preference),
     classify: (input) =>
       state.classification === undefined
         ? undefined
         : { ...state.classification, provider: input.provider, modelId: input.modelId },
-    corroborate: async (classification) => {
-      state.corroborations++;
-      state.corroborated.push(classification);
-      const answer = state.corroborate(state.corroborations);
-      const result: FixtureCorroborationResult = {
-        ready: answer.ready,
-        classification: { ...classification, resetAt: answer.resetAt ?? classification.resetAt },
-      };
-      if (answer.evidence !== undefined) result.evidence = answer.evidence;
-      return result;
-    },
+    corroborate: (classification) =>
+      promiseFrom(() => {
+        state.corroborations++;
+        state.corroborated.push(classification);
+        const answer = state.corroborate(state.corroborations);
+        const result: FixtureCorroborationResult = {
+          ready: answer.ready,
+          classification: { ...classification, resetAt: answer.resetAt ?? classification.resetAt },
+        };
+        if (answer.evidence !== undefined) result.evidence = answer.evidence;
+        return result;
+      }),
     pickFallback: (_current, fallbackContext) => {
       state.fallbackContexts.push(fallbackContext);
       return state.pick;

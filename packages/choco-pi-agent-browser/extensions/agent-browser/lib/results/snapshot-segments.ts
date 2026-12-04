@@ -121,11 +121,11 @@ export function parseSnapshotLines(snapshot: string): SnapshotLine[] {
     .filter((line) => line.length > 0)
     .map((raw, index) => {
       const trimmed = raw.trimStart();
-      const depth = Math.floor(((raw.match(/^\s*/) ?? [""])[0].length ?? 0) / 2);
-      const role = trimmed.match(/^[-*]\s+([^\s"]+)/)?.[1] ?? "unknown";
-      const name = normalizeWhitespace(trimmed.match(/"([^"]*)"/)?.[1] ?? "");
-      const ref = trimmed.match(/\bref=([^,\]\s]+)/)?.[1];
-      const headingLevel = trimmed.match(/\blevel=(\d+)/)?.[1];
+      const depth = Math.floor(((/^\s*/.exec(raw) ?? [""])[0].length ?? 0) / 2);
+      const role = /^[-*]\s+([^\s"]+)/.exec(trimmed)?.[1] ?? "unknown";
+      const name = normalizeWhitespace(/"([^"]*)"/.exec(trimmed)?.[1] ?? "");
+      const ref = /\bref=([^,\]\s]+)/.exec(trimmed)?.[1];
+      const headingLevel = /\blevel=(\d+)/.exec(trimmed)?.[1];
       return {
         depth,
         headingLevel: headingLevel ? Number(headingLevel) : undefined,
@@ -187,29 +187,29 @@ function scoreSegment(segment: SnapshotSegment): number {
   return score;
 }
 
+function hasDuplicateSegmentAncestor(stack: SnapshotLine[], line: SnapshotLine): boolean {
+  const normalizedName = normalizeWhitespace(line.name.toLowerCase());
+  for (let index = stack.length - 1; index >= 0; index -= 1) {
+    const ancestor = stack[index];
+    if (
+      normalizedName.length > 0 &&
+      normalizeWhitespace(ancestor.name.toLowerCase()) === normalizedName &&
+      SNAPSHOT_SEGMENT_ROOT_ROLES.has(ancestor.role)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildSnapshotSegments(snapshotLines: SnapshotLine[]): SnapshotSegment[] {
   const roots: SnapshotLine[] = [];
   const stack: SnapshotLine[] = [];
 
   for (const line of snapshotLines) {
     stack.length = line.depth;
-    if (isPotentialSegmentRootLine(line)) {
-      const normalizedName = normalizeWhitespace(line.name.toLowerCase());
-      let duplicateAncestor: SnapshotLine | undefined;
-      for (let index = stack.length - 1; index >= 0; index -= 1) {
-        const ancestor = stack[index];
-        if (
-          normalizedName.length > 0 &&
-          normalizeWhitespace(ancestor.name.toLowerCase()) === normalizedName &&
-          SNAPSHOT_SEGMENT_ROOT_ROLES.has(ancestor.role)
-        ) {
-          duplicateAncestor = ancestor;
-          break;
-        }
-      }
-      if (!duplicateAncestor) {
-        roots.push(line);
-      }
+    if (isPotentialSegmentRootLine(line) && !hasDuplicateSegmentAncestor(stack, line)) {
+      roots.push(line);
     }
     stack[line.depth] = line;
   }
@@ -291,7 +291,7 @@ export function getMeaningfulSegmentLines(segment: SnapshotSegment): SnapshotLin
 }
 
 function formatPreviewLine(line: SnapshotLine, baseDepth: number): string {
-  const leadingWhitespace = (line.raw.match(/^\s*/) ?? [""])[0].length;
+  const leadingWhitespace = (/^\s*/.exec(line.raw) ?? [""])[0].length;
   const stripChars = Math.min(leadingWhitespace, Math.max(0, baseDepth) * 2);
   return truncateText(line.raw.slice(stripChars), SNAPSHOT_LINE_MAX_CHARS);
 }

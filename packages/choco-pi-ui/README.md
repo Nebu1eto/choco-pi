@@ -206,9 +206,12 @@ themes, so `"theme": "nord-dark"` needs no separate theme package.
 
 ## Config
 
-User config lives at `~/.pi/agent/choco-pi-ui.json`; a pre-existing
-`~/.pi/agent/pi-choco-ui.json` or `~/.pi/agent/zentui.json` is still read and
-written when the preferred file is absent. The file is optional: missing or invalid known values fall back to choco-ui defaults, unknown keys are ignored at runtime, and `/preferences` can patch color-source settings, UI feature toggles, built-in footer segment visibility, and third-party status visibility and placement.
+User config lives in Pi's global `~/.pi/agent/settings.json` under `chocoPi.ui`
+(the agent directory follows `PI_CODING_AGENT_DIR`). On first start, the first
+existing legacy file among `choco-pi-ui.json`, `pi-choco-ui.json`, and
+`zentui.json` in the agent directory moves into that section once and is renamed
+to `<name>.migrated`; an existing `chocoPi.ui` section is never overwritten. The
+section is optional: missing or invalid known values fall back to choco-ui defaults, unknown keys are ignored at runtime, and `/preferences` can patch color-source settings, UI feature toggles, built-in footer segment visibility, and third-party status visibility and placement. The JSON examples below show the contents of `chocoPi.ui`.
 
 A status switched off in `/preferences` is stored as `"off"` under
 `components.footer.styles.starship.extensionStatuses.placements`, keyed by the
@@ -545,7 +548,7 @@ Footer visibility is controlled by `components.footer.style`: use `starship`, `n
 
 ## Editor Metadata Format
 
-Set `metadataFormat` under either opencode style in `~/.pi/agent/choco-pi-ui.json` to customize that style's metadata row. The two variants retain independent values:
+Set `metadataFormat` under either opencode style in `chocoPi.ui` of `~/.pi/agent/settings.json` to customize that style's metadata row. The two variants retain independent values:
 
 ```json
 {

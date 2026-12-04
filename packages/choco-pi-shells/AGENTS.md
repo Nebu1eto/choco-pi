@@ -34,7 +34,7 @@ Keep both field names and channel names stable; the host bridge matches them lit
 ## Verification
 
 ```bash
-cd packages/choco-pi-shells && npx tsc -p tsconfig.json
+cd packages/choco-pi-shells && ../../node_modules/.bin/tsrs --noEmit
 cd <repo-root> && node --test packages/choco-pi-shells/tests/*.test.ts
 ```
 

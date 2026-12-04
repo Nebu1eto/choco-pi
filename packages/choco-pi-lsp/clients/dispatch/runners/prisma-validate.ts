@@ -16,10 +16,10 @@ function parsePrismaValidateOutput(raw: string, filePath: string): Diagnostic[] 
   if (!output) return [];
 
   const message =
-    output.match(/Error:\s*(.+)$/i)?.[1]?.trim() ??
-    output.match(/Validation Error Count:\s*\d+\s*(.+)$/i)?.[1]?.trim() ??
+    /Error:\s*(.+)$/i.exec(output)?.[1]?.trim() ??
+    /Validation Error Count:\s*\d+\s*(.+)$/i.exec(output)?.[1]?.trim() ??
     output;
-  const lineMatch = output.match(/:(\d+)(?::\d+)?\b/);
+  const lineMatch = /:(\d+)(?::\d+)?\b/.exec(output);
 
   return [
     {

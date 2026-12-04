@@ -5,7 +5,7 @@ interface ChildContextRegistry {
 }
 
 function isChildContextRegistry<T>(value: T): value is T & ChildContextRegistry {
-  return isJsonObject(value) && value["isChildSessionContext"] instanceof Function;
+  return isJsonObject(value) && value.isChildSessionContext instanceof Function;
 }
 
 const SUBAGENTS_MANAGER_KEY = Symbol.for("pi-subagents:manager");

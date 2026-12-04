@@ -35,8 +35,19 @@ function contentHash(messages: readonly ContextInjectionMessage[]): string {
   return hash.digest("hex");
 }
 
+function appendProjectedBatch<Message, Input>(
+  result: Input[],
+  messages: Message[],
+  project: (message: Message) => Input | undefined,
+): void {
+  for (const candidate of structuredClone(messages)) {
+    const projected = project(candidate);
+    if (projected !== undefined) result.push(projected);
+  }
+}
+
 export class ContextInjectionHistory<Message extends ContextInjectionMessage> {
-  private sessions = new Map<string, InjectionState<Message>>();
+  private readonly sessions = new Map<string, InjectionState<Message>>();
 
   clear(sessionId: string | undefined): void {
     if (sessionId) this.sessions.delete(sessionId);
@@ -135,11 +146,7 @@ export class ContextInjectionHistory<Message extends ContextInjectionMessage> {
     const result: Message[] = [];
     let batchIndex = 0;
     for (let i = 0; i <= messages.length; i++) {
-      for (
-        let batch = batches[batchIndex];
-        batch && batch.index === i;
-        batch = batches[batchIndex]
-      ) {
+      for (let batch = batches[batchIndex]; batch?.index === i; batch = batches[batchIndex]) {
         result.push(...structuredClone(batch.messages));
         batchIndex++;
       }
@@ -161,15 +168,8 @@ export class ContextInjectionHistory<Message extends ContextInjectionMessage> {
     const result: Input[] = [];
     let batchIndex = 0;
     for (let i = 0; i <= messages.length; i++) {
-      for (
-        let batch = batches[batchIndex];
-        batch && batch.index === i;
-        batch = batches[batchIndex]
-      ) {
-        for (const candidate of structuredClone(batch.messages)) {
-          const projected = project(candidate);
-          if (projected !== undefined) result.push(projected);
-        }
+      for (let batch = batches[batchIndex]; batch?.index === i; batch = batches[batchIndex]) {
+        appendProjectedBatch(result, batch.messages, project);
         batchIndex++;
       }
       const message = messages[i];

@@ -98,6 +98,11 @@ export function hintMistralToolResult(
   );
 }
 
+function soleText(content: UserMessage["content"]): string | undefined {
+  if (isString(content)) return content;
+  return content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
+}
+
 export function extendMistralSteer(
   message: UserMessage,
   limitTurn: AssistantMessage | undefined,
@@ -105,12 +110,7 @@ export function extendMistralSteer(
   if (!limitTurn) return undefined;
   if (!isMistralTarget({ provider: limitTurn.provider, id: limitTurn.model }, "turn_limit"))
     return undefined;
-  const content = message.content;
-  const text = isString(content)
-    ? content
-    : content.length === 1 && content[0]?.type === "text"
-      ? content[0].text
-      : undefined;
+  const text = soleText(message.content);
   if (text !== SUBAGENT_TURN_LIMIT_STEER) return undefined;
   return { ...message, content: [{ type: "text", text: text + "\n" + NO_MORE_TOOLS }] };
 }

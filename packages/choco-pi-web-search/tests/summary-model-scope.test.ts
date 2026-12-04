@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -12,9 +11,51 @@ import {
   modelMatchesEnabledPatterns,
 } from "../summary-model-scope.ts";
 import { generateSummaryDraft, SUMMARY_GENERATION_DEADLINE_MS } from "../summary-review.ts";
+import { settle } from "./test-support.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { SummaryGenerationContext } from "../summary-review.ts";
+import type { QueryResultData } from "../storage.ts";
+
+type CompletionOptions = Parameters<NonNullable<Parameters<typeof generateSummaryDraft>[5]>>[2];
+
+function testModel(provider: string, id: string, reasoning = false): Model<Api> {
+  return {
+    id,
+    name: id,
+    api: "test-api",
+    provider,
+    baseUrl: "https://example.test",
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning,
+    contextWindow: 100_000,
+    maxTokens: 4_000,
+  };
+}
+
+function textAnswer(text: string): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "test-api",
+    provider: "test",
+    model: "test-model",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: Date.now(),
+  };
+}
 
 const indexUrl = new URL("../extension.ts", import.meta.url).href;
-const sourceText = (path) => readFile(new URL(path, import.meta.url), "utf8");
+const sourceText = (path: string) => readFile(new URL(path, import.meta.url), "utf8");
 const [extensionConfigSrc, searchRuntimeSrc, webSearchToolSrc, summarySrc] = await Promise.all([
   sourceText("../extension-config.ts"),
   sourceText("../search-runtime.ts"),
@@ -23,24 +64,24 @@ const [extensionConfigSrc, searchRuntimeSrc, webSearchToolSrc, summarySrc] = awa
 ]);
 const indexSrc = [extensionConfigSrc, searchRuntimeSrc, webSearchToolSrc].join("\n");
 
-function summaryContext() {
-  const model = { provider: "anthropic", id: "claude-haiku-4-5" };
+function summaryContext(): SummaryGenerationContext {
+  const model = testModel("anthropic", "claude-haiku-4-5");
   return {
     modelRegistry: {
       find: () => model,
       getAvailable: () => [model],
-      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+      getApiKeyAndHeaders: () => settle(() => ({ ok: true, apiKey: "test-key" })),
     },
     cwd: process.cwd(),
     isProjectTrusted: () => false,
   };
 }
 
-const summaryResults = [
+const summaryResults: QueryResultData[] = [
   {
     query: "test query",
     answer: "A test answer.",
-    results: [{ title: "Test source", url: "https://example.com" }],
+    results: [{ title: "Test source", url: "https://example.com", snippet: "" }],
     error: null,
     provider: "test",
   },
@@ -64,8 +105,8 @@ after(() => {
 });
 
 test("never-settling summary completion returns a deterministic deadline fallback", async () => {
-  let completionSignal;
-  const neverSettles = new Promise(() => {});
+  let completionSignal: AbortSignal | undefined;
+  const neverSettles = new Promise<AssistantMessage>(() => {});
   const startedAt = Date.now();
   const result = await generateSummaryDraft(
     summaryResults,
@@ -74,7 +115,7 @@ test("never-settling summary completion returns a deterministic deadline fallbac
     undefined,
     undefined,
     (_model, _request, options) => {
-      completionSignal = options.signal;
+      completionSignal = options?.signal;
       return neverSettles;
     },
     20,
@@ -84,7 +125,7 @@ test("never-settling summary completion returns a deterministic deadline fallbac
   assert.equal(result.meta.fallbackUsed, true);
   assert.equal(result.meta.fallbackReason, "summary-generation-timeout");
   assert.equal(result.meta.phase, "deterministic-fallback");
-  assert.equal(completionSignal.aborted, true);
+  assert.equal(completionSignal?.aborted, true);
 });
 
 test("model resolution errors after the deadline return timeout fallback", async () => {
@@ -111,8 +152,10 @@ test("model resolution errors after the deadline return timeout fallback", async
 
 test("caller abort takes precedence over a pending summary completion", async () => {
   const controller = new AbortController();
-  const neverSettles = new Promise(() => {});
-  setTimeout(() => controller.abort(), 10);
+  const neverSettles = new Promise<AssistantMessage>(() => {});
+  setTimeout(() => {
+    controller.abort();
+  }, 10);
 
   await assert.rejects(
     () =>
@@ -152,7 +195,7 @@ test("summary model scope matches nested provider model ids and thinking suffixe
 });
 
 test("summary generation resolves preferred models through routed providers", async () => {
-  const routedModel = { provider: "openrouter", id: "anthropic/claude-haiku-4-5" };
+  const routedModel = testModel("openrouter", "anthropic/claude-haiku-4-5");
   let completeCalled = false;
   const result = await generateSummaryDraft(
     summaryResults,
@@ -160,7 +203,7 @@ test("summary generation resolves preferred models through routed providers", as
       modelRegistry: {
         find: () => undefined,
         getAvailable: () => [routedModel],
-        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+        getApiKeyAndHeaders: () => settle(() => ({ ok: true, apiKey: "test-key" })),
       },
       cwd: process.cwd(),
       isProjectTrusted: () => false,
@@ -170,10 +213,7 @@ test("summary generation resolves preferred models through routed providers", as
     undefined,
     () => {
       completeCalled = true;
-      return Promise.resolve({
-        stopReason: "stop",
-        content: [{ type: "text", text: "Routed summary" }],
-      });
+      return Promise.resolve(textAnswer("Routed summary"));
     },
     1000,
   );
@@ -184,9 +224,9 @@ test("summary generation resolves preferred models through routed providers", as
 });
 
 test("summaryModel thinking suffix strips before lookup and reaches completion options", async () => {
-  const model = { provider: "anthropic", id: "claude-haiku-4-5", reasoning: true };
-  const lookups = [];
-  let options;
+  const model = testModel("anthropic", "claude-haiku-4-5", true);
+  const lookups: Array<{ provider: string; id: string }> = [];
+  let options: CompletionOptions;
   const result = await generateSummaryDraft(
     summaryResults,
     {
@@ -196,7 +236,7 @@ test("summaryModel thinking suffix strips before lookup and reaches completion o
           return model;
         },
         getAvailable: () => [],
-        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+        getApiKeyAndHeaders: () => settle(() => ({ ok: true, apiKey: "test-key" })),
       },
       cwd: process.cwd(),
       isProjectTrusted: () => false,
@@ -206,10 +246,7 @@ test("summaryModel thinking suffix strips before lookup and reaches completion o
     undefined,
     (_model, _request, requestOptions) => {
       options = requestOptions;
-      return Promise.resolve({
-        stopReason: "stop",
-        content: [{ type: "text", text: "Low-thinking summary" }],
-      });
+      return Promise.resolve(textAnswer("Low-thinking summary"));
     },
     1000,
   );
@@ -217,19 +254,15 @@ test("summaryModel thinking suffix strips before lookup and reaches completion o
   assert.ok(
     lookups.some((lookup) => lookup.provider === "anthropic" && lookup.id === "claude-haiku-4-5"),
   );
-  assert.equal(options.reasoning, "low");
-  assert.equal(options.reasoningEffort, "low");
+  assert.equal(options?.reasoning, "low");
+  assert.equal(options?.reasoningEffort, "low");
   assert.equal(result.meta.model, "anthropic/claude-haiku-4-5");
 });
 
 test("summaryModel keeps non-thinking colons in model ids", async () => {
-  const model = {
-    provider: "openrouter",
-    id: "nvidia/nemotron-3-super-120b-a12b:free",
-    reasoning: true,
-  };
-  const lookups = [];
-  let options;
+  const model = testModel("openrouter", "nvidia/nemotron-3-super-120b-a12b:free", true);
+  const lookups: Array<{ provider: string; id: string }> = [];
+  let options: CompletionOptions;
   const result = await generateSummaryDraft(
     summaryResults,
     {
@@ -239,7 +272,7 @@ test("summaryModel keeps non-thinking colons in model ids", async () => {
           return model;
         },
         getAvailable: () => [],
-        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+        getApiKeyAndHeaders: () => settle(() => ({ ok: true, apiKey: "test-key" })),
       },
       cwd: process.cwd(),
       isProjectTrusted: () => false,
@@ -249,10 +282,7 @@ test("summaryModel keeps non-thinking colons in model ids", async () => {
     undefined,
     (_model, _request, requestOptions) => {
       options = requestOptions;
-      return Promise.resolve({
-        stopReason: "stop",
-        content: [{ type: "text", text: "Free model summary" }],
-      });
+      return Promise.resolve(textAnswer("Free model summary"));
     },
     1000,
   );
@@ -263,21 +293,21 @@ test("summaryModel keeps non-thinking colons in model ids", async () => {
         lookup.provider === "openrouter" && lookup.id === "nvidia/nemotron-3-super-120b-a12b:free",
     ),
   );
-  assert.equal(options.reasoning, undefined);
-  assert.equal(options.reasoningEffort, undefined);
+  assert.equal(options?.reasoning, undefined);
+  assert.equal(options?.reasoningEffort, undefined);
   assert.equal(result.meta.model, "openrouter/nvidia/nemotron-3-super-120b-a12b:free");
 });
 
 test("summaryModel thinking suffix omits effort for non-reasoning models", async () => {
-  const model = { provider: "anthropic", id: "claude-haiku-4-5", reasoning: false };
-  let options;
+  const model = testModel("anthropic", "claude-haiku-4-5", false);
+  let options: CompletionOptions;
   await generateSummaryDraft(
     summaryResults,
     {
       modelRegistry: {
         find: () => model,
         getAvailable: () => [model],
-        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+        getApiKeyAndHeaders: () => settle(() => ({ ok: true, apiKey: "test-key" })),
       },
       cwd: process.cwd(),
       isProjectTrusted: () => false,
@@ -287,16 +317,13 @@ test("summaryModel thinking suffix omits effort for non-reasoning models", async
     undefined,
     (_model, _request, requestOptions) => {
       options = requestOptions;
-      return Promise.resolve({
-        stopReason: "stop",
-        content: [{ type: "text", text: "No-thinking summary" }],
-      });
+      return Promise.resolve(textAnswer("No-thinking summary"));
     },
     1000,
   );
 
-  assert.equal(options.reasoning, "off");
-  assert.equal(options.reasoningEffort, undefined);
+  assert.equal(options?.reasoning, "off");
+  assert.equal(options?.reasoningEffort, undefined);
 });
 
 test("preferred models resolve through routed providers", () => {
@@ -377,11 +404,14 @@ test("summary generation has a hard deadline and preserves caller cancellation",
   );
 });
 
-async function summaryGenerationDeadline(config) {
+async function summaryGenerationDeadline(config: RuntimeValue) {
   const configDir = await mkdtemp(join(tmpdir(), "pi-web-access-summary-deadline-config-"));
   try {
     if (config !== undefined)
-      await writeFile(join(configDir, "web-search.json"), JSON.stringify(config));
+      await writeFile(
+        join(configDir, "settings.json"),
+        `{"chocoPi":{"webSearch":${JSON.stringify(config)}}}`,
+      );
     const child = spawnSync(process.execPath, ["--input-type=module"], {
       input: `
 				process.env.PI_CODING_AGENT_DIR = ${JSON.stringify(configDir)};

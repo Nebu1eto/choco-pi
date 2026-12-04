@@ -1,5 +1,6 @@
-import { hasErrorCode } from "./runtime-guards.ts";
-import { arr, compile, obj, unknown } from "@earendil-works/pi-schema";
+import { hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
+import { arr, compile, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeGuard } from "../tools/runtime-values.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeFileAtomic, writeFileAtomicAsync } from "./atomic-write.ts";
@@ -43,6 +44,46 @@ interface RegistryFile {
 const RegistryFileSchema = obj({ instances: arr(unknown()) }, { open: true });
 const isRegistryFile = compile(RegistryFileSchema).check;
 
+const LspChildEntrySchema = obj(
+  {
+    pid: num(),
+    serverId: str(),
+    command: str(),
+    marker: opt(str()),
+    spawnedAt: str(),
+    rssBytes: opt(num()),
+    cpuPercent: opt(num()),
+  },
+  { open: true },
+);
+
+const isInstanceEntry: RuntimeGuard<InstanceEntry> = compile(
+  obj(
+    {
+      pid: num(),
+      startedAt: str(),
+      projectRoot: str(),
+      lspChildren: arr(LspChildEntrySchema),
+      lspChildCount: num(),
+      rssBytes: num(),
+      cpuPercent: opt(num()),
+      heartbeatAt: str(),
+      subagent: opt(
+        obj(
+          { marker: opt(str()), agentType: opt(str()), parentPid: opt(num()), runId: opt(str()) },
+          { open: true },
+        ),
+      ),
+    },
+    { open: true },
+  ),
+).check;
+
+function parseRegistryFile(parsed: LspBoundaryValue): RegistryFile | undefined {
+  if (!isRegistryFile(parsed)) return undefined;
+  return { ...parsed, instances: parsed.instances.filter(isInstanceEntry) };
+}
+
 function registryPath(): string {
   return path.join(getGlobalPiLensDir(), "instances.json");
 }
@@ -69,12 +110,8 @@ function recordCorruptRegistryRead(reasonCode: string): void {
 
 function readRegistrySync(): RegistryFile {
   try {
-    const raw = fs.readFileSync(registryPath(), "utf-8");
-    const parsed = JSON.parse(raw);
-    if (isRegistryFile(parsed)) {
-      // SAFETY: The cast intentionally preserves the legacy loader, which checked only the instances array container.
-      return parsed as RegistryFile;
-    }
+    const registry = parseRegistryFile(JSON.parse(fs.readFileSync(registryPath(), "utf-8")));
+    if (registry) return registry;
     recordCorruptRegistryRead("invalid shape");
     return { instances: [] };
   } catch (err) {
@@ -86,12 +123,10 @@ function readRegistrySync(): RegistryFile {
 
 async function readRegistryAsync(): Promise<RegistryFile> {
   try {
-    const raw = await fs.promises.readFile(registryPath(), "utf-8");
-    const parsed = JSON.parse(raw);
-    if (isRegistryFile(parsed)) {
-      // SAFETY: The cast intentionally preserves the legacy loader, which checked only the instances array container.
-      return parsed as RegistryFile;
-    }
+    const registry = parseRegistryFile(
+      JSON.parse(await fs.promises.readFile(registryPath(), "utf-8")),
+    );
+    if (registry) return registry;
     recordCorruptRegistryRead("invalid shape");
     return { instances: [] };
   } catch (err) {

@@ -152,7 +152,7 @@ test("real git context uses correct old and new numbering without changing hunk 
   );
 
   const displayed = hunkWithExpandedContext(hunk, belowResult.expansion);
-  const revealed = displayed.lines[0]!;
+  const revealed = displayed.lines[0];
   const revealedAnchor = buildCommentAnchor(displayed, "RIGHT", revealed.newLine!);
   let collapsed = collapseHunkContext(belowResult.expansion, "above");
   collapsed = collapseHunkContext(collapsed, "below");
@@ -221,7 +221,7 @@ test("expansion is capped per edge and added, deleted, binary, and unread revisi
 
   for (const path of ["added.txt", "deleted.txt"]) {
     const file = requiredFile(model, path);
-    const hunk = file.hunks[0]!;
+    const hunk = file.hunks[0];
     const result = await expandHunkContext({ cwd: root, model, file, hunk, edge: "above" });
     assert.equal(result.addedLines, 0);
   }

@@ -4,6 +4,7 @@ import {
   type PermissionKind,
   type PermissionStatus,
 } from "../../permissions.ts";
+import { jsonObjectOf } from "../../json.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
 import type { PlatformReadyState } from "../types.ts";
 import { HELPER_APP_PATH, macosHelper } from "./helper.ts";
@@ -17,23 +18,6 @@ const SIGNING_MIGRATION_WARNING =
   "If these permissions were enabled before this install/update, macOS invalidated the old grants because " +
   "pi-computer-use.app was re-signed. Re-enable both toggles for the newly signed helper. " +
   "If a toggle is already on, switch it off and on again.";
-
-interface PermissionSourceResponse {
-  attribution?: "helper-app" | string;
-  pid?: number;
-  parentPid?: number;
-  executablePath?: string;
-  parentPath?: string;
-  parentBundleId?: string;
-  macOS?: string;
-}
-
-interface PermissionCheckResponse {
-  accessibility?: boolean;
-  screenRecordingCapturable?: boolean;
-  screenRecordingPreflight?: boolean;
-  source?: PermissionSourceResponse;
-}
 
 const macosPermissionKinds = [
   { kind: "accessibility" as const, openOption: "Open Accessibility Settings (missing)" },
@@ -75,12 +59,8 @@ function missingPermissionMessage(kinds: PermissionKind[]): string {
 }
 
 async function checkPermissions(signal?: AbortSignal): Promise<PermissionStatus> {
-  const result = await macosHelper.command<PermissionCheckResponse>(
-    "checkPermissions",
-    {},
-    { signal },
-  );
-  const rawSource = result?.source;
+  const result = jsonObjectOf(await macosHelper.command("checkPermissions", {}, { signal }));
+  const rawSource = jsonObjectOf(result?.source);
   return {
     accessibility: toBoolean(result?.accessibility),
     screenRecording: toBoolean(result?.screenRecordingCapturable),
@@ -100,7 +80,7 @@ async function checkPermissions(signal?: AbortSignal): Promise<PermissionStatus>
 }
 
 export async function releaseMacosOwnership(signal?: AbortSignal): Promise<boolean> {
-  return await macosHelper.release(signal);
+  return macosHelper.release(signal);
 }
 
 export async function macosForegroundSection(

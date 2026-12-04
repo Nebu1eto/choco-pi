@@ -1,0 +1,317 @@
+{
+  "css/calc-spacing": {
+    "post_filter": "calc_missing_spaces",
+    "bad": ["1:8"],
+    "good": []
+  },
+  "go/go-command-injection": {
+    "post_filter": "go_command_injection_sink",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "go/go-empty-if-err": {
+    "post_filter": "empty_body",
+    "bad": ["1:4"],
+    "good": []
+  },
+  "go/go-hardcoded-secrets": {
+    "post_filter": "check_secret_pattern",
+    "bad": ["1:1", "2:7"],
+    "good": []
+  },
+  "go/go-path-traversal": {
+    "post_filter": "go_path_traversal_sink",
+    "bad": ["1:1"],
+    "good": ["2:1"]
+  },
+  "go/go-sql-injection": {
+    "post_filter": "go_sql_injection_sink",
+    "bad": ["1:4"],
+    "good": []
+  },
+  "java/infinite-loop-java": {
+    "post_filter": "no_break_or_return",
+    "bad": ["1:8"],
+    "good": []
+  },
+  "java/infinite-recursion": {
+    "post_filter": "same_method_no_base_case",
+    "bad": [],
+    "good": []
+  },
+  "java/junit-call-super": {
+    "post_filter": "missing_super_call",
+    "bad": ["1:2"],
+    "good": []
+  },
+  "java/name-capitalization-conflict": {
+    "post_filter": "differs_only_by_case",
+    "bad": [],
+    "good": []
+  },
+  "java/no-double-checked-locking": {
+    "post_filter": "is_double_checked_locking",
+    "bad": ["1:5"],
+    "good": []
+  },
+  "java/no-field-shadowing": {
+    "post_filter": "shadows_parent_field",
+    "bad": ["4:21"],
+    "good": []
+  },
+  "java/resources-closed": {
+    "post_filter": "not_closed_or_try_with_resources",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "java/springboot-default-package": {
+    "post_filter": "in_default_package",
+    "bad": ["2:2"],
+    "good": []
+  },
+  "java/switch-fall-through": {
+    "post_filter": "missing_break_between_cases",
+    "bad": ["2:5"],
+    "good": []
+  },
+  "java/tests-include-assertions": {
+    "post_filter": "no_assertion_call",
+    "bad": ["1:2"],
+    "good": []
+  },
+  "javascript/switch-case-termination-js": {
+    "post_filter": "no_terminating_statement",
+    "bad": [],
+    "good": []
+  },
+  "python/aws-public-access-policy": {
+    "post_filter": "aws_policy_public",
+    "bad": ["1:10", "3:19"],
+    "good": []
+  },
+  "python/bare-except": {
+    "post_filter": "bare_except_only",
+    "bad": [],
+    "good": []
+  },
+  "python/endpoint-204-with-body": {
+    "post_filter": "status_204_with_value_return",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "python/exit-signature-check": {
+    "post_filter": "exit_params_insufficient",
+    "bad": ["2:9", "5:9"],
+    "good": []
+  },
+  "python/in-operator-unsupported": {
+    "post_filter": "check_in_operator_types",
+    "bad": ["2:4"],
+    "good": []
+  },
+  "python/no-super-torchscript": {
+    "post_filter": "torchscript_super_call",
+    "bad": ["4:16"],
+    "good": []
+  },
+  "python/open-invalid-mode": {
+    "post_filter": "open_mode_invalid",
+    "bad": ["1:5", "2:5", "3:5"],
+    "good": []
+  },
+  "python/python-command-injection": {
+    "post_filter": "py_command_injection_sink",
+    "bad": ["2:1"],
+    "good": []
+  },
+  "python/python-cross-language-method": {
+    "post_filter": "match_captures",
+    "bad": ["1:1", "2:1", "3:1", "4:1"],
+    "good": []
+  },
+  "python/python-empty-except": {
+    "post_filter": "python_empty_except",
+    "bad": ["4:5"],
+    "good": []
+  },
+  "python/python-hallucinated-import": {
+    "post_filter": "match_captures",
+    "bad": ["1:6", "2:6", "3:6", "4:6"],
+    "good": []
+  },
+  "python/python-hardcoded-secrets": {
+    "post_filter": "check_secret_pattern",
+    "bad": ["1:1", "2:1"],
+    "good": []
+  },
+  "python/python-insecure-deserialization": {
+    "post_filter": "py_insecure_deserialization_sink",
+    "bad": ["1:7"],
+    "good": []
+  },
+  "python/python-mutable-class-attr": {
+    "post_filter": "not_in_function",
+    "bad": ["2:5", "3:5"],
+    "good": []
+  },
+  "python/python-path-traversal": {
+    "post_filter": "py_path_traversal_sink",
+    "bad": ["1:1"],
+    "good": ["2:1"]
+  },
+  "python/python-special-method-arity": {
+    "post_filter": "special_method_arity",
+    "bad": ["2:9", "3:9", "4:9"],
+    "good": []
+  },
+  "python/python-sql-injection": {
+    "post_filter": "py_sql_injection_sink",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "python/python-ssrf": {
+    "post_filter": "py_ssrf_sink",
+    "bad": ["1:1"],
+    "good": ["2:5"]
+  },
+  "python/python-thread-global-write": {
+    "post_filter": "eq_mod_fn",
+    "bad": ["5:1"],
+    "good": []
+  },
+  "python/python-unsafe-regex": {
+    "post_filter": "regex_first_arg_identifier",
+    "bad": ["2:1"],
+    "good": []
+  },
+  "python/return-in-generator": {
+    "post_filter": "is_generator_with_valued_return",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "python/send-file-mimetype": {
+    "post_filter": "missing_mimetype_and_download_name",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "python/slots-assignment-mismatch": {
+    "post_filter": "slots_attribute_mismatch",
+    "bad": ["3:5"],
+    "good": []
+  },
+  "python/string-format-arity-mismatch": {
+    "post_filter": "format_arity_mismatch",
+    "bad": ["1:1", "2:1", "3:1"],
+    "good": []
+  },
+  "python/python-print-statement": {
+    "post_filter": "not_in_test_block",
+    "bad": ["2:5", "4:5"],
+    "good": []
+  },
+  "tsx/no-nested-links": {
+    "post_filter": "no_nested_anchor_chain",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "typescript/console-statement": {
+    "post_filter": "not_in_test_block",
+    "bad": ["1:1", "2:1"],
+    "good": []
+  },
+  "typescript/duplicate-function-arg": {
+    "post_filter": "same_param_name",
+    "bad": ["1:14"],
+    "good": []
+  },
+  "typescript/empty-switch-case": {
+    "post_filter": "is_empty_block",
+    "bad": [],
+    "good": []
+  },
+  "typescript/ts-incomplete-assertion": {
+    "post_filter": "incomplete_assertion",
+    "bad": ["1:1", "2:1", "3:1"],
+    "good": []
+  },
+  "typescript/infinite-loop": {
+    "post_filter": "no_break_or_return_in_body",
+    "bad": ["1:14"],
+    "good": []
+  },
+  "typescript/mixed-async-styles": {
+    "post_filter": "has_mixed_async",
+    "bad": ["1:26"],
+    "good": []
+  },
+  "typescript/no-console-in-tests": {
+    "post_filter": "in_test_block",
+    "bad": ["3:3"],
+    "good": []
+  },
+  "typescript/switch-case-termination": {
+    "post_filter": "no_terminating_statement",
+    "bad": [],
+    "good": []
+  },
+  "typescript/ts-command-injection": {
+    "post_filter": "ts_command_injection_sink",
+    "bad": ["1:1"],
+    "good": []
+  },
+  "typescript/ts-detached-async-call": {
+    "post_filter": "ts_detached_async_call",
+    "bad": ["1:1", "2:1"],
+    "good": []
+  },
+  "typescript/ts-hallucinated-react-import": {
+    "post_filter": "match_captures",
+    "bad": ["1:10", "1:21", "1:27", "2:10"],
+    "good": []
+  },
+  "typescript/ts-insecure-random": {
+    "post_filter": "ts_insecure_random_source",
+    "bad": ["1:15"],
+    "good": []
+  },
+  "typescript/ts-ssrf": {
+    "post_filter": "ts_ssrf_sink",
+    "bad": ["1:7"],
+    "good": ["1:40"]
+  },
+  "typescript/ts-weak-hash": {
+    "post_filter": "ts_weak_hash_algorithm",
+    "bad": ["1:21"],
+    "good": []
+  },
+  "typescript/unsafe-regex": {
+    "post_filter": "unsafe_regex_dynamic_identifier",
+    "bad": ["2:25"],
+    "good": []
+  },
+  "typescript/variable-shadowing": {
+    "post_filter": "name_matches_param",
+    "bad": ["1:18"],
+    "good": []
+  },
+  "typescript/constructor-super": {
+    "post_filter": "no_super_call",
+    "bad": ["1:15"],
+    "good": []
+  },
+  "typescript/empty-catch": {
+    "post_filter": "empty_body",
+    "bad": ["3:10"],
+    "good": []
+  },
+  "typescript/hardcoded-secrets": {
+    "post_filter": "check_secret_pattern",
+    "bad": ["1:7", "2:7"],
+    "good": []
+  },
+  "typescript/long-parameter-list": {
+    "post_filter": "count_params",
+    "bad": ["1:10"],
+    "good": []
+  }
+}

@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -56,9 +57,9 @@ const SIDECAR = {
 function summarizer(model: ReturnType<typeof fakeModel>, onCall: () => void): TextSummarizer {
   return {
     scope: { provider: model.provider, model: model.id, baseUrl: model.baseUrl },
-    summarize: async () => {
+    summarize: () => {
       onCall();
-      return {
+      return Promise.resolve({
         text: SUMMARY,
         usage: {
           input: 10,
@@ -70,7 +71,7 @@ function summarizer(model: ReturnType<typeof fakeModel>, onCall: () => void): Te
         },
         stopReason: "stop",
         toolCallCount: 0,
-      };
+      });
     },
   };
 }
@@ -137,7 +138,8 @@ test(
         const host = await createHost({
           contextWindow: 100_000,
           extensions: [recordNotices(notices), compactionWithSidecar(file)],
-          respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 1 }),
+          respond: (index) =>
+            Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 1 })),
         });
         try {
           const ownerKey = mainOwnerKey(host.manager.getSessionId());
@@ -202,7 +204,7 @@ test(
           const host = await createHost({
             contextWindow: 100_000,
             extensions: [recordNotices(notices), compactionWithSidecar(file)],
-            respond: async (index) => reply(`R${index}`, { usageInput: 60_000 + index }),
+            respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 60_000 + index })),
           });
           try {
             const ownerKey = mainOwnerKey(host.manager.getSessionId());
@@ -274,7 +276,7 @@ test(
       coordinators: new Map(),
       delivered: new Map(),
     };
-    const getter = Object.getOwnPropertyDescriptor(slot, "schemaVersion")?.get;
+    const versionDescriptor = Object.getOwnPropertyDescriptor(slot, "schemaVersion");
     Object.defineProperty(globalThis, V2_SYMBOL, { value: slot, configurable: true });
     try {
       assert.deepEqual(registryAvailability(), { status: "conflict" }, "probe does not throw");
@@ -284,7 +286,7 @@ test(
         const host = await createHost({
           contextWindow: 100_000,
           extensions: [recordNotices(notices), compactionWithSidecar(file)],
-          respond: async (index) => reply(`R${index}`, { usageInput: 60_000 + index }),
+          respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 60_000 + index })),
         });
         try {
           const ownerKey = mainOwnerKey(host.manager.getSessionId());
@@ -306,7 +308,7 @@ test(
       });
       const after = Object.getOwnPropertyDescriptor(globalThis, V2_SYMBOL);
       assert.equal(after?.value, slot, "the slot keeps its identity");
-      assert.equal(Object.getOwnPropertyDescriptor(slot, "schemaVersion")?.get, getter);
+      assert.deepEqual(Object.getOwnPropertyDescriptor(slot, "schemaVersion"), versionDescriptor);
       assert.deepEqual(Object.keys(slot), [
         "schemaVersion",
         "backendFactories",

@@ -67,366 +67,450 @@ export interface GoalRuntimeControllerOptions {
 
 const DEFAULT_STATUS_REFRESH_INTERVAL_MS = 1_000;
 
-export function createGoalRuntimeController(
-  pi: ExtensionAPI,
-  options: GoalRuntimeControllerOptions = {},
-): GoalRuntimeController {
-  const now = options.now ?? Date.now;
-  const runtimeState = createGoalRuntimeState();
-  const persistence = createGoalPersistence({ pi });
-  let recoveryOwnershipOwner: string | undefined;
-  let latestCtx: ExtensionContext | null = null;
-  let unsubscribeRevoke: (() => void) | undefined;
-  let unsubscribeBackgroundWork: (() => void) | undefined;
+const OBJECTIVE_CHANGE_REJECTED =
+  "objective change rejected: user_request must be a verbatim quote, exactly as written, of a message the user sent since the current objective revision; messages from before that revision do not count. Change the objective only when the user explicitly asks; otherwise keep pursuing the current objective.";
 
-  const backgroundWait = createBackgroundWait({
-    getOwnerSessionId: () => recoveryOwnershipOwner,
-    isGoalActive: () => persistence.getGoal()?.status === "active",
-    now,
-  });
+class GoalRuntime {
+  private readonly pi: ExtensionAPI;
+  private readonly now: () => number;
+  private readonly runtimeState: ReturnType<typeof createGoalRuntimeState>;
+  private readonly persistence: ReturnType<typeof createGoalPersistence>;
+  private readonly backgroundWait: ReturnType<typeof createBackgroundWait>;
+  private readonly providerLimitAutoResume: ReturnType<
+    typeof createProviderLimitAutoResumeScheduler
+  >;
+  private readonly status: ReturnType<typeof createGoalRuntimeStatus>;
+  private readonly continuation: ReturnType<typeof createContinuationScheduler>;
+  private readonly stateController: ReturnType<typeof createGoalStateController>;
+  private readonly goalAccounting: ReturnType<typeof createGoalAccounting>;
+  private readonly recoveryRuntime: ReturnType<typeof createGoalRecoveryRuntime<ExtensionContext>>;
+  private readonly eventHandlers: GoalRuntimeEventHandlers;
+  private readonly recoveryOwnership: ReturnType<typeof createGoalRecoveryOwnershipPublisher>;
+  private readonly runtimeAccess: ReturnType<typeof createGoalRuntimeAccessPublisher>;
+  private recoveryOwnershipOwner: string | undefined;
+  private latestCtx: ExtensionContext | null = null;
+  private unsubscribeRevoke: (() => void) | undefined;
+  private unsubscribeBackgroundWork: (() => void) | undefined;
+  private autoResumeContext: ExtensionContext | null = null;
 
-  const clearActiveAccounting = (): void => {
-    runtimeState.accounting.activeGoalId = null;
-    runtimeState.accounting.lastAccountedAt = null;
-    runtimeState.accounting.carriedMs = 0;
-  };
-
-  const resetErrorRecovery = (): void => {
-    resetRecoveryMachine(runtimeState.recoveryState);
-  };
-
-  const goalForDisplay = () =>
-    goalWithLiveUsage(
-      persistence.getGoal(),
-      runtimeState.accounting.activeGoalId,
-      runtimeState.accounting.lastAccountedAt,
-      now(),
+  constructor(pi: ExtensionAPI, options: GoalRuntimeControllerOptions) {
+    this.pi = pi;
+    this.now = options.now ?? Date.now;
+    this.runtimeState = createGoalRuntimeState();
+    this.persistence = createGoalPersistence({ pi });
+    this.backgroundWait = createBackgroundWait({
+      getOwnerSessionId: () => this.recoveryOwnershipOwner,
+      isGoalActive: () => this.persistence.getGoal()?.status === "active",
+      now: this.now,
+    });
+    this.providerLimitAutoResume = createProviderLimitAutoResumeScheduler({
+      onTimer: (goalId) => this.resumeFromProviderLimit(goalId),
+    });
+    this.status = this.createStatus(
+      options.statusRefreshIntervalMs ?? DEFAULT_STATUS_REFRESH_INTERVAL_MS,
     );
+    this.continuation = this.createContinuation();
+    this.stateController = this.createStateController();
+    this.goalAccounting = this.createGoalAccounting();
+    this.recoveryRuntime = this.createRecoveryRuntime();
+    this.eventHandlers = this.createEventHandlers();
+    this.recoveryOwnership = createGoalRecoveryOwnershipPublisher({
+      getOwnerSessionId: () => this.recoveryOwnershipOwner,
+      getGoal: () => this.persistence.getGoal(),
+      isProviderLimitAutoResumeScheduled: this.providerLimitAutoResume.isScheduledFor,
+    });
+    this.runtimeAccess = createGoalRuntimeAccessPublisher({
+      getGoal: () => this.goalForDisplay(),
+      completeGoal: (source: GoalEntrySource, ctx: ExtensionContext) =>
+        this.completeGoal(source, ctx),
+    });
+  }
 
-  let autoResumeContext: ExtensionContext | null = null;
-  const providerLimitAutoResume = createProviderLimitAutoResumeScheduler({
-    onTimer(goalId) {
-      if (
-        !autoResumeContext ||
-        !autoResumeContext.isIdle() ||
-        autoResumeContext.hasPendingMessages()
-      ) {
-        return false;
-      }
-      resumeGoalWithContinuation(goalId, "runtime", autoResumeContext);
-      return true;
-    },
-  });
-
-  const status = createGoalRuntimeStatus({
-    getGoalForDisplay: goalForDisplay,
-    getGoalStatus: () => persistence.getGoal()?.status ?? null,
-    getRecoveryAttention: () => runtimeState.recoveryState.attention,
-    isProviderLimitAutoResumeScheduled: providerLimitAutoResume.isScheduledFor,
-    describeBackgroundWait: () => describeBackgroundWait(backgroundWait.read(), now()),
-    onRefreshTick: () => reconcileBackgroundWait({ refreshUi: false }),
-    refreshIntervalMs: options.statusRefreshIntervalMs ?? DEFAULT_STATUS_REFRESH_INTERVAL_MS,
-  });
-
-  const continuation = createContinuationScheduler({
-    pi,
-    getGoal: () => persistence.getGoal(),
-    getRecoveryState: () => runtimeState.recoveryState,
-    staleQueuedWorkGuard: runtimeState.staleQueuedWorkGuard,
-    getCurrentTurnIndex: () => runtimeState.currentTurnIndex,
-    getAgentRunSequence: () => runtimeState.agentRunSequence,
-    isBackgroundBusy: backgroundWait.isHolding,
-  });
-
-  const stateController = createGoalStateController({
-    pi,
-    persistence,
-    getRecoveryState: () => runtimeState.recoveryState,
-    transitionEffectHandlers: {
-      clearContinuation: continuation.clearContinuationState,
-      clearActiveAccounting,
-      resetRecovery: resetErrorRecovery,
-      clearHostOverflowRecovery: () => {
-        clearActiveHostOverflowRecovery(runtimeState.recoveryState);
+  private createStatus(refreshIntervalMs: number): ReturnType<typeof createGoalRuntimeStatus> {
+    return createGoalRuntimeStatus({
+      getGoalForDisplay: () => this.goalForDisplay(),
+      getGoalStatus: () => this.persistence.getGoal()?.status ?? null,
+      getRecoveryAttention: () => this.runtimeState.recoveryState.attention,
+      isProviderLimitAutoResumeScheduled: this.providerLimitAutoResume.isScheduledFor,
+      describeBackgroundWait: () => describeBackgroundWait(this.backgroundWait.read(), this.now()),
+      onRefreshTick: () => {
+        this.reconcileBackgroundWait({ refreshUi: false });
       },
-      setRecoveryPausedAttention: (reason: string) => {
-        setRecoveryPausedAttention(runtimeState.recoveryState, reason);
+      refreshIntervalMs,
+    });
+  }
+
+  private createContinuation(): ReturnType<typeof createContinuationScheduler> {
+    const runtimeState = this.runtimeState;
+    return createContinuationScheduler({
+      pi: this.pi,
+      getGoal: () => this.persistence.getGoal(),
+      getRecoveryState: () => runtimeState.recoveryState,
+      staleQueuedWorkGuard: runtimeState.staleQueuedWorkGuard,
+      getCurrentTurnIndex: () => runtimeState.currentTurnIndex,
+      getAgentRunSequence: () => runtimeState.agentRunSequence,
+      isBackgroundBusy: this.backgroundWait.isHolding,
+    });
+  }
+
+  private createStateController(): ReturnType<typeof createGoalStateController> {
+    const runtimeState = this.runtimeState;
+    const continuation = this.continuation;
+    return createGoalStateController({
+      pi: this.pi,
+      persistence: this.persistence,
+      getRecoveryState: () => runtimeState.recoveryState,
+      transitionEffectHandlers: {
+        clearContinuation: continuation.clearContinuationState,
+        clearActiveAccounting: () => {
+          this.clearActiveAccounting();
+        },
+        resetRecovery: () => {
+          this.resetErrorRecovery();
+        },
+        clearHostOverflowRecovery: () => {
+          clearActiveHostOverflowRecovery(runtimeState.recoveryState);
+        },
+        setRecoveryPausedAttention: (reason: string) => {
+          setRecoveryPausedAttention(runtimeState.recoveryState, reason);
+        },
+        markContinuationQueued: continuation.markContinuationQueued,
+        stopStatusRefresh: () => {
+          this.status.stopStatusRefresh();
+        },
       },
-      markContinuationQueued: continuation.markContinuationQueued,
-      stopStatusRefresh: () => status.stopStatusRefresh(),
-    },
-    refreshUi: (ctx) => status.refreshUi(ctx),
-  });
+      refreshUi: (ctx) => {
+        this.status.refreshUi(ctx);
+      },
+    });
+  }
 
-  const goalAccounting = createGoalAccounting({
-    getGoal: () => stateController.getGoal(),
-    getAccounting: () => runtimeState.accounting,
-    shouldAccrue: () => runtimeState.agentRunning || backgroundWait.isBusy(),
-    now,
-    applyRuntimeAccountingTransition(ctx, nextGoal) {
-      stateController.applyGoalTransition({ kind: "runtime_accounting", nextGoal }, ctx);
-    },
-  });
+  private createGoalAccounting(): ReturnType<typeof createGoalAccounting> {
+    return createGoalAccounting({
+      getGoal: () => this.stateController.getGoal(),
+      getAccounting: () => this.runtimeState.accounting,
+      shouldAccrue: () => this.runtimeState.agentRunning || this.backgroundWait.isBusy(),
+      now: this.now,
+      applyRuntimeAccountingTransition: (ctx, nextGoal) => {
+        this.stateController.applyGoalTransition({ kind: "runtime_accounting", nextGoal }, ctx);
+      },
+    });
+  }
 
-  const recoveryRuntime = createGoalRecoveryRuntime({
-    getGoal: () => stateController.getGoal(),
-    getRecoveryState: () => runtimeState.recoveryState,
-    getOwnerSessionId: ownerSessionId,
-    clearContinuationState: continuation.clearContinuationState,
-    pauseGoalForRecovery(ctx, recoveryReason) {
-      stateController.pauseForRecovery(ctx, recoveryReason);
-    },
-    refreshUi: status.refreshUi,
-    maybeContinue: continuation.maybeContinue,
-    scheduleProviderLimitAutoResume(goalId, ctx) {
-      autoResumeContext = ctx;
-      providerLimitAutoResume.schedule(goalId);
-      status.refreshUi(ctx);
-    },
-  });
+  private createRecoveryRuntime(): ReturnType<typeof createGoalRecoveryRuntime<ExtensionContext>> {
+    return createGoalRecoveryRuntime<ExtensionContext>({
+      getGoal: () => this.stateController.getGoal(),
+      getRecoveryState: () => this.runtimeState.recoveryState,
+      getOwnerSessionId: ownerSessionId,
+      clearContinuationState: this.continuation.clearContinuationState,
+      pauseGoalForRecovery: (ctx, recoveryReason) => {
+        this.stateController.pauseForRecovery(ctx, recoveryReason);
+      },
+      refreshUi: this.status.refreshUi,
+      maybeContinue: this.continuation.maybeContinue,
+      scheduleProviderLimitAutoResume: (goalId, ctx) => {
+        this.autoResumeContext = ctx;
+        this.providerLimitAutoResume.schedule(goalId);
+        this.status.refreshUi(ctx);
+      },
+    });
+  }
 
-  const resumeGoalWithContinuation = (
+  private createEventHandlers(): GoalRuntimeEventHandlers {
+    return createGoalRuntimeEventHandlers({
+      pi: this.pi,
+      runtimeState: this.runtimeState,
+      stateController: this.stateController,
+      continuation: this.continuation,
+      goalAccounting: this.goalAccounting,
+      recoveryRuntime: this.recoveryRuntime,
+      status: this.status,
+      providerLimitAutoResume: this.providerLimitAutoResume,
+      clearActiveAccounting: () => {
+        this.clearActiveAccounting();
+      },
+      resetErrorRecovery: () => {
+        this.resetErrorRecovery();
+      },
+      resumeGoalWithContinuation: (goalId, source, ctx) =>
+        this.resumeGoalWithContinuation(goalId, source, ctx),
+    });
+  }
+
+  private clearActiveAccounting(): void {
+    const accounting = this.runtimeState.accounting;
+    accounting.activeGoalId = null;
+    accounting.lastAccountedAt = null;
+    accounting.carriedMs = 0;
+  }
+
+  private resetErrorRecovery(): void {
+    resetRecoveryMachine(this.runtimeState.recoveryState);
+  }
+
+  goalForDisplay(): ThreadGoal | null {
+    return goalWithLiveUsage(
+      this.persistence.getGoal(),
+      this.runtimeState.accounting.activeGoalId,
+      this.runtimeState.accounting.lastAccountedAt,
+      this.now(),
+    );
+  }
+
+  private resumeFromProviderLimit(goalId: string): boolean {
+    const ctx = this.autoResumeContext;
+    if (!ctx || !ctx.isIdle() || ctx.hasPendingMessages()) {
+      return false;
+    }
+    this.resumeGoalWithContinuation(goalId, "runtime", ctx);
+    return true;
+  }
+
+  resumeGoalWithContinuation(
     goalId: string,
     _source: GoalEntrySource,
     ctx: StatusContext,
-  ): GoalResult => {
-    const result = updateGoalStatus(stateController.getGoal(), "active");
+  ): GoalResult {
+    const result = updateGoalStatus(this.stateController.getGoal(), "active");
     if (!result.ok || !result.goal || result.goal.goalId !== goalId) {
       return result;
     }
-    providerLimitAutoResume.clear();
-    stateController.resumePausedGoal(ctx);
-    const resumedGoal = stateController.getGoal();
+    this.providerLimitAutoResume.clear();
+    this.stateController.resumePausedGoal(ctx);
+    const resumedGoal = this.stateController.getGoal();
     if (
       resumedGoal?.status === "active" &&
       resumedGoal.goalId === goalId &&
-      !backgroundWait.isHolding()
+      !this.backgroundWait.isHolding()
     ) {
-      pi.sendUserMessage(compactContinuationPrompt(resumedGoal), { deliverAs: "followUp" });
+      this.pi.sendUserMessage(compactContinuationPrompt(resumedGoal), { deliverAs: "followUp" });
     }
     return result;
-  };
+  }
 
-  const eventHandlers = createGoalRuntimeEventHandlers({
-    pi,
-    runtimeState,
-    stateController,
-    continuation,
-    goalAccounting,
-    recoveryRuntime,
-    status,
-    providerLimitAutoResume,
-    clearActiveAccounting,
-    resetErrorRecovery,
-    resumeGoalWithContinuation,
-  });
+  private notifyBackgroundWaitNotice(
+    ctx: ExtensionContext,
+    observation: ReturnType<ReturnType<typeof createBackgroundWait>["observe"]>,
+  ): void {
+    if (!observation.noticeDue) return;
+    const waitingOn = describeBackgroundWait(observation.snapshot, this.now());
+    if (waitingOn !== null) {
+      ctx.ui.notify(`Goal still waiting on ${waitingOn}.`, "info");
+    }
+  }
 
-  function reconcileBackgroundWait(reconcileOptions: { refreshUi: boolean }): void {
-    const ctx = latestCtx;
+  private reconcileBackgroundWait(reconcileOptions: { refreshUi: boolean }): void {
+    const ctx = this.latestCtx;
     if (ctx === null) return;
     try {
-      const observation = backgroundWait.observe();
-      goalAccounting.syncAccounting(ctx);
-      stateController.maybeFlushRuntimePersistence("runtime");
-      if (observation.noticeDue) {
-        const waitingOn = describeBackgroundWait(observation.snapshot, now());
-        if (waitingOn !== null) {
-          ctx.ui.notify(`Goal still waiting on ${waitingOn}.`, "info");
-        }
-      }
+      const observation = this.backgroundWait.observe();
+      this.goalAccounting.syncAccounting(ctx);
+      this.stateController.maybeFlushRuntimePersistence("runtime");
+      this.notifyBackgroundWaitNotice(ctx, observation);
       if (observation.settled) {
-        continuation.maybeContinueAfterCurrentEvent(ctx);
+        this.continuation.maybeContinueAfterCurrentEvent(ctx);
       }
       if (reconcileOptions.refreshUi) {
-        status.refreshUi(ctx);
+        this.status.refreshUi(ctx);
       }
     } catch (error) {
       if (!isStaleContextError(error)) throw error;
     }
   }
 
-  const handleBackgroundWorkChanged = (change: BackgroundWorkChanged): void => {
-    if (recoveryOwnershipOwner === undefined || change.rootSessionId !== recoveryOwnershipOwner) {
+  private handleBackgroundWorkChanged(change: BackgroundWorkChanged): void {
+    const owner = this.recoveryOwnershipOwner;
+    if (owner === undefined || change.rootSessionId !== owner) {
       return;
     }
-    reconcileBackgroundWait({ refreshUi: true });
-  };
+    this.reconcileBackgroundWait({ refreshUi: true });
+  }
 
-  const emitStopReport = (report: StopReport): void => {
+  private emitStopReport(report: StopReport): void {
     try {
-      pi.events.emit(STOP_CONTROL_REPORT_CHANNEL, report);
+      this.pi.events.emit(STOP_CONTROL_REPORT_CHANNEL, report);
     } catch (error) {
       if (isStaleContextError(error)) return;
       throw error;
     }
-  };
+  }
 
-  const handleRevoke = (request: RevokeRequest): void => {
-    const ctx = latestCtx;
+  private emitRevokeReports(
+    requestId: string,
+    acknowledgedDetail: string,
+    outcome: { phase: "settled" | "failed"; detail: string },
+  ): void {
+    this.emitStopReport({
+      requestId,
+      participant: "goal",
+      phase: "acknowledged",
+      detail: acknowledgedDetail,
+    });
+    this.emitStopReport({ requestId, participant: "goal", ...outcome });
+  }
+
+  private pauseForRevoke(ctx: ExtensionContext, wasActive: boolean): void {
+    this.providerLimitAutoResume.clear();
+    if (wasActive) {
+      this.goalAccounting.accountProgress(ctx);
+      this.stateController.pauseForAbort(ctx, STOPPED_PAUSE_REASON);
+    } else {
+      this.status.refreshUi(ctx);
+    }
+  }
+
+  private handleRevoke(request: RevokeRequest): void {
+    const ctx = this.latestCtx;
     if (request.scope !== "all" || ctx === null) return;
-    if (request.rootSessionId !== recoveryOwnershipOwner) return;
-    const wasActive = stateController.getGoal()?.status === "active";
+    if (request.rootSessionId !== this.recoveryOwnershipOwner) return;
+    const wasActive = this.stateController.getGoal()?.status === "active";
     try {
-      providerLimitAutoResume.clear();
-      if (wasActive) {
-        goalAccounting.accountProgress(ctx);
-        stateController.pauseForAbort(ctx, STOPPED_PAUSE_REASON);
-      } else {
-        status.refreshUi(ctx);
-      }
+      this.pauseForRevoke(ctx, wasActive);
     } catch (error) {
       if (!isStaleContextError(error)) throw error;
-      emitStopReport({
-        requestId: request.requestId,
-        participant: "goal",
-        phase: "acknowledged",
-        detail: "not active",
-      });
-      emitStopReport({
-        requestId: request.requestId,
-        participant: "goal",
+      this.emitRevokeReports(request.requestId, "not active", {
         phase: "failed",
         detail: "goal pause failed: session context is stale",
       });
       return;
     }
     const detail = wasActive ? "paused" : "not active";
-    emitStopReport({
-      requestId: request.requestId,
-      participant: "goal",
-      phase: "acknowledged",
-      detail,
-    });
-    emitStopReport({ requestId: request.requestId, participant: "goal", phase: "settled", detail });
-  };
-  const recoveryOwnership = createGoalRecoveryOwnershipPublisher({
-    getOwnerSessionId: () => recoveryOwnershipOwner,
-    getGoal: () => persistence.getGoal(),
-    isProviderLimitAutoResumeScheduled: providerLimitAutoResume.isScheduledFor,
-  });
+    this.emitRevokeReports(request.requestId, detail, { phase: "settled", detail });
+  }
 
-  const completeGoal = (source: GoalEntrySource, ctx: ExtensionContext): GoalResult => {
-    providerLimitAutoResume.clear();
-    goalAccounting.accountProgress(ctx);
-    return stateController.completeGoal(source, ctx);
-  };
+  completeGoal(source: GoalEntrySource, ctx: ExtensionContext): GoalResult {
+    this.providerLimitAutoResume.clear();
+    this.goalAccounting.accountProgress(ctx);
+    return this.stateController.completeGoal(source, ctx);
+  }
 
-  const amendObjective = (
-    objective: string,
-    amendedBy: GoalAmendedBy,
+  private applyAcceptedGoal(
+    result: GoalResult,
+    source: GoalEntrySource,
     ctx: StatusContext,
-  ): GoalResult => {
-    goalAccounting.accountProgress(ctx);
-    const result = amendGoalObjective(stateController.getGoal(), objective, amendedBy);
+  ): GoalResult {
     if (!result.ok || !result.goal) {
       return result;
     }
-    providerLimitAutoResume.clear();
-    stateController.applyGoalTransition(
-      { kind: "set", nextGoal: result.goal, source: amendedBy === "user" ? "command" : "tool" },
-      ctx,
-    );
-    return { ...result, goal: stateController.getGoal() };
-  };
+    this.providerLimitAutoResume.clear();
+    this.stateController.applyGoalTransition({ kind: "set", nextGoal: result.goal, source }, ctx);
+    return { ...result, goal: this.stateController.getGoal() };
+  }
 
-  const amendObjectiveForAgent = (
-    objective: string,
-    userRequest: string,
-    ctx: StatusContext,
-  ): GoalResult => {
-    const goal = stateController.getGoal();
+  amendObjective(objective: string, amendedBy: GoalAmendedBy, ctx: StatusContext): GoalResult {
+    this.goalAccounting.accountProgress(ctx);
+    const result = amendGoalObjective(this.stateController.getGoal(), objective, amendedBy);
+    return this.applyAcceptedGoal(result, amendedBy === "user" ? "command" : "tool", ctx);
+  }
+
+  amendObjectiveForAgent(objective: string, userRequest: string, ctx: StatusContext): GoalResult {
+    const goal = this.stateController.getGoal();
     if (!goal || goal.status === "complete") {
       return amendGoalObjective(goal, objective, "agent");
     }
-    if (!runtimeState.userInputs.matches(goal, userRequest)) {
-      return {
-        ok: false,
-        message:
-          "objective change rejected: user_request must be a verbatim quote, exactly as written, of a message the user sent since the current objective revision; messages from before that revision do not count. Change the objective only when the user explicitly asks; otherwise keep pursuing the current objective.",
-        goal,
-      };
+    if (!this.runtimeState.userInputs.matches(goal, userRequest)) {
+      return { ok: false, message: OBJECTIVE_CHANGE_REJECTED, goal };
     }
-    return amendObjective(objective, "agent", ctx);
-  };
+    return this.amendObjective(objective, "agent", ctx);
+  }
 
-  const pauseGoalForAgent = (reason: string, ctx: StatusContext): GoalResult => {
-    goalAccounting.accountProgress(ctx);
-    const result = updateGoalStatus(stateController.getGoal(), "paused", {
+  pauseGoalForAgent(reason: string, ctx: StatusContext): GoalResult {
+    this.goalAccounting.accountProgress(ctx);
+    const result = updateGoalStatus(this.stateController.getGoal(), "paused", {
       pausedBy: "agent",
       reason,
     });
-    if (!result.ok || !result.goal) {
-      return result;
-    }
-    providerLimitAutoResume.clear();
-    stateController.applyGoalTransition(
-      { kind: "set", nextGoal: result.goal, source: "tool" },
-      ctx,
+    return this.applyAcceptedGoal(result, "tool", ctx);
+  }
+
+  private subscribeRuntimeChannels(): void {
+    this.unsubscribeRevoke ??= this.pi.events.on(STOP_CONTROL_REVOKE_CHANNEL, (data) => {
+      if (isRevokeRequest(data)) this.handleRevoke(data);
+    });
+    this.unsubscribeBackgroundWork ??= this.pi.events.on(
+      BACKGROUND_WORK_CHANGED_CHANNEL,
+      (data) => {
+        if (isBackgroundWorkChanged(data)) this.handleBackgroundWorkChanged(data);
+      },
     );
-    return { ...result, goal: stateController.getGoal() };
-  };
+  }
 
-  const runtimeAccess = createGoalRuntimeAccessPublisher({
-    getGoal: goalForDisplay,
-    completeGoal,
-  });
+  startSession(ctx: ExtensionContext): void {
+    this.latestCtx = ctx;
+    this.recoveryOwnershipOwner = ownerSessionId(ctx);
+    this.backgroundWait.reset();
+    this.runtimeState.agentRunning = false;
+    this.subscribeRuntimeChannels();
+    this.recoveryOwnership.install();
+    this.runtimeAccess.install(this.recoveryOwnershipOwner);
+  }
 
-  return {
-    getGoalForDisplay: goalForDisplay,
-    getGoalStartTurnStrategy: () => goalStartTurnStrategy(runtimeState.recoveryState.phase),
-    setGoal(nextGoal, source, ctx) {
-      providerLimitAutoResume.clear();
-      stateController.applyGoalTransition({ kind: "set", nextGoal, source }, ctx);
-    },
-    clearGoal(source, ctx) {
-      providerLimitAutoResume.clear();
-      stateController.applyGoalTransition({ kind: "clear", source }, ctx);
-    },
-    cancelProviderLimitAutoResume(_goalId, ctx) {
-      providerLimitAutoResume.clear();
-      status.refreshUi(ctx);
-    },
-    completeGoal,
-    amendGoalObjective: amendObjective,
-    amendObjectiveForAgent,
-    pauseGoalForAgent,
-    resumeGoalWithContinuation,
-    ...eventHandlers,
-    onAgentStart(event, ctx) {
-      latestCtx = ctx;
-      return eventHandlers.onAgentStart(event, ctx);
-    },
-    onSessionStart(event, ctx) {
-      latestCtx = ctx;
-      recoveryOwnershipOwner = ownerSessionId(ctx);
-      backgroundWait.reset();
-      runtimeState.agentRunning = false;
-      unsubscribeRevoke ??= pi.events.on(STOP_CONTROL_REVOKE_CHANNEL, (data) => {
-        if (isRevokeRequest(data)) handleRevoke(data);
-      });
-      unsubscribeBackgroundWork ??= pi.events.on(BACKGROUND_WORK_CHANGED_CHANNEL, (data) => {
-        if (isBackgroundWorkChanged(data)) handleBackgroundWorkChanged(data);
-      });
-      recoveryOwnership.install();
-      runtimeAccess.install(recoveryOwnershipOwner);
-      return eventHandlers.onSessionStart(event, ctx);
-    },
-    async onSessionShutdown(event, ctx) {
-      runtimeAccess.dispose();
-      latestCtx = null;
-      unsubscribeRevoke?.();
-      unsubscribeRevoke = undefined;
-      unsubscribeBackgroundWork?.();
-      unsubscribeBackgroundWork = undefined;
-      backgroundWait.reset();
-      try {
-        return await eventHandlers.onSessionShutdown(event, ctx);
-      } finally {
-        recoveryOwnership.dispose();
-        recoveryOwnershipOwner = undefined;
-      }
-    },
-  };
+  private releaseSession(): void {
+    this.runtimeAccess.dispose();
+    this.latestCtx = null;
+    this.unsubscribeRevoke?.();
+    this.unsubscribeRevoke = undefined;
+    this.unsubscribeBackgroundWork?.();
+    this.unsubscribeBackgroundWork = undefined;
+    this.backgroundWait.reset();
+  }
+
+  private releaseRecoveryOwnership(): void {
+    this.recoveryOwnership.dispose();
+    this.recoveryOwnershipOwner = undefined;
+  }
+
+  controller(): GoalRuntimeController {
+    const eventHandlers = this.eventHandlers;
+    return {
+      getGoalForDisplay: () => this.goalForDisplay(),
+      getGoalStartTurnStrategy: () => goalStartTurnStrategy(this.runtimeState.recoveryState.phase),
+      setGoal: (nextGoal, source, ctx) => {
+        this.providerLimitAutoResume.clear();
+        this.stateController.applyGoalTransition({ kind: "set", nextGoal, source }, ctx);
+      },
+      clearGoal: (source, ctx) => {
+        this.providerLimitAutoResume.clear();
+        this.stateController.applyGoalTransition({ kind: "clear", source }, ctx);
+      },
+      cancelProviderLimitAutoResume: (_goalId, ctx) => {
+        this.providerLimitAutoResume.clear();
+        this.status.refreshUi(ctx);
+      },
+      completeGoal: (source, ctx) => this.completeGoal(source, ctx),
+      amendGoalObjective: (objective, amendedBy, ctx) =>
+        this.amendObjective(objective, amendedBy, ctx),
+      amendObjectiveForAgent: (objective, userRequest, ctx) =>
+        this.amendObjectiveForAgent(objective, userRequest, ctx),
+      pauseGoalForAgent: (reason, ctx) => this.pauseGoalForAgent(reason, ctx),
+      resumeGoalWithContinuation: (goalId, source, ctx) =>
+        this.resumeGoalWithContinuation(goalId, source, ctx),
+      ...eventHandlers,
+      onAgentStart: (event, ctx) => {
+        this.latestCtx = ctx;
+        return eventHandlers.onAgentStart(event, ctx);
+      },
+      onSessionStart: (event, ctx) => {
+        this.startSession(ctx);
+        return eventHandlers.onSessionStart(event, ctx);
+      },
+      onSessionShutdown: async (event, ctx) => {
+        this.releaseSession();
+        try {
+          return await eventHandlers.onSessionShutdown(event, ctx);
+        } finally {
+          this.releaseRecoveryOwnership();
+        }
+      },
+    };
+  }
+}
+
+export function createGoalRuntimeController(
+  pi: ExtensionAPI,
+  options: GoalRuntimeControllerOptions = {},
+): GoalRuntimeController {
+  return new GoalRuntime(pi, options).controller();
 }
 
 function ownerSessionId(ctx: ExtensionContext): string | undefined {

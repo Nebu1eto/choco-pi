@@ -70,6 +70,8 @@ export function describeInstallAttempt(
       return { install: "succeeded", ...(reason && { installReason: reason }) };
     case "failed":
       return { install: "failed", ...(reason && { installReason: reason }) };
+    case "declined":
+    case "skipped":
     default:
       return {
         install: "not-attempted",
@@ -158,6 +160,22 @@ export interface ClassifyOptions {
   unclassifiedFailureOutcome?: AvailabilityOutcome;
 }
 
+const TRANSIENT_FAILURES = new Set(["timeout", "aborted", "signal"]);
+const TRANSIENT_SPAWN_FAILURE_KINDS = new Set(["killed", "timeout"]);
+const TRANSIENT_ERRNO_CODES = new Set(["EAGAIN", "EBUSY"]);
+
+function isTransientProbeFailure(
+  result: ProbeFailureResult,
+  errorCode: string | undefined,
+): boolean {
+  return (
+    (result.failure !== undefined && TRANSIENT_FAILURES.has(result.failure)) ||
+    (result.spawnFailure?.kind !== undefined &&
+      TRANSIENT_SPAWN_FAILURE_KINDS.has(result.spawnFailure.kind)) ||
+    (errorCode !== undefined && TRANSIENT_ERRNO_CODES.has(errorCode))
+  );
+}
+
 export function classifyProbeFailure(
   result: ProbeFailureResult,
   options: ClassifyOptions = {},
@@ -167,15 +185,7 @@ export function classifyProbeFailure(
   if (result.spawnFailure?.kind === "tool-not-found") {
     return { outcome: "missing", cause: "not-found", evidence };
   }
-  if (
-    result.failure === "timeout" ||
-    result.failure === "aborted" ||
-    result.failure === "signal" ||
-    result.spawnFailure?.kind === "killed" ||
-    result.spawnFailure?.kind === "timeout" ||
-    errorCode === "EAGAIN" ||
-    errorCode === "EBUSY"
-  ) {
+  if (isTransientProbeFailure(result, errorCode)) {
     const stalled = (options.hostStallMs ?? 0) >= HOST_STALL_EVIDENCE_MS;
     return {
       outcome: "transient",
@@ -239,128 +249,163 @@ export interface AvailabilityLatchOptions {
   maxCooldownMs?: number;
 }
 
+interface LatchState {
+  available: boolean | null;
+  outcome: AvailabilityOutcome | null;
+  cause: AvailabilityCause | null;
+  retryAtMs: number;
+  transientAttempts: number;
+  installAttempts: number;
+  installExhausted: boolean;
+  installRetryAtMs: number;
+  provisional: boolean;
+  installGeneration: number;
+  readonly maxCooldownMs: number;
+}
+
+function clearVerdict(state: LatchState): void {
+  state.available = null;
+  state.outcome = null;
+  state.cause = null;
+  state.retryAtMs = 0;
+  state.transientAttempts = 0;
+  state.installAttempts = 0;
+  state.installExhausted = false;
+  state.installRetryAtMs = 0;
+  state.provisional = false;
+}
+
+function syncInstallGeneration(state: LatchState): void {
+  if (state.installGeneration === installRetryGeneration) return;
+  state.installGeneration = installRetryGeneration;
+  if (state.installExhausted) {
+    clearVerdict(state);
+    return;
+  }
+  state.installAttempts = 0;
+  state.installRetryAtMs = 0;
+}
+
+function effectiveRetryAtMs(state: LatchState): number {
+  return Math.max(state.retryAtMs, state.installRetryAtMs);
+}
+
+function readLatch(state: LatchState): boolean | null {
+  syncInstallGeneration(state);
+  if (state.available === true) {
+    if (state.provisional && Date.now() >= effectiveRetryAtMs(state)) return null;
+    return true;
+  }
+  if (state.available !== false) return state.available;
+  if (state.installExhausted) return false;
+  if (state.outcome !== "transient") return false;
+  return Date.now() >= effectiveRetryAtMs(state) ? null : false;
+}
+
+function noteLatchAvailable(state: LatchState, nextCause: AvailabilityCause): void {
+  state.installGeneration = installRetryGeneration;
+  state.available = true;
+  state.outcome = "success";
+  state.cause = nextCause;
+  state.retryAtMs = 0;
+  state.transientAttempts = 0;
+  state.installAttempts = 0;
+  state.installExhausted = false;
+  state.installRetryAtMs = 0;
+  state.provisional = false;
+}
+
+function scheduleTransientRetry(state: LatchState, transientCause: AvailabilityCause): number {
+  state.transientAttempts += 1;
+  const delay = transientRetryDelayMs(state.transientAttempts, transientCause, state.maxCooldownMs);
+  state.retryAtMs = Date.now() + delay;
+  return delay;
+}
+
+function noteLatchProvisionallyAvailable(
+  state: LatchState,
+  transientCause: AvailabilityCause,
+): number {
+  syncInstallGeneration(state);
+  state.available = true;
+  state.outcome = "success";
+  state.cause = transientCause;
+  state.provisional = true;
+  state.installAttempts = 0;
+  state.installExhausted = false;
+  state.installRetryAtMs = 0;
+  return scheduleTransientRetry(state, transientCause);
+}
+
+function scheduleInstallRetry(state: LatchState): number {
+  state.installAttempts += 1;
+  const installDelay = installRetryDelayMs(state.installAttempts);
+  if (installDelay === 0) {
+    state.installExhausted = true;
+    state.cause = "install-retry-exhausted";
+    state.retryAtMs = 0;
+    state.installRetryAtMs = 0;
+    return 0;
+  }
+  state.installRetryAtMs = Date.now() + installDelay;
+  return installDelay;
+}
+
+function noteLatchUnavailable(
+  state: LatchState,
+  nextOutcome: AvailabilityOutcome,
+  nextCause: AvailabilityCause,
+  opts?: { operationClass?: "probe" | "install" },
+): number {
+  syncInstallGeneration(state);
+  state.available = false;
+  state.outcome = nextOutcome;
+  state.cause = nextCause;
+  state.provisional = false;
+  if (isLatchingOutcome(nextOutcome)) {
+    state.retryAtMs = 0;
+    state.installRetryAtMs = 0;
+    return 0;
+  }
+  if (opts?.operationClass === "install") return scheduleInstallRetry(state);
+  return scheduleTransientRetry(state, nextCause);
+}
+
 export function createAvailabilityLatch(options: AvailabilityLatchOptions = {}): AvailabilityLatch {
-  let available: boolean | null = null;
-  let outcome: AvailabilityOutcome | null = null;
-  let cause: AvailabilityCause | null = null;
-  let retryAtMs = 0;
-  let transientAttempts = 0;
-  let installAttempts = 0;
-  let installExhausted = false;
-  let installRetryAtMs = 0;
-  let provisional = false;
-  const maxCooldownMs = options.maxCooldownMs ?? TRANSIENT_MAX_COOLDOWN_MS;
-  let installGeneration = installRetryGeneration;
-
-  function clearVerdict(): void {
-    available = null;
-    outcome = null;
-    cause = null;
-    retryAtMs = 0;
-    transientAttempts = 0;
-    installAttempts = 0;
-    installExhausted = false;
-    installRetryAtMs = 0;
-    provisional = false;
-  }
-
-  function syncInstallGeneration(): void {
-    if (installGeneration === installRetryGeneration) return;
-    installGeneration = installRetryGeneration;
-    if (installExhausted) {
-      clearVerdict();
-      return;
-    }
-    installAttempts = 0;
-    installRetryAtMs = 0;
-  }
-
-  function effectiveRetryAtMs(): number {
-    return Math.max(retryAtMs, installRetryAtMs);
-  }
+  const state: LatchState = {
+    available: null,
+    outcome: null,
+    cause: null,
+    retryAtMs: 0,
+    transientAttempts: 0,
+    installAttempts: 0,
+    installExhausted: false,
+    installRetryAtMs: 0,
+    provisional: false,
+    installGeneration: installRetryGeneration,
+    maxCooldownMs: options.maxCooldownMs ?? TRANSIENT_MAX_COOLDOWN_MS,
+  };
 
   return {
-    read(): boolean | null {
-      syncInstallGeneration();
-      if (available === true) {
-        if (provisional && Date.now() >= effectiveRetryAtMs()) return null;
-        return true;
-      }
-      if (available !== false) return available;
-      if (installExhausted) return false;
-      if (outcome !== "transient") return false;
-      return Date.now() >= effectiveRetryAtMs() ? null : false;
+    read: () => readLatch(state),
+    noteAvailable: (nextCause: AvailabilityCause = "ok") => {
+      noteLatchAvailable(state, nextCause);
     },
-    noteAvailable(nextCause: AvailabilityCause = "ok"): void {
-      installGeneration = installRetryGeneration;
-      available = true;
-      outcome = "success";
-      cause = nextCause;
-      retryAtMs = 0;
-      transientAttempts = 0;
-      installAttempts = 0;
-      installExhausted = false;
-      installRetryAtMs = 0;
-      provisional = false;
+    noteProvisionallyAvailable: (transientCause) =>
+      noteLatchProvisionallyAvailable(state, transientCause),
+    noteUnavailable: (nextOutcome, nextCause, opts) =>
+      noteLatchUnavailable(state, nextOutcome, nextCause, opts),
+    reset: () => {
+      state.installGeneration = installRetryGeneration;
+      clearVerdict(state);
     },
-    noteProvisionallyAvailable(transientCause: AvailabilityCause): number {
-      syncInstallGeneration();
-      available = true;
-      outcome = "success";
-      cause = transientCause;
-      provisional = true;
-      installAttempts = 0;
-      installExhausted = false;
-      installRetryAtMs = 0;
-      transientAttempts += 1;
-      const delay = transientRetryDelayMs(transientAttempts, transientCause, maxCooldownMs);
-      retryAtMs = Date.now() + delay;
-      return delay;
-    },
-    noteUnavailable(
-      nextOutcome: AvailabilityOutcome,
-      nextCause: AvailabilityCause,
-      opts?: { operationClass?: "probe" | "install" },
-    ): number {
-      syncInstallGeneration();
-      available = false;
-      outcome = nextOutcome;
-      cause = nextCause;
-      provisional = false;
-      if (isLatchingOutcome(nextOutcome)) {
-        retryAtMs = 0;
-        installRetryAtMs = 0;
-        return 0;
-      }
-      if (opts?.operationClass === "install") {
-        installAttempts += 1;
-        const installDelay = installRetryDelayMs(installAttempts);
-        if (installDelay === 0) {
-          installExhausted = true;
-          cause = "install-retry-exhausted";
-          retryAtMs = 0;
-          installRetryAtMs = 0;
-          return 0;
-        }
-        installRetryAtMs = Date.now() + installDelay;
-        return installDelay;
-      }
-      transientAttempts += 1;
-      const delay = transientRetryDelayMs(transientAttempts, nextCause, maxCooldownMs);
-      retryAtMs = Date.now() + delay;
-      return delay;
-    },
-    reset(): void {
-      installGeneration = installRetryGeneration;
-      clearVerdict();
-    },
-    getOutcome: () => outcome,
-    getCause: () => cause,
-    getRetryAtMs: () => effectiveRetryAtMs(),
-    isProvisional: () => provisional,
+    getOutcome: () => state.outcome,
+    getCause: () => state.cause,
+    getRetryAtMs: () => effectiveRetryAtMs(state),
+    isProvisional: () => state.provisional,
     isInstallExhausted: () => {
-      syncInstallGeneration();
-      return installExhausted;
+      syncInstallGeneration(state);
+      return state.installExhausted;
     },
   };
 }

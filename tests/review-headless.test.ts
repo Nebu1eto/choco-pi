@@ -15,6 +15,7 @@ import type {
 } from "../profile/extensions/review/core/types.ts";
 import { presentHeadlessReview } from "../profile/extensions/review/headless.ts";
 import { pickReviewRecord } from "../profile/extensions/review/ui/target-picker.ts";
+import { settle } from "./review-safety-fakes.ts";
 
 const root = "/repo";
 const target = { kind: "branch", base: "main" } as const;
@@ -26,27 +27,28 @@ const config = {
 
 function createStore(): ReviewStore {
   return {
-    load: async () => undefined,
-    save: async () => undefined,
-    list: async () => [],
+    load: () => Promise.resolve(undefined),
+    save: () => Promise.resolve(undefined),
+    list: () => Promise.resolve([]),
   };
 }
 
 function pickerRunner(pullRequestFailure?: string): ExecRunner {
-  return async (command, args) => {
-    if (command === "git" && args.includes("--show-toplevel")) {
-      return { stdout: `${root}\n`, stderr: "", code: 0 };
-    }
-    if (command === "git" && args.includes("for-each-ref")) {
-      return { stdout: "main\n", stderr: "", code: 0 };
-    }
-    if (command === "gh" && args[0] === "pr" && args[1] === "list") {
-      return pullRequestFailure
-        ? { stdout: "", stderr: pullRequestFailure, code: 1 }
-        : { stdout: "[]", stderr: "", code: 0 };
-    }
-    throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
-  };
+  return (command, args) =>
+    settle(() => {
+      if (command === "git" && args.includes("--show-toplevel")) {
+        return { stdout: `${root}\n`, stderr: "", code: 0 };
+      }
+      if (command === "git" && args.includes("for-each-ref")) {
+        return { stdout: "main\n", stderr: "", code: 0 };
+      }
+      if (command === "gh" && args[0] === "pr" && args[1] === "list") {
+        return pullRequestFailure
+          ? { stdout: "", stderr: pullRequestFailure, code: 1 }
+          : { stdout: "[]", stderr: "", code: 0 };
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+    });
 }
 
 function patchModel(): DiffModel {
@@ -81,16 +83,16 @@ test("cancelled headless target selection notifies without reading a diff", asyn
     sessionId: "session",
     ui: {
       notify: (message, type) => notifications.push({ message, type }),
-      select: async () => undefined,
+      select: () => Promise.resolve(undefined),
     },
     dependencies: {
       store: createStore(),
       runner: pickerRunner(),
-      loadConfig: async () => config,
-      checkpointProvider: { listTurns: async () => [] },
-      readTargetDiff: async () => {
+      loadConfig: () => Promise.resolve(config),
+      checkpointProvider: { listTurns: () => Promise.resolve([]) },
+      readTargetDiff: () => {
         diffReads += 1;
-        return patchModel();
+        return Promise.resolve(patchModel());
       },
       isCurrent: () => true,
     },
@@ -112,16 +114,16 @@ test("pull request listing warning survives cancelled headless selection", async
     sessionId: "session",
     ui: {
       notify: (message, type) => notifications.push({ message, type }),
-      select: async () => undefined,
+      select: () => Promise.resolve(undefined),
     },
     dependencies: {
       store: createStore(),
       runner: pickerRunner("gh unavailable"),
-      loadConfig: async () => config,
-      checkpointProvider: { listTurns: async () => [] },
-      readTargetDiff: async () => {
+      loadConfig: () => Promise.resolve(config),
+      checkpointProvider: { listTurns: () => Promise.resolve([]) },
+      readTargetDiff: () => {
         diffReads += 1;
-        return patchModel();
+        return Promise.resolve(patchModel());
       },
       isCurrent: () => true,
     },
@@ -152,9 +154,9 @@ test("branch headless output is one-based, per-file, limited, and display-only",
   const ui = {
     notify: (message: string, type?: "info" | "warning" | "error") =>
       notifications.push({ message, type }),
-    select: async () => undefined,
+    select: () => Promise.resolve(undefined),
     appendEntry: () => poison("appendEntry"),
-    prompt: async () => poison("prompt"),
+    prompt: () => settle(() => poison("prompt")),
     sendMessage: () => poison("sendMessage"),
     setEditorText: () => poison("setEditorText"),
   };
@@ -166,19 +168,20 @@ test("branch headless output is one-based, per-file, limited, and display-only",
     ui,
     dependencies: {
       store: {
-        load: async () => undefined,
-        save: async () => {
+        load: () => Promise.resolve(undefined),
+        save: () => {
           saves += 1;
+          return Promise.resolve();
         },
-        list: async () => [],
+        list: () => Promise.resolve([]),
       },
-      runner: async () => ({ stdout: `${root}\n`, stderr: "", code: 0 }),
-      loadConfig: async () => config,
+      runner: () => Promise.resolve({ stdout: `${root}\n`, stderr: "", code: 0 }),
+      loadConfig: () => Promise.resolve(config),
       checkpointProvider: {
-        listTurns: async () => [],
+        listTurns: () => Promise.resolve([]),
         appendReviewState: () => poison("appendReviewState"),
       },
-      readTargetDiff: async () => model,
+      readTargetDiff: () => Promise.resolve(model),
       isCurrent: () => true,
     },
   });
@@ -292,12 +295,16 @@ test("the resume picker and every other target description name the working tree
   let shown: string[] = [];
   await pickReviewRecord(
     {
-      select: async (_title, options) => {
+      select: (_title, options) => {
         shown = options;
-        return undefined;
+        return Promise.resolve(undefined);
       },
     },
-    { load: async () => undefined, save: async () => {}, list: async () => records },
+    {
+      load: () => Promise.resolve(undefined),
+      save: async () => {},
+      list: () => Promise.resolve(records),
+    },
     "repo",
   );
   const labels = shown.map((label) => label.split(" — ")[0]);

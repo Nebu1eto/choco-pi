@@ -5,8 +5,14 @@ import type {
   SessionUpdate,
   PermissionOption,
   CreateElicitationResponse,
-} from "@agentclientprotocol/sdk";
-import { type BoundaryValue, isBoolean, isBoundaryRecord, isString } from "../boundary.ts";
+} from "@agentclientprotocol/sdk/unstable";
+import {
+  type BoundaryValue,
+  boundaryText,
+  isBoolean,
+  isBoundaryRecord,
+  isString,
+} from "../boundary.ts";
 import type { PiRpcProcessLike } from "../pi-rpc/process.ts";
 import { recordField, type PiExtensionUiRequestEvent } from "../pi-rpc/protocol.ts";
 import { decodeNativeDiff, NATIVE_DIFF_NOTIFY_PREFIX, nativeDiffContent } from "./native-diff.ts";
@@ -81,84 +87,83 @@ export function sanitizeExtensionUiText(input: string): string {
   const output: string[] = [];
   let index = 0;
   while (index < source.length) {
-    const code = source.charCodeAt(index);
-
-    if (code === 0x1b || code === 0x9d) {
-      const isOsc = code === 0x9d || source.charCodeAt(index + 1) === 0x5d;
-      if (isOsc) {
-        index += code === 0x1b ? 2 : 1;
-        while (index < source.length) {
-          const current = source.charCodeAt(index);
-          if (current === 0x07 || current === 0x9c) {
-            index += 1;
-            break;
-          }
-          if (current === 0x1b && source.charCodeAt(index + 1) === 0x5c) {
-            index += 2;
-            break;
-          }
-          index += 1;
-        }
-        continue;
-      }
-
-      if (code === 0x1b && source.charCodeAt(index + 1) === 0x5b) {
-        index += 2;
-        while (index < source.length) {
-          const current = source.charCodeAt(index++);
-          if (current >= 0x40 && current <= 0x7e) break;
-        }
-        continue;
-      }
-
-      index += 1;
-      while (index < source.length) {
-        const current = source.charCodeAt(index);
-        if (current >= 0x20 && current <= 0x2f) {
-          index += 1;
-          continue;
-        }
-        if (current >= 0x30 && current <= 0x7e) index += 1;
-        break;
-      }
-      continue;
-    }
-
-    if (code === 0x9b) {
-      index += 1;
-      while (index < source.length) {
-        const current = source.charCodeAt(index++);
-        if (current >= 0x40 && current <= 0x7e) break;
-      }
-      continue;
-    }
-
-    if (code === 0x0d) {
-      if (source.charCodeAt(index + 1) === 0x0a) output.push("\n");
-      index += source.charCodeAt(index + 1) === 0x0a ? 2 : 1;
-      continue;
-    }
-    if ((code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
-      index += 1;
-      continue;
-    }
-
-    if ((code >= 0x2500 && code <= 0x259f) || code === 0x25ac) {
-      let runLength = 0;
-      while (index < source.length) {
-        const current = source.charCodeAt(index);
-        if (!((current >= 0x2500 && current <= 0x259f) || current === 0x25ac)) break;
-        runLength += 1;
-        index += 1;
-      }
-      output.push("#".repeat(Math.min(runLength, 32)));
-      continue;
-    }
-
-    output.push(source[index]!);
-    index += 1;
+    index = consumeUiTextUnit(source, index, output);
   }
   return output.join("");
+}
+
+const MAX_BOX_DRAWING_RUN = 32;
+
+function consumeUiTextUnit(source: string, index: number, output: string[]): number {
+  const code = source.charCodeAt(index);
+  if (code === 0x1b || code === 0x9d) return skipEscapeSequence(source, index, code);
+  if (code === 0x9b) return skipCsiSequence(source, index + 1);
+  if (code === 0x0d) {
+    if (source.charCodeAt(index + 1) !== 0x0a) return index + 1;
+    output.push("\n");
+    return index + 2;
+  }
+  if (isStrippedControl(code)) return index + 1;
+  if (isBoxDrawing(code)) return collapseBoxDrawingRun(source, index, output);
+  output.push(source[index]);
+  return index + 1;
+}
+
+function skipEscapeSequence(source: string, index: number, code: number): number {
+  if (code === 0x9d) return skipOscSequence(source, index + 1);
+  const next = source.charCodeAt(index + 1);
+  if (next === 0x5d) return skipOscSequence(source, index + 2);
+  if (next === 0x5b) return skipCsiSequence(source, index + 2);
+  return skipEscapeIntermediates(source, index + 1);
+}
+
+function skipOscSequence(source: string, start: number): number {
+  let index = start;
+  while (index < source.length) {
+    const current = source.charCodeAt(index);
+    if (current === 0x07 || current === 0x9c) return index + 1;
+    if (current === 0x1b && source.charCodeAt(index + 1) === 0x5c) return index + 2;
+    index += 1;
+  }
+  return index;
+}
+
+function skipCsiSequence(source: string, start: number): number {
+  let index = start;
+  while (index < source.length) {
+    const current = source.charCodeAt(index++);
+    if (current >= 0x40 && current <= 0x7e) break;
+  }
+  return index;
+}
+
+function skipEscapeIntermediates(source: string, start: number): number {
+  let index = start;
+  while (index < source.length) {
+    const current = source.charCodeAt(index);
+    if (current >= 0x20 && current <= 0x2f) {
+      index += 1;
+      continue;
+    }
+    if (current >= 0x30 && current <= 0x7e) index += 1;
+    break;
+  }
+  return index;
+}
+
+function isStrippedControl(code: number): boolean {
+  return (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
+}
+
+function isBoxDrawing(code: number): boolean {
+  return (code >= 0x2500 && code <= 0x259f) || code === 0x25ac;
+}
+
+function collapseBoxDrawingRun(source: string, start: number, output: string[]): number {
+  let index = start;
+  while (index < source.length && isBoxDrawing(source.charCodeAt(index))) index += 1;
+  output.push("#".repeat(Math.min(index - start, MAX_BOX_DRAWING_RUN)));
+  return index;
 }
 
 export class BoundedRequestIdTombstones {
@@ -183,7 +188,7 @@ export function acceptedElicitationValues(
   field: string,
   aliases: readonly string[] = [],
 ): BoundaryValue[] {
-  if (!response || response.action !== "accept") return [];
+  if (response?.action !== "accept") return [];
   const responseValue: BoundaryValue = response;
   if (!isBoundaryRecord(responseValue)) return [];
   const content = recordField(responseValue, "content");
@@ -239,7 +244,7 @@ export function isSensitiveUiRequest(ev: PiExtensionUiRequestEvent): boolean {
 export function boundedExtensionUiOptions(options: BoundaryValue[], maxLength: number): string[] {
   return options
     .slice(0, 100)
-    .map((item) => sanitizeExtensionUiText(String(item).slice(0, maxLength)));
+    .map((item) => sanitizeExtensionUiText(boundaryText(item).slice(0, maxLength)));
 }
 
 export function extensionUiRawInput(
@@ -316,6 +321,69 @@ export function optionIndex(optionId: string): number | null {
   return Number.isSafeInteger(index) && index >= 0 && String(index) === rawIndex ? index : null;
 }
 
+function choicePermissionOptions(displayOptions: string[]): PermissionOption[] {
+  return displayOptions.map((name, index) => ({
+    optionId: `${CHOICE_OPTION_PREFIX}${index}`,
+    name,
+    kind: "allow_once",
+  }));
+}
+
+function choiceElicitation(
+  sessionId: string,
+  message: string,
+  displayOptions: string[],
+): CreateElicitationRequest {
+  return {
+    mode: "form",
+    sessionId,
+    message,
+    requestedSchema: {
+      type: "object",
+      properties: {
+        value: {
+          type: "string",
+          ...extensionUiFieldTitle("Choose one", message),
+          oneOf: displayOptions.map((title, index) => ({
+            const: `${CHOICE_OPTION_PREFIX}${index}`,
+            title,
+          })),
+        },
+      },
+      required: ["value"],
+    },
+  };
+}
+
+function legacySelection(selected: PermissionResponse | null, options: string[]): string | null {
+  const selectedOptionId =
+    selected?.outcome.outcome === "selected" ? selected.outcome.optionId : null;
+  const index = selectedOptionId === null ? null : optionIndex(selectedOptionId);
+  return index === null ? null : (options.at(index) ?? null);
+}
+
+function choiceIndex(candidate: string, options: string[], displayOptions: string[]): number {
+  const displayIndex = displayOptions.indexOf(candidate);
+  return optionIndex(candidate) ?? (displayIndex >= 0 ? displayIndex : options.indexOf(candidate));
+}
+
+function elicitedSelection(
+  response: CreateElicitationResponse | null,
+  options: string[],
+  displayOptions: string[],
+): string | null {
+  for (const candidate of acceptedElicitationValues(response, "value", ["optionId"])) {
+    if (!isString(candidate)) continue;
+    const index = choiceIndex(candidate, options, displayOptions);
+    if (index >= 0 && index < options.length) return options[index] ?? null;
+  }
+  return null;
+}
+
+function selectionResponse(id: string, value: string | null): ExtensionUiResponse {
+  return value === null ? { id, cancelled: true } : { id, value };
+}
+
 export type ExtensionUiHost = {
   readonly sessionId: string;
   readonly conn: AcpConnection;
@@ -336,16 +404,24 @@ export class ExtensionUiBridge {
 
   async handleExtensionUiRequest(ev: PiExtensionUiRequestEvent): Promise<void> {
     const id = ev.id;
-    const method = ev.method;
-    if (
-      !id ||
-      !this.host.isActive() ||
-      this.host.pendingExtensionUi.has(id) ||
-      this.host.settledExtensionUi.has(id)
-    ) {
-      return;
+    if (!id || !this.acceptsExtensionUi(id)) return;
+    const generation = this.trackPendingExtensionUi(id, ev);
+    try {
+      await this.dispatchExtensionUi(ev, id, generation);
+    } catch {
+      await this.settleExtensionUi(id, generation, { id, cancelled: true });
     }
+  }
 
+  private acceptsExtensionUi(id: string): boolean {
+    return (
+      this.host.isActive() &&
+      !this.host.pendingExtensionUi.has(id) &&
+      !this.host.settledExtensionUi.has(id)
+    );
+  }
+
+  private trackPendingExtensionUi(id: string, ev: PiExtensionUiRequestEvent): number {
     const generation = this.host.generation();
     const timeoutMs = extensionUiTimeoutMs(ev);
     const timer = setTimeout(() => {
@@ -354,86 +430,92 @@ export class ExtensionUiBridge {
     timer.unref?.();
     let release!: () => void;
     const cancelled = new Promise<null>((resolve) => {
-      release = () => resolve(null);
+      release = () => {
+        resolve(null);
+      };
     });
     this.host.pendingExtensionUi.set(id, { generation, timer, cancelled, release });
+    return generation;
+  }
 
-    try {
-      if (isSensitiveUiRequest(ev)) {
-        this.host.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: SENSITIVE_UI_REQUEST_WARNING } satisfies ContentBlock,
-          _meta: { piAcp: { sensitiveUiRequest: true } },
-        });
-        await this.settleExtensionUi(id, generation, { id, cancelled: true });
-        return;
-      }
-
-      if (method === "select") {
-        await this.handleExtensionSelect(ev, id, generation);
-        return;
-      }
-
-      if (method === "confirm") {
-        await this.handleExtensionConfirm(ev, id, generation);
-        return;
-      }
-
-      if (method === "input" || method === "editor") {
-        await this.handleExtensionText(ev, id, generation, method);
-        return;
-      }
-
-      if (method === "notify") {
-        if (ev.message?.startsWith(NATIVE_DIFF_NOTIFY_PREFIX)) {
-          this.emitNativeDiff(ev.message);
-          await this.settleExtensionUi(id, generation, { id, cancelled: true });
-          return;
-        }
-        this.host.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: sanitizeExtensionUiText(ev.message ?? "Pi notification"),
-          } satisfies ContentBlock,
-          _meta: {
-            piAcp: {
-              notify: {
-                level: sanitizeExtensionUiText(ev.notifyType ?? "info"),
-              },
-            },
-          },
-        });
-        await this.settleExtensionUi(id, generation, { id, cancelled: true });
-        return;
-      }
-
-      if (method === "setTitle") {
-        const title = extensionUiTitle(ev);
-        const update: SessionInfoNotification = {
-          sessionUpdate: "session_info_update",
-          _meta: { piAcp: { extensionUi: boundedExtensionUiRawInput(ev) } },
-        };
-        if (title) update.title = title;
-        this.host.emit(update);
-        await this.settleExtensionUi(id, generation, { id, cancelled: true });
-        return;
-      }
-
-      if (method === "setStatus" || method === "setWidget") {
-        this.host.emit({
-          sessionUpdate: "session_info_update",
-          _meta: { piAcp: { extensionUi: boundedExtensionUiRawInput(ev) } },
-        });
-        await this.settleExtensionUi(id, generation, { id, cancelled: true });
-        return;
-      }
-
-      this.emitExtensionUiMessage(extensionUiFallbackMessage(ev));
+  private async dispatchExtensionUi(
+    ev: PiExtensionUiRequestEvent,
+    id: string,
+    generation: number,
+  ): Promise<void> {
+    const method = ev.method;
+    if (isSensitiveUiRequest(ev)) {
+      this.host.emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: SENSITIVE_UI_REQUEST_WARNING } satisfies ContentBlock,
+        _meta: { piAcp: { sensitiveUiRequest: true } },
+      });
       await this.settleExtensionUi(id, generation, { id, cancelled: true });
-    } catch {
-      await this.settleExtensionUi(id, generation, { id, cancelled: true });
+      return;
     }
+    if (method === "select") {
+      await this.handleExtensionSelect(ev, id, generation);
+      return;
+    }
+    if (method === "confirm") {
+      await this.handleExtensionConfirm(ev, id, generation);
+      return;
+    }
+    if (method === "input" || method === "editor") {
+      await this.handleExtensionText(ev, id, generation, method);
+      return;
+    }
+    this.emitDisplayOnlyExtensionUi(ev, method);
+    await this.settleExtensionUi(id, generation, { id, cancelled: true });
+  }
+
+  private emitDisplayOnlyExtensionUi(
+    ev: PiExtensionUiRequestEvent,
+    method: string | undefined,
+  ): void {
+    if (method === "notify") {
+      this.emitExtensionNotify(ev);
+      return;
+    }
+    if (method === "setTitle") {
+      const title = extensionUiTitle(ev);
+      const update: SessionInfoNotification = {
+        sessionUpdate: "session_info_update",
+        _meta: { piAcp: { extensionUi: boundedExtensionUiRawInput(ev) } },
+      };
+      if (title) update.title = title;
+      this.host.emit(update);
+      return;
+    }
+    if (method === "setStatus" || method === "setWidget") {
+      this.host.emit({
+        sessionUpdate: "session_info_update",
+        _meta: { piAcp: { extensionUi: boundedExtensionUiRawInput(ev) } },
+      });
+      return;
+    }
+    this.emitExtensionUiMessage(extensionUiFallbackMessage(ev));
+  }
+
+  private emitExtensionNotify(ev: PiExtensionUiRequestEvent): void {
+    if (ev.message?.startsWith(NATIVE_DIFF_NOTIFY_PREFIX)) {
+      this.emitNativeDiff(ev.message);
+      return;
+    }
+    this.host.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: sanitizeExtensionUiText(ev.message ?? "Pi notification"),
+      } satisfies ContentBlock,
+      _meta: {
+        piAcp: {
+          notify: {
+            level: sanitizeExtensionUiText(ev.notifyType ?? "info"),
+          },
+        },
+      },
+    });
   }
 
   private async handleExtensionSelect(
@@ -444,7 +526,7 @@ export class ExtensionUiBridge {
     const rawOptions = ev.options ?? [];
     const options = rawOptions
       .slice(0, 100)
-      .map((option) => String(option).slice(0, MAX_EXTENSION_UI_TEXT_LENGTH));
+      .map((option) => boundaryText(option).slice(0, MAX_EXTENSION_UI_TEXT_LENGTH));
     const displayOptions = options.map(sanitizeExtensionUiText);
     if (!options.length) {
       await this.settleExtensionUi(id, generation, { id, cancelled: true });
@@ -452,67 +534,31 @@ export class ExtensionUiBridge {
     }
 
     if (this.host.conn.unstable_createElicitation === undefined) {
-      const permissionOptions: PermissionOption[] = displayOptions.map((name, index) => ({
-        optionId: `${CHOICE_OPTION_PREFIX}${index}`,
-        name,
-        kind: "allow_once",
-      }));
       const selected = await this.requestLegacyExtensionPermission(
         id,
         generation,
         ev,
-        permissionOptions,
+        choicePermissionOptions(displayOptions),
       );
       if (!this.isCurrentExtensionUi(id, generation)) return;
-      const selectedOptionId =
-        selected?.outcome.outcome === "selected" ? selected.outcome.optionId : null;
-      const index = selectedOptionId === null ? null : optionIndex(selectedOptionId);
-      const value = index === null ? null : (options.at(index) ?? null);
       await this.settleExtensionUi(
         id,
         generation,
-        value === null ? { id, cancelled: true } : { id, value },
+        selectionResponse(id, legacySelection(selected, options)),
       );
       return;
     }
 
-    const message = extensionUiMessage(ev);
-    const response = await this.requestExtensionPermission(id, generation, {
-      mode: "form",
-      sessionId: this.host.sessionId,
-      message,
-      requestedSchema: {
-        type: "object",
-        properties: {
-          value: {
-            type: "string",
-            ...extensionUiFieldTitle("Choose one", message),
-            oneOf: displayOptions.map((title, index) => ({
-              const: `${CHOICE_OPTION_PREFIX}${index}`,
-              title,
-            })),
-          },
-        },
-        required: ["value"],
-      },
-    });
+    const response = await this.requestExtensionPermission(
+      id,
+      generation,
+      choiceElicitation(this.host.sessionId, extensionUiMessage(ev), displayOptions),
+    );
     if (!this.isCurrentExtensionUi(id, generation)) return;
-    let selectedIndex: number | undefined;
-    for (const candidate of acceptedElicitationValues(response, "value", ["optionId"])) {
-      if (!isString(candidate)) continue;
-      const indexed = optionIndex(candidate);
-      const displayIndex = displayOptions.indexOf(candidate);
-      const index = indexed ?? (displayIndex >= 0 ? displayIndex : options.indexOf(candidate));
-      if (index >= 0 && index < options.length) {
-        selectedIndex = index;
-        break;
-      }
-    }
-    const value = selectedIndex === undefined ? null : (options[selectedIndex] ?? null);
     await this.settleExtensionUi(
       id,
       generation,
-      value === null ? { id, cancelled: true } : { id, value },
+      selectionResponse(id, elicitedSelection(response, options, displayOptions)),
     );
   }
 
@@ -572,11 +618,10 @@ export class ExtensionUiBridge {
     const pending = this.host.pendingExtensionUi.get(id);
     if (!pending || pending.generation !== generation) return null;
     const conn = this.host.conn;
-    const createElicitation = conn.unstable_createElicitation;
-    if (createElicitation === undefined) return null;
+    if (conn.unstable_createElicitation === undefined) return null;
     const cancelled = pending.cancelled;
     try {
-      return await Promise.race([createElicitation.call(conn, request), cancelled]);
+      return await Promise.race([conn.unstable_createElicitation(request), cancelled]);
     } catch {
       return null;
     }

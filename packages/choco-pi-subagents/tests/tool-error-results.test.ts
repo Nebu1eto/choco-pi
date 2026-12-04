@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import type {
   ExtensionAPI,
@@ -11,7 +11,10 @@ import { compile } from "@earendil-works/pi-schema";
 import subagentsExtension from "../src/index.ts";
 import { createNestedSubagentTools, type NestedAgentManager } from "../src/nested-tools.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { loadExtensionHost, type ExtensionHost } from "./fixtures/extension-host.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
+import { modellessHost } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 interface GlobalManagerEntry {
   getRecord(id: string): AgentRecord | undefined;
@@ -25,37 +28,12 @@ interface GlobalManagerEntry {
   ): string;
 }
 
-type RuntimeValue = {} | null | undefined;
-type LifecycleResult = RuntimeValue | Promise<RuntimeValue>;
-type LifecycleHandler = (...args: RuntimeValue[]) => LifecycleResult;
 type ToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>;
 type ToolParams = Parameters<ToolDefinition["execute"]>[1];
 
-interface ExtensionHostFixture {
-  events: { emit(): undefined; on(): () => undefined };
-  on(name: string, handler: LifecycleHandler): Map<string, LifecycleHandler>;
-  registerCommand(): undefined;
-  registerMessageRenderer(): undefined;
-  registerTool(tool: ToolDefinition): Map<string, ToolDefinition>;
-  appendEntry(): undefined;
-  sendMessage(): undefined;
-}
-
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The fixture implements every ExtensionAPI member these tools exercise.
-  return value as ExtensionAPI;
-}
-
-function asExtensionContext(value: RuntimeValue): ExtensionContext {
-  // SAFETY: The fixture supplies the session-binding reads; child setup is
-  return value as ExtensionContext;
-}
-
 function managerRegistry(): { [registryKey: symbol]: GlobalManagerEntry | undefined } {
   // SAFETY: This test reads only the package's documented process-global manager slot.
-  return globalThis as typeof globalThis & {
-    [registryKey: symbol]: GlobalManagerEntry | undefined;
-  };
+  return globalThis;
 }
 
 function resultText(result: ToolResult): string {
@@ -68,60 +46,44 @@ function isErrorResult(result: ToolResult): boolean {
 }
 
 async function withRootTools(
+  t: TestContext,
   sessionId: string,
-  run: (
-    tools: Map<string, ToolDefinition>,
-    context: ExtensionContext,
-    pi: ExtensionAPI,
-  ) => Promise<void>,
+  run: (host: ExtensionHost, context: ExtensionContext, pi: ExtensionAPI) => Promise<void>,
 ): Promise<void> {
-  const handlers = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
   const noop = () => undefined;
-  const host: ExtensionHostFixture = {
-    events: { emit: noop, on: () => noop },
-    on: (name, handler) => handlers.set(name, handler),
-    registerCommand: noop,
-    registerMessageRenderer: noop,
-    registerTool: (tool) => tools.set(tool.name, tool),
-    appendEntry: noop,
-    sendMessage: noop,
-  };
-  const pi = asExtensionAPI(host);
-  await subagentsExtension(pi);
-  const context = asExtensionContext({
-    cwd: process.cwd(),
-    sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+  const host = await loadExtensionHost(t, subagentsExtension, {
+    sessionId,
+    overrides: {
+      events: { emit: noop, on: () => noop },
+      appendEntry: noop,
+      sendMessage: noop,
+    },
   });
-  const start = handlers.get("session_start");
-  assert.ok(start);
-  await start({}, context);
+  await host.start();
   try {
-    await run(tools, context, pi);
+    await run(host, host.ctx, host.pi);
   } finally {
-    const shutdown = handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    await shutdown();
+    await host.shutdown();
   }
 }
 
-function tool(tools: Map<string, ToolDefinition>, name: string): ToolDefinition {
-  const found = tools.get(name);
+function tool(host: ExtensionHost, name: string): ToolDefinition {
+  const found = host.tool(name);
   assert.ok(found, `${name} must be registered`);
   return found;
 }
 
 async function call(
-  tools: Map<string, ToolDefinition>,
+  host: ExtensionHost,
   context: ExtensionContext,
   name: string,
   params: ToolParams,
 ): Promise<ToolResult> {
-  return tool(tools, name).execute(name, params, undefined, undefined, toolContext(context));
+  return tool(host, name).execute(name, params, undefined, undefined, toolContext(context));
 }
 
-test("root failure results set isError for not-found and invalid input", async () => {
-  await withRootTools("tool-error-results", async (tools, context) => {
+test("root failure results set isError for not-found and invalid input", async (t) => {
+  await withRootTools(t, "tool-error-results", async (host, context) => {
     const missing = "no-such-id";
     const cases: [string, ToolParams][] = [
       ["workflow_run", { name: "bad", steps: [] }],
@@ -136,19 +98,19 @@ test("root failure results set isError for not-found and invalid input", async (
       ["stop_subagent", { agent_id: missing }],
     ];
     for (const [name, params] of cases) {
-      const result = await call(tools, context, name, params);
+      const result = await call(host, context, name, params);
       assert.equal(isErrorResult(result), true, `${name} ${JSON.stringify(params)}`);
     }
-    const update = await call(tools, context, "workflow_update", { workflow_id: missing });
+    const update = await call(host, context, "workflow_update", { workflow_id: missing });
     assert.match(resultText(update), /requires `steps` or `finish: true`/);
   });
 });
 
-test("root agent_message holds for a queued agent and rejects a settled one", async () => {
-  await withRootTools("tool-error-steer", async (tools, context, pi) => {
+test("root agent_message holds for a queued agent and rejects a settled one", async (t) => {
+  await withRootTools(t, "tool-error-steer", async (host, context, pi) => {
     const manager = managerRegistry()[Symbol.for("pi-subagents:manager")];
     assert.ok(manager);
-    await call(tools, context, "subagent_limits", { max_concurrent: 1 });
+    await call(host, context, "subagent_limits", { max_concurrent: 1 });
     const spawn = (label: string) =>
       manager.spawn(pi, context, "implementer", label, {
         description: label,
@@ -160,7 +122,7 @@ test("root agent_message holds for a queued agent and rejects a settled one", as
     const queued = manager.getRecord(queuedId);
     assert.equal(queued?.status, "queued");
 
-    const steered = await call(tools, context, "agent_message", {
+    const steered = await call(host, context, "agent_message", {
       to: queuedId,
       message: "use the other approach",
     });
@@ -171,7 +133,7 @@ test("root agent_message holds for a queued agent and rejects a settled one", as
     await manager.waitForAll();
     assert.notEqual(queued?.status, "running");
     assert.notEqual(queued?.status, "queued");
-    const settled = await call(tools, context, "agent_message", {
+    const settled = await call(host, context, "agent_message", {
       to: queuedId,
       message: "too late",
     });
@@ -180,14 +142,16 @@ test("root agent_message holds for a queued agent and rejects a settled one", as
   });
 });
 
-test("root Agent schema rejects an unknown thinking level", async () => {
-  await withRootTools("tool-error-thinking", async (tools) => {
-    const schema = tool(tools, "Agent").parameters;
-    const base = { prompt: "p", description: "d", subagent_type: "implementer" };
-    const accepts = compile(schema).check;
-    assert.equal(accepts({ ...base, thinking: "high" }), true);
-    assert.equal(accepts({ ...base, thinking: "extreme" }), false);
-  });
+test("root Agent schema rejects an unknown thinking level", async (t) => {
+  await withRootTools(t, "tool-error-thinking", (host) =>
+    promiseFrom(() => {
+      const schema = tool(host, "Agent").parameters;
+      const base = { prompt: "p", description: "d", subagent_type: "implementer" };
+      const accepts = compile(schema).check;
+      assert.equal(accepts({ ...base, thinking: "high" }), true);
+      assert.equal(accepts({ ...base, thinking: "extreme" }), false);
+    }),
+  );
 });
 
 function nestedRecord(id: string, overrides: Partial<AgentRecord> = {}): AgentRecord {
@@ -204,7 +168,8 @@ function nestedRecord(id: string, overrides: Partial<AgentRecord> = {}): AgentRe
   };
 }
 
-async function nestedTools(records: AgentRecord[]) {
+async function nestedTools(t: TestContext, records: AgentRecord[]) {
+  const { pi } = await modellessHost(t);
   const byId = new Map(records.map((record) => [record.id, record]));
   const manager: NestedAgentManager = {
     spawn: () => assert.fail("must not spawn"),
@@ -215,11 +180,11 @@ async function nestedTools(records: AgentRecord[]) {
     getScheduledActiveCount: () => 0,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    resume: async () => undefined,
+    resume: () => promiseFrom(() => undefined),
   };
   return createNestedSubagentTools({
     manager,
-    pi: asExtensionAPI({}),
+    pi,
     parentAgentId: "parent",
     depth: 1,
     maxSubagentDepth: 3,
@@ -228,8 +193,10 @@ async function nestedTools(records: AgentRecord[]) {
   });
 }
 
-test("nested Agent schema rejects an unknown thinking level", async () => {
-  const agent = (await nestedTools([nestedRecord("parent")])).find((t) => t.name === "Agent");
+test("nested Agent schema rejects an unknown thinking level", async (t) => {
+  const agent = (await nestedTools(t, [nestedRecord("parent")])).find(
+    (definition) => definition.name === "Agent",
+  );
   assert.ok(agent);
   const base = { prompt: "p", description: "d", subagent_type: "general" };
   const accepts = compile(agent.parameters).check;

@@ -65,10 +65,16 @@ function getLogFile(): string {
 
 let _logger: DiagnosticLogger | null = null;
 
+function textOr(value: string | undefined, fallback: string): string {
+  return (value ?? "") || fallback;
+}
+
+function positionOrFirst(value: number | undefined): number {
+  return (value ?? 0) || 1;
+}
+
 export function getDiagnosticLogger(): DiagnosticLogger {
-  if (!_logger) {
-    _logger = createDiagnosticLogger();
-  }
+  _logger ??= createDiagnosticLogger();
   return _logger;
 }
 
@@ -86,14 +92,14 @@ export function createDiagnosticLogger(): DiagnosticLogger {
     logCaught(d: Diagnostic, context: LogContext, shownInline = false) {
       this.log({
         timestamp: new Date().toISOString(),
-        tool: d.tool || "unknown",
-        ruleId: d.rule || d.id || "unknown",
-        severity: d.severity || "warning",
-        language: d.language || "unknown",
+        tool: textOr(d.tool, "unknown"),
+        ruleId: textOr(d.rule, textOr(d.id, "unknown")),
+        severity: textOr(d.severity, "warning"),
+        language: textOr(d.language, "unknown"),
         filePath: d.filePath,
-        line: d.line || 1,
-        column: d.column || 1,
-        message: d.message || "",
+        line: positionOrFirst(d.line),
+        column: positionOrFirst(d.column),
+        message: d.message ?? "",
         caughtByPipeline: true,
         shownInline,
         autoFixed: false,

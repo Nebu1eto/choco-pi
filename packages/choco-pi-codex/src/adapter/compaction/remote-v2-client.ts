@@ -55,21 +55,17 @@ interface TerminalCompactionResponse {
 }
 
 function isTerminalCompactionResponse<T>(event: T): event is T & TerminalCompactionResponse {
-  if (!isJsonObject(event) || event["type"] !== "response.completed") return false;
-  const response = event["response"];
-  if (
-    !isJsonObject(response) ||
-    !isNonEmptyString(response["id"]) ||
-    response["status"] !== "completed"
-  )
+  if (!isJsonObject(event) || event.type !== "response.completed") return false;
+  const response = event.response;
+  if (!isJsonObject(response) || !isNonEmptyString(response.id) || response.status !== "completed")
     return false;
-  const output = response["output"];
+  const output = response.output;
   if (!Array.isArray(output) || !output.every((item) => isJsonObject(item))) return false;
-  const usage = response["usage"];
+  const usage = response.usage;
   return (
     isJsonObject(usage) &&
-    isNonNegativeInteger(usage["input_tokens"]) &&
-    isNonNegativeInteger(usage["output_tokens"])
+    isNonNegativeInteger(usage.input_tokens) &&
+    isNonNegativeInteger(usage.output_tokens)
   );
 }
 type V2Stream = (
@@ -240,16 +236,16 @@ function withCurrentCompactionControls(
   return {
     ...historyBody,
     text: structuredClone(currentBody.text),
-    ...conditionalProperties(Boolean(reasoningContext || currentReasoning), {
+    ...conditionalProperties(Boolean(reasoningContext) || Boolean(currentReasoning), {
       reasoning: {
         ...conditionalProperties(Boolean(reasoningContext), { context: reasoningContext }),
         ...structuredClone(parsedCurrentReasoning),
       },
     }),
-    ...conditionalProperties(Boolean(currentBody.service_tier !== undefined), {
+    ...conditionalProperties(currentBody.service_tier !== undefined, {
       service_tier: currentBody.service_tier,
     }),
-    ...conditionalProperties(Boolean(currentBody.temperature !== undefined), {
+    ...conditionalProperties(currentBody.temperature !== undefined, {
       temperature: currentBody.temperature,
     }),
     ...conditionalProperties(Boolean(currentBody.client_metadata), {
@@ -393,7 +389,7 @@ async function prepareAttemptPayload(
     {
       model: requestBody.model,
       input: promptInput,
-      ...conditionalProperties(Boolean(isString(requestBody.instructions)), {
+      ...conditionalProperties(isString(requestBody.instructions), {
         instructions: requestBody.instructions,
       }),
       ...conditionalProperties(Boolean(requestBody.tools), { tools: requestBody.tools }),
@@ -452,10 +448,10 @@ function matchesFrozenPayload(
 }
 
 function isNativeCompactionItem(item: JsonObject): boolean {
-  return item["type"] === "compaction" || item["type"] === "compaction_summary";
+  return item.type === "compaction" || item.type === "compaction_summary";
 }
-function observeTerminalEvent<T>(observed: AttemptObservations, event: T): void {
-  if (!isJsonObject(event) || event["type"] !== "response.completed") return;
+function observeTerminalEvent(observed: AttemptObservations, event: BoundaryValue): void {
+  if (!isJsonObject(event) || event.type !== "response.completed") return;
   if (observed.sawTerminal) observed.malformedTerminal = true;
   observed.sawTerminal = true;
   if (!isTerminalCompactionResponse(event)) {
@@ -500,7 +496,7 @@ function buildAttemptStreamOptions(
     sessionId: options.sessionId,
     ...conditionalProperties(Boolean(options.signal), { signal: options.signal }),
     ...conditionalProperties(Boolean(options.transport), { transport: options.transport }),
-    ...conditionalProperties(Boolean(options.runtime.codexTransport), {
+    ...conditionalProperties(options.runtime.codexTransport, {
       canonicalCompaction: true,
       backgroundCompactionLane: Boolean(options.frozenRequestBody),
     }),
@@ -508,8 +504,12 @@ function buildAttemptStreamOptions(
     maxRetries: options.maxRetries ?? (options.runtime.codexTransport ? MAX_STREAM_RETRIES : 0),
     ...conditionalProperties(Boolean(options.fetch), { fetch: options.fetch }),
     ...conditionalProperties(Boolean(textVerbosity), { textVerbosity }),
-    onOutputItemDone: (item) => recordOutputItem(observed, options.maxResultBytes, item),
-    onResponse: (response) => recordResponse(observed, response),
+    onOutputItemDone: (item) => {
+      recordOutputItem(observed, options.maxResultBytes, item);
+    },
+    onResponse: (response) => {
+      recordResponse(observed, response);
+    },
     onPayload: (payload) =>
       prepareAttemptPayload(options, canonical, diagnostic, observed, shrink, payload),
   };
@@ -517,7 +517,9 @@ function buildAttemptStreamOptions(
   if (options.frozenRequestBody) {
     streamOptions.validateBackgroundCompactionPayload = (body) =>
       matchesFrozenPayload(options.signal, observed, body);
-    streamOptions.onProviderStreamEvent = <T>(event: T) => observeTerminalEvent(observed, event);
+    streamOptions.onProviderStreamEvent = (event) => {
+      observeTerminalEvent(observed, event);
+    };
   }
   return streamOptions;
 }
@@ -541,7 +543,11 @@ function streamErrorFailure(
       errorMessage: "Background native request settings drifted",
     };
   if (observed.oversized) return oversizedFailure();
-  const message = event.error?.errorMessage || "Responses compaction v2 stream failed";
+  const errorMessage = event.error.errorMessage;
+  const message =
+    errorMessage === undefined || errorMessage === ""
+      ? "Responses compaction v2 stream failed"
+      : errorMessage;
   const { responseStatus, retryAfterMs } = observed;
   if (
     observed.irreducible ||
@@ -551,14 +557,14 @@ function streamErrorFailure(
       ok: false,
       reason: "context-overflow",
       errorMessage: message,
-      ...conditionalProperties(Boolean(responseStatus !== undefined), { status: responseStatus }),
+      ...conditionalProperties(responseStatus !== undefined, { status: responseStatus }),
     };
   return {
     ok: false,
     reason: isAborted(options.signal, message) ? "aborted" : "stream-error",
     errorMessage: message,
-    ...conditionalProperties(Boolean(responseStatus !== undefined), { status: responseStatus }),
-    ...conditionalProperties(Boolean(retryAfterMs !== undefined), { retryAfterMs }),
+    ...conditionalProperties(responseStatus !== undefined, { status: responseStatus }),
+    ...conditionalProperties(retryAfterMs !== undefined, { retryAfterMs }),
   };
 }
 
@@ -581,7 +587,7 @@ async function consumeAttemptStream(
   )) {
     if (event.type === "done") {
       completed = event.message;
-      completedNormally = event.reason === "stop" && event.message?.stopReason === "stop";
+      completedNormally = event.reason === "stop" && event.message.stopReason === "stop";
     }
     if (event.type === "error") return streamErrorFailure(options, observed, event);
   }
@@ -794,7 +800,7 @@ async function runCompactionRequest(
 
 function focusTooLong(customInstructions: string | undefined): boolean {
   const focus = customInstructions?.trim() ?? "";
-  return [...focus].length > COMPACTION_FOCUS_MAX_CODE_POINTS;
+  return Array.from(focus).length > COMPACTION_FOCUS_MAX_CODE_POINTS;
 }
 
 export async function executeRemoteCompactionV2(

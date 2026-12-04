@@ -18,9 +18,13 @@ import {
 } from "./usage-limit-fixture.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
 import { waitFor } from "./wait-for.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { isString } from "../src/value-guards.ts";
 
 const env = await createUsageLimitEnv();
-after(() => env.dispose());
+after(() => {
+  env.dispose();
+});
 
 interface Run {
   options: RunAgentOptions;
@@ -44,38 +48,72 @@ interface Rig {
   runningBackground(): number;
 }
 
-function rig(maxConcurrent: number): Rig {
-  const runs = new Map<string, Run>();
-  const identities = new Map<string, RunAgentOptions["identity"]>();
-  const sent: string[] = [];
-  const runner: AgentManagerRunner = {
+type SpawnExtra = { idleTimeoutMs?: number; timeoutMs?: number; parentAgentId?: string };
+
+function recordingRunner(
+  runs: Map<string, Run>,
+  identities: Map<string, RunAgentOptions["identity"]>,
+): AgentManagerRunner {
+  return {
     async runAgent(_ctx, _type, prompt, options) {
       identities.set(prompt, options.identity);
       const session = await env.childSession();
       options.onSessionCreated?.(session);
       const done = deferred<RunResult>();
-      const settle = (aborted: boolean, failure?: string) =>
+      const settle = (aborted: boolean, failure?: string) => {
         done.resolve({ responseText: "done:" + prompt, session, aborted, steered: false, failure });
+      };
       if (options.signal?.aborted === true) settle(true);
-      options.signal?.addEventListener("abort", () => settle(true), { once: true });
+      options.signal?.addEventListener(
+        "abort",
+        () => {
+          settle(true);
+        },
+        { once: true },
+      );
       runs.set(prompt, {
         options,
-        finish: () => settle(false),
-        fail: (message) => settle(false, message),
+        finish: () => {
+          settle(false);
+        },
+        fail: (message) => {
+          settle(false, message);
+        },
       });
       return done.promise;
     },
-    async resumeAgent() {
-      return { text: "unused" };
+    resumeAgent() {
+      return promiseFrom(() => {
+        return { text: "unused" };
+      });
     },
   };
-  const manager = new AgentManager(undefined, maxConcurrent, undefined, undefined, runner);
-  const pi: AgentMessageToolContext["pi"] = {
+}
+
+function recordingPi(sent: string[]): AgentMessageToolContext["pi"] {
+  return {
     events: { emit: () => undefined, on: () => () => undefined },
     sendMessage: (message) => {
-      sent.push(String(message.content));
+      const content = message.content;
+      assert.ok(isString(content));
+      sent.push(content);
     },
   };
+}
+
+function spawnBudgets(extra: SpawnExtra) {
+  return extra.idleTimeoutMs === undefined && extra.timeoutMs === undefined
+    ? undefined
+    : { idleTimeoutMs: extra.idleTimeoutMs, timeoutMs: extra.timeoutMs };
+}
+
+function rig(maxConcurrent: number): Rig {
+  const runs = new Map<string, Run>();
+  const identities = new Map<string, RunAgentOptions["identity"]>();
+  const sent: string[] = [];
+  const runner = recordingRunner(runs, identities);
+  const manager = new AgentManager(undefined, maxConcurrent, undefined, undefined, runner);
+  const pi = recordingPi(sent);
   const record = (id: string): AgentRecord => {
     const found = manager.getRecord(id);
     assert.ok(found, "record " + id);
@@ -98,10 +136,7 @@ function rig(maxConcurrent: number): Rig {
     root: { manager, pi },
     as: (id) => ({ manager, pi, senderAgentId: id }),
     async spawn(prompt, extra = {}) {
-      const budgets =
-        extra.idleTimeoutMs === undefined && extra.timeoutMs === undefined
-          ? undefined
-          : { idleTimeoutMs: extra.idleTimeoutMs, timeoutMs: extra.timeoutMs };
+      const budgets = spawnBudgets(extra);
       const id = manager.spawn(env.pi, env.context(), "general-purpose", prompt, {
         description: prompt,
         name: prompt,
@@ -553,7 +588,7 @@ test("suspend journals the unanswered request and abortAll cancels every wait wi
   }
 });
 
-test("a child's subagent_tree shows only its root session and marks itself", async () => {
+function scopedTreeRecords(): AgentRecord[] {
   const base = {
     type: "general-purpose",
     description: "d",
@@ -561,7 +596,7 @@ test("a child's subagent_tree shows only its root session and marks itself", asy
     lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
     compactionCount: 0,
   };
-  const records: AgentRecord[] = [
+  return [
     {
       ...base,
       id: "self",
@@ -598,6 +633,30 @@ test("a child's subagent_tree shows only its root session and marks itself", asy
       admissionRoot: "root-b",
     },
   ];
+}
+
+const isScopedDetails = compile(
+  obj({
+    agents: arr(
+      obj({
+        id: str(),
+        alias: opt(str()),
+        type: str(),
+        depth: num(),
+        parent_id: opt(str()),
+        status: str(),
+        model: opt(str()),
+        tokens: num(),
+        tool_uses: num(),
+        duration_ms: num(),
+        terminal_reason: opt(str()),
+      }),
+    ),
+  }),
+).check;
+
+test("a child's subagent_tree shows only its root session and marks itself", async () => {
+  const records = scopedTreeRecords();
   const tool = createScopedSubagentTreeTool({
     manager: { listAgents: () => records },
     agentId: "self",
@@ -615,25 +674,6 @@ test("a child's subagent_tree shows only its root session and marks itself", asy
   assert.match(output, /^  - kid \(kid\)/m);
   assert.doesNotMatch(output, /other-root|SECRET-RESULT|secret\/self/);
   assert.equal((output.match(/<- you/g) ?? []).length, 1);
-  const isScopedDetails = compile(
-    obj({
-      agents: arr(
-        obj({
-          id: str(),
-          alias: opt(str()),
-          type: str(),
-          depth: num(),
-          parent_id: opt(str()),
-          status: str(),
-          model: opt(str()),
-          tokens: num(),
-          tool_uses: num(),
-          duration_ms: num(),
-          terminal_reason: opt(str()),
-        }),
-      ),
-    }),
-  ).check;
   assert.ok(isScopedDetails(result.details));
   assert.equal(result.details.agents.length, 3);
   const selfEntry = result.details.agents.find((entry) => entry.id === "self");

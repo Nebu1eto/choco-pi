@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
-  ExtensionAPI,
   ExtensionContext,
   SessionEntry,
   SessionShutdownEvent,
@@ -25,6 +24,12 @@ import {
   type GoalResult,
   type ThreadGoal,
 } from "../src/types.ts";
+import { isRuntimeMap } from "@choco-pi/shared/runtime-values";
+import {
+  createHostFixtures,
+  type HostFixtures,
+  makeExtensionApi,
+} from "./helpers/host-fixtures.ts";
 
 type RuntimeValue = {} | null | undefined;
 
@@ -35,7 +40,7 @@ interface Recorded {
 
 function fakePi(recorded: Recorded) {
   return {
-    appendEntry<Entry>(customType: string, data?: Entry): void {
+    appendEntry(customType: string, data?: RuntimeValue): void {
       recorded.entries.push({ customType, json: JSON.stringify(data) });
     },
     events: {
@@ -212,11 +217,8 @@ function throwingContext(message: string): TestContext {
 }
 
 function readRegistry(): Map<RuntimeValue, RuntimeValue> | undefined {
-  const slot: RuntimeValue = Object.getOwnPropertyDescriptor(
-    globalThis,
-    GOAL_RUNTIME_SYMBOL,
-  )?.value;
-  return slot instanceof Map ? slot : undefined;
+  const slot: unknown = Object.getOwnPropertyDescriptor(globalThis, GOAL_RUNTIME_SYMBOL)?.value;
+  return isRuntimeMap(slot) ? slot : undefined;
 }
 
 function accessSource(initial: ThreadGoal | null) {
@@ -338,47 +340,50 @@ test("runtime access never clobbers a foreign slot value", () => {
   }
 });
 
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
-
-function controllerContext(sessionId: string): ExtensionContext {
-  const context = {
+function controllerContext(host: HostFixtures, sessionId: string): ExtensionContext {
+  return host.makeContext({
     hasUI: false,
-    ui: { setStatus: () => {} },
-    sessionManager: { getSessionId: () => sessionId, getBranch: () => [] },
+    ui: host.makeUi({ setStatus: () => {} }),
+    sessionManager: host.makeSessionManager({
+      getSessionId: () => sessionId,
+      getBranch: () => [],
+    }),
     isIdle: () => true,
     hasPendingMessages: () => false,
     getContextUsage: () => undefined,
-  };
-  return hostFixture<ExtensionContext>(context);
+  });
 }
 
 test("a pending shutdown leaves the next session's runtime access installed", async () => {
+  const host = createHostFixtures();
   const recorded: Recorded = { entries: [], events: [] };
-  const pi = { ...fakePi(recorded), sendMessage: () => {}, sendUserMessage: () => {} };
-  const controller = createGoalRuntimeController(hostFixture<ExtensionAPI>(pi));
-  // SAFETY: The handlers read only the start reason and ignore shutdown event fields.
-  const startEvent = { type: "session_start", reason: "startup" } as SessionStartEvent;
-  // SAFETY: The shutdown handler ignores its event fields.
-  const shutdownEvent = { type: "session_shutdown" } as SessionShutdownEvent;
+  const pi = makeExtensionApi({
+    ...fakePi(recorded),
+    sendMessage: () => {},
+    sendUserMessage: () => {},
+  });
+  const controller = createGoalRuntimeController(pi);
+  const startEvent: SessionStartEvent = { type: "session_start", reason: "startup" };
+  const shutdownEvent: SessionShutdownEvent = { type: "session_shutdown", reason: "quit" };
   try {
-    await controller.onSessionStart(startEvent, controllerContext("session-old"));
+    await controller.onSessionStart(startEvent, controllerContext(host, "session-old"));
     const oldAccess = readRegistry()?.get("session-old");
     assert.ok(oldAccess);
 
-    const shutdown = controller.onSessionShutdown(shutdownEvent, controllerContext("session-old"));
+    const shutdown = controller.onSessionShutdown(
+      shutdownEvent,
+      controllerContext(host, "session-old"),
+    );
     assert.equal(readRegistry()?.has("session-old") ?? false, false);
 
-    await controller.onSessionStart(startEvent, controllerContext("session-new"));
+    await controller.onSessionStart(startEvent, controllerContext(host, "session-new"));
     const newAccess = readRegistry()?.get("session-new");
     assert.ok(newAccess);
     await shutdown;
 
     assert.equal(readRegistry()?.get("session-new"), newAccess);
   } finally {
-    await controller.onSessionShutdown(shutdownEvent, controllerContext("session-new"));
+    await controller.onSessionShutdown(shutdownEvent, controllerContext(host, "session-new"));
   }
   assert.equal(readRegistry(), undefined);
 });

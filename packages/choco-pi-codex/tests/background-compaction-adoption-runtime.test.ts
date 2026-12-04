@@ -114,14 +114,16 @@ function response(compact: boolean): Response {
     headers: { "content-type": "text/event-stream" },
   });
 }
-async function fixture() {
+async function fixtureRuntime() {
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor(account),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor(account),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     refreshOnCreate: false,
@@ -133,6 +135,78 @@ async function fixture() {
     streamSimple: (m, context, options) =>
       createOpenAICodexProviderStream(m, normalizeContext(context), options, withoutResponsesLite),
   });
+  return { credentials, runtime };
+}
+
+async function seedCompletePrefix(sessionId: string): Promise<void> {
+  const result = await createOpenAICodexProviderStream(
+    model,
+    normalizeContext({ messages: [{ role: "user", content: "Complete prefix", timestamp: 1 }] }),
+    {
+      apiKey: tokenFor(account),
+      sessionId,
+      transport: "sse",
+      fetch: () => Promise.resolve(response(false)),
+      maxRetries: 0,
+    },
+    { useResponsesLite: () => false },
+  ).result();
+  assert.equal(result.stopReason, "stop");
+}
+
+function fixtureRequest() {
+  return {
+    signal: new AbortController().signal,
+    candidateId: "fixture-candidate",
+    budget: {
+      maxInputTokens: 10000,
+      maxOutputTokens: 100,
+      maxResultBytes: 10000,
+      deadlineMs: Date.now() + 5000,
+      maxAttempts: 1,
+    },
+  };
+}
+
+function fixtureBinding(
+  ctx: CodexBackgroundContext,
+  scope: BackendFactoryContext["providerScope"],
+  hooks: {
+    readonly state: CodexBackgroundBinding["state"];
+    readonly onFetch: () => void;
+    readonly onInstalled: CodexBackgroundBinding["onInstalled"];
+  },
+): CodexBackgroundBinding {
+  return {
+    sessionId: ctx.sessionManager.getSessionId(),
+    ctx,
+    model,
+    scope,
+    accountId: account,
+    state: hooks.state,
+    blockImages: false,
+    cleanup: new Set(),
+    isCurrent: () => true,
+    runtime: {
+      provider: model.provider,
+      api: model.api,
+      apiFamily: model.api,
+      codexTransport: true,
+      model: model.id,
+      baseUrl: model.baseUrl,
+      apiKey: tokenFor(account),
+      currentModel: model,
+    },
+    fetch: () => {
+      hooks.onFetch();
+      return Promise.resolve(response(true));
+    },
+    onInstalled: hooks.onInstalled,
+  };
+}
+
+async function fixture() {
+  const { credentials, runtime } = await fixtureRuntime();
   const manager = SessionManager.inMemory();
   manager.appendMessage({ role: "user", content: "Complete prefix", timestamp: 1 });
   const sessionId = manager.getSessionId();
@@ -168,34 +242,15 @@ async function fixture() {
     providerScope: scope,
   };
   let fetchCalls = 0;
-  const binding: CodexBackgroundBinding = {
-    sessionId,
-    ctx,
-    model,
-    scope,
-    accountId: account,
+  const binding = fixtureBinding(ctx, scope, {
     state,
-    blockImages: false,
-    cleanup: new Set(),
-    isCurrent: () => true,
-    runtime: {
-      provider: model.provider,
-      api: model.api,
-      apiFamily: model.api,
-      codexTransport: true,
-      model: model.id,
-      baseUrl: model.baseUrl,
-      apiKey: tokenFor(account),
-      currentModel: model,
-    },
-    fetch: async () => {
+    onFetch: () => {
       fetchCalls++;
-      return response(true);
     },
     onInstalled: (id, epoch) => {
       updateCodexBackgroundElision(elision, id, epoch);
     },
-  };
+  });
   const leafId = manager.getLeafId();
   assert.ok(leafId);
   const snapshot: FrozenSnapshot = buildSnapshot({
@@ -203,38 +258,12 @@ async function fixture() {
     entries: manager.getBranch(),
     cutEntryId: leafId,
   });
-  const seed = async (): Promise<void> => {
-    const result = await createOpenAICodexProviderStream(
-      model,
-      normalizeContext({ messages: [{ role: "user", content: "Complete prefix", timestamp: 1 }] }),
-      {
-        apiKey: tokenFor(account),
-        sessionId,
-        transport: "sse",
-        fetch: async () => response(false),
-        maxRetries: 0,
-      },
-      { useResponsesLite: () => false },
-    ).result();
-    assert.equal(result.stopReason, "stop");
-  };
-  const request = () => ({
-    signal: new AbortController().signal,
-    candidateId: "fixture-candidate",
-    budget: {
-      maxInputTokens: 10000,
-      maxOutputTokens: 100,
-      maxResultBytes: 10000,
-      deadlineMs: Date.now() + 5000,
-      maxAttempts: 1,
-    },
-  });
   return {
     binding,
     context,
     snapshot,
-    seed,
-    request,
+    seed: () => seedCompletePrefix(sessionId),
+    request: fixtureRequest,
     manager,
     runtime,
     credentials,
@@ -261,7 +290,7 @@ test("factory yields to preregistration and remains idempotent; disabled binding
   });
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: false, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: false, blockImages: false }),
     onInstalled: () => assert.fail("disabled adoption"),
   });
   controller.begin(setup.binding.ctx);
@@ -345,16 +374,14 @@ async function committedFixture() {
 test("consumer requires committed candidate/fingerprint, is exactly once, and updates target elision only", async () => {
   const setup = await committedFixture();
   const adopted = new Set<string>();
-  assert.throws(
-    () =>
-      consumeCodexBackgroundAdoption(
-        setup.binding,
-        setup.context,
-        { ...setup.adoption, fingerprint: "wrong" },
-        adopted,
-      ),
-    /matching committed/,
-  );
+  assert.throws(() => {
+    consumeCodexBackgroundAdoption(
+      setup.binding,
+      setup.context,
+      { ...setup.adoption, fingerprint: "wrong" },
+      adopted,
+    );
+  }, /matching committed/);
   assert.equal(setup.state.pendingPiCompactionNativeWindow, undefined);
   consumeCodexBackgroundAdoption(setup.binding, setup.context, setup.adoption, adopted);
   const installed = setup.state.pendingPiCompactionNativeWindow;
@@ -372,16 +399,14 @@ test("consumer requires committed candidate/fingerprint, is exactly once, and up
 test("wrong target session adoption cannot install transport state", async () => {
   const setup = await committedFixture();
   const otherState: CodexBackgroundBinding["state"] = {};
-  assert.throws(
-    () =>
-      consumeCodexBackgroundAdoption(
-        { ...setup.binding, sessionId: "different-session", state: otherState },
-        setup.context,
-        setup.adoption,
-        new Set(),
-      ),
-    /incompatible/,
-  );
+  assert.throws(() => {
+    consumeCodexBackgroundAdoption(
+      { ...setup.binding, sessionId: "different-session", state: otherState },
+      setup.context,
+      setup.adoption,
+      new Set(),
+    );
+  }, /incompatible/);
   assert.equal(otherState.pendingPiCompactionNativeWindow, undefined);
 });
 
@@ -389,7 +414,7 @@ test("reload installs compatible committed replay; account/model change reports 
   const setup = await committedFixture();
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: setup.binding.onInstalled,
   });
   controller.begin(setup.binding.ctx);
@@ -399,21 +424,25 @@ test("reload installs compatible committed replay; account/model change reports 
     setup.state.pendingPiCompactionNativeWindow?.sourceCompactionEntryId,
     setup.adoption.committedEntryId,
   );
-  await setup.credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor("changed-account"),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await setup.credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor("changed-account"),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   await controller.refresh(setup.binding.ctx);
   assert.equal(setup.state.pendingPiCompactionNativeWindow, undefined);
   assert.match(setup.diagnostics.at(-1) ?? "", /incompatible.*account/);
-  await setup.credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor(account),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await setup.credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor(account),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   await controller.refresh({ ...setup.binding.ctx, model: { ...model, id: "different-model" } });
   assert.match(
     setup.diagnostics.at(-1) ?? "",
@@ -422,12 +451,11 @@ test("reload installs compatible committed replay; account/model change reports 
   controller.stop();
 });
 
-test("an incompatible checkpoint refuses requests until loss is authorized; only then the bypass drops it; compatible replay is unchanged", async () => {
-  const setup = await committedFixture();
+function nativeCompactionAdapterState(): AdapterState {
   const config = structuredClone(DEFAULT_CODEX_CONVERSION_CONFIG);
   config.executionMode = "normal";
   config.compaction.responsesCompaction = true;
-  const state: AdapterState = {
+  return {
     enabled: true,
     cwd: process.cwd(),
     promptSkills: [],
@@ -435,6 +463,12 @@ test("an incompatible checkpoint refuses requests until loss is authorized; only
     executionMode: "normal",
     codexTurnState: createCodexTurnState(),
   };
+}
+
+async function startIntegration(
+  setup: Awaited<ReturnType<typeof committedFixture>>,
+  state: AdapterState,
+) {
   const extensionRuntime = createExtensionRuntime();
   extensionRuntime.getThinkingLevel = () => "off";
   const runner = new ExtensionRunner(
@@ -447,11 +481,22 @@ test("an incompatible checkpoint refuses requests until loss is authorized; only
   const ctx = { ...runner.createContext(), model, ui: runner.getUIContext() };
   const controller = createCodexBackgroundIntegration({
     state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => {},
   });
   controller.begin(ctx);
   await controller.refresh(ctx);
+  return { ctx, controller };
+}
+
+const isInputBody = compile(
+  obj({ input: arr(obj({ type: opt(str()) }, { open: true })) }, { open: true }),
+).check;
+
+test("an incompatible checkpoint refuses requests until loss is authorized; only then the bypass drops it; compatible replay is unchanged", async () => {
+  const setup = await committedFixture();
+  const state = nativeCompactionAdapterState();
+  const { ctx, controller } = await startIntegration(setup, state);
   const compatibleState = controller.requestState(state, setup.binding.sessionId);
   assert.equal(compatibleState, state);
   const payload = {
@@ -462,18 +507,17 @@ test("an incompatible checkpoint refuses requests until loss is authorized; only
       options: { blockImages: false },
     }),
   };
-  const isInputBody = compile(
-    obj({ input: arr(obj({ type: opt(str()) }, { open: true })) }, { open: true }),
-  ).check;
   const compatible = await rewriteCodexProviderRequest(payload, ctx, compatibleState);
   assert.ok(isInputBody(compatible));
   assert.ok(compatible.input.some((item) => item.type === "compaction"));
-  await setup.credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor("incompatible-account"),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await setup.credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor("incompatible-account"),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   await controller.refresh(ctx);
   const sessionId = setup.binding.sessionId;
   const entryId = setup.adoption.committedEntryId;
@@ -523,7 +567,7 @@ test("header-only Bearer auth restores a compatible committed checkpoint", async
   const getAuth = registry.getApiKeyAndHeaders.bind(registry);
   registry.getApiKeyAndHeaders = async (current) => {
     const auth = await getAuth(current);
-    if (!auth?.ok || auth.apiKey === undefined) return auth;
+    if (!auth.ok || auth.apiKey === undefined) return auth;
     const headerAuth: NonNullable<Awaited<ReturnType<ModelRegistry["getApiKeyAndHeaders"]>>> = {
       ok: true,
       headers: { Authorization: `Bearer ${auth.apiKey}` },
@@ -533,7 +577,7 @@ test("header-only Bearer auth restores a compatible committed checkpoint", async
   };
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: setup.binding.onInstalled,
   });
   controller.begin(setup.binding.ctx);
@@ -585,7 +629,7 @@ test("stale auth await cannot install a committed replay", async () => {
   };
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => assert.fail("stale auth install"),
   });
   controller.begin(setup.binding.ctx);
@@ -603,9 +647,7 @@ test("only stale-context errors are contained; unrelated failures are rethrown",
   const failure = new Error("unrelated fixture error");
   const failing = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => {
-      throw failure;
-    },
+    resolveSettings: () => Promise.reject(failure),
     onInstalled: () => {},
   });
   failing.begin(setup.binding.ctx);
@@ -613,9 +655,10 @@ test("only stale-context errors are contained; unrelated failures are rethrown",
   failing.stop();
   const stale = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => {
-      throw new Error("This extension ctx is stale after session replacement or reload. fixture");
-    },
+    resolveSettings: () =>
+      Promise.reject(
+        new Error("This extension ctx is stale after session replacement or reload. fixture"),
+      ),
     onInstalled: () => {},
   });
   stale.begin(setup.binding.ctx);
@@ -632,7 +675,7 @@ test("malformed committed background metadata reports incompatibility instead of
   });
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => assert.fail("invalid checkpoint install"),
   });
   controller.begin(setup.binding.ctx);
@@ -656,11 +699,11 @@ test("lazy factory binds after construction; consumer attaches once and duplicat
   const participants = new Set<PreSnapshotParticipant>();
   const coordinator: CoordinatorApi = {
     ...setup.context,
-    requestPreparation: async () => ({ accepted: false, reason: "busy" }),
+    requestPreparation: () => Promise.resolve({ accepted: false, reason: "busy" }),
     cancel: () => {},
     status: () => ({ ...setup.context, state: "idle" }),
-    arbitrateHostCompaction: async () => ({ action: "proceed" }),
-    arbitrateManualCompact: async () => ({ action: "proceed" }),
+    arbitrateHostCompaction: () => Promise.resolve({ action: "proceed" }),
+    arbitrateManualCompact: () => Promise.resolve({ action: "proceed" }),
     registerConsumer: (consumer) => {
       consumers.add(consumer);
       return () => {
@@ -680,7 +723,7 @@ test("lazy factory binds after construction; consumer attaches once and duplicat
   let notifications = 0;
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => {
       notifications++;
     },
@@ -706,11 +749,12 @@ test("a malformed settings diagnostic is shown once per session, not on every re
   const setup = await fixture();
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({
-      enabled: false,
-      blockImages: false,
-      diagnostic: "fixture settings rejected",
-    }),
+    resolveSettings: () =>
+      Promise.resolve({
+        enabled: false,
+        blockImages: false,
+        diagnostic: "fixture settings rejected",
+      }),
     onInstalled: () => assert.fail("disabled adoption"),
   });
   controller.begin(setup.binding.ctx);
@@ -726,16 +770,18 @@ test("an incompatible checkpoint warns once per session and again for a newly bo
   const setup = await committedFixture();
   const controller = createCodexBackgroundIntegration({
     state: setup.state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => {},
   });
-  await setup.credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor("changed-account"),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
-  const warnings = () => setup.diagnostics.filter((message) => /incompatible/.test(message));
+  await setup.credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor("changed-account"),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
+  const warnings = () => setup.diagnostics.filter((message) => message.includes("incompatible"));
   controller.begin(setup.binding.ctx);
   assert.equal(await controller.refresh(setup.binding.ctx), undefined);
   assert.equal(controller.fence(setup.manager.getSessionId()).engaged, true);
@@ -763,12 +809,14 @@ async function setCredential(
   setup: Awaited<ReturnType<typeof fixture>>,
   access: string,
 ): Promise<void> {
-  await setup.credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access,
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await setup.credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access,
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
 }
 
 async function policyFixture() {
@@ -801,7 +849,7 @@ async function policyFixture() {
   });
   const controller = createCodexBackgroundIntegration({
     state,
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => {},
     append: (_customType, data) => records.push(data),
   });
@@ -836,7 +884,7 @@ test("transient account identity failure: no incompatibility, no notice, one yie
   const yields = setup.records.filter((record) => record.reason === "auth-transient");
   assert.equal(yields.length, 1);
   assert.equal(yields[0]?.event, "yield");
-  assert.equal(yields[0]?.provider, "codex");
+  assert.equal(yields[0].provider, "codex");
   await setCredential(setup, tokenFor(account));
   assert.ok(await setup.controller.refresh(ctx));
   setup.controller.stop();
@@ -861,10 +909,10 @@ test("model-ID-only change: foreground replay sends the compaction item; one fal
   const fallbacks = setup.records.filter((record) => record.event === "fallback");
   assert.equal(fallbacks.length, 1);
   assert.equal(fallbacks[0]?.from, "codex-native-v2");
-  assert.equal(fallbacks[0]?.to, "codex-foreground");
-  assert.equal(fallbacks[0]?.checkpointEntryId, setup.adoption.committedEntryId);
+  assert.equal(fallbacks[0].to, "codex-foreground");
+  assert.equal(fallbacks[0].checkpointEntryId, setup.adoption.committedEntryId);
   assert.equal(
-    setup.diagnostics.filter((message) => /replaying it for gpt-6-sol/.test(message)).length,
+    setup.diagnostics.filter((message) => message.includes("replaying it for gpt-6-sol")).length,
     1,
   );
   setup.controller.stop();

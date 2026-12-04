@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, OverlayHandle, TuiInputListener, TuiMode } from "@earendil-works/pi-tui";
 import { Container, ScrollView, VStack, isFocusable } from "@earendil-works/pi-tui";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  type LoadedFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
 import type {
   DiffHunk,
   DiffLine,
@@ -38,6 +37,7 @@ import {
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
 import type { FileBodyRenderer } from "../profile/extensions/diff/ui/pane-view.ts";
 import type { PrefsIo } from "../profile/extensions/diff/ui/prefs.ts";
+import type { DiffPaneDefault } from "../profile/extensions/lib/agent-preferences.ts";
 
 class Lines implements Component {
   readonly lines: string[];
@@ -94,8 +94,12 @@ export class FakeTui implements PaneTui {
       hide: () => {},
       setHidden: () => {},
       isHidden: () => false,
-      focus: () => this.setFocus(component),
-      unfocus: () => this.setFocus(this.editor),
+      focus: () => {
+        this.setFocus(component);
+      },
+      unfocus: () => {
+        this.setFocus(this.editor);
+      },
       isFocused: () => this.focused === component,
       getBounds: () => undefined,
     };
@@ -219,10 +223,16 @@ export class FakeStore implements DiffStore {
     const result = { revision, body: this.bodies.get(path) ?? { kind: "gone" as const } };
     if (!this.holdLoads) return result;
     return new Promise((resolve) => {
-      this.held.push({ path, revision, release: () => resolve(result) });
+      this.held.push({
+        path,
+        revision,
+        release: () => {
+          resolve(result);
+        },
+      });
     });
   }
-  async loadContext(
+  loadContext(
     path: string,
     from: number,
     to: number,
@@ -230,8 +240,12 @@ export class FakeStore implements DiffStore {
     this.contextLoads.push({ path, from, to });
     const revision = this.state.kind === "ready" ? this.state.snapshot.revision : 0;
     const lines = this.contents.get(path);
-    if (!lines) return { revision, excerpt: { kind: "unavailable", reason: "no contents" } };
-    return { revision, excerpt: { kind: "lines", from, lines: lines.slice(from - 1, to) } };
+    if (!lines)
+      return Promise.resolve({ revision, excerpt: { kind: "unavailable", reason: "no contents" } });
+    return Promise.resolve({
+      revision,
+      excerpt: { kind: "lines", from, lines: lines.slice(from - 1, to) },
+    });
   }
   setSource(source: DiffSource): void {
     this.sources.push(source);
@@ -244,8 +258,6 @@ export class FakeStore implements DiffStore {
     this.listeners.clear();
   }
 }
-
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
 
 export type HarnessOptions = {
   mode?: ExtensionContext["mode"];
@@ -269,94 +281,177 @@ export function renderPlain(diffFile: { hunks: DiffHunk[] }): string[] {
   ]);
 }
 
-export function harness(options: HarnessOptions = {}) {
-  const handlers = new Map<string, Handler[]>();
-  const bus = new Map<string, Array<(data: RuntimeValue) => void>>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  const notices: string[] = [];
-  const stores: FakeStore[] = [];
-  const clock = new FakeClock();
-  const editor = { text: options.editorText ?? "", sets: 0 };
+export type DiffPaneProbe = ReturnType<typeof registerDiffPane>;
+
+export async function loadDiffPane(
+  deps: DiffPaneDependencies,
+): Promise<{ probe: DiffPaneProbe; fixture: LoadedFixtureExtension }> {
+  let registered: DiffPaneProbe | undefined;
+  const fixture = await loadFixtureExtension((api) => {
+    registered = registerDiffPane(api, deps);
+  });
+  assert.ok(registered, "the diff pane registers");
+  return { probe: registered, fixture };
+}
+
+export function noticeCommandContext(
+  cwd: string,
+  notices: string[],
+  mode: ExtensionContext["mode"] = "tui",
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
+    mode,
+    hasUI: true,
+    cwd,
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+    }),
+  });
+}
+
+export type DefaultStatusOptions = Pick<
+  DiffPaneDependencies,
+  "readDefaultStatus" | "writeDefaultStatus" | "onDefaultStatusChange"
+> & { defaultStatus?: DiffPaneDefault };
+
+function readDefaultStatusFrom(
+  options: DefaultStatusOptions,
+): DiffPaneDependencies["readDefaultStatus"] {
+  if (options.readDefaultStatus) return options.readDefaultStatus;
+  const status = options.defaultStatus;
+  if (status === undefined) return undefined;
+  return () => Promise.resolve(status);
+}
+
+export function defaultStatusDependencies(
+  options: DefaultStatusOptions,
+): Partial<DiffPaneDependencies> {
+  const dependencies: Partial<DiffPaneDependencies> = {};
+  const readDefaultStatus = readDefaultStatusFrom(options);
+  if (readDefaultStatus) dependencies.readDefaultStatus = readDefaultStatus;
+  if (options.writeDefaultStatus) dependencies.writeDefaultStatus = options.writeDefaultStatus;
+  if (options.onDefaultStatusChange) {
+    dependencies.onDefaultStatusChange = options.onDefaultStatusChange;
+  }
+  return dependencies;
+}
+
+export function paneCommandContext(
+  mode: ExtensionContext["mode"],
+  notices: string[],
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
+    mode,
+    hasUI: mode !== "print",
+    cwd: "/repo",
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+    }),
+  });
+}
+
+function harnessContext(
+  options: HarnessOptions,
+  notices: string[],
+  editor: { text: string; sets: number },
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
+    mode: options.mode ?? "tui",
+    hasUI: true,
+    cwd: "/repo",
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+      getEditorText: () => editor.text,
+      setEditorText: (text) => {
+        editor.text = text;
+        editor.sets += 1;
+      },
+    }),
+    sessionManager: makeReadonlySessionManager({
+      getSessionId: () => options.sessionId ?? "session-1",
+    }),
+  });
+}
+
+function chatTui(): FakeTui {
   const transcript = new ScrollView(new Container(), { follow: "end", primary: true });
   const dock = new VStack([{ component: new Lines(["editor"]), shrink: 1, minSize: 3 }]);
   const root = new VStack([
     { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
     { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
   ]);
-  const tui = new FakeTui(root);
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    events: {
-      on: (channel: string, handler: (data: RuntimeValue) => void) => {
-        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
-        return () => {};
-      },
-      emit: (channel: string, data: RuntimeValue) => {
-        for (const handler of bus.get(channel) ?? []) handler(data);
-      },
-    },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: () => {},
-  };
-  const host = {
-    mode: options.mode ?? "tui",
-    hasUI: true,
-    cwd: "/repo",
-    ui: {
-      notify: (message: string) => notices.push(message),
-      getEditorText: () => editor.text,
-      setEditorText: (text: string) => {
-        editor.text = text;
-        editor.sets += 1;
-      },
+  return new FakeTui(root);
+}
+
+function clipboard(options: HarnessOptions, copied: string[]): Partial<DiffPaneDependencies> {
+  if (options.noClipboard) return {};
+  return {
+    copyText: (text) => {
+      if (options.clipboardError) return Promise.reject(new Error(options.clipboardError));
+      copied.push(text);
+      return Promise.resolve();
     },
   };
-  const sessionManager = { getSessionId: () => options.sessionId ?? "session-1" };
-  const ctx = reinterpretHostValue<ExtensionCommandContext>(
-    options.readComments ? { ...host, sessionManager } : host,
-  );
-  const deps: DiffPaneDependencies = {
+}
+
+function optionalReaders(options: HarnessOptions): Partial<DiffPaneDependencies> {
+  const readers: Partial<DiffPaneDependencies> = {};
+  if (options.readRecords) readers.readRecords = options.readRecords;
+  if (options.readComments) readers.readComments = options.readComments;
+  if (options.notesIo) readers.notesIo = options.notesIo;
+  return readers;
+}
+
+function harnessDependencies(
+  options: HarnessOptions,
+  world: { stores: FakeStore[]; clock: FakeClock; tui: FakeTui; copied: string[] },
+): DiffPaneDependencies {
+  return {
     createStore: (_cwd, checkpoints) => {
       const store = new FakeStore(checkpoints);
-      stores.push(store);
+      world.stores.push(store);
       return store;
     },
-    clock,
-    prefsIo: { read: async () => undefined, write: async () => {} },
+    clock: world.clock,
+    prefsIo: { read: () => Promise.resolve(undefined), write: async () => {} },
     agentDir: () => "/agent",
-    probe: () => tui,
+    probe: () => world.tui,
     styler: () => plainPaneStyler,
     renderFileBody: options.renderFileBody ?? renderPlain,
     listTurns: () => options.turns ?? [],
     scratchDir: () => options.scratchDir,
-    fileChangedAt: async (path) => {
+    fileChangedAt: (path) => {
       const relative = path.startsWith("/repo/") ? path.slice("/repo/".length) : path;
-      return options.changeTimes?.get(relative) ?? null;
+      return Promise.resolve(options.changeTimes?.get(relative) ?? null);
     },
     notesFile: () => "/scratch/diff-notes/session.json",
+    ...clipboard(options, world.copied),
+    ...optionalReaders(options),
   };
+}
+
+export async function harness(options: HarnessOptions = {}) {
+  const notices: string[] = [];
+  const stores: FakeStore[] = [];
   const copied: string[] = [];
-  if (!options.noClipboard) {
-    deps.copyText = async (text) => {
-      if (options.clipboardError) throw new Error(options.clipboardError);
-      copied.push(text);
-    };
-  }
-  if (options.readRecords) deps.readRecords = options.readRecords;
-  if (options.readComments) deps.readComments = options.readComments;
-  if (options.notesIo) deps.notesIo = options.notesIo;
-  const probe = registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), deps);
+  const clock = new FakeClock();
+  const editor = { text: options.editorText ?? "", sets: 0 };
+  const tui = chatTui();
+  const ctx = harnessContext(options, notices, editor);
+  const deps = harnessDependencies(options, { stores, clock, tui, copied });
+  const { probe, fixture } = await loadDiffPane(deps);
+  const fakePi = fixture.pi;
   const fire = async (event: string, payload: RuntimeValue = {}) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    await fixture.emit(event, payload, ctx);
   };
   const run = async (args = "") => {
-    const command = commands.get("diff");
-    assert.ok(command);
-    await command.handler(args, ctx);
+    await fixture.command("diff").handler(args, ctx);
   };
   const store = (): FakeStore => {
     const value = stores[0];
@@ -402,3 +497,5 @@ export async function flush(): Promise<void> {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
+
+export type DiffHarness = Awaited<ReturnType<typeof harness>>;

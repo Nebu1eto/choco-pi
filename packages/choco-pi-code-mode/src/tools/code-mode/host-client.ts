@@ -56,11 +56,15 @@ export class CodeModeHostClient {
   constructor(options: HostClientOptions) {
     this.tools = new Map(options.tools.map((tool) => [tool.name, tool]));
     let session: CodeModeHostSession;
-    this.delegation = new CodeModeHostDelegation((message) => session.send(message));
+    this.delegation = new CodeModeHostDelegation((message) => {
+      session.send(message);
+    });
     session = new CodeModeHostSession({
       binary: options.binary,
       shutdownGraceMs: options.shutdownGraceMs,
-      onMessage: (message) => this.delegation.handleMessage(message),
+      onMessage: (message) => {
+        this.delegation.handleMessage(message);
+      },
       onFailure: () => {
         this.delegation.clear();
         this.stagedStore.clear();
@@ -87,34 +91,15 @@ export class CodeModeHostClient {
     await this.start();
     throwIfAborted(signal);
     const { code, yieldTimeMs, maxOutputTokens } = parseExecSource(source);
-    const effectiveYieldTimeMs = Math.min(
-      MAX_CODE_MODE_WAIT_MS,
-      directToolYieldTime(code, tools) ??
-        yieldTimeMs ??
-        context.defaultYieldTimeMs ??
-        DEFAULT_CODE_MODE_EXEC_YIELD_MS,
-    );
+    const effectiveYieldTimeMs = resolveExecYieldTime(code, tools, yieldTimeMs, context);
     const id = this.session.nextRequestId();
     const initial = this.session.expectInitial(id);
     void initial.catch(() => undefined);
     const initialStore = readInitialBranchStore(context);
     const flushMarker = createExitStoreFlushMarker();
-    const cellTools: CodeModeToolDefinition[] = [
-      ...tools,
-      catalogBridgeToolDefinition(() => tools),
-      storeBridgeToolDefinition(this.stagedStore),
-      ...(context.extensionContext ? [modelsToolDefinition()] : []),
-    ];
+    const cellTools = this.cellToolsFor(tools, context);
     const toolSet = new Map(cellTools.map((tool) => [tool.name, tool]));
-    const wrapped = wrapRestrictedCodeModeSource(code, initialStore, flushMarker);
-    const scoped = scopeAllToolsToDeferredCustom(
-      wrapped,
-      tools,
-      context.extensionContext,
-      undefined,
-      context.allTools,
-    );
-    const preambles = `${context.extensionContext ? modelsGlobalPreamble() : ""}${catalogGlobalPreamble()}`;
+    const cellSource = buildCellSource(code, tools, context, initialStore, flushMarker);
     const started = this.session.requestWithId(
       id,
       {
@@ -123,7 +108,7 @@ export class CodeModeHostClient {
         request: {
           tool_call_id: `exec-${id}`,
           enabled_tools: cellTools.map(toWireToolDefinition),
-          source: `${preambles}${scoped}`,
+          source: cellSource,
           yield_time_ms: effectiveYieldTimeMs,
           max_output_tokens: maxOutputTokens,
         },
@@ -158,16 +143,30 @@ export class CodeModeHostClient {
         maxOutputTokens: maxOutputTokens ?? 10_000,
       };
     } catch (error) {
-      if (cellId) {
-        this.stagedStore.discard(cellId);
-        this.exitFlushMarkers.delete(cellId);
-        this.cellStoreOwners.delete(cellId);
-      }
+      if (cellId) this.forgetCell(cellId);
       this.session.rejectOperation(id, toError(error));
       throw error;
     } finally {
       signal?.removeEventListener("abort", abort);
     }
+  }
+
+  private cellToolsFor(
+    tools: CodeModeToolDefinition[],
+    context: ToolExecutionContext,
+  ): CodeModeToolDefinition[] {
+    return [
+      ...tools,
+      catalogBridgeToolDefinition(() => tools),
+      storeBridgeToolDefinition(this.stagedStore),
+      ...(context.extensionContext ? [modelsToolDefinition()] : []),
+    ];
+  }
+
+  private forgetCell(cellId: string): void {
+    this.stagedStore.discard(cellId);
+    this.exitFlushMarkers.delete(cellId);
+    this.cellStoreOwners.delete(cellId);
   }
 
   async wait(
@@ -229,6 +228,40 @@ export class CodeModeHostClient {
     }
     return cleaned;
   }
+}
+
+function resolveExecYieldTime(
+  code: string,
+  tools: CodeModeToolDefinition[],
+  yieldTimeMs: number | null | undefined,
+  context: ToolExecutionContext,
+): number {
+  return Math.min(
+    MAX_CODE_MODE_WAIT_MS,
+    directToolYieldTime(code, tools) ??
+      yieldTimeMs ??
+      context.defaultYieldTimeMs ??
+      DEFAULT_CODE_MODE_EXEC_YIELD_MS,
+  );
+}
+
+function buildCellSource(
+  code: string,
+  tools: CodeModeToolDefinition[],
+  context: ToolExecutionContext,
+  initialStore: BoundaryRecord,
+  flushMarker: string,
+): string {
+  const wrapped = wrapRestrictedCodeModeSource(code, initialStore, flushMarker);
+  const scoped = scopeAllToolsToDeferredCustom(
+    wrapped,
+    tools,
+    context.extensionContext,
+    undefined,
+    context.allTools,
+  );
+  const preambles = `${context.extensionContext ? modelsGlobalPreamble() : ""}${catalogGlobalPreamble()}`;
+  return `${preambles}${scoped}`;
 }
 
 function readSessionId(context: ToolExecutionContext): string | undefined {

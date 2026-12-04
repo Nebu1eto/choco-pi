@@ -1,11 +1,11 @@
-import type { BoundaryValue } from "../boundary.ts";
+import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
 import { isBooleanValue, isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { keyHint, truncateToVisualLines } from "@earendil-works/pi-coding-agent";
 import { Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { scratchEnv } from "@choco-pi/shared/scratch-path";
-import { hostParams } from "../../schema-bridge.ts";
+import { hostBoundaryParams } from "../../schema-bridge.ts";
 import { getPiConfiguredShellPath } from "../../adapter/prompt/runtime-shell.ts";
 import {
   renderExecCommandCall,
@@ -18,7 +18,7 @@ import { renderTerminalOutput } from "./output.ts";
 import type { ExecCommandInput, ExecSessionManager, UnifiedExecResult } from "./session-manager.ts";
 import { MAX_EXEC_YIELD_TIME_MS } from "./shell.ts";
 
-const EXEC_COMMAND_PARAMETERS = hostParams(
+const EXEC_COMMAND_PARAMETERS = hostBoundaryParams(
   obj(
     {
       description: str({
@@ -59,19 +59,33 @@ interface ExecCommandToolOptions {
 interface ExecCommandRenderContextLike {
   toolCallId?: string | undefined;
   expanded?: boolean | undefined;
-  args?: { cmd?: unknown } | undefined;
+  args?: BoundaryValue;
   invalidate?: () => void | undefined;
+}
+
+function commandArgument(args: BoundaryValue): string {
+  return isObjectValue(args) && isStringValue(args.cmd) ? args.cmd : "";
 }
 
 function prepareExecCommandArguments(args: BoundaryValue): BoundaryValue {
   if (!args || !isObjectValue(args)) return args;
   const prepared = { ...args };
-  if (!("cmd" in prepared) && "command" in prepared) prepared["cmd"] = prepared["command"]!;
+  if (!("cmd" in prepared) && "command" in prepared) prepared.cmd = prepared.command!;
   if (!("workdir" in prepared)) {
-    if ("cwd" in prepared) prepared["workdir"] = prepared["cwd"]!;
-    else if ("working_directory" in prepared) prepared["workdir"] = prepared["working_directory"]!;
+    if ("cwd" in prepared) prepared.workdir = prepared.cwd!;
+    else if ("working_directory" in prepared) prepared.workdir = prepared.working_directory!;
   }
   return prepared;
+}
+
+function optionalParam<Value extends BoundaryValue>(
+  params: BoundaryRecord,
+  key: string,
+  guard: (value: BoundaryValue) => value is Value,
+): Value | undefined {
+  if (!(key in params)) return undefined;
+  const value = params[key];
+  return guard(value) ? value : undefined;
 }
 
 function parseExecCommandParams(params: BoundaryValue): ExecCommandParams {
@@ -81,23 +95,17 @@ function parseExecCommandParams(params: BoundaryValue): ExecCommandParams {
   if (!isStringValue(cmd)) throw new Error("exec_command requires a string 'cmd' parameter");
   return {
     cmd,
-    workdir: "workdir" in params && isStringValue(params.workdir) ? params.workdir : undefined,
-    shell: "shell" in params && isStringValue(params.shell) ? params.shell : undefined,
-    tty: "tty" in params && isBooleanValue(params.tty) ? params.tty : undefined,
-    yield_time_ms:
-      "yield_time_ms" in params && isNumberValue(params.yield_time_ms)
-        ? params.yield_time_ms
-        : undefined,
-    max_output_tokens:
-      "max_output_tokens" in params && isNumberValue(params.max_output_tokens)
-        ? params.max_output_tokens
-        : undefined,
-    login: "login" in params && isBooleanValue(params.login) ? params.login : undefined,
+    workdir: optionalParam(params, "workdir", isStringValue),
+    shell: optionalParam(params, "shell", isStringValue),
+    tty: optionalParam(params, "tty", isBooleanValue),
+    yield_time_ms: optionalParam(params, "yield_time_ms", isNumberValue),
+    max_output_tokens: optionalParam(params, "max_output_tokens", isNumberValue),
+    login: optionalParam(params, "login", isBooleanValue),
   };
 }
 
 function isUnifiedExecResult(details: BoundaryValue): details is UnifiedExecResult {
-  return isObjectValue(details) && details !== null && isStringValue(details.output);
+  return isObjectValue(details) && isStringValue(details.output);
 }
 
 const COLLAPSED_OUTPUT_MAX_VISUAL_LINES = 5;
@@ -192,12 +200,12 @@ function renderCollapsedOutput(
 }
 
 function renderCall(
-  args: { cmd?: unknown },
+  args: BoundaryValue,
   theme: { fg(role: string, text: string): string; bold(text: string): string },
   context: ExecCommandRenderContextLike | undefined,
   tracker: ExecCommandTracker,
 ) {
-  const command = isStringValue(args.cmd) ? args.cmd : "";
+  const command = commandArgument(args);
   tracker.registerRenderContext(context?.toolCallId, context?.invalidate ?? (() => {}));
   const info = tracker.getRenderInfo(context?.toolCallId, command);
   if (info.hidden) return new Text("", 0, 0);
@@ -210,7 +218,7 @@ function renderCall(
 function renderResult(
   result: {
     content: Array<{ type: string; text?: string | undefined }>;
-    details?: unknown | undefined;
+    details?: unknown;
   },
   renderOptions: { expanded: boolean; isPartial: boolean },
   theme: { fg(role: string, text: string): string },
@@ -218,17 +226,22 @@ function renderResult(
   tracker: ExecCommandTracker,
   options: ExecCommandToolOptions,
 ) {
-  const command = isStringValue(context?.args?.cmd) ? context.args.cmd : "";
+  const command = commandArgument(context?.args);
   if (tracker.getRenderInfo(context?.toolCallId, command).hidden) return new Container();
   const details = isUnifiedExecResult(result.details) ? result.details : undefined;
   const textContent = result.content.find((item) => item.type === "text");
   const plainText = textContent?.text ?? "";
-  if (!renderOptions.expanded) {
-    const collapsed = details ?? (plainText ? { output: plainText } : undefined);
-    return options.showOutputWhenCollapsed && collapsed
-      ? renderCollapsedOutput(collapsed, theme)
-      : new Container();
-  }
+  if (renderOptions.expanded) return renderExpandedResult(details, plainText, theme);
+  if (!options.showOutputWhenCollapsed) return new Container();
+  const collapsed = details ?? (plainText ? { output: plainText } : undefined);
+  return collapsed ? renderCollapsedOutput(collapsed, theme) : new Container();
+}
+
+function renderExpandedResult(
+  details: UnifiedExecResult | undefined,
+  plainText: string,
+  theme: { fg(role: string, text: string): string },
+): Text {
   let text = theme.fg("dim", renderTerminalOutput(details?.output ?? plainText) || "(no output)");
   if (details?.session_id !== undefined)
     text += `\n${theme.fg("accent", `Session ${details.session_id} still running`)}`;
@@ -243,7 +256,7 @@ export function createExecCommandTool(
   options: ExecCommandToolOptions = {},
 ) {
   const constrainedSampling = getExperimentalToolSampling("exec_command");
-  const tool: Parameters<ExtensionAPI["registerTool"]>[0] = {
+  const tool: ToolDefinition<typeof EXEC_COMMAND_PARAMETERS> = {
     name: "exec_command",
     label: "Run command",
     description: "Run shell commands; may return session_id",
@@ -269,7 +282,11 @@ export function createExecCommandTool(
         execInput,
         ctx.cwd,
         signal,
-        onUpdate ? (partial) => onUpdate(toToolResult(partial)) : undefined,
+        onUpdate
+          ? (partial) => {
+              onUpdate(toToolResult(partial));
+            }
+          : undefined,
       );
       if (result.session_id !== undefined)
         tracker.recordPersistentSession(toolCallId, result.session_id);
@@ -279,14 +296,12 @@ export function createExecCommandTool(
   if (options.promptSnippet !== false) tool.promptSnippet = "Run command";
   if (constrainedSampling) tool.constrainedSampling = constrainedSampling;
   if (options.customRendering !== false) {
-    // SAFETY: The registered schema and Pi renderer API establish these callback argument shapes.
-    tool.renderCall = ((
-      args: { cmd?: unknown },
+    tool.renderCall = (
+      args: BoundaryValue,
       theme: { fg(role: string, text: string): string; bold(text: string): string },
       context?: ExecCommandRenderContextLike,
-    ) => renderCall(args, theme, context, tracker)) as never;
-    // SAFETY: The Pi renderer API supplies tool-result content and render options in this shape.
-    tool.renderResult = ((
+    ) => renderCall(args, theme, context, tracker);
+    tool.renderResult = (
       result: {
         content: Array<{ type: string; text?: string | undefined }>;
         details?: unknown;
@@ -294,7 +309,7 @@ export function createExecCommandTool(
       renderOptions: { expanded: boolean; isPartial: boolean },
       theme: { fg(role: string, text: string): string },
       context?: ExecCommandRenderContextLike,
-    ) => renderResult(result, renderOptions, theme, context, tracker, options)) as never;
+    ) => renderResult(result, renderOptions, theme, context, tracker, options);
   }
   return tool;
 }
@@ -305,6 +320,5 @@ export function registerExecCommandTool(
   sessions: ExecSessionManager,
   options: ExecCommandToolOptions = {},
 ): void {
-  // SAFETY: createExecCommandTool uses the registerTool parameter type; this reconciles the SDK's invariant generic tool definition.
-  pi.registerTool(createExecCommandTool(tracker, sessions, options) as never);
+  pi.registerTool(createExecCommandTool(tracker, sessions, options));
 }

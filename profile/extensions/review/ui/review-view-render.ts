@@ -75,104 +75,156 @@ export function commentTargetLine(ctx: ReviewContext): string {
   );
 }
 
-export function renderReviewFrame(ctx: ReviewContext, width: number): string[] {
+type FrameLayout = {
+  contentWidth: number;
+  splitChat: boolean;
+  chatWidth: number;
+  diffWidth: number;
+  diffVisible: boolean;
+};
+
+type InputSection = { inputLines: string[]; hintLineOne: string; hintLineTwo: string };
+
+function frameLayout(ctx: ReviewContext, width: number): FrameLayout {
   const contentWidth = Math.max(1, width);
   const splitChat = ctx.chatOpen && contentWidth >= REVIEW_CHAT_SPLIT_MIN_WIDTH;
   const chatWidth = splitChat ? Math.max(40, Math.floor(contentWidth * 0.4)) : contentWidth;
-  const diffWidth = splitChat ? contentWidth - chatWidth - 1 : contentWidth;
-  const diffVisible = splitChat || ctx.focus === "review";
-  ctx.terminalRows = ctx.tui.terminal.rows;
-  const status = `${statusLine(ctx)} · ${commentTargetLine(ctx)}`;
-  let inputLines: string[];
-  let hintLineOne: string;
-  let hintLineTwo: string;
-  const frameModel = (() => {
-    const model = ctx.chat?.status.model ?? ctx.options.chatModel;
-    const thinkingLevel = ctx.chat?.status.thinkingLevel ?? ctx.options.chatThinkingLevel;
-    if (!model && !thinkingLevel) return undefined;
-    const [provider, ...rest] = (model ?? "").split("/");
-    const identifier = rest.join("/");
-    return {
-      label: identifier || model || "",
-      ...propertiesWhen(identifier && provider, () => ({ provider })),
-      ...propertiesWhen(thinkingLevel, () => ({ thinkingLevel })),
-    };
-  })();
-  const framedInput = (input: ReviewInput): string[] =>
-    ctx.frameAdapter.frame({
-      width: contentWidth,
-      ...input.render(ctx.frameAdapter.editorWidth(contentWidth)),
-      cwd: ctx.options.reviewRoot,
-      uiTheme: ctx.theme,
-      ...propertiesWhen(frameModel, () => ({ model: frameModel })),
-    });
-  if (ctx.commentDraft) {
-    const draftPosition = ctx.commentDraft.position;
-    inputLines = framedInput(ctx.commentInput);
-    hintLineOne = "Comment · Enter submit · Shift+Enter newline · Tab path · Esc cancel";
-    hintLineTwo =
+  return {
+    contentWidth,
+    splitChat,
+    chatWidth,
+    diffWidth: splitChat ? contentWidth - chatWidth - 1 : contentWidth,
+    diffVisible: splitChat || ctx.focus === "review",
+  };
+}
+
+function frameModelOf(ctx: ReviewContext) {
+  const model = ctx.chat?.status.model ?? ctx.options.chatModel;
+  const thinkingLevel = ctx.chat?.status.thinkingLevel ?? ctx.options.chatThinkingLevel;
+  if (!model && !thinkingLevel) return undefined;
+  const [provider, ...rest] = (model ?? "").split("/");
+  const identifier = rest.join("/");
+  return {
+    label: identifier !== "" ? identifier : (model ?? ""),
+    ...propertiesWhen(identifier && provider, () => ({ provider })),
+    ...propertiesWhen(thinkingLevel, () => ({ thinkingLevel })),
+  };
+}
+
+function framedInput(ctx: ReviewContext, contentWidth: number, input: ReviewInput): string[] {
+  const frameModel = frameModelOf(ctx);
+  return ctx.frameAdapter.frame({
+    width: contentWidth,
+    ...input.render(ctx.frameAdapter.editorWidth(contentWidth)),
+    cwd: ctx.options.reviewRoot,
+    uiTheme: ctx.theme,
+    ...propertiesWhen(frameModel, () => ({ model: frameModel })),
+  });
+}
+
+function commentInputSection(
+  ctx: ReviewContext,
+  contentWidth: number,
+  draftPosition: NonNullable<ReviewContext["commentDraft"]>["position"],
+): InputSection {
+  return {
+    inputLines: framedInput(ctx, contentWidth, ctx.commentInput),
+    hintLineOne: "Comment · Enter submit · Shift+Enter newline · Tab path · Esc cancel",
+    hintLineTwo:
       draftPosition.startLine === undefined
         ? "Comment attaches only to the selected visible line"
-        : `Comment attaches to selected lines ${rangeLabel(draftPosition)} on ${draftPosition.side}`;
-  } else if (ctx.focus === "chat") {
-    inputLines = framedInput(ctx.chatInput);
-    hintLineOne =
-      "Ask agent · Enter ask · Shift+Enter newline · Ctrl+O tool output · Shift+Tab review · Esc close chat";
-    hintLineTwo =
-      "Context: selected file, side, line, focused row, and current hunk only · /model /effort /reload act on the chat";
-  } else {
-    inputLines = [
+        : `Comment attaches to selected lines ${rangeLabel(draftPosition)} on ${draftPosition.side}`,
+  };
+}
+
+function chatInputSection(ctx: ReviewContext, contentWidth: number): InputSection {
+  return {
+    inputLines: framedInput(ctx, contentWidth, ctx.chatInput),
+    hintLineOne:
+      "Ask agent · Enter ask · Shift+Enter newline · Ctrl+O tool output · Shift+Tab review · Esc close chat",
+    hintLineTwo:
+      "Context: selected file, side, line, focused row, and current hunk only · /model /effort /reload act on the chat",
+  };
+}
+
+function inactiveInputSection(ctx: ReviewContext): InputSection {
+  return {
+    inputLines: [
       ctx.theme.fg(
         "dim",
         "Input inactive · c writes a review comment · a asks in a side chat (the diff stays out of the main conversation)",
       ),
-    ];
-    hintLineOne = `Shift+↑/↓ select lines · ←/→ file · PgUp/PgDn page${ctx.chatOpen ? " · Tab focus chat · Ctrl+O tool output" : ""}`;
-    hintLineTwo = `+/- context · c comment · a ask · / search · >/< match · ${SPLIT_TOGGLE_KEY} split · m reviewed · e/E editor · S finish · q save`;
-  }
-  const chatModelStatus = (() => {
-    if (ctx.frameAdapter.available || !ctx.chatOpen || !ctx.chat) return undefined;
-    const text = [ctx.chat.status.model?.split("/").at(-1), ctx.chat.status.thinkingLevel]
-      .filter((part): part is string => Boolean(part))
-      .join(" · ");
-    return text || undefined;
-  })();
-  const hintOneRow = (() => {
-    const left = ctx.theme.fg("dim", hintLineOne);
-    if (!chatModelStatus) return left;
-    const right = ctx.theme.fg("muted", chatModelStatus);
-    const gap = contentWidth - visibleWidth(left) - visibleWidth(right);
-    if (gap < 2) return left;
-    return `${left}${" ".repeat(gap)}${right}`;
-  })();
+    ],
+    hintLineOne: `Shift+↑/↓ select lines · ←/→ file · PgUp/PgDn page${ctx.chatOpen ? " · Tab focus chat · Ctrl+O tool output" : ""}`,
+    hintLineTwo: `+/- context · c comment · a ask · / search · >/< match · ${SPLIT_TOGGLE_KEY} split · m reviewed · e/E editor · S finish · q save`,
+  };
+}
+
+function inputSection(ctx: ReviewContext, contentWidth: number): InputSection {
+  if (ctx.commentDraft) return commentInputSection(ctx, contentWidth, ctx.commentDraft.position);
+  if (ctx.focus === "chat") return chatInputSection(ctx, contentWidth);
+  return inactiveInputSection(ctx);
+}
+
+function chatModelStatus(ctx: ReviewContext): string | undefined {
+  if (ctx.frameAdapter.available || !ctx.chatOpen || !ctx.chat) return undefined;
+  const text = [ctx.chat.status.model?.split("/").at(-1), ctx.chat.status.thinkingLevel]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ");
+  return text || undefined;
+}
+
+function hintOneRow(ctx: ReviewContext, hintLineOne: string, contentWidth: number): string {
+  const left = ctx.theme.fg("dim", hintLineOne);
+  const status = chatModelStatus(ctx);
+  if (!status) return left;
+  const right = ctx.theme.fg("muted", status);
+  const gap = contentWidth - visibleWidth(left) - visibleWidth(right);
+  if (gap < 2) return left;
+  return `${left}${" ".repeat(gap)}${right}`;
+}
+
+function footerLines(ctx: ReviewContext, layout: FrameLayout, status: string): string[] {
+  const input = inputSection(ctx, layout.contentWidth);
+  const hintRow = hintOneRow(ctx, input.hintLineOne, layout.contentWidth);
   const message = ctx.changes.message;
   const messageRows =
-    !diffVisible && message
-      ? [truncateToWidth(ctx.styler.fg(message.color, message.text), contentWidth)]
+    !layout.diffVisible && message
+      ? [truncateToWidth(ctx.styler.fg(message.color, message.text), layout.contentWidth)]
       : [];
-  const footer = [
+  return [
     ...messageRows,
     status,
-    ...inputLines,
-    hintOneRow,
-    ctx.theme.fg("dim", hintLineTwo),
+    ...input.inputLines,
+    hintRow,
+    ctx.theme.fg("dim", input.hintLineTwo),
   ];
-  const viewHeader = diffVisible
-    ? ctx.changes.renderHeader(diffWidth, ctx.focus === "review").slice(1)
+}
+
+function placeDiffArea(
+  ctx: ReviewContext,
+  layout: FrameLayout,
+  footer: readonly string[],
+): string[] {
+  const viewHeader = layout.diffVisible
+    ? ctx.changes.renderHeader(layout.diffWidth, ctx.focus === "review").slice(1)
     : [];
   const room = Math.max(0, ctx.terminalRows - 1 - footer.length);
   const headerRows = viewHeader.slice(0, room);
   ctx.lastBodyHeight = Math.max(0, room - headerRows.length);
   const titleRows = ctx.terminalRows > 0 ? 1 : 0;
-  ctx.diffArea = diffVisible
+  ctx.diffArea = layout.diffVisible
     ? {
         headerTop: titleRows,
         top: titleRows + headerRows.length,
         rows: ctx.lastBodyHeight,
-        width: diffWidth,
+        width: layout.diffWidth,
       }
     : undefined;
-  const body = ctx.changes.renderBody(diffWidth, ctx.focus === "review");
+  return headerRows;
+}
+
+function followCursor(ctx: ReviewContext, bodyLength: number): void {
   const cursorRow = ctx.changes.selectionRow();
   if (ctx.lastBodyHeight > 0) {
     const covered = ctx.changes.pinnedRowCount(ctx.scrollTop, ctx.lastBodyHeight);
@@ -184,60 +236,88 @@ export function renderReviewFrame(ctx: ReviewContext, width: number): string[] {
   }
   ctx.scrollTop = Math.max(
     0,
-    Math.min(Math.max(0, body.length - ctx.lastBodyHeight), ctx.scrollTop),
+    Math.min(Math.max(0, bodyLength - ctx.lastBodyHeight), ctx.scrollTop),
   );
+}
+
+function visibleDiffRows(ctx: ReviewContext, body: readonly string[]): string[] {
   const visibleDiff = body.slice(ctx.scrollTop, ctx.scrollTop + ctx.lastBodyHeight);
   if (ctx.scrollTop > 0) {
     ctx.changes.stickyRows(ctx.scrollTop, ctx.lastBodyHeight).forEach((row, index) => {
       if (index < visibleDiff.length) visibleDiff[index] = row;
     });
   }
-  const hiddenBelow = Math.max(0, body.length - (ctx.scrollTop + visibleDiff.length));
-  while (visibleDiff.length < ctx.lastBodyHeight) visibleDiff.push("");
+  return visibleDiff;
+}
 
-  let visibleBody = visibleDiff.map((line) => fullWidthLine(line, contentWidth));
-  if (ctx.chatOpen && ctx.chat) {
-    const chatBody = chatBodyLines(
-      ctx.chat,
-      chatWidth,
-      ctx.lastBodyHeight + headerRows.length,
-      ctx.focus === "chat",
-      ctx.theme,
-      ctx.markdownTheme,
-      (entry, toolWidth) => renderToolEntry(ctx, entry, toolWidth),
-      ctx.chatScrollOffset,
+function bodyRows(
+  ctx: ReviewContext,
+  layout: FrameLayout,
+  headerRows: readonly string[],
+  visibleDiff: readonly string[],
+): string[] {
+  const diffRows = visibleDiff.map((line) => fullWidthLine(line, layout.contentWidth));
+  if (!ctx.chatOpen || !ctx.chat) return diffRows;
+  const chatBody = chatBodyLines(
+    ctx.chat,
+    layout.chatWidth,
+    ctx.lastBodyHeight + headerRows.length,
+    ctx.focus === "chat",
+    ctx.theme,
+    ctx.markdownTheme,
+    (entry, toolWidth) => renderToolEntry(ctx, entry, toolWidth),
+    ctx.chatScrollOffset,
+  );
+  ctx.chatScrollOffset = chatBody.offset;
+  const visibleChat = chatBody.lines;
+  if (layout.splitChat) {
+    return [...headerRows, ...visibleDiff].map(
+      (line, index) =>
+        `${fullWidthLine(line, layout.diffWidth)}${ctx.theme.fg("dim", "│")}${fullWidthLine(visibleChat[index] ?? "", layout.chatWidth)}`,
     );
-    ctx.chatScrollOffset = chatBody.offset;
-    const visibleChat = chatBody.lines;
-    if (splitChat) {
-      visibleBody = [...headerRows, ...visibleDiff].map(
-        (line, index) =>
-          `${fullWidthLine(line, diffWidth)}${ctx.theme.fg("dim", "│")}${fullWidthLine(visibleChat[index] ?? "", chatWidth)}`,
-      );
-    } else if (ctx.focus === "chat") {
-      visibleBody = visibleChat.map((line) => fullWidthLine(line, contentWidth));
-    }
   }
-  const leading = ctx.chatOpen && ctx.chat && (splitChat || ctx.focus === "chat") ? [] : headerRows;
+  if (ctx.focus === "chat")
+    return visibleChat.map((line) => fullWidthLine(line, layout.contentWidth));
+  return diffRows;
+}
 
+function chatFocusLabel(ctx: ReviewContext): string {
+  if (!ctx.chatOpen) return "";
+  return ctx.focus === "chat" ? " · Chat [FOCUSED]" : " · Chat open";
+}
+
+function frameHeader(ctx: ReviewContext, layout: FrameLayout, hiddenBelow: number): string {
   const scroll =
-    diffVisible && (ctx.scrollTop > 0 || hiddenBelow > 0)
+    layout.diffVisible && (ctx.scrollTop > 0 || hiddenBelow > 0)
       ? `↑${ctx.scrollTop} ↓${hiddenBelow}`
       : undefined;
   const reviewFocus = ctx.focus === "review" ? "Review [FOCUSED]" : "Review";
-  const chatFocus = !ctx.chatOpen
-    ? ""
-    : ctx.focus === "chat"
-      ? " · Chat [FOCUSED]"
-      : " · Chat open";
-  const header = reviewHeaderLine({
+  return reviewHeaderLine({
     view: ctx.options,
-    width: contentWidth,
+    width: layout.contentWidth,
     theme: ctx.theme,
-    focus: `${reviewFocus}${chatFocus}`,
+    focus: `${reviewFocus}${chatFocusLabel(ctx)}`,
     ...propertiesWhen(scroll, () => ({ scroll })),
     now: ctx.now(),
   });
+}
+
+export function renderReviewFrame(ctx: ReviewContext, width: number): string[] {
+  const layout = frameLayout(ctx, width);
+  const { contentWidth } = layout;
+  ctx.terminalRows = ctx.tui.terminal.rows;
+  const status = `${statusLine(ctx)} · ${commentTargetLine(ctx)}`;
+  const footer = footerLines(ctx, layout, status);
+  const headerRows = placeDiffArea(ctx, layout, footer);
+  const body = ctx.changes.renderBody(layout.diffWidth, ctx.focus === "review");
+  followCursor(ctx, body.length);
+  const visibleDiff = visibleDiffRows(ctx, body);
+  const hiddenBelow = Math.max(0, body.length - (ctx.scrollTop + visibleDiff.length));
+  while (visibleDiff.length < ctx.lastBodyHeight) visibleDiff.push("");
+  const visibleBody = bodyRows(ctx, layout, headerRows, visibleDiff);
+  const chatReplacesHeader = ctx.chatOpen && ctx.chat && (layout.splitChat || ctx.focus === "chat");
+  const leading = chatReplacesHeader ? [] : headerRows;
+  const header = frameHeader(ctx, layout, hiddenBelow);
   const footerRows = footer.slice(0, Math.max(0, ctx.terminalRows - 1));
   return [
     ...(ctx.terminalRows > 0 ? [fullWidthLine(header, contentWidth)] : []),

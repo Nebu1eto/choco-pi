@@ -1,7 +1,27 @@
+import * as path from "node:path";
 import { getAutofixCapability } from "../../../tool-policy.ts";
 import type { DefectClass, Diagnostic } from "../../types.ts";
 
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
+export function resolveReportedPath(
+  reported: string | undefined,
+  cwd: string,
+  fallbackPath: string,
+): string {
+  if (!reported?.trim()) return fallbackPath;
+  return path.isAbsolute(reported) ? reported : path.resolve(cwd, reported);
+}
+
+type AutofixCapability = ReturnType<typeof getAutofixCapability>;
+
+export function toolAutofixFields(toolFixable: boolean, autofix: AutofixCapability) {
+  return {
+    fixable: toolFixable,
+    autoFixAvailable: toolFixable && (autofix?.safePipelineAutofix ?? false),
+    fixKind: toolFixable && autofix?.fixKind !== "none" ? autofix?.fixKind : undefined,
+  };
+}
 
 export interface LineParserConfig {
   tool: string;

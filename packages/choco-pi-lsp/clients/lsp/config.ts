@@ -3,6 +3,12 @@ import { notifyUserDegradation } from "../user-notify.ts";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { arr, map, obj, opt, str, compile } from "@earendil-works/pi-schema";
+import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
 import { isRuntimeString } from "../../tools/runtime-values.ts";
 import { BoundedLruCache } from "../bounded-cache.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
@@ -18,17 +24,9 @@ export interface CustomServerConfig {
   env?: Record<string, string>;
 }
 
-export interface InitializationOptions {
-  [key: string]: InitializationValue;
-}
+export type InitializationOptions = JsonObject;
 
-export type InitializationValue =
-  | string
-  | number
-  | boolean
-  | null
-  | InitializationOptions
-  | InitializationValue[];
+export type InitializationValue = JsonData;
 
 export interface ServerInitOverride {
   initializationOptions?: InitializationOptions;
@@ -48,7 +46,6 @@ interface RegisteredLSPConfig {
 }
 
 const JsonObjectSchema = obj({}, { open: true });
-const isJsonRecord = compile(JsonObjectSchema).check;
 const CustomServerConfigSchema = obj(
   {
     name: str(),
@@ -68,9 +65,6 @@ const ServerInitOverrideSchema = obj(
   { open: true },
 );
 const isServerInitOverride = compile(ServerInitOverrideSchema).check;
-function isJsonObject(value: InitializationValue | undefined): value is InitializationOptions {
-  return isJsonRecord(value);
-}
 
 function stringArray(value: InitializationValue | undefined): string[] {
   return Array.isArray(value)
@@ -78,24 +72,26 @@ function stringArray(value: InitializationValue | undefined): string[] {
     : [];
 }
 
-function sanitizeLspConfig(value: InitializationValue): LSPConfig | undefined {
-  if (!isJsonObject(value)) return undefined;
+function sanitizeLspConfig(document: InitializationValue): LSPConfig | undefined {
+  const value = jsonObjectOf(document);
+  if (!value) return undefined;
   const config: LSPConfig = {};
 
-  if (isJsonObject(value.servers)) {
+  const declaredServers = jsonObjectOf(value.servers);
+  if (declaredServers) {
     const servers: Record<string, CustomServerConfig> = {};
-    for (const [id, server] of Object.entries(value.servers)) {
+    for (const [id, server] of Object.entries(declaredServers)) {
       if (isCustomServerConfig(server)) servers[id] = server;
     }
     config.servers = servers;
   }
 
-  if (isJsonObject(value.serverOverrides)) {
+  const declaredOverrides = jsonObjectOf(value.serverOverrides);
+  if (declaredOverrides) {
     const overrides: Record<string, ServerInitOverride> = {};
-    for (const [id, entry] of Object.entries(value.serverOverrides)) {
+    for (const [id, entry] of Object.entries(declaredOverrides)) {
       if (!isServerInitOverride(entry)) continue;
-      // SAFETY: The value came from parsed JSON and JsonObjectSchema rejected null and arrays.
-      overrides[id] = entry as ServerInitOverride;
+      overrides[id] = entry;
     }
     config.serverOverrides = overrides;
   }
@@ -109,8 +105,8 @@ function sanitizeLspConfig(value: InitializationValue): LSPConfig | undefined {
 
 const CONFIG_PATHS = [".choco-pi-lsp/lsp.json", ".choco-pi-lsp.json", "pi-lsp.json"];
 
-function warnInvalidLSPConfig<T>(configPath: string, error: T): void {
-  const reason = error instanceof Error ? error.message : String(error);
+function warnInvalidLSPConfig(configPath: string, cause: unknown): void {
+  const reason = cause instanceof Error ? cause.message : String(cause);
   const message = `ignoring invalid LSP config ${configPath}: ${reason}`;
   logExtension({
     subsystem: "lsp-config",
@@ -134,7 +130,7 @@ async function readLSPConfig(configPath: string): Promise<LSPConfig | undefined>
   }
 
   try {
-    const parsed = sanitizeLspConfig(JSON.parse(content));
+    const parsed = sanitizeLspConfig(parseJsonValue(content));
     if (!parsed) throw new TypeError("expected a valid LSP configuration object");
     return parsed;
   } catch (error) {
@@ -195,7 +191,9 @@ export function createCustomServer(config: CustomServerConfig, id: string): LSPS
     id,
     name: config.name,
     extensions: config.extensions,
-    root: config.rootMarkers ? createRootDetector(config.rootMarkers) : async () => process.cwd(),
+    root: config.rootMarkers
+      ? createRootDetector(config.rootMarkers)
+      : () => Promise.resolve(process.cwd()),
     async spawn(root) {
       const proc = await launchLSP(config.command, config.args ?? ["--stdio"], {
         cwd: root,
@@ -242,7 +240,10 @@ export async function initLSPConfig(cwd: string): Promise<void> {
   const normalizedCwd = normalizeWorkspacePath(cwd);
 
   const existing = configInFlight.get(normalizedCwd);
-  if (existing) return existing;
+  if (existing) {
+    await existing;
+    return;
+  }
 
   const promise = (async () => {
     const config = await loadLSPConfig(cwd);

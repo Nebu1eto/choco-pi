@@ -265,7 +265,8 @@ export type SpeedAccumulator = {
 };
 
 function fastOrder(fast: FastState | undefined): number {
-  return fast === "on" ? 0 : fast === "off" ? 1 : 2;
+  if (fast === "on") return 0;
+  return fast === "off" ? 1 : 2;
 }
 
 function newSpeed(model: string, fast: FastState | undefined): SpeedAccumulator {
@@ -497,142 +498,212 @@ export function modelKey(record: CallRecord): string {
   return `${record.provider}/${record.model}`;
 }
 
+type AggregateOptions = {
+  priceLookup?: PriceLookup;
+  compactions?: readonly CompactionEvent[];
+  laneEvents?: readonly LaneEvent[];
+  unit?: BucketUnit;
+};
+
+type StatsAccumulator = {
+  unit: BucketUnit;
+  tokens: CallTokens;
+  sessions: Set<string>;
+  byModel: Map<string, BreakdownAccumulator>;
+  byFeature: Map<string, BreakdownAccumulator>;
+  byCodeMode: Map<string, BreakdownAccumulator>;
+  byDay: Map<string, DayBucket>;
+  timelineTotals: Map<string, DayBucket>;
+  timelineByModel: Map<string, Map<string, number>>;
+  timelineSpeed: Map<string, Map<string, SpeedAccumulator>>;
+  speedByProvider: Map<string, SpeedAccumulator>;
+  speedByModel: Map<string, SpeedAccumulator>;
+  calls: number;
+  failedCalls: number;
+  recordedCost: number;
+  estimatedCost: number;
+  estimatedCalls: number;
+  unpricedCalls: number;
+  unpricedTokens: number;
+  firstAt: number | undefined;
+  lastAt: number | undefined;
+};
+
+function newStatsAccumulator(unit: BucketUnit): StatsAccumulator {
+  return {
+    unit,
+    tokens: emptyTokens(),
+    sessions: new Set(),
+    byModel: new Map(),
+    byFeature: new Map(),
+    byCodeMode: new Map(),
+    byDay: new Map(),
+    timelineTotals: new Map(),
+    timelineByModel: new Map(),
+    timelineSpeed: new Map(),
+    speedByProvider: new Map(),
+    speedByModel: new Map(),
+    calls: 0,
+    failedCalls: 0,
+    recordedCost: 0,
+    estimatedCost: 0,
+    estimatedCalls: 0,
+    unpricedCalls: 0,
+    unpricedTokens: 0,
+    firstAt: undefined,
+    lastAt: undefined,
+  };
+}
+
+function resolveCallCost(
+  acc: StatsAccumulator,
+  record: CallRecord,
+  fast: FastState | undefined,
+  priceLookup: PriceLookup | undefined,
+): number {
+  const cost = record.cost.total;
+  const total = totalTokens(record.tokens);
+  if (cost !== 0 || total <= 0) {
+    acc.recordedCost += cost;
+    return cost;
+  }
+  const base = baseModelId(record.model);
+  const prices = priceLookup?.(record.provider, base);
+  const estimate = prices === undefined ? 0 : estimateCost(record, prices, fast);
+  if (estimate > 0) {
+    acc.estimatedCost += estimate;
+    acc.estimatedCalls += 1;
+    return estimate;
+  }
+  if (!isKnownFreeModel(record.provider, base)) {
+    acc.unpricedCalls += 1;
+    acc.unpricedTokens += total;
+  }
+  return cost;
+}
+
+function addToBucket(
+  buckets: Map<string, DayBucket>,
+  key: string,
+  tokens: number,
+  cost: number,
+): void {
+  const bucket = buckets.get(key) ?? { day: key, tokens: 0, cost: 0, calls: 0 };
+  bucket.tokens += tokens;
+  bucket.cost += cost;
+  bucket.calls += 1;
+  buckets.set(key, bucket);
+}
+
+function addBreakdowns(acc: StatsAccumulator, record: CallRecord, cost: number): void {
+  accumulate(acc.byModel, modelKey(record), record.tokens, cost);
+  const feature = featureOf(record);
+  accumulate(acc.byFeature, feature, record.tokens, cost);
+  if (feature !== FEATURE_CODE_MODE) return;
+  for (const [bucket, weight] of codeModeSplit(record.nestedCalls))
+    accumulate(acc.byCodeMode, bucket, record.tokens, cost, weight);
+}
+
+function addTimeline(acc: StatsAccumulator, record: CallRecord, cost: number): string {
+  const total = totalTokens(record.tokens);
+  const day = dayKey(record.at);
+  addToBucket(acc.byDay, day, total, cost);
+  const slot = acc.unit === "day" ? day : bucketKey(acc.unit, record.at);
+  addToBucket(acc.timelineTotals, slot, total, cost);
+  const series = acc.timelineByModel.get(modelKey(record)) ?? new Map<string, number>();
+  series.set(slot, (series.get(slot) ?? 0) + total);
+  acc.timelineByModel.set(modelKey(record), series);
+  return slot;
+}
+
+function addAssistantSpeed(
+  acc: StatsAccumulator,
+  record: CallRecord,
+  slot: string,
+  fast: FastState | undefined,
+): void {
+  const provider = acc.speedByProvider.get(record.provider) ?? newSpeed(record.provider, undefined);
+  addSpeed(provider, record);
+  acc.speedByProvider.set(record.provider, provider);
+  const base = `${record.provider}/${baseModelId(record.model)}`;
+  const key = fast === undefined ? base : `${base}|${fast}`;
+  const model = acc.speedByModel.get(key) ?? newSpeed(base, fast);
+  addSpeed(model, record);
+  acc.speedByModel.set(key, model);
+  const trend = acc.timelineSpeed.get(base) ?? new Map<string, SpeedAccumulator>();
+  const point = trend.get(slot) ?? newSpeed(base, undefined);
+  addSpeed(point, record);
+  trend.set(slot, point);
+  acc.timelineSpeed.set(base, trend);
+}
+
+function addRecord(
+  acc: StatsAccumulator,
+  record: CallRecord,
+  priceLookup: PriceLookup | undefined,
+): void {
+  acc.sessions.add(record.sessionId);
+  if (record.failed) {
+    acc.failedCalls += 1;
+    return;
+  }
+  acc.calls += 1;
+  const fast = fastStateOf(record, priceLookup);
+  const cost = resolveCallCost(acc, record, fast, priceLookup);
+  addTokens(acc.tokens, record.tokens);
+  addBreakdowns(acc, record, cost);
+  const slot = addTimeline(acc, record, cost);
+  if (record.kind === "assistant") addAssistantSpeed(acc, record, slot, fast);
+  if (acc.firstAt === undefined || record.at < acc.firstAt) acc.firstAt = record.at;
+  if (acc.lastAt === undefined || record.at > acc.lastAt) acc.lastAt = record.at;
+}
+
+function speedRows(map: Map<string, SpeedAccumulator>): SpeedRow[] {
+  const rows = [...map]
+    .map(([key, speed]) => finishSpeed(key, speed))
+    .filter((row) => row.calls > 0);
+  const perModel = new Map<string, number>();
+  for (const row of rows)
+    perModel.set(row.model, (perModel.get(row.model) ?? 0) + row.outputTokens);
+  return rows.sort(
+    (a, b) =>
+      (perModel.get(b.model) ?? 0) - (perModel.get(a.model) ?? 0) ||
+      a.model.localeCompare(b.model) ||
+      fastOrder(a.fast) - fastOrder(b.fast),
+  );
+}
+
 export function aggregateStats(
   records: readonly CallRecord[],
-  options: {
-    priceLookup?: PriceLookup;
-    compactions?: readonly CompactionEvent[];
-    laneEvents?: readonly LaneEvent[];
-    unit?: BucketUnit;
-  } = {},
+  options: AggregateOptions = {},
 ): StatsReport {
-  const unit = options.unit ?? "day";
-  const tokens = emptyTokens();
-  const sessions = new Set<string>();
-  const byModel = new Map<string, BreakdownAccumulator>();
-  const byFeature = new Map<string, BreakdownAccumulator>();
-  const byCodeMode = new Map<string, BreakdownAccumulator>();
-  const byDay = new Map<string, DayBucket>();
-  const timelineTotals = new Map<string, DayBucket>();
-  const timelineByModel = new Map<string, Map<string, number>>();
-  const timelineSpeed = new Map<string, Map<string, SpeedAccumulator>>();
-  const speedByProvider = new Map<string, SpeedAccumulator>();
-  const speedByModel = new Map<string, SpeedAccumulator>();
-  let calls = 0;
-  let failedCalls = 0;
-  let recordedCost = 0;
-  let estimatedCost = 0;
-  let estimatedCalls = 0;
-  let unpricedCalls = 0;
-  let unpricedTokens = 0;
-  let firstAt: number | undefined;
-  let lastAt: number | undefined;
-
-  for (const record of records) {
-    sessions.add(record.sessionId);
-    if (record.failed) {
-      failedCalls += 1;
-      continue;
-    }
-    calls += 1;
-    const total = totalTokens(record.tokens);
-    let cost = record.cost.total;
-    const fast = fastStateOf(record, options.priceLookup);
-    if (cost === 0 && total > 0) {
-      const base = baseModelId(record.model);
-      const prices = options.priceLookup?.(record.provider, base);
-      const estimate = prices === undefined ? 0 : estimateCost(record, prices, fast);
-      if (estimate > 0) {
-        estimatedCost += estimate;
-        estimatedCalls += 1;
-        cost = estimate;
-      } else if (!isKnownFreeModel(record.provider, base)) {
-        unpricedCalls += 1;
-        unpricedTokens += total;
-      }
-    } else {
-      recordedCost += cost;
-    }
-    addTokens(tokens, record.tokens);
-    accumulate(byModel, modelKey(record), record.tokens, cost);
-    const feature = featureOf(record);
-    accumulate(byFeature, feature, record.tokens, cost);
-    if (feature === FEATURE_CODE_MODE)
-      for (const [bucket, weight] of codeModeSplit(record.nestedCalls))
-        accumulate(byCodeMode, bucket, record.tokens, cost, weight);
-    const day = dayKey(record.at);
-    const bucket = byDay.get(day) ?? { day, tokens: 0, cost: 0, calls: 0 };
-    bucket.tokens += total;
-    bucket.cost += cost;
-    bucket.calls += 1;
-    byDay.set(day, bucket);
-    const slot = unit === "day" ? day : bucketKey(unit, record.at);
-    const slotTotals = timelineTotals.get(slot) ?? { day: slot, tokens: 0, cost: 0, calls: 0 };
-    slotTotals.tokens += total;
-    slotTotals.cost += cost;
-    slotTotals.calls += 1;
-    timelineTotals.set(slot, slotTotals);
-    const series = timelineByModel.get(modelKey(record)) ?? new Map<string, number>();
-    series.set(slot, (series.get(slot) ?? 0) + total);
-    timelineByModel.set(modelKey(record), series);
-    if (record.kind === "assistant") {
-      const provider = speedByProvider.get(record.provider) ?? newSpeed(record.provider, undefined);
-      addSpeed(provider, record);
-      speedByProvider.set(record.provider, provider);
-      const base = `${record.provider}/${baseModelId(record.model)}`;
-      const key = fast === undefined ? base : `${base}|${fast}`;
-      const model = speedByModel.get(key) ?? newSpeed(base, fast);
-      addSpeed(model, record);
-      speedByModel.set(key, model);
-      const trend = timelineSpeed.get(base) ?? new Map<string, SpeedAccumulator>();
-      const point = trend.get(slot) ?? newSpeed(base, undefined);
-      addSpeed(point, record);
-      trend.set(slot, point);
-      timelineSpeed.set(base, trend);
-    }
-    if (firstAt === undefined || record.at < firstAt) firstAt = record.at;
-    if (lastAt === undefined || record.at > lastAt) lastAt = record.at;
-  }
-
-  const allTokens = totalTokens(tokens);
-  const speedRows = (map: Map<string, SpeedAccumulator>): SpeedRow[] => {
-    const rows = [...map]
-      .map(([key, speed]) => finishSpeed(key, speed))
-      .filter((row) => row.calls > 0);
-    const perModel = new Map<string, number>();
-    for (const row of rows)
-      perModel.set(row.model, (perModel.get(row.model) ?? 0) + row.outputTokens);
-    return rows.sort(
-      (a, b) =>
-        (perModel.get(b.model) ?? 0) - (perModel.get(a.model) ?? 0) ||
-        a.model.localeCompare(b.model) ||
-        fastOrder(a.fast) - fastOrder(b.fast),
-    );
-  };
+  const acc = newStatsAccumulator(options.unit ?? "day");
+  for (const record of records) addRecord(acc, record, options.priceLookup);
+  const allTokens = totalTokens(acc.tokens);
   return {
-    calls,
-    failedCalls,
-    sessions: sessions.size,
-    tokens,
-    recordedCost,
-    estimatedCost,
-    estimatedCalls,
-    unpricedCalls,
-    unpricedTokens,
-    byModel: toBreakdown(byModel, allTokens),
-    byFeature: toBreakdown(byFeature, allTokens),
-    byCodeMode: toBreakdown(byCodeMode, allTokens),
+    calls: acc.calls,
+    failedCalls: acc.failedCalls,
+    sessions: acc.sessions.size,
+    tokens: acc.tokens,
+    recordedCost: acc.recordedCost,
+    estimatedCost: acc.estimatedCost,
+    estimatedCalls: acc.estimatedCalls,
+    unpricedCalls: acc.unpricedCalls,
+    unpricedTokens: acc.unpricedTokens,
+    byModel: toBreakdown(acc.byModel, allTokens),
+    byFeature: toBreakdown(acc.byFeature, allTokens),
+    byCodeMode: toBreakdown(acc.byCodeMode, allTokens),
     context: contextStats(records),
     compaction: compactionSummary(options.compactions ?? [], options.laneEvents ?? []),
-    byDay: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
+    byDay: [...acc.byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
     timeline: {
-      unit,
-      totals: timelineTotals,
-      byModel: timelineByModel,
-      speed: timelineSpeed,
+      unit: acc.unit,
+      totals: acc.timelineTotals,
+      byModel: acc.timelineByModel,
+      speed: acc.timelineSpeed,
     },
-    speed: { byProvider: speedRows(speedByProvider), byModel: speedRows(speedByModel) },
-    firstAt,
-    lastAt,
+    speed: { byProvider: speedRows(acc.speedByProvider), byModel: speedRows(acc.speedByModel) },
+    firstAt: acc.firstAt,
+    lastAt: acc.lastAt,
   };
 }

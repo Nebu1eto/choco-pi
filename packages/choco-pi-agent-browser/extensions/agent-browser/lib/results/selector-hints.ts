@@ -52,10 +52,7 @@ export function buildPlaywrightSelectorHint(input: SelectorHintInput): AgentBrow
 }
 
 function normalizeSnapshotName(value: string): string {
-  return value
-    .replaceAll("...", "…")
-    .replaceAll(/[‘’]/gu, "'")
-    .replaceAll(/[“”]/gu, '"');
+  return value.replaceAll("...", "…").replaceAll(/[‘’]/gu, "'").replaceAll(/[“”]/gu, '"');
 }
 
 export function buildUnicodeSelectorHint(
@@ -76,8 +73,8 @@ export function buildUnicodeSelectorHint(
       details.name !== value &&
       normalizeSnapshotName(details.name) === normalizeSnapshotName(value) &&
       (target.action !== "fill" ||
-        details.isEditable ||
-        details.isContentEditable ||
+        details.isEditable === true ||
+        details.isContentEditable === true ||
         details.role === "textbox" ||
         details.role === "searchbox" ||
         details.role === "combobox"),

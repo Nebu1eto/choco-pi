@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SessionNotification, SessionUpdate } from "@agentclientprotocol/sdk";
+import type { SessionNotification, SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
 import { decodePiRpcEvent } from "../src/pi-rpc/protocol.ts";
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helpers-fakes.ts";
@@ -72,8 +72,8 @@ test("PiAcpSession: emits agent_message_chunk for text_delta", async () => {
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.sessionId, "s1");
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.equal(conn.updates[0].sessionId, "s1");
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "hi" },
   });
@@ -100,8 +100,8 @@ test("PiAcpSession: emits agent_thought_chunk for thinking_delta", async () => {
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.sessionId, "s1");
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.equal(conn.updates[0].sessionId, "s1");
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_thought_chunk",
     content: { type: "text", text: "thinking..." },
   });
@@ -142,7 +142,7 @@ test("PiAcpSession: emits tool_call + tool_call_update + completes", async () =>
 
   assert.equal(conn.updates.length, 3);
 
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   const started = toolCallAt(conn, 0);
   assert.equal(started.toolCallId, "t1");
   assert.equal(started.title, "ls");
@@ -159,7 +159,7 @@ test("PiAcpSession: emits tool_call + tool_call_update + completes", async () =>
   });
   assert.equal(started.rawInput, undefined);
 
-  assert.equal(conn.updates[1]!.update.sessionUpdate, "tool_call_update");
+  assert.equal(conn.updates[1].update.sessionUpdate, "tool_call_update");
   const progressed = toolCallUpdateAt(conn, 1);
   assert.equal(progressed.toolCallId, "t1");
   assert.equal(progressed.status, "in_progress");
@@ -173,7 +173,7 @@ test("PiAcpSession: emits tool_call + tool_call_update + completes", async () =>
   });
   assert.equal(progressed.rawOutput, undefined);
 
-  assert.equal(conn.updates[2]!.update.sessionUpdate, "tool_call_update");
+  assert.equal(conn.updates[2].update.sessionUpdate, "tool_call_update");
   const completed = toolCallUpdateAt(conn, 2);
   assert.equal(completed.toolCallId, "t1");
   assert.equal(completed.status, "completed");
@@ -212,7 +212,7 @@ test("PiAcpSession: emits tool locations from pi path args", async () => {
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [
     { path: `${process.cwd()}/src/acp/session.ts` },
   ]);
@@ -285,7 +285,7 @@ test("PiAcpSession: handles extension confirm via ACP permission request", async
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.permissionRequests.length, 1);
-  assert.deepEqual(conn.permissionRequests[0]!.options, [
+  assert.deepEqual(conn.permissionRequests[0].options, [
     { optionId: "yes", name: "Yes", kind: "allow_once" },
     { optionId: "no", name: "No", kind: "reject_once" },
   ]);
@@ -358,7 +358,7 @@ test("PiAcpSession: emits agent_message_chunk for auto_retry_start with attempt/
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Retrying (attempt 2/5, waiting 2s)..." },
   });
@@ -382,7 +382,7 @@ test("PiAcpSession: formats a positive sub-second auto_retry_start delay as wait
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Retrying (attempt 1/3, waiting 1s)..." },
   });
@@ -413,7 +413,7 @@ test("PiAcpSession: falls back to a generic retry message when auto_retry_start 
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Retrying..." },
   });
@@ -443,7 +443,7 @@ test("PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "agent_message_chunk");
+  assert.equal(conn.updates[0].update.sessionUpdate, "agent_message_chunk");
   assert.equal(chunkTextAt(conn, 0), "Retrying (attempt 1/4, waiting 2s)...");
   assert.equal(chunkTextAt(conn, 0).includes("provider overloaded"), false);
 });
@@ -466,7 +466,7 @@ test("PiAcpSession: emits agent_message_chunk for auto_retry_end", async () => {
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Retry finished, resuming." },
   });
@@ -490,7 +490,7 @@ test("PiAcpSession: emits agent_message_chunk for auto_compaction_start", async 
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "Context nearing limit, running automatic compaction..." },
   });
@@ -514,7 +514,7 @@ test("PiAcpSession: emits agent_message_chunk for auto_compaction_end", async ()
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: {
       type: "text",
@@ -583,7 +583,7 @@ test("PiAcpSession: emits streamed tool locations from pi path args", async () =
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [{ path: "/tmp/test.txt" }]);
 });
 
@@ -615,7 +615,7 @@ test("PiAcpSession: emits edit tool line when oldText matches uniquely", async (
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [{ path: filePath, line: 3 }]);
 });
 
@@ -647,7 +647,7 @@ test("PiAcpSession: emits edit tool line from edits array when oldText matches u
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [{ path: filePath, line: 3 }]);
 });
 
@@ -679,7 +679,7 @@ test("PiAcpSession: emits edit tool line from stringified edits array", async ()
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [{ path: filePath, line: 3 }]);
 });
 
@@ -711,7 +711,7 @@ test("PiAcpSession: omits edit tool line when oldText matches multiple times", a
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.equal(conn.updates[0]!.update.sessionUpdate, "tool_call");
+  assert.equal(conn.updates[0].update.sessionUpdate, "tool_call");
   assert.deepEqual(toolCallAt(conn, 0).locations, [{ path: filePath }]);
 });
 
@@ -774,7 +774,7 @@ test("PiAcpSession: does not re-emit startup info on first prompt after it was a
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(proc.prompts.length, 1);
-  assert.equal(proc.prompts[0]!.message, "hello");
+  assert.equal(proc.prompts[0].message, "hello");
   const startupUpdates = conn.updates.filter((entry) => chunkTextOf(entry) === notice);
   assert.equal(startupUpdates.length, 1);
 
@@ -829,7 +829,7 @@ test("PiAcpSession: queues concurrent prompt and starts it after agent_settled",
   const second = session.prompt("two");
 
   assert.equal(proc.prompts.length, 1);
-  assert.equal(proc.prompts[0]!.message, "one");
+  assert.equal(proc.prompts[0].message, "one");
 
   proc.emit({ type: "agent_start" });
   proc.emit({ type: "turn_end" });
@@ -840,7 +840,7 @@ test("PiAcpSession: queues concurrent prompt and starts it after agent_settled",
   assert.equal(r1, "end_turn");
 
   assert.equal(proc.prompts.length, 2);
-  assert.equal(proc.prompts[1]!.message, "two");
+  assert.equal(proc.prompts[1].message, "two");
 
   proc.emit({ type: "agent_start" });
   proc.emit({ type: "turn_end" });
@@ -904,7 +904,7 @@ test("PiAcpSession: expands /command before sending to pi", async () => {
 
   const p = session.prompt("/hello world");
   assert.equal(proc.prompts.length, 1);
-  assert.equal(proc.prompts[0]!.message, "Say hello to world");
+  assert.equal(proc.prompts[0].message, "Say hello to world");
 
   proc.emit({ type: "agent_start" });
   proc.emit({ type: "turn_end" });
@@ -939,7 +939,7 @@ test("PiAcpSession: tags extension notify chunks with severity in _meta", async 
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(conn.updates.length, 1);
-  assert.deepEqual(conn.updates[0]!.update, {
+  assert.deepEqual(conn.updates[0].update, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "MCP: connection failed" },
     _meta: { piAcp: { notify: { level: "error" } } },

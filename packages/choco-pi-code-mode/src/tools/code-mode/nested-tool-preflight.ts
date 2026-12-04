@@ -1,5 +1,5 @@
 import type { BoundaryValue } from "../boundary.ts";
-import { isObjectValue, isStringValue } from "../boundary.ts";
+import { isBoundaryArray, isObjectValue, isStringValue } from "../boundary.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   createScratchWarner,
@@ -85,15 +85,14 @@ export function registerCodeModePreflightBroker(pi: ExtensionAPI): BrokerRegistr
 async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let onAbort = () => {};
-  const aborted = new Promise<never>((_resolve, reject) => {
+  const aborted = new Promise<void>((resolve) => {
     onAbort = () => {
-      try {
-        signal.throwIfAborted();
-      } catch (error) {
-        reject(error);
-      }
+      resolve();
     };
     signal.addEventListener("abort", onAbort, { once: true });
+  }).then((): never => {
+    signal.throwIfAborted();
+    throw new Error("Code Mode nested tool preflight aborted");
   });
   try {
     return await Promise.race([pending, aborted]);
@@ -133,7 +132,7 @@ function preflightSnapshot(call: CodeModeToolPreflightCall): CodeModeToolPreflig
 
 function freezeInput(value: BoundaryValue): BoundaryValue {
   if (!value || !isObjectValue(value) || Object.isFrozen(value)) return value;
-  if (Array.isArray(value)) {
+  if (isBoundaryArray(value)) {
     for (const item of value) freezeInput(item);
   } else {
     for (const item of Object.values(value)) freezeInput(item);

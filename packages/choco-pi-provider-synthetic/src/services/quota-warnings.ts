@@ -20,7 +20,7 @@ interface WindowRisk {
 export type NotifyFn = (message: string, level: "warning" | "error") => void;
 
 export class QuotaWarningNotifier {
-  private windowAlerts = new Map<string, WindowAlertState>();
+  private readonly windowAlerts = new Map<string, WindowAlertState>();
 
   findHighRiskWindows(
     quotas: QuotasResponse,

@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 export const SUBAGENT_METHOD_PATCH_REGISTRY = Symbol.for(
   "choco-pi-subagents.method-patch-registry",
 );
@@ -8,15 +10,15 @@ type PatchAdapter =
   | "focused-editor-input"
   | "background-program-status";
 type PatchMethod = "render" | "handleInput" | "handleMouse" | "setProgramStatus";
-type Method = (this: any, ...args: any[]) => any;
+type Method = (this: RuntimeValue, ...args: RuntimeValue[]) => RuntimeValue;
 
-type PatchInvocation = {
+export type PatchInvocation = {
   predecessor: Method;
-  receiver: any;
-  args: any[];
+  receiver: RuntimeValue;
+  args: RuntimeValue[];
 };
 
-type PatchBehavior = (invocation: PatchInvocation) => any;
+type PatchBehavior = (invocation: PatchInvocation) => RuntimeValue;
 
 type PatchRecord = {
   method: PatchMethod;
@@ -27,19 +29,32 @@ type PatchRecord = {
 };
 
 type PatchRegistry = Map<PatchAdapter, PatchRecord>;
-type PatchTargetValue = Method | PatchRegistry | undefined;
-type PatchTarget = Record<PropertyKey, PatchTargetValue>;
+type MethodPatchHost = {
+  readonly [Name in PatchMethod]?: RuntimeValue;
+} & {
+  readonly [SUBAGENT_METHOD_PATCH_REGISTRY]?: RuntimeValue;
+};
 
-function isMethod(value: PatchTargetValue): value is Method {
+function isMethod(value: RuntimeValue): value is Method {
   return value instanceof Function;
 }
 
-function registryFor(target: PatchTarget): PatchRegistry {
+function isPatchRegistry(value: RuntimeValue): value is PatchRegistry {
+  return value instanceof Map;
+}
+
+export function callPredecessor(
+  predecessor: Method,
+  receiver: RuntimeValue,
+  args: RuntimeValue[],
+): RuntimeValue {
+  const result: unknown = Function.prototype.apply.call(predecessor, receiver, args);
+  return result;
+}
+
+function registryFor(target: MethodPatchHost): PatchRegistry {
   const existing = target[SUBAGENT_METHOD_PATCH_REGISTRY];
-  if (existing instanceof Map) {
-    // SAFETY: This symbol is private to this module and is populated only with PatchRegistry instances below.
-    return existing as PatchRegistry;
-  }
+  if (isPatchRegistry(existing)) return existing;
   const registry: PatchRegistry = new Map();
   Object.defineProperty(target, SUBAGENT_METHOD_PATCH_REGISTRY, {
     value: registry,
@@ -48,7 +63,7 @@ function registryFor(target: PatchTarget): PatchRegistry {
   return registry;
 }
 
-function installWrapper(target: PatchTarget, record: PatchRecord): void {
+function installWrapper(target: MethodPatchHost, record: PatchRecord): void {
   const descriptor = record.predecessorDescriptor;
   if (descriptor && "value" in descriptor) {
     Object.defineProperty(target, record.method, { ...descriptor, value: record.wrapper });
@@ -62,18 +77,16 @@ function installWrapper(target: PatchTarget, record: PatchRecord): void {
   });
 }
 
-export function installMethodPatch<Target extends object>(
-  targetValue: Target,
+export function installMethodPatch(
+  target: MethodPatchHost,
   method: PatchMethod,
   adapter: PatchAdapter,
   behavior: PatchBehavior,
 ): () => void {
-  // SAFETY: PatchTarget describes the dynamic method and symbol slots this function intentionally owns.
-  const target = targetValue as PatchTarget;
   const registry = registryFor(target);
   const predecessor = target[method];
   if (!isMethod(predecessor)) {
-    if (registry.size === 0) delete target[SUBAGENT_METHOD_PATCH_REGISTRY];
+    if (registry.size === 0) Reflect.deleteProperty(target, SUBAGENT_METHOD_PATCH_REGISTRY);
     throw new TypeError(`Cannot patch ${method}: predecessor is not a function`);
   }
 
@@ -84,11 +97,14 @@ export function installMethodPatch<Target extends object>(
     wrapper: () => undefined,
     behavior,
   };
-  record.wrapper = function subagentMethodPatch(this: any, ...args: any[]): any {
+  record.wrapper = function subagentMethodPatch(
+    this: RuntimeValue,
+    ...args: RuntimeValue[]
+  ): RuntimeValue {
     const active = record.behavior;
     return active
       ? active({ predecessor: record.predecessor, receiver: this, args })
-      : Function.prototype.apply.call(record.predecessor, this, args);
+      : callPredecessor(record.predecessor, this, args);
   };
 
   installWrapper(target, record);
@@ -105,10 +121,10 @@ export function installMethodPatch<Target extends object>(
       if (record.predecessorDescriptor) {
         Object.defineProperty(target, method, record.predecessorDescriptor);
       } else {
-        delete target[method];
+        Reflect.deleteProperty(target, method);
       }
     }
     registry.delete(adapter);
-    if (registry.size === 0) delete target[SUBAGENT_METHOD_PATCH_REGISTRY];
+    if (registry.size === 0) Reflect.deleteProperty(target, SUBAGENT_METHOD_PATCH_REGISTRY);
   };
 }

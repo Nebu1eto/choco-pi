@@ -104,9 +104,7 @@ export class QuotaHistory {
   }
 
   initialize(): Promise<void> {
-    if (!this.initializePromise) {
-      this.initializePromise = this.load();
-    }
+    this.initializePromise ??= this.load();
     return this.initializePromise;
   }
 
@@ -170,12 +168,7 @@ export class QuotaHistory {
       for (const file of files) {
         if (file.size > this.maxFileBytes) continue;
         const text = await readFile(file.path, "utf8");
-        for (const line of text.split("\n")) {
-          if (!line.trim() || Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
-          const snapshot = parseHistoryLine(line);
-          if (!snapshot || snapshot.updatedAt < cutoff) continue;
-          loaded.push(snapshot);
-        }
+        loaded.push(...snapshotsSince(text, cutoff));
       }
 
       loaded.sort((a, b) => a.updatedAt - b.updatedAt);
@@ -253,12 +246,8 @@ export class QuotaHistory {
     const files: HistoryFile[] = [];
     for (const name of names.filter((name) => HISTORY_FILE_PATTERN.test(name))) {
       const path = join(this.directory, name);
-      try {
-        const metadata = await stat(path);
-        if (metadata.isFile()) files.push({ name, path, size: metadata.size });
-      } catch (error) {
-        void error;
-      }
+      const metadata = await stat(path).catch(() => undefined);
+      if (metadata?.isFile()) files.push({ name, path, size: metadata.size });
     }
     return files.sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -284,12 +273,12 @@ function projectionQuotas(quotas: QuotasResponse): QuotasResponse {
 }
 
 function hasProjectionQuotas(quotas: QuotasResponse): boolean {
-  return !!(quotas.weeklyTokenLimit || quotas.rollingFiveHourLimit);
+  return !!(quotas.weeklyTokenLimit ?? quotas.rollingFiveHourLimit);
 }
 
 function parseHistoryLine(line: string): ProjectionSnapshot | undefined {
   try {
-    const value = JSON.parse(line);
+    const value: unknown = JSON.parse(line);
     if (!isHistoryLine(value)) return undefined;
 
     const updatedAt = Date.parse(value.recordedAt);
@@ -307,6 +296,17 @@ function parseHistoryLine(line: string): ProjectionSnapshot | undefined {
   } catch {
     return undefined;
   }
+}
+
+function snapshotsSince(text: string, cutoff: number): ProjectionSnapshot[] {
+  const snapshots: ProjectionSnapshot[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim() || Buffer.byteLength(line) > MAX_LINE_BYTES) continue;
+    const snapshot = parseHistoryLine(line);
+    if (!snapshot || snapshot.updatedAt < cutoff) continue;
+    snapshots.push(snapshot);
+  }
+  return snapshots;
 }
 
 function historyFileName(recordedAt: string): string {

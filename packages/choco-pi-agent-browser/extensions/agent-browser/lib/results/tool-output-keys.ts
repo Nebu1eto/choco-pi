@@ -15,7 +15,7 @@ export function toSnakeCaseKey(key: string): string {
 
 function isPlainRecord<Value>(value: Value): value is Value & Record<string, ToolOutputValue> {
   if (!isRecord(value)) return false;
-  const prototype: object | null = Object.getPrototypeOf(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 

@@ -1,25 +1,26 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
 import { extractContent, fetchAllContent } from "../extract.ts";
+import { requestUrl, settle } from "./test-support.ts";
 
 const originalFetch = globalThis.fetch;
 after(() => {
   globalThis.fetch = originalFetch;
 });
-const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+const lookup = () => settle(() => [{ address: "93.184.216.34", family: 4 }]);
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
   "base64",
 );
 
 test("local HTTP fetch sends the compatible User-Agent", async () => {
-  let userAgent;
-  globalThis.fetch = async (_url, init) => {
-    userAgent = new Headers(init.headers).get("user-agent");
-    return new Response("body", { headers: { "content-type": "text/plain" } });
-  };
+  let userAgent: string | null | undefined;
+  globalThis.fetch = (_url, init) =>
+    settle(() => {
+      userAgent = new Headers(init?.headers).get("user-agent");
+      return new Response("body", { headers: { "content-type": "text/plain" } });
+    });
 
   await extractContent("https://example.com/article", undefined, {
     mode: "raw",
@@ -30,13 +31,15 @@ test("local HTTP fetch sends the compatible User-Agent", async () => {
 });
 
 test("raw mode returns textual non-2xx bodies but rejects images", async () => {
-  globalThis.fetch = async (url) =>
-    String(url).endsWith(".png")
-      ? new Response(png, { status: 200, headers: { "content-type": "image/png" } })
-      : new Response('{"error":"missing"}', {
-          status: 404,
-          headers: { "content-type": "application/json; charset=utf-8" },
-        });
+  globalThis.fetch = (url) =>
+    settle(() =>
+      requestUrl(url).endsWith(".png")
+        ? new Response(png, { status: 200, headers: { "content-type": "image/png" } })
+        : new Response('{"error":"missing"}', {
+            status: 404,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          }),
+    );
 
   const text = await extractContent("https://example.com/missing", undefined, {
     mode: "raw",
@@ -52,13 +55,14 @@ test("raw mode returns textual non-2xx bodies but rejects images", async () => {
     lookup,
     fetch: globalThis.fetch,
   });
-  assert.match(image.error, /Unsupported content type in raw mode: image\/png/);
+  assert.match(image.error ?? "", /Unsupported content type in raw mode: image\/png/);
   assert.equal(image.thumbnail, undefined);
 });
 
 test("raw mode keeps data URIs in the exact HTTP body", async () => {
   const body = "exact data:text/plain,hello%20world body";
-  globalThis.fetch = async () => new Response(body, { headers: { "content-type": "text/plain" } });
+  globalThis.fetch = () =>
+    settle(() => new Response(body, { headers: { "content-type": "text/plain" } }));
 
   const [result] = await fetchAllContent(["https://example.com/data"], undefined, {
     mode: "raw",
@@ -69,8 +73,8 @@ test("raw mode keeps data URIs in the exact HTTP body", async () => {
 });
 
 test("readable mode returns supported image content", async () => {
-  globalThis.fetch = async () =>
-    new Response(png, { status: 200, headers: { "content-type": "image/png" } });
+  globalThis.fetch = () =>
+    settle(() => new Response(png, { status: 200, headers: { "content-type": "image/png" } }));
   const result = await extractContent("https://example.com/pixel.png", undefined, {
     lookup,
     fetch: globalThis.fetch,

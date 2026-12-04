@@ -1,4 +1,5 @@
-import { hasRuntimeType } from "./parsing.ts";
+import { hasRuntimeType, isRecord, isRuntimeArray } from "./parsing.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 export interface PromptRequestedArtifact {
   kind: "recording" | "screenshot";
   path: string;
@@ -71,8 +72,8 @@ function hasPromptArtifactOutputIntent(context: string): boolean {
     .replace(/\[[^\]\r\n]*\]\(\s*$/, "")
     .replace(/[([{"'`]+\s*$/, "");
   const intentMatch =
-    clause.match(PROMPT_ARTIFACT_OUTPUT_INTENT_PATTERN) ??
-    clause.match(PROMPT_ARTIFACT_COLON_OUTPUT_INTENT_PATTERN);
+    PROMPT_ARTIFACT_OUTPUT_INTENT_PATTERN.exec(clause) ??
+    PROMPT_ARTIFACT_COLON_OUTPUT_INTENT_PATTERN.exec(clause);
   if (!intentMatch) return false;
   const prefix = clause.slice(0, intentMatch.index ?? 0);
   const governingPrefix = prefix.split(/\b(?:before|unless|until)\b/i).at(-1) ?? prefix;
@@ -97,190 +98,357 @@ function isLikelyInboundPromptArtifact(path: string): boolean {
   return /(?:^|[\\/])pi-(?:attachment|clipboard|paste|upload)-/i.test(path);
 }
 
-function extractPromptRequestedArtifacts(prompt: string): PromptRequestedArtifact[] {
-  const artifacts: PromptRequestedArtifact[] = [];
-  const seen = new Map<string, number>();
-  const lines = prompt.split(/\r?\n/);
-  let inCodeFence = false;
-  let listArtifactIndexes: number[] = [];
-  let listContinuation: { kind: PromptRequestedArtifact["kind"]; required: boolean } | undefined;
-  let pendingRecordingAvailability = false;
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    const line = lines[lineIndex] ?? "";
-    if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
-      inCodeFence = !inCodeFence;
-      listArtifactIndexes = [];
-      listContinuation = undefined;
-      pendingRecordingAvailability = false;
-      continue;
+type PromptArtifactKind = PromptRequestedArtifact["kind"];
+
+interface PromptPathMatch {
+  end: number;
+  path: string;
+  start: number;
+}
+
+interface PromptListContinuation {
+  kind: PromptArtifactKind;
+  required: boolean;
+}
+
+interface PromptArtifactCandidate {
+  continuedFromPriorLine: boolean;
+  group: number;
+  kind: PromptArtifactKind;
+  matchIndex: number;
+  path: string;
+}
+
+interface PromptLineListing {
+  isPathList: boolean;
+  remainder: string;
+}
+
+interface PromptLineContext extends PromptLineListing {
+  line: string;
+  listContinuation: PromptListContinuation | undefined;
+  pathMatches: PromptPathMatch[];
+  pendingRecordingAvailability: boolean;
+  previousLine: string;
+}
+
+interface PromptCandidateCollection {
+  candidates: PromptArtifactCandidate[];
+  groupOptional: Map<number, boolean>;
+  nextGroup: number;
+  previousGroup: number | undefined;
+  previousKind: PromptArtifactKind | undefined;
+  previousPathEnd: number;
+}
+
+interface PromptPathReading {
+  directIntent: boolean;
+  intentContext: string;
+  kind: PromptArtifactKind | undefined;
+  localContext: string;
+  priorLineContinuation: boolean;
+  sameLineContinuation: boolean;
+}
+
+function isCodeFenceLine(line: string): boolean {
+  return /^\s*(?:`{3,}|~{3,})/.test(line);
+}
+
+function findPromptArtifactPaths(line: string): PromptPathMatch[] {
+  PROMPT_ARTIFACT_PATH_PATTERN.lastIndex = 0;
+  const pathMatches: PromptPathMatch[] = [];
+  for (const match of line.matchAll(PROMPT_ARTIFACT_PATH_PATTERN)) {
+    const rawPath = match[1]?.trim();
+    const path = rawPath ? normalizePromptArtifactPath(rawPath) : undefined;
+    if (!path || !rawPath) continue;
+    const start = (match.index ?? 0) + match[0].indexOf(rawPath) + rawPath.indexOf(path);
+    pathMatches.push({ end: start + path.length, path, start });
+  }
+  return pathMatches;
+}
+
+function readPromptLineListing(line: string, pathMatches: PromptPathMatch[]): PromptLineListing {
+  const pathlessLine = stripPromptArtifactListPrefix(
+    line.replace(PROMPT_ARTIFACT_PATH_PATTERN, ""),
+  );
+  const remainder = pathlessLine.replace(/[\s"'`()[\],;:.*!?>-]+/g, "").toLowerCase();
+  const listSyntax = pathlessLine
+    .replace(PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN, "")
+    .replace(PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN, "");
+  return {
+    isPathList: pathMatches.length > 0 && PROMPT_ARTIFACT_LIST_CONNECTOR_PATTERN.test(listSyntax),
+    remainder,
+  };
+}
+
+function getPromptArtifactIntentContext(
+  context: PromptLineContext,
+  matchIndex: number,
+  localContext: string,
+): string {
+  const readsPreviousLine =
+    matchIndex === 0 &&
+    (context.isPathList ||
+      !context.remainder ||
+      ["file", "output", "path"].includes(context.remainder));
+  return readsPreviousLine ? `${context.previousLine}\n${localContext}` : localContext;
+}
+
+function readPromptPath(
+  context: PromptLineContext,
+  collection: PromptCandidateCollection,
+  matchIndex: number,
+  pathMatch: PromptPathMatch,
+): PromptPathReading {
+  const localContext = stripPromptArtifactListPrefix(
+    context.line.slice(collection.previousPathEnd, pathMatch.start),
+  );
+  const intentContext = getPromptArtifactIntentContext(context, matchIndex, localContext);
+  const kind = getPromptArtifactKind(pathMatch.path);
+  const continuesList = PROMPT_ARTIFACT_LIST_CONNECTOR_PATTERN.test(localContext);
+  return {
+    directIntent: hasPromptArtifactOutputIntent(intentContext),
+    intentContext,
+    kind,
+    localContext,
+    priorLineContinuation:
+      matchIndex === 0 &&
+      context.isPathList &&
+      kind === context.listContinuation?.kind &&
+      continuesList,
+    sameLineContinuation:
+      kind === collection.previousKind && collection.previousGroup !== undefined && continuesList,
+  };
+}
+
+function assignPromptArtifactGroup(
+  context: PromptLineContext,
+  collection: PromptCandidateCollection,
+  reading: PromptPathReading,
+): number | undefined {
+  if (reading.directIntent) {
+    const group = collection.nextGroup++;
+    collection.groupOptional.set(
+      group,
+      context.pendingRecordingAvailability ||
+        PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN.test(
+          getPromptArtifactIntentClause(reading.intentContext),
+        ),
+    );
+    return group;
+  }
+  if (reading.sameLineContinuation) return collection.previousGroup;
+  if (!reading.priorLineContinuation) return undefined;
+  const group = collection.nextGroup++;
+  collection.groupOptional.set(group, context.listContinuation?.required === false);
+  return group;
+}
+
+function isDeclinedPromptArtifact(
+  context: PromptLineContext,
+  matchIndex: number,
+  pathMatch: PromptPathMatch,
+  reading: PromptPathReading,
+): boolean {
+  if (!reading.directIntent) return false;
+  const intentClause = getPromptArtifactIntentClause(reading.intentContext);
+  if (PROMPT_ARTIFACT_REFERENCE_INTENT_PATTERN.test(intentClause)) return true;
+  const trailingContext = getPromptArtifactTrailingClause(
+    context.line.slice(
+      pathMatch.end,
+      context.pathMatches[matchIndex + 1]?.start ?? context.line.length,
+    ),
+  );
+  return (
+    PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN.test(intentClause) ||
+    PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN.test(trailingContext)
+  );
+}
+
+function collectPromptPathCandidate(
+  context: PromptLineContext,
+  collection: PromptCandidateCollection,
+  matchIndex: number,
+  pathMatch: PromptPathMatch,
+): void {
+  const reading = readPromptPath(context, collection, matchIndex, pathMatch);
+  const group = assignPromptArtifactGroup(context, collection, reading);
+  const { kind } = reading;
+  collection.previousPathEnd = pathMatch.end;
+  if (
+    !kind ||
+    group === undefined ||
+    isDeclinedPromptArtifact(context, matchIndex, pathMatch, reading) ||
+    isLikelyInboundPromptArtifact(pathMatch.path)
+  ) {
+    collection.previousGroup = undefined;
+    collection.previousKind = undefined;
+    return;
+  }
+  collection.candidates.push({
+    continuedFromPriorLine: reading.priorLineContinuation && !reading.directIntent,
+    group,
+    kind,
+    matchIndex,
+    path: pathMatch.path,
+  });
+  collection.previousGroup = group;
+  collection.previousKind = kind;
+}
+
+function markTrailingOptionalRecordingGroups(
+  context: PromptLineContext,
+  collection: PromptCandidateCollection,
+): void {
+  for (const candidate of collection.candidates) {
+    const match = context.pathMatches[candidate.matchIndex];
+    const nextStart = context.pathMatches[candidate.matchIndex + 1]?.start ?? context.line.length;
+    const trailingClause = getPromptArtifactTrailingClause(
+      context.line.slice(match.end, nextStart),
+    );
+    if (PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN.test(trailingClause)) {
+      collection.groupOptional.set(candidate.group, true);
     }
-    if (inCodeFence) continue;
-    PROMPT_ARTIFACT_PATH_PATTERN.lastIndex = 0;
-    const pathMatches: Array<{ end: number; path: string; start: number }> = [];
-    for (const match of line.matchAll(PROMPT_ARTIFACT_PATH_PATTERN)) {
-      const rawPath = match[1]?.trim();
-      const path = rawPath ? normalizePromptArtifactPath(rawPath) : undefined;
-      if (!path || !rawPath) continue;
-      const start = (match.index ?? 0) + match[0].indexOf(rawPath) + rawPath.indexOf(path);
-      pathMatches.push({ end: start + path.length, path, start });
+  }
+}
+
+function collectPromptLineCandidates(context: PromptLineContext): PromptCandidateCollection {
+  const collection: PromptCandidateCollection = {
+    candidates: [],
+    groupOptional: new Map(),
+    nextGroup: 0,
+    previousGroup: undefined,
+    previousKind: undefined,
+    previousPathEnd: 0,
+  };
+  for (const [matchIndex, pathMatch] of context.pathMatches.entries()) {
+    collectPromptPathCandidate(context, collection, matchIndex, pathMatch);
+  }
+  markTrailingOptionalRecordingGroups(context, collection);
+  return collection;
+}
+
+class PromptArtifactExtractor {
+  private readonly artifacts: PromptRequestedArtifact[] = [];
+  private inCodeFence = false;
+  private listArtifactIndexes: number[] = [];
+  private listContinuation: PromptListContinuation | undefined;
+  private readonly lines: string[];
+  private pendingRecordingAvailability = false;
+  private readonly seen = new Map<string, number>();
+
+  constructor(prompt: string) {
+    this.lines = prompt.split(/\r?\n/);
+  }
+
+  extract(): PromptRequestedArtifact[] {
+    for (let lineIndex = 0; lineIndex < this.lines.length; lineIndex += 1) {
+      this.readLine(lineIndex);
     }
-    if (
-      pathMatches.length === 0 &&
-      PROMPT_ARTIFACT_STANDALONE_OPTIONAL_RECORDING_PATTERN.test(line)
-    ) {
-      if (listContinuation?.kind === "recording") {
-        for (const artifactIndex of listArtifactIndexes) {
-          if (artifacts[artifactIndex]?.kind === "recording")
-            artifacts[artifactIndex]!.required = false;
-        }
-        listContinuation = { ...listContinuation, required: false };
-      } else {
-        pendingRecordingAvailability = true;
-      }
-      continue;
+    return this.artifacts;
+  }
+
+  private readLine(lineIndex: number): void {
+    const line = this.lines[lineIndex] ?? "";
+    if (isCodeFenceLine(line)) {
+      this.inCodeFence = !this.inCodeFence;
+      this.resetList();
+      this.pendingRecordingAvailability = false;
+      return;
     }
-    if (
-      pathMatches.length === 0 &&
-      pendingRecordingAvailability &&
+    if (this.inCodeFence) return;
+    const pathMatches = findPromptArtifactPaths(line);
+    if (pathMatches.length === 0 && this.readPathlessLine(line)) return;
+    const pendingRecordingAvailability =
+      pathMatches.length > 0 && this.pendingRecordingAvailability;
+    this.pendingRecordingAvailability = false;
+    const context: PromptLineContext = {
+      ...readPromptLineListing(line, pathMatches),
+      line,
+      listContinuation: this.listContinuation,
+      pathMatches,
+      pendingRecordingAvailability,
+      previousLine: this.lines[lineIndex - 1] ?? "",
+    };
+    const { candidates, groupOptional } = collectPromptLineCandidates(context);
+    const lineArtifactIndexes = this.recordCandidates(candidates, groupOptional);
+    this.updateListContinuation(context, candidates, lineArtifactIndexes);
+  }
+
+  private readPathlessLine(line: string): boolean {
+    if (PROMPT_ARTIFACT_STANDALONE_OPTIONAL_RECORDING_PATTERN.test(line)) {
+      this.markRecordingAvailabilityOptional();
+      return true;
+    }
+    return (
+      this.pendingRecordingAvailability &&
       /\brecordings?\b/i.test(line) &&
       hasPromptArtifactOutputIntent(line)
-    )
-      continue;
-    const pendingRecordingAvailabilityForLine =
-      pathMatches.length > 0 && pendingRecordingAvailability;
-    pendingRecordingAvailability = false;
-    const pathlessLine = stripPromptArtifactListPrefix(
-      line.replace(PROMPT_ARTIFACT_PATH_PATTERN, ""),
     );
-    const remainder = pathlessLine.replace(/[\s"'`()[\],;:.*!?>-]+/g, "").toLowerCase();
-    const listSyntax = pathlessLine
-      .replace(PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN, "")
-      .replace(PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN, "");
-    const isPathList =
-      pathMatches.length > 0 && PROMPT_ARTIFACT_LIST_CONNECTOR_PATTERN.test(listSyntax);
-    const groupOptional = new Map<number, boolean>();
-    const candidates: Array<{
-      continuedFromPriorLine: boolean;
-      group: number;
-      kind: PromptRequestedArtifact["kind"];
-      matchIndex: number;
-      path: string;
-    }> = [];
-    let nextGroup = 0;
-    let previousGroup: number | undefined;
-    let previousKind: PromptRequestedArtifact["kind"] | undefined;
-    let previousPathEnd = 0;
-    for (let matchIndex = 0; matchIndex < pathMatches.length; matchIndex += 1) {
-      const { end, path, start } = pathMatches[matchIndex]!;
-      const localContext = stripPromptArtifactListPrefix(line.slice(previousPathEnd, start));
-      const intentContext =
-        matchIndex === 0 &&
-        (isPathList || !remainder || ["file", "output", "path"].includes(remainder))
-          ? `${lines[lineIndex - 1] ?? ""}\n${localContext}`
-          : localContext;
-      const kind = getPromptArtifactKind(path);
-      const directIntent = hasPromptArtifactOutputIntent(intentContext);
-      const sameLineContinuation =
-        kind === previousKind &&
-        previousGroup !== undefined &&
-        PROMPT_ARTIFACT_LIST_CONNECTOR_PATTERN.test(localContext);
-      const priorLineContinuation =
-        matchIndex === 0 &&
-        isPathList &&
-        kind === listContinuation?.kind &&
-        PROMPT_ARTIFACT_LIST_CONNECTOR_PATTERN.test(localContext);
-      let group: number | undefined;
-      if (directIntent) {
-        group = nextGroup++;
-        groupOptional.set(
-          group,
-          pendingRecordingAvailabilityForLine ||
-            PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN.test(
-              getPromptArtifactIntentClause(intentContext),
-            ),
-        );
-      } else if (sameLineContinuation) {
-        group = previousGroup;
-      } else if (priorLineContinuation) {
-        group = nextGroup++;
-        groupOptional.set(group, listContinuation?.required === false);
-      }
-      const referenceReading =
-        directIntent &&
-        PROMPT_ARTIFACT_REFERENCE_INTENT_PATTERN.test(getPromptArtifactIntentClause(intentContext));
-      const trailingContext = getPromptArtifactTrailingClause(
-        line.slice(end, pathMatches[matchIndex + 1]?.start ?? line.length),
-      );
-      const explicitlyOptional =
-        directIntent &&
-        (PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN.test(
-          getPromptArtifactIntentClause(intentContext),
-        ) ||
-          PROMPT_ARTIFACT_EXPLICIT_OPTIONAL_PATTERN.test(trailingContext));
-      if (
-        !kind ||
-        group === undefined ||
-        referenceReading ||
-        explicitlyOptional ||
-        isLikelyInboundPromptArtifact(path)
-      ) {
-        previousGroup = undefined;
-        previousKind = undefined;
-        previousPathEnd = end;
-        continue;
-      }
-      candidates.push({
-        continuedFromPriorLine: priorLineContinuation && !directIntent,
-        group,
-        kind,
-        matchIndex,
-        path,
-      });
-      previousGroup = group;
-      previousKind = kind;
-      previousPathEnd = end;
+  }
+
+  private markRecordingAvailabilityOptional(): void {
+    if (this.listContinuation?.kind !== "recording") {
+      this.pendingRecordingAvailability = true;
+      return;
     }
-    for (const candidate of candidates) {
-      const match = pathMatches[candidate.matchIndex]!;
-      const nextStart = pathMatches[candidate.matchIndex + 1]?.start ?? line.length;
-      if (
-        PROMPT_ARTIFACT_OPTIONAL_RECORDING_PATTERN.test(
-          getPromptArtifactTrailingClause(line.slice(match.end, nextStart)),
-        )
-      ) {
-        groupOptional.set(candidate.group, true);
-      }
+    for (const artifactIndex of this.listArtifactIndexes) {
+      const artifact = this.artifacts[artifactIndex];
+      if (artifact?.kind === "recording") artifact.required = false;
     }
-    const lineArtifactIndexes: number[] = [];
-    for (const candidate of candidates) {
+    this.listContinuation = { ...this.listContinuation, required: false };
+  }
+
+  private recordCandidates(
+    candidates: PromptArtifactCandidate[],
+    groupOptional: Map<number, boolean>,
+  ): number[] {
+    return candidates.map((candidate) => {
       const required =
         candidate.kind === "screenshot" || groupOptional.get(candidate.group) !== true;
       const key = `${candidate.kind}:${candidate.path}`;
-      let artifactIndex = seen.get(key);
-      if (artifactIndex === undefined) {
-        artifactIndex = artifacts.length;
-        seen.set(key, artifactIndex);
-        artifacts.push({ kind: candidate.kind, path: candidate.path, required });
-      } else if (required) {
-        artifacts[artifactIndex]!.required = true;
+      const existingIndex = this.seen.get(key);
+      if (existingIndex === undefined) {
+        const artifactIndex = this.artifacts.length;
+        this.seen.set(key, artifactIndex);
+        this.artifacts.push({ kind: candidate.kind, path: candidate.path, required });
+        return artifactIndex;
       }
-      lineArtifactIndexes.push(artifactIndex);
+      if (required) this.artifacts[existingIndex].required = true;
+      return existingIndex;
+    });
+  }
+
+  private updateListContinuation(
+    context: PromptLineContext,
+    candidates: PromptArtifactCandidate[],
+    lineArtifactIndexes: number[],
+  ): void {
+    const lastArtifactIndex = lineArtifactIndexes.at(-1);
+    const lastArtifact =
+      lastArtifactIndex === undefined ? undefined : this.artifacts[lastArtifactIndex];
+    const endsWithListedArtifact =
+      context.isPathList && candidates.at(-1)?.matchIndex === context.pathMatches.length - 1;
+    if (!endsWithListedArtifact || !lastArtifact) {
+      this.resetList();
+      return;
     }
-    const lastCandidate = candidates.at(-1);
-    if (isPathList && lastCandidate?.matchIndex === pathMatches.length - 1) {
-      const lastArtifact = artifacts[lineArtifactIndexes.at(-1)!]!;
-      listContinuation = { kind: lastArtifact.kind, required: lastArtifact.required };
-      if (candidates[0]?.continuedFromPriorLine) {
-        for (const artifactIndex of lineArtifactIndexes) listArtifactIndexes.push(artifactIndex);
-      } else {
-        listArtifactIndexes = lineArtifactIndexes;
-      }
+    this.listContinuation = { kind: lastArtifact.kind, required: lastArtifact.required };
+    if (candidates[0]?.continuedFromPriorLine) {
+      this.listArtifactIndexes.push(...lineArtifactIndexes);
     } else {
-      listArtifactIndexes = [];
-      listContinuation = undefined;
+      this.listArtifactIndexes = lineArtifactIndexes;
     }
   }
-  return artifacts;
+
+  private resetList(): void {
+    this.listArtifactIndexes = [];
+    this.listContinuation = undefined;
+  }
+}
+
+function extractPromptRequestedArtifacts(prompt: string): PromptRequestedArtifact[] {
+  return new PromptArtifactExtractor(prompt).extract();
 }
 
 export function buildPromptPolicy(prompt: string): PromptPolicy {
@@ -290,13 +458,13 @@ export function buildPromptPolicy(prompt: string): PromptPolicy {
   };
 }
 
-function getMessageText<Content>(content: Content): string {
+function getMessageText(content: HostValue): string {
   if (hasRuntimeType(content, "string")) return content;
-  if (!Array.isArray(content)) return "";
+  if (!isRuntimeArray(content)) return "";
 
   return content
     .map((item) => {
-      if (!hasRuntimeType(item, "object") || item === null) return "";
+      if (!isRecord(item)) return "";
       return item.type === "text" && hasRuntimeType(item.text, "string") ? item.text : "";
     })
     .filter((text) => text.length > 0)

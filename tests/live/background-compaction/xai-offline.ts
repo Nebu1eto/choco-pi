@@ -133,7 +133,7 @@ export function registerOfflineXaiProvider(
   },
 ): () => void {
   const { state, model, apiKey } = options;
-  const register = () =>
+  const register = () => {
     runtime.registerProvider(model.provider, {
       api: model.api,
       apiKey,
@@ -143,8 +143,8 @@ export function registerOfflineXaiProvider(
         const sessionId = streamOptions?.sessionId ?? state.mainSessionId;
         const dispatch = { index: state.nextIndex(sessionId, summary), summary };
         state.recorder.record("provider-dispatch", { sessionId, ...dispatch });
-        const fakeFetch: typeof globalThis.fetch = async (_input, init) =>
-          serveForeground(state, dispatch, init);
+        const fakeFetch: typeof globalThis.fetch = (_input, init) =>
+          Promise.resolve(serveForeground(state, dispatch, init));
         return createXaiCapturingStreamSimple({ fetch: fakeFetch })(active, context, {
           ...streamOptions,
           apiKey,
@@ -153,6 +153,7 @@ export function registerOfflineXaiProvider(
         });
       },
     });
+  };
   register();
   return register;
 }
@@ -172,8 +173,14 @@ function compactResponse(recorder: Recorder, model: Model<"openai-responses">): 
   );
 }
 
+function requestUrl(input: Parameters<typeof globalThis.fetch>[0]): string {
+  if (input instanceof Request) return input.url;
+  if (input instanceof URL) return input.href;
+  return input;
+}
+
 function requestPath(input: Parameters<typeof globalThis.fetch>[0]): string {
-  const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
+  const url = requestUrl(input);
   try {
     return new URL(url).pathname;
   } catch {

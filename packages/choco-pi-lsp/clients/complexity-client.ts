@@ -334,25 +334,16 @@ const AI_COMMENT_PATTERNS = [
   /\/\*\*?\s*(Overview|Summary|Description|Example|Usage)\s*\*?\//i,
 ];
 
+const COMMENT_LINE_PREFIXES = ["//", "/*", "*", "#"];
+
+function isAICommentLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!COMMENT_LINE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return false;
+  return AI_COMMENT_PATTERNS.some((pattern) => pattern.test(line));
+}
+
 function countAICommentPatterns(sourceText: string): number {
-  let count = 0;
-  for (const line of sourceText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (
-      trimmed.startsWith("//") ||
-      trimmed.startsWith("/*") ||
-      trimmed.startsWith("*") ||
-      trimmed.startsWith("#")
-    ) {
-      for (const pattern of AI_COMMENT_PATTERNS) {
-        if (pattern.test(line)) {
-          count++;
-          break;
-        }
-      }
-    }
-  }
-  return count;
+  return sourceText.split(/\r?\n/).filter(isAICommentLine).length;
 }
 
 function calculateCodeEntropy(sourceText: string): number {
@@ -365,7 +356,7 @@ function calculateCodeEntropy(sourceText: string): number {
     .filter((t) => t.length > 0);
   if (tokens.length === 0) return 0;
   const freq = new Map<string, number>();
-  for (const token of tokens) freq.set(token, (freq.get(token) || 0) + 1);
+  for (const token of tokens) freq.set(token, (freq.get(token) ?? 0) + 1);
   let entropy = 0;
   for (const count of freq.values()) {
     const p = count / tokens.length;
@@ -403,7 +394,7 @@ function countSingleUseFunctions(functions: FunctionMetrics[]): number {
 }
 
 export class ComplexityClient {
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("complexity") : () => {};

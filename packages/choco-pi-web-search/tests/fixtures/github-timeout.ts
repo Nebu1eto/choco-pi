@@ -79,13 +79,17 @@ if (mode === "runner") {
 } else if (mode === "helper") {
   const pidFile = process.env.CLONE_PROCESS_PID_FILE;
   assert.ok(pidFile);
-  process.on("SIGTERM", () => notifyRunner("helper"));
+  process.on("SIGTERM", () => {
+    notifyRunner("helper");
+  });
   await writeFile(pidFile, JSON.stringify({ rootPid: process.ppid, helperPid: process.pid }));
   notifyRunner("ready");
   setInterval(() => {}, 1000);
 } else {
   assert.equal(mode, "clone");
-  process.on("SIGTERM", () => notifyRunner("root"));
+  process.on("SIGTERM", () => {
+    notifyRunner("root");
+  });
   spawn(process.execPath, [import.meta.filename, "helper"], { stdio: "ignore" });
   setInterval(() => {}, 1000);
 }

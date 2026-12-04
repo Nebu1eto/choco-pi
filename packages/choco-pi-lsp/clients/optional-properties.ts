@@ -1,3 +1,5 @@
+import type { LspBoundaryValue } from "./runtime-guards.ts";
+
 export function assignOptionalProperties<T extends object, U extends object, C>(
   target: T,
   include: C,
@@ -11,8 +13,8 @@ export function assignOptionalProperties<T extends object, U extends object, C>(
   return include ? Object.assign(target, createProperties(include)) : target;
 }
 
-export function includePropertiesWhen<T extends object, TInclude>(
-  include: TInclude,
+export function includePropertiesWhen<T extends object>(
+  include: LspBoundaryValue,
   createProperties: () => T,
 ): Partial<T> {
   const properties: Partial<T> = {};

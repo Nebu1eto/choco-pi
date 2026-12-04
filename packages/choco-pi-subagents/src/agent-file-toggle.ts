@@ -146,35 +146,48 @@ function formatToolsField(tools: string[] | undefined): string {
   return tools.join(", ");
 }
 
-export function serializeAgentFile(cfg: AgentConfig): string {
-  const fmFields: string[] = [];
-  fmFields.push(`description: ${JSON.stringify(cfg.description)}`);
-  if (cfg.displayName) fmFields.push(`display_name: ${cfg.displayName}`);
-  if (cfg.color) fmFields.push(`color: ${JSON.stringify(cfg.color)}`);
-  fmFields.push(`tools: ${formatToolsField(cfg.builtinToolNames)}`);
-  if (cfg.model) fmFields.push(`model: ${cfg.model}`);
-  if (cfg.thinking) fmFields.push(`thinking: ${cfg.thinking}`);
-  if (cfg.maxTurns) fmFields.push(`max_turns: ${cfg.maxTurns}`);
+function identityFields(cfg: AgentConfig): string[] {
+  const fields = [`description: ${JSON.stringify(cfg.description)}`];
+  if (cfg.displayName) fields.push(`display_name: ${cfg.displayName}`);
+  if (cfg.color) fields.push(`color: ${JSON.stringify(cfg.color)}`);
+  fields.push(`tools: ${formatToolsField(cfg.builtinToolNames)}`);
+  if (cfg.model) fields.push(`model: ${cfg.model}`);
+  if (cfg.thinking) fields.push(`thinking: ${cfg.thinking}`);
+  if (cfg.maxTurns) fields.push(`max_turns: ${cfg.maxTurns}`);
   if (cfg.allowedSubagents !== undefined) {
-    fmFields.push(
+    fields.push(
       `allowed_subagents: ${cfg.allowedSubagents === "all" ? "all" : cfg.allowedSubagents.join(", ")}`,
     );
   }
-  fmFields.push(`prompt_mode: ${cfg.promptMode}`);
-  if (cfg.extensions === false) fmFields.push("extensions: false");
-  else if (Array.isArray(cfg.extensions)) fmFields.push(`extensions: ${cfg.extensions.join(", ")}`);
-  if (cfg.excludeExtensions?.length)
-    fmFields.push(`exclude_extensions: ${cfg.excludeExtensions.join(", ")}`);
-  if (cfg.skills === false) fmFields.push("skills: false");
-  else if (Array.isArray(cfg.skills)) fmFields.push(`skills: ${cfg.skills.join(", ")}`);
-  if (cfg.disallowedTools?.length)
-    fmFields.push(`disallowed_tools: ${cfg.disallowedTools.join(", ")}`);
-  if (cfg.inheritContext) fmFields.push("inherit_context: true");
-  if (cfg.runInBackground) fmFields.push("run_in_background: true");
-  if (cfg.outputTranscript === false) fmFields.push("output_transcript: false");
-  if (cfg.isolated) fmFields.push("isolated: true");
-  if (cfg.memory) fmFields.push(`memory: ${cfg.memory}`);
-  if (cfg.isolation) fmFields.push(`isolation: ${cfg.isolation}`);
+  fields.push(`prompt_mode: ${cfg.promptMode}`);
+  return fields;
+}
 
+function resourceFields(cfg: AgentConfig): string[] {
+  const fields: string[] = [];
+  if (cfg.extensions === false) fields.push("extensions: false");
+  else if (Array.isArray(cfg.extensions)) fields.push(`extensions: ${cfg.extensions.join(", ")}`);
+  if (cfg.excludeExtensions?.length)
+    fields.push(`exclude_extensions: ${cfg.excludeExtensions.join(", ")}`);
+  if (cfg.skills === false) fields.push("skills: false");
+  else if (Array.isArray(cfg.skills)) fields.push(`skills: ${cfg.skills.join(", ")}`);
+  if (cfg.disallowedTools?.length)
+    fields.push(`disallowed_tools: ${cfg.disallowedTools.join(", ")}`);
+  return fields;
+}
+
+function runFlagFields(cfg: AgentConfig): string[] {
+  const fields: string[] = [];
+  if (cfg.inheritContext) fields.push("inherit_context: true");
+  if (cfg.runInBackground) fields.push("run_in_background: true");
+  if (cfg.outputTranscript === false) fields.push("output_transcript: false");
+  if (cfg.isolated) fields.push("isolated: true");
+  if (cfg.memory) fields.push(`memory: ${cfg.memory}`);
+  if (cfg.isolation) fields.push(`isolation: ${cfg.isolation}`);
+  return fields;
+}
+
+export function serializeAgentFile(cfg: AgentConfig): string {
+  const fmFields = [...identityFields(cfg), ...resourceFields(cfg), ...runFlagFields(cfg)];
   return `---\n${fmFields.join("\n")}\n---\n\n${cfg.systemPrompt}\n`;
 }

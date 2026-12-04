@@ -1,13 +1,7 @@
-import type { Static } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { isRuntimeString } from "../../../tools/runtime-values.ts";
 import { isBooleanValue } from "../schema-guards.ts";
-import {
-  isJsonRecord,
-  type JsonObject,
-  type JsonValue,
-  type LspCapabilities,
-  type ProviderCapabilitySchema,
-} from "./schemas.ts";
+import { isJsonRecord, type JsonObject, type JsonValue, type LspCapabilities } from "./schemas.ts";
 import type {
   LSPClientState,
   LSPOperationSupport,
@@ -129,7 +123,7 @@ export function detectExecuteCommands(capabilities: LspCapabilities | undefined)
 export function detectOperationSupport(
   capabilities: LspCapabilities | undefined,
 ): LSPOperationSupport {
-  const hasProvider = (value: Static<typeof ProviderCapabilitySchema> | undefined): boolean => {
+  const hasProvider = (value: RuntimeValue): boolean => {
     if (value === undefined || value === null) return false;
     return isBooleanValue(value) ? value : true;
   };

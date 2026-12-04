@@ -1,3 +1,11 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
+import {
+  isRuntimeRecord,
+  isString,
+  type RuntimeRecord,
+  type RuntimeValue as HostValue,
+} from "@choco-pi/shared/runtime-values";
+import { arr, compile, unknown } from "@earendil-works/pi-schema";
 import type { AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import {
@@ -8,7 +16,7 @@ import {
   type AgentBrowserConfigState,
   type WebSearchProvider,
 } from "./config.ts";
-import { hasRuntimeType, isRecord, type RuntimeValue } from "./parsing.ts";
+import { hasRuntimeType, type RuntimeValue } from "./parsing.ts";
 import { WEB_SEARCH_PROMPT_GUIDELINE } from "./playbook.ts";
 import {
   AGENT_BROWSER_WEB_SEARCH_TOOL_NAME,
@@ -44,6 +52,8 @@ export const EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search";
 export const SEARCH_REQUEST_TIMEOUT_MS = 15_000;
 export const EXA_DEEP_SEARCH_REQUEST_TIMEOUT_MS = 45_000;
 export const WEB_SEARCH_MIN_REQUEST_INTERVAL_MS = 1_100;
+
+const isSearchRowList = compile(arr(unknown())).check;
 
 export type AgentBrowserSearchErrorKind =
   | "auth"
@@ -148,46 +158,35 @@ export const AGENT_BROWSER_SEARCH_BACKENDS = {
 } as const satisfies Readonly<Record<WebSearchProvider, AgentBrowserSearchBackendDescriptor>>;
 
 export type BraveWebSearchResult = {
-  title?: unknown;
-  url?: unknown;
-  description?: unknown;
-  age?: unknown;
-  language?: unknown;
-  profile?: {
-    name?: unknown;
-    url?: unknown;
-  };
-  meta_url?: {
-    hostname?: unknown;
-  };
+  age?: string;
+  description?: string;
+  hostname?: string;
+  language?: string;
+  profileName?: string;
+  title?: string;
+  url?: string;
 };
 
 export type BraveWebSearchResponse = {
-  query?: {
-    original?: unknown;
-    altered?: unknown;
-  };
-  web?: {
-    results?: BraveWebSearchResult[];
-  };
+  alteredQuery?: string;
+  originalQuery?: string;
+  results: BraveWebSearchResult[];
 };
 
 export type ExaWebSearchResult = {
-  title?: unknown;
-  url?: unknown;
-  publishedDate?: unknown;
-  author?: unknown;
-  text?: unknown;
-  highlights?: unknown;
-  summary?: unknown;
+  author?: string;
+  highlights?: string[];
+  publishedDate?: string;
+  summary?: string;
+  text?: string;
+  title?: string;
+  url?: string;
 };
 
 export type ExaWebSearchResponse = {
-  requestId?: unknown;
-  searchType?: unknown;
-  results?: ExaWebSearchResult[];
-  output?: unknown;
-  costDollars?: unknown;
+  requestId?: string;
+  results: ExaWebSearchResult[];
+  searchType?: string;
 };
 
 export type NormalizedSearchResult = {
@@ -306,16 +305,17 @@ const HTML_TAG_NAMES_TO_STRIP = new Set([
   "video",
 ]);
 
+function parseNumericEntityCodePoint(entity: string): number | undefined {
+  const decimalMatch = /^#(\d+)$/.exec(entity);
+  if (decimalMatch) return Number.parseInt(decimalMatch[1] ?? "", 10);
+  const hexMatch = /^#x([0-9a-f]+)$/i.exec(entity);
+  return hexMatch ? Number.parseInt(hexMatch[1] ?? "", 16) : undefined;
+}
+
 function decodeHtmlEntity(entity: string): string {
   const named = HTML_ENTITY_REPLACEMENTS[entity.toLowerCase()];
   if (named !== undefined) return named;
-  const decimalMatch = /^#(\d+)$/.exec(entity);
-  const hexMatch = /^#x([0-9a-f]+)$/i.exec(entity);
-  const codePoint = decimalMatch
-    ? Number.parseInt(decimalMatch[1] ?? "", 10)
-    : hexMatch
-      ? Number.parseInt(hexMatch[1] ?? "", 16)
-      : undefined;
+  const codePoint = parseNumericEntityCodePoint(entity);
   if (codePoint === undefined || !Number.isFinite(codePoint)) return `&${entity};`;
   try {
     return String.fromCodePoint(codePoint);
@@ -347,7 +347,7 @@ function stripDecodedHtmlTags(value: string): string {
     );
 }
 
-export function cleanSearchText<Value>(value: Value, maxLength = 500): string | undefined {
+export function cleanSearchText(value: HostValue, maxLength = 500): string | undefined {
   if (!hasRuntimeType(value, "string")) return undefined;
   const cleaned = stripDecodedHtmlTags(decodeHtmlEntities(value.replace(/<[^>]*>/g, " ")))
     .replace(/\s+/g, " ")
@@ -357,7 +357,7 @@ export function cleanSearchText<Value>(value: Value, maxLength = 500): string | 
   return `${cleaned.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
 }
 
-export function normalizeSearchUrl<Value>(value: Value): string | undefined {
+export function normalizeSearchUrl(value: HostValue): string | undefined {
   if (!hasRuntimeType(value, "string")) return undefined;
   try {
     const url = new URL(value);
@@ -376,8 +376,8 @@ function getHostname(url: string): string | undefined {
   }
 }
 
-function normalizeHighlightList<Value>(value: Value): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
+function normalizeHighlightList(value: string[] | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
   const highlights = value
     .map((entry) => cleanSearchText(entry, 320))
     .filter((entry): entry is string => Boolean(entry))
@@ -395,8 +395,7 @@ export function normalizeBraveSearchResult(
     title,
     url,
     description: cleanSearchText(result.description, 320),
-    source:
-      cleanSearchText(result.profile?.name, 120) ?? cleanSearchText(result.meta_url?.hostname, 120),
+    source: cleanSearchText(result.profileName, 120) ?? cleanSearchText(result.hostname, 120),
     age: cleanSearchText(result.age, 80),
     language: cleanSearchText(result.language, 40),
   };
@@ -525,10 +524,17 @@ function redactSearchSecret(text: string, apiKey: string): string {
   return apiKey ? text.split(apiKey).join("[REDACTED]") : text;
 }
 
+function abortRejection(signal: AbortSignal | undefined): Promise<never> {
+  const reason: unknown = signal?.reason ?? new Error("Web search cancelled");
+  return new Promise<never>(() => {
+    throw reason;
+  });
+}
+
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
-  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Web search cancelled"));
-  return new Promise((resolve, reject) => {
+  if (signal?.aborted) return abortRejection(signal);
+  return new Promise((resolve) => {
     const cleanup = () => signal?.removeEventListener("abort", abort);
     const timeout = setTimeout(() => {
       cleanup();
@@ -537,7 +543,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
     const abort = () => {
       clearTimeout(timeout);
       cleanup();
-      reject(signal?.reason ?? new Error("Web search cancelled"));
+      resolve(abortRejection(signal));
     };
     signal?.addEventListener("abort", abort, { once: true });
   });
@@ -682,7 +688,47 @@ function createSearchNetworkError(provider: WebSearchProvider): AgentBrowserSear
   );
 }
 
-async function fetchSearchJson<T>(options: {
+interface SearchTransport {
+  cancelMessage: string;
+  controller: AbortController;
+  provider: WebSearchProvider;
+  signal?: AbortSignal;
+  timeoutMessage: string;
+}
+
+async function readSearchTransport<Value>(
+  transport: SearchTransport,
+  read: () => Promise<Value>,
+): Promise<Value> {
+  let value: Value;
+  try {
+    value = await read();
+  } catch {
+    assertSearchTransportCurrent(transport);
+    throw createSearchNetworkError(transport.provider);
+  }
+  assertSearchTransportCurrent(transport);
+  return value;
+}
+
+function parseSearchJson<T>(
+  text: string,
+  parse: (value: RuntimeValue) => T,
+  invalidJsonMessage: string,
+  provider: WebSearchProvider,
+): T {
+  try {
+    const value: RuntimeValue = parseJsonValue(text);
+    return parse(value);
+  } catch (error) {
+    throw new AgentBrowserSearchError(
+      `${invalidJsonMessage}: ${error instanceof Error ? error.message : String(error)}`,
+      { kind: "invalid-response", provider, retryable: true },
+    );
+  }
+}
+
+interface SearchJsonRequest<T> {
   apiKey: string;
   cancelMessage: string;
   init?: RequestInit;
@@ -693,139 +739,107 @@ async function fetchSearchJson<T>(options: {
   signal?: AbortSignal;
   timeoutMessage: string;
   timeoutMs: number;
-}): Promise<T> {
-  const {
-    apiKey,
-    cancelMessage,
-    init,
-    invalidJsonMessage,
-    parse,
-    provider,
-    request,
-    signal,
-    timeoutMessage,
-    timeoutMs,
-  } = options;
+}
+
+async function fetchSearchJson<T>(options: SearchJsonRequest<T>): Promise<T> {
+  const { cancelMessage, provider, signal, timeoutMessage } = options;
   if (signal?.aborted) throw createSearchCancellationError(provider, cancelMessage);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs);
-  const abort = () => controller.abort(signal?.reason ?? new Error(cancelMessage));
+  const timeout = setTimeout(() => {
+    controller.abort(new Error(timeoutMessage));
+  }, options.timeoutMs);
+  const abort = () => {
+    controller.abort(signal?.reason ?? new Error(cancelMessage));
+  };
   signal?.addEventListener("abort", abort, { once: true });
+  const transport: SearchTransport = {
+    cancelMessage,
+    controller,
+    provider,
+    signal,
+    timeoutMessage,
+  };
   try {
-    let response: Response;
-    try {
-      response = await fetch(request, {
-        ...init,
-        signal: controller.signal,
-      });
-    } catch {
-      assertSearchTransportCurrent({
-        cancelMessage,
-        controller,
-        provider,
-        signal,
-        timeoutMessage,
-      });
-      throw createSearchNetworkError(provider);
-    }
-    assertSearchTransportCurrent({ cancelMessage, controller, provider, signal, timeoutMessage });
-    let text: string;
-    try {
-      text = await response.text();
-    } catch {
-      assertSearchTransportCurrent({
-        cancelMessage,
-        controller,
-        provider,
-        signal,
-        timeoutMessage,
-      });
-      throw createSearchNetworkError(provider);
-    }
-    assertSearchTransportCurrent({ cancelMessage, controller, provider, signal, timeoutMessage });
+    const response = await readSearchTransport(transport, () =>
+      fetch(options.request, { ...options.init, signal: controller.signal }),
+    );
+    const text = await readSearchTransport(transport, () => response.text());
     if (!response.ok) {
       throw createSearchHttpError({
-        apiKey,
+        apiKey: options.apiKey,
         body: text,
         provider,
         status: response.status,
         statusText: response.statusText,
       });
     }
-    try {
-      const value: RuntimeValue = JSON.parse(text);
-      return parse(value);
-    } catch (error) {
-      throw new AgentBrowserSearchError(
-        `${invalidJsonMessage}: ${error instanceof Error ? error.message : String(error)}`,
-        { kind: "invalid-response", provider, retryable: true },
-      );
-    }
+    return parseSearchJson(text, options.parse, options.invalidJsonMessage, provider);
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", abort);
   }
 }
 
-function parseBraveSearchResult<Value>(value: Value): BraveWebSearchResult | undefined {
-  if (!isRecord(value)) return undefined;
-  const profile = isRecord(value.profile)
-    ? { name: value.profile.name, url: value.profile.url }
-    : undefined;
-  const metaUrl = isRecord(value.meta_url) ? { hostname: value.meta_url.hostname } : undefined;
+function readSearchText(record: RuntimeRecord | undefined, key: string): string | undefined {
+  const value = record?.[key];
+  return isString(value) ? value : undefined;
+}
+
+function readSearchRows(record: RuntimeRecord | undefined, key: string): RuntimeRecord[] {
+  const rows = record?.[key];
+  return isSearchRowList(rows) ? rows.filter(isRuntimeRecord) : [];
+}
+
+function readSearchSection(record: RuntimeRecord, key: string): RuntimeRecord | undefined {
+  const section = record[key];
+  return isRuntimeRecord(section) ? section : undefined;
+}
+
+function readSearchTextList(record: RuntimeRecord, key: string): string[] | undefined {
+  const list = record[key];
+  return isSearchRowList(list) ? list.filter(isString) : undefined;
+}
+
+function parseBraveSearchResult(row: RuntimeRecord): BraveWebSearchResult {
   return {
-    age: value.age,
-    description: value.description,
-    language: value.language,
-    meta_url: metaUrl,
-    profile,
-    title: value.title,
-    url: value.url,
+    age: readSearchText(row, "age"),
+    description: readSearchText(row, "description"),
+    hostname: readSearchText(readSearchSection(row, "meta_url"), "hostname"),
+    language: readSearchText(row, "language"),
+    profileName: readSearchText(readSearchSection(row, "profile"), "name"),
+    title: readSearchText(row, "title"),
+    url: readSearchText(row, "url"),
   };
 }
 
 function parseBraveSearchResponse(value: RuntimeValue): BraveWebSearchResponse {
-  if (!isRecord(value)) return {};
-  const query = isRecord(value.query)
-    ? { altered: value.query.altered, original: value.query.original }
-    : undefined;
-  const web =
-    isRecord(value.web) && Array.isArray(value.web.results)
-      ? {
-          results: value.web.results
-            .map(parseBraveSearchResult)
-            .filter((result): result is BraveWebSearchResult => result !== undefined),
-        }
-      : undefined;
-  return { query, web };
+  if (!isRuntimeRecord(value)) return { results: [] };
+  const query = readSearchSection(value, "query");
+  return {
+    alteredQuery: readSearchText(query, "altered"),
+    originalQuery: readSearchText(query, "original"),
+    results: readSearchRows(readSearchSection(value, "web"), "results").map(parseBraveSearchResult),
+  };
 }
 
-function parseExaSearchResult<Value>(value: Value): ExaWebSearchResult | undefined {
-  if (!isRecord(value)) return undefined;
+function parseExaSearchResult(row: RuntimeRecord): ExaWebSearchResult {
   return {
-    author: value.author,
-    highlights: value.highlights,
-    publishedDate: value.publishedDate,
-    summary: value.summary,
-    text: value.text,
-    title: value.title,
-    url: value.url,
+    author: readSearchText(row, "author"),
+    highlights: readSearchTextList(row, "highlights"),
+    publishedDate: readSearchText(row, "publishedDate"),
+    summary: readSearchText(row, "summary"),
+    text: readSearchText(row, "text"),
+    title: readSearchText(row, "title"),
+    url: readSearchText(row, "url"),
   };
 }
 
 function parseExaSearchResponse(value: RuntimeValue): ExaWebSearchResponse {
-  if (!isRecord(value)) return {};
-  const results = Array.isArray(value.results)
-    ? value.results
-        .map(parseExaSearchResult)
-        .filter((result): result is ExaWebSearchResult => result !== undefined)
-    : undefined;
+  if (!isRuntimeRecord(value)) return { results: [] };
   return {
-    costDollars: value.costDollars,
-    output: value.output,
-    requestId: value.requestId,
-    results,
-    searchType: value.searchType,
+    requestId: readSearchText(value, "requestId"),
+    results: readSearchRows(value, "results").map(parseExaSearchResult),
+    searchType: readSearchText(value, "searchType"),
   };
 }
 
@@ -905,12 +919,12 @@ const BRAVE_WEB_SEARCH_ADAPTER: WebSearchProviderAdapter<URL, BraveWebSearchResp
   },
   normalizeResponse(response, params) {
     return {
-      results: (response.web?.results ?? [])
+      results: response.results
         .map(normalizeBraveSearchResult)
         .filter((result): result is NormalizedSearchResult => Boolean(result)),
       returnedQuery:
-        cleanSearchText(response.query?.altered, 300) ??
-        cleanSearchText(response.query?.original, 300) ??
+        cleanSearchText(response.alteredQuery, 300) ??
+        cleanSearchText(response.originalQuery, 300) ??
         params.query,
     };
   },
@@ -948,7 +962,7 @@ const EXA_WEB_SEARCH_ADAPTER: WebSearchProviderAdapter<ExaSearchRequest, ExaWebS
         requestId: cleanSearchText(response.requestId, 120),
         searchType: cleanSearchText(response.searchType, 80) ?? searchType,
       },
-      results: (response.results ?? [])
+      results: response.results
         .map(normalizeExaSearchResult)
         .filter((result): result is NormalizedSearchResult => Boolean(result))
         .slice(params.offset, params.offset + params.count),
@@ -1075,28 +1089,128 @@ function buildMissingCredentialError(provider: WebSearchProviderParam): string {
   return "No Exa or Brave web search credential resolved. Configure webSearch.exaApiKey or webSearch.braveApiKey, or load EXA_API_KEY/BRAVE_API_KEY in the runtime environment.";
 }
 
+type LoadWebSearchConfigState = (ctx: {
+  cwd: string;
+  isProjectTrusted?: () => boolean;
+}) => Promise<AgentBrowserConfigState>;
+
+interface WebSearchToolRuntime {
+  configState: AgentBrowserConfigState;
+  loadConfigState?: LoadWebSearchConfigState;
+  requestGate: WebSearchRequestGate;
+}
+
+const WEB_SEARCH_TOOL_PROMPT_GUIDELINES = [
+  WEB_SEARCH_PROMPT_GUIDELINE,
+  "agent_browser_web_search chooses Exa or Brave from configured keys; when both are available, Exa is preferred by default unless webSearch.preferredProvider says otherwise. Use provider only when the user/config calls for a specific provider.",
+  "Prefer agent_browser_web_search over opening or typing into public search engine result pages with agent_browser when a quick result list is enough; browser-automated search forms are often anti-bot/CAPTCHA-gated, and this tool is the fallback for discovery rather than a CAPTCHA bypass.",
+  "Do not issue parallel or repeated agent_browser_web_search calls; use one high-signal query, inspect the results, then only run a focused follow-up if needed. If the provider returns HTTP 429, stop searching and tell the user the API plan/rate limit needs time or a plan change.",
+  "After using agent_browser_web_search, cite result URLs in the final answer when web evidence informed the answer.",
+];
+
+function buildWebSearchExecutionParams(
+  params: AgentBrowserWebSearchParamsInput,
+): WebSearchExecutionParams {
+  return {
+    country: params.country,
+    count: Math.min(
+      Math.max(params.count ?? DEFAULT_SEARCH_RESULT_COUNT, 1),
+      MAX_SEARCH_RESULT_COUNT,
+    ),
+    freshness: params.freshness,
+    offset: Math.max(params.offset ?? 0, 0),
+    query: params.query.trim(),
+    safesearch: params.safesearch,
+    searchLang: params.search_lang,
+    searchType: params.search_type ?? "auto",
+  };
+}
+
+function throwIfWebSearchCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw signal.reason ?? new Error("Web search cancelled");
+}
+
+function assertWebSearchUsable(configState: AgentBrowserConfigState, query: string): void {
+  if (configState.errors.length > 0) {
+    throw new Error(`agent_browser_web_search config is invalid: ${configState.errors.join("; ")}`);
+  }
+  if (!configState.webSearchEnabled) {
+    throw new Error("agent_browser_web_search is disabled by pi-agent-browser-native config.");
+  }
+  if (!query) throw new Error("query must not be blank");
+}
+
+function buildWebSearchToolResult(
+  provider: WebSearchProvider,
+  normalized: NormalizedProviderResponse,
+  executionParams: WebSearchExecutionParams,
+) {
+  const details: WebSearchToolDetails = {
+    provider,
+    query: executionParams.query,
+    returnedQuery: normalized.returnedQuery,
+    count: executionParams.count,
+    offset: executionParams.offset,
+    ...normalized.extraDetails,
+    fetchedAt: new Date().toISOString(),
+    results: normalized.results,
+  };
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: formatSearchResults(provider, normalized.returnedQuery, normalized.results),
+      },
+    ],
+    details,
+  };
+}
+
+async function executeAgentBrowserWebSearch(
+  runtime: WebSearchToolRuntime,
+  params: AgentBrowserWebSearchParamsInput,
+  signal: AbortSignal | undefined,
+  context: ExtensionContext | undefined,
+) {
+  const requestedProvider: WebSearchProviderParam = params.provider ?? "auto";
+  const executionParams = buildWebSearchExecutionParams(params);
+  const runtimeConfigState =
+    context && runtime.loadConfigState
+      ? await runtime.loadConfigState(context)
+      : runtime.configState;
+  throwIfWebSearchCancelled(signal);
+  assertWebSearchUsable(runtimeConfigState, executionParams.query);
+  const resolved = await resolvePreferredWebSearchCredential(runtimeConfigState, {
+    provider: requestedProvider,
+    signal,
+  });
+  throwIfWebSearchCancelled(signal);
+  if (!resolved) throw new Error(buildMissingCredentialError(requestedProvider));
+  const adapter = getWebSearchProviderAdapter(resolved.provider);
+  const request = adapter.buildRequest(executionParams);
+  const data = await runtime.requestGate.run(signal, () =>
+    adapter.fetchJson(request, resolved.credential.value, signal),
+  );
+  throwIfWebSearchCancelled(signal);
+  const normalized = adapter.normalizeResponse(data, executionParams);
+  return buildWebSearchToolResult(adapter.provider, normalized, executionParams);
+}
+
 export function createAgentBrowserWebSearchTool(
   configState: AgentBrowserConfigState,
-  options: {
-    loadConfigState?: (ctx: {
-      cwd: string;
-      isProjectTrusted?: () => boolean;
-    }) => Promise<AgentBrowserConfigState>;
-  } = {},
+  options: { loadConfigState?: LoadWebSearchConfigState } = {},
 ) {
-  const requestGate = new WebSearchRequestGate();
+  const runtime: WebSearchToolRuntime = {
+    configState,
+    loadConfigState: options.loadConfigState,
+    requestGate: new WebSearchRequestGate(),
+  };
   return {
     name: AGENT_BROWSER_WEB_SEARCH_TOOL_NAME,
     label: "Search the web with Agent Browser",
     description: `Search the web with Exa or Brave when configured. Returns up to ${MAX_SEARCH_RESULT_COUNT} concise web results.`,
     promptSnippet: "Search the live web with Exa or Brave for current or external information.",
-    promptGuidelines: [
-      WEB_SEARCH_PROMPT_GUIDELINE,
-      "agent_browser_web_search chooses Exa or Brave from configured keys; when both are available, Exa is preferred by default unless webSearch.preferredProvider says otherwise. Use provider only when the user/config calls for a specific provider.",
-      "Prefer agent_browser_web_search over opening or typing into public search engine result pages with agent_browser when a quick result list is enough; browser-automated search forms are often anti-bot/CAPTCHA-gated, and this tool is the fallback for discovery rather than a CAPTCHA bypass.",
-      "Do not issue parallel or repeated agent_browser_web_search calls; use one high-signal query, inspect the results, then only run a focused follow-up if needed. If the provider returns HTTP 429, stop searching and tell the user the API plan/rate limit needs time or a plan change.",
-      "After using agent_browser_web_search, cite result URLs in the final answer when web evidence informed the answer.",
-    ],
+    promptGuidelines: WEB_SEARCH_TOOL_PROMPT_GUIDELINES,
     parameters: AgentBrowserWebSearchHostParams,
     async execute(
       _toolCallId: string,
@@ -1105,72 +1219,7 @@ export function createAgentBrowserWebSearchTool(
       _onUpdate?: AgentToolUpdateCallback<WebSearchToolDetails>,
       ctx?: ExtensionContext,
     ) {
-      const context = ctx;
-      const requestedProvider: WebSearchProviderParam = params.provider ?? "auto";
-      const query = params.query.trim();
-      const count = Math.min(
-        Math.max(params.count ?? DEFAULT_SEARCH_RESULT_COUNT, 1),
-        MAX_SEARCH_RESULT_COUNT,
-      );
-      const offset = Math.max(params.offset ?? 0, 0);
-      const executionParams: WebSearchExecutionParams = {
-        country: params.country,
-        count,
-        freshness: params.freshness,
-        offset,
-        query,
-        safesearch: params.safesearch,
-        searchLang: params.search_lang,
-        searchType: params.search_type ?? "auto",
-      };
-      const runtimeConfigState =
-        context && options.loadConfigState ? await options.loadConfigState(context) : configState;
-      if (signal?.aborted) throw signal.reason ?? new Error("Web search cancelled");
-      if (runtimeConfigState.errors.length > 0) {
-        throw new Error(
-          `agent_browser_web_search config is invalid: ${runtimeConfigState.errors.join("; ")}`,
-        );
-      }
-      if (!runtimeConfigState.webSearchEnabled) {
-        throw new Error("agent_browser_web_search is disabled by pi-agent-browser-native config.");
-      }
-      if (!query) throw new Error("query must not be blank");
-      const resolved = await resolvePreferredWebSearchCredential(runtimeConfigState, {
-        provider: requestedProvider,
-        signal,
-      });
-      if (signal?.aborted) throw signal.reason ?? new Error("Web search cancelled");
-      if (!resolved) throw new Error(buildMissingCredentialError(requestedProvider));
-      const adapter = getWebSearchProviderAdapter(resolved.provider);
-      const request = adapter.buildRequest(executionParams);
-      const data = await requestGate.run(signal, () =>
-        adapter.fetchJson(request, resolved.credential.value, signal),
-      );
-      if (signal?.aborted) throw signal.reason ?? new Error("Web search cancelled");
-      const normalized = adapter.normalizeResponse(data, executionParams);
-      const details: WebSearchToolDetails = {
-        provider: adapter.provider,
-        query,
-        returnedQuery: normalized.returnedQuery,
-        count,
-        offset,
-        ...normalized.extraDetails,
-        fetchedAt: new Date().toISOString(),
-        results: normalized.results,
-      };
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: formatSearchResults(
-              adapter.provider,
-              normalized.returnedQuery,
-              normalized.results,
-            ),
-          },
-        ],
-        details,
-      };
+      return executeAgentBrowserWebSearch(runtime, params, signal, ctx);
     },
   };
 }

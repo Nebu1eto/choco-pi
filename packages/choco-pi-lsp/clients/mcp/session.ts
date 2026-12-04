@@ -43,9 +43,9 @@ export function getMcpSessionContext(): Promise<McpSessionContext> {
     };
     resolvedRuntime = context.runtime;
     return context;
-  })().catch((err: RuntimeValue) => {
+  })().catch((cause: unknown) => {
     contextPromise = undefined;
-    throw err;
+    throw cause;
   });
   return contextPromise;
 }
@@ -81,7 +81,7 @@ export async function runSessionStart(cwd: string): Promise<SessionStartOutcome>
   await handleSessionStart({
     ctxCwd: cwd,
     startupModeOverride: "full",
-    getFlag: host.getFlag,
+    getFlag: (flag) => host.getFlag(flag),
     notify: noop,
     dbg: noop,
     log: noop,
@@ -97,8 +97,10 @@ export async function runSessionStart(cwd: string): Promise<SessionStartOutcome>
     goClient: ctx.clients.goClient,
     rustClient: ctx.clients.rustClient,
     ensureTool: async (name: string) => (await import("../installer/index.ts")).ensureTool(name),
-    cleanStaleTsBuildInfo: () => [],
-    resetDispatchBaselines: (cwdArg?: string) => resetDispatchBaselines(cwdArg ?? cwd),
+    cleanStaleTsBuildInfo: () => Promise.resolve([]),
+    resetDispatchBaselines: (cwdArg?: string) => {
+      resetDispatchBaselines(cwdArg ?? cwd);
+    },
     resetLSPService,
   });
 
@@ -139,37 +141,33 @@ const TURN_END_DELIVERY_MAX = 8;
 
 const TURN_END_QUEUE_WAIT_MS = 5_000;
 
-interface QueueItem<T> {
-  work: () => Promise<T>;
-  resolve: (value: T) => void;
+interface QueueItem {
+  run: () => Promise<void>;
   reject: (error: RuntimeValue) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 class TurnEndQueue {
   private running = false;
-  private pending: QueueItem<unknown>[] = [];
+  private readonly pending: QueueItem[] = [];
 
   enqueue<T>(work: () => Promise<T>, waitMs = TURN_END_QUEUE_WAIT_MS): Promise<T> {
     if (this.pending.length >= 1) {
       return Promise.reject(new Error("turn_end queue is busy"));
     }
     return new Promise<T>((resolve, reject) => {
-      const item: QueueItem<T> = {
-        work,
-        resolve,
+      const item: QueueItem = {
+        run: () => work().then(resolve, reject),
         reject,
         timer: setTimeout(() => {
-          // SAFETY: The IPC parser or MCP response producer establishes this message shape before its optional fields are read.
-          const index = this.pending.indexOf(item as QueueItem<unknown>);
+          const index = this.pending.indexOf(item);
           if (index === -1) return;
           this.pending.splice(index, 1);
           reject(new Error("turn_end queue wait timed out"));
         }, waitMs),
       };
       item.timer.unref();
-      // SAFETY: The IPC parser or MCP response producer establishes this message shape before its optional fields are read.
-      this.pending.push(item as QueueItem<unknown>);
+      this.pending.push(item);
       this.drain();
     });
   }
@@ -180,13 +178,10 @@ class TurnEndQueue {
     if (!item) return;
     clearTimeout(item.timer);
     this.running = true;
-    void item
-      .work()
-      .then(item.resolve, item.reject)
-      .finally(() => {
-        this.running = false;
-        this.drain();
-      });
+    void item.run().finally(() => {
+      this.running = false;
+      this.drain();
+    });
   }
 
   reset(): void {
@@ -239,7 +234,7 @@ async function runTurnEndNow(
 
   await handleTurnEnd({
     ctxCwd: cwd,
-    getFlag: host.getFlag,
+    getFlag: (flag) => host.getFlag(flag),
     dbg: noop,
     runtime: ctx.runtime,
     cacheManager: ctx.cacheManager,
@@ -276,7 +271,7 @@ export function runTurnEnd(cwd: string, files: string[] = []): Promise<TurnEndOu
 }
 
 function hasTurnEndFindings(outcome: TurnEndOutcome): boolean {
-  return Boolean(outcome.turnEnd || outcome.tests);
+  return Boolean(outcome.turnEnd) || Boolean(outcome.tests);
 }
 
 function prunePendingTurnEndDeliveries(now = Date.now()): void {

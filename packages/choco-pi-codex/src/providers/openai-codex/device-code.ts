@@ -40,13 +40,23 @@ function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<vo
   });
 }
 
+function pollDeadline(expiresInSeconds: number | undefined): number {
+  return expiresInSeconds === undefined
+    ? Number.POSITIVE_INFINITY
+    : Date.now() + expiresInSeconds * 1000;
+}
+
+function slowedPollInterval(intervalSeconds: number | undefined, intervalMs: number): number {
+  if (intervalSeconds !== undefined && Number.isFinite(intervalSeconds) && intervalSeconds > 0) {
+    return Math.max(MINIMUM_INTERVAL_MS, Math.floor(intervalSeconds * 1000));
+  }
+  return Math.max(MINIMUM_INTERVAL_MS, intervalMs + SLOW_DOWN_INTERVAL_INCREMENT_MS);
+}
+
 export async function pollOAuthDeviceCodeFlow<T>(
   options: OAuthDeviceCodePollOptions<T>,
 ): Promise<T> {
-  const deadline =
-    options.expiresInSeconds === undefined
-      ? Number.POSITIVE_INFINITY
-      : Date.now() + options.expiresInSeconds * 1000;
+  const deadline = pollDeadline(options.expiresInSeconds);
   let intervalMs = Math.max(
     MINIMUM_INTERVAL_MS,
     Math.floor((options.intervalSeconds ?? DEFAULT_POLL_INTERVAL_SECONDS) * 1000),
@@ -68,12 +78,7 @@ export async function pollOAuthDeviceCodeFlow<T>(
     if (result.status === "failed") throw new Error(result.message);
     if (result.status === "slow_down") {
       slowDownResponses += 1;
-      intervalMs =
-        result.intervalSeconds !== undefined &&
-        Number.isFinite(result.intervalSeconds) &&
-        result.intervalSeconds > 0
-          ? Math.max(MINIMUM_INTERVAL_MS, Math.floor(result.intervalSeconds * 1000))
-          : Math.max(MINIMUM_INTERVAL_MS, intervalMs + SLOW_DOWN_INTERVAL_INCREMENT_MS);
+      intervalMs = slowedPollInterval(result.intervalSeconds, intervalMs);
     }
 
     const remainingMs = deadline - Date.now();

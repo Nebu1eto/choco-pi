@@ -532,71 +532,80 @@ function decodeExtensionUiRequest(value: BoundaryValue): PiExtensionUiRequestEve
   };
 }
 
+function decodeMessageUpdate(value: BoundaryValue): PiMessageUpdateEvent {
+  const rawAssistantEvent = isBoundaryRecord(value) ? value.assistantMessageEvent : undefined;
+  return {
+    type: "message_update",
+    assistantMessageEvent: decodeAssistantMessageEvent(rawAssistantEvent),
+  };
+}
+
+function decodeToolExecutionStart(value: BoundaryValue): PiToolExecutionStartEvent {
+  return {
+    type: "tool_execution_start",
+    toolCallId: stringField(value, "toolCallId"),
+    toolName: stringField(value, "toolName"),
+    args: isBoundaryRecord(value) ? value.args : undefined,
+  };
+}
+
+function decodeToolExecutionUpdate(value: BoundaryValue): PiToolExecutionUpdateEvent {
+  return {
+    type: "tool_execution_update",
+    toolCallId: stringField(value, "toolCallId"),
+    partialResult: isBoundaryRecord(value) ? value.partialResult : undefined,
+  };
+}
+
+function decodeToolExecutionEnd(value: BoundaryValue): PiToolExecutionEndEvent {
+  return {
+    type: "tool_execution_end",
+    toolCallId: stringField(value, "toolCallId"),
+    result: isBoundaryRecord(value) ? value.result : undefined,
+    isError: booleanField(value, "isError") ?? false,
+  };
+}
+
+function decodeAutoRetryStart(value: BoundaryValue): PiAutoRetryStartEvent {
+  return {
+    type: "auto_retry_start",
+    attempt: numberField(value, "attempt"),
+    maxAttempts: numberField(value, "maxAttempts"),
+    delayMs: numberField(value, "delayMs"),
+    errorMessage: stringField(value, "errorMessage"),
+  };
+}
+
+function decodeResponseEvent(value: BoundaryValue): PiResponseEvent {
+  return {
+    type: "response",
+    id: stringField(value, "id"),
+    command: stringField(value, "command"),
+    success: booleanField(value, "success"),
+    data: isBoundaryRecord(value) ? value.data : undefined,
+    error: stringField(value, "error"),
+  };
+}
+
+const PI_RPC_EVENT_DECODERS: ReadonlyMap<string, (value: BoundaryValue) => PiRpcEvent> = new Map<
+  string,
+  (value: BoundaryValue) => PiRpcEvent
+>([
+  ["message_update", decodeMessageUpdate],
+  ["tool_execution_start", decodeToolExecutionStart],
+  ["tool_execution_update", decodeToolExecutionUpdate],
+  ["tool_execution_end", decodeToolExecutionEnd],
+  ["extension_ui_request", decodeExtensionUiRequest],
+  ["auto_retry_start", decodeAutoRetryStart],
+  ["agent_end", (value) => ({ type: "agent_end", willRetry: booleanField(value, "willRetry") })],
+  ["response", decodeResponseEvent],
+]);
+
 export function decodePiRpcEvent(value: BoundaryValue): PiRpcEvent {
   const eventType = stringField(value, "type");
   if (eventType === undefined) return { type: "unknown_event", eventType: "", raw: value };
-
-  if (eventType === "message_update") {
-    const rawAssistantEvent = isBoundaryRecord(value) ? value.assistantMessageEvent : undefined;
-    return {
-      type: "message_update",
-      assistantMessageEvent: decodeAssistantMessageEvent(rawAssistantEvent),
-    };
-  }
-
-  if (eventType === "tool_execution_start") {
-    return {
-      type: "tool_execution_start",
-      toolCallId: stringField(value, "toolCallId"),
-      toolName: stringField(value, "toolName"),
-      args: isBoundaryRecord(value) ? value.args : undefined,
-    };
-  }
-
-  if (eventType === "tool_execution_update") {
-    return {
-      type: "tool_execution_update",
-      toolCallId: stringField(value, "toolCallId"),
-      partialResult: isBoundaryRecord(value) ? value.partialResult : undefined,
-    };
-  }
-
-  if (eventType === "tool_execution_end") {
-    return {
-      type: "tool_execution_end",
-      toolCallId: stringField(value, "toolCallId"),
-      result: isBoundaryRecord(value) ? value.result : undefined,
-      isError: booleanField(value, "isError") ?? false,
-    };
-  }
-
-  if (eventType === "extension_ui_request") return decodeExtensionUiRequest(value);
-
-  if (eventType === "auto_retry_start") {
-    return {
-      type: "auto_retry_start",
-      attempt: numberField(value, "attempt"),
-      maxAttempts: numberField(value, "maxAttempts"),
-      delayMs: numberField(value, "delayMs"),
-      errorMessage: stringField(value, "errorMessage"),
-    };
-  }
-
-  if (eventType === "agent_end") {
-    return { type: "agent_end", willRetry: booleanField(value, "willRetry") };
-  }
-
-  if (eventType === "response") {
-    return {
-      type: "response",
-      id: stringField(value, "id"),
-      command: stringField(value, "command"),
-      success: booleanField(value, "success"),
-      data: isBoundaryRecord(value) ? value.data : undefined,
-      error: stringField(value, "error"),
-    };
-  }
-
+  const decode = PI_RPC_EVENT_DECODERS.get(eventType);
+  if (decode) return decode(value);
   const lifecycle = decodeLifecycleEvent(eventType);
   return lifecycle ?? { type: "unknown_event", eventType, raw: value };
 }

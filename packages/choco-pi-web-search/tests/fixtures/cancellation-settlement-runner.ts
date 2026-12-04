@@ -8,6 +8,7 @@ import {
   SearchError,
   type SearchAdapter,
 } from "../../index.ts";
+import { settle } from "../test-support.ts";
 
 const unhandled: unknown[] = [];
 process.on("unhandledRejection", (reason) => {
@@ -23,10 +24,11 @@ const adapter: SearchAdapter = {
   transport: "fixture",
   capabilities: { actions: ["search"] },
   availability: () => ({ status: "available" }),
-  execute: async () => {
-    controller.abort();
-    throw new SearchError("cancelled", "adapter rejected after synchronous cancellation");
-  },
+  execute: () =>
+    settle(() => {
+      controller.abort();
+      throw new SearchError("cancelled", "adapter rejected after synchronous cancellation");
+    }),
 };
 registerSearchAdapter(scope, adapter);
 

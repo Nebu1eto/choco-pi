@@ -1,12 +1,13 @@
 import { oneOf, opt } from "@earendil-works/pi-schema";
 import { normalizeTierModel } from "./model-tiers.ts";
-import type {
-  AgentConfig,
-  IsolationMode,
-  JoinMode,
-  ModelProvenance,
-  ModelSource,
-  ThinkingLevel,
+import {
+  isThinkingLevel,
+  type AgentConfig,
+  type IsolationMode,
+  type JoinMode,
+  type ModelProvenance,
+  type ModelSource,
+  type ThinkingLevel,
 } from "./types.ts";
 
 let requireExplicitModel = true;
@@ -77,55 +78,98 @@ interface ResolveOptions {
   worktreeAllowed?: boolean;
 }
 
-export function resolveAgentInvocationConfig(
+type ModelResolution = Pick<
+  ResolvedAgentInvocationConfig,
+  | "modelInput"
+  | "modelFromParams"
+  | "modelSource"
+  | "callerOverridesRoleModel"
+  | "overriddenCallerFields"
+  | "thinking"
+>;
+
+type RunBudgetResolution = Pick<
+  ResolvedAgentInvocationConfig,
+  "maxTurns" | "timeoutMs" | "maxToolCalls" | "maxTokens" | "idleTimeoutMs"
+>;
+
+type ExecutionModeResolution = Pick<
+  ResolvedAgentInvocationConfig,
+  "inheritContext" | "runInBackground" | "isolated"
+>;
+
+type RuntimeToggleResolution = Pick<ResolvedAgentInvocationConfig, "fastMode" | "daybreak">;
+
+function resolveIsolation(
   agentConfig: AgentConfig | undefined,
   params: AgentInvocationParams,
-  opts?: ResolveOptions,
-): ResolvedAgentInvocationConfig {
+  opts: ResolveOptions | undefined,
+): IsolationMode | undefined {
   const requested = agentConfig?.isolation ?? params.isolation;
-  const isolation =
-    requested === "worktree" && opts?.worktreeAllowed !== false ? "worktree" : undefined;
+  return requested === "worktree" && opts?.worktreeAllowed !== false ? "worktree" : undefined;
+}
 
+function modelSourceFor(
+  locked: boolean,
+  modelInput: string | undefined,
+  params: AgentInvocationParams,
+): ModelInputSource {
+  if (modelInput == null) return "inherit";
+  if (locked) return "pin";
+  if (params.model != null) return "caller";
+  return "default";
+}
+
+function overriddenCallerFieldsFor(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+): OverriddenCallerField[] {
+  if (agentConfig?.modelLocked !== true) return [];
+  const fields: OverriddenCallerField[] = [];
+  if (params.model != null && params.model !== agentConfig.model) fields.push("model");
+  if (params.thinking != null && params.thinking !== agentConfig.thinking) fields.push("thinking");
+  return fields;
+}
+
+function resolveModelChoice(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+): ModelResolution {
   const locked = agentConfig?.modelLocked === true;
   const requestedThinking = locked
     ? agentConfig?.thinking
     : (params.thinking ?? agentConfig?.thinking);
-  // SAFETY: Pi accepts the advertised "off" level at runtime although ThinkingLevel omits it.
-  const thinking = (
-    requestedThinking === "off" ||
-    requestedThinking === "minimal" ||
-    requestedThinking === "low" ||
-    requestedThinking === "medium" ||
-    requestedThinking === "high" ||
-    requestedThinking === "xhigh" ||
-    requestedThinking === "max"
-      ? requestedThinking
-      : undefined
-  ) as ThinkingLevel | undefined;
-
   const modelInput = locked ? agentConfig?.model : (params.model ?? agentConfig?.model);
-  let modelSource: ModelInputSource = "default";
-  if (modelInput == null) modelSource = "inherit";
-  else if (locked) modelSource = "pin";
-  else if (params.model != null) modelSource = "caller";
-  const overriddenCallerFields: OverriddenCallerField[] = [];
-  if (locked && params.model != null && params.model !== agentConfig?.model)
-    overriddenCallerFields.push("model");
-  if (locked && params.thinking != null && params.thinking !== agentConfig?.thinking)
-    overriddenCallerFields.push("thinking");
-
+  const modelSource = modelSourceFor(locked, modelInput, params);
   return {
     modelInput,
     modelFromParams: modelSource === "caller",
     modelSource,
     callerOverridesRoleModel: modelSource === "caller" && params.model !== agentConfig?.model,
-    overriddenCallerFields,
-    thinking,
+    overriddenCallerFields: overriddenCallerFieldsFor(agentConfig, params),
+    thinking: isThinkingLevel(requestedThinking) ? requestedThinking : undefined,
+  };
+}
+
+function resolveRunBudgets(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+): RunBudgetResolution {
+  return {
     maxTurns: agentConfig?.maxTurns ?? params.max_turns,
     timeoutMs: params.timeout_ms,
     maxToolCalls: params.max_tool_calls,
     maxTokens: params.max_tokens,
     idleTimeoutMs: params.idle_timeout_ms,
+  };
+}
+
+function resolveExecutionMode(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+  opts: ResolveOptions | undefined,
+): ExecutionModeResolution {
+  return {
     inheritContext: agentConfig?.inheritContext ?? params.inherit_context ?? false,
     runInBackground:
       agentConfig?.runInBackground ??
@@ -133,8 +177,30 @@ export function resolveAgentInvocationConfig(
       opts?.defaultRunInBackground ??
       false,
     isolated: agentConfig?.isolated ?? params.isolated ?? false,
+  };
+}
+
+function resolveRuntimeToggles(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+): RuntimeToggleResolution {
+  return {
     fastMode: params.fast_mode ?? agentConfig?.fastMode,
     daybreak: params.daybreak ?? agentConfig?.daybreak,
+  };
+}
+
+export function resolveAgentInvocationConfig(
+  agentConfig: AgentConfig | undefined,
+  params: AgentInvocationParams,
+  opts?: ResolveOptions,
+): ResolvedAgentInvocationConfig {
+  const isolation = resolveIsolation(agentConfig, params, opts);
+  return {
+    ...resolveModelChoice(agentConfig, params),
+    ...resolveRunBudgets(agentConfig, params),
+    ...resolveExecutionMode(agentConfig, params, opts),
+    ...resolveRuntimeToggles(agentConfig, params),
     isolation,
   };
 }

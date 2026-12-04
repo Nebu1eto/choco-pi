@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { getDaybreakBridge } from "../../../profile/extensions/lib/daybreak-state.ts";
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import { runAgent, type RunOptions } from "../src/agent-runner.ts";
@@ -16,6 +17,7 @@ import { createNestedSubagentTools, type NestedToolContext } from "../src/nested
 import { executeFocusedDaybreak } from "../src/ui/focus-mode.ts";
 import { focusedAgentRuntime } from "../src/ui/focused-runtime.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const model: Model<Api> = {
   id: "gpt-daybreak-test",
@@ -157,17 +159,17 @@ test("manager snapshots parent, mutates queued bootstrap, and preserves resume u
     runAgent(_ctx, _type, _prompt, options) {
       runs.push(options);
       return new Promise((resolve) => {
-        settlements.push(() =>
+        settlements.push(() => {
           resolve({
             responseText: "done",
             session: fixture.session,
             aborted: false,
             steered: false,
-          }),
-        );
+          });
+        });
       });
     },
-    resumeAgent: async () => ({ text: "resumed" }),
+    resumeAgent: () => promiseFrom(() => ({ text: "resumed" })),
   };
   const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
   try {
@@ -208,42 +210,67 @@ test("manager snapshots parent, mutates queued bootstrap, and preserves resume u
   }
 });
 
+type SdkFixture = Awaited<ReturnType<typeof createSdkFixture>>;
+
+function spawnDaybreakFamily(manager: AgentManager, fixture: SdkFixture) {
+  const spawn = (prompt: string, parentAgentId?: string) => {
+    const options: Parameters<AgentManager["spawn"]>[4] = {
+      description: prompt,
+      isBackground: true,
+      isolated: true,
+    };
+    if (parentAgentId !== undefined) options.parentAgentId = parentAgentId;
+    return manager.spawn(fixture.pi, fixture.ctx, "implementer", prompt, options);
+  };
+  const parent = spawn("parent");
+  const child = spawn("child", parent);
+  const grandchild = spawn("grandchild", child);
+  const sibling = spawn("sibling");
+  return { parent, child, grandchild, sibling };
+}
+
+async function nestedDaybreakTool(context: NestedToolContext): Promise<ToolDefinition> {
+  const tool = (await createNestedSubagentTools(context)).find(
+    (candidate) => candidate.name === "set_subagent_daybreak",
+  );
+  assert.ok(tool);
+  return tool;
+}
+
+async function enableDaybreak(
+  fixture: SdkFixture,
+  tool: ToolDefinition,
+  id: string,
+): Promise<string> {
+  const result = await tool.execute(
+    "call",
+    { agent_id: id, enabled: true },
+    undefined,
+    undefined,
+    fixture.session.extensionRunner.createToolContext("call", undefined),
+  );
+  const first = result.content[0];
+  return first?.type === "text" ? first.text : "";
+}
+
 test("nested Daybreak permits owned descendants but rejects siblings, ancestors, and self", async () => {
   const fixture = await createSdkFixture(model);
   const runner: AgentManagerRunner = {
-    runAgent: async () => ({
-      responseText: "done",
-      session: fixture.session,
-      aborted: false,
-      steered: false,
-    }),
-    resumeAgent: async () => ({ text: "unused" }),
+    runAgent: () =>
+      promiseFrom(() => ({
+        responseText: "done",
+        session: fixture.session,
+        aborted: false,
+        steered: false,
+      })),
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
   };
   const manager = new AgentManager(undefined, 4, undefined, undefined, runner);
   try {
-    const parent = manager.spawn(fixture.pi, fixture.ctx, "implementer", "parent", {
-      description: "parent",
-      isBackground: true,
-      isolated: true,
-    });
-    const child = manager.spawn(fixture.pi, fixture.ctx, "implementer", "child", {
-      description: "child",
-      isBackground: true,
-      isolated: true,
-      parentAgentId: parent,
-    });
-    const grandchild = manager.spawn(fixture.pi, fixture.ctx, "implementer", "grandchild", {
-      description: "grandchild",
-      isBackground: true,
-      isolated: true,
-      parentAgentId: child,
-    });
-    const sibling = manager.spawn(fixture.pi, fixture.ctx, "implementer", "sibling", {
-      description: "sibling",
-      isBackground: true,
-      isolated: true,
-    });
-    await Promise.all(manager.listAgents().map((record) => record.promise));
+    const { parent, child, grandchild, sibling } = spawnDaybreakFamily(manager, fixture);
+    await Promise.all(
+      manager.listAgents().flatMap((record) => (record.promise ? [record.promise] : [])),
+    );
     const context: NestedToolContext = {
       manager,
       pi: fixture.pi,
@@ -253,43 +280,15 @@ test("nested Daybreak permits owned descendants but rejects siblings, ancestors,
       allowedSubagents: "all",
       configCwd: process.cwd(),
     };
-    const tool = (await createNestedSubagentTools(context)).find(
-      (candidate) => candidate.name === "set_subagent_daybreak",
-    );
-    assert.ok(tool);
-    const execute = (id: string) =>
-      tool.execute(
-        "call",
-        { agent_id: id, enabled: true },
-        undefined,
-        undefined,
-        fixture.session.extensionRunner.createToolContext("call", undefined),
-      );
-    await execute(grandchild);
+    const tool = await nestedDaybreakTool(context);
+    await enableDaybreak(fixture, tool, grandchild);
     assert.equal(manager.getRecord(grandchild)?.daybreakRequested, true);
     for (const deniedId of [sibling, parent]) {
-      const denied = await execute(deniedId);
-      assert.match(
-        denied.content[0]?.type === "text" ? denied.content[0].text : "",
-        /not found or not owned/,
-      );
+      assert.match(await enableDaybreak(fixture, tool, deniedId), /not found or not owned/);
       assert.equal(manager.getRecord(deniedId)?.daybreakRequested, false);
     }
-    const childTool = (await createNestedSubagentTools({ ...context, parentAgentId: child })).find(
-      (candidate) => candidate.name === "set_subagent_daybreak",
-    );
-    assert.ok(childTool);
-    const ancestor = await childTool.execute(
-      "call",
-      { agent_id: parent, enabled: true },
-      undefined,
-      undefined,
-      fixture.session.extensionRunner.createToolContext("call", undefined),
-    );
-    assert.match(
-      ancestor.content[0]?.type === "text" ? ancestor.content[0].text : "",
-      /not found or not owned/,
-    );
+    const childTool = await nestedDaybreakTool({ ...context, parentAgentId: child });
+    assert.match(await enableDaybreak(fixture, childTool, parent), /not found or not owned/);
     assert.equal(manager.getRecord(parent)?.daybreakRequested, false);
   } finally {
     manager.dispose();
@@ -313,7 +312,7 @@ test("focused isolated Daybreak persists child-only controls and gates stale gra
         steered: false,
       });
     },
-    resumeAgent: async () => ({ text: "unused" }),
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
   };
   const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
   const parent = getDaybreakBridge().register({

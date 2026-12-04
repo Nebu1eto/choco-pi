@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { ContentBlock } from "@agentclientprotocol/sdk";
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import { promptToPiMessage } from "../src/acp/translate/prompt.ts";
 
 test("promptToPiMessage: concatenates text and resource links", () => {

@@ -18,8 +18,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(sessionId: string): PiAcpSession | undefined {
@@ -61,26 +61,30 @@ class ConfigurableProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return this.models;
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve(this.models);
   }
 
-  async getState(): Promise<PiState> {
-    return this.state;
+  getState(): Promise<PiState> {
+    return Promise.resolve(this.state);
   }
 
-  async setModel(provider: string, modelId: string): Promise<void> {
+  setModel(provider: string, modelId: string): Promise<void> {
     this.setModelCalls.push({ provider, modelId });
     this.state.model = { provider, id: modelId };
+
+    return Promise.resolve();
   }
 
-  async setThinkingLevel(level: PiThinkingLevel): Promise<void> {
+  setThinkingLevel(level: PiThinkingLevel): Promise<void> {
     this.thinkingLevels.push(level);
     this.state.thinkingLevel = level;
+
+    return Promise.resolve();
   }
 }
 

@@ -129,7 +129,7 @@ const B_HUNK = hunk("h-b", 1, [" one", "+two"]);
 test("findings render from recorded agents with candidates, claim outcomes, may-be-outdated, and unrecorded runs", async () => {
   const scratch = await fixtures();
   try {
-    const h = harness({
+    const h = await harness({
       scratchDir: scratch,
       readRecords,
       changeTimes: new Map<string, number | null>([
@@ -199,7 +199,7 @@ test("a further edit after the review marks its findings may-be-outdated", async
       ["src/a.ts", REVIEWED_MS - 1],
       ["src/b.ts", REVIEWED_MS - 1],
     ]);
-    const h = harness({ scratchDir: scratch, readRecords, changeTimes: times });
+    const h = await harness({ scratchDir: scratch, readRecords, changeTimes: times });
     await h.fire("session_start", { reason: "startup" });
     await h.run("focus");
     const store = h.store();
@@ -213,7 +213,7 @@ test("a further edit after the review marks its findings may-be-outdated", async
     assert.doesNotMatch(h.body(), /may be outdated/);
     times.set("src/a.ts", REVIEWED_MS + 5_000);
     store.ready(2, [file("src/a.ts")]);
-    await until(() => /may be outdated/.test(h.body()), "outdated mark after the edit");
+    await until(() => h.body().includes("may be outdated"), "outdated mark after the edit");
     assert.match(h.body(), /finding F1 L4 \[CONFIRMED\] \(may be outdated\)\n\s+F1 invariant/);
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -224,7 +224,7 @@ test("review records are not read before the pane is used, then on refresh and s
   const scratch = await fixtures();
   try {
     const reader = counting(readRecords);
-    const h = harness({ scratchDir: scratch, readRecords: reader.reader });
+    const h = await harness({ scratchDir: scratch, readRecords: reader.reader });
     await h.fire("session_start", { reason: "startup" });
     await h.fire("tool_execution_end");
     await h.fire("turn_start");
@@ -256,7 +256,7 @@ test("unreadable review records are reported in the header and never thrown", as
   const scratch = await mkdtemp(join(tmpdir(), "diff-findings-"));
   try {
     await writeFile(join(scratch, "verdicts"), "not a directory", "utf8");
-    const h = harness({ scratchDir: scratch, readRecords });
+    const h = await harness({ scratchDir: scratch, readRecords });
     await h.fire("session_start", { reason: "startup" });
     await h.run("open");
     h.store().ready(1, []);

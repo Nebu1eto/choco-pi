@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, ProgramStatus, Terminal, TUI } from "@earendil-works/pi-tui";
 import { Input, StdinBuffer, TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
 import {
@@ -17,9 +17,11 @@ import {
   MOUSE_WINDOW_MS,
 } from "../profile/extensions/lib/mouse-escape-guard.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  plainTheme,
+} from "./helpers/host-fixtures.ts";
 
 const ESC = "\u001b";
 const WHEEL = `${ESC}[<65;10;5M`;
@@ -90,7 +92,7 @@ function uiFor(tui: TUI) {
       content: string[] | ((tui: TUI, theme: Theme) => Component) | undefined,
     ): void => {
       if (content !== undefined && !Array.isArray(content)) {
-        content(tui, reinterpretHostValue<Theme>({}));
+        content(tui, plainTheme());
       }
     },
   };
@@ -119,8 +121,12 @@ function harness(screen: "fullscreen" | "main", focus: "editor" | "pane", guarde
   });
   const stdin = new FakeStdin();
   const buffer = new StdinBuffer({ escapeTimeout: 10 });
-  buffer.on("data", (sequence) => terminal.input(sequence));
-  stdin.on("data", (chunk: string) => buffer.process(chunk));
+  buffer.on("data", (sequence) => {
+    terminal.input(sequence);
+  });
+  stdin.on("data", (chunk: string) => {
+    buffer.process(chunk);
+  });
   const installed = guarded
     ? installMouseEscapeGuard({ mode: "tui", ui: uiFor(tui) }, stdin)
     : undefined;
@@ -169,7 +175,7 @@ for (const screen of ["fullscreen", "main"] as const) {
         await splitWheelReport(h);
         const escIndex = h.parsed.indexOf(ESC);
         assert.ok(escIndex >= 0, "the stdin buffer flushed a bare ESC");
-        assert.deepEqual(h.parsed.slice(escIndex), [ESC, ...SPLIT_TAIL]);
+        assert.deepEqual(h.parsed.slice(escIndex), [ESC, ...Array.from(SPLIT_TAIL)]);
         assert.equal(h.escapes(), 0);
         assert.equal(h.editor.getValue(), "");
         const focused = focus === "pane" ? h.pane.inputs.filter((data) => data !== WHEEL) : [];
@@ -363,26 +369,19 @@ test("the guard stays off outside the TUI and without a replayable TUI", () => {
   assert.equal(stdin.listenerCount("data"), 0);
 });
 
-test("session start replaces the previous guard and shutdown removes it", () => {
+test("session start replaces the previous guard and shutdown removes it", async () => {
   const stdin = new FakeStdin();
-  const handlers = new Map<string, (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue>();
-  createMouseEscapeGuardExtension(stdin)(
-    reinterpretHostValue<ExtensionAPI>({
-      on: (event: string, handler: (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue) =>
-        handlers.set(event, handler),
-    }),
-  );
-  const start = handlers.get("session_start");
-  const shutdown = handlers.get("session_shutdown");
-  assert.ok(start && shutdown);
+  const fixture = await loadFixtureExtension(createMouseEscapeGuardExtension(stdin));
+  const start = fixture.handler("session_start");
+  const shutdown = fixture.handler("session_shutdown");
   const tui = new TuiMainScreen(new FakeTerminal(), false, undefined);
-  const ctx = { mode: "tui", ui: uiFor(tui) };
-  start({ type: "session_start" }, ctx);
-  start({ type: "session_start" }, ctx);
+  const ctx = makeExtensionContext({ mode: "tui", ui: makeExtensionUIContext(uiFor(tui)) });
+  await start({ type: "session_start" }, ctx);
+  await start({ type: "session_start" }, ctx);
   assert.equal(stdin.listenerCount("data"), 1);
-  shutdown({ type: "session_shutdown" }, ctx);
+  await shutdown({ type: "session_shutdown" }, ctx);
   assert.equal(stdin.listenerCount("data"), 0);
-  shutdown({ type: "session_shutdown" }, ctx);
+  await shutdown({ type: "session_shutdown" }, ctx);
   assert.equal(stdin.listenerCount("data"), 0);
 });
 

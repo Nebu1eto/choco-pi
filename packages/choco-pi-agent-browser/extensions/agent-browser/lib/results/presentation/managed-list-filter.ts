@@ -1,10 +1,12 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import {
   containsManagedSessionRestoreKey,
   isWrapperManagedSessionName,
 } from "../../managed-session-capabilities.ts";
-import { hasRuntimeType, isRecord } from "../../parsing.ts";
+import { hasRuntimeType, isRecord, isRuntimeArray } from "../../parsing.ts";
 
-function isWrapperManagedSessionListItem<Value>(item: Value): boolean {
+function isWrapperManagedSessionListItem(item: RuntimeValue): boolean {
   if (hasRuntimeType(item, "string")) return isWrapperManagedSessionName(item);
   if (!isRecord(item)) return false;
   return ["name", "session", "id"].some((key) =>
@@ -12,9 +14,9 @@ function isWrapperManagedSessionListItem<Value>(item: Value): boolean {
   );
 }
 
-function containsManagedStateCapability<Value>(value: Value): boolean {
+function containsManagedStateCapability(value: RuntimeValue): boolean {
   if (hasRuntimeType(value, "string")) return containsManagedSessionRestoreKey(value);
-  if (Array.isArray(value)) return value.some(containsManagedStateCapability);
+  if (isRuntimeArray(value)) return value.some(containsManagedStateCapability);
   return isRecord(value) && Object.values(value).some(containsManagedStateCapability);
 }
 
@@ -27,7 +29,7 @@ export function filterCallerOwnedStateListItems<Value>(items: Value[]): Value[] 
 }
 
 export function filterManagedSessionListRows<Value>(data: Value) {
-  if (!isRecord(data) || !Array.isArray(data.sessions)) return data;
+  if (!isRecord(data) || !isRuntimeArray(data.sessions)) return data;
   return { ...data, sessions: filterCallerOwnedSessionListItems(data.sessions) };
 }
 

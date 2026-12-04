@@ -32,7 +32,8 @@ const fableExhausted = (): UsageWindow => window("Fable 7d", 100, NOW + 3 * DAY,
 const sessionAt = (percent: number): UsageWindow => window("5h", percent, NOW + 2 * HOUR);
 
 function reading(...windows: UsageWindow[]) {
-  return async (): Promise<ProviderUsageSnapshot | undefined> => ({ observedAt: NOW, windows });
+  return (): Promise<ProviderUsageSnapshot | undefined> =>
+    Promise.resolve({ observedAt: NOW, windows });
 }
 
 function quota(modelId: string): UsageLimitClassification {
@@ -120,7 +121,7 @@ test("a scoped window of unknown coverage closes only the model whose request fa
   const policy = createUsageLimitPolicy({
     owner: "unknown-scope",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => NOW,
   });
@@ -137,13 +138,14 @@ test("a Fable closure widens to the account once an account-wide window is exhau
   const policy = createUsageLimitPolicy({
     owner: "scope-widen",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
-    usageSnapshot: async () => ({
-      observedAt: clock,
-      windows: [sessionAt(100), fableExhausted()],
-    }),
+    usageSnapshot: () =>
+      Promise.resolve({
+        observedAt: clock,
+        windows: [sessionAt(100), fableExhausted()],
+      }),
   });
   policy.closeProvider("anthropic", "acct", NOW + DAY, FABLE_SCOPE);
   clock += MIN;
@@ -158,7 +160,7 @@ test("a Fable closure blocks only Fable and Mythos models", () => {
   const policy = createUsageLimitPolicy({
     owner: "fable-closure",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => NOW,
   });
@@ -215,10 +217,10 @@ test("re-checks judge each closure by the windows of its own scope", async () =>
   const policy = createUsageLimitPolicy({
     owner: "scope-recheck",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
-    usageSnapshot: async () => ({ observedAt: clock, windows }),
+    usageSnapshot: () => Promise.resolve({ observedAt: clock, windows }),
   });
   policy.closeProvider("anthropic", "acct", NOW + DAY);
   policy.closeProvider("anthropic", "acct", NOW + DAY, FABLE_SCOPE);
@@ -243,10 +245,10 @@ test("re-checks judge each closure by the windows of its own scope", async () =>
   const fresh = createUsageLimitPolicy({
     owner: "scope-recheck-unrecorded",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
-    usageSnapshot: async () => ({ observedAt: clock, windows }),
+    usageSnapshot: () => Promise.resolve({ observedAt: clock, windows }),
   });
   assert.equal((await fresh.recheck("anthropic", "acct", NOW, "claude-sonnet-5-5")).open, true);
   const fable = await fresh.recheck("anthropic", "acct", NOW, "claude-mythos-5-2");
@@ -259,7 +261,7 @@ test("a success on Opus reopens the account but not the Fable closure", () => {
   const policy = createUsageLimitPolicy({
     owner: "scope-reopen",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
   });
@@ -306,10 +308,10 @@ test("a widened Fable closure keeps Fable closed after the account-wide window r
   const policy = createUsageLimitPolicy({
     owner: "scope-widen-reset",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
-    usageSnapshot: async () => ({ observedAt: clock, windows }),
+    usageSnapshot: () => Promise.resolve({ observedAt: clock, windows }),
   });
   policy.closeProvider("anthropic", "acct", NOW + DAY, FABLE_SCOPE);
   clock += MIN;
@@ -333,10 +335,10 @@ test("without live usage data a limit closes only the failed model, never the ac
   const policy = createUsageLimitPolicy({
     owner: "no-usage-data",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => NOW,
-    usageSnapshot: async () => undefined,
+    usageSnapshot: () => Promise.resolve(undefined),
   });
   const result = await policy.corroborate(quota("claude-fable-5-2"));
   assert.equal(result.evidence, "unavailable");
@@ -360,7 +362,7 @@ test("a success during an in-flight re-check is not undone by the older reading"
   const policy = createUsageLimitPolicy({
     owner: "recheck-race",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
     usageSnapshot: () =>

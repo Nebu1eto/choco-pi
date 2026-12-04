@@ -1,4 +1,4 @@
-import type { RetryPolicy, Usage } from "@earendil-works/pi-ai";
+import type { Api, Model, RetryPolicy, Usage } from "@earendil-works/pi-ai";
 import type {
   ExtensionContext,
   ExtensionHandler,
@@ -86,7 +86,7 @@ interface CompactionRun {
   readonly event: SessionBeforeCompactEvent;
   readonly preparation: SessionBeforeCompactEvent["preparation"];
   readonly customInstructions: string | undefined;
-  readonly model: NonNullable<ExtensionContext["model"]>;
+  readonly model: Model<Api>;
   readonly modelRegistry: ExtensionContext["modelRegistry"];
   readonly thinkingLevel: ExtensionContext["thinkingLevel"];
   readonly retry: RetryPolicy | undefined;
@@ -142,10 +142,12 @@ function snapshotRun(
 ): CompactionRun | OpaqueRefusal | undefined {
   const state = readState();
   const owner = resolveOwner(ctx, state.codexCompaction);
-  const model = ctx.model;
-  if (owner !== "local" || !model) {
+  const current = ctx.model;
+  if (owner !== "local" || !current) {
     return undefined;
   }
+  const model = ctx.modelRegistry.find(current.provider, current.id);
+  if (model === undefined) return undefined;
   const generation = state.generation;
   const sessionId = readSessionId(ctx);
   const opaque = opaqueCheckpointOf(event.branchEntries);
@@ -259,7 +261,7 @@ function buildCompaction(
 
 interface TwoPassRequest {
   readonly modelRegistry: ExtensionContext["modelRegistry"];
-  readonly model: NonNullable<ExtensionContext["model"]>;
+  readonly model: Model<Api>;
   readonly budget: ModelBudget;
   readonly maxTokens: number;
   readonly signal: AbortSignal;

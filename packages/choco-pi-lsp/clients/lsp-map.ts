@@ -6,7 +6,7 @@ import { collectUntrackedIgnoredIds } from "./git-tracked-ignore.ts";
 import { normalizeMapKey, toProjectRelativePath } from "./path-utils.ts";
 import { canonicalSourceTwin } from "./source-filter.ts";
 import { buildOrUpdateGraph } from "./review-graph/service.ts";
-import type { ReviewGraph } from "./review-graph/types.ts";
+import type { ReviewGraph, ReviewGraphNode } from "./review-graph/types.ts";
 import { detectFileRole } from "./file-role.ts";
 
 type DegreesForResultContract = {
@@ -55,157 +55,205 @@ interface MutableFileEntry {
   symbolCount: number;
 }
 
-export function aggregateGraphToFiles(
-  graph: ReviewGraph,
-  options?: AggregateOptions,
-): AggregatedFileGraph {
-  const maxNodes = Math.max(1, options?.maxNodes ?? DEFAULT_MAX_MAP_NODES);
+interface GraphFileCensus {
+  externalCount: number;
+  testFileIds: Set<string>;
+  allFileIds: Set<string>;
+  isTestById: Map<string, boolean>;
+}
 
-  const files = new Map<string, MutableFileEntry>();
-  let externalCount = 0;
-  const testFileIds = new Set<string>();
-
-  const nodeToFile = new Map<string, string>();
-
-  const isTestById = new Map<string, boolean>();
-  function isTestFile(id: string, filePath: string): boolean {
-    let isTest = isTestById.get(id);
-    if (isTest === undefined) {
-      isTest = detectFileRole(filePath) === "test";
-      isTestById.set(id, isTest);
-    }
-    return isTest;
+function isTestFileCached(isTestById: Map<string, boolean>, id: string, filePath: string): boolean {
+  let isTest = isTestById.get(id);
+  if (isTest === undefined) {
+    isTest = detectFileRole(filePath) === "test";
+    isTestById.set(id, isTest);
   }
+  return isTest;
+}
 
-  const allFileIds = new Set<string>();
+function takeFileCensus(graph: ReviewGraph): GraphFileCensus {
+  const census: GraphFileCensus = {
+    externalCount: 0,
+    testFileIds: new Set(),
+    allFileIds: new Set(),
+    isTestById: new Map(),
+  };
   for (const node of graph.nodes.values()) {
     if (node.kind === "external") {
-      externalCount += 1;
+      census.externalCount += 1;
       continue;
     }
-    if ((node.kind !== "file" && node.kind !== "symbol") || !node.filePath) {
-      continue;
-    }
+    if ((node.kind !== "file" && node.kind !== "symbol") || !node.filePath) continue;
     const id = normalizeMapKey(node.filePath);
-    if (isTestFile(id, node.filePath)) {
-      testFileIds.add(id);
-      continue;
-    }
-    allFileIds.add(id);
+    if (isTestFileCached(census.isTestById, id, node.filePath)) census.testFileIds.add(id);
+    else census.allFileIds.add(id);
   }
+  return census;
+}
 
-  const compiledExtensions = new Set([".js", ".jsx", ".mjs", ".cjs"]);
-  const excludeIds = options?.excludeIds;
+const COMPILED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs"]);
+
+function compiledTwinSources(
+  allFileIds: Set<string>,
+  excludeIds: ReadonlySet<string> | undefined,
+): Map<string, string> {
   const canonicalOf = new Map<string, string>();
   for (const id of allFileIds) {
-    if (!compiledExtensions.has(path.extname(id).toLowerCase())) continue;
+    if (!COMPILED_EXTENSIONS.has(path.extname(id).toLowerCase())) continue;
     const canonical = canonicalSourceTwin(id, allFileIds, excludeIds);
     if (canonical !== id) canonicalOf.set(id, canonical);
   }
-  const compiledTwinCount = canonicalOf.size;
+  return canonicalOf;
+}
 
-  const droppedIgnoredIds = new Set<string>();
-  if (excludeIds) {
-    for (const id of allFileIds) {
-      if (excludeIds.has(id) && !canonicalOf.has(id)) {
-        droppedIgnoredIds.add(id);
-      }
-    }
+function droppedIgnoredFiles(
+  allFileIds: Set<string>,
+  excludeIds: ReadonlySet<string> | undefined,
+  canonicalOf: Map<string, string>,
+): Set<string> {
+  const dropped = new Set<string>();
+  if (!excludeIds) return dropped;
+  for (const id of allFileIds) {
+    if (excludeIds.has(id) && !canonicalOf.has(id)) dropped.add(id);
   }
-  const ignoredFileCount = droppedIgnoredIds.size;
+  return dropped;
+}
 
+interface LocatedSymbol {
+  id: string;
+  symbolName: string;
+  key: string;
+  raw: string;
+  canonical: string;
+}
+
+function locateSymbolNode(
+  node: ReviewGraphNode,
+  canonicalOf: Map<string, string>,
+): LocatedSymbol | undefined {
+  if (node.kind !== "symbol" || !node.filePath || !node.symbolName) return undefined;
+  const raw = normalizeMapKey(node.filePath);
+  return {
+    id: node.id,
+    symbolName: node.symbolName,
+    key: `${node.symbolName}\u0000${node.symbolKind ?? ""}`,
+    raw,
+    canonical: canonicalOf.get(raw) ?? raw,
+  };
+}
+
+type NestedIdIndex = Map<string, Map<string, string[]>>;
+
+function pushNestedId(index: NestedIdIndex, outer: string, inner: string, id: string): void {
+  const byInner = index.get(outer) ?? new Map<string, string[]>();
+  const ids = byInner.get(inner) ?? [];
+  ids.push(id);
+  byInner.set(inner, ids);
+  index.set(outer, byInner);
+}
+
+interface SourceSymbolIndex {
+  byKey: NestedIdIndex;
+  byName: NestedIdIndex;
+}
+
+function twinSourceSymbol(
+  twin: LocatedSymbol,
+  sources: SourceSymbolIndex,
+  occurrencesByFile: Map<string, Map<string, number>>,
+): string | undefined {
+  const exactSourceIds = sources.byKey.get(twin.canonical)?.get(twin.key) ?? [];
+  const nameSourceIds = sources.byName.get(twin.canonical)?.get(twin.symbolName) ?? [];
+  const matchedExactly = exactSourceIds.length > 0;
+  const uniqueNameIds = nameSourceIds.length === 1 ? nameSourceIds : [];
+  const sourceIds = matchedExactly ? exactSourceIds : uniqueNameIds;
+  const occurrenceKey = matchedExactly ? twin.key : twin.symbolName;
+  const occurrences = occurrencesByFile.get(twin.raw) ?? new Map<string, number>();
+  const occurrence = occurrences.get(occurrenceKey) ?? 0;
+  occurrences.set(occurrenceKey, occurrence + 1);
+  occurrencesByFile.set(twin.raw, occurrences);
+  return sourceIds[occurrence];
+}
+
+function mapLogicalSymbols(
+  graph: ReviewGraph,
+  canonicalOf: Map<string, string>,
+): Map<string, string> {
   const logicalSymbolByNode = new Map<string, string>();
-  const sourceSymbolsByFile = new Map<string, Map<string, string[]>>();
-  const sourceSymbolsByName = new Map<string, Map<string, string[]>>();
+  const sources: SourceSymbolIndex = { byKey: new Map(), byName: new Map() };
+  const twins: LocatedSymbol[] = [];
   for (const node of graph.nodes.values()) {
-    if (node.kind !== "symbol" || !node.filePath || !node.symbolName) continue;
-    const raw = normalizeMapKey(node.filePath);
-    const canonical = canonicalOf.get(raw) ?? raw;
-    if (raw !== canonical) continue;
-    const key = `${node.symbolName}\u0000${node.symbolKind ?? ""}`;
-    const byName = sourceSymbolsByFile.get(canonical) ?? new Map<string, string[]>();
-    const ids = byName.get(key) ?? [];
-    ids.push(node.id);
-    byName.set(key, ids);
-    sourceSymbolsByFile.set(canonical, byName);
-    const bySymbolName = sourceSymbolsByName.get(canonical) ?? new Map<string, string[]>();
-    const nameIds = bySymbolName.get(node.symbolName) ?? [];
-    nameIds.push(node.id);
-    bySymbolName.set(node.symbolName, nameIds);
-    sourceSymbolsByName.set(canonical, bySymbolName);
-    logicalSymbolByNode.set(node.id, node.id);
-  }
-  const twinOccurrencesByFile = new Map<string, Map<string, number>>();
-  for (const node of graph.nodes.values()) {
-    if (node.kind !== "symbol" || !node.filePath || !node.symbolName) continue;
-    const raw = normalizeMapKey(node.filePath);
-    const canonical = canonicalOf.get(raw) ?? raw;
-    if (raw === canonical) continue;
-    const key = `${node.symbolName}\u0000${node.symbolKind ?? ""}`;
-    const exactSourceIds = sourceSymbolsByFile.get(canonical)?.get(key) ?? [];
-    const nameSourceIds = sourceSymbolsByName.get(canonical)?.get(node.symbolName) ?? [];
-    const sourceIds =
-      exactSourceIds.length > 0 ? exactSourceIds : nameSourceIds.length === 1 ? nameSourceIds : [];
-    const occurrenceKey = exactSourceIds.length > 0 ? key : node.symbolName;
-    const occurrences = twinOccurrencesByFile.get(raw) ?? new Map<string, number>();
-    const occurrence = occurrences.get(occurrenceKey) ?? 0;
-    occurrences.set(occurrenceKey, occurrence + 1);
-    twinOccurrencesByFile.set(raw, occurrences);
-    const logical = sourceIds[occurrence];
-    if (logical) {
-      logicalSymbolByNode.set(node.id, logical);
-    } else {
-      logicalSymbolByNode.set(node.id, node.id);
-    }
-  }
-  const countedLogicalSymbols = new Set<string>();
-
-  for (const node of graph.nodes.values()) {
-    if (node.kind === "external") continue;
-    if (node.kind === "file" && node.filePath) {
-      const raw = normalizeMapKey(node.filePath);
-      if (isTestById.get(raw)) continue;
-      if (droppedIgnoredIds.has(raw)) continue;
-      const id = canonicalOf.get(raw) ?? raw;
-      nodeToFile.set(node.id, id);
-      const existing = files.get(id);
-      if (existing) {
-        if (raw === id) {
-          existing.language = node.language || existing.language;
-        } else if (!existing.language) {
-          existing.language = node.language || "";
-        }
-      } else {
-        files.set(id, { id, path: id, language: node.language || "", symbolCount: 0 });
-      }
+    const located = locateSymbolNode(node, canonicalOf);
+    if (!located) continue;
+    if (located.raw !== located.canonical) {
+      twins.push(located);
       continue;
     }
-    if (node.kind === "symbol" && node.filePath) {
-      const raw = normalizeMapKey(node.filePath);
-      if (isTestById.get(raw)) continue;
-      if (droppedIgnoredIds.has(raw)) continue;
-      const id = canonicalOf.get(raw) ?? raw;
-      nodeToFile.set(node.id, id);
-      const logicalId = logicalSymbolByNode.get(node.id) ?? node.id;
-      const existing = files.get(id);
-      if (existing) {
-        if (!countedLogicalSymbols.has(logicalId)) {
-          existing.symbolCount += 1;
-          countedLogicalSymbols.add(logicalId);
-        }
-      } else {
-        files.set(id, {
-          id,
-          path: id,
-          language: node.language || "",
-          symbolCount: 1,
-        });
-        countedLogicalSymbols.add(logicalId);
-      }
-      continue;
-    }
+    pushNestedId(sources.byKey, located.canonical, located.key, located.id);
+    pushNestedId(sources.byName, located.canonical, located.symbolName, located.id);
+    logicalSymbolByNode.set(located.id, located.id);
   }
+  const occurrencesByFile = new Map<string, Map<string, number>>();
+  for (const twin of twins) {
+    const logical = twinSourceSymbol(twin, sources, occurrencesByFile);
+    if (logical) logicalSymbolByNode.set(twin.id, logical);
+    else logicalSymbolByNode.set(twin.id, twin.id);
+  }
+  return logicalSymbolByNode;
+}
 
+interface FileAggregation {
+  readonly isTestById: Map<string, boolean>;
+  readonly canonicalOf: Map<string, string>;
+  readonly droppedIgnoredIds: Set<string>;
+  readonly logicalSymbolByNode: Map<string, string>;
+  readonly files: Map<string, MutableFileEntry>;
+  readonly nodeToFile: Map<string, string>;
+  readonly countedLogicalSymbols: Set<string>;
+}
+
+function registerFileNode(
+  aggregation: FileAggregation,
+  node: ReviewGraphNode,
+  raw: string,
+  id: string,
+): void {
+  const existing = aggregation.files.get(id);
+  if (!existing) {
+    aggregation.files.set(id, { id, path: id, language: node.language || "", symbolCount: 0 });
+    return;
+  }
+  if (raw === id) existing.language = node.language || existing.language;
+  else if (!existing.language) existing.language = node.language || "";
+}
+
+function registerSymbolNode(aggregation: FileAggregation, node: ReviewGraphNode, id: string): void {
+  const logicalId = aggregation.logicalSymbolByNode.get(node.id) ?? node.id;
+  const existing = aggregation.files.get(id);
+  if (!existing) {
+    aggregation.files.set(id, { id, path: id, language: node.language || "", symbolCount: 1 });
+    aggregation.countedLogicalSymbols.add(logicalId);
+    return;
+  }
+  if (aggregation.countedLogicalSymbols.has(logicalId)) return;
+  existing.symbolCount += 1;
+  aggregation.countedLogicalSymbols.add(logicalId);
+}
+
+function collectFileEntries(graph: ReviewGraph, aggregation: FileAggregation): void {
+  for (const node of graph.nodes.values()) {
+    if ((node.kind !== "file" && node.kind !== "symbol") || !node.filePath) continue;
+    const raw = normalizeMapKey(node.filePath);
+    if (aggregation.isTestById.get(raw) || aggregation.droppedIgnoredIds.has(raw)) continue;
+    const id = aggregation.canonicalOf.get(raw) ?? raw;
+    aggregation.nodeToFile.set(node.id, id);
+    if (node.kind === "file") registerFileNode(aggregation, node, raw, id);
+    else registerSymbolNode(aggregation, node, id);
+  }
+}
+
+function fileEdgeWeights(graph: ReviewGraph, aggregation: FileAggregation): Map<string, number> {
+  const { nodeToFile, logicalSymbolByNode } = aggregation;
   const edgeWeights = new Map<string, number>();
   const seenLogicalEdges = new Set<string>();
   for (const edge of graph.edges) {
@@ -220,70 +268,111 @@ export function aggregateGraphToFiles(
     const key = `${fromFile}\u0000${toFile}`;
     edgeWeights.set(key, (edgeWeights.get(key) ?? 0) + 1);
   }
+  return edgeWeights;
+}
 
-  function buildEdgeList(keepIds: Set<string> | undefined): FileMapEdge[] {
-    const out: FileMapEdge[] = [];
-    for (const [key, weight] of edgeWeights) {
-      const sep = key.indexOf("\u0000");
-      const from = key.slice(0, sep);
-      const to = key.slice(sep + 1);
-      if (keepIds && (!keepIds.has(from) || !keepIds.has(to))) continue;
-      out.push({ from, to, weight });
+function buildEdgeList(
+  edgeWeights: Map<string, number>,
+  keepIds: Set<string> | undefined,
+): FileMapEdge[] {
+  const out: FileMapEdge[] = [];
+  for (const [key, weight] of edgeWeights) {
+    const sep = key.indexOf("\u0000");
+    const from = key.slice(0, sep);
+    const to = key.slice(sep + 1);
+    if (keepIds && (!keepIds.has(from) || !keepIds.has(to))) continue;
+    out.push({ from, to, weight });
+  }
+  return out;
+}
+
+function addNeighbor(neighbors: Map<string, Set<string>>, key: string, neighbor: string): void {
+  if (!neighbors.has(key)) neighbors.set(key, new Set());
+  neighbors.get(key)?.add(neighbor);
+}
+
+function degreesFor(edges: FileMapEdge[]): DegreesForResultContract {
+  const inNeighbors = new Map<string, Set<string>>();
+  const outNeighbors = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    addNeighbor(outNeighbors, edge.from, edge.to);
+    addNeighbor(inNeighbors, edge.to, edge.from);
+  }
+  return { inNeighbors, outNeighbors };
+}
+
+function mostConnectedFileIds(
+  fileIds: string[],
+  edgeWeights: Map<string, number>,
+  maxNodes: number,
+): Set<string> {
+  const { inNeighbors, outNeighbors } = degreesFor(buildEdgeList(edgeWeights, undefined));
+  const degree = (id: string) =>
+    (inNeighbors.get(id)?.size ?? 0) + (outNeighbors.get(id)?.size ?? 0);
+  const ranked = fileIds.sort((a, b) => {
+    const degA = degree(a);
+    const degB = degree(b);
+    if (degA !== degB) return degB - degA;
+    return a.localeCompare(b);
+  });
+  return new Set(ranked.slice(0, maxNodes));
+}
+
+function expandDependents(
+  inNeighbors: Map<string, Set<string>>,
+  frontier: string[],
+  visited: Set<string>,
+): string[] {
+  const next: string[] = [];
+  for (const id of frontier) {
+    for (const dependent of inNeighbors.get(id) ?? []) {
+      if (visited.has(dependent)) continue;
+      visited.add(dependent);
+      next.push(dependent);
     }
-    return out;
   }
+  return next;
+}
 
-  function degreesFor(edges: FileMapEdge[]): DegreesForResultContract {
-    const inNeighbors = new Map<string, Set<string>>();
-    const outNeighbors = new Map<string, Set<string>>();
-    for (const edge of edges) {
-      if (!outNeighbors.has(edge.from)) outNeighbors.set(edge.from, new Set());
-      outNeighbors.get(edge.from)?.add(edge.to);
-      if (!inNeighbors.has(edge.to)) inNeighbors.set(edge.to, new Set());
-      inNeighbors.get(edge.to)?.add(edge.from);
-    }
+function countTransitiveDependents(inNeighbors: Map<string, Set<string>>, seed: string): number {
+  const visited = new Set<string>([seed]);
+  let frontier = [seed];
+  while (frontier.length > 0) frontier = expandDependents(inNeighbors, frontier, visited);
+  visited.delete(seed);
+  return visited.size;
+}
 
-    return { inNeighbors, outNeighbors };
-  }
+export function aggregateGraphToFiles(
+  graph: ReviewGraph,
+  options?: AggregateOptions,
+): AggregatedFileGraph {
+  const maxNodes = Math.max(1, options?.maxNodes ?? DEFAULT_MAX_MAP_NODES);
+  const excludeIds = options?.excludeIds;
+  const census = takeFileCensus(graph);
+  const canonicalOf = compiledTwinSources(census.allFileIds, excludeIds);
+  const droppedIgnoredIds = droppedIgnoredFiles(census.allFileIds, excludeIds, canonicalOf);
+  const aggregation: FileAggregation = {
+    isTestById: census.isTestById,
+    canonicalOf,
+    droppedIgnoredIds,
+    logicalSymbolByNode: mapLogicalSymbols(graph, canonicalOf),
+    files: new Map(),
+    nodeToFile: new Map(),
+    countedLogicalSymbols: new Set(),
+  };
+  collectFileEntries(graph, aggregation);
+  const edgeWeights = fileEdgeWeights(graph, aggregation);
 
-  let keepIds: Set<string> | undefined;
-  let truncated = false;
-  if (files.size > maxNodes) {
-    const fullEdges = buildEdgeList(undefined);
-    const { inNeighbors, outNeighbors } = degreesFor(fullEdges);
-    const ranked = [...files.keys()].sort((a, b) => {
-      const degA = (inNeighbors.get(a)?.size ?? 0) + (outNeighbors.get(a)?.size ?? 0);
-      const degB = (inNeighbors.get(b)?.size ?? 0) + (outNeighbors.get(b)?.size ?? 0);
-      if (degA !== degB) return degB - degA;
-      return a.localeCompare(b);
-    });
-    keepIds = new Set(ranked.slice(0, maxNodes));
-    truncated = true;
-  }
-
-  const finalEdges = buildEdgeList(keepIds);
+  const { files } = aggregation;
+  const truncated = files.size > maxNodes;
+  const keepIds = truncated
+    ? mostConnectedFileIds([...files.keys()], edgeWeights, maxNodes)
+    : undefined;
+  const finalEdges = buildEdgeList(edgeWeights, keepIds);
   const { inNeighbors, outNeighbors } = degreesFor(finalEdges);
 
-  function transitiveDependents(seed: string): number {
-    const visited = new Set<string>([seed]);
-    let frontier = [seed];
-    while (frontier.length > 0) {
-      const next: string[] = [];
-      for (const id of frontier) {
-        for (const dependent of inNeighbors.get(id) ?? []) {
-          if (visited.has(dependent)) continue;
-          visited.add(dependent);
-          next.push(dependent);
-        }
-      }
-      frontier = next;
-    }
-    visited.delete(seed);
-    return visited.size;
-  }
-
-  const keptEntries = [...files.values()].filter((entry) => !keepIds || keepIds.has(entry.id));
-  const nodes: FileMapNode[] = keptEntries
+  const nodes: FileMapNode[] = [...files.values()]
+    .filter((entry) => !keepIds || keepIds.has(entry.id))
     .map((entry) => ({
       id: entry.id,
       path: entry.path,
@@ -291,17 +380,17 @@ export function aggregateGraphToFiles(
       symbolCount: entry.symbolCount,
       outDegree: outNeighbors.get(entry.id)?.size ?? 0,
       inDegree: inNeighbors.get(entry.id)?.size ?? 0,
-      dependents: transitiveDependents(entry.id),
+      dependents: countTransitiveDependents(inNeighbors, entry.id),
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
 
   return {
     nodes,
     edges: finalEdges,
-    externalCount,
-    testFileCount: testFileIds.size,
-    compiledTwinCount,
-    ignoredFileCount,
+    externalCount: census.externalCount,
+    testFileCount: census.testFileIds.size,
+    compiledTwinCount: canonicalOf.size,
+    ignoredFileCount: droppedIgnoredIds.size,
     truncated,
   };
 }
@@ -344,6 +433,103 @@ function seededPosition(id: string, width: number, height: number): SeededPositi
   };
 }
 
+interface LayoutBody {
+  x: number;
+  y: number;
+  dx: number;
+  dy: number;
+}
+
+type LayoutBodies = Map<string, LayoutBody>;
+
+function initialLayoutBodies(ids: string[], width: number, height: number): LayoutBodies {
+  const pos: LayoutBodies = new Map();
+  for (const id of ids) {
+    const seed = seededPosition(id, width, height);
+    pos.set(id, { x: seed.x, y: seed.y, dx: 0, dy: 0 });
+  }
+  const only = ids.length === 1 ? pos.get(ids[0]) : undefined;
+  if (only) {
+    only.x = width / 2;
+    only.y = height / 2;
+  }
+  return pos;
+}
+
+function pushApart(a: LayoutBody, b: LayoutBody, k: number): void {
+  let dx = a.x - b.x;
+  let dy = a.y - b.y;
+  let distSq = dx * dx + dy * dy;
+  if (distSq < 0.0001) {
+    dx = 0.1;
+    dy = 0.1;
+    distSq = 0.02;
+  }
+  const dist = Math.sqrt(distSq);
+  const force = (k * k) / dist;
+  const fx = (dx / dist) * force;
+  const fy = (dy / dist) * force;
+  a.dx += fx;
+  a.dy += fy;
+  b.dx -= fx;
+  b.dy -= fy;
+}
+
+function applyRepulsion(ids: string[], pos: LayoutBodies, k: number): void {
+  for (let i = 0; i < ids.length; i += 1) {
+    const a = pos.get(ids[i]);
+    if (!a) continue;
+    for (let j = i + 1; j < ids.length; j += 1) {
+      const b = pos.get(ids[j]);
+      if (b) pushApart(a, b, k);
+    }
+  }
+}
+
+function applyAttraction(
+  edges: readonly { from: string; to: string; weight: number }[],
+  pos: LayoutBodies,
+  k: number,
+): void {
+  for (const edge of edges) {
+    const a = pos.get(edge.from);
+    const b = pos.get(edge.to);
+    if (!a || !b) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.max(0.01, Math.sqrt(dx * dx + dy * dy));
+    const weightFactor = Math.min(4, 1 + Math.log2(edge.weight + 1));
+    const force = ((dist * dist) / k) * weightFactor * ATTRACTION_SCALE;
+    const fx = (dx / dist) * force;
+    const fy = (dy / dist) * force;
+    a.dx += fx;
+    a.dy += fy;
+    b.dx -= fx;
+    b.dy -= fy;
+  }
+}
+
+interface LayoutFrame {
+  width: number;
+  height: number;
+}
+
+function moveBody(p: LayoutBody, temperature: number, frame: LayoutFrame): void {
+  const dispLen = Math.max(0.0001, Math.sqrt(p.dx * p.dx + p.dy * p.dy));
+  const capped = Math.min(dispLen, temperature);
+  p.x += (p.dx / dispLen) * capped;
+  p.y += (p.dy / dispLen) * capped;
+  p.x = Math.min(frame.width - LAYOUT_MARGIN, Math.max(LAYOUT_MARGIN, p.x));
+  p.y = Math.min(frame.height - LAYOUT_MARGIN, Math.max(LAYOUT_MARGIN, p.y));
+}
+
+function bodiesOf(ids: string[], pos: LayoutBodies): LayoutBody[] {
+  return ids.flatMap((id) => {
+    const body = pos.get(id);
+    return body ? [body] : [];
+  });
+}
+
 export function computeLayout(
   nodes: readonly { id: string }[],
   edges: readonly { from: string; to: string; weight: number }[],
@@ -355,93 +541,25 @@ export function computeLayout(
   if (nodes.length === 0) return [];
 
   const ids = nodes.map((n) => n.id);
-  const pos = new Map<string, { x: number; y: number; dx: number; dy: number }>();
-  for (const id of ids) {
-    const seed = seededPosition(id, width, height);
-    pos.set(id, { x: seed.x, y: seed.y, dx: 0, dy: 0 });
-  }
-  if (ids.length === 1) {
-    const only = pos.get(ids[0]);
-    if (only) {
-      only.x = width / 2;
-      only.y = height / 2;
-    }
-  }
-
+  const pos = initialLayoutBodies(ids, width, height);
   const relevantEdges = edges.filter((e) => pos.has(e.from) && pos.has(e.to) && e.from !== e.to);
-  const area = width * height;
-  const k = Math.sqrt(area / Math.max(1, ids.length));
+  const k = Math.sqrt((width * height) / Math.max(1, ids.length));
   const center = { x: width / 2, y: height / 2 };
+  const frame: LayoutFrame = { width, height };
 
   for (let iter = 0; iter < iterations; iter += 1) {
-    for (const id of ids) {
-      const p = pos.get(id);
-      if (p) {
-        p.dx = 0;
-        p.dy = 0;
-      }
+    for (const p of bodiesOf(ids, pos)) {
+      p.dx = 0;
+      p.dy = 0;
     }
-
-    for (let i = 0; i < ids.length; i += 1) {
-      const a = pos.get(ids[i]);
-      if (!a) continue;
-      for (let j = i + 1; j < ids.length; j += 1) {
-        const b = pos.get(ids[j]);
-        if (!b) continue;
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        let distSq = dx * dx + dy * dy;
-        if (distSq < 0.0001) {
-          dx = 0.1;
-          dy = 0.1;
-          distSq = 0.02;
-        }
-        const dist = Math.sqrt(distSq);
-        const force = (k * k) / dist;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        a.dx += fx;
-        a.dy += fy;
-        b.dx -= fx;
-        b.dy -= fy;
-      }
-    }
-
-    for (const edge of relevantEdges) {
-      const a = pos.get(edge.from);
-      const b = pos.get(edge.to);
-      if (!a || !b) continue;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.max(0.01, Math.sqrt(dx * dx + dy * dy));
-      const weightFactor = Math.min(4, 1 + Math.log2(edge.weight + 1));
-      const force = ((dist * dist) / k) * weightFactor * ATTRACTION_SCALE;
-      const fx = (dx / dist) * force;
-      const fy = (dy / dist) * force;
-      a.dx += fx;
-      a.dy += fy;
-      b.dx -= fx;
-      b.dy -= fy;
-    }
-
-    for (const id of ids) {
-      const p = pos.get(id);
-      if (!p) continue;
+    applyRepulsion(ids, pos, k);
+    applyAttraction(relevantEdges, pos, k);
+    for (const p of bodiesOf(ids, pos)) {
       p.dx += (center.x - p.x) * GRAVITY_STRENGTH;
       p.dy += (center.y - p.y) * GRAVITY_STRENGTH;
     }
-
     const temperature = Math.max(0.5, width * 0.05 * (1 - iter / iterations));
-    for (const id of ids) {
-      const p = pos.get(id);
-      if (!p) continue;
-      const dispLen = Math.max(0.0001, Math.sqrt(p.dx * p.dx + p.dy * p.dy));
-      const capped = Math.min(dispLen, temperature);
-      p.x += (p.dx / dispLen) * capped;
-      p.y += (p.dy / dispLen) * capped;
-      p.x = Math.min(width - LAYOUT_MARGIN, Math.max(LAYOUT_MARGIN, p.x));
-      p.y = Math.min(height - LAYOUT_MARGIN, Math.max(LAYOUT_MARGIN, p.y));
-    }
+    for (const p of bodiesOf(ids, pos)) moveBody(p, temperature, frame);
   }
 
   return nodes.map((n) => {
@@ -478,17 +596,7 @@ function escapeJsonForScriptTag(json: string): string {
   return json.replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
 }
 
-export function renderMapHtml(payload: LensMapPayload): string {
-  const json = escapeJsonForScriptTag(JSON.stringify(payload));
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" />
-<title>choco-pi-lsp project map</title>
-<style>
-  :root {
+const MAP_STYLESHEET = `  :root {
     color-scheme: light;
     --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "Inter", "Helvetica Neue", Arial, sans-serif;
     --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
@@ -552,52 +660,9 @@ export function renderMapHtml(payload: LensMapPayload): string {
   #detail-close { position: absolute; top: 8px; right: 10px; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 0.95rem; }
   #detail-close:hover { color: var(--fg); }
   #empty-note { padding: 40px 20px; color: var(--muted); }
-  noscript { display: block; padding: 20px; color: var(--muted); }
-</style>
-</head>
-<body>
-<noscript>This project map needs JavaScript to render the interactive graph.</noscript>
-<header>
-  <h1>choco-pi-lsp project map</h1>
-  <div class="stats">
-    <span><strong id="stat-files">-</strong> files</span>
-    <span><strong id="stat-edges">-</strong> edges</span>
-    <span><strong id="stat-external">-</strong> external deps (excluded)</span>
-    <span id="stat-testfiles-wrap" hidden><strong id="stat-testfiles">-</strong> test files (excluded)</span>
-    <span id="stat-twins-wrap" hidden><strong id="stat-twins">-</strong> compiled twins (merged into sources)</span>
-    <span id="stat-ignored-wrap" hidden><strong id="stat-ignored">-</strong> gitignored files (excluded)</span>
-    <span>generated <strong id="stat-generated">-</strong></span>
-    <span id="stat-project"></span>
-  </div>
-  <p id="truncation-note" hidden></p>
-</header>
-<div id="stage">
-  <div id="controls">
-    <input id="search-input" type="search" placeholder="search files" autocomplete="off" spellcheck="false" aria-label="Search files" />
-    <label id="weight-label">min edge weight
-      <input id="weight-slider" type="range" min="1" max="1" step="1" value="1" />
-      <span id="weight-value">1</span> (<span id="visible-edges">0</span> edges)
-    </label>
-    <button id="trace-toggle" type="button" aria-pressed="false">trace path</button>
-    <span id="help-note">hover: neighbors &middot; click: select + details &middot; shift+click a 2nd node (or arm &quot;trace path&quot;, then click another node): trace their connection &middot; Esc or background click: clear</span>
-  </div>
-  <svg id="graph-svg" xmlns="http://www.w3.org/2000/svg"></svg>
-  <div id="detail-panel" hidden>
-    <button id="detail-close" type="button" aria-label="Close">&times;</button>
-    <h2>File</h2>
-    <p id="trace-status" hidden></p>
-    <span id="detail-path"></span>
-    <dl>
-      <dt>Symbols</dt><dd id="detail-symbols"></dd>
-      <dt>In-degree</dt><dd id="detail-in"></dd>
-      <dt>Out-degree</dt><dd id="detail-out"></dd>
-      <dt>Dependents</dt><dd id="detail-dependents"></dd>
-    </dl>
-  </div>
-</div>
-<script type="application/json" id="lens-map-payload">${json}</script>
-<script>
-(function () {
+  noscript { display: block; padding: 20px; color: var(--muted); }`;
+
+const MAP_CLIENT_SCRIPT = `(function () {
   "use strict";
   var payloadEl = document.getElementById("lens-map-payload");
   var payload = JSON.parse(payloadEl.textContent || "{}");
@@ -1001,7 +1066,64 @@ export function renderMapHtml(payload: LensMapPayload): string {
   }, { passive: false });
   applyTransform();
   recomputeVisibility();
-})();
+})();`;
+
+export function renderMapHtml(payload: LensMapPayload): string {
+  const json = escapeJsonForScriptTag(JSON.stringify(payload));
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<title>choco-pi-lsp project map</title>
+<style>
+${MAP_STYLESHEET}
+</style>
+</head>
+<body>
+<noscript>This project map needs JavaScript to render the interactive graph.</noscript>
+<header>
+  <h1>choco-pi-lsp project map</h1>
+  <div class="stats">
+    <span><strong id="stat-files">-</strong> files</span>
+    <span><strong id="stat-edges">-</strong> edges</span>
+    <span><strong id="stat-external">-</strong> external deps (excluded)</span>
+    <span id="stat-testfiles-wrap" hidden><strong id="stat-testfiles">-</strong> test files (excluded)</span>
+    <span id="stat-twins-wrap" hidden><strong id="stat-twins">-</strong> compiled twins (merged into sources)</span>
+    <span id="stat-ignored-wrap" hidden><strong id="stat-ignored">-</strong> gitignored files (excluded)</span>
+    <span>generated <strong id="stat-generated">-</strong></span>
+    <span id="stat-project"></span>
+  </div>
+  <p id="truncation-note" hidden></p>
+</header>
+<div id="stage">
+  <div id="controls">
+    <input id="search-input" type="search" placeholder="search files" autocomplete="off" spellcheck="false" aria-label="Search files" />
+    <label id="weight-label">min edge weight
+      <input id="weight-slider" type="range" min="1" max="1" step="1" value="1" />
+      <span id="weight-value">1</span> (<span id="visible-edges">0</span> edges)
+    </label>
+    <button id="trace-toggle" type="button" aria-pressed="false">trace path</button>
+    <span id="help-note">hover: neighbors &middot; click: select + details &middot; shift+click a 2nd node (or arm &quot;trace path&quot;, then click another node): trace their connection &middot; Esc or background click: clear</span>
+  </div>
+  <svg id="graph-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div id="detail-panel" hidden>
+    <button id="detail-close" type="button" aria-label="Close">&times;</button>
+    <h2>File</h2>
+    <p id="trace-status" hidden></p>
+    <span id="detail-path"></span>
+    <dl>
+      <dt>Symbols</dt><dd id="detail-symbols"></dd>
+      <dt>In-degree</dt><dd id="detail-in"></dd>
+      <dt>Out-degree</dt><dd id="detail-out"></dd>
+      <dt>Dependents</dt><dd id="detail-dependents"></dd>
+    </dl>
+  </div>
+</div>
+<script type="application/json" id="lens-map-payload">${json}</script>
+<script>
+${MAP_CLIENT_SCRIPT}
 </script>
 </body>
 </html>

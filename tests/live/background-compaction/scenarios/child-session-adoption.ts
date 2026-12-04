@@ -44,8 +44,11 @@ function registerStep(pi: Parameters<ExtensionFactory>[0]): void {
       label: "harness child step",
       description: "Offline step",
       parameters: hostParams(obj({ label: str() }, { open: true })),
-      async execute(_id, params) {
-        return { content: [{ type: "text", text: stepResultText(params.label) }], details: {} };
+      execute(_id, params) {
+        return Promise.resolve({
+          content: [{ type: "text", text: stepResultText(params.label) }],
+          details: {},
+        });
       },
     }),
   );
@@ -70,8 +73,12 @@ function keepStepActive(pi: Parameters<ExtensionFactory>[0]): void {
 function childFactory(probe: ChildProbe): ExtensionFactory {
   return (pi) => {
     registerStep(pi);
-    pi.on("session_start", (_event, ctx) => childStarted(probe, ctx));
-    pi.on("before_agent_start", () => keepStepActive(pi));
+    pi.on("session_start", (_event, ctx) => {
+      childStarted(probe, ctx);
+    });
+    pi.on("before_agent_start", () => {
+      keepStepActive(pi);
+    });
     pi.on("before_provider_request", (event, ctx) => {
       const ref = probe.host.recorder.record("child-before-provider", {
         childId: ctx.sessionManager.getSessionId(),
@@ -114,7 +121,9 @@ function childOptions(
     readOnly: probe.index === 1,
     maxTurns: CHILD_CYCLES + 2,
     createResourceLoader: (loaderOptions) => childLoader(loaderOptions, probe),
-    onSessionCreated: (child) => sessionCreated(probe, child),
+    onSessionCreated: (child) => {
+      sessionCreated(probe, child);
+    },
     onCompaction: (info) => {
       probe.refs.push(
         probe.host.recorder.record("runner-onCompaction", { childIndex: probe.index, ...info }),

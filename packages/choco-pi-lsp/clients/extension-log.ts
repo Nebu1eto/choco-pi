@@ -1,8 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
-import { isObjectRecord, isString } from "./runtime-guards.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isFunction } from "@choco-pi/shared/runtime-values";
+import { isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import { isTestMode } from "./env-utils.ts";
 import { getGlobalPiLensDir } from "./file-utils.ts";
+import { readHostMember } from "./host-member.ts";
 import { getMaxLogSizeMB } from "./log-cleanup.ts";
 import { createNdjsonLogger } from "./ndjson-logger.ts";
 
@@ -98,14 +101,8 @@ const CONSOLE_METHODS = ["log", "info", "warn", "error", "debug", "trace", "dir"
 
 type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
 
-type RuntimeValue = object | string | number | boolean | bigint | symbol | null | undefined;
-type RuntimeFunction = (...args: RuntimeValue[]) => RuntimeValue;
+type RuntimeValue = LspBoundaryValue;
 type ConsoleFn = (...args: RuntimeValue[]) => void;
-
-function readRuntimeProperty<T extends object>(target: T, prop: PropertyKey): RuntimeValue {
-  // SAFETY: Proxy supplies a property key for this exact target; direct indexed access preserves
-  return target[prop as keyof T] as RuntimeValue;
-}
 
 let consoleGuardInstalled = false;
 const originalConsoleMethods = new Map<ConsoleMethod, ConsoleFn>();
@@ -115,9 +112,7 @@ let consoleCaptureStorage: AsyncLocalStorage<true> | undefined;
 
 function getConsoleCaptureStorage(): AsyncLocalStorage<true> | undefined {
   if (!consoleGuardInstalled) return undefined;
-  if (consoleCaptureStorage === undefined) {
-    consoleCaptureStorage = new AsyncLocalStorage<true>();
-  }
+  consoleCaptureStorage ??= new AsyncLocalStorage<true>();
   return consoleCaptureStorage;
 }
 
@@ -149,7 +144,7 @@ export function runInConsoleCaptureWindow<T>(fn: () => T): T {
 function inCaptureWindow<TArgs extends RuntimeValue[], TResult>(
   fn: (...args: TArgs) => TResult,
 ): (...args: TArgs) => TResult {
-  return function <TThis>(this: TThis, ...args: TArgs): TResult {
+  return function (this: LspBoundaryValue, ...args: TArgs): TResult {
     return runInConsoleCaptureWindow(() => fn.apply(this, args));
   };
 }
@@ -158,27 +153,20 @@ function isCaptureSeam(prop: PropertyKey): boolean {
   return prop === "on" || (isString(prop) && prop.startsWith("register"));
 }
 
-function wrapFunctionsInPlace<T extends RuntimeValue>(value: T): RuntimeValue {
-  if (value instanceof Function) {
-    // SAFETY: Function has been checked at runtime; the adapter forwards every argument and result.
-    return inCaptureWindow(value as RuntimeFunction);
-  }
+function wrapFunctionsInPlace(value: RuntimeValue): RuntimeValue {
+  if (isFunction(value)) return inCaptureWindow(value);
   if (value === null || !isObjectRecord(value) || Array.isArray(value)) return value;
   for (const key of Object.keys(value)) {
-    const propValue = readRuntimeProperty(value, key);
-    if (propValue instanceof Function) {
-      // SAFETY: Function has been checked at runtime; ConsoleFn only fixes the forwarding signature.
-      assignWrapped(value, key, propValue as ConsoleFn);
-    }
+    const propValue = value[key];
+    if (isFunction(propValue)) assignWrapped(value, key, propValue);
   }
   return value;
 }
 
-function assignWrapped<T extends object>(obj: T, key: string, fn: ConsoleFn): void {
+function assignWrapped(obj: Record<string, LspBoundaryValue>, key: string, fn: ConsoleFn): void {
   const wrapped = inCaptureWindow(fn);
   try {
-    // SAFETY: key comes from Object.keys(obj), and wrapped preserves the checked function member's
-    obj[key as keyof T] = wrapped as T[keyof T];
+    obj[key] = wrapped;
     return;
   } catch {}
   try {
@@ -191,21 +179,20 @@ function assignWrapped<T extends object>(obj: T, key: string, fn: ConsoleFn): vo
   } catch {}
 }
 
-export function withConsoleCaptureWindows<T extends object>(api: T): T {
+export function withConsoleCaptureWindows(api: ExtensionAPI): ExtensionAPI {
   const wrapperCache = new Map<PropertyKey, RuntimeValue>();
-  const proxy: T = new Proxy(api, {
+  const proxy: ExtensionAPI = new Proxy(api, {
     get(target, prop) {
       const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
-      if (descriptor && descriptor.writable === false && descriptor.configurable === false) {
-        return descriptor.value;
+      if (descriptor?.writable === false && descriptor.configurable === false) {
+        const frozenValue: LspBoundaryValue = descriptor.value;
+        return frozenValue;
       }
       const cached = wrapperCache.get(prop);
       if (cached !== undefined) return cached;
-      const value = readRuntimeProperty(target, prop);
-      if (!(value instanceof Function)) return value;
-      // SAFETY: Function has been checked at runtime; this signature models transparent forwarding.
-      const method = value as RuntimeFunction;
-      const keepProxy = <TResult>(result: TResult): TResult | T =>
+      const method = readHostMember(api, prop);
+      if (!isFunction(method)) return method;
+      const keepProxy = <TResult>(result: TResult): TResult | ExtensionAPI =>
         Object.is(result, target) ? proxy : result;
       const wrapper = isCaptureSeam(prop)
         ? (...args: RuntimeValue[]): RuntimeValue => {
@@ -213,10 +200,9 @@ export function withConsoleCaptureWindows<T extends object>(api: T): T {
             return keepProxy(method.apply(target, wrapped));
           }
         : (...args: RuntimeValue[]): RuntimeValue => {
-            const current = readRuntimeProperty(target, prop);
-            if (!(current instanceof Function)) return current;
-            // SAFETY: Function has been checked on every invocation so reassigned methods stay live.
-            return (current as RuntimeFunction).apply(target, args);
+            const current = readHostMember(api, prop);
+            if (!isFunction(current)) return current;
+            return current.apply(target, args);
           };
       wrapperCache.set(prop, wrapper);
       return wrapper;
@@ -225,7 +211,7 @@ export function withConsoleCaptureWindows<T extends object>(api: T): T {
   return proxy;
 }
 
-function formatConsoleArgs(args: RuntimeValue[]): string {
+function formatConsoleArgs(args: LspBoundaryValue[]): string {
   return args
     .map((arg) => {
       if (isString(arg)) return arg;
@@ -239,16 +225,19 @@ function formatConsoleArgs(args: RuntimeValue[]): string {
     .join(" ");
 }
 
+function consoleLogLevel(method: ConsoleMethod): "warn" | "error" | "debug" {
+  if (method === "warn") return "warn";
+  return method === "error" ? "error" : "debug";
+}
+
 export function installConsoleGuard(): boolean {
   if (consoleGuardInstalled) return false;
   if (isTestMode()) return false;
   if (process.env.CHOCO_PI_LSP_CONSOLE_GUARD === "0") return false;
   consoleGuardInstalled = true;
   for (const method of CONSOLE_METHODS) {
-    const original = console[method];
-    if (!(original instanceof Function)) continue;
-    // SAFETY: Every selected console member was checked as callable; the guard forwards all arguments.
-    const originalFn = original as ConsoleFn;
+    const originalFn: LspBoundaryValue = console[method];
+    if (!isFunction(originalFn)) continue;
     originalConsoleMethods.set(method, originalFn);
     const replacement: ConsoleFn = (...args: RuntimeValue[]): void => {
       if (!isConsoleCaptureActive()) {
@@ -257,7 +246,7 @@ export function installConsoleGuard(): boolean {
       }
       logExtension({
         subsystem: "console",
-        level: method === "warn" ? "warn" : method === "error" ? "error" : "debug",
+        level: consoleLogLevel(method),
         message: formatConsoleArgs(args),
         metadata: { method },
       });

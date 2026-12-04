@@ -1,6 +1,6 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
 import { isString, type LspBoundaryValue } from "./runtime-guards.ts";
-import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logLatency } from "./latency-logger.ts";
@@ -335,7 +335,7 @@ function isDriveAbsoluteAnyDrive(value: string): boolean {
 
 function isUncWindowsPath(value: string): boolean {
   return (
-    (value[0] === "\\" || value[0] === "/") &&
+    (value.startsWith("\\") || value.startsWith("/")) &&
     (value[1] === "\\" || value[1] === "/") &&
     value[2] !== "\\" &&
     value[2] !== "/"
@@ -348,7 +348,7 @@ function isFullyQualifiedWindowsPath(value: string): boolean {
 
 function isRootedWindowsPath(value: string): boolean {
   return (
-    (value[0] === "\\" || value[0] === "/") &&
+    (value.startsWith("\\") || value.startsWith("/")) &&
     driveLetter(value) === undefined &&
     !isUncWindowsPath(value)
   );
@@ -595,11 +595,7 @@ export function resetUtf8ConsoleCodePageStateForTests(): void {
 const EXIT_PIPE_IDLE_GRACE_MS = 100;
 const EXIT_PIPE_IDLE_MAX_WAIT_MS = 2000;
 
-export async function safeSpawnAsync(
-  command: string,
-  args: string[],
-  options?: SafeSpawnOptions,
-): Promise<SpawnResult> {
+function effectiveSpawnTimeout(options: SafeSpawnOptions | undefined): number {
   const configuredTimeout =
     options?.timeout !== undefined && Number.isFinite(options.timeout) && options.timeout >= 0
       ? options.timeout
@@ -608,388 +604,446 @@ export async function safeSpawnAsync(
     options?.deadlineAt !== undefined && Number.isFinite(options.deadlineAt)
       ? options.deadlineAt - Date.now()
       : Number.POSITIVE_INFINITY;
-  const timeout = Math.max(0, Math.min(configuredTimeout, deadlineRemaining));
-  const abortSignal =
-    options?.signal ?? (options?.ignoreAmbientSignal ? undefined : ambientAbortSignal);
+  return Math.max(0, Math.min(configuredTimeout, deadlineRemaining));
+}
 
-  return new Promise((resolve) => {
-    if (abortSignal?.aborted) {
-      const cause = new Error("Spawn aborted before start");
-      resolve({
-        stdout: "",
-        stderr: "",
-        status: null,
-        error: cause,
-        failure: "aborted",
-        spawnFailure: new SpawnFailureError("killed", cause.message, cause),
-      });
-      return;
-    }
-    if (timeout <= 0) {
-      const cause = new Error(`Process timed out after ${timeout}ms`);
-      resolve({
-        stdout: "",
-        stderr: "",
-        status: null,
-        error: cause,
-        failure: "timeout",
-        spawnFailure: new SpawnFailureError("timeout", cause.message, cause),
-      });
-      return;
-    }
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let aborted = false;
-    let killed = false;
-    let outputTruncated = false;
-    let resolved = false;
-    let pendingSpawnError: Error | undefined;
-    let escalationTimer: ReturnType<typeof setTimeout> | undefined;
-    let closed = false;
-    let rearmIdleGrace: (() => void) | undefined;
-    const maxOutputBytes =
-      options?.maxOutputBytes !== undefined &&
-      Number.isFinite(options.maxOutputBytes) &&
-      options.maxOutputBytes > 0
-        ? Math.floor(options.maxOutputBytes)
-        : undefined;
-    const appendOutput = (current: string, chunk: string | Buffer): string => {
-      const text = isString(chunk) ? chunk : chunk.toString();
-      if (maxOutputBytes === undefined) return current + text;
-      const used = Buffer.byteLength(stdout) + Buffer.byteLength(stderr);
-      const remaining = maxOutputBytes - used;
-      if (remaining <= 0) {
-        outputTruncated = true;
-        return current;
-      }
-      const bytes = Buffer.byteLength(text);
-      if (bytes <= remaining) return current + text;
-      outputTruncated = true;
-      return current + Buffer.from(text).subarray(0, remaining).toString();
+function preStartFailure(
+  abortSignal: AbortSignal | undefined,
+  timeout: number,
+): SpawnResult | undefined {
+  if (abortSignal?.aborted) {
+    const cause = new Error("Spawn aborted before start");
+    return {
+      stdout: "",
+      stderr: "",
+      status: null,
+      error: cause,
+      failure: "aborted",
+      spawnFailure: new SpawnFailureError("killed", cause.message, cause),
     };
+  }
+  if (timeout > 0) return undefined;
+  const cause = new Error(`Process timed out after ${timeout}ms`);
+  return {
+    stdout: "",
+    stderr: "",
+    status: null,
+    error: cause,
+    failure: "timeout",
+    spawnFailure: new SpawnFailureError("timeout", cause.message, cause),
+  };
+}
 
-    const isWindows = process.platform === "win32";
-    const spawnEnv = getSpawnEnvironment(options?.env);
-    const spawnCwd = isWindows
-      ? (resolveEffectiveWindowsCwd(options?.cwd, spawnEnv) ?? options?.cwd)
-      : options?.cwd;
-    let spawnCmd = command;
-    let spawnArgs = args;
-    let windowsVerbatimArguments = false;
-    let resolutionError: Error | undefined;
+function boundedOutputBytes(options: SafeSpawnOptions | undefined): number | undefined {
+  return options?.maxOutputBytes !== undefined &&
+    Number.isFinite(options.maxOutputBytes) &&
+    options.maxOutputBytes > 0
+    ? Math.floor(options.maxOutputBytes)
+    : undefined;
+}
 
-    if (isWindows) {
-      const resolved = resolveWindowsCommand(command, options?.cwd, spawnEnv);
-      if (!resolved) {
-        resolutionError = synthesizeEnoentError(command);
-      } else if (resolved.ext === ".cmd" || resolved.ext === ".bat") {
-        const unsafeValue = findCmdUnsafeValue(resolved.resolvedPath, args);
-        if (unsafeValue !== undefined) {
-          resolutionError = new Error(
-            `Refusing to spawn "${resolved.resolvedPath}" via cmd.exe: ` +
-              `${JSON.stringify(unsafeValue)} contains a character ("` +
-              `, %, !, or CR/LF) that cannot be safely escaped on a ` +
-              `cmd.exe /c command line (CWE-78, #817). Rename/quote the ` +
-              "value or invoke the tool without going through cmd.exe.",
-          );
-        } else {
-          spawnCmd = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\cmd.exe`;
-          spawnArgs = ["/d", "/s", "/c", buildWindowsShellCommand(resolved.resolvedPath, args)];
-          windowsVerbatimArguments = true;
-        }
-      } else {
-        ensureUtf8ConsoleCodePageOnce();
-        spawnCmd = resolved.resolvedPath;
-        spawnArgs = args;
-      }
-    }
+function resolvedWindowsSpawnPlan(
+  command: string,
+  args: string[],
+  cwd: string | undefined,
+  env: NodeJS.ProcessEnv,
+): WindowsSpawnPlan | Error {
+  const resolved = resolveWindowsCommand(command, cwd, env);
+  if (!resolved) return synthesizeEnoentError(command);
+  return windowsSpawnPlan(resolved, args);
+}
 
-    if (resolutionError) {
-      void classifySpawnFailure(resolutionError, {
-        command,
-        cwd: options?.cwd,
-      }).then((spawnFailure) =>
-        resolve({
-          stdout: "",
-          stderr: "",
-          status: null,
-          error: resolutionError,
-          failure: "spawn",
-          spawnFailure,
-        }),
-      );
-      return;
-    }
+function resolveWithClassifiedSpawnFailure(
+  resolve: (result: SpawnResult) => void,
+  cause: Error,
+  command: string,
+  cwd: string | undefined,
+): void {
+  void classifySpawnFailure(cause, { command, cwd }).then((spawnFailure) => {
+    resolve({
+      stdout: "",
+      stderr: "",
+      status: null,
+      error: cause,
+      failure: "spawn",
+      spawnFailure,
+    });
+  });
+}
 
-    let child: ChildProcess;
-    try {
-      child = spawn(spawnCmd, spawnArgs, {
-        cwd: spawnCwd,
-        env: spawnEnv,
-        windowsHide: true,
-        shell: false,
-        windowsVerbatimArguments,
-      });
-    } catch (err) {
-      const cause = toError(err);
-      void classifySpawnFailure(cause, { command, cwd: options?.cwd }).then((spawnFailure) =>
-        resolve({
-          stdout: "",
-          stderr: "",
-          status: null,
-          error: cause,
-          failure: "spawn",
-          spawnFailure,
-        }),
-      );
-      return;
-    }
-    if (options?.lifetimeCoupled && child.pid) {
+interface SpawnRunContext {
+  readonly command: string;
+  readonly options: SafeSpawnOptions | undefined;
+  readonly timeout: number;
+  readonly abortSignal: AbortSignal | undefined;
+  readonly isWindows: boolean;
+  readonly resolve: (result: SpawnResult) => void;
+}
+
+class SpawnRun {
+  private readonly child: ChildProcess;
+  private readonly context: SpawnRunContext;
+  private readonly maxOutputBytes: number | undefined;
+  private readonly usageSampler: SpawnUsageSampler;
+  private readonly resourceLabel: string;
+  private stdout = "";
+  private stderr = "";
+  private timedOut = false;
+  private aborted = false;
+  private killed = false;
+  private outputTruncated = false;
+  private resolved = false;
+  private closed = false;
+  private closeSeen = false;
+  private settled = false;
+  private pendingSpawnError: Error | undefined;
+  private escalationTimer: ReturnType<typeof setTimeout> | undefined;
+  private timeoutId: ReturnType<typeof setTimeout> | undefined;
+  private rearmIdleGrace: (() => void) | undefined;
+  private killPromise: Promise<void> | undefined;
+
+  constructor(child: ChildProcess, context: SpawnRunContext) {
+    this.child = child;
+    this.context = context;
+    this.maxOutputBytes = boundedOutputBytes(context.options);
+    if (context.options?.lifetimeCoupled && child.pid) {
       installLifetimeCleanup();
       lifetimeState.pids.add(child.pid);
     }
-
     let usageSampler: SpawnUsageSampler;
     try {
       usageSampler = startSpawnUsageSampler(child.pid);
     } catch {
       usageSampler = { stop: () => null };
     }
-    const resourceLabel = options?.resourceLabel ?? command;
+    this.usageSampler = usageSampler;
+    this.resourceLabel = context.options?.resourceLabel ?? context.command;
+  }
 
-    const killTree = async (): Promise<void> => {
-      if (isWindows && child.pid && child.pid > 0) {
-        const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
-        try {
-          await new Promise<void>((done) => {
-            const killer = spawn(taskkill, ["/F", "/T", "/PID", String(child.pid)], {
-              shell: false,
-              windowsHide: true,
-              stdio: "ignore",
-            });
-            killer.once("close", () => done());
-            killer.once("error", () => {
-              child.kill("SIGKILL");
-              done();
-            });
-          });
-        } catch {
-          child.kill("SIGKILL");
-        }
-      } else {
-        child.kill("SIGTERM");
-        escalationTimer = setTimeout(() => {
-          if (!closed) child.kill("SIGKILL");
-        }, 1000);
-      }
-    };
-
-    const onAbort = () => {
-      aborted = true;
-      if (!killed && !child.killed) {
-        killed = true;
-        void killTree();
-      }
-    };
-    abortSignal?.addEventListener("abort", onAbort, { once: true });
-
-    let killPromise: Promise<void> | undefined;
-    const stopForOutputLimit = (): void => {
-      if (outputTruncated && !killed && !child.killed) {
-        killed = true;
-        killPromise = killTree();
-      }
-    };
-
+  attach(): void {
+    const { child } = this;
+    this.context.abortSignal?.addEventListener("abort", this.onAbort, { once: true });
     child.stdout?.setEncoding("utf-8");
     child.stderr?.setEncoding("utf-8");
-    child.stdout?.on("data", (data) => {
-      stdout = appendOutput(stdout, data);
-      stopForOutputLimit();
-      rearmIdleGrace?.();
+    child.stdout?.on("data", (data: string | Buffer) => {
+      this.stdout = this.appendOutput(this.stdout, data);
+      this.stopForOutputLimit();
+      this.rearmIdleGrace?.();
     });
-    child.stderr?.on("data", (data) => {
-      stderr = appendOutput(stderr, data);
-      stopForOutputLimit();
-      rearmIdleGrace?.();
+    child.stderr?.on("data", (data: string | Buffer) => {
+      this.stderr = this.appendOutput(this.stderr, data);
+      this.stopForOutputLimit();
+      this.rearmIdleGrace?.();
     });
-
-    let closeSeen = false;
     child.on("close", () => {
-      closeSeen = true;
+      this.closeSeen = true;
     });
+    this.timeoutId = setTimeout(this.onTimeout, this.context.timeout);
+    child.on("exit", this.onChildSettle);
+    child.on("close", this.onChildSettle);
+    child.on("error", this.onError);
+  }
 
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      if (!killed && !child.killed) {
-        killed = true;
-        killPromise = killTree();
-      }
-    }, timeout);
+  private appendOutput(current: string, chunk: string | Buffer): string {
+    const text = isString(chunk) ? chunk : chunk.toString();
+    if (this.maxOutputBytes === undefined) return current + text;
+    const used = Buffer.byteLength(this.stdout) + Buffer.byteLength(this.stderr);
+    const remaining = this.maxOutputBytes - used;
+    if (remaining <= 0) {
+      this.outputTruncated = true;
+      return current;
+    }
+    const bytes = Buffer.byteLength(text);
+    if (bytes <= remaining) return current + text;
+    this.outputTruncated = true;
+    return current + Buffer.from(text).subarray(0, remaining).toString();
+  }
 
-    const finishResourceUsage = (): SpawnResourceUsage | undefined => {
-      const summary = usageSampler.stop();
-      if (!summary) return undefined;
-      try {
-        logLatency({
-          type: "phase",
-          phase: "spawn_resource_usage",
-          filePath: "",
-          durationMs: 0,
-          metadata: {
-            command: resourceLabel,
-            ...summary,
-          },
+  private async killTree(): Promise<void> {
+    const { child } = this;
+    if (!this.context.isWindows || !child.pid || child.pid <= 0) {
+      child.kill("SIGTERM");
+      this.escalationTimer = setTimeout(() => {
+        if (!this.closed) child.kill("SIGKILL");
+      }, 1000);
+      return;
+    }
+    const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
+    try {
+      await new Promise<void>((done) => {
+        const killer = spawn(taskkill, ["/F", "/T", "/PID", String(child.pid)], {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
         });
-      } catch {}
-      return summary;
-    };
-
-    const waitForPipeIdle = (): Promise<void> => {
-      if (!child.stdout && !child.stderr) return Promise.resolve();
-      if (closeSeen) return Promise.resolve();
-      return new Promise((finishIdleWait) => {
-        let settled = false;
-        let graceTimer: ReturnType<typeof setTimeout> | undefined;
-        const capTimer: ReturnType<typeof setTimeout> = setTimeout(() => {
-          finish();
-        }, EXIT_PIPE_IDLE_MAX_WAIT_MS);
-        const finish = (): void => {
-          if (settled) return;
-          settled = true;
-          rearmIdleGrace = undefined;
-          if (graceTimer) clearTimeout(graceTimer);
-          clearTimeout(capTimer);
-          child.removeListener?.("close", finish);
-          finishIdleWait();
-        };
-        child.on("close", finish);
-        rearmIdleGrace = (): void => {
-          if (graceTimer) clearTimeout(graceTimer);
-          graceTimer = setTimeout(finish, EXIT_PIPE_IDLE_GRACE_MS);
-        };
-        rearmIdleGrace();
+        killer.once("close", () => {
+          done();
+        });
+        killer.once("error", () => {
+          child.kill("SIGKILL");
+          done();
+        });
       });
-    };
+    } catch {
+      child.kill("SIGKILL");
+    }
+  }
 
-    let settled = false;
-    const onChildSettle = (code: number | null, signal: NodeJS.Signals | null): void => {
-      if (settled || resolved) return;
-      settled = true;
-      closed = true;
-      clearTimeout(timeoutId);
-      abortSignal?.removeEventListener("abort", onAbort);
-      if (child.pid) lifetimeState.pids.delete(child.pid);
-      void finalize(code, signal);
-    };
+  private readonly onAbort = (): void => {
+    this.aborted = true;
+    if (!this.killed && !this.child.killed) {
+      this.killed = true;
+      void this.killTree();
+    }
+  };
 
-    const finalize = async (code: number | null, signal: NodeJS.Signals | null): Promise<void> => {
-      await killPromise;
-      if (resolved) return;
-      if (escalationTimer) clearTimeout(escalationTimer);
-      resolved = true;
-      await waitForPipeIdle();
-      const resourceUsage = finishResourceUsage();
+  private stopForOutputLimit(): void {
+    if (this.outputTruncated && !this.killed && !this.child.killed) {
+      this.killed = true;
+      this.killPromise = this.killTree();
+    }
+  }
 
-      const outputInfo = outputTruncated ? { outputTruncated: true } : {};
-      if (timedOut) {
-        const cause = new Error(
-          `Process timed out after ${timeout}ms (killed with ${signal || "SIGTERM"})`,
-        );
-        resolve({
-          stdout,
-          stderr,
-          status: null,
-          error: cause,
-          failure: "timeout",
-          spawnFailure: new SpawnFailureError("timeout", cause.message, cause),
-          ...outputInfo,
-          resourceUsage,
-        });
-      } else if (aborted) {
-        const cause = new Error("Spawn aborted");
-        resolve({
-          stdout,
-          stderr,
-          status: null,
-          error: cause,
-          failure: "aborted",
-          spawnFailure: new SpawnFailureError("killed", cause.message, cause),
-          ...outputInfo,
-          resourceUsage,
-        });
-      } else if (signal) {
-        const cause = new Error(`Process killed by signal: ${signal}`);
-        resolve({
-          stdout,
-          stderr,
-          status: null,
-          error: cause,
-          failure: "signal",
-          spawnFailure: new SpawnFailureError("killed", cause.message, cause),
-          ...outputInfo,
-          resourceUsage,
-        });
-      } else if (code === null || code < 0) {
-        const cause = pendingSpawnError ?? synthesizeEnoentError(command);
-        const spawnFailure = await classifySpawnFailure(cause, {
-          command,
-          cwd: options?.cwd,
-        });
-        resolve({
-          stdout,
-          stderr,
-          status: code,
-          error: cause,
-          failure: "spawn",
-          spawnFailure,
-          ...outputInfo,
-          resourceUsage,
-        });
-      } else {
-        resolve({ stdout, stderr, status: code, ...outputInfo, resourceUsage });
-      }
-    };
+  private readonly onTimeout = (): void => {
+    this.timedOut = true;
+    if (!this.killed && !this.child.killed) {
+      this.killed = true;
+      this.killPromise = this.killTree();
+    }
+  };
 
-    child.on("exit", onChildSettle);
-    child.on("close", onChildSettle);
+  private finishResourceUsage(): SpawnResourceUsage | undefined {
+    const summary = this.usageSampler.stop();
+    if (!summary) return undefined;
+    try {
+      logLatency({
+        type: "phase",
+        phase: "spawn_resource_usage",
+        filePath: "",
+        durationMs: 0,
+        metadata: {
+          command: this.resourceLabel,
+          ...summary,
+        },
+      });
+    } catch {}
+    return summary;
+  }
 
-    child.on("error", (err) => {
-      pendingSpawnError = err;
-      if (resolved) return;
-      resolved = true;
-      closed = true;
-      clearTimeout(timeoutId);
-      abortSignal?.removeEventListener("abort", onAbort);
-      if (escalationTimer) clearTimeout(escalationTimer);
-      if (child.pid) lifetimeState.pids.delete(child.pid);
-      const resourceUsage = finishResourceUsage();
-      let failure: SpawnFailureKind = "spawn";
-      if (aborted) failure = "aborted";
-      else if (timedOut) failure = "timeout";
-      const controlFailure = aborted
-        ? new SpawnFailureError("killed", err.message, err)
-        : timedOut
-          ? new SpawnFailureError("timeout", err.message, err)
-          : undefined;
-      const finish = (spawnFailure: SpawnFailureError): void =>
-        resolve(
-          Object.assign(
-            assignOptionalProperties(
-              { stdout, stderr, status: null, error: err, failure, spawnFailure },
-              outputTruncated,
-              () => ({ outputTruncated: true }),
-            ),
-            { resourceUsage },
-          ),
-        );
-      if (controlFailure) finish(controlFailure);
-      else {
-        void classifySpawnFailure(err, { command, cwd: options?.cwd }).then(finish);
-      }
+  private waitForPipeIdle(): Promise<void> {
+    const { child } = this;
+    if (!child.stdout && !child.stderr) return Promise.resolve();
+    if (this.closeSeen) return Promise.resolve();
+    return new Promise((finishIdleWait) => {
+      let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const capTimer: ReturnType<typeof setTimeout> = setTimeout(() => {
+        finish();
+      }, EXIT_PIPE_IDLE_MAX_WAIT_MS);
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        this.rearmIdleGrace = undefined;
+        if (graceTimer) clearTimeout(graceTimer);
+        clearTimeout(capTimer);
+        child.removeListener?.("close", finish);
+        finishIdleWait();
+      };
+      child.on("close", finish);
+      this.rearmIdleGrace = (): void => {
+        if (graceTimer) clearTimeout(graceTimer);
+        graceTimer = setTimeout(finish, EXIT_PIPE_IDLE_GRACE_MS);
+      };
+      this.rearmIdleGrace();
     });
+  }
+
+  private readonly onChildSettle = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (this.settled || this.resolved) return;
+    this.settled = true;
+    this.closed = true;
+    clearTimeout(this.timeoutId);
+    this.context.abortSignal?.removeEventListener("abort", this.onAbort);
+    if (this.child.pid) lifetimeState.pids.delete(this.child.pid);
+    void this.finalize(code, signal);
+  };
+
+  private outputInfo(): { outputTruncated?: true } {
+    return this.outputTruncated ? { outputTruncated: true } : {};
+  }
+
+  private killedResult(
+    cause: Error,
+    failure: "timeout" | "aborted" | "signal",
+    kind: "timeout" | "killed",
+    resourceUsage: SpawnResourceUsage | undefined,
+  ): SpawnResult {
+    return {
+      stdout: this.stdout,
+      stderr: this.stderr,
+      status: null,
+      error: cause,
+      failure,
+      spawnFailure: new SpawnFailureError(kind, cause.message, cause),
+      ...this.outputInfo(),
+      resourceUsage,
+    };
+  }
+
+  private controlledExitResult(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    resourceUsage: SpawnResourceUsage | undefined,
+  ): SpawnResult | undefined {
+    if (this.timedOut) {
+      const cause = new Error(
+        `Process timed out after ${this.context.timeout}ms (killed with ${signal ?? "SIGTERM"})`,
+      );
+      return this.killedResult(cause, "timeout", "timeout", resourceUsage);
+    }
+    if (this.aborted) {
+      return this.killedResult(new Error("Spawn aborted"), "aborted", "killed", resourceUsage);
+    }
+    if (signal) {
+      const cause = new Error(`Process killed by signal: ${signal}`);
+      return this.killedResult(cause, "signal", "killed", resourceUsage);
+    }
+    if (code === null || code < 0) return undefined;
+    return {
+      stdout: this.stdout,
+      stderr: this.stderr,
+      status: code,
+      ...this.outputInfo(),
+      resourceUsage,
+    };
+  }
+
+  private async spawnExitResult(
+    code: number | null,
+    resourceUsage: SpawnResourceUsage | undefined,
+  ): Promise<SpawnResult> {
+    const { command, options } = this.context;
+    const cause = this.pendingSpawnError ?? synthesizeEnoentError(command);
+    const spawnFailure = await classifySpawnFailure(cause, { command, cwd: options?.cwd });
+    return {
+      stdout: this.stdout,
+      stderr: this.stderr,
+      status: code,
+      error: cause,
+      failure: "spawn",
+      spawnFailure,
+      ...this.outputInfo(),
+      resourceUsage,
+    };
+  }
+
+  private async finalize(code: number | null, signal: NodeJS.Signals | null): Promise<void> {
+    await this.killPromise;
+    if (this.resolved) return;
+    if (this.escalationTimer) clearTimeout(this.escalationTimer);
+    this.resolved = true;
+    await this.waitForPipeIdle();
+    const resourceUsage = this.finishResourceUsage();
+    const controlled = this.controlledExitResult(code, signal, resourceUsage);
+    if (controlled) {
+      this.context.resolve(controlled);
+      return;
+    }
+    this.context.resolve(await this.spawnExitResult(code, resourceUsage));
+  }
+
+  private errorFailureKind(): SpawnFailureKind {
+    if (this.aborted) return "aborted";
+    return this.timedOut ? "timeout" : "spawn";
+  }
+
+  private controlSpawnFailure(err: Error): SpawnFailureError | undefined {
+    if (this.aborted) return new SpawnFailureError("killed", err.message, err);
+    return this.timedOut ? new SpawnFailureError("timeout", err.message, err) : undefined;
+  }
+
+  private readonly onError = (err: Error): void => {
+    this.pendingSpawnError = err;
+    if (this.resolved) return;
+    this.resolved = true;
+    this.closed = true;
+    clearTimeout(this.timeoutId);
+    this.context.abortSignal?.removeEventListener("abort", this.onAbort);
+    if (this.escalationTimer) clearTimeout(this.escalationTimer);
+    if (this.child.pid) lifetimeState.pids.delete(this.child.pid);
+    const resourceUsage = this.finishResourceUsage();
+    const failure = this.errorFailureKind();
+    const finish = (spawnFailure: SpawnFailureError): void => {
+      this.context.resolve(
+        Object.assign(
+          assignOptionalProperties(
+            {
+              stdout: this.stdout,
+              stderr: this.stderr,
+              status: null,
+              error: err,
+              failure,
+              spawnFailure,
+            },
+            this.outputTruncated,
+            () => ({ outputTruncated: true }),
+          ),
+          { resourceUsage },
+        ),
+      );
+    };
+    const controlFailure = this.controlSpawnFailure(err);
+    if (controlFailure) {
+      finish(controlFailure);
+      return;
+    }
+    const { command, options } = this.context;
+    void classifySpawnFailure(err, { command, cwd: options?.cwd }).then(finish);
+  };
+}
+
+export async function safeSpawnAsync(
+  command: string,
+  args: string[],
+  options?: SafeSpawnOptions,
+): Promise<SpawnResult> {
+  const timeout = effectiveSpawnTimeout(options);
+  const abortSignal =
+    options?.signal ?? (options?.ignoreAmbientSignal ? undefined : ambientAbortSignal);
+
+  return new Promise((resolve) => {
+    const early = preStartFailure(abortSignal, timeout);
+    if (early) {
+      resolve(early);
+      return;
+    }
+    const isWindows = process.platform === "win32";
+    const spawnEnv = getSpawnEnvironment(options?.env);
+    const spawnCwd = isWindows
+      ? (resolveEffectiveWindowsCwd(options?.cwd, spawnEnv) ?? options?.cwd)
+      : options?.cwd;
+    const plan = isWindows
+      ? resolvedWindowsSpawnPlan(command, args, options?.cwd, spawnEnv)
+      : { command, args, verbatimArguments: false };
+    if (plan instanceof Error) {
+      resolveWithClassifiedSpawnFailure(resolve, plan, command, options?.cwd);
+      return;
+    }
+
+    let child: ChildProcess;
+    try {
+      child = spawn(plan.command, plan.args, {
+        cwd: spawnCwd,
+        env: spawnEnv,
+        windowsHide: true,
+        shell: false,
+        windowsVerbatimArguments: plan.verbatimArguments,
+      });
+    } catch (err) {
+      resolveWithClassifiedSpawnFailure(resolve, toError(err), command, options?.cwd);
+      return;
+    }
+    new SpawnRun(child, { command, options, timeout, abortSignal, isWindows, resolve }).attach();
   });
 }
 
@@ -1029,113 +1083,109 @@ export async function findCommandAsync(command: string): Promise<string | null> 
   return result.stdout.trim().split("\n")[0] || null;
 }
 
-export function safeSpawn(
+function spawnFailureResult(error: Error, command: string, cwd: string | undefined): SpawnResult {
+  return {
+    stdout: "",
+    stderr: "",
+    status: null,
+    error,
+    failure: "spawn",
+    spawnFailure: classifySpawnFailureSync(error, { command, cwd }),
+  };
+}
+
+function syncSpawnResult(
+  result: SpawnSyncReturns<string>,
   command: string,
-  args: string[],
-  options?: SafeSpawnOptions,
+  cwd: string | undefined,
 ): SpawnResult {
-  const spawnEnv = getSpawnEnvironment(options?.env);
-  if (process.platform === "win32") {
-    const spawnCwd = resolveEffectiveWindowsCwd(options?.cwd, spawnEnv) ?? options?.cwd;
-    const resolved = resolveWindowsCommand(command, options?.cwd, spawnEnv);
-    if (!resolved) {
-      const error = synthesizeEnoentError(command);
-      return {
-        stdout: "",
-        stderr: "",
-        status: null,
-        error,
-        failure: "spawn",
-        spawnFailure: classifySpawnFailureSync(error, {
-          command,
-          cwd: options?.cwd,
-        }),
-      };
-    }
-
-    let spawnCmd: string;
-    let spawnArgs: string[];
-    let windowsVerbatimArguments = false;
-
-    if (resolved.ext === ".cmd" || resolved.ext === ".bat") {
-      const unsafeValue = findCmdUnsafeValue(resolved.resolvedPath, args);
-      if (unsafeValue !== undefined) {
-        const error = new Error(
-          `Refusing to spawn "${resolved.resolvedPath}" via cmd.exe: ` +
-            `${JSON.stringify(unsafeValue)} contains a character ("` +
-            `, %, !, or CR/LF) that cannot be safely escaped on a ` +
-            `cmd.exe /c command line (CWE-78, #817). Rename/quote the ` +
-            "value or invoke the tool without going through cmd.exe.",
-        );
-        return {
-          stdout: "",
-          stderr: "",
-          status: null,
-          error,
-          failure: "spawn",
-          spawnFailure: classifySpawnFailureSync(error, {
-            command,
-            cwd: options?.cwd,
-          }),
-        };
-      }
-      spawnCmd = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\cmd.exe`;
-      spawnArgs = ["/d", "/s", "/c", buildWindowsShellCommand(resolved.resolvedPath, args)];
-      windowsVerbatimArguments = true;
-    } else {
-      ensureUtf8ConsoleCodePageOnce();
-      spawnCmd = resolved.resolvedPath;
-      spawnArgs = args;
-    }
-
-    const result = spawnSync(spawnCmd, spawnArgs, {
-      // SAFETY: The caller-provided options already satisfy the public spawn-options input type; this copy only adds normalized overrides.
-      ...(options as SpawnOptions),
-      cwd: spawnCwd,
-      env: spawnEnv,
-      encoding: "utf-8",
-      shell: false,
-      windowsHide: true,
-      windowsVerbatimArguments,
-    });
-
-    const spawnFailure = result.error
-      ? classifySpawnFailureSync(result.error, { command, cwd: options?.cwd })
-      : undefined;
-    return assignOptionalProperties(
-      {
-        stdout: result.stdout?.toString() || "",
-        stderr: result.stderr?.toString() || "",
-        status: result.status,
-        error: result.error,
-      },
-      spawnFailure,
-      () => ({ failure: "spawn" as const, spawnFailure }),
-    );
-  }
-
-  const result = spawnSync(command, args, {
-    // SAFETY: The caller-provided options already satisfy the public spawn-options input type; this copy only adds normalized overrides.
-    ...(options as SpawnOptions),
-    env: spawnEnv,
-    encoding: "utf-8",
-    shell: false,
-    windowsHide: true,
-  });
-
   const spawnFailure = result.error
-    ? classifySpawnFailureSync(result.error, { command, cwd: options?.cwd })
+    ? classifySpawnFailureSync(result.error, { command, cwd })
     : undefined;
   return assignOptionalProperties(
     {
-      stdout: result.stdout?.toString() || "",
-      stderr: result.stderr?.toString() || "",
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
       status: result.status,
       error: result.error,
     },
     spawnFailure,
     () => ({ failure: "spawn" as const, spawnFailure }),
   );
+}
+
+interface WindowsSpawnPlan {
+  command: string;
+  args: string[];
+  verbatimArguments: boolean;
+}
+
+function cmdUnsafeValueError(resolvedPath: string, unsafeValue: string): Error {
+  return new Error(
+    `Refusing to spawn "${resolvedPath}" via cmd.exe: ` +
+      `${JSON.stringify(unsafeValue)} contains a character ("` +
+      `, %, !, or CR/LF) that cannot be safely escaped on a ` +
+      `cmd.exe /c command line (CWE-78, #817). Rename/quote the ` +
+      "value or invoke the tool without going through cmd.exe.",
+  );
+}
+
+function windowsSpawnPlan(
+  resolved: { resolvedPath: string; ext: string },
+  args: string[],
+): WindowsSpawnPlan | Error {
+  if (resolved.ext !== ".cmd" && resolved.ext !== ".bat") {
+    ensureUtf8ConsoleCodePageOnce();
+    return { command: resolved.resolvedPath, args, verbatimArguments: false };
+  }
+  const unsafeValue = findCmdUnsafeValue(resolved.resolvedPath, args);
+  if (unsafeValue !== undefined) return cmdUnsafeValueError(resolved.resolvedPath, unsafeValue);
+  return {
+    command: `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\cmd.exe`,
+    args: ["/d", "/s", "/c", buildWindowsShellCommand(resolved.resolvedPath, args)],
+    verbatimArguments: true,
+  };
+}
+
+function safeSpawnWindows(
+  command: string,
+  args: string[],
+  options: SafeSpawnOptions | undefined,
+  spawnEnv: NodeJS.ProcessEnv,
+): SpawnResult {
+  const spawnCwd = resolveEffectiveWindowsCwd(options?.cwd, spawnEnv) ?? options?.cwd;
+  const resolved = resolveWindowsCommand(command, options?.cwd, spawnEnv);
+  if (!resolved) return spawnFailureResult(synthesizeEnoentError(command), command, options?.cwd);
+  const plan = windowsSpawnPlan(resolved, args);
+  if (plan instanceof Error) return spawnFailureResult(plan, command, options?.cwd);
+  const result = spawnSync(plan.command, plan.args, {
+    timeout: options?.timeout,
+    cwd: spawnCwd,
+    env: spawnEnv,
+    encoding: "utf-8",
+    shell: false,
+    windowsHide: true,
+    windowsVerbatimArguments: plan.verbatimArguments,
+  });
+  return syncSpawnResult(result, command, options?.cwd);
+}
+
+export function safeSpawn(
+  command: string,
+  args: string[],
+  options?: SafeSpawnOptions,
+): SpawnResult {
+  const spawnEnv = getSpawnEnvironment(options?.env);
+  if (process.platform === "win32") return safeSpawnWindows(command, args, options, spawnEnv);
+  const result = spawnSync(command, args, {
+    timeout: options?.timeout,
+    cwd: options?.cwd,
+    env: spawnEnv,
+    encoding: "utf-8",
+    shell: false,
+    windowsHide: true,
+  });
+  return syncSpawnResult(result, command, options?.cwd);
 }
 
 export function isCommandAvailable(command: string): boolean {

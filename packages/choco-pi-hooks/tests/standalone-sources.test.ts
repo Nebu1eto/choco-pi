@@ -4,10 +4,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { mock } from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHookWatchers, loadHookSources } from "../src/index.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "CHOCO_PI_STANDALONE", "CHOCO_PI_HOME"] as const;
+const host = createHostFixtures();
 
 type Scratch = { home: string; chocoHome: string; cwd: string };
 
@@ -52,7 +53,7 @@ async function withStandaloneScratch(run: (scratch: Scratch) => Promise<void>): 
 }
 
 test("standalone hook sources keep ~/.claude and ~/.agents and use CHOCO_PI_HOME/agent, never ~/.pi", async () => {
-  await withStandaloneScratch(async ({ home, chocoHome, cwd }) => {
+  await withStandaloneScratch(({ home, chocoHome, cwd }) => {
     const { sources, disabled } = loadHookSources({ cwd, managedSettingsPaths: [] });
     assert.equal(disabled, false);
     const ids = sources.map((source) => source.id);
@@ -63,11 +64,12 @@ test("standalone hook sources keep ~/.claude and ~/.agents and use CHOCO_PI_HOME
     ]);
     assert.ok(sources.every((source) => source.kind === "user"));
     assert.ok(ids.every((id) => !id.startsWith(path.join(home, ".pi"))));
+    return Promise.resolve();
   });
 });
 
 test("standalone hook watchers watch ~/.claude, ~/.agents and CHOCO_PI_HOME/agent, never ~/.pi", async () => {
-  await withStandaloneScratch(async ({ home, chocoHome, cwd }) => {
+  await withStandaloneScratch(({ home, chocoHome, cwd }) => {
     const watched: string[] = [];
     const realWatch = fs.watch.bind(fs);
     const watch = mock.method(fs, "watch", (target: fs.PathLike) => {
@@ -77,11 +79,10 @@ test("standalone hook watchers watch ~/.claude, ~/.agents and CHOCO_PI_HOME/agen
     try {
       const watchers = createHookWatchers({
         cwd,
-        // SAFETY: no file event fires in this test, so the watcher never touches the context.
-        ctx: {} as ExtensionContext,
+        ctx: host.makeContext(),
         sources: [],
-        dispatch: async () => {
-          throw new Error("unexpected dispatch");
+        dispatch: () => {
+          return Promise.reject(new Error("unexpected dispatch"));
         },
         onAllowedConfigChange: () => {},
       });
@@ -96,5 +97,6 @@ test("standalone hook watchers watch ~/.claude, ~/.agents and CHOCO_PI_HOME/agen
       path.join(chocoHome, "agent"),
     ]);
     assert.ok(watched.every((root) => !root.startsWith(path.join(home, ".pi"))));
+    return Promise.resolve();
   });
 });

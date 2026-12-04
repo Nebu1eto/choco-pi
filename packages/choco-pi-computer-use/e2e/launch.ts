@@ -3,8 +3,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { compile, lit, obj, str } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { RecordValue } from "./assertions.ts";
-import { isJsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject } from "../src/json.ts";
 import type { Plan } from "./isolation.ts";
 import type { ScenarioId } from "./scenarios/index.ts";
 import {
@@ -36,7 +38,7 @@ type WireRequest =
   | { id: string; cmd: "diagnostics" | "checkPermissions" }
   | { id: string; cmd: "claim" | "release"; session: { id: string; generation: number } };
 export async function wire(socket: string, request: WireRequest): Promise<RecordValue> {
-  return await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const client = connect(socket);
     let buffer = "";
     const timer = setTimeout(() => {
@@ -55,11 +57,11 @@ export async function wire(socket: string, request: WireRequest): Promise<Record
       clearTimeout(timer);
       client.end();
       try {
-        const response: JsonValue = JSON.parse(buffer.slice(0, end));
+        const response: unknown = JSON.parse(buffer.slice(0, end));
         if (!isJsonObject(response)) throw new Error("INVALID_WIRE_RESPONSE");
         resolve(response);
       } catch (error) {
-        reject(error);
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
   });
@@ -70,14 +72,103 @@ export interface LaunchResult {
   intervention?: RecordValue;
   defects: string[];
 }
-export function parseEventLine(line: string): JsonValue | undefined {
+const isToolExecutionEnd = compile(
+  obj({ type: lit("tool_execution_end"), toolName: str() }, { open: true }),
+).check;
+
+function parseEventLine(line: string): RuntimeValue {
   try {
-    return JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
+    return parsed;
   } catch (error) {
     if (error instanceof SyntaxError) return undefined;
     throw error;
   }
 }
+
+export function finishedToolName(line: string): string | undefined {
+  const event = parseEventLine(line);
+  return isToolExecutionEnd(event) ? event.toolName : undefined;
+}
+
+interface EventScan {
+  p: Plan;
+  mutate?: () => Promise<RecordValue>;
+  buffer: string;
+  pending?: InterventionTrigger;
+  intervention?: Promise<Bounded<RecordValue>>;
+}
+
+interface InterventionTrigger {
+  toolName: string;
+  start: (scan: EventScan) => Promise<RecordValue>;
+}
+
+function staleObservation(scan: EventScan): Promise<RecordValue> {
+  const { p, mutate } = scan;
+  if (mutate) return mutate();
+  return wire(p.socket, {
+    id: randomUUID(),
+    cmd: "look",
+    session: { id: p.sessionId, generation: 0 },
+    budgetMs: 2000,
+    fixtureMutation: "bump_root_generation",
+  });
+}
+
+function competingClientAct(scan: EventScan): Promise<RecordValue> {
+  return wire(scan.p.socket, {
+    id: randomUUID(),
+    cmd: "act",
+    session: { id: randomUUID(), generation: 0 },
+    budgetMs: 2000,
+    policy: "background",
+    action: "click",
+    x: 1,
+    y: 1,
+  });
+}
+
+const INTERVENTION_TRIGGERS = new Map<ScenarioId, InterventionTrigger>([
+  ["S5", { toolName: "observe_ui", start: staleObservation }],
+  ["S7", { toolName: "act_ui", start: competingClientAct }],
+]);
+
+function scanEventChunk(scan: EventScan, chunk: Buffer): void {
+  const trigger = scan.pending;
+  if (!trigger) return;
+  scan.buffer += chunk.toString("utf8");
+  let newline = scan.buffer.indexOf("\n");
+  while (newline >= 0) {
+    const line = scan.buffer.slice(0, newline);
+    scan.buffer = scan.buffer.slice(newline + 1);
+    if (finishedToolName(line) === trigger.toolName) {
+      scan.pending = undefined;
+      scan.intervention = within(trigger.start(scan), WAIT_BOUND_MS);
+      return;
+    }
+    newline = scan.buffer.indexOf("\n");
+  }
+}
+
+function exitCode(ended: Bounded<Exit>, defects: string[]): number {
+  if (!ended.ok) defects.push(`pi did not exit (${ended.error})`);
+  else if (ended.value.error) defects.push(`pi spawn error (${ended.value.error})`);
+  else if (Number.isInteger(ended.value.code)) return Number(ended.value.code);
+  return 1;
+}
+
+async function settledIntervention(
+  intervention: Promise<Bounded<RecordValue>> | undefined,
+  defects: string[],
+): Promise<RecordValue | undefined> {
+  if (!intervention) return undefined;
+  const answer = await intervention;
+  if (answer.ok) return answer.value;
+  defects.push(`intervention (${answer.error})`);
+  return undefined;
+}
+
 export async function launch(
   p: Plan,
   deadline: AbortSignal,
@@ -96,62 +187,10 @@ export async function launch(
   });
   const exit = exitOf(child);
   child.stderr.on("data", (chunk: Buffer) => err.stream.write(chunk));
-  let stream = "";
-  let injected = false;
-  let intervention: Promise<Bounded<RecordValue>> | undefined;
+  const scan: EventScan = { p, mutate, buffer: "", pending: INTERVENTION_TRIGGERS.get(scenario) };
   child.stdout.on("data", (chunk: Buffer) => {
     out.stream.write(chunk);
-    stream += chunk.toString("utf8");
-    let newline = stream.indexOf("\n");
-    while (newline >= 0) {
-      const line = stream.slice(0, newline);
-      stream = stream.slice(newline + 1);
-      const item = parseEventLine(line);
-      if (
-        isJsonObject(item) &&
-        !injected &&
-        scenario === "S5" &&
-        item.type === "tool_execution_end" &&
-        item.toolName === "observe_ui"
-      ) {
-        injected = true;
-        intervention = within(
-          mutate
-            ? mutate()
-            : wire(p.socket, {
-                id: randomUUID(),
-                cmd: "look",
-                session: { id: p.sessionId, generation: 0 },
-                budgetMs: 2000,
-                fixtureMutation: "bump_root_generation",
-              }),
-          WAIT_BOUND_MS,
-        );
-      }
-      if (
-        isJsonObject(item) &&
-        !injected &&
-        scenario === "S7" &&
-        item.type === "tool_execution_end" &&
-        item.toolName === "act_ui"
-      ) {
-        injected = true;
-        intervention = within(
-          wire(p.socket, {
-            id: randomUUID(),
-            cmd: "act",
-            session: { id: randomUUID(), generation: 0 },
-            budgetMs: 2000,
-            policy: "background",
-            action: "click",
-            x: 1,
-            y: 1,
-          }),
-          WAIT_BOUND_MS,
-        );
-      }
-      newline = stream.indexOf("\n");
-    }
+    scanEventChunk(scan, chunk);
   });
   let timedOut = false;
   let cancelKill: (() => void) | undefined;
@@ -161,18 +200,9 @@ export async function launch(
   };
   deadline.addEventListener("abort", onDeadline, { once: true });
   const defects: string[] = [];
-  let code = 1;
   try {
-    const ended = await exitOrDeadline(exit, deadline);
-    if (!ended.ok) defects.push(`pi did not exit (${ended.error})`);
-    else if (ended.value.error) defects.push(`pi spawn error (${ended.value.error})`);
-    else if (Number.isInteger(ended.value.code)) code = Number(ended.value.code);
-    let settled: RecordValue | undefined;
-    if (intervention) {
-      const answer = await intervention;
-      if (answer.ok) settled = answer.value;
-      else defects.push(`intervention (${answer.error})`);
-    }
+    const code = exitCode(await exitOrDeadline(exit, deadline), defects);
+    const settled = await settledIntervention(scan.intervention, defects);
     return { code, timedOut, intervention: settled, defects };
   } finally {
     deadline.removeEventListener("abort", onDeadline);
@@ -186,11 +216,17 @@ export async function launch(
 }
 async function exitOrDeadline(exit: Promise<Exit>, deadline: AbortSignal): Promise<Bounded<Exit>> {
   if (!deadline.aborted) {
-    const aborted = new Promise<void>((resolve) =>
-      deadline.addEventListener("abort", () => resolve(), { once: true }),
-    );
+    const aborted = new Promise<void>((resolve) => {
+      deadline.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
+    });
     const first = await Promise.race([exit.then(() => true), aborted.then(() => false)]);
     if (first) return { ok: true, value: await exit };
   }
-  return await within(exit, KILL_GRACE_MS + WAIT_BOUND_MS);
+  return within(exit, KILL_GRACE_MS + WAIT_BOUND_MS);
 }

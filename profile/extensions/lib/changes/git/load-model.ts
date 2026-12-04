@@ -2,7 +2,7 @@ import type { DiffFile, DiffModel, DiffNotice, ExecRunner, TurnTreeProvider } fr
 import { createGitExecRunner, DiffDisposedError, DiffGitError } from "./exec.ts";
 import { diffKind } from "./file-body.ts";
 import { resolveDiffLimits, type DiffLimits } from "./limits.ts";
-import type { DiffSource, FileBody, FileSummary } from "./model.ts";
+import type { DiffSnapshot, DiffSource, DiffStoreState, FileBody, FileSummary } from "./model.ts";
 import { createDiffStore, type DiffStoreOptions } from "./store.ts";
 import { mapLimited } from "./worktree-files.ts";
 
@@ -52,6 +52,7 @@ export function noticeForBody(body: FileBody): string | undefined {
     case "unreadable":
       return `Not shown: ${body.reason}`;
     case "gone":
+    default:
       return "Not shown: the file changed while the review was loading.";
   }
 }
@@ -72,6 +73,50 @@ function fileFor(summary: FileSummary, body: FileBody): DiffFile {
   if (body.kind === "text") return body.file;
   if (body.kind === "binary") return emptyFile(summary, "binary", false);
   return emptyFile(summary, diffKind(summary), true);
+}
+
+function readySnapshot(state: DiffStoreState, cwd: string): DiffSnapshot {
+  if (state.kind === "error") throw new DiffGitError(state.message);
+  if (state.kind === "not-a-repository") {
+    throw new DiffGitError(`${cwd} is not inside a Git repository.`);
+  }
+  if (state.kind !== "ready") throw new DiffGitError("No change list was read.");
+  return state.snapshot;
+}
+
+function assembleModel(
+  snapshot: DiffSnapshot,
+  listed: readonly FileSummary[],
+  bodies: ReadonlyArray<FileBody | undefined>,
+  skipped: (summary: FileSummary) => boolean,
+): LoadedDiffModel {
+  const files: DiffFile[] = [];
+  const notices: DiffNotice[] = [];
+  const hidden: string[] = [];
+  listed.forEach((summary, index) => {
+    if (skipped(summary)) {
+      files.push(emptyFile(summary, summary.binary ? "binary" : diffKind(summary), true));
+      hidden.push(summary.path);
+      return;
+    }
+    const body: FileBody = bodies[index] ?? { kind: "gone" };
+    files.push(fileFor(summary, body));
+    const message = noticeForBody(body);
+    if (message !== undefined) notices.push({ path: summary.path, message });
+  });
+  const model: DiffModel = {
+    baseSha: snapshot.base,
+    headSha: snapshot.head ?? "",
+    files,
+  };
+  if (notices.length > 0) model.notices = notices;
+  if (snapshot.omittedFiles > 0) model.omittedFiles = snapshot.omittedFiles;
+  if (hidden.length > 0) model.hidden = hidden;
+  const untracked = listed
+    .filter((summary) => summary.status === "untracked")
+    .map((summary) => summary.path);
+  if (untracked.length > 0) model.untracked = untracked;
+  return { model, notices, omittedFiles: snapshot.omittedFiles };
 }
 
 export async function loadDiffModel(options: LoadDiffModelOptions): Promise<LoadedDiffModel> {
@@ -106,13 +151,7 @@ export async function loadDiffModel(options: LoadDiffModelOptions): Promise<Load
     store.setSource(options.source);
     await store.refreshNow();
     ensureCurrent();
-    const state = store.getState();
-    if (state.kind === "error") throw new DiffGitError(state.message);
-    if (state.kind === "not-a-repository") {
-      throw new DiffGitError(`${options.cwd} is not inside a Git repository.`);
-    }
-    if (state.kind !== "ready") throw new DiffGitError("No change list was read.");
-    const snapshot = state.snapshot;
+    const snapshot = readySnapshot(store.getState(), options.cwd);
     const listed =
       options.onlyPath === undefined
         ? snapshot.files
@@ -126,33 +165,7 @@ export async function loadDiffModel(options: LoadDiffModelOptions): Promise<Load
       return body;
     });
     ensureCurrent();
-    const files: DiffFile[] = [];
-    const notices: DiffNotice[] = [];
-    const hidden: string[] = [];
-    listed.forEach((summary, index) => {
-      if (skipped(summary)) {
-        files.push(emptyFile(summary, summary.binary ? "binary" : diffKind(summary), true));
-        hidden.push(summary.path);
-        return;
-      }
-      const body: FileBody = bodies[index] ?? { kind: "gone" };
-      files.push(fileFor(summary, body));
-      const message = noticeForBody(body);
-      if (message !== undefined) notices.push({ path: summary.path, message });
-    });
-    const model: DiffModel = {
-      baseSha: snapshot.base,
-      headSha: snapshot.head ?? "",
-      files,
-    };
-    if (notices.length > 0) model.notices = notices;
-    if (snapshot.omittedFiles > 0) model.omittedFiles = snapshot.omittedFiles;
-    if (hidden.length > 0) model.hidden = hidden;
-    const untracked = listed
-      .filter((summary) => summary.status === "untracked")
-      .map((summary) => summary.path);
-    if (untracked.length > 0) model.untracked = untracked;
-    return { model, notices, omittedFiles: snapshot.omittedFiles };
+    return assembleModel(snapshot, listed, bodies, skipped);
   } catch (error) {
     if (cancelled || error instanceof DiffDisposedError) throw new DiffLoadCancelledError();
     throw error;

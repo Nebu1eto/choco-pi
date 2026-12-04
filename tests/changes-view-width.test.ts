@@ -33,11 +33,12 @@ function finding(path: string, id: string): RecordedFinding {
 }
 
 function view(options: { trailer?: boolean } = {}) {
-  const bodies = new Map<string, FileBody>([[FILES[0]!.path, textBody(FILES[0]!.path, [HUNK])]]);
+  const bodies = new Map<string, FileBody>([[FILES[0].path, textBody(FILES[0].path, [HUNK])]]);
   let revision = 1;
   const instance = new ChangesView({
     store: {
-      loadFile: async (path: string) => ({ revision, body: bodies.get(path) ?? { kind: "gone" } }),
+      loadFile: (path: string) =>
+        Promise.resolve({ revision, body: bodies.get(path) ?? { kind: "gone" } }),
     },
     styler: plainPaneStyler,
     keyHint: `keys ${WIDE}`,
@@ -84,11 +85,11 @@ async function fixtures(): Promise<Array<{ name: string; view: ChangesView }>> {
   full.instance.toggleExpanded();
   await flush();
   const notes = new NotesBook();
-  notes.add({ path: FILES[0]!.path, hunk: HUNK, range: "line 1", text: `note ${WIDE}`, now: 1 });
+  notes.add({ path: FILES[0].path, hunk: HUNK, range: "line 1", text: `note ${WIDE}`, now: 1 });
   notes.add({ path: "gone.txt", hunk: HUNK, range: "line 1", text: `old ${WIDE}`, now: 2 });
   full.instance.notes = notes;
   full.instance.setRecorded(
-    { ...EMPTY_FINDINGS, findings: [finding(FILES[0]!.path, "F1"), finding("elsewhere.ts", "F2")] },
+    { ...EMPTY_FINDINGS, findings: [finding(FILES[0].path, "F1"), finding("elsewhere.ts", "F2")] },
     new Map(),
   );
   full.instance.setMessage(`message about ${WIDE.repeat(3)}`, "warning");
@@ -98,7 +99,7 @@ async function fixtures(): Promise<Array<{ name: string; view: ChangesView }>> {
   noting.ready();
   noting.instance.noteInput = {
     input: new Input(),
-    path: FILES[0]!.path,
+    path: FILES[0].path,
     hunkId: "h1",
     range: "line 1",
   };
@@ -110,6 +111,19 @@ async function fixtures(): Promise<Array<{ name: string; view: ChangesView }>> {
     { name: "full", view: full.instance },
     { name: "noting", view: noting.instance },
   ];
+}
+
+function assertRowsFitWidth(name: string, subject: ChangesView, width: number, focused: boolean) {
+  const rows = [
+    ...subject.renderHeader(width, focused).map((row) => ["header", row] as const),
+    ...subject.renderBody(width, focused).map((row) => ["body", row] as const),
+  ];
+  for (const [part, row] of rows) {
+    assert.ok(
+      visibleWidth(row) <= width,
+      `${name} ${part} at width ${width}: ${visibleWidth(row)} columns`,
+    );
+  }
 }
 
 test("no header or body row is wider than the requested width, for widths 0 to 12", async () => {
@@ -124,18 +138,7 @@ test("no header or body row is wider than the requested width, for widths 0 to 1
   );
   for (const { name, view: subject } of all) {
     for (let width = 0; width <= 12; width += 1) {
-      for (const focused of [true, false]) {
-        const rows = [
-          ...subject.renderHeader(width, focused).map((row) => ["header", row] as const),
-          ...subject.renderBody(width, focused).map((row) => ["body", row] as const),
-        ];
-        for (const [part, row] of rows) {
-          assert.ok(
-            visibleWidth(row) <= width,
-            `${name} ${part} at width ${width}: ${visibleWidth(row)} columns`,
-          );
-        }
-      }
+      for (const focused of [true, false]) assertRowsFitWidth(name, subject, width, focused);
     }
   }
 });

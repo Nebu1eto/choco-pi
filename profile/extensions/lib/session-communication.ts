@@ -1,3 +1,5 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
+
 export const SESSION_WAIT_LIMIT_MS = 5_000;
 
 export type SessionDeliveryMode = "queue" | "steer";
@@ -29,9 +31,9 @@ export function submitSessionDelivery(
   tracker.deliveries.add(delivery);
   void delivery.then(
     () => tracker.deliveries.delete(delivery),
-    (error: Error) => {
+    (cause: unknown) => {
       tracker.deliveries.delete(delivery);
-      tracker.onError(error instanceof Error ? error : new Error(String(error)));
+      tracker.onError(cause instanceof Error ? cause : new Error(errorMessage(cause)));
     },
   );
 }

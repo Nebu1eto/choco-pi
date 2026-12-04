@@ -17,7 +17,7 @@ import { join } from "node:path";
 
 const packageUrl = ${JSON.stringify(packageUrl)};
 const extractUrl = ${JSON.stringify(extractUrl)};
-const configPath = join(process.env.PI_CODING_AGENT_DIR, "web-search.json");
+const configPath = join(process.env.PI_CODING_AGENT_DIR, "settings.json");
 let generation = 0;
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -54,7 +54,7 @@ const thirdPartyExtractor = {
 first.registerFetchTransport(thirdPartyTransport);
 first.registerContentExtractor(thirdPartyExtractor);
 
-await writeFile(configPath, JSON.stringify({ kagiApiKey: "kagi-reloaded" }));
+await writeFile(configPath, JSON.stringify({ chocoPi: { webSearch: { kagiApiKey: "kagi-reloaded" } } }));
 generation = 2;
 const second = await import(extractUrl);
 const secondScope = second.getWebAccessScope();

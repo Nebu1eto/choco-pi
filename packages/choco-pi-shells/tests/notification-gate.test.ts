@@ -7,7 +7,8 @@ import {
   type ShellNotificationGateOptions,
 } from "../src/notification-gate.ts";
 import type { ShellResult } from "../src/shell-manager.ts";
-import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeMap, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isShellDetails } from "./helpers/shell-schemas.ts";
 
 const nativeSteeringSymbol = Symbol.for("choco-pi-codex:native-steering");
 
@@ -72,13 +73,16 @@ function setup(t: TestContext, shells: readonly ShellResult[] = []) {
 
 function registry(): typeof globalThis & NativeSteeringRegistry {
   // SAFETY: Tests isolate and restore only the symbol-keyed native-steering bridge slot.
-  return globalThis as typeof globalThis & NativeSteeringRegistry;
+  return globalThis;
 }
 
 function heldCompletions(gate: ShellNotificationGate): ShellResult[] {
-  const held = Object.getOwnPropertyDescriptor(gate, "held")?.value;
-  assert.ok(held instanceof Map);
-  return [...held.values()];
+  const held: unknown = Object.getOwnPropertyDescriptor(gate, "held")?.value;
+  assert.ok(isRuntimeMap(held));
+  return Array.from(held.values(), (entry) => {
+    assert.ok(isShellDetails(entry));
+    return entry;
+  });
 }
 
 test("idle completions flush after the 250ms debounce", (t) => {
@@ -261,7 +265,9 @@ test("shutdown persistence restores each completion exactly once", (t) => {
   });
   first.sessionStart("session", []);
   first.agentStart();
-  completed.forEach((result) => first.enqueue(result));
+  completed.forEach((result) => {
+    first.enqueue(result);
+  });
   first.shutdown();
   assert.equal(entries.length, 1);
   assert.equal(entries[0]?.customType, SHELL_COMPLETION_PENDING_ENTRY);

@@ -33,6 +33,7 @@ import {
   MAIN_SPAWN_SLEEP,
   RELOAD_COMMAND,
 } from "./protocol.ts";
+import { promiseFrom } from "../../src/promise-from.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -66,7 +67,7 @@ type HostValue = {} | null | undefined;
 
 function parseJson(line: string): HostValue {
   try {
-    const parsed: HostValue = JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
     return parsed;
   } catch {
     return undefined;
@@ -215,9 +216,8 @@ async function readText(path: string): Promise<string | undefined> {
   }
 }
 
-async function readSession(path: string): Promise<SessionSnapshot> {
-  const raw = await readText(path);
-  const snapshot: SessionSnapshot = {
+function emptySnapshot(raw: string | undefined): SessionSnapshot {
+  return {
     exists: raw !== undefined,
     raw: raw ?? "",
     lineCount: 0,
@@ -228,6 +228,40 @@ async function readSession(path: string): Promise<SessionSnapshot> {
     hasBashCall: false,
     customs: [],
   };
+}
+
+function recordCustomEntry(
+  snapshot: SessionSnapshot,
+  entry: Static<typeof SessionLineSchema>,
+  position: number,
+): boolean {
+  if (entry.type !== "custom") return false;
+  if (entry.customType !== undefined) {
+    snapshot.customs.push({ index: position, customType: entry.customType });
+  }
+  if (entry.customType !== "subagent-journal") return false;
+  const data = checked(JournalDataSchema, entry.data);
+  if (data === undefined) snapshot.malformedJournal++;
+  else snapshot.journal.push({ index: position, data });
+  return true;
+}
+
+function recordMessageLine(
+  snapshot: SessionSnapshot,
+  line: string,
+  message: Static<typeof MessageLineSchema>,
+): void {
+  const content = message.message.content;
+  const text = Array.isArray(content) ? content.map((block) => block.text ?? "").join("") : content;
+  if (message.message.role === "user") snapshot.userTexts.push(text);
+  if (message.message.role !== "assistant") return;
+  snapshot.assistantText += text;
+  if (Array.isArray(content) && line.includes('"name":"bash"')) snapshot.hasBashCall = true;
+}
+
+async function readSession(path: string): Promise<SessionSnapshot> {
+  const raw = await readText(path);
+  const snapshot = emptySnapshot(raw);
   if (raw === undefined) return snapshot;
   let index = 0;
   for (const line of raw.split("\n")) {
@@ -242,26 +276,9 @@ async function readSession(path: string): Promise<SessionSnapshot> {
     const entry = checked(SessionLineSchema, value);
     if (entry === undefined) continue;
     const position = index++;
-    if (entry.type === "custom" && entry.customType !== undefined) {
-      snapshot.customs.push({ index: position, customType: entry.customType });
-    }
-    if (entry.type === "custom" && entry.customType === "subagent-journal") {
-      const data = checked(JournalDataSchema, entry.data);
-      if (data === undefined) snapshot.malformedJournal++;
-      else snapshot.journal.push({ index: position, data });
-      continue;
-    }
+    if (recordCustomEntry(snapshot, entry, position)) continue;
     const message = checked(MessageLineSchema, value);
-    if (message === undefined) continue;
-    const content = message.message.content;
-    const text = Array.isArray(content)
-      ? content.map((block) => block.text ?? "").join("")
-      : content;
-    if (message.message.role === "user") snapshot.userTexts.push(text);
-    if (message.message.role === "assistant") {
-      snapshot.assistantText += text;
-      if (Array.isArray(content) && line.includes('"name":"bash"')) snapshot.hasBashCall = true;
-    }
+    if (message !== undefined) recordMessageLine(snapshot, line, message);
   }
   snapshot.lineCount = index;
   return snapshot;
@@ -307,7 +324,7 @@ class PiProcess {
   readonly records: RpcRecord[] = [];
   readonly exit: Promise<ExitInfo>;
   exitInfo: ExitInfo | undefined;
-  private pending = new Map<
+  private readonly pending = new Map<
     string,
     { resolve: (record: RpcRecord) => void; reject: (error: Error) => void }
   >();
@@ -333,10 +350,12 @@ class PiProcess {
         resolveExit(this.exitInfo);
       });
     });
-    child.stdout.on("data", (chunk: Buffer) => this.onStdout(chunk));
-    child.stderr.on("data", (chunk: Buffer) =>
-      this.appendLog(".stderr.log", chunk.toString("utf8")),
-    );
+    child.stdout.on("data", (chunk: Buffer) => {
+      this.onStdout(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.appendLog(".stderr.log", chunk.toString("utf8"));
+    });
     child.stdin.on("error", () => undefined);
   }
 
@@ -408,7 +427,7 @@ class PiProcess {
 
   async waitRecord(type: string, from: number, timeoutMs: number): Promise<RpcRecord | undefined> {
     return waitFor(
-      async () => this.records.slice(from).find((record) => record.type === type),
+      () => promiseFrom(() => this.records.slice(from).find((record) => record.type === type)),
       timeoutMs,
     );
   }
@@ -553,49 +572,51 @@ class Scenario {
     );
   }
 
-  async startPi(sessionFile?: string): Promise<PiProcess> {
-    if (this.aborted) throw new Error("scenario aborted");
-    const args = [
-      "--mode",
-      "rpc",
-      "--no-extensions",
-      "-e",
-      FAUX_EXTENSION,
-      "-e",
-      this.subagentsEntry,
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-themes",
-      "--no-context-files",
-      "--no-mcp",
-      "--offline",
-      "--model",
-      `${FAUX_PROVIDER}/${FAUX_MODEL}`,
-    ];
-    if (sessionFile !== undefined) args.push("--session", sessionFile);
-    const env: NodeJS.ProcessEnv = {};
-    for (const key of ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "TERM"]) {
-      const value = process.env[key];
-      if (value !== undefined) env[key] = value;
-    }
-    env.PI_CODING_AGENT_DIR = this.agentDir;
-    env.PI_CODING_AGENT_SESSION_DIR = this.sessionDir;
-    env.PI_OFFLINE = "1";
-    env[ENV_LOG] = this.obsPath;
-    env[ENV_RESET_MS] = String(this.resetMs);
-    env[ENV_SLEEP_S] = String(this.sleepSeconds);
-    env[ENV_REVIVAL_MARKER] = REVIVAL_MARKER;
-    const launch = ++this.launches;
-    const child = spawn(this.piPath, args, {
-      cwd: this.repo,
-      env,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
+  startPi(sessionFile?: string): Promise<PiProcess> {
+    return promiseFrom(() => {
+      if (this.aborted) throw new Error("scenario aborted");
+      const args = [
+        "--mode",
+        "rpc",
+        "--no-extensions",
+        "-e",
+        FAUX_EXTENSION,
+        "-e",
+        this.subagentsEntry,
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--no-mcp",
+        "--offline",
+        "--model",
+        `${FAUX_PROVIDER}/${FAUX_MODEL}`,
+      ];
+      if (sessionFile !== undefined) args.push("--session", sessionFile);
+      const env: NodeJS.ProcessEnv = {};
+      for (const key of ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "LANG", "TERM"]) {
+        const value = process.env[key];
+        if (value !== undefined) env[key] = value;
+      }
+      env.PI_CODING_AGENT_DIR = this.agentDir;
+      env.PI_CODING_AGENT_SESSION_DIR = this.sessionDir;
+      env.PI_OFFLINE = "1";
+      env[ENV_LOG] = this.obsPath;
+      env[ENV_RESET_MS] = String(this.resetMs);
+      env[ENV_SLEEP_S] = String(this.sleepSeconds);
+      env[ENV_REVIVAL_MARKER] = REVIVAL_MARKER;
+      const launch = ++this.launches;
+      const child = spawn(this.piPath, args, {
+        cwd: this.repo,
+        env,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const pi = new PiProcess(child, join(this.dir, `pi-${launch}`));
+      livePis.add(pi);
+      this.progress(`started Pi launch ${launch} pid ${pi.pid}${sessionFile ? " --session" : ""}`);
+      return pi;
     });
-    const pi = new PiProcess(child, join(this.dir, `pi-${launch}`));
-    livePis.add(pi);
-    this.progress(`started Pi launch ${launch} pid ${pi.pid}${sessionFile ? " --session" : ""}`);
-    return pi;
   }
 
   async state(
@@ -671,19 +692,20 @@ interface Started {
   agentId: string;
 }
 
-async function startAndSpawn(s: Scenario, script: "sleep" | "quota"): Promise<Started | undefined> {
+async function startRpc(s: Scenario): Promise<PiProcess | undefined> {
   const pi = await s.startPi();
   const state = await s.state(pi);
-  if (
-    !s.check(
-      "M1",
-      "Pi RPC started",
-      state !== undefined,
-      state ? `sessionId=${state.sessionId}` : `get_state failed; stderr: ${await pi.stderrTail()}`,
-    )
-  ) {
-    return undefined;
-  }
+  const detail = state
+    ? `sessionId=${state.sessionId}`
+    : `get_state failed; stderr: ${await pi.stderrTail()}`;
+  return s.check("M1", "Pi RPC started", state !== undefined, detail) ? pi : undefined;
+}
+
+async function promptSpawn(
+  s: Scenario,
+  pi: PiProcess,
+  script: "sleep" | "quota",
+): Promise<{ since: number; agentId: string } | undefined> {
   const since = Date.now();
   const response = await pi.send({
     type: "prompt",
@@ -701,80 +723,85 @@ async function startAndSpawn(s: Scenario, script: "sleep" | "quota"): Promise<St
     30_000,
   );
   const agentId = created === undefined ? undefined : eventId(created);
-  if (
-    !s.check(
-      "M3",
-      "faux main model spawned a subagent",
-      agentId !== undefined,
-      `subagents:created id=${agentId ?? "none"}`,
-    )
-  ) {
-    return undefined;
-  }
+  const spawned = s.check(
+    "M3",
+    "faux main model spawned a subagent",
+    agentId !== undefined,
+    `subagents:created id=${agentId ?? "none"}`,
+  );
+  if (!spawned || agentId === undefined) return undefined;
+  return { since, agentId };
+}
+
+async function rootSession(
+  s: Scenario,
+  pi: PiProcess,
+): Promise<{ rootFile: string; sessionId: string } | undefined> {
   const after = await s.state(pi);
   const rootFile = after?.sessionFile;
+  const known = s.check(
+    "M4",
+    "root session file known",
+    rootFile !== undefined && after !== undefined,
+    rootFile ?? "none",
+  );
+  if (!known || after === undefined || rootFile === undefined) return undefined;
+  return { rootFile, sessionId: after.sessionId };
+}
+
+async function awaitChildSleeping(s: Scenario, since: number): Promise<boolean> {
+  const bash = await s.waitObservation(
+    since,
+    (entry) =>
+      entry.kind === "provider_call" && entry.role === "child-sleep" && entry.action === "bash",
+    30_000,
+  );
+  const sleeping = s.check(
+    "M5",
+    "child requested bash sleep",
+    bash !== undefined,
+    bash ? `at ${new Date(bash.at).toISOString()}` : "not observed",
+  );
+  if (!sleeping) return false;
+  await delay(1_500);
+  return true;
+}
+
+function isParkedEvent(entry: Observation, agentId: string): boolean {
   if (
-    !s.check(
-      "M4",
-      "root session file known",
-      rootFile !== undefined && after !== undefined,
-      rootFile ?? "none",
-    )
+    entry.kind !== "event" ||
+    entry.channel !== "subagents:usage_limit" ||
+    entry.data === undefined
   ) {
-    return undefined;
+    return false;
   }
-  if (script === "sleep") {
-    const bash = await s.waitObservation(
-      since,
-      (entry) =>
-        entry.kind === "provider_call" && entry.role === "child-sleep" && entry.action === "bash",
-      30_000,
-    );
-    if (
-      !s.check(
-        "M5",
-        "child requested bash sleep",
-        bash !== undefined,
-        bash ? `at ${new Date(bash.at).toISOString()}` : "not observed",
-      )
-    ) {
-      return undefined;
-    }
-    await delay(1_500);
-  } else {
-    const parked = await s.waitObservation(
-      since,
-      (entry) => {
-        if (
-          entry.kind !== "event" ||
-          entry.channel !== "subagents:usage_limit" ||
-          entry.data === undefined
-        )
-          return false;
-        const event = checked(UsageEventSchema, parseJson(entry.data));
-        return (
-          event !== undefined && event.agentId === agentId && event.status === "waiting_for_reset"
-        );
-      },
-      30_000,
-    );
-    if (
-      !s.check(
-        "M5",
-        "child parked on scripted usage limit",
-        parked !== undefined,
-        parked?.data ?? "no waiting_for_reset usage_limit event",
-      )
-    ) {
-      return undefined;
-    }
-  }
-  return {
-    pi,
-    rootFile: rootFile ?? "",
-    sessionId: after?.sessionId ?? "",
-    agentId: agentId ?? "",
-  };
+  const event = checked(UsageEventSchema, parseJson(entry.data));
+  return event?.agentId === agentId && event.status === "waiting_for_reset";
+}
+
+async function awaitChildParked(s: Scenario, since: number, agentId: string): Promise<boolean> {
+  const parked = await s.waitObservation(since, (entry) => isParkedEvent(entry, agentId), 30_000);
+  return s.check(
+    "M5",
+    "child parked on scripted usage limit",
+    parked !== undefined,
+    parked?.data ?? "no waiting_for_reset usage_limit event",
+  );
+}
+
+async function startAndSpawn(s: Scenario, script: "sleep" | "quota"): Promise<Started | undefined> {
+  const pi = await startRpc(s);
+  if (pi === undefined) return undefined;
+  const spawned = await promptSpawn(s, pi, script);
+  if (spawned === undefined) return undefined;
+  const root = await rootSession(s, pi);
+  if (root === undefined) return undefined;
+  const childReady =
+    script === "sleep"
+      ? await awaitChildSleeping(s, spawned.since)
+      : await awaitChildParked(s, spawned.since, spawned.agentId);
+  if (!childReady) return undefined;
+  return { pi, rootFile: root.rootFile, sessionId: root.sessionId, agentId: spawned.agentId };
 }
 
 async function journalRunning(s: Scenario, run: Started): Promise<JournalEntry | undefined> {
@@ -798,20 +825,39 @@ async function journalRunning(s: Scenario, run: Started): Promise<JournalEntry |
   return entry;
 }
 
+interface ChildFileState {
+  path?: string;
+  before: number;
+}
+
 async function checkChildFile(
   s: Scenario,
   run: Started,
   journalPath: string | undefined,
-): Promise<{ path?: string; before: number }> {
+): Promise<ChildFileState> {
   const path = await s.childFile(run.rootFile, journalPath);
   const snapshot = path === undefined ? undefined : await readSession(path);
   s.check(
     "M6",
     "child session file exists with the bash call",
-    snapshot !== undefined && snapshot.hasBashCall,
+    snapshot?.hasBashCall === true,
     path === undefined ? "child session file not found" : `${path} bash=${snapshot?.hasBashCall}`,
   );
   return { path, before: snapshot === undefined ? 0 : interruptionCount(snapshot) };
+}
+
+interface SleepingChild {
+  run: Started;
+  running: JournalEntry | undefined;
+  child: ChildFileState;
+}
+
+async function startSleepingChild(s: Scenario): Promise<SleepingChild | undefined> {
+  const run = await startAndSpawn(s, "sleep");
+  if (run === undefined) return undefined;
+  const running = await journalRunning(s, run);
+  const child = await checkChildFile(s, run, running?.data.agent.sessionFile);
+  return { run, running, child };
 }
 
 interface RevivalExpectations {
@@ -825,13 +871,57 @@ interface RevivalExpectations {
   since: number;
 }
 
-async function checkRevived(
+function revivalFrom(
+  child: SleepingChild,
+  fields: { after: number; since: number; revivals?: number },
+): RevivalExpectations {
+  return {
+    ...fields,
+    agentId: child.run.agentId,
+    handle: child.running?.data.agent.handle,
+    sessionFile: child.running?.data.agent.sessionFile,
+    childPath: child.child.path,
+    interruptionsBefore: child.child.before,
+  };
+}
+
+function isSuspendedInterruption(entry: JournalEntry, agentId: string, after: number): boolean {
+  return (
+    entry.index > after &&
+    entry.data.agent.id === agentId &&
+    entry.data.agent.status === "interrupted" &&
+    entry.data.suspended
+  );
+}
+
+function exitDetail(exit: ExitInfo | undefined): string {
+  return `code=${exit?.code ?? "?"} signal=${exit?.signal ?? "-"}`;
+}
+
+async function restartSameRoot(
+  s: Scenario,
+  run: Started,
+  check: { id: string; showFile: boolean },
+): Promise<PiProcess> {
+  const restarted = await s.startPi(run.rootFile);
+  const state = await s.state(restarted);
+  const file = check.showFile ? ` file=${state?.sessionFile ?? "none"}` : "";
+  const stderr = state === undefined ? `; stderr: ${await restarted.stderrTail()}` : "";
+  s.check(
+    check.id,
+    "restart resumed the same root session",
+    state?.sessionId === run.sessionId,
+    `sessionId=${state?.sessionId ?? "none"}${file}${stderr}`,
+  );
+  return restarted;
+}
+
+async function checkRunningAgain(
   s: Scenario,
   rootFile: string,
   expect: RevivalExpectations,
-  prefix: number,
-): Promise<void> {
-  const ids = (n: number) => `J${prefix + n}`;
+  id: string,
+): Promise<JournalEntry | undefined> {
   const running = await s.waitJournal(
     rootFile,
     (entry) =>
@@ -847,12 +937,20 @@ async function checkRevived(
   const revivalsOk =
     expect.revivals === undefined || running?.data.agent.revivals === expect.revivals;
   s.check(
-    ids(0),
+    id,
     `journal: running again with same id/handle/sessionFile${expect.revivals === undefined ? "" : `, revivals=${expect.revivals}`}`,
     identityOk && revivalsOk,
     `${describe(running)} (expected handle=${expect.handle ?? "-"} sessionFile=${expect.sessionFile ?? "-"})`,
   );
+  return running;
+}
 
+async function checkInterruptionDelivered(
+  s: Scenario,
+  rootFile: string,
+  expect: RevivalExpectations,
+  id: string,
+): Promise<void> {
   const interruptions = await waitFor(
     async () => {
       if (expect.childPath === undefined) return undefined;
@@ -871,12 +969,43 @@ async function checkRevived(
     `child file ${expect.childPath ?? "unknown"}: interruption user messages ${expect.interruptionsBefore} -> ${interruptions ?? "unchanged"}; ` +
     `revived provider call: ${revivedCall?.prompt ?? "none"}`;
   s.check(
-    ids(1),
+    id,
     "child session gained a user message carrying the revival prompt marker",
     interruptions !== undefined && revivedCall !== undefined,
     interruptionEvidence,
   );
+}
 
+async function checkNeverStopped(
+  s: Scenario,
+  rootFile: string,
+  agentId: string,
+  id: string,
+): Promise<void> {
+  const snapshot = await readSession(rootFile);
+  const stopped = snapshot.journal.filter(
+    (entry) => entry.data.agent.id === agentId && entry.data.agent.status === "stopped",
+  );
+  const forAgent = snapshot.journal.filter((entry) => entry.data.agent.id === agentId).length;
+  s.check(
+    id,
+    "journal: no stopped entry for the child",
+    forAgent > 0 && stopped.length === 0,
+    forAgent === 0
+      ? "no journal entries for the child at all (unobserved)"
+      : `${forAgent} entries, stopped: ${stopped.map(describe).join("; ") || "none"}`,
+  );
+}
+
+async function checkRevived(
+  s: Scenario,
+  rootFile: string,
+  expect: RevivalExpectations,
+  prefix: number,
+): Promise<void> {
+  const ids = (n: number) => `J${prefix + n}`;
+  const running = await checkRunningAgain(s, rootFile, expect, ids(0));
+  await checkInterruptionDelivered(s, rootFile, expect, ids(1));
   const completed = await s.waitJournal(
     rootFile,
     (entry) =>
@@ -891,22 +1020,7 @@ async function checkRevived(
     completed !== undefined,
     describe(completed),
   );
-
-  const snapshot = await readSession(rootFile);
-  const stopped = snapshot.journal.filter(
-    (entry) => entry.data.agent.id === expect.agentId && entry.data.agent.status === "stopped",
-  );
-  const forAgent = snapshot.journal.filter(
-    (entry) => entry.data.agent.id === expect.agentId,
-  ).length;
-  s.check(
-    ids(3),
-    "journal: no stopped entry for the child",
-    forAgent > 0 && stopped.length === 0,
-    forAgent === 0
-      ? "no journal entries for the child at all (unobserved)"
-      : `${forAgent} entries, stopped: ${stopped.map(describe).join("; ") || "none"}`,
-  );
+  await checkNeverStopped(s, rootFile, expect.agentId, ids(3));
 }
 
 async function scenarioReload(s: Scenario): Promise<void> {
@@ -973,19 +1087,13 @@ async function scenarioReload(s: Scenario): Promise<void> {
 }
 
 async function scenarioQuit(s: Scenario): Promise<void> {
-  const run = await startAndSpawn(s, "sleep");
-  if (run === undefined) return;
-  const running = await journalRunning(s, run);
-  const child = await checkChildFile(s, run, running?.data.agent.sessionFile);
+  const sleeping = await startSleepingChild(s);
+  if (sleeping === undefined) return;
+  const { run, running } = sleeping;
   const since = Date.now();
   run.pi.signal("SIGTERM");
   const exit = await run.pi.waitExit(30_000);
-  s.check(
-    "M7",
-    "Pi exited after SIGTERM",
-    exit !== undefined,
-    `code=${exit?.code ?? "?"} signal=${exit?.signal ?? "-"}`,
-  );
+  s.check("M7", "Pi exited after SIGTERM", exit !== undefined, exitDetail(exit));
   const shutdown = (await s.observations(since)).find((entry) => entry.kind === "session_shutdown");
   s.check(
     "M8",
@@ -993,12 +1101,9 @@ async function scenarioQuit(s: Scenario): Promise<void> {
     shutdown !== undefined,
     shutdown ? `reason=${shutdown.reason}` : "not observed",
   );
-  const suspended = (await readSession(run.rootFile)).journal.find(
-    (entry) =>
-      entry.index > (running?.index ?? -1) &&
-      entry.data.agent.id === run.agentId &&
-      entry.data.agent.status === "interrupted" &&
-      entry.data.suspended,
+  const runningIndex = running?.index ?? -1;
+  const suspended = (await readSession(run.rootFile)).journal.find((entry) =>
+    isSuspendedInterruption(entry, run.agentId, runningIndex),
   );
   s.check(
     "J2",
@@ -1008,75 +1113,41 @@ async function scenarioQuit(s: Scenario): Promise<void> {
   );
   const lengthAtQuit = (await readSession(run.rootFile)).lineCount;
 
-  const restarted = await s.startPi(run.rootFile);
-  const state = await s.state(restarted);
-  s.check(
-    "M9",
-    "restart resumed the same root session",
-    state?.sessionId === run.sessionId,
-    `sessionId=${state?.sessionId ?? "none"} file=${state?.sessionFile ?? "none"}${state === undefined ? `; stderr: ${await restarted.stderrTail()}` : ""}`,
-  );
+  await restartSameRoot(s, run, { id: "M9", showFile: true });
   await checkRevived(
     s,
     run.rootFile,
-    {
+    revivalFrom(sleeping, {
       after: Math.max(lengthAtQuit - 1, suspended?.index ?? -1),
-      agentId: run.agentId,
-      handle: running?.data.agent.handle,
-      sessionFile: running?.data.agent.sessionFile,
       revivals: 0,
-      childPath: child.path,
-      interruptionsBefore: child.before,
       since,
-    },
+    }),
     3,
   );
 }
 
 async function scenarioKill(s: Scenario): Promise<void> {
-  const run = await startAndSpawn(s, "sleep");
-  if (run === undefined) return;
-  const running = await journalRunning(s, run);
-  const child = await checkChildFile(s, run, running?.data.agent.sessionFile);
+  const sleeping = await startSleepingChild(s);
+  if (sleeping === undefined) return;
+  const { run } = sleeping;
   const latest = await s.latestFor(run.rootFile, run.agentId);
   s.check(
     "J2",
     "journal: latest entry before kill is running with suspended=false",
-    latest !== undefined && latest.data.agent.status === "running" && !latest.data.suspended,
+    latest?.data.agent.status === "running" && !latest.data.suspended,
     describe(latest),
   );
   const since = Date.now();
   run.pi.signal("SIGKILL");
   const exit = await run.pi.waitExit(15_000);
-  s.check(
-    "M7",
-    "Pi killed with SIGKILL",
-    exit?.signal === "SIGKILL",
-    `code=${exit?.code ?? "?"} signal=${exit?.signal ?? "-"}`,
-  );
+  s.check("M7", "Pi killed with SIGKILL", exit?.signal === "SIGKILL", exitDetail(exit));
   const lengthAtKill = (await readSession(run.rootFile)).lineCount;
 
-  const restarted = await s.startPi(run.rootFile);
-  const state = await s.state(restarted);
-  s.check(
-    "M8",
-    "restart resumed the same root session",
-    state?.sessionId === run.sessionId,
-    `sessionId=${state?.sessionId ?? "none"} file=${state?.sessionFile ?? "none"}${state === undefined ? `; stderr: ${await restarted.stderrTail()}` : ""}`,
-  );
+  await restartSameRoot(s, run, { id: "M8", showFile: true });
   await checkRevived(
     s,
     run.rootFile,
-    {
-      after: lengthAtKill - 1,
-      agentId: run.agentId,
-      handle: running?.data.agent.handle,
-      sessionFile: running?.data.agent.sessionFile,
-      revivals: 1,
-      childPath: child.path,
-      interruptionsBefore: child.before,
-      since,
-    },
+    revivalFrom(sleeping, { after: lengthAtKill - 1, revivals: 1, since }),
     3,
   );
 }
@@ -1093,7 +1164,7 @@ async function journalParked(s: Scenario, run: Started): Promise<JournalEntry | 
   s.check(
     "J1",
     "journal: waiting_for_reset entry with usageWait",
-    entry !== undefined && entry.data.agent.usageWait !== undefined,
+    entry?.data.agent.usageWait !== undefined,
     entry
       ? `${describe(entry)} usageWait.resetAt=${entry.data.agent.usageWait?.resetAt ?? "-"}`
       : `no match; ${snapshot.journal.length} valid / ${snapshot.malformedJournal} malformed subagent-journal entries`,
@@ -1101,9 +1172,13 @@ async function journalParked(s: Scenario, run: Started): Promise<JournalEntry | 
   return entry;
 }
 
-async function scenarioPark(s: Scenario): Promise<void> {
-  const run = await startAndSpawn(s, "quota");
-  if (run === undefined) return;
+interface ParkedRestart {
+  run: Started;
+  resetAt: number | undefined;
+  lengthAtQuit: number;
+}
+
+async function parkedResetAt(s: Scenario, run: Started): Promise<number | undefined> {
   const parked = await journalParked(s, run);
   const classified = (await s.observations(s.started)).find(
     (entry) => entry.kind === "policy_classify",
@@ -1112,26 +1187,11 @@ async function scenarioPark(s: Scenario): Promise<void> {
   s.progress(
     `fake reset at ${resetAt === undefined ? "unknown" : new Date(resetAt).toISOString()}`,
   );
-  const since = Date.now();
-  run.pi.signal("SIGTERM");
-  const exit = await run.pi.waitExit(30_000);
-  s.check(
-    "M6",
-    "Pi exited after SIGTERM",
-    exit !== undefined,
-    `code=${exit?.code ?? "?"} signal=${exit?.signal ?? "-"}`,
-  );
-  const lengthAtQuit = (await readSession(run.rootFile)).lineCount;
+  return resetAt;
+}
 
-  const restarted = await s.startPi(run.rootFile);
-  const state = await s.state(restarted);
-  s.check(
-    "M7",
-    "restart resumed the same root session",
-    state?.sessionId === run.sessionId,
-    `sessionId=${state?.sessionId ?? "none"}${state === undefined ? `; stderr: ${await restarted.stderrTail()}` : ""}`,
-  );
-  await delay(3_000);
+async function checkStillWaitingAfterRestart(s: Scenario, parked: ParkedRestart): Promise<void> {
+  const { run, resetAt, lengthAtQuit } = parked;
   const early = (await readSession(run.rootFile)).journal.filter(
     (entry) => entry.index >= lengthAtQuit && entry.data.agent.id === run.agentId,
   );
@@ -1145,6 +1205,13 @@ async function scenarioPark(s: Scenario): Promise<void> {
       !early.some((entry) => entry.data.agent.status === "running"),
     `${beforeReset ? "before reset" : "reset already passed or unknown"}; latest ${describe(latest)}; new entries since restart: ${early.map((entry) => entry.data.agent.status).join(",") || "none"}`,
   );
+}
+
+async function checkRunningAfterReset(
+  s: Scenario,
+  parked: ParkedRestart,
+): Promise<JournalEntry | undefined> {
+  const { run, resetAt, lengthAtQuit } = parked;
   const wakeBy = (resetAt ?? Date.now()) + MANAGER_RESET_MARGIN_MS + 30_000;
   const resumed = await s.waitJournal(
     run.rootFile,
@@ -1157,6 +1224,14 @@ async function scenarioPark(s: Scenario): Promise<void> {
     await s.journalTimeout(run.rootFile, Math.max(5_000, wakeBy - Date.now())),
   );
   s.check("J3", "journal: running after the fake reset", resumed !== undefined, describe(resumed));
+  return resumed;
+}
+
+async function checkResumedInRestartedProcess(
+  s: Scenario,
+  since: number,
+  restarted: PiProcess,
+): Promise<void> {
   const resumedCall = (await s.observations(since)).find(
     (entry) =>
       entry.kind === "provider_call" &&
@@ -1171,6 +1246,24 @@ async function scenarioPark(s: Scenario): Promise<void> {
       ? `pid=${resumedCall.pid} prompt=${resumedCall.prompt ?? ""}`
       : "no resumed provider call after restart",
   );
+}
+
+async function scenarioPark(s: Scenario): Promise<void> {
+  const run = await startAndSpawn(s, "quota");
+  if (run === undefined) return;
+  const resetAt = await parkedResetAt(s, run);
+  const since = Date.now();
+  run.pi.signal("SIGTERM");
+  const exit = await run.pi.waitExit(30_000);
+  s.check("M6", "Pi exited after SIGTERM", exit !== undefined, exitDetail(exit));
+  const lengthAtQuit = (await readSession(run.rootFile)).lineCount;
+  const parked: ParkedRestart = { run, resetAt, lengthAtQuit };
+
+  const restarted = await restartSameRoot(s, run, { id: "M7", showFile: false });
+  await delay(3_000);
+  await checkStillWaitingAfterRestart(s, parked);
+  const resumed = await checkRunningAfterReset(s, parked);
+  await checkResumedInRestartedProcess(s, since, restarted);
   const completed = await s.waitJournal(
     run.rootFile,
     (entry) =>
@@ -1201,33 +1294,44 @@ async function promptAndSettle(
 
 const SUSPEND_STATUSES = new Set(["interrupted", "waiting_for_reset"]);
 
-async function scenarioFork(s: Scenario): Promise<void> {
+interface ActiveFork {
+  before: SessionSnapshot;
+  forkAt: number;
+  forkFile: string;
+}
+
+async function idleSleepingChild(s: Scenario): Promise<SleepingChild | undefined> {
   const run = await startAndSpawn(s, "sleep");
-  if (run === undefined) return;
+  if (run === undefined) return undefined;
   await waitFor(
     async () => ((await s.state(run.pi))?.isStreaming === false ? true : undefined),
     30_000,
   );
   const running = await journalRunning(s, run);
   const child = await checkChildFile(s, run, running?.data.agent.sessionFile);
-  if (!(await promptAndSettle(s, run.pi, MAIN_NOOP, "M7"))) return;
+  return { run, running, child };
+}
+
+async function findForkTarget(s: Scenario, run: Started): Promise<string | undefined> {
   const forkMessages = await run.pi.send({ type: "get_fork_messages" });
   const target = checked(ForkMessagesSchema, forkMessages.data)?.messages.find((entry) =>
     entry.text.includes(MAIN_NOOP),
   );
-  if (
-    !s.check(
-      "M8",
-      "fork target user message found",
-      target !== undefined,
-      target?.entryId ?? JSON.stringify(forkMessages.data ?? forkMessages.error),
-    )
-  ) {
-    return;
-  }
+  const found = s.check(
+    "M8",
+    "fork target user message found",
+    target !== undefined,
+    target?.entryId ?? JSON.stringify(forkMessages.data ?? forkMessages.error),
+  );
+  return found ? target?.entryId : undefined;
+}
+
+async function forkAtNoopPrompt(s: Scenario, run: Started): Promise<ActiveFork | undefined> {
+  const entryId = await findForkTarget(s, run);
+  if (entryId === undefined) return undefined;
   const before = await readSession(run.rootFile);
   const forkAt = Date.now();
-  const fork = await run.pi.send({ type: "fork", entryId: target?.entryId ?? "" });
+  const fork = await run.pi.send({ type: "fork", entryId });
   const forkData = checked(ForkDataSchema, fork.data);
   s.check(
     "M9",
@@ -1237,30 +1341,27 @@ async function scenarioFork(s: Scenario): Promise<void> {
   );
   const forkState = await s.state(run.pi);
   const forkFile = forkState?.sessionFile;
-  if (
-    !s.check(
-      "M10",
-      "active session is the fork",
-      forkFile !== undefined && forkFile !== run.rootFile,
-      `sessionId=${forkState?.sessionId ?? "none"} file=${forkFile ?? "none"}`,
-    )
-  ) {
-    return;
-  }
-  await delay(8_000);
-  await promptAndSettle(s, run.pi, `${MAIN_NOOP} in fork`, "M11");
-  await delay(1_000);
+  const active = s.check(
+    "M10",
+    "active session is the fork",
+    forkFile !== undefined && forkFile !== run.rootFile,
+    `sessionId=${forkState?.sessionId ?? "none"} file=${forkFile ?? "none"}`,
+  );
+  if (!active || forkFile === undefined) return undefined;
+  return { before, forkAt, forkFile };
+}
 
-  const forked = await readSession(forkFile ?? "");
+async function checkForkDidNotRevive(s: Scenario, run: Started, fork: ActiveFork): Promise<void> {
+  const forked = await readSession(fork.forkFile);
   const copied = forked.journal.filter((entry) => entry.data.rootSessionId === run.sessionId);
   s.progress(
-    `fork file ${forkFile}: parent=${forked.parentSession ?? "-"} journal entries=${forked.journal.length} (stamped with A: ${copied.length})`,
+    `fork file ${fork.forkFile}: parent=${forked.parentSession ?? "-"} journal entries=${forked.journal.length} (stamped with A: ${copied.length})`,
   );
   const revivedInFork = forked.journal.filter(
     (entry) =>
       entry.data.agent.id === run.agentId &&
       (entry.data.agent.status === "running" || entry.data.agent.status === "queued") &&
-      (entry.data.rootSessionId !== run.sessionId || entry.data.at >= forkAt),
+      (entry.data.rootSessionId !== run.sessionId || entry.data.at >= fork.forkAt),
   );
   s.check(
     "J2",
@@ -1270,6 +1371,13 @@ async function scenarioFork(s: Scenario): Promise<void> {
       ? `new running entries: ${revivedInFork.map(describe).join("; ") || "none"}`
       : "forked session file was never written (unobserved)",
   );
+}
+
+async function checkChildIdleDuringFork(
+  s: Scenario,
+  child: ChildFileState,
+  forkAt: number,
+): Promise<number> {
   const switchBackAt = Date.now();
   const forkWindowCalls = (await s.observations(forkAt)).filter(
     (entry) =>
@@ -1284,7 +1392,14 @@ async function scenarioFork(s: Scenario): Promise<void> {
     `child provider calls during fork: ${forkWindowCalls.map((entry) => entry.action).join(",") || "none"}; ` +
       `revival messages in child file: ${child.before} -> ${childDuringFork ?? "child file unknown"}`,
   );
+  return switchBackAt;
+}
 
+async function checkOriginalOnlySuspended(
+  s: Scenario,
+  run: Started,
+  before: SessionSnapshot,
+): Promise<SessionSnapshot> {
   const during = await readSession(run.rootFile);
   const newJournal = during.journal.filter((entry) => entry.index >= before.lineCount);
   const badJournal = newJournal.filter(
@@ -1310,7 +1425,10 @@ async function scenarioFork(s: Scenario): Promise<void> {
       `other subagent customs: ${otherSubagentCustoms.map((entry) => entry.customType).join(",") || "none"}; ` +
       `unattributed lines: ${otherLines}`,
   );
+  return during;
+}
 
+async function switchBackToOriginal(s: Scenario, run: Started): Promise<void> {
   const switched = await run.pi.send({ type: "switch_session", sessionPath: run.rootFile });
   const switchData = checked(ForkDataSchema, switched.data);
   s.check(
@@ -1326,18 +1444,27 @@ async function scenarioFork(s: Scenario): Promise<void> {
     backState?.sessionId === run.sessionId,
     `sessionId=${backState?.sessionId ?? "none"}`,
   );
+}
+
+async function scenarioFork(s: Scenario): Promise<void> {
+  const sleeping = await idleSleepingChild(s);
+  if (sleeping === undefined) return;
+  const { run, child } = sleeping;
+  if (!(await promptAndSettle(s, run.pi, MAIN_NOOP, "M7"))) return;
+  const fork = await forkAtNoopPrompt(s, run);
+  if (fork === undefined) return;
+  await delay(8_000);
+  await promptAndSettle(s, run.pi, `${MAIN_NOOP} in fork`, "M11");
+  await delay(1_000);
+
+  await checkForkDidNotRevive(s, run, fork);
+  const switchBackAt = await checkChildIdleDuringFork(s, child, fork.forkAt);
+  const during = await checkOriginalOnlySuspended(s, run, fork.before);
+  await switchBackToOriginal(s, run);
   await checkRevived(
     s,
     run.rootFile,
-    {
-      after: during.lineCount - 1,
-      agentId: run.agentId,
-      handle: running?.data.agent.handle,
-      sessionFile: running?.data.agent.sessionFile,
-      childPath: child.path,
-      interruptionsBefore: child.before,
-      since: switchBackAt,
-    },
+    revivalFrom(sleeping, { after: during.lineCount - 1, since: switchBackAt }),
     5,
   );
 }
@@ -1382,8 +1509,27 @@ async function validateBinary(piPath: string): Promise<string | undefined> {
   }
 }
 
-async function main(): Promise<number> {
-  const { values } = parseArgs({
+interface RunConfig {
+  selected: ScenarioName[];
+  sleepSeconds: number;
+  piPath: string;
+  subagentsEntry: string;
+  runDir: string;
+  dryRun: boolean;
+}
+
+interface ScenarioResult {
+  name: ScenarioName;
+  checks: Check[];
+  seconds: number;
+  error?: string;
+}
+
+const USAGE =
+  "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.8.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n";
+
+function parseCli() {
+  return parseArgs({
     options: {
       pi: { type: "string" },
       scenario: { type: "string", multiple: true },
@@ -1394,122 +1540,142 @@ async function main(): Promise<number> {
       help: { type: "boolean", default: false },
     },
     strict: true,
-  });
-  if (values.help) {
-    process.stdout.write(
-      "usage: node run.ts [--scenario S1[,S2...]]... --pi <pi ~1.8.0 binary> [--out <dir>] [--sleep-seconds N] [--subagents <index.ts>] [--dry-run]\n",
-    );
-    return 0;
-  }
-  const requested = (values.scenario ?? [])
+  }).values;
+}
+
+type CliValues = ReturnType<typeof parseCli>;
+
+interface Refusal {
+  kind: "refused";
+  message: string;
+}
+
+type Resolved<Value> = { kind: "ok"; value: Value } | Refusal;
+
+function refused(message: string): Refusal {
+  return { kind: "refused", message };
+}
+
+function selectScenarios(scenarios: readonly string[] | undefined): Resolved<ScenarioName[]> {
+  const requested = (scenarios ?? [])
     .flatMap((value) => value.split(","))
     .map((value) => value.trim().toUpperCase());
   const unknown = requested.filter((value) => !isScenarioName(value));
   if (unknown.length > 0) {
-    process.stderr.write(
-      `unknown scenario(s): ${unknown.join(", ")}; valid: ${SCENARIOS.join(", ")}\n`,
-    );
-    return 2;
+    return refused(`unknown scenario(s): ${unknown.join(", ")}; valid: ${SCENARIOS.join(", ")}\n`);
   }
-  const selected =
+  const value =
     requested.length === 0 ? [...SCENARIOS] : SCENARIOS.filter((name) => requested.includes(name));
-  const sleepSeconds = values["sleep-seconds"] === undefined ? 25 : Number(values["sleep-seconds"]);
-  if (!Number.isInteger(sleepSeconds) || sleepSeconds < 5) {
-    process.stderr.write("--sleep-seconds must be an integer >= 5\n");
-    return 2;
-  }
-  const piPath = values.pi;
-  if (piPath === undefined || piPath.trim() === "") {
-    process.stderr.write("missing required --pi <path> to a Pi ~1.8.0 launcher\n");
-    return 2;
-  }
-  if (REVIVAL_MARKER === "") {
-    process.stderr.write(
-      "buildInterruptionPrompt variants share no line; cannot derive the revival marker\n",
-    );
-    return 2;
-  }
-  const binaryError = await validateBinary(piPath);
-  if (binaryError !== undefined) {
-    process.stderr.write(`refusing Pi binary: ${binaryError}\n`);
-    return 2;
-  }
-  const subagentsEntry = resolve(values.subagents ?? SUBAGENTS_ENTRY);
+  return { kind: "ok", value };
+}
+
+async function missingExtensionEntry(subagentsEntry: string): Promise<string | undefined> {
   for (const file of [FAUX_EXTENSION, subagentsEntry]) {
     try {
       await access(file, constants.R_OK);
     } catch {
-      process.stderr.write(`missing extension entry: ${file}\n`);
-      return 2;
+      return file;
     }
   }
+  return undefined;
+}
+
+async function resolveRunConfig(values: CliValues): Promise<Resolved<RunConfig>> {
+  const scenarios = selectScenarios(values.scenario);
+  if (scenarios.kind === "refused") return scenarios;
+  const sleepSeconds = values["sleep-seconds"] === undefined ? 25 : Number(values["sleep-seconds"]);
+  if (!Number.isInteger(sleepSeconds) || sleepSeconds < 5) {
+    return refused("--sleep-seconds must be an integer >= 5\n");
+  }
+  const piPath = values.pi;
+  if (piPath === undefined || piPath.trim() === "") {
+    return refused("missing required --pi <path> to a Pi ~1.8.0 launcher\n");
+  }
+  if (REVIVAL_MARKER === "") {
+    return refused(
+      "buildInterruptionPrompt variants share no line; cannot derive the revival marker\n",
+    );
+  }
+  const binaryError = await validateBinary(piPath);
+  if (binaryError !== undefined) return refused(`refusing Pi binary: ${binaryError}\n`);
+  const subagentsEntry = resolve(values.subagents ?? SUBAGENTS_ENTRY);
+  const missing = await missingExtensionEntry(subagentsEntry);
+  if (missing !== undefined) return refused(`missing extension entry: ${missing}\n`);
   const base = resolve(
     values.out ?? join("/tmp/choco-pi", process.env.PI_SESSION_ID ?? "e2e-revival", "e2e"),
   );
   const runId = `${new Date().toISOString().replace(/[:.]/gu, "-")}-${process.pid}`;
-  const runDir = join(base, runId);
-  process.stdout.write(
-    `pi: ${piPath} (${REQUIRED_PI_VERSION})\nsubagents: ${subagentsEntry}\n` +
-      `revival marker: ${JSON.stringify(REVIVAL_MARKER)}\n` +
-      `scenarios: ${selected.join(", ")}\nrun dir: ${runDir}\n`,
-  );
-  if (values["dry-run"]) {
-    process.stdout.write("dry run: arguments and binary valid; Pi not started\n");
-    return 0;
-  }
-
-  const results: { name: ScenarioName; checks: Check[]; seconds: number; error?: string }[] = [];
-  const runStarted = Date.now();
-  for (const name of selected) {
-    const resetMs = QUOTA_RESET_MS;
-    const s = new Scenario({
-      name,
-      dir: join(runDir, name),
-      piPath,
-      resetMs,
+  return {
+    kind: "ok",
+    value: {
+      selected: scenarios.value,
       sleepSeconds,
+      piPath,
       subagentsEntry,
-    });
-    let error: string | undefined;
-    try {
-      await s.setup();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`scenario timeout after ${SCENARIO_TIMEOUT_MS} ms`)),
-          SCENARIO_TIMEOUT_MS,
-        );
-      });
-      try {
-        await Promise.race([RUNNERS[name](s), timeout]);
-      } finally {
-        clearTimeout(timer);
-      }
-    } catch (caught) {
-      error = errorText(caught instanceof Error ? caught : String(caught));
-      s.check("ERR", "scenario raised", false, error);
-    } finally {
-      s.aborted = true;
-      for (const line of await cleanupAll()) s.progress(`cleanup ${line}`);
-    }
-    results.push({ name, checks: s.checks, seconds: (Date.now() - s.started) / 1000, error });
-  }
+      runDir: join(base, runId),
+      dryRun: values["dry-run"],
+    },
+  };
+}
 
+async function runWithTimeout(name: ScenarioName, s: Scenario): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`scenario timeout after ${SCENARIO_TIMEOUT_MS} ms`));
+    }, SCENARIO_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([RUNNERS[name](s), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runScenario(name: ScenarioName, config: RunConfig): Promise<ScenarioResult> {
+  const s = new Scenario({
+    name,
+    dir: join(config.runDir, name),
+    piPath: config.piPath,
+    resetMs: QUOTA_RESET_MS,
+    sleepSeconds: config.sleepSeconds,
+    subagentsEntry: config.subagentsEntry,
+  });
+  let error: string | undefined;
+  try {
+    await s.setup();
+    await runWithTimeout(name, s);
+  } catch (caught) {
+    error = errorText(caught instanceof Error ? caught : String(caught));
+    s.check("ERR", "scenario raised", false, error);
+  } finally {
+    s.aborted = true;
+    for (const line of await cleanupAll()) s.progress(`cleanup ${line}`);
+  }
+  return { name, checks: s.checks, seconds: (Date.now() - s.started) / 1000, error };
+}
+
+function reportScenario(result: ScenarioResult): boolean {
+  const passed = result.checks.length > 0 && result.checks.every((entry) => entry.ok);
+  const mechanicsFailed = result.checks.filter((entry) => !entry.ok && !entry.id.startsWith("J"));
+  process.stdout.write(
+    `${passed ? "PASS" : "FAIL"} ${result.name} ${TITLES[result.name]} (${result.seconds.toFixed(1)}s)` +
+      `${mechanicsFailed.length > 0 ? " [HARNESS/MECHANICS FAILURE]" : ""}\n`,
+  );
+  for (const entry of result.checks) {
+    process.stdout.write(
+      `  ${entry.ok ? "PASS" : "FAIL"} ${entry.id} ${entry.label}\n       ${entry.evidence}\n`,
+    );
+  }
+  return passed;
+}
+
+function reportRun(results: readonly ScenarioResult[], runStarted: number, runDir: string): number {
   let allPassed = true;
   process.stdout.write("\n");
   for (const result of results) {
-    const passed = result.checks.length > 0 && result.checks.every((entry) => entry.ok);
+    const passed = reportScenario(result);
     allPassed &&= passed;
-    const mechanicsFailed = result.checks.filter((entry) => !entry.ok && !entry.id.startsWith("J"));
-    process.stdout.write(
-      `${passed ? "PASS" : "FAIL"} ${result.name} ${TITLES[result.name]} (${result.seconds.toFixed(1)}s)` +
-        `${mechanicsFailed.length > 0 ? " [HARNESS/MECHANICS FAILURE]" : ""}\n`,
-    );
-    for (const entry of result.checks) {
-      process.stdout.write(
-        `  ${entry.ok ? "PASS" : "FAIL"} ${entry.id} ${entry.label}\n       ${entry.evidence}\n`,
-      );
-    }
   }
   const leftover = [...livePis].map((pi) => pi.pid);
   process.stdout.write(
@@ -1517,6 +1683,33 @@ async function main(): Promise<number> {
       `artifacts: ${runDir} (expected child answer text: ${CHILD_DONE_TEXT})\n`,
   );
   return allPassed && leftover.length === 0 ? 0 : 1;
+}
+
+async function main(): Promise<number> {
+  const values = parseCli();
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const resolved = await resolveRunConfig(values);
+  if (resolved.kind === "refused") {
+    process.stderr.write(resolved.message);
+    return 2;
+  }
+  const config = resolved.value;
+  process.stdout.write(
+    `pi: ${config.piPath} (${REQUIRED_PI_VERSION})\nsubagents: ${config.subagentsEntry}\n` +
+      `revival marker: ${JSON.stringify(REVIVAL_MARKER)}\n` +
+      `scenarios: ${config.selected.join(", ")}\nrun dir: ${config.runDir}\n`,
+  );
+  if (config.dryRun) {
+    process.stdout.write("dry run: arguments and binary valid; Pi not started\n");
+    return 0;
+  }
+  const results: ScenarioResult[] = [];
+  const runStarted = Date.now();
+  for (const name of config.selected) results.push(await runScenario(name, config));
+  return reportRun(results, runStarted, config.runDir);
 }
 
 process.on("exit", killAllSync);
@@ -1530,8 +1723,9 @@ main().then(
   (code) => {
     process.exitCode = code;
   },
-  async (error: Error) => {
-    process.stderr.write(`harness error: ${error.stack ?? error.message}\n`);
+  async (cause: unknown) => {
+    const detail = cause instanceof Error ? (cause.stack ?? cause.message) : String(cause);
+    process.stderr.write(`harness error: ${detail}\n`);
     await cleanupAll();
     process.exitCode = 1;
   },

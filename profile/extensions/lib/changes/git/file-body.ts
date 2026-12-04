@@ -33,6 +33,9 @@ export function diffKind(summary: FileSummary): DiffFile["kind"] {
       return "renamed";
     case "copied":
       return "copied";
+    case "conflicted":
+    case "modified":
+    case "type-changed":
     default:
       return "modified";
   }
@@ -126,36 +129,26 @@ function isPairedSection(section: PatchSection): boolean {
   );
 }
 
-async function trackedBody(context: BodyContext, listed: ListedFile): Promise<BodyRead> {
-  const { summary } = listed;
-  if (listed.submodule) {
-    return {
-      body: { kind: "unreadable", reason: "Submodule changes have no file body." },
-      cacheable: true,
-    };
+async function recordedSize(
+  context: BodyContext,
+  summary: FileSummary,
+): Promise<number | undefined> {
+  if (context.head === undefined && summary.status !== "deleted") {
+    return worktreeSize(join(context.repoRoot, summary.path));
   }
-  if (summary.binary) return { body: { kind: "binary" }, cacheable: true };
-  const limit = context.limits.maxFileBytes;
+  const revision = summary.status === "deleted" ? context.base : context.head;
+  const result = await context.runner("git", ["cat-file", "-s", `${revision}:${summary.path}`], {
+    cwd: context.repoRoot,
+  });
+  return result.code === 0 ? Number(result.stdout.trim()) : undefined;
+}
 
-  let bytes: number | undefined;
-  if (context.head !== undefined || summary.status === "deleted") {
-    const revision = summary.status === "deleted" ? context.base : context.head;
-    const result = await context.runner("git", ["cat-file", "-s", `${revision}:${summary.path}`], {
-      cwd: context.repoRoot,
-    });
-    if (result.code === 0) bytes = Number(result.stdout.trim());
-  } else {
-    bytes = await worktreeSize(join(context.repoRoot, summary.path));
-  }
-  if (bytes !== undefined && Number.isFinite(bytes) && bytes > limit) {
-    return { body: { kind: "too-large", bytes, limit }, cacheable: true };
-  }
-
+function trackedPatch(context: BodyContext, summary: FileSummary): Promise<string> {
   const paths =
     summary.oldPath !== undefined && summary.oldPath !== summary.path
       ? [summary.oldPath, summary.path]
       : [summary.path];
-  const patch = await runGit(context.runner, context.repoRoot, [
+  return runGit(context.runner, context.repoRoot, [
     ...(context.head === undefined ? ["diff-index"] : ["diff-tree", "-r"]),
     "--patch",
     "-M",
@@ -168,6 +161,9 @@ async function trackedBody(context: BodyContext, listed: ListedFile): Promise<Bo
     "--",
     ...paths,
   ]);
+}
+
+function patchBody(summary: FileSummary, patch: string, limit: number): BodyRead {
   const patchBytes = Buffer.byteLength(patch, "utf8");
   if (patchBytes > limit * 2 + 64 * 1024) {
     return { body: { kind: "too-large", bytes: patchBytes, limit }, cacheable: true };
@@ -181,6 +177,23 @@ async function trackedBody(context: BodyContext, listed: ListedFile): Promise<Bo
     summary,
     chosen.map((section) => section.hunkLines),
   );
+}
+
+async function trackedBody(context: BodyContext, listed: ListedFile): Promise<BodyRead> {
+  const { summary } = listed;
+  if (listed.submodule) {
+    return {
+      body: { kind: "unreadable", reason: "Submodule changes have no file body." },
+      cacheable: true,
+    };
+  }
+  if (summary.binary) return { body: { kind: "binary" }, cacheable: true };
+  const limit = context.limits.maxFileBytes;
+  const bytes = await recordedSize(context, summary);
+  if (bytes !== undefined && Number.isFinite(bytes) && bytes > limit) {
+    return { body: { kind: "too-large", bytes, limit }, cacheable: true };
+  }
+  return patchBody(summary, await trackedPatch(context, summary), limit);
 }
 
 async function untrackedBody(context: BodyContext, listed: ListedFile): Promise<BodyRead> {

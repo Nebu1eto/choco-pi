@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import type {
   ExtensionAPI,
@@ -10,7 +10,11 @@ import type {
 import subagentsExtension from "../src/index.ts";
 import { claimSubagentResultRead } from "../src/result-read.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { loadExtensionHost } from "./fixtures/extension-host.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { reasonValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 interface GlobalManagerEntry {
   getRecord(id: string): AgentRecord | undefined;
@@ -24,55 +28,21 @@ interface GlobalManagerEntry {
   ): string;
 }
 
-type RuntimeValue = {} | null | undefined;
-type LifecycleResult = RuntimeValue | Promise<RuntimeValue>;
-type LifecycleHandler = (...args: RuntimeValue[]) => LifecycleResult;
-
-interface ExtensionHostFixture {
-  events: { emit(): undefined; on(): () => undefined };
-  on(name: string, handler: LifecycleHandler): Map<string, LifecycleHandler>;
-  registerCommand(): undefined;
-  registerMessageRenderer(): undefined;
-  registerTool(tool: ToolDefinition): Map<string, ToolDefinition>;
-  appendEntry(): undefined;
-  sendMessage(): never;
-}
-
-interface PiFixture {
-  pi: ExtensionAPI;
-  handlers: Map<string, LifecycleHandler>;
-  tools: Map<string, ToolDefinition>;
-  missedNotifications: { count: number };
-}
-
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: Callers supply a fixture implementing every ExtensionAPI member exercised by this test.
-  return value as ExtensionAPI;
-}
-
-function asExtensionContext(value: RuntimeValue): ExtensionContext {
-  // SAFETY: The fixture supplies the session binding reads; child setup is
-  return value as ExtensionContext;
-}
-
-function fixture(): PiFixture {
-  const handlers = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
+async function fixture(t: TestContext, sessionId: string) {
   const missedNotifications = { count: 0 };
   const noop = () => undefined;
-  const host: ExtensionHostFixture = {
-    events: { emit: noop, on: () => noop },
-    on: (name, handler) => handlers.set(name, handler),
-    registerCommand: noop,
-    registerMessageRenderer: noop,
-    registerTool: (tool) => tools.set(tool.name, tool),
-    appendEntry: noop,
-    sendMessage() {
-      missedNotifications.count += 1;
-      throw new Error("notification UI unavailable");
+  const host = await loadExtensionHost(t, subagentsExtension, {
+    sessionId,
+    overrides: {
+      events: { emit: noop, on: () => noop },
+      appendEntry: noop,
+      sendMessage() {
+        missedNotifications.count += 1;
+        throw new Error("notification UI unavailable");
+      },
     },
-  };
-  return { pi: asExtensionAPI(host), handlers, tools, missedNotifications };
+  });
+  return { ...host, missedNotifications };
 }
 
 function resultText(result: Awaited<ReturnType<ToolDefinition["execute"]>>): string {
@@ -80,28 +50,21 @@ function resultText(result: Awaited<ReturnType<ToolDefinition["execute"]>>): str
   return first?.type === "text" ? first.text : "";
 }
 
-test("top-level get_subagent_result refuses repeated generation reads and retains missed results", async () => {
+test("top-level get_subagent_result refuses repeated generation reads and retains missed results", async (t) => {
   const key = Symbol.for("pi-subagents:manager");
   // SAFETY: This test reads only the package's documented process-global manager slot.
   const registry = globalThis as typeof globalThis & {
     [registryKey: symbol]: GlobalManagerEntry | undefined;
   };
-  const root = fixture();
-  await subagentsExtension(root.pi);
+  const root = await fixture(t, "result-generation-probe");
   const manager = registry[key];
   assert.ok(manager);
-  const resultTool = root.tools.get("get_subagent_result");
+  const resultTool = root.tool("get_subagent_result");
   assert.ok(resultTool);
 
   try {
-    // SAFETY: Session binding needs only these session-manager reads; the detached
-    const context = asExtensionContext({
-      cwd: process.cwd(),
-      sessionManager: { getSessionId: () => "result-generation-probe", getEntries: () => [] },
-    });
-    const start = root.handlers.get("session_start");
-    assert.ok(start);
-    await start({}, context);
+    const context = root.ctx;
+    await root.start();
     const id = manager.spawn(root.pi, context, "implementer", "generation probe", {
       description: "generation probe",
       isBackground: true,
@@ -124,7 +87,10 @@ test("top-level get_subagent_result refuses repeated generation reads and retain
       undefined,
       toolContext(context),
     );
-    assert.equal(JSON.parse(resultText(repeated)).reason, "active_generation_already_read");
+    assert.equal(
+      parseJson(resultText(repeated), reasonValidator).reason,
+      "active_generation_already_read",
+    );
 
     await manager.waitForAll();
     await new Promise<void>((resolve) => setTimeout(resolve, 250));
@@ -151,34 +117,29 @@ test("top-level get_subagent_result refuses repeated generation reads and retain
       undefined,
       toolContext(context),
     );
-    assert.equal(JSON.parse(resultText(consumed)).reason, "terminal_generation_already_consumed");
+    assert.equal(
+      parseJson(resultText(consumed), reasonValidator).reason,
+      "terminal_generation_already_consumed",
+    );
   } finally {
-    const shutdown = root.handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    await shutdown();
+    await root.shutdown();
   }
   assert.equal(registry[key], undefined);
 });
 
-test("top-level get_subagent_result treats an aborted wait as benign and releases its claim", async () => {
+test("top-level get_subagent_result treats an aborted wait as benign and releases its claim", async (t) => {
   const key = Symbol.for("pi-subagents:manager");
   // SAFETY: This test reads only the package's documented process-global manager slot.
   const registry = globalThis as typeof globalThis & {
     [registryKey: symbol]: GlobalManagerEntry | undefined;
   };
-  const root = fixture();
-  await subagentsExtension(root.pi);
+  const root = await fixture(t, "result-abort-probe");
   const manager = registry[key];
   assert.ok(manager);
   try {
-    const context = asExtensionContext({
-      cwd: process.cwd(),
-      sessionManager: { getSessionId: () => "result-abort-probe", getEntries: () => [] },
-    });
-    const start = root.handlers.get("session_start");
-    assert.ok(start);
-    await start({}, context);
-    const resultTool = root.tools.get("get_subagent_result");
+    const context = root.ctx;
+    await root.start();
+    const resultTool = root.tool("get_subagent_result");
     assert.ok(resultTool);
     const id = manager.spawn(root.pi, context, "implementer", "abort probe", {
       description: "abort probe",
@@ -201,26 +162,19 @@ test("top-level get_subagent_result treats an aborted wait as benign and release
     assert.ok(record);
     assert.match(claimSubagentResultRead(record).kind, /^(active|terminal)$/);
   } finally {
-    const shutdown = root.handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    await shutdown();
+    await root.shutdown();
   }
   assert.equal(registry[key], undefined);
 });
 
-test("get_workflow_result treats an aborted wait as benign and leaves the workflow unconsumed", async () => {
-  const root = fixture();
-  await subagentsExtension(root.pi);
-  const context = asExtensionContext({
-    cwd: process.cwd(),
-    sessionManager: { getSessionId: () => "workflow-abort-probe", getEntries: () => [] },
-  });
-  const start = root.handlers.get("session_start");
-  assert.ok(start);
-  await start({}, context);
+test("get_workflow_result treats an aborted wait as benign and leaves the workflow unconsumed", async (t) => {
+  await useProfileAgents(t);
+  const root = await fixture(t, "workflow-abort-probe");
+  const context = root.ctx;
+  await root.start();
   try {
-    const runTool = root.tools.get("workflow_run");
-    const resultTool = root.tools.get("get_workflow_result");
+    const runTool = root.tool("workflow_run");
+    const resultTool = root.tool("get_workflow_result");
     assert.ok(runTool);
     assert.ok(resultTool);
     const started = await runTool.execute(
@@ -258,8 +212,6 @@ test("get_workflow_result treats an aborted wait as benign and leaves the workfl
     );
     assert.match(resultText(stillAvailable), new RegExp(workflowId));
   } finally {
-    const shutdown = root.handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    await shutdown();
+    await root.shutdown();
   }
 });

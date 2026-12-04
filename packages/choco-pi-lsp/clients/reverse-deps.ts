@@ -126,6 +126,41 @@ export function patchReverseDependencyIndex(
   });
 }
 
+function addSnapshotImports(
+  index: ReverseDependencyIndex,
+  fileEntries: [string, NonNullable<ProjectSnapshot["files"]>[string]][],
+): void {
+  for (const [filePath, file] of fileEntries) {
+    const normalized = normalizeMapKey(file.path || filePath);
+    index.imports[normalized] = sortedUnique(file.imports ?? []);
+    index.importedBy[normalized] ??= [];
+    for (const imported of index.imports[normalized]) {
+      index.importedBy[imported] ??= [];
+      index.importedBy[imported].push(normalized);
+    }
+  }
+}
+
+function mergeSnapshotReverseDeps(
+  index: ReverseDependencyIndex,
+  reverseDeps: NonNullable<ProjectSnapshot["reverseDeps"]>,
+): void {
+  for (const [filePath, importers] of Object.entries(reverseDeps)) {
+    const normalized = normalizeMapKey(filePath);
+    index.importedBy[normalized] = sortedUnique([
+      ...(index.importedBy[normalized] ?? []),
+      ...importers,
+    ]);
+    index.imports[normalized] ??= [];
+    for (const importer of index.importedBy[normalized]) {
+      index.imports[importer] ??= [];
+      if (!index.imports[importer].includes(normalized)) {
+        index.imports[importer].push(normalized);
+      }
+    }
+  }
+}
+
 export function buildReverseDependencyIndexFromSnapshot(
   snapshot: ProjectSnapshot,
 ): ReverseDependencyIndex | null {
@@ -144,30 +179,8 @@ export function buildReverseDependencyIndexFromSnapshot(
     source: "project-snapshot",
   };
 
-  for (const [filePath, file] of fileEntries) {
-    const normalized = normalizeMapKey(file.path || filePath);
-    index.imports[normalized] = sortedUnique(file.imports ?? []);
-    index.importedBy[normalized] ??= [];
-    for (const imported of index.imports[normalized]) {
-      index.importedBy[imported] ??= [];
-      index.importedBy[imported].push(normalized);
-    }
-  }
-  for (const [filePath, importers] of Object.entries(reverseDeps)) {
-    const normalized = normalizeMapKey(filePath);
-    index.importedBy[normalized] = sortedUnique([
-      ...(index.importedBy[normalized] ?? []),
-      ...importers,
-    ]);
-    index.imports[normalized] ??= [];
-    for (const importer of index.importedBy[normalized]) {
-      index.imports[importer] ??= [];
-      if (!index.imports[importer].includes(normalized)) {
-        index.imports[importer].push(normalized);
-      }
-    }
-  }
-
+  addSnapshotImports(index, fileEntries);
+  mergeSnapshotReverseDeps(index, reverseDeps);
   return normalizeIndex(index);
 }
 
@@ -262,7 +275,7 @@ export function writeReverseDependencyIndexToSnapshot(args: {
     );
     return true;
   } catch (err) {
-    args.dbg?.(`reverse_deps: snapshot save failed: ${err}`);
+    args.dbg?.(`reverse_deps: snapshot save failed: ${String(err)}`);
     return false;
   }
 }

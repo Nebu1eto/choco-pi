@@ -1,5 +1,5 @@
 import type { RuntimeValue } from "../runtime-values.ts";
-import { isJsonRecord } from "../runtime-values.ts";
+import { isRuntimeRecord } from "../runtime-values.ts";
 import { stringField } from "./records.ts";
 
 export type CompactionMethod = "built-in" | "server-side" | "host" | "unknown";
@@ -103,5 +103,5 @@ export function isNoOpFallback(event: LaneEvent): boolean {
 }
 
 export function strategyOf(details: RuntimeValue): string | undefined {
-  return isJsonRecord(details) ? stringField(details, "strategy") : undefined;
+  return isRuntimeRecord(details) ? stringField(details, "strategy") : undefined;
 }

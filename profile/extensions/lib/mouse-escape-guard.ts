@@ -17,7 +17,7 @@ export function containsMouseReport(text: string): boolean {
 export function isMouseReport(data: string): boolean {
   if (!data.startsWith(ESC)) return false;
   const match = COMPLETE_TAIL.exec(data.slice(1));
-  return match !== null && match[0].length === data.length - 1;
+  return match?.[0].length === data.length - 1;
 }
 
 export type InputDecision = { consume: true } | { data: string } | undefined;

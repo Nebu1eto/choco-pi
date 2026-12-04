@@ -9,6 +9,7 @@ import {
 import { codeModeHostBinaryPath } from "../packages/choco-pi-code-mode/src/tools/code-mode/binary.ts";
 import { CodeModeHostClient } from "../packages/choco-pi-code-mode/src/tools/code-mode/host-client.ts";
 import { unavailableToolsGuardPreamble } from "../packages/choco-pi-code-mode/src/tools/code-mode/tools-namespace.ts";
+import { compareCodeUnits } from "./helpers/code-unit-order.ts";
 
 const CONTRACT_SENTENCES = [
   "notify(value) rejects empty or whitespace-only text; guard before calling.",
@@ -60,7 +61,7 @@ test("host notification validation and emitter return values agree with the help
       result.contentItems
         .filter((item) => item.type === "input_text")
         .map((item) => item.text)
-        .sort(),
+        .sort((left, right) => compareCodeUnits(String(left), String(right))),
       [
         "notification emitted",
         "text emitted",

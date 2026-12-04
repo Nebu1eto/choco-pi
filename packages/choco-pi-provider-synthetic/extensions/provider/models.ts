@@ -379,7 +379,7 @@ const ModelIdentifierSchema = obj({ id: unknown() }, { open: true });
 const hasModelIdentifier = compile(ModelIdentifierSchema).check;
 
 export function parseApiPrice(priceStr: string): number {
-  const match = priceStr.match(/\$?(\d+\.?\d*)/);
+  const match = /\$?(\d+\.?\d*)/.exec(priceStr);
   if (!match) return 0;
   const pricePerToken = Number.parseFloat(match[1]);
   return pricePerToken * 1_000_000;

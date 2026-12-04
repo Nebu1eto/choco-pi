@@ -20,16 +20,20 @@ export class CodeModeHostConnection {
   private readonly onFailure: (error: Error) => void;
   private requestId = 0;
   private ready: Promise<void> | undefined;
-  private pending = new Map<number, Pending>();
-  private initial = new Map<number, Pending>();
+  private readonly pending = new Map<number, Pending>();
+  private readonly initial = new Map<number, Pending>();
 
   constructor(options: HostConnectionOptions) {
     this.onMessage = options.onMessage;
     this.onFailure = options.onFailure;
     this.process = new CodeModeHostProcess({
       binary: options.binary,
-      onMessage: (message) => this.handleMessage(parseHostMessage(message)),
-      onFailure: (error) => this.failAll(error),
+      onMessage: (message) => {
+        this.handleMessage(parseHostMessage(message));
+      },
+      onFailure: (error) => {
+        this.failAll(error);
+      },
     });
   }
 
@@ -42,7 +46,10 @@ export class CodeModeHostConnection {
   }
 
   async start(): Promise<void> {
-    if (this.ready) return this.ready;
+    if (this.ready) {
+      await this.ready;
+      return;
+    }
     const ready = this.startProcess();
     this.ready = ready;
     try {
@@ -56,7 +63,12 @@ export class CodeModeHostConnection {
   private async startProcess(): Promise<void> {
     this.process.start();
     const handshake = new Promise<void>((resolve, reject) => {
-      this.pending.set(0, { resolve: () => resolve(), reject });
+      this.pending.set(0, {
+        resolve: () => {
+          resolve();
+        },
+        reject,
+      });
     });
     this.send({
       type: "connection/hello",

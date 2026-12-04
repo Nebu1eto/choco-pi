@@ -11,8 +11,8 @@ import {
   type DaybreakSource,
   type DaybreakState,
 } from "../../../packages/choco-pi-codex/src/providers/openai-codex/daybreak-types.ts";
-import { isBoolean, isFunction, isJsonRecord, isNumber } from "./runtime-values.ts";
-import type { JsonRecord, RuntimeValue } from "./runtime-values.ts";
+import { isBoolean, isFunction, isRuntimeRecord, isNumber } from "./runtime-values.ts";
+import type { RuntimeRecord, RuntimeValue } from "./runtime-values.ts";
 import { isOpenAISubscriptionSignIn, type FastModeAuthRegistry } from "./fast-mode-state.ts";
 
 export {
@@ -82,7 +82,7 @@ export function restoreDaybreakInitialization(
   for (const entry of entries ?? []) {
     if (entry.type !== "custom" || entry.customType !== DAYBREAK_ENTRY) continue;
     const data = entry.data;
-    if (!isJsonRecord(data) || !(isBoolean(data.enabled) || data.enabled === "auto")) continue;
+    if (!isRuntimeRecord(data) || !(isBoolean(data.enabled) || data.enabled === "auto")) continue;
     const revision =
       isNumber(data.revision) && Number.isSafeInteger(data.revision) && data.revision >= 0
         ? data.revision
@@ -100,6 +100,89 @@ export function restoreDaybreakInitialization(
   return restored;
 }
 
+type DaybreakHostApi = Parameters<ReturnType<DaybreakBridge["createExtension"]>>[0];
+
+function createDaybreakController(
+  registrations: Map<string, StoredState>,
+  input: DaybreakRegistration,
+): DaybreakController {
+  const initial = restoreDaybreakInitialization(input.entries, input.initial);
+  let state: DaybreakState = {
+    sessionId: input.sessionId,
+    requested: initial.requested,
+    source: initial.source,
+    revision: initial.revision,
+    generation: input.generation,
+    outcome: defaultDaybreakOutcome(initial.requested),
+  };
+  const listeners = new Set<() => void>();
+  const notify = (): void => {
+    for (const listener of listeners) listener();
+  };
+  const isCurrent = (): boolean => registrations.get(input.sessionId)?.controller === controller;
+  const controller: DaybreakController = {
+    getState: () => state,
+    subscribe(listener) {
+      if (!isCurrent()) return () => {};
+      listeners.add(listener);
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listeners.delete(listener);
+      };
+    },
+    set(requested, source = "explicit") {
+      if (!isCurrent()) throw new Error("Daybreak controller is stale.");
+      const next: DaybreakState = {
+        ...state,
+        requested,
+        source,
+        revision: state.revision + 1,
+        outcome: defaultDaybreakOutcome(requested),
+      };
+      input.persist?.(next);
+      state = next;
+      notify();
+      return state;
+    },
+    report(outcome, revision) {
+      if (!isCurrent() || revision !== state.revision) return;
+      if (!state.requested || outcome === "off") return;
+      if (state.outcome === outcome) return;
+      state = { ...state, outcome };
+      notify();
+    },
+    dispose() {
+      listeners.clear();
+      const current = registrations.get(input.sessionId);
+      if (current?.controller !== controller) return;
+      registrations.delete(input.sessionId);
+      current.unregisterCleanup();
+    },
+  };
+  return controller;
+}
+
+function daybreakHooksFor(pi: DaybreakHostApi): DaybreakExtensionHooks {
+  return {
+    appendEntry: (type, data) => {
+      pi.appendEntry(type, data);
+    },
+    onSessionStart: (handler) =>
+      pi.on("session_start", (_event, ctx) => {
+        handler(ctx);
+      }),
+    onSessionTree: (handler) =>
+      pi.on("session_tree", (_event, ctx) => {
+        handler(ctx);
+      }),
+    onBeforeProviderRequest: (handler) =>
+      pi.on("before_provider_request", (event, ctx) => handler(event.payload, ctx)),
+    onSessionShutdown: (handler) => pi.on("session_shutdown", handler),
+  };
+}
+
 export function createDaybreakBridge(): DaybreakBridge {
   const registrations = new Map<string, StoredState>();
 
@@ -112,65 +195,10 @@ export function createDaybreakBridge(): DaybreakBridge {
 
       existing?.controller.dispose();
 
-      const initial = restoreDaybreakInitialization(input.entries, input.initial);
-      let state: DaybreakState = {
-        sessionId: input.sessionId,
-        requested: initial.requested,
-        source: initial.source,
-        revision: initial.revision,
-        generation: input.generation,
-        outcome: defaultDaybreakOutcome(initial.requested),
-      };
-      const listeners = new Set<() => void>();
-      const notify = (): void => {
-        for (const listener of listeners) listener();
-      };
-      const isCurrent = (): boolean =>
-        registrations.get(input.sessionId)?.controller === controller;
-      const controller: DaybreakController = {
-        getState: () => state,
-        subscribe(listener) {
-          if (!isCurrent()) return () => {};
-          listeners.add(listener);
-          let subscribed = true;
-          return () => {
-            if (!subscribed) return;
-            subscribed = false;
-            listeners.delete(listener);
-          };
-        },
-        set(requested, source = "explicit") {
-          if (!isCurrent()) throw new Error("Daybreak controller is stale.");
-          const next: DaybreakState = {
-            ...state,
-            requested,
-            source,
-            revision: state.revision + 1,
-            outcome: defaultDaybreakOutcome(requested),
-          };
-          input.persist?.(next);
-          state = next;
-          notify();
-          return state;
-        },
-        report(outcome, revision) {
-          if (!isCurrent() || revision !== state.revision) return;
-          if (!state.requested || outcome === "off") return;
-          if (state.outcome === outcome) return;
-          state = { ...state, outcome };
-          notify();
-        },
-        dispose() {
-          listeners.clear();
-          const current = registrations.get(input.sessionId);
-          if (current?.controller !== controller) return;
-          registrations.delete(input.sessionId);
-          current.unregisterCleanup();
-        },
-      };
+      const controller = createDaybreakController(registrations, input);
       const unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
         if (sessionId !== undefined && sessionId !== input.sessionId) return;
-        if (isCurrent()) controller.dispose();
+        if (registrations.get(input.sessionId)?.controller === controller) controller.dispose();
       });
       registrations.set(input.sessionId, {
         controller,
@@ -183,22 +211,15 @@ export function createDaybreakBridge(): DaybreakBridge {
     get: (sessionId) => registrations.get(sessionId)?.controller,
     createExtension(input) {
       return (pi) => {
-        installDaybreakExtension(bridge, input, {
-          appendEntry: (type, data) => pi.appendEntry(type, data),
-          onSessionStart: (handler) => pi.on("session_start", (_event, ctx) => handler(ctx)),
-          onSessionTree: (handler) => pi.on("session_tree", (_event, ctx) => handler(ctx)),
-          onBeforeProviderRequest: (handler) =>
-            pi.on("before_provider_request", (event, ctx) => handler(event.payload, ctx)),
-          onSessionShutdown: (handler) => pi.on("session_shutdown", handler),
-        });
+        installDaybreakExtension(bridge, input, daybreakHooksFor(pi));
       };
     },
   };
   return bridge;
 }
 
-export function stripStaleDaybreakAccess(payload: RuntimeValue): JsonRecord | undefined {
-  if (!isJsonRecord(payload) || !(DAYBREAK_ACCESS_FIELD in payload)) return undefined;
+export function stripStaleDaybreakAccess(payload: RuntimeValue): RuntimeRecord | undefined {
+  if (!isRuntimeRecord(payload) || !(DAYBREAK_ACCESS_FIELD in payload)) return undefined;
   const { [DAYBREAK_ACCESS_FIELD]: _stale, ...rest } = payload;
   return rest;
 }
@@ -253,7 +274,9 @@ export function installDaybreakExtension(
       ...input,
       sessionId: ctx.sessionManager.getSessionId(),
       generation,
-      persist: (state) => hooks.appendEntry(DAYBREAK_ENTRY, daybreakEntryData(state)),
+      persist: (state) => {
+        hooks.appendEntry(DAYBREAK_ENTRY, daybreakEntryData(state));
+      },
     } satisfies Omit<DaybreakRegistration, "entries">;
     controller = initialOverridesHistory
       ? bridge.register(registration)

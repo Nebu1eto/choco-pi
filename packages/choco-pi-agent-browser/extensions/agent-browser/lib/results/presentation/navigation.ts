@@ -46,19 +46,23 @@ const GET_RESULT_FIELDS: GetResultFields = {
   value: "value",
 };
 
-function getScalarExtractionResult<Value>(
+function getScalarResultField<Value>(
   commandInfo: CommandInfo,
   data: Record<string, Value>,
 ): string | undefined {
+  if (Object.hasOwn(data, "result")) return "result";
   const fallbackField =
     commandInfo.command === "get" && commandInfo.subcommand
       ? (GET_RESULT_FIELDS[commandInfo.subcommand] ?? "")
       : "";
-  const resultField = Object.hasOwn(data, "result")
-    ? "result"
-    : fallbackField.length > 0 && Object.hasOwn(data, fallbackField)
-      ? fallbackField
-      : undefined;
+  return fallbackField.length > 0 && Object.hasOwn(data, fallbackField) ? fallbackField : undefined;
+}
+
+function getScalarExtractionResult<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const resultField = getScalarResultField(commandInfo, data);
   if (resultField === undefined) return undefined;
   const result = data[resultField];
   if (hasRuntimeType(result, "string")) return result.trim().length > 0 ? result : "(empty string)";
@@ -171,55 +175,85 @@ export function formatNavigationSummary(summary: NavigationSummary): string | un
   return normalized.title ?? normalized.url;
 }
 
-export function buildPageChangeSummary(options: {
+interface PageChangeSummaryOptions {
   artifacts?: FileArtifactMetadata[];
   commandInfo: CommandInfo;
   data: unknown;
   nextActions?: Array<{ id: string }>;
   savedFilePath?: string;
   summary: string;
-}): AgentBrowserPageChangeSummary | undefined {
-  const { artifacts, commandInfo, data, nextActions, savedFilePath } = options;
-  const artifactCount = artifacts?.length ?? 0;
-  const navigation = isRecord(data)
-    ? getNormalizedNavigationSummary(
-        getNavigationSummary(data) ??
-          (isPageChangeSummaryCommand(commandInfo.command)
-            ? getTopLevelNavigationSummary(data)
-            : undefined),
-      )
-    : undefined;
-  const confirmationRequired = detectConfirmationRequired(data) !== undefined;
-  if (
+}
+
+type PageChangeNavigation = ReturnType<typeof getNormalizedNavigationSummary>;
+
+function getPageChangeNavigation(options: PageChangeSummaryOptions): PageChangeNavigation {
+  const { commandInfo, data } = options;
+  if (!isRecord(data)) return undefined;
+  return getNormalizedNavigationSummary(
+    getNavigationSummary(data) ??
+      (isPageChangeSummaryCommand(commandInfo.command)
+        ? getTopLevelNavigationSummary(data)
+        : undefined),
+  );
+}
+
+function getPageChangeType(
+  options: PageChangeSummaryOptions,
+  artifactCount: number,
+  navigation: PageChangeNavigation,
+  confirmationRequired: boolean,
+): AgentBrowserPageChangeSummary["changeType"] {
+  if (options.savedFilePath || artifactCount > 0) return "artifact";
+  if (navigation) return "navigation";
+  return confirmationRequired ? "confirmation" : "mutation";
+}
+
+function describePageChange(
+  options: PageChangeSummaryOptions,
+  changeType: AgentBrowserPageChangeSummary["changeType"],
+  artifactCount: number,
+  navigation: PageChangeNavigation,
+): string {
+  const parts = [options.commandInfo.command ?? "agent-browser", changeType];
+  if (navigation?.title) parts.push(navigation.title);
+  if (navigation?.url) parts.push(navigation.url);
+  if (options.savedFilePath) parts.push(options.savedFilePath);
+  else if (artifactCount > 0)
+    parts.push(`${artifactCount} artifact${artifactCount === 1 ? "" : "s"}`);
+  return parts.join(" → ");
+}
+
+function isUnchangedPage(
+  options: PageChangeSummaryOptions,
+  artifactCount: number,
+  navigation: PageChangeNavigation,
+  confirmationRequired: boolean,
+): boolean {
+  return (
     !navigation &&
     !confirmationRequired &&
     artifactCount === 0 &&
-    !savedFilePath &&
-    !isPageChangeSummaryCommand(commandInfo.command)
-  ) {
-    return undefined;
-  }
-  const changeType: AgentBrowserPageChangeSummary["changeType"] =
-    savedFilePath || artifactCount > 0
-      ? "artifact"
-      : navigation
-        ? "navigation"
-        : confirmationRequired
-          ? "confirmation"
-          : "mutation";
-  const parts = [commandInfo.command ?? "agent-browser", changeType];
-  if (navigation?.title) parts.push(navigation.title);
-  if (navigation?.url) parts.push(navigation.url);
-  if (savedFilePath) parts.push(savedFilePath);
-  else if (artifactCount > 0)
-    parts.push(`${artifactCount} artifact${artifactCount === 1 ? "" : "s"}`);
+    !options.savedFilePath &&
+    !isPageChangeSummaryCommand(options.commandInfo.command)
+  );
+}
+
+export function buildPageChangeSummary(
+  options: PageChangeSummaryOptions,
+): AgentBrowserPageChangeSummary | undefined {
+  const { commandInfo, nextActions, savedFilePath } = options;
+  const artifactCount = options.artifacts?.length ?? 0;
+  const navigation = getPageChangeNavigation(options);
+  const confirmationRequired = detectConfirmationRequired(options.data) !== undefined;
+  if (isUnchangedPage(options, artifactCount, navigation, confirmationRequired)) return undefined;
+  const changeType = getPageChangeType(options, artifactCount, navigation, confirmationRequired);
   const pageChangeSummary: PageChangeSummaryDraft = {};
   if (artifactCount > 0) pageChangeSummary.artifactCount = artifactCount;
   pageChangeSummary.changeType = changeType;
   if (commandInfo.command) pageChangeSummary.command = commandInfo.command;
   if (nextActions) pageChangeSummary.nextActionIds = nextActions.map((action) => action.id);
   if (savedFilePath) pageChangeSummary.savedFilePath = savedFilePath;
-  pageChangeSummary.summary = parts.join(" → ");
+  pageChangeSummary.summary = describePageChange(options, changeType, artifactCount, navigation);
   if (navigation?.title) pageChangeSummary.title = navigation.title;
   if (navigation?.url) pageChangeSummary.url = navigation.url;
   return isCompletePageChangeSummary(pageChangeSummary) ? pageChangeSummary : undefined;

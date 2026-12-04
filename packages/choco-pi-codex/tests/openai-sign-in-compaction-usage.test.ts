@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  SessionBeforeCompactEvent,
-  Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
+import {
+  FixtureModelRegistry,
+  makeExtensionAPI,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  plainTheme,
+} from "../../../tests/helpers/host-fixtures.ts";
+import { makeCodexModel } from "./codex-host-fixtures.ts";
 import { resolveNativeCompactionEnvironment } from "../src/adapter/compaction/compaction-runtime.ts";
 import {
   handleCodexSessionBeforeCompact,
@@ -27,46 +31,69 @@ import { createCodexExtensionRuntime } from "../src/extension/runtime.ts";
 import { resolveCodexRuntimePlanForState } from "../src/adapter/activation/runtime-plan.ts";
 import { createUsageTab } from "../src/ui/settings/usage-tab.ts";
 
-type FixtureValue = {} | null | undefined;
-function fixture<T>(value: FixtureValue): T {
-  // SAFETY: Fixtures provide only the host members the code under test reaches.
-  return value as T;
-}
-
 const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 
 function model(provider: string, api: string, baseUrl: string): Model<Api> {
-  return fixture<Model<Api>>({ provider, api, id: "gpt-5.5", baseUrl, reasoning: true });
+  return makeCodexModel({
+    provider,
+    api,
+    id: "gpt-5.5",
+    name: "gpt-5.5",
+    baseUrl,
+    reasoning: true,
+  });
 }
 
 const signInModel = () => model("openai", "openai-responses", OPENAI_PLATFORM_BASE_URL);
 const apiKeyModel = () => model("openai", "openai-responses", OPENAI_PLATFORM_BASE_URL);
 const codexModel = () => model("openai-codex", "openai-codex-responses", CODEX_BASE_URL);
 
-type Calls = { auth: number; providerAuth: number; notify: [string, string][] };
+type Calls = { auth: number; providerAuth: number; notify: [string, string | undefined][] };
+
+class SignInModelRegistry extends FixtureModelRegistry {
+  readonly #oauth: boolean;
+  readonly #apiKey: string;
+  readonly #configured: boolean;
+  readonly #calls: Calls;
+
+  constructor(oauth: boolean, apiKey: string, configured: boolean, calls: Calls) {
+    super([]);
+    this.#oauth = oauth;
+    this.#apiKey = apiKey;
+    this.#configured = configured;
+    this.#calls = calls;
+  }
+
+  override isUsingOAuth(): boolean {
+    return this.#oauth;
+  }
+
+  override getApiKeyAndHeaders(): ReturnType<ModelRegistry["getApiKeyAndHeaders"]> {
+    this.#calls.auth++;
+    return Promise.resolve({ ok: true, apiKey: this.#apiKey });
+  }
+
+  override getProviderAuthStatus(): ReturnType<ModelRegistry["getProviderAuthStatus"]> {
+    return { configured: this.#configured };
+  }
+
+  override getProviderAuth(): ReturnType<ModelRegistry["getProviderAuth"]> {
+    this.#calls.providerAuth++;
+    return Promise.resolve(undefined);
+  }
+}
 
 function context(current: Model<Api>, oauth: boolean, apiKey: string, calls: Calls) {
-  return fixture<ExtensionContext>({
+  return makeExtensionContext({
     model: current,
     signal: undefined,
-    sessionManager: { getSessionId: () => "openai-sign-in-session" },
-    ui: {
-      notify(message: string, level: string) {
-        calls.notify.push([message, level]);
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => "openai-sign-in-session" }),
+    ui: makeExtensionUIContext({
+      notify: (message, type) => {
+        calls.notify.push([message, type]);
       },
-    },
-    modelRegistry: {
-      isUsingOAuth: () => oauth,
-      getApiKeyAndHeaders() {
-        calls.auth++;
-        return Promise.resolve({ ok: true, apiKey });
-      },
-      getProviderAuthStatus: () => ({ configured: true }),
-      getProviderAuth() {
-        calls.providerAuth++;
-        return Promise.resolve(undefined);
-      },
-    },
+    }),
+    modelRegistry: new SignInModelRegistry(oauth, apiKey, true, calls),
   });
 }
 
@@ -94,7 +121,7 @@ test("compaction resolver rejects openai sign-in before auth or network", async 
     resolveNativeCompactionEnvironment(context(signInModel(), true, "oauth-token", calls)),
   );
   assert.equal(result.ok, false);
-  assert.equal(result.ok ? undefined : result.reason, "openai-subscription-sign-in");
+  assert.equal(result.reason, "openai-subscription-sign-in");
   assert.equal(calls.auth, 0);
   assert.equal(fetches, 0);
 });
@@ -117,9 +144,7 @@ test("compaction resolver keeps sk- openai and openai-codex runtimes", async () 
 });
 
 function adapterState() {
-  const runtime = createCodexExtensionRuntime(
-    fixture<ExtensionAPI>({ on() {}, getActiveTools: () => [], setActiveTools() {} }),
-  );
+  const runtime = createCodexExtensionRuntime(makeExtensionAPI());
   const state = runtime.state;
   state.config = {
     ...state.config,
@@ -134,15 +159,28 @@ test("session_before_compact on openai sign-in falls back to Pi compaction with 
   const calls = newCalls();
   const ctx = context(signInModel(), true, "oauth-token", calls);
   const state = adapterState();
-  const event = fixture<SessionBeforeCompactEvent>({
+  const event: SessionBeforeCompactEvent = {
+    type: "session_before_compact",
     reason: "threshold",
+    willRetry: false,
     signal: new AbortController().signal,
-    preparation: { tokensBefore: 10, firstKeptEntryId: "entry" },
-  });
+    branchEntries: [],
+    preparation: {
+      tokensBefore: 10,
+      firstKeptEntryId: "entry",
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+    },
+  };
   const journal: string[] = [];
-  const pi = fixture<ExtensionAPI>({
+  const pi = makeExtensionAPI({
     getThinkingLevel: () => "off",
-    appendEntry: (customType: string) => journal.push(customType),
+    appendEntry: (customType) => {
+      journal.push(customType);
+    },
   });
   assert.equal(resolveCodexRuntimePlanForState(ctx, state).nativeCompaction, true);
   const { result, fetches } = await withFetchCounter(async () => [
@@ -157,7 +195,6 @@ test("session_before_compact on openai sign-in falls back to Pi compaction with 
   ]);
   assert.deepEqual(journal, ["choco-compaction-lane", "choco-compaction-lane"]);
 });
-
 function summarizationPayload() {
   return {
     model: "gpt-5.5",
@@ -247,17 +284,10 @@ test("codex usage is unavailable for openai sign-in without any request", async 
 
 test("codex usage is unavailable without an openai-codex credential and never resolves auth", async () => {
   const calls = newCalls();
-  const ctx = fixture<ExtensionContext>({
+  const ctx = makeExtensionContext({
     model: codexModel(),
     signal: undefined,
-    modelRegistry: {
-      isUsingOAuth: () => true,
-      getProviderAuthStatus: () => ({ configured: false }),
-      getProviderAuth() {
-        calls.providerAuth++;
-        return Promise.resolve(undefined);
-      },
-    },
+    modelRegistry: new SignInModelRegistry(true, "", false, calls),
   });
   const { result, fetches } = await withFetchCounter(() => fetchCodexUsage(ctx));
   assert.deepEqual(result, { unavailable: true, reason: CODEX_USAGE_NO_CREDENTIAL_REASON });
@@ -273,10 +303,7 @@ test("codex usage keeps the openai-codex auth path when a credential is configur
 });
 
 test("usage tab renders the unavailable reason without a reset action", () => {
-  const theme = fixture<Theme>({
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  });
+  const theme = plainTheme();
   const tab = createUsageTab(
     context(signInModel(), true, "oauth-token", newCalls()),
     { initialUsage: { unavailable: true, reason: OPENAI_SIGN_IN_USAGE_REASON } },

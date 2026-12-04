@@ -47,7 +47,7 @@ async function chooseModel(ctx: ExtensionCommandContext): Promise<string | undef
   return ctx.ui.select("Model for the new session", labels);
 }
 
-export function installUserCommands(
+function registerSessionNewCommand(
   pi: ExtensionAPI,
   createIndependentSession: CreateIndependentSessionFn,
 ): void {
@@ -74,7 +74,9 @@ export function installUserCommands(
       }
     },
   });
+}
 
+function registerSessionsCommand(pi: ExtensionAPI): void {
   pi.registerCommand("sessions", {
     description: "List choco-pi conversations for the current project",
     handler: async (args, ctx) => {
@@ -93,12 +95,14 @@ export function installUserCommands(
       }
     },
   });
+}
 
+function registerSessionSendCommand(pi: ExtensionAPI): void {
   pi.registerCommand("session-send", {
     description: "Steer a live conversation: /session-send <id> [queue|steer] <message>",
     handler: async (args, ctx) => {
       try {
-        const match = args.trim().match(/^(\S+)\s+(?:(queue|steer)\s+)?([\s\S]+)$/);
+        const match = /^(\S+)\s+(?:(queue|steer)\s+)?([\s\S]+)$/.exec(args.trim());
         if (!match) throw new Error("Usage: /session-send <id> [queue|steer] <message>");
         const [, sessionId, mode, message] = match;
         const result = await sendSessionMessage(ctx, {
@@ -115,7 +119,9 @@ export function installUserCommands(
       }
     },
   });
+}
 
+function registerSessionReadCommand(pi: ExtensionAPI): void {
   pi.registerCommand("session-read", {
     description: "Read another conversation: /session-read <id> [limit] [include-tools]",
     handler: async (args, ctx) => {
@@ -132,7 +138,9 @@ export function installUserCommands(
       }
     },
   });
+}
 
+function registerSessionWaitCommand(pi: ExtensionAPI): void {
   pi.registerCommand("session-wait", {
     description: "Wait for another conversation: /session-wait <id> [seconds] [after-cursor]",
     handler: async (args, ctx) => {
@@ -159,7 +167,18 @@ export function installUserCommands(
   });
 }
 
-export function installAgentTools(
+export function installUserCommands(
+  pi: ExtensionAPI,
+  createIndependentSession: CreateIndependentSessionFn,
+): void {
+  registerSessionNewCommand(pi, createIndependentSession);
+  registerSessionsCommand(pi);
+  registerSessionSendCommand(pi);
+  registerSessionReadCommand(pi);
+  registerSessionWaitCommand(pi);
+}
+
+function registerSessionCreateTool(
   pi: ExtensionAPI,
   createIndependentSession: CreateIndependentSessionFn,
 ): void {
@@ -196,7 +215,9 @@ export function installAgentTools(
         }),
       ),
   });
+}
 
+function registerSessionSendTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "session_send",
     label: "Send conversation message",
@@ -223,7 +244,9 @@ export function installAgentTools(
         }),
       ),
   });
+}
 
+function registerSessionListTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "session_list",
     label: "List conversations",
@@ -234,7 +257,9 @@ export function installAgentTools(
     execute: async (_toolCallId, _params, _signal, _onUpdate, ctx) =>
       toolResult(await listProjectSessions(ctx.cwd)),
   });
+}
 
+function registerSessionReadTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "session_read",
     label: "Read conversation",
@@ -264,7 +289,9 @@ export function installAgentTools(
         await readSessionTranscript(ctx.cwd, params.session_id, params.limit, params.include_tools),
       ),
   });
+}
 
+function registerSessionWaitTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "session_wait",
     label: "Wait for conversation",
@@ -304,4 +331,15 @@ export function installAgentTools(
         ),
       ),
   });
+}
+
+export function installAgentTools(
+  pi: ExtensionAPI,
+  createIndependentSession: CreateIndependentSessionFn,
+): void {
+  registerSessionCreateTool(pi, createIndependentSession);
+  registerSessionSendTool(pi);
+  registerSessionListTool(pi);
+  registerSessionReadTool(pi);
+  registerSessionWaitTool(pi);
 }

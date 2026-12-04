@@ -73,7 +73,7 @@ function contentOf(message: WireMessage) {
 
 function findCheckpoint(host: Host): Checkpoint | undefined {
   const entry = host.manager.getBranch().findLast((item) => item.type === "compaction");
-  if (!entry || entry.type !== "compaction") return undefined;
+  if (entry?.type !== "compaction") return undefined;
   const details: unknown = entry.details;
   return isAnthropicDetails(details) ? { id: entry.id, details } : undefined;
 }

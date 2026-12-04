@@ -23,7 +23,6 @@ import {
 } from "../packages/choco-pi-code-mode/src/tools/code-mode/registered-tool-bridge.ts";
 import { buildBridgedToolsLine } from "../packages/choco-pi-code-mode/src/tools/code-mode/custom-tool-prompt.ts";
 import { scopeAllToolsToDeferredCustom } from "../packages/choco-pi-code-mode/src/tools/code-mode/tool-source.ts";
-import type { CodeModeToolDefinition } from "../packages/choco-pi-code-mode/src/tools/code-mode/types.ts";
 import {
   createToolSearchToolDefinition,
   EXEC_DIRECT_ONLY_TOOL_NAMES,
@@ -36,11 +35,11 @@ function makeTool(name: string, parameters: JsonSchema, promptSnippet?: string):
     description: name + " description",
     promptSnippet,
     parameters: hostParams(parameters),
-    async execute(_toolCallId: string) {
-      return {
+    execute(_toolCallId: string) {
+      return Promise.resolve({
         content: [{ type: "text" as const, text: name + " ran" }],
         details: undefined,
-      };
+      });
     },
   };
 }
@@ -168,7 +167,7 @@ test("the prompt catalogs bridged tools with deterministic summaries", () => {
     ]),
   );
   // SAFETY: ProgrammaticCodeModeToolDefinition is a CodeModeToolDefinition member.
-  const line = buildBridgedToolsLine(bridged as CodeModeToolDefinition[]);
+  const line = buildBridgedToolsLine(bridged);
   assert.match(line, /^Pi tools callable in exec/);
   assert.match(line, /ALL_TOOLS/);
   assert.match(
@@ -200,7 +199,7 @@ test("bridged tools stay discoverable in ALL_TOOLS and callable through the guar
     makeRunner([makeTool("read_symbol", obj({ path: str() }, { open: true }))]),
   );
   // SAFETY: ProgrammaticCodeModeToolDefinition is a CodeModeToolDefinition member.
-  const preamble = scopeAllToolsToDeferredCustom("text(1);", bridged as CodeModeToolDefinition[]);
+  const preamble = scopeAllToolsToDeferredCustom("text(1);", bridged);
   assert.match(preamble, /ALL_TOOLS=globalThis.ALL_TOOLS.filter/);
   assert.match(preamble, /\["read_symbol"\]/, "bridged name survives the ALL_TOOLS filter");
   assert.match(
@@ -253,8 +252,8 @@ test("bridgedToolUsage renders enums, array elements, and union discriminators",
         { open: true },
       ),
     ),
-    async execute() {
-      return { content: [], details: {} };
+    execute() {
+      return Promise.resolve({ content: [], details: {} });
     },
   };
   assert.equal(

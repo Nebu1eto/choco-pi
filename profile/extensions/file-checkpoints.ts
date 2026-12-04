@@ -1,8 +1,10 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import {
   InteractiveMode,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type MessageStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   adoptCheckpoints,
@@ -38,7 +40,7 @@ import {
   type SessionTurn,
   type TurnTimelineItem,
 } from "./checkpoints/turns.ts";
-import { propertiesWhen, reinterpretHostValue, type RuntimeValue } from "./lib/runtime-values.ts";
+import { propertiesWhen, type RuntimeValue } from "./lib/runtime-values.ts";
 
 export {
   buildTurnTimeline,
@@ -90,51 +92,268 @@ const SINGLE_ACTION_NOTICES = {
 } satisfies Record<Exclude<PickerMode, "checkpoint">, string>;
 
 type ForkSelectorHost = {
-  showUserMessageSelector: () => void;
   session: { prompt: (text: string) => Promise<void> };
-  __chocoPiCheckpointPickerApplied?: boolean;
 };
 
+const CHECKPOINT_PICKER_APPLIED = "__chocoPiCheckpointPickerApplied";
+
 function failureDetail(error: RuntimeValue): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessage(error);
 }
 
-export default function fileCheckpoints(pi: ExtensionAPI): void {
-  let state: CaptureState | undefined;
-  let generation = 0;
-  let forkCommandRegistered = false;
+type PickerKey = NonNullable<ReturnType<typeof resolvePickerKey>>;
 
-  function captureState(ctx: ExtensionContext): CaptureState {
-    const sessionId = ctx.sessionManager.getSessionId();
-    if (!state || state.sessionId !== sessionId) {
-      state = { sessionId, ref: sessionCheckpointRef(sessionId) };
-    }
-    return state;
+type CheckpointPicker = {
+  mode: PickerMode;
+  items: readonly TurnTimelineItem[];
+  unavailable: string | undefined;
+  action: TurnAction | undefined;
+  currentIndex: number | undefined;
+  lastIndex: number;
+  selectedIndex: number;
+  notice: string | undefined;
+  done: (choice: PickerChoice | undefined) => void;
+  requestRender: () => void;
+};
+
+function turnChoice(turn: SessionTurn, action: TurnAction | undefined): PickerChoice {
+  return action ? { kind: "turn", turn, action } : { kind: "turn", turn };
+}
+
+function turnChoiceLabel(mode: PickerMode, turn: SessionTurn): string {
+  const missing = mode === "checkpoint" && !turn.checkpoint ? " (no checkpoint)" : "";
+  return `Turn ${turn.index} · ${turn.label}${missing}`;
+}
+
+async function selectTargetFromList(
+  ctx: ExtensionCommandContext,
+  items: readonly TurnTimelineItem[],
+  mode: PickerMode,
+): Promise<PickerChoice | undefined> {
+  const showsCurrent = pickerShowsCurrentState(mode);
+  const reversed = items.toReversed();
+  const current =
+    mode === "checkpoint" ? `${CURRENT_STATE_LABEL} · fork only` : CURRENT_STATE_LABEL;
+  const leading = showsCurrent ? [current] : [];
+  const choices = [...leading, ...reversed.map(({ turn }) => turnChoiceLabel(mode, turn))];
+  const picked = await ctx.ui.select(PICKER_TITLES[mode], choices);
+  if (!picked) return undefined;
+  if (showsCurrent && picked === current) return { kind: "current" };
+  const turn = reversed[choices.indexOf(picked) - leading.length]?.turn;
+  if (!turn) return undefined;
+  return turnChoice(turn, pickerModeAction(mode));
+}
+
+function showPickerNotice(picker: CheckpointPicker, notice: string | undefined): void {
+  picker.notice = notice;
+  picker.requestRender();
+}
+
+function chooseCurrentState(picker: CheckpointPicker, key: PickerKey): void {
+  if (key.kind === "choose" || (key.kind === "act" && key.action === "fork")) {
+    picker.done({ kind: "current" });
+    return;
   }
+  showPickerNotice(
+    picker,
+    "The current state can only be forked; pick an earlier turn to rewind or roll back.",
+  );
+}
 
-  function recordFailure(ctx: ExtensionContext, current: CaptureState, error: RuntimeValue): void {
-    const detail = failureDetail(error);
-    current.lastFailure = detail;
-    if (error instanceof CheckpointError && error.kind === "unsupported") {
-      current.disabledReason = detail;
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `File checkpoints are off for this session: ${detail} Conversation rewind and fork still work.`,
-          "warning",
-        );
-      }
+function chooseFocusedTurn(picker: CheckpointPicker, key: PickerKey): void {
+  const focused = picker.items[picker.selectedIndex]?.turn;
+  if (!focused) return;
+  if (key.kind === "choose") {
+    picker.done(turnChoice(focused, picker.action));
+    return;
+  }
+  if (key.kind !== "act") return;
+  if (key.action === "rollback" && !focused.checkpoint) {
+    showPickerNotice(
+      picker,
+      picker.unavailable ?? "This turn has no file checkpoint, so rollback is unavailable.",
+    );
+    return;
+  }
+  picker.done({ kind: "turn", turn: focused, action: key.action });
+}
+
+function handlePickerInput(picker: CheckpointPicker, data: string): void {
+  const key = resolvePickerKey(data);
+  if (!key) return;
+  if (key.kind === "cancel") {
+    picker.done(undefined);
+    return;
+  }
+  if (key.kind === "move") {
+    picker.selectedIndex = Math.min(
+      picker.lastIndex,
+      Math.max(0, picker.selectedIndex + key.delta),
+    );
+    picker.requestRender();
+    return;
+  }
+  if (key.kind === "jump") {
+    picker.selectedIndex = key.position === "first" ? 0 : picker.lastIndex;
+    picker.requestRender();
+    return;
+  }
+  if (picker.mode !== "checkpoint" && key.kind === "act" && key.action !== picker.action) {
+    showPickerNotice(picker, SINGLE_ACTION_NOTICES[picker.mode]);
+    return;
+  }
+  if (picker.selectedIndex === picker.currentIndex) chooseCurrentState(picker, key);
+  else chooseFocusedTurn(picker, key);
+}
+
+function selectTargetInTui(
+  ctx: ExtensionCommandContext,
+  items: readonly TurnTimelineItem[],
+  unavailable: string | undefined,
+  mode: PickerMode,
+): Promise<PickerChoice | undefined> {
+  const currentIndex = pickerShowsCurrentState(mode) ? items.length : undefined;
+  const lastIndex = currentIndex ?? items.length - 1;
+  return ctx.ui.custom<PickerChoice | undefined>((tui, theme, _keybindings, done) => {
+    const picker: CheckpointPicker = {
+      mode,
+      items,
+      unavailable,
+      action: pickerModeAction(mode),
+      currentIndex,
+      lastIndex,
+      selectedIndex: mode === "fork" ? lastIndex : Math.max(0, items.length - 1),
+      notice: mode === "checkpoint" ? unavailable : undefined,
+      done,
+      requestRender: () => {
+        tui.requestRender();
+      },
+    };
+    return {
+      render: (width: number) =>
+        renderCheckpointPicker({
+          mode,
+          items,
+          selectedIndex: picker.selectedIndex,
+          width,
+          theme,
+          ...propertiesWhen(picker.notice, () => ({ notice: picker.notice })),
+        }),
+      invalidate: () => {},
+      handleInput: (data: string) => {
+        handlePickerInput(picker, data);
+      },
+    };
+  });
+}
+
+async function selectTarget(
+  ctx: ExtensionCommandContext,
+  items: readonly TurnTimelineItem[],
+  unavailable: string | undefined,
+  mode: PickerMode,
+): Promise<PickerChoice | undefined> {
+  if (ctx.mode !== "tui") return selectTargetFromList(ctx, items, mode);
+  return selectTargetInTui(ctx, items, unavailable, mode);
+}
+
+async function chooseAction(
+  ctx: ExtensionCommandContext,
+  turn: SessionTurn,
+): Promise<TurnAction | undefined> {
+  const available: TurnAction[] = turn.checkpoint
+    ? ["rewind", "rollback", "fork"]
+    : ["rewind", "fork"];
+  const options = available.map((action) => TURN_ACTION_LABELS[action]);
+  const picked = await ctx.ui.select(`Turn ${turn.index} · ${turn.label}`, [...options, "Cancel"]);
+  const index = picked ? options.indexOf(picked) : -1;
+  return index === -1 ? undefined : available[index];
+}
+
+function recordFailure(ctx: ExtensionContext, current: CaptureState, error: RuntimeValue): void {
+  const detail = failureDetail(error);
+  current.lastFailure = detail;
+  if (error instanceof CheckpointError && error.kind === "unsupported") {
+    current.disabledReason = detail;
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `File checkpoints are off for this session: ${detail} Conversation rewind and fork still work.`,
+        "warning",
+      );
+    }
+    return;
+  }
+  const now = Date.now();
+  const quiet =
+    current.lastNoticeAt !== undefined && now - current.lastNoticeAt < TRANSIENT_NOTICE_INTERVAL_MS;
+  if (!ctx.hasUI || quiet) return;
+  current.lastNoticeAt = now;
+  ctx.ui.notify(`File checkpoint skipped for this turn: ${detail}`, "warning");
+}
+
+function driftNotice(drift: NonNullable<Awaited<ReturnType<typeof headDriftSince>>>): string {
+  if (!(drift.commits > 0)) return "HEAD has moved since this turn.";
+  const plural = drift.commits === 1 ? "" : "s";
+  return `${drift.commits} commit${plural} landed after this turn.`;
+}
+
+async function forkAtTurn(ctx: ExtensionCommandContext, turn: SessionTurn): Promise<void> {
+  const index = turn.index;
+  await ctx.fork(turn.entryId, {
+    position: "before",
+    withSession: (fresh) =>
+      new Promise<void>((resolve) => {
+        fresh.ui.notify(`Forked a new session at turn ${index}.`, "info");
+        resolve();
+      }),
+  });
+}
+
+async function rewindToTurn(ctx: ExtensionCommandContext, turn: SessionTurn): Promise<void> {
+  const navigation = await ctx.navigateTree(turn.entryId, { summarize: false });
+  if (navigation.cancelled) return;
+  ctx.ui.notify(`Rewound the conversation to turn ${turn.index}. Files were not changed.`, "info");
+}
+
+async function forkCurrentState(ctx: ExtensionCommandContext): Promise<void> {
+  try {
+    const leafId = ctx.sessionManager.getLeafId();
+    if (!leafId) {
+      ctx.ui.notify("This session has nothing to fork yet.", "warning");
       return;
     }
-    const now = Date.now();
-    const quiet =
-      current.lastNoticeAt !== undefined &&
-      now - current.lastNoticeAt < TRANSIENT_NOTICE_INTERVAL_MS;
-    if (!ctx.hasUI || quiet) return;
-    current.lastNoticeAt = now;
-    ctx.ui.notify(`File checkpoint skipped for this turn: ${detail}`, "warning");
+    await ctx.fork(leafId, {
+      position: "at",
+      withSession: (fresh) =>
+        new Promise<void>((resolve) => {
+          fresh.ui.notify("Forked a new session from the current state.", "info");
+          resolve();
+        }),
+    });
+  } catch (error) {
+    ctx.ui.notify(`${TURN_ACTION_LABELS.fork} failed: ${failureDetail(error)}`, "error");
+  }
+}
+
+class FileCheckpointRuntime {
+  private readonly pi: ExtensionAPI;
+  private state: CaptureState | undefined;
+  private generation = 0;
+  private forkCommandRegistered = false;
+
+  constructor(pi: ExtensionAPI) {
+    this.pi = pi;
   }
 
-  async function captureNow(
+  private captureState(ctx: ExtensionContext): CaptureState {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (!this.state || this.state.sessionId !== sessionId) {
+      this.state = { sessionId, ref: sessionCheckpointRef(sessionId) };
+    }
+    return this.state;
+  }
+
+  private async captureNow(
     ctx: ExtensionContext,
     current: CaptureState,
     message: string,
@@ -150,27 +369,30 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
         message,
         ...propertiesWhen(previous, () => ({ previous })),
       });
-      if (owner !== generation) return undefined;
+      if (owner !== this.generation) return undefined;
       current.previous = snapshot;
       current.lastFailure = undefined;
       return { snapshot, reused: snapshot === previous };
     } catch (error) {
-      if (owner !== generation) return undefined;
+      if (owner !== this.generation) return undefined;
       recordFailure(ctx, current, error);
       return undefined;
     }
   }
 
-  pi.on("session_start", (_event, ctx) => {
-    if (ctx.mode !== "tui" && !forkCommandRegistered) {
-      forkCommandRegistered = true;
-      pi.registerCommand("fork", {
-        description: "Fork a new session from an earlier turn or the current state",
-        handler: (_args, commandCtx) => openPicker(commandCtx, "fork"),
-      });
-    }
-    const current = captureState(ctx);
-    const owner = generation;
+  private registerForkCommand(ctx: ExtensionContext): void {
+    if (ctx.mode === "tui" || this.forkCommandRegistered) return;
+    this.forkCommandRegistered = true;
+    this.pi.registerCommand("fork", {
+      description: "Fork a new session from an earlier turn or the current state",
+      handler: (_args, commandCtx) => this.openPicker(commandCtx, "fork"),
+    });
+  }
+
+  sessionStart(ctx: ExtensionContext): void {
+    this.registerForkCommand(ctx);
+    const current = this.captureState(ctx);
+    const owner = this.generation;
     const cwd = ctx.cwd;
     const ref = current.ref;
     const entries = ctx.sessionManager.getEntries();
@@ -181,161 +403,47 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
     })
       .catch(() => undefined)
       .then(() => {
-        if (owner !== generation) return undefined;
+        if (owner !== this.generation) return undefined;
         return pruneCheckpointRefs(cwd, {
           maxAgeMs: checkpointRetentionMs(),
           keepRef: ref,
         }).catch(() => undefined);
       });
-  });
+  }
 
-  pi.on("turn_start", (event, ctx) => {
-    const current = captureState(ctx);
-    current.activeTurn = { index: event.turnIndex, timestamp: event.timestamp };
-  });
+  turnStart(ctx: ExtensionContext, index: number, timestamp: number): void {
+    this.captureState(ctx).activeTurn = { index, timestamp };
+  }
 
-  pi.on("message_start", async (event, ctx) => {
-    if (event.message.role !== "user") return;
-    const current = captureState(ctx);
+  async messageStart(ctx: ExtensionContext, message: MessageStartEvent["message"]): Promise<void> {
+    if (message.role !== "user") return;
+    const current = this.captureState(ctx);
     const turn = current.activeTurn;
     if (!turn) return;
-    const label = messageContentLabel(event.message.content);
-    const owner = generation;
-    const captured = await captureNow(
+    const label = messageContentLabel(message.content);
+    const owner = this.generation;
+    const captured = await this.captureNow(
       ctx,
       current,
       `choco-pi checkpoint turn ${turn.index}`,
       owner,
     );
-    if (!captured || captured.reused || owner !== generation) return;
-    pi.appendEntry<FileCheckpoint>(CHECKPOINT_ENTRY, {
+    if (!captured || captured.reused || owner !== this.generation) return;
+    this.pi.appendEntry<FileCheckpoint>(CHECKPOINT_ENTRY, {
       version: 2,
       ...captured.snapshot,
       timestamp: new Date(turn.timestamp).toISOString(),
       turnIndex: turn.index,
       label,
     });
-  });
-
-  pi.on("session_shutdown", () => {
-    generation += 1;
-    state = undefined;
-  });
-
-  async function selectTarget(
-    ctx: ExtensionCommandContext,
-    items: readonly TurnTimelineItem[],
-    unavailable: string | undefined,
-    mode: PickerMode,
-  ): Promise<PickerChoice | undefined> {
-    const action = pickerModeAction(mode);
-    const showsCurrent = pickerShowsCurrentState(mode);
-    if (ctx.mode !== "tui") {
-      const reversed = items.toReversed();
-      const current =
-        mode === "checkpoint" ? `${CURRENT_STATE_LABEL} · fork only` : CURRENT_STATE_LABEL;
-      const leading = showsCurrent ? [current] : [];
-      const choices = [
-        ...leading,
-        ...reversed.map(
-          ({ turn }) =>
-            `Turn ${turn.index} · ${turn.label}${
-              mode === "checkpoint" && !turn.checkpoint ? " (no checkpoint)" : ""
-            }`,
-        ),
-      ];
-      const picked = await ctx.ui.select(PICKER_TITLES[mode], choices);
-      if (!picked) return undefined;
-      if (showsCurrent && picked === current) return { kind: "current" };
-      const turn = reversed[choices.indexOf(picked) - leading.length]?.turn;
-      if (!turn) return undefined;
-      return action ? { kind: "turn", turn, action } : { kind: "turn", turn };
-    }
-
-    const currentIndex = showsCurrent ? items.length : undefined;
-    const lastIndex = currentIndex ?? items.length - 1;
-    return ctx.ui.custom<PickerChoice | undefined>((tui, theme, _keybindings, done) => {
-      let selectedIndex = mode === "fork" ? lastIndex : Math.max(0, items.length - 1);
-      let notice = mode === "checkpoint" ? unavailable : undefined;
-      return {
-        render: (width: number) =>
-          renderCheckpointPicker({
-            mode,
-            items,
-            selectedIndex,
-            width,
-            theme,
-            ...propertiesWhen(notice, () => ({ notice })),
-          }),
-        invalidate: () => {},
-        handleInput: (data: string) => {
-          const key = resolvePickerKey(data);
-          if (!key) return;
-          if (key.kind === "cancel") {
-            done(undefined);
-            return;
-          }
-          if (key.kind === "move") {
-            selectedIndex = Math.min(lastIndex, Math.max(0, selectedIndex + key.delta));
-            tui.requestRender();
-            return;
-          }
-          if (key.kind === "jump") {
-            selectedIndex = key.position === "first" ? 0 : lastIndex;
-            tui.requestRender();
-            return;
-          }
-          if (mode !== "checkpoint" && key.kind === "act" && key.action !== action) {
-            notice = SINGLE_ACTION_NOTICES[mode];
-            tui.requestRender();
-            return;
-          }
-          if (selectedIndex === currentIndex) {
-            if (key.kind === "choose" || key.action === "fork") {
-              done({ kind: "current" });
-              return;
-            }
-            notice =
-              "The current state can only be forked; pick an earlier turn to rewind or roll back.";
-            tui.requestRender();
-            return;
-          }
-          const focused = items[selectedIndex]?.turn;
-          if (!focused) return;
-          if (key.kind === "choose") {
-            done(
-              action ? { kind: "turn", turn: focused, action } : { kind: "turn", turn: focused },
-            );
-            return;
-          }
-          if (key.action === "rollback" && !focused.checkpoint) {
-            notice = unavailable ?? "This turn has no file checkpoint, so rollback is unavailable.";
-            tui.requestRender();
-            return;
-          }
-          done({ kind: "turn", turn: focused, action: key.action });
-        },
-      };
-    });
   }
 
-  async function chooseAction(
-    ctx: ExtensionCommandContext,
-    turn: SessionTurn,
-  ): Promise<TurnAction | undefined> {
-    const available: TurnAction[] = turn.checkpoint
-      ? ["rewind", "rollback", "fork"]
-      : ["rewind", "fork"];
-    const options = available.map((action) => TURN_ACTION_LABELS[action]);
-    const picked = await ctx.ui.select(`Turn ${turn.index} · ${turn.label}`, [
-      ...options,
-      "Cancel",
-    ]);
-    const index = picked ? options.indexOf(picked) : -1;
-    return index === -1 ? undefined : available[index];
+  sessionShutdown(): void {
+    this.generation += 1;
+    this.state = undefined;
   }
 
-  async function rollbackTurn(
+  private async rollbackTurn(
     ctx: ExtensionCommandContext,
     current: CaptureState,
     turn: SessionTurn,
@@ -345,13 +453,9 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
 
     const drift = await headDriftSince(ctx.cwd, checkpoint.head);
     if (drift) {
-      const landed =
-        drift.commits > 0
-          ? `${drift.commits} commit${drift.commits === 1 ? "" : "s"} landed after this turn.`
-          : "HEAD has moved since this turn.";
       const confirmed = await ctx.ui.confirm(
         "Roll back across newer commits?",
-        `${landed} The rollback restores files and the Git index exactly, but leaves HEAD where it is, so the restored state will read as a large diff against the newer commit.`,
+        `${driftNotice(drift)} The rollback restores files and the Git index exactly, but leaves HEAD where it is, so the restored state will read as a large diff against the newer commit.`,
       );
       if (!confirmed) return;
     }
@@ -364,7 +468,7 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
     current.previous = safety;
 
     await restoreTurn(ctx, checkpoint, turn.entryId, safety);
-    pi.appendEntry(RESTORE_ENTRY, {
+    this.pi.appendEntry(RESTORE_ENTRY, {
       restoredCommit: checkpoint.commit ?? checkpoint.ref,
       safetyCommit: safety.commit ?? safety.ref,
       restoredAt: new Date().toISOString(),
@@ -375,57 +479,22 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
     );
   }
 
-  async function runAction(
+  private async runAction(
     ctx: ExtensionCommandContext,
     current: CaptureState,
     turn: SessionTurn,
     action: TurnAction,
   ): Promise<void> {
     try {
-      if (action === "fork") {
-        const index = turn.index;
-        await ctx.fork(turn.entryId, {
-          position: "before",
-          withSession: async (fresh) => {
-            fresh.ui.notify(`Forked a new session at turn ${index}.`, "info");
-          },
-        });
-        return;
-      }
-      if (action === "rewind") {
-        const navigation = await ctx.navigateTree(turn.entryId, { summarize: false });
-        if (navigation.cancelled) return;
-        ctx.ui.notify(
-          `Rewound the conversation to turn ${turn.index}. Files were not changed.`,
-          "info",
-        );
-        return;
-      }
-      await rollbackTurn(ctx, current, turn);
+      if (action === "fork") await forkAtTurn(ctx, turn);
+      else if (action === "rewind") await rewindToTurn(ctx, turn);
+      else await this.rollbackTurn(ctx, current, turn);
     } catch (error) {
       ctx.ui.notify(`${TURN_ACTION_LABELS[action]} failed: ${failureDetail(error)}`, "error");
     }
   }
 
-  async function forkCurrentState(ctx: ExtensionCommandContext): Promise<void> {
-    try {
-      const leafId = ctx.sessionManager.getLeafId();
-      if (!leafId) {
-        ctx.ui.notify("This session has nothing to fork yet.", "warning");
-        return;
-      }
-      await ctx.fork(leafId, {
-        position: "at",
-        withSession: async (fresh) => {
-          fresh.ui.notify("Forked a new session from the current state.", "info");
-        },
-      });
-    } catch (error) {
-      ctx.ui.notify(`${TURN_ACTION_LABELS.fork} failed: ${failureDetail(error)}`, "error");
-    }
-  }
-
-  async function openPicker(ctx: ExtensionCommandContext, mode: PickerMode): Promise<void> {
+  async openPicker(ctx: ExtensionCommandContext, mode: PickerMode): Promise<void> {
     if (!ctx.isIdle()) {
       ctx.ui.notify(
         "Waiting for the current response to finish before opening checkpoints.",
@@ -439,10 +508,10 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
       return;
     }
 
-    const current = captureState(ctx);
-    const owner = generation;
-    const captured = await captureNow(ctx, current, "choco-pi checkpoint picker", owner);
-    if (owner !== generation) return;
+    const current = this.captureState(ctx);
+    const owner = this.generation;
+    const captured = await this.captureNow(ctx, current, "choco-pi checkpoint picker", owner);
+    if (owner !== this.generation) return;
     const live = captured?.snapshot;
     const unavailable = live
       ? undefined
@@ -457,27 +526,51 @@ export default function fileCheckpoints(pi: ExtensionAPI): void {
     }
     const action = choice.action ?? (await chooseAction(ctx, choice.turn));
     if (!action) return;
-    await runAction(ctx, current, choice.turn, action);
+    await this.runAction(ctx, current, choice.turn, action);
   }
+}
+
+export default function fileCheckpoints(pi: ExtensionAPI): void {
+  const runtime = new FileCheckpointRuntime(pi);
+  pi.on("session_start", (_event, ctx) => {
+    runtime.sessionStart(ctx);
+  });
+  pi.on("turn_start", (event, ctx) => {
+    runtime.turnStart(ctx, event.turnIndex, event.timestamp);
+  });
+  pi.on("message_start", (event, ctx) => runtime.messageStart(ctx, event.message));
+  pi.on("session_shutdown", () => {
+    runtime.sessionShutdown();
+  });
 
   pi.registerCommand("checkpoint", {
     description: "Rewind, roll back, or fork at a checkpointed turn, or fork the current state",
-    handler: (args, ctx) => openPicker(ctx, checkpointModeFromArgs(args)),
+    handler: (args, ctx) => runtime.openPicker(ctx, checkpointModeFromArgs(args)),
   });
 
   pi.registerCommand("rewind", {
     description: "Rewind the conversation to an earlier turn without changing files",
-    handler: (_args, ctx) => openPicker(ctx, "rewind"),
+    handler: (_args, ctx) => runtime.openPicker(ctx, "rewind"),
   });
 
   overrideForkSelector();
 }
 
 function overrideForkSelector(): void {
-  const prototype = reinterpretHostValue<ForkSelectorHost>(InteractiveMode.prototype);
-  if (prototype.__chocoPiCheckpointPickerApplied) return;
-  prototype.showUserMessageSelector = function openCheckpointPicker(this: ForkSelectorHost) {
+  const prototype = InteractiveMode.prototype;
+  const applied: unknown = Object.getOwnPropertyDescriptor(
+    prototype,
+    CHECKPOINT_PICKER_APPLIED,
+  )?.value;
+  if (applied) return;
+  const openCheckpointPicker = function openCheckpointPicker(this: ForkSelectorHost): void {
     void this.session.prompt("/checkpoint fork");
   };
-  prototype.__chocoPiCheckpointPickerApplied = true;
+  Object.defineProperty(prototype, "showUserMessageSelector", { value: openCheckpointPicker });
+  Object.defineProperty(prototype, CHECKPOINT_PICKER_APPLIED, {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: true,
+  });
 }

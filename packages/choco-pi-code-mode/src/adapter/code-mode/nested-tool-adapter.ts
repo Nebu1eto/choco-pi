@@ -10,7 +10,9 @@ import type {
   ExtensionToolContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { HostSchema } from "../../schema-bridge.ts";
+import { keyHint, keyText, type KeybindingHints } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import type { HostBoundarySchema, HostSchema } from "../../schema-bridge.ts";
 import { toolCallSignature, unknownParameterHints } from "../../tools/code-mode/tool-signature.ts";
 
 const isPiJsonObject = compile({
@@ -42,6 +44,7 @@ const MAX_ISSUE_LENGTH = 160;
 
 import type {
   ProgrammaticCodeModeToolDefinition,
+  CodeModeNestedRenderContext,
   CodeModeToolIdentity,
   ToolExecutionContext,
 } from "../../tools/code-mode/types.ts";
@@ -71,22 +74,96 @@ interface SessionNestedToolContract extends NestedToolContractBase {
 
 type NestedToolContract<TDetails> = DirectNestedToolContract<TDetails> | SessionNestedToolContract;
 
-export function toNestedTool<TParams extends HostSchema, TDetails, TState>(
-  tool: ToolDefinition<TParams, TDetails, TState>,
-  usage: string,
-  lifecycle: NestedToolLifecycle = {},
-  contract: NestedToolContract<TDetails> = {},
-): ProgrammaticCodeModeToolDefinition {
-  const kind = contract.kind ?? "function";
-  const prepareInput = (input: BoundaryValue) =>
-    contract.prepareInput ? contract.prepareInput(input) : input;
+/** Renderers that accept the unvalidated arguments and details Code Mode traces carry. */
+export type BoundaryToolRenderers = Pick<
+  ToolDefinition<HostBoundarySchema>,
+  "renderCall" | "renderResult"
+>;
+
+type NestedSourceTool<TParams extends HostSchema, TDetails> = ToolDefinition<TParams, TDetails> &
+  BoundaryToolRenderers;
+
+type NestedRenderers = Pick<ProgrammaticCodeModeToolDefinition, "renderCall" | "renderResult">;
+
+function ignoreInvalidation(): void {}
+
+interface HostToolRenderContext<TArgs> extends KeybindingHints {
+  args: TArgs;
+  toolCallId: string;
+  invalidate: () => void;
+  lastComponent: Component | undefined;
+  state: undefined;
+  cwd: string;
+  executionStarted: boolean;
+  argsComplete: boolean;
+  isPartial: boolean;
+  expanded: boolean;
+  showImages: boolean;
+  isError: boolean;
+  durationMs: undefined;
+  outputPad: number;
+}
+
+function hostRenderContext<TArgs>(
+  context: CodeModeNestedRenderContext,
+  args: TArgs,
+): HostToolRenderContext<TArgs> {
   return {
-    name: tool.name,
-    label: tool.label,
-    usage,
-    description: tool.description,
-    deferLoading: contract.deferLoading === true,
-    kind,
+    args,
+    toolCallId: context.toolCallId ?? "",
+    invalidate: context.invalidate ?? ignoreInvalidation,
+    lastComponent: undefined,
+    state: undefined,
+    cwd: context.cwd ?? "",
+    executionStarted: false,
+    argsComplete: false,
+    isPartial: false,
+    expanded: context.expanded ?? false,
+    showImages: context.showImages ?? true,
+    isError: context.isError ?? false,
+    durationMs: undefined,
+    outputPad: 0,
+    keyText,
+    keyHint,
+  };
+}
+
+function nestedRenderers<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  prepareInput: (input: BoundaryValue) => BoundaryValue,
+): NestedRenderers {
+  const renderers: NestedRenderers = {};
+  if (tool.renderCall) {
+    renderers.renderCall = (input, theme, context) => {
+      if (!tool.renderCall) throw new Error(`${tool.name} has no call renderer`);
+      const args = prepareInput(isBoundaryValue(input) ? input : undefined);
+      return tool.renderCall(args, theme, hostRenderContext(context, args));
+    };
+  }
+  if (tool.renderResult) {
+    renderers.renderResult = (result, options, theme, context) => {
+      if (!tool.renderResult) throw new Error(`${tool.name} has no result renderer`);
+      const args = isBoundaryValue(context.args) ? context.args : undefined;
+      return tool.renderResult(
+        { content: result.content, details: result.details },
+        options,
+        theme,
+        hostRenderContext(context, args),
+      );
+    };
+  }
+  return renderers;
+}
+
+const READ_TEXT_PATH_HINT =
+  " read_text accepts UI refs, not filesystem paths; use an available filesystem reader for files.";
+
+function nestedToolMetadata<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  contract: NestedToolContract<TDetails>,
+  kind: "function" | "freeform",
+) {
+  return {
     ...conditionalProperties(Boolean(contract.toolName), { toolName: contract.toolName }),
     ...conditionalProperties(contract.yieldTimeMs !== undefined, {
       yieldTimeMs: contract.yieldTimeMs,
@@ -102,99 +179,161 @@ export function toNestedTool<TParams extends HostSchema, TDetails, TState>(
       tool.outputSchema !== undefined && isBoundaryValue(tool.outputSchema),
       { outputSchema: tool.outputSchema },
     ),
-    ...conditionalProperties<Pick<ProgrammaticCodeModeToolDefinition, "renderCall">>(
-      Boolean(tool.renderCall),
-      {
-        renderCall: (input, theme, context) => {
-          const parsedInput = isBoundaryValue(input) ? input : undefined;
-          // SAFETY: The shallow boundary guard preserves renderer input without traversing live values.
-          return tool.renderCall!(
-            prepareInput(parsedInput) as never,
-            theme as never,
-            context as never,
-          );
-        },
-      },
-    ),
-    ...conditionalProperties<Pick<ProgrammaticCodeModeToolDefinition, "renderResult">>(
-      Boolean(tool.renderResult),
-      {
-        renderResult: (result, options, theme, context) =>
-          // SAFETY: Code mode forwards Pi's RuntimeToolResult and render context unchanged to the registered tool renderer.
-          tool.renderResult!(result as never, options, theme as never, context as never),
-      },
-    ),
-    async invoke(input, context, signal) {
-      if (signal.aborted) throw new Error(`${tool.name} aborted`);
-      const extensionContext = requireExtensionContext(context);
-      if (contract.dispatch === "session" && !isInSessionToolScope(extensionContext, tool.name)) {
-        throw new Error(
-          `Code mode tool error [not_available]: ${tool.name} is not available to this session.`,
-        );
-      }
-      const parsedInput = isBoundaryValue(input) ? input : undefined;
-      const validator = parameterValidator(tool.parameters);
-      const noArguments =
-        parsedInput === undefined || (parsedInput === null && !validator.check(null));
-      const schemaInput = noArguments && validator.check({}) ? {} : parsedInput;
-      const toolInput = prepareInput(schemaInput);
-      const prepared = tool.prepareArguments ? tool.prepareArguments(toolInput) : toolInput;
-      const validation = validateBridgedArguments(
-        tool,
-        isBoundaryValue(prepared) ? prepared : undefined,
-      );
-      if (!validation.ok) {
-        const issues = validation.issues;
-        const hint =
-          tool.name === "read_text"
-            ? " read_text accepts UI refs, not filesystem paths; use an available filesystem reader for files."
-            : "";
-        const guidance =
-          contract.dispatch === "session" ? bridgedArgumentGuidance(tool, prepared) : "";
-        throw new Error(
-          `Code mode tool error [invalid_arguments]: ${tool.name} prepared input does not match its registered schema${issues ? ` (${issues})` : ""}.${guidance}${hint}`,
-        );
-      }
-      const validated = validation.value;
-      if (signal.aborted) throw new Error(`${tool.name} aborted`);
-      const blockReason = sessionToolCallBlock(extensionContext, tool.name, validated);
-      if (blockReason !== undefined) {
-        throw new Error(`Code mode tool error [blocked]: ${blockReason}`);
-      }
-      const toolCallId = context.toolCallId ?? `code-mode-${tool.name}`;
-      const lifecycleInput = isBoundaryValue(validated) ? validated : undefined;
-      lifecycle.start?.(toolCallId, lifecycleInput);
-      context.refreshTrace?.();
-      try {
-        if (contract.dispatch === "session" && isSessionCallable(extensionContext, tool.name)) {
-          const outcome = await extensionContext.executeTool(tool.name, toolInput, {
-            signal,
-            onUpdate: (update) => forwardUpdate(update, context),
-          });
-          const result: AgentToolResult<unknown> = outcome.result;
-          const structured = structuredResult(result);
-          if (outcome.isError && structured === undefined)
-            throw new Error(resultText(result) || `${tool.name} failed`);
-          context.captureResult?.(result);
-          return structured !== undefined ? structured : compactNestedResult(result);
-        }
-        const result = await tool.execute(
-          toolCallId,
-          validated,
-          signal,
-          (update) => forwardUpdate(update, context),
-          extensionContext,
-        );
-        const direct = contract.dispatch === "session" ? undefined : contract;
-        const resultError = direct?.resultError?.(result);
-        if (resultError) throw new Error(resultError);
-        context.captureResult?.(result);
-        const customValue = direct?.resultValue?.(result);
-        return customValue !== undefined ? customValue : compactNestedResult(result);
-      } finally {
-        lifecycle.end?.(toolCallId);
-      }
+  };
+}
+
+function assertSessionAvailable<TDetails>(
+  toolName: string,
+  contract: NestedToolContract<TDetails>,
+  extensionContext: ExtensionToolContext,
+): void {
+  if (contract.dispatch !== "session" || isInSessionToolScope(extensionContext, toolName)) return;
+  throw new Error(
+    `Code mode tool error [not_available]: ${toolName} is not available to this session.`,
+  );
+}
+
+function schemaInputFor<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  input: BoundaryValue,
+): BoundaryValue {
+  const parsedInput = isBoundaryValue(input) ? input : undefined;
+  const validator = parameterValidator(tool.parameters);
+  const noArguments = parsedInput === undefined || (parsedInput === null && !validator.check(null));
+  return noArguments && validator.check({}) ? {} : parsedInput;
+}
+
+function invalidArgumentsError<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  contract: NestedToolContract<TDetails>,
+  prepared: BoundaryValue,
+  issues: string,
+): Error {
+  const hint = tool.name === "read_text" ? READ_TEXT_PATH_HINT : "";
+  const guidance = contract.dispatch === "session" ? bridgedArgumentGuidance(tool, prepared) : "";
+  const detail = issues ? ` (${issues})` : "";
+  return new Error(
+    `Code mode tool error [invalid_arguments]: ${tool.name} prepared input does not match its registered schema${detail}.${guidance}${hint}`,
+  );
+}
+
+function prepareNestedArguments<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  contract: NestedToolContract<TDetails>,
+  input: BoundaryValue,
+) {
+  const schemaInput = schemaInputFor(tool, input);
+  const toolInput = contract.prepareInput ? contract.prepareInput(schemaInput) : schemaInput;
+  const prepared = tool.prepareArguments ? tool.prepareArguments(toolInput) : toolInput;
+  const validation = validateBridgedArguments(
+    tool,
+    isBoundaryValue(prepared) ? prepared : undefined,
+  );
+  if (!validation.ok) throw invalidArgumentsError(tool, contract, prepared, validation.issues);
+  return { toolInput, validated: validation.value };
+}
+
+interface NestedInvocation {
+  readonly toolCallId: string;
+  readonly extensionContext: ExtensionToolContext;
+  readonly context: ToolExecutionContext;
+  readonly signal: AbortSignal;
+}
+
+async function runSessionTool(
+  toolName: string,
+  toolInput: BoundaryValue,
+  invocation: NestedInvocation,
+): Promise<BoundaryValue> {
+  const { extensionContext, context, signal } = invocation;
+  const outcome = await extensionContext.executeTool(toolName, toolInput, {
+    signal,
+    onUpdate: (update) => {
+      forwardUpdate(update, context);
     },
+  });
+  const result: AgentToolResult<unknown> = outcome.result;
+  const structured = structuredResult(result);
+  if (outcome.isError && structured === undefined)
+    throw new Error(resultText(result) || `${toolName} failed`);
+  context.captureResult?.(result);
+  return structured !== undefined ? structured : compactNestedResult(result);
+}
+
+async function runDirectTool<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  direct: DirectNestedToolContract<TDetails> | undefined,
+  validated: ExecuteParams<TParams, TDetails, unknown>,
+  invocation: NestedInvocation,
+): Promise<BoundaryValue> {
+  const { toolCallId, extensionContext, context, signal } = invocation;
+  const result = await tool.execute(
+    toolCallId,
+    validated,
+    signal,
+    (update) => {
+      forwardUpdate(update, context);
+    },
+    extensionContext,
+  );
+  const resultError = direct?.resultError?.(result);
+  if (resultError) throw new Error(resultError);
+  context.captureResult?.(result);
+  const customValue = direct?.resultValue?.(result);
+  return customValue !== undefined ? customValue : compactNestedResult(result);
+}
+
+function nestedInvoke<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  lifecycle: NestedToolLifecycle,
+  contract: NestedToolContract<TDetails>,
+): ProgrammaticCodeModeToolDefinition["invoke"] {
+  return async (input, context, signal) => {
+    if (signal.aborted) throw new Error(`${tool.name} aborted`);
+    const extensionContext = requireExtensionContext(context);
+    assertSessionAvailable(tool.name, contract, extensionContext);
+    const { toolInput, validated } = prepareNestedArguments(tool, contract, input);
+    if (isSignalAborted(signal)) throw new Error(`${tool.name} aborted`);
+    const blockReason = sessionToolCallBlock(extensionContext, tool.name, validated);
+    if (blockReason !== undefined)
+      throw new Error(`Code mode tool error [blocked]: ${blockReason}`);
+    const toolCallId = context.toolCallId ?? `code-mode-${tool.name}`;
+    lifecycle.start?.(toolCallId, isBoundaryValue(validated) ? validated : undefined);
+    context.refreshTrace?.();
+    const invocation: NestedInvocation = { toolCallId, extensionContext, context, signal };
+    try {
+      if (contract.dispatch !== "session") {
+        return await runDirectTool(tool, contract, validated, invocation);
+      }
+      if (isSessionCallable(extensionContext, tool.name)) {
+        return await runSessionTool(tool.name, toolInput, invocation);
+      }
+      return await runDirectTool(tool, undefined, validated, invocation);
+    } finally {
+      lifecycle.end?.(toolCallId);
+    }
+  };
+}
+
+export function toNestedTool<TParams extends HostSchema, TDetails>(
+  tool: NestedSourceTool<TParams, TDetails>,
+  usage: string,
+  lifecycle: NestedToolLifecycle = {},
+  contract: NestedToolContract<TDetails> = {},
+): ProgrammaticCodeModeToolDefinition {
+  const kind = contract.kind ?? "function";
+  const prepareInput = (input: BoundaryValue) =>
+    contract.prepareInput ? contract.prepareInput(input) : input;
+  return {
+    name: tool.name,
+    label: tool.label,
+    usage,
+    description: tool.description,
+    deferLoading: contract.deferLoading === true,
+    kind,
+    ...nestedToolMetadata(tool, contract, kind),
+    ...nestedRenderers(tool, prepareInput),
+    invoke: nestedInvoke(tool, lifecycle, contract),
   };
 }
 
@@ -377,7 +516,7 @@ export function codeModeImageResult<TDetails>(
   outputHint?: string,
 ): BoundaryValue {
   const image = result.content.find((item) => item.type === "image");
-  if (!image || image.type !== "image") return compactNestedResult(result);
+  if (image?.type !== "image") return compactNestedResult(result);
   const detail = "detail" in image && isString(image.detail) ? image.detail : "high";
   return {
     image_url: `data:${image.mimeType};base64,${image.data}`,
@@ -389,7 +528,7 @@ export function codeModeImageResult<TDetails>(
 export function codeModeWebResult<TDetails>(result: AgentToolResult<TDetails>): BoundaryValue {
   const details = result.details;
   if (isJsonObject(details) && "webRun" in details) {
-    const webRun = details["webRun"];
+    const webRun = details.webRun;
     if (webRun && (isJsonObject(webRun) || Array.isArray(webRun))) return webRun;
   }
   return compactNestedResult(result);
@@ -413,15 +552,20 @@ interface ToolScopeRegistry {
 }
 
 function isToolScopeRegistry<T>(value: T): value is T & ToolScopeRegistry {
-  return isJsonObject(value) && value["isToolAllowed"] instanceof Function;
+  return isJsonObject(value) && value.isToolAllowed instanceof Function;
 }
 
 function publishedToolScope(): ToolScopeRegistry | undefined {
-  const registry: BoundaryValue = Object.getOwnPropertyDescriptor(
+  const descriptor: { value?: BoundaryValue } | undefined = Object.getOwnPropertyDescriptor(
     globalThis,
     TOOL_SCOPE_SYMBOL,
-  )?.value;
+  );
+  const registry = descriptor?.value;
   return isToolScopeRegistry(registry) ? registry : undefined;
+}
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
 }
 
 function isInSessionToolScope(context: ExtensionToolContext, name: string): boolean {
@@ -450,9 +594,13 @@ function forwardUpdate<TDetails>(
   context: ToolExecutionContext,
 ): void {
   const content = update.content
-    .filter((item) => item.type === "text" || item.type === "image")
+    .filter((item) => isForwardableContent(item))
     .map((item) => ({ ...item }));
   context.onUpdate?.({ content, details: update.details });
+}
+
+function isForwardableContent(item: BoundaryValue): boolean {
+  return isJsonObject(item) && (item.type === "text" || item.type === "image");
 }
 
 function structuredResult<TDetails>(result: AgentToolResult<TDetails>): BoundaryValue | undefined {
@@ -486,7 +634,7 @@ function compactNestedResult<TDetails>(result: AgentToolResult<TDetails>): Bound
 function retrievableResult<TDetails>(result: AgentToolResult<TDetails>): BoundaryValue | undefined {
   const details = result.details;
   if (!isJsonObject(details)) return undefined;
-  if (!isString(details["responseId"]) && !isString(details["searchId"])) return undefined;
+  if (!isString(details.responseId) && !isString(details.searchId)) return undefined;
   const scalars: Record<string, boolean | number | string> = {};
   for (const [key, value] of Object.entries(details)) {
     if (RETRIEVABLE_RESERVED_KEYS.has(key)) continue;

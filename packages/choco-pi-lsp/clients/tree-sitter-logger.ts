@@ -77,10 +77,8 @@ export function logTreeSitterCacheStats(options: {
   durationMs: number;
   stats: TreeSitterParseCacheStats;
 }): void {
-  // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-  const delta = Object.fromEntries(
-    CACHE_COUNTER_KEYS.map((key) => [key, options.stats[key]]),
-  ) as Record<(typeof CACHE_COUNTER_KEYS)[number], number>;
+  const { stats } = options;
+  const delta = Object.fromEntries(CACHE_COUNTER_KEYS.map((key) => [key, stats[key]]));
   logTreeSitter({
     phase: "cache_stats",
     filePath: options.filePath,
@@ -88,7 +86,7 @@ export function logTreeSitterCacheStats(options: {
     metadata: {
       scope: options.scope,
       fileCount: options.fileCount,
-      hitRate: delta.lookups > 0 ? delta.hits / delta.lookups : null,
+      hitRate: stats.lookups > 0 ? stats.hits / stats.lookups : null,
       delta,
       resident: {
         size: options.stats.size,

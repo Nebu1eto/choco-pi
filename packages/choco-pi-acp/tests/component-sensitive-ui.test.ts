@@ -8,7 +8,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import { NATIVE_DIFF_NOTIFY_PREFIX } from "../src/acp/native-diff.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
 import type { PiExtensionUiRequestEvent } from "../src/pi-rpc/protocol.ts";
@@ -21,20 +21,22 @@ class RecordingConnection implements AcpConnectionLike {
   readonly elicitations: CreateElicitationRequest[] = [];
   readonly permissions: RequestPermissionRequest[] = [];
 
-  async sessionUpdate(update: SessionNotification): Promise<void> {
+  sessionUpdate(update: SessionNotification): Promise<void> {
     this.updates.push(update);
+
+    return Promise.resolve();
   }
 
-  async requestPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+  requestPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     this.permissions.push(request);
-    return { outcome: { outcome: "cancelled" } };
+    return Promise.resolve({ outcome: { outcome: "cancelled" } });
   }
 
-  async unstable_createElicitation(
+  unstable_createElicitation(
     request: CreateElicitationRequest,
   ): Promise<CreateElicitationResponse> {
     this.elicitations.push(request);
-    return { action: "cancel" };
+    return Promise.resolve({ action: "cancel" });
   }
 }
 

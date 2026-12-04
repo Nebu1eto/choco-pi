@@ -14,14 +14,14 @@ export const commentFactProvider: FactProvider = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   async run(ctx, store) {
-    await extractFactsFromTree(ctx, store, { "file.comments": [] }, (root) => {
+    await extractFactsFromTree(ctx, store, "file.comments", [], (root) => {
       const comments: CommentSummary[] = [];
       walk(root, (node) => {
         if (node.type === "comment") {
           comments.push({ line: node.startPosition.row + 1, text: node.text });
         }
       });
-      return { "file.comments": comments };
+      return comments;
     });
   },
 };

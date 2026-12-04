@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component } from "@earendil-works/pi-tui";
 import { parseGitDiff } from "../profile/extensions/lib/changes/patch.ts";
@@ -30,11 +30,35 @@ import {
   type ReviewViewHost,
   type ReviewViewResult,
 } from "../profile/extensions/review/ui/review-view.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { unavailableZentuiLoader } from "./zentui-build.ts";
+import { settle } from "./review-safety-fakes.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
+import { compile, obj, oneOf } from "@earendil-works/pi-schema";
+import {
+  defaultExtensionUIContext,
+  makeTerminal,
+  makeTui,
+  PlainTheme,
+} from "./helpers/host-fixtures.ts";
+import { mountingCustom } from "./test-fixtures.ts";
+
+const ViewCompletion = compile(
+  obj({ action: oneOf(["save", "finish"]), record: obj({}, { open: true }) }, { open: true }),
+);
+
+function isReviewViewResult(value: RuntimeValue): value is ReviewViewResult {
+  return ViewCompletion.check(value);
+}
+
+class DrawingTheme extends PlainTheme {
+  broken = false;
+
+  override fg(_color: ThemeColor, text: string): string {
+    if (this.broken) throw new Error("draw broke");
+    return text;
+  }
+}
 
 initTheme("dark", false);
 const NOW = "2026-03-03T02:00:00.000Z";
@@ -87,7 +111,7 @@ function recordOf(model: DiffModel, comments: ReviewComment[] = []): ReviewRecor
 }
 
 function contextComment(model: DiffModel, line: number): ReviewComment {
-  const hunk = model.files[0]!.hunks[1]!;
+  const hunk = model.files[0].hunks[1];
   const above = Array.from({ length: 20 }, (_unused, index) => ({
     kind: "context" as const,
     oldLine: 10 + index,
@@ -136,81 +160,100 @@ type Mounted = {
   ended: Promise<RuntimeValue>;
 };
 
-async function mount(
-  options: Partial<OpenReviewViewOptions> & {
-    autoSave?: boolean;
-    prompts?: Pick<ReviewViewHost, "select" | "input">;
-  } = {},
-): Promise<Mounted> {
-  const completions: ReviewViewResult[] = [];
-  const editorTexts: string[] = [];
-  const notices: string[] = [];
-  const saves: Mounted["saves"] = [];
-  const savedRecords: ReviewRecord[] = [];
-  const draw = { broken: false };
-  const theme = reinterpretHostValue<Theme>({
-    fg: (_color: string, text: string) => {
-      if (draw.broken) throw new Error("draw broke");
-      return text;
+type MountOptions = Partial<OpenReviewViewOptions> & {
+  autoSave?: boolean;
+  prompts?: Pick<ReviewViewHost, "select" | "input">;
+};
+
+type MountRecorders = Pick<
+  Mounted,
+  "completions" | "editorTexts" | "notices" | "saves" | "savedRecords"
+>;
+
+interface MountState {
+  stale: boolean;
+  component?: Component;
+}
+
+function staleGuardedHost(
+  showView: ReturnType<typeof mountingCustom>,
+  state: MountState,
+  recorders: MountRecorders,
+  options: { prompts?: MountOptions["prompts"]; hostShutdown: Promise<void> },
+): ReviewViewHost {
+  const noUi = defaultExtensionUIContext();
+  const { prompts, hostShutdown } = options;
+  return {
+    custom: (factory, customOptions) =>
+      Promise.race([
+        showView(factory, customOptions),
+        hostShutdown.then(() => noUi.custom(factory, customOptions)),
+      ]),
+    input: (...args) => prompts?.input(...args) ?? Promise.resolve(undefined),
+    notify: (message) => {
+      if (state.stale) throw new Error(STALE);
+      recorders.notices.push(message);
     },
-    bold: (text: string) => text,
-  });
-  let stale = false;
-  let component: Component | undefined;
-  let end: ((value: RuntimeValue) => void) | undefined;
+    select: (...args) => prompts?.select(...args) ?? Promise.resolve(undefined),
+    setEditorText: (text) => {
+      if (state.stale) throw new Error(STALE);
+      recorders.editorTexts.push(text);
+    },
+  };
+}
+
+function heldSaveStore(
+  recorders: MountRecorders,
+  autoSave: boolean,
+): OpenReviewViewOptions["store"] {
+  return {
+    load: () => Promise.resolve(undefined),
+    list: () => Promise.resolve([]),
+    save: (record) => {
+      recorders.savedRecords.push(structuredClone(record));
+      if (autoSave) return Promise.resolve();
+      const held = { ...deferred<void>(), record: structuredClone(record) };
+      recorders.saves.push(held);
+      return held.promise;
+    },
+  };
+}
+
+async function mount(options: MountOptions = {}): Promise<Mounted> {
+  const recorders: MountRecorders = {
+    completions: [],
+    editorTexts: [],
+    notices: [],
+    saves: [],
+    savedRecords: [],
+  };
+  const theme = new DrawingTheme();
+  const state: MountState = { stale: false };
   let ready!: () => void;
   const mounted = new Promise<void>((resolve) => {
     ready = resolve;
   });
-  const host: ReviewViewHost = {
-    custom: async (factory) => {
-      const result = new Promise<RuntimeValue>((resolve) => {
-        end = resolve;
-      });
-      const tui = reinterpretHostValue<Parameters<typeof factory>[0]>({
-        terminal: { rows: 40 },
-        requestRender: () => {},
-        stop: () => {},
-        start: () => {},
-      });
-      component = await factory(
-        tui,
-        theme,
-        reinterpretHostValue<Parameters<typeof factory>[2]>({}),
-        (value) => {
-          if (stale) throw new Error(STALE);
-          completions.push(reinterpretHostValue<ReviewViewResult>(value));
-          end?.(value);
-        },
-      );
+  const hostShutdown = deferred<void>();
+  const showView = mountingCustom({
+    tui: makeTui(makeTerminal({ rows: 40 })),
+    theme,
+    drive: (mountedComponent) => {
+      state.component = mountedComponent;
       ready();
-      return reinterpretHostValue(await result);
     },
-    input: (...args) => options.prompts?.input(...args) ?? Promise.resolve(undefined),
-    notify: (message) => {
-      if (stale) throw new Error(STALE);
-      notices.push(message);
+    onDone: (value) => {
+      if (state.stale) throw new Error(STALE);
+      assert.ok(isReviewViewResult(value), "the view completes with a review result");
+      recorders.completions.push(value);
     },
-    select: (...args) => options.prompts?.select(...args) ?? Promise.resolve(undefined),
-    setEditorText: (text) => {
-      if (stale) throw new Error(STALE);
-      editorTexts.push(text);
-    },
-  };
-  const autoSave = options.autoSave ?? false;
+  });
+  const host = staleGuardedHost(showView, state, recorders, {
+    prompts: options.prompts,
+    hostShutdown: hostShutdown.promise,
+  });
   const ended = openReviewView({
     host,
-    store: {
-      load: async () => undefined,
-      list: async () => [],
-      save: (record) => {
-        savedRecords.push(structuredClone(record));
-        if (autoSave) return Promise.resolve();
-        const held = { ...deferred<void>(), record: structuredClone(record) };
-        saves.push(held);
-        return held.promise;
-      },
-    },
+    store: heldSaveStore(recorders, options.autoSave ?? false),
     styler: { fg: (_color, text) => text, inverse: (text) => text },
     model: modelOf(false),
     assessments: ASSESSMENTS,
@@ -222,7 +265,7 @@ async function mount(
     ...options,
   });
   await mounted;
-  const view = component;
+  const view = state.component;
   assert.ok(view);
   return {
     key: (data) => view.handleInput?.(data),
@@ -230,17 +273,13 @@ async function mount(
     render: () => {
       view.render(140);
     },
-    completions,
-    editorTexts,
-    notices,
-    saves,
-    savedRecords,
+    ...recorders,
     shutdown: () => {
-      stale = true;
-      end?.(undefined);
+      state.stale = true;
+      hostShutdown.resolve();
     },
     breakDrawing: () => {
-      draw.broken = true;
+      theme.broken = true;
       view.render(140);
     },
     ended,
@@ -273,7 +312,7 @@ async function exploreOrderings<E extends string>(
     const order = [...prefix];
     let left = rest(order);
     while (left.length > 0) {
-      const next = left.find((event) => allowed(event, order)) ?? left[0]!;
+      const next = left.find((event) => allowed(event, order)) ?? left[0];
       order.push(next);
       left = rest(order);
     }
@@ -302,68 +341,114 @@ async function exploreOrderings<E extends string>(
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+type HeldSave = Mounted["saves"][number];
+
+class LifecycleRun {
+  readonly view: Mounted;
+  readonly outcomes: Outcomes;
+  finishSave: HeldSave | undefined;
+  leaveSave: HeldSave | undefined;
+  leftOrDisrupted = false;
+  finishShouldComplete = false;
+  endedFromOutside = false;
+  closedAfter: number | undefined;
+
+  constructor(view: Mounted, outcomes: Outcomes) {
+    this.view = view;
+    this.outcomes = outcomes;
+  }
+
+  result(problem: string | undefined): RunResult {
+    return { problem, closedAfter: this.closedAfter };
+  }
+
+  leaveTimesOut(): boolean {
+    return this.leaveSave !== undefined && this.outcomes.b === "timeout";
+  }
+
+  apply(event: LifeEvent): void {
+    if (event === "q1" || event === "q2") this.leave(event);
+    else if (event === "A") this.settleFinish();
+    else if (event === "B") this.settleLeave();
+    else this.disrupt();
+  }
+
+  leave(event: "q1" | "q2"): void {
+    const before = this.view.saves.length;
+    this.view.key("q");
+    if (event === "q1" && this.view.saves.length > before) this.leaveSave = this.view.saves[before];
+    this.leftOrDisrupted = true;
+  }
+
+  settleFinish(): void {
+    if (!this.finishSave) return;
+    if (this.outcomes.a === "reject") {
+      this.finishSave.reject(new Error("disk A"));
+      return;
+    }
+    if (!this.leftOrDisrupted) this.finishShouldComplete = true;
+    this.finishSave.resolve();
+  }
+
+  settleLeave(): void {
+    if (!this.leaveSave) return;
+    if (this.outcomes.b === "resolve") this.leaveSave.resolve();
+    else if (this.outcomes.b === "reject") this.leaveSave.reject(new Error("disk B"));
+  }
+
+  disrupt(): void {
+    this.leftOrDisrupted = true;
+    if (this.outcomes.d === "render") {
+      this.view.breakDrawing();
+      return;
+    }
+    if (this.view.completions.length === 0) this.endedFromOutside = true;
+    this.view.shutdown();
+  }
+
+  noteClose(eventsApplied: number): void {
+    if (this.closedAfter !== undefined) return;
+    if (this.view.completions.length > 0 || this.endedFromOutside) this.closedAfter = eventsApplied;
+  }
+
+  problem(): string | undefined {
+    const { completions, editorTexts } = this.view;
+    const closes = completions.length + (this.endedFromOutside ? 1 : 0);
+    if (closes !== 1) return `closed ${closes} times`;
+    if (this.endedFromOutside && completions.length > 0) return "completed after the session ended";
+    const finished = completions[0]?.action === "finish";
+    if (finished !== this.finishShouldComplete) {
+      return `finish completed: ${finished}, expected ${this.finishShouldComplete}`;
+    }
+    if (editorTexts.length !== (this.finishShouldComplete ? 1 : 0)) {
+      return `editor written ${editorTexts.length} times`;
+    }
+    return undefined;
+  }
+}
+
 async function runLifecycle(
   start: "open" | "finishing",
   order: readonly LifeEvent[],
   outcomes: Outcomes,
 ): Promise<RunResult> {
-  const result = (problem: string | undefined): RunResult => ({ problem, closedAfter });
-  let closedAfter: number | undefined;
   const view = await mount({ limits: { leaveSaveMs: LEAVE_MS } });
-  let finishSave: Mounted["saves"][number] | undefined;
-  let leaveSave: Mounted["saves"][number] | undefined;
-  let leftOrDisrupted = false;
-  let finishShouldComplete = false;
-  let endedFromOutside = false;
+  const run = new LifecycleRun(view, outcomes);
   if (start === "finishing") {
     view.key("S");
     await flush();
-    finishSave = view.saves[0];
-    if (!finishSave) return result("Finish did not start its save");
+    run.finishSave = view.saves[0];
+    if (!run.finishSave) return run.result("Finish did not start its save");
   }
   for (const [index, event] of order.entries()) {
-    if (event === "q1" || event === "q2") {
-      const before = view.saves.length;
-      view.key("q");
-      if (event === "q1" && view.saves.length > before) leaveSave = view.saves[before];
-      leftOrDisrupted = true;
-    } else if (event === "A" && finishSave) {
-      if (outcomes.a === "resolve") {
-        if (!leftOrDisrupted) finishShouldComplete = true;
-        finishSave.resolve();
-      } else finishSave.reject(new Error("disk A"));
-    } else if (event === "B" && leaveSave) {
-      if (outcomes.b === "resolve") leaveSave.resolve();
-      else if (outcomes.b === "reject") leaveSave.reject(new Error("disk B"));
-      else await sleep(LEAVE_MS * 2);
-    } else if (event === "D") {
-      leftOrDisrupted = true;
-      if (outcomes.d === "render") view.breakDrawing();
-      else {
-        if (view.completions.length === 0) endedFromOutside = true;
-        view.shutdown();
-      }
-    }
+    if (event === "B" && run.leaveTimesOut()) await sleep(LEAVE_MS * 2);
+    else run.apply(event);
     await flush();
-    if (closedAfter === undefined && (view.completions.length > 0 || endedFromOutside)) {
-      closedAfter = index + 1;
-    }
+    run.noteClose(index + 1);
   }
   for (const save of view.saves) save.resolve();
   await flush();
-  const closes = view.completions.length + (endedFromOutside ? 1 : 0);
-  if (closes !== 1) return result(`closed ${closes} times`);
-  if (endedFromOutside && view.completions.length > 0) {
-    return result("completed after the session ended");
-  }
-  const finished = view.completions[0]?.action === "finish";
-  if (finished !== finishShouldComplete) {
-    return result(`finish completed: ${finished}, expected ${finishShouldComplete}`);
-  }
-  if (view.editorTexts.length !== (finishShouldComplete ? 1 : 0)) {
-    return result(`editor written ${view.editorTexts.length} times`);
-  }
-  return result(undefined);
+  return run.result(run.problem());
 }
 
 for (const start of ["open", "finishing"] as const) {
@@ -371,7 +456,7 @@ for (const start of ["open", "finishing"] as const) {
     test(`from ${start}, with disruption ${disruption}, every ordering of q, q again and the saves closes the review once and writes the editor only for an uncancelled Finish`, async (t) => {
       const rejections: string[] = [];
       const listener = (reason: RuntimeValue) => {
-        rejections.push(reason instanceof Error ? reason.message : String(reason));
+        rejections.push(errorMessage(reason));
       };
       process.on("unhandledRejection", listener);
       t.after(() => {
@@ -431,7 +516,7 @@ function hiddenScenario() {
     ].join("\n"),
     "base",
     "head",
-  ).files[0]!;
+  ).files[0];
   const model: DiffModel = {
     baseSha: "base",
     headSha: "head",
@@ -444,7 +529,7 @@ function hiddenScenario() {
     side: "RIGHT",
     line: 1,
     body: "Rotate it.",
-    anchor: buildCommentAnchor(revealed.hunks[0]!, "RIGHT", 2),
+    anchor: buildCommentAnchor(revealed.hunks[0], "RIGHT", 2),
     createdAt: NOW,
     updatedAt: NOW,
   };
@@ -490,25 +575,19 @@ async function runStep(
   return { problem, closedAfter };
 }
 
-async function stepProblem(
-  step: Step,
-  order: readonly WaitEvent[],
-  outcome: StepOutcome,
-  closedAt: (applied: number) => void,
-): Promise<string | undefined> {
-  const first = modelOf(false);
-  const moved = modelOf(true);
-  const gate = deferred<void>();
-  gate.promise.catch(() => {});
-  let lines = { old: 30, new: 31 };
-  let options: Partial<OpenReviewViewOptions>;
-  const readGates: Array<ReturnType<typeof deferred<void>>> = [];
-  const reads = {
-    hold: false,
-    fail: false,
-    pending: readGates,
-  };
-  const runner: ExecRunner = async () => {
+type Gate = ReturnType<typeof deferred<void>>;
+
+type GatedReads = { hold: boolean; fail: boolean; pending: Gate[] };
+
+type StepFixture = {
+  options: Partial<OpenReviewViewOptions>;
+  lines: { old: number; new: number };
+  gate: Gate;
+  reads: GatedReads;
+};
+
+function gatedReadRunner(reads: GatedReads): ExecRunner {
+  return async () => {
     if (reads.fail) throw new Error("git show failed");
     if (reads.hold) {
       const wait = deferred<void>();
@@ -518,90 +597,157 @@ async function stepProblem(
     }
     return { stdout: BASE_TEXT, stderr: "", code: 0 };
   };
+}
+
+function refreshStepOptions(gate: Gate): Partial<OpenReviewViewOptions> {
+  const first = modelOf(false);
+  const moved = modelOf(true);
+  const anchor = buildCommentAnchor(first.files[0].hunks[1], "RIGHT", 30);
+  return {
+    model: first,
+    record: recordOf(first, [
+      {
+        id: "c",
+        path: PATH,
+        side: "RIGHT",
+        line: 30,
+        body: "b",
+        anchor,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+    ]),
+    reload: () => gate.promise.then(() => moved),
+  };
+}
+
+function contextStepOptions(reads: GatedReads): Partial<OpenReviewViewOptions> {
+  const first = modelOf(false);
+  const moved = modelOf(true);
+  return {
+    model: first,
+    record: recordOf(first, [{ ...contextComment(first, 20), id: "c" }]),
+    execRunner: gatedReadRunner(reads),
+    reload: () => Promise.resolve(moved),
+  };
+}
+
+function revealStepOptions(gate: Gate): Partial<OpenReviewViewOptions> {
+  const hidden = hiddenScenario();
+  return {
+    model: hidden.model,
+    record: recordOf(hidden.model, [{ ...hidden.comment, id: "c" }]),
+    revealFile: () => gate.promise.then(() => ({ file: hidden.revealed })),
+  };
+}
+
+function stepFixture(step: Step): StepFixture {
+  const gate = deferred<void>();
+  gate.promise.catch(() => {});
+  const reads: GatedReads = { hold: false, fail: false, pending: [] };
   if (step === "refresh") {
-    const anchor = buildCommentAnchor(first.files[0]!.hunks[1]!, "RIGHT", 30);
-    options = {
-      model: first,
-      record: recordOf(first, [
-        {
-          id: "c",
-          path: PATH,
-          side: "RIGHT",
-          line: 30,
-          body: "b",
-          anchor,
-          createdAt: NOW,
-          updatedAt: NOW,
-        },
-      ]),
-      reload: () => gate.promise.then(() => moved),
-    };
-  } else if (step === "context") {
-    lines = { old: 20, new: 21 };
-    options = {
-      model: first,
-      record: recordOf(first, [{ ...contextComment(first, 20), id: "c" }]),
-      execRunner: runner,
-      reload: async () => moved,
-    };
-  } else {
-    const hidden = hiddenScenario();
-    lines = { old: 1, new: 2 };
-    options = {
-      model: hidden.model,
-      record: recordOf(hidden.model, [{ ...hidden.comment, id: "c" }]),
-      revealFile: () => gate.promise.then(() => ({ file: hidden.revealed })),
-    };
+    return { options: refreshStepOptions(gate), lines: { old: 30, new: 31 }, gate, reads };
   }
-  const view = await mount({ ...options, autoSave: true, limits: { finishWaitMs: FINISH_MS } });
+  if (step === "context") {
+    return { options: contextStepOptions(reads), lines: { old: 20, new: 21 }, gate, reads };
+  }
+  return { options: revealStepOptions(gate), lines: { old: 1, new: 2 }, gate, reads };
+}
+
+function releaseReads(reads: GatedReads): void {
+  for (const wait of reads.pending) wait.resolve();
+}
+
+function settleStep(fixture: StepFixture, outcome: "completes" | "fails"): void {
+  if (outcome === "completes") {
+    fixture.reads.hold = false;
+    fixture.gate.resolve();
+  } else {
+    fixture.reads.fail = true;
+    fixture.gate.reject(new Error("read failed"));
+  }
+  releaseReads(fixture.reads);
+}
+
+function applyStepEvent(
+  view: Mounted,
+  step: Step,
+  event: WaitEvent,
+  outcome: StepOutcome,
+  fixture: StepFixture,
+): void {
+  if (event === "start") view.key(step === "reveal" ? "v" : "r");
+  else if (event === "S") view.key("S");
+  else if (event === "q") view.key("q");
+  else if (outcome !== "timeout") settleStep(fixture, outcome);
+}
+
+function exportedLineMatches(
+  expected: Expected,
+  marked: boolean,
+  line: number,
+  lines: StepFixture["lines"],
+): boolean {
+  if (expected === "new") return !marked && line === lines.new;
+  if (expected === "marked") return marked;
+  return marked || line === lines.old;
+}
+
+function editorProblem(result: ReviewViewResult, marked: boolean, editorTexts: readonly string[]) {
+  if (result.action !== "finish") {
+    return editorTexts.length === 0 ? undefined : "the editor was written without a Finish";
+  }
+  const markdown = result.markdown ?? "";
+  if (marked && !/outdated|not confirmed/u.test(markdown))
+    return "Markdown presents a marked comment as current";
+  if (editorTexts.length !== 1) return `editor written ${editorTexts.length} times`;
+  return undefined;
+}
+
+function exportProblem(
+  view: Mounted,
+  expected: Expected,
+  lines: StepFixture["lines"],
+): string | undefined {
+  if (view.completions.length !== 1) return `${view.completions.length} completions`;
+  const result = view.completions[0];
+  const exported = result.record.comments.find((entry) => entry.id === "c");
+  if (!exported) return "the comment is missing";
+  const marked = exported.stale !== undefined;
+  if (!exportedLineMatches(expected, marked, exported.line, lines))
+    return `expected ${expected}, exported line ${exported.line} stale ${exported.stale ?? "none"}`;
+  return editorProblem(result, marked, view.editorTexts);
+}
+
+async function stepProblem(
+  step: Step,
+  order: readonly WaitEvent[],
+  outcome: StepOutcome,
+  closedAt: (applied: number) => void,
+): Promise<string | undefined> {
+  const fixture = stepFixture(step);
+  const view = await mount({
+    ...fixture.options,
+    autoSave: true,
+    limits: { finishWaitMs: FINISH_MS },
+  });
   view.render();
   await flush();
-  reads.hold = true;
+  fixture.reads.hold = true;
   for (const [index, event] of order.entries()) {
-    if (event === "start") view.key(step === "reveal" ? "v" : "r");
-    else if (event === "S") view.key("S");
-    else if (event === "q") view.key("q");
-    else if (outcome === "timeout") await sleep(FINISH_MS * 2);
-    else if (outcome === "completes") {
-      reads.hold = false;
-      gate.resolve();
-      for (const wait of reads.pending) wait.resolve();
-    } else {
-      reads.fail = true;
-      gate.reject(new Error("read failed"));
-      for (const wait of reads.pending) wait.resolve();
-    }
+    if (event === "settle" && outcome === "timeout") await sleep(FINISH_MS * 2);
+    else applyStepEvent(view, step, event, outcome, fixture);
     await flush();
     if (view.completions.length > 0) closedAt(index + 1);
     view.render();
   }
   await sleep(FINISH_MS * 2);
   await flush();
-  reads.hold = false;
-  gate.resolve();
-  for (const wait of reads.pending) wait.resolve();
+  fixture.reads.hold = false;
+  fixture.gate.resolve();
+  releaseReads(fixture.reads);
   await flush();
-  if (view.completions.length !== 1) return `${view.completions.length} completions`;
-  const result = view.completions[0]!;
-  const exported = result.record.comments.find((entry) => entry.id === "c");
-  if (!exported) return "the comment is missing";
-  const expected = expectedExport(step, order, outcome);
-  const marked = exported.stale !== undefined;
-  const ok =
-    expected === "new"
-      ? !marked && exported.line === lines.new
-      : expected === "marked"
-        ? marked
-        : marked || exported.line === lines.old;
-  if (!ok)
-    return `expected ${expected}, exported line ${exported.line} stale ${exported.stale ?? "none"}`;
-  if (result.action === "finish") {
-    const markdown = result.markdown ?? "";
-    if (marked && !/outdated|not confirmed/u.test(markdown))
-      return "Markdown presents a marked comment as current";
-    if (view.editorTexts.length !== 1) return `editor written ${view.editorTexts.length} times`;
-  } else if (view.editorTexts.length !== 0) return "the editor was written without a Finish";
-  return undefined;
+  return exportProblem(view, expectedExport(step, order, outcome), fixture.lines);
 }
 
 for (const step of ["refresh", "context", "reveal"] as const) {
@@ -659,52 +805,58 @@ type Row = {
   expected: { status: "placed"; line: number; startLine?: number } | { status: "outdated" };
 };
 
-function tableRows(): Row[] {
-  const diff = tableDiff();
-  const first = diff.files[0]!.hunks[0]!;
-  const second = diff.files[0]!.hunks[1]!;
-  const short = diff.files[1]!.hunks[0]!;
-  const other = tableDiff(true).files[0]!.hunks[1]!;
-  const above = Array.from({ length: 20 }, (_unused, index) => ({
+function commentAt(
+  id: string,
+  path: string,
+  side: "LEFT" | "RIGHT",
+  storedLine: number,
+  anchor: ReviewComment["anchor"],
+  storedStart?: number,
+): ReviewComment {
+  const entry: ReviewComment = {
+    id,
+    path,
+    side,
+    line: storedLine,
+    body: `about ${id}`,
+    anchor,
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+  if (storedStart !== undefined) entry.startLine = storedStart;
+  return entry;
+}
+
+function withoutPosition(anchor: ReviewComment["anchor"]) {
+  const { position: _position, ...old } = anchor;
+  return old;
+}
+
+function contextAboveLine30() {
+  return Array.from({ length: 20 }, (_unused, index) => ({
     kind: "context" as const,
     oldLine: 10 + index,
     newLine: 11 + index,
     text: `line ${10 + index}`,
   }));
-  const at = (
-    id: string,
-    path: string,
-    side: "LEFT" | "RIGHT",
-    storedLine: number,
-    anchor: ReviewComment["anchor"],
-    storedStart?: number,
-  ): ReviewComment => {
-    const entry: ReviewComment = {
-      id,
-      path,
-      side,
-      line: storedLine,
-      body: `about ${id}`,
-      anchor,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
-    if (storedStart !== undefined) entry.startLine = storedStart;
-    return entry;
-  };
-  const withoutPosition = (anchor: ReviewComment["anchor"]) => {
-    const { position: _position, ...old } = anchor;
-    return old;
-  };
+}
+
+function tableRows(): Row[] {
+  const diff = tableDiff();
+  const first = diff.files[0].hunks[0];
+  const second = diff.files[0].hunks[1];
+  const short = diff.files[1].hunks[0];
+  const other = tableDiff(true).files[0].hunks[1];
+  const above = contextAboveLine30();
   return [
     {
       name: "new, with position",
-      comment: at("new", PATH, "RIGHT", 70, buildCommentAnchor(first, "RIGHT", 7)),
+      comment: commentAt("new", PATH, "RIGHT", 70, buildCommentAnchor(first, "RIGHT", 7)),
       expected: { status: "placed", line: 7 },
     },
     {
       name: "old, unique snippet",
-      comment: at(
+      comment: commentAt(
         "unique",
         PATH,
         "RIGHT",
@@ -715,7 +867,7 @@ function tableRows(): Row[] {
     },
     {
       name: "old, ambiguous snippet",
-      comment: at(
+      comment: commentAt(
         "ambiguous",
         "src/b.ts",
         "RIGHT",
@@ -726,17 +878,17 @@ function tableRows(): Row[] {
     },
     {
       name: "text changed",
-      comment: at("changed", PATH, "RIGHT", 32, buildCommentAnchor(other, "RIGHT", 32)),
+      comment: commentAt("changed", PATH, "RIGHT", 32, buildCommentAnchor(other, "RIGHT", 32)),
       expected: { status: "outdated" },
     },
     {
       name: "file gone",
-      comment: at("gone", "src/gone.ts", "RIGHT", 3, buildCommentAnchor(first, "RIGHT", 7)),
+      comment: commentAt("gone", "src/gone.ts", "RIGHT", 3, buildCommentAnchor(first, "RIGHT", 7)),
       expected: { status: "outdated" },
     },
     {
       name: "expanded context",
-      comment: at(
+      comment: commentAt(
         "context",
         PATH,
         "RIGHT",
@@ -747,12 +899,12 @@ function tableRows(): Row[] {
     },
     {
       name: "range",
-      comment: at("range", PATH, "RIGHT", 3, buildCommentAnchor(first, "RIGHT", 10, 8), 1),
+      comment: commentAt("range", PATH, "RIGHT", 3, buildCommentAnchor(first, "RIGHT", 10, 8), 1),
       expected: { status: "placed", line: 10, startLine: 8 },
     },
     {
       name: "LEFT, a deleted line",
-      comment: at("left", PATH, "LEFT", 99, buildCommentAnchor(second, "LEFT", 31)),
+      comment: commentAt("left", PATH, "LEFT", 99, buildCommentAnchor(second, "LEFT", 31)),
       expected: { status: "placed", line: 31 },
     },
   ];
@@ -797,25 +949,25 @@ function fromPlan(plan: ReturnType<typeof planReviewSubmission>, id: string): An
     : { status: "placed", line: body.line, startLine: body.startLine };
 }
 
-test("the view, the record after a refresh, Finish's Markdown and the pull-request plan (head kept or moved) agree on where each kind of comment is", async () => {
-  const diff = tableDiff();
-  const rows = tableRows();
-  const record: ReviewRecord = {
-    ...recordOf(
-      diff,
-      rows.map((row) => row.comment),
-    ),
-    body: "Summary.",
-  };
-  const runner: ExecRunner = async () => ({ stdout: BASE_TEXT, stderr: "", code: 0 });
+type SubmissionPlan = ReturnType<typeof planReviewSubmission>;
 
-  const view = await mount({
-    autoSave: true,
-    model: diff,
-    record,
-    execRunner: runner,
-    reload: async () => tableDiff(),
-  });
+function rowMismatches(
+  row: Row,
+  finish: ReviewViewResult | undefined,
+  plans: { kept: SubmissionPlan; moved: SubmissionPlan },
+): string[] {
+  const answers = {
+    view: fromRecord(finish?.record.comments.find((entry) => entry.id === row.comment.id)),
+    markdown: fromMarkdown(finish?.markdown ?? "", row.comment),
+    "plan, head kept": fromPlan(plans.kept, row.comment.id),
+    "plan, head moved": fromPlan(plans.moved, row.comment.id),
+  };
+  return Object.entries(answers)
+    .filter(([, answer]) => JSON.stringify(answer) !== JSON.stringify(row.expected))
+    .map(([consumer, answer]) => `${row.name} / ${consumer}: ${JSON.stringify(answer)}`);
+}
+
+async function refreshThenFinish(view: Mounted) {
   view.render();
   await flush();
   const outdatedShown = /\((\d+) outdated\)/u.exec(view.screen())?.[1];
@@ -826,7 +978,29 @@ test("the view, the record after a refresh, Finish's Markdown and the pull-reque
   const afterRefresh = structuredClone(view.savedRecords.at(-1));
   view.key("S");
   await flush();
-  const finish = view.completions[0];
+  return { outdatedShown, afterRefresh, finish: view.completions[0] };
+}
+
+test("the view, the record after a refresh, Finish's Markdown and the pull-request plan (head kept or moved) agree on where each kind of comment is", async () => {
+  const diff = tableDiff();
+  const rows = tableRows();
+  const record: ReviewRecord = {
+    ...recordOf(
+      diff,
+      rows.map((row) => row.comment),
+    ),
+    body: "Summary.",
+  };
+  const runner: ExecRunner = () => Promise.resolve({ stdout: BASE_TEXT, stderr: "", code: 0 });
+
+  const view = await mount({
+    autoSave: true,
+    model: diff,
+    record,
+    execRunner: runner,
+    reload: () => settle(() => tableDiff()),
+  });
+  const { outdatedShown, afterRefresh, finish } = await refreshThenFinish(view);
   assert.equal(finish?.action, "finish");
   const expandedContext = finish?.expandedContext;
 
@@ -840,24 +1014,11 @@ test("the view, the record after a refresh, Finish's Markdown and the pull-reque
       currentDiff: diff,
       expandedContext,
     });
-  const kept = plan(record.headSha);
-  const moved = plan("moved-head");
-
-  const mismatches: string[] = [];
-  for (const row of rows) {
-    const answers = {
-      view: fromRecord(finish?.record.comments.find((entry) => entry.id === row.comment.id)),
-      markdown: fromMarkdown(finish?.markdown ?? "", row.comment),
-      "plan, head kept": fromPlan(kept, row.comment.id),
-      "plan, head moved": fromPlan(moved, row.comment.id),
-    };
-    for (const [consumer, answer] of Object.entries(answers)) {
-      if (JSON.stringify(answer) !== JSON.stringify(row.expected)) {
-        mismatches.push(`${row.name} / ${consumer}: ${JSON.stringify(answer)}`);
-      }
-    }
-  }
-  assert.deepEqual(mismatches, []);
+  const plans = { kept: plan(record.headSha), moved: plan("moved-head") };
+  assert.deepEqual(
+    rows.flatMap((row) => rowMismatches(row, finish, plans)),
+    [],
+  );
   assert.equal(
     Number(outdatedShown),
     rows.filter((row) => row.expected.status === "outdated").length,
@@ -887,6 +1048,76 @@ const PR_RECORD = (model: DiffModel, comments: ReviewComment[] = []): ReviewReco
   target: { kind: "pr", number: 7 },
 });
 
+type LeaveFailure = "rejects" | "times out";
+
+function closedWithSaveProblems(label: string, view: Mounted, next: "q" | "S"): string[] {
+  const done = view.completions[0];
+  if (view.completions.length !== 1) return [`${label}: ${view.completions.length} completions`];
+  if (done?.action !== (next === "S" ? "finish" : "save")) return [`${label}: ${done?.action}`];
+  return [];
+}
+
+async function failedSaveStaysOpenProblems(label: string, view: Mounted): Promise<string[]> {
+  const failures: string[] = [];
+  const closes = () => view.completions.length;
+  if (closes() !== 0) failures.push(`${label}: closed on a failed save`);
+  if (!/disk still full/u.test(view.screen())) failures.push(`${label}: not told`);
+  view.key("q");
+  await flush();
+  if (closes() === 0) {
+    view.saves.at(-1)?.reject(new Error("disk still full"));
+    await flush();
+    view.key("q");
+    await flush();
+  }
+  if (closes() !== 1) failures.push(`${label}: cannot leave (${closes()})`);
+  if (view.editorTexts.length !== 0) failures.push(`${label}: editor written`);
+  return failures;
+}
+
+async function failLeaveSave(view: Mounted, failure: LeaveFailure): Promise<void> {
+  view.key("q");
+  await flush();
+  if (failure === "rejects") view.saves[0]?.reject(new Error("disk full"));
+  else await sleep(LEAVE_MS * 2);
+  await flush();
+}
+
+async function leaveSaveRecoveryProblems(
+  failure: LeaveFailure,
+  edit: boolean,
+  next: "q" | "S",
+  store: "working" | "failing",
+): Promise<string[]> {
+  const view = await mount({ limits: { leaveSaveMs: LEAVE_MS } });
+  const closes = () => view.completions.length;
+  await failLeaveSave(view, failure);
+  const label = `edit=${edit} next=${next} store=${store}`;
+  if (closes() !== 0) return [`${label}: closed after the failed save`];
+  if (edit) view.key("m");
+  await flush();
+  const attemptsBefore = view.saves.length;
+  view.key(next);
+  await flush();
+  const attempted = view.saves.length > attemptsBefore;
+  if (!edit && next === "q") {
+    return attempted || closes() !== 1 ? [`${label}: did not close at once`] : [];
+  }
+  const attempt = view.saves.at(-1);
+  if (!attempted || attempt === undefined) {
+    return [`${label}: closed or stayed without trying to save`];
+  }
+  const failures: string[] = [];
+  if (edit && attempt.record.cursor.reviewedHunkIds.length === 0) {
+    failures.push(`${label}: the save does not hold the mark`);
+  }
+  if (store === "working") attempt.resolve();
+  else attempt.reject(new Error("disk still full"));
+  await flush();
+  if (store === "working") return [...failures, ...closedWithSaveProblems(label, view, next)];
+  return [...failures, ...(await failedSaveStaysOpenProblems(label, view))];
+}
+
 for (const failure of ["rejects", "times out"] as const) {
   test(`after a leave-save that ${failure}, work done later is saved or the user is told before closing`, async (t) => {
     const failures: string[] = [];
@@ -895,58 +1126,7 @@ for (const failure of ["rejects", "times out"] as const) {
       for (const next of ["q", "S"] as const) {
         for (const store of ["working", "failing"] as const) {
           runs += 1;
-          const view = await mount({ limits: { leaveSaveMs: LEAVE_MS } });
-          const closes = () => view.completions.length;
-          view.key("q");
-          await flush();
-          if (failure === "rejects") view.saves[0]?.reject(new Error("disk full"));
-          else await sleep(LEAVE_MS * 2);
-          await flush();
-          const label = `edit=${edit} next=${next} store=${store}`;
-          if (closes() !== 0) {
-            failures.push(`${label}: closed after the failed save`);
-            continue;
-          }
-          if (edit) view.key("m");
-          await flush();
-          const attemptsBefore = view.saves.length;
-          view.key(next);
-          await flush();
-          const attempted = view.saves.length > attemptsBefore;
-          if (!edit && next === "q") {
-            if (attempted || closes() !== 1) failures.push(`${label}: did not close at once`);
-            continue;
-          }
-          if (!attempted) {
-            failures.push(`${label}: closed or stayed without trying to save`);
-            continue;
-          }
-          const attempt = view.saves.at(-1)!;
-          if (edit && attempt.record.cursor.reviewedHunkIds.length === 0) {
-            failures.push(`${label}: the save does not hold the mark`);
-          }
-          if (store === "working") attempt.resolve();
-          else attempt.reject(new Error("disk still full"));
-          await flush();
-          if (store === "working") {
-            const done = view.completions[0];
-            if (closes() !== 1) failures.push(`${label}: ${closes()} completions`);
-            else if (done?.action !== (next === "S" ? "finish" : "save"))
-              failures.push(`${label}: ${done?.action}`);
-            continue;
-          }
-          if (closes() !== 0) failures.push(`${label}: closed on a failed save`);
-          if (!/disk still full/u.test(view.screen())) failures.push(`${label}: not told`);
-          view.key("q");
-          await flush();
-          if (closes() === 0) {
-            view.saves.at(-1)?.reject(new Error("disk still full"));
-            await flush();
-            view.key("q");
-            await flush();
-          }
-          if (closes() !== 1) failures.push(`${label}: cannot leave (${closes()})`);
-          if (view.editorTexts.length !== 0) failures.push(`${label}: editor written`);
+          failures.push(...(await leaveSaveRecoveryProblems(failure, edit, next, store)));
         }
       }
     }
@@ -955,148 +1135,237 @@ for (const failure of ["rejects", "times out"] as const) {
   });
 }
 
+type CancelPoint = "outcome" | "summary" | "wait" | "save";
+
+type PromptGate = ReturnType<typeof deferred<string | undefined>>;
+
+async function driveFinishUntil(
+  view: Mounted,
+  at: CancelPoint,
+  prompts: { select: PromptGate; input: PromptGate },
+): Promise<void> {
+  if (at === "wait") view.key("r");
+  await flush();
+  view.key("S");
+  await flush();
+  if (at !== "outcome") {
+    prompts.select.resolve("Approve");
+    await flush();
+  }
+  if (at === "wait" || at === "save") {
+    prompts.input.resolve("Ship it.");
+    await flush();
+  }
+}
+
+function leaveSaveVerdictProblems(
+  label: string,
+  at: CancelPoint,
+  leaveSave: HeldSave | undefined,
+): string[] {
+  const failures: string[] = [];
+  const expected = at === "save" ? "approve" : undefined;
+  if (leaveSave?.record.verdict !== expected) {
+    failures.push(`${label}: leave-save verdict ${leaveSave?.record.verdict ?? "none"}`);
+  }
+  if (at !== "save" && leaveSave?.record.body !== undefined) failures.push(`${label}: body stored`);
+  return failures;
+}
+
+function savedOnlyProblems(label: string, view: Mounted): string[] {
+  const failures: string[] = [];
+  if (view.completions.length !== 1)
+    failures.push(`${label}: ${view.completions.length} completions`);
+  if (view.completions[0]?.action !== "save")
+    failures.push(`${label}: ${view.completions[0]?.action}`);
+  if (view.editorTexts.length !== 0) failures.push(`${label}: editor written`);
+  return failures;
+}
+
+async function cancelledFinishProblems(
+  at: CancelPoint,
+  leaveStore: "working" | "failing",
+): Promise<string[]> {
+  const failures: string[] = [];
+  const select = deferred<string | undefined>();
+  const input = deferred<string | undefined>();
+  const refresh = deferred<DiffModel>();
+  refresh.promise.catch(() => {});
+  const model = modelOf(false);
+  const view = await mount({
+    model,
+    record: PR_RECORD(model),
+    prompts: { select: () => select.promise, input: () => input.promise },
+    reload: () => refresh.promise,
+    limits: { finishWaitMs: 5_000, leaveSaveMs: LEAVE_MS },
+  });
+  await driveFinishUntil(view, at, { select, input });
+  const label = `${at} leave=${leaveStore}`;
+  if (at === "save" && view.saves.length !== 1)
+    failures.push(`${label}: Finish's save not started`);
+  view.key("q");
+  await flush();
+  select.resolve("Approve");
+  input.resolve("Ship it.");
+  refresh.resolve(model);
+  await flush();
+  const leaveSave = view.saves.at(-1);
+  failures.push(...leaveSaveVerdictProblems(label, at, leaveSave));
+  if (leaveStore === "working") leaveSave?.resolve();
+  else leaveSave?.reject(new Error("disk"));
+  for (const save of view.saves.slice(0, -1)) save.resolve();
+  await flush();
+  if (leaveStore === "failing") {
+    view.key("q");
+    await flush();
+  }
+  return [...failures, ...savedOnlyProblems(label, view)];
+}
+
 test("a Finish cancelled at each await never stores a verdict the user did not commit", async (t) => {
   const failures: string[] = [];
   let runs = 0;
   for (const at of ["outcome", "summary", "wait", "save"] as const) {
     for (const leaveStore of ["working", "failing"] as const) {
       runs += 1;
-      const select = deferred<string | undefined>();
-      const input = deferred<string | undefined>();
-      const refresh = deferred<DiffModel>();
-      refresh.promise.catch(() => {});
-      const model = modelOf(false);
-      const view = await mount({
-        model,
-        record: PR_RECORD(model),
-        prompts: { select: () => select.promise, input: () => input.promise },
-        reload: () => refresh.promise,
-        limits: { finishWaitMs: 5_000, leaveSaveMs: LEAVE_MS },
-      });
-      if (at === "wait") view.key("r");
-      await flush();
-      view.key("S");
-      await flush();
-      if (at !== "outcome") {
-        select.resolve("Approve");
-        await flush();
-      }
-      if (at === "wait" || at === "save") {
-        input.resolve("Ship it.");
-        await flush();
-      }
-      const label = `${at} leave=${leaveStore}`;
-      if (at === "save" && view.saves.length !== 1)
-        failures.push(`${label}: Finish's save not started`);
-      view.key("q");
-      await flush();
-      select.resolve("Approve");
-      input.resolve("Ship it.");
-      refresh.resolve(model);
-      await flush();
-      const leaveSave = view.saves.at(-1);
-      const expected = at === "save" ? "approve" : undefined;
-      if (leaveSave?.record.verdict !== expected) {
-        failures.push(`${label}: leave-save verdict ${leaveSave?.record.verdict ?? "none"}`);
-      }
-      if (at !== "save" && leaveSave?.record.body !== undefined)
-        failures.push(`${label}: body stored`);
-      if (leaveStore === "working") leaveSave?.resolve();
-      else leaveSave?.reject(new Error("disk"));
-      for (const save of view.saves.slice(0, -1)) save.resolve();
-      await flush();
-      if (leaveStore === "failing") {
-        view.key("q");
-        await flush();
-      }
-      if (view.completions.length !== 1)
-        failures.push(`${label}: ${view.completions.length} completions`);
-      if (view.completions[0]?.action !== "save")
-        failures.push(`${label}: ${view.completions[0]?.action}`);
-      if (view.editorTexts.length !== 0) failures.push(`${label}: editor written`);
+      failures.push(...(await cancelledFinishProblems(at, leaveStore)));
     }
   }
   t.diagnostic(`${runs} runs`);
   assert.deepEqual(failures, []);
 });
 
+function lineThirtyRecord(model: DiffModel): ReviewRecord {
+  const anchor = buildCommentAnchor(model.files[0].hunks[1], "RIGHT", 30);
+  return recordOf(model, [
+    {
+      id: "c",
+      path: PATH,
+      side: "RIGHT",
+      line: 30,
+      body: "b",
+      anchor,
+      createdAt: NOW,
+      updatedAt: NOW,
+    },
+  ]);
+}
+
+function laterSaveProblem(
+  label: string,
+  work: "completes" | "fails",
+  comment: ReviewComment | undefined,
+): string | undefined {
+  if (work === "fails") {
+    return comment?.stale === "unconfirmed"
+      ? undefined
+      : `${label}: exported ${comment?.line} as current after a failed read`;
+  }
+  if (comment?.stale !== undefined) return `${label}: still marked ${comment?.stale}`;
+  if (comment?.line !== 31) return `${label}: line ${comment?.line}`;
+  return undefined;
+}
+
+type FinishSave = "fails" | "succeeds";
+type WorkOutcome = "completes" | "fails";
+
+async function savedFinishRecordProblem(
+  label: string,
+  view: Mounted,
+  finishing: HeldSave | undefined,
+  settleWork: () => void,
+): Promise<string | undefined> {
+  finishing?.resolve();
+  await flush();
+  settleWork();
+  await flush();
+  if (
+    view.completions.length !== 1 ||
+    view.completions[0]?.record.comments[0]?.stale !== "unconfirmed"
+  ) {
+    return `${label}: the finished record is not the one saved`;
+  }
+  return undefined;
+}
+
+async function laterSaveProblems(
+  label: string,
+  view: Mounted,
+  finishing: HeldSave | undefined,
+  work: WorkOutcome,
+): Promise<string[]> {
+  const failures: string[] = [];
+  const later = view.saves.at(-1);
+  const problem =
+    later === finishing
+      ? `${label}: no later save`
+      : laterSaveProblem(label, work, later?.record.comments[0]);
+  if (problem !== undefined) failures.push(problem);
+  later?.resolve();
+  await flush();
+  if (view.completions.length !== 1)
+    failures.push(`${label}: ${view.completions.length} completions`);
+  return failures;
+}
+
+async function unconfirmedMarkProblems(
+  finishSave: FinishSave,
+  work: WorkOutcome,
+  next: "q" | "S",
+): Promise<string[]> {
+  const failures: string[] = [];
+  const first = modelOf(false);
+  const moved = modelOf(true);
+  const gate = deferred<DiffModel>();
+  gate.promise.catch(() => {});
+  const view = await mount({
+    model: first,
+    record: lineThirtyRecord(first),
+    reload: () => gate.promise,
+    limits: { finishWaitMs: 20, leaveSaveMs: LEAVE_MS },
+  });
+  view.key("r");
+  await flush();
+  view.key("S");
+  await sleep(60);
+  await flush();
+  const label = `finishSave=${finishSave} work=${work} next=${next}`;
+  const finishing = view.saves[0];
+  if (finishing?.record.comments[0]?.stale !== "unconfirmed") {
+    failures.push(`${label}: Finish did not mark it unconfirmed`);
+  }
+  if (finishSave === "succeeds") {
+    const problem = await savedFinishRecordProblem(label, view, finishing, () => {
+      gate.resolve(moved);
+    });
+    return problem === undefined ? failures : [...failures, problem];
+  }
+  finishing?.reject(new Error("disk"));
+  await flush();
+  if (work === "completes") gate.resolve(moved);
+  else gate.reject(new Error("git gone"));
+  await flush();
+  await flush();
+  view.key(next);
+  await flush();
+  return [...failures, ...(await laterSaveProblems(label, view, finishing, work))];
+}
+
+function unconfirmedMarkCases(): Array<[FinishSave, WorkOutcome, "q" | "S"]> {
+  const cases: Array<[FinishSave, WorkOutcome, "q" | "S"]> = [];
+  for (const work of ["completes", "fails"] as const) {
+    for (const next of ["q", "S"] as const) cases.push(["fails", work, next]);
+  }
+  cases.push(["succeeds", "completes", "q"]);
+  return cases;
+}
+
 test("an unconfirmed mark from a timed-out wait is re-established by the next save", async (t) => {
   const failures: string[] = [];
   let runs = 0;
-  for (const finishSave of ["fails", "succeeds"] as const) {
-    for (const work of ["completes", "fails"] as const) {
-      for (const next of ["q", "S"] as const) {
-        if (finishSave === "succeeds" && (work !== "completes" || next !== "q")) continue;
-        runs += 1;
-        const first = modelOf(false);
-        const moved = modelOf(true);
-        const gate = deferred<DiffModel>();
-        gate.promise.catch(() => {});
-        const anchor = buildCommentAnchor(first.files[0]!.hunks[1]!, "RIGHT", 30);
-        const view = await mount({
-          model: first,
-          record: recordOf(first, [
-            {
-              id: "c",
-              path: PATH,
-              side: "RIGHT",
-              line: 30,
-              body: "b",
-              anchor,
-              createdAt: NOW,
-              updatedAt: NOW,
-            },
-          ]),
-          reload: () => gate.promise,
-          limits: { finishWaitMs: 20, leaveSaveMs: LEAVE_MS },
-        });
-        view.key("r");
-        await flush();
-        view.key("S");
-        await sleep(60);
-        await flush();
-        const label = `finishSave=${finishSave} work=${work} next=${next}`;
-        const finishing = view.saves[0];
-        if (finishing?.record.comments[0]?.stale !== "unconfirmed") {
-          failures.push(`${label}: Finish did not mark it unconfirmed`);
-        }
-        if (finishSave === "succeeds") {
-          finishing?.resolve();
-          await flush();
-          gate.resolve(moved);
-          await flush();
-          if (
-            view.completions.length !== 1 ||
-            view.completions[0]?.record.comments[0]?.stale !== "unconfirmed"
-          ) {
-            failures.push(`${label}: the finished record is not the one saved`);
-          }
-          continue;
-        }
-        finishing?.reject(new Error("disk"));
-        await flush();
-        if (work === "completes") gate.resolve(moved);
-        else gate.reject(new Error("git gone"));
-        await flush();
-        await flush();
-        view.key(next);
-        await flush();
-        const later = view.saves.at(-1);
-        const comment = later?.record.comments[0];
-        if (later === finishing) failures.push(`${label}: no later save`);
-        else if (work === "completes") {
-          if (comment?.stale !== undefined)
-            failures.push(`${label}: still marked ${comment?.stale}`);
-          else if (comment?.line !== 31) failures.push(`${label}: line ${comment?.line}`);
-        } else if (comment?.stale !== "unconfirmed") {
-          failures.push(`${label}: exported ${comment?.line} as current after a failed read`);
-        }
-        later?.resolve();
-        await flush();
-        if (view.completions.length !== 1)
-          failures.push(`${label}: ${view.completions.length} completions`);
-      }
-    }
+  for (const [finishSave, work, next] of unconfirmedMarkCases()) {
+    runs += 1;
+    failures.push(...(await unconfirmedMarkProblems(finishSave, work, next)));
   }
   t.diagnostic(`${runs} runs`);
   assert.deepEqual(failures, []);
@@ -1160,17 +1429,18 @@ class QuietChat implements ReviewChat {
   readonly pending = false;
   readonly status = {};
   readonly asked: string[] = [];
-  async ask(question: string, _context: ReviewChatContext): Promise<void> {
+  ask(question: string, _context: ReviewChatContext): Promise<void> {
     this.asked.push(question);
+    return Promise.resolve();
   }
   onUpdate(_listener: () => void): () => void {
     return () => {};
   }
-  async setModel(query: string): Promise<string> {
-    return query;
+  setModel(query: string): Promise<string> {
+    return Promise.resolve(query);
   }
-  async setThinkingLevel(level: string): Promise<string> {
-    return level;
+  setThinkingLevel(level: string): Promise<string> {
+    return Promise.resolve(level);
   }
   async reload(): Promise<void> {}
   async prepare(): Promise<void> {}

@@ -1,3 +1,4 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -26,168 +27,211 @@ function stripOuterQuotes(token: string): string {
   return token;
 }
 
-function segmentLaunchesAgentBrowser(tokens: string[]): boolean {
-  let index = 0;
-  while (index < tokens.length && isShellAssignmentToken(tokens[index])) {
+const PACKAGE_RUNNER_EXECUTABLES = new Set(["npx", "bunx"]);
+const DLX_PACKAGE_MANAGER_EXECUTABLES = new Set(["pnpm", "yarn"]);
+const SEGMENT_SEPARATOR_CHARS = new Set(["|", ";", "&"]);
+
+function isFlagToken(token: string): boolean {
+  return token.startsWith("-");
+}
+
+function skipTokens(
+  tokens: string[],
+  start: number,
+  shouldSkip: (token: string) => boolean,
+): number {
+  let index = start;
+  while (index < tokens.length && shouldSkip(tokens[index])) {
     index += 1;
   }
+  return index;
+}
+
+function segmentLaunchesAgentBrowser(tokens: string[]): boolean {
+  let index = skipTokens(tokens, 0, isShellAssignmentToken);
   if (index >= tokens.length) {
     return false;
   }
-
-  let executableToken = tokens[index];
-  if (executableToken === "env") {
-    index += 1;
-    while (index < tokens.length && isShellAssignmentToken(tokens[index])) {
-      index += 1;
-    }
-    executableToken = tokens[index] ?? "";
+  if (tokens[index] === "env") {
+    index = skipTokens(tokens, index + 1, isShellAssignmentToken);
   }
-  if (executableToken === "npx" || executableToken === "bunx") {
-    index += 1;
-    while (index < tokens.length && tokens[index].startsWith("-")) {
-      index += 1;
-    }
-    executableToken = tokens[index] ?? "";
+  if (PACKAGE_RUNNER_EXECUTABLES.has(tokens[index] ?? "")) {
+    index = skipTokens(tokens, index + 1, isFlagToken);
   }
-  if (executableToken === "pnpm" || executableToken === "yarn") {
-    index += 1;
-    if (tokens[index] !== "dlx") {
+  if (DLX_PACKAGE_MANAGER_EXECUTABLES.has(tokens[index] ?? "")) {
+    if (tokens[index + 1] !== "dlx") {
       return false;
     }
-    index += 1;
-    while (index < tokens.length && tokens[index].startsWith("-")) {
-      index += 1;
-    }
-    executableToken = tokens[index] ?? "";
+    index = skipTokens(tokens, index + 2, isFlagToken);
   }
-  return DIRECT_AGENT_BROWSER_EXECUTABLE_PATTERN.test(executableToken);
+  return DIRECT_AGENT_BROWSER_EXECUTABLE_PATTERN.test(tokens[index] ?? "");
 }
 
-export function looksLikeDirectAgentBrowserBash(command: string): boolean {
-  let currentToken = "";
-  let quoteState: ShellQuoteState;
-  let awaitingHeredocDelimiter: { stripTabs: boolean } | undefined;
-  let pendingHeredoc: { delimiter: string; stripTabs: boolean } | undefined;
-  let pendingHeredocLine = "";
-  let segmentTokens: string[] = [];
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+}
 
-  const acceptToken = (token: string) => {
+class DirectAgentBrowserCommandScanner {
+  private readonly command: string;
+  private currentToken = "";
+  private quoteState: ShellQuoteState;
+  private awaitingHeredocDelimiter: { stripTabs: boolean } | undefined;
+  private pendingHeredoc: PendingHeredoc | undefined;
+  private pendingHeredocLine = "";
+  private segmentTokens: string[] = [];
+  private launchFound = false;
+
+  constructor(command: string) {
+    this.command = command;
+  }
+
+  scan(): boolean {
+    let index = 0;
+    while (index < this.command.length) {
+      index = this.consumeChar(index);
+      if (this.launchFound) {
+        return true;
+      }
+    }
+    this.flushToken();
+    return this.flushSegment();
+  }
+
+  private consumeChar(index: number): number {
+    if (this.pendingHeredoc) {
+      return this.consumeHeredocBodyChar(this.pendingHeredoc, index);
+    }
+    if (this.quoteState === "single") {
+      return this.consumeSingleQuotedChar(index);
+    }
+    if (this.quoteState === "double") {
+      return this.consumeDoubleQuotedChar(index);
+    }
+    return this.consumeUnquotedChar(index);
+  }
+
+  private consumeHeredocBodyChar(heredoc: PendingHeredoc, index: number): number {
+    const char = this.command[index];
+    if (char !== "\n") {
+      this.pendingHeredocLine += char;
+      return index + 1;
+    }
+    const candidate = heredoc.stripTabs
+      ? this.pendingHeredocLine.replace(/^\t+/, "")
+      : this.pendingHeredocLine;
+    if (candidate === heredoc.delimiter) {
+      this.pendingHeredoc = undefined;
+    }
+    this.pendingHeredocLine = "";
+    return index + 1;
+  }
+
+  private consumeSingleQuotedChar(index: number): number {
+    const char = this.command[index];
+    this.currentToken += char;
+    if (char === "'") {
+      this.quoteState = undefined;
+    }
+    return index + 1;
+  }
+
+  private consumeDoubleQuotedChar(index: number): number {
+    const char = this.command[index];
+    this.currentToken += char;
+    if (char === "\\" && index + 1 < this.command.length) {
+      this.currentToken += this.command[index + 1];
+      return index + 2;
+    }
+    if (char === '"') {
+      this.quoteState = undefined;
+    }
+    return index + 1;
+  }
+
+  private consumeUnquotedChar(index: number): number {
+    const char = this.command[index];
+    if (char === "'" || char === '"') {
+      this.currentToken += char;
+      this.quoteState = char === "'" ? "single" : "double";
+      return index + 1;
+    }
+    if (char === "\\" && index + 1 < this.command.length) {
+      this.currentToken += char;
+      this.currentToken += this.command[index + 1];
+      return index + 2;
+    }
+    if (char === "\n") {
+      this.endSegment();
+      return index + 1;
+    }
+    if (/\s/.test(char)) {
+      this.flushToken();
+      return index + 1;
+    }
+    return this.consumeOperatorOrWordChar(index);
+  }
+
+  private consumeOperatorOrWordChar(index: number): number {
+    if (this.command.startsWith("<<-", index)) {
+      this.flushToken();
+      this.awaitingHeredocDelimiter = { stripTabs: true };
+      return index + 3;
+    }
+    if (this.command.startsWith("<<", index)) {
+      this.flushToken();
+      this.awaitingHeredocDelimiter = { stripTabs: false };
+      return index + 2;
+    }
+    if (this.command.startsWith("&&", index) || this.command.startsWith("||", index)) {
+      this.endSegment();
+      return index + 2;
+    }
+    const char = this.command[index];
+    if (SEGMENT_SEPARATOR_CHARS.has(char)) {
+      this.endSegment();
+      return index + 1;
+    }
+    this.currentToken += char;
+    return index + 1;
+  }
+
+  private acceptToken(token: string): void {
     if (token.length === 0) {
       return;
     }
-    if (awaitingHeredocDelimiter) {
-      pendingHeredoc = {
+    if (this.awaitingHeredocDelimiter) {
+      this.pendingHeredoc = {
         delimiter: stripOuterQuotes(token),
-        stripTabs: awaitingHeredocDelimiter.stripTabs,
+        stripTabs: this.awaitingHeredocDelimiter.stripTabs,
       };
-      awaitingHeredocDelimiter = undefined;
+      this.awaitingHeredocDelimiter = undefined;
       return;
     }
-    segmentTokens.push(token);
-  };
-  const flushToken = () => {
-    acceptToken(currentToken);
-    currentToken = "";
-  };
-  const flushSegment = () => {
-    const launchesAgentBrowser = segmentLaunchesAgentBrowser(segmentTokens);
-    segmentTokens = [];
-    return launchesAgentBrowser;
-  };
-
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index];
-    if (pendingHeredoc) {
-      if (char === "\n") {
-        const candidate = pendingHeredoc.stripTabs
-          ? pendingHeredocLine.replace(/^\t+/, "")
-          : pendingHeredocLine;
-        if (candidate === pendingHeredoc.delimiter) {
-          pendingHeredoc = undefined;
-        }
-        pendingHeredocLine = "";
-        continue;
-      }
-      pendingHeredocLine += char;
-      continue;
-    }
-
-    if (quoteState === "single") {
-      currentToken += char;
-      if (char === "'") {
-        quoteState = undefined;
-      }
-      continue;
-    }
-    if (quoteState === "double") {
-      currentToken += char;
-      if (char === "\\" && index + 1 < command.length) {
-        currentToken += command[index + 1];
-        index += 1;
-        continue;
-      }
-      if (char === '"') {
-        quoteState = undefined;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      currentToken += char;
-      quoteState = char === "'" ? "single" : "double";
-      continue;
-    }
-    if (char === "\\" && index + 1 < command.length) {
-      currentToken += char;
-      currentToken += command[index + 1];
-      index += 1;
-      continue;
-    }
-    if (char === "\n") {
-      flushToken();
-      if (flushSegment()) {
-        return true;
-      }
-      continue;
-    }
-    if (/\s/.test(char)) {
-      flushToken();
-      continue;
-    }
-    const threeCharOperator = command.slice(index, index + 3);
-    if (threeCharOperator === "<<-") {
-      flushToken();
-      awaitingHeredocDelimiter = { stripTabs: true };
-      index += 2;
-      continue;
-    }
-    const twoCharOperator = command.slice(index, index + 2);
-    if (twoCharOperator === "<<") {
-      flushToken();
-      awaitingHeredocDelimiter = { stripTabs: false };
-      index += 1;
-      continue;
-    }
-    if (twoCharOperator === "&&" || twoCharOperator === "||") {
-      flushToken();
-      if (flushSegment()) {
-        return true;
-      }
-      index += 1;
-      continue;
-    }
-    if (char === "|" || char === ";" || char === "&") {
-      flushToken();
-      if (flushSegment()) {
-        return true;
-      }
-      continue;
-    }
-    currentToken += char;
+    this.segmentTokens.push(token);
   }
 
-  flushToken();
-  return flushSegment();
+  private flushToken(): void {
+    this.acceptToken(this.currentToken);
+    this.currentToken = "";
+  }
+
+  private flushSegment(): boolean {
+    const launchesAgentBrowser = segmentLaunchesAgentBrowser(this.segmentTokens);
+    this.segmentTokens = [];
+    return launchesAgentBrowser;
+  }
+
+  private endSegment(): void {
+    this.flushToken();
+    if (this.flushSegment()) {
+      this.launchFound = true;
+    }
+  }
+}
+
+export function looksLikeDirectAgentBrowserBash(command: string): boolean {
+  return new DirectAgentBrowserCommandScanner(command).scan();
 }
 
 export function isHarmlessAgentBrowserInspectionCommand(command: string): boolean {
@@ -200,7 +244,7 @@ function isTruthyEnvValue(value: string | undefined): boolean {
 
 async function isPackageDevelopmentCwd(cwd: string): Promise<boolean> {
   try {
-    const packageJson = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
+    const packageJson = parseJsonValue(await readFile(join(cwd, "package.json"), "utf8"));
     return isRecord(packageJson) && packageJson.name === PACKAGE_NAME;
   } catch {
     return false;

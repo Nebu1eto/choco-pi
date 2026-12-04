@@ -118,7 +118,7 @@ function findYamlFiles(dir: string): string[] {
 }
 
 function parseRuleId(raw: string): string | undefined {
-  const scalar = raw.match(/^id:\s*(.*?)\s*$/m)?.[1];
+  const scalar = /^id:\s*(.*?)\s*$/m.exec(raw)?.[1];
   if (!scalar) return undefined;
   const withoutComment = scalar.replace(/\s+#.*$/, "").trim();
   const unquoted =
@@ -270,6 +270,12 @@ export function resolveBaselineSgconfig(projectRoot = process.cwd()): string | u
   return file;
 }
 
+function removeIfOlderThan(full: string, cutoff: number, recursive: boolean): void {
+  try {
+    if (fs.statSync(full).mtimeMs < cutoff) fs.rmSync(full, { recursive, force: true });
+  } catch {}
+}
+
 function cleanupStaleBaselines(dir: string, keep: Set<string>): void {
   try {
     const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
@@ -279,11 +285,7 @@ function cleanupStaleBaselines(dir: string, keep: Set<string>): void {
       if (!isConfig && !isMergedDir) continue;
       const full = path.join(dir, name);
       if (keep.has(full)) continue;
-      try {
-        if (fs.statSync(full).mtimeMs < cutoff) {
-          fs.rmSync(full, { recursive: isMergedDir, force: true });
-        }
-      } catch {}
+      removeIfOlderThan(full, cutoff, isMergedDir);
     }
   } catch {}
 }

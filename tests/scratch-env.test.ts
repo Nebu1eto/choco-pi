@@ -22,7 +22,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import scratchEnvExtension from "../profile/extensions/scratch-env.ts";
-import { isString } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+} from "../profile/extensions/lib/runtime-values.ts";
 import {
   PREVIOUS_SCRATCH_DIR_ENV,
   ROOT_SESSION_ENV,
@@ -36,7 +40,7 @@ const model: Model<Api> = {
   id: "scratch",
   name: "scratch",
   // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
-  api: "scratch-test-api" as Api,
+  api: "scratch-test-api",
   provider: "scratch-test",
   baseUrl: "http://127.0.0.1.invalid",
   reasoning: false,
@@ -114,7 +118,9 @@ async function runBash(prepare?: Prepare): Promise<{ output: string; sessionId: 
   });
   await loader.reload();
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify("scratch-test", async () => ({ type: "api_key", key: "inert" }));
+  await credentials.modify("scratch-test", () =>
+    Promise.resolve({ type: "api_key", key: "inert" }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     modelsStore: new InMemoryModelsStore(),
@@ -137,9 +143,11 @@ async function runBash(prepare?: Prepare): Promise<{ output: string; sessionId: 
     const outputs: string[] = [];
     session.subscribe((event) => {
       if (event.type !== "tool_execution_end" || event.toolName !== "bash") return;
-      const result = event.result;
+      const result: unknown = event.result;
+      if (!isRuntimeRecord(result) || !isRuntimeArray(result.content)) return;
       for (const part of result.content)
-        if (part.type === "text" && isString(part.text)) outputs.push(part.text);
+        if (isRuntimeRecord(part) && part.type === "text" && isString(part.text))
+          outputs.push(part.text);
     });
     await session.prompt("run");
     assert.equal(outputs.length, 1);
@@ -187,7 +195,9 @@ test("a subagent child's bash resolves the lineage root and previous directory",
     const { output } = await runBash((sessionId) => {
       registerScratchRoot(sessionId, "root-lineage");
       setPreviousScratchDir(sessionId, "/tmp/choco-pi/older/");
-      return () => unregisterScratchRoot(sessionId);
+      return () => {
+        unregisterScratchRoot(sessionId);
+      };
     });
     assert.equal(output.trim(), "/tmp/choco-pi/root-lineage/|root-lineage|/tmp/choco-pi/older/");
   } finally {

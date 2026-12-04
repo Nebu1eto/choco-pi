@@ -124,7 +124,9 @@ async function buildHeartbeatResourcePatchBounded(): Promise<HeartbeatPatch> {
     return await Promise.race([
       buildHeartbeatResourcePatch(),
       new Promise<HeartbeatPatch>((resolve) => {
-        timer = setTimeout(() => resolve({}), HEARTBEAT_SAMPLE_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          resolve({});
+        }, HEARTBEAT_SAMPLE_TIMEOUT_MS);
       }),
     ]);
   } finally {

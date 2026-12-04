@@ -42,10 +42,10 @@ export class BiomeClient {
   private lastProbeElapsedMs = 0;
   private lastProbeHostStallMs = 0;
   private lastProbeEvidence: ProbeEvidence | undefined;
-  private localBinaryByCwd = new Map<string, string>();
+  private readonly localBinaryByCwd = new Map<string, string>();
   private autoInstalledBinaryPath: string | null = null;
   private readonly ensureFlight = createSingleFlight<boolean>();
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("biome") : () => {};

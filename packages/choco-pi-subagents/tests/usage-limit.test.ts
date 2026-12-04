@@ -19,6 +19,7 @@ import {
   policyState,
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const HOUR = 3_600_000;
 const SOL = "openai/gpt-5.6-sol";
@@ -29,7 +30,9 @@ const LIMIT = "Codex usage limit reached (plus plan). Resets in ~60m.";
 
 async function setup(t: TestContext): Promise<{ env: UsageLimitEnv; session: AgentSession }> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session = await env.childSession();
   return { env, session };
 }
@@ -467,9 +470,10 @@ test("resume with model validates scope and availability, and reports setModel f
   await loadEnabledModels(cwd);
   let failSetModel = false;
   const { manager, runs, resumes, resumePrompts, modelSwitches } = harness({
-    setSessionModel: async () => {
-      if (failSetModel) throw new Error("No API key for openai");
-    },
+    setSessionModel: () =>
+      promiseFrom(() => {
+        if (failSetModel) throw new Error("No API key for openai");
+      }),
   });
   setScopeModelsEnabled(true);
   try {
@@ -485,11 +489,12 @@ test("resume with model validates scope and availability, and reports setModel f
         model: "moonshotai/kimi-k3",
         isBackground: true,
       }),
-      (error: Error) => error instanceof ResumeModelError && /not in scope/.test(error.message),
+      (error: Error) => error instanceof ResumeModelError && error.message.includes("not in scope"),
     );
     await assert.rejects(
       manager.resume(id, "continue", undefined, { model: "nobody/nothing", isBackground: true }),
-      (error: Error) => error instanceof ResumeModelError && /not available/.test(error.message),
+      (error: Error) =>
+        error instanceof ResumeModelError && error.message.includes("not available"),
     );
     failSetModel = true;
     await assert.rejects(

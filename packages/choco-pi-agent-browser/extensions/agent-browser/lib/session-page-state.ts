@@ -11,7 +11,15 @@ import {
   isRecordPageTransitionCommand,
   isUnverifiedPageTransitionCommand,
 } from "./command-taxonomy.ts";
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "./parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  isString,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "./parsing.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { getEditableRefEvidence } from "./results/editable-ref-evidence.ts";
 import { enrichSnapshotRefEntries, getSnapshotRefEntries } from "./results/snapshot-refs.ts";
 import { parseSnapshotLines } from "./results/snapshot-segments.ts";
@@ -63,9 +71,17 @@ export interface BatchRefSnapshotState {
 
 export type SessionTabPinningReason = "drift" | "restore";
 
-export type SessionPageStateUpdateToken = number & {
-  readonly __sessionPageStateUpdateToken: unique symbol;
-};
+export class SessionPageStateUpdateToken {
+  readonly #order: number;
+
+  constructor(order: number) {
+    this.#order = order;
+  }
+
+  get order(): number {
+    return this.#order;
+  }
+}
 
 export interface SessionPageStateView {
   pinningReason?: SessionTabPinningReason;
@@ -128,8 +144,8 @@ export function targetsMatch(
   return normalizeComparableUrl(left.url) === normalizeComparableUrl(right.url);
 }
 
-function extractStringResultField<Data>(
-  data: Data,
+function extractStringResultField(
+  data: HostValue,
   fieldName: "result" | "title" | "url" | "value",
 ): string | undefined {
   if (hasRuntimeType(data, "string")) {
@@ -145,7 +161,7 @@ function extractStringResultField<Data>(
   return text.length > 0 ? text : undefined;
 }
 
-export function extractSessionTabTargetFromData<Data>(data: Data): SessionTabTarget | undefined {
+export function extractSessionTabTargetFromData(data: HostValue): SessionTabTarget | undefined {
   const directTarget = normalizeSessionTabTarget({
     title: extractStringResultField(data, "title"),
     url: extractStringResultField(data, "url"),
@@ -165,9 +181,9 @@ function extractBatchResultCommand(item: RuntimeRecord<RuntimeValue>): string[] 
     : [];
 }
 
-export function extractSessionTabTargetFromCommandData<Data>(
+export function extractSessionTabTargetFromCommandData(
   commandTokens: string[],
-  data: Data,
+  data: HostValue,
 ): SessionTabTarget | undefined {
   const [command, subcommand] = commandTokens;
   if (command === "get" && subcommand === "url") {
@@ -180,10 +196,10 @@ export function extractSessionTabTargetFromCommandData<Data>(
     : extractSessionTabTargetFromData(data);
 }
 
-export function extractSessionTabTargetFromBatchResults<Data>(
-  data: Data,
+export function extractSessionTabTargetFromBatchResults(
+  data: HostValue,
 ): SessionTabTarget | undefined {
-  if (!Array.isArray(data)) {
+  if (!isRuntimeArray(data)) {
     return undefined;
   }
 
@@ -251,8 +267,8 @@ export function deriveSessionTabTarget(options: {
   return undefined;
 }
 
-function batchContainsOnlyReadOnlyDiagnosticTargets<Data>(data: Data): boolean {
-  if (!Array.isArray(data) || data.length === 0) {
+function batchContainsOnlyReadOnlyDiagnosticTargets(data: HostValue): boolean {
+  if (!isRuntimeArray(data) || data.length === 0) {
     return false;
   }
   return data.every((item) => {
@@ -309,7 +325,7 @@ function buildSessionRefDetails(
   return { name, role };
 }
 
-function extractRefSnapshotRefs<Data>(data: Data): SessionRefMap | undefined {
+function extractRefSnapshotRefs(data: HostValue): SessionRefMap | undefined {
   if (!isRecord(data)) return undefined;
   const nestedSnapshot = isRecord(data.snapshot) ? data.snapshot : undefined;
   const normalizedData =
@@ -347,7 +363,7 @@ function extractRefSnapshotRefs<Data>(data: Data): SessionRefMap | undefined {
   return Object.keys(refs).length > 0 ? refs : undefined;
 }
 
-export function extractRefSnapshotFromData<Data>(data: Data): SessionRefSnapshot | undefined {
+export function extractRefSnapshotFromData(data: HostValue): SessionRefSnapshot | undefined {
   if (!isRecord(data)) return undefined;
   const refs = extractRefSnapshotRefs(data);
   const nestedRefs =
@@ -398,10 +414,10 @@ export function isNoActivePageSnapshotFailure(
   return command === "snapshot" && /\bno active page\b/i.test(text ?? "");
 }
 
-export function extractLatestRefSnapshotStateFromBatchResults<Data>(
-  data: Data,
+export function extractLatestRefSnapshotStateFromBatchResults(
+  data: HostValue,
 ): BatchRefSnapshotState | undefined {
-  if (!Array.isArray(data)) return undefined;
+  if (!isRuntimeArray(data)) return undefined;
   let latestState: BatchRefSnapshotState | undefined;
   for (const item of data) {
     if (!isRecord(item)) continue;
@@ -430,6 +446,12 @@ export function extractLatestRefSnapshotStateFromBatchResults<Data>(
   return latestState;
 }
 
+function getRestoredFailureText(details: RuntimeRecord<RuntimeValue>): string | undefined {
+  if (hasRuntimeType(details.error, "string")) return details.error;
+  if (hasRuntimeType(details.summary, "string")) return details.summary;
+  return undefined;
+}
+
 function getRestoredRefSnapshotInvalidation(
   details: RuntimeRecord<RuntimeValue>,
   command: string | undefined,
@@ -442,12 +464,7 @@ function getRestoredRefSnapshotInvalidation(
     return buildPageTransitionRefSnapshotInvalidation(
       hasRuntimeType(invalidation.summary, "string") ? invalidation.summary : undefined,
     );
-  const errorText = hasRuntimeType(details.error, "string")
-    ? details.error
-    : hasRuntimeType(details.summary, "string")
-      ? details.summary
-      : undefined;
-  return isNoActivePageSnapshotFailure(command, errorText)
+  return isNoActivePageSnapshotFailure(command, getRestoredFailureText(details))
     ? buildNoActivePageRefSnapshotInvalidation()
     : undefined;
 }
@@ -456,7 +473,7 @@ function getRestoredRefSnapshot(
   details: RuntimeRecord<RuntimeValue>,
 ): SessionRefSnapshot | undefined {
   const refSnapshot = isRecord(details.refSnapshot) ? details.refSnapshot : undefined;
-  if (!refSnapshot || !Array.isArray(refSnapshot.refIds)) return undefined;
+  if (!refSnapshot || !isRuntimeArray(refSnapshot.refIds)) return undefined;
   const refIds = refSnapshot.refIds.filter(
     (refId): refId is string => hasRuntimeType(refId, "string") && /^e\d+$/.test(refId),
   );
@@ -562,6 +579,51 @@ export function getSessionPageStateKey(
   return sessionName ? getAgentBrowserSessionIdentityKey(sessionName, namespace) : undefined;
 }
 
+interface RestoredPageStateEntry {
+  command: string | undefined;
+  commandTokens: string[];
+  details: RuntimeRecord<RuntimeValue>;
+  isError: boolean;
+  namespace: string | undefined;
+  sessionKey: string | undefined;
+  subcommand: string | undefined;
+}
+
+function parseRestoredPageStateEntry(
+  entry: RuntimeRecord<RuntimeValue>,
+): RestoredPageStateEntry | undefined {
+  if (entry.type !== "message") return undefined;
+  const message = isRecord(entry.message) ? entry.message : undefined;
+  if (message?.toolName !== "agent_browser") return undefined;
+  const details = isRecord(message.details) ? message.details : undefined;
+  if (!details) return undefined;
+  const sessionName = hasRuntimeType(details.sessionName, "string")
+    ? details.sessionName
+    : undefined;
+  const namespace = hasRuntimeType(details.namespace, "string") ? details.namespace : undefined;
+  const args = isRuntimeArray(details.args) && details.args.every(isString) ? details.args : [];
+  const commandTokens = extractUpstreamCommandTokens(args);
+  return {
+    command: hasRuntimeType(details.command, "string") ? details.command : commandTokens[0],
+    commandTokens,
+    details,
+    isError: message.isError === true,
+    namespace,
+    sessionKey: getSessionPageStateKey(sessionName, namespace),
+    subcommand: hasRuntimeType(details.subcommand, "string")
+      ? details.subcommand
+      : commandTokens[1],
+  };
+}
+
+function isRestoredCloseAllApplied(entry: RestoredPageStateEntry): boolean {
+  return (
+    entry.details.closeAllApplied === true ||
+    (!entry.isError && isCloseAllCommand(entry.commandTokens)) ||
+    batchHasSuccessfulCloseAll(entry.details.batchSteps)
+  );
+}
+
 export class SessionPageState {
   private refSnapshotInvalidations = new Map<string, OrderedSessionRefSnapshotInvalidation>();
   private refSnapshots = new Map<string, OrderedSessionRefSnapshot>();
@@ -575,78 +637,9 @@ export class SessionPageState {
     const state = new SessionPageState();
     let restoredOrder = 0;
     for (const entry of branch) {
-      if (!isRecord(entry) || entry.type !== "message") continue;
-      const message = isRecord(entry.message) ? entry.message : undefined;
-      if (!message || message.toolName !== "agent_browser") continue;
-      const details = isRecord(message.details) ? message.details : undefined;
-      if (!details) continue;
-      const sessionName = hasRuntimeType(details.sessionName, "string")
-        ? details.sessionName
-        : undefined;
-      const namespace = hasRuntimeType(details.namespace, "string") ? details.namespace : undefined;
-      const sessionKey = getSessionPageStateKey(sessionName, namespace);
-      const args =
-        Array.isArray(details.args) && details.args.every((arg) => hasRuntimeType(arg, "string"))
-          ? details.args
-          : [];
-      const commandTokens = extractUpstreamCommandTokens(args);
-      const command = hasRuntimeType(details.command, "string")
-        ? details.command
-        : commandTokens[0];
-      const subcommand = hasRuntimeType(details.subcommand, "string")
-        ? details.subcommand
-        : commandTokens[1];
-      const batchCloseLifecycle = getSuccessfulBatchCloseLifecycle(details.batchSteps);
-      const closeAllApplied =
-        details.closeAllApplied === true ||
-        (message.isError !== true && isCloseAllCommand(commandTokens)) ||
-        batchHasSuccessfulCloseAll(details.batchSteps);
-      if (closeAllApplied) {
-        restoredOrder += 1;
-        state.clearNamespace(namespace);
-        if (isCloseCommand(command) || batchCloseLifecycle?.endsClosed === true) continue;
-      }
-      if (!sessionKey) continue;
-      if (
-        !closeAllApplied &&
-        ((isCloseCommand(command) && message.isError !== true) || batchCloseLifecycle)
-      ) {
-        restoredOrder += 1;
-        state.clearSession(sessionKey);
-        if (isCloseCommand(command) || batchCloseLifecycle?.endsClosed === true) continue;
-      }
-      const tabTarget = getRestoredSessionTabTarget(details, command, subcommand);
-      const tabTargetUnknown = details.sessionTabTargetUnknown === true;
-      const refSnapshotInvalidation = getRestoredRefSnapshotInvalidation(details, command);
-      const refSnapshot = refSnapshotInvalidation ? undefined : getRestoredRefSnapshot(details);
-      if (!tabTarget && !tabTargetUnknown && !refSnapshotInvalidation && !refSnapshot) continue;
-      restoredOrder += 1;
-      if (tabTargetUnknown) {
-        state.refSnapshots.delete(sessionKey);
-        if (refSnapshotInvalidation)
-          state.refSnapshotInvalidations.set(sessionKey, {
-            ...refSnapshotInvalidation,
-            order: restoredOrder,
-          });
-        else state.refSnapshotInvalidations.delete(sessionKey);
-        state.tabTargets.delete(sessionKey);
-        state.tabTargetUnknownOrders.set(sessionKey, restoredOrder);
-        continue;
-      }
-      if (tabTarget) {
-        state.tabTargetUnknownOrders.delete(sessionKey);
-        state.tabTargets.set(sessionKey, { order: restoredOrder, target: tabTarget });
-      }
-      if (refSnapshotInvalidation) {
-        state.refSnapshots.delete(sessionKey);
-        state.refSnapshotInvalidations.set(sessionKey, {
-          ...refSnapshotInvalidation,
-          order: restoredOrder,
-        });
-      } else if (refSnapshot) {
-        state.refSnapshotInvalidations.delete(sessionKey);
-        state.refSnapshots.set(sessionKey, { ...refSnapshot, order: restoredOrder });
-      }
+      if (!isRecord(entry)) continue;
+      const restored = parseRestoredPageStateEntry(entry);
+      if (restored) restoredOrder = state.restoreBranchEntry(restored, restoredOrder);
     }
     state.updateOrder = Math.max(
       restoredOrder,
@@ -659,16 +652,82 @@ export class SessionPageState {
     return state;
   }
 
+  private restoreBranchEntry(entry: RestoredPageStateEntry, restoredOrder: number): number {
+    const { command, details, sessionKey } = entry;
+    const batchCloseLifecycle = getSuccessfulBatchCloseLifecycle(details.batchSteps);
+    const endsClosed = isCloseCommand(command) || batchCloseLifecycle?.endsClosed === true;
+    const closeAllApplied = isRestoredCloseAllApplied(entry);
+    let order = restoredOrder;
+    if (closeAllApplied) {
+      order += 1;
+      this.clearNamespace(entry.namespace);
+      if (endsClosed) return order;
+    }
+    if (!sessionKey) return order;
+    const closesSession = (isCloseCommand(command) && !entry.isError) || batchCloseLifecycle;
+    if (!closeAllApplied && closesSession) {
+      order += 1;
+      this.clearSession(sessionKey);
+      if (endsClosed) return order;
+    }
+    return this.restoreSessionView(entry, sessionKey, order);
+  }
+
+  private restoreSessionView(
+    entry: RestoredPageStateEntry,
+    sessionKey: string,
+    restoredOrder: number,
+  ): number {
+    const { command, details } = entry;
+    const tabTarget = getRestoredSessionTabTarget(details, command, entry.subcommand);
+    const tabTargetUnknown = details.sessionTabTargetUnknown === true;
+    const refSnapshotInvalidation = getRestoredRefSnapshotInvalidation(details, command);
+    const refSnapshot = refSnapshotInvalidation ? undefined : getRestoredRefSnapshot(details);
+    if (!tabTarget && !tabTargetUnknown && !refSnapshotInvalidation && !refSnapshot) {
+      return restoredOrder;
+    }
+    const order = restoredOrder + 1;
+    if (tabTargetUnknown) {
+      this.restoreUnknownTabTarget(sessionKey, refSnapshotInvalidation, order);
+      return order;
+    }
+    if (tabTarget) {
+      this.tabTargetUnknownOrders.delete(sessionKey);
+      this.tabTargets.set(sessionKey, { order, target: tabTarget });
+    }
+    if (refSnapshotInvalidation) {
+      this.refSnapshots.delete(sessionKey);
+      this.refSnapshotInvalidations.set(sessionKey, { ...refSnapshotInvalidation, order });
+    } else if (refSnapshot) {
+      this.refSnapshotInvalidations.delete(sessionKey);
+      this.refSnapshots.set(sessionKey, { ...refSnapshot, order });
+    }
+    return order;
+  }
+
+  private restoreUnknownTabTarget(
+    sessionKey: string,
+    refSnapshotInvalidation: SessionRefSnapshotInvalidation | undefined,
+    order: number,
+  ): void {
+    this.refSnapshots.delete(sessionKey);
+    if (refSnapshotInvalidation)
+      this.refSnapshotInvalidations.set(sessionKey, { ...refSnapshotInvalidation, order });
+    else this.refSnapshotInvalidations.delete(sessionKey);
+    this.tabTargets.delete(sessionKey);
+    this.tabTargetUnknownOrders.set(sessionKey, order);
+  }
+
   beginUpdate(sessionName?: string): SessionPageStateUpdateToken {
     this.updateOrder += 1;
     if (sessionName) this.updateOrdersBySession.set(sessionName, this.updateOrder);
-    // SAFETY: updateOrder is minted only here and increases monotonically, which is the token brand invariant.
-    return this.updateOrder as SessionPageStateUpdateToken;
+    return new SessionPageStateUpdateToken(this.updateOrder);
   }
 
   isCurrentUpdate(update: SessionPageStateUpdateToken, sessionName?: string): boolean {
     return (
-      update === (sessionName ? this.updateOrdersBySession.get(sessionName) : this.updateOrder)
+      update.order ===
+      (sessionName ? this.updateOrdersBySession.get(sessionName) : this.updateOrder)
     );
   }
 
@@ -706,13 +765,16 @@ export class SessionPageState {
       !shouldApplyTabTargetUpdate(
         current,
         this.tabTargetUnknownOrders.get(options.sessionName),
-        options.update,
+        options.update.order,
       )
     ) {
       return { ...this.get(options.sessionName), applied: false, stale: true };
     }
     this.tabTargetUnknownOrders.delete(options.sessionName);
-    this.tabTargets.set(options.sessionName, { order: options.update, target: options.target });
+    this.tabTargets.set(options.sessionName, {
+      order: options.update.order,
+      target: options.target,
+    });
     return { ...this.get(options.sessionName), applied: true };
   }
 
@@ -726,7 +788,7 @@ export class SessionPageState {
       !shouldApplyRefStateUpdate({
         currentInvalidation: this.refSnapshotInvalidations.get(options.sessionName),
         currentSnapshot: this.refSnapshots.get(options.sessionName),
-        updateOrder: options.update,
+        updateOrder: options.update.order,
       })
     ) {
       return { ...this.get(options.sessionName), applied: false, stale: true };
@@ -736,7 +798,7 @@ export class SessionPageState {
       target: options.snapshot.target ?? options.fallbackTarget,
     };
     this.refSnapshotInvalidations.delete(options.sessionName);
-    this.refSnapshots.set(options.sessionName, { ...snapshot, order: options.update });
+    this.refSnapshots.set(options.sessionName, { ...snapshot, order: options.update.order });
     return { ...this.get(options.sessionName), applied: true };
   }
 
@@ -749,7 +811,7 @@ export class SessionPageState {
       !shouldApplyRefStateUpdate({
         currentInvalidation: this.refSnapshotInvalidations.get(options.sessionName),
         currentSnapshot: this.refSnapshots.get(options.sessionName),
-        updateOrder: options.update,
+        updateOrder: options.update.order,
       })
     ) {
       return { ...this.get(options.sessionName), applied: false, stale: true };
@@ -757,7 +819,7 @@ export class SessionPageState {
     this.refSnapshots.delete(options.sessionName);
     this.refSnapshotInvalidations.set(options.sessionName, {
       ...options.invalidation,
-      order: options.update,
+      order: options.update.order,
     });
     return { ...this.get(options.sessionName), applied: true };
   }
@@ -771,7 +833,7 @@ export class SessionPageState {
       !shouldApplyTabTargetUpdate(
         current,
         this.tabTargetUnknownOrders.get(options.sessionName),
-        options.update,
+        options.update.order,
       )
     )
       return { ...this.get(options.sessionName), applied: false, stale: true };
@@ -779,7 +841,7 @@ export class SessionPageState {
     this.refSnapshots.delete(options.sessionName);
     this.tabPinningReasons.delete(options.sessionName);
     this.tabTargets.delete(options.sessionName);
-    this.tabTargetUnknownOrders.set(options.sessionName, options.update);
+    this.tabTargetUnknownOrders.set(options.sessionName, options.update.order);
     return { ...this.get(options.sessionName), applied: true };
   }
 

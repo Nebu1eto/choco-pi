@@ -144,7 +144,7 @@ export function validateObjective(objective: string): string | null {
   if (trimmed.length === 0) {
     return "Objective must not be empty.";
   }
-  if ([...trimmed].length > MAX_OBJECTIVE_CHARS) {
+  if (Array.from(trimmed).length > MAX_OBJECTIVE_CHARS) {
     return `Objective must be ${MAX_OBJECTIVE_CHARS} characters or fewer.`;
   }
   return null;
@@ -422,7 +422,7 @@ export function applyUsage(
   activeSecondsDelta: number,
   options: ApplyUsageOptions = {},
 ): ApplyUsageResult {
-  if (!current || current.status !== "active") {
+  if (current?.status !== "active") {
     return { goal: current, changed: false };
   }
 
@@ -451,12 +451,7 @@ export function goalWithLiveUsage(
   lastAccountedAt: number | null,
   now = Date.now(),
 ): ThreadGoal | null {
-  if (
-    !current ||
-    current.status !== "active" ||
-    activeGoalId !== current.goalId ||
-    lastAccountedAt === null
-  ) {
+  if (current?.status !== "active" || activeGoalId !== current.goalId || lastAccountedAt === null) {
     return current;
   }
 

@@ -4,12 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import type {
-  AgentSession,
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import { type AgentSession, createEventBus } from "@earendil-works/pi-coding-agent";
 import {
   BACKGROUND_WORK_CHANGED_CHANNEL,
   BACKGROUND_WORK_REGISTRY_KEY,
@@ -22,26 +17,20 @@ import subagentsExtension from "../src/index.ts";
 import { SubagentScheduler } from "../src/schedule.ts";
 import { ScheduleStore, resolveStorePath } from "../src/schedule-store.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
+import { loadExtension } from "./fixtures/load-extension.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { makeExtensionContext, modellessHost, sessionManagerWithId } from "./sdk-fixture.ts";
 import { waitFor } from "./wait-for.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
 
 type RuntimeValue = {} | null | undefined;
 type BusHandler = (data: RuntimeValue) => void;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
 
 interface ChangeLogEntry {
   kind: "changed" | "notice";
   root?: string;
   total?: number;
-}
-
-function partial<T extends object>(value: Partial<T>): T {
-  // SAFETY: Fixtures supply only the host members the registered extension exercises.
-  return value as T;
-}
-
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The host fixture implements the registration and delivery members exercised here.
-  return value as ExtensionAPI;
 }
 
 function textOf(result: { content: { type: string; text?: string }[] }): string {
@@ -50,7 +39,7 @@ function textOf(result: { content: { type: string; text?: string }[] }): string 
 }
 
 function participantNames(): string[] {
-  const slot: RuntimeValue = Object.getOwnPropertyDescriptor(
+  const slot: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     BACKGROUND_WORK_REGISTRY_KEY,
   )?.value;
@@ -63,25 +52,13 @@ async function scratchCwd(t: TestContext): Promise<string> {
   return cwd;
 }
 
-async function hostFixture(t: TestContext, options: { root?: string; cwd?: string } = {}) {
-  const handlers = new Map<string, Set<BusHandler>>();
-  const lifecycle = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
-  const log: ChangeLogEntry[] = [];
-  const events: { channel: string; data: RuntimeValue }[] = [];
-  const root = options.root ?? "bg-root";
+function recordingBus(log: ChangeLogEntry[], events: { channel: string; data: RuntimeValue }[]) {
+  const bus = createEventBus();
   const emit = (channel: string, data: RuntimeValue): void => {
     events.push({ channel, data });
-    for (const handler of handlers.get(channel) ?? []) handler(data);
+    bus.emit(channel, data);
   };
-  const on = (channel: string, handler: BusHandler): (() => void) => {
-    const set = handlers.get(channel) ?? new Set<BusHandler>();
-    set.add(handler);
-    handlers.set(channel, set);
-    return () => {
-      set.delete(handler);
-    };
-  };
+  const on = (channel: string, handler: BusHandler): (() => void) => bus.on(channel, handler);
   on(BACKGROUND_WORK_CHANGED_CHANNEL, (data) => {
     assert.ok(isBackgroundWorkChanged(data), "changed events match the contract");
     log.push({
@@ -90,42 +67,30 @@ async function hostFixture(t: TestContext, options: { root?: string; cwd?: strin
       total: readBackgroundWork(data.rootSessionId).total,
     });
   });
-  const pi = asExtensionAPI({
-    events: { emit, on },
-    on: (name: string, handler: LifecycleHandler) => {
-      lifecycle.set(name, handler);
-    },
-    registerCommand: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: (tool: ToolDefinition) => {
-      tools.set(tool.name, tool);
-    },
-    appendEntry: () => undefined,
-    sendMessage: () => {
-      log.push({ kind: "notice" });
-    },
-  });
-  await subagentsExtension(pi);
+  return { emit, on };
+}
 
-  const pending: Array<() => void> = [];
+function injectPendingRunner(t: TestContext, session: AgentSession, pending: Array<() => void>) {
   const runner: Pick<AgentManagerRunner, "runAgent" | "resumeAgent"> = {
     runAgent(_ctx, _type, _prompt, runOptions) {
       return new Promise((resolve) => {
-        pending.push(() =>
+        pending.push(() => {
           resolve({
             responseText: "done",
-            session: partial<AgentSession>({ dispose: () => undefined }),
+            session,
             aborted: runOptions.signal?.aborted === true,
             steered: false,
-          }),
-        );
+          });
+        });
       });
     },
-    async resumeAgent() {
-      throw new Error("unexpected resume");
+    resumeAgent() {
+      return promiseFrom(() => {
+        throw new Error("unexpected resume");
+      });
     },
   };
-  const spawn = AgentManager.prototype.spawn;
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
   t.mock.method(
     AgentManager.prototype,
     "spawn",
@@ -134,17 +99,34 @@ async function hostFixture(t: TestContext, options: { root?: string; cwd?: strin
       return spawn.apply(this, args);
     },
   );
-  const ctx = partial<ExtensionContext>({
-    cwd: options.cwd ?? (await scratchCwd(t)),
-    modelRegistry: partial<ExtensionContext["modelRegistry"]>({ getAvailable: () => [] }),
-    sessionManager: partial<ExtensionContext["sessionManager"]>({
-      getSessionId: () => root,
-      getEntries: () => [],
-    }),
+}
+
+async function hostFixture(t: TestContext, options: { root?: string; cwd?: string } = {}) {
+  const log: ChangeLogEntry[] = [];
+  const events: { channel: string; data: RuntimeValue }[] = [];
+  const root = options.root ?? "bg-root";
+  const { emit, on } = recordingBus(log, events);
+  const sdk = await modellessHost(t);
+  sdk.session.dispose = () => undefined;
+  const loaded = await loadExtension(subagentsExtension, {
+    events: { emit, on },
+    appendEntry: () => undefined,
+    sendMessage: () => {
+      log.push({ kind: "notice" });
+    },
   });
-  const start = lifecycle.get("session_start");
+  const pi = loaded.pi;
+
+  const pending: Array<() => void> = [];
+  injectPendingRunner(t, sdk.session, pending);
+  const cwd = options.cwd ?? (await scratchCwd(t));
+  const ctx = makeExtensionContext(sdk.ctx, {
+    cwd,
+    sessionManager: sessionManagerWithId(cwd, root),
+  });
+  const start = loaded.handlers.get("session_start");
   assert.ok(start);
-  await start({}, ctx);
+  await start({ type: "session_start", reason: "startup" }, ctx);
   const key = Symbol.for("pi-subagents:manager");
   // SAFETY: The root activation owns this documented manager slot in this isolated test process.
   const registry = globalThis as typeof globalThis & {
@@ -163,7 +145,7 @@ async function hostFixture(t: TestContext, options: { root?: string; cwd?: strin
     events,
     manager,
     pending,
-    tools,
+    tool: loaded.tool,
     toolCtx: toolContext(ctx),
     spawnAgent: () =>
       manager.spawn(pi, ctx, "implementer", "p", {
@@ -176,9 +158,9 @@ async function hostFixture(t: TestContext, options: { root?: string; cwd?: strin
       closed = true;
       for (const finish of pending) finish();
       await manager.waitForAll();
-      const shutdown = lifecycle.get("session_shutdown");
+      const shutdown = loaded.handlers.get("session_shutdown");
       assert.ok(shutdown);
-      await shutdown();
+      await shutdown({ type: "session_shutdown", reason: "quit" }, ctx);
     },
   };
 }
@@ -235,9 +217,10 @@ test("a held completion notice stays outstanding until delivered, then a changed
 });
 
 test("a dynamic workflow counts while a step runs and stops counting once it idles awaiting workflow_update", async (t) => {
+  await useProfileAgents(t);
   const host = await hostFixture(t);
   try {
-    const run = host.tools.get("workflow_run");
+    const run = host.tool("workflow_run");
     assert.ok(run);
     const started = await run.execute(
       "w",
@@ -261,7 +244,7 @@ test("a dynamic workflow counts while a step runs and stops counting once it idl
 
     for (const finish of host.pending.splice(0)) finish();
     await waitFor(() => readBackgroundWork(host.root).total === 0, "workflow idle");
-    const result = host.tools.get("get_workflow_result");
+    const result = host.tool("get_workflow_result");
     assert.ok(result);
     const view = await result.execute(
       "r",

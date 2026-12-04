@@ -34,7 +34,9 @@ function runFixture(
       stderr += chunk;
     });
     child.once("error", reject);
-    child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+    child.once("close", (code, signal) => {
+      resolve({ code, signal, stdout, stderr });
+    });
   });
 }
 
@@ -56,7 +58,11 @@ test("unified web search works through real SDK extension wrappers", async () =>
     const isolatedHome = await mkdtemp(path.join(tmpdir(), `choco-pi-web-search-${mode}-`));
     try {
       const config = fixtureConfig(mode);
-      await writeFile(path.join(isolatedHome, "web-search.json"), JSON.stringify(config), "utf8");
+      await writeFile(
+        path.join(isolatedHome, "settings.json"),
+        JSON.stringify({ chocoPi: { webSearch: config } }),
+        "utf8",
+      );
       const environment: NodeJS.ProcessEnv = {
         HOME: isolatedHome,
         PI_CODING_AGENT_DIR: isolatedHome,

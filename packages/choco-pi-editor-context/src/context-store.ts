@@ -81,15 +81,14 @@ function processIsAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // SAFETY: BoundaryValue intentionally models arbitrary caught runtime values.
-    return errorCode(error as BoundaryValue) === "EPERM";
+    return errorCode(error) === "EPERM";
   }
 }
 
 function contextFileIdentity(file: string): { sessionId: string; ownerId: string } | undefined {
   const target = file.endsWith(".json")
     ? file
-    : file.match(/^(.*\.json)\.\d+\.[A-Za-z0-9-]+\.(?:tmp|claimed)$/)?.[1];
+    : /^(.*\.json)\.\d+\.[A-Za-z0-9-]+\.(?:tmp|claimed)$/.exec(file)?.[1];
   if (!target?.endsWith(".json")) return undefined;
   const stem = target.slice(0, -5);
   const split = stem.lastIndexOf(".");
@@ -111,35 +110,230 @@ async function unlinkIfPresent(path: string): Promise<void> {
   try {
     await unlink(path);
   } catch (error) {
-    // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
-    if (errorCode(error as BoundaryValue) !== "ENOENT") throw error;
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+interface StoreContext {
+  directory: string;
+  liveClient: ReturnType<typeof createLiveSessionClient>;
+  now: () => number;
+  cleanupLimit: number;
+  currentUid: number | undefined;
+  pidAlive: (pid: number) => boolean;
+}
+
+type ContextFileClaim =
+  | Readonly<{ claimed: true; claimedPath: string; fileStat: Stats }>
+  | Readonly<{ claimed: false; result: ConsumeEditorContextResult }>;
+
+type CleanupOutcome = "ignored" | "inspected" | "retained" | "removed";
+
+function rejected(diagnostic: ContextStoreDiagnostic): ConsumeEditorContextResult {
+  return { status: "rejected", diagnostics: [diagnostic] };
+}
+
+function unclaimed(result: ConsumeEditorContextResult): ContextFileClaim {
+  return { claimed: false, result };
+}
+
+function isOwnedRegularFile(fileStat: Stats, currentUid: number | undefined): boolean {
+  return !fileStat.isSymbolicLink() && (currentUid === undefined || fileStat.uid === currentUid);
+}
+
+function contextPathIn(directory: string, sessionId: string, ownerId: string): string {
+  if (!isEditorContextSessionId(sessionId)) throw new Error("Invalid editor-context session ID.");
+  if (!isEditorContextOwnerId(ownerId)) throw new Error("Invalid editor-context owner ID.");
+  return join(directory, `${sessionId}.${ownerId}.json`);
+}
+
+async function claimContextFile(context: StoreContext, path: string): Promise<ContextFileClaim> {
+  let fileStat: Stats;
+  try {
+    fileStat = await lstat(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return unclaimed({ status: "missing" });
+    return unclaimed(rejected({ code: "CONTEXT_READ_FAILED" }));
+  }
+  if (fileStat.isSymbolicLink()) return unclaimed(rejected({ code: "CONTEXT_FILE_SYMLINK" }));
+  if (context.currentUid !== undefined && fileStat.uid !== context.currentUid) {
+    return unclaimed(rejected({ code: "CONTEXT_FILE_FOREIGN_OWNER" }));
+  }
+
+  const claimedPath = `${path}.${process.pid}.${randomUUID()}.claimed`;
+  try {
+    await rename(path, claimedPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return unclaimed({ status: "missing" });
+    return unclaimed(rejected({ code: "CONTEXT_READ_FAILED" }));
+  }
+  return { claimed: true, claimedPath, fileStat };
+}
+
+async function validateClaimedDocument(
+  context: StoreContext,
+  claimedPath: string,
+  fileStat: Stats,
+  consumeOptions: ConsumeEditorContextOptions,
+): Promise<ConsumeEditorContextResult> {
+  let value: BoundaryValue;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(claimedPath, "utf8"));
+    value = parsed;
+  } catch {
+    return rejected({ code: "DOCUMENT_SHAPE_INVALID" });
+  }
+  const validation = await validateEditorContextDocument(value, {
+    ...consumeOptions,
+    now: context.now,
+    contextFile: {
+      path: claimedPath,
+      currentUid: context.currentUid,
+      lstat: () => ({ isSymbolicLink: () => false, uid: fileStat.uid }),
+    },
+  });
+  if (!validation.ok) return { status: "rejected", diagnostics: validation.diagnostics };
+  if (validation.document.requestId === consumeOptions.lastConsumedRequestId) {
+    return rejected({ code: "DUPLICATE_REQUEST_ID" });
+  }
+  return { status: "consumed", document: validation.document };
+}
+
+async function consumeContext(
+  context: StoreContext,
+  consumeOptions: ConsumeEditorContextOptions,
+): Promise<ConsumeEditorContextResult> {
+  const path = contextPathIn(context.directory, consumeOptions.sessionId, consumeOptions.ownerId);
+  const claim = await claimContextFile(context, path);
+  if (!claim.claimed) return claim.result;
+  try {
+    return await validateClaimedDocument(
+      context,
+      claim.claimedPath,
+      claim.fileStat,
+      consumeOptions,
+    );
+  } finally {
+    await unlinkIfPresent(claim.claimedPath);
+  }
+}
+
+async function ownerIsLive(
+  context: StoreContext,
+  sessionId: string,
+  ownerId: string,
+): Promise<boolean> {
+  const state = parseLiveState(
+    await readJson(context.liveClient.liveStatePath(sessionId, ownerId)),
+  );
+  if (!state || state.ownerId !== ownerId || state.sessionId !== sessionId) return false;
+  const heartbeatFresh = context.now() - Date.parse(state.updatedAt) <= HEARTBEAT_STALE_MS;
+  return heartbeatFresh || context.pidAlive(state.pid);
+}
+
+async function lstatOrUndefined(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch {
+    return undefined;
+  }
+}
+
+async function readJsonOrUndefined(path: string): Promise<BoundaryValue> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    const value: BoundaryValue = parsed;
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+async function cleanupContextFile(
+  context: StoreContext,
+  file: string,
+  currentOwnerId: string | undefined,
+): Promise<CleanupOutcome> {
+  const identity = contextFileIdentity(file);
+  if (!identity) return "ignored";
+  const path = join(context.directory, file);
+  const fileStat = await lstatOrUndefined(path);
+  if (!fileStat || !isOwnedRegularFile(fileStat, context.currentUid)) return "inspected";
+  const isCurrentOwner = identity.ownerId === currentOwnerId;
+  if (!isCurrentOwner && (await ownerIsLive(context, identity.sessionId, identity.ownerId))) {
+    return "retained";
+  }
+  const value = await readJsonOrUndefined(path);
+  if (!isCurrentOwner && !expired(value, context.now())) return "inspected";
+  await unlinkIfPresent(path);
+  return "removed";
+}
+
+async function cleanupContexts(
+  context: StoreContext,
+  cleanupOptions: CleanupEditorContextOptions,
+): Promise<CleanupEditorContextResult> {
+  let files: string[];
+  try {
+    files = await readdir(context.directory);
+    files = files.slice(0, context.cleanupLimit);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return { inspected: 0, removed: 0, retainedLive: 0 };
+    }
+    throw error;
+  }
+  const result = { inspected: 0, removed: 0, retainedLive: 0 };
+  for (const file of files) {
+    const outcome = await cleanupContextFile(context, file, cleanupOptions.currentOwnerId);
+    if (outcome === "ignored") continue;
+    result.inspected += 1;
+    if (outcome === "retained") result.retainedLive += 1;
+    if (outcome === "removed") result.removed += 1;
+  }
+  return result;
+}
+
+async function removeOwnedContext(
+  context: StoreContext,
+  sessionId: string,
+  ownerId: string,
+): Promise<void> {
+  const path = contextPathIn(context.directory, sessionId, ownerId);
+  try {
+    const fileStat = await lstat(path);
+    if (!isOwnedRegularFile(fileStat, context.currentUid)) return;
+    await unlinkIfPresent(path);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
   }
 }
 
 export function createEditorContextStore(options: ContextStoreOptions = {}): EditorContextStore {
   const bridgeDirectory = options.bridgeDirectory ?? BRIDGE_DIRECTORY;
   const directory = join(bridgeDirectory, EDITOR_CONTEXT_DIRECTORY_NAME);
-  const liveClient = createLiveSessionClient({ bridgeDirectory });
-  const now = options.now ?? Date.now;
-  const cleanupLimit = safeCleanupLimit(options.cleanupLimit);
-  const currentUid = options.currentUid ?? process.getuid?.();
-  const pidAlive = options.pidAlive ?? processIsAlive;
+  const context: StoreContext = {
+    directory,
+    liveClient: createLiveSessionClient({ bridgeDirectory }),
+    now: options.now ?? Date.now,
+    cleanupLimit: safeCleanupLimit(options.cleanupLimit),
+    currentUid: options.currentUid ?? process.getuid?.(),
+    pidAlive: options.pidAlive ?? processIsAlive,
+  };
   let directoryReady: Promise<void> | undefined;
-
-  function contextPath(sessionId: string, ownerId: string): string {
-    if (!isEditorContextSessionId(sessionId)) throw new Error("Invalid editor-context session ID.");
-    if (!isEditorContextOwnerId(ownerId)) throw new Error("Invalid editor-context owner ID.");
-    return join(directory, `${sessionId}.${ownerId}.json`);
-  }
 
   async function ensureDirectory(): Promise<void> {
     directoryReady ??= mkdir(directory, { recursive: true, mode: 0o700 })
       .then(() => undefined)
-      .catch((error) => {
+      .catch((cause: unknown) => {
         directoryReady = undefined;
-        throw error;
+        throw cause;
       });
     await directoryReady;
+  }
+
+  function contextPath(sessionId: string, ownerId: string): string {
+    return contextPathIn(directory, sessionId, ownerId);
   }
 
   async function write(document: EditorContextDocument): Promise<string> {
@@ -149,133 +343,18 @@ export function createEditorContextStore(options: ContextStoreOptions = {}): Edi
     return path;
   }
 
-  async function consume(
-    consumeOptions: ConsumeEditorContextOptions,
-  ): Promise<ConsumeEditorContextResult> {
-    const path = contextPath(consumeOptions.sessionId, consumeOptions.ownerId);
-    let fileStat: Stats;
-    try {
-      fileStat = await lstat(path);
-    } catch (error) {
-      // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
-      if (errorCode(error as BoundaryValue) === "ENOENT") return { status: "missing" };
-      return { status: "rejected", diagnostics: [{ code: "CONTEXT_READ_FAILED" }] };
-    }
-    if (fileStat.isSymbolicLink()) {
-      return { status: "rejected", diagnostics: [{ code: "CONTEXT_FILE_SYMLINK" }] };
-    }
-    if (currentUid !== undefined && fileStat.uid !== currentUid) {
-      return { status: "rejected", diagnostics: [{ code: "CONTEXT_FILE_FOREIGN_OWNER" }] };
-    }
-
-    const claimedPath = `${path}.${process.pid}.${randomUUID()}.claimed`;
-    try {
-      await rename(path, claimedPath);
-    } catch (error) {
-      // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
-      if (errorCode(error as BoundaryValue) === "ENOENT") return { status: "missing" };
-      return { status: "rejected", diagnostics: [{ code: "CONTEXT_READ_FAILED" }] };
-    }
-
-    try {
-      let value: BoundaryValue;
-      try {
-        value = JSON.parse(await readFile(claimedPath, "utf8"));
-      } catch {
-        return { status: "rejected", diagnostics: [{ code: "DOCUMENT_SHAPE_INVALID" }] };
-      }
-      const validation = validateEditorContextDocument(value, {
-        ...consumeOptions,
-        now,
-        contextFile: {
-          path: claimedPath,
-          currentUid,
-          lstat: () => ({ isSymbolicLink: () => false, uid: fileStat.uid }),
-        },
-      });
-      if (!validation.ok) return { status: "rejected", diagnostics: validation.diagnostics };
-      if (validation.document.requestId === consumeOptions.lastConsumedRequestId) {
-        return { status: "rejected", diagnostics: [{ code: "DUPLICATE_REQUEST_ID" }] };
-      }
-      return { status: "consumed", document: validation.document };
-    } finally {
-      await unlinkIfPresent(claimedPath);
-    }
-  }
-
-  async function ownerIsLive(sessionId: string, ownerId: string): Promise<boolean> {
-    const state = parseLiveState(await readJson(liveClient.liveStatePath(sessionId, ownerId)));
-    if (!state || state.ownerId !== ownerId || state.sessionId !== sessionId) return false;
-    const heartbeatFresh = now() - Date.parse(state.updatedAt) <= HEARTBEAT_STALE_MS;
-    return heartbeatFresh || pidAlive(state.pid);
-  }
-
-  async function cleanup(
-    cleanupOptions: CleanupEditorContextOptions = {},
-  ): Promise<CleanupEditorContextResult> {
-    let files: string[];
-    try {
-      files = await readdir(directory);
-      files = files.slice(0, cleanupLimit);
-    } catch (error) {
-      // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
-      if (errorCode(error as BoundaryValue) === "ENOENT") {
-        return { inspected: 0, removed: 0, retainedLive: 0 };
-      }
-      throw error;
-    }
-    let inspected = 0;
-    let removed = 0;
-    let retainedLive = 0;
-    for (const file of files) {
-      const identity = contextFileIdentity(file);
-      if (!identity) continue;
-      const path = join(directory, file);
-      inspected += 1;
-      let fileStat: Stats;
-      try {
-        fileStat = await lstat(path);
-      } catch {
-        continue;
-      }
-      if (fileStat.isSymbolicLink() || (currentUid !== undefined && fileStat.uid !== currentUid)) {
-        continue;
-      }
-      const isCurrentOwner = identity.ownerId === cleanupOptions.currentOwnerId;
-      if (!isCurrentOwner && (await ownerIsLive(identity.sessionId, identity.ownerId))) {
-        retainedLive += 1;
-        continue;
-      }
-      let value: BoundaryValue = undefined;
-      try {
-        value = JSON.parse(await readFile(path, "utf8"));
-      } catch {}
-      if (isCurrentOwner || expired(value, now())) {
-        await unlinkIfPresent(path);
-        removed += 1;
-      }
-    }
-    return { inspected, removed, retainedLive };
-  }
-
-  async function removeOwned(sessionId: string, ownerId: string): Promise<void> {
-    const path = contextPath(sessionId, ownerId);
-    try {
-      const fileStat = await lstat(path);
-      if (fileStat.isSymbolicLink() || (currentUid !== undefined && fileStat.uid !== currentUid))
-        return;
-      await unlinkIfPresent(path);
-    } catch (error) {
-      // SAFETY: BoundaryValue intentionally models arbitrary caught filesystem errors.
-      if (errorCode(error as BoundaryValue) !== "ENOENT") throw error;
-    }
-  }
-
-  return { directory, contextPath, write, consume, cleanup, removeOwned };
+  return {
+    directory,
+    contextPath,
+    write,
+    consume: (consumeOptions) => consumeContext(context, consumeOptions),
+    cleanup: (cleanupOptions = {}) => cleanupContexts(context, cleanupOptions),
+    removeOwned: (sessionId, ownerId) => removeOwnedContext(context, sessionId, ownerId),
+  };
 }
 
 const defaultStore = createEditorContextStore();
-export const editorContextPath = defaultStore.contextPath;
-export const writeEditorContext = defaultStore.write;
-export const consumeEditorContext = defaultStore.consume;
-export const cleanupEditorContext = defaultStore.cleanup;
+export const editorContextPath = defaultStore.contextPath.bind(defaultStore);
+export const writeEditorContext = defaultStore.write.bind(defaultStore);
+export const consumeEditorContext = defaultStore.consume.bind(defaultStore);
+export const cleanupEditorContext = defaultStore.cleanup.bind(defaultStore);

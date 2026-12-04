@@ -53,16 +53,16 @@ test("global agent-browser config lives under CHOCO_PI_HOME standalone and ~/.pi
 
 test("browser doctor warns rather than fails on future versions", async () => {
   const check = await checkAgentBrowserVersion({
-    runAgentBrowser: async () => "agent-browser 1.0.0",
+    runAgentBrowser: () => Promise.resolve("agent-browser 1.0.0"),
   });
   assert.equal(check.status, "warn");
 });
 
 test("doctor direct-run comparison supports decoded paths and symlinks", async () => {
   const resolved: string[] = [];
-  const result = await isDirectRun("file:///tmp/a%20b/doctor.ts", "/tmp/link", async (path) => {
+  const result = await isDirectRun("file:///tmp/a%20b/doctor.ts", "/tmp/link", (path) => {
     resolved.push(path);
-    return "/tmp/a b/doctor.ts";
+    return Promise.resolve("/tmp/a b/doctor.ts");
   });
   assert.equal(result, true);
   assert.deepEqual(resolved, ["/tmp/link", "/tmp/a b/doctor.ts"]);

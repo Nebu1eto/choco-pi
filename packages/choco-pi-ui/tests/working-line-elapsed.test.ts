@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 type WorkingLineModule = {
   formatWorkingLineElapsed: (durationMs: number) => string;
 };
 
+function isWorkingLineModule(
+  module: ZentuiModuleRecord,
+): module is ZentuiModuleRecord & WorkingLineModule {
+  return exportsFunctions(module, ["formatWorkingLineElapsed"]);
+}
+
 async function loadWorkingLine(): Promise<WorkingLineModule> {
-  // SAFETY: `working-line.js` is compiled from working-line.ts and exports
-  return (await loadZentuiModule("working-line.js")) as WorkingLineModule;
+  const module = await loadZentuiModule("working-line.js");
+  assert.ok(isWorkingLineModule(module), "working-line.js exports formatWorkingLineElapsed");
+  return module;
 }
 
 test("formatWorkingLineElapsed: seconds only", { skip: SKIP_WITHOUT_ZENTUI }, async () => {

@@ -1,13 +1,13 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 
-import { isCloseCommand, isOpenNavigationCommand } from "../../command-taxonomy.ts";
+import { isCloseCommand } from "../../command-taxonomy.ts";
 import type { ElectronLaunchRecord } from "../../electron/launch.ts";
 import { boundElectronProbeString } from "../../electron/cdp.ts";
 import { executableExistsOnPath } from "../../executable-path.ts";
 import type {
   AgentBrowserSourceLookupAnalysis,
-  CompiledAgentBrowserJob,
   CompiledAgentBrowserSemanticAction,
 } from "../../input-modes/types.ts";
 import { isHttpOrHttpsUrl } from "../../input-modes/job.ts";
@@ -26,14 +26,14 @@ import {
   type SessionRefSnapshot,
   type SessionTabTarget,
 } from "../../session-page-state.ts";
+import { redactSensitiveText, type CommandInfo } from "../../runtime.ts";
 import {
-  extractUpstreamCommandTokens,
-  parseWaitCommandTokens,
-  redactInvocationArgs,
-  redactSensitiveText,
-  type CommandInfo,
-} from "../../runtime.ts";
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "../../parsing.ts";
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../../parsing.ts";
 import {
   getManagedSessionStateAccessValidationError,
   isFileUrl,
@@ -45,8 +45,6 @@ import {
   findElectronLaunchRecordForSession,
   runSessionCommandData,
 } from "./session-state.ts";
-import { parseValidBatchStepEntries } from "../batch-stdin.ts";
-import { getScreenshotPathTokenIndex } from "./artifact-paths.ts";
 import type {
   ArtifactCleanupGuidance,
   ComboboxFocusDiagnostic,
@@ -63,9 +61,6 @@ import type {
   ScrollNoopDiagnostic,
   ScrollPositionSnapshot,
   SelectorTextVisibilityDiagnostic,
-  TimeoutArtifactEvidence,
-  TimeoutPartialProgress,
-  TimeoutProgressStep,
 } from "./types.ts";
 import type { SessionArtifactManifest } from "../../results/contracts.ts";
 
@@ -76,12 +71,6 @@ interface FillInvocation {
   expected: string;
   refId?: string;
   selector: string;
-}
-
-interface TimeoutProgressStepsResult {
-  openedButPostOpenTimedOut?: boolean;
-  retryStep?: TimeoutProgressStep;
-  steps: TimeoutProgressStep[];
 }
 
 export function sleepMs(ms: number): Promise<void> {
@@ -126,19 +115,34 @@ export async function collectNavigationSummary(options: {
   return { title, url };
 }
 
-function extractScrollPositionSnapshot(
+type ScrollViewportSnapshot = Omit<ScrollPositionSnapshot, "containerCount" | "containers">;
+
+const SCROLL_CONTAINER_ID_PATTERN = /^\d+:[a-z][a-z0-9-]*(?:\[role=[a-z-]+\])?$/i;
+
+function readRuntimeNumber(value: RuntimeValue): number | undefined {
+  return hasRuntimeType(value, "number") ? value : undefined;
+}
+
+function readRuntimeString(value: RuntimeValue): string | undefined {
+  return hasRuntimeType(value, "string") ? value : undefined;
+}
+
+function readEvalResultRecord(
   data: BrowserDiagnosticData,
-): ScrollPositionSnapshot | undefined {
+): RuntimeRecord<RuntimeValue> | undefined {
   const result = isRecord(data) && isRecord(data.result) ? data.result : data;
-  if (!isRecord(result)) return undefined;
-  const scrollX = hasRuntimeType(result.scrollX, "number") ? result.scrollX : undefined;
-  const scrollY = hasRuntimeType(result.scrollY, "number") ? result.scrollY : undefined;
-  const innerHeight = hasRuntimeType(result.innerHeight, "number") ? result.innerHeight : undefined;
-  const innerWidth = hasRuntimeType(result.innerWidth, "number") ? result.innerWidth : undefined;
-  const scrollHeight = hasRuntimeType(result.scrollHeight, "number")
-    ? result.scrollHeight
-    : undefined;
-  const scrollWidth = hasRuntimeType(result.scrollWidth, "number") ? result.scrollWidth : undefined;
+  return isRecord(result) ? result : undefined;
+}
+
+function readScrollViewport(
+  result: RuntimeRecord<RuntimeValue>,
+): ScrollViewportSnapshot | undefined {
+  const scrollX = readRuntimeNumber(result.scrollX);
+  const scrollY = readRuntimeNumber(result.scrollY);
+  const innerHeight = readRuntimeNumber(result.innerHeight);
+  const innerWidth = readRuntimeNumber(result.innerWidth);
+  const scrollHeight = readRuntimeNumber(result.scrollHeight);
+  const scrollWidth = readRuntimeNumber(result.scrollWidth);
   if (
     scrollX === undefined ||
     scrollY === undefined ||
@@ -148,34 +152,35 @@ function extractScrollPositionSnapshot(
     scrollWidth === undefined
   )
     return undefined;
-  const containers = Array.isArray(result.containers)
-    ? result.containers.flatMap((entry, index): ScrollPositionSnapshot["containers"] => {
-        if (!isRecord(entry)) return [];
-        const rawId = hasRuntimeType(entry.id, "string") ? entry.id : undefined;
-        const id =
-          rawId && /^\d+:[a-z][a-z0-9-]*(?:\[role=[a-z-]+\])?$/i.test(rawId)
-            ? rawId
-            : `sample-${index}`;
-        const scrollTop = hasRuntimeType(entry.scrollTop, "number") ? entry.scrollTop : undefined;
-        const scrollLeft = hasRuntimeType(entry.scrollLeft, "number")
-          ? entry.scrollLeft
-          : undefined;
-        return scrollTop !== undefined && scrollLeft !== undefined
-          ? [{ id, scrollLeft, scrollTop }]
-          : [];
-      })
+  return { innerHeight, innerWidth, scrollHeight, scrollWidth, scrollX, scrollY };
+}
+
+function readScrollContainer(
+  entry: RuntimeValue,
+  index: number,
+): ScrollPositionSnapshot["containers"] {
+  if (!isRecord(entry)) return [];
+  const rawId = readRuntimeString(entry.id);
+  const id = rawId && SCROLL_CONTAINER_ID_PATTERN.test(rawId) ? rawId : `sample-${index}`;
+  const scrollTop = readRuntimeNumber(entry.scrollTop);
+  const scrollLeft = readRuntimeNumber(entry.scrollLeft);
+  return scrollTop !== undefined && scrollLeft !== undefined ? [{ id, scrollLeft, scrollTop }] : [];
+}
+
+function extractScrollPositionSnapshot(
+  data: BrowserDiagnosticData,
+): ScrollPositionSnapshot | undefined {
+  const result = readEvalResultRecord(data);
+  if (!result) return undefined;
+  const viewport = readScrollViewport(result);
+  if (!viewport) return undefined;
+  const containers = isRuntimeArray(result.containers)
+    ? result.containers.flatMap(readScrollContainer)
     : [];
   return {
-    containerCount: hasRuntimeType(result.containerCount, "number")
-      ? result.containerCount
-      : containers.length,
+    containerCount: readRuntimeNumber(result.containerCount) ?? containers.length,
     containers,
-    innerHeight,
-    innerWidth,
-    scrollHeight,
-    scrollWidth,
-    scrollX,
-    scrollY,
+    ...viewport,
   };
 }
 
@@ -313,21 +318,28 @@ const COMBOBOX_FOCUS_EVAL = `(() => {
   return { activeElement: active ? { expanded, hasPopup, name, role, tagName } : undefined, comboboxLike, visibleListboxCount, visibleOptionCount };
 })()`;
 
+function readComboboxActiveElement(
+  activeElement: RuntimeRecord<RuntimeValue>,
+  expanded: "false" | "true",
+): ComboboxFocusDiagnostic["activeElement"] {
+  const name = readRuntimeString(activeElement.name);
+  return {
+    expanded,
+    hasPopup: readRuntimeString(activeElement.hasPopup),
+    name: name === undefined ? undefined : redactSensitiveText(name),
+    role: readRuntimeString(activeElement.role),
+    tagName: readRuntimeString(activeElement.tagName),
+  };
+}
+
 function extractComboboxFocusDiagnostic(
   data: BrowserDiagnosticData,
 ): ComboboxFocusDiagnostic | undefined {
-  const result = isRecord(data) && isRecord(data.result) ? data.result : data;
-  if (!isRecord(result) || result.comboboxLike !== true || !isRecord(result.activeElement))
-    return undefined;
-  const visibleListboxCount = hasRuntimeType(result.visibleListboxCount, "number")
-    ? result.visibleListboxCount
-    : 0;
-  const visibleOptionCount = hasRuntimeType(result.visibleOptionCount, "number")
-    ? result.visibleOptionCount
-    : 0;
-  const expanded = hasRuntimeType(result.activeElement.expanded, "string")
-    ? result.activeElement.expanded
-    : undefined;
+  const result = readEvalResultRecord(data);
+  if (result?.comboboxLike !== true || !isRecord(result.activeElement)) return undefined;
+  const visibleListboxCount = readRuntimeNumber(result.visibleListboxCount) ?? 0;
+  const visibleOptionCount = readRuntimeNumber(result.visibleOptionCount) ?? 0;
+  const expanded = result.activeElement.expanded;
   if (
     (expanded !== "false" && expanded !== "true") ||
     visibleListboxCount > 0 ||
@@ -335,21 +347,7 @@ function extractComboboxFocusDiagnostic(
   )
     return undefined;
   return {
-    activeElement: {
-      expanded,
-      hasPopup: hasRuntimeType(result.activeElement.hasPopup, "string")
-        ? result.activeElement.hasPopup
-        : undefined,
-      name: hasRuntimeType(result.activeElement.name, "string")
-        ? redactSensitiveText(result.activeElement.name)
-        : undefined,
-      role: hasRuntimeType(result.activeElement.role, "string")
-        ? result.activeElement.role
-        : undefined,
-      tagName: hasRuntimeType(result.activeElement.tagName, "string")
-        ? result.activeElement.tagName
-        : undefined,
-    },
+    activeElement: readComboboxActiveElement(result.activeElement, expanded),
     message:
       "A combobox-like control is focused, but no listbox or option elements are visibly open.",
     reason: "focused-combobox-without-visible-options",
@@ -644,7 +642,7 @@ function buildVisibleTextProbeScript(selector: string): string {
 function parseSelectorTextVisibilityCandidates(
   value: RuntimeValue,
 ): SelectorTextVisibilityDiagnostic["visibleCandidates"] {
-  if (!Array.isArray(value)) return undefined;
+  if (!isRuntimeArray(value)) return undefined;
   const candidates = value.flatMap(
     (entry): NonNullable<SelectorTextVisibilityDiagnostic["visibleCandidates"]> => {
       if (
@@ -677,7 +675,7 @@ function parseSelectorTextVisibilityProbe(
   if (!result) return undefined;
   let parsed: RuntimeValue;
   try {
-    parsed = JSON.parse(result);
+    parsed = parseJsonValue(result);
   } catch {
     return undefined;
   }
@@ -746,7 +744,7 @@ async function collectSelectorTextVisibilityDiagnosticForSelector(options: {
 }
 
 function getBatchGetTextSelectors(data: BrowserDiagnosticData): string[] {
-  if (!Array.isArray(data)) return [];
+  if (!isRuntimeArray(data)) return [];
   return data.flatMap((item) => {
     if (!isRecord(item) || item.success === false) return [];
     const [command, subcommand, selector] = extractBatchResultCommand(item);
@@ -759,13 +757,12 @@ function getSuccessfulGetTextSelectors(options: {
   commandTokens: string[];
   data: BrowserDiagnosticData;
 }): string[] {
-  return options.commandInfo.command === "get" && options.commandInfo.subcommand === "text"
-    ? [options.commandTokens[2]].filter(
-        (selector): selector is string => selector !== undefined && selector.length > 0,
-      )
-    : options.commandInfo.command === "batch"
-      ? getBatchGetTextSelectors(options.data)
-      : [];
+  const { command, subcommand } = options.commandInfo;
+  if (command === "get" && subcommand === "text")
+    return [options.commandTokens[2]].filter(
+      (selector): selector is string => selector !== undefined && selector.length > 0,
+    );
+  return command === "batch" ? getBatchGetTextSelectors(options.data) : [];
 }
 
 export async function collectSelectorTextVisibilityDiagnostics(options: {
@@ -1006,7 +1003,7 @@ function looksLikeFunctionEvalStdin(stdin: string | undefined): boolean {
 
 function isPlainEmptyObject(value: RuntimeValue): boolean {
   if (!isRecord(value) || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
   return (prototype === Object.prototype || prototype === null) && Object.keys(value).length === 0;
 }
 
@@ -1306,7 +1303,7 @@ function getTopLevelFillInvocation(commandTokens: string[]): FillInvocation | un
   const selector = commandTokens[1];
   const expected = commandTokens.slice(2).join(" ");
   if (!selector || expected.length === 0) return undefined;
-  const refId = selector.match(/^@?(e\d+)$/)?.[1];
+  const refId = /^@?(e\d+)$/.exec(selector)?.[1];
   const invocation: FillInvocation = { expected, selector };
   if (refId) invocation.refId = refId;
   return invocation;
@@ -1445,27 +1442,80 @@ export async function collectVisibleRefFallbackDiagnostic(options: {
   return buildVisibleRefFallbackDiagnosticFromSnapshot({ snapshotData, target });
 }
 
-export async function collectElectronHandoff(options: {
+interface ElectronHandoffOptions {
   cwd: string;
   handoff: "connect" | "snapshot" | "tabs";
   namespace?: string;
   sessionName?: string;
   signal?: AbortSignal;
-}): Promise<ElectronHandoffSummary> {
-  if (options.handoff === "connect") return { handoff: "connect" };
-  if (options.signal?.aborted) throw new Error("Electron handoff was aborted.");
-  const urlData = await runSessionCommandData({
-    args: ["get", "url"],
+}
+
+interface ElectronHandoffSnapshot {
+  refSnapshot?: SessionRefSnapshot;
+  snapshot: BrowserDiagnosticData;
+  snapshotRetryCount: number;
+}
+
+const ELECTRON_HANDOFF_SNAPSHOT_RETRY_LIMIT = 2;
+const ELECTRON_HANDOFF_SNAPSHOT_RETRY_DELAY_MS = 250;
+
+function throwIfElectronHandoffAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error("Electron handoff was aborted.");
+}
+
+function runElectronHandoffCommand(
+  options: ElectronHandoffOptions,
+  args: string[],
+): Promise<BrowserDiagnosticData> {
+  return runSessionCommandData({
+    args,
     cwd: options.cwd,
     namespace: options.namespace,
     sessionName: options.sessionName,
     signal: options.signal,
     throwOnFailure: true,
   });
-  if (options.signal?.aborted) throw new Error("Electron handoff was aborted.");
+}
+
+async function readElectronHandoffPageUrl(options: ElectronHandoffOptions): Promise<string> {
+  throwIfElectronHandoffAborted(options.signal);
+  const urlData = await runElectronHandoffCommand(options, ["get", "url"]);
+  throwIfElectronHandoffAborted(options.signal);
   const url =
     extractStringResultField(urlData, "result") ?? extractStringResultField(urlData, "url");
   if (!url) throw new Error("Electron handoff get url returned no active page URL.");
+  return url;
+}
+
+function hasSnapshotRefs(refSnapshot: SessionRefSnapshot | undefined): boolean {
+  return (refSnapshot?.refIds.length ?? 0) > 0;
+}
+
+async function readElectronHandoffSnapshot(
+  options: ElectronHandoffOptions,
+): Promise<ElectronHandoffSnapshot> {
+  let snapshot = await runElectronHandoffCommand(options, ["snapshot", "-i"]);
+  let refSnapshot = extractRefSnapshotFromData(snapshot);
+  let snapshotRetryCount = 0;
+  while (
+    !hasSnapshotRefs(refSnapshot) &&
+    snapshotRetryCount < ELECTRON_HANDOFF_SNAPSHOT_RETRY_LIMIT
+  ) {
+    throwIfElectronHandoffAborted(options.signal);
+    snapshotRetryCount += 1;
+    await sleepMs(ELECTRON_HANDOFF_SNAPSHOT_RETRY_DELAY_MS);
+    throwIfElectronHandoffAborted(options.signal);
+    snapshot = await runElectronHandoffCommand(options, ["snapshot", "-i"]);
+    refSnapshot = extractRefSnapshotFromData(snapshot);
+  }
+  return { refSnapshot, snapshot, snapshotRetryCount };
+}
+
+export async function collectElectronHandoff(
+  options: ElectronHandoffOptions,
+): Promise<ElectronHandoffSummary> {
+  if (options.handoff === "connect") return { handoff: "connect" };
+  const url = await readElectronHandoffPageUrl(options);
   const fileAccessError = getManagedSessionStateAccessValidationError({
     args: ["snapshot", "-i"],
     currentPageUrl: url,
@@ -1477,409 +1527,11 @@ export async function collectElectronHandoff(options: {
       failureCategory: "validation-error",
       handoff: options.handoff,
     };
-  const tabs = await runSessionCommandData({
-    args: ["tab", "list"],
-    cwd: options.cwd,
-    namespace: options.namespace,
-    sessionName: options.sessionName,
-    signal: options.signal,
-    throwOnFailure: true,
-  });
-  if (options.signal?.aborted) throw new Error("Electron handoff was aborted.");
+  const tabs = await runElectronHandoffCommand(options, ["tab", "list"]);
+  throwIfElectronHandoffAborted(options.signal);
   if (options.handoff === "tabs") return { handoff: "tabs", tabs };
-  let snapshot = await runSessionCommandData({
-    args: ["snapshot", "-i"],
-    cwd: options.cwd,
-    namespace: options.namespace,
-    sessionName: options.sessionName,
-    signal: options.signal,
-    throwOnFailure: true,
-  });
-  let refSnapshot = extractRefSnapshotFromData(snapshot);
-  let snapshotRetryCount = 0;
-  while ((!refSnapshot || refSnapshot.refIds.length === 0) && snapshotRetryCount < 2) {
-    if (options.signal?.aborted) throw new Error("Electron handoff was aborted.");
-    snapshotRetryCount += 1;
-    await sleepMs(250);
-    if (options.signal?.aborted) throw new Error("Electron handoff was aborted.");
-    snapshot = await runSessionCommandData({
-      args: ["snapshot", "-i"],
-      cwd: options.cwd,
-      namespace: options.namespace,
-      sessionName: options.sessionName,
-      signal: options.signal,
-      throwOnFailure: true,
-    });
-    refSnapshot = extractRefSnapshotFromData(snapshot);
-  }
+  const { refSnapshot, snapshot, snapshotRetryCount } = await readElectronHandoffSnapshot(options);
   const handoff: ElectronHandoffSummary = { handoff: "snapshot", refSnapshot, snapshot, tabs };
   if (snapshotRetryCount > 0) handoff.snapshotRetryCount = snapshotRetryCount;
   return handoff;
-}
-
-function getTimeoutProgressSteps(
-  compiledJob: CompiledAgentBrowserJob | undefined,
-  command: string | undefined,
-  stdin: string | undefined,
-): Array<{ args: string[]; generatedFrom?: string; index: number }> {
-  if (compiledJob)
-    return compiledJob.steps.map((step, index) => ({
-      args: step.args,
-      generatedFrom: step.generatedFrom,
-      index: index + 1,
-    }));
-  if (command !== "batch" || !stdin) return [];
-  return parseValidBatchStepEntries(stdin).map(({ index, step }) => ({
-    args: step,
-    index: index + 1,
-  }));
-}
-
-function getLastPositionalToken(args: string[], startIndex = 1): string | undefined {
-  for (let index = args.length - 1; index >= startIndex; index -= 1) {
-    const token = args[index];
-    if (token && !token.startsWith("-")) return token;
-  }
-  return undefined;
-}
-
-function getTimeoutStepArtifactPath(args: string[]): string | undefined {
-  const commandArgs = extractUpstreamCommandTokens(args);
-  const [command] = commandArgs;
-  if (command === "screenshot") {
-    const index = getScreenshotPathTokenIndex(commandArgs);
-    return index === undefined ? undefined : commandArgs[index];
-  }
-  if (command === "pdf") return getLastPositionalToken(commandArgs);
-  if (command === "download") return getLastPositionalToken(commandArgs, 2);
-  if (command === "wait") return parseWaitCommandTokens(commandArgs).downloadPath;
-  return undefined;
-}
-
-async function statTimeoutArtifactPath(
-  absolutePath: string,
-): Promise<{ exists: false } | { exists: true; sizeBytes: number }> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const stats = await stat(absolutePath);
-      return { exists: true, sizeBytes: stats.size };
-    } catch {
-      if (attempt < 2) await sleepMs(25);
-    }
-  }
-  return { exists: false };
-}
-
-async function collectTimeoutArtifactEvidence(
-  cwd: string,
-  steps: Array<{ args: string[]; index: number }>,
-): Promise<TimeoutArtifactEvidence[]> {
-  const evidence: TimeoutArtifactEvidence[] = [];
-  for (const step of steps) {
-    const path = getTimeoutStepArtifactPath(step.args);
-    if (!path) continue;
-    const absolutePath = isAbsolute(path) ? path : resolve(cwd, path);
-    const artifact = await statTimeoutArtifactPath(absolutePath);
-    evidence.push(
-      artifact.exists
-        ? {
-            absolutePath,
-            exists: true,
-            path,
-            sizeBytes: artifact.sizeBytes,
-            state: "verified",
-            stepIndex: step.index,
-          }
-        : { absolutePath, exists: false, path, state: "missing", stepIndex: step.index },
-    );
-  }
-  return evidence;
-}
-
-function getPlannedCurrentPageUrl(
-  steps: Array<{ args: string[]; index: number }>,
-): string | undefined {
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    const args = steps[index]?.args ?? [];
-    if (isOpenNavigationCommand(args[0]) || args[0] === "pushstate")
-      return getLastPositionalToken(args);
-  }
-  return undefined;
-}
-
-const TIMEOUT_RETRYABLE_COMMANDS = new Set([
-  "console",
-  "diff",
-  "errors",
-  "get",
-  "goto",
-  "navigate",
-  "network",
-  "open",
-  "pdf",
-  "pushstate",
-  "screenshot",
-  "snapshot",
-  "tab",
-  "vitals",
-  "wait",
-]);
-
-function getTimeoutStepRetry(step: { args: string[] }): { args: string[] } | undefined {
-  const command = step.args[0];
-  return command && TIMEOUT_RETRYABLE_COMMANDS.has(command) ? { args: step.args } : undefined;
-}
-
-function normalizeUrlForTimeoutComparison(url: string | undefined): URL | undefined {
-  if (!url) return undefined;
-  try {
-    return new URL(url);
-  } catch {
-    return undefined;
-  }
-}
-
-function currentUrlMatchesNavigationStep(
-  currentUrl: string | undefined,
-  plannedUrl: string | undefined,
-): boolean {
-  if (!currentUrl || !plannedUrl) return false;
-  if (currentUrl === plannedUrl) return true;
-  const current = normalizeUrlForTimeoutComparison(currentUrl);
-  const planned = normalizeUrlForTimeoutComparison(plannedUrl);
-  if (!current || !planned || current.origin !== planned.origin) return false;
-  const plannedPath = planned.pathname.endsWith("/") ? planned.pathname : `${planned.pathname}/`;
-  const currentPath = current.pathname.endsWith("/") ? current.pathname : `${current.pathname}/`;
-  return planned.pathname === "/" || currentPath.startsWith(plannedPath);
-}
-
-function buildTimeoutProgressSteps(options: {
-  artifacts: TimeoutArtifactEvidence[];
-  currentPageSource?: "live" | "planned";
-  currentPageUrl?: string;
-  steps: Array<{ args: string[]; generatedFrom?: string; index: number }>;
-}): TimeoutProgressStepsResult {
-  let retryStep: TimeoutProgressStep | undefined;
-  let lastCompletedNavigationIndex: number | undefined;
-  const progressSteps = options.steps.map((step): TimeoutProgressStep => {
-    const stepArtifacts = options.artifacts.filter((artifact) => artifact.stepIndex === step.index);
-    const command = step.args[0];
-    const navigationUrl =
-      isOpenNavigationCommand(command) || command === "pushstate"
-        ? getLastPositionalToken(step.args)
-        : undefined;
-    if (stepArtifacts.some((artifact) => artifact.exists)) {
-      return {
-        ...step,
-        reason: "Declared artifact exists on disk after timeout.",
-        status: "completed",
-      };
-    }
-    if (
-      options.currentPageSource === "live" &&
-      currentUrlMatchesNavigationStep(options.currentPageUrl, navigationUrl)
-    ) {
-      lastCompletedNavigationIndex = step.index;
-      return { ...step, reason: "Live page URL was recovered after timeout.", status: "completed" };
-    }
-    return {
-      ...step,
-      reason:
-        stepArtifacts.length > 0
-          ? "Declared artifact was not present when the watchdog fired."
-          : undefined,
-      status: "unknown",
-    };
-  });
-  const highestCompletedIndex = Math.max(
-    0,
-    ...progressSteps.filter((step) => step.status === "completed").map((step) => step.index),
-  );
-  for (const step of progressSteps) {
-    if (step.status === "unknown" && step.index < highestCompletedIndex) {
-      step.status = "completed";
-      step.reason =
-        "Later step completion evidence indicates the batch advanced past this step before timeout.";
-    }
-  }
-  for (const step of progressSteps) {
-    const command = step.args[0];
-    if (
-      step.status === "completed" &&
-      (isOpenNavigationCommand(command) || command === "pushstate")
-    ) {
-      lastCompletedNavigationIndex = Math.max(lastCompletedNavigationIndex ?? 0, step.index);
-    }
-  }
-  for (const step of progressSteps) {
-    if (step.status === "completed") continue;
-    if (!retryStep) {
-      const retry = getTimeoutStepRetry(step);
-      retryStep = {
-        ...step,
-        reason:
-          step.reason ??
-          (retry
-            ? "Likely active when the wrapper watchdog fired."
-            : "Likely active when the wrapper watchdog fired; executable retry omitted because this step may have already mutated page state."),
-        retry,
-        status: "failed",
-      };
-      Object.assign(step, retryStep);
-      continue;
-    }
-    step.status = "pending";
-    step.reason = step.reason ?? `Pending behind timed-out step ${retryStep.index}.`;
-  }
-  return {
-    openedButPostOpenTimedOut:
-      lastCompletedNavigationIndex !== undefined &&
-      retryStep !== undefined &&
-      retryStep.index > lastCompletedNavigationIndex,
-    retryStep,
-    steps: progressSteps,
-  };
-}
-
-export async function collectTimeoutPartialProgress(options: {
-  command?: string;
-  compiledJob?: CompiledAgentBrowserJob;
-  cwd: string;
-  namespace?: string;
-  sessionName?: string;
-  stdin?: string;
-}): Promise<TimeoutPartialProgress | undefined> {
-  const rawSteps = getTimeoutProgressSteps(options.compiledJob, options.command, options.stdin);
-  const artifacts = await collectTimeoutArtifactEvidence(options.cwd, rawSteps);
-  const urlData = await runSessionCommandData({
-    args: ["get", "url"],
-    cwd: options.cwd,
-    namespace: options.namespace,
-    sessionName: options.sessionName,
-  });
-  const recoveredUrl =
-    extractStringResultField(urlData, "result") ?? extractStringResultField(urlData, "url");
-  const titleData =
-    recoveredUrl && !isFileUrl(recoveredUrl)
-      ? await runSessionCommandData({
-          args: ["get", "title"],
-          cwd: options.cwd,
-          namespace: options.namespace,
-          sessionName: options.sessionName,
-        })
-      : undefined;
-  const title =
-    extractStringResultField(titleData, "result") ?? extractStringResultField(titleData, "title");
-  const plannedUrl = recoveredUrl ? undefined : getPlannedCurrentPageUrl(rawSteps);
-  const url = recoveredUrl ?? plannedUrl;
-  const currentPageSource = recoveredUrl
-    ? ("live" as const)
-    : plannedUrl
-      ? ("planned" as const)
-      : title
-        ? ("live" as const)
-        : undefined;
-  const stepProgress = buildTimeoutProgressSteps({
-    artifacts,
-    currentPageSource: recoveredUrl ? "live" : undefined,
-    currentPageUrl: recoveredUrl,
-    steps: rawSteps,
-  });
-  if (rawSteps.length === 0 && artifacts.length === 0 && !url && !title) return undefined;
-  const foundArtifacts = artifacts.filter((artifact) => artifact.exists).length;
-  const completedSteps = stepProgress.steps.filter((step) => step.status === "completed").length;
-  const pageStateSummary =
-    recoveredUrl || title ? " and current page state" : plannedUrl ? " and planned page URL" : "";
-  const retrySummary = stepProgress.retryStep
-    ? ` Retry step ${stepProgress.retryStep.index} is the first incomplete step.`
-    : "";
-  return {
-    artifacts,
-    currentPage: url || title ? { source: currentPageSource, title, url } : undefined,
-    liveUrlRecovered: recoveredUrl !== undefined,
-    openedButPostOpenTimedOut: stepProgress.openedButPostOpenTimedOut,
-    retryStep: stepProgress.retryStep,
-    steps: stepProgress.steps.length > 0 ? stepProgress.steps : undefined,
-    summary: `Timed out before upstream returned final results; recovered ${completedSteps}/${rawSteps.length} planned step state${rawSteps.length === 1 ? "" : "s"} and ${foundArtifacts}/${artifacts.length} declared artifact path${artifacts.length === 1 ? "" : "s"}${pageStateSummary}.${retrySummary}`,
-  };
-}
-
-function redactSensitivePathSegmentsForDiagnostic(path: string): string {
-  return path
-    .split(/([/\\]+)/)
-    .map((segment) =>
-      segment === "/" || segment === "\\" || /^[/\\]+$/.test(segment)
-        ? segment
-        : redactSensitiveText(segment) !== segment ||
-            /(?:secret|token|password|passwd|credential|auth|api[-_]?key|bearer)/i.test(segment)
-          ? "[REDACTED]"
-          : segment,
-    )
-    .join("");
-}
-
-function sanitizeCurrentPageUrlForTimeoutDiagnostic(url: string): string {
-  try {
-    const parsedUrl = new URL(url);
-    parsedUrl.pathname = parsedUrl.pathname
-      .split("/")
-      .map((segment) => redactSensitivePathSegmentsForDiagnostic(segment))
-      .join("/");
-    for (const [key, value] of parsedUrl.searchParams.entries()) {
-      if (
-        redactSensitiveText(key) !== key ||
-        redactSensitiveText(value) !== value ||
-        /(?:secret|token|password|passwd|credential|auth|api[-_]?key|bearer)/i.test(
-          `${key} ${value}`,
-        )
-      )
-        parsedUrl.searchParams.set(key, "[REDACTED]");
-    }
-    if (parsedUrl.hash)
-      parsedUrl.hash = redactSensitivePathSegmentsForDiagnostic(
-        redactSensitiveText(parsedUrl.hash),
-      );
-    return redactSensitiveText(parsedUrl.toString());
-  } catch {
-    return redactSensitivePathSegmentsForDiagnostic(redactSensitiveText(url));
-  }
-}
-
-export function formatTimeoutPartialProgressText(progress: TimeoutPartialProgress): string {
-  const lines = [`Timeout partial progress: ${progress.summary}`];
-  const currentPageTitle = progress.currentPage?.title
-    ? redactSensitivePathSegmentsForDiagnostic(redactSensitiveText(progress.currentPage.title))
-    : undefined;
-  const currentPageUrl = progress.currentPage?.url
-    ? sanitizeCurrentPageUrlForTimeoutDiagnostic(progress.currentPage.url)
-    : undefined;
-  if (currentPageTitle || currentPageUrl)
-    lines.push(`Current page: ${[currentPageTitle, currentPageUrl].filter(Boolean).join(" — ")}`);
-  if (progress.steps && progress.steps.length > 0) {
-    const shownSteps = progress.steps.slice(0, 6);
-    lines.push("Planned steps:");
-    for (const step of shownSteps) {
-      const commandText = redactSensitivePathSegmentsForDiagnostic(
-        redactInvocationArgs(step.args).join(" "),
-      );
-      const generatedFrom = step.generatedFrom ? `, generated from ${step.generatedFrom}` : "";
-      lines.push(
-        `- Step ${step.index} [${step.status}${generatedFrom}]: ${commandText}${step.reason ? ` — ${redactSensitivePathSegmentsForDiagnostic(redactSensitiveText(step.reason))}` : ""}`,
-      );
-    }
-    if (progress.steps.length > shownSteps.length)
-      lines.push(
-        `- ... ${progress.steps.length - shownSteps.length} more step${progress.steps.length - shownSteps.length === 1 ? "" : "s"} omitted`,
-      );
-  }
-  if (progress.retryStep?.retry?.args) {
-    lines.push(
-      `Retry failed step: ${JSON.stringify({ args: redactInvocationArgs(progress.retryStep.retry.args) })}`,
-    );
-  }
-  for (const artifact of progress.artifacts)
-    lines.push(
-      `Artifact from step ${artifact.stepIndex}: ${redactSensitivePathSegmentsForDiagnostic(artifact.path)} (${artifact.exists ? `exists${artifact.sizeBytes !== undefined ? `, ${artifact.sizeBytes} bytes` : ""}` : "missing"})`,
-    );
-  return lines.join("\n");
 }

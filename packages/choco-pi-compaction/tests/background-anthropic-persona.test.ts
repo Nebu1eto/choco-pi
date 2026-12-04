@@ -1,24 +1,16 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type JsonObject, type Model } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CompactionEntry,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
-  ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { ANTHROPIC_BACKEND_ID } from "../src/anthropic/backend.ts";
@@ -35,6 +27,15 @@ import { freezeSnapshot, isSnapshotRefusal } from "../src/background/snapshot.ts
 import type { TextSummarizer } from "../src/background/text-backend.ts";
 import registerCompaction from "../src/index.ts";
 import { mainOwnerKey } from "../src/ownership.ts";
+import { requestBodyText } from "./request-body.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  quietCompactionSettings,
+  registerSealedAnthropic,
+  startBoundSession,
+  writeLaneSidecar,
+} from "./bound-session.ts";
 
 const OAUTH_KEY = "sk-ant-oat01-persona-non-secret-placeholder";
 const MODEL: Model<"anthropic-messages"> = {
@@ -110,12 +111,13 @@ function recordingFetch(respond: (index: number) => Response): RecordingFetch {
   const sent: WireBody[] = [];
   return {
     sent,
-    fetch: async (_input, init) => {
-      const body = parseWireBody(String(init?.body ?? ""));
-      assert.ok(body, "a well-formed request body");
-      sent.push(body);
-      return respond(sent.length - 1);
-    },
+    fetch: (_input, init) =>
+      new Promise((resolve) => {
+        const body = parseWireBody(requestBodyText(init));
+        assert.ok(body, "a well-formed request body");
+        sent.push(body);
+        resolve(respond(sent.length - 1));
+      }),
   };
 }
 
@@ -130,12 +132,13 @@ const usage = {
 
 const textSummarizer: TextSummarizer = {
   scope: { provider: MODEL.provider, model: MODEL.id, baseUrl: MODEL.baseUrl },
-  summarize: async () => ({
-    text: "## Goal\nPERSONA-TEXT-SUMMARY",
-    usage,
-    stopReason: "stop",
-    toolCallCount: 0,
-  }),
+  summarize: () =>
+    Promise.resolve({
+      text: "## Goal\nPERSONA-TEXT-SUMMARY",
+      usage,
+      stopReason: "stop",
+      toolCallCount: 0,
+    }),
 };
 
 interface Rig {
@@ -159,45 +162,14 @@ interface KeepWindow {
 async function createRig(keepRecentTokens: number, extras: SessionExtras = {}): Promise<Rig> {
   const keep = extras.keepWindow ?? { value: keepRecentTokens };
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-anthropic-persona-"));
-  const sidecar = join(dir, "background-compaction.json");
-  await writeFile(
-    sidecar,
-    JSON.stringify({
-      enabled: true,
-      text: true,
-      anthropicNative: true,
-      prepareAt: 0.99,
-      hysteresis: 0,
-      reserveTokens: 0,
-      retryBaseMs: 0,
-      cooldownMs: 0,
-      timeoutMs: 20_000,
-      maxOutputTokens: 1_000,
-    }),
-  );
+  const sidecar = await writeLaneSidecar(dir);
   const foreground = recordingFetch((index) =>
     response({ type: "text", text: `PERSONA-ACK-${index} ${PADDING}` }, "end_turn"),
   );
   const lane = recordingFetch(() => response(BLOCK, "compaction"));
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
-  runtime.registerProvider("anthropic", {
-    api: "anthropic-messages",
-    apiKey: OAUTH_KEY,
-    models: [MODEL],
-    streamSimple: () => {
-      throw new Error("unwrapped provider stream used");
-    },
-  });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: keep.value, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  const runtime = await createOfflineModelRuntime();
+  registerSealedAnthropic(runtime, OAUTH_KEY, [MODEL]);
+  const settings = quietCompactionSettings(keep.value);
   const persona = (pi: ExtensionAPI): void => {
     pi.on("before_agent_start", () => ({
       message: { customType: PERSONA_TYPE, content: PERSONA_TEXT, display: false },
@@ -215,43 +187,28 @@ async function createRig(keepRecentTokens: number, extras: SessionExtras = {}): 
   };
   const compaction = (pi: ExtensionAPI): void => {
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: keep.value, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => [sidecar],
         createTextSummarizer: () => textSummarizer,
         anthropic: {
-          readMode: async () => "server-side",
+          readMode: () => Promise.resolve("server-side"),
           fetch: lane.fetch,
           capture: { fetch: foreground.fetch },
         },
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [persona, compaction],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model: MODEL,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [persona, compaction],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,

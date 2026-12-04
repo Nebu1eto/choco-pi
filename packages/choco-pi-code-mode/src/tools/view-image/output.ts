@@ -41,7 +41,7 @@ function imageContentFromJson(json: string): ViewImageContent | undefined {
   const imageUrl = parsed.image_url;
   const detail = parsed.detail;
   if (!isStringValue(imageUrl) || (detail !== "high" && detail !== "original")) return undefined;
-  const match = imageUrl.match(/^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/);
+  const match = /^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/.exec(imageUrl);
   return match ? { type: "image", mimeType: match[1]!, data: match[2]!, detail } : undefined;
 }
 

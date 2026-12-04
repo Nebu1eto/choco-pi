@@ -60,78 +60,108 @@ function field(key: string, value: string | number | boolean | undefined): strin
   return `${key}=${isString(value) ? JSON.stringify(safeText(value)) : String(value)}`;
 }
 
-function eventFields(event: CodexDiagnosticsEvent): Array<string | undefined> {
-  if (event.type === "native-steering")
-    return [
-      field("event", event.type),
-      field("phase", event.phase),
-      field("failure", event.failure?.category),
-      field("code", event.failure?.code),
-      field("status", event.failure?.status),
-    ];
-  if (event.type === "request")
-    return [
-      field("event", event.type),
-      field("lane", event.lane),
-      field("transport", event.transport),
-      field("attempt", event.attempt),
-      field(
-        "socket",
-        event.socketReused === undefined ? undefined : event.socketReused ? "reused" : "new",
-      ),
-      field("continuation", event.continuation),
-      field("canonical_history", event.canonicalHistory),
-      field("native_steering", event.nativeSteering),
-      field("previous_response_id", event.previousResponseId),
-      field("full_input_items", event.fullInputItems),
-      field("sent_input_items", event.sentInputItems),
-      field("model", event.model),
-      field("compaction_source", event.compaction?.inputSource),
-      field("compaction_replay", event.compaction?.canonicalReplay),
-      field("checkpoint_reused", event.compaction?.checkpointReused),
-      field("checkpoint_model", event.compaction?.checkpointModel),
-      field("rewritten_tool_outputs", event.compaction?.rewrittenToolOutputs),
-    ];
-  if (event.type === "usage") {
-    const totalInput = event.inputTokens + event.cachedInputTokens + event.cacheWriteInputTokens;
-    return [
-      field("event", event.type),
-      field("lane", event.lane),
-      field("transport", event.transport),
-      field("input_tokens", totalInput),
-      field("cache_read", event.cachedInputTokens),
-      field("cache_write", event.cacheWriteInputTokens),
-      field("output_tokens", event.outputTokens),
-    ];
-  }
-  if (event.type === "retry")
-    return [
-      field("event", event.type),
-      field("lane", event.lane),
-      field("transport", event.transport),
-      field("attempt", event.attempt),
-      field("delay_ms", event.delayMs),
-      field("failure", event.failure.category),
-      field("code", event.failure.code),
-      field("status", event.failure.status),
-    ];
-  if (event.type === "fallback")
-    return [
-      field("event", event.type),
-      field("lane", event.lane),
-      field("from", event.from),
-      field("to", event.to),
-      field("reason", event.reason),
-    ];
-  if (event.type === "failure")
-    return [
-      field("event", event.type),
-      field("lane", event.lane),
-      field("transport", event.transport),
-      field("failure", event.failure.category),
-      field("code", event.failure.code),
-      field("status", event.failure.status),
-    ];
+type DiagnosticsEventOf<Type extends CodexDiagnosticsEvent["type"]> = Extract<
+  CodexDiagnosticsEvent,
+  { type: Type }
+>;
+
+type EventFields = Array<string | undefined>;
+
+function eventFields(event: CodexDiagnosticsEvent): EventFields {
+  if (event.type === "native-steering") return nativeSteeringFields(event);
+  if (event.type === "request") return requestFields(event);
+  if (event.type === "usage") return usageFields(event);
+  if (event.type === "retry") return retryFields(event);
+  if (event.type === "fallback") return fallbackFields(event);
+  if (event.type === "failure") return failureFields(event);
+  return prewarmReadyFields(event);
+}
+
+function socketLabel(socketReused: boolean | undefined): string | undefined {
+  if (socketReused === undefined) return undefined;
+  return socketReused ? "reused" : "new";
+}
+
+function nativeSteeringFields(event: DiagnosticsEventOf<"native-steering">): EventFields {
+  return [
+    field("event", event.type),
+    field("phase", event.phase),
+    field("failure", event.failure?.category),
+    field("code", event.failure?.code),
+    field("status", event.failure?.status),
+  ];
+}
+
+function requestFields(event: DiagnosticsEventOf<"request">): EventFields {
+  return [
+    field("event", event.type),
+    field("lane", event.lane),
+    field("transport", event.transport),
+    field("attempt", event.attempt),
+    field("socket", socketLabel(event.socketReused)),
+    field("continuation", event.continuation),
+    field("canonical_history", event.canonicalHistory),
+    field("native_steering", event.nativeSteering),
+    field("previous_response_id", event.previousResponseId),
+    field("full_input_items", event.fullInputItems),
+    field("sent_input_items", event.sentInputItems),
+    field("model", event.model),
+    field("compaction_source", event.compaction?.inputSource),
+    field("compaction_replay", event.compaction?.canonicalReplay),
+    field("checkpoint_reused", event.compaction?.checkpointReused),
+    field("checkpoint_model", event.compaction?.checkpointModel),
+    field("rewritten_tool_outputs", event.compaction?.rewrittenToolOutputs),
+  ];
+}
+
+function usageFields(event: DiagnosticsEventOf<"usage">): EventFields {
+  const totalInput = event.inputTokens + event.cachedInputTokens + event.cacheWriteInputTokens;
+  return [
+    field("event", event.type),
+    field("lane", event.lane),
+    field("transport", event.transport),
+    field("input_tokens", totalInput),
+    field("cache_read", event.cachedInputTokens),
+    field("cache_write", event.cacheWriteInputTokens),
+    field("output_tokens", event.outputTokens),
+  ];
+}
+
+function retryFields(event: DiagnosticsEventOf<"retry">): EventFields {
+  return [
+    field("event", event.type),
+    field("lane", event.lane),
+    field("transport", event.transport),
+    field("attempt", event.attempt),
+    field("delay_ms", event.delayMs),
+    field("failure", event.failure.category),
+    field("code", event.failure.code),
+    field("status", event.failure.status),
+  ];
+}
+
+function fallbackFields(event: DiagnosticsEventOf<"fallback">): EventFields {
+  return [
+    field("event", event.type),
+    field("lane", event.lane),
+    field("from", event.from),
+    field("to", event.to),
+    field("reason", event.reason),
+  ];
+}
+
+function failureFields(event: DiagnosticsEventOf<"failure">): EventFields {
+  return [
+    field("event", event.type),
+    field("lane", event.lane),
+    field("transport", event.transport),
+    field("failure", event.failure.category),
+    field("code", event.failure.code),
+    field("status", event.failure.status),
+  ];
+}
+
+function prewarmReadyFields(event: DiagnosticsEventOf<"prewarm-ready">): EventFields {
   return [
     field("event", event.type),
     field("transport", event.transport),
@@ -191,10 +221,10 @@ export async function createCodexDiagnosticsLog(options: {
       if (failed) return;
       pending = pending
         .then(() => handle.appendFile(formatEvent(event), "utf8"))
-        .catch((error) => {
+        .catch((cause: unknown) => {
           failed = true;
           try {
-            options.onError(error);
+            options.onError(cause);
           } catch {}
         });
     },

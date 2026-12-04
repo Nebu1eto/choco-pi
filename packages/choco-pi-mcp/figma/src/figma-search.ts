@@ -1,4 +1,10 @@
-import { asFigmaRecord, isStringValue, type FigmaRecord, type FigmaValue } from "./figma-values.ts";
+import {
+  asFigmaRecord,
+  figmaString,
+  isStringValue,
+  type FigmaRecord,
+  type FigmaValue,
+} from "./figma-values.ts";
 
 export interface FigmaFindNodesOptions {
   query: string;
@@ -65,119 +71,140 @@ export function findNodesByText(
   return findNodes(node, normalizeOptions(options), "text");
 }
 
+interface VisitedNode {
+  record: FigmaRecord;
+  name: string;
+  type: string;
+  path: string;
+  visible: boolean;
+  parent: FigmaNodeSearchMatch["parent"];
+}
+
+class NodeSearch {
+  readonly matches: FigmaNodeSearchMatch[] = [];
+  readonly truncatedReasons: string[] = [];
+  skippedInstances = 0;
+  private skippedHidden = 0;
+  private skippedVectors = 0;
+  private readonly options: NormalizedSearchOptions;
+  private readonly matchType: "name" | "text";
+
+  constructor(options: NormalizedSearchOptions, matchType: "name" | "text") {
+    this.options = options;
+    this.matchType = matchType;
+  }
+
+  private addReasonOnce(marker: string, reason: string): void {
+    if (!this.truncatedReasons.some((existing) => existing.includes(marker))) {
+      this.truncatedReasons.push(reason);
+    }
+  }
+
+  visit(node: FigmaValue, level: number, path: string, parent?: FigmaNodeSearchMatch["parent"]) {
+    const record = asFigmaRecord(node);
+    if (!Object.keys(record).length) return;
+    const visible = record.visible !== false;
+    if (!this.options.includeHidden && !visible) {
+      this.skippedHidden += 1;
+      return;
+    }
+    const type = figmaString(record.type ?? "UNKNOWN");
+    if (VECTOR_TYPES.has(type) && !this.options.includeVectors && level > 0) {
+      this.skippedVectors += 1;
+      return;
+    }
+    const name = figmaString(record.name ?? "Unnamed node");
+    const nextPath = path ? `${path} > ${name}` : name;
+    this.considerMatch({ record, name, type, path: nextPath, visible, parent });
+    this.descend(record, type, level, nextPath);
+  }
+
+  private considerMatch(node: VisitedNode): void {
+    const { record, name, type } = node;
+    const candidate = this.matchType === "name" ? name : (normalizeText(record.characters) ?? "");
+    if (!candidate || !isMatch(candidate, this.options)) return;
+    if (this.matches.length >= this.options.maxResults) {
+      this.addReasonOnce(
+        "max_results",
+        `Reached max_results ${this.options.maxResults}; additional matches were omitted.`,
+      );
+      return;
+    }
+    this.matches.push({
+      id: stringValue(record.id),
+      name,
+      type,
+      path: node.path,
+      visible: node.visible,
+      text: this.matchType === "text" ? candidate : normalizeText(record.characters),
+      parent: node.parent,
+      roleHint: roleHint(name, candidate, type),
+    });
+  }
+
+  private descend(record: FigmaRecord, type: string, level: number, path: string): void {
+    if (level >= this.options.depth) {
+      if (getChildren(record).length) {
+        this.addReasonOnce(
+          "depth limit",
+          `Reached depth limit ${this.options.depth}; deeper descendants were not searched.`,
+        );
+      }
+      return;
+    }
+    const collapsed = type === "INSTANCE" && !this.options.includeComponentInternals && level > 0;
+    if (collapsed) this.skippedInstances += 1;
+    for (const child of getChildren(record)) {
+      if (collapsed && asFigmaRecord(child).type !== "TEXT") continue;
+      this.visit(child, level + 1, path, compactParent(record, path));
+    }
+  }
+
+  noteSkippedNodes(): void {
+    if (this.skippedHidden)
+      this.truncatedReasons.push(
+        `Skipped ${this.skippedHidden} hidden node(s). Set include_hidden=true to include them.`,
+      );
+    if (this.skippedVectors)
+      this.truncatedReasons.push(
+        `Skipped ${this.skippedVectors} vector/icon node(s). Set include_vectors=true to include them.`,
+      );
+    if (this.skippedInstances)
+      this.truncatedReasons.push(
+        `Collapsed ${this.skippedInstances} component instance subtree/subtrees. Set include_component_internals=true for internals.`,
+      );
+  }
+}
+
+function searchNextSteps(search: NodeSearch, options: NormalizedSearchOptions): string[] {
+  const reasons = search.truncatedReasons;
+  const nextSteps = new Set<string>();
+  if (!search.matches.length)
+    nextSteps.add(
+      "Try a broader query, disable exact matching, or search visible text instead of names.",
+    );
+  if (reasons.some((reason) => reason.includes("max_results")))
+    nextSteps.add("Raise max_results or narrow the search with node_id/depth.");
+  if (reasons.some((reason) => reason.includes("depth limit")) && options.depth < MAX_DEPTH)
+    nextSteps.add(
+      `Increase depth to ${options.depth + 1} or search within a more specific node_id.`,
+    );
+  if (search.skippedInstances)
+    nextSteps.add(
+      "Set include_component_internals=true only for a focused component instance if internal layer matches matter.",
+    );
+  return [...nextSteps];
+}
+
 function findNodes(
   root: FigmaValue,
   options: NormalizedSearchOptions,
   matchType: "name" | "text",
 ): FigmaNodeSearchResult {
-  const matches: FigmaNodeSearchMatch[] = [];
-  const truncatedReasons: string[] = [];
-  let visited = 0;
-  let skippedHidden = 0;
-  let skippedVectors = 0;
-  let skippedInstances = 0;
-
-  function visit(
-    node: FigmaValue,
-    level: number,
-    path: string,
-    parent?: FigmaNodeSearchMatch["parent"],
-  ): void {
-    const record = asFigmaRecord(node);
-    if (!Object.keys(record).length) return;
-    const visible = record.visible !== false;
-    if (!options.includeHidden && !visible) {
-      skippedHidden += 1;
-      return;
-    }
-    const type = String(record.type ?? "UNKNOWN");
-    const isVector = VECTOR_TYPES.has(type);
-    if (isVector && !options.includeVectors && level > 0) {
-      skippedVectors += 1;
-      return;
-    }
-    const name = String(record.name ?? "Unnamed node");
-    const nextPath = path ? `${path} > ${name}` : name;
-    visited += 1;
-
-    const candidate = matchType === "name" ? name : (normalizeText(record.characters) ?? "");
-    if (candidate && isMatch(candidate, options)) {
-      if (matches.length < options.maxResults) {
-        matches.push({
-          id: stringValue(record.id),
-          name,
-          type,
-          path: nextPath,
-          visible,
-          text: matchType === "text" ? candidate : normalizeText(record.characters),
-          parent,
-          roleHint: roleHint(name, candidate, type),
-        });
-      } else if (!truncatedReasons.some((reason) => reason.includes("max_results"))) {
-        truncatedReasons.push(
-          `Reached max_results ${options.maxResults}; additional matches were omitted.`,
-        );
-      }
-    }
-
-    if (level >= options.depth) {
-      if (
-        getChildren(record).length &&
-        !truncatedReasons.some((reason) => reason.includes("depth limit"))
-      ) {
-        truncatedReasons.push(
-          `Reached depth limit ${options.depth}; deeper descendants were not searched.`,
-        );
-      }
-      return;
-    }
-    if (type === "INSTANCE" && !options.includeComponentInternals && level > 0) {
-      skippedInstances += 1;
-      for (const child of getChildren(record)) {
-        const childRecord = asFigmaRecord(child);
-        if (childRecord.type === "TEXT")
-          visit(child, level + 1, nextPath, compactParent(record, nextPath));
-      }
-      return;
-    }
-    for (const child of getChildren(record))
-      visit(child, level + 1, nextPath, compactParent(record, nextPath));
-  }
-
-  visit(root, 0, "");
-
-  if (skippedHidden)
-    truncatedReasons.push(
-      `Skipped ${skippedHidden} hidden node(s). Set include_hidden=true to include them.`,
-    );
-  if (skippedVectors)
-    truncatedReasons.push(
-      `Skipped ${skippedVectors} vector/icon node(s). Set include_vectors=true to include them.`,
-    );
-  if (skippedInstances)
-    truncatedReasons.push(
-      `Collapsed ${skippedInstances} component instance subtree/subtrees. Set include_component_internals=true for internals.`,
-    );
-
-  const nextSteps = new Set<string>();
-  if (!matches.length)
-    nextSteps.add(
-      "Try a broader query, disable exact matching, or search visible text instead of names.",
-    );
-  if (truncatedReasons.some((reason) => reason.includes("max_results")))
-    nextSteps.add("Raise max_results or narrow the search with node_id/depth.");
-  if (
-    truncatedReasons.some((reason) => reason.includes("depth limit")) &&
-    options.depth < MAX_DEPTH
-  )
-    nextSteps.add(
-      `Increase depth to ${options.depth + 1} or search within a more specific node_id.`,
-    );
-  if (skippedInstances)
-    nextSteps.add(
-      "Set include_component_internals=true only for a focused component instance if internal layer matches matter.",
-    );
-
+  const search = new NodeSearch(options, matchType);
+  search.visit(root, 0, "");
+  search.noteSkippedNodes();
+  const { matches, truncatedReasons } = search;
   return {
     query: options.query,
     matchType,
@@ -187,7 +214,7 @@ function findNodes(
         truncatedReasons.some((reason) => !reason.startsWith("Skipped")) ||
         matches.length >= options.maxResults,
       truncatedReasons: uniqueStrings(truncatedReasons),
-      nextSteps: [...nextSteps],
+      nextSteps: searchNextSteps(search, options),
     },
   };
 }
@@ -214,8 +241,8 @@ function isMatch(candidate: string, options: NormalizedSearchOptions): boolean {
 function compactParent(record: FigmaRecord, path: string): FigmaNodeSearchMatch["parent"] {
   return {
     id: stringValue(record.id),
-    name: String(record.name ?? "Unnamed node"),
-    type: String(record.type ?? "UNKNOWN"),
+    name: figmaString(record.name ?? "Unnamed node"),
+    type: figmaString(record.type ?? "UNKNOWN"),
     path,
   };
 }
@@ -225,7 +252,7 @@ function roleHint(name: string, text: string, type: string): string | undefined 
   if (/button|submit|save|continue|cancel|next|back/.test(haystack)) return "button";
   if (/input|field|placeholder|select|dropdown/.test(haystack)) return "form-control";
   if (/modal|dialog/.test(haystack)) return "dialog";
-  if (/icon/.test(haystack) || VECTOR_TYPES.has(type)) return "icon";
+  if (haystack.includes("icon") || VECTOR_TYPES.has(type)) return "icon";
   if (/title|heading|header/.test(haystack)) return "heading";
   return undefined;
 }

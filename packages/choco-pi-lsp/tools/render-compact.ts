@@ -1,5 +1,6 @@
-import type { ProtocolDictionary } from "./runtime-values.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { isRuntimeString } from "./runtime-values.ts";
+import { isObjectRecord, type LspDictionaryValue } from "../clients/runtime-guards.ts";
 
 import { Text } from "../clients/deps/pi-tui.ts";
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
@@ -12,10 +13,14 @@ export interface CompactResultLike<D = unknown> {
 
 export interface CompactSummaryInput<D = unknown> {
   details: D | undefined;
-  args: ProtocolDictionary;
+  args: CompactToolArgs;
   isError: boolean;
   text: string;
   lineCount: number;
+}
+
+export interface CompactToolArgs {
+  readonly [name: string]: LspDictionaryValue;
 }
 
 export type CompactSummarizer<D = unknown> = (input: CompactSummaryInput<D>) => string;
@@ -41,7 +46,7 @@ export function fullTextOf(result: CompactResultLike): string {
 
 export function selectCompactText<D = unknown>(
   result: CompactResultLike<D>,
-  args: ProtocolDictionary,
+  args: CompactToolArgs,
   expanded: boolean,
   summarize: CompactSummarizer<D>,
 ): CompactTextSelection {
@@ -87,9 +92,8 @@ export function compactRenderResult<D = unknown>(summarize: CompactSummarizer<D>
       context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
     const { text, style } = selectCompactText(
       result,
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      (context.args ?? {}) as ProtocolDictionary,
-      options.expanded === true,
+      isObjectRecord(context.args) ? context.args : {},
+      options.expanded,
       summarize,
     );
     component.setText(paintCompact(style, text, theme));
@@ -97,7 +101,7 @@ export function compactRenderResult<D = unknown>(summarize: CompactSummarizer<D>
   };
 }
 
-export function baseName<T>(p: T): string {
+export function baseName(p: HostValue): string {
   if (!isRuntimeString(p) || p.length === 0) return "";
   const parts = p.split(/[\\/]/);
   return parts[parts.length - 1] || p;

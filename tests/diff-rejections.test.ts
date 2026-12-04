@@ -1,28 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
 import type { Component, OverlayHandle } from "@earendil-works/pi-tui";
 import { Container, HStack, ScrollView, VStack, visibleWidth } from "@earendil-works/pi-tui";
 import type { DiffSource } from "../profile/extensions/lib/changes/git/model.ts";
 import type { RecordsRead, RecordsReader } from "../profile/extensions/lib/changes/findings.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
-import {
-  registerDiffPane,
-  type DiffPaneDependencies,
-} from "../profile/extensions/diff/ui/controller.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { makeExtensionCommandContext, makeExtensionUIContext } from "./helpers/host-fixtures.ts";
+import { type DiffPaneDependencies } from "../profile/extensions/diff/ui/controller.ts";
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
 import type { PrefsIo } from "../profile/extensions/diff/ui/prefs.ts";
 import { ChangesView } from "../profile/extensions/lib/changes/view/changes-view.ts";
 import type { PaneStyler } from "../profile/extensions/lib/changes/view/rows.ts";
 import type { FileBody } from "../profile/extensions/lib/changes/git/model.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import {
   FakeClock,
   FakeStore,
@@ -33,6 +23,7 @@ import {
   renderPlain,
   snapshot,
   textBody,
+  loadDiffPane,
 } from "./diff-actions-fakes.ts";
 
 const STALE =
@@ -41,7 +32,7 @@ const STALE =
 function watchRejections(t: { after(fn: () => void): void }) {
   const seen: string[] = [];
   const listener = (reason: RuntimeValue) => {
-    seen.push(reason instanceof Error ? reason.message : String(reason));
+    seen.push(errorMessage(reason));
   };
   process.on("unhandledRejection", listener);
   t.after(() => {
@@ -76,9 +67,10 @@ class BreakableTui extends FakeTui {
 class SessionStore extends FakeStore {
   reads = 0;
   sourceError: Error | undefined;
-  override async refreshNow(): Promise<void> {
+  override refreshNow(): Promise<void> {
     this.reads += 1;
     this.ready(this.reads, [file("a.ts")], { kind: "session" });
+    return Promise.resolve();
   }
   override setSource(source: DiffSource): void {
     if (this.sourceError) throw this.sourceError;
@@ -86,12 +78,7 @@ class SessionStore extends FakeStore {
   }
 }
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-
-function setup(overrides: Partial<DiffPaneDependencies> = {}) {
-  const handlers = new Map<string, Handler[]>();
-  const bus = new Map<string, Array<(data: RuntimeValue) => void>>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
+async function setup(overrides: Partial<DiffPaneDependencies> = {}) {
   const notices: string[] = [];
   const stores: SessionStore[] = [];
   const editor = { text: "" };
@@ -102,38 +89,20 @@ function setup(overrides: Partial<DiffPaneDependencies> = {}) {
     { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
   ]);
   const tui = new BreakableTui(root);
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    events: {
-      on: (channel: string, handler: (data: RuntimeValue) => void) => {
-        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
-        return () => {};
-      },
-      emit: (channel: string, data: RuntimeValue) => {
-        for (const handler of bus.get(channel) ?? []) handler(data);
-      },
-    },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: () => {},
-  };
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
+  const ctx = makeExtensionCommandContext({
     mode: "tui",
     hasUI: true,
     cwd: "/repo",
-    ui: {
+    ui: makeExtensionUIContext({
       notify: (message: string) => notices.push(message),
       getEditorText: () => editor.text,
       setEditorText: (text: string) => {
         editor.text = text;
       },
-    },
+    }),
   });
-  const prefsIo: PrefsIo = { read: async () => undefined, write: async () => {} };
-  const probe = registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), {
+  const prefsIo: PrefsIo = { read: () => Promise.resolve(undefined), write: async () => {} };
+  const { probe, fixture } = await loadDiffPane({
     createStore: () => {
       const store = new SessionStore(undefined);
       stores.push(store);
@@ -149,12 +118,10 @@ function setup(overrides: Partial<DiffPaneDependencies> = {}) {
     ...overrides,
   });
   const fire = async (event: string, payload: RuntimeValue = {}) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    await fixture.emit(event, payload, ctx);
   };
   const run = async (args = "") => {
-    const command = commands.get("diff");
-    assert.ok(command);
-    await command.handler(args, ctx);
+    await fixture.command("diff").handler(args, ctx);
   };
   const store = () => {
     const value = stores[0];
@@ -169,7 +136,7 @@ function setup(overrides: Partial<DiffPaneDependencies> = {}) {
   return {
     fire,
     run,
-    fakePi,
+    fakePi: fixture.pi,
     tui,
     root,
     store,
@@ -198,7 +165,7 @@ function restoreLayout(tui: FakeTui, root: VStack): void {
 
 test("automatic opening that throws turns itself off for the session, says so once, and /diff still opens the pane", async (t) => {
   const noRejections = watchRejections(t);
-  const h = setup();
+  const h = await setup();
   await h.fire("session_start", { reason: "startup" });
   breakLayout(h.tui, new Error("layout moved"));
   await h.fire("tool_execution_end", { toolName: "edit" });
@@ -235,7 +202,7 @@ test("a stale context during automatic opening is silent and stops the checks", 
   const noRejections = watchRejections(t);
   let stale = false;
   let tui: FakeTui | undefined;
-  const h = setup({
+  const h = await setup({
     probe: () => {
       if (stale) throw new Error(STALE);
       return tui;
@@ -296,12 +263,15 @@ function reviewListing(path: string): RecordsRead {
 test("a review-record read that throws keeps the pane and shows a read error; the next refresh reads it", async (t) => {
   const noRejections = watchRejections(t);
   let scratchFails = true;
-  let rejectWith: { value: RuntimeValue } | undefined;
-  const reader: RecordsReader = async () => {
-    if (rejectWith) throw rejectWith.value;
-    return reviewListing("a.ts");
+  let rejectWith: { value: unknown } | undefined;
+  const reader: RecordsReader = () => {
+    const rejection = rejectWith;
+    return new Promise((resolve) => {
+      if (rejection) throw rejection.value;
+      resolve(reviewListing("a.ts"));
+    });
   };
-  const h = setup({
+  const h = await setup({
     scratchDir: () => {
       if (scratchFails) throw new Error("no scratch directory");
       return "/scratch";
@@ -332,9 +302,9 @@ test("a review-record read that throws keeps the pane and shows a read error; th
 test("a change-time scan that throws keeps the last findings and shows a read error", async (t) => {
   const noRejections = watchRejections(t);
   let statFails = false;
-  const h = setup({
+  const h = await setup({
     scratchDir: () => "/scratch",
-    readRecords: async () => reviewListing("a.ts"),
+    readRecords: () => Promise.resolve(reviewListing("a.ts")),
     fileChangedAt: (path) => {
       if (statFails) throw new Error(`cannot stat ${path}`);
       return Promise.resolve(1);
@@ -388,7 +358,7 @@ test("a redraw that throws while the notes file loads is reported, and the notes
     },
     write: async () => {},
   };
-  const h = setup({ notesIo, notesFile: () => "/scratch/notes.json" });
+  const h = await setup({ notesIo, notesFile: () => "/scratch/notes.json" });
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
   h.tui.renderError = new Error("render broke");
@@ -406,7 +376,7 @@ test("a redraw that throws while the notes file loads is reported, and the notes
 
 test("a key action that fails shows the failure in the pane and the key works again", async (t) => {
   const noRejections = watchRejections(t);
-  const h = setup();
+  const h = await setup();
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
   h.store().sourceError = new Error("source broke");
@@ -450,7 +420,11 @@ test("a key action that fails shows the failure in the pane and the key works ag
 
 test("a body load that rejects oddly or a redraw that throws while showing it stays inside the view", async (t) => {
   const noRejections = watchRejections(t);
-  let next: () => Promise<{ revision: number; body: FileBody }> = () => Promise.reject(undefined);
+  const oddReason: unknown = undefined;
+  let next: () => Promise<{ revision: number; body: FileBody }> = () =>
+    new Promise(() => {
+      throw oddReason;
+    });
   let renderError: Error | undefined;
   const view = new ChangesView({
     store: { loadFile: () => next() },
@@ -470,7 +444,9 @@ test("a body load that rejects oddly or a redraw that throws while showing it st
       isFocusKey: () => false,
     },
   });
-  t.after(() => view.dispose());
+  t.after(() => {
+    view.dispose();
+  });
   view.setState({ kind: "ready", snapshot: snapshot(1, [file("a.ts")]), refreshing: false });
   view.handleKey("\r");
   await noRejections("non-Error rejection");
@@ -478,7 +454,7 @@ test("a body load that rejects oddly or a redraw that throws while showing it st
   assert.match(view.renderBody(80, true).join("\n"), /undefined/u);
 
   const body = textBody("a.ts", [hunk("h-a", 1, [" keep", "+added"])]);
-  next = async () => ({ revision: 2, body });
+  next = () => Promise.resolve({ revision: 2, body });
   renderError = new Error("render broke");
   view.setState({ kind: "ready", snapshot: snapshot(2, [file("a.ts")]), refreshing: false });
   view.renderBody(80, true);
@@ -486,7 +462,7 @@ test("a body load that rejects oddly or a redraw that throws while showing it st
   renderError = undefined;
   assert.match(view.message?.text ?? "", /Cannot show a\.ts: render broke/u);
 
-  next = async () => ({ revision: 3, body });
+  next = () => Promise.resolve({ revision: 3, body });
   view.setState({ kind: "ready", snapshot: snapshot(3, [file("a.ts")]), refreshing: false });
   view.renderBody(80, true);
   await noRejections("recovered");
@@ -515,7 +491,7 @@ test("a view render that throws (a host-supplied styler) closes the pane once, r
       return text;
     },
   };
-  const h = setup({ styler: () => styler });
+  const h = await setup({ styler: () => styler });
   await h.fire("session_start", { reason: "startup" });
   await h.run("");
   const pane = dockedPane(h.root);
@@ -555,12 +531,12 @@ test("a view render that throws (a host-supplied styler) closes the pane once, r
 
 test("a key that throws in the pane is shown on its line and focus returns to the editor", async (t) => {
   const noRejections = watchRejections(t);
-  const h = setup();
+  const h = await setup();
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   assert.notEqual(h.tui.focused, h.tui.editor);
   const body = h.tui.focused;
-  assert.ok(body?.handleInput);
+  assert.ok(body?.handleInput !== undefined);
   h.tui.renderError = new Error("render request broke");
   assert.doesNotThrow(() => body.handleInput?.("j"));
   h.tui.renderError = undefined;

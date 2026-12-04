@@ -1,4 +1,9 @@
-import { isBoolean, isFunction, type LspBoundaryValue } from "./runtime-guards.ts";
+import {
+  isBoolean,
+  isFunction,
+  readObjectProperty,
+  type LspBoundaryValue,
+} from "./runtime-guards.ts";
 import { logExtension } from "./extension-log.ts";
 import { recordDegradation } from "./degradation-ledger.ts";
 
@@ -22,13 +27,10 @@ function latchProjectTrustState(next: ProjectTrustState): void {
 
 export function readProjectTrustFromContext(ctx: LspBoundaryValue): ProjectTrustState {
   try {
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const accessor = (ctx as { isProjectTrusted?: unknown } | null | undefined)?.isProjectTrusted;
-
+    const accessor = readObjectProperty(ctx, "isProjectTrusted");
     if (!isFunction(accessor)) return "unknown";
 
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const trusted = (accessor as () => LspBoundaryValue).call(ctx);
+    const trusted = accessor.call(ctx);
 
     if (!isBoolean(trusted)) return "unknown";
     return trusted ? "trusted" : "untrusted";

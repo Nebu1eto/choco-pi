@@ -45,69 +45,82 @@ const DEFAULT_MAX_MATCHES = 40;
 const DEFAULT_MAX_FILES = 1500;
 const DEFAULT_MAX_FILE_BYTES = 300_000;
 
-export async function findCodeConnectMapping(
-  options: CodeConnectScanOptions,
-): Promise<CodeConnectScanResult> {
-  const rootDir = resolveRoot(options.cwd, options.rootDir);
-  const maxMatches = clampInteger(options.maxMatches ?? DEFAULT_MAX_MATCHES, 1, 200);
-  const maxFiles = clampInteger(options.maxFiles ?? DEFAULT_MAX_FILES, 1, 10_000);
-  const maxFileBytes = clampInteger(
-    options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
-    1_000,
-    2_000_000,
-  );
-  const normalizedNodeId = options.nodeId?.replace(/-/g, ":");
-  const urlNodeId = normalizedNodeId?.replace(/:/g, "-");
-  const matches: CodeConnectMatch[] = [];
-  const truncatedReasons: string[] = [];
-  let filesSeen = 0;
+function isScannedDirectory(name: string): boolean {
+  if (IGNORE_DIRS.has(name)) return false;
+  return !name.startsWith(".") || name.startsWith(".figma");
+}
 
-  async function scanDir(dir: string): Promise<void> {
-    if (filesSeen >= maxFiles || matches.length >= maxMatches) return;
+class CodeConnectScan {
+  readonly matches: CodeConnectMatch[] = [];
+  readonly truncatedReasons: string[] = [];
+  private filesSeen = 0;
+  private readonly options: CodeConnectScanOptions;
+  private readonly rootDir: string;
+  private readonly maxMatches: number;
+  private readonly maxFiles: number;
+  private readonly maxFileBytes: number;
+  private readonly normalizedNodeId: string | undefined;
+  private readonly urlNodeId: string | undefined;
+
+  constructor(options: CodeConnectScanOptions, rootDir: string) {
+    this.options = options;
+    this.rootDir = rootDir;
+    this.maxMatches = clampInteger(options.maxMatches ?? DEFAULT_MAX_MATCHES, 1, 200);
+    this.maxFiles = clampInteger(options.maxFiles ?? DEFAULT_MAX_FILES, 1, 10_000);
+    this.maxFileBytes = clampInteger(
+      options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES,
+      1_000,
+      2_000_000,
+    );
+    this.normalizedNodeId = options.nodeId?.replace(/-/g, ":");
+    this.urlNodeId = this.normalizedNodeId?.replace(/:/g, "-");
+  }
+
+  async scanDir(dir: string): Promise<void> {
+    if (this.filesSeen >= this.maxFiles || this.matches.length >= this.maxMatches) return;
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (
-          IGNORE_DIRS.has(entry.name) ||
-          (entry.name.startsWith(".") && !entry.name.startsWith(".figma"))
-        )
-          continue;
-        await scanDir(join(dir, entry.name));
+        if (isScannedDirectory(entry.name)) await this.scanDir(join(dir, entry.name));
         continue;
       }
       if (!entry.isFile() || !isLikelySource(entry.name)) continue;
-      filesSeen += 1;
-      if (filesSeen > maxFiles) {
-        truncatedReasons.push(`Scanned file cap ${maxFiles} reached.`);
-        return;
-      }
-      const filePath = join(dir, entry.name);
-      const info = await stat(filePath);
-      if (info.size > maxFileBytes) continue;
-      await scanFile(filePath);
-      if (matches.length >= maxMatches) {
-        truncatedReasons.push(
-          `Reached max_matches ${maxMatches}; additional matches were omitted.`,
-        );
-        return;
-      }
+      const keepScanning = await this.scanSourceFile(join(dir, entry.name));
+      if (!keepScanning) return;
     }
   }
 
-  async function scanFile(filePath: string): Promise<void> {
+  private async scanSourceFile(filePath: string): Promise<boolean> {
+    this.filesSeen += 1;
+    if (this.filesSeen > this.maxFiles) {
+      this.truncatedReasons.push(`Scanned file cap ${this.maxFiles} reached.`);
+      return false;
+    }
+    const info = await stat(filePath);
+    if (info.size > this.maxFileBytes) return true;
+    await this.scanFile(filePath);
+    if (this.matches.length < this.maxMatches) return true;
+    this.truncatedReasons.push(
+      `Reached max_matches ${this.maxMatches}; additional matches were omitted.`,
+    );
+    return false;
+  }
+
+  private async scanFile(filePath: string): Promise<void> {
     const text = await readFile(filePath, "utf8");
     const lines = text.split(/\r?\n/);
     lines.forEach((line, index) => {
-      for (const kind of classify(
+      const kinds = classify(
         line,
         filePath,
-        options.fileKey,
-        normalizedNodeId,
-        urlNodeId,
-        options.componentKey,
-      )) {
-        if (matches.length < maxMatches)
-          matches.push({
-            path: relative(rootDir, filePath),
+        this.options.fileKey,
+        this.normalizedNodeId,
+        this.urlNodeId,
+        this.options.componentKey,
+      );
+      for (const kind of kinds) {
+        if (this.matches.length < this.maxMatches)
+          this.matches.push({
+            path: relative(this.rootDir, filePath),
             line: index + 1,
             kind,
             preview: line.trim().slice(0, 240),
@@ -115,8 +128,15 @@ export async function findCodeConnectMapping(
       }
     });
   }
+}
 
-  await scanDir(rootDir);
+export async function findCodeConnectMapping(
+  options: CodeConnectScanOptions,
+): Promise<CodeConnectScanResult> {
+  const rootDir = resolveRoot(options.cwd, options.rootDir);
+  const scan = new CodeConnectScan(options, rootDir);
+  await scan.scanDir(rootDir);
+  const { matches, truncatedReasons } = scan;
   const nextSteps = matches.length
     ? ["Open matched files to inspect local component props and implementation conventions."]
     : [
@@ -148,8 +168,8 @@ function classify(
   if (/figma\.connect\s*\(/.test(line)) kinds.push("figma-connect");
   if (
     (/figma\.config\.|figma\.config\.(js|ts|mjs|cjs)$/.test(line) ||
-      /figma\.config\./.test(lowerPath) ||
-      /\.figma\./.test(lowerPath)) &&
+      lowerPath.includes("figma.config.") ||
+      lowerPath.includes(".figma.")) &&
     line.trim()
   )
     kinds.push("figma-config");

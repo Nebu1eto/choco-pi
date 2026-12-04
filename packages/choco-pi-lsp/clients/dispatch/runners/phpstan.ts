@@ -1,40 +1,41 @@
 import * as path from "node:path";
+import { arr, bool, compile, map, nullable, obj, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getLinterPolicyForCwd, hasPhpstanConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createAvailabilityChecker, resolveVendorToolCommand } from "./utils/runner-helpers.ts";
+import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
 
 const phpstan = createAvailabilityChecker("phpstan", ".phar");
 
-interface PhpstanError {
-  message: string;
-  line: number | null;
-  ignorable: boolean;
-}
-
-interface PhpstanFileErrors {
-  errors: PhpstanError[];
-}
-
-interface PhpstanOutput {
-  files: Record<string, PhpstanFileErrors>;
-  errors: string[];
-}
+const PhpstanOutputSchema = obj(
+  {
+    files: map(
+      obj(
+        {
+          errors: arr(
+            obj({ message: str(), line: nullable(finiteNum()), ignorable: bool() }, { open: true }),
+          ),
+        },
+        { open: true },
+      ),
+    ),
+  },
+  { open: true },
+);
+const isPhpstanOutput = compile(PhpstanOutputSchema).check;
 
 export function parsePhpstanJson(raw: string, fallbackPath: string, cwd: string): Diagnostic[] {
   try {
-    const output: PhpstanOutput = JSON.parse(raw);
+    const output: unknown = JSON.parse(raw);
+    if (!isPhpstanOutput(output)) return [];
     const diagnostics: Diagnostic[] = [];
 
-    for (const [file, fileErrors] of Object.entries(output.files ?? {})) {
-      const filePath =
-        file && file.trim()
-          ? path.isAbsolute(file)
-            ? file
-            : path.resolve(cwd, file)
-          : fallbackPath;
-      for (const err of fileErrors.errors ?? []) {
+    for (const [file, fileErrors] of Object.entries(output.files)) {
+      const filePath = resolveReportedPath(file, cwd, fallbackPath);
+      for (const err of fileErrors.errors) {
         diagnostics.push({
           id: `phpstan:${err.line ?? 1}:${err.message.slice(0, 40)}`,
           message: err.message,

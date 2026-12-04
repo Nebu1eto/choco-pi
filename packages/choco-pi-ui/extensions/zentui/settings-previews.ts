@@ -6,6 +6,7 @@ import { renderMinimalistFrame } from "./minimalist-editor.ts";
 import { safeThemeFg } from "./style.ts";
 import { renderPolishedEditorFrame } from "./ui.ts";
 import { renderUserMessageStyle } from "./user-message-styles.ts";
+import { ICON_GLYPH_KEYS } from "./icons.ts";
 import { isString } from "./runtime-values.ts";
 
 export const SETTINGS_PREVIEW_MAX_WIDTH = 72;
@@ -25,13 +26,10 @@ function boundedRows(rows: string[], width: number): string[] {
 
 function previewConfig(config: PolishedTuiConfig): PolishedTuiConfig {
   const derived = structuredClone(config);
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  derived.icons = Object.fromEntries(
-    Object.entries(derived.icons).map(([key, value]) => [
-      key,
-      isString(value) ? sanitizeEditorMetadataText(value) : value,
-    ]),
-  ) as typeof derived.icons;
+  for (const key of ICON_GLYPH_KEYS) {
+    const glyph: unknown = derived.icons[key];
+    if (isString(glyph)) derived.icons[key] = sanitizeEditorMetadataText(glyph);
+  }
   return derived;
 }
 

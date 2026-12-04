@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import anthropicErrorToolResults, {
   sanitizeErrorToolResults,
 } from "../profile/extensions/anthropic-error-tool-results.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { defaultExtensionContext, loadFixtureExtension } from "./helpers/host-fixtures.ts";
 
 const image = {
   type: "image",
@@ -103,25 +100,21 @@ test("valid payloads are left untouched", () => {
   assert.equal(sanitizeErrorToolResults(null), undefined);
 });
 
-test("the extension rewrites payloads at the provider request boundary", () => {
-  const handlers = new Map<string, (event: RuntimeValue) => RuntimeValue>();
-  anthropicErrorToolResults(
-    reinterpretHostValue<ExtensionAPI>({
-      on: (event: string, handler: (event: RuntimeValue) => RuntimeValue) =>
-        handlers.set(event, handler),
-    }),
+test("the extension rewrites payloads at the provider request boundary", async () => {
+  const fixture = await loadFixtureExtension(anthropicErrorToolResults);
+  const handler = fixture.handler("before_provider_request");
+  const result = await handler(
+    {
+      type: "before_provider_request",
+      payload: toolResults({
+        type: "tool_result",
+        tool_use_id: "t1",
+        is_error: true,
+        content: [image],
+      }),
+    },
+    defaultExtensionContext(),
   );
-  const handler = handlers.get("before_provider_request");
-  assert.ok(handler);
-  const result = handler({
-    type: "before_provider_request",
-    payload: toolResults({
-      type: "tool_result",
-      tool_use_id: "t1",
-      is_error: true,
-      content: [image],
-    }),
-  });
   assert.deepEqual(result, {
     ...toolResults({ type: "tool_result", tool_use_id: "t1", is_error: true, content: [omitted] }),
   });

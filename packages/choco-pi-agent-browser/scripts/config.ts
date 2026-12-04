@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import process from "node:process";
@@ -150,7 +151,7 @@ async function readConfig(path: string): Promise<ConfigDocument> {
     }
     throw error;
   }
-  const parsed: RuntimeValue = JSON.parse(raw);
+  const parsed = parseJsonValue(raw);
   if (!isRecord(parsed) || Array.isArray(parsed)) {
     throw new Error(`${path} must contain a JSON object.`);
   }
@@ -300,89 +301,102 @@ async function mutateConfig(path: string, mutate: (config: ConfigDocument) => vo
   await writeConfig(path, config);
 }
 
+type WebSearchAction = (args: readonly string[], flags: CliFlags) => Promise<void>;
+
+async function setWebSearchKey(_args: readonly string[], flags: CliFlags): Promise<void> {
+  const provider = requireWebSearchProvider(flags);
+  const key = await readSecretFromStdin(flags.stdin);
+  const { path, scope } = selectWritePath(flags);
+  await mutateConfig(path, (config) => {
+    setWebSearchCredential(config, provider, key);
+  });
+  console.log(`Saved ${getWebSearchProviderLabel(provider)} key to ${scope} config: ${path}`);
+}
+
+async function setWebSearchEnv(args: readonly string[], flags: CliFlags): Promise<void> {
+  const envName = args[1];
+  if (!envName || !ENV_NAME_PATTERN.test(envName))
+    throw new UsageError("set-env requires a valid environment variable name.");
+  const provider = requireWebSearchProvider(flags, envName);
+  const envReference = `$${envName}`;
+  const { path, scope } = selectWritePath(flags);
+  await mutateConfig(path, (config) => {
+    setWebSearchCredential(config, provider, envReference);
+  });
+  console.log(`Saved ${getWebSearchProviderLabel(provider)} ${scope} env reference to: ${path}`);
+}
+
+async function setWebSearchCommand(args: readonly string[], flags: CliFlags): Promise<void> {
+  const provider = requireWebSearchProvider(flags);
+  const command = args.slice(1).join(" ").trim();
+  if (!command) throw new UsageError("set-command requires a command string.");
+  const { path, scope } = selectWritePath(flags);
+  await mutateConfig(path, (config) => {
+    setWebSearchCredential(config, provider, `!${command}`);
+  });
+  console.log(`Saved ${getWebSearchProviderLabel(provider)} ${scope} command source to: ${path}`);
+}
+
+async function clearWebSearchCredentials(_args: readonly string[], flags: CliFlags): Promise<void> {
+  const selection = requireWebSearchProviderSelection(flags);
+  const { path, scope } = selectWritePath(flags);
+  await mutateConfig(path, (config) => {
+    if (selection === "all") {
+      for (const provider of WEB_SEARCH_PROVIDERS) clearWebSearchCredential(config, provider);
+    } else {
+      clearWebSearchCredential(config, selection);
+    }
+  });
+  console.log(
+    `Cleared ${selection === "all" ? "all web-search" : getWebSearchProviderLabel(selection)} credential source in ${scope} config: ${path}`,
+  );
+}
+
+async function preferWebSearchProvider(args: readonly string[], flags: CliFlags): Promise<void> {
+  const requested = args[1] ?? "";
+  const provider = findWebSearchProvider(requested);
+  if (!provider && requested !== "auto")
+    throw new UsageError("prefer requires exa, brave, or auto.");
+  const { path, scope } = selectWritePath(flags);
+  await mutateConfig(path, (config) => {
+    const webSearch = copySection(config, "webSearch");
+    if (provider) webSearch.preferredProvider = provider;
+    else delete webSearch.preferredProvider;
+    config.webSearch = webSearch;
+  });
+  console.log(
+    `${provider ? "Saved" : "Cleared"} web-search preferred provider in ${scope} config: ${path}`,
+  );
+}
+
+function toggleWebSearch(enabled: boolean): WebSearchAction {
+  return async (_args, flags) => {
+    const { path, scope } = selectWritePath(flags);
+    await mutateConfig(path, (config) => {
+      config.webSearch = { ...copySection(config, "webSearch"), enabled };
+    });
+    console.log(
+      `${enabled ? "Enabled" : "Disabled"} agent_browser_web_search in ${scope} config: ${path}`,
+    );
+  };
+}
+
+const WEB_SEARCH_ACTIONS = new Map<string, WebSearchAction>([
+  ["status", () => printStatus()],
+  ["set-key", setWebSearchKey],
+  ["set-env", setWebSearchEnv],
+  ["set-command", setWebSearchCommand],
+  ["clear", clearWebSearchCredentials],
+  ["prefer", preferWebSearchProvider],
+  ["enable", toggleWebSearch(true)],
+  ["disable", toggleWebSearch(false)],
+]);
+
 async function handleWebSearch(args: readonly string[], flags: CliFlags): Promise<void> {
   const action = args[0];
-  if (action === "status") {
-    await printStatus();
-    return;
-  }
-  if (action === "set-key") {
-    const provider = requireWebSearchProvider(flags);
-    const key = await readSecretFromStdin(flags.stdin);
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      setWebSearchCredential(config, provider, key);
-    });
-    console.log(`Saved ${getWebSearchProviderLabel(provider)} key to ${scope} config: ${path}`);
-    return;
-  }
-  if (action === "set-env") {
-    const envName = args[1];
-    if (!envName || !ENV_NAME_PATTERN.test(envName))
-      throw new UsageError("set-env requires a valid environment variable name.");
-    const provider = requireWebSearchProvider(flags, envName);
-    const envReference = `$${envName}`;
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      setWebSearchCredential(config, provider, envReference);
-    });
-    console.log(`Saved ${getWebSearchProviderLabel(provider)} ${scope} env reference to: ${path}`);
-    return;
-  }
-  if (action === "set-command") {
-    const provider = requireWebSearchProvider(flags);
-    const command = args.slice(1).join(" ").trim();
-    if (!command) throw new UsageError("set-command requires a command string.");
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      setWebSearchCredential(config, provider, `!${command}`);
-    });
-    console.log(`Saved ${getWebSearchProviderLabel(provider)} ${scope} command source to: ${path}`);
-    return;
-  }
-  if (action === "clear") {
-    const selection = requireWebSearchProviderSelection(flags);
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      if (selection === "all") {
-        for (const provider of WEB_SEARCH_PROVIDERS) clearWebSearchCredential(config, provider);
-      } else {
-        clearWebSearchCredential(config, selection);
-      }
-    });
-    console.log(
-      `Cleared ${selection === "all" ? "all web-search" : getWebSearchProviderLabel(selection)} credential source in ${scope} config: ${path}`,
-    );
-    return;
-  }
-  if (action === "prefer") {
-    const requested = args[1] ?? "";
-    const provider = findWebSearchProvider(requested);
-    if (!provider && requested !== "auto")
-      throw new UsageError("prefer requires exa, brave, or auto.");
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      const webSearch = copySection(config, "webSearch");
-      if (provider) webSearch.preferredProvider = provider;
-      else delete webSearch.preferredProvider;
-      config.webSearch = webSearch;
-    });
-    console.log(
-      `${provider ? "Saved" : "Cleared"} web-search preferred provider in ${scope} config: ${path}`,
-    );
-    return;
-  }
-  if (action === "enable" || action === "disable") {
-    const { path, scope } = selectWritePath(flags);
-    await mutateConfig(path, (config) => {
-      config.webSearch = { ...copySection(config, "webSearch"), enabled: action === "enable" };
-    });
-    console.log(
-      `${action === "enable" ? "Enabled" : "Disabled"} agent_browser_web_search in ${scope} config: ${path}`,
-    );
-    return;
-  }
-  throw new UsageError(`Unsupported web-search action: ${action ?? ""}`);
+  const handler = action === undefined ? undefined : WEB_SEARCH_ACTIONS.get(action);
+  if (!handler) throw new UsageError(`Unsupported web-search action: ${action ?? ""}`);
+  await handler(args, flags);
 }
 
 function parseBrowserDefaultProfilePolicy(value: string): BrowserDefaultProfilePolicy {
@@ -493,14 +507,14 @@ if (isEntrypoint()) {
     (exitCode) => {
       process.exitCode = exitCode;
     },
-    (error: Error) => {
-      if (error instanceof UsageError) {
-        console.error(error.message);
+    (cause: unknown) => {
+      if (cause instanceof UsageError) {
+        console.error(cause.message);
         console.error(usage());
         process.exitCode = 2;
         return;
       }
-      console.error(error instanceof Error ? error.message : String(error));
+      console.error(cause instanceof Error ? cause.message : String(cause));
       process.exitCode = 1;
     },
   );

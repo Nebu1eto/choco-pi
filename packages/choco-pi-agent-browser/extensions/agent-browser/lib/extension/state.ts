@@ -1,6 +1,10 @@
 import type { ChildProcess } from "node:child_process";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  isRuntimeArray as isRuntimeValueArray,
+  type RuntimeValue,
+} from "@choco-pi/shared/runtime-values";
 import { getAgentBrowserSessionIdentityKey } from "../argv-grammar.ts";
 import { isCloseCommand } from "../command-taxonomy.ts";
 import type { AgentBrowserCompatibilityProfile } from "../compatibility-contract.ts";
@@ -30,7 +34,13 @@ import {
   appendScriptSessionLease,
   getScriptSessionLeasesFromBranch,
 } from "../orchestration/script-mode.ts";
-import { hasRuntimeType, isRecord, isString } from "../parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  isString,
+  type RuntimeRecord,
+} from "../parsing.ts";
 import { getAgentBrowserExecutableContext, runAgentBrowserProcess } from "../process.ts";
 import {
   getAgentBrowserProcessEnvironment,
@@ -46,11 +56,9 @@ import {
 import { retirePendingRecordingManifestEntries } from "../results/artifact-manifest.ts";
 import type { NetworkRouteRecord, SessionArtifactManifest } from "../results/contracts.ts";
 import {
-  appendUniqueAgentBrowserNextActions,
   applyNamespaceToNextActions,
   applySessionToNextActions,
   buildNextToolAction,
-  type AgentBrowserNextAction,
 } from "../results/next-actions.ts";
 import {
   createEphemeralSessionSeed,
@@ -228,11 +236,12 @@ export function appendActiveRecordingCleanupAction(
 ): AgentBrowserToolResult {
   if (result.isError !== true) return result;
   const details = isRecord(result.details) ? result.details : {};
-  // SAFETY: agent_browser result builders own details.nextActions and emit only AgentBrowserNextAction entries.
-  const nextActions = Array.isArray(details.nextActions)
-    ? ([...details.nextActions] as AgentBrowserNextAction[])
+  const existingActions: RuntimeValue = details.nextActions;
+  const nextActions: RuntimeValue[] = isRuntimeValueArray(existingActions)
+    ? existingActions.slice()
     : [];
-  if (nextActions.some((action) => action.id === "stop-pending-recording")) return result;
+  if (nextActions.some((action) => isRecord(action) && action.id === "stop-pending-recording"))
+    return result;
   const stopActions = applyNamespaceToNextActions(
     applySessionToNextActions(
       [
@@ -249,7 +258,7 @@ export function appendActiveRecordingCleanupAction(
     ),
     reservation.namespace,
   );
-  appendUniqueAgentBrowserNextActions(nextActions, stopActions);
+  nextActions.push(...(stopActions ?? []));
   const cleanupNotice =
     "An active recording remains open. Use the exact stop-pending-recording payload in details.nextActions before leaving this session.";
   let noticeAppended = false;
@@ -301,19 +310,82 @@ export function retireRecordingSession(
   }
 }
 
+interface ResultSessionIdentity {
+  namespace?: string;
+  sessionName?: string;
+}
+
+function getBatchStepCommandName(step: RuntimeRecord<RuntimeValue>): string | undefined {
+  const command =
+    isRuntimeArray(step.command) && step.command.every(isString) ? step.command : undefined;
+  return command ? extractUpstreamCommandTokens(command)[0] : undefined;
+}
+
+class BatchRecordingReservationSync {
+  readonly handledClosedSessionKeys = new Set<string>();
+  private readonly identity: ResultSessionIdentity;
+  private sessionClosed = false;
+  private readonly state: ExtensionRuntimeState;
+
+  constructor(state: ExtensionRuntimeState, identity: ResultSessionIdentity) {
+    this.state = state;
+    this.identity = identity;
+  }
+
+  applyStep(step: RuntimeRecord<RuntimeValue>): void {
+    const commandName = getBatchStepCommandName(step);
+    const { sessionName } = this.identity;
+    if (sessionName && batchStepReportsNoRecordingInProgress(step)) {
+      this.retireSession(sessionName);
+      return;
+    }
+    if (step.success === true && commandName && isCloseCommand(commandName) && sessionName) {
+      this.retireSession(sessionName);
+      this.sessionClosed = true;
+      return;
+    }
+    if (this.sessionClosed && commandName === "record") return;
+    if (step.success === true && this.sessionClosed) this.sessionClosed = false;
+    const artifacts = isRuntimeArray(step.artifacts)
+      ? step.artifacts.filter(isResultFileArtifact)
+      : [];
+    appendRecordingTransitions(
+      this.state,
+      applyRecordingArtifactsToReservations(this.state.activeRecordingReservations, artifacts),
+    );
+  }
+
+  retirePendingManifestEntries(): void {
+    const { namespace, sessionName } = this.identity;
+    for (const sessionKey of this.handledClosedSessionKeys) {
+      if (
+        !this.state.activeRecordingReservations.has(sessionKey) &&
+        this.state.artifactManifest &&
+        sessionName
+      ) {
+        this.state.artifactManifest = retirePendingRecordingManifestEntries(
+          this.state.artifactManifest,
+          sessionName,
+          namespace,
+        );
+      }
+    }
+  }
+
+  private retireSession(sessionName: string): void {
+    const { namespace } = this.identity;
+    const sessionKey = getAgentBrowserSessionIdentityKey(sessionName, namespace);
+    retireRecordingSession(this.state, sessionName, namespace, false);
+    this.handledClosedSessionKeys.add(sessionKey);
+  }
+}
+
 export function syncRecordingReservationsFromResult(
   state: ExtensionRuntimeState,
   result: AgentBrowserToolResult,
 ): Set<string> {
-  const handledClosedSessionKeys = new Set<string>();
   const details = isRecord(result.details) ? result.details : undefined;
-  const batchSteps = Array.isArray(details?.batchSteps) ? details.batchSteps : undefined;
-  const resultSessionName = hasRuntimeType(details?.sessionName, "string")
-    ? details.sessionName
-    : undefined;
-  const resultNamespace = hasRuntimeType(details?.namespace, "string")
-    ? details.namespace
-    : undefined;
+  const batchSteps = isRuntimeArray(details?.batchSteps) ? details.batchSteps : undefined;
   if (!batchSteps) {
     appendRecordingTransitions(
       state,
@@ -322,52 +394,17 @@ export function syncRecordingReservationsFromResult(
         getResultFileArtifacts(result),
       ),
     );
-    return handledClosedSessionKeys;
+    return new Set<string>();
   }
-  let sessionClosed = false;
+  const sync = new BatchRecordingReservationSync(state, {
+    namespace: hasRuntimeType(details?.namespace, "string") ? details.namespace : undefined,
+    sessionName: hasRuntimeType(details?.sessionName, "string") ? details.sessionName : undefined,
+  });
   for (const step of batchSteps) {
-    if (!isRecord(step)) continue;
-    const command =
-      Array.isArray(step.command) && step.command.every(isString) ? step.command : undefined;
-    const commandTokens = command ? extractUpstreamCommandTokens(command) : [];
-    const commandName = commandTokens[0];
-    if (resultSessionName && batchStepReportsNoRecordingInProgress(step)) {
-      const sessionKey = getAgentBrowserSessionIdentityKey(resultSessionName, resultNamespace);
-      retireRecordingSession(state, resultSessionName, resultNamespace, false);
-      handledClosedSessionKeys.add(sessionKey);
-      continue;
-    }
-    if (step.success === true && commandName && isCloseCommand(commandName) && resultSessionName) {
-      const sessionKey = getAgentBrowserSessionIdentityKey(resultSessionName, resultNamespace);
-      retireRecordingSession(state, resultSessionName, resultNamespace, false);
-      handledClosedSessionKeys.add(sessionKey);
-      sessionClosed = true;
-      continue;
-    }
-    if (sessionClosed && commandName === "record") continue;
-    if (step.success === true && sessionClosed) sessionClosed = false;
-    const artifacts = Array.isArray(step.artifacts)
-      ? step.artifacts.filter(isResultFileArtifact)
-      : [];
-    appendRecordingTransitions(
-      state,
-      applyRecordingArtifactsToReservations(state.activeRecordingReservations, artifacts),
-    );
+    if (isRecord(step)) sync.applyStep(step);
   }
-  for (const sessionKey of handledClosedSessionKeys) {
-    if (
-      !state.activeRecordingReservations.has(sessionKey) &&
-      state.artifactManifest &&
-      resultSessionName
-    ) {
-      state.artifactManifest = retirePendingRecordingManifestEntries(
-        state.artifactManifest,
-        resultSessionName,
-        resultNamespace,
-      );
-    }
-  }
-  return handledClosedSessionKeys;
+  sync.retirePendingManifestEntries();
+  return sync.handledClosedSessionKeys;
 }
 
 export async function inspectUpstreamVersion(
@@ -486,87 +523,88 @@ export async function recoverScriptSessionLeasesWithinQueue(
   }
 }
 
-export function restoreBranchBackedState(
+interface PreviousManagedSessionSnapshot {
+  active: boolean;
+  attachedSessionKeys: Set<string>;
+  freshSessionOrdinal: number;
+  sessionName: string;
+}
+
+interface ManagedSessionNamePlan {
+  freshSessionOrdinal: number;
+  namespace?: string;
+  sessionName: string;
+}
+
+type RestoredManagedSessionState = ReturnType<typeof restoreManagedSessionStateFromBranch>;
+type BranchResourceEvents = ReturnType<typeof collectBranchManagedResourceEvents>;
+type BranchEntries = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+
+function planRestoredManagedSessionName(
   state: ExtensionRuntimeState,
-  ctx: ExtensionContext,
-  options: { resetRuntimeOwnership: boolean },
-): RestoredBranchSnapshot {
-  state.branchStateGeneration += 1;
-  const previousManagedSessionActive = state.managedSessionActive;
-  const previousManagedSessionName = state.managedSessionName;
-  const previousFreshSessionOrdinal = state.freshSessionOrdinal;
-  const previousAttachedSessionKeys = state.attachedSessionKeys;
-  state.managedSessionBaseName = createImplicitSessionName(
-    ctx.sessionManager.getSessionId(),
-    ctx.cwd,
-    state.ephemeralSessionSeed,
-  );
-  const branch = ctx.sessionManager.getBranch();
-  const branchResourceEvents = collectBranchManagedResourceEvents(branch);
-  const restoredState = restoreManagedSessionStateFromBranch(branch, state.managedSessionBaseName);
-  state.managedSessionRestoreState.replace(restoredState.managedSessionRestoreDisabledIdentities, {
-    preserveDaemonRestoreKeys: !options.resetRuntimeOwnership,
-  });
-  state.managedSessionActive = restoredState.active;
-  const restoredFreshSessionOrdinal = options.resetRuntimeOwnership
+  restoredState: RestoredManagedSessionState,
+  previous: PreviousManagedSessionSnapshot,
+  resetRuntimeOwnership: boolean,
+): ManagedSessionNamePlan {
+  const restoredFreshSessionOrdinal = resetRuntimeOwnership
     ? restoredState.freshSessionOrdinal
-    : Math.max(previousFreshSessionOrdinal, restoredState.freshSessionOrdinal);
+    : Math.max(previous.freshSessionOrdinal, restoredState.freshSessionOrdinal);
   const shouldReservePostCloseSession =
     !restoredState.active && restoredState.closedSessionName === restoredState.sessionName;
+  if (!shouldReservePostCloseSession) {
+    return {
+      freshSessionOrdinal: restoredFreshSessionOrdinal,
+      namespace: restoredState.namespace,
+      sessionName: restoredState.sessionName,
+    };
+  }
   const alreadyReservedPostCloseSession =
-    shouldReservePostCloseSession &&
-    !options.resetRuntimeOwnership &&
-    !previousManagedSessionActive &&
-    previousFreshSessionOrdinal > restoredState.freshSessionOrdinal &&
-    previousFreshSessionOrdinal === restoredFreshSessionOrdinal &&
-    previousManagedSessionName ===
+    !resetRuntimeOwnership &&
+    !previous.active &&
+    previous.freshSessionOrdinal > restoredState.freshSessionOrdinal &&
+    previous.freshSessionOrdinal === restoredFreshSessionOrdinal &&
+    previous.sessionName ===
       createFreshSessionName(
         state.managedSessionBaseName,
         state.ephemeralSessionSeed,
         restoredFreshSessionOrdinal,
       );
-  const nextFreshSessionOrdinal =
-    shouldReservePostCloseSession && !alreadyReservedPostCloseSession
-      ? restoredFreshSessionOrdinal + 1
-      : restoredFreshSessionOrdinal;
-  state.managedSessionName = shouldReservePostCloseSession
-    ? alreadyReservedPostCloseSession
-      ? previousManagedSessionName
-      : createFreshSessionName(
-          state.managedSessionBaseName,
-          state.ephemeralSessionSeed,
-          nextFreshSessionOrdinal,
-        )
-    : restoredState.sessionName;
-  state.managedSessionNamespace = shouldReservePostCloseSession
-    ? undefined
-    : restoredState.namespace;
+  if (alreadyReservedPostCloseSession) {
+    return {
+      freshSessionOrdinal: restoredFreshSessionOrdinal,
+      namespace: undefined,
+      sessionName: previous.sessionName,
+    };
+  }
+  const nextFreshSessionOrdinal = restoredFreshSessionOrdinal + 1;
+  return {
+    freshSessionOrdinal: nextFreshSessionOrdinal,
+    namespace: undefined,
+    sessionName: createFreshSessionName(
+      state.managedSessionBaseName,
+      state.ephemeralSessionSeed,
+      nextFreshSessionOrdinal,
+    ),
+  };
+}
+
+function restoreManagedSessionSettings(state: ExtensionRuntimeState, branch: BranchEntries): void {
+  const { managedSessionName: sessionName, managedSessionNamespace: namespace } = state;
   state.managedSessionCompatibilityWorkaround = state.managedSessionActive
-    ? restoreManagedSessionCompatibilityWorkaroundFromBranch(
-        branch,
-        state.managedSessionName,
-        state.managedSessionNamespace,
-      )
+    ? restoreManagedSessionCompatibilityWorkaroundFromBranch(branch, sessionName, namespace)
     : undefined;
   state.managedSessionHeadedAutosaveDisabled =
     state.managedSessionActive &&
-    restoreManagedSessionHeadedAutosaveDisabledFromBranch(
-      branch,
-      state.managedSessionName,
-      state.managedSessionNamespace,
-    );
+    restoreManagedSessionHeadedAutosaveDisabledFromBranch(branch, sessionName, namespace);
   state.managedSessionHeadedAutosaveInterval = state.managedSessionActive
-    ? restoreManagedSessionHeadedAutosaveIntervalFromBranch(
-        branch,
-        state.managedSessionName,
-        state.managedSessionNamespace,
-      )
+    ? restoreManagedSessionHeadedAutosaveIntervalFromBranch(branch, sessionName, namespace)
     : undefined;
-  state.managedSessionCwd = ctx.cwd;
-  state.freshSessionOrdinal = nextFreshSessionOrdinal;
-  state.sessionPageState = SessionPageState.fromBranch(branch);
-  state.traceOwners = new Map<string, TraceOwner>();
-  state.artifactManifest = restoreArtifactManifestFromBranch(branch);
+}
+
+function restoreRecordingStateFromBranch(
+  state: ExtensionRuntimeState,
+  branch: BranchEntries,
+): void {
   const restoredRecordingState = restoreRecordingReservationStateFromBranch(branch);
   for (const [key, reservation] of state.recordingSessionTombstones) {
     if (restoredRecordingState.terminal.has(key))
@@ -582,6 +620,12 @@ export function restoreBranchBackedState(
   for (const [key, reservation] of state.activeRecordingReservations)
     restoredRecordingState.active.set(key, reservation);
   state.activeRecordingReservations = restoredRecordingState.active;
+}
+
+function restoreSessionPoliciesFromBranch(
+  state: ExtensionRuntimeState,
+  branch: BranchEntries,
+): void {
   state.allowedDomainsBySession = restoreAllowedDomainsBySessionFromBranch(branch);
   state.attachedSessionKeys = restoreAttachedSessionKeysFromBranch(branch);
   state.networkRoutesBySession = new Map<string, NetworkRouteRecord[]>();
@@ -592,34 +636,56 @@ export function restoreBranchBackedState(
         getSessionContextKey(record.sessionName, record.namespace) ?? record.sessionName,
       );
   }
-  if (options.resetRuntimeOwnership) {
+}
+
+function reconcileRuntimeOwnership(
+  state: ExtensionRuntimeState,
+  branchResourceEvents: BranchResourceEvents,
+  resetRuntimeOwnership: boolean,
+): void {
+  if (resetRuntimeOwnership) {
     state.ownedManagedSessions.clear();
     state.ownedElectronLaunchRecords = new Map<string, ElectronLaunchRecord>();
     state.branchOwnedElectronLaunchIds = new Set<string>();
-  } else {
-    for (const [sessionName, closeRank] of branchResourceEvents.managedSessionCloseRanks) {
-      untrackOwnedManagedSessionFromBranchClose(
-        state.ownedManagedSessions,
-        sessionName,
-        branchResourceEvents.managedSessionActiveRanks.get(sessionName),
-        closeRank,
-      );
-    }
-    removeInactiveOwnedElectronLaunchRecords(
-      state.ownedElectronLaunchRecords,
-      state.branchOwnedElectronLaunchIds,
-      state.electronLaunchRecords,
-      branchResourceEvents.electronLaunchActiveRanks,
-      branchResourceEvents.electronLaunchCleanupRanks,
+    return;
+  }
+  for (const [sessionName, closeRank] of branchResourceEvents.managedSessionCloseRanks) {
+    untrackOwnedManagedSessionFromBranchClose(
+      state.ownedManagedSessions,
+      sessionName,
+      branchResourceEvents.managedSessionActiveRanks.get(sessionName),
+      closeRank,
     );
   }
+  removeInactiveOwnedElectronLaunchRecords(
+    state.ownedElectronLaunchRecords,
+    state.branchOwnedElectronLaunchIds,
+    state.electronLaunchRecords,
+    branchResourceEvents.electronLaunchActiveRanks,
+    branchResourceEvents.electronLaunchCleanupRanks,
+  );
+}
+
+function isBranchSessionStillActive(
+  branchResourceEvents: BranchResourceEvents,
+  sessionKey: string,
+): boolean {
+  const activeRank = branchResourceEvents.managedSessionActiveRanks.get(sessionKey);
+  const closeRank = branchResourceEvents.managedSessionCloseRanks.get(sessionKey);
+  return activeRank !== undefined && (closeRank === undefined || closeRank < activeRank);
+}
+
+function trackBranchActiveManagedSessions(
+  state: ExtensionRuntimeState,
+  branch: BranchEntries,
+  branchResourceEvents: BranchResourceEvents,
+  cwd: string,
+): void {
   for (const [sessionKey, identity] of branchResourceEvents.managedSessionActiveIdentities) {
-    const activeRank = branchResourceEvents.managedSessionActiveRanks.get(sessionKey);
-    const closeRank = branchResourceEvents.managedSessionCloseRanks.get(sessionKey);
-    if (activeRank === undefined || (closeRank !== undefined && closeRank >= activeRank)) continue;
+    if (!isBranchSessionStillActive(branchResourceEvents, sessionKey)) continue;
     if (!isRestorableManagedSessionName(identity.sessionName, state.managedSessionBaseName))
       continue;
-    trackOwnedManagedSession(state.ownedManagedSessions, identity.sessionName, ctx.cwd, {
+    trackOwnedManagedSession(state.ownedManagedSessions, identity.sessionName, cwd, {
       branchOwned: true,
       compatibilityWorkaround: restoreManagedSessionCompatibilityWorkaroundFromBranch(
         branch,
@@ -639,15 +705,14 @@ export function restoreBranchBackedState(
       namespace: identity.namespace,
     });
   }
-  if (restoredState.active) {
-    trackOwnedManagedSession(state.ownedManagedSessions, restoredState.sessionName, ctx.cwd, {
-      branchOwned: true,
-      compatibilityWorkaround: state.managedSessionCompatibilityWorkaround,
-      headedManagedAutosaveDisabled: state.managedSessionHeadedAutosaveDisabled,
-      headedManagedAutosaveInterval: state.managedSessionHeadedAutosaveInterval,
-      namespace: restoredState.namespace,
-    });
-  }
+}
+
+function trackActiveElectronManagedSessions(
+  state: ExtensionRuntimeState,
+  branch: BranchEntries,
+  branchResourceEvents: BranchResourceEvents,
+  cwd: string,
+): void {
   for (const record of getActiveElectronRecords(state.electronLaunchRecords)) {
     if (
       !record.sessionName ||
@@ -655,10 +720,8 @@ export function restoreBranchBackedState(
     )
       continue;
     const sessionKey = getSessionContextKey(record.sessionName) ?? record.sessionName;
-    const activeRank = branchResourceEvents.managedSessionActiveRanks.get(sessionKey);
-    const closeRank = branchResourceEvents.managedSessionCloseRanks.get(sessionKey);
-    if (activeRank === undefined || (closeRank !== undefined && closeRank >= activeRank)) continue;
-    trackOwnedManagedSession(state.ownedManagedSessions, record.sessionName, ctx.cwd, {
+    if (!isBranchSessionStillActive(branchResourceEvents, sessionKey)) continue;
+    trackOwnedManagedSession(state.ownedManagedSessions, record.sessionName, cwd, {
       branchOwned: true,
       headedManagedAutosaveDisabled: restoreManagedSessionHeadedAutosaveDisabledFromBranch(
         branch,
@@ -670,21 +733,111 @@ export function restoreBranchBackedState(
       ),
     });
   }
+}
+
+function restorePreviousAttachedSessionKeys(
+  state: ExtensionRuntimeState,
+  previousAttachedSessionKeys: Set<string>,
+): void {
+  for (const sessionKey of previousAttachedSessionKeys) {
+    if (state.ownedManagedSessions.has(sessionKey)) state.attachedSessionKeys.add(sessionKey);
+  }
+  for (const record of state.ownedElectronLaunchRecords.values()) {
+    const sessionKey = getSessionContextKey(record.sessionName);
+    if (sessionKey && previousAttachedSessionKeys.has(sessionKey))
+      state.attachedSessionKeys.add(sessionKey);
+  }
+}
+
+function restoreManagedSessionFromBranch(
+  state: ExtensionRuntimeState,
+  restoredState: RestoredManagedSessionState,
+  previous: PreviousManagedSessionSnapshot,
+  resetRuntimeOwnership: boolean,
+): number {
+  state.managedSessionRestoreState.replace(restoredState.managedSessionRestoreDisabledIdentities, {
+    preserveDaemonRestoreKeys: !resetRuntimeOwnership,
+  });
+  state.managedSessionActive = restoredState.active;
+  const namePlan = planRestoredManagedSessionName(
+    state,
+    restoredState,
+    previous,
+    resetRuntimeOwnership,
+  );
+  state.managedSessionName = namePlan.sessionName;
+  state.managedSessionNamespace = namePlan.namespace;
+  return namePlan.freshSessionOrdinal;
+}
+
+export interface SessionBranchSnapshot {
+  readonly branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+  readonly cwd: string;
+  readonly sessionId: string;
+}
+
+export function captureSessionBranch(ctx: ExtensionContext): SessionBranchSnapshot {
+  return {
+    branch: ctx.sessionManager.getBranch(),
+    cwd: ctx.cwd,
+    sessionId: ctx.sessionManager.getSessionId(),
+  };
+}
+
+export function restoreBranchBackedState(
+  state: ExtensionRuntimeState,
+  snapshot: SessionBranchSnapshot,
+  options: { resetRuntimeOwnership: boolean },
+): RestoredBranchSnapshot {
+  const { branch, cwd, sessionId } = snapshot;
+  state.branchStateGeneration += 1;
+  const previous: PreviousManagedSessionSnapshot = {
+    active: state.managedSessionActive,
+    attachedSessionKeys: state.attachedSessionKeys,
+    freshSessionOrdinal: state.freshSessionOrdinal,
+    sessionName: state.managedSessionName,
+  };
+  state.managedSessionBaseName = createImplicitSessionName(
+    sessionId,
+    cwd,
+    state.ephemeralSessionSeed,
+  );
+  const branchResourceEvents = collectBranchManagedResourceEvents(branch);
+  const restoredState = restoreManagedSessionStateFromBranch(branch, state.managedSessionBaseName);
+  const freshSessionOrdinal = restoreManagedSessionFromBranch(
+    state,
+    restoredState,
+    previous,
+    options.resetRuntimeOwnership,
+  );
+  restoreManagedSessionSettings(state, branch);
+  state.managedSessionCwd = cwd;
+  state.freshSessionOrdinal = freshSessionOrdinal;
+  state.sessionPageState = SessionPageState.fromBranch(branch);
+  state.traceOwners = new Map<string, TraceOwner>();
+  state.artifactManifest = restoreArtifactManifestFromBranch(branch);
+  restoreRecordingStateFromBranch(state, branch);
+  restoreSessionPoliciesFromBranch(state, branch);
+  reconcileRuntimeOwnership(state, branchResourceEvents, options.resetRuntimeOwnership);
+  trackBranchActiveManagedSessions(state, branch, branchResourceEvents, cwd);
+  if (restoredState.active) {
+    trackOwnedManagedSession(state.ownedManagedSessions, restoredState.sessionName, cwd, {
+      branchOwned: true,
+      compatibilityWorkaround: state.managedSessionCompatibilityWorkaround,
+      headedManagedAutosaveDisabled: state.managedSessionHeadedAutosaveDisabled,
+      headedManagedAutosaveInterval: state.managedSessionHeadedAutosaveInterval,
+      namespace: restoredState.namespace,
+    });
+  }
+  trackActiveElectronManagedSessions(state, branch, branchResourceEvents, cwd);
   mergeActiveElectronLaunchRecords(state.ownedElectronLaunchRecords, state.electronLaunchRecords, {
     branchOwnedLaunchIds: state.branchOwnedElectronLaunchIds,
     markBranchOwned: true,
   });
   if (!options.resetRuntimeOwnership) {
-    for (const sessionKey of previousAttachedSessionKeys) {
-      if (state.ownedManagedSessions.has(sessionKey)) state.attachedSessionKeys.add(sessionKey);
-    }
-    for (const record of state.ownedElectronLaunchRecords.values()) {
-      const sessionKey = getSessionContextKey(record.sessionName);
-      if (sessionKey && previousAttachedSessionKeys.has(sessionKey))
-        state.attachedSessionKeys.add(sessionKey);
-    }
+    restorePreviousAttachedSessionKeys(state, previous.attachedSessionKeys);
   }
-  return { branch, cwd: ctx.cwd };
+  return { branch, cwd };
 }
 
 export function registerWebSearchToolIfAvailable(

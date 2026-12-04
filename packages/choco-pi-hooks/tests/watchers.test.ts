@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import test, { type TestContext } from "node:test";
+import { isString } from "@choco-pi/shared/runtime-values";
 import { createHookWatchers } from "../src/index.ts";
 import type { HookSource, MergedHookResult } from "../src/index.ts";
 import type { RuntimeValue } from "../src/validation.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 
 const STALE_CONTEXT_MESSAGE =
   "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
@@ -18,18 +19,31 @@ interface PendingDispatch {
   reject(error: Error): void;
 }
 
-interface WatcherUiDouble {
-  notify(message?: string, level?: string): void;
+interface WatchCapture {
+  callbacks: Map<string, fs.WatchListener<string>>;
+  closed: Promise<void>[];
 }
 
-interface WatcherContextDouble {
-  readonly hasUI: boolean;
-  readonly ui: WatcherUiDouble;
-}
+const host = createHostFixtures();
 
-function extensionContext(value: WatcherContextDouble): ExtensionContext {
-  // SAFETY: Each focused watcher test supplies every ExtensionContext member exercised by the watcher.
-  return value as ExtensionContext;
+function captureWatchCallbacks(t: TestContext): WatchCapture {
+  const realWatch = fs.watch.bind(fs);
+  const capture: WatchCapture = { callbacks: new Map(), closed: [] };
+  t.mock.method(
+    fs,
+    "watch",
+    (filename: fs.PathLike, options: fs.WatchOptions, listener: fs.WatchListener<string>) => {
+      capture.callbacks.set(path.resolve(String(filename)), listener);
+      const realWatcher = realWatch(filename, options, () => undefined);
+      capture.closed.push(
+        new Promise((resolve) => {
+          realWatcher.once("close", resolve);
+        }),
+      );
+      return realWatcher;
+    },
+  );
+  return capture;
 }
 
 function pendingDispatch(event: string): PendingDispatch {
@@ -67,26 +81,29 @@ test("FileChanged and ConfigChange fire from actual filesystem changes", async (
   fs.mkdirSync(path.join(cwd, ".claude"));
   fs.writeFileSync(path.join(cwd, ".env"), "A=0\n");
   fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), '{"initial":true}\n');
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
   const source: HookSource = {
     id: "project",
     kind: "project",
     hooks: { FileChanged: [{ matcher: ".env", hooks: [] }] },
   };
   const events: string[] = [];
-  // SAFETY: Watcher uses hasUI and ui.notify only; hasUI false prevents the latter.
-  const ctx = extensionContext({ hasUI: false, ui: { notify() {} } });
+  const ctx = host.makeContext({ hasUI: false, ui: host.makeUi({ notify() {} }) });
   const watcher = createHookWatchers({
     cwd,
     ctx,
     sources: [source],
-    dispatch: async (event) => {
+    dispatch: (event) => {
       events.push(event);
-      return emptyResult();
+      return Promise.resolve(emptyResult());
     },
     onAllowedConfigChange: () => undefined,
   });
-  t.after(() => watcher.dispose());
+  t.after(() => {
+    watcher.dispose();
+  });
   let revision = 0;
   await waitFor(() => {
     if (events.includes("FileChanged") && events.includes("ConfigChange")) return true;
@@ -105,25 +122,10 @@ test("FileChanged and ConfigChange fire from actual filesystem changes", async (
 test("disposed watcher drops ConfigChange and FileChanged continuations", async (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "hook-watch-dispose-"));
   fs.mkdirSync(path.join(cwd, ".claude"));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-  const realWatch = fs.watch.bind(fs);
-  const callbacks = new Map<string, fs.WatchListener<string>>();
-  const watcherClosed: Promise<void>[] = [];
-  t.mock.method(
-    fs,
-    "watch",
-    (filename: fs.PathLike, options: fs.WatchOptions, listener: fs.WatchListener<string>) => {
-      const watchedPath = path.resolve(String(filename));
-      callbacks.set(watchedPath, listener);
-      const realWatcher = realWatch(filename, options, () => undefined);
-      watcherClosed.push(
-        new Promise((resolve) => {
-          realWatcher.once("close", resolve);
-        }),
-      );
-      return realWatcher;
-    },
-  );
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const { callbacks, closed: watcherClosed } = captureWatchCallbacks(t);
   const source: HookSource = {
     id: "project",
     kind: "project",
@@ -133,8 +135,7 @@ test("disposed watcher drops ConfigChange and FileChanged continuations", async 
   let stale = false;
   let contextAccesses = 0;
   let reloads = 0;
-  // SAFETY: This focused watcher double exposes only the UI properties read by continuations.
-  const ctx = extensionContext({
+  const ctx = host.makeContext({
     get hasUI() {
       contextAccesses += 1;
       if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
@@ -143,7 +144,7 @@ test("disposed watcher drops ConfigChange and FileChanged continuations", async 
     get ui() {
       contextAccesses += 1;
       if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
-      return { notify() {} };
+      return host.makeUi({ notify() {} });
     },
   });
   const watcher = createHookWatchers({
@@ -159,7 +160,9 @@ test("disposed watcher drops ConfigChange and FileChanged continuations", async 
       reloads += 1;
     },
   });
-  t.after(() => watcher.dispose());
+  t.after(() => {
+    watcher.dispose();
+  });
 
   const onProjectChange = callbacks.get(path.resolve(cwd));
   assert.ok(onProjectChange);
@@ -194,11 +197,13 @@ test("disposed watcher drops ConfigChange and FileChanged continuations", async 
 
 test("disposed watcher handles the canonical stale-context rejection", async (t) => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "hook-watch-stale-"));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
   const pending: PendingDispatch[] = [];
   const watcher = createHookWatchers({
     cwd,
-    ctx: extensionContext({ hasUI: false, ui: { notify() {} } }),
+    ctx: host.makeContext({ hasUI: false, ui: host.makeUi({ notify() {} }) }),
     sources: [
       { id: "project", kind: "project", hooks: { FileChanged: [{ matcher: ".env", hooks: [] }] } },
     ],
@@ -209,7 +214,9 @@ test("disposed watcher handles the canonical stale-context rejection", async (t)
     },
     onAllowedConfigChange: () => undefined,
   });
-  t.after(() => watcher.dispose());
+  t.after(() => {
+    watcher.dispose();
+  });
   let revision = 0;
   await waitFor(() => {
     if (pending.some(({ event }) => event === "FileChanged")) return true;
@@ -228,4 +235,44 @@ test("disposed watcher handles the canonical stale-context rejection", async (t)
   await new Promise<void>((resolve) => setImmediate(resolve));
 
   assert.deepEqual(unhandled, []);
+});
+
+test("rename events report add or unlink in arrival order and stop after dispose", async (t) => {
+  const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hook-watch-rename-"));
+  t.after(() => fs.promises.rm(cwd, { recursive: true, force: true }));
+  await fs.promises.writeFile(path.join(cwd, ".env"), "A=1\n");
+  const { callbacks } = captureWatchCallbacks(t);
+  const reported: string[] = [];
+  const watcher = createHookWatchers({
+    cwd,
+    ctx: host.makeContext({ hasUI: false, ui: host.makeUi({ notify() {} }) }),
+    sources: [
+      {
+        id: "project",
+        kind: "project",
+        hooks: { FileChanged: [{ matcher: ".env|gone.env", hooks: [] }] },
+      },
+    ],
+    dispatch: (_event, _ctx, extra) => {
+      const change = extra?.event;
+      reported.push(isString(change) ? change : "?");
+      return Promise.resolve(emptyResult());
+    },
+    onAllowedConfigChange: () => undefined,
+  });
+  t.after(() => {
+    watcher.dispose();
+  });
+  const onProjectChange = callbacks.get(path.resolve(cwd));
+  assert.ok(onProjectChange);
+  onProjectChange("rename", ".env");
+  onProjectChange("change", ".env");
+  onProjectChange("rename", "gone.env");
+  await waitFor(() => reported.length === 3);
+  assert.deepEqual(reported, ["add", "change", "unlink"]);
+
+  onProjectChange("rename", ".env");
+  watcher.dispose();
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.equal(reported.length, 3, "a classification that finishes after dispose is dropped");
 });

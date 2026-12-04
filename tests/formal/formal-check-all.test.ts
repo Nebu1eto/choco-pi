@@ -6,19 +6,39 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { arr, bool, compile, num, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { parseJsonAs } from "../helpers/runtime-load.ts";
+
+function nonEmptyEnv(name: string): string | undefined {
+  const value = process.env[name];
+  return value === "" ? undefined : value;
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const RUNNER = path.join(ROOT, "profile", "skills", "formal-verify", "scripts", "check-all.ts");
 const FIXTURE = path.join(ROOT, "tests", "fixtures", "formal", "counter");
-const JAR = process.env.CHOCO_PI_TLA2TOOLS || path.join(ROOT, "formal", ".tools", "tla2tools.jar");
+const JAR =
+  nonEmptyEnv("CHOCO_PI_TLA2TOOLS") ?? path.join(ROOT, "formal", ".tools", "tla2tools.jar");
 
-type Summary = {
-  ok: boolean;
-  error?: string;
-  manifests?: number;
-  message?: string;
-  results?: { kind: string; name: string; status: string; ok: boolean; violated: string[] }[];
-};
+const SummarySchema = obj(
+  {
+    ok: bool(),
+    error: opt(str()),
+    manifests: opt(num()),
+    message: opt(str()),
+    results: opt(
+      arr(
+        obj(
+          { kind: str(), name: str(), status: str(), ok: bool(), violated: arr(str()) },
+          { open: true },
+        ),
+      ),
+    ),
+  },
+  { open: true },
+);
+const SummaryValidator = compile(SummarySchema);
+type Summary = Static<typeof SummarySchema>;
 type Outcome = { code: number | null; summary: Summary };
 
 function run(args: string[], cwd?: string): Promise<Outcome> {
@@ -34,7 +54,7 @@ function run(args: string[], cwd?: string): Promise<Outcome> {
     child.once("error", reject);
     child.once("close", (code) => {
       try {
-        const summary: Summary = JSON.parse(stdout);
+        const summary = parseJsonAs(SummaryValidator, stdout);
         resolve({ code, summary });
       } catch (error) {
         reject(new Error(`no JSON summary (exit ${code}): ${String(error)}\n${stdout}\n${stderr}`));
@@ -45,9 +65,13 @@ function run(args: string[], cwd?: string): Promise<Outcome> {
 
 function javaWorks(): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(process.env.CHOCO_PI_JAVA || "java", ["-version"], { stdio: "ignore" });
-    child.once("error", () => resolve(false));
-    child.once("close", (code) => resolve(code === 0));
+    const child = spawn(nonEmptyEnv("CHOCO_PI_JAVA") ?? "java", ["-version"], { stdio: "ignore" });
+    child.once("error", () => {
+      resolve(false);
+    });
+    child.once("close", (code) => {
+      resolve(code === 0);
+    });
   });
 }
 
@@ -125,7 +149,10 @@ function tlcArgs(root: string): string[] {
 
 describe("check-all.ts with TLC", () => {
   test("exits 0 when the base passes and each mutation violates exactly its set", async (t) => {
-    if (missing !== undefined) return t.skip(missing);
+    if (missing !== undefined) {
+      t.skip(missing);
+      return;
+    }
     const { code, summary } = await run(tlcArgs(await rootWith(manifest())));
     assert.equal(code, 0, JSON.stringify(summary));
     assert.equal(summary.ok, true);
@@ -139,7 +166,10 @@ describe("check-all.ts with TLC", () => {
   });
 
   test("exits 3 when a mutation violates a different set than expected", async (t) => {
-    if (missing !== undefined) return t.skip(missing);
+    if (missing !== undefined) {
+      t.skip(missing);
+      return;
+    }
     const check = manifest({
       mutations: [
         {
@@ -157,7 +187,10 @@ describe("check-all.ts with TLC", () => {
   });
 
   test("exits 3 when a mutation is expected to fail but the model passes", async (t) => {
-    if (missing !== undefined) return t.skip(missing);
+    if (missing !== undefined) {
+      t.skip(missing);
+      return;
+    }
     const check = manifest({
       mutations: [
         {
@@ -174,7 +207,10 @@ describe("check-all.ts with TLC", () => {
   });
 
   test("exits 3 when the base model is violated but expected to pass", async (t) => {
-    if (missing !== undefined) return t.skip(missing);
+    if (missing !== undefined) {
+      t.skip(missing);
+      return;
+    }
     const { code, summary } = await run(
       tlcArgs(await rootWith(manifest({ config: "Broken.cfg", mutations: [] }))),
     );
@@ -184,13 +220,39 @@ describe("check-all.ts with TLC", () => {
   });
 
   test("fails closed when the state bound makes a run inconclusive", async (t) => {
-    if (missing !== undefined) return t.skip(missing);
+    if (missing !== undefined) {
+      t.skip(missing);
+      return;
+    }
     const check = manifest({ bounds: { maxStates: 2, timeoutMs: 60000 }, mutations: [] });
     const { code, summary } = await run(tlcArgs(await rootWith(check)));
     assert.equal(code, 3);
     assert.equal(summary.results?.[0]?.status, "inconclusive");
   });
 });
+
+async function repoWithFormal(files: Record<string, string>): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "formal-check-all-nomodel-"));
+  roots.push(root);
+  await mkdir(path.join(root, "formal"), { recursive: true });
+  for (const [file, text] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), text);
+  }
+  await promisify(execFile)("git", ["init", "--quiet"], { cwd: root });
+  return root;
+}
+
+function assertNothingChecked(outcome: Outcome): void {
+  assert.equal(outcome.code, 0, outcome.summary.error ?? "");
+  assert.equal(outcome.summary.ok, true);
+  assert.equal(outcome.summary.manifests, 0);
+  assert.equal(outcome.summary.results?.length, 0);
+  assert.match(
+    outcome.summary.message ?? "",
+    /no TLA\+ model manifest .*formal\/tla\/\*\/check\.json.*nothing was checked/,
+  );
+}
 
 describe("check-all.ts manifest handling", () => {
   test("exits 2 when an explicit --root has no formal/ directory", async () => {
@@ -200,29 +262,6 @@ describe("check-all.ts manifest handling", () => {
     assert.equal(code, 2);
     assert.match(summary.error ?? "", /no formal\/ directory/);
   });
-
-  async function repoWithFormal(files: Record<string, string>): Promise<string> {
-    const root = await mkdtemp(path.join(tmpdir(), "formal-check-all-nomodel-"));
-    roots.push(root);
-    await mkdir(path.join(root, "formal"), { recursive: true });
-    for (const [file, text] of Object.entries(files)) {
-      await mkdir(path.dirname(path.join(root, file)), { recursive: true });
-      await writeFile(path.join(root, file), text);
-    }
-    await promisify(execFile)("git", ["init", "--quiet"], { cwd: root });
-    return root;
-  }
-
-  function assertNothingChecked(outcome: Outcome): void {
-    assert.equal(outcome.code, 0, outcome.summary.error ?? "");
-    assert.equal(outcome.summary.ok, true);
-    assert.equal(outcome.summary.manifests, 0);
-    assert.equal(outcome.summary.results?.length, 0);
-    assert.match(
-      outcome.summary.message ?? "",
-      /no TLA\+ model manifest .*formal\/tla\/\*\/check\.json.*nothing was checked/,
-    );
-  }
 
   test("an empty formal/ exits 0 and says no model was found", async () => {
     assertNothingChecked(await run([], await repoWithFormal({})));
@@ -292,37 +331,41 @@ describe("check-all.ts manifest handling", () => {
   });
 });
 
+const ROOT_IGNORES_MODES_SKIP =
+  process.getuid?.() === 0 ? "running as root, which ignores file modes" : false;
+
+async function withMode(target: string, mode: number, body: () => Promise<void>): Promise<void> {
+  await chmod(target, mode);
+  try {
+    await body();
+  } finally {
+    await chmod(target, 0o755);
+  }
+}
+
+function assertDiscoveryError(outcome: Outcome, names: string): void {
+  assert.equal(outcome.code, 2, JSON.stringify(outcome.summary));
+  assert.equal(outcome.summary.ok, false);
+  assert.equal(outcome.summary.results, undefined, "no model may run after a discovery error");
+  assert.ok((outcome.summary.error ?? "").includes(names), outcome.summary.error ?? "");
+}
+
 describe("check-all.ts discovery failures are errors, never an empty model set", () => {
-  const asRoot = process.getuid?.() === 0;
-  const rootSkip = asRoot ? "running as root, which ignores file modes" : false;
-
-  async function withMode(target: string, mode: number, body: () => Promise<void>): Promise<void> {
-    await chmod(target, mode);
-    try {
-      await body();
-    } finally {
-      await chmod(target, 0o755);
-    }
-  }
-
-  function assertDiscoveryError(outcome: Outcome, names: string): void {
-    assert.equal(outcome.code, 2, JSON.stringify(outcome.summary));
-    assert.equal(outcome.summary.ok, false);
-    assert.equal(outcome.summary.results, undefined, "no model may run after a discovery error");
-    assert.ok((outcome.summary.error ?? "").includes(names), outcome.summary.error ?? "");
-  }
-
-  test("an unreadable formal/tla/ is an error naming it", { skip: rootSkip }, async () => {
-    const root = await rootWith(manifest());
-    const tla = path.join(root, "formal", "tla");
-    await withMode(tla, 0o000, async () => {
-      assertDiscoveryError(await run(["--root", root]), tla);
-    });
-  });
+  test(
+    "an unreadable formal/tla/ is an error naming it",
+    { skip: ROOT_IGNORES_MODES_SKIP },
+    async () => {
+      const root = await rootWith(manifest());
+      const tla = path.join(root, "formal", "tla");
+      await withMode(tla, 0o000, async () => {
+        assertDiscoveryError(await run(["--root", root]), tla);
+      });
+    },
+  );
 
   test(
     "one unreadable model directory among readable ones is an error naming it",
-    { skip: rootSkip },
+    { skip: ROOT_IGNORES_MODES_SKIP },
     async () => {
       const root = await rootWith(manifest());
       const locked = path.join(root, "formal", "tla", "zlocked");
@@ -339,7 +382,7 @@ describe("check-all.ts discovery failures are errors, never an empty model set",
 
   test(
     "a check.json that exists but cannot be read is an error naming it",
-    { skip: rootSkip },
+    { skip: ROOT_IGNORES_MODES_SKIP },
     async () => {
       const root = await rootWith(manifest());
       const file = path.join(root, "formal", "tla", "counter", "check.json");

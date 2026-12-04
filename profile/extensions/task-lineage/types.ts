@@ -1,3 +1,4 @@
+import type { JsonData, JsonObject as SharedJsonObject } from "@choco-pi/shared/json";
 export const TASK_LINEAGE_SCHEMA_VERSION = 1;
 export const TASK_BOUNDARY_CUSTOM_TYPE = "choco-pi:task-lineage:boundary";
 export const TASK_PARTICIPANT_CUSTOM_TYPE = "choco-pi:task-lineage:participant";
@@ -32,8 +33,8 @@ export const TaskLineageOperationalError = class TaskLineageOperationalError ext
 export type LineageRole = "root" | "implementation" | "review" | "e2e" | "independent";
 export type LineagePurpose = "implementation" | "review" | "e2e" | "audit" | "coordination";
 
-export type JsonObject = { [key: string]: JsonValue };
-export type JsonValue = boolean | number | string | null | JsonObject | JsonValue[];
+export type JsonObject = SharedJsonObject;
+export type JsonValue = JsonData;
 
 export type SessionCursor = {
   sessionId: string;

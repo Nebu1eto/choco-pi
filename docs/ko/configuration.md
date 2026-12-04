@@ -2,27 +2,26 @@
 
 [English](../en/configuration.md)
 
-이 페이지는 choco-pi를 설정하는 파일을 정리하고, 완성된 전역 `settings.json` 예시와 함께 advisor, Pi 내장 확장, MCP 서버 설정을 설명합니다. 독립 실행형 설치에서는 `~/.pi/agent` 아래의 경로가 모두 `~/.choco-pi/agent` 아래에 있습니다([자세히](installation.md#pi와의-분리)).
+이 페이지는 choco-pi를 설정하는 파일을 정리하고, 완성된 전역 `settings.json` 예시와 함께 choco-pi 확장 설정, advisor, Pi 내장 확장, MCP 서버 설정을 설명합니다. 독립 실행형 설치에서는 `~/.pi/agent` 아래의 경로가 모두 `~/.choco-pi/agent` 아래에 있습니다([자세히](installation.md#pi와의-분리)).
 
-| 파일 또는 디렉터리                                                                                                                                | 용도                                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| 전역 `~/.pi/agent/settings.json`(체크아웃에는 `.pi/settings.json` 없음)                                                                           | 불러올 패키지, 테마, TUI 모드, 모델별 thinking 수준, compaction  |
-| [`profile/SYSTEM.md`](../../profile/SYSTEM.md)                                                                                                    | 프로필 전체에 적용되는 에이전트 동작 규칙과 권한 규칙            |
-| [`profile/model-guidance.md`](../../profile/model-guidance.md)                                                                                    | 모델 라우팅과 모델별 정책                                        |
-| [`profile/writing-policy.md`](../../profile/writing-policy.md)와 [`profile/review-policy.md`](../../profile/review-policy.md)                     | 응답 문장 규칙과 리뷰 정책                                       |
-| [`AGENTS.md`](../../AGENTS.md)와 [패키지 예시](../../packages/choco-pi-subagents/AGENTS.md)                                                       | 루트와 경로별 저장소 규칙                                        |
-| [`profile/agents`](../../profile/agents), [`profile/skills`](../../profile/skills), [`profile/prompts`](../../profile/prompts)                    | 에이전트 역할, 작업 절차 스킬, 슬래시 명령 프롬프트              |
-| [`profile/subagents.json`](../../profile/subagents.json)                                                                                          | 서브 에이전트 동시 실행 수, 중첩 깊이, fleet 화면, worktree 격리 |
-| [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json)                                                                                | Code Mode, Codex 도구, notebook, compaction 설정                 |
-| [`profile/zentui.json`](../../profile/zentui.json)                                                                                                | TUI 색상, 구성 요소, 아이콘                                      |
-| [`profile/models.json`](../../profile/models.json)과 [`profile/keybindings.json`](../../profile/keybindings.json)                                 | 공급자 모델 재정의와 키 바인딩                                   |
-| [`apex-provider.json`](../../profile/extensions/apex-provider.json)                                                                               | Callstack Apex 공급자 탐색 기본값                                |
-| [`review.json`](../../profile/extensions/review.json)                                                                                             | 로컬 리뷰 인터페이스 설정                                        |
-| 전역 `~/.pi/agent/advisor.json`과 프로젝트별 재정의 파일 `.pi/advisor.json`                                                                       | advisor 사용 여부, 모델, effort, 턴당 사용 한도                  |
-| [`profile/mcp.example.json`](../../profile/mcp.example.json)을 바탕으로 만든 `~/.pi/agent/mcp.json`(독립 실행형은 `~/.choco-pi/agent/mcp.json`)   | Git으로 추적하지 않는 Pi 내장 형식의 MCP 서버 설정               |
-| 패키지별 [`AGENTS.md`](../../packages/choco-pi-agent-browser/AGENTS.md)와 [`VENDORED.md`](../../packages/choco-pi-agent-browser/VENDORED.md) 파일 | 패키지 정책과 업스트림 대비 변경 기록                            |
+| 파일 또는 디렉터리                                                                                                                                | 용도                                                                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 전역 `~/.pi/agent/settings.json`(체크아웃에는 `.pi/settings.json` 없음)                                                                           | 불러올 패키지, 테마, TUI 모드, 모델별 thinking 수준, compaction, `chocoPi` 아래의 [choco-pi 확장 설정](#choco-pi-확장-설정) |
+| [`profile/SYSTEM.md`](../../profile/SYSTEM.md)                                                                                                    | 프로필 전체에 적용되는 에이전트 동작 규칙과 권한 규칙                                                                       |
+| [`profile/model-guidance.md`](../../profile/model-guidance.md)                                                                                    | 모델 라우팅과 모델별 정책                                                                                                   |
+| [`profile/writing-policy.md`](../../profile/writing-policy.md)와 [`profile/review-policy.md`](../../profile/review-policy.md)                     | 응답 문장 규칙과 리뷰 정책                                                                                                  |
+| [`AGENTS.md`](../../AGENTS.md)와 [패키지 예시](../../packages/choco-pi-subagents/AGENTS.md)                                                       | 루트와 경로별 저장소 규칙                                                                                                   |
+| [`profile/agents`](../../profile/agents), [`profile/skills`](../../profile/skills), [`profile/prompts`](../../profile/prompts)                    | 에이전트 역할, 작업 절차 스킬, 슬래시 명령 프롬프트                                                                         |
+| [`profile/subagents.json`](../../profile/subagents.json)                                                                                          | 서브 에이전트 동시 실행 수, 중첩 깊이, fleet 화면, worktree 격리의 기본값. 직접 정한 값은 `chocoPi.subagents`에 둠          |
+| [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json)                                                                                | Code Mode, Codex 도구, notebook, compaction 설정의 기본값. `chocoPi.codex`의 초깃값으로 씀                                  |
+| [`profile/zentui.json`](../../profile/zentui.json)                                                                                                | TUI 색상, 구성 요소, 아이콘의 기본값. `chocoPi.ui`의 초깃값으로 씀                                                          |
+| [`profile/models.json`](../../profile/models.json)과 [`profile/keybindings.json`](../../profile/keybindings.json)                                 | 공급자 모델 재정의와 키 바인딩                                                                                              |
+| [`apex-provider.json`](../../profile/extensions/apex-provider.json)                                                                               | Callstack Apex 공급자 탐색 기본값                                                                                           |
+| [`review.json`](../../profile/extensions/review.json)                                                                                             | 로컬 리뷰 인터페이스 설정                                                                                                   |
+| [`profile/mcp.example.json`](../../profile/mcp.example.json)을 바탕으로 만든 `~/.pi/agent/mcp.json`(독립 실행형은 `~/.choco-pi/agent/mcp.json`)   | Git으로 추적하지 않는 Pi 내장 형식의 MCP 서버 설정                                                                          |
+| 패키지별 [`AGENTS.md`](../../packages/choco-pi-agent-browser/AGENTS.md)와 [`VENDORED.md`](../../packages/choco-pi-agent-browser/VENDORED.md) 파일 | 패키지 정책과 업스트림 대비 변경 기록                                                                                       |
 
-`npm run install:profile`(독립 실행형 명령은 `choco-pi self setup`)은 정책 파일, `subagents.json`, `choco-pi-codex.json`, `models.json`, `keybindings.json`, 에이전트 정의, 확장 JSON 파일 2개(`extensions/apex-provider.json`, `extensions/review.json`)를 `~/.pi/agent`에 연결합니다. `zentui.json`은 `choco-pi-ui.json`이라는 이름으로 연결됩니다. 기존 `~/.pi/agent/extensions/background-compaction.json`이 있으면 현재 구조로 옮깁니다. 이때 백엔드 스위치는 OpenAI·Anthropic compaction 모드를 기준으로 다시 계산하고, `enabled`를 비롯한 다른 키는 그대로 둡니다. 파일이 없으면 새로 만들지 않습니다.
+`npm run install:profile`(독립 실행형 명령은 `choco-pi self setup`)은 정책 파일, `subagents.json`, `models.json`, `keybindings.json`, 에이전트 정의, 확장 JSON 파일 2개(`extensions/apex-provider.json`, `extensions/review.json`)를 `~/.pi/agent`에 연결합니다. 연결된 `subagents.json`에는 서브 에이전트 기본값이 들어 있고, `chocoPi.subagents`가 이 값을 덮어씁니다. `chocoPi.codex`나 `chocoPi.ui`가 없으면 설치 프로그램이 `choco-pi-codex.json`이나 `zentui.json`으로 그 섹션을 채우고, 예전 설치가 만든 링크를 지웁니다. 직접 둔 `choco-pi-codex.json`이나 `choco-pi-ui.json`이 아직 있으면 그 파일은 확장이 옮기도록 그대로 둡니다. 기존 `~/.pi/agent/extensions/background-compaction.json`이 있으면 `chocoPi.backgroundCompaction`으로 옮깁니다. 이때 백엔드 스위치는 OpenAI·Anthropic compaction 모드를 기준으로 다시 계산하고, `enabled`를 비롯한 다른 키는 그대로 둡니다. 파일이 없으면 섹션을 새로 만들지 않습니다.
 
 Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록의 맨 위나 맨 아래로 가려면 `Ctrl+Home`/`Ctrl+End`를 쓰세요.
 
@@ -174,20 +173,44 @@ Pi 1.0.3부터 `Home`/`End`는 편집기 커서를 옮깁니다. 대화 기록�
 | `agentLanguage`, `agentStyle`, `agentPersona`, `agentOnUsageLimit`, `sessionAutoName`, `sessionAutoNameModel`, `promptSuggestion` | 사용자 또는 `/preferences` | choco-pi는 이 키들을 전역 파일에서만 읽습니다. `agentStyle`에는 `balanced`(기본값), `concise`, `explanatory`, 또는 `~/.pi/agent/agent-styles/`에 둔 스타일 파일 이름을 씁니다. 기본값은 `agentPersona`가 `pessimistic`, `agentOnUsageLimit`이 `none`(`fallback`, `auto-resume`도 가능), `sessionAutoNameModel`이 `openai/gpt-6-luna`, `promptSuggestion`이 `true`입니다. |
 | `hooks`                                                                                                                           | 사용자                     | Claude Code 훅 형식입니다. choco-pi-hooks는 `.claude`, `.agents` 설정 파일의 훅도 읽습니다. 자세한 내용은 이 패키지의 [README](../../packages/choco-pi-hooks/README.md)를 참고하세요.                                                                                                                                                                                    |
 
+## choco-pi 확장 설정
+
+choco-pi 확장은 설정을 전역 `settings.json`의 최상위 키 `chocoPi` 하나 아래에 확장별 객체로 둡니다. Pi는 자기 설정을 저장할 때 이 키를 건드리지 않고 그대로 유지합니다.
+
+| 키                             | 확장                  | 에이전트 디렉터리에 있던 예전 파일                                     |
+| ------------------------------ | --------------------- | ---------------------------------------------------------------------- |
+| `chocoPi.advisor`              | advisor               | `advisor.json`                                                         |
+| `chocoPi.webSearch`            | 웹 검색               | `web-search.json`([다른 위치](web-search.md#공급자-선택과-우선순위))   |
+| `chocoPi.synthetic`            | Synthetic 공급자      | `extensions/synthetic.json`                                            |
+| `chocoPi.subagents`            | 서브 에이전트         | `subagents.json`(설치 프로그램이 만든 링크가 아니라 직접 둔 파일일 때) |
+| `chocoPi.backgroundCompaction` | 백그라운드 compaction | `extensions/background-compaction.json`                                |
+| `chocoPi.codex`                | Codex 어댑터          | `choco-pi-codex.json`                                                  |
+| `chocoPi.ui`                   | TUI                   | `choco-pi-ui.json`, 그다음 `pi-choco-ui.json`, `zentui.json`           |
+
+이 설정은 가능하면 직접 고치지 말고 `/preferences`에서 바꾸세요. 제공자별 설정은 `/preferences` → Model → Providers(또는 `/preferences providers`) 하위 메뉴 하나에 모여 있고, OpenAI Codex, Anthropic, xAI, Synthetic마다 섹션이 따로 있습니다. 섹션은 해당 제공자의 설정을 쓸 수 있을 때만 보입니다. Synthetic의 기능 스위치(웹 검색, 할당량 명령, 사용량 상태, 할당량 경고, sub bar 연동)와 utility API 프록시는 Synthetic 섹션에 있습니다. `/synthetic:settings` 명령은 없어졌습니다.
+
+확장이 시작될 때 자기 섹션이 없으면 예전 파일을 한 번만 섹션으로 복사하고, 파일 이름을 `<이름>.migrated`(예: `advisor.json.migrated`)로 바꿉니다. 이미 있는 섹션은 절대 덮어쓰지 않으므로, 나중에 예전 파일이 다시 생겨도 읽지 않습니다. 예전 파일이 올바른 JSON이 아니거나 확장이 받아들이지 않는 내용이면 그 자리에 그대로 두고 경고를 표시합니다. 이때는 파일을 고치거나 지우세요.
+
+이 설정은 전역 설정만 씁니다. 예전에 전역 설정을 덮어쓰던 프로젝트 파일(`.pi/advisor.json`, `.pi/subagents.json`, `.pi/extensions/synthetic.json`, `.pi/extensions/background-compaction.json`)은 더 이상 읽지 않으며 전역 파일로 옮기지도 않습니다. 프로젝트 `.pi/settings.json`에 있는 `chocoPi` 키도 무시합니다. 이런 프로젝트 파일이 있으면 대화형 세션에서 `<path> is no longer read. <Name> settings are global only: <agentDir>/settings.json → chocoPi.<section>.` 알림을 한 번만 보여 줍니다. 이미 보여 준 알림은 `chocoPi.legacyProjectNotices`에 기록합니다. 폴더 단위 Codex 설정 파일 `.pi/choco-pi-codex.json`은 예전처럼 계속 동작합니다.
+
 ## advisor 설정
 
-advisor 설정은 별도 파일인 `~/.pi/agent/advisor.json`에 둡니다. 프로젝트에 `.pi/advisor.json`이 있으면 그 파일이 키 단위로 덮어씁니다.
+advisor는 전역 설정의 `chocoPi.advisor`를 읽습니다.
 
 ```json
 {
-  "enabled": true,
-  "model": "anthropic/claude-fable-5-2",
-  "effort": "low",
-  "maxUses": 3
+  "chocoPi": {
+    "advisor": {
+      "enabled": true,
+      "model": "anthropic/claude-fable-5-2",
+      "effort": "low",
+      "maxUses": 3
+    }
+  }
 }
 ```
 
-`effort`에는 `off`부터 `max`까지의 값을 쓸 수 있고, `maxUses`는 1 이상이어야 합니다. 이 파일이 없으면 advisor는 꺼져 있습니다. 기본값과 제한은 [advisor README](../../packages/choco-pi-advisor/README.md)에 있습니다.
+`effort`에는 `off`부터 `max`까지의 값을 쓸 수 있고, `maxUses`는 1 이상이어야 합니다. 이 섹션이 없으면 advisor는 꺼져 있습니다. 기본값과 제한은 [advisor README](../../packages/choco-pi-advisor/README.md)에 있습니다.
 
 ## 내장 확장
 

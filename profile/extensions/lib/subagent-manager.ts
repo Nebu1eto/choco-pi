@@ -1,23 +1,21 @@
-import { isFunction, reinterpretHostValue, type RuntimeValue } from "./runtime-values.ts";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { isFunction, isRuntimeRecord, type RuntimeValue } from "./runtime-values.ts";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
-type SubagentManagerEntry = { hasRunning?: () => RuntimeValue };
+interface SubagentManagerEntry {
+  hasRunning(): RuntimeValue;
+}
 
-type ManagerRegistry = { [key: symbol]: SubagentManagerEntry | undefined };
-
-function managerEntry(): SubagentManagerEntry | undefined {
-  const registry = reinterpretHostValue<ManagerRegistry>(globalThis);
-  return registry[MANAGER_KEY];
+function isSubagentManagerEntry(value: RuntimeValue): value is SubagentManagerEntry {
+  return isRuntimeRecord(value) && isFunction(value.hasRunning);
 }
 
 export function hasRunningSubagents(): boolean {
-  const entry = managerEntry();
-  if (!entry) return false;
-  const hasRunning = entry.hasRunning;
-  if (!isFunction(hasRunning)) return false;
+  const entry = readGlobalSlot(MANAGER_KEY);
+  if (!isSubagentManagerEntry(entry)) return false;
   try {
-    return hasRunning.call(entry) === true;
+    return entry.hasRunning() === true;
   } catch {
     return false;
   }

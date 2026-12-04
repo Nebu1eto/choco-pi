@@ -1,20 +1,7 @@
-import {
-  ConfigLoader,
-  type Migration,
-  registerSettingsCommand,
-  SettingsDetailEditor,
-  type SettingsSection,
-} from "@aliou/pi-utils-settings";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { SettingItem } from "@earendil-works/pi-tui";
-import { bool, compile, obj, oneOf, str } from "@earendil-works/pi-schema";
+import { bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import pkg from "../package.json" with { type: "json" };
-import {
-  formatSyntheticUtilityApiProxySummary,
-  hasSyntheticUtilityApiProxy,
-  validateSyntheticUtilityApiProxyUrl,
-} from "./client";
 
 export const SyntheticFeatureIdSchema = oneOf([
   "webSearch",
@@ -26,18 +13,7 @@ export const SyntheticFeatureIdSchema = oneOf([
 
 export type SyntheticFeatureId = Static<typeof SyntheticFeatureIdSchema>;
 
-function isSyntheticFeatureId(id: string): id is SyntheticFeatureId {
-  switch (id) {
-    case "webSearch":
-    case "quotasCommand":
-    case "subBarIntegration":
-    case "usageStatus":
-    case "quotaWarnings":
-      return true;
-    default:
-      return false;
-  }
-}
+export const isSyntheticFeatureId = compile(SyntheticFeatureIdSchema).check;
 
 export const SYNTHETIC_EXTENSIONS_REQUEST_EVENT = "synthetic:extensions:request" as const;
 
@@ -58,16 +34,22 @@ export type SyntheticExtensionsRegisterPayload = Static<
 
 export const SYNTHETIC_CONFIG_VERSION: string = pkg.version;
 
-export interface SyntheticConfig {
-  configVersion?: string;
-  webSearch?: boolean;
-  quotasCommand?: boolean;
-  usageStatus?: boolean;
-  quotaWarnings?: boolean;
-  subBarIntegration?: boolean;
-  proxyUrl?: string;
-  proxyRequiresAuth?: boolean;
-}
+export const SyntheticSettingsSchema = obj(
+  {
+    webSearch: opt(bool()),
+    quotasCommand: opt(bool()),
+    usageStatus: opt(bool()),
+    quotaWarnings: opt(bool()),
+    subBarIntegration: opt(bool()),
+    proxyUrl: opt(str()),
+    proxyRequiresAuth: opt(bool()),
+  },
+  { open: true },
+);
+
+export type SyntheticSettings = Static<typeof SyntheticSettingsSchema>;
+
+export const isSyntheticSettings = compile(SyntheticSettingsSchema).check;
 
 export const ResolvedSyntheticConfigSchema = obj(
   {
@@ -85,8 +67,27 @@ export const ResolvedSyntheticConfigSchema = obj(
 
 export type ResolvedSyntheticConfig = Static<typeof ResolvedSyntheticConfigSchema>;
 
-const DEFAULT_CONFIG: ResolvedSyntheticConfig = {
-  configVersion: SYNTHETIC_CONFIG_VERSION,
+export interface SyntheticSettingValues {
+  webSearch: boolean;
+  quotasCommand: boolean;
+  usageStatus: boolean;
+  quotaWarnings: boolean;
+  subBarIntegration: boolean;
+  proxyUrl: string;
+  proxyRequiresAuth: boolean;
+}
+
+export const SYNTHETIC_SETTING_KEYS = [
+  "webSearch",
+  "quotasCommand",
+  "usageStatus",
+  "quotaWarnings",
+  "subBarIntegration",
+  "proxyUrl",
+  "proxyRequiresAuth",
+] as const satisfies readonly (keyof SyntheticSettingValues)[];
+
+export const DEFAULT_SYNTHETIC_SETTINGS: SyntheticSettingValues = {
   webSearch: true,
   quotasCommand: true,
   usageStatus: false,
@@ -96,26 +97,17 @@ const DEFAULT_CONFIG: ResolvedSyntheticConfig = {
   proxyRequiresAuth: true,
 };
 
-const migrations: Migration<SyntheticConfig>[] = [];
-
-const QUOTA_WARNING_THRESHOLDS_DESCRIPTION =
-  "Toggle warnings when your quotas reach thresholds. Thresholds: warning at 80% projected usage, high at 90%, critical at 100% for fixed windows; dynamic windows use adaptive projected thresholds based on window progress.";
-
-export const configLoader = new ConfigLoader<SyntheticConfig, ResolvedSyntheticConfig>(
-  "synthetic",
-  DEFAULT_CONFIG,
-  { migrations },
-);
-
-export async function seedSyntheticConfigIfMissing(): Promise<void> {
-  if (configLoader.hasConfig("global") || configLoader.hasConfig("local")) {
-    return;
-  }
-  try {
-    await configLoader.save("global", DEFAULT_CONFIG);
-  } catch {
-    return;
-  }
+export function resolveSyntheticConfig(settings: SyntheticSettings): ResolvedSyntheticConfig {
+  return {
+    configVersion: SYNTHETIC_CONFIG_VERSION,
+    webSearch: settings.webSearch ?? DEFAULT_SYNTHETIC_SETTINGS.webSearch,
+    quotasCommand: settings.quotasCommand ?? DEFAULT_SYNTHETIC_SETTINGS.quotasCommand,
+    usageStatus: settings.usageStatus ?? DEFAULT_SYNTHETIC_SETTINGS.usageStatus,
+    quotaWarnings: settings.quotaWarnings ?? DEFAULT_SYNTHETIC_SETTINGS.quotaWarnings,
+    subBarIntegration: settings.subBarIntegration ?? DEFAULT_SYNTHETIC_SETTINGS.subBarIntegration,
+    proxyUrl: settings.proxyUrl ?? DEFAULT_SYNTHETIC_SETTINGS.proxyUrl,
+    proxyRequiresAuth: settings.proxyRequiresAuth ?? DEFAULT_SYNTHETIC_SETTINGS.proxyRequiresAuth,
+  };
 }
 
 export const SYNTHETIC_CONFIG_UPDATED_EVENT = "synthetic:config:updated" as const;
@@ -129,225 +121,10 @@ export const isSyntheticConfigUpdatedPayload = compile(SyntheticConfigUpdatedPay
 
 export type SyntheticConfigUpdatedPayload = Static<typeof SyntheticConfigUpdatedPayloadSchema>;
 
-export function emitSyntheticConfigUpdated(pi: ExtensionAPI): void {
-  pi.events.emit(SYNTHETIC_CONFIG_UPDATED_EVENT, {
-    config: configLoader.getConfig(),
-  });
-}
-
-export interface RegisterSyntheticSettingsOptions {
-  getLoadedFeatures: () => Set<SyntheticFeatureId>;
-}
-
-function featureRow(
-  id: SyntheticFeatureId,
-  label: string,
-  description: string,
-  configValue: boolean,
-  isLoaded: boolean,
-): SettingItem {
-  if (isLoaded) {
-    return {
-      id,
-      label,
-      description,
-      currentValue: configValue ? "enabled" : "disabled",
-      values: ["enabled", "disabled"],
-    };
-  }
-  return {
-    id,
-    label,
-    description: `${description} (Not loaded by Pi)`,
-    currentValue: "unavailable",
-    values: [],
-  };
-}
-
-export function registerSyntheticSettings(
+export function emitSyntheticConfigUpdated(
   pi: ExtensionAPI,
-  options: RegisterSyntheticSettingsOptions,
+  config: ResolvedSyntheticConfig,
 ): void {
-  const { getLoadedFeatures } = options;
-
-  registerSettingsCommand<SyntheticConfig, ResolvedSyntheticConfig>(pi, {
-    commandName: "synthetic:settings",
-    commandDescription: "Configure Synthetic extension settings",
-    title: "Synthetic Settings",
-    configStore: configLoader,
-    buildSections: (tabConfig, resolved, ctx): SettingsSection[] => {
-      const loaded = getLoadedFeatures();
-      const webSearch = tabConfig?.webSearch ?? resolved.webSearch;
-      const quotasCommand = tabConfig?.quotasCommand ?? resolved.quotasCommand;
-      const usageStatus = tabConfig?.usageStatus ?? resolved.usageStatus;
-      const quotaWarnings = tabConfig?.quotaWarnings ?? resolved.quotaWarnings;
-      const subBarIntegration = tabConfig?.subBarIntegration ?? resolved.subBarIntegration;
-      const proxyUrl = tabConfig?.proxyUrl ?? resolved.proxyUrl;
-      const proxyRequiresAuth = tabConfig?.proxyRequiresAuth ?? resolved.proxyRequiresAuth;
-
-      const sections: SettingsSection[] = [];
-
-      sections.push(
-        {
-          label: "Connection",
-          items: [
-            {
-              id: "utilityApiProxy",
-              label: "Utility API Proxy",
-              description:
-                "Override the Synthetic quotas and web search API root. The provider endpoint is not proxied.",
-              currentValue: formatSyntheticUtilityApiProxySummary({
-                proxyUrl,
-                proxyRequiresAuth,
-              }),
-              submenu: (_current, done) => {
-                const current: SyntheticConfig =
-                  tabConfig ?? (ctx.scope === "memory" ? resolved : {});
-                let nextProxyUrl = proxyUrl;
-                let nextProxyRequiresAuth =
-                  proxyUrl.trim() || proxyRequiresAuth ? proxyRequiresAuth : true;
-
-                const syncDraft = () => {
-                  ctx.setDraft({
-                    ...current,
-                    proxyUrl: nextProxyUrl.trim() || undefined,
-                    proxyRequiresAuth: nextProxyRequiresAuth,
-                  });
-                };
-
-                return new SettingsDetailEditor({
-                  title: "Utility API Proxy",
-                  theme: ctx.theme,
-                  fields: [
-                    {
-                      id: "proxyUrl.detail",
-                      type: "text",
-                      label: "Proxy URL",
-                      description:
-                        "Leave empty to call https://api.synthetic.new directly for quotas and web search.",
-                      getValue: () => nextProxyUrl,
-                      setValue: (value) => {
-                        nextProxyUrl = value;
-                        if (!value.trim()) nextProxyRequiresAuth = true;
-                        syncDraft();
-                      },
-                      validate: validateSyntheticUtilityApiProxyUrl,
-                      emptyValueText: "direct",
-                    },
-                    {
-                      id: "proxyRequiresAuth.detail",
-                      type: "boolean",
-                      label: "Requires auth",
-                      description:
-                        "When disabled, quotas and web search skip the Synthetic API key check and omit Authorization. Only effective when a proxy URL is set.",
-                      getValue: () =>
-                        hasSyntheticUtilityApiProxy({
-                          proxyUrl: nextProxyUrl,
-                          proxyRequiresAuth: nextProxyRequiresAuth,
-                        })
-                          ? nextProxyRequiresAuth
-                          : true,
-                      setValue: (value) => {
-                        nextProxyRequiresAuth = hasSyntheticUtilityApiProxy({
-                          proxyUrl: nextProxyUrl,
-                          proxyRequiresAuth: nextProxyRequiresAuth,
-                        })
-                          ? value
-                          : true;
-                        syncDraft();
-                      },
-                      trueLabel: "enabled",
-                      falseLabel: "disabled",
-                    },
-                  ],
-                  onDone: done,
-                  getDoneSummary: () =>
-                    formatSyntheticUtilityApiProxySummary({
-                      proxyUrl: nextProxyUrl,
-                      proxyRequiresAuth: nextProxyRequiresAuth,
-                    }),
-                });
-              },
-            },
-          ],
-        },
-        {
-          label: "Tools",
-          items: [
-            featureRow(
-              "webSearch",
-              "Web Search",
-              "Toggle `synthetic_web_search`, a tool for searching online with zero data retention",
-              webSearch,
-              loaded.has("webSearch"),
-            ),
-          ],
-        },
-        {
-          label: "Quotas",
-          items: [
-            featureRow(
-              "quotasCommand",
-              "Quotas Command",
-              "Toggle the `/synthetic:quotas` command, showing your quotas at a glance",
-              quotasCommand,
-              loaded.has("quotasCommand"),
-            ),
-            featureRow(
-              "usageStatus",
-              "Usage widget",
-              "Toggle the usage widget, showing your usage at a glance",
-              usageStatus,
-              loaded.has("usageStatus"),
-            ),
-            featureRow(
-              "quotaWarnings",
-              "Quota Warnings",
-              QUOTA_WARNING_THRESHOLDS_DESCRIPTION,
-              quotaWarnings,
-              loaded.has("quotaWarnings"),
-            ),
-          ],
-        },
-        {
-          label: "Integration",
-          items: [
-            featureRow(
-              "subBarIntegration",
-              "pi-sub-bar integration",
-              "Integration with `@marckrenn/pi-sub-bar`",
-              subBarIntegration,
-              loaded.has("subBarIntegration"),
-            ),
-          ],
-        },
-      );
-
-      return sections;
-    },
-    onSettingChange: (id, newValue, config) => {
-      if (isSyntheticFeatureId(id) && !getLoadedFeatures().has(id)) {
-        return null;
-      }
-
-      const enabled = newValue === "enabled";
-      switch (id) {
-        case "webSearch":
-          return { ...config, webSearch: enabled };
-        case "quotasCommand":
-          return { ...config, quotasCommand: enabled };
-        case "usageStatus":
-          return { ...config, usageStatus: enabled };
-        case "quotaWarnings":
-          return { ...config, quotaWarnings: enabled };
-        case "subBarIntegration":
-          return { ...config, subBarIntegration: enabled };
-        default:
-          return null;
-      }
-    },
-    onSave: async () => {
-      emitSyntheticConfigUpdated(pi);
-    },
-  });
+  const payload: SyntheticConfigUpdatedPayload = { config };
+  pi.events.emit(SYNTHETIC_CONFIG_UPDATED_EVENT, payload);
 }

@@ -1,4 +1,5 @@
 import type { AgentRecord } from "./types.ts";
+import { nonEmptyText } from "./non-empty-text.ts";
 
 export function buildLifecycleMetadata(record: AgentRecord) {
   const model = record.session?.model ?? record.spawnModel;
@@ -6,7 +7,7 @@ export function buildLifecycleMetadata(record: AgentRecord) {
     id: record.id,
     type: record.type,
     description: record.description,
-    toolCallId: record.toolCallId ?? null,
+    toolCallId: nonEmptyText(record.toolCallId) ?? null,
     outputFile: record.outputFile ?? null,
     parentAgentId: record.parentAgentId ?? null,
     model: model ? `${model.provider}/${model.id}` : null,

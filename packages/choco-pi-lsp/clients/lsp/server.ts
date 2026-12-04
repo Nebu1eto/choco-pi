@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { obj, opt, str, compile } from "@earendil-works/pi-schema";
 import { isRuntimeString } from "../../tools/runtime-values.ts";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 import {
   getGlobalPiLensDir,
   getProjectIgnoreGlobs,
@@ -39,7 +40,9 @@ import { createLombokJdtlsArgs } from "./lombok.ts";
 import { resolveJavaRuntimeEnv } from "./jvm-runtime.ts";
 import { getRubyVersionDirNamesSync } from "./ruby-drive-dirs.ts";
 import { defaultTypeScriptInitialization } from "./typescript-config.ts";
+import { resolveTypeScriptProtocolLaunch } from "./typescript-launch.ts";
 import { isAutomaticTypeAcquisitionEnabledAsync } from "../lsp-config.ts";
+import type { LspBoundaryValue } from "../runtime-guards.ts";
 
 export type RootFunction = (file: string) => Promise<string | undefined>;
 
@@ -175,9 +178,7 @@ async function nearestNonExcludedFallbackRoot(candidate: string): Promise<string
   while (true) {
     if (!(await isExcludedLspRoot(current))) {
       nearestAllowed ??= current;
-      for (const marker of FALLBACK_PROJECT_MARKERS) {
-        if (await markerExists(current, marker)) return current;
-      }
+      if (await hasAnyMarker(current, FALLBACK_PROJECT_MARKERS)) return current;
     }
     if (current === fsRoot) break;
     current = path.dirname(current);
@@ -286,71 +287,137 @@ export interface ResolveAndLaunchSpec {
   };
 }
 
+export interface LaunchedLspProcess {
+  process: LSPProcess;
+  source: "direct" | "managed" | "package-manager";
+}
+
+interface LaunchAttempt {
+  readonly spec: ResolveAndLaunchSpec;
+  readonly toolLabel: string;
+  lastRuntimeFailure: Error | undefined;
+}
+
+interface CandidateFailure {
+  index: number;
+  command: string;
+  message: string;
+  err: LspBoundaryValue;
+}
+
+interface CandidateLaunch {
+  launched: LaunchedLspProcess | undefined;
+  failures: CandidateFailure[];
+}
+
 export async function resolveAndLaunch(
   spec: ResolveAndLaunchSpec,
   allowInstall: boolean | undefined,
-): Promise<{ process: LSPProcess; source: "direct" | "managed" | "package-manager" } | undefined> {
-  const toolLabel = spec.managedToolId ?? spec.candidates[spec.candidates.length - 1] ?? "unknown";
-  let lastRuntimeFailure: Error | undefined;
-  const trackRuntimeFailure = <T>(err: T): void => {
-    const message = err instanceof Error ? err.message : String(err);
-    if (!hasSpawnFailureKind(err, "tool-not-found")) {
-      lastRuntimeFailure = err instanceof Error ? err : new Error(message);
-    }
+): Promise<LaunchedLspProcess | undefined> {
+  const attempt: LaunchAttempt = {
+    spec,
+    toolLabel: spec.managedToolId ?? spec.candidates[spec.candidates.length - 1] ?? "unknown",
+    lastRuntimeFailure: undefined,
   };
+  const direct = await launchFirstCandidate(attempt, allowInstall);
+  if (direct.launched) return direct.launched;
+  reportCandidateFailures(attempt, direct.failures);
+  const hasOnlyRepairableCandidateFailures = direct.failures.every((failure) =>
+    hasSpawnFailureKind(failure.err, "tool-not-found"),
+  );
+  if (!hasOnlyRepairableCandidateFailures) {
+    if (attempt.lastRuntimeFailure) throw attempt.lastRuntimeFailure;
+    return undefined;
+  }
+  if (!canInstall(allowInstall)) {
+    reportInstallBlocked(attempt, allowInstall);
+    return undefined;
+  }
+  const managed = spec.managedToolId
+    ? await launchManagedTool(attempt, spec.managedToolId)
+    : undefined;
+  if (managed) return managed;
+  const afterRuntimeInstall = await launchAfterRuntimeInstall(attempt);
+  if (afterRuntimeInstall) return afterRuntimeInstall;
+  if (attempt.lastRuntimeFailure) {
+    throw attempt.lastRuntimeFailure;
+  }
+  return undefined;
+}
 
-  const candidateFailures: Array<{
-    index: number;
-    command: string;
-    message: string;
-    err: unknown;
-  }> = [];
+function trackRuntimeFailure(attempt: LaunchAttempt, cause: LspBoundaryValue): void {
+  if (hasSpawnFailureKind(cause, "tool-not-found")) return;
+  attempt.lastRuntimeFailure = cause instanceof Error ? cause : new Error(String(cause));
+}
 
-  for (const [index, command] of spec.candidates.entries()) {
-    logLatency({
-      type: "phase",
-      phase: "lsp_launch_candidate_attempt",
-      filePath: spec.cwd,
-      durationMs: 0,
-      metadata: {
-        tool: toolLabel,
-        command,
-        index,
-        totalCandidates: spec.candidates.length,
-        allowInstall: canInstall(allowInstall),
-      },
-    });
-    logSessionStart(
-      `lsp launch candidate attempt tool=${toolLabel} idx=${index}/${spec.candidates.length - 1} command=${command} cwd=${spec.cwd}`,
-    );
+function launchWithSpec(spec: ResolveAndLaunchSpec, command: string): Promise<LSPProcess> {
+  return launchLSP(command, spec.args, {
+    cwd: spec.cwd,
+    env: spec.env,
+  });
+}
+
+async function launchFirstCandidate(
+  attempt: LaunchAttempt,
+  allowInstall: boolean | undefined,
+): Promise<CandidateLaunch> {
+  const failures: CandidateFailure[] = [];
+  for (const [index, command] of attempt.spec.candidates.entries()) {
     try {
-      const proc = await launchLSP(command, spec.args, {
-        cwd: spec.cwd,
-        env: spec.env,
-      });
-      logLatency({
-        type: "phase",
-        phase: "lsp_launch_candidate_success",
-        filePath: spec.cwd,
-        durationMs: 0,
-        metadata: {
-          tool: toolLabel,
-          command,
-          index,
-          source: "direct",
-        },
-      });
-      logSessionStart(
-        `lsp launch candidate success tool=${toolLabel} idx=${index} command=${command} source=direct`,
-      );
-      return { process: proc, source: "direct" };
+      const proc = await launchCandidate(attempt, allowInstall, index, command);
+      return { launched: { process: proc, source: "direct" }, failures };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      candidateFailures.push({ index, command, message, err });
+      failures.push({ index, command, message, err });
     }
   }
+  return { launched: undefined, failures };
+}
 
-  for (const failure of candidateFailures) {
+async function launchCandidate(
+  { spec, toolLabel }: LaunchAttempt,
+  allowInstall: boolean | undefined,
+  index: number,
+  command: string,
+): Promise<LSPProcess> {
+  logLatency({
+    type: "phase",
+    phase: "lsp_launch_candidate_attempt",
+    filePath: spec.cwd,
+    durationMs: 0,
+    metadata: {
+      tool: toolLabel,
+      command,
+      index,
+      totalCandidates: spec.candidates.length,
+      allowInstall: canInstall(allowInstall),
+    },
+  });
+  logSessionStart(
+    `lsp launch candidate attempt tool=${toolLabel} idx=${index}/${spec.candidates.length - 1} command=${command} cwd=${spec.cwd}`,
+  );
+  const proc = await launchWithSpec(spec, command);
+  logLatency({
+    type: "phase",
+    phase: "lsp_launch_candidate_success",
+    filePath: spec.cwd,
+    durationMs: 0,
+    metadata: {
+      tool: toolLabel,
+      command,
+      index,
+      source: "direct",
+    },
+  });
+  logSessionStart(
+    `lsp launch candidate success tool=${toolLabel} idx=${index} command=${command} source=direct`,
+  );
+  return proc;
+}
+
+function reportCandidateFailures(attempt: LaunchAttempt, failures: CandidateFailure[]): void {
+  const { spec, toolLabel } = attempt;
+  for (const failure of failures) {
     logLatency({
       type: "phase",
       phase: "lsp_launch_candidate_failed",
@@ -366,148 +433,146 @@ export async function resolveAndLaunch(
     logSessionStart(
       `lsp launch candidate failed tool=${toolLabel} idx=${failure.index} command=${failure.command} error=${failure.message}`,
     );
-    trackRuntimeFailure(failure.err);
+    trackRuntimeFailure(attempt, failure.err);
   }
-  const hasOnlyRepairableCandidateFailures = candidateFailures.every((failure) =>
-    hasSpawnFailureKind(failure.err, "tool-not-found"),
+}
+
+function reportInstallBlocked(
+  { spec, toolLabel }: LaunchAttempt,
+  allowInstall: boolean | undefined,
+): void {
+  logSessionStart(
+    `lsp launch install blocked tool=${toolLabel} cwd=${spec.cwd} allowInstall=${allowInstall !== false} globalDisabled=${isLspInstallDisabled()}`,
   );
-  if (!hasOnlyRepairableCandidateFailures) {
-    if (lastRuntimeFailure) throw lastRuntimeFailure;
-    return undefined;
-  }
+  logLatency({
+    type: "phase",
+    phase: "lsp_launch_install_blocked",
+    filePath: spec.cwd,
+    durationMs: 0,
+    metadata: {
+      tool: toolLabel,
+      allowInstall,
+      globalInstallDisabled: isLspInstallDisabled(),
+    },
+  });
+}
 
-  if (!canInstall(allowInstall)) {
+async function launchManagedTool(
+  attempt: LaunchAttempt,
+  toolId: string,
+): Promise<LaunchedLspProcess | undefined> {
+  const { spec } = attempt;
+  logSessionStart(`lsp launch ensure-tool start tool=${toolId} cwd=${spec.cwd}`);
+  const installed = await ensureTool(toolId);
+  logSessionStart(
+    `lsp launch ensure-tool result tool=${toolId} installed=${installed ? "yes" : "no"} path=${installed ?? ""}`,
+  );
+  logLatency({
+    type: "phase",
+    phase: "lsp_launch_ensure_tool_result",
+    filePath: spec.cwd,
+    durationMs: 0,
+    metadata: {
+      tool: toolId,
+      installed: Boolean(installed),
+      path: installed,
+    },
+  });
+  if (!installed) return undefined;
+  try {
+    const proc = await launchWithSpec(spec, installed);
     logSessionStart(
-      `lsp launch install blocked tool=${toolLabel} cwd=${spec.cwd} allowInstall=${allowInstall !== false} globalDisabled=${isLspInstallDisabled()}`,
+      `lsp launch managed success tool=${toolId} command=${installed} source=managed`,
     );
     logLatency({
       type: "phase",
-      phase: "lsp_launch_install_blocked",
+      phase: "lsp_launch_managed_success",
       filePath: spec.cwd,
       durationMs: 0,
       metadata: {
-        tool: toolLabel,
-        allowInstall,
-        globalInstallDisabled: isLspInstallDisabled(),
+        tool: toolId,
+        command: installed,
       },
     });
-    return undefined;
+    return { process: proc, source: "managed" };
+  } catch (err) {
+    reportManagedLaunchFailure(attempt, toolId, installed, err);
+    const looksPathResolved = !installed.includes("/") && !installed.includes("\\");
+    if (!looksPathResolved || !hasSpawnFailureKind(err, "tool-not-found")) return undefined;
+    return relaunchAfterForceReinstall(spec, toolId);
   }
+}
 
-  if (spec.managedToolId) {
-    logSessionStart(`lsp launch ensure-tool start tool=${spec.managedToolId} cwd=${spec.cwd}`);
-    const installed = await ensureTool(spec.managedToolId);
+function reportManagedLaunchFailure(
+  attempt: LaunchAttempt,
+  toolId: string,
+  installed: string,
+  err: LspBoundaryValue,
+): void {
+  const message = err instanceof Error ? err.message : String(err);
+  logSessionStart(`lsp launch managed failed tool=${toolId} command=${installed} error=${message}`);
+  logLatency({
+    type: "phase",
+    phase: "lsp_launch_managed_failed",
+    filePath: attempt.spec.cwd,
+    durationMs: 0,
+    metadata: {
+      tool: toolId,
+      command: installed,
+      error: message,
+    },
+  });
+  trackRuntimeFailure(attempt, err);
+}
+
+async function relaunchAfterForceReinstall(
+  spec: ResolveAndLaunchSpec,
+  toolId: string,
+): Promise<LaunchedLspProcess | undefined> {
+  logSessionStart(`lsp launch managed retry force-reinstall tool=${toolId}`);
+  const reinstalled = await ensureTool(toolId, {
+    forceReinstall: true,
+  });
+  if (!reinstalled) return undefined;
+  try {
+    const proc = await launchWithSpec(spec, reinstalled);
     logSessionStart(
-      `lsp launch ensure-tool result tool=${spec.managedToolId} installed=${installed ? "yes" : "no"} path=${installed ?? ""}`,
+      `lsp launch managed force-reinstall success tool=${toolId} command=${reinstalled}`,
     );
     logLatency({
       type: "phase",
-      phase: "lsp_launch_ensure_tool_result",
+      phase: "lsp_launch_managed_force_reinstall_success",
       filePath: spec.cwd,
       durationMs: 0,
       metadata: {
-        tool: spec.managedToolId,
-        installed: Boolean(installed),
-        path: installed,
+        tool: toolId,
+        command: reinstalled,
       },
     });
-    if (installed) {
-      try {
-        const proc = await launchLSP(installed, spec.args, {
-          cwd: spec.cwd,
-          env: spec.env,
-        });
-        logSessionStart(
-          `lsp launch managed success tool=${spec.managedToolId} command=${installed} source=managed`,
-        );
-        logLatency({
-          type: "phase",
-          phase: "lsp_launch_managed_success",
-          filePath: spec.cwd,
-          durationMs: 0,
-          metadata: {
-            tool: spec.managedToolId,
-            command: installed,
-          },
-        });
-        return { process: proc, source: "managed" };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        logSessionStart(
-          `lsp launch managed failed tool=${spec.managedToolId} command=${installed} error=${message}`,
-        );
-        logLatency({
-          type: "phase",
-          phase: "lsp_launch_managed_failed",
-          filePath: spec.cwd,
-          durationMs: 0,
-          metadata: {
-            tool: spec.managedToolId,
-            command: installed,
-            error: message,
-          },
-        });
-        trackRuntimeFailure(err);
+    return { process: proc, source: "managed" };
+  } catch (retryErr) {
+    logSessionStart(
+      `lsp launch managed force-reinstall failed tool=${toolId} error=${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+    );
+    return undefined;
+  }
+}
 
-        const looksPathResolved = !installed.includes("/") && !installed.includes("\\");
-        if (looksPathResolved && hasSpawnFailureKind(err, "tool-not-found")) {
-          logSessionStart(`lsp launch managed retry force-reinstall tool=${spec.managedToolId}`);
-          const reinstalled = await ensureTool(spec.managedToolId, {
-            forceReinstall: true,
-          });
-          if (reinstalled) {
-            try {
-              const proc = await launchLSP(reinstalled, spec.args, {
-                cwd: spec.cwd,
-                env: spec.env,
-              });
-              logSessionStart(
-                `lsp launch managed force-reinstall success tool=${spec.managedToolId} command=${reinstalled}`,
-              );
-              logLatency({
-                type: "phase",
-                phase: "lsp_launch_managed_force_reinstall_success",
-                filePath: spec.cwd,
-                durationMs: 0,
-                metadata: {
-                  tool: spec.managedToolId,
-                  command: reinstalled,
-                },
-              });
-              return { process: proc, source: "managed" };
-            } catch (retryErr) {
-              logSessionStart(
-                `lsp launch managed force-reinstall failed tool=${spec.managedToolId} error=${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
-              );
-            }
-          }
-        }
-      }
+async function launchAfterRuntimeInstall(
+  attempt: LaunchAttempt,
+): Promise<LaunchedLspProcess | undefined> {
+  const { spec } = attempt;
+  const { runtimeInstall } = spec;
+  if (!runtimeInstall || !(await isOnPath(runtimeInstall.runtimeCommand))) return undefined;
+  if (!(await runtimeInstall.install())) return undefined;
+  for (const command of runtimeInstall.retryCandidates ?? spec.candidates) {
+    try {
+      const proc = await launchWithSpec(spec, command);
+      return { process: proc, source: "managed" };
+    } catch (err) {
+      trackRuntimeFailure(attempt, err);
     }
   }
-
-  if (spec.runtimeInstall && (await isOnPath(spec.runtimeInstall.runtimeCommand))) {
-    const ok = await spec.runtimeInstall.install();
-    if (ok) {
-      const retry = spec.runtimeInstall.retryCandidates ?? spec.candidates;
-      for (const command of retry) {
-        try {
-          const proc = await launchLSP(command, spec.args, {
-            cwd: spec.cwd,
-            env: spec.env,
-          });
-          return { process: proc, source: "managed" };
-        } catch (err) {
-          trackRuntimeFailure(err);
-        }
-      }
-    }
-  }
-
-  if (lastRuntimeFailure) {
-    throw lastRuntimeFailure;
-  }
-
   return undefined;
 }
 
@@ -703,6 +768,11 @@ interface InteractiveServerSpec {
   runtime?: "java";
 }
 
+function interactiveArgs(args: InteractiveServerSpec["args"], root: string): string[] {
+  if (args === undefined) return [];
+  return Array.isArray(args) ? args : args(root);
+}
+
 function createInteractiveServer(spec: InteractiveServerSpec): LSPServerInfo {
   return {
     id: spec.id,
@@ -713,8 +783,7 @@ function createInteractiveServer(spec: InteractiveServerSpec): LSPServerInfo {
       isRuntimeString(spec.command) && isSimpleCommand(spec.command) ? spec.command : undefined,
     async spawn(root) {
       const command = isRuntimeString(spec.command) ? spec.command : spec.command(root);
-      const args =
-        spec.args === undefined ? [] : Array.isArray(spec.args) ? spec.args : spec.args(root);
+      const args = interactiveArgs(spec.args, root);
       if (isSimpleCommand(command) && isDirectLspCommandTemporarilyUnavailable(command)) {
         return undefined;
       }
@@ -774,9 +843,9 @@ export function WorkspacePriorityRoot(
   return async (file: string) => PriorityRoot(markerGroups, excludePatterns, process.cwd())(file);
 }
 
-function isPermissionFsError<T>(err: T): boolean {
-  if (!isFsError(err)) return false;
-  return err.code === "EACCES" || err.code === "EPERM";
+function isPermissionFsError(cause: unknown): boolean {
+  if (!isFsError(cause)) return false;
+  return cause.code === "EACCES" || cause.code === "EPERM";
 }
 
 async function markerExists(dir: string, pattern: string): Promise<boolean> {
@@ -813,11 +882,32 @@ async function markerExists(dir: string, pattern: string): Promise<boolean> {
   }
 }
 
+async function hasAnyMarker(dir: string, patterns: readonly string[]): Promise<boolean> {
+  for (const pattern of patterns) {
+    if (await markerExists(dir, pattern)) return true;
+  }
+  return false;
+}
+
+async function hasIncludedRootMarker(dir: string, includePatterns: string[]): Promise<boolean> {
+  for (const pattern of includePatterns) {
+    if ((await markerExists(dir, pattern)) && !(await isExcludedLspRoot(dir))) return true;
+  }
+  return false;
+}
+
+interface NearestRootSearch {
+  includePatterns: string[];
+  excludePatterns: string[] | undefined;
+  stopDir: string | undefined;
+}
+
 export function NearestRoot(
   includePatterns: string[],
   excludePatterns?: string[],
   stopDir?: string,
 ): RootFunction {
+  const search: NearestRootSearch = { includePatterns, excludePatterns, stopDir };
   const cache = new Map<string, string>();
   const inFlight = new Map<string, Promise<string | undefined>>();
 
@@ -831,50 +921,7 @@ export function NearestRoot(
     const flying = inFlight.get(dirKey);
     if (flying) return flying;
 
-    const promise = (async (): Promise<string | undefined> => {
-      let currentDir = startDir;
-      const fsRoot = path.parse(currentDir).root;
-      const stop = stopDir ? path.resolve(stopDir) : fsRoot;
-
-      while (true) {
-        if (
-          stop !== fsRoot &&
-          currentDir.startsWith(stop + path.sep) === false &&
-          currentDir !== stop
-        ) {
-          break;
-        }
-
-        if (excludePatterns) {
-          let excluded = false;
-          for (const pattern of excludePatterns) {
-            if (await markerExists(currentDir, pattern)) {
-              excluded = true;
-              break;
-            }
-          }
-          if (excluded) {
-            currentDir = path.dirname(currentDir);
-            continue;
-          }
-        }
-
-        for (const pattern of includePatterns) {
-          if ((await markerExists(currentDir, pattern)) && !(await isExcludedLspRoot(currentDir))) {
-            return enforceLspRootCeiling(currentDir, process.cwd(), file);
-          }
-        }
-
-        if (currentDir === stop || currentDir === fsRoot) {
-          break;
-        }
-
-        currentDir = path.dirname(currentDir);
-      }
-
-      return undefined;
-    })();
-
+    const promise = searchNearestRoot(search, startDir, file);
     inFlight.set(dirKey, promise);
     try {
       const result = await promise;
@@ -884,6 +931,35 @@ export function NearestRoot(
       inFlight.delete(dirKey);
     }
   };
+}
+
+async function searchNearestRoot(
+  search: NearestRootSearch,
+  startDir: string,
+  file: string,
+): Promise<string | undefined> {
+  let currentDir = startDir;
+  const fsRoot = path.parse(currentDir).root;
+  const stop = search.stopDir ? path.resolve(search.stopDir) : fsRoot;
+
+  while (true) {
+    if (stop !== fsRoot && !currentDir.startsWith(stop + path.sep) && currentDir !== stop) {
+      break;
+    }
+    if (search.excludePatterns && (await hasAnyMarker(currentDir, search.excludePatterns))) {
+      currentDir = path.dirname(currentDir);
+      continue;
+    }
+    if (await hasIncludedRootMarker(currentDir, search.includePatterns)) {
+      return enforceLspRootCeiling(currentDir, process.cwd(), file);
+    }
+    if (currentDir === stop || currentDir === fsRoot) {
+      break;
+    }
+    currentDir = path.dirname(currentDir);
+  }
+
+  return undefined;
 }
 
 export const createRootDetector = NearestRoot;
@@ -984,7 +1060,7 @@ async function typescriptVersionForTsc(
     }
     let version: string;
     try {
-      const parsed = JSON.parse(manifest);
+      const parsed: unknown = JSON.parse(manifest);
       if (!isPackageVersion(parsed)) return undefined;
       version = parsed.version;
     } catch {
@@ -1051,63 +1127,6 @@ async function findTsserverPath(
   return tsserverForTsc(repairedTsc);
 }
 
-interface NativeTypeScriptLsp {
-  command: string;
-  version: string;
-}
-
-async function findNativeTypeScriptLsp(root: string): Promise<NativeTypeScriptLsp | undefined> {
-  let currentDir = path.resolve(root);
-
-  while (!isAtOrAboveHomeDir(currentDir)) {
-    const typescriptDir = path.join(currentDir, "node_modules", "typescript");
-    const packageJsonPath = path.join(typescriptDir, "package.json");
-
-    let packageJsonText: string;
-    try {
-      packageJsonText = await readFile(packageJsonPath, "utf8");
-    } catch (error) {
-      if (!isFsError(error) || error.code !== "ENOENT") {
-        return undefined;
-      }
-      try {
-        const dirStat = await stat(typescriptDir);
-        if (dirStat.isDirectory()) return undefined;
-      } catch {}
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) return undefined;
-      currentDir = parent;
-      continue;
-    }
-
-    let version: string;
-    try {
-      const parsed = JSON.parse(packageJsonText);
-      if (!isPackageVersion(parsed)) return undefined;
-      version = parsed.version;
-    } catch {
-      return undefined;
-    }
-
-    const majorText = version.split(".", 1)[0] ?? "";
-    const major = /^\d+$/.test(majorText) ? Number(majorText) : Number.NaN;
-    if (!Number.isFinite(major) || major < 7) return undefined;
-
-    const localTsc = path.join(currentDir, "node_modules", ".bin", "tsc");
-    const candidates =
-      process.platform === "win32" ? [`${localTsc}.cmd`, `${localTsc}.exe`, localTsc] : [localTsc];
-
-    for (const command of candidates) {
-      try {
-        await access(command);
-        return { command, version };
-      } catch {}
-    }
-    return undefined;
-  }
-  return undefined;
-}
-
 function dotnetToolCandidates(tool: string): string[] {
   const home = os.homedir();
   return [
@@ -1126,12 +1145,13 @@ function binExeVariants(dir: string, tool: string): string[] {
 }
 
 export function goBinCandidates(tool: string): string[] {
-  const gopath = process.env.GOPATH?.split(path.delimiter)[0] || path.join(os.homedir(), "go");
+  const gopath =
+    nonEmpty(process.env.GOPATH?.split(path.delimiter)[0]) ?? path.join(os.homedir(), "go");
   return [tool, ...binExeVariants(path.join(gopath, "bin"), tool)];
 }
 
 export function cargoBinCandidates(tool: string): string[] {
-  const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo");
+  const cargoHome = nonEmpty(process.env.CARGO_HOME) ?? path.join(os.homedir(), ".cargo");
   return [tool, ...binExeVariants(path.join(cargoHome, "bin"), tool)];
 }
 
@@ -1186,7 +1206,7 @@ export async function detectPythonVenv(root: string): Promise<string | undefined
   return undefined;
 }
 
-const JS_TS_LSP_EXTENSIONS = KIND_EXTENSIONS["jsts"].filter(
+const JS_TS_LSP_EXTENSIONS = KIND_EXTENSIONS.jsts.filter(
   (ext) => ext !== ".svelte" && ext !== ".vue",
 );
 
@@ -1293,15 +1313,15 @@ export const TypeScriptServer: LSPServerInfo = {
     const ataInitialization = defaultTypeScriptInitialization(
       await isAutomaticTypeAcquisitionEnabledAsync(),
     );
-    const nativeLsp = await findNativeTypeScriptLsp(root);
-    if (nativeLsp) {
-      const env = await getToolEnvironment();
+    const protocolEnv = await getToolEnvironment();
+    const protocolLaunch = await resolveTypeScriptProtocolLaunch(root, protocolEnv);
+    if (protocolLaunch) {
       logSessionStart(
-        `lsp typescript-native: version=${nativeLsp.version} command=${nativeLsp.command}`,
+        `lsp typescript-native: backend=${protocolLaunch.backend} version=${protocolLaunch.version} command=${protocolLaunch.command} args=${JSON.stringify(protocolLaunch.args)}`,
       );
-      const proc = await launchLSP(nativeLsp.command, ["--lsp", "--stdio"], {
-        cwd: root,
-        env,
+      const proc = await launchLSP(protocolLaunch.command, protocolLaunch.args, {
+        cwd: protocolLaunch.cwd,
+        env: protocolEnv,
       });
       return {
         process: proc,
@@ -1386,7 +1406,7 @@ export const DenoServer: LSPServerInfo = {
 export const PythonServer: LSPServerInfo = {
   id: "python",
   name: "Pyright Language Server",
-  extensions: KIND_EXTENSIONS["python"],
+  extensions: KIND_EXTENSIONS.python,
   root: RootWithFallback(
     createRootDetector([
       ".git",
@@ -1467,7 +1487,7 @@ export const PythonServer: LSPServerInfo = {
 export const PythonJediServer: LSPServerInfo = {
   id: "python-jedi",
   name: "Jedi Language Server",
-  extensions: KIND_EXTENSIONS["python"],
+  extensions: KIND_EXTENSIONS.python,
   root: RootWithFallback(
     createRootDetector([
       ".git",
@@ -1503,7 +1523,7 @@ export const PythonJediServer: LSPServerInfo = {
 export const GoServer: LSPServerInfo = {
   id: "go",
   name: "gopls",
-  extensions: KIND_EXTENSIONS["go"],
+  extensions: KIND_EXTENSIONS.go,
   root: RootWithFallback(WorkspacePriorityRoot([["go.work"], ["go.mod", "go.sum"], [".git"]])),
   async spawn(root, options) {
     const result = await resolveAndLaunch(
@@ -1536,12 +1556,12 @@ function extractTomlTableSection(content: string, tableName: string): string {
   const match = heading.exec(content);
   if (!match) return "";
   const rest = content.slice(match.index + match[0].length);
-  const nextHeading = rest.match(/^\[{1,2}[^\]]+\]{1,2}[ \t]*(?:#.*)?$/m);
+  const nextHeading = /^\[{1,2}[^\]]+\]{1,2}[ \t]*(?:#.*)?$/m.exec(rest);
   return nextHeading?.index !== undefined ? rest.slice(0, nextHeading.index) : rest;
 }
 
 function parseTomlStringArray(content: string, key: string): string[] {
-  const match = content.match(new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*\\[([\\s\\S]*?)\\]`, "m"));
+  const match = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*\\[([\\s\\S]*?)\\]`, "m").exec(content);
   if (!match) return [];
   return [...match[1].matchAll(/"([^"]*)"|'([^']*)'/g)].map((m) => (m[1] ?? m[2] ?? "").trim());
 }
@@ -1635,7 +1655,7 @@ async function declaresMavenModule(
 ): Promise<boolean> {
   try {
     const content = stripXmlComments(await readFile(parentPomPath, "utf-8"));
-    const modulesBlock = content.match(/<modules>([\s\S]*?)<\/modules>/);
+    const modulesBlock = /<modules>([\s\S]*?)<\/modules>/.exec(content);
     if (!modulesBlock) return false;
     const resolvedChild = path.resolve(childDir);
     for (const match of modulesBlock[1].matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
@@ -1680,7 +1700,7 @@ function JavaWorkspaceRoot(): RootFunction {
 export const RustServer: LSPServerInfo = {
   id: "rust",
   name: "rust-analyzer",
-  extensions: KIND_EXTENSIONS["rust"],
+  extensions: KIND_EXTENSIONS.rust,
   root: RustWorkspaceRoot(),
   async spawn(root, options) {
     const result = await resolveAndLaunch(
@@ -1707,7 +1727,7 @@ export const RustServer: LSPServerInfo = {
 export const RubyServer: LSPServerInfo = {
   id: "ruby",
   name: "Ruby LSP",
-  extensions: KIND_EXTENSIONS["ruby"],
+  extensions: KIND_EXTENSIONS.ruby,
   root: RootWithFallback(PriorityRoot([["Gemfile", ".ruby-version"], [".git"]])),
   initializeTimeoutMs: 30_000,
   clientWaitTimeoutMs: 30_000,
@@ -1751,7 +1771,7 @@ export const RubyServer: LSPServerInfo = {
 export const PHPServer: LSPServerInfo = {
   id: "php",
   name: "Intelephense",
-  extensions: KIND_EXTENSIONS["php"],
+  extensions: KIND_EXTENSIONS.php,
   root: RootWithFallback(createRootDetector(["composer.json", "composer.lock"])),
   async spawn(root, options) {
     const result = await resolveAndLaunch(
@@ -1809,7 +1829,7 @@ function buildPsesArgs(bundleDir: string): string[] {
 export const PowerShellServer: LSPServerInfo = {
   id: "powershell",
   name: "PowerShell Editor Services",
-  extensions: KIND_EXTENSIONS["powershell"],
+  extensions: KIND_EXTENSIONS.powershell,
   root: RootWithFallback(createRootDetector([".git"])),
   spawn(root, options) {
     return resolveAndLaunchBundle(
@@ -1827,7 +1847,7 @@ export const PowerShellServer: LSPServerInfo = {
 export const CSharpServer: LSPServerInfo = {
   id: "csharp",
   name: "csharp-ls",
-  extensions: KIND_EXTENSIONS["csharp"],
+  extensions: KIND_EXTENSIONS.csharp,
   root: createRootDetector([...DOTNET_CSHARP_ROOT_MARKERS]),
   async spawn(root, options) {
     const candidates = dotnetToolCandidates("csharp-ls");
@@ -1851,7 +1871,7 @@ export const CSharpServer: LSPServerInfo = {
 export const OmniSharpServer = createInteractiveServer({
   id: "omnisharp",
   name: "OmniSharp",
-  extensions: KIND_EXTENSIONS["csharp"],
+  extensions: KIND_EXTENSIONS.csharp,
   root: createRootDetector([...DOTNET_CSHARP_ROOT_MARKERS]),
   language: "csharp",
   command: "OmniSharp",
@@ -1861,7 +1881,7 @@ export const OmniSharpServer = createInteractiveServer({
 export const FSharpServer: LSPServerInfo = {
   id: "fsharp",
   name: "FSAutocomplete",
-  extensions: KIND_EXTENSIONS["fsharp"],
+  extensions: KIND_EXTENSIONS.fsharp,
   root: createRootDetector([...DOTNET_FSHARP_ROOT_MARKERS]),
   async spawn(root, options) {
     const candidates = dotnetToolCandidates("fsautocomplete");
@@ -1884,10 +1904,10 @@ export const FSharpServer: LSPServerInfo = {
 export const JavaServer = createInteractiveServer({
   id: "java",
   name: "JDT Language Server",
-  extensions: KIND_EXTENSIONS["java"],
+  extensions: KIND_EXTENSIONS.java,
   root: RootWithFallback(JavaWorkspaceRoot()),
   language: "java",
-  command: () => process.env.JDTLS_PATH || "jdtls",
+  command: () => nonEmpty(process.env.JDTLS_PATH) ?? "jdtls",
   args: (root) => createLombokJdtlsArgs(root),
   runtime: "java",
 });
@@ -1895,7 +1915,7 @@ export const JavaServer = createInteractiveServer({
 export const KotlinServer: LSPServerInfo = {
   id: "kotlin",
   name: "Kotlin Language Server",
-  extensions: KIND_EXTENSIONS["kotlin"],
+  extensions: KIND_EXTENSIONS.kotlin,
   root: RootWithFallback(createRootDetector(["build.gradle.kts", "build.gradle", "pom.xml"])),
   async spawn(root, options) {
     return resolveAndLaunch(
@@ -1912,7 +1932,7 @@ export const KotlinServer: LSPServerInfo = {
 export const SwiftServer = createInteractiveServer({
   id: "swift",
   name: "SourceKit-LSP",
-  extensions: KIND_EXTENSIONS["swift"],
+  extensions: KIND_EXTENSIONS.swift,
   root: createRootDetector(["Package.swift"]),
   language: "swift",
   command: "sourcekit-lsp",
@@ -1921,7 +1941,7 @@ export const SwiftServer = createInteractiveServer({
 export const DartServer = createInteractiveServer({
   id: "dart",
   name: "Dart Analysis Server",
-  extensions: KIND_EXTENSIONS["dart"],
+  extensions: KIND_EXTENSIONS.dart,
   root: RootWithFallback(createRootDetector(["pubspec.yaml"])),
   language: "dart",
   command: "dart",
@@ -1960,7 +1980,7 @@ function createTreeBinaryServer(spec: {
 export const LuaServer: LSPServerInfo = createTreeBinaryServer({
   id: "lua",
   name: "Lua Language Server",
-  extensions: KIND_EXTENSIONS["lua"],
+  extensions: KIND_EXTENSIONS.lua,
   root: createRootDetector([".luarc.json", ".luacheckrc"]),
   binaryName: "lua-language-server",
   binRelPath: "bin/lua-language-server",
@@ -1969,7 +1989,7 @@ export const LuaServer: LSPServerInfo = createTreeBinaryServer({
 export const CppServer: LSPServerInfo = createTreeBinaryServer({
   id: "cpp",
   name: "clangd",
-  extensions: KIND_EXTENSIONS["cxx"],
+  extensions: KIND_EXTENSIONS.cxx,
   root: RootWithFallback(
     createRootDetector(["compile_commands.json", ".clangd", "CMakeLists.txt", "Makefile"]),
   ),
@@ -1981,7 +2001,7 @@ export const CppServer: LSPServerInfo = createTreeBinaryServer({
 export const ZigServer: LSPServerInfo = {
   id: "zig",
   name: "ZLS",
-  extensions: KIND_EXTENSIONS["zig"],
+  extensions: KIND_EXTENSIONS.zig,
   root: RootWithFallback(createRootDetector(["build.zig"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -1999,7 +2019,7 @@ export const ZigServer: LSPServerInfo = {
 export const HaskellServer = createInteractiveServer({
   id: "haskell",
   name: "Haskell Language Server",
-  extensions: KIND_EXTENSIONS["haskell"],
+  extensions: KIND_EXTENSIONS.haskell,
   root: createRootDetector(["stack.yaml", "cabal.project", "*.cabal"]),
   language: "haskell",
   command: "haskell-language-server-wrapper",
@@ -2009,7 +2029,7 @@ export const HaskellServer = createInteractiveServer({
 export const ElixirServer = createInteractiveServer({
   id: "elixir",
   name: "ElixirLS",
-  extensions: KIND_EXTENSIONS["elixir"],
+  extensions: KIND_EXTENSIONS.elixir,
   root: RootWithFallback(createRootDetector(["mix.exs"])),
   language: "elixir",
   command: "elixir-ls",
@@ -2018,7 +2038,7 @@ export const ElixirServer = createInteractiveServer({
 export const ElixirExpertServer: LSPServerInfo = {
   id: "expert",
   name: "Expert",
-  extensions: KIND_EXTENSIONS["elixir"],
+  extensions: KIND_EXTENSIONS.elixir,
   root: RootWithFallback(createRootDetector(["mix.exs"])),
   availabilityKey: "expert",
   async spawn(root, options) {
@@ -2038,7 +2058,7 @@ export const ElixirExpertServer: LSPServerInfo = {
 export const GleamServer: LSPServerInfo = {
   id: "gleam",
   name: "Gleam LSP",
-  extensions: KIND_EXTENSIONS["gleam"],
+  extensions: KIND_EXTENSIONS.gleam,
   root: RootWithFallback(createRootDetector(["gleam.toml"])),
   async spawn(root, options) {
     return resolveAndLaunch(
@@ -2056,7 +2076,7 @@ export const GleamServer: LSPServerInfo = {
 export const MarksmanServer: LSPServerInfo = {
   id: "marksman",
   name: "Marksman",
-  extensions: KIND_EXTENSIONS["markdown"],
+  extensions: KIND_EXTENSIONS.markdown,
   root: RootWithFallback(createRootDetector([".marksman.toml", ".git"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2074,7 +2094,7 @@ export const MarksmanServer: LSPServerInfo = {
 export const OCamlServer = createInteractiveServer({
   id: "ocaml",
   name: "ocamllsp",
-  extensions: KIND_EXTENSIONS["ocaml"],
+  extensions: KIND_EXTENSIONS.ocaml,
   root: createRootDetector(["dune-project", "opam"]),
   language: "ocaml",
   command: "ocamllsp",
@@ -2083,7 +2103,7 @@ export const OCamlServer = createInteractiveServer({
 export const ClojureServer: LSPServerInfo = {
   id: "clojure",
   name: "Clojure LSP",
-  extensions: KIND_EXTENSIONS["clojure"],
+  extensions: KIND_EXTENSIONS.clojure,
   root: createRootDetector(["deps.edn", "project.clj"]),
   async spawn(root, options) {
     return resolveAndLaunch(
@@ -2101,7 +2121,7 @@ export const ClojureServer: LSPServerInfo = {
 export const CueServer: LSPServerInfo = {
   id: "cue",
   name: "CUE Language Server",
-  extensions: KIND_EXTENSIONS["cue"],
+  extensions: KIND_EXTENSIONS.cue,
   root: RootWithFallback(createRootDetector(["cue.mod", ".git"])),
   async spawn(root, options) {
     return resolveAndLaunch(
@@ -2119,7 +2139,7 @@ export const CueServer: LSPServerInfo = {
 export const TerraformServer: LSPServerInfo = {
   id: "terraform",
   name: "Terraform LSP",
-  extensions: KIND_EXTENSIONS["terraform"],
+  extensions: KIND_EXTENSIONS.terraform,
   root: RootWithFallback(createRootDetector([".terraform.lock.hcl", ".terraform"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2137,7 +2157,7 @@ export const TerraformServer: LSPServerInfo = {
 export const NixServer = createInteractiveServer({
   id: "nix",
   name: "nixd",
-  extensions: KIND_EXTENSIONS["nix"],
+  extensions: KIND_EXTENSIONS.nix,
   root: createRootDetector(["flake.nix"]),
   language: "nix",
   command: "nixd",
@@ -2164,7 +2184,7 @@ export const BashServer: LSPServerInfo = {
 export const FishServer: LSPServerInfo = {
   id: "fish",
   name: "Fish Language Server",
-  extensions: KIND_EXTENSIONS["fish"],
+  extensions: KIND_EXTENSIONS.fish,
   root: RootWithFallback(createRootDetector([".git"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2182,7 +2202,7 @@ export const FishServer: LSPServerInfo = {
 export const CMakeServer: LSPServerInfo = {
   id: "cmake",
   name: "CMake Language Server",
-  extensions: [...KIND_EXTENSIONS["cmake"], "CMakeLists.txt"],
+  extensions: [...KIND_EXTENSIONS.cmake, "CMakeLists.txt"],
   root: RootWithFallback(createRootDetector(["CMakeLists.txt", ".git"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2223,7 +2243,7 @@ export const DockerServer: LSPServerInfo = {
 export const YamlServer: LSPServerInfo = {
   id: "yaml",
   name: "YAML Language Server",
-  extensions: KIND_EXTENSIONS["yaml"],
+  extensions: KIND_EXTENSIONS.yaml,
   root: RootWithFallback(
     PriorityRoot([[".yamllint", "yamllint.yml", "yamllint.yaml", "pyproject.toml"], [".git"]]),
   ),
@@ -2243,7 +2263,7 @@ export const YamlServer: LSPServerInfo = {
 export const JsonServer: LSPServerInfo = {
   id: "json",
   name: "VSCode JSON Language Server",
-  extensions: KIND_EXTENSIONS["json"],
+  extensions: KIND_EXTENSIONS.json,
   root: RootWithFallback(
     WorkspacePriorityRoot([["package.json", "tsconfig.json", "jsconfig.json"], [".git"]]),
   ),
@@ -2263,7 +2283,7 @@ export const JsonServer: LSPServerInfo = {
 export const HtmlServer: LSPServerInfo = {
   id: "html",
   name: "VSCode HTML Language Server",
-  extensions: KIND_EXTENSIONS["html"],
+  extensions: KIND_EXTENSIONS.html,
   root: RootWithFallback(
     IgnoreHomeRoot(PriorityRoot([["package.json", "index.html", "vite.config.ts"]])),
   ),
@@ -2283,7 +2303,7 @@ export const HtmlServer: LSPServerInfo = {
 export const TomlServer: LSPServerInfo = {
   id: "toml",
   name: "Taplo",
-  extensions: KIND_EXTENSIONS["toml"],
+  extensions: KIND_EXTENSIONS.toml,
   root: RootWithFallback(PriorityRoot([["pyproject.toml", "Cargo.toml", "taplo.toml"], [".git"]])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2301,7 +2321,7 @@ export const TomlServer: LSPServerInfo = {
 export const PrismaServer: LSPServerInfo = {
   id: "prisma",
   name: "Prisma Language Server",
-  extensions: KIND_EXTENSIONS["prisma"],
+  extensions: KIND_EXTENSIONS.prisma,
   root: RootWithFallback(createRootDetector(["prisma/schema.prisma", "schema.prisma"])),
   spawn(root, options) {
     return resolveAndLaunch(
@@ -2408,7 +2428,7 @@ export const SvelteServer: LSPServerInfo = {
 export const CssServer: LSPServerInfo = {
   id: "css",
   name: "CSS Language Server",
-  extensions: KIND_EXTENSIONS["css"],
+  extensions: KIND_EXTENSIONS.css,
   root: RootWithFallback(
     IgnoreHomeRoot(
       PriorityRoot([["package.json", "postcss.config.js", "tailwind.config.js", "vite.config.ts"]]),
@@ -2467,7 +2487,7 @@ export const OpengrepServer: LSPServerInfo = {
   name: "Opengrep Security Scanner",
   role: "auxiliary",
   extensions: OPENGREP_EXTENSIONS,
-  root: RootWithFallback(NearestRoot([".git"]), async () => process.cwd()),
+  root: RootWithFallback(NearestRoot([".git"]), () => Promise.resolve(process.cwd())),
   availabilityKey: "opengrep",
   initializeTimeoutMs: 15000,
   async spawn(root, options) {
@@ -2521,7 +2541,7 @@ export const AstGrepServer: LSPServerInfo = {
   extensions: AST_GREP_EXTENSIONS,
   root: RootWithFallback(
     createRootDetector(["sgconfig.yml", "sgconfig.yaml"]),
-    RootWithFallback(NearestRoot([".git"]), async () => process.cwd()),
+    RootWithFallback(NearestRoot([".git"]), () => Promise.resolve(process.cwd())),
   ),
   availabilityKey: "ast-grep",
   notifyInflightLimit: 4,
@@ -2548,7 +2568,7 @@ export const AstGrepServer: LSPServerInfo = {
   autoInstall: async () => Boolean(await ensureTool("ast-grep")),
 };
 
-const ZIZMOR_EXTENSIONS: readonly string[] = KIND_EXTENSIONS["yaml"];
+const ZIZMOR_EXTENSIONS: readonly string[] = KIND_EXTENSIONS.yaml;
 
 export const ZizmorServer: LSPServerInfo = {
   id: "zizmor",
@@ -2556,7 +2576,7 @@ export const ZizmorServer: LSPServerInfo = {
   role: "auxiliary",
   extensions: ZIZMOR_EXTENSIONS,
   pathFilter: isZizmorAuditTarget,
-  root: RootWithFallback(NearestRoot([".git"]), async () => process.cwd()),
+  root: RootWithFallback(NearestRoot([".git"]), () => Promise.resolve(process.cwd())),
   availabilityKey: "zizmor",
   async spawn(root, options) {
     const ghToken = await resolveZizmorGitHubToken();
@@ -2573,7 +2593,7 @@ export const ZizmorServer: LSPServerInfo = {
 };
 
 const TYPOS_EXTENSIONS: readonly string[] = Array.from(
-  new Set([...OPENGREP_EXTENSIONS, ...KIND_EXTENSIONS["markdown"]]),
+  new Set([...OPENGREP_EXTENSIONS, ...KIND_EXTENSIONS.markdown]),
 );
 
 function typosInitialization(root: string): InitializationConfig | undefined {
@@ -2606,7 +2626,7 @@ export const TyposServer: LSPServerInfo = {
   name: "typos Spell Checker",
   role: "auxiliary",
   extensions: TYPOS_EXTENSIONS,
-  root: RootWithFallback(NearestRoot([".git"]), async () => process.cwd()),
+  root: RootWithFallback(NearestRoot([".git"]), () => Promise.resolve(process.cwd())),
   availabilityKey: "typos-lsp",
   async spawn(root, options) {
     const launched = await resolveAndLaunch(

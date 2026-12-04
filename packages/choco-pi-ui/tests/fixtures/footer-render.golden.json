@@ -1,0 +1,247 @@
+{
+  "builtin": {
+    "0": [""],
+    "1": ["s\u001b[0m"],
+    "2": ["s\u001b[0m"],
+    "60": [" syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword\u001b[0m "],
+    "120": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»\u001b[0m "
+    ],
+    "240": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0] "
+    ],
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                            main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "plain-git-counts": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$✘»!T+?↑]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "behind-only": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                              main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "behind-only-plain": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$✘»!T+?↓]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "detached": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*HEAD*] success[*(abcdef1 v1.2.0)*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                   main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "detached-no-tag": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*HEAD*] success[*(abcdef1)*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                          main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "detached-no-branch-seg": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*abcdef1 v1*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                                                     main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "clean": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*]                                                                                                                                                                          main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] "
+    ]
+  },
+  "context-error": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                main-model Anthropicmuted[ | ]error[*99.0%/1.0k*] error[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "context-normal": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                     main-model Anthropicmuted[ | ]muted[1.0%/1.0k] muted[(auto)]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "context-fallback": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                    main-model Anthropicmuted[ | ]muted[25.0%/1.0k] muted[(auto)]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "sep-pipe": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                            main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "sep-dot": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                            main-model Anthropicmuted[ · ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ · ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ · ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "sep-chevron": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                            main-model Anthropicmuted[ › ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ › ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ › ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "sep-none": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                  main-model Anthropicmuted[ ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "terminal-colors": {
+    "400": [
+      " \u001b[1;36mrepo\u001b[0m in \u001b[1;32mMain\u001b[0m on \u001b[1;35m\u001b[0m \u001b[1;35mfeature/refactor-footer\u001b[0m \u001b[1;31m[=$2✘»!T+?↑2↓1]\u001b[0m \u001b[1;31mREBASING 1/3\u001b[0m \u001b[1;32m+10\u001b[0m \u001b[1;31m−3\u001b[0m is \u001b[38;5;208m 1.0.0\u001b[0m via \u001b[32mN 24.1.0\u001b[0m                                                                                                                                                                                                                                main-model Anthropic\u001b[90m | \u001b[0m\u001b[1;33m80.0%/1.0k\u001b[0m \u001b[1;33m(auto)\u001b[0m\u001b[90m | \u001b[0m\u001b[90m↑10 ↓20\u001b[0m \u001b[90mR30\u001b[0m \u001b[90mW40\u001b[0m\u001b[90m | \u001b[0m\u001b[1;32m$1.234\u001b[0m \u001b[1;32m(sub)\u001b[0m "
+    ]
+  },
+  "model-id-provider-dup": {
+    "400": [
+      " syntaxFunction[*repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                anthropic-claudemuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "path-full": {
+    "400": [
+      " syntaxFunction[*/repo*] in success[*Main*] on syntaxKeyword[**] syntaxKeyword[*feature…*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[*+10*] error[*−3*] is \u001b[38;5;208m 1.0.0\u001b[0m via success[N 24.1.0]                                          main-model Anthropicmuted[ | ]warning[*80.0%/1.0k*] warning[*(auto)*]muted[ | ]muted[↑10 ↓20] muted[R30] muted[W40]muted[ | ]success[*$1.234*] success[*(sub)*] "
+    ]
+  },
+  "format-all": {
+    "120": [
+      " syntaxFunction[*repo*] success[*Main*] syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2\u001b[0m "
+    ],
+    "400": [
+      " syntaxFunction[*repo*] success[*Main*] syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*] error[*[=$2✘»!T+?↑2↓1]*] error[*REBASING 1/3*] success[N 24.1.0] main-model Anthropic warning[*80.0%/1.0k*] muted[↑10 ↓20] muted[R30] muted[W40] success[*$1.234*] success[*(sub)*] warning[*(auto)*] is \u001b[38;5;208m 1.0.0\u001b[0m \u001b[38;5;208m1.0.0\u001b[0m muted[ | ]  success[*v1.2.0*] success[*+10*] error[*−3*] success[*+10*] error[*−3*]  "
+    ]
+  },
+  "format-split": {
+    "70": [" syntaxFunction[*repo*] syntaxKeyword[**] syntaxKeyword[*feature/ref\u001b[0m "],
+    "200": [
+      " syntaxFunction[*repo*] syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*]                                 main-model                                  warning[*80.0%/1.0k*] success[*$1.234*] "
+    ],
+    "400": [
+      " syntaxFunction[*repo*] syntaxKeyword[**] syntaxKeyword[*feature/refactor-footer*]                                                                                                                                     main-model                                                                                                                                      warning[*80.0%/1.0k*] success[*$1.234*] "
+    ]
+  },
+  "format-no-git-icon": {
+    "400": [
+      " syntaxKeyword[*feature/refactor-footer*]                                                                                                                                                                                                                                                                                                                                                                       "
+    ]
+  },
+  "format-empty-metrics": {
+    "400": [
+      " success[*v1.2.0*] warning[P]                                                                                                                                                                                                                                                                                                                                                                                   "
+    ]
+  },
+  "statuses": {
+    "60": [" repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] \u001b[0m "],
+    "80": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 \u001b[0m "
+    ],
+    "100": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.\u001b[0m "
+    ],
+    "120": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "150": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "200": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left st\u001b[0m…\u001b[0m right st\u001b[0m…\u001b[0m | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ],
+    "300": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left status                                     mid status                                     right status | \u001b[31mred\u001b[0m orig | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ]
+  },
+  "statuses-left-only": {
+    "120": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "150": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "300": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left status | mid status | right status | \u001b[31mred\u001b[0m orig | off                                                                 main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ]
+  },
+  "statuses-right-only": {
+    "120": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "150": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 "
+    ],
+    "300": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0                                                                 left status | mid status | right status | \u001b[31mred\u001b[0m orig | off | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ]
+  },
+  "statuses-format": {
+    "120": [
+      " repo | left status                      main-model | mid status                       right status | \u001b[31mred\u001b[0m orig | $1.234 "
+    ],
+    "300": [
+      " repo | left status                                                                                                                main-model | mid status                                                                                                                 right status | \u001b[31mred\u001b[0m orig | $1.234 "
+    ]
+  },
+  "responsive": {
+    "20": [" repo in Main ", " on \u001b[0m…\u001b[0m [=\u001b[0m…\u001b[0m… "],
+    "40": [
+      " repo in Main on \u001b[0m…\u001b[0m [=$2✘»!T+?↑2\u001b[0m…\u001b[0m ",
+      " 80.0%/1.0k | ↑10 ↓20 "
+    ],
+    "70": [
+      " repo in Main on  feature/ref\u001b[0m…\u001b[0m [=$2✘»!T+?↑2↓1] 80.0%/1.0k | ↑10 ↓20 "
+    ],
+    "100": [" repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] 80.0%/1.0k | ↑10 ↓20 "],
+    "140": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 ",
+      " main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ],
+    "200": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0                        main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ],
+    "400": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0                                                                                                                                                                                                                                main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ]
+  },
+  "responsive-statuses": {
+    "40": [
+      " repo in Main on \u001b[0m…\u001b[0m [=$2✘»!T+?↑2\u001b[0m…\u001b[0m ",
+      " 80.0%/1.0k | ↑10 ↓20 "
+    ],
+    "70": [
+      " repo in Main on  feature/ref\u001b[0m…\u001b[0m [=$2✘»!T+?↑2↓1] 80.0%/1.0k | ↑10 ↓20 "
+    ],
+    "100": [" repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] 80.0%/1.0k | ↑10 ↓20 "],
+    "140": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left status ",
+      " mid status right status | \u001b[31mred\u001b[0m orig | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ],
+    "200": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left status ",
+      " mid status right status | \u001b[31mred\u001b[0m orig | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ],
+    "400": [
+      " repo in Main on  feature/refactor-footer [=$2✘»!T+?↑2↓1] REBASING 1/3 +10 −3 is \u001b[38;5;208m 1.0.0\u001b[0m via N 24.1.0 | left status                                                                                       mid status                                                                                       right status | \u001b[31mred\u001b[0m orig | main-model Anthropic | 80.0%/1.0k (auto) | ↑10 ↓20 R30 W40 | $1.234 (sub) "
+    ]
+  },
+  "responsive-compact-format": {
+    "25": [
+      " repo Main \u001b[0m…\u001b[0m [=$2✘»!T\u001b[0m…\u001b[0m ",
+      " left status mid status… "
+    ],
+    "40": [
+      " repo Main \u001b[0m…\u001b[0m [=$2✘»!T+?↑2↓1] ",
+      " left status mid status right status… "
+    ],
+    "60": [
+      " repo Main  featur\u001b[0m…\u001b[0m [=$2✘»!T+?↑2↓1] | left status ",
+      " mid status right status \u001b[31mred\u001b[0m orig… "
+    ],
+    "100": [
+      " repo Main  feature/refactor-footer [=$2✘»!T+?↑2↓1] | left status mid status right status \u001b[31mred\u001b[0m orig ",
+      " main-model 80.0%/1.0k $1.234 "
+    ]
+  },
+  "responsive-unlimited": {
+    "30": [
+      " repo in Main on \u001b[0m…\u001b[0m [=$2✘»!\u001b[0m…\u001b[0m ",
+      " 80.0%/1.0k | ↑10 ↓20 "
+    ],
+    "60": [" repo in Main on  featur\u001b[0m…\u001b[0m [=$2✘»!T+?↑2↓1] 80.0%/1.0k ", " ↑10 ↓20 "]
+  }
+}

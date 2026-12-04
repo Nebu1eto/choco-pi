@@ -44,6 +44,7 @@ import {
   type SearchRouting,
   type SearchScope,
 } from "../index.ts";
+import { settle } from "./test-support.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -76,7 +77,7 @@ function adapter(
       },
     },
     availability: () => ({ status: "available" }),
-    execute: async () => result(id),
+    execute: () => settle(() => result(id)),
     ...overrides,
   };
 }
@@ -212,10 +213,11 @@ test("auto is OpenAI-first and transport priority ignores conversation provider"
   registerSearchAdapter(
     scope,
     adapter("web-access.exa", "exa", {
-      execute: async () => {
-        calls.push("exa");
-        return result("exa");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("exa");
+          return result("exa");
+        }),
     }),
   );
   registerSearchAdapter(
@@ -223,10 +225,11 @@ test("auto is OpenAI-first and transport priority ignores conversation provider"
     adapter("web-access.openai", "openai", {
       priority: 20,
       billing: "api",
-      execute: async () => {
-        calls.push("responses");
-        return result("responses");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("responses");
+          return result("responses");
+        }),
     }),
   );
   registerSearchAdapter(
@@ -234,10 +237,11 @@ test("auto is OpenAI-first and transport priority ignores conversation provider"
     adapter("codex.web_run", "openai", {
       priority: 10,
       billing: "subscription",
-      execute: async () => {
-        calls.push("codex");
-        return result("codex");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("codex");
+          return result("codex");
+        }),
     }),
   );
   const response = await search({ query: "query" }, { scope });
@@ -358,9 +362,10 @@ test("billed API does not follow an attempted subscription unless enabled", asyn
     adapter("codex", "openai", {
       priority: 1,
       billing: "subscription",
-      execute: async () => {
-        throw new SearchError("transient", "subscription failed");
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("transient", "subscription failed");
+        }),
     }),
   );
   registerSearchAdapter(
@@ -368,10 +373,11 @@ test("billed API does not follow an attempted subscription unless enabled", asyn
     adapter("responses", "openai", {
       priority: 2,
       billing: "api",
-      execute: async () => {
-        apiCalls += 1;
-        return result("api");
-      },
+      execute: () =>
+        settle(() => {
+          apiCalls += 1;
+          return result("api");
+        }),
     }),
   );
   await expectKind(search({ query: "q", provider: "openai" }, { scope }), "transient");
@@ -391,19 +397,21 @@ test("typed fallback is bounded and hard-stop errors cannot be configured around
     scope,
     adapter("first", "openai", {
       priority: 1,
-      execute: async () => {
-        throw new SearchError("network", "offline");
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("network", "offline");
+        }),
     }),
   );
   registerSearchAdapter(
     scope,
     adapter("second", "openai", {
       priority: 2,
-      execute: async () => {
-        secondCalls += 1;
-        return result("second");
-      },
+      execute: () =>
+        settle(() => {
+          secondCalls += 1;
+          return result("second");
+        }),
     }),
   );
   assert.equal((await search({ query: "q", provider: "openai" }, { scope })).adapterId, "second");
@@ -415,19 +423,21 @@ test("typed fallback is bounded and hard-stop errors cannot be configured around
     hard,
     adapter("auth", "openai", {
       priority: 1,
-      execute: async () => {
-        throw new SearchError("auth", "denied");
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("auth", "denied");
+        }),
     }),
   );
   registerSearchAdapter(
     hard,
     adapter("later", "openai", {
       priority: 2,
-      execute: async () => {
-        forbiddenFallback += 1;
-        return result("later");
-      },
+      execute: () =>
+        settle(() => {
+          forbiddenFallback += 1;
+          return result("later");
+        }),
     }),
   );
   await expectKind(
@@ -441,9 +451,10 @@ test("typed fallback is bounded and hard-stop errors cannot be configured around
     quota,
     adapter("quota", "openai", {
       priority: 1,
-      execute: async () => {
-        throw new SearchError("quota", "limited", { retryable: false });
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("quota", "limited", { retryable: false });
+        }),
     }),
   );
   registerSearchAdapter(quota, adapter("later", "openai", { priority: 2 }));
@@ -457,7 +468,7 @@ test("empty results succeed and malformed adapter output records only an error",
   const { scope } = setup();
   registerSearchAdapter(
     scope,
-    adapter("empty", "openai", { execute: async () => ({ answer: "", results: [] }) }),
+    adapter("empty", "openai", { execute: () => settle(() => ({ answer: "", results: [] })) }),
   );
   assert.deepEqual((await search({ query: "q" }, { scope })).results, []);
 
@@ -469,11 +480,11 @@ test("empty results succeed and malformed adapter output records only an error",
   };
   registerSearchAdapter(
     malformed,
-    adapter("bad", "openai", { priority: 1, execute: async () => invalidResponse }),
+    adapter("bad", "openai", { priority: 1, execute: () => settle(() => invalidResponse) }),
   );
   registerSearchAdapter(
     malformed,
-    adapter("good", "openai", { priority: 2, execute: async () => result("good") }),
+    adapter("good", "openai", { priority: 2, execute: () => settle(() => result("good")) }),
   );
   const recovered = await search({ query: "q", provider: "openai" }, { scope: malformed });
   assert.deepEqual(
@@ -488,10 +499,11 @@ test("session invalidation, caller cancellation, and deadlines stop fallback", a
   registerSearchAdapter(
     staleSetup.scope,
     adapter("stale", "openai", {
-      execute: async () => {
-        bindSearchSession(staleSetup.scope, replacement);
-        return result("stale");
-      },
+      execute: () =>
+        settle(() => {
+          bindSearchSession(staleSetup.scope, replacement);
+          return result("stale");
+        }),
     }),
   );
   await expectKind(search({ query: "q" }, { scope: staleSetup.scope }), "stale-context");
@@ -507,7 +519,9 @@ test("session invalidation, caller cancellation, and deadlines stop fallback", a
           new Promise<SearchAdapterResponse>((_resolve, reject) => {
             context.signal.addEventListener(
               "abort",
-              () => reject(new DOMException("Aborted", "AbortError")),
+              () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              },
               { once: true },
             );
           }),
@@ -517,14 +531,18 @@ test("session invalidation, caller cancellation, and deadlines stop fallback", a
       scope,
       adapter("fallback", "openai", {
         priority: 2,
-        execute: async () => {
-          fallbackCalls += 1;
-          return result("fallback");
-        },
+        execute: () =>
+          settle(() => {
+            fallbackCalls += 1;
+            return result("fallback");
+          }),
       }),
     );
     const controller = new AbortController();
-    if (mode === "cancel") setTimeout(() => controller.abort(), 5);
+    if (mode === "cancel")
+      setTimeout(() => {
+        controller.abort();
+      }, 5);
     await expectKind(
       search(
         { query: "q", provider: "openai" },
@@ -568,7 +586,9 @@ test("pre-cancelled requests skip availability and total deadlines abort transpo
         new Promise<SearchAdapterResponse>((_resolve, reject) => {
           context.signal.addEventListener(
             "abort",
-            () => reject(new DOMException("Aborted", "AbortError")),
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
             { once: true },
           );
         }),
@@ -578,10 +598,11 @@ test("pre-cancelled requests skip availability and total deadlines abort transpo
     deadline,
     adapter("fallback", "openai", {
       priority: 2,
-      execute: async () => {
-        fallbackCalls += 1;
-        return result("fallback");
-      },
+      execute: () =>
+        settle(() => {
+          fallbackCalls += 1;
+          return result("fallback");
+        }),
     }),
   );
   await expectKind(
@@ -603,7 +624,9 @@ test("default deadlines preserve 20-second transports, retry slow attempts at 25
     adapter("normal", "openai", {
       execute: async () =>
         new Promise<SearchAdapterResponse>((resolve) => {
-          setTimeout(() => resolve(result("normal")), 20_000);
+          setTimeout(() => {
+            resolve(result("normal"));
+          }, 20_000);
         }),
     }),
   );
@@ -630,7 +653,9 @@ test("default deadlines preserve 20-second transports, retry slow attempts at 25
         new Promise<SearchAdapterResponse>((_resolve, reject) => {
           context.signal.addEventListener(
             "abort",
-            () => reject(new DOMException("Aborted", "AbortError")),
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
             { once: true },
           );
         }),
@@ -640,10 +665,11 @@ test("default deadlines preserve 20-second transports, retry slow attempts at 25
     retry,
     adapter("fallback", "openai", {
       priority: 2,
-      execute: async () => {
-        fallbackCalls += 1;
-        return result("fallback");
-      },
+      execute: () =>
+        settle(() => {
+          fallbackCalls += 1;
+          return result("fallback");
+        }),
     }),
   );
   const retriedSearch = search({ query: "q", provider: "openai" }, { scope: retry });
@@ -691,16 +717,17 @@ test("native references retain stable ownership and reject foreign sessions", as
     scope,
     adapter("browser", "brave", {
       capabilities: { actions: ["search", "open"] },
-      execute: async (request, context) => {
-        if (request.action === "open") {
-          receivedNative = context.reference?.native;
-          return result("opened");
-        }
-        return {
-          ...result("search"),
-          references: [{ id: "native-1", kind: "page", native: { ref_id: "turn0search0" } }],
-        };
-      },
+      execute: (request, context) =>
+        settle(() => {
+          if (request.action === "open") {
+            receivedNative = context.reference?.native;
+            return result("opened");
+          }
+          return {
+            ...result("search"),
+            references: [{ id: "native-1", kind: "page", native: { ref_id: "turn0search0" } }],
+          };
+        }),
     }),
   );
   const initial = await search({ query: "q", provider: "brave" }, { scope });
@@ -731,13 +758,14 @@ test("live scopes have globally unique session and public reference identities",
   const referenceAdapter = (id: string) =>
     adapter(id, "brave", {
       capabilities: { actions: ["search", "open"] },
-      execute: async (_request, context) => {
-        backendSessionIds.push(context.session.id);
-        return {
-          ...result(id),
-          references: [{ id: "same-native-id", kind: "page", native: { ref_id: "same" } }],
-        };
-      },
+      execute: (_request, context) =>
+        settle(() => {
+          backendSessionIds.push(context.session.id);
+          return {
+            ...result(id),
+            references: [{ id: "same-native-id", kind: "page", native: { ref_id: "same" } }],
+          };
+        }),
     });
   registerSearchAdapter(left.scope, referenceAdapter("browser"));
   registerSearchAdapter(right.scope, referenceAdapter("browser"));
@@ -788,10 +816,11 @@ test("direct URL open is validated and routes only to capable adapters", async (
     scope,
     adapter("openai", "openai", {
       capabilities: { actions: ["search", "open"] },
-      execute: async () => {
-        incompatibleCalls += 1;
-        return result("wrong");
-      },
+      execute: () =>
+        settle(() => {
+          incompatibleCalls += 1;
+          return result("wrong");
+        }),
     }),
   );
   registerSearchAdapter(
@@ -801,10 +830,11 @@ test("direct URL open is validated and routes only to capable adapters", async (
         actions: ["search", "open"],
         constraints: { url: true, lineno: true, recencyDays: true, searchContextSize: true },
       },
-      execute: async (request) => {
-        openedUrl = request.url;
-        return result("opened");
-      },
+      execute: (request) =>
+        settle(() => {
+          openedUrl = request.url;
+          return result("opened");
+        }),
     }),
   );
   const opened = await search(
@@ -875,20 +905,22 @@ test("explicit provider navigation cannot cross the reference owner", async () =
     scope,
     adapter("browser", "brave", {
       capabilities: { actions: ["search", "open"] },
-      execute: async () => ({
-        ...result("brave"),
-        references: [{ id: "native", kind: "page" }],
-      }),
+      execute: () =>
+        settle(() => ({
+          ...result("brave"),
+          references: [{ id: "native", kind: "page" }],
+        })),
     }),
   );
   registerSearchAdapter(
     scope,
     adapter("exa", "exa", {
       capabilities: { actions: ["search", "open"] },
-      execute: async () => {
-        exaCalls += 1;
-        return result("exa");
-      },
+      execute: () =>
+        settle(() => {
+          exaCalls += 1;
+          return result("exa");
+        }),
     }),
   );
   const initial = await search({ query: "q", provider: "brave" }, { scope });
@@ -918,12 +950,13 @@ test("reference ownership pins its adapter without bypassing configured routing"
         braveAvailabilityChecks += 1;
         return { status: "available" };
       },
-      execute: async (request) => {
-        braveCalls += 1;
-        return request.action === "open"
-          ? result("opened")
-          : { ...result("brave"), references: [{ id: "native", kind: "page" }] };
-      },
+      execute: (request) =>
+        settle(() => {
+          braveCalls += 1;
+          return request.action === "open"
+            ? result("opened")
+            : { ...result("brave"), references: [{ id: "native", kind: "page" }] };
+        }),
     }),
   );
   registerSearchAdapter(
@@ -934,10 +967,11 @@ test("reference ownership pins its adapter without bypassing configured routing"
         syntheticAvailabilityChecks += 1;
         return { status: "available" };
       },
-      execute: async () => {
-        syntheticCalls += 1;
-        return result("synthetic");
-      },
+      execute: () =>
+        settle(() => {
+          syntheticCalls += 1;
+          return result("synthetic");
+        }),
     }),
   );
   const initial = await search({ query: "q", provider: "brave" }, { scope });
@@ -1001,19 +1035,21 @@ test("configured routing providers are sequential while request arrays and all f
   registerSearchAdapter(
     scope,
     adapter("openai", "openai", {
-      execute: async () => {
-        calls.push("openai");
-        return result("openai");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("openai");
+          return result("openai");
+        }),
     }),
   );
   registerSearchAdapter(
     scope,
     adapter("exa", "exa", {
-      execute: async () => {
-        calls.push("exa");
-        return result("exa");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("exa");
+          return result("exa");
+        }),
     }),
   );
   const routed = await search(
@@ -1048,19 +1084,21 @@ test("configured sequential routing falls through only on allowed errors", async
   registerSearchAdapter(
     scope,
     adapter("openai", "openai", {
-      execute: async () => {
-        calls.push("openai");
-        throw new SearchError("network", "offline");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("openai");
+          throw new SearchError("network", "offline");
+        }),
     }),
   );
   registerSearchAdapter(
     scope,
     adapter("exa", "exa", {
-      execute: async () => {
-        calls.push("exa");
-        return result("exa");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("exa");
+          return result("exa");
+        }),
     }),
   );
   const response = await search(
@@ -1078,19 +1116,21 @@ test("adapter config failures and availability errors stop automatic routing", a
     const override: Partial<SearchAdapter> =
       failure === "execute"
         ? {
-            execute: async () => {
-              throw new SearchError("config", "fixture invalid configuration");
-            },
+            execute: () =>
+              settle(() => {
+                throw new SearchError("config", "fixture invalid configuration");
+              }),
           }
         : { availability: () => ({ status: "error", reason: "fixture unavailable" }) };
     registerSearchAdapter(scope, adapter("openai", "openai", override));
     registerSearchAdapter(
       scope,
       adapter("exa", "exa", {
-        execute: async () => {
-          exaCalls += 1;
-          return result("exa");
-        },
+        execute: () =>
+          settle(() => {
+            exaCalls += 1;
+            return result("exa");
+          }),
       }),
     );
     await expectKind(search({ query: "fixture" }, { scope }), "config");
@@ -1111,9 +1151,10 @@ test("resolved availability billing blocks paid fallback only after subscription
         billing: "subscription",
         transport: "native-subscription",
       }),
-      execute: async () => {
-        throw new SearchError("network", "subscription offline");
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("network", "subscription offline");
+        }),
     }),
   );
   registerSearchAdapter(
@@ -1122,10 +1163,11 @@ test("resolved availability billing blocks paid fallback only after subscription
       priority: 2,
       billing: "unknown",
       availability: () => ({ status: "available", billing: "api", transport: "billed-api" }),
-      execute: async () => {
-        apiCalls += 1;
-        return result("api");
-      },
+      execute: () =>
+        settle(() => {
+          apiCalls += 1;
+          return result("api");
+        }),
     }),
   );
   let blocked: SearchError | undefined;
@@ -1168,6 +1210,32 @@ test("resolved availability billing blocks paid fallback only after subscription
   assert.equal(initialApi.transport, "configured-api");
 });
 
+const BILLED_FALLBACK_DISABLED = "billed API fallback is disabled after a subscription attempt";
+
+function recordingExecute(calls: string[], id: string) {
+  return () =>
+    settle(() => {
+      calls.push(id);
+      return result(id);
+    });
+}
+
+async function searchFailure(
+  request: Parameters<typeof search>[0],
+  options: Parameters<typeof search>[1],
+): Promise<SearchError | undefined> {
+  try {
+    await search(request, options);
+  } catch (cause) {
+    if (isSearchError(cause)) return cause;
+  }
+  return undefined;
+}
+
+function routeMiss(adapterId: string, outcome: string, reason: string) {
+  return { adapterId, outcome, errorKind: undefined, reason };
+}
+
 test("automatic routing preserves a substantive failure and snapshots every later route miss", async () => {
   const { scope } = setup();
   const unexpectedExecutions: string[] = [];
@@ -1176,9 +1244,10 @@ test("automatic routing preserves a substantive failure and snapshots every late
     adapter("openai-subscription", "openai", {
       priority: 1,
       billing: "subscription",
-      execute: async () => {
-        throw new SearchError("transient", "temporary native transport failure");
-      },
+      execute: () =>
+        settle(() => {
+          throw new SearchError("transient", "temporary native transport failure");
+        }),
     }),
   );
   for (const [id, family] of [
@@ -1189,10 +1258,7 @@ test("automatic routing preserves a substantive failure and snapshots every late
       scope,
       adapter(id, family, {
         billing: "api",
-        execute: async () => {
-          unexpectedExecutions.push(id);
-          return result(id);
-        },
+        execute: recordingExecute(unexpectedExecutions, id),
       }),
     );
   }
@@ -1205,22 +1271,12 @@ test("automatic routing preserves a substantive failure and snapshots every late
       scope,
       adapter(id, family, {
         availability: () => ({ status, reason: `${id} is not available` }),
-        execute: async () => {
-          unexpectedExecutions.push(id);
-          return result(id);
-        },
+        execute: recordingExecute(unexpectedExecutions, id),
       }),
     );
   }
 
-  let failure: SearchError | undefined;
-  try {
-    await search({ query: "fixture" }, { scope });
-  } catch (cause) {
-    assert.equal(isSearchError(cause), true);
-    if (isSearchError(cause)) failure = cause;
-  }
-
+  const failure = await searchFailure({ query: "fixture" }, { scope });
   assert.ok(failure);
   assert.equal(failure.kind, "transient");
   assert.equal(failure.message, "temporary native transport failure");
@@ -1242,36 +1298,11 @@ test("automatic routing preserves a substantive failure and snapshots every late
         errorKind: "transient",
         reason: "temporary native transport failure",
       },
-      {
-        adapterId: "openai-api",
-        outcome: "disabled",
-        errorKind: undefined,
-        reason: "billed API fallback is disabled after a subscription attempt",
-      },
-      {
-        adapterId: "exa-api",
-        outcome: "disabled",
-        errorKind: undefined,
-        reason: "billed API fallback is disabled after a subscription attempt",
-      },
-      {
-        adapterId: "kagi-api",
-        outcome: "unavailable",
-        errorKind: undefined,
-        reason: "kagi-api is not available",
-      },
-      {
-        adapterId: "synthetic-proxy",
-        outcome: "disabled",
-        errorKind: undefined,
-        reason: "synthetic-proxy is not available",
-      },
-      {
-        adapterId: "brave-api",
-        outcome: "unavailable",
-        errorKind: undefined,
-        reason: "brave-api is not available",
-      },
+      routeMiss("openai-api", "disabled", BILLED_FALLBACK_DISABLED),
+      routeMiss("exa-api", "disabled", BILLED_FALLBACK_DISABLED),
+      routeMiss("kagi-api", "unavailable", "kagi-api is not available"),
+      routeMiss("synthetic-proxy", "disabled", "synthetic-proxy is not available"),
+      routeMiss("brave-api", "unavailable", "brave-api is not available"),
     ],
   );
 });
@@ -1288,10 +1319,11 @@ test("billing guard spans sequential families but not deliberate provider select
         billing: "subscription",
         transport: "native-subscription",
       }),
-      execute: async () => {
-        calls.push("openai");
-        throw new SearchError("network", "subscription offline");
-      },
+      execute: () =>
+        settle(() => {
+          calls.push("openai");
+          throw new SearchError("network", "subscription offline");
+        }),
     }),
   );
   for (const family of ["exa", "kagi"] as const) {
@@ -1304,10 +1336,7 @@ test("billing guard spans sequential families but not deliberate provider select
           billing: "api",
           transport: `${family}-billed-api`,
         }),
-        execute: async () => {
-          calls.push(family);
-          return result(family);
-        },
+        execute: recordingExecute(calls, family),
       }),
     );
   }
@@ -1315,15 +1344,8 @@ test("billing guard spans sequential families but not deliberate provider select
     scope,
     adapter("brave-free", "brave", {
       billing: "unknown",
-      availability: () => ({
-        status: "available",
-        billing: "free",
-        transport: "brave-free",
-      }),
-      execute: async () => {
-        calls.push("brave");
-        return result("brave");
-      },
+      availability: () => ({ status: "available", billing: "free", transport: "brave-free" }),
+      execute: recordingExecute(calls, "brave"),
     }),
   );
   const routing: SearchRouting = {
@@ -1342,16 +1364,8 @@ test("billing guard spans sequential families but not deliberate provider select
     })),
     [
       { adapterId: "subscription", outcome: "error", reason: "subscription offline" },
-      {
-        adapterId: "exa-api",
-        outcome: "disabled",
-        reason: "billed API fallback is disabled after a subscription attempt",
-      },
-      {
-        adapterId: "kagi-api",
-        outcome: "disabled",
-        reason: "billed API fallback is disabled after a subscription attempt",
-      },
+      { adapterId: "exa-api", outcome: "disabled", reason: BILLED_FALLBACK_DISABLED },
+      { adapterId: "kagi-api", outcome: "disabled", reason: BILLED_FALLBACK_DISABLED },
       { adapterId: "brave-free", outcome: "success", reason: undefined },
     ],
   );
@@ -1398,10 +1412,11 @@ test("an unavailable subscription does not activate the billed API guard", async
     adapter("configured-api", "openai", {
       priority: 2,
       billing: "api",
-      execute: async () => {
-        apiCalls += 1;
-        return result("api");
-      },
+      execute: () =>
+        settle(() => {
+          apiCalls += 1;
+          return result("api");
+        }),
     }),
   );
 
@@ -1420,14 +1435,17 @@ test("noncooperative availability and execute settle on cancellation or deadline
         await new Promise((resolve) => setTimeout(resolve, 25));
         return { status: "available" };
       },
-      execute: async () => {
-        executed = true;
-        return result("unexpected");
-      },
+      execute: () =>
+        settle(() => {
+          executed = true;
+          return result("unexpected");
+        }),
     }),
   );
   const controller = new AbortController();
-  setTimeout(() => controller.abort(), 5);
+  setTimeout(() => {
+    controller.abort();
+  }, 5);
   await expectKind(
     search({ query: "fixture" }, { scope: availabilityScope, signal: controller.signal }),
     "cancelled",
@@ -1485,13 +1503,14 @@ test("reference followup receives the exact backend-native descriptor id", async
     scope,
     adapter("native", "openai", {
       capabilities: { actions: ["search", "open"] },
-      execute: async (request, context) => {
-        if (request.action === "open") {
-          followedId = context.reference?.id;
-          return result("opened");
-        }
-        return { ...result("search"), references: [{ id: "native0", kind: "page" }] };
-      },
+      execute: (request, context) =>
+        settle(() => {
+          if (request.action === "open") {
+            followedId = context.reference?.id;
+            return result("opened");
+          }
+          return { ...result("search"), references: [{ id: "native0", kind: "page" }] };
+        }),
     }),
   );
   const initial = await search({ query: "fixture", provider: "openai" }, { scope });
@@ -1564,20 +1583,12 @@ test("xai is the last default family and its explicit-only adapter never runs im
           unavailable.has(family)
             ? { status: "unavailable", reason: `${family} unavailable` }
             : { status: "available" },
-        execute: async () => {
-          calls.push(family);
-          return result(family);
-        },
+        execute: recordingExecute(calls, family),
       }),
     );
   }
 
-  let autoError: SearchError | undefined;
-  try {
-    await search({ query: "fixture" }, { scope });
-  } catch (cause) {
-    if (isSearchError(cause)) autoError = cause;
-  }
+  const autoError = await searchFailure({ query: "fixture" }, { scope });
   assert.ok(autoError, "auto must not fall through to the explicit-only xai adapter");
   assert.deepEqual(calls, []);
   assert.deepEqual(
@@ -1636,10 +1647,11 @@ test("google sits before xai and both explicit-only families stay out of auto an
       scope,
       adapter(`${family}-fixture`, family, {
         explicitOnly: family !== "brave",
-        execute: async () => {
-          calls.push(family);
-          return result(family);
-        },
+        execute: () =>
+          settle(() => {
+            calls.push(family);
+            return result(family);
+          }),
       }),
     );
   }
@@ -1722,19 +1734,20 @@ test("configuredPriority passes model targets and falls back across quota, auth,
     adapter("google-sub", "google", {
       explicitOnly: true,
       billing: "subscription",
-      execute: async (_request, context) => {
-        seen.push(`google:${context.targetModel ?? "default"}`);
-        if (context.targetModel === "gemini-3.5-pro") {
-          throw new SearchError("quota", "quota exhausted", {
+      execute: (_request, context) =>
+        settle(() => {
+          seen.push(`google:${context.targetModel ?? "default"}`);
+          if (context.targetModel === "gemini-3.5-pro") {
+            throw new SearchError("quota", "quota exhausted", {
+              family: "google",
+              retryable: false,
+            });
+          }
+          throw new SearchError("entitlement", "model unavailable", {
             family: "google",
             retryable: false,
           });
-        }
-        throw new SearchError("entitlement", "model unavailable", {
-          family: "google",
-          retryable: false,
-        });
-      },
+        }),
     }),
   );
   registerSearchAdapter(
@@ -1742,20 +1755,22 @@ test("configuredPriority passes model targets and falls back across quota, auth,
     adapter("xai-auth", "xai", {
       explicitOnly: true,
       billing: "api",
-      execute: async (_request, context) => {
-        seen.push(`xai:${context.targetModel ?? "default"}`);
-        throw new SearchError("auth", "expired key", { family: "xai", retryable: false });
-      },
+      execute: (_request, context) =>
+        settle(() => {
+          seen.push(`xai:${context.targetModel ?? "default"}`);
+          throw new SearchError("auth", "expired key", { family: "xai", retryable: false });
+        }),
     }),
   );
   registerSearchAdapter(
     scope,
     adapter("exa-api", "exa", {
       billing: "api",
-      execute: async () => {
-        seen.push("exa");
-        return result("exa-ok");
-      },
+      execute: () =>
+        settle(() => {
+          seen.push("exa");
+          return result("exa-ok");
+        }),
     }),
   );
   const targets = ["google/gemini-3.5-pro", "google/gemini-3.5-flash-lite", "xai/grok-4.3", "exa"]

@@ -3,7 +3,6 @@ import {
   isObjectRecord,
   isString,
   type LspBoundaryValue,
-  type LspDictionaryValue,
 } from "./runtime-guards.ts";
 
 import { captureReadContentBinding, type ReadContentBinding } from "./read-guard.ts";
@@ -46,12 +45,11 @@ interface BridgeDeps {
 function isValidEntry(entry: LspBoundaryValue): entry is ReadBridgeEntry {
   if (!isObjectRecord(entry) || entry === null) return false;
 
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const e = entry as Record<string, LspDictionaryValue>;
+  const e = entry;
 
-  if (!isString(e["filePath"]) || e["filePath"] === "") return false;
+  if (!isString(e.filePath) || e.filePath === "") return false;
 
-  const offset = e["requestedOffset"];
+  const offset = e.requestedOffset;
   if (
     !isFiniteNumber(offset) ||
     !Number.isFinite(offset) ||
@@ -60,7 +58,7 @@ function isValidEntry(entry: LspBoundaryValue): entry is ReadBridgeEntry {
   )
     return false;
 
-  const limit = e["requestedLimit"];
+  const limit = e.requestedLimit;
   if (limit !== undefined) {
     if (!isFiniteNumber(limit) || !Number.isFinite(limit) || limit < 1 || !Number.isInteger(limit))
       return false;

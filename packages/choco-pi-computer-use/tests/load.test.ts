@@ -1,22 +1,18 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import computerUseExtension from "../extensions/computer-use.ts";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import * as bridge from "../src/bridge.ts";
-import { isJsonObject, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString, type JsonObject, type JsonValue } from "../src/json.ts";
 import {
   managedBrowserExecutableCandidates,
   platformBackendForRuntime,
 } from "../src/platform/index.ts";
+import { withRegisteredTools } from "./helpers/registered-tools.ts";
 
-interface ToolDefinition {
+interface ToolSchemaSummary {
   name: string;
-  parameters: {
-    type?: string;
-    properties?: JsonObject;
-    required?: string[];
-  };
+  parameters: JsonObject;
 }
 
 const expectedTools = [
@@ -50,38 +46,37 @@ function assertPortableSchema(value: JsonValue): void {
   }
 }
 
-interface ExtensionFixture {
-  registerTool(tool: ToolDefinition): void;
-  registerCommand(): void;
-  on(): void;
+function toolParameters(definition: ToolDefinition): JsonObject {
+  const parameters: unknown = JSON.parse(JSON.stringify(definition.parameters));
+  assert.ok(isJsonObject(parameters), `${definition.name} parameters must be a JSON object`);
+  return parameters;
 }
 
-type ExtensionTestApi = ExtensionFixture & ExtensionAPI;
-
-function extensionFixture(value: ExtensionFixture): ExtensionAPI {
-  // SAFETY: The fixture supplies every ExtensionAPI member exercised during extension registration.
-  return value as ExtensionTestApi;
+function stringList(value: JsonValue | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => isString(item));
 }
 
-test("extension and bridge load under Node strip-types with intact tool schemas", () => {
+async function loadRegisteredToolSchemas(): Promise<ToolSchemaSummary[]> {
+  return withRegisteredTools((definitions) =>
+    definitions.map((definition) => ({
+      name: definition.name,
+      parameters: toolParameters(definition),
+    })),
+  );
+}
+
+test("extension and bridge load under Node strip-types with intact tool schemas", async () => {
   assert.equal(bridge.ensureComputerUseSetup instanceof Function, true);
   assert.equal(bridge.executeObserve instanceof Function, true);
 
-  const tools: ToolDefinition[] = [];
-  const host = {
-    registerTool(tool: ToolDefinition) {
-      tools.push(tool);
-    },
-    registerCommand() {},
-    on() {},
-  };
-  computerUseExtension(extensionFixture(host));
+  const tools = await loadRegisteredToolSchemas();
 
   assert.deepEqual(
     tools.map((tool) => [
       tool.name,
-      Object.keys(tool.parameters.properties ?? {}),
-      tool.parameters.required ?? [],
+      Object.keys(isJsonObject(tool.parameters.properties) ? tool.parameters.properties : {}),
+      stringList(tool.parameters.required),
     ]),
     expectedTools,
   );
@@ -94,7 +89,8 @@ test("extension and bridge load under Node strip-types with intact tool schemas"
     assertPortableSchema(tool.parameters);
   }
 
-  const actions = tools.find((tool) => tool.name === "act_ui")?.parameters.properties?.actions;
+  const actProperties = tools.find((tool) => tool.name === "act_ui")?.parameters.properties;
+  const actions = isJsonObject(actProperties) ? actProperties.actions : undefined;
   const actSchema = isJsonObject(actions) ? actions : {};
   const items = isJsonObject(actSchema.items) ? actSchema.items : {};
   assert.equal(

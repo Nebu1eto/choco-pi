@@ -6,6 +6,7 @@ import {
 import { arr, compile, lit, obj, str } from "@earendil-works/pi-schema";
 
 import { isJsonRecord } from "../background/contract.ts";
+import type { RuntimeValue } from "../guards.ts";
 import {
   bindingDigests,
   countCompactionBlocks,
@@ -58,7 +59,7 @@ const isStringArray = compile(arr(str())).check;
 function findActiveNativeCheckpoint(branch: readonly SessionEntry[]): CheckpointLookup {
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
-    if (entry === undefined || entry.type !== "compaction") continue;
+    if (entry?.type !== "compaction") continue;
     if (!claimsAnthropic(entry.details)) return { kind: "none" };
     if (!isAnthropicDetails(entry.details)) return { kind: "invalid", entryId: entry.id };
     return {
@@ -121,7 +122,10 @@ export interface ReplayDiagnostic {
   readonly code?: ReplayRefusalCode;
 }
 
-function rewriteReplayPayload<T>(payload: T, checkpoint: ActiveNativeCheckpoint): RewriteOutcome {
+function rewriteReplayPayload(
+  payload: RuntimeValue,
+  checkpoint: ActiveNativeCheckpoint,
+): RewriteOutcome {
   if (!isWireBody(payload)) return { ok: false, code: "payload-unrecognized" };
   const details = checkpoint.details;
   const [first, ...rest] = payload.messages;

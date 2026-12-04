@@ -1,12 +1,14 @@
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeString } from "../tools/runtime-values.ts";
 import { recordDegradation } from "../clients/degradation-ledger.ts";
+import { isFunction, isObjectRecord, isString, isStringArray } from "../clients/runtime-guards.ts";
 import {
   modeSuppressionNote,
   readExtensionMode,
   suppressesUserNotify,
 } from "../clients/extension-mode.ts";
-import * as nodeFs from "node:fs";
+import { access, readdir, readFile, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import { logSessionStart } from "../clients/sessionstart-logger.ts";
 
@@ -14,8 +16,14 @@ export function dbg(msg: string) {
   logSessionStart(msg);
 }
 
+export interface UiNotifyContext {
+  readonly ui?: {
+    notify?: (message: string, level?: "info" | "warning" | "error") => void;
+  };
+}
+
 export function notifyUi(
-  ctx: any,
+  ctx: UiNotifyContext | undefined,
   message: string,
   level: "info" | "warning" | "error" = "info",
 ): void {
@@ -32,12 +40,15 @@ export function notifyUi(
   ctx?.ui?.notify?.(message, level);
 }
 
-export function getStableSessionId<TContext>(ctx: TContext): string | undefined {
+export function getStableSessionId(ctx: HostValue): string | undefined {
   try {
-    // SAFETY: Pi lifecycle contexts provide a signature-compatible sessionManager accessor when that optional API exists.
-    return (
-      ctx as { sessionManager?: { getSessionId?: () => string } } | null | undefined
-    )?.sessionManager?.getSessionId?.();
+    if (!isObjectRecord(ctx)) return undefined;
+    const sessionManager = ctx.sessionManager;
+    if (!isObjectRecord(sessionManager) || !isFunction(sessionManager.getSessionId)) {
+      return undefined;
+    }
+    const sessionId = sessionManager.getSessionId();
+    return isString(sessionId) ? sessionId : undefined;
   } catch {
     return undefined;
   }
@@ -45,7 +56,13 @@ export function getStableSessionId<TContext>(ctx: TContext): string | undefined 
 
 export function log(_msg: string) {}
 
-export function isStaleExtensionCtxError<T>(err: T): boolean {
+export function errorStack(err: HostValue): string | undefined {
+  return err instanceof Error ? err.stack : undefined;
+}
+
+export { settleAsync } from "../tools/shared.ts";
+
+export function isStaleExtensionCtxError(err: HostValue): boolean {
   return err instanceof Error && err.message.includes("stale after session replacement or reload");
 }
 
@@ -59,26 +76,46 @@ export function normalizeCommandArgs(args: RuntimeValue): string[] {
   return [];
 }
 
-export function cleanStaleTsBuildInfo(cwd: string): string[] {
-  const cleaned: string[] = [];
-  try {
-    const candidates = nodeFs
-      .readdirSync(cwd)
-      .filter((f) => f.endsWith(".tsbuildinfo"))
-      .map((f) => path.join(cwd, f));
+function pathExists(filePath: string): Promise<boolean> {
+  return access(filePath).then(
+    () => true,
+    () => false,
+  );
+}
 
-    for (const infoPath of candidates) {
-      try {
-        const data = JSON.parse(nodeFs.readFileSync(infoPath, "utf-8"));
-        const root: string[] = data.root ?? [];
-        const dir = path.dirname(infoPath);
-        const isStale = root.some((f) => !nodeFs.existsSync(path.resolve(dir, f)));
-        if (isStale) {
-          nodeFs.unlinkSync(infoPath);
-          cleaned.push(infoPath);
-        }
-      } catch {}
-    }
-  } catch {}
+async function isStaleTsBuildInfo(infoPath: string): Promise<boolean> {
+  const data: unknown = JSON.parse(await readFile(infoPath, "utf-8"));
+  const declaredRoot = isObjectRecord(data) ? data.root : undefined;
+  const root = isStringArray(declaredRoot) ? declaredRoot : [];
+  const dir = path.dirname(infoPath);
+  for (const file of root) {
+    if (!(await pathExists(path.resolve(dir, file)))) return true;
+  }
+  return false;
+}
+
+async function removeIfStaleTsBuildInfo(infoPath: string): Promise<boolean> {
+  try {
+    if (!(await isStaleTsBuildInfo(infoPath))) return false;
+    await unlink(infoPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function cleanStaleTsBuildInfo(cwd: string): Promise<string[]> {
+  let names: string[];
+  try {
+    names = await readdir(cwd);
+  } catch {
+    return [];
+  }
+  const cleaned: string[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".tsbuildinfo")) continue;
+    const infoPath = path.join(cwd, name);
+    if (await removeIfStaleTsBuildInfo(infoPath)) cleaned.push(infoPath);
+  }
   return cleaned;
 }

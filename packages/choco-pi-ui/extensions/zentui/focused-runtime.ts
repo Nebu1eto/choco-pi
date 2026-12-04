@@ -44,14 +44,14 @@ export function readFocusedAgentRuntime(): FocusedAgentRuntime | undefined {
     // SAFETY: The optional symbol slot remains a BoundaryValue until every consumed member passes a boundary guard.
     const registry = globalThis as typeof globalThis & FocusedAgentRuntimeRegistry;
     const source = registry[FOCUSED_AGENT_RUNTIME_SYMBOL];
-    if (!isBoundaryRecord(source) || !isCallable(source["current"])) return undefined;
-    const value = source["current"]();
+    if (!isBoundaryRecord(source) || !isCallable(source.current)) return undefined;
+    const value = source.current();
     if (!isBoundaryRecord(value)) return undefined;
 
-    const modelId = value["modelId"];
-    const modelName = value["modelName"];
-    const provider = value["provider"];
-    const thinking = value["thinking"];
+    const modelId = value.modelId;
+    const modelName = value.modelName;
+    const provider = value.provider;
+    const thinking = value.thinking;
     if (
       !validModelString(modelId) ||
       !validModelString(modelName) ||
@@ -66,9 +66,9 @@ export function readFocusedAgentRuntime(): FocusedAgentRuntime | undefined {
       modelName,
       provider,
       thinking,
-      costTotal: validUsageNumber(value["costTotal"], true),
-      contextPercent: validUsageNumber(value["contextPercent"], true),
-      contextWindow: validUsageNumber(value["contextWindow"], false),
+      costTotal: validUsageNumber(value.costTotal, true),
+      contextPercent: validUsageNumber(value.contextPercent, true),
+      contextWindow: validUsageNumber(value.contextWindow, false),
     };
   } catch {
     return undefined;

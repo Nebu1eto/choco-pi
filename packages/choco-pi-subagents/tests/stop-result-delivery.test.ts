@@ -4,12 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import type {
-  AgentSession,
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import type { QueuedInputDisposition } from "../src/agent-message.ts";
@@ -17,24 +12,27 @@ import subagentsExtension from "../src/index.ts";
 import { NUDGE_HOLD_MS } from "../src/notification-gate.ts";
 import { ReviewRoundStore } from "../src/review-rounds.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
-
-function partialFixture<T extends object>(value: Partial<T>): T {
-  // SAFETY: Fixtures supply only the host members exercised by the registered tools and injected runner.
-  return value as T;
-}
+import { promiseFrom } from "../src/promise-from.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
+import { reasonValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
+import { loadExtensionHost } from "./fixtures/extension-host.ts";
+import { modellessHost } from "./sdk-fixture.ts";
 
 type RuntimeValue = {} | null | undefined;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
-interface ActualManagerRef {
-  current?: AgentManager;
+async function spareSession(t: TestContext): Promise<AgentSession> {
+  const { session } = await modellessHost(t);
+  return session;
 }
 
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The host fixture implements the runtime registration and delivery methods exercised here.
-  return value as ExtensionAPI;
+interface RunnerControl {
+  maxConcurrent: number;
+  aborts: number;
+  stopCalls: number;
+  actual?: AgentManager;
 }
 
-async function fixture(t: TestContext, initialMaxConcurrent = 1) {
+async function useProfileAgentDir(t: TestContext): Promise<void> {
   const agentDir = await mkdtemp(join(tmpdir(), "stop-result-delivery-agent-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -47,31 +45,83 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
     join(import.meta.dirname, "..", "..", "..", "profile", "agents"),
     join(agentDir, "agents"),
   );
-  const handlers = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
+}
+
+function pendingRunner(
+  session: AgentSession,
+  pending: Array<() => void>,
+  control: RunnerControl,
+): AgentManagerRunner {
+  return {
+    runAgent(_ctx, _type, _prompt, options) {
+      options.signal?.addEventListener(
+        "abort",
+        () => {
+          control.aborts += 1;
+        },
+        { once: true },
+      );
+      return new Promise((resolve) => {
+        pending.push(() => {
+          resolve({
+            responseText: "preserved partial output",
+            session,
+            aborted: options.signal?.aborted === true,
+            steered: false,
+          });
+        });
+      });
+    },
+    resumeAgent() {
+      return promiseFrom(() => {
+        throw new Error("unexpected resume");
+      });
+    },
+  };
+}
+
+function instrumentManager(t: TestContext, runner: AgentManagerRunner, control: RunnerControl) {
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
+  t.mock.method(
+    AgentManager.prototype,
+    "spawn",
+    function (this: AgentManager, ...args: Parameters<AgentManager["spawn"]>) {
+      control.actual = this;
+      assert.equal(Reflect.set(this, "runner", runner), true);
+      this.setMaxConcurrent(control.maxConcurrent);
+      return spawn.apply(this, args);
+    },
+  );
+  const abort = ownMethod(AgentManager.prototype, "abort");
+  t.mock.method(AgentManager.prototype, "abort", function (this: AgentManager, id: string) {
+    control.stopCalls += 1;
+    return abort.call(this, id);
+  });
+}
+
+async function fixture(t: TestContext, initialMaxConcurrent = 1) {
+  await useProfileAgentDir(t);
   const notices: RuntimeValue[] = [];
   const deliveryOptions: Array<Parameters<ExtensionAPI["sendMessage"]>[1]> = [];
   const events: string[] = [];
-  const pi = asExtensionAPI({
-    events: {
-      emit: (name: string) => {
-        events.push(name);
+  const loaded = await loadExtensionHost(t, subagentsExtension, {
+    sessionId: "stop-result-delivery",
+    overrides: {
+      events: {
+        emit: (name: string) => {
+          events.push(name);
+        },
+        on: () => () => undefined,
       },
-      on: () => () => undefined,
-    },
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
-    registerCommand: () => undefined,
-    registerMessageRenderer: () => undefined,
-    registerTool: (tool: ToolDefinition) => {
-      tools.set(tool.name, tool);
-    },
-    appendEntry: () => undefined,
-    sendMessage: (message: RuntimeValue, options: Parameters<ExtensionAPI["sendMessage"]>[1]) => {
-      notices.push(message);
-      deliveryOptions.push(options);
+      appendEntry: () => undefined,
+      sendMessage: (message, options) => {
+        notices.push(message);
+        deliveryOptions.push(options);
+      },
     },
   });
-  await subagentsExtension(pi);
+  const { pi, ctx, session } = loaded;
+  session.dispose = () => undefined;
   const key = Symbol.for("pi-subagents:manager");
   // SAFETY: Root activation owns this documented manager slot in this isolated test process.
   const registry = globalThis as typeof globalThis & {
@@ -79,80 +129,29 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
   };
   const manager = registry[key];
   assert.ok(manager);
-  let maxConcurrent = initialMaxConcurrent;
+  const control: RunnerControl = { maxConcurrent: initialMaxConcurrent, aborts: 0, stopCalls: 0 };
   const pending: Array<() => void> = [];
-  let aborts = 0;
-  const runner: AgentManagerRunner = {
-    runAgent(_ctx, _type, _prompt, options) {
-      options.signal?.addEventListener(
-        "abort",
-        () => {
-          aborts += 1;
-        },
-        { once: true },
-      );
-      return new Promise((resolve) => {
-        pending.push(() =>
-          resolve({
-            responseText: "preserved partial output",
-            session: partialFixture<AgentSession>({ dispose: () => undefined }),
-            aborted: options.signal?.aborted === true,
-            steered: false,
-          }),
-        );
-      });
-    },
-    async resumeAgent() {
-      throw new Error("unexpected resume");
-    },
-  };
-  const spawn = AgentManager.prototype.spawn;
-  const actualManagerRef: ActualManagerRef = {};
-  t.mock.method(
-    AgentManager.prototype,
-    "spawn",
-    function (this: AgentManager, ...args: Parameters<AgentManager["spawn"]>) {
-      actualManagerRef.current = this;
-      assert.equal(Reflect.set(this, "runner", runner), true);
-      this.setMaxConcurrent(maxConcurrent);
-      return spawn.apply(this, args);
-    },
-  );
-  const abort = AgentManager.prototype.abort;
-  let stopCalls = 0;
-  t.mock.method(AgentManager.prototype, "abort", function (this: AgentManager, id: string) {
-    stopCalls += 1;
-    return abort.call(this, id);
-  });
-  const ctx = partialFixture<ExtensionContext>({
-    cwd: process.cwd(),
-    sessionManager: partialFixture<ExtensionContext["sessionManager"]>({
-      getSessionId: () => "stop-result-delivery",
-      getEntries: () => [],
-    }),
-  });
-  const start = handlers.get("session_start");
-  assert.ok(start);
-  await start({}, ctx);
+  instrumentManager(t, pendingRunner(session, pending, control), control);
+  await loaded.start();
   const toolCtx = toolContext(ctx);
   return {
     manager,
     notices,
     deliveryOptions,
-    tools,
+    tool: loaded.tool,
     ctx,
     toolCtx,
     pi,
     events,
     pending,
-    aborts: () => aborts,
-    stopCalls: () => stopCalls,
+    aborts: () => control.aborts,
+    stopCalls: () => control.stopCalls,
     setMaxConcurrent(value: number) {
-      maxConcurrent = value;
+      control.maxConcurrent = value;
     },
     actualManager() {
-      assert.ok(actualManagerRef.current);
-      return actualManagerRef.current;
+      assert.ok(control.actual);
+      return control.actual;
     },
     spawn() {
       return manager.spawn(pi, ctx, "implementer", "delayed cancellation", {
@@ -162,7 +161,7 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
       });
     },
     async call(name: string, id: string) {
-      const tool = tools.get(name);
+      const tool = loaded.tool(name);
       assert.ok(tool);
       const result = await tool.execute(name, { agent_id: id }, undefined, undefined, toolCtx);
       const first = result.content[0];
@@ -172,9 +171,7 @@ async function fixture(t: TestContext, initialMaxConcurrent = 1) {
     async close() {
       for (const settle of pending) settle();
       await manager.waitForAll();
-      const shutdown = handlers.get("session_shutdown");
-      assert.ok(shutdown);
-      await shutdown();
+      await loaded.shutdown();
       assert.equal(registry[key], undefined);
     },
   };
@@ -185,7 +182,11 @@ const waitForGate = () => new Promise<void>((resolve) => setTimeout(resolve, NUD
 async function bounded<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return Promise.race([
     promise,
-    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error(message)), ms)),
+    new Promise<never>((_resolve, reject) =>
+      setTimeout(() => {
+        reject(new Error(message));
+      }, ms),
+    ),
   ]);
 }
 
@@ -195,13 +196,13 @@ async function waitForPendingRunner(pending: Array<() => void>, priorLength: num
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
   assert.equal(pending.length, priorLength + 1, "child runner did not start");
-  return pending[priorLength]!;
+  return pending[priorLength];
 }
 
 test("registered root MESSAGE/TASK/FINAL use safe-boundary steering with idle wakeup", async (t) => {
   const host = await fixture(t);
   try {
-    const tool = host.tools.get("agent_message");
+    const tool = host.tool("agent_message");
     assert.ok(tool);
     for (const type of ["MESSAGE", "TASK", "FINAL"]) {
       await tool.execute(
@@ -223,13 +224,48 @@ test("registered root MESSAGE/TASK/FINAL use safe-boundary steering with idle wa
   }
 });
 
+type DeliveryHost = Awaited<ReturnType<typeof fixture>>;
+
+async function messageReply(
+  tool: ToolDefinition,
+  host: DeliveryHost,
+  toolCallId: string,
+  message: { to: string; message: string },
+): Promise<string> {
+  const result = await tool.execute(toolCallId, message, undefined, undefined, host.toolCtx);
+  const first = result.content[0];
+  assert.equal(first?.type, "text");
+  return first?.type === "text" ? first.text : "";
+}
+
+interface CountingSession {
+  session: AgentSession;
+  steers: () => number;
+  disposed: () => boolean;
+}
+
+async function countingSession(t: TestContext): Promise<CountingSession> {
+  let steers = 0;
+  let disposed = false;
+  const session = await spareSession(t);
+  session.steer = (): Promise<QueuedInputDisposition> =>
+    promiseFrom(() => {
+      steers += 1;
+      return "queued";
+    });
+  session.dispose = () => {
+    disposed = true;
+  };
+  return { session, steers: () => steers, disposed: () => disposed };
+}
+
 test("registered peer message rejects unpublished cancellation, then reports published settlement", async (t) => {
   const host = await fixture(t);
   try {
     const id = host.spawn();
     const record = host.manager.getRecord(id);
     assert.ok(record);
-    const tool = host.tools.get("agent_message");
+    const tool = host.tool("agent_message");
     assert.ok(tool);
     const generation = record.resultGeneration ?? 1;
     assert.equal(record.status, "running");
@@ -243,75 +279,44 @@ test("registered peer message rejects unpublished cancellation, then reports pub
       requestedAt: Date.now(),
     };
 
-    const beforeSession = await tool.execute(
-      "message-before-session",
-      { to: id, message: "must not queue" },
-      undefined,
-      undefined,
-      host.toolCtx,
-    );
-    const beforeSessionText = beforeSession.content[0];
-    assert.equal(beforeSessionText?.type, "text");
     assert.match(
-      beforeSessionText?.type === "text" ? beforeSessionText.text : "",
+      await messageReply(tool, host, "message-before-session", {
+        to: id,
+        message: "must not queue",
+      }),
       /is cancelling and cannot receive new work/,
     );
     assert.equal(record.pendingSteers, undefined);
 
-    let steers = 0;
-    let fixtureSessionDisposed = false;
-    const fixtureSession = partialFixture<AgentSession>({
-      async steer(): Promise<QueuedInputDisposition> {
-        steers += 1;
-        return "queued";
-      },
-      dispose() {
-        fixtureSessionDisposed = true;
-      },
-    });
-    record.session = fixtureSession;
-    const liveSession = await tool.execute(
-      "message-live-session",
-      { to: id, message: "must not steer" },
-      undefined,
-      undefined,
-      host.toolCtx,
-    );
-    const liveSessionText = liveSession.content[0];
-    assert.equal(liveSessionText?.type, "text");
+    const counting = await countingSession(t);
+    record.session = counting.session;
     assert.match(
-      liveSessionText?.type === "text" ? liveSessionText.text : "",
+      await messageReply(tool, host, "message-live-session", { to: id, message: "must not steer" }),
       /is cancelling and cannot receive new work/,
     );
-    assert.equal(steers, 0);
+    assert.equal(counting.steers(), 0);
     assert.equal(record.pendingSteers, undefined);
     assert.notEqual(record.resultConsumed, true);
     assert.equal(host.events.includes("subagents:message"), false);
 
     record.session = undefined;
-    fixtureSession.dispose();
-    assert.equal(fixtureSessionDisposed, true);
-    host.pending[0]!();
+    counting.session.dispose();
+    assert.equal(counting.disposed(), true);
+    host.pending[0]();
     await record.promise;
     assert.equal(record.status, "completed");
     assert.equal(record.cancellation?.generation, generation);
     assert.equal(record.terminalResultGeneration, generation);
     assert.notEqual(record.resultConsumed, true);
 
-    const published = await tool.execute(
-      "message-after-publication",
-      { to: id, message: "must remain finished" },
-      undefined,
-      undefined,
-      host.toolCtx,
-    );
-    const publishedText = published.content[0];
-    assert.equal(publishedText?.type, "text");
     assert.match(
-      publishedText?.type === "text" ? publishedText.text : "",
+      await messageReply(tool, host, "message-after-publication", {
+        to: id,
+        message: "must remain finished",
+      }),
       /already finished \(status: completed\)/,
     );
-    assert.equal(steers, 0);
+    assert.equal(counting.steers(), 0);
     assert.equal(record.pendingSteers, undefined);
     assert.equal(host.events.includes("subagents:message"), false);
   } finally {
@@ -329,12 +334,13 @@ test(
       const parent = host.manager.getRecord(parentId);
       assert.ok(parent);
       const deliveries: Array<Parameters<AgentSession["sendCustomMessage"]>> = [];
-      parent.session = partialFixture<AgentSession>({
-        async sendCustomMessage(...args: Parameters<AgentSession["sendCustomMessage"]>) {
+      const parentSession = await spareSession(t);
+      parentSession.sendCustomMessage = (...args: Parameters<AgentSession["sendCustomMessage"]>) =>
+        promiseFrom(() => {
           deliveries.push(args);
-        },
-        dispose() {},
-      });
+        });
+      parentSession.dispose = () => undefined;
+      parent.session = parentSession;
       parent.status = "running";
       assert.equal(parent.session !== undefined, true);
       for (const cancelled of [false, true]) {
@@ -375,7 +381,7 @@ test(
       }
       assert.equal(deliveries[0]?.[0].customType, "subagent-notification");
       assert.deepEqual(deliveries[0]?.[1], { deliverAs: "steer", triggerTurn: true });
-      host.pending[0]!();
+      host.pending[0]();
       assert.ok(parent.promise);
       await bounded(parent.promise, 500, "parent fixture did not settle");
     } finally {
@@ -402,7 +408,7 @@ test("registered stop preserves pending result ownership, one terminal notice an
     assert.equal(host.aborts(), 1);
     assert.equal(record.cancellation, cancellation);
     assert.equal(
-      JSON.parse(await host.call("get_subagent_result", id)).reason,
+      parseJson(await host.call("get_subagent_result", id), reasonValidator).reason,
       "terminal_result_not_published",
     );
     await waitForGate();
@@ -421,7 +427,7 @@ test("registered stop preserves pending result ownership, one terminal notice an
     assert.match(await host.call("get_subagent_result", id), /preserved partial output/);
     assert.equal(record.consumedResultGeneration, record.resultGeneration);
     assert.equal(
-      JSON.parse(await host.call("get_subagent_result", id)).reason,
+      parseJson(await host.call("get_subagent_result", id), reasonValidator).reason,
       "terminal_generation_already_consumed",
     );
     await waitForGate();
@@ -447,7 +453,7 @@ test("registered terminal read before gate delivery suppresses the stopped notic
     await waitForGate();
     assert.equal(host.notices.length, 0);
     assert.equal(
-      JSON.parse(await host.call("get_subagent_result", id)).reason,
+      parseJson(await host.call("get_subagent_result", id), reasonValidator).reason,
       "terminal_generation_already_consumed",
     );
   } finally {
@@ -474,7 +480,7 @@ test("registered queued stop settles immediately without waiting for a nonexiste
     assert.equal(host.notices.length, 0);
     assert.match(await host.call("get_subagent_result", id), /Status: stopped/);
     assert.equal(
-      JSON.parse(await host.call("get_subagent_result", id)).reason,
+      parseJson(await host.call("get_subagent_result", id), reasonValidator).reason,
       "terminal_generation_already_consumed",
     );
   } finally {

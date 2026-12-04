@@ -3,9 +3,34 @@ import test from "node:test";
 import { type Tool, validateToolArguments } from "@earendil-works/pi-ai";
 import { registerGoalTools, type ToolHost } from "../packages/choco-pi-goal/src/tools.ts";
 import { summarizeToolResult } from "../packages/choco-pi-ui/extensions/zentui/tool-rendering.ts";
-import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { compile, map, str } from "@earendil-works/pi-schema";
+import { isString, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { assertStringArray, hasFunctions } from "./helpers/runtime-load.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 import { ALWAYS_ACTIVE_TOOL_NAMES } from "../profile/extensions/tool-search.ts";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "./zentui-build.ts";
+
+const labelTableValidator = compile(map(str()));
+
+function renderedLines(component: RuntimeValue, width: number): string[] {
+  assert.ok(hasFunctions(component, ["render"]), "the renderer returns a Pi component");
+  const lines = component.render(width);
+  assertStringArray(lines, "the component renders string lines");
+  return lines;
+}
+
+function renderingFunctions<Name extends string>(
+  rendering: Record<string, RuntimeValue>,
+  names: readonly Name[],
+): Record<Name, (...args: RuntimeValue[]) => RuntimeValue> {
+  assert.ok(hasFunctions(rendering, names), "the compiled module exports its renderers");
+  return rendering;
+}
+
+function summaryText(value: RuntimeValue): string {
+  assert.ok(isString(value), "a summary is text");
+  return value;
+}
 
 const THEME = {
   fg: (role: string, text: string) => `<${role}>${text}</${role}>`,
@@ -18,18 +43,10 @@ test(
   async () => {
     const labels = await loadZentuiModule("tool-labels.js");
     const rendering = await loadZentuiModule("tool-rendering.js");
-    // SAFETY: the compiled module exports the checked-in label table.
-    const table = labels.DEFAULT_TOOL_LABELS as Record<string, string>;
-    // SAFETY: the compiled module exports the renderer decorator.
-    const decorate = rendering.decorateToolDefinition as (definition: RuntimeValue) => {
-      renderCall?: (args: RuntimeValue, theme: RuntimeValue, context: RuntimeValue) => RuntimeValue;
-      renderResult?: (
-        result: RuntimeValue,
-        options: RuntimeValue,
-        theme: RuntimeValue,
-        context: RuntimeValue,
-      ) => RuntimeValue;
-    };
+    const table = assertValid(labelTableValidator, labels.DEFAULT_TOOL_LABELS, "label table");
+    const { decorateToolDefinition: decorate } = renderingFunctions(rendering, [
+      "decorateToolDefinition",
+    ]);
 
     for (const name of ALWAYS_ACTIVE_TOOL_NAMES) {
       assert.ok(table[name], `${name} needs a human Zentui label`);
@@ -40,19 +57,19 @@ test(
         parameters: {},
         execute: () => undefined,
       });
-      assert.ok(decorated.renderCall, `${name} needs call rendering`);
-      assert.ok(decorated.renderResult, `${name} needs result rendering`);
+      assert.ok(
+        hasFunctions(decorated, ["renderCall", "renderResult"]),
+        `${name} needs call and result rendering`,
+      );
 
-      // SAFETY: the decorator returns Pi components with render().
-      const call = decorated.renderCall?.({ query: "needle", status: "running" }, THEME, {
+      const call = decorated.renderCall({ query: "needle", status: "running" }, THEME, {
         isPartial: true,
-      }) as { render: (width: number) => string[] };
-      const callText = call.render(200).join("\n");
-      assert.match(callText, new RegExp(table[name]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      });
+      const callText = renderedLines(call, 200).join("\n");
+      assert.match(callText, new RegExp(table[name].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
       assert.ok(!callText.includes('{"'), `${name} call renderer exposed raw JSON`);
 
-      // SAFETY: the decorator returns Pi components with render().
-      const result = decorated.renderResult?.(
+      const result = decorated.renderResult(
         {
           content: [{ type: "text", text: '{"status":"ok","count":2}' }],
           details: { status: "ok", count: 2 },
@@ -60,16 +77,20 @@ test(
         { expanded: false, isPartial: false },
         THEME,
         { isPartial: false, isError: false },
-      ) as { render: (width: number) => string[] };
-      assert.ok(!result.render(200).join("\n").includes('{"'), `${name} result exposed raw JSON`);
+      );
+      assert.ok(
+        !renderedLines(result, 200).join("\n").includes('{"'),
+        `${name} result exposed raw JSON`,
+      );
     }
   },
 );
 
 test("specialized tool renderers keep their identity", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
   const rendering = await loadZentuiModule("tool-rendering.js");
-  // SAFETY: the compiled module exports the renderer decorator.
-  const decorate = rendering.decorateToolDefinition as (definition: RuntimeValue) => RuntimeValue;
+  const { decorateToolDefinition: decorate } = renderingFunctions(rendering, [
+    "decorateToolDefinition",
+  ]);
   const renderCall = () => ({ render: () => ["special call"], invalidate: () => {} });
   const renderResult = () => ({ render: () => ["special result"], invalidate: () => {} });
   const definition = {
@@ -90,11 +111,10 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const rendering = await loadZentuiModule("tool-rendering.js");
-    // SAFETY: the compiled module exports the pure input summarizer.
-    const summarize = rendering.summarizeToolInput as (name: string, value: RuntimeValue) => string;
-    const summary = summarize("mcp__linear_workspace__list_issues", {
-      credential: "fake-sensitive-argument",
-    });
+    const { summarizeToolInput: summarize } = renderingFunctions(rendering, ["summarizeToolInput"]);
+    const summary = summaryText(
+      summarize("mcp__linear_workspace__list_issues", { credential: "fake-sensitive-argument" }),
+    );
 
     assert.equal(summary, "linear_workspace · list issues");
     assert.doesNotMatch(summary, /fake-sensitive-argument/);
@@ -110,12 +130,9 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const rendering = await loadZentuiModule("tool-rendering.js");
-    // SAFETY: the compiled module exports the pure result summarizer.
-    const summarize = rendering.summarizeToolResult as (
-      name: string,
-      result: RuntimeValue,
-      expanded?: boolean,
-    ) => string;
+    const { summarizeToolResult } = renderingFunctions(rendering, ["summarizeToolResult"]);
+    const summarize = (name: string, value: RuntimeValue, expanded?: boolean) =>
+      summaryText(summarizeToolResult(name, value, expanded));
     const result = (details: RuntimeValue, text = "") => ({
       content: [{ type: "text", text }],
       details,
@@ -159,17 +176,8 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const rendering = await loadZentuiModule("tool-rendering.js");
-    // SAFETY: the compiled module exports the pure input summarizer.
-    const summarizeInput = rendering.summarizeToolInput as (
-      name: string,
-      value: RuntimeValue,
-    ) => string;
-    // SAFETY: the compiled module exports the pure result summarizer.
-    const summarizeResult = rendering.summarizeToolResult as (
-      name: string,
-      result: RuntimeValue,
-      expanded?: boolean,
-    ) => string;
+    const { summarizeToolInput: summarizeInput, summarizeToolResult: summarizeResult } =
+      renderingFunctions(rendering, ["summarizeToolInput", "summarizeToolResult"]);
 
     assert.equal(
       summarizeInput("get_search_content", { response_id: "resp-1", find_text: "needle" }),
@@ -222,7 +230,7 @@ function createGoalValidationError(): string {
     assert.ok(error instanceof Error);
     return error.message;
   }
-  assert.fail("create_goal accepted empty arguments");
+  return assert.fail("create_goal accepted empty arguments");
 }
 
 test("goal tool errors show the error text instead of a goal or JSON summary", () => {

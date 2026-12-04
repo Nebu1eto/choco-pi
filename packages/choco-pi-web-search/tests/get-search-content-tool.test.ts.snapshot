@@ -1,0 +1,1315 @@
+exports[`get_search_content combines multiple stored queries 1`] = `
+{
+  "name": "combined",
+  "params": {
+    "response_id": "searchN"
+  },
+  "observed": {
+    "text": "## Results for: \\"alpha\\"\\n\\nAlpha answer ne",
+    "details": {
+      "queryCount": 2,
+      "contentLength": 144,
+      "offset": 0,
+      "limit": 40,
+      "returnedChars": 40,
+      "nextOffset": 40,
+      "truncated": true
+    },
+    "collapsed": "<success>Content</success><muted> (144 chars, showing 0-40)</muted>",
+    "expanded": "<success>Content</success><muted> (144 chars, showing 0-40)</muted>\\n<dim>## Results for: \\"alpha\\"\\n\\nAlpha answer ne</dim>"
+  }
+}
+`;
+
+exports[`get_search_content combines multiple stored queries 2`] = `
+{
+  "name": "combinedSlice",
+  "params": {
+    "response_id": "searchN",
+    "offset": 5,
+    "limit": 30
+  },
+  "observed": {
+    "text": "sults for: \\"alpha\\"\\n\\nAlpha answ",
+    "details": {
+      "queryCount": 2,
+      "contentLength": 144,
+      "offset": 5,
+      "limit": 30,
+      "returnedChars": 30,
+      "nextOffset": 35,
+      "truncated": true
+    },
+    "collapsed": "<success>Content</success><muted> (144 chars, showing 5-35)</muted>",
+    "expanded": "<success>Content</success><muted> (144 chars, showing 5-35)</muted>\\n<dim>sults for: \\"alpha\\"\\n\\nAlpha answ</dim>"
+  }
+}
+`;
+
+exports[`get_search_content combines multiple stored queries 3`] = `
+{
+  "name": "combinedTail",
+  "params": {
+    "response_id": "searchN",
+    "offset": 130
+  },
+  "observed": {
+    "text": "r: Beta failed",
+    "details": {
+      "queryCount": 2,
+      "contentLength": 144,
+      "offset": 130,
+      "limit": 40,
+      "returnedChars": 14,
+      "nextOffset": null,
+      "truncated": false
+    },
+    "collapsed": "<success>Content</success><muted> (144 chars, showing 130-144)</muted>",
+    "expanded": "<success>Content</success><muted> (144 chars, showing 130-144)</muted>\\n<dim>r: Beta failed</dim>"
+  }
+}
+`;
+
+exports[`get_search_content combines multiple stored queries 4`] = `
+{
+  "name": "combinedFind",
+  "params": {
+    "response_id": "searchN",
+    "find_text": "needle"
+  },
+  "observed": {
+    "text": "Text matches (case-insensitive)\\n\\n1. \\"needle\\" ×2\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle --- ## Query 1: \\"beta\\" Error: Beta failed",
+    "details": {
+      "queryCount": 2,
+      "findMode": "case-insensitive",
+      "matchCount": 2,
+      "returnedMatches": 2,
+      "queryResults": [
+        {
+          "query": "needle",
+          "matchCount": 2
+        }
+      ]
+    },
+    "collapsed": "<success>Content</success><muted> (2 matches, 2 shown)</muted>",
+    "expanded": "<success>Content</success><muted> (2 matches, 2 shown)</muted>\\n<dim>Text matches (case-insensitive)\\n\\n1. \\"needle\\" ×2\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle --- ## Query 1: \\"beta\\"\\nError: Beta failed</dim>"
+  }
+}
+`;
+
+exports[`get_search_content combines multiple stored queries 5`] = `
+{
+  "name": "combinedFindExact",
+  "params": {
+    "response_id": "searchN",
+    "find_text": [
+      "Needle",
+      "Beta"
+    ],
+    "find_mode": "exact"
+  },
+  "observed": {
+    "text": "Text matches (exact)\\n\\n1. \\"Beta\\" ×1\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle --- ## Query 1: \\"beta\\" Error: Beta failed\\n\\nNo matches: \\"Needle\\"",
+    "details": {
+      "queryCount": 2,
+      "findMode": "exact",
+      "matchCount": 1,
+      "returnedMatches": 1,
+      "queryResults": [
+        {
+          "query": "Needle",
+          "matchCount": 0
+        },
+        {
+          "query": "Beta",
+          "matchCount": 1
+        }
+      ]
+    },
+    "collapsed": "<success>Content</success><muted> (1 matches, 1 shown)</muted>",
+    "expanded": "<success>Content</success><muted> (1 matches, 1 shown)</muted>\\n<dim>Text matches (exact)\\n\\n1. \\"Beta\\" ×1\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle --- ## Query 1: \\"beta\\"\\nError: Beta failed\\n\\nNo matches: \\"Needle\\"</dim>"
+  }
+}
+`;
+
+exports[`get_search_content combines multiple stored queries 6`] = `
+{
+  "name": "combinedFindBad",
+  "params": {
+    "response_id": "searchN",
+    "find_text": "   "
+  },
+  "observed": {
+    "text": "Unable to find \\"   \\" for response_id \\"searchN\\": find_text must contain at least one non-empty string. Check find_text and use a supported find_mode.",
+    "details": {
+      "error": "find_text must contain at least one non-empty string"
+    },
+    "collapsed": "[toolErrorBg] <error>find_text must contain at least one non-empty string</error>",
+    "expanded": "<error>find_text must contain at least one non-empty string</error>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 1`] = `
+{
+  "name": "urlFind",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "find_text": "needle"
+  },
+  "observed": {
+    "text": "# Doc A\\n\\nText matches (case-insensitive)\\n\\n1. \\"needle\\" ×1\\n0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 needle tail",
+    "details": {
+      "url": "https://a.test/doc",
+      "title": "Doc A",
+      "contentLength": 112,
+      "findMode": "case-insensitive",
+      "matchCount": 1,
+      "returnedMatches": 1,
+      "queryResults": [
+        {
+          "query": "needle",
+          "matchCount": 1
+        }
+      ]
+    },
+    "collapsed": "<success>Doc A</success><muted> (1 matches, 1 shown)</muted>",
+    "expanded": "<success>Doc A</success><muted> (1 matches, 1 shown)</muted>\\n<dim># Doc A\\n\\nText matches (case-insensitive)\\n\\n1. \\"needle\\" ×1\\n0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 needle tail</dim>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 10`] = `
+{
+  "name": "urlShortOffset",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 2,
+    "offset": 3
+  },
+  "observed": {
+    "text": "# https://c.test/short\\n\\nrt body\\n\\n---\\nShowing chars 3-10 of 10.",
+    "details": {
+      "url": "https://c.test/short",
+      "title": "",
+      "contentLength": 10,
+      "offset": 3,
+      "limit": 40,
+      "returnedChars": 7,
+      "nextOffset": null,
+      "truncated": false
+    },
+    "collapsed": "<success>Content</success><muted> (10 chars, showing 3-10)</muted>",
+    "expanded": "<success>Content</success><muted> (10 chars, showing 3-10)</muted>\\n<dim># https://c.test/short\\n\\nrt body\\n\\n---\\nShowing chars 3-10 of 10.</dim>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 2`] = `
+{
+  "name": "urlFindUntitled",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 2,
+    "find_text": "short"
+  },
+  "observed": {
+    "text": "# https://c.test/short\\n\\nText matches (case-insensitive)\\n\\n1. \\"short\\" ×1\\nshort body",
+    "details": {
+      "url": "https://c.test/short",
+      "title": "",
+      "contentLength": 10,
+      "findMode": "case-insensitive",
+      "matchCount": 1,
+      "returnedMatches": 1,
+      "queryResults": [
+        {
+          "query": "short",
+          "matchCount": 1
+        }
+      ]
+    },
+    "collapsed": "<success>Content</success><muted> (1 matches, 1 shown)</muted>",
+    "expanded": "<success>Content</success><muted> (1 matches, 1 shown)</muted>\\n<dim># https://c.test/short\\n\\nText matches (case-insensitive)\\n\\n1. \\"short\\" ×1\\nshort body</dim>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 3`] = `
+{
+  "name": "urlFindBad",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "find_text": " "
+  },
+  "observed": {
+    "text": "Unable to find \\" \\" in URL \\"https://a.test/doc\\" for response_id \\"fetch1\\": find_text must contain at least one non-empty string. Check find_text and use a supported find_mode.",
+    "details": {
+      "error": "find_text must contain at least one non-empty string",
+      "url": "https://a.test/doc"
+    },
+    "collapsed": "[toolErrorBg] <error>find_text must contain at least one non-empty string</error>\\n[toolErrorBg] <dim>url: https://a.test/doc</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>find_text must contain at least one non-empty string</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  url: https://a.test/doc</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 4`] = `
+{
+  "name": "urlBadOffset",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "offset": -2
+  },
+  "observed": {
+    "text": "Invalid offset: received -2 for URL \\"https://a.test/doc\\"; offset must be a non-negative integer. Use 0 or a larger integer.",
+    "details": {
+      "error": "Invalid offset",
+      "offset": -2
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid offset</error>",
+    "expanded": "<error>Invalid offset</error>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 5`] = `
+{
+  "name": "urlBadLimit",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "limit": 100
+  },
+  "observed": {
+    "text": "Invalid limit: received 100 for URL \\"https://a.test/doc\\"; limit must be an integer from 1 to 40. Use a value in that range.",
+    "details": {
+      "error": "Invalid limit",
+      "limit": 100,
+      "maxLimit": 40
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid limit</error>",
+    "expanded": "<error>Invalid limit</error>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 6`] = `
+{
+  "name": "urlOffsetRange",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "offset": 500
+  },
+  "observed": {
+    "text": "Offset 500 is out of range for URL \\"https://a.test/doc\\" in response_id \\"fetch1\\". Received offset 500; valid range is 0-112. Use an offset within that range.",
+    "details": {
+      "error": "Offset out of range",
+      "offset": 500,
+      "contentLength": 112
+    },
+    "collapsed": "[toolErrorBg] <error>Offset out of range</error>",
+    "expanded": "<error>Offset out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 7`] = `
+{
+  "name": "urlMiddle",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "offset": 20,
+    "limit": 30
+  },
+  "observed": {
+    "text": "# Doc A\\n\\n012345678901234567890123456789\\n\\n---\\nShowing chars 20-50 of 112. Use get_search_content({ response_id: \\"fetch1\\", url_index: 0, offset: 50, limit: 30 }) for the next slice.",
+    "details": {
+      "url": "https://a.test/doc",
+      "title": "Doc A",
+      "contentLength": 112,
+      "offset": 20,
+      "limit": 30,
+      "returnedChars": 30,
+      "nextOffset": 50,
+      "truncated": true
+    },
+    "collapsed": "<success>Doc A</success><muted> (112 chars, showing 20-50)</muted>",
+    "expanded": "<success>Doc A</success><muted> (112 chars, showing 20-50)</muted>\\n<dim># Doc A\\n\\n012345678901234567890123456789\\n\\n---\\nShowing chars 20-50 of 112. Use get_search_content({ response_id: \\"fetch1\\", url_index: 0, offset: 50, limit: 30 }) for\\nthe next slice.</dim>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 8`] = `
+{
+  "name": "urlLast",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 0,
+    "offset": 100
+  },
+  "observed": {
+    "text": "# Doc A\\n\\n needle tail\\n\\n---\\nShowing chars 100-112 of 112.",
+    "details": {
+      "url": "https://a.test/doc",
+      "title": "Doc A",
+      "contentLength": 112,
+      "offset": 100,
+      "limit": 40,
+      "returnedChars": 12,
+      "nextOffset": null,
+      "truncated": false
+    },
+    "collapsed": "<success>Doc A</success><muted> (112 chars, showing 100-112)</muted>",
+    "expanded": "<success>Doc A</success><muted> (112 chars, showing 100-112)</muted>\\n<dim># Doc A\\n\\n needle tail\\n\\n---\\nShowing chars 100-112 of 112.</dim>"
+  }
+}
+`;
+
+exports[`get_search_content finds and slices fetched content 9`] = `
+{
+  "name": "urlShort",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 2
+  },
+  "observed": {
+    "text": "# https://c.test/short\\n\\nshort body",
+    "details": {
+      "url": "https://c.test/short",
+      "title": "",
+      "contentLength": 10,
+      "offset": 0,
+      "limit": 40,
+      "returnedChars": 10,
+      "nextOffset": null,
+      "truncated": false
+    },
+    "collapsed": "<success>Content</success><muted> (10 chars, showing 0-10)</muted>",
+    "expanded": "<success>Content</success><muted> (10 chars, showing 0-10)</muted>\\n<dim># https://c.test/short\\n\\nshort body</dim>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 1`] = `
+{
+  "name": "incompatible",
+  "params": {
+    "response_id": "search1",
+    "find_text": "x",
+    "offset": 1
+  },
+  "observed": {
+    "text": "find_text cannot be combined with offset or limit. Received offset=1, limit=undefined; omit offset and limit when using find_text.",
+    "details": {
+      "error": "Incompatible find options"
+    },
+    "collapsed": "[toolErrorBg] <error>Incompatible find options</error>",
+    "expanded": "<error>Incompatible find options</error>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 2`] = `
+{
+  "name": "incompatibleLimit",
+  "params": {
+    "response_id": "search1",
+    "find_text": "x",
+    "limit": 3
+  },
+  "observed": {
+    "text": "find_text cannot be combined with offset or limit. Received offset=undefined, limit=3; omit offset and limit when using find_text.",
+    "details": {
+      "error": "Incompatible find options"
+    },
+    "collapsed": "[toolErrorBg] <error>Incompatible find options</error>",
+    "expanded": "<error>Incompatible find options</error>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 3`] = `
+{
+  "name": "modeWithoutText",
+  "params": {
+    "response_id": "search1",
+    "find_mode": "fuzzy"
+  },
+  "observed": {
+    "text": "find_mode \\"fuzzy\\" requires find_text; provide find_text or omit find_mode.",
+    "details": {
+      "error": "find_mode requires find_text"
+    },
+    "collapsed": "[toolErrorBg] <error>find_mode requires find_text</error>",
+    "expanded": "<error>find_mode requires find_text</error>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 4`] = `
+{
+  "name": "notFound",
+  "params": {
+    "response_id": "missing"
+  },
+  "observed": {
+    "text": "Error: No stored results for response_id \\"missing\\": not in memory (reset by unknown); disk: miss. Use a response_id returned by web_search or fetch_content.",
+    "details": {
+      "error": "Not found",
+      "responseId": "missing",
+      "reset": "unknown",
+      "disk": "miss"
+    },
+    "collapsed": "[toolErrorBg] <error>Not found</error>",
+    "expanded": "<error>Not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 5`] = `
+{
+  "name": "invalidData",
+  "params": {
+    "response_id": "badsearch"
+  },
+  "observed": {
+    "text": "Invalid stored data for response_id \\"badsearch\\": received type \\"search\\". Use a response_id returned by web_search or fetch_content.",
+    "details": {
+      "error": "Invalid data"
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid data</error>",
+    "expanded": "<error>Invalid data</error>"
+  }
+}
+`;
+
+exports[`get_search_content rejects invalid option combinations and unknown ids 6`] = `
+{
+  "name": "legacy",
+  "params": {
+    "response_id": "search1",
+    "responseId": "x"
+  },
+  "observed": {
+    "throws": "Unknown parameter responseId; use response_id."
+  }
+}
+`;
+
+exports[`get_search_content renders call targets 1`] = `
+{
+  "args": {
+    "response_id": "abcdefghijk"
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>abcdefgh</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 2`] = `
+{
+  "args": {
+    "response_id": "r",
+    "query": "q",
+    "offset": 3
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>query=\\"q\\" @ 3</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 3`] = `
+{
+  "args": {
+    "response_id": "r",
+    "query_index": 2,
+    "find_text": [
+      "a",
+      "b"
+    ]
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>query_index=2 · find 2</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 4`] = `
+{
+  "args": {
+    "response_id": "r",
+    "url": "https://example.com/very/long/path/name"
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>https://example.com/very/lo...</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 5`] = `
+{
+  "args": {
+    "response_id": "r",
+    "url": "https://short"
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>https://short</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 6`] = `
+{
+  "args": {
+    "response_id": "r",
+    "url_index": 1,
+    "offset": 0
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>url_index=1 @ 0</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 7`] = `
+{
+  "args": {
+    "response_id": "r",
+    "offset": 7
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>offset=7</accent>"
+}
+`;
+
+exports[`get_search_content renders call targets 8`] = `
+{
+  "args": {
+    "response_id": "r",
+    "find_text": "x"
+  },
+  "rendered": "<toolTitle><b>get_content </b></toolTitle><accent>find 1</accent>"
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 1`] = `
+{
+  "detail": {
+    "error": "Bad thing",
+    "title": "Resource T"
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "error": "Bad thing",
+      "title": "Resource T"
+    },
+    "collapsed": "[toolErrorBg] <error>Bad thing</error>\\n[toolErrorBg] <dim>resource: Resource T</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Bad thing</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  resource: Resource T</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 2`] = `
+{
+  "detail": {
+    "error": "Bad thing",
+    "query": "q",
+    "url": "https://u.test/",
+    "title": "ignored"
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "error": "Bad thing",
+      "query": "q",
+      "url": "https://u.test/",
+      "title": "ignored"
+    },
+    "collapsed": "[toolErrorBg] <error>Bad thing</error>\\n[toolErrorBg] <dim>query: q</dim>\\n[toolErrorBg] <dim>url: https://u.test/</dim>\\n[toolErrorBg] <muted>... (3 more lines, 6 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Bad thing</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  query: q</toolOutput>\\n<toolOutput>  url: https://u.test/</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 3`] = `
+{
+  "detail": {},
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {},
+    "collapsed": "<success>Content</success><muted> (0 chars)</muted>",
+    "expanded": "<success>Content</success><muted> (0 chars)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 4`] = `
+{
+  "detail": {
+    "matchCount": 3,
+    "query": "q"
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "matchCount": 3,
+      "query": "q"
+    },
+    "collapsed": "<success>q</success><muted> (3 matches, 0 shown)</muted>",
+    "expanded": "<success>q</success><muted> (3 matches, 0 shown)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 5`] = `
+{
+  "detail": {
+    "query": "q"
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "query": "q"
+    },
+    "collapsed": "<success>\\"q\\"</success><muted> (undefined results)</muted>",
+    "expanded": "<success>\\"q\\"</success><muted> (undefined results)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 6`] = `
+{
+  "detail": {
+    "title": "",
+    "offset": 0,
+    "nextOffset": null,
+    "contentLength": 5
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "title": "",
+      "offset": 0,
+      "nextOffset": null,
+      "contentLength": 5
+    },
+    "collapsed": "<success>Content</success><muted> (5 chars, showing 0-5)</muted>",
+    "expanded": "<success>Content</success><muted> (5 chars, showing 0-5)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 7`] = `
+{
+  "detail": {
+    "title": "T",
+    "offset": 2,
+    "contentLength": 9
+  },
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "details": {
+      "title": "T",
+      "offset": 2,
+      "contentLength": 9
+    },
+    "collapsed": "<success>T</success><muted> (9 chars, showing 2-11)</muted>",
+    "expanded": "<success>T</success><muted> (9 chars, showing 2-11)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content renders synthetic error and empty details 8`] = `
+{
+  "observed": {
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "collapsed": "<success>Content</success><muted> (0 chars)</muted>",
+    "expanded": "<success>Content</success><muted> (0 chars)</muted>\\n<dim>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\nxxxxxxxxxxxxxxxxxxxxxxxxx...</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 1`] = `
+{
+  "name": "urlFound",
+  "params": {
+    "response_id": "fetch1",
+    "url": "https://a.test/doc"
+  },
+  "observed": {
+    "text": "# Doc A\\n\\n0123456789012345678901234567890123456789\\n\\n---\\nShowing chars 0-40 of 112. Use get_search_content({ response_id: \\"fetch1\\", url_index: 0, offset: 40, limit: 40 }) for the next slice.",
+    "details": {
+      "url": "https://a.test/doc",
+      "title": "Doc A",
+      "contentLength": 112,
+      "offset": 0,
+      "limit": 40,
+      "returnedChars": 40,
+      "nextOffset": 40,
+      "truncated": true
+    },
+    "collapsed": "<success>Doc A</success><muted> (112 chars, showing 0-40)</muted>",
+    "expanded": "<success>Doc A</success><muted> (112 chars, showing 0-40)</muted>\\n<dim># Doc A\\n\\n0123456789012345678901234567890123456789\\n\\n---\\nShowing chars 0-40 of 112. Use get_search_content({ response_id: \\"fetch1\\", url_index: 0, offset: 40, limit: 40 }) for\\nthe next slice.</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 2`] = `
+{
+  "name": "urlMissing",
+  "params": {
+    "response_id": "fetch1",
+    "url": "https://z.test/"
+  },
+  "observed": {
+    "text": "URL \\"https://z.test/\\" was not found for response_id \\"fetch1\\". Received url=\\"https://z.test/\\". Available URLs:\\n  https://a.test/doc\\n  https://b.test/x\\n  https://c.test/short\\nUse one of the available URLs or url_index.",
+    "details": {
+      "error": "URL not found"
+    },
+    "collapsed": "[toolErrorBg] <error>URL not found</error>",
+    "expanded": "<error>URL not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 3`] = `
+{
+  "name": "urlMissingEmpty",
+  "params": {
+    "response_id": "fetch0",
+    "url": "https://z.test/"
+  },
+  "observed": {
+    "text": "URL \\"https://z.test/\\" was not found for response_id \\"fetch0\\". Received url=\\"https://z.test/\\". Available URLs:\\n    none\\nUse one of the available URLs or url_index.",
+    "details": {
+      "error": "URL not found"
+    },
+    "collapsed": "[toolErrorBg] <error>URL not found</error>",
+    "expanded": "<error>URL not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 4`] = `
+{
+  "name": "urlNone",
+  "params": {
+    "response_id": "fetch1"
+  },
+  "observed": {
+    "text": "Specify url or url_index for response_id \\"fetch1\\". Available URLs:\\n  0: https://a.test/doc\\n  1: https://b.test/x\\n  2: https://c.test/short",
+    "details": {
+      "error": "No URL specified"
+    },
+    "collapsed": "[toolErrorBg] <error>No URL specified</error>",
+    "expanded": "<error>No URL specified</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 5`] = `
+{
+  "name": "urlNoneEmpty",
+  "params": {
+    "response_id": "fetch0"
+  },
+  "observed": {
+    "text": "Specify url or url_index for response_id \\"fetch0\\". Available URLs:\\n    none",
+    "details": {
+      "error": "No URL specified"
+    },
+    "collapsed": "[toolErrorBg] <error>No URL specified</error>",
+    "expanded": "<error>No URL specified</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 6`] = `
+{
+  "name": "urlIndexRange",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 9
+  },
+  "observed": {
+    "text": "URL index 9 is out of range for response_id \\"fetch1\\". Received url_index=9; valid indexes are 0-2. Available URLs:\\n  0: https://a.test/doc\\n  1: https://b.test/x\\n  2: https://c.test/short\\nUse one of the available indexes.",
+    "details": {
+      "error": "Index out of range"
+    },
+    "collapsed": "[toolErrorBg] <error>Index out of range</error>",
+    "expanded": "<error>Index out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 7`] = `
+{
+  "name": "urlIndexRangeEmpty",
+  "params": {
+    "response_id": "fetch0",
+    "url_index": 0
+  },
+  "observed": {
+    "text": "URL index 0 is out of range for response_id \\"fetch0\\". Received url_index=0; valid indexes are 0--1. Available URLs:\\n    none\\nUse one of the available indexes.",
+    "details": {
+      "error": "Index out of range"
+    },
+    "collapsed": "[toolErrorBg] <error>Index out of range</error>",
+    "expanded": "<error>Index out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored fetched URLs 8`] = `
+{
+  "name": "urlError",
+  "params": {
+    "response_id": "fetch1",
+    "url_index": 1
+  },
+  "observed": {
+    "text": "Error retrieving URL \\"https://b.test/x\\" from response_id \\"fetch1\\": HTTP 404: Not Found. Check the stored fetch result and retry with another URL or url_index if needed.",
+    "details": {
+      "error": "HTTP 404: Not Found",
+      "url": "https://b.test/x"
+    },
+    "collapsed": "[toolErrorBg] <error>HTTP 404: Not Found</error>\\n[toolErrorBg] <dim>url: https://b.test/x</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>HTTP 404: Not Found</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  url: https://b.test/x</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 1`] = `
+{
+  "name": "queryFound",
+  "params": {
+    "response_id": "search1",
+    "query": "alpha"
+  },
+  "observed": {
+    "text": "## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n### Result 1\\nhttps://r1.test/\\nsnippet 1 needle\\n\\n**Search diagnostics:**\\n- Backend: exa\\n\\n",
+    "details": {
+      "query": "alpha",
+      "resultCount": 2,
+      "searchDiagnostics": {
+        "query": "alpha",
+        "provider": "exa"
+      }
+    },
+    "collapsed": "<success>\\"alpha\\"</success><muted> (2 results)</muted>",
+    "expanded": "<success>\\"alpha\\"</success><muted> (2 results)</muted>\\n<dim>## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n### Result 1\\nhttps://r1.test/\\nsnippet 1 needle\\n\\n**Search diagnostics:**\\n- Backend: exa\\n\\n</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 10`] = `
+{
+  "name": "queryFind",
+  "params": {
+    "response_id": "search1",
+    "query": "alpha",
+    "find_text": "needle",
+    "find_mode": "fuzzy"
+  },
+  "observed": {
+    "text": "Text matches (fuzzy)\\n\\n1. \\"needle\\" ×3\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle ### Result 1 https://r1.test/ snippet 1 needle **Search diagnostics:** - Backend: exa",
+    "details": {
+      "query": "alpha",
+      "resultCount": 2,
+      "searchDiagnostics": {
+        "query": "alpha",
+        "provider": "exa"
+      },
+      "findMode": "fuzzy",
+      "matchCount": 3,
+      "returnedMatches": 3,
+      "queryResults": [
+        {
+          "query": "needle",
+          "matchCount": 3
+        }
+      ]
+    },
+    "collapsed": "<success>alpha</success><muted> (3 matches, 3 shown)</muted>",
+    "expanded": "<success>alpha</success><muted> (3 matches, 3 shown)</muted>\\n<dim>Text matches (fuzzy)\\n\\n1. \\"needle\\" ×3\\n## Results for: \\"alpha\\" Alpha answer needle --- ### Result 0 https://r0.test/ snippet 0 needle ### Result 1\\nhttps://r1.test/ snippet 1 needle **Search diagnostics:** - Backend: exa</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 11`] = `
+{
+  "name": "queryFindBad",
+  "params": {
+    "response_id": "search1",
+    "query": "alpha",
+    "find_text": [
+      " "
+    ]
+  },
+  "observed": {
+    "text": "Unable to find [\\" \\"] in query \\"alpha\\" for response_id \\"search1\\": find_text must contain at least one non-empty string. Check find_text and use a supported find_mode.",
+    "details": {
+      "error": "find_text must contain at least one non-empty string",
+      "query": "alpha"
+    },
+    "collapsed": "[toolErrorBg] <error>find_text must contain at least one non-empty string</error>\\n[toolErrorBg] <dim>query: alpha</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>find_text must contain at least one non-empty string</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  query: alpha</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 2`] = `
+{
+  "name": "queryMissing",
+  "params": {
+    "response_id": "search1",
+    "query": "gamma"
+  },
+  "observed": {
+    "text": "Query \\"gamma\\" was not found for response_id \\"search1\\". Received query=\\"gamma\\". Available queries: \\"alpha\\". Use one of the available queries or query_index.",
+    "details": {
+      "error": "Query not found"
+    },
+    "collapsed": "[toolErrorBg] <error>Query not found</error>",
+    "expanded": "<error>Query not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 3`] = `
+{
+  "name": "queryIndex",
+  "params": {
+    "response_id": "searchN",
+    "query_index": 0
+  },
+  "observed": {
+    "text": "## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n",
+    "details": {
+      "query": "alpha",
+      "resultCount": 1,
+      "searchDiagnostics": {
+        "query": "alpha"
+      }
+    },
+    "collapsed": "<success>\\"alpha\\"</success><muted> (1 results)</muted>",
+    "expanded": "<success>\\"alpha\\"</success><muted> (1 results)</muted>\\n<dim>## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 4`] = `
+{
+  "name": "queryIndexError",
+  "params": {
+    "response_id": "searchN",
+    "query_index": 1
+  },
+  "observed": {
+    "text": "Error retrieving query \\"beta\\" from response_id \\"searchN\\": Beta failed. Check the stored search result and retry with another query or query_index if needed.\\n\\nSearch diagnostics:\\n- Backend: openai\\n- Fallback attempt: openai via openai.search (openai) failed [transient]: Beta failed\\n- Warning: w1",
+    "details": {
+      "error": "Beta failed",
+      "query": "beta",
+      "searchDiagnostics": {
+        "query": "beta",
+        "provider": "openai",
+        "warnings": [
+          "w1"
+        ],
+        "attempts": [
+          {
+            "adapterId": "openai.search",
+            "transport": "openai",
+            "family": "openai",
+            "outcome": "error",
+            "errorKind": "transient",
+            "reason": "Beta failed"
+          }
+        ]
+      }
+    },
+    "collapsed": "[toolErrorBg] <error>Beta failed</error>\\n[toolErrorBg] <dim>query: beta</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Beta failed</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  query: beta</toolOutput>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 5`] = `
+{
+  "name": "queryIndexRange",
+  "params": {
+    "response_id": "searchN",
+    "query_index": 5
+  },
+  "observed": {
+    "text": "Query index 5 is out of range for response_id \\"searchN\\". Received query_index=5; valid indexes are 0-1. Available queries: 0: \\"alpha\\", 1: \\"beta\\". Use one of the available indexes.",
+    "details": {
+      "error": "Index out of range"
+    },
+    "collapsed": "[toolErrorBg] <error>Index out of range</error>",
+    "expanded": "<error>Index out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 6`] = `
+{
+  "name": "queryIndexRangeEmpty",
+  "params": {
+    "response_id": "search0",
+    "query_index": 0
+  },
+  "observed": {
+    "text": "Query index 0 is out of range for response_id \\"search0\\". Received query_index=0; valid indexes are 0--1. Available queries: none. Use one of the available indexes.",
+    "details": {
+      "error": "Index out of range"
+    },
+    "collapsed": "[toolErrorBg] <error>Index out of range</error>",
+    "expanded": "<error>Index out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 7`] = `
+{
+  "name": "queryMissingEmpty",
+  "params": {
+    "response_id": "search0",
+    "query": "x"
+  },
+  "observed": {
+    "text": "Query \\"x\\" was not found for response_id \\"search0\\". Received query=\\"x\\". Available queries: none. Use one of the available queries or query_index.",
+    "details": {
+      "error": "Query not found"
+    },
+    "collapsed": "[toolErrorBg] <error>Query not found</error>",
+    "expanded": "<error>Query not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 8`] = `
+{
+  "name": "singleImplicit",
+  "params": {
+    "response_id": "search1"
+  },
+  "observed": {
+    "text": "## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n### Result 1\\nhttps://r1.test/\\nsnippet 1 needle\\n\\n**Search diagnostics:**\\n- Backend: exa\\n\\n",
+    "details": {
+      "query": "alpha",
+      "resultCount": 2,
+      "searchDiagnostics": {
+        "query": "alpha",
+        "provider": "exa"
+      }
+    },
+    "collapsed": "<success>\\"alpha\\"</success><muted> (2 results)</muted>",
+    "expanded": "<success>\\"alpha\\"</success><muted> (2 results)</muted>\\n<dim>## Results for: \\"alpha\\"\\n\\nAlpha answer needle\\n\\n---\\n\\n### Result 0\\nhttps://r0.test/\\nsnippet 0 needle\\n\\n### Result 1\\nhttps://r1.test/\\nsnippet 1 needle\\n\\n**Search diagnostics:**\\n- Backend: exa\\n\\n</dim>"
+  }
+}
+`;
+
+exports[`get_search_content selects stored search queries 9`] = `
+{
+  "name": "noQueries",
+  "params": {
+    "response_id": "search0"
+  },
+  "observed": {
+    "text": "No queries were stored for response_id \\"search0\\".",
+    "details": {
+      "error": "No queries stored"
+    },
+    "collapsed": "[toolErrorBg] <error>No queries stored</error>",
+    "expanded": "<error>No queries stored</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 1`] = `
+{
+  "name": "researchMissing",
+  "params": {
+    "response_id": "researchbad"
+  },
+  "observed": {
+    "text": "Error: stored research artifact for response_id \\"researchbad\\" was not found. Use a response_id returned by web_search or fetch_content.",
+    "details": {
+      "error": "Artifact not found",
+      "responseId": "researchbad"
+    },
+    "collapsed": "[toolErrorBg] <error>Artifact not found</error>",
+    "expanded": "<error>Artifact not found</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 2`] = `
+{
+  "name": "researchDefault",
+  "params": {
+    "response_id": "research1"
+  },
+  "observed": {
+    "text": "{\\n  \\"id\\": \\"research1\\",\\n  \\"type\\": \\"resear",
+    "details": {
+      "responseId": "research1",
+      "type": "research",
+      "contentLength": 188,
+      "offset": 0,
+      "limit": 40,
+      "returnedChars": 40,
+      "nextOffset": 40,
+      "truncated": true
+    },
+    "collapsed": "<success>Content</success><muted> (188 chars, showing 0-40)</muted>",
+    "expanded": "<success>Content</success><muted> (188 chars, showing 0-40)</muted>\\n<dim>{\\n  \\"id\\": \\"research1\\",\\n  \\"type\\": \\"resear</dim>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 3`] = `
+{
+  "name": "researchSlice",
+  "params": {
+    "response_id": "research1",
+    "offset": 10,
+    "limit": 20
+  },
+  "observed": {
+    "text": "\\"research1\\",\\n  \\"type",
+    "details": {
+      "responseId": "research1",
+      "type": "research",
+      "contentLength": 188,
+      "offset": 10,
+      "limit": 20,
+      "returnedChars": 20,
+      "nextOffset": 30,
+      "truncated": true
+    },
+    "collapsed": "<success>Content</success><muted> (188 chars, showing 10-30)</muted>",
+    "expanded": "<success>Content</success><muted> (188 chars, showing 10-30)</muted>\\n<dim>\\"research1\\",\\n  \\"type</dim>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 4`] = `
+{
+  "name": "researchBadOffset",
+  "params": {
+    "response_id": "research1",
+    "offset": -1
+  },
+  "observed": {
+    "text": "Invalid offset: received -1 for response_id \\"research1\\"; offset must be a non-negative integer. Use 0 or a larger integer.",
+    "details": {
+      "error": "Invalid offset",
+      "offset": -1
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid offset</error>",
+    "expanded": "<error>Invalid offset</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 5`] = `
+{
+  "name": "researchFracOffset",
+  "params": {
+    "response_id": "research1",
+    "offset": 1.5
+  },
+  "observed": {
+    "text": "Invalid offset: received 1.5 for response_id \\"research1\\"; offset must be a non-negative integer. Use 0 or a larger integer.",
+    "details": {
+      "error": "Invalid offset",
+      "offset": 1.5
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid offset</error>",
+    "expanded": "<error>Invalid offset</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 6`] = `
+{
+  "name": "researchBadLimit",
+  "params": {
+    "response_id": "research1",
+    "limit": 0
+  },
+  "observed": {
+    "text": "Invalid limit: received 0 for response_id \\"research1\\"; limit must be an integer from 1 to 40. Use a value in that range.",
+    "details": {
+      "error": "Invalid limit",
+      "limit": 0,
+      "maxLimit": 40
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid limit</error>",
+    "expanded": "<error>Invalid limit</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 7`] = `
+{
+  "name": "researchBigLimit",
+  "params": {
+    "response_id": "research1",
+    "limit": 41
+  },
+  "observed": {
+    "text": "Invalid limit: received 41 for response_id \\"research1\\"; limit must be an integer from 1 to 40. Use a value in that range.",
+    "details": {
+      "error": "Invalid limit",
+      "limit": 41,
+      "maxLimit": 40
+    },
+    "collapsed": "[toolErrorBg] <error>Invalid limit</error>",
+    "expanded": "<error>Invalid limit</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 8`] = `
+{
+  "name": "researchOffsetRange",
+  "params": {
+    "response_id": "research1",
+    "offset": 100000
+  },
+  "observed": {
+    "text": "Offset 100000 is out of range for response_id \\"research1\\". Received offset 100000; valid range is 0-188. Use an offset within that range.",
+    "details": {
+      "error": "Offset out of range",
+      "offset": 100000,
+      "contentLength": 188
+    },
+    "collapsed": "[toolErrorBg] <error>Offset out of range</error>",
+    "expanded": "<error>Offset out of range</error>"
+  }
+}
+`;
+
+exports[`get_search_content slices stored research artifacts 9`] = `
+{
+  "name": "researchTail",
+  "params": {
+    "response_id": "research1",
+    "offset": 180
+  },
+  "observed": {
+    "text": "cters\\"\\n}",
+    "details": {
+      "responseId": "research1",
+      "type": "research",
+      "contentLength": 188,
+      "offset": 180,
+      "limit": 40,
+      "returnedChars": 8,
+      "nextOffset": null,
+      "truncated": false
+    },
+    "collapsed": "<success>Content</success><muted> (188 chars, showing 180-188)</muted>",
+    "expanded": "<success>Content</success><muted> (188 chars, showing 180-188)</muted>\\n<dim>cters\\"\\n}</dim>"
+  }
+}
+`;

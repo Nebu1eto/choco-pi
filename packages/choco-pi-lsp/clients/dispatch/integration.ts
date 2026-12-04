@@ -25,6 +25,7 @@ import type {
   RunnerGroup,
   RunnerResult,
 } from "./types.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export type { DispatchLatencyReport, RunnerLatency };
 export { clearLatencyReports, formatLatencyReport, getLatencyReports };
@@ -187,7 +188,7 @@ function scheduleAstGrepWarningScan(
   const existing = astGrepWarnDebounceTimers.get(filePath);
   if (existing) clearTimeout(existing);
 
-  const timer = setTimeout(async () => {
+  const runScan = async (): Promise<void> => {
     astGrepWarnDebounceTimers.delete(filePath);
     try {
       const ctx = createDispatchContext(filePath, cwd, pi, sessionFacts, false);
@@ -206,6 +207,9 @@ function scheduleAstGrepWarningScan(
         logger.logCaught(d, logContext, false);
       }
     } catch {}
+  };
+  const timer = setTimeout(() => {
+    void runScan();
   }, AST_GREP_WARN_DEBOUNCE_MS);
 
   astGrepWarnDebounceTimers.set(filePath, timer);
@@ -241,7 +245,7 @@ function trackSessionSlopStats(
   ctx: ReturnType<typeof createDispatchContext>,
   diagnostics: DispatchResult["diagnostics"],
 ): void {
-  const lineCount = ctx.facts.getFileFact<number>(ctx.filePath, "file.lineCount");
+  const lineCount = ctx.facts.getFileFact(ctx.filePath, "file.lineCount");
   if (lineCount !== undefined && Number.isFinite(lineCount) && lineCount > 0) {
     sessionWrittenLineCount += lineCount;
   }
@@ -454,15 +458,15 @@ interface InconclusiveAttribution {
   inconclusiveReason?: string;
 }
 
-function readBoundToCurrentDisk<T>(rawDiags: T): BoundToCurrentDisk | undefined {
+function readBoundToCurrentDisk(rawDiags: RuntimeValue): BoundToCurrentDisk | undefined {
   return isTouchMetadata(rawDiags) ? rawDiags.binding?.boundToCurrentDisk : undefined;
 }
 
-function readInconclusive<T>(rawDiags: T): boolean {
+function readInconclusive(rawDiags: RuntimeValue): boolean {
   return isTouchMetadata(rawDiags) && rawDiags.inconclusive === true;
 }
 
-function readInconclusiveAttribution<T>(rawDiags: T): InconclusiveAttribution {
+function readInconclusiveAttribution(rawDiags: RuntimeValue): InconclusiveAttribution {
   const attribution: InconclusiveAttribution = {};
   if (!isTouchMetadata(rawDiags)) return attribution;
   if (rawDiags.inconclusiveServerIds?.length) {
@@ -591,7 +595,7 @@ function updateWordIndexForCascade(args: {
   dbg?: (msg: string) => void;
 }): void {
   const { wordIndex, filePath, content, onUpdated, dbg } = args;
-  if (!wordIndex || !wordIndex.forward) return;
+  if (!wordIndex?.forward) return;
   if (content === undefined) return;
 
   const byteLength = Buffer.byteLength(content, "utf-8");
@@ -605,971 +609,1230 @@ function updateWordIndexForCascade(args: {
   onUpdated?.(wordIndex);
 }
 
+type CascadeImpact = ReturnType<typeof computeImpactCascade>;
+type ReviewGraph = Awaited<ReturnType<typeof buildOrUpdateGraph>>;
+type GraphBuildInfo = ReturnType<typeof getGraphBuildInfoForGraph>;
+type CascadeLspService = ReturnType<typeof getLSPService>;
+type CascadeSnapshots = Awaited<ReturnType<CascadeLspService["getAllDiagnostics"]>>;
+type CascadeSnapshotEntry = NonNullable<ReturnType<CascadeSnapshots["get"]>>;
+type CascadeNeighbor = CascadeResult["neighbors"][number];
+type ImportChange = NonNullable<ReturnType<typeof getGraphImportChanges>>["changes"][number];
+
+interface CascadeOptions {
+  hasBlockers?: boolean;
+  dbg?: (msg: string) => void;
+  turnSeq?: number;
+  writeSeq?: number;
+  seqState?: {
+    projectSeq: () => number;
+    getFilesChangedSince: (seq: number) => string[];
+  };
+  turnEndCascadeSettleStart?: () => number | undefined;
+  fileContent?: string;
+  wordIndex?: WordIndex | null;
+  onWordIndexUpdated?: (index: WordIndex) => void;
+}
+
+interface CascadeTarget {
+  filePath: string;
+  cwd: string;
+  normalizedFile: string;
+  normalizedFileKey: string;
+  dbg?: (msg: string) => void;
+}
+
+interface CascadeBudgetDecision {
+  neighbourBudget: number;
+  remainingMs: number;
+  zone: CascadeBudgetZone;
+  deliveryWindowMs: number;
+}
+
+interface NeighborSelection {
+  impact: CascadeImpact;
+  sortedNeighbors: string[];
+  importerSet: Set<string>;
+  callerSet: Set<string>;
+  referenceCount: number;
+  candidateCount: number;
+  eligibleCount: number;
+  filterDroppedCount: number;
+  budgetTruncated: number;
+  transitiveTruncated: boolean;
+  budget: CascadeBudgetDecision;
+}
+
+function skippedCascade(filePath: string, skipReason: CascadeSkipReason): CascadeRun {
+  return { filePath, result: undefined, neighborCount: 0, diagnosticCount: 0, skipReason };
+}
+
+function importChangesAltered(changes: ImportChange[] | undefined): boolean | undefined {
+  return changes?.some(
+    (change) =>
+      change.existedBefore !== change.existsAfter ||
+      change.priorTargets.length !== change.newTargets.length ||
+      change.priorTargets.some((target, index) => target !== change.newTargets[index]),
+  );
+}
+
+function storeReverseDeps(
+  target: CascadeTarget,
+  workspaceKey: string,
+  index: ReverseDependencyIndex,
+  generation: ReviewGraph["buildGeneration"],
+): boolean {
+  const savedToSnapshot = writeReverseDependencyIndexToSnapshot({
+    cwd: target.cwd,
+    index,
+    dbg: target.dbg,
+  });
+  setReverseDepsEntry(workspaceKey, { index, savedToSnapshot, generation }, false);
+  return savedToSnapshot;
+}
+
+function importEdgeCount(index: ReverseDependencyIndex): number {
+  return Object.values(index.imports).reduce((total, imports) => total + imports.length, 0);
+}
+
+function generationUnchanged(cached: ReverseDepsCacheEntry, graph: ReviewGraph): boolean {
+  return graph.buildGeneration !== undefined && cached.generation === graph.buildGeneration;
+}
+
+function resolveReverseDeps(
+  target: CascadeTarget,
+  graph: ReviewGraph,
+  graphStart: number,
+): ReverseDependencyIndex {
+  const { filePath } = target;
+  const workspaceKey = normalizeMapKey(target.cwd);
+  const cachedReverseDeps = reverseDepsIndexCache.get(workspaceKey);
+  if (cachedReverseDeps) touchReverseDepsEntry(workspaceKey, cachedReverseDeps, false);
+
+  const importDelta = getGraphImportChanges(graph);
+  const deltaContiguous =
+    importDelta?.fromGeneration !== undefined &&
+    cachedReverseDeps !== undefined &&
+    cachedReverseDeps.generation === importDelta.fromGeneration;
+  const importChanges = deltaContiguous ? importDelta.changes : undefined;
+  const importsChanged = importChangesAltered(importChanges);
+  const canReuse =
+    reverseDepsReuseEnabled() &&
+    cachedReverseDeps !== undefined &&
+    (generationUnchanged(cachedReverseDeps, graph) ||
+      (importChanges !== undefined && !importsChanged));
+
+  if (canReuse && cachedReverseDeps) {
+    const index = cachedReverseDeps.index;
+    cachedReverseDeps.generation = graph.buildGeneration;
+    logCascade({
+      phase: "reverse_deps_cache",
+      filePath,
+      durationMs: Date.now() - graphStart,
+      metadata: {
+        action: "reused_unchanged",
+        savedToSnapshot: cachedReverseDeps.savedToSnapshot,
+        importsFileCount: Object.keys(index.imports).length,
+        importedByFileCount: Object.keys(index.importedBy).length,
+      },
+    });
+    return index;
+  }
+
+  if (cachedReverseDeps && importChanges && importsChanged) {
+    const index = patchReverseDependencyIndex(cachedReverseDeps.index, importChanges);
+    const savedToSnapshot = storeReverseDeps(target, workspaceKey, index, graph.buildGeneration);
+    logCascade({
+      phase: "reverse_deps_cache",
+      filePath,
+      durationMs: Date.now() - graphStart,
+      metadata: {
+        action: "patched_import_changes",
+        changedFileCount: importChanges.length,
+        savedToSnapshot,
+      },
+    });
+    return index;
+  }
+
+  const index = buildReverseDependencyIndexFromGraph({ cwd: target.cwd, graph });
+  const savedToSnapshot = storeReverseDeps(target, workspaceKey, index, graph.buildGeneration);
+  logCascade({
+    phase: "reverse_deps_cache",
+    filePath,
+    durationMs: Date.now() - graphStart,
+    metadata: {
+      action: "refresh_from_review_graph",
+      savedToSnapshot,
+      importsFileCount: Object.keys(index.imports).length,
+      importedByFileCount: Object.keys(index.importedBy).length,
+      importEdgeCount: importEdgeCount(index),
+    },
+  });
+  return index;
+}
+
+function logGraphBuild(
+  target: CascadeTarget,
+  graph: ReviewGraph,
+  graphMs: number,
+  graphBuildInfo: GraphBuildInfo,
+): void {
+  const graphFileCount = new Set(
+    [...graph.nodes.values()].flatMap((n) => (n.filePath ? [n.filePath] : [])),
+  ).size;
+  logCascade({
+    phase: "graph_build",
+    filePath: target.filePath,
+    graphBuiltMs: graphMs,
+    graphReused: graphBuildInfo.reused,
+    graphNodeCount: graph.nodes.size,
+    graphFileCount,
+    graphChangedSymbolCount: (graph.changedSymbolsByFile.get(target.normalizedFileKey) ?? [])
+      .length,
+    metadata: {
+      graphBuildMode: graphBuildInfo.mode,
+      skipReason: graphBuildInfo.skipReason,
+      sourceFileCount: graphBuildInfo.sourceFileCount,
+      maxFileCount: graphBuildInfo.maxFileCount,
+      seqFastpathFallback: graphBuildInfo.seqFastpathFallback,
+    },
+  });
+}
+
+function skippedGraphDetail(info: GraphBuildInfo): string {
+  if (info.skipReason === "too_many_files") {
+    return info.sourceFileCountTruncated
+      ? `review graph disabled — more than ${info.maxFileCount ?? "?"} files (cap ${info.maxFileCount ?? "?"})`
+      : `review graph disabled — ${info.sourceFileCount ?? "?"} files over the ${info.maxFileCount ?? "?"} cap`;
+  }
+  if (info.skipReason === "unsafe_root") {
+    return "review graph skipped — workspace root is at/above home dir";
+  }
+  return `review graph unavailable (${info.skipReason ?? "skipped"})`;
+}
+
+function graphDegradedDetail(
+  info: GraphBuildInfo,
+  trustworthy: boolean,
+  coverage: ReviewGraph["persistCoverage"],
+): string {
+  if (!trustworthy) {
+    return "review graph coverage unknown — build state unavailable for this graph";
+  }
+  if (info.mode === "skipped") return skippedGraphDetail(info);
+  return coverage?.sourceFilesTruncated
+    ? "review graph partial — source walk stopped at its visited-entry budget"
+    : "review graph partial — persisted graph coverage is incomplete";
+}
+
+function markGraphDegraded(
+  impact: CascadeImpact,
+  graph: ReviewGraph,
+  info: GraphBuildInfo,
+  trustworthy: boolean,
+): void {
+  const degraded =
+    info.mode === "skipped" || graph.persistCoverage?.partial === true || !trustworthy;
+  if (!degraded || impact.indeterminate) return;
+  impact.indeterminate = {
+    reason: "graph_degraded",
+    detail: graphDegradedDetail(info, trustworthy, graph.persistCoverage),
+    sourceFileCount: info.sourceFileCount,
+    maxFileCount: info.maxFileCount,
+  };
+}
+
+function mergeReverseDepNeighbors(
+  target: CascadeTarget,
+  impact: CascadeImpact,
+  reverseDepsIndex: ReverseDependencyIndex,
+): void {
+  const reverseDepNeighbors = getAffectedFilesFromIndex(
+    reverseDepsIndex,
+    target.normalizedFile,
+    1,
+    MAX_FILES * 2,
+  );
+  logCascade({
+    phase: "reverse_deps_cache",
+    filePath: target.filePath,
+    metadata: {
+      action: "merge_neighbors",
+      depth: 1,
+      neighborCount: reverseDepNeighbors.length,
+      neighbors: reverseDepNeighbors.slice(0, 10),
+    },
+  });
+  if (reverseDepNeighbors.length === 0) return;
+  impact.directImporters = [...new Set([...impact.directImporters, ...reverseDepNeighbors])];
+  impact.neighborFiles = [...new Set([...impact.neighborFiles, ...reverseDepNeighbors])];
+  logCascade({
+    phase: "neighbor_snapshot",
+    filePath: target.filePath,
+    neighborFile: "[reverse-deps-cache]",
+    diagnosticCount: reverseDepNeighbors.length,
+    autoPropagate: false,
+    metadata: { reverseDepsCache: true },
+  });
+}
+
+interface SymbolPosition {
+  line: number;
+  column: number;
+}
+
+function changedSymbolPosition(
+  graph: ReviewGraph,
+  symbolNodeIds: string[],
+  symbolName: string,
+): SymbolPosition | undefined {
+  const symbolNodeId = symbolNodeIds.find((id) => graph.nodes.get(id)?.symbolName === symbolName);
+  if (!symbolNodeId) return undefined;
+  const node = graph.nodes.get(symbolNodeId);
+  const line = Number(node?.metadata?.line ?? 0);
+  const column = Number(node?.metadata?.column ?? 0);
+  if (line <= 0) return undefined;
+  return { line, column };
+}
+
+function referencePath(uri: string): string | undefined {
+  try {
+    return uri.startsWith("file://") ? fileURLToPath(uri) : uri;
+  } catch {
+    return undefined;
+  }
+}
+
+async function addSymbolReferenceFiles(
+  target: CascadeTarget,
+  lspService: CascadeLspService,
+  position: SymbolPosition,
+  refFiles: Set<string>,
+): Promise<void> {
+  let refsTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const refs = await Promise.race([
+      lspService.references(target.normalizedFile, position.line - 1, position.column - 1, false),
+      new Promise<never>((_, reject) => {
+        refsTimer = setTimeout(() => {
+          reject(new Error("timeout"));
+        }, 750);
+      }),
+    ]);
+    for (const ref of refs) {
+      const resolved = referencePath(ref.uri);
+      if (resolved === undefined) continue;
+      if (normalizeMapKey(resolved) !== target.normalizedFileKey && nodeFs.existsSync(resolved)) {
+        refFiles.add(normalizeMapKey(resolved));
+      }
+    }
+  } catch {
+  } finally {
+    if (refsTimer !== undefined) clearTimeout(refsTimer);
+  }
+}
+
+async function mergeLspReferenceNeighbors(
+  target: CascadeTarget,
+  impact: CascadeImpact,
+  graph: ReviewGraph,
+): Promise<void> {
+  if (impact.changedSymbols.length === 0) return;
+  const lspService = getLSPService();
+  const symbolNodeIds = graph.symbolNodesByFile.get(target.normalizedFileKey) ?? [];
+  const refFiles = new Set<string>();
+  const refsStart = Date.now();
+  for (const symbolName of impact.changedSymbols.slice(0, 3)) {
+    const position = changedSymbolPosition(graph, symbolNodeIds, symbolName);
+    if (!position) continue;
+    await addSymbolReferenceFiles(target, lspService, position, refFiles);
+    if (Date.now() - refsStart > 1200) break;
+  }
+  if (refFiles.size === 0) return;
+  impact.neighborFiles = [...new Set([...impact.neighborFiles, ...refFiles])];
+  logCascade({
+    phase: "neighbor_snapshot",
+    filePath: target.filePath,
+    neighborFile: "[lsp-references]",
+    diagnosticCount: refFiles.size,
+    durationMs: Date.now() - refsStart,
+    autoPropagate: false,
+    metadata: { lspReferences: true },
+  });
+}
+
+function cascadeElapsedMs(
+  turnEndCascadeSettleStart: CascadeOptions["turnEndCascadeSettleStart"],
+  cascadeStart: number,
+): number {
+  if (!turnEndCascadeSettleStart) return Date.now() - cascadeStart;
+  const settleStart = turnEndCascadeSettleStart();
+  if (settleStart === undefined || !Number.isFinite(settleStart)) return 0;
+  return Math.max(0, Date.now() - settleStart);
+}
+
+function decideCascadeBudget(
+  turnEndCascadeSettleStart: CascadeOptions["turnEndCascadeSettleStart"],
+  cascadeStart: number,
+): CascadeBudgetDecision {
+  const decision = deriveCascadeNeighbourBudget({
+    elapsedMs: cascadeElapsedMs(turnEndCascadeSettleStart, cascadeStart),
+  });
+  return {
+    neighbourBudget: decision.budget,
+    remainingMs: decision.remainingMs,
+    zone: decision.zone,
+    deliveryWindowMs: decision.deliveryWindowMs,
+  };
+}
+
+function mergeTransitiveNeighbors(
+  target: CascadeTarget,
+  impact: CascadeImpact,
+  graph: ReviewGraph,
+  neighbourBudget: number,
+): boolean {
+  if (CASCADE_TRANSITIVE_DEPTH <= 1) return false;
+  const transitive = computeTransitiveImpact(graph, target.normalizedFile, {
+    maxDepth: CASCADE_TRANSITIVE_DEPTH,
+    maxHits: neighbourBudget,
+  });
+  const added = [
+    ...new Set(
+      transitive.hits
+        .map((hit) => hit.file)
+        .filter((file) => file && normalizeMapKey(file) !== target.normalizedFileKey),
+    ),
+  ].filter((file) => !impact.neighborFiles.includes(file));
+  if (added.length > 0) {
+    impact.neighborFiles = [...impact.neighborFiles, ...added];
+    logCascade({
+      phase: "neighbor_snapshot",
+      filePath: target.filePath,
+      neighborFile: "[transitive-impact]",
+      diagnosticCount: added.length,
+      autoPropagate: false,
+      metadata: {
+        transitive: true,
+        maxDepth: CASCADE_TRANSITIVE_DEPTH,
+        maxDepthReached: transitive.maxDepthReached,
+        truncated: transitive.truncated,
+      },
+    });
+  }
+  return transitive.truncated;
+}
+
+function dropTestCollateral(impact: CascadeImpact): void {
+  impact.directImporters = impact.directImporters.filter((f) => !isTestRoleCollateral(f));
+  impact.directCallers = impact.directCallers.filter((f) => !isTestRoleCollateral(f));
+  impact.neighborFiles = impact.neighborFiles.filter((f) => !isTestRoleCollateral(f));
+}
+
+function eligibleCascadeNeighbors(
+  impact: CascadeImpact,
+  cwd: string,
+  importerSet: Set<string>,
+  callerSet: Set<string>,
+): string[] {
+  const rank = (p: string): number => {
+    if (importerSet.has(p)) return 0;
+    return callerSet.has(p) ? 1 : 2;
+  };
+  return [...impact.neighborFiles]
+    .filter((n) => nodeFs.existsSync(n))
+    .filter((n) => !isExternalOrVendorFile(n, cwd))
+    .filter((n) => !isIgnoredCascadeNeighbor(n, cwd))
+    .filter((n) => !primaryFilesThisTurn.has(normalizeMapKey(n)))
+    .sort((a, b) => rank(a) - rank(b));
+}
+
+function markBudgetTruncation(selection: NeighborSelection): void {
+  const { impact, budgetTruncated, transitiveTruncated } = selection;
+  if (budgetTruncated === 0 && !transitiveTruncated) return;
+  const budget = {
+    candidateCount: selection.candidateCount,
+    eligibleCount: selection.eligibleCount,
+    selectedCount: selection.sortedNeighbors.length,
+    truncatedCount: budgetTruncated,
+    ...(transitiveTruncated && { transitiveTruncated: true }),
+  };
+  const detailParts = [
+    ...(budgetTruncated > 0
+      ? [
+          `cascade neighbor budget checked ${budget.selectedCount} of ${budget.eligibleCount} eligible dependents ` +
+            `(${budget.truncatedCount} omitted)`,
+        ]
+      : []),
+    ...(transitiveTruncated
+      ? ["transitive expansion was capped before all eligible dependents were enumerated"]
+      : []),
+  ];
+  const detail = detailParts.join("; ");
+  impact.indeterminate = impact.indeterminate
+    ? {
+        ...impact.indeterminate,
+        detail: impact.indeterminate.detail ? `${impact.indeterminate.detail}; ${detail}` : detail,
+        budget,
+      }
+    : { reason: "budget_truncated", detail, budget };
+}
+
+function selectCascadeNeighbors(
+  impact: CascadeImpact,
+  cwd: string,
+  budget: CascadeBudgetDecision,
+  transitiveTruncated: boolean,
+): NeighborSelection {
+  const candidateCount = impact.neighborFiles.length;
+  dropTestCollateral(impact);
+  const importerSet = new Set(impact.directImporters);
+  const callerSet = new Set(impact.directCallers);
+  const importerOrCallerSet = new Set([...impact.directImporters, ...impact.directCallers]);
+  const referenceCount = impact.neighborFiles.filter((n) => !importerOrCallerSet.has(n)).length;
+  const eligibleNeighbors = eligibleCascadeNeighbors(impact, cwd, importerSet, callerSet);
+  const selection: NeighborSelection = {
+    impact,
+    sortedNeighbors: eligibleNeighbors.slice(0, budget.neighbourBudget),
+    importerSet,
+    callerSet,
+    referenceCount,
+    candidateCount,
+    eligibleCount: eligibleNeighbors.length,
+    filterDroppedCount: Math.max(0, candidateCount - eligibleNeighbors.length),
+    budgetTruncated: Math.max(0, eligibleNeighbors.length - budget.neighbourBudget),
+    transitiveTruncated,
+    budget,
+  };
+  markBudgetTruncation(selection);
+  return selection;
+}
+
+async function computeNeighborSelection(
+  target: CascadeTarget,
+  options: CascadeOptions,
+  cascadeStart: number,
+): Promise<NeighborSelection> {
+  const graphStart = Date.now();
+  const graph = await buildOrUpdateGraph(
+    target.cwd,
+    [target.normalizedFile],
+    sessionFacts,
+    options.seqState,
+  );
+  const graphMs = Date.now() - graphStart;
+  const graphBuildInfo = getGraphBuildInfoForGraph(graph);
+  const graphBuildInfoTrustworthy = graphBuildInfoIsTrustworthy(graph);
+  const reverseDepsIndex = resolveReverseDeps(target, graph, graphStart);
+  logGraphBuild(target, graph, graphMs, graphBuildInfo);
+
+  const impact = computeImpactCascade(graph, target.normalizedFile, target.cwd);
+  markGraphDegraded(impact, graph, graphBuildInfo, graphBuildInfoTrustworthy);
+  mergeReverseDepNeighbors(target, impact, reverseDepsIndex);
+  await mergeLspReferenceNeighbors(target, impact, graph);
+
+  const budget = decideCascadeBudget(options.turnEndCascadeSettleStart, cascadeStart);
+  const transitiveTruncated = mergeTransitiveNeighbors(
+    target,
+    impact,
+    graph,
+    budget.neighbourBudget,
+  );
+  return selectCascadeNeighbors(impact, target.cwd, budget, transitiveTruncated);
+}
+
+function logNeighborsComputed(target: CascadeTarget, selection: NeighborSelection): void {
+  const { impact } = selection;
+  logCascade({
+    phase: "neighbors_computed",
+    filePath: target.filePath,
+    neighborCount: selection.sortedNeighbors.length,
+    totalNeighborCount: impact.neighborFiles.length,
+    importerCount: impact.directImporters.length,
+    callerCount: impact.directCallers.length,
+    referenceCount: Math.max(0, selection.referenceCount),
+    riskFlags: impact.riskFlags,
+    metadata: {
+      neighbors: selection.sortedNeighbors.slice(0, 10),
+      candidateNeighborCount: selection.candidateCount,
+      eligibleNeighborCount: selection.eligibleCount,
+      filterDroppedCount: selection.filterDroppedCount,
+      budgetTrimmedCount: selection.budgetTruncated,
+    },
+  });
+}
+
+interface CascadeOutcomeCounters {
+  collectLaterSkipped: number;
+  recentlyCleanHits: number;
+  cacheHits: number;
+  deferredTouches: number;
+  coldTouches: number;
+  passiveSnapshotHits: number;
+  noLspConfigured: number;
+  touchFailures: number;
+}
+
+interface CascadeNeighborScan {
+  target: CascadeTarget;
+  turnSeq: number;
+  writeSeq: number | undefined;
+  lspService: CascadeLspService;
+  allDiags: CascadeSnapshots;
+  importerSet: Set<string>;
+  callerSet: Set<string>;
+  neighbors: CascadeNeighbor[];
+  producedLspData: boolean;
+  coldSnapshotPaths: string[];
+  fallbackBindingRejected: boolean;
+  noLspCandidatePaths: Set<string>;
+  counters: CascadeOutcomeCounters;
+}
+
+function createNeighborScan(
+  target: CascadeTarget,
+  options: CascadeOptions,
+  selection: NeighborSelection,
+  lspService: CascadeLspService,
+  allDiags: CascadeSnapshots,
+): CascadeNeighborScan {
+  return {
+    target,
+    turnSeq: options.turnSeq ?? 0,
+    writeSeq: options.writeSeq,
+    lspService,
+    allDiags,
+    importerSet: selection.importerSet,
+    callerSet: selection.callerSet,
+    neighbors: [],
+    producedLspData: false,
+    coldSnapshotPaths: [],
+    fallbackBindingRejected: false,
+    noLspCandidatePaths: new Set<string>(),
+    counters: {
+      collectLaterSkipped: 0,
+      recentlyCleanHits: 0,
+      cacheHits: 0,
+      deferredTouches: 0,
+      coldTouches: 0,
+      passiveSnapshotHits: 0,
+      noLspConfigured: 0,
+      touchFailures: 0,
+    },
+  };
+}
+
+function snapshotErrors(
+  entry: CascadeSnapshotEntry,
+  neighborPath: string,
+): CascadeNeighbor["diagnostics"] {
+  return convertLspDiagnostics(
+    entry.diags.filter((d) => d.severity === 1).slice(0, MAX_PER_FILE),
+    neighborPath,
+  );
+}
+
+interface SnapshotFreshness {
+  ttlFresh: boolean;
+  boundToDisk: BoundToCurrentDisk | undefined;
+}
+
+function snapshotFreshness(entry: CascadeSnapshotEntry | undefined): SnapshotFreshness {
+  if (entry == null || Date.now() - entry.ts >= CASCADE_TTL_MS) {
+    return { ttlFresh: false, boundToDisk: undefined };
+  }
+  return { ttlFresh: true, boundToDisk: readBoundToCurrentDisk(entry) };
+}
+
+function scanNeighborReason(
+  scan: CascadeNeighborScan,
+  neighborPath: string,
+): CascadeNeighbor["reason"] {
+  return neighborReason(scan.importerSet, scan.callerSet, neighborPath);
+}
+
+function readSnapshotNeighbor(scan: CascadeNeighborScan, neighborPath: string): void {
+  const { filePath } = scan.target;
+  const neighborStart = Date.now();
+  const entry = scan.allDiags.get(normalizeMapKey(neighborPath));
+  const snapshotAgeSec = entry ? Math.round((Date.now() - entry.ts) / 1000) : undefined;
+  const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
+  const bindingRejected = boundToDisk === false;
+
+  if (!entry || !ttlFresh || bindingRejected) {
+    logCascade({
+      phase: "neighbor_snapshot",
+      filePath,
+      neighborFile: neighborPath,
+      diagnosticCount: 0,
+      durationMs: Date.now() - neighborStart,
+      autoPropagate: true,
+      snapshotMissing: entry == null,
+      snapshotAgeSec,
+      coldSnapshot: true,
+      ...(bindingRejected && {
+        metadata: { bindingState: bindingStateLabel(boundToDisk) },
+      }),
+    });
+    scan.coldSnapshotPaths.push(neighborPath);
+    return;
+  }
+
+  const diags = snapshotErrors(entry, neighborPath);
+  scan.producedLspData = true;
+  scan.counters.passiveSnapshotHits++;
+  const durationMs = Date.now() - neighborStart;
+  logCascade({
+    phase: "neighbor_snapshot",
+    filePath,
+    neighborFile: neighborPath,
+    diagnosticCount: diags.length,
+    durationMs,
+    autoPropagate: true,
+    snapshotMissing: false,
+    snapshotAgeSec,
+  });
+  reconcileCascadeNeighborLspErrors(
+    neighborPath,
+    cascadeReconcilableLspErrors(entry.diags, neighborPath),
+    scan.writeSeq,
+    entry.ts,
+  );
+  scan.neighbors.push({
+    filePath: neighborPath,
+    reason: scanNeighborReason(scan, neighborPath),
+    diagnostics: diags,
+    lspTouched: false,
+    durationMs,
+  });
+}
+
+function recentlyCleanNeighbor(
+  scan: CascadeNeighborScan,
+  neighborPath: string,
+  cacheKey: string,
+  neighborStart: number,
+): CascadeNeighbor | undefined {
+  const passiveEntry = scan.allDiags.get(cacheKey);
+  const hasFreshPassiveErrors =
+    passiveEntry != null &&
+    Date.now() - passiveEntry.ts < CASCADE_TTL_MS &&
+    passiveEntry.diags.some((d) => d.severity === 1);
+  const recentlyClean = recentlyCleanNeighborCache.get(cacheKey);
+  if (!recentlyClean || hasFreshPassiveErrors) return undefined;
+  if (scan.turnSeq - recentlyClean.turnSeq > RECENTLY_CLEAN_TTL_TURNS) return undefined;
+
+  scan.producedLspData = true;
+  scan.counters.recentlyCleanHits++;
+  const durationMs = Date.now() - neighborStart;
+  logCascade({
+    phase: "neighbor_snapshot",
+    filePath: scan.target.filePath,
+    neighborFile: neighborPath,
+    diagnosticCount: 0,
+    durationMs,
+    autoPropagate: false,
+    snapshotMissing: false,
+    metadata: { recentlyClean: true, cleanTurnSeq: recentlyClean.turnSeq },
+  });
+  return {
+    filePath: neighborPath,
+    reason: scanNeighborReason(scan, neighborPath),
+    diagnostics: [],
+    lspTouched: false,
+    durationMs,
+  };
+}
+
+function cachedTouchNeighbor(
+  scan: CascadeNeighborScan,
+  neighborPath: string,
+  cacheKey: string,
+  neighborStart: number,
+): CascadeNeighbor | undefined {
+  const { writeSeq } = scan;
+  const cached = writeSeq != null ? neighborTouchCache.get(cacheKey) : undefined;
+  if (!cached || cached.turnSeq !== scan.turnSeq || cached.writeSeq !== writeSeq) {
+    return undefined;
+  }
+
+  scan.producedLspData = true;
+  scan.counters.cacheHits++;
+  const durationMs = Date.now() - neighborStart;
+  logCascade({
+    phase: "neighbor_snapshot",
+    filePath: scan.target.filePath,
+    neighborFile: neighborPath,
+    diagnosticCount: cached.diagnostics.length,
+    durationMs,
+    autoPropagate: false,
+    snapshotMissing: false,
+    metadata: { cachedWriteSeq: writeSeq },
+  });
+  return {
+    filePath: neighborPath,
+    reason: scanNeighborReason(scan, neighborPath),
+    diagnostics: cached.diagnostics,
+    lspTouched: false,
+    durationMs,
+  };
+}
+
+interface NeighborTouch {
+  neighborPath: string;
+  cacheKey: string;
+  content: string;
+  neighborStart: number;
+  configuredServerCount: number;
+  isColdSnapshot: boolean;
+}
+
+async function deferTierAwareTouch(
+  scan: CascadeNeighborScan,
+  touch: NeighborTouch,
+): Promise<boolean> {
+  const { lspService } = scan;
+  const { neighborPath } = touch;
+  try {
+    const snapshots = (await lspService.getCapabilitySnapshots?.(neighborPath)) ?? [];
+    const tier = classifyCascadeWaitTier(lspService, neighborPath, snapshots);
+    if (tier !== "tier3-silent" && tier !== "collect-later") return false;
+    const spawnedForTouch = await lspService.getClientForFile(neighborPath);
+    if (!spawnedForTouch) return false;
+    const touchedAt = Date.now();
+    await lspService.touchFile(neighborPath, touch.content, {
+      diagnostics: "none",
+      collectDiagnostics: false,
+      silent: true,
+      source: "cascade",
+      clientScope: "primary",
+    });
+    recordOutstandingCascadeTouch({
+      filePath: neighborPath,
+      serverId: spawnedForTouch.client.serverId,
+      touchedAt,
+    });
+    const durationMs = Date.now() - touch.neighborStart;
+    if (tier === "collect-later") scan.counters.collectLaterSkipped++;
+    scan.counters.deferredTouches++;
+    logCascade({
+      phase: "cascade_tier3_skip",
+      filePath: scan.target.filePath,
+      neighborFile: neighborPath,
+      durationMs,
+      lspServerCount: touch.configuredServerCount,
+      coldSnapshot: touch.isColdSnapshot,
+      metadata: { serverId: spawnedForTouch.client.serverId, waitTier: tier },
+    });
+    return true;
+  } catch (tierErr) {
+    scan.target.dbg?.(
+      `cascade tier-aware skip attempt failed for ${neighborPath}, falling back to full wait: ${String(tierErr)}`,
+    );
+    return false;
+  }
+}
+
+function rememberTouchedNeighbor(
+  scan: CascadeNeighborScan,
+  cacheKey: string,
+  diags: CascadeNeighbor["diagnostics"],
+  confirmed: boolean,
+): void {
+  const { turnSeq, writeSeq } = scan;
+  if (writeSeq != null && confirmed) {
+    neighborTouchCache.set(cacheKey, { turnSeq, writeSeq, diagnostics: diags });
+  }
+  if (diags.length > 0) {
+    recentlyCleanNeighborCache.delete(cacheKey);
+    return;
+  }
+  if (confirmed) recentlyCleanNeighborCache.set(cacheKey, { turnSeq, checkedAt: Date.now() });
+}
+
+function touchedNeighborResult(
+  scan: CascadeNeighborScan,
+  touch: NeighborTouch,
+  rawDiags: TouchFileResult,
+): CascadeNeighbor {
+  const { neighborPath } = touch;
+  const confirmed = isConfirmedTouch(rawDiags);
+  const bindingRejected = readBoundToCurrentDisk(rawDiags) === false;
+  const inconclusive = readInconclusive(rawDiags);
+  const unconfirmedServerIds = touchCoverageGap(rawDiags);
+  const diags = convertLspDiagnostics(
+    rawDiags.diags.filter((d) => d.severity === 1).slice(0, MAX_PER_FILE),
+    neighborPath,
+  );
+  const durationMs = Date.now() - touch.neighborStart;
+
+  rememberTouchedNeighbor(scan, touch.cacheKey, diags, confirmed);
+  scan.producedLspData = true;
+
+  logCascade({
+    phase: "neighbor_touch",
+    filePath: scan.target.filePath,
+    neighborFile: neighborPath,
+    diagnosticCount: diags.length,
+    durationMs,
+    lspTouched: true,
+    lspServerCount: touch.configuredServerCount,
+    coldSnapshot: touch.isColdSnapshot,
+    metadata: {
+      inconclusive,
+      ...(inconclusive && readInconclusiveAttribution(rawDiags)),
+      ...(bindingRejected && { bindingState: bindingStateLabel(false) }),
+      ...(unconfirmedServerIds.length > 0 && {
+        unconfirmedServerIds: [...unconfirmedServerIds],
+      }),
+    },
+  });
+
+  if (confirmed) {
+    reconcileCascadeNeighborLspErrors(
+      neighborPath,
+      cascadeReconcilableLspErrors(rawDiags.diags, neighborPath),
+      scan.writeSeq,
+    );
+  }
+
+  return {
+    filePath: neighborPath,
+    reason: scanNeighborReason(scan, neighborPath),
+    diagnostics: diags,
+    lspTouched: true as const,
+    ...(inconclusive && { inconclusive: true as const }),
+    ...(unconfirmedServerIds.length > 0 && {
+      unconfirmedServerIds: [...unconfirmedServerIds],
+    }),
+    durationMs,
+  } satisfies CascadeNeighbor;
+}
+
+async function coldTouchNeighbor(
+  scan: CascadeNeighborScan,
+  touch: NeighborTouch,
+): Promise<CascadeNeighbor | undefined> {
+  scan.counters.coldTouches++;
+  const rawDiags = await scan.lspService.touchFile(touch.neighborPath, touch.content, {
+    diagnostics: "document",
+    collectDiagnostics: true,
+    maxClientWaitMs: touch.isColdSnapshot ? 1000 : 2000,
+    silent: true,
+    source: "cascade",
+    clientScope: "primary",
+  });
+  if (!rawDiags) return undefined;
+  return touchedNeighborResult(scan, touch, rawDiags);
+}
+
+function noteNoLspConfigured(
+  scan: CascadeNeighborScan,
+  neighborPath: string,
+  cacheKey: string,
+): void {
+  scan.counters.noLspConfigured++;
+  scan.noLspCandidatePaths.add(cacheKey);
+  logCascade({
+    phase: "neighbor_fallback",
+    filePath: scan.target.filePath,
+    neighborFile: neighborPath,
+    fallbackUsed: false,
+    error: "no_lsp_server_configured",
+  });
+}
+
+async function touchNeighbor(
+  scan: CascadeNeighborScan,
+  neighborPath: string,
+): Promise<CascadeNeighbor | undefined> {
+  const isColdSnapshot = scan.coldSnapshotPaths.includes(neighborPath);
+  const neighborStart = Date.now();
+  const cacheKey = normalizeMapKey(neighborPath);
+
+  const reused =
+    recentlyCleanNeighbor(scan, neighborPath, cacheKey, neighborStart) ??
+    cachedTouchNeighbor(scan, neighborPath, cacheKey, neighborStart);
+  if (reused) return reused;
+
+  const configuredServerCount = getServersForFileWithConfig(neighborPath).length;
+  if (configuredServerCount === 0) {
+    noteNoLspConfigured(scan, neighborPath, cacheKey);
+    return undefined;
+  }
+
+  const content = await nodeFs.promises.readFile(neighborPath, "utf8");
+  const touch: NeighborTouch = {
+    neighborPath,
+    cacheKey,
+    content,
+    neighborStart,
+    configuredServerCount,
+    isColdSnapshot,
+  };
+  if (isTierAwareCascadeEnabled() && (await deferTierAwareTouch(scan, touch))) return undefined;
+  return coldTouchNeighbor(scan, touch);
+}
+
+function fallbackNeighbor(scan: CascadeNeighborScan, neighborPath: string, reason: string): void {
+  scan.counters.touchFailures++;
+  scan.target.dbg?.(`cascade neighbor touch error for ${neighborPath}: ${reason}`);
+  const entry = scan.allDiags.get(normalizeMapKey(neighborPath));
+  const { ttlFresh, boundToDisk } = snapshotFreshness(entry);
+  const bindingRejected = boundToDisk === false;
+  if (bindingRejected) scan.fallbackBindingRejected = true;
+  logCascade({
+    phase: "neighbor_fallback",
+    filePath: scan.target.filePath,
+    neighborFile: neighborPath,
+    fallbackUsed: true,
+    error: reason,
+    ...(bindingRejected && {
+      metadata: { bindingState: bindingStateLabel(boundToDisk) },
+    }),
+  });
+  scan.neighbors.push({
+    filePath: neighborPath,
+    reason: "fallback",
+    diagnostics: entry && ttlFresh && !bindingRejected ? snapshotErrors(entry, neighborPath) : [],
+    lspTouched: false,
+  });
+}
+
+async function collectNeighborDiagnostics(
+  scan: CascadeNeighborScan,
+  sortedNeighbors: string[],
+): Promise<void> {
+  if (sortedNeighbors.length === 0) return;
+  const snapshotPaths = sortedNeighbors.filter(shouldReadCascadeFromSnapshot);
+  const activePaths = sortedNeighbors.filter((n) => !shouldReadCascadeFromSnapshot(n));
+
+  for (const neighborPath of snapshotPaths) readSnapshotNeighbor(scan, neighborPath);
+
+  const allTouchPaths = [...activePaths, ...scan.coldSnapshotPaths];
+  const touchResults = await Promise.allSettled(
+    allTouchPaths.map((neighborPath) => touchNeighbor(scan, neighborPath)),
+  );
+  touchResults.forEach((result, index) => {
+    if (result.status === "rejected") {
+      fallbackNeighbor(scan, allTouchPaths[index], String(result.reason));
+      return;
+    }
+    if (result.value) scan.neighbors.push(result.value);
+  });
+}
+
+function appendCascadeFallbacks(scan: CascadeNeighborScan): void {
+  const { target } = scan;
+  if (scan.producedLspData && scan.noLspCandidatePaths.size === 0) return;
+  const allowedPaths = scan.producedLspData ? scan.noLspCandidatePaths : undefined;
+  const bindingRejected = appendFallbackNeighbors(
+    scan.neighbors,
+    scan.allDiags,
+    target.normalizedFileKey,
+    target.cwd,
+    target.filePath,
+    allowedPaths,
+  );
+  if (bindingRejected) scan.fallbackBindingRejected = true;
+  if (scan.producedLspData) return;
+  if (scan.neighbors.some((n) => n.reason === "fallback")) {
+    logCascade({
+      phase: "neighbor_fallback",
+      filePath: target.filePath,
+      fallbackUsed: true,
+      neighborCount: scan.neighbors.length,
+    });
+  }
+}
+
+function logCascadeResult(
+  scan: CascadeNeighborScan,
+  selection: NeighborSelection,
+  visibleNeighbors: CascadeNeighbor[],
+  formatted: string,
+): void {
+  const { counters, target } = scan;
+  const { budget, impact } = selection;
+  const filesWithErrors = visibleNeighbors.filter((n) => n.diagnostics.length > 0).length;
+  const selectedOutcomeCount =
+    counters.passiveSnapshotHits +
+    counters.cacheHits +
+    counters.recentlyCleanHits +
+    counters.deferredTouches +
+    counters.coldTouches +
+    counters.noLspConfigured;
+  const noRescueWindow = budget.zone === "no-rescue-window";
+  logCascade({
+    phase: "cascade_result",
+    filePath: target.filePath,
+    neighborCount: visibleNeighbors.length,
+    diagnosticCount: visibleNeighbors.reduce((sum, n) => sum + n.diagnostics.length, 0),
+    metadata: {
+      filesWithErrors,
+      hasOutput: formatted.length > 0,
+      indeterminateReason: impact.indeterminate?.reason,
+      candidateNeighborCount: selection.candidateCount,
+      eligibleNeighborCount: selection.eligibleCount,
+      filterDroppedCount: selection.filterDroppedCount,
+      selectedNeighborCount: selection.sortedNeighbors.length,
+      selectedOutcomeCount,
+      selectedOutcomeGap: Math.max(0, selection.sortedNeighbors.length - selectedOutcomeCount),
+      passiveSnapshotHits: counters.passiveSnapshotHits,
+      noLspConfigured: counters.noLspConfigured,
+      touchFailures: counters.touchFailures,
+      collectLaterSkipped: counters.collectLaterSkipped,
+      noNeighbors: visibleNeighbors.length === 0,
+      noErrors: visibleNeighbors.length > 0 && filesWithErrors === 0,
+      cacheHits: counters.cacheHits,
+      recentlyCleanHits: counters.recentlyCleanHits,
+      deferredTouches: counters.deferredTouches,
+      coldTouches: counters.coldTouches,
+      neighborBudget: budget.neighbourBudget,
+      neighborBudgetCeiling: CASCADE_NEIGHBOUR_BUDGET,
+      budgetRemainingMs: budget.remainingMs,
+      budgetZone: budget.zone,
+      budgetDeliveryWindowMs: budget.deliveryWindowMs,
+      budgetTruncated: selection.budgetTruncated,
+      transitiveTruncated: selection.transitiveTruncated,
+      budgetTrimmedCount: selection.budgetTruncated,
+      budgetDerivationDisabled: noRescueWindow,
+      budgetDerivationDisabledReason: noRescueWindow ? "no-rescue-window" : undefined,
+      neighbors: visibleNeighbors.slice(0, 10).map((n) => ({
+        file: n.filePath.replace(/\\/g, "/").split("/").slice(-2).join("/"),
+        diagnostics: n.diagnostics.length,
+      })),
+    },
+  });
+}
+
+function finishCascade(scan: CascadeNeighborScan, selection: NeighborSelection): CascadeRun {
+  const { filePath, cwd } = scan.target;
+  const { impact } = selection;
+  const visibleNeighbors = applyCascadeDeltaBaselines(scan.neighbors);
+  const formatted = formatCascadeResult(cwd, impact, visibleNeighbors, impact.neighborFiles.length);
+
+  if (!formatted && scan.fallbackBindingRejected && !impact.indeterminate) {
+    impact.indeterminate = {
+      reason: "lsp_binding_rejected",
+      detail:
+        "cascade fallback diagnostics were withheld — stale snapshot content did not match current disk (binding rejected)",
+    };
+  }
+
+  logCascadeResult(scan, selection, visibleNeighbors, formatted);
+
+  const diagnosticCount = visibleNeighbors.reduce((sum, n) => sum + n.diagnostics.length, 0);
+  cascadeSessionStats.runs += 1;
+  cascadeSessionStats.diagnosticsSurfaced += diagnosticCount;
+  cascadeSessionStats.coldSnapshotTouches += scan.coldSnapshotPaths.length;
+
+  const neighborCount = visibleNeighbors.length;
+  if (!formatted && impact.indeterminate) {
+    return {
+      filePath,
+      result: undefined,
+      neighborCount,
+      diagnosticCount,
+      skipReason: "indeterminate",
+      indeterminate: impact.indeterminate,
+      selectedNeighborPaths: selection.sortedNeighbors.slice(),
+    };
+  }
+  if (!formatted) {
+    const skipReason: CascadeSkipReason = neighborCount === 0 ? "no_neighbors" : "clean";
+    return { filePath, result: undefined, neighborCount, diagnosticCount, skipReason };
+  }
+
+  getDiagnosticTracker().trackShown(visibleNeighbors.flatMap((n) => n.diagnostics));
+  return {
+    filePath,
+    result: { filePath, impact, neighbors: visibleNeighbors, formatted },
+    neighborCount,
+    diagnosticCount,
+    ...(impact.indeterminate && { indeterminate: impact.indeterminate }),
+  };
+}
+
+function releaseCascadeIdleTimers(): void {
+  for (const entry of reverseDepsIndexCache.values()) {
+    if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+  for (const timer of astGrepWarnDebounceTimers.values()) clearTimeout(timer);
+  astGrepWarnDebounceTimers.clear();
+  releaseWorkspaceTopologyIdleTimers();
+}
+
+function cascadeTargetFor(
+  filePath: string,
+  cwd: string,
+  dbg: CascadeOptions["dbg"],
+): CascadeTarget {
+  const normalizedFile = resolveRunnerPath(cwd, filePath);
+  return { filePath, cwd, normalizedFile, normalizedFileKey: normalizeMapKey(normalizedFile), dbg };
+}
+
+async function runCascade(
+  filePath: string,
+  cwd: string,
+  options: CascadeOptions,
+  cascadeStart: number,
+): Promise<CascadeRun> {
+  ensureCascadeTurnScope(options.turnSeq ?? 0);
+
+  if (options.hasBlockers) {
+    logCascade({ phase: "cascade_skip", filePath, reason: "primary_has_blockers" });
+    return skippedCascade(filePath, "blockers");
+  }
+
+  const fileKind = detectFileKind(filePath);
+  if (!fileKind) {
+    logCascade({ phase: "cascade_skip", filePath, reason: "non_code_file" });
+    return skippedCascade(filePath, "non_code");
+  }
+
+  const target = cascadeTargetFor(filePath, cwd, options.dbg);
+  primaryFilesThisTurn.add(target.normalizedFileKey);
+  updateWordIndexForCascade({
+    wordIndex: options.wordIndex,
+    filePath: nodePath.resolve(filePath),
+    content: options.fileContent,
+    onUpdated: options.onWordIndexUpdated,
+    dbg: options.dbg,
+  });
+
+  if (!CASCADE_GRAPH_KINDS.has(fileKind)) {
+    logCascade({
+      phase: "cascade_skip",
+      filePath,
+      reason: "unsupported_graph_kind",
+      metadata: { fileKind },
+    });
+    return skippedCascade(filePath, "non_code");
+  }
+
+  const selection = await computeNeighborSelection(target, options, cascadeStart);
+  logNeighborsComputed(target, selection);
+
+  const lspService = getLSPService();
+  const allDiags = await lspService.getAllDiagnostics();
+  const scan = createNeighborScan(target, options, selection, lspService, allDiags);
+  await collectNeighborDiagnostics(scan, selection.sortedNeighbors);
+  appendCascadeFallbacks(scan);
+  return finishCascade(scan, selection);
+}
+
 export async function computeCascadeForFile(
   filePath: string,
   cwd: string,
-  options: {
-    hasBlockers?: boolean;
-    dbg?: (msg: string) => void;
-    turnSeq?: number;
-    writeSeq?: number;
-    seqState?: {
-      projectSeq: () => number;
-      getFilesChangedSince: (seq: number) => string[];
-    };
-    turnEndCascadeSettleStart?: () => number | undefined;
-    fileContent?: string;
-    wordIndex?: WordIndex | null;
-    onWordIndexUpdated?: (index: WordIndex) => void;
-  } = {},
+  options: CascadeOptions = {},
 ): Promise<CascadeRun> {
-  const reverseDepsTimersToRelease = new Set<string>();
-  const reverseDepsEntriesAtStart = new Set(reverseDepsIndexCache.values());
   const cascadeStart = Date.now();
   try {
-    const {
-      hasBlockers = false,
-      dbg,
-      turnSeq = 0,
-      writeSeq,
-      seqState,
-      turnEndCascadeSettleStart,
-      fileContent,
-      wordIndex,
-      onWordIndexUpdated,
-    } = options;
-
-    ensureCascadeTurnScope(turnSeq);
-
-    if (hasBlockers) {
-      logCascade({
-        phase: "cascade_skip",
-        filePath,
-        reason: "primary_has_blockers",
-      });
-      return {
-        filePath,
-        result: undefined,
-        neighborCount: 0,
-        diagnosticCount: 0,
-        skipReason: "blockers",
-      };
-    }
-
-    const fileKind = detectFileKind(filePath);
-    if (!fileKind) {
-      logCascade({ phase: "cascade_skip", filePath, reason: "non_code_file" });
-      return {
-        filePath,
-        result: undefined,
-        neighborCount: 0,
-        diagnosticCount: 0,
-        skipReason: "non_code",
-      };
-    }
-
-    const normalizedFile = resolveRunnerPath(cwd, filePath);
-    const normalizedFileKey = normalizeMapKey(normalizedFile);
-
-    primaryFilesThisTurn.add(normalizedFileKey);
-
-    updateWordIndexForCascade({
-      wordIndex,
-      filePath: nodePath.resolve(filePath),
-      content: fileContent,
-      onUpdated: onWordIndexUpdated,
-      dbg,
-    });
-
-    let impact: ReturnType<typeof computeImpactCascade> = {
-      filePath: normalizedFile,
-      changedSymbols: [],
-      directImporters: [],
-      directCallers: [],
-      neighborFiles: [],
-      riskFlags: [],
-    };
-    let sortedNeighbors: string[] = [];
-    let importerSet = new Set<string>();
-    let callerSet = new Set<string>();
-    let referenceCount = 0;
-    let cascadeCandidateCount = 0;
-    let cascadeEligibleCount = 0;
-    let cascadeFilterDroppedCount = 0;
-    let cascadeBudgetTruncated = 0;
-    let transitiveTruncated = false;
-    let cascadeNeighbourBudget = CASCADE_NEIGHBOUR_BUDGET;
-    let cascadeBudgetRemainingMs = 0;
-    let cascadeBudgetZone: CascadeBudgetZone = "fits";
-    let cascadeDeliveryWindowMs = 0;
-
-    if (CASCADE_GRAPH_KINDS.has(fileKind)) {
-      const graphStart = Date.now();
-      const graph = await buildOrUpdateGraph(cwd, [normalizedFile], sessionFacts, seqState);
-      const graphMs = Date.now() - graphStart;
-      const graphBuildInfo = getGraphBuildInfoForGraph(graph);
-      const graphBuildInfoTrustworthy = graphBuildInfoIsTrustworthy(graph);
-      const workspaceKey = normalizeMapKey(cwd);
-      const cachedReverseDeps = reverseDepsIndexCache.get(workspaceKey);
-      if (cachedReverseDeps) {
-        touchReverseDepsEntry(workspaceKey, cachedReverseDeps, false);
-        reverseDepsTimersToRelease.add(workspaceKey);
-      }
-      const importDelta = getGraphImportChanges(graph);
-      const deltaContiguous =
-        importDelta !== undefined &&
-        importDelta.fromGeneration !== undefined &&
-        cachedReverseDeps !== undefined &&
-        cachedReverseDeps.generation === importDelta.fromGeneration;
-      const importChanges = deltaContiguous ? importDelta.changes : undefined;
-      const importsChanged = importChanges?.some(
-        (change) =>
-          change.existedBefore !== change.existsAfter ||
-          change.priorTargets.length !== change.newTargets.length ||
-          change.priorTargets.some((target, index) => target !== change.newTargets[index]),
-      );
-      const canReuse =
-        reverseDepsReuseEnabled() &&
-        cachedReverseDeps !== undefined &&
-        ((graph.buildGeneration !== undefined &&
-          cachedReverseDeps.generation === graph.buildGeneration) ||
-          (importChanges !== undefined && !importsChanged));
-
-      let reverseDepsIndex: ReverseDependencyIndex;
-      let reverseDepsSaved: boolean;
-      if (canReuse && cachedReverseDeps) {
-        reverseDepsIndex = cachedReverseDeps.index;
-        reverseDepsSaved = cachedReverseDeps.savedToSnapshot;
-        cachedReverseDeps.generation = graph.buildGeneration;
-        logCascade({
-          phase: "reverse_deps_cache",
-          filePath,
-          durationMs: Date.now() - graphStart,
-          metadata: {
-            action: "reused_unchanged",
-            savedToSnapshot: reverseDepsSaved,
-            importsFileCount: Object.keys(reverseDepsIndex.imports).length,
-            importedByFileCount: Object.keys(reverseDepsIndex.importedBy).length,
-          },
-        });
-      } else if (cachedReverseDeps && importChanges && importsChanged) {
-        reverseDepsIndex = patchReverseDependencyIndex(cachedReverseDeps.index, importChanges);
-        reverseDepsSaved = writeReverseDependencyIndexToSnapshot({
-          cwd,
-          index: reverseDepsIndex,
-          dbg,
-        });
-        setReverseDepsEntry(
-          workspaceKey,
-          {
-            index: reverseDepsIndex,
-            savedToSnapshot: reverseDepsSaved,
-            generation: graph.buildGeneration,
-          },
-          false,
-        );
-        reverseDepsTimersToRelease.add(workspaceKey);
-        logCascade({
-          phase: "reverse_deps_cache",
-          filePath,
-          durationMs: Date.now() - graphStart,
-          metadata: {
-            action: "patched_import_changes",
-            changedFileCount: importChanges.length,
-            savedToSnapshot: reverseDepsSaved,
-          },
-        });
-      } else {
-        reverseDepsIndex = buildReverseDependencyIndexFromGraph({
-          cwd,
-          graph,
-        });
-        reverseDepsSaved = writeReverseDependencyIndexToSnapshot({
-          cwd,
-          index: reverseDepsIndex,
-          dbg,
-        });
-        setReverseDepsEntry(
-          workspaceKey,
-          {
-            index: reverseDepsIndex,
-            savedToSnapshot: reverseDepsSaved,
-            generation: graph.buildGeneration,
-          },
-          false,
-        );
-        reverseDepsTimersToRelease.add(workspaceKey);
-        logCascade({
-          phase: "reverse_deps_cache",
-          filePath,
-          durationMs: Date.now() - graphStart,
-          metadata: {
-            action: "refresh_from_review_graph",
-            savedToSnapshot: reverseDepsSaved,
-            importsFileCount: Object.keys(reverseDepsIndex.imports).length,
-            importedByFileCount: Object.keys(reverseDepsIndex.importedBy).length,
-            importEdgeCount: Object.values(reverseDepsIndex.imports).reduce(
-              (total, imports) => total + imports.length,
-              0,
-            ),
-          },
-        });
-      }
-
-      const graphFileCount = new Set(
-        [...graph.nodes.values()].flatMap((n) => (n.filePath ? [n.filePath] : [])),
-      ).size;
-
-      logCascade({
-        phase: "graph_build",
-        filePath,
-        graphBuiltMs: graphMs,
-        graphReused: graphBuildInfo.reused,
-        graphNodeCount: graph.nodes.size,
-        graphFileCount,
-        graphChangedSymbolCount: (graph.changedSymbolsByFile.get(normalizedFileKey) ?? []).length,
-        metadata: {
-          graphBuildMode: graphBuildInfo.mode,
-          skipReason: graphBuildInfo.skipReason,
-          sourceFileCount: graphBuildInfo.sourceFileCount,
-          maxFileCount: graphBuildInfo.maxFileCount,
-          seqFastpathFallback: graphBuildInfo.seqFastpathFallback,
-        },
-      });
-
-      impact = computeImpactCascade(graph, normalizedFile, cwd);
-      if (
-        (graphBuildInfo.mode === "skipped" ||
-          graph.persistCoverage?.partial === true ||
-          !graphBuildInfoTrustworthy) &&
-        !impact.indeterminate
-      ) {
-        const coverage = graph.persistCoverage;
-        impact.indeterminate = {
-          reason: "graph_degraded",
-          detail: !graphBuildInfoTrustworthy
-            ? "review graph coverage unknown — build state unavailable for this graph"
-            : graphBuildInfo.mode === "skipped"
-              ? graphBuildInfo.skipReason === "too_many_files"
-                ? graphBuildInfo.sourceFileCountTruncated
-                  ? `review graph disabled — more than ${graphBuildInfo.maxFileCount ?? "?"} files (cap ${graphBuildInfo.maxFileCount ?? "?"})`
-                  : `review graph disabled — ${graphBuildInfo.sourceFileCount ?? "?"} files over the ${graphBuildInfo.maxFileCount ?? "?"} cap`
-                : graphBuildInfo.skipReason === "unsafe_root"
-                  ? "review graph skipped — workspace root is at/above home dir"
-                  : `review graph unavailable (${graphBuildInfo.skipReason ?? "skipped"})`
-              : coverage?.sourceFilesTruncated
-                ? "review graph partial — source walk stopped at its visited-entry budget"
-                : "review graph partial — persisted graph coverage is incomplete",
-          sourceFileCount: graphBuildInfo.sourceFileCount,
-          maxFileCount: graphBuildInfo.maxFileCount,
-        };
-      }
-      const reverseDepNeighbors = getAffectedFilesFromIndex(
-        reverseDepsIndex,
-        normalizedFile,
-        1,
-        MAX_FILES * 2,
-      );
-      logCascade({
-        phase: "reverse_deps_cache",
-        filePath,
-        metadata: {
-          action: "merge_neighbors",
-          depth: 1,
-          neighborCount: reverseDepNeighbors.length,
-          neighbors: reverseDepNeighbors.slice(0, 10),
-        },
-      });
-      if (reverseDepNeighbors.length > 0) {
-        impact.directImporters = [...new Set([...impact.directImporters, ...reverseDepNeighbors])];
-        impact.neighborFiles = [...new Set([...impact.neighborFiles, ...reverseDepNeighbors])];
-        logCascade({
-          phase: "neighbor_snapshot",
-          filePath,
-          neighborFile: "[reverse-deps-cache]",
-          diagnosticCount: reverseDepNeighbors.length,
-          autoPropagate: false,
-          metadata: { reverseDepsCache: true },
-        });
-      }
-
-      if (impact.changedSymbols.length > 0) {
-        const lspService = getLSPService();
-        const symbolNodeIds = graph.symbolNodesByFile.get(normalizedFileKey) ?? [];
-        const refFiles = new Set<string>();
-        const refsStart = Date.now();
-        for (const symbolName of impact.changedSymbols.slice(0, 3)) {
-          const symbolNodeId = symbolNodeIds.find((id) => {
-            const node = graph.nodes.get(id);
-            return node?.symbolName === symbolName;
-          });
-          if (!symbolNodeId) continue;
-          const node = graph.nodes.get(symbolNodeId);
-          const line = Number(node?.metadata?.line ?? 0);
-          const column = Number(node?.metadata?.column ?? 0);
-          if (line <= 0) continue;
-          let refsTimer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            const refs = await Promise.race([
-              lspService.references(normalizedFile, line - 1, column - 1, false),
-              new Promise<never>((_, reject) => {
-                refsTimer = setTimeout(() => reject(new Error("timeout")), 750);
-              }),
-            ]);
-            for (const ref of refs) {
-              let resolved: string;
-              try {
-                resolved = ref.uri.startsWith("file://") ? fileURLToPath(ref.uri) : ref.uri;
-              } catch {
-                continue;
-              }
-              if (normalizeMapKey(resolved) !== normalizedFileKey && nodeFs.existsSync(resolved)) {
-                refFiles.add(normalizeMapKey(resolved));
-              }
-            }
-          } catch {
-          } finally {
-            if (refsTimer !== undefined) clearTimeout(refsTimer);
-          }
-          if (Date.now() - refsStart > 1200) break;
-        }
-        if (refFiles.size > 0) {
-          impact.neighborFiles = [...new Set([...impact.neighborFiles, ...refFiles])];
-          logCascade({
-            phase: "neighbor_snapshot",
-            filePath,
-            neighborFile: "[lsp-references]",
-            diagnosticCount: refFiles.size,
-            durationMs: Date.now() - refsStart,
-            autoPropagate: false,
-            metadata: { lspReferences: true },
-          });
-        }
-      }
-
-      {
-        const settleStart = turnEndCascadeSettleStart?.();
-        const elapsedMs = turnEndCascadeSettleStart
-          ? settleStart !== undefined && Number.isFinite(settleStart)
-            ? Math.max(0, Date.now() - settleStart)
-            : 0
-          : Date.now() - cascadeStart;
-        const decision = deriveCascadeNeighbourBudget({ elapsedMs });
-        cascadeNeighbourBudget = decision.budget;
-        cascadeBudgetRemainingMs = decision.remainingMs;
-        cascadeBudgetZone = decision.zone;
-        cascadeDeliveryWindowMs = decision.deliveryWindowMs;
-      }
-
-      if (CASCADE_TRANSITIVE_DEPTH > 1) {
-        const transitive = computeTransitiveImpact(graph, normalizedFile, {
-          maxDepth: CASCADE_TRANSITIVE_DEPTH,
-          maxHits: cascadeNeighbourBudget,
-        });
-        transitiveTruncated = transitive.truncated;
-        const added = [
-          ...new Set(
-            transitive.hits
-              .map((hit) => hit.file)
-              .filter((file) => file && normalizeMapKey(file) !== normalizedFileKey),
-          ),
-        ].filter((file) => !impact.neighborFiles.includes(file));
-        if (added.length > 0) {
-          impact.neighborFiles = [...impact.neighborFiles, ...added];
-          logCascade({
-            phase: "neighbor_snapshot",
-            filePath,
-            neighborFile: "[transitive-impact]",
-            diagnosticCount: added.length,
-            autoPropagate: false,
-            metadata: {
-              transitive: true,
-              maxDepth: CASCADE_TRANSITIVE_DEPTH,
-              maxDepthReached: transitive.maxDepthReached,
-              truncated: transitive.truncated,
-            },
-          });
-        }
-      }
-
-      cascadeCandidateCount = impact.neighborFiles.length;
-      impact.directImporters = impact.directImporters.filter((f) => !isTestRoleCollateral(f));
-      impact.directCallers = impact.directCallers.filter((f) => !isTestRoleCollateral(f));
-      impact.neighborFiles = impact.neighborFiles.filter((f) => !isTestRoleCollateral(f));
-
-      importerSet = new Set(impact.directImporters);
-      callerSet = new Set(impact.directCallers);
-      const importerOrCallerSet = new Set([...impact.directImporters, ...impact.directCallers]);
-      referenceCount = impact.neighborFiles.filter((n) => !importerOrCallerSet.has(n)).length;
-      const eligibleNeighbors = [...impact.neighborFiles]
-        .filter((n) => nodeFs.existsSync(n))
-        .filter((n) => !isExternalOrVendorFile(n, cwd))
-        .filter((n) => !isIgnoredCascadeNeighbor(n, cwd))
-        .filter((n) => !primaryFilesThisTurn.has(normalizeMapKey(n)))
-        .sort((a, b) => {
-          const rank = (p: string) => (importerSet.has(p) ? 0 : callerSet.has(p) ? 1 : 2);
-          return rank(a) - rank(b);
-        });
-      cascadeEligibleCount = eligibleNeighbors.length;
-      cascadeFilterDroppedCount = Math.max(0, cascadeCandidateCount - cascadeEligibleCount);
-      cascadeBudgetTruncated = Math.max(0, eligibleNeighbors.length - cascadeNeighbourBudget);
-      sortedNeighbors = eligibleNeighbors.slice(0, cascadeNeighbourBudget);
-      if (cascadeBudgetTruncated > 0 || transitiveTruncated) {
-        const budget = {
-          candidateCount: cascadeCandidateCount,
-          eligibleCount: cascadeEligibleCount,
-          selectedCount: sortedNeighbors.length,
-          truncatedCount: cascadeBudgetTruncated,
-          ...(transitiveTruncated && { transitiveTruncated: true }),
-        };
-        const detailParts = [
-          ...(cascadeBudgetTruncated > 0
-            ? [
-                `cascade neighbor budget checked ${budget.selectedCount} of ${budget.eligibleCount} eligible dependents ` +
-                  `(${budget.truncatedCount} omitted)`,
-              ]
-            : []),
-          ...(transitiveTruncated
-            ? ["transitive expansion was capped before all eligible dependents were enumerated"]
-            : []),
-        ];
-        const detail = detailParts.join("; ");
-        impact.indeterminate = impact.indeterminate
-          ? {
-              ...impact.indeterminate,
-              detail: impact.indeterminate.detail
-                ? `${impact.indeterminate.detail}; ${detail}`
-                : detail,
-              budget,
-            }
-          : { reason: "budget_truncated", detail, budget };
-      }
-    } else {
-      logCascade({
-        phase: "cascade_skip",
-        filePath,
-        reason: "unsupported_graph_kind",
-        metadata: { fileKind },
-      });
-      return {
-        filePath,
-        result: undefined,
-        neighborCount: 0,
-        diagnosticCount: 0,
-        skipReason: "non_code",
-      };
-    }
-
-    logCascade({
-      phase: "neighbors_computed",
-      filePath,
-      neighborCount: sortedNeighbors.length,
-      totalNeighborCount: impact.neighborFiles.length,
-      importerCount: impact.directImporters.length,
-      callerCount: impact.directCallers.length,
-      referenceCount: Math.max(0, referenceCount),
-      riskFlags: impact.riskFlags,
-      metadata: {
-        neighbors: sortedNeighbors.slice(0, 10),
-        candidateNeighborCount: cascadeCandidateCount,
-        eligibleNeighborCount: cascadeEligibleCount,
-        filterDroppedCount: cascadeFilterDroppedCount,
-        budgetTrimmedCount: cascadeBudgetTruncated,
-      },
-    });
-
-    const lspService = getLSPService();
-
-    const allDiags = await lspService.getAllDiagnostics();
-
-    const neighbors: CascadeResult["neighbors"] = [];
-    let producedLspData = false;
-    let coldSnapshotPaths: string[] = [];
-    let fallbackBindingRejected = false;
-    const noLspCandidatePaths = new Set<string>();
-    let collectLaterSkipped = 0;
-    let recentlyCleanHits = 0;
-    let cacheHits = 0;
-    let deferredTouches = 0;
-    let coldTouches = 0;
-    let passiveSnapshotHits = 0;
-    let noLspConfigured = 0;
-    let touchFailures = 0;
-
-    if (sortedNeighbors.length > 0) {
-      const snapshotPaths = sortedNeighbors.filter(shouldReadCascadeFromSnapshot);
-      const activePaths = sortedNeighbors.filter((n) => !shouldReadCascadeFromSnapshot(n));
-
-      coldSnapshotPaths = [];
-      for (const neighborPath of snapshotPaths) {
-        const neighborStart = Date.now();
-        const entry = allDiags.get(normalizeMapKey(neighborPath));
-        const snapshotAgeSec = entry ? Math.round((Date.now() - entry.ts) / 1000) : undefined;
-        const ttlFresh = entry != null && Date.now() - entry.ts < CASCADE_TTL_MS;
-        const boundToDisk: BoundToCurrentDisk | undefined = ttlFresh
-          ? readBoundToCurrentDisk(entry)
-          : undefined;
-        const bindingRejected = boundToDisk === false;
-        const snapshotValid = ttlFresh && !bindingRejected;
-
-        if (!snapshotValid) {
-          logCascade({
-            phase: "neighbor_snapshot",
-            filePath,
-            neighborFile: neighborPath,
-            diagnosticCount: 0,
-            durationMs: Date.now() - neighborStart,
-            autoPropagate: true,
-            snapshotMissing: entry == null,
-            snapshotAgeSec,
-            coldSnapshot: true,
-            ...(bindingRejected && {
-              metadata: { bindingState: bindingStateLabel(boundToDisk) },
-            }),
-          });
-          coldSnapshotPaths.push(neighborPath);
-          continue;
-        }
-
-        const diags = convertLspDiagnostics(
-          entry.diags.filter((d) => d.severity === 1).slice(0, MAX_PER_FILE),
-          neighborPath,
-        );
-        producedLspData = true;
-        passiveSnapshotHits++;
-        const durationMs = Date.now() - neighborStart;
-
-        logCascade({
-          phase: "neighbor_snapshot",
-          filePath,
-          neighborFile: neighborPath,
-          diagnosticCount: diags.length,
-          durationMs,
-          autoPropagate: true,
-          snapshotMissing: false,
-          snapshotAgeSec,
-        });
-
-        reconcileCascadeNeighborLspErrors(
-          neighborPath,
-          cascadeReconcilableLspErrors(entry.diags, neighborPath),
-          writeSeq,
-          entry.ts,
-        );
-
-        neighbors.push({
-          filePath: neighborPath,
-          reason: neighborReason(importerSet, callerSet, neighborPath),
-          diagnostics: diags,
-          lspTouched: false,
-          durationMs,
-        });
-      }
-
-      const touchResults = await Promise.allSettled(
-        [...activePaths, ...coldSnapshotPaths].map(async (neighborPath) => {
-          const isColdSnapshot = coldSnapshotPaths.includes(neighborPath);
-          const neighborStart = Date.now();
-          const cacheKey = normalizeMapKey(neighborPath);
-
-          const passiveEntry = allDiags.get(cacheKey);
-          const hasFreshPassiveErrors =
-            passiveEntry != null &&
-            Date.now() - passiveEntry.ts < CASCADE_TTL_MS &&
-            passiveEntry.diags.some((d) => d.severity === 1);
-          const recentlyClean = recentlyCleanNeighborCache.get(cacheKey);
-          if (
-            recentlyClean &&
-            turnSeq - recentlyClean.turnSeq <= RECENTLY_CLEAN_TTL_TURNS &&
-            !hasFreshPassiveErrors
-          ) {
-            producedLspData = true;
-            recentlyCleanHits++;
-            const durationMs = Date.now() - neighborStart;
-            logCascade({
-              phase: "neighbor_snapshot",
-              filePath,
-              neighborFile: neighborPath,
-              diagnosticCount: 0,
-              durationMs,
-              autoPropagate: false,
-              snapshotMissing: false,
-              metadata: {
-                recentlyClean: true,
-                cleanTurnSeq: recentlyClean.turnSeq,
-              },
-            });
-            return {
-              filePath: neighborPath,
-              reason: neighborReason(importerSet, callerSet, neighborPath),
-              diagnostics: [],
-              lspTouched: false,
-              durationMs,
-            } satisfies CascadeResult["neighbors"][number];
-          }
-
-          const cached = writeSeq != null ? neighborTouchCache.get(cacheKey) : undefined;
-          if (cached?.turnSeq === turnSeq && cached?.writeSeq === writeSeq) {
-            producedLspData = true;
-            cacheHits++;
-            const durationMs = Date.now() - neighborStart;
-            logCascade({
-              phase: "neighbor_snapshot",
-              filePath,
-              neighborFile: neighborPath,
-              diagnosticCount: cached.diagnostics.length,
-              durationMs,
-              autoPropagate: false,
-              snapshotMissing: false,
-              metadata: { cachedWriteSeq: writeSeq },
-            });
-            return {
-              filePath: neighborPath,
-              reason: neighborReason(importerSet, callerSet, neighborPath),
-              diagnostics: cached.diagnostics,
-              lspTouched: false,
-              durationMs,
-            } satisfies CascadeResult["neighbors"][number];
-          }
-
-          const configuredServerCount = getServersForFileWithConfig(neighborPath).length;
-          if (configuredServerCount === 0) {
-            noLspConfigured++;
-            noLspCandidatePaths.add(cacheKey);
-            logCascade({
-              phase: "neighbor_fallback",
-              filePath,
-              neighborFile: neighborPath,
-              fallbackUsed: false,
-              error: "no_lsp_server_configured",
-            });
-            return undefined;
-          }
-
-          const content = await nodeFs.promises.readFile(neighborPath, "utf8");
-
-          if (isTierAwareCascadeEnabled()) {
-            try {
-              const snapshots = (await lspService.getCapabilitySnapshots?.(neighborPath)) ?? [];
-              const tier = classifyCascadeWaitTier(lspService, neighborPath, snapshots);
-              if (tier === "tier3-silent" || tier === "collect-later") {
-                const spawnedForTouch = await lspService.getClientForFile(neighborPath);
-                if (spawnedForTouch) {
-                  const touchedAt = Date.now();
-                  await lspService.touchFile(neighborPath, content, {
-                    diagnostics: "none",
-                    collectDiagnostics: false,
-                    silent: true,
-                    source: "cascade",
-                    clientScope: "primary",
-                  });
-                  recordOutstandingCascadeTouch({
-                    filePath: neighborPath,
-                    serverId: spawnedForTouch.client.serverId,
-                    touchedAt,
-                  });
-                  const durationMs = Date.now() - neighborStart;
-                  if (tier === "collect-later") collectLaterSkipped++;
-                  deferredTouches++;
-                  logCascade({
-                    phase: "cascade_tier3_skip",
-                    filePath,
-                    neighborFile: neighborPath,
-                    durationMs,
-                    lspServerCount: configuredServerCount,
-                    coldSnapshot: isColdSnapshot,
-                    metadata: {
-                      serverId: spawnedForTouch.client.serverId,
-                      waitTier: tier,
-                    },
-                  });
-                  return undefined;
-                }
-              }
-            } catch (tierErr) {
-              dbg?.(
-                `cascade tier-aware skip attempt failed for ${neighborPath}, falling back to full wait: ${tierErr}`,
-              );
-            }
-          }
-
-          coldTouches++;
-          const rawDiags = await lspService.touchFile(neighborPath, content, {
-            diagnostics: "document",
-            collectDiagnostics: true,
-            maxClientWaitMs: isColdSnapshot ? 1000 : 2000,
-            silent: true,
-            source: "cascade",
-            clientScope: "primary",
-          });
-          if (!rawDiags) return undefined;
-          const confirmed = isConfirmedTouch(rawDiags);
-          const bindingRejected = readBoundToCurrentDisk(rawDiags) === false;
-          const inconclusive = readInconclusive(rawDiags);
-          const unconfirmedServerIds = touchCoverageGap(rawDiags);
-          const diags = convertLspDiagnostics(
-            rawDiags.diags.filter((d) => d.severity === 1).slice(0, MAX_PER_FILE),
-            neighborPath,
-          );
-          const durationMs = Date.now() - neighborStart;
-
-          if (writeSeq != null && confirmed) {
-            neighborTouchCache.set(cacheKey, {
-              turnSeq,
-              writeSeq,
-              diagnostics: diags,
-            });
-          }
-          if (diags.length === 0) {
-            if (confirmed) {
-              recentlyCleanNeighborCache.set(cacheKey, {
-                turnSeq,
-                checkedAt: Date.now(),
-              });
-            }
-          } else {
-            recentlyCleanNeighborCache.delete(cacheKey);
-          }
-          producedLspData = true;
-
-          logCascade({
-            phase: "neighbor_touch",
-            filePath,
-            neighborFile: neighborPath,
-            diagnosticCount: diags.length,
-            durationMs,
-            lspTouched: true,
-            lspServerCount: configuredServerCount,
-            coldSnapshot: isColdSnapshot,
-            metadata: {
-              inconclusive,
-              ...(inconclusive && readInconclusiveAttribution(rawDiags)),
-              ...(bindingRejected && {
-                bindingState: bindingStateLabel(false),
-              }),
-              ...(unconfirmedServerIds.length > 0 && {
-                unconfirmedServerIds: [...unconfirmedServerIds],
-              }),
-            },
-          });
-
-          if (confirmed) {
-            reconcileCascadeNeighborLspErrors(
-              neighborPath,
-              cascadeReconcilableLspErrors(rawDiags.diags, neighborPath),
-              writeSeq,
-            );
-          }
-
-          return {
-            filePath: neighborPath,
-            reason: neighborReason(importerSet, callerSet, neighborPath),
-            diagnostics: diags,
-            lspTouched: true as const,
-            ...(inconclusive && { inconclusive: true as const }),
-            ...(unconfirmedServerIds.length > 0 && {
-              unconfirmedServerIds: [...unconfirmedServerIds],
-            }),
-            durationMs,
-          } satisfies CascadeResult["neighbors"][number];
-        }),
-      );
-
-      const allTouchPaths = [...activePaths, ...coldSnapshotPaths];
-      for (let i = 0; i < touchResults.length; i++) {
-        const result = touchResults[i];
-        const neighborPath = allTouchPaths[i];
-        if (result.status === "fulfilled") {
-          if (result.value) neighbors.push(result.value);
-        } else {
-          touchFailures++;
-          dbg?.(`cascade neighbor touch error for ${neighborPath}: ${result.reason}`);
-          const entry = allDiags.get(normalizeMapKey(neighborPath));
-          const ttlFresh = entry != null && Date.now() - entry.ts < CASCADE_TTL_MS;
-          const boundToDisk: BoundToCurrentDisk | undefined = ttlFresh
-            ? readBoundToCurrentDisk(entry)
-            : undefined;
-          const bindingRejected = boundToDisk === false;
-          if (bindingRejected) fallbackBindingRejected = true;
-          logCascade({
-            phase: "neighbor_fallback",
-            filePath,
-            neighborFile: neighborPath,
-            fallbackUsed: true,
-            error: String(result.reason),
-            ...(bindingRejected && {
-              metadata: { bindingState: bindingStateLabel(boundToDisk) },
-            }),
-          });
-          const diags =
-            ttlFresh && !bindingRejected
-              ? convertLspDiagnostics(
-                  entry.diags.filter((d) => d.severity === 1).slice(0, MAX_PER_FILE),
-                  neighborPath,
-                )
-              : [];
-          neighbors.push({
-            filePath: neighborPath,
-            reason: "fallback",
-            diagnostics: diags,
-            lspTouched: false,
-          });
-        }
-      }
-    }
-
-    if (producedLspData && noLspCandidatePaths.size > 0) {
-      const bindingRejected = appendFallbackNeighbors(
-        neighbors,
-        allDiags,
-        normalizedFileKey,
-        cwd,
-        filePath,
-        noLspCandidatePaths,
-      );
-      if (bindingRejected) fallbackBindingRejected = true;
-    } else if (!producedLspData) {
-      const bindingRejected = appendFallbackNeighbors(
-        neighbors,
-        allDiags,
-        normalizedFileKey,
-        cwd,
-        filePath,
-      );
-      if (bindingRejected) fallbackBindingRejected = true;
-      if (neighbors.some((n) => n.reason === "fallback")) {
-        logCascade({
-          phase: "neighbor_fallback",
-          filePath,
-          fallbackUsed: true,
-          neighborCount: neighbors.length,
-        });
-      }
-    }
-
-    const visibleNeighbors = applyCascadeDeltaBaselines(neighbors);
-
-    const formatted = formatCascadeResult(
-      cwd,
-      impact,
-      visibleNeighbors,
-      impact.neighborFiles.length,
-    );
-
-    if (!formatted && fallbackBindingRejected && !impact.indeterminate) {
-      impact.indeterminate = {
-        reason: "lsp_binding_rejected",
-        detail:
-          "cascade fallback diagnostics were withheld — stale snapshot content did not match current disk (binding rejected)",
-      };
-    }
-
-    const filesWithErrors = visibleNeighbors.filter((n) => n.diagnostics.length > 0).length;
-    const selectedOutcomeCount =
-      passiveSnapshotHits +
-      cacheHits +
-      recentlyCleanHits +
-      deferredTouches +
-      coldTouches +
-      noLspConfigured;
-    const selectedOutcomeGap = Math.max(0, sortedNeighbors.length - selectedOutcomeCount);
-    logCascade({
-      phase: "cascade_result",
-      filePath,
-      neighborCount: visibleNeighbors.length,
-      diagnosticCount: visibleNeighbors.reduce((sum, n) => sum + n.diagnostics.length, 0),
-      metadata: {
-        filesWithErrors,
-        hasOutput: formatted.length > 0,
-        indeterminateReason: impact.indeterminate?.reason,
-        candidateNeighborCount: cascadeCandidateCount,
-        eligibleNeighborCount: cascadeEligibleCount,
-        filterDroppedCount: cascadeFilterDroppedCount,
-        selectedNeighborCount: sortedNeighbors.length,
-        selectedOutcomeCount,
-        selectedOutcomeGap,
-        passiveSnapshotHits,
-        noLspConfigured,
-        touchFailures,
-        collectLaterSkipped,
-        noNeighbors: visibleNeighbors.length === 0,
-        noErrors: visibleNeighbors.length > 0 && filesWithErrors === 0,
-        cacheHits,
-        recentlyCleanHits,
-        deferredTouches,
-        coldTouches,
-        neighborBudget: cascadeNeighbourBudget,
-        neighborBudgetCeiling: CASCADE_NEIGHBOUR_BUDGET,
-        budgetRemainingMs: cascadeBudgetRemainingMs,
-        budgetZone: cascadeBudgetZone,
-        budgetDeliveryWindowMs: cascadeDeliveryWindowMs,
-        budgetTruncated: cascadeBudgetTruncated,
-        transitiveTruncated,
-        budgetTrimmedCount: cascadeBudgetTruncated,
-        budgetDerivationDisabled: cascadeBudgetZone === "no-rescue-window",
-        budgetDerivationDisabledReason:
-          cascadeBudgetZone === "no-rescue-window" ? "no-rescue-window" : undefined,
-        neighbors: visibleNeighbors.slice(0, 10).map((n) => ({
-          file: n.filePath.replace(/\\/g, "/").split("/").slice(-2).join("/"),
-          diagnostics: n.diagnostics.length,
-        })),
-      },
-    });
-
-    const diagCount = visibleNeighbors.reduce((sum, n) => sum + n.diagnostics.length, 0);
-
-    cascadeSessionStats.runs += 1;
-    cascadeSessionStats.diagnosticsSurfaced += diagCount;
-    cascadeSessionStats.coldSnapshotTouches += coldSnapshotPaths.length;
-
-    if (!formatted) {
-      if (impact.indeterminate) {
-        return {
-          filePath,
-          result: undefined,
-          neighborCount: visibleNeighbors.length,
-          diagnosticCount: diagCount,
-          skipReason: "indeterminate",
-          indeterminate: impact.indeterminate,
-          selectedNeighborPaths: sortedNeighbors.slice(),
-        };
-      }
-      const skipReason: CascadeSkipReason =
-        visibleNeighbors.length === 0 ? "no_neighbors" : "clean";
-      return {
-        filePath,
-        result: undefined,
-        neighborCount: visibleNeighbors.length,
-        diagnosticCount: diagCount,
-        skipReason,
-      };
-    }
-
-    getDiagnosticTracker().trackShown(visibleNeighbors.flatMap((n) => n.diagnostics));
-
-    return {
-      filePath,
-      result: { filePath, impact, neighbors: visibleNeighbors, formatted },
-      neighborCount: visibleNeighbors.length,
-      diagnosticCount: diagCount,
-      ...(impact.indeterminate && { indeterminate: impact.indeterminate }),
-    };
+    return await runCascade(filePath, cwd, options, cascadeStart);
   } finally {
-    for (const key of reverseDepsTimersToRelease) {
-      const entry = reverseDepsIndexCache.get(key);
-      if (entry?.idleTimer !== undefined) clearTimeout(entry.idleTimer);
-      if (entry) entry.idleTimer = undefined;
-    }
-    for (const [key, entry] of reverseDepsIndexCache) {
-      if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
-      entry.idleTimer = undefined;
-      if (!reverseDepsTimersToRelease.has(key) && reverseDepsEntriesAtStart.has(entry)) {
-        reverseDepsTimersToRelease.add(key);
-      }
-    }
-    for (const timer of astGrepWarnDebounceTimers.values()) clearTimeout(timer);
-    astGrepWarnDebounceTimers.clear();
-    releaseWorkspaceTopologyIdleTimers();
+    releaseCascadeIdleTimers();
   }
 }
 
@@ -1587,10 +1850,9 @@ function applyCascadeDeltaBaselines(
   neighbors: CascadeResult["neighbors"],
 ): CascadeResult["neighbors"] {
   return neighbors.map((neighbor) => {
-    const baselineKey = `session.baseline.cascade.${normalizeMapKey(neighbor.filePath)}`;
+    const baselineKey: `session.baseline.${string}` = `session.baseline.cascade.${normalizeMapKey(neighbor.filePath)}`;
     const previous =
-      cascadeDiagnosticBaselines.get(baselineKey) ??
-      sessionFacts.getSessionFact<import("./types.ts").Diagnostic[]>(baselineKey);
+      cascadeDiagnosticBaselines.get(baselineKey) ?? sessionFacts.getSessionFact(baselineKey);
     cascadeDiagnosticBaselines.set(baselineKey, [...neighbor.diagnostics]);
     sessionFacts.setSessionFact(baselineKey, [...neighbor.diagnostics]);
     if (!previous) return neighbor;
@@ -1861,7 +2123,13 @@ export function shouldDispatch(filePath: string): boolean {
   return kind !== undefined;
 }
 
-export async function getAvailableRunners(filePath: string): Promise<string[]> {
+export function getAvailableRunners(filePath: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    resolve(listAvailableRunners(filePath));
+  });
+}
+
+function listAvailableRunners(filePath: string): string[] {
   const kind = detectFileKind(filePath);
   if (!kind) return [];
 

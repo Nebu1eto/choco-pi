@@ -1,0 +1,330 @@
+{
+  "standalone/session_start": [
+    "registerEntryRenderer(zentui-turn-summary)",
+    "events: agent_end,agent_settled,agent_start,message_end,message_update,model_select,session_compact,session_info_changed,session_shutdown,session_start,session_tree,thinking_level_select,tool_execution_end,tool_execution_start,turn_start",
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(zentui)",
+    "setFooter(factory)",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_start": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/turn_start": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/message_update": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>0.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/tool_execution_start": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/tool_execution_end": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/message_end": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_end": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_settled": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/model_select": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/session_compact": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/session_tree": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/selector-borders-off": [
+    "notify([\"Selector borders: disabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/editor-off": [
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(none)",
+    "notify([\"Editor: disabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/editor-on": [
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(zentui)",
+    "notify([\"Editor: enabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/editor-minimalist": [
+    "notify([\"Editor style: Opencode (copy-friendly)\",\"info\"])",
+    "notify([\"Editor style: Minimalist\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_start-minimalist": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_end-minimalist": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/editor-opencode": [
+    "notify([\"Editor style: Opencode\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/user-messages-toggle": [
+    "notify([\"User messages: disabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/working-line-on": [
+    "setWorkingMessage",
+    "setWorkingIndicator",
+    "notify([\"Working line: enabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_start-working": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/agent_settled-working": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/footer-style-next": [
+    "setFooter(factory)",
+    "notify([\"Footer style: Hidden\",\"info\"])",
+    "--- footer"
+  ],
+  "standalone/footer-style-next-2": [
+    "setFooter(none)",
+    "notify([\"Footer style: Native\",\"info\"])",
+    "--- footer"
+  ],
+  "standalone/footer-style-next-3": [
+    "setFooter(factory)",
+    "notify([\"Footer style: Starship\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "standalone/session_shutdown": [
+    "setWorkingIndicator",
+    "setWorkingMessage",
+    "setFooter(none)",
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(none)",
+    "--- footer"
+  ],
+  "wrapped/session_start": [
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(zentui wrapping foreign)",
+    "setFooter(factory)",
+    "setWorkingMessage",
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_start": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/turn_start": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/message_update": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>0.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/tool_execution_start": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/tool_execution_end": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/message_end": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_end": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_settled": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/model_select": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/session_compact": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/session_tree": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/selector-borders-off": [
+    "notify([\"Selector borders: enabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/editor-off": [
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(foreign)",
+    "notify([\"Editor: disabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/editor-on": [
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(zentui wrapping foreign)",
+    "notify([\"Editor: enabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/editor-minimalist": [
+    "notify([\"Editor style: Opencode (copy-friendly)\",\"info\"])",
+    "notify([\"Editor style: Minimalist\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_start-minimalist": [
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_end-minimalist": [
+    "setWorkingIndicator",
+    "setWorkingIndicator",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/editor-opencode": [
+    "notify([\"Editor style: Opencode\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/user-messages-toggle": [
+    "notify([\"User messages: enabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/working-line-on": [
+    "setWorkingIndicator",
+    "setWorkingMessage",
+    "notify([\"Working line: disabled\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_start-working": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/agent_settled-working": [
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/footer-style-next": [
+    "setFooter(factory)",
+    "notify([\"Footer style: Hidden\",\"info\"])",
+    "--- footer"
+  ],
+  "wrapped/footer-style-next-2": [
+    "setFooter(none)",
+    "notify([\"Footer style: Native\",\"info\"])",
+    "--- footer"
+  ],
+  "wrapped/footer-style-next-3": [
+    "setFooter(factory)",
+    "notify([\"Footer style: Starship\",\"info\"])",
+    "--- footer",
+    " <syntaxFunction>*project* in <success>*Session* ",
+    " <muted>ready<muted> | <muted>10.0%/200k<muted> | <muted>↑0 ↓0<muted> | <success>*$0.000* "
+  ],
+  "wrapped/session_shutdown": [
+    "setFooter(none)",
+    "setEditorText([\"draft\"])",
+    "setEditorComponent(foreign)",
+    "--- footer"
+  ]
+}

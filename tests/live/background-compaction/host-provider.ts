@@ -142,13 +142,14 @@ export function registerOfflineProvider(
   runtime: ModelRuntime,
   options: OfflineProviderOptions,
 ): () => void {
-  const register = () =>
+  const register = () => {
     runtime.registerProvider(options.model.provider, {
       api: options.model.api,
       apiKey: options.apiKey,
       models: [options.model],
       streamSimple: offlineStreamSimple(options),
     });
+  };
   register();
   return register;
 }

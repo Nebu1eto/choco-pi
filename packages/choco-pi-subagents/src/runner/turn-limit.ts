@@ -45,15 +45,19 @@ export function forwardAbortSignal(session: AgentSession, signal?: AbortSignal):
   if (!signal) return () => {};
   const abortSession = () => {
     session.clearQueue();
-    session.abort();
+    session.abort().catch(() => undefined);
   };
   if (signal.aborted) {
     abortSession();
     return () => {};
   }
-  const onAbort = () => abortSession();
+  const onAbort = () => {
+    abortSession();
+  };
   signal.addEventListener("abort", onAbort, { once: true });
-  return () => signal.removeEventListener("abort", onAbort);
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+  };
 }
 
 export type FinishAttemptCallback = () => { steer?: string; failure?: string } | undefined;
@@ -180,10 +184,10 @@ function enforceTurnLimit(
   if (options.maxTurns == null) return;
   if (!state.softLimitReached && state.turnCount >= options.maxTurns) {
     state.softLimitReached = true;
-    session.steer(TURN_LIMIT_STEER);
+    session.steer(TURN_LIMIT_STEER).catch(() => undefined);
   } else if (state.softLimitReached && state.turnCount >= options.maxTurns + graceTurns) {
     state.aborted = true;
-    session.abort();
+    session.abort().catch(() => undefined);
   }
 }
 

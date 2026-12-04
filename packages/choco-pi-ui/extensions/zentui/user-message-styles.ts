@@ -203,6 +203,10 @@ export function userMessageStyleCacheKey(config: ZentuiConfig): string {
         config.colors.editorBorder ?? "",
         "User:v1",
       ].join("\0");
+    default: {
+      const unhandled: never = messages.style;
+      return unhandled;
+    }
   }
 }
 
@@ -216,6 +220,10 @@ function renderSelectedUserMessageStyle(input: UserMessageStyleRenderInput): str
       return renderCompact(input);
     case "labeled":
       return renderLabeled(input);
+    default: {
+      const unhandled: never = input.config.components.userMessages.style;
+      return unhandled;
+    }
   }
 }
 

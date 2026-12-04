@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import {
   asFigmaRecord,
+  figmaString,
   isFiniteNumberValue,
   isStringValue,
   type FigmaRecord,
@@ -74,8 +75,8 @@ export function collectAssetCandidates(
   }
 
   walk(node, options.includeHidden ?? false, (record, path, level) => {
-    const name = String(record.name ?? "Asset");
-    const type = String(record.type ?? "UNKNOWN");
+    const name = figmaString(record.name ?? "Asset");
+    const type = figmaString(record.type ?? "UNKNOWN");
     const id = stringValue(record.id);
     if (assetTypes.has("svgIcons") && id && isIconCandidate(record)) {
       push({
@@ -187,8 +188,8 @@ function formatFromScaleMode(_value: FigmaValue): "png" {
 }
 
 function isIconCandidate(record: FigmaRecord): boolean {
-  const type = String(record.type ?? "UNKNOWN");
-  const name = String(record.name ?? "");
+  const type = figmaString(record.type ?? "UNKNOWN");
+  const name = figmaString(record.name ?? "");
   const box = asFigmaRecord(record.absoluteBoundingBox);
   const width = numberValue(box.width) ?? 0;
   const height = numberValue(box.height) ?? 0;
@@ -208,7 +209,7 @@ function walk(
 ): void {
   const record = asFigmaRecord(node);
   if (!includeHidden && record.visible === false) return;
-  const name = String(record.name ?? "Unnamed node");
+  const name = figmaString(record.name ?? "Unnamed node");
   const nextPath = path ? `${path} > ${name}` : name;
   visit(record, nextPath, level);
   for (const child of Array.isArray(record.children) ? record.children : [])

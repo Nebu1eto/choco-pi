@@ -12,6 +12,6 @@
 ## Verify
 
 ```bash
-cd packages/choco-pi-provider-google-antigravity && npx tsc --noEmit
+cd packages/choco-pi-provider-google-antigravity && ../../node_modules/.bin/tsrs --noEmit
 cd <repo-root> && node --test packages/choco-pi-provider-google-antigravity/tests/*.test.ts
 ```

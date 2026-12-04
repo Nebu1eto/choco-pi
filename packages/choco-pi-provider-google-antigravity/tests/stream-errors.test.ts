@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { AssistantMessageEvent, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import type { AntigravityErrorKind } from "../src/errors.ts";
+import { abortRejection } from "../src/abort.ts";
 import {
   RETRYABLE_ANTIGRAVITY_ERROR_KINDS,
   antigravityErrorFromHttp,
@@ -44,8 +45,9 @@ function start(fetch: typeof globalThis.fetch, run: Run = {}) {
   const deps: AntigravityStreamDeps = {
     env: {},
     now: () => NOW,
-    sleep: async (ms) => {
+    sleep: (ms) => {
       sleeps.push(ms);
+      return Promise.resolve();
     },
     ...run.deps,
   };
@@ -181,7 +183,9 @@ describe("HTTP errors", () => {
     assert.equal(fake.calls.length, 1);
     assert.equal(isRetryableAssistantError(result), true);
   });
+});
 
+describe("error bodies and transport failures", () => {
   it("classifies an in-stream google.rpc error after partial output, without retrying", async () => {
     const fake = fakeFetch(() =>
       sseResponse([
@@ -207,16 +211,16 @@ describe("HTTP errors", () => {
   });
 
   it("maps fetch failures to a retryable network error", async () => {
-    const failing: typeof globalThis.fetch = async () => {
-      throw new TypeError("fetch failed");
-    };
+    const failing: typeof globalThis.fetch = () => Promise.reject(new TypeError("fetch failed"));
     const { stream, sleeps } = start(failing, { options: { maxRetries: 1 } });
     const { result } = await collect(stream);
     assert.equal(result.errorMessage, antigravityNetworkError("fetch failed").message);
     assert.equal(isRetryableAssistantError(result), true);
     assert.deepEqual(sleeps, [1000]);
   });
+});
 
+describe("credential and model refusals", () => {
   it("reports a missing credential as auth, without a request", async () => {
     const fake = fakeFetch(() => sseResponse([okBody]));
     const { stream } = start(piFetch(fake), { options: { apiKey: "" } });
@@ -281,11 +285,13 @@ describe("abort and stalls", () => {
   it("settles once as aborted mid-stream and keeps partial output", async () => {
     const controller = new AbortController();
     let calls = 0;
-    const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const fetch: typeof globalThis.fetch = (_input, init) => {
       calls += 1;
-      return hangingSseResponse(
-        sseEvent({ candidates: [{ content: { parts: [{ text: "partial" }] } }] }),
-        init?.signal,
+      return Promise.resolve(
+        hangingSseResponse(
+          sseEvent({ candidates: [{ content: { parts: [{ text: "partial" }] } }] }),
+          init?.signal,
+        ),
       );
     };
     const { stream } = start(fetch, { options: { signal: controller.signal, maxRetries: 2 } });
@@ -309,8 +315,9 @@ describe("abort and stalls", () => {
     const { stream } = start(piFetch(fake), {
       options: { signal: controller.signal, maxRetries: 2 },
       deps: {
-        sleep: async () => {
+        sleep: () => {
           controller.abort();
+          return Promise.resolve();
         },
       },
     });
@@ -319,14 +326,18 @@ describe("abort and stalls", () => {
     assert.equal(result.stopReason, "aborted");
     assert.equal(fake.calls.length, 1);
   });
+});
 
+describe("stalls and timeouts", () => {
   it("ends a stalled stream with a retryable network error and does not retry after output", async () => {
     let calls = 0;
-    const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const fetch: typeof globalThis.fetch = (_input, init) => {
       calls += 1;
-      return hangingSseResponse(
-        sseEvent({ candidates: [{ content: { parts: [{ text: "partial" }] } }] }),
-        init?.signal,
+      return Promise.resolve(
+        hangingSseResponse(
+          sseEvent({ candidates: [{ content: { parts: [{ text: "partial" }] } }] }),
+          init?.signal,
+        ),
       );
     };
     const { stream } = start(fetch, { options: { maxRetries: 2 }, deps: { idleTimeoutMs: 20 } });
@@ -340,8 +351,14 @@ describe("abort and stalls", () => {
 
   it("times out waiting for response headers as a network error", async () => {
     const fetch: typeof globalThis.fetch = (_input, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      new Promise((resolve) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            if (init.signal) resolve(abortRejection(init.signal));
+          },
+          { once: true },
+        );
       });
     const { stream } = start(fetch, { options: { maxRetries: 0 }, deps: { headerTimeoutMs: 20 } });
     const { result } = await collect(stream);
@@ -356,19 +373,23 @@ describe("abort and stalls", () => {
     it(`ends ${label} that never sends or closes at the idle deadline as a retryable network error`, async () => {
       let cancelled = false;
       let calls = 0;
-      const fetch: typeof globalThis.fetch = async () => {
+      const fetch: typeof globalThis.fetch = () => {
         calls += 1;
         const body = new ReadableStream<Uint8Array>({
           cancel() {
             cancelled = true;
           },
         });
-        return new Response(body, { status, headers: { "Content-Type": contentType } });
+        return Promise.resolve(
+          new Response(body, { status, headers: { "Content-Type": contentType } }),
+        );
       };
       const { stream } = start(fetch, { options: { maxRetries: 0 }, deps: { idleTimeoutMs: 20 } });
       let guard: ReturnType<typeof setTimeout> | undefined;
       const hung = new Promise<never>((_resolve, reject) => {
-        guard = setTimeout(() => reject(new Error("the turn is still pending after 2s")), 2_000);
+        guard = setTimeout(() => {
+          reject(new Error("the turn is still pending after 2s"));
+        }, 2_000);
       });
       try {
         const { events, result } = await Promise.race([collect(stream), hung]);
@@ -464,10 +485,10 @@ describe("leaving an attempt early", () => {
 
   it("cancels the open body and aborts the request when an event is not JSON", async () => {
     const opened: { cancelled: boolean; aborted: boolean }[] = [];
-    const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const fetch: typeof globalThis.fetch = (_input, init) => {
       const { seen, response } = openBody("data: not-json\r\n\r\n", init?.signal);
       opened.push(seen);
-      return response;
+      return Promise.resolve(response);
     };
     const { stream } = start(fetch, { options: { maxRetries: 0 } });
     const { events, result } = await collect(stream);
@@ -479,10 +500,10 @@ describe("leaving an attempt early", () => {
 
   it("cancels the body and aborts the request when onResponse throws", async () => {
     const opened: { cancelled: boolean; aborted: boolean }[] = [];
-    const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const fetch: typeof globalThis.fetch = (_input, init) => {
       const { seen, response } = openBody(okBody, init?.signal);
       opened.push(seen);
-      return response;
+      return Promise.resolve(response);
     };
     const { stream } = start(fetch, {
       options: {

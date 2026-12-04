@@ -39,8 +39,8 @@ test("OpenAI Codex catalog exposes the host GPT-6.2 Astra and Sol entries exactl
     assert.equal(model.maxTokens, 128_000);
     assert.equal(model.cost.input, input);
     assert.equal(model.thinkingLevelMap?.off, null);
-    assert.equal(model.thinkingLevelMap?.minimal, "low");
-    assert.equal(model.thinkingLevelMap?.max, "max");
+    assert.equal(model.thinkingLevelMap.minimal, "low");
+    assert.equal(model.thinkingLevelMap.max, "max");
     const compat = model.compat;
     assert.ok(compat && "supportsMidConvoEffort" in compat, id);
     assert.equal(compat.supportsMidConvoEffort, true, id);

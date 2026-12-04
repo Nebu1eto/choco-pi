@@ -1,13 +1,18 @@
 import { isAbsolute } from "node:path";
-import type { ToolCallContent, ToolCallLocation } from "@agentclientprotocol/sdk";
+import type { ToolCallContent, ToolCallLocation } from "@agentclientprotocol/sdk/unstable";
 import {
-  type BoundaryValue,
-  isBoundaryArray,
-  isBoundaryRecord,
-  isFiniteNumber,
-  isString,
-  parseJsonLine,
-} from "../boundary.ts";
+  arr,
+  compile,
+  int,
+  nullable,
+  num,
+  obj,
+  oneOf,
+  opt,
+  type Static,
+  str,
+} from "@earendil-works/pi-schema";
+import { parseJsonLine } from "../boundary.ts";
 
 export const NATIVE_DIFF_ENV = "CHOCO_PI_ACP_NATIVE_DIFF";
 export const NATIVE_DIFF_NOTIFY_PREFIX = "choco-pi-native-diff/v1\n";
@@ -75,45 +80,55 @@ function label(value: string): string {
   return value.length > MAX_LABEL_LENGTH ? `${value.slice(0, MAX_LABEL_LENGTH - 1)}…` : value;
 }
 
-function isFileStatus(value: string): value is NativeDiffFileStatus {
-  return FILE_STATUSES.some((status) => status === value);
-}
+const LineCountSchema = opt(nullable(int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })));
 
-type LineCountField =
-  | { kind: "absent" }
-  | { kind: "present"; count: number | null }
-  | { kind: "malformed" };
+const NativeDiffFileSchema = obj(
+  {
+    path: str(),
+    displayPath: str(),
+    oldPath: opt(str()),
+    oldText: nullable(str()),
+    newText: str(),
+    status: opt(oneOf(FILE_STATUSES)),
+    additions: LineCountSchema,
+    deletions: LineCountSchema,
+  },
+  { open: true },
+);
 
-function lineCount(value: BoundaryValue): LineCountField {
-  if (value === undefined) return { kind: "absent" };
-  if (value === null) return { kind: "present", count: null };
-  return isFiniteNumber(value) && Number.isSafeInteger(value) && value >= 0
-    ? { kind: "present", count: value }
-    : { kind: "malformed" };
-}
+const NativeDiffSkipSchema = obj({ path: str(), reason: str() }, { open: true });
 
-function decodeFile(value: BoundaryValue): NativeDiffFile | undefined {
-  if (!isBoundaryRecord(value)) return undefined;
-  const { path, displayPath, oldPath, oldText, newText, status, additions, deletions } = value;
-  if (!isString(path) || !isAbsolute(path) || !isString(displayPath) || !isString(newText)) {
-    return undefined;
-  }
-  if (oldText !== null && !isString(oldText)) return undefined;
-  const file: NativeDiffFile = { path, displayPath, oldText, newText };
-  if (status !== undefined) {
-    if (!isString(status) || !isFileStatus(status)) return undefined;
-    file.status = status;
-  }
-  if (oldPath !== undefined) {
+const NativeDiffEnvelopeSchema = obj(
+  {
+    title: str(),
+    files: arr(NativeDiffFileSchema),
+    skipped: arr(NativeDiffSkipSchema),
+    omitted: num({ minimum: 0, maximum: Number.MAX_VALUE }),
+  },
+  { open: true },
+);
+
+const isNativeDiffEnvelope = compile(NativeDiffEnvelopeSchema).check;
+
+type NativeDiffEnvelope = Static<typeof NativeDiffEnvelopeSchema>;
+type NativeDiffFileWire = Static<typeof NativeDiffFileSchema>;
+
+function decodeFile(wire: NativeDiffFileWire): NativeDiffFile | undefined {
+  if (!isAbsolute(wire.path)) return undefined;
+  const file: NativeDiffFile = {
+    path: wire.path,
+    displayPath: wire.displayPath,
+    oldText: wire.oldText,
+    newText: wire.newText,
+  };
+  if (wire.status !== undefined) file.status = wire.status;
+  if (wire.oldPath !== undefined) {
     const moved = file.status === "renamed" || file.status === "copied";
-    if (!moved || !isString(oldPath) || !isAbsolute(oldPath)) return undefined;
-    file.oldPath = oldPath;
+    if (!moved || !isAbsolute(wire.oldPath)) return undefined;
+    file.oldPath = wire.oldPath;
   }
-  const added = lineCount(additions);
-  const deleted = lineCount(deletions);
-  if (added.kind === "malformed" || deleted.kind === "malformed") return undefined;
-  if (added.kind === "present") file.additions = added.count;
-  if (deleted.kind === "present") file.deletions = deleted.count;
+  if (wire.additions !== undefined) file.additions = wire.additions;
+  if (wire.deletions !== undefined) file.deletions = wire.deletions;
   return file;
 }
 
@@ -152,54 +167,52 @@ function withheldReason(file: NativeDiffFile): string | undefined {
   return undefined;
 }
 
-function decodeSkip(value: BoundaryValue): NativeDiffSkip | undefined {
-  if (!isBoundaryRecord(value)) return undefined;
-  const { path, reason } = value;
-  return isString(path) && isString(reason)
-    ? { path: label(path), reason: label(reason) }
-    : undefined;
+class SkipCollector {
+  readonly entries: NativeDiffSkip[] = [];
+  extraOmitted = 0;
+
+  add(entry: NativeDiffSkip): void {
+    if (this.entries.length < MAX_SKIPPED) this.entries.push(entry);
+    else this.extraOmitted += 1;
+  }
 }
 
-export function decodeNativeDiff(message: string): NativeDiffPresentation | undefined {
+function parseNativeDiffEnvelope(message: string): NativeDiffEnvelope | undefined {
   if (!message.startsWith(NATIVE_DIFF_NOTIFY_PREFIX)) return undefined;
   const value = parseJsonLine(message.slice(NATIVE_DIFF_NOTIFY_PREFIX.length));
-  if (!isBoundaryRecord(value)) return undefined;
-  const { title, files, skipped, omitted } = value;
-  if (!isString(title) || !isBoundaryArray(files) || !isBoundaryArray(skipped)) return undefined;
-  if (!isFiniteNumber(omitted) || omitted < 0) return undefined;
+  return isNativeDiffEnvelope(value) ? value : undefined;
+}
 
-  const decodedSkips: NativeDiffSkip[] = [];
-  let extraOmitted = 0;
-  const skip = (entry: NativeDiffSkip): void => {
-    if (decodedSkips.length < MAX_SKIPPED) decodedSkips.push(entry);
-    else extraOmitted += 1;
-  };
-  for (const entry of skipped) {
-    const decoded = decodeSkip(entry);
-    if (!decoded) return undefined;
-    skip(decoded);
+function exclusionReason(
+  file: NativeDiffFile,
+  keptCount: number,
+  usedBytes: number,
+  bytes: number,
+): string | undefined {
+  const withheld = withheldReason(file);
+  if (withheld !== undefined) return withheld;
+  if (keptCount >= NATIVE_DIFF_MAX_FILES) return `over the ${NATIVE_DIFF_MAX_FILES}-file limit`;
+  if (usedBytes + bytes > NATIVE_DIFF_MAX_TEXT_BYTES) {
+    return `too large for the remaining text budget (${bytes} bytes)`;
   }
+  return undefined;
+}
 
+function keepShownFiles(
+  files: readonly NativeDiffFileWire[],
+  skips: SkipCollector,
+): NativeDiffFile[] | undefined {
   const kept: NativeDiffFile[] = [];
   let used = 0;
   for (const entry of files) {
     const file = decodeFile(entry);
     if (!file) return undefined;
     const names = namesOf(file);
-    const shown = names.label;
-    const withheld = withheldReason(file);
-    if (withheld !== undefined) {
-      skip({ path: shown, reason: withheld });
-      continue;
-    }
-    if (kept.length >= NATIVE_DIFF_MAX_FILES) {
-      skip({ path: shown, reason: `over the ${NATIVE_DIFF_MAX_FILES}-file limit` });
-      continue;
-    }
     const bytes =
       Buffer.byteLength(file.oldText ?? "", "utf8") + Buffer.byteLength(file.newText, "utf8");
-    if (used + bytes > NATIVE_DIFF_MAX_TEXT_BYTES) {
-      skip({ path: shown, reason: `too large for the remaining text budget (${bytes} bytes)` });
+    const reason = exclusionReason(file, kept.length, used, bytes);
+    if (reason !== undefined) {
+      skips.add({ path: names.label, reason });
       continue;
     }
     used += bytes;
@@ -207,11 +220,23 @@ export function decodeNativeDiff(message: string): NativeDiffPresentation | unde
     if (names.oldName !== undefined) decoded.oldDisplayPath = names.oldName;
     kept.push(decoded);
   }
+  return kept;
+}
+
+export function decodeNativeDiff(message: string): NativeDiffPresentation | undefined {
+  const envelope = parseNativeDiffEnvelope(message);
+  if (!envelope) return undefined;
+  const skips = new SkipCollector();
+  for (const entry of envelope.skipped) {
+    skips.add({ path: label(entry.path), reason: label(entry.reason) });
+  }
+  const kept = keepShownFiles(envelope.files, skips);
+  if (!kept) return undefined;
   return {
-    title: label(title),
+    title: label(envelope.title),
     files: kept,
-    skipped: decodedSkips,
-    omitted: Math.floor(omitted) + extraOmitted,
+    skipped: skips.entries,
+    omitted: Math.floor(envelope.omitted) + skips.extraOmitted,
   };
 }
 

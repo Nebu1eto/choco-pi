@@ -35,21 +35,23 @@ function fixture(overrides: Partial<HarnessOptions> = {}) {
         path: "/active/pi-sdk",
         authoritative: true,
       },
-      readImportedRuntime: async () => ({
-        source: "imported-sdk" as const,
-        version: PI_SDK_MINIMUM,
-        path: "/checkout/pi-sdk",
-        authoritative: true,
-      }),
-      readText: async (target: string) => {
+      readImportedRuntime: () =>
+        Promise.resolve({
+          source: "imported-sdk" as const,
+          version: PI_SDK_MINIMUM,
+          path: "/checkout/pi-sdk",
+          authoritative: true,
+        }),
+      readText: (target: string) => {
         reads.push(target);
         const value = files.get(target);
-        if (value === undefined) throw new Error(`missing fixture: ${target}`);
-        return value;
+        if (value === undefined) return Promise.reject(new Error(`missing fixture: ${target}`));
+        return Promise.resolve(value);
       },
-      pathExists: async () => true,
-      runCommand: async () => ({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
+      pathExists: () => Promise.resolve(true),
+      runCommand: () => Promise.resolve({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
       env: {},
+      homeDir: "/fixture/home",
       ...overrides,
     },
   };
@@ -71,9 +73,9 @@ test("full check probes the choco-pi launcher instead of a PATH pi and compares 
     const { options } = fixture({
       mode: "full",
       env: standaloneEnv,
-      runCommand: async (executable) => {
+      runCommand: (executable) => {
         executables.push(executable);
-        return { status: 0, stdout: `${stdout}\n`, stderr: "" };
+        return Promise.resolve({ status: 0, stdout: `${stdout}\n`, stderr: "" });
       },
     });
     const launcher = (await checkHarness(options)).checks.find((check) => check.id === "launcher");
@@ -91,26 +93,28 @@ test("standalone mode never warns about a missing PATH pi", async () => {
   const { options } = fixture({
     mode: "full",
     env: standaloneEnv,
-    runCommand: async (executable) => {
+    runCommand: (executable) => {
       executables.push(executable);
-      return executable === "pi"
-        ? { status: 127, stdout: "", stderr: "pi: command not found" }
-        : { status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" };
+      return Promise.resolve(
+        executable === "pi"
+          ? { status: 127, stdout: "", stderr: "pi: command not found" }
+          : { status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" },
+      );
     },
   });
   const report = await checkHarness(options);
   assert.equal(report.checks.find((check) => check.id === "launcher")?.status, "pass");
   assert.ok(!executables.includes("pi"));
-  assert.ok(report.checks.every((check) => !/PATH/.test(check.detail)));
+  assert.ok(report.checks.every((check) => !check.detail.includes("PATH")));
 });
 
 test("legacy full check still probes the PATH pi", async () => {
   const executables: string[] = [];
   const { options } = fixture({
     mode: "full",
-    runCommand: async (executable) => {
+    runCommand: (executable) => {
       executables.push(executable);
-      return { status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" };
+      return Promise.resolve({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" });
     },
   });
   const launcher = (await checkHarness(options)).checks.find((check) => check.id === "launcher");
@@ -131,11 +135,12 @@ test("agent settings default under CHOCO_PI_HOME in standalone mode and ~/.pi in
     const { options } = fixture({
       env,
       homeDir: "/home/user",
-      readText: async (target) => {
+      readText: (target) => {
         reads.push(target);
-        if (target === projectSettings) throw missingProject;
-        if (target === expected) return JSON.stringify({ packages: [], tuiMode: "fullscreen" });
-        throw new Error(`missing fixture: ${target}`);
+        if (target === projectSettings) return Promise.reject(missingProject);
+        if (target === expected)
+          return Promise.resolve(JSON.stringify({ packages: [], tuiMode: "fullscreen" }));
+        return Promise.reject(new Error(`missing fixture: ${target}`));
       },
     });
     const settings = (await checkHarness(options)).checks.find((check) => check.id === "settings");
@@ -194,9 +199,9 @@ test("compatible active host ignores an old or missing PATH launcher automatical
   ]) {
     let launches = 0;
     const { options } = fixture({
-      runCommand: async () => {
+      runCommand: () => {
         launches += 1;
-        return launcher;
+        return Promise.resolve(launcher);
       },
     });
     const report = await checkHarness(options);
@@ -212,7 +217,7 @@ test("compatible active host ignores an old or missing PATH launcher automatical
 test("incompatible active host fails despite a correct PATH launcher", async () => {
   const { options } = fixture({
     runtimeIdentity: { source: "active-host", version: "0.85.1", authoritative: true },
-    runCommand: async () => ({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
+    runCommand: () => Promise.resolve({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
   });
   const report = await checkHarness(options);
   assert.equal(report.status, "fail");
@@ -221,11 +226,12 @@ test("incompatible active host fails despite a correct PATH launcher", async () 
 
 test("local SDK drift is reported separately from a compatible host", async () => {
   const { options } = fixture({
-    readImportedRuntime: async () => ({
-      source: "imported-sdk",
-      version: "0.85.1",
-      authoritative: true,
-    }),
+    readImportedRuntime: () =>
+      Promise.resolve({
+        source: "imported-sdk",
+        version: "0.85.1",
+        authoritative: true,
+      }),
   });
   const report = await checkHarness(options);
   assert.equal(report.checks.find((check) => check.id === "active-host")?.status, "pass");
@@ -235,7 +241,7 @@ test("local SDK drift is reported separately from a compatible host", async () =
 test("full diagnostics make launcher drift advisory", async () => {
   const { options } = fixture({
     mode: "full",
-    runCommand: async () => ({ status: 0, stdout: "0.85.1\n", stderr: "" }),
+    runCommand: () => Promise.resolve({ status: 0, stdout: "0.85.1\n", stderr: "" }),
   });
   const report = await checkHarness(options);
   const launcher = report.checks.find((check) => check.id === "launcher");
@@ -250,7 +256,7 @@ test("malformed host metadata is not guessed from a valid launcher", async () =>
       authoritative: true,
       error: "host metadata malformed",
     },
-    runCommand: async () => ({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
+    runCommand: () => Promise.resolve({ status: 0, stdout: `${PI_SDK_MINIMUM}\n`, stderr: "" }),
   });
   const report = await checkHarness(options);
   assert.equal(report.checks.find((check) => check.id === "active-host")?.status, "fail");
@@ -286,11 +292,12 @@ test("matching launcher evidence cannot impersonate an active host", async () =>
 test("non-authoritative imported SDK evidence cannot pass standalone readiness", async () => {
   const { options } = fixture({
     runtimeIdentity: undefined,
-    readImportedRuntime: async () => ({
-      source: "imported-sdk",
-      version: PI_SDK_MINIMUM,
-      authoritative: false,
-    }),
+    readImportedRuntime: () =>
+      Promise.resolve({
+        source: "imported-sdk",
+        version: PI_SDK_MINIMUM,
+        authoritative: false,
+      }),
   });
   const report = await checkHarness(options);
   assert.equal(report.status, "fail");
@@ -322,7 +329,7 @@ test("a requested unavailable capability fails closed", async () => {
 });
 
 test("full check preserves every capability failure", async () => {
-  const { options } = fixture({ mode: "full", pathExists: async () => false });
+  const { options } = fixture({ mode: "full", pathExists: () => Promise.resolve(false) });
   const report = await checkHarness(options);
 
   assert.equal(report.status, "fail");
@@ -365,22 +372,71 @@ test("subagent readiness accepts only supported fallback roles", async () => {
   ] as const) {
     const { options } = fixture({
       requiredCapabilities: ["subagents"],
-      readText: async (target) => {
+      readText: (target) => {
         if (target === projectSettings) {
-          return JSON.stringify({ packages: [], tuiMode: "inline" });
+          return Promise.resolve(JSON.stringify({ packages: [], tuiMode: "inline" }));
         }
         if (target === path.join(root, "subagents.json")) {
-          return JSON.stringify({ disableDefaultAgents: true, fallbackSubagent });
+          return Promise.resolve(JSON.stringify({ disableDefaultAgents: true, fallbackSubagent }));
         }
         if (target.startsWith(path.join(root, "agents"))) {
-          return "---\nmodel: test/model\nthinking: medium\n---\n";
+          return Promise.resolve("---\nmodel: test/model\nthinking: medium\n---\n");
         }
-        throw new Error(`missing fixture: ${target}`);
+        return Promise.reject(new Error(`missing fixture: ${target}`));
       },
     });
     const report = await checkHarness(options);
 
     assert.equal(report.checks.find((check) => check.id === "subagents")?.status, expected);
+  }
+});
+
+test("subagent readiness overlays chocoPi.subagents from the agent settings on the bundled defaults", async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "check-harness-subagents-"));
+  try {
+    for (const [bundledFallback, configuredFallback, expected] of [
+      ["general", "other", "fail"],
+      ["other", "general", "pass"],
+      ["general", undefined, "pass"],
+    ] as const) {
+      await writeFile(
+        path.join(agentDir, "settings.json"),
+        JSON.stringify({
+          chocoPi:
+            configuredFallback === undefined
+              ? {}
+              : { subagents: { fallbackSubagent: configuredFallback } },
+        }),
+      );
+      const { options } = fixture({
+        agentDir,
+        requiredCapabilities: ["subagents"],
+        readText: (target) =>
+          Promise.resolve().then(() => {
+            if (target === projectSettings) {
+              return JSON.stringify({ packages: [], tuiMode: "inline" });
+            }
+            if (target === path.join(root, "subagents.json")) {
+              return JSON.stringify({
+                disableDefaultAgents: true,
+                fallbackSubagent: bundledFallback,
+              });
+            }
+            if (target.startsWith(path.join(root, "agents"))) {
+              return "---\nmodel: test/model\nthinking: medium\n---\n";
+            }
+            throw new Error(`missing fixture: ${target}`);
+          }),
+      });
+      const report = await checkHarness(options);
+      assert.equal(
+        report.checks.find((check) => check.id === "subagents")?.status,
+        expected,
+        `${bundledFallback} overlaid with ${String(configuredFallback)}`,
+      );
+    }
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
   }
 });
 
@@ -393,15 +449,17 @@ test("subagent readiness requires overridable model and thinking on every role",
   ] as const) {
     const { options } = fixture({
       requiredCapabilities: ["subagents"],
-      readText: async (target) => {
+      readText: (target) => {
         if (target === projectSettings) {
-          return JSON.stringify({ packages: [], tuiMode: "inline" });
+          return Promise.resolve(JSON.stringify({ packages: [], tuiMode: "inline" }));
         }
         if (target === path.join(root, "subagents.json")) {
-          return JSON.stringify({ disableDefaultAgents: true, fallbackSubagent: "general" });
+          return Promise.resolve(
+            JSON.stringify({ disableDefaultAgents: true, fallbackSubagent: "general" }),
+          );
         }
-        if (target.startsWith(path.join(root, "agents"))) return role;
-        throw new Error(`missing fixture: ${target}`);
+        if (target.startsWith(path.join(root, "agents"))) return Promise.resolve(role);
+        return Promise.reject(new Error(`missing fixture: ${target}`));
       },
     });
     const report = await checkHarness(options);
@@ -416,7 +474,7 @@ test("subagent readiness requires overridable model and thinking on every role",
 for (const missing of ["SYSTEM.md", "scripts/checkout-mutation-lease.ts"]) {
   test(`automatic readiness blocks missing ${missing}`, async () => {
     const { options } = fixture({
-      pathExists: async (target) => target !== path.join(root, missing),
+      pathExists: (target) => Promise.resolve(target !== path.join(root, missing)),
     });
     const report = await checkHarness(options);
     assert.equal(report.status, "fail");
@@ -428,7 +486,8 @@ test("optional resources block only when requested", async () => {
   for (const required of [false, true]) {
     const { options } = fixture({
       requiredCapabilities: required ? ["resources"] : [],
-      pathExists: async (target) => target !== path.join(root, "extensions/apex-provider.ts"),
+      pathExists: (target) =>
+        Promise.resolve(target !== path.join(root, "extensions/apex-provider.ts")),
     });
     const report = await checkHarness(options);
     assert.equal(report.status, required ? "fail" : "warn");
@@ -485,7 +544,7 @@ test("importing the harness does not run the CLI with absent or unrelated entry 
 });
 
 test("malformed core settings cannot be downgraded", async () => {
-  const { options } = fixture({ readText: async () => "not-json" });
+  const { options } = fixture({ readText: () => Promise.resolve("not-json") });
   const report = await checkHarness(options);
 
   assert.equal(report.status, "fail");
@@ -558,15 +617,17 @@ test("built-in policy keeps codemode and tool search disabled and MCP enabled", 
   for (const testCase of cases) {
     const { options } = fixture({
       loadedBuiltinExtensions: testCase.loaded,
-      readText: async (target) => {
+      readText: (target) => {
         if (target === projectSettings) {
-          return JSON.stringify({
-            packages: [],
-            tuiMode: "fullscreen",
-            extensions: testCase.extensions,
-          });
+          return Promise.resolve(
+            JSON.stringify({
+              packages: [],
+              tuiMode: "fullscreen",
+              extensions: testCase.extensions,
+            }),
+          );
         }
-        throw new Error(`missing fixture: ${target}`);
+        return Promise.reject(new Error(`missing fixture: ${target}`));
       },
     });
     const report = await checkHarness(options);
@@ -580,14 +641,16 @@ test("built-in policy keeps codemode and tool search disabled and MCP enabled", 
 test("standalone built-in extension check states that no host was observed", async () => {
   const { options } = fixture({
     runtimeIdentity: undefined,
-    readText: async (target) => {
+    readText: (target) => {
       if (target === projectSettings) {
-        return JSON.stringify({
-          packages: [],
-          extensions: ["-builtin:codemode", "-builtin:tool-search"],
-        });
+        return Promise.resolve(
+          JSON.stringify({
+            packages: [],
+            extensions: ["-builtin:codemode", "-builtin:tool-search"],
+          }),
+        );
       }
-      throw new Error(`missing fixture: ${target}`);
+      return Promise.reject(new Error(`missing fixture: ${target}`));
     },
   });
   const report = await checkHarness(options);
@@ -605,8 +668,13 @@ test("active host must register choco-pi tool_search without custom MCP adapters
     const { options } = fixture({
       activeHostTools: tools,
       loadedBuiltinExtensions: [],
-      readText: async () =>
-        JSON.stringify({ packages: [], extensions: ["-builtin:codemode", "-builtin:tool-search"] }),
+      readText: () =>
+        Promise.resolve(
+          JSON.stringify({
+            packages: [],
+            extensions: ["-builtin:codemode", "-builtin:tool-search"],
+          }),
+        ),
     });
     const result = (await checkHarness(options)).checks.find(
       (check) => check.id === "builtin-extensions",

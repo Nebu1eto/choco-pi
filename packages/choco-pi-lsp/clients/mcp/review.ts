@@ -11,6 +11,8 @@ import {
 } from "../package-manager.ts";
 import { safeSpawnAsync } from "../safe-spawn.ts";
 import type { AnalyzeFileOptions, McpAnalyzeResult } from "./analyze.ts";
+import { isMcpAnalyzeResult } from "./analyze-result-schema.ts";
+import type { LspBoundaryValue } from "../runtime-guards.ts";
 
 export function resolveRebuildScript(serverFilePath: string): "build" | "build:dist" {
   return serverFilePath.replace(/\\/g, "/").includes("/dist/") ? "build:dist" : "build";
@@ -62,7 +64,9 @@ export function analyzeFileFresh(
     child.stdout.on("data", (chunk: string) => (stdout += chunk));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => (stderr += chunk));
-    child.on("error", (err) => finish({ error: `failed to fork worker: ${err.message}` }));
+    child.on("error", (err) => {
+      finish({ error: `failed to fork worker: ${err.message}` });
+    });
     child.on("close", (code) => {
       if (code !== 0) {
         finish({
@@ -71,8 +75,12 @@ export function analyzeFileFresh(
         return;
       }
       try {
-        // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-        finish({ result: JSON.parse(stdout) as McpAnalyzeResult });
+        const parsed: LspBoundaryValue = JSON.parse(stdout);
+        finish(
+          isMcpAnalyzeResult(parsed)
+            ? { result: parsed }
+            : { error: `worker produced an unexpected result shape (${stdout.slice(0, 200)})` },
+        );
       } catch {
         finish({
           error: `worker produced invalid JSON (${stderr.trim() || stdout.slice(0, 200)})`,

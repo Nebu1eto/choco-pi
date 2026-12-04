@@ -1,5 +1,6 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import {
   consumeCodexRateLimitResetCredit,
   createCodexRateLimitResetRedeemRequestId,
@@ -29,90 +30,48 @@ export interface UsageTabController {
   render(theme: Theme): string[];
 }
 
+type ResetMessage = { kind: "info" | "error"; text: string };
+
+interface UsageTabSession {
+  readonly ctx: ExtensionContext;
+  readonly options: UsageTabOptions;
+  readonly requestRender: () => void;
+  usageState: UsageState | undefined;
+  usageLoading: boolean;
+  resetLoading: boolean;
+  resetLockedUntilRefresh: boolean;
+  resetRedeemRequestId: string | undefined;
+  resetMessage: ResetMessage | undefined;
+}
+
 export function createUsageTab(
   ctx: ExtensionContext,
   options: UsageTabOptions,
   requestRender: () => void,
 ): UsageTabController {
-  let usageState: UsageState | undefined = options.initialUsage;
-  let usageLoading = false;
-  let resetLoading = false;
-  let resetLockedUntilRefresh = false;
-  let resetRedeemRequestId: string | undefined;
-  let resetMessage: { kind: "info" | "error"; text: string } | undefined;
-
-  const load = (unlockReset = false) => {
-    if (usageLoading) return;
-    usageLoading = true;
-    requestRender();
-    (options.onRefreshUsage ?? (() => fetchCodexUsage(ctx)))()
-      .then((usage) => {
-        usageState = usage;
-        if (unlockReset) {
-          resetLockedUntilRefresh = false;
-          resetRedeemRequestId = undefined;
-          resetMessage = undefined;
-        }
-      })
-      .catch((error) => {
-        usageState = { error: error instanceof Error ? error.message : String(error) };
-      })
-      .finally(() => {
-        usageLoading = false;
-        requestRender();
-      });
-  };
-
-  const consumeReset = () => {
-    if (resetLoading || usageLoading) return;
-    if (resetLockedUntilRefresh) {
-      resetMessage = { kind: "info", text: "Press R to refresh before using another reset." };
-      requestRender();
-      return;
-    }
-    if (!canConsumeResetCredit(usageState)) return;
-    resetLoading = true;
-    resetMessage = undefined;
-    resetRedeemRequestId ??= createCodexRateLimitResetRedeemRequestId();
-    const redeemRequestId = resetRedeemRequestId;
-    requestRender();
-    (options.onConsumeResetCredit ?? ((id) => consumeCodexRateLimitResetCredit(ctx, id)))(
-      redeemRequestId,
-    )
-      .then((result) => {
-        resetMessage = {
-          kind:
-            result.outcome === "reset" || result.outcome === "already_redeemed" ? "info" : "error",
-          text: formatResetConsumeResult(result),
-        };
-        resetLockedUntilRefresh = true;
-        resetRedeemRequestId = undefined;
-        usageState = undefined;
-        load();
-      })
-      .catch((error) => {
-        resetMessage = {
-          kind: "error",
-          text: `${error instanceof Error ? error.message : String(error)} Press Ctrl+R to retry the same reset request, or R to refresh.`,
-        };
-      })
-      .finally(() => {
-        resetLoading = false;
-        requestRender();
-      });
+  const session: UsageTabSession = {
+    ctx,
+    options,
+    requestRender,
+    usageState: options.initialUsage,
+    usageLoading: false,
+    resetLoading: false,
+    resetLockedUntilRefresh: false,
+    resetRedeemRequestId: undefined,
+    resetMessage: undefined,
   };
 
   return {
     ensureLoaded() {
-      if (!usageState) load();
+      if (!session.usageState) loadUsage(session);
     },
     handleInput(data) {
       if (data.toLowerCase() === "r") {
-        if (!resetLoading) load(true);
+        if (!session.resetLoading) loadUsage(session, true);
         return true;
       }
       if (matchesKey(data, "ctrl+r")) {
-        consumeReset();
+        consumeReset(session);
         return true;
       }
       return false;
@@ -120,14 +79,84 @@ export function createUsageTab(
     render(theme) {
       return formatUsageLines(
         theme,
-        usageState,
-        usageLoading,
-        resetLoading,
-        resetLockedUntilRefresh,
-        resetMessage,
+        session.usageState,
+        session.usageLoading,
+        session.resetLoading,
+        session.resetLockedUntilRefresh,
+        session.resetMessage,
       );
     },
   };
+}
+
+function loadUsage(session: UsageTabSession, unlockReset = false): void {
+  if (session.usageLoading) return;
+  session.usageLoading = true;
+  session.requestRender();
+  (session.options.onRefreshUsage ?? (() => fetchCodexUsage(session.ctx)))()
+    .then((usage) => {
+      session.usageState = usage;
+      if (unlockReset) {
+        session.resetLockedUntilRefresh = false;
+        session.resetRedeemRequestId = undefined;
+        session.resetMessage = undefined;
+      }
+    })
+    .catch((cause: unknown) => {
+      session.usageState = { error: errorMessage(cause) };
+    })
+    .finally(() => {
+      session.usageLoading = false;
+      session.requestRender();
+    });
+}
+
+function consumeReset(session: UsageTabSession): void {
+  if (session.resetLoading || session.usageLoading) return;
+  if (session.resetLockedUntilRefresh) {
+    session.resetMessage = { kind: "info", text: "Press R to refresh before using another reset." };
+    session.requestRender();
+    return;
+  }
+  if (!canConsumeResetCredit(session.usageState)) return;
+  session.resetLoading = true;
+  session.resetMessage = undefined;
+  session.resetRedeemRequestId ??= createCodexRateLimitResetRedeemRequestId();
+  const redeemRequestId = session.resetRedeemRequestId;
+  session.requestRender();
+  redeemResetCredit(session, redeemRequestId)
+    .then((result) => {
+      session.resetMessage = resetResultMessage(result);
+      session.resetLockedUntilRefresh = true;
+      session.resetRedeemRequestId = undefined;
+      session.usageState = undefined;
+      loadUsage(session);
+    })
+    .catch((cause: unknown) => {
+      session.resetMessage = {
+        kind: "error",
+        text: `${errorMessage(cause)} Press Ctrl+R to retry the same reset request, or R to refresh.`,
+      };
+    })
+    .finally(() => {
+      session.resetLoading = false;
+      session.requestRender();
+    });
+}
+
+function redeemResetCredit(
+  session: UsageTabSession,
+  redeemRequestId: string,
+): Promise<CodexRateLimitResetConsumeResult> {
+  const consume =
+    session.options.onConsumeResetCredit ??
+    ((id: string) => consumeCodexRateLimitResetCredit(session.ctx, id));
+  return consume(redeemRequestId);
+}
+
+function resetResultMessage(result: CodexRateLimitResetConsumeResult): ResetMessage {
+  const succeeded = result.outcome === "reset" || result.outcome === "already_redeemed";
+  return { kind: succeeded ? "info" : "error", text: formatResetConsumeResult(result) };
 }
 
 function formatUsageLines(

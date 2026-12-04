@@ -32,7 +32,7 @@ export default async function runtimeWritingPrompt(pi: ExtensionAPI): Promise<vo
   const policy = await readPolicy();
 
   pi.on("before_agent_start", (event) => {
-    if (event.systemPrompt.includes(WRITING_POLICY_MARKER)) return;
+    if (event.systemPrompt.includes(WRITING_POLICY_MARKER)) return undefined;
     return { systemPrompt: composeWritingPolicyPrompt(event.systemPrompt, policy) };
   });
 }

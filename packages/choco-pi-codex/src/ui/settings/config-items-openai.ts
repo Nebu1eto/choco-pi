@@ -8,7 +8,29 @@ import {
 } from "../../adapter/activation/config.ts";
 import { type ConfigSetting, projectToggle, setting, toggle } from "./config-items-shared.ts";
 
+type CacheDiagnostics = CodexConversionConfig["openai"]["cacheDiagnostics"];
+
 export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme): ConfigSetting[] {
+  return [
+    ...buildModelBehaviorSettings(config),
+    sectionHeader("transportHeader", "Transport", theme),
+    ...buildTransportSettings(config),
+    sectionHeader("compactionHeader", "Compaction", theme),
+    ...buildCompactionSettings(config),
+    sectionHeader("diagnosticsHeader", "Diagnostics", theme),
+    ...buildDiagnosticsSettings(config),
+  ];
+}
+
+function sectionHeader(id: string, title: string, theme: Theme): ConfigSetting {
+  return setting({
+    id,
+    label: theme.fg("dim", title),
+    currentValue: "",
+  });
+}
+
+function buildModelBehaviorSettings(config: CodexConversionConfig): ConfigSetting[] {
   return [
     setting(
       {
@@ -59,11 +81,11 @@ export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme)
         },
       }),
     ),
-    setting({
-      id: "transportHeader",
-      label: theme.fg("dim", "Transport"),
-      currentValue: "",
-    }),
+  ];
+}
+
+function buildTransportSettings(config: CodexConversionConfig): ConfigSetting[] {
+  return [
     toggle(
       "responsesLite",
       "Proxy Responses Lite",
@@ -82,11 +104,15 @@ export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme)
         openai: { ...current.openai, forceCachedWebSockets: enabled },
       }),
     ),
-    setting({
-      id: "compactionHeader",
-      label: theme.fg("dim", "Compaction"),
-      currentValue: "",
-    }),
+  ];
+}
+
+function retentionLabel(value: number): string {
+  return `${value}k${value === 64 ? " (Codex native)" : ""}`;
+}
+
+function buildCompactionSettings(config: CodexConversionConfig): ConfigSetting[] {
+  return [
     setting(
       {
         id: "responsesCompaction",
@@ -105,10 +131,8 @@ export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme)
       {
         id: "v2UserMessageRetention",
         label: "Preserved user messages",
-        currentValue: `${config.compaction.v2UserMessageRetention}k${config.compaction.v2UserMessageRetention === 64 ? " (Codex native)" : ""}`,
-        values: V2_USER_MESSAGE_RETENTION_OPTIONS.map(
-          (value) => `${value}k${value === 64 ? " (Codex native)" : ""}`,
-        ),
+        currentValue: retentionLabel(config.compaction.v2UserMessageRetention),
+        values: V2_USER_MESSAGE_RETENTION_OPTIONS.map(retentionLabel),
       },
       (value, current) => ({
         ...current,
@@ -118,11 +142,16 @@ export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme)
         },
       }),
     ),
-    setting({
-      id: "diagnosticsHeader",
-      label: theme.fg("dim", "Diagnostics"),
-      currentValue: "",
-    }),
+  ];
+}
+
+function cacheDiagnosticsWithLog(enabled: boolean, previous: CacheDiagnostics): CacheDiagnostics {
+  if (enabled) return "status-and-log";
+  return previous === "off" ? "off" : "status";
+}
+
+function buildDiagnosticsSettings(config: CodexConversionConfig): ConfigSetting[] {
+  return [
     toggle(
       "cacheDiagnosticsStatus",
       "Cache status line",
@@ -143,11 +172,7 @@ export function buildOpenAISettings(config: CodexConversionConfig, theme: Theme)
         ...current,
         openai: {
           ...current.openai,
-          cacheDiagnostics: enabled
-            ? "status-and-log"
-            : current.openai.cacheDiagnostics === "off"
-              ? "off"
-              : "status",
+          cacheDiagnostics: cacheDiagnosticsWithLog(enabled, current.openai.cacheDiagnostics),
         },
       }),
     ),

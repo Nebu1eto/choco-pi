@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -6,11 +5,20 @@ import {
   CredentialResolutionError,
   hasCredentialSource,
   resolveCredential,
+  type CredentialCommandRunner,
+  type CredentialOptions,
 } from "../credential-source.ts";
+import { rejectWith, settle } from "./test-support.ts";
 
-const fake = (value) => async () => ({ stdout: value });
+const fake =
+  (value: string): CredentialCommandRunner =>
+  () =>
+    settle(() => ({ stdout: value }));
 
-function options(configuredValue, environmentValue) {
+function options(
+  configuredValue: string | undefined,
+  environmentValue: string | undefined,
+): CredentialOptions {
   return { provider: "Synthetic", configuredValue, environmentValue };
 }
 
@@ -46,16 +54,17 @@ test("explicit environment sources use only the named variable", async () => {
 
 test("command sources override stale values, remain lazy, and rotate per resolution", async () => {
   let calls = 0;
-  const runCommand = async (command, runOptions) => {
-    calls += 1;
-    assert.equal(command, "/trusted/read synthetic");
-    assert.deepEqual(runOptions.environment, {
-      HOME: "/synthetic/home",
-      PATH: "/usr/bin:/bin",
-      OP_SESSION_my: "synthetic-password-manager-session",
+  const runCommand: CredentialCommandRunner = (command, runOptions) =>
+    settle(() => {
+      calls += 1;
+      assert.equal(command, "/trusted/read synthetic");
+      assert.deepEqual(runOptions.environment, {
+        HOME: "/synthetic/home",
+        PATH: "/usr/bin:/bin",
+        OP_SESSION_my: "synthetic-password-manager-session",
+      });
+      return { stdout: calls === 1 ? "first-value\n" : "second-value\n" };
     });
-    return { stdout: calls === 1 ? "first-value\n" : "second-value\n" };
-  };
   const commandOptions = {
     ...options("!/trusted/read synthetic", "stale-environment-value"),
     runCommand,
@@ -111,12 +120,10 @@ test("command failures are categorized and redact command output", async () => {
     await assert.rejects(
       resolveCredential({
         ...options("!/trusted/read synthetic", "stale-value"),
-        runCommand: async () => {
-          throw failure;
-        },
+        runCommand: () => rejectWith(failure),
       }),
       (err) => {
-        assert.equal(err instanceof CredentialResolutionError, true);
+        assert.ok(err instanceof CredentialResolutionError);
         assert.equal(err.category, category);
         assert.equal(err.message.includes(secret), false);
         assert.equal(err.message.includes("/trusted/read"), false);

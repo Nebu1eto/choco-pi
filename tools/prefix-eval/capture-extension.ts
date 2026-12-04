@@ -2,32 +2,29 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { jsonObjectOf, type JsonData } from "@choco-pi/shared/json";
 import {
   canonicalJson,
   systemText,
   cacheableSegments,
 } from "../../profile/extensions/cache-probe.ts";
-import {
-  isJsonRecord,
-  isString,
-  type RuntimeValue,
-} from "../../profile/extensions/lib/runtime-values.ts";
+import { isString, type RuntimeValue } from "../../profile/extensions/lib/runtime-values.ts";
 import { parseJson } from "./io.ts";
-import type { CaptureRecord, JsonValue } from "./types.ts";
+import type { CaptureRecord } from "./types.ts";
 
-export function hashCanonicalJson(value: JsonValue): string {
+export function hashCanonicalJson(value: JsonData): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-function requestPayload(value: RuntimeValue): JsonValue {
+function requestPayload(value: RuntimeValue): JsonData {
   return parseJson(JSON.stringify(value));
 }
 
-function captureRecord(payload: JsonValue, requestIndex: number): CaptureRecord {
-  const request = isJsonRecord(payload) ? payload : {};
+function captureRecord(payload: JsonData, requestIndex: number): CaptureRecord {
+  const request = jsonObjectOf(payload) ?? {};
   const model = isString(request.model) ? request.model : "unknown";
   const tools = Array.isArray(request.tools) ? request.tools : [];
-  let messages: JsonValue[] = [];
+  let messages: JsonData[] = [];
   if (Array.isArray(request.messages)) messages = request.messages;
   else if (Array.isArray(request.input)) messages = request.input;
   const system = systemText(payload);

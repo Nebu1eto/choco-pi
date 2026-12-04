@@ -1,7 +1,8 @@
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type IconMode, normalizeIconMode } from "../icons.ts";
 import { isBigInt, isBoolean, isString } from "../runtime-values.ts";
 import { normalizeWorkingLineMessages } from "../working-line.ts";
-import { configPath, defaultConfig } from "./defaults.ts";
+import { defaultConfig } from "./defaults.ts";
 import {
   type ConfigRecord,
   isExtensionStatusPlacement,
@@ -26,6 +27,7 @@ import {
 } from "./storage.ts";
 import {
   type ColorSourcesConfig,
+  type ComponentsConfig,
   type ContextStyle,
   type ContextThresholds,
   type EditorBorderColorMode,
@@ -33,6 +35,7 @@ import {
   type EditorStyle,
   type ExtensionStatusColorMode,
   type ExtensionStatusPlacement,
+  type FeatureAction,
   type FooterComponentConfig,
   type FooterSegmentsConfig,
   type GitBranchConfig,
@@ -48,9 +51,14 @@ import {
   type SelectorBordersComponentConfig,
   type SeparatorStyle,
   type StarshipFooterStyleConfig,
+  type StarshipFooterStylePatch,
+  type SwitchableFeature,
   type UiFeaturesConfig,
   type UserMessagesComponentConfig,
+  type WorkingLineComponentConfig,
   type WorkingLineComponentPatch,
+  type WorkingLineMessagesConfig,
+  type WorkingLineSegmentsConfig,
 } from "./types.ts";
 function applyEditorComponentPatch(
   component: EditorComponentConfig,
@@ -91,11 +99,13 @@ export function saveEditorComponentPatch(
       | "paddingRows"
     >
   >,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
-    (components) => applyEditorComponentPatch(components.editor, patch),
-    path,
+    (components) => {
+      applyEditorComponentPatch(components.editor, patch);
+    },
+    agentDir,
     patch.style !== undefined ? deleteLegacyEditorCopyFriendly : undefined,
     patch.style !== undefined ? "editor" : undefined,
   );
@@ -103,22 +113,22 @@ export function saveEditorComponentPatch(
 
 export function savePolishedEditorStylePatch(
   patch: Partial<PolishedEditorStyleConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     const style = components.editor.styles.opencode;
     if (patch.metadataFormat !== undefined) style.metadataFormat = patch.metadataFormat;
-  }, path);
+  }, agentDir);
 }
 
 export function savePolishedCopyFriendlyEditorStylePatch(
   patch: Partial<PolishedCopyFriendlyEditorStyleConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     const style = components.editor.styles["opencode-copy-friendly"];
     if (patch.metadataFormat !== undefined) style.metadataFormat = patch.metadataFormat;
-  }, path);
+  }, agentDir);
 }
 
 function applyMinimalistStylePatch(
@@ -139,20 +149,19 @@ function applyMinimalistStylePatch(
 
 export function saveMinimalistEditorStylePatch(
   patch: Partial<MinimalistEditorStyleConfig>,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveComponentsMutation(
-    (components) => applyMinimalistStylePatch(components.editor.styles.minimalist, patch),
-    path,
-  );
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveComponentsMutation((components) => {
+    applyMinimalistStylePatch(components.editor.styles.minimalist, patch);
+  }, agentDir);
 }
 
 export function saveUserMessagesComponentPatch(
   patch: Partial<
     Pick<UserMessagesComponentConfig, "enabled" | "style" | "colorSource" | "paddingRows">
   >,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
     (components) => {
       const component = components.userMessages;
@@ -161,41 +170,103 @@ export function saveUserMessagesComponentPatch(
       if (patch.colorSource !== undefined) component.colorSource = patch.colorSource;
       if (patch.paddingRows !== undefined) component.paddingRows = patch.paddingRows;
     },
-    path,
+    agentDir,
     patch.style !== undefined ? deleteLegacyMessageCopyFriendly : undefined,
     patch.style !== undefined ? "userMessages" : undefined,
   );
 }
 
+export function featureEnabled(components: ComponentsConfig, feature: SwitchableFeature): boolean {
+  if (feature === "editor") return components.editor.enabled;
+  if (feature === "viewportIndicators") return components.editor.viewportIndicators;
+  if (feature === "userMessages") return components.userMessages.enabled;
+  return components.footer.style === "starship";
+}
+
+function setFeatureEnabled(
+  components: ComponentsConfig,
+  feature: SwitchableFeature,
+  enabled: boolean,
+): void {
+  switch (feature) {
+    case "editor":
+      components.editor.enabled = enabled;
+      return;
+    case "viewportIndicators":
+      components.editor.viewportIndicators = enabled;
+      return;
+    case "userMessages":
+      components.userMessages.enabled = enabled;
+      return;
+    case "footer":
+      components.footer.style = enabled ? "starship" : "native";
+  }
+}
+
+export function saveFeatureState(
+  feature: SwitchableFeature,
+  action: FeatureAction,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  const restylesFooter = feature === "footer";
+  return saveComponentsMutation(
+    (components) => {
+      const current = featureEnabled(components, feature);
+      setFeatureEnabled(components, feature, action === "toggle" ? !current : action === "enable");
+    },
+    agentDir,
+    restylesFooter ? deleteLegacyFooterEnabled : undefined,
+    restylesFooter ? "footer" : undefined,
+  );
+}
+
+function applyWorkingLineSettings(
+  component: WorkingLineComponentConfig,
+  patch: WorkingLineComponentPatch,
+): void {
+  if (patch.enabled !== undefined) component.enabled = patch.enabled;
+  if (patch.turnSummary !== undefined) component.turnSummary = patch.turnSummary;
+  if (patch.spinner !== undefined) component.spinner = patch.spinner;
+  if (patch.spinnerIntervalMs !== undefined) component.spinnerIntervalMs = patch.spinnerIntervalMs;
+  if (patch.animateSpinnerColor !== undefined) {
+    component.animateSpinnerColor = patch.animateSpinnerColor;
+  }
+  if (patch.textIntervalMs !== undefined) component.textIntervalMs = patch.textIntervalMs;
+  if (patch.textAnimation !== undefined) component.textAnimation = patch.textAnimation;
+  if (patch.colorSource !== undefined) component.colorSource = patch.colorSource;
+}
+
+function applyWorkingLineMessages(
+  messages: WorkingLineMessagesConfig,
+  patch: Partial<WorkingLineMessagesConfig> | undefined,
+): void {
+  if (patch?.custom !== undefined) messages.custom = patch.custom;
+  if (patch?.values !== undefined)
+    messages.values = normalizeWorkingLineMessages([...patch.values]);
+}
+
+function applyWorkingLineSegments(
+  segments: WorkingLineSegmentsConfig,
+  patch: Partial<WorkingLineSegmentsConfig> | undefined,
+): void {
+  if (patch?.tool !== undefined) segments.tool = patch.tool;
+  if (patch?.elapsed !== undefined) segments.elapsed = patch.elapsed;
+  if (patch?.thought !== undefined) segments.thought = patch.thought;
+  if (patch?.tokens !== undefined) segments.tokens = patch.tokens;
+}
+
 export function saveWorkingLineComponentPatch(
   patch: WorkingLineComponentPatch,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
     (components) => {
       const component = components.workingLine;
-      if (patch.enabled !== undefined) component.enabled = patch.enabled;
-      if (patch.turnSummary !== undefined) component.turnSummary = patch.turnSummary;
-      if (patch.spinner !== undefined) component.spinner = patch.spinner;
-      if (patch.spinnerIntervalMs !== undefined)
-        component.spinnerIntervalMs = patch.spinnerIntervalMs;
-      if (patch.animateSpinnerColor !== undefined)
-        component.animateSpinnerColor = patch.animateSpinnerColor;
-      if (patch.textIntervalMs !== undefined) component.textIntervalMs = patch.textIntervalMs;
-      if (patch.textAnimation !== undefined) component.textAnimation = patch.textAnimation;
-      if (patch.colorSource !== undefined) component.colorSource = patch.colorSource;
-      if (patch.messages?.custom !== undefined) component.messages.custom = patch.messages.custom;
-      if (patch.messages?.values !== undefined) {
-        component.messages.values = normalizeWorkingLineMessages([...patch.messages.values]);
-      }
-      if (patch.segments?.tool !== undefined) component.segments.tool = patch.segments.tool;
-      if (patch.segments?.elapsed !== undefined)
-        component.segments.elapsed = patch.segments.elapsed;
-      if (patch.segments?.thought !== undefined)
-        component.segments.thought = patch.segments.thought;
-      if (patch.segments?.tokens !== undefined) component.segments.tokens = patch.segments.tokens;
+      applyWorkingLineSettings(component, patch);
+      applyWorkingLineMessages(component.messages, patch.messages);
+      applyWorkingLineSegments(component.segments, patch.segments);
     },
-    path,
+    agentDir,
     (record) => {
       const workingLine = recordValue(recordValue(record.components).workingLine);
       delete workingLine.intervalMs;
@@ -207,8 +278,8 @@ export function saveWorkingLineComponentPatch(
 
 export function saveSelectorBordersComponentPatch(
   patch: Partial<SelectorBordersComponentConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
     (components) => {
       const component = components.selectorBorders;
@@ -216,7 +287,7 @@ export function saveSelectorBordersComponentPatch(
       if (patch.style !== undefined) component.style = patch.style;
       if (patch.colorSource !== undefined) component.colorSource = patch.colorSource;
     },
-    path,
+    agentDir,
     undefined,
     patch.style !== undefined ? "selectorBorders" : undefined,
   );
@@ -224,8 +295,8 @@ export function saveSelectorBordersComponentPatch(
 
 export function saveFooterComponentPatch(
   patch: Partial<Pick<FooterComponentConfig, "style" | "colorSource" | "modelLabel">>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
     (components) => {
       const component = components.footer;
@@ -233,7 +304,7 @@ export function saveFooterComponentPatch(
       if (patch.colorSource !== undefined) component.colorSource = patch.colorSource;
       if (patch.modelLabel !== undefined) component.modelLabel = patch.modelLabel;
     },
-    path,
+    agentDir,
     patch.style !== undefined ? deleteLegacyFooterEnabled : undefined,
     patch.style !== undefined ? "footer" : undefined,
   );
@@ -241,7 +312,7 @@ export function saveFooterComponentPatch(
 
 function applyStarshipStylePatch(
   style: StarshipFooterStyleConfig,
-  patch: Partial<StarshipFooterStyleConfig>,
+  patch: StarshipFooterStylePatch,
 ): void {
   if (patch.format !== undefined) style.format = patch.format;
   if (patch.responsive !== undefined) style.responsive = patch.responsive;
@@ -277,19 +348,18 @@ function applyStarshipStylePatch(
 }
 
 export function saveStarshipFooterStylePatch(
-  patch: Partial<StarshipFooterStyleConfig>,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveComponentsMutation(
-    (components) => applyStarshipStylePatch(components.footer.styles.starship, patch),
-    path,
-  );
+  patch: StarshipFooterStylePatch,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveComponentsMutation((components) => {
+    applyStarshipStylePatch(components.footer.styles.starship, patch);
+  }, agentDir);
 }
 
 export function saveColorSourcesPatch(
   patch: Partial<ColorSourcesConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   const valid = validColorSourceEntries(patch);
   return saveComponentsMutation((components) => {
     if (valid.starship !== undefined) components.footer.colorSource = valid.starship;
@@ -300,13 +370,13 @@ export function saveColorSourcesPatch(
     if (valid.userMessages !== undefined) {
       components.userMessages.colorSource = valid.userMessages;
     }
-  }, path);
+  }, agentDir);
 }
 
 export function saveUiFeaturesPatch(
   patch: Partial<UiFeaturesConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   const valid = validUiFeatureEntries(patch);
   return saveComponentsMutation(
     (components) => {
@@ -322,7 +392,7 @@ export function saveUiFeaturesPatch(
         components.editor.viewportIndicators = valid.viewportIndicators;
       }
     },
-    path,
+    agentDir,
     valid.statusLine !== undefined ? deleteLegacyFooterEnabled : undefined,
     valid.statusLine !== undefined ? "footer" : undefined,
   );
@@ -330,56 +400,61 @@ export function saveUiFeaturesPatch(
 
 export function saveFooterSegmentsPatch(
   patch: Partial<FooterSegmentsConfig>,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveStarshipFooterStylePatch(
-    // SAFETY: the config parser has validated the value or constructed it from the named canonical key set.
-    { segments: validFooterSegmentEntries(patch) as FooterSegmentsConfig },
-    path,
-  );
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveStarshipFooterStylePatch({ segments: validFooterSegmentEntries(patch) }, agentDir);
 }
 
-export function saveFooterFormatPatch(value: string, path = configPath): PolishedTuiConfig {
-  return saveStarshipFooterStylePatch({ format: isString(value) ? value : "" }, path);
+export function saveFooterFormatPatch(
+  value: string,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveStarshipFooterStylePatch({ format: isString(value) ? value : "" }, agentDir);
 }
 
 export function saveResponsiveFooterPatch(
   patch: Partial<
     Pick<PolishedTuiConfig, "responsiveFooter" | "compactFooterFormat" | "compactFooterMaxLines">
   >,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   const canonical: Partial<StarshipFooterStyleConfig> = {};
   if (isBoolean(patch.responsiveFooter)) canonical.responsive = patch.responsiveFooter;
   if (isString(patch.compactFooterFormat)) canonical.compactFormat = patch.compactFooterFormat;
   if (patch.compactFooterMaxLines !== undefined) {
     canonical.compactMaxLines = parseCompactFooterMaxLines(patch.compactFooterMaxLines);
   }
-  return saveStarshipFooterStylePatch(canonical, path);
+  return saveStarshipFooterStylePatch(canonical, agentDir);
 }
 
-export function saveIconsModePatch(mode: IconMode, path = configPath): PolishedTuiConfig {
-  return mutateConfig(path, (record) => {
+export function saveIconsModePatch(
+  mode: IconMode,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return mutateConfig(agentDir, (record) => {
     const existing = isRecord(record.icons) ? { ...record.icons } : {};
     record.icons = { ...existing, mode: normalizeIconMode(mode) };
   });
 }
 
-export function saveContextStylePatch(style: ContextStyle, path = configPath): PolishedTuiConfig {
-  return saveStarshipFooterStylePatch({ contextStyle: parseContextStyle(style) }, path);
+export function saveContextStylePatch(
+  style: ContextStyle,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveStarshipFooterStylePatch({ contextStyle: parseContextStyle(style) }, agentDir);
 }
 
 export function saveSeparatorPatch(
   separator: SeparatorStyle,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveStarshipFooterStylePatch({ separator: parseSeparatorStyle(separator) }, path);
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveStarshipFooterStylePatch({ separator: parseSeparatorStyle(separator) }, agentDir);
 }
 
 export function saveContextThresholdsPatch(
   thresholds: Partial<ContextThresholds>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   if (isBigInt(thresholds.warning) || isBigInt(thresholds.error)) {
     throw new TypeError("Context thresholds must be JSON-serializable numbers");
   }
@@ -392,66 +467,69 @@ export function saveContextThresholdsPatch(
       ...components.footer.styles.starship.contextThresholds,
       ...thresholds,
     };
-  }, path);
+  }, agentDir);
 }
 
 export function savePathDisplayPatch(
   patch: Partial<PathDisplayConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     components.footer.styles.starship.pathDisplay = {
       ...components.footer.styles.starship.pathDisplay,
       ...patch,
     };
-  }, path);
+  }, agentDir);
 }
 
 export function saveGitBranchPatch(
   patch: Partial<GitBranchConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     components.footer.styles.starship.gitBranch = {
       ...components.footer.styles.starship.gitBranch,
       ...patch,
     };
-  }, path);
+  }, agentDir);
 }
 
 export function saveEditorModelLabel(
   value: ModelLabelSource,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     const normalized = parseEditorModelLabel(value);
     components.editor.modelLabel = normalized;
     components.footer.modelLabel = normalized;
-  }, path);
+  }, agentDir);
 }
 
-export function saveEditorStyle(value: EditorStyle, path = configPath): PolishedTuiConfig {
-  return saveEditorComponentPatch({ style: parseEditorStyle(value) }, path);
+export function saveEditorStyle(
+  value: EditorStyle,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveEditorComponentPatch({ style: parseEditorStyle(value) }, agentDir);
 }
 
 export function saveMinimalistPatch(
   patch: Partial<MinimalistConfig>,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveMinimalistEditorStylePatch(patch, path);
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveMinimalistEditorStylePatch(patch, agentDir);
 }
 
 export function saveEditorBorderColorMode(
   value: EditorBorderColorMode,
-  path = configPath,
-): PolishedTuiConfig {
-  return saveEditorComponentPatch({ borderColorMode: parseEditorBorderColorMode(value) }, path);
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
+  return saveEditorComponentPatch({ borderColorMode: parseEditorBorderColorMode(value) }, agentDir);
 }
 
 export function saveGitCommitPatch(
   patch: Partial<Pick<GitCommitConfig, "onlyDetached" | "showTag">>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   const valid: Partial<GitCommitConfig> = {};
   if (isBoolean(patch.onlyDetached)) valid.onlyDetached = patch.onlyDetached;
   if (isBoolean(patch.showTag)) valid.showTag = patch.showTag;
@@ -460,13 +538,13 @@ export function saveGitCommitPatch(
       ...components.footer.styles.starship.gitCommit,
       ...valid,
     };
-  }, path);
+  }, agentDir);
 }
 
 export function saveGitMetricsPatch(
   patch: Partial<GitMetricsConfig>,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   const valid: Partial<GitMetricsConfig> = {};
   if (isBoolean(patch.onlyNonzero)) valid.onlyNonzero = patch.onlyNonzero;
   if (isBoolean(patch.ignoreSubmodules)) valid.ignoreSubmodules = patch.ignoreSubmodules;
@@ -475,26 +553,26 @@ export function saveGitMetricsPatch(
       ...components.footer.styles.starship.gitMetrics,
       ...valid,
     };
-  }, path);
+  }, agentDir);
 }
 
 export function saveExtensionStatusDefaultPlacement(
   placement: ExtensionStatusPlacement,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     components.footer.styles.starship.extensionStatuses.defaultPlacement =
       isExtensionStatusPlacement(placement)
         ? placement
         : defaultConfig.extensionStatuses.defaultPlacement;
-  }, path);
+  }, agentDir);
 }
 
 export function saveExtensionStatusPlacement(
   key: string,
   placement: ExtensionStatusPlacement,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     Object.defineProperty(components.footer.styles.starship.extensionStatuses.placements, key, {
       value: placement,
@@ -502,16 +580,21 @@ export function saveExtensionStatusPlacement(
       configurable: true,
       writable: true,
     });
-  }, path);
+  }, agentDir);
 }
 
-export function clearExtensionStatusPlacement(key: string, path = configPath): PolishedTuiConfig {
+export function clearExtensionStatusPlacement(
+  key: string,
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation(
     (components) => {
       delete components.footer.styles.starship.extensionStatuses.placements[key];
     },
-    path,
-    (record) => deleteRawExtensionStatusPlacement(record, key),
+    agentDir,
+    (record) => {
+      deleteRawExtensionStatusPlacement(record, key);
+    },
   );
 }
 
@@ -533,8 +616,8 @@ function deleteRawExtensionStatusPlacement(record: ConfigRecord, key: string): v
 export function saveExtensionStatusColorMode(
   key: string,
   colorMode: ExtensionStatusColorMode,
-  path = configPath,
-): PolishedTuiConfig {
+  agentDir = getAgentDir(),
+): Promise<PolishedTuiConfig> {
   return saveComponentsMutation((components) => {
     Object.defineProperty(components.footer.styles.starship.extensionStatuses.colorModes, key, {
       value: colorMode,
@@ -542,5 +625,5 @@ export function saveExtensionStatusColorMode(
       configurable: true,
       writable: true,
     });
-  }, path);
+  }, agentDir);
 }

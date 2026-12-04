@@ -70,16 +70,16 @@ class ScriptedCodexLane implements Backend {
     this.legality = legality;
     this.failure = failure;
   }
-  async capability(): Promise<CapabilityVerdict> {
+  capability(): Promise<CapabilityVerdict> {
     this.capabilityCalls += 1;
-    return this.verdict;
+    return Promise.resolve(this.verdict);
   }
   isLegalCut(): LegalityVerdict {
     return this.legality;
   }
-  async prepare(): ReturnType<Backend["prepare"]> {
+  prepare(): ReturnType<Backend["prepare"]> {
     this.prepareCalls += 1;
-    return this.failure;
+    return Promise.resolve(this.failure);
   }
 }
 
@@ -167,7 +167,10 @@ async function rig(options: {
       clock: options.clock,
       createTextSummarizer: () => ({
         scope,
-        summarize: async () => assert.fail("a Codex-owned model never prepares on the text lane"),
+        summarize: () =>
+          new Promise(() => {
+            assert.fail("a Codex-owned model never prepares on the text lane");
+          }),
       }),
     },
   );

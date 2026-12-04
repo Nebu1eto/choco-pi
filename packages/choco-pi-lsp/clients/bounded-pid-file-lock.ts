@@ -1,4 +1,4 @@
-import { finite, hasErrorCode } from "./runtime-guards.ts";
+import { finite, hasErrorCode, type LspBoundaryValue } from "./runtime-guards.ts";
 import { compile, obj, str } from "@earendil-works/pi-schema";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -58,7 +58,9 @@ async function releaseQuarantineLock(lockPath: string, token: string): Promise<v
   }
   if (!renamed) return;
   try {
-    const owner = JSON.parse(await fsp.readFile(path.join(quarantined, "owner.json"), "utf8"));
+    const owner: LspBoundaryValue = JSON.parse(
+      await fsp.readFile(path.join(quarantined, "owner.json"), "utf8"),
+    );
     if (isQuarantineLockOwner(owner) && owner.token === token) {
       await fsp.rm(quarantined, { recursive: true, force: true });
     } else {
@@ -87,7 +89,9 @@ async function reclaimQuarantineLock(lockPath: string, staleMs: number): Promise
   }
   let stale = false;
   try {
-    const owner = JSON.parse(await fsp.readFile(path.join(quarantined, "owner.json"), "utf8"));
+    const owner: LspBoundaryValue = JSON.parse(
+      await fsp.readFile(path.join(quarantined, "owner.json"), "utf8"),
+    );
     stale = isQuarantineLockOwner(owner) ? quarantineOwnerIsStale(owner, staleMs) : false;
   } catch {
     try {
@@ -128,7 +132,9 @@ async function tryAcquireQuarantineLock(
     }
     let stale: boolean;
     try {
-      const existing = JSON.parse(await fsp.readFile(path.join(lockPath, "owner.json"), "utf8"));
+      const existing: LspBoundaryValue = JSON.parse(
+        await fsp.readFile(path.join(lockPath, "owner.json"), "utf8"),
+      );
       stale = isQuarantineLockOwner(existing) ? quarantineOwnerIsStale(existing, staleMs) : false;
     } catch {
       try {
@@ -180,6 +186,28 @@ interface BoundedPidFileLockOptions {
   timeoutMessage: string;
 }
 
+function clearedDeadOwnerLock(lockPath: string): boolean {
+  try {
+    const [pidText] = fs.readFileSync(lockPath, "utf8").split(":", 1);
+    if (ownerPidIsLive(Number.parseInt(pidText ?? "", 10))) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (lockError) {
+    return hasErrorCode(lockError) && lockError.code === "ENOENT";
+  }
+}
+
+function giveUpOnContention(
+  options: BoundedPidFileLockOptions &
+    ({ onContention?: "throw" } | { onContention: "skip-log"; logContention: () => void }),
+): null {
+  if (options.onContention === "skip-log") {
+    options.logContention();
+    return null;
+  }
+  throw new Error(options.timeoutMessage);
+}
+
 export function acquireBoundedPidFileLock(
   lockPath: string,
   options: BoundedPidFileLockOptions & { onContention?: "throw" },
@@ -212,22 +240,8 @@ export function acquireBoundedPidFileLock(
       };
     } catch (error) {
       if (!hasErrorCode(error) || error.code !== "EEXIST") throw error;
-      try {
-        const [pidText] = fs.readFileSync(lockPath, "utf8").split(":", 1);
-        if (!ownerPidIsLive(Number.parseInt(pidText ?? "", 10))) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch (lockError) {
-        if (hasErrorCode(lockError) && lockError.code === "ENOENT") continue;
-      }
-      if (Date.now() >= deadline) {
-        if (options.onContention === "skip-log") {
-          options.logContention();
-          return null;
-        }
-        throw new Error(options.timeoutMessage);
-      }
+      if (clearedDeadOwnerLock(lockPath)) continue;
+      if (Date.now() >= deadline) return giveUpOnContention(options);
       Atomics.wait(waitArray, 0, 0, options.retryMs);
     }
   }

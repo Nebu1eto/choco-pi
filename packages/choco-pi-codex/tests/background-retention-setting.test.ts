@@ -113,18 +113,16 @@ async function retainedLetters(retentionTokens: (() => number) | undefined): Pro
   return (await prepareBackground({ retentionTokens })).letters;
 }
 
-async function prepareBackground(
-  options: PrepareOptions,
-): Promise<{ readonly letters: string[]; readonly bodies: string[] }> {
-  const { retentionTokens, customInstructions } = options;
-  const bodies: string[] = [];
+async function fixtureModelRegistry(): Promise<ModelRegistry> {
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor(account),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor(account),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     refreshOnCreate: false,
@@ -138,32 +136,35 @@ async function prepareBackground(
         useResponsesLite: () => false,
       }),
   });
-  const manager = SessionManager.inMemory();
-  for (const message of MESSAGES) manager.appendMessage(message);
-  const sessionId = manager.getSessionId();
-  cleanupSessions.add(sessionId);
-  const ctx: CodexBackgroundContext = {
-    sessionManager: manager,
+  return new ModelRegistry(runtime);
+}
+
+async function seedCanonicalResponse(sessionId: string): Promise<void> {
+  const seeded = await createOpenAICodexProviderStream(
     model,
-    modelRegistry: new ModelRegistry(runtime),
-    cwd: process.cwd(),
-    isProjectTrusted: () => false,
-    ui: { notify: () => {} },
-  };
-  const scope = {
-    provider: model.provider,
-    model: model.id,
-    baseUrl: model.baseUrl,
-    authMode: "oauth",
-    accountScope: codexBackgroundAccountScope(account),
-  };
-  const context: BackendFactoryContext = {
-    ownerKey: codexBackgroundOwnerKey(sessionId),
-    ownerGeneration: 1,
-    providerScope: scope,
-  };
-  const binding: CodexBackgroundBinding = {
-    sessionId,
+    normalizeContext({ messages: MESSAGES }),
+    {
+      apiKey: tokenFor(account),
+      sessionId,
+      transport: "sse",
+      fetch: () => Promise.resolve(response(false)),
+      maxRetries: 0,
+    },
+    { useResponsesLite: () => false },
+  ).result();
+  assert.equal(seeded.stopReason, "stop");
+}
+
+function retentionBinding(
+  ctx: CodexBackgroundContext,
+  scope: BackendFactoryContext["providerScope"],
+  options: {
+    readonly retentionTokens: PrepareOptions["retentionTokens"];
+    readonly bodies: string[];
+  },
+): CodexBackgroundBinding {
+  return {
+    sessionId: ctx.sessionManager.getSessionId(),
     ctx,
     model,
     scope,
@@ -183,30 +184,16 @@ async function prepareBackground(
       currentModel: model,
     },
     fetch: async (_url, init) => {
-      bodies.push(await decodedBody(init?.body));
+      options.bodies.push(await decodedBody(init?.body));
       return response(true);
     },
     onInstalled: () => {},
-    userMessageRetentionTokens: retentionTokens,
+    userMessageRetentionTokens: options.retentionTokens,
   };
-  const seeded = await createOpenAICodexProviderStream(
-    model,
-    normalizeContext({ messages: MESSAGES }),
-    {
-      apiKey: tokenFor(account),
-      sessionId,
-      transport: "sse",
-      fetch: async () => response(false),
-      maxRetries: 0,
-    },
-    { useResponsesLite: () => false },
-  ).result();
-  assert.equal(seeded.stopReason, "stop");
-  const leafId = manager.getLeafId();
-  assert.ok(leafId);
-  const snapshot = buildSnapshot({ ...context, entries: manager.getBranch(), cutEntryId: leafId });
-  const backend = createCapturedCodexBackend(context, binding);
-  const request: Parameters<typeof backend.prepare>[1] = {
+}
+
+function retentionPrepareRequest(customInstructions: string | undefined) {
+  const request = {
     signal: new AbortController().signal,
     candidateId: "retention-candidate",
     budget: {
@@ -217,10 +204,46 @@ async function prepareBackground(
       maxAttempts: 1,
     },
   };
-  const prepared = await backend.prepare(
-    snapshot,
-    customInstructions === undefined ? request : { ...request, customInstructions },
-  );
+  return customInstructions === undefined ? request : { ...request, customInstructions };
+}
+
+async function prepareBackground(
+  options: PrepareOptions,
+): Promise<{ readonly letters: string[]; readonly bodies: string[] }> {
+  const { retentionTokens, customInstructions } = options;
+  const bodies: string[] = [];
+  const modelRegistry = await fixtureModelRegistry();
+  const manager = SessionManager.inMemory();
+  for (const message of MESSAGES) manager.appendMessage(message);
+  const sessionId = manager.getSessionId();
+  cleanupSessions.add(sessionId);
+  const ctx: CodexBackgroundContext = {
+    sessionManager: manager,
+    model,
+    modelRegistry,
+    cwd: process.cwd(),
+    isProjectTrusted: () => false,
+    ui: { notify: () => {} },
+  };
+  const scope = {
+    provider: model.provider,
+    model: model.id,
+    baseUrl: model.baseUrl,
+    authMode: "oauth",
+    accountScope: codexBackgroundAccountScope(account),
+  };
+  const context: BackendFactoryContext = {
+    ownerKey: codexBackgroundOwnerKey(sessionId),
+    ownerGeneration: 1,
+    providerScope: scope,
+  };
+  const binding = retentionBinding(ctx, scope, { retentionTokens, bodies });
+  await seedCanonicalResponse(sessionId);
+  const leafId = manager.getLeafId();
+  assert.ok(leafId);
+  const snapshot = buildSnapshot({ ...context, entries: manager.getBranch(), cutEntryId: leafId });
+  const backend = createCapturedCodexBackend(context, binding);
+  const prepared = await backend.prepare(snapshot, retentionPrepareRequest(customInstructions));
   assert.ok("draft" in prepared, JSON.stringify(prepared));
   assert.ok(isWindow(prepared.details));
   const letters = prepared.details.compactedWindow

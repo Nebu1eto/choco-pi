@@ -10,7 +10,7 @@ export function loadRgFileList(cwd: string): Promise<string[]> {
       { cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
       (error, stdout) => {
         if (error) {
-          reject(error);
+          reject(error instanceof Error ? error : new Error("rg --files failed"));
           return;
         }
         resolve(stdout.split("\0").filter((path) => path.length > 0));
@@ -69,9 +69,9 @@ export class IgnoreAwareFileCache {
         }
         return files;
       },
-      (error: Error) => {
+      (cause: unknown) => {
         if (generation === this.generation) this.pending = undefined;
-        throw error;
+        throw cause;
       },
     );
     this.pending = pending;

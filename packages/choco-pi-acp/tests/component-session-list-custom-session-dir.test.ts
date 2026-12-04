@@ -42,11 +42,13 @@ test("listPiSessions: respects sessionDir from pi settings.json", async () => {
   process.env.PI_CODING_AGENT_DIR = root;
 
   try {
-    const s = listPiSessions().find((x) => x.sessionId === "sess-custom");
+    const s = (await listPiSessions()).find((x) => x.sessionId === "sess-custom");
     assert.ok(s);
     assert.equal(s?.sessionFile, join(customSessionsDir, "s.jsonl"));
   } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = oldEnv;
   }
+
+  return Promise.resolve();
 });

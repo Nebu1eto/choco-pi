@@ -11,7 +11,7 @@ export function applyCodexRequestOptions(
   },
 ): BoundaryValue {
   if (!isObject(payload)) return payload;
-  const text = isObject(payload["text"]!) ? payload["text"]! : {};
+  const text = isObject(payload.text) ? payload.text : {};
   return {
     ...payload,
     ...conditionalProperties(Boolean(options.serviceTier && config.openai.fast), {

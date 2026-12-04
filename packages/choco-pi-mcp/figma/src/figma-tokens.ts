@@ -1,4 +1,4 @@
-import { asFigmaRecord, isStringValue, type FigmaValue } from "./figma-values.ts";
+import { asFigmaRecord, figmaString, isStringValue, type FigmaValue } from "./figma-values.ts";
 
 export interface FigmaTokenMap {
   styles: Record<string, { key?: string; name: string; type?: string; description?: string }>;
@@ -10,11 +10,7 @@ export interface FigmaTokenMap {
   warnings: string[];
 }
 
-export function buildFigmaTokenMap(
-  stylesResponse: FigmaValue,
-  variablesResponse: FigmaValue,
-): FigmaTokenMap {
-  const warnings: string[] = [];
+function collectStyles(stylesResponse: FigmaValue): FigmaTokenMap["styles"] {
   const styles: FigmaTokenMap["styles"] = {};
   for (const style of getNestedArray(stylesResponse, ["meta", "styles"])) {
     const record = asFigmaRecord(style);
@@ -22,40 +18,62 @@ export function buildFigmaTokenMap(
     if (!id) continue;
     styles[id] = {
       key: stringValue(record.key),
-      name: String(record.name ?? id),
+      name: figmaString(record.name ?? id),
       type: stringValue(record.style_type) ?? stringValue(record.styleType),
       description: stringValue(record.description),
     };
   }
+  return styles;
+}
 
-  const variables: FigmaTokenMap["variables"] = {};
+function collectionModes(modes: FigmaValue): Array<{ modeId: string; name: string }> | undefined {
+  if (!Array.isArray(modes)) return undefined;
+  return modes.map((mode) => ({
+    modeId: figmaString(asFigmaRecord(mode).modeId ?? asFigmaRecord(mode).mode_id ?? ""),
+    name: figmaString(asFigmaRecord(mode).name ?? "Mode"),
+  }));
+}
+
+function collectCollections(rawCollections: FigmaValue): FigmaTokenMap["collections"] {
   const collections: FigmaTokenMap["collections"] = {};
-  const meta = asFigmaRecord(asFigmaRecord(variablesResponse).meta ?? variablesResponse);
-  const rawCollections = asFigmaRecord(meta.variableCollections ?? meta.variable_collections);
-  for (const [collectionId, raw] of Object.entries(rawCollections)) {
+  for (const [collectionId, raw] of Object.entries(asFigmaRecord(rawCollections))) {
     const record = asFigmaRecord(raw);
     collections[collectionId] = {
-      name: String(record.name ?? collectionId),
-      modes: Array.isArray(record.modes)
-        ? record.modes.map((mode) => ({
-            modeId: String(asFigmaRecord(mode).modeId ?? asFigmaRecord(mode).mode_id ?? ""),
-            name: String(asFigmaRecord(mode).name ?? "Mode"),
-          }))
-        : undefined,
+      name: figmaString(record.name ?? collectionId),
+      modes: collectionModes(record.modes),
     };
   }
-  const rawVariables = asFigmaRecord(meta.variables);
-  for (const [variableId, raw] of Object.entries(rawVariables)) {
+  return collections;
+}
+
+function collectVariables(
+  rawVariables: FigmaValue,
+  collections: FigmaTokenMap["collections"],
+): FigmaTokenMap["variables"] {
+  const variables: FigmaTokenMap["variables"] = {};
+  for (const [variableId, raw] of Object.entries(asFigmaRecord(rawVariables))) {
     const record = asFigmaRecord(raw);
     const collectionId =
       stringValue(record.variableCollectionId) ?? stringValue(record.variable_collection_id);
     variables[variableId] = {
       key: stringValue(record.key),
-      name: String(record.name ?? variableId),
+      name: figmaString(record.name ?? variableId),
       collectionName: collectionId ? collections[collectionId]?.name : undefined,
       resolvedType: stringValue(record.resolvedType) ?? stringValue(record.resolved_type),
     };
   }
+  return variables;
+}
+
+export function buildFigmaTokenMap(
+  stylesResponse: FigmaValue,
+  variablesResponse: FigmaValue,
+): FigmaTokenMap {
+  const warnings: string[] = [];
+  const styles = collectStyles(stylesResponse);
+  const meta = asFigmaRecord(asFigmaRecord(variablesResponse).meta ?? variablesResponse);
+  const collections = collectCollections(meta.variableCollections ?? meta.variable_collections);
+  const variables = collectVariables(meta.variables, collections);
   if (!Object.keys(styles).length)
     warnings.push("No named styles were available to resolve style IDs.");
   if (!Object.keys(variables).length)

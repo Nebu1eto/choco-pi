@@ -413,33 +413,12 @@ function collectContextData(
   };
 }
 
-export function renderContext(
-  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">,
-  ctx: ExtensionCommandContext,
-  expanded: boolean,
-  colorize: boolean,
-  providerMetrics: ProviderPrefixMetrics | undefined = currentProviderPrefixMetrics(ctx),
-): string {
-  const {
-    window,
-    tools,
-    activeNames,
-    measuredTotal,
-    reserve,
-    categories,
-    total,
-    free,
-    deferred,
-    deferredMcp,
-    activeAgents,
-    catalog,
-    contextFiles,
-    skills,
-  } = collectContextData(pi, ctx, ctx.getSystemPromptOptions(), providerMetrics);
+function contextLegend(data: ContextData, modelId: string, colorize: boolean): string[] {
+  const { window, categories, free, reserve } = data;
   const sidebarWidth = MAX_REPORT_WIDTH - GRID_ROW_WIDTH - LEGEND_GAP;
-  const legend = [
-    truncateText(ctx.model?.id ?? "No model", sidebarWidth),
-    `${formatTokens(total)}/${formatTokens(window)} tokens (${percent(total, window)}${measuredTotal === undefined ? "; estimated" : ""})`,
+  return [
+    truncateText(modelId, sidebarWidth),
+    totalUsageText(data),
     "",
     "Estimated usage by category",
     ...categories.map(
@@ -449,47 +428,52 @@ export function renderContext(
     `${legendMarker("·", colorize)} Free space: ${formatTokens(free)} tokens (${percent(free, window)})`,
     `${legendMarker("B", colorize)} Autocompact buffer: ${formatTokens(reserve)} tokens (${percent(reserve, window)})`,
   ];
-  const grid = usageBar(categories, free, reserve, window, colorize);
-  const lines = [
-    "Context Usage",
-    ...gridAndLegend(grid, legend),
-    "",
-    `Auto-compact window: ${formatTokens(window)} tokens`,
-    `Tools: ${activeNames.size} active · ${deferred.length} deferred`,
+}
+
+function contextSummaryLines(data: ContextData): string[] {
+  const { categories, catalog } = data;
+  return [
+    `Auto-compact window: ${formatTokens(data.window)} tokens`,
+    `Tools: ${data.activeNames.size} active · ${data.deferred.length} deferred`,
     "",
     "MCP tools · /mcp",
     `└ ${countLabel(catalog.servers.length, "server")} · ${countLabel(catalog.total, "tool")} · ${formatTokens(categoryTokens(categories, "MCP tools"))} tokens`,
     "",
     "Custom agents · choco-pi-subagents",
-    `└ ${countLabel(activeAgents.length, "tool")} · ${formatTokens(categoryTokens(categories, "Custom agents"))} tokens`,
+    `└ ${countLabel(data.activeAgents.length, "tool")} · ${formatTokens(categoryTokens(categories, "Custom agents"))} tokens`,
     "",
     "Context files",
-    `└ ${countLabel(contextFiles.length, "file")} · ${formatTokens(categoryTokens(categories, "Context files"))} tokens`,
+    `└ ${countLabel(data.contextFiles.length, "file")} · ${formatTokens(categoryTokens(categories, "Context files"))} tokens`,
     "",
     "Skills",
-    `└ ${countLabel(skills.length, "skill")} · ${formatTokens(categoryTokens(categories, "Skills"))} tokens`,
+    `└ ${countLabel(data.skills.length, "skill")} · ${formatTokens(categoryTokens(categories, "Skills"))} tokens`,
   ];
+}
 
-  if (!expanded) return lines.join("\n");
+function namesOrNone(names: readonly string[]): string {
+  return names.join(", ") || "none";
+}
 
+function expandedContextLines(data: ContextData): string[] {
+  const { tools, activeNames, deferred, deferredMcp, catalog, contextFiles, skills } = data;
   const groupedActive = Map.groupBy(
     tools.filter((tool) => activeNames.has(tool.name)),
     sourceLabel,
   );
-  lines.push("", "Active tools");
+  const lines = ["", "Active tools"];
   for (const [source, sourceTools] of groupedActive)
     lines.push(`- ${source}: ${sourceTools.map((tool) => tool.name).join(", ")}`);
+  const catalogText = catalog.servers.map(
+    (server) =>
+      `${server.name} (${countLabel(server.count, "tool")}, ${formatTokens(server.tokens)} tokens)`,
+  );
+  const otherDeferred = deferred.filter((tool) => !isMcpTool(tool));
   lines.push(
     "",
     "Deferred tools",
-    `- MCP: ${deferredMcp.map((tool) => tool.name).join(", ") || "none"}`,
-  );
-  lines.push(
-    `- MCP catalog: ${catalog.servers.map((server) => `${server.name} (${countLabel(server.count, "tool")}, ${formatTokens(server.tokens)} tokens)`).join(", ") || "none"}`,
-  );
-  const otherDeferred = deferred.filter((tool) => !isMcpTool(tool));
-  lines.push(`- Other: ${otherDeferred.map((tool) => tool.name).join(", ") || "none"}`);
-  lines.push(
+    `- MCP: ${namesOrNone(deferredMcp.map((tool) => tool.name))}`,
+    `- MCP catalog: ${namesOrNone(catalogText)}`,
+    `- Other: ${namesOrNone(otherDeferred.map((tool) => tool.name))}`,
     "",
     "Context files",
     ...(contextFiles.length > 0
@@ -497,12 +481,25 @@ export function renderContext(
           (file) => `- ${file.path} (${formatTokens(estimate(file.content))} tokens)`,
         )
       : ["- none"]),
-  );
-  lines.push(
     "",
     "Skills",
     ...(skills.length > 0 ? skills.map((skill) => `- ${skill.name}`) : ["- none"]),
   );
+  return lines;
+}
+
+export function renderContext(
+  pi: Pick<ExtensionAPI, "getAllTools" | "getActiveTools">,
+  ctx: ExtensionCommandContext,
+  expanded: boolean,
+  colorize: boolean,
+  providerMetrics: ProviderPrefixMetrics | undefined = currentProviderPrefixMetrics(ctx),
+): string {
+  const data = collectContextData(pi, ctx, ctx.getSystemPromptOptions(), providerMetrics);
+  const legend = contextLegend(data, ctx.model?.id ?? "No model", colorize);
+  const grid = usageBar(data.categories, data.free, data.reserve, data.window, colorize);
+  const lines = ["Context Usage", ...gridAndLegend(grid, legend), "", ...contextSummaryLines(data)];
+  if (expanded) lines.push(...expandedContextLines(data));
   return lines.join("\n");
 }
 
@@ -527,6 +524,99 @@ function reportMcpServers(
 
 type ContextReportServer = { name: string; tools: number; tokens: number; state?: string };
 
+type ReportSection = ReportFrame["sections"][number];
+
+function totalUsageText(data: ContextData): string {
+  const estimated = data.measuredTotal === undefined ? "; estimated" : "";
+  return `${formatTokens(data.total)}/${formatTokens(data.window)} tokens (${percent(data.total, data.window)}${estimated})`;
+}
+
+function tokensRow(window: number, label: string, tokens: number, hint?: string): ReportRow {
+  const row: ReportRow = {
+    label,
+    value: `${formatTokens(tokens)} tokens (${percent(tokens, window)})`,
+  };
+  if (hint !== undefined) row.hint = hint;
+  return row;
+}
+
+function usageSection(data: ContextData, model: ExtensionContext["model"]): ReportSection {
+  const { window, categories } = data;
+  return {
+    title: "Usage",
+    rows: [
+      { label: "Model", value: model?.id ?? "No model" },
+      { label: "Total", value: totalUsageText(data) },
+      ...categories.map((category) =>
+        tokensRow(
+          window,
+          category.label,
+          category.tokens,
+          category.estimated ? "estimated" : undefined,
+        ),
+      ),
+      tokensRow(window, "Free space", data.free),
+      tokensRow(window, "Autocompact buffer", data.reserve),
+    ],
+  };
+}
+
+function inventorySection(data: ContextData): ReportSection {
+  const { categories, catalog } = data;
+  return {
+    title: "Inventory",
+    rows: [
+      {
+        label: "Tools",
+        value: `${data.activeNames.size} active · ${data.deferred.length} deferred`,
+      },
+      {
+        label: "MCP tools",
+        value: `${countLabel(catalog.servers.length, "server")} · ${countLabel(catalog.total, "tool")} · ${formatTokens(categoryTokens(categories, "MCP tools"))} tokens`,
+      },
+      {
+        label: "Custom agents",
+        value: `${countLabel(data.activeAgents.length, "tool")} · ${formatTokens(categoryTokens(categories, "Custom agents"))} tokens`,
+      },
+      {
+        label: "Context files",
+        value: `${countLabel(data.contextFiles.length, "file")} · ${formatTokens(categoryTokens(categories, "Context files"))} tokens`,
+      },
+      {
+        label: "Skills",
+        value: `${countLabel(data.skills.length, "skill")} · ${formatTokens(categoryTokens(categories, "Skills"))} tokens`,
+      },
+    ],
+  };
+}
+
+function contextPayload(
+  data: ContextData,
+  model: ExtensionContext["model"],
+  mcpServers: ReturnType<typeof reportMcpServers>,
+): ReportFrame["context"] {
+  const { categories } = data;
+  return {
+    model: modelLabel(model),
+    contextWindow: data.window,
+    measuredTokens: data.measuredTotal ?? null,
+    estimatedTokens: data.categoryTotal,
+    autocompactReserve: data.reserve,
+    categories: categories.map((category) => ({
+      label: category.label,
+      tokens: category.tokens,
+      estimated: category.estimated,
+    })),
+    tools: { active: data.activeNames.size, deferred: data.deferred.length },
+    mcp: { servers: mcpServers },
+    skills: { count: data.skills.length, tokens: categoryTokens(categories, "Skills") },
+    contextFiles: {
+      count: data.contextFiles.length,
+      tokens: categoryTokens(categories, "Context files"),
+    },
+  };
+}
+
 export function buildContextReport(
   pi: ContextInventory,
   ctx: ExtensionContext,
@@ -535,84 +625,17 @@ export function buildContextReport(
   at: Date = new Date(),
 ): ReportFrame {
   const data = collectContextData(pi, ctx, options, providerMetrics);
-  const { window, categories, reserve, free, total, measuredTotal, catalog } = data;
-  const tokensRow = (label: string, tokens: number, hint?: string): ReportRow => {
-    const row: ReportRow = {
-      label,
-      value: `${formatTokens(tokens)} tokens (${percent(tokens, window)})`,
-    };
-    if (hint !== undefined) row.hint = hint;
-    return row;
-  };
-  const skillTokens = categoryTokens(categories, "Skills");
-  const contextFileTokens = categoryTokens(categories, "Context files");
   return {
     schema: REPORT_SCHEMA_VERSION,
     kind: "context",
     at: at.toISOString(),
     sessionId: ctx.sessionManager.getSessionId(),
     title: "Context Usage",
-    sections: [
-      {
-        title: "Usage",
-        rows: [
-          { label: "Model", value: ctx.model?.id ?? "No model" },
-          {
-            label: "Total",
-            value: `${formatTokens(total)}/${formatTokens(window)} tokens (${percent(total, window)}${measuredTotal === undefined ? "; estimated" : ""})`,
-          },
-          ...categories.map((category) =>
-            tokensRow(
-              category.label,
-              category.tokens,
-              category.estimated ? "estimated" : undefined,
-            ),
-          ),
-          tokensRow("Free space", free),
-          tokensRow("Autocompact buffer", reserve),
-        ],
-      },
-      {
-        title: "Inventory",
-        rows: [
-          {
-            label: "Tools",
-            value: `${data.activeNames.size} active · ${data.deferred.length} deferred`,
-          },
-          {
-            label: "MCP tools",
-            value: `${countLabel(catalog.servers.length, "server")} · ${countLabel(catalog.total, "tool")} · ${formatTokens(categoryTokens(categories, "MCP tools"))} tokens`,
-          },
-          {
-            label: "Custom agents",
-            value: `${countLabel(data.activeAgents.length, "tool")} · ${formatTokens(categoryTokens(categories, "Custom agents"))} tokens`,
-          },
-          {
-            label: "Context files",
-            value: `${countLabel(data.contextFiles.length, "file")} · ${formatTokens(contextFileTokens)} tokens`,
-          },
-          {
-            label: "Skills",
-            value: `${countLabel(data.skills.length, "skill")} · ${formatTokens(skillTokens)} tokens`,
-          },
-        ],
-      },
-    ],
-    context: {
-      model: modelLabel(ctx.model),
-      contextWindow: window,
-      measuredTokens: measuredTotal ?? null,
-      estimatedTokens: data.categoryTotal,
-      autocompactReserve: reserve,
-      categories: categories.map((category) => ({
-        label: category.label,
-        tokens: category.tokens,
-        estimated: category.estimated,
-      })),
-      tools: { active: data.activeNames.size, deferred: data.deferred.length },
-      mcp: { servers: reportMcpServers(catalog, pi.getMcpServers?.() ?? []) },
-      skills: { count: data.skills.length, tokens: skillTokens },
-      contextFiles: { count: data.contextFiles.length, tokens: contextFileTokens },
-    },
+    sections: [usageSection(data, ctx.model), inventorySection(data)],
+    context: contextPayload(
+      data,
+      ctx.model,
+      reportMcpServers(data.catalog, pi.getMcpServers?.() ?? []),
+    ),
   };
 }

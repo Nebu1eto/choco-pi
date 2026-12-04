@@ -119,7 +119,9 @@ export function createAnthropicReplayBinder(
     if (!bound.has(sessionId)) return undefined;
     if (options.session.isDisabled(sessionId)) return undefined;
     const rewritten = createReplayRewriteHandler({
-      onDiagnostic: (diagnostic) => options.onDiagnostic(ctx, diagnostic),
+      onDiagnostic: (diagnostic) => {
+        options.onDiagnostic(ctx, diagnostic);
+      },
     })(event, ctx);
     if (rewritten !== undefined) {
       const binding = { sessionId, token: bound.get(sessionId) };

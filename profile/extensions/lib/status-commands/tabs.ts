@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { isString, type RuntimeValue } from "../runtime-values.ts";
 import { STATS_SECTION_ROWS } from "../stats/format.ts";
 
@@ -74,93 +75,143 @@ export function renderTabBody(body: TabBody, width: number): string {
   return isString(body) ? body : body(width);
 }
 
-export function createTabController(options: {
+type TabControllerOptions = {
   load: (id: TextTabId, expanded: boolean, variant: string) => TabLoad;
   paint: (body: TabBody, view: { preserveScroll: boolean }) => void;
   loading: () => string;
   failure: (id: TextTabId, message: string) => string;
   intervalMs?: number;
-}): TabController {
-  const cache = new Map<string, TabBody>();
-  const intervalMs = options.intervalMs ?? USAGE_REFRESH_MS;
-  let active: TextTabId | undefined;
-  let activeExpanded = false;
-  let activeVariant = "";
-  let token = 0;
-  let generation = 0;
-  let timer: ReturnType<typeof setInterval> | undefined;
-  const viewKey = (id: TextTabId, expanded: boolean, variant: string): string =>
-    `${id}:${expanded ? "all" : ""}:${variant}`;
-  const query = (id: TextTabId, expanded: boolean, variant: string, background: boolean): void => {
-    const current = ++token;
-    const currentGeneration = generation;
-    const owns = (): boolean =>
-      current === token &&
-      active === id &&
-      activeExpanded === expanded &&
-      activeVariant === variant;
-    const accept = (body: TabBody, preserveScroll = background): void => {
-      if (currentGeneration !== generation) return;
-      cache.set(viewKey(id, expanded, variant), body);
-      if (owns()) options.paint(body, { preserveScroll });
-    };
-    const fail = (error: RuntimeValue): void => {
-      if (!owns()) return;
-      if (cache.has(viewKey(id, expanded, variant))) return;
-      const message = error instanceof Error ? error.message : String(error);
-      options.paint(options.failure(id, message), {
-        preserveScroll: background,
-      });
-    };
-    try {
-      const body = options.load(id, expanded, variant);
-      if (isString(body)) accept(body);
-      else if ("body" in body) {
-        accept(body.body);
-        void body.refresh
-          .then((render) => {
-            if (currentGeneration !== generation || !owns()) return;
-            accept(render(), true);
-          })
-          .catch(fail);
-      } else if ("then" in body) void body.then(accept).catch(fail);
-      else accept(body);
-    } catch (error) {
-      fail(error);
-    }
+};
+
+type TabCore = {
+  options: TabControllerOptions;
+  cache: Map<string, TabBody>;
+  intervalMs: number;
+  active: TextTabId | undefined;
+  activeExpanded: boolean;
+  activeVariant: string;
+  token: number;
+  generation: number;
+  timer: ReturnType<typeof setInterval> | undefined;
+};
+
+type TabAccept = (body: TabBody, preserveScroll?: boolean) => void;
+
+function viewKey(id: TextTabId, expanded: boolean, variant: string): string {
+  return `${id}:${expanded ? "all" : ""}:${variant}`;
+}
+
+function deliverTabLoad(
+  load: TabLoad,
+  accept: TabAccept,
+  fail: (error: RuntimeValue) => void,
+  stillOwned: () => boolean,
+): void {
+  if (isString(load)) {
+    accept(load);
+    return;
+  }
+  if ("body" in load) {
+    accept(load.body);
+    void load.refresh
+      .then((render) => {
+        if (!stillOwned()) return;
+        accept(render(), true);
+      })
+      .catch(fail);
+    return;
+  }
+  if ("then" in load) {
+    void load.then(accept).catch(fail);
+    return;
+  }
+  accept(load);
+}
+
+function queryTab(
+  core: TabCore,
+  id: TextTabId,
+  expanded: boolean,
+  variant: string,
+  background: boolean,
+): void {
+  const current = ++core.token;
+  const currentGeneration = core.generation;
+  const owns = (): boolean =>
+    current === core.token &&
+    core.active === id &&
+    core.activeExpanded === expanded &&
+    core.activeVariant === variant;
+  const accept: TabAccept = (body, preserveScroll = background) => {
+    if (currentGeneration !== core.generation) return;
+    core.cache.set(viewKey(id, expanded, variant), body);
+    if (owns()) core.options.paint(body, { preserveScroll });
   };
-  const restartTimer = (): void => {
-    if (timer !== undefined) clearInterval(timer);
-    timer = setInterval(() => {
-      if (active !== undefined && AUTO_REFRESH_TABS.has(active))
-        query(active, activeExpanded, activeVariant, true);
-    }, intervalMs);
-    timer.unref?.();
+  const fail = (error: RuntimeValue): void => {
+    if (!owns()) return;
+    if (core.cache.has(viewKey(id, expanded, variant))) return;
+    const message = errorMessage(error);
+    core.options.paint(core.options.failure(id, message), {
+      preserveScroll: background,
+    });
+  };
+  try {
+    deliverTabLoad(
+      core.options.load(id, expanded, variant),
+      accept,
+      fail,
+      () => currentGeneration === core.generation && owns(),
+    );
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function restartTabTimer(core: TabCore): void {
+  if (core.timer !== undefined) clearInterval(core.timer);
+  core.timer = setInterval(() => {
+    if (core.active !== undefined && AUTO_REFRESH_TABS.has(core.active))
+      queryTab(core, core.active, core.activeExpanded, core.activeVariant, true);
+  }, core.intervalMs);
+  core.timer.unref?.();
+}
+
+export function createTabController(options: TabControllerOptions): TabController {
+  const core: TabCore = {
+    options,
+    cache: new Map(),
+    intervalMs: options.intervalMs ?? USAGE_REFRESH_MS,
+    active: undefined,
+    activeExpanded: false,
+    activeVariant: "",
+    token: 0,
+    generation: 0,
+    timer: undefined,
   };
   return {
     activate: (id: TextTabId, expanded = false, variant = "") => {
-      active = id;
-      activeExpanded = expanded;
-      activeVariant = variant;
-      options.paint(cache.get(viewKey(id, expanded, variant)) ?? options.loading(), {
+      core.active = id;
+      core.activeExpanded = expanded;
+      core.activeVariant = variant;
+      options.paint(core.cache.get(viewKey(id, expanded, variant)) ?? options.loading(), {
         preserveScroll: false,
       });
-      restartTimer();
-      query(id, expanded, variant, false);
+      restartTabTimer(core);
+      queryTab(core, id, expanded, variant, false);
     },
     invalidate: () => {
-      cache.clear();
-      generation++;
-      token++;
-      if (active === undefined) return;
+      core.cache.clear();
+      core.generation++;
+      core.token++;
+      if (core.active === undefined) return;
       options.paint(options.loading(), { preserveScroll: true });
-      query(active, activeExpanded, activeVariant, true);
+      queryTab(core, core.active, core.activeExpanded, core.activeVariant, true);
     },
     dispose: () => {
-      if (timer !== undefined) clearInterval(timer);
-      timer = undefined;
-      generation++;
-      token++;
+      if (core.timer !== undefined) clearInterval(core.timer);
+      core.timer = undefined;
+      core.generation++;
+      core.token++;
     },
   };
 }

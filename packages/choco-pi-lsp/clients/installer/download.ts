@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import https from "node:https";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
 export function githubApiAuthHeaders(): Record<string, string> {
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  const token = nonEmpty(process.env.GITHUB_TOKEN) ?? process.env.GH_TOKEN;
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
@@ -28,7 +29,10 @@ export function httpsGet(
           res.statusCode < 400 &&
           res.headers.location
         ) {
-          if (maxRedirects === 0) return reject(new Error("Too many redirects"));
+          if (maxRedirects === 0) {
+            reject(new Error("Too many redirects"));
+            return;
+          }
           const location = res.headers.location;
           const nextHeaders = sameHost(url, location)
             ? headers
@@ -36,15 +40,19 @@ export function httpsGet(
                 const { Authorization: _drop, ...rest } = headers;
                 return rest;
               })();
-          return resolve(httpsGet(location, maxRedirects - 1, nextHeaders));
+          resolve(httpsGet(location, maxRedirects - 1, nextHeaders));
+          return;
         }
         if (res.statusCode !== 200) {
           res.resume();
-          return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          return;
         }
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => resolve(Buffer.concat(chunks)));
+        res.on("end", () => {
+          resolve(Buffer.concat(chunks));
+        });
         res.on("error", reject);
       })
       .on("error", reject);
@@ -64,7 +72,11 @@ export function runCommand(command: string, args: string[], cwd: string): Promis
       resolve(false);
       return;
     }
-    proc.on("exit", (code) => resolve(code === 0));
-    proc.on("error", () => resolve(false));
+    proc.on("exit", (code) => {
+      resolve(code === 0);
+    });
+    proc.on("error", () => {
+      resolve(false);
+    });
   });
 }

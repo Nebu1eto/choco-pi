@@ -10,6 +10,7 @@ import {
   SearchError,
   type SearchProviderFamily,
 } from "../.././index.ts";
+import { settle } from "../test-support.ts";
 
 const TransportSchema = oneOf(["exa-api", "exa-mcp", "kagi-api", "openai-responses"]);
 const ScenarioSchema = obj({
@@ -81,14 +82,15 @@ async function runScenario(scenario: Scenario, index: number): Promise<ScenarioR
   let fetchCalls = 0;
   let fallbackCalls = 0;
 
-  globalThis.fetch = async (input) => {
-    fetchCalls += 1;
-    const url = requestUrl(input);
-    if (!url.includes(expectedUrlParts[scenario.transport])) {
-      throw new Error(`unexpected transport URL: ${url}`);
-    }
-    return new Response("fixture failure", { status: responseStatus });
-  };
+  globalThis.fetch = (input) =>
+    settle(() => {
+      fetchCalls += 1;
+      const url = requestUrl(input);
+      if (!url.includes(expectedUrlParts[scenario.transport])) {
+        throw new Error(`unexpected transport URL: ${url}`);
+      }
+      return new Response("fixture failure", { status: responseStatus });
+    });
 
   registerWebAccessSearchAdapters({ events: eventBus });
   const scope = getSearchScope(eventBus);
@@ -101,9 +103,9 @@ async function runScenario(scenario: Scenario, index: number): Promise<ScenarioR
     billing: "free",
     capabilities: { actions: ["search"] },
     availability: () => ({ status: "available" }),
-    execute: async () => {
+    execute: () => {
       fallbackCalls += 1;
-      return { answer: "fallback", results: [] };
+      return Promise.resolve({ answer: "fallback", results: [] });
     },
   });
 

@@ -50,10 +50,11 @@ test("findAgyBinary honors the env override and then PATH", async () => {
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 
 test("login selects the fingerprinted client pair among several, asking nothing", async () => {
-  const scan = async () => ({
-    clientIds: [FAKE_CLIENT_ID, FAKE_CLIENT_ID_2],
-    clientSecrets: [FAKE_CLIENT_SECRET, FAKE_CLIENT_SECRET_2],
-  });
+  const scan = () =>
+    Promise.resolve({
+      clientIds: [FAKE_CLIENT_ID, FAKE_CLIENT_ID_2],
+      clientSecrets: [FAKE_CLIENT_SECRET, FAKE_CLIENT_SECRET_2],
+    });
   const agyClient = {
     clientIdSha256: sha256(FAKE_CLIENT_ID_2),
     clientSecretSha256: sha256(FAKE_CLIENT_SECRET_2),
@@ -62,7 +63,7 @@ test("login selects the fingerprinted client pair among several, asking nothing"
     env: {},
     discoverFromAgy: true,
     agyClient,
-    findAgyBinary: async () => "/fake/agy",
+    findAgyBinary: () => Promise.resolve("/fake/agy"),
     scanAgyBinary: scan,
   });
   assert.deepEqual(chosen, {
@@ -73,10 +74,11 @@ test("login selects the fingerprinted client pair among several, asking nothing"
 });
 
 test("a binary without the fingerprinted pair fails without falling back to another client", async () => {
-  const scan = async () => ({
-    clientIds: [FAKE_CLIENT_ID, FAKE_CLIENT_ID_2],
-    clientSecrets: [FAKE_CLIENT_SECRET, FAKE_CLIENT_SECRET_2],
-  });
+  const scan = () =>
+    Promise.resolve({
+      clientIds: [FAKE_CLIENT_ID, FAKE_CLIENT_ID_2],
+      clientSecrets: [FAKE_CLIENT_SECRET, FAKE_CLIENT_SECRET_2],
+    });
   for (const agyClient of [
     AGY_CONSUMER_CLIENT,
     { clientIdSha256: sha256(FAKE_CLIENT_ID), clientSecretSha256: sha256("GOCSPX-other") },
@@ -86,7 +88,7 @@ test("a binary without the fingerprinted pair fails without falling back to anot
         env: {},
         discoverFromAgy: true,
         agyClient,
-        findAgyBinary: async () => "/fake/agy",
+        findAgyBinary: () => Promise.resolve("/fake/agy"),
         scanAgyBinary: scan,
       }),
       {

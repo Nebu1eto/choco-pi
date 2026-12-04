@@ -1,11 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import type { DefaultBaseChoice } from "../profile/extensions/lib/changes/git/default-base.ts";
 import type {
   DiffSnapshot,
@@ -13,8 +7,8 @@ import type {
   DiffStoreState,
   FileSummary,
 } from "../profile/extensions/lib/changes/git/model.ts";
-import { registerDiffPane } from "../profile/extensions/diff/ui/controller.ts";
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
+import { loadDiffPane, noticeCommandContext } from "./diff-actions-fakes.ts";
 
 const EDITOR = { CHOCO_PI_ACP_NATIVE_DIFF: "1" };
 const ESC = "\u001b";
@@ -69,14 +63,15 @@ class StateStore implements DiffStore {
     return () => {};
   }
   requestRefresh(): void {}
-  async refreshNow(): Promise<void> {
+  refreshNow(): Promise<void> {
     this.state = this.next;
+    return Promise.resolve();
   }
-  async loadFile(): Promise<never> {
-    throw new Error("not used");
+  loadFile(): Promise<never> {
+    return Promise.reject(new Error("not used"));
   }
-  async loadContext(): Promise<never> {
-    throw new Error("not used");
+  loadContext(): Promise<never> {
+    return Promise.reject(new Error("not used"));
   }
   setSource(): void {}
   setVisible(): void {}
@@ -91,35 +86,20 @@ async function run(
     defaultBranchBase?: (cwd: string) => Promise<DefaultBaseChoice>;
   },
 ): Promise<string[]> {
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  const fakePi = {
-    on: () => {},
-    events: { on: () => () => {}, emit: () => {} },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: () => {},
-  };
   const notices: string[] = [];
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    mode: "rpc",
-    hasUI: true,
-    cwd: "/repo",
-    ui: { notify: (message: string) => notices.push(message) },
-  });
-  registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), {
+  const ctx = noticeCommandContext("/repo", notices, "rpc");
+  const { fixture } = await loadDiffPane({
     createStore: () => new StateStore(options.state ?? hostileState()),
     clock: { now: () => 0, setTimeout: () => 0, clearTimeout: () => {} },
-    prefsIo: { read: async () => undefined, write: async () => {} },
+    prefsIo: { read: () => Promise.resolve(undefined), write: async () => {} },
     agentDir: () => "/agent",
     probe: () => undefined,
     styler: () => plainPaneStyler,
     env: options.env,
-    defaultBranchBase: options.defaultBranchBase ?? (async () => ({ kind: "found", base: "main" })),
+    defaultBranchBase:
+      options.defaultBranchBase ?? (() => Promise.resolve({ kind: "found", base: "main" })),
   });
-  const command = commands.get("diff");
-  assert.ok(command);
-  await command.handler(args, ctx);
+  await fixture.command("diff").handler(args, ctx);
   return notices;
 }
 
@@ -190,8 +170,8 @@ test("in the editor, usage text and default-base failures cannot form Markdown",
   assert.equal(plainUsage, "Usage: /diff width <columns>");
 
   const hostile = `fatal: bad ${ESC}[31m# ref\n[a](http://b) ` + "```" + RLO;
-  const throwing = async (): Promise<DefaultBaseChoice> => {
-    throw new Error(hostile);
+  const throwing = (): Promise<DefaultBaseChoice> => {
+    return Promise.reject(new Error(hostile));
   };
   const [failure] = await run("source branch", { env: EDITOR, defaultBranchBase: throwing });
   assert.equal(
@@ -212,10 +192,11 @@ test("in the editor, usage text and default-base failures cannot form Markdown",
     "a plain terminal gets git's text with its control bytes made visible",
   );
 
-  const none = async (): Promise<DefaultBaseChoice> => ({
-    kind: "none",
-    message: "No base: name one, /diff source branch <base>.",
-  });
+  const none = (): Promise<DefaultBaseChoice> =>
+    Promise.resolve({
+      kind: "none",
+      message: "No base: name one, /diff source branch <base>.",
+    });
   const [noBase] = await run("source branch", { env: EDITOR, defaultBranchBase: none });
   assert.equal(noBase, "No base\\: name one\\, \\/diff source branch \\<base\\>\\.");
 });

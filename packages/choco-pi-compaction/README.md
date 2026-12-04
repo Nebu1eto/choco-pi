@@ -160,7 +160,7 @@ Authorizing loss has two forms:
 - `/compaction-allow-loss`, a command that consents to losing the history of
   the branch's current opaque checkpoint for this session only. It answers
   `Background compaction: loss authorized for checkpoint <id> (this session
-only)`, or `Background compaction: no opaque checkpoint on this branch`, and
+  only)`, or `Background compaction: no opaque checkpoint on this branch`, and
   journals `consent` with the checkpoint id. Consent ends with the session
   registration and does not cover a later checkpoint.
 
@@ -240,17 +240,26 @@ are the same as with the reconciled summarizer alone.
 
 ### Settings
 
-The sidecar is `background-compaction.json`. The first file found wins:
+Settings live in `<agent dir>/settings.json` under `chocoPi.backgroundCompaction`
+and are global only. The first source found wins:
 
-1. `<project>/.pi/extensions/background-compaction.json` (trusted projects only)
-2. `<agent dir>/extensions/background-compaction.json`
+1. `chocoPi.backgroundCompaction` in `<agent dir>/settings.json`
+2. the legacy `<agent dir>/extensions/background-compaction.json`, read only while
+   it has not been moved
 3. the profile's own `profile/extensions/background-compaction.json`
 
-No file means the defaults below, except that the native lanes follow the
+At session start the legacy global file is moved once into
+`chocoPi.backgroundCompaction` and renamed to `background-compaction.json.migrated`;
+an existing section is never overwritten, and a file that is not valid stays in
+place. A project's `.pi/extensions/background-compaction.json` is no longer read:
+a trusted project that still has one gets a one-time notice naming the file and
+the global location.
+
+No source means the defaults below, except that the native lanes follow the
 vendor rows as described for the Preferences row. Unknown keys, wrong types, out-of-range
 values, `hysteresis >= prepareAt`, `maxOutputTokens > maxInputTokens`, or
 `maxQueued < maxConcurrent` disable the feature and show one warning naming the
-file and the problem. Settings are read at session start.
+source and the problem. Settings are read at session start.
 
 | Key                                                     | Default                        | Meaning                                                                                                                                                                                                                           |
 | ------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -268,23 +277,23 @@ file and the problem. Settings are read at session start.
 | `countTokens`                                           | `true`                         | Let a provider token counter, when one is wired for the model, size the prompt instead of the estimate.                                                                                                                           |
 | `minReductionTokens`                                    | `1024`                         | Accepted for forward compatibility; usefulness is decided by each backend.                                                                                                                                                        |
 
-Example that enables only the text backend:
+Example `settings.json` entry that enables only the text backend:
 
 ```json
-{ "enabled": true, "text": true }
+{ "chocoPi": { "backgroundCompaction": { "enabled": true, "text": true } } }
 ```
 
 The Preferences panel's Session → Compaction group has a **Background
 compaction** row (`on` by default) that flips `enabled` in the
-agent directory's sidecar, keeping its other keys, and applies the change to
+`chocoPi.backgroundCompaction` section, keeping its other keys, and applies the change to
 the running session: switching on starts a coordinator, switching off discards
 any prepared candidate before it can be adopted. It refuses to rewrite a file
-that is not valid JSON or fails the schema. The backend switches are derived
+or section that is not valid JSON or fails the schema. The backend switches are derived
 from the vendor rows, not set by hand: `text` is always on, `codexNative`
 follows **OpenAI compaction** = `server-side`, and `anthropicNative` follows
 **Anthropic compaction** = `server-side`. The row writes them with `enabled`,
-and session start rewrites them in an existing global sidecar (a missing one
-stays missing). A trusted project's sidecar still wins.
+and session start rewrites them in an existing section (a missing one
+stays missing).
 
 ### Admission and failure details
 

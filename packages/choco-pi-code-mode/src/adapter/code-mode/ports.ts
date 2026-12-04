@@ -9,8 +9,8 @@ export type { ImageDescribeFallbackPort } from "../../tools/view-image/tool.ts";
 
 /** Policy port determining whether code mode is active and which execution backend to use. */
 export interface CodeModeRuntimePolicy {
-  isActive(ctx: ExtensionContext): boolean;
-  executionKind(ctx: ExtensionContext): CodeModeExecutionKind;
+  isActive(ctx: ExtensionContext | undefined): boolean;
+  executionKind(ctx: ExtensionContext | undefined): CodeModeExecutionKind;
 }
 
 /** Port supplying optional nested Pi tools exposed inside code-mode execution. */

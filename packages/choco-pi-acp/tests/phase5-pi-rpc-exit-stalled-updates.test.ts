@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession } from "../src/acp/session.ts";
 import type { PiRpcExit } from "../src/pi-rpc/process.ts";
 import { FakeAgentSideConnection, FakePiRpcProcess } from "./helpers-fakes.ts";
@@ -50,10 +50,9 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("prompt did not settle after child exit")),
-          1_000,
-        );
+        timer = setTimeout(() => {
+          reject(new Error("prompt did not settle after child exit"));
+        }, 1_000);
       }),
     ]);
   } finally {

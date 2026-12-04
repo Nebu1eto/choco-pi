@@ -12,6 +12,7 @@ import type {
   RunnerDefinition,
   RunnerResult,
 } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import { createAvailabilityChecker, resolveAvailableOrInstall } from "./utils/runner-helpers.ts";
 
 const java = createAvailabilityChecker("java", ".exe", ["-version"]);
@@ -30,33 +31,43 @@ export function _resetSpotbugsCacheForTests(): void {
   scanCache.clear();
 }
 
-function classesSignature(classesDir: string): string {
-  let count = 0;
-  let newest = 0;
+interface ClassFileStats {
+  count: number;
+  newest: number;
+}
+
+async function readDirEntries(dir: string): Promise<fs.Dirent[]> {
+  try {
+    return await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+async function recordClassFile(stats: ClassFileStats, filePath: string): Promise<void> {
+  stats.count++;
+  try {
+    const { mtimeMs } = await fs.promises.stat(filePath);
+    if (mtimeMs > stats.newest) stats.newest = mtimeMs;
+  } catch {}
+}
+
+async function classesSignature(classesDir: string): Promise<string> {
+  const stats: ClassFileStats = { count: 0, newest: 0 };
   const stack = [classesDir];
   while (stack.length > 0) {
     const dir = stack.pop();
     if (!dir) break;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
+    for (const entry of await readDirEntries(dir)) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile() && entry.name.endsWith(".class")) {
-        count++;
-        try {
-          const m = fs.statSync(full).mtimeMs;
-          if (m > newest) newest = m;
-        } catch {}
+        await recordClassFile(stats, full);
       }
     }
   }
-  return `${count}:${newest}`;
+  return `${stats.count}:${stats.newest}`;
 }
 
 function mapCategory(category: string): DefectClass {
@@ -99,60 +110,78 @@ function firstSentence(text: string): string {
   return (dot > 0 ? trimmed.slice(0, dot + 1) : trimmed).slice(0, 300);
 }
 
+interface SpotbugsSourceLocation {
+  filePath: string;
+  line: number;
+}
+
+function primarySourceLocation(body: string): SpotbugsSourceLocation | undefined {
+  let location: SpotbugsSourceLocation | undefined;
+  const slRe = /<SourceLine\b([^>]*?)\/?>/g;
+  let sl: RegExpExecArray | null;
+  while ((sl = slRe.exec(body)) !== null) {
+    const slAttrs = sl[1];
+    const start = attr(slAttrs, "start");
+    const sourcepath = attr(slAttrs, "sourcepath");
+    const sourcefile = attr(slAttrs, "sourcefile");
+    const filePath = nonEmpty(sourcepath) ?? sourcefile;
+    if (!start || !filePath) continue;
+    location = { filePath, line: Number(start) || 1 };
+    if (attr(slAttrs, "primary") === "true") break;
+  }
+  return location;
+}
+
+const MESSAGE_PATTERNS = {
+  LongMessage: /<LongMessage>([\s\S]*?)<\/LongMessage>/,
+  ShortMessage: /<ShortMessage>([\s\S]*?)<\/ShortMessage>/,
+} as const;
+
+function taggedText(body: string, tag: keyof typeof MESSAGE_PATTERNS): string {
+  const match = MESSAGE_PATTERNS[tag].exec(body);
+  return match ? decodeXmlEntities(match[1].trim()) : "";
+}
+
+function spotbugsDiagnostic(
+  headAttrs: string,
+  body: string,
+  location: SpotbugsSourceLocation,
+  index: number,
+): Diagnostic {
+  const type = nonEmpty(attr(headAttrs, "type")) ?? "SPOTBUGS";
+  const priority = nonEmpty(attr(headAttrs, "priority")) ?? "2";
+  const category = nonEmpty(attr(headAttrs, "category")) ?? "CORRECTNESS";
+  const longMsg = taggedText(body, "LongMessage");
+  const message = taggedText(body, "ShortMessage") || longMsg || type;
+  const fixSuggestion = longMsg ? firstSentence(longMsg) : undefined;
+  return {
+    id: `spotbugs:${type}:${path.basename(location.filePath)}:${location.line}:${index}`,
+    message: `[${type}] ${message}`,
+    filePath: location.filePath,
+    line: location.line,
+    column: 1,
+    severity: mapSeverity(priority),
+    semantic: "warning",
+    tool: "spotbugs",
+    rule: type,
+    defectClass: mapCategory(category),
+    fixable: false,
+    autoFixAvailable: false,
+    fixKind: fixSuggestion ? "suggestion" : undefined,
+    fixSuggestion,
+  };
+}
+
 export function parseSpotbugsXml(raw: string): Diagnostic[] {
   const xml = raw.length > MAX_XML_BYTES ? raw.slice(0, MAX_XML_BYTES) : raw;
   const diagnostics: Diagnostic[] = [];
   const blockRe = /<BugInstance\b([^>]*)>([\s\S]*?)<\/BugInstance>/g;
   let block: RegExpExecArray | null;
-  let index = 0;
   while ((block = blockRe.exec(xml)) !== null) {
     if (diagnostics.length >= MAX_DIAGNOSTICS) break;
-    const headAttrs = block[1];
-    const body = block[2];
-    const type = attr(headAttrs, "type") || "SPOTBUGS";
-    const priority = attr(headAttrs, "priority") || "2";
-    const category = attr(headAttrs, "category") || "CORRECTNESS";
-
-    let filePath: string | undefined;
-    let line = 1;
-    const slRe = /<SourceLine\b([^>]*?)\/?>/g;
-    let sl: RegExpExecArray | null;
-    while ((sl = slRe.exec(body)) !== null) {
-      const slAttrs = sl[1];
-      const start = attr(slAttrs, "start");
-      const sourcepath = attr(slAttrs, "sourcepath");
-      const sourcefile = attr(slAttrs, "sourcefile");
-      if (!start || !(sourcepath || sourcefile)) continue;
-      filePath = sourcepath || sourcefile;
-      line = Number(start) || 1;
-      if (attr(slAttrs, "primary") === "true") break;
-    }
-    if (!filePath) continue;
-
-    const longMsgMatch = /<LongMessage>([\s\S]*?)<\/LongMessage>/.exec(body);
-    const shortMsgMatch = /<ShortMessage>([\s\S]*?)<\/ShortMessage>/.exec(body);
-    const longMsg = longMsgMatch ? decodeXmlEntities(longMsgMatch[1].trim()) : "";
-    const shortMsg = shortMsgMatch ? decodeXmlEntities(shortMsgMatch[1].trim()) : "";
-    const message = shortMsg || longMsg || type;
-    const fixSuggestion = longMsg ? firstSentence(longMsg) : undefined;
-
-    diagnostics.push({
-      id: `spotbugs:${type}:${path.basename(filePath)}:${line}:${index}`,
-      message: `[${type}] ${message}`,
-      filePath,
-      line,
-      column: 1,
-      severity: mapSeverity(priority),
-      semantic: "warning",
-      tool: "spotbugs",
-      rule: type,
-      defectClass: mapCategory(category),
-      fixable: false,
-      autoFixAvailable: false,
-      fixKind: fixSuggestion ? "suggestion" : undefined,
-      fixSuggestion,
-    });
-    index++;
+    const location = primarySourceLocation(block[2]);
+    if (!location) continue;
+    diagnostics.push(spotbugsDiagnostic(block[1], block[2], location, diagnostics.length));
   }
   return diagnostics;
 }
@@ -164,6 +193,14 @@ function decodeXmlEntities(s: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, "&");
+}
+
+function succeededWithFindings(diagnostics: Diagnostic[]): RunnerResult {
+  return {
+    status: "succeeded",
+    diagnostics,
+    semantic: diagnostics.length > 0 ? "warning" : "none",
+  };
 }
 
 const spotbugsRunner: RunnerDefinition = {
@@ -187,15 +224,9 @@ const spotbugsRunner: RunnerDefinition = {
       return { status: "skipped", diagnostics: [], semantic: "none" };
     }
 
-    const signature = classesSignature(classesDir);
+    const signature = await classesSignature(classesDir);
     const cached = scanCache.get(classesDir);
-    if (cached && cached.signature === signature) {
-      return {
-        status: "succeeded",
-        diagnostics: cached.diagnostics,
-        semantic: cached.diagnostics.length > 0 ? "warning" : "none",
-      };
-    }
+    if (cached?.signature === signature) return succeededWithFindings(cached.diagnostics);
 
     const cmd = await resolveAvailableOrInstall(spotbugs, "spotbugs", cwd);
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
@@ -228,12 +259,7 @@ const spotbugsRunner: RunnerDefinition = {
 
     const diagnostics = parseSpotbugsXml(xml);
     scanCache.set(classesDir, { signature, diagnostics });
-
-    return {
-      status: "succeeded",
-      diagnostics,
-      semantic: diagnostics.length > 0 ? "warning" : "none",
-    };
+    return succeededWithFindings(diagnostics);
   },
 };
 

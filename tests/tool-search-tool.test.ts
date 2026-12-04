@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ToolExposure, ToolNamespace } from "@earendil-works/pi-coding-agent";
-import type { JsonRecord } from "@choco-pi/shared/runtime-values";
+import type { RuntimeRecord } from "@choco-pi/shared/runtime-values";
 import {
   closeToolNames,
   createToolSearchToolDefinition,
@@ -10,15 +10,16 @@ import {
   searchTools,
   type ToolSearchHost,
 } from "../profile/extensions/lib/tool-search-tool.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
+import { defaultExtensionToolContext } from "./helpers/host-fixtures.ts";
+import { makeToolInfo } from "./test-fixtures.ts";
 
 interface CatalogItem {
   name: string;
   description: string;
   exposure?: ToolExposure;
   sourceInfo?: { source: string; path: string };
-  parameters?: JsonRecord;
-  promptGuidelines?: readonly string[];
+  parameters?: RuntimeRecord;
+  promptGuidelines?: string[];
   namespace?: ToolNamespace;
 }
 
@@ -91,26 +92,26 @@ interface FakeHost extends ToolSearchHost {
 function host(active: string[], catalog: readonly CatalogItem[] = CATALOG): FakeHost {
   const state = { active: [...active] };
   const commits: string[][] = [];
-  const fake = {
+  return {
     commits,
     getAllTools: () =>
-      catalog.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        parameters: tool.parameters ?? {},
-        promptGuidelines: tool.promptGuidelines,
-        namespace: tool.namespace,
-        exposure: tool.exposure ?? "direct",
-        sourceInfo: tool.sourceInfo ?? { source: "extension", path: tool.name },
-      })),
+      catalog.map((tool) => {
+        const info = makeToolInfo(tool.name, {
+          description: tool.description,
+          parameters: tool.parameters ?? {},
+          promptGuidelines: tool.promptGuidelines,
+          namespace: tool.namespace,
+          exposure: tool.exposure ?? "direct",
+        });
+        if (tool.sourceInfo) info.sourceInfo = { ...info.sourceInfo, ...tool.sourceInfo };
+        return info;
+      }),
     getActiveTools: () => [...state.active],
     setActiveTools: (names: string[]) => {
-      fake.commits.push([...names]);
+      commits.push([...names]);
       state.active = [...names];
     },
   };
-  // SAFETY: The fixture supplies every host member the search reads.
-  return reinterpretHostValue<FakeHost>(fake);
 }
 
 const CODE_MODE = ["exec", "wait", "tool_search"];
@@ -243,7 +244,7 @@ test("capability words find session_read", () => {
   assert.ok(names.slice(0, 3).includes("session_read"), names.join(", "));
 });
 
-test("tool_search definition sets exposure model-only and reachesTools all", async () => {
+test("tool_search definition sets exposure model-only and reachesTools all", () => {
   const fake = host(NORMAL);
   const def = createToolSearchToolDefinition({ host: fake });
   assert.equal(def.exposure, "model-only");
@@ -343,7 +344,7 @@ test("BM25 indexes recursive $ref parameter schemas, namespace metadata, and CJK
     { query: "work item", namespace: "issues" },
     undefined,
     undefined,
-    reinterpretHostValue<Parameters<typeof def.execute>[4]>({}),
+    defaultExtensionToolContext(),
   );
   assert.equal(execResult.details.tools[0]?.name, "mcp__tracker__create_ticket");
   assert.deepEqual(execResult.details.loaded, []);

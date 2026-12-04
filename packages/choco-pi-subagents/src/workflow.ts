@@ -139,7 +139,7 @@ export type WorkflowRunnerContext = {
 export type WorkflowStepRunner = {
   providerKey?(step: WorkflowStepDefinition): string | undefined;
   isProviderAvailable?(providerKey: string): boolean;
-  refreshProvider?(providerKey: string): Promise<void>;
+  refreshProvider?: (providerKey: string) => Promise<void>;
   unavailableMessage?(providerKey: string): string;
   run(
     step: WorkflowStepDefinition,
@@ -220,12 +220,14 @@ function ancestorsOf(id: string, byId: Map<string, WorkflowStepDefinition>): Set
   return ancestors;
 }
 
-export function validateWorkflowDefinition(
-  input: WorkflowBoundaryValue,
+type StepsById = Map<string, WorkflowStepDefinition>;
+type TemplateReference = ReturnType<typeof templateReferences>[number];
+
+function resolveStepTypes(
+  definition: WorkflowDefinition,
   resolveType: WorkflowTypeResolver,
-): WorkflowDefinition {
-  const definition = parseWorkflowDefinition(input);
-  const byId = new Map<string, WorkflowStepDefinition>();
+): StepsById {
+  const byId: StepsById = new Map();
   for (const step of definition.steps) {
     if (byId.has(step.id))
       throw new Error(`Invalid workflow definition: duplicate step id "${step.id}".`);
@@ -239,7 +241,10 @@ export function validateWorkflowDefinition(
     step.needs ??= [];
     byId.set(step.id, step);
   }
+  return byId;
+}
 
+function assertKnownDependencies(definition: WorkflowDefinition, byId: StepsById): void {
   for (const step of definition.steps) {
     for (const dependency of step.needs ?? []) {
       if (!byId.has(dependency)) {
@@ -252,7 +257,9 @@ export function validateWorkflowDefinition(
       }
     }
   }
+}
 
+function dependencyGraph(definition: WorkflowDefinition) {
   const indegree = new Map<string, number>();
   const dependents = new Map<string, string[]>();
   for (const step of definition.steps) {
@@ -263,6 +270,11 @@ export function validateWorkflowDefinition(
       dependents.set(dependency, list);
     }
   }
+  return { indegree, dependents };
+}
+
+function assertAcyclic(definition: WorkflowDefinition): void {
+  const { indegree, dependents } = dependencyGraph(definition);
   const ready = definition.steps
     .filter((step) => indegree.get(step.id) === 0)
     .map((step) => step.id);
@@ -276,34 +288,50 @@ export function validateWorkflowDefinition(
       if (remaining === 0) ready.push(dependent);
     }
   }
-  if (visited !== definition.steps.length) {
-    const cyclic = definition.steps
-      .filter((step) => (indegree.get(step.id) ?? 0) > 0)
-      .map((step) => step.id);
-    throw new Error(`Invalid workflow definition: cycle detected involving ${cyclic.join(", ")}.`);
-  }
+  if (visited === definition.steps.length) return;
+  const cyclic = definition.steps
+    .filter((step) => (indegree.get(step.id) ?? 0) > 0)
+    .map((step) => step.id);
+  throw new Error(`Invalid workflow definition: cycle detected involving ${cyclic.join(", ")}.`);
+}
 
+function referenceProblem(
+  step: WorkflowStepDefinition,
+  reference: TemplateReference,
+  byId: StepsById,
+  ancestors: ReadonlySet<string>,
+): string | undefined {
+  if (reference.field !== "output") {
+    return `step "${step.id}" has unsupported reference "steps.${reference.id}.${reference.field}"; only .output is available.`;
+  }
+  if (!byId.has(reference.id)) {
+    return `step "${step.id}" references unknown step "${reference.id}".`;
+  }
+  if (!ancestors.has(reference.id)) {
+    return `step "${step.id}" references "${reference.id}" but it is not an upstream dependency.`;
+  }
+  return undefined;
+}
+
+function assertUpstreamReferences(definition: WorkflowDefinition, byId: StepsById): void {
   for (const step of definition.steps) {
     const ancestors = ancestorsOf(step.id, byId);
     for (const reference of templateReferences(step.prompt)) {
-      if (reference.field !== "output") {
-        throw new Error(
-          `Invalid workflow definition: step "${step.id}" has unsupported reference "steps.${reference.id}.${reference.field}"; only .output is available.`,
-        );
-      }
-      if (!byId.has(reference.id)) {
-        throw new Error(
-          `Invalid workflow definition: step "${step.id}" references unknown step "${reference.id}".`,
-        );
-      }
-      if (!ancestors.has(reference.id)) {
-        throw new Error(
-          `Invalid workflow definition: step "${step.id}" references "${reference.id}" but it is not an upstream dependency.`,
-        );
-      }
+      const problem = referenceProblem(step, reference, byId, ancestors);
+      if (problem !== undefined) throw new Error(`Invalid workflow definition: ${problem}`);
     }
   }
+}
 
+export function validateWorkflowDefinition(
+  input: WorkflowBoundaryValue,
+  resolveType: WorkflowTypeResolver,
+): WorkflowDefinition {
+  const definition = parseWorkflowDefinition(input);
+  const byId = resolveStepTypes(definition, resolveType);
+  assertKnownDependencies(definition, byId);
+  assertAcyclic(definition);
+  assertUpstreamReferences(definition, byId);
   return definition;
 }
 
@@ -338,6 +366,22 @@ export function keepsOnRestore(status: WorkflowStepStatus): boolean {
 
 const MAX_ARCHIVED_WORKFLOWS = 200;
 
+type ProviderGate =
+  | { kind: "open" }
+  | { kind: "rechecking" }
+  | { kind: "unavailable"; error: string };
+
+function finishedStepError(
+  step: WorkflowStepDefinition,
+  result: WorkflowRunnerResult,
+  status: WorkflowStepStatus,
+  timedOut: boolean,
+): string | undefined {
+  if (timedOut) return `Step timed out after ${step.timeout_ms}ms.`;
+  if (status === "cancelled") return "Step cancelled.";
+  return result.error;
+}
+
 class WorkflowController {
   readonly id: string;
   readonly completion: Promise<WorkflowResult>;
@@ -351,8 +395,8 @@ class WorkflowController {
   private readonly progressWaiters = new Set<(result: WorkflowResult) => void>();
   private resolveCompletion!: (result: WorkflowResult) => void;
   private runningCount = 0;
-  private providerRechecks = new Set<string>();
-  private recheckedProviders = new Set<string>();
+  private readonly providerRechecks = new Set<string>();
+  private readonly recheckedProviders = new Set<string>();
   private sealed: boolean;
   private settled = false;
   private cancelled = false;
@@ -381,32 +425,9 @@ class WorkflowController {
     this.onEvent = onEvent;
     this.sealed = restore?.sealed ?? definition.dynamic !== true;
     const saved = new Map((restore?.steps ?? []).map((step) => [step.id, step]));
-    for (const step of definition.steps) {
-      const prior = saved.get(step.id);
-      if (prior !== undefined && keepsOnRestore(prior.status)) {
-        this.states.set(step.id, { ...prior });
-      } else if (prior?.agentId !== undefined && restore?.adopt.has(step.id) === true) {
-        this.states.set(step.id, { id: step.id, status: "pending", agentId: prior.agentId });
-        this.adoptOnStart.add(step.id);
-      } else {
-        this.states.set(step.id, { id: step.id, status: "pending" });
-      }
-    }
+    for (const step of definition.steps) this.initStepState(step, saved.get(step.id), restore);
     if (restore !== undefined) {
-      const hardError = definition.steps.find(
-        (step) => this.states.get(step.id)?.status === "error" && step.continue_on_error !== true,
-      );
-      if (hardError !== undefined) {
-        this.failFastError = `Step "${hardError.id}" failed: ${this.states.get(hardError.id)?.error ?? "unknown error"}`;
-        for (const step of definition.steps) {
-          const state = this.states.get(step.id)!;
-          if (state.status !== "pending" || this.adoptOnStart.has(step.id)) continue;
-          state.status = "skipped";
-          state.error = this.failFastError;
-          state.completedAt = Date.now();
-          this.emitStep(state);
-        }
-      }
+      this.reapplyRestoredFailure(definition);
     } else {
       this.emit({
         kind: "start",
@@ -418,6 +439,39 @@ class WorkflowController {
     this.completion = new Promise((resolve) => {
       this.resolveCompletion = resolve;
     });
+  }
+
+  private initStepState(
+    step: WorkflowStepDefinition,
+    prior: WorkflowStepResult | undefined,
+    restore: WorkflowRestore | undefined,
+  ): void {
+    if (prior !== undefined && keepsOnRestore(prior.status)) {
+      this.states.set(step.id, { ...prior });
+      return;
+    }
+    if (prior?.agentId !== undefined && restore?.adopt.has(step.id) === true) {
+      this.states.set(step.id, { id: step.id, status: "pending", agentId: prior.agentId });
+      this.adoptOnStart.add(step.id);
+      return;
+    }
+    this.states.set(step.id, { id: step.id, status: "pending" });
+  }
+
+  private reapplyRestoredFailure(definition: WorkflowDefinition): void {
+    const hardError = definition.steps.find(
+      (step) => this.states.get(step.id)?.status === "error" && step.continue_on_error !== true,
+    );
+    if (hardError === undefined) return;
+    this.failFastError = `Step "${hardError.id}" failed: ${this.states.get(hardError.id)?.error ?? "unknown error"}`;
+    for (const step of definition.steps) {
+      const state = this.states.get(step.id)!;
+      if (state.status !== "pending" || this.adoptOnStart.has(step.id)) continue;
+      state.status = "skipped";
+      state.error = this.failFastError;
+      state.completedAt = Date.now();
+      this.emitStep(state);
+    }
   }
 
   start(): void {
@@ -558,49 +612,61 @@ class WorkflowController {
         this.settle(this.cancelled ? "cancelled" : "error");
       return;
     }
+    const providerError = this.launchReadySteps();
+    this.settleWhenIdle(providerError);
+  }
 
+  private isReadyToLaunch(candidate: WorkflowStepDefinition, holding: boolean): boolean {
+    const state = this.states.get(candidate.id)!;
+    return (
+      state.status === "pending" &&
+      (candidate.needs ?? []).every((id) => terminal(this.states.get(id)!.status)) &&
+      !(holding && this.providerRechecks.has(this.runner.providerKey?.(candidate) ?? ""))
+    );
+  }
+
+  private gateProvider(step: WorkflowStepDefinition): ProviderGate {
+    const providerKey = this.runner.providerKey?.(step);
+    if (providerKey === undefined) return { kind: "open" };
+    const rechecked = this.recheckedProviders.delete(providerKey);
+    if (this.runner.isProviderAvailable?.(providerKey) !== false) return { kind: "open" };
+    if (!rechecked && this.runner.refreshProvider !== undefined) {
+      this.recheckProvider(providerKey, this.runner.refreshProvider);
+      return { kind: "rechecking" };
+    }
+    return { kind: "unavailable", error: this.failProviderUnavailable(providerKey) };
+  }
+
+  private launchReadySteps(): string | undefined {
     let providerError: string | undefined;
     while (this.runningCount < this.maxConcurrent) {
       const holding = this.providerRechecks.size > 0;
-      const step = this.definition.steps.find((candidate) => {
-        const state = this.states.get(candidate.id)!;
-        return (
-          state.status === "pending" &&
-          (candidate.needs ?? []).every((id) => terminal(this.states.get(id)!.status)) &&
-          !(holding && this.providerRechecks.has(this.runner.providerKey?.(candidate) ?? ""))
-        );
-      });
-      if (!step) break;
-      const providerKey = this.runner.providerKey?.(step);
-      if (providerKey !== undefined) {
-        const rechecked = this.recheckedProviders.delete(providerKey);
-        if (this.runner.isProviderAvailable?.(providerKey) === false) {
-          if (!rechecked && this.runner.refreshProvider !== undefined) {
-            this.recheckProvider(providerKey, this.runner.refreshProvider);
-            continue;
-          }
-          providerError = this.failProviderUnavailable(providerKey);
-          continue;
-        }
-      }
-      this.launch(step);
-    }
-
-    const hasPending = [...this.states.values()].some((state) => state.status === "pending");
-    if (this.runningCount === 0 && !hasPending) {
-      if (providerError !== undefined && this.settleAfterProviderFail(providerError)) return;
-      if (!this.sealed) {
-        this.status = "waiting";
-        const result = this.snapshot();
-        for (const resolve of this.progressWaiters) resolve(result);
-        this.progressWaiters.clear();
-        return;
-      }
-      const hasErrors = [...this.states.values()].some(
-        (state) => state.status === "error" || state.status === "skipped",
+      const step = this.definition.steps.find((candidate) =>
+        this.isReadyToLaunch(candidate, holding),
       );
-      this.settle(hasErrors ? "completed_with_errors" : "completed");
+      if (!step) break;
+      const gate = this.gateProvider(step);
+      if (gate.kind === "unavailable") providerError = gate.error;
+      if (gate.kind === "open") this.launch(step);
     }
+    return providerError;
+  }
+
+  private settleWhenIdle(providerError: string | undefined): void {
+    const hasPending = [...this.states.values()].some((state) => state.status === "pending");
+    if (this.runningCount !== 0 || hasPending) return;
+    if (providerError !== undefined && this.settleAfterProviderFail(providerError)) return;
+    if (!this.sealed) {
+      this.status = "waiting";
+      const result = this.snapshot();
+      for (const resolve of this.progressWaiters) resolve(result);
+      this.progressWaiters.clear();
+      return;
+    }
+    const hasErrors = [...this.states.values()].some(
+      (state) => state.status === "error" || state.status === "skipped",
+    );
+    this.settle(hasErrors ? "completed_with_errors" : "completed");
   }
 
   private recheckProvider(providerKey: string, refresh: (providerKey: string) => Promise<void>) {
@@ -666,17 +732,20 @@ class WorkflowController {
         ? this.runner.adopt(step, adoptAgentId, prompt, context)
         : this.runner.run(step, prompt, context);
     void run.then(
-      (result) => this.finishStep(step, result, timedOut, timer),
-      (error) =>
+      (result) => {
+        this.finishStep(step, result, timedOut, timer);
+      },
+      (cause: unknown) => {
         this.finishStep(
           step,
           {
             status: controller.signal.aborted ? "cancelled" : "error",
-            error: error instanceof Error ? error.message : String(error),
+            error: cause instanceof Error ? cause.message : String(cause),
           },
           timedOut,
           timer,
-        ),
+        );
+      },
     );
   }
 
@@ -689,46 +758,59 @@ class WorkflowController {
     if (timer) clearTimeout(timer);
     if (this.suspended) return;
     this.stepControllers.delete(step.id);
+    const state = this.recordStepResult(step, result, timedOut);
+    this.runningCount--;
+    this.emitStep(state);
+    if (this.settleAfterStepFailure(step, state)) return;
+    this.pump();
+  }
+
+  private finishedStatus(result: WorkflowRunnerResult, timedOut: boolean): WorkflowStepStatus {
+    if (timedOut) return "error";
+    if (this.cancelled || result.status === "cancelled") return "cancelled";
+    return result.status;
+  }
+
+  private recordStepResult(
+    step: WorkflowStepDefinition,
+    result: WorkflowRunnerResult,
+    timedOut: boolean,
+  ): WorkflowStepResult {
     const state = this.states.get(step.id)!;
     state.agentId ??= result.agentId;
     state.output = result.output;
-    state.status = timedOut
-      ? "error"
-      : this.cancelled || result.status === "cancelled"
-        ? "cancelled"
-        : result.status;
-    state.error = timedOut
-      ? `Step timed out after ${step.timeout_ms}ms.`
-      : state.status === "cancelled"
-        ? "Step cancelled."
-        : result.error;
+    state.status = this.finishedStatus(result, timedOut);
+    state.error = finishedStepError(step, result, state.status, timedOut);
     state.completedAt = Date.now();
-    this.runningCount--;
-    this.emitStep(state);
+    return state;
+  }
 
+  private settleAfterStepFailure(step: WorkflowStepDefinition, state: WorkflowStepResult): boolean {
     const providerAbortError = this.providerAborts.get(step.id);
     this.providerAborts.delete(step.id);
     const providerKey = state.status === "error" ? unavailableProvider(state.error) : undefined;
     if (providerKey !== undefined && !this.cancelled) {
       const error = this.failProviderUnavailable(providerKey);
-      if (step.continue_on_error === true && this.settleAfterProviderFail(error)) return;
+      if (step.continue_on_error === true && this.settleAfterProviderFail(error)) return true;
     }
     const hardError = state.status === "error" && step.continue_on_error !== true;
     if (providerAbortError !== undefined && !hardError && !this.cancelled) {
-      if (this.settleAfterProviderFail(providerAbortError)) return;
-    } else if (hardError && !this.cancelled) {
-      this.failFastError = `Step "${step.id}" failed: ${state.error ?? "unknown error"}`;
-      for (const pending of this.states.values()) {
-        if (pending.status !== "pending") continue;
-        pending.status = "skipped";
-        pending.error = this.failFastError;
-        pending.completedAt = Date.now();
-        this.emitStep(pending);
-      }
-      for (const active of this.stepControllers.values()) active.abort();
+      return this.settleAfterProviderFail(providerAbortError);
     }
+    if (hardError && !this.cancelled) this.failFast(step, state);
+    return false;
+  }
 
-    this.pump();
+  private failFast(step: WorkflowStepDefinition, state: WorkflowStepResult): void {
+    this.failFastError = `Step "${step.id}" failed: ${state.error ?? "unknown error"}`;
+    for (const pending of this.states.values()) {
+      if (pending.status !== "pending") continue;
+      pending.status = "skipped";
+      pending.error = this.failFastError;
+      pending.completedAt = Date.now();
+      this.emitStep(pending);
+    }
+    for (const active of this.stepControllers.values()) active.abort();
   }
 
   private failProviderUnavailable(providerKey: string): string {
@@ -816,7 +898,9 @@ export class WorkflowManager {
   constructor(onComplete?: (result: WorkflowResult) => void, onEvent?: WorkflowEventSink) {
     this.onComplete = onComplete;
     this.onEvent = onEvent;
-    this.cleanupInterval = setInterval(() => this.cleanup(), 60_000);
+    this.cleanupInterval = setInterval(() => {
+      this.cleanup();
+    }, 60_000);
     this.cleanupInterval.unref();
   }
 

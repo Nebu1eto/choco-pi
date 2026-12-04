@@ -67,14 +67,14 @@ function createGate(options: { tools?: string[]; mode?: CodeExplorationGateMode 
 function semanticTool(name: string, result: FakeResult) {
   return {
     name,
-    async execute(
+    execute(
       _id: string,
       _params: GateInput,
       _signal: AbortSignal | undefined,
       _update: undefined,
       _ctx: FakeContext,
     ): Promise<FakeResult> {
-      return result;
+      return Promise.resolve(result);
     },
   };
 }

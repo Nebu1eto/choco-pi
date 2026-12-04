@@ -27,6 +27,7 @@ export {
   type ExtensionStatusColorMode,
   type ExtensionStatusPlacement,
   type ExtensionStatusesConfig,
+  type FeatureAction,
   type FooterComponentConfig,
   type FooterSegmentsConfig,
   type FooterStyle,
@@ -54,6 +55,7 @@ export {
   type SelectorBordersComponentConfig,
   type SeparatorStyle,
   type StarshipFooterStyleConfig,
+  type SwitchableFeature,
   type ToolLabelOverrides,
   type UiFeaturesConfig,
   type UserMessageStyle,
@@ -70,8 +72,9 @@ export {
   CONFIG_FILE_NAME,
   LEGACY_CONFIG_FILE_NAME,
   UPSTREAM_CONFIG_FILE_NAME,
-  configPath,
   defaultConfig,
+  legacyConfigPaths,
+  UI_SETTINGS_SECTION,
 } from "./config/defaults.ts";
 export {
   isExtensionStatusColorMode,
@@ -84,9 +87,10 @@ export {
   hasUnsupportedComponentStyle,
   mergeConfig,
 } from "./config/resolve.ts";
-export { ensureConfigExists, loadConfig } from "./config/storage.ts";
+export { loadConfig, refreshConfig } from "./config/storage.ts";
 export {
   clearExtensionStatusPlacement,
+  featureEnabled,
   saveColorSourcesPatch,
   saveContextStylePatch,
   saveContextThresholdsPatch,
@@ -97,6 +101,7 @@ export {
   saveExtensionStatusColorMode,
   saveExtensionStatusDefaultPlacement,
   saveExtensionStatusPlacement,
+  saveFeatureState,
   saveFooterComponentPatch,
   saveFooterFormatPatch,
   saveFooterSegmentsPatch,

@@ -1,13 +1,5 @@
-import {
-  readdirSync,
-  readFileSync,
-  statSync,
-  openSync,
-  readSync,
-  closeSync,
-  existsSync,
-  realpathSync,
-} from "node:fs";
+import type { Dirent } from "node:fs";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
 import { isBoundaryArray, isBoundaryRecord, isString, parseJsonLine } from "../boundary.ts";
@@ -28,11 +20,10 @@ function getPiAgentDir(): string {
   return resolve(piAgentDir(process.env));
 }
 
-function readSessionDirFromSettings(agentDir: string): string | null {
+async function readSessionDirFromSettings(agentDir: string): Promise<string | null> {
   const settingsPath = join(agentDir, "settings.json");
   try {
-    if (!existsSync(settingsPath)) return null;
-    const raw = readFileSync(settingsPath, "utf8");
+    const raw = await readFile(settingsPath, "utf8");
     const data = parseJsonLine(raw);
     if (!isBoundaryRecord(data)) return null;
 
@@ -45,85 +36,72 @@ function readSessionDirFromSettings(agentDir: string): string | null {
   }
 }
 
-export function getPiSessionsDir(): string {
+export async function getPiSessionsDir(): Promise<string> {
   const agentDir = getPiAgentDir();
-  return readSessionDirFromSettings(agentDir) ?? join(agentDir, "sessions");
+  return (await readSessionDirFromSettings(agentDir)) ?? join(agentDir, "sessions");
 }
 
-function walkJsonlFiles(dir: string, out: string[]) {
-  let entries: import("node:fs").Dirent[];
+async function directoryEntries(dir: string): Promise<Dirent[]> {
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    return await readdir(dir, { withFileTypes: true });
   } catch {
-    return;
-  }
-
-  for (const e of entries) {
-    const name = e.name;
-    const p = join(dir, name);
-    if (e.isDirectory()) walkJsonlFiles(p, out);
-    else if (e.isFile() && name.endsWith(".jsonl")) out.push(p);
+    return [];
   }
 }
 
-function listDirectJsonlFiles(dir: string, out: string[]): void {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
+async function walkJsonlFiles(dir: string): Promise<string[]> {
+  let files: string[] = [];
+  for (const entry of await directoryEntries(dir)) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) files = files.concat(await walkJsonlFiles(path));
+    else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path);
   }
-  for (const entry of entries) {
-    const name = String(entry.name);
-    if (entry.isFile() && name.endsWith(".jsonl")) out.push(join(dir, name));
+  return files;
+}
+
+async function listDirectJsonlFiles(dir: string): Promise<string[]> {
+  const entries = await directoryEntries(dir);
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => join(dir, entry.name));
+}
+
+async function readSlice(path: string, start: number, length: number): Promise<string> {
+  const handle = await open(path, "r");
+  try {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, start);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
 
-function readHead(path: string, headBytes = DEFAULT_HEAD_BYTES): string | null {
-  let fd: number | null = null;
+async function readHead(path: string, headBytes = DEFAULT_HEAD_BYTES): Promise<string | null> {
   try {
-    fd = openSync(path, "r");
-    const buf = Buffer.alloc(headBytes);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    return n > 0 ? buf.subarray(0, n).toString("utf8") : null;
+    const head = await readSlice(path, 0, headBytes);
+    return head.length > 0 ? head : null;
   } catch {
     return null;
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {}
-    }
   }
 }
 
-function readFirstLine(path: string): string | null {
-  const head = readHead(path);
+async function readFirstLine(path: string): Promise<string | null> {
+  const head = await readHead(path);
   if (!head) return null;
   const idx = head.indexOf("\n");
   return idx === -1 ? head.trim() : head.slice(0, idx).trim();
 }
 
-function readTail(path: string, tailBytes = DEFAULT_TAIL_BYTES): string {
-  const st = statSync(path);
-  const start = Math.max(0, st.size - tailBytes);
-  const len = st.size - start;
-
-  const fd = openSync(path, "r");
-  try {
-    const buf = Buffer.alloc(len);
-    const n = readSync(fd, buf, 0, buf.length, start);
-    return buf.subarray(0, n).toString("utf-8");
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {}
-  }
+async function readTail(path: string, tailBytes = DEFAULT_TAIL_BYTES): Promise<string> {
+  const { size } = await stat(path);
+  const start = Math.max(0, size - tailBytes);
+  return readSlice(path, start, size - start);
 }
 
-function parseSessionHeader(
-  firstLine: string,
-): { sessionId: string; cwd: string; parentSession: string | null } | null {
+type PiSessionHeader = { sessionId: string; cwd: string; parentSession: string | null };
+
+function parseSessionHeader(firstLine: string): PiSessionHeader | null {
   const obj = parseJsonLine(firstLine);
   if (!isBoundaryRecord(obj) || obj.type !== "session") return null;
   const sessionId = isString(obj.id) ? obj.id : null;
@@ -147,9 +125,7 @@ function pickTitleFromTail(tail: string): string | null {
   return null;
 }
 
-function scanSessionInfoNameFromFile(path: string): string | null {
-  const head = readHead(path, SESSION_METADATA_BYTES);
-  if (!head) return null;
+function lastSessionInfoName(head: string): string | null {
   let lastName: string | null = null;
   for (const line0 of head.split(/\r?\n/)) {
     const line = line0.trim();
@@ -163,9 +139,7 @@ function scanSessionInfoNameFromFile(path: string): string | null {
   return lastName;
 }
 
-function firstSessionInfoName(path: string): string | null {
-  const head = readHead(path, SESSION_METADATA_BYTES);
-  if (!head) return null;
+function firstSessionInfoName(head: string): string | null {
   for (const line0 of head.split(/\r?\n/)) {
     const line = line0.trim();
     if (!line) continue;
@@ -202,10 +176,8 @@ function pickUpdatedAtFromTail(tail: string): string | null {
   return null;
 }
 
-function pickFallbackTitleFromHead(path: string): string | null {
-  const raw = readHead(path, SESSION_METADATA_BYTES);
-  if (!raw) return null;
-  const lines = raw.split(/\r?\n/);
+function pickFallbackTitleFromHead(head: string): string | null {
+  const lines = head.split(/\r?\n/);
   for (const line0 of lines) {
     const line = line0.trim();
     if (!line) continue;
@@ -236,18 +208,17 @@ interface ResolvedProjectPath {
   real: string | null;
 }
 
-function resolvedProjectPath(path: string): ResolvedProjectPath {
+async function resolvedProjectPath(path: string): Promise<ResolvedProjectPath> {
   const resolved = resolve(path);
   try {
-    return { resolved, real: realpathSync(resolved) };
+    return { resolved, real: await realpath(resolved) };
   } catch {
     return { resolved, real: null };
   }
 }
 
-function projectPathsMatch(left: string, right: string): boolean {
-  const a = resolvedProjectPath(left);
-  const b = resolvedProjectPath(right);
+async function projectPathsMatch(left: string, right: string): Promise<boolean> {
+  const [a, b] = await Promise.all([resolvedProjectPath(left), resolvedProjectPath(right)]);
   return a.real !== null && b.real !== null && a.real === b.real;
 }
 
@@ -263,76 +234,16 @@ function isSubagentSidechain(parentSession: string | null, firstName: string | n
   );
 }
 
-export function listPiSessions(cwd?: string): PiSessionListItem[] {
-  const sessionsDir = getPiSessionsDir();
-  const files: string[] = [];
-  if (cwd) {
-    const project = resolvedProjectPath(cwd);
-    const candidates = new Set([
-      join(sessionsDir, encodedProjectDirectory(project.resolved)),
-      ...(project.real ? [join(sessionsDir, encodedProjectDirectory(project.real))] : []),
-    ]);
-    let foundCandidate = false;
-    for (const candidate of candidates) {
-      try {
-        if (!statSync(candidate).isDirectory()) continue;
-        foundCandidate = true;
-        listDirectJsonlFiles(candidate, files);
-      } catch {}
-    }
-    if (!foundCandidate) walkJsonlFiles(sessionsDir, files);
-  } else {
-    walkJsonlFiles(sessionsDir, files);
-  }
+export async function listPiSessions(cwd?: string): Promise<PiSessionListItem[]> {
+  const sessionsDir = await getPiSessionsDir();
+  const files = cwd
+    ? await projectSessionFiles(sessionsDir, cwd)
+    : await walkJsonlFiles(sessionsDir);
 
   const items: PiSessionListItem[] = [];
-
   for (const file of files) {
-    if (!isDirectProjectSessionFile(sessionsDir, file)) continue;
-    const first = readFirstLine(file);
-    if (!first) continue;
-    const header = parseSessionHeader(first);
-    if (!header) continue;
-    if (cwd && !projectPathsMatch(header.cwd, cwd)) continue;
-    if (
-      header.parentSession !== null &&
-      isSubagentSidechain(header.parentSession, firstSessionInfoName(file))
-    ) {
-      continue;
-    }
-
-    let updatedAt: string | null = null;
-
-    let title: string | null = null;
-    try {
-      const tail = readTail(file);
-      title = pickTitleFromTail(tail);
-      updatedAt = pickUpdatedAtFromTail(tail);
-    } catch {}
-
-    if (!title) {
-      title = scanSessionInfoNameFromFile(file);
-    }
-
-    if (!updatedAt) {
-      try {
-        updatedAt = statSync(file).mtime.toISOString();
-      } catch {
-        updatedAt = null;
-      }
-    }
-
-    if (!title) {
-      title = pickFallbackTitleFromHead(file);
-    }
-
-    items.push({
-      sessionId: header.sessionId,
-      cwd: header.cwd,
-      title,
-      updatedAt,
-      sessionFile: file,
-    });
+    const item = await sessionListItem(sessionsDir, file, cwd);
+    if (item) items.push(item);
   }
 
   items.sort((a, b) => {
@@ -344,11 +255,96 @@ export function listPiSessions(cwd?: string): PiSessionListItem[] {
   return items;
 }
 
-export function findPiSession(sessionId: string): PiSessionListItem | null {
-  const all = listPiSessions();
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function projectSessionFiles(sessionsDir: string, cwd: string): Promise<string[]> {
+  const project = await resolvedProjectPath(cwd);
+  const candidates = new Set([
+    join(sessionsDir, encodedProjectDirectory(project.resolved)),
+    ...(project.real ? [join(sessionsDir, encodedProjectDirectory(project.real))] : []),
+  ]);
+  let files: string[] = [];
+  let foundCandidate = false;
+  for (const candidate of candidates) {
+    if (!(await isDirectory(candidate))) continue;
+    foundCandidate = true;
+    files = files.concat(await listDirectJsonlFiles(candidate));
+  }
+  return foundCandidate ? files : walkJsonlFiles(sessionsDir);
+}
+
+async function listableSessionHeader(
+  sessionsDir: string,
+  file: string,
+  cwd: string | undefined,
+): Promise<PiSessionHeader | undefined> {
+  if (!isDirectProjectSessionFile(sessionsDir, file)) return undefined;
+  const first = await readFirstLine(file);
+  if (!first) return undefined;
+  const header = parseSessionHeader(first);
+  if (!header) return undefined;
+  if (cwd && !(await projectPathsMatch(header.cwd, cwd))) return undefined;
+  if (header.parentSession === null) return header;
+  const metadata = await readHead(file, SESSION_METADATA_BYTES);
+  const firstName = metadata === null ? null : firstSessionInfoName(metadata);
+  if (isSubagentSidechain(header.parentSession, firstName)) return undefined;
+  return header;
+}
+
+async function sessionListItem(
+  sessionsDir: string,
+  file: string,
+  cwd: string | undefined,
+): Promise<PiSessionListItem | undefined> {
+  const header = await listableSessionHeader(sessionsDir, file, cwd);
+  if (!header) return undefined;
+
+  let updatedAt: string | null = null;
+  let title: string | null = null;
+  try {
+    const tail = await readTail(file);
+    title = pickTitleFromTail(tail);
+    updatedAt = pickUpdatedAtFromTail(tail);
+  } catch {}
+
+  if (title === null || title === "") title = await headTitle(file);
+  updatedAt ??= await fileModifiedAt(file);
+
+  return {
+    sessionId: header.sessionId,
+    cwd: header.cwd,
+    title,
+    updatedAt,
+    sessionFile: file,
+  };
+}
+
+async function headTitle(file: string): Promise<string | null> {
+  const metadata = await readHead(file, SESSION_METADATA_BYTES);
+  if (metadata === null) return null;
+  const named = lastSessionInfoName(metadata);
+  return named === null || named === "" ? pickFallbackTitleFromHead(metadata) : named;
+}
+
+async function fileModifiedAt(file: string): Promise<string | null> {
+  try {
+    return (await stat(file)).mtime.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+export async function findPiSession(sessionId: string): Promise<PiSessionListItem | null> {
+  const all = await listPiSessions();
   return all.find((s) => s.sessionId === sessionId) ?? null;
 }
 
-export function findPiSessionFile(sessionId: string): string | null {
-  return findPiSession(sessionId)?.sessionFile ?? null;
+export async function findPiSessionFile(sessionId: string): Promise<string | null> {
+  return (await findPiSession(sessionId))?.sessionFile ?? null;
 }

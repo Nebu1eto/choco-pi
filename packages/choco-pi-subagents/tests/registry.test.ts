@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { bool, compile, obj, str } from "@earendil-works/pi-schema";
 
 import { runInChildSessionContext } from "../src/child-context.ts";
 import type { AgentRecord } from "../src/types.ts";
@@ -10,47 +11,25 @@ import type {
   ShellSectionProvider,
   ShellSectionRegistration,
 } from "../src/ui/shell-section-contract.ts";
+import { loadExtension, type LoadedExtension } from "./fixtures/load-extension.ts";
+import { createModellessSdk, makeExtensionContext } from "./sdk-fixture.ts";
 
-type RuntimeValue = {} | null | undefined;
-type LifecycleResult = RuntimeValue | Promise<RuntimeValue>;
-type LifecycleHandler = (...args: RuntimeValue[]) => LifecycleResult;
+const statusMessageResult = compile(
+  obj(
+    { message: obj({ customType: str(), content: str(), display: bool() }, { open: true }) },
+    { open: true },
+  ),
+);
 
-function reinterpretHostValue<Target>(value: RuntimeValue): Target {
-  // SAFETY: RuntimeValue exhaustively covers JavaScript values, and callers establish the exact Target invariant at this host boundary.
-  return value as Target;
-}
-
-interface PiFixture {
-  pi: ExtensionAPI;
-  handlers: Map<string, LifecycleHandler>;
-}
-
-interface ExtensionHostFixture extends Pick<ExtensionAPI, "registerCommand"> {
-  events: { emit(): undefined; on(): () => undefined };
-  on(name: string, handler: LifecycleHandler): Map<string, LifecycleHandler>;
-  registerMessageRenderer(): undefined;
-  registerTool(): undefined;
-  appendEntry(): undefined;
-  sendMessage(): undefined;
-}
-
-function asExtensionAPI(fixture: ExtensionHostFixture): ExtensionAPI {
-  return reinterpretHostValue<ExtensionAPI>(fixture);
-}
-
-function piFixture(): PiFixture {
-  const handlers = new Map<string, LifecycleHandler>();
+function activateSubagents(): Promise<LoadedExtension> {
   const noop = () => undefined;
-  const fixture = {
-    events: { emit: noop, on: () => noop },
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
+  return loadExtension(subagentsExtension, {
     registerCommand: noop,
     registerMessageRenderer: noop,
     registerTool: noop,
     appendEntry: noop,
     sendMessage: noop,
-  };
-  return { pi: asExtensionAPI(fixture), handlers };
+  });
 }
 
 test("root registry capabilities survive a child activation", async () => {
@@ -90,8 +69,7 @@ test("root registry capabilities survive a child activation", async () => {
   });
   const getEntry = (): RegistryEntry | undefined => storedEntry;
   assert.equal(getEntry(), undefined);
-  const root = piFixture();
-  await subagentsExtension(root.pi);
+  const root = await activateSubagents();
   const rootEntry = getEntry();
   assert.ok(rootEntry);
 
@@ -111,7 +89,9 @@ test("root registry capabilities survive a child activation", async () => {
       rows: () => [],
       onChange: () => {
         setRegistered(true);
-        return () => setRegistered(false);
+        return () => {
+          setRegistered(false);
+        };
       },
       stop: async () => {},
       openViewer: async () => {},
@@ -122,12 +102,11 @@ test("root registry capabilities survive a child activation", async () => {
     first.unregister();
     second.unregister();
     second.unregister();
-    const child = piFixture();
-    await runInChildSessionContext(async () => subagentsExtension(child.pi));
+    const child = await runInChildSessionContext(activateSubagents);
     assert.strictEqual(getEntry(), rootEntry);
-    assert.strictEqual(getEntry()?.registerShellSection, rootEntry.registerShellSection);
-    assert.strictEqual(getEntry()?.getAllRecords, rootEntry.getAllRecords);
-    assert.strictEqual(getEntry()?.stop, rootEntry.stop);
+    assert.ok(getEntry()?.registerShellSection === rootEntry.registerShellSection);
+    assert.ok(getEntry()?.getAllRecords === rootEntry.getAllRecords);
+    assert.ok(getEntry()?.stop === rootEntry.stop);
     assert.equal(child.handlers.has("session_shutdown"), false);
   } finally {
     const shutdown = root.handlers.get("session_shutdown");
@@ -137,7 +116,11 @@ test("root registry capabilities survive a child activation", async () => {
   assert.equal(registry[key], undefined);
 });
 
-test("root activation wires the live manager into a persisted turn-start status handler", async () => {
+test("root activation wires the live manager into a persisted turn-start status handler", async (t) => {
+  const host = await createModellessSdk();
+  t.after(() => {
+    host.session.dispose();
+  });
   const key = Symbol.for("pi-subagents:manager");
   type RegistryEntry = {
     hasRunning(): boolean;
@@ -155,15 +138,14 @@ test("root activation wires the live manager into a persisted turn-start status 
   const registry = globalThis as typeof globalThis & {
     [registryKey: symbol]: RegistryEntry | undefined;
   };
-  const root = piFixture();
-  await subagentsExtension(root.pi);
+  const root = await activateSubagents();
   const rootEntry = registry[key];
   assert.ok(rootEntry);
 
   try {
     const id = rootEntry.spawn(
       root.pi,
-      reinterpretHostValue<ExtensionContext>({ cwd: process.cwd() }),
+      makeExtensionContext(host.ctx, { cwd: process.cwd() }),
       "implementer",
       "hold activity for the status probe",
       { description: "status probe", isBackground: true, isolated: true },
@@ -174,9 +156,8 @@ test("root activation wires the live manager into a persisted turn-start status 
 
     const beforeAgentStart = root.handlers.get("before_agent_start");
     assert.ok(beforeAgentStart, "index.ts must register the root status handler");
-    const result = reinterpretHostValue<{
-      message: { customType: string; content: string; display: boolean };
-    }>(await beforeAgentStart({ prompt: "next turn", systemPrompt: "system" }));
+    const result = await beforeAgentStart({ prompt: "next turn", systemPrompt: "system" });
+    assert.ok(statusMessageResult.check(result), "the status handler must return a message");
     assert.equal(result.message.customType, "subagent-status");
     assert.equal(result.message.display, false);
     assert.match(

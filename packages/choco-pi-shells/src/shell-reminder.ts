@@ -31,14 +31,16 @@ export function formatElapsed(elapsedMs: number): string {
 function scheduleUnrefTimeout(callback: () => void, delayMs: number): CancelScheduledTimer {
   const timer = setTimeout(callback, delayMs);
   timer.unref();
-  return () => clearTimeout(timer);
+  return () => {
+    clearTimeout(timer);
+  };
 }
 
 export interface ShellReminderScheduleOptions {
   intervalMs: number;
   now?: () => number;
   scheduleTimer?: ShellTimerScheduler;
-  remind(shellId: string): boolean;
+  remind: (shellId: string) => boolean;
 }
 
 interface ArmedReminder {
@@ -94,7 +96,9 @@ export class ShellReminderSchedule {
       cancel: () => {},
     };
     this.armed.set(shellId, reminder);
-    reminder.cancel = this.scheduleTimer(() => this.wake(shellId, reminder), delay);
+    reminder.cancel = this.scheduleTimer(() => {
+      this.wake(shellId, reminder);
+    }, delay);
   }
 
   private wake(shellId: string, reminder: ArmedReminder): void {

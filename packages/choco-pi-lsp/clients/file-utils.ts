@@ -19,7 +19,7 @@ export function getProjectDataDir(cwd: string): string {
   if (!configuredBase && fs.existsSync(localProjectDir)) {
     return localProjectDir;
   }
-  const base = configuredBase || path.join(getGlobalPiLensDir(), "projects");
+  const base = (configuredBase ?? "") || path.join(getGlobalPiLensDir(), "projects");
   const normalized = normalizeFilePath(path.resolve(cwd));
   const slug = normalized
     .replace(/^[a-z]:/i, "")
@@ -233,21 +233,20 @@ function ancestorDirsBetween(rootDir: string, targetDir: string): string[] {
   return dirs;
 }
 
-function buildProjectIgnoreMatcher(
+interface NestedPatternCacheEntry {
+  gitignoreMtimeMs: number;
+  gitignoreSize: number;
+  pilensMtimeMs: number;
+  pilensSize: number;
+  patterns: GitignorePattern[];
+}
+
+function nestedPatternLoader(
   resolvedRoot: string,
   patterns: GitignorePattern[],
-): ProjectIgnoreMatcher {
-  const nestedCache = new Map<
-    string,
-    {
-      gitignoreMtimeMs: number;
-      gitignoreSize: number;
-      pilensMtimeMs: number;
-      pilensSize: number;
-      patterns: GitignorePattern[];
-    }
-  >();
-  const patternsForDir = (dir: string): GitignorePattern[] => {
+): (dir: string) => GitignorePattern[] {
+  const nestedCache = new Map<string, NestedPatternCacheEntry>();
+  return (dir) => {
     if (dir === resolvedRoot) return patterns;
     const gitignoreSig = gitignoreSignature(dir);
     const pilensInfo = findPiLensConfigInDir(dir);
@@ -276,11 +275,54 @@ function buildProjectIgnoreMatcher(
     });
     return nextPatterns;
   };
+}
 
-  const patternMemo = new Map<
-    string,
-    { ignored: boolean; layer: GitignorePatternLayer | undefined }
-  >();
+interface IgnoreVerdict {
+  ignored: boolean;
+  layer: GitignorePatternLayer | undefined;
+}
+
+function applyIgnorePatterns(
+  verdict: IgnoreVerdict,
+  dirPatterns: readonly GitignorePattern[],
+  normalized: string,
+  isDirectory: boolean,
+): IgnoreVerdict {
+  let { ignored, layer } = verdict;
+  for (const pattern of dirPatterns) {
+    if (!matchesGitignorePattern(pattern, normalized, isDirectory)) continue;
+    ignored = !pattern.negated;
+    layer = pattern.layer;
+  }
+  return { ignored, layer };
+}
+
+function gitignoreVerdict(
+  resolvedRoot: string,
+  resolved: string,
+  isDirectory: boolean,
+  patternsForDir: (dir: string) => GitignorePattern[],
+): IgnoreVerdict {
+  const rootRelative = path.relative(resolvedRoot, resolved);
+  let verdict: IgnoreVerdict = { ignored: false, layer: undefined };
+  if (!rootRelative || rootRelative.startsWith("..") || path.isAbsolute(rootRelative)) {
+    return verdict;
+  }
+  for (const dir of ancestorDirsBetween(resolvedRoot, path.dirname(resolved))) {
+    const dirPatterns = patternsForDir(dir);
+    if (dirPatterns.length === 0) continue;
+    const normalized = normalizeIgnorePath(path.relative(dir, resolved));
+    verdict = applyIgnorePatterns(verdict, dirPatterns, normalized, isDirectory);
+  }
+  return verdict;
+}
+
+function buildProjectIgnoreMatcher(
+  resolvedRoot: string,
+  patterns: GitignorePattern[],
+): ProjectIgnoreMatcher {
+  const patternsForDir = nestedPatternLoader(resolvedRoot, patterns);
+  const patternMemo = new Map<string, IgnoreVerdict>();
 
   function isTrackedAndRescued(resolved: string): boolean {
     const snapshot = getTrackedFilesSnapshot(resolvedRoot);
@@ -299,34 +341,11 @@ function buildProjectIgnoreMatcher(
       const memoKey = (isDirectory ? "D:" : "F:") + resolved;
       let verdict = patternMemo.get(memoKey);
       if (verdict === undefined) {
-        const rootRelative = path.relative(resolvedRoot, resolved);
-        if (!rootRelative || rootRelative.startsWith("..") || path.isAbsolute(rootRelative)) {
-          verdict = { ignored: false, layer: undefined };
-        } else {
-          let ignored = false;
-          let layer: GitignorePatternLayer | undefined;
-          const patternDirs = ancestorDirsBetween(resolvedRoot, path.dirname(resolved));
-          for (const dir of patternDirs) {
-            const dirPatterns = patternsForDir(dir);
-            if (dirPatterns.length === 0) continue;
-            const relative = path.relative(dir, resolved);
-            const normalized = normalizeIgnorePath(relative);
-            for (const pattern of dirPatterns) {
-              if (!matchesGitignorePattern(pattern, normalized, isDirectory)) continue;
-              ignored = !pattern.negated;
-              layer = pattern.layer;
-            }
-          }
-          verdict = { ignored, layer };
-        }
+        verdict = gitignoreVerdict(resolvedRoot, resolved, isDirectory, patternsForDir);
         patternMemo.set(memoKey, verdict);
       }
-
       if (!verdict.ignored) return false;
-      if (!isDirectory && verdict.layer !== "pilens" && isTrackedAndRescued(resolved)) {
-        return false;
-      }
-      return true;
+      return isDirectory || verdict.layer === "pilens" || !isTrackedAndRescued(resolved);
     },
   };
 }

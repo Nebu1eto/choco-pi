@@ -94,7 +94,8 @@ import {
   dispose,
   cleanup,
 } from "./manager/stop-cancellation.ts";
-import { suspendAll, reviveFromJournal } from "./manager/suspend-revival.ts";
+import { reviveFromJournal } from "./manager/journal-revival.ts";
+import { suspendAll } from "./manager/suspend-revival.ts";
 import { awaitReply, tryResolvePendingReply } from "./manager/reply-wait.ts";
 
 export { ResumeModelError } from "./resume-model-error.ts";
@@ -125,7 +126,7 @@ export {
 
 export class AgentManager {
   private readonly state: ManagerState;
-  private runner: AgentManagerRunner;
+  private readonly runner: AgentManagerRunner;
   private runningBackground = 0;
 
   constructor(
@@ -148,13 +149,17 @@ export class AgentManager {
         this.runningBackground = value;
       },
       (pi, ctx, type, prompt, options) => this.spawn(pi, ctx, type, prompt, options),
-      (id, record, args) => this.startAgent(id, record, args),
+      (id, record, args) => {
+        this.startAgent(id, record, args);
+      },
       (record, session, input) => this.applyResumeModel(record, session, input),
-      () => this.cleanup(),
+      () => {
+        this.cleanup();
+      },
     );
   }
 
-  private cleanup(): void {
+  cleanup(): void {
     cleanup(this.state);
   }
 
@@ -171,7 +176,7 @@ export class AgentManager {
   }
 
   setMaxConcurrent(n: number) {
-    return setMaxConcurrent(this.state, n);
+    setMaxConcurrent(this.state, n);
   }
 
   getMaxConcurrent(): number {
@@ -448,6 +453,6 @@ export class AgentManager {
   }
 
   dispose(options?: { suspend?: boolean }) {
-    return dispose(this.state, options);
+    dispose(this.state, options);
   }
 }

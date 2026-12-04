@@ -1,4 +1,10 @@
-import type { RuntimeValue } from "../../tools/runtime-values.ts";
+import { isString, readObjectProperty, type LspDictionaryValue } from "../runtime-guards.ts";
+import {
+  manifestRecordKeys,
+  manifestStringField,
+  parsePackageManifest,
+  type PackageManifest,
+} from "../package-manifest.ts";
 
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -29,15 +35,6 @@ type WorkspaceType = "pnpm" | "npm" | "cargo" | "go";
 
 const MAX_WORKSPACE_CANDIDATES = 5_000;
 
-type PackageJson = {
-  name?: string;
-  main?: string;
-  workspaces?: string[] | { packages?: string[] };
-  dependencies?: Record<string, string>;
-  devDependencies?: Record<string, string>;
-  peerDependencies?: Record<string, string>;
-};
-
 const SOURCE_EXTS = new Set([
   ".ts",
   ".tsx",
@@ -54,9 +51,9 @@ const SOURCE_EXTS = new Set([
   ".hpp",
 ]);
 
-function readJsonSafe(filePath: string): RuntimeValue {
+function readPackageJson(filePath: string): PackageManifest | undefined {
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf-8"));
+    return parsePackageManifest(fs.readFileSync(filePath, "utf-8"));
   } catch {
     return undefined;
   }
@@ -73,8 +70,7 @@ function detectWorkspaceType(cwd: string): WorkspaceType | null {
     } catch {}
   }
   if (markers.hasPackageJson) {
-    // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-    const pkgJson = readJsonSafe(path.join(cwd, "package.json")) as PackageJson | undefined;
+    const pkgJson = readPackageJson(path.join(cwd, "package.json"));
     const workspaces = normalizeWorkspacePatterns(pkgJson?.workspaces);
     if (workspaces.length > 0) return "npm";
   }
@@ -85,12 +81,14 @@ function stripQuotes(value: string): string {
   return value.trim().replace(/^['"]|['"]$/g, "");
 }
 
-function normalizeWorkspacePatterns(value: PackageJson["workspaces"]): string[] {
-  if (Array.isArray(value)) return value.map(stripQuotes).filter(Boolean);
-  if (value?.packages && Array.isArray(value.packages)) {
-    return value.packages.map(stripQuotes).filter(Boolean);
-  }
-  return [];
+function workspacePatternList(value: LspDictionaryValue): string[] {
+  const entries: readonly LspDictionaryValue[] = Array.isArray(value) ? value : [];
+  return entries.filter(isString).map(stripQuotes).filter(Boolean);
+}
+
+function normalizeWorkspacePatterns(value: LspDictionaryValue): string[] {
+  if (Array.isArray(value)) return workspacePatternList(value);
+  return workspacePatternList(readObjectProperty(value, "packages"));
 }
 
 function expandWorkspacePattern(cwd: string, pattern: string): string[] {
@@ -135,12 +133,9 @@ function expandWorkspacePattern(cwd: string, pattern: string): string[] {
     );
 }
 
-function depsFromPackageJson(pkgJson: PackageJson): string[] {
-  return Object.keys({
-    ...pkgJson.dependencies,
-    ...pkgJson.devDependencies,
-    ...pkgJson.peerDependencies,
-  });
+function depsFromPackageJson(pkgJson: PackageManifest): string[] {
+  const fields = ["dependencies", "devDependencies", "peerDependencies"];
+  return [...new Set(fields.flatMap((field) => manifestRecordKeys(pkgJson, field)))];
 }
 
 function extractYamlList(content: string, key: string): string[] {
@@ -164,7 +159,7 @@ function extractYamlList(content: string, key: string): string[] {
 }
 
 function extractTomlArray(content: string, key: string): string[] {
-  const prefix = `${key}`;
+  const prefix = key;
   let collecting = false;
   let buffer = "";
   for (const rawLine of content.split(/\r?\n/)) {
@@ -223,14 +218,15 @@ function extractTomlString(content: string, key: string): string | undefined {
 }
 
 function moduleFromPackageJson(cwd: string, pkgRoot: string): WorkspaceModule | null {
-  // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-  const pkgJson = readJsonSafe(path.join(pkgRoot, "package.json")) as PackageJson | undefined;
-  if (!pkgJson?.name) return null;
+  const pkgJson = readPackageJson(path.join(pkgRoot, "package.json"));
+  const name = manifestStringField(pkgJson, "name");
+  if (!pkgJson || !name) return null;
+  const main = manifestStringField(pkgJson, "main");
   return {
-    name: pkgJson.name,
+    name,
     root: normalizeMapKey(pkgRoot),
     relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
-    entrypoints: pkgJson.main ? [pkgJson.main] : ["index.js"],
+    entrypoints: main ? [main] : ["index.js"],
     internalDeps: [],
     externalDeps: depsFromPackageJson(pkgJson),
   };
@@ -252,13 +248,43 @@ function scanPnpmModules(cwd: string): WorkspaceModule[] {
 }
 
 function scanNpmModules(cwd: string): WorkspaceModule[] {
-  // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-  const pkgJson = readJsonSafe(path.join(cwd, "package.json")) as PackageJson | undefined;
+  const pkgJson = readPackageJson(path.join(cwd, "package.json"));
   const patterns = normalizeWorkspacePatterns(pkgJson?.workspaces);
   return patterns
     .flatMap((pattern) => expandWorkspacePattern(cwd, pattern))
     .map((pkgRoot) => moduleFromPackageJson(cwd, pkgRoot))
     .filter((mod): mod is WorkspaceModule => mod !== null);
+}
+
+function cargoDependencyNames(content: string): string[] {
+  const deps: string[] = [];
+  for (const line of extractTomlSection(content, "dependencies")) {
+    const depName = /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim());
+    if (depName) deps.push(depName[1]);
+  }
+  return deps;
+}
+
+function readCargoMember(cwd: string, member: string): WorkspaceModule | undefined {
+  const pkgRoot = path.resolve(cwd, member);
+  let name: string;
+  let deps: string[];
+  try {
+    const content = fs.readFileSync(path.join(pkgRoot, "Cargo.toml"), "utf-8");
+    name = extractTomlString(content, "name") ?? "";
+    deps = cargoDependencyNames(content);
+  } catch {
+    return undefined;
+  }
+  if (!name) return undefined;
+  return {
+    name,
+    root: normalizeMapKey(pkgRoot),
+    relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
+    entrypoints: ["src/lib.rs", "src/main.rs"],
+    internalDeps: [],
+    externalDeps: deps,
+  };
 }
 
 function scanCargoModules(cwd: string): WorkspaceModule[] {
@@ -272,29 +298,8 @@ function scanCargoModules(cwd: string): WorkspaceModule[] {
 
   const modules: WorkspaceModule[] = [];
   for (const member of members) {
-    const pkgRoot = path.resolve(cwd, member);
-    const memberToml = path.join(pkgRoot, "Cargo.toml");
-    let name = "";
-    const deps: string[] = [];
-    try {
-      const content = fs.readFileSync(memberToml, "utf-8");
-      name = extractTomlString(content, "name") ?? "";
-      for (const line of extractTomlSection(content, "dependencies")) {
-        const depName = line.trim().match(/^([A-Za-z0-9_-]+)\s*=/);
-        if (depName) deps.push(depName[1]);
-      }
-    } catch {
-      continue;
-    }
-    if (!name) continue;
-    modules.push({
-      name,
-      root: normalizeMapKey(pkgRoot),
-      relativePath: path.relative(cwd, pkgRoot).replace(/\\/g, "/"),
-      entrypoints: ["src/lib.rs", "src/main.rs"],
-      internalDeps: [],
-      externalDeps: deps,
-    });
+    const module = readCargoMember(cwd, member);
+    if (module) modules.push(module);
   }
   return modules;
 }
@@ -314,7 +319,7 @@ function scanGoModules(cwd: string): WorkspaceModule[] {
     let name = "";
     try {
       const content = fs.readFileSync(path.join(pkgRoot, "go.mod"), "utf-8");
-      const match = content.match(/^module\s+(\S+)/m);
+      const match = /^module\s+(\S+)/m.exec(content);
       if (match) name = match[1];
     } catch {
       continue;
@@ -361,7 +366,7 @@ function buildDependents(modules: WorkspaceModule[]): Map<string, string[]> {
 let _moduleGraphCache: { cwd: string; graph: ModuleGraph } | null = null;
 
 export function buildModuleGraph(cwd: string): ModuleGraph | null {
-  if (_moduleGraphCache && _moduleGraphCache.cwd === cwd) {
+  if (_moduleGraphCache?.cwd === cwd) {
     return _moduleGraphCache.graph;
   }
 
@@ -458,8 +463,7 @@ export function getModuleSourceFiles(moduleRoot: string, maxFiles = 20): string[
   const ignoreMatcher = getProjectIgnoreMatcher(root);
   const cached = _moduleSourceFilesMemo.get(root);
   if (
-    cached &&
-    cached.maxFiles === maxFiles &&
+    cached?.maxFiles === maxFiles &&
     cached.matcher === ignoreMatcher &&
     isMemoEntryFresh(cached)
   ) {

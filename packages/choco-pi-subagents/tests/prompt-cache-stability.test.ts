@@ -33,6 +33,7 @@ import {
 import { executeChildSession, resumeAgent } from "../src/runner/session-execution.ts";
 import type { AgentConfig } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const BASE_CONFIG: AgentConfig = {
   name: "implementer",
@@ -97,9 +98,10 @@ test("same-role spawns in different worktrees produce byte-identical systemPromp
 test("executeChildSession prepends runtime context on fresh run and omits it on resume", async () => {
   const fixture = await createSdkFixture();
   const received: string[] = [];
-  fixture.session.prompt = async (text: string) => {
-    received.push(text);
-  };
+  fixture.session.prompt = (text: string) =>
+    promiseFrom(() => {
+      received.push(text);
+    });
   try {
     const runtimeContext = buildSubagentRuntimeContext({
       cwd: "/tmp/wt-1",

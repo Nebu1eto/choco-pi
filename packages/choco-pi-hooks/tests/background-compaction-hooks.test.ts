@@ -142,12 +142,14 @@ async function setup(
   const host = await createHost({
     contextWindow: 100_000,
     extensions: [chocoPiHooks, backgroundCompaction(settingsFile, promise)],
-    respond: async (index) => respond(index),
+    respond: (index) => Promise.resolve(respond(index)),
   });
   ownerKey = mainOwnerKey(host.manager.getSessionId());
   return {
     host,
-    release: () => resolve(),
+    release: () => {
+      resolve();
+    },
     state,
     hookLog: () => readHookLog(log),
   };

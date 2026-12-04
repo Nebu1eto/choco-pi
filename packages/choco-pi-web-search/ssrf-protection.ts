@@ -1,7 +1,8 @@
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync, readFileSync, statSync } from "node:fs";
 import net from "node:net";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { getCachedWebSearchConfig } from "./config-loader.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
+import { nonEmptyString } from "./value-guards.ts";
 import {
   discardResponse,
   fetchApprovedRemoteUrl,
@@ -21,9 +22,7 @@ interface JsonObject {
   [key: string]: JsonValue | undefined;
 }
 
-const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
-
-let cachedConfigRoot: { signature: string; value: JsonObject | null } | null = null;
+const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 
 function isJsonObject(value: JsonValue): value is JsonObject {
   return value !== null && Object.prototype.toString.call(value) === "[object Object]";
@@ -48,38 +47,8 @@ function jsonType(value: JsonValue): string {
   return "object";
 }
 
-function loadConfigRoot(): JsonObject | null {
-  if (!existsSync(WEB_SEARCH_CONFIG_PATH)) return null;
-
-  let signature: string;
-  try {
-    const stat = statSync(WEB_SEARCH_CONFIG_PATH);
-    signature = `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    return null;
-  }
-
-  if (cachedConfigRoot?.signature === signature) return cachedConfigRoot.value;
-
-  let raw: string;
-  try {
-    raw = readFileSync(WEB_SEARCH_CONFIG_PATH, "utf-8");
-  } catch {
-    return null;
-  }
-
-  let parsed: JsonValue;
-  try {
-    // SAFETY: JSON.parse accepts only JSON syntax, whose runtime values are exactly JsonValue.
-    parsed = JSON.parse(raw) as JsonValue;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
-  }
-
-  const value = isJsonObject(parsed) ? parsed : null;
-  cachedConfigRoot = { signature, value };
-  return value;
+function loadConfigRoot(): JsonObject {
+  return getCachedWebSearchConfig();
 }
 
 export interface SsrfConfig {
@@ -96,16 +65,15 @@ const DEFAULT_DOMAIN_POLICY: DomainPolicy = { allow: [], deny: [] };
 
 export function loadFetchContentDomainPolicy(): DomainPolicy {
   const parsed = loadConfigRoot();
-  if (!parsed) return { ...DEFAULT_DOMAIN_POLICY };
   const fetchContent = parsed.fetchContent;
   if (fetchContent === undefined || fetchContent === null) return { ...DEFAULT_DOMAIN_POLICY };
   if (!isJsonObject(fetchContent)) {
-    throw new Error(`fetchContent in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+    throw new Error(`fetchContent in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
   const policy = fetchContent.domainPolicy;
   if (policy === undefined || policy === null) return { ...DEFAULT_DOMAIN_POLICY };
   if (!isJsonObject(policy)) {
-    throw new Error(`fetchContent.domainPolicy in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+    throw new Error(`fetchContent.domainPolicy in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
   return {
     allow: parseDomainEntries(policy.allow, "allow"),
@@ -117,19 +85,19 @@ function parseDomainEntries(value: JsonValue | undefined, field: "allow" | "deny
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
     throw new Error(
-      `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_PATH} must be an array of hostnames`,
+      `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_LOCATION} must be an array of hostnames`,
     );
   }
   return value.map((entry, index) => {
     if (!isString(entry)) {
       throw new Error(
-        `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_PATH} must contain only hostnames; entry ${index + 1} is ${jsonType(entry)}`,
+        `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_LOCATION} must contain only hostnames; entry ${index + 1} is ${jsonType(entry)}`,
       );
     }
     const hostname = normalizeDomainEntry(entry);
     if (!hostname) {
       throw new Error(
-        `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_PATH} contains an invalid hostname: ${JSON.stringify(entry)}`,
+        `fetchContent.domainPolicy.${field} in ${WEB_SEARCH_CONFIG_LOCATION} contains an invalid hostname: ${JSON.stringify(entry)}`,
       );
     }
     return hostname;
@@ -152,11 +120,10 @@ function normalizeDomainEntry(entry: string): string | null {
 
 export function loadSsrfConfig(): SsrfConfig {
   const parsed = loadConfigRoot();
-  if (!parsed) return { allowRanges: [], trustEnvProxy: false };
   const ssrf = parsed.ssrf;
   if (ssrf === undefined || ssrf === null) return { allowRanges: [], trustEnvProxy: false };
   if (!isJsonObject(ssrf)) {
-    throw new Error(`ssrf in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+    throw new Error(`ssrf in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
   const config = ssrf;
   if (
@@ -165,18 +132,18 @@ export function loadSsrfConfig(): SsrfConfig {
     !Array.isArray(config.allowRanges)
   ) {
     throw new Error(
-      `ssrf.allowRanges in ${WEB_SEARCH_CONFIG_PATH} must be an array of CIDR strings`,
+      `ssrf.allowRanges in ${WEB_SEARCH_CONFIG_LOCATION} must be an array of CIDR strings`,
     );
   }
   if (config.trustEnvProxy !== undefined && !isBoolean(config.trustEnvProxy)) {
-    throw new Error(`ssrf.trustEnvProxy in ${WEB_SEARCH_CONFIG_PATH} must be a boolean`);
+    throw new Error(`ssrf.trustEnvProxy in ${WEB_SEARCH_CONFIG_LOCATION} must be a boolean`);
   }
   const allowRangesValue: JsonValue[] = Array.isArray(config.allowRanges) ? config.allowRanges : [];
   const allowRanges = allowRangesValue
     .map((entry, index) => {
       if (!isString(entry)) {
         throw new Error(
-          `ssrf.allowRanges in ${WEB_SEARCH_CONFIG_PATH} must contain only CIDR strings; entry ${index + 1} is ${jsonType(entry)}`,
+          `ssrf.allowRanges in ${WEB_SEARCH_CONFIG_LOCATION} must contain only CIDR strings; entry ${index + 1} is ${jsonType(entry)}`,
         );
       }
       return entry.trim();
@@ -214,7 +181,40 @@ interface FetchRemoteOptions extends ValidationOptions {
 }
 
 async function defaultLookup(hostname: string): Promise<LookupAddress[]> {
-  return dnsLookup(hostname, { all: true, verbatim: true });
+  return dnsLookup(hostname, { all: true, order: "verbatim" });
+}
+
+function assertAllowedHostname(hostname: string, allowedLocalhost: boolean): void {
+  if (hostname === "localhost" && !allowedLocalhost) {
+    throw new Error(`Blocked internal hostname: ${hostname}`);
+  }
+  if (hostname.endsWith(".localhost")) {
+    throw new Error(`Blocked internal hostname: ${hostname}`);
+  }
+}
+
+function addressAllowRangesFor(
+  hostname: string,
+  allowRanges: ParsedCidr[],
+  options: ValidationOptions,
+  allowedLocalhost: boolean,
+): ParsedCidr[] {
+  if (options.allowLoopback !== true) return allowRanges;
+  if (!allowedLocalhost && !net.isIP(hostname)) return allowRanges;
+  return [...allowRanges, ...parseAllowRanges(LOOPBACK_ALLOW_RANGES)];
+}
+
+async function resolveHostAddresses(hostname: string, lookup: Lookup): Promise<LookupAddress[]> {
+  let addresses: LookupAddress[];
+  try {
+    addresses = await lookup(hostname);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`Failed to resolve ${hostname}: ${message}`);
+  }
+  if (addresses.length === 0)
+    throw new Error(`Failed to resolve ${hostname}: no addresses returned`);
+  return addresses;
 }
 
 export async function approveRemoteUrl(
@@ -229,19 +229,16 @@ export async function approveRemoteUrl(
   const hostname = normalizeHostname(url.hostname);
   if (!hostname) throw new Error("URL must include a hostname");
   const allowedLocalhost = hostname === "localhost" && options.allowLoopback === true;
-  if (hostname === "localhost" && !allowedLocalhost) {
-    throw new Error(`Blocked internal hostname: ${hostname}`);
-  }
-  if (hostname.endsWith(".localhost")) {
-    throw new Error(`Blocked internal hostname: ${hostname}`);
-  }
+  assertAllowedHostname(hostname, allowedLocalhost);
 
   const allowRanges = parseAllowRanges(options.allowRanges);
   if (!allowedLocalhost) assertDomainPolicy(hostname, options.domainPolicy);
-  const addressAllowRanges =
-    options.allowLoopback === true && (allowedLocalhost || net.isIP(hostname))
-      ? [...allowRanges, ...parseAllowRanges(LOOPBACK_ALLOW_RANGES)]
-      : allowRanges;
+  const addressAllowRanges = addressAllowRangesFor(
+    hostname,
+    allowRanges,
+    options,
+    allowedLocalhost,
+  );
 
   if (net.isIP(hostname)) {
     assertPublicAddress(hostname, hostname, addressAllowRanges);
@@ -251,16 +248,7 @@ export async function approveRemoteUrl(
   if (!allowedLocalhost && shouldTrustEnvProxy(url, options.trustEnvProxy === true))
     return approvalSnapshot(url, null);
 
-  let addresses: LookupAddress[];
-  try {
-    addresses = await (options.lookup ?? defaultLookup)(hostname);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Failed to resolve ${hostname}: ${message}`);
-  }
-
-  if (addresses.length === 0)
-    throw new Error(`Failed to resolve ${hostname}: no addresses returned`);
+  const addresses = await resolveHostAddresses(hostname, options.lookup ?? defaultLookup);
   for (const { address } of addresses) {
     assertPublicAddress(address, hostname, addressAllowRanges);
   }
@@ -290,38 +278,87 @@ export async function validateRemoteUrl(
   return parseRemoteUrl((await approveRemoteUrl(rawUrl, options)).url);
 }
 
-export async function fetchRemoteUrl(
-  url: string | URL,
-  init: RequestInit = {},
-  options: FetchRemoteOptions = {},
-): Promise<Response> {
-  const fetchImpl = options.fetch;
-  const onRedirect = options.onRedirect;
-  const prepareRequest = options.prepareRequest;
-  const signal = init.signal;
-  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const validation: ValidationOptions = {
+type RemoteRequestInit = RequestInit & { headers: Headers };
+
+const BODY_HEADERS = ["content-length", "content-type", "transfer-encoding"];
+const CROSS_ORIGIN_CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie"];
+
+function isolatedValidationOptions(options: FetchRemoteOptions): ValidationOptions {
+  return {
     ...options,
     allowRanges: options.allowRanges?.slice(),
     domainPolicy: options.domainPolicy
       ? { allow: [...options.domainPolicy.allow], deny: [...options.domainPolicy.deny] }
       : undefined,
   };
-  let requestInit = { ...init, headers: new Headers(init.headers) };
+}
+
+async function sendRemoteRequest(
+  approval: ApprovedRemoteUrl,
+  current: URL,
+  requestInit: RemoteRequestInit,
+  options: FetchRemoteOptions,
+  signal: AbortSignal | null | undefined,
+): Promise<Response> {
+  const { fetch: fetchImpl, prepareRequest } = options;
+  const prepared = prepareRequest ? await prepareRequest(current, requestInit) : requestInit;
+  signal?.throwIfAborted();
+  const response = fetchImpl
+    ? await fetchImpl(current, { ...prepared, redirect: "manual" })
+    : await fetchApprovedRemoteUrl(approval, prepared);
+  if (signal?.aborted) {
+    await discardResponse(response);
+    signal.throwIfAborted();
+  }
+  return response;
+}
+
+function redirectSwitchesToGet(status: number, method: string | undefined): boolean {
+  if (status === 303) return true;
+  return (status === 301 || status === 302) && method?.toUpperCase() === "POST";
+}
+
+function withoutRequestBody(requestInit: RemoteRequestInit): RemoteRequestInit {
+  const { body: _body, ...nextInit } = requestInit;
+  const headers = new Headers(nextInit.headers);
+  for (const name of BODY_HEADERS) headers.delete(name);
+  return { ...nextInit, headers, method: "GET" };
+}
+
+function redirectedRequestInit(
+  requestInit: RemoteRequestInit,
+  response: Response,
+  from: URL,
+  to: URL,
+  onRedirect: FetchRemoteOptions["onRedirect"],
+): RemoteRequestInit {
+  const next = redirectSwitchesToGet(response.status, requestInit.method)
+    ? withoutRequestBody(requestInit)
+    : requestInit;
+  if (from.origin !== to.origin) {
+    for (const name of CROSS_ORIGIN_CREDENTIAL_HEADERS) next.headers.delete(name);
+  }
+  if (!onRedirect) return next;
+  const redirected = onRedirect({ from, to, init: next, response });
+  return { ...redirected, headers: new Headers(redirected.headers) };
+}
+
+export async function fetchRemoteUrl(
+  url: string | URL,
+  init: RequestInit = {},
+  options: FetchRemoteOptions = {},
+): Promise<Response> {
+  const onRedirect = options.onRedirect;
+  const signal = init.signal;
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const validation = isolatedValidationOptions(options);
+  let requestInit: RemoteRequestInit = { ...init, headers: new Headers(init.headers) };
   let approval = await approveRemoteUrl(url, validation);
   signal?.throwIfAborted();
   let current = parseRemoteUrl(approval.url);
 
   for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-    const prepared = prepareRequest ? await prepareRequest(current, requestInit) : requestInit;
-    signal?.throwIfAborted();
-    const response = fetchImpl
-      ? await fetchImpl(current, { ...prepared, redirect: "manual" })
-      : await fetchApprovedRemoteUrl(approval, prepared);
-    if (signal?.aborted) {
-      await discardResponse(response);
-      signal.throwIfAborted();
-    }
+    const response = await sendRemoteRequest(approval, current, requestInit, options, signal);
     if (!REDIRECT_STATUSES.has(response.status)) return response;
 
     const location = response.headers.get("location");
@@ -334,25 +371,7 @@ export async function fetchRemoteUrl(
       approval = await approveRemoteUrl(new URL(location, current), validation);
       signal?.throwIfAborted();
       current = parseRemoteUrl(approval.url);
-      if (
-        response.status === 303 ||
-        ((response.status === 301 || response.status === 302) &&
-          requestInit.method?.toUpperCase() === "POST")
-      ) {
-        const { body: _body, ...nextInit } = requestInit;
-        const headers = new Headers(nextInit.headers);
-        for (const name of ["content-length", "content-type", "transfer-encoding"])
-          headers.delete(name);
-        requestInit = { ...nextInit, headers, method: "GET" };
-      }
-      if (from.origin !== current.origin) {
-        for (const name of ["authorization", "proxy-authorization", "cookie"])
-          requestInit.headers.delete(name);
-      }
-      if (onRedirect) {
-        const next = onRedirect({ from, to: current, init: requestInit, response });
-        requestInit = { ...next, headers: new Headers(next.headers) };
-      }
+      requestInit = redirectedRequestInit(requestInit, response, from, current, onRedirect);
     } finally {
       await discardResponse(response);
     }
@@ -390,35 +409,51 @@ function domainMatches(hostname: string, entry: string): boolean {
   return hostname === entry || hostname.endsWith(`.${entry}`);
 }
 
+const PROXY_ENV_KEYS = new Map<string, readonly string[]>([
+  ["http:", ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]],
+  ["https:", ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]],
+]);
+
+function isHttpProxyUrl(value: string): boolean {
+  try {
+    const proxyUrl = new URL(value);
+    return (proxyUrl.protocol === "http:" || proxyUrl.protocol === "https:") && !!proxyUrl.hostname;
+  } catch {
+    return false;
+  }
+}
+
 function getProxyForProtocol(protocol: string): string {
-  const candidates =
-    protocol === "http:"
-      ? [
-          process.env.HTTP_PROXY,
-          process.env.http_proxy,
-          process.env.ALL_PROXY,
-          process.env.all_proxy,
-        ]
-      : protocol === "https:"
-        ? [
-            process.env.HTTPS_PROXY,
-            process.env.https_proxy,
-            process.env.HTTP_PROXY,
-            process.env.http_proxy,
-            process.env.ALL_PROXY,
-            process.env.all_proxy,
-          ]
-        : [];
-  for (const candidate of candidates) {
-    const value = candidate?.trim();
-    if (!value) continue;
-    try {
-      const proxyUrl = new URL(value);
-      if ((proxyUrl.protocol === "http:" || proxyUrl.protocol === "https:") && proxyUrl.hostname)
-        return value;
-    } catch {}
+  for (const key of PROXY_ENV_KEYS.get(protocol) ?? []) {
+    const value = process.env[key]?.trim();
+    if (value && isHttpProxyUrl(value)) return value;
   }
   return "";
+}
+
+interface NoProxyEntry {
+  host: string;
+  port?: string;
+}
+
+function splitNoProxyEntry(entry: string): NoProxyEntry {
+  if (entry.startsWith("[")) {
+    const closingBracket = entry.indexOf("]");
+    if (closingBracket < 0) return { host: entry };
+    const host = entry.slice(0, closingBracket + 1);
+    const suffix = entry.slice(closingBracket + 1);
+    return /^:\\d+$/.test(suffix) ? { host, port: suffix.slice(1) } : { host };
+  }
+  const colon = entry.lastIndexOf(":");
+  if (colon > -1 && /^\d+$/.test(entry.slice(colon + 1))) {
+    return { host: entry.slice(0, colon), port: entry.slice(colon + 1) };
+  }
+  return { host: entry };
+}
+
+function noProxySuffix(normalizedEntry: string): string {
+  if (normalizedEntry.startsWith("*.")) return normalizedEntry.slice(1);
+  return normalizedEntry.startsWith(".") ? normalizedEntry : `.${normalizedEntry}`;
 }
 
 function hostnameMatchesNoProxy(hostname: string, port: string, entry: string): boolean {
@@ -426,40 +461,21 @@ function hostnameMatchesNoProxy(hostname: string, port: string, entry: string): 
   if (!trimmed) return false;
   if (trimmed === "*") return true;
 
-  let hostEntry = trimmed;
-  let entryPort: string | undefined;
-  if (hostEntry.startsWith("[")) {
-    const closingBracket = hostEntry.indexOf("]");
-    if (closingBracket >= 0) {
-      const suffix = hostEntry.slice(closingBracket + 1);
-      if (/^:\\d+$/.test(suffix)) entryPort = suffix.slice(1);
-      hostEntry = hostEntry.slice(0, closingBracket + 1);
-    }
-  } else {
-    const colon = hostEntry.lastIndexOf(":");
-    if (colon > -1 && /^\d+$/.test(hostEntry.slice(colon + 1))) {
-      entryPort = hostEntry.slice(colon + 1);
-      hostEntry = hostEntry.slice(0, colon);
-    }
-  }
-  if (entryPort !== undefined && entryPort !== port) return false;
+  const parsed = splitNoProxyEntry(trimmed);
+  if (parsed.port !== undefined && parsed.port !== port) return false;
 
-  const normalizedEntry = normalizeHostname(hostEntry);
+  const normalizedEntry = normalizeHostname(parsed.host);
   if (!normalizedEntry) return false;
   if (normalizedEntry === hostname) return true;
-  const suffix = normalizedEntry.startsWith("*.")
-    ? normalizedEntry.slice(1)
-    : normalizedEntry.startsWith(".")
-      ? normalizedEntry
-      : `.${normalizedEntry}`;
-  return hostname.endsWith(suffix);
+  return hostname.endsWith(noProxySuffix(normalizedEntry));
 }
 
 function shouldTrustEnvProxy(url: URL, enabled: boolean): boolean {
   if (!enabled || !getProxyForProtocol(url.protocol)) return false;
   const hostname = normalizeHostname(url.hostname);
   const port = url.port || (url.protocol === "https:" ? "443" : "80");
-  const noProxy = process.env.NO_PROXY || process.env.no_proxy || "";
+  const noProxy =
+    nonEmptyString(process.env.NO_PROXY) ?? nonEmptyString(process.env.no_proxy) ?? "";
   return !noProxy.split(",").some((entry) => hostnameMatchesNoProxy(hostname, port, entry));
 }
 
@@ -474,7 +490,7 @@ function assertPublicAddress(
   if (isInAllowedRange(normalized, ipVersion, allowRanges)) return;
   if (ipVersion === 4 && isBlockedIPv4(normalized)) {
     const hint = isFakeIpProxyAddress(normalized)
-      ? '. This address is in 198.18.0.0/15, commonly used by TUN/fake-IP proxies. If that matches your setup, configure ssrf.allowRanges with ["198.18.0.0/15"] in web-search.json.'
+      ? `. This address is in 198.18.0.0/15, commonly used by TUN/fake-IP proxies. If that matches your setup, configure ssrf.allowRanges with ["198.18.0.0/15"] in ${WEB_SEARCH_CONFIG_LOCATION}.`
       : "";
     throw new Error(`Blocked internal address for ${hostname}: ${normalized}${hint}`);
   }
@@ -488,22 +504,27 @@ function isFakeIpProxyAddress(address: string): boolean {
   return a === 198 && (b === 18 || b === 19);
 }
 
+const RESERVED_IPV4_FIRST_OCTETS = new Set([0, 10, 127]);
+const RESERVED_IPV4_SECOND_OCTET_RANGES: ReadonlyArray<readonly [number, number, number]> = [
+  [100, 64, 127],
+  [169, 254, 254],
+  [172, 16, 31],
+  [192, 168, 168],
+];
+
+function isReservedIPv4Prefix(first: number, second: number): boolean {
+  if (first >= 224 || RESERVED_IPV4_FIRST_OCTETS.has(first)) return true;
+  return RESERVED_IPV4_SECOND_OCTET_RANGES.some(
+    ([octet, low, high]) => first === octet && second >= low && second <= high,
+  );
+}
+
 function isBlockedIPv4(address: string): boolean {
   const parts = address.split(".").map((part) => Number(part));
   if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255))
     return true;
   const [a, b] = parts;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    isFakeIpProxyAddress(address) ||
-    a >= 224
-  );
+  return isReservedIPv4Prefix(a, b) || isFakeIpProxyAddress(address);
 }
 
 function isBlockedIPv6(address: string): boolean {
@@ -543,7 +564,7 @@ function parseIPv6(address: string): number[] | null {
   if (pieces.length === 1 && missing !== 0) return null;
   if (pieces.length === 2 && missing < 0) return null;
 
-  const groups = [...left, ...Array(missing).fill("0"), ...right].map((part) => {
+  const groups = [...left, ...Array.from({ length: missing }, () => "0"), ...right].map((part) => {
     if (!/^[0-9a-f]{1,4}$/i.test(part)) return -1;
     return parseInt(part, 16);
   });
@@ -571,29 +592,38 @@ function parseAllowRanges(input: JsonValue | undefined): ParsedCidr[] {
   return rules;
 }
 
+interface CidrFamily {
+  maxPrefix: number;
+  toBytes(address: string): Uint8Array | null;
+}
+
+const CIDR_FAMILIES = new Map<number, CidrFamily>([
+  [4, { maxPrefix: 32, toBytes: ipv4ToBytes }],
+  [
+    6,
+    {
+      maxPrefix: 128,
+      toBytes(address) {
+        const groups = parseIPv6(address);
+        return groups ? ipv6GroupsToBytes(groups) : null;
+      },
+    },
+  ],
+]);
+
 function parseCidr(raw: string): ParsedCidr | null {
   if (!raw) return null;
   const slash = raw.lastIndexOf("/");
   const addrPart = slash >= 0 ? raw.slice(0, slash) : raw;
   const prefixPart = slash >= 0 ? raw.slice(slash + 1) : null;
   if (prefixPart !== null && !/^\d+$/.test(prefixPart)) return null;
-  const version = net.isIP(addrPart);
-
-  if (version === 4) {
-    const bytes = ipv4ToBytes(addrPart);
-    if (!bytes) return null;
-    const prefix = prefixPart === null ? 32 : Number(prefixPart);
-    if (!Number.isInteger(prefix) || prefix < 1 || prefix > 32) return null;
-    return { bytes, prefix };
-  }
-  if (version === 6) {
-    const groups = parseIPv6(addrPart);
-    if (!groups) return null;
-    const prefix = prefixPart === null ? 128 : Number(prefixPart);
-    if (!Number.isInteger(prefix) || prefix < 1 || prefix > 128) return null;
-    return { bytes: ipv6GroupsToBytes(groups), prefix };
-  }
-  return null;
+  const family = CIDR_FAMILIES.get(net.isIP(addrPart));
+  if (!family) return null;
+  const bytes = family.toBytes(addrPart);
+  if (!bytes) return null;
+  const prefix = prefixPart === null ? family.maxPrefix : Number(prefixPart);
+  if (!Number.isInteger(prefix) || prefix < 1 || prefix > family.maxPrefix) return null;
+  return { bytes, prefix };
 }
 
 function ipv4ToBytes(address: string): Uint8Array | null {

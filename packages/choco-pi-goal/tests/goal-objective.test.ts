@@ -5,23 +5,18 @@ import {
   DefaultResourceLoader,
   type EventBus,
   type Extension,
-  type ExtensionCommandContext,
   type ExtensionRuntime,
-  type ExtensionToolContext,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { compile, nullable, obj, str, type Static } from "@earendil-works/pi-schema";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import goalExtension from "../src/index.ts";
 import { amendGoalObjective, createGoal, setEntry, updateGoalStatus } from "../src/state.ts";
 import { CUSTOM_ENTRY_TYPE, type ThreadGoal } from "../src/types.ts";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const ROOT = "goal-objective-session";
-
-type RuntimeValue = {} | null | undefined;
-
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
 
 interface Sent {
   via: "message" | "user";
@@ -45,18 +40,26 @@ interface LifecycleEvent {
   messages?: { role: string; stopReason?: string }[];
 }
 
-interface ToolGoal {
-  goal_id: string;
-  objective: string;
-  status: string;
-  revision: number;
-  time_used_seconds: number;
-  pause_reason: string | null;
-  paused_by: string | null;
-  amended_by: string | null;
-}
+const ToolGoalSchema = obj(
+  {
+    goal_id: str(),
+    objective: str(),
+    status: str(),
+    revision: finiteNum(),
+    time_used_seconds: finiteNum(),
+    pause_reason: nullable(str()),
+    paused_by: nullable(str()),
+    amended_by: nullable(str()),
+  },
+  { open: true },
+);
 
-function branchEntry(goal: ThreadGoal) {
+type ToolGoal = Static<typeof ToolGoalSchema>;
+
+const isGetGoalText = compile(obj({ goal: nullable(ToolGoalSchema) }, { open: true })).check;
+const isNoticeDetails = compile(obj({ kind: str() }, { open: true })).check;
+
+function branchEntry(goal: ThreadGoal): SessionEntry {
   return {
     type: "custom",
     id: "goal-entry",
@@ -71,9 +74,7 @@ function textOf(content: string | { type: string; text?: string }[]): string {
   return Array.isArray(content) ? content.map((part) => part.text ?? "").join("\n") : content;
 }
 
-async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) {
-  const bus: EventBus = createEventBus();
-  const cwd = process.cwd();
+async function loadGoalExtension(bus: EventBus, cwd: string) {
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir: cwd,
@@ -94,6 +95,10 @@ async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) 
   );
   assert.ok(extension);
   const runtime: ExtensionRuntime = loaded.runtime;
+  return { extension, runtime };
+}
+
+function captureSentMessages(runtime: ExtensionRuntime): Sent[] {
   const sent: Sent[] = [];
   runtime.sendMessage = (message, options) => {
     sent.push({
@@ -112,34 +117,58 @@ async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) 
     });
   };
   runtime.appendEntry = () => {};
+  return sent;
+}
 
-  const notifications: string[] = [];
-  let idle = true;
-  const ctx = {
+function createObjectiveContexts(
+  cwd: string,
+  branch: SessionEntry[],
+  notifications: string[],
+  signals: { idle: boolean },
+) {
+  const host = createHostFixtures(cwd);
+  const contextOverrides = {
     cwd,
     hasUI: false,
-    mode: "json",
-    ui: {
+    mode: "json" as const,
+    ui: host.makeUi({
       setStatus: () => {},
-      notify: (message: string) => {
+      notify: (message) => {
         notifications.push(message);
       },
-      confirm: async () => false,
-    },
-    sessionManager: {
+      confirm: () => Promise.resolve(false),
+    }),
+    sessionManager: host.makeSessionManager({
       getSessionId: () => ROOT,
       getBranch: () => branch,
       getEntries: () => branch,
-    },
-    isIdle: () => idle,
+    }),
+    isIdle: () => signals.idle,
     hasPendingMessages: () => false,
     getContextUsage: () => undefined,
     abort: () => {},
   };
-  const toolContext = hostFixture<ExtensionToolContext>(ctx);
-  const commandContext = hostFixture<ExtensionCommandContext>(ctx);
+  return {
+    toolContext: host.makeToolContext(contextOverrides),
+    commandContext: host.makeCommandContext(contextOverrides),
+  };
+}
+
+async function activate(branch: SessionEntry[] = []) {
+  const bus: EventBus = createEventBus();
+  const cwd = process.cwd();
+  const { extension, runtime } = await loadGoalExtension(bus, cwd);
+  const sent = captureSentMessages(runtime);
+  const notifications: string[] = [];
+  const signals = { idle: true };
+  const { toolContext, commandContext } = createObjectiveContexts(
+    cwd,
+    branch,
+    notifications,
+    signals,
+  );
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
-    for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
+    for (const handler of extension.handlers.get(name) ?? []) await handler(event, toolContext);
   };
   const command = async (args: string): Promise<void> => {
     const registered = extension.commands.get("goal");
@@ -160,11 +189,10 @@ async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) 
     return first?.type === "text" ? first.text : "";
   };
   const currentGoal = async (): Promise<ToolGoal | null> => {
-    const parsed: { goal: ToolGoal | null } = JSON.parse(await callTool("get_goal", {}));
+    const parsed: unknown = JSON.parse(await callTool("get_goal", {}));
+    assert.ok(isGetGoalText(parsed));
     return parsed.goal;
   };
-  const userInput = (text: string, source = "interactive") =>
-    fire("input", { type: "input", text, source });
   await fire("session_start", { type: "session_start", reason: "startup" });
   return {
     sent,
@@ -173,9 +201,10 @@ async function activate(branch: readonly ReturnType<typeof branchEntry>[] = []) 
     command,
     callTool,
     currentGoal,
-    userInput,
+    userInput: (text: string, source = "interactive") =>
+      fire("input", { type: "input", text, source }),
     setIdle(value: boolean) {
-      idle = value;
+      signals.idle = value;
     },
     shutdown: () => fire("session_shutdown", { type: "session_shutdown", reason: "quit" }),
   };
@@ -291,7 +320,9 @@ test("/goal <text> on an active goal amends it and steers the agent toward the n
     assert.equal(session.sent.length, sentAtStart + 1);
     const notice = session.sent.at(-1);
     assert.ok(notice);
-    assert.equal(JSON.parse(notice.details).kind, "objective_updated");
+    const noticeDetails: unknown = JSON.parse(notice.details);
+    assert.ok(isNoticeDetails(noticeDetails));
+    assert.equal(noticeDetails.kind, "objective_updated");
     assert.deepEqual(JSON.parse(notice.options), { triggerTurn: false, deliverAs: "steer" });
     assert.match(notice.content, /Narrowed objective/);
 

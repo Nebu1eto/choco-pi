@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isTestMode } from "../env-utils.ts";
+import { isFunction, type LspBoundaryValue } from "../runtime-guards.ts";
 import { getGlobalPiLensDir } from "../file-utils.ts";
 import { isFullyQualified } from "../path-utils.ts";
 import { findGlobalBinary } from "../package-manager.ts";
@@ -122,9 +123,7 @@ function readWindowsRegistryPath(): string {
 
 let _liveWindowsPath: string | null = null;
 function getLiveWindowsPath(): string {
-  if (_liveWindowsPath === null) {
-    _liveWindowsPath = readWindowsRegistryPath();
-  }
+  _liveWindowsPath ??= readWindowsRegistryPath();
   return _liveWindowsPath;
 }
 
@@ -177,7 +176,7 @@ async function buildAugmentedPath(basePath?: string): Promise<string> {
 export function isCmdShimValid(cmdPath: string): boolean {
   try {
     const content = fs.readFileSync(cmdPath, "utf-8");
-    const match = content.match(/"%~dp0[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i);
+    const match = /"%~dp0[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i.exec(content);
     if (!match) return true;
     const relPath = match[1].replace(/[/\\]/g, path.sep);
     const target = path.resolve(path.dirname(cmdPath), "..", relPath);
@@ -198,7 +197,7 @@ function bypassPs1OnWindows(
 
   try {
     const content = fs.readFileSync(ps1Path, "utf-8");
-    const match = content.match(/"\$basedir[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i);
+    const match = /"\$basedir[/\\]\.\.[/\\]((?:[\w./@-]|\\)+\.(?:mjs|cjs|js))"/i.exec(content);
     if (match) {
       const relPath = match[1].replace(/[/\\]/g, path.sep);
       const jsPath = path.resolve(path.dirname(ps1Path), "..", relPath);
@@ -287,23 +286,46 @@ function unrefLspProcessHandles(proc: ChildProcess): void {
   } catch {}
   for (const stream of [proc.stdin, proc.stdout, proc.stderr]) {
     try {
-      if (stream && "unref" in stream) {
-        // SAFETY: The property check verifies this concrete child-process pipe exposes unref.
-        (stream as { unref: () => void }).unref();
-      }
+      const unref: LspBoundaryValue = stream && "unref" in stream ? stream.unref : undefined;
+      if (isFunction(unref)) unref.call(stream);
     } catch {}
   }
+}
+
+interface ProcessLogContext {
+  command: string;
+  args: string[];
+  cwd: string;
+  pid?: number;
+}
+
+function processIdentity(logContext: ProcessLogContext): string {
+  return (
+    " command=" +
+    logContext.command +
+    " args=" +
+    JSON.stringify(logContext.args) +
+    " cwd=" +
+    logContext.cwd +
+    " pid=" +
+    (logContext.pid ?? 0)
+  );
+}
+
+function stderrSuffix(stderrPreview: string): string {
+  return stderrPreview ? " stderr=" + compactLogValue(stderrPreview) : "";
+}
+
+function closeDescription(code: number | null, signal: NodeJS.Signals | null): string | undefined {
+  if (code !== 0 && code !== null)
+    return "closed code=" + code + (signal ? " signal=" + signal : "");
+  return signal ? "closed signal=" + signal : undefined;
 }
 
 function _attachErrorHandler(
   proc: ChildProcess,
   context: string,
-  logContext?: {
-    command: string;
-    args: string[];
-    cwd: string;
-    pid?: number;
-  },
+  logContext?: ProcessLogContext,
   rejectOnImmediateError?: (err: Error) => void,
 ): void {
   let stderrPreview = "";
@@ -315,25 +337,17 @@ function _attachErrorHandler(
   proc.stderr?.on("data", onStderr);
 
   proc.on("error", (err) => {
-    if (logContext) {
-      logSessionStart(
-        "lsp process " +
-          context +
-          ": spawn-error command=" +
-          logContext.command +
-          " args=" +
-          JSON.stringify(logContext.args) +
-          " cwd=" +
-          logContext.cwd +
-          " pid=" +
-          (logContext.pid ?? 0) +
-          " error=" +
-          err.message +
-          (stderrPreview ? " stderr=" + compactLogValue(stderrPreview) : ""),
-      );
-    }
-
-    if (rejectOnImmediateError && logContext) {
+    if (!logContext) return;
+    logSessionStart(
+      "lsp process " +
+        context +
+        ": spawn-error" +
+        processIdentity(logContext) +
+        " error=" +
+        err.message +
+        stderrSuffix(stderrPreview),
+    );
+    if (rejectOnImmediateError) {
       void classifySpawnFailure(err, {
         command: logContext.command,
         cwd: logContext.cwd,
@@ -345,43 +359,178 @@ function _attachErrorHandler(
     if (closeLogged) return;
     closeLogged = true;
     proc.stderr?.off("data", onStderr);
-    if (code !== 0 && code !== null) {
-      if (logContext) {
-        logSessionStart(
-          "lsp process " +
-            context +
-            ": closed code=" +
-            code +
-            (signal ? " signal=" + signal : "") +
-            " command=" +
-            logContext.command +
-            " args=" +
-            JSON.stringify(logContext.args) +
-            " cwd=" +
-            logContext.cwd +
-            " pid=" +
-            (logContext.pid ?? 0) +
-            (stderrPreview ? " stderr=" + compactLogValue(stderrPreview) : ""),
-        );
-      }
-    } else if (signal && logContext) {
-      logSessionStart(
-        "lsp process " +
-          context +
-          ": closed signal=" +
-          signal +
-          " command=" +
-          logContext.command +
-          " args=" +
-          JSON.stringify(logContext.args) +
-          " cwd=" +
-          logContext.cwd +
-          " pid=" +
-          (logContext.pid ?? 0) +
-          (stderrPreview ? " stderr=" + compactLogValue(stderrPreview) : ""),
-      );
-    }
+    const description = closeDescription(code, signal);
+    if (!description || !logContext) return;
+    logSessionStart(
+      "lsp process " +
+        context +
+        ": " +
+        description +
+        processIdentity(logContext) +
+        stderrSuffix(stderrPreview),
+    );
   });
+}
+
+interface SpawnTarget {
+  spawnCommand: string;
+  args: string[];
+  needsShell: boolean;
+}
+
+function isBareCommand(command: string): boolean {
+  return !isFullyQualified(command) && !command.includes(path.sep) && !command.includes("/");
+}
+
+async function resolveLaunchEnv(
+  options: SpawnOptions,
+): Promise<{ cwd: string; env: NodeJS.ProcessEnv }> {
+  const cwd = String(options.cwd ?? process.cwd());
+  const mergedEnv = { ...process.env, ...options.env };
+  const augmentedPath = await buildAugmentedPath(resolvePathValue(mergedEnv));
+  const env: NodeJS.ProcessEnv = { ...mergedEnv, PATH: augmentedPath };
+  if (isWindows) env.Path = augmentedPath;
+  return { cwd, env };
+}
+
+function resolveLaunchCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): string {
+  const isRelativePath =
+    !isFullyQualified(command) && (command.includes(path.sep) || command.includes("/"));
+  const explicitCommand = isRelativePath ? path.resolve(cwd, command) : command;
+  if (!isBareCommand(command)) return explicitCommand;
+  return findBinaryOnPath(command, env) ?? explicitCommand;
+}
+
+async function assertWindowsCmdShimUsable(
+  spawnCommand: string,
+  command: string,
+  cwd: string,
+): Promise<void> {
+  if (!isWindows || !/\.(cmd|bat)$/i.test(spawnCommand) || isCmdShimValid(spawnCommand)) return;
+  logSessionStart(`lsp cmd-shim-invalid: ${spawnCommand} target missing — skipping candidate`);
+  const cause = Object.assign(new Error(`LSP .cmd shim target not found: ${spawnCommand}`), {
+    code: "ENOENT",
+  });
+  throw await classifySpawnFailure(cause, { command, cwd });
+}
+
+function applyWindowsPs1Bypass(target: SpawnTarget): SpawnTarget {
+  if (!isWindows || !/\.ps1$/i.test(target.spawnCommand)) return target;
+  const bypass = bypassPs1OnWindows(target.spawnCommand, target.args);
+  if (!bypass) {
+    logSessionStart(
+      `lsp ps1-bypass: no .cmd or JS entry found for ${target.spawnCommand}, spawn may hang`,
+    );
+    return target;
+  }
+  logSessionStart(
+    `lsp ps1-bypass: ${target.spawnCommand} → ${bypass.command} shell=${bypass.needsShell}`,
+  );
+  return { spawnCommand: bypass.command, args: bypass.args, needsShell: bypass.needsShell };
+}
+
+async function resolveSpawnTarget(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<SpawnTarget> {
+  const resolvedCommand = resolveLaunchCommand(command, cwd, env);
+  let target: SpawnTarget = {
+    spawnCommand: resolvedCommand,
+    args,
+    needsShell: computeNeedsShell(resolvedCommand),
+  };
+  if (isBareCommand(command)) {
+    const globalBinPath = await findGlobalBinary(command);
+    if (globalBinPath) {
+      target = { spawnCommand: globalBinPath, args, needsShell: computeNeedsShell(globalBinPath) };
+    }
+  }
+  await assertWindowsCmdShimUsable(target.spawnCommand, command, cwd);
+  return applyWindowsPs1Bypass(target);
+}
+
+async function spawnWithGlobalFallback(
+  command: string,
+  target: SpawnTarget,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ChildProcess> {
+  try {
+    return trySpawn(target.spawnCommand, target.args, cwd, env, target.needsShell);
+  } catch (err) {
+    const globalBinPath = isBareCommand(command) ? await findGlobalBinary(command) : undefined;
+    if (!globalBinPath || globalBinPath === target.spawnCommand) {
+      throw await classifySpawnFailure(err, { command, cwd });
+    }
+    return trySpawn(globalBinPath, target.args, cwd, env, computeNeedsShell(globalBinPath));
+  }
+}
+
+function formatStartupStderr(stderr: string): string {
+  const normalized = compactLogValue(stderr);
+  if (!normalized) return "";
+  return ` stderr=${normalized}`;
+}
+
+function startupFailureWindowFor(requestedMs: number | undefined, needsShell: boolean): number {
+  if (requestedMs) return requestedMs;
+  if (isWindows && needsShell) return WINDOWS_NAV_STARTUP_FAILURE_WINDOW_MS;
+  return DEFAULT_STARTUP_FAILURE_WINDOW_MS;
+}
+
+function immediateExitError(command: string, code: number, startupStderr: string): Error {
+  const isWindowsCmd = isWindows && command.endsWith(".cmd");
+  const errorMsg =
+    isWindowsCmd && code === 1
+      ? `npm .cmd shim failed (underlying binary not installed). Run 'npm install' in this project or use a global installation.`
+      : `The binary may be missing or corrupted.`;
+  return new Error(
+    `LSP server ${command} exited immediately with code ${code}. ${errorMsg}${formatStartupStderr(startupStderr)}`,
+  );
+}
+
+async function awaitStartupWindow(
+  proc: ChildProcess,
+  launch: { command: string; cwd: string; windowMs: number },
+): Promise<void> {
+  const { command, cwd } = launch;
+  let startupStderr = "";
+  const onStartupStderr = (chunk: Buffer | string): void => {
+    if (startupStderr.length >= 4000) return;
+    startupStderr += chunk.toString();
+  };
+  proc.stderr?.on("data", onStartupStderr);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      proc.on("error", (err: Error) => {
+        if (settled) return;
+        settled = true;
+        void classifySpawnFailure(err, { command, cwd }).then((failure) => {
+          const detail = formatStartupStderr(startupStderr);
+          reject(
+            detail
+              ? new SpawnFailureError(failure.kind, `${failure.message}${detail}`, failure.cause)
+              : failure,
+          );
+        });
+      });
+      proc.on("exit", (code: number | null) => {
+        if (settled || code === null) return;
+        settled = true;
+        reject(immediateExitError(command, code, startupStderr));
+      });
+      setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      }, launch.windowMs);
+    });
+  } finally {
+    proc.stderr?.off("data", onStartupStderr);
+  }
 }
 
 export async function launchLSP(
@@ -391,81 +540,14 @@ export async function launchLSP(
     startupFailureWindowMs?: number;
   } = {},
 ): Promise<LSPProcess> {
-  const cwd = String(options.cwd ?? process.cwd());
-  const mergedEnv = { ...process.env, ...options.env };
-  const augmentedPath = await buildAugmentedPath(resolvePathValue(mergedEnv));
-  const env: NodeJS.ProcessEnv = {
-    ...mergedEnv,
-    PATH: augmentedPath,
-  };
-  if (isWindows) env.Path = augmentedPath;
-
-  const isRelativePath =
-    !isFullyQualified(command) && (command.includes(path.sep) || command.includes("/"));
-  const explicitCommand = isRelativePath ? path.resolve(cwd, command) : command;
-  const resolvedCommand =
-    !isFullyQualified(command) && !command.includes(path.sep) && !command.includes("/")
-      ? (findBinaryOnPath(command, env) ?? explicitCommand)
-      : explicitCommand;
-
-  let needsShell = computeNeedsShell(resolvedCommand);
-
-  let spawnCommand = resolvedCommand;
-
-  if (!isFullyQualified(command) && !command.includes(path.sep) && !command.includes("/")) {
-    const globalBinPath = await findGlobalBinary(command);
-    if (globalBinPath) {
-      spawnCommand = globalBinPath;
-      needsShell = computeNeedsShell(spawnCommand);
-    }
-  }
-
-  if (isWindows && /\.(cmd|bat)$/i.test(spawnCommand) && !isCmdShimValid(spawnCommand)) {
-    logSessionStart(`lsp cmd-shim-invalid: ${spawnCommand} target missing — skipping candidate`);
-    const cause = Object.assign(new Error(`LSP .cmd shim target not found: ${spawnCommand}`), {
-      code: "ENOENT",
-    });
-    throw await classifySpawnFailure(cause, { command, cwd });
-  }
-
-  if (isWindows && /\.ps1$/i.test(spawnCommand)) {
-    const bypass = bypassPs1OnWindows(spawnCommand, args);
-    if (bypass) {
-      logSessionStart(
-        `lsp ps1-bypass: ${spawnCommand} → ${bypass.command} shell=${bypass.needsShell}`,
-      );
-      spawnCommand = bypass.command;
-      args = bypass.args;
-      needsShell = bypass.needsShell;
-    } else {
-      logSessionStart(
-        `lsp ps1-bypass: no .cmd or JS entry found for ${spawnCommand}, spawn may hang`,
-      );
-    }
-  }
-
-  let proc: ChildProcess;
-
-  try {
-    proc = trySpawn(spawnCommand, args, cwd, env, needsShell);
-  } catch (err) {
-    if (!isFullyQualified(command) && !command.includes(path.sep) && !command.includes("/")) {
-      const globalBinPath = await findGlobalBinary(command);
-      if (globalBinPath && globalBinPath !== spawnCommand) {
-        const needsShellGlobal = computeNeedsShell(globalBinPath);
-        proc = trySpawn(globalBinPath, args, cwd, env, needsShellGlobal);
-      } else {
-        throw await classifySpawnFailure(err, { command, cwd });
-      }
-    } else {
-      throw await classifySpawnFailure(err, { command, cwd });
-    }
-  }
-
-  if (!proc.stdin || !proc.stdout || !proc.stderr) {
+  const { cwd, env } = await resolveLaunchEnv(options);
+  const target = await resolveSpawnTarget(command, args, cwd, env);
+  const { spawnCommand, needsShell } = target;
+  const proc = await spawnWithGlobalFallback(command, target, cwd, env);
+  const { stdin, stdout, stderr } = proc;
+  if (!stdin || !stdout || !stderr) {
     throw new Error(`Failed to spawn LSP server: ${command}`);
   }
-
   if (proc.exitCode !== null || proc.killed) {
     throw new Error(
       `LSP server ${command} exited immediately (code: ${proc.exitCode}). ` +
@@ -474,80 +556,17 @@ export async function launchLSP(
   }
 
   logSessionStart(
-    `lsp launch: command=${command} resolved=${spawnCommand} args=${JSON.stringify(args)} cwd=${cwd} shell=${needsShell ? "true" : "false"} pid=${proc.pid ?? 0}`,
+    `lsp launch: command=${command} resolved=${spawnCommand} args=${JSON.stringify(target.args)} cwd=${cwd} shell=${needsShell ? "true" : "false"} pid=${proc.pid ?? 0}`,
   );
-
-  const formatStartupStderr = (stderr: string): string => {
-    const normalized = compactLogValue(stderr);
-    if (!normalized) return "";
-    return ` stderr=${normalized}`;
-  };
-
-  let startupStderr = "";
-  const onStartupStderr = (chunk: Buffer | string): void => {
-    if (startupStderr.length >= 4000) return;
-    startupStderr += chunk.toString();
-  };
-  proc.stderr?.on("data", onStartupStderr);
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-
-      proc.on("error", (err: Error) => {
-        if (!settled) {
-          settled = true;
-          void classifySpawnFailure(err, { command, cwd }).then((failure) => {
-            const detail = formatStartupStderr(startupStderr);
-            reject(
-              detail
-                ? new SpawnFailureError(failure.kind, `${failure.message}${detail}`, failure.cause)
-                : failure,
-            );
-          });
-        }
-      });
-
-      proc.on("exit", (code: number | null) => {
-        if (!settled && code !== null) {
-          settled = true;
-          const isWindowsCmd = isWindows && command.endsWith(".cmd");
-          const errorMsg =
-            isWindowsCmd && code === 1
-              ? `npm .cmd shim failed (underlying binary not installed). Run 'npm install' in this project or use a global installation.`
-              : `The binary may be missing or corrupted.`;
-          reject(
-            new Error(
-              `LSP server ${command} exited immediately with code ${code}. ${errorMsg}${formatStartupStderr(startupStderr)}`,
-            ),
-          );
-        }
-      });
-
-      const startupFailureWindowMs = ((): number => {
-        if (options?.startupFailureWindowMs) {
-          return options.startupFailureWindowMs;
-        }
-        if (isWindows && needsShell) {
-          return WINDOWS_NAV_STARTUP_FAILURE_WINDOW_MS;
-        }
-        return DEFAULT_STARTUP_FAILURE_WINDOW_MS;
-      })();
-
-      setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      }, startupFailureWindowMs);
-    });
-  } finally {
-    proc.stderr?.off("data", onStartupStderr);
-  }
+  await awaitStartupWindow(proc, {
+    command,
+    cwd,
+    windowMs: startupFailureWindowFor(options.startupFailureWindowMs, needsShell),
+  });
 
   _attachErrorHandler(proc, command, {
     command: spawnCommand,
-    args,
+    args: target.args,
     cwd,
     pid: proc.pid ?? 0,
   });
@@ -555,12 +574,12 @@ export async function launchLSP(
 
   return {
     process: proc,
-    stdin: proc.stdin,
-    stdout: proc.stdout,
-    stderr: proc.stderr,
+    stdin,
+    stdout,
+    stderr,
     pid: proc.pid ?? 0,
     command: spawnCommand,
-    args,
+    args: target.args,
   };
 }
 

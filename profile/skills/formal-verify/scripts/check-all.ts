@@ -111,27 +111,36 @@ function parseOptions(argv: string[]): Arguments {
   });
   if (positionals.length > 0) throw new UsageError(`unexpected argument: ${positionals[0]}`);
   const defaults = defaultParallelism();
-  const jobs = values.jobs === undefined ? defaults.jobs : Number(values.jobs);
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 16) {
-    throw new UsageError("--jobs must be an integer from 1 to 16");
-  }
-  const workers = values.workers === undefined ? defaults.workers : Number(values.workers);
-  if (!Number.isInteger(workers) || workers < 1 || workers > 64) {
-    throw new UsageError("--workers must be an integer from 1 to 64");
-  }
-  const heapMb = values["heap-mb"] === undefined ? undefined : Number(values["heap-mb"]);
-  if (heapMb !== undefined && (!Number.isInteger(heapMb) || heapMb < 256 || heapMb > 1_048_576)) {
-    throw new UsageError("--heap-mb must be an integer from 256 to 1048576");
-  }
+  const jobs = integerInRange(numberOr(values.jobs, defaults.jobs), 1, 16, "--jobs");
+  const workers = integerInRange(numberOr(values.workers, defaults.workers), 1, 64, "--workers");
+  const heapMb =
+    values["heap-mb"] === undefined
+      ? undefined
+      : integerInRange(Number(values["heap-mb"]), 256, 1_048_576, "--heap-mb");
   return {
     root: values.root,
-    toolsDir: values["tools-dir"] === undefined ? undefined : path.resolve(values["tools-dir"]),
-    jar: values.jar === undefined ? undefined : path.resolve(values.jar),
+    toolsDir: resolvedPath(values["tools-dir"]),
+    jar: resolvedPath(values.jar),
     jobs,
     workers,
     heapMb,
     only: values.only,
   };
+}
+
+function numberOr(raw: string | undefined, fallback: number): number {
+  return raw === undefined ? fallback : Number(raw);
+}
+
+function integerInRange(value: number, min: number, max: number, flag: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new UsageError(`${flag} must be an integer from ${min} to ${max}`);
+  }
+  return value;
+}
+
+function resolvedPath(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : path.resolve(value);
 }
 
 function isMissing(error: Error): boolean {

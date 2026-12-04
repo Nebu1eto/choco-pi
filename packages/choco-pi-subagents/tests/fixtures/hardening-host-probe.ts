@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 
 import {
   createAssistantMessageEventStream,
+  type Api,
   type AssistantMessage,
   type Context,
   type JsonObject,
@@ -12,6 +13,9 @@ import {
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj } from "@earendil-works/pi-schema";
 import { hostParams } from "../../src/schema-bridge.ts";
+import type { AgentRecord } from "../../src/types.ts";
+import { isString } from "../../src/value-guards.ts";
+import { makeExtensionAPI } from "../sdk-fixture.ts";
 
 import subagentsExtension from "../../src/index.ts";
 
@@ -50,9 +54,7 @@ let traceWrites = mkdir(dirname(tracePath), { recursive: true })
 function trace(event: string, details: Record<string, TraceValue> = {}) {
   const line = `${JSON.stringify({ sequence: ++sequence, at: Date.now(), owner, event, ...details })}\n`;
   traceWrites = traceWrites
-    .then(() => {
-      if (!traceFailure) return appendFile(tracePath, line);
-    })
+    .then(() => (traceFailure ? undefined : appendFile(tracePath, line)))
     .catch(reportTraceFailure);
 }
 
@@ -67,7 +69,7 @@ async function flushTrace() {
 
 trace("fixture_mode", { mode: MODE });
 
-function assistant(model: Model<any>): AssistantMessage {
+function assistant(model: Model<Api>): AssistantMessage {
   return {
     role: "assistant",
     content: [],
@@ -87,7 +89,7 @@ function assistant(model: Model<any>): AssistantMessage {
   };
 }
 
-function completeText(model: Model<any>, value: string) {
+function completeText(model: Model<Api>, value: string) {
   const stream = createAssistantMessageEventStream();
   const output = assistant(model);
   output.content.push({ type: "text", text: value });
@@ -100,7 +102,7 @@ function completeText(model: Model<any>, value: string) {
   return stream;
 }
 
-function completeTool(model: Model<any>, name: string, args: JsonObject) {
+function completeTool(model: Model<Api>, name: string, args: JsonObject) {
   const stream = createAssistantMessageEventStream();
   const output = assistant(model);
   const toolCall = {
@@ -121,7 +123,7 @@ function completeTool(model: Model<any>, name: string, args: JsonObject) {
 
 function hasToolResult(context: Context, toolName: string): boolean {
   return context.messages.some(
-    (message: any) => message.role === "toolResult" && message.toolName === toolName,
+    (message) => message.role === "toolResult" && message.toolName === toolName,
   );
 }
 
@@ -153,10 +155,10 @@ async function bounded<T>(promise: Promise<T>, ms: number, failure: string): Pro
         ownedTimers.delete(timer);
         resolve(value);
       },
-      (error: Error) => {
+      () => {
         clearTimeout(timer);
         ownedTimers.delete(timer);
-        reject(error);
+        resolve(promise);
       },
     );
   });
@@ -165,7 +167,7 @@ async function bounded<T>(promise: Promise<T>, ms: number, failure: string): Pro
 function captureChildId(context: Context): string {
   if (childId) return childId;
   const agentResult = context.messages.find(
-    (message: any) => message.role === "toolResult" && message.toolName === "Agent",
+    (message) => message.role === "toolResult" && message.toolName === "Agent",
   );
   if (!agentResult) throw new Error("production Agent tool result is missing");
   const match = /Agent ID:\s*([\w-]+)/.exec(JSON.stringify(agentResult));
@@ -175,170 +177,178 @@ function captureChildId(context: Context): string {
   return childId;
 }
 
-function streamFixture(model: Model<any>, context: Context, options?: SimpleStreamOptions) {
-  const allText = contextText(context);
-  const child = model.id === "child";
-  trace("provider_request", { child, messageCount: context.messages.length });
-
-  if (child) {
-    childRequests += 1;
-    if (childRequests > 1) {
-      trace("child_request_after_first", { childRequests, childAbortedAt });
-      return completeText(model, "fixture failure: child provider requested again after abort");
-    }
-    const stream = createAssistantMessageEventStream();
-    const output = assistant(model);
-    stream.push({ type: "start", partial: output });
-    trace("child_provider_started");
-    resolveChildStarted?.();
-    resolveChildStarted = undefined;
-    const signal = options?.signal;
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      signal?.removeEventListener("abort", onAbort);
-      releaseChild = undefined;
-      childAbortedAt = Date.now();
-      output.stopReason = "aborted";
-      output.errorMessage = "fixture observed production abort";
-      trace("child_provider_aborted", { signalAborted: signal?.aborted === true });
-      stream.push({ type: "error", reason: "aborted", error: output });
-      stream.end();
-    };
-    const onAbort = () => {
-      trace("child_cancellation_observed", { signalAborted: signal?.aborted === true });
-      if (MODE === "budget") finish();
-    };
-    releaseChild = finish;
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-    return stream;
+function streamChild(model: Model<Api>, options?: SimpleStreamOptions) {
+  childRequests += 1;
+  if (childRequests > 1) {
+    trace("child_request_after_first", { childRequests, childAbortedAt });
+    return completeText(model, "fixture failure: child provider requested again after abort");
   }
+  const stream = createAssistantMessageEventStream();
+  const output = assistant(model);
+  stream.push({ type: "start", partial: output });
+  trace("child_provider_started");
+  resolveChildStarted?.();
+  resolveChildStarted = undefined;
+  const signal = options?.signal;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    signal?.removeEventListener("abort", onAbort);
+    releaseChild = undefined;
+    childAbortedAt = Date.now();
+    output.stopReason = "aborted";
+    output.errorMessage = "fixture observed production abort";
+    trace("child_provider_aborted", { signalAborted: signal?.aborted === true });
+    stream.push({ type: "error", reason: "aborted", error: output });
+    stream.end();
+  };
+  const onAbort = () => {
+    trace("child_cancellation_observed", { signalAborted: signal?.aborted === true });
+    if (MODE === "budget") finish();
+  };
+  releaseChild = finish;
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  return stream;
+}
 
-  if (!hasToolResult(context, "Agent")) {
-    return completeTool(model, "Agent", {
-      prompt: "HARDENING_CHILD_SENTINEL: remain idle until the host aborts this run.",
-      description: "Probe wall-clock abort",
-      name: "hardening-host-child",
-      subagent_type: "implementer",
-      model: "hardening-fixture/child",
-      thinking: "off",
-      max_turns: 1,
-      timeout_ms: MODE === "manual-stop" ? 60_000 : 5_000,
-      run_in_background: true,
-      isolated: true,
-    });
-  }
+function spawnChildArgs(): JsonObject {
+  return {
+    prompt: "HARDENING_CHILD_SENTINEL: remain idle until the host aborts this run.",
+    description: "Probe wall-clock abort",
+    name: "hardening-host-child",
+    subagent_type: "implementer",
+    model: "hardening-fixture/child",
+    thinking: "off",
+    max_turns: 1,
+    timeout_ms: MODE === "manual-stop" ? 60_000 : 5_000,
+    run_in_background: true,
+    isolated: true,
+  };
+}
+
+function needsManualStop(context: Context): boolean {
+  if (MODE !== "manual-stop") return false;
+  const stopResults = context.messages.filter(
+    (message) => message.role === "toolResult" && message.toolName === "stop_subagent",
+  );
+  return stopResults.length < 2;
+}
+
+function setupToolCall(context: Context): { name: string; args: JsonObject } | undefined {
+  if (!hasToolResult(context, "Agent")) return { name: "Agent", args: spawnChildArgs() };
   if (!hasToolResult(context, "hardening_child_started_barrier")) {
-    return completeTool(model, "hardening_child_started_barrier", {});
+    return { name: "hardening_child_started_barrier", args: {} };
   }
   if (!hasToolResult(context, "agent_message")) {
-    return completeTool(model, "agent_message", {
-      to: captureChildId(context),
-      message: "HARDENING_QUEUED_STEER: this must be discarded by external abort.",
-    });
+    return {
+      name: "agent_message",
+      args: {
+        to: captureChildId(context),
+        message: "HARDENING_QUEUED_STEER: this must be discarded by external abort.",
+      },
+    };
   }
-  const stopResults = context.messages.filter(
-    (message: any) => message.role === "toolResult" && message.toolName === "stop_subagent",
-  );
-  if (MODE === "manual-stop" && stopResults.length < 2) {
-    return completeTool(model, "stop_subagent", { agent_id: captureChildId(context) });
+  if (needsManualStop(context)) {
+    return { name: "stop_subagent", args: { agent_id: captureChildId(context) } };
   }
   if (!hasToolResult(context, "hardening_parent_barrier")) {
-    return completeTool(model, "hardening_parent_barrier", {});
+    return { name: "hardening_parent_barrier", args: {} };
   }
-  if (allText.includes("<task-notification>") && !hasToolResult(context, "get_subagent_result")) {
-    const id = /<task-id>([^<]+)<\/task-id>/.exec(allText)?.[1] ?? "hardening-host-child";
-    const generation = /<generation>([^<]+)<\/generation>/.exec(allText)?.[1];
-    const status = /<status>([^<]+)<\/status>/.exec(allText)?.[1];
-    trace("notification_observed_by_parent", { id, generation, status });
-    return completeTool(model, "get_subagent_result", { agent_id: id });
-  }
-  if (hasToolResult(context, "get_subagent_result")) {
-    const resultMessage = context.messages.find(
-      (message: any) => message.role === "toolResult" && message.toolName === "get_subagent_result",
+  return undefined;
+}
+
+function readNotifiedResult(model: Model<Api>, allText: string) {
+  const id = /<task-id>([^<]+)<\/task-id>/.exec(allText)?.[1] ?? "hardening-host-child";
+  const generation = /<generation>([^<]+)<\/generation>/.exec(allText)?.[1];
+  const status = /<status>([^<]+)<\/status>/.exec(allText)?.[1];
+  trace("notification_observed_by_parent", { id, generation, status });
+  return completeTool(model, "get_subagent_result", { agent_id: id });
+}
+
+function reportTerminalObservation(model: Model<Api>, context: Context) {
+  const resultMessage = context.messages.find(
+    (message) => message.role === "toolResult" && message.toolName === "get_subagent_result",
+  );
+  if (!resultMessage) throw new Error("get_subagent_result result message is missing");
+  const resultText = JSON.stringify(resultMessage);
+  const statusBudget = resultText.includes(
+    `Status: ${MODE === "manual-stop" ? "stopped" : "budget_exceeded"}`,
+  );
+  if (childRequests !== 1 || childAbortedAt === undefined || !statusBudget) {
+    throw new Error(
+      `strict fixture assertion failed: requests=${childRequests}, abort=${childAbortedAt !== undefined}, budget=${statusBudget}`,
     );
-    if (!resultMessage) throw new Error("get_subagent_result result message is missing");
-    const resultText = JSON.stringify(resultMessage);
-    const statusBudget = resultText.includes(
-      `Status: ${MODE === "manual-stop" ? "stopped" : "budget_exceeded"}`,
-    );
-    if (childRequests !== 1 || childAbortedAt === undefined || !statusBudget) {
-      throw new Error(
-        `strict fixture assertion failed: requests=${childRequests}, abort=${childAbortedAt !== undefined}, budget=${statusBudget}`,
-      );
-    }
-    const observation = {
-      childRequests,
-      providerStartedBeforeAbort: childAbortedAt !== undefined,
-      noSecondChildRequest: childRequests === 1,
-      terminalResult: "inspect get_subagent_result tool result and session JSONL",
-    };
-    trace("assertions_passed", { statusBudget, getResultCalls: 1 });
-    trace("parent_continuation", observation);
-    return completeText(model, `HARDENING_HOST_OBSERVATION ${JSON.stringify(observation)}`);
   }
+  const observation = {
+    childRequests,
+    providerStartedBeforeAbort: childAbortedAt !== undefined,
+    noSecondChildRequest: childRequests === 1,
+    terminalResult: "inspect get_subagent_result tool result and session JSONL",
+  };
+  trace("assertions_passed", { statusBudget, getResultCalls: 1 });
+  trace("parent_continuation", observation);
+  return completeText(model, `HARDENING_HOST_OBSERVATION ${JSON.stringify(observation)}`);
+}
+
+function streamParent(model: Model<Api>, context: Context) {
+  const setup = setupToolCall(context);
+  if (setup) return completeTool(model, setup.name, setup.args);
+  const allText = contextText(context);
+  const hasResult = hasToolResult(context, "get_subagent_result");
+  if (allText.includes("<task-notification>") && !hasResult) {
+    return readNotifiedResult(model, allText);
+  }
+  if (hasResult) return reportTerminalObservation(model, context);
   trace("parent_idle_awaiting_followup");
   return completeText(model, "Awaiting the production completion follow-up.");
 }
 
-export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void> {
-  const generation = owner;
-  const wrapped = new Proxy(pi, {
-    get(target, property) {
-      if (property === "sendMessage") {
-        // SAFETY: The proxy preserves the host method's runtime arguments and only observes them.
-        return (...args: any[]) => {
-          trace("send_message", {
-            customType: args[0]?.customType,
-            content: String(args[0]?.content ?? ""),
-          });
-          // SAFETY: This is the original host method receiving its original argument list.
-          return (target.sendMessage as any)(...args);
-        };
-      }
-      if (property === "registerTool") {
-        // SAFETY: The proxy forwards the exact host tool definition after reading only its name.
-        return (definition: any) => {
-          trace("register_tool", { name: definition.name });
-          return target.registerTool(definition);
-        };
-      }
-      // SAFETY: Unknown properties are forwarded unchanged to the original ExtensionAPI object.
-      return (target as any)[property];
-    },
-  });
-  await subagentsExtension(wrapped);
+function streamFixture(model: Model<Api>, context: Context, options?: SimpleStreamOptions) {
+  const child = model.id === "child";
+  trace("provider_request", { child, messageCount: context.messages.length });
+  return child ? streamChild(model, options) : streamParent(model, context);
+}
 
+interface ProductionManager {
+  waitForAll(): Promise<void>;
+  getRecord(id: string): AgentRecord | undefined;
+}
+
+function productionManager(): ProductionManager | undefined {
+  const descriptor: TypedPropertyDescriptor<ProductionManager | undefined> | undefined =
+    Object.getOwnPropertyDescriptor(globalThis, Symbol.for("pi-subagents:manager"));
+  return descriptor?.value;
+}
+
+function fixtureModel(id: string, name: string) {
+  return {
+    id,
+    name,
+    reasoning: false,
+    input: ["text" as const],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 32_000,
+    maxTokens: 2_000,
+  };
+}
+
+function registerFixtureProvider(pi: ExtensionAPI): void {
   pi.registerProvider("hardening-fixture", {
     baseUrl: "http://127.0.0.1.invalid",
     apiKey: "fixture-inert-local-key",
     api: "hardening-fixture-api",
     authHeader: false,
     models: [
-      {
-        id: "parent",
-        name: "Hardening parent fixture",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32_000,
-        maxTokens: 2_000,
-      },
-      {
-        id: "child",
-        name: "Hardening child fixture",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 32_000,
-        maxTokens: 2_000,
-      },
+      fixtureModel("parent", "Hardening parent fixture"),
+      fixtureModel("child", "Hardening child fixture"),
     ],
     streamSimple: streamFixture,
   });
+}
 
+function registerChildStartedBarrier(pi: ExtensionAPI, generation: number): void {
   pi.registerTool({
     name: "hardening_child_started_barrier",
     label: "Wait for child provider",
@@ -355,7 +365,47 @@ export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void
       };
     },
   });
+}
 
+function releaseManuallyStoppedChild(manager: ProductionManager): void {
+  const record = childId === undefined ? undefined : manager.getRecord(childId);
+  trace("manual_stop_pending", {
+    resultConsumed: record?.resultConsumed === true,
+    terminalResultGeneration: record?.terminalResultGeneration,
+    generation: record?.resultGeneration,
+    id: childId,
+  });
+  if (
+    !record ||
+    record.resultConsumed ||
+    record.terminalResultGeneration === record.resultGeneration ||
+    !releaseChild
+  ) {
+    throw new Error("manual stop consumed or settled before the release barrier");
+  }
+  trace("child_unwind_released");
+  releaseChild();
+}
+
+function assertChildQueuesDiscarded(manager: ProductionManager): void {
+  if (!childId) throw new Error("fixture child ID was not captured");
+  const record = manager.getRecord(childId);
+  if (!record) throw new Error("production manager record unavailable after settlement");
+  const pendingSteers = record.pendingSteers?.length ?? 0;
+  const agent = record.session?.agent;
+  if (!(agent?.hasQueuedMessages instanceof Function)) {
+    throw new Error("required production session.agent.hasQueuedMessages seam unavailable");
+  }
+  const sessionHasQueuedMessages = agent.hasQueuedMessages();
+  trace("parent_barrier_child_settled", { pendingSteers, sessionHasQueuedMessages });
+  if (pendingSteers !== 0 || sessionHasQueuedMessages) {
+    throw new Error(
+      `external abort retained queues: pendingSteers=${pendingSteers}, session=${sessionHasQueuedMessages}`,
+    );
+  }
+}
+
+function registerParentBarrier(pi: ExtensionAPI, generation: number): void {
   pi.registerTool({
     name: "hardening_parent_barrier",
     label: "Hardening parent barrier",
@@ -363,49 +413,16 @@ export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void
     parameters: hostParams(obj({}, { open: true })),
     async execute() {
       trace("parent_barrier_started");
-      // SAFETY: This process-global registry is the production extension's documented interface.
-      const manager = (globalThis as any)[Symbol.for("pi-subagents:manager")];
-      if (!manager?.waitForAll) throw new Error("production manager registry unavailable");
-      if (MODE === "manual-stop") {
-        const record = manager.getRecord?.(childId);
-        trace("manual_stop_pending", {
-          resultConsumed: record?.resultConsumed === true,
-          terminalResultGeneration: record?.terminalResultGeneration,
-          generation: record?.resultGeneration,
-          id: childId,
-        });
-        if (
-          !record ||
-          record.resultConsumed ||
-          record.terminalResultGeneration === record.resultGeneration ||
-          !releaseChild
-        ) {
-          throw new Error("manual stop consumed or settled before the release barrier");
-        }
-        trace("child_unwind_released");
-        releaseChild();
-      }
+      const manager = productionManager();
+      if (!manager) throw new Error("production manager registry unavailable");
+      if (MODE === "manual-stop") releaseManuallyStoppedChild(manager);
       await bounded(
         manager.waitForAll(),
         7_000,
         "production manager did not settle before fixture deadline",
       );
       if (owner !== generation) throw new Error("fixture session is stale");
-      if (!childId) throw new Error("fixture child ID was not captured");
-      const record = manager.getRecord?.(childId);
-      if (!record) throw new Error("production manager record unavailable after settlement");
-      const pendingSteers = record?.pendingSteers?.length ?? 0;
-      const hasQueuedMessages = record.session?.agent?.hasQueuedMessages;
-      if (!hasQueuedMessages) {
-        throw new Error("required production session.agent.hasQueuedMessages seam unavailable");
-      }
-      const sessionHasQueuedMessages = hasQueuedMessages.call(record.session.agent);
-      trace("parent_barrier_child_settled", { pendingSteers, sessionHasQueuedMessages });
-      if (pendingSteers !== 0 || sessionHasQueuedMessages) {
-        throw new Error(
-          `external abort retained queues: pendingSteers=${pendingSteers}, session=${sessionHasQueuedMessages}`,
-        );
-      }
+      assertChildQueuesDiscarded(manager);
       await boundedDelay(350);
       if (owner !== generation) throw new Error("fixture session is stale");
       trace("parent_barrier_released");
@@ -417,20 +434,26 @@ export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void
       };
     },
   });
+}
 
-  const onStopped = () => trace("production_stopped_event");
+function installTraceHooks(pi: ExtensionAPI): void {
+  const onStopped = () => {
+    trace("production_stopped_event");
+  };
   const unsubscribeStopped = pi.events.on("subagents:stopped", onStopped);
-  pi.on("tool_execution_start", (event) =>
-    trace("tool_start", { toolName: event.toolName, args: JSON.stringify(event.args) }),
-  );
-  pi.on("tool_execution_end", (event) =>
+  pi.on("tool_execution_start", (event) => {
+    trace("tool_start", { toolName: event.toolName, args: JSON.stringify(event.args) });
+  });
+  pi.on("tool_execution_end", (event) => {
     trace("tool_end", {
       toolName: event.toolName,
       result: JSON.stringify(event.result),
       isError: event.isError,
-    }),
-  );
-  pi.on("turn_end", () => trace("turn_end"));
+    });
+  });
+  pi.on("turn_end", () => {
+    trace("turn_end");
+  });
   pi.on("session_shutdown", async () => {
     owner += 1;
     unsubscribeStopped();
@@ -444,4 +467,26 @@ export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void
     trace("session_shutdown");
     await flushTrace();
   });
+}
+
+export default async function hardeningHostProbe(pi: ExtensionAPI): Promise<void> {
+  const generation = owner;
+  const wrapped = makeExtensionAPI(pi, {
+    sendMessage: (message, options) => {
+      trace("send_message", {
+        customType: message.customType,
+        content: isString(message.content) ? message.content : JSON.stringify(message.content),
+      });
+      pi.sendMessage(message, options);
+    },
+    registerTool: (definition) => {
+      trace("register_tool", { name: definition.name });
+      pi.registerTool(definition);
+    },
+  });
+  await subagentsExtension(wrapped);
+  registerFixtureProvider(pi);
+  registerChildStartedBarrier(pi, generation);
+  registerParentBarrier(pi, generation);
+  installTraceHooks(pi);
 }

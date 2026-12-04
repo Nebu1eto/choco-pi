@@ -1,6 +1,6 @@
 import { isString } from "@choco-pi/code-mode/value-guards";
 import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
-import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import { DEFAULT_CODEX_BASE_URL } from "../providers/openai-codex/constants.ts";
 import { CODEX_CLI_ORIGINATOR, extractAccountId } from "../providers/openai-codex/headers.ts";
@@ -63,11 +63,11 @@ export type CodexToolProviderModelRegistry = Pick<
   Partial<Pick<ModelRegistry, "isUsingOAuth">>;
 
 export interface CodexToolProviderContext {
-  model: ExtensionContext["model"];
+  model: Model<Api> | undefined;
   modelRegistry: CodexToolProviderModelRegistry;
 }
 
-export type AllowConfiguredCodexToolProvider = (model: ExtensionContext["model"]) => boolean;
+export type AllowConfiguredCodexToolProvider = (model: Model<Api> | undefined) => boolean;
 
 const OPENAI_CODEX_PROVIDER = "openai-codex";
 const OPENAI_PROVIDER = "openai";
@@ -81,7 +81,8 @@ const PREFERRED_TOOL_MODEL_IDS = [
 ];
 
 export function resolveCodexApiProviderBaseUrl(modelBaseUrl: string | undefined): string {
-  const base = modelBaseUrl?.trim() || DEFAULT_CODEX_BASE_URL;
+  const trimmed = modelBaseUrl?.trim();
+  const base = trimmed === undefined || trimmed === "" ? DEFAULT_CODEX_BASE_URL : trimmed;
   const normalized = base.replace(/\/+$/, "");
   const url = URL.parse(normalized);
   if (url && (url.pathname === "" || url.pathname === "/")) return `${normalized}/api/codex`;
@@ -116,11 +117,11 @@ function headerValue(headers: ProviderHeaders | undefined, name: string): string
   return undefined;
 }
 
-function isResponsesModel(model: ExtensionContext["model"]): boolean {
-  return Boolean(model?.api?.includes("responses"));
+function isResponsesModel(model: Model<Api> | undefined): boolean {
+  return Boolean(model?.api.includes("responses"));
 }
 
-function isUsableOpenAICodexModel(model: ExtensionContext["model"]): boolean {
+function isUsableOpenAICodexModel(model: Model<Api> | undefined): boolean {
   return isOpenAICodexModel(model) && isResponsesModel(model);
 }
 
@@ -128,13 +129,13 @@ function firstOpenAICodexModel(models: Model<Api>[]): Model<Api> | undefined {
   return models.find(isUsableOpenAICodexModel);
 }
 
-function isUsableOpenAIPlatformModel(model: ExtensionContext["model"]): boolean {
+function isUsableOpenAIPlatformModel(model: Model<Api> | undefined): boolean {
   return isOpenAIPlatformModel(model) && isResponsesModel(model);
 }
 
 export function resolveOpenAIPlatformAuthModel(
   registry: Pick<CodexToolProviderModelRegistry, "find" | "getAvailable">,
-  preferredModelId?: string | undefined,
+  preferredModelId?: string,
 ): Model<Api> | undefined {
   const available = registry.getAvailable().filter((model) => isUsableOpenAIPlatformModel(model));
   if (available.length === 0) return undefined;
@@ -155,7 +156,7 @@ export function resolveOpenAIPlatformAuthModel(
 
 function resolveOpenAICodexAuthModel(
   registry: CodexToolProviderModelRegistry,
-  preferredModelId?: string | undefined,
+  preferredModelId?: string,
 ): Model<Api> | undefined {
   const direct = preferredModelId
     ? registry.find(OPENAI_CODEX_PROVIDER, preferredModelId)
@@ -223,14 +224,16 @@ export async function resolveOpenAICodexToolProvider(
   return resolveCodexToolProviderForModel(modelRegistry, model, true);
 }
 
-async function resolveCodexToolProviderForModel(
-  modelRegistry: CodexToolProviderModelRegistry,
+type ToolProviderAuth = Extract<
+  Awaited<ReturnType<CodexToolProviderModelRegistry["getApiKeyAndHeaders"]>>,
+  { ok: true }
+>;
+
+function resolveToolProviderTransport(
   model: Model<Api>,
-  requireOpenAI: boolean = false,
-): Promise<CodexToolProvider> {
-  const auth = await modelRegistry.getApiKeyAndHeaders(model);
-  if (!auth.ok) throw new CodexToolProviderError("auth", auth.error);
-  const resolvedBaseUrl = auth.baseUrl ?? model.baseUrl;
+  resolvedBaseUrl: string,
+  requireOpenAI: boolean,
+): boolean {
   const stockOpenAICodex = isOpenAICodexModel(model);
   const canonicalSubscription = isCanonicalCodexSubscriptionModel({
     ...model,
@@ -250,6 +253,10 @@ async function resolveCodexToolProviderForModel(
       "Resolved credential is not a canonical OpenAI Codex subscription.",
     );
   }
+  return codexTransport;
+}
+
+function resolveToolProviderToken(auth: ToolProviderAuth, codexTransport: boolean): string {
   const authorization = headerValue(auth.headers, "Authorization")
     ?.match(/^Bearer\s+(.+)$/i)?.[1]
     ?.trim();
@@ -259,14 +266,43 @@ async function resolveCodexToolProviderForModel(
       "missing_credentials",
       CODEX_TOOL_PROVIDER_UNSUPPORTED_MESSAGE,
     );
+  return token;
+}
+
+function resolveToolProviderBaseUrl(resolvedBaseUrl: string, codexTransport: boolean): string {
   const baseUrl = codexTransport
     ? resolveCodexApiProviderBaseUrl(resolvedBaseUrl)
-    : resolvedBaseUrl?.trim().replace(/\/+$/, "");
+    : resolvedBaseUrl.trim().replace(/\/+$/, "");
   if (!baseUrl)
     throw new CodexToolProviderError(
       "config",
       "Configured Responses provider is missing a base URL",
     );
+  return baseUrl;
+}
+
+function toolProviderAccountId(
+  auth: ToolProviderAuth,
+  token: string,
+  codexTransport: boolean,
+): string {
+  return (
+    headerValue(auth.headers, "chatgpt-account-id") ??
+    (codexTransport ? extractAccountId(token) : "")
+  );
+}
+
+async function resolveCodexToolProviderForModel(
+  modelRegistry: CodexToolProviderModelRegistry,
+  model: Model<Api>,
+  requireOpenAI: boolean = false,
+): Promise<CodexToolProvider> {
+  const auth = await modelRegistry.getApiKeyAndHeaders(model);
+  if (!auth.ok) throw new CodexToolProviderError("auth", auth.error);
+  const resolvedBaseUrl = auth.baseUrl ?? model.baseUrl;
+  const codexTransport = resolveToolProviderTransport(model, resolvedBaseUrl, requireOpenAI);
+  const token = resolveToolProviderToken(auth, codexTransport);
+  const baseUrl = resolveToolProviderBaseUrl(resolvedBaseUrl, codexTransport);
   const responsesUrl = codexTransport
     ? resolveCodexResponsesUrl(baseUrl)
     : resolveConfiguredResponsesUrl(baseUrl);
@@ -281,10 +317,7 @@ async function resolveCodexToolProviderForModel(
     searchUrl: resolveCodexSearchUrl(responsesUrl),
     model: model.id,
     token,
-    accountId: openAIPlatform
-      ? ""
-      : (headerValue(auth.headers, "chatgpt-account-id") ??
-        (codexTransport ? extractAccountId(token) : "")),
+    accountId: openAIPlatform ? "" : toolProviderAccountId(auth, token, codexTransport),
     ...conditionalProperties(openAIPlatform, {
       openAIPlatform: {
         subscriptionSignIn: isOpenAISubscriptionSignInModel(model, {
@@ -316,6 +349,6 @@ export function codexToolProviderEnv(provider: CodexToolProvider): NodeJS.Proces
     PI_CODEX_SEARCH_URL: provider.searchUrl,
     ...conditionalProperties(Boolean(provider.model), { PI_CODEX_MODEL: provider.model }),
   };
-  if (provider.route === "configured-responses") delete env["PI_CODEX_AGENT_IDENTITY_JWT"];
+  if (provider.route === "configured-responses") delete env.PI_CODEX_AGENT_IDENTITY_JWT;
   return env;
 }

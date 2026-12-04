@@ -9,8 +9,8 @@ import {
   normalizeCodexConversionConfig,
 } from "../src/adapter/activation/config.ts";
 import {
-  readCodexConversionConfig,
-  writeCodexConversionConfig,
+  readCodexConversionConfigFile,
+  writeCodexConversionConfigFile,
 } from "../src/adapter/activation/config-store.ts";
 
 const LEGACY_DOCUMENT = {
@@ -51,10 +51,13 @@ test("a settings write keeps retired keys of an existing legacy file", async (t)
   const path = join(dir, "choco-pi-codex.json");
   await writeFile(path, JSON.stringify(LEGACY_DOCUMENT), "utf8");
 
-  const config = readCodexConversionConfig(path);
+  const config = readCodexConversionConfigFile(path);
   assert.equal(config.ui.statusLine, false);
   assert.deepEqual(
-    writeCodexConversionConfig({ ...config, ui: { ...config.ui, statusLine: true } }, path),
+    await writeCodexConversionConfigFile(
+      { ...config, ui: { ...config.ui, statusLine: true } },
+      path,
+    ),
     {
       ok: true,
     },

@@ -150,15 +150,16 @@ function highlightedLines(
   }
 }
 
+function tokenKind(segment: string): "word" | "space" | "other" {
+  if (/^[\p{L}\p{N}_]/u.test(segment)) return "word";
+  return /^\s/u.test(segment) ? "space" : "other";
+}
+
 function tokenRanges(text: string): Array<{ value: string; start: number; end: number }> {
   const tokens: Array<{ value: string; start: number; end: number }> = [];
   let kind: "word" | "space" | "other" | undefined;
   for (const { segment, index } of GRAPHEMES.segment(text)) {
-    const next = /^[\p{L}\p{N}_]/u.test(segment)
-      ? "word"
-      : /^\s/u.test(segment)
-        ? "space"
-        : "other";
+    const next = tokenKind(segment);
     const last = tokens.at(-1);
     if (last && next === kind && next !== "other") {
       last.value += segment;
@@ -306,7 +307,7 @@ function lineBackground(kind: DiffLine["kind"]): DiffStyleBackground | undefined
 }
 
 function truecolorRgb(ansi: string, layer: 38 | 48): Rgb | undefined {
-  const match = ansi.match(new RegExp(`\\u001b\\[${layer};2;(\\d+);(\\d+);(\\d+)m`));
+  const match = new RegExp(`\\u001b\\[${layer};2;(\\d+);(\\d+);(\\d+)m`).exec(ansi);
   if (!match) return undefined;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }

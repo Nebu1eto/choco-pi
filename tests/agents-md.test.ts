@@ -6,17 +6,22 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
+import { hasFunctions, importModuleRecord } from "./helpers/runtime-load.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 
 const packageRoot = resolve("packages/choco-pi-agents-md/src");
 const STALE_CONTEXT_MESSAGE = "This extension ctx is stale after session replacement or reload.";
 const STATS_EVENT = "choco-pi-agents-md:session-stats";
 
 async function loadSubdir() {
-  return import(pathToFileURL(resolve(packageRoot, "subdir.ts")).href);
+  const subdir = await importModuleRecord(pathToFileURL(resolve(packageRoot, "subdir.ts")).href);
+  assert.ok(hasFunctions(subdir, ["registerAgentsMdAutoload"]));
+  return subdir;
 }
 
-async function loadAppendixConstants() {
-  return import(pathToFileURL(resolve(packageRoot, "appendix.ts")).href);
+function loadAppendixConstants() {
+  return import("../packages/choco-pi-agents-md/src/appendix.ts");
 }
 
 interface StubUi {
@@ -77,14 +82,17 @@ async function setup(
   registerAgentsMdAutoload(pi, dependencies);
   const ui = createStubUi();
   const baseCtx = { cwd: root, hasUI: true, ui };
-  pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, baseCtx);
+  void pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, baseCtx);
   return { pi, ui, baseCtx };
 }
 
-function appendixText(
-  result: { content: { type: string; text?: string }[] } | undefined,
-): string | undefined {
-  if (!result) return undefined;
+const toolResultValidator = compile(
+  obj({ content: arr(obj({ type: str(), text: opt(str()) }, { open: true })) }, { open: true }),
+);
+
+function appendixText(value: RuntimeValue): string | undefined {
+  if (!value) return undefined;
+  const result = assertValid(toolResultValidator, value, "tool_result patch");
   const block = result.content.findLast(
     (item) => item.type === "text" && item.text?.includes("<subdirectory_agents_context>"),
   );
@@ -103,7 +111,9 @@ function createSeamSignal() {
     async wait(message: string, timeoutMs = 5000): Promise<void> {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<never>((_, rejectTimeout) => {
-        timer = setTimeout(() => rejectTimeout(new Error(message)), timeoutMs);
+        timer = setTimeout(() => {
+          rejectTimeout(new Error(message));
+        }, timeoutMs);
       });
       try {
         await Promise.race([entered, timeout]);
@@ -124,19 +134,16 @@ test("injects the AGENTS.md chain root-first, leaf-last, skipping missing levels
     fs.writeFileSync(leaf, "leaf content");
 
     const { pi, baseCtx } = await setup(root);
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const result = (await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf), baseCtx)) as
-      | { content: { type: string; text?: string }[] }
-      | undefined;
+    const result = await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf), baseCtx);
 
     const text = appendixText(result);
     assert.ok(text, "expected an injected subdirectory_agents_context block");
-    const aIndex = text!.indexOf("A guidance");
-    const cIndex = text!.indexOf("C guidance");
+    const aIndex = text.indexOf("A guidance");
+    const cIndex = text.indexOf("C guidance");
     assert.ok(aIndex >= 0 && cIndex >= 0, "expected both A and C guidance in the appendix");
     assert.ok(aIndex < cIndex, "expected root-most AGENTS.md (a/) before leaf-most (a/b/c/)");
-    assert.ok(!text!.includes("root guidance"), "session root AGENTS.md must be excluded");
-    assert.ok(!text!.includes('path="a/b/AGENTS.md"'));
+    assert.ok(!text.includes("root guidance"), "session root AGENTS.md must be excluded");
+    assert.ok(!text.includes('path="a/b/AGENTS.md"'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -154,32 +161,96 @@ test("dedups: an already-injected AGENTS.md is not injected again for a later to
     fs.writeFileSync(leaf2, "two");
 
     const { pi, baseCtx } = await setup(root);
-
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const first = (await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf1), baseCtx)) as
-      | { content: { type: string; text?: string }[] }
-      | undefined;
+    const first = await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf1), baseCtx);
     const firstText = appendixText(first);
     assert.ok(firstText?.includes("A guidance"));
 
     const repeat = await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf1), baseCtx);
     assert.equal(repeat, undefined, "expected no injection on an exact repeat touch");
-
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const second = (await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf2), baseCtx)) as
-      | { content: { type: string; text?: string }[] }
-      | undefined;
+    const second = await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf2), baseCtx);
     const secondText = appendixText(second);
     assert.ok(secondText, "expected injection for the newly-reached D guidance");
-    assert.ok(secondText!.includes("D guidance"));
+    assert.ok(secondText.includes("D guidance"));
     assert.ok(
-      !secondText!.includes("A guidance"),
+      !secondText.includes("A guidance"),
       "A guidance was already injected and must not repeat",
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+type StaleTracker = {
+  stale: boolean;
+  contextAccesses: number;
+  piAccesses: number;
+  emissions: number;
+  statsEmissions: number;
+};
+
+function staleTracker(): StaleTracker {
+  return { stale: false, contextAccesses: 0, piAccesses: 0, emissions: 0, statsEmissions: 0 };
+}
+
+function readUnlessStale<Value>(tracker: StaleTracker, value: () => Value): Value {
+  if (tracker.stale) {
+    tracker.contextAccesses += 1;
+    throw new Error(STALE_CONTEXT_MESSAGE);
+  }
+  return value();
+}
+
+function staleAwareContext(baseCtx: { cwd: string; ui: StubUi }, tracker: StaleTracker) {
+  return {
+    get cwd() {
+      return readUnlessStale(tracker, () => baseCtx.cwd);
+    },
+    get hasUI() {
+      return readUnlessStale(tracker, () => true);
+    },
+    get ui() {
+      return readUnlessStale(tracker, () => baseCtx.ui);
+    },
+  };
+}
+
+function countEventsUntilStale(pi: ReturnType<typeof createStubPi>, tracker: StaleTracker): void {
+  Object.defineProperty(pi, "events", {
+    configurable: true,
+    get() {
+      if (tracker.stale) {
+        tracker.piAccesses += 1;
+        throw new Error(STALE_CONTEXT_MESSAGE);
+      }
+      return {
+        emit: (name: string) =>
+          name === STATS_EVENT ? tracker.statsEmissions++ : tracker.emissions++,
+      };
+    },
+  });
+}
+
+function deferFirstReadOf(targetPath: string, seam: ReturnType<typeof createSeamSignal>) {
+  let resolveDeferredRead: ((content: string) => void) | undefined;
+  const deferredRead = new Promise<string>((resolveRead) => {
+    resolveDeferredRead = resolveRead;
+  });
+  const state = { deferred: false };
+  return {
+    state,
+    release(content: string): void {
+      resolveDeferredRead?.(content);
+    },
+    readFile: async (filePath: string): Promise<string> => {
+      if (filePath === targetPath && !state.deferred) {
+        state.deferred = true;
+        seam.mark();
+        return deferredRead;
+      }
+      return fs.promises.readFile(filePath, "utf-8");
+    },
+  };
+}
 
 test("session shutdown invalidates a pending AGENTS.md read before extension replacement", async () => {
   const parent = makeTmpTree();
@@ -192,79 +263,38 @@ test("session shutdown invalidates a pending AGENTS.md read before extension rep
     fs.writeFileSync(leaf, "leaf");
 
     const nestedAgentsPath = fs.realpathSync(path.join(nested, "AGENTS.md"));
-    let resolveDeferredRead: ((content: string) => void) | undefined;
-    const deferredRead = new Promise<string>((resolveRead) => {
-      resolveDeferredRead = resolveRead;
-    });
-    let deferred = false;
     const seam = createSeamSignal();
-    const { pi, baseCtx } = await setup(root, {
-      readFile: async (filePath) => {
-        if (filePath === nestedAgentsPath && !deferred) {
-          deferred = true;
-          seam.mark();
-          return deferredRead;
-        }
-        return fs.promises.readFile(filePath, "utf-8");
-      },
-    });
+    const read = deferFirstReadOf(nestedAgentsPath, seam);
+    const { pi, baseCtx } = await setup(root, { readFile: read.readFile });
 
-    let oldWrapperIsStale = false;
-    let staleContextAccesses = 0;
-    const oldCtx = {
-      get cwd() {
-        if (oldWrapperIsStale) {
-          staleContextAccesses += 1;
-          throw new Error(STALE_CONTEXT_MESSAGE);
-        }
-        return baseCtx.cwd;
-      },
-      get hasUI() {
-        if (oldWrapperIsStale) {
-          staleContextAccesses += 1;
-          throw new Error(STALE_CONTEXT_MESSAGE);
-        }
-        return true;
-      },
-      get ui() {
-        if (oldWrapperIsStale) {
-          staleContextAccesses += 1;
-          throw new Error(STALE_CONTEXT_MESSAGE);
-        }
-        return baseCtx.ui;
-      },
-    };
-    let stalePiAccesses = 0;
-    let emissions = 0;
-    let statsEmissions = 0;
-    Object.defineProperty(pi, "events", {
-      configurable: true,
-      get() {
-        if (oldWrapperIsStale) {
-          stalePiAccesses += 1;
-          throw new Error(STALE_CONTEXT_MESSAGE);
-        }
-        return { emit: (name: string) => (name === STATS_EVENT ? statsEmissions++ : emissions++) };
-      },
-    });
+    const tracker = staleTracker();
+    const oldCtx = staleAwareContext(baseCtx, tracker);
+    countEventsUntilStale(pi, tracker);
 
     const oldResultPromise = pi.handlers
       .get("tool_result")
       ?.call(undefined, readToolResultEvent(leaf), oldCtx);
     assert.ok(oldResultPromise instanceof Promise);
     await seam.wait("the old handler must be paused in the injected read seam");
-    assert.equal(deferred, true, "the old handler must be paused in the injected read seam");
+    assert.equal(
+      read.state.deferred,
+      true,
+      "the old handler must be paused in the injected read seam",
+    );
 
-    pi.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, baseCtx);
-    oldWrapperIsStale = true;
-    resolveDeferredRead?.("nested guidance");
+    void pi.handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "reload" },
+      baseCtx,
+    );
+    tracker.stale = true;
+    read.release("nested guidance");
 
     assert.equal(await oldResultPromise, undefined);
-    assert.equal(staleContextAccesses, 0, "stale ctx must not be accessed after the read");
-    assert.equal(stalePiAccesses, 0, "stale pi must not be accessed after the read");
-    assert.equal(emissions, 0, "the stale handler must not emit lifecycle events");
+    assert.equal(tracker.contextAccesses, 0, "stale ctx must not be accessed after the read");
+    assert.equal(tracker.piAccesses, 0, "stale pi must not be accessed after the read");
+    assert.equal(tracker.emissions, 0, "the stale handler must not emit lifecycle events");
     assert.equal(
-      statsEmissions,
+      tracker.statsEmissions,
       1,
       "shutdown flushes session stats once, before the wrapper goes stale",
     );
@@ -316,7 +346,7 @@ for (const sessionEvent of ["session_start", "session_tree"] as const) {
       assert.equal(deferred, true, "the stale read must pause at the injected seam");
 
       const currentCtx = { cwd: parent, hasUI: true, ui: createStubUi() };
-      pi.handlers.get(sessionEvent)?.({ type: sessionEvent, reason: "new" }, currentCtx);
+      void pi.handlers.get(sessionEvent)?.({ type: sessionEvent, reason: "new" }, currentCtx);
       resolveDeferredRead?.("nested guidance");
       assert.equal(await staleResultPromise, undefined);
       assert.equal(emissions, 0, "the stale read must not emit lifecycle events");
@@ -325,13 +355,9 @@ for (const sessionEvent of ["session_start", "session_tree"] as const) {
         sessionEvent === "session_start" ? 1 : 0,
         "only a new session flushes the previous session's stats",
       );
-
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      const currentResult = (await pi.handlers
+      const currentResult = await pi.handlers
         .get("tool_result")
-        ?.call(undefined, readToolResultEvent(leaf), currentCtx)) as
-        | { content: { type: string; text?: string }[] }
-        | undefined;
+        ?.call(undefined, readToolResultEvent(leaf), currentCtx);
       const currentText = appendixText(currentResult);
       assert.ok(currentText?.includes("project guidance"));
       assert.ok(
@@ -363,21 +389,18 @@ test("caps total injected appendix size, dropping the root-most files first", as
     fs.writeFileSync(leaf, "leaf");
 
     const { pi, baseCtx } = await setup(root);
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const result = (await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf), baseCtx)) as
-      | { content: { type: string; text?: string }[] }
-      | undefined;
+    const result = await pi.handlers.get("tool_result")?.(readToolResultEvent(leaf), baseCtx);
     const text = appendixText(result);
     assert.ok(text, "expected an injected appendix");
     assert.ok(
-      text!.length <= MAX_TOTAL_APPENDIX_CHARS + 2000,
+      text.length <= MAX_TOTAL_APPENDIX_CHARS + 2000,
       "appendix should respect the total size cap (plus wrapper markup)",
     );
     assert.ok(
-      !text!.includes("L1:xxx"),
+      !text.includes("L1:xxx"),
       "expected the root-most oversized file to be dropped first",
     );
-    assert.ok(text!.includes("L4:"), "expected the leaf-most oversized file to survive the cap");
+    assert.ok(text.includes("L4:"), "expected the leaf-most oversized file to survive the cap");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

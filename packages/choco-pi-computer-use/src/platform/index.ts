@@ -59,39 +59,47 @@ class UnsupportedPlatformBackend implements ComputerUsePlatformBackend {
     this.name = platform === "win32" ? "windows" : "linux";
   }
 
-  private unsupported(): never {
-    throw new Error(`pi-computer-use does not support platform '${this.platform}' yet.`);
+  private unsupportedError(): Error {
+    return new Error(`pi-computer-use does not support platform '${this.platform}' yet.`);
   }
 
-  async ensureReady(): Promise<never> {
-    this.unsupported();
+  private unsupported(): never {
+    throw this.unsupportedError();
   }
-  async listApps(): Promise<never> {
-    this.unsupported();
+
+  private rejectUnsupported(): Promise<never> {
+    return Promise.reject(this.unsupportedError());
   }
-  async listRoots(): Promise<never> {
-    this.unsupported();
+
+  ensureReady(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async getFrontmost(): Promise<never> {
-    this.unsupported();
+  listApps(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async focusWindow(): Promise<never> {
-    this.unsupported();
+  listRoots(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async restoreUserFocus(): Promise<never> {
-    this.unsupported();
+  getFrontmost(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async observe(): Promise<never> {
-    this.unsupported();
+  focusWindow(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async act(): Promise<never> {
-    this.unsupported();
+  restoreUserFocus(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async readText(): Promise<never> {
-    this.unsupported();
+  observe(): Promise<never> {
+    return this.rejectUnsupported();
   }
-  async waitFor(): Promise<never> {
-    this.unsupported();
+  act(): Promise<never> {
+    return this.rejectUnsupported();
+  }
+  readText(): Promise<never> {
+    return this.rejectUnsupported();
+  }
+  waitFor(): Promise<never> {
+    return this.rejectUnsupported();
   }
   isBrowserApp(): never {
     this.unsupported();
@@ -99,8 +107,8 @@ class UnsupportedPlatformBackend implements ComputerUsePlatformBackend {
   isChromeFamilyApp(): never {
     this.unsupported();
   }
-  async openBrowserLocation(): Promise<boolean> {
-    this.unsupported();
+  openBrowserLocation(): Promise<boolean> {
+    return this.rejectUnsupported();
   }
 }
 

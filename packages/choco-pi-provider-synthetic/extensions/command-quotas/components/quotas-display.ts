@@ -67,10 +67,10 @@ function renderProgressBar(
 
 export class QuotasComponent implements Component {
   private state: QuotasState = { type: "loading" };
-  private theme: Theme;
-  private tui: TUI;
-  private onClose: () => void;
-  private onRefetch: () => void;
+  private readonly theme: Theme;
+  private readonly tui: TUI;
+  private readonly onClose: () => void;
+  private readonly onRefetch: () => void;
   private loader: Loader | null = null;
 
   constructor(theme: Theme, tui: TUI, onClose: () => void, onRefetch: () => void) {

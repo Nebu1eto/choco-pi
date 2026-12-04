@@ -20,7 +20,7 @@ import {
   type RgbColorValue,
   type TerminalColorMode,
 } from "@earendil-works/pi-tui";
-import { isFunction, reinterpretHostValue, type RuntimeValue } from "./lib/runtime-values.ts";
+import { isBoolean, isFunction, isRuntimeRecord, type RuntimeValue } from "./lib/runtime-values.ts";
 
 export const CHOCO_PI_DESCRIPTION = "choco-pi is an opinionated coding agent harness built on Pi.";
 
@@ -32,7 +32,8 @@ export async function readHarnessVersion(
 ): Promise<string | undefined> {
   let parsed: RuntimeValue;
   try {
-    parsed = reinterpretHostValue<RuntimeValue>(JSON.parse(await readFile(manifestUrl, "utf8")));
+    const decoded: unknown = JSON.parse(await readFile(manifestUrl, "utf8"));
+    parsed = decoded;
   } catch {
     return undefined;
   }
@@ -256,47 +257,71 @@ interface StartupPolicy {
 
 type HostPredicate = (this: RuntimeValue) => RuntimeValue;
 
-function verboseHost(host: RuntimeValue): boolean {
-  if (host === undefined || host === null) return false;
-  const options = reinterpretHostValue<Record<string, RuntimeValue>>(host)["options"];
-  if (options === undefined || options === null) return false;
-  return reinterpretHostValue<Record<string, RuntimeValue>>(options)["verbose"] === true;
+type PolicyRecord = Record<PropertyKey, RuntimeValue>;
+
+type PolicyPrototype = PolicyRecord | InteractiveMode;
+
+type PolicyStore = PolicyRecord | typeof globalThis;
+
+function isHostPredicate(value: RuntimeValue): value is HostPredicate {
+  return isFunction(value);
 }
 
-export function installStartupPolicy(
-  prototype: Record<PropertyKey, RuntimeValue> = reinterpretHostValue<
-    Record<PropertyKey, RuntimeValue>
-  >(InteractiveMode.prototype),
-  store: Record<PropertyKey, RuntimeValue> = reinterpretHostValue<
-    Record<PropertyKey, RuntimeValue>
-  >(globalThis),
-): StartupPolicy {
-  const existing = store[STARTUP_POLICY];
-  if (existing !== undefined && existing !== null)
-    return reinterpretHostValue<StartupPolicy>(existing);
-  const policy: StartupPolicy = {};
-  const showHeader = prototype["shouldShowStartupHeader"];
-  const showDetails = prototype["shouldShowStartupDetails"];
-  if (!isFunction(showHeader) || !isFunction(showDetails)) return policy;
-  Object.defineProperty(store, STARTUP_POLICY, {
-    configurable: true,
-    writable: true,
-    value: policy,
-  });
+function isStartupPolicy(value: RuntimeValue): value is StartupPolicy {
+  return (
+    isRuntimeRecord(value) && (value.headerShown === undefined || isBoolean(value.headerShown))
+  );
+}
 
-  const originalShowHeader = reinterpretHostValue<HostPredicate>(showHeader);
-  prototype["shouldShowStartupHeader"] = function patchedShouldShowStartupHeader(
-    this: RuntimeValue,
-  ): boolean {
+function ownValue(owner: PolicyPrototype | PolicyStore, key: PropertyKey): RuntimeValue {
+  const value: unknown = Object.getOwnPropertyDescriptor(owner, key)?.value;
+  return value;
+}
+
+function verboseHost(host: RuntimeValue): boolean {
+  return isRuntimeRecord(host) && isRuntimeRecord(host.options) && host.options.verbose === true;
+}
+
+function patchStartupPredicates(
+  prototype: PolicyPrototype,
+  originalShowHeader: HostPredicate,
+  policy: StartupPolicy,
+): void {
+  const patchedShouldShowStartupHeader: HostPredicate = function patchedShouldShowStartupHeader() {
     const shown = originalShowHeader.call(this) === true;
     policy.headerShown = shown;
     return shown;
   };
-  prototype["shouldShowStartupDetails"] = function patchedShouldShowStartupDetails(
-    this: RuntimeValue,
-  ): boolean {
-    return verboseHost(this);
-  };
+  const patchedShouldShowStartupDetails: HostPredicate =
+    function patchedShouldShowStartupDetails() {
+      return verboseHost(this);
+    };
+  Object.defineProperty(prototype, "shouldShowStartupHeader", {
+    value: patchedShouldShowStartupHeader,
+  });
+  Object.defineProperty(prototype, "shouldShowStartupDetails", {
+    value: patchedShouldShowStartupDetails,
+  });
+}
+
+export function installStartupPolicy(
+  prototype?: PolicyRecord,
+  store?: PolicyRecord,
+): StartupPolicy {
+  const target: PolicyPrototype = prototype ?? InteractiveMode.prototype;
+  const slots: PolicyStore = store ?? globalThis;
+  const existing = ownValue(slots, STARTUP_POLICY);
+  if (isStartupPolicy(existing)) return existing;
+  const policy: StartupPolicy = {};
+  const showHeader = ownValue(target, "shouldShowStartupHeader");
+  const showDetails = ownValue(target, "shouldShowStartupDetails");
+  if (!isHostPredicate(showHeader) || !isFunction(showDetails)) return policy;
+  Object.defineProperty(slots, STARTUP_POLICY, {
+    configurable: true,
+    writable: true,
+    value: policy,
+  });
+  patchStartupPredicates(target, showHeader, policy);
   return policy;
 }
 

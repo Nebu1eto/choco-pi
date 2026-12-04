@@ -80,6 +80,7 @@ export function resolvePickerKey(data: string): PickerKey | undefined {
       return { kind: "act", action: "rollback" };
     case "f":
       return { kind: "act", action: "fork" };
+    case undefined:
     default:
       return undefined;
   }

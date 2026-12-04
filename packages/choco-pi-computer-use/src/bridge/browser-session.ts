@@ -53,7 +53,7 @@ export async function withBrowserWrite<T>(contextId: string, work: () => Promise
   const result = await resourceScheduler.write(resourceKey, baseEpoch, async (nextEpoch) => {
     state.resourceKey = resourceKey;
     state.epoch = nextEpoch;
-    return await work();
+    return work();
   });
   return result.value;
 }
@@ -159,9 +159,10 @@ export function freeTcpPort(): Promise<number> {
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       const port = address instanceof Object ? address.port : 0;
-      server.close(() =>
-        port > 0 ? resolve(port) : reject(new Error("Could not allocate a local CDP port.")),
-      );
+      server.close(() => {
+        if (port > 0) resolve(port);
+        else reject(new Error("Could not allocate a local CDP port."));
+      });
     });
   });
 }
@@ -231,9 +232,8 @@ export async function performLaunchBrowser(
   const page = (await listCdpPageContexts())[0];
   if (!page) throw new Error("Managed browser launched without a CDP page context.");
   const resourceKey = `cdp:${page.targetId}`;
-  const scheduled = await resourceScheduler.read(
-    resourceKey,
-    async () => await cdpSnapshotForContext(page.contextId),
+  const scheduled = await resourceScheduler.read(resourceKey, async () =>
+    cdpSnapshotForContext(page.contextId),
   );
   if (!scheduled.value) throw new Error("Managed browser page could not be observed after launch.");
   return browserObservationResult(scheduled.value, resourceKey, scheduled.epoch, "launch_browser");
@@ -252,11 +252,11 @@ export async function performNavigateBrowser(
     throw new Error("navigate_browser.url must be an absolute HTTP(S) URL.");
   const baseSnapshot = operationState().browserSnapshot;
   if (!baseSnapshot) throw new Error("Browser navigation requires a complete base observation.");
-  return await withBrowserWrite(contextId, async () => {
+  return withBrowserWrite(contextId, async () => {
     const ok = await cdpNavigateContext(contextId, url);
     if (!ok)
       throw new Error(`Browser context '${contextId}' is no longer available. Observe it again.`);
-    return await refreshBrowserSnapshot(contextId, "navigate_browser", {
+    return refreshBrowserSnapshot(contextId, "navigate_browser", {
       stateId: baseSnapshot.snapshotId,
       outline: baseSnapshot.outline,
     });
@@ -274,7 +274,7 @@ export async function performEvaluateBrowser(
     throw new Error("evaluate_browser.expression must be non-empty JavaScript.");
   const baseSnapshot = operationState().browserSnapshot;
   if (!baseSnapshot) throw new Error("Browser evaluation requires a complete base observation.");
-  return await withBrowserWrite(contextId, async () => {
+  return withBrowserWrite(contextId, async () => {
     const result = await cdpEvaluateForContext(contextId, expression);
     if (!result)
       throw new Error(`Browser context '${contextId}' is no longer available. Observe it again.`);

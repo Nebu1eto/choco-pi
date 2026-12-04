@@ -1,5 +1,6 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { compile, int, lit, obj, oneOf, str, union, unknown } from "@earendil-works/pi-schema";
 import { Text } from "@earendil-works/pi-tui";
 import type { ColorSource, ColorSpec } from "./config.ts";
 import { formatCount, formatElapsedDuration } from "./format.ts";
@@ -10,8 +11,8 @@ import {
   type BoundaryValue,
   isBoundaryRecord,
   isNumber,
-  isObjectValue,
   isString,
+  isRuntimeArray,
 } from "./runtime-values.ts";
 
 export const TURN_SUMMARY_ENTRY_TYPE = "zentui-turn-summary";
@@ -247,7 +248,7 @@ function normalizeTaggedIntervals(intervals: readonly TaggedInterval[]): TaggedI
     ].sort((left, right) => left - right);
     if (sources.length === 0) continue;
     const previous = result.at(-1);
-    if (previous && previous.end === start && sameSources(previous.sources, sources)) {
+    if (previous?.end === start && sameSources(previous.sources, sources)) {
       previous.end = end;
     } else result.push({ start, end, sources });
   }
@@ -356,72 +357,261 @@ type ValidatedEvent = {
   oversizedSnapshot: boolean;
 };
 
+type TrackedEventType = ValidatedEvent["type"];
+type ContentItemType = "text" | "toolCall" | "thinking";
+
+const DELTA_EVENT_TYPES = ["text_delta", "thinking_delta", "toolcall_delta"] as const;
+const BOUNDARY_EVENT_TYPES = ["thinking_start", "thinking_end"] as const;
+const TRACKED_EVENT_TYPES: ReadonlySet<string> = new Set<TrackedEventType>([
+  ...DELTA_EVENT_TYPES,
+  ...BOUNDARY_EVENT_TYPES,
+]);
+
+const ContentIndexSchema = int({ minimum: 0, maximum: MAX_CONTENT_INDEX });
+const PartialMessageSchema = obj({ content: unknown() }, { open: true });
+const isTrackedStreamEvent = compile(
+  union([
+    obj(
+      {
+        type: oneOf(DELTA_EVENT_TYPES),
+        contentIndex: ContentIndexSchema,
+        delta: str(),
+        partial: PartialMessageSchema,
+      },
+      { open: true },
+    ),
+    obj(
+      {
+        type: oneOf(BOUNDARY_EVENT_TYPES),
+        contentIndex: ContentIndexSchema,
+        partial: PartialMessageSchema,
+      },
+      { open: true },
+    ),
+  ]),
+).check;
+const isTextItem = compile(obj({ type: lit("text"), text: str() }, { open: true })).check;
+const isThinkingItem = compile(
+  obj({ type: lit("thinking"), thinking: str() }, { open: true }),
+).check;
+const isToolCallItem = compile(
+  obj(
+    { type: lit("toolCall"), id: str(), name: str(), arguments: obj({}, { open: true }) },
+    { open: true },
+  ),
+).check;
+
+function isTrackedEventType(type: string): type is TrackedEventType {
+  return TRACKED_EVENT_TYPES.has(type);
+}
+
+function isDeltaEvent(type: TrackedEventType): boolean {
+  return type === "text_delta" || type === "thinking_delta" || type === "toolcall_delta";
+}
+
+function contentItemType(type: TrackedEventType): ContentItemType {
+  if (type === "text_delta") return "text";
+  if (type === "toolcall_delta") return "toolCall";
+  return "thinking";
+}
+
+function contentSnapshot(
+  content: readonly BoundaryValue[],
+  contentIndex: number,
+  type: TrackedEventType,
+): string | undefined | false {
+  if (!(contentIndex in content)) return type === "toolcall_delta" ? false : undefined;
+  const item = content[contentIndex];
+  const expectedType = contentItemType(type);
+  if (expectedType === "text") return isTextItem(item) ? item.text : false;
+  if (expectedType === "thinking") return isThinkingItem(item) ? item.thinking : false;
+  return isToolCallItem(item) ? undefined : false;
+}
+
 function validateEvent(
   event: AssistantMessageEvent | undefined,
 ): ValidatedEvent | undefined | false {
-  if (!event) return undefined;
-  if (
-    event.type !== "text_delta" &&
-    event.type !== "thinking_delta" &&
-    event.type !== "toolcall_delta" &&
-    event.type !== "thinking_start" &&
-    event.type !== "thinking_end"
-  )
-    return undefined;
-  if (!isBoundaryRecord(event)) return false;
-  const record: BoundaryRecord = event;
-  const rawContentIndex = record.contentIndex;
-  if (!isNonnegativeSafeInteger(rawContentIndex) || rawContentIndex > MAX_CONTENT_INDEX)
-    return false;
-  const partial = record.partial;
-  if (!isBoundaryRecord(partial)) return false;
-  const content = partial.content;
-  if (!Array.isArray(content)) return false;
-  const contentIndex = rawContentIndex;
-  const isDelta =
-    event.type === "text_delta" ||
-    event.type === "thinking_delta" ||
-    event.type === "toolcall_delta";
-  const rawDelta = record.delta;
-  if (isDelta && !isString(rawDelta)) return false;
-  const expectedType =
-    event.type === "text_delta"
-      ? "text"
-      : event.type === "toolcall_delta"
-        ? "toolCall"
-        : "thinking";
-  let cumulative: string | undefined;
-  if (event.type === "toolcall_delta" && !(contentIndex in content)) return false;
-  if (contentIndex in content) {
-    const item = content[contentIndex];
-    if (!isBoundaryRecord(item)) return false;
-    const itemRecord = item;
-    if (itemRecord.type !== expectedType) return false;
-    if (expectedType === "toolCall") {
-      if (
-        !isString(itemRecord.id) ||
-        !isString(itemRecord.name) ||
-        !itemRecord.arguments ||
-        !isObjectValue(itemRecord.arguments) ||
-        Array.isArray(itemRecord.arguments)
-      )
-        return false;
-    } else {
-      const field = expectedType === "text" ? "text" : "thinking";
-      const snapshot = itemRecord[field];
-      if (!isString(snapshot)) return false;
-      cumulative = snapshot;
-    }
-  }
-  const delta = isDelta && isString(rawDelta) ? rawDelta : undefined;
+  if (!event || !isTrackedEventType(event.type)) return undefined;
+  const candidate: BoundaryValue = event;
+  if (!isTrackedStreamEvent(candidate)) return false;
+  const content = candidate.partial.content;
+  if (!isRuntimeArray(content)) return false;
+  const cumulative = contentSnapshot(content, candidate.contentIndex, candidate.type);
+  if (cumulative === false) return false;
+  const delta = "delta" in candidate ? candidate.delta : undefined;
   return {
-    type: event.type,
-    contentIndex,
+    type: candidate.type,
+    contentIndex: candidate.contentIndex,
     delta,
     cumulative,
     oversizedDelta: (delta?.length ?? 0) > MAX_DELTA_UNITS,
     oversizedSnapshot: (cumulative?.length ?? 0) > MAX_SNAPSHOT_UNITS,
   };
+}
+
+type StreamEventChanges = { thoughtChanged: boolean; contentChanged: boolean };
+
+function recordFinalSnapshot(
+  response: ResponseState,
+  tokens: InteractionTokens | undefined,
+): "final" | "last-snapshot" | "no-snapshot" {
+  if (!tokens) return response.hasSnapshot ? "last-snapshot" : "no-snapshot";
+  response.snapshot = tokens;
+  response.hasSnapshot = true;
+  return "final";
+}
+
+function settledRunCount(interaction: InteractionState, idle: boolean): number {
+  const splitIndex = idle
+    ? interaction.runs.length
+    : interaction.runs.findIndex((run) => !run.ended);
+  return splitIndex < 0 ? interaction.runs.length : splitIndex;
+}
+
+function hasFoldedWork(interaction: InteractionState): boolean {
+  return (
+    interaction.foldedCommitted.input > 0 ||
+    interaction.foldedCommitted.output > 0 ||
+    interaction.thoughtCoverage.intervals.some((interval) => interval.sources.includes(0))
+  );
+}
+
+function settledThoughtIntervals(
+  interaction: InteractionState,
+  settledRuns: RunState[],
+): TaggedInterval[] {
+  const settledSources = new Set([0, ...settledRuns.map((run) => run.ordinal)]);
+  return interaction.thoughtCoverage.intervals.filter((interval) =>
+    interval.sources.some((source) => settledSources.has(source)),
+  );
+}
+
+function remainingThoughtCoverage(
+  interaction: InteractionState,
+  remaining: RunState[],
+): TaggedInterval[] {
+  const remainingSources = new Set(remaining.map((run) => run.ordinal));
+  return interaction.thoughtCoverage.intervals
+    .map((interval) => ({
+      ...interval,
+      sources: interval.sources.filter((source) => remainingSources.has(source)),
+    }))
+    .filter((interval) => interval.sources.length > 0);
+}
+
+function restartOpenThoughtBlocks(runs: RunState[], at: number): void {
+  for (const block of runs.flatMap((run) => [...(run.response?.thoughtBlocks.values() ?? [])])) {
+    if (block.startedAt !== undefined && !block.closed) block.startedAt = at;
+  }
+}
+
+function carryOverInteraction(
+  interaction: InteractionState,
+  remaining: RunState[],
+  settledIntervals: TaggedInterval[],
+  at: number,
+): InteractionState {
+  const difference = cappedTaggedDifference(
+    remainingThoughtCoverage(interaction, remaining),
+    settledIntervals,
+  );
+  restartOpenThoughtBlocks(remaining, at);
+  return {
+    startedAt: remaining[0]?.startedAt ?? at,
+    runOrdinal: interaction.runOrdinal,
+    runs: remaining,
+    activeRun: remaining.find((run) => !run.ended),
+    foldedCommitted: { input: 0, output: 0 },
+    thoughtCoverage: {
+      intervals: difference.intervals,
+      incomplete: interaction.thoughtCoverage.incomplete || difference.incomplete,
+    },
+  };
+}
+
+function contentBlockKind(type: TrackedEventType): "text" | "toolcall" | "thinking" {
+  if (type === "text_delta") return "text";
+  if (type === "toolcall_delta") return "toolcall";
+  return "thinking";
+}
+
+function contentBlockKey(event: ValidatedEvent): string {
+  return `${contentBlockKind(event.type)}:${event.contentIndex}`;
+}
+
+function freezeContentBlock(response: ResponseState, block: ContentBlock): void {
+  block.frozen = true;
+  response.estimateIncomplete = true;
+}
+
+function contentBlockFor(response: ResponseState, key: string): ContentBlock | undefined {
+  const existing = response.contentBlocks.get(key);
+  if (existing) return existing;
+  if (response.contentBlocks.size >= MAX_CONTENT_BLOCKS) {
+    response.estimateIncomplete = true;
+    return undefined;
+  }
+  const block: ContentBlock = {
+    acceptedLength: 0,
+    codePoints: 0,
+    pendingHighSurrogate: false,
+    headHash: HASH_OFFSET,
+    headUnits: 0,
+    tail: "",
+    frozen: false,
+  };
+  response.contentBlocks.set(key, block);
+  return block;
+}
+
+function acceptedContentSuffix(
+  response: ResponseState,
+  block: ContentBlock,
+  event: ValidatedEvent,
+): string | undefined {
+  const snapshot = event.cumulative;
+  if (snapshot === undefined) return event.delta ?? "";
+  if (snapshot.length < block.acceptedLength) return undefined;
+  if (!contentFingerprintMatches(block, snapshot)) {
+    freezeContentBlock(response, block);
+    return undefined;
+  }
+  if (snapshot.length === block.acceptedLength) return undefined;
+  if (snapshot.length - block.acceptedLength > MAX_DELTA_UNITS) {
+    freezeContentBlock(response, block);
+    return undefined;
+  }
+  return snapshot.slice(block.acceptedLength);
+}
+
+function updateContentFingerprint(block: ContentBlock, suffix: string): void {
+  if (block.headUnits < HEAD_UNITS) {
+    const taken = Math.min(HEAD_UNITS - block.headUnits, suffix.length);
+    block.headHash = hashUnits(suffix, 0, taken, block.headHash);
+    block.headUnits += taken;
+  }
+  block.tail =
+    suffix.length >= TAIL_UNITS
+      ? suffix.slice(-TAIL_UNITS)
+      : `${block.tail}${suffix}`.slice(-TAIL_UNITS);
+}
+
+function appendContent(response: ResponseState, block: ContentBlock, suffix: string): boolean {
+  if (block.acceptedLength + suffix.length > MAX_SNAPSHOT_UNITS) {
+    freezeContentBlock(response, block);
+    return false;
+  }
+  const counted = appendCodePoints(suffix, block.pendingHighSurrogate);
+  if (response.generatedCodePoints + counted.codePoints > MAX_GENERATED_CODE_POINTS) {
+    freezeContentBlock(response, block);
+    return false;
+  }
+  updateContentFingerprint(block, suffix);
+  block.acceptedLength += suffix.length;
+  block.codePoints += counted.codePoints;
+  block.pendingHighSurrogate = counted.pendingHighSurrogate;
+  response.generatedCodePoints += counted.codePoints;
+  return true;
 }
 
 export class InteractionMetricsTracker {
@@ -432,15 +622,13 @@ export class InteractionMetricsTracker {
   agentStart(now = this.now()): AgentStartResult {
     const at = safeTime(now);
     const interactionStarted = this.interaction === undefined;
-    if (!this.interaction) {
-      this.interaction = {
-        startedAt: at,
-        runOrdinal: 0,
-        runs: [],
-        foldedCommitted: { input: 0, output: 0 },
-        thoughtCoverage: { intervals: [], incomplete: false },
-      };
-    }
+    this.interaction ??= {
+      startedAt: at,
+      runOrdinal: 0,
+      runs: [],
+      foldedCommitted: { input: 0, output: 0 },
+      thoughtCoverage: { intervals: [], incomplete: false },
+    };
     const previous = this.interaction.activeRun;
     if (previous && !previous.ended) {
       if (previous.response) {
@@ -494,18 +682,7 @@ export class InteractionMetricsTracker {
     if (!tokens && !validated) return unchanged;
     const response = this.responseForUpdate(run, message);
     if (!response) return unchanged;
-    let thoughtChanged = false;
-    let contentChanged = false;
-    if (validated) {
-      if (validated.type.startsWith("thinking"))
-        thoughtChanged = this.applyThoughtEvent(run, response, validated, now);
-      if (
-        validated.type === "text_delta" ||
-        validated.type === "thinking_delta" ||
-        validated.type === "toolcall_delta"
-      )
-        contentChanged = this.applyContentEvent(response, validated);
-    }
+    const { thoughtChanged, contentChanged } = this.applyStreamEvent(run, response, validated, now);
     const usageChanged = tokens ? this.applyLiveUsage(response, tokens) : false;
     const display = this.liveDisplay(response);
     const displayChanged = !this.sameDisplay(response.lastDisplay, display);
@@ -517,6 +694,22 @@ export class InteractionMetricsTracker {
     };
   }
 
+  private applyStreamEvent(
+    run: RunState,
+    response: ResponseState,
+    event: ValidatedEvent | undefined,
+    now: number,
+  ): StreamEventChanges {
+    if (!event) return { thoughtChanged: false, contentChanged: false };
+    const thoughtChanged = event.type.startsWith("thinking")
+      ? this.applyThoughtEvent(run, response, event, now)
+      : false;
+    const contentChanged = isDeltaEvent(event.type)
+      ? this.applyContentEvent(response, event)
+      : false;
+    return { thoughtChanged, contentChanged };
+  }
+
   messageEnd(message: InteractionMessage, now = this.now()): MessageEndResult {
     const run = this.activeRun();
     if (!run || message.role !== "assistant") return { status: "rejected" };
@@ -524,17 +717,10 @@ export class InteractionMetricsTracker {
     const key = responseIdKey(message);
     const response = run.response;
     if (!response?.authorized) return { status: "rejected" };
-    if (key && this.isDuplicateId(run, key)) return { status: "duplicate" };
-    if (response.responseIdKey && key && response.responseIdKey !== key)
-      return { status: "rejected" };
-    if (!response.responseIdKey && key) response.responseIdKey = key;
+    const admission = this.admitResponseId(run, response, key);
+    if (admission !== "accepted") return { status: admission };
     const preCloseDisplay = this.liveDisplay(response);
-    let source: "final" | "last-snapshot" | "no-snapshot";
-    if (tokens) {
-      response.snapshot = tokens;
-      response.hasSnapshot = true;
-      source = "final";
-    } else source = response.hasSnapshot ? "last-snapshot" : "no-snapshot";
+    const source = recordFinalSnapshot(response, tokens);
     this.commitSnapshot(run, response);
     const committed = this.totalTokens();
     const preserveEstimate = source !== "final" && response.lastDisplay?.outputApproximate === true;
@@ -544,6 +730,17 @@ export class InteractionMetricsTracker {
     run.lastClosedDisplay = preserveEstimate ? displayTokens : undefined;
     this.closeResponse(run, response, now);
     return { status: "accepted", tokens: committed, displayTokens, source };
+  }
+
+  private admitResponseId(
+    run: RunState,
+    response: ResponseState,
+    key: string | undefined,
+  ): "accepted" | "duplicate" | "rejected" {
+    if (key && this.isDuplicateId(run, key)) return "duplicate";
+    if (response.responseIdKey && key && response.responseIdKey !== key) return "rejected";
+    if (!response.responseIdKey && key) response.responseIdKey = key;
+    return "accepted";
   }
 
   agentEnd(now = this.now()): void {
@@ -578,67 +775,43 @@ export class InteractionMetricsTracker {
     const interaction = this.interaction;
     if (!interaction) return undefined;
     const at = safeTime(now);
-    const splitIndex = idle
-      ? interaction.runs.length
-      : interaction.runs.findIndex((run) => !run.ended);
-    const settledCount = splitIndex < 0 ? interaction.runs.length : splitIndex;
-    const hasFolded =
-      interaction.foldedCommitted.input > 0 ||
-      interaction.foldedCommitted.output > 0 ||
-      interaction.thoughtCoverage.intervals.some((interval) => interval.sources.includes(0));
-    if (settledCount === 0 && !hasFolded) return undefined;
+    const settledCount = settledRunCount(interaction, idle);
+    if (settledCount === 0 && !hasFoldedWork(interaction)) return undefined;
     const settledRuns = interaction.runs.slice(0, settledCount);
     for (const run of interaction.runs) this.retainOpenThought(run, at);
     for (const run of settledRuns) {
       if (run.response) this.closeResponse(run, run.response, at);
     }
-    const settledSources = new Set([0, ...settledRuns.map((run) => run.ordinal)]);
-    const settledIntervals = interaction.thoughtCoverage.intervals.filter((interval) =>
-      interval.sources.some((source) => settledSources.has(source)),
-    );
-    let tokens = interaction.foldedCommitted;
-    for (const run of settledRuns) tokens = addTokens(tokens, this.runTokens(run));
-    const summary: TurnSummaryMetrics = {
-      durationMs: durationMs(interaction.startedAt, now),
-      thoughtDurationMs: intervalDuration(settledIntervals),
-      input: tokens.input,
-      output: tokens.output,
-    };
+    const settledIntervals = settledThoughtIntervals(interaction, settledRuns);
+    const summary = this.turnSummary(interaction, settledRuns, settledIntervals, now);
     const remaining = interaction.runs.slice(settledCount);
     if (remaining.length === 0) {
       this.interaction = undefined;
       return { summary };
     }
-    const remainingSources = new Set(remaining.map((run) => run.ordinal));
-    const remainingCoverage = interaction.thoughtCoverage.intervals
-      .map((interval) => ({
-        ...interval,
-        sources: interval.sources.filter((source) => remainingSources.has(source)),
-      }))
-      .filter((interval) => interval.sources.length > 0);
-    const difference = cappedTaggedDifference(remainingCoverage, settledIntervals);
-    for (const run of remaining) {
-      for (const block of run.response?.thoughtBlocks.values() ?? []) {
-        if (block.startedAt !== undefined && !block.closed) block.startedAt = at;
-      }
-    }
-    const nextStartedAt = remaining[0]?.startedAt ?? at;
-    this.interaction = {
-      startedAt: nextStartedAt,
-      runOrdinal: interaction.runOrdinal,
-      runs: remaining,
-      activeRun: remaining.find((run) => !run.ended),
-      foldedCommitted: { input: 0, output: 0 },
-      thoughtCoverage: {
-        intervals: difference.intervals,
-        incomplete: interaction.thoughtCoverage.incomplete || difference.incomplete,
-      },
-    };
+    const carried = carryOverInteraction(interaction, remaining, settledIntervals, at);
+    this.interaction = carried;
     return {
       summary,
-      nextStartedAt,
+      nextStartedAt: carried.startedAt,
       nextTokens: this.currentDisplayTokens(),
       nextThought: this.currentThought(at),
+    };
+  }
+
+  private turnSummary(
+    interaction: InteractionState,
+    settledRuns: RunState[],
+    settledIntervals: TaggedInterval[],
+    now: number,
+  ): TurnSummaryMetrics {
+    let tokens = interaction.foldedCommitted;
+    for (const run of settledRuns) tokens = addTokens(tokens, this.runTokens(run));
+    return {
+      durationMs: durationMs(interaction.startedAt, now),
+      thoughtDurationMs: intervalDuration(settledIntervals),
+      input: tokens.input,
+      output: tokens.output,
     };
   }
 
@@ -716,10 +889,8 @@ export class InteractionMetricsTracker {
   private responseForUpdate(run: RunState, message: InteractionMessage): ResponseState | undefined {
     const key = responseIdKey(message);
     const response = run.response;
-    if (!response?.authorized || (key && this.isDuplicateId(run, key))) return undefined;
-    if (response.responseIdKey && key && response.responseIdKey !== key) return undefined;
-    if (!response.responseIdKey && key) response.responseIdKey = key;
-    return response;
+    if (!response?.authorized) return undefined;
+    return this.admitResponseId(run, response, key) === "accepted" ? response : undefined;
   }
 
   private isDuplicateId(run: RunState, key: string): boolean {
@@ -731,82 +902,18 @@ export class InteractionMetricsTracker {
       response.estimateIncomplete = true;
       return false;
     }
+    const key = contentBlockKey(event);
     if (event.oversizedDelta || event.oversizedSnapshot) {
       response.estimateIncomplete = true;
-      const existing = response.contentBlocks.get(
-        `${event.type === "text_delta" ? "text" : event.type === "toolcall_delta" ? "toolcall" : "thinking"}:${event.contentIndex}`,
-      );
+      const existing = response.contentBlocks.get(key);
       if (existing) existing.frozen = true;
       return false;
     }
-    const contentType =
-      event.type === "text_delta"
-        ? "text"
-        : event.type === "toolcall_delta"
-          ? "toolcall"
-          : "thinking";
-    const key = `${contentType}:${event.contentIndex}`;
-    let block = response.contentBlocks.get(key);
-    if (!block) {
-      if (response.contentBlocks.size >= MAX_CONTENT_BLOCKS) {
-        response.estimateIncomplete = true;
-        return false;
-      }
-      block = {
-        acceptedLength: 0,
-        codePoints: 0,
-        pendingHighSurrogate: false,
-        headHash: HASH_OFFSET,
-        headUnits: 0,
-        tail: "",
-        frozen: false,
-      };
-      response.contentBlocks.set(key, block);
-    }
-    if (block.frozen) return false;
-    let suffix = event.delta ?? "";
-    if (event.cumulative !== undefined) {
-      const snapshot = event.cumulative;
-      if (snapshot.length < block.acceptedLength) return false;
-      if (!contentFingerprintMatches(block, snapshot)) {
-        block.frozen = true;
-        response.estimateIncomplete = true;
-        return false;
-      }
-      if (snapshot.length === block.acceptedLength) return false;
-      if (snapshot.length - block.acceptedLength > MAX_DELTA_UNITS) {
-        block.frozen = true;
-        response.estimateIncomplete = true;
-        return false;
-      }
-      suffix = snapshot.slice(block.acceptedLength);
-    }
-    if (suffix.length === 0) return false;
-    if (block.acceptedLength + suffix.length > MAX_SNAPSHOT_UNITS) {
-      block.frozen = true;
-      response.estimateIncomplete = true;
-      return false;
-    }
-    const counted = appendCodePoints(suffix, block.pendingHighSurrogate);
-    if (response.generatedCodePoints + counted.codePoints > MAX_GENERATED_CODE_POINTS) {
-      block.frozen = true;
-      response.estimateIncomplete = true;
-      return false;
-    }
-    if (block.headUnits < HEAD_UNITS) {
-      const taken = Math.min(HEAD_UNITS - block.headUnits, suffix.length);
-      block.headHash = hashUnits(suffix, 0, taken, block.headHash);
-      block.headUnits += taken;
-    }
-    block.tail =
-      suffix.length >= TAIL_UNITS
-        ? suffix.slice(-TAIL_UNITS)
-        : `${block.tail}${suffix}`.slice(-TAIL_UNITS);
-    block.acceptedLength += suffix.length;
-    block.codePoints += counted.codePoints;
-    block.pendingHighSurrogate = counted.pendingHighSurrogate;
-    response.generatedCodePoints += counted.codePoints;
-    return true;
+    const block = contentBlockFor(response, key);
+    if (!block || block.frozen) return false;
+    const suffix = acceptedContentSuffix(response, block, event);
+    if (!suffix) return false;
+    return appendContent(response, block, suffix);
   }
 
   private applyThoughtEvent(

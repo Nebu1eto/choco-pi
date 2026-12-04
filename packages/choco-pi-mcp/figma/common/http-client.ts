@@ -22,9 +22,9 @@ export interface RequestJsonOptions extends Omit<RequestInit, "body" | "headers"
 }
 
 export interface HttpClient {
-  request<T = FigmaValue>(path: string, options?: RequestJsonOptions): Promise<T>;
-  get<T = FigmaValue>(path: string, options?: RequestJsonOptions): Promise<T>;
-  post<T = FigmaValue>(path: string, body?: FigmaValue, options?: RequestJsonOptions): Promise<T>;
+  request(path: string, options?: RequestJsonOptions): Promise<FigmaValue>;
+  get(path: string, options?: RequestJsonOptions): Promise<FigmaValue>;
+  post(path: string, body?: FigmaValue, options?: RequestJsonOptions): Promise<FigmaValue>;
   download(url: string, options?: RequestJsonOptions): Promise<ArrayBuffer>;
 }
 
@@ -34,15 +34,17 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       isHeadersFactory(options.headers) ? await options.headers() : (options.headers ?? undefined),
     );
     if (extra) {
-      new Headers(extra).forEach((value, key) => headers.set(key, value));
+      new Headers(extra).forEach((value, key) => {
+        headers.set(key, value);
+      });
     }
     return headers;
   }
 
-  async function request<T = FigmaValue>(
+  async function request(
     path: string,
     requestOptions: RequestJsonOptions = {},
-  ): Promise<T> {
+  ): Promise<FigmaValue> {
     const url = buildUrl(options.baseUrl, path);
     const { body, headers: extraHeaders, timeoutMs, ...initOptions } = requestOptions;
     const headers = await mergedHeaders(extraHeaders);
@@ -54,7 +56,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
     }
 
     const response = await fetchWithTimeout(url, init, timeoutMs ?? options.timeoutMs);
-    return parseResponse<T>(response, options.service);
+    return parseResponse(response, options.service);
   }
 
   async function download(
@@ -95,12 +97,13 @@ async function fetchWithTimeout(
   timeoutMs = 30_000,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
-    timeoutMs,
-  );
+  const timeout = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
   const upstream = init.signal;
-  const abort = () => controller.abort(upstream?.reason);
+  const abort = () => {
+    controller.abort(upstream?.reason);
+  };
   upstream?.addEventListener("abort", abort, { once: true });
 
   try {
@@ -111,7 +114,7 @@ async function fetchWithTimeout(
   }
 }
 
-async function parseResponse<T>(response: Response, service?: string): Promise<T> {
+async function parseResponse(response: Response, service?: string): Promise<FigmaValue> {
   const body = await safeBody(response);
   if (!response.ok) {
     throw new ApiError(
@@ -121,8 +124,7 @@ async function parseResponse<T>(response: Response, service?: string): Promise<T
       service,
     );
   }
-  // SAFETY: each caller supplies the response type documented for its Figma REST endpoint; safeBody preserves the parsed JSON representation unchanged.
-  return body as T;
+  return body;
 }
 
 async function safeBody(response: Response): Promise<FigmaValue> {

@@ -11,6 +11,7 @@ import type {
 import { calculateCost } from "@earendil-works/pi-ai";
 import { isThinkingPart, retainThoughtSignature } from "@earendil-works/pi-ai/api/google-shared";
 import type { StreamPart, StreamResponse, StreamUsageMetadata } from "./chunks.ts";
+import { nonEmptyText } from "../text.ts";
 
 const LENGTH_REASONS: ReadonlySet<string> = new Set(["MAX_TOKENS", "CONTINUATION"]);
 
@@ -126,7 +127,7 @@ export class ResponseAccumulator {
 
   #textPart(part: StreamPart, text: string): void {
     const thinking = isThinkingPart(part);
-    const incoming = part.thoughtSignature || undefined;
+    const incoming = nonEmptyText(part.thoughtSignature);
     let block = this.#open;
     const existing = block ? signatureOf(block) : undefined;
     const sameKind = block !== undefined && (block.type === "thinking") === thinking;

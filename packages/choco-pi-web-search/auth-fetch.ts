@@ -1,8 +1,8 @@
 import { isConfigObject, readWebSearchConfigStrict } from "./config-loader.ts";
 import { normalizeHostname } from "./ssrf-protection.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
 
-const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
+const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 const AUTH_PROFILE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 export type AuthFetchRequest = true | string;
@@ -34,7 +34,9 @@ export async function resolveAuthFetchProfile(
 ): Promise<AuthFetchProfile> {
   const profiles = await loadAuthFetchProfiles();
   if (profiles.length === 0) {
-    throw new Error(`auth requires at least one authFetch profile in ${WEB_SEARCH_CONFIG_PATH}`);
+    throw new Error(
+      `auth requires at least one authFetch profile in ${WEB_SEARCH_CONFIG_LOCATION}`,
+    );
   }
   if (request === true) {
     if (profiles.length !== 1) {
@@ -75,10 +77,10 @@ export function authFetchRedirectGuard(profile: AuthFetchProfile, from: URL, to:
 }
 
 async function loadAuthFetchProfiles(): Promise<AuthFetchProfile[]> {
-  const parsed = await readWebSearchConfigStrict(getWebSearchConfigPath());
+  const parsed = await readWebSearchConfigStrict();
   if (parsed.authFetch === undefined || parsed.authFetch === null) return [];
   if (!isConfigObject(parsed.authFetch)) {
-    throw new Error(`authFetch in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+    throw new Error(`authFetch in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
   return Object.entries(parsed.authFetch).map(([name, value]) => parseProfile(name, value));
 }
@@ -99,25 +101,25 @@ function parseProfile(name: string, value: JsonValue | undefined): AuthFetchProf
   }
   if (!isJsonObject(value)) {
     throw new Error(
-      `authFetch.${name} in ${WEB_SEARCH_CONFIG_PATH} must be an array of hosts or an object`,
+      `authFetch.${name} in ${WEB_SEARCH_CONFIG_LOCATION} must be an array of hosts or an object`,
     );
   }
   const config = value;
   if (!Array.isArray(config.hosts)) {
     throw new Error(
-      `authFetch.${name}.hosts in ${WEB_SEARCH_CONFIG_PATH} must be a non-empty array of hostnames`,
+      `authFetch.${name}.hosts in ${WEB_SEARCH_CONFIG_LOCATION} must be a non-empty array of hostnames`,
     );
   }
   const redirects = config.redirects ?? "same-origin";
   if (redirects !== "same-origin") {
     throw new Error(
-      `authFetch.${name}.redirects in ${WEB_SEARCH_CONFIG_PATH} must be "same-origin"`,
+      `authFetch.${name}.redirects in ${WEB_SEARCH_CONFIG_LOCATION} must be "same-origin"`,
     );
   }
   const cache = config.cache ?? "session";
   if (cache !== "session" && cache !== "off") {
     throw new Error(
-      `authFetch.${name}.cache in ${WEB_SEARCH_CONFIG_PATH} must be "session" or "off"`,
+      `authFetch.${name}.cache in ${WEB_SEARCH_CONFIG_LOCATION} must be "session" or "off"`,
     );
   }
   const chromeProfile = parseChromeProfile(config.chromeProfile, `authFetch.${name}.chromeProfile`);
@@ -133,10 +135,12 @@ function parseProfile(name: string, value: JsonValue | undefined): AuthFetchProf
 
 function parseHosts(value: JsonValue[], label: string): string[] {
   if (value.length === 0)
-    throw new Error(`${label} in ${WEB_SEARCH_CONFIG_PATH} must be a non-empty array of hostnames`);
+    throw new Error(
+      `${label} in ${WEB_SEARCH_CONFIG_LOCATION} must be a non-empty array of hostnames`,
+    );
   const hosts = value.map((entry) => {
     if (!isString(entry))
-      throw new Error(`${label} in ${WEB_SEARCH_CONFIG_PATH} must contain only hostnames`);
+      throw new Error(`${label} in ${WEB_SEARCH_CONFIG_LOCATION} must contain only hostnames`);
     return parseHost(entry, label);
   });
   return [...new Set(hosts)];
@@ -146,7 +150,7 @@ function parseHost(value: string, label: string): string {
   const host = normalizeHostname(value.trim());
   if (!host || host.startsWith(".") || host.endsWith(".") || /\s|[\\/?:#@*]/.test(host)) {
     throw new Error(
-      `${label} in ${WEB_SEARCH_CONFIG_PATH} contains an invalid hostname: ${JSON.stringify(value)}`,
+      `${label} in ${WEB_SEARCH_CONFIG_LOCATION} contains an invalid hostname: ${JSON.stringify(value)}`,
     );
   }
   if (
@@ -154,7 +158,7 @@ function parseHost(value: string, label: string): string {
     !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(host)
   ) {
     throw new Error(
-      `${label} in ${WEB_SEARCH_CONFIG_PATH} contains an invalid hostname: ${JSON.stringify(value)}`,
+      `${label} in ${WEB_SEARCH_CONFIG_LOCATION} contains an invalid hostname: ${JSON.stringify(value)}`,
     );
   }
   return host;
@@ -162,7 +166,8 @@ function parseHost(value: string, label: string): string {
 
 function parseChromeProfile(value: JsonValue | undefined, label: string): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (!isString(value)) throw new Error(`${label} in ${WEB_SEARCH_CONFIG_PATH} must be a string`);
+  if (!isString(value))
+    throw new Error(`${label} in ${WEB_SEARCH_CONFIG_LOCATION} must be a string`);
   const normalized = value.trim();
   if (
     !normalized ||
@@ -172,7 +177,7 @@ function parseChromeProfile(value: JsonValue | undefined, label: string): string
     normalized.includes("\\")
   ) {
     throw new Error(
-      `${label} in ${WEB_SEARCH_CONFIG_PATH} must be a profile directory name, not a path`,
+      `${label} in ${WEB_SEARCH_CONFIG_LOCATION} must be a profile directory name, not a path`,
     );
   }
   return normalized;

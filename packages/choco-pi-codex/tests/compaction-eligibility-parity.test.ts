@@ -90,25 +90,29 @@ function configFor(edit: ConfigEdit): CodexConversionConfig {
   return config;
 }
 
+function eligibilityRows() {
+  return Object.entries(CONFIGS).flatMap(([name, edit]) => {
+    const config = configFor(edit);
+    return Object.entries(MODELS).flatMap(([modelName, model]) =>
+      [undefined, true, false].map((trusted) => ({
+        label: `${name} / ${modelName} / trusted=${trusted}`,
+        config,
+        model,
+        options: { canonicalAliasEndpointTrusted: trusted },
+      })),
+    );
+  });
+}
+
 test("eligibility equals resolveCodexRuntimePlan(...).nativeCompaction across exits (table)", () => {
   let natives = 0;
   let rows = 0;
-  for (const [name, edit] of Object.entries(CONFIGS)) {
-    const config = configFor(edit);
-    for (const [modelName, model] of Object.entries(MODELS)) {
-      for (const trusted of [undefined, true, false]) {
-        const options = { canonicalAliasEndpointTrusted: trusted };
-        const plan = resolveCodexRuntimePlan({ model }, config, config.executionMode, options);
-        const eligible = resolveNativeCompactionEligibility(model, config, options);
-        assert.equal(
-          eligible,
-          plan.nativeCompaction,
-          `${name} / ${modelName} / trusted=${trusted}`,
-        );
-        rows++;
-        if (eligible) natives++;
-      }
-    }
+  for (const { label, config, model, options } of eligibilityRows()) {
+    const plan = resolveCodexRuntimePlan({ model }, config, config.executionMode, options);
+    const eligible = resolveNativeCompactionEligibility(model, config, options);
+    assert.equal(eligible, plan.nativeCompaction, label);
+    rows++;
+    if (eligible) natives++;
   }
   assert.ok(natives > 0 && natives < rows, `${natives}/${rows}`);
   const on = configFor(() => {});

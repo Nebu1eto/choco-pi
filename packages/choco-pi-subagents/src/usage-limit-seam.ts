@@ -231,7 +231,7 @@ export function readUsageLimitPolicy(owner: string | undefined): UsageLimitPolic
     const registry = globalThis as typeof globalThis & UsageLimitPolicyRegistry;
     const slot = registry[USAGE_LIMIT_POLICY_SYMBOL];
     if (!(slot instanceof Map)) return undefined;
-    const candidate: HostSlotValue = slot.get(owner);
+    const candidate: unknown = slot.get(owner);
     if (!isUsageLimitPolicy(candidate) || candidate.owner !== owner) return undefined;
     return candidate;
   } catch {
@@ -263,10 +263,14 @@ class PolicyTimeoutError extends Error {
 function withinPolicyTimeout<Result>(call: Promise<Result>): Promise<Result> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new PolicyTimeoutError()), POLICY_CALL_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      reject(new PolicyTimeoutError());
+    }, POLICY_CALL_TIMEOUT_MS);
     timer.unref?.();
   });
-  return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([call, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 export async function preferenceFromPolicy(policy: UsageLimitPolicy): Promise<OnUsageLimit> {
@@ -435,7 +439,7 @@ export function latestCodexUsageLimitEntry(
 ): CodexUsageLimitEntry | undefined {
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
-    if (entry === undefined || entry.type !== "custom") continue;
+    if (entry?.type !== "custom") continue;
     if (entry.customType !== CODEX_USAGE_LIMIT_ENTRY) continue;
     const data = entry.data;
     if (!isCodexUsageLimitEntry(data)) continue;

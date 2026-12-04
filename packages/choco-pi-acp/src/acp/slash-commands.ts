@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import type { Dirent } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { AvailableCommand } from "@agentclientprotocol/sdk";
+import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
 
 export type FileSlashCommand = {
@@ -27,84 +28,84 @@ function parseFrontmatter(content: string): ParsedPromptFile {
   const remaining = content.slice(endIndex + 4).trim();
 
   for (const line of frontmatterBlock.split("\n")) {
-    const match = line.match(/^(\w+):\s*(.*)$/);
+    const match = /^(\w+):\s*(.*)$/.exec(line);
     if (match) frontmatter[match[1]] = match[2].trim();
   }
 
   return { frontmatter, content: remaining };
 }
 
-function loadCommandsFromDir(
+async function loadCommandsFromDir(
   dir: string,
   source: "user" | "project",
   subdir = "",
-): FileSlashCommand[] {
-  const commands: FileSlashCommand[] = [];
-  if (!existsSync(dir)) return commands;
-
+): Promise<FileSlashCommand[]> {
+  let entries: Dirent[];
   try {
-    const entries = readdirSync(dir, { withFileTypes: true });
-
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-
-      if (entry.isDirectory()) {
-        const newSubdir = subdir ? `${subdir}:${entry.name}` : entry.name;
-        commands.push(...loadCommandsFromDir(fullPath, source, newSubdir));
-        continue;
-      }
-
-      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-
-      try {
-        const rawContent = readFileSync(fullPath, "utf-8");
-        const { frontmatter, content } = parseFrontmatter(rawContent);
-
-        const name = entry.name.slice(0, -3);
-
-        const sourceStr =
-          source === "user"
-            ? subdir
-              ? `(user:${subdir})`
-              : "(user)"
-            : subdir
-              ? `(project:${subdir})`
-              : "(project)";
-
-        let description = frontmatter.description || "";
-        if (!description) {
-          const firstLine = content.split("\n").find((l) => l.trim());
-          if (firstLine) {
-            description = firstLine.slice(0, 60);
-            if (firstLine.length > 60) description += "...";
-          }
-        }
-
-        description = description ? `${description} ${sourceStr}` : sourceStr;
-
-        commands.push({
-          name,
-          description,
-          content,
-          source: sourceStr,
-        });
-      } catch {}
-    }
-  } catch {}
-
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  let commands: FileSlashCommand[] = [];
+  for (const entry of entries) {
+    commands = commands.concat(await loadEntryCommands(dir, entry, source, subdir));
+  }
   return commands;
 }
 
-export function loadSlashCommands(cwd: string): FileSlashCommand[] {
-  const commands: FileSlashCommand[] = [];
+async function loadEntryCommands(
+  dir: string,
+  entry: Dirent,
+  source: "user" | "project",
+  subdir: string,
+): Promise<FileSlashCommand[]> {
+  const fullPath = join(dir, entry.name);
+  if (entry.isDirectory()) {
+    return loadCommandsFromDir(fullPath, source, subdir ? `${subdir}:${entry.name}` : entry.name);
+  }
+  if (!entry.isFile() || !entry.name.endsWith(".md")) return [];
+  const command = await loadCommandFile(fullPath, entry.name, commandSourceLabel(source, subdir));
+  return command ? [command] : [];
+}
 
+function commandSourceLabel(source: "user" | "project", subdir: string): string {
+  return subdir ? `(${source}:${subdir})` : `(${source})`;
+}
+
+async function loadCommandFile(
+  fullPath: string,
+  fileName: string,
+  sourceStr: string,
+): Promise<FileSlashCommand | undefined> {
+  try {
+    const rawContent = await readFile(fullPath, "utf-8");
+    const { frontmatter, content } = parseFrontmatter(rawContent);
+    const summary = frontmatter.description || firstLineSummary(content);
+    return {
+      name: fileName.slice(0, -3),
+      description: summary ? `${summary} ${sourceStr}` : sourceStr,
+      content,
+      source: sourceStr,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function firstLineSummary(content: string): string {
+  const firstLine = content.split("\n").find((l) => l.trim());
+  if (!firstLine) return "";
+  return firstLine.length > 60 ? `${firstLine.slice(0, 60)}...` : firstLine;
+}
+
+export async function loadSlashCommands(cwd: string): Promise<FileSlashCommand[]> {
   const userDir = join(piAgentDir(process.env), "prompts");
   const projectDir = resolve(cwd, ".pi", "prompts");
-
-  commands.push(...loadCommandsFromDir(userDir, "user"));
-  commands.push(...loadCommandsFromDir(projectDir, "project"));
-
-  return commands;
+  const [user, project] = await Promise.all([
+    loadCommandsFromDir(userDir, "user"),
+    loadCommandsFromDir(projectDir, "project"),
+  ]);
+  return user.concat(project);
 }
 
 export function toAvailableCommands(fileCommands: FileSlashCommand[]): AvailableCommand[] {

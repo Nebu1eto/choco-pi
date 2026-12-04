@@ -15,7 +15,6 @@ import type { Static } from "@earendil-works/pi-schema";
 import { parseAntigravityApiKey } from "../auth/oauth.ts";
 import { ANTIGRAVITY_IMAGES_API } from "../catalog/group.ts";
 import { postV1InternalText } from "../client/http.ts";
-import type { FetchLike } from "../client/http.ts";
 import { ANTIGRAVITY_ENDPOINTS, DEFAULT_ANTIGRAVITY_ENDPOINT, SIGN_IN_HINT } from "../config.ts";
 import {
   AntigravityError,
@@ -23,11 +22,10 @@ import {
   formatAntigravityErrorMessage,
 } from "../errors.ts";
 import {
-  DEFAULT_TRANSPORT_RETRIES,
-  MAX_TRANSPORT_RETRIES,
-  MAX_TRANSPORT_RETRY_DELAY_MS,
   requestHeaders,
+  requireSerializedBody,
   retryDelayFor,
+  transportRetryLimits,
 } from "../stream/index.ts";
 
 export const DEFAULT_IMAGE_TIMEOUT_MS = 300_000;
@@ -165,13 +163,10 @@ function usageOf(model: ImageModel<ImageApi>, metadata: ImageUsageMetadata): Usa
   return usage;
 }
 
-function applyResponse(
-  output: AssistantImages,
-  model: ImageModel<ImageApi>,
-  response: ImageResponse,
-): void {
-  if (response.responseId) output.responseId = response.responseId;
-  if (response.usageMetadata) output.usage = usageOf(model, response.usageMetadata);
+type ImageCandidate = NonNullable<ImageResponse["candidates"]>[number];
+type ImageCandidatePart = NonNullable<NonNullable<ImageCandidate["content"]>["parts"]>[number];
+
+function acceptedCandidate(response: ImageResponse): ImageCandidate {
   const blockReason = response.promptFeedback?.blockReason;
   if (blockReason) {
     throw new AntigravityError({
@@ -188,22 +183,128 @@ function applyResponse(
       detail: `the model stopped with finish reason ${finishReason}`,
     });
   }
+  return candidate;
+}
+
+function outputContentOf(part: ImageCandidatePart): ImagesOutputContent[] {
+  if (part.thought === true) return [];
   const content: ImagesOutputContent[] = [];
-  for (const part of candidate.content?.parts ?? []) {
-    if (part.thought === true) continue;
-    if (part.text) content.push({ type: "text", text: part.text });
-    if (part.inlineData?.data) {
-      content.push({
-        type: "image",
-        data: part.inlineData.data,
-        mimeType: part.inlineData.mimeType,
-      });
-    }
+  if (part.text) content.push({ type: "text", text: part.text });
+  if (part.inlineData?.data) {
+    content.push({ type: "image", data: part.inlineData.data, mimeType: part.inlineData.mimeType });
   }
+  return content;
+}
+
+function applyResponse(
+  output: AssistantImages,
+  model: ImageModel<ImageApi>,
+  response: ImageResponse,
+): void {
+  if (response.responseId) output.responseId = response.responseId;
+  if (response.usageMetadata) output.usage = usageOf(model, response.usageMetadata);
+  const candidate = acceptedCandidate(response);
+  const content = (candidate.content?.parts ?? []).flatMap(outputContentOf);
   if (content.length === 0) {
     throw antigravityMalformedResponse("the image response has no text or image parts");
   }
   output.output = content;
+}
+
+interface PreparedImageRequest {
+  token: string;
+  body: string;
+}
+
+function requireImageCredential(model: ImageModel<ImageApi>, apiKey: string | undefined): string {
+  if (model.api !== ANTIGRAVITY_IMAGES_API) {
+    throw new AntigravityError({
+      kind: "invalid_request",
+      detail: `model api ${model.api} is not served by the Google Antigravity image transport`,
+    });
+  }
+  if (!apiKey) {
+    throw new AntigravityError({
+      kind: "auth",
+      detail: `no Google Antigravity credential; ${SIGN_IN_HINT}`,
+    });
+  }
+  return apiKey;
+}
+
+async function prepareImageRequest(
+  model: ImageModel<ImageApi>,
+  context: ImagesContext,
+  options: ImagesOptions | undefined,
+  deps: AntigravityImagesDeps,
+): Promise<PreparedImageRequest> {
+  const { token, projectId } = parseAntigravityApiKey(
+    requireImageCredential(model, options?.apiKey),
+  );
+  const requestId = (deps.requestId ?? randomUUID)();
+  const envelope = buildImageEnvelope(model, context, options, projectId, requestId);
+  const replacement = await options?.onPayload?.(envelope, model);
+  if (options?.signal?.aborted) throw abortError();
+  const body = requireSerializedBody(
+    JSON.stringify(replacement === undefined ? envelope : replacement),
+  );
+  return { token, body };
+}
+
+function postImageRequest(
+  model: ImageModel<ImageApi>,
+  options: ImagesOptions | undefined,
+  request: PreparedImageRequest,
+) {
+  const { token, body } = request;
+  return postV1InternalText("generateContent", body, {
+    token,
+    validator: envelopeValidator,
+    signal: options?.signal,
+    fetch: options?.fetch ?? globalThis.fetch,
+    endpoints: endpointsFor(model),
+    timeoutMs: options?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS,
+    headers: requestHeaders(token, model.headers, options?.headers),
+    onResponse: (response) =>
+      options?.onResponse?.(
+        { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
+        model,
+      ),
+  });
+}
+
+async function generateWithRetries(
+  output: AssistantImages,
+  model: ImageModel<ImageApi>,
+  options: ImagesOptions | undefined,
+  request: PreparedImageRequest,
+  sleep: (ms: number, signal: AbortSignal | undefined) => Promise<void>,
+): Promise<void> {
+  const signal = options?.signal;
+  const { maxRetries, maxDelayMs } = transportRetryLimits(options);
+  for (let retry = 0; ; retry += 1) {
+    try {
+      const value = await postImageRequest(model, options, request);
+      if (signal?.aborted) throw abortError();
+      applyResponse(output, model, value.response ?? value);
+      return;
+    } catch (error) {
+      if (signal?.aborted || !(error instanceof AntigravityError)) throw error;
+      const wait = retryDelayFor(error, retry, maxRetries, maxDelayMs);
+      if (wait === undefined) throw error;
+      await sleep(wait, signal);
+      if (signal?.aborted) throw abortError();
+    }
+  }
+}
+
+function imageFailureMessage(aborted: boolean, failure: Error | undefined): string {
+  if (aborted) return "Request was aborted";
+  if (failure instanceof AntigravityError) return failure.message;
+  return formatAntigravityErrorMessage({
+    kind: "malformed_response",
+    detail: failure?.message ?? "unexpected image generation failure",
+  });
 }
 
 /** Generates images through Cloud Code Assist with injectable dependencies; never rejects. */
@@ -222,81 +323,14 @@ export async function generateAntigravityImagesWith(
     timestamp: Date.now(),
   };
   const signal = options?.signal;
-  const sleep = deps.sleep ?? defaultSleep;
-  const maxRetries = Math.min(
-    Math.max(0, options?.maxRetries ?? DEFAULT_TRANSPORT_RETRIES),
-    MAX_TRANSPORT_RETRIES,
-  );
-  const maxDelayMs =
-    options?.maxRetryDelayMs !== undefined && options.maxRetryDelayMs > 0
-      ? Math.min(options.maxRetryDelayMs, MAX_TRANSPORT_RETRY_DELAY_MS)
-      : MAX_TRANSPORT_RETRY_DELAY_MS;
   try {
-    if (model.api !== ANTIGRAVITY_IMAGES_API) {
-      throw new AntigravityError({
-        kind: "invalid_request",
-        detail: `model api ${model.api} is not served by the Google Antigravity image transport`,
-      });
-    }
-    if (!options?.apiKey) {
-      throw new AntigravityError({
-        kind: "auth",
-        detail: `no Google Antigravity credential; ${SIGN_IN_HINT}`,
-      });
-    }
-    const { token, projectId } = parseAntigravityApiKey(options.apiKey);
-    const requestId = (deps.requestId ?? randomUUID)();
-    const envelope = buildImageEnvelope(model, context, options, projectId, requestId);
-    const replacement = await options.onPayload?.(envelope, model);
-    if (signal?.aborted) throw abortError();
-    const body = JSON.stringify(replacement === undefined ? envelope : replacement) ?? "";
-    if (body === "") {
-      throw new AntigravityError({
-        kind: "invalid_request",
-        detail: "onPayload returned a value that does not serialize to JSON",
-      });
-    }
-    const fetch: FetchLike = options.fetch ?? globalThis.fetch;
-    const post = () =>
-      postV1InternalText("generateContent", body, {
-        token,
-        validator: envelopeValidator,
-        signal,
-        fetch,
-        endpoints: endpointsFor(model),
-        timeoutMs: options.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS,
-        headers: requestHeaders(token, model.headers, options.headers),
-        onResponse: (response) =>
-          options.onResponse?.(
-            { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
-            model,
-          ),
-      });
-    for (let retry = 0; ; retry += 1) {
-      try {
-        const value = await post();
-        if (signal?.aborted) throw abortError();
-        applyResponse(output, model, value.response ?? value);
-        break;
-      } catch (error) {
-        if (signal?.aborted || !(error instanceof AntigravityError)) throw error;
-        const wait = retryDelayFor(error, retry, maxRetries, maxDelayMs);
-        if (wait === undefined) throw error;
-        await sleep(wait, signal);
-        if (signal?.aborted) throw abortError();
-      }
-    }
+    const request = await prepareImageRequest(model, context, options, deps);
+    await generateWithRetries(output, model, options, request, deps.sleep ?? defaultSleep);
   } catch (error) {
+    const aborted = signal?.aborted === true;
     output.output = [];
-    output.stopReason = signal?.aborted ? "aborted" : "error";
-    if (signal?.aborted) output.errorMessage = "Request was aborted";
-    else if (error instanceof AntigravityError) output.errorMessage = error.message;
-    else {
-      output.errorMessage = formatAntigravityErrorMessage({
-        kind: "malformed_response",
-        detail: error instanceof Error ? error.message : "unexpected image generation failure",
-      });
-    }
+    output.stopReason = aborted ? "aborted" : "error";
+    output.errorMessage = imageFailureMessage(aborted, error instanceof Error ? error : undefined);
   }
   return output;
 }

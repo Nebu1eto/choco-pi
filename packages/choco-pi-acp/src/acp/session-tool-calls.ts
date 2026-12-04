@@ -4,7 +4,7 @@ import {
   stringField,
   type PiAssistantToolCall,
 } from "../pi-rpc/protocol.ts";
-import type { SessionUpdate, ToolCallLocation, ToolKind } from "@agentclientprotocol/sdk";
+import type { SessionUpdate, ToolCallLocation, ToolKind } from "@agentclientprotocol/sdk/unstable";
 import type { EditorToolPresentation } from "../translate/tool-presentation.ts";
 import {
   bashCommand,

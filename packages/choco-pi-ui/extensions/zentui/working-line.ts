@@ -17,7 +17,13 @@ import {
 import { PI_WORKING_LINE_MESSAGES } from "./working-line-messages.ts";
 import { WORKING_LINE_SPINNERS } from "./working-line-spinners.ts";
 import { resolveToolLabel } from "./tool-labels.ts";
-import { type BoundaryValue, isBoolean, isCallable, isString } from "./runtime-values.ts";
+import {
+  type BoundaryValue,
+  isBoolean,
+  isCallable,
+  isString,
+  isRuntimeArray,
+} from "./runtime-values.ts";
 
 export { WORKING_LINE_SPINNERS } from "./working-line-spinners.ts";
 
@@ -62,6 +68,16 @@ type WorkingLineContext = {
   mode?: string;
   ui: object;
 };
+
+function isWorkingLineUi(ui: BoundaryValue): ui is WorkingLineUi {
+  return (
+    ui instanceof Object &&
+    "setWorkingMessage" in ui &&
+    isCallable(ui.setWorkingMessage) &&
+    "setWorkingIndicator" in ui &&
+    isCallable(ui.setWorkingIndicator)
+  );
+}
 
 type AgentDurationListener = (durationMs: number) => void;
 
@@ -124,7 +140,9 @@ export class AgentDurationClock {
       return;
     }
     if (this.timer !== undefined) return;
-    this.timer = setInterval(() => this.notify(), 1000);
+    this.timer = setInterval(() => {
+      this.notify();
+    }, 1000);
   }
 
   private stopTimer(): void {
@@ -216,7 +234,7 @@ export function normalizeWorkingLineMessage(value: BoundaryValue): string {
 }
 
 export function normalizeWorkingLineMessages(values: BoundaryValue): string[] {
-  if (!Array.isArray(values)) return [];
+  if (!isRuntimeArray(values)) return [];
   const output: string[] = [];
   const seen = new Set<string>();
   const examined = Math.min(values.length, MAX_WORKING_LINE_ENTRIES_EXAMINED);
@@ -315,6 +333,10 @@ function textPeriod(animation: WorkingLineTextAnimation, width: number): number 
       return (width + KITT_TRAIL_CELLS - 2) * 2;
     case "disabled":
       return 1;
+    default: {
+      const unhandled: never = animation;
+      return unhandled;
+    }
   }
 }
 
@@ -338,6 +360,10 @@ function textSpatialPhase(
       return kittHead(phase, width);
     case "disabled":
       return undefined;
+    default: {
+      const unhandled: never = animation;
+      return unhandled;
+    }
   }
 }
 
@@ -387,6 +413,10 @@ function styleForTier(colors: PolishedTuiColors, tier: Tier): ColorSpec | undefi
       return colors.workingLineMid;
     case "high":
       return colors.workingLineHigh;
+    default: {
+      const unhandled: never = tier;
+      return unhandled;
+    }
   }
 }
 
@@ -463,6 +493,15 @@ export function snapshotWorkingLineHighStyle(
   return isSafeSgrStylePrefix(prefix) ? prefix : "\x1b[1;36m";
 }
 
+const TEXT_ANIMATION_TIERS = {
+  disabled: () => "mid",
+  classic: (cell, tick) => classicTier(cell, tick),
+  kitt: (cell, tick, width) => kittTier(cell, tick, width),
+} satisfies Record<
+  WorkingLineTextAnimation,
+  (cell: GraphemeCell, tick: number, width: number) => Tier
+>;
+
 function renderAnimatedText(
   theme: ThemeLike,
   config: WorkingLineComponentConfig,
@@ -472,14 +511,10 @@ function renderAnimatedText(
   tick: number,
   animation: WorkingLineTextAnimation,
 ): string {
+  const tierOf = TEXT_ANIMATION_TIERS[animation];
   const runs: Array<{ tier: Tier; text: string }> = [];
   for (const cell of cells) {
-    const tier =
-      animation === "disabled"
-        ? "mid"
-        : animation === "classic"
-          ? classicTier(cell, tick)
-          : kittTier(cell, tick, width);
+    const tier = tierOf(cell, tick, width);
     const previous = runs.at(-1);
     if (previous?.tier === tier) previous.text += cell.text;
     else runs.push({ tier, text: cell.text });
@@ -588,6 +623,43 @@ export function workingLineSpinnerWidth(spinnerId: WorkingLineComponentConfig["s
   return width;
 }
 
+const WORKING_LINE_DELIMITER = " · ";
+
+type OptionalWorkingLineSegments = { thought?: string; elapsed?: string; tool?: string };
+
+function optionalWorkingLineSegments(
+  config: WorkingLineComponentConfig,
+  runtime: WorkingLineRuntimeSegments,
+): OptionalWorkingLineSegments {
+  const { segments } = config;
+  return {
+    thought:
+      segments.thought && runtime.thought ? formatWorkingLineThought(runtime.thought) : undefined,
+    elapsed:
+      segments.elapsed && runtime.elapsedMs !== undefined
+        ? formatWorkingLineElapsed(runtime.elapsedMs)
+        : undefined,
+    tool: segments.tool && runtime.tool ? normalizeWorkingLineToolLabel(runtime.tool) : undefined,
+  };
+}
+
+function fitOptionalSegments(optional: OptionalWorkingLineSegments, capacity: number): string[] {
+  const delimiterWidth = visibleWidth(WORKING_LINE_DELIMITER);
+  let remaining = capacity;
+  const fitted = new Map<keyof OptionalWorkingLineSegments, string>();
+  for (const key of ["thought", "elapsed"] as const) {
+    const label = optional[key];
+    if (label && remaining >= delimiterWidth + visibleWidth(label)) {
+      remaining -= delimiterWidth + visibleWidth(label);
+      fitted.set(key, label);
+    }
+  }
+  if (optional.tool && remaining > delimiterWidth) {
+    fitted.set("tool", truncateWithEllipsis(optional.tool, remaining - delimiterWidth));
+  }
+  return [fitted.get("tool") ?? "", fitted.get("elapsed") ?? "", fitted.get("thought") ?? ""];
+}
+
 export function composeWorkingLineRow(
   config: WorkingLineComponentConfig,
   message: string,
@@ -596,43 +668,13 @@ export function composeWorkingLineRow(
   const normalized = normalizeWorkingLineMessage(message) || WORKING_LINE_FALLBACK_MESSAGE;
   const maximumRowCells =
     MAX_WORKING_LINE_FRAME_CELLS - workingLineSpinnerWidth(config.spinner) - visibleWidth(" ");
-  const delimiter = " · ";
   const tokens = config.segments.tokens ? formatWorkingLineTokens(runtime.tokens) : undefined;
-  const mandatoryWidth = tokens ? visibleWidth(delimiter) + visibleWidth(tokens) : 0;
-  const messageCapacity = maximumRowCells - mandatoryWidth;
-  const fittedMessage = truncateWithEllipsis(normalized, messageCapacity);
-  const segments: string[] = [fittedMessage];
-  let remaining = maximumRowCells - visibleWidth(fittedMessage) - mandatoryWidth;
-  const elapsed =
-    config.segments.elapsed && runtime.elapsedMs !== undefined
-      ? formatWorkingLineElapsed(runtime.elapsedMs)
-      : undefined;
-  const thought =
-    config.segments.thought && runtime.thought
-      ? formatWorkingLineThought(runtime.thought)
-      : undefined;
-  const tool =
-    config.segments.tool && runtime.tool ? normalizeWorkingLineToolLabel(runtime.tool) : undefined;
-  const accepted = new Set<"thought" | "elapsed" | "tool">();
-  for (const [key, label] of [
-    ["thought", thought],
-    ["elapsed", elapsed],
-  ] as const) {
-    if (label && remaining >= visibleWidth(delimiter) + visibleWidth(label)) {
-      remaining -= visibleWidth(delimiter) + visibleWidth(label);
-      accepted.add(key);
-    }
-  }
-  let fittedTool = "";
-  if (tool && remaining > visibleWidth(delimiter)) {
-    fittedTool = truncateWithEllipsis(tool, remaining - visibleWidth(delimiter));
-    if (fittedTool) accepted.add("tool");
-  }
-  if (accepted.has("tool")) segments.push(fittedTool);
-  if (accepted.has("elapsed") && elapsed) segments.push(elapsed);
-  if (accepted.has("thought") && thought) segments.push(thought);
-  if (tokens) segments.push(tokens);
-  return { message: normalized, row: segments.filter(Boolean).join(delimiter) };
+  const mandatoryWidth = tokens ? visibleWidth(WORKING_LINE_DELIMITER) + visibleWidth(tokens) : 0;
+  const fittedMessage = truncateWithEllipsis(normalized, maximumRowCells - mandatoryWidth);
+  const remaining = maximumRowCells - visibleWidth(fittedMessage) - mandatoryWidth;
+  const optional = fitOptionalSegments(optionalWorkingLineSegments(config, runtime), remaining);
+  const segments = [fittedMessage, ...optional, tokens ?? ""];
+  return { message: normalized, row: segments.filter(Boolean).join(WORKING_LINE_DELIMITER) };
 }
 
 type ScheduleDefinition = {
@@ -781,6 +823,141 @@ function renderWorkingLineSchedule(
   return { frames, frameStates };
 }
 
+type FrameBuild = {
+  config: WorkingLineComponentConfig;
+  colors: PolishedTuiColors;
+  theme: ThemeLike;
+  composed: ComposedWorkingLine;
+  spinnerFrames: readonly string[];
+  frameWidth: number;
+  animatedTextWidth: number;
+  textOrigin: number;
+  textCycle: number;
+  spinnerPhase: number;
+  textPhase: number;
+  scheduleStartFrame: number;
+};
+
+function staticTextFrames(build: FrameBuild): WorkingLineFrames {
+  const { config, composed, spinnerFrames } = build;
+  const frameStates = Array.from({ length: spinnerFrames.length }, (_, index) => ({
+    spinnerTick: build.spinnerPhase + index,
+    textTick: 0,
+  }));
+  let codeUnits = 0;
+  const frames = frameStates.map((state) => {
+    const glyph = spinnerFrames[state.spinnerTick % spinnerFrames.length] ?? spinnerFrames[0];
+    const cells = graphemeCells(`${glyph} ${composed.row}`).cells;
+    const text = renderAnimatedText(
+      build.theme,
+      config,
+      build.colors,
+      cells,
+      build.frameWidth,
+      0,
+      "disabled",
+    );
+    const frame = `${text}${SGR_RESET}`;
+    codeUnits += frame.length;
+    if (codeUnits > MAX_WORKING_LINE_FRAME_CODE_UNITS)
+      throw new Error("Working-line animation exceeds its memory cap");
+    return frame;
+  });
+  return {
+    frames,
+    frameStates,
+    intervalMs: config.spinnerIntervalMs,
+    message: composed.message,
+    row: composed.row,
+    textAnimation: config.textAnimation,
+    textWidth: build.frameWidth,
+    textOrigin: 0,
+    scheduler: {
+      quantumMs: config.spinnerIntervalMs,
+      effectiveSpinnerIntervalMs: config.spinnerIntervalMs,
+      exact: true,
+      spinnerSeamless: true,
+      textSeamless: true,
+      spinnerAdvances: spinnerFrames.length,
+      textAdvances: 0,
+    },
+  };
+}
+
+function scheduledFrames(
+  build: FrameBuild,
+  definition: ScheduleDefinition,
+  intervalMs: number,
+): WorkingLineFrames | undefined {
+  const rendered = renderWorkingLineSchedule(
+    definition,
+    build.config,
+    build.colors,
+    build.theme,
+    build.composed.row,
+    build.animatedTextWidth,
+    build.textCycle,
+    build.spinnerPhase,
+    build.textPhase,
+    build.scheduleStartFrame,
+  );
+  if (!rendered) return undefined;
+  return {
+    ...rendered,
+    intervalMs,
+    message: build.composed.message,
+    row: build.composed.row,
+    textAnimation: build.config.textAnimation,
+    textWidth: build.animatedTextWidth,
+    textOrigin: build.textOrigin,
+    scheduler: definition.metadata,
+  };
+}
+
+function fallbackFrames(build: FrameBuild, quantumMs: number): WorkingLineFrames {
+  const { config, spinnerFrames } = build;
+  let maximum = MAX_WORKING_LINE_FRAMES;
+  while (maximum > 0) {
+    const frameCount = bestFallbackFrameCount(
+      maximum,
+      quantumMs,
+      config.spinnerIntervalMs,
+      spinnerFrames.length,
+    );
+    const fallback = fallbackSchedule(
+      frameCount,
+      quantumMs,
+      config.spinnerIntervalMs,
+      config.textIntervalMs,
+      spinnerFrames.length,
+      build.textCycle,
+    );
+    const rendered = scheduledFrames(build, fallback, quantumMs);
+    if (rendered) return rendered;
+    maximum = frameCount - 1;
+  }
+  throw new Error("Working-line animation exceeds its memory cap");
+}
+
+function animatedFrames(build: FrameBuild): WorkingLineFrames {
+  const { config } = build;
+  const exact = exactSchedule(
+    config.spinnerIntervalMs,
+    config.textIntervalMs,
+    build.spinnerFrames.length,
+    build.textCycle,
+  );
+  const rendered =
+    exact.frameCount <= MAX_WORKING_LINE_FRAMES
+      ? scheduledFrames(build, exact, exact.metadata.quantumMs)
+      : undefined;
+  return rendered ?? fallbackFrames(build, exact.metadata.quantumMs);
+}
+
+function startTick(tick: number): number {
+  return Number.isFinite(tick) ? Math.max(0, Math.floor(tick)) : 0;
+}
+
 export function buildWorkingLineFrames(
   config: WorkingLineComponentConfig,
   colors: PolishedTuiColors,
@@ -792,141 +969,29 @@ export function buildWorkingLineFrames(
   scheduleStartFrame = 0,
 ): WorkingLineFrames {
   const composed = composeWorkingLineRow(config, message, runtime);
-  const spinner = WORKING_LINE_SPINNERS[config.spinner];
   const spinnerWidth = workingLineSpinnerWidth(config.spinner);
   const { width: rowWidth } = graphemeCells(composed.row);
   const frameWidth = spinnerWidth + visibleWidth(" ") + rowWidth;
   if (frameWidth > MAX_WORKING_LINE_FRAME_CELLS) {
     throw new Error("Working-line row exceeds its visible-width cap");
   }
-  const spinnerPhase = Number.isFinite(spinnerStartTick)
-    ? Math.max(0, Math.floor(spinnerStartTick))
-    : 0;
   const animatedTextWidth = config.animateSpinnerColor ? frameWidth : rowWidth;
-  const textOrigin = config.animateSpinnerColor ? 0 : spinnerWidth + visibleWidth(" ");
   const textCycle = textPeriod(config.textAnimation, animatedTextWidth);
-  const textPhase = normalizedPhaseTick(textStartTick, textCycle);
-
-  if (config.textAnimation === "disabled") {
-    const frameStates = Array.from({ length: spinner.frames.length }, (_, index) => ({
-      spinnerTick: spinnerPhase + index,
-      textTick: 0,
-    }));
-    let codeUnits = 0;
-    const frames = frameStates.map((state) => {
-      const glyph = spinner.frames[state.spinnerTick % spinner.frames.length] ?? spinner.frames[0];
-      const frame = `${renderAnimatedText(
-        theme,
-        config,
-        colors,
-        graphemeCells(`${glyph} ${composed.row}`).cells,
-        frameWidth,
-        0,
-        "disabled",
-      )}${SGR_RESET}`;
-      codeUnits += frame.length;
-      if (codeUnits > MAX_WORKING_LINE_FRAME_CODE_UNITS)
-        throw new Error("Working-line animation exceeds its memory cap");
-      return frame;
-    });
-    return {
-      frames,
-      frameStates,
-      intervalMs: config.spinnerIntervalMs,
-      message: composed.message,
-      row: composed.row,
-      textAnimation: config.textAnimation,
-      textWidth: frameWidth,
-      textOrigin: 0,
-      scheduler: {
-        quantumMs: config.spinnerIntervalMs,
-        effectiveSpinnerIntervalMs: config.spinnerIntervalMs,
-        exact: true,
-        spinnerSeamless: true,
-        textSeamless: true,
-        spinnerAdvances: spinner.frames.length,
-        textAdvances: 0,
-      },
-    };
-  }
-
-  const exact = exactSchedule(
-    config.spinnerIntervalMs,
-    config.textIntervalMs,
-    spinner.frames.length,
+  const build: FrameBuild = {
+    config,
+    colors,
+    theme,
+    composed,
+    spinnerFrames: WORKING_LINE_SPINNERS[config.spinner].frames,
+    frameWidth,
+    animatedTextWidth,
+    textOrigin: config.animateSpinnerColor ? 0 : spinnerWidth + visibleWidth(" "),
     textCycle,
-  );
-  if (exact.frameCount <= MAX_WORKING_LINE_FRAMES) {
-    const rendered = renderWorkingLineSchedule(
-      exact,
-      config,
-      colors,
-      theme,
-      composed.row,
-      animatedTextWidth,
-      textCycle,
-      spinnerPhase,
-      textPhase,
-      scheduleStartFrame,
-    );
-    if (rendered) {
-      return {
-        ...rendered,
-        intervalMs: exact.metadata.quantumMs,
-        message: composed.message,
-        row: composed.row,
-        textAnimation: config.textAnimation,
-        textWidth: animatedTextWidth,
-        textOrigin,
-        scheduler: exact.metadata,
-      };
-    }
-  }
-
-  const quantumMs = exact.metadata.quantumMs;
-  let maximum = MAX_WORKING_LINE_FRAMES;
-  while (maximum > 0) {
-    const frameCount = bestFallbackFrameCount(
-      maximum,
-      quantumMs,
-      config.spinnerIntervalMs,
-      spinner.frames.length,
-    );
-    const fallback = fallbackSchedule(
-      frameCount,
-      quantumMs,
-      config.spinnerIntervalMs,
-      config.textIntervalMs,
-      spinner.frames.length,
-      textCycle,
-    );
-    const rendered = renderWorkingLineSchedule(
-      fallback,
-      config,
-      colors,
-      theme,
-      composed.row,
-      animatedTextWidth,
-      textCycle,
-      spinnerPhase,
-      textPhase,
-      scheduleStartFrame,
-    );
-    if (rendered) {
-      return {
-        ...rendered,
-        intervalMs: quantumMs,
-        message: composed.message,
-        row: composed.row,
-        textAnimation: config.textAnimation,
-        textWidth: animatedTextWidth,
-        textOrigin,
-        scheduler: fallback.metadata,
-      };
-    }
-    maximum = frameCount - 1;
-  }
-  throw new Error("Working-line animation exceeds its memory cap");
+    spinnerPhase: startTick(spinnerStartTick),
+    textPhase: normalizedPhaseTick(textStartTick, textCycle),
+    scheduleStartFrame,
+  };
+  return config.textAnimation === "disabled" ? staticTextFrames(build) : animatedFrames(build);
 }
 
 export function buildWorkingLineSpinnerFrames(
@@ -975,13 +1040,8 @@ export function buildWorkingLinePreviewFrames(
 
 function workingLineUi(ctx: WorkingLineContext): WorkingLineUi | undefined {
   if (ctx.hasUI === false || (ctx.mode !== undefined && ctx.mode !== "tui")) return undefined;
-  // SAFETY: TUI contexts expose optional working-line methods through this host capability view.
-  const ui = ctx.ui as Partial<WorkingLineUi>;
-  if (!isCallable(ui.setWorkingMessage) || !isCallable(ui.setWorkingIndicator)) {
-    return undefined;
-  }
-  // SAFETY: the host TUI runtime supplies this shape and adjacent capability checks validate accessed members.
-  return ui as WorkingLineUi;
+  const ui: BoundaryValue = ctx.ui;
+  return isWorkingLineUi(ui) ? ui : undefined;
 }
 
 export type WorkingLineReconcileResult = { applied: boolean; reason?: string };
@@ -1011,6 +1071,32 @@ type InstallationSnapshot = {
   elapsedUpdatesGeneration: number;
   stopElapsedUpdates: (() => void) | undefined;
 };
+
+type PhaseSample = {
+  spinnerTick: number;
+  spatial: TextSpatialPhase | undefined;
+  scheduleStartFrame: number;
+  intervalFraction: number;
+};
+
+const NO_PHASE_SAMPLE: PhaseSample = {
+  spinnerTick: 0,
+  spatial: undefined,
+  scheduleStartFrame: 0,
+  intervalFraction: 0,
+};
+
+function animatedTextGeometry(
+  config: WorkingLineComponentConfig,
+  composed: ComposedWorkingLine,
+): { textWidth: number; textOrigin: number } {
+  const rowWidth = visibleWidth(composed.row);
+  const spinnerCells = workingLineSpinnerWidth(config.spinner) + 1;
+  const textCoversSpinner = config.textAnimation === "disabled" || config.animateSpinnerColor;
+  return textCoversSpinner
+    ? { textWidth: spinnerCells + rowWidth, textOrigin: 0 }
+    : { textWidth: rowWidth, textOrigin: spinnerCells };
+}
 
 export class WorkingLineController {
   private installed = false;
@@ -1219,62 +1305,39 @@ export class WorkingLineController {
     if (!force && this.installed && this.frameKey === key) return;
     const config = rootConfig.components.workingLine;
     const sampledAtMs = this.now();
-    let spinnerTick = 0;
-    let spatial: TextSpatialPhase | undefined;
-    let scheduleStartFrame = 0;
-    let intervalFraction = 0;
-    if (!rebase && this.installedPhase && this.installedPhase.frameStates.length > 0) {
-      const elapsedMs = Math.max(0, sampledAtMs - this.installedPhase.frameEpochMs);
-      const elapsedFrames = Math.floor(elapsedMs / this.installedPhase.intervalMs);
-      scheduleStartFrame = this.installedPhase.scheduleFrame + elapsedFrames;
-      const remainderMs = elapsedMs % this.installedPhase.intervalMs;
-      intervalFraction = remainderMs / this.installedPhase.intervalMs;
-      const sampled =
-        this.installedPhase.frameStates[elapsedFrames % this.installedPhase.frameStates.length] ??
-        this.installedPhase.frameStates[0];
-      spinnerTick = sampled?.spinnerTick ?? 0;
-      spatial = textSpatialPhase(
-        this.installedPhase.textAnimation,
-        this.installedPhase.textWidth,
-        sampled?.textTick ?? 0,
-      );
-    }
+    const sample = rebase ? NO_PHASE_SAMPLE : this.sampleInstalledPhase(sampledAtMs);
     const message = selectedMessage ?? WORKING_LINE_FALLBACK_MESSAGE;
     const runtime = this.runtimeSegments();
-    const composed = composeWorkingLineRow(config, message, runtime);
-    const spinnerWidth = workingLineSpinnerWidth(config.spinner);
-    const textWidth =
-      config.textAnimation !== "disabled" && config.animateSpinnerColor
-        ? spinnerWidth + 1 + visibleWidth(composed.row)
-        : config.textAnimation === "disabled"
-          ? spinnerWidth + 1 + visibleWidth(composed.row)
-          : visibleWidth(composed.row);
-    const textOrigin =
-      config.textAnimation !== "disabled" && !config.animateSpinnerColor ? spinnerWidth + 1 : 0;
-    const relativeSpatial = spatial
+    const geometry = animatedTextGeometry(config, composeWorkingLineRow(config, message, runtime));
+    const relativeSpatial = sample.spatial
       ? {
-          ...spatial,
-          position: spatial.position + (this.installedPhase?.textOrigin ?? 0) - textOrigin,
+          ...sample.spatial,
+          position:
+            sample.spatial.position + (this.installedPhase?.textOrigin ?? 0) - geometry.textOrigin,
         }
       : undefined;
-    const textTick = textTickForSpatialPhase(config.textAnimation, textWidth, relativeSpatial);
+    const textTick = textTickForSpatialPhase(
+      config.textAnimation,
+      geometry.textWidth,
+      relativeSpatial,
+    );
     const generated = buildWorkingLineFrames(
       config,
       rootConfig.colors,
       this.getTheme(),
       message,
       runtime,
-      spinnerTick,
+      sample.spinnerTick,
       textTick,
-      scheduleStartFrame,
+      sample.scheduleStartFrame,
     );
-    const frameEpochMs = sampledAtMs - intervalFraction * generated.intervalMs;
+    const frameEpochMs = sampledAtMs - sample.intervalFraction * generated.intervalMs;
     this.ownsIndicator = true;
     const indicatorOptions = { frames: generated.frames, intervalMs: generated.intervalMs };
     ui.setWorkingIndicator(indicatorOptions);
     this.installedPhase = {
       frameEpochMs: rebase ? this.now() : frameEpochMs,
-      scheduleFrame: rebase ? 0 : scheduleStartFrame,
+      scheduleFrame: rebase ? 0 : sample.scheduleStartFrame,
       intervalMs: generated.intervalMs,
       frameStates: generated.frameStates,
       textAnimation: generated.textAnimation,
@@ -1284,6 +1347,21 @@ export class WorkingLineController {
     this.installed = true;
     this.frameKey = key;
     this.installedIndicatorOptions = indicatorOptions;
+  }
+
+  private sampleInstalledPhase(sampledAtMs: number): PhaseSample {
+    const phase = this.installedPhase;
+    if (!phase || phase.frameStates.length === 0) return NO_PHASE_SAMPLE;
+    const elapsedMs = Math.max(0, sampledAtMs - phase.frameEpochMs);
+    const elapsedFrames = Math.floor(elapsedMs / phase.intervalMs);
+    const sampled =
+      phase.frameStates[elapsedFrames % phase.frameStates.length] ?? phase.frameStates[0];
+    return {
+      spinnerTick: sampled?.spinnerTick ?? 0,
+      spatial: textSpatialPhase(phase.textAnimation, phase.textWidth, sampled?.textTick ?? 0),
+      scheduleStartFrame: phase.scheduleFrame + elapsedFrames,
+      intervalFraction: (elapsedMs % phase.intervalMs) / phase.intervalMs,
+    };
   }
 
   private updateIndicator(ctx: WorkingLineContext): void {

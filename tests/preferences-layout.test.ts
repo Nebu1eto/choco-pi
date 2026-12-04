@@ -8,6 +8,8 @@ import {
   SettingsSelectorComponent,
   initTheme,
   type ExtensionCommandContext,
+  type SettingsCallbacks,
+  type SettingsConfig,
 } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, setCapabilities, type SettingItem } from "@earendil-works/pi-tui";
 import { buildAgentPreferencesSection } from "../profile/extensions/lib/agent-preferences-dialog.ts";
@@ -22,16 +24,24 @@ import {
 import {
   PREFERENCES_HIDDEN_ROWS,
   PREFERENCES_LAYOUT,
+  PROVIDERS_SUBMENU_ID,
 } from "../profile/extensions/lib/preferences-layout.ts";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  modelRegistryWith,
+  plainTheme,
+} from "./helpers/host-fixtures.ts";
+import { globalPropertyValue, hasFunctions, ownPropertyValue } from "./helpers/runtime-load.ts";
+import { resolveLayoutPreferencesArgs } from "../profile/extensions/lib/status-commands/preferences.ts";
 import { buildAdvisorPreferencesSection } from "../packages/choco-pi-advisor/src/preferences-section.ts";
 import { DEFAULT_SETTINGS } from "../packages/choco-pi-advisor/src/settings.ts";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../packages/choco-pi-codex/src/adapter/activation/config.ts";
 import { buildCodexPreferencesSections } from "../packages/choco-pi-codex/src/ui/settings/preferences-sections.ts";
 import { publishBackgroundCompactionPreferences } from "../packages/choco-pi-compaction/src/preferences-section.ts";
+import { resolveSyntheticConfig } from "../packages/choco-pi-provider-synthetic/src/config.ts";
+import { buildSyntheticPreferencesSection } from "../packages/choco-pi-provider-synthetic/src/preferences-section.ts";
 import { SUBAGENT_SETTING_DEFINITIONS } from "../packages/choco-pi-subagents/src/preferences-section.ts";
 import {
   buildWebSearchPreferencesSection,
@@ -51,56 +61,127 @@ const ZENTUI_EXPLICIT_ROWS = new Set([
   "selectorBordersColorSource",
 ]);
 
-type PrototypeRecord = Record<PropertyKey, RuntimeValue>;
+type HostCall = (this: NativeSettingsHost) => void;
+
+function isHostCall(value: RuntimeValue): value is HostCall {
+  return isFunction(value);
+}
+
+class FixtureHost implements NativeSettingsHost {
+  showSettingsSelector(): void {}
+
+  showSelector(_create: (done: () => void) => RuntimeValue): void {}
+}
+
+function hostMember(name: string): RuntimeValue {
+  return ownPropertyValue(InteractiveMode.prototype, name);
+}
+
+function setHostMember(name: string, value: RuntimeValue): void {
+  Reflect.set(InteractiveMode.prototype, name, value);
+}
+
+function ignoreSettingChange(): void {}
+
+const IGNORED_SETTING_CALLBACKS: SettingsCallbacks = {
+  onAutoCompactChange: ignoreSettingChange,
+  onShowImagesChange: ignoreSettingChange,
+  onImageWidthCellsChange: ignoreSettingChange,
+  onAutoResizeImagesChange: ignoreSettingChange,
+  onBlockImagesChange: ignoreSettingChange,
+  onEnableSkillCommandsChange: ignoreSettingChange,
+  onSteeringModeChange: ignoreSettingChange,
+  onFollowUpModeChange: ignoreSettingChange,
+  onTransportChange: ignoreSettingChange,
+  onSessionShareDestinationChange: ignoreSettingChange,
+  onHttpIdleTimeoutMsChange: ignoreSettingChange,
+  onCacheWarmingModeChange: ignoreSettingChange,
+  onModelThinkingLevelChange: ignoreSettingChange,
+  onModelThinkingLevelRemove: ignoreSettingChange,
+  onThemeChange: ignoreSettingChange,
+  onHideThinkingBlockChange: ignoreSettingChange,
+  onMermaidRenderingModeChange: ignoreSettingChange,
+  onCollapseChangelogChange: ignoreSettingChange,
+  onDoubleEscapeActionChange: ignoreSettingChange,
+  onTreeFilterModeChange: ignoreSettingChange,
+  onShowHardwareCursorChange: ignoreSettingChange,
+  onEditorPaddingXChange: ignoreSettingChange,
+  onOutputPadChange: ignoreSettingChange,
+  onAutocompleteMaxVisibleChange: ignoreSettingChange,
+  onQuietStartupChange: ignoreSettingChange,
+  onDefaultProjectTrustChange: ignoreSettingChange,
+  onClearOnShrinkChange: ignoreSettingChange,
+  onShowTerminalProgressChange: ignoreSettingChange,
+  onTuiModeChange: ignoreSettingChange,
+  onFullscreenExitOutputChange: ignoreSettingChange,
+  onFullscreenScrollbarChange: ignoreSettingChange,
+  onFullscreenCopyOnSelectChange: ignoreSettingChange,
+  onFullscreenWheelScrollLinesChange: ignoreSettingChange,
+  onWarningsChange: ignoreSettingChange,
+  onNoticeChange: ignoreSettingChange,
+  onCancel: ignoreSettingChange,
+};
 
 function explicitEntries(): string[] {
   return PREFERENCES_LAYOUT.flatMap((tab) =>
-    tab.groups.flatMap((group) => group.rows.filter((row) => !row.startsWith(SECTION_PREFIX))),
+    [...tab.groups, ...(tab.submenus ?? []).flatMap((submenu) => submenu.groups)].flatMap((group) =>
+      group.rows.filter((row) => !row.startsWith(SECTION_PREFIX)),
+    ),
   );
 }
 
-function realPiSelector(): RuntimeValue {
-  const callbacks = new Proxy({}, { get: () => () => {} });
-  return new SettingsSelectorComponent(
-    reinterpretHostValue<ConstructorParameters<typeof SettingsSelectorComponent>[0]>({
-      autoCompact: true,
-      showImages: true,
-      imageWidthCells: 80,
-      autoResizeImages: true,
-      blockImages: false,
-      enableSkillCommands: true,
-      steeringMode: "all",
-      followUpMode: "all",
-      transport: "sse",
-      cacheWarmingMode: "off",
-      hideThinkingBlock: false,
-      mermaidRenderingMode: "final",
-      notices: {},
-      collapseChangelog: false,
-      doubleEscapeAction: "tree",
-      treeFilterMode: "default",
-      showHardwareCursor: false,
-      editorPaddingX: 0,
-      outputPad: 1,
-      autocompleteMaxVisible: 5,
-      quietStartup: false,
-      clearOnShrink: false,
-      showTerminalProgress: true,
-      fullscreenExitOutput: "transcript",
-      fullscreenScrollbar: "auto",
-      fullscreenCopyOnSelect: true,
-      tuiMode: "fullscreen",
-      currentTheme: "dark",
-      warnings: {},
-      modelThinkingLevels: {},
-      availableDefaultModels: [],
-      availableThemes: ["dark"],
-      defaultProjectTrust: "ask",
-      httpIdleTimeoutMs: 300_000,
-      fullscreenWheelScrollLines: "auto",
-    }),
-    reinterpretHostValue<ConstructorParameters<typeof SettingsSelectorComponent>[1]>(callbacks),
+function providersSubmenu() {
+  const submenu = PREFERENCES_LAYOUT.flatMap((tab) => tab.submenus ?? []).find(
+    (entry) => entry.id === PROVIDERS_SUBMENU_ID,
   );
+  assert.ok(submenu, "the layout declares the Providers submenu");
+  return submenu;
+}
+
+function realPiSelector(): RuntimeValue {
+  const config: SettingsConfig = {
+    autoCompact: true,
+    defaultModel: "",
+    sessionShareDestination: "auto",
+    thinkingLevel: "off",
+    availableThinkingLevels: [],
+    terminalTheme: "dark",
+    showImages: true,
+    imageWidthCells: 80,
+    autoResizeImages: true,
+    blockImages: false,
+    enableSkillCommands: true,
+    steeringMode: "all",
+    followUpMode: "all",
+    transport: "sse",
+    cacheWarmingMode: "off",
+    hideThinkingBlock: false,
+    mermaidRenderingMode: "final",
+    notices: {},
+    collapseChangelog: false,
+    doubleEscapeAction: "tree",
+    treeFilterMode: "default",
+    showHardwareCursor: false,
+    editorPaddingX: 0,
+    outputPad: 1,
+    autocompleteMaxVisible: 5,
+    quietStartup: false,
+    clearOnShrink: false,
+    showTerminalProgress: true,
+    fullscreenExitOutput: "transcript",
+    fullscreenScrollbar: "auto",
+    fullscreenCopyOnSelect: true,
+    tuiMode: "fullscreen",
+    currentTheme: "dark",
+    warnings: {},
+    modelThinkingLevels: {},
+    availableDefaultModels: [],
+    availableThemes: ["dark"],
+    defaultProjectTrust: "ask",
+    httpIdleTimeoutMs: 300_000,
+    fullscreenWheelScrollLines: "auto",
+  };
+  return new SettingsSelectorComponent(config, IGNORED_SETTING_CALLBACKS);
 }
 
 interface Providers {
@@ -109,27 +190,120 @@ interface Providers {
   rows: Map<string, string[]>;
 }
 
-async function withProviders(run: (providers: Providers) => Promise<void>): Promise<void> {
+function overrideAgentDir(agentDir: string): () => void {
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  return () => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  };
+}
+
+function takeOverSettingsHost(): () => void {
+  const originalShow = hostMember("showSettingsSelector");
+  const originalSetup = hostMember("setupAutocompleteProvider");
+  const originalModelCommand = hostMember("handleModelCommand");
+  const originalBridge = globalPropertyValue(BRIDGE_SYMBOL);
+  const originalCapabilities = getCapabilities();
+  setCapabilities({ ...originalCapabilities, images: "kitty" });
+  Reflect.deleteProperty(globalThis, BRIDGE_SYMBOL);
+  setHostMember("showSettingsSelector", function showRealSelector(this: NativeSettingsHost): void {
+    this.showSelector(() => ({ component: realPiSelector(), focus: undefined }));
+  });
+  return () => {
+    setCapabilities(originalCapabilities);
+    setHostMember("showSettingsSelector", originalShow);
+    setHostMember("setupAutocompleteProvider", originalSetup);
+    setHostMember("handleModelCommand", originalModelCommand);
+    if (originalBridge === undefined) Reflect.deleteProperty(globalThis, BRIDGE_SYMBOL);
+    else Reflect.set(globalThis, BRIDGE_SYMBOL, originalBridge);
+  };
+}
+
+function fixtureCommandContext(cwd: string): ExtensionCommandContext {
+  return makeExtensionCommandContext({
+    cwd,
+    hasUI: true,
+    mode: "tui",
+    model: undefined,
+    isProjectTrusted: () => true,
+    modelRegistry: modelRegistryWith([]),
+    scopedModels: [],
+    ui: makeExtensionUIContext({ notify: () => {}, theme: plainTheme() }),
+  });
+}
+
+function codexSections(ctx: ExtensionCommandContext): PreferencesExtraSection[] {
+  let running = DEFAULT_CODEX_CONVERSION_CONFIG;
+  return buildCodexPreferencesSections(ctx, {
+    effectiveConfig: () => running,
+    saveAndApply: (_ctx, _scope, update) => {
+      running = update(running);
+      return Promise.resolve(true);
+    },
+    applyEffectiveConfig: () => {},
+    getRunningConfig: () => running,
+  });
+}
+
+function subagentsSection(): PreferencesExtraSection {
+  return {
+    id: "subagents",
+    label: "Subagents",
+    buildItems: () =>
+      SUBAGENT_SETTING_DEFINITIONS.map((definition) => ({
+        id: definition.id,
+        label: definition.label,
+        currentValue: "on",
+        values: ["on", "off"],
+      })),
+    handleChange: () => ({ kind: "update" }),
+  };
+}
+
+function allPreferenceSections(
+  ctx: ExtensionCommandContext,
+  agentDir: string,
+): PreferencesExtraSection[] {
+  const codex = codexSections(ctx);
+  const advisor = buildAdvisorPreferencesSection({
+    agentDir,
+    settings: { ...DEFAULT_SETTINGS },
+    models: [],
+  });
+  const webSearch = buildWebSearchPreferencesSection({
+    state: readWebSearchPreferencesState({}),
+    priorityChoices: [],
+    summaryModelChoices: [],
+    save: async () => {},
+  });
+  const synthetic = buildSyntheticPreferencesSection({
+    agentDir,
+    getConfig: () => resolveSyntheticConfig({}),
+    getLoadedFeatures: () => new Set(["webSearch", "quotasCommand"] as const),
+    onSaved: () => {},
+    isActive: () => true,
+  });
+  return [
+    ...buildNativeSettingsSections(),
+    ...codex,
+    subagentsSection(),
+    advisor,
+    ...buildBackgroundCompactionPreferencesSections(ctx),
+    webSearch,
+    synthetic,
+    buildAgentPreferencesSection(ctx),
+  ];
+}
+
+async function withProviders(run: (providers: Providers) => void | Promise<void>): Promise<void> {
   const root = await mkdtemp(path.join(tmpdir(), "preferences-layout-"));
   const agentDir = path.join(root, "agent");
   const cwd = path.join(root, "project");
   await mkdir(agentDir, { recursive: true });
   await mkdir(path.join(cwd, ".pi"), { recursive: true });
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-
-  const prototype = reinterpretHostValue<PrototypeRecord>(InteractiveMode.prototype);
-  const store = reinterpretHostValue<PrototypeRecord>(globalThis);
-  const originalShow = prototype["showSettingsSelector"];
-  const originalSetup = prototype["setupAutocompleteProvider"];
-  const originalModelCommand = prototype["handleModelCommand"];
-  const originalBridge = store[BRIDGE_SYMBOL];
-  const originalCapabilities = getCapabilities();
-  setCapabilities({ ...originalCapabilities, images: "kitty" });
-  delete store[BRIDGE_SYMBOL];
-  prototype["showSettingsSelector"] = function showRealSelector(this: NativeSettingsHost): void {
-    this.showSelector(() => ({ component: realPiSelector(), focus: undefined }));
-  };
+  const restoreAgentDir = overrideAgentDir(agentDir);
+  const restoreHost = takeOverSettingsHost();
   const unpublish = publishBackgroundCompactionPreferences({
     enabled: () => false,
     setEnabled: async () => {},
@@ -138,77 +312,20 @@ async function withProviders(run: (providers: Providers) => Promise<void>): Prom
   });
   try {
     installNativeSettingsBridge(() => {});
-    reinterpretHostValue<(this: NativeSettingsHost) => void>(
-      prototype["showSettingsSelector"],
-    ).call(reinterpretHostValue<NativeSettingsHost>({}));
+    const patchedShow = hostMember("showSettingsSelector");
+    assert.ok(isHostCall(patchedShow), "the bridge patches showSettingsSelector");
+    patchedShow.call(new FixtureHost());
 
-    const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value };
-    const ctx = reinterpretHostValue<ExtensionCommandContext>({
-      cwd,
-      hasUI: true,
-      mode: "tui",
-      model: undefined,
-      isProjectTrusted: () => true,
-      modelRegistry: { getAvailable: () => [], getAll: () => [] },
-      scopedModels: [],
-      ui: { notify: () => {}, theme },
-    });
-    let running = DEFAULT_CODEX_CONVERSION_CONFIG;
-    const codex = buildCodexPreferencesSections(ctx, {
-      effectiveConfig: () => running,
-      saveAndApply: (_ctx, _scope, next) => {
-        running = next;
-        return true;
-      },
-      applyEffectiveConfig: () => {},
-      getRunningConfig: () => running,
-    });
-    const advisor = buildAdvisorPreferencesSection({
-      agentDir,
-      settings: { ...DEFAULT_SETTINGS },
-      models: [],
-    });
-    const webSearch = buildWebSearchPreferencesSection({
-      state: readWebSearchPreferencesState({}),
-      priorityChoices: [],
-      summaryModelChoices: [],
-      save: async () => {},
-    });
-    const subagents: PreferencesExtraSection = {
-      id: "subagents",
-      label: "Subagents",
-      buildItems: () =>
-        SUBAGENT_SETTING_DEFINITIONS.map((definition) => ({
-          id: definition.id,
-          label: definition.label,
-          currentValue: "on",
-          values: ["on", "off"],
-        })),
-      handleChange: () => ({ kind: "update" }),
-    };
-    const sections: PreferencesExtraSection[] = [
-      ...buildNativeSettingsSections(),
-      ...codex,
-      subagents,
-      advisor,
-      ...buildBackgroundCompactionPreferencesSections(ctx),
-      webSearch,
-      buildAgentPreferencesSection(ctx),
-    ];
+    const ctx = fixtureCommandContext(cwd);
+    const sections = allPreferenceSections(ctx, agentDir);
     const rows = new Map(
       sections.map((section) => [section.id, section.buildItems().map((item) => item.id)]),
     );
     await run({ ctx, sections, rows });
   } finally {
     unpublish();
-    setCapabilities(originalCapabilities);
-    prototype["showSettingsSelector"] = originalShow;
-    prototype["setupAutocompleteProvider"] = originalSetup;
-    prototype["handleModelCommand"] = originalModelCommand;
-    if (originalBridge === undefined) delete store[BRIDGE_SYMBOL];
-    else store[BRIDGE_SYMBOL] = originalBridge;
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    restoreHost();
+    restoreAgentDir();
     await rm(root, { recursive: true, force: true });
   }
 }
@@ -241,7 +358,7 @@ test("the layout names each row once and never both places and hides it", () => 
 });
 
 test("every provider row is placed in exactly one group or explicitly hidden", async () => {
-  await withProviders(async ({ rows }) => {
+  await withProviders(({ rows }) => {
     const entries = explicitEntries();
     const hidden = new Set(PREFERENCES_HIDDEN_ROWS);
     const providerIds = [...rows.values()].flat();
@@ -256,7 +373,7 @@ test("every provider row is placed in exactly one group or explicitly hidden", a
         );
       }
     }
-    const known = new Set([...providerIds, ...ZENTUI_EXPLICIT_ROWS]);
+    const known = new Set([...providerIds, ...ZENTUI_EXPLICIT_ROWS, PROVIDERS_SUBMENU_ID]);
     assert.deepEqual(
       [...entries, ...PREFERENCES_HIDDEN_ROWS].filter((id) => !known.has(id)),
       [],
@@ -272,7 +389,7 @@ test("every provider row is placed in exactly one group or explicitly hidden", a
   });
 });
 
-test("the Session tab groups context limits and every compaction row", () => {
+test("the Session tab groups context limits and the provider-neutral compaction rows", () => {
   const session = PREFERENCES_LAYOUT.find((tab) => tab.id === "session");
   assert.ok(session, "the layout has a Session tab");
   const group = (label: string) => session.groups.find((entry) => entry.label === label)?.rows;
@@ -280,11 +397,47 @@ test("the Session tab groups context limits and every compaction row", () => {
   assert.deepEqual(group("Compaction"), [
     "autocompact",
     "autoCompactionPoint",
-    "responsesCompaction",
-    "compactionAnthropic",
-    "compactionXai",
     "backgroundCompaction.enabled",
   ]);
+});
+
+test("Providers gathers every Codex and Synthetic row and the provider compaction modes", async () => {
+  const submenu = providersSubmenu();
+  const model = PREFERENCES_LAYOUT.find((tab) => tab.id === MODEL_SECTION_ID);
+  assert.ok(model, "the layout has a Model tab");
+  assert.ok(model.submenus?.includes(submenu), "Providers opens from the Model tab");
+  assert.ok(model.groups.some((group) => group.rows.includes(PROVIDERS_SUBMENU_ID)));
+  assert.deepEqual(
+    submenu.groups.map((group) => group.label),
+    ["OpenAI Codex", "Anthropic", "xAI", "Synthetic"],
+  );
+  const nested = (label: string) =>
+    submenu.groups
+      .find((group) => group.label === label)
+      ?.rows.filter((row) => !row.startsWith(SECTION_PREFIX)) ?? [];
+  assert.deepEqual(nested("Anthropic"), ["compactionAnthropic"]);
+  assert.deepEqual(nested("xAI"), ["compactionXai"]);
+  const topLevel = new Set(
+    PREFERENCES_LAYOUT.flatMap((tab) => tab.groups.flatMap((group) => group.rows)),
+  );
+  await withProviders(({ rows }) => {
+    const hidden = new Set(PREFERENCES_HIDDEN_ROWS);
+    const shown = (source: string) => (rows.get(source) ?? []).filter((id) => !hidden.has(id));
+    assert.deepEqual(new Set(nested("OpenAI Codex")), new Set(shown("codex")));
+    assert.deepEqual(nested("Synthetic"), shown("synthetic"));
+    const moved = [
+      ...shown("codex"),
+      ...shown("synthetic"),
+      "compactionAnthropic",
+      "compactionXai",
+    ];
+    assert.deepEqual(
+      moved.filter((id) => topLevel.has(id)),
+      [],
+      "a moved row is still on a top-level tab",
+    );
+    return Promise.resolve();
+  });
 });
 
 test("the Model tab's Defaults group holds only the model thinking default", () => {
@@ -296,7 +449,7 @@ test("the Model tab's Defaults group holds only the model thinking default", () 
 });
 
 test("with the installed Pi's rows nothing falls back to the Pi tab", async () => {
-  await withProviders(async ({ rows }) => {
+  await withProviders(({ rows }) => {
     const pi = rows.get("pi") ?? [];
     for (const id of [
       "cache-warming-mode",
@@ -322,6 +475,7 @@ type PanelHandle = {
   dispose: () => void;
   getActiveSection: () => string;
   hasActiveSearch: () => boolean;
+  hasOpenSubmenu: () => boolean;
 };
 
 type SettingsCommandModule = {
@@ -330,7 +484,7 @@ type SettingsCommandModule = {
     args: string,
     deps: RuntimeValue,
     ctx: RuntimeValue,
-  ) => { open: boolean; section?: string } | undefined;
+  ) => Promise<{ open: boolean; section?: string } | undefined>;
 };
 
 const noopTheme = {
@@ -340,19 +494,25 @@ const noopTheme = {
   bg: (_color: string, text: string) => text,
 };
 
+const SETTINGS_COMMAND_EXPORTS = [
+  "createZentuiPreferencesComponent",
+  "resolveZentuiPreferencesArgs",
+] as const;
+
+function isSettingsCommandModule(value: RuntimeValue): value is SettingsCommandModule {
+  return hasFunctions(value, SETTINGS_COMMAND_EXPORTS);
+}
+
 async function zentui(): Promise<{ module: SettingsCommandModule; config: RuntimeValue }> {
-  const module = reinterpretHostValue<SettingsCommandModule>(
-    await loadZentuiModule("settings-command.js"),
-  );
-  const config = reinterpretHostValue<{ defaultConfig: RuntimeValue }>(
-    await loadZentuiModule("config.js"),
-  ).defaultConfig;
+  const module = await loadZentuiModule("settings-command.js");
+  assert.ok(isSettingsCommandModule(module), "settings-command.js exports the preferences panel");
+  const config = (await loadZentuiModule("config.js")).defaultConfig;
   return { module, config };
 }
 
 function panelDeps(config: RuntimeValue, footerChanges: string[] = []) {
   return {
-    sessionLifecycle: { defer: () => () => {} },
+    sessionLifecycle: { defer: () => () => {}, currentGeneration: () => 1, isCurrent: () => true },
     getConfig: () => config,
     setEditorComponent: () => ({ applied: true }),
     setMinimalist: () => {},
@@ -360,6 +520,10 @@ function panelDeps(config: RuntimeValue, footerChanges: string[] = []) {
     setWorkingLineComponent: () => ({ applied: true }),
     setSelectorBordersComponent: () => {},
     setFooterComponent: (patch: { style?: string }) => footerChanges.push(patch.style ?? ""),
+    setFeatureState: (feature: string) => {
+      footerChanges.push(feature);
+      return Promise.resolve({ enabled: true, result: { applied: true } });
+    },
     setFooterSegments: () => {},
     setFooterFormat: () => {},
     setResponsiveFooter: () => {},
@@ -421,7 +585,7 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const { module, config } = await zentui();
-    await withProviders(async ({ sections }) => {
+    await withProviders(({ sections }) => {
       const panel = openPanel(module, config, sections);
       try {
         const tabs = panel.render(400)[1] ?? "";
@@ -463,16 +627,19 @@ test(
 );
 
 test(
-  "search finds Advanced rows but never hidden ones",
+  "search finds nested Providers rows but never hidden ones",
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const { module, config } = await zentui();
-    await withProviders(async ({ sections }) => {
+    await withProviders(({ sections }) => {
       const panel = openPanel(module, config, sections);
       try {
         panel.handleInput("/");
         type(panel, "Proxy Responses");
-        assert.match(panel.render(WIDTH).join("\n"), /Advanced: Proxy Responses Lite/);
+        assert.match(
+          panel.render(WIDTH).join("\n"),
+          /Providers › OpenAI Codex: Proxy Responses Lite/,
+        );
         panel.handleInput("\x1b");
 
         for (const label of [
@@ -512,12 +679,14 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const { module, config } = await zentui();
-    await withProviders(async ({ sections }) => {
+    await withProviders(({ sections }) => {
       for (const [initial, expected] of [
         [{ initialSection: "footer" }, "statusline"],
         [{ initialSection: "workingLine" }, "statusline"],
         [{ initialSection: "userMessages" }, "appearance"],
-        [{ initialSection: "codex", initialFocusId: "editConfig" }, "tools"],
+        [{ initialSection: "codex", initialFocusId: "editConfig" }, "model"],
+        [{ initialSection: "codex" }, "model"],
+        [{ initialSection: "synthetic" }, "model"],
         [{ initialSection: "model", initialFocusId: "piModel" }, "model"],
         [{ initialSection: "appearance", initialFocusId: "diffPaneDefault" }, "appearance"],
         [{ initialSection: "appearance", initialFocusId: "diffPaneWrap" }, "appearance"],
@@ -530,12 +699,19 @@ test(
           panel.dispose();
         }
       }
+      const outcomes: string[] = [];
       const focused = openPanel(module, config, sections, {
         initialSection: "codex",
         initialFocusId: "editConfig",
+        onOutcome: (outcome: string) => outcomes.push(outcome),
       });
       try {
+        assert.equal(focused.hasOpenSubmenu(), true, "the Codex focus opens Providers");
         assert.match(cursorRow(focused), /^Edit config/);
+        assert.match(focused.render(WIDTH).join("\n"), /^ {2}Providers$/m);
+        assert.deepEqual(outcomes, [], "restoring the focus does not reopen the editor");
+        focused.handleInput("\r");
+        assert.deepEqual(outcomes, ["codex:edit-config"]);
       } finally {
         focused.dispose();
       }
@@ -605,6 +781,77 @@ test(
 );
 
 test(
+  "unlisted provider rows stay in Providers and absent providers get no group",
+  { skip: SKIP_WITHOUT_ZENTUI },
+  async () => {
+    const { module, config } = await zentui();
+    const row = (id: string, label: string): SettingItem => ({
+      id,
+      label,
+      currentValue: "off",
+      values: ["off", "on"],
+    });
+    const section = (id: string, label: string, items: SettingItem[]): PreferencesExtraSection => ({
+      id,
+      label,
+      buildItems: () => items,
+      handleChange: () => ({ kind: "update" }),
+    });
+    const panel = openPanel(module, config, [
+      section("agent", "Agent", [row("agentLanguage", "Agent language")]),
+      section("codex", "Codex", [
+        row("fast", "Fast mode"),
+        row("futureCodexRow", "Future Codex row"),
+      ]),
+    ]);
+    try {
+      const tabs = panel.render(400)[1] ?? "";
+      assert.match(tabs, /Agent \/ Model/);
+      assert.doesNotMatch(tabs, /Codex/, "an unlisted Codex row stays inside Providers");
+      panel.handleInput("\x1b[C");
+      assert.equal(panel.getActiveSection(), MODEL_SECTION_ID);
+      assert.match(cursorRow(panel), /^Providers\s+configure/);
+      panel.handleInput("\r");
+      const nested = panel.render(WIDTH).join("\n");
+      assert.match(nested, /OpenAI Codex[\s\S]*Fast mode[\s\S]*Future Codex row/);
+      assert.doesNotMatch(nested, /Anthropic|xAI|Synthetic/, "absent providers have no group");
+    } finally {
+      panel.dispose();
+    }
+  },
+);
+
+test(
+  "/preferences providers opens the Providers submenu",
+  { skip: SKIP_WITHOUT_ZENTUI },
+  async () => {
+    const focus = resolveLayoutPreferencesArgs(" Providers ");
+    assert.deepEqual(focus, {
+      section: MODEL_SECTION_ID,
+      focusId: PROVIDERS_SUBMENU_ID,
+      openSubmenu: true,
+    });
+    assert.equal(resolveLayoutPreferencesArgs("providers extra"), undefined);
+    assert.ok(focus);
+    await withProviders(async ({ sections }) => {
+      const { module, config } = await zentui();
+      const panel = openPanel(module, config, sections, {
+        initialSection: focus.section,
+        initialFocusId: focus.focusId,
+        openInitialSubmenu: true,
+      });
+      try {
+        assert.equal(panel.getActiveSection(), MODEL_SECTION_ID);
+        assert.equal(panel.hasOpenSubmenu(), true);
+        assert.match(cursorRow(panel), /^Mid-turn Steering/);
+      } finally {
+        panel.dispose();
+      }
+    });
+  },
+);
+
+test(
   "bare statusline opens the Statusline tab and the toggle form still applies",
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
@@ -612,11 +859,11 @@ test(
     const footerChanges: string[] = [];
     const deps = panelDeps(config, footerChanges);
     const ctx = { hasUI: true, ui: { notify: () => {}, theme: noopTheme } };
-    assert.deepEqual(module.resolveZentuiPreferencesArgs("statusline", deps, ctx), {
+    assert.deepEqual(await module.resolveZentuiPreferencesArgs("statusline", deps, ctx), {
       open: true,
       section: "footer",
     });
-    assert.deepEqual(module.resolveZentuiPreferencesArgs("statusline toggle", deps, ctx), {
+    assert.deepEqual(await module.resolveZentuiPreferencesArgs("statusline toggle", deps, ctx), {
       open: false,
     });
     assert.equal(footerChanges.length, 1, "the toggle applies without opening the dialog");

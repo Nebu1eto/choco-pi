@@ -56,7 +56,7 @@ export function compareAgentBrowserVersions(left: string, right: string): -1 | 0
 }
 
 export function parseAgentBrowserVersionOutput(stdout: string): string | undefined {
-  const match = stdout.trim().match(/^agent-browser\s+(\S+)$/u);
+  const match = /^agent-browser\s+(\S+)$/u.exec(stdout.trim());
   return match && parseVersion(match[1] ?? "") ? match[1] : undefined;
 }
 

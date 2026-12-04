@@ -2,14 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
-import {
-  type CommandHost,
-  type GoalCommandContext,
-  type GoalCommandPi,
-  registerGoalCommand,
-} from "../src/commands.ts";
+import { type CommandHost, type GoalCommandPi, registerGoalCommand } from "../src/commands.ts";
 import { createGoal } from "../src/state.ts";
 import type { ClipboardCopyResult } from "../src/clipboard.ts";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const STALE_CONTEXT_MESSAGE =
   "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
@@ -58,10 +54,9 @@ function commandFixture(copyResult: Promise<ClipboardCopyResult>) {
 
   registerGoalCommand(pi, goalHost(), () => copyResult);
   return {
-    command(args: string, ctx: GoalCommandContext) {
+    command(args: string, ctx: ExtensionCommandContext) {
       assert.ok(handler);
-      // SAFETY: the registered handler only reads the GoalCommandContext subset.
-      return handler(args, ctx as ExtensionCommandContext);
+      return handler(args, ctx);
     },
     emit(event: "session_start" | "session_shutdown") {
       const callback = lifecycle.get(event);
@@ -72,22 +67,23 @@ function commandFixture(copyResult: Promise<ClipboardCopyResult>) {
 }
 
 test("copy completion does not access a command context after session shutdown", async () => {
+  const host = createHostFixtures();
   const copy = deferred<ClipboardCopyResult>();
   const fixture = commandFixture(copy.promise);
   let stale = false;
   let contextAccesses = 0;
-  const ctx = {
+  const ctx = host.makeCommandContext({
     get ui() {
       contextAccesses += 1;
       if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
-      return {
-        confirm: async () => false,
+      return host.makeUi({
+        confirm: () => Promise.resolve(false),
         notify() {},
         setStatus() {},
-      };
+      });
     },
     isIdle: () => true,
-  } satisfies GoalCommandContext;
+  });
 
   fixture.emit("session_start");
   const command = fixture.command("copy", ctx);
@@ -117,11 +113,12 @@ test("copy reports success and failure while its session remains current", async
 
   for (const entry of cases) {
     await t.test(entry.name, async () => {
+      const host = createHostFixtures();
       const fixture = commandFixture(Promise.resolve(entry.result));
       const notifications: Array<[string, "error"?]> = [];
-      const ctx = {
-        ui: {
-          confirm: async () => false,
+      const ctx = host.makeCommandContext({
+        ui: host.makeUi({
+          confirm: () => Promise.resolve(false),
           notify(...notification: [message: string, level?: "info" | "warning" | "error"]) {
             if (notification.length === 1) {
               notifications.push([notification[0]]);
@@ -131,9 +128,9 @@ test("copy reports success and failure while its session remains current", async
             notifications.push([notification[0], notification[1]]);
           },
           setStatus() {},
-        },
+        }),
         isIdle: () => true,
-      } satisfies GoalCommandContext;
+      });
 
       fixture.emit("session_start");
       await fixture.command("copy", ctx);

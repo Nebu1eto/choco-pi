@@ -25,12 +25,11 @@ const GROK: ModelPrices = {
   cacheWrite: 0,
   tiers: [{ inputTokensAbove: 200_000, input: 4, output: 12, cacheRead: 1, cacheWrite: 0 }],
 };
-const lookup = (provider: string, model: string): ModelPrices | undefined =>
-  provider === "openai-codex" && model === "gpt-6-astra"
-    ? ASTRA
-    : provider === "xai" && model === "grok-4.7"
-      ? GROK
-      : undefined;
+function lookup(provider: string, model: string): ModelPrices | undefined {
+  if (provider === "openai-codex" && model === "gpt-6-astra") return ASTRA;
+  if (provider === "xai" && model === "grok-4.7") return GROK;
+  return undefined;
+}
 
 function call(overrides: Partial<CallRecord>, outputRatePerMtok: number): CallRecord {
   const output = 1000;
@@ -108,7 +107,7 @@ test("the recorded output rate against the list rate tells Fast from standard, t
   );
 });
 
-test("fastStateOf: price evidence first, then the xAI variant id, then the requested state", () => {
+test("fastStateOf: price evidence first, then the requested state", () => {
   assert.equal(
     fastStateOf(call({ fastRequested: false }, 100), lookup),
     "on",
@@ -134,6 +133,9 @@ test("fastStateOf: price evidence first, then the xAI variant id, then the reque
     "unknown",
     "no entry in the log stays unknown",
   );
+});
+
+test("fastStateOf: the xAI variant id and tier-aware price decide, and Anthropic never splits", () => {
   assert.equal(
     fastStateOf(call({ provider: "xai", model: "grok-4.7-build-fast" }, 12), lookup),
     "on",
@@ -163,6 +165,9 @@ test("fastStateOf: price evidence first, then the xAI variant id, then the reque
     undefined,
     "Anthropic never splits",
   );
+});
+
+test("baseModelId strips Fast variant markers, and a synthetic fast: id reads as Fast", () => {
   assert.equal(baseModelId("grok-4.7-build-fast"), "grok-4.7");
   assert.equal(baseModelId("fast:hf:moonshotai/Kimi-K3.1-Pro"), "hf:moonshotai/Kimi-K3.1-Pro");
   assert.equal(baseModelId("fast:syn:large:text"), "syn:large:text");
@@ -192,6 +197,9 @@ test("fastStateOf: price evidence first, then the xAI variant id, then the reque
     ),
     "off",
   );
+});
+
+test("Synthetic Fast follows the requested state at list price, and free infinite: models carry no tag", () => {
   const synLookup: PriceLookup = (provider, model) =>
     provider === "synthetic" && model === "hf:zai-org/GLM-4.7-Flash"
       ? { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 }

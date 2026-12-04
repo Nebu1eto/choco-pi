@@ -19,7 +19,7 @@ export function isOpenAISubscriptionSignIn(
   if (model.provider !== "openai") return false;
   if ((model.baseUrl ?? "").replace(/\/+$/, "") !== OPENAI_PLATFORM_BASE_URL) return false;
   try {
-    return registry.isUsingOAuth(model) === true;
+    return registry.isUsingOAuth(model);
   } catch {
     return false;
   }

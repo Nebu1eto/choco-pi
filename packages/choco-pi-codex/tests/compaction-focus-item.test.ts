@@ -1,3 +1,4 @@
+import { isOutputItemCallback } from "./output-item-callback.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -98,7 +99,7 @@ async function harness(reject: (call: number) => Rejection | undefined = () => u
         }
         const onOutputItemDone =
           options && "onOutputItemDone" in options ? options.onOutputItemDone : undefined;
-        if (onOutputItemDone instanceof Function)
+        if (isOutputItemCallback(onOutputItemDone))
           onOutputItemDone({ type: "compaction", id: "cmp-1", encrypted_content: "x" });
         stream.push({ type: "done", reason: "stop", message: assistant("stop") });
       })();
@@ -179,7 +180,7 @@ test("a focus over 16,384 code points is an oversized failure and sends nothing"
   const { payloads, registry } = await harness();
   const result = await run(registry, "\u{1F600}".repeat(COMPACTION_FOCUS_MAX_CODE_POINTS + 1));
   assert.equal(result.ok, false);
-  assert.equal(result.ok ? undefined : result.reason, "oversized");
+  assert.equal(result.reason, "oversized");
   assert.equal(payloads.length, 0);
   const atLimit = await run(registry, "\u{1F600}".repeat(COMPACTION_FOCUS_MAX_CODE_POINTS));
   assert.ok(atLimit.ok);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
 import test from "node:test";
 import { Container } from "@earendil-works/pi-tui";
 import { renderTraceAndOutput } from "../src/tools/code-mode/trace-rendering.ts";
@@ -32,7 +33,7 @@ test("all tool trace content and nested arrays survive cloning and JSON replay",
       new Container(),
       false,
       { expanded: true, isPartial: false },
-      { fg: (_role, text) => text, bold: (text) => text },
+      plainTheme(),
       { showImages: false },
       new Map(),
     )

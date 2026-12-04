@@ -45,18 +45,19 @@ describe("formatWebSearchResults", () => {
 
     expect(formatted.content).toContain("visible excerpt");
     expect(formatted.content).toContain("Full result saved to:");
-    expect(formatted.resultDetails[0]).toMatchObject({
-      truncated: true,
-      excerptBytes: expect.any(Number),
-      tempFilePath: expect.stringContaining("pi-synthetic-search-large-"),
-    });
+    const [detail] = formatted.resultDetails;
+    expect(detail).toMatchObject({ truncated: true });
+    expect(detail?.excerptBytes).toBeTypeOf("number");
+    expect(detail?.tempFilePath).toContain("pi-synthetic-search-large-");
     expect(writeResultFile).toHaveBeenCalledWith(
       expect.stringContaining("pi-synthetic-search-large-"),
       "visible excerpt\n".repeat(20),
       "utf8",
     );
   });
+});
 
+describe("formatWebSearchResults without truncation", () => {
   it("keeps small results inline without writing temp files", async () => {
     const writeResultFile = vi.fn(async () => {});
     const formatted = await formatWebSearchResults(
@@ -99,11 +100,9 @@ describe("formatWebSearchResults", () => {
     expect(formatted.content).toContain("Full result saved to:");
     expect(formatted.content).toContain(character.repeat(12));
     expect(formatted.content).toContain("Content truncated to 48B");
-    expect(formatted.resultDetails[0]).toMatchObject({
-      truncated: true,
-      excerptBytes: 48,
-      tempFilePath: expect.any(String),
-    });
+    const [detail] = formatted.resultDetails;
+    expect(detail).toMatchObject({ truncated: true, excerptBytes: 48 });
+    expect(detail?.tempFilePath).toBeTypeOf("string");
     expect(writeResultFile).toHaveBeenCalledWith(expect.any(String), text, "utf8");
   });
 });

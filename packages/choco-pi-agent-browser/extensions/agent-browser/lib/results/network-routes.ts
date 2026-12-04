@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { hasRuntimeType, isRecord } from "../parsing.ts";
 import { redactSensitiveText } from "../runtime.ts";
 import type { NetworkRouteDiagnostic, NetworkRouteRecord } from "./contracts.ts";
@@ -71,8 +73,40 @@ export function applyNetworkRouteRecords(
   return next.length > 0 ? next : undefined;
 }
 
-export function buildNetworkRouteDiagnostics<Value>(
-  data: Value,
+function describeRouteDiagnostic(
+  reason: NetworkRouteDiagnostic["reason"],
+  requestLabel: string,
+  routePattern: string,
+): string {
+  if (reason === "cors-likely-routed-request")
+    return `Routed request ${requestLabel} looks CORS/preflight-related for route ${routePattern}.`;
+  if (reason === "unfulfilled-routed-request")
+    return `Routed request ${requestLabel} failed instead of returning the configured route ${routePattern}.`;
+  return `Routed request ${requestLabel} is still pending/no-status for route ${routePattern}.`;
+}
+
+function buildRequestRouteDiagnostic(
+  item: RuntimeValue,
+  routes: NetworkRouteRecord[],
+): NetworkRouteDiagnostic | undefined {
+  if (!isRecord(item)) return undefined;
+  const url = getStringRecordField(item, "url");
+  if (!url) return undefined;
+  const route = routes.find((candidate) => networkRoutePatternMatchesUrl(candidate.pattern, url));
+  if (!route) return undefined;
+  const reason = getRouteDiagnosticReason(item, route);
+  if (!reason) return undefined;
+  const requestId = getSafeRequestId(item);
+  const requestUrl = redactSensitiveText(url);
+  const routePattern = redactSensitiveText(route.pattern);
+  const summary = describeRouteDiagnostic(reason, requestId ?? requestUrl, routePattern);
+  return requestId
+    ? { mode: route.mode, reason, requestId, requestUrl, routePattern, summary }
+    : { mode: route.mode, reason, requestUrl, routePattern, summary };
+}
+
+export function buildNetworkRouteDiagnostics(
+  data: RuntimeValue,
   routes: NetworkRouteRecord[] | undefined,
 ): NetworkRouteDiagnostic[] | undefined {
   if (!routes || routes.length === 0 || !isRecord(data)) return undefined;
@@ -80,27 +114,8 @@ export function buildNetworkRouteDiagnostics<Value>(
   if (!requests) return undefined;
   const diagnostics: NetworkRouteDiagnostic[] = [];
   for (const item of requests) {
-    if (!isRecord(item)) continue;
-    const url = getStringRecordField(item, "url");
-    if (!url) continue;
-    const route = routes.find((candidate) => networkRoutePatternMatchesUrl(candidate.pattern, url));
-    if (!route) continue;
-    const reason = getRouteDiagnosticReason(item, route);
-    if (!reason) continue;
-    const requestId = getSafeRequestId(item);
-    const requestUrl = redactSensitiveText(url);
-    const routePattern = redactSensitiveText(route.pattern);
-    const summary =
-      reason === "cors-likely-routed-request"
-        ? `Routed request ${requestId ?? requestUrl} looks CORS/preflight-related for route ${routePattern}.`
-        : reason === "unfulfilled-routed-request"
-          ? `Routed request ${requestId ?? requestUrl} failed instead of returning the configured route ${routePattern}.`
-          : `Routed request ${requestId ?? requestUrl} is still pending/no-status for route ${routePattern}.`;
-    diagnostics.push(
-      requestId
-        ? { mode: route.mode, reason, requestId, requestUrl, routePattern, summary }
-        : { mode: route.mode, reason, requestUrl, routePattern, summary },
-    );
+    const diagnostic = buildRequestRouteDiagnostic(item, routes);
+    if (diagnostic) diagnostics.push(diagnostic);
   }
   return diagnostics.length > 0 ? diagnostics.slice(0, 5) : undefined;
 }

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import {
+  isRuntimeRecord,
   isNumber,
   isObject,
   isString,
@@ -57,28 +59,31 @@ function fail(message: string, details: Record<string, RuntimeValue> = {}): neve
   process.exit(2);
 }
 
+function nonEmpty(value: string | undefined): string | undefined {
+  return value === "" ? undefined : value;
+}
+
 function isAction(value: string | undefined): value is Action {
   return value === "acquire" || value === "status" || value === "release";
 }
 
 function isLeaseMetadata(value: RuntimeValue): value is LeaseMetadata {
-  if (!value || !isObject(value) || Array.isArray(value)) return false;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const metadata = value as Record<string, RuntimeValue>;
   return (
-    isString(metadata.owner) &&
-    isString(metadata.checkout) &&
-    isNumber(metadata.pid) &&
-    isString(metadata.acquiredAt) &&
-    (metadata.hostPid === undefined ||
-      (Number.isInteger(metadata.hostPid) && isNumber(metadata.hostPid) && metadata.hostPid > 0))
+    isRuntimeRecord(value) &&
+    isString(value.owner) &&
+    isString(value.checkout) &&
+    isNumber(value.pid) &&
+    isString(value.acquiredAt) &&
+    (value.hostPid === undefined ||
+      (Number.isInteger(value.hostPid) && isNumber(value.hostPid) && value.hostPid > 0))
   );
 }
 
 function liveSessionDir(): string {
   const override = process.env.CHOCO_PI_SESSION_BRIDGE_LIVE_DIR;
   if (override) return path.resolve(override);
-  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(homedir(), ".pi", "agent");
+  const agentDir =
+    nonEmpty(process.env.PI_CODING_AGENT_DIR) ?? path.join(homedir(), ".pi", "agent");
   return path.join(path.resolve(agentDir), "choco-pi", "session-bridge", "live");
 }
 
@@ -95,11 +100,12 @@ async function readLiveSessions(): Promise<LiveSession[]> {
       .filter((entry) => entry.endsWith(".json"))
       .map(async (entry): Promise<LiveSession | null> => {
         try {
-          const value: unknown = JSON.parse(await readFile(path.join(directory, entry), "utf8"));
-          if (!value || !isObject(value) || Array.isArray(value)) return null;
-          // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-          const record = value as Record<string, RuntimeValue>;
-          if (!isString(record.sessionId) || !isNumber(record.pid)) return null;
+          const record = jsonObjectOf(
+            parseJsonValue(await readFile(path.join(directory, entry), "utf8")),
+          );
+          if (!record || !isString(record.sessionId) || !isNumber(record.pid)) {
+            return null;
+          }
           return {
             sessionId: record.sessionId,
             pid: record.pid,
@@ -225,7 +231,8 @@ try {
 const checkout = await realpath(gitRoot);
 const key = createHash("sha256").update(checkout).digest("hex").slice(0, 24);
 const baseDir = path.resolve(
-  process.env.CHOCO_PI_LEASE_DIR || path.join(tmpdir(), "choco-pi-checkout-mutation-leases"),
+  nonEmpty(process.env.CHOCO_PI_LEASE_DIR) ??
+    path.join(tmpdir(), "choco-pi-checkout-mutation-leases"),
 );
 const leaseDir = path.join(baseDir, key);
 const metadataPath = path.join(leaseDir, "owner.json");
@@ -237,6 +244,11 @@ async function exists(target: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function leaseStatus(metadata: LeaseMetadata | null, leaseExists: boolean): string {
+  if (metadata) return "held";
+  return leaseExists ? "invalid" : "available";
 }
 
 async function readMetadata(): Promise<LeaseMetadata | null> {
@@ -254,7 +266,7 @@ if (action === "status") {
   console.log(
     JSON.stringify(
       {
-        status: metadata ? "held" : leaseExists ? "invalid" : "available",
+        status: leaseStatus(metadata, leaseExists),
         checkout,
         leaseDir,
         owner: metadata?.owner,
@@ -286,13 +298,13 @@ if (action === "acquire") {
       fail("checkout mutation lease is already held", {
         checkout,
         leaseDir,
-        owner: metadata?.owner || "unknown",
+        owner: nonEmpty(metadata?.owner) ?? "unknown",
         acquiredAt: metadata?.acquiredAt,
         ownerLiveness: liveness,
         caller: owner,
       });
     }
-    reclaimedFrom = metadata?.owner || "unknown";
+    reclaimedFrom = nonEmpty(metadata?.owner) ?? "unknown";
     await unlink(metadataPath).catch(() => undefined);
     await rmdir(leaseDir).catch(() => undefined);
   }
@@ -306,7 +318,7 @@ if (action === "acquire") {
       fail("checkout mutation lease was acquired concurrently", {
         checkout,
         leaseDir,
-        owner: metadata?.owner || "unknown",
+        owner: nonEmpty(metadata?.owner) ?? "unknown",
         acquiredAt: metadata?.acquiredAt,
       });
     }
@@ -349,7 +361,7 @@ if (!metadata || metadata.owner !== owner || metadata.checkout !== checkout) {
   fail("cannot release a lease owned by another session", {
     checkout,
     leaseDir,
-    owner: metadata?.owner || "unknown",
+    owner: nonEmpty(metadata?.owner) ?? "unknown",
     caller: owner,
     callerSource: ownerSource,
   });

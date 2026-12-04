@@ -5,7 +5,6 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   createEventBus,
-  type CustomEntry,
   DefaultResourceLoader,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -15,8 +14,15 @@ import {
   unregisterScratchRoot,
 } from "@choco-pi/shared/scratch-path";
 import chocoPiHooks from "../src/extension.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 import { HookEngine, mergeResults } from "../src/engine.ts";
-import { isJsonRecord, isString, type JsonRecord } from "@choco-pi/shared/runtime-values";
+import type { JsonObject } from "@choco-pi/shared/json";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeRecord,
+} from "@choco-pi/shared/runtime-values";
 import type { HookInput } from "../src/types.ts";
 
 async function activate() {
@@ -39,59 +45,48 @@ async function activate() {
   const extension = loaded.extensions.find((entry) => entry.path === "<inline:scratch>");
   assert.ok(extension);
   return {
-    async emit(event: string, payload: JsonRecord, ctx: ExtensionContext) {
-      let last: JsonRecord | undefined;
+    async emit(event: string, payload: JsonObject, ctx: ExtensionContext) {
+      let last: RuntimeRecord | undefined;
       for (const handler of extension.handlers.get(event) ?? []) {
         const returned = await handler(payload, ctx);
-        if (isJsonRecord(returned)) last = returned;
+        if (isRuntimeRecord(returned)) last = returned;
       }
       return last;
     },
-    dispose: () => loaded.runtime.invalidate(),
+    dispose: () => {
+      loaded.runtime.invalidate();
+    },
   };
 }
 
-interface SessionContextDouble {
-  readonly cwd: string;
-  readonly mode: "json";
-  readonly thinkingLevel: "off";
-  readonly hasUI: false;
-  readonly sessionManager: {
-    getSessionId(): string;
-    getSessionFile(): undefined;
-    getSessionName(): undefined;
-    getEntries(): CustomEntry[];
-  };
-}
+const host = createHostFixtures();
 
 function sessionContext(sessionId: string): ExtensionContext {
-  const double: SessionContextDouble = {
+  return host.makeContext({
     cwd: process.cwd(),
     mode: "json",
     thinkingLevel: "off",
     hasUI: false,
-    sessionManager: {
+    sessionManager: host.makeSessionManager({
       getSessionId: () => sessionId,
       getSessionFile: () => undefined,
       getSessionName: () => undefined,
       getEntries: () => [],
-    },
-  };
-  // SAFETY: The double supplies every context member the handlers under test read.
-  return double as ExtensionContext;
+    }),
+  });
 }
 
-function textOf(result: JsonRecord | undefined): string[] {
-  const content = isJsonRecord(result) ? result["content"] : undefined;
-  if (!Array.isArray(content)) return [];
+function textOf(result: RuntimeRecord | undefined): string[] {
+  const content = result?.content;
+  if (!isRuntimeArray(content)) return [];
   return content.flatMap((item) =>
-    isJsonRecord(item) && isString(item["text"]) ? [item["text"]] : [],
+    isRuntimeRecord(item) && isString(item.text) ? [item.text] : [],
   );
 }
 
 test("PreToolUse warns once per tool and directory about /tmp writes outside scratch, without blocking", async (t) => {
-  t.mock.method(HookEngine.prototype, "run", async (input: HookInput) =>
-    mergeResults(input.hook_event_name, []),
+  t.mock.method(HookEngine.prototype, "run", (input: HookInput) =>
+    Promise.resolve(mergeResults(input.hook_event_name, [])),
   );
   for (const name of ["PI_SCRATCH_DIR", "PI_ROOT_SESSION_ID", "PI_PREVIOUS_SCRATCH_DIR"]) {
     const previous = process.env[name];
@@ -101,8 +96,8 @@ test("PreToolUse warns once per tool and directory about /tmp writes outside scr
     });
   }
   const home = await mkdtemp(join(tmpdir(), "hooks-scratch-home-"));
-  const previousHome = process.env["HOME"];
-  process.env["HOME"] = home;
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
   await mkdir(join(home, ".claude"), { recursive: true });
   await writeFile(
     join(home, ".claude", "settings.json"),
@@ -145,8 +140,8 @@ test("PreToolUse warns once per tool and directory about /tmp writes outside scr
     await hooks.emit("session_shutdown", { reason: "quit" }, ctx);
     hooks.dispose();
     unregisterScratchRoot("child");
-    if (previousHome === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = previousHome;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     await rm(home, { recursive: true, force: true });
   }
 });

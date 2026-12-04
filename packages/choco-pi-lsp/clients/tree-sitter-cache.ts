@@ -1,4 +1,5 @@
-import { isFunction, type LspBoundaryValue } from "./runtime-guards.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
+import type { Tree } from "./deps/web-tree-sitter.ts";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -7,7 +8,7 @@ import { normalizeFilePath } from "./path-utils.ts";
 const TREE_RETIREMENT_GRACE_MICROTASKS = 4;
 
 export interface CachedTree {
-  tree: any;
+  tree: Tree;
   contentHash: string;
   languageId: string;
   fileSize: number;
@@ -86,15 +87,15 @@ export function deriveScanTreeCacheCapacity(fileCount: number, currentMaxSize: n
 }
 
 export class TreeCache {
-  private cache = new Map<string, CachedTree>();
-  private recentlyEvicted = new Map<string, string>();
+  private readonly cache = new Map<string, CachedTree>();
+  private readonly recentlyEvicted = new Map<string, string>();
   private maxSize: number;
-  private evictionHistoryMax: number;
-  private debug: (msg: string) => void;
-  private counters = createTreeCacheCounters();
-  private counterObserver: TreeCacheCounterObserver | undefined;
+  private readonly evictionHistoryMax: number;
+  private readonly debug: (msg: string) => void;
+  private readonly counters = createTreeCacheCounters();
+  private readonly counterObserver: TreeCacheCounterObserver | undefined;
 
-  private treeErrorObserver: ((error: LspBoundaryValue) => void) | undefined;
+  private readonly treeErrorObserver: ((error: LspBoundaryValue) => void) | undefined;
 
   constructor(
     maxSize = TREE_CACHE_DEFAULT_MAX_SIZE,
@@ -109,12 +110,13 @@ export class TreeCache {
     this.counterObserver = counterObserver;
     this.treeErrorObserver = treeErrorObserver;
     this.debug = debug
-      ? (msg: string) =>
+      ? (msg: string) => {
           logTreeSitterDiagnostic({
             subsystem: "tree-cache",
             level: "debug",
             message: msg,
-          })
+          });
+        }
       : () => {};
   }
 
@@ -140,15 +142,15 @@ export class TreeCache {
     }
   }
 
-  private freeTree(tree: any): void {
+  private freeTree(tree: Tree): void {
     try {
-      if (tree && isFunction(tree.delete)) tree.delete();
+      tree.delete();
     } catch (error) {
       this.treeErrorObserver?.(error);
     }
   }
 
-  private retireTree(tree: any): void {
+  private retireTree(tree: Tree): void {
     let remaining = TREE_RETIREMENT_GRACE_MICROTASKS;
     const retire = (): void => {
       if (remaining-- > 0) {
@@ -186,7 +188,7 @@ export class TreeCache {
     return `${languageId}:${normalizeFilePath(filePath)}`;
   }
 
-  get(filePath: string, content: string | undefined, languageId: string): any | null {
+  get(filePath: string, content: string | undefined, languageId: string): Tree | null {
     this.recordCounter("lookups");
     const key = this.getCacheKey(filePath, languageId);
     const cached = this.cache.get(key);
@@ -244,7 +246,7 @@ export class TreeCache {
     return cached.tree;
   }
 
-  set(filePath: string, content: string, languageId: string, tree: any): void {
+  set(filePath: string, content: string, languageId: string, tree: Tree): void {
     this.recordCounter("sets");
     const key = this.getCacheKey(filePath, languageId);
     const contentHash = this.hashContent(content);

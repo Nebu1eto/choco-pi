@@ -182,9 +182,9 @@ test("a Codex child's coordinator selects the Codex backend under the child's ow
   const contexts: BackendFactoryContext[] = [];
   const probe: Backend = {
     id: CODEX_BACKEND_SETTING_ID,
-    capability: async () => ({ supported: true }),
+    capability: () => Promise.resolve({ supported: true }),
     isLegalCut: () => ({ legal: false, reason: "no-legal-cut" }),
-    prepare: async () => ({ ok: false, reason: "unsupported", retryable: false }),
+    prepare: () => Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
   };
   registerBackendFactory(CODEX_BACKEND_SETTING_ID, (context) => {
     contexts.push(context);
@@ -272,24 +272,28 @@ test("native refreshers run per session; only stale-context failures are contain
   assert.deepEqual(sessionNativeRefreshers("s-a"), []);
   assert.deepEqual(sessionNativeRefreshers("s-b"), []);
 });
-test("a Codex child whose Codex lane refuses the cut never prepares on the text lane", async () => {
-  const account = "fixture-child-lane-account";
+async function codexAccountRegistry(account: string): Promise<ModelRegistry> {
   const claims = { "https://api.openai.com/auth": { chatgpt_account_id: account } };
   const token = `fixture.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(CODEX.provider, async () => ({
-    type: "oauth",
-    access: token,
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3_600_000,
-  }));
+  await credentials.modify(CODEX.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: token,
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3_600_000,
+    }),
+  );
   const modelRuntime = await ModelRuntime.create({
     credentials,
     refreshOnCreate: false,
     modelsPath: null,
   });
   modelRuntime.registerProvider(CODEX.provider, { api: CODEX.api, models: [CODEX] });
-  const models = new ModelRegistry(modelRuntime);
+  return new ModelRegistry(modelRuntime);
+}
+
+function seededCodexChild() {
   const child = childSession();
   child.appendMessage({ role: "user", content: "CHILD-A", timestamp: 1 });
   child.appendMessage({
@@ -310,10 +314,17 @@ test("a Codex child whose Codex lane refuses the cut never prepares on the text 
     timestamp: 2,
   });
   child.appendMessage({ role: "user", content: "CHILD-C", timestamp: 3 });
+  return child;
+}
+
+test("a Codex child whose Codex lane refuses the cut never prepares on the text lane", async () => {
+  const account = "fixture-child-lane-account";
+  const models = await codexAccountRegistry(account);
+  const child = seededCodexChild();
   registerCodexBackgroundFactory(true);
   const integration = createCodexBackgroundIntegration({
     state: {},
-    resolveSettings: async () => ({ enabled: true, blockImages: false }),
+    resolveSettings: () => Promise.resolve({ enabled: true, blockImages: false }),
     onInstalled: () => {},
   });
   const ctx = {
@@ -353,9 +364,9 @@ test("a Codex child whose Codex lane refuses the cut never prepares on the text 
     {
       createTextSummarizer: () => ({
         scope,
-        summarize: async () => {
+        summarize: () => {
           summarized.push("text");
-          throw new Error("the text lane must not serve a Codex child");
+          return Promise.reject(new Error("the text lane must not serve a Codex child"));
         },
       }),
     },

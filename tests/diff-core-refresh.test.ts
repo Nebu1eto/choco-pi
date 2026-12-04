@@ -143,7 +143,9 @@ class FakeGit {
     if (this.gates.has(subcommand)) {
       this.gates.delete(subcommand);
       return new Promise((resolve) => {
-        call.release = () => resolve(answer());
+        call.release = () => {
+          resolve(answer());
+        };
       });
     }
     return Promise.resolve(answer());

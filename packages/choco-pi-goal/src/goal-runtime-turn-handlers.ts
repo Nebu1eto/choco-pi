@@ -21,7 +21,7 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
     deps;
 
   return {
-    onTurnStart: (async (event, ctx) => {
+    onTurnStart: ((event, ctx) => {
       runtimeState.currentTurnIndex = event.turnIndex;
       continuation.bindPassthroughContinuationInputToTurn(event.turnIndex);
       runStaleQueuedWorkPlan(runtimeState.staleQueuedWorkGuard.planTurnStart(), ctx, deps);
@@ -29,7 +29,7 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
       status.refreshUi(ctx);
     }) satisfies ExtensionHandler<TurnStartEvent>,
 
-    onToolExecutionEnd: (async (event, ctx) => {
+    onToolExecutionEnd: ((event, ctx) => {
       if (
         runStaleQueuedWorkPlan(runtimeState.staleQueuedWorkGuard.planToolExecutionEnd(), ctx, deps)
       ) {
@@ -41,7 +41,7 @@ export function createTurnEventHandlers(deps: GoalRuntimeTurnHandlerContext) {
       stateController.maybeFlushRuntimePersistence("runtime");
     }) satisfies ExtensionHandler<ToolExecutionEndEvent>,
 
-    onTurnEnd: (async (event, ctx) => {
+    onTurnEnd: ((event, ctx) => {
       if (
         runStaleQueuedWorkPlan(
           runtimeState.staleQueuedWorkGuard.planTurnEnd(event.turnIndex),

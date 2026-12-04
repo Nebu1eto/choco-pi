@@ -23,6 +23,8 @@ export const DEFAULT_V1INTERNAL_TIMEOUT_MS = 15_000;
 
 const FALLBACK_STATUSES: ReadonlySet<number> = new Set([404, 500, 502, 503, 504]);
 
+export type ResponseObserver = (response: Response) => void | Promise<void>;
+
 export interface PostV1InternalOptions<T> {
   token: string;
   validator: Validator<T>;
@@ -32,7 +34,7 @@ export interface PostV1InternalOptions<T> {
   endpoints?: readonly string[] | undefined;
   userAgent?: string | undefined;
   headers?: Headers | undefined;
-  onResponse?: ((response: Response) => void | Promise<void>) | undefined;
+  onResponse?: ResponseObserver | undefined;
 }
 
 export function v1InternalUrl(endpoint: string, method: string, query?: string): string {
@@ -56,6 +58,19 @@ export function antigravityHeaders(token: string, userAgent?: string): Antigravi
 
 function abortReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+}
+
+async function notifyResponse(
+  response: Response,
+  onResponse: ResponseObserver | undefined,
+): Promise<void> {
+  if (!onResponse) return;
+  try {
+    await onResponse(response);
+  } catch (error) {
+    response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function attempt<T>(
@@ -85,14 +100,7 @@ async function attempt<T>(
   } catch (cause) {
     throw failure(cause);
   }
-  if (options.onResponse) {
-    try {
-      await options.onResponse(response);
-    } catch (error) {
-      response.body?.cancel().catch(() => undefined);
-      throw error;
-    }
-  }
+  await notifyResponse(response, options.onResponse);
   let text: string;
   try {
     text = await response.text();
@@ -102,6 +110,10 @@ async function attempt<T>(
   if (!response.ok) {
     throw antigravityErrorFromHttp(response.status, text, response.headers.get("retry-after"));
   }
+  return parseValidatedBody(text, options.validator);
+}
+
+function parseValidatedBody<T>(text: string, validator: PostV1InternalOptions<T>["validator"]): T {
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -112,7 +124,7 @@ async function attempt<T>(
   if (rpc && (rpc.code !== undefined || rpc.status !== undefined)) {
     throw antigravityErrorFromRpc(rpc);
   }
-  if (options.validator.check(value)) return value;
+  if (validator.check(value)) return value;
   if (rpc) throw antigravityErrorFromRpc(rpc);
   throw antigravityMalformedResponse("response body does not match the expected schema");
 }

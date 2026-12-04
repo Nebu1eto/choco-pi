@@ -285,7 +285,7 @@ test("border drag arithmetic: the pane takes every column right of the border", 
   const row = root.children[0];
   assert.ok(row instanceof HStack);
   const border = row.children[1];
-  assert.ok(border?.handleMouse);
+  assert.ok(border?.handleMouse !== undefined);
   assert.deepEqual(border.handleMouse(mouse("press", 79)), {
     handled: true,
     capture: true,
@@ -319,7 +319,7 @@ test("dock mouse: a press on a line starts a selection that drags extend by scre
   const scroll = paneBox.children[1];
   assert.ok(scroll instanceof ScrollView);
   const body = scroll.children[0];
-  assert.ok(body?.handleMouse);
+  assert.ok(body?.handleMouse !== undefined);
   scroll.updateLayout(30, 10, () => {});
   scroll.scrollTo(5);
   const at = (type: TuiMouseEvent["type"], screenY: number): TuiMouseEvent => ({

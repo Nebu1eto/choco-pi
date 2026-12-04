@@ -1,4 +1,4 @@
-import { isString } from "./runtime-guards.ts";
+import { manifestStringField, parsePackageManifest } from "./package-manifest.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -50,13 +50,10 @@ function readPackageManagerField(targetPath: string): NodePackageManager | undef
     const pkgPath = path.join(targetPath, "package.json");
     if (!fs.existsSync(pkgPath)) return undefined;
 
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as {
-      packageManager?: unknown;
-    };
-
-    if (!isString(pkg.packageManager)) return undefined;
-    const name = pkg.packageManager.split("@")[0].trim().toLowerCase();
+    const pkg = parsePackageManifest(fs.readFileSync(pkgPath, "utf-8"));
+    const packageManager = manifestStringField(pkg, "packageManager");
+    if (packageManager === undefined) return undefined;
+    const name = packageManager.split("@")[0].trim().toLowerCase();
     return isNodePackageManager(name) ? name : undefined;
   } catch {
     return undefined;
@@ -215,6 +212,8 @@ export function globalInstallArgs(pm: NodePackageManager, pkg: string): string[]
       return ["global", "add", pkg];
     case "npm":
       return ["install", "-g", pkg];
+    case "bun":
+    case "pnpm":
     default:
       return ["add", "-g", pkg];
   }
@@ -232,6 +231,7 @@ export function execArgs(
       return { command: pmBinary("pnpm"), args: ["dlx", pkg, ...args] };
     case "yarn":
       return { command: pmBinary("yarn"), args: ["dlx", pkg, ...args] };
+    case "npm":
     default:
       return {
         command: onWindows() ? "npx.cmd" : "npx",
@@ -242,13 +242,11 @@ export function execArgs(
 
 async function globalBinDirsFor(pm: NodePackageManager): Promise<string[]> {
   if (pm === "bun") {
-    const base = process.env.BUN_INSTALL || path.join(os.homedir(), ".bun");
+    const base = (process.env.BUN_INSTALL ?? "") || path.join(os.homedir(), ".bun");
     return [path.join(base, "bin")];
   }
 
-  const query =
-    pm === "npm" ? ["config", "get", "prefix"] : pm === "pnpm" ? ["bin", "-g"] : ["global", "bin"];
-  const res = await safeSpawnAsync(pmBinary(pm), query, { timeout: 5000 });
+  const res = await safeSpawnAsync(pmBinary(pm), globalBinQuery(pm), { timeout: 5000 });
   if (res.status !== 0 || res.error) return [];
   const out = res.stdout.trim();
   if (!out) return [];
@@ -257,6 +255,19 @@ async function globalBinDirsFor(pm: NodePackageManager): Promise<string[]> {
     return [onWindows() ? out : path.join(out, "bin")];
   }
   return [out];
+}
+
+function globalBinQuery(pm: NodePackageManager): string[] {
+  if (pm === "npm") return ["config", "get", "prefix"];
+  return pm === "pnpm" ? ["bin", "-g"] : ["global", "bin"];
+}
+
+function existingBinaryIn(binDir: string, candidates: readonly string[]): string | undefined {
+  for (const name of candidates) {
+    const full = path.join(binDir, name);
+    if (fs.existsSync(full)) return full;
+  }
+  return undefined;
 }
 
 export async function allAvailableGlobalBinDirs(onTransient?: () => void): Promise<string[]> {
@@ -283,10 +294,8 @@ export async function findGlobalBinary(
     : [command];
   try {
     for (const binDir of await allAvailableGlobalBinDirs()) {
-      for (const name of candidates) {
-        const full = path.join(binDir, name);
-        if (fs.existsSync(full)) return full;
-      }
+      const found = existingBinaryIn(binDir, candidates);
+      if (found) return found;
     }
   } catch {}
   return undefined;

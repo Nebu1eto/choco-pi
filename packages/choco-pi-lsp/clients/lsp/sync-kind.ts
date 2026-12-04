@@ -1,5 +1,6 @@
 import { obj, opt, union, compile } from "@earendil-works/pi-schema";
 import { finiteNum } from "./schema-guards.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export type TextDocumentSyncKind = 0 | 1 | 2;
 
@@ -20,7 +21,7 @@ function isSyncKind<T>(value: T): value is T & TextDocumentSyncKind {
   return value === 0 || value === 1 || value === 2;
 }
 
-export function negotiateSyncKind<T>(serverCapabilities: T): TextDocumentSyncKind {
+export function negotiateSyncKind(serverCapabilities: RuntimeValue): TextDocumentSyncKind {
   if (!isSyncCapabilities(serverCapabilities)) {
     return TEXT_DOCUMENT_SYNC_KIND_FULL;
   }

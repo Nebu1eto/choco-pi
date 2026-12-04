@@ -37,7 +37,7 @@ import {
   SHELL_MANAGER_SYMBOL,
   SUBAGENT_REGISTRY_SYMBOL,
 } from "../profile/extensions/lib/host-bridge/sources.ts";
-import { isJsonRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 
 const STALE = "This extension ctx is stale after session replacement or reload.";
 
@@ -92,6 +92,19 @@ interface FakeShell {
   endedAt?: number;
 }
 
+function runningShell(shellId: string, ownerId: string, pid?: number): FakeShell {
+  const shell: FakeShell = {
+    shellId,
+    ownerId,
+    command: "x",
+    cwd: "/",
+    state: "running",
+    startedAt: 1,
+  };
+  if (pid !== undefined) shell.pid = pid;
+  return shell;
+}
+
 class FakeRegistry {
   records: FakeRecord[] = [];
   stopped: string[] = [];
@@ -124,9 +137,9 @@ class FakeShellManager {
       value: {
         list: () => ({ shells: this.shells }),
         read: () => ({ stdout: { endOffset: 10 }, stderr: { endOffset: 5 } }),
-        stop: async (input: { shellId: string }) => {
+        stop: (input: { shellId: string }) => {
           this.stopped.push(input.shellId);
-          return { shell: input.shellId };
+          return Promise.resolve({ shell: input.shellId });
         },
         toolCallIdOf: (shellId: string) => `tool-${shellId}`,
       },
@@ -206,7 +219,10 @@ class FakePi implements HostBridgeApi {
   on(event: "session_shutdown", handler: () => void): void;
   on(event: string, handler: StartHandler | (() => void)): void {
     if (event === "session_start") this.startHandlers.push(handler);
-    else this.shutdownHandlers.push(() => handler({ reason: "startup" }, fakeContext("unused")));
+    else
+      this.shutdownHandlers.push(() => {
+        handler({ reason: "startup" }, fakeContext("unused"));
+      });
   }
   appendEntry(customType: string, data: RuntimeValue): void {
     if (this.appendFailure !== undefined) throw this.appendFailure;
@@ -279,7 +295,7 @@ class FakeClock {
       const due = [...this.timers.entries()].filter(([, timer]) => timer.at <= target);
       if (due.length === 0) break;
       due.sort((left, right) => left[1].at - right[1].at);
-      const [id, timer] = due[0]!;
+      const [id, timer] = due[0];
       this.timers.delete(id);
       this.nowMs = timer.at;
       timer.callback();
@@ -439,12 +455,17 @@ const isProgressFrame = validators.frame.check;
 
 function objectPaths(value: RuntimeValue, path: string[] = []): string[][] {
   if (value === null || value === undefined || Array.isArray(value) || !(value instanceof Object)) {
-    if (Array.isArray(value) && value.length > 0) return objectPaths(value[0], [...path, "0"]);
+    if (Array.isArray(value) && value.length > 0) {
+      const first: unknown = value[0];
+      return objectPaths(first, [...path, "0"]);
+    }
     return [];
   }
   const paths: string[][] = [path];
-  for (const [key, child] of Object.entries(value))
-    paths.push(...objectPaths(child, [...path, key]));
+  for (const [key, child] of Object.entries(value)) {
+    const nested: unknown = child;
+    paths.push(...objectPaths(nested, [...path, key]));
+  }
   return paths;
 }
 
@@ -457,11 +478,131 @@ function cloneWith(
   let target: RuntimeValue = copy;
   for (const key of path) {
     assert.ok(target instanceof Object);
-    target = Object.getOwnPropertyDescriptor(target, key)?.value;
+    const next: unknown = Object.getOwnPropertyDescriptor(target, key)?.value;
+    target = next;
   }
-  assert.ok(isJsonRecord(target));
+  assert.ok(isRuntimeRecord(target));
   edit(target);
   return copy;
+}
+
+type SchemaName = keyof typeof validators;
+type SchemaValidator = (typeof validators)[SchemaName];
+type SchemaSample = (typeof validEntries)[SchemaName];
+
+function valueAtPath(sample: RuntimeValue, path: readonly string[]): RuntimeValue {
+  return path.reduce<RuntimeValue>((current, key) => {
+    if (!(current instanceof Object)) return undefined;
+    const next: unknown = Object.getOwnPropertyDescriptor(current, key)?.value;
+    return next;
+  }, sample);
+}
+
+function assertExtraFieldRejected(
+  validator: SchemaValidator,
+  sample: SchemaSample,
+  path: string[],
+): void {
+  const extended = cloneWith(sample, path, (target) => {
+    target.extraField = 1;
+  });
+  assert.equal(validator.check(extended), false, `extra field at ${path.join(".")}`);
+  const errors = validator.errors(extended);
+  assert.ok(errors.length > 0, `extra field errors at ${path.join(".")}`);
+  for (const error of errors) {
+    assert.equal(error.path.length === 0 || error.path.startsWith("/"), true);
+    assert.ok(error.keyword.length > 0);
+    assert.ok(error.message.length > 0);
+  }
+}
+
+function assertEveryKeyRequired(
+  validator: SchemaValidator,
+  sample: SchemaSample,
+  path: string[],
+): void {
+  const node = valueAtPath(sample, path);
+  assert.ok(node instanceof Object);
+  for (const key of Object.keys(node)) {
+    const removed = cloneWith(sample, path, (target) => {
+      Reflect.deleteProperty(target, key);
+    });
+    assert.equal(validator.check(removed), false, `missing ${[...path, key].join(".")}`);
+  }
+}
+
+const FROZEN_FIELD_SETS: Array<[string, Schema, string[]]> = [
+  ["subagent entry", SubagentEntrySchema, ["schema", "at", "event", "agent", "live"]],
+  [
+    "subagent agent",
+    SubagentAgentSchema,
+    [
+      "id",
+      "parentId",
+      "role",
+      "model",
+      "description",
+      "background",
+      "cwd",
+      "toolCallId",
+      "outputFile",
+      "status",
+      "startedAt",
+      "finishedAt",
+      "summary",
+    ],
+  ],
+  ["shell entry", ShellEntrySchema, ["schema", "at", "event", "shell", "live"]],
+  [
+    "shell record",
+    ShellRecordSchema,
+    [
+      "id",
+      "name",
+      "command",
+      "cwd",
+      "pid",
+      "exitCode",
+      "startedAt",
+      "finishedAt",
+      "toolCallId",
+      "tailPath",
+    ],
+  ],
+  ["goal entry", GoalEntrySchema, ["schema", "at", "goal"]],
+  [
+    "goal mirror",
+    GoalMirrorSchema,
+    ["goalId", "objective", "status", "revision", "activeSeconds", "pauseReason", "pausedBy"],
+  ],
+  ["workflow entry", WorkflowEntrySchema, ["schema", "at", "event", "workflow"]],
+  ["progress frame", ProgressFrameSchema, ["schema", "at", "subagents", "shells"]],
+  [
+    "progress subagent",
+    ProgressSubagentSchema,
+    ["id", "status", "toolUses", "tokens", "turnCount", "maxTurns", "durationMs", "activity"],
+  ],
+  ["progress shell", ProgressShellSchema, ["id", "status", "bytes"]],
+];
+
+function assertFrozenFieldSet(name: string, schema: Schema, keys: string[]): void {
+  const properties: unknown = Object.getOwnPropertyDescriptor(schema, "properties")?.value;
+  assert.ok(isRuntimeRecord(properties), `${name} properties`);
+  assert.deepEqual(Object.keys(properties), keys, name);
+  assert.deepEqual(
+    Object.getOwnPropertyDescriptor(schema, "required")?.value,
+    keys,
+    `${name} required`,
+  );
+  assert.equal(
+    Object.getOwnPropertyDescriptor(schema, "additionalProperties")?.value,
+    false,
+    `${name} closed`,
+  );
+}
+
+function completedEntryWithSummary(summary: string) {
+  return subagentEntryData("completed", { status: "completed", finishedAt: 2, summary }, []);
 }
 
 describe("host-bridge schema (§6.4, frozen)", () => {
@@ -473,104 +614,14 @@ describe("host-bridge schema (§6.4, frozen)", () => {
     });
     it(`${name}: every field is required and no field may be added`, () => {
       for (const path of objectPaths(sample)) {
-        const extended = cloneWith(sample, path, (target) => {
-          target.extraField = 1;
-        });
-        assert.equal(validator.check(extended), false, `extra field at ${path.join(".")}`);
-        const errors = validator.errors(extended);
-        assert.ok(errors.length > 0, `extra field errors at ${path.join(".")}`);
-        for (const error of errors) {
-          assert.equal(error.path.length === 0 || error.path.startsWith("/"), true);
-          assert.ok(error.keyword.length > 0);
-          assert.ok(error.message.length > 0);
-        }
-        const node = path.reduce<RuntimeValue>(
-          (current, key) =>
-            current instanceof Object
-              ? Object.getOwnPropertyDescriptor(current, key)?.value
-              : undefined,
-          sample,
-        );
-        assert.ok(node instanceof Object);
-        for (const key of Object.keys(node)) {
-          const removed = cloneWith(sample, path, (target) => {
-            Reflect.deleteProperty(target, key);
-          });
-          assert.equal(validator.check(removed), false, `missing ${[...path, key].join(".")}`);
-        }
+        assertExtraFieldRejected(validator, sample, path);
+        assertEveryKeyRequired(validator, sample, path);
       }
     });
   }
 
   it("pins the exact §6.4 field set of every closed object", () => {
-    const frozen: Array<[string, Schema, string[]]> = [
-      ["subagent entry", SubagentEntrySchema, ["schema", "at", "event", "agent", "live"]],
-      [
-        "subagent agent",
-        SubagentAgentSchema,
-        [
-          "id",
-          "parentId",
-          "role",
-          "model",
-          "description",
-          "background",
-          "cwd",
-          "toolCallId",
-          "outputFile",
-          "status",
-          "startedAt",
-          "finishedAt",
-          "summary",
-        ],
-      ],
-      ["shell entry", ShellEntrySchema, ["schema", "at", "event", "shell", "live"]],
-      [
-        "shell record",
-        ShellRecordSchema,
-        [
-          "id",
-          "name",
-          "command",
-          "cwd",
-          "pid",
-          "exitCode",
-          "startedAt",
-          "finishedAt",
-          "toolCallId",
-          "tailPath",
-        ],
-      ],
-      ["goal entry", GoalEntrySchema, ["schema", "at", "goal"]],
-      [
-        "goal mirror",
-        GoalMirrorSchema,
-        ["goalId", "objective", "status", "revision", "activeSeconds", "pauseReason", "pausedBy"],
-      ],
-      ["workflow entry", WorkflowEntrySchema, ["schema", "at", "event", "workflow"]],
-      ["progress frame", ProgressFrameSchema, ["schema", "at", "subagents", "shells"]],
-      [
-        "progress subagent",
-        ProgressSubagentSchema,
-        ["id", "status", "toolUses", "tokens", "turnCount", "maxTurns", "durationMs", "activity"],
-      ],
-      ["progress shell", ProgressShellSchema, ["id", "status", "bytes"]],
-    ];
-    for (const [name, schema, keys] of frozen) {
-      const properties = Object.getOwnPropertyDescriptor(schema, "properties")?.value;
-      assert.ok(isJsonRecord(properties), `${name} properties`);
-      assert.deepEqual(Object.keys(properties), keys, name);
-      assert.deepEqual(
-        Object.getOwnPropertyDescriptor(schema, "required")?.value,
-        keys,
-        `${name} required`,
-      );
-      assert.equal(
-        Object.getOwnPropertyDescriptor(schema, "additionalProperties")?.value,
-        false,
-        `${name} closed`,
-      );
-    }
+    for (const [name, schema, keys] of FROZEN_FIELD_SETS) assertFrozenFieldSet(name, schema, keys);
   });
 
   it("subagent event/status unions include lost and reject unknown values", () => {
@@ -582,28 +633,9 @@ describe("host-bridge schema (§6.4, frozen)", () => {
   });
 
   it("summary is bounded to 200 code points", () => {
-    const ascii201 = "x".repeat(201);
-    const astral200 = "\u{1F600}".repeat(200);
-    assert.equal(
-      isSubagentEntry(
-        subagentEntryData(
-          "completed",
-          { status: "completed", finishedAt: 2, summary: ascii201 },
-          [],
-        ),
-      ),
-      false,
-    );
-    assert.ok(
-      isSubagentEntry(
-        subagentEntryData(
-          "completed",
-          { status: "completed", finishedAt: 2, summary: astral200 },
-          [],
-        ),
-      ),
-    );
-    assert.equal(boundSummary(`${"\u{1F600}".repeat(250)}`)?.length, 400);
+    assert.equal(isSubagentEntry(completedEntryWithSummary("x".repeat(201))), false);
+    assert.ok(isSubagentEntry(completedEntryWithSummary("\u{1F600}".repeat(200))));
+    assert.equal(boundSummary("\u{1F600}".repeat(250))?.length, 400);
     assert.equal(Array.from(boundSummary("y".repeat(300)) ?? "").length, 200);
     assert.equal(boundSummary(""), null);
   });
@@ -640,7 +672,7 @@ describe("record status normalization", () => {
   });
 });
 
-describe("host-bridge durable entries", () => {
+describe("host-bridge durable entries: subagents", () => {
   it("records C4 lifecycle payloads as closed subagent entries with the live list", () => {
     const registry = new FakeRegistry();
     const record = agentRecord("a1", { runOptions: { cwd: "/wt" } });
@@ -712,7 +744,9 @@ describe("host-bridge durable entries", () => {
       ["steered", "completed"],
     ]);
   });
+});
 
+describe("host-bridge durable entries: shells and goal mirroring", () => {
   it("records shell lifecycle with exactly the C3 shell fields", () => {
     const shells = new FakeShellManager();
     shells.install();
@@ -757,7 +791,9 @@ describe("host-bridge durable entries", () => {
     assert.ok(isGoalEntry(goals[1]));
     assert.equal(goals[1].goal, null);
   });
+});
 
+describe("host-bridge durable entries: goal usage coalescing", () => {
   it("coalesces usage-only goal updates and writes material changes at once", () => {
     const { pi, clock } = createBridge();
     pi.start(fakeContext("root"));
@@ -805,7 +841,9 @@ describe("host-bridge durable entries", () => {
     assert.equal(seconds().length, 3);
     assert.equal(clock.timers.size, 0);
   });
+});
 
+describe("host-bridge durable entries: material goal changes and shutdown", () => {
   it("writes goal identity, revision, and pause changes without coalescing", () => {
     const { pi, clock } = createBridge();
     pi.start(fakeContext("root"));
@@ -860,7 +898,9 @@ describe("host-bridge durable entries", () => {
     assert.equal(last.goal.activeSeconds, 9);
     assert.equal(clock.timers.size, 0);
   });
+});
 
+describe("host-bridge durable entries: workflows and modes", () => {
   it("records workflow created, completed, and cancelled", () => {
     const { pi } = createBridge();
     pi.start(fakeContext("root"));
@@ -907,7 +947,7 @@ describe("host-bridge durable entries", () => {
   });
 });
 
-describe("host-bridge progress frames", () => {
+describe("host-bridge progress frames: cadence", () => {
   it("sends changed frames only, every 250ms, only for rpc + CHOCO_PI_HOST=waku", () => {
     const registry = new FakeRegistry();
     const record = agentRecord("a1", { runOptions: { maxTurns: 7 } });
@@ -939,7 +979,7 @@ describe("host-bridge progress frames", () => {
     assert.equal(ctx.statuses.length, 0);
     clock.advance(1);
     assert.equal(ctx.statuses.length, 1);
-    const frame: RuntimeValue = JSON.parse(ctx.statuses[0] ?? "null");
+    const frame: unknown = JSON.parse(ctx.statuses[0] ?? "null");
     assert.ok(isProgressFrame(frame));
     assert.deepEqual(frame.subagents, [
       {
@@ -964,15 +1004,17 @@ describe("host-bridge progress frames", () => {
     record.status = "completed";
     record.completedAt = 20_000;
     pi.emit("subagents:completed", lifecyclePayload(record));
-    shells.shells[0]!.state = "exited";
+    shells.shells[0].state = "exited";
     clock.advance(FRAME_INTERVAL_MS);
     assert.equal(ctx.statuses.length, 3);
-    const last: RuntimeValue = JSON.parse(ctx.statuses[2] ?? "null");
+    const last: unknown = JSON.parse(ctx.statuses[2] ?? "null");
     assert.ok(isProgressFrame(last));
     assert.deepEqual([last.subagents, last.shells], [[], []]);
     assert.equal(clock.timers.size, 0);
   });
+});
 
+describe("host-bridge progress frames: gating, schema, and descendants", () => {
   it("registers the command but sends no frames without CHOCO_PI_HOST=waku", () => {
     const registry = new FakeRegistry();
     const record = agentRecord("a1");
@@ -1031,7 +1073,7 @@ describe("host-bridge progress frames", () => {
   });
 });
 
-describe("/host-bridge snapshot", () => {
+describe("/host-bridge snapshot: nested completions", () => {
   it("excludes a nested child completed between ticks from the next transition live list", () => {
     const registry = new FakeRegistry();
     const parent = agentRecord("p");
@@ -1102,7 +1144,9 @@ describe("/host-bridge snapshot", () => {
       1,
     );
   });
+});
 
+describe("/host-bridge snapshot: goal and live entries", () => {
   it("appends only a null goal entry when nothing is live", async () => {
     new FakeRegistry().install();
     new FakeShellManager().install();
@@ -1130,23 +1174,7 @@ describe("/host-bridge snapshot", () => {
     registry.records.push(a1, a2, done, agentRecord("foreign"));
     registry.install();
     const shells = new FakeShellManager();
-    shells.shells.push({
-      shellId: "s1",
-      ownerId: "root",
-      command: "x",
-      cwd: "/",
-      state: "running",
-      startedAt: 1,
-      pid: 3,
-    });
-    shells.shells.push({
-      shellId: "s2",
-      ownerId: "other",
-      command: "x",
-      cwd: "/",
-      state: "running",
-      startedAt: 1,
-    });
+    shells.shells.push(runningShell("s1", "root", 3), runningShell("s2", "other"));
     shells.install();
     installGoalRuntime("root", "root", []);
     const { pi } = createBridge();
@@ -1190,7 +1218,9 @@ describe("/host-bridge snapshot", () => {
     });
     assert.deepEqual(shell.live, ["s1"]);
   });
+});
 
+describe("/host-bridge snapshot: registry drops", () => {
   it("does not report ghost live agents the registry dropped before the next tick", async () => {
     const registry = new FakeRegistry();
     const record = agentRecord("a1");
@@ -1316,24 +1346,24 @@ describe("/host-bridge control", () => {
   });
 });
 
-describe("host-bridge session lifecycle", () => {
-  function restoredBranch(): SessionEntry[] {
-    return [
-      customEntry(SUBAGENT_ENTRY_TYPE, subagentEntryData("started", {}, ["a1"]), 0),
-      customEntry(
-        SHELL_ENTRY_TYPE,
-        {
-          schema: 1,
-          at: 1,
-          event: "started",
-          shell: shellPayload("s1"),
-          live: ["s1"],
-        },
-        1,
-      ),
-    ];
-  }
+function restoredBranch(): SessionEntry[] {
+  return [
+    customEntry(SUBAGENT_ENTRY_TYPE, subagentEntryData("started", {}, ["a1"]), 0),
+    customEntry(
+      SHELL_ENTRY_TYPE,
+      {
+        schema: 1,
+        at: 1,
+        event: "started",
+        shell: shellPayload("s1"),
+        live: ["s1"],
+      },
+      1,
+    ),
+  ];
+}
 
+describe("host-bridge session lifecycle: restored live work", () => {
   it("marks restored live work lost on fork even when the runtime still exists", () => {
     const registry = new FakeRegistry();
     registry.records.push(agentRecord("a1"));
@@ -1377,14 +1407,16 @@ describe("host-bridge session lifecycle", () => {
     const [shell] = pi.ofType(SHELL_ENTRY_TYPE);
     assert.ok(isShellEntry(shell));
     assert.equal(shell.event, "lost");
-    registry.records[0]!.status = "completed";
-    registry.records[0]!.completedAt = 12_000;
+    registry.records[0].status = "completed";
+    registry.records[0].completedAt = 12_000;
     clock.advance(FRAME_INTERVAL_MS);
     const [done] = pi.ofType(SUBAGENT_ENTRY_TYPE);
     assert.ok(isSubagentEntry(done));
     assert.deepEqual([done.event, done.agent.status], ["completed", "completed"]);
   });
+});
 
+describe("host-bridge session lifecycle: revival and child sessions", () => {
   it("records a lost agent that is later revived as resumed", () => {
     const registry = new FakeRegistry();
     registry.install();
@@ -1431,7 +1463,9 @@ describe("host-bridge session lifecycle", () => {
     assert.deepEqual(childById.pi.entries, []);
     assert.equal(childByLoad.pi.commands.size + childById.pi.commands.size, 0);
   });
+});
 
+describe("host-bridge session lifecycle: shutdown and stale contexts", () => {
   it("stops recording after shutdown and contains only stale-context failures", () => {
     const registry = new FakeRegistry();
     const record = agentRecord("a1");
@@ -1456,7 +1490,9 @@ describe("host-bridge session lifecycle", () => {
 
     pi.start(ctx, "reload");
     pi.appendFailure = new Error("disk full");
-    assert.throws(() => pi.emit("goal:changed", null), /disk full/);
+    assert.throws(() => {
+      pi.emit("goal:changed", null);
+    }, /disk full/);
   });
 
   it("contains a stale status failure in the frame loop", () => {
@@ -1474,6 +1510,8 @@ describe("host-bridge session lifecycle", () => {
     ctx.statusFailure = new Error("tty gone");
     pi.start(ctx, "reload");
     pi.emit("subagents:started", lifecyclePayload(record));
-    assert.throws(() => clock.advance(FRAME_INTERVAL_MS), /tty gone/);
+    assert.throws(() => {
+      clock.advance(FRAME_INTERVAL_MS);
+    }, /tty gone/);
   });
 });

@@ -31,9 +31,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 function bounded<T>(promise: Promise<T>, label: string, ms = 5_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), ms);
+    timer = setTimeout(() => {
+      reject(new Error(`timed out: ${label}`));
+    }, ms);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 type TrackedTurn = {
@@ -112,7 +116,8 @@ test("PiRpcProcess.prompt decodes each Pi 1.0.4 disposition and rejects malforme
 
 test("a handled prompt ends the ACP turn without events and starts the next queued turn", async () => {
   const proc = new FakePiRpcProcess();
-  proc.promptResponder = async (message) => (message === "consumed" ? "handled" : "started");
+  proc.promptResponder = (message) =>
+    Promise.resolve(message === "consumed" ? "handled" : "started");
   const session = newSession(proc);
 
   const first = track(session.prompt("consumed"));
@@ -135,7 +140,7 @@ test("a handled prompt ends the ACP turn without events and starts the next queu
 test("started and queued acknowledgements keep the ACP turn open until agent_settled", async () => {
   for (const disposition of ["started", "queued"] as const) {
     const proc = new FakePiRpcProcess();
-    proc.promptResponder = async () => disposition;
+    proc.promptResponder = () => Promise.resolve(disposition);
     const session = newSession(proc);
 
     const turn = track(session.prompt(disposition));

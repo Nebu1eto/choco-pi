@@ -13,6 +13,7 @@ import type {
   EditorStyle,
   ExtensionStatusColorMode,
   ExtensionStatusPlacement,
+  FeatureAction,
   FooterComponentConfig,
   FooterSegmentsConfig,
   FooterStyle,
@@ -27,6 +28,7 @@ import type {
   PolishedTuiConfig,
   SelectorBordersComponentConfig,
   SeparatorStyle,
+  SwitchableFeature,
   UserMessageStyle,
   UserMessagesComponentConfig,
   WorkingLineComponentPatch,
@@ -49,7 +51,7 @@ export const shownExtensionStatusPlacementValues: ExtensionStatusPlacement[] = [
 export const extensionStatusColorModeValues: ExtensionStatusColorMode[] = ["zentui", "original"];
 export const contextStyleValues: ContextStyle[] = ["text", "gauge", "text+gauge"];
 export const separatorStyleValues: SeparatorStyle[] = ["pipe", "dot", "chevron", "none"];
-export const pathDisplayModeValues = ["basename", "full"];
+export const pathDisplayModeValues: PathDisplayConfig["mode"][] = ["basename", "full"];
 export const pathDepthValues = ["0", "1", "2", "3", "4", "5"];
 export const branchLengthPresetValues = ["full", "10", "20", "30", "40", "50"];
 export const iconModeValues: IconMode[] = ["auto", "nerd", "ascii"];
@@ -73,8 +75,15 @@ export const footerStyleLabels = {
   hidden: "Hidden",
 };
 export const footerStyleValues = Object.values(footerStyleLabels);
-export const minimalistPathDisplayValues = ["compact", "project", "full"];
-export const minimalistContextFormatValues = ["percent", "percent-total"];
+export const minimalistPathDisplayValues: MinimalistConfig["pathDisplay"][] = [
+  "compact",
+  "project",
+  "full",
+];
+export const minimalistContextFormatValues: MinimalistConfig["contextFormat"][] = [
+  "percent",
+  "percent-total",
+];
 export const editorBorderColorModeValues: EditorBorderColorMode[] = ["static", "adaptive"];
 export const paddingRowsValues: PaddingRows[] = ["none", "top", "bottom", "both"];
 export const compactFooterMaxLineValues = ["1", "2", "3", "unlimited"];
@@ -140,6 +149,12 @@ export type FooterPatch = Partial<
   Pick<FooterComponentConfig, "style" | "colorSource" | "modelLabel">
 >;
 export type ApplyResult = { applied: boolean; reason?: string };
+export type FeatureStateOutcome = { enabled: boolean; result: ApplyResult };
+
+export function pendingReloadSuffix(result: ApplyResult | undefined): string {
+  if (result === undefined || result.applied) return "";
+  return ` (${result.reason ?? "reload Pi to apply this change"})`;
+}
 
 export type ZentuiPreferencesOutcome =
   | "close"
@@ -163,10 +178,18 @@ export interface PreferencesLayoutGroup {
   rows: readonly string[];
 }
 
+export interface PreferencesLayoutSubmenu {
+  id: string;
+  label: string;
+  description?: string;
+  groups: readonly PreferencesLayoutGroup[];
+}
+
 export interface PreferencesLayoutTab {
   id: string;
   label: string;
   groups: readonly PreferencesLayoutGroup[];
+  submenus?: readonly PreferencesLayoutSubmenu[];
 }
 
 export interface ZentuiPreferencesFocus {
@@ -208,36 +231,47 @@ export interface ZentuiPreferencesPanelHandle {
 export type SettingsCommandDeps = {
   sessionLifecycle: SessionLifecycle;
   getConfig: () => PolishedTuiConfig;
-  setEditorComponent: (patch: EditorPatch, ctx: ExtensionContext) => ApplyResult;
-  setMinimalist: (patch: Partial<MinimalistConfig>, ctx: ExtensionContext) => void;
-  setUserMessagesComponent: (patch: UserMessagesPatch, ctx: ExtensionContext) => void;
-  setWorkingLineComponent: (patch: WorkingLineComponentPatch, ctx: ExtensionContext) => ApplyResult;
+  setEditorComponent: (
+    patch: EditorPatch,
+    ctx: ExtensionContext,
+  ) => Promise<ApplyResult | undefined>;
+  setFeatureState: (
+    feature: SwitchableFeature,
+    action: FeatureAction,
+    ctx: ExtensionContext,
+  ) => Promise<FeatureStateOutcome | undefined>;
+  setMinimalist: (patch: Partial<MinimalistConfig>, ctx: ExtensionContext) => Promise<void>;
+  setUserMessagesComponent: (patch: UserMessagesPatch, ctx: ExtensionContext) => Promise<void>;
+  setWorkingLineComponent: (
+    patch: WorkingLineComponentPatch,
+    ctx: ExtensionContext,
+  ) => Promise<ApplyResult | undefined>;
   setSelectorBordersComponent: (
     patch: Partial<SelectorBordersComponentConfig>,
     ctx: ExtensionContext,
-  ) => void;
-  setFooterComponent: (patch: FooterPatch, ctx: ExtensionContext) => void;
-  setFooterSegments: (patch: Partial<FooterSegmentsConfig>, ctx: ExtensionContext) => void;
-  setFooterFormat: (value: string, ctx: ExtensionContext) => void;
+  ) => Promise<void>;
+  setFooterComponent: (patch: FooterPatch, ctx: ExtensionContext) => Promise<void>;
+  setFooterSegments: (patch: Partial<FooterSegmentsConfig>, ctx: ExtensionContext) => Promise<void>;
+  setFooterFormat: (value: string, ctx: ExtensionContext) => Promise<void>;
   setResponsiveFooter: (
     patch: Partial<Pick<PolishedTuiConfig, "responsiveFooter" | "compactFooterMaxLines">>,
     ctx: ExtensionContext,
-  ) => void;
-  setIconMode: (mode: IconMode) => void;
-  setContextStyle: (style: ContextStyle) => void;
-  setSeparator: (separator: SeparatorStyle) => void;
-  setPathDisplay: (patch: Partial<PathDisplayConfig>) => void;
-  setGitBranch: (patch: Partial<GitBranchConfig>) => void;
+  ) => Promise<void>;
+  setIconMode: (mode: IconMode) => Promise<void>;
+  setContextStyle: (style: ContextStyle) => Promise<void>;
+  setSeparator: (separator: SeparatorStyle) => Promise<void>;
+  setPathDisplay: (patch: Partial<PathDisplayConfig>) => Promise<void>;
+  setGitBranch: (patch: Partial<GitBranchConfig>) => Promise<void>;
   setGitCommit: (
     patch: Partial<Pick<GitCommitConfig, "onlyDetached" | "showTag">>,
     ctx: ExtensionContext,
-  ) => void;
-  setGitMetrics: (patch: Partial<GitMetricsConfig>, ctx: ExtensionContext) => void;
+  ) => Promise<void>;
+  setGitMetrics: (patch: Partial<GitMetricsConfig>, ctx: ExtensionContext) => Promise<void>;
   getActiveExtensionStatuses: () => ReadonlyMap<string, string>;
-  setExtensionStatusDefaultPlacement: (placement: ExtensionStatusPlacement) => void;
-  setExtensionStatusPlacement: (key: string, placement: ExtensionStatusPlacement) => void;
-  clearExtensionStatusPlacement: (key: string) => void;
-  setExtensionStatusColorMode: (key: string, colorMode: ExtensionStatusColorMode) => void;
+  setExtensionStatusDefaultPlacement: (placement: ExtensionStatusPlacement) => Promise<void>;
+  setExtensionStatusPlacement: (key: string, placement: ExtensionStatusPlacement) => Promise<void>;
+  clearExtensionStatusPlacement: (key: string) => Promise<void>;
+  setExtensionStatusColorMode: (key: string, colorMode: ExtensionStatusColorMode) => Promise<void>;
   requestRender: () => void;
   settingsListTheme?: SettingsListTheme;
 };
@@ -321,38 +355,43 @@ export type ThirdPartyStatusSettingKind = "placement" | "colorMode" | "visible";
 export function featureValue(enabled: boolean): FeatureState {
   return enabled ? "enabled" : "disabled";
 }
+
+export function sessionOwner(
+  lifecycle: Pick<SessionLifecycle, "currentGeneration" | "isCurrent">,
+): () => boolean {
+  const generation = lifecycle.currentGeneration();
+  return () => lifecycle.isCurrent(generation);
+}
+
+function labelOwner<Key extends string>(
+  labels: Record<Key, string>,
+  label: string,
+): Key | undefined {
+  for (const key in labels) {
+    if (labels[key] === label) return key;
+  }
+  return undefined;
+}
 export function editorStyleLabel(style: EditorStyle): string {
   return editorStyleLabels[style];
 }
 export function editorStyleId(label: string): EditorStyle | undefined {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return (Object.entries(editorStyleLabels) as Array<[EditorStyle, string]>).find(
-    ([, value]) => value === label,
-  )?.[0];
+  return labelOwner(editorStyleLabels, label);
 }
 export function footerStyleLabel(style: FooterStyle): string {
   return footerStyleLabels[style];
 }
 export function footerStyleId(label: string): FooterStyle | undefined {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return (Object.entries(footerStyleLabels) as Array<[FooterStyle, string]>).find(
-    ([, value]) => value === label,
-  )?.[0];
+  return labelOwner(footerStyleLabels, label);
 }
 export function userMessageStyleLabel(style: UserMessageStyle): string {
   return userMessageStyleLabels[style];
 }
 export function userMessageStyleId(label: string): UserMessageStyle | undefined {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return (Object.entries(userMessageStyleLabels) as Array<[UserMessageStyle, string]>).find(
-    ([, value]) => value === label,
-  )?.[0];
+  return labelOwner(userMessageStyleLabels, label);
 }
 export function workingLineSpinnerId(label: string): WorkingLineSpinner | undefined {
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return (Object.entries(workingLineSpinnerLabels) as Array<[WorkingLineSpinner, string]>).find(
-    ([, value]) => value === label,
-  )?.[0];
+  return labelOwner(workingLineSpinnerLabels, label);
 }
 export function workingLineSpeedLabel(
   intervalMs: number,

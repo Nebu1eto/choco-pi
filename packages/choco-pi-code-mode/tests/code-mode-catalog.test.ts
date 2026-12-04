@@ -5,6 +5,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { createSyntheticSourceInfo, type ToolLoadout } from "@earendil-works/pi-coding-agent";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { isJsonObject, type BoundaryValue } from "../src/adapter/runtime-values.ts";
+import { isBoundaryArray } from "../src/tools/boundary.ts";
 import { hostParams } from "../src/schema-bridge.ts";
 import {
   CATALOG_TOOL_NAME,
@@ -32,8 +33,8 @@ function makeTool(
     deferLoading: true,
     kind: "function",
     inputSchema: hostParams(obj({ query: str(), limit: opt(str()) }, { open: true })),
-    async invoke() {
-      return "ok";
+    invoke() {
+      return Promise.resolve("ok");
     },
     ...overrides,
   };
@@ -45,8 +46,8 @@ function fakeAgentTool(name: string): AgentTool {
     label: name,
     description: name,
     parameters: hostParams(obj({}, { open: true })),
-    async execute() {
-      return { content: [{ type: "text", text: "" }], details: undefined };
+    execute() {
+      return Promise.resolve({ content: [{ type: "text", text: "" }], details: undefined });
     },
   };
 }
@@ -59,9 +60,9 @@ test("catalogGlobalPreamble is single-line and delegates to tools.__pi_catalog",
   const calls: BoundaryValue[] = [];
   const sandbox = {
     tools: {
-      [CATALOG_TOOL_NAME]: async (request: BoundaryValue) => {
+      [CATALOG_TOOL_NAME]: (request: BoundaryValue) => {
         calls.push(request);
-        return request;
+        return Promise.resolve(request);
       },
     },
   };
@@ -112,10 +113,10 @@ test("catalogBridgeToolDefinition serves search, describe_tool, and describe_nam
     ctx,
     signal,
   );
-  assert.ok(Array.isArray(searchResults));
+  assert.ok(isBoundaryArray(searchResults));
   const firstHit = searchResults[0];
   assert.ok(isJsonObject(firstHit));
-  assert.equal(firstHit["name"], "mcp__docs__search");
+  assert.equal(firstHit.name, "mcp__docs__search");
 
   const toolDesc = await catalog.invoke(
     { action: "describe_tool", name: "mcp__docs__search" },
@@ -123,10 +124,10 @@ test("catalogBridgeToolDefinition serves search, describe_tool, and describe_nam
     signal,
   );
   assert.ok(isJsonObject(toolDesc));
-  assert.equal(toolDesc["name"], "mcp__docs__search");
-  assert.equal(toolDesc["namespace"], "mcp__docs");
-  assert.deepEqual(toolDesc["prompt_guidelines"], ["Prefer narrow search terms."]);
-  assert.deepEqual(toolDesc["output_schema"], {
+  assert.equal(toolDesc.name, "mcp__docs__search");
+  assert.equal(toolDesc.namespace, "mcp__docs");
+  assert.deepEqual(toolDesc.prompt_guidelines, ["Prefer narrow search terms."]);
+  assert.deepEqual(toolDesc.output_schema, {
     type: "object",
     properties: { hits: { type: "number" } },
   });
@@ -142,9 +143,9 @@ test("catalogBridgeToolDefinition serves search, describe_tool, and describe_nam
 
   const nsDesc = await catalog.invoke({ action: "describe_namespace", name: "docs" }, ctx, signal);
   assert.ok(isJsonObject(nsDesc));
-  assert.equal(nsDesc["name"], "mcp__docs");
-  assert.equal(nsDesc["instructions"], "Always query docs first.");
-  assert.equal(Array.isArray(nsDesc["tools"]) ? nsDesc["tools"].length : 0, 2);
+  assert.equal(nsDesc.name, "mcp__docs");
+  assert.equal(nsDesc.instructions, "Always query docs first.");
+  assert.equal(Array.isArray(nsDesc.tools) ? nsDesc.tools.length : 0, 2);
 
   await assert.rejects(
     catalog.invoke({ action: "unknown" }, ctx, signal),
@@ -414,7 +415,7 @@ test("scopeAllToolsToDeferredCustom uses allTools to exclude hidden and populate
     ALL_TOOLS: [{ name: "read" }, { name: CATALOG_TOOL_NAME }],
     tools: { read: () => "ok" },
   };
-  const directOnly = runInNewContext(wrapped, sandbox);
+  const directOnly: unknown = runInNewContext(wrapped, sandbox);
   assert.deepEqual(structuredClone(directOnly), ["Agent", "model_only_tool"]);
   assert.deepEqual(structuredClone(sandbox.ALL_TOOLS), [{ name: "read" }]);
 });

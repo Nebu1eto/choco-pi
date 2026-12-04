@@ -1,16 +1,35 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, nul, str, union, type Schema } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const authFetchUrl = new URL("../auth-fetch.ts", import.meta.url).href;
 const extractUrl = new URL("../extract.ts", import.meta.url).href;
 const python = process.platform === "win32" ? null : "python3";
 
-function createCookieFixture(home, rows) {
+const PolicySchema = openObject({
+  work: openObject({ cache: str() }),
+  trueError: str(),
+  insecureError: str(),
+  disallowedError: str(),
+  allowed: str(),
+});
+const ProfileSchema = openObject({ name: str(), hosts: arr(str()) });
+const FetchResultSchema = openObject({ content: str(), error: union([str(), nul()]) });
+const CookieCallsSchema = openObject({
+  calls: arr(openObject({ url: str(), cookie: str(), redirect: str() })),
+  result: FetchResultSchema,
+});
+const HostedCallsSchema = openObject({ calls: arr(str()), result: FetchResultSchema });
+
+function createCookieFixture(
+  home: string,
+  rows: ReadonlyArray<ReadonlyArray<string | number | null>>,
+) {
   if (!python) return;
   const profileDir =
     process.platform === "darwin"
@@ -36,13 +55,18 @@ c.close()
   ]);
 }
 
-function writePasswordCommand(bin) {
+function writePasswordCommand(bin: string) {
   const command = process.platform === "darwin" ? "security" : "secret-tool";
   writeFileSync(join(bin, command), "#!/bin/sh\nprintf peanuts\n");
   chmodSync(join(bin, command), 0o755);
 }
 
-function runModule(root, script, extraEnv = {}) {
+function runModule<Value>(
+  schema: Schema<Value>,
+  root: string,
+  script: string,
+  extraEnv: Readonly<Record<string, string>> = {},
+): Value {
   const env = {
     ...process.env,
     HOME: root,
@@ -58,19 +82,24 @@ function runModule(root, script, extraEnv = {}) {
     maxBuffer: 2 * 1024 * 1024,
   });
   assert.equal(child.status, 0, child.stderr);
-  return JSON.parse(child.stdout.trim());
+  return decodeJson(schema, child.stdout.trim());
 }
 
 test("authFetch profiles resolve named, single true, and host policy", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-auth-fetch-policy-"));
   try {
     writeFileSync(
-      join(root, "web-search.json"),
+      join(root, "settings.json"),
       JSON.stringify({
-        authFetch: { social: ["x.com"], work: { hosts: ["docs.company.com"], cache: "off" } },
+        chocoPi: {
+          webSearch: {
+            authFetch: { social: ["x.com"], work: { hosts: ["docs.company.com"], cache: "off" } },
+          },
+        },
       }) + "\n",
     );
     const output = runModule(
+      PolicySchema,
       root,
       `
 			const { resolveAuthFetchProfile, assertAuthFetchUrl } = await import(${JSON.stringify(authFetchUrl)});
@@ -99,10 +128,11 @@ test("authFetch true selects the only profile", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-auth-fetch-single-"));
   try {
     writeFileSync(
-      join(root, "web-search.json"),
-      JSON.stringify({ authFetch: { work: ["example.com"] } }) + "\n",
+      join(root, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { authFetch: { work: ["example.com"] } } } }) + "\n",
     );
     const output = runModule(
+      ProfileSchema,
       root,
       `
 			const { resolveAuthFetchProfile } = await import(${JSON.stringify(authFetchUrl)});
@@ -115,6 +145,22 @@ test("authFetch true selects the only profile", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+const SENT_COOKIE_PATTERNS = [
+  /parentDomain=parent=a=b\/%/,
+  /targetHost=host=a=b\/%/,
+  /targetDomain=domain=a=b\/%/,
+  /sessionCookie=session/,
+];
+
+const WITHHELD_COOKIE_PATTERNS = [
+  /expired=expired/,
+  /wrongPath=settings/,
+  /parentHostOnly=parent-host/,
+  /siblingDomain=sibling/,
+  /childDomain=child/,
+  /partitioned=partitioned/,
+];
 
 test("authenticated fetch sends only browser-scoped cookies with raw values", (t) => {
   if (!python) t.skip("fixture creation requires Python on macOS/Linux");
@@ -153,10 +199,11 @@ test("authenticated fetch sends only browser-scoped cookies with raw values", (t
       ],
     ]);
     writeFileSync(
-      join(root, "web-search.json"),
-      JSON.stringify({ authFetch: { work: ["example.com"] } }) + "\n",
+      join(root, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { authFetch: { work: ["example.com"] } } } }) + "\n",
     );
     const output = runModule(
+      CookieCallsSchema,
       root,
       `
 			const calls = [];
@@ -172,22 +219,13 @@ test("authenticated fetch sends only browser-scoped cookies with raw values", (t
       { PATH: `${bin}:${process.env.PATH ?? ""}` },
     );
     assert.equal(output.calls.length, 1);
-    assert.equal(output.calls[0].url, "https://app.example.com/private/page");
-    assert.equal(output.calls[0].redirect, "manual");
-    assert.match(output.calls[0].cookie, /parentDomain=parent=a=b\/%/);
-    assert.match(output.calls[0].cookie, /targetHost=host=a=b\/%/);
-    assert.match(output.calls[0].cookie, /targetDomain=domain=a=b\/%/);
-    assert.match(output.calls[0].cookie, /sessionCookie=session/);
-    assert.ok(
-      output.calls[0].cookie.indexOf("sid=private=a=b/%") <
-        output.calls[0].cookie.indexOf("sid=root"),
-    );
-    assert.doesNotMatch(output.calls[0].cookie, /expired=expired/);
-    assert.doesNotMatch(output.calls[0].cookie, /wrongPath=settings/);
-    assert.doesNotMatch(output.calls[0].cookie, /parentHostOnly=parent-host/);
-    assert.doesNotMatch(output.calls[0].cookie, /siblingDomain=sibling/);
-    assert.doesNotMatch(output.calls[0].cookie, /childDomain=child/);
-    assert.doesNotMatch(output.calls[0].cookie, /partitioned=partitioned/);
+    const [call] = output.calls;
+    assert.ok(call);
+    assert.equal(call.url, "https://app.example.com/private/page");
+    assert.equal(call.redirect, "manual");
+    for (const pattern of SENT_COOKIE_PATTERNS) assert.match(call.cookie, pattern);
+    assert.ok(call.cookie.indexOf("sid=private=a=b/%") < call.cookie.indexOf("sid=root"));
+    for (const pattern of WITHHELD_COOKIE_PATTERNS) assert.doesNotMatch(call.cookie, pattern);
     assert.equal(output.result.content, "private body");
     assert.equal(output.result.error, null);
   } finally {
@@ -207,10 +245,11 @@ test("authenticated same-origin redirects recompute path-scoped cookies", (t) =>
       ["next", "next", ".example.com", "/next", null, "20000000000000000", ""],
     ]);
     writeFileSync(
-      join(root, "web-search.json"),
-      JSON.stringify({ authFetch: { work: ["example.com"] } }) + "\n",
+      join(root, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { authFetch: { work: ["example.com"] } } } }) + "\n",
     );
     const output = runModule(
+      CookieCallsSchema,
       root,
       `
 			const calls = [];
@@ -229,12 +268,12 @@ test("authenticated same-origin redirects recompute path-scoped cookies", (t) =>
       { PATH: `${bin}:${process.env.PATH ?? ""}` },
     );
     assert.equal(output.calls.length, 2);
-    assert.equal(output.calls[0].url, "https://app.example.com/start/page");
-    assert.match(output.calls[0].cookie, /start=start/);
-    assert.doesNotMatch(output.calls[0].cookie, /next=next/);
-    assert.equal(output.calls[1].url, "https://app.example.com/next/page");
-    assert.match(output.calls[1].cookie, /next=next/);
-    assert.doesNotMatch(output.calls[1].cookie, /start=start/);
+    assert.equal(output.calls[0]?.url, "https://app.example.com/start/page");
+    assert.match(output.calls[0]?.cookie, /start=start/);
+    assert.doesNotMatch(output.calls[0]?.cookie, /next=next/);
+    assert.equal(output.calls[1]?.url, "https://app.example.com/next/page");
+    assert.match(output.calls[1]?.cookie, /next=next/);
+    assert.doesNotMatch(output.calls[1]?.cookie, /start=start/);
     assert.equal(output.result.content, "redirected body");
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -246,13 +285,18 @@ test("authenticated fetch failure does not fall through to hosted providers", ()
   const root = mkdtempSync(join(tmpdir(), "pi-auth-fetch-no-fallback-"));
   try {
     writeFileSync(
-      join(root, "web-search.json"),
+      join(root, "settings.json"),
       JSON.stringify({
-        authFetch: { work: ["example.com"] },
-        fetchRouting: { providers: ["http", "jina"], allowRemoteHostedProviders: true },
+        chocoPi: {
+          webSearch: {
+            authFetch: { work: ["example.com"] },
+            fetchRouting: { providers: ["http", "jina"], allowRemoteHostedProviders: true },
+          },
+        },
       }) + "\n",
     );
     const output = runModule(
+      HostedCallsSchema,
       root,
       `
 			const calls = [];
@@ -265,7 +309,7 @@ test("authenticated fetch failure does not fall through to hosted providers", ()
     );
     assert.deepEqual(output.calls, []);
     assert.match(
-      output.result.error,
+      output.result.error ?? "",
       /could not read browser cookies|No detected Chromium profile/,
     );
   } finally {

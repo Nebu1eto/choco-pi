@@ -1,9 +1,11 @@
 import type { AsyncLocalStorage } from "node:async_hooks";
+import type { WebTreeSitter } from "../deps/web-tree-sitter.ts";
 import type { TreeCache } from "../tree-sitter-cache.ts";
 import type { TreeSitterNavigator } from "../tree-sitter-navigator.ts";
 import type { TreeSitterQueryLoader } from "../tree-sitter-query-loader.ts";
 import type { TreeSitterClient } from "./client.ts";
 import type {
+  CompiledQueryEntry,
   ParseCacheMeasurement,
   QueryBatch,
   TreeSitterLanguage,
@@ -54,11 +56,11 @@ export interface TreeSitterClientInternals {
 
   trustNotificationsGeneration: number;
 
-  ParserClass: any;
+  ParserClass: WebTreeSitter["Parser"] | null;
 
-  LanguageLoader: any;
+  LanguageLoader: WebTreeSitter["Language"] | null;
 
-  queryCache: Map<string, any>;
+  queryCache: Map<string, CompiledQueryEntry>;
 
   queryBatchCache: Map<string, QueryBatch | null>;
 

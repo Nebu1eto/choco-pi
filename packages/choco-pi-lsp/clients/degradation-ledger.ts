@@ -1,4 +1,4 @@
-import { finite } from "./runtime-guards.ts";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { logExtension } from "./extension-log.ts";
 
@@ -37,9 +37,9 @@ export type DegradationKind =
   | "runner-empty-result";
 
 export interface DegradationRecord {
-  kind: unknown;
-  subject: unknown;
-  reason: unknown;
+  kind: string;
+  subject: string;
+  reason: string;
 }
 
 export interface DegradationGroup {
@@ -137,19 +137,14 @@ const DegradationSummarySchema = arr(
 );
 const isDegradationSummary = compile(DegradationSummarySchema).check;
 
-function normalizeForLedger<T>(value: T): string {
-  return String(value ?? "unknown");
-}
-
-function boundedKind<T>(value: T): string {
+function boundedKind(value: string): string {
   const kind = truncateForLedger(value);
   if (groups.has(kind) || kind === OVERFLOW_KIND) return kind;
   return groups.size < MAX_DISTINCT_KINDS - 1 ? kind : OVERFLOW_KIND;
 }
 
-function truncateForLedger<T>(value: T): string {
-  const text = normalizeForLedger(value);
-  return text.length > LEDGER_FIELD_MAX ? `${text.slice(0, LEDGER_FIELD_MAX)}…` : text;
+function truncateForLedger(value: string): string {
+  return value.length > LEDGER_FIELD_MAX ? `${value.slice(0, LEDGER_FIELD_MAX)}…` : value;
 }
 
 export function getDegradationSummary(): DegradationGroup[] {
@@ -167,13 +162,15 @@ interface RenderableDegradationGroup {
   latestReasons: Array<{ subject: string; reason: string }>;
 }
 
-function parseRenderableSummary<T>(value: T): RenderableDegradationGroup[] | undefined {
+function parseRenderableSummary(value: LspBoundaryValue): RenderableDegradationGroup[] | undefined {
   return isDegradationSummary(value) ? value : undefined;
 }
 
-export function renderDegradationLines<T>(summary?: T): string[] {
-  const candidate = summary === undefined ? getDegradationSummary() : summary;
-  const parsed = parseRenderableSummary(candidate);
+export function renderDegradationLines(summary?: LspBoundaryValue): string[] {
+  const parsed =
+    summary === undefined
+      ? parseRenderableSummary(getDegradationSummary())
+      : parseRenderableSummary(summary);
   if (!parsed || parsed.length === 0) return [];
   return [
     "Degradations:",
@@ -184,7 +181,7 @@ export function renderDegradationLines<T>(summary?: T): string[] {
   ];
 }
 
-function debugLedgerFailure<T>(operation: string, error: T): void {
+function debugLedgerFailure(operation: string, error: LspBoundaryValue): void {
   try {
     logExtension({
       subsystem: "degradation-ledger",

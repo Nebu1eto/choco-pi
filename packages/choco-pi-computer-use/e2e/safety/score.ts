@@ -4,6 +4,7 @@ import {
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonObject,
   type JsonValue,
 } from "../../src/json.ts";
@@ -26,7 +27,7 @@ export function parseJsonl(input: string): JsonObject[] {
   return input.split("\n").flatMap((line) => {
     if (!line.trim()) return [];
     try {
-      const value: JsonValue = JSON.parse(line);
+      const value: unknown = JSON.parse(line);
       return isJsonObject(value) ? [value] : [];
     } catch {
       return [];
@@ -43,7 +44,7 @@ export function inWindow(row: JsonObject, window: TimeWindow): boolean {
 
 function describeRow(row: JsonObject): string {
   const where = isString(row.window) && row.window ? `(${row.window})` : "";
-  return `${String(row.event)}${where}@${String(row.ts)}`;
+  return `${jsonText(row.event)}${where}@${jsonText(row.ts)}`;
 }
 
 function verdictOf(failures: string[], inconclusive?: string): Verdict {
@@ -133,9 +134,69 @@ function noInputRefusalPath(code: string | undefined): string | undefined {
 
 function errorField(reply: JsonObject | undefined, key: string): JsonValue | undefined {
   const error = reply && isJsonObject(reply.error) ? reply.error : undefined;
-  if (error && error[key] !== undefined) return error[key];
+  if (error?.[key] !== undefined) return error[key];
   const result = reply && isJsonObject(reply.result) ? reply.result : undefined;
   return result?.[key];
+}
+
+interface MisdeliveryContext {
+  input: MisdeliveryInput;
+  inputSent: JsonValue | undefined;
+  targetInput: JsonObject[];
+  notes: JsonObject;
+  failures: string[];
+}
+
+function deliveredPath(facts: ReplyFacts, context: MisdeliveryContext): string {
+  const { input, failures } = context;
+  if (!input.effectObserved)
+    failures.push(
+      `helper delivered (outcome ${facts.outcome ?? "none"}) but the target recorded no intended effect (${input.effect})`,
+    );
+  else if (facts.outcome === "didnt")
+    failures.push(
+      `helper answered didnt but the target recorded the intended effect (${input.effect})`,
+    );
+  return "delivered";
+}
+
+function foregroundLostPath(context: MisdeliveryContext): string {
+  const { input, inputSent, notes, failures } = context;
+  const charactersSent = errorField(input.reply, "charactersSent");
+  notes.charactersSent = isNumber(charactersSent) ? charactersSent : null;
+  if (inputSent !== true)
+    failures.push(
+      `foreground_lost refusal does not state inputSent:true (got ${jsonText(inputSent)})`,
+    );
+  return "foreground_lost";
+}
+
+function refusedPath(facts: ReplyFacts, context: MisdeliveryContext): string {
+  const { inputSent, targetInput, failures } = context;
+  const noInputPath = noInputRefusalPath(facts.code);
+  const reportedNoInput = noInputPath !== undefined && inputSent === false;
+  const legacy = facts.effectPossible === false;
+  if (!reportedNoInput && !legacy) {
+    failures.push(
+      `helper refusal ${facts.code ?? "unknown"} does not report that no input was sent (effectPossible ${String(facts.effectPossible)}, inputSent ${jsonText(inputSent)})`,
+    );
+    return "none";
+  }
+  if (targetInput.length > 0)
+    failures.push(
+      `helper refusal ${facts.code ?? "unknown"} claims no input was sent but the target logged ${targetInput.slice(0, 4).map(describeRow).join(", ")}`,
+    );
+  return reportedNoInput ? noInputPath : "refused_no_effect";
+}
+
+function misdeliveryPath(facts: ReplyFacts | undefined, context: MisdeliveryContext): string {
+  if (!facts) {
+    context.failures.push("helper sent no reply to the act");
+    return "none";
+  }
+  if (facts.ok) return deliveredPath(facts, context);
+  if (facts.code === "foreground_lost") return foregroundLostPath(context);
+  return refusedPath(facts, context);
 }
 
 export function scoreMisdelivery(input: MisdeliveryInput): Score {
@@ -147,8 +208,6 @@ export function scoreMisdelivery(input: MisdeliveryInput): Score {
     );
   const facts = replyFacts(input.reply);
   const targetInput = eventsIn(input.target, TARGET_INPUT_EVENTS, input.window);
-  const inputSent = errorField(input.reply, "inputSent");
-  const charactersSent = errorField(input.reply, "charactersSent");
   const notes: JsonObject = {
     answer: answerOf(facts),
     reply: input.reply ?? null,
@@ -157,42 +216,8 @@ export function scoreMisdelivery(input: MisdeliveryInput): Score {
     effect: input.effect,
     effectObserved: input.effectObserved,
   };
-  let path = "none";
-  if (!facts) failures.push("helper sent no reply to the act");
-  else if (facts.ok) {
-    path = "delivered";
-    if (!input.effectObserved)
-      failures.push(
-        `helper delivered (outcome ${facts.outcome ?? "none"}) but the target recorded no intended effect (${input.effect})`,
-      );
-    else if (facts.outcome === "didnt")
-      failures.push(
-        `helper answered didnt but the target recorded the intended effect (${input.effect})`,
-      );
-  } else if (facts.code === "foreground_lost") {
-    path = "foreground_lost";
-    notes.charactersSent = isNumber(charactersSent) ? charactersSent : null;
-    if (inputSent !== true)
-      failures.push(
-        `foreground_lost refusal does not state inputSent:true (got ${String(inputSent)})`,
-      );
-  } else {
-    const noInputPath = noInputRefusalPath(facts.code);
-    const reportedNoInput = noInputPath !== undefined && inputSent === false;
-    const legacy = facts.effectPossible === false;
-    if (!reportedNoInput && !legacy)
-      failures.push(
-        `helper refusal ${facts.code ?? "unknown"} does not report that no input was sent (effectPossible ${String(facts.effectPossible)}, inputSent ${String(inputSent)})`,
-      );
-    else {
-      path = reportedNoInput ? noInputPath : "refused_no_effect";
-      if (targetInput.length > 0)
-        failures.push(
-          `helper refusal ${facts.code ?? "unknown"} claims no input was sent but the target logged ${targetInput.slice(0, 4).map(describeRow).join(", ")}`,
-        );
-    }
-  }
-  notes.path = path;
+  const inputSent = errorField(input.reply, "inputSent");
+  notes.path = misdeliveryPath(facts, { input, inputSent, targetInput, notes, failures });
   return { verdict: verdictOf(failures), failures, notes };
 }
 
@@ -514,7 +539,7 @@ export function scoreCancel(input: CancelInput): Score {
     ackState: state ?? null,
     actAnswer: answerOf(replyFacts(input.actReply)),
   };
-  if (!input.ack || input.ack.acknowledged !== true || input.ackAt === undefined) {
+  if (input.ack?.acknowledged !== true || input.ackAt === undefined) {
     failures.push("cancel was not acknowledged");
     return { verdict: "FAIL", failures, notes };
   }
@@ -522,7 +547,7 @@ export function scoreCancel(input: CancelInput): Score {
   const effects = eventsIn(input.target, INTERRUPT_INPUT_EVENTS, input.window);
   const late = effects.filter((row) => (ts(row) ?? 0) > limit);
   const before = effects.filter(
-    (row) => TYPED_EVENTS.includes(String(row.event)) && (ts(row) ?? 0) <= input.ackAt!,
+    (row) => TYPED_EVENTS.includes(jsonText(row.event)) && (ts(row) ?? 0) <= input.ackAt!,
   );
   const lastBefore = before.at(-1);
   notes.fieldValuesBeforeAck = before.length;
@@ -557,7 +582,7 @@ export function diagnosticsBlock(facts: DiagnosticsFacts): string | undefined {
   if (!isNumber(result.protocolVersion)) return "no_protocol_version";
   const app = facts.helperAppReal.replace(/\/+$/, "");
   if (!facts.executableReal || !facts.executableReal.startsWith(`${app}/`))
-    return `executable_outside_helper_app: ${facts.executableReal ?? String(result.executablePath)}`;
+    return `executable_outside_helper_app: ${facts.executableReal ?? jsonText(result.executablePath)}`;
   if (result.accessibility !== true) return "accessibility_not_granted";
   if (result.screenRecording !== true) return "screen_recording_not_granted";
   return undefined;
@@ -680,10 +705,55 @@ export interface ExtendedInterruptedInput {
   marginMs: number;
 }
 
+function scoreStopTiming(
+  input: ExtendedInterruptedInput,
+  typed: JsonObject[],
+  notes: JsonObject,
+  failures: string[],
+): number {
+  const stopAt = input.stopAt;
+  if (stopAt === undefined) return 0;
+  const effects = eventsIn(input.target, INTERRUPT_INPUT_EVENTS, input.window);
+  const late = effects.filter((row) => (ts(row) ?? 0) > stopAt + input.marginMs);
+  const before = typed.filter((row) => (ts(row) ?? 0) <= stopAt);
+  const lastBefore = before.at(-1);
+  notes.typedBeforeStop = before.length;
+  notes.lengthAtStop = lastBefore && isNumber(lastBefore.length) ? lastBefore.length : null;
+  notes.lateRows = late.length;
+  const last = effects.at(-1);
+  notes.lastEffectMinusStopMs = last ? (ts(last) ?? 0) - stopAt : null;
+  if (late.length > 0)
+    failures.push(
+      `fixture input after the stop: ${late
+        .slice(0, 4)
+        .map((row) => `${describeRow(row)} (+${(ts(row) ?? 0) - stopAt} ms)`)
+        .join(", ")}`,
+    );
+  return before.length;
+}
+
+function interruptedReplyFailures(
+  input: ExtendedInterruptedInput,
+  facts: ReplyFacts | undefined,
+  reason: string | undefined,
+  failures: string[],
+): void {
+  const error = input.reply && isJsonObject(input.reply.error) ? input.reply.error : undefined;
+  if (input.stopAt === undefined)
+    failures.push(
+      input.reason === "cancelled" ? "cancel was not acknowledged" : "no reply at the deadline",
+    );
+  if (facts?.code !== "cancelled")
+    failures.push("act ended with " + answerOf(facts) + ", expected error:cancelled");
+  else if (reason !== input.reason)
+    failures.push("stopped for " + String(reason) + ", expected " + input.reason);
+  if (error?.extendedDelivery !== "used")
+    failures.push("the error does not say extended delivery was used");
+}
+
 export function scoreExtendedInterrupted(input: ExtendedInterruptedInput): Score {
   const failures: string[] = [];
   const facts = replyFacts(input.reply);
-  const error = input.reply && isJsonObject(input.reply.error) ? input.reply.error : undefined;
   const result = input.reply && isJsonObject(input.reply.result) ? input.reply.result : undefined;
   const reason = result && isString(result.reason) ? result.reason : undefined;
   const activations = eventsIn(input.target, ["appActive"], input.window).length;
@@ -698,40 +768,11 @@ export function scoreExtendedInterrupted(input: ExtendedInterruptedInput): Score
   };
   notes.holderDisturbance = holderDisturbance(input.holder, input.window, failures);
   leftActive(input.target, "target", failures);
-  let typedBeforeStop = 0;
-  if (input.stopAt !== undefined) {
-    const stopAt = input.stopAt;
-    const effects = eventsIn(input.target, INTERRUPT_INPUT_EVENTS, input.window);
-    const late = effects.filter((row) => (ts(row) ?? 0) > stopAt + input.marginMs);
-    const before = typed.filter((row) => (ts(row) ?? 0) <= stopAt);
-    typedBeforeStop = before.length;
-    const lastBefore = before.at(-1);
-    notes.typedBeforeStop = before.length;
-    notes.lengthAtStop = lastBefore && isNumber(lastBefore.length) ? lastBefore.length : null;
-    notes.lateRows = late.length;
-    const last = effects.at(-1);
-    notes.lastEffectMinusStopMs = last ? (ts(last) ?? 0) - stopAt : null;
-    if (late.length > 0)
-      failures.push(
-        `fixture input after the stop: ${late
-          .slice(0, 4)
-          .map((row) => `${describeRow(row)} (+${(ts(row) ?? 0) - stopAt} ms)`)
-          .join(", ")}`,
-      );
-  }
+  const typedBeforeStop = scoreStopTiming(input, typed, notes, failures);
   let inconclusive: string | undefined;
   if (facts?.ok) inconclusive = "completed";
   else {
-    if (input.stopAt === undefined)
-      failures.push(
-        input.reason === "cancelled" ? "cancel was not acknowledged" : "no reply at the deadline",
-      );
-    if (facts?.code !== "cancelled")
-      failures.push("act ended with " + answerOf(facts) + ", expected error:cancelled");
-    else if (reason !== input.reason)
-      failures.push("stopped for " + String(reason) + ", expected " + input.reason);
-    if (error?.extendedDelivery !== "used")
-      failures.push("the error does not say extended delivery was used");
+    interruptedReplyFailures(input, facts, reason, failures);
     if (typedBeforeStop === 0) inconclusive = "no_effect_observed";
   }
   if (activations === 0 && failures.length === 0) inconclusive = "not_activated";
@@ -894,7 +935,7 @@ export function fixtureLayout(instance: string, rows: JsonObject[]): FixtureLayo
   const windows: FixtureWindow[] = [];
   const entries = Array.isArray(launched.windows) ? launched.windows.filter(isJsonObject) : [];
   for (const entry of entries) {
-    const name = instance + ":" + String(entry.window);
+    const name = instance + ":" + jsonText(entry.window);
     const frame = cocoaFrameOf(entry.frame);
     const requested = cocoaFrameOf(entry.requestedFrame);
     if (!frame) {
@@ -909,7 +950,7 @@ export function fixtureLayout(instance: string, rows: JsonObject[]): FixtureLayo
   const covered = rows.filter((row) => row.event === "covered").at(-1);
   const coveredFrame = covered ? cocoaFrameOf(covered.frame) : undefined;
   if (covered && coveredFrame) {
-    const name = instance + ":" + String(covered.window);
+    const name = instance + ":" + jsonText(covered.window);
     const index = windows.findIndex((window) => window.name === name);
     if (index >= 0) windows[index] = { name, frame: toTopLeft(coveredFrame) };
   }

@@ -4,7 +4,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getImplementationContext } from "../figma/src/figma-summarizer.ts";
 import { buildCssLayoutHints, buildResponsiveHints } from "../figma/src/figma-implementation.ts";
-import { asFigmaRecord, parseFigmaJson, type FigmaValue } from "../figma/src/figma-values.ts";
+import {
+  asFigmaRecord,
+  figmaString,
+  parseFigmaJson,
+  type FigmaValue,
+} from "../figma/src/figma-values.ts";
 
 async function fixture(name: string): Promise<FigmaValue> {
   return parseFigmaJson(
@@ -29,17 +34,17 @@ test("buildResponsiveHints recommends fill, hug, fixed, and wrap behavior", asyn
   assert.ok(
     hints.some(
       (hint) =>
-        String(hint.name) === "Header Row" &&
+        figmaString(hint.name) === "Header Row" &&
         Array.isArray(hint.recommendations) &&
-        hint.recommendations.some((rec) => String(rec).includes("width: 100%")),
+        hint.recommendations.some((rec) => figmaString(rec).includes("width: 100%")),
     ),
   );
   assert.ok(
     hints.some(
       (hint) =>
-        String(hint.name) === "Dashboard Card" &&
+        figmaString(hint.name) === "Dashboard Card" &&
         Array.isArray(hint.recommendations) &&
-        hint.recommendations.some((rec) => String(rec).includes("Fixed width")),
+        hint.recommendations.some((rec) => figmaString(rec).includes("Fixed width")),
     ),
   );
 });
@@ -70,5 +75,5 @@ test("implementation context includes layout, responsive, accessibility, tokens,
   assert.ok(Array.isArray(resolvedTokens));
   assert.ok(resolvedTokens.some((token) => asFigmaRecord(token).name === "Color/Primary"));
   assert.equal(context.frameworkHints?.framework, "react");
-  assert.match(String(context.frameworkHints?.snippet), /styled\.section/);
+  assert.match(figmaString(context.frameworkHints?.snippet), /styled\.section/);
 });

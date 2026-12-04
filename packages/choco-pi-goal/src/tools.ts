@@ -79,6 +79,12 @@ function requireSucceeded(result: GoalResult): ThreadGoal {
   return result.goal;
 }
 
+function settleToolResult<Result>(run: () => Result): Promise<Result> {
+  return new Promise((resolve) => {
+    resolve(run());
+  });
+}
+
 export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: ToolHost): void {
   pi.registerTool({
     name: "get_goal",
@@ -87,8 +93,8 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
     promptSnippet: "Inspect the current goal and time used.",
     promptGuidelines: TOOL_PROMPT_GUIDELINES,
     parameters: EmptyParams,
-    async execute() {
-      return textResult(host.getGoal());
+    execute() {
+      return settleToolResult(() => textResult(host.getGoal()));
     },
   });
 
@@ -101,10 +107,12 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
     promptGuidelines: TOOL_PROMPT_GUIDELINES,
     parameters: CreateGoalParams,
     executionMode: "sequential",
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const goal = requireSucceeded(createGoal(host.getGoal(), params.objective));
-      host.setGoal(goal, "tool", ctx);
-      return textResult(goal);
+    execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return settleToolResult(() => {
+        const goal = requireSucceeded(createGoal(host.getGoal(), params.objective));
+        host.setGoal(goal, "tool", ctx);
+        return textResult(goal);
+      });
     },
   });
 
@@ -117,34 +125,36 @@ export function registerGoalTools(pi: Pick<ExtensionAPI, "registerTool">, host: 
     promptGuidelines: TOOL_PROMPT_GUIDELINES,
     parameters: UpdateGoalParams,
     executionMode: "sequential",
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const { status, objective } = params;
-      if (status === undefined && objective === undefined) {
-        throwToolError("update_goal requires status, objective, or both.");
-      }
-      const reason = params.reason?.trim() ?? "";
-      if (status === "paused" && reason.length === 0) {
-        throwToolError(
-          "status paused requires a non-empty reason naming the blocker only the user can resolve.",
-        );
-      }
-      const userRequest = params.user_request ?? "";
-      if (objective !== undefined && !hasMinimumUserRequestLength(userRequest)) {
-        throwToolError(
-          `objective changes require user_request: a verbatim quote (at least ${MIN_USER_REQUEST_NON_WHITESPACE_CHARS} non-whitespace characters) of the user's message explicitly asking to change the goal. Do not change the objective unless the user asked.`,
-        );
-      }
+    execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      return settleToolResult(() => {
+        const { status, objective } = params;
+        if (status === undefined && objective === undefined) {
+          throwToolError("update_goal requires status, objective, or both.");
+        }
+        const reason = params.reason?.trim() ?? "";
+        if (status === "paused" && reason.length === 0) {
+          throwToolError(
+            "status paused requires a non-empty reason naming the blocker only the user can resolve.",
+          );
+        }
+        const userRequest = params.user_request ?? "";
+        if (objective !== undefined && !hasMinimumUserRequestLength(userRequest)) {
+          throwToolError(
+            `objective changes require user_request: a verbatim quote (at least ${MIN_USER_REQUEST_NON_WHITESPACE_CHARS} non-whitespace characters) of the user's message explicitly asking to change the goal. Do not change the objective unless the user asked.`,
+          );
+        }
 
-      let goal = host.getGoal();
-      if (objective !== undefined) {
-        goal = requireSucceeded(host.amendObjectiveForAgent(objective, userRequest, ctx));
-      }
-      if (status === "complete") {
-        goal = requireSucceeded(host.completeGoal("tool", ctx));
-      } else if (status === "paused") {
-        goal = requireSucceeded(host.pauseGoalForAgent(reason, ctx));
-      }
-      return textResult(goal);
+        let goal = host.getGoal();
+        if (objective !== undefined) {
+          goal = requireSucceeded(host.amendObjectiveForAgent(objective, userRequest, ctx));
+        }
+        if (status === "complete") {
+          goal = requireSucceeded(host.completeGoal("tool", ctx));
+        } else if (status === "paused") {
+          goal = requireSucceeded(host.pauseGoalForAgent(reason, ctx));
+        }
+        return textResult(goal);
+      });
     },
   });
 }

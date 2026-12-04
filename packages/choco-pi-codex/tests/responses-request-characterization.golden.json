@@ -1,0 +1,1003 @@
+{
+  "same-model history with native items": {
+    "model": "gpt-5.4",
+    "store": false,
+    "stream": true,
+    "instructions": "Base instructions.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Start."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Look:"
+          },
+          {
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": "data:image/png;base64,UE5H"
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [
+          {
+            "type": "summary_text",
+            "text": "Plan the read."
+          }
+        ],
+        "encrypted_content": "encrypted-reasoning"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Reading now.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_1",
+        "phase": "commentary"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Unsigned text.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_pi_3_1"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Long id.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_1f43gnm1wcb1pr"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": "{\"path\":\"a.ts\"}",
+        "id": "fc_1",
+        "namespace": "files"
+      },
+      {
+        "type": "custom_tool_call",
+        "call_id": "call_2",
+        "name": "apply_patch",
+        "input": "*** Begin Patch",
+        "id": "ctc_2",
+        "namespace": "patch"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_3",
+        "name": "read",
+        "arguments": "{\"path\":\"b.ts\"}"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_4",
+        "name": "read",
+        "arguments": "{\"path\":\"c.ts\"}"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_7",
+        "name": "read",
+        "arguments": "{\"path\":\"d.png\"}",
+        "id": "fc_7"
+      },
+      {
+        "type": "image_generation_call",
+        "id": "ig_1",
+        "status": "completed",
+        "result": "aW1hZ2U=",
+        "revised_prompt": "A fox."
+      },
+      {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {
+          "type": "search",
+          "query": "fox facts"
+        }
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "file body"
+      },
+      {
+        "type": "custom_tool_call_output",
+        "call_id": "call_2",
+        "output": "patched"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_3",
+        "output": [
+          {
+            "type": "input_text",
+            "text": "see image"
+          },
+          {
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": "data:image/png;base64,UE5H"
+          }
+        ]
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_4",
+        "output": [
+          {
+            "type": "encrypted_content",
+            "encrypted_content": "encrypted-web-run"
+          }
+        ]
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_7",
+        "output": [
+          {
+            "type": "input_image",
+            "detail": "auto",
+            "image_url": "data:image/png;base64,UE5H"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_6",
+        "name": "read",
+        "arguments": "{\"path\":\"f.ts\"}",
+        "id": "fc_6"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_6",
+        "output": "aborted"
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Next."
+          }
+        ]
+      }
+    ],
+    "text": {
+      "verbosity": "low"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "session-characterization",
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "client_metadata": {
+      "session_id": "session-characterization",
+      "thread_id": "session-characterization"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "read",
+        "description": "Read a file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": ["path"]
+        },
+        "strict": null
+      },
+      {
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Apply a patch.",
+        "format": {
+          "type": "grammar",
+          "syntax": "lark",
+          "definition": "start: /.+/"
+        }
+      },
+      {
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a record.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": ["id"],
+          "additionalProperties": false
+        },
+        "strict": true
+      },
+      {
+        "type": "function",
+        "name": "mcp__tracker__list_issues",
+        "description": "List tracker issues.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": ["project"]
+        },
+        "strict": null
+      },
+      {
+        "type": "custom",
+        "name": "search_code",
+        "description": "Search code with a pattern.",
+        "format": {
+          "type": "grammar",
+          "syntax": "regex",
+          "definition": "^[a-z]+$"
+        }
+      }
+    ],
+    "reasoning": {
+      "effort": "none"
+    }
+  },
+  "foreign history on a text-only model": {
+    "model": "gpt-5.4",
+    "store": false,
+    "stream": true,
+    "instructions": "Base instructions.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Look:"
+          },
+          {
+            "type": "input_text",
+            "text": "(image omitted: model does not support images)"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Reasoned.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_pi_2"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Answer.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_pi_2_1"
+      },
+      {
+        "type": "function_call",
+        "call_id": "toolu_01",
+        "name": "read",
+        "arguments": "{\"path\":\"a.ts\"}",
+        "id": "fc_186fw0f1pt7tej"
+      },
+      {
+        "type": "function_call",
+        "call_id": "toolu_no_pipe",
+        "name": "read",
+        "arguments": "{\"path\":\"b.ts\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "toolu_01",
+        "output": "body\n(tool image omitted: model does not support images)"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "toolu_no_pipe",
+        "output": "(see attached image)"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Sibling plan.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_pi_5"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Sibling text.",
+            "annotations": []
+          }
+        ],
+        "status": "completed",
+        "id": "msg_pi_5_1"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_9",
+        "name": "read",
+        "arguments": "{\"path\":\"c.ts\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_9",
+        "output": "sibling body"
+      }
+    ],
+    "text": {
+      "verbosity": "low"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "session-characterization",
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "client_metadata": {
+      "session_id": "session-characterization",
+      "thread_id": "session-characterization"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "read",
+        "description": "Read a file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": ["path"]
+        },
+        "strict": null
+      }
+    ],
+    "reasoning": {
+      "effort": "none"
+    }
+  },
+  "deferred tools as additional_tools": {
+    "model": "gpt-5.4",
+    "store": false,
+    "stream": true,
+    "instructions": "Base instructions.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Find issues."
+          }
+        ]
+      },
+      {
+        "role": "developer",
+        "content": "Loaded tracker tools."
+      },
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "function",
+            "name": "mcp__tracker__list_issues",
+            "description": "List tracker issues.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string"
+                }
+              },
+              "required": ["project"]
+            },
+            "strict": false
+          },
+          {
+            "type": "custom",
+            "name": "search_code",
+            "description": "Search code with a pattern.",
+            "format": {
+              "type": "grammar",
+              "syntax": "regex",
+              "definition": "^[a-z]+$"
+            }
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_l",
+        "name": "mcp__tracker__list_issues",
+        "arguments": "{\"project\":\"pi\"}",
+        "namespace": "mcp__tracker"
+      },
+      {
+        "type": "custom_tool_call",
+        "call_id": "call_g",
+        "name": "search_code",
+        "input": "fox",
+        "id": "ctc_g",
+        "namespace": "code"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_l",
+        "output": "[]"
+      },
+      {
+        "type": "custom_tool_call_output",
+        "call_id": "call_g",
+        "output": "none"
+      },
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "function",
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": ["path"]
+            },
+            "strict": false
+          }
+        ]
+      }
+    ],
+    "text": {
+      "verbosity": "medium"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "session-characterization",
+    "tool_choice": "none",
+    "parallel_tool_calls": true,
+    "client_metadata": {
+      "session_id": "session-characterization",
+      "thread_id": "session-characterization"
+    },
+    "temperature": 0.2,
+    "service_tier": "priority",
+    "tools": [
+      {
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Apply a patch.",
+        "format": {
+          "type": "grammar",
+          "syntax": "lark",
+          "definition": "start: /.+/"
+        }
+      },
+      {
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a record.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": ["id"],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    ],
+    "reasoning": {
+      "effort": "high",
+      "summary": "detailed"
+    }
+  },
+  "deferred tools as tool_search": {
+    "model": "gpt-5.4",
+    "store": false,
+    "stream": true,
+    "instructions": "Base instructions.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Find issues."
+          }
+        ]
+      },
+      {
+        "role": "developer",
+        "content": "Loaded tracker tools."
+      },
+      {
+        "type": "tool_search_call",
+        "call_id": "pi_tool_load_1a26e10y8s0s3",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {
+          "query": "mcp__tracker__list_issues search_code",
+          "limit": 2
+        }
+      },
+      {
+        "type": "tool_search_output",
+        "call_id": "pi_tool_load_1a26e10y8s0s3",
+        "execution": "client",
+        "status": "completed",
+        "tools": [
+          {
+            "type": "function",
+            "name": "mcp__tracker__list_issues",
+            "description": "List tracker issues.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string"
+                }
+              },
+              "required": ["project"]
+            },
+            "defer_loading": true,
+            "strict": false
+          },
+          {
+            "type": "custom",
+            "name": "search_code",
+            "description": "Search code with a pattern.",
+            "format": {
+              "type": "grammar",
+              "syntax": "regex",
+              "definition": "^[a-z]+$"
+            },
+            "defer_loading": true
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_l",
+        "name": "mcp__tracker__list_issues",
+        "arguments": "{\"project\":\"pi\"}",
+        "namespace": "mcp__tracker"
+      },
+      {
+        "type": "custom_tool_call",
+        "call_id": "call_g",
+        "name": "search_code",
+        "input": "fox",
+        "id": "ctc_g",
+        "namespace": "code"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_l",
+        "output": "[]"
+      },
+      {
+        "type": "custom_tool_call_output",
+        "call_id": "call_g",
+        "output": "none"
+      },
+      {
+        "type": "tool_search_call",
+        "call_id": "pi_tool_load_1tnqrbj13i676v",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {
+          "query": "read",
+          "limit": 1
+        }
+      },
+      {
+        "type": "tool_search_output",
+        "call_id": "pi_tool_load_1tnqrbj13i676v",
+        "execution": "client",
+        "status": "completed",
+        "tools": [
+          {
+            "type": "function",
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": ["path"]
+            },
+            "defer_loading": true,
+            "strict": false
+          }
+        ]
+      }
+    ],
+    "text": {
+      "verbosity": "low"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "session-characterization",
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "client_metadata": {
+      "session_id": "session-characterization",
+      "thread_id": "session-characterization"
+    },
+    "tools": [
+      {
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Apply a patch.",
+        "format": {
+          "type": "grammar",
+          "syntax": "lark",
+          "definition": "start: /.+/"
+        }
+      },
+      {
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a record.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": ["id"],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    ],
+    "reasoning": {
+      "effort": "low",
+      "summary": "auto"
+    }
+  },
+  "deferred tools without grammar support": {
+    "model": "gpt-5.4",
+    "store": false,
+    "stream": true,
+    "instructions": "Base instructions.",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Find issues."
+          }
+        ]
+      },
+      {
+        "role": "developer",
+        "content": "Loaded tracker tools."
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_l",
+        "name": "mcp__tracker__list_issues",
+        "arguments": "{\"project\":\"pi\"}"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_g",
+        "name": "search_code",
+        "arguments": "{\"pattern\":\"fox\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_l",
+        "output": "[]"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_g",
+        "output": "none"
+      }
+    ],
+    "text": {
+      "verbosity": "low"
+    },
+    "include": ["reasoning.encrypted_content"],
+    "prompt_cache_key": "session-plain",
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "client_metadata": {
+      "session_id": "session-plain",
+      "thread_id": "session-plain"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "read",
+        "description": "Read a file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": ["path"]
+        },
+        "strict": null
+      },
+      {
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a record.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": ["id"],
+          "additionalProperties": false
+        },
+        "strict": true
+      },
+      {
+        "type": "function",
+        "name": "mcp__tracker__list_issues",
+        "description": "List tracker issues.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": ["project"]
+        },
+        "strict": null
+      },
+      {
+        "type": "function",
+        "name": "search_code",
+        "description": "Search code with a pattern.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            }
+          },
+          "required": ["pattern"],
+          "additionalProperties": false
+        },
+        "strict": null
+      }
+    ],
+    "reasoning": {
+      "effort": "none"
+    }
+  },
+  "inline system prompt for a non-reasoning foreign provider": [
+    {
+      "role": "system",
+      "content": "Base instructions."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Hello."
+        }
+      ]
+    },
+    {
+      "role": "system",
+      "content": "Be brief."
+    },
+    {
+      "type": "function_call",
+      "call_id": "call_x_fc_x",
+      "name": "read",
+      "arguments": "{\"path\":\"a.ts\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_x_fc_x",
+      "output": "body"
+    }
+  ],
+  "deferred tool conversion with strict and grammar sampling": [
+    {
+      "type": "function",
+      "name": "read",
+      "description": "Read a file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": ["path"]
+      },
+      "defer_loading": true,
+      "strict": null
+    },
+    {
+      "type": "custom",
+      "name": "apply_patch",
+      "description": "Apply a patch.",
+      "format": {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: /.+/"
+      },
+      "defer_loading": true
+    },
+    {
+      "type": "function",
+      "name": "lookup",
+      "description": "Look up a record.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "defer_loading": true,
+      "strict": true
+    },
+    {
+      "type": "function",
+      "name": "mcp__tracker__list_issues",
+      "description": "List tracker issues.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": ["project"]
+      },
+      "defer_loading": true,
+      "strict": null
+    },
+    {
+      "type": "custom",
+      "name": "search_code",
+      "description": "Search code with a pattern.",
+      "format": {
+        "type": "grammar",
+        "syntax": "regex",
+        "definition": "^[a-z]+$"
+      },
+      "defer_loading": true
+    }
+  ],
+  "tool conversion without strict mode support": [
+    {
+      "type": "function",
+      "name": "read",
+      "description": "Read a file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "type": "function",
+      "name": "lookup",
+      "description": "Look up a record.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "function",
+      "name": "apply_patch",
+      "description": "Apply a patch.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string"
+          }
+        },
+        "required": ["input"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

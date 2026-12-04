@@ -54,7 +54,7 @@ export interface EditorContextSession {
 }
 
 export interface EditorContextEditor {
-  name: "zed" | "neovim" | string;
+  name: "zed" | "neovim" | (string & {});
   clientId?: string;
 }
 

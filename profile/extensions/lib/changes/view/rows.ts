@@ -143,6 +143,12 @@ function styledCounts(file: FileSummary, styler: PaneStyler): string {
 
 export type RowBadge = { text: string; color: PaneColor };
 
+function statusColor(status: FileSummary["status"]): PaneColor {
+  if (status === "deleted") return "toolDiffRemoved";
+  if (status === "added" || status === "untracked") return "toolDiffAdded";
+  return status === "conflicted" ? "error" : "accent";
+}
+
 export function fileRow(
   file: FileSummary,
   expanded: boolean,
@@ -158,14 +164,7 @@ export function fileRow(
   const pathWidth = Math.max(0, width - visibleWidth(prefix) - countsWidth - badgeWidth);
   const path = fittedFilePath(file, pathWidth);
   const padding = " ".repeat(Math.max(0, pathWidth - visibleWidth(path)));
-  const letterColor: PaneColor =
-    file.status === "deleted"
-      ? "toolDiffRemoved"
-      : file.status === "added" || file.status === "untracked"
-        ? "toolDiffAdded"
-        : file.status === "conflicted"
-          ? "error"
-          : "accent";
+  const letterColor = statusColor(file.status);
   const line = [
     styler.fg("dim", expanded ? "▾" : "▸"),
     " ",
@@ -194,6 +193,7 @@ export function bodyNotice(body: FileBody): string | undefined {
     case "unreadable":
       return `Cannot read diff: ${safe(body.reason)}`;
     case "gone":
+    default:
       return "No longer changed";
   }
 }

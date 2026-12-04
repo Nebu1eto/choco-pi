@@ -82,25 +82,19 @@ interface ScannedDataUriCandidate {
   enclosure: DataUriEnclosure;
 }
 
-function dataUriEnclosure(text: string, start: number): DataUriEnclosure {
-  if (start === 0) return null;
-  const immediateIndex = start - 1;
-  const immediate = text[immediateIndex];
-  if (immediate === '"' || immediate === "'" || immediate === "`") {
-    const beforeQuote = immediateIndex > 0 ? text[immediateIndex - 1] : "";
-    const likelyOpeningQuote =
-      immediateIndex === 0 ||
-      beforeQuote === "=" ||
-      beforeQuote === "(" ||
-      beforeQuote === "[" ||
-      beforeQuote === "{" ||
-      beforeQuote === ":" ||
-      beforeQuote === "," ||
-      /\s/.test(beforeQuote);
-    if (likelyOpeningQuote) return { kind: "quote", close: immediate };
-  }
+const QUOTE_OPENING_CONTEXT = new Set(["=", "(", "[", "{", ":", ","]);
 
-  let openerIndex = immediateIndex;
+function quotedEnclosure(text: string, quoteIndex: number): DataUriEnclosure {
+  const quote = text[quoteIndex];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  if (quoteIndex === 0) return { kind: "quote", close: quote };
+  const beforeQuote = text[quoteIndex - 1];
+  if (!QUOTE_OPENING_CONTEXT.has(beforeQuote) && !/\s/.test(beforeQuote)) return null;
+  return { kind: "quote", close: quote };
+}
+
+function bracketEnclosure(text: string, from: number): DataUriEnclosure {
+  let openerIndex = from;
   while (openerIndex >= 0 && (text[openerIndex] === " " || text[openerIndex] === "\t"))
     openerIndex--;
   const opener = text[openerIndex];
@@ -109,36 +103,48 @@ function dataUriEnclosure(text: string, start: number): DataUriEnclosure {
   return null;
 }
 
+function dataUriEnclosure(text: string, start: number): DataUriEnclosure {
+  if (start === 0) return null;
+  return quotedEnclosure(text, start - 1) ?? bracketEnclosure(text, start - 1);
+}
+
 function isBareDataUriTerminator(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return code <= 32 || code === 127 || ch === '"' || ch === "`" || ch === "<" || ch === ">";
 }
 
+interface ParenthesisDepth {
+  depth: number;
+}
+
+function closesParentheses(ch: string, nesting: ParenthesisDepth): boolean {
+  if (ch === "(") nesting.depth++;
+  if (ch !== ")") return false;
+  nesting.depth--;
+  return nesting.depth === 0;
+}
+
+function endsDataUriCandidate(
+  enclosure: DataUriEnclosure,
+  ch: string,
+  nesting: ParenthesisDepth,
+): boolean {
+  if (enclosure === null) return isBareDataUriTerminator(ch);
+  if (enclosure.kind === "quote") return ch === enclosure.close;
+  if (enclosure.kind === "angle") return ch === ">";
+  return closesParentheses(ch, nesting);
+}
+
 function scanDataUriCandidate(text: string, start: number): ScannedDataUriCandidate {
   const enclosure = dataUriEnclosure(text, start);
+  const nesting: ParenthesisDepth = { depth: enclosure?.kind === "parentheses" ? 1 : 0 };
   let comma = -1;
-  let depth = enclosure?.kind === "parentheses" ? 1 : 0;
   let index = start + 5;
-
   for (; index < text.length; index++) {
     const ch = text[index];
-    if (enclosure?.kind === "quote") {
-      if (ch === enclosure.close) break;
-    } else if (enclosure?.kind === "parentheses") {
-      if (ch === "(") {
-        depth++;
-      } else if (ch === ")") {
-        depth--;
-        if (depth === 0) break;
-      }
-    } else if (enclosure?.kind === "angle") {
-      if (ch === ">") break;
-    } else if (isBareDataUriTerminator(ch)) {
-      break;
-    }
+    if (endsDataUriCandidate(enclosure, ch, nesting)) break;
     if (comma < 0 && ch === ",") comma = index;
   }
-
   return { end: index, comma, enclosure };
 }
 
@@ -154,28 +160,10 @@ function headerEndsWithBase64(text: string, headerStart: number, comma: number):
   return tokenStart > headerStart && text[tokenStart - 1] === ";";
 }
 
+const MIME_SEPARATOR_CODES = new Set([34, 40, 41, 44, 47, 58, 59, 60, 61, 62, 63, 64, 91, 92, 93]);
+
 function isMimeTokenChar(code: number): boolean {
-  if (code < 33 || code > 126) return false;
-  switch (code) {
-    case 34:
-    case 40:
-    case 41:
-    case 44:
-    case 47:
-    case 58:
-    case 59:
-    case 60:
-    case 61:
-    case 62:
-    case 63:
-    case 64:
-    case 91:
-    case 92:
-    case 93:
-      return false;
-    default:
-      return true;
-  }
+  return code >= 33 && code <= 126 && !MIME_SEPARATOR_CODES.has(code);
 }
 
 function normalizeMimeType(text: string, headerStart: number, comma: number): string {
@@ -240,52 +228,51 @@ function isBase64AlphabetByte(byte: number): boolean {
   );
 }
 
-function decodeBase64Payload(payload: string): { bytes: Buffer } | { error: string } {
-  const percentDecoded = decodePercentEncoded(payload);
-  if ("error" in percentDecoded) return percentDecoded;
-  const encoded = percentDecoded.bytes;
-  let paddingStart = encoded.length;
-  let paddingCount = 0;
+interface Base64Padding {
+  start: number;
+  count: number;
+}
 
+function scanBase64Padding(encoded: Buffer): Base64Padding | { error: string } {
+  const padding: Base64Padding = { start: encoded.length, count: 0 };
   for (let i = 0; i < encoded.length; i++) {
     const byte = encoded[i];
     if (byte > 127) return { error: "non-ascii-base64" };
     if (byte === 61) {
-      if (paddingStart === encoded.length) paddingStart = i;
-      paddingCount++;
+      if (padding.start === encoded.length) padding.start = i;
+      padding.count++;
       continue;
     }
-    if (paddingStart !== encoded.length) return { error: "invalid-base64-padding" };
+    if (padding.start !== encoded.length) return { error: "invalid-base64-padding" };
     if (!isBase64AlphabetByte(byte)) return { error: "invalid-base64-character" };
   }
+  return padding;
+}
 
-  if (paddingCount > 2) return { error: "invalid-base64-padding" };
-  if (paddingCount > 0 && encoded.length % 4 !== 0) return { error: "invalid-base64-padding" };
-  if (paddingCount === 0 && encoded.length % 4 === 1) return { error: "invalid-base64-length" };
-  if (paddingCount === 1 && paddingStart % 4 !== 3) return { error: "invalid-base64-padding" };
-  if (paddingCount === 2 && paddingStart % 4 !== 2) return { error: "invalid-base64-padding" };
+function base64LayoutError(length: number, padding: Base64Padding): string | null {
+  if (padding.count === 0) return length % 4 === 1 ? "invalid-base64-length" : null;
+  if (padding.count > 2 || length % 4 !== 0) return "invalid-base64-padding";
+  const expectedOffset = padding.count === 1 ? 3 : 2;
+  return padding.start % 4 === expectedOffset ? null : "invalid-base64-padding";
+}
 
+function decodeBase64Payload(payload: string): { bytes: Buffer } | { error: string } {
+  const percentDecoded = decodePercentEncoded(payload);
+  if ("error" in percentDecoded) return percentDecoded;
+  const encoded = percentDecoded.bytes;
+  const padding = scanBase64Padding(encoded);
+  if ("error" in padding) return padding;
+  const layoutError = base64LayoutError(encoded.length, padding);
+  if (layoutError) return { error: layoutError };
   return { bytes: Buffer.from(encoded.toString("ascii"), "base64") };
 }
+
+const MARKER_SAFE_CHARACTER = /^[0-9A-Za-z._\-[\]*$]$/;
 
 function safeMarkerSource(sourcePath: string): string {
   const source = sourcePath || "value";
   let safe = "";
-  for (const ch of source) {
-    const code = ch.charCodeAt(0);
-    const allowed =
-      (code >= 48 && code <= 57) ||
-      (code >= 65 && code <= 90) ||
-      (code >= 97 && code <= 122) ||
-      ch === "." ||
-      ch === "_" ||
-      ch === "-" ||
-      ch === "[" ||
-      ch === "]" ||
-      ch === "*" ||
-      ch === "$";
-    safe += allowed ? ch : "_";
-  }
+  for (const ch of source) safe += MARKER_SAFE_CHARACTER.test(ch) ? ch : "_";
   if (safe.length <= MAX_MARKER_SOURCE_CHARS) return safe;
   const suffix = sha256Bytes(source).slice(0, 12);
   return `${safe.slice(0, MAX_MARKER_SOURCE_CHARS - suffix.length - 1)}~${suffix}`;
@@ -295,6 +282,69 @@ function buildDataUriMarker(omission: DataUriOmission): string {
   const decoded = omission.decodedBytes === null ? "unknown" : String(omission.decodedBytes);
   const decodeError = omission.decodeError ? `; decodeError=${omission.decodeError}` : "";
   return `[pi-web-access inline data URI omitted; ordinal=${omission.ordinal}; source=${omission.sourcePath}; mime=${omission.mimeType}; encoding=${omission.encoding}; encodedBytes=${omission.encodedBytes}; decodedBytes=${decoded}${decodeError}; sha256=${omission.sha256}; digestBasis=${omission.digestBasis}; retrieval=not-retained]`;
+}
+
+type DataUriDetails = Omit<DataUriOmission, "ordinal" | "sourcePath">;
+
+interface PayloadDigest {
+  decodedBytes: number | null;
+  decodeError?: string;
+  digestBasis: DigestBasis;
+  sha256: string;
+}
+
+function encodedPayloadDigest(payload: string, decodeError: string): PayloadDigest {
+  return { decodedBytes: null, decodeError, digestBasis: "encoded", sha256: sha256Bytes(payload) };
+}
+
+function digestPayload(
+  payload: string,
+  encoding: DataUriEncoding,
+  missingComma: boolean,
+  headerLength: number,
+): PayloadDigest {
+  if (missingComma) return encodedPayloadDigest(payload, "missing-comma");
+  if (headerLength > MAX_DATA_URI_HEADER_CHARS) {
+    return encodedPayloadDigest(payload, "header-too-long");
+  }
+  const decoded =
+    encoding === "base64" ? decodeBase64Payload(payload) : decodePercentEncoded(payload);
+  if ("error" in decoded) return encodedPayloadDigest(payload, decoded.error);
+  return {
+    decodedBytes: decoded.bytes.length,
+    digestBasis: "decoded",
+    sha256: sha256Bytes(decoded.bytes),
+  };
+}
+
+function dataUriDetails(
+  text: string,
+  start: number,
+  candidate: ScannedDataUriCandidate,
+): DataUriDetails {
+  const headerStart = start + 5;
+  const missingComma = candidate.comma < 0;
+  const headerEnd = missingComma ? candidate.end : candidate.comma;
+  const encoding: DataUriEncoding = headerEndsWithBase64(text, headerStart, headerEnd)
+    ? "base64"
+    : "percent-encoded";
+  const payload = text.slice(missingComma ? headerStart : candidate.comma + 1, candidate.end);
+  const digest = digestPayload(payload, encoding, missingComma, headerEnd - headerStart);
+  const details: DataUriDetails = {
+    mimeType: normalizeMimeType(text, headerStart, headerEnd),
+    encoding,
+    encodedBytes: Buffer.byteLength(payload, "utf8"),
+    decodedBytes: digest.decodedBytes,
+    sha256: digest.sha256,
+    digestBasis: digest.digestBasis,
+    retrieval: "not-retained",
+  };
+  if (digest.decodeError) details.decodeError = digest.decodeError;
+  return details;
+}
+
+function isEmptyBareCandidate(candidate: ScannedDataUriCandidate, start: number): boolean {
+  return candidate.comma < 0 && candidate.end === start + 5 && candidate.enclosure === null;
 }
 
 function sanitizeTextInternal(text: string, sourcePath: string, state: SanitizationState): string {
@@ -307,60 +357,13 @@ function sanitizeTextInternal(text: string, sourcePath: string, state: Sanitizat
     const start = findNextDataScheme(text, scanFrom);
     if (start < 0) break;
     const candidate = scanDataUriCandidate(text, start);
-    const end = candidate.end;
-    const headerStart = start + 5;
-    const missingComma = candidate.comma < 0;
-    if (missingComma && end === headerStart && candidate.enclosure === null) {
-      scanFrom = end;
-      continue;
-    }
-    const headerEnd = missingComma ? end : candidate.comma;
-    const headerLength = headerEnd - headerStart;
-    const encoding: DataUriEncoding = headerEndsWithBase64(text, headerStart, headerEnd)
-      ? "base64"
-      : "percent-encoded";
-    const mimeType = normalizeMimeType(text, headerStart, headerEnd);
-    const payload = missingComma
-      ? text.slice(headerStart, end)
-      : text.slice(candidate.comma + 1, end);
-    const encodedBytes = Buffer.byteLength(payload, "utf8");
-
-    let decodedBytes: number | null = null;
-    let decodeError: string | undefined;
-    let digestBasis: DigestBasis = "encoded";
-    let digest = "";
-
-    if (missingComma) {
-      decodeError = "missing-comma";
-      digest = sha256Bytes(payload);
-    } else if (headerLength > MAX_DATA_URI_HEADER_CHARS) {
-      decodeError = "header-too-long";
-      digest = sha256Bytes(payload);
-    } else {
-      const decoded =
-        encoding === "base64" ? decodeBase64Payload(payload) : decodePercentEncoded(payload);
-      if ("error" in decoded) {
-        decodeError = decoded.error;
-        digest = sha256Bytes(payload);
-      } else {
-        decodedBytes = decoded.bytes.length;
-        digestBasis = "decoded";
-        digest = sha256Bytes(decoded.bytes);
-      }
-    }
-
+    scanFrom = candidate.end;
+    if (isEmptyBareCandidate(candidate, start)) continue;
     const omission: DataUriOmission = {
       ordinal: state.nextOrdinal++,
       sourcePath: safeMarkerSource(sourcePath),
-      mimeType,
-      encoding,
-      encodedBytes,
-      decodedBytes,
-      sha256: digest,
-      digestBasis,
-      retrieval: "not-retained",
+      ...dataUriDetails(text, start, candidate),
     };
-    if (decodeError) omission.decodeError = decodeError;
     const marker = buildDataUriMarker(omission);
     const prefix = text.slice(retainedFrom, start);
     pieces.push(prefix, marker);
@@ -368,8 +371,7 @@ function sanitizeTextInternal(text: string, sourcePath: string, state: Sanitizat
     const markerStart = outputLength;
     outputLength += marker.length;
     state.omissions.push({ ...omission, markerStart, markerEnd: outputLength });
-    retainedFrom = end;
-    scanFrom = end;
+    retainedFrom = candidate.end;
   }
 
   if (state.omissions.length === 0 && retainedFrom === 0) return text;

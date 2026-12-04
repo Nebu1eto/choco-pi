@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { isOpenNavigationCommand } from "../../command-taxonomy.ts";
 import { hasRuntimeType, isRecord } from "../../parsing.ts";
 import { redactSensitiveText, type CommandInfo } from "../../runtime.ts";
@@ -12,6 +14,7 @@ import type {
   AgentBrowserResultValue,
   ToolPresentation,
 } from "../contracts.ts";
+import { parseAgentBrowserResultValue } from "../runtime-guards.ts";
 import { withOptionalSessionArgs } from "../next-actions.ts";
 
 function toDiagnosticOrigin(value: string): AgentBrowserDiagnostic["origin"] | undefined {
@@ -45,8 +48,8 @@ export function formatAgentBrowserDiagnosticText(diagnostic: AgentBrowserDiagnos
   return `Diagnostic: code=${diagnostic.code} origin=${diagnostic.origin} outcome=${diagnostic.outcome} retryable=${diagnostic.retryable}${retryAfter}. ${diagnostic.hint}`;
 }
 
-export function parseAgentBrowserDiagnostic<Value>(
-  value: Value,
+export function parseAgentBrowserDiagnostic(
+  value: RuntimeValue,
 ): AgentBrowserDiagnostic | undefined {
   if (!isRecord(value)) return undefined;
   const { code, hint, origin, outcome, retryAfterMs, retryable } = value;
@@ -212,9 +215,11 @@ export function redactClipboardPermissionErrorValue<Value>(
   payloadCandidates: readonly string[] = [],
 ): Value | AgentBrowserResultValue {
   if (commandInfo.command !== "clipboard") return value;
-  // SAFETY: callers pass the error member decoded from the agent-browser CLI JSON envelope.
-  const parsedValue = value as AgentBrowserResultValue;
-  return redactParsedClipboardPermissionErrorValue(commandInfo, parsedValue, payloadCandidates);
+  return redactParsedClipboardPermissionErrorValue(
+    commandInfo,
+    parseAgentBrowserResultValue(value),
+    payloadCandidates,
+  );
 }
 
 interface CommandSuggestion {

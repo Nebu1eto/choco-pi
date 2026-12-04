@@ -43,9 +43,7 @@ test("the script worker keeps Node's permission sandbox when Pi runs under Bun",
   const run = await underSimulatedBun(node, () =>
     runAgentBrowserScript({
       code: "emit({ ok: true });",
-      dispatch: async () => {
-        throw new Error("no browser calls expected");
-      },
+      dispatch: () => Promise.reject(new Error("no browser calls expected")),
       timeoutMs: 10_000,
     }),
   );

@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -58,7 +59,7 @@ async function hostFor(
 ): Promise<CompactionHost> {
   const compaction = compactionExtension();
   const factories = extraExtension ? [compaction, extraExtension] : [compaction];
-  return await createCompactionHost({
+  return createCompactionHost({
     keepRecentTokens,
     reserveTokens: RESERVE_TOKENS,
     contextWindow: CONTEXT_WINDOW,
@@ -215,80 +216,78 @@ test("S2c: repeated compaction keeps the previous summary and carries file histo
   }
 });
 
+const FIXTURE_USAGE = {
+  input: 10,
+  output: 5,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 15,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+type HookHost = Awaited<ReturnType<typeof hostFor>>;
+
+function appendUserTurn(host: HookHost, text: string): void {
+  host.sessionManager.appendMessage({
+    role: "user",
+    content: text.padEnd(400, "-"),
+    timestamp: Date.now(),
+  });
+}
+
+function appendFinishedReply(host: HookHost, text: string): void {
+  host.sessionManager.appendMessage({
+    role: "assistant",
+    content: [{ type: "text", text: text.padEnd(400, "-") }],
+    api: "anthropic-messages",
+    provider: "fixture",
+    model: "fixture-summarizer",
+    usage: FIXTURE_USAGE,
+    stopReason: "stop",
+    timestamp: Date.now(),
+  });
+}
+
+function appendEditTurn(host: HookHost, modifiedPath: string): void {
+  appendUserTurn(host, "Edit the file.");
+  host.sessionManager.appendMessage({
+    role: "assistant",
+    content: [
+      { type: "text", text: "Editing.".padEnd(300, "-") },
+      { type: "toolCall", id: "call-edit", name: "edit", arguments: { path: modifiedPath } },
+    ],
+    api: "anthropic-messages",
+    provider: "fixture",
+    model: "fixture-summarizer",
+    usage: FIXTURE_USAGE,
+    stopReason: "toolUse",
+    timestamp: Date.now(),
+  });
+  host.sessionManager.appendMessage({
+    role: "toolResult",
+    toolCallId: "call-edit",
+    toolName: "edit",
+    content: [{ type: "text", text: "edited".padEnd(400, "-") }],
+    isError: false,
+    timestamp: Date.now(),
+  });
+}
+
 test("S2c file lists survive a hook checkpoint", async () => {
   const host = await hostFor(200);
   try {
     const modifiedPath = "src/carried.ts";
-    const usage = {
-      input: 10,
-      output: 5,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 15,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    };
-    host.sessionManager.appendMessage({
-      role: "user",
-      content: "Edit the file.".padEnd(400, "-"),
-      timestamp: Date.now(),
-    });
-    host.sessionManager.appendMessage({
-      role: "assistant",
-      content: [
-        { type: "text", text: "Editing.".padEnd(300, "-") },
-        { type: "toolCall", id: "call-edit", name: "edit", arguments: { path: modifiedPath } },
-      ],
-      api: "anthropic-messages",
-      provider: "fixture",
-      model: "fixture-summarizer",
-      usage,
-      stopReason: "toolUse",
-      timestamp: Date.now(),
-    });
-    host.sessionManager.appendMessage({
-      role: "toolResult",
-      toolCallId: "call-edit",
-      toolName: "edit",
-      content: [{ type: "text", text: "edited".padEnd(400, "-") }],
-      isError: false,
-      timestamp: Date.now(),
-    });
-    host.sessionManager.appendMessage({
-      role: "user",
-      content: "Continue.".padEnd(400, "-"),
-      timestamp: Date.now(),
-    });
-    host.sessionManager.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: "Done.".padEnd(400, "-") }],
-      api: "anthropic-messages",
-      provider: "fixture",
-      model: "fixture-summarizer",
-      usage,
-      stopReason: "stop",
-      timestamp: Date.now(),
-    });
+    appendEditTurn(host, modifiedPath);
+    appendUserTurn(host, "Continue.");
+    appendFinishedReply(host, "Done.");
 
     await host.session.compact();
     const first = committedCompaction(host);
     assert.ok(first);
     assert.ok(first.summary.includes(`<modified-files>\n${modifiedPath}\n</modified-files>`));
 
-    host.sessionManager.appendMessage({
-      role: "user",
-      content: "And again.".padEnd(400, "-"),
-      timestamp: Date.now(),
-    });
-    host.sessionManager.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: "Finished again.".padEnd(400, "-") }],
-      api: "anthropic-messages",
-      provider: "fixture",
-      model: "fixture-summarizer",
-      usage,
-      stopReason: "stop",
-      timestamp: Date.now(),
-    });
+    appendUserTurn(host, "And again.");
+    appendFinishedReply(host, "Finished again.");
     await host.session.compact();
     const second = committedCompaction(host);
     assert.ok(second);

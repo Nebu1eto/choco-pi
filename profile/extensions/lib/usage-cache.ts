@@ -1,4 +1,6 @@
-import { isNumber, isObject, isString, type RuntimeValue } from "./runtime-values.ts";
+import { errorMessage as describeRuntimeError } from "@choco-pi/shared/value-guards";
+import { jsonObjectOf, parseJsonValue, type JsonData } from "@choco-pi/shared/json";
+import { isNumber, isString, type RuntimeValue } from "./runtime-values.ts";
 import { piAgentDir, type PiPathEnv } from "./pi-paths.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -109,7 +111,8 @@ export async function fetchUsageJson(
       parseRetryAfter(response.headers.get("retry-after"), Date.now()),
     );
   }
-  return response.json();
+  const body: unknown = await response.json();
+  return body;
 }
 
 function isRetryable(error: RuntimeValue): boolean {
@@ -130,22 +133,20 @@ function retryDelayMs(error: RuntimeValue, failures: number, minIntervalMs: numb
 }
 
 function errorMessage(error: RuntimeValue): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
+  return describeRuntimeError(error);
 }
 
 function parseSnapshot(
-  value: RuntimeValue,
+  value: JsonData | undefined,
 ): { payload: RuntimeValue; storedAt: number } | undefined {
-  if (!isRecord(value) || !isNumber(value.storedAt)) return undefined;
-  return { payload: value.payload, storedAt: value.storedAt };
+  const snapshot = jsonObjectOf(value);
+  if (!snapshot || !isNumber(snapshot.storedAt)) return undefined;
+  return { payload: snapshot.payload, storedAt: snapshot.storedAt };
 }
 
-function parseEntry(value: RuntimeValue): UsageCacheEntry | undefined {
-  if (!isRecord(value)) return undefined;
+function parseEntry(raw: JsonData): UsageCacheEntry | undefined {
+  const value = jsonObjectOf(raw);
+  if (!value) return undefined;
   if (!isNumber(value.nextAttemptAt) || !isNumber(value.failures)) return undefined;
   const lastError = isString(value.lastError) ? value.lastError : undefined;
   const previous = parseSnapshot(value.previous);
@@ -164,10 +165,12 @@ function parseEntry(value: RuntimeValue): UsageCacheEntry | undefined {
   };
 }
 
-function parseEntries(value: RuntimeValue): Record<string, UsageCacheEntry> {
-  if (!isRecord(value) || value.version !== CACHE_VERSION || !isRecord(value.entries)) return {};
+function parseEntries(value: JsonData): Record<string, UsageCacheEntry> {
+  const cache = jsonObjectOf(value);
+  const entries = jsonObjectOf(cache?.entries);
+  if (!cache || cache.version !== CACHE_VERSION || !entries) return {};
   return Object.fromEntries(
-    Object.entries(value.entries).flatMap(([key, raw]) => {
+    Object.entries(entries).flatMap(([key, raw]) => {
       const entry = parseEntry(raw);
       return entry ? [[key, entry] as const] : [];
     }),
@@ -202,9 +205,9 @@ export function createFileUsageCacheStorage(path = DEFAULT_USAGE_CACHE_PATH): Us
       } catch {
         return {};
       }
-      let value: unknown;
+      let value: JsonData;
       try {
-        value = JSON.parse(text);
+        value = parseJsonValue(text);
       } catch {
         return {};
       }
@@ -225,117 +228,150 @@ export function createFileUsageCacheStorage(path = DEFAULT_USAGE_CACHE_PATH): Us
   };
 }
 
+type StoredUsage = NonNullable<UsageCacheEntry["snapshot"]>;
+
+type UsageCacheCore = {
+  now: () => number;
+  storage: UsageCacheStorage | undefined;
+  entries: Map<string, UsageCacheEntry>;
+  inflight: Map<string, Promise<UsageRequestResult>>;
+  writes: Promise<void>;
+};
+
+type UsageLoad = () => Promise<RuntimeValue>;
+
+async function readStored(core: UsageCacheCore): Promise<Record<string, UsageCacheEntry>> {
+  if (!core.storage) return {};
+  try {
+    return await core.storage.read();
+  } catch {
+    return {};
+  }
+}
+
+async function loadEntry(core: UsageCacheCore, key: string): Promise<UsageCacheEntry | undefined> {
+  const local = core.entries.get(key);
+  if (!core.storage) return local;
+  const stored = await readStored(core);
+  const merged = mergeEntry(local, stored[key]);
+  if (merged) core.entries.set(key, merged);
+  return merged;
+}
+
+function saveEntry(core: UsageCacheCore, key: string, entry: UsageCacheEntry): void {
+  core.entries.set(key, entry);
+  const storage = core.storage;
+  if (!storage) return;
+  core.writes = core.writes
+    .then(async () => {
+      const stored = await readStored(core);
+      const merged = mergeEntry(core.entries.get(key), stored[key]) ?? entry;
+      core.entries.set(key, merged);
+      await storage.write({ ...stored, [key]: merged });
+    })
+    .catch(() => undefined);
+}
+
+function cachedResult(
+  usable: StoredUsage,
+  previous: StoredUsage | undefined,
+  reason: string | undefined,
+): UsageRequestResult {
+  return {
+    payload: usable.payload,
+    payloadAt: usable.storedAt,
+    previous,
+    cachedAt: usable.storedAt,
+    reason,
+  };
+}
+
+async function loadFresh(
+  core: UsageCacheCore,
+  key: string,
+  load: UsageLoad,
+  policy: UsageRequestPolicy,
+  entry: UsageCacheEntry | undefined,
+): Promise<UsageRequestResult> {
+  const snapshot = entry?.snapshot;
+  const payload = await load();
+  const completedAt = core.now();
+  const previous = snapshot && snapshot.storedAt < completedAt ? snapshot : entry?.previous;
+  saveEntry(core, key, {
+    snapshot: { payload, storedAt: completedAt },
+    previous,
+    nextAttemptAt: completedAt + policy.minIntervalMs,
+    failures: 0,
+  });
+  return { payload, payloadAt: completedAt, previous };
+}
+
+function recordFailure(
+  core: UsageCacheCore,
+  key: string,
+  policy: UsageRequestPolicy,
+  entry: UsageCacheEntry | undefined,
+  error: RuntimeValue,
+): string {
+  const failures = (entry?.failures ?? 0) + 1;
+  const reason = errorMessage(error);
+  saveEntry(core, key, {
+    snapshot: entry?.snapshot,
+    previous: entry?.previous,
+    nextAttemptAt: core.now() + retryDelayMs(error, failures, policy.minIntervalMs),
+    failures,
+    lastError: reason,
+  });
+  return reason;
+}
+
+async function runUsageRequest(
+  core: UsageCacheCore,
+  key: string,
+  load: UsageLoad,
+  policy: UsageRequestPolicy,
+  refresh: boolean,
+): Promise<UsageRequestResult> {
+  const entry = await loadEntry(core, key);
+  const startedAt = core.now();
+  const snapshot = entry?.snapshot;
+  const usable =
+    snapshot && startedAt - snapshot.storedAt <= policy.maxStaleMs ? snapshot : undefined;
+  if (!refresh && entry && startedAt < entry.nextAttemptAt) {
+    if (usable) return cachedResult(usable, entry.previous, entry.lastError);
+    throw new UsageThrottledError(entry.nextAttemptAt, entry.lastError);
+  }
+  try {
+    return await loadFresh(core, key, load, policy, entry);
+  } catch (error) {
+    const reason = recordFailure(core, key, policy, entry, error);
+    if (usable) return cachedResult(usable, entry?.previous, reason);
+    throw error;
+  }
+}
+
 export function createUsageCache(
   options: { storage?: UsageCacheStorage; now?: () => number } = {},
 ): UsageCache {
-  const now = options.now ?? Date.now;
-  const storage = options.storage;
-  const entries = new Map<string, UsageCacheEntry>();
-  const inflight = new Map<string, Promise<UsageRequestResult>>();
-  let writes: Promise<void> = Promise.resolve();
-
-  const readStored = async (): Promise<Record<string, UsageCacheEntry>> => {
-    if (!storage) return {};
-    try {
-      return await storage.read();
-    } catch {
-      return {};
-    }
+  const core: UsageCacheCore = {
+    now: options.now ?? Date.now,
+    storage: options.storage,
+    entries: new Map(),
+    inflight: new Map(),
+    writes: Promise.resolve(),
   };
-
-  const loadEntry = async (key: string): Promise<UsageCacheEntry | undefined> => {
-    const local = entries.get(key);
-    if (!storage) return local;
-    const stored = await readStored();
-    const merged = mergeEntry(local, stored[key]);
-    if (merged) entries.set(key, merged);
-    return merged;
-  };
-
-  const saveEntry = (key: string, entry: UsageCacheEntry): void => {
-    entries.set(key, entry);
-    if (!storage) return;
-    writes = writes
-      .then(async () => {
-        const stored = await readStored();
-        const merged = mergeEntry(entries.get(key), stored[key]) ?? entry;
-        entries.set(key, merged);
-        await storage.write({ ...stored, [key]: merged });
-      })
-      .catch(() => undefined);
-  };
-
-  const run = async (
-    key: string,
-    load: () => Promise<RuntimeValue>,
-    policy: UsageRequestPolicy,
-    refresh = false,
-  ): Promise<UsageRequestResult> => {
-    const entry = await loadEntry(key);
-    const startedAt = now();
-    const snapshot = entry?.snapshot;
-    const usable =
-      snapshot && startedAt - snapshot.storedAt <= policy.maxStaleMs ? snapshot : undefined;
-
-    if (!refresh && entry && startedAt < entry.nextAttemptAt) {
-      if (usable) {
-        return {
-          payload: usable.payload,
-          payloadAt: usable.storedAt,
-          previous: entry.previous,
-          cachedAt: usable.storedAt,
-          reason: entry.lastError,
-        };
-      }
-      throw new UsageThrottledError(entry.nextAttemptAt, entry.lastError);
-    }
-
-    try {
-      const payload = await load();
-      const completedAt = now();
-      const previous = snapshot && snapshot.storedAt < completedAt ? snapshot : entry?.previous;
-      saveEntry(key, {
-        snapshot: { payload, storedAt: completedAt },
-        previous,
-        nextAttemptAt: completedAt + policy.minIntervalMs,
-        failures: 0,
-      });
-      return { payload, payloadAt: completedAt, previous };
-    } catch (error) {
-      const failures = (entry?.failures ?? 0) + 1;
-      const reason = errorMessage(error);
-      saveEntry(key, {
-        snapshot,
-        previous: entry?.previous,
-        nextAttemptAt: now() + retryDelayMs(error, failures, policy.minIntervalMs),
-        failures,
-        lastError: reason,
-      });
-      if (usable) {
-        return {
-          payload: usable.payload,
-          payloadAt: usable.storedAt,
-          previous: entry?.previous,
-          cachedAt: usable.storedAt,
-          reason,
-        };
-      }
-      throw error;
-    }
-  };
-
   return {
     request: (key, load, policy, refresh = false) => {
-      const pending = inflight.get(key);
+      const pending = core.inflight.get(key);
       if (pending && !refresh) return pending;
       const started = (pending ? pending.catch(() => undefined) : Promise.resolve())
-        .then(() => run(key, load, policy, refresh))
+        .then(() => runUsageRequest(core, key, load, policy, refresh))
         .finally(() => {
-          if (inflight.get(key) === started) inflight.delete(key);
+          if (core.inflight.get(key) === started) core.inflight.delete(key);
         });
-      inflight.set(key, started);
+      core.inflight.set(key, started);
       return started;
     },
-    flush: () => writes,
+    flush: () => core.writes,
   };
 }

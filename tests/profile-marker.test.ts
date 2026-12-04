@@ -102,13 +102,14 @@ test("installer records an explicitly selected launcher and harness rechecks it 
     });
     assert.deepEqual(result.warnings, []);
     const dependencies = harnessDependencies();
-    dependencies.check = async () => ({
-      status: "pass",
-      configRoot: path.join(root, "profile"),
-      mode: "automatic",
-      requiredCapabilities: [],
-      checks: [],
-    });
+    dependencies.check = () =>
+      Promise.resolve({
+        status: "pass",
+        configRoot: path.join(root, "profile"),
+        mode: "automatic",
+        requiredCapabilities: [],
+        checks: [],
+      });
     dependencies.readProfileMarker = () => readProfileMarker(agentDir);
     const healthy = await executeHarnessCheck({ mode: "automatic" }, undefined, dependencies);
     assert.equal(healthy.status, "pass");
@@ -143,7 +144,7 @@ function writeProfileMarker(agentDir: string, checkout: string, version: string)
 
 const BUNDLED_NAMES = ["choco-pi-ui", "choco-pi-shells"];
 
-async function fixture(run: (directory: string) => Promise<void>) {
+async function fixture(run: (directory: string) => void | Promise<void>) {
   const directory = await mkdtemp(path.join(process.cwd(), ".profile-marker-test-"));
   try {
     await run(directory);
@@ -273,7 +274,7 @@ test("installer publishes the marker only after success and respects the selecte
 });
 
 test("marker path honors PI_CODING_AGENT_DIR", async () => {
-  await fixture(async (directory) => {
+  await fixture((directory) => {
     const previous = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = directory;
     try {
@@ -366,13 +367,14 @@ function harnessDependencies(): HarnessCheckExecutionDependencies {
       },
     }),
     currentOwner: () => owner,
-    check: async () => ({
-      status: "pass",
-      mode: "automatic",
-      requiredCapabilities: [],
-      checks: [],
-      configRoot: process.cwd(),
-    }),
+    check: () =>
+      Promise.resolve({
+        status: "pass",
+        mode: "automatic",
+        requiredCapabilities: [],
+        checks: [],
+        configRoot: process.cwd(),
+      }),
   };
 }
 
@@ -398,12 +400,12 @@ test("harness report warns on missing markers, checkout mismatch and unavailable
 
 test("harness rejects a session change during marker reading", async () => {
   const dependencies = harnessDependencies();
-  dependencies.readProfileMarker = async () => {
+  dependencies.readProfileMarker = () => {
     dependencies.currentOwner = () => ({
       sessionId: "new-session",
       generation: 2,
     });
-    return { path: "/unused", status: "missing", reason: "absent" };
+    return Promise.resolve({ path: "/unused", status: "missing", reason: "absent" });
   };
   await assert.rejects(
     executeHarnessCheck({ mode: "automatic" }, undefined, dependencies),
@@ -414,9 +416,9 @@ test("harness rejects a session change during marker reading", async () => {
 test("harness rejects cancellation during marker reading", async () => {
   const dependencies = harnessDependencies();
   const controller = new AbortController();
-  dependencies.readProfileMarker = async () => {
+  dependencies.readProfileMarker = () => {
     controller.abort();
-    return { path: "/unused", status: "missing", reason: "absent" };
+    return Promise.resolve({ path: "/unused", status: "missing", reason: "absent" });
   };
   await assert.rejects(
     executeHarnessCheck({ mode: "automatic" }, controller.signal, dependencies),

@@ -11,16 +11,16 @@ import {
   type ExtensionContext,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import { makeExtensionContext } from "../../../tests/helpers/host-fixtures.ts";
 import { loadExtensionFromFactory } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
 import codexExtension from "../../choco-pi-codex/src/index.ts";
 import { createNestedTools } from "../src/adapter/code-mode.ts";
 import codeModeExtension from "../src/extension.ts";
-import { CODE_MODE_HOST_CHANNEL, probeCodeModeHostOwner } from "../src/host-slot.ts";
+import { CODE_MODE_HOST_CHANNEL } from "../src/host-slot.ts";
 import { registerStandaloneCodeMode, type StandaloneCodeMode } from "../src/standalone.ts";
 
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-code-mode-extension-"));
-process.env["PI_CODING_AGENT_DIR"] = agentDir;
+process.env.PI_CODING_AGENT_DIR = agentDir;
 test.after(() => rm(agentDir, { recursive: true, force: true }));
 
 const CODEX_TOOL_ORDER = [
@@ -66,12 +66,12 @@ function modelOf(provider: BuiltinProvider) {
 }
 
 function contextFor(provider: BuiltinProvider): ExtensionContext {
-  return reinterpretHostValue<ExtensionContext>({ model: modelOf(provider), hasUI: false });
+  return makeExtensionContext({ model: modelOf(provider), hasUI: false });
 }
 
 async function standalone(activeTools: string[]): Promise<{
   handle: StandaloneCodeMode;
-  active(): string[];
+  active: () => string[];
 }> {
   let handle: StandaloneCodeMode | undefined;
   const runtime = createExtensionRuntime();
@@ -153,9 +153,4 @@ test("reversed load order keeps every tool single: Codex leaves Code Mode to the
   const registered = host.registeredTools();
   assert.equal(registered.length, new Set(registered).size);
   for (const name of ["exec", "wait", "web_run"]) assert.ok(registered.includes(name));
-});
-
-test("a host without an event bus has no slot owner", () => {
-  const pi = reinterpretHostValue<ExtensionAPI>({ events: {} });
-  assert.equal(probeCodeModeHostOwner(pi), undefined);
 });

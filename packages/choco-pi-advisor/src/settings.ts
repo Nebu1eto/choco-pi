@@ -1,19 +1,19 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  bool,
-  compile,
-  int,
-  lit,
-  map,
-  obj,
-  oneOf,
-  opt,
-  type Static,
-  str,
-  unknown,
-} from "@earendil-works/pi-schema";
+  announceLegacyProjectFile,
+  chocoPiSectionLocation,
+  formatLegacyMigrationDiagnostic,
+  type LegacyConversion,
+  type LegacyProjectNoticeOutcome,
+  migrateLegacySettings,
+  readChocoPiSectionResult,
+  type SettingsObject,
+  type SettingsValue,
+  updateChocoPiSection,
+} from "@choco-pi/shared/agent-settings";
+import { jsonObjectOf } from "@choco-pi/shared/json";
+import { bool, compile, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 export type AdvisorEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export const EFFORTS: AdvisorEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -28,6 +28,8 @@ export const DEFAULT_SETTINGS: AdvisorSettings = {
   model: "anthropic/claude-fable-5-2",
   effort: "low",
 };
+export const ADVISOR_SETTINGS_SECTION = "advisor";
+const ADVISOR_SETTINGS_LABEL = "advisor";
 const isSettingsLayer = compile(
   obj(
     {
@@ -39,10 +41,6 @@ const isSettingsLayer = compile(
     { open: true },
   ),
 ).check;
-const jsonObjectSchema = map(unknown());
-const isJsonObject = compile(jsonObjectSchema).check;
-type JsonObject = Static<typeof jsonObjectSchema>;
-const isMissingError = compile(obj({ code: lit("ENOENT") }, { open: true })).check;
 
 export interface SettingsLayer {
   settings: Partial<AdvisorSettings>;
@@ -53,67 +51,111 @@ export interface LoadedSettings {
   warnings: string[];
 }
 
-async function readSettingsFile(path: string): Promise<SettingsLayer> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!isSettingsLayer(parsed)) throw new Error("invalid settings");
-    return { settings: parsed, warnings: [] };
-  } catch (error) {
-    if (isMissingError(error)) return { settings: {}, warnings: [] };
+function sectionLocation(agentDir: string): string {
+  return chocoPiSectionLocation(agentDir, ADVISOR_SETTINGS_SECTION);
+}
+
+export async function readSettingsLayer(agentDir: string): Promise<SettingsLayer> {
+  const read = await readChocoPiSectionResult(agentDir, ADVISOR_SETTINGS_SECTION);
+  if (read.kind === "absent") return { settings: {}, warnings: [] };
+  const section = read.kind === "ok" ? read.value : undefined;
+  if (!isSettingsLayer(section)) {
     return {
-      settings: { ...DEFAULT_SETTINGS, maxUses: undefined },
-      warnings: [`Could not read advisor settings at ${path}; using defaults for this layer.`],
+      settings: {},
+      warnings: [
+        `Could not read advisor settings at ${sectionLocation(agentDir)}; using defaults.`,
+      ],
     };
   }
-}
-
-export async function readSettingsLayer(path: string): Promise<SettingsLayer> {
-  const layer = await readSettingsFile(path);
   const settings: Partial<AdvisorSettings> = {};
-  if (layer.settings.enabled !== undefined) settings.enabled = layer.settings.enabled;
-  if (layer.settings.model !== undefined) settings.model = layer.settings.model;
-  if (layer.settings.effort !== undefined) settings.effort = layer.settings.effort;
-  if ("maxUses" in layer.settings) settings.maxUses = layer.settings.maxUses;
-  return { settings, warnings: layer.warnings };
+  if (section.enabled !== undefined) settings.enabled = section.enabled;
+  if (section.model !== undefined) settings.model = section.model;
+  if (section.effort !== undefined) settings.effort = section.effort;
+  if (section.maxUses !== undefined) settings.maxUses = section.maxUses;
+  return { settings, warnings: [] };
 }
 
-export async function loadAdvisorSettings(agentDir: string, cwd: string): Promise<LoadedSettings> {
-  const [global, project] = await Promise.all([
-    readSettingsLayer(join(agentDir, "advisor.json")),
-    readSettingsLayer(join(cwd, ".pi", "advisor.json")),
-  ]);
-  const { maxUses, ...rest } = { ...DEFAULT_SETTINGS, ...global.settings, ...project.settings };
+export async function loadAdvisorSettings(agentDir: string): Promise<LoadedSettings> {
+  const layer = await readSettingsLayer(agentDir);
+  const { maxUses, ...rest } = { ...DEFAULT_SETTINGS, ...layer.settings };
   const settings: AdvisorSettings = rest;
   if (maxUses !== undefined) settings.maxUses = maxUses;
-  return { settings, warnings: [...global.warnings, ...project.warnings] };
-}
-
-async function readRawSettingsForWrite(path: string): Promise<JsonObject> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!isJsonObject(parsed)) throw new Error("advisor settings must be a JSON object");
-    return parsed;
-  } catch (error) {
-    if (isMissingError(error)) return { ...DEFAULT_SETTINGS };
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Could not update advisor settings at ${path}: ${detail}`);
-  }
+  return { settings, warnings: layer.warnings };
 }
 
 export async function writeGlobalAdvisorSettings(
   agentDir: string,
   partial: Partial<AdvisorSettings>,
 ): Promise<void> {
-  const path = join(agentDir, "advisor.json");
-  const previous = await readRawSettingsForWrite(path);
   if (!isSettingsLayer(partial)) throw new Error("Invalid advisor settings update");
-  const next = { ...previous, ...partial };
-  await mkdir(agentDir, { recursive: true });
-  const temporary = join(agentDir, `.advisor-${randomUUID()}.tmp`);
   try {
-    await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
+    await updateChocoPiSection(agentDir, ADVISOR_SETTINGS_SECTION, (current) => {
+      const existing = jsonObjectOf(current);
+      if (current !== undefined && existing === undefined)
+        throw new Error("advisor settings must be a JSON object");
+      const next: SettingsObject = existing ?? {
+        enabled: DEFAULT_SETTINGS.enabled,
+        model: DEFAULT_SETTINGS.model,
+        effort: DEFAULT_SETTINGS.effort,
+      };
+      for (const [key, value] of Object.entries(partial)) {
+        if (value === undefined) Reflect.deleteProperty(next, key);
+        else next[key] = value;
+      }
+      return next;
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Could not update advisor settings at ${sectionLocation(agentDir)}: ${detail}`,
+      {
+        cause: error,
+      },
+    );
   }
+}
+
+export function legacyGlobalAdvisorSettingsPath(agentDir: string): string {
+  return join(agentDir, "advisor.json");
+}
+
+export function legacyProjectAdvisorSettingsPath(cwd: string): string {
+  return join(cwd, ".pi", "advisor.json");
+}
+
+export async function migrateLegacyAdvisorSettings(agentDir: string): Promise<string[]> {
+  const result = await migrateLegacySettings({
+    agentDir,
+    section: ADVISOR_SETTINGS_SECTION,
+    legacyPaths: [legacyGlobalAdvisorSettingsPath(agentDir)],
+    convert: convertLegacyAdvisorSettings,
+  });
+  const diagnostic = formatLegacyMigrationDiagnostic(result, ADVISOR_SETTINGS_LABEL);
+  return diagnostic === undefined ? [] : [diagnostic];
+}
+
+function convertLegacyAdvisorSettings(legacy: SettingsValue): LegacyConversion {
+  return isSettingsLayer(legacy)
+    ? { kind: "converted", value: legacy }
+    : { kind: "rejected", reason: "it is not a valid advisor settings object" };
+}
+
+export async function announceLegacyProjectAdvisorFile(
+  agentDir: string,
+  cwd: string,
+  deliver: (notice: string) => boolean,
+): Promise<LegacyProjectNoticeOutcome | "no-project-file"> {
+  const projectFilePath = legacyProjectAdvisorSettingsPath(cwd);
+  try {
+    await access(projectFilePath);
+  } catch {
+    return "no-project-file";
+  }
+  return announceLegacyProjectFile({
+    agentDir,
+    section: ADVISOR_SETTINGS_SECTION,
+    label: ADVISOR_SETTINGS_LABEL,
+    projectFilePath,
+    deliver,
+  });
 }

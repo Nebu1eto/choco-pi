@@ -1,3 +1,4 @@
+import { isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { memoizedImport } from "@choco-pi/code-mode/memoized-import";
 import type { BoundaryRecord, BoundaryValue } from "@choco-pi/code-mode/tools/boundary";
 import { isFunctionValue, isObjectValue, isStringValue } from "@choco-pi/code-mode/tools/boundary";
@@ -5,8 +6,10 @@ import { randomUUID } from "node:crypto";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  Theme,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import type { BoundaryToolRenderers } from "@choco-pi/code-mode/adapter/code-mode/nested-tool-adapter";
 import { arr, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { hostParams } from "@choco-pi/code-mode/schema-bridge";
 import { Container, Text } from "@earendil-works/pi-tui";
@@ -14,7 +17,6 @@ import { WEB_SEARCH_TOOL_NAME } from "../../adapter/activation/tool-set.ts";
 import { supportsNativeWebSearch } from "../../adapter/tool-support.ts";
 import { isOpenAIPlatformModel } from "../../adapter/openai-sign-in.ts";
 import { renderCodexToolCell } from "@choco-pi/code-mode/tool-rendering/codex-tool-cell";
-import { buildWebSearchInput } from "./history.ts";
 import { CODEX_TOOLS_ROOT_DIR } from "../codex-binary.ts";
 
 const loadNativeBinary = memoizedImport(() => import("@choco-pi/code-mode/tools/native/binary"));
@@ -23,8 +25,6 @@ const loadWebRunBackend = memoizedImport(() => import("./backend.ts"));
 
 export const WEB_SEARCH_UNSUPPORTED_MESSAGE =
   "web_run requires an OpenAI Responses provider or /login openai (Sign in with ChatGPT)";
-
-const SEND_NATIVE_WEB_SEARCH_HISTORY = false;
 
 const SearchQueryParameters = obj(
   {
@@ -70,11 +70,11 @@ function firstString(value: BoundaryValue, key: string): string | undefined {
 }
 
 function webSearchCallDetail(params: BoundaryRecord): string | undefined {
-  const search = Array.isArray(params["search_query"]!) ? params["search_query"]![0] : undefined;
-  const image = Array.isArray(params["image_query"]!) ? params["image_query"]![0] : undefined;
-  const open = Array.isArray(params["open"]!) ? params["open"]![0] : undefined;
-  const click = Array.isArray(params["click"]!) ? params["click"]![0] : undefined;
-  const find = Array.isArray(params["find"]!) ? params["find"]![0] : undefined;
+  const search = isBoundaryArray(params.search_query) ? params.search_query[0] : undefined;
+  const image = isBoundaryArray(params.image_query) ? params.image_query[0] : undefined;
+  const open = isBoundaryArray(params.open) ? params.open[0] : undefined;
+  const click = isBoundaryArray(params.click) ? params.click[0] : undefined;
+  const find = isBoundaryArray(params.find) ? params.find[0] : undefined;
   const query = firstString(search, "q") ?? firstString(image, "q");
   if (query) return query;
   const opened =
@@ -109,6 +109,33 @@ function supportsExecutableWebSearch(
   );
 }
 
+function resolveWebSearchSessionId(
+  contextSessionId: string,
+  options: WebSearchToolOptions,
+): string | undefined {
+  return options.sessionIdOverride === true
+    ? options.sessionId
+    : contextSessionId || options.sessionId;
+}
+
+function configuredWebSearchModel(options: WebSearchToolOptions): string | undefined {
+  const configuredModelOption = options.model;
+  return isFunctionValue(configuredModelOption) ? configuredModelOption() : configuredModelOption;
+}
+
+function assertWebSearchLive(
+  signal: AbortSignal | undefined | null,
+  isSessionCurrent: () => boolean,
+): void {
+  if (signal?.aborted) throw new Error("web_run was cancelled");
+  if (!isSessionCurrent()) throw new Error("web_run session is no longer current");
+}
+
+function configuredWebRunPath(): string | undefined {
+  const configured = process.env.PI_CODEX_WEB_RUN_BIN?.trim();
+  return configured === undefined || configured === "" ? undefined : configured;
+}
+
 export async function executeCodexWebSearch(
   params: BoundaryRecord,
   ctx: ExtensionContext,
@@ -119,31 +146,22 @@ export async function executeCodexWebSearch(
   const modelRegistry = ctx.modelRegistry;
   const currentModel = ctx.model;
   const contextSessionId = sessionManager.getSessionId();
-  const sessionId =
-    options.sessionIdOverride === true ? options.sessionId : contextSessionId || options.sessionId;
+  const sessionId = resolveWebSearchSessionId(contextSessionId, options);
   if (!sessionId) throw new Error("web_run requires a session owner id");
-  const configuredModelOption = options.model;
-  const configuredModel = isFunctionValue(configuredModelOption)
-    ? configuredModelOption()
-    : configuredModelOption;
+  const configuredModel = configuredWebSearchModel(options);
   const configuredProvider = options.allowConfiguredProvider;
   const customRustBinariesDir = options.customRustBinariesDir;
-  const historyInput = SEND_NATIVE_WEB_SEARCH_HISTORY
-    ? buildWebSearchInput(sessionManager.buildContextEntries())
-    : undefined;
   const isSessionCurrent =
     options.isSessionCurrent ?? (() => sessionManager.getSessionId() === contextSessionId);
-  if (signal?.aborted) throw new Error("web_run was cancelled");
-  if (!isSessionCurrent()) throw new Error("web_run session is no longer current");
+  assertWebSearchLive(signal, isSessionCurrent);
   const [
     { getBundledToolBinaryPath },
     { resolveCodexToolProvider },
     { CodexWebRunTransportError, executeConfiguredCodexWebRun },
   ] = await Promise.all([loadNativeBinary(), loadToolProvider(), loadWebRunBackend()]);
-  if (signal?.aborted) throw new Error("web_run was cancelled");
-  if (!isSessionCurrent()) throw new Error("web_run session is no longer current");
+  assertWebSearchLive(signal, isSessionCurrent);
   const webRunPath =
-    process.env["PI_CODEX_WEB_RUN_BIN"]?.trim() ||
+    configuredWebRunPath() ??
     getBundledToolBinaryPath("web_run", {}, customRustBinariesDir, CODEX_TOOLS_ROOT_DIR);
   if (!webRunPath)
     throw new CodexWebRunTransportError(
@@ -155,11 +173,9 @@ export async function executeCodexWebSearch(
     configuredProvider,
     { capability: "search" },
   );
-  if (signal?.aborted) throw new Error("web_run was cancelled");
-  if (!isSessionCurrent()) throw new Error("web_run session is no longer current");
+  assertWebSearchLive(signal, isSessionCurrent);
   const model = provider.route === "configured-responses" ? provider.model : configuredModel;
   const requestParams: BoundaryRecord = { ...params };
-  if (historyInput) requestParams["input"] = historyInput;
   return executeConfiguredCodexWebRun({
     binaryPath: webRunPath,
     params: requestParams,
@@ -171,16 +187,18 @@ export async function executeCodexWebSearch(
   });
 }
 
+type WebSearchToolDefinition = ToolDefinition<typeof WEB_SEARCH_PARAMETERS> & BoundaryToolRenderers;
+
 export function createWebSearchTool(
   name: string = WEB_SEARCH_TOOL_NAME,
   options: WebSearchToolOptions = {},
-): ToolDefinition<typeof WEB_SEARCH_PARAMETERS> {
+): WebSearchToolDefinition {
   const toolOptions = {
     sessionId: randomUUID(),
     ...options,
     sessionIdOverride: options.sessionId !== undefined,
   };
-  const tool: ToolDefinition<typeof WEB_SEARCH_PARAMETERS> = {
+  const tool: WebSearchToolDefinition = {
     name,
     label: name,
     description: "Search/open web",
@@ -197,14 +215,12 @@ export function createWebSearchTool(
   };
   if (toolOptions.promptSnippet !== false) tool.promptSnippet = "Use explicit args";
   if (toolOptions.customRendering !== false) {
-    tool.renderCall = (args, theme) => {
-      // SAFETY: The renderer receives the parameter object validated by the registered tool schema.
-      return renderCodexToolCell(
+    tool.renderCall = (args: BoundaryValue, theme: Theme) =>
+      renderCodexToolCell(
         "Searched the web",
-        webSearchCallDetail(args as BoundaryRecord),
+        isObjectValue(args) ? webSearchCallDetail(args) : undefined,
         theme,
       );
-    };
     tool.renderResult = (result, { expanded }, theme) => {
       if (!expanded) return createEmptyResultComponent();
       const textBlock = result.content.find((item) => item.type === "text");

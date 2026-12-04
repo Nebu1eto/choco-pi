@@ -1,7 +1,7 @@
 import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 
 let outputTranscriptDefault = true;
 
@@ -164,8 +164,13 @@ function entryType(role: string): "assistant" | "user" | "toolResult" {
   return role === "user" ? "user" : "toolResult";
 }
 
+export interface TranscriptSession {
+  readonly messages: readonly { readonly role: string }[];
+  subscribe(listener: (event: AgentSessionEvent) => void): () => void;
+}
+
 export function streamToOutputFile(
-  session: AgentSession,
+  session: TranscriptSession,
   path: string,
   agentId: string,
   cwd: string,

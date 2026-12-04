@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -7,16 +6,18 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { num } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const extractModuleUrl = new URL("../github-extract.ts", import.meta.url).href;
 
-async function writeFakeExecutable(binDir, name, source) {
+async function writeFakeExecutable(binDir: string, name: string, source: string) {
   const executable = join(binDir, name);
   await writeFile(executable, `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 });
   return executable;
 }
 
-function processIsAlive(pid) {
+function processIsAlive(pid: number) {
   try {
     process.kill(pid, 0);
     try {
@@ -31,7 +32,7 @@ function processIsAlive(pid) {
   }
 }
 
-async function waitForProcessExit(pid, timeoutMs = 2000) {
+async function waitForProcessExit(pid: number, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!processIsAlive(pid)) return true;
@@ -41,7 +42,7 @@ async function waitForProcessExit(pid, timeoutMs = 2000) {
 }
 
 test("parseGitHubUrl rejects malformed identifiers and preserves normal GitHub paths", async () => {
-  const { parseGitHubUrl } = await import(extractModuleUrl);
+  const { parseGitHubUrl } = await import("../github-extract.ts");
   assert.equal(parseGitHubUrl("https://github.com/%2E%2E%2Fvictim/repo"), null);
   assert.equal(parseGitHubUrl("https://github.com/owner/repo%2Fother"), null);
   assert.equal(parseGitHubUrl("https://github.com/owner%ZZ/repo"), null);
@@ -77,8 +78,8 @@ test("malformed GitHub identifiers cannot delete outside the clone cache", async
   await mkdir(victim, { recursive: true });
   await writeFile(join(victim, "marker.txt"), "preserve", "utf8");
   await writeFile(
-    join(agentDir, "web-search.json"),
-    JSON.stringify({ githubClone: { clonePath: join(root, "cache") } }),
+    join(agentDir, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath: join(root, "cache") } } } }),
     "utf8",
   );
 
@@ -110,8 +111,8 @@ test(
     await mkdir(clonePath, { recursive: true });
     await writeFile(sibling, "preserve", "utf8");
     await writeFile(
-      join(agentDir, "web-search.json"),
-      JSON.stringify({ githubClone: { clonePath } }),
+      join(agentDir, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath } } } }),
       "utf8",
     );
     await writeFakeExecutable(binDir, "gh", "process.exit(1);");
@@ -140,7 +141,7 @@ test(
       encoding: "utf8",
       env: {
         ...process.env,
-        PATH: `${binDir}${delimiter}${process.env.PATH || ""}`,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
         PI_CODING_AGENT_DIR: agentDir,
       },
     });
@@ -166,8 +167,8 @@ test(
     await mkdir(outside, { recursive: true });
     await writeFile(join(outside, "marker.txt"), "preserve", "utf8");
     await writeFile(
-      join(agentDir, "web-search.json"),
-      JSON.stringify({ githubClone: { clonePath } }),
+      join(agentDir, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath } } } }),
       "utf8",
     );
     await writeFakeExecutable(binDir, "gh", "process.exit(1);");
@@ -186,7 +187,7 @@ test(
       encoding: "utf8",
       env: {
         ...process.env,
-        PATH: `${binDir}${delimiter}${process.env.PATH || ""}`,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
         PI_CODING_AGENT_DIR: agentDir,
       },
     });
@@ -202,8 +203,8 @@ test("normalizeClonePath expands ~ to HOME", async () => {
   const agentDir = join(root, "agent-dir");
   await mkdir(agentDir, { recursive: true });
   await writeFile(
-    join(agentDir, "web-search.json"),
-    JSON.stringify({ githubClone: { clonePath: "~/test-repos" } }),
+    join(agentDir, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath: "~/test-repos" } } } }),
     "utf8",
   );
 
@@ -231,8 +232,8 @@ test("normalizeClonePath expands $HOME and other env vars", async () => {
   const agentDir = join(root, "agent-dir");
   await mkdir(agentDir, { recursive: true });
   await writeFile(
-    join(agentDir, "web-search.json"),
-    JSON.stringify({ githubClone: { clonePath: "$HOME/my-repos" } }),
+    join(agentDir, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath: "$HOME/my-repos" } } } }),
     "utf8",
   );
 
@@ -257,8 +258,8 @@ test("normalizeClonePath handles absolute paths without expansion", async () => 
   const agentDir = join(root, "agent-dir");
   await mkdir(agentDir, { recursive: true });
   await writeFile(
-    join(agentDir, "web-search.json"),
-    JSON.stringify({ githubClone: { clonePath: "/tmp/my-repos" } }),
+    join(agentDir, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { githubClone: { clonePath: "/tmp/my-repos" } } } }),
     "utf8",
   );
 
@@ -290,8 +291,10 @@ test(
     await mkdir(agentDir, { recursive: true });
     await mkdir(binDir, { recursive: true });
     await writeFile(
-      join(agentDir, "web-search.json"),
-      JSON.stringify({ githubClone: { clonePath, cloneTimeoutSeconds: 1 } }),
+      join(agentDir, "settings.json"),
+      JSON.stringify({
+        chocoPi: { webSearch: { githubClone: { clonePath, cloneTimeoutSeconds: 1 } } },
+      }),
       "utf8",
     );
     await writeFakeExecutable(binDir, "gh", "process.exit(1);");
@@ -323,7 +326,7 @@ test(
       env: {
         ...process.env,
         CLONE_ENV_FILE: envFile,
-        PATH: `${binDir}${delimiter}${process.env.PATH || ""}`,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
         PI_CODING_AGENT_DIR: agentDir,
       },
     });
@@ -349,8 +352,12 @@ test(
     await mkdir(agentDir, { recursive: true });
     await mkdir(binDir, { recursive: true });
     await writeFile(
-      join(agentDir, "web-search.json"),
-      JSON.stringify({ githubClone: { clonePath: join(root, "repos"), cloneTimeoutSeconds: 0.5 } }),
+      join(agentDir, "settings.json"),
+      JSON.stringify({
+        chocoPi: {
+          webSearch: { githubClone: { clonePath: join(root, "repos"), cloneTimeoutSeconds: 0.5 } },
+        },
+      }),
       "utf8",
     );
     await writeFakeExecutable(binDir, "gh", "process.exit(1);");
@@ -365,7 +372,7 @@ test(
       env: {
         ...process.env,
         CLONE_PROCESS_PID_FILE: processPidFile,
-        PATH: `${binDir}${delimiter}${process.env.PATH || ""}`,
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
         PI_CODING_AGENT_DIR: agentDir,
       },
     });
@@ -384,7 +391,10 @@ test(
 
     assert.equal(status, 0, stderr);
     assert.equal(JSON.parse(stdout), null);
-    const { rootPid, helperPid } = JSON.parse(await readFile(processPidFile, "utf8"));
+    const { rootPid, helperPid } = decodeJson(
+      openObject({ rootPid: num(), helperPid: num() }),
+      await readFile(processPidFile, "utf8"),
+    );
     try {
       assert.equal(
         await waitForProcessExit(rootPid),
@@ -408,8 +418,8 @@ test("githubClone.enabled false skips GitHub clone/API specialization", async ()
   const agentDir = join(root, "agent-dir");
   await mkdir(agentDir, { recursive: true });
   await writeFile(
-    join(agentDir, "web-search.json"),
-    JSON.stringify({ githubClone: { enabled: false } }),
+    join(agentDir, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: { githubClone: { enabled: false } } } }),
     "utf8",
   );
 

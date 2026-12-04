@@ -1,4 +1,9 @@
-import type { RefreshModelsContext } from "@earendil-works/pi-ai";
+import type {
+  AnyModel,
+  ModelsPublication,
+  ModelsStoreEntry,
+  RefreshModelsContext,
+} from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import type { SyntheticApiModel } from "../../src/client/types";
 import {
@@ -11,61 +16,65 @@ import { createSyntheticRefreshModels } from "./refresh-models";
 
 const MODEL_STORE_TTL_MS = 4 * 60 * 60 * 1000;
 
-type WrittenModels = Array<{ models: unknown[]; checkedAt: number }>;
+type WrittenModels = Array<{ models: readonly unknown[]; checkedAt: number }>;
+
+interface CachedCatalog {
+  models: readonly unknown[];
+  checkedAt?: number;
+}
+
+interface LegacyStoreDouble {
+  read: () => Promise<CachedCatalog | undefined>;
+  write: (entry: ModelsStoreEntry) => Promise<void>;
+  delete: () => void;
+}
+
 type TestRefreshModelsContext = RefreshModelsContext & {
+  store: LegacyStoreDouble;
   getWritten: () => WrittenModels;
 };
 
-function createContext(
-  options: {
-    allowNetwork?: boolean;
-    force?: boolean;
-    credential?: { type: "api_key"; key: string };
-    store?: { models?: unknown[]; checkedAt?: number };
-  } = {},
-): TestRefreshModelsContext {
-  const written: WrittenModels = [];
+interface TestContextOptions {
+  allowNetwork?: boolean;
+  force?: boolean;
+  credential?: { type: "api_key"; key: string };
+  store?: { models?: readonly AnyModel[]; checkedAt?: number };
+  legacyStore?: CachedCatalog;
+}
 
-  // SAFETY: the mock supplies every RefreshModelsContext member used by the refresh implementation plus getWritten.
+function createContext(options: TestContextOptions = {}): TestRefreshModelsContext {
+  const written: WrittenModels = [];
+  const stored = options.store
+    ? { models: options.store.models ?? [], checkedAt: options.store.checkedAt }
+    : undefined;
   return {
     credential: options.credential,
     allowNetwork: options.allowNetwork ?? true,
     force: options.force ?? false,
     signal: new AbortController().signal,
-    stored: options.store
-      ? {
-          models: options.store.models ?? [],
-          checkedAt: options.store.checkedAt,
-        }
-      : undefined,
-    publish: vi.fn(async (publication) => {
+    stored,
+    publish: vi.fn((publication: ModelsPublication) => {
       if (publication.persist) {
         written.push({
           models: publication.persist.models,
           checkedAt: publication.persist.checkedAt ?? 0,
         });
       }
-      return true;
+      return Promise.resolve(true);
     }),
     store: {
-      read: vi.fn(async () =>
-        options.store
-          ? {
-              models: options.store.models ?? [],
-              checkedAt: options.store.checkedAt,
-            }
-          : undefined,
-      ),
-      write: vi.fn(async (entry) => {
+      read: vi.fn(() => Promise.resolve(stored ?? options.legacyStore)),
+      write: vi.fn((entry: ModelsStoreEntry) => {
         written.push({
           models: entry.models,
           checkedAt: entry.checkedAt ?? 0,
         });
+        return Promise.resolve();
       }),
       delete: vi.fn(),
     },
     getWritten: () => written,
-  } as TestRefreshModelsContext;
+  };
 }
 
 const apiModel: SyntheticApiModel = {
@@ -87,6 +96,12 @@ const apiModel: SyntheticApiModel = {
 };
 
 const storedModel = buildSyntheticProviderModelsFromApi([apiModel])[0];
+const storedCatalogModel: AnyModel = {
+  ...storedModel,
+  api: "openai-completions",
+  provider: "synthetic",
+  baseUrl: "https://api.synthetic.new/openai/v1",
+};
 
 describe("createSyntheticRefreshModels", () => {
   it("uses fresh cached models without calling fetch", async () => {
@@ -99,7 +114,7 @@ describe("createSyntheticRefreshModels", () => {
     );
     const ctx = createContext({
       store: {
-        models: [storedModel],
+        models: [storedCatalogModel],
         checkedAt: Date.now() - 1000,
       },
     });
@@ -120,7 +135,7 @@ describe("createSyntheticRefreshModels", () => {
     );
     const ctx = createContext({
       store: {
-        models: [storedModel],
+        models: [storedCatalogModel],
         checkedAt: Date.now() - MODEL_STORE_TTL_MS - 1000,
       },
     });
@@ -141,7 +156,7 @@ describe("createSyntheticRefreshModels", () => {
     const ctx = createContext({
       force: true,
       store: {
-        models: [storedModel],
+        models: [storedCatalogModel],
         checkedAt: Date.now() - 1000,
       },
     });
@@ -150,7 +165,9 @@ describe("createSyntheticRefreshModels", () => {
 
     expect(fetch).toHaveBeenCalledOnce();
   });
+});
 
+describe("createSyntheticRefreshModels persistence and fallbacks", () => {
   it("writes fetched models to the store", async () => {
     const fetch = vi.fn().mockResolvedValue([apiModel]);
     const refresh = createSyntheticRefreshModels(
@@ -178,7 +195,7 @@ describe("createSyntheticRefreshModels", () => {
     );
     const ctx = createContext({
       store: {
-        models: [storedModel],
+        models: [storedCatalogModel],
         checkedAt: Date.now() - MODEL_STORE_TTL_MS - 1000,
       },
     });
@@ -228,7 +245,7 @@ describe("createSyntheticRefreshModels", () => {
       buildSyntheticProviderModelsFromStore,
     );
     const ctx = createContext({
-      store: {
+      legacyStore: {
         models: [{ invalid: true }],
         checkedAt: Date.now() - 1000,
       },

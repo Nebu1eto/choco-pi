@@ -1,8 +1,11 @@
+import { arr, compile, nullable, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getAutofixCapability, hasEslintConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { createCwdCachedProbe, resolveToolCommand } from "./utils/runner-helpers.ts";
+import { toolAutofixFields } from "./utils/diagnostic-parsers.ts";
 
 const ESLINT_PROBE_BUDGET_MS = 5000;
 
@@ -25,19 +28,28 @@ function getEslintProbe(cmd: string) {
   return created;
 }
 
-interface EslintMessage {
-  ruleId: string | null;
-  severity: 1 | 2;
-  message: string;
-  line: number;
-  column: number;
-  fix?: unknown;
-}
-
-interface EslintFileResult {
-  filePath: string;
-  messages: EslintMessage[];
-}
+const EslintOutputSchema = arr(
+  obj(
+    {
+      filePath: str(),
+      messages: arr(
+        obj(
+          {
+            ruleId: opt(nullable(str())),
+            severity: oneOf([1, 2]),
+            message: str(),
+            line: opt(finiteNum()),
+            column: opt(finiteNum()),
+            fix: opt(unknown()),
+          },
+          { open: true },
+        ),
+      ),
+    },
+    { open: true },
+  ),
+);
+const isEslintOutput = compile(EslintOutputSchema).check;
 
 interface EslintParseResult {
   diagnostics: Diagnostic[];
@@ -46,7 +58,10 @@ interface EslintParseResult {
 
 function parseEslintJson(raw: string, filePath: string): EslintParseResult {
   try {
-    const results: EslintFileResult[] = JSON.parse(raw);
+    const results: unknown = JSON.parse(raw);
+    if (!isEslintOutput(results)) {
+      return { diagnostics: [], parseError: "unexpected ESLint JSON output shape" };
+    }
     const autofix = getAutofixCapability("eslint");
     const diagnostics: Diagnostic[] = [];
 
@@ -54,7 +69,7 @@ function parseEslintJson(raw: string, filePath: string): EslintParseResult {
       for (const msg of fileResult.messages) {
         const severity = msg.severity === 2 ? "error" : "warning";
         diagnostics.push({
-          id: `eslint:${msg.ruleId ?? "unknown"}:${msg.line}`,
+          id: `eslint:${msg.ruleId ?? "unknown"}:${String(msg.line)}`,
           message: msg.ruleId ? `${msg.ruleId}: ${msg.message}` : msg.message,
           filePath,
           line: msg.line ?? 1,
@@ -63,9 +78,7 @@ function parseEslintJson(raw: string, filePath: string): EslintParseResult {
           semantic: severity === "error" ? "blocking" : "warning",
           tool: "eslint",
           rule: msg.ruleId ?? undefined,
-          fixable: !!msg.fix,
-          autoFixAvailable: !!msg.fix && (autofix?.safePipelineAutofix ?? false),
-          fixKind: !!msg.fix && autofix?.fixKind !== "none" ? autofix?.fixKind : undefined,
+          ...toolAutofixFields(!!msg.fix, autofix),
         });
       }
     }

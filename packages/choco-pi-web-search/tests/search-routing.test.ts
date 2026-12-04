@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { arr, opt, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const moduleUrl = new URL("../gemini-search.ts", import.meta.url).href;
 const extensionUrl = new URL("../extension.ts", import.meta.url).href;
@@ -29,7 +31,11 @@ async function run(
   environment: Readonly<Record<string, string>> = {},
 ): Promise<ChildResult> {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-search-routing-"));
-  await writeFile(join(root, "web-search.json"), JSON.stringify(config), "utf8");
+  await writeFile(
+    join(root, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: config } }),
+    "utf8",
+  );
   const child = spawn(process.execPath, ["--input-type=module-typescript"], {
     env: {
       ...process.env,
@@ -58,7 +64,11 @@ async function run(
 
 async function runFixture(config: TestConfig, path: string): Promise<ChildResult> {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-search-routing-"));
-  await writeFile(join(root, "web-search.json"), JSON.stringify(config), "utf8");
+  await writeFile(
+    join(root, "settings.json"),
+    JSON.stringify({ chocoPi: { webSearch: config } }),
+    "utf8",
+  );
   const child = spawn(process.execPath, [path], {
     env: {
       ...process.env,
@@ -84,7 +94,7 @@ async function runFixture(config: TestConfig, path: string): Promise<ChildResult
 }
 
 test("search provider lists expose shared logical families", async () => {
-  const { SEARCH_PROVIDERS, RESOLVED_SEARCH_PROVIDERS } = await import(moduleUrl);
+  const { SEARCH_PROVIDERS, RESOLVED_SEARCH_PROVIDERS } = await import("../gemini-search.ts");
   assert.deepEqual(SEARCH_PROVIDERS, [
     "auto",
     "all",
@@ -108,7 +118,7 @@ test("search provider lists expose shared logical families", async () => {
 });
 
 test("selection normalization accepts shared values and rejects unknown values", async () => {
-  const { normalizeSearchProviderSelection } = await import(moduleUrl);
+  const { normalizeSearchProviderSelection } = await import("../gemini-search.ts");
   assert.equal(normalizeSearchProviderSelection(" KAGI "), "kagi");
   assert.equal(normalizeSearchProviderSelection("removed-provider"), "auto");
   assert.deepEqual(normalizeSearchProviderSelection(["openai", "exa"]), ["openai", "exa"]);
@@ -121,22 +131,22 @@ test("persisted provider aliases cannot both be present", async () => {
     conflictFixturePath,
   );
   assert.equal(child.status, 0, child.stderr);
-  const messages: string[] = JSON.parse(child.stdout);
+  const messages = decodeJson(arr(str()), child.stdout);
   assert.equal(messages.length, 6);
   for (const message of messages) {
     assert.match(message, /both searchProvider and provider are present/);
-    assert.match(message, /web-search\.json/);
+    assert.match(message, /chocoPi\.webSearch of .*settings\.json/);
   }
 });
 
 test("persisted provider rejects unknown strings", async () => {
   const child = await runFixture({ searchProvider: "gogle" }, conflictFixturePath);
   assert.equal(child.status, 0, child.stderr);
-  const messages: string[] = JSON.parse(child.stdout);
+  const messages = decodeJson(arr(str()), child.stdout);
   assert.equal(messages.length, 6);
   for (const message of messages) {
     assert.match(message, /Invalid provider.*gogle/);
-    assert.match(message, /web-search\.json/);
+    assert.match(message, /chocoPi\.webSearch of .*settings\.json/);
   }
 });
 
@@ -200,10 +210,21 @@ test("registered search schemas expose canonical logical providers and actions",
     `,
   );
   assert.equal(child.status, 0, child.stderr);
-  const output: {
-    schemas: Array<{ provider: { anyOf: Array<{ enum?: string[]; items?: { enum: string[] } }> } }>;
-    properties: string[];
-  } = JSON.parse(child.stdout.trim());
+  const output = decodeJson(
+    openObject({
+      schemas: arr(
+        openObject({
+          provider: openObject({
+            anyOf: arr(
+              openObject({ enum: opt(arr(str())), items: opt(openObject({ enum: arr(str()) })) }),
+            ),
+          }),
+        }),
+      ),
+      properties: arr(str()),
+    }),
+    child.stdout.trim(),
+  );
   const expected = ["auto", "all", "openai", "exa", "kagi", "synthetic", "brave", "google", "xai"];
   for (const schema of output.schemas) {
     assert.deepEqual(schema.provider.anyOf[0]?.enum, expected);
@@ -229,7 +250,7 @@ test("configured routing falls back from Kagi network failure to Exa", async () 
     { KAGI_API_KEY: "kagi-test", EXA_API_KEY: "exa-test" },
   );
   assert.equal(child.status, 0, child.stderr);
-  const result: { provider: string; answer: string } = JSON.parse(child.stdout.trim());
+  const result = decodeJson(openObject({ provider: str(), answer: str() }), child.stdout.trim());
   assert.equal(result.provider, "exa");
   assert.equal(result.answer, "Exa answer");
 });
@@ -279,13 +300,16 @@ test("configured routing accepts and routes to a registered custom family", asyn
     `,
   );
   assert.equal(child.status, 0, child.stderr);
-  const output: {
-    routing: { providers: string[]; fallbackOn: string[] };
-    queries: string[];
-    provider: string;
-    adapterId: string;
-    answer: string;
-  } = JSON.parse(child.stdout.trim());
+  const output = decodeJson(
+    openObject({
+      routing: openObject({ providers: arr(str()), fallbackOn: arr(str()) }),
+      queries: arr(str()),
+      provider: str(),
+      adapterId: str(),
+      answer: str(),
+    }),
+    child.stdout.trim(),
+  );
   assert.deepEqual(output.routing, { providers: ["searxng"], fallbackOn: ["transient"] });
   assert.deepEqual(output.queries, ["custom route"]);
   assert.equal(output.provider, "searxng");
@@ -302,7 +326,7 @@ test("conflicting configuration is never published to the process cache", async 
     conflictFixturePath,
   );
   assert.equal(child.status, 0, child.stderr);
-  const messages: string[] = JSON.parse(child.stdout);
+  const messages = decodeJson(arr(str()), child.stdout);
   assert.equal(messages.length, 6);
   for (const message of messages) assert.match(message, /Conflicting search configuration/);
 });

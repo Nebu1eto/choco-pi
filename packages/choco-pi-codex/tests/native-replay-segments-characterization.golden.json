@@ -1,0 +1,2758 @@
+{
+  "segment-exact Pi replay": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "Kept request.",
+            "timestamp": 3
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Kept reply."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 4
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Kept request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          }
+        ]
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "After compaction.",
+            "timestamp": 5
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Reply after compaction."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 6
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "segment-exact Pi replay with an extra trailing turn": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "Kept request.",
+            "timestamp": 3
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Kept reply."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 4
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Kept request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          }
+        ]
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "After compaction.",
+            "timestamp": 5
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Reply after compaction."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 6
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Queued steer."
+              }
+            ]
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Queued steer."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Queued steer."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "segment-exact Pi replay without a preamble": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [],
+      "trailingPreamble": [],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "Kept request.",
+            "timestamp": 3
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Kept reply."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 4
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Kept request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          }
+        ]
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "content": "After compaction.",
+            "timestamp": 5
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Reply after compaction."
+              }
+            ],
+            "api": "openai-responses",
+            "provider": "fixture-replay",
+            "model": "gpt-5.6-sol",
+            "usage": {
+              "input": 1,
+              "output": 1,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "totalTokens": 2,
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "total": 0
+              }
+            },
+            "stopReason": "stop",
+            "timestamp": 6
+          }
+        ],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_1"
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        }
+      ],
+      "replayInput": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_1"
+        }
+      ]
+    }
+  },
+  "exact Pi replay": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [],
+        "input": []
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Kept request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_2"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_4"
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "Pi replay with an extra trailing turn": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [],
+        "input": []
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Kept request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_2"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_4"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Queued steer."
+              }
+            ]
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Queued steer."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Queued steer."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Kept request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Queued steer."
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "edited kept turn replays leniently": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        }
+      ],
+      "preCompactionKeptWindow": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-2",
+            "parentId": "entry-1",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "Kept request.",
+              "timestamp": 3
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-3",
+            "parentId": "entry-2",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Kept reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 4
+            }
+          }
+        ],
+        "messages": [],
+        "input": []
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          }
+        ],
+        "messages": [],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Edited request."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Kept reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_2"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_4"
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Edited request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Edited request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Edited request."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Kept reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "unreplayable payload reports parity": {
+    "ok": false,
+    "reason": "expected-pi-replay-mismatch",
+    "parity": {
+      "actual": [
+        "input:developer",
+        "input:user[1]",
+        "input:user[1]",
+        "message:assistant",
+        "input:user[1]",
+        "message:assistant",
+        "string",
+        "input:system"
+      ],
+      "expected": [
+        "input:developer",
+        "input:user[1]",
+        "input:user[1]",
+        "message:assistant",
+        "input:user[1]",
+        "message:assistant",
+        "input:system"
+      ],
+      "mismatches": [
+        "index 6: expected input:system, got string",
+        "index 7: expected <missing>, got input:system"
+      ]
+    }
+  },
+  "newer compaction replays leniently": {
+    "ok": true,
+    "segments": {
+      "boundaryIndex": 4,
+      "firstKeptEntryIndex": 2,
+      "instructions": "Base instructions.",
+      "freshPreamble": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        }
+      ],
+      "trailingPreamble": [
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "compactionSummary": [],
+      "preCompactionKeptWindow": {
+        "entries": [],
+        "messages": [],
+        "input": []
+      },
+      "compactedWindow": [
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        }
+      ],
+      "postCompactionTail": {
+        "entries": [
+          {
+            "type": "message",
+            "id": "entry-5",
+            "parentId": "entry-4",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After compaction.",
+              "timestamp": 5
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-6",
+            "parentId": "entry-5",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Reply after compaction."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 6
+            }
+          },
+          {
+            "type": "compaction",
+            "id": "entry-7",
+            "parentId": "entry-6",
+            "timestamp": "<time>",
+            "summary": "[OpenAI native compaction checkpoint]",
+            "firstKeptEntryId": "entry-5",
+            "tokensBefore": 50000,
+            "details": {
+              "strategy": "openai-responses-compaction-v2",
+              "provider": "fixture-replay",
+              "api": "openai-responses",
+              "model": "gpt-5.6-sol",
+              "baseUrl": "https://replay.invalid/v1",
+              "compactedWindow": [
+                {
+                  "type": "compaction",
+                  "id": "cmp-0",
+                  "encrypted_content": "sealed"
+                }
+              ],
+              "createdAt": "2026-01-01T00:00:00.000Z"
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-8",
+            "parentId": "entry-7",
+            "timestamp": "<time>",
+            "message": {
+              "role": "user",
+              "content": "After the second compaction.",
+              "timestamp": 7
+            }
+          },
+          {
+            "type": "message",
+            "id": "entry-9",
+            "parentId": "entry-8",
+            "timestamp": "<time>",
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Second reply."
+                }
+              ],
+              "api": "openai-responses",
+              "provider": "fixture-replay",
+              "model": "gpt-5.6-sol",
+              "usage": {
+                "input": 1,
+                "output": 1,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 2,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0
+                }
+              },
+              "stopReason": "stop",
+              "timestamp": 8
+            }
+          }
+        ],
+        "messages": [],
+        "input": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Reply after compaction.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_2"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "After the second compaction."
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Second reply.",
+                "annotations": []
+              }
+            ],
+            "status": "completed",
+            "id": "msg_pi_4"
+          }
+        ]
+      },
+      "originalPiReplayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\n[OpenAI native compaction checkpoint]\n</summary>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After the second compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Second reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ],
+      "replayInput": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After the second compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Second reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    },
+    "rewrittenPayload": {
+      "model": "gpt-5.6-sol",
+      "instructions": "Base instructions.",
+      "input": [
+        {
+          "role": "developer",
+          "content": "Fresh developer rules."
+        },
+        {
+          "type": "compaction",
+          "id": "cmp-0",
+          "encrypted_content": "sealed"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Reply after compaction.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_2"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "After the second compaction."
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Second reply.",
+              "annotations": []
+            }
+          ],
+          "status": "completed",
+          "id": "msg_pi_4"
+        },
+        {
+          "role": "system",
+          "content": "Trailing system note."
+        }
+      ]
+    }
+  },
+  "newer compaction with an unreplayable payload": {
+    "ok": false,
+    "reason": "unexpected-compaction-after-boundary"
+  },
+  "compaction outside the branch": {
+    "ok": false,
+    "reason": "compaction-boundary-not-found"
+  },
+  "first kept entry after the boundary": {
+    "ok": false,
+    "reason": "first-kept-entry-not-found"
+  },
+  "non-string instructions": {
+    "ok": false,
+    "reason": "unsupported-instructions"
+  },
+  "compacted window with a non-record item": {
+    "ok": false,
+    "reason": "invalid-compacted-window"
+  }
+}

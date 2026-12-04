@@ -11,7 +11,8 @@ const input = (event: HookInput["hook_event_name"], extra = {}): HookInput => ({
   ...extra,
 });
 const source = (hooks: HookSource["hooks"]): HookSource => ({ id: "test", kind: "project", hooks });
-const command = async (): Promise<RawExecution> => ({ exitCode: 0, stdout: "", stderr: "" });
+const command = (): Promise<RawExecution> =>
+  Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
 
 test("PreToolUse applies restrictive decision precedence and updated input", async () => {
   const engine = new HookEngine(
@@ -29,18 +30,19 @@ test("PreToolUse applies restrictive decision precedence and updated input", asy
       }),
     ],
     {
-      command: async (hook) => ({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: "PreToolUse",
-            permissionDecision: hook.command,
-            permissionDecisionReason: hook.command,
-            updatedInput: { command: "safe" },
-          },
+      command: (hook) =>
+        Promise.resolve({
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: hook.command,
+              permissionDecisionReason: hook.command,
+              updatedInput: { command: "safe" },
+            },
+          }),
         }),
-      }),
     },
   );
   const result = await engine.run(
@@ -58,7 +60,7 @@ test("exit code 2 blocks only events that support blocking", async () => {
     Notification: [{ hooks: [{ type: "command" as const, command: "x" }] }],
   };
   const engine = new HookEngine([source(hooks)], {
-    command: async () => ({ exitCode: 2, stdout: "", stderr: "no" }),
+    command: () => Promise.resolve({ exitCode: 2, stdout: "", stderr: "no" }),
   });
   assert.equal((await engine.run(input("PreToolUse", { tool_name: "Bash" }))).blocked, true);
   assert.equal(
@@ -83,13 +85,14 @@ test("additional context from every matching hook is retained", async () => {
       }),
     ],
     {
-      command: async (hook) => ({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: hook.command },
+      command: (hook) =>
+        Promise.resolve({
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: hook.command },
+          }),
         }),
-      }),
     },
   );
   const result = await engine.run(input("PostToolUse", { tool_name: "Write" }));
@@ -132,14 +135,15 @@ test("prompt hooks translate ok false into event blocking", async () => {
   const engine = new HookEngine(
     [source({ Stop: [{ hooks: [{ type: "prompt", prompt: "check $ARGUMENTS" }] }] })],
     {
-      model: async (hook) => ({
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({
-          ok: false,
-          reason: hook.prompt.includes('"session_id":"s"') ? "unfinished" : "bad",
+      model: (hook) =>
+        Promise.resolve({
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            ok: false,
+            reason: hook.prompt.includes('"session_id":"s"') ? "unfinished" : "bad",
+          }),
         }),
-      }),
     },
   );
   const result = await engine.run(input("Stop"));
@@ -175,7 +179,7 @@ test("asyncRewake delivers the completed hook decision after the foreground cont
       }),
     ],
     {
-      command: async () => ({ exitCode: 2, stdout: "", stderr: "wake" }),
+      command: () => Promise.resolve({ exitCode: 2, stdout: "", stderr: "wake" }),
       onAsyncResult: (_input, result, shouldRewake) => {
         delivered = result.blocked;
         rewake = shouldRewake;
@@ -202,9 +206,9 @@ test("ignores permission hooks while supporting elicitation and worktree outputs
       }),
     ],
     {
-      command: async (hook) => {
+      command: (hook) => {
         if (hook.command === "permission")
-          return {
+          return Promise.resolve({
             exitCode: 0,
             stderr: "",
             stdout: JSON.stringify({
@@ -213,17 +217,17 @@ test("ignores permission hooks while supporting elicitation and worktree outputs
                 decision: { behavior: "deny", message: "policy" },
               },
             }),
-          };
+          });
         if (hook.command === "retry")
-          return {
+          return Promise.resolve({
             exitCode: 0,
             stderr: "",
             stdout: JSON.stringify({
               hookSpecificOutput: { hookEventName: "PermissionDenied", retry: true },
             }),
-          };
+          });
         if (hook.command === "elicitation")
-          return {
+          return Promise.resolve({
             exitCode: 0,
             stderr: "",
             stdout: JSON.stringify({
@@ -233,8 +237,8 @@ test("ignores permission hooks while supporting elicitation and worktree outputs
                 content: { answer: "yes" },
               },
             }),
-          };
-        return { exitCode: 0, stderr: "", stdout: "log\n/tmp/worktree\n" };
+          });
+        return Promise.resolve({ exitCode: 0, stderr: "", stdout: "log\n/tmp/worktree\n" });
       },
     },
   );
@@ -278,10 +282,10 @@ test("global HTTP URL and environment allowlists constrain every source", async 
     ],
   });
   const engine = new HookEngine([policy, project], {
-    http: async (hook) => {
+    http: (hook) => {
       calls++;
       assert.deepEqual(hook.allowedEnvVars, ["TOKEN"]);
-      return { exitCode: 0, stdout: "{}", stderr: "" };
+      return Promise.resolve({ exitCode: 0, stdout: "{}", stderr: "" });
     },
   });
   await engine.run(input("Stop"));

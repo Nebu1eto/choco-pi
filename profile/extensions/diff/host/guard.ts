@@ -1,5 +1,6 @@
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import type {
   HostCallbacks,
@@ -11,7 +12,7 @@ import type {
 export type FailureKind = "render" | "input";
 
 export function failureText(error: RuntimeValue): string {
-  const raw = error instanceof Error ? error.message : String(error);
+  const raw = errorMessage(error);
   const first = raw.split(/\r?\n/u)[0] ?? "";
   return sanitizeTerminalText(first.trim() || "unknown error");
 }
@@ -52,7 +53,7 @@ export function guardSurface(surface: PaneSurface, callbacks: HostCallbacks): Gu
   }
 
   function renderFailed(error: RuntimeValue): void {
-    if (!renderFailure) renderFailure = { error };
+    renderFailure ??= { error };
     if (reported) return;
     reported = true;
     report("render", error);

@@ -20,7 +20,8 @@ import {
   EARLY_UNBLOCK_GRACE_MS,
   readEnvAuxGraceMs,
 } from "./service-tunables.ts";
-import type { LSPDiagnosticsHealth, LSPDiagnosticsMode } from "./service-types.ts";
+import type { LSPDiagnosticsHealth, LSPDiagnosticsMode, SpawnedServer } from "./service-types.ts";
+import type { LSPDiagnostic } from "./client.ts";
 
 export function mergeLspDiagnostics(
   diagnostics: import("./client.ts").LSPDiagnostic[],
@@ -62,191 +63,219 @@ export function getLastKnownDiagnostics(
   return core.lastKnownDiagnostics.get(normalizedKey);
 }
 
-export async function getDiagnostics(
+type PerServerEntry = {
+  serverId: string;
+  launchVariant?: "classic" | "native-ts7";
+  waitMs: number;
+  diagnosticCount: number;
+  diagnostics: LSPDiagnostic[];
+};
+
+function recordDestroyedHealth(
   core: LSPServiceInternals,
+  normalizedPath: string,
   filePath: string,
-  diagnosticsMode: LSPDiagnosticsMode = "full",
-): Promise<import("./client.ts").LSPDiagnostic[]> {
-  const normalizedPath = normalizeMapKey(filePath);
-  if (checkDestroyed(core)) {
-    core.lastDiagnosticsHealth.set(normalizedPath, {
-      health: "destroyed",
-      failureKind: "destroyed",
-      serverCountAttempted: 0,
-      serverCountReady: 0,
-      candidateServerIds: getServersForFileWithConfig(filePath).map((s) => s.id),
-      mergedCount: 0,
-      dedupDroppedCount: 0,
-      checkedAt: new Date().toISOString(),
-    });
-    return [];
-  }
-  const startedAt = Date.now();
-  const candidateServerIds = getServersForFileWithConfig(filePath).map((s) => s.id);
-  const { clients: spawned, serverCountAttempted } = await core.service.getClientsForFile(filePath);
-  if (spawned.length === 0) {
-    const stale = core.lastKnownDiagnostics.get(normalizedPath);
-    const failureKind = stale?.length ? "no_clients_stale" : "no_clients";
-    core.lastDiagnosticsHealth.set(normalizedPath, {
-      health: failureKind,
-      failureKind,
+): void {
+  core.lastDiagnosticsHealth.set(normalizedPath, {
+    health: "destroyed",
+    failureKind: "destroyed",
+    serverCountAttempted: 0,
+    serverCountReady: 0,
+    candidateServerIds: getServersForFileWithConfig(filePath).map((s) => s.id),
+    mergedCount: 0,
+    dedupDroppedCount: 0,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
+interface AggregateContext {
+  core: LSPServiceInternals;
+  normalizedPath: string;
+  startedAt: number;
+  serverCountAttempted: number;
+  candidateServerIds: string[];
+}
+
+function staleDiagnosticsWithoutClients(ctx: AggregateContext): LSPDiagnostic[] {
+  const stale = ctx.core.lastKnownDiagnostics.get(ctx.normalizedPath);
+  const failureKind = stale?.length ? "no_clients_stale" : "no_clients";
+  const { serverCountAttempted } = ctx;
+  ctx.core.lastDiagnosticsHealth.set(ctx.normalizedPath, {
+    health: failureKind,
+    failureKind,
+    serverCountAttempted,
+    serverCountReady: 0,
+    candidateServerIds: ctx.candidateServerIds,
+    mergedCount: stale?.length ?? 0,
+    dedupDroppedCount: 0,
+    checkedAt: new Date().toISOString(),
+  });
+  logLatency({
+    type: "phase",
+    phase: "lsp_diagnostics_aggregate",
+    filePath: ctx.normalizedPath,
+    durationMs: Date.now() - ctx.startedAt,
+    metadata: {
       serverCountAttempted,
       serverCountReady: 0,
-      candidateServerIds,
       mergedCount: stale?.length ?? 0,
       dedupDroppedCount: 0,
-      checkedAt: new Date().toISOString(),
-    });
-    logLatency({
-      type: "phase",
-      phase: "lsp_diagnostics_aggregate",
-      filePath: normalizedPath,
-      durationMs: Date.now() - startedAt,
-      metadata: {
-        serverCountAttempted,
-        serverCountReady: 0,
-        mergedCount: stale?.length ?? 0,
-        dedupDroppedCount: 0,
-        failureKind,
-        health: failureKind,
-        servers: [],
-      },
-    });
-    return stale ?? [];
+      failureKind,
+      health: failureKind,
+      servers: [],
+    },
+  });
+  return stale ?? [];
+}
+
+async function waitForServerDiagnostics(
+  entry: SpawnedServer,
+  filePath: string,
+): Promise<PerServerEntry> {
+  const waitStart = Date.now();
+  const launchVariant = entry.client.getLaunchVariant?.();
+  const strategy = getStrategy(entry.info.id, launchVariant);
+  await entry.client.waitForDiagnostics(filePath, strategy.aggregateWaitMs);
+  let diagnostics = entry.client.getDiagnostics(filePath);
+  const firstWaitMs = Date.now() - waitStart;
+  if (
+    strategy.expectSemanticSecondPush &&
+    diagnostics.length === 0 &&
+    firstWaitMs < DIAGNOSTICS_SEMANTIC_SETTLE_THRESHOLD_MS
+  ) {
+    await entry.client.waitForDiagnostics(filePath, DIAGNOSTICS_SEMANTIC_SETTLE_WAIT_MS);
+    diagnostics = entry.client.getDiagnostics(filePath);
   }
-
-  type PerServerEntry = {
-    serverId: string;
-    launchVariant?: "classic" | "native-ts7";
-    waitMs: number;
-    diagnosticCount: number;
-    diagnostics: import("./client.ts").LSPDiagnostic[];
+  return {
+    serverId: entry.info.id,
+    launchVariant,
+    waitMs: Date.now() - waitStart,
+    diagnosticCount: diagnostics.length,
+    diagnostics,
   };
+}
 
-  const clientWaits: Promise<PerServerEntry>[] = spawned.map(async (entry) => {
-    const waitStart = Date.now();
-    const launchVariant = entry.client.getLaunchVariant?.();
-    const strategy = getStrategy(entry.info.id, launchVariant);
-    await entry.client.waitForDiagnostics(filePath, strategy.aggregateWaitMs);
-    let diagnostics = entry.client.getDiagnostics(filePath);
-    const firstWaitMs = Date.now() - waitStart;
-    if (
-      strategy.expectSemanticSecondPush &&
-      diagnostics.length === 0 &&
-      firstWaitMs < DIAGNOSTICS_SEMANTIC_SETTLE_THRESHOLD_MS
-    ) {
-      await entry.client.waitForDiagnostics(filePath, DIAGNOSTICS_SEMANTIC_SETTLE_WAIT_MS);
-      diagnostics = entry.client.getDiagnostics(filePath);
-    }
-    return {
-      serverId: entry.info.id,
-      launchVariant,
-      waitMs: Date.now() - waitStart,
-      diagnosticCount: diagnostics.length,
-      diagnostics,
-    };
-  });
+function aggregateWaitMsFor(entry: SpawnedServer): number {
+  return getStrategy(entry.info.id, entry.client.getLaunchVariant?.()).aggregateWaitMs;
+}
 
-  const graceMs = diagnosticsMode === "document" ? 0 : EARLY_UNBLOCK_GRACE_MS;
+function unansweredServerEntry(entry: SpawnedServer): PerServerEntry {
+  return {
+    serverId: entry.info.id,
+    launchVariant: entry.client.getLaunchVariant?.(),
+    waitMs: aggregateWaitMsFor(entry),
+    diagnosticCount: 0,
+    diagnostics: [],
+  };
+}
 
-  const diagDescriptors: PromiseDescriptor[] = spawned.map((entry) => {
-    if (entry.info.role !== "auxiliary") return { role: "primary" };
-    const strategy = getStrategy(entry.info.id, entry.client.getLaunchVariant?.());
-    return { role: "auxiliary", budgetMs: strategy.aggregateWaitMs };
-  });
-
-  const perServer = await raceToCompletion(
-    clientWaits,
+async function collectPerServerDiagnostics(
+  spawned: SpawnedServer[],
+  filePath: string,
+  diagnosticsMode: LSPDiagnosticsMode,
+): Promise<{ perServer: PerServerEntry[]; earlyUnblockedCount: number }> {
+  const diagDescriptors: PromiseDescriptor[] = spawned.map((entry) =>
+    entry.info.role !== "auxiliary"
+      ? { role: "primary" }
+      : { role: "auxiliary", budgetMs: aggregateWaitMsFor(entry) },
+  );
+  const answered = await raceToCompletion(
+    spawned.map((entry) => waitForServerDiagnostics(entry, filePath)),
     (results) =>
       results.some(
         (r) => r.diagnosticCount > 0 || getStrategy(r.serverId, r.launchVariant).seedFirstPush,
       ),
     {
-      timeoutMs: Math.max(
-        ...spawned.map(
-          (entry) => getStrategy(entry.info.id, entry.client.getLaunchVariant?.()).aggregateWaitMs,
-        ),
-      ),
-      graceMs,
+      timeoutMs: Math.max(...spawned.map(aggregateWaitMsFor)),
+      graceMs: diagnosticsMode === "document" ? 0 : EARLY_UNBLOCK_GRACE_MS,
       descriptors: diagDescriptors,
       auxGraceMs: readEnvAuxGraceMs() ?? 2000,
     },
   );
+  return {
+    perServer: spawned.map(
+      (entry) => answered.find((r) => r.serverId === entry.info.id) ?? unansweredServerEntry(entry),
+    ),
+    earlyUnblockedCount: spawned.length - answered.length,
+  };
+}
 
-  const earlyUnblockedCount = spawned.length - perServer.length;
-  const perServerFull: PerServerEntry[] = spawned.map((entry) => {
-    const found = perServer.find((r) => r.serverId === entry.info.id);
-    return (
-      found ?? {
-        serverId: entry.info.id,
-        launchVariant: entry.client.getLaunchVariant?.(),
-        waitMs: getStrategy(entry.info.id, entry.client.getLaunchVariant?.()).aggregateWaitMs,
-        diagnosticCount: 0,
-        diagnostics: [],
-      }
-    );
-  });
-
-  const merged: import("./client.ts").LSPDiagnostic[] = [];
-  const seen = new Set<string>();
-  for (const entry of perServerFull) {
-    for (const diagnostic of entry.diagnostics) {
-      const key = [
-        diagnostic.range.start.line,
-        diagnostic.range.start.character,
-        diagnostic.message,
-      ].join(":");
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(diagnostic);
-    }
-  }
-
-  const rawCount = perServerFull.reduce((sum, entry) => sum + entry.diagnosticCount, 0);
-  const serversWithDiagnostics = perServerFull.filter((entry) => entry.diagnosticCount > 0).length;
+function recordAggregateOutcome(
+  ctx: AggregateContext,
+  perServer: PerServerEntry[],
+  merged: LSPDiagnostic[],
+  details: { earlyUnblockedCount: number; diagnosticsMode: LSPDiagnosticsMode },
+): void {
+  const rawCount = perServer.reduce((sum, entry) => sum + entry.diagnosticCount, 0);
   const failureKind = merged.length === 0 ? "ok_empty" : "success";
-
-  core.lastDiagnosticsHealth.set(normalizedPath, {
-    health: failureKind === "success" ? "ok" : "ok_empty",
+  const health = failureKind === "success" ? "ok" : "ok_empty";
+  const { serverCountAttempted } = ctx;
+  ctx.core.lastDiagnosticsHealth.set(ctx.normalizedPath, {
+    health,
     failureKind,
     serverCountAttempted,
-    serverCountReady: perServerFull.length,
-    candidateServerIds,
+    serverCountReady: perServer.length,
+    candidateServerIds: ctx.candidateServerIds,
     mergedCount: merged.length,
     dedupDroppedCount: rawCount - merged.length,
     checkedAt: new Date().toISOString(),
   });
-
   logLatency({
     type: "phase",
     phase: "lsp_diagnostics_aggregate",
-    filePath: normalizedPath,
-    durationMs: Date.now() - startedAt,
+    filePath: ctx.normalizedPath,
+    durationMs: Date.now() - ctx.startedAt,
     metadata: {
       serverCountAttempted,
-      serverCountReady: perServerFull.length,
-      serverCountWithDiagnostics: serversWithDiagnostics,
+      serverCountReady: perServer.length,
+      serverCountWithDiagnostics: perServer.filter((entry) => entry.diagnosticCount > 0).length,
       mergedCount: merged.length,
       dedupDroppedCount: rawCount - merged.length,
-      earlyUnblockedCount,
-      diagnosticsMode,
+      earlyUnblockedCount: details.earlyUnblockedCount,
+      diagnosticsMode: details.diagnosticsMode,
       failureKind,
-      health: failureKind === "success" ? "ok" : "ok_empty",
-      servers: perServerFull.map((entry) => ({
+      health,
+      servers: perServer.map((entry) => ({
         id: entry.serverId,
         waitMs: entry.waitMs,
         diagnosticCount: entry.diagnosticCount,
       })),
     },
   });
+}
 
-  if (merged.length > 0) {
-    core.lastKnownDiagnostics.set(normalizedPath, merged);
-  } else {
-    core.lastKnownDiagnostics.delete(normalizedPath);
+export async function getDiagnostics(
+  core: LSPServiceInternals,
+  filePath: string,
+  diagnosticsMode: LSPDiagnosticsMode = "full",
+): Promise<LSPDiagnostic[]> {
+  const normalizedPath = normalizeMapKey(filePath);
+  if (checkDestroyed(core)) {
+    recordDestroyedHealth(core, normalizedPath, filePath);
+    return [];
   }
-  core.lastKnownContentHash.delete(normalizedPath);
+  const startedAt = Date.now();
+  const candidateServerIds = getServersForFileWithConfig(filePath).map((s) => s.id);
+  const { clients: spawned, serverCountAttempted } = await core.service.getClientsForFile(filePath);
+  const ctx: AggregateContext = {
+    core,
+    normalizedPath,
+    startedAt,
+    serverCountAttempted,
+    candidateServerIds,
+  };
+  if (spawned.length === 0) return staleDiagnosticsWithoutClients(ctx);
 
+  const { perServer, earlyUnblockedCount } = await collectPerServerDiagnostics(
+    spawned,
+    filePath,
+    diagnosticsMode,
+  );
+  const merged = mergeLspDiagnostics(perServer.flatMap((entry) => entry.diagnostics));
+  recordAggregateOutcome(ctx, perServer, merged, { earlyUnblockedCount, diagnosticsMode });
+  if (merged.length > 0) core.lastKnownDiagnostics.set(normalizedPath, merged);
+  else core.lastKnownDiagnostics.delete(normalizedPath);
+  core.lastKnownContentHash.delete(normalizedPath);
   return merged;
 }
 

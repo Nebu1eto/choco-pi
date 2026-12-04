@@ -11,7 +11,8 @@ import { promisify } from "node:util";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import { compile, obj, str } from "@earendil-works/pi-schema";
 
-import { isJsonRecord, type JsonRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
+import { isString } from "../profile/extensions/lib/runtime-values.ts";
 import { fuzzyFileMentionsEnabled } from "../profile/extensions/prompt-editor.ts";
 import { DEFAULT_PROFILE_ENABLED_MODELS, installProfile } from "../scripts/install-profile.ts";
 import {
@@ -21,6 +22,7 @@ import {
   seedStatePath,
   type SettingsSeed,
 } from "../scripts/standalone/settings-seed.ts";
+import { runWhileSettingsLocked } from "./helpers/settings-lock-contention.ts";
 
 const runFile = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -47,13 +49,13 @@ async function scratch(t: test.TestContext): Promise<string> {
   return directory;
 }
 
-async function readJson(file: string): Promise<JsonRecord> {
-  const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
-  assert.ok(isJsonRecord(parsed), `${file} holds a JSON object`);
+async function readJson(file: string): Promise<JsonObject> {
+  const parsed = jsonObjectOf(parseJsonValue(await readFile(file, "utf8")));
+  assert.ok(parsed, `${file} holds a JSON object`);
   return parsed;
 }
 
-async function agentDirectory(directory: string, settings: JsonRecord) {
+async function agentDirectory(directory: string, settings: JsonObject) {
   const agentDir = path.join(directory, "agent");
   await mkdir(agentDir, { recursive: true });
   await writeFile(path.join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
@@ -61,6 +63,30 @@ async function agentDirectory(directory: string, settings: JsonRecord) {
 }
 
 const INSTALLED = { packages: ["/app/packages/choco-pi-ui"], skills: ["/app/profile/skills"] };
+
+const SETTINGS_SEED_MODULE = new URL("../scripts/standalone/settings-seed.ts", import.meta.url);
+
+test("a seeded key Pi sets under the lock while the seed waits keeps Pi's value", async (t) => {
+  const seed = await readSettingsSeed();
+  const agentDir = await agentDirectory(await scratch(t), INSTALLED);
+  const settingsPath = path.join(agentDir, "settings.json");
+  const result = await runWhileSettingsLocked(
+    agentDir,
+    { module: SETTINGS_SEED_MODULE, exportName: "applySettingsSeed", args: [agentDir, seed] },
+    async () => {
+      const current = await readJson(settingsPath);
+      await writeFile(settingsPath, `${JSON.stringify({ ...current, theme: "written-by-pi" })}\n`);
+    },
+  );
+  const settings = await readJson(settingsPath);
+  assert.equal(settings.theme, "written-by-pi");
+  for (const [key, entry] of Object.entries(seed.settings)) {
+    if (key !== "theme") assert.deepEqual(settings[key], entry?.value, key);
+  }
+  const added = jsonObjectOf(result)?.added;
+  assert.ok(Array.isArray(added));
+  assert.ok(!added.includes("theme"), "the seed reports only the keys it added");
+});
 
 async function stopBridges(home: string): Promise<string> {
   const pattern = `${home}/Applications/pi-computer-use.app/Contents/MacOS/bridge serve`;
@@ -92,9 +118,9 @@ test("the shipped seed validates, and every seeded value is accepted by its read
     path.join(ROOT, "profile", "standalone", "settings.seed.json"),
     "utf8",
   );
-  const shipped: unknown = JSON.parse(text);
-  assert.ok(isJsonRecord(shipped));
-  const withSettings = (settings: JsonRecord) => JSON.stringify({ ...shipped, settings });
+  const shipped = jsonObjectOf(parseJsonValue(text));
+  assert.ok(shipped);
+  const withSettings = (settings: JsonObject) => JSON.stringify({ ...shipped, settings });
   for (const [label, settings] of [
     ["unknown key", { ...seed.settings, defaultModel: { since: 1, value: "x" } }],
     ["invalid value", { ...seed.settings, cacheWarming: { since: 1, value: "always" } }],
@@ -125,9 +151,11 @@ test("the shipped seed validates, and every seeded value is accepted by its read
   }
   assert.equal(fuzzyFileMentionsEnabled(agentDir), true, "choco-pi reads fuzzyFileMentions");
   assert.equal(fuzzyFileMentionsEnabled(path.join(directory, "empty")), false);
+  const themeName = values.theme;
+  assert.ok(isString(themeName));
   const theme: unknown = JSON.parse(
     await readFile(
-      path.join(ROOT, "packages", "choco-pi-ui", "themes", `${values.theme}.json`),
+      path.join(ROOT, "packages", "choco-pi-ui", "themes", `${themeName}.json`),
       "utf8",
     ),
   );
@@ -330,10 +358,20 @@ test("a fresh standalone setup prints next steps once and starts in RPC mode wit
     runFile(LAUNCHER, ["self", "setup"], { cwd: project, env: environment, timeout: 60_000 });
   const first = await setup();
   assert.match(first.stdout, /^seeded: theme, /m);
+  assert.match(first.stdout, /^seeded: .*settings\.json -> chocoPi\.codex$/m);
+  assert.match(first.stdout, /^seeded: .*settings\.json -> chocoPi\.ui$/m);
   assert.match(first.stdout, /^ {2}\/login .*only in .*home\/agent\/auth\.json\)$/m);
   assert.match(first.stdout, /^ {2}\/preferences /m);
   const settingsPath = path.join(home, "agent", "settings.json");
   const settings = await readFile(settingsPath, "utf8");
+  const chocoPi = jsonObjectOf((await readJson(settingsPath)).chocoPi);
+  assert.ok(
+    jsonObjectOf(chocoPi?.codex) && jsonObjectOf(chocoPi?.ui),
+    "setup seeds the codex and ui sections",
+  );
+  for (const legacy of ["choco-pi-codex.json", "choco-pi-ui.json"]) {
+    await assert.rejects(readFile(path.join(home, "agent", legacy)), { code: "ENOENT" }, legacy);
+  }
   const second = await setup();
   assert.doesNotMatch(second.stdout, /seeded:|Next steps/);
   assert.equal(await readFile(settingsPath, "utf8"), settings, "a second setup adds nothing");

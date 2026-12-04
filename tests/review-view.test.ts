@@ -11,15 +11,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import {
   stripTerminalSequences,
   visibleWidth,
   type Component,
+  type OverlayHandle,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import { parseGitDiff } from "../profile/extensions/lib/changes/patch.ts";
 import { buildCommentAnchor } from "../profile/extensions/review/core/anchor.ts";
 import { hunkWithExpandedContext } from "../profile/extensions/review/core/expand.ts";
@@ -59,7 +59,10 @@ import {
   type OpenReviewViewOptions,
   type ReviewViewHost,
 } from "../profile/extensions/review/ui/review-view.ts";
-import { type ZentuiLoader } from "../profile/extensions/review/ui/zentui-frame.ts";
+import type { ZentuiLoader, ZentuiModules } from "../profile/extensions/review/ui/zentui-frame.ts";
+import { StubTheme } from "./review-safety-fakes.ts";
+import { makeTerminal, makeTui, PlainTheme } from "./helpers/host-fixtures.ts";
+import { mountingCustom } from "./test-fixtures.ts";
 import {
   REVIEW_KEYS,
   REVIEW_ONLY_KEYS,
@@ -170,97 +173,61 @@ function record(reviewedHunkIds: string[] = []): ReviewRecord {
   };
 }
 
-// SAFETY: The fixture supplies every host member exercised by this test.
-const PLAIN_THEME = {
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-} as Theme;
+const PLAIN_THEME = new StubTheme();
 
 const STORE: ReviewStore = {
-  load: async () => undefined,
+  load: () => Promise.resolve(undefined),
   save: async () => {},
-  list: async () => [],
+  list: () => Promise.resolve([]),
 };
 
 type MountedReview = {
   component: Component;
+  press(...keys: string[]): void;
+  screen(width: number): string;
   notifications: string[];
   renders: { count: number };
   savedRecords: ReviewRecord[];
   close(): Promise<void>;
 };
 
-async function mountReview(
-  options: {
-    terminalRows?: number;
-    model?: DiffModel;
-    assessments?: DiffAssessment;
-    record?: ReviewRecord;
-    config?: ResolvedReviewConfig;
-    createReviewChat?: (options: ReviewChatOptions) => ReviewChat;
-    chatModel?: string;
-    chatThinkingLevel?: string;
-    listChatModels?: () => Promise<string[]>;
-    execRunner?: ExecRunner;
-    spawnEditor?: SpawnEditor;
-    pullRequest?: PullRequestMetadata;
-    now?: () => string;
-    theme?: Theme;
-    styler?: DiffStyler;
-    createCommentId?: () => string;
-    zentuiLoader?: ZentuiLoader;
-    reviewRoot?: string;
-    reload?: () => Promise<DiffModel>;
-    loadFindings?: OpenReviewViewOptions["loadFindings"];
-    input?: ReviewViewHost["input"];
-    copyText?: (text: string) => Promise<void>;
-  } = {},
-): Promise<MountedReview> {
-  let component: Component | undefined;
-  let resolveResult: ((value: RuntimeValue) => void) | undefined;
-  let ready!: () => void;
-  const readyPromise = new Promise<void>((resolveReady) => {
-    ready = resolveReady;
-  });
-  const resultPromise = new Promise<unknown>((resolve) => {
-    resolveResult = resolve;
-  });
-  const notifications: string[] = [];
-  const renders = { count: 0 };
-  const savedRecords: ReviewRecord[] = [];
-  const custom: ReviewViewHost["custom"] = async (factory) => {
-    component = await factory(
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {
-        terminal: { rows: options.terminalRows ?? 16 },
-        requestRender: () => {
-          renders.count += 1;
-        },
-        stop: () => {},
-        start: () => {},
-      } as never,
-      options.theme ?? PLAIN_THEME,
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {} as never,
-      (value) => resolveResult?.(value),
-    );
-    ready();
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    return (await resultPromise) as never;
-  };
-  const host: ReviewViewHost = {
-    custom,
-    input: options.input ?? (async () => undefined),
-    notify: (message) => notifications.push(message),
-    select: async () => undefined,
-    setEditorText: () => {},
-  };
-  const completion = openReviewView({
+type MountReviewOptions = {
+  terminalRows?: number;
+  model?: DiffModel;
+  assessments?: DiffAssessment;
+  record?: ReviewRecord;
+  config?: ResolvedReviewConfig;
+  createReviewChat?: (options: ReviewChatOptions) => ReviewChat;
+  chatModel?: string;
+  chatThinkingLevel?: string;
+  listChatModels?: () => Promise<string[]>;
+  execRunner?: ExecRunner;
+  spawnEditor?: SpawnEditor;
+  pullRequest?: PullRequestMetadata;
+  now?: () => string;
+  theme?: Theme;
+  styler?: DiffStyler;
+  createCommentId?: () => string;
+  zentuiLoader?: ZentuiLoader;
+  reviewRoot?: string;
+  reload?: () => Promise<DiffModel>;
+  loadFindings?: OpenReviewViewOptions["loadFindings"];
+  input?: ReviewViewHost["input"];
+  copyText?: (text: string) => Promise<void>;
+};
+
+function mountedViewOptions(
+  options: MountReviewOptions,
+  host: ReviewViewHost,
+  savedRecords: ReviewRecord[],
+): OpenReviewViewOptions {
+  return {
     host,
     store: {
       ...STORE,
-      save: async (saved) => {
+      save: (saved) => {
         savedRecords.push(structuredClone(saved));
+        return Promise.resolve();
       },
     },
     styler: options.styler ?? {
@@ -289,14 +256,54 @@ async function mountReview(
     ...propertiesWhen(options.reload, () => ({ reload: options.reload })),
     ...propertiesWhen(options.loadFindings, () => ({ loadFindings: options.loadFindings })),
     ...propertiesWhen(options.copyText, () => ({ copyText: options.copyText })),
+  };
+}
+
+interface MountedComponentSlot {
+  component?: Component;
+}
+
+async function mountReview(options: MountReviewOptions = {}): Promise<MountedReview> {
+  const mounted: MountedComponentSlot = {};
+  let ready!: () => void;
+  const readyPromise = new Promise<void>((resolveReady) => {
+    ready = resolveReady;
   });
+  const notifications: string[] = [];
+  const renders = { count: 0 };
+  const savedRecords: ReviewRecord[] = [];
+  const tui = makeTui(makeTerminal({ rows: options.terminalRows ?? 16 }));
+  tui.requestRender = () => {
+    renders.count += 1;
+  };
+  const custom: ReviewViewHost["custom"] = mountingCustom({
+    tui,
+    theme: options.theme ?? PLAIN_THEME,
+    drive: (mountedComponent) => {
+      mounted.component = mountedComponent;
+      ready();
+    },
+  });
+  const host: ReviewViewHost = {
+    custom,
+    input: options.input ?? (() => Promise.resolve(undefined)),
+    notify: (message) => notifications.push(message),
+    select: () => Promise.resolve(undefined),
+    setEditorText: () => {},
+  };
+  const completion = openReviewView(mountedViewOptions(options, host, savedRecords));
   await readyPromise;
-  assert.ok(component?.handleInput);
+  const component = mounted.component;
+  assert.ok(component?.handleInput !== undefined);
   return {
     component,
     notifications,
     renders,
     savedRecords,
+    press: (...keys) => {
+      for (const key of keys) component.handleInput?.(key);
+    },
+    screen: (width) => component.render(width).map(stripTerminalSequences).join("\n"),
     close: async () => {
       component?.handleInput?.("q");
       await completion;
@@ -314,36 +321,41 @@ class FakeReviewChat implements ReviewChat {
   status: FakeReviewChatStatus = {};
   readonly modelChanges: string[] = [];
   readonly effortChanges: string[] = [];
-  private listeners = new Set<() => void>();
+  private readonly listeners = new Set<() => void>();
 
-  async ask(question: string, context: ReviewChatContext): Promise<void> {
-    this.asks.push({ question, context });
-    this.messages.push({ role: "user", text: question });
-    this.emitUpdate();
+  ask(question: string, context: ReviewChatContext): Promise<void> {
+    return new Promise((resolve) => {
+      this.asks.push({ question, context });
+      this.messages.push({ role: "user", text: question });
+      this.emitUpdate();
+      resolve();
+    });
   }
 
-  async setModel(query: string): Promise<string> {
+  setModel(query: string): Promise<string> {
     this.modelChanges.push(query);
     this.status = { ...this.status, model: query };
-    return query;
+    return Promise.resolve(query);
   }
 
-  async setThinkingLevel(level: string): Promise<string> {
+  setThinkingLevel(level: string): Promise<string> {
     this.effortChanges.push(level);
     this.status = { ...this.status, thinkingLevel: level };
-    return level;
+    return Promise.resolve(level);
   }
 
   reloads = 0;
-  async reload(): Promise<void> {
+  reload(): Promise<void> {
     this.reloads += 1;
+    return Promise.resolve();
   }
 
   prepared: string[] = [];
   availableCommands: Array<{ name: string; description?: string }> = [];
   readonly ranCommands: string[] = [];
-  async prepare(reviewRoot: string): Promise<void> {
+  prepare(reviewRoot: string): Promise<void> {
     this.prepared.push(reviewRoot);
+    return Promise.resolve();
   }
 
   commands(): Array<{ name: string; description?: string }> {
@@ -356,8 +368,9 @@ class FakeReviewChat implements ReviewChat {
     return this.toolDefinitions[name];
   }
 
-  async runCommand(text: string, _reviewRoot: string): Promise<void> {
+  runCommand(text: string, _reviewRoot: string): Promise<void> {
     this.ranCommands.push(text);
+    return Promise.resolve();
   }
 
   onUpdate(listener: () => void): () => void {
@@ -460,11 +473,10 @@ test("styled header truncation preserves complete ANSI sequences", async () => {
     url: "https://github.com/octo/widget/pull/7",
     updatedAt: "2026-03-02T23:00:00.000Z",
   };
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const ansiTheme = {
-    fg: (_color: string, text: string) => `\u001b[31m${text}\u001b[39m`,
-    bold: (text: string) => `\u001b[1m${text}\u001b[22m`,
-  } as Theme;
+  const ansiTheme = new StubTheme(
+    (text) => `\u001b[31m${text}\u001b[39m`,
+    (text) => `\u001b[1m${text}\u001b[22m`,
+  );
   const mounted = await mountReview({
     terminalRows: 80,
     record: { ...record(), target: { kind: "pr", number: 7 } },
@@ -548,18 +560,12 @@ function mixedReviewFixture(): ReviewFixture {
 test("revealing context collapses an open selection instead of shifting its anchor", async () => {
   const mounted = await mountReview({ terminalRows: 50, ...expansionReviewFixture() });
   mounted.component.render(100);
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Target src\/expand\.ts:12-13 RIGHT/,
-  );
-  mounted.component.handleInput?.("+");
+  mounted.press("j");
+  mounted.press(SHIFT_DOWN);
+  assert.match(mounted.screen(100), /Target src\/expand\.ts:12-13 RIGHT/);
+  mounted.press("+");
   await settleInput();
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Target src\/expand\.ts:13 RIGHT/,
-  );
+  assert.match(mounted.screen(100), /Target src\/expand\.ts:13 RIGHT/);
   await mounted.close();
 });
 
@@ -572,15 +578,15 @@ test("every selected row renders highlighted, not only the ends", async () => {
     styler: { fg: (_color, text) => text, inverse: (text) => `«${text}` },
   });
   mounted.component.render(100);
-  for (let step = 0; step < 4; step += 1) mounted.component.handleInput?.("j");
+  for (let step = 0; step < 4; step += 1) mounted.press("j");
   let highlighted = mounted.component
     .render(100)
     .map(stripTerminalSequences)
     .filter(highlightedRow);
   assert.equal(highlighted.length, 1, "a collapsed cursor highlights exactly one row");
 
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  mounted.component.handleInput?.(SHIFT_DOWN);
+  mounted.press(SHIFT_DOWN);
+  mounted.press(SHIFT_DOWN);
   const rendered = mounted.component.render(100).map(stripTerminalSequences);
   highlighted = rendered.filter(highlightedRow);
   assert.equal(highlighted.length, 3, "the middle row is highlighted too");
@@ -589,15 +595,15 @@ test("every selected row renders highlighted, not only the ends", async () => {
   assert.match(highlighted[2] ?? "", /const tail = 5;/);
   assert.match(rendered.join("\n"), /Target src\/mixed\.ts:13-15 RIGHT/);
 
-  mounted.component.handleInput?.("|");
+  mounted.press("|");
   const split = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(split.join("\n"), /· split ·/);
   assert.equal(split.filter(highlightedRow).length, 3);
-  mounted.component.handleInput?.("|");
-  assert.match(mounted.component.render(100).map(stripTerminalSequences).join("\n"), /· unified ·/);
+  mounted.press("|");
+  assert.match(mounted.screen(100), /· unified ·/);
 
-  mounted.component.handleInput?.(SHIFT_UP);
-  mounted.component.handleInput?.(SHIFT_UP);
+  mounted.press(SHIFT_UP);
+  mounted.press(SHIFT_UP);
   assert.equal(
     mounted.component.render(100).map(stripTerminalSequences).filter(highlightedRow).length,
     1,
@@ -614,20 +620,20 @@ test("a committed comment renders beneath its anchored line with a range label",
     styler: { fg: (_color, text) => text, inverse: (text) => `«${text}` },
   });
   mounted.component.render(100);
-  for (let step = 0; step < 4; step += 1) mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("Rename this variable.");
-  mounted.component.handleInput?.("\r");
+  for (let step = 0; step < 4; step += 1) mounted.press("j");
+  mounted.press("c");
+  mounted.press("Rename this variable.");
+  mounted.press("\r");
 
   let rendered = mounted.component.render(100).map(stripTerminalSequences);
   const anchorRow = rendered.findIndex((line) => line.includes("const extra = 3;"));
   assert.ok(anchorRow >= 0, "the anchored diff line remains rendered");
   assert.match(rendered[anchorRow + 1] ?? "", /● 13 Rename this variable\./);
 
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("Both lines together.");
-  mounted.component.handleInput?.("\r");
+  mounted.press(SHIFT_DOWN);
+  mounted.press("c");
+  mounted.press("Both lines together.");
+  mounted.press("\r");
   rendered = mounted.component.render(100).map(stripTerminalSequences);
   const rangeRow = rendered.findIndex((line) => line.includes("const after = 4;"));
   assert.match(rendered[rangeRow + 1] ?? "", /● 13-14 Both lines together\./);
@@ -641,12 +647,12 @@ test("comment rows shift cursor tracking so the selected line stays visible", as
     styler: { fg: (_color, text) => text, inverse: (text) => `«${text}` },
   });
   mounted.component.render(100);
-  for (let step = 0; step < 4; step += 1) mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("A comment inserted above the rows below it.");
-  mounted.component.handleInput?.("\r");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("j");
+  for (let step = 0; step < 4; step += 1) mounted.press("j");
+  mounted.press("c");
+  mounted.press("A comment inserted above the rows below it.");
+  mounted.press("\r");
+  mounted.press("j");
+  mounted.press("j");
   const rendered = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(rendered.join("\n"), /«.*const tail = 5;/);
   await mounted.close();
@@ -680,8 +686,8 @@ test("a folded hunk's placeholder counts the comments it hides", async () => {
   };
   const mounted = await mountReview({ terminalRows: 40, record: commented });
   mounted.component.render(100);
-  mounted.component.handleInput?.("n");
-  const rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("n");
+  const rendered = mounted.screen(100);
   assert.match(rendered, /Formatting-only hunk · 1 comment inside/);
   assert.match(rendered, /● 2 Visible inline\./);
   assert.match(rendered, /needle first\s*\n\s*▎ ● 2 Visible inline\./);
@@ -701,15 +707,15 @@ test("file rows show counts, risk badges and reasons, a rule ends the header, an
     "a rule separates the header from the files",
   );
 
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("m");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("m");
   rendered = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(
     rendered.join("\n"),
     /… @@ -5,2 \+5,2 @@ high-1 \(Already reviewed in this review\)/,
   );
-  mounted.component.handleInput?.(" ");
+  mounted.press(" ");
   rendered = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(rendered.join("\n"), /@@ -5,2 \+5,2 @@ high-1 ✓ reviewed/);
   await mounted.close();
@@ -723,24 +729,18 @@ test("a range comment stores startLine and submits start_line and start_side; on
     createCommentId: () => `comment-${(nextComment += 1)}`,
   });
   mounted.component.render(100);
-  for (let step = 0; step < 4; step += 1) mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Target src\/mixed\.ts:13-14 RIGHT/,
-  );
-  mounted.component.handleInput?.("c");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Comment attaches to selected lines 13-14 on RIGHT/,
-  );
-  mounted.component.handleInput?.("These lines belong together.");
-  mounted.component.handleInput?.("\r");
+  for (let step = 0; step < 4; step += 1) mounted.press("j");
+  mounted.press(SHIFT_DOWN);
+  assert.match(mounted.screen(100), /Target src\/mixed\.ts:13-14 RIGHT/);
+  mounted.press("c");
+  assert.match(mounted.screen(100), /Comment attaches to selected lines 13-14 on RIGHT/);
+  mounted.press("These lines belong together.");
+  mounted.press("\r");
 
-  mounted.component.handleInput?.("k");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("One line only.");
-  mounted.component.handleInput?.("\r");
+  mounted.press("k");
+  mounted.press("c");
+  mounted.press("One line only.");
+  mounted.press("\r");
   await mounted.close();
 
   const saved = mounted.savedRecords.at(-1)!;
@@ -751,8 +751,8 @@ test("a range comment stores startLine and submits start_line and start_side; on
       ["RIGHT", undefined, 13],
     ],
   );
-  assert.equal(Object.hasOwn(saved.comments[1]!, "startLine"), false);
-  assert.match(saved.comments[0]!.anchor.snippet, /const extra = 3;\nconst after = 4;/);
+  assert.equal(Object.hasOwn(saved.comments[1], "startLine"), false);
+  assert.match(saved.comments[0].anchor.snippet, /const extra = 3;\nconst after = 4;/);
 
   const plan = planReviewSubmission({
     record: { ...saved, body: "Overall summary." },
@@ -779,79 +779,55 @@ test("a range comment stores startLine and submits start_line and start_side; on
 test("comment draft accumulates text and cancel leaves the record untouched", async () => {
   const before = record();
   const mounted = await mountReview({ terminalRows: 30, record: record() });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("first");
-  mounted.component.handleInput?.(" second");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /first second/,
-  );
-  mounted.component.handleInput?.("\u001b");
-  const rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("c");
+  mounted.press("first");
+  mounted.press(" second");
+  assert.match(mounted.screen(100), /first second/);
+  mounted.press("\u001b");
+  const rendered = mounted.screen(100);
   assert.doesNotMatch(rendered, /first second/);
   assert.match(rendered, /Input inactive/);
   await mounted.close();
   assert.deepEqual(mounted.savedRecords[0]?.comments, before.comments);
 });
 
-test("in-view comment editor wraps, accepts newlines, submits, and cancels without a host input", async () => {
-  let component: Component | undefined;
-  let overlaySettings: unknown;
-  let inputCalls = 0;
-  let closeView: ((value: RuntimeValue) => void) | undefined;
+async function mountCountingHostInput(sourceRecord: ReviewRecord) {
+  const mounted: MountedComponentSlot & { overlaySettings?: unknown } = {};
+  const counter = { inputCalls: 0 };
   let ready!: () => void;
-  const mounted = new Promise<void>((resolve) => {
+  const isMounted = new Promise<void>((resolve) => {
     ready = resolve;
   });
-  const sourceRecord = record();
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const plainTheme = {
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  } as Theme;
-  const custom: ReviewViewHost["custom"] = async (factory, customOptions) => {
-    overlaySettings = isFunction(customOptions?.overlayOptions)
-      ? customOptions.overlayOptions()
-      : customOptions?.overlayOptions;
-    component = await factory(
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {
-        terminal: { rows: 12 },
-        requestRender: () => {},
-        stop: () => {},
-        start: () => {},
-      } as never,
-      plainTheme,
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {} as never,
-      (value) => closeView?.(value),
-    );
-    ready();
-    // SAFETY: The view resolves with its own result type.
-    return (await new Promise<RuntimeValue>((resolve) => {
-      closeView = resolve;
-    })) as never;
-  };
+  const custom = mountingCustom({
+    tui: makeTui(makeTerminal({ rows: 12 })),
+    theme: new StubTheme(),
+    drive: (mountedComponent, customOptions) => {
+      mounted.overlaySettings = isFunction(customOptions?.overlayOptions)
+        ? customOptions.overlayOptions()
+        : customOptions?.overlayOptions;
+      mounted.component = mountedComponent;
+      ready();
+    },
+  });
   const host: ReviewViewHost = {
     custom,
-    input: async () => {
-      inputCalls += 1;
-      return undefined;
+    input: () => {
+      counter.inputCalls += 1;
+      return Promise.resolve(undefined);
     },
     notify: () => {},
-    select: async () => undefined,
+    select: () => Promise.resolve(undefined),
     setEditorText: () => {},
-  };
-  const store: ReviewStore = {
-    load: async () => undefined,
-    save: async () => {},
-    list: async () => [],
   };
   const completion = openReviewView({
     host,
-    store,
+    store: {
+      load: () => Promise.resolve(undefined),
+      save: async () => {},
+      list: () => Promise.resolve([]),
+    },
     styler: {
       fg: (_color, text) => text,
       inverse: (text) => text,
@@ -864,17 +840,20 @@ test("in-view comment editor wraps, accepts newlines, submits, and cancels witho
     now: () => NOW,
     createCommentId: () => "unused-comment",
   });
-  await mounted;
-  assert.deepEqual(overlaySettings, { width: "100%", maxHeight: "100%", margin: 0 });
-  assert.ok(component?.handleInput);
+  await isMounted;
+  return { mounted, counter, completion };
+}
 
-  component.handleInput(" ");
-  component.handleInput("j");
-  component.handleInput("c");
-  component.handleInput("draft");
-  component.handleInput("\u001b[D");
-  component.handleInput("\u007f");
-  let rendered = component.render(100).map(stripTerminalSequences).join("\n");
+test("in-view comment editor wraps, accepts newlines, submits, and cancels without a host input", async () => {
+  const sourceRecord = record();
+  const { mounted, counter, completion } = await mountCountingHostInput(sourceRecord);
+  assert.deepEqual(mounted.overlaySettings, { width: "100%", maxHeight: "100%", margin: 0 });
+  const component = mounted.component;
+  assert.ok(component?.handleInput !== undefined);
+  const screen = () => component.render(100).map(stripTerminalSequences).join("\n");
+
+  for (const key of [" ", "j", "c", "draft", "\u001b[D", "\u007f"]) component.handleInput(key);
+  let rendered = screen();
   assert.match(rendered, /Target src\/auth\.ts:5 RIGHT/);
   assert.match(rendered, /drat/);
   assert.match(rendered, /Comment · Enter submit · Shift\+Enter newline · Tab path · Esc cancel/);
@@ -882,22 +861,18 @@ test("in-view comment editor wraps, accepts newlines, submits, and cancels witho
   assert.equal(rendered.split("\n").length, 12);
 
   component.handleInput("\u001b");
-  rendered = component.render(100).map(stripTerminalSequences).join("\n");
+  rendered = screen();
   assert.doesNotMatch(rendered, /drat/);
   assert.match(rendered, /0 comments/);
 
-  component.handleInput("c");
-  component.handleInput("kept");
-  component.handleInput("\u001b\r");
-  component.handleInput("second line");
-  rendered = component.render(100).map(stripTerminalSequences).join("\n");
+  for (const key of ["c", "kept", "\u001b\r", "second line"]) component.handleInput(key);
+  rendered = screen();
   assert.match(rendered, /kept/);
   assert.match(rendered, /second line/);
   assert.match(rendered, /0 comments/);
   component.handleInput("\r");
-  rendered = component.render(100).map(stripTerminalSequences).join("\n");
-  assert.match(rendered, /1 comments/);
-  assert.equal(inputCalls, 0);
+  assert.match(screen(), /1 comments/);
+  assert.equal(counter.inputCalls, 0);
   assert.deepEqual(sourceRecord, record());
   component.handleInput("q");
   await completion;
@@ -905,8 +880,8 @@ test("in-view comment editor wraps, accepts newlines, submits, and cancels witho
 
 test("commenting on a fold placeholder is refused", async () => {
   const mounted = await mountReview();
-  mounted.component.handleInput?.("c");
-  const rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("c");
+  const rendered = mounted.screen(100);
   assert.match(rendered, /Select an expanded diff line before commenting\./);
   assert.deepEqual(mounted.notifications, []);
   assert.match(rendered, /Input inactive/);
@@ -917,61 +892,60 @@ test("commenting on a fold placeholder is refused", async () => {
 test("a message stays on the review's line until another replaces it, in every layout", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ terminalRows: 30, createReviewChat: () => fakeChat });
-  const screen = (width: number) =>
-    mounted.component.render(width).map(stripTerminalSequences).join("\n");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("k");
+  const screen = (width: number) => mounted.screen(width);
+  mounted.press("c");
+  mounted.press("j");
+  mounted.press("k");
   assert.match(
     screen(100),
     /Select an expanded diff line before commenting\./,
     "keys do not clear it",
   );
 
-  mounted.component.handleInput?.("a");
-  mounted.component.handleInput?.("why?");
-  mounted.component.handleInput?.("\r");
+  mounted.press("a");
+  mounted.press("why?");
+  mounted.press("\r");
   const narrow = screen(100);
   assert.match(narrow, /Agent chat \[FOCUSED\]/);
   assert.match(narrow, /Select an expanded diff line before asking the agent\./);
   assert.match(screen(140), /Select an expanded diff line before asking the agent\./, "split view");
   assert.equal(fakeChat.asks.length, 0);
   assert.deepEqual(mounted.notifications, [], "a warning is not sent behind the review");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
 test("chat takes focus, routes typing, sends only bounded review context, and repaints on updates", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ createReviewChat: () => fakeChat });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("a");
 
-  let rendered = mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(140);
   assert.match(rendered, /Chat \[FOCUSED\]/);
   assert.match(rendered, /Agent chat \[FOCUSED\]/);
   assert.match(rendered, /Ask agent · Enter ask · Shift\+Enter newline/);
 
-  mounted.component.handleInput?.("j");
-  rendered = mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  mounted.press("j");
+  rendered = mounted.screen(140);
   assert.match(rendered, /\bj\b/);
   assert.match(rendered, /Target src\/auth\.ts:5 RIGHT/);
 
-  mounted.component.handleInput?.(SHIFT_TAB);
-  mounted.component.handleInput?.("j");
-  rendered = mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  mounted.press(SHIFT_TAB);
+  mounted.press("j");
+  rendered = mounted.screen(140);
   assert.match(rendered, /Review \[FOCUSED\]/);
   assert.match(rendered, /Target src\/auth\.ts:6 LEFT/);
-  mounted.component.handleInput?.("\t");
-  mounted.component.handleInput?.("\u001b\r");
-  mounted.component.handleInput?.("why?");
-  rendered = mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  mounted.press("\t");
+  mounted.press("\u001b\r");
+  mounted.press("why?");
+  rendered = mounted.screen(140);
   assert.match(rendered, /why\?/);
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   assert.equal(fakeChat.asks.length, 1);
   assert.equal(fakeChat.asks[0]?.question, "j\nwhy?");
-  assert.deepEqual(Object.keys(fakeChat.asks[0]!.context).sort(), [
+  assert.deepEqual(Object.keys(fakeChat.asks[0].context).sort(), [
     "focusedLineText",
     "hunkHeader",
     "line",
@@ -988,15 +962,15 @@ test("chat takes focus, routes typing, sends only bounded review context, and re
     },
     { path: HIGH_FILE.path, side: "LEFT", line: 6, reviewRoot: "/repo" },
   );
-  assert.match(fakeChat.asks[0]!.context.hunkHeader, /@@ -5,2 \+5,2 @@ high-1/);
-  assert.equal(fakeChat.asks[0]!.context.focusedLineText, "NEEDLE second");
+  assert.match(fakeChat.asks[0].context.hunkHeader, /@@ -5,2 \+5,2 @@ high-1/);
+  assert.equal(fakeChat.asks[0].context.focusedLineText, "NEEDLE second");
 
   const beforeUpdate = mounted.renders.count;
   fakeChat.emitUpdate();
   assert.equal(mounted.renders.count, beforeUpdate + 1);
-  mounted.component.handleInput?.("discard me");
-  mounted.component.handleInput?.("\u001b");
-  rendered = mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  mounted.press("discard me");
+  mounted.press("\u001b");
+  rendered = mounted.screen(140);
   assert.match(rendered, /Review \[FOCUSED\]/);
   assert.doesNotMatch(rendered, /discard me/);
   assert.equal(fakeChat.asks.length, 1);
@@ -1016,11 +990,11 @@ test("the side chat session inherits the caller's chat model", async () => {
       return fakeChat;
     },
   });
-  mounted.component.handleInput?.("a");
+  mounted.press("a");
   assert.equal(received?.model, "anthropic/claude-fable-5");
   assert.equal(received?.thinkingLevel, "high");
   assert.equal(received?.cwd, "/repo");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
@@ -1028,9 +1002,9 @@ test("/quit and /exit leave the review from the chat, saving the record", async 
   for (const command of ["/quit", "/exit"]) {
     const fakeChat = new FakeReviewChat();
     const mounted = await mountReview({ terminalRows: 24, createReviewChat: () => fakeChat });
-    mounted.component.handleInput?.("a");
-    mounted.component.handleInput?.(command);
-    mounted.component.handleInput?.("\r");
+    mounted.press("a");
+    mounted.press(command);
+    mounted.press("\r");
     await settleInput();
     assert.equal(mounted.savedRecords.length, 1, `${command} saves and closes`);
     await mounted.close();
@@ -1040,31 +1014,31 @@ test("/quit and /exit leave the review from the chat, saving the record", async 
 test("page keys scroll the chat pane and the heading counts the rows below", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ terminalRows: 16, createReviewChat: () => fakeChat });
-  mounted.component.handleInput?.("a");
+  mounted.press("a");
   for (let index = 1; index <= 30; index += 1) {
     fakeChat.messages.push({ role: "assistant", text: `line ${index}` });
   }
   fakeChat.emitUpdate();
 
-  let rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(200);
   assert.match(rendered, /line 30/, "the pane follows the tail");
   assert.doesNotMatch(rendered, /line 3\b/);
 
-  mounted.component.handleInput?.("\u001b[5~");
-  rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  mounted.press("\u001b[5~");
+  rendered = mounted.screen(200);
   assert.doesNotMatch(rendered, /line 30\b/, "PgUp leaves the tail");
   assert.match(rendered, /Agent chat \[FOCUSED\] · ↓\d+ below/);
 
-  for (let page = 0; page < 20; page += 1) mounted.component.handleInput?.("\u001b[5~");
-  rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  for (let page = 0; page < 20; page += 1) mounted.press("\u001b[5~");
+  rendered = mounted.screen(200);
   assert.match(rendered, /line 1\b/, "the first row is reachable");
 
-  for (let page = 0; page < 25; page += 1) mounted.component.handleInput?.("\u001b[6~");
-  rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  for (let page = 0; page < 25; page += 1) mounted.press("\u001b[6~");
+  rendered = mounted.screen(200);
   assert.match(rendered, /line 30/, "PgDn returns to the tail");
   assert.doesNotMatch(rendered, /↓\d+ below/);
 
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
@@ -1074,47 +1048,47 @@ test("the chat input completes /model and /effort like the main prompt", async (
   const mounted = await mountReview({
     terminalRows: 24,
     createReviewChat: () => fakeChat,
-    listChatModels: async () => ["anthropic/claude-fable-5", "openai/gpt-5.6-sol"],
+    listChatModels: () => Promise.resolve(["anthropic/claude-fable-5", "openai/gpt-5.6-sol"]),
   });
-  mounted.component.handleInput?.("a");
+  mounted.press("a");
   await settleInput();
-  mounted.component.handleInput?.("/");
+  mounted.press("/");
   await settleCompletion();
-  let rendered = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(120);
   assert.match(rendered, /→ model\s+<provider\/model> — Switch the chat's model/);
   assert.match(rendered, /effort\s+<level> — Switch the chat's thinking level/);
 
-  mounted.component.handleInput?.("\t");
+  mounted.press("\t");
   await settleCompletion();
-  mounted.component.handleInput?.("sol");
+  mounted.press("sol");
   await settleCompletion();
-  rendered = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  rendered = mounted.screen(120);
   assert.match(rendered, /openai\/gpt-5\.6-sol/);
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   await settleCompletion();
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   await settleInput();
   assert.deepEqual(fakeChat.modelChanges, ["openai/gpt-5.6-sol"]);
 
-  mounted.component.handleInput?.("/effort");
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("x");
+  mounted.press("/effort");
+  mounted.press(" ");
+  mounted.press("x");
   await settleCompletion();
-  rendered = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  rendered = mounted.screen(120);
   assert.match(rendered, /xhigh/);
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   await settleCompletion();
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   await settleInput();
   assert.deepEqual(fakeChat.effortChanges, ["xhigh"]);
 
-  mounted.component.handleInput?.("/rev");
+  mounted.press("/rev");
   await settleCompletion();
-  rendered = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  rendered = mounted.screen(120);
   assert.match(rendered, /review\s+Adversarial review/, "session commands join the menu");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
 
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
@@ -1126,7 +1100,7 @@ test("without zentui the keys row carries model and effort, and /model and /effo
     createReviewChat: () => fakeChat,
     zentuiLoader: unavailableZentuiLoader,
   });
-  mounted.component.handleInput?.("a");
+  mounted.press("a");
   let rendered = mounted.component.render(140).map(stripTerminalSequences);
   const inputRow = rendered.findIndex((line) => /Input inactive|╭|^─{4,}/.test(line.trim()));
   assert.match(
@@ -1141,15 +1115,15 @@ test("without zentui the keys row carries model and effort, and /model and /effo
     "the heading no longer carries the status",
   );
 
-  mounted.component.handleInput?.("/model claude-sonnet-5");
-  mounted.component.handleInput?.("\r");
+  mounted.press("/model claude-sonnet-5");
+  mounted.press("\r");
   await settleInput();
   assert.deepEqual(fakeChat.modelChanges, ["claude-sonnet-5"]);
-  const screen = () => mounted.component.render(140).map(stripTerminalSequences).join("\n");
+  const screen = () => mounted.screen(140);
   assert.match(screen(), /Chat model set to claude-sonnet-5/);
 
-  mounted.component.handleInput?.("/effort low");
-  mounted.component.handleInput?.("\r");
+  mounted.press("/effort low");
+  mounted.press("\r");
   await settleInput();
   assert.deepEqual(fakeChat.effortChanges, ["low"]);
   assert.match(screen(), /Chat effort set to low/);
@@ -1162,20 +1136,20 @@ test("without zentui the keys row carries model and effort, and /model and /effo
   );
 
   fakeChat.messages.push({ role: "user", text: "earlier question" });
-  mounted.component.handleInput?.("/reload");
-  mounted.component.handleInput?.("\r");
+  mounted.press("/reload");
+  mounted.press("\r");
   await settleInput();
   assert.equal(fakeChat.reloads, 1);
   assert.equal(fakeChat.messages.length, 1, "the transcript is kept");
   assert.match(screen(), /Chat session resources reloaded/);
 
   fakeChat.availableCommands = [{ name: "review", description: "Adversarial review" }];
-  mounted.component.handleInput?.("/review HEAD");
-  mounted.component.handleInput?.("\r");
+  mounted.press("/review HEAD");
+  mounted.press("\r");
   await settleInput();
   assert.deepEqual(fakeChat.ranCommands, ["/review HEAD"]);
-  mounted.component.handleInput?.("/frobnicate now");
-  mounted.component.handleInput?.("\r");
+  mounted.press("/frobnicate now");
+  mounted.press("\r");
   await settleInput();
   assert.match(screen(), /\/frobnicate is not available in the review chat/);
   assert.deepEqual(
@@ -1191,16 +1165,16 @@ test("without zentui the keys row carries model and effort, and /model and /effo
   assert.deepEqual(mounted.notifications, [], "none of these is an error");
   assert.equal(fakeChat.asks.length, 0, "commands are not sent as questions");
 
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
 test("agent replies render as markdown and tool calls render like the main transcript", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ terminalRows: 40, createReviewChat: () => fakeChat });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("a");
   fakeChat.messages.push(
     {
       role: "assistant",
@@ -1219,7 +1193,7 @@ test("agent replies render as markdown and tool calls render like the main trans
   );
   fakeChat.emitUpdate();
 
-  let rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(200);
   assert.match(rendered, /### Verdict/);
   assert.match(rendered, /The guard is safe because parse rejects flags\./);
   assert.doesNotMatch(rendered, /\*\*safe\*\*/);
@@ -1227,22 +1201,22 @@ test("agent replies render as markdown and tool calls render like the main trans
   assert.match(rendered, /- first point/);
   assert.match(rendered, /read src\/auth\.ts/);
   assert.doesNotMatch(rendered, /const token = read\(\);/);
-  mounted.component.handleInput?.("\u000f");
-  rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  mounted.press("\u000f");
+  rendered = mounted.screen(200);
   assert.match(rendered, /const token = read\(\);/);
-  mounted.component.handleInput?.("\u000f");
-  rendered = mounted.component.render(200).map(stripTerminalSequences).join("\n");
+  mounted.press("\u000f");
+  rendered = mounted.screen(200);
   assert.doesNotMatch(rendered, /const token = read\(\);/);
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
 test("a collapsed tool preview truncates long lines to the pane instead of flooding it", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ terminalRows: 40, createReviewChat: () => fakeChat });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("a");
   const longLine = `match start ${"x".repeat(300)}ENDMARK`;
   fakeChat.messages.push({
     role: "tool",
@@ -1270,7 +1244,7 @@ test("a collapsed tool preview truncates long lines to the pane instead of flood
     "no preview rows at all",
   );
 
-  mounted.component.handleInput?.("\u000f");
+  mounted.press("\u000f");
   rendered = mounted.component.render(200).map(stripTerminalSequences);
   assert.ok(squash(rendered).includes("ENDMARK"), "expanded shows the full line");
   assert.ok(
@@ -1278,7 +1252,7 @@ test("a collapsed tool preview truncates long lines to the pane instead of flood
     "expanded wraps the full line",
   );
 
-  mounted.component.handleInput?.("\u000f");
+  mounted.press("\u000f");
   fakeChat.messages.push({
     role: "tool",
     toolCallId: "call-error",
@@ -1292,7 +1266,7 @@ test("a collapsed tool preview truncates long lines to the pane instead of flood
   rendered = mounted.component.render(200).map(stripTerminalSequences);
   assert.match(rendered.join("\n"), /boom failure/);
 
-  fakeChat.toolDefinitions["custom_probe"] = {
+  fakeChat.toolDefinitions.custom_probe = {
     renderCall: () => ({ render: () => ["custom probe title"] }),
   };
   fakeChat.messages.push({
@@ -1308,16 +1282,16 @@ test("a collapsed tool preview truncates long lines to the pane instead of flood
   rendered = mounted.component.render(200).map(stripTerminalSequences);
   assert.match(rendered.join("\n"), /custom probe title/);
   assert.doesNotMatch(rendered.join("\n"), /detailed output that should stay hidden/);
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
 test("chat splits at 120 columns and replaces the diff below that width", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ createReviewChat: () => fakeChat });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("a");
 
   assert.equal(REVIEW_CHAT_SPLIT_MIN_WIDTH, 120);
   let rendered = mounted.component
@@ -1334,7 +1308,7 @@ test("chat splits at 120 columns and replaces the diff below that width", async 
   assert.match(rendered, /Agent chat \[FOCUSED\]/);
   assert.doesNotMatch(rendered, /@@ -5,2 \+5,2 @@ high-1/);
 
-  mounted.component.handleInput?.(SHIFT_TAB);
+  mounted.press(SHIFT_TAB);
   rendered = mounted.component
     .render(REVIEW_CHAT_SPLIT_MIN_WIDTH - 1)
     .map(stripTerminalSequences)
@@ -1350,22 +1324,22 @@ function bodyRowCount(lines: string[]): number {
   return status - 1;
 }
 
+type RecordedFrameMeta = { modelLabel?: string; thinkingLevel?: string };
+
 test("the framed input names the chat's model instead of repeating it in the keys row", async () => {
-  const frames: { modelLabel?: string; thinkingLevel?: string }[] = [];
-  const loader: ZentuiLoader = async () => ({
+  const frames: RecordedFrameMeta[] = [];
+  const modules: ZentuiModules = {
     renderMinimalistFrame: (frame) => {
-      frames.push({
-        ...propertiesWhen(!(frame.metadata.modelLabel === undefined), () => ({
-          modelLabel: frame.metadata.modelLabel,
-        })),
-        ...propertiesWhen(!(frame.metadata.thinkingLevel === undefined), () => ({
-          thinkingLevel: frame.metadata.thinkingLevel,
-        })),
-      });
+      const { modelLabel, thinkingLevel } = frame.metadata;
+      const recorded: RecordedFrameMeta = {};
+      if (modelLabel !== undefined) recorded.modelLabel = modelLabel;
+      if (thinkingLevel !== undefined) recorded.thinkingLevel = thinkingLevel;
+      frames.push(recorded);
       return ["┌ framed ┐"];
     },
     loadConfig: () => ({ components: { editor: { style: "minimalist" } } }),
-  });
+  };
+  const loader: ZentuiLoader = () => Promise.resolve(modules);
   const fakeChat = new FakeReviewChat();
   fakeChat.status = { model: "anthropic/claude-fable-5", thinkingLevel: "high" };
   const mounted = await mountReview({
@@ -1374,7 +1348,7 @@ test("the framed input names the chat's model instead of repeating it in the key
     zentuiLoader: loader,
   });
 
-  mounted.component.handleInput?.("a");
+  mounted.press("a");
   const rendered = mounted.component.render(140).map(stripTerminalSequences);
 
   assert.deepEqual(
@@ -1398,10 +1372,10 @@ test(
     const framed = await mountReview({ terminalRows: 16, zentuiLoader: realZentuiLoader });
     const unframed = await mountReview({ terminalRows: 16, zentuiLoader: unavailableZentuiLoader });
     for (const mounted of [framed, unframed]) {
-      mounted.component.handleInput?.(" ");
-      mounted.component.handleInput?.("j");
-      mounted.component.handleInput?.("c");
-      mounted.component.handleInput?.("draft");
+      mounted.press(" ");
+      mounted.press("j");
+      mounted.press("c");
+      mounted.press("draft");
     }
 
     for (const width of [40, 80, 120, 200]) {
@@ -1416,9 +1390,9 @@ test(
 
       const top = lines.findIndex((line) => line.startsWith("╭"));
       assert.notEqual(top, -1, `${label} draws the zentui frame`);
-      assert.match(lines[top]!, /^╭─+╮$/, `${label} top border carries no metadata`);
-      assert.match(lines[top + 1]!, /^│ draft/, `${label} input sits inside the frame`);
-      assert.match(lines[top + 2]!, /^╰─.*╯$/, `${label} bottom border closes the frame`);
+      assert.match(lines[top], /^╭─+╮$/, `${label} top border carries no metadata`);
+      assert.match(lines[top + 1], /^│ draft/, `${label} input sits inside the frame`);
+      assert.match(lines[top + 2], /^╰─.*╯$/, `${label} bottom border closes the frame`);
       assert.equal(top + 3, lines.length - 2, `${label} leaves both keymap rows`);
       assert.match(lines.at(-2)!, /^Comment · Enter submit/, `${label} first keymap row`);
       assert.match(lines.at(-1)!, /^Comment attaches only/, `${label} second keymap row`);
@@ -1435,7 +1409,7 @@ test(
     }
 
     assert.match(framed.component.render(80).map(stripTerminalSequences).at(-3)!, /repo ─╯$/);
-    for (const mounted of [framed, unframed]) mounted.component.handleInput?.("\u001b");
+    for (const mounted of [framed, unframed]) mounted.press("\u001b");
     await framed.close();
     await unframed.close();
   },
@@ -1460,26 +1434,26 @@ test(
       return lines.slice(top, lines.findIndex((line) => line.startsWith("╰")) + 1);
     };
 
-    mounted.component.handleInput?.(" ");
-    mounted.component.handleInput?.("j");
-    mounted.component.handleInput?.("c");
-    mounted.component.handleInput?.("kept");
-    mounted.component.handleInput?.("\u001b\r");
-    mounted.component.handleInput?.("second line");
+    mounted.press(" ");
+    mounted.press("j");
+    mounted.press("c");
+    mounted.press("kept");
+    mounted.press("\u001b\r");
+    mounted.press("second line");
     let rows = framedRows(read());
     assert.equal(rows.length, 4, "two text rows inside the frame");
-    assert.match(rows[1]!, /^│ kept/);
-    assert.match(rows[2]!, /^│ second line/);
+    assert.match(rows[1], /^│ kept/);
+    assert.match(rows[2], /^│ second line/);
     assert.match(read().join("\n"), /0 comments/);
 
-    mounted.component.handleInput?.("\u001b");
+    mounted.press("\u001b");
     assert.doesNotMatch(read().join("\n"), /kept/);
     assert.match(read().join("\n"), /Input inactive/);
 
-    mounted.component.handleInput?.("c");
-    mounted.component.handleInput?.("framed comment");
-    assert.match(framedRows(read())[1]!, /^│ framed comment/);
-    mounted.component.handleInput?.("\r");
+    mounted.press("c");
+    mounted.press("framed comment");
+    assert.match(framedRows(read())[1], /^│ framed comment/);
+    mounted.press("\r");
     const afterSubmit = read().join("\n");
     assert.match(afterSubmit, /1 comments/);
     assert.match(afterSubmit, /Input inactive/, "submitting closes the framed editor");
@@ -1489,20 +1463,20 @@ test(
       "the comment reappears inline, not in the input",
     );
 
-    mounted.component.handleInput?.("a");
-    mounted.component.handleInput?.("why");
-    mounted.component.handleInput?.("\u001b\r");
-    mounted.component.handleInput?.("this line?");
+    mounted.press("a");
+    mounted.press("why");
+    mounted.press("\u001b\r");
+    mounted.press("this line?");
     rows = framedRows(read(140));
     assert.equal(rows.length, 4);
-    assert.match(rows[1]!, /^│ why/);
-    assert.match(rows[2]!, /^│ this line\?/);
+    assert.match(rows[1], /^│ why/);
+    assert.match(rows[2], /^│ this line\?/);
     assert.match(read(140).at(-2)!, /Ask agent · Enter ask · Shift\+Enter newline/);
-    mounted.component.handleInput?.("\r");
+    mounted.press("\r");
     assert.equal(fakeChat.asks.length, 1);
     assert.equal(fakeChat.asks[0]?.question, "why\nthis line?");
 
-    mounted.component.handleInput?.("\u001b");
+    mounted.press("\u001b");
     assert.match(read(140).join("\n"), /Input inactive/);
     await mounted.close();
   },
@@ -1546,11 +1520,11 @@ test(
       zentuiLoader: unavailableZentuiLoader,
     });
     for (const mounted of [framed, unframed]) {
-      mounted.component.handleInput?.(" ");
-      mounted.component.handleInput?.("j");
-      mounted.component.handleInput?.("c");
-      mounted.component.handleInput?.("al");
-      mounted.component.handleInput?.("\t");
+      mounted.press(" ");
+      mounted.press("j");
+      mounted.press("c");
+      mounted.press("al");
+      mounted.press("\t");
     }
     await settleCompletion();
 
@@ -1558,10 +1532,10 @@ test(
     const top = framedLines.findIndex((line) => line.startsWith("╭"));
     const bottom = framedLines.findIndex((line) => line.startsWith("╰"));
     assert.notEqual(top, -1, "the frame is drawn");
-    assert.match(framedLines[top + 1]!, /^│ al/, "the typed prefix stays in the text row");
-    assert.match(framedLines[top + 2]!, /^├─+┤$/, "the list is separated from the text");
-    assert.match(framedLines[top + 3]!, /^│ → alpha-helpers\.ts +│$/);
-    assert.match(framedLines[top + 4]!, /^│ {3}alpha\.ts +│$/);
+    assert.match(framedLines[top + 1], /^│ al/, "the typed prefix stays in the text row");
+    assert.match(framedLines[top + 2], /^├─+┤$/, "the list is separated from the text");
+    assert.match(framedLines[top + 3], /^│ → alpha-helpers\.ts +│$/);
+    assert.match(framedLines[top + 4], /^│ {3}alpha\.ts +│$/);
     assert.equal(bottom, top + 5, "the frame closes below the list");
     for (const line of framedLines) assert.equal(visibleWidth(line), 100);
     assert.equal(framedLines.length, 24, "the list takes its rows from the diff, not the terminal");
@@ -1572,19 +1546,16 @@ test(
       [],
     );
     const closingRule = rules.at(-1)!;
-    assert.match(plain[closingRule + 1]!, /^→ alpha-helpers\.ts/, "no zentui, list still shown");
-    assert.match(plain[closingRule + 2]!, /^ {2}alpha\.ts/);
+    assert.match(plain[closingRule + 1], /^→ alpha-helpers\.ts/, "no zentui, list still shown");
+    assert.match(plain[closingRule + 2], /^ {2}alpha\.ts/);
     assert.equal(plain.length, 24);
 
     for (const mounted of [framed, unframed]) {
-      const rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+      const rendered = mounted.screen(100);
       assert.doesNotMatch(rendered, /package\.json|tsconfig\.json/);
-      mounted.component.handleInput?.("\u001b");
-      mounted.component.handleInput?.("\u001b");
-      assert.match(
-        mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-        /Input inactive/,
-      );
+      mounted.press("\u001b");
+      mounted.press("\u001b");
+      assert.match(mounted.screen(100), /Input inactive/);
     }
     await framed.close();
     await unframed.close();
@@ -1593,19 +1564,15 @@ test(
 
 test("accepting a completion writes the review root's path into the comment", async () => {
   const mounted = await mountReview({ terminalRows: 24, reviewRoot: temporaryReviewRoot() });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("see alpha.");
-  mounted.component.handleInput?.("\t");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("c");
+  mounted.press("see alpha.");
+  mounted.press("\t");
   await settleCompletion();
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /see alpha\.ts/,
-    "a lone match completes in place",
-  );
+  assert.match(mounted.screen(100), /see alpha\.ts/, "a lone match completes in place");
 
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   await mounted.close();
   assert.equal(mounted.savedRecords.at(-1)?.comments[0]?.body, "see alpha.ts");
 });
@@ -1617,7 +1584,7 @@ test("each input recalls its own history and never the other's", async () => {
     createReviewChat: () => fakeChat,
     zentuiLoader: unavailableZentuiLoader,
   });
-  const read = () => mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  const read = () => mounted.screen(120);
   const COMMENT = "this cast hides a null";
   const QUESTION = "why is this cast safe";
   const inputRows = (text: string) => {
@@ -1627,20 +1594,20 @@ test("each input recalls its own history and never the other's", async () => {
     return lines.slice(status + 1, -2).join("\n");
   };
 
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.(COMMENT);
-  mounted.component.handleInput?.("\r");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("c");
+  mounted.press(COMMENT);
+  mounted.press("\r");
   assert.match(read(), /1 comments/);
 
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.(UP);
+  mounted.press("c");
+  mounted.press(UP);
   assert.match(inputRows(read()), new RegExp(COMMENT), "the comment box recalls the last comment");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
 
-  mounted.component.handleInput?.("a");
-  mounted.component.handleInput?.(UP);
+  mounted.press("a");
+  mounted.press(UP);
   let rendered = read();
   assert.match(rendered, /Chat \[FOCUSED\]/);
   assert.doesNotMatch(
@@ -1648,61 +1615,61 @@ test("each input recalls its own history and never the other's", async () => {
     new RegExp(COMMENT),
     "comments stay out of the question box",
   );
-  mounted.component.handleInput?.(QUESTION);
-  mounted.component.handleInput?.("\r");
+  mounted.press(QUESTION);
+  mounted.press("\r");
   assert.equal(fakeChat.asks.at(-1)?.question, QUESTION);
 
-  mounted.component.handleInput?.(UP);
+  mounted.press(UP);
   assert.match(
     inputRows(read()),
     new RegExp(QUESTION),
     "the question box recalls the last question",
   );
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
 
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.(UP);
+  mounted.press("c");
+  mounted.press(UP);
   rendered = read();
   assert.match(inputRows(rendered), new RegExp(COMMENT));
   assert.doesNotMatch(rendered, new RegExp(QUESTION), "questions stay out of the comment box");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
 test("a focused input owns the cursor keys and hands them back when it closes", async () => {
   const fakeChat = new FakeReviewChat();
   const mounted = await mountReview({ terminalRows: 24, createReviewChat: () => fakeChat });
-  const read = () => mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  const read = () => mounted.screen(120);
 
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
+  mounted.press(" ");
+  mounted.press("j");
   assert.match(read(), /Target src\/auth\.ts:5 RIGHT/);
 
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("first");
-  mounted.component.handleInput?.("\u001b\r");
-  mounted.component.handleInput?.("second");
-  for (let press = 0; press < 3; press += 1) mounted.component.handleInput?.(UP);
+  mounted.press("c");
+  mounted.press("first");
+  mounted.press("\u001b\r");
+  mounted.press("second");
+  for (let press = 0; press < 3; press += 1) mounted.press(UP);
   let rendered = read();
   assert.match(rendered, /first/);
   assert.match(rendered, /second/);
   assert.match(rendered, /Target src\/auth\.ts:5 RIGHT/, "the diff cursor never moved");
-  for (let press = 0; press < 3; press += 1) mounted.component.handleInput?.(DOWN);
+  for (let press = 0; press < 3; press += 1) mounted.press(DOWN);
   assert.match(read(), /Target src\/auth\.ts:5 RIGHT/);
 
-  mounted.component.handleInput?.("\u001b");
-  mounted.component.handleInput?.(DOWN);
+  mounted.press("\u001b");
+  mounted.press(DOWN);
   assert.match(read(), /Target src\/auth\.ts:6 LEFT/, "the review takes the keys back");
 
-  mounted.component.handleInput?.("a");
-  mounted.component.handleInput?.("a question");
-  for (const key of [UP, DOWN, UP]) mounted.component.handleInput?.(key);
+  mounted.press("a");
+  mounted.press("a question");
+  for (const key of [UP, DOWN, UP]) mounted.press(key);
   rendered = read();
   assert.match(rendered, /a question/, "the question survives its own cursor keys");
   assert.match(rendered, /Target src\/auth\.ts:6 LEFT/, "and the diff cursor still has not moved");
 
-  mounted.component.handleInput?.(SHIFT_TAB);
-  mounted.component.handleInput?.(UP);
+  mounted.press(SHIFT_TAB);
+  mounted.press(UP);
   assert.match(read(), /Target src\/auth\.ts:5 RIGHT/, "leaving the input returns the keys");
   await mounted.close();
 });
@@ -1759,15 +1726,16 @@ function expansionReviewFixture({
       reviewOrder: ["src/expand.ts"],
     },
     record: expansionRecord,
-    execRunner: async (command, args) => {
-      assert.equal(command, "git");
-      assert.deepEqual(args.slice(-3), ["cat-file", "blob", "expand-base:src/expand.ts"]);
-      return {
-        stdout: `${Array.from({ length: fileLines }, (_unused, index) => `base line ${index + 1}`).join("\n")}\n`,
-        stderr: "",
-        code: 0,
-      };
-    },
+    execRunner: (command, args) =>
+      new Promise((resolve) => {
+        assert.equal(command, "git");
+        assert.deepEqual(args.slice(-3), ["cat-file", "blob", "expand-base:src/expand.ts"]);
+        resolve({
+          stdout: `${Array.from({ length: fileLines }, (_unused, index) => `base line ${index + 1}`).join("\n")}\n`,
+          stderr: "",
+          code: 0,
+        });
+      }),
   };
 }
 
@@ -1777,44 +1745,38 @@ async function settleInput(): Promise<void> {
 
 test("+ and - change both hunk edges from an interior line and use the remaining side", async () => {
   const mounted = await mountReview({ terminalRows: 60, ...expansionReviewFixture() });
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("+");
+  mounted.press("j");
+  mounted.press("+");
   await settleInput();
-  let rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:12 RIGHT/);
   assert.match(rendered, /\bbase line 1\b/);
   assert.match(rendered, /\bbase line 22\b/);
 
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:12 RIGHT/);
   assert.match(rendered, /\bbase line 32\b/);
 
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  rendered = mounted.screen(100);
   assert.match(rendered, /\bbase line 40\b/);
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /No more unchanged context to expand\./,
-  );
+  assert.match(mounted.screen(100), /No more unchanged context to expand\./);
 
-  mounted.component.handleInput?.("-");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("-");
+  rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:12 RIGHT/);
   assert.doesNotMatch(rendered, /\bbase line 1\b/);
   assert.match(rendered, /\bbase line 30\b/);
   assert.doesNotMatch(rendered, /\bbase line 31\b/);
-  mounted.component.handleInput?.("-");
-  mounted.component.handleInput?.("-");
-  mounted.component.handleInput?.("-");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /No expanded context to collapse\./,
-  );
+  mounted.press("-");
+  mounted.press("-");
+  mounted.press("-");
+  assert.match(mounted.screen(100), /No expanded context to collapse\./);
   await mounted.close();
 });
 
@@ -1823,48 +1785,45 @@ test("hunk-wide expansion keeps the 100-line per-edge ceiling", async () => {
     terminalRows: 20,
     ...expansionReviewFixture({ oldStart: 111, fileLines: 250 }),
   });
-  mounted.component.handleInput?.("j");
+  mounted.press("j");
   for (let step = 0; step < 10; step += 1) {
-    mounted.component.handleInput?.("+");
+    mounted.press("+");
     await settleInput();
   }
-  let rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  let rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:112 RIGHT/);
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /No more unchanged context to expand\./,
-  );
+  assert.match(mounted.screen(100), /No more unchanged context to expand\./);
 
-  for (let page = 0; page < 30; page += 1) mounted.component.handleInput?.("\u001b[5~");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  for (let page = 0; page < 30; page += 1) mounted.press("\u001b[5~");
+  rendered = mounted.screen(100);
   assert.match(rendered, /No line selected/);
-  mounted.component.handleInput?.("j");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("j");
+  rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:11 RIGHT/);
-  for (let page = 0; page < 30; page += 1) mounted.component.handleInput?.("\u001b[6~");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  for (let page = 0; page < 30; page += 1) mounted.press("\u001b[6~");
+  rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:213 RIGHT/);
   await mounted.close();
 });
 
 test("revealed rows participate in line and page movement and produce stable comment anchors", async () => {
   const mounted = await mountReview({ terminalRows: 14, ...expansionReviewFixture() });
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  for (let line = 0; line < 9; line += 1) mounted.component.handleInput?.("k");
-  let rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  for (let line = 0; line < 9; line += 1) mounted.press("k");
+  let rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:2 RIGHT/);
 
-  mounted.component.handleInput?.("\u001b[6~");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("\u001b[6~");
+  rendered = mounted.screen(100);
   assert.match(rendered, /Target src\/expand\.ts:7 RIGHT/);
   assert.match(rendered, /base line 7/);
 
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("Review surrounding setup.");
-  mounted.component.handleInput?.("\r");
+  mounted.press("c");
+  mounted.press("Review surrounding setup.");
+  mounted.press("\r");
   await mounted.close();
   const comment = mounted.savedRecords.at(-1)?.comments[0];
   assert.equal(comment?.path, "src/expand.ts");
@@ -1928,15 +1887,15 @@ test("page keys move the line cursor, keep it rendered, and reach the final diff
   assert.match(lines.join("\n"), /⏎\/space fold/, "the shared keys line under the header");
   assert.match(lines.join("\n"), /Target src\/long\.ts:1 RIGHT/);
 
-  mounted.component.handleInput?.("\u001b[6~");
+  mounted.press("\u001b[6~");
   lines = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(lines.join("\n"), /Target src\/long\.ts:6 RIGHT/);
   assert.match(lines.slice(1, 1 + reviewViewHeights(14).bodyHeight).join("\n"), /line-6/);
-  mounted.component.handleInput?.("\u001b[5~");
+  mounted.press("\u001b[5~");
   lines = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(lines.join("\n"), /Target src\/long\.ts:1 RIGHT/);
 
-  for (let index = 0; index < 20; index += 1) mounted.component.handleInput?.("\u001b[6~");
+  for (let index = 0; index < 20; index += 1) mounted.press("\u001b[6~");
   lines = mounted.component.render(100).map(stripTerminalSequences);
   assert.match(lines.join("\n"), /Target src\/long\.ts:30 RIGHT/);
   assert.match(lines.slice(1, 1 + reviewViewHeights(14).bodyHeight).join("\n"), /line-30/);
@@ -1972,13 +1931,13 @@ test("page movement counts each folded hunk as one rendered placeholder row", as
   };
   const mounted = await mountReview({ terminalRows: 14, model, assessments, record: record() });
   mounted.component.render(100);
-  mounted.component.handleInput?.("\u001b[6~");
-  let rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  mounted.press("\u001b[6~");
+  let rendered = mounted.screen(100);
   assert.match(rendered, /6\/12 hunks/);
   assert.match(rendered, /fold-6/);
 
-  for (let index = 0; index < 3; index += 1) mounted.component.handleInput?.("\u001b[6~");
-  rendered = mounted.component.render(100).map(stripTerminalSequences).join("\n");
+  for (let index = 0; index < 3; index += 1) mounted.press("\u001b[6~");
+  rendered = mounted.screen(100);
   assert.match(rendered, /12\/12 hunks/);
   assert.match(rendered, /fold-12/);
   await mounted.close();
@@ -2010,18 +1969,15 @@ test("e opens at the cursor's side-specific line, including revealed context", a
     spawnEditor: spawn,
   });
 
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("e");
+  mounted.press("j");
+  mounted.press("e");
   await settleInput();
-  mounted.component.handleInput?.("+");
+  mounted.press("+");
   await settleInput();
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("j");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Target src\/expand\.ts:14 RIGHT/,
-  );
-  mounted.component.handleInput?.("e");
+  mounted.press("j");
+  mounted.press("j");
+  assert.match(mounted.screen(100), /Target src\/expand\.ts:14 RIGHT/);
+  mounted.press("e");
   await settleInput();
 
   assert.deepEqual(launches, [["/repo/src/expand.ts:12"], ["/repo/src/expand.ts:14"]]);
@@ -2147,53 +2103,42 @@ async function mountWithOverlayHandle(options: {
   const log: OverlayLog = { events: [], hiddenDuringPrompt: [] };
   let hidden = false;
   let component: Component | undefined;
-  let resolveResult: ((value: RuntimeValue) => void) | undefined;
   let ready!: () => void;
   const readyPromise = new Promise<void>((resolve) => {
     ready = resolve;
   });
-  const resultPromise = new Promise<unknown>((resolve) => {
-    resolveResult = resolve;
-  });
-  const custom: ReviewViewHost["custom"] = async (factory, customOptions) => {
-    component = await factory(
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {
-        terminal: { rows: 24 },
-        requestRender: () => {},
-        stop: () => {},
-        start: () => {},
-      } as never,
-      PLAIN_THEME,
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      {} as never,
-      (value) => resolveResult?.(value),
-    );
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    customOptions?.onHandle?.({
-      hide: () => {},
-      setHidden: (value: boolean) => {
-        hidden = value;
-        log.events.push(value ? "hide" : "show");
-      },
-      isHidden: () => hidden,
-      focus: () => {},
-      unfocus: () => {},
-    } as never);
-    ready();
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    return (await resultPromise) as never;
+  const overlayHandle: OverlayHandle = {
+    hide: () => {},
+    setHidden: (value: boolean) => {
+      hidden = value;
+      log.events.push(value ? "hide" : "show");
+    },
+    isHidden: () => hidden,
+    focus: () => {},
+    unfocus: () => {},
+    isFocused: () => true,
+    getBounds: () => undefined,
   };
+  const showView = mountingCustom({
+    tui: makeTui(makeTerminal({ rows: 24 })),
+    theme: PLAIN_THEME,
+    drive: (mountedComponent, customOptions) => {
+      component = mountedComponent;
+      customOptions?.onHandle?.(overlayHandle);
+      ready();
+    },
+  });
+  const custom: ReviewViewHost["custom"] = showView;
   const host: ReviewViewHost = {
     custom,
     input: async (title, prefill) => {
       log.hiddenDuringPrompt.push(`input:${String(hidden)}`);
-      return await (options.input?.(title, prefill ?? "") ?? Promise.resolve(undefined));
+      return options.input?.(title, prefill ?? "") ?? Promise.resolve(undefined);
     },
     notify: () => {},
     select: async (title, choices) => {
       log.hiddenDuringPrompt.push(`select:${String(hidden)}`);
-      return await (options.select?.(title, [...choices]) ?? Promise.resolve(undefined));
+      return options.select?.(title, [...choices]) ?? Promise.resolve(undefined);
     },
     setEditorText: () => {},
   };
@@ -2211,9 +2156,8 @@ async function mountWithOverlayHandle(options: {
     createCommentId: () => "overlay-comment",
   });
   await readyPromise;
-  assert.ok(component?.handleInput);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  return { component: component as Component, log, completion };
+  assert.ok(component?.handleInput !== undefined);
+  return { component, log, completion };
 }
 
 const OVERLAY_PR: PullRequestMetadata = {
@@ -2234,8 +2178,8 @@ test("Finish hides the review overlay while the pull request prompts are open", 
   const mounted = await mountWithOverlayHandle({
     pullRequest: OVERLAY_PR,
     record: pullRequestRecord(),
-    select: async () => "Approve",
-    input: async () => "Looks good",
+    select: () => Promise.resolve("Approve"),
+    input: () => Promise.resolve("Looks good"),
   });
   mounted.component.handleInput?.("S");
   await mounted.completion;
@@ -2247,7 +2191,7 @@ test("Finish restores the review overlay when the outcome prompt is cancelled", 
   const mounted = await mountWithOverlayHandle({
     pullRequest: OVERLAY_PR,
     record: pullRequestRecord(),
-    select: async () => undefined,
+    select: () => Promise.resolve(undefined),
   });
   mounted.component.handleInput?.("S");
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -2258,7 +2202,7 @@ test("Finish restores the review overlay when the outcome prompt is cancelled", 
 
 test("Search hides the review overlay while its prompt is open", async () => {
   const mounted = await mountWithOverlayHandle({
-    input: async () => "needle",
+    input: () => Promise.resolve("needle"),
   });
   mounted.component.handleInput?.("/");
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -2289,8 +2233,8 @@ test("a file kept out by a read limit shows its notice in the list and the diff,
     reviewOrder: [big.path, ...ASSESSMENTS.reviewOrder],
   };
   const mounted = await mountReview({ terminalRows: 40, model, assessments });
-  mounted.component.handleInput?.("\u001b[D");
-  const rendered = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  mounted.press("\u001b[D");
+  const rendered = mounted.screen(120);
   assert.ok(rendered.includes(`\n   ${notice}`), "the file row carries the notice");
   assert.ok(
     rendered.includes("Cannot read diff: 2 MiB is over the 1 MiB file limit."),
@@ -2303,8 +2247,7 @@ test("a file kept out by a read limit shows its notice in the list and the diff,
   await mounted.close();
 });
 
-const screenOf = (mounted: MountedReview, width = 100) =>
-  mounted.component.render(width).map(stripTerminalSequences).join("\n");
+const screenOf = (mounted: MountedReview, width = 100) => mounted.screen(width);
 
 async function settled(): Promise<void> {
   for (let step = 0; step < 5; step += 1) await settleInput();
@@ -2317,19 +2260,19 @@ test("n/N and [/] move by hunk across files in risk order; ←/→ move by file"
     /1\/2 files · 0\/0 hunks .*No line selected/,
     "on the folded auth.ts row",
   );
-  mounted.component.handleInput?.("n");
+  mounted.press("n");
   assert.match(screenOf(mounted), /1\/2 files · 1\/1 hunks .*Target src\/auth\.ts:5 RIGHT/);
-  mounted.component.handleInput?.("n");
+  mounted.press("n");
   assert.match(screenOf(mounted), /2\/2 files · 1\/2 hunks .*Target src\/ordinary\.ts:1 RIGHT/);
-  mounted.component.handleInput?.("]");
+  mounted.press("]");
   assert.match(screenOf(mounted), /2\/2 files · 2\/2 hunks .*No line selected/, "the folded hunk");
-  mounted.component.handleInput?.("N");
+  mounted.press("N");
   assert.match(screenOf(mounted), /1\/2 hunks .*Target src\/ordinary\.ts:1 RIGHT/);
-  mounted.component.handleInput?.("[");
+  mounted.press("[");
   assert.match(screenOf(mounted), /1\/2 files · 1\/1 hunks .*Target src\/auth\.ts:5 RIGHT/);
-  mounted.component.handleInput?.("\u001b[C");
+  mounted.press("\u001b[C");
   assert.match(screenOf(mounted), /2\/2 files .*Target src\/ordinary\.ts:1 RIGHT/);
-  mounted.component.handleInput?.("\u001b[D");
+  mounted.press("\u001b[D");
   assert.match(screenOf(mounted), /1\/2 files .*Target src\/auth\.ts:5 RIGHT/);
   await mounted.close();
 });
@@ -2339,7 +2282,7 @@ test("j walks file rows, lines and fold placeholders; Enter unfolds a hunk at it
   const steps: string[] = [];
   const target = () => /(No line selected|Target \S+ \w+)/.exec(screenOf(mounted))?.[1] ?? "";
   for (let step = 0; step < 4; step += 1) {
-    mounted.component.handleInput?.("j");
+    mounted.press("j");
     steps.push(target());
   }
   assert.deepEqual(steps, [
@@ -2349,9 +2292,9 @@ test("j walks file rows, lines and fold placeholders; Enter unfolds a hunk at it
     "No line selected",
   ]);
   assert.match(screenOf(mounted), /2\/2 hunks/, "the last stop is low-2's placeholder");
-  mounted.component.handleInput?.("\r");
+  mounted.press("\r");
   assert.equal(target(), "Target src/ordinary.ts:20 RIGHT");
-  mounted.component.handleInput?.("k");
+  mounted.press("k");
   assert.equal(target(), "Target src/ordinary.ts:2 RIGHT");
   await mounted.close();
 });
@@ -2362,33 +2305,33 @@ test("a rule-folded file opens with Space and closes again; a folded hunk names 
   assert.match(screen, /Hidden: Seeded file fold/);
   assert.match(screen, /… @@ -20,2 \+20,2 @@ low-2 \(Formatting-only hunk\)/);
   assert.doesNotMatch(screen, /context high-1/);
-  mounted.component.handleInput?.(" ");
+  mounted.press(" ");
   screen = screenOf(mounted);
   assert.match(screen, /context high-1/);
   assert.doesNotMatch(screen, /Hidden: Seeded file fold/);
-  mounted.component.handleInput?.("j");
+  mounted.press("j");
   assert.match(screenOf(mounted), /Target src\/auth\.ts:5 RIGHT/);
-  mounted.component.handleInput?.(" ");
+  mounted.press(" ");
   assert.match(screenOf(mounted), /… @@ -5,2 \+5,2 @@ high-1 \(Folded by reviewer\)/);
-  mounted.component.handleInput?.("k");
-  mounted.component.handleInput?.(" ");
+  mounted.press("k");
+  mounted.press(" ");
   assert.match(screenOf(mounted), /Hidden: Seeded file fold/);
   await mounted.close();
 });
 
 test("/ searches changed lines; > and < move between matches with wraparound, opening folded files", async () => {
-  const mounted = await mountReview({ terminalRows: 40, input: async () => "needle" });
-  mounted.component.handleInput?.("/");
+  const mounted = await mountReview({ terminalRows: 40, input: () => Promise.resolve("needle") });
+  mounted.press("/");
   await settled();
   let screen = screenOf(mounted, 160);
   assert.match(screen, /search “needle”: 1\/2 · Target src\/ordinary\.ts:2 RIGHT/);
-  mounted.component.handleInput?.(">");
+  mounted.press(">");
   screen = screenOf(mounted, 160);
   assert.match(screen, /search “needle”: 2\/2 · Target src\/auth\.ts:6 LEFT/);
   assert.match(screen, /❯▾ M src\/auth\.ts/, "the folded file opened");
-  mounted.component.handleInput?.(">");
+  mounted.press(">");
   assert.match(screenOf(mounted, 160), /1\/2 · Target src\/ordinary\.ts:2 RIGHT/, "wraps forward");
-  mounted.component.handleInput?.("<");
+  mounted.press("<");
   assert.match(screenOf(mounted, 160), /2\/2 · Target src\/auth\.ts:6 LEFT/, "wraps back");
   await mounted.close();
 });
@@ -2399,19 +2342,19 @@ test("comments take GitHub's side: removed and context lines LEFT, added lines R
     terminalRows: 40,
     createCommentId: () => `c-${(next += 1)}`,
   });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("j");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("j");
   assert.match(screenOf(mounted), /Target src\/auth\.ts:6 LEFT/);
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("Explain why this removal is safe.");
-  mounted.component.handleInput?.("\r");
-  mounted.component.handleInput?.("\u001b[C");
-  mounted.component.handleInput?.("j");
+  mounted.press("c");
+  mounted.press("Explain why this removal is safe.");
+  mounted.press("\r");
+  mounted.press("\u001b[C");
+  mounted.press("j");
   assert.match(screenOf(mounted), /Target src\/ordinary\.ts:2 RIGHT/);
-  mounted.component.handleInput?.("c");
-  mounted.component.handleInput?.("Please cover this branch.");
-  mounted.component.handleInput?.("\r");
+  mounted.press("c");
+  mounted.press("Please cover this branch.");
+  mounted.press("\r");
   await mounted.close();
   const comments = mounted.savedRecords.at(-1)?.comments ?? [];
   assert.deepEqual(
@@ -2428,8 +2371,8 @@ test("comments take GitHub's side: removed and context lines LEFT, added lines R
 
 test("m marks the hunk reviewed: the record's head and time update and the hunk folds", async () => {
   const mounted = await mountReview({ terminalRows: 40, now: () => "2026-03-03T02:01:00.000Z" });
-  mounted.component.handleInput?.("n");
-  mounted.component.handleInput?.("m");
+  mounted.press("n");
+  mounted.press("m");
   const screen = screenOf(mounted);
   assert.match(screen, /… @@ -5,2 \+5,2 @@ high-1 \(Already reviewed in this review\)/);
   assert.match(screen, /1 reviewed/);
@@ -2448,8 +2391,8 @@ test("a resumed review folds reviewed hunks and starts at the first unreviewed h
   assert.match(screen, /2\/2 files · 2\/2 hunks · 2 reviewed .*No line selected/, "on low-2");
   assert.match(screen, /… @@ -1,2 \+1,2 @@ low-1 \(Already reviewed in this review\)/);
   assert.match(screen, /… @@ -20,2 \+20,2 @@ low-2 \(Formatting-only hunk\)/);
-  mounted.component.handleInput?.("[");
-  mounted.component.handleInput?.("[");
+  mounted.press("[");
+  mounted.press("[");
   assert.match(screenOf(mounted), /… @@ -5,2 \+5,2 @@ high-1 \(Already reviewed in this review\)/);
   await mounted.close();
 });
@@ -2490,15 +2433,15 @@ test("r reads the changes again; reviewed marks and comments follow their conten
   const mounted = await mountReview({
     terminalRows: 50,
     record: reviewed,
-    reload: async () => {
+    reload: () => {
       reads += 1;
-      return refreshed;
+      return Promise.resolve(refreshed);
     },
   });
   let screen = screenOf(mounted, 120);
   assert.match(screen, /low-1 \(Already reviewed in this review · 1 comment inside\)/);
   assert.match(screen, /2 comments ·/, "nothing outdated yet");
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.equal(reads, 1);
   screen = screenOf(mounted, 120);
@@ -2512,7 +2455,7 @@ test("r reads the changes again; reviewed marks and comments follow their conten
   assert.match(screen, /1 reviewed/);
   assert.match(screen, /2 comments \(1 outdated\)/);
   assert.match(screen, /✎ \(outdated, was src\/ordinary\.ts:21\) Its hunk changes\./);
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(screenOf(mounted, 120), /nothing changed/);
   await mounted.close();
@@ -2526,7 +2469,7 @@ test("r reads the changes again; reviewed marks and comments follow their conten
 
 test("a target that cannot change says so on r", async () => {
   const mounted = await mountReview({ terminalRows: 40 });
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   assert.match(screenOf(mounted, 120), /This review's target cannot change/);
   await mounted.close();
 });
@@ -2537,14 +2480,14 @@ test("a finished side-chat tool call reads the changes again, once per call", as
   const mounted = await mountReview({
     terminalRows: 40,
     createReviewChat: () => fakeChat,
-    reload: async () => {
+    reload: () => {
       reads += 1;
-      return MODEL;
+      return Promise.resolve(MODEL);
     },
   });
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press(" ");
+  mounted.press("j");
+  mounted.press("a");
   const call = {
     role: "tool" as const,
     toolCallId: "edit-1",
@@ -2563,7 +2506,7 @@ test("a finished side-chat tool call reads the changes again, once per call", as
   fakeChat.emitUpdate();
   await settled();
   assert.equal(reads, 1, "the same call does not refresh twice");
-  mounted.component.handleInput?.("\u001b");
+  mounted.press("\u001b");
   await mounted.close();
 });
 
@@ -2591,9 +2534,9 @@ test("f and F step through recorded reviewer findings on a working-tree review",
   const asked: string[][] = [];
   const mounted = await mountReview({
     terminalRows: 40,
-    loadFindings: async (paths) => {
+    loadFindings: (paths) => {
       asked.push([...paths]);
-      return { recorded, changeTimes: new Map() };
+      return Promise.resolve({ recorded, changeTimes: new Map() });
     },
   });
   await settled();
@@ -2604,16 +2547,16 @@ test("f and F step through recorded reviewer findings on a working-tree review",
   );
   let screen = screenOf(mounted, 120);
   assert.match(screen, /src\/ordinary\.ts +⚑1/);
-  mounted.component.handleInput?.("f");
+  mounted.press("f");
   screen = screenOf(mounted, 120);
   assert.match(screen, /▶ ▾ ⚑ high finding F1 L2\s*\n\s+keeps the needle/);
   assert.match(screen, /2\/2 files/);
-  mounted.component.handleInput?.("F");
+  mounted.press("F");
   assert.match(screenOf(mounted, 120), /▶ ▾ ⚑ high finding F1 L2/, "one finding: F wraps to it");
   await mounted.close();
 
   const fixed = await mountReview({ terminalRows: 40 });
-  fixed.component.handleInput?.("f");
+  fixed.press("f");
   assert.match(screenOf(fixed, 120), /No recorded review findings\./);
   await fixed.close();
 });
@@ -2658,9 +2601,9 @@ test("after r moves the comparison, the saved review names the new base and head
   const mounted = await mountReview({
     terminalRows: 50,
     record: reviewed,
-    reload: async () => moved,
+    reload: () => Promise.resolve(moved),
   });
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(screenOf(mounted, 120), /2 comments \(1 outdated\)/, "drawn outdated as before");
   await mounted.close();
@@ -2680,12 +2623,12 @@ test("a failed refresh keeps the ids; a refresh that lands after the view closed
   let fail = true;
   const failing = await mountReview({
     terminalRows: 40,
-    reload: async () => {
-      if (fail) throw new Error("git gone");
-      return MODEL;
+    reload: () => {
+      if (fail) return Promise.reject(new Error("git gone"));
+      return Promise.resolve(MODEL);
     },
   });
-  failing.component.handleInput?.("r");
+  failing.press("r");
   await settled();
   await failing.close();
   assert.equal(failing.savedRecords.at(-1)?.baseSha, MODEL.baseSha);
@@ -2700,7 +2643,7 @@ test("a failed refresh keeps the ids; a refresh that lands after the view closed
         land = resolve;
       }),
   });
-  late.component.handleInput?.("r");
+  late.press("r");
   await settled();
   await late.close();
   assert.equal(late.savedRecords.length, 1);
@@ -2713,14 +2656,14 @@ test("a failed refresh keeps the ids; a refresh that lands after the view closed
 test("a review that cannot draw closes at once, saves through the store, and says so once", async () => {
   let broken = false;
   let calls = 0;
-  const theme = reinterpretHostValue<Theme>({
-    fg: (_color: string, text: string) => {
+  class BreakableTheme extends PlainTheme {
+    override fg(_color: ThemeColor, text: string): string {
       calls += 1;
       if (broken) throw new Error("theme \u001b]52;c;eA==\u0007broke\nmore");
       return text;
-    },
-    bold: (text: string) => text,
-  });
+    }
+  }
+  const theme = new BreakableTheme();
   const mounted = await mountReview({
     terminalRows: 30,
     theme,
@@ -2759,9 +2702,11 @@ test("a key that throws in the review is shown and the review can still be left"
       return NOW;
     },
   });
-  mounted.component.handleInput?.("]");
+  mounted.press("]");
   failNow = true;
-  assert.doesNotThrow(() => mounted.component.handleInput?.("m"));
+  assert.doesNotThrow(() => {
+    mounted.press("m");
+  });
   failNow = false;
   assert.match(screenOf(mounted, 120), /That key failed: clock broke/);
   await mounted.close();
@@ -2856,11 +2801,11 @@ test("after a refresh moves the hunk, the comment stays under its text and the r
     terminalRows: 60,
     model: first,
     record: r2Record(first, r2Comment(first, "RIGHT", 21)),
-    reload: async () => moved,
+    reload: () => Promise.resolve(moved),
   });
   await expandR2(mounted);
   assert.match(rowAbove(mounted), /added B/);
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(rowAbove(mounted), /added B/, "still under its text");
   assert.doesNotMatch(screenOf(mounted, 140), /outdated/);
@@ -2911,10 +2856,10 @@ test("a comment on a deleted line (LEFT) follows its text when the new side move
     terminalRows: 60,
     model: first,
     record: r2Record(first, r2Comment(first, "LEFT", removed.oldLine)),
-    reload: async () => moved,
+    reload: () => Promise.resolve(moved),
   });
   await expandR2(mounted);
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(rowAbove(mounted), /line 20 removed/);
   await mounted.close();
@@ -2932,10 +2877,10 @@ test("a comment whose text changed is drawn outdated, never under other text", a
     terminalRows: 60,
     model: first,
     record: r2Record(first, r2Comment(first, "RIGHT", 21)),
-    reload: async () => changed,
+    reload: () => Promise.resolve(changed),
   });
   await expandR2(mounted);
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(screenOf(mounted, 140), /1 comments \(1 outdated\)/);
   assert.match(screenOf(mounted, 140), /outdated, was/);
@@ -2948,7 +2893,7 @@ test("a refresh in which only the commented hunk moved names its new line", asyn
     const moved = r2Model(shift > 0);
     const hunk = (shift > 0 ? moved : full).files[0]?.hunks[1];
     assert.ok(hunk);
-    return { ...full, headSha: "same-head", files: [{ ...full.files[0]!, hunks: [hunk] }] };
+    return { ...full, headSha: "same-head", files: [{ ...full.files[0], hunks: [hunk] }] };
   };
   const first = only(0);
   const moved = only(1);
@@ -2958,10 +2903,10 @@ test("a refresh in which only the commented hunk moved names its new line", asyn
     terminalRows: 60,
     model: first,
     record: { ...r2Record(first, comment) },
-    reload: async () => moved,
+    reload: () => Promise.resolve(moved),
   });
   await expandR2(mounted);
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settled();
   assert.match(rowAbove(mounted), /added B/);
   await mounted.close();
@@ -3010,11 +2955,12 @@ test("resume: a comment on expanded context re-expands that context and sits und
 
 test("resume: a comment on expanded context whose text is gone is outdated, and keeps no expansion", async () => {
   const fixture = expansionReviewFixture();
-  const changed: ExecRunner = async () => ({
-    stdout: `${Array.from({ length: 40 }, (_unused, index) => `other line ${index + 1}`).join("\n")}\n`,
-    stderr: "",
-    code: 0,
-  });
+  const changed: ExecRunner = () =>
+    Promise.resolve({
+      stdout: `${Array.from({ length: 40 }, (_unused, index) => `other line ${index + 1}`).join("\n")}\n`,
+      stderr: "",
+      code: 0,
+    });
   const mounted = await mountReview({
     terminalRows: 60,
     ...fixture,
@@ -3024,7 +2970,7 @@ test("resume: a comment on expanded context whose text is gone is outdated, and 
   mounted.component.render(120);
   await settleInput();
   await settleInput();
-  const screen = mounted.component.render(120).map(stripTerminalSequences).join("\n");
+  const screen = mounted.screen(120);
   assert.match(screen, /outdated, was src\/expand\.ts:5\) About this unchanged line\./);
   assert.doesNotMatch(screen, /other line/);
   await mounted.close();
@@ -3037,12 +2983,12 @@ test("refresh: when a hunk moved, context read for its old place is dropped and 
     terminalRows: 70,
     ...fixture,
     record: { ...fixture.record, comments: [expandedContextComment(fixture, 5)] },
-    reload: async () => moved.model,
+    reload: () => Promise.resolve(moved.model),
   });
   mounted.component.render(120);
   await settleInput();
   await settleInput();
-  mounted.component.handleInput?.("r");
+  mounted.press("r");
   await settleInput();
   await settleInput();
   await settleInput();
@@ -3099,31 +3045,26 @@ test("the copy key copies the selected lines as code and a folded hunk as a diff
   const mounted = await mountReview({
     terminalRows: 30,
     ...mixedReviewFixture(),
-    copyText: async (text) => {
+    copyText: (text) => {
       copied.push(text);
+      return Promise.resolve();
     },
   });
   mounted.component.render(100);
-  for (let step = 0; step < 4; step += 1) mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.(COPY);
+  for (let step = 0; step < 4; step += 1) mounted.press("j");
+  mounted.press(COPY);
   await settleInput();
   assert.deepEqual(copied, ["const extra = 3;"], "one line, without its + marker");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Copied 1 line\./,
-  );
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  mounted.component.handleInput?.(SHIFT_DOWN);
-  mounted.component.handleInput?.(COPY);
+  assert.match(mounted.screen(100), /Copied 1 line\./);
+  mounted.press(SHIFT_DOWN);
+  mounted.press(SHIFT_DOWN);
+  mounted.press(COPY);
   await settleInput();
   assert.equal(copied.at(-1), "const extra = 3;\nconst after = 4;\nconst tail = 5;");
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Copied 3 lines\./,
-  );
+  assert.match(mounted.screen(100), /Copied 3 lines\./);
 
-  mounted.component.handleInput?.(" ");
-  mounted.component.handleInput?.(COPY);
+  mounted.press(" ");
+  mounted.press(COPY);
   await settleInput();
   assert.equal(
     copied.at(-1),
@@ -3138,20 +3079,14 @@ test("the copy key copies the selected lines as code and a folded hunk as a diff
       " const tail = 5;",
     ].join("\n"),
   );
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Copied the hunk as a diff \(7 lines\)/,
-  );
+  assert.match(mounted.screen(100), /Copied the hunk as a diff \(7 lines\)/);
 
-  mounted.component.handleInput?.("g");
+  mounted.press("g");
   const before = copied.length;
-  mounted.component.handleInput?.(COPY);
+  mounted.press(COPY);
   await settleInput();
   assert.equal(copied.length, before);
-  assert.match(
-    mounted.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Nothing to copy on a file's row/,
-  );
+  assert.match(mounted.screen(100), /Nothing to copy on a file's row/);
   await mounted.close();
 });
 
@@ -3159,28 +3094,20 @@ test("the copy key says so when the clipboard fails or is not wired, and the rev
   const failing = await mountReview({
     terminalRows: 30,
     ...mixedReviewFixture(),
-    copyText: async () => {
-      throw new Error("no display");
-    },
+    copyText: () => Promise.reject(new Error("no display")),
   });
   failing.component.render(100);
-  failing.component.handleInput?.("j");
-  failing.component.handleInput?.(COPY);
+  failing.press("j");
+  failing.press(COPY);
   await settleInput();
-  assert.match(
-    failing.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Cannot copy to the clipboard: no display/,
-  );
+  assert.match(failing.screen(100), /Cannot copy to the clipboard: no display/);
   await failing.close();
 
   const none = await mountReview({ terminalRows: 30, ...mixedReviewFixture() });
   none.component.render(100);
-  none.component.handleInput?.("j");
-  none.component.handleInput?.(COPY);
-  assert.match(
-    none.component.render(100).map(stripTerminalSequences).join("\n"),
-    /Copying is not available here/,
-  );
+  none.press("j");
+  none.press(COPY);
+  assert.match(none.screen(100), /Copying is not available here/);
   await none.close();
 });
 
@@ -3226,7 +3153,7 @@ test("the open file's row stays pinned on the first diff row while its body scro
   const atTop = frame();
   const firstDiffRow = fileRows(atTop)[0];
   assert.ok(firstDiffRow !== undefined, atTop.join("\n"));
-  for (let step = 0; step < 8; step += 1) mounted.component.handleInput?.("j");
+  for (let step = 0; step < 8; step += 1) mounted.press("j");
   const scrolled = frame();
   assert.match(scrolled.join("\n"), /↑[1-9]/u, "the diff scrolled");
   assert.deepEqual(fileRows(scrolled), [firstDiffRow], scrolled.join("\n"));
@@ -3265,12 +3192,12 @@ test("mouse: every left press on the diff is taken so Pi selects and copies noth
   );
   assert.equal(mouse({ ...mouseOn(mounted, 20), type: "wheel" }), undefined);
 
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("c");
+  mounted.press("j");
+  mounted.press("j");
+  mounted.press("c");
   assert.deepEqual(mouse(mouseOn(mounted, "const tail = 5;", "press")), taken);
   assert.deepEqual(mouse(mouseOn(mounted, "const tail = 5;")), taken);
-  mounted.component.handleInput?.(ESCAPE);
+  mounted.press(ESCAPE);
   assert.match(
     statusOf(mounted),
     /Target src\/mixed\.ts:12 LEFT/,
@@ -3287,8 +3214,8 @@ test("mouse: with the chat beside the diff, a press on the diff focuses the revi
   });
   const width = REVIEW_CHAT_SPLIT_MIN_WIDTH;
   const mouse = (event: TuiMouseEvent) => mounted.component.handleMouse?.(event);
-  mounted.component.handleInput?.("j");
-  mounted.component.handleInput?.("a");
+  mounted.press("j");
+  mounted.press("a");
   assert.match(
     mounted.component.render(width).map(stripTerminalSequences)[0] ?? "",
     /Chat \[FOCUSED\]/,
@@ -3306,8 +3233,8 @@ test("mouse: with the chat beside the diff, a press on the diff focuses the revi
   );
   assert.match(statusOf(mounted, width), /Target src\/mixed\.ts:12 RIGHT/);
 
-  mounted.component.handleInput?.("\t");
+  mounted.press("\t");
   assert.equal(mouse(mouseOn(mounted, 6, "press", 20, width - 1)), undefined);
-  mounted.component.handleInput?.(SHIFT_TAB);
+  mounted.press(SHIFT_TAB);
   await mounted.close();
 });

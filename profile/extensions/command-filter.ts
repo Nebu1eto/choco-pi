@@ -6,7 +6,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
 
-type FilterableRunnerPrototype = typeof ExtensionRunner.prototype & {
+type FilterableRunnerPrototype = Omit<ExtensionRunner, "getRegisteredCommands"> & {
+  getRegisteredCommands: (this: ExtensionRunner) => ResolvedCommand[];
   __chocoPiCommandFilterApplied?: boolean;
 };
 
@@ -38,10 +39,10 @@ function hideBuiltinCommands(current: AutocompleteProvider): AutocompleteProvide
       current.applyCompletion(lines, cursorLine, cursorCol, item, prefix),
   };
   if (current.triggerCharacters) wrapped.triggerCharacters = current.triggerCharacters;
-  const shouldTriggerFileCompletion = current.shouldTriggerFileCompletion;
+  const shouldTriggerFileCompletion = current.shouldTriggerFileCompletion?.bind(current);
   if (shouldTriggerFileCompletion) {
     wrapped.shouldTriggerFileCompletion = (lines, cursorLine, cursorCol) =>
-      shouldTriggerFileCompletion.call(current, lines, cursorLine, cursorCol);
+      shouldTriggerFileCompletion(lines, cursorLine, cursorCol);
   }
   return wrapped;
 }

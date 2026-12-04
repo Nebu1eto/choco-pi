@@ -84,26 +84,35 @@ class OverlayPane implements Component, Focusable {
       this.scrollTop = Math.max(0, this.scrollTop + (event.wheelDelta ?? 0));
       return { handled: true, render: true };
     }
+    return this.borderGesture(event) ?? this.bodyGesture(event);
+  }
+
+  private borderGesture(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type === "press" && event.button === "left" && event.x === 0) {
       this.dragging = true;
       return { handled: true, capture: true, render: true };
     }
-    if ((event.type === "drag" || event.type === "release") && this.dragging) {
-      if (event.type === "release") this.dragging = false;
-      this.callbacks.resizeTo(widthFromBorderColumn(this.tui.terminal.columns, event.screenX));
-      return { handled: true, render: true };
+    if ((event.type !== "drag" && event.type !== "release") || !this.dragging) return undefined;
+    if (event.type === "release") this.dragging = false;
+    this.callbacks.resizeTo(widthFromBorderColumn(this.tui.terminal.columns, event.screenX));
+    return { handled: true, render: true };
+  }
+
+  private pressBody(event: TuiMouseEvent, visible: number, onBody: boolean): TuiMouseEventResult {
+    const row = this.scrollTop + visible;
+    if (onBody && this.surface.pointer({ kind: "press", row, extend: event.shift })) {
+      this.selecting = true;
+      this.requestFocus();
+      return { handled: true, capture: true, render: true };
     }
+    return { handled: true, render: false };
+  }
+
+  private bodyGesture(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const visible = event.y - this.headerRows;
     const onBody = event.x >= BORDER_WIDTH && visible >= 0 && visible < this.bodyRows;
-    if (event.type === "press" && event.button === "left" && onBody) {
-      const row = this.scrollTop + visible;
-      if (this.surface.pointer({ kind: "press", row, extend: event.shift })) {
-        this.selecting = true;
-        this.requestFocus();
-        return { handled: true, capture: true, render: true };
-      }
-    }
-    if (event.type === "press" && event.button === "left") return { handled: true, render: false };
+    if (event.type === "press" && event.button === "left")
+      return this.pressBody(event, visible, onBody);
     if (event.type === "drag" && this.selecting) {
       const row = this.scrollTop + Math.max(-1, Math.min(this.bodyRows, visible));
       this.surface.pointer({ kind: "drag", row });
@@ -113,14 +122,12 @@ class OverlayPane implements Component, Focusable {
       this.selecting = false;
       return { handled: true };
     }
-    if (event.type === "click") {
-      this.requestFocus();
-      if (event.button === "left" && onBody) {
-        this.surface.pointer({ kind: "click", row: this.scrollTop + visible });
-      }
-      return { handled: true, render: true };
+    if (event.type !== "click") return undefined;
+    this.requestFocus();
+    if (event.button === "left" && onBody) {
+      this.surface.pointer({ kind: "click", row: this.scrollTop + visible });
     }
-    return undefined;
+    return { handled: true, render: true };
   }
 
   invalidate(): void {
@@ -135,7 +142,9 @@ export function createOverlayHost(
 ): PaneHost {
   let handle: OverlayHandle | undefined;
   const surface = guardSurface(view, callbacks);
-  const pane = new OverlayPane(tui, surface, callbacks, () => host.focus());
+  const pane = new OverlayPane(tui, surface, callbacks, () => {
+    host.focus();
+  });
 
   surface.attachScroller({
     top: () => pane.scrollTop,

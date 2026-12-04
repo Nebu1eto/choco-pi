@@ -44,7 +44,7 @@ test("visible ref fallback excludes direct fill args and rich input recovery nev
 
   const diagnostic = buildVisibleRefFallbackDiagnosticFromSnapshot({
     snapshotData,
-    target: target!,
+    target: target,
   });
   assert.equal(diagnostic?.candidates.length, 2);
   assert.deepEqual(
@@ -100,7 +100,7 @@ test("visible ref fallback builds direct current-ref actions for non-fill text c
 
   const diagnostic = buildVisibleRefFallbackDiagnosticFromSnapshot({
     snapshotData,
-    target: target!,
+    target: target,
   });
   assert.deepEqual(
     diagnostic?.candidates.map((candidate) => [candidate.ref, candidate.role, candidate.args]),
@@ -155,7 +155,7 @@ test("selector recovery parses locator select targets and still requires exact n
   });
   assert.ok(target);
   assert.equal(
-    buildVisibleRefFallbackDiagnosticFromSnapshot({ snapshotData, target: target! }),
+    buildVisibleRefFallbackDiagnosticFromSnapshot({ snapshotData, target: target }),
     undefined,
   );
 });
@@ -219,7 +219,7 @@ test("semantic fill visible-ref resolution is internal-only and requires one exa
     [undefined],
   );
   assert.equal(
-    JSON.stringify(sanitizeVisibleRefFallbackDiagnostic(diagnostic!)).includes("private search"),
+    JSON.stringify(sanitizeVisibleRefFallbackDiagnostic(diagnostic)).includes("private search"),
     false,
   );
 

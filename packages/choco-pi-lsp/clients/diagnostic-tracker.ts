@@ -43,10 +43,51 @@ export interface DiagnosticTracker {
 let _tracker: DiagnosticTracker | null = null;
 
 export function getDiagnosticTracker(): DiagnosticTracker {
-  if (!_tracker) {
-    _tracker = createDiagnosticTracker();
-  }
+  _tracker ??= createDiagnosticTracker();
   return _tracker;
+}
+
+type TopViolations = SessionStats["topViolations"];
+type RepeatOffenders = SessionStats["repeatOffenders"];
+
+function topViolationsFrom(shown: Map<string, TrackerEntry>): TopViolations {
+  const ruleCounts = new Map<string, number>();
+  const rulePaths = new Map<string, Set<string>>();
+  for (const entry of shown.values()) {
+    ruleCounts.set(entry.ruleId, (ruleCounts.get(entry.ruleId) ?? 0) + 1);
+    if (!rulePaths.has(entry.ruleId)) rulePaths.set(entry.ruleId, new Set());
+    rulePaths.get(entry.ruleId)?.add(entry.filePath);
+  }
+  return [...ruleCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([ruleId, count]) => ({
+      ruleId,
+      count,
+      samplePaths: [...(rulePaths.get(ruleId) ?? new Set<string>())]
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, 3),
+    }));
+}
+
+function repeatOffendersFrom(occurrenceCounts: Map<string, number>): RepeatOffenders {
+  return [...occurrenceCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([k, count]) => {
+      const parts = k.split(":");
+      const lineStr = parts.pop() ?? "1";
+      const ruleId = parts.pop() ?? "unknown";
+      const filePath = parts.join(":");
+      return {
+        key: k,
+        ruleId,
+        filePath,
+        line: Number.parseInt(lineStr, 10) || 1,
+        count,
+      };
+    });
 }
 
 export function createDiagnosticTracker(): DiagnosticTracker {
@@ -61,8 +102,8 @@ export function createDiagnosticTracker(): DiagnosticTracker {
   return {
     trackShown(diagnostics: Diagnostic[]) {
       for (const d of diagnostics) {
-        const ruleId = d.rule || d.id || "unknown";
-        const line = d.line || 1;
+        const ruleId = (d.rule ?? "") || (d.id ?? "") || "unknown";
+        const line = (d.line ?? 0) || 1;
         const k = key(d.filePath, ruleId, line);
         occurrenceCounts.set(k, (occurrenceCounts.get(k) ?? 0) + 1);
 
@@ -93,50 +134,13 @@ export function createDiagnosticTracker(): DiagnosticTracker {
     },
 
     getStats(): SessionStats {
-      const ruleCounts = new Map<string, number>();
-      const rulePaths = new Map<string, Set<string>>();
-      for (const entry of shown.values()) {
-        ruleCounts.set(entry.ruleId, (ruleCounts.get(entry.ruleId) || 0) + 1);
-        if (!rulePaths.has(entry.ruleId)) rulePaths.set(entry.ruleId, new Set());
-        rulePaths.get(entry.ruleId)?.add(entry.filePath);
-      }
-
-      const topViolations = [...ruleCounts.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10)
-        .map(([ruleId, count]) => ({
-          ruleId,
-          count,
-          samplePaths: [...(rulePaths.get(ruleId) ?? new Set<string>())]
-            .sort((a, b) => a.localeCompare(b))
-            .slice(0, 3),
-        }));
-
-      const repeatOffenders = [...occurrenceCounts.entries()]
-        .filter(([, count]) => count >= 2)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10)
-        .map(([k, count]) => {
-          const parts = k.split(":");
-          const lineStr = parts.pop() ?? "1";
-          const ruleId = parts.pop() ?? "unknown";
-          const filePath = parts.join(":");
-          return {
-            key: k,
-            ruleId,
-            filePath,
-            line: Number.parseInt(lineStr, 10) || 1,
-            count,
-          };
-        });
-
       return {
         totalShown,
         totalAutoFixed,
         totalAgentFixed,
         totalUnresolved: totalShown - totalAutoFixed - totalAgentFixed,
-        topViolations,
-        repeatOffenders,
+        topViolations: topViolationsFrom(shown),
+        repeatOffenders: repeatOffendersFrom(occurrenceCounts),
       };
     },
 

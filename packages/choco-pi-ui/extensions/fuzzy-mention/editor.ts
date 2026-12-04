@@ -32,12 +32,12 @@ export function extractFileMention(
   cursorCol: number,
 ): MentionContext | undefined {
   const beforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
-  const quoted = beforeCursor.match(/(?:^|[\s([{])@"([^"\n]*)$/u);
+  const quoted = /(?:^|[\s([{])@"([^"\n]*)$/u.exec(beforeCursor);
   if (quoted) {
     const query = quoted[1] ?? "";
     return { prefix: `@"${query}`, query };
   }
-  const match = beforeCursor.match(/(?:^|[\s([{])@([^\s@]*)$/u);
+  const match = /(?:^|[\s([{])@([^\s@]*)$/u.exec(beforeCursor);
   if (!match) return undefined;
   const query = match[1] ?? "";
   return { prefix: `@${query}`, query };

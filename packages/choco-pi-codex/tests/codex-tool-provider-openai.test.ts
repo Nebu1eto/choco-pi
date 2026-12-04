@@ -1,3 +1,5 @@
+import { requestUrl } from "./request-url.ts";
+import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -93,18 +95,18 @@ function plainRegistry(options: RegistryOptions) {
     getAll: () => [...all],
     isUsingOAuth: (candidate: Model<Api>) =>
       candidate.provider === "openai" && options.openAIOAuth === true,
-    async getApiKeyAndHeaders(
+    getApiKeyAndHeaders(
       candidate: Model<Api>,
     ): ReturnType<CodexToolProviderModelRegistry["getApiKeyAndHeaders"]> {
       authProviders.push(candidate.provider);
       const headers: ProviderHeaders = { ...options.headers };
       if (candidate.provider === "openai-codex") headers["chatgpt-account-id"] = "legacy-acct";
-      return {
+      return Promise.resolve({
         ok: true,
         apiKey: tokenFor(candidate, options),
         headers,
         baseUrl: candidate.baseUrl,
-      };
+      });
     },
   } satisfies CodexToolProviderModelRegistry;
   return { registry, authProviders };
@@ -137,16 +139,16 @@ class FixtureModelRegistry extends ModelRegistry {
     return candidate.provider === "openai" && this.#options.openAIOAuth === true;
   }
 
-  override async getApiKeyAndHeaders(
+  override getApiKeyAndHeaders(
     candidate: Model<Api>,
   ): ReturnType<ModelRegistry["getApiKeyAndHeaders"]> {
     this.authProviders.push(candidate.provider);
-    return {
+    return Promise.resolve({
       ok: true,
       apiKey: tokenFor(candidate, this.#options),
       headers: { ...this.#options.headers },
       baseUrl: candidate.baseUrl,
-    };
+    });
   }
 }
 
@@ -198,7 +200,7 @@ async function createHost(
     setActiveTools: () => {},
     refreshTools: () => {},
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => Promise.resolve(true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => {},
   } satisfies ExtensionActions;
@@ -297,8 +299,8 @@ test("a non-OpenAI conversation credential is never forwarded", async () => {
     (error) =>
       error instanceof CodexToolProviderError &&
       error.kind === "missing_credentials" &&
-      /\/login openai \(Sign in with ChatGPT\)/.test(error.message) &&
-      /\/login openai-codex/.test(error.message),
+      error.message.includes("/login openai (Sign in with ChatGPT)") &&
+      error.message.includes("/login openai-codex"),
   );
   await assert.rejects(
     resolveOpenAICodexToolProvider(registry),
@@ -322,8 +324,8 @@ test("no ChatGPT account id header or env value is sent for openai", async () =>
   assert.equal(headers.has("chatgpt-account-id"), false);
   assert.equal(headers.get("authorization"), `Bearer ${SIGN_IN_TOKEN}`);
   const env = codexToolProviderEnv(provider);
-  assert.equal(env["PI_CODEX_ACCOUNT_ID"], "");
-  assert.equal(env["PI_CODEX_BASE_URL"], OPENAI_PLATFORM_BASE_URL);
+  assert.equal(env.PI_CODEX_ACCOUNT_ID, "");
+  assert.equal(env.PI_CODEX_BASE_URL, OPENAI_PLATFORM_BASE_URL);
 });
 
 test("web_run search route fails fast for openai before any credential lookup", async () => {
@@ -335,8 +337,8 @@ test("web_run search route fails fast for openai before any credential lookup", 
     error instanceof CodexToolProviderError &&
     error.kind === "unsupported" &&
     error.message === OPENAI_PLATFORM_WEB_RUN_UNSUPPORTED_REASON &&
-    /\/alpha\/search/.test(error.message) &&
-    /api\.openai\.com/.test(error.message);
+    error.message.includes("/alpha/search") &&
+    error.message.includes("api.openai.com");
   await assert.rejects(
     resolveCodexToolProvider({ model: openAIModel(), modelRegistry: registry }, undefined, {
       capability: "search",
@@ -371,11 +373,11 @@ test("web_run tool reports the api.openai.com limitation for the openai model", 
   const tool = createWebSearchTool("web_run", { sessionId: "owner" });
   const root = await mkdtemp(join(tmpdir(), "choco-pi-web-run-bin-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const previous = process.env["PI_CODEX_WEB_RUN_BIN"];
-  process.env["PI_CODEX_WEB_RUN_BIN"] = join(root, "never-spawned");
+  const previous = process.env.PI_CODEX_WEB_RUN_BIN;
+  process.env.PI_CODEX_WEB_RUN_BIN = join(root, "never-spawned");
   t.after(() => {
-    if (previous === undefined) delete process.env["PI_CODEX_WEB_RUN_BIN"];
-    else process.env["PI_CODEX_WEB_RUN_BIN"] = previous;
+    if (previous === undefined) delete process.env.PI_CODEX_WEB_RUN_BIN;
+    else process.env.PI_CODEX_WEB_RUN_BIN = previous;
   });
   await assert.rejects(
     tool.execute("call", { search_query: [{ q: "x" }] }, undefined, undefined, host.context),
@@ -420,7 +422,7 @@ test("view_image description calls api.openai.com Responses with an openai model
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     requests.push({
-      url: String(input),
+      url: requestUrl(input),
       headers: new Headers(init?.headers),
       body: await new Response(init?.body).text(),
     });
@@ -443,9 +445,10 @@ test("view_image description calls api.openai.com Responses with an openai model
   assert.equal(request.url, `${OPENAI_PLATFORM_BASE_URL}/responses`);
   assert.equal(request.headers.has("chatgpt-account-id"), false);
   assert.equal(request.headers.get("authorization"), `Bearer ${SIGN_IN_TOKEN}`);
-  const body: { model?: string; reasoning?: { summary?: string } } = JSON.parse(request.body);
+  const body: unknown = JSON.parse(request.body);
+  assert.ok(isJsonObject(body));
   assert.equal(body.model, "gpt-5.4-mini");
-  assert.equal(body.reasoning?.summary, undefined);
+  assert.equal(isJsonObject(body.reasoning) ? body.reasoning.summary : undefined, undefined);
   assert.deepEqual(host.registry.authProviders, ["openai"]);
 });
 

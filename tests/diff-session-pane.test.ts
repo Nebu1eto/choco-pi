@@ -3,18 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, OverlayHandle } from "@earendil-works/pi-tui";
 import { Container, HStack, ScrollView, VStack } from "@earendil-works/pi-tui";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import type {
   DiffSnapshot,
   DiffSource,
@@ -28,7 +20,6 @@ import type {
 import type { TurnTreeProvider } from "../profile/extensions/lib/changes/types.ts";
 import { DIFF_SUBCOMMANDS, parseDiffCommand } from "../profile/extensions/diff/ui/command.ts";
 import {
-  registerDiffPane,
   TOGGLE_SHORTCUT,
   type DiffPaneDependencies,
 } from "../profile/extensions/diff/ui/controller.ts";
@@ -54,7 +45,15 @@ import {
   type DiffPaneDefault,
 } from "../profile/extensions/lib/agent-preferences.ts";
 import type { SessionBaselineChoice } from "../profile/extensions/lib/changes/types.ts";
-import { FakeClock, FakeTui } from "./diff-actions-fakes.ts";
+import {
+  FakeClock,
+  FakeTui,
+  loadDiffPane,
+  paneCommandContext,
+  defaultStatusDependencies,
+  type DefaultStatusOptions,
+  type DiffPaneProbe,
+} from "./diff-actions-fakes.ts";
 
 const PREFS = prefsPath("/agent");
 const CHECKPOINT: SnapshotBaseline = { kind: "checkpoint", label: "turn 1 (edit b please)" };
@@ -147,11 +146,11 @@ class SourceStore implements DiffStore {
     if (this.gate) await this.gate;
     if (!this.disposed) this.read();
   }
-  async loadFile(): Promise<{ revision: number; body: FileBody }> {
-    return { revision: this.reads, body: { kind: "binary" } };
+  loadFile(): Promise<{ revision: number; body: FileBody }> {
+    return Promise.resolve({ revision: this.reads, body: { kind: "binary" } });
   }
-  async loadContext(): Promise<never> {
-    throw new Error("not used");
+  loadContext(): Promise<never> {
+    return Promise.reject(new Error("not used"));
   }
   setSource(source: DiffSource): void {
     this.sources.push(source);
@@ -167,9 +166,6 @@ class SourceStore implements DiffStore {
   }
 }
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-type Shortcut = { handler: (ctx: ExtensionContext) => Promise<void> | void };
-
 function chatRoot() {
   const transcript = new ScrollView(new Container(), { follow: "end", primary: true });
   const dock = new VStack([{ component: new Lines(["editor"]), shrink: 1, minSize: 3 }]);
@@ -180,115 +176,8 @@ function chatRoot() {
   return { root, transcript };
 }
 
-function setup(
-  options: {
-    mode?: ExtensionContext["mode"];
-    files?: Map<string, string>;
-    root?: RuntimeValue;
-    world?: Map<string, string[]>;
-    defaultStatus?: DiffPaneDefault;
-    readDefaultStatus?: () => Promise<DiffPaneDefault>;
-    writeDefaultStatus?: (status: DiffPaneDefault) => Promise<void>;
-    onDefaultStatusChange?: (listener: (status: DiffPaneDefault) => void) => () => void;
-    sessionBaseline?: () => SessionBaselineChoice;
-  } = {},
-) {
-  const handlers = new Map<string, Handler[]>();
-  const bus = new Map<string, Array<(data: RuntimeValue) => void>>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  const shortcuts = new Map<string, Shortcut>();
-  const notices: string[] = [];
-  const stores: SourceStore[] = [];
-  const world = options.world ?? new Map<string, string[]>();
-  const files = options.files ?? new Map<string, string>();
-  const clock = new FakeClock();
-  const viewport = chatRoot();
-  const tui = new RecordingTui(options.root === undefined ? viewport.root : options.root);
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    events: {
-      on: (channel: string, handler: (data: RuntimeValue) => void) => {
-        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
-        return () => {};
-      },
-      emit: (channel: string, data: RuntimeValue) => {
-        for (const handler of bus.get(channel) ?? []) handler(data);
-      },
-    },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: (key: string, shortcut: Shortcut) => {
-      shortcuts.set(key, shortcut);
-    },
-  };
-  const mode = options.mode ?? "tui";
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    mode,
-    hasUI: mode !== "print",
-    cwd: "/repo",
-    ui: {
-      notify: (message: string) => notices.push(message),
-      getEditorText: () => "",
-      setEditorText: () => {},
-    },
-  });
-  const io: PrefsIo = {
-    read: async (path) => files.get(path),
-    write: async (path, contents) => {
-      files.set(path, contents);
-    },
-  };
-  const deps: DiffPaneDependencies = {
-    createStore: (_cwd, checkpoints, source) => {
-      const store = new SourceStore(world, checkpoints, source);
-      stores.push(store);
-      return store;
-    },
-    clock,
-    prefsIo: io,
-    agentDir: () => "/agent",
-    probe: () => tui,
-    styler: () => plainPaneStyler,
-    renderFileBody: () => [],
-    listTurns: () => [],
-  };
-  if (options.readDefaultStatus) deps.readDefaultStatus = options.readDefaultStatus;
-  else if (options.defaultStatus !== undefined) {
-    const status = options.defaultStatus;
-    deps.readDefaultStatus = async () => status;
-  }
-  if (options.writeDefaultStatus) deps.writeDefaultStatus = options.writeDefaultStatus;
-  if (options.onDefaultStatusChange) deps.onDefaultStatusChange = options.onDefaultStatusChange;
-  if (options.sessionBaseline) deps.sessionBaseline = options.sessionBaseline;
-  const probe = registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), deps);
-  const fire = async (event: string, payload: RuntimeValue = {}) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
-  };
-  const run = async (args = "") => {
-    const command = commands.get("diff");
-    assert.ok(command);
-    await command.handler(args, ctx);
-  };
-  const store = (index = -1): SourceStore => {
-    const value = stores.at(index);
-    assert.ok(value, "a store exists");
-    return value;
-  };
-  const docked = () => viewport.root.children[0] instanceof HStack;
-  const header = () => {
-    const view = probe.session()?.view;
-    assert.ok(view, "a view exists");
-    return view.renderHeader(120, false).join("\n");
-  };
-  const body = () => {
-    const view = probe.session()?.view;
-    assert.ok(view, "a view exists");
-    return view.renderBody(120, false).join("\n");
-  };
-  const settle = async () => {
+function settleTimers(clock: FakeClock): () => Promise<void> {
+  return async () => {
     for (let round = 0; round < 6; round += 1) {
       for (const [id, timer] of clock.timers) {
         clock.timers.delete(id);
@@ -297,12 +186,84 @@ function setup(
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
   };
+}
+
+function paneText(probe: DiffPaneProbe) {
+  const view = () => {
+    const value = probe.session()?.view;
+    assert.ok(value, "a view exists");
+    return value;
+  };
+  return {
+    header: () => view().renderHeader(120, false).join("\n"),
+    body: () => view().renderBody(120, false).join("\n"),
+  };
+}
+
+function filePrefsIo(files: Map<string, string>): PrefsIo {
+  return {
+    read: (path) => Promise.resolve(files.get(path)),
+    write: (path, contents) => {
+      files.set(path, contents);
+      return Promise.resolve();
+    },
+  };
+}
+
+async function setup(
+  options: DefaultStatusOptions & {
+    mode?: ExtensionContext["mode"];
+    files?: Map<string, string>;
+    root?: RuntimeValue;
+    world?: Map<string, string[]>;
+    sessionBaseline?: () => SessionBaselineChoice;
+  } = {},
+) {
+  const notices: string[] = [];
+  const stores: SourceStore[] = [];
+  const world = options.world ?? new Map<string, string[]>();
+  const files = options.files ?? new Map<string, string>();
+  const clock = new FakeClock();
+  const viewport = chatRoot();
+  const tui = new RecordingTui(options.root === undefined ? viewport.root : options.root);
+  const ctx = paneCommandContext(options.mode ?? "tui", notices);
+  const deps: DiffPaneDependencies = {
+    createStore: (_cwd, checkpoints, source) => {
+      const store = new SourceStore(world, checkpoints, source);
+      stores.push(store);
+      return store;
+    },
+    clock,
+    prefsIo: filePrefsIo(files),
+    agentDir: () => "/agent",
+    probe: () => tui,
+    styler: () => plainPaneStyler,
+    renderFileBody: () => [],
+    listTurns: () => [],
+    ...defaultStatusDependencies(options),
+  };
+  if (options.sessionBaseline) deps.sessionBaseline = options.sessionBaseline;
+  const { probe, fixture } = await loadDiffPane(deps);
+  const fire = async (event: string, payload: RuntimeValue = {}) => {
+    await fixture.emit(event, payload, ctx);
+  };
+  const run = async (args = "") => {
+    await fixture.command("diff").handler(args, ctx);
+  };
+  const store = (index = -1): SourceStore => {
+    const value = stores.at(index);
+    assert.ok(value, "a store exists");
+    return value;
+  };
+  const docked = () => viewport.root.children[0] instanceof HStack;
+  const { header, body } = paneText(probe);
+  const settle = settleTimers(clock);
   return {
     fire,
     run,
-    fakePi,
-    shortcuts,
-    commands,
+    fakePi: fixture.pi,
+    shortcuts: fixture.extension.shortcuts,
+    commands: fixture.extension.commands,
     ctx,
     tui,
     viewport,
@@ -320,7 +281,7 @@ function setup(
 }
 
 test("bare /diff, open, focus and the toggle shortcut open on the session source and name its baseline", async () => {
-  const h = setup({ world: new Map([["session", ["b.txt"]]]) });
+  const h = await setup({ world: new Map([["session", ["b.txt"]]]) });
   await h.fire("session_start", { reason: "startup" });
   await h.run("");
   assert.ok(h.docked(), "docked beside the transcript");
@@ -351,7 +312,7 @@ test("an explicit source applies until the pane closes and is never remembered",
     ["session", ["b.txt"]],
     ["uncommitted", ["a.txt", "b.txt"]],
   ]);
-  const h = setup({ world });
+  const h = await setup({ world });
   await h.fire("session_start", { reason: "startup" });
   await h.run("source uncommitted");
   assert.ok(h.docked(), "/diff source opens the pane when it is closed");
@@ -419,11 +380,12 @@ test("preferences: old files keep their saved width, odd values fall back, seria
 test("/diff auto off stops automatic opening and persists off; /diff auto on restores auto", async () => {
   const world = new Map([["session", ["b.txt"]]]);
   let saved: DiffPaneDefault = "auto";
-  const readDefaultStatus = async () => saved;
-  const writeDefaultStatus = async (status: DiffPaneDefault) => {
+  const readDefaultStatus = () => Promise.resolve(saved);
+  const writeDefaultStatus = (status: DiffPaneDefault) => {
     saved = status;
+    return Promise.resolve();
   };
-  const h = setup({ world, readDefaultStatus, writeDefaultStatus });
+  const h = await setup({ world, readDefaultStatus, writeDefaultStatus });
   await h.fire("session_start", { reason: "startup" });
   await h.run("auto off");
   await h.settle();
@@ -432,7 +394,7 @@ test("/diff auto off stops automatic opening and persists off; /diff auto on res
   await h.settle();
   assert.equal(h.docked(), false, "off: nothing opens");
 
-  const again = setup({ world, files: h.files, readDefaultStatus, writeDefaultStatus });
+  const again = await setup({ world, files: h.files, readDefaultStatus, writeDefaultStatus });
   await again.fire("session_start", { reason: "startup" });
   await again.fire("tool_execution_end", { toolName: "edit" });
   await again.settle();
@@ -447,7 +409,7 @@ test("/diff auto off stops automatic opening and persists off; /diff auto on res
 
 test("defaultStatus on opens the diff panel on startup, can be closed by /diff, and opens again next session", async () => {
   const world = new Map<string, string[]>();
-  const h = setup({ world, defaultStatus: "on" });
+  const h = await setup({ world, defaultStatus: "on" });
   await h.fire("session_start", { reason: "startup" });
   assert.ok(h.docked(), "opens at startup even before any changes exist");
   assert.equal(h.tui.paneFocused(), false, "focus stays in the prompt editor");
@@ -466,7 +428,7 @@ test("defaultStatus on opens the diff panel on startup, can be closed by /diff, 
 
 test("defaultStatus off never opens automatically, allows manual /diff, and stays closed next session", async () => {
   const world = new Map([["session", ["b.txt"]]]);
-  const h = setup({
+  const h = await setup({
     world,
     defaultStatus: "off",
     sessionBaseline: () => ({ kind: "checkpoint", tree: "c0ffee", label: "turn 1" }),
@@ -491,7 +453,7 @@ test("defaultStatus off never opens automatically, allows manual /diff, and stay
 });
 
 test("defaultStatus auto opens on resumed session only when it has changes", async () => {
-  const emptyResumed = setup({
+  const emptyResumed = await setup({
     world: new Map(),
     defaultStatus: "auto",
     sessionBaseline: () => ({ kind: "checkpoint", tree: "c0ffee", label: "turn 1" }),
@@ -500,7 +462,7 @@ test("defaultStatus auto opens on resumed session only when it has changes", asy
   await emptyResumed.settle();
   assert.equal(emptyResumed.docked(), false, "resumed session with no changes stays closed");
 
-  const changedResumed = setup({
+  const changedResumed = await setup({
     world: new Map([["session", ["resumed.ts"]]]),
     defaultStatus: "auto",
     sessionBaseline: () => ({ kind: "checkpoint", tree: "c0ffee", label: "turn 1" }),
@@ -513,7 +475,7 @@ test("defaultStatus auto opens on resumed session only when it has changes", asy
 
 test("a tool event racing a slow startup preference load obeys the loaded off preference", async () => {
   let resolvePref: (value: DiffPaneDefault) => void = () => {};
-  const h = setup({
+  const h = await setup({
     world: new Map([["session", ["race.ts"]]]),
     readDefaultStatus: () =>
       new Promise<DiffPaneDefault>((resolve) => {
@@ -532,7 +494,7 @@ test("live preference updates via settings.json immediately update automatic ope
   const agentDir = await mkdtemp(path.join(tmpdir(), "diff-pane-pref-"));
   try {
     const world = new Map([["session", ["live.ts"]]]);
-    const h = setup({
+    const h = await setup({
       world,
       readDefaultStatus: async () => (await readAgentPreferencesAsync(agentDir)).diffPaneDefault,
       writeDefaultStatus: async (status) => {
@@ -568,7 +530,7 @@ test("live preference updates via settings.json immediately update automatic ope
 
 test("a file-changing tool call docks the pane without focus; read-only tools and no change do not", async () => {
   const world = new Map<string, string[]>();
-  const h = setup({ world });
+  const h = await setup({ world });
   await h.fire("session_start", { reason: "startup" });
   await h.fire("tool_execution_end", { toolName: "read" });
   await h.settle();
@@ -594,7 +556,7 @@ test("a file-changing tool call docks the pane without focus; read-only tools an
 });
 
 test("a subagent's completion can open it too", async () => {
-  const h = setup({ world: new Map([["session", ["by-subagent.txt"]]]) });
+  const h = await setup({ world: new Map([["session", ["by-subagent.txt"]]]) });
   await h.fire("session_start", { reason: "startup" });
   h.fakePi.events.emit("subagents:completed", { id: "x" });
   await h.settle();
@@ -603,7 +565,7 @@ test("a subagent's completion can open it too", async () => {
 
 test("closing stops automatic opening for the session until the user opens the pane again", async () => {
   const world = new Map([["session", ["b.txt"]]]);
-  const h = setup({ world });
+  const h = await setup({ world });
   await h.fire("session_start", { reason: "startup" });
   await h.fire("tool_execution_end", { toolName: "edit" });
   await h.settle();
@@ -633,7 +595,7 @@ test("closing stops automatic opening for the session until the user opens the p
 
 test("narrow terminals, regular mode and an unexpected layout never get a list or an overlay; one hint", async () => {
   const world = new Map([["session", ["b.txt"]]]);
-  const narrow = setup({ world });
+  const narrow = await setup({ world });
   narrow.tui.terminal.columns = 60;
   await narrow.fire("session_start", { reason: "startup" });
   await narrow.fire("tool_execution_end", { toolName: "edit" });
@@ -646,7 +608,7 @@ test("narrow terminals, regular mode and an unexpected layout never get a list o
   assert.match(narrow.notices[0] ?? "", /did not open by itself: the terminal is 60 columns wide/u);
   assert.doesNotMatch(narrow.notices[0] ?? "", /b\.txt/u, "no inline list");
 
-  const regular = setup({ world });
+  const regular = await setup({ world });
   regular.tui.mode = "regular";
   await regular.fire("session_start", { reason: "startup" });
   await regular.fire("tool_execution_end", { toolName: "edit" });
@@ -654,7 +616,7 @@ test("narrow terminals, regular mode and an unexpected layout never get a list o
   assert.equal(regular.docked(), false);
   assert.match(regular.notices.join("\n"), /fullscreen mode/u);
 
-  const odd = setup({ world, root: new VStack([new Lines(["only child"])]) });
+  const odd = await setup({ world, root: new VStack([new Lines(["only child"])]) });
   await odd.fire("session_start", { reason: "startup" });
   await odd.fire("tool_execution_end", { toolName: "edit" });
   await odd.settle();
@@ -665,7 +627,7 @@ test("narrow terminals, regular mode and an unexpected layout never get a list o
 
 test("an overlay opened by hand says why on the pane's own message line, not behind it", async () => {
   const world = new Map([["session", ["b.txt"]]]);
-  const odd = setup({ world, root: new VStack([new Lines(["only child"])]) });
+  const odd = await setup({ world, root: new VStack([new Lines(["only child"])]) });
   await odd.fire("session_start", { reason: "startup" });
   await odd.run("");
   assert.equal(odd.tui.overlays, 1);
@@ -678,7 +640,7 @@ test("an overlay opened by hand says why on the pane's own message line, not beh
 
 test("print, RPC and ACP sessions never open anything by themselves", async () => {
   for (const mode of ["print", "rpc", "json"] as const) {
-    const h = setup({ mode, world: new Map([["session", ["b.txt"]]]) });
+    const h = await setup({ mode, world: new Map([["session", ["b.txt"]]]) });
     await h.fire("session_start", { reason: "startup" });
     await h.fire("tool_execution_end", { toolName: "edit" });
     h.fakePi.events.emit("subagents:completed", { id: "z" });
@@ -690,7 +652,7 @@ test("print, RPC and ACP sessions never open anything by themselves", async () =
 });
 
 test("a session that ends while the check reads git never gets a host", async () => {
-  const h = setup({ world: new Map([["session", ["b.txt"]]]) });
+  const h = await setup({ world: new Map([["session", ["b.txt"]]]) });
   h.tui.terminal.columns = 60;
   await h.fire("session_start", { reason: "startup" });
   await h.fire("tool_execution_end", { toolName: "bash" });
@@ -723,8 +685,8 @@ test("in Zed, /diff sends the session's changes as native diffs, old text from t
       readers: (_root, base) => {
         bases.push(base);
         return {
-          readOld: async () => ({ kind: "text", text: "old\n" }),
-          readNew: async () => ({ kind: "text", text: "new\n" }),
+          readOld: () => Promise.resolve({ kind: "text", text: "old\n" }),
+          readNew: () => Promise.resolve({ kind: "text", text: "new\n" }),
           dispose: () => {},
         };
       },
@@ -739,7 +701,7 @@ test("in Zed, /diff sends the session's changes as native diffs, old text from t
 });
 
 test("the open pane refreshes the session source after tools, subagents, settling, turns, and on request", async () => {
-  const h = setup({ world: new Map([["session", ["b.txt"]]]) });
+  const h = await setup({ world: new Map([["session", ["b.txt"]]]) });
   await h.fire("session_start", { reason: "startup" });
   await h.run("");
   const store = h.store();

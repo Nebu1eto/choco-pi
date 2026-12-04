@@ -16,14 +16,14 @@ const MAX_NODE_KIND_CHARS = 80;
 const NODE_KIND_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function hasStructuralIntent(intent: Omit<StructuralIntent, "pattern" | "lang">): boolean {
-  return !!(
-    intent.nodeKind ||
-    intent.insideKind ||
-    intent.hasKind ||
-    intent.hasDescendantKind ||
-    intent.follows ||
-    intent.precedes
-  );
+  return [
+    intent.nodeKind,
+    intent.insideKind,
+    intent.hasKind,
+    intent.hasDescendantKind,
+    intent.follows,
+    intent.precedes,
+  ].some((value) => value !== undefined && value !== "");
 }
 
 export function synthesizeReplaceRule(intent: StructuralIntent & { rewrite: string }): string {
@@ -46,7 +46,7 @@ interface SynthesizedRule {
   precedes?: SynthesizedRelation;
 }
 
-export function synthesizeRule(intent: StructuralIntent): string {
+function assertCoherentIntent(intent: StructuralIntent): boolean {
   const hasPattern = !!intent.pattern?.trim();
   const hasNodeKind = !!intent.nodeKind?.trim();
   if (hasPattern === hasNodeKind) {
@@ -57,13 +57,10 @@ export function synthesizeRule(intent: StructuralIntent): string {
   if (intent.hasKind?.trim() && intent.hasDescendantKind?.trim()) {
     throw new Error("has_kind and has_descendant_kind are mutually exclusive");
   }
+  return hasNodeKind;
+}
 
-  const language = canonicalLanguage(intent.lang);
-
-  const rule: SynthesizedRule = hasNodeKind
-    ? { kind: assertSafeNodeKind(intent.nodeKind ?? "", "node_kind") }
-    : { pattern };
-
+function applyKindRelations(rule: SynthesizedRule, intent: StructuralIntent): void {
   if (intent.insideKind) {
     rule.inside = {
       kind: assertSafeNodeKind(intent.insideKind, "inside_kind"),
@@ -79,6 +76,9 @@ export function synthesizeRule(intent: StructuralIntent): string {
       stopBy: "end",
     };
   }
+}
+
+function applySiblingRelations(rule: SynthesizedRule, intent: StructuralIntent): void {
   if (intent.follows) {
     assertSafePattern(intent.follows, "follows");
     rule.follows = { pattern: intent.follows };
@@ -87,6 +87,16 @@ export function synthesizeRule(intent: StructuralIntent): string {
     assertSafePattern(intent.precedes, "precedes");
     rule.precedes = { pattern: intent.precedes };
   }
+}
+
+export function synthesizeRule(intent: StructuralIntent): string {
+  const hasNodeKind = assertCoherentIntent(intent);
+  const language = canonicalLanguage(intent.lang);
+  const rule: SynthesizedRule = hasNodeKind
+    ? { kind: assertSafeNodeKind(intent.nodeKind ?? "", "node_kind") }
+    : { pattern: intent.pattern };
+  applyKindRelations(rule, intent);
+  applySiblingRelations(rule, intent);
 
   const doc = {
     id: "agent-rule",

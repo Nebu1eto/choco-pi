@@ -19,6 +19,13 @@ type GetLogStorageSummaryResultContract = {
 const LOG_DIR = getGlobalPiLensDir();
 const LOGS_SUBDIR = path.join(LOG_DIR, "logs");
 
+function addUnrotatedLogNames(dir: string, names: Set<string>): void {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir)) {
+    if (entry.endsWith(".log") && !ROTATED_BACKUP_RE.test(entry)) names.add(entry);
+  }
+}
+
 export function getManagedLogFiles(dir: string = LOG_DIR): string[] {
   const names = new Set<string>();
 
@@ -29,13 +36,7 @@ export function getManagedLogFiles(dir: string = LOG_DIR): string[] {
   }
 
   try {
-    if (fs.existsSync(dir)) {
-      for (const entry of fs.readdirSync(dir)) {
-        if (entry.endsWith(".log") && !ROTATED_BACKUP_RE.test(entry)) {
-          names.add(entry);
-        }
-      }
-    }
+    addUnrotatedLogNames(dir, names);
   } catch {}
 
   return [...names].sort((a, b) => a.localeCompare(b));
@@ -81,6 +82,20 @@ function getFileSizeMB(filePath: string): number {
   }
 }
 
+function deleteExpiredLog(
+  filePath: string,
+  file: string,
+  deleted: string[],
+  errors: string[],
+): void {
+  try {
+    fs.unlinkSync(filePath);
+    deleted.push(file);
+  } catch (err) {
+    errors.push(`${file}: ${String(err)}`);
+  }
+}
+
 export function cleanupOldLogs(
   directory: string,
   pattern: RegExp,
@@ -102,18 +117,10 @@ export function cleanupOldLogs(
 
       const filePath = path.join(directory, file);
       const ageDays = getFileAgeDays(filePath);
-
-      if (ageDays > maxAge) {
-        try {
-          fs.unlinkSync(filePath);
-          deleted.push(file);
-        } catch (err) {
-          errors.push(`${file}: ${err}`);
-        }
-      }
+      if (ageDays > maxAge) deleteExpiredLog(filePath, file, deleted, errors);
     }
   } catch (err) {
-    errors.push(`Directory read failed: ${err}`);
+    errors.push(`Directory read failed: ${String(err)}`);
   }
 
   return { deleted, errors };
@@ -198,6 +205,21 @@ export function runLogCleanup(dbg?: (msg: string) => void): RunLogCleanupResultC
   return results;
 }
 
+function dailyLogFileSummaries(): { name: string; sizeMB: number; ageDays: number }[] {
+  if (!fs.existsSync(LOGS_SUBDIR)) return [];
+  return fs
+    .readdirSync(LOGS_SUBDIR)
+    .filter((name) => name.endsWith(".jsonl"))
+    .map((name) => {
+      const filePath = path.join(LOGS_SUBDIR, name);
+      return {
+        name: `logs/${name}`,
+        sizeMB: getFileSizeMB(filePath),
+        ageDays: getFileAgeDays(filePath),
+      };
+    });
+}
+
 export function getLogStorageSummary(): GetLogStorageSummaryResultContract {
   const files: { name: string; sizeMB: number; ageDays: number }[] = [];
   let totalMB = 0;
@@ -213,16 +235,9 @@ export function getLogStorageSummary(): GetLogStorageSummaryResultContract {
   }
 
   try {
-    if (fs.existsSync(LOGS_SUBDIR)) {
-      const dailyFiles = fs.readdirSync(LOGS_SUBDIR);
-      for (const name of dailyFiles) {
-        if (!name.endsWith(".jsonl")) continue;
-        const filePath = path.join(LOGS_SUBDIR, name);
-        const sizeMB = getFileSizeMB(filePath);
-        const ageDays = getFileAgeDays(filePath);
-        files.push({ name: `logs/${name}`, sizeMB, ageDays });
-        totalMB += sizeMB;
-      }
+    for (const daily of dailyLogFileSummaries()) {
+      files.push(daily);
+      totalMB += daily.sizeMB;
     }
   } catch {}
 

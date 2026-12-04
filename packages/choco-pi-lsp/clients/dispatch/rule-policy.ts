@@ -1,5 +1,6 @@
 import { arr, obj, opt, str, compile } from "@earendil-works/pi-schema";
 import { normalizeRuleId } from "./rule-id-normalize.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export interface RulePolicyEntry {
   disable?: string[];
@@ -28,7 +29,7 @@ const isRulePolicyEntry = compile(RulePolicyEntrySchema).check;
 const RulePolicyContainerSchema = obj({}, { open: true });
 const isRulePolicyContainer = compile(RulePolicyContainerSchema).check;
 
-function parseRulePolicyMap<T>(value: T): RulePolicyMap | undefined {
+function parseRulePolicyMap(value: RuntimeValue): RulePolicyMap | undefined {
   if (!isRulePolicyContainer(value)) return undefined;
   const policyMap: RulePolicyMap = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -73,9 +74,9 @@ function matchesRule(entry: string, raw: string, normalized: string): boolean {
   return normalizeRuleId(entry) === normalized;
 }
 
-export function applyRulePolicy<T extends { rule?: string; code?: string }, P>(
+export function applyRulePolicy<T extends { rule?: string; code?: string }>(
   diagnostics: T[],
-  rawPolicyMap: P | undefined,
+  rawPolicyMap: RuntimeValue,
 ): T[] {
   if (!rawPolicyMap) return diagnostics;
   const policyMap = parseRulePolicyMap(rawPolicyMap);
@@ -97,7 +98,7 @@ export function applyRulePolicy<T extends { rule?: string; code?: string }, P>(
   });
 }
 
-export function rulePolicyMapFromConfig<T>(rules: T | undefined): RulePolicyMap | undefined {
+export function rulePolicyMapFromConfig(rules: RuntimeValue): RulePolicyMap | undefined {
   if (!rules) return undefined;
   const parsed = parseRulePolicyMap(rules);
   if (!parsed) return undefined;

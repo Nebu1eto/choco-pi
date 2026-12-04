@@ -27,6 +27,7 @@ export function isPaneTarget(target: ReviewTarget, query: CommentQuery): boolean
         target.target === undefined || (query.branch !== null && target.target === query.branch)
       );
     case "pr":
+    default:
       return false;
   }
 }
@@ -40,6 +41,7 @@ function reviewLabel(target: ReviewTarget): string {
     case "branch":
       return `branch review against ${target.base}`;
     case "pr":
+    default:
       return `pull request #${target.number} review`;
   }
 }
@@ -57,6 +59,7 @@ function placement(location: CommentLocation): CommentPlacement {
     case "hidden":
       return { status: "outdated", message: "Its file's contents are hidden." };
     case "outdated":
+    default:
       return { status: "outdated", message: location.message };
   }
 }

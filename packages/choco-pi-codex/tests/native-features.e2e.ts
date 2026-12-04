@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createNativeHost, NATIVE_LIVE_MODEL } from "./native-host-support.ts";
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { makeExtensionUIContext } from "../../../tests/helpers/host-fixtures.ts";
 
 const live = process.env.CHOCO_PI_NATIVE_LIVE === "1";
 
@@ -56,12 +56,11 @@ test(
 for (const scenario of ["native", "off", "sse", "fallback"] as const) {
   test(`steering UI correlates real GPT-6 delivery: ${scenario}`, { skip: !live }, async () => {
     const frames: string[][] = [];
-    // SAFETY: The production native input hook uses only setWidget in this SDK UI fixture.
-    const uiContext = {
-      setWidget(_key: string, lines: string[] | undefined) {
-        if (lines) frames.push([...lines]);
+    const uiContext = makeExtensionUIContext({
+      setWidget: (_key, content) => {
+        if (Array.isArray(content)) frames.push([...content]);
       },
-    } as ExtensionUIContext;
+    });
     const host = await createNativeHost({
       enabled: scenario !== "off",
       transport: scenario === "sse" ? "sse" : "websocket-cached",
@@ -84,7 +83,7 @@ for (const scenario of ["native", "off", "sse", "fallback"] as const) {
     });
     try {
       assert.equal(host.session.model?.id, NATIVE_LIVE_MODEL);
-      assert.equal(host.session.model?.provider, "openai-codex");
+      assert.equal(host.session.model.provider, "openai-codex");
       await host.session.prompt("Explain five approaches to sorting a list with examples.");
       await steer;
       const rendered = frames.flat().join("\n");
@@ -109,7 +108,7 @@ for (const scenario of ["native", "off", "sse", "fallback"] as const) {
         last.content.some((part) => part.type === "text" && part.text.includes("STEERING_UI_OK")),
       );
       console.log(
-        JSON.stringify({ scenario, model: host.session.model?.id, frames, ...host.observations }),
+        JSON.stringify({ scenario, model: host.session.model.id, frames, ...host.observations }),
       );
     } finally {
       await host.dispose();

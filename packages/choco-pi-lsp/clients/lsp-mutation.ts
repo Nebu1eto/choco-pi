@@ -6,7 +6,7 @@ import {
   logReadGuardEvent,
   type ReadGuardEditBatchSummary,
 } from "./read-guard-logger.ts";
-import { appendProjectChange, type ProjectChangeSource } from "./project-changes.ts";
+import { appendProjectChange } from "./project-changes.ts";
 import type { AppliedWorkspaceEdit } from "./lsp/edits.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 
@@ -159,7 +159,7 @@ function uniqueDetails(
               end: Math.max(previous.range.end, detail.range.end),
             }
           : (previous.range ?? detail.range),
-      importsChanged: previous.importsChanged || detail.importsChanged,
+      importsChanged: (previous.importsChanged ?? false) || detail.importsChanged,
     });
   }
   return files.map(
@@ -172,71 +172,98 @@ function uniqueDetails(
   );
 }
 
+type MutationFileDetail = ReturnType<typeof uniqueDetails>[number];
+
+function stampReadGuard(context: LspMutationContext, filePath: string): void {
+  if (!context.readGuard) return;
+  try {
+    context.readGuard.recordWritten(filePath);
+  } catch (err) {
+    context.dbg?.(`lsp mutation read-guard stamp failed for ${filePath}: ${String(err)}`);
+  }
+}
+
+function appendMutationProjectChange(
+  context: LspMutationContext,
+  filePath: string,
+  detail: MutationFileDetail,
+): void {
+  const runtime = context.runtime;
+  if (!runtime?.bumpFileSeq) return;
+  const { projectSeq, fileSeq } = runtime.bumpFileSeq(filePath);
+  try {
+    appendProjectChange(context.cwd, {
+      seq: projectSeq,
+      timestamp: new Date().toISOString(),
+      sessionId: runtime.telemetrySessionId ?? "unknown",
+      turnIndex: runtime.turnIndex ?? 0,
+
+      source: context.source,
+      filePath,
+      fileSeq,
+      changedRange: detail.range,
+    });
+  } catch (err) {
+    context.dbg?.(`lsp mutation project change append failed for ${filePath}: ${String(err)}`);
+  }
+}
+
+function trackMutationRange(
+  context: LspMutationContext,
+  filePath: string,
+  detail: MutationFileDetail,
+): void {
+  if (!context.cacheManager) return;
+  try {
+    context.cacheManager.addModifiedRange(
+      filePath,
+      detail.range ?? { start: 1, end: 1 },
+      detail.importsChanged ?? true,
+      context.cwd,
+      context.runtime?.telemetrySessionId,
+    );
+  } catch (err) {
+    context.dbg?.(`lsp mutation modified-range tracking failed for ${filePath}: ${String(err)}`);
+  }
+}
+
+function recordAutofixOnce(context: LspMutationContext, filePath: string): void {
+  if (!context.recordAutofix || context.source !== "autofix") return;
+  const key = normalizeMapKey(filePath);
+  const seen = context.autofixRecordedPaths ?? new Set<string>();
+  context.autofixRecordedPaths = seen;
+  if (seen.has(key)) return;
+  if (seen.size >= MAX_SAMPLES) {
+    const oldest = seen.values().next().value;
+    if (oldest) seen.delete(oldest);
+  }
+  seen.add(key);
+  context.recordAutofix(filePath);
+}
+
 function bookkeepLspMutation(
   context: LspMutationContext,
   files: string[],
   fileDetails: AppliedWorkspaceEdit["fileDetails"],
 ): void {
-  const details = uniqueDetails(files, fileDetails);
-  for (const detail of details) {
+  for (const detail of uniqueDetails(files, fileDetails)) {
     const filePath = path.resolve(detail.filePath);
-    if (context.readGuard) {
-      try {
-        context.readGuard.recordWritten(filePath);
-      } catch (err) {
-        context.dbg?.(`lsp mutation read-guard stamp failed for ${filePath}: ${err}`);
-      }
-    }
-    const runtime = context.runtime;
-    if (runtime?.bumpFileSeq) {
-      const { projectSeq, fileSeq } = runtime.bumpFileSeq(filePath);
-      try {
-        appendProjectChange(context.cwd, {
-          seq: projectSeq,
-          timestamp: new Date().toISOString(),
-          sessionId: runtime.telemetrySessionId ?? "unknown",
-          turnIndex: runtime.turnIndex ?? 0,
-
-          // SAFETY: The parser checks the source against the closed ProjectChangeSource values before constructing this entry.
-          source: context.source as ProjectChangeSource,
-          filePath,
-          fileSeq,
-          changedRange: detail.range,
-        });
-      } catch (err) {
-        context.dbg?.(`lsp mutation project change append failed for ${filePath}: ${err}`);
-      }
-    }
-    if (context.cacheManager) {
-      try {
-        context.cacheManager.addModifiedRange(
-          filePath,
-          detail.range ?? { start: 1, end: 1 },
-          detail.importsChanged ?? true,
-          context.cwd,
-          runtime?.telemetrySessionId,
-        );
-      } catch (err) {
-        context.dbg?.(`lsp mutation modified-range tracking failed for ${filePath}: ${err}`);
-      }
-    }
-    if (context.recordAutofix && context.source === "autofix") {
-      const key = normalizeMapKey(filePath);
-      const seen = context.autofixRecordedPaths ?? new Set<string>();
-      context.autofixRecordedPaths = seen;
-      if (!seen.has(key)) {
-        if (seen.size >= MAX_SAMPLES) {
-          const oldest = seen.values().next().value;
-          if (oldest) seen.delete(oldest);
-        }
-        seen.add(key);
-        context.recordAutofix(filePath);
-      }
-    }
+    stampReadGuard(context, filePath);
+    appendMutationProjectChange(context, filePath, detail);
+    trackMutationRange(context, filePath, detail);
+    recordAutofixOnce(context, filePath);
   }
   if (context.publishFilesTouched && files.length > 0) {
     context.publishFilesTouched(files);
   }
+}
+
+function mutationCommitStatus(
+  status: string,
+  appliedTotal: number,
+): "failed" | "committed" | "no_changes" {
+  if (status === "failed") return "failed";
+  return appliedTotal > 0 ? "committed" : "no_changes";
 }
 
 function telemetryFor(
@@ -267,7 +294,7 @@ function telemetryFor(
     appliedTotal,
     participantIds: [context.correlationId],
     participantTotal: 1,
-    commitStatus: status === "failed" ? "failed" : appliedTotal > 0 ? "committed" : "no_changes",
+    commitStatus: mutationCommitStatus(status, appliedTotal),
     terminalStatus: status,
   });
   return {

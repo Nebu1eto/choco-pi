@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isObject } from "@choco-pi/shared/runtime-values";
 import { createComputerUseSessionHandlers } from "../extensions/computer-use.ts";
 import {
   executeInspectUi,
@@ -88,40 +89,41 @@ function fakeBackend(record: BackendRecord): ComputerUsePlatformBackend {
   let observations = 0;
   return {
     name: "macos",
-    async shutdown() {
+    shutdown() {
       record.shutdowns += 1;
+      return Promise.resolve();
     },
-    async ensureReady(ctx, state, signal) {
-      if (record.ensureReady) return await record.ensureReady(ctx, state, signal);
-      return state;
+    ensureReady(ctx, state, signal) {
+      if (record.ensureReady) return record.ensureReady(ctx, state, signal);
+      return Promise.resolve(state);
     },
-    async listApps() {
-      return [{ appName: "Lifetime Fixture", bundleId: BUNDLE_ID, pid: 5151 }];
+    listApps() {
+      return Promise.resolve([{ appName: "Lifetime Fixture", bundleId: BUNDLE_ID, pid: 5151 }]);
     },
-    async listRoots() {
-      return [root];
+    listRoots() {
+      return Promise.resolve([root]);
     },
-    async getFrontmost() {
-      return {
+    getFrontmost() {
+      return Promise.resolve({
         appName: "Lifetime Fixture",
         bundleId: BUNDLE_ID,
         pid: 5151,
         windowTitle: root.title,
         windowId: root.windowId,
         rootRef: root.rootRef,
-      };
+      });
     },
-    async focusWindow() {
-      throw new Error("Session lifetime tests must not focus a window.");
+    focusWindow() {
+      return Promise.reject(new Error("Session lifetime tests must not focus a window."));
     },
-    async restoreUserFocus() {
-      throw new Error("Session lifetime tests must not restore focus.");
+    restoreUserFocus() {
+      return Promise.reject(new Error("Session lifetime tests must not restore focus."));
     },
-    async observe(request): Promise<LookResponse> {
-      if (record.observeError !== undefined) throw new Error(record.observeError);
+    observe(request): Promise<LookResponse> {
+      if (record.observeError !== undefined) return Promise.reject(new Error(record.observeError));
       observations += 1;
       const outline = restoreOutline({ lookId: `look-${observations}`, root: serializedNode() });
-      return {
+      return Promise.resolve({
         lookId: outline.lookId,
         capturedAt: Date.now() / 1000,
         window: {
@@ -137,19 +139,19 @@ function fakeBackend(record: BackendRecord): ComputerUsePlatformBackend {
         parsedOutline: outline,
         timings: {},
         readText: { requested: request.readText, executed: false },
-      };
+      });
     },
-    async act() {
-      throw new Error("Session lifetime tests must not act.");
+    act() {
+      return Promise.reject(new Error("Session lifetime tests must not act."));
     },
-    async actBatch() {
-      throw new Error("Session lifetime tests must not act.");
+    actBatch() {
+      return Promise.reject(new Error("Session lifetime tests must not act."));
     },
-    async readText() {
-      return { text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false };
+    readText() {
+      return Promise.resolve({ text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false });
     },
-    async waitFor() {
-      return { found: true };
+    waitFor() {
+      return Promise.resolve({ found: true });
     },
     isBrowserApp() {
       return false;
@@ -157,8 +159,8 @@ function fakeBackend(record: BackendRecord): ComputerUsePlatformBackend {
     isChromeFamilyApp() {
       return false;
     },
-    async openBrowserLocation() {
-      return false;
+    openBrowserLocation() {
+      return Promise.resolve(false);
     },
   };
 }
@@ -181,7 +183,11 @@ function spawnStandInBrowser(): ChildProcess {
 
 async function exited(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  await new Promise<void>((resolve) =>
+    child.once("exit", () => {
+      resolve();
+    }),
+  );
 }
 
 function grantInSession(ctx: ExtensionContext, bundleId: string): void {
@@ -370,12 +376,20 @@ interface StateStoreInstance {
 }
 
 function isStateStoreInstance<T>(value: T): value is T & StateStoreInstance {
-  if (value === null || value === undefined || Object(value) !== value) return false;
-  const candidate = Object(value);
+  if (
+    !isObject(value) ||
+    value === null ||
+    !("helperRequestSession" in value) ||
+    !("registerComputerUseSession" in value) ||
+    !("endComputerUseSession" in value)
+  )
+    return false;
+  const session = value.helperRequestSession;
   return (
-    Object(candidate.helperRequestSession) === candidate.helperRequestSession &&
-    candidate.registerComputerUseSession instanceof Function &&
-    candidate.endComputerUseSession instanceof Function
+    isObject(session) &&
+    session !== null &&
+    value.registerComputerUseSession instanceof Function &&
+    value.endComputerUseSession instanceof Function
   );
 }
 
@@ -484,9 +498,9 @@ test("permission setup of a session that ended while it awaited never touches th
     const selects: string[] = [];
     const notices: string[] = [];
     const ctx = await createTestExtensionContext(path.dirname(fixture.parent.cwd), {
-      select: async (title) => {
+      select: (title) => {
         selects.push(title);
-        return "Cancel";
+        return Promise.resolve("Cancel");
       },
       notify: (message) => {
         notices.push(message);
@@ -521,9 +535,9 @@ test("permission setup of a session that ended while it awaited never touches th
             }
             return { accessibility: false, screenRecording: false };
           },
-          registerPermissions: async () => undefined,
-          openPermissionPane: async () => undefined,
-          restartHelper: async () => undefined,
+          registerPermissions: () => Promise.resolve(undefined),
+          openPermissionPane: () => Promise.resolve(undefined),
+          restartHelper: () => Promise.resolve(undefined),
         },
         "/test/pi-computer-use.app",
         signal,

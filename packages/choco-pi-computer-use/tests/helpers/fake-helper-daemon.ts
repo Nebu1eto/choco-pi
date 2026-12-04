@@ -9,6 +9,7 @@ import {
   type JsonObject,
   type JsonValue,
 } from "../../src/json.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 
 export const FAKE_SCRIPTS = [
   "s1-ok",
@@ -26,7 +27,7 @@ export type FakeScript = (typeof FAKE_SCRIPTS)[number];
 
 export interface FakeHelperDaemonOptions {
   socketPath: string;
-  script: FakeScript | string;
+  script: string;
   logPath?: string;
   executablePath?: string;
   initialProtocolVersion?: number;
@@ -216,14 +217,39 @@ function objectField(record: JsonObject, key: string): JsonObject {
   return isJsonObject(value) ? value : {};
 }
 
+interface FakeActContext {
+  request: JsonObject;
+  deferred: boolean;
+  tracked: Tracked;
+  policy: string;
+  granted: boolean;
+  action: string;
+  params: JsonObject;
+  ref: string | undefined;
+  delivery: "hid" | "pid";
+  frontmostBefore: number;
+  app: typeof FAKE_APP;
+  offSpaceTarget: boolean;
+}
+
+interface ClickKind {
+  clicks: boolean;
+  clicksField: boolean;
+  noAxAction: boolean;
+}
+
+function clickKind(action: string, ref: string | undefined): ClickKind {
+  const clicks = action === "click" || action === "press";
+  if (!clicks || ref === undefined) return { clicks, clicksField: false, noAxAction: false };
+  return {
+    clicks,
+    clicksField: TEXT_REFS.has(ref),
+    noAxAction: !PRESSABLE_REFS.has(ref) && !TEXT_REFS.has(ref),
+  };
+}
+
 function sessionOf(request: JsonObject): Session | undefined {
-  const actions = request.actions;
-  const first = Array.isArray(actions) && isJsonObject(actions[0]) ? actions[0] : undefined;
-  const raw = isJsonObject(request.session)
-    ? request.session
-    : first && isJsonObject(first.session)
-      ? first.session
-      : undefined;
+  const raw = rawSessionOf(request);
   if (!raw || !isString(raw.id) || raw.id.length === 0) return undefined;
   return { id: raw.id, generation: numberField(raw, "generation") ?? 0 };
 }
@@ -236,21 +262,172 @@ function isGrantedHidRequest(request: JsonObject): boolean {
   );
 }
 
+interface FakeTimings {
+  slowChunkMs: number;
+  slowHoldMs?: number;
+  deadlineOverrunMs: number;
+  cancelBlockMs: number;
+  pidSettleHoldMs: number;
+  ownerTtlMs: number;
+  actHoldMs: number;
+  coordinationWaitMs: number;
+  sectionIdleMs: number;
+  sectionRestoreMs: number;
+  foregroundHoldMs: number;
+}
+
+function resolveFakeTimings(options: FakeHelperDaemonOptions): FakeTimings {
+  return {
+    slowChunkMs: options.slowChunkMs ?? 5_000,
+    slowHoldMs: options.slowHoldMs,
+    deadlineOverrunMs: options.deadlineOverrunMs ?? 0,
+    cancelBlockMs: options.cancelBlockMs ?? 0,
+    pidSettleHoldMs: options.pidSettleHoldMs ?? 0,
+    ownerTtlMs: options.ownerTtlMs ?? OWNER_TTL_MS,
+    actHoldMs: options.actHoldMs ?? 0,
+    coordinationWaitMs: options.coordinationWaitMs ?? 10_000,
+    sectionIdleMs: options.foregroundSectionIdleMs ?? 10_000,
+    sectionRestoreMs: options.foregroundSectionRestoreMs ?? 30,
+    foregroundHoldMs: options.foregroundHoldMs ?? 0,
+  };
+}
+
+function initialStartedAt(options: FakeHelperDaemonOptions): number | undefined {
+  if (options.initialStartedAt === null) return undefined;
+  return options.initialStartedAt ?? Date.now() / 1000;
+}
+
+type FakeCommand = (
+  request: JsonObject,
+  session: Session | undefined,
+  connectionClosed?: () => boolean,
+) => JsonValue | Promise<JsonValue>;
+
+function permissionsResult(): JsonObject {
+  return {
+    accessibility: true,
+    screenRecording: true,
+    screenRecordingPreflight: true,
+    screenRecordingCapturable: true,
+    source: { attribution: "helper-app", pid: process.pid },
+  };
+}
+
+function focusedElementResult(): JsonObject {
+  return {
+    exists: true,
+    elementRef: "field-1",
+    role: "AXTextField",
+    subrole: "",
+    isTextInput: true,
+    isSecure: false,
+    canSetValue: true,
+  };
+}
+
+function requireForegroundGrant(request: JsonObject, message: string): void {
+  if (request.foregroundGrant !== true)
+    throw new FakeFailure("foreground_required", message, false);
+}
+
+interface KnownWindow {
+  id: number;
+  title: string;
+}
+
+function matchKnownWindow(
+  known: KnownWindow[],
+  windowId: number | undefined,
+  windowTitle: string | undefined,
+): KnownWindow | undefined {
+  if (windowId !== undefined) return known.find((window) => window.id === windowId);
+  if (!windowTitle) return undefined;
+  return known.find((window) => window.title.toLowerCase() === windowTitle.toLowerCase());
+}
+
+function windowMatchKind(windowId: number | undefined, windowTitle: string | undefined): string {
+  if (windowId !== undefined) return "id";
+  return windowTitle ? "title" : "none";
+}
+
+function blocklistMatch(list: JsonObject, owner: typeof FAKE_APP): string | undefined {
+  const pids = Array.isArray(list.pids) ? list.pids.filter(isNumber) : [];
+  if (pids.includes(owner.pid)) return "pid";
+  const bundleIds = Array.isArray(list.bundleIds)
+    ? list.bundleIds.filter(isString).map((bundleId) => bundleId.toLowerCase())
+    : [];
+  return bundleIds.includes(owner.bundleId.toLowerCase()) ? "bundle_id" : undefined;
+}
+
+function rawSessionOf(request: JsonObject): JsonObject | undefined {
+  if (isJsonObject(request.session)) return request.session;
+  const actions = request.actions;
+  const first = Array.isArray(actions) && isJsonObject(actions[0]) ? actions[0] : undefined;
+  return first && isJsonObject(first.session) ? first.session : undefined;
+}
+
+interface ActCoordination {
+  first: JsonObject;
+  session: Session | undefined;
+  tracked: Tracked;
+  pid: number;
+  requestKey: string;
+  sessionKey: string;
+  foreground: boolean;
+}
+
+interface SectionEntry {
+  entered: boolean;
+  abandoned: string | undefined;
+}
+
+function earliestDeadline(requests: JsonObject[], receivedAt: number): number | undefined {
+  const deadlines = requests.flatMap((request) => {
+    const budget = numberField(request, "budgetMs");
+    return budget === undefined ? [] : [receivedAt + budget];
+  });
+  return deadlines.length > 0 ? Math.min(...deadlines) : undefined;
+}
+
+function withEffectEvidence(
+  error: FakeFailure,
+  requests: JsonObject[],
+  tracked: Tracked,
+): FakeFailure {
+  const hid = requests.some(isGrantedHidRequest);
+  const missingInputSent = hid && error.details?.inputSent === undefined;
+  if (error.effectPossible !== undefined && !missingInputSent) return error;
+  return new FakeFailure(
+    error.code,
+    error.message,
+    error.effectPossible ?? tracked.effect,
+    error.result,
+    missingInputSent ? { ...error.details, inputSent: tracked.effect } : error.details,
+  );
+}
+
+const CUSTOM_VIEW_SCRIPTS: ReadonlySet<FakeScript> = new Set<FakeScript>([
+  "s2-foreground-required",
+  "s6-grant",
+  "s8-foreground-not-acquired",
+  "s10-pid-unknown",
+]);
+
+function batchOutcome(steps: JsonObject[]): string {
+  const outcomes = steps.map((step) => step.outcome);
+  if (outcomes.includes("didnt")) return "didnt";
+  return outcomes.includes("unknown") ? "unknown" : "worked";
+}
+
 class FakeHelperState {
   readonly script: FakeScript;
   private protocolVersion: number;
   private readonly relaunchProtocolVersion: number;
   private startedAt?: number;
   private readonly executablePath?: string;
-  private readonly slowChunkMs: number;
-  private readonly slowHoldMs?: number;
-  private readonly deadlineOverrunMs: number;
-  private readonly cancelBlockMs: number;
-  private readonly pidSettleHoldMs: number;
-  private readonly ownerTtlMs: number;
+  private readonly timings: FakeTimings;
   private readonly refusalActivates: boolean;
   private readonly secondTarget: boolean;
-  private readonly foregroundHoldMs: number;
   private readonly targetKeyWindowId?: number;
   private readonly realOwner?: "window" | "element";
   private readonly setTextValueOnly: boolean;
@@ -283,12 +460,8 @@ class FakeHelperState {
   };
   private readonly pendingAcquires = new Set<string>();
   private readonly cancelledAcquires = new Map<string, number>();
-  private readonly sectionRestoreMs: number;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
-  private readonly actHoldMs: number;
-  private readonly coordinationWaitMs: number;
-  private readonly sectionIdleMs: number;
   readonly actSpans: JsonObject[] = [];
   private readonly active = new Map<string, Tracked>();
   private readonly completed: { id: string; sessionId?: string }[] = [];
@@ -311,25 +484,12 @@ class FakeHelperState {
     this.script = resolveFakeScript(options.script);
     this.protocolVersion = options.initialProtocolVersion ?? FAKE_PROTOCOL_VERSION;
     this.relaunchProtocolVersion = options.relaunchProtocolVersion ?? FAKE_PROTOCOL_VERSION;
-    this.startedAt =
-      options.initialStartedAt === null
-        ? undefined
-        : (options.initialStartedAt ?? Date.now() / 1000);
+    this.startedAt = initialStartedAt(options);
     this.executablePath = options.executablePath;
-    this.slowChunkMs = options.slowChunkMs ?? 5_000;
-    this.slowHoldMs = options.slowHoldMs;
-    this.deadlineOverrunMs = options.deadlineOverrunMs ?? 0;
-    this.cancelBlockMs = options.cancelBlockMs ?? 0;
-    this.pidSettleHoldMs = options.pidSettleHoldMs ?? 0;
-    this.ownerTtlMs = options.ownerTtlMs ?? OWNER_TTL_MS;
+    this.timings = resolveFakeTimings(options);
     this.multi = (options.sessionModel ?? "multi") === "multi" && this.script !== "s7-ownership";
-    this.actHoldMs = options.actHoldMs ?? 0;
-    this.coordinationWaitMs = options.coordinationWaitMs ?? 10_000;
-    this.sectionIdleMs = options.foregroundSectionIdleMs ?? 10_000;
-    this.sectionRestoreMs = options.foregroundSectionRestoreMs ?? 30;
     this.refusalActivates = options.refusalActivates ?? true;
     this.secondTarget = options.secondTarget === true;
-    this.foregroundHoldMs = options.foregroundHoldMs ?? 0;
     this.targetKeyWindowId = options.targetKeyWindowId;
     this.realOwner = options.realOwner;
     this.setTextValueOnly = options.setTextValueOnly === true;
@@ -365,9 +525,9 @@ class FakeHelperState {
     const due: number[] = [];
     const section = this.section;
     if (section?.explicit && !section.restoring && section.active === 0)
-      due.push(section.lastSeen + this.sectionIdleMs);
+      due.push(section.lastSeen + this.timings.sectionIdleMs);
     for (const entry of this.sessions.values())
-      if (entry.active === 0) due.push(entry.lastSeen + this.ownerTtlMs);
+      if (entry.active === 0) due.push(entry.lastSeen + this.timings.ownerTtlMs);
     if (due.length === 0) return;
     const delay = Math.max(0, Math.min(...due) - Date.now()) + 5;
     this.expiryTimer = setTimeout(() => {
@@ -379,119 +539,114 @@ class FakeHelperState {
     this.expiryTimer.unref?.();
   }
 
+  private readonly commands = new Map<string, FakeCommand>([
+    ["diagnostics", () => this.diagnostics()],
+    ["checkPermissions", () => permissionsResult()],
+    ["shutdown", (_request, session) => this.shutdownCommand(session)],
+    ["claim", (_request, session) => this.claimCommand(session)],
+    ["release", (_request, session) => ({ released: this.release(session) })],
+    ["cancel", (request, session) => this.cancel(stringField(request, "target") ?? "", session)],
+    [
+      "foregroundSection",
+      (request, session, connectionClosed) =>
+        this.foregroundSectionCommand(request, session, connectionClosed),
+    ],
+    ["listApps", () => this.listAppsCommand()],
+    ["listRoots", (request) => ({ roots: this.roots(numberField(request, "pid")) })],
+    ["listWindows", (request) => ({ roots: this.roots(numberField(request, "pid")) })],
+    ["getFrontmost", () => this.getFrontmost()],
+    ["look", (request, session) => this.look(request, session)],
+    [
+      "act",
+      (request, session) =>
+        this.tracked([request], session, (tracked) =>
+          this.coordinated(request, session, tracked, () => this.act(request, false, tracked)),
+        ),
+    ],
+    [
+      "actBatch",
+      (request, session) =>
+        this.tracked(this.batchActions(request), session, (tracked) =>
+          this.coordinated(request, session, tracked, () => this.actBatch(request, tracked)),
+        ),
+    ],
+    ["axWaitFor", () => ({ found: true, gone: false, timedOut: false, nodeCount: 4 })],
+    ["axReadText", () => this.readTextCommand()],
+    ["focusedElement", () => focusedElementResult()],
+    ["focusWindow", (request, session) => this.focusWindowCommand(request, session)],
+    [
+      "restoreUserFocus",
+      (request) => {
+        requireForegroundGrant(request, "restoreUserFocus requires a host foreground grant");
+        return this.restoreUserFocus(request);
+      },
+    ],
+  ]);
+
   private async dispatch(
     cmd: string,
     request: JsonObject,
     session: Session | undefined,
     connectionClosed?: () => boolean,
   ): Promise<JsonValue> {
-    switch (cmd) {
-      case "diagnostics":
-        return this.diagnostics();
-      case "checkPermissions":
-        return {
-          accessibility: true,
-          screenRecording: true,
-          screenRecordingPreflight: true,
-          screenRecordingCapturable: true,
-          source: { attribution: "helper-app", pid: process.pid },
-        };
-      case "shutdown":
-        if (this.multi) {
-          const busy = this.otherSessionsActive(session?.id);
-          if (busy > 0)
-            throw new FakeFailure(
-              "helper_busy",
-              `shutdown refused: other sessions have ${busy} request(s) in flight`,
-              false,
-              undefined,
-              { activeRequests: busy },
-            );
-        }
-        this.protocolVersion = this.relaunchProtocolVersion;
-        this.startedAt = Date.now() / 1000;
-        this.owner = undefined;
-        this.sessions.clear();
-        this.section = undefined;
-        return { shuttingDown: true };
-      case "claim":
-        if (!session) throw new FakeFailure("invalid_args", "claim requires session");
-        this.authorize(session, false);
-        return {
-          claimed: true,
-          owner: { id: session.id, generation: session.generation },
-          ttlMs: this.ownerTtlMs,
-        };
-      case "release":
-        return { released: this.release(session) };
-      case "cancel":
-        return await this.cancel(stringField(request, "target") ?? "", session);
-      case "foregroundSection":
-        return await this.foregroundSectionCommand(request, session, connectionClosed);
-      case "listApps":
-        return {
-          apps: [
-            { ...FAKE_APP, isFrontmost: this.frontmost.pid === FAKE_APP.pid },
-            { ...this.userApp, isFrontmost: this.frontmost.pid === this.userApp.pid },
-            ...(this.secondTarget
-              ? [{ ...FAKE_APP_B, isFrontmost: this.frontmost.pid === FAKE_APP_B.pid }]
-              : []),
-          ],
-        };
-      case "listRoots":
-      case "listWindows":
-        return { roots: this.roots(numberField(request, "pid")) };
-      case "getFrontmost":
-        return this.getFrontmost();
-      case "look":
-        return this.look(request, session);
-      case "act":
-        return await this.tracked([request], session, (tracked) =>
-          this.coordinated(request, session, tracked, () => this.act(request, false, tracked)),
+    const command = this.commands.get(cmd);
+    if (!command) throw new FakeFailure("unknown_command", `Unknown command '${cmd}'`);
+    return command(request, session, connectionClosed);
+  }
+
+  private shutdownCommand(session: Session | undefined): JsonObject {
+    if (this.multi) {
+      const busy = this.otherSessionsActive(session?.id);
+      if (busy > 0)
+        throw new FakeFailure(
+          "helper_busy",
+          `shutdown refused: other sessions have ${busy} request(s) in flight`,
+          false,
+          undefined,
+          { activeRequests: busy },
         );
-      case "actBatch":
-        return await this.tracked(this.batchActions(request), session, (tracked) =>
-          this.coordinated(request, session, tracked, () => this.actBatch(request, tracked)),
-        );
-      case "axWaitFor":
-        return { found: true, gone: false, timedOut: false, nodeCount: 4 };
-      case "axReadText": {
-        const text = this.fieldValue;
-        return { text, offset: 0, limit: text.length, totalChars: text.length, hasMore: false };
-      }
-      case "focusedElement":
-        return {
-          exists: true,
-          elementRef: "field-1",
-          role: "AXTextField",
-          subrole: "",
-          isTextInput: true,
-          isSecure: false,
-          canSetValue: true,
-        };
-      case "focusWindow":
-        if (request.foregroundGrant !== true)
-          throw new FakeFailure(
-            "foreground_required",
-            "focusWindow requires a host foreground grant",
-            false,
-          );
-        if (this.section && this.section.holder === session?.id)
-          this.section.targets.add(numberField(request, "pid") ?? FAKE_APP.pid);
-        this.frontmost = FAKE_APP;
-        return { focused: true };
-      case "restoreUserFocus": {
-        if (request.foregroundGrant !== true)
-          throw new FakeFailure(
-            "foreground_required",
-            "restoreUserFocus requires a host foreground grant",
-            false,
-          );
-        return this.restoreUserFocus(request);
-      }
-      default:
-        throw new FakeFailure("unknown_command", `Unknown command '${cmd}'`);
     }
+    this.protocolVersion = this.relaunchProtocolVersion;
+    this.startedAt = Date.now() / 1000;
+    this.owner = undefined;
+    this.sessions.clear();
+    this.section = undefined;
+    return { shuttingDown: true };
+  }
+
+  private claimCommand(session: Session | undefined): JsonObject {
+    if (!session) throw new FakeFailure("invalid_args", "claim requires session");
+    this.authorize(session, false);
+    return {
+      claimed: true,
+      owner: { id: session.id, generation: session.generation },
+      ttlMs: this.timings.ownerTtlMs,
+    };
+  }
+
+  private listAppsCommand(): JsonObject {
+    return {
+      apps: [
+        { ...FAKE_APP, isFrontmost: this.frontmost.pid === FAKE_APP.pid },
+        { ...this.userApp, isFrontmost: this.frontmost.pid === this.userApp.pid },
+        ...(this.secondTarget
+          ? [{ ...FAKE_APP_B, isFrontmost: this.frontmost.pid === FAKE_APP_B.pid }]
+          : []),
+      ],
+    };
+  }
+
+  private readTextCommand(): JsonObject {
+    const text = this.fieldValue;
+    return { text, offset: 0, limit: text.length, totalChars: text.length, hasMore: false };
+  }
+
+  private focusWindowCommand(request: JsonObject, session: Session | undefined): JsonObject {
+    requireForegroundGrant(request, "focusWindow requires a host foreground grant");
+    if (this.section && this.section.holder === session?.id)
+      this.section.targets.add(numberField(request, "pid") ?? FAKE_APP.pid);
+    this.frontmost = FAKE_APP;
+    return { focused: true };
   }
 
   cancelAckFor(target: string, session: Session | undefined): Promise<JsonObject> {
@@ -511,15 +666,7 @@ class FakeHelperState {
 
   private enforceAppPolicy(request: JsonObject, owner: typeof FAKE_APP, act: boolean): void {
     const list = objectField(request, "appBlocklist");
-    const pids = Array.isArray(list.pids) ? list.pids.filter(isNumber) : [];
-    const bundleIds = Array.isArray(list.bundleIds)
-      ? list.bundleIds.filter(isString).map((bundleId) => bundleId.toLowerCase())
-      : [];
-    const match = pids.includes(owner.pid)
-      ? "pid"
-      : bundleIds.includes(owner.bundleId.toLowerCase())
-        ? "bundle_id"
-        : undefined;
+    const match = blocklistMatch(list, owner);
     if (!match) return;
     const details: JsonObject = {
       blockedPid: owner.pid,
@@ -555,6 +702,16 @@ class FakeHelperState {
     };
   }
 
+  private knownWindows(app: typeof FAKE_APP): KnownWindow[] {
+    if (app.pid === this.userApp.pid) return [{ id: USER_WINDOW_ID, title: this.userWindowTitle }];
+    if (app.pid === FAKE_APP_B.pid) return [{ id: WINDOW_ID_B, title: FAKE_WINDOW_TITLE_B }];
+    const second =
+      this.targetKeyWindowId === undefined
+        ? []
+        : [{ id: this.targetKeyWindowId, title: "Second Window" }];
+    return [{ id: WINDOW_ID, title: FAKE_WINDOW_TITLE }, ...second];
+  }
+
   private restoreUserFocus(request: JsonObject): JsonObject {
     const pid = numberField(request, "pid");
     const app = [FAKE_APP, FAKE_APP_B, this.userApp].find((candidate) => candidate.pid === pid);
@@ -573,23 +730,7 @@ class FakeHelperState {
     this.frontmost = app;
     const windowId = numberField(request, "windowId");
     const windowTitle = stringField(request, "windowTitle");
-    const known =
-      app.pid === this.userApp.pid
-        ? [{ id: USER_WINDOW_ID, title: this.userWindowTitle }]
-        : app.pid === FAKE_APP_B.pid
-          ? [{ id: WINDOW_ID_B, title: FAKE_WINDOW_TITLE_B }]
-          : [
-              { id: WINDOW_ID, title: FAKE_WINDOW_TITLE },
-              ...(this.targetKeyWindowId === undefined
-                ? []
-                : [{ id: this.targetKeyWindowId, title: "Second Window" }]),
-            ];
-    const match =
-      windowId !== undefined
-        ? known.find((window) => window.id === windowId)
-        : windowTitle
-          ? known.find((window) => window.title.toLowerCase() === windowTitle.toLowerCase())
-          : undefined;
+    const match = matchKnownWindow(this.knownWindows(app), windowId, windowTitle);
     const windowNamed = windowId !== undefined || windowTitle !== undefined;
     return {
       restored: !windowNamed || match !== undefined,
@@ -597,7 +738,7 @@ class FakeHelperState {
       windowRestored: match !== undefined,
       appName: app.appName,
       windowTitle: match?.title ?? "",
-      windowMatch: windowId !== undefined ? "id" : windowTitle ? "title" : "none",
+      windowMatch: windowMatchKind(windowId, windowTitle),
       frontmostBefore,
     };
   }
@@ -678,6 +819,7 @@ class FakeHelperState {
           evidence: { ...evidence, extendedDelivery: "used" },
         };
     }
+    return assertNever(this.extendedAnswer);
   }
 
   private diagnostics(): JsonObject {
@@ -729,34 +871,50 @@ class FakeHelperState {
     return output;
   }
 
+  private ownerRefusal(message: string): FakeFailure {
+    return new FakeFailure("owned_by_other_session", message, false, undefined, {
+      activeRequests: this.ownerActive,
+    });
+  }
+
+  private assertOwnerAccepts(
+    session: Session,
+    live: (Session & { lastSeen: number }) | undefined,
+    pinned: boolean,
+  ): void {
+    if (!live) {
+      if (!this.owner && pinned)
+        throw this.ownerRefusal("Requests without a session are in flight");
+      return;
+    }
+    if (live.id !== session.id) throw this.ownerRefusal("The helper is owned by another session");
+    if (session.generation < live.generation)
+      throw this.ownerRefusal("The helper is owned by a newer generation of this session");
+    if (session.generation > live.generation && pinned)
+      throw this.ownerRefusal("An older generation of this session still has requests in flight");
+  }
+
   private authorize(session: Session | undefined, pin: boolean): void {
-    if (this.multi) return this.authorizeMulti(session, pin);
+    if (this.multi) {
+      this.authorizeMulti(session, pin);
+      return;
+    }
     const now = Date.now();
     const pinned = this.ownerActive > 0;
     const live =
-      this.owner && (pinned || now - this.owner.lastSeen < this.ownerTtlMs)
+      this.owner && (pinned || now - this.owner.lastSeen < this.timings.ownerTtlMs)
         ? this.owner
         : undefined;
-    const refuse = (message: string) =>
-      new FakeFailure("owned_by_other_session", message, false, undefined, {
-        activeRequests: this.ownerActive,
-      });
     if (!session) {
       if (live)
-        throw refuse("The helper is owned by another session; this request carries no session");
+        throw this.ownerRefusal(
+          "The helper is owned by another session; this request carries no session",
+        );
       this.owner = undefined;
       if (pin) this.ownerActive += 1;
       return;
     }
-    if (live) {
-      if (live.id !== session.id) throw refuse("The helper is owned by another session");
-      if (session.generation < live.generation)
-        throw refuse("The helper is owned by a newer generation of this session");
-      if (session.generation > live.generation && pinned)
-        throw refuse("An older generation of this session still has requests in flight");
-    } else if (!this.owner && pinned) {
-      throw refuse("Requests without a session are in flight");
-    }
+    this.assertOwnerAccepts(session, live, pinned);
     this.owner = { ...session, lastSeen: now };
     if (pin) this.ownerActive += 1;
   }
@@ -796,7 +954,7 @@ class FakeHelperState {
       owner &&
       owner.id === session.id &&
       owner.generation === session.generation &&
-      (this.ownerActive > 0 || Date.now() - owner.lastSeen < this.ownerTtlMs)
+      (this.ownerActive > 0 || Date.now() - owner.lastSeen < this.timings.ownerTtlMs)
     )
       owner.lastSeen = Date.now();
   }
@@ -866,7 +1024,8 @@ class FakeHelperState {
   private pruneSessions(): void {
     const now = Date.now();
     for (const [id, entry] of this.sessions)
-      if (entry.active === 0 && now - entry.lastSeen >= this.ownerTtlMs) this.endSession(id, false);
+      if (entry.active === 0 && now - entry.lastSeen >= this.timings.ownerTtlMs)
+        this.endSession(id, false);
   }
 
   private endSession(id: string, dropLooks: boolean): void {
@@ -921,7 +1080,7 @@ class FakeHelperState {
       section?.explicit &&
       !section.restoring &&
       section.active === 0 &&
-      Date.now() - section.lastSeen >= this.sectionIdleMs
+      Date.now() - section.lastSeen >= this.timings.sectionIdleMs
     )
       this.retireSection(true);
   }
@@ -941,8 +1100,102 @@ class FakeHelperState {
         this.section = undefined;
       }
       this.armExpiry();
-    }, this.sectionRestoreMs);
+    }, this.timings.sectionRestoreMs);
     timer.unref?.();
+  }
+
+  private assertLookOwner(lookId: string, session: Session | undefined): void {
+    const owner = this.lookOwners.get(lookId);
+    if (owner !== undefined && owner !== session?.id)
+      throw new FakeFailure(
+        "not_look_owner",
+        `Look id '${lookId}' belongs to another session; nothing was sent. Observe the window in this session first`,
+        false,
+      );
+  }
+
+  private async enterActForegroundSection(coordination: ActCoordination): Promise<boolean> {
+    const { tracked, sessionKey, pid } = coordination;
+    const started = Date.now();
+    const entered = await this.waitUntil(tracked, this.timings.coordinationWaitMs, () => {
+      this.expireIdleSection();
+      return !this.section || (this.section.holder === sessionKey && !this.section.restoring);
+    });
+    if (!entered)
+      throw new FakeFailure(
+        "foreground_busy",
+        "foreground_busy: another computer-use session holds the foreground; nothing was sent. Retry later",
+        false,
+        undefined,
+        { inputSent: false, waitedMs: Date.now() - started, retry: "later" },
+      );
+    if (this.section) {
+      this.section.active += 1;
+      this.section.targets.add(pid);
+      return false;
+    }
+    this.section = {
+      holder: sessionKey,
+      explicit: false,
+      lastSeen: Date.now(),
+      active: 1,
+      targets: new Set([pid]),
+    };
+    return true;
+  }
+
+  private async acquireActTarget(coordination: ActCoordination): Promise<void> {
+    const { tracked, pid, requestKey, sessionKey } = coordination;
+    const started = Date.now();
+    let reason = "act";
+    const acquired = await this.waitUntil(tracked, this.timings.coordinationWaitMs, () => {
+      this.expireIdleSection();
+      const holder = this.targetHolders.get(pid);
+      if (holder !== undefined && holder !== requestKey) return false;
+      if (this.section && this.section.holder !== sessionKey && this.section.targets.has(pid)) {
+        reason = "foreground_section";
+        return false;
+      }
+      return true;
+    });
+    if (!acquired)
+      throw new FakeFailure(
+        "target_busy",
+        "target_busy: another computer-use session is acting on this app; nothing was sent. Retry later",
+        false,
+        undefined,
+        { inputSent: false, busyReason: reason, waitedMs: Date.now() - started, retry: "later" },
+      );
+    this.targetHolders.set(pid, requestKey);
+  }
+
+  private async runWithTargetHeld(
+    coordination: ActCoordination,
+    body: () => Promise<JsonObject>,
+  ): Promise<JsonObject> {
+    const { first, session, pid, foreground, requestKey, tracked } = coordination;
+    const span: JsonObject = {
+      requestId: stringField(first, "requestId") ?? null,
+      session: session?.id ?? null,
+      pid,
+      foreground,
+      start: Date.now(),
+    };
+    try {
+      if (this.timings.actHoldMs > 0) await this.sleep(tracked, this.timings.actHoldMs);
+      return await body();
+    } finally {
+      span.end = Date.now();
+      this.actSpans.push(span);
+      if (this.targetHolders.get(pid) === requestKey) this.targetHolders.delete(pid);
+    }
+  }
+
+  private leaveActForegroundSection(sessionKey: string, implicit: boolean): void {
+    if (this.section?.holder !== sessionKey) return;
+    this.section.active = Math.max(0, this.section.active - 1);
+    this.section.lastSeen = Date.now();
+    if (implicit && !this.section.explicit && this.section.active === 0) this.section = undefined;
   }
 
   private async coordinated(
@@ -951,94 +1204,98 @@ class FakeHelperState {
     tracked: Tracked,
     body: () => Promise<JsonObject>,
   ): Promise<JsonObject> {
-    if (!this.multi) return await body();
+    if (!this.multi) return body();
     const first = this.batchActions(request)[0] ?? request;
     const lookId = stringField(first, "lookId") ?? "";
-    const owner = this.lookOwners.get(lookId);
-    if (owner !== undefined && owner !== session?.id)
-      throw new FakeFailure(
-        "not_look_owner",
-        `Look id '${lookId}' belongs to another session; nothing was sent. Observe the window in this session first`,
-        false,
-      );
-    const pid = this.lookApps.get(lookId) ?? numberField(first, "pid") ?? FAKE_APP.pid;
+    this.assertLookOwner(lookId, session);
     const requestKey = `req:${Math.random()}`;
-    const sessionKey = session?.id ?? requestKey;
-    const foreground = isGrantedHidRequest(first);
-    let implicit = false;
-    if (foreground) {
-      const started = Date.now();
-      const entered = await this.waitUntil(tracked, this.coordinationWaitMs, () => {
-        this.expireIdleSection();
-        return !this.section || (this.section.holder === sessionKey && !this.section.restoring);
-      });
-      if (!entered)
-        throw new FakeFailure(
-          "foreground_busy",
-          "foreground_busy: another computer-use session holds the foreground; nothing was sent. Retry later",
-          false,
-          undefined,
-          { inputSent: false, waitedMs: Date.now() - started, retry: "later" },
-        );
-      if (this.section) {
-        this.section.active += 1;
-        this.section.targets.add(pid);
-      } else {
-        implicit = true;
-        this.section = {
-          holder: sessionKey,
-          explicit: false,
-          lastSeen: Date.now(),
-          active: 1,
-          targets: new Set([pid]),
-        };
-      }
-    }
+    const coordination: ActCoordination = {
+      first,
+      session,
+      tracked,
+      pid: this.lookApps.get(lookId) ?? numberField(first, "pid") ?? FAKE_APP.pid,
+      requestKey,
+      sessionKey: session?.id ?? requestKey,
+      foreground: isGrantedHidRequest(first),
+    };
+    const implicit = coordination.foreground
+      ? await this.enterActForegroundSection(coordination)
+      : false;
     try {
-      const started = Date.now();
-      let reason = "act";
-      const acquired = await this.waitUntil(tracked, this.coordinationWaitMs, () => {
-        this.expireIdleSection();
-        const holder = this.targetHolders.get(pid);
-        if (holder !== undefined && holder !== requestKey) return false;
-        if (this.section && this.section.holder !== sessionKey && this.section.targets.has(pid)) {
-          reason = "foreground_section";
-          return false;
-        }
-        return true;
-      });
-      if (!acquired)
-        throw new FakeFailure(
-          "target_busy",
-          "target_busy: another computer-use session is acting on this app; nothing was sent. Retry later",
-          false,
-          undefined,
-          { inputSent: false, busyReason: reason, waitedMs: Date.now() - started, retry: "later" },
-        );
-      this.targetHolders.set(pid, requestKey);
-      const span: JsonObject = {
-        requestId: stringField(first, "requestId") ?? null,
-        session: session?.id ?? null,
-        pid,
-        foreground,
-        start: Date.now(),
-      };
-      try {
-        if (this.actHoldMs > 0) await this.sleep(tracked, this.actHoldMs);
-        return await body();
-      } finally {
-        span.end = Date.now();
-        this.actSpans.push(span);
-        if (this.targetHolders.get(pid) === requestKey) this.targetHolders.delete(pid);
-      }
+      await this.acquireActTarget(coordination);
+      return await this.runWithTargetHeld(coordination, body);
     } finally {
-      if (foreground && this.section?.holder === sessionKey) {
-        this.section.active = Math.max(0, this.section.active - 1);
-        this.section.lastSeen = Date.now();
-        if (implicit && !this.section.explicit && this.section.active === 0)
-          this.section = undefined;
-      }
+      if (coordination.foreground)
+        this.leaveActForegroundSection(coordination.sessionKey, implicit);
     }
+  }
+
+  private releaseAcquire(session: Session, acquireId: string): JsonObject {
+    const now = Date.now();
+    for (const [id, at] of this.cancelledAcquires)
+      if (now - at >= 60_000) this.cancelledAcquires.delete(id);
+    const waiting = this.pendingAcquires.has(acquireId);
+    const section = this.section;
+    if (section?.holder === session.id && section.acquireIds?.has(acquireId)) {
+      if (!section.restoring) this.retireSection(false);
+      return { released: true, cancelledWait: waiting };
+    }
+    this.cancelledAcquires.set(acquireId, now);
+    return { released: false, cancelledWait: waiting };
+  }
+
+  private releaseForegroundSection(session: Session, acquireId: string | undefined): JsonObject {
+    if (acquireId !== undefined) return this.releaseAcquire(session, acquireId);
+    const held = this.section?.holder === session.id;
+    if (held && !this.section?.restoring) this.section = undefined;
+    return { released: held };
+  }
+
+  private async awaitSectionEntry(
+    session: Session,
+    acquireId: string | undefined,
+    waitMs: number,
+    connectionClosed?: () => boolean,
+  ): Promise<SectionEntry> {
+    const entry: SectionEntry = { entered: false, abandoned: undefined };
+    if (acquireId !== undefined) this.pendingAcquires.add(acquireId);
+    try {
+      entry.entered = await this.waitUntil(undefined, waitMs, () => {
+        if (acquireId !== undefined && this.cancelledAcquires.has(acquireId)) {
+          entry.abandoned = "cancelled";
+          return true;
+        }
+        if (connectionClosed?.()) {
+          entry.abandoned = "connection_closed";
+          return true;
+        }
+        this.expireIdleSection();
+        return !this.section || (this.section.holder === session.id && !this.section.restoring);
+      });
+    } finally {
+      if (acquireId !== undefined) this.pendingAcquires.delete(acquireId);
+    }
+    return entry;
+  }
+
+  private takeForegroundSection(session: Session, acquireId: string | undefined): boolean {
+    if (!this.section) {
+      this.section = {
+        holder: session.id,
+        explicit: true,
+        lastSeen: Date.now(),
+        active: 0,
+        targets: new Set(),
+        userApp: this.frontmost,
+        acquireIds: new Set(acquireId === undefined ? [] : [acquireId]),
+      };
+      return false;
+    }
+    this.section.explicit = true;
+    this.section.lastSeen = Date.now();
+    this.section.acquireIds ??= new Set();
+    if (acquireId !== undefined) this.section.acquireIds.add(acquireId);
+    return true;
   }
 
   private async foregroundSectionCommand(
@@ -1053,49 +1310,20 @@ class FakeHelperState {
         false,
       );
     const op = stringField(request, "op") ?? "acquire";
-    const acquireId = stringField(request, "acquireId") || undefined;
-    if (op === "release") {
-      if (acquireId !== undefined) {
-        const now = Date.now();
-        for (const [id, at] of this.cancelledAcquires)
-          if (now - at >= 60_000) this.cancelledAcquires.delete(id);
-        const waiting = this.pendingAcquires.has(acquireId);
-        const section = this.section;
-        if (section?.holder === session.id && section.acquireIds?.has(acquireId)) {
-          if (!section.restoring) this.retireSection(false);
-          return { released: true, cancelledWait: waiting };
-        }
-        this.cancelledAcquires.set(acquireId, now);
-        return { released: false, cancelledWait: waiting };
-      }
-      const held = this.section?.holder === session.id;
-      if (held && !this.section?.restoring) this.section = undefined;
-      return { released: held };
-    }
+    const acquireIdField = stringField(request, "acquireId");
+    const acquireId = acquireIdField === "" ? undefined : acquireIdField;
+    if (op === "release") return this.releaseForegroundSection(session, acquireId);
     const waitMs = Math.max(
       0,
-      Math.min(this.coordinationWaitMs, numberField(request, "waitMs") ?? 0),
+      Math.min(this.timings.coordinationWaitMs, numberField(request, "waitMs") ?? 0),
     );
     const started = Date.now();
-    let abandoned: string | undefined;
-    if (acquireId !== undefined) this.pendingAcquires.add(acquireId);
-    let entered: boolean;
-    try {
-      entered = await this.waitUntil(undefined, waitMs, () => {
-        if (acquireId !== undefined && this.cancelledAcquires.has(acquireId)) {
-          abandoned = "cancelled";
-          return true;
-        }
-        if (connectionClosed?.()) {
-          abandoned = "connection_closed";
-          return true;
-        }
-        this.expireIdleSection();
-        return !this.section || (this.section.holder === session.id && !this.section.restoring);
-      });
-    } finally {
-      if (acquireId !== undefined) this.pendingAcquires.delete(acquireId);
-    }
+    const { entered, abandoned } = await this.awaitSectionEntry(
+      session,
+      acquireId,
+      waitMs,
+      connectionClosed,
+    );
     if (!entered)
       throw new FakeFailure(
         "foreground_busy",
@@ -1112,22 +1340,7 @@ class FakeHelperState {
         undefined,
         { waitedMs: Date.now() - started, reason: abandoned },
       );
-    const alreadyHeld = this.section !== undefined;
-    if (this.section) {
-      this.section.explicit = true;
-      this.section.lastSeen = Date.now();
-      this.section.acquireIds ??= new Set();
-      if (acquireId !== undefined) this.section.acquireIds.add(acquireId);
-    } else
-      this.section = {
-        holder: session.id,
-        explicit: true,
-        lastSeen: Date.now(),
-        active: 0,
-        targets: new Set(),
-        userApp: this.frontmost,
-        acquireIds: new Set(acquireId === undefined ? [] : [acquireId]),
-      };
+    const alreadyHeld = this.takeForegroundSection(session, acquireId);
     this.armExpiry();
     return {
       acquired: true,
@@ -1142,38 +1355,27 @@ class FakeHelperState {
     this.tombstones.splice(0, this.tombstones.length, ...fresh.slice(-TOMBSTONE_LIMIT));
   }
 
-  private async cancel(target: string, session: Session | undefined): Promise<JsonObject> {
-    const tracked = this.active.get(target);
-    const entry = this.completed.findLast((candidate) => candidate.id === target);
-    const registeredBy = tracked ? tracked.session?.id : entry?.sessionId;
-    if (registeredBy !== undefined && registeredBy !== session?.id)
-      throw new FakeFailure(
-        "not_request_owner",
-        `cancel refused: request '${target}' was registered by another session`,
-        false,
+  private untrackedCancelAck(
+    target: string,
+    session: Session | undefined,
+    completed: boolean,
+  ): JsonObject {
+    if (!completed) {
+      const now = Date.now();
+      const kept = this.tombstones.filter(
+        (tombstone) => tombstone.id !== target || tombstone.sessionId !== session?.id,
       );
-    if (!tracked) {
-      const completed = entry !== undefined;
-      if (!completed) {
-        const now = Date.now();
-        const kept = this.tombstones.filter(
-          (tombstone) => tombstone.id !== target || tombstone.sessionId !== session?.id,
-        );
-        this.tombstones.splice(0, this.tombstones.length, ...kept, {
-          id: target,
-          at: now,
-          sessionId: session?.id,
-        });
-        this.pruneTombstones(now);
-      }
-      return {
-        acknowledged: true,
-        state: completed ? "completed" : "not_found",
-      };
+      this.tombstones.splice(0, this.tombstones.length, ...kept, {
+        id: target,
+        at: now,
+        sessionId: session?.id,
+      });
+      this.pruneTombstones(now);
     }
-    tracked.cancelled = true;
-    if (this.cancelBlockMs > 0) setTimeout(() => tracked.wake?.(), this.cancelBlockMs).unref();
-    else tracked.wake?.();
+    return { acknowledged: true, state: completed ? "completed" : "not_found" };
+  }
+
+  private async awaitStopAck(target: string, tracked: Tracked): Promise<JsonObject> {
     const until = Date.now() + 300;
     while (Date.now() < until) {
       if (tracked.stopped)
@@ -1190,9 +1392,35 @@ class FakeHelperState {
     return { acknowledged: true, state: "stopping", effectPossible: true };
   }
 
+  private async cancel(target: string, session: Session | undefined): Promise<JsonObject> {
+    const tracked = this.active.get(target);
+    const entry = this.completed.findLast((candidate) => candidate.id === target);
+    const registeredBy = tracked ? tracked.session?.id : entry?.sessionId;
+    if (registeredBy !== undefined && registeredBy !== session?.id)
+      throw new FakeFailure(
+        "not_request_owner",
+        `cancel refused: request '${target}' was registered by another session`,
+        false,
+      );
+    if (!tracked) return this.untrackedCancelAck(target, session, entry !== undefined);
+    tracked.cancelled = true;
+    const blockMs = this.timings.cancelBlockMs;
+    if (blockMs > 0) setTimeout(() => tracked.wake?.(), blockMs).unref();
+    else tracked.wake?.();
+    return this.awaitStopAck(target, tracked);
+  }
+
   private batchActions(request: JsonObject): JsonObject[] {
     const actions = request.actions;
     return Array.isArray(actions) ? actions.filter(isJsonObject) : [];
+  }
+
+  private isTombstoned(ids: string[], session: Session | undefined): boolean {
+    return ids.some((id) =>
+      this.tombstones.some(
+        (tombstone) => tombstone.id === id && (!session || tombstone.sessionId === session.id),
+      ),
+    );
   }
 
   private async tracked(
@@ -1211,22 +1439,13 @@ class FakeHelperState {
         "deadlineMs is not accepted since protocol 8; send budgetMs",
         false,
       );
-    const deadlines = requests.flatMap((request) => {
-      const budget = numberField(request, "budgetMs");
-      return budget === undefined ? [] : [receivedAt + budget];
-    });
     this.pruneTombstones(receivedAt);
-    const tombstoned = ids.some((id) =>
-      this.tombstones.some(
-        (tombstone) => tombstone.id === id && (!session || tombstone.sessionId === session.id),
-      ),
-    );
     const tracked: Tracked = {
-      cancelled: tombstoned,
+      cancelled: this.isTombstoned(ids, session),
       stopped: false,
       effect: false,
       step: 0,
-      deadlineMs: deadlines.length > 0 ? Math.min(...deadlines) : undefined,
+      deadlineMs: earliestDeadline(requests, receivedAt),
       session,
     };
     for (const id of ids) this.active.set(id, tracked);
@@ -1234,20 +1453,7 @@ class FakeHelperState {
       this.checkpoint(tracked);
       return await body(tracked);
     } catch (error) {
-      const hid = requests.some(isGrantedHidRequest);
-      if (
-        error instanceof FakeFailure &&
-        (error.effectPossible === undefined || (hid && error.details?.inputSent === undefined))
-      )
-        throw new FakeFailure(
-          error.code,
-          error.message,
-          error.effectPossible ?? tracked.effect,
-          error.result,
-          hid && error.details?.inputSent === undefined
-            ? { ...error.details, inputSent: tracked.effect }
-            : error.details,
-        );
+      if (error instanceof FakeFailure) throw withEffectEvidence(error, requests, tracked);
       throw error;
     } finally {
       for (const id of ids) {
@@ -1344,39 +1550,42 @@ class FakeHelperState {
     };
   }
 
-  private look(request: JsonObject, session?: Session): JsonObject {
-    const requested =
+  private requestsSecondTarget(request: JsonObject): boolean {
+    return (
       this.secondTarget &&
       (request.windowId === WINDOW_ID_B ||
         request.windowRef === ROOT_REF_B ||
         request.pid === FAKE_APP_B.pid)
-        ? FAKE_APP_B
-        : FAKE_APP;
-    this.enforceAppPolicy(request, this.realOwner === "window" ? this.userApp : requested, false);
-    let offSpace: JsonObject | undefined;
-    if (this.offSpace && requested.pid === FAKE_APP.pid) {
-      if (!this.offSpaceExposed) {
-        if (request.backgroundDelivery !== "extended" || this.extendedDelivery !== "available")
-          throw new FakeFailure(
-            "off_space_window_unresolved",
-            request.backgroundDelivery === "extended"
-              ? `off_space_window_unresolved: window ${WINDOW_ID} of ${FAKE_APP.appName} is on a Space no display shows, and the app has not exposed it to Accessibility; the discovery activation extended delivery would use is unavailable in this helper (os_not_measured), so nothing was activated or captured. The user can show the window once (switch to its Space and back)`
-              : `off_space_window_unresolved: window ${WINDOW_ID} of ${FAKE_APP.appName} is on a Space no display shows, and the app has not exposed it to Accessibility, so it cannot be read without switching Spaces; nothing was activated or captured. The user can show the window once (switch to its Space and back), or enable background_delivery: "extended", which lets the helper tell the app it is active for a moment so that it exposes the window`,
-            false,
-            undefined,
-            { offSpace: true, windowId: WINDOW_ID, discoveryActivation: false },
-          );
-        this.offSpaceDiscoveries += 1;
-        this.offSpaceExposed = true;
-        offSpace = {
-          discoveryActivation: true,
-          resolvedBy: "discovery_main_window",
-          spacesUnchanged: true,
-        };
-      } else {
-        offSpace = { discoveryActivation: false, resolvedBy: request.windowRef ? "ref" : "cache" };
-      }
-    }
+    );
+  }
+
+  private discoverOffSpaceWindow(request: JsonObject): JsonObject {
+    if (request.backgroundDelivery !== "extended" || this.extendedDelivery !== "available")
+      throw new FakeFailure(
+        "off_space_window_unresolved",
+        request.backgroundDelivery === "extended"
+          ? `off_space_window_unresolved: window ${WINDOW_ID} of ${FAKE_APP.appName} is on a Space no display shows, and the app has not exposed it to Accessibility; the discovery activation extended delivery would use is unavailable in this helper (os_not_measured), so nothing was activated or captured. The user can show the window once (switch to its Space and back)`
+          : `off_space_window_unresolved: window ${WINDOW_ID} of ${FAKE_APP.appName} is on a Space no display shows, and the app has not exposed it to Accessibility, so it cannot be read without switching Spaces; nothing was activated or captured. The user can show the window once (switch to its Space and back), or enable background_delivery: "extended", which lets the helper tell the app it is active for a moment so that it exposes the window`,
+        false,
+        undefined,
+        { offSpace: true, windowId: WINDOW_ID, discoveryActivation: false },
+      );
+    this.offSpaceDiscoveries += 1;
+    this.offSpaceExposed = true;
+    return {
+      discoveryActivation: true,
+      resolvedBy: "discovery_main_window",
+      spacesUnchanged: true,
+    };
+  }
+
+  private offSpaceLook(request: JsonObject, requested: typeof FAKE_APP): JsonObject | undefined {
+    if (!this.offSpace || requested.pid !== FAKE_APP.pid) return undefined;
+    if (!this.offSpaceExposed) return this.discoverOffSpaceWindow(request);
+    return { discoveryActivation: false, resolvedBy: request.windowRef ? "ref" : "cache" };
+  }
+
+  private advanceLookGeneration(request: JsonObject): void {
     this.lookCount += 1;
     const bump =
       request.fixtureMutation === "bump_root_generation" ||
@@ -1388,14 +1597,12 @@ class FakeHelperState {
       this.pendingDelta = true;
     }
     if (request.fixtureMutation === "resize") this.frame = RESIZED_FRAME;
+  }
+
+  private registerLook(second: boolean, session: Session | undefined): string {
     const lookId = `look_${++this.lookSequence}`;
     this.validLooks.add(lookId);
     this.lookFrames.set(lookId, this.frame);
-    const second =
-      this.secondTarget &&
-      (request.windowId === WINDOW_ID_B ||
-        request.windowRef === ROOT_REF_B ||
-        request.pid === FAKE_APP_B.pid);
     this.lookApps.set(lookId, second ? FAKE_APP_B.pid : FAKE_APP.pid);
     this.lookOwners.set(lookId, session?.id);
     if (session) this.lookGenerations.set(lookId, session.generation);
@@ -1404,29 +1611,31 @@ class FakeHelperState {
       this.lookOwners.delete(evicted);
       this.validLooks.delete(evicted);
     }
-    const label =
-      this.pressCount > 0
-        ? `Clicked ${this.pressCount}`
-        : this.generation > 1
-          ? `Generation ${this.generation}`
-          : "Ready";
-    const customView =
-      this.script === "s2-foreground-required" ||
-      this.script === "s6-grant" ||
-      this.script === "s8-foreground-not-acquired" ||
-      this.script === "s10-pid-unknown"
-        ? [
-            this.node(
-              CUSTOM_VIEW_REF,
-              "AXGroup",
-              "",
-              "",
-              { x: 260, y: 60, w: 160, h: 120 },
-              { focus: true, description: CUSTOM_VIEW_NAME },
-            ),
-          ]
-        : [];
-    const outline = {
+    return lookId;
+  }
+
+  private lookLabel(): string {
+    if (this.pressCount > 0) return `Clicked ${this.pressCount}`;
+    return this.generation > 1 ? `Generation ${this.generation}` : "Ready";
+  }
+
+  private customViewNodes(): JsonObject[] {
+    if (!CUSTOM_VIEW_SCRIPTS.has(this.script)) return [];
+    return [
+      this.node(
+        CUSTOM_VIEW_REF,
+        "AXGroup",
+        "",
+        "",
+        { x: 260, y: 60, w: 160, h: 120 },
+        { focus: true, description: CUSTOM_VIEW_NAME },
+      ),
+    ];
+  }
+
+  private lookOutline(): JsonObject {
+    const label = this.lookLabel();
+    return {
       ...this.node("root-1", "AXWindow", FAKE_WINDOW_TITLE, "", { x: 0, y: 0, w: 640, h: 480 }, {}),
       children: [
         this.node(
@@ -1446,9 +1655,19 @@ class FakeHelperState {
           { press: true },
         ),
         this.node("label-1", "AXStaticText", label, label, { x: 20, y: 110, w: 200, h: 20 }, {}),
-        ...customView,
+        ...this.customViewNodes(),
       ],
     };
+  }
+
+  private look(request: JsonObject, session?: Session): JsonObject {
+    const second = this.requestsSecondTarget(request);
+    const requested = second ? FAKE_APP_B : FAKE_APP;
+    this.enforceAppPolicy(request, this.realOwner === "window" ? this.userApp : requested, false);
+    const offSpace = this.offSpaceLook(request, requested);
+    this.advanceLookGeneration(request);
+    const lookId = this.registerLook(second, session);
+    const outline = this.lookOutline();
     const readText = stringField(request, "readText") ?? "never";
     const response: JsonObject = {
       lookId,
@@ -1473,11 +1692,9 @@ class FakeHelperState {
     return response;
   }
 
-  private async act(request: JsonObject, deferred: boolean, tracked: Tracked): Promise<JsonObject> {
-    const policy = (() => {
-      const raw = stringField(request, "policy") ?? "background";
-      return raw === "default" ? "background" : raw;
-    })();
+  private actContext(request: JsonObject, deferred: boolean, tracked: Tracked): FakeActContext {
+    const raw = stringField(request, "policy") ?? "background";
+    const policy = raw === "default" ? "background" : raw;
     const granted = policy === "foreground" && request.foregroundGrant === true;
     if (policy === "foreground" && !granted)
       throw new FakeFailure(
@@ -1486,13 +1703,37 @@ class FakeHelperState {
         tracked.effect,
       );
     const lookId = stringField(request, "lookId") ?? "";
+    this.assertActLookCurrent(request, lookId, tracked);
+    const params = objectField(request, "params");
+    const ref =
+      stringField(objectField(request, "target"), "ref") ??
+      (request.focusResolution === "ax_focused_element" ? "field-1" : undefined);
+    const app = this.targetApp(this.lookApps.get(lookId) ?? numberField(request, "pid"));
+    const context: FakeActContext = {
+      request,
+      deferred,
+      tracked,
+      policy,
+      granted,
+      action: stringField(request, "action") ?? "",
+      params,
+      ref,
+      delivery: granted && params.delivery !== "pid" ? "hid" : "pid",
+      frontmostBefore: this.frontmost.pid,
+      app,
+      offSpaceTarget: this.offSpace !== undefined && app.pid === FAKE_APP.pid,
+    };
+    this.enforceActAppPolicy(context);
+    return context;
+  }
+
+  private assertActLookCurrent(request: JsonObject, lookId: string, tracked: Tracked): void {
     const caller = sessionOf(request);
-    const lookGeneration = this.lookGenerations.get(lookId);
     const otherGeneration =
       this.multi &&
       caller !== undefined &&
       this.lookOwners.get(lookId) === caller.id &&
-      lookGeneration !== caller.generation;
+      this.lookGenerations.get(lookId) !== caller.generation;
     if (!this.validLooks.has(lookId) || otherGeneration)
       throw new FakeFailure("stale_look", `Look id '${lookId}' is no longer available`, false);
     const recordedFrame = this.lookFrames.get(lookId);
@@ -1502,20 +1743,14 @@ class FakeHelperState {
         `Window frame changed since look ${lookId}; observe again`,
         tracked.effect,
       );
-    const action = stringField(request, "action") ?? "";
-    const params = objectField(request, "params");
-    const target = objectField(request, "target");
-    const ref =
-      stringField(target, "ref") ??
-      (request.focusResolution === "ax_focused_element" ? "field-1" : undefined);
-    const delivery = granted && params.delivery !== "pid" ? "hid" : "pid";
-    const frontmostBefore = this.frontmost.pid;
-    const app = this.targetApp(this.lookApps.get(lookId) ?? numberField(request, "pid"));
+  }
+
+  private enforceActAppPolicy(context: FakeActContext): void {
+    const { request, app, ref, policy } = context;
     this.enforceAppPolicy(request, this.realOwner === "window" ? this.userApp : app, true);
     if (this.realOwner === "element" && ref !== undefined)
       this.enforceAppPolicy(request, this.userApp, true);
-    const offSpaceTarget = this.offSpace !== undefined && app.pid === FAKE_APP.pid;
-    if (offSpaceTarget && policy === "foreground")
+    if (context.offSpaceTarget && policy === "foreground")
       throw new FakeFailure(
         "off_space_foreground",
         "off_space_foreground: the target window is on a Space no display shows; foreground delivery would bring it to the front and switch the user's Space, so nothing was activated or sent",
@@ -1523,248 +1758,284 @@ class FakeHelperState {
         undefined,
         { inputSent: false, activationAttempted: false, offSpace: true },
       );
-    const effect = (activates = delivery === "hid") => {
-      tracked.effect = true;
-      if (activates) this.frontmost = app;
+  }
+
+  private markEffect(context: FakeActContext, activates = context.delivery === "hid"): void {
+    context.tracked.effect = true;
+    if (activates) this.frontmost = context.app;
+  }
+
+  private finishAct(context: FakeActContext, response: JsonObject): JsonObject {
+    if (context.deferred) return response;
+    const output: JsonObject = {
+      ...response,
+      frontmostBefore: context.frontmostBefore,
+      frontmostAfter: this.frontmost.pid,
     };
-    const finish = (response: JsonObject): JsonObject => {
-      if (deferred) return response;
-      const output: JsonObject = {
-        ...response,
-        frontmostBefore,
+    if (context.offSpaceTarget)
+      output.performed = { ...objectField(output, "performed"), offSpace: true };
+    if (this.pendingDelta) {
+      this.pendingDelta = false;
+      output.rootDelta = [
+        {
+          change: "appeared",
+          kind: "sheet",
+          title: `Generation ${this.generation}`,
+          pid: FAKE_APP.pid,
+          ref: `fake-sheet-${this.generation}`,
+        },
+      ];
+    }
+    return output;
+  }
+
+  private failForegroundNotAcquired(context: FakeActContext): void {
+    if (this.script !== "s8-foreground-not-acquired" || context.delivery !== "hid") return;
+    this.checkpoint(context.tracked);
+    context.tracked.effect = true;
+    const frontmostPid = this.frontmost.pid;
+    if (this.refusalActivates) this.frontmost = FAKE_APP;
+    throw new FakeFailure(
+      "foreground_not_acquired",
+      `No input was sent; the target did not come to the front within 400 ms: ${FAKE_APP.appName} (pid ${FAKE_APP.pid}) is not the frontmost app.`,
+      true,
+      undefined,
+      {
+        inputSent: false,
+        activationAttempted: true,
+        destinationReason: "app_not_frontmost",
+        targetPid: FAKE_APP.pid,
+        frontmostPid,
+        frontmostBefore: context.frontmostBefore,
         frontmostAfter: this.frontmost.pid,
-      };
-      if (offSpaceTarget)
-        output.performed = { ...objectField(output, "performed"), offSpace: true };
-      if (this.pendingDelta) {
-        this.pendingDelta = false;
-        output.rootDelta = [
-          {
-            change: "appeared",
-            kind: "sheet",
-            title: `Generation ${this.generation}`,
-            pid: FAKE_APP.pid,
-            ref: `fake-sheet-${this.generation}`,
-          },
-        ];
-      }
-      return output;
-    };
+      },
+    );
+  }
 
-    if (this.script === "s8-foreground-not-acquired" && delivery === "hid") {
-      this.checkpoint(tracked);
-      tracked.effect = true;
-      const frontmostPid = this.frontmost.pid;
-      if (this.refusalActivates) this.frontmost = FAKE_APP;
-      throw new FakeFailure(
-        "foreground_not_acquired",
-        `No input was sent; the target did not come to the front within 400 ms: ${FAKE_APP.appName} (pid ${FAKE_APP.pid}) is not the frontmost app.`,
-        true,
-        undefined,
-        {
-          inputSent: false,
-          activationAttempted: true,
-          destinationReason: "app_not_frontmost",
-          targetPid: FAKE_APP.pid,
-          frontmostPid,
-          frontmostBefore,
-          frontmostAfter: this.frontmost.pid,
-        },
-      );
-    }
-    if (this.script === "s9-foreground-lost" && action === "typeText") {
-      if (delivery !== "hid")
-        throw new FakeFailure(
-          "foreground_required",
-          "Typing into this field needs foreground keyboard input",
-          false,
-        );
-      const text = isString(params.text) ? params.text : "";
-      const sent = text.slice(0, TYPE_CHUNK_CHARS);
-      this.checkpoint(tracked);
-      effect();
-      this.fieldValue += sent;
-      this.frontmost = this.userApp;
-      throw new FakeFailure(
-        "foreground_lost",
-        `Foreground input stopped after some input was sent: ${FAKE_APP.appName} (pid ${FAKE_APP.pid}) is not the frontmost app. Nothing more was sent. ${sent.length} character(s) of the text were sent first.`,
-        true,
-        { outcome: "partial", stoppedAt: tracked.step, charactersSent: sent.length },
-        {
-          inputSent: true,
-          activationAttempted: true,
-          charactersSent: sent.length,
-          destinationReason: "app_not_frontmost",
-          targetPid: FAKE_APP.pid,
-          frontmostPid: this.userApp.pid,
-          frontmostBefore,
-          frontmostAfter: this.userApp.pid,
-        },
-      );
-    }
-
-    const clicks = action === "click" || action === "press";
-    const clicksField = clicks && ref !== undefined && TEXT_REFS.has(ref);
-    const noAxAction =
-      clicks && ref !== undefined && !PRESSABLE_REFS.has(ref) && !TEXT_REFS.has(ref);
-    if (noAxAction && !granted) {
-      if (policy !== "background")
-        throw new FakeFailure("foreground_required", NO_AX_ACTION_REASON, tracked.effect);
-      const effectBefore = tracked.effect;
-      this.checkpoint(tracked);
-      effect();
-      if (this.pidSettleHoldMs > 0) {
-        await this.sleep(tracked, this.pidSettleHoldMs);
-        this.checkpoint(tracked);
-      }
-      const extended = this.extendedStatus(request, policy);
-      if (extended === "used") return finish(this.extendedPointerAnswer());
-      if (this.script === "s10-pid-unknown")
-        return finish({
-          outcome: "unknown",
-          performed: { delivery: "pid", grounding: "coordinates", verification: "caller_required" },
-          evidence: { ...PID_OUTSIDE_TARGET_EVIDENCE },
-        });
-      const details: JsonObject = {
-        evidence: {
-          deliveryUsed: "pid_pointer",
-          pidPointerAttempted: true,
-          observableChange: false,
-          pixelCheck: "compared",
-          pixelChange: false,
-        },
-      };
-      if (extended) details.extendedDelivery = extended;
+  private failForegroundLost(context: FakeActContext): void {
+    if (this.script !== "s9-foreground-lost" || context.action !== "typeText") return;
+    if (context.delivery !== "hid")
       throw new FakeFailure(
         "foreground_required",
-        PID_NO_CHANGE_REASON,
-        effectBefore,
-        undefined,
-        details,
+        "Typing into this field needs foreground keyboard input",
+        false,
       );
-    }
+    const text = isString(context.params.text) ? context.params.text : "";
+    const sent = text.slice(0, TYPE_CHUNK_CHARS);
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    this.fieldValue += sent;
+    this.frontmost = this.userApp;
+    throw new FakeFailure(
+      "foreground_lost",
+      `Foreground input stopped after some input was sent: ${FAKE_APP.appName} (pid ${FAKE_APP.pid}) is not the frontmost app. Nothing more was sent. ${sent.length} character(s) of the text were sent first.`,
+      true,
+      { outcome: "partial", stoppedAt: context.tracked.step, charactersSent: sent.length },
+      {
+        inputSent: true,
+        activationAttempted: true,
+        charactersSent: sent.length,
+        destinationReason: "app_not_frontmost",
+        targetPid: FAKE_APP.pid,
+        frontmostPid: this.userApp.pid,
+        frontmostBefore: context.frontmostBefore,
+        frontmostAfter: this.userApp.pid,
+      },
+    );
+  }
 
-    if (action === "setText") {
-      if (ref !== "field-1")
-        throw new FakeFailure("invalid_args", "setText requires the text field");
+  private async pidPointerAct(context: FakeActContext): Promise<JsonObject> {
+    const { tracked, request, policy } = context;
+    if (policy !== "background")
+      throw new FakeFailure("foreground_required", NO_AX_ACTION_REASON, tracked.effect);
+    const effectBefore = tracked.effect;
+    this.checkpoint(tracked);
+    this.markEffect(context);
+    if (this.timings.pidSettleHoldMs > 0) {
+      await this.sleep(tracked, this.timings.pidSettleHoldMs);
       this.checkpoint(tracked);
-      effect();
-      this.fieldValue = isString(params.text) ? params.text : "";
-      if (this.setTextValueOnly)
-        return finish({
-          outcome: "unknown",
-          performed: {
-            delivery: "ax",
-            grounding: "description",
-            textCommit: "value",
-            textCommitUnavailable: "selected_text_not_settable",
-          },
-          evidence: { value: this.fieldValue, valueWriteOnly: true },
-        });
-      return finish({
-        outcome: "worked",
-        performed: { delivery: "ax", grounding: "description", textCommit: "selected_text" },
-        evidence: { value: this.fieldValue },
-      });
     }
-    if (action === "typeText") {
-      const text = isString(params.text) ? params.text : "";
-      if (
-        this.extendedStatus(request, policy) === "used" &&
-        (this.extendedAnswer === "key_window_refusal" ||
-          this.extendedAnswer === "key_window_unresolved")
-      ) {
-        this.checkpoint(tracked);
-        effect();
-        const resolved = this.extendedAnswer === "key_window_refusal";
-        throw new FakeFailure(
-          "foreground_required",
-          resolved
-            ? "Extended background delivery could not make the observed window the target's key window; no key input was sent"
-            : "Extended background delivery could not resolve the observed window, so it could not confirm that window is the target's key window; no key input was sent, only the activation",
-          false,
-          undefined,
-          { keyWindowAcquired: false, observedWindowResolved: resolved, extendedDelivery: "used" },
-        );
-      }
-      if (this.extendedStatus(request, policy) === "used" && this.extendedAnswer === "didnt") {
-        this.checkpoint(tracked);
-        effect();
-        return finish({
-          outcome: "didnt",
-          performed: { delivery, grounding: "coordinates", extendedDelivery: "used" },
-          evidence: { value: this.fieldValue, valueChanged: false, extendedDelivery: "used" },
-        });
-      }
-      if (this.script === "s3-didnt") {
-        this.checkpoint(tracked);
-        effect();
-        return finish({
-          outcome: "didnt",
-          performed: { delivery, grounding: "coordinates" },
-          evidence: { value: this.fieldValue, valueChanged: false },
-        });
-      }
-      for (let index = 0; index < text.length; index += TYPE_CHUNK_CHARS) {
-        const chunk = index / TYPE_CHUNK_CHARS;
-        if (!deferred) tracked.step = chunk;
-        this.checkpoint(tracked);
-        if (this.script === "s4-slow-type" && chunk > 0) {
-          await this.sleep(tracked, this.slowChunkMs);
-          this.checkpoint(tracked);
-        }
-        effect();
-        this.fieldValue += text.slice(index, index + TYPE_CHUNK_CHARS);
-        if (this.script === "s4-slow-type" && chunk === 0) {
-          if (!deferred) tracked.step = 1;
-          await this.sleep(tracked, this.slowHoldMs ?? defaultSlowHoldMs(text));
-          await this.overrunDeadline(tracked);
-          this.checkpoint(tracked);
-        }
-      }
-      return finish({
-        outcome: text.length > 0 ? "worked" : "unknown",
-        performed: { delivery, grounding: "coordinates" },
-        evidence: { value: this.fieldValue, valueChanged: text.length > 0 },
+    const extended = this.extendedStatus(request, policy);
+    if (extended === "used") return this.finishAct(context, this.extendedPointerAnswer());
+    if (this.script === "s10-pid-unknown")
+      return this.finishAct(context, {
+        outcome: "unknown",
+        performed: { delivery: "pid", grounding: "coordinates", verification: "caller_required" },
+        evidence: { ...PID_OUTSIDE_TARGET_EVIDENCE },
       });
-    }
-    if (clicksField && !granted) {
+    const details: JsonObject = {
+      evidence: {
+        deliveryUsed: "pid_pointer",
+        pidPointerAttempted: true,
+        observableChange: false,
+        pixelCheck: "compared",
+        pixelChange: false,
+      },
+    };
+    if (extended) details.extendedDelivery = extended;
+    throw new FakeFailure(
+      "foreground_required",
+      PID_NO_CHANGE_REASON,
+      effectBefore,
+      undefined,
+      details,
+    );
+  }
+
+  private setTextAct(context: FakeActContext): JsonObject {
+    if (context.ref !== "field-1")
+      throw new FakeFailure("invalid_args", "setText requires the text field");
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    this.fieldValue = isString(context.params.text) ? context.params.text : "";
+    if (this.setTextValueOnly)
+      return this.finishAct(context, {
+        outcome: "unknown",
+        performed: {
+          delivery: "ax",
+          grounding: "description",
+          textCommit: "value",
+          textCommitUnavailable: "selected_text_not_settable",
+        },
+        evidence: { value: this.fieldValue, valueWriteOnly: true },
+      });
+    return this.finishAct(context, {
+      outcome: "worked",
+      performed: { delivery: "ax", grounding: "description", textCommit: "selected_text" },
+      evidence: { value: this.fieldValue },
+    });
+  }
+
+  private failExtendedKeyWindow(context: FakeActContext): void {
+    if (this.extendedStatus(context.request, context.policy) !== "used") return;
+    if (
+      this.extendedAnswer !== "key_window_refusal" &&
+      this.extendedAnswer !== "key_window_unresolved"
+    )
+      return;
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    const resolved = this.extendedAnswer === "key_window_refusal";
+    throw new FakeFailure(
+      "foreground_required",
+      resolved
+        ? "Extended background delivery could not make the observed window the target's key window; no key input was sent"
+        : "Extended background delivery could not resolve the observed window, so it could not confirm that window is the target's key window; no key input was sent, only the activation",
+      false,
+      undefined,
+      { keyWindowAcquired: false, observedWindowResolved: resolved, extendedDelivery: "used" },
+    );
+  }
+
+  private scriptedTypeTextAnswer(context: FakeActContext): JsonObject | undefined {
+    const { delivery } = context;
+    const extendedDidnt =
+      this.extendedStatus(context.request, context.policy) === "used" &&
+      this.extendedAnswer === "didnt";
+    if (!extendedDidnt && this.script !== "s3-didnt") return undefined;
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    if (extendedDidnt)
+      return this.finishAct(context, {
+        outcome: "didnt",
+        performed: { delivery, grounding: "coordinates", extendedDelivery: "used" },
+        evidence: { value: this.fieldValue, valueChanged: false, extendedDelivery: "used" },
+      });
+    return this.finishAct(context, {
+      outcome: "didnt",
+      performed: { delivery, grounding: "coordinates" },
+      evidence: { value: this.fieldValue, valueChanged: false },
+    });
+  }
+
+  private async typeChunk(context: FakeActContext, text: string, index: number): Promise<void> {
+    const { tracked, deferred } = context;
+    const chunk = index / TYPE_CHUNK_CHARS;
+    const slowType = this.script === "s4-slow-type";
+    if (!deferred) tracked.step = chunk;
+    this.checkpoint(tracked);
+    if (slowType && chunk > 0) {
+      await this.sleep(tracked, this.timings.slowChunkMs);
       this.checkpoint(tracked);
-      effect();
-      return finish({
-        outcome: "worked",
-        performed: { delivery: "ax", grounding: "focus", focused: true },
-        evidence: { focusHeld: true },
-      });
     }
-    if (clicks && noAxAction) {
-      this.checkpoint(tracked);
-      effect();
-      if (delivery === "hid") {
-        if (this.foregroundHoldMs > 0) await this.sleep(tracked, this.foregroundHoldMs);
-        return finish({
-          outcome: "unknown",
-          performed: { delivery: "hid", grounding: "coordinates", activated: true },
-        });
-      }
-      return finish({
+    this.markEffect(context);
+    this.fieldValue += text.slice(index, index + TYPE_CHUNK_CHARS);
+    if (!slowType || chunk !== 0) return;
+    if (!deferred) tracked.step = 1;
+    await this.sleep(tracked, this.timings.slowHoldMs ?? defaultSlowHoldMs(text));
+    await this.overrunDeadline(tracked);
+    this.checkpoint(tracked);
+  }
+
+  private async typeTextAct(context: FakeActContext): Promise<JsonObject> {
+    const text = isString(context.params.text) ? context.params.text : "";
+    this.failExtendedKeyWindow(context);
+    const scripted = this.scriptedTypeTextAnswer(context);
+    if (scripted) return scripted;
+    for (let index = 0; index < text.length; index += TYPE_CHUNK_CHARS)
+      await this.typeChunk(context, text, index);
+    return this.finishAct(context, {
+      outcome: text.length > 0 ? "worked" : "unknown",
+      performed: { delivery: context.delivery, grounding: "coordinates" },
+      evidence: { value: this.fieldValue, valueChanged: text.length > 0 },
+    });
+  }
+
+  private async coordinateClickAct(context: FakeActContext): Promise<JsonObject> {
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    if (context.delivery !== "hid")
+      return this.finishAct(context, {
         outcome: "didnt",
         performed: { delivery: "pid", grounding: "coordinates", verification: "caller_required" },
         evidence: { observableChange: false },
       });
-    }
-    if (clicks) {
-      this.checkpoint(tracked);
-      effect(false);
-      if (ref === "button-1") this.pressCount += 1;
-      return finish({
-        outcome: ref === "button-1" ? "worked" : "unknown",
-        performed: { delivery: "ax", grounding: "description" },
-      });
-    }
+    if (this.timings.foregroundHoldMs > 0)
+      await this.sleep(context.tracked, this.timings.foregroundHoldMs);
+    return this.finishAct(context, {
+      outcome: "unknown",
+      performed: { delivery: "hid", grounding: "coordinates", activated: true },
+    });
+  }
+
+  private pressAct(context: FakeActContext): JsonObject {
+    this.checkpoint(context.tracked);
+    this.markEffect(context, false);
+    if (context.ref === "button-1") this.pressCount += 1;
+    return this.finishAct(context, {
+      outcome: context.ref === "button-1" ? "worked" : "unknown",
+      performed: { delivery: "ax", grounding: "description" },
+    });
+  }
+
+  private focusFieldAct(context: FakeActContext): JsonObject {
+    this.checkpoint(context.tracked);
+    this.markEffect(context);
+    return this.finishAct(context, {
+      outcome: "worked",
+      performed: { delivery: "ax", grounding: "focus", focused: true },
+      evidence: { focusHeld: true },
+    });
+  }
+
+  private async act(request: JsonObject, deferred: boolean, tracked: Tracked): Promise<JsonObject> {
+    const context = this.actContext(request, deferred, tracked);
+    this.failForegroundNotAcquired(context);
+    this.failForegroundLost(context);
+    const { action, ref, granted } = context;
+    const { clicks, clicksField, noAxAction } = clickKind(action, ref);
+    if (noAxAction && !granted) return this.pidPointerAct(context);
+    if (action === "setText") return this.setTextAct(context);
+    if (action === "typeText") return this.typeTextAct(context);
+    if (clicksField && !granted) return this.focusFieldAct(context);
+    if (clicks && noAxAction) return this.coordinateClickAct(context);
+    if (clicks) return this.pressAct(context);
     this.checkpoint(tracked);
-    effect();
-    return finish({ outcome: "unknown", performed: { delivery, grounding: "coordinates" } });
+    this.markEffect(context);
+    return this.finishAct(context, {
+      outcome: "unknown",
+      performed: { delivery: context.delivery, grounding: "coordinates" },
+    });
   }
 
   private async sleep(tracked: Tracked, ms: number): Promise<void> {
@@ -1782,11 +2053,54 @@ class FakeHelperState {
   }
 
   private async overrunDeadline(tracked: Tracked): Promise<void> {
-    if (this.deadlineOverrunMs <= 0 || tracked.cancelled || tracked.deadlineMs === undefined)
+    if (
+      this.timings.deadlineOverrunMs <= 0 ||
+      tracked.cancelled ||
+      tracked.deadlineMs === undefined
+    )
       return;
     if (Date.now() < tracked.deadlineMs) return;
-    const until = tracked.deadlineMs + this.deadlineOverrunMs;
+    const until = tracked.deadlineMs + this.timings.deadlineOverrunMs;
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now())));
+  }
+
+  private async runBatchAction(
+    request: JsonObject,
+    action: JsonObject,
+    index: number,
+    tracked: Tracked,
+    steps: JsonObject[],
+  ): Promise<boolean> {
+    try {
+      this.checkpoint(tracked);
+      const list = request.appBlocklist;
+      const step = await this.act(
+        list !== undefined && action.appBlocklist === undefined
+          ? { ...action, appBlocklist: list }
+          : action,
+        true,
+        tracked,
+      );
+      steps.push(step);
+      return step.outcome !== "didnt";
+    } catch (error) {
+      if (!(error instanceof FakeFailure)) throw error;
+      if (error.code === "cancelled")
+        throw new FakeFailure(error.code, error.message, error.effectPossible, {
+          ...error.result,
+          stoppedAt: index,
+          steps,
+        });
+      steps.push({
+        outcome: "didnt",
+        error: {
+          code: error.code,
+          message: error.message,
+          effectPossible: error.effectPossible ?? tracked.effect,
+        },
+      });
+      return false;
+    }
   }
 
   private async actBatch(request: JsonObject, tracked: Tracked): Promise<JsonObject> {
@@ -1798,48 +2112,12 @@ class FakeHelperState {
     let stoppedAt: number | undefined;
     for (const [index, action] of actions.entries()) {
       tracked.step = index;
-      try {
-        this.checkpoint(tracked);
-        const list = request.appBlocklist;
-        const step = await this.act(
-          list !== undefined && action.appBlocklist === undefined
-            ? { ...action, appBlocklist: list }
-            : action,
-          true,
-          tracked,
-        );
-        steps.push(step);
-        if (step.outcome === "didnt") {
-          stoppedAt = index;
-          break;
-        }
-      } catch (error) {
-        if (!(error instanceof FakeFailure)) throw error;
-        if (error.code === "cancelled")
-          throw new FakeFailure(error.code, error.message, error.effectPossible, {
-            ...error.result,
-            stoppedAt: index,
-            steps,
-          });
-        steps.push({
-          outcome: "didnt",
-          error: {
-            code: error.code,
-            message: error.message,
-            effectPossible: error.effectPossible ?? tracked.effect,
-          },
-        });
-        stoppedAt = index;
-        break;
-      }
+      if (await this.runBatchAction(request, action, index, tracked, steps)) continue;
+      stoppedAt = index;
+      break;
     }
-    const outcomes = steps.map((step) => step.outcome);
     const response: JsonObject = {
-      outcome: outcomes.includes("didnt")
-        ? "didnt"
-        : outcomes.includes("unknown")
-          ? "unknown"
-          : "worked",
+      outcome: batchOutcome(steps),
       performed: { transaction: true, actionCount: steps.length },
       steps,
       frontmostBefore,
@@ -1864,138 +2142,205 @@ function errorEnvelope(id: JsonValue, error: Error): JsonObject {
   return { id, ok: false, error: { code: "internal_error", message } };
 }
 
-export async function startFakeHelperDaemon(
-  options: FakeHelperDaemonOptions,
-): Promise<FakeHelperDaemon> {
-  const state = new FakeHelperState(options);
-  const requests: JsonObject[] = [];
-  const sockets = new Set<net.Socket>();
-  let logQueue: Promise<void> = Promise.resolve();
-  if (options.logPath) await mkdir(path.dirname(options.logPath), { recursive: true });
-  const log = (entry: JsonObject) => {
-    requests.push(entry);
-    const logPath = options.logPath;
-    if (!logPath) return;
-    logQueue = logQueue
-      .then(() => appendFile(logPath, `${JSON.stringify(entry)}\n`))
-      .catch(() => undefined);
-  };
-  let closing: Promise<void> | undefined;
-  let resetDone = false;
+interface FakeDaemonRuntime {
+  state: FakeHelperState;
+  options: FakeHelperDaemonOptions;
+  requests: JsonObject[];
+  sockets: Set<net.Socket>;
+  logQueue: Promise<void>;
+  closing: Promise<void> | undefined;
+  resetDone: boolean;
+}
 
-  const respond = async (socket: net.Socket, line: string) => {
-    let request: JsonObject;
-    try {
-      const parsed: JsonValue = JSON.parse(line);
-      if (!isJsonObject(parsed)) throw new Error("Request must be a JSON object");
-      request = parsed;
-    } catch (error) {
-      socket.write(
-        `${JSON.stringify(errorEnvelope("invalid", error instanceof Error ? error : new Error(String(error))))}\n`,
-      );
-      return;
-    }
-    const id = request.id ?? "invalid";
-    const entry: JsonObject = { ...request, receivedAt: Date.now(), script: state.script };
-    let response: JsonObject;
-    if (request.cmd === "cancel") {
-      try {
-        const ack = await state.cancelAckFor(
-          stringField(request, "target") ?? "",
-          sessionOf(request),
-        );
-        entry.ack = ack;
-        response = { id, ok: true, result: ack };
-      } catch (error) {
-        response = errorEnvelope(id, error instanceof Error ? error : new Error(String(error)));
-      }
-      log(entry);
-    } else if (request.cmd === "act" || request.cmd === "actBatch") {
-      if (
-        options.dropForegroundActConnection &&
-        !resetDone &&
-        request.cmd === "act" &&
-        request.policy === "foreground"
-      ) {
-        resetDone = true;
-        entry.connectionDropped = true;
-        socket.destroy();
-      }
-      try {
-        response = { id, ok: true, result: await state.handle(request) };
-      } catch (error) {
-        response = errorEnvelope(id, error instanceof Error ? error : new Error(String(error)));
-      }
-      const logged: JsonObject = { ...response };
-      delete logged.id;
-      entry.response = logged;
-      entry.answeredAt = Date.now();
-      log(entry);
-    } else {
-      log(entry);
-      try {
-        response = { id, ok: true, result: await state.handle(request, () => socket.destroyed) };
-      } catch (error) {
-        response = errorEnvelope(id, error instanceof Error ? error : new Error(String(error)));
-      }
-    }
-    if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
-  };
+function logRequest(runtime: FakeDaemonRuntime, entry: JsonObject): void {
+  runtime.requests.push(entry);
+  const logPath = runtime.options.logPath;
+  if (!logPath) return;
+  runtime.logQueue = runtime.logQueue
+    .then(() => appendFile(logPath, `${JSON.stringify(entry)}\n`))
+    .catch(() => undefined);
+}
 
-  const server = net.createServer((socket) => {
-    if (closing) {
-      socket.destroy();
-      return;
-    }
-    sockets.add(socket);
-    socket.setEncoding("utf8");
-    let buffer = "";
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      let newline = buffer.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (line) void respond(socket, line);
-        newline = buffer.indexOf("\n");
-      }
-    });
-    socket.on("error", () => undefined);
-    socket.on("close", () => sockets.delete(socket));
+function parseFakeRequest(line: string): JsonObject | Error {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (!isJsonObject(parsed)) throw new Error("Request must be a JSON object");
+    return parsed;
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
+
+async function settledResponse(id: JsonValue, run: () => Promise<JsonValue>): Promise<JsonObject> {
+  try {
+    return { id, ok: true, result: await run() };
+  } catch (error) {
+    return errorEnvelope(id, error instanceof Error ? error : new Error(String(error)));
+  }
+}
+
+async function cancelResponse(
+  runtime: FakeDaemonRuntime,
+  request: JsonObject,
+  id: JsonValue,
+  entry: JsonObject,
+): Promise<JsonObject> {
+  const response = await settledResponse(id, async () => {
+    const ack = await runtime.state.cancelAckFor(
+      stringField(request, "target") ?? "",
+      sessionOf(request),
+    );
+    entry.ack = ack;
+    return ack;
   });
+  logRequest(runtime, entry);
+  return response;
+}
 
-  await unlink(options.socketPath).catch(() => undefined);
-  await mkdir(path.dirname(options.socketPath), { recursive: true });
+function dropsForegroundActConnection(runtime: FakeDaemonRuntime, request: JsonObject): boolean {
+  return (
+    runtime.options.dropForegroundActConnection === true &&
+    !runtime.resetDone &&
+    request.cmd === "act" &&
+    request.policy === "foreground"
+  );
+}
+
+async function actResponse(
+  runtime: FakeDaemonRuntime,
+  socket: net.Socket,
+  request: JsonObject,
+  id: JsonValue,
+  entry: JsonObject,
+): Promise<JsonObject> {
+  if (dropsForegroundActConnection(runtime, request)) {
+    runtime.resetDone = true;
+    entry.connectionDropped = true;
+    socket.destroy();
+  }
+  const response = await settledResponse(id, () => runtime.state.handle(request));
+  const logged: JsonObject = { ...response };
+  delete logged.id;
+  entry.response = logged;
+  entry.answeredAt = Date.now();
+  logRequest(runtime, entry);
+  return response;
+}
+
+async function respondToRequest(
+  runtime: FakeDaemonRuntime,
+  socket: net.Socket,
+  request: JsonObject,
+): Promise<JsonObject> {
+  const id = request.id ?? "invalid";
+  const entry: JsonObject = { ...request, receivedAt: Date.now(), script: runtime.state.script };
+  if (request.cmd === "cancel") return cancelResponse(runtime, request, id, entry);
+  if (request.cmd === "act" || request.cmd === "actBatch")
+    return actResponse(runtime, socket, request, id, entry);
+  logRequest(runtime, entry);
+  return settledResponse(id, () => runtime.state.handle(request, () => socket.destroyed));
+}
+
+async function respondToLine(
+  runtime: FakeDaemonRuntime,
+  socket: net.Socket,
+  line: string,
+): Promise<void> {
+  const request = parseFakeRequest(line);
+  if (request instanceof Error) {
+    socket.write(`${JSON.stringify(errorEnvelope("invalid", request))}\n`);
+    return;
+  }
+  const response = await respondToRequest(runtime, socket, request);
+  if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
+}
+
+function acceptConnection(runtime: FakeDaemonRuntime, socket: net.Socket): void {
+  if (runtime.closing) {
+    socket.destroy();
+    return;
+  }
+  runtime.sockets.add(socket);
+  socket.setEncoding("utf8");
+  let buffer = "";
+  socket.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline = buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) void respondToLine(runtime, socket, line);
+      newline = buffer.indexOf("\n");
+    }
+  });
+  socket.on("error", () => undefined);
+  socket.on("close", () => runtime.sockets.delete(socket));
+}
+
+async function listenOnSocket(server: net.Server, socketPath: string): Promise<void> {
+  await unlink(socketPath).catch(() => undefined);
+  await mkdir(path.dirname(socketPath), { recursive: true });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(options.socketPath, () => {
+    server.listen(socketPath, () => {
       server.off("error", reject);
       resolve();
     });
   });
+}
 
+function closeFakeDaemon(runtime: FakeDaemonRuntime, server: net.Server): Promise<void> {
+  runtime.closing ??= (async () => {
+    const serverClosed = new Promise<void>((resolve) =>
+      server.close(() => {
+        resolve();
+      }),
+    );
+    for (const socket of runtime.sockets) socket.destroy();
+    runtime.sockets.clear();
+    runtime.state.shutdown();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await settleWithin(
+      Promise.all([
+        serverClosed,
+        runtime.logQueue,
+        unlink(runtime.options.socketPath).catch(() => undefined),
+      ]),
+      SHUTDOWN_DEADLINE_MS - 25,
+    );
+  })();
+  return runtime.closing;
+}
+
+export async function startFakeHelperDaemon(
+  options: FakeHelperDaemonOptions,
+): Promise<FakeHelperDaemon> {
+  const runtime: FakeDaemonRuntime = {
+    state: new FakeHelperState(options),
+    options,
+    requests: [],
+    sockets: new Set(),
+    logQueue: Promise.resolve(),
+    closing: undefined,
+    resetDone: false,
+  };
+  const { state } = runtime;
+  if (options.logPath) await mkdir(path.dirname(options.logPath), { recursive: true });
+  const server = net.createServer((socket) => {
+    acceptConnection(runtime, socket);
+  });
+  await listenOnSocket(server, options.socketPath);
   return {
     socketPath: options.socketPath,
     script: state.script,
-    requests,
+    requests: runtime.requests,
     actSpans: state.actSpans,
     offSpaceDiscoveries: () => state.offSpaceDiscoveries,
     foregroundSectionHolder: () => state.foregroundSectionHolder(),
-    setProtocolVersion: (version) => state.setProtocolVersion(version),
-    close() {
-      closing ??= (async () => {
-        const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
-        for (const socket of sockets) socket.destroy();
-        sockets.clear();
-        state.shutdown();
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        await settleWithin(
-          Promise.all([serverClosed, logQueue, unlink(options.socketPath).catch(() => undefined)]),
-          SHUTDOWN_DEADLINE_MS - 25,
-        );
-      })();
-      return closing;
+    setProtocolVersion: (version) => {
+      state.setProtocolVersion(version);
     },
+    close: () => closeFakeDaemon(runtime, server),
   };
 }
 
@@ -2013,6 +2358,11 @@ function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
 function argValue(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
+}
+
+function parseStartedAtArg(value: string | undefined): number | null | undefined {
+  if (value === undefined) return undefined;
+  return value === "none" ? null : Number(value);
 }
 
 async function main(args: readonly string[]): Promise<void> {
@@ -2057,12 +2407,7 @@ async function main(args: readonly string[]): Promise<void> {
     logPath: argValue(args, "--log"),
     executablePath: argValue(args, "--executable-path"),
     initialProtocolVersion: protocolArg === undefined ? undefined : Number(protocolArg),
-    initialStartedAt:
-      startedAtArg === undefined
-        ? undefined
-        : startedAtArg === "none"
-          ? null
-          : Number(startedAtArg),
+    initialStartedAt: parseStartedAtArg(startedAtArg),
     userApp: userAppArg,
     deadlineOverrunMs,
   });
@@ -2075,8 +2420,8 @@ async function main(args: readonly string[]): Promise<void> {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
-  main(process.argv.slice(2)).catch((error) => {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  main(process.argv.slice(2)).catch((cause: unknown) => {
+    process.stderr.write(`${cause instanceof Error ? cause.message : String(cause)}\n`);
     process.exit(1);
   });
 }

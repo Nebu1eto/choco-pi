@@ -128,7 +128,7 @@ export function resolveSpawnTypeIn(
 
   const configured = fallbackSubagent?.trim();
 
-  if (configured !== undefined && configured.toLowerCase() === NO_FALLBACK) {
+  if (configured?.toLowerCase() === NO_FALLBACK) {
     return { ok: false, message: `${reason} Available: ${available()}.` };
   }
 

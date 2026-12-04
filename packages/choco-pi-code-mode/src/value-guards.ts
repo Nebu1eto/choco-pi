@@ -26,7 +26,6 @@ export function isFunction<Value>(value: Value): value is Value & Callable {
 export function isHostObject<Value extends HostValue>(value: Value): value is Value & {} {
   return (
     value !== null &&
-    value !== undefined &&
     Object(value) === value &&
     !Array.isArray(value) &&
     !(value instanceof Function)

@@ -40,14 +40,23 @@ export function createTurnCheckpointProvider(
   baseline?: () => SessionBaselineChoice,
 ): TurnTreeProvider {
   const provider: TurnTreeProvider = {
-    listTurns: async () =>
-      turns().map((turn) => ({
-        turnIndex: turn.checkpointTurnIndex,
-        tree: turn.tree,
-        label: `turn ${turn.turn}`,
-      })),
+    listTurns: () =>
+      new Promise((resolve) => {
+        resolve(
+          turns().map((turn) => ({
+            turnIndex: turn.checkpointTurnIndex,
+            tree: turn.tree,
+            label: `turn ${turn.turn}`,
+          })),
+        );
+      }),
   };
-  if (baseline) provider.sessionBaseline = async () => baseline();
+  if (baseline) {
+    provider.sessionBaseline = () =>
+      new Promise((resolve) => {
+        resolve(baseline());
+      });
+  }
   return provider;
 }
 

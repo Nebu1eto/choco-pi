@@ -11,6 +11,7 @@ import {
 import type { FigmaTokenMap } from "./figma-tokens.ts";
 import {
   asFigmaRecord,
+  figmaString,
   isFigmaRecord,
   isFiniteNumberValue,
   isStringValue,
@@ -164,11 +165,75 @@ export function extractVisibleText(
   collectVisibleText(node, state);
   const record = asRecord(node);
   return {
-    node: String(record.name ?? "Unknown node"),
+    node: figmaString(record.name ?? "Unknown node"),
     nodeId: stringValue(record.id),
     texts: state.visibleText,
     metadata: buildMetadata(state),
   };
+}
+
+function headedSection(title: string, body: string[]): string[] {
+  return ["", `## ${title}`, ...body];
+}
+
+function explainVisibleText(visibleText: string[] | undefined): string[] {
+  if (!visibleText?.length) return [];
+  const body = visibleText.slice(0, 40).map((text) => `- ${text}`);
+  if (visibleText.length > 40) body.push(`- …${visibleText.length - 40} more text nodes omitted`);
+  return headedSection("Visible text", body);
+}
+
+function explainChild(child: FigmaNodeSummary, index: number): string {
+  const childSize = child.size
+    ? ` — ${formatNumber(child.size.width)} × ${formatNumber(child.size.height)}`
+    : "";
+  const childText = child.text?.length ? ` Text: ${child.text.slice(0, 6).join(" / ")}` : "";
+  const role = child.roleGuess ? `, ${child.roleGuess}` : "";
+  return `${index + 1}. **${child.name}** (${child.type}${role})${childSize}.${childText}`;
+}
+
+function explainSections(children: FigmaNodeSummary[] | undefined): string[] {
+  if (!children?.length) return [];
+  const body = children.slice(0, 20).map(explainChild);
+  if (children.length > 20) body.push(`${children.length - 20} additional sections omitted.`);
+  return headedSection("Sections", body);
+}
+
+function explainLayout(summary: FigmaNodeSummary): string[] {
+  if (!summary.layout && !summary.spacing) return [];
+  const body: string[] = [];
+  if (summary.layout) body.push(`- Layout: ${compactInline(summary.layout)}`);
+  if (summary.spacing) body.push(`- Spacing/padding: ${compactInline(summary.spacing)}`);
+  return headedSection("Layout notes", body);
+}
+
+function explainStyle(summary: FigmaNodeSummary): string[] {
+  if (!summary.style) return [];
+  return headedSection("Visual style", [`- ${compactInline(summary.style)}`]);
+}
+
+function explainAssets(assets: FigmaRenderedAsset[] | undefined): string[] {
+  if (!assets?.length) return [];
+  return headedSection(
+    "Rendered assets",
+    assets.map((asset) => `- ${asset.nodeId}: ${asset.path ?? asset.url ?? "not available"}`),
+  );
+}
+
+function explainNextSteps(summary: FigmaNodeSummary): string[] {
+  if (!summary.metadata?.nextSteps.length) return [];
+  return headedSection(
+    "Suggested next steps",
+    summary.metadata.nextSteps.map((step) => `- ${step}`),
+  );
+}
+
+function explainHeading(summary: FigmaNodeSummary): string[] {
+  const size = summary.size
+    ? ` (${formatNumber(summary.size.width)} × ${formatNumber(summary.size.height)})`
+    : "";
+  const role = summary.roleGuess ? ` that appears to function as a **${summary.roleGuess}**` : "";
+  return [`# ${summary.name}`, "", `This node is a **${summary.type}**${size}${role}.`];
 }
 
 export function explainNode(
@@ -176,60 +241,15 @@ export function explainNode(
   options: FigmaSummarizerOptions & { assets?: FigmaRenderedAsset[] } = {},
 ): string {
   const summary = summarizeNode(node, options);
-  const lines: string[] = [];
-  const size = summary.size
-    ? ` (${formatNumber(summary.size.width)} × ${formatNumber(summary.size.height)})`
-    : "";
-  lines.push(`# ${summary.name}`);
-  lines.push("");
-  lines.push(
-    `This node is a **${summary.type}**${size}${summary.roleGuess ? ` that appears to function as a **${summary.roleGuess}**` : ""}.`,
-  );
-  if (summary.visibleText?.length) {
-    lines.push("");
-    lines.push("## Visible text");
-    for (const text of summary.visibleText.slice(0, 40)) lines.push(`- ${text}`);
-    if (summary.visibleText.length > 40)
-      lines.push(`- …${summary.visibleText.length - 40} more text nodes omitted`);
-  }
-  if (summary.children?.length) {
-    lines.push("");
-    lines.push("## Sections");
-    summary.children.slice(0, 20).forEach((child, index) => {
-      const childSize = child.size
-        ? ` — ${formatNumber(child.size.width)} × ${formatNumber(child.size.height)}`
-        : "";
-      const childText = child.text?.length ? ` Text: ${child.text.slice(0, 6).join(" / ")}` : "";
-      lines.push(
-        `${index + 1}. **${child.name}** (${child.type}${child.roleGuess ? `, ${child.roleGuess}` : ""})${childSize}.${childText}`,
-      );
-    });
-    if (summary.children.length > 20)
-      lines.push(`${summary.children.length - 20} additional sections omitted.`);
-  }
-  if (summary.layout || summary.spacing) {
-    lines.push("");
-    lines.push("## Layout notes");
-    if (summary.layout) lines.push(`- Layout: ${compactInline(summary.layout)}`);
-    if (summary.spacing) lines.push(`- Spacing/padding: ${compactInline(summary.spacing)}`);
-  }
-  if (summary.style) {
-    lines.push("");
-    lines.push("## Visual style");
-    lines.push(`- ${compactInline(summary.style)}`);
-  }
-  if (options.assets?.length) {
-    lines.push("");
-    lines.push("## Rendered assets");
-    for (const asset of options.assets)
-      lines.push(`- ${asset.nodeId}: ${asset.path ?? asset.url ?? "not available"}`);
-  }
-  if (summary.metadata?.nextSteps.length) {
-    lines.push("");
-    lines.push("## Suggested next steps");
-    for (const step of summary.metadata.nextSteps) lines.push(`- ${step}`);
-  }
-  return lines.join("\n");
+  return [
+    ...explainHeading(summary),
+    ...explainVisibleText(summary.visibleText),
+    ...explainSections(summary.children),
+    ...explainLayout(summary),
+    ...explainStyle(summary),
+    ...explainAssets(options.assets),
+    ...explainNextSteps(summary),
+  ].join("\n");
 }
 
 export function getImplementationContext(
@@ -284,25 +304,71 @@ export function getImplementationContext(
   };
 }
 
-function summarizeNodeInternal(
-  node: FigmaValue,
+function isSummarizedNode(record: FigmaRecord, state: SummaryState, isRoot: boolean): boolean {
+  if (!state.options.includeHidden && record.visible === false) return false;
+  const type = figmaString(record.type ?? "UNKNOWN");
+  return !VECTOR_TYPES.has(type) || state.options.includeVectors || isRoot;
+}
+
+function collapseInstance(
+  record: FigmaRecord,
+  summary: FigmaNodeSummary,
+  state: SummaryState,
+): void {
+  const before = state.visibleText.length;
+  collectVisibleText(record, state);
+  const instanceText = state.visibleText.slice(before);
+  if (instanceText.length)
+    summary.text = uniqueStrings([...(summary.text ?? []), ...instanceText]).slice(0, 20);
+  const children = getChildren(record);
+  if (children.length)
+    state.truncatedReasons.push(
+      `Collapsed component instance "${summary.name}" (${children.length} internal child nodes hidden).`,
+    );
+}
+
+function summarizeChildren(
+  children: FigmaValue[],
+  name: string,
   state: SummaryState,
   level: number,
-  isRoot = false,
-): FigmaNodeSummary | null {
-  const record = asRecord(node);
-  if (!state.options.includeHidden && record.visible === false) return null;
-  const type = String(record.type ?? "UNKNOWN");
-  const isVector = VECTOR_TYPES.has(type);
-  if (isVector && !state.options.includeVectors && !isRoot) return null;
+): FigmaNodeSummary[] {
+  const visibleChildren: FigmaNodeSummary[] = [];
+  for (const child of children) {
+    if (visibleChildren.length >= state.options.maxChildren) {
+      state.truncatedReasons.push(`Capped children of "${name}" at ${state.options.maxChildren}.`);
+      break;
+    }
+    const childSummary = summarizeNodeInternal(child, state, level + 1);
+    if (childSummary) visibleChildren.push(childSummary);
+  }
+  return visibleChildren;
+}
 
-  const name = String(record.name ?? "Unnamed node");
+function summarizeDescendants(
+  record: FigmaRecord,
+  summary: FigmaNodeSummary,
+  state: SummaryState,
+  level: number,
+): void {
+  const children = getChildren(record);
+  if (!children.length) return;
+  if (level >= state.options.depth) {
+    state.truncatedReasons.push(`Reached depth limit ${state.options.depth} at "${summary.name}".`);
+    return;
+  }
+  if (VECTOR_TYPES.has(summary.type) && !state.options.includeVectors) return;
+  const visibleChildren = summarizeChildren(children, summary.name, state, level);
+  if (visibleChildren.length) summary.children = visibleChildren;
+}
+
+function summarizeOwnFields(record: FigmaRecord, state: SummaryState): FigmaNodeSummary {
+  const type = figmaString(record.type ?? "UNKNOWN");
   const text = type === "TEXT" ? normalizeText(record.characters) : undefined;
   if (text) pushVisibleText(state, text);
-
-  const summary: FigmaNodeSummary = {
+  return {
     id: stringValue(record.id),
-    name,
+    name: figmaString(record.name ?? "Unnamed node"),
     type,
     size: extractSize(record),
     layout: extractLayout(record),
@@ -312,49 +378,27 @@ function summarizeNodeInternal(
     component: extractComponent(record),
     roleGuess: guessRole(record, text),
   };
+}
 
-  const shouldCollapseInstance =
-    type === "INSTANCE" && !state.options.includeComponentInternals && !isRoot;
-  const shouldVisitChildren =
-    level < state.options.depth &&
-    (!isVector || state.options.includeVectors) &&
-    !shouldCollapseInstance;
-  const children = getChildren(record);
-
-  if (shouldCollapseInstance) {
-    const before = state.visibleText.length;
-    collectVisibleText(record, state);
-    const instanceText = state.visibleText.slice(before);
-    if (instanceText.length)
-      summary.text = uniqueStrings([...(summary.text ?? []), ...instanceText]).slice(0, 20);
-    if (children.length)
-      state.truncatedReasons.push(
-        `Collapsed component instance "${name}" (${children.length} internal child nodes hidden).`,
-      );
-  } else if (children.length && shouldVisitChildren) {
-    const visibleChildren: FigmaNodeSummary[] = [];
-    for (const child of children) {
-      if (visibleChildren.length >= state.options.maxChildren) {
-        state.truncatedReasons.push(
-          `Capped children of "${name}" at ${state.options.maxChildren}.`,
-        );
-        break;
-      }
-      const childSummary = summarizeNodeInternal(child, state, level + 1);
-      if (childSummary) visibleChildren.push(childSummary);
-    }
-    if (visibleChildren.length) summary.children = visibleChildren;
-  } else if (children.length && level >= state.options.depth) {
-    state.truncatedReasons.push(`Reached depth limit ${state.options.depth} at "${name}".`);
-  }
-
+function summarizeNodeInternal(
+  node: FigmaValue,
+  state: SummaryState,
+  level: number,
+  isRoot = false,
+): FigmaNodeSummary | null {
+  const record = asRecord(node);
+  if (!isSummarizedNode(record, state, isRoot)) return null;
+  const summary = summarizeOwnFields(record, state);
+  if (summary.type === "INSTANCE" && !state.options.includeComponentInternals && !isRoot)
+    collapseInstance(record, summary, state);
+  else summarizeDescendants(record, summary, state, level);
   return pruneEmpty(summary);
 }
 
 function collectVisibleText(node: FigmaValue, state: SummaryState): void {
   const record = asRecord(node);
   if (!state.options.includeHidden && record.visible === false) return;
-  const type = String(record.type ?? "UNKNOWN");
+  const type = figmaString(record.type ?? "UNKNOWN");
   if (type === "TEXT") {
     const text = normalizeText(record.characters);
     if (text) pushVisibleText(state, text);
@@ -467,8 +511,8 @@ function walk(
 ): void {
   const record = asRecord(node);
   if (!options.includeHidden && record.visible === false) return;
-  const type = String(record.type ?? "UNKNOWN");
-  const name = String(record.name ?? "Unnamed node");
+  const type = figmaString(record.type ?? "UNKNOWN");
+  const name = figmaString(record.name ?? "Unnamed node");
   const nextPath = path ? `${path} > ${name}` : name;
   visit(record, nextPath);
   if (VECTOR_TYPES.has(type) && !options.includeVectors) return;
@@ -476,7 +520,7 @@ function walk(
     for (const child of getChildren(record)) {
       const childRecord = asRecord(child);
       if (childRecord.type === "TEXT")
-        visit(childRecord, `${nextPath} > ${String(childRecord.name ?? "Text")}`);
+        visit(childRecord, `${nextPath} > ${figmaString(childRecord.name ?? "Text")}`);
     }
     return;
   }
@@ -586,7 +630,9 @@ function compactBoundVariables(value: FigmaValue): FigmaRecord | undefined {
   const out: FigmaRecord = {};
   function visit(raw: FigmaValue, path: string): void {
     if (Array.isArray(raw)) {
-      raw.forEach((item, index) => visit(item, `${path}[${index}]`));
+      raw.forEach((item, index) => {
+        visit(item, `${path}[${index}]`);
+      });
       return;
     }
     const record = asRecord(raw);
@@ -700,14 +746,14 @@ function compactComponentProperties(value: FigmaValue): FigmaRecord | undefined 
 }
 
 function guessRole(record: FigmaRecord, text?: string): string | undefined {
-  const haystack = `${String(record.name ?? "")} ${text ?? ""}`.toLowerCase();
+  const haystack = `${figmaString(record.name ?? "")} ${text ?? ""}`.toLowerCase();
   if (/modal|dialog/.test(haystack)) return "modal";
   if (/header|title/.test(haystack)) return "modal-header";
   if (/footer|action/.test(haystack)) return "modal-actions";
   if (/button|continue|cancel|save|go back|back|next|submit/.test(haystack)) return "button";
   if (/input|field|select|dropdown|checkbox|radio|toggle/.test(haystack)) return "form-control";
   if (/summary|preview|card/.test(haystack)) return "content-card";
-  if (/icon/.test(haystack)) return "icon";
+  if (haystack.includes("icon")) return "icon";
   return undefined;
 }
 
@@ -715,20 +761,19 @@ function emptySummary(node: FigmaValue): FigmaNodeSummary {
   const record = asRecord(node);
   return {
     id: stringValue(record.id),
-    name: String(record.name ?? "Unknown node"),
-    type: String(record.type ?? "UNKNOWN"),
+    name: figmaString(record.name ?? "Unknown node"),
+    type: figmaString(record.type ?? "UNKNOWN"),
   };
 }
 
-function pruneEmpty<T extends object>(value: T): T {
-  for (const [key, current] of Object.entries(value)) {
+function pruneEmpty<T extends FigmaRecord>(value: T): T {
+  for (const [key, current] of Object.entries<FigmaValue>(value)) {
     if (
       current === undefined ||
       (Array.isArray(current) && current.length === 0) ||
       (isPlainObject(current) && Object.keys(current).length === 0)
     ) {
-      // SAFETY: Object.entries produced key from value's own enumerable keys.
-      delete value[key as keyof T];
+      delete value[key];
     }
   }
   return value;

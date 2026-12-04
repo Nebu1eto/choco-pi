@@ -1,7 +1,7 @@
-import { isFunction } from "./runtime-guards.ts";
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
 import {
+  type ActionableWarningsFreshnessResult,
   type ActionableWarningsReport,
   applyConservativeActionableWarningFixes,
   checkActionableWarningsReportFresh,
@@ -9,6 +9,7 @@ import {
 import { publishFilesTouched } from "./bus-publish.ts";
 import type { CacheManager } from "./cache-manager.ts";
 import type { BiomeClient } from "./biome-client.ts";
+import type { ClientSlot } from "./bootstrap.ts";
 import type { RuffClient } from "./ruff-client.ts";
 import { publishAutofixStart, publishFormatStart } from "./format-events-publish.ts";
 import type { FormatService } from "./format-service.ts";
@@ -20,7 +21,11 @@ import { getGlobalActionableWarningMaxFixes, type PiLensFlagSource } from "./lsp
 import { resyncLspFile, runAutofix, runFormatPhase } from "./pipeline.ts";
 import { getAmbientAbortSignal } from "./safe-spawn.ts";
 import { appendProjectChange, type ProjectChangeSource } from "./project-changes.ts";
-import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
+import type {
+  DeferredMutationKind,
+  DeferredMutationRecord,
+  RuntimeCoordinator,
+} from "./runtime-coordinator.ts";
 import {
   getAutofixPolicyForFile,
   hasBiomeConfig,
@@ -34,9 +39,11 @@ import {
   hasSqlfluffConfig,
   hasStylelintConfig,
 } from "./tool-policy.ts";
+import { isActionableWarningsReport } from "./cache-record-schemas.ts";
 
 export const DEFERRED_FORMAT_STALE_AFTER_MS = 10 * 60_000;
 const DEFERRED_FORMAT_CONCURRENCY = 3;
+const ACTIONABLE_WARNINGS_MAX_AGE_MS = 10 * 60_000;
 
 interface AgentEndDeps {
   ctxCwd?: string;
@@ -47,9 +54,12 @@ interface AgentEndDeps {
   runtime: RuntimeCoordinator;
   cacheManager: CacheManager;
   getFormatService: () => FormatService;
-  biomeClient?: BiomeClient;
-  ruffClient?: RuffClient;
-  getAutofixClients?: () => Promise<{ biomeClient: BiomeClient; ruffClient: RuffClient }>;
+  biomeClient?: ClientSlot<BiomeClient>;
+  ruffClient?: ClientSlot<RuffClient>;
+  getAutofixClients?: () => Promise<{
+    biomeClient: ClientSlot<BiomeClient>;
+    ruffClient: ClientSlot<RuffClient>;
+  }>;
   currentSessionId?: string;
   staleAfterMs?: number;
 }
@@ -60,6 +70,51 @@ export interface AgentEndFormatSummary {
   changed: string[];
   failed: Array<{ filePath: string; errors: string[] }>;
   skipped: Array<{ filePath: string; reason: string }>;
+}
+
+type RequeueReason = "abort" | "autofix-failed" | "format-failed" | "clients-unavailable";
+
+interface DeferredFix<K extends DeferredMutationKind> {
+  path: string;
+  tool: string;
+  kind: K;
+}
+
+interface AgentEndDrain {
+  readonly deps: AgentEndDeps;
+  readonly startedAt: number;
+  readonly summary: AgentEndFormatSummary;
+  readonly requeuedKinds: Set<DeferredMutationKind>;
+  readonly ambientSignal: AbortSignal | undefined;
+}
+
+interface AutofixClients {
+  biomeClient?: ClientSlot<BiomeClient>;
+  ruffClient?: ClientSlot<RuffClient>;
+}
+
+interface AdmittedAutofix {
+  filePath: string;
+  biomeClient: ClientSlot<BiomeClient>;
+  ruffClient: ClientSlot<RuffClient>;
+}
+
+type AutofixResult = Awaited<ReturnType<typeof runAutofix>>;
+type FormatPhaseResult = Awaited<ReturnType<typeof runFormatPhase>>;
+type ClaimedMutations = ReturnType<RuntimeCoordinator["claimDeferredMutations"]>;
+
+interface FormatWork {
+  record: DeferredMutationRecord;
+  filePath: string;
+  fileStart: number;
+  result?: FormatPhaseResult;
+  error?: string;
+  missing?: boolean;
+}
+
+interface AutofixOutcome {
+  changed: Set<string>;
+  fixes: DeferredFix<"autofix">[];
 }
 
 function recordProjectChange(args: {
@@ -78,651 +133,745 @@ function recordProjectChange(args: {
       seq: projectSeq,
       timestamp: new Date().toISOString(),
       sessionId: args.runtime.telemetrySessionId,
+
       turnIndex: args.runtime.turnIndex,
       source: args.source,
       filePath: path.resolve(args.filePath),
       fileSeq,
     });
   } catch (err) {
-    args.dbg(`project change log append failed for ${args.filePath}: ${err}`);
+    args.dbg(`project change log append failed for ${args.filePath}: ${String(err)}`);
   }
 }
 
-export async function handleAgentEnd({
-  ctxCwd,
-  getFlag,
-  getFlagSource,
-  notify,
-  dbg,
-  runtime,
-  cacheManager,
-  getFormatService,
-  biomeClient,
-  ruffClient,
-  getAutofixClients,
-  currentSessionId,
-  staleAfterMs = DEFERRED_FORMAT_STALE_AFTER_MS,
-}: AgentEndDeps): Promise<AgentEndFormatSummary | undefined> {
-  const { claimed, staleClaimed, deferredToOwner, droppedOrphans } = runtime.claimDeferredMutations(
-    currentSessionId,
-    Date.now(),
-    staleAfterMs,
-    ctxCwd ?? runtime.projectRoot,
-  );
-  const records = [...claimed, ...staleClaimed];
-  const requeuedKinds = new Set<"autofix" | "format">();
-  const requeue = (
-    pending: Parameters<RuntimeCoordinator["requeueDeferredMutations"]>[0],
-    reason: "abort" | "autofix-failed" | "format-failed" | "clients-unavailable",
-  ): void => {
-    if (pending.length === 0) return;
-    const kinds = new Set<"autofix" | "format">();
-    const toolNames = new Set<string>();
-    for (const record of pending) {
-      for (const kind of record.kinds) {
-        requeuedKinds.add(kind);
-        kinds.add(kind);
-      }
-      for (const toolName of record.toolNames) toolNames.add(toolName);
-    }
-    logLatency({
-      type: "phase",
-      toolName: "agent_end",
-      filePath: ctxCwd ?? runtime.projectRoot,
-      phase: "agent_end_deferred_mutation_requeue",
-      durationMs: 0,
-      metadata: {
-        reason,
-        kinds: [...kinds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
-        fileCount: pending.length,
-        toolNames: [...toolNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
-      },
-    });
-    runtime.requeueDeferredMutations(pending);
-  };
-  const rootActionableAutofixEnabled = !!getFlag("lens-actionable-warning-autofix");
-  const actionableWarningsWriterEnabled = !!getFlag("lens-actionable-warnings");
-  const inspectActionableReport =
-    actionableWarningsWriterEnabled &&
-    isFunction(cacheManager.readCache) &&
-    (rootActionableAutofixEnabled || getFlagSource !== undefined);
-  if (droppedOrphans.length > 0) {
-    dbg(
-      `agent_end deferred_format: left ${droppedOrphans.length} orphaned file(s) queued due to a mismatched origin (unclaimed >${staleAfterMs}ms, not formatted by this flush): ${droppedOrphans
-        .map((r) => `${r.filePath} origin=${r.originCwd}`)
-        .join(", ")}`,
-    );
-    const firstSeenOrphans: typeof droppedOrphans = [];
-    for (const record of droppedOrphans) {
-      const isFirstOccurrence = admitBounded(
-        "agent_end_deferred_format_orphan_origin_mismatch",
-        record.filePath,
-        {
-          ledgerKind: "path-attribution-orphan-unresolved",
-          risingEdgePer: "identity",
-          reason: `origin=${record.originCwd} unclaimed >${staleAfterMs}ms`,
-        },
-      );
-      if (isFirstOccurrence) firstSeenOrphans.push(record);
-    }
-    if (firstSeenOrphans.length > 0) {
-      emitBounded(
-        "agent_end_deferred_format_orphan_origin_mismatch",
-        ctxCwd ?? runtime.projectRoot,
-        {
-          type: "phase",
-          toolName: "agent_end",
-          durationMs: 0,
-          metadata: {
-            fileCount: firstSeenOrphans.length,
-            staleAfterMs,
-            currentOriginCwd: ctxCwd ?? runtime.projectRoot,
-            files: firstSeenOrphans.map((r) => ({
-              filePath: r.filePath,
-              originCwd: r.originCwd,
-              ownerSessionId: r.ownerSessionId,
-              queuedTurnIndex: r.queuedTurnIndex,
-              ageMs: Date.now() - r.lastTouchedAt,
-            })),
-          },
-        },
-      );
-    }
-  }
-  if (records.length === 0 && !inspectActionableReport) return undefined;
-  if (deferredToOwner.length > 0) {
-    dbg(
-      `agent_end deferred_format: leaving ${deferredToOwner.length} file(s) queued for their owning session (${deferredToOwner
-        .map((r) => `${r.filePath} owner=${r.ownerSessionId}`)
-        .join(", ")})`,
-    );
-  }
-  if (staleClaimed.length > 0) {
-    dbg(
-      `agent_end deferred_format: staleness fallback claimed ${staleClaimed.length} orphaned file(s) (unclaimed >${staleAfterMs}ms): ${staleClaimed
-        .map((r) => r.filePath)
-        .join(", ")}`,
-    );
-    logLatency({
-      type: "phase",
-      toolName: "agent_end",
-      filePath: ctxCwd ?? runtime.projectRoot,
-      phase: "agent_end_deferred_format_stale_claim",
-      durationMs: 0,
-      metadata: {
-        fileCount: staleClaimed.length,
-        staleAfterMs,
-        files: staleClaimed.map((r) => ({
-          filePath: r.filePath,
-          ownerSessionId: r.ownerSessionId,
-          queuedTurnIndex: r.queuedTurnIndex,
-          ageMs: Date.now() - r.lastTouchedAt,
-        })),
-      },
-    });
-  }
-  const startedAt = Date.now();
-  const summary: AgentEndFormatSummary = {
-    queued: records.length,
-    formatted: 0,
-    changed: [],
-    failed: [],
-    skipped: [],
-  };
-  const deferredFormatFixes: Array<{
-    path: string;
-    tool: string;
-    kind: "format";
-  }> = [];
-  const deferredAutofixFixes: Array<{
-    path: string;
-    tool: string;
-    kind: "autofix";
-  }> = [];
-  const deferredAutofixChanged = new Set<string>();
+function agentEndCwd(deps: AgentEndDeps): string {
+  return deps.ctxCwd ?? deps.runtime.projectRoot;
+}
 
-  const ambientSignal = getAmbientAbortSignal();
-  const executedAutofixScopes = new Set<string>();
-  const autofixRecords = records.filter((candidate) => candidate.kinds.has("autofix"));
-  if (autofixRecords.length > 0 && (!biomeClient || !ruffClient) && getAutofixClients) {
-    ({ biomeClient, ruffClient } = await getAutofixClients());
-  }
-  for (let autofixIndex = 0; autofixIndex < autofixRecords.length; autofixIndex++) {
-    const record = autofixRecords[autofixIndex];
-    if (ambientSignal?.aborted) {
-      requeue(
-        autofixRecords.slice(autofixIndex).map((pending) => ({
-          ...pending,
-          kinds: new Set(["autofix" as const]),
-          toolNames: new Set(pending.toolNames),
-        })),
-        "abort",
-      );
-      break;
-    }
-    const filePath = path.resolve(record.filePath);
-    if (!nodeFs.existsSync(filePath)) {
-      summary.skipped.push({ filePath, reason: "missing" });
-      continue;
-    }
-    if (!biomeClient || !ruffClient) {
-      dbg(`agent_end deferred_autofix: clients unavailable for ${filePath}`);
-      requeue(
-        [{ ...record, kinds: new Set(["autofix"]), toolNames: new Set(record.toolNames) }],
-        "clients-unavailable",
-      );
-      continue;
-    }
-    const policy = getAutofixPolicyForFile(filePath, {
-      hasEslintConfig: hasEslintConfig(record.cwd),
-      hasStylelintConfig: hasStylelintConfig(record.cwd),
-      hasSqlfluffConfig: hasSqlfluffConfig(record.cwd),
-      hasRubocopConfig: hasRubocopConfig(record.cwd),
-      hasBiomeConfig: hasBiomeConfig(record.cwd),
-      hasGolangciConfig: hasGolangciConfig(record.cwd),
-      hasDetektConfig: hasDetektConfig(record.cwd),
-      hasOxlintConfig: hasOxlintConfig(record.cwd),
-      hasKtfmtConfig: hasKtfmtConfig(record.cwd),
-      hasKtlintConfig: hasKtlintConfig(record.cwd),
-    });
-    const scopeKey =
-      policy?.scope && policy.scope !== "file"
-        ? `${policy.defaultTool ?? "unknown"}:${path.resolve(record.cwd)}`
-        : `${policy?.defaultTool ?? "unknown"}:${filePath}`;
-    if (executedAutofixScopes.has(scopeKey)) continue;
-    executedAutofixScopes.add(scopeKey);
-    try {
-      const result = await runAutofix(
-        filePath,
-        record.cwd,
-        getFlag,
-        dbg,
-        { biomeClient, ruffClient, fixedThisTurn: runtime.fixedThisTurn },
-        getFlagSource,
-      );
-      const tools = result.autofixTools.map((label) => label.split(":")[0]);
-      for (const changed of result.changedFiles) {
-        const changedPath = path.resolve(changed);
-        deferredAutofixChanged.add(changedPath);
-        for (const tool of tools)
-          deferredAutofixFixes.push({ path: changedPath, tool, kind: "autofix" });
-        if (!nodeFs.existsSync(changedPath)) continue;
-        recordProjectChange({
-          runtime,
-          cwd: record.turnStateCwd,
-          filePath: changedPath,
-          source: "autofix",
-          dbg,
-        });
-        if (!getFlag("no-read-guard")) runtime.readGuard.recordWritten(changedPath);
-        const content = nodeFs.readFileSync(changedPath, "utf-8");
-        cacheManager.addModifiedRange(
-          changedPath,
-          { start: 1, end: content.split("\n").length },
-          /^import\s/m.test(content),
-          record.turnStateCwd,
-          currentSessionId ?? runtime.telemetrySessionId,
-          "pi",
-        );
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      summary.failed.push({ filePath, errors: [message] });
-      requeue(
-        [{ ...record, kinds: new Set(["autofix"]), toolNames: new Set(record.toolNames) }],
-        "autofix-failed",
-      );
-    }
-  }
-  if (deferredAutofixFixes.length > 0) {
-    publishFilesTouched({
-      reason: "autofix",
-      paths: [...new Set(deferredAutofixFixes.map((fix) => fix.path))],
-      cwd: ctxCwd ?? runtime.projectRoot,
-      dbg,
-      fixes: deferredAutofixFixes,
-    });
-  }
+function compareStrings(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 
-  dbg(`agent_end deferred_format: ${records.length} file(s)`);
+function withSingleKind(
+  record: DeferredMutationRecord,
+  kind: DeferredMutationKind,
+): DeferredMutationRecord {
+  return { ...record, kinds: new Set([kind]), toolNames: new Set(record.toolNames) };
+}
+
+function requeue(
+  drain: AgentEndDrain,
+  pending: DeferredMutationRecord[],
+  reason: RequeueReason,
+): void {
+  if (pending.length === 0) return;
+  const kinds = new Set<DeferredMutationKind>();
+  const toolNames = new Set<string>();
+  for (const record of pending) {
+    for (const kind of record.kinds) {
+      drain.requeuedKinds.add(kind);
+      kinds.add(kind);
+    }
+    for (const toolName of record.toolNames) toolNames.add(toolName);
+  }
   logLatency({
     type: "phase",
     toolName: "agent_end",
-    filePath: ctxCwd ?? runtime.projectRoot,
+    filePath: agentEndCwd(drain.deps),
+    phase: "agent_end_deferred_mutation_requeue",
+    durationMs: 0,
+    metadata: {
+      reason,
+      kinds: [...kinds].sort(compareStrings),
+      fileCount: pending.length,
+      toolNames: [...toolNames].sort(compareStrings),
+    },
+  });
+  drain.deps.runtime.requeueDeferredMutations(pending);
+}
+
+function shouldInspectActionableReport(deps: AgentEndDeps): boolean {
+  const rootActionableAutofixEnabled = !!deps.getFlag("lens-actionable-warning-autofix");
+  const actionableWarningsWriterEnabled = !!deps.getFlag("lens-actionable-warnings");
+  return (
+    actionableWarningsWriterEnabled &&
+    deps.cacheManager.readCache instanceof Function &&
+    (rootActionableAutofixEnabled || deps.getFlagSource !== undefined)
+  );
+}
+
+function reportDroppedOrphans(
+  deps: AgentEndDeps,
+  droppedOrphans: DeferredMutationRecord[],
+  staleAfterMs: number,
+): void {
+  if (droppedOrphans.length === 0) return;
+  deps.dbg(
+    `agent_end deferred_format: left ${droppedOrphans.length} orphaned file(s) queued due to a mismatched origin (unclaimed >${staleAfterMs}ms, not formatted by this flush): ${droppedOrphans
+      .map((r) => `${r.filePath} origin=${r.originCwd}`)
+      .join(", ")}`,
+  );
+  const firstSeenOrphans = droppedOrphans.filter((record) =>
+    admitBounded("agent_end_deferred_format_orphan_origin_mismatch", record.filePath, {
+      ledgerKind: "path-attribution-orphan-unresolved",
+      risingEdgePer: "identity",
+      reason: `origin=${record.originCwd} unclaimed >${staleAfterMs}ms`,
+    }),
+  );
+  if (firstSeenOrphans.length === 0) return;
+  emitBounded("agent_end_deferred_format_orphan_origin_mismatch", agentEndCwd(deps), {
+    type: "phase",
+    toolName: "agent_end",
+    durationMs: 0,
+    metadata: {
+      fileCount: firstSeenOrphans.length,
+      staleAfterMs,
+      currentOriginCwd: agentEndCwd(deps),
+      files: firstSeenOrphans.map((r) => ({
+        filePath: r.filePath,
+        originCwd: r.originCwd,
+        ownerSessionId: r.ownerSessionId,
+        queuedTurnIndex: r.queuedTurnIndex,
+        ageMs: Date.now() - r.lastTouchedAt,
+      })),
+    },
+  });
+}
+
+function reportDeferredToOwner(
+  deps: AgentEndDeps,
+  deferredToOwner: DeferredMutationRecord[],
+): void {
+  if (deferredToOwner.length === 0) return;
+  deps.dbg(
+    `agent_end deferred_format: leaving ${deferredToOwner.length} file(s) queued for their owning session (${deferredToOwner
+      .map((r) => `${r.filePath} owner=${r.ownerSessionId}`)
+      .join(", ")})`,
+  );
+}
+
+function reportStaleClaims(
+  deps: AgentEndDeps,
+  staleClaimed: DeferredMutationRecord[],
+  staleAfterMs: number,
+): void {
+  if (staleClaimed.length === 0) return;
+  deps.dbg(
+    `agent_end deferred_format: staleness fallback claimed ${staleClaimed.length} orphaned file(s) (unclaimed >${staleAfterMs}ms): ${staleClaimed
+      .map((r) => r.filePath)
+      .join(", ")}`,
+  );
+  logLatency({
+    type: "phase",
+    toolName: "agent_end",
+    filePath: agentEndCwd(deps),
+    phase: "agent_end_deferred_format_stale_claim",
+    durationMs: 0,
+    metadata: {
+      fileCount: staleClaimed.length,
+      staleAfterMs,
+      files: staleClaimed.map((r) => ({
+        filePath: r.filePath,
+        ownerSessionId: r.ownerSessionId,
+        queuedTurnIndex: r.queuedTurnIndex,
+        ageMs: Date.now() - r.lastTouchedAt,
+      })),
+    },
+  });
+}
+
+function startDrain(deps: AgentEndDeps, queued: number): AgentEndDrain {
+  return {
+    deps,
+    startedAt: Date.now(),
+    summary: { queued, formatted: 0, changed: [], failed: [], skipped: [] },
+    requeuedKinds: new Set(),
+    ambientSignal: getAmbientAbortSignal(),
+  };
+}
+
+function autofixClientLoader(deps: AgentEndDeps): AgentEndDeps["getAutofixClients"] {
+  const needsClients = !deps.biomeClient || !deps.ruffClient;
+  return needsClients ? deps.getAutofixClients : undefined;
+}
+
+function autofixScopeKey(filePath: string, cwd: string): string {
+  const policy = getAutofixPolicyForFile(filePath, {
+    hasEslintConfig: hasEslintConfig(cwd),
+    hasStylelintConfig: hasStylelintConfig(cwd),
+    hasSqlfluffConfig: hasSqlfluffConfig(cwd),
+    hasRubocopConfig: hasRubocopConfig(cwd),
+    hasBiomeConfig: hasBiomeConfig(cwd),
+    hasGolangciConfig: hasGolangciConfig(cwd),
+    hasDetektConfig: hasDetektConfig(cwd),
+    hasOxlintConfig: hasOxlintConfig(cwd),
+    hasKtfmtConfig: hasKtfmtConfig(cwd),
+    hasKtlintConfig: hasKtlintConfig(cwd),
+  });
+  const tool = policy?.defaultTool ?? "unknown";
+  if (policy?.scope && policy.scope !== "file") return `${tool}:${path.resolve(cwd)}`;
+  return `${tool}:${filePath}`;
+}
+
+function trackAutofixedFile(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  changedPath: string,
+): void {
+  const { deps } = drain;
+  recordProjectChange({
+    runtime: deps.runtime,
+    cwd: record.turnStateCwd,
+    filePath: changedPath,
+    source: "autofix",
+    dbg: deps.dbg,
+  });
+  if (!deps.getFlag("no-read-guard")) deps.runtime.readGuard.recordWritten(changedPath);
+  const content = nodeFs.readFileSync(changedPath, "utf-8");
+  deps.cacheManager.addModifiedRange(
+    changedPath,
+
+    { start: 1, end: content.split("\n").length },
+    /^import\s/m.test(content),
+    record.turnStateCwd,
+    deps.currentSessionId ?? deps.runtime.telemetrySessionId,
+    "pi",
+  );
+}
+
+function recordAutofixResult(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  result: AutofixResult,
+  outcome: AutofixOutcome,
+): void {
+  const tools = result.autofixTools.map((label) => label.split(":")[0]);
+  for (const changed of result.changedFiles) {
+    const changedPath = path.resolve(changed);
+    outcome.changed.add(changedPath);
+    for (const tool of tools) outcome.fixes.push({ path: changedPath, tool, kind: "autofix" });
+    if (!nodeFs.existsSync(changedPath)) continue;
+    trackAutofixedFile(drain, record, changedPath);
+  }
+}
+
+function admitAutofix(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  clients: AutofixClients,
+  executedScopes: Set<string>,
+): AdmittedAutofix | undefined {
+  const filePath = path.resolve(record.filePath);
+  if (!nodeFs.existsSync(filePath)) {
+    drain.summary.skipped.push({ filePath, reason: "missing" });
+    return undefined;
+  }
+  const { biomeClient, ruffClient } = clients;
+  if (!biomeClient || !ruffClient) {
+    drain.deps.dbg(`agent_end deferred_autofix: clients unavailable for ${filePath}`);
+    requeue(drain, [withSingleKind(record, "autofix")], "clients-unavailable");
+    return undefined;
+  }
+  const scopeKey = autofixScopeKey(filePath, record.cwd);
+  if (executedScopes.has(scopeKey)) return undefined;
+  executedScopes.add(scopeKey);
+  return { filePath, biomeClient, ruffClient };
+}
+
+async function executeAutofix(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  admitted: AdmittedAutofix,
+  outcome: AutofixOutcome,
+): Promise<void> {
+  const { deps } = drain;
+  const { filePath, biomeClient, ruffClient } = admitted;
+  try {
+    const result = await runAutofix(
+      filePath,
+      record.cwd,
+      deps.getFlag,
+      deps.dbg,
+      { biomeClient, ruffClient, fixedThisTurn: deps.runtime.fixedThisTurn },
+      deps.getFlagSource,
+    );
+    recordAutofixResult(drain, record, result, outcome);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    drain.summary.failed.push({ filePath, errors: [message] });
+    requeue(drain, [withSingleKind(record, "autofix")], "autofix-failed");
+  }
+}
+
+async function runDeferredAutofix(
+  drain: AgentEndDrain,
+  autofixRecords: DeferredMutationRecord[],
+): Promise<Set<string>> {
+  const outcome: AutofixOutcome = { changed: new Set(), fixes: [] };
+  const { deps } = drain;
+  const loadClients = autofixClientLoader(deps);
+  const clients: AutofixClients = loadClients
+    ? await loadClients()
+    : { biomeClient: deps.biomeClient, ruffClient: deps.ruffClient };
+  const executedScopes = new Set<string>();
+  for (const [index, record] of autofixRecords.entries()) {
+    if (drain.ambientSignal?.aborted) {
+      const pending = autofixRecords.slice(index).map((r) => withSingleKind(r, "autofix"));
+      requeue(drain, pending, "abort");
+      break;
+    }
+    const admitted = admitAutofix(drain, record, clients, executedScopes);
+    if (admitted) await executeAutofix(drain, record, admitted, outcome);
+  }
+  if (outcome.fixes.length > 0) {
+    publishFilesTouched({
+      reason: "autofix",
+      paths: [...new Set(outcome.fixes.map((fix) => fix.path))],
+      cwd: agentEndCwd(drain.deps),
+      dbg: drain.deps.dbg,
+      fixes: outcome.fixes,
+    });
+  }
+  return outcome.changed;
+}
+
+function announceFormatDrain(
+  drain: AgentEndDrain,
+  records: DeferredMutationRecord[],
+  claim: ClaimedMutations,
+): void {
+  const { deps } = drain;
+  deps.dbg(`agent_end deferred_format: ${records.length} file(s)`);
+  logLatency({
+    type: "phase",
+    toolName: "agent_end",
+    filePath: agentEndCwd(deps),
     phase: "agent_end_deferred_format_start",
     durationMs: 0,
     metadata: {
       fileCount: records.length,
-      currentSessionId,
+      currentSessionId: deps.currentSessionId,
       records: records.map((r) => ({
         filePath: r.filePath,
         queuedTurnIndex: r.queuedTurnIndex,
         ownerSessionId: r.ownerSessionId,
-        staleClaim: staleClaimed.includes(r),
+        staleClaim: claim.staleClaimed.includes(r),
       })),
-      deferredToOwnerCount: deferredToOwner.length,
+      deferredToOwnerCount: claim.deferredToOwner.length,
     },
   });
-  if (records.length > 0) {
-    publishFormatStart({
-      cwd: ctxCwd ?? runtime.projectRoot,
-      paths: records.map((r) => r.filePath),
-      dbg,
-      kinds: [...new Set(records.flatMap((record) => [...record.kinds]))],
-    });
-  }
+  if (records.length === 0) return;
+  publishFormatStart({
+    cwd: agentEndCwd(deps),
+    paths: records.map((r) => r.filePath),
+    dbg: deps.dbg,
+    kinds: [...new Set(records.flatMap((record) => [...record.kinds]))],
+  });
+}
 
-  const formatRecords = records
+function selectFormatRecords(
+  drain: AgentEndDrain,
+  records: DeferredMutationRecord[],
+): DeferredMutationRecord[] {
+  const { deps } = drain;
+  return records
     .filter((record) => record.kinds.has("format"))
     .filter((record) => {
-      const disabled = !!getFlag("no-autoformat", record.filePath);
-      if (disabled) {
-        const source = getFlagSource?.("no-autoformat", record.filePath);
-        dbg(
-          `agent_end deferred_format: skipping ${record.filePath} (--no-autoformat${source ? `, source=${source}` : ""})`,
-        );
-        summary.skipped.push({
-          filePath: record.filePath,
-          reason: "no-autoformat",
-        });
-      }
-      return !disabled;
+      const disabled = !!deps.getFlag("no-autoformat", record.filePath);
+      if (!disabled) return true;
+      const source = deps.getFlagSource?.("no-autoformat", record.filePath);
+      deps.dbg(
+        `agent_end deferred_format: skipping ${record.filePath} (--no-autoformat${source ? `, source=${source}` : ""})`,
+      );
+      drain.summary.skipped.push({ filePath: record.filePath, reason: "no-autoformat" });
+      return false;
     });
+}
 
-  if (formatRecords.length > 0) {
-    type FormatWork = {
-      record: (typeof formatRecords)[number];
-      filePath: string;
-      fileStart: number;
-      result?: Awaited<ReturnType<typeof runFormatPhase>>;
-      error?: string;
-      missing?: boolean;
+async function formatExistingFile(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  filePath: string,
+  fileStart: number,
+): Promise<FormatWork> {
+  try {
+    return {
+      record,
+      filePath,
+      fileStart,
+      result: await runFormatPhase(filePath, drain.deps.getFormatService, drain.deps.dbg),
     };
-
-    const work = Array<FormatWork | undefined>(formatRecords.length);
-    const started = new Set<number>();
-    let nextIndex = 0;
-    const worker = async (): Promise<void> => {
-      while (nextIndex < formatRecords.length) {
-        const index = nextIndex++;
-        if (ambientSignal?.aborted) return;
-        const record = formatRecords[index];
-        const fileStart = Date.now();
-        const filePath = path.resolve(record.filePath);
-        started.add(index);
-        if (!nodeFs.existsSync(filePath)) {
-          work[index] = { record, filePath, fileStart, missing: true };
-          continue;
-        }
-        try {
-          work[index] = {
-            record,
-            filePath,
-            fileStart,
-            result: await runFormatPhase(filePath, getFormatService, dbg),
-          };
-        } catch (err) {
-          work[index] = {
-            record,
-            filePath,
-            fileStart,
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }
+  } catch (err) {
+    return {
+      record,
+      filePath,
+      fileStart,
+      error: err instanceof Error ? err.message : String(err),
     };
-    await Promise.all(
-      Array.from({ length: Math.min(DEFERRED_FORMAT_CONCURRENCY, formatRecords.length) }, () =>
-        worker(),
-      ),
-    );
-    if (ambientSignal?.aborted) {
-      requeue(
-        formatRecords
-          .filter((_, index) => !started.has(index))
-          .map((record) => ({
-            ...record,
-            kinds: new Set(["format" as const]),
-            toolNames: new Set(record.toolNames),
-          })),
-        "abort",
-      );
-    }
+  }
+}
 
-    for (const entry of work) {
-      if (!entry) continue;
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      const { record, filePath, fileStart } = entry;
-      if (entry.missing) {
-        dbg(`agent_end deferred_format skipped missing file: ${filePath}`);
-        if (
-          !summary.skipped.some((item) => item.filePath === filePath && item.reason === "missing")
-        ) {
-          summary.skipped.push({ filePath, reason: "missing" });
-        }
+async function formatConcurrently(
+  drain: AgentEndDrain,
+  formatRecords: DeferredMutationRecord[],
+): Promise<{ work: Array<FormatWork | undefined>; started: Set<number> }> {
+  const work = Array<FormatWork | undefined>(formatRecords.length);
+  const started = new Set<number>();
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    while (nextIndex < formatRecords.length) {
+      const index = nextIndex++;
+      if (drain.ambientSignal?.aborted) return;
+      const record = formatRecords[index];
+      const fileStart = Date.now();
+      const filePath = path.resolve(record.filePath);
+      started.add(index);
+      if (!nodeFs.existsSync(filePath)) {
+        work[index] = { record, filePath, fileStart, missing: true };
         continue;
       }
-      if (entry.error) {
-        dbg(`agent_end deferred_format failed for ${filePath}: ${entry.error}`);
-        summary.failed.push({ filePath, errors: [entry.error] });
-        requeue(
-          [{ ...record, kinds: new Set(["format"]), toolNames: new Set(record.toolNames) }],
-          "format-failed",
-        );
-        continue;
-      }
-      const result = entry.result;
-      if (!result) continue;
-
-      summary.formatted++;
-
-      if (result.formatFailures.length > 0) {
-        summary.failed.push({ filePath, errors: result.formatFailures });
-        requeue(
-          [{ ...record, kinds: new Set(["format"]), toolNames: new Set(record.toolNames) }],
-          "format-failed",
-        );
-      }
-
-      if (result.formatChanged) {
-        summary.changed.push(filePath);
-        for (const tool of result.formattersUsed) {
-          deferredFormatFixes.push({ path: filePath, tool, kind: "format" });
-        }
-        const bookkeepingCwd = record.turnStateCwd;
-        recordProjectChange({
-          runtime,
-          cwd: bookkeepingCwd,
-          filePath,
-          source: "format",
-          dbg,
-        });
-        if (!getFlag("no-read-guard")) {
-          runtime.readGuard.recordWritten(filePath);
-        }
-        try {
-          const content = nodeFs.readFileSync(filePath, "utf-8");
-          const lineCount = content.split("\n").length;
-          const hasImports = /^import\s/m.test(content);
-          cacheManager.addModifiedRange(
-            filePath,
-            { start: 1, end: lineCount },
-            hasImports,
-            bookkeepingCwd,
-            currentSessionId ?? runtime.telemetrySessionId,
-            "pi",
-          );
-        } catch (err) {
-          dbg(`agent_end deferred_format modified-range tracking failed for ${filePath}: ${err}`);
-        }
-
-        if (getFlag("lens-turn-summary")) {
-          for (const tool of result.formattersUsed) {
-            runtime.turnSummary.recordFormat(filePath, { tool });
-          }
-        }
-      }
-
-      if (result.fileContent) {
-        await resyncLspFile(filePath, result.fileContent, true, false, getFlag, dbg);
-      }
-
-      dbg(
-        `agent_end deferred_format file ${filePath}: changed=${result.formatChanged} duration=${Date.now() - fileStart}ms`,
-      );
-      logLatency({
-        type: "phase",
-        toolName: "agent_end",
-        filePath,
-        phase: "deferred_format_file",
-        durationMs: Date.now() - fileStart,
-        metadata: {
-          changed: result.formatChanged,
-          formattersUsed: result.formattersUsed,
-          failureCount: result.formatFailures.length,
-        },
-      });
+      work[index] = await formatExistingFile(drain, record, filePath, fileStart);
     }
+  };
+  const workerCount = Math.min(DEFERRED_FORMAT_CONCURRENCY, formatRecords.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return { work, started };
+}
 
-    if (summary.changed.length > 0) {
-      publishFilesTouched({
-        reason: "format",
-        paths: summary.changed,
-        cwd: ctxCwd ?? runtime.projectRoot,
-        dbg,
-        fixes: deferredFormatFixes,
-      });
-    }
-  }
-
-  for (const changedPath of deferredAutofixChanged) {
-    if (!nodeFs.existsSync(changedPath)) continue;
-    const content = nodeFs.readFileSync(changedPath, "utf-8");
-    await resyncLspFile(changedPath, content, true, false, getFlag, dbg);
-  }
-
-  if (inspectActionableReport) {
-    const actionCwd = ctxCwd ?? runtime.projectRoot;
-    const actionableWarningsMaxAgeMs = 10 * 60_000;
-    const actionReport = cacheManager.readCache<ActionableWarningsReport>(
-      "actionable-warnings",
-      actionCwd,
-      actionableWarningsMaxAgeMs,
+function trackFormattedFile(
+  drain: AgentEndDrain,
+  record: DeferredMutationRecord,
+  filePath: string,
+  result: FormatPhaseResult,
+  fixes: DeferredFix<"format">[],
+): void {
+  const { deps } = drain;
+  drain.summary.changed.push(filePath);
+  for (const tool of result.formattersUsed) fixes.push({ path: filePath, tool, kind: "format" });
+  const bookkeepingCwd = record.turnStateCwd;
+  recordProjectChange({
+    runtime: deps.runtime,
+    cwd: bookkeepingCwd,
+    filePath,
+    source: "format",
+    dbg: deps.dbg,
+  });
+  if (!deps.getFlag("no-read-guard")) deps.runtime.readGuard.recordWritten(filePath);
+  try {
+    const content = nodeFs.readFileSync(filePath, "utf-8");
+    deps.cacheManager.addModifiedRange(
+      filePath,
+      { start: 1, end: content.split("\n").length },
+      /^import\s/m.test(content),
+      bookkeepingCwd,
+      deps.currentSessionId ?? deps.runtime.telemetrySessionId,
+      "pi",
     );
-    if (!actionReport?.data) {
-      const inspection = isFunction(cacheManager.inspectCache)
-        ? cacheManager.inspectCache("actionable-warnings", actionCwd, actionableWarningsMaxAgeMs)
-        : undefined;
-      if (inspection === "missing") {
-        dbg("agent_end actionable_warnings_autofix: cache absent, skipping fixes");
-      } else if (inspection === "stale") {
-        dbg("agent_end actionable_warnings_autofix: cache expired, skipping fixes");
-      } else {
-        dbg(
-          `agent_end actionable_warnings_autofix: cache missing or expired${inspection ? ` (${inspection})` : ""}, skipping fixes`,
-        );
-      }
-    } else {
-      const enabledFiles = actionReport.data.files.filter((file) => {
-        if (isPathIgnoredByProject(file.filePath, ctxCwd ?? runtime.projectRoot)) {
-          dbg(
-            `agent_end actionable_warnings_autofix: skipped ${file.filePath} (ignored by project)`,
-          );
-          return false;
-        }
-        const enabled = !!getFlag("lens-actionable-warning-autofix", file.filePath);
-        if (!enabled) {
-          const source = getFlagSource?.("lens-actionable-warning-autofix", file.filePath);
-          dbg(
-            `agent_end actionable_warnings_autofix: skipped ${file.filePath} (disabled${source ? `, source=${source}` : ""})`,
-          );
-        }
-        return enabled;
-      });
-      const eligibleCount = enabledFiles.reduce(
-        (total, file) =>
-          total +
-          file.warnings.reduce(
-            (count, warning) =>
-              count +
-              (warning.suppressed
-                ? 0
-                : warning.actions.filter((action) => action.autoFixEligible).length),
-            0,
-          ),
-        0,
-      );
-      const eligibleReport: ActionableWarningsReport = {
-        ...actionReport.data,
-        files: enabledFiles,
-        summary: {
-          ...actionReport.data.summary,
-          files: enabledFiles.length,
-          autoFixEligible: eligibleCount,
-        },
-      };
-      const freshness = checkActionableWarningsReportFresh({
-        report: eligibleReport,
-        currentProjectSeq: runtime.projectSeq,
-        getFileSeq: (filePath) => runtime.getFileSeq(filePath),
-      });
-      if (!freshness.fresh) {
-        dbg(
-          `agent_end actionable_warnings_autofix: stale report (${freshness.reason}; reportProjectSeqEnd=${freshness.reportProjectSeqEnd ?? "missing"}; currentProjectSeq=${freshness.currentProjectSeq}${freshness.filePath ? `; file=${freshness.filePath}; reportFileSeq=${freshness.reportFileSeq}; currentFileSeq=${freshness.currentFileSeq}` : ""}), skipping fixes`,
-        );
-      } else if (eligibleReport.summary.autoFixEligible > 0) {
-        publishAutofixStart({
-          cwd: ctxCwd ?? runtime.projectRoot,
-          paths: eligibleReport.files
-            .filter((file) =>
-              file.warnings.some(
-                (warning) =>
-                  !warning.suppressed && warning.actions.some((action) => action.autoFixEligible),
-              ),
-            )
-            .map((file) => file.filePath),
-          eligibleCount: eligibleReport.summary.autoFixEligible,
-          dbg,
-        });
-        const fixStart = Date.now();
-        const fixCwd = ctxCwd ?? runtime.projectRoot;
-        const mutationContext: LspMutationContext = {
-          cwd: fixCwd,
-          correlationId: newLspMutationCorrelationId(),
-          tool: "lsp-quickfix",
-          source: "autofix",
-          runtime,
-          cacheManager,
-          readGuard: getFlag("no-read-guard") ? undefined : runtime.readGuard,
-          recordAutofix: getFlag("lens-turn-summary")
-            ? (filePath) => runtime.turnSummary.recordAutofix(filePath, { tool: "lsp-quickfix" })
-            : undefined,
-          dbg,
-        };
-        const fixSummary = await applyConservativeActionableWarningFixes({
-          cwd: fixCwd,
-          report: eligibleReport,
-          maxFixes: getGlobalActionableWarningMaxFixes(),
-          dbg,
-          mutationContext,
-        });
-        if (fixSummary.changedFiles.length > 0) {
-          publishFilesTouched({
-            reason: "autofix",
-            paths: fixSummary.changedFiles,
-            cwd: ctxCwd ?? runtime.projectRoot,
-            dbg,
-            fixes: fixSummary.changedFiles.map((changedFile) => ({
-              path: changedFile,
-              tool: "lsp-quickfix",
-              kind: "autofix" as const,
-            })),
-          });
-        }
-        logLatency({
-          type: "phase",
-          toolName: "agent_end",
-          filePath: ctxCwd ?? runtime.projectRoot,
-          phase: "actionable_warnings_autofix",
-          durationMs: Date.now() - fixStart,
-          metadata: {
-            considered: fixSummary.considered,
-            applied: fixSummary.applied,
-            changedFiles: fixSummary.changedFiles.length,
-            skipped: fixSummary.skipped.length,
-          },
-        });
-        if (fixSummary.applied > 0) {
-          notify(
-            `choco-pi-lsp applied ${fixSummary.applied} conservative LSP warning quickfix(es)`,
-            "info",
-          );
-        }
-      } else {
-        dbg(
-          "agent_end actionable_warnings_autofix: fresh report, 0 autofix-eligible warnings, skipping",
-        );
-      }
-    }
+  } catch (err) {
+    deps.dbg(
+      `agent_end deferred_format modified-range tracking failed for ${filePath}: ${String(err)}`,
+    );
   }
+  if (!deps.getFlag("lens-turn-summary")) return;
+  for (const tool of result.formattersUsed) {
+    deps.runtime.turnSummary.recordFormat(filePath, { tool });
+  }
+}
 
+function skipMissingFormatFile(drain: AgentEndDrain, filePath: string): void {
+  drain.deps.dbg(`agent_end deferred_format skipped missing file: ${filePath}`);
+  const alreadySkipped = drain.summary.skipped.some(
+    (item) => item.filePath === filePath && item.reason === "missing",
+  );
+  if (!alreadySkipped) drain.summary.skipped.push({ filePath, reason: "missing" });
+}
+
+function failFormatWork(drain: AgentEndDrain, entry: FormatWork, errors: string[]): void {
+  drain.summary.failed.push({ filePath: entry.filePath, errors });
+  requeue(drain, [withSingleKind(entry.record, "format")], "format-failed");
+}
+
+async function applyFormatResult(
+  drain: AgentEndDrain,
+  entry: FormatWork,
+  result: FormatPhaseResult,
+  fixes: DeferredFix<"format">[],
+): Promise<void> {
+  const { deps } = drain;
+  const { record, filePath, fileStart } = entry;
+  drain.summary.formatted++;
+  if (result.formatFailures.length > 0) failFormatWork(drain, entry, result.formatFailures);
+  if (result.formatChanged) trackFormattedFile(drain, record, filePath, result, fixes);
+  if (result.fileContent) {
+    await resyncLspFile(filePath, result.fileContent, true, false, deps.getFlag, deps.dbg);
+  }
+  deps.dbg(
+    `agent_end deferred_format file ${filePath}: changed=${result.formatChanged} duration=${Date.now() - fileStart}ms`,
+  );
   logLatency({
     type: "phase",
     toolName: "agent_end",
-    filePath: ctxCwd ?? runtime.projectRoot,
+    filePath,
+    phase: "deferred_format_file",
+    durationMs: Date.now() - fileStart,
+    metadata: {
+      changed: result.formatChanged,
+      formattersUsed: result.formattersUsed,
+      failureCount: result.formatFailures.length,
+    },
+  });
+}
+
+async function settleFormatWork(
+  drain: AgentEndDrain,
+  entry: FormatWork,
+  fixes: DeferredFix<"format">[],
+): Promise<void> {
+  if (entry.missing) {
+    skipMissingFormatFile(drain, entry.filePath);
+    return;
+  }
+  if (entry.error) {
+    drain.deps.dbg(`agent_end deferred_format failed for ${entry.filePath}: ${entry.error}`);
+    failFormatWork(drain, entry, [entry.error]);
+    return;
+  }
+  if (!entry.result) return;
+  await applyFormatResult(drain, entry, entry.result, fixes);
+}
+
+async function runDeferredFormat(
+  drain: AgentEndDrain,
+  formatRecords: DeferredMutationRecord[],
+): Promise<void> {
+  const { work, started } = await formatConcurrently(drain, formatRecords);
+  if (drain.ambientSignal?.aborted) {
+    const unstarted = formatRecords
+      .filter((_, index) => !started.has(index))
+      .map((record) => withSingleKind(record, "format"));
+    requeue(drain, unstarted, "abort");
+  }
+  const fixes: DeferredFix<"format">[] = [];
+  for (const entry of work) {
+    if (!entry) continue;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await settleFormatWork(drain, entry, fixes);
+  }
+  if (drain.summary.changed.length === 0) return;
+  publishFilesTouched({
+    reason: "format",
+    paths: drain.summary.changed,
+    cwd: agentEndCwd(drain.deps),
+    dbg: drain.deps.dbg,
+    fixes,
+  });
+}
+
+async function resyncAutofixedFiles(deps: AgentEndDeps, changedPaths: Set<string>): Promise<void> {
+  for (const changedPath of changedPaths) {
+    if (!nodeFs.existsSync(changedPath)) continue;
+    const content = nodeFs.readFileSync(changedPath, "utf-8");
+    await resyncLspFile(changedPath, content, true, false, deps.getFlag, deps.dbg);
+  }
+}
+
+function missingActionableReportMessage(inspection: string | undefined): string {
+  if (inspection === "missing") {
+    return "agent_end actionable_warnings_autofix: cache absent, skipping fixes";
+  }
+  if (inspection === "stale") {
+    return "agent_end actionable_warnings_autofix: cache expired, skipping fixes";
+  }
+  const detail = inspection ? ` (${inspection})` : "";
+  return `agent_end actionable_warnings_autofix: cache missing or expired${detail}, skipping fixes`;
+}
+
+function explainMissingActionableReport(deps: AgentEndDeps, actionCwd: string): void {
+  const inspection =
+    deps.cacheManager.inspectCache instanceof Function
+      ? deps.cacheManager.inspectCache(
+          "actionable-warnings",
+          actionCwd,
+          ACTIONABLE_WARNINGS_MAX_AGE_MS,
+        )
+      : undefined;
+  deps.dbg(missingActionableReportMessage(inspection));
+}
+
+function isActionableAutofixEnabled(deps: AgentEndDeps, filePath: string): boolean {
+  if (isPathIgnoredByProject(filePath, agentEndCwd(deps))) {
+    deps.dbg(`agent_end actionable_warnings_autofix: skipped ${filePath} (ignored by project)`);
+    return false;
+  }
+  const enabled = !!deps.getFlag("lens-actionable-warning-autofix", filePath);
+  if (enabled) return true;
+  const source = deps.getFlagSource?.("lens-actionable-warning-autofix", filePath);
+  deps.dbg(
+    `agent_end actionable_warnings_autofix: skipped ${filePath} (disabled${source ? `, source=${source}` : ""})`,
+  );
+  return false;
+}
+
+type ActionableReportFile = ActionableWarningsReport["files"][number];
+type ActionableWarning = ActionableReportFile["warnings"][number];
+
+function eligibleActionCount(warning: ActionableWarning): number {
+  if (warning.suppressed) return 0;
+  return warning.actions.filter((action) => action.autoFixEligible).length;
+}
+
+function hasEligibleAction(file: ActionableReportFile): boolean {
+  return file.warnings.some((warning) => eligibleActionCount(warning) > 0);
+}
+
+function buildEligibleReport(
+  deps: AgentEndDeps,
+  report: ActionableWarningsReport,
+): ActionableWarningsReport {
+  const enabledFiles = report.files.filter((file) =>
+    isActionableAutofixEnabled(deps, file.filePath),
+  );
+  let eligibleCount = 0;
+  for (const file of enabledFiles) {
+    for (const warning of file.warnings) eligibleCount += eligibleActionCount(warning);
+  }
+  return {
+    ...report,
+    files: enabledFiles,
+    summary: { ...report.summary, files: enabledFiles.length, autoFixEligible: eligibleCount },
+  };
+}
+
+function describeStaleActionableReport(freshness: ActionableWarningsFreshnessResult): string {
+  const fileDetail = freshness.filePath
+    ? `; file=${freshness.filePath}; reportFileSeq=${freshness.reportFileSeq}; currentFileSeq=${freshness.currentFileSeq}`
+    : "";
+  return `agent_end actionable_warnings_autofix: stale report (${freshness.reason}; reportProjectSeqEnd=${freshness.reportProjectSeqEnd ?? "missing"}; currentProjectSeq=${freshness.currentProjectSeq}${fileDetail}), skipping fixes`;
+}
+
+function actionableMutationContext(deps: AgentEndDeps, fixCwd: string): LspMutationContext {
+  const { runtime } = deps;
+  return {
+    cwd: fixCwd,
+    correlationId: newLspMutationCorrelationId(),
+    tool: "lsp-quickfix",
+    source: "autofix",
+    runtime,
+    cacheManager: deps.cacheManager,
+    readGuard: deps.getFlag("no-read-guard") ? undefined : runtime.readGuard,
+    recordAutofix: deps.getFlag("lens-turn-summary")
+      ? (filePath) => {
+          runtime.turnSummary.recordAutofix(filePath, { tool: "lsp-quickfix" });
+        }
+      : undefined,
+    dbg: deps.dbg,
+  };
+}
+
+async function applyEligibleActionableFixes(
+  deps: AgentEndDeps,
+  eligibleReport: ActionableWarningsReport,
+): Promise<void> {
+  publishAutofixStart({
+    cwd: agentEndCwd(deps),
+    paths: eligibleReport.files.filter(hasEligibleAction).map((file) => file.filePath),
+    eligibleCount: eligibleReport.summary.autoFixEligible,
+    dbg: deps.dbg,
+  });
+  const fixStart = Date.now();
+  const fixCwd = agentEndCwd(deps);
+  const mutationContext = actionableMutationContext(deps, fixCwd);
+  const fixSummary = await applyConservativeActionableWarningFixes({
+    cwd: fixCwd,
+    report: eligibleReport,
+    maxFixes: getGlobalActionableWarningMaxFixes(),
+    dbg: deps.dbg,
+    mutationContext,
+  });
+  if (fixSummary.changedFiles.length > 0) {
+    publishFilesTouched({
+      reason: "autofix",
+      paths: fixSummary.changedFiles,
+      cwd: agentEndCwd(deps),
+      dbg: deps.dbg,
+      fixes: fixSummary.changedFiles.map((changedFile) => ({
+        path: changedFile,
+        tool: "lsp-quickfix",
+        kind: "autofix" as const,
+      })),
+    });
+  }
+  logLatency({
+    type: "phase",
+    toolName: "agent_end",
+    filePath: agentEndCwd(deps),
+    phase: "actionable_warnings_autofix",
+    durationMs: Date.now() - fixStart,
+    metadata: {
+      considered: fixSummary.considered,
+      applied: fixSummary.applied,
+      changedFiles: fixSummary.changedFiles.length,
+      skipped: fixSummary.skipped.length,
+    },
+  });
+  if (fixSummary.applied <= 0) return;
+  deps.notify(
+    `choco-pi-lsp applied ${fixSummary.applied} conservative LSP warning quickfix(es)`,
+    "info",
+  );
+}
+
+function startActionableWarningFixes(deps: AgentEndDeps): Promise<void> | undefined {
+  const actionCwd = agentEndCwd(deps);
+  const actionReport = deps.cacheManager.readCache(
+    "actionable-warnings",
+    actionCwd,
+    isActionableWarningsReport,
+    ACTIONABLE_WARNINGS_MAX_AGE_MS,
+  );
+  if (!actionReport?.data) {
+    explainMissingActionableReport(deps, actionCwd);
+    return undefined;
+  }
+  const eligibleReport = buildEligibleReport(deps, actionReport.data);
+  const freshness = checkActionableWarningsReportFresh({
+    report: eligibleReport,
+    currentProjectSeq: deps.runtime.projectSeq,
+    getFileSeq: (filePath) => deps.runtime.getFileSeq(filePath),
+  });
+  if (!freshness.fresh) {
+    deps.dbg(describeStaleActionableReport(freshness));
+    return undefined;
+  }
+  if (eligibleReport.summary.autoFixEligible <= 0) {
+    deps.dbg(
+      "agent_end actionable_warnings_autofix: fresh report, 0 autofix-eligible warnings, skipping",
+    );
+    return undefined;
+  }
+  return applyEligibleActionableFixes(deps, eligibleReport);
+}
+
+function logDrainCompletion(
+  drain: AgentEndDrain,
+  counts: { autofixRecords: number; formatRecords: number; coalescedPaths: number },
+): void {
+  const { deps, summary, startedAt } = drain;
+  logLatency({
+    type: "phase",
+    toolName: "agent_end",
+    filePath: agentEndCwd(deps),
     phase: "agent_end_deferred_mutation_drain",
     durationMs: Date.now() - startedAt,
-    metadata: {
-      autofixRecords: autofixRecords.length,
-      formatRecords: formatRecords.length,
-      coalescedPaths: records.length,
-      requeuedKinds: [...requeuedKinds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
-    },
+
+    metadata: { ...counts, requeuedKinds: [...drain.requeuedKinds].sort(compareStrings) },
   });
   logLatency({
     type: "tool_result",
     toolName: "agent_end",
-    filePath: ctxCwd ?? runtime.projectRoot,
+    filePath: agentEndCwd(deps),
     durationMs: Date.now() - startedAt,
     result: "deferred_format_complete",
     metadata: {
@@ -736,7 +885,7 @@ export async function handleAgentEnd({
   logLatency({
     type: "phase",
     toolName: "agent_end",
-    filePath: ctxCwd ?? runtime.projectRoot,
+    filePath: agentEndCwd(deps),
     phase: "agent_end_deferred_format_done",
     durationMs: Date.now() - startedAt,
     metadata: {
@@ -746,22 +895,60 @@ export async function handleAgentEnd({
       skipped: summary.skipped.length,
     },
   });
-  dbg(
+  deps.dbg(
     `agent_end deferred_format complete: formatted=${summary.formatted} changed=${summary.changed.length} failed=${summary.failed.length} skipped=${summary.skipped.length}`,
   );
+}
 
+function notifyFormatOutcome(deps: AgentEndDeps, summary: AgentEndFormatSummary): void {
   if (summary.failed.length > 0) {
-    notify(
+    deps.notify(
       `choco-pi-lsp deferred format: ${summary.changed.length} changed, ${summary.failed.length} failed`,
       "warning",
     );
-  } else if (summary.changed.length > 0 && !getFlag("lens-turn-summary")) {
-    const names = summary.changed.map((f) => path.basename(f)).join(", ");
-    notify(
-      `choco-pi-lsp deferred format applied to ${summary.changed.length} file(s): ${names}`,
-      "info",
-    );
+    return;
   }
+  if (summary.changed.length === 0 || deps.getFlag("lens-turn-summary")) return;
+  const names = summary.changed.map((f) => path.basename(f)).join(", ");
+  deps.notify(
+    `choco-pi-lsp deferred format applied to ${summary.changed.length} file(s): ${names}`,
+    "info",
+  );
+}
 
-  return summary;
+export async function handleAgentEnd(
+  deps: AgentEndDeps,
+): Promise<AgentEndFormatSummary | undefined> {
+  const staleAfterMs = deps.staleAfterMs ?? DEFERRED_FORMAT_STALE_AFTER_MS;
+  const claim = deps.runtime.claimDeferredMutations(
+    deps.currentSessionId,
+    Date.now(),
+    staleAfterMs,
+    agentEndCwd(deps),
+  );
+  const records = [...claim.claimed, ...claim.staleClaimed];
+  const inspectActionableReport = shouldInspectActionableReport(deps);
+  reportDroppedOrphans(deps, claim.droppedOrphans, staleAfterMs);
+  if (records.length === 0 && !inspectActionableReport) return undefined;
+  reportDeferredToOwner(deps, claim.deferredToOwner);
+  reportStaleClaims(deps, claim.staleClaimed, staleAfterMs);
+
+  const drain = startDrain(deps, records.length);
+  const autofixRecords = records.filter((candidate) => candidate.kinds.has("autofix"));
+  const autofixChanged =
+    autofixRecords.length > 0 ? await runDeferredAutofix(drain, autofixRecords) : new Set<string>();
+  announceFormatDrain(drain, records, claim);
+  const formatRecords = selectFormatRecords(drain, records);
+  if (formatRecords.length > 0) await runDeferredFormat(drain, formatRecords);
+  if (autofixChanged.size > 0) await resyncAutofixedFiles(deps, autofixChanged);
+  const actionableFixes = inspectActionableReport ? startActionableWarningFixes(deps) : undefined;
+  if (actionableFixes) await actionableFixes;
+
+  logDrainCompletion(drain, {
+    autofixRecords: autofixRecords.length,
+    formatRecords: formatRecords.length,
+    coalescedPaths: records.length,
+  });
+  notifyFormatOutcome(deps, drain.summary);
+  return drain.summary;
 }

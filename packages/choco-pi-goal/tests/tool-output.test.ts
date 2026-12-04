@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { compile, obj } from "@earendil-works/pi-schema";
 
 import { toToolText } from "../src/format.ts";
 import type { ThreadGoal } from "../src/types.ts";
+
+const isToolText = compile(obj({ goal: obj({}, { open: true }) }, { open: true })).check;
 
 const goal: ThreadGoal = {
   goalId: "g1",
@@ -20,7 +23,8 @@ const goal: ThreadGoal = {
 
 test("goal tool text uses snake_case keys only and carries no budget or token fields", () => {
   const text = toToolText(goal);
-  const parsed = JSON.parse(text);
+  const parsed: unknown = JSON.parse(text);
+  assert.ok(isToolText(parsed));
   assert.deepEqual(Object.keys(parsed), ["goal"]);
   assert.deepEqual(parsed.goal, {
     goal_id: "g1",

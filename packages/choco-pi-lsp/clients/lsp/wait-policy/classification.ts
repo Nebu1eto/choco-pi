@@ -37,11 +37,10 @@ export function resolvePrimaryServerForWaitPolicy(
 }
 
 export function classifyCascadeWaitTier(
-  lspService: Pick<LSPService, "getCapabilitySnapshots">,
+  _lspService: Pick<LSPService, "getCapabilitySnapshots">,
   filePath: string,
   snapshots: Awaited<ReturnType<LSPService["getCapabilitySnapshots"]>>,
 ): CascadeWaitTier {
-  void lspService;
   const primary = resolvePrimaryServerForWaitPolicy(filePath, snapshots);
   if (!primary) return "waits";
   return classifyServerWaitTier(primary.serverId, primary.snapshot);

@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
+import { bool, compile, obj, str } from "@earendil-works/pi-schema";
+import { isFunction } from "@choco-pi/shared/runtime-values";
 import {
   Editor,
   getKeybindings,
   stripTerminalSequences,
   visibleWidth,
-  type TUI,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { makeTui } from "./helpers/host-fixtures.ts";
 import type {
   CopyOutcome,
   SelectionClipboard,
@@ -34,7 +33,35 @@ type EditorConfig = {
   components: { editor: { enabled: boolean; style: string; paddingRows: string } };
 };
 
+const EditorConfigSchema = compile(
+  obj(
+    {
+      components: obj(
+        { editor: obj({ enabled: bool(), style: str(), paddingRows: str() }, { open: true }) },
+        { open: true },
+      ),
+    },
+    { open: true },
+  ),
+);
+
 type Constructor = new (...args: RuntimeValue[]) => FramedEditor;
+
+function isFramedEditorClass(value: RuntimeValue): value is Constructor {
+  return isFunction(value);
+}
+
+function editorClass(module: Record<string, RuntimeValue>, name: string): Constructor {
+  const exported = module[name];
+  assert.ok(isFramedEditorClass(exported), `the compiled package exports the ${name} class`);
+  return exported;
+}
+
+function editorConfig(defaultConfig: RuntimeValue): EditorConfig {
+  const config = structuredClone(defaultConfig);
+  assert.ok(EditorConfigSchema.check(config), "the default config carries editor settings");
+  return config;
+}
 
 export const WIDTH = 60;
 export const EDITOR_THEME = {
@@ -55,19 +82,17 @@ const MODEL_META = {
   providerLabel: "Provider",
   sessionName: "",
 };
-export const TUI_FIXTURE = reinterpretHostValue<TUI>({
-  terminal: { rows: 40 },
-  requestRender: () => {},
-});
+export const TUI_FIXTURE = makeTui();
 
 export function testClipboard(fail?: Error) {
   const copied: string[] = [];
   const reports: CopyOutcome[] = [];
   let copyOnSelect = false;
   const clipboard: SelectionClipboard = {
-    write: async (text) => {
+    write: (text) => {
       copied.push(text);
-      if (fail) throw fail;
+      if (fail) return Promise.reject(fail);
+      return Promise.resolve();
     },
     copyOnSelect: () => copyOnSelect,
     report: (outcome) => {
@@ -96,8 +121,7 @@ export const STYLES: [style: string, paddingRows: string][] = [
 export async function zentui(style: string, paddingRows: string, enabled = true) {
   const ui = await loadZentuiModule("ui.js");
   const { defaultConfig } = await loadZentuiModule("config.js");
-  // SAFETY: the clone copies the package's own default config, which has these members.
-  const config = structuredClone(defaultConfig) as EditorConfig;
+  const config = editorConfig(defaultConfig);
   config.components.editor.enabled = enabled;
   config.components.editor.style = style;
   config.components.editor.paddingRows = paddingRows;
@@ -110,10 +134,8 @@ export async function zentui(style: string, paddingRows: string, enabled = true)
     undefined,
     clipboard,
   ];
-  // SAFETY: the compiled package exports these two editor classes.
-  const Wrapped = ui.WrappedPolishedEditor as Constructor;
-  // SAFETY: as above.
-  const Polished = ui.PolishedEditor as Constructor;
+  const Wrapped = editorClass(ui, "WrappedPolishedEditor");
+  const Polished = editorClass(ui, "PolishedEditor");
   return {
     wrapped: (
       base: RuntimeValue = new Editor(TUI_FIXTURE, EDITOR_THEME),

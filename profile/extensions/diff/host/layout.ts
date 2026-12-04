@@ -1,6 +1,6 @@
 import type { Component, StackEntry, StackEntryOptions } from "@earendil-works/pi-tui";
 import { ScrollView, VStack } from "@earendil-works/pi-tui";
-import { isNumber, isObject, type RuntimeValue } from "../../lib/runtime-values.ts";
+import { isNumber, isObject, isRuntimeArray, type RuntimeValue } from "../../lib/runtime-values.ts";
 
 export type DockableLayout = {
   root: VStack;
@@ -8,7 +8,8 @@ export type DockableLayout = {
   entries: readonly [StackEntry, StackEntry];
 };
 
-export function readLayoutRoot<Host extends object>(tui: Host): RuntimeValue {
+export function readLayoutRoot(tui: RuntimeValue): RuntimeValue {
+  if (!isObject(tui) || tui === null) return undefined;
   return "layoutRoot" in tui ? tui.layoutRoot : undefined;
 }
 
@@ -17,27 +18,46 @@ function optionalNumber(value: RuntimeValue): number | undefined | false {
   return isNumber(value) ? value : false;
 }
 
-function stackEntryOf(value: RuntimeValue, component: Component): StackEntry | undefined {
-  if (!isObject(value) || value === null) return undefined;
-  if (!("component" in value) || value.component !== component) return undefined;
-  const options: StackEntryOptions = {};
-  if ("basis" in value && value.basis !== undefined) {
-    if (value.basis === "auto") options.basis = "auto";
-    else if (isNumber(value.basis)) options.basis = value.basis;
-    else return undefined;
-  }
-  const grow = "grow" in value ? optionalNumber(value.grow) : undefined;
-  const shrink = "shrink" in value ? optionalNumber(value.shrink) : undefined;
-  const minSize = "minSize" in value ? optionalNumber(value.minSize) : undefined;
-  const maxSize = "maxSize" in value ? optionalNumber(value.maxSize) : undefined;
+type StackSizes = Pick<StackEntryOptions, "grow" | "shrink" | "minSize" | "maxSize">;
+
+type RawStackSizes = Record<keyof StackSizes, RuntimeValue>;
+
+function stackBasis(basis: RuntimeValue): StackEntryOptions["basis"] | null {
+  if (basis === undefined) return undefined;
+  if (basis === "auto") return "auto";
+  return isNumber(basis) ? basis : null;
+}
+
+function stackSizes(raw: RawStackSizes): StackSizes | undefined {
+  const grow = optionalNumber(raw.grow);
+  const shrink = optionalNumber(raw.shrink);
+  const minSize = optionalNumber(raw.minSize);
+  const maxSize = optionalNumber(raw.maxSize);
   if (grow === false || shrink === false || minSize === false || maxSize === false) {
     return undefined;
   }
-  if (grow !== undefined) options.grow = grow;
-  if (shrink !== undefined) options.shrink = shrink;
-  if (minSize !== undefined) options.minSize = minSize;
-  if (maxSize !== undefined) options.maxSize = maxSize;
+  const sizes: StackSizes = {};
+  if (grow !== undefined) sizes.grow = grow;
+  if (shrink !== undefined) sizes.shrink = shrink;
+  if (minSize !== undefined) sizes.minSize = minSize;
+  if (maxSize !== undefined) sizes.maxSize = maxSize;
+  return sizes;
+}
+
+function stackEntryOf(value: RuntimeValue, component: Component): StackEntry | undefined {
+  if (!isObject(value) || value === null) return undefined;
+  if (!("component" in value) || value.component !== component) return undefined;
+  const basis = stackBasis("basis" in value ? value.basis : undefined);
+  if (basis === null) return undefined;
+  const sizes = stackSizes({
+    grow: "grow" in value ? value.grow : undefined,
+    shrink: "shrink" in value ? value.shrink : undefined,
+    minSize: "minSize" in value ? value.minSize : undefined,
+    maxSize: "maxSize" in value ? value.maxSize : undefined,
+  });
+  if (!sizes) return undefined;
   if ("visible" in value && value.visible !== undefined) return undefined;
+  const options: StackEntryOptions = basis === undefined ? sizes : { basis, ...sizes };
   return { component, ...options };
 }
 
@@ -51,7 +71,7 @@ export function inspectHostRoot(root: RuntimeValue): DockableLayout | undefined 
   const [first, second] = root.children;
   if (!(first instanceof ScrollView) || second === undefined) return undefined;
   const rawEntries = readStackEntries(root);
-  if (!Array.isArray(rawEntries) || rawEntries.length !== 2) return undefined;
+  if (!isRuntimeArray(rawEntries) || rawEntries.length !== 2) return undefined;
   const transcriptEntry = stackEntryOf(rawEntries[0], first);
   const dockEntry = stackEntryOf(rawEntries[1], second);
   if (!transcriptEntry || !dockEntry) return undefined;

@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import {
+  isBoundaryArray,
   isObjectValue,
   isStringValue,
+  stringifyJson,
   type BoundaryRecord,
   type BoundaryValue,
 } from "../boundary.ts";
@@ -52,17 +54,17 @@ interface LegacyEntriesStoreData {
 
 function isDeltaStoreData(data: BoundaryValue): data is CodemodeStoreEntryData {
   if (!isObjectValue(data)) return false;
-  const setVal = data["set"];
-  const deleteVal = data["delete"];
+  const setVal = data.set;
+  const deleteVal = data.delete;
   return (
     isObjectValue(setVal) &&
-    Array.isArray(deleteVal) &&
+    isBoundaryArray(deleteVal) &&
     deleteVal.every((item) => isStringValue(item))
   );
 }
 
 function isLegacyEntriesStoreData(data: BoundaryValue): data is LegacyEntriesStoreData {
-  return isObjectValue(data) && "entries" in data && isObjectValue(data["entries"]);
+  return isObjectValue(data) && "entries" in data && isObjectValue(data.entries);
 }
 
 function defineOwnProperty(target: BoundaryRecord, key: string, value: BoundaryValue): void {
@@ -85,7 +87,7 @@ function recordFromMap(entries: ReadonlyMap<string, BoundaryValue>): BoundaryRec
 function serializeJsonValue(value: BoundaryValue): string {
   let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value);
+    serialized = stringifyJson(value);
   } catch {
     throw new Error("store() value must be JSON-serializable");
   }
@@ -100,11 +102,28 @@ function serializeJsonForScript(initialStore: Readonly<BoundaryRecord>): string 
   for (const [key, value] of Object.entries(initialStore)) {
     if (value === undefined) continue;
     const serialized = serializeJsonValue(value);
-    clean.set(key, JSON.parse(serialized));
+    const parsed: unknown = JSON.parse(serialized);
+    clean.set(key, parsed);
   }
   return JSON.stringify(recordFromMap(clean))
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
+}
+
+function applyStoreValues(store: Map<string, BoundaryValue>, values: BoundaryRecord): void {
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) store.delete(key);
+    else store.set(key, value);
+  }
+}
+
+function applyStoreEntryData(store: Map<string, BoundaryValue>, data: BoundaryValue): void {
+  if (isDeltaStoreData(data)) {
+    for (const key of data.delete) store.delete(key);
+    applyStoreValues(store, data.set);
+    return;
+  }
+  if (isLegacyEntriesStoreData(data)) applyStoreValues(store, data.entries);
 }
 
 /** Replays `codemode-store` custom entries along a session branch from root to leaf. */
@@ -112,21 +131,7 @@ export function readBranchStore(branch: readonly SessionEntry[]): BoundaryRecord
   const store = new Map<string, BoundaryValue>();
   for (const entry of branch) {
     if (entry.type !== "custom" || entry.customType !== CODEMODE_STORE_ENTRY_TYPE) continue;
-    const data = entry.data;
-    if (isDeltaStoreData(data)) {
-      for (const key of data.delete) store.delete(key);
-      for (const [key, value] of Object.entries(data.set)) {
-        if (value === undefined) store.delete(key);
-        else store.set(key, value);
-      }
-      continue;
-    }
-    if (isLegacyEntriesStoreData(data)) {
-      for (const [key, value] of Object.entries(data.entries)) {
-        if (value === undefined) store.delete(key);
-        else store.set(key, value);
-      }
-    }
+    applyStoreEntryData(store, entry.data);
   }
   return recordFromMap(store);
 }
@@ -174,7 +179,8 @@ export class StagedStoreManager {
     if (!state || (state.sets.size === 0 && state.deletes.size === 0)) return undefined;
     const set: BoundaryRecord = {};
     for (const [key, entry] of state.sets) {
-      defineOwnProperty(set, key, JSON.parse(entry.serialized));
+      const parsed: unknown = JSON.parse(entry.serialized);
+      defineOwnProperty(set, key, parsed);
     }
     return { set, delete: [...state.deletes] };
   }
@@ -210,14 +216,16 @@ export function storeBridgeToolDefinition(
       required: ["key"],
       additionalProperties: false,
     },
-    async invoke(input, context, signal) {
-      signal.throwIfAborted();
-      if (!isStoreBridgeInput(input)) {
-        throw new Error("store() bridge received an invalid request");
-      }
-      const cellId = input.cell_id ?? context.toolCallId ?? "default";
-      manager.stage(cellId, input.key, input.value);
-      return { ok: true };
+    invoke(input, context, signal) {
+      return new Promise<BoundaryValue>((resolve) => {
+        signal.throwIfAborted();
+        if (!isStoreBridgeInput(input)) {
+          throw new Error("store() bridge received an invalid request");
+        }
+        const cellId = input.cell_id ?? context.toolCallId ?? "default";
+        manager.stage(cellId, input.key, input.value);
+        resolve({ ok: true });
+      });
     },
   };
 }
@@ -309,6 +317,41 @@ export interface ExtractedExitStoreFlush {
   readonly flushed?: { readonly set: BoundaryRecord; readonly del: readonly string[] } | undefined;
 }
 
+interface ExitFlushAccumulator {
+  readonly setMap: Map<string, BoundaryValue>;
+  readonly delSet: Set<string>;
+}
+
+function exitFlushPayload(item: RuntimeContentItem, flushMarker: string): string | undefined {
+  if (item.type !== "input_text" || !isStringValue(item.text)) return undefined;
+  if (!item.text.startsWith(flushMarker)) return undefined;
+  return item.text.slice(flushMarker.length);
+}
+
+function mergeExitFlushPayload(accumulator: ExitFlushAccumulator, payload: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return;
+  }
+  if (!isObjectValue(parsed)) return;
+  const rawDel = parsed.del;
+  if (isBoundaryArray(rawDel)) {
+    for (const entry of rawDel) {
+      if (!isStringValue(entry)) continue;
+      accumulator.setMap.delete(entry);
+      accumulator.delSet.add(entry);
+    }
+  }
+  const rawSet = parsed.set;
+  if (!isObjectValue(rawSet)) return;
+  for (const [key, value] of Object.entries(rawSet)) {
+    accumulator.delSet.delete(key);
+    accumulator.setMap.set(key, value);
+  }
+}
+
 /** Strips internal exit-flush markers from runtime content items and returns any flushed store writes. */
 export function extractExitStoreFlush(
   contentItems: readonly RuntimeContentItem[],
@@ -317,43 +360,18 @@ export function extractExitStoreFlush(
   if (!flushMarker) return { contentItems: [...contentItems], stripped: false };
   const kept: RuntimeContentItem[] = [];
   let stripped = false;
-  const setMap = new Map<string, BoundaryValue>();
-  const delSet = new Set<string>();
+  const accumulator: ExitFlushAccumulator = { setMap: new Map(), delSet: new Set() };
   for (const item of contentItems) {
-    if (
-      item.type === "input_text" &&
-      isStringValue(item.text) &&
-      item.text.startsWith(flushMarker)
-    ) {
-      stripped = true;
-      try {
-        const parsed: BoundaryValue = JSON.parse(item.text.slice(flushMarker.length));
-        if (isObjectValue(parsed)) {
-          const rawDel = parsed["del"];
-          if (Array.isArray(rawDel)) {
-            for (const entry of rawDel) {
-              if (isStringValue(entry)) {
-                setMap.delete(entry);
-                delSet.add(entry);
-              }
-            }
-          }
-          const rawSet = parsed["set"];
-          if (isObjectValue(rawSet)) {
-            for (const [key, value] of Object.entries(rawSet)) {
-              delSet.delete(key);
-              setMap.set(key, value);
-            }
-          }
-        }
-      } catch {
-        continue;
-      }
+    const payload = exitFlushPayload(item, flushMarker);
+    if (payload === undefined) {
+      kept.push(item);
       continue;
     }
-    kept.push(item);
+    stripped = true;
+    mergeExitFlushPayload(accumulator, payload);
   }
   if (!stripped) return { contentItems: [...contentItems], stripped: false };
+  const { setMap, delSet } = accumulator;
   return {
     contentItems: kept,
     stripped: true,

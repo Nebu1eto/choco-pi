@@ -1,0 +1,98 @@
+exports[`github extraction falls back or declines when cloning is not possible 1`] = `
+[
+  null,
+  null,
+  null,
+  null,
+  null,
+  {
+    "url": "https://github.com/own/repo/tree/dev/docs",
+    "title": "own/repo - docs",
+    "content": "Repository cloned to: <clone>\\n\\n## docs\\n  guide.md  (6 B)\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/tree/dev/docs",
+    "title": "own/repo - docs",
+    "content": "Repository cloned to: <clone>\\n\\n## docs\\n  guide.md  (6 B)\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  }
+]
+`;
+
+exports[`github extraction renders cloned repositories, directories, and files 1`] = `
+[
+  {
+    "url": "https://github.com/own/repo",
+    "title": "own/repo",
+    "content": "Repository cloned to: <clone>\\n\\n## Structure\\nREADME.md\\nbig.txt\\ndata.bin\\ndocs/\\ndocs/guide.md\\nimage.png\\nnode_modules/  [skipped]\\nsrc/\\nsrc/index.ts\\nsrc/nested/\\nsrc/nested/deep.txt\\n\\n## README.md\\n# Fixture readme\\n\\nHello.\\n\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/tree/main/src",
+    "title": "own/repo - src",
+    "content": "Repository cloned to: <clone>\\n\\n## src\\n  index.ts  (26 B)\\n  nested/\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/tree/main",
+    "title": "own/repo",
+    "content": "Repository cloned to: <clone>\\n\\n## /\\n  README.md  (25 B)\\n  big.txt  (97.7 KB)\\n  data.bin  (5 B)\\n  docs/\\n  image.png  (7 B)\\n  node_modules/\\n  src/\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/tree/main/missing",
+    "title": "own/repo - missing",
+    "content": "Repository cloned to: <clone>\\n\\nPath \`missing\` not found in clone. Showing repository root instead.\\n\\n## Structure\\nREADME.md\\nbig.txt\\ndata.bin\\ndocs/\\ndocs/guide.md\\nimage.png\\nnode_modules/  [skipped]\\nsrc/\\nsrc/index.ts\\nsrc/nested/\\nsrc/nested/deep.txt\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/src/index.ts",
+    "title": "own/repo - src/index.ts",
+    "content": "Repository cloned to: <clone>\\n\\n## src/index.ts\\nexport const answer = 42;\\n\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/src",
+    "title": "own/repo - src",
+    "content": "Repository cloned to: <clone>\\n\\n## src\\n  index.ts  (26 B)\\n  nested/\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/image.png",
+    "title": "own/repo - image.png",
+    "content": "Repository cloned to: <clone>\\n\\n## image.png\\nBinary file (png, 7 B). Use \`read\` or \`bash\` tools at the path above to inspect.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/data.bin",
+    "title": "own/repo - data.bin",
+    "content": "Repository cloned to: <clone>\\n\\n## data.bin\\nBinary file (bin, 5 B). Use \`read\` or \`bash\` tools at the path above to inspect.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/big.txt",
+    "title": "own/repo - big.txt",
+    "content": "100169 chars, tail: xxxxxxxxxxxxx\\n\\n[File truncated at 100K chars. Full file: <clone>/big.txt]\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/locked.txt",
+    "title": "own/repo - locked.txt",
+    "content": "Repository cloned to: <clone>\\n\\nPath \`locked.txt\` not found in clone. Showing repository root instead.\\n\\n## Structure\\nREADME.md\\nbig.txt\\ndata.bin\\ndocs/\\ndocs/guide.md\\nimage.png\\nnode_modules/  [skipped]\\nsrc/\\nsrc/index.ts\\nsrc/nested/\\nsrc/nested/deep.txt\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/missing.ts",
+    "title": "own/repo - missing.ts",
+    "content": "Repository cloned to: <clone>\\n\\nPath \`missing.ts\` not found in clone. Showing repository root instead.\\n\\n## Structure\\nREADME.md\\nbig.txt\\ndata.bin\\ndocs/\\ndocs/guide.md\\nimage.png\\nnode_modules/  [skipped]\\nsrc/\\nsrc/index.ts\\nsrc/nested/\\nsrc/nested/deep.txt\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  },
+  {
+    "url": "https://github.com/own/repo/blob/main/%2e%2e/escape",
+    "title": "own/repo",
+    "content": "Repository cloned to: <clone>\\n\\n## /\\n  README.md  (25 B)\\n  big.txt  (97.7 KB)\\n  data.bin  (5 B)\\n  docs/\\n  image.png  (7 B)\\n  node_modules/\\n  src/\\n\\nUse \`read\` and \`bash\` tools at the path above to explore further.",
+    "error": null
+  }
+]
+`;

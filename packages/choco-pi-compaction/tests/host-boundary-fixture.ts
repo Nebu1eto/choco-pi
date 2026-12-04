@@ -30,6 +30,7 @@ import {
 import { obj, str } from "@earendil-works/pi-schema";
 
 import { hostParams } from "./schema-bridge.ts";
+import { isString, readProperty, type RuntimeValue } from "../src/guards.ts";
 
 const FAKE_PROVIDER = "fake-provider";
 const FAKE_API_KEY = "non-secret-placeholder";
@@ -70,6 +71,11 @@ interface ReplyOptions {
   readonly errorMessage?: string;
 }
 
+function replyStopReason(options: ReplyOptions): AssistantMessage["stopReason"] {
+  if (options.errorMessage) return "error";
+  return options.tool ? "toolUse" : "stop";
+}
+
 export function reply(text: string, options: ReplyOptions = {}): AssistantMessage {
   const model = fakeModel();
   const message: AssistantMessage = {
@@ -84,7 +90,7 @@ export function reply(text: string, options: ReplyOptions = {}): AssistantMessag
     provider: model.provider,
     model: model.id,
     usage: usageOf(options.usageInput ?? 10),
-    stopReason: options.errorMessage ? "error" : options.tool ? "toolUse" : "stop",
+    stopReason: replyStopReason(options),
     timestamp: Date.now(),
   };
   if (options.errorMessage) message.errorMessage = options.errorMessage;
@@ -126,8 +132,11 @@ const STEP_TOOL = defineTool({
   label: "step",
   description: "deterministic step",
   parameters: hostParams(obj({ label: str() })),
-  async execute(_id, params) {
-    return { content: [{ type: "text", text: `result-${params.label}` }], details: {} };
+  execute(_id, params) {
+    return Promise.resolve({
+      content: [{ type: "text", text: `result-${params.label}` }],
+      details: {},
+    });
   },
 });
 
@@ -159,10 +168,12 @@ function settleWithReply(main: MainStream, message: AssistantMessage): void {
   main.stream.push({ type: "error", reason: "error", error: { ...message, stopReason: "error" } });
 }
 
-function settleWithFailure(main: MainStream, error: Error): void {
+function settleWithFailure(main: MainStream, cause: RuntimeValue): void {
   if (main.settled) return;
   main.settled = true;
-  const failed = reply(error.message, { errorMessage: error.message });
+  const found = readProperty(cause, "message");
+  const message = isString(found) ? found : "";
+  const failed = reply(message, { errorMessage: message });
   main.stream.push({ type: "error", reason: "error", error: failed });
 }
 
@@ -193,7 +204,9 @@ function streamMain(
       request.signal?.removeEventListener("abort", onAbort);
       settleWithReply(main, message);
     },
-    (error: Error) => settleWithFailure(main, error),
+    (cause: unknown) => {
+      settleWithFailure(main, cause);
+    },
   );
   return main.stream;
 }
@@ -256,7 +269,12 @@ async function createLoader(
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    extensionFactories: [(pi) => pi.registerTool(STEP_TOOL), ...extensions],
+    extensionFactories: [
+      (pi) => {
+        pi.registerTool(STEP_TOOL);
+      },
+      ...extensions,
+    ],
   });
   await loader.reload();
   return loader;
@@ -268,7 +286,7 @@ export async function createHost(options: HostOptions): Promise<Host> {
   const model: Model<Api> = { ...fakeModel(options.contextWindow), ...options.modelIdentity };
   if (options.baseUrl !== undefined) model.baseUrl = options.baseUrl;
   const log: ProviderLog = { calls: [], summarizerCalls: [], aborts: 0, mainIndex: 0 };
-  const respond = options.respond ?? (async (index: number) => reply(`R${index}`));
+  const respond = options.respond ?? ((index: number) => Promise.resolve(reply(`R${index}`)));
   const runtime = await createRuntime(model, scriptedStream(log, respond));
   const compaction = options.compaction ?? {
     enabled: false,

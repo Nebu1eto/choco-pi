@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -11,7 +11,6 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
-import type { TUI } from "@earendil-works/pi-tui";
 
 import type {
   CandidateState,
@@ -23,7 +22,7 @@ import {
   setCoordinator,
 } from "../../choco-pi-compaction/src/background/registry.ts";
 import { mainOwnerKey } from "../../choco-pi-compaction/src/ownership.ts";
-import type { AgentManager } from "../src/agent-manager.ts";
+import { AgentManager } from "../src/agent-manager.ts";
 import { resumeAgent } from "../src/agent-runner.ts";
 import {
   type ChildCompactionProvider,
@@ -43,7 +42,11 @@ import {
   FleetPanel,
   type FleetPanelUICtx,
 } from "../src/ui/fleet-panel.ts";
-import { createSdkFixture } from "./sdk-fixture.ts";
+import { createSdkFixture, modellessHost } from "./sdk-fixture.ts";
+import { makeAgentRecord } from "./fixtures/agents.ts";
+import { hostTui } from "./fixtures/tui.ts";
+import { makeTerminal } from "../../../tests/helpers/host-fixtures.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 initTheme("dark", false);
 
@@ -53,13 +56,8 @@ const styledTheme: Theme = {
   bold: (text) => `<bold>${text}</bold>`,
 };
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the exact structural slice exercised by its subject.
-  return fixture as T;
-}
-
 function agent(id: string, session: AgentSession): AgentRecord {
-  return partialFixture<AgentRecord>({
+  return makeAgentRecord({
     id,
     type: "implementer",
     handle: id,
@@ -74,12 +72,11 @@ function agent(id: string, session: AgentSession): AgentRecord {
 }
 
 function mount(records: AgentRecord[], width = 240, isMainCompacting?: () => boolean) {
-  const manager = partialFixture<AgentManager>({
-    listAgents: () => records.toReversed(),
-    getScheduledActiveCount: () => records.filter((r) => r.status === "running").length,
-    getActiveCount: () => records.filter((r) => r.status === "running").length,
-    getMaxConcurrent: () => 8,
-  });
+  const manager = new AgentManager();
+  manager.listAgents = () => records.toReversed();
+  manager.getScheduledActiveCount = () => records.filter((r) => r.status === "running").length;
+  manager.getActiveCount = () => records.filter((r) => r.status === "running").length;
+  manager.getMaxConcurrent = () => 8;
   const panel = new FleetPanel(
     manager,
     new Map<string, AgentActivity>(),
@@ -89,26 +86,25 @@ function mount(records: AgentRecord[], width = 240, isMainCompacting?: () => boo
       isMainCompacting,
     },
   );
-  const tui = partialFixture<TUI>({
-    terminal: partialFixture<TUI["terminal"]>({ columns: width }),
-    hasOverlay: () => false,
-    requestRender() {},
-  });
+  const tui = hostTui([], null, makeTerminal({ columns: width }));
+  tui.hasOverlay = () => false;
   let component: { render(width: number): string[] } | undefined;
   const statusWrites: Array<string | undefined> = [];
-  panel.setUICtx(
-    partialFixture<FleetPanelUICtx>({
-      setStatus(key, text) {
-        if (key === COMPACTION_STATUS_KEY) statusWrites.push(text);
-      },
-      setWidget(_key, factory) {
-        component = factory?.(tui, styledTheme);
-      },
-      onTerminalInput: () => () => {},
-      getEditorText: () => "",
-      notify() {},
-    }),
-  );
+  const ui: FleetPanelUICtx = {
+    setStatus(key, text) {
+      if (key === COMPACTION_STATUS_KEY) statusWrites.push(text);
+    },
+    setWidget(_key, factory) {
+      component = factory?.(tui, styledTheme);
+    },
+    onTerminalInput: () => () => {},
+    getEditorText: () => "",
+    notify() {},
+    custom<T>(): Promise<T> {
+      return Promise.reject(new Error("no fleet compaction test opens a custom viewer"));
+    },
+  };
+  panel.setUICtx(ui);
   panel.update();
   return {
     panel,
@@ -137,24 +133,25 @@ function mount(records: AgentRecord[], width = 240, isMainCompacting?: () => boo
   };
 }
 
-function eventSession() {
+async function eventSession(t: TestContext) {
   const listeners = new Set<(event: AgentSessionEvent) => void>();
-  const session = partialFixture<AgentSession>({
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-  });
+  const { session } = await modellessHost(t);
+  session.subscribe = (listener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
   const emit = (event: AgentSessionEvent) => {
     for (const listener of listeners) listener(event);
   };
   return {
     session,
     listenerCount: () => listeners.size,
-    start: () => emit({ type: "compaction_start", reason: "threshold" }),
-    end: (aborted: boolean) =>
+    start: () => {
+      emit({ type: "compaction_start", reason: "threshold" });
+    },
+    end: (aborted: boolean) => {
       emit({
         type: "compaction_end",
         reason: "threshold",
@@ -169,12 +166,13 @@ function eventSession() {
             },
         aborted,
         willRetry: false,
-      }),
+      });
+    },
   };
 }
 
-test("host compaction window shows the marker at the row's right end and clears on end", () => {
-  const child = eventSession();
+test("host compaction window shows the marker at the row's right end and clears on end", async (t) => {
+  const child = await eventSession(t);
   trackSessionCompaction(child.session);
   trackSessionCompaction(child.session);
   const record = agent("host", child.session);
@@ -199,8 +197,8 @@ test("host compaction window shows the marker at the row's right end and clears 
 });
 
 for (const status of ["completed", "stopped", "error"] as const) {
-  test(`terminal status ${status} clears an open compaction window`, () => {
-    const child = eventSession();
+  test(`terminal status ${status} clears an open compaction window`, async (t) => {
+    const child = await eventSession(t);
     trackSessionCompaction(child.session);
     const record = agent(`term-${status}`, child.session);
     const view = mount([record]);
@@ -217,8 +215,8 @@ for (const status of ["completed", "stopped", "error"] as const) {
   });
 }
 
-test("narrow rows keep the marker while the description is clipped", () => {
-  const child = eventSession();
+test("narrow rows keep the marker while the description is clipped", async (t) => {
+  const child = await eventSession(t);
   trackSessionCompaction(child.session);
   const record = agent("narrow", child.session);
   const view = mount([record], 40);
@@ -240,18 +238,24 @@ class FakeCoordinator implements CoordinatorApi {
     this.ownerKey = ownerKey;
     this.ownerGeneration = ownerGeneration;
   }
-  async requestPreparation() {
-    return { accepted: false as const, reason: "busy" as const };
+  requestPreparation() {
+    return promiseFrom(() => {
+      return { accepted: false as const, reason: "busy" as const };
+    });
   }
   cancel() {}
   status() {
     return { ownerKey: this.ownerKey, ownerGeneration: this.ownerGeneration, state: this.state };
   }
-  async arbitrateHostCompaction() {
-    return { action: "proceed" as const };
+  arbitrateHostCompaction() {
+    return promiseFrom(() => {
+      return { action: "proceed" as const };
+    });
   }
-  async arbitrateManualCompact() {
-    return { action: "proceed" as const };
+  arbitrateManualCompact() {
+    return promiseFrom(() => {
+      return { action: "proceed" as const };
+    });
   }
   registerConsumer() {
     return () => {};
@@ -343,8 +347,8 @@ test("background preparation shows the marker until the candidate leaves prepara
   }
 });
 
-test("stopping tracking closes an open window and removes the listener", () => {
-  const child = eventSession();
+test("stopping tracking closes an open window and removes the listener", async (t) => {
+  const child = await eventSession(t);
   const stop = trackSessionCompaction(child.session);
   const nested = trackSessionCompaction(child.session);
   assert.equal(child.listenerCount(), 1, "a nested run does not subscribe twice");
@@ -399,9 +403,10 @@ test("a run that throws still releases its compaction tracking", async () => {
   const { session } = await createSdkFixture();
   try {
     const observed = observeWindow(session);
-    session.prompt = async () => {
-      throw new Error("prompt failed");
-    };
+    session.prompt = () =>
+      promiseFrom(() => {
+        throw new Error("prompt failed");
+      });
     await assert.rejects(resumeAgent(session, "run"), /prompt failed/);
     await assert.rejects(session.compact());
     assert.deepEqual(observed, [
@@ -412,9 +417,9 @@ test("a run that throws still releases its compaction tracking", async () => {
     session.dispose();
   }
 });
-test("the main row shows the marker at its right end while the main session compacts", () => {
+test("the main row shows the marker at its right end while the main session compacts", async (t) => {
   let mainCompacting = false;
-  const child = eventSession();
+  const child = await eventSession(t);
   const view = mount([agent("idle-child", child.session)], 240, () => mainCompacting);
   try {
     assert.equal(view.mainRow().includes(MARKER), false);
@@ -428,10 +433,10 @@ test("the main row shows the marker at its right end while the main session comp
   }
 });
 
-test("the status line shows one compacting entry while any agent compacts", () => {
+test("the status line shows one compacting entry while any agent compacts", async (t) => {
   let mainCompacting = false;
-  const first = eventSession();
-  const second = eventSession();
+  const first = await eventSession(t);
+  const second = await eventSession(t);
   trackSessionCompaction(first.session);
   trackSessionCompaction(second.session);
   const view = mount(

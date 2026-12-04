@@ -1,13 +1,7 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { replaceCdpTransportForTest, type CdpTransport } from "../../src/cdp.ts";
-import {
-  isJsonObject,
-  isNumber,
-  isString,
-  type JsonObject,
-  type JsonValue,
-} from "../../src/json.ts";
+import { isJsonObject, isNumber, isString, type JsonObject } from "../../src/json.ts";
 import { replacePlatformBackendForTest } from "../../src/platform/index.ts";
 
 export interface FakeCdpCommand {
@@ -62,7 +56,7 @@ export function nodeObjectId(backendNodeId: number): string {
 }
 
 function commandFrom(raw: string): FakeCdpCommand {
-  const value: JsonValue = JSON.parse(raw);
+  const value: unknown = JSON.parse(raw);
   if (
     !isJsonObject(value) ||
     !isNumber(value.id) ||
@@ -74,49 +68,49 @@ function commandFrom(raw: string): FakeCdpCommand {
 }
 
 function isTcpAddress(value: AddressInfo | string | null): value is AddressInfo {
+  if (value === null || isString(value)) return false;
   return (
-    value !== null &&
-    Object.hasOwn(Object(value), "port") &&
-    Object.hasOwn(Object(value), "address") &&
-    Object.hasOwn(Object(value), "family")
+    Object.hasOwn(value, "port") &&
+    Object.hasOwn(value, "address") &&
+    Object.hasOwn(value, "family")
   );
 }
 
-function forbidden(): never {
-  throw new Error("Native backend must not be invoked");
+function forbidden(): Promise<never> {
+  return Promise.reject(new Error("Native backend must not be invoked"));
 }
 
 export function replaceWithForbiddenBackend(): () => void {
   return replacePlatformBackendForTest({
     name: "macos",
-    async ensureReady(_ctx, state) {
-      return state;
+    ensureReady(_ctx, state) {
+      return Promise.resolve(state);
     },
-    async listApps() {
-      return [];
+    listApps() {
+      return Promise.resolve([]);
     },
-    async listRoots() {
-      return [];
+    listRoots() {
+      return Promise.resolve([]);
     },
-    async getFrontmost() {
+    getFrontmost() {
       return forbidden();
     },
-    async focusWindow() {
+    focusWindow() {
       return forbidden();
     },
-    async restoreUserFocus() {
+    restoreUserFocus() {
       return forbidden();
     },
-    async observe() {
+    observe() {
       return forbidden();
     },
-    async act() {
+    act() {
       return forbidden();
     },
-    async readText() {
+    readText() {
       return forbidden();
     },
-    async waitFor() {
+    waitFor() {
       return forbidden();
     },
     isBrowserApp() {
@@ -125,93 +119,124 @@ export function replaceWithForbiddenBackend(): () => void {
     isChromeFamilyApp() {
       return false;
     },
-    async openBrowserLocation() {
+    openBrowserLocation() {
       return forbidden();
     },
   });
+}
+
+function writePageList(res: ServerResponse, fake: FakeCdp, port: number): void {
+  res.setHeader("Content-Type", "application/json");
+  if (fake.listBroken) {
+    res.end("not json");
+    return;
+  }
+  res.end(
+    JSON.stringify(
+      fake.pages.map((entry) => ({
+        ...entry,
+        type: "page",
+        webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${entry.id}`,
+      })),
+    ),
+  );
+}
+
+async function listenOnLoopback(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!isTcpAddress(address)) throw new Error("Missing TCP address");
+  return address.port;
+}
+
+function defaultCdpResult(command: FakeCdpCommand, options: FakeCdpOptions): JsonObject {
+  if (command.method === "Runtime.evaluate") {
+    const expression = isString(command.params.expression) ? command.params.expression : "";
+    if (options.viewport && expression.includes("innerWidth"))
+      return { result: { value: options.viewport } };
+    return { result: { value: "Fixture page" } };
+  }
+  if (command.method === "Accessibility.getFullAXTree") return { nodes: options.axNodes ?? [] };
+  if (command.method === "DOM.resolveNode")
+    return {
+      object: {
+        objectId: nodeObjectId(
+          isNumber(command.params.backendNodeId) ? command.params.backendNodeId : 0,
+        ),
+      },
+    };
+  if (isConnectedProbe(command)) return { result: { type: "boolean", value: true } };
+  return {};
+}
+
+function cdpReplyPayload(
+  command: FakeCdpCommand,
+  response: Exclude<FakeCdpResponse, "close">,
+): JsonObject {
+  return "error" in response
+    ? { id: command.id, error: { message: response.error } }
+    : { id: command.id, result: response.result };
+}
+
+function createFakeTransport(fake: FakeCdp, options: FakeCdpOptions): CdpTransport {
+  let readyState: number = WebSocket.OPEN;
+  const transport: CdpTransport = {
+    get readyState() {
+      return readyState;
+    },
+    onopen: null,
+    onclose: null,
+    onerror: null,
+    onmessage: null,
+    close() {
+      readyState = WebSocket.CLOSED;
+    },
+    send(data) {
+      const command = commandFrom(data);
+      fake.commands.push(command);
+      const response = fake.respond?.(command) ?? { result: defaultCdpResult(command, options) };
+      if (response === "close") {
+        readyState = WebSocket.CLOSED;
+        queueMicrotask(() => transport.onclose?.(new CloseEvent("close")));
+        return;
+      }
+      const payload = cdpReplyPayload(command, response);
+      const reply = () =>
+        transport.onmessage?.(new MessageEvent("message", { data: JSON.stringify(payload) }));
+      if (!fake.hold?.(command, reply)) queueMicrotask(reply);
+    },
+  };
+  queueMicrotask(() => transport.onopen?.(new Event("open")));
+  return transport;
+}
+
+async function closeFakeCdp(
+  server: Server,
+  restoreTransport: () => void,
+  previousPort: string | undefined,
+): Promise<void> {
+  restoreTransport();
+  if (previousPort === undefined) delete process.env.PI_COMPUTER_USE_CDP_PORT;
+  else process.env.PI_COMPUTER_USE_CDP_PORT = previousPort;
+  server.closeAllConnections();
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => {
+      if (error) reject(error);
+      else resolve();
+    }),
+  );
 }
 
 export async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCdp> {
   const page = options.page ?? { id: "fixture", title: "Fixture", url: "about:blank" };
   let port = 0;
   const server: Server = createServer((_req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    if (fake.listBroken) {
-      res.end("not json");
-      return;
-    }
-    res.end(
-      JSON.stringify(
-        fake.pages.map((entry) => ({
-          ...entry,
-          type: "page",
-          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${entry.id}`,
-        })),
-      ),
-    );
+    writePageList(res, fake, port);
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
-  if (!isTcpAddress(address)) throw new Error("Missing TCP address");
-  port = address.port;
+  port = await listenOnLoopback(server);
   const previousPort = process.env.PI_COMPUTER_USE_CDP_PORT;
   process.env.PI_COMPUTER_USE_CDP_PORT = String(port);
-
-  const defaultResult = (command: FakeCdpCommand): JsonObject => {
-    if (command.method === "Runtime.evaluate") {
-      const expression = isString(command.params.expression) ? command.params.expression : "";
-      if (options.viewport && expression.includes("innerWidth"))
-        return { result: { value: options.viewport } };
-      return { result: { value: "Fixture page" } };
-    }
-    if (command.method === "Accessibility.getFullAXTree") return { nodes: options.axNodes ?? [] };
-    if (command.method === "DOM.resolveNode")
-      return {
-        object: {
-          objectId: nodeObjectId(
-            isNumber(command.params.backendNodeId) ? command.params.backendNodeId : 0,
-          ),
-        },
-      };
-    if (isConnectedProbe(command)) return { result: { type: "boolean", value: true } };
-    return {};
-  };
-
-  const restoreTransport = replaceCdpTransportForTest(() => {
-    let readyState: number = WebSocket.OPEN;
-    const transport: CdpTransport = {
-      get readyState() {
-        return readyState;
-      },
-      onopen: null,
-      onclose: null,
-      onerror: null,
-      onmessage: null,
-      close() {
-        readyState = WebSocket.CLOSED;
-      },
-      send(data) {
-        const command = commandFrom(data);
-        fake.commands.push(command);
-        const response = fake.respond?.(command) ?? { result: defaultResult(command) };
-        if (response === "close") {
-          readyState = WebSocket.CLOSED;
-          queueMicrotask(() => transport.onclose?.(new CloseEvent("close")));
-          return;
-        }
-        const payload =
-          "error" in response
-            ? { id: command.id, error: { message: response.error } }
-            : { id: command.id, result: response.result };
-        const reply = () =>
-          transport.onmessage?.(new MessageEvent("message", { data: JSON.stringify(payload) }));
-        if (!fake.hold?.(command, reply)) queueMicrotask(reply);
-      },
-    };
-    queueMicrotask(() => transport.onopen?.(new Event("open")));
-    return transport;
-  });
-
+  const restoreTransport = replaceCdpTransportForTest(() => createFakeTransport(fake, options));
   const fake: FakeCdp = {
     port,
     commands: [],
@@ -224,15 +249,7 @@ export async function startFakeCdp(options: FakeCdpOptions = {}): Promise<FakeCd
         .slice(from)
         .filter((command) => INPUT_METHODS.has(command.method) && !isConnectedProbe(command));
     },
-    async close() {
-      restoreTransport();
-      if (previousPort === undefined) delete process.env.PI_COMPUTER_USE_CDP_PORT;
-      else process.env.PI_COMPUTER_USE_CDP_PORT = previousPort;
-      server.closeAllConnections();
-      await new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      );
-    },
+    close: () => closeFakeCdp(server, restoreTransport, previousPort),
   };
   return fake;
 }

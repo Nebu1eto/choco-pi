@@ -128,7 +128,7 @@ const actions: ExtensionActions = {
   },
   refreshTools: () => undefined,
   getCommands: () => [],
-  setModel: async () => true,
+  setModel: () => Promise.resolve(true),
   getThinkingLevel: () => "off",
   setThinkingLevel: () => undefined,
 };
@@ -166,9 +166,9 @@ registerSearchAdapter(nativeScope, {
   priority: 1_000,
   capabilities: { actions: ["search"] },
   availability: () => ({ status: "available" }),
-  execute: async () => {
+  execute: () => {
     fallbackCalls += 1;
-    return { answer: "fallback", results: [] };
+    return Promise.resolve({ answer: "fallback", results: [] });
   },
 });
 let authError: unknown;

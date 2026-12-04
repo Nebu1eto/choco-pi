@@ -12,6 +12,8 @@ import {
   type LaneResult,
   runLaneRequest,
 } from "../src/anthropic/lane-client.ts";
+import { requestBodyText } from "./request-body.ts";
+import type { RuntimeValue } from "../src/guards.ts";
 
 const MODEL: Model<"anthropic-messages"> = {
   id: "claude-haiku-5-5",
@@ -35,9 +37,10 @@ const BLOCK = {
 
 type Frame = JsonObject & { readonly type: string };
 
-function keyPaths<T>(value: T, prefix = ""): string[] {
+function keyPaths(value: RuntimeValue, prefix = ""): string[] {
   if (!(value instanceof Object)) return [];
-  return Object.entries(value).flatMap(([key, child]) => [
+  const entries: [string, unknown][] = Object.entries(value);
+  return entries.flatMap(([key, child]) => [
     `${prefix}${key}`,
     ...keyPaths(child, `${prefix}${key}.`),
   ]);
@@ -163,7 +166,7 @@ function lane(
     sent.push({
       url: input instanceof Request ? input.url : String(input),
       headers: new Headers(init?.headers),
-      body: parseWireBody(String(init?.body ?? "")),
+      body: parseWireBody(requestBodyText(init)),
     });
     return respond(init);
   };
@@ -255,97 +258,100 @@ test("block is read from raw stream events despite the adapter's stop-reason err
   assert.ok(request.url.startsWith("https://native.invalid/v1/messages"));
 });
 
+interface TransportFailureCase {
+  readonly name: string;
+  readonly response: () => Response;
+  readonly code: string;
+  readonly reason: string;
+  readonly retryable: boolean;
+  readonly retryAfterMs?: number;
+  readonly errorCode?: string;
+}
+
+const TRANSPORT_FAILURE_CASES: readonly TransportFailureCase[] = [
+  {
+    name: "529 compaction_unavailable",
+    response: () =>
+      errorResponse(
+        529,
+        {
+          type: "overloaded_error",
+          message: "busy",
+          details: { error_code: "compaction_unavailable" },
+        },
+        { "retry-after-ms": "250" },
+      ),
+    code: "http-529",
+    reason: "529",
+    retryable: true,
+    retryAfterMs: 250,
+    errorCode: "compaction_unavailable",
+  },
+  {
+    name: "429",
+    response: () =>
+      errorResponse(429, { type: "rate_limit_error", message: "slow" }, { "retry-after": "7" }),
+    code: "http-429",
+    reason: "429",
+    retryable: true,
+    retryAfterMs: 7000,
+  },
+  {
+    name: "401",
+    response: () => errorResponse(401, { type: "authentication_error", message: "no" }),
+    code: "auth",
+    reason: "auth",
+    retryable: false,
+  },
+  {
+    name: "404",
+    response: () => errorResponse(404, { type: "not_found_error", message: "no model" }),
+    code: "unsupported",
+    reason: "unsupported",
+    retryable: false,
+  },
+  {
+    name: "400 missing beta",
+    response: () =>
+      errorResponse(400, {
+        type: "invalid_request_error",
+        message: "compaction requires anthropic-beta: compact-2026-09-04",
+      }),
+    code: "unsupported",
+    reason: "unsupported",
+    retryable: false,
+  },
+  {
+    name: "400 misplaced",
+    response: () =>
+      errorResponse(400, {
+        type: "invalid_request_error",
+        message: "misplaced",
+        details: { error_code: "compaction_block_misplaced" },
+      }),
+    code: "incompatible",
+    reason: "incompatible",
+    retryable: false,
+    errorCode: "compaction_block_misplaced",
+  },
+  {
+    name: "413",
+    response: () => errorResponse(413, { type: "request_too_large", message: "big" }),
+    code: "oversized",
+    reason: "oversized",
+    retryable: false,
+  },
+  {
+    name: "500",
+    response: () => errorResponse(500, { type: "api_error", message: "boom" }),
+    code: "server-error",
+    reason: "529",
+    retryable: true,
+  },
+];
+
 test("transport failures map to typed codes", async () => {
-  const cases: {
-    readonly name: string;
-    readonly response: () => Response;
-    readonly code: string;
-    readonly reason: string;
-    readonly retryable: boolean;
-    readonly retryAfterMs?: number;
-    readonly errorCode?: string;
-  }[] = [
-    {
-      name: "529 compaction_unavailable",
-      response: () =>
-        errorResponse(
-          529,
-          {
-            type: "overloaded_error",
-            message: "busy",
-            details: { error_code: "compaction_unavailable" },
-          },
-          { "retry-after-ms": "250" },
-        ),
-      code: "http-529",
-      reason: "529",
-      retryable: true,
-      retryAfterMs: 250,
-      errorCode: "compaction_unavailable",
-    },
-    {
-      name: "429",
-      response: () =>
-        errorResponse(429, { type: "rate_limit_error", message: "slow" }, { "retry-after": "7" }),
-      code: "http-429",
-      reason: "429",
-      retryable: true,
-      retryAfterMs: 7000,
-    },
-    {
-      name: "401",
-      response: () => errorResponse(401, { type: "authentication_error", message: "no" }),
-      code: "auth",
-      reason: "auth",
-      retryable: false,
-    },
-    {
-      name: "404",
-      response: () => errorResponse(404, { type: "not_found_error", message: "no model" }),
-      code: "unsupported",
-      reason: "unsupported",
-      retryable: false,
-    },
-    {
-      name: "400 missing beta",
-      response: () =>
-        errorResponse(400, {
-          type: "invalid_request_error",
-          message: "compaction requires anthropic-beta: compact-2026-09-04",
-        }),
-      code: "unsupported",
-      reason: "unsupported",
-      retryable: false,
-    },
-    {
-      name: "400 misplaced",
-      response: () =>
-        errorResponse(400, {
-          type: "invalid_request_error",
-          message: "misplaced",
-          details: { error_code: "compaction_block_misplaced" },
-        }),
-      code: "incompatible",
-      reason: "incompatible",
-      retryable: false,
-      errorCode: "compaction_block_misplaced",
-    },
-    {
-      name: "413",
-      response: () => errorResponse(413, { type: "request_too_large", message: "big" }),
-      code: "oversized",
-      reason: "oversized",
-      retryable: false,
-    },
-    {
-      name: "500",
-      response: () => errorResponse(500, { type: "api_error", message: "boom" }),
-      code: "server-error",
-      reason: "529",
-      retryable: true,
-    },
-  ];
-  for (const item of cases) {
+  for (const item of TRANSPORT_FAILURE_CASES) {
     const run = lane(item.response);
     const failure = expectFailure(await run.run());
     assert.equal(failure.code, item.code, item.name);
@@ -357,79 +363,82 @@ test("transport failures map to typed codes", async () => {
   }
 });
 
+interface SummaryFailureCase {
+  readonly name: string;
+  readonly frames: Frame[];
+  readonly code: string;
+  readonly reason: string;
+  readonly stopReason?: string;
+}
+
+const SUMMARY_FAILURE_CASES: readonly SummaryFailureCase[] = [
+  {
+    name: "end_turn without summary",
+    frames: compactionFrames({ blocks: [], stopReason: "end_turn" }),
+    code: "no-summary",
+    reason: "malformed",
+    stopReason: "end_turn",
+  },
+  {
+    name: "refusal",
+    frames: compactionFrames({ blocks: [], stopReason: "refusal" }),
+    code: "no-summary",
+    reason: "malformed",
+    stopReason: "refusal",
+  },
+  {
+    name: "tool_use",
+    frames: compactionFrames({ blocks: [], stopReason: "tool_use" }),
+    code: "no-summary",
+    reason: "malformed",
+    stopReason: "tool_use",
+  },
+  {
+    name: "max_tokens",
+    frames: compactionFrames({ blocks: [], stopReason: "max_tokens" }),
+    code: "oversized",
+    reason: "oversized",
+    stopReason: "max_tokens",
+  },
+  {
+    name: "context window",
+    frames: compactionFrames({ blocks: [], stopReason: "model_context_window_exceeded" }),
+    code: "oversized",
+    reason: "oversized",
+    stopReason: "model_context_window_exceeded",
+  },
+  {
+    name: "two blocks",
+    frames: compactionFrames({ blocks: [BLOCK, BLOCK] }),
+    code: "malformed",
+    reason: "malformed",
+    stopReason: "compaction",
+  },
+  {
+    name: "delta on the block",
+    frames: compactionFrames({ deltaOnBlock: true }),
+    code: "malformed",
+    reason: "malformed",
+    stopReason: "compaction",
+  },
+  {
+    name: "unsigned block",
+    frames: compactionFrames({ blocks: [{ type: "compaction", content: "x" }] }),
+    code: "malformed",
+    reason: "malformed",
+    stopReason: "compaction",
+  },
+  {
+    name: "extra text block",
+    frames: compactionFrames({ blocks: [BLOCK, { type: "text", text: "reply" }] }),
+    code: "malformed",
+    reason: "malformed",
+    stopReason: "compaction",
+  },
+];
+
 test("200 responses without exactly one intact summary are failures with usage counted", async () => {
-  const cases: {
-    readonly name: string;
-    readonly frames: Frame[];
-    readonly code: string;
-    readonly reason: string;
-    readonly stopReason?: string;
-  }[] = [
-    {
-      name: "end_turn without summary",
-      frames: compactionFrames({ blocks: [], stopReason: "end_turn" }),
-      code: "no-summary",
-      reason: "malformed",
-      stopReason: "end_turn",
-    },
-    {
-      name: "refusal",
-      frames: compactionFrames({ blocks: [], stopReason: "refusal" }),
-      code: "no-summary",
-      reason: "malformed",
-      stopReason: "refusal",
-    },
-    {
-      name: "tool_use",
-      frames: compactionFrames({ blocks: [], stopReason: "tool_use" }),
-      code: "no-summary",
-      reason: "malformed",
-      stopReason: "tool_use",
-    },
-    {
-      name: "max_tokens",
-      frames: compactionFrames({ blocks: [], stopReason: "max_tokens" }),
-      code: "oversized",
-      reason: "oversized",
-      stopReason: "max_tokens",
-    },
-    {
-      name: "context window",
-      frames: compactionFrames({ blocks: [], stopReason: "model_context_window_exceeded" }),
-      code: "oversized",
-      reason: "oversized",
-      stopReason: "model_context_window_exceeded",
-    },
-    {
-      name: "two blocks",
-      frames: compactionFrames({ blocks: [BLOCK, BLOCK] }),
-      code: "malformed",
-      reason: "malformed",
-      stopReason: "compaction",
-    },
-    {
-      name: "delta on the block",
-      frames: compactionFrames({ deltaOnBlock: true }),
-      code: "malformed",
-      reason: "malformed",
-      stopReason: "compaction",
-    },
-    {
-      name: "unsigned block",
-      frames: compactionFrames({ blocks: [{ type: "compaction", content: "x" }] }),
-      code: "malformed",
-      reason: "malformed",
-      stopReason: "compaction",
-    },
-    {
-      name: "extra text block",
-      frames: compactionFrames({ blocks: [BLOCK, { type: "text", text: "reply" }] }),
-      code: "malformed",
-      reason: "malformed",
-      stopReason: "compaction",
-    },
-  ];
-  for (const item of cases) {
+  for (const item of SUMMARY_FAILURE_CASES) {
     const failure = expectFailure(await lane(() => sse(item.frames)).run());
     assert.equal(failure.code, item.code, item.name);
     assert.equal(failure.reason, item.reason, item.name);
@@ -474,9 +483,15 @@ function hangUntilAborted(init: RequestInit | undefined): Promise<Response> {
   return new Promise((_resolve, reject) => {
     const signal = init?.signal;
     if (!signal) return;
-    signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
-      once: true,
-    });
+    signal.addEventListener(
+      "abort",
+      () => {
+        reject(new DOMException("aborted", "AbortError"));
+      },
+      {
+        once: true,
+      },
+    );
   });
 }
 
@@ -492,7 +507,9 @@ test(
     const controller = new AbortController();
     const canceled = lane(
       (init) => {
-        queueMicrotask(() => controller.abort());
+        queueMicrotask(() => {
+          controller.abort();
+        });
         return hangUntilAborted(init);
       },
       { signal: controller.signal },

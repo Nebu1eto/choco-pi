@@ -9,7 +9,7 @@ export class ReadOnlyMemoryCredentials extends InMemoryCredentialStore {
   }
   async seedAndSeal(provider: string, credential: Credential): Promise<void> {
     if (this.locked) throw new Error("Credential store already sealed");
-    await super.modify(provider, async () => structuredClone(credential));
+    await super.modify(provider, () => Promise.resolve(structuredClone(credential)));
     this.seal();
   }
   override async modify(
@@ -19,8 +19,8 @@ export class ReadOnlyMemoryCredentials extends InMemoryCredentialStore {
     if (this.locked) throw new Error("Credential refresh/write prohibited in E2E");
     return super.modify(provider, fn);
   }
-  override async delete(): Promise<void> {
-    throw new Error("Credential deletion prohibited in E2E");
+  override delete(): Promise<void> {
+    return Promise.reject(new Error("Credential deletion prohibited in E2E"));
   }
 }
 

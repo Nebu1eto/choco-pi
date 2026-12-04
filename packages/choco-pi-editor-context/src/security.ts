@@ -1,5 +1,7 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
 import { posix, win32 } from "node:path";
+
+import { errorCode } from "@choco-pi/shared/value-guards";
 
 import {
   EDITOR_CONTEXT_VERSION,
@@ -180,14 +182,6 @@ function normalizedAbsolutePath(path: string, api: PathApi): string | undefined 
   return api.isAbsolute(normalized) ? normalized : undefined;
 }
 
-function defaultRealpath(path: string): string | undefined {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return undefined;
-  }
-}
-
 function resolvedRealpath(
   path: string,
   api: PathApi,
@@ -212,21 +206,90 @@ function resolvedBufferPath(
   while (true) {
     const resolved = resolvedRealpath(candidate, api, resolver);
     if (resolved !== undefined) return api.join(resolved, ...remaining);
-    if (resolver === defaultRealpath) {
-      try {
-        lstatSync(candidate);
-        return undefined;
-      } catch (error) {
-        // SAFETY: Node filesystem errors expose errno through the optional code property.
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
-      }
-    }
     const parent = api.dirname(candidate);
     if (parent === candidate) return undefined;
     remaining.unshift(api.basename(candidate));
     candidate = parent;
   }
+}
+
+async function realpathOnDisk(path: string, api: PathApi): Promise<string | undefined> {
+  try {
+    return normalizedAbsolutePath(await realpath(path), api);
+  } catch {
+    return undefined;
+  }
+}
+
+async function isMissingOnDisk(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    const code = errorCode(error);
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
+
+async function bufferRealpathOnDisk(path: string, api: PathApi): Promise<string | undefined> {
+  let candidate = path;
+  const remaining: string[] = [];
+  while (true) {
+    const resolved = await realpathOnDisk(candidate, api);
+    if (resolved !== undefined) return api.join(resolved, ...remaining);
+    if (!(await isMissingOnDisk(candidate))) return undefined;
+    const parent = api.dirname(candidate);
+    if (parent === candidate) return undefined;
+    remaining.unshift(api.basename(candidate));
+    candidate = parent;
+  }
+}
+
+interface PathFacts {
+  readonly realpath: (path: string) => string | undefined;
+  readonly bufferRealpath: (path: string) => string | undefined;
+}
+
+function resolverPathFacts(resolver: EditorContextRealpathResolver, api: PathApi): PathFacts {
+  return {
+    realpath: (path) => resolvedRealpath(path, api, resolver),
+    bufferRealpath: (path) => resolvedBufferPath(path, api, resolver),
+  };
+}
+
+function rootCandidates(
+  document: BoundaryRecord | undefined,
+  options: EditorContextValidationOptions,
+  api: PathApi,
+): string[] {
+  const roots = [options.cwd, ...(options.approvedWorkspaceRoots ?? [])];
+  const workspaceRoot = valueRecord(document?.workspace)?.root;
+  if (isString(workspaceRoot)) roots.push(workspaceRoot);
+  const normalized = roots.map((root) => normalizedAbsolutePath(root, api));
+  return [...new Set(normalized.filter((root): root is string => root !== undefined))];
+}
+
+function bufferCandidate(document: BoundaryRecord | undefined, api: PathApi): string | undefined {
+  const bufferPath = valueRecord(document?.buffer)?.path;
+  return isString(bufferPath) ? normalizedAbsolutePath(bufferPath, api) : undefined;
+}
+
+async function diskPathFacts(
+  document: BoundaryRecord | undefined,
+  options: EditorContextValidationOptions,
+  api: PathApi,
+): Promise<PathFacts> {
+  const roots = rootCandidates(document, options, api);
+  const bufferPath = bufferCandidate(document, api);
+  const [resolvedRoots, resolvedBuffer] = await Promise.all([
+    Promise.all(roots.map((root) => realpathOnDisk(root, api))),
+    bufferPath === undefined ? undefined : bufferRealpathOnDisk(bufferPath, api),
+  ]);
+  const rootRealpaths = new Map(roots.map((root, index) => [root, resolvedRoots[index]]));
+  return {
+    realpath: (path) => rootRealpaths.get(path),
+    bufferRealpath: (path) => (path === bufferPath ? resolvedBuffer : undefined),
+  };
 }
 
 function containsPath(root: string, candidate: string, api: PathApi): boolean {
@@ -308,176 +371,233 @@ function validateContextFile(
   return "verified";
 }
 
-export function validateEditorContextDocument(
-  value: BoundaryValue,
-  options: EditorContextValidationOptions,
-): EditorContextValidationResult {
-  const diagnostics: EditorContextDiagnostic[] = [];
-  const limits = resolveLimits(options);
-  const api = pathApiFor(options);
-  const realpath = options.realpath ?? defaultRealpath;
-  const document = valueRecord(value);
+interface DocumentValidation {
+  readonly options: EditorContextValidationOptions;
+  readonly limits: EditorContextValidationLimits;
+  readonly api: PathApi;
+  readonly paths: PathFacts;
+  readonly diagnostics: EditorContextDiagnostic[];
+}
 
-  if (!isEditorContextDocument(value))
-    addDiagnostic(diagnostics, { code: "DOCUMENT_SHAPE_INVALID" });
-  if (document === undefined) return { ok: false, diagnostics };
+type PathField = "workspace.root" | "buffer.path";
 
-  if (document.version !== EDITOR_CONTEXT_VERSION) {
-    if (isNumber(document.version)) {
-      addDiagnostic(diagnostics, {
-        code: "UNSUPPORTED_VERSION",
-        actual: boundedNumber(document.version),
-      });
-    } else {
-      addDiagnostic(diagnostics, { code: "UNSUPPORTED_VERSION" });
-    }
+function validateVersion(version: BoundaryValue, diagnostics: EditorContextDiagnostic[]): void {
+  if (version === EDITOR_CONTEXT_VERSION) return;
+  if (isNumber(version)) {
+    addDiagnostic(diagnostics, { code: "UNSUPPORTED_VERSION", actual: boundedNumber(version) });
+    return;
   }
+  addDiagnostic(diagnostics, { code: "UNSUPPORTED_VERSION" });
+}
 
-  if (!isString(document.requestId) || !isEditorContextId(document.requestId)) {
+function validateRequestId(requestId: BoundaryValue, diagnostics: EditorContextDiagnostic[]): void {
+  if (!isString(requestId) || !isEditorContextId(requestId)) {
     addDiagnostic(diagnostics, { code: "INVALID_REQUEST_ID" });
   }
+}
 
-  const session = valueRecord(document.session);
-  if (session !== undefined) {
-    if (!isString(session.sessionId) || !isEditorContextId(session.sessionId)) {
-      addDiagnostic(diagnostics, { code: "INVALID_SESSION_ID" });
-    } else if (session.sessionId !== options.sessionId) {
-      addDiagnostic(diagnostics, { code: "SESSION_MISMATCH" });
-    }
-    if (!isString(session.ownerId) || !isEditorContextOwnerId(session.ownerId)) {
-      addDiagnostic(diagnostics, { code: "INVALID_OWNER_ID" });
-    } else if (session.ownerId !== options.ownerId) {
-      addDiagnostic(diagnostics, { code: "OWNER_MISMATCH" });
-    }
-    if (session.generation !== options.generation)
-      addDiagnostic(diagnostics, { code: "GENERATION_MISMATCH" });
+function validateSessionBinding(
+  session: BoundaryRecord | undefined,
+  { diagnostics, options }: DocumentValidation,
+): void {
+  if (session === undefined) return;
+  if (!isString(session.sessionId) || !isEditorContextId(session.sessionId)) {
+    addDiagnostic(diagnostics, { code: "INVALID_SESSION_ID" });
+  } else if (session.sessionId !== options.sessionId) {
+    addDiagnostic(diagnostics, { code: "SESSION_MISMATCH" });
   }
-
-  const workspace = valueRecord(document.workspace);
-  let resolvedWorkspaceRoot: string | undefined;
-  if (workspace !== undefined && isString(workspace.root)) {
-    if (workspace.root.length > limits.pathLength) {
-      addDiagnostic(diagnostics, {
-        code: "PATH_TOO_LONG",
-        field: "workspace.root",
-        actual: boundedNumber(workspace.root.length),
-        limit: limits.pathLength,
-      });
-    }
-    const normalizedWorkspaceRoot = normalizedAbsolutePath(workspace.root, api);
-    if (normalizedWorkspaceRoot === undefined) {
-      addDiagnostic(diagnostics, { code: "PATH_NOT_ABSOLUTE", field: "workspace.root" });
-    } else {
-      resolvedWorkspaceRoot = resolvedRealpath(normalizedWorkspaceRoot, api, realpath);
-      if (resolvedWorkspaceRoot === undefined) {
-        addDiagnostic(diagnostics, { code: "WORKSPACE_ROOT_UNRESOLVABLE" });
-      }
-      const approvedRoots = [options.cwd, ...(options.approvedWorkspaceRoots ?? [])]
-        .map((root) => normalizedAbsolutePath(root, api))
-        .filter((root): root is string => root !== undefined)
-        .map((root) => resolvedRealpath(root, api, realpath))
-        .filter((root): root is string => root !== undefined);
-      if (
-        resolvedWorkspaceRoot !== undefined &&
-        !approvedRoots.some((root) => root === resolvedWorkspaceRoot)
-      ) {
-        addDiagnostic(diagnostics, { code: "WORKSPACE_NOT_APPROVED" });
-      }
-    }
+  if (!isString(session.ownerId) || !isEditorContextOwnerId(session.ownerId)) {
+    addDiagnostic(diagnostics, { code: "INVALID_OWNER_ID" });
+  } else if (session.ownerId !== options.ownerId) {
+    addDiagnostic(diagnostics, { code: "OWNER_MISMATCH" });
   }
-
-  const buffer = valueRecord(document.buffer);
-  if (buffer !== undefined && isString(buffer.path)) {
-    if (buffer.path.length > limits.pathLength) {
-      addDiagnostic(diagnostics, {
-        code: "PATH_TOO_LONG",
-        field: "buffer.path",
-        actual: boundedNumber(buffer.path.length),
-        limit: limits.pathLength,
-      });
-    }
-    const normalizedBufferPath = normalizedAbsolutePath(buffer.path, api);
-    if (normalizedBufferPath === undefined) {
-      addDiagnostic(diagnostics, { code: "PATH_NOT_ABSOLUTE", field: "buffer.path" });
-    } else {
-      const realBufferPath = resolvedBufferPath(normalizedBufferPath, api, realpath);
-      if (realBufferPath === undefined) {
-        addDiagnostic(diagnostics, { code: "BUFFER_PATH_UNRESOLVABLE" });
-      } else if (
-        resolvedWorkspaceRoot !== undefined &&
-        !containsPath(resolvedWorkspaceRoot, realBufferPath, api)
-      ) {
-        addDiagnostic(diagnostics, { code: "BUFFER_OUTSIDE_WORKSPACE" });
-      }
-    }
+  if (session.generation !== options.generation) {
+    addDiagnostic(diagnostics, { code: "GENERATION_MISMATCH" });
   }
+}
 
-  const capturedAt = isString(document.capturedAt) ? Date.parse(document.capturedAt) : Number.NaN;
-  const expiresAt = isString(document.expiresAt) ? Date.parse(document.expiresAt) : Number.NaN;
+function validatePathLength(path: string, field: PathField, validation: DocumentValidation): void {
+  const limit = validation.limits.pathLength;
+  if (path.length <= limit) return;
+  addDiagnostic(validation.diagnostics, {
+    code: "PATH_TOO_LONG",
+    field,
+    actual: boundedNumber(path.length),
+    limit,
+  });
+}
+
+function approvedWorkspaceRoots({ options, api, paths }: DocumentValidation): string[] {
+  return [options.cwd, ...(options.approvedWorkspaceRoots ?? [])]
+    .map((root) => normalizedAbsolutePath(root, api))
+    .filter((root): root is string => root !== undefined)
+    .map((root) => paths.realpath(root))
+    .filter((root): root is string => root !== undefined);
+}
+
+function validateWorkspace(
+  workspace: BoundaryRecord | undefined,
+  validation: DocumentValidation,
+): string | undefined {
+  if (workspace === undefined || !isString(workspace.root)) return undefined;
+  const { api, paths, diagnostics } = validation;
+  validatePathLength(workspace.root, "workspace.root", validation);
+  const normalizedRoot = normalizedAbsolutePath(workspace.root, api);
+  if (normalizedRoot === undefined) {
+    addDiagnostic(diagnostics, { code: "PATH_NOT_ABSOLUTE", field: "workspace.root" });
+    return undefined;
+  }
+  const resolvedRoot = paths.realpath(normalizedRoot);
+  if (resolvedRoot === undefined)
+    addDiagnostic(diagnostics, { code: "WORKSPACE_ROOT_UNRESOLVABLE" });
+  const approvedRoots = approvedWorkspaceRoots(validation);
+  if (resolvedRoot !== undefined && !approvedRoots.includes(resolvedRoot)) {
+    addDiagnostic(diagnostics, { code: "WORKSPACE_NOT_APPROVED" });
+  }
+  return resolvedRoot;
+}
+
+function validateBuffer(
+  buffer: BoundaryRecord | undefined,
+  workspaceRoot: string | undefined,
+  validation: DocumentValidation,
+): void {
+  if (buffer === undefined || !isString(buffer.path)) return;
+  const { api, paths, diagnostics } = validation;
+  validatePathLength(buffer.path, "buffer.path", validation);
+  const normalizedPath = normalizedAbsolutePath(buffer.path, api);
+  if (normalizedPath === undefined) {
+    addDiagnostic(diagnostics, { code: "PATH_NOT_ABSOLUTE", field: "buffer.path" });
+    return;
+  }
+  const realBufferPath = paths.bufferRealpath(normalizedPath);
+  if (realBufferPath === undefined) {
+    addDiagnostic(diagnostics, { code: "BUFFER_PATH_UNRESOLVABLE" });
+    return;
+  }
+  if (workspaceRoot !== undefined && !containsPath(workspaceRoot, realBufferPath, api)) {
+    addDiagnostic(diagnostics, { code: "BUFFER_OUTSIDE_WORKSPACE" });
+  }
+}
+
+function parsedTimestamp(value: BoundaryValue): number {
+  return isString(value) ? Date.parse(value) : Number.NaN;
+}
+
+function validateTimestamps(
+  document: BoundaryRecord,
+  { diagnostics, limits, options }: DocumentValidation,
+): void {
+  const capturedAt = parsedTimestamp(document.capturedAt);
+  const expiresAt = parsedTimestamp(document.expiresAt);
   if (!Number.isFinite(capturedAt) || !Number.isFinite(expiresAt)) {
     addDiagnostic(diagnostics, { code: "TIMESTAMP_INVALID" });
-  } else {
-    if (expiresAt <= capturedAt) addDiagnostic(diagnostics, { code: "EXPIRY_NOT_AFTER_CAPTURE" });
-    const now = options.now?.() ?? Date.now();
-    if (expiresAt <= now) addDiagnostic(diagnostics, { code: "CONTEXT_EXPIRED" });
-    if (capturedAt > now + limits.clockSkewMs) {
-      addDiagnostic(diagnostics, {
-        code: "CAPTURE_TIME_IN_FUTURE",
-        actual: boundedNumber(capturedAt - now),
-        limit: limits.clockSkewMs,
-      });
-    }
+    return;
   }
+  if (expiresAt <= capturedAt) addDiagnostic(diagnostics, { code: "EXPIRY_NOT_AFTER_CAPTURE" });
+  const now = options.now?.() ?? Date.now();
+  if (expiresAt <= now) addDiagnostic(diagnostics, { code: "CONTEXT_EXPIRED" });
+  if (capturedAt > now + limits.clockSkewMs) {
+    addDiagnostic(diagnostics, {
+      code: "CAPTURE_TIME_IN_FUTURE",
+      actual: boundedNumber(capturedAt - now),
+      limit: limits.clockSkewMs,
+    });
+  }
+}
 
-  if (document.cursor !== undefined) {
-    validatePosition(document.cursor, "cursor.line", "cursor.column", diagnostics);
-  }
-  const selection = valueRecord(document.selection);
-  if (selection !== undefined) {
-    if (selection.start !== undefined) {
-      validatePosition(
-        selection.start,
-        "selection.start.line",
-        "selection.start.column",
-        diagnostics,
-      );
-    }
-    if (selection.end !== undefined) {
-      validatePosition(selection.end, "selection.end.line", "selection.end.column", diagnostics);
-    }
-    if (
-      validPositivePosition(selection.start) &&
-      validPositivePosition(selection.end) &&
-      selectionEndPrecedesStart(selection.start, selection.end)
-    ) {
-      addDiagnostic(diagnostics, { code: "SELECTION_RANGE_INVALID" });
-    }
-    if (isString(selection.text)) {
-      const size = Buffer.byteLength(selection.text, "utf8");
-      if (size > limits.selectionTextBytes) {
-        addDiagnostic(diagnostics, {
-          code: "SELECTION_TEXT_TOO_LARGE",
-          actual: boundedNumber(size),
-          limit: limits.selectionTextBytes,
-        });
-      }
-    }
-  }
+function validateSelectionText(
+  text: BoundaryValue,
+  { diagnostics, limits }: DocumentValidation,
+): void {
+  if (!isString(text)) return;
+  const size = Buffer.byteLength(text, "utf8");
+  if (size <= limits.selectionTextBytes) return;
+  addDiagnostic(diagnostics, {
+    code: "SELECTION_TEXT_TOO_LARGE",
+    actual: boundedNumber(size),
+    limit: limits.selectionTextBytes,
+  });
+}
 
+function validateSelection(
+  selection: BoundaryRecord | undefined,
+  validation: DocumentValidation,
+): void {
+  if (selection === undefined) return;
+  const { diagnostics } = validation;
+  const { start, end } = selection;
+  if (start !== undefined) {
+    validatePosition(start, "selection.start.line", "selection.start.column", diagnostics);
+  }
+  if (end !== undefined) {
+    validatePosition(end, "selection.end.line", "selection.end.column", diagnostics);
+  }
+  if (
+    validPositivePosition(start) &&
+    validPositivePosition(end) &&
+    selectionEndPrecedesStart(start, end)
+  ) {
+    addDiagnostic(diagnostics, { code: "SELECTION_RANGE_INVALID" });
+  }
+  validateSelectionText(selection.text, validation);
+}
+
+function validatePayloadSize(
+  value: BoundaryValue,
+  { diagnostics, limits }: DocumentValidation,
+): void {
   const payloadBytes = serializedPayloadBytes(value);
   if (payloadBytes === undefined) {
     addDiagnostic(diagnostics, { code: "PAYLOAD_NOT_SERIALIZABLE" });
-  } else if (payloadBytes > limits.payloadBytes) {
-    addDiagnostic(diagnostics, {
-      code: "PAYLOAD_TOO_LARGE",
-      actual: boundedNumber(payloadBytes),
-      limit: limits.payloadBytes,
-    });
+    return;
   }
+  if (payloadBytes <= limits.payloadBytes) return;
+  addDiagnostic(diagnostics, {
+    code: "PAYLOAD_TOO_LARGE",
+    actual: boundedNumber(payloadBytes),
+    limit: limits.payloadBytes,
+  });
+}
 
+function validateDocumentFields(document: BoundaryRecord, validation: DocumentValidation): void {
+  const { diagnostics } = validation;
+  validateVersion(document.version, diagnostics);
+  validateRequestId(document.requestId, diagnostics);
+  validateSessionBinding(valueRecord(document.session), validation);
+  const workspaceRoot = validateWorkspace(valueRecord(document.workspace), validation);
+  validateBuffer(valueRecord(document.buffer), workspaceRoot, validation);
+  validateTimestamps(document, validation);
+  if (document.cursor !== undefined) {
+    validatePosition(document.cursor, "cursor.line", "cursor.column", diagnostics);
+  }
+  validateSelection(valueRecord(document.selection), validation);
+}
+
+export async function validateEditorContextDocument(
+  value: BoundaryValue,
+  options: EditorContextValidationOptions,
+): Promise<EditorContextValidationResult> {
+  const api = pathApiFor(options);
+  const document = valueRecord(value);
+  const validation: DocumentValidation = {
+    options,
+    limits: resolveLimits(options),
+    api,
+    paths:
+      options.realpath === undefined
+        ? await diskPathFacts(document, options, api)
+        : resolverPathFacts(options.realpath, api),
+    diagnostics: [],
+  };
+  const { diagnostics } = validation;
+  const isWellFormedDocument = isEditorContextDocument(value);
+  if (!isWellFormedDocument) addDiagnostic(diagnostics, { code: "DOCUMENT_SHAPE_INVALID" });
+  if (document === undefined) return { ok: false, diagnostics };
+
+  validateDocumentFields(document, validation);
+  validatePayloadSize(value, validation);
   const fileSecurity = validateContextFile(options, diagnostics);
-  if (diagnostics.length > 0) return { ok: false, diagnostics };
-
-  // SAFETY: the pi-schema check validated the exact schema before this boundary assertion.
-  return { ok: true, document: value as EditorContextDocument, fileSecurity };
+  if (!isWellFormedDocument || diagnostics.length > 0) return { ok: false, diagnostics };
+  return { ok: true, document: value, fileSecurity };
 }

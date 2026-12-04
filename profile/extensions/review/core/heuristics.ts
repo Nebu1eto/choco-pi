@@ -174,73 +174,96 @@ function builtInCollapseReason(file: DiffFile): string | undefined {
   return undefined;
 }
 
+type RiskContext = { file: DiffFile; path: string; name: string; text: string; haystack: string };
+
+type RiskRule = {
+  score: number;
+  applies: (context: RiskContext) => boolean;
+  reason: (context: RiskContext) => string;
+};
+
+const AUTH_CHANGE =
+  /\b(?:auth|authentication|authorization|authorisation|oauth|sso|login|session|permission|permissions|rbac|acl)\b/;
+const SECRET_CHANGE =
+  /\b(?:crypto|cryptography|cipher|encrypt|decrypt|hashing|hmac|jwt|secret|secrets|credential|credentials|private[_ -]?key|api[_ -]?key)\b/;
+const MIGRATION_PATH = /(?:^|\/)(?:migrations?|schema)(?:\/|\.|$)/;
+const MIGRATION_TEXT = /\b(?:alter table|create table|drop table|schema migration)\b/;
+const PAYMENT_CHANGE =
+  /\b(?:payment|payments|billing|checkout|invoice|stripe|refund|subscription)\b/;
+const DEPENDENCY_MANIFEST =
+  /^(?:package\.json|deno\.jsonc?|pyproject\.toml|requirements(?:-[^.]+)?\.txt|pipfile|cargo\.toml|go\.mod|composer\.json|gemfile|pubspec\.yaml|mix\.exs)$/;
+const ENVIRONMENT_FILE =
+  /^(?:dockerfile(?:\..+)?|compose\.ya?ml|docker-compose\.ya?ml|\.env(?:\..+)?|\.gitlab-ci\.ya?ml)$/;
+const ENVIRONMENT_DIRECTORY = /(?:^|\/)(?:ci|containers?|k8s|kubernetes)(?:\/|$)/;
+
+function isEmptiedTest({ file, path }: RiskContext): boolean {
+  return (
+    isTestSource(path) && (file.kind === "deleted" || (file.deletions > 0 && file.additions === 0))
+  );
+}
+
+function isEnvironmentConfiguration({ path, name }: RiskContext): boolean {
+  return (
+    path.startsWith(".github/workflows/") ||
+    path.includes("/.github/workflows/") ||
+    ENVIRONMENT_FILE.test(name) ||
+    ENVIRONMENT_DIRECTORY.test(path)
+  );
+}
+
+const RISK_RULES: readonly RiskRule[] = [
+  {
+    score: 45,
+    applies: ({ haystack }) => AUTH_CHANGE.test(haystack),
+    reason: () => "Authentication, authorization, or permission logic changed",
+  },
+  {
+    score: 45,
+    applies: ({ haystack }) => SECRET_CHANGE.test(haystack),
+    reason: () => "Cryptography or secret-handling code changed",
+  },
+  {
+    score: 40,
+    applies: ({ path, text }) => MIGRATION_PATH.test(path) || MIGRATION_TEXT.test(text),
+    reason: () => "Database migration or schema changed",
+  },
+  {
+    score: 40,
+    applies: ({ haystack }) => PAYMENT_CHANGE.test(haystack),
+    reason: () => "Payment or billing path changed",
+  },
+  {
+    score: 40,
+    applies: isEmptiedTest,
+    reason: ({ file }) =>
+      file.kind === "deleted" ? "Test file was deleted" : "Test file may have been emptied",
+  },
+  {
+    score: 25,
+    applies: ({ name }) => DEPENDENCY_MANIFEST.test(name),
+    reason: () => "Dependency manifest changed",
+  },
+  {
+    score: 25,
+    applies: isEnvironmentConfiguration,
+    reason: () => "CI, container, or environment configuration changed",
+  },
+  {
+    score: 30,
+    applies: ({ file }) => file.deletions >= 250 && file.deletions >= file.additions * 2,
+    reason: ({ file }) => `Unusually large deletion (${file.deletions} lines removed)`,
+  },
+];
+
 function riskSignals(file: DiffFile): RiskSignal[] {
   const path = normalizedPath(file.path);
   const name = path.split("/").at(-1) ?? path;
   const text = changedText(file);
-  const haystack = `${path}\n${text}`;
-  const signals: RiskSignal[] = [];
-  if (
-    /\b(?:auth|authentication|authorization|authorisation|oauth|sso|login|session|permission|permissions|rbac|acl)\b/.test(
-      haystack,
-    )
-  ) {
-    signals.push({
-      score: 45,
-      reason: "Authentication, authorization, or permission logic changed",
-    });
-  }
-  if (
-    /\b(?:crypto|cryptography|cipher|encrypt|decrypt|hashing|hmac|jwt|secret|secrets|credential|credentials|private[_ -]?key|api[_ -]?key)\b/.test(
-      haystack,
-    )
-  ) {
-    signals.push({ score: 45, reason: "Cryptography or secret-handling code changed" });
-  }
-  if (
-    /(?:^|\/)(?:migrations?|schema)(?:\/|\.|$)/.test(path) ||
-    /\b(?:alter table|create table|drop table|schema migration)\b/.test(text)
-  ) {
-    signals.push({ score: 40, reason: "Database migration or schema changed" });
-  }
-  if (
-    /\b(?:payment|payments|billing|checkout|invoice|stripe|refund|subscription)\b/.test(haystack)
-  ) {
-    signals.push({ score: 40, reason: "Payment or billing path changed" });
-  }
-  if (
-    isTestSource(path) &&
-    (file.kind === "deleted" || (file.deletions > 0 && file.additions === 0))
-  ) {
-    signals.push({
-      score: 40,
-      reason: file.kind === "deleted" ? "Test file was deleted" : "Test file may have been emptied",
-    });
-  }
-  if (
-    /^(?:package\.json|deno\.jsonc?|pyproject\.toml|requirements(?:-[^.]+)?\.txt|pipfile|cargo\.toml|go\.mod|composer\.json|gemfile|pubspec\.yaml|mix\.exs)$/.test(
-      name,
-    )
-  ) {
-    signals.push({ score: 25, reason: "Dependency manifest changed" });
-  }
-  if (
-    path.startsWith(".github/workflows/") ||
-    path.includes("/.github/workflows/") ||
-    /^(?:dockerfile(?:\..+)?|compose\.ya?ml|docker-compose\.ya?ml|\.env(?:\..+)?|\.gitlab-ci\.ya?ml)$/.test(
-      name,
-    ) ||
-    /(?:^|\/)(?:ci|containers?|k8s|kubernetes)(?:\/|$)/.test(path)
-  ) {
-    signals.push({ score: 25, reason: "CI, container, or environment configuration changed" });
-  }
-  if (file.deletions >= 250 && file.deletions >= file.additions * 2) {
-    signals.push({
-      score: 30,
-      reason: `Unusually large deletion (${file.deletions} lines removed)`,
-    });
-  }
-  return signals;
+  const context: RiskContext = { file, path, name, text, haystack: `${path}\n${text}` };
+  return RISK_RULES.filter((rule) => rule.applies(context)).map((rule) => ({
+    score: rule.score,
+    reason: rule.reason(context),
+  }));
 }
 
 export function assessDiff(model: DiffModel, config: ResolvedReviewConfig): DiffAssessment {

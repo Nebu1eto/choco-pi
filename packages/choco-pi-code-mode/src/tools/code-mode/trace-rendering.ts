@@ -1,12 +1,20 @@
 import type { BoundaryValue } from "../boundary.ts";
-import { isObjectValue, isStringValue } from "../boundary.ts";
+import {
+  isFunctionValue,
+  isObjectValue,
+  isStringValue,
+  isSymbolValue,
+  stringifyJson,
+} from "../boundary.ts";
 import { parsePatchActions } from "../../patch/parser.ts";
 import { formatPatchTarget } from "../apply-patch/rendering.ts";
 import { type Component, Container, Spacer, Text, visibleWidth } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { previewText, renderTextAndImages } from "./render-content.ts";
 import { authoredToolLabel, codeModeToolDisplayName } from "./tool-identity.ts";
 import { describedTitle, displayDescription } from "./display-description.ts";
 import type {
+  CodeModeNestedRenderContext,
   CodeModeRenderContext,
   CodeModeRenderTheme,
   CodeModeToolDefinition,
@@ -21,7 +29,7 @@ export function renderTraceAndOutput(
   output: Component,
   hasOutput: boolean,
   options: { expanded: boolean; isPartial: boolean },
-  theme: CodeModeRenderTheme,
+  theme: Theme,
   context: CodeModeRenderContext | undefined,
   emittedImages: Map<string, Set<string>>,
 ): Component {
@@ -64,7 +72,7 @@ function renderTrace(
   order: number,
   tool: CodeModeToolDefinition | undefined,
   options: { expanded: boolean; isPartial: boolean },
-  theme: CodeModeRenderTheme,
+  theme: Theme,
   context: CodeModeRenderContext | undefined,
   emittedImages: Map<string, Set<string>>,
 ): Component[] {
@@ -89,38 +97,45 @@ function renderTrace(
     invalidate: context?.invalidate,
   };
   const programmatic = isProgrammaticTool(tool) ? tool : undefined;
-  let call: Component;
-  try {
-    call = programmatic?.renderCall
-      ? programmatic.renderCall(trace.input, theme, renderContext)
-      : renderGenericTraceCall(trace, title, theme, options.expanded);
-  } catch {
-    call = renderGenericTraceCall(trace, title, theme, options.expanded);
-  }
+  const call = renderTraceCall(programmatic, trace, title, theme, renderContext);
   const components = [orderedTraceCall(call, title, order, theme)];
-  let customResultRendered = false;
-  if (renderedTrace.result && programmatic?.renderResult) {
-    try {
-      components.push(
-        programmatic.renderResult(
-          renderedTrace.result,
-          { expanded: options.expanded, isPartial: trace.status === "running" },
-          theme,
-          renderContext,
-        ),
-      );
-      customResultRendered = true;
-    } catch {}
-  }
-  if (renderedTrace.result && !customResultRendered) {
-    components.push(
-      renderGenericTraceResult(renderedTrace, theme, options.expanded || options.isPartial),
-    );
-  }
+  const result = renderTraceResult(programmatic, renderedTrace, theme, renderContext, {
+    expanded: options.expanded,
+    isPartial: trace.status === "running",
+  });
+  if (result) components.push(result);
   if (trace.status === "error" && trace.error) {
     components.push(new Text(theme.fg("error", trace.error), 4, 0));
   }
   return components;
+}
+
+function renderTraceCall(
+  programmatic: ProgrammaticCodeModeToolDefinition | undefined,
+  trace: RuntimeToolTrace,
+  title: string,
+  theme: Theme,
+  renderContext: CodeModeNestedRenderContext & { expanded: boolean },
+): Component {
+  try {
+    if (programmatic?.renderCall) return programmatic.renderCall(trace.input, theme, renderContext);
+  } catch {}
+  return renderGenericTraceCall(trace, title, theme, renderContext.expanded);
+}
+
+function renderTraceResult(
+  programmatic: ProgrammaticCodeModeToolDefinition | undefined,
+  renderedTrace: RuntimeToolTrace,
+  theme: Theme,
+  renderContext: CodeModeNestedRenderContext,
+  resultOptions: { expanded: boolean; isPartial: boolean },
+): Component | undefined {
+  if (!renderedTrace.result) return undefined;
+  try {
+    if (programmatic?.renderResult)
+      return programmatic.renderResult(renderedTrace.result, resultOptions, theme, renderContext);
+  } catch {}
+  return renderGenericTraceResult(renderedTrace, theme, true);
 }
 
 function renderCollapsedTraceCall(
@@ -138,17 +153,18 @@ function renderCollapsedTraceCall(
 
 function shortExecDescription(trace: RuntimeToolTrace): string | undefined {
   if (trace.name !== "exec_command" || !isObjectValue(trace.input)) return undefined;
-  const description = trace.input["description"];
+  const description = trace.input.description;
   return displayDescription(isStringValue(description) ? description : undefined);
+}
+
+function applyPatchInputText(input: BoundaryValue): string | undefined {
+  if (isStringValue(input)) return input;
+  return isObjectValue(input) && isStringValue(input.patch) ? input.patch : undefined;
 }
 
 function shortApplyPatchTarget(trace: RuntimeToolTrace, cwd: string): string | undefined {
   if (trace.name !== "apply_patch") return undefined;
-  const patch = isStringValue(trace.input)
-    ? trace.input
-    : isObjectValue(trace.input) && isStringValue(trace.input["patch"])
-      ? trace.input["patch"]
-      : undefined;
+  const patch = applyPatchInputText(trace.input);
   if (!patch) return undefined;
   try {
     const targets = parsePatchActions({ text: patch }).map((action) =>
@@ -229,7 +245,7 @@ function renderGenericTraceCall(
 }
 
 function traceInputText(input: BoundaryValue, expanded: boolean): string {
-  const command = isObjectValue(input) && isStringValue(input["cmd"]) ? input["cmd"] : undefined;
+  const command = isObjectValue(input) && isStringValue(input.cmd) ? input.cmd : undefined;
   const text = command ?? (isStringValue(input) ? input : safeRenderString(input));
   if (expanded) return text;
   const compact = text.replace(/\s+/g, " ").trim();
@@ -263,7 +279,9 @@ function isProgrammaticTool(
 
 function safeRenderString(value: BoundaryValue): string {
   try {
-    return JSON.stringify(value) ?? String(value ?? "");
+    const json = stringifyJson(value);
+    if (json !== undefined) return json;
+    return isFunctionValue(value) || isSymbolValue(value) ? String(value) : "";
   } catch {
     return "[unavailable input]";
   }

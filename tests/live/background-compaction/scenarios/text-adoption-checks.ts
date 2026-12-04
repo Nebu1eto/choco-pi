@@ -100,7 +100,7 @@ function suffixObservations(host: Host): Observation[] {
 function candidateCutIndex(host: Host): number {
   const branch = host.manager.getBranch();
   const entry = branch.find((item) => item.type === "custom" && isCandidateRecord(item.data));
-  if (!entry || entry.type !== "custom" || !isCandidateRecord(entry.data)) return -1;
+  if (entry?.type !== "custom" || !isCandidateRecord(entry.data)) return -1;
   const cutEntryId = entry.data.identity.cutEntryId;
   const cut = branch.findIndex((item) => item.id === cutEntryId);
   if (cut < 0) throw new Error("Candidate cut absent from actual branch");

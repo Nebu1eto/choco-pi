@@ -1,5 +1,6 @@
-import type { ProtocolDictionary } from "./runtime-values.ts";
-import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "./runtime-values.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
+import { isObjectRecord, type LspDictionaryValue } from "../clients/runtime-guards.ts";
 import { toSnakeCaseKeys } from "./output-keys.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -41,11 +42,6 @@ export type LspToolEnvelope = {
   metadata?: object;
 };
 
-type RangeLike = {
-  start?: { line?: unknown; character?: unknown };
-  end?: { line?: unknown; character?: unknown };
-};
-
 type ParsedTextPayload = {
   result?: unknown;
   notes: string[];
@@ -63,12 +59,11 @@ export type BuildLspNavigationEnvelopeOptions = {
   details?: object;
 };
 
-function asRecord<T>(value: T): ProtocolDictionary | undefined {
-  // SAFETY: The non-null object check establishes an indexable representation; consumers validate every field before use.
-  return isRuntimeObject(value) && value !== null ? (value as ProtocolDictionary) : undefined;
+function asRecord(value: HostValue): Record<string, LspDictionaryValue> | undefined {
+  return isObjectRecord(value) ? value : undefined;
 }
 
-function finiteNumber<T>(value: T): number | undefined {
+function finiteNumber(value: HostValue): number | undefined {
   return isRuntimeNumber(value) && Number.isFinite(value) ? value : undefined;
 }
 
@@ -92,110 +87,72 @@ export function lspStatusFromFailureKind(failureKind: string): LspToolStatus {
   return "error";
 }
 
-function lspToolLocationFromUriRange<TUri, TRange>(
-  uri: TUri,
-  range: TRange,
+function oneBasedPosition(position: HostValue): { line: number; character: number } | undefined {
+  const record = asRecord(position);
+  const line = finiteNumber(record?.line);
+  const character = finiteNumber(record?.character);
+  if (line === undefined || character === undefined) return undefined;
+  return { line: Math.floor(line) + 1, character: Math.floor(character) + 1 };
+}
+
+function oneBasedRange(range: HostValue): LspToolLocation["range"] | undefined {
+  const record = asRecord(range);
+  const start = oneBasedPosition(record?.start);
+  const end = oneBasedPosition(record?.end);
+  if (!start || !end) return undefined;
+  return { start, end };
+}
+
+function lspToolLocationFromUriRange(
+  uri: HostValue,
+  range: HostValue,
 ): LspToolLocation | undefined {
   if (!isRuntimeString(uri) || !uri.startsWith("file:")) return undefined;
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const rangeLike = asRecord(range) as RangeLike | undefined;
-  const startLine = finiteNumber(rangeLike?.start?.line);
-  const startCharacter = finiteNumber(rangeLike?.start?.character);
-  const endLine = finiteNumber(rangeLike?.end?.line);
-  const endCharacter = finiteNumber(rangeLike?.end?.character);
-  if (
-    startLine === undefined ||
-    startCharacter === undefined ||
-    endLine === undefined ||
-    endCharacter === undefined
-  ) {
-    return undefined;
-  }
+  const location = oneBasedRange(range);
+  if (!location) return undefined;
   try {
-    return {
-      uri,
-      filePath: fileURLToPath(uri),
-      range: {
-        start: {
-          line: Math.floor(startLine) + 1,
-          character: Math.floor(startCharacter) + 1,
-        },
-        end: {
-          line: Math.floor(endLine) + 1,
-          character: Math.floor(endCharacter) + 1,
-        },
-      },
-    };
+    return { uri, filePath: fileURLToPath(uri), range: location };
   } catch {
     return undefined;
   }
 }
 
-function lspToolLocationFromFileRange<TRange>(
+function lspToolLocationFromFileRange(
   filePath: string,
-  range: TRange,
+  range: HostValue,
 ): LspToolLocation | undefined {
   if (!filePath || filePath === "(workspace)") return undefined;
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const rangeLike = asRecord(range) as RangeLike | undefined;
-  const startLine = finiteNumber(rangeLike?.start?.line);
-  const startCharacter = finiteNumber(rangeLike?.start?.character);
-  const endLine = finiteNumber(rangeLike?.end?.line);
-  const endCharacter = finiteNumber(rangeLike?.end?.character);
-  if (
-    startLine === undefined ||
-    startCharacter === undefined ||
-    endLine === undefined ||
-    endCharacter === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    uri: pathToFileURL(filePath).href,
-    filePath,
-    range: {
-      start: {
-        line: Math.floor(startLine) + 1,
-        character: Math.floor(startCharacter) + 1,
-      },
-      end: {
-        line: Math.floor(endLine) + 1,
-        character: Math.floor(endCharacter) + 1,
-      },
-    },
-  };
+  const location = oneBasedRange(range);
+  if (!location) return undefined;
+  return { uri: pathToFileURL(filePath).href, filePath, range: location };
 }
 
-function pushToolLocation<TUri, TRange>(out: LspToolLocation[], uri: TUri, range: TRange): void {
+function pushToolLocation(out: LspToolLocation[], uri: HostValue, range: HostValue): void {
   const loc = lspToolLocationFromUriRange(uri, range);
   if (loc) out.push(loc);
 }
 
-function collectLocationSummaries<TResult>(result: TResult, filePath: string): LspToolLocation[] {
+function collectLocationSummaries(result: HostValue, filePath: string): LspToolLocation[] {
   const out: LspToolLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const record = asRecord(entry);
     if (!record) continue;
     pushToolLocation(out, record.uri, record.range);
     pushToolLocation(out, record.targetUri, record.targetSelectionRange ?? record.targetRange);
     if (!record.uri && !record.targetUri) {
       const local = lspToolLocationFromFileRange(filePath, record.range);
-      let alreadyIncluded = false;
-      for (const loc of out) {
-        if (loc.uri === local?.uri) {
-          alreadyIncluded = true;
-          break;
-        }
-      }
+      const alreadyIncluded = out.some((loc) => loc.uri === local?.uri);
       if (local && !alreadyIncluded) out.push(local);
     }
   }
   return out;
 }
 
-function collectWorkspaceSymbolLocationSummaries<TResult>(result: TResult): LspToolLocation[] {
+function collectWorkspaceSymbolLocationSummaries(result: HostValue): LspToolLocation[] {
   const out: LspToolLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const symbol = asRecord(entry);
     const location = asRecord(symbol?.location);
     if (!location) continue;
@@ -209,12 +166,13 @@ function collectWorkspaceSymbolLocationSummaries<TResult>(result: TResult): LspT
   return out;
 }
 
-function collectCallHierarchyLocationSummaries<TResult>(
-  result: TResult,
+function collectCallHierarchyLocationSummaries(
+  result: HostValue,
   operation: "incomingCalls" | "outgoingCalls",
 ): LspToolLocation[] {
   const out: LspToolLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const record = asRecord(entry);
     const item = asRecord(operation === "incomingCalls" ? record?.from : record?.to);
     pushToolLocation(out, item?.uri, item?.selectionRange ?? item?.range);
@@ -222,9 +180,9 @@ function collectCallHierarchyLocationSummaries<TResult>(
   return out;
 }
 
-export function collectLspToolLocationsForOperation<TResult>(
+export function collectLspToolLocationsForOperation(
   operation: string,
-  result: TResult,
+  result: HostValue,
   filePath: string,
 ): LspToolLocation[] {
   if (
@@ -288,6 +246,27 @@ function parseBalancedJsonPrefix(text: string): { value: unknown; rest: string }
   return undefined;
 }
 
+interface PayloadLineBuckets {
+  notes: string[];
+  hints: string[];
+  errors: string[];
+}
+
+function sortPayloadLines(
+  lines: string[],
+  buckets: PayloadLineBuckets,
+  recognizeLspErrors: boolean,
+): void {
+  for (const entry of lines) {
+    const line = entry.trim();
+    if (!line) continue;
+    if (/^Hint:/i.test(line)) buckets.hints.push(line.replace(/^Hint:\s*/i, ""));
+    else if (/^Note:/i.test(line)) buckets.notes.push(line.replace(/^Note:\s*/i, ""));
+    else if (recognizeLspErrors && /^LSP error:/i.test(line)) buckets.errors.push(line);
+    else buckets.notes.push(line);
+  }
+}
+
 export function parseLspNavigationTextPayload(text: string): ParsedTextPayload {
   const notes: string[] = [];
   const hints: string[] = [];
@@ -304,25 +283,13 @@ export function parseLspNavigationTextPayload(text: string): ParsedTextPayload {
     notes.push((lines.shift() ?? "").replace(/^Note:\s*/i, ""));
     jsonCandidate = lines.join("\n").trim();
   }
+  const buckets: PayloadLineBuckets = { notes, hints, errors };
   const parsed = parseBalancedJsonPrefix(jsonCandidate);
   if (parsed) {
-    for (const entry of parsed.rest.split(/\r?\n/)) {
-      const line = entry.trim();
-      if (!line) continue;
-      if (/^Hint:/i.test(line)) hints.push(line.replace(/^Hint:\s*/i, ""));
-      else if (/^Note:/i.test(line)) notes.push(line.replace(/^Note:\s*/i, ""));
-      else notes.push(line);
-    }
+    sortPayloadLines(parsed.rest.split(/\r?\n/), buckets, false);
     return { result: parsed.value, notes, hints, errors };
   }
-  for (const entry of lines) {
-    const line = entry.trim();
-    if (!line) continue;
-    if (/^Hint:/i.test(line)) hints.push(line.replace(/^Hint:\s*/i, ""));
-    else if (/^Note:/i.test(line)) notes.push(line.replace(/^Note:\s*/i, ""));
-    else if (/^LSP error:/i.test(line)) errors.push(line);
-    else notes.push(line);
-  }
+  sortPayloadLines(lines, buckets, true);
   return { notes, hints, errors };
 }
 

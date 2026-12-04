@@ -1,6 +1,6 @@
 import { arr, compile, obj, str, unknown } from "@earendil-works/pi-schema";
 import { isString } from "@choco-pi/code-mode/value-guards";
-import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
+import { isJsonObject, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 
 const responsesLiteCompatibleBodyValidator = compile(
@@ -41,6 +41,7 @@ import {
 } from "../providers/openai-codex/fast-mode-decision.ts";
 import { withoutCodexAccessPrograms } from "../providers/openai-codex/daybreak-decision.ts";
 import { isOpenAISubscriptionSignInModel } from "./openai-sign-in.ts";
+import { contextModel } from "../context-model.ts";
 
 function prepareCodexProviderRequest(
   payload: BoundaryValue,
@@ -52,12 +53,13 @@ function prepareCodexProviderRequest(
   if (!isAdapterRuntime(plan) || (!plan.effectiveOpenAICodex && !isResponsesContext(ctx))) {
     return undefined;
   }
-  const model = ctx.model;
+  const model = contextModel(ctx);
   if (!model) return undefined;
   const fastModeDecision = snapshotCodexFastModeDecision(
     ctx.sessionManager.getSessionId(),
     model,
-    state.config.openai.fast === true,
+
+    state.config.openai.fast,
     ctx.modelRegistry,
   );
   return {
@@ -105,7 +107,7 @@ export async function prepareCanonicalAliasEndpoint(
   ctx: ExtensionContext,
   state: AdapterState,
 ): Promise<boolean> {
-  const model = ctx.model;
+  const model = contextModel(ctx);
   if (!model || !isCanonicalCodexAliasModel(model)) {
     state.canonicalAliasEndpoint = undefined;
     return true;
@@ -246,14 +248,13 @@ function isRecord(value: BoundaryValue): value is JsonObject {
 }
 
 function providerSystemPrompt(payload: JsonObject): string | undefined {
-  if (isString(payload["instructions"])) return payload["instructions"];
-  if (!Array.isArray(payload["input"])) return undefined;
-  for (const item of payload["input"]) {
-    if (!isRecord(item) || item["role"] !== "developer" || !Array.isArray(item["content"]))
-      continue;
-    const text = item["content"]
-      .filter((part) => isRecord(part) && part["type"] === "input_text")
-      .map((part) => (isRecord(part) ? part["text"] : undefined))
+  if (isString(payload.instructions)) return payload.instructions;
+  if (!isBoundaryArray(payload.input)) return undefined;
+  for (const item of payload.input) {
+    if (!isRecord(item) || item.role !== "developer" || !isBoundaryArray(item.content)) continue;
+    const text = item.content
+      .filter((part) => isRecord(part) && part.type === "input_text")
+      .map((part) => (isRecord(part) ? part.text : undefined))
       .filter((part): part is string => isString(part))
       .join("\n");
     if (text !== "") return text;

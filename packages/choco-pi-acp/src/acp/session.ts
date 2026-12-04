@@ -8,11 +8,16 @@ import type {
   SessionUpdate,
   ContentBlock,
   ToolCallContent,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import type { PiRpcProcessLike, PiRpcExit, PiRpcEvent } from "../pi-rpc/process.ts";
 import { type FileSlashCommand, expandSlashCommand } from "./slash-commands.ts";
-import { ToolPresentationTracker } from "../translate/tool-presentation.ts";
+import {
+  type EditorToolPresentation,
+  ToolPresentationTracker,
+  type ToolPresentationResult,
+} from "../translate/tool-presentation.ts";
 import { TextBoundary } from "./text-boundary.ts";
+import { promiseFrom } from "../boundary.ts";
 import {
   type PendingExtensionUi,
   BoundedRequestIdTombstones,
@@ -23,6 +28,13 @@ import type {
   PiAssistantToolCall,
   PiAssistantMessageEvent,
   PiAutoRetryStartEvent,
+  PiExtensionUiRequestEvent,
+  PiLifecycleEvent,
+  PiToolArguments,
+  PiToolExecutionEndEvent,
+  PiToolExecutionStartEvent,
+  PiToolExecutionUpdateEvent,
+  PiToolResult,
 } from "../pi-rpc/protocol.ts";
 import {
   type BashToolCallParams,
@@ -92,12 +104,12 @@ export class PiAcpSession {
   private pendingTurn: PendingTurn | null = null;
   private readonly turnQueue: QueuedTurn[] = [];
   private turnQueueClosedError: Error | null = null;
-  private currentToolCalls = new Map<string, "pending" | "in_progress">();
+  private readonly currentToolCalls = new Map<string, "pending" | "in_progress">();
 
-  private fileSnapshots = new Map<string, { path: string; oldText: string | null }>();
-  private fileMutationToolCallIds = new Set<string>();
-  private bashToolCallIds = new Set<string>();
-  private bashOutputSnapshots = new Map<string, string>();
+  private readonly fileSnapshots = new Map<string, { path: string; oldText: string | null }>();
+  private readonly fileMutationToolCallIds = new Set<string>();
+  private readonly bashToolCallIds = new Set<string>();
+  private readonly bashOutputSnapshots = new Map<string, string>();
   private readonly toolPresentations = new ToolPresentationTracker();
 
   private lastEmit: Promise<void> = Promise.resolve();
@@ -144,11 +156,18 @@ export class PiAcpSession {
       settledExtensionUi: this.settledExtensionUi,
       isActive: () => this.extensionUiActive,
       generation: () => this.extensionUiGeneration,
-      emit: (update) => this.emit(update),
+      emit: (update) => {
+        this.emit(update);
+      },
     });
 
-    this.proc.onEvent((ev) => this.handlePiEvent(ev));
-    this.unsubscribeProcExit = this.proc.onExit?.((exit) => this.handlePiExit(exit)) ?? (() => {});
+    this.proc.onEvent((ev) => {
+      this.handlePiEvent(ev);
+    });
+    this.unsubscribeProcExit =
+      this.proc.onExit?.((exit) => {
+        this.handlePiExit(exit);
+      }) ?? (() => {});
     this.armIdleTimer();
   }
 
@@ -296,14 +315,20 @@ export class PiAcpSession {
     const sessionId = this.sessionId;
     const prepared = this.textBoundary.apply(update);
     const delivery = this.lastEmit.then(() => {
-      if (drain.abandoned) return;
+      if (drain.abandoned) return undefined;
       return conn.sessionUpdate({ sessionId, update: prepared });
     });
     this.lastEmit = delivery.catch(() => {});
     await delivery;
   }
 
-  async closeExtensionUi(): Promise<void> {
+  closeExtensionUi(): Promise<void> {
+    return promiseFrom(() => {
+      this.closeExtensionUiNow();
+    });
+  }
+
+  private closeExtensionUiNow(): void {
     this.cancelIdleTimer();
     if (!this.extensionUiActive) return;
     this.extensionUiActive = false;
@@ -329,7 +354,7 @@ export class PiAcpSession {
     const prepared = this.textBoundary.apply(update, source);
     this.lastEmit = this.lastEmit
       .then(() => {
-        if (drain.abandoned) return;
+        if (drain.abandoned) return undefined;
         return conn.sessionUpdate({ sessionId, update: prepared });
       })
       .catch(() => {});
@@ -421,7 +446,9 @@ export class PiAcpSession {
       drain.abandoned = true;
       drain.release.resolve();
     }, PI_EXIT_EMIT_DRAIN_MS);
-    void emits.then(() => clearTimeout(timer));
+    void emits.then(() => {
+      clearTimeout(timer);
+    });
     this.settlePendingTurn(settlement, { queuedSettlement: settlement });
     void this.closeExtensionUi();
   }
@@ -452,10 +479,10 @@ export class PiAcpSession {
         const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
         this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
       },
-      (err) => {
+      (cause: unknown) => {
         acknowledge();
         if (!ownsTurn()) return;
-        const authErr = maybeAuthRequiredError(err);
+        const authErr = maybeAuthRequiredError(cause);
         let settlement: TurnSettlement;
         if (authErr) {
           settlement = { type: "reject", error: authErr };
@@ -561,317 +588,380 @@ export class PiAcpSession {
   }
 
   private handlePiEvent(ev: PiRpcEvent): void {
+    if (isToolExecutionEvent(ev)) {
+      this.handleToolExecutionEvent(ev);
+      return;
+    }
+    if (isLifecycleEvent(ev)) {
+      this.handleLifecycleEvent(ev);
+      return;
+    }
     switch (ev.type) {
-      case "message_update": {
+      case "message_update":
         this.handleAssistantMessageEvent(ev.assistantMessageEvent);
-        break;
-      }
-
-      case "tool_execution_start": {
-        const toolCallId = ev.toolCallId ?? crypto.randomUUID();
-        const toolName = ev.toolName ?? "tool";
-        const args = ev.args;
-        const normalized = this.toolPresentations.start({
-          toolCallId,
-          toolName,
-          args,
-          cwd: this.cwd,
-        });
-        let line: number | undefined;
-
-        if (isBashTool(toolName)) {
-          const locations =
-            normalized.presentation.locations ?? toToolCallLocations(args, this.cwd);
-          const existingStatus = this.currentToolCalls.get(toolCallId);
-          this.currentToolCalls.set(toolCallId, "in_progress");
-          this.emitBashToolCall({
-            sessionUpdate: existingStatus ? "tool_call_update" : "tool_call",
-            toolCallId,
-            toolName,
-            args,
-            status: "in_progress",
-            locations,
-            includeTerminal: !existingStatus,
-            presentation: normalized.presentation,
-          });
-          break;
-        }
-
-        const isFileMutation = toolName === "edit" || toolName === "write";
-        let snapshotOldText: string | null | undefined;
-        if (isFileMutation) {
-          this.fileMutationToolCallIds.add(toolCallId);
-          const p = getToolPath(args);
-          if (p) {
-            try {
-              const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p);
-              snapshotOldText = readFileSync(abs, "utf8");
-              this.fileSnapshots.set(toolCallId, { path: p, oldText: snapshotOldText });
-
-              if (toolName === "edit") {
-                for (const needle of getEditOldTexts(args)) {
-                  line = findUniqueLineNumber(snapshotOldText, needle);
-                  if (line !== undefined) break;
-                }
-              }
-            } catch {
-              snapshotOldText = null;
-              this.fileSnapshots.set(toolCallId, { path: p, oldText: null });
-            }
-          }
-        }
-
-        const locations =
-          line === undefined
-            ? (normalized.presentation.locations ?? toToolCallLocations(args, this.cwd))
-            : toToolCallLocations(args, this.cwd, line);
-        const boundedInput = boundedToolRawInput(args);
-
-        const alreadySurfaced = this.currentToolCalls.has(toolCallId);
-        this.currentToolCalls.set(toolCallId, "in_progress");
-        if (alreadySurfaced) {
-          this.emit({
-            sessionUpdate: "tool_call_update",
-            toolCallId,
-            status: "in_progress",
-            locations,
-            rawInput: boundedInput.rawInput,
-            _meta: toolCallMeta(normalized.presentation, boundedInput),
-          });
-        } else {
-          this.emit({
-            sessionUpdate: "tool_call",
-            toolCallId,
-            title: normalized.presentation.title ?? toolName,
-            kind: toToolKind(toolName),
-            status: "in_progress",
-            locations,
-            rawInput: boundedInput.rawInput,
-            _meta: toolCallMeta(normalized.presentation, boundedInput),
-          });
-        }
-
-        break;
-      }
-
-      case "tool_execution_update": {
-        const toolCallId = ev.toolCallId ?? "";
-        if (!toolCallId) break;
-
-        const partial = ev.partialResult;
-        let normalized = this.toolPresentations.update({ toolCallId, result: partial });
-        if (!normalized && this.toolPresentations.isTerminal(toolCallId)) break;
-        if (normalized?.text === undefined) {
-          normalized =
-            this.toolPresentations.update({
-              toolCallId,
-              result: toolResultToText(partial),
-            }) ?? normalized;
-        }
-        if (this.bashToolCallIds.has(toolCallId)) {
-          this.emitBashOutputUpdate({
-            toolCallId,
-            status: "in_progress",
-            result: partial,
-            textOverride: normalized?.text,
-            presentation: normalized?.presentation,
-          });
-          break;
-        }
-
-        const isFileMutation = this.fileMutationToolCallIds.has(toolCallId);
-        const text = isFileMutation ? "" : (normalized?.text ?? toolResultToText(partial));
-
-        const update: ToolCallUpdateNotification = {
-          sessionUpdate: "tool_call_update",
-          toolCallId,
-          status: "in_progress",
-          content: text
-            ? ([{ type: "content", content: { type: "text", text } }] satisfies ToolCallContent[])
-            : undefined,
-          _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
-        };
-        if (!isFileMutation) update.rawOutput = partial;
-        this.emit(update);
-        break;
-      }
-
-      case "tool_execution_end": {
-        const toolCallId = ev.toolCallId ?? "";
-        if (!toolCallId) break;
-
-        const result = ev.result;
-        const isError = ev.isError ?? false;
-        if (this.toolPresentations.isTerminal(toolCallId)) break;
-        this.toolPresentations.update({ toolCallId, result: toolResultToText(result) });
-        const normalized = this.toolPresentations.end({ toolCallId, result, isError });
-        const presentationDiffs = isError
-          ? undefined
-          : normalized?.presentation.diffs?.slice(0, 256);
-        if (presentationDiffs?.length) {
-          this.emit({
-            sessionUpdate: "tool_call_update",
-            toolCallId,
-            status: "completed",
-            content: presentationDiffs.map(({ path, oldText, newText }) => ({
-              type: "diff" as const,
-              path,
-              oldText,
-              newText,
-            })),
-            locations: normalized?.presentation.locations,
-            _meta: { editorToolPresentation: normalized?.presentation },
-          });
-          this.cleanupToolCall(toolCallId);
-          break;
-        }
-        if (this.bashToolCallIds.has(toolCallId)) {
-          if (normalized?.presentation.terminal) {
-            normalized.presentation.terminal.exitCode = bashExitCode(result, isError);
-          }
-          this.emitBashOutputUpdate({
-            toolCallId,
-            status: isError ? "failed" : "completed",
-            result,
-            textOverride: normalized?.text,
-            isError,
-            presentation: normalized?.presentation,
-            locations: normalized?.presentation.locations,
-          });
-          this.cleanupToolCall(toolCallId);
-          break;
-        }
-
-        const text = toolResultToText(result);
-
-        const snapshot = this.fileSnapshots.get(toolCallId);
-        let content: ToolCallContent[] | undefined;
-        let hasStructuredDiff = false;
-
-        if (!isError && snapshot) {
-          try {
-            const abs = isAbsolute(snapshot.path)
-              ? snapshot.path
-              : resolvePath(this.cwd, snapshot.path);
-            const newText = readFileSync(abs, "utf8");
-            if (snapshot.oldText === null || newText !== snapshot.oldText) {
-              hasStructuredDiff = true;
-              content = [
-                {
-                  type: "diff",
-                  path: snapshot.path,
-                  oldText: snapshot.oldText,
-                  newText,
-                },
-              ];
-            }
-          } catch {}
-        }
-
-        if (!content && !hasStructuredDiff && text) {
-          content = [
-            { type: "content", content: { type: "text", text } },
-          ] satisfies ToolCallContent[];
-        }
-
-        const update: ToolCallUpdateNotification = {
-          sessionUpdate: "tool_call_update",
-          toolCallId,
-          status: isError ? "failed" : "completed",
-          content,
-          locations: normalized?.presentation.locations,
-          _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
-        };
-        if (!hasStructuredDiff) update.rawOutput = result;
-        this.emit(update);
-
-        this.cleanupToolCall(toolCallId);
-        break;
-      }
-
-      case "extension_ui_request": {
-        const taskState = this.extensionUiTaskState;
-        const task = this.extensionUi.handleExtensionUiRequest(ev);
-        taskState.active += 1;
-        void task.then(
-          () => {
-            taskState.active -= 1;
-          },
-          () => {
-            taskState.active -= 1;
-          },
-        );
-        break;
-      }
-
-      case "auto_retry_start": {
-        this.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: formatAutoRetryMessage(ev) } satisfies ContentBlock,
-        });
-        break;
-      }
-
-      case "auto_retry_end": {
-        this.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "Retry finished, resuming." } satisfies ContentBlock,
-        });
-        break;
-      }
-
-      case "auto_compaction_start": {
-        this.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: "Context nearing limit, running automatic compaction...",
-          } satisfies ContentBlock,
-        });
-        break;
-      }
-
-      case "auto_compaction_end": {
-        this.emit({
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: "Automatic compaction finished; context was summarized to continue the session.",
-          } satisfies ContentBlock,
-        });
-        break;
-      }
-
-      case "agent_start": {
-        break;
-      }
-
-      case "turn_end": {
-        break;
-      }
-
-      case "agent_end": {
-        break;
-      }
-
-      case "agent_settled": {
-        if (this.pendingTurn && !this.pendingTurn.acknowledged) break;
-        const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
-        this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
-        break;
-      }
-
-      case "unknown_event": {
+        return;
+      case "extension_ui_request":
+        this.trackExtensionUiRequest(ev);
+        return;
+      case "auto_retry_start":
+        this.emitAgentNotice(formatAutoRetryMessage(ev));
+        return;
+      case "unknown_event":
         if (ev.eventType === "message_start" || ev.eventType === "message_end") {
           this.assistantMessageSeq += 1;
         }
-        break;
-      }
-
+        return;
+      case "agent_end":
+      case "response":
+        return;
       default:
-        break;
+        return;
     }
   }
+
+  private handleLifecycleEvent(ev: PiLifecycleEvent): void {
+    switch (ev.type) {
+      case "auto_retry_end":
+        this.emitAgentNotice("Retry finished, resuming.");
+        return;
+      case "auto_compaction_start":
+        this.emitAgentNotice("Context nearing limit, running automatic compaction...");
+        return;
+      case "auto_compaction_end":
+        this.emitAgentNotice(
+          "Automatic compaction finished; context was summarized to continue the session.",
+        );
+        return;
+      case "agent_settled":
+        this.handleAgentSettled();
+        return;
+      case "agent_start":
+      case "turn_end":
+        return;
+    }
+  }
+
+  private handleToolExecutionEvent(ev: ToolExecutionEvent): void {
+    switch (ev.type) {
+      case "tool_execution_start":
+        this.handleToolExecutionStart(ev);
+        return;
+      case "tool_execution_update":
+        this.handleToolExecutionUpdate(ev);
+        return;
+      case "tool_execution_end":
+        this.handleToolExecutionEnd(ev);
+        return;
+    }
+  }
+
+  private emitAgentNotice(text: string): void {
+    this.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text } satisfies ContentBlock,
+    });
+  }
+
+  private handleAgentSettled(): void {
+    if (this.pendingTurn && !this.pendingTurn.acknowledged) return;
+    const reason: StopReason = this.cancelRequested ? "cancelled" : "end_turn";
+    this.settlePendingTurn({ type: "resolve", reason }, { startNext: true });
+  }
+
+  private trackExtensionUiRequest(ev: PiExtensionUiRequestEvent): void {
+    const taskState = this.extensionUiTaskState;
+    const task = this.extensionUi.handleExtensionUiRequest(ev);
+    taskState.active += 1;
+    void task.then(
+      () => {
+        taskState.active -= 1;
+      },
+      () => {
+        taskState.active -= 1;
+      },
+    );
+  }
+
+  private handleToolExecutionStart(ev: PiToolExecutionStartEvent): void {
+    const toolCallId = ev.toolCallId ?? crypto.randomUUID();
+    const toolName = ev.toolName ?? "tool";
+    const args = ev.args;
+    const normalized = this.toolPresentations.start({
+      toolCallId,
+      toolName,
+      args,
+      cwd: this.cwd,
+    });
+    if (isBashTool(toolName)) {
+      this.startBashToolCall(toolCallId, toolName, args, normalized.presentation);
+      return;
+    }
+
+    const line =
+      toolName === "edit" || toolName === "write"
+        ? this.snapshotFileMutation(toolCallId, toolName, args)
+        : undefined;
+    const locations =
+      line === undefined
+        ? (normalized.presentation.locations ?? toToolCallLocations(args, this.cwd))
+        : toToolCallLocations(args, this.cwd, line);
+    this.emitToolCallStart(toolCallId, toolName, args, locations, normalized.presentation);
+  }
+
+  private startBashToolCall(
+    toolCallId: string,
+    toolName: string,
+    args: PiToolArguments | undefined,
+    presentation: EditorToolPresentation,
+  ): void {
+    const locations = presentation.locations ?? toToolCallLocations(args, this.cwd);
+    const existingStatus = this.currentToolCalls.get(toolCallId);
+    this.currentToolCalls.set(toolCallId, "in_progress");
+    this.emitBashToolCall({
+      sessionUpdate: existingStatus ? "tool_call_update" : "tool_call",
+      toolCallId,
+      toolName,
+      args,
+      status: "in_progress",
+      locations,
+      includeTerminal: !existingStatus,
+      presentation,
+    });
+  }
+
+  private snapshotFileMutation(
+    toolCallId: string,
+    toolName: string,
+    args: PiToolArguments | undefined,
+  ): number | undefined {
+    this.fileMutationToolCallIds.add(toolCallId);
+    const p = getToolPath(args);
+    if (!p) return undefined;
+    try {
+      const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p);
+      const oldText = readFileSync(abs, "utf8");
+      this.fileSnapshots.set(toolCallId, { path: p, oldText });
+      return toolName === "edit" ? firstUniqueEditLine(oldText, args) : undefined;
+    } catch {
+      this.fileSnapshots.set(toolCallId, { path: p, oldText: null });
+      return undefined;
+    }
+  }
+
+  private emitToolCallStart(
+    toolCallId: string,
+    toolName: string,
+    args: PiToolArguments | undefined,
+    locations: ReturnType<typeof toToolCallLocations>,
+    presentation: EditorToolPresentation,
+  ): void {
+    const boundedInput = boundedToolRawInput(args);
+    const alreadySurfaced = this.currentToolCalls.has(toolCallId);
+    this.currentToolCalls.set(toolCallId, "in_progress");
+    if (alreadySurfaced) {
+      this.emit({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "in_progress",
+        locations,
+        rawInput: boundedInput.rawInput,
+        _meta: toolCallMeta(presentation, boundedInput),
+      });
+      return;
+    }
+    this.emit({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: presentation.title ?? toolName,
+      kind: toToolKind(toolName),
+      status: "in_progress",
+      locations,
+      rawInput: boundedInput.rawInput,
+      _meta: toolCallMeta(presentation, boundedInput),
+    });
+  }
+
+  private handleToolExecutionUpdate(ev: PiToolExecutionUpdateEvent): void {
+    const toolCallId = ev.toolCallId ?? "";
+    if (!toolCallId) return;
+
+    const partial = ev.partialResult;
+    let normalized = this.toolPresentations.update({ toolCallId, result: partial });
+    if (!normalized && this.toolPresentations.isTerminal(toolCallId)) return;
+    if (normalized?.text === undefined) {
+      normalized =
+        this.toolPresentations.update({
+          toolCallId,
+          result: toolResultToText(partial),
+        }) ?? normalized;
+    }
+    if (this.bashToolCallIds.has(toolCallId)) {
+      this.emitBashOutputUpdate({
+        toolCallId,
+        status: "in_progress",
+        result: partial,
+        textOverride: normalized?.text,
+        presentation: normalized?.presentation,
+      });
+      return;
+    }
+    this.emitToolProgress(toolCallId, partial, normalized);
+  }
+
+  private emitToolProgress(
+    toolCallId: string,
+    partial: PiToolResult | undefined,
+    normalized: ToolPresentationResult | undefined,
+  ): void {
+    const isFileMutation = this.fileMutationToolCallIds.has(toolCallId);
+    const text = isFileMutation ? "" : (normalized?.text ?? toolResultToText(partial));
+    const update: ToolCallUpdateNotification = {
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status: "in_progress",
+      content: text
+        ? ([{ type: "content", content: { type: "text", text } }] satisfies ToolCallContent[])
+        : undefined,
+      _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
+    };
+    if (!isFileMutation) update.rawOutput = partial;
+    this.emit(update);
+  }
+
+  private handleToolExecutionEnd(ev: PiToolExecutionEndEvent): void {
+    const toolCallId = ev.toolCallId ?? "";
+    if (!toolCallId) return;
+
+    const result = ev.result;
+    const isError = ev.isError ?? false;
+    if (this.toolPresentations.isTerminal(toolCallId)) return;
+    this.toolPresentations.update({ toolCallId, result: toolResultToText(result) });
+    const normalized = this.toolPresentations.end({ toolCallId, result, isError });
+    this.emitToolEnd(toolCallId, result, isError, normalized);
+    this.cleanupToolCall(toolCallId);
+  }
+
+  private emitToolEnd(
+    toolCallId: string,
+    result: PiToolResult | undefined,
+    isError: boolean,
+    normalized: ToolPresentationResult | undefined,
+  ): void {
+    const presentationDiffs = isError ? undefined : normalized?.presentation.diffs?.slice(0, 256);
+    if (presentationDiffs?.length) {
+      this.emit({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "completed",
+        content: presentationDiffs.map(({ path, oldText, newText }) => ({
+          type: "diff" as const,
+          path,
+          oldText,
+          newText,
+        })),
+        locations: normalized?.presentation.locations,
+        _meta: { editorToolPresentation: normalized?.presentation },
+      });
+      return;
+    }
+    if (this.bashToolCallIds.has(toolCallId)) {
+      this.finishBashToolCall(toolCallId, result, isError, normalized);
+      return;
+    }
+    this.emitToolResult(toolCallId, result, isError, normalized);
+  }
+
+  private finishBashToolCall(
+    toolCallId: string,
+    result: PiToolResult | undefined,
+    isError: boolean,
+    normalized: ToolPresentationResult | undefined,
+  ): void {
+    if (normalized?.presentation.terminal) {
+      normalized.presentation.terminal.exitCode = bashExitCode(result, isError);
+    }
+    this.emitBashOutputUpdate({
+      toolCallId,
+      status: isError ? "failed" : "completed",
+      result,
+      textOverride: normalized?.text,
+      isError,
+      presentation: normalized?.presentation,
+      locations: normalized?.presentation.locations,
+    });
+  }
+
+  private emitToolResult(
+    toolCallId: string,
+    result: PiToolResult | undefined,
+    isError: boolean,
+    normalized: ToolPresentationResult | undefined,
+  ): void {
+    const text = toolResultToText(result);
+    const diff = isError ? undefined : this.realizedFileDiff(toolCallId);
+    const content =
+      diff ??
+      (text
+        ? ([{ type: "content", content: { type: "text", text } }] satisfies ToolCallContent[])
+        : undefined);
+    const update: ToolCallUpdateNotification = {
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status: isError ? "failed" : "completed",
+      content,
+      locations: normalized?.presentation.locations,
+      _meta: normalized ? { editorToolPresentation: normalized.presentation } : undefined,
+    };
+    if (!diff) update.rawOutput = result;
+    this.emit(update);
+  }
+
+  private realizedFileDiff(toolCallId: string): ToolCallContent[] | undefined {
+    const snapshot = this.fileSnapshots.get(toolCallId);
+    if (!snapshot) return undefined;
+    try {
+      const abs = isAbsolute(snapshot.path) ? snapshot.path : resolvePath(this.cwd, snapshot.path);
+      const newText = readFileSync(abs, "utf8");
+      if (snapshot.oldText !== null && newText === snapshot.oldText) return undefined;
+      return [{ type: "diff", path: snapshot.path, oldText: snapshot.oldText, newText }];
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+type ToolExecutionEvent =
+  | PiToolExecutionStartEvent
+  | PiToolExecutionUpdateEvent
+  | PiToolExecutionEndEvent;
+
+function isToolExecutionEvent(ev: PiRpcEvent): ev is ToolExecutionEvent {
+  return (
+    ev.type === "tool_execution_start" ||
+    ev.type === "tool_execution_update" ||
+    ev.type === "tool_execution_end"
+  );
+}
+
+const LIFECYCLE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "auto_retry_end",
+  "auto_compaction_start",
+  "auto_compaction_end",
+  "agent_start",
+  "turn_end",
+  "agent_settled",
+]);
+
+function isLifecycleEvent(ev: PiRpcEvent): ev is PiLifecycleEvent {
+  return LIFECYCLE_EVENT_TYPES.has(ev.type);
+}
+
+function firstUniqueEditLine(text: string, args: PiToolArguments | undefined): number | undefined {
+  for (const needle of getEditOldTexts(args)) {
+    const line = findUniqueLineNumber(text, needle);
+    if (line !== undefined) return line;
+  }
+  return undefined;
 }
 
 function formatAutoRetryMessage(ev: PiAutoRetryStartEvent): string {

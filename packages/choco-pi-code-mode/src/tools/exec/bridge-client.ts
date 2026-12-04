@@ -80,8 +80,8 @@ function appendBoundedText(current: string, next: string): string {
 
 export function formatExecBridgeExitError(
   stderr: string,
-  code?: number | null | undefined,
-  signal?: NodeJS.Signals | null | undefined,
+  code?: number | null,
+  signal?: NodeJS.Signals | null,
 ): string {
   const detail = stderr.trim();
   let status: string | undefined;
@@ -173,11 +173,15 @@ class BridgeConnection {
 
   constructor(binary: string, onClose: (connection: BridgeConnection) => void) {
     this.child = spawn(binary, [], { stdio: "pipe", env: process.env });
-    this.child.stdout.on("data", (data: Buffer) => this.#router.push(data));
+    this.child.stdout.on("data", (data: Buffer) => {
+      this.#router.push(data);
+    });
     this.child.stderr.on("data", (data: Buffer) => {
       this.#stderr = appendBoundedText(this.#stderr, this.#stderrDecoder.write(data));
     });
-    this.child.stdin.on("error", (error: Error) => this.#router.rejectAll(this.#writeError(error)));
+    this.child.stdin.on("error", (error: Error) => {
+      this.#router.rejectAll(this.#writeError(error));
+    });
     this.child.on("close", (code, signal) => {
       this.#router.close();
       this.#stderr = appendBoundedText(this.#stderr, this.#stderrDecoder.end());
@@ -188,11 +192,11 @@ class BridgeConnection {
       this.#stderr = "";
       onClose(this);
     });
-    this.child.on("error", (error) =>
+    this.child.on("error", (error) => {
       this.#router.rejectAll(
         new Error(formatNativeBinaryError("exec_bridge", error, { binaryPath: binary })),
-      ),
-    );
+      );
+    });
   }
 
   get exited(): boolean {
@@ -398,7 +402,9 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
   return Promise.race([
     promise,
     new Promise<never>((_resolve, reject) => {
-      timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+      timeout = setTimeout(() => {
+        reject(new Error(message));
+      }, timeoutMs);
     }),
   ]).finally(() => {
     if (timeout) clearTimeout(timeout);
@@ -411,7 +417,11 @@ function waitForBridgeClose(
 ): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return withTimeout(
-    new Promise<void>((resolve) => child.once("close", () => resolve())),
+    new Promise<void>((resolve) =>
+      child.once("close", () => {
+        resolve();
+      }),
+    ),
     timeoutMs,
     "exec_bridge did not exit after shutdown",
   );

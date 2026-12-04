@@ -1,4 +1,15 @@
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+  arr,
+  compile,
+  nullable,
+  obj,
+  oneOf,
+  opt,
+  str,
+  type Static,
+} from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { findNearestContaining } from "../../path-utils.ts";
 import { RustClient } from "../../rust-client.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
@@ -7,7 +18,9 @@ import { getLazyInstallAttempt, tryLazyInstall } from "./utils/lazy-installer.ts
 import { describeInstallAttempt, logAvailabilityDecision } from "./utils/availability-policy.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { PRIORITY } from "../priorities.ts";
+import { nonEmpty, nonZero } from "../utils/falsy-fallback.ts";
 import { createCwdCachedProbe } from "./utils/runner-helpers.ts";
+import { semanticFromDiagnostics } from "./utils/runner-result.ts";
 
 const rustClient = new RustClient();
 
@@ -105,7 +118,7 @@ const rustClippyRunner: RunnerDefinition = {
     return {
       status: hasErrors ? "failed" : "succeeded",
       diagnostics,
-      semantic: hasErrors ? "blocking" : diagnostics.length > 0 ? "warning" : "none",
+      semantic: semanticFromDiagnostics(hasErrors, diagnostics.length),
     };
   },
 };
@@ -115,30 +128,98 @@ function findCargoToml(filePath: string): string | undefined {
   return dir ? join(dir, "Cargo.toml") : undefined;
 }
 
-interface ClippySpan {
-  file?: string;
-  file_name?: string;
-  line_start?: number;
-  column_start?: number;
-  suggested_replacement?: string;
-  suggestion_applicability?:
-    | "MachineApplicable"
-    | "MaybeIncorrect"
-    | "HasPlaceholders"
-    | "Unspecified";
-}
+const ClippySpanSchema = obj(
+  {
+    file: opt(str()),
+    file_name: opt(str()),
+    line_start: opt(finiteNum()),
+    column_start: opt(finiteNum()),
+    suggested_replacement: opt(nullable(str())),
+    suggestion_applicability: opt(
+      nullable(oneOf(["MachineApplicable", "MaybeIncorrect", "HasPlaceholders", "Unspecified"])),
+    ),
+  },
+  { open: true },
+);
 
-interface ClippyMessage {
-  code?: { code?: string };
-  message?: string;
-  level?: string;
-  spans?: ClippySpan[];
-}
+const ClippyCompilerMessageSchema = obj(
+  {
+    reason: str(),
+    message: opt(
+      nullable(
+        obj(
+          {
+            code: opt(nullable(obj({ code: opt(str()) }, { open: true }))),
+            message: opt(str()),
+            level: opt(str()),
+            spans: opt(arr(ClippySpanSchema)),
+          },
+          { open: true },
+        ),
+      ),
+    ),
+  },
+  { open: true },
+);
+const isClippyCompilerMessage = compile(ClippyCompilerMessageSchema).check;
+
+type ClippySpan = Static<typeof ClippySpanSchema>;
 
 function findMachineApplicableSpan(spans: ClippySpan[]): ClippySpan | undefined {
   return spans.find(
     (s) =>
       s.suggested_replacement !== undefined && s.suggestion_applicability === "MachineApplicable",
+  );
+}
+
+type ClippyMessage = NonNullable<Static<typeof ClippyCompilerMessageSchema>["message"]>;
+
+function resolveClippyFilePath(span: ClippySpan, fallbackPath: string, cargoDir?: string): string {
+  const rawFile = nonEmpty(span.file) ?? span.file_name;
+  if (!rawFile) return fallbackPath;
+  return cargoDir && !isAbsolute(rawFile) ? resolve(cargoDir, rawFile) : rawFile;
+}
+
+function clippyDiagnostic(
+  message: ClippyMessage,
+  span: ClippySpan,
+  filePath: string,
+  fixableSpan: ClippySpan | undefined,
+): Diagnostic {
+  const isError = message.level === "error";
+  return {
+    id: `clippy-${nonEmpty(message.code?.code) ?? "unknown"}`,
+    message: nonEmpty(message.message) ?? "Clippy warning",
+    filePath,
+    line: nonZero(span.line_start) ?? 0,
+    column: nonZero(span.column_start) ?? 0,
+    severity: isError ? "error" : "warning",
+    semantic: isError ? "blocking" : "warning",
+    tool: "rust-clippy",
+    rule: message.code?.code,
+    defectClass: "correctness",
+    fixable: fixableSpan !== undefined,
+    fixSuggestion: fixableSpan?.suggested_replacement ?? undefined,
+  };
+}
+
+function parseClippyLine(
+  line: string,
+  fallbackPath: string,
+  cargoDir: string | undefined,
+): Diagnostic | undefined {
+  const msg: unknown = JSON.parse(line);
+  if (!isClippyCompilerMessage(msg) || msg.reason !== "compiler-message") return undefined;
+  const message = msg.message;
+  if (!message) return undefined;
+  const spans = message.spans ?? [];
+  const span = spans[0];
+  if (!span) return undefined;
+  return clippyDiagnostic(
+    message,
+    span,
+    resolveClippyFilePath(span, fallbackPath, cargoDir),
+    findMachineApplicableSpan(spans),
   );
 }
 
@@ -148,46 +229,12 @@ export function parseClippyOutput(
   cargoDir?: string,
 ): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
-  const lines = raw.split("\n").filter((l) => l.trim());
-
-  for (const line of lines) {
+  for (const line of raw.split("\n").filter((l) => l.trim())) {
     try {
-      const msg = JSON.parse(line);
-      if (msg.reason !== "compiler-message") continue;
-
-      const message: ClippyMessage | undefined = msg.message;
-      if (!message) continue;
-
-      const spans = message.spans ?? [];
-      const span = spans[0];
-      if (!span) continue;
-
-      const fixableSpan = findMachineApplicableSpan(spans);
-
-      const rawFile = span.file || span.file_name;
-      const filePath = rawFile
-        ? cargoDir && !isAbsolute(rawFile)
-          ? resolve(cargoDir, rawFile)
-          : rawFile
-        : fallbackPath;
-
-      diagnostics.push({
-        id: `clippy-${message.code?.code || "unknown"}`,
-        message: message.message || "Clippy warning",
-        filePath,
-        line: span.line_start || 0,
-        column: span.column_start || 0,
-        severity: message.level === "error" ? "error" : "warning",
-        semantic: message.level === "error" ? "blocking" : "warning",
-        tool: "rust-clippy",
-        rule: message.code?.code,
-        defectClass: "correctness",
-        fixable: fixableSpan !== undefined,
-        fixSuggestion: fixableSpan?.suggested_replacement,
-      });
+      const diagnostic = parseClippyLine(line, fallbackPath, cargoDir);
+      if (diagnostic) diagnostics.push(diagnostic);
     } catch {}
   }
-
   return diagnostics;
 }
 

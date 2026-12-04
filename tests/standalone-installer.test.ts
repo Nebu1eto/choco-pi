@@ -17,10 +17,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { compile, map, obj, opt, str } from "@earendil-works/pi-schema";
 
 import { PI_CLI_RELATIVE } from "../scripts/standalone/contract.ts";
 import { pruneOrphanedPackageDirs } from "../scripts/standalone/bootstrap.ts";
@@ -62,6 +64,7 @@ import {
 import { readSettingsSeed } from "../scripts/standalone/settings-seed.ts";
 
 const runFile = promisify(execFile);
+const isDependencyManifest = compile(obj({ dependencies: opt(map(str())) }, { open: true })).check;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALL_SH = path.join(ROOT, "install.sh");
 const NODE_DIR = path.dirname(process.execPath);
@@ -75,6 +78,21 @@ const GIT_IDENTITY = [
 ];
 
 type Failure = Error & { code?: number; stdout?: string; stderr?: string };
+
+function failureOf(cause: unknown): Failure {
+  assert.ok(cause instanceof Error);
+  return cause;
+}
+
+function combinedOutcome(cause: unknown) {
+  const error = failureOf(cause);
+  return { code: error.code ?? -1, output: `${error.stdout ?? ""}${error.stderr ?? ""}` };
+}
+
+function splitOutcome(cause: unknown) {
+  const error = failureOf(cause);
+  return { code: error.code ?? -1, stdout: error.stdout ?? "", stderr: error.stderr ?? "" };
+}
 
 async function scratch(t: test.TestContext): Promise<string> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), "choco-pi-installer-")));
@@ -183,7 +201,7 @@ test("the shipped pins parse and match package.json's pnpm", async () => {
   assert.match(script, new RegExp(`^SUPPORTED_INSTALLER_PROTOCOL=${INSTALLER_PROTOCOL}$`, "m"));
 });
 
-test("pnpm pins name one integrity per platform; the old single pin is not enough", async () => {
+test("pnpm pins name one integrity per platform; the old single pin is not enough", () => {
   const valid = pinsText("24.0.0", "0".repeat(64), ZERO_INTEGRITY);
   const parsed = parseRuntimePins(valid);
   assert.equal(parsed.pnpmVersion, FIXTURE_PNPM);
@@ -254,9 +272,9 @@ test("a checksum mismatch aborts before extraction; a match extracts", async (t)
 });
 
 function nodePlatform(): string | null {
-  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : null;
-  if (arch === null || (process.platform !== "darwin" && process.platform !== "linux")) return null;
-  return `${process.platform}-${arch}`;
+  if (process.arch !== "arm64" && process.arch !== "x64") return null;
+  if (process.platform !== "darwin" && process.platform !== "linux") return null;
+  return `${process.platform}-${process.arch}`;
 }
 
 async function onPath(command: string, searchPath: string): Promise<boolean> {
@@ -319,10 +337,7 @@ test("install.sh verifies the Node tarball before extracting it", async (t) => {
     ];
     const result = await runFile("/bin/sh", args, { env: environment }).then(
       ({ stdout, stderr }) => ({ code: 0, output: stdout + stderr }),
-      (error: Failure) => ({
-        code: error.code ?? -1,
-        output: `${error.stdout ?? ""}${error.stderr ?? ""}`,
-      }),
+      combinedOutcome,
     );
     return { ...result, home };
   };
@@ -359,10 +374,7 @@ test("install.sh without git prints guidance and never elevates", async (t) => {
   }
   const failure = await runFile("/bin/sh", [INSTALL_SH, "--home", path.join(directory, "home")], {
     env: { HOME: directory, PATH: tools },
-  }).then(
-    () => null,
-    (error: Failure) => error,
-  );
+  }).then(() => null, failureOf);
   assert.ok(failure !== null);
   assert.equal(failure.code, 1);
   assert.match(String(failure.stderr), /git is required/);
@@ -456,8 +468,9 @@ test("the private pnpm is the platform's native binary, verified before extracti
   );
   assert.deepEqual(await readdir(runtime), []);
   const journaled: string[] = [];
-  const onCreated = async (created: string) => {
+  const onCreated = (created: string) => {
     journaled.push(created);
+    return Promise.resolve();
   };
   const binary = path.join(runtime, "pnpm", "pnpm");
   assert.deepEqual(
@@ -730,10 +743,7 @@ test("provisioning Bun without unzip or on an unpinned platform explains and dow
     mirror,
     searchPath: noUnzip,
     platform: "linux-x64",
-  }).then(
-    () => null,
-    (error: Error) => error,
-  );
+  }).then(() => null, failureOf);
   assert.equal(failure?.message, UNZIP_GUIDANCE);
   assert.doesNotMatch(UNZIP_GUIDANCE, /\bsudo\b/);
   assert.deepEqual(await readdir(runtime), []);
@@ -771,8 +781,7 @@ test("the launcher link replaces only our own link and refuses a foreign file", 
   );
 });
 
-async function fixtureSource(directory: string): Promise<string> {
-  const source = path.join(directory, "source");
+async function copyLauncherSources(source: string): Promise<void> {
   await mkdir(path.join(source, "bin"), { recursive: true });
   await cp(path.join(ROOT, "bin", "choco-pi"), path.join(source, "bin", "choco-pi"));
   await cp(INSTALL_SH, path.join(source, "install.sh"));
@@ -785,6 +794,9 @@ async function fixtureSource(directory: string): Promise<string> {
   const runtimeValues = path.join("profile", "extensions", "lib", "runtime-values.ts");
   await mkdir(path.dirname(path.join(source, runtimeValues)), { recursive: true });
   await cp(path.join(ROOT, runtimeValues), path.join(source, runtimeValues));
+}
+
+async function writeStubInstallProfile(source: string): Promise<void> {
   await writeFile(
     path.join(source, "scripts", "install-profile.ts"),
     [
@@ -799,6 +811,9 @@ async function fixtureSource(directory: string): Promise<string> {
       "",
     ].join("\n"),
   );
+}
+
+async function writeFakePi(source: string): Promise<void> {
   const fakePi = path.join(source, "fake-pi");
   await mkdir(
     path.join(
@@ -822,21 +837,57 @@ async function fixtureSource(directory: string): Promise<string> {
     'process.stdout.write("1.8.0\\n");\n',
     { mode: 0o755 },
   );
-  const vendored: Record<string, string> = {};
+}
+
+async function vendoredPackageSources(): Promise<Map<string, string>> {
+  const sources = new Map<string, string>();
   for (const name of [
     "@choco-pi/shared",
     "@earendil-works/pi-schema",
     "@optique/core",
     "@logtape/logtape",
   ]) {
-    const directoryName = name.replace("/", "__");
-    await cp(
-      await realpath(path.join(ROOT, "node_modules", name)),
-      path.join(source, "vendor", directoryName),
-      { recursive: true, dereference: true },
+    sources.set(name, await realpath(path.join(ROOT, "node_modules", name)));
+  }
+  const pending = [...sources.values()];
+  for (let directory = pending.shift(); directory !== undefined; directory = pending.shift()) {
+    const manifest: unknown = JSON.parse(
+      await readFile(path.join(directory, "package.json"), "utf8"),
     );
+    assert.ok(isDependencyManifest(manifest), `${directory}/package.json`);
+    const resolve = createRequire(path.join(directory, "package.json")).resolve;
+    for (const dependency of Object.keys(manifest.dependencies ?? {})) {
+      if (sources.has(dependency)) continue;
+      const found = await realpath(path.dirname(resolve(`${dependency}/package.json`)));
+      sources.set(dependency, found);
+      pending.push(found);
+    }
+  }
+  return sources;
+}
+
+async function vendorPackages(
+  source: string,
+  sources: Map<string, string>,
+): Promise<Record<string, string>> {
+  const vendored: Record<string, string> = {};
+  for (const [name, packageDirectory] of sources) {
+    const directoryName = name.replace("/", "__");
+    await cp(packageDirectory, path.join(source, "vendor", directoryName), {
+      recursive: true,
+      dereference: true,
+    });
     vendored[name] = `link:./vendor/${directoryName}`;
   }
+  return vendored;
+}
+
+async function fixtureSource(directory: string): Promise<string> {
+  const source = path.join(directory, "source");
+  await copyLauncherSources(source);
+  await writeStubInstallProfile(source);
+  await writeFakePi(source);
+  const vendored = await vendorPackages(source, await vendoredPackageSources());
   await writeFile(
     path.join(source, "package.json"),
     JSON.stringify({
@@ -981,42 +1032,46 @@ async function readManifest(home: string): Promise<InstallManifest> {
   );
 }
 
-test("stage 1 install is idempotent, updates by fast-forward, and uninstall removes exactly what it recorded", async (t) => {
-  const skipReason = await pinnedPnpmMissing();
-  if (skipReason !== null) {
-    t.skip(skipReason);
-    return;
-  }
-  const directory = await scratch(t);
-  const { userHome, environment } = await fixtureEnvironment(directory);
-  const source = await fixtureSource(directory);
-  const bunPlatform = await currentBunPlatform();
-  const shippedPins = await readRuntimePins();
-  const bunMirror = path.join(directory, "bun-mirror");
-  const withBun =
+type StageOneLayout = {
+  home: string;
+  binDir: string;
+  app: string;
+  launcherEnvironment: NodeJS.ProcessEnv;
+};
+
+async function canProvisionBun(bunPlatform: string | null): Promise<boolean> {
+  return (
     bunPlatform !== null &&
     (await zipToolsPresent()) &&
     (await onPath("unzip", "/usr/bin:/bin")) &&
-    !(await onPath("bun", "/usr/bin:/bin"));
-  if (withBun) {
-    const zip = path.join(bunMirror, `bun-v${shippedPins.bunVersion}`, `bun-${bunPlatform}.zip`);
-    await fixtureBunZip(directory, bunPlatform, shippedPins.bunVersion, zip);
-    const digest = (await sha(zip, "sha256")).toString("hex");
-    const pinsFile = path.join(source, "scripts", "standalone", "runtime-pins.txt");
-    const pinsText = await readFile(pinsFile, "utf8");
-    await writeFile(
-      pinsFile,
-      pinsText.replace(/^(bun_sha256_\S+) [a-f0-9]{64}$/gm, `$1 ${digest}`),
-    );
-  }
-  await commitFixture(source, directory, environment);
+    !(await onPath("bun", "/usr/bin:/bin"))
+  );
+}
 
-  const home = path.join(directory, "choco");
-  const binDir = path.join(directory, "bin");
-  const app = path.join(home, "app");
-  await runFile("git", ["clone", "--quiet", "--no-hardlinks", source, app]);
-  const install = () => stageOneInstall(app, home, binDir, source, environment);
-  const first = await install();
+async function pinFixtureBunZip(
+  directory: string,
+  source: string,
+  bunPlatform: string,
+  bunMirror: string,
+): Promise<void> {
+  const shippedPins = await readRuntimePins();
+  const zip = path.join(bunMirror, `bun-v${shippedPins.bunVersion}`, `bun-${bunPlatform}.zip`);
+  await fixtureBunZip(directory, bunPlatform, shippedPins.bunVersion, zip);
+  const digest = (await sha(zip, "sha256")).toString("hex");
+  const pinsFile = path.join(source, "scripts", "standalone", "runtime-pins.txt");
+  const pinsText = await readFile(pinsFile, "utf8");
+  await writeFile(pinsFile, pinsText.replace(/^(bun_sha256_\S+) [a-f0-9]{64}$/gm, `$1 ${digest}`));
+}
+
+async function readInstallManifest(home: string) {
+  return parseInstallManifest(
+    await readFile(path.join(home, "install.json"), "utf8"),
+    "install.json",
+  );
+}
+
+async function assertFirstInstall(layout: StageOneLayout, first: string) {
+  const { home, binDir, app } = layout;
   assert.match(first, /created: .*choco-pi ->/);
   assert.match(first, /^Next steps:$/m, "the first setup prints the next steps");
   const seed = await readSettingsSeed();
@@ -1028,8 +1083,7 @@ test("stage 1 install is idempotent, updates by fast-forward, and uninstall remo
     Object.fromEntries(Object.entries(seed.settings).map(([key, entry]) => [key, entry?.value])),
     "the stub profile writes no settings, so exactly the seed keys are there",
   );
-  const manifestText = await readFile(path.join(home, "install.json"), "utf8");
-  const manifest = parseInstallManifest(manifestText, "install.json");
+  const manifest = await readInstallManifest(home);
   assert.equal(manifest.node_path, process.execPath);
   assert.equal(manifest.app, app);
   assert.equal(manifest.bin_link, path.join(binDir, "choco-pi"));
@@ -1040,74 +1094,107 @@ test("stage 1 install is idempotent, updates by fast-forward, and uninstall remo
     const owned = path.join(home, "runtime", entry);
     assert.ok(manifest.created.includes(owned), `${owned} is owned`);
   }
-  const launcherEnvironment = { ...environment, PATH: "/usr/bin:/bin" };
   const version = await runFile(path.join(binDir, "choco-pi"), ["--version"], {
-    env: launcherEnvironment,
+    env: layout.launcherEnvironment,
   });
   assert.equal(version.stdout.trim(), "1.8.0");
-  const tree = await snapshot(home);
+  return manifest;
+}
 
-  const second = await install();
-  assert.match(second, /unchanged: .*choco-pi ->/);
-  assert.doesNotMatch(second, /seeded:|Next steps:/, "a re-run seeds nothing");
-  const again = parseInstallManifest(
-    await readFile(path.join(home, "install.json"), "utf8"),
-    "install.json",
-  );
-  assert.deepEqual({ ...again, updated_at: "" }, { ...manifest, updated_at: "" });
-  assert.deepEqual(await snapshot(home), tree, "re-run creates nothing new");
-
+async function assertSelfUpdateFastForwards(layout: StageOneLayout, source: string): Promise<void> {
   const head = await commitChange(source);
-  await runFile(path.join(binDir, "choco-pi"), ["self", "update"], {
-    env: launcherEnvironment,
+  await runFile(path.join(layout.binDir, "choco-pi"), ["self", "update"], {
+    env: layout.launcherEnvironment,
     timeout: 120_000,
   });
-  const updated = parseInstallManifest(
-    await readFile(path.join(home, "install.json"), "utf8"),
-    "install.json",
-  );
+  const updated = await readInstallManifest(layout.home);
   assert.equal(updated.rev, head);
-  assert.equal((await runFile("git", ["-C", app, "rev-parse", "HEAD"])).stdout.trim(), head);
+  assert.equal((await runFile("git", ["-C", layout.app, "rev-parse", "HEAD"])).stdout.trim(), head);
+}
 
-  if (withBun) {
-    const bunEnvironment = {
-      ...launcherEnvironment,
-      CHOCO_PI_BUN_MIRROR: pathToFileURL(bunMirror).href,
-    };
-    const { stdout: switched } = await runFile(
-      path.join(binDir, "choco-pi"),
-      ["self", "runtime", "bun"],
-      { env: bunEnvironment, timeout: 60_000 },
-    );
-    assert.match(switched, /bun: provisioned /);
-    const bunManifest = parseInstallManifest(
-      await readFile(path.join(home, "install.json"), "utf8"),
-      "install.json",
-    );
-    assert.equal(bunManifest.runtime, "bun");
-    assert.equal(bunManifest.bun_path, path.join(home, "runtime", "bun", "bin", "bun"));
-    assert.ok(bunManifest.created.includes(path.join(home, "runtime", "bun")));
-    const { stdout: viaBun } = await runFile(path.join(binDir, "choco-pi"), ["hello"], {
-      env: launcherEnvironment,
-    });
-    assert.match(viaBun, /^FAKEBUN --no-env-file --no-install --config=\S+ \S+cli\.js hello$/m);
-  } else {
-    t.diagnostic(
-      "Bun provisioning part skipped (needs zip, unzip, a pinned platform, no bun in /usr/bin:/bin)",
-    );
-  }
+async function assertBunRuntimeSwitch(layout: StageOneLayout, bunMirror: string): Promise<void> {
+  const { home, binDir, launcherEnvironment } = layout;
+  const bunEnvironment = {
+    ...launcherEnvironment,
+    CHOCO_PI_BUN_MIRROR: pathToFileURL(bunMirror).href,
+  };
+  const { stdout: switched } = await runFile(
+    path.join(binDir, "choco-pi"),
+    ["self", "runtime", "bun"],
+    { env: bunEnvironment, timeout: 60_000 },
+  );
+  assert.match(switched, /bun: provisioned /);
+  const bunManifest = await readInstallManifest(home);
+  assert.equal(bunManifest.runtime, "bun");
+  assert.equal(bunManifest.bun_path, path.join(home, "runtime", "bun", "bin", "bun"));
+  assert.ok(bunManifest.created.includes(path.join(home, "runtime", "bun")));
+  const { stdout: viaBun } = await runFile(path.join(binDir, "choco-pi"), ["hello"], {
+    env: launcherEnvironment,
+  });
+  assert.match(viaBun, /^FAKEBUN --no-env-file --no-install --config=\S+ \S+cli\.js hello$/m);
+}
 
+async function assertUninstallKeepsUserFiles(layout: StageOneLayout, userHome: string) {
+  const { home, binDir } = layout;
   await writeFile(path.join(home, "agent", "auth.json"), "{}\n");
   await writeFile(path.join(home, "notes.txt"), "user file\n");
   await mkdir(path.join(home, "lsp"));
   const { stdout: removal } = await runFile(path.join(binDir, "choco-pi"), ["self", "uninstall"], {
-    env: launcherEnvironment,
+    env: layout.launcherEnvironment,
   });
   assert.match(removal, /kept: .*agent/);
   assert.deepEqual((await readdir(home)).toSorted(), ["agent", "lsp", "notes.txt"]);
   assert.equal(await readFile(path.join(home, "agent", "auth.json"), "utf8"), "{}\n");
   assert.deepEqual(await readdir(binDir), []);
   assert.deepEqual(await readdir(userHome), [], "nothing written to the user's home");
+}
+
+test("stage 1 install is idempotent, updates by fast-forward, and uninstall removes exactly what it recorded", async (t) => {
+  const skipReason = await pinnedPnpmMissing();
+  if (skipReason !== null) {
+    t.skip(skipReason);
+    return;
+  }
+  const directory = await scratch(t);
+  const { userHome, environment } = await fixtureEnvironment(directory);
+  const source = await fixtureSource(directory);
+  const bunPlatform = await currentBunPlatform();
+  const bunMirror = path.join(directory, "bun-mirror");
+  const withBun = await canProvisionBun(bunPlatform);
+  if (withBun && bunPlatform !== null)
+    await pinFixtureBunZip(directory, source, bunPlatform, bunMirror);
+  await commitFixture(source, directory, environment);
+
+  const home = path.join(directory, "choco");
+  const binDir = path.join(directory, "bin");
+  const app = path.join(home, "app");
+  await runFile("git", ["clone", "--quiet", "--no-hardlinks", source, app]);
+  const layout: StageOneLayout = {
+    home,
+    binDir,
+    app,
+    launcherEnvironment: { ...environment, PATH: "/usr/bin:/bin" },
+  };
+  const install = () => stageOneInstall(app, home, binDir, source, environment);
+  const manifest = await assertFirstInstall(layout, await install());
+  const tree = await snapshot(home);
+
+  const second = await install();
+  assert.match(second, /unchanged: .*choco-pi ->/);
+  assert.doesNotMatch(second, /seeded:|Next steps:/, "a re-run seeds nothing");
+  const again = await readInstallManifest(home);
+  assert.deepEqual({ ...again, updated_at: "" }, { ...manifest, updated_at: "" });
+  assert.deepEqual(await snapshot(home), tree, "re-run creates nothing new");
+
+  await assertSelfUpdateFastForwards(layout, source);
+  if (withBun) {
+    await assertBunRuntimeSwitch(layout, bunMirror);
+  } else {
+    t.diagnostic(
+      "Bun provisioning part skipped (needs zip, unzip, a pinned platform, no bun in /usr/bin:/bin)",
+    );
+  }
+  await assertUninstallKeepsUserFiles(layout, userHome);
 });
 
 test("a runtime directory the installer did not create survives install, update and uninstall", async (t) => {
@@ -1225,22 +1312,27 @@ test("install.sh installs into CHOCO_PI_HOME unless --home overrides it", async 
   assert.equal(await exists(path.join(flagHome, "app", ".git")), true);
 });
 
-test("install.sh downloads Node, then hands stage 1 the runtime name rather than a path", async (t) => {
-  const platform = nodePlatform();
-  const basePath = "/usr/bin:/bin";
-  const skipReason =
-    (await pinnedPnpmMissing()) ??
-    (platform === null || (await onPath("node", basePath)) || !(await onPath("git", basePath))
-      ? "needs darwin/linux with git but no node in /usr/bin:/bin"
-      : null);
-  if (skipReason !== null || platform === null) {
-    t.skip(skipReason ?? "unsupported platform");
-    return;
-  }
-  const directory = await scratch(t);
-  const { environment } = await fixtureEnvironment(directory);
-  const source = await fixtureSource(directory);
-  const calls = path.join(directory, "node-calls.log");
+const BOOTSTRAP_BASE_PATH = "/usr/bin:/bin";
+
+type BootstrapFixture = {
+  directory: string;
+  source: string;
+  calls: string;
+  userHome: string;
+  installEnvironment: NodeJS.ProcessEnv;
+};
+
+async function bootstrapSkipReason(platform: string | null): Promise<string | null> {
+  const pnpmMissing = await pinnedPnpmMissing();
+  if (pnpmMissing !== null) return pnpmMissing;
+  const unsupported =
+    platform === null ||
+    (await onPath("node", BOOTSTRAP_BASE_PATH)) ||
+    !(await onPath("git", BOOTSTRAP_BASE_PATH));
+  return unsupported ? "needs darwin/linux with git but no node in /usr/bin:/bin" : null;
+}
+
+async function fixtureNodeMirror(directory: string, platform: string, calls: string) {
   const nodeName = `node-v24.0.0-${platform}`;
   const nodeMirror = path.join(directory, "node-mirror");
   const nodeArchive = path.join(nodeMirror, "v24.0.0", `${nodeName}.tar.gz`);
@@ -1252,26 +1344,32 @@ test("install.sh downloads Node, then hands stage 1 the runtime name rather than
   ].join("\n");
   await fixtureTarball(directory, nodeName, new Map([["bin/node", nodeWrapper]]), nodeArchive);
   const nodeDigest = (await sha(nodeArchive, "sha256")).toString("hex");
-  const bunPlatform = await currentBunPlatform();
-  const withBun =
-    bunPlatform !== null &&
-    (await zipToolsPresent()) &&
-    (await onPath("unzip", basePath)) &&
-    !(await onPath("bun", basePath));
-  const bunMirror = path.join(directory, "bun-mirror");
-  const pinsFile = path.join(source, "scripts", "standalone", "runtime-pins.txt");
+  return { nodeMirror, nodeDigest };
+}
+
+async function pinBootstrapRuntimes(
+  fixture: { directory: string; source: string; bunMirror: string },
+  nodeDigest: string,
+  bunPlatform: string | null,
+): Promise<void> {
+  const pinsFile = path.join(fixture.source, "scripts", "standalone", "runtime-pins.txt");
   let pins = (await readFile(pinsFile, "utf8"))
     .replace(/^node_version \S+$/m, "node_version 24.0.0")
     .replace(/^(node_sha256_\S+) [a-f0-9]{64}$/gm, `$1 ${nodeDigest}`);
-  if (withBun) {
+  if (bunPlatform !== null) {
     const version = (await readRuntimePins()).bunVersion;
-    const zip = path.join(bunMirror, `bun-v${version}`, `bun-${bunPlatform}.zip`);
-    await fixtureBunZip(directory, bunPlatform, version, zip);
+    const zip = path.join(fixture.bunMirror, `bun-v${version}`, `bun-${bunPlatform}.zip`);
+    await fixtureBunZip(fixture.directory, bunPlatform, version, zip);
     const bunDigest = (await sha(zip, "sha256")).toString("hex");
     pins = pins.replace(/^(bun_sha256_\S+) [a-f0-9]{64}$/gm, `$1 ${bunDigest}`);
   }
   await writeFile(pinsFile, pins);
-  await commitFixture(source, directory, environment);
+}
+
+async function pnpmShimDirectory(
+  directory: string,
+  environment: NodeJS.ProcessEnv,
+): Promise<string> {
   const shims = path.join(directory, "shims");
   await mkdir(shims);
   const pnpm = (
@@ -1282,47 +1380,80 @@ test("install.sh downloads Node, then hands stage 1 the runtime name rather than
     ["#!/bin/sh", `PATH='${NODE_DIR}':"$PATH" exec '${pnpm}' "$@"`, ""].join("\n"),
     { mode: 0o755 },
   );
+  return shims;
+}
+
+async function runInstallSh(fixture: BootstrapFixture, label: string, extra: readonly string[]) {
+  const { directory, source, calls, userHome } = fixture;
+  const home = path.join(directory, `home-${label}`);
+  const binDir = path.join(directory, `bin-${label}`);
+  const args = [
+    INSTALL_SH,
+    "--home",
+    home,
+    "--bin-dir",
+    binDir,
+    "--source",
+    source,
+    "--ref",
+    "main",
+  ];
+  await runFile("/bin/sh", [...args, ...extra], {
+    env: fixture.installEnvironment,
+    timeout: 180_000,
+  }).catch((cause: unknown) => {
+    const error = failureOf(cause);
+    assert.fail(
+      `install.sh ${label} failed (${error.code}):\n${error.stdout ?? ""}${error.stderr ?? ""}`,
+    );
+  });
+  const stageOne = (await readFile(calls, "utf8"))
+    .split("\n")
+    .filter((line) => line.includes(" install --home ") && line.includes(home));
+  assert.equal(stageOne.length, 1, `one stage 1 call for ${label}`);
+  const version = await runFile(path.join(binDir, "choco-pi"), ["--version"], {
+    env: { HOME: userHome, PATH: BOOTSTRAP_BASE_PATH },
+  });
+  assert.equal(version.stdout.trim(), "1.8.0");
+  return { home, stageOne: stageOne[0] ?? "", manifest: await readManifest(home) };
+}
+
+async function bootstrapFixture(
+  directory: string,
+  platform: string,
+  pinnedBunPlatform: string | null,
+): Promise<BootstrapFixture> {
+  const { environment } = await fixtureEnvironment(directory);
+  const source = await fixtureSource(directory);
+  const calls = path.join(directory, "node-calls.log");
+  const { nodeMirror, nodeDigest } = await fixtureNodeMirror(directory, platform, calls);
+  const bunMirror = path.join(directory, "bun-mirror");
+  await pinBootstrapRuntimes({ directory, source, bunMirror }, nodeDigest, pinnedBunPlatform);
+  await commitFixture(source, directory, environment);
+  const shims = await pnpmShimDirectory(directory, environment);
   const userHome = path.join(directory, "user-home");
   const installEnvironment = {
     HOME: userHome,
-    PATH: `${shims}:${basePath}`,
+    PATH: `${shims}:${BOOTSTRAP_BASE_PATH}`,
     CHOCO_PI_NODE_MIRROR: pathToFileURL(nodeMirror).href,
     CHOCO_PI_BUN_MIRROR: pathToFileURL(bunMirror).href,
   };
-  const install = async (label: string, extra: readonly string[]) => {
-    const home = path.join(directory, `home-${label}`);
-    const binDir = path.join(directory, `bin-${label}`);
-    const args = [
-      INSTALL_SH,
-      "--home",
-      home,
-      "--bin-dir",
-      binDir,
-      "--source",
-      source,
-      "--ref",
-      "main",
-    ];
-    await runFile("/bin/sh", [...args, ...extra], {
-      env: installEnvironment,
-      timeout: 180_000,
-    }).catch((error: Failure) => {
-      assert.fail(
-        `install.sh ${label} failed (${error.code}):\n${error.stdout ?? ""}${error.stderr ?? ""}`,
-      );
-    });
-    const stageOne = (await readFile(calls, "utf8"))
-      .split("\n")
-      .filter((line) => line.includes(" install --home ") && line.includes(home));
-    assert.equal(stageOne.length, 1, `one stage 1 call for ${label}`);
-    const version = await runFile(path.join(binDir, "choco-pi"), ["--version"], {
-      env: { HOME: userHome, PATH: basePath },
-    });
-    assert.equal(version.stdout.trim(), "1.8.0");
-    return { home, stageOne: stageOne[0] ?? "", manifest: await readManifest(home) };
-  };
+  return { directory, source, calls, userHome, installEnvironment };
+}
 
-  const byDefault = await install("default", []);
+test("install.sh downloads Node, then hands stage 1 the runtime name rather than a path", async (t) => {
+  const platform = nodePlatform();
+  const skipReason = await bootstrapSkipReason(platform);
+  if (skipReason !== null || platform === null) {
+    t.skip(skipReason ?? "unsupported platform");
+    return;
+  }
+  const directory = await scratch(t);
+  const bunPlatform = await currentBunPlatform();
+  const withBun = await canProvisionBun(bunPlatform);
+  const fixture = await bootstrapFixture(directory, platform, withBun ? bunPlatform : null);
+
+  const byDefault = await runInstallSh(fixture, "default", []);
   assert.doesNotMatch(byDefault.stageOne, /--runtime/, "the default leaves the runtime to stage 1");
   assert.match(byDefault.stageOne, / --ref main$/, "only arguments every stage 1 accepts");
   assert.equal(byDefault.manifest.runtime, "node");
@@ -1336,7 +1467,7 @@ test("install.sh downloads Node, then hands stage 1 the runtime name rather than
     );
     return;
   }
-  const onBun = await install("bun", ["--runtime", "bun"]);
+  const onBun = await runInstallSh(fixture, "bun", ["--runtime", "bun"]);
   assert.match(onBun.stageOne, / --runtime bun$/);
   assert.equal(onBun.manifest.runtime, "bun");
   assert.equal(onBun.manifest.bun_path, path.join(onBun.home, "runtime", "bun", "bin", "bun"));
@@ -1394,14 +1525,7 @@ async function uninstallHome(
         CHOCO_PI_LAUNCHER: path.join(home, "app", "bin", "choco-pi"),
       },
     },
-  ).then(
-    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
-    (error: Failure) => ({
-      code: error.code ?? -1,
-      stdout: error.stdout ?? "",
-      stderr: error.stderr ?? "",
-    }),
-  );
+  ).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), splitOutcome);
 }
 
 async function aliasedHome(directory: string, label: string) {
@@ -1538,14 +1662,107 @@ async function nodeDownloadFixture(
   return pathToFileURL(nodeMirror).href;
 }
 
+type RetryFixture = {
+  directory: string;
+  source: string;
+  userHome: string;
+  binDir: string;
+  nodeMirror: string;
+  shims: string;
+};
+
+function installShAttempt(fixture: RetryFixture, home: string, extra: Record<string, string>) {
+  return runFile(
+    "/bin/sh",
+    [
+      INSTALL_SH,
+      "--home",
+      home,
+      "--bin-dir",
+      fixture.binDir,
+      "--source",
+      fixture.source,
+      "--ref",
+      "main",
+    ],
+    { env: { HOME: fixture.userHome, ...extra }, timeout: 180_000 },
+  ).then(({ stdout, stderr }) => ({ code: 0, output: stdout + stderr }), combinedOutcome);
+}
+
+function withoutPnpm(fixture: RetryFixture) {
+  return {
+    PATH: BOOTSTRAP_BASE_PATH,
+    CHOCO_PI_NODE_MIRROR: fixture.nodeMirror,
+    CHOCO_PI_NPM_REGISTRY: pathToFileURL(path.join(fixture.directory, "no-registry")).href,
+  };
+}
+
+async function journaled(home: string): Promise<string[]> {
+  return (await readProvenance(home, null)).accepted;
+}
+
+function ownedInstallPaths(home: string): string[] {
+  const runtime = path.join(home, "runtime");
+  const pnpmDirectories = ["pnpm-store", "pnpm-cache", "pnpm-state", "pnpm-home"].map((entry) =>
+    path.join(runtime, entry),
+  );
+  return [path.join(home, "app"), path.join(runtime, "node"), ...pnpmDirectories];
+}
+
+async function assertFailedAttemptsJournal(fixture: RetryFixture, home: string): Promise<void> {
+  const nodeFails = await installShAttempt(fixture, home, {
+    PATH: BOOTSTRAP_BASE_PATH,
+    CHOCO_PI_NODE_MIRROR: pathToFileURL(path.join(fixture.directory, "no-node")).href,
+  });
+  assert.equal(nodeFails.code, 1, nodeFails.output);
+  assert.match(nodeFails.output, /download failed/);
+  assert.deepEqual(
+    await journaled(home),
+    [path.join(home, "app")],
+    "stage 0 journaled the clone before failing",
+  );
+
+  const pnpmFails = await installShAttempt(fixture, home, withoutPnpm(fixture));
+  assert.equal(pnpmFails.code, 1, pnpmFails.output);
+  assert.equal(await exists(path.join(home, "install.json")), false, "failed before install.json");
+  assert.deepEqual(await journaled(home), ownedInstallPaths(home));
+}
+
+async function assertRetryOwnsAndUninstalls(fixture: RetryFixture, home: string): Promise<void> {
+  const retry = await installShAttempt(fixture, home, {
+    PATH: `${fixture.shims}:${BOOTSTRAP_BASE_PATH}`,
+    CHOCO_PI_NODE_MIRROR: fixture.nodeMirror,
+  });
+  assert.equal(retry.code, 0, retry.output);
+  const manifest = await readManifest(home);
+  for (const owned of ownedInstallPaths(home)) {
+    assert.ok(manifest.created.includes(owned), `${owned} is owned after the retry`);
+  }
+  assert.equal(await exists(path.join(home, PROVENANCE_NAME)), false, "merged, then removed");
+  await runFile(path.join(fixture.binDir, "choco-pi"), ["self", "uninstall"], {
+    env: { HOME: fixture.userHome, PATH: BOOTSTRAP_BASE_PATH },
+  });
+  assert.deepEqual(await readdir(home), ["agent"]);
+  assert.deepEqual(await readdir(fixture.binDir), []);
+}
+
+async function assertAbandonedInstallUninstalls(fixture: RetryFixture): Promise<void> {
+  const abandoned = path.join(fixture.directory, "abandoned");
+  const failed = await installShAttempt(fixture, abandoned, withoutPnpm(fixture));
+  assert.equal(failed.code, 1, failed.output);
+  const { stdout: removal } = await runFile(
+    path.join(abandoned, "app", "bin", "choco-pi"),
+    ["self", "uninstall"],
+    { env: { HOME: fixture.userHome, PATH: BOOTSTRAP_BASE_PATH } },
+  );
+  assert.match(removal, new RegExp(`removed: ${literal(path.join(abandoned, "app"))}$`, "m"));
+  assert.deepEqual(await readdir(abandoned), []);
+  assert.deepEqual(await readdir(fixture.userHome), [], "nothing written to the user's home");
+}
+
 test("a failed install keeps ownership of what it created, for the retry and for uninstall", async (t) => {
   const platform = nodePlatform();
-  const basePath = "/usr/bin:/bin";
-  const skipReason =
-    (await pinnedPnpmMissing()) ??
-    (platform === null || (await onPath("node", basePath)) || !(await onPath("git", basePath))
-      ? "needs darwin/linux with git but no node in /usr/bin:/bin"
-      : null);
+  const skipReason = await bootstrapSkipReason(platform);
   if (skipReason !== null || platform === null) {
     t.skip(skipReason ?? "unsupported platform");
     return;
@@ -1555,83 +1772,19 @@ test("a failed install keeps ownership of what it created, for the retry and for
   const source = await fixtureSource(directory);
   const nodeMirror = await nodeDownloadFixture(directory, source, platform);
   await commitFixture(source, directory, environment);
-  const shims = path.join(directory, "shims");
-  await mkdir(shims);
-  const pnpm = (
-    await runFile("/bin/sh", ["-c", "command -v pnpm"], { env: environment })
-  ).stdout.trim();
-  await writeFile(
-    path.join(shims, "pnpm"),
-    ["#!/bin/sh", `PATH='${NODE_DIR}':"$PATH" exec '${pnpm}' "$@"`, ""].join("\n"),
-    { mode: 0o755 },
-  );
-  const userHome = path.join(directory, "user-home");
-  const binDir = path.join(directory, "bin");
-  const noPnpm = {
-    PATH: basePath,
-    CHOCO_PI_NODE_MIRROR: nodeMirror,
-    CHOCO_PI_NPM_REGISTRY: pathToFileURL(path.join(directory, "no-registry")).href,
+  const shims = await pnpmShimDirectory(directory, environment);
+  const fixture: RetryFixture = {
+    directory,
+    source,
+    userHome: path.join(directory, "user-home"),
+    binDir: path.join(directory, "bin"),
+    nodeMirror,
+    shims,
   };
-  const installSh = async (home: string, extra: Record<string, string>) =>
-    runFile(
-      "/bin/sh",
-      [INSTALL_SH, "--home", home, "--bin-dir", binDir, "--source", source, "--ref", "main"],
-      { env: { HOME: userHome, ...extra }, timeout: 180_000 },
-    ).then(
-      ({ stdout, stderr }) => ({ code: 0, output: stdout + stderr }),
-      (error: Failure) => ({
-        code: error.code ?? -1,
-        output: `${error.stdout ?? ""}${error.stderr ?? ""}`,
-      }),
-    );
-  const journal = async (home: string) => (await readProvenance(home, null)).accepted;
   const home = path.join(directory, "home");
-  const app = path.join(home, "app");
-  const runtime = path.join(home, "runtime");
-  const pnpmDirectories = ["pnpm-store", "pnpm-cache", "pnpm-state", "pnpm-home"].map((entry) =>
-    path.join(runtime, entry),
-  );
-
-  const nodeFails = await installSh(home, {
-    PATH: basePath,
-    CHOCO_PI_NODE_MIRROR: pathToFileURL(path.join(directory, "no-node")).href,
-  });
-  assert.equal(nodeFails.code, 1, nodeFails.output);
-  assert.match(nodeFails.output, /download failed/);
-  assert.deepEqual(await journal(home), [app], "stage 0 journaled the clone before failing");
-
-  const pnpmFails = await installSh(home, noPnpm);
-  assert.equal(pnpmFails.code, 1, pnpmFails.output);
-  assert.equal(await exists(path.join(home, "install.json")), false, "failed before install.json");
-  assert.deepEqual(await journal(home), [app, path.join(runtime, "node"), ...pnpmDirectories]);
-
-  const retry = await installSh(home, {
-    PATH: `${shims}:${basePath}`,
-    CHOCO_PI_NODE_MIRROR: nodeMirror,
-  });
-  assert.equal(retry.code, 0, retry.output);
-  const manifest = await readManifest(home);
-  for (const owned of [app, path.join(runtime, "node"), ...pnpmDirectories]) {
-    assert.ok(manifest.created.includes(owned), `${owned} is owned after the retry`);
-  }
-  assert.equal(await exists(path.join(home, PROVENANCE_NAME)), false, "merged, then removed");
-  await runFile(path.join(binDir, "choco-pi"), ["self", "uninstall"], {
-    env: { HOME: userHome, PATH: basePath },
-  });
-  assert.deepEqual(await readdir(home), ["agent"]);
-  assert.deepEqual(await readdir(binDir), []);
-
-  const abandoned = path.join(directory, "abandoned");
-  const failed = await installSh(abandoned, noPnpm);
-  assert.equal(failed.code, 1, failed.output);
-  const { stdout: removal } = await runFile(
-    path.join(abandoned, "app", "bin", "choco-pi"),
-    ["self", "uninstall"],
-    { env: { HOME: userHome, PATH: basePath } },
-  );
-  assert.match(removal, new RegExp(`removed: ${literal(path.join(abandoned, "app"))}$`, "m"));
-  assert.deepEqual(await readdir(abandoned), []);
-  assert.deepEqual(await readdir(userHome), [], "nothing written to the user's home");
+  await assertFailedAttemptsJournal(fixture, home);
+  await assertRetryOwnsAndUninstalls(fixture, home);
+  await assertAbandonedInstallUninstalls(fixture);
 });
 
 const PROTOCOL_ONE_STAGE_ONE = [
@@ -1679,10 +1832,7 @@ test("install.sh refuses an app without installer_protocol before downloading No
           CHOCO_PI_NODE_MIRROR: pathToFileURL(path.join(directory, "no-node")).href,
         },
       },
-    ).then(
-      () => null,
-      (error: Failure) => error,
-    );
+    ).then(() => null, failureOf);
   const refusal =
     /the app at main \([0-9a-f]{12}\) predates standalone installer protocol 3 \(it declares none\); install it with that revision's own install\.sh/;
 
@@ -1730,10 +1880,7 @@ test("install.sh refuses an app that needs a newer installer protocol before dow
         CHOCO_PI_NODE_MIRROR: pathToFileURL(path.join(directory, "no-node")).href,
       },
     },
-  ).then(
-    () => null,
-    (error: Failure) => error,
-  );
+  ).then(() => null, failureOf);
   assert.ok(failure !== null, "install.sh must fail");
   assert.equal(failure.code, 1);
   assert.match(
@@ -1773,13 +1920,7 @@ async function installedFixture(t: test.TestContext) {
     runFile(launcher, ["self", "update", ...extra], {
       env: launcherEnvironment,
       timeout: 180_000,
-    }).then(
-      ({ stdout, stderr }) => ({ code: 0, output: stdout + stderr }),
-      (error: Failure) => ({
-        code: error.code ?? -1,
-        output: `${error.stdout ?? ""}${error.stderr ?? ""}`,
-      }),
-    );
+    }).then(({ stdout, stderr }) => ({ code: 0, output: stdout + stderr }), combinedOutcome);
   const head = async () => (await runFile("git", ["-C", app, "rev-parse", "HEAD"])).stdout.trim();
   const version = async () =>
     (await runFile(launcher, ["--version"], { env: launcherEnvironment })).stdout.trim();
@@ -1897,11 +2038,7 @@ test("the management CLI answers usage errors with exit 2 and --help with exit 0
   const run = (args: readonly string[]) =>
     runFile(process.execPath, [manage, ...args]).then(
       ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
-      (error: Failure) => ({
-        code: error.code ?? -1,
-        stdout: String(error.stdout ?? ""),
-        stderr: String(error.stderr ?? ""),
-      }),
+      splitOutcome,
     );
   for (const args of [
     ["self", "update", "--bogus"],

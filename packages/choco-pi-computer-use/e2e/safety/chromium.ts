@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { access, appendFile, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { isJsonObject, isString, type JsonObject, type JsonValue } from "../../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../../src/json.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { command } from "../preflight.ts";
 import { matrixPage } from "./matrix-page.ts";
 
@@ -68,14 +69,18 @@ export class PageServer {
 
   constructor(log: string) {
     this.log = log;
-    this.server = createServer((request, response) => this.handle(request, response));
+    this.server = createServer((request, response) => {
+      this.handle(request, response);
+    });
   }
 
   async start(): Promise<string> {
     await writeFile(this.log, "");
     await new Promise<void>((resolve, reject) => {
       this.server.once("error", reject);
-      this.server.listen(0, "127.0.0.1", () => resolve());
+      this.server.listen(0, "127.0.0.1", () => {
+        resolve();
+      });
     });
     const address = this.server.address();
     if (address === null || !(address instanceof Object)) throw new Error("server has no port");
@@ -104,7 +109,11 @@ export class PageServer {
     for (const waiter of this.waiters) this.reply(waiter, {});
     this.waiters.clear();
     this.server.closeAllConnections();
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await new Promise<void>((resolve) =>
+      this.server.close(() => {
+        resolve();
+      }),
+    );
     await this.writing;
   }
 
@@ -114,14 +123,18 @@ export class PageServer {
     response.end(JSON.stringify(body));
   }
 
-  private record(value: JsonValue): void {
+  private record(value: RuntimeValue): void {
     if (!isJsonObject(value) || !isString(value.event)) return;
     const row: JsonObject = { ...value, ts: Date.now(), app: "chromium" };
     this.rows.push(row);
     const line = JSON.stringify(row) + "\n";
     this.writing = this.writing
       .then(() => appendFile(this.log, line))
-      .catch((error: Error) => console.error("chromium log write failed: " + error.message));
+      .catch((cause: unknown) => {
+        console.error(
+          "chromium log write failed: " + (cause instanceof Error ? cause.message : String(cause)),
+        );
+      });
   }
 
   private handle(request: IncomingMessage, response: ServerResponse): void {
@@ -159,7 +172,8 @@ export class PageServer {
       });
       request.on("end", () => {
         try {
-          this.record(JSON.parse(body));
+          const event: unknown = JSON.parse(body);
+          this.record(event);
         } catch (error) {
           console.error(
             "chromium event parse failed: " +
@@ -241,26 +255,38 @@ function annotationNamesDirectory(args: string, dir: string): boolean {
     );
 }
 
+function recordDescendants(input: OwnershipInput, rows: Map<number, ProcessRow>): void {
+  const spawned = rows.get(input.spawnedPid);
+  if (!spawned) return;
+  const children = new Map<number, ProcessRow[]>();
+  for (const row of input.table) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row]);
+  const seen = new Set<number>();
+  const queue = [spawned];
+  while (queue.length > 0) {
+    const row = queue.shift();
+    if (!row || seen.has(row.pid)) continue;
+    seen.add(row.pid);
+    input.recorded.set(row.pid, row.started);
+    queue.push(...(children.get(row.pid) ?? []));
+  }
+}
+
+function namesRunProfile(row: ProcessRow, userDataDir: string): boolean {
+  const profileArgument = namesDirectory(row.args, "--user-data-dir=", userDataDir, false);
+  const crashArgument =
+    row.executable.includes("chrome_crashpad_handler") &&
+    (namesDirectory(row.args, "--database=", userDataDir, true) ||
+      annotationNamesDirectory(row.args, userDataDir));
+  return profileArgument || crashArgument;
+}
+
 export function classifyProcesses(input: OwnershipInput): Ownership {
   const rows = new Map(input.table.map((row) => [row.pid, row]));
-  const spawned = rows.get(input.spawnedPid);
-  if (spawned) {
-    const children = new Map<number, ProcessRow[]>();
-    for (const row of input.table) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row]);
-    const seen = new Set<number>();
-    const queue = [spawned];
-    while (queue.length > 0) {
-      const row = queue.shift();
-      if (!row || seen.has(row.pid)) continue;
-      seen.add(row.pid);
-      input.recorded.set(row.pid, row.started);
-      queue.push(...(children.get(row.pid) ?? []));
-    }
-  }
+  recordDescendants(input, rows);
   const owned = new Map<number, ProcessRow>();
   for (const [pid, started] of input.recorded) {
     const row = rows.get(pid);
-    if (row && row.started === started && pid !== input.selfPid) owned.set(pid, row);
+    if (row?.started === started && pid !== input.selfPid) owned.set(pid, row);
   }
   const bundle = input.appBundle.endsWith("/") ? input.appBundle : input.appBundle + "/";
   const leftovers: ChromiumLeftover[] = [];
@@ -268,12 +294,7 @@ export function classifyProcesses(input: OwnershipInput): Ownership {
     if (owned.has(row.pid) || row.pid === input.selfPid) continue;
     const inBundle = row.executable.startsWith(bundle);
     if (!inBundle && !row.args.includes(input.userDataDir)) continue;
-    const profileArgument = namesDirectory(row.args, "--user-data-dir=", input.userDataDir, false);
-    const crashArgument =
-      row.executable.includes("chrome_crashpad_handler") &&
-      (namesDirectory(row.args, "--database=", input.userDataDir, true) ||
-        annotationNamesDirectory(row.args, input.userDataDir));
-    if (inBundle && (profileArgument || crashArgument)) {
+    if (inBundle && namesRunProfile(row, input.userDataDir)) {
       owned.set(row.pid, row);
       continue;
     }
@@ -342,12 +363,23 @@ export class ChromiumInstance {
     this.app = app;
   }
 
-  static async launch(
+  static launch(
     app: ChromiumApp,
     userDataDir: string,
     url: string,
     logPath: string,
   ): Promise<ChromiumInstance> {
+    return new Promise((resolve) => {
+      resolve(ChromiumInstance.start(app, userDataDir, url, logPath));
+    });
+  }
+
+  private static start(
+    app: ChromiumApp,
+    userDataDir: string,
+    url: string,
+    logPath: string,
+  ): ChromiumInstance {
     const child = spawn(
       app.binary,
       [

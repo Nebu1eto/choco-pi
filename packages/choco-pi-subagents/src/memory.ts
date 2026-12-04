@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { legacyPiFallbacks } from "@choco-pi/shared/pi-paths";
 import { pathExists } from "./fs-async.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 import type { MemoryScope } from "./types.ts";
 
 const MAX_MEMORY_LINES = 200;
@@ -53,6 +54,8 @@ export async function resolveMemoryDir(
       return join(cwd, ".pi", "agent-memory", agentName);
     case "local":
       return join(cwd, ".pi", "agent-memory-local", agentName);
+    default:
+      return assertNever(scope, "memory scope");
   }
 }
 

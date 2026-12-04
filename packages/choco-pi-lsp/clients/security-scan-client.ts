@@ -207,8 +207,8 @@ export abstract class SecurityScanClient<TResult> {
   }
 
   protected dedupeScan(key: string, run: () => Promise<TResult>): Promise<TResult> {
-    return dedupeInFlight(this.inFlight, key, run, () =>
-      this.log(`Scan already in flight for ${key}; sharing result`),
-    );
+    return dedupeInFlight(this.inFlight, key, run, () => {
+      this.log(`Scan already in flight for ${key}; sharing result`);
+    });
   }
 }

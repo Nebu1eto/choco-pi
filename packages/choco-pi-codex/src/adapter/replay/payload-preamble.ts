@@ -27,32 +27,32 @@ export function extractFreshAuthoritativePreamble(
   let leadingBoundary = 0;
   while (
     leadingBoundary < payload.input.length &&
-    isPromptEnvelopeItem(payload.input[leadingBoundary]!)
+    isPromptEnvelopeItem(payload.input[leadingBoundary])
   )
     leadingBoundary += 1;
 
   let trailingBoundary = payload.input.length;
   while (
     trailingBoundary > leadingBoundary &&
-    isPromptEnvelopeItem(payload.input[trailingBoundary - 1]!)
+    isPromptEnvelopeItem(payload.input[trailingBoundary - 1])
   )
     trailingBoundary -= 1;
 
   for (let index = leadingBoundary; index < trailingBoundary; index++) {
-    if (isPromptEnvelopeItem(payload.input[index]!)) return undefined;
+    if (isPromptEnvelopeItem(payload.input[index])) return undefined;
   }
 
   return {
-    ...conditionalProperties(Boolean(isString(payload.instructions)), {
+    ...conditionalProperties(isString(payload.instructions), {
       instructions: payload.instructions,
     }),
-    // SAFETY: The leading-boundary loop accepted every item in this slice as a prompt envelope.
     leadingInput: payload.input
       .slice(0, leadingBoundary)
-      .map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
-    // SAFETY: The trailing-boundary loop accepted every item in this slice as a prompt envelope.
+      .filter(isPromptEnvelopeItem)
+      .map(cloneResponsesInputMessageItem),
     trailingInput: payload.input
       .slice(trailingBoundary)
-      .map((item) => cloneResponsesInputMessageItem(item as ResponsesInputMessageItem)),
+      .filter(isPromptEnvelopeItem)
+      .map(cloneResponsesInputMessageItem),
   };
 }

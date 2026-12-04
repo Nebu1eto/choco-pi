@@ -1,9 +1,12 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
+import { arr, compile, nullable, obj, opt, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { PRIORITY } from "../priorities.ts";
 import { createCwdCachedProbe } from "./utils/runner-helpers.ts";
+import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
 
 const CREDO_PROBE_BUDGET_MS = 10_000;
 
@@ -16,43 +19,54 @@ const probeCredo = createCwdCachedProbe(
   { tool: "credo", budgetMs: CREDO_PROBE_BUDGET_MS },
 );
 
-interface CredoIssue {
-  filename: string;
-  line_no: number;
-  column: number | null;
-  message: string;
-  category: string;
-  check: string;
-  priority: number;
-}
+const CredoOutputSchema = obj(
+  {
+    issues: opt(
+      nullable(
+        arr(
+          obj(
+            {
+              filename: opt(nullable(str())),
+              line_no: finiteNum(),
+              column: opt(nullable(finiteNum())),
+              message: str(),
+              check: str(),
+              priority: finiteNum(),
+            },
+            { open: true },
+          ),
+        ),
+      ),
+    ),
+  },
+  { open: true },
+);
+const isCredoOutput = compile(CredoOutputSchema).check;
 
-interface CredoOutput {
-  issues: CredoIssue[];
-}
-
-export function parseCredoJson(raw: string, fallbackPath: string, cwd: string): Diagnostic[] {
+export function parseCredoJson(
+  raw: string,
+  fallbackPath: string,
+  cwd: string,
+): Diagnostic[] | undefined {
+  let output: unknown;
   try {
-    const output: CredoOutput = JSON.parse(raw);
-    return (output.issues ?? []).map((issue) => ({
-      id: `credo:${issue.check}:${issue.line_no}`,
-      message: `[${issue.check}] ${issue.message}`,
-      filePath:
-        issue.filename && issue.filename.trim()
-          ? path.isAbsolute(issue.filename)
-            ? issue.filename
-            : path.resolve(cwd, issue.filename)
-          : fallbackPath,
-      line: issue.line_no,
-      column: issue.column ?? 1,
-      severity: issue.priority <= 10 ? ("error" as const) : ("warning" as const),
-      semantic: issue.priority <= 10 ? ("blocking" as const) : ("warning" as const),
-      tool: "credo",
-      rule: issue.check,
-      fixable: false,
-    }));
+    output = JSON.parse(raw);
   } catch {
-    return [];
+    return undefined;
   }
+  if (!isCredoOutput(output)) return undefined;
+  return (output.issues ?? []).map((issue) => ({
+    id: `credo:${issue.check}:${issue.line_no}`,
+    message: `[${issue.check}] ${issue.message}`,
+    filePath: resolveReportedPath(issue.filename ?? undefined, cwd, fallbackPath),
+    line: issue.line_no,
+    column: issue.column ?? 1,
+    severity: issue.priority <= 10 ? ("error" as const) : ("warning" as const),
+    semantic: issue.priority <= 10 ? ("blocking" as const) : ("warning" as const),
+    tool: "credo",
+    rule: issue.check,
+    fixable: false,
+  }));
 }
 
 function hasMixExs(cwd: string): boolean {
@@ -88,6 +102,9 @@ const credoRunner: RunnerDefinition = {
     }
 
     const diagnostics = parseCredoJson(result.stdout ?? "", ctx.filePath, cwd);
+    if (diagnostics === undefined) {
+      return { status: "skipped", diagnostics: [], semantic: "none" };
+    }
     if (diagnostics.length === 0) {
       return { status: "succeeded", diagnostics: [], semantic: "none" };
     }

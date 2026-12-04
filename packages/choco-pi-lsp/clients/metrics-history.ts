@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getProjectDataDir } from "./file-utils.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { arr, compile, map, obj, oneOf, str } from "@earendil-works/pi-schema";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
 type GetTrendSummaryResultContract = {
   improving: number;
@@ -39,6 +41,38 @@ export type TrendDirection = "improving" | "stable" | "regressing";
 const HISTORY_FILE = "metrics-history.json";
 const MAX_HISTORY_PER_FILE = 20;
 
+const MetricSnapshotSchema = obj(
+  {
+    commit: str(),
+    timestamp: str(),
+    mi: finite(),
+    cognitive: finite(),
+    nesting: finite(),
+    lines: finite(),
+    maxCyclomatic: finite(),
+    entropy: finite(),
+  },
+  { open: true },
+);
+const MetricsHistorySchema = obj(
+  {
+    version: finite(),
+    files: map(
+      obj(
+        {
+          latest: MetricSnapshotSchema,
+          history: arr(MetricSnapshotSchema),
+          trend: oneOf(["improving", "stable", "regressing"]),
+        },
+        { open: true },
+      ),
+    ),
+    capturedAt: str(),
+  },
+  { open: true },
+);
+const isMetricsHistory = compile(MetricsHistorySchema).check;
+
 function isInsideGitRepo(startDir: string): boolean {
   let dir = path.resolve(startDir);
   while (true) {
@@ -67,26 +101,25 @@ function getCurrentCommit(): string {
   }
 }
 
+function emptyHistory(): MetricsHistory {
+  return {
+    version: 1,
+    files: {},
+    capturedAt: new Date().toISOString(),
+  };
+}
+
 export function loadHistory(): MetricsHistory {
   const historyPath = path.join(getProjectDataDir(process.cwd()), HISTORY_FILE);
 
-  if (!fs.existsSync(historyPath)) {
-    return {
-      version: 1,
-      files: {},
-      capturedAt: new Date().toISOString(),
-    };
-  }
+  if (!fs.existsSync(historyPath)) return emptyHistory();
 
   try {
     const content = fs.readFileSync(historyPath, "utf-8");
-    return JSON.parse(content);
+    const parsed: LspBoundaryValue = JSON.parse(content);
+    return isMetricsHistory(parsed) ? parsed : emptyHistory();
   } catch {
-    return {
-      version: 1,
-      files: {},
-      capturedAt: new Date().toISOString(),
-    };
+    return emptyHistory();
   }
 }
 
@@ -116,9 +149,7 @@ export function captureSnapshot(
     entropy: number;
   },
 ): void {
-  if (!pendingHistory) {
-    pendingHistory = loadHistory();
-  }
+  pendingHistory ??= loadHistory();
 
   const relativePath = path.relative(process.cwd(), filePath);
   const commit = getCurrentCommit();
@@ -259,6 +290,7 @@ export function getTrendEmoji(trend: TrendDirection): string {
       return "📈";
     case "regressing":
       return "📉";
+    case "stable":
     default:
       return "➡️";
   }
@@ -283,6 +315,7 @@ export function getTrendSummary(history: MetricsHistory): GetTrendSummaryResultC
         }
         break;
       }
+      case "stable":
       default:
         stable++;
     }
@@ -311,9 +344,14 @@ export function formatTrendCell(filePath: string, history: MetricsHistory): stri
 
   const emoji = getTrendEmoji(delta.trend);
   const miSign = delta.mi > 0 ? "+" : "";
-  const miColor = delta.mi > 0 ? "🟢" : delta.mi < 0 ? "🔴" : "⚪";
+  const miColor = miTrendColor(delta.mi);
 
   return `${emoji} ${miColor}${miSign}${delta.mi}`;
+}
+
+function miTrendColor(mi: number): string {
+  if (mi > 0) return "🟢";
+  return mi < 0 ? "🔴" : "⚪";
 }
 
 export interface ProjectTDI {

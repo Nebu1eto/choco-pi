@@ -263,30 +263,193 @@ function parsedSchemaRequest(raw: string | undefined): number | undefined {
   return Number.isInteger(parsed) ? parsed : undefined;
 }
 
-export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependencies): void {
-  const { sources, clock } = deps;
-  const loadedInChild = sources.inChildLoad();
-  const requestedSchema = parsedSchemaRequest(deps.environment.requestedSchema);
-  if (
-    !loadedInChild &&
-    requestedSchema !== undefined &&
-    requestedSchema > HOST_BRIDGE_SCHEMA_VERSION
-  ) {
-    deps.warn(
-      `[host-bridge] CHOCO_PI_HOST_BRIDGE_SCHEMA=${requestedSchema} is newer than supported; sending schema ${HOST_BRIDGE_SCHEMA_VERSION}`,
-    );
-  }
+type InheritedAgentFields = Pick<
+  SubagentAgent,
+  | "parentId"
+  | "role"
+  | "model"
+  | "description"
+  | "background"
+  | "cwd"
+  | "toolCallId"
+  | "outputFile"
+  | "startedAt"
+>;
 
-  let generation = 0;
-  let active: ActiveSession | undefined;
-  let commandRegistered = false;
+const UNKNOWN_AGENT_FIELDS: InheritedAgentFields = {
+  parentId: null,
+  role: "unknown",
+  model: null,
+  description: "",
+  background: false,
+  cwd: null,
+  toolCallId: null,
+  outputFile: null,
+  startedAt: null,
+};
 
-  const ownsRecord = (session: ActiveSession) => (record: AgentRecordView) =>
+const RECORD_UNAVAILABLE_SUMMARY = "lost: the subagent record is no longer available";
+
+const STATUS_EVENTS = {
+  queued: "created",
+  running: "started",
+  completed: "completed",
+  failed: "failed",
+  stopped: "stopped",
+  lost: "stopped",
+} as const satisfies Record<SubagentStatus, SubagentEvent>;
+
+type HostCommand =
+  | { kind: "snapshot" }
+  | { kind: "goal-complete" }
+  | { kind: "stop-subagent"; id: string }
+  | { kind: "stop-shell"; id: string };
+
+function ownsRecordOf(session: ActiveSession): (record: AgentRecordView) => boolean {
+  return (record) =>
     session.owned.has(record.id) ||
     (record.parentAgentId !== undefined && session.owned.has(record.parentAgentId));
+}
 
-  function ownedRecords(session: ActiveSession): AgentRecordView[] {
-    const source = sources.subagents(session.sessionId, ownsRecord(session));
+function firstLineSummary(record: AgentRecordView): string | null {
+  return boundSummary(record.result?.split(/\r\n|\n|\r/, 1)[0]);
+}
+
+function lostAgent(agent: SubagentAgent, at: number, summary: string): SubagentAgent {
+  return { ...agent, status: "lost", finishedAt: at, summary };
+}
+
+function reconcileEvent(
+  previous: SubagentStatus | undefined,
+  status: SubagentStatus,
+): SubagentEvent | undefined {
+  if (previous === status) return undefined;
+  if (previous !== undefined && !isLive(previous) && previous !== "lost") return undefined;
+  if (previous === "lost" && isLive(status)) return "resumed";
+  return STATUS_EVENTS[status];
+}
+
+function terminalEventFor(status: SubagentStatus): "completed" | "failed" | "stopped" {
+  if (status === "completed") return "completed";
+  if (status === "failed") return "failed";
+  return "stopped";
+}
+
+function isUsageOnlyChange(
+  goal: GoalMirror,
+  written: GoalMirror | null | undefined,
+): written is GoalMirror {
+  if (written === undefined || written === null) return false;
+  return (
+    goal.goalId === written.goalId &&
+    goal.revision === written.revision &&
+    goal.objective === written.objective &&
+    goal.status === written.status &&
+    goal.pauseReason === written.pauseReason &&
+    goal.pausedBy === written.pausedBy
+  );
+}
+
+function cancelGoalTimer(session: ActiveSession): void {
+  session.goalTimer?.();
+  session.goalTimer = undefined;
+}
+
+function parseHostCommand(args: string): HostCommand | undefined {
+  const words = args
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word.length > 0);
+  const [verb, kind, id, ...rest] = words;
+  if (verb === "snapshot" && words.length === 1) return { kind: "snapshot" };
+  if (verb === "goal" && kind === "complete" && words.length === 2)
+    return { kind: "goal-complete" };
+  if (verb !== "stop" || id === undefined || rest.length > 0) return undefined;
+  if (kind === "subagent") return { kind: "stop-subagent", id };
+  if (kind === "shell") return { kind: "stop-shell", id };
+  return undefined;
+}
+
+function newActiveSession(
+  generation: number,
+  sessionId: string,
+  ctx: HostBridgeContext,
+  frames: boolean,
+): ActiveSession {
+  return {
+    generation,
+    sessionId,
+    ctx,
+    frames,
+    owned: new Set(),
+    agents: new Map(),
+    liveShells: new Map(),
+    lastFrameKey: undefined,
+    timer: undefined,
+    goalWritten: undefined,
+    goalPending: undefined,
+    goalTimer: undefined,
+  };
+}
+
+function warnAboutNewerSchema(deps: HostBridgeDependencies, loadedInChild: boolean): void {
+  const requestedSchema = parsedSchemaRequest(deps.environment.requestedSchema);
+  if (loadedInChild || requestedSchema === undefined) return;
+  if (requestedSchema <= HOST_BRIDGE_SCHEMA_VERSION) return;
+  deps.warn(
+    `[host-bridge] CHOCO_PI_HOST_BRIDGE_SCHEMA=${requestedSchema} is newer than supported; sending schema ${HOST_BRIDGE_SCHEMA_VERSION}`,
+  );
+}
+
+class HostBridgeRuntime {
+  private generation = 0;
+  private active: ActiveSession | undefined;
+  private commandRegistered = false;
+  private readonly pi: HostBridgeApi;
+  private readonly deps: HostBridgeDependencies;
+  private readonly sources: HostBridgeSources;
+  private readonly clock: HostBridgeClock;
+  private readonly loadedInChild: boolean;
+
+  constructor(pi: HostBridgeApi, deps: HostBridgeDependencies, loadedInChild: boolean) {
+    this.pi = pi;
+    this.deps = deps;
+    this.sources = deps.sources;
+    this.clock = deps.clock;
+    this.loadedInChild = loadedInChild;
+  }
+
+  subscribe(): void {
+    const { pi } = this;
+    for (const event of SUBAGENT_CHANNELS) {
+      pi.events.on(`subagents:${event}`, (payload) => {
+        this.onSubagentEvent(event, payload);
+      });
+    }
+    for (const event of SHELL_CHANNELS) {
+      pi.events.on(`shells:${event}`, (payload) => {
+        this.onShellEvent(event, payload);
+      });
+    }
+    pi.events.on("subagents:workflow_created", (payload) => {
+      this.onWorkflow("created", payload);
+    });
+    pi.events.on("subagents:workflow_completed", (payload) => {
+      this.onWorkflow("completed", payload);
+    });
+    pi.events.on("goal:changed", (payload) => {
+      this.onGoalChanged(payload);
+    });
+    pi.on("session_start", (event, ctx) => {
+      this.startSession(event.reason, ctx);
+    });
+    pi.on("session_shutdown", () => {
+      this.shutdown();
+    });
+  }
+
+  private ownedRecords(session: ActiveSession): AgentRecordView[] {
+    const source = this.sources.subagents(session.sessionId, ownsRecordOf(session));
     let records = source.records();
     for (;;) {
       const before = session.owned.size;
@@ -296,24 +459,24 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
     }
   }
 
-  function append(session: ActiveSession, customType: EntryType, data: RuntimeValue): boolean {
-    if (session !== active) return false;
+  private append(session: ActiveSession, customType: EntryType, data: RuntimeValue): boolean {
+    if (session !== this.active) return false;
     if (!ENTRY_VALIDATORS[customType](data)) {
       throw new Error(`host-bridge produced an invalid ${customType} entry`);
     }
     try {
-      pi.appendEntry(customType, data);
+      this.pi.appendEntry(customType, data);
       return true;
     } catch (error) {
       rethrowUnlessStaleContext(error);
-      deactivate(session);
+      this.deactivate(session);
       return false;
     }
   }
 
-  function liveAgentIds(session: ActiveSession): string[] {
-    if (sources.subagents(session.sessionId, ownsRecord(session)).available) {
-      return ownedRecords(session)
+  private liveAgentIds(session: ActiveSession): string[] {
+    if (this.sources.subagents(session.sessionId, ownsRecordOf(session)).available) {
+      return this.ownedRecords(session)
         .filter((record) => isLive(mapRecordStatus(record.status, record.completedAt)))
         .map((record) => record.id);
     }
@@ -322,7 +485,7 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
     return ids;
   }
 
-  function agentFromRecord(
+  private agentFromRecord(
     session: ActiveSession,
     record: AgentRecordView,
     status: SubagentStatus,
@@ -332,7 +495,7 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       id: record.id,
       parentId: record.parentAgentId ?? null,
       role: record.type,
-      model: recordModel(sources, session, record),
+      model: recordModel(this.sources, session, record),
       description: record.description,
       background: record.isBackground === true,
       cwd: recordCwd(record),
@@ -340,131 +503,119 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       outputFile: record.outputFile ?? null,
       status,
       startedAt: record.startedAt,
-      finishedAt: isLive(status) ? null : (record.completedAt ?? clock.now()),
+      finishedAt: isLive(status) ? null : (record.completedAt ?? this.clock.now()),
       summary,
     };
   }
 
-  function agentFromPayload(
+  private agentFromPayload(
     session: ActiveSession,
     payload: SubagentLifecyclePayload,
     status: SubagentStatus,
     summary: string | null,
   ): SubagentAgent {
-    const previous = session.agents.get(payload.id);
+    const inherited: InheritedAgentFields = session.agents.get(payload.id) ?? UNKNOWN_AGENT_FIELDS;
     return {
       id: payload.id,
-      parentId: payload.parentAgentId ?? previous?.parentId ?? null,
-      role: payload.type ?? previous?.role ?? "unknown",
-      model: payload.model ?? previous?.model ?? null,
-      description: payload.description ?? previous?.description ?? "",
-      background: payload.isBackground ?? previous?.background ?? false,
-      cwd: payload.cwd ?? previous?.cwd ?? null,
-      toolCallId: payload.toolCallId ?? previous?.toolCallId ?? null,
-      outputFile: payload.outputFile ?? previous?.outputFile ?? null,
+      parentId: payload.parentAgentId ?? inherited.parentId,
+      role: payload.type ?? inherited.role,
+      model: payload.model ?? inherited.model,
+      description: payload.description ?? inherited.description,
+      background: payload.isBackground ?? inherited.background,
+      cwd: payload.cwd ?? inherited.cwd,
+      toolCallId: payload.toolCallId ?? inherited.toolCallId,
+      outputFile: payload.outputFile ?? inherited.outputFile,
       status,
-      startedAt: payload.startedAt ?? previous?.startedAt ?? null,
-      finishedAt: isLive(status) ? null : (payload.completedAt ?? clock.now()),
+      startedAt: payload.startedAt ?? inherited.startedAt,
+      finishedAt: isLive(status) ? null : (payload.completedAt ?? this.clock.now()),
       summary,
     };
   }
 
-  function recordAgent(session: ActiveSession, event: SubagentEvent, agent: SubagentAgent): void {
+  private recordAgent(session: ActiveSession, event: SubagentEvent, agent: SubagentAgent): void {
     session.agents.set(agent.id, agent);
-    append(session, SUBAGENT_ENTRY_TYPE, {
+    this.append(session, SUBAGENT_ENTRY_TYPE, {
       schema: HOST_BRIDGE_SCHEMA_VERSION,
-      at: clock.now(),
+      at: this.clock.now(),
       event,
       agent,
-      live: liveAgentIds(session),
+      live: this.liveAgentIds(session),
     });
   }
 
-  function onSubagentEvent(event: SubagentEvent, payload: RuntimeValue): void {
-    const session = active;
+  private onSubagentEvent(event: SubagentEvent, payload: RuntimeValue): void {
+    const session = this.active;
     if (session === undefined || !isSubagentLifecyclePayload(payload)) return;
     session.owned.add(payload.id);
-    const record = sources.subagents(session.sessionId, ownsRecord(session)).record(payload.id);
+    const record = this.sources
+      .subagents(session.sessionId, ownsRecordOf(session))
+      .record(payload.id);
     const previous = session.agents.get(payload.id)?.status;
+    const terminal = terminalStatusFor(event);
     const status =
-      terminalStatusFor(event) ??
+      terminal ??
       (record === undefined
         ? mapRecordStatus(payload.status ?? "running", payload.completedAt ?? undefined)
         : mapRecordStatus(record.status, record.completedAt));
-    const summary = terminalStatusFor(event) === undefined ? null : boundSummary(payload.summary);
+    const summary = terminal === undefined ? null : boundSummary(payload.summary);
     const resumed =
       (event === "created" || event === "started") && previous !== undefined && !isLive(previous);
     const agent =
       record === undefined
-        ? agentFromPayload(session, payload, status, summary)
-        : agentFromRecord(session, record, status, summary);
-    recordAgent(session, resumed ? "resumed" : event, agent);
-    ensureLoop(session);
+        ? this.agentFromPayload(session, payload, status, summary)
+        : this.agentFromRecord(session, record, status, summary);
+    this.recordAgent(session, resumed ? "resumed" : event, agent);
+    this.schedule(session);
   }
 
-  function onShellEvent(event: ShellEvent, payload: RuntimeValue): void {
-    const session = active;
+  private onShellEvent(event: ShellEvent, payload: RuntimeValue): void {
+    const session = this.active;
     if (session === undefined || !isShellLifecyclePayload(payload)) return;
     const shell = pickShellRecord(payload);
     const known =
       session.liveShells.has(shell.id) ||
-      sources
+      this.sources
         .shells(session.sessionId)
         .shells()
         .some((result) => result.shellId === shell.id);
     if (!known && event !== "started") return;
     if (event === "started") session.liveShells.set(shell.id, shell);
     else session.liveShells.delete(shell.id);
-    append(session, SHELL_ENTRY_TYPE, {
+    this.append(session, SHELL_ENTRY_TYPE, {
       schema: HOST_BRIDGE_SCHEMA_VERSION,
-      at: clock.now(),
+      at: this.clock.now(),
       event,
       shell,
       live: [...session.liveShells.keys()],
     });
-    ensureLoop(session);
+    this.schedule(session);
   }
 
-  function cancelGoalTimer(session: ActiveSession): void {
-    session.goalTimer?.();
-    session.goalTimer = undefined;
-  }
-
-  function appendGoal(session: ActiveSession, goal: GoalMirror | null): void {
+  private appendGoal(session: ActiveSession, goal: GoalMirror | null): void {
     cancelGoalTimer(session);
     session.goalPending = undefined;
     const data: GoalEntry = {
       schema: HOST_BRIDGE_SCHEMA_VERSION,
-      at: clock.now(),
+      at: this.clock.now(),
       goal,
     };
-    if (append(session, GOAL_ENTRY_TYPE, data)) session.goalWritten = goal;
+    if (this.append(session, GOAL_ENTRY_TYPE, data)) session.goalWritten = goal;
   }
 
-  function flushPendingGoal(session: ActiveSession): void {
+  private flushPendingGoal(session: ActiveSession): void {
     const pending = session.goalPending;
-    if (pending !== undefined) appendGoal(session, pending);
+    if (pending !== undefined) this.appendGoal(session, pending);
     else cancelGoalTimer(session);
   }
 
-  function onGoalChanged(payload: RuntimeValue): void {
-    const session = active;
+  private onGoalChanged(payload: RuntimeValue): void {
+    const session = this.active;
     if (session === undefined) return;
     const goal = goalMirror(payload);
     if (goal === undefined) return;
     const written = session.goalWritten;
-    const usageOnly =
-      goal !== null &&
-      written !== undefined &&
-      written !== null &&
-      goal.goalId === written.goalId &&
-      goal.revision === written.revision &&
-      goal.objective === written.objective &&
-      goal.status === written.status &&
-      goal.pauseReason === written.pauseReason &&
-      goal.pausedBy === written.pausedBy;
-    if (!usageOnly) {
-      appendGoal(session, goal);
+    if (goal === null || !isUsageOnlyChange(goal, written)) {
+      this.appendGoal(session, goal);
       return;
     }
     if (goal.activeSeconds === written.activeSeconds) {
@@ -473,60 +624,53 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       return;
     }
     session.goalPending = goal;
-    session.goalTimer ??= clock.setTimeout(() => {
+    session.goalTimer ??= this.clock.setTimeout(() => {
       session.goalTimer = undefined;
-      if (session === active) flushPendingGoal(session);
+      if (session === this.active) this.flushPendingGoal(session);
     }, GOAL_USAGE_INTERVAL_MS);
   }
 
-  function onWorkflow(kind: "created" | "completed", payload: RuntimeValue): void {
-    const session = active;
+  private onWorkflow(kind: "created" | "completed", payload: RuntimeValue): void {
+    const session = this.active;
     if (session === undefined || !isWorkflowPayload(payload)) return;
     const agentIds: string[] = [];
     for (const step of payload.steps) if (step.agentId !== undefined) agentIds.push(step.agentId);
     const data: WorkflowEntry = {
       schema: HOST_BRIDGE_SCHEMA_VERSION,
-      at: clock.now(),
+      at: this.clock.now(),
       event: kind === "completed" && payload.status === "cancelled" ? "cancelled" : kind,
       workflow: { id: payload.workflowId, title: payload.name, agentIds },
     };
-    append(session, WORKFLOW_ENTRY_TYPE, data);
+    this.append(session, WORKFLOW_ENTRY_TYPE, data);
   }
 
-  function reconcile(session: ActiveSession, records: readonly AgentRecordView[]): void {
+  private reconcile(session: ActiveSession, records: readonly AgentRecordView[]): void {
     const present = new Set<string>();
     for (const record of records) {
       present.add(record.id);
       const status = mapRecordStatus(record.status, record.completedAt);
-      const previous = session.agents.get(record.id)?.status;
-      if (previous === status) continue;
-      if (previous !== undefined && !isLive(previous) && previous !== "lost") continue;
-      let event: SubagentEvent;
-      if (previous === "lost" && isLive(status)) event = "resumed";
-      else if (status === "queued") event = "created";
-      else if (status === "running") event = "started";
-      else if (status === "completed") event = "completed";
-      else if (status === "failed") event = "failed";
-      else event = "stopped";
-      const summary = isLive(status)
-        ? null
-        : boundSummary(record.result?.split(/\r\n|\n|\r/, 1)[0]);
-      recordAgent(session, event, agentFromRecord(session, record, status, summary));
-      if (session !== active) return;
+      const event = reconcileEvent(session.agents.get(record.id)?.status, status);
+      if (event === undefined) continue;
+      const summary = isLive(status) ? null : firstLineSummary(record);
+      this.recordAgent(session, event, this.agentFromRecord(session, record, status, summary));
+      if (session !== this.active) return;
     }
+    this.markVanishedAgentsLost(session, present);
+  }
+
+  private markVanishedAgentsLost(session: ActiveSession, present: ReadonlySet<string>): void {
     for (const [id, agent] of session.agents) {
       if (!isLive(agent.status) || present.has(id)) continue;
-      recordAgent(session, "lost", {
-        ...agent,
-        status: "lost",
-        finishedAt: clock.now(),
-        summary: "lost: the subagent record is no longer available",
-      });
-      if (session !== active) return;
+      this.recordAgent(
+        session,
+        "lost",
+        lostAgent(agent, this.clock.now(), RECORD_UNAVAILABLE_SUMMARY),
+      );
+      if (session !== this.active) return;
     }
   }
 
-  function progressSubagent(record: AgentRecordView): ProgressSubagent {
+  private progressSubagent(record: AgentRecordView): ProgressSubagent {
     return {
       id: record.id,
       status: mapRecordStatus(record.status, record.completedAt),
@@ -534,18 +678,13 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       tokens: totalTokens(record),
       turnCount: null,
       maxTurns: maxTurnsOf(record),
-      durationMs: Math.max(0, clock.now() - record.startedAt),
+      durationMs: Math.max(0, this.clock.now() - record.startedAt),
       activity: null,
     };
   }
 
-  function tick(session: ActiveSession): void {
-    session.timer = undefined;
-    if (session !== active) return;
-    const records = ownedRecords(session);
-    reconcile(session, records);
-    if (session !== active) return;
-    const shellSource = sources.shells(session.sessionId);
+  private runningShellProgress(sessionId: string): ProgressShell[] {
+    const shellSource = this.sources.shells(sessionId);
     const shells: ProgressShell[] = [];
     for (const result of shellSource.shells()) {
       if (result.state !== "running") continue;
@@ -555,18 +694,27 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
         bytes: shellSource.bytes(result.shellId),
       });
     }
-    const subagents: ProgressSubagent[] = [];
-    for (const record of records) {
-      const item = progressSubagent(record);
-      if (isLive(item.status)) subagents.push(item);
-    }
-    const anyLive = subagents.length > 0 || shells.length > 0 || liveAgentIds(session).length > 0;
-    if (session.frames) sendFrame(session, subagents, shells);
-    if (session !== active) return;
-    if (anyLive || session.liveShells.size > 0) schedule(session);
+    return shells;
   }
 
-  function sendFrame(
+  private tick(session: ActiveSession): void {
+    session.timer = undefined;
+    if (session !== this.active) return;
+    const records = this.ownedRecords(session);
+    this.reconcile(session, records);
+    if (session !== this.active) return;
+    const shells = this.runningShellProgress(session.sessionId);
+    const subagents = records
+      .map((record) => this.progressSubagent(record))
+      .filter((item) => isLive(item.status));
+    const anyLive =
+      subagents.length > 0 || shells.length > 0 || this.liveAgentIds(session).length > 0;
+    if (session.frames) this.sendFrame(session, subagents, shells);
+    if (session !== this.active) return;
+    if (anyLive || session.liveShells.size > 0) this.schedule(session);
+  }
+
+  private sendFrame(
     session: ActiveSession,
     subagents: ProgressSubagent[],
     shells: ProgressShell[],
@@ -580,7 +728,7 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
     session.lastFrameKey = key;
     const frame: ProgressFrame = {
       schema: HOST_BRIDGE_SCHEMA_VERSION,
-      at: clock.now(),
+      at: this.clock.now(),
       subagents,
       shells,
     };
@@ -588,35 +736,36 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       session.ctx.ui.setStatus(HOST_BRIDGE_STATUS_KEY, JSON.stringify(frame));
     } catch (error) {
       rethrowUnlessStaleContext(error);
-      deactivate(session);
+      this.deactivate(session);
     }
   }
 
-  function schedule(session: ActiveSession): void {
-    if (session !== active || session.timer !== undefined) return;
-    session.timer = clock.setTimeout(() => tick(session), FRAME_INTERVAL_MS);
+  private schedule(session: ActiveSession): void {
+    if (session !== this.active || session.timer !== undefined) return;
+    session.timer = this.clock.setTimeout(() => {
+      this.tick(session);
+    }, FRAME_INTERVAL_MS);
   }
 
-  function ensureLoop(session: ActiveSession): void {
-    schedule(session);
-  }
-
-  function deactivate(session: ActiveSession): void {
+  private deactivate(session: ActiveSession): void {
     session.timer?.();
     session.timer = undefined;
     cancelGoalTimer(session);
     session.goalPending = undefined;
-    if (active === session) active = undefined;
+    if (this.active === session) this.active = undefined;
   }
 
-  function restore(session: ActiveSession, reason: SessionStartReason): void {
-    const restored = restoreFromBranch(session.ctx.sessionManager.getBranch());
+  private restoreAgents(
+    session: ActiveSession,
+    restored: ReadonlyMap<string, SubagentAgent>,
+    reason: SessionStartReason,
+  ): boolean {
     const mayAdopt = reason !== "fork";
-    const candidates = sources.subagents(session.sessionId, (record) =>
-      restored.agents.has(record.id),
+    const candidates = this.sources.subagents(session.sessionId, (record) =>
+      restored.has(record.id),
     );
     const lost: SubagentAgent[] = [];
-    for (const [id, agent] of restored.agents) {
+    for (const [id, agent] of restored) {
       if (mayAdopt && candidates.record(id) !== undefined) {
         session.owned.add(id);
         session.agents.set(id, agent);
@@ -625,80 +774,100 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       }
     }
     for (const agent of lost) {
-      recordAgent(session, "lost", {
-        ...agent,
-        status: "lost",
-        finishedAt: clock.now(),
-        summary: `lost: no live runtime after ${reason}`,
-      });
-      if (session !== active) return;
+      this.recordAgent(
+        session,
+        "lost",
+        lostAgent(agent, this.clock.now(), `lost: no live runtime after ${reason}`),
+      );
+      if (session !== this.active) return false;
     }
+    return true;
+  }
+
+  private restoreShells(
+    session: ActiveSession,
+    restored: ReadonlyMap<string, ShellRecord>,
+    mayAdopt: boolean,
+  ): boolean {
     const liveShells = new Map(
-      sources
+      this.sources
         .shells(session.sessionId)
         .shells()
         .filter((result) => result.state === "running")
         .map((result) => [result.shellId, result]),
     );
-    for (const [id, shell] of restored.shells) {
+    for (const [id, shell] of restored) {
       if (mayAdopt && liveShells.has(id)) {
         session.liveShells.set(id, shell);
         continue;
       }
-      append(session, SHELL_ENTRY_TYPE, {
+      this.append(session, SHELL_ENTRY_TYPE, {
         schema: HOST_BRIDGE_SCHEMA_VERSION,
-        at: clock.now(),
+        at: this.clock.now(),
         event: "lost",
         shell,
         live: [...session.liveShells.keys()].filter((liveId) => liveId !== id),
       });
-      if (session !== active) return;
+      if (session !== this.active) return false;
     }
-    if (session.agents.size > 0 || session.liveShells.size > 0) ensureLoop(session);
+    return true;
   }
 
-  function snapshot(session: ActiveSession): void {
-    appendGoal(session, goalMirror(sources.goals(session.sessionId).goal()) ?? null);
-    const records = ownedRecords(session);
-    const current = new Map<string, SubagentStatus>();
-    for (const record of records) {
-      current.set(record.id, mapRecordStatus(record.status, record.completedAt));
-    }
-    if (sources.subagents(session.sessionId, ownsRecord(session)).available) {
-      const byId = new Map(records.map((record) => [record.id, record]));
-      for (const [id, agent] of session.agents) {
-        if (!isLive(agent.status)) continue;
-        const status = current.get(id);
-        if (status !== undefined && isLive(status)) continue;
-        const record = byId.get(id);
-        if (record === undefined || status === undefined) {
-          recordAgent(session, "lost", {
-            ...agent,
-            status: "lost",
-            finishedAt: clock.now(),
-            summary: "lost: the subagent record is no longer available",
-          });
-        } else {
-          const event =
-            status === "completed" ? "completed" : status === "failed" ? "failed" : "stopped";
-          const summary = boundSummary(record.result?.split(/\r\n|\n|\r/, 1)[0]);
-          recordAgent(session, event, agentFromRecord(session, record, status, summary));
-        }
-        if (session !== active) return;
+  private restore(session: ActiveSession, reason: SessionStartReason): void {
+    const restored = restoreFromBranch(session.ctx.sessionManager.getBranch());
+    if (!this.restoreAgents(session, restored.agents, reason)) return;
+    if (!this.restoreShells(session, restored.shells, reason !== "fork")) return;
+    if (session.agents.size > 0 || session.liveShells.size > 0) this.schedule(session);
+  }
+
+  private settleFinishedAgents(
+    session: ActiveSession,
+    records: readonly AgentRecordView[],
+    current: ReadonlyMap<string, SubagentStatus>,
+  ): boolean {
+    const byId = new Map(records.map((record) => [record.id, record]));
+    for (const [id, agent] of session.agents) {
+      if (!isLive(agent.status)) continue;
+      const status = current.get(id);
+      if (status !== undefined && isLive(status)) continue;
+      const record = byId.get(id);
+      if (record === undefined || status === undefined) {
+        this.recordAgent(
+          session,
+          "lost",
+          lostAgent(agent, this.clock.now(), RECORD_UNAVAILABLE_SUMMARY),
+        );
+      } else {
+        const summary = firstLineSummary(record);
+        const finished = this.agentFromRecord(session, record, status, summary);
+        this.recordAgent(session, terminalEventFor(status), finished);
       }
+      if (session !== this.active) return false;
     }
+    return true;
+  }
+
+  private announceLiveAgents(
+    session: ActiveSession,
+    records: readonly AgentRecordView[],
+    current: ReadonlyMap<string, SubagentStatus>,
+  ): boolean {
     for (const record of records) {
       const status = current.get(record.id);
       if (status === undefined || !isLive(status)) continue;
-      session.agents.set(record.id, agentFromRecord(session, record, status, null));
+      session.agents.set(record.id, this.agentFromRecord(session, record, status, null));
     }
     for (const record of records) {
       const agent = session.agents.get(record.id);
       if (agent === undefined || !isLive(agent.status)) continue;
-      recordAgent(session, "started", agent);
-      if (session !== active) return;
+      this.recordAgent(session, "started", agent);
+      if (session !== this.active) return false;
     }
-    const shellSource = sources.shells(session.sessionId);
+    return true;
+  }
+
+  private announceLiveShells(session: ActiveSession): boolean {
+    const shellSource = this.sources.shells(session.sessionId);
     if (shellSource.available) session.liveShells.clear();
     for (const result of shellSource.shells()) {
       if (result.state !== "running") continue;
@@ -706,107 +875,111 @@ export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependenci
       session.liveShells.set(shell.id, shell);
     }
     for (const shell of session.liveShells.values()) {
-      append(session, SHELL_ENTRY_TYPE, {
+      this.append(session, SHELL_ENTRY_TYPE, {
         schema: HOST_BRIDGE_SCHEMA_VERSION,
-        at: clock.now(),
+        at: this.clock.now(),
         event: "started",
         shell,
         live: [...session.liveShells.keys()],
       });
-      if (session !== active) return;
+      if (session !== this.active) return false;
     }
-    ensureLoop(session);
+    return true;
   }
 
-  async function runCommand(args: string, ctx: HostBridgeContext): Promise<void> {
-    const session = active;
+  private snapshot(session: ActiveSession): void {
+    this.appendGoal(session, goalMirror(this.sources.goals(session.sessionId).goal()) ?? null);
+    const records = this.ownedRecords(session);
+    const current = new Map<string, SubagentStatus>();
+    for (const record of records) {
+      current.set(record.id, mapRecordStatus(record.status, record.completedAt));
+    }
+    const recordsAvailable = this.sources.subagents(
+      session.sessionId,
+      ownsRecordOf(session),
+    ).available;
+    if (recordsAvailable && !this.settleFinishedAgents(session, records, current)) return;
+    if (!this.announceLiveAgents(session, records, current)) return;
+    if (!this.announceLiveShells(session)) return;
+    this.schedule(session);
+  }
+
+  private stopSubagent(session: ActiveSession, sessionId: string, id: string): void {
+    const owned = this.ownedRecords(session).some((record) => record.id === id);
+    if (!owned || !this.sources.subagents(sessionId, ownsRecordOf(session)).stop(id)) {
+      throw new Error(`Subagent not found or not running: ${id}`);
+    }
+  }
+
+  private async stopShell(session: ActiveSession, sessionId: string, id: string): Promise<void> {
+    const owned = this.sources
+      .shells(sessionId)
+      .shells()
+      .some((result) => result.shellId === id);
+    if (!owned) throw new Error(`Shell not found: ${id}`);
+    const commandGeneration = session.generation;
+    await this.sources.shells(sessionId).stop(id);
+    if (commandGeneration !== this.generation || session !== this.active) return;
+    this.schedule(session);
+  }
+
+  private async runCommand(args: string, ctx: HostBridgeContext): Promise<void> {
+    const session = this.active;
     if (ctx.mode !== "rpc") throw new Error("host-bridge commands are available only in rpc mode");
     const sessionId = ctx.sessionManager.getSessionId();
     if (session === undefined || session.sessionId !== sessionId) {
       throw new Error("host-bridge is not active for this session");
     }
-    const words = args
-      .trim()
-      .split(/\s+/)
-      .filter((word) => word.length > 0);
-    const [verb, kind, id, ...rest] = words;
-    if (verb === "snapshot" && words.length === 1) {
-      snapshot(session);
+    const command = parseHostCommand(args);
+    if (command === undefined) throw new Error(COMMAND_USAGE);
+    if (command.kind === "snapshot") {
+      this.snapshot(session);
       return;
     }
-    if (verb === "goal" && kind === "complete" && words.length === 2) {
-      sources.goals(sessionId).complete(ctx);
+    if (command.kind === "goal-complete") {
+      this.sources.goals(sessionId).complete(ctx);
       return;
     }
-    if (verb === "stop" && id !== undefined && rest.length === 0) {
-      if (kind === "subagent") {
-        const owned = ownedRecords(session).some((record) => record.id === id);
-        if (!owned || !sources.subagents(sessionId, ownsRecord(session)).stop(id)) {
-          throw new Error(`Subagent not found or not running: ${id}`);
-        }
-        return;
-      }
-      if (kind === "shell") {
-        const owned = sources
-          .shells(sessionId)
-          .shells()
-          .some((result) => result.shellId === id);
-        if (!owned) throw new Error(`Shell not found: ${id}`);
-        const commandGeneration = session.generation;
-        await sources.shells(sessionId).stop(id);
-        if (commandGeneration !== generation || session !== active) return;
-        ensureLoop(session);
-        return;
-      }
+    if (command.kind === "stop-subagent") {
+      this.stopSubagent(session, sessionId, command.id);
+      return;
     }
-    throw new Error(COMMAND_USAGE);
+    await this.stopShell(session, sessionId, command.id);
   }
 
-  for (const event of SUBAGENT_CHANNELS) {
-    pi.events.on(`subagents:${event}`, (payload) => onSubagentEvent(event, payload));
+  private registerCommandOnce(): void {
+    if (this.commandRegistered) return;
+    this.commandRegistered = true;
+    this.pi.registerCommand(HOST_BRIDGE_COMMAND, {
+      description: "Host bridge control (rpc only): snapshot, stop, goal complete",
+      handler: (args, commandCtx) => this.runCommand(args, commandCtx),
+    });
   }
-  for (const event of SHELL_CHANNELS) {
-    pi.events.on(`shells:${event}`, (payload) => onShellEvent(event, payload));
-  }
-  pi.events.on("subagents:workflow_created", (payload) => onWorkflow("created", payload));
-  pi.events.on("subagents:workflow_completed", (payload) => onWorkflow("completed", payload));
-  pi.events.on("goal:changed", onGoalChanged);
 
-  pi.on("session_start", (event, ctx) => {
-    generation += 1;
-    if (active !== undefined) deactivate(active);
+  private startSession(reason: SessionStartReason, ctx: HostBridgeContext): void {
+    this.generation += 1;
+    if (this.active !== undefined) this.deactivate(this.active);
     const sessionId = ctx.sessionManager.getSessionId();
-    if (loadedInChild || sources.isChildSession(sessionId)) return;
+    if (this.loadedInChild || this.sources.isChildSession(sessionId)) return;
     const rpc = ctx.mode === "rpc";
-    const session: ActiveSession = {
-      generation,
-      sessionId,
-      ctx,
-      frames: hostFramesEnabled(ctx.mode, deps.environment.host),
-      owned: new Set(),
-      agents: new Map(),
-      liveShells: new Map(),
-      lastFrameKey: undefined,
-      timer: undefined,
-      goalWritten: undefined,
-      goalPending: undefined,
-      goalTimer: undefined,
-    };
-    active = session;
-    if (rpc && !commandRegistered) {
-      commandRegistered = true;
-      pi.registerCommand(HOST_BRIDGE_COMMAND, {
-        description: "Host bridge control (rpc only): snapshot, stop, goal complete",
-        handler: (args, commandCtx) => runCommand(args, commandCtx),
-      });
-    }
-    restore(session, event.reason);
-  });
+    const frames = hostFramesEnabled(ctx.mode, this.deps.environment.host);
+    const session = newActiveSession(this.generation, sessionId, ctx, frames);
+    this.active = session;
+    if (rpc) this.registerCommandOnce();
+    this.restore(session, reason);
+  }
 
-  pi.on("session_shutdown", () => {
-    generation += 1;
-    if (active === undefined) return;
-    flushPendingGoal(active);
-    if (active !== undefined) deactivate(active);
-  });
+  private shutdown(): void {
+    this.generation += 1;
+    const session = this.active;
+    if (session === undefined) return;
+    this.flushPendingGoal(session);
+    if (this.active !== undefined) this.deactivate(this.active);
+  }
+}
+
+export function registerHostBridge(pi: HostBridgeApi, deps: HostBridgeDependencies): void {
+  const loadedInChild = deps.sources.inChildLoad();
+  warnAboutNewerSchema(deps, loadedInChild);
+  new HostBridgeRuntime(pi, deps, loadedInChild).subscribe();
 }

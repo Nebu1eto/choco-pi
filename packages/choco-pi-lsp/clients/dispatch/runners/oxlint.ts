@@ -170,40 +170,40 @@ function parseOxlintJson(raw: string, filePath: string): Diagnostic[] {
   if (!trimmed.startsWith("{")) return [];
   let parsed: OxlintJsonReport;
   try {
-    const value = JSON.parse(trimmed);
+    const value: unknown = JSON.parse(trimmed);
     if (!isOxlintJsonReport(value)) return [];
     parsed = value;
   } catch {
     return [];
   }
-  const diagnostics: Diagnostic[] = [];
-  for (const d of parsed.diagnostics ?? []) {
-    const rule = extractOxlintRule(d.code);
-    const label = d.labels?.[0]?.span;
-    const lineNum = label?.line ?? 1;
-    const colNum = label?.column ?? 1;
-    const severity = d.severity === "error" ? "error" : "warning";
-    const help = d.help?.trim();
-    diagnostics.push({
-      id: `oxlint-${rule}-${lineNum}`,
-      message: `${d.message ?? "oxlint issue"} (${rule})`,
-      filePath,
-      line: lineNum,
-      column: colNum,
-      severity,
-      semantic: severity === "error" ? "blocking" : "warning",
-      tool: "oxlint",
-      rule,
-      fixSuggestion: help && help.length > 0 ? help : undefined,
-    });
-  }
-  return diagnostics;
+  return (parsed.diagnostics ?? []).map((d) => oxlintDiagnostic(d, filePath));
+}
+
+function oxlintDiagnostic(d: OxlintJsonDiagnostic, filePath: string): Diagnostic {
+  const rule = extractOxlintRule(d.code);
+  const label = d.labels?.[0]?.span;
+  const lineNum = label?.line ?? 1;
+  const colNum = label?.column ?? 1;
+  const severity = d.severity === "error" ? "error" : "warning";
+  const help = d.help?.trim();
+  return {
+    id: `oxlint-${rule}-${lineNum}`,
+    message: `${d.message ?? "oxlint issue"} (${rule})`,
+    filePath,
+    line: lineNum,
+    column: colNum,
+    severity,
+    semantic: severity === "error" ? "blocking" : "warning",
+    tool: "oxlint",
+    rule,
+    fixSuggestion: help && help.length > 0 ? help : undefined,
+  };
 }
 
 function parseOxlintUnix(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split("\n")) {
-    const match = line.match(/^(.+):(\d+):(\d+):\s*(.+?)\s*\(([^)]+)\)$/);
+    const match = /^(.+):(\d+):(\d+):\s*(.+?)\s*\(([^)]+)\)$/.exec(line);
     if (match) {
       const [, _file, lineStr, _col, message, rule] = match;
       diagnostics.push({

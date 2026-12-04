@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -70,10 +71,12 @@ async function run(extension: ExtensionFactory): Promise<Trace> {
   const host = await createHost({
     extensions: [extension],
     contextWindow: 100_000,
-    respond: async (index) =>
-      index < 2
-        ? reply(`R${index}`, { tool: true, usageInput: 90_000 })
-        : reply(`R${index}`, { usageInput: 90_000 }),
+    respond: (index) =>
+      Promise.resolve(
+        index < 2
+          ? reply(`R${index}`, { tool: true, usageInput: 90_000 })
+          : reply(`R${index}`, { usageInput: 90_000 }),
+      ),
   });
   try {
     await host.session.prompt("GO");

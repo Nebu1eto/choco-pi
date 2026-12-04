@@ -12,6 +12,7 @@ import type { TurnCheckpointInfo } from "../core/checkpoints.ts";
 import type { RecordsReader, FindingsSummary } from "../../lib/changes/findings.ts";
 import type { DiffPaneDefault, DiffPaneWrap } from "../../lib/agent-preferences.ts";
 import { markdownFailure, markdownText } from "../../lib/changes/markdown.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import type { PaneHost, PaneTui } from "../host/types.ts";
 import type { PaneStyler } from "./format.ts";
@@ -60,21 +61,21 @@ export type DiffPaneDependencies = {
   probe(ui: ExtensionUIContext): PaneTui | undefined;
   styler(ctx: ExtensionContext): PaneStyler;
   renderFileBody?: FileBodyRenderer;
-  listTurns?(ctx: ExtensionContext): readonly TurnCheckpointInfo[];
-  sessionBaseline?(ctx: ExtensionContext): SessionBaselineChoice;
-  defaultBranchBase?(cwd: string): Promise<DefaultBaseChoice>;
+  listTurns?: (ctx: ExtensionContext) => readonly TurnCheckpointInfo[];
+  sessionBaseline?: (ctx: ExtensionContext) => SessionBaselineChoice;
+  defaultBranchBase?: (cwd: string) => Promise<DefaultBaseChoice>;
   scratchDir?(ctx: ExtensionContext): string | undefined;
   readRecords?: RecordsReader;
   readComments?: CommentReader;
-  headerBox?(ctx: ExtensionContext): Promise<HeaderBoxRenderer | undefined>;
-  fileChangedAt?(absolutePath: string): Promise<number | null>;
+  headerBox?: (ctx: ExtensionContext) => Promise<HeaderBoxRenderer | undefined>;
+  fileChangedAt?: (absolutePath: string) => Promise<number | null>;
   notesFile?(ctx: ExtensionContext): string | undefined;
   notesIo?: PrefsIo;
-  copyText?(text: string): Promise<void>;
-  readDefaultStatus?(): Promise<DiffPaneDefault>;
+  copyText?: (text: string) => Promise<void>;
+  readDefaultStatus?: () => Promise<DiffPaneDefault>;
   writeDefaultStatus?(status: DiffPaneDefault): Promise<void>;
   onDefaultStatusChange?(listener: (status: DiffPaneDefault) => void): () => void;
-  readWrapMode?(): Promise<DiffPaneWrap>;
+  readWrapMode?: () => Promise<DiffPaneWrap>;
   writeWrapMode?(mode: DiffPaneWrap): Promise<void>;
   onWrapModeChange?(listener: (mode: DiffPaneWrap) => void): () => void;
   env?: Readonly<Partial<Record<string, string>>>;
@@ -132,7 +133,7 @@ export type DiffPaneProbe = {
 };
 
 export function errorText(error: RuntimeValue): string {
-  const text = error instanceof Error ? error.message : String(error);
+  const text = errorMessage(error);
   return text.split("\n")[0] || "unknown error";
 }
 

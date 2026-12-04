@@ -3,7 +3,6 @@ import type { DiffStore } from "../../lib/changes/git/model.ts";
 import type { DiffPaneWrap } from "../../lib/agent-preferences.ts";
 import { sanitizeTerminalText } from "../../lib/changes/terminal-text.ts";
 import { editorRendersMarkdown, markdownText } from "../../lib/changes/markdown.ts";
-import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { createDockHost } from "../host/dock-host.ts";
 import {
   BORDER_WIDTH,
@@ -95,30 +94,46 @@ export function ensureView(pane: DiffPaneController, session: Session, store: Di
         session.host?.unfocus();
         session.escapeArmedUntil = pane.deps.clock.now() + DOUBLE_ESCAPE_MS;
       },
-      close: () => closePane(pane, session),
-      resizeBy: (delta) => setWidth(pane, session, effectiveWidth(pane, session) + delta),
-      refresh: () => manualRefresh(pane, session),
+      close: () => {
+        closePane(pane, session);
+      },
+      resizeBy: (delta) => {
+        setWidth(pane, session, effectiveWidth(pane, session) + delta);
+      },
+      refresh: () => {
+        manualRefresh(pane, session);
+      },
       requestRender: () => session.host?.requestRender(),
       isToggleKey: (data) => matchesKey(data, TOGGLE_SHORTCUT),
       isFocusKey: (data) => matchesKey(data, FOCUS_SHORTCUT),
-      ask: (target) => ask(pane, session, target),
-      copy: (target) => copy(pane, session, target),
-      addNote: (file, hunk, text) => addNote(pane, session, file, hunk, text),
+      ask: (target) => {
+        ask(pane, session, target);
+      },
+      copy: (target) => {
+        copy(pane, session, target);
+      },
+      addNote: (file, hunk, text) => {
+        addNote(pane, session, file, hunk, text);
+      },
       sendNotes: () =>
-        void sendNotes(pane, session).catch((error: RuntimeValue) =>
+        void sendNotes(pane, session).catch((cause: unknown) => {
           reportFailure(
             pane,
             session,
-            `Cannot put the notes in the editor: ${errorText(error)}`,
-            error,
-          ),
-        ),
+            `Cannot put the notes in the editor: ${errorText(cause)}`,
+            cause,
+          );
+        }),
       cycleSource: () =>
-        void cycleSource(pane, session).catch((error: RuntimeValue) =>
-          reportFailure(pane, session, `Cannot change the diff source: ${errorText(error)}`, error),
-        ),
-      stepTurn: (delta) => stepTurn(pane, session, delta),
-      startReview: () => startReview(pane, session),
+        void cycleSource(pane, session).catch((cause: unknown) => {
+          reportFailure(pane, session, `Cannot change the diff source: ${errorText(cause)}`, cause);
+        }),
+      stepTurn: (delta) => {
+        stepTurn(pane, session, delta);
+      },
+      startReview: () => {
+        startReview(pane, session);
+      },
       toggleWrap: () => {
         const next: DiffPaneWrap = session.wrapMode === "soft-wrap" ? "ellipsis" : "soft-wrap";
         void setWrapMode(pane, session, next);
@@ -160,6 +175,53 @@ export function dockBlocker(pane: DiffPaneController, session: Session): string 
   return undefined;
 }
 
+type PaneTuiReach = { ok: true; tui: NonNullable<Session["tui"]> } | { ok: false; reason: string };
+
+function reachPaneTui(pane: DiffPaneController, session: Session): PaneTuiReach {
+  const ctx = session.ctx;
+  if (ctx.mode !== "tui") return { ok: false, reason: "The diff pane needs the terminal UI." };
+  session.tui ??= pane.deps.probe(ctx.ui);
+  const tui = session.tui;
+  if (!tui) return { ok: false, reason: "The diff pane could not reach the terminal UI." };
+  if (tui.mode !== "fullscreen") {
+    return {
+      ok: false,
+      reason: "The diff pane needs fullscreen mode (/settings, TUI mode); showing a list instead.",
+    };
+  }
+  if (!canHostPane(tui.terminal.columns)) {
+    const needed = MIN_PANE_WIDTH + MIN_TRANSCRIPT_WIDTH + BORDER_WIDTH;
+    return {
+      ok: false,
+      reason: `The terminal is ${tui.terminal.columns} columns wide; the diff pane needs ${needed}. Showing a list instead.`,
+    };
+  }
+  return { ok: true, tui };
+}
+
+function listenForDoubleEscape(
+  pane: DiffPaneController,
+  session: Session,
+  tui: NonNullable<Session["tui"]>,
+  host: PaneHost,
+): void {
+  session.removeInputListener = tui.addInputListener((data) => {
+    if (isKeyRelease(data)) return undefined;
+    const armedUntil = session.escapeArmedUntil;
+    session.escapeArmedUntil = undefined;
+    if (
+      armedUntil !== undefined &&
+      pane.deps.clock.now() <= armedUntil &&
+      matchesKey(data, "escape") &&
+      !host.isFocused()
+    ) {
+      closePane(pane, session);
+      return { consume: true };
+    }
+    return undefined;
+  });
+}
+
 export function openPane(
   pane: DiffPaneController,
   session: Session,
@@ -167,30 +229,19 @@ export function openPane(
 ): OpenResult {
   const announce = options.announce;
   if (session.host) return { opened: true };
-  const ctx = session.ctx;
-  if (ctx.mode !== "tui") return { opened: false, reason: "The diff pane needs the terminal UI." };
-  session.tui ??= pane.deps.probe(ctx.ui);
-  const tui = session.tui;
-  if (!tui) return { opened: false, reason: "The diff pane could not reach the terminal UI." };
-  if (tui.mode !== "fullscreen") {
-    return {
-      opened: false,
-      reason: "The diff pane needs fullscreen mode (/settings, TUI mode); showing a list instead.",
-    };
-  }
-  if (!canHostPane(tui.terminal.columns)) {
-    const needed = MIN_PANE_WIDTH + MIN_TRANSCRIPT_WIDTH + BORDER_WIDTH;
-    return {
-      opened: false,
-      reason: `The terminal is ${tui.terminal.columns} columns wide; the diff pane needs ${needed}. Showing a list instead.`,
-    };
-  }
+  const reached = reachPaneTui(pane, session);
+  if (!reached.ok) return { opened: false, reason: reached.reason };
+  const { tui } = reached;
   const store = ensureStore(pane, session);
   const view = ensureView(pane, session, store);
   const callbacks: HostCallbacks = {
     width: () => effectiveWidth(pane, session),
-    resizeTo: (width) => setWidth(pane, session, width),
-    failed: (kind, error) => paneFailed(pane, session, host, kind, error),
+    resizeTo: (width) => {
+      setWidth(pane, session, width);
+    },
+    failed: (kind, error) => {
+      paneFailed(pane, session, host, kind, error);
+    },
   };
   let host: PaneHost = createDockHost(tui, view, callbacks);
   let docked: boolean;
@@ -210,21 +261,7 @@ export function openPane(
     overlayFallback = true;
   }
   session.host = host;
-  session.removeInputListener = tui.addInputListener((data) => {
-    if (isKeyRelease(data)) return undefined;
-    const armedUntil = session.escapeArmedUntil;
-    session.escapeArmedUntil = undefined;
-    if (
-      armedUntil !== undefined &&
-      pane.deps.clock.now() <= armedUntil &&
-      matchesKey(data, "escape") &&
-      !host.isFocused()
-    ) {
-      closePane(pane, session);
-      return { consume: true };
-    }
-    return undefined;
-  });
+  listenForDoubleEscape(pane, session, tui, host);
   store.setVisible(true);
   store.requestRefresh("open");
   if (overlayFallback && announce) {

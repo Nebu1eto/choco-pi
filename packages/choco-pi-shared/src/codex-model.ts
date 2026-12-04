@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { isJsonRecord, isString, type RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeRecord, isString } from "./runtime-values.ts";
 
-export const CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth";
+const CODEX_JWT_CLAIM_PATH = "https://api.openai.com/auth";
 
 /** Minimal model metadata shape for identifying Codex, OpenAI Responses, and Copilot GPT transports. */
 export interface CodexLikeModelDescriptor {
@@ -46,9 +46,7 @@ export function isCanonicalCodexBaseUrl(value: string | null | undefined): boole
 export function isCanonicalCodexSubscriptionModel(
   model: Partial<CodexLikeModelDescriptor> | null | undefined,
 ): boolean {
-  return Boolean(
-    model && model.api === "openai-codex-responses" && isCanonicalCodexBaseUrl(model.baseUrl),
-  );
+  return model?.api === "openai-codex-responses" && isCanonicalCodexBaseUrl(model.baseUrl);
 }
 
 export function isCanonicalCodexAliasModel(
@@ -120,11 +118,11 @@ export function extractCodexAccountId(token: string): string {
   try {
     const parts = token.split(".");
     if (parts.length !== 3) throw new Error("Invalid token");
-    const parsed: RuntimeValue = JSON.parse(Buffer.from(parts[1] ?? "", "base64").toString("utf8"));
-    if (!isJsonRecord(parsed)) throw new Error("No account ID in token");
+    const parsed: unknown = JSON.parse(Buffer.from(parts[1] ?? "", "base64").toString("utf8"));
+    if (!isRuntimeRecord(parsed)) throw new Error("No account ID in token");
     const authClaim = parsed[CODEX_JWT_CLAIM_PATH];
-    if (!isJsonRecord(authClaim)) throw new Error("No account ID in token");
-    const accountId = authClaim["chatgpt_account_id"];
+    if (!isRuntimeRecord(authClaim)) throw new Error("No account ID in token");
+    const accountId = authClaim.chatgpt_account_id;
     if (!isString(accountId) || accountId.length === 0) throw new Error("No account ID in token");
     return accountId;
   } catch {

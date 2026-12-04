@@ -4,6 +4,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, bool, map, nul, num, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const openaiUrl = new URL("../openai-search.ts", import.meta.url).href;
 const adaptersUrl = new URL("../search-adapters.ts", import.meta.url).href;
@@ -56,7 +58,11 @@ interface ChildResult {
 async function runChild(script: string, config?: WebSearchConfigFixture): Promise<ChildResult> {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-openai-signin-"));
   if (config) {
-    await writeFile(join(root, "web-search.json"), JSON.stringify(config), "utf8");
+    await writeFile(
+      join(root, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: config } }),
+      "utf8",
+    );
   }
   const child = spawn(process.execPath, ["--input-type=module"], {
     env: {
@@ -126,36 +132,38 @@ function registryScript(
   `;
 }
 
-interface WebSearchToolBody {
-  type: string;
-  filters?: { allowed_domains?: string[]; blocked_domains?: string[] };
-}
+const WebSearchToolBodySchema = openObject({
+  type: str(),
+  filters: opt(openObject({ allowed_domains: opt(arr(str())), blocked_domains: opt(arr(str())) })),
+});
 
-interface CapturedBody {
-  model?: string;
-  include?: string[];
-  store?: boolean;
-  stream?: boolean;
-  tool_choice?: string;
-  tools?: WebSearchToolBody[];
-  max_output_tokens?: number;
-  temperature?: number;
-  prompt_cache_key?: string;
-  prompt_cache_retention?: string;
-}
+const CapturedBodySchema = openObject({
+  model: opt(str()),
+  include: opt(arr(str())),
+  store: opt(bool()),
+  stream: opt(bool()),
+  tool_choice: opt(str()),
+  tools: opt(arr(WebSearchToolBodySchema)),
+  max_output_tokens: opt(num()),
+  temperature: opt(num()),
+  prompt_cache_key: opt(str()),
+  prompt_cache_retention: opt(str()),
+});
 
-interface CapturedCall {
-  url: string;
-  headers: Record<string, string>;
-  body: CapturedBody;
-}
+const CapturedCallSchema = openObject({
+  url: str(),
+  headers: map(str()),
+  body: CapturedBodySchema,
+});
 
-interface SearchOutput {
-  attempted: string[];
-  auth: { providerId: string; transport: string; billing: string; model: string };
-  calls: CapturedCall[];
-  response: { answer: string; results: Array<{ url: string }> };
-}
+const SearchOutputSchema = openObject({
+  attempted: arr(str()),
+  auth: openObject({ providerId: str(), transport: str(), billing: str(), model: str() }),
+  calls: arr(CapturedCallSchema),
+  response: openObject({ answer: str(), results: arr(openObject({ url: str() })) }),
+});
+
+type SearchOutput = Static<typeof SearchOutputSchema>;
 
 const SEARCH_AND_REPORT = `
   const { resolveOpenAIAuth, searchWithResolvedOpenAIAuth } = await import(${JSON.stringify(openaiUrl)});
@@ -179,8 +187,7 @@ async function runSearch(
     config,
   );
   assert.equal(result.status, 0, result.stderr);
-  const output: SearchOutput = JSON.parse(result.stdout.trim());
-  return output;
+  return decodeJson(SearchOutputSchema, result.stdout.trim());
 }
 
 test("ChatGPT sign-in on openai is preferred and sent to api.openai.com as subscription", async () => {
@@ -300,11 +307,14 @@ test("integrated router reports the openai sign-in transport and subscription bi
     console.log(JSON.stringify({ attempted, urls: calls.map((call) => call.url), response }));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const output: {
-    attempted: string[];
-    urls: string[];
-    response: { provider: string; adapterId: string; transport: string; billing: string };
-  } = JSON.parse(result.stdout.trim());
+  const output = decodeJson(
+    openObject({
+      attempted: arr(str()),
+      urls: arr(str()),
+      response: openObject({ provider: str(), adapterId: str(), transport: str(), billing: str() }),
+    }),
+    result.stdout.trim(),
+  );
   assert.ok(output.attempted.every((provider) => provider === "openai"));
   assert.deepEqual(output.urls, ["https://api.openai.com/v1/responses"]);
   assert.equal(output.response.provider, "openai");
@@ -346,7 +356,8 @@ test("summary review prefers openai models over legacy openai-codex models", asy
     console.log(JSON.stringify({ completed, model: draft.meta.model, fallbackUsed: draft.meta.fallbackUsed }));
   `);
   assert.equal(result.status, 0, result.stderr);
-  const output: { completed: string[]; model: string | null; fallbackUsed: boolean } = JSON.parse(
+  const output = decodeJson(
+    openObject({ completed: arr(str()), model: union([str(), nul()]), fallbackUsed: bool() }),
     result.stdout.trim(),
   );
   assert.deepEqual(output.completed, ["openai/gpt-5.6-luna"]);

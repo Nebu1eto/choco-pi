@@ -28,23 +28,27 @@ function messageFromThrown(fn: () => void): string {
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
-  assert.fail("expected function to throw");
+  return assert.fail("expected function to throw");
 }
 
 test("restricted source preflight names unavailable globals and the notebook alternative", () => {
-  const deno = messageFromThrown(() => preflightCodeModeSource("Deno.cwd();", RESTRICTED));
+  const deno = messageFromThrown(() => {
+    preflightCodeModeSource("Deno.cwd();", RESTRICTED);
+  });
   assert.match(deno, /\[unsupported_global\]/);
   assert.match(deno, /Deno is not available in restricted code mode/);
   assert.match(deno, /notebook cells DO have Deno/);
 
   for (const source of ["process.cwd();", "fetch('https://example.com');", "require('node:fs');"]) {
     assert.match(
-      messageFromThrown(() => preflightCodeModeSource(source, RESTRICTED)),
+      messageFromThrown(() => {
+        preflightCodeModeSource(source, RESTRICTED);
+      }),
       /\[unsupported_global\]/,
     );
   }
 
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       [
         "console.log('x');",
@@ -54,56 +58,56 @@ test("restricted source preflight names unavailable globals and the notebook alt
         "return { matches, desc, ns };",
       ].join("\n"),
       RESTRICTED,
-    ),
-  );
+    );
+  });
 });
 
 test("source strings and notebook console use do not trigger restricted-global preflight", () => {
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       'text("Deno console process window tools.get_subagent_result"); // Deno\nconst pattern = /Deno/;',
       RESTRICTED,
-    ),
-  );
-  assert.doesNotThrow(() =>
+    );
+  });
+  assert.doesNotThrow(() => {
     preflightCodeModeSource("console.log(Deno.cwd());", {
       ...RESTRICTED,
       mode: "notebook",
-    }),
-  );
-  assert.doesNotThrow(() =>
+    });
+  });
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       "const Deno = { cwd() { return '.'; } }; const obj = { tools: { missing() {} } }; obj.tools.missing(); text(Deno.cwd());",
       RESTRICTED,
-    ),
-  );
+    );
+  });
   assert.match(
-    messageFromThrown(() =>
-      preflightCodeModeSource("function path(value = Deno.cwd()) { return value; }", RESTRICTED),
-    ),
+    messageFromThrown(() => {
+      preflightCodeModeSource("function path(value = Deno.cwd()) { return value; }", RESTRICTED);
+    }),
     /Deno is not available/,
   );
 });
 
 test("real unbridged and guarded tool references are left to runtime", () => {
-  assert.doesNotThrow(() =>
-    preflightCodeModeSource("await tools.get_subagent_result({agent_id: 'a'});", RESTRICTED),
-  );
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
+    preflightCodeModeSource("await tools.get_subagent_result({agent_id: 'a'});", RESTRICTED);
+  });
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       'if (ALL_TOOLS.some((tool) => tool.name === "module_report")) { await tools.module_report({path: "a"}); } else { await tools.exec_command({cmd: "ls"}); }',
       RESTRICTED,
-    ),
-  );
-  assert.doesNotThrow(() =>
-    preflightCodeModeSource("if (false) await tools.module_report({path: 'a'});", RESTRICTED),
-  );
+    );
+  });
+  assert.doesNotThrow(() => {
+    preflightCodeModeSource("if (false) await tools.module_report({path: 'a'});", RESTRICTED);
+  });
 });
 
 test("unconditional top-level tool typos report close matches", () => {
-  const message = messageFromThrown(() =>
-    preflightCodeModeSource("await tools.get_subagent_reslt({agent_id: 'a'});", RESTRICTED),
-  );
+  const message = messageFromThrown(() => {
+    preflightCodeModeSource("await tools.get_subagent_reslt({agent_id: 'a'});", RESTRICTED);
+  });
   assert.match(message, /\[unknown_tool\]/);
   assert.match(message, /unconditional top-level reference/);
   assert.match(message, /get_subagent_result/);
@@ -122,7 +126,9 @@ test("top-level tools namespace shadowing is rejected before execution", () => {
     "const x = 1, tools = await tools.exec_command({description: 'x', cmd: 'true'});",
     "if (false) { var tools; }",
   ]) {
-    const message = messageFromThrown(() => preflightCodeModeSource(source, RESTRICTED));
+    const message = messageFromThrown(() => {
+      preflightCodeModeSource(source, RESTRICTED);
+    });
     assert.match(message, /\[reserved_namespace_shadowing\]/);
     assert.match(message, /temporal dead zone/);
   }
@@ -142,17 +148,19 @@ test("non-conflicting tools syntax remains valid", () => {
     "const f = class tools {}; text(f.name);",
     "await tools.exec_command({description: 'x', cmd: 'true'});",
   ]) {
-    assert.doesNotThrow(() => preflightCodeModeSource(source, RESTRICTED), source);
+    assert.doesNotThrow(() => {
+      preflightCodeModeSource(source, RESTRICTED);
+    }, source);
   }
 });
 
 test("reserved namespace probe compiles without executing source", () => {
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       "await tools.exec_command({description: 'must not run', cmd: 'exit 99'}); throw new Error('must not execute');",
       RESTRICTED,
-    ),
-  );
+    );
+  });
 });
 
 test("declaration keywords used as property names do not start declarations", () => {
@@ -161,19 +169,19 @@ test("declaration keywords used as property names do not start declarations", ()
     "const obj = { const() {} }; text(obj.const(), tools);",
     "const obj = { let() {} }; text(obj.let(), tools);",
   ]) {
-    assert.doesNotThrow(() =>
-      preflightCodeModeSource(source, { mode: "code", availableToolNames: [] }),
-    );
+    assert.doesNotThrow(() => {
+      preflightCodeModeSource(source, { mode: "code", availableToolNames: [] });
+    });
   }
 });
 
 test("notebook mode permits a local tools namespace", () => {
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
     preflightCodeModeSource("const tools = { local() { return 1; } }; tools.local();", {
       ...RESTRICTED,
       mode: "notebook",
-    }),
-  );
+    });
+  });
 });
 
 test("destructuring, method shorthand, and class fields are valid local bindings", () => {
@@ -184,26 +192,28 @@ test("destructuring, method shorthand, and class fields are valid local bindings
     "const o = { process() { return 1; } }; text(String(o.process()));",
     "class A { process = 1; } text(String(new A().process));",
   ]) {
-    assert.doesNotThrow(() => preflightCodeModeSource(source, RESTRICTED), source);
+    assert.doesNotThrow(() => {
+      preflightCodeModeSource(source, RESTRICTED);
+    }, source);
   }
 });
 
 test("malformed template interpolation gets a source-level syntax correction", () => {
-  const message = messageFromThrown(() =>
-    preflightCodeModeSource("const value = String.raw`unterminated;", RESTRICTED),
-  );
+  const message = messageFromThrown(() => {
+    preflightCodeModeSource("const value = String.raw`unterminated;", RESTRICTED);
+  });
   assert.match(message, /\[invalid_javascript\]/);
   assert.match(message, /nested backticks\/template interpolation/);
   assert.match(message, /String\.raw/);
 });
 
 test("expected failing shell commands remain legitimate source", () => {
-  assert.doesNotThrow(() =>
+  assert.doesNotThrow(() => {
     preflightCodeModeSource(
       'const result = await tools.exec_command({cmd: "exit 17"}); text(result.exit_code);',
       RESTRICTED,
-    ),
-  );
+    );
+  });
 });
 
 test("code-mode apply_patch rejects object arguments with the exact call shape", () => {
@@ -244,8 +254,8 @@ test("the registered-tool bridge applies focused read-offset errors", async () =
     label: "read",
     description: "read",
     parameters: hostParams(obj({ path: str(), offset: opt(num()) }, { open: true })),
-    async execute() {
-      throw new Error("Offset 260 is beyond end of file (175 lines total)");
+    execute() {
+      return Promise.reject(new Error("Offset 260 is beyond end of file (175 lines total)"));
     },
   };
   const [readTool] = collectBridgedTools({
@@ -408,8 +418,8 @@ test("applier failures add anchored stale-context ranges and exact re-read windo
 });
 
 test("preflight close matches ignore case and separators", () => {
-  const message = messageFromThrown(() =>
-    preflightCodeModeSource("await tools.EXEC_COMMAND({cmd: 'ls'});", RESTRICTED),
-  );
+  const message = messageFromThrown(() => {
+    preflightCodeModeSource("await tools.EXEC_COMMAND({cmd: 'ls'});", RESTRICTED);
+  });
   assert.match(message, /Close matches: exec_command[,.]/);
 });

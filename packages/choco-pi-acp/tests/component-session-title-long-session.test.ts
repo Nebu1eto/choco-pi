@@ -43,11 +43,13 @@ test("listPiSessions: finds session_info.name even when it is outside the tail w
   process.env.PI_CODING_AGENT_DIR = root;
 
   try {
-    const s = listPiSessions().find((x) => x.sessionId === "sess-1");
+    const s = (await listPiSessions()).find((x) => x.sessionId === "sess-1");
     assert.ok(s);
     assert.equal(s?.title, "Named Early");
   } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = oldEnv;
   }
+
+  return Promise.resolve();
 });

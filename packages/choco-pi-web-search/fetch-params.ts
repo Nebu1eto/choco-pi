@@ -1,3 +1,6 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isStringValue } from "./value-guards.ts";
+
 export interface FetchContentParams {
   url?: unknown;
   urls?: unknown;
@@ -26,7 +29,7 @@ export function normalizeFetchContentParams(
   const urlList = normalizedUrls.length > 0 ? normalizedUrls : normalizeSingleUrl(params.url);
   const prompt = normalizeOptionalString(params.prompt);
   const forceClone =
-    params.force_clone === true ? true : params.force_clone === false ? false : undefined;
+    params.force_clone === true || params.force_clone === false ? params.force_clone : undefined;
   const mode = normalizeMode(params.mode);
   const answerModel = normalizeOptionalString(params.answer_model);
   const auth = normalizeAuth(params.auth);
@@ -40,32 +43,30 @@ export function normalizeFetchContentParams(
   return { urlList, options };
 }
 
-function primitiveString<T>(value: T): string | null {
-  return Object.prototype.toString.call(value) === "[object String]" && Object(value) !== value
-    ? String(value)
-    : null;
+function primitiveString(value: RuntimeValue): string | null {
+  return isStringValue(value) ? value : null;
 }
 
-function normalizeUrlArray<T>(value: T): string[] {
+function normalizeUrlArray(value: RuntimeValue): string[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap(normalizeSingleUrl);
 }
 
-function normalizeSingleUrl<T>(value: T): string[] {
+function normalizeSingleUrl(value: RuntimeValue): string[] {
   const stringValue = primitiveString(value);
   if (stringValue === null) return [];
   const trimmed = stringValue.trim();
   return trimmed ? [trimmed] : [];
 }
 
-function normalizeOptionalString<T>(value: T): string | undefined {
+function normalizeOptionalString(value: RuntimeValue): string | undefined {
   const stringValue = primitiveString(value);
   if (stringValue === null) return undefined;
   const trimmed = stringValue.trim();
   return trimmed || undefined;
 }
 
-function normalizeMode<T>(value: T): "readable" | "raw" | "answer" | undefined {
+function normalizeMode(value: RuntimeValue): "readable" | "raw" | "answer" | undefined {
   if (value === undefined) return undefined;
   if (value === "readable") return "readable";
   if (value === "raw") return "raw";
@@ -73,7 +74,7 @@ function normalizeMode<T>(value: T): "readable" | "raw" | "answer" | undefined {
   throw new Error('mode must be "readable", "raw", or "answer"');
 }
 
-function normalizeAuth<T>(value: T): true | string | undefined {
+function normalizeAuth(value: RuntimeValue): true | string | undefined {
   if (value === undefined || value === false) return undefined;
   if (value === true) return true;
   const stringValue = primitiveString(value);

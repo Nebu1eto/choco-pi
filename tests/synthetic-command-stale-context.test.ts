@@ -3,7 +3,23 @@ import { existsSync } from "node:fs";
 import { extname } from "node:path";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionUIContext,
+} from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { isFunction } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  defaultExtensionCommandContext,
+  defaultExtensionContext,
+  defaultExtensionUIContext,
+  loadFixtureExtension,
+  makeExtensionUIContext,
+  testModelRegistry,
+} from "./helpers/host-fixtures.ts";
+import { importModuleRecord } from "./helpers/runtime-load.ts";
+import { exportedValue, mountingCustom } from "./test-fixtures.ts";
 
 const STALE_CONTEXT_MESSAGE = "This extension ctx is stale after session replacement or reload.";
 const SYNTHETIC_PACKAGE_PATH = "/packages/choco-pi-provider-synthetic/";
@@ -30,8 +46,48 @@ const handlerUrl = new URL(
   "../packages/choco-pi-provider-synthetic/extensions/command-quotas/handler.ts",
   import.meta.url,
 );
-const { registerQuotasCommand } = await import(commandUrl.href);
-const { handleQuotasCommand } = await import(handlerUrl.href);
+interface QuotasClient {
+  quotas: () => Promise<{ success: true; data: { quotas: typeof quotas } }>;
+}
+
+interface QuotasCommandDependencies {
+  ensureConfig: () => Promise<ResolvedSyntheticConfig>;
+  buildClient: (
+    config: ResolvedSyntheticConfig,
+    getApiKey: () => Promise<string | undefined>,
+  ) => Promise<QuotasClient | undefined>;
+}
+
+type HandleQuotasCommand = (
+  args: string,
+  ctx: ExtensionCommandContext,
+  isCurrent: () => boolean,
+  dependencies?: QuotasCommandDependencies,
+) => Promise<void>;
+
+type RegisterQuotasCommand = (
+  pi: ExtensionAPI,
+  loadRuntime: () => Promise<{ handleQuotasCommand: HandleQuotasCommand }>,
+) => void;
+
+function isRegisterQuotasCommand(value: RuntimeValue): value is RegisterQuotasCommand {
+  return isFunction(value);
+}
+
+function isHandleQuotasCommand(value: RuntimeValue): value is HandleQuotasCommand {
+  return isFunction(value);
+}
+
+const registerQuotasCommand = exportedValue(
+  await importModuleRecord(commandUrl.href),
+  "registerQuotasCommand",
+  isRegisterQuotasCommand,
+);
+const handleQuotasCommand = exportedValue(
+  await importModuleRecord(handlerUrl.href),
+  "handleQuotasCommand",
+  isHandleQuotasCommand,
+);
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -50,35 +106,38 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-type LifecycleHandler = () => void;
-type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-
-function createExtensionApi() {
-  const lifecycle = new Map<string, LifecycleHandler>();
-  let command: CommandHandler | undefined;
-  // SAFETY: The command extension only uses the on/registerCommand members supplied below.
-  const pi = Object.assign(Object.create(null) as ExtensionAPI, {
-    on(event: string, handler: LifecycleHandler) {
-      lifecycle.set(event, handler);
-    },
-    registerCommand(_name: string, options: { handler: CommandHandler }) {
-      command = options.handler;
-    },
+async function loadQuotasCommand(
+  loadRuntime: () => Promise<{ handleQuotasCommand: HandleQuotasCommand }>,
+) {
+  const extension = await loadFixtureExtension((pi) => {
+    registerQuotasCommand(pi, loadRuntime);
   });
+  const [command] = extension.extension.commands.values();
+  assert.ok(command);
+  const lifecycleContext = defaultExtensionContext();
   return {
-    pi,
     invokeLifecycle(event: string) {
-      lifecycle.get(event)?.();
+      for (const handler of extension.handlers(event)) {
+        void handler({ type: event }, lifecycleContext);
+      }
     },
     invokeCommand(ctx: ExtensionCommandContext) {
-      assert.ok(command);
-      return command("", ctx);
+      return command.handler("", ctx);
     },
   };
 }
 
+function customAfter(stage: Promise<void>): ExtensionUIContext["custom"] {
+  const noUi = defaultExtensionUIContext();
+  return (factory, options) => stage.then(() => noUi.custom(factory, options));
+}
+
+function closingCustom(): ExtensionUIContext["custom"] {
+  return mountingCustom({ drive: (component) => component.handleInput?.("q") });
+}
+
 interface ContextOptions {
-  customResult?: null | undefined | Promise<null | undefined>;
+  custom?: ExtensionUIContext["custom"];
   apiKey?: string;
 }
 
@@ -91,23 +150,23 @@ function createContext(options: ContextOptions = {}) {
     if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
     return value;
   };
-  const ui = {
-    custom: () => Promise.resolve(options.customResult),
-    notify: (message: string, level?: string) => notifications.push([message, level]),
-  };
-  // SAFETY: The fixture supplies every command-context member exercised by this handler.
-  const ctx = Object.create(null) as ExtensionCommandContext;
-  Object.defineProperties(ctx, {
-    ui: {
-      get: () => read(ui),
-    },
-    modelRegistry: {
-      get: () =>
-        read({
-          getApiKeyForProvider: async () => options.apiKey,
-        }),
+  const ui = makeExtensionUIContext({
+    notify: (message, level) => {
+      notifications.push([message, level]);
     },
   });
+  if (options.custom) ui.custom = options.custom;
+  const modelRegistry = testModelRegistry();
+  modelRegistry.getApiKeyForProvider = () => Promise.resolve(options.apiKey);
+  const ctx: ExtensionCommandContext = {
+    ...defaultExtensionCommandContext(),
+    get ui() {
+      return read(ui);
+    },
+    get modelRegistry() {
+      return read(modelRegistry);
+    },
+  };
   return {
     ctx,
     notifications,
@@ -152,7 +211,6 @@ const quotas = {
 };
 
 test("shutdown during lazy handler import prevents stale command context access", async () => {
-  const fixture = createExtensionApi();
   const context = createContext();
   const runtime = deferred<{
     handleQuotasCommand: (
@@ -162,14 +220,15 @@ test("shutdown during lazy handler import prevents stale command context access"
     ) => Promise<void>;
   }>();
   let handlerCalls = 0;
-  registerQuotasCommand(fixture.pi, () => runtime.promise);
+  const fixture = await loadQuotasCommand(() => runtime.promise);
   fixture.invokeLifecycle("session_start");
   const pending = fixture.invokeCommand(context.ctx);
   fixture.invokeLifecycle("session_shutdown");
   context.markStale();
   runtime.resolve({
-    async handleQuotasCommand() {
+    handleQuotasCommand() {
       handlerCalls += 1;
+      return Promise.resolve();
     },
   });
   await pending;
@@ -177,140 +236,150 @@ test("shutdown during lazy handler import prevents stale command context access"
   assert.equal(context.accessCount(), 0);
 });
 
-test("handler abandons each awaited stale-context stage without later ctx access", async (t) => {
-  await t.test("configuration", async () => {
-    const context = createContext();
-    const configStage = deferred<typeof config>();
-    let current = true;
-    const pending = handleQuotasCommand("", context.ctx, () => current, {
-      ensureConfig: () => configStage.promise,
-      buildClient: async () => assert.fail("client build must not run"),
-    });
-    current = false;
-    context.markStale();
-    configStage.resolve(config);
-    await pending;
-    assert.equal(context.accessCount(), 0);
+async function abandonsConfigurationStage(): Promise<void> {
+  const context = createContext();
+  const configStage = deferred<typeof config>();
+  let current = true;
+  const pending = handleQuotasCommand("", context.ctx, () => current, {
+    ensureConfig: () => configStage.promise,
+    buildClient: () =>
+      new Promise((resolve) => {
+        resolve(assert.fail("client build must not run"));
+      }),
   });
+  current = false;
+  context.markStale();
+  configStage.resolve(config);
+  await pending;
+  assert.equal(context.accessCount(), 0);
+}
 
-  await t.test("deferred auth callback", async () => {
-    const context = createContext({ apiKey: "secret" });
-    const authStage = deferred<void>();
-    let current = true;
-    const pending = handleQuotasCommand("", context.ctx, () => current, {
-      ensureConfig: async () => config,
-      buildClient: async (
-        _config: ResolvedSyntheticConfig,
-        getApiKey: () => Promise<string | undefined>,
-      ) => {
-        await authStage.promise;
-        assert.equal(await getApiKey(), undefined);
-        return undefined;
-      },
-    });
-    await settle();
-    current = false;
-    context.markStale();
-    authStage.resolve();
-    await pending;
-    assert.equal(context.accessCount(), 0);
+async function abandonsDeferredAuthCallback(): Promise<void> {
+  const context = createContext({ apiKey: "secret" });
+  const authStage = deferred<void>();
+  let current = true;
+  const pending = handleQuotasCommand("", context.ctx, () => current, {
+    ensureConfig: () => Promise.resolve(config),
+    buildClient: async (
+      _config: ResolvedSyntheticConfig,
+      getApiKey: () => Promise<string | undefined>,
+    ) => {
+      await authStage.promise;
+      assert.equal(await getApiKey(), undefined);
+      return undefined;
+    },
   });
+  await settle();
+  current = false;
+  context.markStale();
+  authStage.resolve();
+  await pending;
+  assert.equal(context.accessCount(), 0);
+}
 
-  await t.test("client build after auth resolution", async () => {
-    const context = createContext({ apiKey: "key" });
-    const authResolved = deferred<void>();
-    const buildStage = deferred<void>();
-    let current = true;
-    const pending = handleQuotasCommand("", context.ctx, () => current, {
-      ensureConfig: async () => config,
-      buildClient: async (
-        _config: ResolvedSyntheticConfig,
-        getApiKey: () => Promise<string | undefined>,
-      ) => {
-        assert.equal(await getApiKey(), "key");
-        authResolved.resolve();
-        await buildStage.promise;
-        return undefined;
-      },
-    });
-    await authResolved.promise;
-    const accessesBeforeShutdown = context.accessCount();
-    current = false;
-    context.markStale();
-    buildStage.resolve();
-    await pending;
-    assert.equal(context.accessCount(), accessesBeforeShutdown);
-  });
-
-  await t.test("custom UI", async () => {
-    const customStage = deferred<null | undefined>();
-    const context = createContext({ apiKey: "key", customResult: customStage.promise });
-    let current = true;
-    let fetches = 0;
-    const pending = handleQuotasCommand("", context.ctx, () => current, {
-      ensureConfig: async () => config,
-      buildClient: async (
-        _config: ResolvedSyntheticConfig,
-        getApiKey: () => Promise<string | undefined>,
-      ) => {
-        assert.equal(await getApiKey(), "key");
-        return {
-          async quotas() {
-            fetches += 1;
-            return { success: true as const, data: { quotas } };
-          },
-        };
-      },
-    });
-    await settle();
-    current = false;
-    context.markStale();
-    customStage.resolve(undefined);
-    await pending;
-    assert.equal(fetches, 0);
-  });
-
-  await t.test("noninteractive quotas fetch", async () => {
-    const fetchStage = deferred<{ success: true; data: { quotas: typeof quotas } }>();
-    const context = createContext({ customResult: undefined });
-    let current = true;
-    const pending = handleQuotasCommand("", context.ctx, () => current, {
-      ensureConfig: async () => config,
-      buildClient: async () => ({ quotas: () => fetchStage.promise }),
-    });
-    await settle();
-    current = false;
-    context.markStale();
-    fetchStage.resolve({ success: true, data: { quotas } });
-    await pending;
-    assert.deepEqual(context.notifications, []);
-  });
-});
-
-test("current command keeps interactive and RPC behavior and propagates unrelated errors", async () => {
-  const interactive = createContext({ customResult: null });
-  let interactiveFetches = 0;
-  await handleQuotasCommand("", interactive.ctx, () => true, {
-    ensureConfig: async () => config,
-    buildClient: async () => ({
-      async quotas() {
-        interactiveFetches += 1;
-        return { success: true as const, data: { quotas } };
-      },
-    }),
-  });
-  assert.equal(interactiveFetches, 0);
-  assert.deepEqual(interactive.notifications, []);
-
-  const rpc = createContext({ customResult: undefined, apiKey: "key" });
-  await handleQuotasCommand("", rpc.ctx, () => true, {
-    ensureConfig: async () => config,
+async function abandonsClientBuildAfterAuth(): Promise<void> {
+  const context = createContext({ apiKey: "key" });
+  const authResolved = deferred<void>();
+  const buildStage = deferred<void>();
+  let current = true;
+  const pending = handleQuotasCommand("", context.ctx, () => current, {
+    ensureConfig: () => Promise.resolve(config),
     buildClient: async (
       _config: ResolvedSyntheticConfig,
       getApiKey: () => Promise<string | undefined>,
     ) => {
       assert.equal(await getApiKey(), "key");
-      return { quotas: async () => ({ success: true as const, data: { quotas } }) };
+      authResolved.resolve();
+      await buildStage.promise;
+      return undefined;
+    },
+  });
+  await authResolved.promise;
+  const accessesBeforeShutdown = context.accessCount();
+  current = false;
+  context.markStale();
+  buildStage.resolve();
+  await pending;
+  assert.equal(context.accessCount(), accessesBeforeShutdown);
+}
+
+async function abandonsCustomUi(): Promise<void> {
+  const customStage = deferred<void>();
+  const context = createContext({ apiKey: "key", custom: customAfter(customStage.promise) });
+  let current = true;
+  let fetches = 0;
+  const pending = handleQuotasCommand("", context.ctx, () => current, {
+    ensureConfig: () => Promise.resolve(config),
+    buildClient: async (
+      _config: ResolvedSyntheticConfig,
+      getApiKey: () => Promise<string | undefined>,
+    ) => {
+      assert.equal(await getApiKey(), "key");
+      return {
+        quotas() {
+          fetches += 1;
+          return Promise.resolve({ success: true as const, data: { quotas } });
+        },
+      };
+    },
+  });
+  await settle();
+  current = false;
+  context.markStale();
+  customStage.resolve();
+  await pending;
+  assert.equal(fetches, 0);
+}
+
+async function abandonsNoninteractiveQuotasFetch(): Promise<void> {
+  const fetchStage = deferred<{ success: true; data: { quotas: typeof quotas } }>();
+  const context = createContext();
+  let current = true;
+  const pending = handleQuotasCommand("", context.ctx, () => current, {
+    ensureConfig: () => Promise.resolve(config),
+    buildClient: () => Promise.resolve({ quotas: () => fetchStage.promise }),
+  });
+  await settle();
+  current = false;
+  context.markStale();
+  fetchStage.resolve({ success: true, data: { quotas } });
+  await pending;
+  assert.deepEqual(context.notifications, []);
+}
+
+test("handler abandons each awaited stale-context stage without later ctx access", async (t) => {
+  await t.test("configuration", abandonsConfigurationStage);
+  await t.test("deferred auth callback", abandonsDeferredAuthCallback);
+  await t.test("client build after auth resolution", abandonsClientBuildAfterAuth);
+  await t.test("custom UI", abandonsCustomUi);
+  await t.test("noninteractive quotas fetch", abandonsNoninteractiveQuotasFetch);
+});
+
+test("current command keeps interactive and RPC behavior and propagates unrelated errors", async () => {
+  const interactive = createContext({ custom: closingCustom() });
+  let interactiveFetches = 0;
+  await handleQuotasCommand("", interactive.ctx, () => true, {
+    ensureConfig: () => Promise.resolve(config),
+    buildClient: () =>
+      Promise.resolve({
+        quotas() {
+          interactiveFetches += 1;
+          return Promise.resolve({ success: true as const, data: { quotas } });
+        },
+      }),
+  });
+  assert.equal(interactiveFetches, 1, "only the mounted quotas view fetches, once");
+  assert.deepEqual(interactive.notifications, []);
+
+  const rpc = createContext({ apiKey: "key" });
+  await handleQuotasCommand("", rpc.ctx, () => true, {
+    ensureConfig: () => Promise.resolve(config),
+    buildClient: async (
+      _config: ResolvedSyntheticConfig,
+      getApiKey: () => Promise<string | undefined>,
+    ) => {
+      assert.equal(await getApiKey(), "key");
+      return { quotas: () => Promise.resolve({ success: true as const, data: { quotas } }) };
     },
   });
   assert.deepEqual(rpc.notifications, [[JSON.stringify(quotas), "info"]]);
@@ -318,10 +387,8 @@ test("current command keeps interactive and RPC behavior and propagates unrelate
   const expected = new Error("unrelated failure");
   await assert.rejects(
     handleQuotasCommand("", createContext().ctx, () => true, {
-      ensureConfig: async () => {
-        throw expected;
-      },
-      buildClient: async () => undefined,
+      ensureConfig: () => Promise.reject(expected),
+      buildClient: () => Promise.resolve(undefined),
     }),
     (error) => error === expected,
   );

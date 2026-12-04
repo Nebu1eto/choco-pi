@@ -129,7 +129,7 @@ function toDefinition(input: Scenario): WorkflowDefinition {
     name: "property workflow",
     dynamic: input.dynamic,
     steps: input.order.map((index) => {
-      const step = input.steps[index]!;
+      const step = input.steps[index];
       const needs = step.needs.map(stepId);
       const firstNeed = needs[0];
       return {
@@ -168,63 +168,80 @@ type Trace = {
   refreshCalls: number;
 };
 
-async function runScenario(input: Scenario): Promise<Trace> {
-  const violations: string[] = [];
-  const completions: WorkflowResult[] = [];
-  const pending: PendingRun[] = [];
-  const refreshes: PendingRefresh[] = [];
-  let refreshCalls = 0;
-  const unavailable = new Set<Provider>();
-  const manager = new WorkflowManager((result) => completions.push(result));
-  let workflowId = "";
+class ScenarioHarness {
+  readonly violations: string[] = [];
+  readonly completions: WorkflowResult[] = [];
+  readonly pending: PendingRun[] = [];
+  readonly refreshes: PendingRefresh[] = [];
+  readonly unavailable = new Set<Provider>();
+  readonly manager = new WorkflowManager((result) => this.completions.push(result));
+  readonly input: Scenario;
+  refreshCalls = 0;
+  workflowId = "";
 
-  const refreshProvider = (key: string) => {
-    refreshCalls++;
-    if (refreshes.some((refresh) => refresh.key === key)) {
-      violations.push(`concurrent refresh of ${key}`);
+  constructor(input: Scenario) {
+    this.input = input;
+  }
+
+  runner(): WorkflowStepRunner {
+    const runner: WorkflowStepRunner = {
+      providerKey: (step) => step.model?.split("/")[0],
+      isProviderAvailable: (key) => !providers.some((p) => p === key && this.unavailable.has(p)),
+      run: (step, _prompt, context) => this.runStep(step, context),
+    };
+    if (this.input.refresh) runner.refreshProvider = (key) => this.refreshProvider(key);
+    return runner;
+  }
+
+  refreshProvider(key: string): Promise<void> {
+    this.refreshCalls++;
+    if (this.refreshes.some((refresh) => refresh.key === key)) {
+      this.violations.push(`concurrent refresh of ${key}`);
     }
     return new Promise<void>((done, fail) => {
-      refreshes.push({ key, done, fail });
+      this.refreshes.push({ key, done, fail });
     });
-  };
+  }
 
-  const runner: WorkflowStepRunner = {
-    providerKey: (step) => step.model?.split("/")[0],
-    isProviderAvailable: (key) => !providers.some((p) => p === key && unavailable.has(p)),
-    run(step: WorkflowStepDefinition, _prompt: string, context: WorkflowRunnerContext) {
-      if (completions.length > 0) violations.push(`run(${step.id}) after settle`);
-      const provider = step.model?.split("/")[0];
-      if (refreshes.some((refresh) => refresh.key === provider)) {
-        violations.push(`run(${step.id}) while its provider is rechecked`);
-      }
-      const snapshot = manager.get(context.workflowId);
-      for (const need of step.needs ?? []) {
-        const status = snapshot?.steps.find((candidate) => candidate.id === need)?.status;
-        if (status === "pending" || status === "running") {
-          violations.push(`run(${step.id}) while need ${need} is ${status}`);
-        }
-      }
-      return new Promise<WorkflowRunnerResult>((settle, fail) => {
-        pending.push({ step, settle, fail });
-        if (pending.length > input.maxConcurrent) {
-          violations.push(`${pending.length} runs exceed maxConcurrent ${input.maxConcurrent}`);
-        }
-      });
-    },
-  };
-
-  if (input.refresh) runner.refreshProvider = refreshProvider;
-
-  const observe = (label: string) => {
-    const snapshot = manager.get(workflowId);
-    const running = snapshot?.steps.filter((step) => step.status === "running").length ?? 0;
-    if (running !== pending.length) {
-      violations.push(`${label}: ${running} running steps but ${pending.length} live runs`);
+  runStep(step: WorkflowStepDefinition, context: WorkflowRunnerContext) {
+    if (this.completions.length > 0) this.violations.push(`run(${step.id}) after settle`);
+    const provider = step.model?.split("/")[0];
+    if (this.refreshes.some((refresh) => refresh.key === provider)) {
+      this.violations.push(`run(${step.id}) while its provider is rechecked`);
     }
-  };
+    this.checkNeedsAreTerminal(step, context.workflowId);
+    return new Promise<WorkflowRunnerResult>((settle, fail) => {
+      this.pending.push({ step, settle, fail });
+      if (this.pending.length > this.input.maxConcurrent) {
+        this.violations.push(
+          `${this.pending.length} runs exceed maxConcurrent ${this.input.maxConcurrent}`,
+        );
+      }
+    });
+  }
 
-  const settleRun = (index: number, outcome: Outcome) => {
-    const [run] = pending.splice(index, 1);
+  checkNeedsAreTerminal(step: WorkflowStepDefinition, workflowId: string): void {
+    const snapshot = this.manager.get(workflowId);
+    for (const need of step.needs ?? []) {
+      const status = snapshot?.steps.find((candidate) => candidate.id === need)?.status;
+      if (status === "pending" || status === "running") {
+        this.violations.push(`run(${step.id}) while need ${need} is ${status}`);
+      }
+    }
+  }
+
+  observe(label: string): void {
+    const snapshot = this.manager.get(this.workflowId);
+    const running = snapshot?.steps.filter((step) => step.status === "running").length ?? 0;
+    if (running !== this.pending.length) {
+      this.violations.push(
+        `${label}: ${running} running steps but ${this.pending.length} live runs`,
+      );
+    }
+  }
+
+  settleRun(index: number, outcome: Outcome): void {
+    const [run] = this.pending.splice(index, 1);
     if (!run) return;
     const provider = run.step.model?.split("/")[0] ?? "";
     switch (outcome) {
@@ -237,83 +254,115 @@ async function runScenario(input: Scenario): Promise<Trace> {
       case "completed":
         run.settle({ status: "completed", output: `out-${run.step.id}` });
         return;
-      default:
+      case "cancelled":
+      case "error":
         run.settle({ status: outcome, error: `${outcome} result` });
     }
-  };
+  }
 
-  const settleRefresh = (index: number, result: RefreshResult) => {
-    const [refresh] = refreshes.splice(index, 1);
+  settleRefresh(index: number, result: RefreshResult): void {
+    const [refresh] = this.refreshes.splice(index, 1);
     if (!refresh) return;
     if (result === "open") {
-      for (const provider of providers) if (provider === refresh.key) unavailable.delete(provider);
+      for (const provider of providers)
+        if (provider === refresh.key) this.unavailable.delete(provider);
     }
     if (result === "reject") refresh.fail(new Error("refresh failed"));
     else refresh.done();
-  };
+  }
 
-  const drain = async (label: string) => {
-    for (let guard = 0; (pending.length > 0 || refreshes.length > 0) && guard < 64; guard++) {
-      if (refreshes.length > 0) settleRefresh(0, "closed");
-      else settleRun(0, "completed");
+  toggleProvider(provider: Provider): void {
+    if (this.unavailable.has(provider)) this.unavailable.delete(provider);
+    else this.unavailable.add(provider);
+  }
+
+  async drain(label: string): Promise<void> {
+    for (
+      let guard = 0;
+      (this.pending.length > 0 || this.refreshes.length > 0) && guard < 64;
+      guard++
+    ) {
+      if (this.refreshes.length > 0) this.settleRefresh(0, "closed");
+      else this.settleRun(0, "completed");
       await flush();
-      observe(label);
+      this.observe(label);
     }
-  };
+  }
 
-  try {
-    workflowId = manager.start(
-      toDefinition(input),
+  async start(): Promise<void> {
+    this.workflowId = this.manager.start(
+      toDefinition(this.input),
       (type) => type,
-      runner,
-      input.maxConcurrent,
+      this.runner(),
+      this.input.maxConcurrent,
     ).workflowId;
     await flush();
-    observe("start");
-    for (const op of input.operations) {
-      switch (op.kind) {
-        case "settle":
-          if (pending.length > 0) settleRun(op.pick % pending.length, op.outcome);
-          break;
-        case "cancel":
-          manager.cancel(workflowId);
-          break;
-        case "finish":
-          manager.finish(workflowId);
-          break;
-        case "toggleProvider":
-          if (unavailable.has(op.provider)) unavailable.delete(op.provider);
-          else unavailable.add(op.provider);
-          break;
-        case "refresh":
-          if (refreshes.length > 0) settleRefresh(op.pick % refreshes.length, op.result);
-          break;
-      }
-      await flush();
-      observe(op.kind);
-    }
-    await drain("drain");
-    manager.finish(workflowId);
-    await flush();
-    observe("finish");
-    await drain("final drain");
+    this.observe("start");
+  }
 
+  perform(op: Operation): void {
+    switch (op.kind) {
+      case "settle":
+        if (this.pending.length > 0) this.settleRun(op.pick % this.pending.length, op.outcome);
+        break;
+      case "cancel":
+        this.manager.cancel(this.workflowId);
+        break;
+      case "finish":
+        this.manager.finish(this.workflowId);
+        break;
+      case "toggleProvider":
+        this.toggleProvider(op.provider);
+        break;
+      case "refresh":
+        if (this.refreshes.length > 0) {
+          this.settleRefresh(op.pick % this.refreshes.length, op.result);
+        }
+        break;
+    }
+  }
+
+  async apply(op: Operation): Promise<void> {
+    this.perform(op);
+    await flush();
+    this.observe(op.kind);
+  }
+
+  async finishAndDrain(): Promise<void> {
+    await this.drain("drain");
+    this.manager.finish(this.workflowId);
+    await flush();
+    this.observe("finish");
+    await this.drain("final drain");
+  }
+
+  async trace(): Promise<Trace> {
     let completionResolved = false;
-    const completion = manager.wait(workflowId);
+    const completion = this.manager.wait(this.workflowId);
     void completion?.then(() => {
       completionResolved = true;
     });
     await flush();
     return {
-      violations,
-      completions: [...completions],
+      violations: this.violations,
+      completions: [...this.completions],
       completionResolved,
-      finalSnapshot: manager.get(workflowId),
-      outstandingAtEnd: pending.length + refreshes.length,
-      refreshCalls,
+      finalSnapshot: this.manager.get(this.workflowId),
+      outstandingAtEnd: this.pending.length + this.refreshes.length,
+      refreshCalls: this.refreshCalls,
     };
+  }
+}
+
+async function runScenario(input: Scenario): Promise<Trace> {
+  const harness = new ScenarioHarness(input);
+  try {
+    await harness.start();
+    for (const op of input.operations) await harness.apply(op);
+    await harness.finishAndDrain();
+    return await harness.trace();
   } finally {
-    manager.dispose();
+    harness.manager.dispose();
   }
 }
 
@@ -420,11 +469,16 @@ type ResumeTrace = {
   finalSteps: string[];
 };
 
-async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeTrace> {
-  const violations: string[] = [];
-  const definition = toDefinition(input);
-  const entries: WorkflowJournalEntryView[] = [];
-  const journalSink = (event: WorkflowEvent) => {
+type SavedWorkflow = NonNullable<ReturnType<ReturnType<typeof reduceWorkflowJournal>["get"]>>;
+
+type CutState = {
+  entries: WorkflowJournalEntryView[];
+  workflowId: string;
+  atCut: WorkflowResult | undefined;
+};
+
+function journalSink(entries: WorkflowJournalEntryView[]) {
+  return (event: WorkflowEvent) => {
     const journal = journalEventOf(event);
     if (journal === undefined) return;
     entries.push({
@@ -433,15 +487,48 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
       data: buildWorkflowJournalData("root", event.workflowId, journal),
     });
   };
+}
+
+function settleWithOutcome(run: PendingRun, outcome: Outcome): void {
+  if (outcome === "reject") {
+    run.fail(new Error("runner failed"));
+    return;
+  }
+  if (outcome === "completed") {
+    run.settle({ status: "completed", output: `out-${run.step.id}` });
+    return;
+  }
+  if (outcome === "providerError") {
+    run.settle({ status: "error", error: "provider gone" });
+    return;
+  }
+  run.settle({ status: outcome, error: `${outcome} result` });
+}
+
+function applyBeforeCut(
+  manager: WorkflowManager,
+  workflowId: string,
+  pending: PendingRun[],
+  op: Operation,
+): void {
+  if (op.kind === "settle") {
+    if (pending.length === 0) return;
+    const [run] = pending.splice(op.pick % pending.length, 1);
+    if (run) settleWithOutcome(run, op.outcome);
+    return;
+  }
+  if (op.kind === "cancel") manager.cancel(workflowId);
+  else if (op.kind === "finish") manager.finish(workflowId);
+}
+
+async function interruptAtCut(
+  input: Scenario,
+  cut: number,
+  violations: string[],
+): Promise<CutState> {
+  const entries: WorkflowJournalEntryView[] = [];
   const pending: PendingRun[] = [];
-  const outcomeOf = (run: PendingRun, outcome: Outcome) => {
-    if (outcome === "reject") run.fail(new Error("runner failed"));
-    else if (outcome === "completed")
-      run.settle({ status: "completed", output: `out-${run.step.id}` });
-    else if (outcome === "providerError") run.settle({ status: "error", error: "provider gone" });
-    else run.settle({ status: outcome, error: `${outcome} result` });
-  };
-  const first = new WorkflowManager(undefined, journalSink);
+  const first = new WorkflowManager(undefined, journalSink(entries));
   const firstRunner: WorkflowStepRunner = {
     run(step, _prompt, context) {
       context.onAgentStarted(`agent-${step.id}`);
@@ -454,18 +541,14 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
   let atCut: WorkflowResult | undefined;
   try {
     workflowId = first.start(
-      definition,
+      toDefinition(input),
       (type) => type,
       firstRunner,
       input.maxConcurrent,
     ).workflowId;
     await flush();
     for (const op of input.operations.slice(0, cut)) {
-      if (op.kind === "settle" && pending.length > 0) {
-        const [run] = pending.splice(op.pick % pending.length, 1);
-        if (run) outcomeOf(run, op.outcome);
-      } else if (op.kind === "cancel") first.cancel(workflowId);
-      else if (op.kind === "finish") first.finish(workflowId);
+      applyBeforeCut(first, workflowId, pending, op);
       await flush();
     }
     atCut = first.get(workflowId);
@@ -477,12 +560,10 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
   } finally {
     first.dispose();
   }
+  return { entries, workflowId, atCut };
+}
 
-  const saved = reduceWorkflowJournal(entries, "root").get(workflowId);
-  if (saved === undefined || atCut === undefined) {
-    violations.push("workflow missing from its journal");
-    return { violations, restored: false, completions: 0, finalSteps: [] };
-  }
+function journalEnded(saved: SavedWorkflow, atCut: WorkflowResult, violations: string[]): boolean {
   for (const step of atCut.steps) {
     const journaled = saved.steps.get(step.id);
     if (journaled?.status !== step.status || journaled.output !== step.output) {
@@ -496,10 +577,59 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
   if (settledAtCut !== endedInJournal) {
     violations.push(`journal ended=${endedInJournal} but status was ${atCut.status}`);
   }
-  if (endedInJournal) {
-    return { violations, restored: false, completions: 0, finalSteps: [] };
-  }
+  return endedInJournal;
+}
 
+function restoreRunner(
+  finished: ReadonlySet<string>,
+  counter: { completions: number },
+  pending: PendingRun[],
+  violations: string[],
+): WorkflowStepRunner {
+  const started = (step: WorkflowStepDefinition, how: string) => {
+    if (finished.has(step.id)) violations.push(`${how}(${step.id}) after it had finished`);
+    if (counter.completions > 0) violations.push(`${how}(${step.id}) after settle`);
+  };
+  return {
+    run(step) {
+      started(step, "run");
+      return new Promise<WorkflowRunnerResult>((settle, fail) =>
+        pending.push({ step, settle, fail }),
+      );
+    },
+    adopt(step, agentId) {
+      started(step, "adopt");
+      if (agentId !== `agent-${step.id}`) violations.push(`adopt(${step.id}) with ${agentId}`);
+      return new Promise<WorkflowRunnerResult>((settle, fail) =>
+        pending.push({ step, settle, fail }),
+      );
+    },
+  };
+}
+
+async function settleUntilSealed(
+  manager: WorkflowManager,
+  workflowId: string,
+  pending: PendingRun[],
+): Promise<void> {
+  for (let guard = 0; guard < 64; guard++) {
+    if (pending.length === 0) {
+      manager.finish(workflowId);
+      await flush();
+      if (pending.length === 0) break;
+    }
+    const [run] = pending.splice(0, 1);
+    if (run) run.settle({ status: "completed", output: `out-${run.step.id}` });
+    await flush();
+  }
+}
+
+async function resumeFromJournal(
+  input: Scenario,
+  cutState: { saved: SavedWorkflow; atCut: WorkflowResult; workflowId: string },
+  violations: string[],
+): Promise<ResumeTrace> {
+  const { saved, atCut, workflowId } = cutState;
   const finished = new Set(
     atCut.steps.filter((step) => keepsOnRestore(step.status)).map((step) => step.id),
   );
@@ -508,30 +638,12 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
       .filter((step) => step.agentId !== undefined && !keepsOnRestore(step.status))
       .map((step) => step.id),
   );
-  let completions = 0;
+  const counter = { completions: 0 };
   const second = new WorkflowManager(() => {
-    completions++;
+    counter.completions++;
   });
   const secondPending: PendingRun[] = [];
-  const started = (step: WorkflowStepDefinition, how: string) => {
-    if (finished.has(step.id)) violations.push(`${how}(${step.id}) after it had finished`);
-    if (completions > 0) violations.push(`${how}(${step.id}) after settle`);
-  };
-  const secondRunner: WorkflowStepRunner = {
-    run(step) {
-      started(step, "run");
-      return new Promise<WorkflowRunnerResult>((settle, fail) =>
-        secondPending.push({ step, settle, fail }),
-      );
-    },
-    adopt(step, agentId) {
-      started(step, "adopt");
-      if (agentId !== `agent-${step.id}`) violations.push(`adopt(${step.id}) with ${agentId}`);
-      return new Promise<WorkflowRunnerResult>((settle, fail) =>
-        secondPending.push({ step, settle, fail }),
-      );
-    },
-  };
+  const secondRunner = restoreRunner(finished, counter, secondPending, violations);
   try {
     second.restore(
       saved.definition,
@@ -547,26 +659,31 @@ async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeT
       input.maxConcurrent,
     );
     await flush();
-    for (let guard = 0; guard < 64; guard++) {
-      if (secondPending.length === 0) {
-        second.finish(workflowId);
-        await flush();
-        if (secondPending.length === 0) break;
-      }
-      const [run] = secondPending.splice(0, 1);
-      if (run) run.settle({ status: "completed", output: `out-${run.step.id}` });
-      await flush();
-    }
+    await settleUntilSealed(second, workflowId, secondPending);
     const final = second.get(workflowId);
     return {
       violations,
       restored: true,
-      completions,
+      completions: counter.completions,
       finalSteps: final?.steps.map((step) => step.status) ?? [],
     };
   } finally {
     second.dispose();
   }
+}
+
+async function runRestoreScenario(input: Scenario, cut: number): Promise<ResumeTrace> {
+  const violations: string[] = [];
+  const { entries, workflowId, atCut } = await interruptAtCut(input, cut, violations);
+  const saved = reduceWorkflowJournal(entries, "root").get(workflowId);
+  if (saved === undefined || atCut === undefined) {
+    violations.push("workflow missing from its journal");
+    return { violations, restored: false, completions: 0, finalSteps: [] };
+  }
+  if (journalEnded(saved, atCut, violations)) {
+    return { violations, restored: false, completions: 0, finalSteps: [] };
+  }
+  return resumeFromJournal(input, { saved, atCut, workflowId }, violations);
 }
 
 test("a workflow restored from its journal never reruns a finished step and settles once", async () => {

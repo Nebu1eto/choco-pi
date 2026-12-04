@@ -3,15 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  createEventBus,
+  createExtensionRuntime,
+  type Extension,
+} from "@earendil-works/pi-coding-agent";
+import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
+import { loadExtensionFromFactory } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
 import { MAX_FILE_CHARS } from "../src/appendix.ts";
 import { readAgentsMdSettings } from "../src/settings.ts";
 import { isDiscoveryShellCommand } from "../src/shell-targets.ts";
-import {
-  type AgentsMdSessionStats,
-  registerAgentsMdAutoload,
-  SESSION_STATS_EVENT,
-} from "../src/subdir.ts";
+import { registerAgentsMdAutoload, SESSION_STATS_EVENT } from "../src/subdir.ts";
 
 interface TestContent {
   type: string;
@@ -39,56 +41,59 @@ type TestEvent =
   | ReturnType<typeof readEvent>
   | ReturnType<typeof realHostCodeModeEvent>
   | SessionStartFixture;
-type TestHandlerReturn = TestHandlerResult | void | Promise<TestHandlerResult | void>;
-type TestHandler = (event: TestEvent, ctx: TestContext) => TestHandlerReturn;
+type TestHandler = (event: TestEvent, ctx: TestContext) => Promise<TestHandlerResult | undefined>;
+const checkHandlerResult = compile(
+  obj(
+    { content: opt(arr(obj({ type: str(), text: opt(str()) }, { open: true }))) },
+    { open: true },
+  ),
+).check;
 
-interface InstructionsLoadedPayload {
-  filePath: string;
-  memoryType: string;
-  loadReason: string;
-}
-
-type EmittedPayload = AgentsMdSessionStats | InstructionsLoadedPayload;
-
-interface StubPi {
-  on(event: string, handler: TestHandler): void;
-  events: {
-    emit(channel: string, data: EmittedPayload): void;
-  };
-}
+const OBSERVED_CHANNELS = [SESSION_STATS_EVENT, "choco-pi-hooks:instructions-loaded"];
 
 interface StubPiHarness {
-  pi: StubPi;
   handlers: Map<string, TestHandler>;
-  emitted: { channel: string; data: EmittedPayload }[];
+  emitted: { channel: string; data: unknown }[];
 }
 
-function createStubPi(): StubPiHarness {
+function latestHandlers(extension: Extension): Map<string, TestHandler> {
   const handlers = new Map<string, TestHandler>();
-  const emitted: { channel: string; data: EmittedPayload }[] = [];
-  return {
-    pi: {
-      on(event, handler) {
-        handlers.set(event, handler);
-      },
-      events: {
-        emit(channel, data) {
-          emitted.push({ channel, data });
-        },
-      },
-    },
-    handlers,
-    emitted,
-  };
+  for (const [event, registrations] of extension.handlers) {
+    const registered = registrations.at(-1);
+    if (!registered) continue;
+    handlers.set(event, async (testEvent, ctx) => {
+      const result = await registered(testEvent, ctx);
+      if (result === undefined) return undefined;
+      if (!checkHandlerResult(result)) throw new Error("unexpected handler result shape");
+      return result;
+    });
+  }
+  return handlers;
 }
 
-function createRegisteredStubPi(trustedRoots: string[] = []): StubPiHarness {
-  const harness = createStubPi();
-  // SAFETY: The stub supplies the `on` registrations and `events.emit` used by this extension;
-  registerAgentsMdAutoload(harness.pi as ExtensionAPI, {
-    loadSettings: async () => ({ trustedRoots }),
-  });
-  return harness;
+async function createRegisteredStubPi(
+  trustedRoots: string[] = [],
+  readFile?: (filePath: string) => Promise<string>,
+): Promise<StubPiHarness> {
+  const eventBus = createEventBus();
+  const emitted: { channel: string; data: unknown }[] = [];
+  for (const channel of OBSERVED_CHANNELS) {
+    eventBus.on(channel, (data) => emitted.push({ channel, data }));
+  }
+  const extension = await loadExtensionFromFactory(
+    (pi) => {
+      const dependencies: Parameters<typeof registerAgentsMdAutoload>[1] = {
+        loadSettings: () => Promise.resolve({ trustedRoots }),
+      };
+      if (readFile !== undefined) dependencies.readFile = readFile;
+      registerAgentsMdAutoload(pi, dependencies);
+    },
+    process.cwd(),
+    eventBus,
+    createExtensionRuntime(),
+    "agents-md-subdir-test",
+  );
+  return { handlers: latestHandlers(extension), emitted };
 }
 
 function readEvent(target: string) {
@@ -161,9 +166,9 @@ test("a file dropped by the total appendix cap remains eligible for a later call
     const target = path.join(directory, "example.ts");
     fs.writeFileSync(target, "export {};\n");
 
-    const pi = createRegisteredStubPi();
+    const pi = await createRegisteredStubPi();
     const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
-    pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    await pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
 
     const first = appendixText(await pi.handlers.get("tool_result")?.(readEvent(target), ctx));
     assert.ok(first);
@@ -189,9 +194,9 @@ test("a symlinked session cwd excludes root guidance and uses cwd-relative label
     fs.writeFileSync(path.join(nested, "AGENTS.md"), "NESTED-GUIDANCE");
     fs.symlinkSync(root, linkedRoot, "dir");
 
-    const pi = createRegisteredStubPi();
+    const pi = await createRegisteredStubPi();
     const ctx = { cwd: linkedRoot, hasUI: false, ui: { notify() {} } };
-    pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    await pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
 
     const missingTarget = path.join(linkedRoot, "src", "not-created.ts");
     const appendix = appendixText(
@@ -230,9 +235,9 @@ test("injects AGENTS.md for Pi code-mode exec_command traces", async () => {
     fs.writeFileSync(path.join(packageDir, "AGENTS.md"), "package-specific guidance");
     fs.writeFileSync(target, "export type Example = string;\n");
 
-    const pi = createRegisteredStubPi();
+    const pi = await createRegisteredStubPi();
     const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
-    pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    await pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
 
     const appendix = appendixText(
       await pi.handlers.get("tool_result")?.(realHostCodeModeEvent(target, root), ctx),
@@ -288,9 +293,9 @@ function countMatches(text: string, pattern: RegExp): number {
   return text.match(pattern)?.length ?? 0;
 }
 
-function startSession(harness: StubPiHarness, cwd: string): TestContext {
+async function startSession(harness: StubPiHarness, cwd: string): Promise<TestContext> {
   const ctx = { cwd, hasUI: false, ui: { notify() {} } };
-  harness.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+  await harness.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
   return ctx;
 }
 
@@ -301,8 +306,8 @@ async function runRead(harness: StubPiHarness, target: string, ctx: TestContext)
 test("AGENTS.md outside the session root is pointed to once and never inlined", async () => {
   const fixture = await createContainmentFixture();
   try {
-    const harness = createRegisteredStubPi();
-    const ctx = startSession(harness, fixture.root);
+    const harness = await createRegisteredStubPi();
+    const ctx = await startSession(harness, fixture.root);
     const siblingAgents = path.join(fixture.sibling, "AGENTS.md");
     const pointer = `<foreign_agents_file path="${siblingAgents}" bytes="${"SIBLING-GUIDANCE".length}" note="outside the project root; read it as evidence if needed"/>`;
 
@@ -321,10 +326,13 @@ test("AGENTS.md outside the session root is pointed to once and never inlined", 
     assert.match(project, /PROJECT-NESTED-GUIDANCE/);
     assert.doesNotMatch(project, /ROOT-GUIDANCE|SIBLING-GUIDANCE|foreign_agents_file/);
 
-    harness.handlers.get("session_shutdown")?.({ type: "session_start", reason: "startup" }, ctx);
-    const stats = harness.emitted.flatMap((entry) =>
-      entry.channel === SESSION_STATS_EVENT && "injectedChars" in entry.data ? [entry.data] : [],
+    await harness.handlers.get("session_shutdown")?.(
+      { type: "session_start", reason: "startup" },
+      ctx,
     );
+    const stats = harness.emitted
+      .filter((entry) => entry.channel === SESSION_STATS_EVENT)
+      .map((entry) => entry.data);
     assert.deepEqual(stats, [
       {
         cwd: fixture.root,
@@ -341,8 +349,8 @@ test("AGENTS.md outside the session root is pointed to once and never inlined", 
 test("a symlink inside the session root that leaves it is classified by its real path", async () => {
   const fixture = await createContainmentFixture();
   try {
-    const harness = createRegisteredStubPi();
-    const ctx = startSession(harness, fixture.root);
+    const harness = await createRegisteredStubPi();
+    const ctx = await startSession(harness, fixture.root);
     const result = await runRead(harness, fixture.linkedTarget, ctx);
     const text = allAppendedText(result);
     assert.equal(appendixText(result), undefined);
@@ -368,8 +376,8 @@ test("a symlinked AGENTS.md inside the root that points to a sibling repo is nev
     const target = path.join(vendor, "c.ts");
     await fs.promises.writeFile(target, "export {};\n");
 
-    const harness = createRegisteredStubPi();
-    const ctx = startSession(harness, fixture.root);
+    const harness = await createRegisteredStubPi();
+    const ctx = await startSession(harness, fixture.root);
     const result = await runRead(harness, target, ctx);
     const text = allAppendedText(result);
     const siblingAgents = path.join(fixture.sibling, "AGENTS.md");
@@ -395,8 +403,8 @@ test("a symlinked AGENTS.md pointing inside the root is inlined once by real pat
     const docsTarget = path.join(docs, "x.ts");
     await fs.promises.writeFile(docsTarget, "export {};\n");
 
-    const harness = createRegisteredStubPi();
-    const ctx = startSession(harness, fixture.root);
+    const harness = await createRegisteredStubPi();
+    const ctx = await startSession(harness, fixture.root);
     const findResult = await harness.handlers.get("tool_result")?.(
       {
         type: "tool_result",
@@ -424,8 +432,8 @@ test("a symlinked AGENTS.md pointing inside the root is inlined once by real pat
 test("trustedRoots allows a sibling repository with trusted-root provenance", async () => {
   const fixture = await createContainmentFixture();
   try {
-    const harness = createRegisteredStubPi([fixture.sibling]);
-    const ctx = startSession(harness, fixture.root);
+    const harness = await createRegisteredStubPi([fixture.sibling]);
+    const ctx = await startSession(harness, fixture.root);
     const result = await runRead(harness, fixture.siblingTarget, ctx);
     const appendix = appendixText(result);
     assert.ok(appendix);
@@ -461,5 +469,71 @@ test("agentsMd settings keep absolute and home-relative trusted roots only", asy
     assert.deepEqual(await readAgentsMdSettings(agentDir), { trustedRoots: [] });
   } finally {
     await removeFixture(agentDir);
+  }
+});
+
+function afterMicrotasks(depth: number, run: () => void): void {
+  if (depth === 0) {
+    run();
+    return;
+  }
+  queueMicrotask(() => {
+    afterMicrotasks(depth - 1, run);
+  });
+}
+
+test("a session that ends while AGENTS.md context loads gets no notice, event or appendix", async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "choco-pi-agents-md-gap-"));
+  try {
+    const nested = path.join(root, "src");
+    await fs.promises.mkdir(nested);
+    await fs.promises.writeFile(path.join(root, ".git"), "gitdir: /tmp/example-worktree\n");
+    await fs.promises.writeFile(path.join(nested, "AGENTS.md"), "NESTED-GUIDANCE");
+    const target = path.join(nested, "example.ts");
+    await fs.promises.writeFile(target, "export {};\n");
+    for (let depth = 0; depth <= 16; depth += 1) {
+      const timeline: string[] = [];
+      let endSession = (): void => {};
+      const pi = await createRegisteredStubPi([], () => {
+        afterMicrotasks(depth, () => {
+          endSession();
+        });
+        return Promise.resolve("NESTED-GUIDANCE");
+      });
+      const ctx = {
+        cwd: root,
+        hasUI: true,
+        ui: {
+          notify() {
+            timeline.push("notify");
+          },
+        },
+      };
+      endSession = () => {
+        timeline.push("shutdown");
+        void pi.handlers.get("session_shutdown")?.(
+          { type: "session_start", reason: "startup" },
+          ctx,
+        );
+      };
+      await pi.handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+      pi.emitted.length = 0;
+      const result = await pi.handlers.get("tool_result")?.(readEvent(target), ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const loadedEvents = pi.emitted.filter(
+        ({ channel }) => channel === "choco-pi-hooks:instructions-loaded",
+      ).length;
+      const shutdownAt = timeline.indexOf("shutdown");
+      const noticeAt = timeline.indexOf("notify");
+      assert.ok(shutdownAt >= 0, `depth ${depth}: the session ended`);
+      if (noticeAt >= 0) {
+        assert.ok(noticeAt < shutdownAt, `depth ${depth}: notice after the session ended`);
+      } else {
+        assert.equal(appendixText(result), undefined, `depth ${depth}: appendix`);
+        assert.equal(loadedEvents, 0, `depth ${depth}: stale instructions-loaded event`);
+      }
+    }
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true });
   }
 });

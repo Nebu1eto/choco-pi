@@ -94,18 +94,69 @@ function capDiagnostics(diagnostics: PilensDiagnosticEntry[]) {
   };
 }
 
+function noteDiagnosticsBusDisabled(cwd: string): void {
+  if (hasLoggedDisabled) return;
+  hasLoggedDisabled = true;
+  logBusEvent({
+    event: BUS_DIAGNOSTICS_EVENT,
+    outcome: "skipped_disabled",
+    cwd: normalizeFilePath(cwd),
+  });
+}
+
+function noteDiagnosticsBusUnwired(cwd: string): void {
+  if (hasLoggedUnwired) return;
+  hasLoggedUnwired = true;
+  logBusEvent({
+    event: BUS_DIAGNOSTICS_EVENT,
+    outcome: "skipped_unwired",
+    cwd: normalizeFilePath(cwd),
+  });
+}
+
+function diagnosticsFileEntry(file: PublishDiagnosticsFileInput): PilensDiagnosticsFileEntry {
+  const normPath = normalizeFilePath(file.path);
+  const { capped, truncated } = capDiagnostics(file.diagnostics);
+  if (capped.length > 0) {
+    reportedDirtyPaths.add(normPath);
+  } else {
+    reportedDirtyPaths.delete(normPath);
+  }
+  const entry: PilensDiagnosticsFileEntry = {
+    path: normPath,
+    diagnostics: capped,
+  };
+  if (truncated) entry.truncated = true;
+  return entry;
+}
+
+function emitDiagnosticsPayload(args: PublishDiagnosticsArgs, busEmit: BusEmitFn): void {
+  const fileEntries = args.files.map(diagnosticsFileEntry);
+  seqCounter += 1;
+  const payload: PilensDiagnosticsPayload = {
+    v: BUS_DIAGNOSTICS_VERSION,
+    source: "choco-pi-lsp",
+    cwd: normalizeFilePath(args.cwd),
+    seq: seqCounter,
+    ts: Date.now(),
+    files: fileEntries,
+  };
+  busEmit(BUS_DIAGNOSTICS_EVENT, payload);
+  hasLoggedFailure = false;
+  logBusEvent({
+    event: BUS_DIAGNOSTICS_EVENT,
+    outcome: "emitted",
+    cwd: payload.cwd,
+    fileCount: payload.files.length,
+    seq: payload.seq,
+  });
+}
+
 export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
   if (args.origin === "bus") return;
   if (args.files.length === 0) return;
   if (!isBusPublishEnabled()) {
-    if (!hasLoggedDisabled) {
-      hasLoggedDisabled = true;
-      logBusEvent({
-        event: BUS_DIAGNOSTICS_EVENT,
-        outcome: "skipped_disabled",
-        cwd: normalizeFilePath(args.cwd),
-      });
-    }
+    noteDiagnosticsBusDisabled(args.cwd);
     return;
   }
   const resolution = resolveLiveBusEmitter(liveEmitter, () => ({
@@ -114,53 +165,11 @@ export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
   }));
   if (resolution.outcome === "stale-session") return;
   if (resolution.outcome === "unwired") {
-    if (!hasLoggedUnwired) {
-      hasLoggedUnwired = true;
-      logBusEvent({
-        event: BUS_DIAGNOSTICS_EVENT,
-        outcome: "skipped_unwired",
-        cwd: normalizeFilePath(args.cwd),
-      });
-    }
+    noteDiagnosticsBusUnwired(args.cwd);
     return;
   }
-  const busEmit = resolution.emit;
-
   try {
-    const fileEntries: PilensDiagnosticsFileEntry[] = args.files.map((f) => {
-      const normPath = normalizeFilePath(f.path);
-      const { capped, truncated } = capDiagnostics(f.diagnostics);
-      if (capped.length > 0) {
-        reportedDirtyPaths.add(normPath);
-      } else {
-        reportedDirtyPaths.delete(normPath);
-      }
-      const entry: PilensDiagnosticsFileEntry = {
-        path: normPath,
-        diagnostics: capped,
-      };
-      if (truncated) entry.truncated = true;
-      return entry;
-    });
-
-    seqCounter += 1;
-    const payload: PilensDiagnosticsPayload = {
-      v: BUS_DIAGNOSTICS_VERSION,
-      source: "choco-pi-lsp",
-      cwd: normalizeFilePath(args.cwd),
-      seq: seqCounter,
-      ts: Date.now(),
-      files: fileEntries,
-    };
-    busEmit(BUS_DIAGNOSTICS_EVENT, payload);
-    hasLoggedFailure = false;
-    logBusEvent({
-      event: BUS_DIAGNOSTICS_EVENT,
-      outcome: "emitted",
-      cwd: payload.cwd,
-      fileCount: payload.files.length,
-      seq: payload.seq,
-    });
+    emitDiagnosticsPayload(args, resolution.emit);
   } catch (err) {
     logBusEvent({
       event: BUS_DIAGNOSTICS_EVENT,
@@ -173,7 +182,7 @@ export function publishDiagnostics(args: PublishDiagnosticsArgs): void {
       hasLoggedFailure = true;
       recordStaleBusFailure(BUS_DIAGNOSTICS_EVENT, err);
       args.dbg?.(
-        `diagnostics-publish: pilens:diagnostics emit failed (further failures suppressed): ${err}`,
+        `diagnostics-publish: pilens:diagnostics emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }

@@ -11,7 +11,14 @@ import {
   isBackendEnabled,
   TEXT_BACKEND_SETTING_ID,
 } from "../background/settings.ts";
-import { isFunction, isNonEmptyString, isOptional, isRecord, readProperty } from "../guards.ts";
+import {
+  isFunction,
+  isNonEmptyString,
+  isOptional,
+  isRuntimeRecord,
+  readProperty,
+  type RuntimeValue,
+} from "../guards.ts";
 
 /** Global symbol key for external compaction backend registrations across jiti `moduleCache: false` boundaries. */
 export const COMPACTION_BACKENDS_SYMBOL = Symbol.for("choco-pi:compaction-backends/v1");
@@ -41,7 +48,7 @@ type ProviderTable = Map<string, CompactionBackendProvider[]>;
 
 function isProvider<T>(value: T): value is T & CompactionBackendProvider {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     isNonEmptyString(readProperty(value, "id")) &&
     isOptional(readProperty(value, "backendFactory"), isFunction) &&
     isOptional(readProperty(value, "enabled"), isFunction) &&
@@ -53,7 +60,9 @@ function isProviderTable<T>(value: T): value is T & ProviderTable {
   if (!(value instanceof Map)) return false;
   for (const [id, providers] of value) {
     if (!isNonEmptyString(id) || !Array.isArray(providers)) return false;
-    if (!providers.every((provider) => isProvider(provider) && provider.id === id)) return false;
+    if (!providers.every((provider: RuntimeValue) => isProvider(provider) && provider.id === id)) {
+      return false;
+    }
   }
   return true;
 }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -11,14 +11,11 @@ import {
 } from "../src/agent-types.ts";
 import subagentsExtension from "../src/index.ts";
 import type { AgentConfig, AgentRecord } from "../src/types.ts";
+import { useProfileAgents } from "./fixtures/profile-agents.ts";
+import { createModellessSdk, makeExtensionAPI } from "./sdk-fixture.ts";
 
 type RuntimeValue = {} | null | undefined;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
-
-function reinterpretHostValue<Target>(value: RuntimeValue): Target {
-  // SAFETY: RuntimeValue covers the host fixtures; each caller supplies the slice the activation reaches.
-  return value as Target;
-}
+type CapturedHandler = (...args: never[]) => RuntimeValue | void | Promise<RuntimeValue | void>;
 
 interface SpawnOptions {
   description: string;
@@ -45,16 +42,23 @@ interface RegistryEntry {
 
 const KEY = Symbol.for("pi-subagents:manager");
 
-async function activate(): Promise<{
+async function activate(t: TestContext): Promise<{
   pi: ExtensionAPI;
+  ctx: ExtensionContext;
   entry: RegistryEntry;
   shutdown: () => Promise<void>;
 }> {
-  const handlers = new Map<string, LifecycleHandler>();
+  const handlers = new Map<string, CapturedHandler>();
   const noop = () => undefined;
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    events: { emit: noop, on: () => noop },
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
+  const host = await createModellessSdk();
+  t.after(() => {
+    host.session.dispose();
+  });
+  const pi = makeExtensionAPI(host.pi, {
+    on: (name: string, handler: CapturedHandler) => {
+      handlers.set(name, handler);
+      return noop;
+    },
     registerCommand: noop,
     registerMessageRenderer: noop,
     registerTool: noop,
@@ -68,6 +72,7 @@ async function activate(): Promise<{
   assert.ok(entry, "the root activation publishes the registry entry");
   return {
     pi,
+    ctx: host.ctx,
     entry,
     shutdown: async () => {
       await handlers.get("session_shutdown")?.();
@@ -115,10 +120,10 @@ test("internal resolution takes only the exact name of an enabled internal agent
   }
 });
 
-test("the registry entry spawns the advisor as advisor even with fallbackSubagent general", async () => {
-  const { pi, entry, shutdown } = await activate();
+test("the registry entry spawns the advisor as advisor even with fallbackSubagent general", async (t) => {
+  await useProfileAgents(t);
+  const { pi, ctx, entry, shutdown } = await activate(t);
   const previous = getFallbackSubagent();
-  const ctx = reinterpretHostValue<ExtensionContext>({ cwd: process.cwd() });
   const options = { description: "Advisor consult", isBackground: true };
   try {
     setFallbackSubagent("general");

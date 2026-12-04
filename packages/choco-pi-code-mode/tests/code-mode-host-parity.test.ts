@@ -10,12 +10,10 @@ import {
   createSyntheticSourceInfo,
   type CustomEntry,
   type ExtensionAPI,
-  type ExtensionToolContext,
   type SessionEntry,
-  type ToolLoadout,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
 import { loadExtensionFromFactory } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
 import { readCodemodeStore } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/execute.js";
 import { isObjectValue, isStringValue, type BoundaryValue } from "../src/tools/boundary.ts";
@@ -36,6 +34,21 @@ import type {
   RuntimeResponse,
   ToolExecutionContext,
 } from "../src/tools/code-mode/types.ts";
+import {
+  makeExtensionToolContext,
+  makeReadonlySessionManager,
+} from "../../../tests/helpers/host-fixtures.ts";
+import { makeToolLoadout } from "./host-fixtures.ts";
+
+function namedAgentTool(name: string): AgentTool {
+  return {
+    name,
+    label: name,
+    description: name,
+    parameters: hostParams(obj({}, { open: true })),
+    execute: () => Promise.resolve({ content: [], details: undefined }),
+  };
+}
 
 const ONE_BY_ONE_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8G8AAAAASUVORK5CYII=";
@@ -50,14 +63,14 @@ function makeBranchContext(
   branch: SessionEntry[],
   onCommit: (delta: CodemodeStoreEntryData) => void,
 ): ToolExecutionContext {
-  const extensionContext = reinterpretHostValue<ExtensionToolContext>({
+  const extensionContext = makeExtensionToolContext({
     cwd: process.cwd(),
     hasUI: false,
-    sessionManager: {
+    sessionManager: makeReadonlySessionManager({
       getSessionId: () => "parity-session",
       getBranch: () => [...branch],
       getLeafId: () => (branch.length > 0 ? branch[branch.length - 1]!.id : null),
-    },
+    }),
   });
   return {
     cwd: process.cwd(),
@@ -77,7 +90,6 @@ function appendStoreEntry(branch: SessionEntry[], delta: CodemodeStoreEntryData)
   };
   branch.push(entry);
 }
-
 function sampleCatalogTools(): CodeModeToolDefinition[] {
   const weatherTool: ProgrammaticCodeModeToolDefinition = {
     name: "mcp_weather_forecast",
@@ -99,8 +111,8 @@ function sampleCatalogTools(): CodeModeToolDefinition[] {
       required: ["city"],
     },
     promptGuidelines: ["Prefer metric units."],
-    async invoke(input) {
-      return { ok: true, input };
+    invoke(input) {
+      return Promise.resolve({ ok: true, input });
     },
   };
   const hiddenTool: ProgrammaticCodeModeToolDefinition = {
@@ -111,8 +123,8 @@ function sampleCatalogTools(): CodeModeToolDefinition[] {
     exposure: "hidden",
     kind: "function",
     inputSchema: { type: "object", properties: {} },
-    async invoke() {
-      return null;
+    invoke() {
+      return Promise.resolve(null);
     },
   };
   return [weatherTool, hiddenTool];
@@ -216,7 +228,9 @@ test("live host: top-level return, trailing comments, and exact 1-based line num
 
 test("live host: store/load persists across cells, rolls back on throw, commits after yield+wait, and flushes on exit()", async () => {
   const branch: SessionEntry[] = [];
-  const commit = (delta: CodemodeStoreEntryData) => appendStoreEntry(branch, delta);
+  const commit = (delta: CodemodeStoreEntryData) => {
+    appendStoreEntry(branch, delta);
+  };
 
   const first = await client.execute(
     ['store("counter", 1);', 'store("meta", { nested: true });', 'return load("counter");'].join(
@@ -319,7 +333,7 @@ test("live host: searchTools, describeTool, and describeNamespace work inside a 
   );
   const outputs = textOutputs(response);
   assert.equal(outputs.length, 1);
-  const parsed: BoundaryValue = JSON.parse(outputs[0]!);
+  const parsed: unknown = JSON.parse(outputs[0]!);
   assert.deepEqual(parsed, {
     hits: ["mcp_weather_forecast"],
     detailName: "mcp_weather_forecast",
@@ -385,9 +399,7 @@ test("exec reachesTools, prepareLoadout in only mode, and prompt inlineBudget pa
   let mode: "on" | "only" = "only";
   const inlineBudget = 80;
   runtime.getSettings = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getSettings"]>>({
-      codemode: { mode, inlineBudget },
-    });
+    SettingsManager.inMemory({ codemode: { mode, inlineBudget } }).getSettings();
   const tools: CodeModeToolDefinition[] = Array.from({ length: 12 }, (_, index) => ({
     name: `extra_tool_${index}`,
     usage: `await tools.extra_tool_${index}({})`,
@@ -395,8 +407,8 @@ test("exec reachesTools, prepareLoadout in only mode, and prompt inlineBudget pa
     description: `Extra bridged tool number ${index} with a descriptive summary.`,
     deferLoading: true,
     kind: "function",
-    async invoke() {
-      return null;
+    invoke() {
+      return Promise.resolve(null);
     },
   }));
   let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;
@@ -422,31 +434,18 @@ test("exec reachesTools, prepareLoadout in only mode, and prompt inlineBudget pa
     assert.equal(execTool.reachesTools({ code: 'await searchTools("x");' }), "all");
 
     assert.ok(execTool.prepareLoadout);
-    const loadout = reinterpretHostValue<ToolLoadout>({
-      declared: [
-        { name: "exec" },
-        { name: "wait" },
-        { name: "Agent" },
-        { name: "edit" },
-        { name: "write" },
-        { name: "observe_ui" },
-        { name: "custom_direct" },
-      ],
-      callable: [
-        { name: "Agent" },
-        { name: "edit" },
-        { name: "write" },
-        { name: "observe_ui" },
-        { name: "custom_direct" },
-      ],
-      all: [],
+    const loadout = makeToolLoadout({
+      declared: ["exec", "wait", "Agent", "edit", "write", "observe_ui", "custom_direct"].map(
+        namedAgentTool,
+      ),
+      callable: ["Agent", "edit", "write", "observe_ui", "custom_direct"].map(namedAgentTool),
     });
     assert.deepEqual(execTool.prepareLoadout(loadout), {
       hiddenDeclarations: ["observe_ui", "custom_direct"],
     });
     const beforeHandlers = extension.handlers.get("before_agent_start") ?? [];
     assert.ok(beforeHandlers.length > 0);
-    const ctx = reinterpretHostValue<ExtensionToolContext>({ cwd: process.cwd(), hasUI: false });
+    const ctx = makeExtensionToolContext({ cwd: process.cwd(), hasUI: false });
     let eventResult: BoundaryValue;
     for (const handler of beforeHandlers) {
       const next = await handler({ type: "before_agent_start", systemPrompt: "BASE" }, ctx);
@@ -461,10 +460,10 @@ test("exec reachesTools, prepareLoadout in only mode, and prompt inlineBudget pa
     assert.ok(
       isObjectValue(eventResult) &&
         "systemPrompt" in eventResult &&
-        isStringValue(eventResult["systemPrompt"]),
+        isStringValue(eventResult.systemPrompt),
     );
     assert.ok(registration);
-    const systemPrompt = eventResult["systemPrompt"];
+    const systemPrompt = eventResult.systemPrompt;
     const refreshed = registration.refreshPromptTools(systemPrompt, ctx);
     assert.equal(refreshed, systemPrompt);
   } finally {
@@ -472,94 +471,125 @@ test("exec reachesTools, prepareLoadout in only mode, and prompt inlineBudget pa
   }
 });
 
-test("live exec dispatches inactive direct tools captured via prepareLoadout.registered and keeps ctx.executeTool for callable tools", async () => {
-  const eventBus = createEventBus();
-  const runtime = createExtensionRuntime();
-  runtime.getSettings = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getSettings"]>>({
-      codemode: { mode: "on" },
-    });
-  const calls: string[] = [];
-  const paramsSchema = hostParams(obj({ query: str() }, { open: true }));
+type ToolParameters = ReturnType<typeof hostParams>;
+
+function registeredLoadoutTools(parameters: ToolParameters, calls: string[]) {
   const readAgentTool: AgentTool = {
     name: "read",
     label: "Read",
     description: "Read a file",
-    parameters: paramsSchema,
-    async execute(_id, params) {
+    parameters,
+    execute(_id, params) {
       calls.push(`registered:read:${JSON.stringify(params)}`);
-      return { content: [{ type: "text", text: "README body" }], details: undefined };
+      return Promise.resolve({
+        content: [{ type: "text", text: "README body" }],
+        details: undefined,
+      });
     },
   };
   const grepAgentTool: AgentTool = {
     name: "grep",
     label: "Grep",
     description: "Search files",
-    parameters: paramsSchema,
-    async execute(_id, params) {
+    parameters,
+    execute(_id, params) {
       calls.push(`registered:grep:${JSON.stringify(params)}`);
-      return {
+      return Promise.resolve({
         content: [{ type: "text", text: "match" }],
         details: undefined,
         structuredContent: { matches: ["src/index.ts:1"] },
-      };
+      });
     },
   };
   const lspAgentTool: AgentTool = {
     name: "lsp_diagnostics",
     label: "LSP Diagnostics",
     description: "Check diagnostics",
-    parameters: paramsSchema,
-    async execute(_id, params) {
+    parameters,
+    execute(_id, params) {
       calls.push(`registered:lsp_diagnostics:${JSON.stringify(params)}`);
-      return {
+      return Promise.resolve({
         content: [{ type: "text", text: "clean" }],
         details: undefined,
         structuredContent: { errors: 0 },
-      };
+      });
     },
   };
   const webSearchAgentTool: AgentTool = {
     name: "web_search",
     label: "Web Search",
     description: "Search web",
-    parameters: paramsSchema,
-    async execute() {
+    parameters,
+    execute() {
       calls.push("registered:web_search");
-      return { content: [{ type: "text", text: "wrong-path" }], details: undefined };
+      return Promise.resolve({
+        content: [{ type: "text", text: "wrong-path" }],
+        details: undefined,
+      });
     },
   };
-  runtime.getAllTools = () =>
-    reinterpretHostValue<ReturnType<ExtensionAPI["getAllTools"]>>([
-      {
-        name: "read",
-        description: "Read a file",
-        parameters: paramsSchema,
-        exposure: "direct",
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "grep",
-        description: "Search files",
-        parameters: paramsSchema,
-        exposure: "direct",
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "lsp_diagnostics",
-        description: "Check diagnostics",
-        parameters: paramsSchema,
-        exposure: "direct",
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "web_search",
-        description: "Search web",
-        parameters: paramsSchema,
-        exposure: "deferred",
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-    ]);
+  return { readAgentTool, grepAgentTool, lspAgentTool, webSearchAgentTool };
+}
+
+function testCatalogEntry(
+  name: string,
+  description: string,
+  parameters: ToolParameters,
+  exposure: "direct" | "deferred",
+) {
+  return {
+    name,
+    description,
+    parameters,
+    exposure,
+    sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+  };
+}
+
+function loadoutExecutionContext(webSearchAgentTool: AgentTool, calls: string[]) {
+  return makeExtensionToolContext({
+    cwd: process.cwd(),
+    hasUI: false,
+    tools: [webSearchAgentTool],
+    sessionManager: makeReadonlySessionManager({
+      getSessionId: () => "loadout-session",
+      getBranch: () => [],
+    }),
+    executeTool: (name, args) => {
+      calls.push(`executeTool:${name}:${JSON.stringify(args)}`);
+      return Promise.resolve({
+        toolCall: { type: "toolCall", id: "loadout-call", name, arguments: {} },
+        isError: false,
+        result: { content: [{ type: "text", text: "session-web-result" }], details: undefined },
+      });
+    },
+  });
+}
+
+const LOADOUT_EXEC_CODE = [
+  'const r = await tools.read({ query: "README.md" });',
+  'const g = await tools.grep({ query: "index" });',
+  'const d = await tools.lsp_diagnostics({ query: "src" });',
+  'const w = await tools.web_search({ query: "pi" });',
+  "return { r, g, d, w };",
+].join("\n");
+
+test("live exec dispatches inactive direct tools captured via prepareLoadout.registered and keeps ctx.executeTool for callable tools", async () => {
+  const eventBus = createEventBus();
+  const runtime = createExtensionRuntime();
+  runtime.getSettings = () => SettingsManager.inMemory({ codemode: { mode: "on" } }).getSettings();
+  const calls: string[] = [];
+  const paramsSchema = hostParams(obj({ query: str() }, { open: true }));
+  const { readAgentTool, grepAgentTool, lspAgentTool, webSearchAgentTool } = registeredLoadoutTools(
+    paramsSchema,
+    calls,
+  );
+  runtime.getAllTools = () => [
+    testCatalogEntry("read", "Read a file", paramsSchema, "direct"),
+    testCatalogEntry("grep", "Search files", paramsSchema, "direct"),
+    testCatalogEntry("lsp_diagnostics", "Check diagnostics", paramsSchema, "direct"),
+    testCatalogEntry("web_search", "Search web", paramsSchema, "deferred"),
+  ];
   let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;
   const extension = await loadExtensionFromFactory(
     async (pi: ExtensionAPI) => {
@@ -575,44 +605,19 @@ test("live exec dispatches inactive direct tools captured via prepareLoadout.reg
   try {
     const execTool = extension.tools.get("exec")?.definition;
     assert.ok(execTool?.prepareLoadout);
-    const loadout = reinterpretHostValue<ToolLoadout>({
-      declared: [{ name: "exec" }],
+    const loadout = makeToolLoadout({
+      declared: [namedAgentTool("exec")],
       callable: [webSearchAgentTool],
       registered: [readAgentTool, grepAgentTool, lspAgentTool, webSearchAgentTool],
     });
     execTool.prepareLoadout(loadout);
 
-    const ctx = reinterpretHostValue<ExtensionToolContext>({
-      cwd: process.cwd(),
-      hasUI: false,
-      tools: [webSearchAgentTool],
-      sessionManager: {
-        getSessionId: () => "loadout-session",
-        getBranch: () => [],
-      },
-      executeTool: async (name: string, args: BoundaryValue) => {
-        calls.push(`executeTool:${name}:${JSON.stringify(args)}`);
-        return {
-          isError: false,
-          result: { content: [{ type: "text", text: "session-web-result" }], details: undefined },
-        };
-      },
-    });
-
     const result = await execTool.execute(
       "call-1",
-      {
-        code: [
-          'const r = await tools.read({ query: "README.md" });',
-          'const g = await tools.grep({ query: "index" });',
-          'const d = await tools.lsp_diagnostics({ query: "src" });',
-          'const w = await tools.web_search({ query: "pi" });',
-          "return { r, g, d, w };",
-        ].join("\n"),
-      },
+      { code: LOADOUT_EXEC_CODE },
       undefined,
       undefined,
-      ctx,
+      loadoutExecutionContext(webSearchAgentTool, calls),
     );
     const textOutput = result.content
       .filter((item): item is { type: "text"; text: string } => item.type === "text")
@@ -638,7 +643,9 @@ test("live exec dispatches inactive direct tools captured via prepareLoadout.reg
 
 test("live host: deleting a persisted key across 3 cells and on exit() replays in Pi 1.7.0 readCodemodeStore", async () => {
   const branch: SessionEntry[] = [];
-  const commit = (delta: CodemodeStoreEntryData) => appendStoreEntry(branch, delta);
+  const commit = (delta: CodemodeStoreEntryData) => {
+    appendStoreEntry(branch, delta);
+  };
 
   const cell1 = await client.execute(
     ['store("ephemeral", "temp");', 'store("keep", "yes");', 'return "c1";'].join("\n"),
@@ -682,90 +689,78 @@ test("live host: deleting a persisted key across 3 cells and on exit() replays i
   assert.deepEqual(textOutputs(cell5), ["true"]);
 });
 
-test("live host: discards staged store commits when session switches or branch navigates away", async () => {
-  let sessionId = "session-a";
-  let activeBranch: SessionEntry[] = [
-    {
-      type: "custom",
-      id: "leaf-root",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      customType: "other",
-      data: {},
-    },
-  ];
-  const committed: CodemodeStoreEntryData[] = [];
-  const makeMutableContext = (): ToolExecutionContext => ({
-    cwd: process.cwd(),
-    extensionContext: reinterpretHostValue<ExtensionToolContext>({
-      cwd: process.cwd(),
-      hasUI: false,
-      sessionManager: {
-        getSessionId: () => sessionId,
-        getBranch: () => [...activeBranch],
-        getLeafId: () =>
-          activeBranch.length > 0 ? activeBranch[activeBranch.length - 1]!.id : null,
-      },
-    }),
-    commitStoreEntries: (delta) => committed.push(delta),
-  });
-
-  const yieldedSessionSwitch = await client.execute(
-    ['store("stale_session", 1);', "yield_control();", 'return "done";'].join("\n"),
-    makeMutableContext(),
-  );
-  assert.equal(yieldedSessionSwitch.kind, "yielded");
-  sessionId = "session-b";
-  const resumedSessionSwitch = await client.wait(
-    yieldedSessionSwitch.cellId,
-    5_000,
-    makeMutableContext(),
-  );
-  assert.equal(resumedSessionSwitch.kind, "result");
-  assert.equal(committed.length, 0);
-
-  sessionId = "session-a";
-  const yieldedBranchSwitch = await client.execute(
-    ['store("stale_branch", 2);', "yield_control();", 'return "done";'].join("\n"),
-    makeMutableContext(),
-  );
-  assert.equal(yieldedBranchSwitch.kind, "yielded");
-  activeBranch = [
-    {
-      type: "custom",
-      id: "other-branch-leaf",
-      parentId: null,
-      timestamp: new Date().toISOString(),
-      customType: "other",
-      data: {},
-    },
-  ];
-  const resumedBranchSwitch = await client.wait(
-    yieldedBranchSwitch.cellId,
-    5_000,
-    makeMutableContext(),
-  );
-  assert.equal(resumedBranchSwitch.kind, "result");
-  assert.equal(committed.length, 0);
-
-  const yieldedSameBranch = await client.execute(
-    ['store("same_branch", 3);', "yield_control();", 'return "done";'].join("\n"),
-    makeMutableContext(),
-  );
-  assert.equal(yieldedSameBranch.kind, "yielded");
-  activeBranch.push({
+function customLeafEntry(id: string, parentId: string | null): SessionEntry {
+  return {
     type: "custom",
-    id: "other-branch-child",
-    parentId: "other-branch-leaf",
+    id,
+    parentId,
     timestamp: new Date().toISOString(),
     customType: "other",
     data: {},
-  });
-  const resumedSameBranch = await client.wait(
-    yieldedSameBranch.cellId,
-    5_000,
-    makeMutableContext(),
+  };
+}
+
+interface MutableStoreSession {
+  sessionId: string;
+  activeBranch: SessionEntry[];
+  readonly committed: CodemodeStoreEntryData[];
+}
+
+function mutableStoreContext(session: MutableStoreSession): ToolExecutionContext {
+  return {
+    cwd: process.cwd(),
+    extensionContext: makeExtensionToolContext({
+      cwd: process.cwd(),
+      hasUI: false,
+      sessionManager: makeReadonlySessionManager({
+        getSessionId: () => session.sessionId,
+        getBranch: () => [...session.activeBranch],
+        getLeafId: () =>
+          session.activeBranch.length > 0
+            ? session.activeBranch[session.activeBranch.length - 1]!.id
+            : null,
+      }),
+    }),
+    commitStoreEntries: (delta) => session.committed.push(delta),
+  };
+}
+
+async function storeAcrossYield(
+  session: MutableStoreSession,
+  key: string,
+  value: number,
+  changeSessionWhileYielded: () => void,
+): Promise<void> {
+  const yielded = await client.execute(
+    [`store("${key}", ${value});`, "yield_control();", 'return "done";'].join("\n"),
+    mutableStoreContext(session),
   );
-  assert.equal(resumedSameBranch.kind, "result");
-  assert.deepEqual(committed, [{ set: { same_branch: 3 }, delete: [] }]);
+  assert.equal(yielded.kind, "yielded");
+  changeSessionWhileYielded();
+  const resumed = await client.wait(yielded.cellId, 5_000, mutableStoreContext(session));
+  assert.equal(resumed.kind, "result");
+}
+
+test("live host: discards staged store commits when session switches or branch navigates away", async () => {
+  const session: MutableStoreSession = {
+    sessionId: "session-a",
+    activeBranch: [customLeafEntry("leaf-root", null)],
+    committed: [],
+  };
+
+  await storeAcrossYield(session, "stale_session", 1, () => {
+    session.sessionId = "session-b";
+  });
+  assert.equal(session.committed.length, 0);
+
+  session.sessionId = "session-a";
+  await storeAcrossYield(session, "stale_branch", 2, () => {
+    session.activeBranch = [customLeafEntry("other-branch-leaf", null)];
+  });
+  assert.equal(session.committed.length, 0);
+
+  await storeAcrossYield(session, "same_branch", 3, () => {
+    session.activeBranch.push(customLeafEntry("other-branch-child", "other-branch-leaf"));
+  });
+  assert.deepEqual(session.committed, [{ set: { same_branch: 3 }, delete: [] }]);
 });

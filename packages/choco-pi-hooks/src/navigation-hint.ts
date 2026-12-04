@@ -2,13 +2,13 @@ import path from "node:path";
 import {
   isObject,
   isString,
-  type JsonRecord,
+  type RuntimeRecord,
   type RuntimeValue,
 } from "@choco-pi/shared/runtime-values";
 
 export interface NavigationHintCall {
   readonly toolName: string;
-  readonly input: JsonRecord;
+  readonly input: RuntimeRecord;
   readonly cwd: string;
 }
 
@@ -26,11 +26,15 @@ const SEARCH_TOOLS = ["symbol_search", "ast_grep_search"];
 const REPEATED_READS = 2;
 const CODE_EXPLORATION_GATE_MARKER = Symbol.for("choco-pi.code-exploration-gate");
 
+function isGatePredicate(value: RuntimeValue): value is () => RuntimeValue {
+  return value instanceof Function;
+}
+
 function gateEntryActive(entry: RuntimeValue): boolean {
-  if (entry instanceof Function) return entry() === true;
+  if (isGatePredicate(entry)) return entry() === true;
   if (!isObject(entry) || entry === null) return false;
-  const isActive: RuntimeValue = Object.getOwnPropertyDescriptor(entry, "isActive")?.value;
-  return isActive instanceof Function && isActive() === true;
+  const isActive: unknown = Object.getOwnPropertyDescriptor(entry, "isActive")?.value;
+  return isGatePredicate(isActive) && isActive() === true;
 }
 
 function isGateRegistry(value: RuntimeValue): value is Set<RuntimeValue> {
@@ -38,7 +42,7 @@ function isGateRegistry(value: RuntimeValue): value is Set<RuntimeValue> {
 }
 
 function codeExplorationGateActive(): boolean {
-  const marker: RuntimeValue = Object.getOwnPropertyDescriptor(
+  const marker: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     CODE_EXPLORATION_GATE_MARKER,
   )?.value;
@@ -47,13 +51,13 @@ function codeExplorationGateActive(): boolean {
   return false;
 }
 
-function readTarget(input: JsonRecord, cwd: string): string | undefined {
-  const target = [input["path"], input["file_path"]].find(isString);
-  if (!target || input["offset"] === undefined || !SOURCE_FILE.test(target)) return undefined;
+function readTarget(input: RuntimeRecord, cwd: string): string | undefined {
+  const target = [input.path, input.file_path].find(isString);
+  if (!target || input.offset === undefined || !SOURCE_FILE.test(target)) return undefined;
   return path.resolve(cwd, target);
 }
 
-function searchesSource(toolName: string, input: JsonRecord): boolean {
+function searchesSource(toolName: string, input: RuntimeRecord): boolean {
   const field = COMMAND_FIELDS.get(toolName);
   const command = field ? input[field] : undefined;
   if (!isString(command) || !SHELL_SEARCH.test(command) || command.includes("--files"))
@@ -61,7 +65,7 @@ function searchesSource(toolName: string, input: JsonRecord): boolean {
   return SOURCE_TARGET.test(command);
 }
 
-function dumpsSource(toolName: string, input: JsonRecord): boolean {
+function dumpsSource(toolName: string, input: RuntimeRecord): boolean {
   const field = COMMAND_FIELDS.get(toolName);
   const command = field ? input[field] : undefined;
   if (!isString(command) || !SHELL_DUMP.test(command)) return false;

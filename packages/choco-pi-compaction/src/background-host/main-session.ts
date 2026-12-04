@@ -16,9 +16,9 @@ import { type LaneProvider, REASONS } from "../background/lane-journal.ts";
 import { release, setCoordinator } from "../background/registry.ts";
 import {
   backgroundCompactionActive,
-  backgroundSettingsPaths,
   deriveBackgroundLanes,
   isBackendEnabled,
+  loadAgentBackgroundSettings,
   loadBackgroundSettings,
   type SettingsLocation,
   withDerivedDefaultLanes,
@@ -81,6 +81,40 @@ interface MainOwnerIdentity {
   readonly signal: BackgroundAdoptionSignal;
 }
 
+async function reloadMainSettings(
+  rt: HostRuntime,
+  ctx: ExtensionContext,
+  session: SessionSnapshot,
+): Promise<boolean> {
+  const generation = session.generation;
+  const paths = rt.options.settingsPaths?.(session.location);
+  const readMode = rt.options.anthropic?.readMode ?? readAnthropicCompactionMode;
+  const readXaiMode = rt.options.xai?.readMode ?? readXaiCompactionMode;
+  const readOpaqueHistory = rt.options.readOpaqueHistoryMode ?? readOpaqueHistoryMode;
+  const openaiServerSide =
+    publishedCodexResponsesCompaction() ??
+    rt.readState().codexCompaction?.responsesCompaction ??
+    false;
+  const [loaded, mode, xaiMode, opaqueHistory] = await Promise.all([
+    paths === undefined
+      ? loadAgentBackgroundSettings(session.location.agentDir)
+      : loadBackgroundSettings(paths),
+    readMode(session.location.agentDir),
+    readXaiMode(session.location.agentDir),
+    readOpaqueHistory(session.location.agentDir),
+  ]);
+  if (generation !== rt.lifecycle) return false;
+  rt.loaded = withDerivedDefaultLanes(
+    loaded,
+    deriveBackgroundLanes({ openaiServerSide, anthropicServerSide: mode === "server-side" }),
+  );
+  rt.anthropicMode = mode;
+  rt.xaiMode = xaiMode;
+  rt.opaqueHistory = opaqueHistory;
+  if (rt.loaded.diagnostic !== undefined) rt.notify(ctx, rt.loaded.diagnostic);
+  return true;
+}
+
 export async function startMainSession(
   rt: HostRuntime,
   ctx: ExtensionContext,
@@ -90,32 +124,7 @@ export async function startMainSession(
   teardownMain(rt);
   detachReplayUnbinds(rt);
   const session = snapshotSession(ctx, generation);
-  if (start.reloadSettings) {
-    const paths =
-      rt.options.settingsPaths?.(session.location) ?? backgroundSettingsPaths(session.location);
-    const readMode = rt.options.anthropic?.readMode ?? readAnthropicCompactionMode;
-    const readXaiMode = rt.options.xai?.readMode ?? readXaiCompactionMode;
-    const readOpaqueHistory = rt.options.readOpaqueHistoryMode ?? readOpaqueHistoryMode;
-    const openaiServerSide =
-      publishedCodexResponsesCompaction() ??
-      rt.readState().codexCompaction?.responsesCompaction ??
-      false;
-    const [loaded, mode, xaiMode, opaqueHistory] = await Promise.all([
-      loadBackgroundSettings(paths),
-      readMode(session.location.agentDir),
-      readXaiMode(session.location.agentDir),
-      readOpaqueHistory(session.location.agentDir),
-    ]);
-    if (generation !== rt.lifecycle) return;
-    rt.loaded = withDerivedDefaultLanes(
-      loaded,
-      deriveBackgroundLanes({ openaiServerSide, anthropicServerSide: mode === "server-side" }),
-    );
-    rt.anthropicMode = mode;
-    rt.xaiMode = xaiMode;
-    rt.opaqueHistory = opaqueHistory;
-    if (rt.loaded.diagnostic !== undefined) rt.notify(ctx, rt.loaded.diagnostic);
-  }
+  if (start.reloadSettings && !(await reloadMainSettings(rt, ctx, session))) return;
   const settings = rt.loaded.settings;
   rt.foregroundGate.setCooldownMs(settings.cooldownMs);
   rt.xaiGate.setCooldownMs(settings.cooldownMs);
@@ -184,7 +193,9 @@ function bindNativeSession(
   rt.unregisterNativeRefresher = registerSessionNativeRefresher(
     sessionId,
     NATIVE_REFRESHER_ID,
-    (refreshCtx) => refreshNativeSession(rt, { sessionId, generation }, refreshCtx),
+    (refreshCtx) => {
+      refreshNativeSession(rt, { sessionId, generation }, refreshCtx);
+    },
   );
 }
 
@@ -357,7 +368,9 @@ function mainOwnerSpec(
     },
     isOwnerCurrent: ownerCurrent,
     ...nativeLaneSwitches(rt, binding.model),
-    report: (message) => rt.notify(rt.main?.lastCtx ?? ctx, message),
+    report: (message) => {
+      rt.notify(rt.main?.lastCtx ?? ctx, message);
+    },
     journal: (record) => {
       if (ownerCurrent()) rt.journal(record);
     },
@@ -426,7 +439,9 @@ function installMainOwner(
   cleanup.push(
     core.coordinator.registerConsumer({
       id: RELAY_CONSUMER_ID,
-      onAdopted: (adoption) => relayAdoption(rt, owner, { sessionId, adoption }),
+      onAdopted: (adoption) => {
+        relayAdoption(rt, owner, { sessionId, adoption });
+      },
     }),
   );
   cleanup.push(identity.signal.registerOwner(sessionId, ownerApi(rt, owner)));

@@ -1,0 +1,102 @@
+exports[`datalab extraction is preferred and falls back to unpdf on recoverable failures 1`] = `
+{
+  "converted": {
+    "title": "doc",
+    "pages": 9,
+    "chars": 74,
+    "outputPath": "/doc.md",
+    "content": "# doc\\n\\n> Source: https://example.test/doc.pdf\\n> Pages: 9\\n\\n---\\n\\n# Converted"
+  },
+  "fallback": {
+    "title": "fallback",
+    "pages": 1,
+    "chars": 82,
+    "outputPath": "/fallback.md",
+    "content": "# fallback\\n\\n> Source: https://example.test/fallback.pdf\\n> Pages: 1\\n\\n---\\n\\nOnly page"
+  },
+  "unpdfOnly": {
+    "title": "unpdf",
+    "pages": 1,
+    "chars": 76,
+    "outputPath": "/unpdf.md",
+    "content": "# unpdf\\n\\n> Source: https://example.test/unpdf.pdf\\n> Pages: 1\\n\\n---\\n\\nOnly page"
+  }
+}
+`;
+
+exports[`pdf configuration normalizes configured limits and providers 1`] = `
+[
+  {
+    "enabled": true,
+    "maxSizeMB": 20,
+    "maxPages": 100,
+    "provider": "auto",
+    "datalabMode": "balanced",
+    "datalabTimeoutMs": 120000
+  },
+  {
+    "enabled": false,
+    "maxSizeMB": 50,
+    "maxPages": 3,
+    "provider": "unpdf",
+    "datalabMode": "accurate",
+    "datalabTimeoutMs": 300000
+  },
+  {
+    "enabled": true,
+    "maxSizeMB": 20,
+    "maxPages": 100,
+    "provider": "auto",
+    "datalabMode": "balanced",
+    "datalabTimeoutMs": 120000
+  },
+  {
+    "enabled": true,
+    "maxSizeMB": 5,
+    "maxPages": 100,
+    "provider": "auto",
+    "datalabMode": "balanced",
+    "datalabTimeoutMs": 1500
+  }
+]
+`;
+
+exports[`unpdf extraction renders metadata, page separators, and truncation 1`] = `
+[
+  {
+    "title": "Meta Title",
+    "pages": 3,
+    "chars": 152,
+    "outputPath": "/meta-title.md",
+    "content": "# Meta Title\\n\\n> Source: https://example.test/files/my_report-v2.pdf\\n> Pages: 3\\n> Author: Jane Doe\\n\\n---\\n\\nHello page one\\n\\n<!-- Page 3 -->\\n\\nThird page text"
+  },
+  {
+    "title": "Meta Title",
+    "pages": 3,
+    "chars": 176,
+    "outputPath": "/meta-title.md",
+    "content": "# Meta Title\\n\\n> Source: https://example.test/a.pdf\\n> Pages: 3 (extracted first 2)\\n> Author: Jane Doe\\n\\n---\\n\\nHello page one\\n\\n---\\n\\n*[Truncated: Only first 2 of 3 pages extracted]*"
+  },
+  {
+    "title": "Meta Title",
+    "pages": 3,
+    "chars": 135,
+    "outputPath": "/meta-title.md",
+    "content": "# Meta Title\\n\\n> Source: https://example.test/a.pdf\\n> Pages: 3\\n> Author: Jane Doe\\n\\n---\\n\\nHello page one\\n\\n<!-- Page 3 -->\\n\\nThird page text"
+  },
+  {
+    "title": "arxiv 2401.12345",
+    "pages": 1,
+    "chars": 89,
+    "outputPath": "/arxiv-240112345.md",
+    "content": "# arxiv 2401.12345\\n\\n> Source: https://arxiv.org/pdf/2401.12345\\n> Pages: 1\\n\\n---\\n\\nOnly page"
+  },
+  {
+    "title": "document",
+    "pages": 1,
+    "chars": 58,
+    "outputPath": "/document.md",
+    "content": "# document\\n\\n> Source: not a url\\n> Pages: 1\\n\\n---\\n\\nOnly page"
+  }
+]
+`;

@@ -23,13 +23,12 @@ const ACCESSIBLE_REF_CLICK_DISPATCH_ROLES = new Set([
   "tab",
 ]);
 
+const CLICK_REF_PREFIXES = ["@", "ref="];
+
 function parseClickRefId(selector: string): string | undefined {
   const trimmed = selector.trim();
-  const candidate = trimmed.startsWith("@")
-    ? trimmed.slice(1)
-    : trimmed.startsWith("ref=")
-      ? trimmed.slice(4)
-      : trimmed;
+  const prefix = CLICK_REF_PREFIXES.find((candidate) => trimmed.startsWith(candidate));
+  const candidate = prefix ? trimmed.slice(prefix.length) : trimmed;
   return /^e\d+$/.test(candidate) ? candidate : undefined;
 }
 
@@ -90,14 +89,18 @@ function getEvalResultRecord(
   return isRecord(data) && isRecord(data.result) ? data.result : undefined;
 }
 
-function buildClickDispatchProbeInstallScript(probe: ClickDispatchProbe): string {
-  const target = probe.target;
-  const resolveTarget =
-    target.kind === "selector"
-      ? `(() => { try { return document.querySelector(${JSON.stringify(target.selector)}); } catch { return null; } })()`
-      : target.kind === "xpath"
-        ? `(() => { try { return document.evaluate(${JSON.stringify(target.selector)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; } catch { return null; } })()`
-        : `(() => {
+function buildSelectorTargetResolverScript(selector: string): string {
+  return `(() => { try { return document.querySelector(${JSON.stringify(selector)}); } catch { return null; } })()`;
+}
+
+function buildXPathTargetResolverScript(selector: string): string {
+  return `(() => { try { return document.evaluate(${JSON.stringify(selector)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; } catch { return null; } })()`;
+}
+
+function buildAccessibleTargetResolverScript(
+  target: Extract<ClickDispatchProbeTarget, { kind: "accessible" }>,
+): string {
+  return `(() => {
   const normalize = (value) => String(value ?? "").replace(/\\s+/g, " ").trim();
   const expectedRole = ${JSON.stringify(target.role)};
   const expectedName = normalize(${JSON.stringify(target.name)});
@@ -127,11 +130,15 @@ function buildClickDispatchProbeInstallScript(probe: ClickDispatchProbe): string
   if (typeof duplicateIndex === "number") return candidates[duplicateIndex] || null;
   return candidates.length === 1 ? candidates[0] : null;
 })()`;
-  return `(() => {
-const marker = ${JSON.stringify(probe.marker)};
-const element = ${resolveTarget};
-if (!element) return { status: "target-not-found", marker };
-const cssEscape = (value) => {
+}
+
+function buildTargetResolverScript(target: ClickDispatchProbeTarget): string {
+  if (target.kind === "selector") return buildSelectorTargetResolverScript(target.selector);
+  if (target.kind === "xpath") return buildXPathTargetResolverScript(target.selector);
+  return buildAccessibleTargetResolverScript(target);
+}
+
+const CLICK_DISPATCH_LISTENER_INSTALL_SCRIPT = `const cssEscape = (value) => {
   if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
   return String(value).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
 };
@@ -189,7 +196,14 @@ const listeners = eventTypes.map((type) => {
 state.cleanup = () => listeners.forEach(([type, listener]) => document.removeEventListener(type, listener, true));
 window[marker] = state;
 return { status: "installed", marker, target: state.target };
-})()`;
+`;
+
+function buildClickDispatchProbeInstallScript(probe: ClickDispatchProbe): string {
+  return `(() => {
+const marker = ${JSON.stringify(probe.marker)};
+const element = ${buildTargetResolverScript(probe.target)};
+if (!element) return { status: "target-not-found", marker };
+${CLICK_DISPATCH_LISTENER_INSTALL_SCRIPT}})()`;
 }
 
 function buildClickDispatchProbeCheckScript(probe: ClickDispatchProbe): string {

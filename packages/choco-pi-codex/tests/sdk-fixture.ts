@@ -50,7 +50,9 @@ export async function createSdkFixture(
   const credentials = new InMemoryCredentialStore();
   const providerIds = model ? ["anthropic", model.provider] : ["anthropic"];
   for (const providerId of new Set(providerIds)) {
-    await credentials.modify(providerId, async () => ({ type: "api_key", key: "test-key" }));
+    await credentials.modify(providerId, () =>
+      Promise.resolve({ type: "api_key", key: "test-key" }),
+    );
   }
   const runtime = await ModelRuntime.create({
     credentials,

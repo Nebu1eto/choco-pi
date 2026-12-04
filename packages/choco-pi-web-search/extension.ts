@@ -8,7 +8,7 @@ import {
 } from "./index.ts";
 import { registerWebAccessSearchAdapters } from "./search-adapters.ts";
 import {
-  DEFAULT_SHORTCUTS,
+  activityShortcut,
   isToolEnabled,
   joinToolNames,
   loadConfigForExtensionInitAsync,
@@ -62,7 +62,7 @@ export default async function unifiedWebSearch(pi: ExtensionAPI): Promise<void> 
   const searchQueryDescription = webSearchEnabled
     ? `Get content for this query (${toolNames.webSearch})`
     : "Get content for a stored search query";
-  const activityKey = initConfig.shortcuts?.activity || DEFAULT_SHORTCUTS.activity;
+  const activityKey = activityShortcut(initConfig);
 
   const runtime = createSearchRuntime(pi, toolNames);
   let active = true;
@@ -70,18 +70,20 @@ export default async function unifiedWebSearch(pi: ExtensionAPI): Promise<void> 
 
   pi.registerShortcut(activityKey, {
     description: "Toggle web search activity",
-    handler: async (ctx) => {
-      toggleActivityWidget(ctx);
-    },
+    handler: (ctx) =>
+      new Promise<void>((resolve) => {
+        toggleActivityWidget(ctx);
+        resolve();
+      }),
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     active = true;
     bindSearchSession(scope, ctx.sessionManager);
     runtime.clearPublishedReferences();
     handleSessionChange(ctx, "session_start");
   });
-  pi.on("session_tree", async (_event, ctx) => {
+  pi.on("session_tree", (_event, ctx) => {
     active = true;
     bindSearchSession(scope, ctx.sessionManager);
     runtime.clearPublishedReferences();

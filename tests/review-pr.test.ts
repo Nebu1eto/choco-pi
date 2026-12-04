@@ -16,6 +16,7 @@ import {
 } from "../profile/extensions/review/core/pr.ts";
 import { repoKey } from "../profile/extensions/review/core/store.ts";
 import type { ExecRunner } from "../profile/extensions/review/core/types.ts";
+import { settle } from "./review-safety-fakes.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -127,23 +128,24 @@ function stubbedGitHubRunner(remote: string, headSha: string, calls: Command[]):
 
 test("gh metadata and completion listing parse every relied-on field, including nullable authors", async () => {
   const calls: Command[] = [];
-  const runner: ExecRunner = async (cmd, args, opts) => {
-    calls.push({ cmd, args, cwd: opts?.cwd });
-    if (args[1] === "view") {
-      const withoutUpdatedAt = metadata(17, "a".repeat(40), null);
-      delete withoutUpdatedAt.updatedAt;
-      return { stdout: JSON.stringify(withoutUpdatedAt), stderr: "", code: 0 };
-    }
-    return {
-      stdout: JSON.stringify([
-        metadata(18, "b".repeat(40)),
-        metadata(19, "c".repeat(40), { login: "no-name", name: null, is_bot: false }),
-        metadata(20, "d".repeat(40), { login: "app/review-bot", is_bot: true }),
-      ]),
-      stderr: "",
-      code: 0,
-    };
-  };
+  const runner: ExecRunner = (cmd, args, opts) =>
+    settle(() => {
+      calls.push({ cmd, args, cwd: opts?.cwd });
+      if (args[1] === "view") {
+        const withoutUpdatedAt = metadata(17, "a".repeat(40), null);
+        delete withoutUpdatedAt.updatedAt;
+        return { stdout: JSON.stringify(withoutUpdatedAt), stderr: "", code: 0 };
+      }
+      return {
+        stdout: JSON.stringify([
+          metadata(18, "b".repeat(40)),
+          metadata(19, "c".repeat(40), { login: "no-name", name: null, is_bot: false }),
+          metadata(20, "d".repeat(40), { login: "app/review-bot", is_bot: true }),
+        ]),
+        stderr: "",
+        code: 0,
+      };
+    });
 
   assert.deepEqual(await getPullRequestMetadata("/repo", 17, runner), {
     number: 17,
@@ -184,23 +186,23 @@ test("gh metadata and completion listing parse every relied-on field, including 
 });
 
 test("missing and unauthenticated gh failures give login instructions", async () => {
-  const missing: ExecRunner = async () => {
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const error = new Error("spawn gh ENOENT") as NodeJS.ErrnoException;
+  const missing: ExecRunner = () => {
+    const error: NodeJS.ErrnoException = new Error("spawn gh ENOENT");
     error.code = "ENOENT";
     error.syscall = "spawn gh";
-    throw error;
+    return Promise.reject(error);
   };
   await assert.rejects(
     getPullRequestMetadata("/repo", 1, missing),
     /Install `gh`, run `gh auth login`, and retry/,
   );
 
-  const unauthenticated: ExecRunner = async () => ({
-    stdout: "",
-    stderr: "To get started with GitHub CLI, please run: gh auth login",
-    code: 4,
-  });
+  const unauthenticated: ExecRunner = () =>
+    Promise.resolve({
+      stdout: "",
+      stderr: "To get started with GitHub CLI, please run: gh auth login",
+      code: 4,
+    });
   await assert.rejects(
     listPullRequests("/repo", unauthenticated),
     /Install `gh`, run `gh auth login`, and retry/,
@@ -209,12 +211,10 @@ test("missing and unauthenticated gh failures give login instructions", async ()
 
 test("unexpected runner failures preserve their original cause", async () => {
   const failure = new TypeError("runner is not callable");
-  const brokenRunner: ExecRunner = async () => {
-    throw failure;
-  };
+  const brokenRunner: ExecRunner = () => Promise.reject(failure);
   await assert.rejects(
     getPullRequestMetadata("/repo", 1, brokenRunner),
-    (error) => error === failure && !String(error).includes("gh auth login"),
+    (error) => error === failure && !String(failure).includes("gh auth login"),
   );
 });
 

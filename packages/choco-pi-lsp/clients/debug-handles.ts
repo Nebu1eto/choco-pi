@@ -94,8 +94,9 @@ export function flushDebugHandlesLog(): Promise<void> {
 
 function safeGetActiveResourcesInfo(): string[] {
   try {
-    const fn = process.getActiveResourcesInfo;
-    return fn instanceof Function ? fn.call(process) : [];
+    return process.getActiveResourcesInfo instanceof Function
+      ? process.getActiveResourcesInfo()
+      : [];
   } catch {
     return [];
   }

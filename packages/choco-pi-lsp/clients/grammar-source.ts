@@ -5,10 +5,13 @@ import * as path from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { recordDegradationOnce } from "./degradation-ledger.ts";
 import { getPackageRoot } from "./package-root.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
 
-export const TREE_SITTER_WASMS_VERSION = "0.1.13";
+export const TREE_SITTER_WASMS_PACKAGE = "@repomix/tree-sitter-wasms";
 
-export const GRAMMAR_CDN_BASE = `https://unpkg.com/tree-sitter-wasms@${TREE_SITTER_WASMS_VERSION}/out`;
+export const TREE_SITTER_WASMS_VERSION = "0.1.17";
+
+export const GRAMMAR_CDN_BASE = `https://unpkg.com/${TREE_SITTER_WASMS_PACKAGE}@${TREE_SITTER_WASMS_VERSION}/out`;
 
 export interface GrammarSourceOverride {
   package: string;
@@ -16,17 +19,78 @@ export interface GrammarSourceOverride {
   url: string;
 }
 
+function unpkgGrammar(
+  packageName: string,
+  version: string,
+  filename: string,
+): GrammarSourceOverride {
+  return {
+    package: packageName,
+    version,
+    url: `https://unpkg.com/${packageName}@${version}/${filename}`,
+  };
+}
+
 export const GRAMMAR_SOURCE_OVERRIDES = {
-  "tree-sitter-lua.wasm": {
-    package: "@tree-sitter-grammars/tree-sitter-lua",
-    version: "0.4.1",
-    url: "https://unpkg.com/@tree-sitter-grammars/tree-sitter-lua@0.4.1/tree-sitter-lua.wasm",
-  },
-  "tree-sitter-yaml.wasm": {
-    package: "@tree-sitter-grammars/tree-sitter-yaml",
-    version: "0.7.1",
-    url: "https://unpkg.com/@tree-sitter-grammars/tree-sitter-yaml@0.7.1/tree-sitter-yaml.wasm",
-  },
+  "tree-sitter-bash.wasm": unpkgGrammar("tree-sitter-bash", "0.25.1", "tree-sitter-bash.wasm"),
+  "tree-sitter-c.wasm": unpkgGrammar("tree-sitter-c", "0.24.1", "tree-sitter-c.wasm"),
+  "tree-sitter-c_sharp.wasm": unpkgGrammar(
+    "tree-sitter-c-sharp",
+    "0.24.0",
+    "tree-sitter-c_sharp.wasm",
+  ),
+  "tree-sitter-cpp.wasm": unpkgGrammar("tree-sitter-cpp", "0.23.4", "tree-sitter-cpp.wasm"),
+  "tree-sitter-css.wasm": unpkgGrammar("tree-sitter-css", "0.25.0", "tree-sitter-css.wasm"),
+  "tree-sitter-elixir.wasm": unpkgGrammar("tree-sitter-elixir", "0.3.5", "tree-sitter-elixir.wasm"),
+  "tree-sitter-go.wasm": unpkgGrammar("tree-sitter-go", "0.25.0", "tree-sitter-go.wasm"),
+  "tree-sitter-html.wasm": unpkgGrammar("tree-sitter-html", "0.23.2", "tree-sitter-html.wasm"),
+  "tree-sitter-java.wasm": unpkgGrammar("tree-sitter-java", "0.23.5", "tree-sitter-java.wasm"),
+  "tree-sitter-javascript.wasm": unpkgGrammar(
+    "tree-sitter-javascript",
+    "0.25.0",
+    "tree-sitter-javascript.wasm",
+  ),
+  "tree-sitter-json.wasm": unpkgGrammar("tree-sitter-json", "0.24.8", "tree-sitter-json.wasm"),
+  "tree-sitter-kotlin.wasm": unpkgGrammar(
+    "@tree-sitter-grammars/tree-sitter-kotlin",
+    "1.1.0",
+    "tree-sitter-kotlin.wasm",
+  ),
+  "tree-sitter-lua.wasm": unpkgGrammar(
+    "@tree-sitter-grammars/tree-sitter-lua",
+    "0.4.1",
+    "tree-sitter-lua.wasm",
+  ),
+  "tree-sitter-ocaml.wasm": unpkgGrammar("tree-sitter-ocaml", "0.24.2", "tree-sitter-ocaml.wasm"),
+  "tree-sitter-php.wasm": unpkgGrammar("tree-sitter-php", "0.24.2", "tree-sitter-php.wasm"),
+  "tree-sitter-python.wasm": unpkgGrammar(
+    "tree-sitter-python",
+    "0.25.0",
+    "tree-sitter-python.wasm",
+  ),
+  "tree-sitter-ruby.wasm": unpkgGrammar("tree-sitter-ruby", "0.23.1", "tree-sitter-ruby.wasm"),
+  "tree-sitter-rust.wasm": unpkgGrammar("tree-sitter-rust", "0.24.0", "tree-sitter-rust.wasm"),
+  "tree-sitter-toml.wasm": unpkgGrammar(
+    "@tree-sitter-grammars/tree-sitter-toml",
+    "0.7.0",
+    "tree-sitter-toml.wasm",
+  ),
+  "tree-sitter-tsx.wasm": unpkgGrammar("tree-sitter-typescript", "0.23.2", "tree-sitter-tsx.wasm"),
+  "tree-sitter-typescript.wasm": unpkgGrammar(
+    "tree-sitter-typescript",
+    "0.23.2",
+    "tree-sitter-typescript.wasm",
+  ),
+  "tree-sitter-yaml.wasm": unpkgGrammar(
+    "@tree-sitter-grammars/tree-sitter-yaml",
+    "0.7.1",
+    "tree-sitter-yaml.wasm",
+  ),
+  "tree-sitter-zig.wasm": unpkgGrammar(
+    "@tree-sitter-grammars/tree-sitter-zig",
+    "1.1.2",
+    "tree-sitter-zig.wasm",
+  ),
 } satisfies Record<string, GrammarSourceOverride>;
 
 export function grammarSourceUrl(filename: string): string {
@@ -229,7 +293,7 @@ function resolveGrammarManifest(): GrammarManifest | null {
   if (cachedManifest !== undefined) return cachedManifest;
   try {
     const raw = fs.readFileSync(grammarManifestPath(), "utf-8");
-    const parsed = JSON.parse(raw);
+    const parsed: LspBoundaryValue = JSON.parse(raw);
     cachedManifest = isGrammarManifest(parsed) ? parsed : null;
   } catch {
     cachedManifest = null;

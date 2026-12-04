@@ -36,25 +36,38 @@ const hasRecoveryEntryMembers = compile(
 
 type RuntimeSlot = {} | null | undefined;
 
+function isOwnershipReaderCallback(value: RuntimeSlot): value is () => RuntimeSlot {
+  return value instanceof Function;
+}
+
+function readMatchingOwnership(
+  reader: RuntimeSlot,
+  owner: string | undefined,
+): GoalRecoveryOwnership | undefined {
+  if (!isOwnershipReaderCallback(reader)) return undefined;
+  try {
+    const ownership: RuntimeSlot = reader();
+    if (!isGoalRecoveryOwnership(ownership)) return undefined;
+    if (owner !== undefined && ownership.owner !== owner) return undefined;
+    return {
+      owner: ownership.owner,
+      goalId: ownership.goalId,
+      status: ownership.status,
+      providerLimitResumeScheduled: ownership.providerLimitResumeScheduled,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function createEntry(): GoalRecoveryEntry {
   const readers = new Set<RuntimeSlot>();
   return {
     readers,
     recoveryOwnership(owner) {
       for (const reader of readers) {
-        if (!(reader instanceof Function)) continue;
-        try {
-          const ownership: RuntimeSlot = reader();
-          if (isGoalRecoveryOwnership(ownership)) {
-            if (owner !== undefined && ownership.owner !== owner) continue;
-            return {
-              owner: ownership.owner,
-              goalId: ownership.goalId,
-              status: ownership.status,
-              providerLimitResumeScheduled: ownership.providerLimitResumeScheduled,
-            };
-          }
-        } catch {}
+        const ownership = readMatchingOwnership(reader, owner);
+        if (ownership) return ownership;
       }
       return undefined;
     },
@@ -62,10 +75,7 @@ function createEntry(): GoalRecoveryEntry {
 }
 
 function currentReaders(): Set<RuntimeSlot> | undefined {
-  const slot: RuntimeSlot = Object.getOwnPropertyDescriptor(
-    globalThis,
-    GOAL_RECOVERY_SYMBOL,
-  )?.value;
+  const slot: unknown = Object.getOwnPropertyDescriptor(globalThis, GOAL_RECOVERY_SYMBOL)?.value;
   if (!hasRecoveryEntryMembers(slot) || !(slot.recoveryOwnership instanceof Function)) {
     return undefined;
   }
@@ -129,7 +139,11 @@ export function createGoalRecoveryOwnershipPublisher(
 ): GoalRecoveryOwnershipPublisher {
   const reader: OwnershipReader = () => goalRecoveryOwnership(source);
   return {
-    install: () => installReader(reader),
-    dispose: () => removeReader(reader),
+    install: () => {
+      installReader(reader);
+    },
+    dispose: () => {
+      removeReader(reader);
+    },
   };
 }

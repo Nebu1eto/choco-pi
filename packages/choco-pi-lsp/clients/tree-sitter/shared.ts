@@ -10,6 +10,7 @@ import {
 } from "../runtime-guards.ts";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import type { Language, Node, Parser, Query, Tree } from "../deps/web-tree-sitter.ts";
 import { LANGUAGE_TO_GRAMMAR } from "../grammar-source.ts";
 import type { TreeCacheCounters, TreeCacheStats } from "../tree-sitter-cache.ts";
 import type { TreeSitterQuery } from "../tree-sitter-query-loader.ts";
@@ -24,14 +25,14 @@ export type PatternToQueryResultContract = {
   query: string;
   metavars: string[];
   postFilter?: string;
-  postFilterParams?: any;
+  postFilterParams?: unknown;
   queryDef?: TreeSitterQuery;
 };
 export type GetInlinePatternResultContract = {
   query: string;
   metavars: string[];
   postFilter?: string;
-  postFilterParams?: any;
+  postFilterParams?: unknown;
 };
 
 export const _require = createRequire(import.meta.url);
@@ -43,7 +44,7 @@ export const QUERY_BATCH_MAX_LOAD_FAILURES = 3;
 
 export const NO_NESTED_ANCHOR_VISIT_CAP = 10_000;
 
-export function describeQueryPredicateValue(value: any): string {
+export function describeQueryPredicateValue(value: LspBoundaryValue): string {
   if (isUndefined(value)) return "undefined";
   if (isNull(value)) return "object";
   if (isString(value)) return "string";
@@ -54,29 +55,19 @@ export function describeQueryPredicateValue(value: any): string {
   return Object.prototype.toString.call(value).slice(8, -1).toLowerCase();
 }
 
-export type TreeSitterLanguage = any;
+export type TreeSitterLanguage = Language;
 
-export interface TreeSitterTree {
-  rootNode: TreeSitterNode;
-}
+export type TreeSitterTree = Tree;
 
-export interface TreeSitterNode {
-  type: string;
-  text: string;
-  children: TreeSitterNode[];
-  parent?: TreeSitterNode | null;
-  isNamed: boolean;
-  childCount: number;
-  startPosition: { row: number; column: number };
-  endPosition: { row: number; column: number };
-  startIndex: number;
-  endIndex: number;
-  childForFieldName?: (field: string) => TreeSitterNode | null;
-}
+export type TreeSitterNode = Node;
 
-export interface TreeSitterParserInstance {
-  setLanguage: (lang: TreeSitterLanguage) => void;
-  parse: (content: string) => TreeSitterTree;
+export type TreeSitterParserInstance = Parser;
+
+export interface CompiledQueryEntry {
+  query: Query;
+  metavars: string[];
+  postFilter?: string;
+  postFilterParams?: unknown;
 }
 
 export interface StructuralMatch {
@@ -116,7 +107,7 @@ export interface QueryBatchEntry {
 }
 
 export interface QueryBatch {
-  query: any;
+  query: Query;
   entries: QueryBatchEntry[];
   ownerOfPattern: number[];
 }

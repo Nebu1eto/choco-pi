@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -42,6 +43,7 @@ import {
   type XaiRig,
   type XaiRigOptions,
 } from "./xai-rig.ts";
+import { requestBodyText, requestUrl } from "./request-body.ts";
 
 const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
 
@@ -62,8 +64,11 @@ const STEP_TOOL = defineTool({
   label: "step",
   description: "deterministic step",
   parameters: hostParams(obj({ label: str() })),
-  async execute(_id, params) {
-    return { content: [{ type: "text", text: `XSTEP-RESULT-${params.label}` }], details: {} };
+  execute(_id, params) {
+    return Promise.resolve({
+      content: [{ type: "text", text: `XSTEP-RESULT-${params.label}` }],
+      details: {},
+    });
   },
 });
 
@@ -199,8 +204,8 @@ test(
       assert.ok(request?.body);
       assert.equal(request.body.model, XAI_MODEL.id);
       assert.equal(request.body.instructions, xaiCompactionInstructions("XR focus"));
-      assert.ok(String(request.body.instructions).startsWith(DEFAULT_XAI_COMPACTION_INSTRUCTIONS));
-      assert.ok(String(request.body.instructions).endsWith("XR focus"), "custom focus appended");
+      assert.ok(request.body.instructions.startsWith(DEFAULT_XAI_COMPACTION_INSTRUCTIONS));
+      assert.ok(request.body.instructions.endsWith("XR focus"), "custom focus appended");
       assert.deepEqual(turnsOf(request), [
         "user:XR-PREFIX-A",
         "assistant:XR-PREFIX-B",
@@ -421,8 +426,12 @@ test(
       const outcome = await new Promise<string>((resolve) => {
         rig.ctx().compact({
           customInstructions: "XR via ctx",
-          onComplete: () => resolve("complete"),
-          onError: (error) => resolve(`error: ${error.message}`),
+          onComplete: () => {
+            resolve("complete");
+          },
+          onError: (error) => {
+            resolve(`error: ${error.message}`);
+          },
         });
       });
       assert.equal(outcome, "complete");
@@ -750,9 +759,15 @@ function stalledResponse(signal: AbortSignal | null | undefined): Response {
       controller.enqueue(
         new TextEncoder().encode(`event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`),
       );
-      signal?.addEventListener("abort", () => controller.error(new Error("aborted")), {
-        once: true,
-      });
+      signal?.addEventListener(
+        "abort",
+        () => {
+          controller.error(new Error("aborted"));
+        },
+        {
+          once: true,
+        },
+      );
     },
   });
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -773,20 +788,22 @@ test(
     const sent: Sent[] = [];
     const foreground: RecordingFetch = {
       sent,
-      fetch: async (input, init) => {
-        const text = String(init?.body ?? "");
+      fetch: (input, init) => {
+        const text = requestBodyText(init);
         sent.push({
-          url: String(input),
+          url: requestUrl(input),
           headers: new Headers(init?.headers),
           text,
           body: parseXaiWireBody(text),
         });
         const index = sent.length - 1;
-        if (index === STALL) return stalledResponse(init?.signal);
+        if (index === STALL) return Promise.resolve(stalledResponse(init?.signal));
         const turn = turns.get(index);
-        return turn === undefined
-          ? textResponse("XR-DONE")
-          : toolCallResponse(`t${turn}`, 190_000, `Reading step ${turn} now.`);
+        return Promise.resolve(
+          turn === undefined
+            ? textResponse("XR-DONE")
+            : toolCallResponse(`t${turn}`, 190_000, `Reading step ${turn} now.`),
+        );
       },
     };
     const rig = await createRig({

@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
   checkpointAnchorsFromEntries,
   renderCheckpointPicker,
@@ -15,13 +12,15 @@ import {
   type GitSnapshot,
   type SessionTurn,
 } from "../profile/extensions/file-checkpoints.ts";
+import { StubTheme } from "./review-safety-fakes.ts";
 
-// SAFETY: The fixture supplies every host member exercised by this test.
-const plainTheme = {
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-  italic: (text: string) => text,
-} as Theme;
+class PlainTheme extends StubTheme {
+  override italic(text: string): string {
+    return text;
+  }
+}
+
+const plainTheme = new PlainTheme();
 
 const checkpoint = {
   version: 2 as const,
@@ -36,51 +35,64 @@ const checkpoint = {
   label: "First prompt",
 };
 
-type EntryFixture = {
-  id: string;
-  type: string;
-  customType?: string;
-  data?: RuntimeValue;
-  message?: { role: string; content: RuntimeValue };
-};
+const ENTRY_TIMESTAMP = "2026-08-13T00:00:00.000Z";
 
-function entry(fields: EntryFixture): SessionEntry {
-  return reinterpretHostValue<SessionEntry>({
+function checkpointEntry(id: string, data: RuntimeValue): SessionEntry {
+  return {
+    type: "custom",
+    id,
     parentId: null,
-    timestamp: "2026-08-13T00:00:00.000Z",
-    ...fields,
-  });
+    timestamp: ENTRY_TIMESTAMP,
+    customType: "choco-pi:file-checkpoint",
+    data,
+  };
+}
+
+function userEntry(id: string, content: string): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: ENTRY_TIMESTAMP,
+    message: { role: "user", content, timestamp: 0 },
+  };
+}
+
+function assistantEntry(id: string): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: ENTRY_TIMESTAMP,
+    message: {
+      role: "assistant",
+      content: [],
+      api: "anthropic-messages",
+      provider: "anthropic",
+      model: "test-model",
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: 0,
+    },
+  };
 }
 
 test("turns pair the latest pre-prompt checkpoint with each user message", () => {
   const entries = [
-    entry({
-      id: "checkpoint-1",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: checkpoint,
-    }),
-    entry({ id: "user-1", type: "message", message: { role: "user", content: "First prompt" } }),
-    entry({ id: "assistant-1", type: "message", message: { role: "assistant", content: [] } }),
-    entry({
-      id: "mid-turn",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: { ...checkpoint, commit: "mid-turn" },
-    }),
-    entry({
-      id: "checkpoint-2",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: { ...checkpoint, commit: "commit-2", label: "Second prompt" },
-    }),
-    entry({ id: "user-2", type: "message", message: { role: "user", content: "Second prompt" } }),
-    entry({
-      id: "trailing",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: { ...checkpoint, commit: "trailing" },
-    }),
+    checkpointEntry("checkpoint-1", checkpoint),
+    userEntry("user-1", "First prompt"),
+    assistantEntry("assistant-1"),
+    checkpointEntry("mid-turn", { ...checkpoint, commit: "mid-turn" }),
+    checkpointEntry("checkpoint-2", { ...checkpoint, commit: "commit-2", label: "Second prompt" }),
+    userEntry("user-2", "Second prompt"),
+    checkpointEntry("trailing", { ...checkpoint, commit: "trailing" }),
   ];
 
   assert.deepEqual(
@@ -94,14 +106,9 @@ test("turns pair the latest pre-prompt checkpoint with each user message", () =>
 
 test("turns without a checkpoint stay selectable", () => {
   const entries = [
-    entry({ id: "user-1", type: "message", message: { role: "user", content: "No checkpoint" } }),
-    entry({
-      id: "checkpoint-2",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: checkpoint,
-    }),
-    entry({ id: "user-2", type: "message", message: { role: "user", content: "Checkpointed" } }),
+    userEntry("user-1", "No checkpoint"),
+    checkpointEntry("checkpoint-2", checkpoint),
+    userEntry("user-2", "Checkpointed"),
   ];
 
   const turns = sessionTurnsFromEntries(entries);
@@ -129,15 +136,7 @@ test("checkpoints written before the index blob existed still load", () => {
     turnIndex: 0,
     label: "Legacy prompt",
   };
-  const entries = [
-    entry({
-      id: "checkpoint-1",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: legacy,
-    }),
-    entry({ id: "user-1", type: "message", message: { role: "user", content: "Legacy prompt" } }),
-  ];
+  const entries = [checkpointEntry("checkpoint-1", legacy), userEntry("user-1", "Legacy prompt")];
 
   const [turn] = sessionTurnsFromEntries(entries);
   assert.equal(turn?.checkpoint?.worktreeTree, "worktree-tree");
@@ -155,15 +154,10 @@ test("anchors cover every checkpoint in the file, including abandoned branches",
     label: "Legacy prompt",
   };
   const entries = [
-    entry({ id: "c1", type: "custom", customType: "choco-pi:file-checkpoint", data: checkpoint }),
-    entry({ id: "user-1", type: "message", message: { role: "user", content: "kept" } }),
-    entry({
-      id: "c2",
-      type: "custom",
-      customType: "choco-pi:file-checkpoint",
-      data: { ...checkpoint, commit: "abandoned-commit" },
-    }),
-    entry({ id: "c3", type: "custom", customType: "choco-pi:file-checkpoint", data: legacy }),
+    checkpointEntry("c1", checkpoint),
+    userEntry("user-1", "kept"),
+    checkpointEntry("c2", { ...checkpoint, commit: "abandoned-commit" }),
+    checkpointEntry("c3", legacy),
   ];
 
   assert.deepEqual(checkpointAnchorsFromEntries(entries), {
@@ -274,12 +268,13 @@ test("a rollback puts files back when the conversation move is cancelled", async
 
   await assert.rejects(
     restoreTurn(
-      { cwd: "/repo", navigateTree: async () => ({ cancelled: true }) },
+      { cwd: "/repo", navigateTree: () => Promise.resolve({ cancelled: true }) },
       checkpoint,
       "user-1",
       safety,
-      async (_cwd: string, snapshot: GitSnapshot) => {
+      (_cwd: string, snapshot: GitSnapshot) => {
         restores.push(snapshot.worktreeTree);
+        return Promise.resolve();
       },
     ),
     /Conversation rewind was cancelled/,
@@ -293,16 +288,17 @@ test("a rollback restores files before moving the conversation, without summariz
   await restoreTurn(
     {
       cwd: "/repo",
-      navigateTree: async (targetId: string, options?: { summarize?: boolean }) => {
+      navigateTree: (targetId: string, options?: { summarize?: boolean }) => {
         events.push(`navigate:${targetId}:${String(options?.summarize)}`);
-        return { cancelled: false };
+        return Promise.resolve({ cancelled: false });
       },
     },
     checkpoint,
     "user-1",
     safety,
-    async (_cwd: string, snapshot: GitSnapshot) => {
+    (_cwd: string, snapshot: GitSnapshot) => {
       events.push(`restore:${snapshot.worktreeTree}`);
+      return Promise.resolve();
     },
   );
 

@@ -33,5 +33,5 @@ test("PiAcpSession: expands /command before sending to pi", async () => {
 
   assert.equal(reason, "end_turn");
   assert.equal(proc.prompts.length, 1);
-  assert.equal(proc.prompts[0]!.message, "Expanded world");
+  assert.equal(proc.prompts[0].message, "Expanded world");
 });

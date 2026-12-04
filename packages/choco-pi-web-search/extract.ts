@@ -12,7 +12,7 @@ import {
   type FetchTransport,
   type WebAccessScope,
 } from "./fetch-registry.ts";
-import { isAbortError } from "./value-guards.ts";
+import { isAbortError, isStringValue, nonEmptyString } from "./value-guards.ts";
 import { extractRSCContent } from "./rsc-extract.ts";
 import { extractPDFToMarkdown, isPDF, loadPDFConfig } from "./pdf-extract.ts";
 import { extractGitHub } from "./github-extract.ts";
@@ -32,7 +32,7 @@ import {
   type Lookup,
   type SsrfConfig,
 } from "./ssrf-protection.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
 import { isImageEnabled } from "./feature-config.ts";
 import { assertAuthFetchUrl, authFetchRedirectGuard, type AuthFetchProfile } from "./auth-fetch.ts";
 import { getBrowserCookiesForHosts, getLastBrowserCookieDiagnostic } from "./chrome-cookies.ts";
@@ -50,7 +50,7 @@ const NON_RECOVERABLE_ERRORS = [
 ];
 const MIN_USEFUL_CONTENT = 500;
 const SUPPORTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
+const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 type FetchRouting = { providers: string[]; allowRemoteHostedProviders: boolean };
 interface RemoteValidationOptions {
   allowRanges: string[];
@@ -94,9 +94,7 @@ function isConfigParseError(cause: unknown): boolean {
 }
 
 function primitiveString(value: ConfigValue | undefined): string | null {
-  return Object.prototype.toString.call(value) === "[object String]" && Object(value) !== value
-    ? String(value)
-    : null;
+  return isStringValue(value) ? value : null;
 }
 
 function remoteValidationOptions(
@@ -194,6 +192,39 @@ function defaultFetchOrder(scope: WebAccessScope): string[] {
   return [...DEFAULT_BUILTIN_FETCH_ORDER.filter((id) => scope.getFetchTransport(id)), ...custom];
 }
 
+function parseFetchProviders(providersValue: ConfigValue, scope: WebAccessScope): string[] {
+  if (!Array.isArray(providersValue) || providersValue.length === 0) {
+    throw new Error(
+      `fetchRouting.providers in ${WEB_SEARCH_CONFIG_LOCATION} must be a non-empty array`,
+    );
+  }
+  const providers: string[] = [];
+  for (const provider of providersValue) {
+    const normalized = primitiveString(provider)?.trim().toLowerCase() ?? "";
+    if (!normalized || !scope.getFetchTransport(normalized)) {
+      throw new Error(
+        `fetchRouting.providers in ${WEB_SEARCH_CONFIG_LOCATION} contains an invalid provider: ${primitiveString(provider) ?? JSON.stringify(provider)}`,
+      );
+    }
+    if (providers.includes(normalized)) {
+      throw new Error(
+        `fetchRouting.providers in ${WEB_SEARCH_CONFIG_LOCATION} must not contain duplicates: ${normalized}`,
+      );
+    }
+    providers.push(normalized);
+  }
+  return providers;
+}
+
+function parseAllowRemoteHostedProviders(value: ConfigValue | undefined): boolean {
+  if (value !== undefined && value !== true && value !== false) {
+    throw new Error(
+      `fetchRouting.allowRemoteHostedProviders in ${WEB_SEARCH_CONFIG_LOCATION} must be a boolean`,
+    );
+  }
+  return value === true;
+}
+
 function loadFetchRouting(scope: WebAccessScope): FetchRouting {
   const raw = getCachedWebSearchConfig();
   const defaultOrder = defaultFetchOrder(scope);
@@ -203,48 +234,15 @@ function loadFetchRouting(scope: WebAccessScope): FetchRouting {
   }
   const routing = raw.fetchRouting;
   if (!isConfigObject(routing)) {
-    throw new Error(`fetchRouting in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+    throw new Error(`fetchRouting in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
-
-  const routingConfig = routing;
-  const providersValue = routingConfig.providers;
-  let providers = defaultOrder;
-  if (providersValue !== undefined) {
-    if (!Array.isArray(providersValue) || providersValue.length === 0) {
-      throw new Error(
-        `fetchRouting.providers in ${WEB_SEARCH_CONFIG_PATH} must be a non-empty array`,
-      );
-    }
-
-    providers = [];
-    for (const provider of providersValue) {
-      const normalized = primitiveString(provider)?.trim().toLowerCase() ?? "";
-      if (!normalized || !scope.getFetchTransport(normalized)) {
-        throw new Error(
-          `fetchRouting.providers in ${WEB_SEARCH_CONFIG_PATH} contains an invalid provider: ${String(provider)}`,
-        );
-      }
-      if (providers.includes(normalized)) {
-        throw new Error(
-          `fetchRouting.providers in ${WEB_SEARCH_CONFIG_PATH} must not contain duplicates: ${normalized}`,
-        );
-      }
-      providers.push(normalized);
-    }
-  }
-
-  const allowRemoteHostedProvidersValue = routingConfig.allowRemoteHostedProviders;
-  if (
-    allowRemoteHostedProvidersValue !== undefined &&
-    allowRemoteHostedProvidersValue !== true &&
-    allowRemoteHostedProvidersValue !== false
-  ) {
-    throw new Error(
-      `fetchRouting.allowRemoteHostedProviders in ${WEB_SEARCH_CONFIG_PATH} must be a boolean`,
-    );
-  }
-
-  return { providers, allowRemoteHostedProviders: allowRemoteHostedProvidersValue === true };
+  const providersValue = routing.providers;
+  const providers =
+    providersValue === undefined ? defaultOrder : parseFetchProviders(providersValue, scope);
+  return {
+    providers,
+    allowRemoteHostedProviders: parseAllowRemoteHostedProviders(routing.allowRemoteHostedProviders),
+  };
 }
 
 function abortedResult(url: string): ExtractedContent {
@@ -281,6 +279,49 @@ export interface ExtractOptions {
   scope?: WebAccessScope;
 }
 
+function failedResult(url: string, error: string): ExtractedContent {
+  return { url, title: "", content: "", error };
+}
+
+function pdfFailureMessage(cause: unknown, message: string): string {
+  if (message.startsWith("PDF exceeds configured pdf.maxSizeMB limit")) return message;
+  if (cause instanceof CredentialResolutionError || isConfigParseError(cause)) return message;
+  return `PDF extraction failed: ${message}`;
+}
+
+async function extractPdfResponse(ctx: ContentExtractorContext): Promise<ExtractedContent | null> {
+  const response = ctx.response;
+  if (!response) return null;
+  const pdfConfig = loadPDFConfig();
+  if (!pdfConfig.enabled) {
+    if (ctx.activityId !== undefined) activityMonitor.logComplete(ctx.activityId, response.status);
+    return {
+      url: ctx.url,
+      title: "",
+      content: "",
+      error: "PDF extraction is disabled by pdf.enabled",
+      mimeType: ctx.mimeType,
+      status: response.status,
+    };
+  }
+  try {
+    const buffer = await readPDFResponseBuffer(response, pdfConfig.maxSizeMB);
+    if (ctx.signal?.aborted) return abortedResult(ctx.url);
+    const result = await extractPDFToMarkdown(buffer, ctx.url, { signal: ctx.signal });
+    if (ctx.activityId !== undefined) activityMonitor.logComplete(ctx.activityId, response.status);
+    return {
+      url: ctx.url,
+      title: result.title,
+      content: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
+      error: null,
+    };
+  } catch (err) {
+    const message = errorMessage(err);
+    if (ctx.activityId !== undefined) activityMonitor.logError(ctx.activityId, message);
+    return failedResult(ctx.url, pdfFailureMessage(err, message));
+  }
+}
+
 function createBuiltinExtractors(): ContentExtractor[] {
   return [
     {
@@ -295,111 +336,76 @@ function createBuiltinExtractors(): ContentExtractor[] {
       priority: 10,
       stage: "response",
       match: (ctx) => isPDF(ctx.url, ctx.contentType ?? ""),
-      extract: async (ctx) => {
-        const response = ctx.response;
-        if (!response) return null;
-        const pdfConfig = loadPDFConfig();
-        if (!pdfConfig.enabled) {
-          if (ctx.activityId !== undefined)
-            activityMonitor.logComplete(ctx.activityId, response.status);
-          return {
-            url: ctx.url,
-            title: "",
-            content: "",
-            error: "PDF extraction is disabled by pdf.enabled",
-            mimeType: ctx.mimeType,
-            status: response.status,
-          };
-        }
-        try {
-          const buffer = await readPDFResponseBuffer(response, pdfConfig.maxSizeMB);
-          if (ctx.signal?.aborted) return abortedResult(ctx.url);
-          const result = await extractPDFToMarkdown(buffer, ctx.url, { signal: ctx.signal });
-          if (ctx.activityId !== undefined)
-            activityMonitor.logComplete(ctx.activityId, response.status);
-          return {
-            url: ctx.url,
-            title: result.title,
-            content: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
-            error: null,
-          };
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (ctx.activityId !== undefined) activityMonitor.logError(ctx.activityId, message);
-          if (message.startsWith("PDF exceeds configured pdf.maxSizeMB limit")) {
-            return { url: ctx.url, title: "", content: "", error: message };
-          }
-          if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
-            return { url: ctx.url, title: "", content: "", error: message };
-          }
-          return {
-            url: ctx.url,
-            title: "",
-            content: "",
-            error: `PDF extraction failed: ${message}`,
-          };
-        }
-      },
+      extract: extractPdfResponse,
     },
     {
       id: "readability",
       priority: 50,
       stage: "response",
       match: (ctx) => Boolean(ctx.html),
-      extract: async (ctx) => {
-        const text = ctx.html;
-        if (!text) return null;
-        const declaredLinks = ctx.declaredLinks ?? [];
-        const { document } = parseHTML(text);
-        const documentTitle = ctx.documentTitle ?? document.title?.trim() ?? "";
-        // SAFETY: linkedom implements the DOM Document API consumed by Readability.
-        const reader = new Readability(document as Document);
-        const article = reader.parse();
-        if (!article) return null;
-        const articleContent =
-          Object.prototype.toString.call(article.content) === "[object String]" &&
-          Object(article.content) !== article.content
-            ? String(article.content)
-            : null;
-        if (articleContent === null) {
-          throw new Error("Readability returned invalid article content");
-        }
-        const markdown = turndown.turndown(articleContent);
-        if (markdown.length < MIN_USEFUL_CONTENT) return null;
-        if (ctx.activityId !== undefined && ctx.response) {
-          activityMonitor.logComplete(ctx.activityId, ctx.response.status);
-        }
-        return {
-          url: ctx.url,
-          title: article.title || documentTitle,
-          content: appendDeclaredWebLinks(markdown, declaredLinks),
-          error: null,
-        };
-      },
+      extract: (ctx) =>
+        new Promise((resolve) => {
+          resolve(extractReadabilityResponse(ctx));
+        }),
     },
     {
       id: "rsc",
       priority: 60,
       stage: "response",
       match: (ctx) => Boolean(ctx.html),
-      extract: async (ctx) => {
-        const text = ctx.html;
-        if (!text) return null;
-        const declaredLinks = ctx.declaredLinks ?? [];
-        const rscResult = extractRSCContent(text);
-        if (!rscResult || rscResult.content.length < MIN_USEFUL_CONTENT) return null;
-        if (ctx.activityId !== undefined && ctx.response) {
-          activityMonitor.logComplete(ctx.activityId, ctx.response.status);
-        }
-        return {
-          url: ctx.url,
-          title: rscResult.title,
-          content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
-          error: null,
-        };
-      },
+      extract: (ctx) =>
+        new Promise((resolve) => {
+          resolve(extractRscResponse(ctx));
+        }),
     },
   ];
+}
+
+function extractReadabilityResponse(ctx: ContentExtractorContext): ExtractedContent | null {
+  const text = ctx.html;
+  if (!text) return null;
+  const declaredLinks = ctx.declaredLinks ?? [];
+  const { document } = parseHTML(text);
+  const documentTitle = ctx.documentTitle ?? document.title?.trim() ?? "";
+  const reader = new Readability(document);
+  const article = reader.parse();
+  if (!article) return null;
+  const articleContent =
+    Object.prototype.toString.call(article.content) === "[object String]" &&
+    Object(article.content) !== article.content
+      ? String(article.content)
+      : null;
+  if (articleContent === null) {
+    throw new Error("Readability returned invalid article content");
+  }
+  const markdown = turndown.turndown(articleContent);
+  if (markdown.length < MIN_USEFUL_CONTENT) return null;
+  if (ctx.activityId !== undefined && ctx.response) {
+    activityMonitor.logComplete(ctx.activityId, ctx.response.status);
+  }
+  return {
+    url: ctx.url,
+    title: nonEmptyString(article.title) ?? documentTitle,
+    content: appendDeclaredWebLinks(markdown, declaredLinks),
+    error: null,
+  };
+}
+
+function extractRscResponse(ctx: ContentExtractorContext): ExtractedContent | null {
+  const text = ctx.html;
+  if (!text) return null;
+  const declaredLinks = ctx.declaredLinks ?? [];
+  const rscResult = extractRSCContent(text);
+  if (!rscResult || rscResult.content.length < MIN_USEFUL_CONTENT) return null;
+  if (ctx.activityId !== undefined && ctx.response) {
+    activityMonitor.logComplete(ctx.activityId, ctx.response.status);
+  }
+  return {
+    url: ctx.url,
+    title: rscResult.title,
+    content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+    error: null,
+  };
 }
 
 function createBuiltinTransports(): FetchTransport[] {
@@ -485,173 +491,237 @@ export function ensureBuiltinFetchRegistry(
 
 installBuiltinFetchRegistry(getWebAccessScope(), true);
 
+interface ExtractRequest {
+  url: string;
+  remoteUrl: URL | null;
+  signal: AbortSignal | undefined;
+  options: ExtractOptions | undefined;
+  scope: WebAccessScope;
+}
+
+interface TransportAttempt {
+  request: ExtractRequest;
+  httpResult: ExtractedContent | null;
+  declaredLinks: DeclaredWebLink[];
+  errors: Array<{ id: string; message: string }>;
+}
+
+const REMOTE_HOSTED_PROVIDERS_DISABLED =
+  "Remote hosted fetch providers are disabled unless fetchRouting.allowRemoteHostedProviders is true";
+
+function parseRemoteUrl(url: string): URL | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function remoteUrlRejection(
+  url: string,
+  remoteUrl: URL,
+  options: ExtractOptions | undefined,
+): Promise<ExtractedContent | null> {
+  try {
+    const ssrf = loadSsrfConfig();
+    const domainPolicy = loadFetchContentDomainPolicy();
+    await validateRemoteUrl(
+      remoteUrl,
+      remoteValidationOptions(ssrf, domainPolicy, options?.lookup),
+    );
+    return null;
+  } catch (err) {
+    return failedResult(url, errorMessage(err));
+  }
+}
+
+async function extractAuthenticated(request: ExtractRequest): Promise<ExtractedContent> {
+  try {
+    return await extractViaHttp(request.url, request.signal, request.options, request.scope);
+  } catch (err) {
+    return failedResult(request.url, errorMessage(err));
+  }
+}
+
+function unparseableUrlResult(url: string, remoteUrl: URL | null): ExtractedContent | null {
+  if (remoteUrl) return null;
+  try {
+    new URL(url);
+    return null;
+  } catch (err) {
+    return failedResult(url, errorMessage(err));
+  }
+}
+
+async function tryPreFetchExtractor(
+  extractor: ContentExtractor,
+  ctx: ContentExtractorContext,
+  request: ExtractRequest,
+): Promise<ExtractedContent | null> {
+  try {
+    const extracted = await extractor.extract(ctx);
+    if (extracted) return extracted;
+    return request.signal?.aborted ? abortedResult(request.url) : null;
+  } catch (err) {
+    if (isAbortError(err)) return abortedResult(request.url);
+    return isConfigParseError(err) ? failedResult(request.url, errorMessage(err)) : null;
+  }
+}
+
+async function runPreFetchExtractors(request: ExtractRequest): Promise<ExtractedContent | null> {
+  const ctx: ContentExtractorContext = { url: request.url, stage: "pre-fetch" };
+  if (request.remoteUrl) ctx.parsedUrl = request.remoteUrl;
+  if (request.signal) ctx.signal = request.signal;
+  if (request.options) ctx.options = request.options;
+  for (const extractor of request.scope.listContentExtractors("pre-fetch")) {
+    if (!extractor.match(ctx)) continue;
+    const extracted = await tryPreFetchExtractor(extractor, ctx, request);
+    if (extracted) return extracted;
+  }
+  return null;
+}
+
+function routableProviders(routing: FetchRouting, request: ExtractRequest): string[] {
+  if (!request.remoteUrl || routing.allowRemoteHostedProviders) return routing.providers;
+  return routing.providers.filter((provider) => !request.scope.getFetchTransport(provider)?.hosted);
+}
+
+async function runTransport(
+  attempt: TransportAttempt,
+  transport: FetchTransport,
+): Promise<ExtractedContent | null> {
+  const { url, remoteUrl, signal, options, scope } = attempt.request;
+  const transportResult = await transport.fetch({
+    url,
+    remoteUrl,
+    signal,
+    options,
+    declaredLinks: attempt.declaredLinks,
+    scope,
+  });
+  if (signal?.aborted) return abortedResult(url);
+  if (!transportResult) return null;
+  if (transport.id === "http") {
+    attempt.httpResult = transportResult.content;
+    attempt.declaredLinks = transportResult.declaredLinks ?? [];
+  }
+  if (!transportResult.content.error || transportResult.nonRecoverable) {
+    return transportResult.content;
+  }
+  return null;
+}
+
+function parseErrorResult(attempt: TransportAttempt, message: string): ExtractedContent {
+  return attempt.httpResult
+    ? { ...attempt.httpResult, error: message }
+    : failedResult(attempt.request.url, message);
+}
+
+async function attemptProvider(
+  attempt: TransportAttempt,
+  provider: string,
+  transport: FetchTransport,
+): Promise<ExtractedContent | null> {
+  try {
+    if (!(await transport.available())) return null;
+    return await runTransport(attempt, transport);
+  } catch (err) {
+    if (isAbortError(err)) return abortedResult(attempt.request.url);
+    const message = errorMessage(err);
+    attempt.errors.push({ id: provider, message });
+    return isConfigParseError(err) ? parseErrorResult(attempt, message) : null;
+  }
+}
+
+async function runProviders(
+  attempt: TransportAttempt,
+  providerOrder: string[],
+): Promise<ExtractedContent | null> {
+  const { url, signal, scope } = attempt.request;
+  for (const provider of providerOrder) {
+    if (signal?.aborted) return abortedResult(url);
+    const transport = scope.getFetchTransport(provider);
+    if (!transport) continue;
+    const result = await attemptProvider(attempt, provider, transport);
+    if (result) return result;
+  }
+  return null;
+}
+
+async function runHttpGate(
+  attempt: TransportAttempt,
+  providerOrder: string[],
+): Promise<ExtractedContent | null> {
+  if (!attempt.request.remoteUrl || providerOrder[0] === "http") return null;
+  const httpTransport = attempt.request.scope.getFetchTransport("http");
+  return httpTransport ? runTransport(attempt, httpTransport) : null;
+}
+
+function fallbackGuidanceResult(attempt: TransportAttempt): ExtractedContent {
+  const { httpResult, errors } = attempt;
+  if (httpResult && attempt.declaredLinks.length > 0) return { ...httpResult, error: null };
+  const kagiError = errors.find((entry) => entry.id === "kagi")?.message ?? null;
+  const otherErrors = errors
+    .filter((entry) => entry.id !== "kagi")
+    .map((entry) => `${entry.id} fallback failed: ${entry.message}`);
+  const guidance = [
+    httpResult?.error ?? "No fetch_content provider returned content",
+    ...(kagiError ? [`Kagi fallback failed: ${kagiError}`] : []),
+    ...otherErrors,
+    "",
+    "Fallback options:",
+    `  • Set kagiApiKey in ${WEB_SEARCH_CONFIG_LOCATION} or KAGI_API_KEY`,
+    "  • Use web_search to find content about this topic",
+  ].join("\n");
+  const base = httpResult ?? { url: attempt.request.url, title: "", content: "", error: null };
+  return { ...base, error: guidance };
+}
+
+async function fetchThroughTransports(request: ExtractRequest): Promise<ExtractedContent> {
+  let fetchRouting: FetchRouting;
+  try {
+    fetchRouting = loadFetchRouting(request.scope);
+  } catch (err) {
+    return failedResult(request.url, errorMessage(err));
+  }
+  const providerOrder = routableProviders(fetchRouting, request);
+  if (providerOrder.length === 0)
+    return failedResult(request.url, REMOTE_HOSTED_PROVIDERS_DISABLED);
+  const attempt: TransportAttempt = { request, httpResult: null, declaredLinks: [], errors: [] };
+  const gated = await runHttpGate(attempt, providerOrder);
+  if (gated) return gated;
+  const routed = await runProviders(attempt, providerOrder);
+  if (routed) return routed;
+  if (request.signal?.aborted) return abortedResult(request.url);
+  return fallbackGuidanceResult(attempt);
+}
+
 export async function extractContent(
   url: string,
   signal?: AbortSignal,
   options?: ExtractOptions,
 ): Promise<ExtractedContent> {
-  if (signal?.aborted) {
-    return { url, title: "", content: "", error: "Aborted" };
-  }
+  if (signal?.aborted) return abortedResult(url);
   const scope = ensureBuiltinFetchRegistry(options?.scope ?? getWebAccessScope());
-
-  let remoteUrl: URL | null = null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") remoteUrl = parsed;
-  } catch {
-    remoteUrl = null;
-  }
+  const remoteUrl = parseRemoteUrl(url);
   if (remoteUrl) {
-    try {
-      const ssrf = loadSsrfConfig();
-      const domainPolicy = loadFetchContentDomainPolicy();
-      await validateRemoteUrl(
-        remoteUrl,
-        remoteValidationOptions(ssrf, domainPolicy, options?.lookup),
-      );
-    } catch (err) {
-      return { url, title: "", content: "", error: errorMessage(err) };
-    }
+    const rejection = await remoteUrlRejection(url, remoteUrl, options);
+    if (rejection) return rejection;
   }
-
-  if (options?.authFetchProfile) {
-    try {
-      return await extractViaHttp(url, signal, options, scope);
-    } catch (err) {
-      return { url, title: "", content: "", error: errorMessage(err) };
-    }
-  }
-
-  if (options?.mode === "raw") {
-    return extractViaHttp(url, signal, options, scope);
-  }
-
-  try {
-    if (!remoteUrl) new URL(url);
-  } catch (err) {
-    return { url, title: "", content: "", error: errorMessage(err) };
-  }
-
-  const preFetchCtx: ContentExtractorContext = {
-    url,
-    stage: "pre-fetch",
-  };
-  if (remoteUrl) preFetchCtx.parsedUrl = remoteUrl;
-  if (signal) preFetchCtx.signal = signal;
-  if (options) preFetchCtx.options = options;
-  for (const extractor of scope.listContentExtractors("pre-fetch")) {
-    if (!extractor.match(preFetchCtx)) continue;
-    try {
-      const extracted = await extractor.extract(preFetchCtx);
-      if (extracted) return extracted;
-      if (signal?.aborted) return abortedResult(url);
-    } catch (err) {
-      const message = errorMessage(err);
-      if (isAbortError(err)) return abortedResult(url);
-      if (isConfigParseError(err)) {
-        return { url, title: "", content: "", error: message };
-      }
-    }
-  }
-
+  const request: ExtractRequest = { url, remoteUrl, signal, options, scope };
+  if (options?.authFetchProfile) return extractAuthenticated(request);
+  if (options?.mode === "raw") return extractViaHttp(url, signal, options, scope);
+  const unparseable = unparseableUrlResult(url, remoteUrl);
+  if (unparseable) return unparseable;
+  const preFetched = await runPreFetchExtractors(request);
+  if (preFetched) return preFetched;
   if (signal?.aborted) return abortedResult(url);
-
-  let fetchRouting: FetchRouting;
-  try {
-    fetchRouting = loadFetchRouting(scope);
-  } catch (err) {
-    return { url, title: "", content: "", error: errorMessage(err) };
-  }
-  const providerOrder =
-    remoteUrl && !fetchRouting.allowRemoteHostedProviders
-      ? fetchRouting.providers.filter((provider) => !scope.getFetchTransport(provider)?.hosted)
-      : fetchRouting.providers;
-  if (providerOrder.length === 0) {
-    return {
-      url,
-      title: "",
-      content: "",
-      error:
-        "Remote hosted fetch providers are disabled unless fetchRouting.allowRemoteHostedProviders is true",
-    };
-  }
-
-  let httpResult: ExtractedContent | null = null;
-  let declaredLinks: DeclaredWebLink[] = [];
-  const parseErrorResult = (message: string): ExtractedContent =>
-    httpResult
-      ? { ...httpResult, error: message }
-      : { url, title: "", content: "", error: message };
-  const runTransport = async (transport: FetchTransport): Promise<ExtractedContent | null> => {
-    const transportResult = await transport.fetch({
-      url,
-      remoteUrl,
-      signal,
-      options,
-      declaredLinks,
-      scope,
-    });
-    if (signal?.aborted) return abortedResult(url);
-    if (!transportResult) return null;
-    if (transport.id === "http") {
-      httpResult = transportResult.content;
-      declaredLinks = transportResult.declaredLinks ?? [];
-    }
-    if (!transportResult.content.error || transportResult.nonRecoverable) {
-      return transportResult.content;
-    }
-    return null;
-  };
-
-  const transportErrors: Array<{ id: string; message: string }> = [];
-
-  if (remoteUrl && providerOrder[0] !== "http") {
-    const httpTransport = scope.getFetchTransport("http");
-    if (httpTransport) {
-      const httpGateResult = await runTransport(httpTransport);
-      if (httpGateResult) return httpGateResult;
-    }
-  }
-
-  for (const provider of providerOrder) {
-    if (signal?.aborted) return abortedResult(url);
-    const transport = scope.getFetchTransport(provider);
-    if (!transport) continue;
-    try {
-      if (!(await transport.available())) continue;
-      const result = await runTransport(transport);
-      if (result) return result;
-    } catch (err) {
-      if (isAbortError(err)) return abortedResult(url);
-      const message = errorMessage(err);
-      transportErrors.push({ id: provider, message });
-      if (isConfigParseError(err)) return parseErrorResult(message);
-    }
-  }
-
-  if (signal?.aborted) return abortedResult(url);
-  const getHttpResult = (): ExtractedContent | null => httpResult;
-  const finalHttpResult = getHttpResult();
-  if (finalHttpResult && declaredLinks.length > 0) return { ...finalHttpResult, error: null };
-  const kagiError = transportErrors.find((entry) => entry.id === "kagi")?.message ?? null;
-  const otherErrors = transportErrors
-    .filter((entry) => entry.id !== "kagi")
-    .map((entry) => `${entry.id} fallback failed: ${entry.message}`);
-  const guidance = [
-    finalHttpResult?.error ?? "No fetch_content provider returned content",
-    ...(kagiError ? [`Kagi fallback failed: ${kagiError}`] : []),
-    ...otherErrors,
-    "",
-    "Fallback options:",
-    `  • Set kagiApiKey in ${WEB_SEARCH_CONFIG_PATH} or KAGI_API_KEY`,
-    "  • Use web_search to find content about this topic",
-  ].join("\n");
-  return { ...(finalHttpResult ?? { url, title: "", content: "", error: null }), error: guidance };
+  return fetchThroughTransports(request);
 }
 
 function isLikelyJSRendered(html: string): boolean {
-  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyMatch = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
   if (!bodyMatch) return false;
 
   const bodyHtml = bodyMatch[1];
@@ -663,7 +733,7 @@ function isLikelyJSRendered(html: string): boolean {
     .replace(/\s+/g, " ")
     .trim();
 
-  const scriptCount = (html.match(/<script/gi) || []).length;
+  const scriptCount = (html.match(/<script/gi) ?? []).length;
 
   return textContent.length < 500 && scriptCount > 3;
 }
@@ -684,7 +754,7 @@ async function readTextResponseWithLimit(response: Response, maxBytes: number): 
     .get("content-type")
     ?.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1];
   try {
-    return new TextDecoder(charset || "utf-8").decode(buffer);
+    return new TextDecoder(charset ?? "utf-8").decode(buffer);
   } catch {
     return new TextDecoder("utf-8").decode(buffer);
   }
@@ -752,6 +822,291 @@ function responseSizeLimitError(maxBytes: number): Error {
   return new Error(`Response too large (${Math.round(maxBytes / 1024 / 1024)}MB)`);
 }
 
+interface HttpFetchRequest {
+  url: string;
+  signal: AbortSignal | undefined;
+  options: ExtractOptions | undefined;
+  scope: WebAccessScope;
+  activityId: string;
+}
+
+interface HttpResponseInfo {
+  response: Response;
+  contentType: string;
+  mimeType: string;
+  isPDFContent: boolean;
+  pdfConfig: ReturnType<typeof loadPDFConfig> | null;
+  maxResponseSize: number;
+}
+
+const BROWSER_REQUEST_HEADERS = {
+  "User-Agent": "choco-pi-web-access/0.24.1",
+  Accept:
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Cache-Control": "no-cache",
+  "Sec-Fetch-Dest": "document",
+  "Sec-Fetch-Mode": "navigate",
+  "Sec-Fetch-Site": "none",
+  "Sec-Fetch-User": "?1",
+  "Upgrade-Insecure-Requests": "1",
+};
+
+const UNSUPPORTED_BINARY_MARKERS = [
+  "application/octet-stream",
+  "image/",
+  "audio/",
+  "video/",
+  "application/zip",
+];
+
+function requestRemoteResponse(
+  url: string,
+  abortSignal: AbortSignal,
+  options: ExtractOptions | undefined,
+): Promise<Response> {
+  const ssrf = loadSsrfConfig();
+  const domainPolicy = loadFetchContentDomainPolicy();
+  const requestInit = { signal: abortSignal, headers: { ...BROWSER_REQUEST_HEADERS } };
+  const authProfile = options?.authFetchProfile;
+  if (!authProfile) {
+    const validation = remoteValidationOptions(ssrf, domainPolicy, options?.lookup);
+    return fetchRemoteUrl(url, requestInit, { ...validation, fetch: options?.fetch });
+  }
+  const authValidation: AuthRemoteValidationConfig = { ssrf, domainPolicy };
+  if (options.lookup) authValidation.lookup = options.lookup;
+  authValidation.fetch = options.fetch;
+  return fetchAuthenticatedRemoteUrl(url, requestInit, authValidation, authProfile);
+}
+
+function describeResponse(url: string, response: Response): HttpResponseInfo {
+  const contentType = response.headers.get("content-type") ?? "";
+  const mimeType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  const isPDFContent = isPDF(url, contentType);
+  const pdfConfig = isPDFContent ? loadPDFConfig() : null;
+  const maxResponseSize = (pdfConfig?.maxSizeMB ?? 5) * 1024 * 1024;
+  return { response, contentType, mimeType, isPDFContent, pdfConfig, maxResponseSize };
+}
+
+function completeActivity(request: HttpFetchRequest, status: number): void {
+  activityMonitor.logComplete(request.activityId, status);
+}
+
+function rejectByPolicyOrDeclaredSize(
+  request: HttpFetchRequest,
+  info: HttpResponseInfo,
+): HttpExtractedContent | null {
+  const { response, pdfConfig, mimeType } = info;
+  if (pdfConfig && !pdfConfig.enabled) {
+    completeActivity(request, response.status);
+    return {
+      ...failedResult(request.url, "PDF extraction is disabled by pdf.enabled"),
+      mimeType,
+      status: response.status,
+    };
+  }
+  const contentLengthHeader = response.headers.get("content-length");
+  if (!contentLengthHeader) return null;
+  const contentLength = Number.parseInt(contentLengthHeader, 10);
+  if (!Number.isFinite(contentLength) || contentLength <= info.maxResponseSize) return null;
+  completeActivity(request, response.status);
+  const error = pdfConfig
+    ? pdfSizeLimitError(pdfConfig.maxSizeMB).message
+    : `Response too large (${Math.round(contentLength / 1024 / 1024)}MB)`;
+  return failedResult(request.url, error);
+}
+
+async function readRawResponse(
+  request: HttpFetchRequest,
+  info: HttpResponseInfo,
+): Promise<HttpExtractedContent> {
+  const { response, contentType, mimeType } = info;
+  if (!isTextContentType(contentType)) {
+    completeActivity(request, response.status);
+    return {
+      ...failedResult(
+        request.url,
+        `Unsupported content type in raw mode: ${mimeType || "missing"}`,
+      ),
+      mimeType,
+      status: response.status,
+    };
+  }
+  const text = await readTextResponseWithLimit(response, info.maxResponseSize);
+  completeActivity(request, response.status);
+  return {
+    url: request.url,
+    title: extractTextTitle(text, request.url),
+    content: text,
+    error: null,
+    mimeType,
+    status: response.status,
+  };
+}
+
+async function readImageResponse(
+  request: HttpFetchRequest,
+  info: HttpResponseInfo,
+): Promise<HttpExtractedContent> {
+  const { url } = request;
+  const { response, mimeType, maxResponseSize } = info;
+  const disabled = imageGateError();
+  if (disabled) {
+    completeActivity(request, response.status);
+    return { ...failedResult(url, disabled), mimeType, status: response.status };
+  }
+  try {
+    const buffer = await readResponseBufferWithLimit(response, maxResponseSize, () =>
+      responseSizeLimitError(maxResponseSize),
+    );
+    const resized = await resizeImage(new Uint8Array(buffer), mimeType, {
+      maxWidth: 2000,
+      maxHeight: 2000,
+    });
+    completeActivity(request, response.status);
+    if (!resized) {
+      return {
+        ...failedResult(url, `Could not decode image: ${mimeType}`),
+        mimeType,
+        status: response.status,
+      };
+    }
+    const title = nonEmptyString(new URL(response.url || url).pathname.split("/").pop()) ?? url;
+    return {
+      url,
+      title,
+      content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
+      error: null,
+      thumbnail: { data: resized.data, mimeType: resized.mimeType },
+      mimeType: resized.mimeType,
+      status: response.status,
+    };
+  } catch (err) {
+    const message = errorMessage(err);
+    activityMonitor.logError(request.activityId, message);
+    return { ...failedResult(url, message), mimeType, status: response.status };
+  }
+}
+
+function responseExtractorContext(
+  request: HttpFetchRequest,
+  info: HttpResponseInfo,
+): ContentExtractorContext {
+  const ctx: ContentExtractorContext = {
+    url: request.url,
+    stage: "response",
+    response: info.response,
+    contentType: info.contentType,
+    mimeType: info.mimeType,
+    maxResponseSize: info.maxResponseSize,
+    activityId: request.activityId,
+  };
+  if (request.signal) ctx.signal = request.signal;
+  if (request.options) ctx.options = request.options;
+  return ctx;
+}
+
+async function runResponseExtractors(
+  scope: WebAccessScope,
+  ctx: ContentExtractorContext,
+): Promise<ExtractedContent | null> {
+  for (const extractor of scope.listContentExtractors("response")) {
+    if (!extractor.match(ctx)) continue;
+    const extracted = await extractor.extract(ctx);
+    if (extracted) return extracted;
+  }
+  return null;
+}
+
+function isUnsupportedBinary(contentType: string): boolean {
+  return UNSUPPORTED_BINARY_MARKERS.some((marker) => contentType.includes(marker));
+}
+
+function unreadableHtmlError(jsRendered: boolean, hasArticle: boolean): string {
+  if (jsRendered) return "Page appears to be JavaScript-rendered (content loads dynamically)";
+  if (hasArticle) return "Extracted content appears incomplete";
+  return "Could not extract readable content from HTML structure";
+}
+
+async function extractHtmlResponse(
+  request: HttpFetchRequest,
+  info: HttpResponseInfo,
+  text: string,
+): Promise<HttpExtractedContent> {
+  const { url } = request;
+  const { response } = info;
+  const { document } = parseHTML(text);
+  const documentTitle = document.title?.trim() ?? "";
+  const declaredLinks = discoverDeclaredWebLinks(
+    document,
+    response.headers.get("link"),
+    response.url || url,
+  );
+  const htmlCtx = responseExtractorContext(request, info);
+  htmlCtx.html = text;
+  htmlCtx.documentTitle = documentTitle;
+  htmlCtx.declaredLinks = declaredLinks;
+  const extracted = await runResponseExtractors(request.scope, htmlCtx);
+  if (extracted) return { ...extracted, declaredLinks };
+
+  completeActivity(request, response.status);
+  const jsRendered = isLikelyJSRendered(text);
+  const article = new Readability(document).parse();
+  const articleContent = article?.content;
+  const partialMarkdown = isStringValue(articleContent) ? turndown.turndown(articleContent) : "";
+  return {
+    url,
+    title: nonEmptyString(article?.title) ?? documentTitle,
+    content: appendDeclaredWebLinks(partialMarkdown, declaredLinks),
+    error: unreadableHtmlError(jsRendered, Boolean(article)),
+    declaredLinks,
+  };
+}
+
+async function extractHttpResponse(
+  request: HttpFetchRequest,
+  response: Response,
+): Promise<HttpExtractedContent> {
+  const { url, options, scope } = request;
+  if (!response.ok && options?.mode !== "raw") {
+    completeActivity(request, response.status);
+    return {
+      ...failedResult(url, `HTTP ${response.status}: ${response.statusText}`),
+      status: response.status,
+    };
+  }
+  const info = describeResponse(url, response);
+  const rejection = rejectByPolicyOrDeclaredSize(request, info);
+  if (rejection) return rejection;
+  if (options?.mode === "raw") return readRawResponse(request, info);
+  if (SUPPORTED_IMAGE_TYPES.has(info.mimeType)) return readImageResponse(request, info);
+
+  const { contentType } = info;
+  const isHTML = contentType.includes("text/html") || contentType.includes("application/xhtml+xml");
+  if (info.isPDFContent || !isHTML) {
+    const extracted = await runResponseExtractors(scope, responseExtractorContext(request, info));
+    if (extracted) return extracted;
+  }
+  if (isUnsupportedBinary(contentType)) {
+    completeActivity(request, response.status);
+    return failedResult(url, `Unsupported content type: ${contentType.split(";")[0]}`);
+  }
+  const text = await readTextResponseWithLimit(response, info.maxResponseSize);
+  if (isHTML) return extractHtmlResponse(request, info, text);
+  completeActivity(request, response.status);
+  return { url, title: extractTextTitle(text, url), content: text, error: null };
+}
+
+function reportHttpFailure(request: HttpFetchRequest, cause: unknown): HttpExtractedContent {
+  const message = errorMessage(cause);
+  if (message.toLowerCase().includes("abort")) {
+    activityMonitor.logComplete(request.activityId, 0);
+  } else {
+    activityMonitor.logError(request.activityId, message);
+  }
+  return failedResult(request.url, message);
+}
+
 async function extractViaHttp(
   url: string,
   signal?: AbortSignal,
@@ -760,273 +1115,23 @@ async function extractViaHttp(
 ): Promise<HttpExtractedContent> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const activityId = activityMonitor.logStart({ type: "fetch", url });
+  const request: HttpFetchRequest = { url, signal, options, scope, activityId };
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  const onAbort = () => controller.abort();
+  const timeoutId = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+  const onAbort = () => {
+    controller.abort();
+  };
   signal?.addEventListener("abort", onAbort);
   let response: Response | undefined;
 
   try {
-    const ssrf = loadSsrfConfig();
-    const domainPolicy = loadFetchContentDomainPolicy();
-    const authProfile = options?.authFetchProfile;
-    const requestInit = {
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "choco-pi-web-access/0.24.1",
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Cache-Control": "no-cache",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "Upgrade-Insecure-Requests": "1",
-      },
-    };
-    const validation = remoteValidationOptions(ssrf, domainPolicy, options?.lookup);
-    const authValidation: AuthRemoteValidationConfig = { ssrf, domainPolicy };
-    if (options?.lookup) authValidation.lookup = options.lookup;
-    authValidation.fetch = options?.fetch;
-    response = authProfile
-      ? await fetchAuthenticatedRemoteUrl(url, requestInit, authValidation, authProfile)
-      : await fetchRemoteUrl(url, requestInit, { ...validation, fetch: options?.fetch });
-
-    if (!response.ok && options?.mode !== "raw") {
-      activityMonitor.logComplete(activityId, response.status);
-      return {
-        url,
-        title: "",
-        content: "",
-        error: `HTTP ${response.status}: ${response.statusText}`,
-        status: response.status,
-      };
-    }
-
-    const contentLengthHeader = response.headers.get("content-length");
-    const contentType = response.headers.get("content-type") || "";
-    const mimeType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-    const isPDFContent = isPDF(url, contentType);
-    const pdfConfig = isPDFContent ? loadPDFConfig() : null;
-    if (isPDFContent && pdfConfig && !pdfConfig.enabled) {
-      activityMonitor.logComplete(activityId, response.status);
-      return {
-        url,
-        title: "",
-        content: "",
-        error: "PDF extraction is disabled by pdf.enabled",
-        mimeType,
-        status: response.status,
-      };
-    }
-    const maxResponseSize = (pdfConfig?.maxSizeMB ?? 5) * 1024 * 1024;
-    if (contentLengthHeader) {
-      const contentLength = Number.parseInt(contentLengthHeader, 10);
-      if (Number.isFinite(contentLength) && contentLength > maxResponseSize) {
-        activityMonitor.logComplete(activityId, response.status);
-        return {
-          url,
-          title: "",
-          content: "",
-          error: pdfConfig
-            ? pdfSizeLimitError(pdfConfig.maxSizeMB).message
-            : `Response too large (${Math.round(contentLength / 1024 / 1024)}MB)`,
-        };
-      }
-    }
-
-    if (options?.mode === "raw") {
-      if (!isTextContentType(contentType)) {
-        activityMonitor.logComplete(activityId, response.status);
-        return {
-          url,
-          title: "",
-          content: "",
-          error: `Unsupported content type in raw mode: ${mimeType || "missing"}`,
-          mimeType,
-          status: response.status,
-        };
-      }
-      const text = await readTextResponseWithLimit(response, maxResponseSize);
-      activityMonitor.logComplete(activityId, response.status);
-      return {
-        url,
-        title: extractTextTitle(text, url),
-        content: text,
-        error: null,
-        mimeType,
-        status: response.status,
-      };
-    }
-
-    if (SUPPORTED_IMAGE_TYPES.has(mimeType)) {
-      const disabled = imageGateError();
-      if (disabled) {
-        activityMonitor.logComplete(activityId, response.status);
-        return { url, title: "", content: "", error: disabled, mimeType, status: response.status };
-      }
-      try {
-        const buffer = await readResponseBufferWithLimit(response, maxResponseSize, () =>
-          responseSizeLimitError(maxResponseSize),
-        );
-        const resized = await resizeImage(new Uint8Array(buffer), mimeType, {
-          maxWidth: 2000,
-          maxHeight: 2000,
-        });
-        activityMonitor.logComplete(activityId, response.status);
-        if (!resized)
-          return {
-            url,
-            title: "",
-            content: "",
-            error: `Could not decode image: ${mimeType}`,
-            mimeType,
-            status: response.status,
-          };
-        const title = new URL(response.url || url).pathname.split("/").pop() || url;
-        return {
-          url,
-          title,
-          content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
-          error: null,
-          thumbnail: { data: resized.data, mimeType: resized.mimeType },
-          mimeType: resized.mimeType,
-          status: response.status,
-        };
-      } catch (err) {
-        const message = errorMessage(err);
-        activityMonitor.logError(activityId, message);
-        return { url, title: "", content: "", error: message, mimeType, status: response.status };
-      }
-    }
-
-    if (isPDFContent && pdfConfig) {
-      const pdfCtx: ContentExtractorContext = {
-        url,
-        stage: "response",
-        response,
-        contentType,
-        mimeType,
-        maxResponseSize,
-        activityId,
-      };
-      if (signal) pdfCtx.signal = signal;
-      if (options) pdfCtx.options = options;
-      for (const extractor of scope.listContentExtractors("response")) {
-        if (!extractor.match(pdfCtx)) continue;
-        const extracted = await extractor.extract(pdfCtx);
-        if (extracted) return extracted;
-      }
-    }
-
-    const isHTML =
-      contentType.includes("text/html") || contentType.includes("application/xhtml+xml");
-
-    if (!isPDFContent && !isHTML) {
-      const responseCtx: ContentExtractorContext = {
-        url,
-        stage: "response",
-        response,
-        contentType,
-        mimeType,
-        maxResponseSize,
-        activityId,
-      };
-      if (signal) responseCtx.signal = signal;
-      if (options) responseCtx.options = options;
-      for (const extractor of scope.listContentExtractors("response")) {
-        if (!extractor.match(responseCtx)) continue;
-        const extracted = await extractor.extract(responseCtx);
-        if (extracted) return extracted;
-      }
-    }
-
-    if (
-      contentType.includes("application/octet-stream") ||
-      contentType.includes("image/") ||
-      contentType.includes("audio/") ||
-      contentType.includes("video/") ||
-      contentType.includes("application/zip")
-    ) {
-      activityMonitor.logComplete(activityId, response.status);
-      return {
-        url,
-        title: "",
-        content: "",
-        error: `Unsupported content type: ${contentType.split(";")[0]}`,
-      };
-    }
-
-    const text = await readTextResponseWithLimit(response, maxResponseSize);
-
-    if (!isHTML) {
-      activityMonitor.logComplete(activityId, response.status);
-      const title = extractTextTitle(text, url);
-      return { url, title, content: text, error: null };
-    }
-
-    const { document } = parseHTML(text);
-    const documentTitle = document.title?.trim() ?? "";
-    // SAFETY: linkedom implements the DOM Document API consumed by Readability and link discovery; the packages use distinct nominal declarations.
-    const domDocument = document as Document;
-    const declaredLinks = discoverDeclaredWebLinks(
-      domDocument,
-      response.headers.get("link"),
-      response.url || url,
-    );
-    const htmlCtx: ContentExtractorContext = {
-      url,
-      stage: "response",
-      response,
-      contentType,
-      mimeType,
-      html: text,
-      documentTitle,
-      declaredLinks,
-      maxResponseSize,
-      activityId,
-    };
-    if (signal) htmlCtx.signal = signal;
-    if (options) htmlCtx.options = options;
-    for (const extractor of scope.listContentExtractors("response")) {
-      if (!extractor.match(htmlCtx)) continue;
-      const extracted = await extractor.extract(htmlCtx);
-      if (extracted) return { ...extracted, declaredLinks };
-    }
-
-    activityMonitor.logComplete(activityId, response.status);
-    const jsRendered = isLikelyJSRendered(text);
-    const reader = new Readability(domDocument);
-    const article = reader.parse();
-    const partialMarkdown =
-      article &&
-      Object.prototype.toString.call(article.content) === "[object String]" &&
-      Object(article.content) !== article.content
-        ? turndown.turndown(String(article.content))
-        : "";
-    const errorMsg = jsRendered
-      ? "Page appears to be JavaScript-rendered (content loads dynamically)"
-      : article
-        ? "Extracted content appears incomplete"
-        : "Could not extract readable content from HTML structure";
-    return {
-      url,
-      title: article?.title || documentTitle,
-      content: appendDeclaredWebLinks(partialMarkdown, declaredLinks),
-      error: errorMsg,
-      declaredLinks,
-    };
+    response = await requestRemoteResponse(url, controller.signal, options);
+    return await extractHttpResponse(request, response);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.toLowerCase().includes("abort")) {
-      activityMonitor.logComplete(activityId, 0);
-    } else {
-      activityMonitor.logError(activityId, message);
-    }
-    return { url, title: "", content: "", error: message };
+    return reportHttpFailure(request, err);
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onAbort);
@@ -1035,7 +1140,7 @@ async function extractViaHttp(
 }
 
 export function extractHeadingTitle(text: string): string | null {
-  const match = text.match(/^#{1,2}\s+(.+)/m);
+  const match = /^#{1,2}\s+(.+)/m.exec(text);
   if (!match) return null;
   const cleaned = match[1].replace(/\*+/g, "").trim();
   return cleaned || null;
@@ -1045,7 +1150,7 @@ function extractTextTitle(text: string, url: string): string {
   const heading = extractHeadingTitle(text);
   if (heading) return heading;
   try {
-    return new URL(url).pathname.split("/").pop() || url;
+    return nonEmptyString(new URL(url).pathname.split("/").pop()) ?? url;
   } catch {
     return url;
   }

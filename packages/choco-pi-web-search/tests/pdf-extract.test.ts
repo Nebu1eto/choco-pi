@@ -1,9 +1,11 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
+import { arr, num, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const extractorUrl = new URL("../pdf-extract.ts", import.meta.url).href;
+const ChildResultSchema = openObject({ content: str(), pages: num(), calls: arr(str()) });
 
 function childScript(provider = "unpdf", datalab = false) {
   return `
@@ -13,7 +15,7 @@ function childScript(provider = "unpdf", datalab = false) {
 		const root = await mkdtemp(join(tmpdir(), 'choco-pi-pdf-'));
 		process.env.PI_CODING_AGENT_DIR = root;
 		process.env.DATALAB_API_KEY = ${JSON.stringify(datalab ? "datalab-test" : "")};
-		await writeFile(join(root, 'web-search.json'), JSON.stringify({ pdf: { provider: ${JSON.stringify(provider)} } }));
+		await writeFile(join(root, 'settings.json'), JSON.stringify({ chocoPi: { webSearch: { pdf: { provider: ${JSON.stringify(provider)} } } } }));
 		const calls = [];
 		if (${JSON.stringify(datalab)}) globalThis.fetch = async (url) => {
 			const target = String(url); calls.push(target);
@@ -48,7 +50,7 @@ test("local unpdf extraction works without native Promise.try", () => {
     encoding: "utf8",
   });
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout.trim());
+  const result = decodeJson(ChildResultSchema, child.stdout.trim());
   assert.match(result.content, /Hello PDF/);
   assert.equal(result.pages, 1);
   assert.deepEqual(result.calls, []);
@@ -60,7 +62,7 @@ test("auto PDF extraction uses Datalab when configured", () => {
     encoding: "utf8",
   });
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout.trim());
+  const result = decodeJson(ChildResultSchema, child.stdout.trim());
   assert.match(result.content, /Datalab PDF/);
   assert.ok(result.calls.some((url) => url.includes("/convert")));
 });
@@ -71,13 +73,13 @@ test("provider=unpdf skips an available Datalab backend", () => {
     encoding: "utf8",
   });
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout.trim());
+  const result = decodeJson(ChildResultSchema, child.stdout.trim());
   assert.match(result.content, /Hello PDF/);
   assert.deepEqual(result.calls, []);
 });
 
 test("isPDF recognizes URL and content type", async () => {
-  const { isPDF } = await import(extractorUrl);
+  const { isPDF } = await import("../pdf-extract.ts");
   assert.equal(isPDF("https://example.test/file.pdf"), true);
   assert.equal(isPDF("https://example.test/download", "application/pdf"), true);
   assert.equal(isPDF("https://example.test/page", "text/html"), false);

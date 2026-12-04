@@ -19,6 +19,7 @@ import type { DiffModel, ExecRunner } from "../profile/extensions/lib/changes/ty
 import { buildCommentAnchor } from "../profile/extensions/review/core/anchor.ts";
 import { createReviewStore, unreviewedHunks } from "../profile/extensions/review/core/store.ts";
 import type { ReviewComment, ReviewRecord } from "../profile/extensions/review/core/types.ts";
+import { compareCodeUnits } from "./helpers/code-unit-order.ts";
 
 const execFileAsync = promisify(execFile);
 const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -182,7 +183,7 @@ const TYPE_CHANGE = "typechange.txt";
 test("every local target lists the files, kinds and hunk ids the old route produced", async (t) => {
   const f = await fixture(t);
   const turns = {
-    listTurns: async () => [{ turnIndex: 1, tree: f.mainTree, label: "turn 1" }],
+    listTurns: () => Promise.resolve([{ turnIndex: 1, tree: f.mainTree, label: "turn 1" }]),
   };
 
   const branchOld = await oldWorking(f.root, f.mainSha, f.featureSha);
@@ -246,10 +247,7 @@ test("documented differences: a type change is one entry and untracked files sor
   const paths = before.files.map((file) => file.path);
   assert.deepEqual(paths.slice(-2).sort(), ['untracked "q".txt', "untracked new.txt"].sort());
   const sorted = after.files.map((file) => file.path);
-  assert.deepEqual(
-    sorted,
-    [...sorted].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
-  );
+  assert.deepEqual(sorted, [...sorted].sort(compareCodeUnits));
 });
 
 test("a review saved from the old route keeps its reviewed marks and comments", async (t) => {
@@ -389,7 +387,7 @@ test("a checkpoint file that is untracked now is compared by content, not listed
   const current = await load({
     cwd: root,
     source: { kind: "since-checkpoint", checkpointId: tree, label: "turn 1" },
-    turns: { listTurns: async () => [{ turnIndex: 1, tree, label: "turn 1" }] },
+    turns: { listTurns: () => Promise.resolve([{ turnIndex: 1, tree, label: "turn 1" }]) },
   });
   assert.deepEqual(
     current.files.map((file) => [
@@ -449,7 +447,9 @@ test("aborting the default runner kills its process at once", async () => {
   );
   const started = Date.now();
   const pending = runner(process.execPath, ["-e", "setTimeout(() => {}, 20000)"]);
-  setTimeout(() => controller.abort(), 50);
+  setTimeout(() => {
+    controller.abort();
+  }, 50);
   await assert.rejects(pending, DiffDisposedError);
   assert.ok(Date.now() - started < 5_000);
   await assert.rejects(runner("git", ["--version"]), DiffDisposedError);

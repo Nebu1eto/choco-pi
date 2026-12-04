@@ -1,3 +1,5 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,10 +27,12 @@ import {
   hasCanonicalSearch,
   registerSearchAdapter,
   SearchError,
+  type SearchAdapter,
   type SearchAdapterContext,
   type SearchCapability,
   type SearchRequest,
 } from "../index.ts";
+import { settle } from "./test-support.ts";
 
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousOpenAIKey = process.env.OPENAI_API_KEY;
@@ -39,7 +43,11 @@ const enabledConfig = {
   searchRouting: { providers: ["synthetic"], fallbackOn: ["transient"] },
   summary: { enabled: false },
 };
-await writeFile(join(agentDir, "web-search.json"), JSON.stringify(enabledConfig), "utf8");
+await writeFile(
+  join(agentDir, "settings.json"),
+  JSON.stringify({ chocoPi: { webSearch: enabledConfig } }),
+  "utf8",
+);
 
 const { default: webAccess } = await import("../extension.ts");
 const { loadWebSearchConfig } = await import("../config-loader.ts");
@@ -69,71 +77,85 @@ let syntheticExecutions = 0;
 let openAIAvailabilityChecks = 0;
 let externalFetchAttempts = 0;
 
-const fakeAdapters: ExtensionFactory = (pi) => {
-  const scope = getSearchScope(pi.events);
-  registerSearchAdapter(scope, {
+function syntheticPrimaryAdapter(): SearchAdapter {
+  return {
     id: "fixture.synthetic",
     family: "synthetic",
     transport: "fixture-synthetic",
     priority: 10,
     capabilities: { actions: ["search"], constraints: {} },
     availability: () => ({ status: "available", billing: "subscription" }),
-    async execute(request) {
-      syntheticExecutions++;
-      if (
-        request.query === "fallback diagnostics" ||
-        request.query === "fanout partial" ||
-        request.query === "total failure diagnostics"
-      )
-        throw new SearchError("transient", `Synthetic primary failed for ${request.query}`);
-      return {
-        answer: "",
-        results: [
-          {
-            title: "Synthetic hours",
-            url: "https://example.test/hours",
-            snippet: "Opens at 09:00",
-          },
-        ],
-        references: [{ id: `native-synthetic-${syntheticExecutions}`, kind: "page" }],
-      };
+    execute(request) {
+      return settle(() => {
+        syntheticExecutions++;
+        if (
+          request.query === "fallback diagnostics" ||
+          request.query === "fanout partial" ||
+          request.query === "total failure diagnostics"
+        )
+          throw new SearchError("transient", `Synthetic primary failed for ${request.query}`);
+        return {
+          answer: "",
+          results: [
+            {
+              title: "Synthetic hours",
+              url: "https://example.test/hours",
+              snippet: "Opens at 09:00",
+            },
+          ],
+          references: [{ id: `native-synthetic-${syntheticExecutions}`, kind: "page" }],
+        };
+      });
     },
-  });
-  registerSearchAdapter(scope, {
+  };
+}
+
+function syntheticSecondaryAdapter(): SearchAdapter {
+  return {
     id: "fixture.synthetic-secondary",
     family: "synthetic",
     transport: "fixture-synthetic-secondary",
     priority: 20,
     capabilities: { actions: ["search"], constraints: {} },
     availability: () => ({ status: "available", billing: "subscription" }),
-    async execute(request) {
-      if (request.query === "fanout partial" || request.query === "total failure diagnostics")
-        throw new SearchError("transient", `Synthetic secondary failed for ${request.query}`);
-      return {
-        answer: "Fallback answer",
-        results: [
-          {
-            title: "Fallback source",
-            url: "https://example.test/fallback",
-            snippet: "Fallback snippet",
-          },
-        ],
-        warnings: ["Capability warning from fallback transport"],
-      };
+    execute(request) {
+      return settle(() => {
+        if (request.query === "fanout partial" || request.query === "total failure diagnostics")
+          throw new SearchError("transient", `Synthetic secondary failed for ${request.query}`);
+        return {
+          answer: "Fallback answer",
+          results: [
+            {
+              title: "Fallback source",
+              url: "https://example.test/fallback",
+              snippet: "Fallback snippet",
+            },
+          ],
+          warnings: ["Capability warning from fallback transport"],
+        };
+      });
     },
-  });
-  registerSearchAdapter(scope, {
+  };
+}
+
+function syntheticApiAdapter(): SearchAdapter {
+  return {
     id: "fixture.synthetic-api",
     family: "synthetic",
     transport: "fixture-synthetic-api",
     priority: 30,
     capabilities: { actions: ["search"], constraints: {} },
     availability: () => ({ status: "available", billing: "api" }),
-    async execute() {
-      throw new Error("Billed API fixture must remain disabled");
+    execute() {
+      return settle(() => {
+        throw new Error("Billed API fixture must remain disabled");
+      });
     },
-  });
-  registerSearchAdapter(scope, {
+  };
+}
+
+function braveFixtureAdapter(): SearchAdapter {
+  return {
     id: "fixture.brave",
     family: "brave",
     transport: "fixture-brave",
@@ -143,24 +165,29 @@ const fakeAdapters: ExtensionFactory = (pi) => {
       constraints: allConstraints,
     },
     availability: () => ({ status: "available", billing: "free" }),
-    async execute(request: SearchRequest, context: SearchAdapterContext) {
-      braveRequests.push(structuredClone(request));
-      braveNativeReferences.push(context.reference?.id);
-      const action = request.action ?? (request.imageQuery ? "image" : "search");
-      return {
-        answer: `Brave ${action}`,
-        results: [
-          {
-            title: `Brave ${action}`,
-            url: `https://example.test/${action}`,
-            snippet: `Fixture ${action}`,
-          },
-        ],
-        references: [{ id: `native-${action}-${braveRequests.length}`, kind: "page" }],
-      };
+    execute(request: SearchRequest, context: SearchAdapterContext) {
+      return settle(() => {
+        braveRequests.push(structuredClone(request));
+        braveNativeReferences.push(context.reference?.id);
+        const action = request.action ?? (request.imageQuery ? "image" : "search");
+        return {
+          answer: `Brave ${action}`,
+          results: [
+            {
+              title: `Brave ${action}`,
+              url: `https://example.test/${action}`,
+              snippet: `Fixture ${action}`,
+            },
+          ],
+          references: [{ id: `native-${action}-${braveRequests.length}`, kind: "page" }],
+        };
+      });
     },
-  });
-  registerSearchAdapter(scope, {
+  };
+}
+
+function openAIFixtureAdapter(): SearchAdapter {
+  return {
     id: "fixture.openai",
     family: "openai",
     transport: "fixture-openai",
@@ -170,10 +197,21 @@ const fakeAdapters: ExtensionFactory = (pi) => {
       openAIAvailabilityChecks++;
       return { status: "available", billing: "api" };
     },
-    async execute() {
-      throw new Error("OpenAI fixture must not execute");
+    execute() {
+      return settle(() => {
+        throw new Error("OpenAI fixture must not execute");
+      });
     },
-  });
+  };
+}
+
+const fakeAdapters: ExtensionFactory = (pi) => {
+  const scope = getSearchScope(pi.events);
+  registerSearchAdapter(scope, syntheticPrimaryAdapter());
+  registerSearchAdapter(scope, syntheticSecondaryAdapter());
+  registerSearchAdapter(scope, syntheticApiAdapter());
+  registerSearchAdapter(scope, braveFixtureAdapter());
+  registerSearchAdapter(scope, openAIFixtureAdapter());
 };
 
 const legacySearch: ExtensionFactory = (pi) => {
@@ -183,8 +221,10 @@ const legacySearch: ExtensionFactory = (pi) => {
     label: "Legacy search",
     description: "Legacy search fixture",
     parameters: hostParams(obj({ query: opt(str()) }, { open: true })),
-    async execute() {
-      return { content: [{ type: "text", text: "legacy" }], details: {} };
+    execute() {
+      return settle(() => {
+        return { content: [{ type: "text", text: "legacy" }], details: {} };
+      });
     },
   });
 };
@@ -242,6 +282,52 @@ function conversationModel(): Model<Api> {
   };
 }
 
+function fixtureContextActions(model: Model<Api>): ExtensionContextActions {
+  return {
+    getModel: () => model,
+    getScopedModels: () => [],
+    isIdle: () => true,
+    isProjectTrusted: () => true,
+    getSignal: () => undefined,
+    abort: () => undefined,
+    hasPendingMessages: () => false,
+    shutdown: () => undefined,
+    getContextUsage: () => undefined,
+    compact: () => undefined,
+    getSystemPrompt: () => "fixture",
+  };
+}
+
+function seedLegacySearchResult(manager: SessionManager): void {
+  manager.appendCustomEntry("web-search-results", {
+    id: "legacy-result",
+    type: "search",
+    timestamp: Date.now(),
+    queries: [
+      {
+        query: "legacy query",
+        answer: "Legacy answer",
+        results: [
+          {
+            title: "Legacy source",
+            url: "https://example.test/legacy",
+            snippet: "Legacy snippet",
+          },
+        ],
+        error: null,
+      },
+    ],
+  });
+}
+
+const localOnlyFetch: typeof fetch = async (input, init) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"))
+    return originalFetch(input, init);
+  externalFetchAttempts++;
+  throw new Error(`Unexpected external network request: ${url}`);
+};
+
 before(async () => {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-canonical-host-"));
   const loaderAgentDir = join(root, "agent");
@@ -271,25 +357,7 @@ before(async () => {
     refreshOnCreate: false,
   });
   const manager = SessionManager.inMemory(root, { id: "canonical-boundary-session" });
-  manager.appendCustomEntry("web-search-results", {
-    id: "legacy-result",
-    type: "search",
-    timestamp: Date.now(),
-    queries: [
-      {
-        query: "legacy query",
-        answer: "Legacy answer",
-        results: [
-          {
-            title: "Legacy source",
-            url: "https://example.test/legacy",
-            snippet: "Legacy snippet",
-          },
-        ],
-        error: null,
-      },
-    ],
-  });
+  seedLegacySearchResult(manager);
   const runner = new ExtensionRunner(
     loaded.extensions,
     loaded.runtime,
@@ -304,7 +372,7 @@ before(async () => {
       followUps.push(message);
     },
     sendUserMessage: () => undefined,
-    appendEntry: <Value>(customType: string, data?: Value) =>
+    appendEntry: (customType: string, data?: RuntimeValue) =>
       manager.appendCustomEntry(customType, data),
     appendUsage: ({ kind, provider, model, usage, note }) => {
       manager.appendUsage(kind, provider, model, usage, note);
@@ -320,37 +388,18 @@ before(async () => {
     },
     refreshTools: () => undefined,
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => settle(() => true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => undefined,
   } satisfies ExtensionActions;
-  const model = conversationModel();
-  const contextActions = {
-    getModel: () => model,
-    getScopedModels: () => [],
-    isIdle: () => true,
-    isProjectTrusted: () => true,
-    getSignal: () => undefined,
-    abort: () => undefined,
-    hasPendingMessages: () => false,
-    shutdown: () => undefined,
-    getContextUsage: () => undefined,
-    compact: () => undefined,
-    getSystemPrompt: () => "fixture",
-  } satisfies ExtensionContextActions;
+  const contextActions = fixtureContextActions(conversationModel());
   runner.bindCore(actions, contextActions);
   activeTools = runner.getAllRegisteredTools().map(({ definition }) => definition.name);
   await runner.emit({ type: "session_start", reason: "startup" });
   const tool = runner.getToolDefinition("web_search");
   assert.ok(tool);
   host = { runner, tool, followUps };
-  globalThis.fetch = async (input, init) => {
-    const url = input instanceof Request ? input.url : String(input);
-    if (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"))
-      return originalFetch(input, init);
-    externalFetchAttempts++;
-    throw new Error(`Unexpected external network request: ${url}`);
-  };
+  globalThis.fetch = localOnlyFetch;
 });
 
 after(async () => {
@@ -371,13 +420,13 @@ async function execute(
   return host.tool.execute(toolCallId, parameters, undefined, onUpdate, {
     ...context,
     tools: context.tools,
-    executeTool: context.executeTool,
+    executeTool: context.executeTool.bind(context),
     hasUI: true,
   });
 }
 
 function visibleReference(result: AgentToolResult<unknown>): string {
-  const match = JSON.stringify(result).match(/Reference \(page\): ([^ ]+) \[/);
+  const match = /Reference \(page\): ([^ ]+) \[/.exec(JSON.stringify(result));
   assert.ok(match?.[1], "owned reference must be visible in tool content");
   return match[1];
 }
@@ -401,8 +450,8 @@ test("disabled web-access frontend leaves legacy search available", async () => 
   const eventBus = createEventBus();
   try {
     await writeFile(
-      join(agentDir, "web-search.json"),
-      JSON.stringify({ webSearch: { enabled: false } }),
+      join(agentDir, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: { webSearch: { enabled: false } } } }),
       "utf8",
     );
     const loader = new DefaultResourceLoader({
@@ -428,7 +477,11 @@ test("disabled web-access frontend leaves legacy search available", async () => 
     assert.ok(!tools.includes("web_search"));
     assert.ok(tools.includes("legacy_search"));
   } finally {
-    await writeFile(join(agentDir, "web-search.json"), JSON.stringify(enabledConfig), "utf8");
+    await writeFile(
+      join(agentDir, "settings.json"),
+      JSON.stringify({ chocoPi: { webSearch: enabledConfig } }),
+      "utf8",
+    );
     await loadWebSearchConfig({ fresh: true });
     await rm(root, { recursive: true, force: true });
   }
@@ -593,7 +646,7 @@ test("browser curator commands are removed and summarized web_search stores raw 
     summary: true,
   });
   const textContent = summarized.content.find((part) => part.type === "text")?.text ?? "";
-  const idMatch = textContent.match(/\[response_id: ([^\]]+)\]/);
+  const idMatch = /\[response_id: ([^\]]+)\]/.exec(textContent);
   assert.ok(idMatch?.[1], "summarized output must include response_id footer");
   assert.match(textContent, /get_search_content/);
 
@@ -630,7 +683,7 @@ test("result-only snippets remain visible in tool output and stored retrieval", 
   const result = await execute({ query: "opening hours", summary: false });
   const serialized = JSON.stringify(result);
   assert.match(serialized, /Opens at 09:00/);
-  const id = serialized.match(/"searchId":"([^"]+)"/)?.[1];
+  const id = /"searchId":"([^"]+)"/.exec(serialized)?.[1];
   assert.ok(id);
   const retrieval = host.runner.getToolDefinition("get_search_content");
   assert.ok(retrieval);
@@ -696,7 +749,7 @@ const isCapabilitySchema = compile(
 test("web_search schema exposes snake_case names and capability values only", () => {
   const tool = host.runner.getToolDefinition("web_search");
   assert.ok(tool);
-  const schema = JSON.parse(JSON.stringify(tool.parameters));
+  const schema = parseJsonValue(JSON.stringify(tool.parameters));
   assert.ok(isSchemaWithProperties(schema));
   const names = Object.keys(schema.properties);
   for (const name of [

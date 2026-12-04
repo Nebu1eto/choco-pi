@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
-  ExtensionAPI,
-  ExtensionContext,
   SessionEntry,
   SessionShutdownEvent,
   SessionStartEvent,
@@ -11,13 +9,7 @@ import type {
 import { createGoalRuntimeController } from "../src/goal-runtime-controller.ts";
 import { createGoal, setEntry, updateGoalStatus } from "../src/state.ts";
 import { CUSTOM_ENTRY_TYPE, type ThreadGoal } from "../src/types.ts";
-
-type RuntimeValue = {} | null | undefined;
-
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
+import { createHostFixtures, makeExtensionApi } from "./helpers/host-fixtures.ts";
 
 function pausedGoal(): ThreadGoal {
   const created = createGoal(null, "Ship the feature");
@@ -41,25 +33,26 @@ function branchWith(goal: ThreadGoal): SessionEntry[] {
 }
 
 function fixture() {
+  const host = createHostFixtures();
   const entries: string[] = [];
-  const messages: string[] = [];
-  const pi = {
-    appendEntry<Entry>(customType: string, data?: Entry): void {
+  const messages: unknown[] = [];
+  const pi = makeExtensionApi({
+    appendEntry: (customType, data) => {
       entries.push(`${customType}:${JSON.stringify(data)}`);
     },
     events: { emit: () => {}, on: () => () => {} },
     sendMessage: () => {},
-    sendUserMessage: (text: string) => {
+    sendUserMessage: (text) => {
       messages.push(text);
     },
-  };
-  const controller = createGoalRuntimeController(hostFixture<ExtensionAPI>(pi));
+  });
+  const controller = createGoalRuntimeController(pi);
   let answer: (value: boolean) => void = () => {};
   let asked = false;
   const goal = pausedGoal();
-  const ctx = hostFixture<ExtensionContext>({
+  const ctx = host.makeContext({
     hasUI: true,
-    ui: {
+    ui: host.makeUi({
       setStatus: () => {},
       notify: () => {},
       confirm: () =>
@@ -67,16 +60,17 @@ function fixture() {
           asked = true;
           answer = resolve;
         }),
-    },
-    sessionManager: { getSessionId: () => "session-old", getBranch: () => branchWith(goal) },
+    }),
+    sessionManager: host.makeSessionManager({
+      getSessionId: () => "session-old",
+      getBranch: () => branchWith(goal),
+    }),
     isIdle: () => true,
     hasPendingMessages: () => false,
     getContextUsage: () => undefined,
   });
-  // SAFETY: The handlers read only the start reason and ignore shutdown event fields.
-  const resume = { type: "session_start", reason: "resume" } as SessionStartEvent;
-  // SAFETY: The shutdown handler ignores its event fields.
-  const shutdownEvent = { type: "session_shutdown" } as SessionShutdownEvent;
+  const resume: SessionStartEvent = { type: "session_start", reason: "resume" };
+  const shutdownEvent: SessionShutdownEvent = { type: "session_shutdown", reason: "quit" };
   return {
     controller,
     ctx,
@@ -85,7 +79,9 @@ function fixture() {
     start: () => controller.onSessionStart(resume, ctx),
     shutdown: () => controller.onSessionShutdown(shutdownEvent, ctx),
     asked: () => asked,
-    answer: (value: boolean) => answer(value),
+    answer: (value: boolean) => {
+      answer(value);
+    },
   };
 }
 

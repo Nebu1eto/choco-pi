@@ -55,7 +55,9 @@ class PaneBody implements Component, Focusable {
         }, false);
         if (!pressed) return TAKEN_PRESS;
         this.selecting = true;
-        this.surface.contain(() => this.requestFocus(), undefined);
+        this.surface.contain(() => {
+          this.requestFocus();
+        }, undefined);
         return { handled: true, capture: true, render: true };
       }
       case "drag": {
@@ -72,9 +74,13 @@ class PaneBody implements Component, Focusable {
         this.selecting = false;
         return { handled: true };
       case "click":
-        this.surface.contain(() => this.requestFocus(), undefined);
+        this.surface.contain(() => {
+          this.requestFocus();
+        }, undefined);
         if (event.button === "left") this.surface.pointer({ kind: "click", row: event.y });
         return { handled: true, render: true };
+      case "move":
+      case "wheel":
       default:
         return undefined;
     }
@@ -101,7 +107,9 @@ class PaneHeader implements Component {
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (event.type === "press" && event.button === "left") return TAKEN_PRESS;
     if (event.type !== "click") return undefined;
-    this.surface.contain(() => this.body.requestFocus(), undefined);
+    this.surface.contain(() => {
+      this.body.requestFocus();
+    }, undefined);
     return { handled: true, render: true };
   }
 
@@ -202,141 +210,194 @@ type Mounted = {
   appliedWidth: number;
 };
 
+function fitsPaneViewport(viewport: { width: number }): boolean {
+  return canHostPane(viewport.width);
+}
+
+class DockHost implements PaneHost {
+  readonly kind = "dock";
+  private mounted: Mounted | undefined;
+  private focusBefore: Component | null = null;
+  private relayoutQueued = false;
+  private readonly tui: PaneTui;
+  private readonly callbacks: HostCallbacks;
+  private readonly surface: GuardedSurface;
+  private readonly body: PaneBody;
+  private readonly scroll: ScrollView;
+  private readonly paneBox: VStack;
+  private readonly border: BorderHandle;
+
+  constructor(tui: PaneTui, view: PaneSurface, callbacks: HostCallbacks) {
+    this.tui = tui;
+    this.callbacks = callbacks;
+    const surface = guardSurface(view, callbacks);
+    this.surface = surface;
+    this.body = new PaneBody(
+      surface,
+      () => {
+        this.focus();
+      },
+      () => ({ top: this.scroll.scrollTop, height: this.scroll.viewportHeight }),
+    );
+    const header = new PaneHeader(surface, this.body);
+    this.scroll = new ScrollView(this.body, {
+      follow: "none",
+      overscroll: "contain",
+      scrollbar: "auto",
+    });
+    this.paneBox = new VStack([
+      { component: header, basis: "auto", grow: 0, shrink: 0 },
+      { component: this.scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+    ]);
+    this.border = new BorderHandle(
+      () => surface.contain(() => tui.terminal.rows, 1),
+      (screenX) =>
+        surface.contain(() => {
+          callbacks.resizeTo(widthFromBorderColumn(tui.terminal.columns, screenX));
+        }, undefined),
+      () =>
+        surface.contain(() => {
+          this.queueRelayout();
+        }, undefined),
+    );
+    this.attachScroller();
+  }
+
+  private attachScroller(): void {
+    const { scroll } = this;
+    this.surface.attachScroller({
+      top: () => scroll.scrollTop,
+      viewportHeight: () => scroll.viewportHeight,
+      scrollTo: (top) => {
+        scroll.scrollTo(top);
+      },
+      scrollBy: (lines) => {
+        scroll.scrollBy(lines);
+      },
+    });
+  }
+
+  private queueRelayout(): void {
+    const { mounted } = this;
+    if (!mounted || this.relayoutQueued || mounted.appliedWidth === this.callbacks.width()) return;
+    this.relayoutQueued = true;
+    queueMicrotask(() => {
+      this.relayoutQueued = false;
+      if (!this.mounted) return;
+      const target = this.mounted;
+      this.surface.contain(() => {
+        this.layoutRow(target, this.callbacks.width());
+        this.tui.requestRender();
+      }, undefined);
+    });
+  }
+
+  private layoutRow(target: Mounted, width: number): void {
+    target.appliedWidth = width;
+    target.row.clear();
+    target.row.addChild(target.layout.transcript, { basis: 0, grow: 1, shrink: 1, minSize: 1 });
+    target.row.addChild(this.border, {
+      basis: BORDER_WIDTH,
+      grow: 0,
+      shrink: 0,
+      visible: fitsPaneViewport,
+    });
+    target.row.addChild(this.paneBox, {
+      basis: width,
+      grow: 0,
+      shrink: 0,
+      visible: fitsPaneViewport,
+    });
+  }
+
+  private createRow(): PaneRow {
+    const { surface, callbacks } = this;
+    return new PaneRow(
+      (width) =>
+        surface.contain(
+          () => (canHostPane(width) ? width - callbacks.width() - BORDER_WIDTH : width),
+          width,
+        ),
+      () =>
+        surface.contain(() => {
+          if (this.isFocused()) this.unfocus();
+        }, undefined),
+      () =>
+        surface.contain(() => {
+          this.focus();
+        }, undefined),
+      (lines) =>
+        surface.contain(() => {
+          this.scroll.scrollBy(lines);
+        }, undefined),
+    );
+  }
+
+  readonly install = (): boolean => {
+    if (this.mounted) return true;
+    if (this.tui.mode !== "fullscreen") return false;
+    const layout = inspectHostRoot(readLayoutRoot(this.tui));
+    if (!layout) return false;
+    const target: Mounted = { layout, row: this.createRow(), appliedWidth: 0 };
+    this.layoutRow(target, this.callbacks.width());
+    const [transcriptEntry, dockEntry] = layout.entries;
+    restoreEntries(layout.root, [{ ...transcriptEntry, component: target.row }, dockEntry]);
+    this.mounted = target;
+    this.tui.requestRender();
+    return true;
+  };
+
+  readonly uninstall = (): void => {
+    if (!this.mounted) return;
+    const target = this.mounted;
+    this.unfocus();
+    this.mounted = undefined;
+    if (target.layout.root.children[0] === target.row) {
+      restoreEntries(target.layout.root, target.layout.entries);
+    }
+    target.row.clear();
+    this.border.dragging = false;
+    this.body.selecting = false;
+    this.tui.requestRender();
+  };
+
+  readonly setWidth = (width: number): void => {
+    if (!this.mounted || this.mounted.appliedWidth === width) return;
+    this.layoutRow(this.mounted, width);
+    this.tui.requestRender();
+  };
+
+  readonly focus = (): void => {
+    if (!this.mounted) return;
+    const current = this.tui.getFocusedComponent();
+    if (current !== this.body) this.focusBefore = current;
+    this.tui.setFocus(this.body);
+    this.tui.requestRender();
+  };
+
+  readonly unfocus = (): void => {
+    if (this.tui.getFocusedComponent() === this.body) this.tui.setFocus(this.focusBefore);
+    this.focusBefore = null;
+    this.tui.requestRender();
+  };
+
+  readonly isFocused = (): boolean =>
+    this.mounted !== undefined && this.tui.getFocusedComponent() === this.body;
+
+  readonly requestRender = (): void => {
+    this.tui.requestRender();
+  };
+}
+
+function restoreEntries(root: VStack, entries: readonly StackEntry[]): void {
+  root.clear();
+  for (const entry of entries) root.addChild(entry.component, entry);
+}
+
 export function createDockHost(
   tui: PaneTui,
   view: PaneSurface,
   callbacks: HostCallbacks,
 ): PaneHost {
-  let mounted: Mounted | undefined;
-  let focusBefore: Component | null = null;
-  let relayoutQueued = false;
-  const surface = guardSurface(view, callbacks);
-
-  const body = new PaneBody(
-    surface,
-    () => host.focus(),
-    () => ({ top: scroll.scrollTop, height: scroll.viewportHeight }),
-  );
-  const header = new PaneHeader(surface, body);
-  const scroll = new ScrollView(body, { follow: "none", overscroll: "contain", scrollbar: "auto" });
-  const paneBox = new VStack([
-    { component: header, basis: "auto", grow: 0, shrink: 0 },
-    { component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-  ]);
-  const border = new BorderHandle(
-    () => surface.contain(() => tui.terminal.rows, 1),
-    (screenX) =>
-      surface.contain(
-        () => callbacks.resizeTo(widthFromBorderColumn(tui.terminal.columns, screenX)),
-        undefined,
-      ),
-    () =>
-      surface.contain(() => {
-        if (!mounted || relayoutQueued || mounted.appliedWidth === callbacks.width()) return;
-        relayoutQueued = true;
-        queueMicrotask(() => {
-          relayoutQueued = false;
-          if (!mounted) return;
-          const target = mounted;
-          surface.contain(() => {
-            layoutRow(target, callbacks.width());
-            tui.requestRender();
-          }, undefined);
-        });
-      }, undefined),
-  );
-
-  surface.attachScroller({
-    top: () => scroll.scrollTop,
-    viewportHeight: () => scroll.viewportHeight,
-    scrollTo: (top) => scroll.scrollTo(top),
-    scrollBy: (lines) => {
-      scroll.scrollBy(lines);
-    },
-  });
-
-  const fits = (viewport: { width: number }) => canHostPane(viewport.width);
-
-  function layoutRow(target: Mounted, width: number): void {
-    target.appliedWidth = width;
-    target.row.clear();
-    target.row.addChild(target.layout.transcript, { basis: 0, grow: 1, shrink: 1, minSize: 1 });
-    target.row.addChild(border, { basis: BORDER_WIDTH, grow: 0, shrink: 0, visible: fits });
-    target.row.addChild(paneBox, { basis: width, grow: 0, shrink: 0, visible: fits });
-  }
-
-  function restoreEntries(root: VStack, entries: readonly StackEntry[]): void {
-    root.clear();
-    for (const entry of entries) root.addChild(entry.component, entry);
-  }
-
-  const host: PaneHost = {
-    kind: "dock",
-    install() {
-      if (mounted) return true;
-      if (tui.mode !== "fullscreen") return false;
-      const layout = inspectHostRoot(readLayoutRoot(tui));
-      if (!layout) return false;
-      const row = new PaneRow(
-        (width) =>
-          surface.contain(
-            () => (canHostPane(width) ? width - callbacks.width() - BORDER_WIDTH : width),
-            width,
-          ),
-        () =>
-          surface.contain(() => {
-            if (host.isFocused()) host.unfocus();
-          }, undefined),
-        () => surface.contain(() => host.focus(), undefined),
-        (lines) =>
-          surface.contain(() => {
-            scroll.scrollBy(lines);
-          }, undefined),
-      );
-      const target: Mounted = { layout, row, appliedWidth: 0 };
-      layoutRow(target, callbacks.width());
-      const [transcriptEntry, dockEntry] = layout.entries;
-      restoreEntries(layout.root, [{ ...transcriptEntry, component: target.row }, dockEntry]);
-      mounted = target;
-      tui.requestRender();
-      return true;
-    },
-    uninstall() {
-      if (!mounted) return;
-      const target = mounted;
-      host.unfocus();
-      mounted = undefined;
-      if (target.layout.root.children[0] === target.row) {
-        restoreEntries(target.layout.root, target.layout.entries);
-      }
-      target.row.clear();
-      border.dragging = false;
-      body.selecting = false;
-      tui.requestRender();
-    },
-    setWidth(width) {
-      if (!mounted || mounted.appliedWidth === width) return;
-      layoutRow(mounted, width);
-      tui.requestRender();
-    },
-    focus() {
-      if (!mounted) return;
-      const current = tui.getFocusedComponent();
-      if (current !== body) focusBefore = current;
-      tui.setFocus(body);
-      tui.requestRender();
-    },
-    unfocus() {
-      if (tui.getFocusedComponent() === body) tui.setFocus(focusBefore);
-      focusBefore = null;
-      tui.requestRender();
-    },
-    isFocused() {
-      return mounted !== undefined && tui.getFocusedComponent() === body;
-    },
-    requestRender() {
-      tui.requestRender();
-    },
-  };
-  return host;
+  return new DockHost(tui, view, callbacks);
 }

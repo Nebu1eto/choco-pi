@@ -1,9 +1,11 @@
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { writeGlobalSlot } from "../global-slots.ts";
 import {
   isFunction,
+  isRuntimeRecord,
   isNumber,
-  isObject,
+  isRuntimeMap,
   isString,
-  reinterpretHostValue,
   type RuntimeValue,
 } from "../runtime-values.ts";
 import type { UsageProviderAdapter } from "./types.ts";
@@ -11,31 +13,28 @@ import type { UsageProviderAdapter } from "./types.ts";
 export const USAGE_PROVIDER_REGISTRY_SYMBOL = Symbol.for("choco-pi:usage-providers/v1");
 
 function isUsageProviderAdapter(value: RuntimeValue): value is UsageProviderAdapter {
-  if (!isObject(value) || value === null) return false;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(value);
   return (
-    isString(record.id) &&
-    isString(record.displayName) &&
-    isNumber(record.order) &&
-    isFunction(record.readUsage)
+    isRuntimeRecord(value) &&
+    isString(value.id) &&
+    isString(value.displayName) &&
+    isNumber(value.order) &&
+    isFunction(value.readUsage)
   );
 }
 
 function isUsageProviderMap(value: RuntimeValue): value is Map<string, UsageProviderAdapter> {
-  if (!(value instanceof Map)) return false;
-  const entries = reinterpretHostValue<Map<RuntimeValue, RuntimeValue>>(value);
-  for (const [id, adapter] of entries) {
+  if (!isRuntimeMap(value)) return false;
+  for (const [id, adapter] of value) {
     if (!isString(id) || !isUsageProviderAdapter(adapter)) return false;
   }
   return true;
 }
 
 function getRegistryMap(): Map<string, UsageProviderAdapter> {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const existing = slots[USAGE_PROVIDER_REGISTRY_SYMBOL];
+  const existing = readGlobalSlot(USAGE_PROVIDER_REGISTRY_SYMBOL);
   if (existing === undefined) {
     const map = new Map<string, UsageProviderAdapter>();
-    slots[USAGE_PROVIDER_REGISTRY_SYMBOL] = map;
+    writeGlobalSlot(USAGE_PROVIDER_REGISTRY_SYMBOL, map);
     return map;
   }
   if (!isUsageProviderMap(existing)) {
@@ -43,7 +42,7 @@ function getRegistryMap(): Map<string, UsageProviderAdapter> {
       "Usage provider registry slot must be a Map<string, UsageProviderAdapter>.",
     );
   }
-  return reinterpretHostValue<Map<string, UsageProviderAdapter>>(existing);
+  return existing;
 }
 
 export function registerUsageProvider(adapter: UsageProviderAdapter): () => void {

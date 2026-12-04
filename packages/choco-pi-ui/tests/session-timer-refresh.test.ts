@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 type ZentuiModule = {
   createSessionTimerTick: (options: {
@@ -12,9 +13,14 @@ type ZentuiModule = {
   }) => () => void;
 };
 
+function isZentuiModule(module: ZentuiModuleRecord): module is ZentuiModuleRecord & ZentuiModule {
+  return exportsFunctions(module, ["createSessionTimerTick"]);
+}
+
 async function loadZentui(): Promise<ZentuiModule> {
-  // SAFETY: `session-timer.js` is compiled from session-timer.ts and exports
-  return (await loadZentuiModule("session-timer.js")) as ZentuiModule;
+  const module = await loadZentuiModule("session-timer.js");
+  assert.ok(isZentuiModule(module), "session-timer.js exports createSessionTimerTick");
+  return module;
 }
 
 test(

@@ -4,7 +4,7 @@ import {
   isBoolean,
   isNonNegativeInteger,
   isOptional,
-  isRecord,
+  isRuntimeRecord,
   readProperty,
 } from "./guards.ts";
 import { isCodexTransportContext, isResponsesContext } from "@choco-pi/shared/codex-model";
@@ -42,7 +42,7 @@ function isChildSessionRegistry<Value>(value: Value): value is Value & ChildSess
 export function isChildSession(sessionId: string): boolean {
   const entry: unknown = Object.getOwnPropertyDescriptor(globalThis, SUBAGENTS_MANAGER_KEY)?.value;
   if (!isChildSessionRegistry(entry)) return false;
-  return entry.isChildSessionId(sessionId) === true;
+  return entry.isChildSessionId(sessionId);
 }
 
 export const CODEX_ELIGIBILITY_SLOT: unique symbol = Symbol.for(
@@ -67,7 +67,7 @@ export interface CodexEligibility {
 
 function isCodexEligibility<T>(value: T): value is T & CodexEligibility {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     readProperty(value, "version") === 1 &&
     isNonNegativeInteger(readProperty(value, "revision")) &&
     isOptional(readProperty(value, "published"), isBoolean) &&
@@ -117,7 +117,7 @@ function codexOwns(
 
 export function resolveOwner(
   ctx: Pick<ExtensionContext, "model">,
-  snapshot?: CodexCompactionSnapshot | undefined,
+  snapshot?: CodexCompactionSnapshot,
   options: OwnerOptions = {},
 ): CompactionOwner {
   const model = ctx.model;

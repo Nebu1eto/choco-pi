@@ -22,10 +22,10 @@ export async function createTestExtensionContext(
 ): Promise<ExtensionContext> {
   const runtime = await ModelRuntime.create({
     credentials: {
-      read: async () => undefined,
-      list: async () => [],
-      modify: async () => undefined,
-      delete: async () => undefined,
+      read: () => Promise.resolve(undefined),
+      list: () => Promise.resolve([]),
+      modify: () => Promise.resolve(undefined),
+      delete: () => Promise.resolve(undefined),
     },
     modelsPath: null,
     allowModelNetwork: false,
@@ -43,8 +43,8 @@ export async function createTestExtensionContext(
     runner.setUIContext(
       {
         ...base,
-        select: ui.select ?? base.select,
-        notify: ui.notify ?? base.notify,
+        select: ui.select ?? base.select.bind(base),
+        notify: ui.notify ?? base.notify.bind(base),
       },
       ui.mode ?? "tui",
     );

@@ -95,7 +95,7 @@ function createController(): ControllerFixture {
     setRememberAgents: (value) => calls.push(`rememberAgents:${value}`),
     getWidgetMode: () => state.widgetMode,
     setWidgetMode: (value) => calls.push(`widget:${value}`),
-    notifyApplied: (message) => calls.push(`applied:${message}`),
+    notifyApplied: (setting, message) => calls.push(`applied:${setting}:${message}`),
     notifyInfo: (message) => calls.push(`info:${message}`),
   };
   return { controller, calls };
@@ -159,16 +159,19 @@ test("shared apply plumbing invokes live setters and the persistence callback", 
   applySubagentSetting("maxSubagentDepth", "16", controller);
   applySubagentSetting("fleetView", "off", controller);
   applySubagentSetting("schedulingEnabled", "off", controller);
+  applySubagentSetting("joinMode", "group", controller);
 
   assert.deepEqual(calls, [
     "maxConcurrent:0",
-    "applied:Max concurrency set to unlimited",
+    "applied:maxConcurrent:Max concurrency set to unlimited",
     "maxSubagentDepth:16",
-    "applied:Nested depth set to 16. Applies to agents started from now on.",
+    "applied:maxSubagentDepth:Nested depth set to 16. Applies to agents started from now on.",
     "fleetView:false",
-    "applied:Fleet view disabled",
+    "applied:fleetView:Fleet view disabled",
     "scheduling:false",
     "scheduler:stop",
-    "applied:Scheduling disabled. Tool spec change takes effect on next pi session.",
+    "applied:schedulingEnabled:Scheduling disabled. Tool spec change takes effect on next pi session.",
+    "joinMode:group",
+    "applied:defaultJoinMode:Default join mode set to group",
   ]);
 });

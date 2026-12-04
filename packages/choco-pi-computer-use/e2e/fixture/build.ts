@@ -51,9 +51,10 @@ async function run(file: string, args: string[]): Promise<void> {
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
     child.once("error", reject);
-    child.once("close", (code) =>
-      code === 0 ? resolve() : reject(new Error(`${file} exited ${code}: ${output.trim()}`)),
-    );
+    child.once("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${file} exited ${code}: ${output.trim()}`));
+    });
   });
 }
 

@@ -1,3 +1,4 @@
+import "./helpers/hermetic-agent-dir.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { access, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -21,6 +22,7 @@ import {
   type RegisteredTool,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { testModel } from "./helpers/host-fixtures.ts";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../packages/choco-pi-codex/src/adapter/activation/config.ts";
 import { resolveCodexRuntimePlan } from "../packages/choco-pi-codex/src/adapter/activation/runtime-plan.ts";
 import {
@@ -37,6 +39,8 @@ import {
 } from "../packages/choco-pi-codex/src/extension/search-adapter.ts";
 import { registerCodexTools } from "../packages/choco-pi-codex/src/extension/tools.ts";
 import { syncAdapter } from "../packages/choco-pi-codex/src/adapter/activation/activation.ts";
+import { jsonObjectOf } from "@choco-pi/shared/json";
+import { parseJsonRecord } from "./helpers/runtime-load.ts";
 import type { AdapterState } from "../packages/choco-pi-codex/src/adapter/activation/state.ts";
 import { createCodexTurnState } from "../packages/choco-pi-codex/src/providers/openai-codex/turn-state.ts";
 import { createCodexExtensionRuntime } from "../packages/choco-pi-codex/src/extension/runtime.ts";
@@ -129,7 +133,7 @@ test("Code Mode compacts long tool usages to their parameter signatures", () => 
       usage: longApplyPatchUsage,
       deferLoading: false,
       kind: "freeform",
-      invoke: async () => undefined,
+      invoke: () => Promise.resolve(undefined),
     },
     {
       name: "exec_command",
@@ -137,14 +141,14 @@ test("Code Mode compacts long tool usages to their parameter signatures", () => 
         "await tools.exec_command({ cmd: string, workdir?: string, shell?: string, tty?: boolean, yield_time_ms?: number, max_output_tokens?: number, login?: boolean }) // returns { output: string, session_id?: number, exit_code?: number }",
       deferLoading: false,
       kind: "freeform",
-      invoke: async () => undefined,
+      invoke: () => Promise.resolve(undefined),
     },
     {
       name: "web__run",
       usage: longWebRunUsage,
       deferLoading: false,
       kind: "freeform",
-      invoke: async () => undefined,
+      invoke: () => Promise.resolve(undefined),
     },
     {
       name: "write_stdin",
@@ -152,7 +156,7 @@ test("Code Mode compacts long tool usages to their parameter signatures", () => 
         "await tools.write_stdin({ session_id: number, chars: string, yield_time_ms?: number, max_output_tokens?: number })",
       deferLoading: false,
       kind: "freeform",
-      invoke: async () => undefined,
+      invoke: () => Promise.resolve(undefined),
     },
     {
       name: "custom_probe",
@@ -187,13 +191,12 @@ test("Code Mode compacts long tool usages to their parameter signatures", () => 
 test("Code Mode activates on non-OpenAI models without changing their transport", () => {
   const config = structuredClone(DEFAULT_CODEX_CONVERSION_CONFIG);
   const models = [
-    { provider: "anthropic", id: "claude-sonnet-5" },
-    { provider: "synthetic", id: "hf:moonshotai/Kimi-K3" },
+    testModel("anthropic", "claude-sonnet-5"),
+    testModel("synthetic", "hf:moonshotai/Kimi-K3"),
   ];
 
   for (const model of models) {
-    // SAFETY: Runtime planning reads only provider/id/api/baseUrl, and this case exercises the provider-agnostic path that needs only provider and id.
-    const plan = resolveCodexRuntimePlan({ model: model as never }, config);
+    const plan = resolveCodexRuntimePlan({ model }, config);
     assert.equal(plan.kind, "code", `${model.provider}/${model.id} should use Code Mode`);
     assert.ok(plan.toolNames.includes("exec"), `${model.provider}/${model.id} should expose exec`);
     assert.equal(plan.transport, "responses", "the model keeps its native provider transport");
@@ -201,13 +204,16 @@ test("Code Mode activates on non-OpenAI models without changing their transport"
 });
 
 test("the choco-pi profile keeps appended prompts and concise Code Mode results", () => {
-  const profile = JSON.parse(
+  const profile = parseJsonRecord(
     readFileSync(new URL("../profile/choco-pi-codex.json", import.meta.url), "utf8"),
   );
 
   assert.equal(profile.executionMode, "code");
-  assert.equal(profile.prompt.heavySystemPromptOverwrite, false);
-  assert.equal(profile.ui.codeModeDetails, false);
+  const prompt = jsonObjectOf(profile.prompt);
+  const ui = jsonObjectOf(profile.ui);
+  assert.ok(prompt && ui);
+  assert.equal(prompt.heavySystemPromptOverwrite, false);
+  assert.equal(ui.codeModeDetails, false);
 });
 
 function codexSearchModel(): Model<Api> {
@@ -241,16 +247,16 @@ function codexSearchRegistry(models: Model<Api>[]): CodexSearchRegistryFixture {
     },
     getAvailable: () => models,
     getAll: () => models,
-    async getApiKeyAndHeaders(
+    getApiKeyAndHeaders(
       model: Model<Api>,
     ): ReturnType<CodexToolProviderModelRegistry["getApiKeyAndHeaders"]> {
       authProviders.push(model.provider);
-      return {
+      return Promise.resolve({
         ok: true,
         apiKey: "openai-subscription-token",
         headers: { "chatgpt-account-id": "account-1" },
         baseUrl: model.baseUrl,
-      };
+      });
     },
   } satisfies CodexToolProviderModelRegistry;
   return { registry, authProviders, lookupProviders };
@@ -281,17 +287,19 @@ class FixtureModelRegistry extends ModelRegistry {
     return this.#models.find((model) => model.provider === provider && model.id === modelId);
   }
 
-  override async getApiKeyAndHeaders(
+  override getApiKeyAndHeaders(
     model: Model<Api>,
   ): ReturnType<ModelRegistry["getApiKeyAndHeaders"]> {
-    if (this.#authMode === "rejected") return { ok: false, error: "subscription rejected" };
-    if (this.#authMode === "missing") return { ok: false, error: "subscription not configured" };
-    return {
+    if (this.#authMode === "rejected")
+      return Promise.resolve({ ok: false, error: "subscription rejected" });
+    if (this.#authMode === "missing")
+      return Promise.resolve({ ok: false, error: "subscription not configured" });
+    return Promise.resolve({
       ok: true,
       apiKey: "openai-subscription-token",
       headers: { "chatgpt-account-id": "account-1" },
       baseUrl: model.baseUrl,
-    };
+    });
   }
 }
 
@@ -302,30 +310,17 @@ interface FixtureHost {
   registry: FixtureModelRegistry;
 }
 
-async function createFixtureHost(
-  t: TestContext,
-  provider: "anthropic" | "synthetic",
-  authMode: FixtureAuthMode = "available",
-): Promise<FixtureHost> {
-  const root = await mkdtemp(join(tmpdir(), "choco-pi-codex-host-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const modelRuntime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsPath: null,
-    modelsStorePath: join(root, "models-cache.json"),
-    refreshOnCreate: false,
-  });
-  const registry = new FixtureModelRegistry(modelRuntime, [codexSearchModel()], authMode);
-  const manager = SessionManager.inMemory(root);
-  const conversationModel: Model<Api> = {
+function conversationModelFor(provider: "anthropic" | "synthetic"): Model<Api> {
+  return {
     ...codexSearchModel(),
     id: provider === "anthropic" ? "claude-fable-5-1" : "hf:moonshotai/Kimi-K3",
     provider,
     api: provider === "anthropic" ? "anthropic-messages" : "openai-completions",
   };
-  let activeTools = ["read", "bash", "edit", "write", "web_search"];
+}
+
+async function loadFixtureExtensions(root: string, settingsManager: SettingsManager) {
   let activationApi: ExtensionAPI | undefined;
-  const settingsManager = SettingsManager.inMemory();
   const loader = new DefaultResourceLoader({
     agentDir: join(root, "agent"),
     cwd: root,
@@ -348,7 +343,12 @@ async function createFixtureHost(
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors, []);
   if (!activationApi) throw new Error("Fixture extension API was not initialized");
-  const actions = {
+  return { loaded, activationApi };
+}
+
+function fixtureExtensionActions(settingsManager: SettingsManager) {
+  let activeTools = ["read", "bash", "edit", "write", "web_search"];
+  return {
     sendMessage: () => {},
     sendUserMessage: () => {},
     appendEntry: () => {},
@@ -364,11 +364,14 @@ async function createFixtureHost(
     },
     refreshTools: () => {},
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => Promise.resolve(true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => {},
   } satisfies ExtensionActions;
-  const contextActions = {
+}
+
+function fixtureContextActions(conversationModel: Model<Api>) {
+  return {
     getModel: () => conversationModel,
     getScopedModels: () => [],
     isIdle: () => true,
@@ -381,8 +384,31 @@ async function createFixtureHost(
     compact: () => {},
     getSystemPrompt: () => "fixture prompt",
   } satisfies ExtensionContextActions;
+}
+
+async function createFixtureHost(
+  t: TestContext,
+  provider: "anthropic" | "synthetic",
+  authMode: FixtureAuthMode = "available",
+): Promise<FixtureHost> {
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-codex-host-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    modelsStorePath: join(root, "models-cache.json"),
+    refreshOnCreate: false,
+  });
+  const registry = new FixtureModelRegistry(modelRuntime, [codexSearchModel()], authMode);
+  const manager = SessionManager.inMemory(root);
+  const conversationModel = conversationModelFor(provider);
+  const settingsManager = SettingsManager.inMemory();
+  const { loaded, activationApi } = await loadFixtureExtensions(root, settingsManager);
   const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, root, manager, registry);
-  runner.bindCore(actions, contextActions);
+  runner.bindCore(
+    fixtureExtensionActions(settingsManager),
+    fixtureContextActions(conversationModel),
+  );
   return {
     activationApi,
     context: runner.createToolContext("fixture-call", undefined),
@@ -470,7 +496,7 @@ test("OpenAI web credentials are resolved without consulting the conversation pr
     (error) =>
       error instanceof CodexToolProviderError &&
       error.kind === "missing_credentials" &&
-      /login openai-codex/.test(error.message),
+      error.message.includes("login openai-codex"),
   );
 
   const proxy = codexSearchRegistry([
@@ -496,9 +522,9 @@ test("native OpenAI web backend binds references to its explicit session owner",
   });
 
   assert.equal(result.text, "result for adapter-session");
-  assert.equal(result.details["ref_id"], "turn-adapter-session");
-  assert.deepEqual(result.details["sources"], [{ url: "https://example.test/source" }]);
-  assert.deepEqual(result.details["request"], {
+  assert.equal(result.details.ref_id, "turn-adapter-session");
+  assert.deepEqual(result.details.sources, [{ url: "https://example.test/source" }]);
+  assert.deepEqual(result.details.request, {
     id: "adapter-session",
     model: "gpt-5.6-sol",
     search_query: [{ q: "session binding" }],
@@ -541,7 +567,9 @@ test("native OpenAI web backend aborts the process and refuses stale startup", a
     sessionId: "abort-session",
     signal: controller.signal,
   });
-  setTimeout(() => controller.abort(), 50);
+  setTimeout(() => {
+    controller.abort();
+  }, 50);
   await assert.rejects(
     pending,
     (error) => error instanceof CodexWebRunTransportError && error.kind === "cancelled",
@@ -603,7 +631,7 @@ test("Code Mode standalone web fallback works cross-provider and honors session 
       isSessionCurrent: () => true,
     },
   );
-  assert.equal(overridden.details["ref_id"], "turn-canonical-session");
+  assert.equal(overridden.details.ref_id, "turn-canonical-session");
 });
 
 function jsonObject(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
@@ -614,7 +642,7 @@ function nativeRequest(native: JsonValue | undefined): {
   [key: string]: JsonValue;
 } {
   assert.ok(jsonObject(native));
-  const request = native["request"];
+  const request = native.request;
   assert.ok(jsonObject(request));
   return request;
 }
@@ -723,10 +751,11 @@ test("Code Mode bridges canonical web_search while excluding legacy competitors"
     label: name,
     description: name === "web_search" ? "Canonical provider-neutral web search" : "legacy",
     parameters: hostParams(obj({ query: opt(str()) }, { open: true })),
-    execute: async () => ({
-      content: [{ type: "text", text: "ok" }],
-      details: undefined,
-    }),
+    execute: () =>
+      Promise.resolve({
+        content: [{ type: "text", text: "ok" }],
+        details: undefined,
+      }),
   });
   const sourceInfo = createSyntheticSourceInfo("<inline:bridge-fixture>", {
     source: "test",
@@ -798,27 +827,27 @@ test("native Codex adapter forwards every action and preserves scoped reference 
   );
   const firstRequest = nativeRequest(firstSearch.native);
   const secondRequest = nativeRequest(secondSearch.native);
-  assert.equal(firstRequest["id"], first.scope.session?.id);
-  assert.equal(secondRequest["id"], second.scope.session?.id);
-  assert.notEqual(firstRequest["id"], secondRequest["id"]);
-  assert.deepEqual(firstRequest["search_query"], [
+  assert.equal(firstRequest.id, first.scope.session?.id);
+  assert.equal(secondRequest.id, second.scope.session?.id);
+  assert.notEqual(firstRequest.id, secondRequest.id);
+  assert.deepEqual(firstRequest.search_query, [
     { q: "one", recency: 17, domains: ["example.test"] },
     { q: "two", recency: 17, domains: ["example.test"] },
   ]);
-  assert.equal(firstRequest["response_length"], "long");
-  assert.deepEqual(firstRequest["settings"], { search_context_size: "high" });
+  assert.equal(firstRequest.response_length, "long");
+  assert.deepEqual(firstRequest.settings, { search_context_size: "high" });
   assert.deepEqual(firstSearch.results, [
     { title: "Result", url: "https://example.test/source", snippet: "Snippet" },
   ]);
   const reference = firstSearch.references?.[0];
   assert.ok(reference);
-  const nativeRefId = `turn-${String(firstRequest["id"])}`;
+  const nativeRefId = `turn-${firstRequest.id}`;
 
   const image = await search(
     { action: "image", imageQuery: "image", provider: "openai" },
     { scope: first.scope, context: first.context },
   );
-  assert.deepEqual(nativeRequest(image.native)["image_query"], [{ q: "image" }]);
+  assert.deepEqual(nativeRequest(image.native).image_query, [{ q: "image" }]);
 
   const opened = await search(
     {
@@ -829,7 +858,7 @@ test("native Codex adapter forwards every action and preserves scoped reference 
     },
     { scope: first.scope, context: first.context },
   );
-  assert.deepEqual(nativeRequest(opened.native)["open"], [{ ref_id: nativeRefId, lineno: 42 }]);
+  assert.deepEqual(nativeRequest(opened.native).open, [{ ref_id: nativeRefId, lineno: 42 }]);
 
   const clicked = await search(
     {
@@ -840,7 +869,7 @@ test("native Codex adapter forwards every action and preserves scoped reference 
     },
     { scope: first.scope, context: first.context },
   );
-  assert.deepEqual(nativeRequest(clicked.native)["click"], [{ ref_id: nativeRefId, id: 7 }]);
+  assert.deepEqual(nativeRequest(clicked.native).click, [{ ref_id: nativeRefId, id: 7 }]);
 
   const found = await search(
     {
@@ -851,17 +880,13 @@ test("native Codex adapter forwards every action and preserves scoped reference 
     },
     { scope: first.scope, context: first.context },
   );
-  assert.deepEqual(nativeRequest(found.native)["find"], [
-    { ref_id: nativeRefId, pattern: "needle" },
-  ]);
+  assert.deepEqual(nativeRequest(found.native).find, [{ ref_id: nativeRefId, pattern: "needle" }]);
 
   const direct = await search(
     { action: "open", url: "https://example.test/direct", provider: "openai" },
     { scope: first.scope, context: first.context },
   );
-  assert.deepEqual(nativeRequest(direct.native)["open"], [
-    { ref_id: "https://example.test/direct" },
-  ]);
+  assert.deepEqual(nativeRequest(direct.native).open, [{ ref_id: "https://example.test/direct" }]);
 });
 
 test("native Codex adapter reports disablement and missing subscription locally", async (t) => {
@@ -918,7 +943,9 @@ test("integrated native adapter preserves auth, quota, cancellation, and stale f
       signal: controller.signal,
     },
   );
-  setTimeout(() => controller.abort(), 100);
+  setTimeout(() => {
+    controller.abort();
+  }, 100);
   await assert.rejects(
     cancellation,
     (error) => error instanceof SearchError && error.kind === "cancelled",
@@ -932,7 +959,9 @@ test("integrated native adapter preserves auth, quota, cancellation, and stale f
     { query: `delay:${staleMarker}`, provider: "openai" },
     { scope: stale.scope, context: stale.context },
   );
-  setTimeout(() => invalidateSearchSession(stale.scope, stale.context.sessionManager), 100);
+  setTimeout(() => {
+    invalidateSearchSession(stale.scope, stale.context.sessionManager);
+  }, 100);
   await assert.rejects(
     staleRequest,
     (error) => error instanceof SearchError && error.kind === "stale-context",
@@ -952,7 +981,9 @@ test("native process cancellation escalates and transport diagnostics redact cre
     sessionId: "kill-session",
     signal: controller.signal,
   });
-  setTimeout(() => controller.abort(), 300);
+  setTimeout(() => {
+    controller.abort();
+  }, 300);
   await assert.rejects(
     pending,
     (error) => error instanceof CodexWebRunTransportError && error.kind === "cancelled",

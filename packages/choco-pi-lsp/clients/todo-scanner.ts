@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { collectSourceFiles } from "./source-filter.ts";
 
 export interface TodoItem {
-  type: "TODO" | "FIXME" | "HACK" | "XXX" | "BUG";
+  type: TodoType;
   message: string;
   file: string;
   line: number;
@@ -18,49 +18,44 @@ export interface TodoScanResult {
 
 const MAX_SCAN_FILE_BYTES = 512 * 1024;
 
+const TODO_TYPES = ["TODO", "FIXME", "HACK", "XXX", "BUG"] as const;
+
+export type TodoType = (typeof TODO_TYPES)[number];
+
+function isTodoType(value: string): value is TodoType {
+  return TODO_TYPES.some((todoType) => todoType === value);
+}
+
+function isInsideOpenMarker(text: string, open: string, close: string): boolean {
+  const openPos = text.lastIndexOf(open);
+  return openPos !== -1 && text.lastIndexOf(close) < openPos;
+}
+
+function countChar(text: string, char: string): number {
+  return text.split(char).length - 1;
+}
+
+function followsUnquotedMarker(text: string, marker: string, quoteChars: string[]): boolean {
+  const markerPos = text.lastIndexOf(marker);
+  if (markerPos === -1) return false;
+  const beforeMarker = text.slice(0, markerPos);
+  return quoteChars.every((quote) => countChar(beforeMarker, quote) % 2 === 0);
+}
+
 const MARKDOWN_FILE_RE = /\.(?:md|mdx|markdown)$/i;
 
 export class TodoScanner {
   private readonly pattern = /\b(TODO|FIXME|HACK|XXX|BUG)\b\s*[(:]?\s*(.+)/g;
 
   private isInComment(line: string, matchIndex: number, markdown = false): boolean {
-    if (markdown) {
-      const beforeMatch = line.slice(0, matchIndex);
-      const open = beforeMatch.lastIndexOf("<!--");
-      return open !== -1 && beforeMatch.lastIndexOf("-->") < open;
-    }
-
-    const trimmed = line.trimStart();
-
-    if (/^\/\/|^\/\*|^\*|^#/.test(trimmed)) return true;
-
     const beforeMatch = line.slice(0, matchIndex);
-    const lineCommentPos = beforeMatch.lastIndexOf("//");
-    if (lineCommentPos !== -1) {
-      const beforeComment = beforeMatch.slice(0, lineCommentPos);
-      const singleQuotes = (beforeComment.match(/'/g) || []).length;
-      const doubleQuotes = (beforeComment.match(/"/g) || []).length;
-      const backticks = (beforeComment.match(/`/g) || []).length;
-      if (singleQuotes % 2 === 0 && doubleQuotes % 2 === 0 && backticks % 2 === 0) {
-        return true;
-      }
-    }
-
-    const blockOpen = beforeMatch.lastIndexOf("/*");
-    const blockClose = beforeMatch.lastIndexOf("*/");
-    if (blockOpen !== -1 && blockClose < blockOpen) return true;
-
-    const hashPos = beforeMatch.lastIndexOf("#");
-    if (hashPos !== -1) {
-      const beforeHash = beforeMatch.slice(0, hashPos);
-      const singleQuotes = (beforeHash.match(/'/g) || []).length;
-      const doubleQuotes = (beforeHash.match(/"/g) || []).length;
-      if (singleQuotes % 2 === 0 && doubleQuotes % 2 === 0) {
-        return true;
-      }
-    }
-
-    return false;
+    if (markdown) return isInsideOpenMarker(beforeMatch, "<!--", "-->");
+    if (/^\/\/|^\/\*|^\*|^#/.test(line.trimStart())) return true;
+    return (
+      followsUnquotedMarker(beforeMatch, "//", ["'", '"', "`"]) ||
+      isInsideOpenMarker(beforeMatch, "/*", "*/") ||
+      followsUnquotedMarker(beforeMatch, "#", ["'", '"'])
+    );
   }
 
   scanFile(filePath: string): TodoItem[] {
@@ -88,10 +83,8 @@ export class TodoScanner {
       const matches = line.matchAll(this.pattern);
 
       for (const match of matches) {
-        if (!this.isInComment(line, match.index ?? 0, markdown)) continue;
-
-        // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-        const type = match[1] as TodoItem["type"];
+        const type = match[1];
+        if (!isTodoType(type) || !this.isInComment(line, match.index ?? 0, markdown)) continue;
         const message = (match[2] || "").trim().replace(/\s*\*\/\s*$/, "");
 
         items.push({
@@ -128,14 +121,14 @@ export class TodoScanner {
   private groupResults(items: TodoItem[]): TodoScanResult {
     const byType = new Map<string, TodoItem[]>();
     for (const item of items) {
-      const existing = byType.get(item.type) || [];
+      const existing = byType.get(item.type) ?? [];
       existing.push(item);
       byType.set(item.type, existing);
     }
 
     const byFile = new Map<string, TodoItem[]>();
     for (const item of items) {
-      const existing = byFile.get(item.file) || [];
+      const existing = byFile.get(item.file) ?? [];
       existing.push(item);
       byFile.set(item.file, existing);
     }

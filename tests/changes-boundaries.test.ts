@@ -41,18 +41,22 @@ function relativeSpecifiers(source: string): string[] {
     .filter((specifier) => specifier.startsWith("."));
 }
 
+async function fileCrossings(area: Area, file: string): Promise<string[]> {
+  const source = await readFile(file, "utf8");
+  const forbidden: readonly Area[] = FORBIDDEN[area];
+  return relativeSpecifiers(source)
+    .filter((specifier) => {
+      const target = areaOf(resolve(dirname(file), specifier));
+      return target !== undefined && forbidden.includes(target);
+    })
+    .map((specifier) => `${relative(EXTENSIONS, file)} -> ${specifier}`);
+}
+
 async function crossings(): Promise<string[]> {
   const found: string[] = [];
   for (const area of AREAS) {
     for (const file of await sourceFiles(join(EXTENSIONS, area))) {
-      const source = await readFile(file, "utf8");
-      for (const specifier of relativeSpecifiers(source)) {
-        const target = areaOf(resolve(dirname(file), specifier));
-        const forbidden: readonly Area[] = FORBIDDEN[area];
-        if (target && forbidden.includes(target)) {
-          found.push(`${relative(EXTENSIONS, file)} -> ${specifier}`);
-        }
-      }
+      found.push(...(await fileCrossings(area, file)));
     }
   }
   return found;

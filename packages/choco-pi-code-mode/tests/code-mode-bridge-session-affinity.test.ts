@@ -1,16 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
-import {
-  createSyntheticSourceInfo,
-  ExtensionRunner,
-  type ExtensionToolContext,
-} from "@earendil-works/pi-coding-agent";
+import { createSyntheticSourceInfo, ExtensionRunner } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { scopeCodeModeToolsToSessionPermissions } from "../src/adapter/code-mode/session-tool-permissions.ts";
 import { hostParams } from "../src/schema-bridge.ts";
-import type { BoundaryValue } from "../src/tools/boundary.ts";
 import {
   collectBridgedToolsFromPi,
   installRegisteredToolCapture,
@@ -19,6 +13,7 @@ import {
   type ToolCatalogSource,
 } from "../src/tools/code-mode/registered-tool-bridge.ts";
 import type { ToolExecutionContext } from "../src/tools/code-mode/types.ts";
+import { makeExtensionToolContext } from "../../../tests/helpers/host-fixtures.ts";
 
 function makeCatalog(names: readonly string[]): ToolCatalogSource {
   return {
@@ -50,9 +45,15 @@ function makeAgentTool(
 }
 
 test("installRegisteredToolCapture does not monkey-patch ExtensionRunner.prototype", () => {
-  const before = ExtensionRunner.prototype.getAllRegisteredTools;
+  const before = Object.getOwnPropertyDescriptor(
+    ExtensionRunner.prototype,
+    "getAllRegisteredTools",
+  );
   installRegisteredToolCapture();
-  assert.equal(ExtensionRunner.prototype.getAllRegisteredTools, before);
+  assert.deepEqual(
+    Object.getOwnPropertyDescriptor(ExtensionRunner.prototype, "getAllRegisteredTools"),
+    before,
+  );
   assert.equal(registeredToolRunner(), undefined);
   resetRegisteredToolCapture();
 });
@@ -75,82 +76,82 @@ test("separate Pi catalog sources stay isolated across concurrent sessions", () 
   );
 });
 
+function catalogInfo(name: string, description: string, exposure: "direct" | "deferred") {
+  return {
+    name,
+    description,
+    parameters: hostParams(obj({ q: str() }, { open: true })),
+    exposure,
+    sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
+  };
+}
+
+const LSP_OUTPUT_SCHEMA = { type: "object", properties: { count: { type: "number" } } };
+
+function sessionAffinityTools(calls: string[]) {
+  const readTool = makeAgentTool("read", (_id, params) => {
+    calls.push(`registered:read:${JSON.stringify(params)}`);
+    return Promise.resolve({
+      content: [{ type: "text", text: "file contents" }],
+      details: undefined,
+    });
+  });
+  const lspTool = makeAgentTool(
+    "lsp_diagnostics",
+    (_id, params) => {
+      calls.push(`registered:lsp_diagnostics:${JSON.stringify(params)}`);
+      return Promise.resolve({
+        content: [{ type: "text", text: "ok" }],
+        details: undefined,
+        structuredContent: { count: 0 },
+      });
+    },
+    LSP_OUTPUT_SCHEMA,
+  );
+  const webSearchTool = makeAgentTool("web_search", () => {
+    calls.push("registered:web_search");
+    return Promise.resolve({ content: [{ type: "text", text: "fallback" }], details: undefined });
+  });
+  return { readTool, lspTool, webSearchTool };
+}
+
+function sessionAffinityContext(webSearchTool: AgentTool, calls: string[]): ToolExecutionContext {
+  const extensionContext = makeExtensionToolContext({
+    cwd: process.cwd(),
+    hasUI: false,
+    tools: [webSearchTool],
+    executeTool: (name, args) => {
+      calls.push(`executeTool:${name}:${JSON.stringify(args)}`);
+      return Promise.resolve({
+        toolCall: { type: "toolCall", id: "session-affinity-call", name, arguments: {} },
+        isError: false,
+        result: { content: [{ type: "text", text: "via-session" }], details: undefined },
+      });
+    },
+  });
+  return { cwd: process.cwd(), extensionContext };
+}
+
 test("collectBridgedToolsFromPi binds live registeredTools for inactive direct tools while preferring ctx.executeTool for callable tools", async () => {
   const calls: string[] = [];
   const catalog: ToolCatalogSource = {
     getAllTools: () => [
-      {
-        name: "read",
-        description: "Read file",
-        parameters: hostParams(obj({ q: str() }, { open: true })),
-        exposure: "direct" as const,
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "lsp_diagnostics",
-        description: "LSP diagnostics",
-        parameters: hostParams(obj({ q: str() }, { open: true })),
-        exposure: "direct" as const,
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "web_search",
-        description: "Web search",
-        parameters: hostParams(obj({ q: str() }, { open: true })),
-        exposure: "deferred" as const,
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
-      {
-        name: "unbound_tool",
-        description: "Unbound",
-        parameters: hostParams(obj({ q: str() }, { open: true })),
-        exposure: "direct" as const,
-        sourceInfo: createSyntheticSourceInfo("test", { source: "test" }),
-      },
+      catalogInfo("read", "Read file", "direct"),
+      catalogInfo("lsp_diagnostics", "LSP diagnostics", "direct"),
+      catalogInfo("web_search", "Web search", "deferred"),
+      catalogInfo("unbound_tool", "Unbound", "direct"),
     ],
   };
-  const readTool = makeAgentTool("read", async (_id, params) => {
-    calls.push(`registered:read:${JSON.stringify(params)}`);
-    return { content: [{ type: "text", text: "file contents" }], details: undefined };
-  });
-  const lspOutputSchema = { type: "object", properties: { count: { type: "number" } } };
-  const lspTool = makeAgentTool(
-    "lsp_diagnostics",
-    async (_id, params) => {
-      calls.push(`registered:lsp_diagnostics:${JSON.stringify(params)}`);
-      return {
-        content: [{ type: "text", text: "ok" }],
-        details: undefined,
-        structuredContent: { count: 0 },
-      };
-    },
-    lspOutputSchema,
-  );
-  const webSearchTool = makeAgentTool("web_search", async () => {
-    calls.push("registered:web_search");
-    return { content: [{ type: "text", text: "fallback" }], details: undefined };
-  });
+  const { readTool, lspTool, webSearchTool } = sessionAffinityTools(calls);
 
   const bridged = collectBridgedToolsFromPi(catalog, {
     callableTools: [webSearchTool],
     registeredTools: [readTool, lspTool, webSearchTool],
   });
   const byName = new Map(bridged.map((tool) => [tool.name, tool]));
-  assert.deepEqual(byName.get("lsp_diagnostics")?.outputSchema, lspOutputSchema);
+  assert.deepEqual(byName.get("lsp_diagnostics")?.outputSchema, LSP_OUTPUT_SCHEMA);
 
-  const extensionContext = reinterpretHostValue<ExtensionToolContext>({
-    cwd: process.cwd(),
-    hasUI: false,
-    tools: [webSearchTool],
-    executeTool: async (name: string, args: BoundaryValue) => {
-      calls.push(`executeTool:${name}:${JSON.stringify(args)}`);
-      return {
-        isError: false,
-        result: { content: [{ type: "text", text: "via-session" }], details: undefined },
-      };
-    },
-  });
-  const execContext: ToolExecutionContext = { cwd: process.cwd(), extensionContext };
+  const execContext = sessionAffinityContext(webSearchTool, calls);
   const signal = new AbortController().signal;
 
   assert.equal(

@@ -48,7 +48,15 @@ export {
   parseWaitCommandTokens,
 } from "./argv-descriptor.ts";
 
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "./parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  parseJsonForRedaction,
+  isRuntimeArray,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "./parsing.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import { getAgentBrowserProcessEnvironment } from "./process-environment.ts";
 import { TARGET_AGENT_BROWSER_VERSION } from "./upstream-version.ts";
 
@@ -227,45 +235,51 @@ function redactLooseUrlMatches(text: string): string {
   );
 }
 
+const JSON_CONTAINER_CLOSERS = new Map([
+  ["{", "}"],
+  ["[", "]"],
+]);
+
+interface JsonStringScan {
+  escaped: boolean;
+  inString: boolean;
+}
+
+function advanceJsonString(scan: JsonStringScan, char: string): void {
+  if (scan.escaped) {
+    scan.escaped = false;
+    return;
+  }
+  if (char === "\\") {
+    scan.escaped = true;
+    return;
+  }
+  if (char === '"') scan.inString = false;
+}
+
 function findBalancedJsonEnd(text: string, startIndex: number): number | undefined {
-  const opener = text[startIndex];
-  const closer = opener === "{" ? "}" : opener === "[" ? "]" : undefined;
+  const closer = JSON_CONTAINER_CLOSERS.get(text[startIndex] ?? "");
   if (!closer) return undefined;
   const stack = [closer];
-  let inString = false;
-  let escaped = false;
+  const scan: JsonStringScan = { escaped: false, inString: false };
   for (let index = startIndex + 1; index < text.length; index += 1) {
     const char = text[index];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (char === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') {
-        inString = false;
-      }
+    if (scan.inString) {
+      advanceJsonString(scan, char);
       continue;
     }
     if (char === '"') {
-      inString = true;
+      scan.inString = true;
       continue;
     }
-    if (char === "{") {
-      stack.push("}");
+    const nestedCloser = JSON_CONTAINER_CLOSERS.get(char);
+    if (nestedCloser) {
+      stack.push(nestedCloser);
       continue;
     }
-    if (char === "[") {
-      stack.push("]");
-      continue;
-    }
-    if (char === "}" || char === "]") {
-      if (stack.pop() !== char) return undefined;
-      if (stack.length === 0) return index;
-    }
+    if (char !== "}" && char !== "]") continue;
+    if (stack.pop() !== char) return undefined;
+    if (stack.length === 0) return index;
   }
   return undefined;
 }
@@ -288,7 +302,7 @@ function redactEmbeddedStructuredText(text: string): string {
     }
     const candidate = text.slice(cursor, endIndex + 1);
     try {
-      const parsed: RuntimeValue = JSON.parse(candidate);
+      const parsed: RuntimeValue = parseJsonForRedaction(candidate);
       const redacted = hasRuntimeType(parsed, "string")
         ? redactSensitiveText(parsed)
         : JSON.stringify(redactSensitiveValue(parsed));
@@ -313,7 +327,7 @@ function redactStandaloneBasicCredential(text: string): string {
 }
 
 function credentialTrailingPunctuation(credential: string): string {
-  return credential.match(/^(.+?)([,.]+)$/)?.[2] ?? "";
+  return /^(.+?)([,.]+)$/.exec(credential)?.[2] ?? "";
 }
 
 function isBearerHelpPlaceholder(label: string, credential: string, trailing: string): boolean {
@@ -379,16 +393,15 @@ export function redactSensitiveText(text: string): string {
   );
 }
 
-export function redactSensitiveValue<Value>(value: Value): RuntimeValue {
+export function redactSensitiveValue(value: HostValue): RuntimeValue {
   if (hasRuntimeType(value, "string")) {
     return redactSensitiveText(value);
   }
-  if (Array.isArray(value)) {
+  if (isRuntimeArray(value)) {
     return value.map((item) => redactSensitiveValue(item));
   }
   if (!isRecord(value)) {
-    // SAFETY: RuntimeValue enumerates every JavaScript primitive and object category returned unchanged here.
-    return value as RuntimeValue;
+    return value;
   }
   return Object.fromEntries(
     Object.entries(value).map(([key, entryValue]) => {
@@ -407,73 +420,70 @@ function redactFlagValue(flag: string, value: string): string {
   return redactUrlToken(value);
 }
 
-export function redactInvocationArgs(args: string[]): string[] {
+function redactInvocationTokens(args: string[]): string[] {
   const redacted: string[] = [];
   let pendingValueFlag: string | undefined;
-
   for (const token of args) {
     if (pendingValueFlag) {
       redacted.push(redactFlagValue(pendingValueFlag, token));
       pendingValueFlag = undefined;
       continue;
     }
-
     const normalizedToken = token.split("=", 1)[0] ?? token;
-    if (SENSITIVE_VALUE_FLAGS.has(normalizedToken)) {
-      if (token.includes("=")) {
-        redacted.push(`${normalizedToken}=[REDACTED]`);
-      } else {
-        redacted.push(token);
-        pendingValueFlag = normalizedToken;
-      }
+    if (!SENSITIVE_VALUE_FLAGS.has(normalizedToken)) {
+      redacted.push(redactSensitiveText(redactUrlToken(token)));
       continue;
     }
-
-    redacted.push(redactSensitiveText(redactUrlToken(token)));
-  }
-
-  const commandStartIndex = findCommandStartIndex(args);
-  if (
-    commandStartIndex !== undefined &&
-    args[commandStartIndex] === "set" &&
-    args[commandStartIndex + 1] === "credentials"
-  ) {
-    for (const index of [commandStartIndex + 2, commandStartIndex + 3]) {
-      if (redacted[index] !== undefined) {
-        redacted[index] = "[REDACTED]";
-      }
+    if (token.includes("=")) {
+      redacted.push(`${normalizedToken}=[REDACTED]`);
+      continue;
     }
+    redacted.push(token);
+    pendingValueFlag = normalizedToken;
   }
+  return redacted;
+}
 
-  if (
-    commandStartIndex !== undefined &&
-    args[commandStartIndex] === "cookies" &&
-    args[commandStartIndex + 1] === "set" &&
-    redacted[commandStartIndex + 3] !== undefined
-  ) {
-    redacted[commandStartIndex + 3] = "[REDACTED]";
+type CommandSecretRedaction = (args: string[], redacted: string[], commandStart: number) => void;
+
+function redactPresentIndexes(redacted: string[], indexes: number[]): void {
+  for (const index of indexes) {
+    if (redacted[index] !== undefined) redacted[index] = "[REDACTED]";
   }
+}
 
-  if (
-    commandStartIndex !== undefined &&
-    args[commandStartIndex] === "storage" &&
-    ["local", "session"].includes(args[commandStartIndex + 1] ?? "") &&
-    args[commandStartIndex + 2] === "set" &&
-    redacted[commandStartIndex + 4] !== undefined
-  ) {
-    redacted[commandStartIndex + 4] = "[REDACTED]";
-  }
-
-  if (
-    commandStartIndex !== undefined &&
-    args[commandStartIndex] === "clipboard" &&
-    args[commandStartIndex + 1] === "write"
-  ) {
-    for (let index = commandStartIndex + 2; index < redacted.length; index += 1) {
+const COMMAND_SECRET_REDACTIONS: readonly CommandSecretRedaction[] = [
+  (args, redacted, start) => {
+    if (args[start] === "set" && args[start + 1] === "credentials")
+      redactPresentIndexes(redacted, [start + 2, start + 3]);
+  },
+  (args, redacted, start) => {
+    if (args[start] === "cookies" && args[start + 1] === "set")
+      redactPresentIndexes(redacted, [start + 3]);
+  },
+  (args, redacted, start) => {
+    if (
+      args[start] === "storage" &&
+      ["local", "session"].includes(args[start + 1] ?? "") &&
+      args[start + 2] === "set"
+    )
+      redactPresentIndexes(redacted, [start + 4]);
+  },
+  (args, redacted, start) => {
+    if (args[start] !== "clipboard" || args[start + 1] !== "write") return;
+    for (let index = start + 2; index < redacted.length; index += 1) {
       redacted[index] = "[REDACTED]";
     }
-  }
+  },
+];
 
+export function redactInvocationArgs(args: string[]): string[] {
+  const redacted = redactInvocationTokens(args);
+  const commandStartIndex = findCommandStartIndex(args);
+  if (commandStartIndex === undefined) return redacted;
+  for (const redactCommandSecrets of COMMAND_SECRET_REDACTIONS) {
+    redactCommandSecrets(args, redacted, commandStartIndex);
+  }
   return redacted;
 }
 
@@ -607,8 +617,8 @@ function getManagedSessionRestoreRank(options: {
   return nextRank;
 }
 
-function getRestorableManagedSessionName<Value>(
-  value: Value,
+function getRestorableManagedSessionName(
+  value: RuntimeValue,
   fallbackSessionName: string,
 ): string | undefined {
   return hasRuntimeType(value, "string") &&
@@ -617,241 +627,320 @@ function getRestorableManagedSessionName<Value>(
     : undefined;
 }
 
+interface ClosedManagedSession {
+  namespace?: string;
+  sessionName: string;
+}
+
+function getElectronCleanupResults(details: RuntimeRecord<RuntimeValue>): RuntimeValue[] {
+  const electron = isRecord(details.electron) ? details.electron : undefined;
+  const cleanup = isRecord(electron?.cleanup) ? electron.cleanup : undefined;
+  return isRuntimeArray(cleanup?.results) ? cleanup.results : [];
+}
+
+function getOptionalString(value: RuntimeValue): string | undefined {
+  return hasRuntimeType(value, "string") ? value : undefined;
+}
+
+function collectCleanupClosedSessions(
+  steps: RuntimeValue[],
+  record: RuntimeRecord<RuntimeValue> | undefined,
+  fallbackNamespace: string | undefined,
+  fallbackSessionName: string,
+): ClosedManagedSession[] {
+  const closedSessions: ClosedManagedSession[] = [];
+  for (const step of steps) {
+    if (!isRecord(step) || step.resource !== "managed-session") continue;
+    if (step.state !== "removed" && step.state !== "already-gone") continue;
+    const sessionName =
+      getRestorableManagedSessionName(step.sessionName, fallbackSessionName) ??
+      getRestorableManagedSessionName(record?.sessionName, fallbackSessionName);
+    const namespace = getOptionalString(step.namespace) ?? fallbackNamespace;
+    if (sessionName) closedSessions.push({ namespace, sessionName });
+  }
+  return closedSessions;
+}
+
 function getElectronCleanupClosedManagedSessions(
   details: RuntimeRecord<RuntimeValue>,
   fallbackSessionName: string,
-): Array<{ namespace?: string; sessionName: string }> {
-  const electron = isRecord(details.electron) ? details.electron : undefined;
-  const cleanup = isRecord(electron?.cleanup) ? electron.cleanup : undefined;
-  const results = Array.isArray(cleanup?.results) ? cleanup.results : [];
-  const closedSessions: Array<{ namespace?: string; sessionName: string }> = [];
-  for (const result of results) {
-    if (!isRecord(result) || !Array.isArray(result.steps)) continue;
+): ClosedManagedSession[] {
+  return getElectronCleanupResults(details).flatMap((result) => {
+    if (!isRecord(result) || !isRuntimeArray(result.steps)) return [];
     const record = isRecord(result.record) ? result.record : undefined;
-    const fallbackNamespace = hasRuntimeType(record?.namespace, "string")
-      ? record.namespace
-      : hasRuntimeType(details.namespace, "string")
-        ? details.namespace
-        : undefined;
-    for (const step of result.steps) {
-      if (!isRecord(step) || step.resource !== "managed-session") continue;
-      if (step.state !== "removed" && step.state !== "already-gone") continue;
-      const sessionName =
-        getRestorableManagedSessionName(step.sessionName, fallbackSessionName) ??
-        getRestorableManagedSessionName(record?.sessionName, fallbackSessionName);
-      const namespace = hasRuntimeType(step.namespace, "string")
-        ? step.namespace
-        : fallbackNamespace;
-      if (sessionName) closedSessions.push({ namespace, sessionName });
+    const fallbackNamespace =
+      getOptionalString(record?.namespace) ?? getOptionalString(details.namespace);
+    return collectCleanupClosedSessions(
+      result.steps,
+      record,
+      fallbackNamespace,
+      fallbackSessionName,
+    );
+  });
+}
+
+const ACTIVE_MANAGED_SESSION_OUTCOME_STATUSES = new Set(["created", "replaced", "unchanged"]);
+
+interface ManagedSessionOutcomeFacts {
+  activeAfter: boolean;
+  closedSessionName: string | undefined;
+  currentSessionName: string | undefined;
+  status: string | undefined;
+}
+
+interface ManagedSessionEntryFacts {
+  batchEndsClosed: boolean;
+  batchRemainsActive: boolean;
+  closeAllApplied: boolean;
+  command: string | undefined;
+  commandClosesSession: boolean;
+  exitCode: number | undefined;
+  explicitSessionName: string | undefined;
+  messageIsError: boolean | undefined;
+  namespace: string | undefined;
+  outcome: ManagedSessionOutcomeFacts;
+  restorableDetailSessionName: string | undefined;
+  restoreDisabled: boolean;
+  sessionMode: "auto" | "fresh" | undefined;
+  sessionName: string | undefined;
+  usedImplicitSession: boolean;
+}
+
+function readManagedSessionOutcomeFacts(
+  value: RuntimeValue,
+  sessionName: string | undefined,
+  fallbackSessionName: string,
+): ManagedSessionOutcomeFacts {
+  const outcome = isRecord(value) ? value : undefined;
+  const status = getOptionalString(outcome?.status);
+  const currentSessionName = getOptionalString(outcome?.currentSessionName);
+  const closed = status === "closed" && outcome?.succeeded === true;
+  return {
+    activeAfter: outcome?.activeAfter === true,
+    closedSessionName: closed
+      ? (getRestorableManagedSessionName(outcome?.attemptedSessionName, fallbackSessionName) ??
+        getRestorableManagedSessionName(currentSessionName, fallbackSessionName) ??
+        getRestorableManagedSessionName(sessionName, fallbackSessionName))
+      : undefined,
+    currentSessionName,
+    status,
+  };
+}
+
+function readSessionMode(value: RuntimeValue): "auto" | "fresh" | undefined {
+  return value === "fresh" || value === "auto" ? value : undefined;
+}
+
+function readManagedSessionEntryFacts(
+  message: RuntimeRecord<RuntimeValue>,
+  details: RuntimeRecord<RuntimeValue>,
+  args: string[],
+  fallbackSessionName: string,
+): ManagedSessionEntryFacts {
+  const sessionName = getOptionalString(details.sessionName);
+  const commandTokens = extractUpstreamCommandTokens(args);
+  const command = getOptionalString(details.command) ?? parseCommandInfo(args).command;
+  const batchCloseLifecycle = getSuccessfulBatchCloseLifecycle(details.batchSteps);
+  const batchEndsClosed = batchCloseLifecycle?.endsClosed === true;
+  return {
+    batchEndsClosed,
+    batchRemainsActive: batchCloseLifecycle?.endsClosed === false,
+    closeAllApplied:
+      details.closeAllApplied === true ||
+      (message.isError !== true && isCloseAllCommand(commandTokens)) ||
+      batchHasSuccessfulCloseAll(details.batchSteps),
+    command,
+    commandClosesSession: isCloseCommand(command) || batchEndsClosed,
+    exitCode: hasRuntimeType(details.exitCode, "number") ? details.exitCode : undefined,
+    explicitSessionName: extractExplicitSessionName(args),
+    messageIsError: hasRuntimeType(message.isError, "boolean") ? message.isError : undefined,
+    namespace: canonicalizeAgentBrowserNamespace(getOptionalString(details.namespace)),
+    outcome: readManagedSessionOutcomeFacts(
+      details.managedSessionOutcome,
+      sessionName,
+      fallbackSessionName,
+    ),
+    restorableDetailSessionName: getRestorableManagedSessionName(sessionName, fallbackSessionName),
+    restoreDisabled: details.managedSessionRestoreDisabled === true,
+    sessionMode: readSessionMode(details.sessionMode),
+    sessionName,
+    usedImplicitSession: details.usedImplicitSession === true,
+  };
+}
+
+function selectManagedSessionName(facts: ManagedSessionEntryFacts): string | undefined {
+  if (facts.outcome.closedSessionName !== undefined) return facts.outcome.closedSessionName;
+  const ownsImplicitSession = facts.usedImplicitSession || facts.sessionMode === "fresh";
+  if (!facts.explicitSessionName && facts.restorableDetailSessionName && ownsImplicitSession)
+    return facts.restorableDetailSessionName;
+  if (!facts.commandClosesSession || !facts.explicitSessionName) return undefined;
+  return facts.restorableDetailSessionName === facts.explicitSessionName
+    ? facts.restorableDetailSessionName
+    : undefined;
+}
+
+function managedSessionEntrySucceeded(
+  facts: ManagedSessionEntryFacts,
+  managedSessionName: string,
+): boolean {
+  const { outcome } = facts;
+  const outcomeRepresentsActiveCurrentSession =
+    outcome.activeAfter &&
+    outcome.currentSessionName === managedSessionName &&
+    ACTIVE_MANAGED_SESSION_OUTCOME_STATUSES.has(outcome.status ?? "");
+  if (outcomeRepresentsActiveCurrentSession || facts.batchRemainsActive) return true;
+  if (facts.messageIsError === undefined)
+    return facts.exitCode === undefined || facts.exitCode === 0;
+  return !facts.messageIsError;
+}
+
+function getManagedSessionToolDetails(
+  entry: RuntimeRecord<RuntimeValue>,
+): { details: RuntimeRecord<RuntimeValue>; message: RuntimeRecord<RuntimeValue> } | undefined {
+  if (entry.type !== "message") return undefined;
+  const message = isRecord(entry.message) ? entry.message : undefined;
+  if (message?.toolName !== "agent_browser" || !isRecord(message.details)) return undefined;
+  return { details: message.details, message };
+}
+
+class ManagedSessionBranchRestorer {
+  private activeRestoreRank = 0;
+  private closedSessionName: string | undefined;
+  private readonly fallbackSessionName: string;
+  private freshSessionOrdinal = 0;
+  private readonly freshSessionRanks = new Map<string, number>();
+  private readonly restoreDisabledIdentities = new Map<string, ManagedSessionRestoreIdentity>();
+  private restoredState: ManagedSessionState;
+
+  constructor(fallbackSessionName: string) {
+    this.fallbackSessionName = fallbackSessionName;
+    this.restoredState = { active: false, sessionName: fallbackSessionName };
+  }
+
+  restoreEntry(entry: RuntimeRecord<RuntimeValue>): void {
+    const toolEntry = getManagedSessionToolDetails(entry);
+    if (!toolEntry) return;
+    const { details, message } = toolEntry;
+    const args = isStringArray(details.args) ? details.args : [];
+    if (isPlainTextInspectionArgs(args)) return;
+    for (const cleanupSession of getElectronCleanupClosedManagedSessions(
+      details,
+      this.fallbackSessionName,
+    )) {
+      this.applyManagedClose(cleanupSession.sessionName, cleanupSession.namespace);
+    }
+    const facts = readManagedSessionEntryFacts(message, details, args, this.fallbackSessionName);
+    this.applyCloseAll(facts);
+    this.recordRestoreDisabled(facts);
+    const managedSessionName = selectManagedSessionName(facts);
+    if (!managedSessionName) return;
+    this.applyManagedSessionResult(facts, managedSessionName);
+  }
+
+  result(): RestoredManagedSessionState {
+    const managedSessionRestoreDisabledIdentities = [...this.restoreDisabledIdentities.values()];
+    const { closedSessionName, freshSessionOrdinal, restoredState } = this;
+    return closedSessionName
+      ? {
+          ...restoredState,
+          closedSessionName,
+          freshSessionOrdinal,
+          managedSessionRestoreDisabledIdentities,
+        }
+      : { ...restoredState, freshSessionOrdinal, managedSessionRestoreDisabledIdentities };
+  }
+
+  private getRestoreRank(sessionName: string): number | undefined {
+    return getManagedSessionRestoreRank({
+      fallbackSessionName: this.fallbackSessionName,
+      freshSessionRanks: this.freshSessionRanks,
+      sessionName,
+    });
+  }
+
+  private applyManagedClose(sessionName: string, rawNamespace?: string): void {
+    const namespace = canonicalizeAgentBrowserNamespace(rawNamespace);
+    const restoreRank = this.getRestoreRank(sessionName);
+    if (
+      restoreRank === undefined ||
+      sessionName !== this.restoredState.sessionName ||
+      namespace !== this.restoredState.namespace
+    )
+      return;
+    this.restoredState = { active: false, sessionName: this.restoredState.sessionName };
+    this.closedSessionName = sessionName;
+  }
+
+  private applyCloseAll(facts: ManagedSessionEntryFacts): void {
+    if (!facts.closeAllApplied || !this.restoredState.active) return;
+    const restoredKey = getAgentBrowserSessionIdentityKey(
+      this.restoredState.sessionName,
+      this.restoredState.namespace,
+    );
+    const resultKey = facts.restorableDetailSessionName
+      ? getAgentBrowserSessionIdentityKey(facts.restorableDetailSessionName, facts.namespace)
+      : undefined;
+    const retainsCurrentSession = facts.batchRemainsActive && resultKey === restoredKey;
+    if (
+      isAgentBrowserSessionIdentityKeyInNamespace(restoredKey, facts.namespace) &&
+      !retainsCurrentSession
+    ) {
+      this.applyManagedClose(this.restoredState.sessionName, this.restoredState.namespace);
     }
   }
-  return closedSessions;
+
+  private recordRestoreDisabled(facts: ManagedSessionEntryFacts): void {
+    const { namespace, sessionName } = facts;
+    if (!facts.restoreDisabled || !hasRuntimeType(sessionName, "string")) return;
+    this.restoreDisabledIdentities.set(getAgentBrowserSessionIdentityKey(sessionName, namespace), {
+      namespace,
+      sessionName,
+    });
+  }
+
+  private applyManagedSessionResult(
+    facts: ManagedSessionEntryFacts,
+    managedSessionName: string,
+  ): void {
+    const restoreRank = this.getRestoreRank(managedSessionName);
+    if (restoreRank === undefined) return;
+    this.freshSessionOrdinal = Math.max(this.freshSessionOrdinal, restoreRank);
+    const succeeded = managedSessionEntrySucceeded(facts, managedSessionName);
+    if (facts.commandClosesSession || facts.outcome.closedSessionName) {
+      if (facts.batchEndsClosed || facts.outcome.closedSessionName || succeeded) {
+        this.restoreDisabledIdentities.delete(
+          getAgentBrowserSessionIdentityKey(managedSessionName, facts.namespace),
+        );
+        this.applyManagedClose(managedSessionName, facts.namespace);
+      }
+      return;
+    }
+    if (succeeded && restoreRank < this.activeRestoreRank) return;
+    this.restoredState = resolveManagedSessionState({
+      command: facts.command,
+      managedSessionName,
+      managedSessionNamespace: facts.namespace,
+      priorActive: this.restoredState.active,
+      priorNamespace: this.restoredState.namespace,
+      priorSessionName: this.restoredState.sessionName,
+      succeeded,
+    });
+    if (succeeded && this.restoredState.active) {
+      this.activeRestoreRank = restoreRank;
+      this.closedSessionName = undefined;
+    }
+  }
 }
 
 export function restoreManagedSessionStateFromBranch(
   branch: unknown[],
   fallbackSessionName: string,
 ): RestoredManagedSessionState {
-  const restoreDisabledIdentities = new Map<string, ManagedSessionRestoreIdentity>();
-  let restoredState: ManagedSessionState = {
-    active: false,
-    sessionName: fallbackSessionName,
-  };
-  let activeRestoreRank = 0;
-  let closedSessionName: string | undefined;
-  let freshSessionOrdinal = 0;
-  const freshSessionRanks = new Map<string, number>();
-
-  const applyManagedClose = (sessionName: string, namespace?: string): void => {
-    namespace = canonicalizeAgentBrowserNamespace(namespace);
-    const restoreRank = getManagedSessionRestoreRank({
-      fallbackSessionName,
-      freshSessionRanks,
-      sessionName,
-    });
-    if (
-      restoreRank === undefined ||
-      sessionName !== restoredState.sessionName ||
-      namespace !== restoredState.namespace
-    )
-      return;
-    restoredState = { active: false, sessionName: restoredState.sessionName };
-    closedSessionName = sessionName;
-  };
-
+  const restorer = new ManagedSessionBranchRestorer(fallbackSessionName);
   for (const entry of branch) {
-    if (!isRecord(entry) || entry.type !== "message") {
-      continue;
-    }
-    const message = isRecord(entry.message) ? entry.message : undefined;
-    if (!message || message.toolName !== "agent_browser") {
-      continue;
-    }
-    const details = isRecord(message.details) ? message.details : undefined;
-    if (!details) {
-      continue;
-    }
-    const args = isStringArray(details.args) ? details.args : [];
-    if (isPlainTextInspectionArgs(args)) {
-      continue;
-    }
-
-    for (const cleanupSession of getElectronCleanupClosedManagedSessions(
-      details,
-      fallbackSessionName,
-    )) {
-      applyManagedClose(cleanupSession.sessionName, cleanupSession.namespace);
-    }
-
-    const explicitSessionName = extractExplicitSessionName(args);
-    const sessionName = hasRuntimeType(details.sessionName, "string")
-      ? details.sessionName
-      : undefined;
-    const namespace = canonicalizeAgentBrowserNamespace(
-      hasRuntimeType(details.namespace, "string") ? details.namespace : undefined,
-    );
-    const sessionMode =
-      details.sessionMode === "fresh" || details.sessionMode === "auto"
-        ? details.sessionMode
-        : undefined;
-    const usedImplicitSession = details.usedImplicitSession === true;
-    const commandTokens = extractUpstreamCommandTokens(args);
-    const command = hasRuntimeType(details.command, "string")
-      ? details.command
-      : parseCommandInfo(args).command;
-    const batchCloseLifecycle = getSuccessfulBatchCloseLifecycle(details.batchSteps);
-    const nestedBatchEndsClosed = batchCloseLifecycle?.endsClosed === true;
-    const nestedBatchRemainsActive = batchCloseLifecycle?.endsClosed === false;
-    const closeAllApplied =
-      details.closeAllApplied === true ||
-      (message.isError !== true && isCloseAllCommand(commandTokens)) ||
-      batchHasSuccessfulCloseAll(details.batchSteps);
-    const commandClosesSession = isCloseCommand(command) || nestedBatchEndsClosed;
-    const outcome = isRecord(details.managedSessionOutcome)
-      ? details.managedSessionOutcome
-      : undefined;
-    const outcomeStatus = hasRuntimeType(outcome?.status, "string") ? outcome.status : undefined;
-    const outcomeCurrentSessionName = hasRuntimeType(outcome?.currentSessionName, "string")
-      ? outcome.currentSessionName
-      : undefined;
-    const outcomeAttemptedSessionName = getRestorableManagedSessionName(
-      outcome?.attemptedSessionName,
-      fallbackSessionName,
-    );
-    const outcomeClosedSessionName =
-      outcomeStatus === "closed" && outcome?.succeeded === true
-        ? (outcomeAttemptedSessionName ??
-          getRestorableManagedSessionName(outcomeCurrentSessionName, fallbackSessionName) ??
-          getRestorableManagedSessionName(sessionName, fallbackSessionName))
-        : undefined;
-    const restorableDetailSessionName = getRestorableManagedSessionName(
-      sessionName,
-      fallbackSessionName,
-    );
-    if (closeAllApplied && restoredState.active) {
-      const restoredKey = getAgentBrowserSessionIdentityKey(
-        restoredState.sessionName,
-        restoredState.namespace,
-      );
-      const resultKey = restorableDetailSessionName
-        ? getAgentBrowserSessionIdentityKey(restorableDetailSessionName, namespace)
-        : undefined;
-      const retainsCurrentSession = nestedBatchRemainsActive && resultKey === restoredKey;
-      if (
-        isAgentBrowserSessionIdentityKeyInNamespace(restoredKey, namespace) &&
-        !retainsCurrentSession
-      ) {
-        applyManagedClose(restoredState.sessionName, restoredState.namespace);
-      }
-    }
-    const explicitCloseSessionName =
-      commandClosesSession &&
-      explicitSessionName &&
-      restorableDetailSessionName === explicitSessionName
-        ? restorableDetailSessionName
-        : undefined;
-    if (details.managedSessionRestoreDisabled === true && hasRuntimeType(sessionName, "string")) {
-      restoreDisabledIdentities.set(getAgentBrowserSessionIdentityKey(sessionName, namespace), {
-        namespace,
-        sessionName,
-      });
-    }
-    const managedSessionName =
-      outcomeClosedSessionName ??
-      (!explicitSessionName &&
-      restorableDetailSessionName &&
-      (usedImplicitSession || sessionMode === "fresh")
-        ? restorableDetailSessionName
-        : commandClosesSession
-          ? explicitCloseSessionName
-          : undefined);
-    if (!managedSessionName) {
-      continue;
-    }
-
-    const restoreRank = getManagedSessionRestoreRank({
-      fallbackSessionName,
-      freshSessionRanks,
-      sessionName: managedSessionName,
-    });
-    if (restoreRank === undefined) {
-      continue;
-    }
-    freshSessionOrdinal = Math.max(freshSessionOrdinal, restoreRank);
-
-    const messageIsError = hasRuntimeType(message.isError, "boolean") ? message.isError : undefined;
-    const exitCode = hasRuntimeType(details.exitCode, "number") ? details.exitCode : undefined;
-    const outcomeActiveAfter = outcome?.activeAfter === true;
-    const outcomeRepresentsActiveCurrentSession =
-      outcomeActiveAfter &&
-      outcomeCurrentSessionName === managedSessionName &&
-      (outcomeStatus === "created" ||
-        outcomeStatus === "replaced" ||
-        outcomeStatus === "unchanged");
-    const succeeded =
-      outcomeRepresentsActiveCurrentSession || nestedBatchRemainsActive
-        ? true
-        : messageIsError === undefined
-          ? exitCode === undefined || exitCode === 0
-          : !messageIsError;
-    if (commandClosesSession || outcomeClosedSessionName) {
-      if (nestedBatchEndsClosed || outcomeClosedSessionName || succeeded) {
-        restoreDisabledIdentities.delete(
-          getAgentBrowserSessionIdentityKey(managedSessionName, namespace),
-        );
-        applyManagedClose(managedSessionName, namespace);
-      }
-      continue;
-    }
-    const staleCompletion = succeeded && restoreRank < activeRestoreRank;
-    if (staleCompletion) {
-      continue;
-    }
-
-    restoredState = resolveManagedSessionState({
-      command,
-      managedSessionName,
-      managedSessionNamespace: namespace,
-      priorActive: restoredState.active,
-      priorNamespace: restoredState.namespace,
-      priorSessionName: restoredState.sessionName,
-      succeeded,
-    });
-    if (succeeded && restoredState.active) {
-      activeRestoreRank = restoreRank;
-      closedSessionName = undefined;
-    }
+    if (isRecord(entry)) restorer.restoreEntry(entry);
   }
-
-  const managedSessionRestoreDisabledIdentities = [...restoreDisabledIdentities.values()];
-  return closedSessionName
-    ? {
-        ...restoredState,
-        closedSessionName,
-        freshSessionOrdinal,
-        managedSessionRestoreDisabledIdentities,
-      }
-    : { ...restoredState, freshSessionOrdinal, managedSessionRestoreDisabledIdentities };
+  return restorer.result();
 }
 
 export function createEphemeralSessionSeed(): string {
@@ -1085,26 +1174,35 @@ export function getDefaultHeadlessCompatUserAgent(
   );
 }
 
-export function canUseHeadlessCompatibilityUserAgent(
-  args: string[],
-  env: NodeJS.ProcessEnv = getAgentBrowserProcessEnvironment(),
-): boolean {
-  if (hasFlagToken(args, "--user-agent") || hasFlagToken(args, "--args")) return false;
-  if (hasFlagToken(args, "--cdp") || hasFlagToken(args, "--provider") || hasFlagToken(args, "-p"))
-    return false;
-  if (
+function hasExplicitBrowserIdentityFlag(args: string[]): boolean {
+  return ["--user-agent", "--args", "--cdp", "--provider", "-p"].some((flag) =>
+    hasFlagToken(args, flag),
+  );
+}
+
+function hasBrowserIdentityEnv(env: NodeJS.ProcessEnv): boolean {
+  return (
     env.AGENT_BROWSER_USER_AGENT !== undefined ||
     env.AGENT_BROWSER_ARGS !== undefined ||
     env.AGENT_BROWSER_CDP !== undefined ||
     env.AGENT_BROWSER_PROVIDER !== undefined
-  )
-    return false;
-  if (
+  );
+}
+
+function usesVisibleOrAttachedBrowser(args: string[], env: NodeJS.ProcessEnv): boolean {
+  return (
     (getBooleanFlagValue(args, "--headed") ?? isUpstreamEnvFlagEnabled(env.AGENT_BROWSER_HEADED)) ||
     (getBooleanFlagValue(args, "--auto-connect") ??
       isUpstreamEnvFlagEnabled(env.AGENT_BROWSER_AUTO_CONNECT))
-  )
-    return false;
+  );
+}
+
+export function canUseHeadlessCompatibilityUserAgent(
+  args: string[],
+  env: NodeJS.ProcessEnv = getAgentBrowserProcessEnvironment(),
+): boolean {
+  if (hasExplicitBrowserIdentityFlag(args) || hasBrowserIdentityEnv(env)) return false;
+  if (usesVisibleOrAttachedBrowser(args, env)) return false;
   const engine =
     scanUpstreamGlobalFlagOccurrences(args, "--engine").at(-1)?.value ?? env.AGENT_BROWSER_ENGINE;
   return !engine || engine === "chrome";
@@ -1163,19 +1261,44 @@ export function getStartupScopedFlags(args: string[]): string[] {
   );
 }
 
-export function buildExecutionPlan(
+export interface ExecutionPlanOptions {
+  freshSessionName: string;
+  managedSessionActive: boolean;
+  managedSessionCompatibilityWorkaround?: CompatibilityWorkaround;
+  managedSessionName: string;
+  managedSessionNamespace?: string;
+  sessionMode: SessionMode;
+}
+
+interface ExecutionArgsAnalysis {
+  args: string[];
+  commandInfo: CommandInfo;
+  commandNeedsManagedSession: boolean;
+  explicitNamespace: string | undefined;
+  explicitNamespacePresent: boolean;
+  explicitSessionName: string | undefined;
+  managedSessionNamespace: string | undefined;
+  plainTextInspection: boolean;
+  startupScopedFlags: string[];
+}
+
+interface SessionTargeting {
+  argsToAppend: string[];
+  compatibilityWorkaround: CompatibilityWorkaround | undefined;
+  managedSessionName: string | undefined;
+  namespace: string | undefined;
+  recoveryHint: SessionRecoveryHint | undefined;
+  sessionName: string | undefined;
+  usedImplicitSession: boolean;
+  validationError: string | undefined;
+}
+
+const LAUNCH_SCOPED_RECOVERY_REASON = `Launch-scoped flags (${LAUNCH_SCOPED_FLAG_LABEL}) need a fresh upstream launch once the extension-managed session is already active.`;
+
+function analyzeExecutionArgs(
   args: string[],
-  options: {
-    freshSessionName: string;
-    managedSessionActive: boolean;
-    managedSessionCompatibilityWorkaround?: CompatibilityWorkaround;
-    managedSessionName: string;
-    managedSessionNamespace?: string;
-    sessionMode: SessionMode;
-  },
-): ExecutionPlan {
-  const invalidValueFlag = getInvalidValueFlagDetails(args);
-  const unsupportedIdentityAssignment = getUnsupportedLeadingIdentityAssignment(args);
+  options: ExecutionPlanOptions,
+): ExecutionArgsAnalysis {
   const explicitNamespacePresent =
     scanUpstreamGlobalFlagOccurrences(args, "--namespace").length > 0;
   const explicitNamespace = extractExplicitNamespace(args);
@@ -1192,21 +1315,35 @@ export function buildExecutionPlan(
   );
   const plainTextInspection = isPlainTextInspectionArgs(args);
   const argvDescriptor = parseArgvDescriptor(args);
-  const commandInfo = argvDescriptor.commandInfo;
-  const commandNeedsManagedSession = !plainTextInspection && needsManagedSession(argvDescriptor);
-  const effectiveArgs = plainTextInspection ? [...args] : args.includes("--json") ? [] : ["--json"];
-  let namespace = explicitNamespacePresent ? (explicitNamespace ?? "") : undefined;
-  if (plainTextInspection) {
-    return {
-      commandInfo,
-      effectiveArgs,
-      namespace,
-      plainTextInspection,
-      startupScopedFlags,
-      usedImplicitSession: false,
-    };
-  }
+  return {
+    args,
+    commandInfo: argvDescriptor.commandInfo,
+    commandNeedsManagedSession: !plainTextInspection && needsManagedSession(argvDescriptor),
+    explicitNamespace,
+    explicitNamespacePresent,
+    explicitSessionName: extractExplicitSessionName(args),
+    managedSessionNamespace,
+    plainTextInspection,
+    startupScopedFlags,
+  };
+}
 
+function rejectedExecutionPlan(effectiveArgs: string[], validationError: string): ExecutionPlan {
+  return {
+    commandInfo: {},
+    effectiveArgs,
+    plainTextInspection: false,
+    startupScopedFlags: [],
+    usedImplicitSession: false,
+    validationError,
+  };
+}
+
+function getArgumentRejectionPlan(
+  args: string[],
+  effectiveArgs: string[],
+): ExecutionPlan | undefined {
+  const invalidValueFlag = getInvalidValueFlagDetails(args);
   if (invalidValueFlag) {
     return {
       commandInfo: {},
@@ -1218,153 +1355,238 @@ export function buildExecutionPlan(
       validationError: formatInvalidValueFlagError(invalidValueFlag),
     };
   }
-
+  const unsupportedIdentityAssignment = getUnsupportedLeadingIdentityAssignment(args);
   if (unsupportedIdentityAssignment) {
-    return {
-      commandInfo: {},
+    return rejectedExecutionPlan(
       effectiveArgs,
-      plainTextInspection: false,
-      startupScopedFlags: [],
-      usedImplicitSession: false,
-      validationError: `${unsupportedIdentityAssignment}=... is not supported by agent-browser ${TARGET_AGENT_BROWSER_VERSION}. Pass ${unsupportedIdentityAssignment} and its value as separate arguments.`,
-    };
+      `${unsupportedIdentityAssignment}=... is not supported by agent-browser ${TARGET_AGENT_BROWSER_VERSION}. Pass ${unsupportedIdentityAssignment} and its value as separate arguments.`,
+    );
   }
+  const repeatedFlag = (["--session", "--namespace"] as const).find(
+    (flag) => countExplicitGlobalFlags(args, flag) > 1,
+  );
+  if (!repeatedFlag) return undefined;
+  return rejectedExecutionPlan(
+    effectiveArgs,
+    `Multiple ${repeatedFlag} flags are not supported. Pass a single ${repeatedFlag} value; upstream uses the last occurrence while this wrapper would otherwise mis-attribute managed-session ownership.`,
+  );
+}
 
-  for (const flag of ["--session", "--namespace"] as const) {
-    if (countExplicitGlobalFlags(args, flag) <= 1) continue;
-    return {
-      commandInfo: {},
-      effectiveArgs,
-      plainTextInspection: false,
-      startupScopedFlags: [],
-      usedImplicitSession: false,
-      validationError: `Multiple ${flag} flags are not supported. Pass a single ${flag} value; upstream uses the last occurrence while this wrapper would otherwise mis-attribute managed-session ownership.`,
-    };
-  }
+function buildFreshSessionRecoveryHint(
+  recoveryArgs: string[],
+  reason: string,
+): SessionRecoveryHint {
+  return {
+    exampleArgs: recoveryArgs,
+    exampleParams: { args: recoveryArgs, session_mode: "fresh" },
+    reason,
+    recommendedSessionMode: "fresh",
+  };
+}
 
-  const explicitSessionName = extractExplicitSessionName(args);
+function getInitialSessionNamespace(analysis: ExecutionArgsAnalysis): string | undefined {
+  const { args, explicitNamespace, explicitNamespacePresent, explicitSessionName } = analysis;
   if (explicitSessionName && !isWrapperManagedSessionName(explicitSessionName)) {
-    namespace = resolveAgentBrowserNamespace(
+    return resolveAgentBrowserNamespace(
       args,
       getAgentBrowserProcessEnvironment().AGENT_BROWSER_NAMESPACE,
     );
   }
-  const shouldCreateFreshManagedSession =
-    !explicitSessionName &&
-    options.sessionMode === "fresh" &&
-    commandInfo.command !== undefined &&
-    !isCloseCommand(commandInfo.command);
-  let argsToAppend = args;
-  const requestedCompatibilityWorkaround = getCompatibilityWorkaround(args, commandInfo);
-  let compatibilityWorkaround = requestedCompatibilityWorkaround;
-  if (explicitSessionName && explicitNamespacePresent) {
-    effectiveArgs.push("--namespace", explicitNamespace ?? "");
-    argsToAppend = stripExplicitNamespaceArgs(args);
-  }
-  let managedSessionName: string | undefined;
-  let recoveryHint: SessionRecoveryHint | undefined;
-  let sessionName = explicitSessionName;
-  let usedImplicitSession = false;
-  let validationError: string | undefined;
+  return explicitNamespacePresent ? (explicitNamespace ?? "") : undefined;
+}
 
-  if (!explicitSessionName && options.sessionMode === "auto" && commandNeedsManagedSession) {
-    if (options.managedSessionActive && startupScopedFlags.length > 0) {
-      recoveryHint = {
-        exampleArgs: args,
-        exampleParams: { args, session_mode: "fresh" },
-        reason: `Launch-scoped flags (${LAUNCH_SCOPED_FLAG_LABEL}) need a fresh upstream launch once the extension-managed session is already active.`,
-        recommendedSessionMode: "fresh",
-      };
-      validationError = [
-        `The current extension-managed agent-browser session is already running, so launch-scoped flags ${startupScopedFlags.join(", ")} would be ignored by upstream agent-browser.`,
-        'Retry this call with `session_mode: "fresh"` to force a fresh upstream launch, or pass an explicit `--session ...` if you want to name the new session yourself.',
-      ].join(" ");
-    } else {
-      namespace = explicitNamespacePresent ? (explicitNamespace ?? "") : managedSessionNamespace;
-      if (namespace !== undefined) effectiveArgs.push("--namespace", namespace);
-      effectiveArgs.push("--session", options.managedSessionName);
-      if (explicitNamespacePresent) argsToAppend = stripExplicitNamespaceArgs(args);
-      managedSessionName = options.managedSessionName;
-      sessionName = options.managedSessionName;
-      usedImplicitSession = true;
-    }
-  } else if (shouldCreateFreshManagedSession && commandNeedsManagedSession) {
-    if (namespace !== undefined) effectiveArgs.push("--namespace", namespace);
-    effectiveArgs.push("--session", options.freshSessionName);
-    if (explicitNamespacePresent) argsToAppend = stripExplicitNamespaceArgs(args);
-    managedSessionName = options.freshSessionName;
-    sessionName = options.freshSessionName;
-  }
-
-  const targetsActiveManagedSession =
-    options.managedSessionActive &&
-    sessionName &&
-    getAgentBrowserSessionIdentityKey(sessionName, namespace) ===
-      getAgentBrowserSessionIdentityKey(
-        options.managedSessionName,
-        options.managedSessionNamespace,
-      );
-  if (
-    targetsActiveManagedSession &&
-    startupScopedFlags.length > 0 &&
-    !isCloseCommand(commandInfo.command) &&
-    !validationError
-  ) {
-    const recoveryArgs = explicitSessionName ? stripExplicitSessionArgs(args) : args;
-    recoveryHint = {
-      exampleArgs: recoveryArgs,
-      exampleParams: { args: recoveryArgs, session_mode: "fresh" },
-      reason: `Launch-scoped flags (${LAUNCH_SCOPED_FLAG_LABEL}) need a fresh upstream launch once the extension-managed session is already active.`,
-      recommendedSessionMode: "fresh",
-    };
-    validationError = [
-      `The current extension-managed agent-browser session is already running, so launch-scoped flags ${startupScopedFlags.join(", ")} would replace or be ignored by upstream agent-browser.`,
-      explicitSessionName
-        ? 'Remove the explicit `--session` and retry with `session_mode: "fresh"` to force a fresh upstream launch.'
-        : 'Retry this call with `session_mode: "fresh"` to force a fresh upstream launch.',
+function targetImplicitManagedSession(
+  analysis: ExecutionArgsAnalysis,
+  options: ExecutionPlanOptions,
+  effectiveArgs: string[],
+  targeting: SessionTargeting,
+): void {
+  const { args, startupScopedFlags } = analysis;
+  if (options.managedSessionActive && startupScopedFlags.length > 0) {
+    targeting.recoveryHint = buildFreshSessionRecoveryHint(args, LAUNCH_SCOPED_RECOVERY_REASON);
+    targeting.validationError = [
+      `The current extension-managed agent-browser session is already running, so launch-scoped flags ${startupScopedFlags.join(", ")} would be ignored by upstream agent-browser.`,
+      'Retry this call with `session_mode: "fresh"` to force a fresh upstream launch, or pass an explicit `--session ...` if you want to name the new session yourself.',
     ].join(" ");
+    return;
   }
-  if (targetsActiveManagedSession && canUseHeadlessCompatibilityUserAgent(args)) {
-    if (
-      requestedCompatibilityWorkaround &&
-      !options.managedSessionCompatibilityWorkaround &&
-      !validationError
-    ) {
-      compatibilityWorkaround = undefined;
-      const recoveryArgs = explicitSessionName ? stripExplicitSessionArgs(args) : args;
-      recoveryHint = {
-        exampleArgs: recoveryArgs,
-        exampleParams: { args: recoveryArgs, session_mode: "fresh" },
-        reason:
-          "The requested site compatibility user agent is launch-scoped and needs a fresh browser session.",
-        recommendedSessionMode: "fresh",
-      };
-      validationError = explicitSessionName
-        ? 'The current extension-managed agent-browser session is already running without the user agent required by this site. Remove the explicit `--session` and retry with `session_mode: "fresh"` so the compatibility user agent is applied at launch.'
-        : 'The current extension-managed agent-browser session is already running without the user agent required by this site. Retry this call with `session_mode: "fresh"` so the compatibility user agent is applied at launch.';
-    } else {
-      compatibilityWorkaround =
-        requestedCompatibilityWorkaround ?? options.managedSessionCompatibilityWorkaround;
-    }
+  targeting.namespace = analysis.explicitNamespacePresent
+    ? (analysis.explicitNamespace ?? "")
+    : analysis.managedSessionNamespace;
+  targetManagedSession(analysis, effectiveArgs, targeting, options.managedSessionName);
+  targeting.usedImplicitSession = true;
+}
+
+function targetManagedSession(
+  analysis: ExecutionArgsAnalysis,
+  effectiveArgs: string[],
+  targeting: SessionTargeting,
+  sessionName: string,
+): void {
+  if (targeting.namespace !== undefined) effectiveArgs.push("--namespace", targeting.namespace);
+  effectiveArgs.push("--session", sessionName);
+  if (analysis.explicitNamespacePresent)
+    targeting.argsToAppend = stripExplicitNamespaceArgs(analysis.args);
+  targeting.managedSessionName = sessionName;
+  targeting.sessionName = sessionName;
+}
+
+function shouldCreateFreshManagedSession(
+  analysis: ExecutionArgsAnalysis,
+  options: ExecutionPlanOptions,
+): boolean {
+  const { command } = analysis.commandInfo;
+  return (
+    !analysis.explicitSessionName &&
+    options.sessionMode === "fresh" &&
+    command !== undefined &&
+    !isCloseCommand(command) &&
+    analysis.commandNeedsManagedSession
+  );
+}
+
+function targetsActiveManagedSession(
+  options: ExecutionPlanOptions,
+  targeting: SessionTargeting,
+): boolean {
+  if (!options.managedSessionActive || !targeting.sessionName) return false;
+  return (
+    getAgentBrowserSessionIdentityKey(targeting.sessionName, targeting.namespace) ===
+    getAgentBrowserSessionIdentityKey(options.managedSessionName, options.managedSessionNamespace)
+  );
+}
+
+function getFreshSessionRecoveryArgs(analysis: ExecutionArgsAnalysis): string[] {
+  return analysis.explicitSessionName ? stripExplicitSessionArgs(analysis.args) : analysis.args;
+}
+
+function rejectLaunchScopedFlagsForActiveSession(
+  analysis: ExecutionArgsAnalysis,
+  targeting: SessionTargeting,
+): void {
+  const { startupScopedFlags } = analysis;
+  if (startupScopedFlags.length === 0 || isCloseCommand(analysis.commandInfo.command)) return;
+  if (targeting.validationError) return;
+  targeting.recoveryHint = buildFreshSessionRecoveryHint(
+    getFreshSessionRecoveryArgs(analysis),
+    LAUNCH_SCOPED_RECOVERY_REASON,
+  );
+  targeting.validationError = [
+    `The current extension-managed agent-browser session is already running, so launch-scoped flags ${startupScopedFlags.join(", ")} would replace or be ignored by upstream agent-browser.`,
+    analysis.explicitSessionName
+      ? 'Remove the explicit `--session` and retry with `session_mode: "fresh"` to force a fresh upstream launch.'
+      : 'Retry this call with `session_mode: "fresh"` to force a fresh upstream launch.',
+  ].join(" ");
+}
+
+function reconcileActiveSessionCompatibility(
+  analysis: ExecutionArgsAnalysis,
+  options: ExecutionPlanOptions,
+  targeting: SessionTargeting,
+  requestedCompatibilityWorkaround: CompatibilityWorkaround | undefined,
+): void {
+  if (!canUseHeadlessCompatibilityUserAgent(analysis.args)) return;
+  if (
+    !requestedCompatibilityWorkaround ||
+    options.managedSessionCompatibilityWorkaround ||
+    targeting.validationError
+  ) {
+    targeting.compatibilityWorkaround =
+      requestedCompatibilityWorkaround ?? options.managedSessionCompatibilityWorkaround;
+    return;
   }
-  if (compatibilityWorkaround && !targetsActiveManagedSession) {
+  targeting.compatibilityWorkaround = undefined;
+  targeting.recoveryHint = buildFreshSessionRecoveryHint(
+    getFreshSessionRecoveryArgs(analysis),
+    "The requested site compatibility user agent is launch-scoped and needs a fresh browser session.",
+  );
+  targeting.validationError = analysis.explicitSessionName
+    ? 'The current extension-managed agent-browser session is already running without the user agent required by this site. Remove the explicit `--session` and retry with `session_mode: "fresh"` so the compatibility user agent is applied at launch.'
+    : 'The current extension-managed agent-browser session is already running without the user agent required by this site. Retry this call with `session_mode: "fresh"` so the compatibility user agent is applied at launch.';
+}
+
+function buildSessionExecutionPlan(
+  analysis: ExecutionArgsAnalysis,
+  options: ExecutionPlanOptions,
+  effectiveArgs: string[],
+): ExecutionPlan {
+  const { args, explicitNamespacePresent, explicitSessionName } = analysis;
+  const requestedCompatibilityWorkaround = getCompatibilityWorkaround(args, analysis.commandInfo);
+  const targeting: SessionTargeting = {
+    argsToAppend: args,
+    compatibilityWorkaround: requestedCompatibilityWorkaround,
+    managedSessionName: undefined,
+    namespace: getInitialSessionNamespace(analysis),
+    recoveryHint: undefined,
+    sessionName: explicitSessionName,
+    usedImplicitSession: false,
+    validationError: undefined,
+  };
+  if (explicitSessionName && explicitNamespacePresent) {
+    effectiveArgs.push("--namespace", analysis.explicitNamespace ?? "");
+    targeting.argsToAppend = stripExplicitNamespaceArgs(args);
+  }
+  if (
+    !explicitSessionName &&
+    options.sessionMode === "auto" &&
+    analysis.commandNeedsManagedSession
+  ) {
+    targetImplicitManagedSession(analysis, options, effectiveArgs, targeting);
+  } else if (shouldCreateFreshManagedSession(analysis, options)) {
+    targetManagedSession(analysis, effectiveArgs, targeting, options.freshSessionName);
+  }
+  const targetsActiveSession = targetsActiveManagedSession(options, targeting);
+  if (targetsActiveSession) {
+    rejectLaunchScopedFlagsForActiveSession(analysis, targeting);
+    reconcileActiveSessionCompatibility(
+      analysis,
+      options,
+      targeting,
+      requestedCompatibilityWorkaround,
+    );
+  }
+  if (targeting.compatibilityWorkaround && !targetsActiveSession) {
     effectiveArgs.push("--user-agent", getDefaultHeadlessCompatUserAgent());
   }
-  effectiveArgs.push(...argsToAppend);
-
+  effectiveArgs.push(...targeting.argsToAppend);
   return {
-    commandInfo,
-    compatibilityWorkaround,
+    commandInfo: analysis.commandInfo,
+    compatibilityWorkaround: targeting.compatibilityWorkaround,
     effectiveArgs,
-    managedSessionName,
-    namespace,
-    plainTextInspection,
-    recoveryHint,
-    sessionName,
-    startupScopedFlags,
-    usedImplicitSession,
-    validationError,
+    managedSessionName: targeting.managedSessionName,
+    namespace: targeting.namespace,
+    plainTextInspection: analysis.plainTextInspection,
+    recoveryHint: targeting.recoveryHint,
+    sessionName: targeting.sessionName,
+    startupScopedFlags: analysis.startupScopedFlags,
+    usedImplicitSession: targeting.usedImplicitSession,
+    validationError: targeting.validationError,
   };
+}
+
+function getInitialEffectiveArgs(args: string[], plainTextInspection: boolean): string[] {
+  if (plainTextInspection) return [...args];
+  return args.includes("--json") ? [] : ["--json"];
+}
+
+export function buildExecutionPlan(args: string[], options: ExecutionPlanOptions): ExecutionPlan {
+  const analysis = analyzeExecutionArgs(args, options);
+  const { plainTextInspection } = analysis;
+  const effectiveArgs = getInitialEffectiveArgs(args, plainTextInspection);
+  if (plainTextInspection) {
+    return {
+      commandInfo: analysis.commandInfo,
+      effectiveArgs,
+      namespace: analysis.explicitNamespacePresent ? (analysis.explicitNamespace ?? "") : undefined,
+      plainTextInspection,
+      startupScopedFlags: analysis.startupScopedFlags,
+      usedImplicitSession: false,
+    };
+  }
+  return (
+    getArgumentRejectionPlan(args, effectiveArgs) ??
+    buildSessionExecutionPlan(analysis, options, effectiveArgs)
+  );
 }
 
 export function chooseOpenResultTabCorrection(options: {

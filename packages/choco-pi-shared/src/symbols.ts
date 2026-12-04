@@ -1,15 +1,8 @@
 import type { RuntimeValue } from "./runtime-values.ts";
 
-export const GLOBAL_SYMBOLS = Object.freeze({
-  stopControl: Symbol.for("choco-pi:stop-control/v1"),
-  subagentsManager: Symbol.for("pi-subagents:manager"),
-  compactionBackgroundAdoption: Symbol.for("choco-pi:compaction-background-adoption"),
-  usageLimitPolicy: Symbol.for("choco-pi.usage-limit-policy"),
-  toolScope: Symbol.for("choco-pi.tool-scope.v1"),
-});
-
-export function readGlobalSlot(key: symbol): RuntimeValue {
-  const value: RuntimeValue = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
+/** Reads the own data value of the `globalThis` property `key`; accessors and inherited properties read as `undefined`. */
+export function readGlobalSlot(key: PropertyKey): RuntimeValue {
+  const value: unknown = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
   return value;
 }
 

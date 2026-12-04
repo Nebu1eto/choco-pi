@@ -1,3 +1,4 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { propertiesWhen, type RuntimeValue } from "../../lib/runtime-values.ts";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { renderReviewMarkdown } from "../core/markdown-export.ts";
@@ -99,7 +100,9 @@ export async function settleCoordinateWork(
         ),
       ).then(() => "settled" as const),
       new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), remaining);
+        timer = setTimeout(() => {
+          resolve("timeout");
+        }, remaining);
       }),
     ]);
     clearTimeout(timer);
@@ -130,16 +133,14 @@ export function leave(ctx: ReviewContext): void {
   ctx.saveFailedFor = undefined;
   const token = (ctx.tokens += 1);
   const kept = prepareRecord(ctx, pendingComments(ctx));
-  const timer = setTimeout(
-    () =>
-      leaveSaveFailed(
-        ctx,
-        token,
-        new Error(`Saving the review took longer than ${ctx.leaveSaveMs / 1000} s.`),
-        kept,
-      ),
-    ctx.leaveSaveMs,
-  );
+  const timer = setTimeout(() => {
+    leaveSaveFailed(
+      ctx,
+      token,
+      new Error(`Saving the review took longer than ${ctx.leaveSaveMs / 1000} s.`),
+      kept,
+    );
+  }, ctx.leaveSaveMs);
   ctx.phase = { kind: "leaving", token, timer };
   notify(ctx, "Saving the review… q again leaves without saving.", "info");
   ctx.tui.requestRender();
@@ -153,7 +154,9 @@ export function leave(ctx: ReviewContext): void {
     () => {
       if (owns(ctx, token)) close(ctx, { action: "save", record: kept });
     },
-    (error: RuntimeValue) => leaveSaveFailed(ctx, token, error, kept),
+    (cause: unknown) => {
+      leaveSaveFailed(ctx, token, cause, kept);
+    },
   );
 }
 
@@ -169,83 +172,97 @@ export function leaveSaveFailed(
   ctx.saveFailedFor = kept;
   notify(
     ctx,
-    `${error instanceof Error ? error.message : String(error)} Leave again to close without saving; after any change, leaving tries to save again.`,
+    `${errorMessage(error)} Leave again to close without saving; after any change, leaving tries to save again.`,
     "error",
   );
   ctx.tui.requestRender();
+}
+
+type FinishOutcome = { verdict: ReviewRecord["verdict"]; body: string };
+
+const PULL_REQUEST_OUTCOMES = [
+  "Comment",
+  "Approve",
+  "Request changes",
+  "Pending draft to inspect on GitHub",
+] as const;
+
+const PULL_REQUEST_VERDICTS = new Map<string, ReviewRecord["verdict"]>([
+  ["Comment", "comment"],
+  ["Approve", "approve"],
+  ["Request changes", "request-changes"],
+]);
+
+async function pullRequestOutcome(
+  ctx: ReviewContext,
+  token: number,
+): Promise<FinishOutcome | undefined> {
+  const selected = await withHostPrompt(ctx, () =>
+    ctx.options.host.select("Pull request outcome", [...PULL_REQUEST_OUTCOMES]),
+  );
+  if (selected === undefined || !owns(ctx, token)) return undefined;
+  const verdict = PULL_REQUEST_VERDICTS.get(selected);
+  const body = await withHostPrompt(ctx, () =>
+    ctx.options.host.input(
+      "Overall review summary (required for comment and request changes)",
+      ctx.record.body ?? "",
+    ),
+  );
+  if (body === undefined || !owns(ctx, token)) return undefined;
+  return { verdict, body: body.trim() };
+}
+
+function applyFinishOutcome(ctx: ReviewContext, chosen: FinishOutcome): void {
+  const { verdict: _verdict, body: _body, ...rest } = ctx.record;
+  ctx.record = {
+    ...rest,
+    ...propertiesWhen(!(chosen.verdict === undefined), () => ({ verdict: chosen.verdict })),
+    ...propertiesWhen(chosen.body, () => ({ body: chosen.body })),
+  };
+}
+
+async function saveFinishedReview(
+  ctx: ReviewContext,
+  token: number,
+  unconfirmed: NonNullable<Awaited<ReturnType<typeof settleCoordinateWork>>>,
+): Promise<void> {
+  const kept = prepareRecord(ctx, unconfirmed);
+  await ctx.options.store.save(kept);
+  if (!owns(ctx, token)) return;
+  const markdown = renderReviewMarkdown(kept, { hiddenPaths: hiddenCommentPaths(ctx) });
+  const agentInstruction = composeSessionReviewInstruction(
+    kept,
+    markdown,
+    ctx.options.includesWorkingTree ?? targetIncludesWorkingTree(kept.target),
+  );
+  const finished = close(ctx, {
+    action: "finish",
+    record: kept,
+    markdown,
+    ...propertiesWhen(agentInstruction, () => ({ agentInstruction })),
+    ...propertiesWhen(ctx.expansions.size, () => ({ expandedContext: new Map(ctx.expansions) })),
+  });
+  if (finished && agentInstruction) ctx.options.host.setEditorText(agentInstruction);
 }
 
 export async function finish(ctx: ReviewContext): Promise<void> {
   if (ctx.closed || ctx.phase.kind !== "open") return;
   const token = (ctx.tokens += 1);
   ctx.phase = { kind: "finishing", token };
-  let outcome: { verdict: ReviewRecord["verdict"]; body: string } | undefined;
   try {
-    if (ctx.record.target.kind === "pr") {
-      const choices = [
-        "Comment",
-        "Approve",
-        "Request changes",
-        "Pending draft to inspect on GitHub",
-      ] as const;
-      const selected = await withHostPrompt(ctx, () =>
-        ctx.options.host.select("Pull request outcome", [...choices]),
-      );
-      if (selected === undefined || !owns(ctx, token)) return;
-      const verdict =
-        selected === choices[0]
-          ? "comment"
-          : selected === choices[1]
-            ? "approve"
-            : selected === choices[2]
-              ? "request-changes"
-              : undefined;
-      const body = await withHostPrompt(ctx, () =>
-        ctx.options.host.input(
-          "Overall review summary (required for comment and request changes)",
-          ctx.record.body ?? "",
-        ),
-      );
-      if (body === undefined || !owns(ctx, token)) return;
-      outcome = { verdict, body: body.trim() };
-    }
+    const isPullRequest = ctx.record.target.kind === "pr";
+    const outcome = isPullRequest ? await pullRequestOutcome(ctx, token) : undefined;
+    if (isPullRequest && !outcome) return;
     const unconfirmed = await settleCoordinateWork(ctx, token);
     if (unconfirmed === undefined || !owns(ctx, token)) return;
-    if (outcome) {
-      const { verdict: _verdict, body: _body, ...rest } = ctx.record;
-      const chosen = outcome;
-      ctx.record = {
-        ...rest,
-        ...propertiesWhen(!(chosen.verdict === undefined), () => ({
-          verdict: chosen.verdict,
-        })),
-        ...propertiesWhen(chosen.body, () => ({ body: chosen.body })),
-      };
-    }
-    const kept = prepareRecord(ctx, unconfirmed);
-    await ctx.options.store.save(kept);
-    if (!owns(ctx, token)) return;
-    const markdown = renderReviewMarkdown(kept, { hiddenPaths: hiddenCommentPaths(ctx) });
-    const agentInstruction = composeSessionReviewInstruction(
-      kept,
-      markdown,
-      ctx.options.includesWorkingTree ?? targetIncludesWorkingTree(kept.target),
-    );
-    const finished = close(ctx, {
-      action: "finish",
-      record: kept,
-      markdown,
-      ...propertiesWhen(agentInstruction, () => ({ agentInstruction })),
-      ...propertiesWhen(ctx.expansions.size, () => ({ expandedContext: new Map(ctx.expansions) })),
-    });
-    if (finished && agentInstruction) ctx.options.host.setEditorText(agentInstruction);
+    if (outcome) applyFinishOutcome(ctx, outcome);
+    await saveFinishedReview(ctx, token, unconfirmed);
   } catch (error) {
     if (owns(ctx, token)) throw error;
   } finally {
     if (owns(ctx, token)) ctx.phase = { kind: "open" };
   }
 }
-
 export function renderFailed(ctx: ReviewContext, error: RuntimeValue): void {
   if (ctx.renderFailure) return;
   ctx.renderFailure = { error };
@@ -263,18 +280,20 @@ export function renderFailed(ctx: ReviewContext, error: RuntimeValue): void {
     void Promise.resolve()
       .then(() => ctx.options.store.save(kept))
       .then(
-        () =>
+        () => {
           hostNotice(
             ctx,
             `The review could not be drawn (${reason}) and was closed. Your comments and reviewed marks were saved; /review-assist resume opens it again.`,
             "warning",
-          ),
-        (saveError: RuntimeValue) =>
+          );
+        },
+        (cause: unknown) => {
           hostNotice(
             ctx,
-            `The review could not be drawn (${reason}) and was closed, and saving it failed (${failureLine(saveError)}); the review is as it was last saved.`,
+            `The review could not be drawn (${reason}) and was closed, and saving it failed (${failureLine(cause)}); the review is as it was last saved.`,
             "error",
-          ),
+          );
+        },
       );
   });
 }

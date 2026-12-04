@@ -55,6 +55,7 @@ async function worktreeText(context: ExcerptContext, path: string): Promise<stri
     case "unreadable":
       return unavailable(read.reason);
     case "text":
+    default:
       return read.symlink ? unavailable("Symbolic link.") : read.content.toString("utf8");
   }
 }

@@ -1,5 +1,8 @@
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
+import { hasRuntimeType, isRecord, type RuntimeRecord } from "../parsing.ts";
 import { getEditableRefEvidence } from "./editable-ref-evidence.ts";
+import { isAgentBrowserResultRecord, parseAgentBrowserResultRecord } from "./runtime-guards.ts";
 import type { AgentBrowserResultRecord } from "./contracts.ts";
 import { compareRefIds, normalizeWhitespace } from "./text.ts";
 
@@ -20,28 +23,30 @@ export interface SnapshotLineRefInfo {
   role: string;
 }
 
-export function getSnapshotRefRecord<Value>(data: Value): AgentBrowserResultRecord | undefined {
-  if (!isRecord(data)) return undefined;
-  const refs = isRecord(data.refs)
-    ? data.refs
-    : isRecord(data.snapshot) && isRecord(data.snapshot.refs)
-      ? data.snapshot.refs
-      : undefined;
-  if (!refs) return undefined;
-  // SAFETY: the upstream snapshot contract defines refs as a JSON object keyed by ref id; these checks establish both enclosing object levels.
-  return refs as AgentBrowserResultRecord;
+function findSnapshotRefs(data: RuntimeRecord<RuntimeValue>): RuntimeValue {
+  if (isRecord(data.refs)) return data.refs;
+  if (isRecord(data.snapshot) && isRecord(data.snapshot.refs)) return data.snapshot.refs;
+  return undefined;
 }
 
-export function getSnapshotLineTextByRef<Value>(data: Value): Map<string, string> {
-  const snapshot =
-    isRecord(data) && hasRuntimeType(data.snapshot, "string")
-      ? data.snapshot
-      : isRecord(data) && isRecord(data.snapshot) && hasRuntimeType(data.snapshot.tree, "string")
-        ? data.snapshot.tree
-        : "";
+export function getSnapshotRefRecord(data: RuntimeValue): AgentBrowserResultRecord | undefined {
+  if (!isRecord(data)) return undefined;
+  return parseAgentBrowserResultRecord(findSnapshotRefs(data));
+}
+
+function getSnapshotTreeText(data: RuntimeValue): string {
+  if (!isRecord(data)) return "";
+  if (hasRuntimeType(data.snapshot, "string")) return data.snapshot;
+  if (isRecord(data.snapshot) && hasRuntimeType(data.snapshot.tree, "string"))
+    return data.snapshot.tree;
+  return "";
+}
+
+export function getSnapshotLineTextByRef(data: RuntimeValue): Map<string, string> {
+  const snapshot = getSnapshotTreeText(data);
   const lineByRef = new Map<string, string>();
   for (const line of snapshot.split("\n")) {
-    const ref = line.match(/\bref=([^,\]\s]+)/)?.[1];
+    const ref = /\bref=([^,\]\s]+)/.exec(line)?.[1];
     if (!ref || lineByRef.has(ref)) continue;
     lineByRef.set(ref, line);
   }
@@ -61,8 +66,7 @@ export function getSnapshotRefEntries<Value>(data: Record<string, Value>): Snaps
       const role =
         hasRuntimeType(value.role, "string") && value.role.length > 0 ? value.role : "unknown";
       const isEditable = getEditableRefEvidence({ ref: value });
-      // SAFETY: agent-browser snapshot refs come from parsed CLI JSON, and isRecord above excludes scalar and array entries.
-      const refData = value as AgentBrowserResultRecord;
+      const refData = isAgentBrowserResultRecord(value) ? value : undefined;
       return { id, isEditable, name, refData, role } satisfies SnapshotRefEntry;
     })
     .sort((a, b) => compareRefIds(a.id, b.id));
@@ -76,8 +80,8 @@ function isEditableSnapshotLine(line: SnapshotLineRefInfo): boolean | undefined 
     : undefined;
 }
 
-export function getSnapshotRefRole<Value>(
-  entry: Value,
+export function getSnapshotRefRole(
+  entry: RuntimeValue,
   editableEvidence: boolean | undefined,
 ): string {
   const role = isRecord(entry) ? entry.role : undefined;

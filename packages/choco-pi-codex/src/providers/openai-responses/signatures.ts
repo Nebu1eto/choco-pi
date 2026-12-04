@@ -29,7 +29,7 @@ export function parseTextSignature(
   if (!signature) return undefined;
   if (signature.startsWith("{")) {
     try {
-      const parsed: object = JSON.parse(signature);
+      const parsed: unknown = JSON.parse(signature);
       if (textSignatureValidator.check(parsed)) {
         return parsed.phase === "commentary" || parsed.phase === "final_answer"
           ? { id: parsed.id, phase: parsed.phase }

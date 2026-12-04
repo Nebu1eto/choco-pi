@@ -68,7 +68,8 @@ export async function resolveZentuiFile(subpath: string): Promise<string | undef
 
 export async function importAtRuntime(path: string): Promise<RuntimeValue> {
   const specifier = pathToFileURL(path).href;
-  return await import(specifier);
+  const loaded: unknown = await import(specifier);
+  return loaded;
 }
 
 export async function importZentuiModule(subpath: string): Promise<ZentuiModule | undefined> {

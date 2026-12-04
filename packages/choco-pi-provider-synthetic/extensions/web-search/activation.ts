@@ -1,4 +1,5 @@
 import { compile, obj, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export type WebSearchEntitlement = "unknown" | "subscription" | "pay-as-you-go";
 
@@ -8,6 +9,14 @@ const hasPrefixLock = compile(obj({ isLocked: unknown() }, { open: true })).chec
 
 const PREFIX_LOCK_SYMBOL = Symbol.for("choco-pi.prefix.locked");
 
+interface PrefixLock {
+  isLocked: () => RuntimeValue;
+}
+
+function isPrefixLock(value: RuntimeValue): value is PrefixLock {
+  return hasPrefixLock(value) && value.isLocked instanceof Function;
+}
+
 export interface WebSearchActivationHost {
   getAllTools: () => Array<{ name: string }>;
   getActiveTools: () => string[];
@@ -15,12 +24,11 @@ export interface WebSearchActivationHost {
 }
 
 function isPrefixLocked(): boolean {
-  const prefixLock = Object.getOwnPropertyDescriptor(globalThis, PREFIX_LOCK_SYMBOL)?.value;
-  return (
-    hasPrefixLock(prefixLock) &&
-    prefixLock.isLocked instanceof Function &&
-    prefixLock.isLocked() === true
-  );
+  const prefixLock: unknown = Object.getOwnPropertyDescriptor(
+    globalThis,
+    PREFIX_LOCK_SYMBOL,
+  )?.value;
+  return isPrefixLock(prefixLock) && prefixLock.isLocked() === true;
 }
 
 export function shouldActivateWebSearch(

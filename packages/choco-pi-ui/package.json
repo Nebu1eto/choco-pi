@@ -19,8 +19,8 @@
     "access": "public"
   },
   "scripts": {
-    "lint": "oxlint",
-    "typecheck": "tsc --noEmit",
+    "lint": "TSRS_FAST=0 oxlint",
+    "typecheck": "tsrs --noEmit",
     "test": "node --test tests/*.test.ts",
     "pi:dev": "${PI_BIN:-/opt/homebrew/bin/pi} --no-extensions -e ./extensions/zentui/index.ts",
     "pi:install-local": "${PI_BIN:-/opt/homebrew/bin/pi} install ./ -l",
@@ -38,10 +38,9 @@
     "@earendil-works/pi-coding-agent": "~1.8.0",
     "@earendil-works/pi-schema": "~1.8.0",
     "@earendil-works/pi-tui": "~1.8.0",
-    "@types/node": "^26.0.0",
-    "oxfmt": "0.64.0",
-    "oxlint": "1.79.0",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.11",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "~1.8.0",

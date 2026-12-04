@@ -10,7 +10,7 @@ export function readFileContent(filePath: string): string | undefined {
 }
 
 export function parseToolLine(line: string, toolName: string, filePath: string): Diagnostic | null {
-  const match = line.match(/^(.+?):(\d+):(\d+)\s+(.+?)\s*\((.+?)\)/);
+  const match = /^(.+?):(\d+):(\d+)\s+(.+?)\s*\((.+?)\)/.exec(line);
   if (!match) return null;
 
   return {

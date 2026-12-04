@@ -23,6 +23,7 @@ import {
   type WireCapture,
   type WireMessage,
 } from "../src/anthropic/capture.ts";
+import { requestBodyText } from "./request-body.ts";
 
 const MODEL: Model<"anthropic-messages"> = {
   id: "claude-haiku-5-5",
@@ -120,9 +121,9 @@ async function wireFor(messages: readonly Message[]): Promise<WireMessage[]> {
     {
       apiKey: "native-non-secret-placeholder",
       maxRetries: 0,
-      fetch: async (_url, init) => {
-        bodies.push(String(init?.body ?? ""));
-        return okResponse();
+      fetch: (_url, init) => {
+        bodies.push(requestBodyText(init));
+        return Promise.resolve(okResponse());
       },
     },
   );

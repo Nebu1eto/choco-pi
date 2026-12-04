@@ -77,11 +77,13 @@ function observeCoordinator(
   existing.add(coordinator);
   owned.push(coordinator);
   const previous = Object.getOwnPropertyDescriptor(coordinator, "registerConsumer");
-  const original = coordinator.registerConsumer;
+  const original = coordinator.registerConsumer.bind(coordinator);
   const wrapped = (consumer: AdoptionConsumer) =>
     registerObserved(state, coordinator, original, consumer);
   coordinator.registerConsumer = wrapped;
-  restores.push(() => restoreRegistrar(coordinator, wrapped, previous));
+  restores.push(() => {
+    restoreRegistrar(coordinator, wrapped, previous);
+  });
 }
 function restoreSet(
   map: Map<string, CoordinatorApi>,
@@ -95,7 +97,7 @@ function restoreSet(
 export function installConsumerProbe(recorder: Recorder) {
   const map = getRegistry().coordinators;
   const previous = Object.getOwnPropertyDescriptor(map, "set");
-  const originalSet = map.set;
+  const originalSet = map.set.bind(map);
   const existing = new Set(map.values());
   const restores: (() => void)[] = [];
   const ownedCoordinators: CoordinatorApi[] = [];

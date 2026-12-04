@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createPiHookBackends, executeHandler } from "../src/index.ts";
 import type { HookInput } from "../src/index.ts";
+import { makeExtensionApi } from "./host-fixtures.ts";
 
 const input: HookInput = {
   session_id: "s",
@@ -13,11 +13,6 @@ const input: HookInput = {
   cwd: process.cwd(),
   hook_event_name: "Stop",
 };
-
-function extensionApi(value: Partial<ExtensionAPI>): ExtensionAPI {
-  // SAFETY: Tests exercise only the event-bus member supplied by each focused double.
-  return value as ExtensionAPI;
-}
 
 test("prompt and agent hooks use a dedicated Pi evaluator without caller backends", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hook-pi-"));
@@ -30,7 +25,7 @@ test("prompt and agent hooks use a dedicated Pi evaluator without caller backend
     else process.env.CHOCO_PI_HOOKS_PI_BIN = previous;
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const pi = extensionApi({ events: { emit() {}, on: () => () => undefined } });
+  const pi = makeExtensionApi({ events: { emit() {}, on: () => () => undefined } });
   const backend = createPiHookBackends(pi).model;
   assert.ok(backend);
   const result = await backend(

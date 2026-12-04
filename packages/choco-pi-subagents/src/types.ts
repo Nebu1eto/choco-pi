@@ -1,10 +1,30 @@
-import type { ThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, CreateAgentSessionOptions } from "@earendil-works/pi-coding-agent";
+import { compile, oneOf } from "@earendil-works/pi-schema";
 import type { JournalRunOptions } from "./revival-journal.ts";
 import type { SubagentUsageLimit } from "./usage-limit-seam.ts";
 import type { LifetimeUsage } from "./usage.ts";
 
-export type { SubagentUsageLimit, ThinkingLevel };
+export type { SubagentUsageLimit };
+
+export type ThinkingLevel = NonNullable<CreateAgentSessionOptions["thinkingLevel"]>;
+
+const thinkingLevels = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const satisfies readonly ThinkingLevel[];
+
+export const ThinkingLevelSchema = oneOf(thinkingLevels);
+
+export const isThinkingLevel = compile(ThinkingLevelSchema).check;
+
+const isolationModes = ["worktree", "off"] as const satisfies readonly IsolationMode[];
+
+export const IsolationModeSchema = oneOf(isolationModes);
 
 export type SubagentType = string;
 

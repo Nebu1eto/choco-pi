@@ -19,7 +19,9 @@ async function settle<T>(work: Promise<T>): Promise<Bounded<T>> {
 export async function within<T>(work: Promise<T>, ms: number): Promise<Bounded<T>> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<Bounded<T>>((resolve) => {
-    timer = setTimeout(() => resolve({ ok: false, error: `timeout after ${ms}ms` }), ms);
+    timer = setTimeout(() => {
+      resolve({ ok: false, error: `timeout after ${ms}ms` });
+    }, ms);
   });
   try {
     return await Promise.race([settle(work), timeout]);
@@ -41,12 +43,12 @@ export interface Exit {
 export function exitOf(child: ChildProcess): Promise<Exit> {
   if (exited(child)) return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
   return new Promise((resolve) => {
-    child.once("exit", (code: number | null, signal: NodeJS.Signals | null) =>
-      resolve({ code, signal }),
-    );
-    child.once("error", (error: Error) =>
-      resolve({ code: null, signal: null, error: error.message }),
-    );
+    child.once("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+      resolve({ code, signal });
+    });
+    child.once("error", (error: Error) => {
+      resolve({ code: null, signal: null, error: error.message });
+    });
   });
 }
 
@@ -59,8 +61,12 @@ function signal(child: ChildProcess, name: NodeJS.Signals): void {
 
 export function escalate(child: ChildProcess, graceMs = KILL_GRACE_MS): () => void {
   signal(child, "SIGTERM");
-  const timer = setTimeout(() => signal(child, "SIGKILL"), graceMs);
-  const clear = (): void => clearTimeout(timer);
+  const timer = setTimeout(() => {
+    signal(child, "SIGKILL");
+  }, graceMs);
+  const clear = (): void => {
+    clearTimeout(timer);
+  };
   child.once("exit", clear);
   return clear;
 }

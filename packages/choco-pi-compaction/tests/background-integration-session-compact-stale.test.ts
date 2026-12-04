@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -61,19 +62,20 @@ const SIDECAR = {
 function textSummarizer(model: Model<Api>): TextSummarizer {
   return {
     scope: { provider: model.provider, model: model.id, baseUrl: model.baseUrl },
-    summarize: async () => ({
-      text: SUMMARY,
-      usage: {
-        input: 10,
-        output: 5,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 15,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "stop",
-      toolCallCount: 0,
-    }),
+    summarize: () =>
+      Promise.resolve({
+        text: SUMMARY,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        toolCallCount: 0,
+      }),
   };
 }
 
@@ -104,7 +106,8 @@ function startHost(extensions: readonly ExtensionFactory[]): Promise<Host> {
   return createHost({
     contextWindow: 100_000,
     extensions,
-    respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 }),
+    respond: (index) =>
+      Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 })),
   });
 }
 
@@ -113,9 +116,17 @@ interface HostCompactCounter {
   readonly restore: () => void;
 }
 
+interface HostCompactPrototype {
+  compact: (
+    this: AgentSession,
+    ...args: Parameters<AgentSession["compact"]>
+  ) => ReturnType<AgentSession["compact"]>;
+}
+
 function countHostCompact(): HostCompactCounter {
   assert.equal(liveSessionCompactDefers(), 0, "no bridge is installed yet");
-  const hostCompact = AgentSession.prototype.compact;
+  const hostPrototype: HostCompactPrototype = AgentSession.prototype;
+  const hostCompact = hostPrototype.compact;
   let calls = 0;
   AgentSession.prototype.compact = async function countedCompact(
     this: AgentSession,
@@ -169,7 +180,13 @@ function pendingDefer(): PendingDefer {
     markOffered();
     return decided;
   };
-  return { defer, offered, settle: (outcome) => settle(outcome) };
+  return {
+    defer,
+    offered,
+    settle: (outcome) => {
+      settle(outcome);
+    },
+  };
 }
 
 async function withBridge(

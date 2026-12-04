@@ -188,17 +188,17 @@ test("env carries the lineage root, keeps inherited values and exposes the previ
       {},
     );
     assert.equal(
-      scratchEnv("child", { PI_ROOT_SESSION_ID: "inherited" })["PI_SCRATCH_DIR"],
+      scratchEnv("child", { PI_ROOT_SESSION_ID: "inherited" }).PI_SCRATCH_DIR,
       "/tmp/choco-pi/inherited/",
     );
     setPreviousScratchDir("plain", "/tmp/choco-pi/old/");
-    assert.equal(scratchEnv("plain", NO_ENV)["PI_PREVIOUS_SCRATCH_DIR"], "/tmp/choco-pi/old/");
+    assert.equal(scratchEnv("plain", NO_ENV).PI_PREVIOUS_SCRATCH_DIR, "/tmp/choco-pi/old/");
   } finally {
     unregisterScratchRoot("child");
     unregisterScratchRoot("grandchild");
     unregisterScratchRoot("plain");
   }
-  assert.equal(scratchEnv("child", NO_ENV)["PI_ROOT_SESSION_ID"], "child");
+  assert.equal(scratchEnv("child", NO_ENV).PI_ROOT_SESSION_ID, "child");
 });
 
 test("a fork or resume that changes the session id owes one notice naming both directories", () => {

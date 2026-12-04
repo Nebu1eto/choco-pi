@@ -24,7 +24,12 @@ import {
   type SourceCollectionResult,
 } from "../source-filter.ts";
 import { logTreeSitter, logTreeSitterCacheStats } from "../tree-sitter-logger.ts";
-import { queriesForLanguage, queryLoader } from "../tree-sitter-query-loader.ts";
+import {
+  queriesForLanguage,
+  queryLoader,
+  type TreeSitterQuery,
+} from "../tree-sitter-query-loader.ts";
+import type { StructuralMatch } from "../tree-sitter/shared.ts";
 import {
   EXT_TO_LANG,
   getSharedTreeSitterClient,
@@ -90,179 +95,300 @@ interface FileMajorScan {
   wasmAborted: boolean;
 }
 
+type AstGrepLanguage = NonNullable<ReturnType<typeof astGrepGetLang>>;
+
+type GraphIrCapture = Awaited<ReturnType<typeof captureReviewGraphStructuralIr>>;
+
+type SharedTreeSitterClient = NonNullable<ReturnType<typeof getSharedTreeSitterClient>>;
+
+interface ProjectScanSession {
+  cwd: string;
+  signal: AbortSignal | undefined;
+  client: SharedTreeSitterClient | undefined;
+  queryMap: Awaited<ReturnType<typeof queryLoader.loadQueries>> | undefined;
+  facts: FactStore;
+  pi: { getFlag: () => undefined };
+  sgModule: Awaited<ReturnType<typeof loadSg>>;
+  treeSitter: ProjectDiagnostic[];
+  factRules: ProjectDiagnostic[];
+  astGrep: ProjectDiagnostic[];
+  phaseOneFilesScanned: number;
+  astGrepFilesScanned: number;
+  astGrepDurationMs: number;
+  filesScanned: number;
+  wasmAborted: boolean;
+}
+
+interface FileScanPlan {
+  langId: string | undefined;
+  factEligible: boolean;
+  astGrepLang: AstGrepLanguage | undefined;
+}
+
+type FileExtraction = { stopped: true } | { stopped: false; graphIr: GraphIrCapture | undefined };
+
+const STOPPED: FileExtraction = { stopped: true };
+
+async function createScanSession(
+  cwd: string,
+  fileCount: number,
+  signal: AbortSignal | undefined,
+): Promise<ProjectScanSession> {
+  const client = getSharedTreeSitterClient() ?? undefined;
+  client?.ensureTreeCacheCapacity(fileCount);
+  const treeSitterReady = !!client && client.isAvailable() && (await client.init());
+  const queryMap = treeSitterReady ? await queryLoader.loadQueries(cwd) : undefined;
+  const facts = new FactStore();
+  const sgModule = await loadSg();
+  return {
+    cwd,
+    signal,
+    client,
+    queryMap,
+    facts,
+    pi: { getFlag: () => undefined },
+    sgModule,
+    treeSitter: [],
+    factRules: [],
+    astGrep: [],
+    phaseOneFilesScanned: 0,
+    astGrepFilesScanned: 0,
+    astGrepDurationMs: 0,
+    filesScanned: 0,
+    wasmAborted: isTreeSitterWasmAborted(),
+  };
+}
+
+function noteWasmAbort(session: ProjectScanSession): boolean {
+  if (!isTreeSitterWasmAborted()) return false;
+  session.wasmAborted = true;
+  return true;
+}
+
+function treeSitterDiagnostic(
+  filePath: string,
+  query: TreeSitterQuery,
+  match: StructuralMatch,
+): ProjectDiagnostic {
+  return {
+    filePath,
+    line: match.line ?? 1,
+    column: match.column,
+    severity: query.severity === "error" ? "error" : query.severity,
+    semantic:
+      query.inline_tier === "blocking" || query.severity === "error" ? "blocking" : "warning",
+    tool: "tree-sitter",
+    runner: "tree-sitter",
+    rule: query.id,
+    message: query.message,
+    source: "project-scan",
+  };
+}
+
+async function scanTreeSitterFile(
+  session: ProjectScanSession,
+  filePath: string,
+  langId: string | undefined,
+  content: string | null,
+): Promise<void> {
+  const { queryMap, client } = session;
+  if (!queryMap || !langId || !client || content === null) return;
+  const queries = queriesForLanguage(queryMap, langId);
+  try {
+    const found = await client.runQueriesOnFile(
+      queries,
+      filePath,
+      langId,
+      { maxResults: 50 },
+      content,
+    );
+    for (const { queryDef, match } of found) {
+      session.treeSitter.push(treeSitterDiagnostic(filePath, queryDef, match));
+    }
+  } catch {}
+}
+
+async function scanFactRulesFile(
+  session: ProjectScanSession,
+  filePath: string,
+  content: string | null,
+): Promise<void> {
+  const { facts } = session;
+  facts.clearFileFactsFor(filePath);
+  facts.setFileFact(filePath, "file.content", content);
+  const ctx = createDispatchContext(filePath, session.cwd, session.pi, facts, false);
+  try {
+    await runProviders(ctx);
+    for (const diagnostic of evaluateRules(ctx)) {
+      session.factRules.push(fromDispatchDiagnostic(diagnostic, "fact-rules"));
+    }
+  } catch {}
+}
+
+function scanAstGrepFile(
+  session: ProjectScanSession,
+  filePath: string,
+  content: string,
+  lang: AstGrepLanguage,
+): void {
+  const startedAt = Date.now();
+  try {
+    const rootNode = lang.parse(content).root();
+    const fileDiagnostics = evaluateAstGrepRules(filePath, rootNode, session.cwd, "jsts", {
+      maxMatchesPerRule: AST_GREP_SCAN_MAX_MATCHES_PER_RULE,
+      maxTotalDiagnostics: AST_GREP_SCAN_MAX_DIAGNOSTICS_PER_FILE,
+    });
+    for (const diagnostic of fileDiagnostics) {
+      session.astGrep.push(fromDispatchDiagnostic(diagnostic, "ast-grep-napi"));
+    }
+  } catch {
+  } finally {
+    session.astGrepFilesScanned++;
+    session.astGrepDurationMs += Date.now() - startedAt;
+  }
+}
+
+function astGrepLanguageFor(
+  session: ProjectScanSession,
+  filePath: string,
+): AstGrepLanguage | undefined {
+  const { sgModule } = session;
+  if (!sgModule || !astGrepCanHandle(filePath)) return undefined;
+  try {
+    if (fs.statSync(filePath).size <= AST_GREP_MAX_FILE_BYTES) {
+      return astGrepGetLang(filePath, sgModule) ?? undefined;
+    }
+  } catch {}
+  return undefined;
+}
+
+function planFileScan(session: ProjectScanSession, filePath: string): FileScanPlan | undefined {
+  if (isTestFile(filePath)) return undefined;
+  const ext = path.extname(filePath);
+  const plan: FileScanPlan = {
+    langId: TREE_SITTER_EXT_TO_LANG[ext],
+    factEligible: FACT_RULE_EXTENSIONS.has(ext),
+    astGrepLang: astGrepLanguageFor(session, filePath),
+  };
+  if (!plan.langId && !plan.factEligible && !plan.astGrepLang) return undefined;
+  return plan;
+}
+
+function readScanContent(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
+async function captureGraphIr(
+  session: ProjectScanSession,
+  filePath: string,
+  content: string,
+): Promise<GraphIrCapture> {
+  try {
+    return await captureReviewGraphStructuralIr(filePath, session.cwd, content, session.facts);
+  } catch {
+    return { complete: false };
+  }
+}
+
+async function extractFile(
+  session: ProjectScanSession,
+  filePath: string,
+  plan: FileScanPlan,
+  content: string | null,
+): Promise<FileExtraction> {
+  await scanTreeSitterFile(session, filePath, plan.langId, content);
+  if (noteWasmAbort(session)) return STOPPED;
+  if (plan.factEligible) {
+    await scanFactRulesFile(session, filePath, content);
+    if (noteWasmAbort(session)) return STOPPED;
+  }
+  if (content === null) return { stopped: false, graphIr: undefined };
+  const graphIr = await captureGraphIr(session, filePath, content);
+  if (noteWasmAbort(session)) return STOPPED;
+  return { stopped: false, graphIr };
+}
+
+function publishGraphIr(
+  session: ProjectScanSession,
+  filePath: string,
+  content: string | null,
+  graphIr: GraphIrCapture | undefined,
+): void {
+  if (content === null || !graphIr?.complete || !graphIr.structural) return;
+  publishReviewGraphFileIr(session.cwd, {
+    filePath,
+    contentHash: reviewGraphIrContentHash(content),
+    ...graphIr,
+  });
+}
+
+async function scanPlannedFile(
+  session: ProjectScanSession,
+  filePath: string,
+  plan: FileScanPlan,
+  content: string | null,
+): Promise<boolean> {
+  try {
+    const extraction = await extractFile(session, filePath, plan, content);
+    if (extraction.stopped) return false;
+    if (session.signal?.aborted) {
+      session.astGrep.length = 0;
+      return false;
+    }
+    if (plan.astGrepLang && content !== null) {
+      scanAstGrepFile(session, filePath, content, plan.astGrepLang);
+    }
+    if (session.signal?.aborted) return false;
+    publishGraphIr(session, filePath, content, extraction.graphIr);
+    session.filesScanned++;
+    return true;
+  } finally {
+    session.facts.clearFileFactsFor(filePath);
+  }
+}
+
+async function scanAllFiles(session: ProjectScanSession, files: string[]): Promise<void> {
+  for (const filePath of files) {
+    if (session.signal?.aborted || isTreeSitterWasmAborted()) {
+      session.wasmAborted ||= isTreeSitterWasmAborted();
+      break;
+    }
+    const plan = planFileScan(session, filePath);
+    if (!plan) continue;
+    if (plan.langId || plan.factEligible) session.phaseOneFilesScanned++;
+    const content = readScanContent(filePath);
+    if (!(await scanPlannedFile(session, filePath, plan, content))) break;
+  }
+  if (session.wasmAborted) {
+    session.astGrep.length = 0;
+  }
+}
+
+function fileMajorScanResult(session: ProjectScanSession): FileMajorScan {
+  return {
+    treeSitter: session.treeSitter,
+    factRules: session.factRules,
+    astGrep: session.astGrep,
+    filesScanned: session.filesScanned,
+    wasmAborted: session.wasmAborted,
+  };
+}
+
 async function scanFileMajorRules(
   cwd: string,
   files: string[],
   signal?: AbortSignal,
 ): Promise<FileMajorScan> {
-  const client = getSharedTreeSitterClient();
-  client?.ensureTreeCacheCapacity(files.length);
-  const treeSitterReady = !!client && client.isAvailable() && (await client.init());
-  const queryMap = treeSitterReady ? await queryLoader.loadQueries(cwd) : undefined;
-
-  const facts = new FactStore();
-  const pi = { getFlag: () => undefined };
-  const treeSitter: ProjectDiagnostic[] = [];
-  const factRules: ProjectDiagnostic[] = [];
-  const astGrep: ProjectDiagnostic[] = [];
-  const sgModule = await loadSg();
-  let phaseOneFilesScanned = 0;
-  let astGrepFilesScanned = 0;
-  let astGrepDurationMs = 0;
-  let filesScanned = 0;
-  let wasmAborted = isTreeSitterWasmAborted();
-
-  const scanTreeSitterFile = async (
-    filePath: string,
-    langId: string | undefined,
-    content: string | null,
-  ): Promise<void> => {
-    if (!queryMap || !langId || !client || content === null) return;
-    const queries = queriesForLanguage(queryMap, langId);
-    try {
-      const found = await client.runQueriesOnFile(
-        queries,
-        filePath,
-        langId,
-        { maxResults: 50 },
-        content,
-      );
-      for (const { queryDef: query, match } of found) {
-        treeSitter.push({
-          filePath,
-          line: match.line ?? 1,
-          column: match.column,
-          severity: query.severity === "error" ? "error" : query.severity,
-          semantic:
-            query.inline_tier === "blocking" || query.severity === "error" ? "blocking" : "warning",
-          tool: "tree-sitter",
-          runner: "tree-sitter",
-          rule: query.id,
-          message: query.message,
-          source: "project-scan",
-        });
-      }
-    } catch {}
-  };
-
-  const scanFactRulesFile = async (filePath: string, content: string | null): Promise<void> => {
-    facts.clearFileFactsFor(filePath);
-    facts.setFileFact(filePath, "file.content", content);
-    const ctx = createDispatchContext(filePath, cwd, pi, facts, false);
-    try {
-      await runProviders(ctx);
-      for (const diagnostic of evaluateRules(ctx)) {
-        factRules.push(fromDispatchDiagnostic(diagnostic, "fact-rules"));
-      }
-    } catch {}
-  };
-
-  const scanAstGrepFile = (
-    filePath: string,
-    content: string,
-    lang: NonNullable<ReturnType<typeof astGrepGetLang>>,
-  ): void => {
-    const startedAt = Date.now();
-    try {
-      const rootNode = lang.parse(content).root();
-      const fileDiagnostics = evaluateAstGrepRules(filePath, rootNode, cwd, "jsts", {
-        maxMatchesPerRule: AST_GREP_SCAN_MAX_MATCHES_PER_RULE,
-        maxTotalDiagnostics: AST_GREP_SCAN_MAX_DIAGNOSTICS_PER_FILE,
-      });
-      for (const diagnostic of fileDiagnostics) {
-        astGrep.push(fromDispatchDiagnostic(diagnostic, "ast-grep-napi"));
-      }
-    } catch {
-    } finally {
-      astGrepFilesScanned++;
-      astGrepDurationMs += Date.now() - startedAt;
-    }
-  };
-
-  const scan = async (): Promise<void> => {
-    for (const filePath of files) {
-      if (signal?.aborted || isTreeSitterWasmAborted()) {
-        wasmAborted ||= isTreeSitterWasmAborted();
-        break;
-      }
-      if (isTestFile(filePath)) continue;
-      const ext = path.extname(filePath);
-      const langId = TREE_SITTER_EXT_TO_LANG[ext];
-      const factEligible = FACT_RULE_EXTENSIONS.has(ext);
-      let astGrepLang: ReturnType<typeof astGrepGetLang> | undefined;
-      if (sgModule && astGrepCanHandle(filePath)) {
-        try {
-          if (fs.statSync(filePath).size <= AST_GREP_MAX_FILE_BYTES) {
-            astGrepLang = astGrepGetLang(filePath, sgModule);
-          }
-        } catch {}
-      }
-      if (!langId && !factEligible && !astGrepLang) continue;
-      if (langId || factEligible) phaseOneFilesScanned++;
-
-      let content: string | null;
-      try {
-        content = fs.readFileSync(filePath, "utf-8");
-      } catch {
-        content = null;
-      }
-
-      try {
-        await scanTreeSitterFile(filePath, langId, content);
-        if (isTreeSitterWasmAborted()) {
-          wasmAborted = true;
-          break;
-        }
-
-        if (factEligible) {
-          await scanFactRulesFile(filePath, content);
-          if (isTreeSitterWasmAborted()) {
-            wasmAborted = true;
-            break;
-          }
-        }
-
-        let graphIr: Awaited<ReturnType<typeof captureReviewGraphStructuralIr>> | undefined;
-        if (content !== null) {
-          try {
-            graphIr = await captureReviewGraphStructuralIr(filePath, cwd, content, facts);
-          } catch {
-            graphIr = { complete: false };
-          }
-          if (isTreeSitterWasmAborted()) {
-            wasmAborted = true;
-            break;
-          }
-        }
-
-        if (signal?.aborted) {
-          astGrep.length = 0;
-          break;
-        }
-        if (astGrepLang && content !== null) {
-          scanAstGrepFile(filePath, content, astGrepLang);
-        }
-        if (signal?.aborted) break;
-        if (content !== null && graphIr?.complete && graphIr.structural) {
-          publishReviewGraphFileIr(cwd, {
-            filePath,
-            contentHash: reviewGraphIrContentHash(content),
-            ...graphIr,
-          });
-        }
-        filesScanned++;
-      } finally {
-        facts.clearFileFactsFor(filePath);
-      }
-    }
-    if (wasmAborted) {
-      astGrep.length = 0;
-    }
-  };
-
+  const session = await createScanSession(cwd, files.length, signal);
+  const { client } = session;
+  const scan = (): Promise<void> => scanAllFiles(session, files);
   if (!client) {
     await scan();
-    return { treeSitter, factRules, astGrep, filesScanned, wasmAborted };
+    return fileMajorScanResult(session);
   }
 
   const startedAt = Date.now();
@@ -270,8 +396,8 @@ async function scanFileMajorRules(
     logTreeSitterCacheStats({
       scope: "project_diagnostics_scan",
       filePath: cwd,
-      fileCount: phaseOneFilesScanned,
-      durationMs: Date.now() - startedAt - astGrepDurationMs,
+      fileCount: session.phaseOneFilesScanned,
+      durationMs: Date.now() - startedAt - session.astGrepDurationMs,
       stats,
     });
   });
@@ -281,65 +407,81 @@ async function scanFileMajorRules(
       logTreeSitterCacheStats({
         scope: "project_diagnostics_ast_grep_scan",
         filePath: cwd,
-        fileCount: astGrepFilesScanned,
-        durationMs: astGrepDurationMs,
+        fileCount: session.astGrepFilesScanned,
+        durationMs: session.astGrepDurationMs,
         stats,
       });
     },
   );
-  return { treeSitter, factRules, astGrep, filesScanned, wasmAborted };
+  return fileMajorScanResult(session);
 }
 
-export async function scanProjectDiagnostics(
+function unsafeRootSnapshot(
+  cwd: string,
   options: ProjectDiagnosticsScanOptions,
-): Promise<ProjectDiagnosticsSnapshot> {
-  const cwd = path.resolve(options.cwd);
-  const { signal } = options;
-  if (!options.files && isAtOrAboveHomeDir(cwd, options.homeDir)) {
-    return {
-      version: PROJECT_DIAGNOSTICS_CACHE_VERSION,
-      cwd,
-      tier: options.tier,
-      scannedAt: new Date().toISOString(),
-      diagnostics: [],
-      filesScanned: 0,
-      runners: [],
-      unsafeRoot: true,
-    };
-  }
-  const maxFiles = Math.max(1, options.maxFiles ?? getProjectDiagnosticsScannerMaxFiles(cwd));
-  const collected: SourceCollectionResult = options.files
-    ? { files: options.files.slice(0, maxFiles), entryBudgetExceeded: false }
-    : await collectSourceFilesWithBudgetAsync(cwd, {
-        maxFiles,
-        maxScanEntries: options.maxScanEntries,
-        includeGenerated: options.includeGenerated === true,
-      });
-  const files = collected.files;
-  const runners: string[] = [];
-  const diagnostics: ProjectDiagnostic[] = [];
-  let wasmAborted = false;
-  let filesScanned = files.length;
-  if (!signal?.aborted) {
-    const scanned = await scanFileMajorRules(cwd, files, signal);
-    diagnostics.push(...scanned.treeSitter, ...scanned.factRules);
-    runners.push("tree-sitter", "fact-rules");
-    wasmAborted = scanned.wasmAborted;
-    if (wasmAborted) filesScanned = scanned.filesScanned;
-    if (!signal?.aborted && !wasmAborted) {
-      diagnostics.push(...scanned.astGrep);
-      runners.push("ast-grep-napi");
-    }
-  }
-  const snapshot: ProjectDiagnosticsSnapshot = {
+): ProjectDiagnosticsSnapshot {
+  return {
     version: PROJECT_DIAGNOSTICS_CACHE_VERSION,
     cwd,
     tier: options.tier,
     scannedAt: new Date().toISOString(),
-    diagnostics,
-    filesScanned,
-    runners,
+    diagnostics: [],
+    filesScanned: 0,
+    runners: [],
+    unsafeRoot: true,
   };
+}
+
+function collectScanFiles(
+  cwd: string,
+  options: ProjectDiagnosticsScanOptions,
+): Promise<SourceCollectionResult> | SourceCollectionResult {
+  const maxFiles = Math.max(1, options.maxFiles ?? getProjectDiagnosticsScannerMaxFiles(cwd));
+  if (options.files) {
+    return { files: options.files.slice(0, maxFiles), entryBudgetExceeded: false };
+  }
+  return collectSourceFilesWithBudgetAsync(cwd, {
+    maxFiles,
+    maxScanEntries: options.maxScanEntries,
+    includeGenerated: options.includeGenerated === true,
+  });
+}
+
+interface ScanRunOutcome {
+  diagnostics: ProjectDiagnostic[];
+  runners: string[];
+  filesScanned: number;
+  wasmAborted: boolean;
+}
+
+async function runProjectScan(
+  cwd: string,
+  files: string[],
+  signal: AbortSignal | undefined,
+): Promise<ScanRunOutcome> {
+  const outcome: ScanRunOutcome = {
+    diagnostics: [],
+    runners: [],
+    filesScanned: files.length,
+    wasmAborted: false,
+  };
+  if (signal?.aborted) return outcome;
+  const scanned = await scanFileMajorRules(cwd, files, signal);
+  outcome.diagnostics.push(...scanned.treeSitter, ...scanned.factRules);
+  outcome.runners.push("tree-sitter", "fact-rules");
+  outcome.wasmAborted = scanned.wasmAborted;
+  if (outcome.wasmAborted) outcome.filesScanned = scanned.filesScanned;
+  if (!signal?.aborted && !outcome.wasmAborted) {
+    outcome.diagnostics.push(...scanned.astGrep);
+    outcome.runners.push("ast-grep-napi");
+  }
+  return outcome;
+}
+
+function applyCollectionStats(
+  snapshot: ProjectDiagnosticsSnapshot,
+  collected: SourceCollectionResult,
+): void {
   if (collected.entryBudgetExceeded) snapshot.scanTruncated = true;
   if (collected.generatedOrArtifactSkips) {
     snapshot.generatedFileSkips = collected.generatedOrArtifactSkips;
@@ -350,23 +492,53 @@ export async function scanProjectDiagnostics(
   if (collected.generatedDirSkips) {
     snapshot.generatedDirSkips = collected.generatedDirSkips;
   }
-  if (wasmAborted) {
-    snapshot.scanTruncated = true;
-    snapshot.treeSitterStatus = "wasm_aborted_restart_required";
-    logTreeSitter({
-      phase: "runner_skip",
-      filePath: cwd,
-      status: "aborted",
-      reason: "wasm_aborted_mid_scan",
-      metadata: {
-        scope: "project_diagnostics_scan",
-        filesScanned,
-        totalFiles: files.length,
-        abortPoint: filesScanned + 1,
-      },
-    });
+}
+
+function markWasmAborted(
+  snapshot: ProjectDiagnosticsSnapshot,
+  cwd: string,
+  filesScanned: number,
+  totalFiles: number,
+): void {
+  snapshot.scanTruncated = true;
+  snapshot.treeSitterStatus = "wasm_aborted_restart_required";
+  logTreeSitter({
+    phase: "runner_skip",
+    filePath: cwd,
+    status: "aborted",
+    reason: "wasm_aborted_mid_scan",
+    metadata: {
+      scope: "project_diagnostics_scan",
+      filesScanned,
+      totalFiles,
+      abortPoint: filesScanned + 1,
+    },
+  });
+}
+
+export async function scanProjectDiagnostics(
+  options: ProjectDiagnosticsScanOptions,
+): Promise<ProjectDiagnosticsSnapshot> {
+  const cwd = path.resolve(options.cwd);
+  const { signal } = options;
+  if (!options.files && isAtOrAboveHomeDir(cwd, options.homeDir)) {
+    return unsafeRootSnapshot(cwd, options);
   }
-  if (signal?.aborted || options.files || wasmAborted) return snapshot;
+  const collected = await collectScanFiles(cwd, options);
+  const files = collected.files;
+  const scan = await runProjectScan(cwd, files, signal);
+  const snapshot: ProjectDiagnosticsSnapshot = {
+    version: PROJECT_DIAGNOSTICS_CACHE_VERSION,
+    cwd,
+    tier: options.tier,
+    scannedAt: new Date().toISOString(),
+    diagnostics: scan.diagnostics,
+    filesScanned: scan.filesScanned,
+    runners: scan.runners,
+  };
+  applyCollectionStats(snapshot, collected);
+  if (scan.wasmAborted) markWasmAborted(snapshot, cwd, scan.filesScanned, files.length);
+  if (signal?.aborted || options.files || scan.wasmAborted) return snapshot;
   saveProjectDiagnosticsSnapshot(cwd, snapshot);
   return snapshot;
 }

@@ -171,10 +171,10 @@ function parsePriorityValue(raw: string): string[] | undefined {
 }
 
 class PriorityPickerPanel extends Container implements Focusable {
-  private input = new Input({ prompt: "Add provider or provider/model: " });
-  private list: SelectList;
-  private onPick: (value: string) => void;
-  private onCancel: () => void;
+  private readonly input = new Input({ prompt: "Add provider or provider/model: " });
+  private readonly list: SelectList;
+  private readonly onPick: (value: string) => void;
+  private readonly onCancel: () => void;
 
   constructor(choices: readonly string[], onPick: (value: string) => void, onCancel: () => void) {
     super();
@@ -186,8 +186,12 @@ class PriorityPickerPanel extends Container implements Focusable {
       ...theme,
       noMatch: () => theme.noMatch("  Press Enter to use typed provider/model"),
     });
-    this.list.onSelect = (item) => this.onPick(item.value);
-    this.list.onCancel = () => this.onCancel();
+    this.list.onSelect = (item) => {
+      this.onPick(item.value);
+    };
+    this.list.onCancel = () => {
+      this.onCancel();
+    };
     this.input.focused = true;
     this.addChild(this.input);
     this.addChild(this.list);
@@ -229,6 +233,12 @@ class PriorityPickerPanel extends Container implements Focusable {
     if (filter !== previous) this.list.setFilter(filter);
   }
 }
+
+const MOVE_UP_KEYS = new Set(["u", "U", "["]);
+const MOVE_DOWN_KEYS = new Set(["d", "D", "]"]);
+const ADD_KEYS = new Set(["a", "A"]);
+const REMOVE_KEYS = new Set(["x", "X"]);
+const RESET_KEYS = new Set(["r", "R"]);
 
 class PriorityEditorSubmenu extends Container implements Focusable {
   private entries: string[];
@@ -346,64 +356,99 @@ class PriorityEditorSubmenu extends Container implements Focusable {
     return lines;
   }
 
+  private serializedEntries(): string {
+    return this.entries.length === 0 ? PRIORITY_RESET_TOKEN : this.entries.join(", ");
+  }
+
+  private closeEditor(): void {
+    if (this.dirty) this.finish(this.serializedEntries());
+    else this.finish();
+  }
+
+  private moveCursor(delta: -1 | 1): void {
+    this.selectedIndex = (this.selectedIndex + delta + this.totalRows()) % this.totalRows();
+  }
+
+  private confirmSelection(): void {
+    if (this.selectedIndex === this.entries.length) this.openPicker();
+    else this.finish(this.serializedEntries());
+  }
+
+  private resetToAuto(): void {
+    if (this.entries.length === 0) return;
+    this.entries = [];
+    this.selectedIndex = 0;
+    this.dirty = true;
+  }
+
+  private keyBindings(): ReadonlyArray<readonly [(data: string) => boolean, () => void]> {
+    const keys = getKeybindings();
+    return [
+      [
+        (data) => keys.matches(data, "tui.select.cancel"),
+        () => {
+          this.closeEditor();
+        },
+      ],
+      [
+        (data) => matchesKey(data, "shift+up") || MOVE_UP_KEYS.has(data),
+        () => {
+          this.moveSelected(-1);
+        },
+      ],
+      [
+        (data) => matchesKey(data, "shift+down") || MOVE_DOWN_KEYS.has(data),
+        () => {
+          this.moveSelected(1);
+        },
+      ],
+      [
+        (data) => keys.matches(data, "tui.select.up"),
+        () => {
+          this.moveCursor(-1);
+        },
+      ],
+      [
+        (data) => keys.matches(data, "tui.select.down"),
+        () => {
+          this.moveCursor(1);
+        },
+      ],
+      [
+        (data) => ADD_KEYS.has(data),
+        () => {
+          this.openPicker();
+        },
+      ],
+      [
+        (data) => keys.matches(data, "tui.select.confirm"),
+        () => {
+          this.confirmSelection();
+        },
+      ],
+      [
+        (data) =>
+          REMOVE_KEYS.has(data) || matchesKey(data, "backspace") || matchesKey(data, "delete"),
+        () => {
+          this.removeSelected();
+        },
+      ],
+      [
+        (data) => RESET_KEYS.has(data),
+        () => {
+          this.resetToAuto();
+        },
+      ],
+    ];
+  }
+
   handleInput(data: string): void {
     if (this.picker) {
       this.picker.handleInput(data);
       return;
     }
-    const keys = getKeybindings();
-    if (keys.matches(data, "tui.select.cancel")) {
-      if (this.dirty) {
-        this.finish(this.entries.length === 0 ? PRIORITY_RESET_TOKEN : this.entries.join(", "));
-      } else {
-        this.finish();
-      }
-      return;
-    }
-    if (matchesKey(data, "shift+up") || data === "u" || data === "U" || data === "[") {
-      this.moveSelected(-1);
-      return;
-    }
-    if (matchesKey(data, "shift+down") || data === "d" || data === "D" || data === "]") {
-      this.moveSelected(1);
-      return;
-    }
-    if (keys.matches(data, "tui.select.up")) {
-      this.selectedIndex = (this.selectedIndex - 1 + this.totalRows()) % this.totalRows();
-      return;
-    }
-    if (keys.matches(data, "tui.select.down")) {
-      this.selectedIndex = (this.selectedIndex + 1) % this.totalRows();
-      return;
-    }
-    if (data === "a" || data === "A") {
-      this.openPicker();
-      return;
-    }
-    if (keys.matches(data, "tui.select.confirm")) {
-      if (this.selectedIndex === this.entries.length) {
-        this.openPicker();
-      } else {
-        this.finish(this.entries.length === 0 ? PRIORITY_RESET_TOKEN : this.entries.join(", "));
-      }
-      return;
-    }
-    if (
-      data === "x" ||
-      data === "X" ||
-      matchesKey(data, "backspace") ||
-      matchesKey(data, "delete")
-    ) {
-      this.removeSelected();
-      return;
-    }
-    if (data === "r" || data === "R") {
-      if (this.entries.length > 0) {
-        this.entries = [];
-        this.selectedIndex = 0;
-        this.dirty = true;
-      }
-    }
+    const binding = this.keyBindings().find(([matches]) => matches(data));
+    binding?.[1]();
   }
 }
 
@@ -428,157 +473,220 @@ function buildSummaryModelSubmenu(
   };
 }
 
-export function buildWebSearchPreferencesSection(
-  options: WebSearchPreferencesOptions,
-): WebSearchPreferencesSection {
+interface PreferencesStore {
+  current(): WebSearchPreferencesState;
+  commit(
+    next: WebSearchPreferencesState,
+    updates: Partial<WebSearchConfig>,
+    removeKeys?: readonly string[],
+  ): WebSearchSettingsChange;
+}
+
+type PreferenceChangeHandler = (newValue: string) => WebSearchSettingsChange;
+
+function rebuildSettings(): WebSearchSettingsChange {
+  return { kind: "rebuild" };
+}
+
+function copyPreferencesState(
+  target: WebSearchPreferencesState,
+  source: WebSearchPreferencesState,
+): void {
+  target.priority = [...source.priority];
+  target.summaryEnabled = source.summaryEnabled;
+  target.summaryModel = source.summaryModel;
+  target.attemptTimeoutSeconds = source.attemptTimeoutSeconds;
+  target.allowBilledApiFallback = source.allowBilledApiFallback;
+}
+
+function createPreferencesStore(options: WebSearchPreferencesOptions): PreferencesStore {
   const persist = options.save ?? saveConfig;
   let state: WebSearchPreferencesState = {
     ...options.state,
     priority: [...options.state.priority],
   };
-
-  const commit = (
-    next: WebSearchPreferencesState,
-    updates: Partial<WebSearchConfig>,
-    removeKeys?: readonly string[],
-  ): WebSearchSettingsChange => {
-    const previous = { ...state, priority: [...state.priority] };
-    state = next;
-    options.state.priority = [...next.priority];
-    options.state.summaryEnabled = next.summaryEnabled;
-    options.state.summaryModel = next.summaryModel;
-    options.state.attemptTimeoutSeconds = next.attemptTimeoutSeconds;
-    options.state.allowBilledApiFallback = next.allowBilledApiFallback;
-    writeQueue = writeQueue
-      .then(() => persist(updates, removeKeys))
-      .catch((error) => {
-        writeError = `Could not save web search settings: ${error instanceof Error ? error.message : String(error)}`;
-        state = previous;
-        options.state.priority = [...previous.priority];
-        options.state.summaryEnabled = previous.summaryEnabled;
-        options.state.summaryModel = previous.summaryModel;
-        options.state.attemptTimeoutSeconds = previous.attemptTimeoutSeconds;
-        options.state.allowBilledApiFallback = previous.allowBilledApiFallback;
-        if ((!options.isActive || options.isActive()) && options.ctx?.hasUI) {
-          surfaceWebSearchWriteError(options.ctx);
-        }
-      });
-    return { kind: "rebuild" };
+  const restore = (previous: WebSearchPreferencesState): void => {
+    state = previous;
+    copyPreferencesState(options.state, previous);
+    if ((!options.isActive || options.isActive()) && options.ctx?.hasUI) {
+      surfaceWebSearchWriteError(options.ctx);
+    }
   };
+  return {
+    current: () => state,
+    commit(next, updates, removeKeys) {
+      const previous = { ...state, priority: [...state.priority] };
+      state = next;
+      copyPreferencesState(options.state, next);
+      writeQueue = writeQueue
+        .then(() => persist(updates, removeKeys))
+        .catch((cause: unknown) => {
+          writeError = `Could not save web search settings: ${cause instanceof Error ? cause.message : String(cause)}`;
+          restore(previous);
+        });
+      return rebuildSettings();
+    },
+  };
+}
 
+function parseOnOff(value: string): boolean | undefined {
+  if (value === "on") return true;
+  if (value === "off") return false;
+  return undefined;
+}
+
+function parseAttemptTimeoutSeconds(value: string): number | undefined {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const seconds = Number(trimmed);
+  return Number.isSafeInteger(seconds) &&
+    seconds >= MIN_ATTEMPT_TIMEOUT_SECONDS &&
+    seconds <= MAX_ATTEMPT_TIMEOUT_SECONDS
+    ? seconds
+    : undefined;
+}
+
+function priorityItem(store: PreferencesStore, options: WebSearchPreferencesOptions): SettingItem {
+  return {
+    id: "webSearch.priority",
+    label: "Search priority",
+    description:
+      "Ordered providers or provider/model entries tried top-to-bottom with automatic fallback.",
+    currentValue: formatPrioritySummary(store.current().priority),
+    submenu: (_current, done) =>
+      new PriorityEditorSubmenu(store.current().priority, options.priorityChoices, done),
+  };
+}
+
+function attemptTimeoutItem(state: WebSearchPreferencesState): SettingItem {
+  return {
+    id: "webSearch.attemptTimeoutSeconds",
+    label: "Attempt timeout (s)",
+    description: `Per-provider timeout in seconds (${MIN_ATTEMPT_TIMEOUT_SECONDS}-${MAX_ATTEMPT_TIMEOUT_SECONDS}) before falling back.`,
+    currentValue: String(state.attemptTimeoutSeconds),
+    submenu: (current, done) => {
+      const input = new Input({
+        prompt: `Timeout (${MIN_ATTEMPT_TIMEOUT_SECONDS}-${MAX_ATTEMPT_TIMEOUT_SECONDS}s): `,
+      });
+      input.setValue(current);
+      input.onSubmit = (value) => {
+        const seconds = parseAttemptTimeoutSeconds(value);
+        if (seconds !== undefined) done(String(seconds));
+      };
+      input.onEscape = () => {
+        done();
+      };
+      return input;
+    },
+  };
+}
+
+function buildPreferenceItems(
+  store: PreferencesStore,
+  options: WebSearchPreferencesOptions,
+): SettingItem[] {
+  const state = store.current();
+  return [
+    priorityItem(store, options),
+    {
+      id: "webSearch.summary",
+      label: "Summarize results",
+      description:
+        "Return a concise summary by default; full raw results stay stored for get_search_content.",
+      currentValue: state.summaryEnabled ? "on" : "off",
+      values: ["off", "on"],
+    },
+    {
+      id: "webSearch.summaryModel",
+      label: "Summary model",
+      description: "Model used to summarize web_search results (auto picks a fast model).",
+      currentValue: state.summaryModel,
+      submenu: buildSummaryModelSubmenu(options.summaryModelChoices, state.summaryModel),
+    },
+    attemptTimeoutItem(state),
+    {
+      id: "webSearch.allowBilledApiFallback",
+      label: "Billed API fallback (auto)",
+      description:
+        "In unconfigured auto mode, allow falling back from a subscription to a billed API.",
+      currentValue: state.allowBilledApiFallback ? "on" : "off",
+      values: ["off", "on"],
+    },
+  ];
+}
+
+function changePriority(
+  store: PreferencesStore,
+  options: WebSearchPreferencesOptions,
+  newValue: string,
+): WebSearchSettingsChange {
+  const parsed = parsePriorityValue(newValue);
+  if (parsed === undefined) {
+    if (options.ctx?.hasUI) options.ctx.ui.notify("Invalid web search priority", "warning");
+    return rebuildSettings();
+  }
+  const next = { ...store.current(), priority: parsed };
+  if (parsed.length === 0) return store.commit(next, {}, ["priority", "searchRouting"]);
+  return store.commit(next, { priority: parsed }, ["searchRouting"]);
+}
+
+function changeSummaryModel(store: PreferencesStore, newValue: string): WebSearchSettingsChange {
+  const trimmed = newValue.trim();
+  if (!trimmed || trimmed === SUMMARY_MODEL_AUTO) {
+    return store.commit({ ...store.current(), summaryModel: SUMMARY_MODEL_AUTO }, {}, [
+      "summaryModel",
+    ]);
+  }
+  return store.commit({ ...store.current(), summaryModel: trimmed }, { summaryModel: trimmed });
+}
+
+function preferenceChangeHandlers(
+  store: PreferencesStore,
+  options: WebSearchPreferencesOptions,
+): ReadonlyMap<string, PreferenceChangeHandler> {
+  return new Map<string, PreferenceChangeHandler>([
+    ["webSearch.priority", (newValue) => changePriority(store, options, newValue)],
+    [
+      "webSearch.summary",
+      (newValue) => {
+        const enabled = parseOnOff(newValue);
+        if (enabled === undefined) return rebuildSettings();
+        const next = { ...store.current(), summaryEnabled: enabled };
+        return store.commit(next, { summary: { enabled } }, ["workflow"]);
+      },
+    ],
+    ["webSearch.summaryModel", (newValue) => changeSummaryModel(store, newValue)],
+    [
+      "webSearch.attemptTimeoutSeconds",
+      (newValue) => {
+        const seconds = parseAttemptTimeoutSeconds(newValue);
+        if (seconds === undefined) return rebuildSettings();
+        const next = { ...store.current(), attemptTimeoutSeconds: seconds };
+        return store.commit(next, { attemptTimeoutMs: seconds * 1000 });
+      },
+    ],
+    [
+      "webSearch.allowBilledApiFallback",
+      (newValue) => {
+        const allowed = parseOnOff(newValue);
+        if (allowed === undefined) return rebuildSettings();
+        const next = { ...store.current(), allowBilledApiFallback: allowed };
+        return store.commit(next, { allowBilledApiFallback: allowed });
+      },
+    ],
+  ]);
+}
+
+export function buildWebSearchPreferencesSection(
+  options: WebSearchPreferencesOptions,
+): WebSearchPreferencesSection {
+  const store = createPreferencesStore(options);
+  const handlers = preferenceChangeHandlers(store, options);
   return {
     id: "webSearch",
     label: "Web Search",
-    buildItems: () => {
-      const priorityItem: SettingItem = {
-        id: "webSearch.priority",
-        label: "Search priority",
-        description:
-          "Ordered providers or provider/model entries tried top-to-bottom with automatic fallback.",
-        currentValue: formatPrioritySummary(state.priority),
-        submenu: (_current, done) =>
-          new PriorityEditorSubmenu(state.priority, options.priorityChoices, done),
-      };
-      const summaryItem: SettingItem = {
-        id: "webSearch.summary",
-        label: "Summarize results",
-        description:
-          "Return a concise summary by default; full raw results stay stored for get_search_content.",
-        currentValue: state.summaryEnabled ? "on" : "off",
-        values: ["off", "on"],
-      };
-      const summaryModelItem: SettingItem = {
-        id: "webSearch.summaryModel",
-        label: "Summary model",
-        description: "Model used to summarize web_search results (auto picks a fast model).",
-        currentValue: state.summaryModel,
-        submenu: buildSummaryModelSubmenu(options.summaryModelChoices, state.summaryModel),
-      };
-      const timeoutItem: SettingItem = {
-        id: "webSearch.attemptTimeoutSeconds",
-        label: "Attempt timeout (s)",
-        description: `Per-provider timeout in seconds (${MIN_ATTEMPT_TIMEOUT_SECONDS}-${MAX_ATTEMPT_TIMEOUT_SECONDS}) before falling back.`,
-        currentValue: String(state.attemptTimeoutSeconds),
-        submenu: (current, done) => {
-          const input = new Input({
-            prompt: `Timeout (${MIN_ATTEMPT_TIMEOUT_SECONDS}-${MAX_ATTEMPT_TIMEOUT_SECONDS}s): `,
-          });
-          input.setValue(current);
-          input.onSubmit = (value) => {
-            const trimmed = value.trim();
-            if (!/^\d+$/.test(trimmed)) return;
-            const seconds = Number(trimmed);
-            if (
-              Number.isSafeInteger(seconds) &&
-              seconds >= MIN_ATTEMPT_TIMEOUT_SECONDS &&
-              seconds <= MAX_ATTEMPT_TIMEOUT_SECONDS
-            ) {
-              done(String(seconds));
-            }
-          };
-          input.onEscape = () => done();
-          return input;
-        },
-      };
-      const billedFallbackItem: SettingItem = {
-        id: "webSearch.allowBilledApiFallback",
-        label: "Billed API fallback (auto)",
-        description:
-          "In unconfigured auto mode, allow falling back from a subscription to a billed API.",
-        currentValue: state.allowBilledApiFallback ? "on" : "off",
-        values: ["off", "on"],
-      };
-      return [priorityItem, summaryItem, summaryModelItem, timeoutItem, billedFallbackItem];
-    },
-    handleChange: (id, newValue) => {
-      if (id === "webSearch.priority") {
-        const parsed = parsePriorityValue(newValue);
-        if (parsed === undefined) {
-          if (options.ctx?.hasUI) options.ctx.ui.notify("Invalid web search priority", "warning");
-          return { kind: "rebuild" };
-        }
-        const next = { ...state, priority: parsed };
-        if (parsed.length === 0) {
-          return commit(next, {}, ["priority", "searchRouting"]);
-        }
-        return commit(next, { priority: parsed }, ["searchRouting"]);
-      }
-      if (id === "webSearch.summary") {
-        if (newValue !== "on" && newValue !== "off") return { kind: "rebuild" };
-        const enabled = newValue === "on";
-        const next = { ...state, summaryEnabled: enabled };
-        return commit(next, { summary: { enabled } }, ["workflow"]);
-      }
-      if (id === "webSearch.summaryModel") {
-        const trimmed = newValue.trim();
-        if (!trimmed || trimmed === SUMMARY_MODEL_AUTO) {
-          const next = { ...state, summaryModel: SUMMARY_MODEL_AUTO };
-          return commit(next, {}, ["summaryModel"]);
-        }
-        const next = { ...state, summaryModel: trimmed };
-        return commit(next, { summaryModel: trimmed });
-      }
-      if (id === "webSearch.attemptTimeoutSeconds") {
-        if (!/^\d+$/.test(newValue.trim())) return { kind: "rebuild" };
-        const seconds = Number(newValue.trim());
-        if (
-          !Number.isSafeInteger(seconds) ||
-          seconds < MIN_ATTEMPT_TIMEOUT_SECONDS ||
-          seconds > MAX_ATTEMPT_TIMEOUT_SECONDS
-        ) {
-          return { kind: "rebuild" };
-        }
-        const next = { ...state, attemptTimeoutSeconds: seconds };
-        return commit(next, { attemptTimeoutMs: seconds * 1000 });
-      }
-      if (id === "webSearch.allowBilledApiFallback") {
-        if (newValue !== "on" && newValue !== "off") return { kind: "rebuild" };
-        const allowed = newValue === "on";
-        const next = { ...state, allowBilledApiFallback: allowed };
-        return commit(next, { allowBilledApiFallback: allowed });
-      }
-      return { kind: "rebuild" };
-    },
+    buildItems: () => buildPreferenceItems(store, options),
+    handleChange: (id, newValue) => handlers.get(id)?.(newValue) ?? rebuildSettings(),
   };
 }
 
@@ -586,9 +694,9 @@ export function registerWebSearchPreferencesProvider(
   scope: SearchScope,
   isActive: () => boolean,
 ): (() => void) | undefined {
-  const registered = () =>
-    Object.getOwnPropertyDescriptor(globalThis, WEB_SEARCH_PREFERENCES_PROVIDER_SYMBOL)?.value;
-  if (registered() !== undefined) return undefined;
+  const registeredDescriptor = () =>
+    Object.getOwnPropertyDescriptor(globalThis, WEB_SEARCH_PREFERENCES_PROVIDER_SYMBOL);
+  if (registeredDescriptor()?.value !== undefined) return undefined;
   const provider: WebSearchPreferencesProvider = {
     buildSections: (ctx) => {
       if (!isActive()) return [];
@@ -620,7 +728,7 @@ export function registerWebSearchPreferencesProvider(
     value: provider,
   });
   return () => {
-    if (registered() === provider) {
+    if (registeredDescriptor()?.value === provider) {
       Reflect.deleteProperty(globalThis, WEB_SEARCH_PREFERENCES_PROVIDER_SYMBOL);
     }
   };

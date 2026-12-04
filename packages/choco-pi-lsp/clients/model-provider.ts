@@ -14,7 +14,7 @@ export function deriveProviderFromModelId(modelId: string | undefined): string {
   const id = modelId?.trim().toLowerCase();
   if (!id) return "";
 
-  const separators = [...id].filter((c) => c === "/" || c === ":").length;
+  const separators = Array.from(id).filter((c) => c === "/" || c === ":").length;
   if (separators === 1) {
     const sep = id.includes("/") ? "/" : ":";
     const [providerPart, ...rest] = id.split(sep);

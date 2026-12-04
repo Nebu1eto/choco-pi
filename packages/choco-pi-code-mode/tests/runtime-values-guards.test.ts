@@ -14,7 +14,8 @@ import {
 
 class Sample {}
 
-const nullPrototype = Object.assign(Object.create(null), { a: 1 });
+const nullPrototype = { a: 1 };
+Object.setPrototypeOf(nullPrototype, null);
 const throwingToString = {
   toString() {
     throw new Error("toString must not run");

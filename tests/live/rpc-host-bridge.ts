@@ -253,23 +253,33 @@ async function snapshot(): Promise<void> {
   assert(matches(GoalSnapshotSchema, frame.entry?.data), "Invalid schema-1 goal snapshot");
 }
 
+const PROFILE_ENTRIES = [
+  "settings.json",
+  "auth.json",
+  "models.json",
+  "agents",
+  "themes",
+  "choco-pi",
+];
+
+async function copyProfileEntry(name: string): Promise<void> {
+  try {
+    await cp(join(source, name), join(agentDir, name), { recursive: true, dereference: true });
+  } catch (error) {
+    if (!matches(ErrnoSchema, error) || name === "settings.json") throw error;
+  }
+}
+
+function probeDialogResponse(value: WireRecord) {
+  if (!value.title?.startsWith("RPC probe ")) return { cancelled: true };
+  if (value.method === "confirm") return { confirmed: true };
+  return { value: "probe-value" };
+}
+
 try {
   evidence = await open(capture, "wx", 0o600);
   await Promise.all([mkdir(agentDir), mkdir(workspace), mkdir(sessions)]);
-  for (const name of [
-    "settings.json",
-    "auth.json",
-    "models.json",
-    "agents",
-    "themes",
-    "choco-pi",
-  ]) {
-    try {
-      await cp(join(source, name), join(agentDir, name), { recursive: true, dereference: true });
-    } catch (error) {
-      if (!matches(ErrnoSchema, error) || name === "settings.json") throw error;
-    }
-  }
+  for (const name of PROFILE_ENTRIES) await copyProfileEntry(name);
   const extension = join(scratch, "probe-ui.ts");
   await writeFile(
     extension,
@@ -345,10 +355,12 @@ export default function (pi: ExtensionAPI) {
       active = false;
       resolveExit();
     };
-    owner.once("error", (error) => settle(error));
-    owner.once("exit", (code, signal) =>
-      settle(active ? new Error(`RPC child exited unexpectedly: ${code ?? signal}`) : undefined),
-    );
+    owner.once("error", (error) => {
+      settle(error);
+    });
+    owner.once("exit", (code, signal) => {
+      settle(active ? new Error(`RPC child exited unexpectedly: ${code ?? signal}`) : undefined);
+    });
   });
   let pending = "";
   let bytes = 0;
@@ -370,14 +382,10 @@ export default function (pi: ExtensionAPI) {
           value.id &&
           ["select", "input", "editor", "confirm"].includes(value.method ?? "")
         ) {
-          const response = value.title?.startsWith("RPC probe ")
-            ? value.method === "confirm"
-              ? { confirmed: true }
-              : { value: "probe-value" }
-            : { cancelled: true };
+          const response = probeDialogResponse(value);
           void send({ type: "extension_ui_response", id: value.id, ...response }).catch(
-            (error: Error) => {
-              failure = error;
+            (cause: unknown) => {
+              failure = cause instanceof Error ? cause : new Error(String(cause));
             },
           );
         }
@@ -493,7 +501,7 @@ export default function (pi: ExtensionAPI) {
 } finally {
   active = false;
   const owner = child;
-  if (owner && owner.exitCode === null && owner.signalCode === null) {
+  if (owner?.exitCode === null && owner.signalCode === null) {
     owner.stdin?.end();
     await Promise.race([exited, delay(2000)]);
     if (owner.exitCode === null && owner.signalCode === null) {

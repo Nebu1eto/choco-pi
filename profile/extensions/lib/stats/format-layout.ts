@@ -50,6 +50,13 @@ export type Layout = {
   tableWidth: number;
 };
 
+function chartRowsFor(width: number): number {
+  if (width < 48) return 0;
+  if (width < 64) return 5;
+  if (width < 80) return 7;
+  return 9;
+}
+
 export function layoutFor(width: number, wantLabel = 0): Layout {
   const cost = width >= 40;
   const tokens = width >= 48;
@@ -62,7 +69,7 @@ export function layoutFor(width: number, wantLabel = 0): Layout {
   const wanted = Math.min(MAX_LABEL, wantLabel);
   if (bar > 0 && free - 1 - bar < wanted) bar = Math.max(MIN_BAR_SQUEEZED, free - 1 - wanted);
   const label = Math.max(8, Math.min(MAX_LABEL, bar > 0 ? free - 1 - bar : free));
-  const chartRows = width < 48 ? 0 : width < 64 ? 5 : width < 80 ? 7 : 9;
+  const chartRows = chartRowsFor(width);
   const tableWidth = 2 + label + (bar > 0 ? 1 + bar : 0) + (fixed - 2);
   return {
     width,
@@ -307,17 +314,20 @@ export function bucketLabel(timeline: Timeline, key: string): string {
   return timeline.unit === "day" ? shortDay(key) : clockHour(Number(key));
 }
 
+function tickInterval(timeline: Timeline): number {
+  if (timeline.unit === "hour") return 6;
+  return timeline.keys.length <= 10 ? 1 : 7;
+}
+
 export function timelineTicks(timeline: Timeline): string[] {
   const window = timeline.keys.length;
-  const every = timeline.unit === "hour" ? 6 : window <= 10 ? 1 : 7;
+  const every = tickInterval(timeline);
   const last = timeline.unit === "hour" ? "now" : "today";
-  return timeline.keys.map((key, index) =>
-    index === window - 1
-      ? last
-      : index % every === 0 && index < window - 3
-        ? bucketLabel(timeline, key)
-        : "",
-  );
+  return timeline.keys.map((key, index) => {
+    if (index === window - 1) return last;
+    if (index % every === 0 && index < window - 3) return bucketLabel(timeline, key);
+    return "";
+  });
 }
 
 export function rowLabel(

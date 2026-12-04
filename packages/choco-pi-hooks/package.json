@@ -17,7 +17,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {

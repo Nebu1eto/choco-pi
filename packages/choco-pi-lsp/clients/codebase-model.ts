@@ -1,4 +1,4 @@
-import { finite } from "./runtime-guards.ts";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, lit, obj, oneOf, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -78,6 +78,42 @@ function estimateTokens(entry: Omit<ModelEntry, "tokens">): number {
   return Math.ceil(text.length / 4) + 5;
 }
 
+function isExcludedFromModel(filePath: string, cwd: string): boolean {
+  const fileRole = detectFileRole(filePath);
+  return (
+    fileRole === "test" ||
+    fileRole === "generated" ||
+    isExternalOrVendorFile(filePath, cwd) ||
+    isBuildArtifact(filePath)
+  );
+}
+
+function relatedSymbolNames(keys: Set<string> | undefined): string[] {
+  return [...(keys ?? new Set<string>())].map((k) => parseSymbolKey(k).symbolName ?? k);
+}
+
+function modelEntryDraft(
+  graph: FunctionCallGraph,
+  calleeKey: string,
+  name: string,
+  inDegree: number,
+  cwd: string,
+): Omit<ModelEntry, "tokens"> {
+  const filePath = parseSymbolKey(calleeKey).filePath;
+  return {
+    file: filePath ? path.relative(cwd, filePath).replace(/\\/g, "/") : "unknown",
+    name,
+    kind: inferKind(calleeKey),
+    calls: relatedSymbolNames(graph.callees.get(calleeKey))
+      .filter(Boolean)
+      .slice(0, MAX_CALLS_PER_SYMBOL),
+    calledBy: relatedSymbolNames(graph.callers.get(calleeKey))
+      .filter((n) => !n.startsWith("file:"))
+      .slice(0, MAX_CALLS_PER_SYMBOL),
+    inDegree,
+  };
+}
+
 export function buildCodebaseModel(
   graph: FunctionCallGraph,
   cwd: string,
@@ -101,41 +137,11 @@ export function buildCodebaseModel(
 
     const parsedCallee = parseSymbolKey(calleeKey);
     const name = parsedCallee.symbolName ?? calleeKey;
-    const filePath = parsedCallee.filePath;
-
-    const fileRole = detectFileRole(filePath);
-    if (
-      fileRole === "test" ||
-      fileRole === "generated" ||
-      isExternalOrVendorFile(filePath, cwd) ||
-      isBuildArtifact(filePath)
-    ) {
-      continue;
-    }
-
+    if (isExcludedFromModel(parsedCallee.filePath, cwd)) continue;
     if (seenNames.has(name)) continue;
     seenNames.add(name);
 
-    const calls = [...(graph.callees.get(calleeKey) ?? new Set())]
-      .map((k) => parseSymbolKey(k).symbolName ?? k)
-      .filter(Boolean)
-      .slice(0, MAX_CALLS_PER_SYMBOL);
-
-    const calledBy = [...(graph.callers.get(calleeKey) ?? new Set())]
-      .map((k) => parseSymbolKey(k).symbolName ?? k)
-      .filter((n) => !n.startsWith("file:"))
-      .slice(0, MAX_CALLS_PER_SYMBOL);
-
-    const file = filePath ? path.relative(cwd, filePath).replace(/\\/g, "/") : "unknown";
-
-    const draft: Omit<ModelEntry, "tokens"> = {
-      file,
-      name,
-      kind: inferKind(calleeKey),
-      calls,
-      calledBy,
-      inDegree,
-    };
+    const draft = modelEntryDraft(graph, calleeKey, name, inDegree, cwd);
     const tokens = estimateTokens(draft);
 
     if (totalTokens + tokens > budget) continue;
@@ -191,7 +197,7 @@ export function loadCodebaseModel(
   expectedIdentity: CallGraphCacheIdentity,
 ): CodebaseModel | undefined {
   try {
-    const raw = JSON.parse(fs.readFileSync(cacheFilePath(cwd), "utf-8"));
+    const raw: LspBoundaryValue = JSON.parse(fs.readFileSync(cacheFilePath(cwd), "utf-8"));
     if (!isCodebaseModel(raw)) return undefined;
     if (
       raw.reviewGraphVersion !== expectedIdentity.reviewGraphVersion ||

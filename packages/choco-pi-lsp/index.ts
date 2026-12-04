@@ -1,7 +1,12 @@
-import { readFileSync } from "node:fs";
+import { arr, bool, compile, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { isFunction } from "@choco-pi/shared/runtime-values";
+import { readObjectProperty, type LspBoundaryValue } from "./clients/runtime-guards.ts";
+import { readHostMember } from "./clients/host-member.ts";
+import { isRuntimeFunction, isRuntimeObject, type RuntimeGuard } from "./tools/runtime-values.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { TURN_SUMMARY_CUSTOM_TYPE } from "./clients/turn-summary.ts";
 import { renderTurnSummaryMessage } from "./clients/turn-summary-render.ts";
+import registrationManifestJson from "./registration-manifest.json" with { type: "json" };
 
 type HostTool = Parameters<ExtensionAPI["registerTool"]>[0];
 type HostCommand = Parameters<ExtensionAPI["registerCommand"]>[1];
@@ -59,10 +64,87 @@ interface CapturedRuntime {
   events: Map<string, DeferredEventHandler>;
 }
 
-// SAFETY: This vendored manifest is generated from the runtime's own registration calls and verified by the registration-identity fixture.
-const manifest = JSON.parse(
-  readFileSync(new URL("./registration-manifest.json", import.meta.url), "utf8"),
-) as RegistrationManifest;
+const ManifestFlagDescriptionSchema = { description: opt(str()) } as const;
+
+const isRegistrationManifest: RuntimeGuard<RegistrationManifest> = compile(
+  obj(
+    {
+      tools: arr(
+        obj(
+          {
+            metadata: obj(
+              {
+                name: str(),
+                label: str(),
+                description: str(),
+                promptSnippet: opt(str()),
+                defaultActive: opt(bool()),
+                parameters: obj({}, { open: true }),
+              },
+              { open: true },
+            ),
+            functionKeys: arr(str()),
+          },
+          { open: true },
+        ),
+      ),
+      commands: arr(
+        obj(
+          {
+            name: str(),
+            metadata: obj({ description: opt(str()) }, { open: true }),
+            functionKeys: arr(str()),
+          },
+          { open: true },
+        ),
+      ),
+      events: arr(str()),
+      flags: arr(
+        obj(
+          {
+            name: str(),
+            options: union([
+              obj(
+                { ...ManifestFlagDescriptionSchema, type: lit("boolean"), default: opt(bool()) },
+                { open: true },
+              ),
+              obj(
+                { ...ManifestFlagDescriptionSchema, type: lit("string"), default: opt(str()) },
+                { open: true },
+              ),
+            ]),
+          },
+          { open: true },
+        ),
+      ),
+      renderers: arr(str()),
+      schemaMetadata: arr(
+        obj(
+          {
+            toolName: str(),
+            path: arr(union([str(), num()])),
+            key: str(),
+            value: union([str(), bool()]),
+          },
+          { open: true },
+        ),
+      ),
+    },
+    { open: true },
+  ),
+).check;
+
+function loadRegistrationManifest(): RegistrationManifest {
+  const parsed: LspBoundaryValue = registrationManifestJson;
+  if (!isRegistrationManifest(parsed)) {
+    throw new Error(
+      "choco-pi-lsp registration-manifest.json does not match the registration contract",
+    );
+  }
+  return parsed;
+}
+
+const manifest = loadRegistrationManifest();
 
 function restoreRegistrationSchemaMetadata(registration: RegistrationManifest): void {
   const tools = new Map(registration.tools.map((tool) => [tool.metadata.name, tool]));
@@ -71,12 +153,11 @@ function restoreRegistrationSchemaMetadata(registration: RegistrationManifest): 
     if (!tool) throw new Error(`Missing registration metadata for ${metadata.toolName}`);
     let target: object = tool.metadata.parameters;
     for (const segment of metadata.path) {
-      const next = Object.getOwnPropertyDescriptor(target, segment)?.value;
-      if (next === null || Object(next) !== next) {
+      const next: LspBoundaryValue = Object.getOwnPropertyDescriptor(target, segment)?.value;
+      if (next === null || !(isRuntimeObject(next) || isRuntimeFunction(next))) {
         throw new Error(`Invalid registration schema path for ${metadata.toolName}`);
       }
-      // SAFETY: The object identity check above proves this schema path segment is an object before traversal continues.
-      target = next as object;
+      target = next;
     }
     Object.defineProperty(target, metadata.key, {
       value: metadata.value,
@@ -89,36 +170,50 @@ function restoreRegistrationSchemaMetadata(registration: RegistrationManifest): 
 
 restoreRegistrationSchemaMetadata(manifest);
 
-async function captureRuntime(pi: ExtensionAPI): Promise<CapturedRuntime> {
-  const tools = new Map<string, HostTool>();
-  const commands = new Map<string, HostCommandHandler>();
-  const events = new Map<string, DeferredEventHandler>();
-  // SAFETY: runtimePi inherits the live host API and replaces only registration methods with signature-compatible collectors.
-  const runtimePi = Object.create(pi) as ExtensionAPI;
-
-  Object.defineProperties(runtimePi, {
-    registerTool: {
-      value(candidate: HostTool): void {
-        tools.set(candidate.name, candidate);
+function createRegistrationAdapter(pi: ExtensionAPI, captured: CapturedRuntime): ExtensionAPI {
+  const registrationOverrides = new Map<PropertyKey, LspBoundaryValue>([
+    [
+      "registerTool",
+      (candidate: HostTool): void => {
+        captured.tools.set(candidate.name, candidate);
       },
+    ],
+    [
+      "registerCommand",
+      (name: string, options: HostCommand): void => {
+        captured.commands.set(name, options.handler);
+      },
+    ],
+    ["registerFlag", (): void => {}],
+    ["registerMessageRenderer", (): void => {}],
+    [
+      "on",
+      (channel: string, handler: DeferredEventHandler): void => {
+        captured.events.set(channel, handler);
+      },
+    ],
+  ]);
+  return new Proxy(pi, {
+    get(host, property): LspBoundaryValue {
+      if (registrationOverrides.has(property)) return registrationOverrides.get(property);
+      const member = readHostMember(host, property);
+      return isFunction(member) ? member.bind(host) : member;
     },
-    registerCommand: {
-      value(name: string, options: HostCommand): void {
-        commands.set(name, options.handler);
-      },
-    },
-    registerFlag: { value(): void {} },
-    registerMessageRenderer: { value(): void {} },
-    on: {
-      value(channel: string, handler: DeferredEventHandler): void {
-        events.set(channel, handler);
-      },
+    getOwnPropertyDescriptor(host, property) {
+      if (!registrationOverrides.has(property)) {
+        return Reflect.getOwnPropertyDescriptor(host, property);
+      }
+      const value = registrationOverrides.get(property);
+      return { value, writable: true, enumerable: true, configurable: true };
     },
   });
+}
 
+async function captureRuntime(pi: ExtensionAPI): Promise<CapturedRuntime> {
+  const captured: CapturedRuntime = { tools: new Map(), commands: new Map(), events: new Map() };
   const runtimeExtension = await import("./runtime-extension.ts");
-  await runtimeExtension.default(runtimePi);
-  return { tools, commands, events };
+  runtimeExtension.default(createRegistrationAdapter(pi, captured));
+  return captured;
 }
 
 function requireRuntimeTool(runtime: CapturedRuntime, name: string): HostTool {
@@ -190,15 +285,16 @@ export default function chocoPiLspExtension(pi: ExtensionAPI): void {
     } catch {}
   }
 
-  // SAFETY: Every manifest channel was captured from this extension's own pi.on calls; the proxy forwards the same event/context pair.
-  const registerEvent = pi.on.bind(pi) as (channel: string, handler: DeferredEventHandler) => void;
+  const hostOn = readObjectProperty(pi, "on");
+  if (!isRuntimeFunction(hostOn)) throw new Error("choco-pi-lsp host API has no on() registration");
   for (const channel of manifest.events) {
-    registerEvent(channel, async (event, ctx) => {
+    const forwardEvent: DeferredEventHandler = async (event, ctx) => {
       const captured = await getRuntime();
       const handler = captured.events.get(channel);
       if (!handler) throw new Error(`choco-pi-lsp runtime did not register ${channel}`);
       return handler(event, ctx);
-    });
+    };
+    hostOn.call(pi, channel, forwardEvent);
   }
 
   if (

@@ -9,10 +9,63 @@ import {
   search,
   SearchError,
   SearchScope,
+  type SearchAdapterContext,
+  type SearchAdapterResponse,
+  type SearchRequest,
 } from "../../index.ts";
+import { settle } from "../test-support.ts";
 
 export const CROSS_LOADER_RESULT_CHANNEL = "choco-pi-web-search:test:cross-loader-result:v1";
 const isNativeOwner = compile(obj({ owner: lit("jiti") })).check;
+
+function openForeignReference(context: SearchAdapterContext): SearchAdapterResponse {
+  const reference = context.reference;
+  const native = reference?.native;
+  if (
+    reference?.id !== "foreign-reference" ||
+    reference.kind !== "search-result" ||
+    !isNativeOwner(native)
+  ) {
+    throw new SearchError("stale-context", "foreign reference identity was not preserved");
+  }
+  return {
+    answer: "opened foreign reference",
+    results: [],
+  };
+}
+
+function probeResponse(
+  request: SearchRequest,
+  context: SearchAdapterContext,
+): SearchAdapterResponse {
+  if (request.query === "cross-loader-auth") {
+    throw new SearchError("auth", "foreign loader authentication failure", {
+      family: "synthetic",
+      adapterId: "cross-loader.probe",
+      transport: "cross-loader-jiti",
+      status: 401,
+      retryable: true,
+    });
+  }
+  if (request.action === "open") return openForeignReference(context);
+  return {
+    answer: "foreign search result",
+    results: [
+      {
+        title: "Foreign result",
+        url: "https://example.test/cross-loader",
+        snippet: "Loaded through Jiti",
+      },
+    ],
+    references: [
+      {
+        id: "foreign-reference",
+        kind: "search-result",
+        native: { owner: "jiti" },
+      },
+    ],
+  };
+}
 
 export default function crossLoaderProbe(pi: ExtensionAPI): void {
   const scope = getSearchScope(pi.events);
@@ -30,49 +83,7 @@ export default function crossLoaderProbe(pi: ExtensionAPI): void {
       transport: "cross-loader-jiti",
       billing: "free",
     }),
-    async execute(request, context) {
-      if (request.query === "cross-loader-auth") {
-        throw new SearchError("auth", "foreign loader authentication failure", {
-          family: "synthetic",
-          adapterId: "cross-loader.probe",
-          transport: "cross-loader-jiti",
-          status: 401,
-          retryable: true,
-        });
-      }
-      if (request.action === "open") {
-        const reference = context.reference;
-        const native = reference?.native;
-        if (
-          reference?.id !== "foreign-reference" ||
-          reference.kind !== "search-result" ||
-          !isNativeOwner(native)
-        ) {
-          throw new SearchError("stale-context", "foreign reference identity was not preserved");
-        }
-        return {
-          answer: "opened foreign reference",
-          results: [],
-        };
-      }
-      return {
-        answer: "foreign search result",
-        results: [
-          {
-            title: "Foreign result",
-            url: "https://example.test/cross-loader",
-            snippet: "Loaded through Jiti",
-          },
-        ],
-        references: [
-          {
-            id: "foreign-reference",
-            kind: "search-result",
-            native: { owner: "jiti" },
-          },
-        ],
-      };
-    },
+    execute: (request, context) => settle(() => probeResponse(request, context)),
   });
 
   pi.on("session_start", async (_event, context) => {

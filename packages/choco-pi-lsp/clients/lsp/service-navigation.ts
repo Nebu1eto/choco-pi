@@ -1,5 +1,6 @@
 import { normalizeMapKey, uriToPath } from "../path-utils.ts";
 import { type LspMutationContext } from "../lsp-mutation.ts";
+import type { LSPClientInfo } from "./client.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { type LSPCapabilitySnapshot } from "./wait-policy/index.ts";
 import { checkDestroyed, resolveServerRoot } from "./service-clients.ts";
@@ -137,9 +138,8 @@ export async function executeReadOnlyCommandOnLiveClient(
     if (!root) continue;
     const entry = core.state.clients.get(`${server.id}:${normalizeMapKey(root)}`);
     if (!entry?.isAlive()) continue;
-    const run = entry.executeReadOnlyCommand;
-    if (!run) continue;
-    return run.call(entry, command, args);
+    if (!entry.executeReadOnlyCommand) continue;
+    return entry.executeReadOnlyCommand(command, args);
   }
   return { executed: false, reason: "no live LSP server for file" };
 }
@@ -151,16 +151,50 @@ export async function getOperationSupport(
   if (filePath) {
     const spawned = await core.service.getClientForFile(filePath);
     if (!spawned) return null;
-    const getter = spawned.client.getOperationSupport;
-    if (!getter) return null;
-    return getter();
+    if (!spawned.client.getOperationSupport) return null;
+    return spawned.client.getOperationSupport();
   }
 
   const first = core.state.clients.values().next().value;
   if (!first) return null;
-  const getter = first.getOperationSupport;
-  if (!getter) return null;
-  return getter();
+  if (!first.getOperationSupport) return null;
+  return first.getOperationSupport();
+}
+
+function capabilitySnapshot(
+  serverId: string,
+  root: string,
+  client: LSPClientInfo,
+): LSPCapabilitySnapshot {
+  return {
+    serverId,
+    root,
+    operationSupport: client.getOperationSupport(),
+    workspaceDiagnosticsSupport: client.getWorkspaceDiagnosticsSupport(),
+    advertisedCommands: client.getAdvertisedCommands(),
+    rawCapabilityKeys: client.getRawCapabilityKeys?.() ?? [],
+    launchVariant: client.getLaunchVariant?.(),
+  };
+}
+
+async function capabilitySnapshotsForFile(
+  core: LSPServiceInternals,
+  filePath: string,
+): Promise<LSPCapabilitySnapshot[]> {
+  const snapshots: LSPCapabilitySnapshot[] = [];
+  for (const server of getServersForFileWithConfig(filePath)) {
+    const root = await resolveServerRoot(core, server, filePath);
+    if (!root) continue;
+    const client = core.state.clients.get(`${server.id}:${normalizeMapKey(root)}`);
+    if (!client?.isAlive()) continue;
+    snapshots.push(capabilitySnapshot(server.id, root, client));
+  }
+  return snapshots;
+}
+
+function serverIdFromClientKey(key: string): string {
+  const separator = key.indexOf(":");
+  return separator >= 0 ? key.slice(0, separator) : key;
 }
 
 export async function getCapabilitySnapshots(
@@ -168,43 +202,10 @@ export async function getCapabilitySnapshots(
   filePath?: string,
 ): Promise<LSPCapabilitySnapshot[]> {
   if (checkDestroyed(core)) return [];
-  const snapshots: LSPCapabilitySnapshot[] = [];
-
-  if (filePath) {
-    const servers = getServersForFileWithConfig(filePath);
-    for (const server of servers) {
-      const root = await resolveServerRoot(core, server, filePath);
-      if (!root) continue;
-      const client = core.state.clients.get(`${server.id}:${normalizeMapKey(root)}`);
-      if (!client?.isAlive()) continue;
-      snapshots.push({
-        serverId: server.id,
-        root,
-        operationSupport: client.getOperationSupport(),
-        workspaceDiagnosticsSupport: client.getWorkspaceDiagnosticsSupport(),
-        advertisedCommands: client.getAdvertisedCommands(),
-        rawCapabilityKeys: client.getRawCapabilityKeys?.() ?? [],
-        launchVariant: client.getLaunchVariant?.(),
-      });
-    }
-    return snapshots;
-  }
-
-  for (const [key, client] of core.state.clients) {
-    if (!client.isAlive()) continue;
-    const separator = key.indexOf(":");
-    const serverId = separator >= 0 ? key.slice(0, separator) : key;
-    snapshots.push({
-      serverId,
-      root: client.root,
-      operationSupport: client.getOperationSupport(),
-      workspaceDiagnosticsSupport: client.getWorkspaceDiagnosticsSupport(),
-      advertisedCommands: client.getAdvertisedCommands(),
-      rawCapabilityKeys: client.getRawCapabilityKeys?.() ?? [],
-      launchVariant: client.getLaunchVariant?.(),
-    });
-  }
-  return snapshots;
+  if (filePath) return capabilitySnapshotsForFile(core, filePath);
+  return [...core.state.clients]
+    .filter(([, client]) => client.isAlive())
+    .map(([key, client]) => capabilitySnapshot(serverIdFromClientKey(key), client.root, client));
 }
 
 export async function getWorkspaceDiagnosticsSupport(
@@ -214,16 +215,14 @@ export async function getWorkspaceDiagnosticsSupport(
   if (filePath) {
     const spawned = await core.service.getClientForFile(filePath);
     if (!spawned) return null;
-    const getter = spawned.client.getWorkspaceDiagnosticsSupport;
-    if (!getter) return null;
-    return getter();
+    if (!spawned.client.getWorkspaceDiagnosticsSupport) return null;
+    return spawned.client.getWorkspaceDiagnosticsSupport();
   }
 
   const first = core.state.clients.values().next().value;
   if (!first) return null;
-  const getter = first.getWorkspaceDiagnosticsSupport;
-  if (!getter) return null;
-  return getter();
+  if (!first.getWorkspaceDiagnosticsSupport) return null;
+  return first.getWorkspaceDiagnosticsSupport();
 }
 
 export async function codeAction(

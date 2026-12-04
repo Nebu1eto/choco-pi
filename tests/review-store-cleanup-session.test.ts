@@ -238,8 +238,8 @@ test("clean-up failures never reach the store's callers", async (t) => {
   await writeRecord(base, REPO, "open", 8 * DAY);
   const broken = session({
     ...nodeReviewCleanupFileSystem,
-    async lstat() {
-      throw new Error("disk on fire");
+    lstat() {
+      return Promise.reject(new Error("disk on fire"));
     },
   });
   const store = createReviewStore(base, undefined, { cleanup: broken });
@@ -252,7 +252,7 @@ test("clean-up failures never reach the store's callers", async (t) => {
       throw new Error("start failed");
     },
     stop() {},
-    settled: async () => undefined,
+    settled: () => Promise.resolve(undefined),
   };
   const guarded = createReviewStore(base, undefined, { cleanup: throwing });
   assert.equal((await guarded.list(REPO)).length, 1);
@@ -321,12 +321,20 @@ test("a read waiting on a record the pass holds returns once the pass is stopped
   cleanup.stop();
   const within = await Promise.race([
     loading.then(() => "returned"),
-    new Promise<string>((resolve) => setTimeout(() => resolve("still waiting"), 1000)),
+    new Promise<string>((resolve) =>
+      setTimeout(() => {
+        resolve("still waiting");
+      }, 1000),
+    ),
   ]);
   assert.equal(within, "returned", "stop releases the waiting read");
   const later = await Promise.race([
     store.list(REPO).then(() => "returned"),
-    new Promise<string>((resolve) => setTimeout(() => resolve("still waiting"), 1000)),
+    new Promise<string>((resolve) =>
+      setTimeout(() => {
+        resolve("still waiting");
+      }, 1000),
+    ),
   ]);
   assert.equal(later, "returned", "a read after stop proceeds at once");
 });

@@ -1,6 +1,8 @@
 import { isCanonicalCodexSubscriptionModel } from "@choco-pi/shared/codex-model";
 import type { AgentSession, MarkdownTransformer } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, Key, matchesKey, truncateToWidth, type TUI } from "@earendil-works/pi-tui";
+import { bool, compile, num, obj, oneOf, opt } from "@earendil-works/pi-schema";
+import { isRuntimeArray } from "@choco-pi/shared/runtime-values";
 import type { AgentRecord } from "../types.ts";
 import { isRunningStatus } from "../types.ts";
 import { decideSessionFastMode, snapshotFastMode } from "../fast-mode-bridge.ts";
@@ -12,10 +14,35 @@ import {
   publishFocusedAgentRuntime,
   type FocusedAgentRuntime,
 } from "./focused-runtime.ts";
-import { installMethodPatch } from "./method-patch-registry.ts";
+import {
+  callPredecessor,
+  installMethodPatch,
+  type PatchInvocation,
+} from "./method-patch-registry.ts";
 import { isFiniteNumber, isString } from "../value-guards.ts";
 
 const FOCUS_WIDGET_KEY = "subagent-focus";
+
+const isTuiMouseEvent = compile(
+  obj(
+    {
+      type: oneOf(["press", "release", "move", "drag", "click", "wheel"]),
+      button: oneOf(["left", "middle", "right", "none"]),
+      x: num(),
+      y: num(),
+      screenX: num(),
+      screenY: num(),
+      width: num(),
+      height: num(),
+      shift: bool(),
+      alt: bool(),
+      ctrl: bool(),
+      wheelDelta: opt(num()),
+      clickCount: opt(num()),
+    },
+    { open: true },
+  ),
+).check;
 type ThinkingLevel = Parameters<AgentSession["setThinkingLevel"]>[0];
 
 function isThinkingLevel(value: string): value is ThinkingLevel {
@@ -85,6 +112,8 @@ export async function continueRunningAgentNavigation(
   return focusRequested ? true : reopenList();
 }
 
+type FocusedKeyDisposition = "consumed" | "passthrough" | "editor";
+
 type ActiveFocus = {
   record: AgentRecord;
   tui: TUI;
@@ -92,6 +121,25 @@ type ActiveFocus = {
   document: RenderTarget;
   pendingMessages: RenderTarget | undefined;
 };
+
+type ToggleAction = "" | "on" | "off" | "status";
+
+function parseToggleAction(actionInput: string, usage: string): ToggleAction {
+  const action = actionInput.trim().toLowerCase();
+  if (action === "" || action === "on" || action === "off" || action === "status") return action;
+  throw new Error(usage);
+}
+
+function requestToggle(
+  action: ToggleAction,
+  currentlyRequested: boolean | "auto",
+  apply: (requested: boolean) => AgentRecord | undefined,
+  unavailable: string,
+): void {
+  if (action === "status") return;
+  const requested = action === "on" || (action === "" && !currentlyRequested);
+  if (apply(requested) === undefined) throw new Error(unavailable);
+}
 
 export function executeFocusedDaybreak(
   manager: FocusManager,
@@ -103,19 +151,19 @@ export function executeFocusedDaybreak(
   if (!isCanonicalCodexSubscriptionModel(session.model))
     return "Daybreak applies only to OpenAI Codex ChatGPT-account models.";
   const sessionId = session.sessionManager?.getSessionId?.();
-  const action = actionInput.trim().toLowerCase();
-  if (action && action !== "on" && action !== "off" && action !== "status")
-    throw new Error("Usage: /daybreak [on|off|status]");
+  const action = parseToggleAction(actionInput, "Usage: /daybreak [on|off|status]");
   const current = snapshotDaybreak(sessionId);
-  if (action !== "status") {
-    const requested = action === "on" || (action === "" && !current.requested);
-    if (!manager.setDaybreak?.(record.id, requested))
-      throw new Error("Focused Daybreak target is unavailable.");
-  }
+  requestToggle(
+    action,
+    current.requested,
+    (requested) => manager.setDaybreak?.(record.id, requested),
+    "Focused Daybreak target is unavailable.",
+  );
   const state = getSessionDaybreak(sessionId);
   const requested = state?.requested ?? record.daybreakRequested ?? false;
   const outcome = focusedAgentRuntime(record)?.daybreakOutcome;
-  return `Daybreak: ${requested ? "on" : "off"}${requested ? ` (${outcome ?? "pending"})` : ""}`;
+  if (!requested) return "Daybreak: off";
+  return `Daybreak: on (${outcome ?? "pending"})`;
 }
 
 export function executeFocusedFastMode(
@@ -126,16 +174,14 @@ export function executeFocusedFastMode(
   const session = record.session;
   if (!session) throw new Error("Focused Fast mode controls are unavailable.");
   const sessionId = session.sessionManager?.getSessionId?.();
-  const action = actionInput.trim().toLowerCase();
-  if (action && action !== "on" && action !== "off" && action !== "status")
-    throw new Error("Usage: /fast [on|off|status]");
-
+  const action = parseToggleAction(actionInput, "Usage: /fast [on|off|status]");
   const current = snapshotFastMode(sessionId);
-  if (action !== "status") {
-    const requested = action === "on" || (action === "" && !current.requested);
-    if (!manager.setFastMode(record.id, requested))
-      throw new Error("Focused Fast mode target is unavailable.");
-  }
+  requestToggle(
+    action,
+    current.requested,
+    (requested) => manager.setFastMode(record.id, requested),
+    "Focused Fast mode target is unavailable.",
+  );
   const decision = decideSessionFastMode(sessionId, session.model);
   const requested = decision?.requested ?? record.fastModeRequested ?? false;
   const supported = decision?.supported ?? false;
@@ -165,7 +211,7 @@ function hostObject(value: HostBoundaryValue): HostProbe | undefined {
     return undefined;
   }
   // SAFETY: The guard above admits only a non-array, non-callable host object,
-  return value as HostProbe;
+  return value;
 }
 
 function isEditorLike(value: HostBoundaryValue): value is EditorLike {
@@ -184,7 +230,7 @@ function isRenderTarget(value: HostBoundaryValue): value is RenderTarget {
 
 function childrenOf(value: HostBoundaryValue): HostBoundaryValue[] {
   const children = hostObject(value)?.children;
-  return Array.isArray(children) ? children : [];
+  return isRuntimeArray(children) ? children : [];
 }
 
 function hostNumber(value: HostBoundaryValue): number | undefined {
@@ -223,6 +269,12 @@ function findEditor(tui: TUI): EditorLike | undefined {
   return undefined;
 }
 
+function isMarkdownTransformerList(
+  value: HostBoundaryValue,
+): value is readonly MarkdownTransformer[] {
+  return isRuntimeArray(value) && value.every((item) => item instanceof Function);
+}
+
 function findHostMarkdownTransformers(root: HostBoundaryValue): readonly MarkdownTransformer[] {
   const seen = new Set<object>();
   const visit = (value: HostBoundaryValue): readonly MarkdownTransformer[] | undefined => {
@@ -230,10 +282,7 @@ function findHostMarkdownTransformers(root: HostBoundaryValue): readonly Markdow
     if (!object || seen.has(object)) return undefined;
     seen.add(object);
     const transformers = object.markdownTransformers;
-    if (Array.isArray(transformers) && transformers.every((item) => item instanceof Function)) {
-      // SAFETY: every array entry was checked callable immediately above.
-      return (transformers as MarkdownTransformer[]).slice(0, 1);
-    }
+    if (isMarkdownTransformerList(transformers)) return transformers.slice(0, 1);
     for (const child of childrenOf(object)) {
       const found = visit(child);
       if (found) return found;
@@ -274,9 +323,9 @@ export class FocusedAgentController {
   private clearFocusedRuntime: (() => void) | undefined;
   private patchedEditor: EditorLike | undefined;
   private orchestratorEditorText: string | undefined;
-  private toolOutputExpandedByAgent = new Map<string, boolean>();
-  private manager: FocusManager;
-  private options: FocusControllerOptions;
+  private readonly toolOutputExpandedByAgent = new Map<string, boolean>();
+  private readonly manager: FocusManager;
+  private readonly options: FocusControllerOptions;
 
   constructor(manager: FocusManager, options: FocusControllerOptions = {}) {
     this.manager = manager;
@@ -323,7 +372,9 @@ export class FocusedAgentController {
       record,
       this.options.getActivity?.(record.id),
       theme,
-      () => this.unfocus(),
+      () => {
+        this.unfocus();
+      },
       undefined,
       undefined,
       undefined,
@@ -334,8 +385,17 @@ export class FocusedAgentController {
         hostMarkdownTransformers,
       },
     );
-    this.active = { record, tui, viewer, document, pendingMessages };
+    const active: ActiveFocus = { record, tui, viewer, document, pendingMessages };
+    this.active = active;
+    this.patchFocusedRendering(active);
+    this.ensureEditorPatch();
+    this.installIndicator(record);
+    this.publishRuntime(record, initialRuntime);
+    tui.requestRender(true);
+    return true;
+  }
 
+  private patchFocusedRendering({ tui, viewer, document, pendingMessages }: ActiveFocus): void {
     this.restoreDocument = installMethodPatch(
       document,
       "render",
@@ -351,7 +411,12 @@ export class FocusedAgentController {
         document,
         "handleMouse",
         "focused-conversation-mouse",
-        ({ args }) => viewer.handleMouse(args[0]),
+        ({ predecessor, receiver, args }) => {
+          const event = args[0];
+          return isTuiMouseEvent(event)
+            ? viewer.handleMouse(event)
+            : callPredecessor(predecessor, receiver, args);
+        },
       );
     }
     if (pendingMessages) {
@@ -365,8 +430,9 @@ export class FocusedAgentController {
         },
       );
     }
-    this.ensureEditorPatch();
-    this.installIndicator(record);
+  }
+
+  private publishRuntime(record: AgentRecord, initialRuntime: FocusedAgentRuntime): void {
     let unavailableRuntime = withoutFocusedUsage(initialRuntime);
     this.clearFocusedRuntime = publishFocusedAgentRuntime(() => {
       const currentRuntime = focusedAgentRuntime(record);
@@ -374,8 +440,6 @@ export class FocusedAgentController {
       unavailableRuntime = withoutFocusedUsage(currentRuntime);
       return currentRuntime;
     });
-    tui.requestRender(true);
-    return true;
   }
 
   unfocus(): void {
@@ -432,53 +496,66 @@ export class FocusedAgentController {
       editor,
       "handleInput",
       "focused-editor-input",
-      ({ predecessor, receiver, args }) => {
-        if (!this.active) return Function.prototype.apply.call(predecessor, receiver, args);
-        const data = hostString(args[0]) ?? "";
-        // SAFETY: This adapter is installed only on the EditorLike value found above.
-        const submitTarget = receiver as EditorLike;
-        const keybindings = getKeybindings();
-        if (
-          this.active.pendingMessages !== undefined &&
-          keybindings.matches(data, "app.message.dequeue")
-        ) {
-          return undefined;
-        }
-        if (keybindings.matches(data, "app.tools.expand")) {
-          this.active.viewer.toggleToolOutputExpanded();
-          return undefined;
-        }
-        if (keybindings.matches(data, "app.thinking.toggle")) {
-          this.active.viewer.toggleThinkingVisibility();
-          return undefined;
-        }
-        if (matchesKey(data, Key.enter) && isExitCommand(submitTarget.getText())) {
-          this.stopFocused(submitTarget);
-          return undefined;
-        }
-        if (matchesKey(data, Key.enter) && this.submitFocusedCommand(submitTarget)) {
-          return undefined;
-        }
-        if (matchesKey(data, Key.enter) && isRootStopCommand(submitTarget.getText())) {
-          return Function.prototype.apply.call(predecessor, receiver, args);
-        }
-        if (matchesKey(data, "escape")) {
-          if (this.options.hasSwitcher?.() !== true) this.unfocus();
-          return undefined;
-        }
-
-        // SAFETY: This adapter is installed only on the EditorLike value found above.
-        const target = receiver as EditorLike;
-        const originalSubmit = target.onSubmit;
-        const focusedSubmit = (text: string): void => this.submitFocused(text, target);
-        target.onSubmit = focusedSubmit;
-        try {
-          return Function.prototype.apply.call(predecessor, receiver, args);
-        } finally {
-          if (target.onSubmit === focusedSubmit) target.onSubmit = originalSubmit;
-        }
-      },
+      (invocation) => this.interceptFocusedEditorInput(invocation),
     );
+  }
+
+  private interceptFocusedEditorInput({
+    predecessor,
+    receiver,
+    args,
+  }: PatchInvocation): HostBoundaryValue {
+    const active = this.active;
+    if (!active || !isEditorLike(receiver)) return callPredecessor(predecessor, receiver, args);
+    const data = hostString(args[0]) ?? "";
+    const disposition = this.focusedEditorKeyDisposition(active, data, receiver);
+    if (disposition === "consumed") return undefined;
+    if (disposition === "passthrough") return callPredecessor(predecessor, receiver, args);
+    const originalSubmit = receiver.onSubmit;
+    const focusedSubmit = (text: string): void => {
+      this.submitFocused(text, receiver);
+    };
+    receiver.onSubmit = focusedSubmit;
+    try {
+      return callPredecessor(predecessor, receiver, args);
+    } finally {
+      if (receiver.onSubmit === focusedSubmit) receiver.onSubmit = originalSubmit;
+    }
+  }
+
+  private focusedEditorKeyDisposition(
+    active: ActiveFocus,
+    data: string,
+    editor: EditorLike,
+  ): FocusedKeyDisposition {
+    const keybindings = getKeybindings();
+    if (active.pendingMessages !== undefined && keybindings.matches(data, "app.message.dequeue")) {
+      return "consumed";
+    }
+    if (keybindings.matches(data, "app.tools.expand")) {
+      active.viewer.toggleToolOutputExpanded();
+      return "consumed";
+    }
+    if (keybindings.matches(data, "app.thinking.toggle")) {
+      active.viewer.toggleThinkingVisibility();
+      return "consumed";
+    }
+    if (matchesKey(data, Key.enter)) return this.focusedEnterDisposition(editor);
+    if (matchesKey(data, "escape")) {
+      if (this.options.hasSwitcher?.() !== true) this.unfocus();
+      return "consumed";
+    }
+    return "editor";
+  }
+
+  private focusedEnterDisposition(editor: EditorLike): FocusedKeyDisposition {
+    if (isExitCommand(editor.getText())) {
+      this.stopFocused(editor);
+      return "consumed";
+    }
+    if (this.submitFocusedCommand(editor)) return "consumed";
+    if (isRootStopCommand(editor.getText())) return "passthrough";
+    return "editor";
   }
 
   private submitFocusedCommand(editor: EditorLike): boolean {
@@ -497,33 +574,7 @@ export class FocusedAgentController {
     const generation = active.record.resultGeneration;
 
     const run = async (): Promise<void> => {
-      if (command === "model") {
-        if (argument) {
-          const model = this.options.resolveModel?.(argument);
-          if (!model) throw new Error(`Model not found: ${argument}`);
-          await session.setModel(model, { persist: false });
-        } else {
-          await session.cycleModel("forward", { persist: false });
-        }
-        if (
-          this.active !== active ||
-          active.record.session !== session ||
-          active.record.resultGeneration !== generation
-        )
-          return;
-      } else if (command === "effort") {
-        if (!isThinkingLevel(argument)) {
-          throw new Error(`Unsupported reasoning effort: ${argument || "(empty)"}`);
-        }
-        session.setThinkingLevel(argument, { persist: false });
-      } else {
-        const status =
-          command === "daybreak"
-            ? executeFocusedDaybreak(this.manager, active.record, argument)
-            : executeFocusedFastMode(this.manager, active.record, argument);
-        if (argument.toLowerCase() === "status" || status.includes("inactive"))
-          this.ui?.notify(status, "info");
-      }
+      await this.applyFocusedCommand(active, session, command, argument);
       if (
         this.active !== active ||
         active.record.session !== session ||
@@ -533,10 +584,45 @@ export class FocusedAgentController {
       active.viewer.invalidate();
       active.tui.requestRender(true);
     };
-    void run().catch((error) => {
-      this.ui?.notify(error instanceof Error ? error.message : String(error), "warning");
+    void run().catch((cause: unknown) => {
+      this.ui?.notify(cause instanceof Error ? cause.message : String(cause), "warning");
     });
     return true;
+  }
+
+  private async applyFocusedCommand(
+    active: ActiveFocus,
+    session: AgentSession,
+    command: string,
+    argument: string,
+  ): Promise<void> {
+    if (command === "model") {
+      await this.switchFocusedModel(session, argument);
+      return;
+    }
+    if (command === "effort") {
+      if (!isThinkingLevel(argument)) {
+        throw new Error(`Unsupported reasoning effort: ${argument || "(empty)"}`);
+      }
+      session.setThinkingLevel(argument, { persist: false });
+      return;
+    }
+    const status =
+      command === "daybreak"
+        ? executeFocusedDaybreak(this.manager, active.record, argument)
+        : executeFocusedFastMode(this.manager, active.record, argument);
+    if (argument.toLowerCase() === "status" || status.includes("inactive"))
+      this.ui?.notify(status, "info");
+  }
+
+  private async switchFocusedModel(session: AgentSession, argument: string): Promise<void> {
+    if (!argument) {
+      await session.cycleModel("forward", { persist: false });
+      return;
+    }
+    const model = this.options.resolveModel?.(argument);
+    if (!model) throw new Error(`Model not found: ${argument}`);
+    await session.setModel(model, { persist: false });
   }
 
   private stopFocused(editor: EditorLike): void {
@@ -576,9 +662,9 @@ export class FocusedAgentController {
             if (resumed === undefined)
               this.ui?.notify(`Agent ${label} (${record.status}) cannot be resumed.`, "warning");
           })
-          .catch((error) => {
+          .catch((cause: unknown) => {
             this.ui?.notify(
-              `Could not resume ${label}: ${error instanceof Error ? error.message : String(error)}`,
+              `Could not resume ${label}: ${cause instanceof Error ? cause.message : String(cause)}`,
               "warning",
             );
           });

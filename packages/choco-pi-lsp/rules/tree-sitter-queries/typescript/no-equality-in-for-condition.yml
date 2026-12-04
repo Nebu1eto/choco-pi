@@ -21,9 +21,8 @@ description: |
 
 query: |
   (for_statement
-    (expression_statement
-      (binary_expression
-        ["==" "!="] @OP)))
+    condition: (binary_expression
+      ["==" "!="] @OP))
 
 metavars:
   - OP

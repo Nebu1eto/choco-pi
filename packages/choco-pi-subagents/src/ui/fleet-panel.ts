@@ -107,6 +107,12 @@ interface WindowedRows<T> {
   hiddenBelow: number;
 }
 
+function tuiFocusedComponent(tui: TUI | undefined): FocusedComponentBoundary {
+  if (tui === undefined) return undefined;
+  const focused: unknown = Object.getOwnPropertyDescriptor(tui, "focusedComponent")?.value;
+  return focused;
+}
+
 function focusedEditorProbe(value: FocusedComponentBoundary): FocusedEditorProbe | undefined {
   if (
     value === null ||
@@ -117,7 +123,7 @@ function focusedEditorProbe(value: FocusedComponentBoundary): FocusedEditorProbe
     return undefined;
   }
   // SAFETY: The guard admits only a non-array, non-callable host object;
-  return value as FocusedEditorProbe;
+  return value;
 }
 
 export function formatFleetElapsed(ms: number): string {
@@ -177,6 +183,31 @@ function windowLineCount<T>(window: WindowedRows<T>): number {
   return window.rows.length + (window.start > 0 ? 1 : 0) + (window.hiddenBelow > 0 ? 1 : 0);
 }
 
+type KeyHandling = { consume?: boolean; data?: string } | undefined;
+
+const CONSUMED: KeyHandling = { consume: true };
+
+function workflowRowTag(record: AgentRecord, theme: Theme): string {
+  const stepId = record.workflowStepId;
+  if (stepId === undefined) return "";
+  const stepBase = handleBase(stepId);
+  const aliasLower = record.alias?.toLowerCase();
+  const aliasMatchesStep =
+    aliasLower !== undefined && (aliasLower === stepBase || aliasLower.startsWith(`${stepBase}-`));
+  return theme.fg("accent", aliasMatchesStep ? "[wf] " : `[wf:${stepId}] `);
+}
+
+function agentRowNote(record: AgentRecord, theme: Theme): string {
+  if (record.status === "error" && record.error) {
+    return theme.fg("error", ` error: ${sanitizeStopError(record.error)}`);
+  }
+  if (record.status === "waiting_for_reset") {
+    return theme.fg("warning", ` paused until ${formatResetAt(record.usageLimit?.resetAt)}`);
+  }
+  if (record.status === "waiting_for_reply") return theme.fg("warning", " waiting for reply");
+  return "";
+}
+
 export class FleetPanel {
   private ui: FleetPanelUICtx | undefined;
   private tui: TUI | undefined;
@@ -233,7 +264,9 @@ export class FleetPanel {
     this.lastCompactionStatus = undefined;
     this.inputUnsub = ui.onTerminalInput((data) => this.handleKey(data));
     if (!this.compactionTimer) {
-      this.compactionTimer = setInterval(() => this.pollCompactionStatus(), COMPACTION_POLL_MS);
+      this.compactionTimer = setInterval(() => {
+        this.pollCompactionStatus();
+      }, COMPACTION_POLL_MS);
       this.compactionTimer.unref();
     }
     this.updateCompactionStatus();
@@ -257,13 +290,18 @@ export class FleetPanel {
     this.shellProvider = provider;
     this.pendingStop.clear();
     this.stopErrors.clear();
-    if (provider) this.shellUnsub = provider.onChange(() => this.update());
+    if (provider)
+      this.shellUnsub = provider.onChange(() => {
+        this.update();
+      });
     this.update();
   }
 
   ensureTimer(): void {
     if (this.timer || !this.hasManagedRows()) return;
-    this.timer = setInterval(() => this.update(), TICK_MS);
+    this.timer = setInterval(() => {
+      this.update();
+    }, TICK_MS);
     this.timer.unref();
   }
 
@@ -463,7 +501,7 @@ export class FleetPanel {
     return roster.find((entry) => entry.key === this.selectedKey);
   }
 
-  private handleKey(data: string): { consume?: boolean; data?: string } | undefined {
+  private handleKey(data: string): KeyHandling {
     if (this.disposed || !this.ui || isKeyRelease(data) || this.viewerClose) return undefined;
     if (!this.editorHasFocus()) {
       this.deactivate();
@@ -475,72 +513,69 @@ export class FleetPanel {
       return undefined;
     }
     this.clampSelection(roster);
+    if (!this.active) return this.tryActivate(data, roster, this.ui);
+    return this.handleActiveKey(data, roster);
+  }
 
-    if (!this.active) {
-      const down = matchesKey(data, "down");
-      const left = matchesKey(data, "left");
-      const canActivate = down || (left && roster.some((entry) => entry.kind === "agent"));
-      if (canActivate && this.ui.getEditorText() === "") {
-        this.active = true;
-        if (!this.focusOptions.focusedAgentId?.()) {
-          this.selectedKey = "main";
-          this.lastIndex = 0;
-        }
-        this.update();
-        return { consume: true };
-      }
-      return undefined;
+  private tryActivate(data: string, roster: FleetEntry[], ui: FleetPanelUICtx): KeyHandling {
+    const down = matchesKey(data, "down");
+    const left = matchesKey(data, "left");
+    const canActivate = down || (left && roster.some((entry) => entry.kind === "agent"));
+    if (!canActivate || ui.getEditorText() !== "") return undefined;
+    this.active = true;
+    if (!this.focusOptions.focusedAgentId?.()) {
+      this.selectedKey = "main";
+      this.lastIndex = 0;
     }
+    this.update();
+    return CONSUMED;
+  }
 
-    if (matchesKey(data, "down") || matchesKey(data, "up")) {
-      const delta = matchesKey(data, "down") ? 1 : -1;
-      const current = roster.findIndex((entry) => entry.key === this.selectedKey);
-      if (delta < 0 && current === 0) {
-        this.deactivate();
-        return { consume: true };
-      }
-      this.lastIndex = Math.max(0, Math.min(roster.length - 1, current + delta));
-      this.selectedKey = roster[this.lastIndex].key;
+  private moveSelection(roster: FleetEntry[], delta: 1 | -1): KeyHandling {
+    const current = roster.findIndex((entry) => entry.key === this.selectedKey);
+    if (delta < 0 && current === 0) {
+      this.deactivate();
+      return CONSUMED;
+    }
+    this.lastIndex = Math.max(0, Math.min(roster.length - 1, current + delta));
+    this.selectedKey = roster[this.lastIndex].key;
+    this.applySelection(roster);
+    this.update();
+    return CONSUMED;
+  }
+
+  private jumpToFirst(roster: FleetEntry[], kind: "agent" | "shell"): KeyHandling {
+    const target = roster.find((entry) => entry.kind === kind);
+    if (target) {
+      this.selectedKey = target.key;
+      this.lastIndex = roster.indexOf(target);
       this.applySelection(roster);
       this.update();
-      return { consume: true };
     }
-    if (matchesKey(data, "right")) {
-      const shell = roster.find((entry) => entry.kind === "shell");
-      if (shell) {
-        this.selectedKey = shell.key;
-        this.lastIndex = roster.indexOf(shell);
-        this.applySelection(roster);
-        this.update();
-      }
-      return { consume: true };
-    }
-    if (matchesKey(data, "left")) {
-      const agent = roster.find((entry) => entry.kind === "agent");
-      if (agent) {
-        this.selectedKey = agent.key;
-        this.lastIndex = roster.indexOf(agent);
-        this.applySelection(roster);
-        this.update();
-      }
-      return { consume: true };
-    }
+    return CONSUMED;
+  }
+
+  private handleActiveKey(data: string, roster: FleetEntry[]): KeyHandling {
+    if (matchesKey(data, "down")) return this.moveSelection(roster, 1);
+    if (matchesKey(data, "up")) return this.moveSelection(roster, -1);
+    if (matchesKey(data, "right")) return this.jumpToFirst(roster, "shell");
+    if (matchesKey(data, "left")) return this.jumpToFirst(roster, "agent");
     if (matchesKey(data, "escape")) {
       this.deactivate();
-      return { consume: true };
+      return CONSUMED;
     }
     if (matchesKey(data, Key.enter)) {
       this.acceptSelection(roster);
-      return { consume: true };
+      return CONSUMED;
     }
     if (matchesKey(data, "f")) {
       this.focusSelected(roster);
-      return { consume: true };
+      return CONSUMED;
     }
     if (matchesKey(data, "x")) {
       const entry = this.selectedEntry(roster);
       if (entry?.kind === "shell") void this.stopSelected(entry.shell);
-      return { consume: true };
+      return CONSUMED;
     }
     this.deactivate();
     return undefined;
@@ -568,9 +603,7 @@ export class FleetPanel {
 
   private editorHasFocus(): boolean {
     if (this.tui?.hasOverlay?.() === true) return false;
-    // SAFETY: Pi's TUI owns this optional private field for focus routing.
-    const focused = (this.tui as { focusedComponent?: FocusedComponentBoundary } | undefined)
-      ?.focusedComponent;
+    const focused = tuiFocusedComponent(this.tui);
     if (focused == null) return true;
     const candidate = focusedEditorProbe(focused);
     return (
@@ -618,7 +651,7 @@ export class FleetPanel {
   private focusSelected(roster: FleetEntry[]): void {
     if (!this.agentSectionEnabled) return;
     const entry = this.selectedEntry(roster);
-    if (!entry || entry.kind !== "agent" || entry.record.sideConversation) return;
+    if (entry?.kind !== "agent" || entry.record.sideConversation) return;
     if (!entry.record.session || !this.tui || !this.theme || !this.focusOptions.focusAgent) {
       this.ui?.notify(`Agent is ${entry.record.status} — fullscreen focus is unavailable.`, "info");
       return;
@@ -674,13 +707,15 @@ export class FleetPanel {
     })();
   }
 
+  private viewerRowKey(): RowKey | undefined {
+    if (this.viewingAgentId) return `agent:${this.viewingAgentId}`;
+    if (this.viewingShellId) return `shell:${this.viewingShellId}`;
+    return undefined;
+  }
+
   private clearViewer(generation: number): void {
     if (this.disposed || generation !== this.generation) return;
-    const key: RowKey | undefined = this.viewingAgentId
-      ? `agent:${this.viewingAgentId}`
-      : this.viewingShellId
-        ? `shell:${this.viewingShellId}`
-        : undefined;
+    const key = this.viewerRowKey();
     if (key && this.roster().some((entry) => entry.key === key)) this.selectedKey = key;
     this.viewerClose = undefined;
     this.viewingAgentId = undefined;
@@ -852,23 +887,26 @@ export class FleetPanel {
     }
   }
 
-  private hint(roster: FleetEntry[]): string {
-    const selected = this.selectedEntry(roster);
-    if (this.active) {
-      if (!selected || selected.kind === "main") {
-        return "↑↓ move · main returns to orchestrator · → shells · esc back";
-      }
-      if (selected.kind === "shell") {
-        const suffix = this.pendingStop.has(selected.shell.shellId)
-          ? " · stopping…"
-          : this.stopErrors.has(selected.shell.shellId)
-            ? ` · stop failed: ${this.stopErrors.get(selected.shell.shellId)}`
-            : "";
-        return `↑↓ move · enter output · x stop · ← agents · esc back${suffix}`;
-      }
-      if (selected.record.sideConversation) return "enter opens the [btw] overlay";
-      return "↑↓ switch agent · f focus · esc back";
+  private shellStopSuffix(shellId: string): string {
+    if (this.pendingStop.has(shellId)) return " · stopping…";
+    if (this.stopErrors.has(shellId)) return ` · stop failed: ${this.stopErrors.get(shellId)}`;
+    return "";
+  }
+
+  private activeHint(selected: FleetEntry | undefined): string {
+    if (!selected || selected.kind === "main") {
+      return "↑↓ move · main returns to orchestrator · → shells · esc back";
     }
+    if (selected.kind === "shell") {
+      const suffix = this.shellStopSuffix(selected.shell.shellId);
+      return `↑↓ move · enter output · x stop · ← agents · esc back${suffix}`;
+    }
+    if (selected.record.sideConversation) return "enter opens the [btw] overlay";
+    return "↑↓ switch agent · f focus · esc back";
+  }
+
+  private hint(roster: FleetEntry[]): string {
+    if (this.active) return this.activeHint(this.selectedEntry(roster));
     const focusedId = this.focusOptions.focusedAgentId?.();
     const focused = focusedId
       ? roster.find(
@@ -906,29 +944,17 @@ export class FleetPanel {
     const sideTag = record.sideConversation ? theme.fg("accent", "[btw] ") : "";
     const stepId = record.workflowStepId;
     const stepBase = stepId === undefined ? undefined : handleBase(stepId);
-    const aliasLower = record.alias?.toLowerCase();
-    const aliasMatchesStep =
-      stepBase !== undefined &&
-      aliasLower !== undefined &&
-      (aliasLower === stepBase || aliasLower.startsWith(`${stepBase}-`));
-    const workflowTag =
-      stepId === undefined
-        ? ""
-        : theme.fg("accent", aliasMatchesStep ? "[wf] " : `[wf:${stepId}] `);
     const rowDescription = formatFleetRowDescription(record, stepId, stepBase);
     const descriptionSuffix = rowDescription === "" ? "" : `  ${rowDescription}`;
-    const errorText =
-      record.status === "error" && record.error
-        ? theme.fg("error", ` error: ${sanitizeStopError(record.error)}`)
-        : record.status === "waiting_for_reset"
-          ? theme.fg("warning", ` paused until ${formatResetAt(record.usageLimit?.resetAt)}`)
-          : record.status === "waiting_for_reply"
-            ? theme.fg("warning", " waiting for reply")
-            : "";
     const status = isRunningStatus(record.status)
       ? theme.fg("accent", SPINNER[this.frame % SPINNER.length])
       : theme.fg("dim", `[${record.status}]`);
-    const left = `  ${this.bullet(rosterIndex, selectedIndex, theme)} ${treePrefix}${status} ${sideTag}${workflowTag}${name}${descriptionSuffix}${errorText}`;
+    const tags = `${sideTag}${workflowRowTag(record, theme)}`;
+    const left = `  ${this.bullet(rosterIndex, selectedIndex, theme)} ${treePrefix}${status} ${tags}${name}${descriptionSuffix}${agentRowNote(record, theme)}`;
+    return rightAlign(left, this.agentRowStats(record, theme), width);
+  }
+
+  private agentRowStats(record: AgentRecord, theme: Theme): string {
     const usage = this.agentActivity.get(record.id)?.lifetimeUsage ?? record.lifetimeUsage;
     const elapsed = (record.completedAt ?? Date.now()) - record.startedAt;
     const stats = theme.fg(
@@ -939,8 +965,7 @@ export class FleetPanel {
       isRunningStatus(record.status) && isSessionCompacting(record.session)
         ? `${theme.fg("warning", COMPACTING_MARKER)} `
         : "";
-    const right = compacting + stats;
-    return rightAlign(left, right, width);
+    return compacting + stats;
   }
 
   private showDetail(record: AgentRecord): boolean {
@@ -952,7 +977,9 @@ export class FleetPanel {
   private renderAgentDetail(entry: AgentEntry, width: number, theme: Theme): string | undefined {
     if (!this.showDetail(entry.record)) return undefined;
     const activity = this.agentActivity.get(entry.record.id);
-    const parts = [describeActivity(activity?.activeTools ?? new Map(), activity?.responseText)];
+    const parts = [
+      describeActivity(activity?.activeTools ?? new Map<string, string>(), activity?.responseText),
+    ];
     const toolUses = activity?.toolUses ?? entry.record.toolUses;
     if (toolUses > 0) parts.push(`${toolUses} tool use${toolUses === 1 ? "" : "s"}`);
     const tokens = getLifetimeTotal(activity?.lifetimeUsage ?? entry.record.lifetimeUsage);

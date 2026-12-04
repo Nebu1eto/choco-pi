@@ -93,24 +93,35 @@ export function flushReviewGraphPersist(
   return result;
 }
 
-function flushReviewGraphPersistNow(
-  cwd: string,
-  source: "cli" | "exit_hook",
-): ReviewGraphPersistFlushResult {
-  const key = normalizeMapKey(cwd);
-  let pending = _pendingPersist.get(key);
-  const removedWorkerRequests: PendingPersist[] = [];
-  let selectedWorkerRequest: PendingPersist | undefined;
+type FlushSource = "cli" | "exit_hook";
+
+interface FlushSelection {
+  pending: PendingPersist | undefined;
+  selectedWorkerRequest: PendingPersist | undefined;
+  removedWorkerRequests: PendingPersist[];
+}
+
+function takeWorkerRequests(key: string, queued: PendingPersist | undefined): FlushSelection {
+  const selection: FlushSelection = {
+    pending: queued,
+    selectedWorkerRequest: undefined,
+    removedWorkerRequests: [],
+  };
   for (const [id, request] of Array.from(_workerRequests)) {
     if (request.key !== key) continue;
     _workerRequests.delete(id);
-    removedWorkerRequests.push(request.pending);
-    if (!pending || request.pending.generation > pending.generation) {
-      pending = request.pending;
-      selectedWorkerRequest = request.pending;
+    selection.removedWorkerRequests.push(request.pending);
+    if (!selection.pending || request.pending.generation > selection.pending.generation) {
+      selection.pending = request.pending;
+      selection.selectedWorkerRequest = request.pending;
     }
   }
-  for (const removed of removedWorkerRequests) {
+  return selection;
+}
+
+function logSupersededWorkerRequests(key: string, selection: FlushSelection): void {
+  const { pending } = selection;
+  for (const removed of selection.removedWorkerRequests) {
     if (!pending || removed.generation === pending.generation) continue;
     logReviewGraph({
       cwd: key,
@@ -125,12 +136,9 @@ function flushReviewGraphPersistNow(
       }),
     });
   }
-  if (!pending) {
-    return {
-      ok: false,
-      reason: "no graph snapshot was queued for persistence",
-    };
-  }
+}
+
+function releaseQueuedPersist(key: string, pending: PendingPersist): void {
   _persistGenerations.set(key, Math.max(_persistGenerations.get(key) ?? 0, pending.generation) + 1);
   _pendingPersist.delete(key);
   const timer = _persistTimers.get(key);
@@ -138,55 +146,91 @@ function flushReviewGraphPersistNow(
     clearTimeout(timer);
     _persistTimers.delete(key);
   }
+}
 
+interface PersistWriteStats {
+  rawBytes: number;
+  gzBytes: number;
+  serializeMs: number;
+  writeMs: number;
+}
+
+function writePersistedGraph(pending: PendingPersist): PersistWriteStats {
+  const serializeStarted = performance.now();
+  const json = JSON.stringify(persistedData(pending));
+  const serializeMs = performance.now() - serializeStarted;
+  const rawBytes = Buffer.byteLength(json);
+  const writeStarted = performance.now();
+  const gzip = gzipSync(json);
+  fs.mkdirSync(pending.cacheDir, { recursive: true });
+  writeFileAtomic(pending.cachePath, gzip, { bestEffort: false });
+  fs.rmSync(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
+    force: true,
+  });
+  return {
+    rawBytes,
+    gzBytes: gzip.byteLength,
+    serializeMs,
+    writeMs: performance.now() - writeStarted,
+  };
+}
+
+function logFlushSucceeded(
+  cwd: string,
+  pending: PendingPersist,
+  stats: PersistWriteStats,
+  context: { source: FlushSource; startedAt: number; workerStarted: boolean },
+): void {
+  logLatency({
+    type: "phase",
+    phase: "review_graph_persist",
+    filePath: pending.cachePath,
+    durationMs: performance.now() - context.startedAt,
+    metadata: {
+      elements: pending.elementCount,
+      rawBytes: stats.rawBytes,
+      gzBytes: stats.gzBytes,
+      serializeMs: stats.serializeMs,
+      writeMs: stats.writeMs,
+      offloaded: false,
+    },
+  });
+  logReviewGraph({
+    cwd,
+    phase: "persist_succeeded",
+    elements: pending.elementCount,
+    rawBytes: stats.rawBytes,
+    gzBytes: stats.gzBytes,
+    serializeMs: stats.serializeMs,
+    writeMs: stats.writeMs,
+    offloaded: false,
+    observability: persistObservability(pending, {
+      status: "succeeded",
+      reason: context.source === "exit_hook" ? "exit_flush" : "forced_flush",
+      workerStarted: context.workerStarted,
+      workerCompleted: false,
+    }),
+  });
+}
+
+function writeFlushedPersist(
+  cwd: string,
+  pending: PendingPersist,
+  source: FlushSource,
+  selectedWorkerRequest: PendingPersist | undefined,
+): ReviewGraphPersistFlushResult {
   const startedAt = performance.now();
   try {
-    const serializeStarted = performance.now();
-    const json = JSON.stringify(persistedData(pending));
-    const serializeMs = performance.now() - serializeStarted;
-    const rawBytes = Buffer.byteLength(json);
-    const writeStarted = performance.now();
-    const gzip = gzipSync(json);
-    fs.mkdirSync(pending.cacheDir, { recursive: true });
-    writeFileAtomic(pending.cachePath, gzip, { bestEffort: false });
-    fs.rmSync(path.join(pending.cacheDir, LEGACY_GRAPH_CACHE_FILENAME), {
-      force: true,
-    });
-    const writeMs = performance.now() - writeStarted;
-    logLatency({
-      type: "phase",
-      phase: "review_graph_persist",
-      filePath: pending.cachePath,
-      durationMs: performance.now() - startedAt,
-      metadata: {
-        elements: pending.elementCount,
-        rawBytes,
-        gzBytes: gzip.byteLength,
-        serializeMs,
-        writeMs,
-        offloaded: false,
-      },
-    });
-    logReviewGraph({
-      cwd,
-      phase: "persist_succeeded",
-      elements: pending.elementCount,
-      rawBytes,
-      gzBytes: gzip.byteLength,
-      serializeMs,
-      writeMs,
-      offloaded: false,
-      observability: persistObservability(pending, {
-        status: "succeeded",
-        reason: source === "exit_hook" ? "exit_flush" : "forced_flush",
-        workerStarted: selectedWorkerRequest !== undefined,
-        workerCompleted: false,
-      }),
+    const stats = writePersistedGraph(pending);
+    logFlushSucceeded(cwd, pending, stats, {
+      source,
+      startedAt,
+      workerStarted: selectedWorkerRequest !== undefined,
     });
     return {
       ok: true,
       path: pending.cachePath,
-      bytes: gzip.byteLength,
+      bytes: stats.gzBytes,
       elements: pending.elementCount,
       coverage: pending.graph.persistCoverage,
     };
@@ -207,4 +251,22 @@ function flushReviewGraphPersistNow(
     );
     return { ok: false, reason };
   }
+}
+
+function flushReviewGraphPersistNow(
+  cwd: string,
+  source: FlushSource,
+): ReviewGraphPersistFlushResult {
+  const key = normalizeMapKey(cwd);
+  const selection = takeWorkerRequests(key, _pendingPersist.get(key));
+  logSupersededWorkerRequests(key, selection);
+  const { pending } = selection;
+  if (!pending) {
+    return {
+      ok: false,
+      reason: "no graph snapshot was queued for persistence",
+    };
+  }
+  releaseQueuedPersist(key, pending);
+  return writeFlushedPersist(cwd, pending, source, selection.selectedWorkerRequest);
 }

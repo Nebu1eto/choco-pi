@@ -22,12 +22,10 @@ description: |
 query: |
   (call_expression
     (navigation_expression
-      (simple_identifier)
-      (navigation_suffix
-        (simple_identifier) @METHOD))
-    (call_suffix
-      (value_arguments
-        (value_argument (integer_literal) @INDEX) @ARGS))
+      (identifier)
+      (identifier) @METHOD)
+    (value_arguments
+      (value_argument (number_literal) @INDEX) @ARGS)
     (#match? @METHOD "^(setString|setInt|setLong|getString|getInt|getLong)$")
     (#eq? @INDEX "0"))
 

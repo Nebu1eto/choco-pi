@@ -14,12 +14,12 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*",
-    "croner": "10.0.1",
-    "nanoid": "5.1.16"
+    "croner": "11.0.1",
+    "nanoid": "6.0.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "~1.8.0",

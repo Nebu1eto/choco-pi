@@ -9,14 +9,16 @@ import { closeSink, drainOutput, exitOf, sink, stopProcess, within } from "./pro
 async function firstLine(child: ChildProcess): Promise<string> {
   const stdout = child.stdout;
   assert.ok(stdout);
-  return await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let buffer = "";
     stdout.setEncoding("utf8").on("data", (chunk: string) => {
       buffer += chunk;
       const end = buffer.indexOf("\n");
       if (end >= 0) resolve(buffer.slice(0, end));
     });
-    stdout.once("end", () => reject(new Error("child closed before printing a line")));
+    stdout.once("end", () => {
+      reject(new Error("child closed before printing a line"));
+    });
   });
 }
 

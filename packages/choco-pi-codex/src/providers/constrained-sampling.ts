@@ -49,13 +49,14 @@ function isJsonSchemaObject<T>(value: T): value is Extract<T, object> & JsonSche
   return isJsonObject(value);
 }
 
-function isStructuredSchema<T>(schema: T): boolean {
+function schemaTypes(type: JsonSchemaValue): BoundaryValue[] {
+  if (isString(type)) return [type];
+  return Array.isArray(type) ? type : [];
+}
+
+function isStructuredSchema(schema: BoundaryValue): boolean {
   if (!isJsonSchemaObject(schema)) return false;
-  const types = isString(schema.type)
-    ? [schema.type]
-    : Array.isArray(schema.type)
-      ? schema.type
-      : [];
+  const types = schemaTypes(schema.type);
   return (
     types.includes("object") ||
     types.includes("array") ||
@@ -64,7 +65,7 @@ function isStructuredSchema<T>(schema: T): boolean {
   );
 }
 
-function schemaAllowsNull<T>(schema: T): boolean {
+function schemaAllowsNull(schema: BoundaryValue): boolean {
   if (!isJsonSchemaObject(schema)) return false;
   if (schema.type === "null" || (Array.isArray(schema.type) && schema.type.includes("null")))
     return true;
@@ -73,40 +74,34 @@ function schemaAllowsNull<T>(schema: T): boolean {
   return Array.isArray(schema.anyOf) && schema.anyOf.some((variant) => schemaAllowsNull(variant));
 }
 
-function makeJsonSchemaNodeStrict<T>(schema: T): void {
-  if (!isJsonSchemaObject(schema)) {
-    throw new UnsupportedStrictJsonSchemaError("boolean schemas are unsupported");
-  }
+function assertNoUnsupportedStrictKeys(schema: JsonSchemaObject): void {
   for (const key of UNSUPPORTED_STRICT_SCHEMA_KEYS) {
-    if (schema[key] !== undefined) {
+    if (schema[key] !== undefined)
       throw new UnsupportedStrictJsonSchemaError(`${key} schemas are unsupported`);
-    }
   }
+}
 
-  if (schema.anyOf !== undefined) {
-    if (!Array.isArray(schema.anyOf) || schema.anyOf.length === 0) {
-      throw new UnsupportedStrictJsonSchemaError("anyOf must contain at least one schema");
-    }
-    for (const variant of schema.anyOf) {
-      if (isStructuredSchema(variant)) {
-        throw new UnsupportedStrictJsonSchemaError("object and array unions are unsupported");
-      }
-      makeJsonSchemaNodeStrict(variant);
-    }
+function makeAnyOfStrict(anyOf: JsonSchemaValue): void {
+  if (anyOf === undefined) return;
+  if (!Array.isArray(anyOf) || anyOf.length === 0) {
+    throw new UnsupportedStrictJsonSchemaError("anyOf must contain at least one schema");
   }
+  for (const variant of anyOf) {
+    if (isStructuredSchema(variant)) {
+      throw new UnsupportedStrictJsonSchemaError("object and array unions are unsupported");
+    }
+    makeJsonSchemaNodeStrict(variant);
+  }
+}
 
-  if (schema.items !== undefined) {
-    if (Array.isArray(schema.items)) {
-      throw new UnsupportedStrictJsonSchemaError("tuple schemas are unsupported");
-    }
-    makeJsonSchemaNodeStrict(schema.items);
-  }
+function makeItemsStrict(items: JsonSchemaValue): void {
+  if (items === undefined) return;
+  if (Array.isArray(items))
+    throw new UnsupportedStrictJsonSchemaError("tuple schemas are unsupported");
+  makeJsonSchemaNodeStrict(items);
+}
 
-  const isObjectSchema = schema.type === "object";
-  if (schema.properties !== undefined && !isObjectSchema) {
-    throw new UnsupportedStrictJsonSchemaError("properties require type object");
-  }
-  if (!isObjectSchema) return;
+function assertStrictObjectKeywords(schema: JsonSchemaObject): void {
   if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
     throw new UnsupportedStrictJsonSchemaError(
       "schema-valued or true additionalProperties is unsupported",
@@ -118,7 +113,10 @@ function makeJsonSchemaNodeStrict<T>(schema: T): void {
   if (schema.required !== undefined && !isStringArray(schema.required)) {
     throw new UnsupportedStrictJsonSchemaError("object required must be a string array");
   }
+}
 
+function makeObjectSchemaStrict(schema: JsonSchemaObject): void {
+  assertStrictObjectKeywords(schema);
   const properties = schema.properties ?? {};
   const propertyNames = Object.keys(properties);
   const required = new Set(isStringArray(schema.required) ? schema.required : []);
@@ -133,6 +131,19 @@ function makeJsonSchemaNodeStrict<T>(schema: T): void {
   }
   schema.required = propertyNames;
   schema.additionalProperties = false;
+}
+
+function makeJsonSchemaNodeStrict(schema: BoundaryValue): void {
+  if (!isJsonSchemaObject(schema))
+    throw new UnsupportedStrictJsonSchemaError("boolean schemas are unsupported");
+  assertNoUnsupportedStrictKeys(schema);
+  makeAnyOfStrict(schema.anyOf);
+  makeItemsStrict(schema.items);
+  const isObjectSchema = schema.type === "object";
+  if (schema.properties !== undefined && !isObjectSchema) {
+    throw new UnsupportedStrictJsonSchemaError("properties require type object");
+  }
+  if (isObjectSchema) makeObjectSchemaStrict(schema);
 }
 
 export function makeStrictJsonSchema(schema: Tool["parameters"]): JsonSchemaObject {
@@ -261,7 +272,7 @@ function inferGrammarInputProperty(tool: Tool): string {
       `grammar constrained sampling requires a properties entry for ${inputProperty}`,
     );
   }
-  if (schema.properties[inputProperty]?.type !== "string") {
+  if (schema.properties[inputProperty].type !== "string") {
     throw new Error(`grammar constrained sampling property ${inputProperty} must have type string`);
   }
   return inputProperty;

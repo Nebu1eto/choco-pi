@@ -1,8 +1,10 @@
+import { compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { writeFileAtomicAsync } from "./atomic-write.ts";
 import { getProjectDataDir } from "./file-utils.ts";
 import { normalizeFilePath } from "./path-utils.ts";
+import { finite, isObjectRecord, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export const RECENT_TOUCHES_MAX_ENTRIES = 50;
 export const RECENT_TOUCHES_FRESHNESS_MS = 15 * 60 * 1000;
@@ -21,6 +23,18 @@ interface RecentTouchesFile {
   entries: RecentTouchEntry[];
 }
 
+const RecentTouchEntrySchema = obj(
+  {
+    path: str(),
+    reason: oneOf(["autofix", "format"]),
+    ts: finite(),
+    pid: finite(),
+    sessionId: opt(str()),
+  },
+  { open: true },
+);
+const isRecentTouchEntry = compile(RecentTouchEntrySchema).check;
+
 function recentTouchesPath(cwd: string): string {
   return path.join(getProjectDataDir(cwd), "recent-touches.json");
 }
@@ -28,9 +42,7 @@ function recentTouchesPath(cwd: string): string {
 let _enabledCache: boolean | undefined;
 
 export function isRecentTouchesEnabled(): boolean {
-  if (_enabledCache === undefined) {
-    _enabledCache = process.env.CHOCO_PI_LSP_AGENT_NUDGE !== "0";
-  }
+  _enabledCache ??= process.env.CHOCO_PI_LSP_AGENT_NUDGE !== "0";
   return _enabledCache;
 }
 
@@ -43,10 +55,10 @@ export function _resetRecentTouchesForTests(): void {
 async function readRecentTouchesAsync(cwd: string): Promise<RecentTouchesFile> {
   try {
     const raw = await fs.promises.readFile(recentTouchesPath(cwd), "utf-8");
-    const parsed = JSON.parse(raw);
-    if (parsed && Array.isArray(parsed.entries)) {
-      // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-      return parsed as RecentTouchesFile;
+    const parsed: LspBoundaryValue = JSON.parse(raw);
+    if (isObjectRecord(parsed) && Array.isArray(parsed.entries)) {
+      const entries: LspBoundaryValue[] = parsed.entries;
+      return { entries: entries.filter((entry) => isRecentTouchEntry(entry)) };
     }
     return { entries: [] };
   } catch {

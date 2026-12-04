@@ -1,6 +1,5 @@
 import { isTestFile } from "../../file-utils.ts";
 import type { FactRule } from "../fact-provider-types.ts";
-import type { CommentSummary } from "../facts/comment-facts.ts";
 import type { Diagnostic } from "../types.ts";
 
 const PLACEHOLDER_PATTERNS = [
@@ -20,7 +19,7 @@ export const placeholderCommentsRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath) && !isTestFile(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const comments = store.getFileFact<CommentSummary[]>(ctx.filePath, "file.comments");
+    const comments = store.getFileFact(ctx.filePath, "file.comments");
     if (!comments) return [];
 
     const diagnostics: Diagnostic[] = [];

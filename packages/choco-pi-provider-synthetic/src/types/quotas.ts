@@ -132,7 +132,7 @@ export function parseQuotaHeader(
   const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === "x-synthetic-quotas");
   if (!entry?.[1]) return undefined;
   try {
-    const parsed = JSON.parse(entry[1]);
+    const parsed: unknown = JSON.parse(entry[1]);
     return isQuotasResponse(parsed) ? parsed : undefined;
   } catch {
     return undefined;

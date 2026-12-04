@@ -109,7 +109,7 @@ sent, only its digests.
   one kind extend one block. `retainThoughtSignature` keeps the last non-empty signature. A part
   that carries a different signature from the open block starts a new block, so no signature
   is overwritten. A signature-only empty part (agy's final chunk is `{"thoughtSignature": …,
-"text": ""}`) is kept on the text block or as an empty block, because Gemini expects it
+  "text": ""}`) is kept on the text block or as an empty block, because Gemini expects it
   echoed back. A `functionCall` part's signature is stored on the ToolCall.
 - Replay: assistant messages carry provider `google`, api `model.api`
   (`google-generative-ai`), and model = the base id (e.g. `gemini-3.8-flash`, not the runtime

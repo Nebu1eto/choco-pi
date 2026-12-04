@@ -132,11 +132,7 @@ test("old camelCase input names and values are rejected", () => {
   assert.equal(isSearchParams({ query: "x", searchLang: "en" }), false);
 });
 
-test("compilers read snake_case fields and name them in errors", () => {
-  assert.deepEqual(compileAgentBrowserSemanticAction({ action: "click" }), {
-    error:
-      "semantic_action.locator must be one of: alt, label, placeholder, role, testid, text, title.",
-  });
+test("the job compiler reads snake_case fields and names them in errors", () => {
   const job = compileAgentBrowserJob({
     fail_fast: false,
     steps: [
@@ -171,6 +167,9 @@ test("compilers read snake_case fields and name them in errors", () => {
     compileAgentBrowserJob({ steps: [{ action: "assertText", text: "A" }] }).error,
     "job.steps[0].action must be one of: open, click, fill, type, press, select, wait, assert_text, assert_url, wait_for_download, screenshot, snapshot.",
   );
+});
+
+test("qa and source lookup compilers read snake_case fields and name them in errors", () => {
   const qa = compileAgentBrowserQaPreset({
     url: "https://a.test",
     expected_text: "A",
@@ -202,6 +201,13 @@ test("compilers read snake_case fields and name them in errors", () => {
     compileAgentBrowserNetworkSourceLookup({ requestId: "r1" }).error,
     "network_source_lookup requires request_id, filter, or url.",
   );
+});
+
+test("semantic action and electron compilers name snake_case fields in errors", () => {
+  assert.deepEqual(compileAgentBrowserSemanticAction({ action: "click" }), {
+    error:
+      "semantic_action.locator must be one of: alt, label, placeholder, role, testid, text, title.",
+  });
   const launch = compileAgentBrowserElectron({
     action: "launch",
     app_name: "Code",

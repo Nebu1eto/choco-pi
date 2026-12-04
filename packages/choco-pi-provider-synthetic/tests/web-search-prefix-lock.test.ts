@@ -66,9 +66,7 @@ test("session start resets carried entitlement before activation", async () => {
     new URL("../extensions/web-search/runtime.ts", import.meta.url),
     "utf8",
   );
-  const sessionStart = source.slice(
-    source.indexOf('pi.on("session_start"'),
-    source.indexOf("pi.events.on", source.indexOf('pi.on("session_start"')),
-  );
-  assert.match(sessionStart, /entitlement = "unknown";[^]*syncActivation\(\)/);
+  const start = source.indexOf("onSessionStart(");
+  const sessionStart = source.slice(start, source.indexOf("onConfigUpdated(", start));
+  assert.match(sessionStart, /this\.entitlement = "unknown";[^]*this\.syncActivation\(\)/);
 });

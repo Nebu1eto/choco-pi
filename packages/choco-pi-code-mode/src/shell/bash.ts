@@ -14,8 +14,8 @@ export function initializeBashParser(): void {
 
 export function extractBashCommand(command: string[]): [shell: string, script: string] | undefined {
   if (command.length !== 3) return undefined;
-  // SAFETY: The preceding length check verifies all three tuple positions are present.
-  const [shell, flag, script] = command as [string, string, string];
+  const [shell, flag, script] = command;
+  if (shell === undefined || script === undefined) return undefined;
   if (flag !== "-lc" && flag !== "-c") return undefined;
   const shellName = shell.replace(/\\/g, "/").split("/").pop()?.toLowerCase();
   if (shellName !== "bash" && shellName !== "zsh" && shellName !== "sh") return undefined;
@@ -56,10 +56,7 @@ export function tryParseWordOnlyCommandsSequence(tree: Tree, src: string): strin
       if (!allowedKinds.has(node.type)) return undefined;
       if (node.type === "command") commandNodes.push(node);
     } else {
-      if (
-        [...node.type].some((char) => "&;|".includes(char)) &&
-        !allowedPunctuation.has(node.type)
-      ) {
+      if (/[&;|]/.test(node.type) && !allowedPunctuation.has(node.type)) {
         return undefined;
       }
       if (!allowedPunctuation.has(node.type) && node.type.trim().length > 0) {
@@ -103,67 +100,44 @@ async function createBashParser(): Promise<Parser | undefined> {
   }
 }
 
+type CommandWordParser = (node: Node, src: string) => string | undefined;
+
+const WORD_PART_PARSERS = new Map<string, CommandWordParser>([
+  ["word", textOf],
+  ["number", textOf],
+  ["string", parseDoubleQuotedString],
+  ["raw_string", parseRawString],
+]);
+
+const COMMAND_WORD_PARSERS = new Map<string, CommandWordParser>([
+  ...WORD_PART_PARSERS,
+  ["command_name", parseCommandName],
+  ["concatenation", parseConcatenation],
+]);
+
+function parseCommandName(node: Node, src: string): string | undefined {
+  const wordNode = node.namedChild(0);
+  return wordNode?.type === "word" ? textOf(wordNode, src) : undefined;
+}
+
+function parseConcatenation(node: Node, src: string): string | undefined {
+  let concatenated = "";
+  for (const part of node.namedChildren) {
+    const parsed = WORD_PART_PARSERS.get(part.type)?.(part, src);
+    if (parsed === undefined) return undefined;
+    concatenated += parsed;
+  }
+  return concatenated.length === 0 ? undefined : concatenated;
+}
+
 function parsePlainCommandFromNode(command: Node, src: string): string[] | undefined {
   if (command.type !== "command") return undefined;
-
   const words: string[] = [];
   for (const child of command.namedChildren) {
-    switch (child.type) {
-      case "command_name": {
-        const wordNode = child.namedChild(0);
-        if (!wordNode || wordNode.type !== "word") return undefined;
-        words.push(textOf(wordNode, src));
-        break;
-      }
-      case "word":
-      case "number":
-        words.push(textOf(child, src));
-        break;
-      case "string": {
-        const parsed = parseDoubleQuotedString(child, src);
-        if (parsed === undefined) return undefined;
-        words.push(parsed);
-        break;
-      }
-      case "raw_string": {
-        const parsed = parseRawString(child, src);
-        if (parsed === undefined) return undefined;
-        words.push(parsed);
-        break;
-      }
-      case "concatenation": {
-        let concatenated = "";
-        for (const part of child.namedChildren) {
-          switch (part.type) {
-            case "word":
-            case "number":
-              concatenated += textOf(part, src);
-              break;
-            case "string": {
-              const parsed = parseDoubleQuotedString(part, src);
-              if (parsed === undefined) return undefined;
-              concatenated += parsed;
-              break;
-            }
-            case "raw_string": {
-              const parsed = parseRawString(part, src);
-              if (parsed === undefined) return undefined;
-              concatenated += parsed;
-              break;
-            }
-            default:
-              return undefined;
-          }
-        }
-        if (concatenated.length === 0) return undefined;
-        words.push(concatenated);
-        break;
-      }
-      default:
-        return undefined;
-    }
+    const word = COMMAND_WORD_PARSERS.get(child.type)?.(child, src);
+    if (word === undefined) return undefined;
+    words.push(word);
   }
-
   return words;
 }
 

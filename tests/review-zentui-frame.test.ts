@@ -1,13 +1,11 @@
 import {
   isString,
-  reinterpretHostValue,
   runtimeTypeOf,
   type RuntimeValue,
 } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
   createZentuiFrameAdapter,
@@ -23,12 +21,9 @@ import {
   SKIP_WITHOUT_ZENTUI,
   withEditorConfig,
 } from "./zentui-build.ts";
+import { StubTheme } from "./review-safety-fakes.ts";
 
-// SAFETY: The fixture supplies every host member exercised by this test.
-const PLAIN_THEME = {
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-} as Theme;
+const PLAIN_THEME = new StubTheme();
 
 function editorRender(width: number, ...text: string[]): string[] {
   const rule = "─".repeat(width);
@@ -47,42 +42,42 @@ type PolishedRecordingLoader = {
 function recordingLoader(
   options: {
     config?: Record<string, RuntimeValue>;
-    render?: (frame: RecordedFrame) => RuntimeValue;
+    render?: (frame: RecordedFrame) => string[];
   } = {},
 ): RecordingLoader {
   const calls: RecordedFrame[] = [];
-  const loader: ZentuiLoader = async () => ({
+  const modules: ZentuiModules = {
     renderMinimalistFrame: (frame) => {
       calls.push(frame);
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      return (options.render?.(frame) ?? ["framed"]) as string[];
+      return options.render?.(frame) ?? ["framed"];
     },
     loadConfig: () => options.config ?? {},
-  });
+  };
+  const loader: ZentuiLoader = () => Promise.resolve(modules);
   return { loader, calls };
 }
 
 function polishedRecordingLoader(
   options: {
     config?: Record<string, RuntimeValue>;
-    render?: (frame: RecordedPolishedFrame) => RuntimeValue;
+    render?: (frame: RecordedPolishedFrame) => string[];
   } = {},
 ): PolishedRecordingLoader {
   const polishedCalls: RecordedPolishedFrame[] = [];
   const boxCalls: RecordedFrame[] = [];
-  const loader: ZentuiLoader = async () => ({
+  const modules: ZentuiModules = {
     renderMinimalistFrame: (frame) => {
       boxCalls.push(frame);
       return ["boxed"];
     },
     renderPolishedEditorFrame: (frame) => {
       polishedCalls.push(frame);
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      return (options.render?.(frame) ?? ["polished"]) as string[];
+      return options.render?.(frame) ?? ["polished"];
     },
     formatProviderLabel: (provider) => (provider === "anthropic" ? "Anthropic" : (provider ?? "")),
     loadConfig: () => options.config ?? {},
-  });
+  };
+  const loader: ZentuiLoader = () => Promise.resolve(modules);
   return { loader, polishedCalls, boxCalls };
 }
 
@@ -92,7 +87,7 @@ test("frame overhead constants describe zentui's borders", () => {
 });
 
 test("an unavailable zentui leaves the editor exactly as pi-tui rendered it", async () => {
-  const adapter = await createZentuiFrameAdapter(async () => undefined);
+  const adapter = await createZentuiFrameAdapter(() => Promise.resolve(undefined));
   const editorLines = editorRender(20, "line one", "line two");
 
   assert.equal(adapter.available, false);
@@ -105,7 +100,7 @@ test("an unavailable zentui leaves the editor exactly as pi-tui rendered it", as
 });
 
 test("an unavailable zentui keeps the completion list below the editor", async () => {
-  const adapter = await createZentuiFrameAdapter(async () => undefined);
+  const adapter = await createZentuiFrameAdapter(() => Promise.resolve(undefined));
   const editorLines = editorRender(20, "src/");
   const autocompleteLines = ["→ src/auth.ts", "  src/ordinary.ts"];
 
@@ -123,9 +118,9 @@ test("an unavailable zentui keeps the completion list below the editor", async (
 });
 
 test("a throwing loader falls back instead of failing the view", async () => {
-  const adapter = await createZentuiFrameAdapter(async () => {
-    throw new Error("module not found");
-  });
+  const adapter = await createZentuiFrameAdapter(() =>
+    Promise.reject(new Error("module not found")),
+  );
   assert.equal(adapter.available, false);
   assert.equal(adapter.editorWidth(80), 80);
 });
@@ -138,41 +133,45 @@ test("a module missing either export is refused at the boundary", async () => {
     undefined,
     "zentui",
   ]) {
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    const adapter = await createZentuiFrameAdapter(async () => candidate as never);
+    const adapter = await createZentuiFrameAdapter(() => Promise.resolve(candidate));
     assert.equal(adapter.available, false, `refused ${JSON.stringify(candidate) ?? "undefined"}`);
   }
 });
 
 test("an unreadable config makes the adapter unavailable", async () => {
-  const throwing = await createZentuiFrameAdapter(async () => ({
-    renderMinimalistFrame: () => ["framed"],
-    loadConfig: () => {
-      throw new Error("config load failed");
-    },
-  }));
+  const throwing = await createZentuiFrameAdapter(() =>
+    Promise.resolve({
+      renderMinimalistFrame: () => ["framed"],
+      loadConfig: () => {
+        throw new Error("config load failed");
+      },
+    }),
+  );
   assert.equal(throwing.available, false);
 
-  const nonObject = await createZentuiFrameAdapter(async () => ({
-    renderMinimalistFrame: () => ["framed"],
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    loadConfig: (() => "not a config") as never,
-  }));
+  const nonObject = await createZentuiFrameAdapter(() =>
+    Promise.resolve({
+      renderMinimalistFrame: () => ["framed"],
+      loadConfig: () => "not a config",
+    }),
+  );
   assert.equal(nonObject.available, false);
 });
 
 test("a renderer that throws or returns a non-string list falls back per call", async () => {
   let call = 0;
-  const adapter = await createZentuiFrameAdapter(async () => ({
-    renderMinimalistFrame: () => {
-      call += 1;
-      if (call === 1) throw new Error("render failed");
-      if (call === 2) return reinterpretHostValue<string[]>([1, 2]);
-      if (call === 3) return [];
-      return ["recovered"];
-    },
-    loadConfig: () => ({}),
-  }));
+  const adapter = await createZentuiFrameAdapter(() =>
+    Promise.resolve({
+      renderMinimalistFrame: () => {
+        call += 1;
+        if (call === 1) throw new Error("render failed");
+        if (call === 2) return [1, 2];
+        if (call === 3) return [];
+        return ["recovered"];
+      },
+      loadConfig: () => ({}),
+    }),
+  );
   const editorLines = editorRender(10, "original");
   const frame = () =>
     adapter.frame({
@@ -200,7 +199,7 @@ test("only the editor's text rows are framed, with review-appropriate metadata",
   });
 
   assert.equal(calls.length, 1);
-  const frame = calls[0]!;
+  const frame = calls[0];
   assert.deepEqual(
     frame.editorLines,
     ["draft comment".padEnd(56, " "), "second line".padEnd(56, " ")],
@@ -352,9 +351,9 @@ test(
         assert.equal(visibleWidth(line), width, `width ${width} fills every row`);
         assert.notEqual(line.trim(), "", `width ${width} leaves no blank row`);
       }
-      assert.match(plain[0]!, /^╭─+╮$/, "an empty metadata row is a plain top border");
-      assert.match(plain[1]!, /^│ draft comment {2,}│$/);
-      assert.match(plain[2]!, /^│ second line {2,}│$/);
+      assert.match(plain[0], /^╭─+╮$/, "an empty metadata row is a plain top border");
+      assert.match(plain[1], /^│ draft comment {2,}│$/);
+      assert.match(plain[2], /^│ second line {2,}│$/);
       assert.match(plain.at(-1)!, /^╰─+ my-project ─╯$/, "the cwd is the only bottom label");
     }
   },
@@ -387,11 +386,11 @@ test(
         `${label} rows`,
       );
       for (const line of framed) assert.equal(visibleWidth(line), width, `${label} row width`);
-      assert.match(framed[0]!, /^╭─+╮$/, `${label} top border`);
-      assert.match(framed[1]!, /^│ src\/ +│$/, `${label} text row`);
-      assert.match(framed[2]!, /^├─+┤$/, `${label} the list is separated from the text`);
-      assert.match(framed[3]!, /^│ → src\/auth\.ts +│$/, `${label} first candidate`);
-      assert.match(framed[4]!, /^│ {3}src\/ordinary\.ts +│$/, `${label} second candidate`);
+      assert.match(framed[0], /^╭─+╮$/, `${label} top border`);
+      assert.match(framed[1], /^│ src\/ +│$/, `${label} text row`);
+      assert.match(framed[2], /^├─+┤$/, `${label} the list is separated from the text`);
+      assert.match(framed[3], /^│ → src\/auth\.ts +│$/, `${label} first candidate`);
+      assert.match(framed[4], /^│ {3}src\/ordinary\.ts +│$/, `${label} second candidate`);
       assert.match(
         framed.at(-1)!,
         /^╰─+ my-project ─╯$/,
@@ -418,7 +417,7 @@ test(
       .map(stripTerminalSequences);
 
     assert.equal(framed.length, 3);
-    assert.match(framed[0]!, /^╭─ ↑ 3 more ─+╮$/);
+    assert.match(framed[0], /^╭─ ↑ 3 more ─+╮$/);
     assert.match(framed.at(-1)!, /^╰─ ↓ 12 more ─+ my-project ─╯$/);
   },
 );
@@ -475,7 +474,7 @@ test("the polished frame is given the chat's model, provider, and effort", async
     model: { label: "claude-opus-5", provider: "anthropic", thinkingLevel: "medium" },
   });
 
-  const frame = polishedCalls[0]!;
+  const frame = polishedCalls[0];
   assert.deepEqual(
     frame.editorLines,
     ["question".padEnd(78, " "), "second line".padEnd(78, " ")],
@@ -502,7 +501,7 @@ test("an input with no session behind it names no model", async () => {
     uiTheme: PLAIN_THEME,
   });
 
-  const frame = polishedCalls[0]!;
+  const frame = polishedCalls[0];
   assert.equal(frame.modelMeta.modelLabel, "");
   assert.equal(frame.modelMeta.providerLabel, "");
   assert.equal(frame.thinkingLevel, undefined);
@@ -579,12 +578,12 @@ test(
       const label = `width ${width}`;
 
       assert.equal(framed.length, editorLines.length + 2, `${label} adds the metadata rows`);
-      assert.match(framed[0]!, /^─+$/, `${label} opens with a rule, not a box corner`);
-      assert.match(framed[1]!, /question/, `${label} keeps the typed text`);
-      assert.doesNotMatch(framed[2]!, /\w/, `${label} a blank row separates the metadata`);
-      assert.match(framed[3]!, /claude-opus-5/, `${label} the model is named under the input`);
-      assert.match(framed[3]!, /Anthropic/, `${label} the provider is named under the input`);
-      assert.match(framed[3]!, /medium/, `${label} the effort is named under the input`);
+      assert.match(framed[0], /^─+$/, `${label} opens with a rule, not a box corner`);
+      assert.match(framed[1], /question/, `${label} keeps the typed text`);
+      assert.doesNotMatch(framed[2], /\w/, `${label} a blank row separates the metadata`);
+      assert.match(framed[3], /claude-opus-5/, `${label} the model is named under the input`);
+      assert.match(framed[3], /Anthropic/, `${label} the provider is named under the input`);
+      assert.match(framed[3], /medium/, `${label} the effort is named under the input`);
       assert.match(framed.at(-1)!, /^─+$/, `${label} closes with a rule`);
       for (const line of framed) {
         assert.ok(visibleWidth(line) <= width, `${label} no row overflows`);

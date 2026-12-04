@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseArgvDescriptor } from "./argv-descriptor.ts";
+import { parseArgvDescriptor, type ArgvDescriptor } from "./argv-descriptor.ts";
 import { needsManagedSession } from "./command-policy.ts";
 import { getScreenshotPathTokenIndex } from "./orchestration/browser-run/artifact-paths.ts";
 import {
@@ -296,47 +296,77 @@ function getBrowserFileEnvOperands(env: NodeJS.ProcessEnv): Array<string | undef
   ];
 }
 
+interface FileOperandContext {
+  positionals: string[];
+  subcommand: string | undefined;
+  upstreamCommandTokens: string[];
+}
+
+type FileOperandExtractor = (context: FileOperandContext) => Array<string | undefined>;
+
+function positionalsAfterSubcommandWhen(
+  subcommands: readonly string[],
+  firstOperandIndex: number,
+): FileOperandExtractor {
+  return ({ positionals, subcommand }) =>
+    subcommands.includes(subcommand ?? "") ? positionals.slice(firstOperandIndex) : [];
+}
+
+function flagOperands(...flags: string[]): FileOperandExtractor {
+  return ({ upstreamCommandTokens }) =>
+    flags.flatMap((flag) => getFlagValues(upstreamCommandTokens, flag, true));
+}
+
+function getScreenshotPathOperand({
+  upstreamCommandTokens,
+}: FileOperandContext): Array<string | undefined> {
+  const pathIndex = getScreenshotPathTokenIndex(upstreamCommandTokens);
+  return [pathIndex === undefined ? undefined : upstreamCommandTokens[pathIndex]];
+}
+
+function getDiffFileOperands(context: FileOperandContext): Array<string | undefined> {
+  return [
+    ...positionalsAfterSubcommandWhen(["url"], 1)(context),
+    ...flagOperands("--baseline", "--output", "-o")(context),
+  ];
+}
+
+const COMMAND_FILE_OPERAND_EXTRACTORS = new Map<string, FileOperandExtractor>([
+  ["read", ({ positionals }) => [positionals[0]]],
+  ["upload", ({ positionals }) => positionals.slice(1)],
+  ["download", ({ positionals }) => positionals.slice(1)],
+  ["pdf", ({ positionals }) => [positionals[0]]],
+  ["screenshot", getScreenshotPathOperand],
+  ["profiler", positionalsAfterSubcommandWhen(["stop"], 1)],
+  ["trace", positionalsAfterSubcommandWhen(["stop"], 1)],
+  ["network", positionalsAfterSubcommandWhen(["har"], 2)],
+  ["wait", flagOperands("--download", "-d")],
+  ["cookies", (context) => (context.subcommand === "set" ? flagOperands("--curl")(context) : [])],
+  ["state", positionalsAfterSubcommandWhen(["load", "rename", "save", "show"], 1)],
+  ["diff", getDiffFileOperands],
+  ["record", positionalsAfterSubcommandWhen(["start", "restart"], 1)],
+]);
+
+function getCommandFileOperands(descriptor: ArgvDescriptor): Array<string | undefined> {
+  const extractOperands = COMMAND_FILE_OPERAND_EXTRACTORS.get(descriptor.commandInfo.command ?? "");
+  if (!extractOperands) return [];
+  return extractOperands({
+    positionals: getPositionalOperands(descriptor.upstreamCommandTokens),
+    subcommand: descriptor.commandInfo.subcommand,
+    upstreamCommandTokens: descriptor.upstreamCommandTokens,
+  });
+}
+
 function getBrowserFileOperands(args: string[], env: NodeJS.ProcessEnv): string[] {
   const descriptor = parseArgvDescriptor(args);
-  const command = descriptor.commandInfo.command;
-  const subcommand = descriptor.commandInfo.subcommand;
-  const positionals = getPositionalOperands(descriptor.upstreamCommandTokens);
   const values = [
     getExplicitNavigationTarget(args),
     ...getBrowserContentUrlOperands(args),
     ...FILE_PATH_GLOBAL_FLAGS.flatMap((flag) => getFlagValues(args, flag, true)),
     ...getBrowserFileEnvOperands(env),
     ...getRawBrowserFileOperands(args, env),
+    ...getCommandFileOperands(descriptor),
   ];
-  if (command === "read") values.push(positionals[0]);
-  if (command === "upload") values.push(...positionals.slice(1));
-  if (command === "download") values.push(...positionals.slice(1));
-  if (command === "pdf") values.push(positionals[0]);
-  if (command === "screenshot") {
-    const pathIndex = getScreenshotPathTokenIndex(descriptor.upstreamCommandTokens);
-    values.push(pathIndex === undefined ? undefined : descriptor.upstreamCommandTokens[pathIndex]);
-  }
-  if (["profiler", "trace"].includes(command ?? "") && subcommand === "stop")
-    values.push(...positionals.slice(1));
-  if (command === "network" && subcommand === "har") values.push(...positionals.slice(2));
-  if (command === "wait")
-    values.push(
-      ...getFlagValues(descriptor.upstreamCommandTokens, "--download", true),
-      ...getFlagValues(descriptor.upstreamCommandTokens, "-d", true),
-    );
-  if (command === "cookies" && subcommand === "set")
-    values.push(...getFlagValues(descriptor.upstreamCommandTokens, "--curl", true));
-  if (command === "state" && ["load", "rename", "save", "show"].includes(subcommand ?? ""))
-    values.push(...positionals.slice(1));
-  if (command === "diff" && subcommand === "url") values.push(...positionals.slice(1));
-  if (command === "diff")
-    values.push(
-      ...getFlagValues(descriptor.upstreamCommandTokens, "--baseline", true),
-      ...getFlagValues(descriptor.upstreamCommandTokens, "--output", true),
-      ...getFlagValues(descriptor.upstreamCommandTokens, "-o", true),
-    );
-  if (command === "record" && ["start", "restart"].includes(subcommand ?? ""))
-    values.push(...positionals.slice(1));
   return values.filter(
     (value): value is string => hasRuntimeType(value, "string") && value.length > 0,
   );
@@ -367,7 +397,7 @@ function fileAccessFlagIsEnabled(args: string[], env: NodeJS.ProcessEnv): boolea
   return enabled;
 }
 
-function getManagedBrowserFileAccessValidationError(options: {
+interface ManagedBrowserFileAccessOptions {
   allowUnverifiedPageTransitions?: boolean;
   args: string[];
   currentPageUrl?: string;
@@ -376,26 +406,47 @@ function getManagedBrowserFileAccessValidationError(options: {
   pageUrlUnknown?: boolean;
   stdin?: string;
   trustedBatchTabSelection?: boolean;
-}): string | undefined {
-  const descriptor = parseArgvDescriptor(options.args);
-  const command = descriptor.commandInfo.command;
-  const subcommand = descriptor.commandInfo.subcommand;
+}
+
+interface PageTargetSafety {
+  closesPage: boolean;
+  safelyInspectsPageTarget: boolean;
+  safelyLeavesPage: boolean;
+  safelySelectsUnverifiedTab: boolean;
+  safelyTransitionsUnverifiedPage: boolean;
+}
+
+function classifyPageTargetSafety(
+  options: ManagedBrowserFileAccessOptions,
+  command: string | undefined,
+  subcommand: string | undefined,
+): PageTargetSafety {
   const explicitTarget = getResultingExplicitNavigationTarget(options.args, options.currentPageUrl);
-  const closesPage =
-    ["close", "exit", "quit"].includes(command ?? "") ||
-    (command === "tab" && subcommand === "close");
-  const safelyInspectsPageTarget =
-    (command === "tab" && subcommand === "list") || (command === "get" && subcommand === "url");
-  const safelySelectsUnverifiedTab =
-    command === "tab" && subcommand !== undefined && !["close", "list", "new"].includes(subcommand);
-  const safelyTransitionsUnverifiedPage =
-    options.allowUnverifiedPageTransitions === true &&
-    command !== "eval" &&
-    isUnverifiedPageTransitionCommand(command, subcommand);
-  const safelyLeavesPage =
-    explicitTarget !== undefined &&
-    !isFileUrl(explicitTarget) &&
-    !isProtectedAgentBrowserFileTarget(explicitTarget, options.cwd);
+  return {
+    closesPage:
+      ["close", "exit", "quit"].includes(command ?? "") ||
+      (command === "tab" && subcommand === "close"),
+    safelyInspectsPageTarget:
+      (command === "tab" && subcommand === "list") || (command === "get" && subcommand === "url"),
+    safelyLeavesPage:
+      explicitTarget !== undefined &&
+      !isFileUrl(explicitTarget) &&
+      !isProtectedAgentBrowserFileTarget(explicitTarget, options.cwd),
+    safelySelectsUnverifiedTab:
+      command === "tab" &&
+      subcommand !== undefined &&
+      !["close", "list", "new"].includes(subcommand),
+    safelyTransitionsUnverifiedPage:
+      options.allowUnverifiedPageTransitions === true &&
+      command !== "eval" &&
+      isUnverifiedPageTransitionCommand(command, subcommand),
+  };
+}
+
+function getFileOperandValidationError(
+  options: ManagedBrowserFileAccessOptions,
+  command: string | undefined,
+): string | undefined {
   if (
     fileAccessFlagIsEnabled(options.args, options.env) ||
     rawBrowserArgsEnableFileAccess(options.args, options.env)
@@ -415,31 +466,40 @@ function getManagedBrowserFileAccessValidationError(options: {
     /(?:\.agent-browser|%2eagent-browser)/i.test(options.stdin)
   )
     return BLOCKED_MANAGED_BROWSER_FILE_MESSAGE;
+  return undefined;
+}
+
+function getCurrentPageValidationError(
+  options: ManagedBrowserFileAccessOptions,
+  command: string | undefined,
+  safety: PageTargetSafety,
+): string | undefined {
+  const keepsPageOutOfReach =
+    safety.closesPage || safety.safelyInspectsPageTarget || safety.safelyLeavesPage;
   if (
     options.pageUrlUnknown &&
-    !closesPage &&
-    !safelyInspectsPageTarget &&
-    !safelySelectsUnverifiedTab &&
-    !safelyTransitionsUnverifiedPage &&
-    !safelyLeavesPage &&
+    !keepsPageOutOfReach &&
+    !safety.safelySelectsUnverifiedTab &&
+    !safety.safelyTransitionsUnverifiedPage &&
     !(options.trustedBatchTabSelection && command === "tab")
   )
     return UNVERIFIED_PAGE_MESSAGE;
-  if (
-    isProtectedAgentBrowserFileTarget(options.currentPageUrl, options.cwd) &&
-    !closesPage &&
-    !safelyInspectsPageTarget &&
-    !safelyLeavesPage
-  )
+  if (keepsPageOutOfReach) return undefined;
+  if (isProtectedAgentBrowserFileTarget(options.currentPageUrl, options.cwd))
     return BLOCKED_MANAGED_BROWSER_FILE_MESSAGE;
-  if (
-    isFileUrl(options.currentPageUrl) &&
-    !closesPage &&
-    !safelyInspectsPageTarget &&
-    !safelyLeavesPage
-  )
-    return BLOCKED_MANAGED_BROWSER_FILE_MESSAGE;
+  if (isFileUrl(options.currentPageUrl)) return BLOCKED_MANAGED_BROWSER_FILE_MESSAGE;
   return undefined;
+}
+
+function getManagedBrowserFileAccessValidationError(
+  options: ManagedBrowserFileAccessOptions,
+): string | undefined {
+  const { command, subcommand } = parseArgvDescriptor(options.args).commandInfo;
+  const safety = classifyPageTargetSafety(options, command, subcommand);
+  return (
+    getFileOperandValidationError(options, command) ??
+    getCurrentPageValidationError(options, command, safety)
+  );
 }
 
 interface BatchCommandStepsResult {
@@ -701,7 +761,7 @@ function getReferencedValues(args: string[], cwd: string, env: NodeJS.ProcessEnv
   return values;
 }
 
-export function getManagedSessionStateAccessValidationError(options: {
+export interface ManagedSessionStateAccessOptions {
   allowUnverifiedPageTransitions?: boolean;
   args: string[];
   currentPageUrl?: string;
@@ -713,128 +773,142 @@ export function getManagedSessionStateAccessValidationError(options: {
   stdin?: string;
   trustedPinnedEmptyConfig?: boolean;
   trustedFirstBatchTabSelection?: boolean;
-}): string | undefined {
-  const effectiveEnv = {
-    ...(options.parentEnv ?? getAgentBrowserProcessEnvironment()),
-    ...options.env,
-  };
-  const descriptor = parseArgvDescriptor(options.args);
-  const command = descriptor.commandInfo.command;
-  const subcommand = descriptor.commandInfo.subcommand;
-  if (["close", "exit", "quit"].includes(command ?? "")) return undefined;
-  if (
-    !options.trustedPinnedEmptyConfig &&
-    needsManagedSession(descriptor) &&
-    agentBrowserExplicitConfigIsPresent(effectiveEnv, options.args)
-  )
-    return UPSTREAM_CONFIG_MESSAGE;
-  if (command === "batch") {
-    const batch = getBatchCommandSteps(options.args, options.stdin);
-    if (batch.error) {
-      if (
-        batch.error === BLOCKED_MANAGED_BROWSER_FILE_MESSAGE ||
-        batch.error === NESTED_BATCH_ARGUMENT_MESSAGE ||
-        batch.error.startsWith("agent_browser batch stdin")
-      )
-        return batch.error;
-      return UNSAFE_BATCH_ARGUMENT_MESSAGE;
-    }
-    const bailOnFirstError = batchBailsOnFirstError(options.args);
-    let possibleStates: PossibleBatchPageState[] = [
-      {
-        currentPageUrl: options.currentPageUrl,
-        pageUrlUnknown: options.pageUrlUnknown ?? false,
-        retainedAfterFailedNavigation: false,
-      },
-    ];
-    for (let index = 0; index < batch.steps.length; index += 1) {
-      const step = batch.steps[index];
-      const trustedBatchTabSelection =
-        options.trustedFirstBatchTabSelection === true && index === 0;
-      let directError: string | undefined;
-      let failedNavigationHazard = false;
-      for (const state of possibleStates) {
-        const error = getManagedSessionStateAccessValidationError({
-          ...options,
-          args: step,
-          currentPageUrl: state.currentPageUrl,
-          pageUrlUnknown: state.pageUrlUnknown,
-          stdin: undefined,
-          trustedFirstBatchTabSelection: trustedBatchTabSelection,
-        });
-        if (!error) continue;
-        if (
-          state.retainedAfterFailedNavigation &&
-          [BLOCKED_MANAGED_BROWSER_FILE_MESSAGE, UNVERIFIED_PAGE_MESSAGE].includes(error)
-        ) {
-          failedNavigationHazard = true;
-        } else {
-          directError ??= error;
-        }
-      }
-      if (directError)
-        return directError === UNVERIFIED_PAGE_MESSAGE
-          ? BATCH_UNVERIFIED_PAGE_MESSAGE
-          : directError;
-      if (failedNavigationHazard) return NON_BAIL_BATCH_NAVIGATION_MESSAGE;
-      const mayChangePageTarget = commandMayChangePageTarget(step, trustedBatchTabSelection);
-      const nextStates: PossibleBatchPageState[] = [];
-      for (const state of possibleStates) {
-        const successState = getResultingPageState({
-          args: step,
-          currentPageUrl: state.currentPageUrl,
-          pageUrlUnknown: state.pageUrlUnknown,
-          trustedBatchTabSelection,
-        });
-        if (nextStates.length >= MAX_NON_BAIL_BATCH_PAGE_STATES)
-          return NON_BAIL_BATCH_NAVIGATION_MESSAGE;
-        nextStates.push({
-          ...successState,
-          retainedAfterFailedNavigation: mayChangePageTarget
-            ? false
-            : state.retainedAfterFailedNavigation,
-        });
-        if (!bailOnFirstError && mayChangePageTarget) {
-          if (nextStates.length >= MAX_NON_BAIL_BATCH_PAGE_STATES)
-            return NON_BAIL_BATCH_NAVIGATION_MESSAGE;
-          nextStates.push({ ...state, retainedAfterFailedNavigation: true });
-        }
-      }
-      possibleStates = deduplicatePossibleBatchPageStates(nextStates);
-    }
-  }
-  const browserFileError = getManagedBrowserFileAccessValidationError({
-    allowUnverifiedPageTransitions: options.allowUnverifiedPageTransitions,
-    args: options.args,
-    currentPageUrl: command === "batch" ? undefined : options.currentPageUrl,
-    cwd: options.cwd,
-    env: effectiveEnv,
-    pageUrlUnknown: command === "batch" ? false : options.pageUrlUnknown,
-    stdin: options.stdin,
-    trustedBatchTabSelection: options.trustedFirstBatchTabSelection,
-  });
-  if (browserFileError) return browserFileError;
-  if (command === "state" && subcommand === "clean") return BLOCKED_GLOBAL_STATE_MESSAGE;
-  if (command === "state" && subcommand === "clear") {
-    const target = descriptor.upstreamCommandTokens
-      .slice(2)
-      .find((token) => !token.startsWith("-"));
-    if (
-      !target ||
-      descriptor.upstreamCommandTokens.includes("--all") ||
-      descriptor.upstreamCommandTokens.includes("-a") ||
-      isWrapperManagedSessionName(target)
-    ) {
-      return BLOCKED_GLOBAL_STATE_MESSAGE;
-    }
-  }
+}
 
+const FAILED_NAVIGATION_HAZARD_ERRORS = [
+  BLOCKED_MANAGED_BROWSER_FILE_MESSAGE,
+  UNVERIFIED_PAGE_MESSAGE,
+];
+
+function normalizeBatchArgumentError(error: string): string {
+  if (
+    error === BLOCKED_MANAGED_BROWSER_FILE_MESSAGE ||
+    error === NESTED_BATCH_ARGUMENT_MESSAGE ||
+    error.startsWith("agent_browser batch stdin")
+  )
+    return error;
+  return UNSAFE_BATCH_ARGUMENT_MESSAGE;
+}
+
+function getBatchStepValidationError(
+  options: ManagedSessionStateAccessOptions,
+  step: string[],
+  possibleStates: PossibleBatchPageState[],
+  trustedBatchTabSelection: boolean,
+): string | undefined {
+  let directError: string | undefined;
+  let failedNavigationHazard = false;
+  for (const state of possibleStates) {
+    const error = getManagedSessionStateAccessValidationError({
+      ...options,
+      args: step,
+      currentPageUrl: state.currentPageUrl,
+      pageUrlUnknown: state.pageUrlUnknown,
+      stdin: undefined,
+      trustedFirstBatchTabSelection: trustedBatchTabSelection,
+    });
+    if (!error) continue;
+    if (state.retainedAfterFailedNavigation && FAILED_NAVIGATION_HAZARD_ERRORS.includes(error)) {
+      failedNavigationHazard = true;
+    } else {
+      directError ??= error;
+    }
+  }
+  if (directError)
+    return directError === UNVERIFIED_PAGE_MESSAGE ? BATCH_UNVERIFIED_PAGE_MESSAGE : directError;
+  return failedNavigationHazard ? NON_BAIL_BATCH_NAVIGATION_MESSAGE : undefined;
+}
+
+function advancePossibleBatchPageStates(
+  possibleStates: PossibleBatchPageState[],
+  step: string[],
+  trustedBatchTabSelection: boolean,
+  bailOnFirstError: boolean,
+): PossibleBatchPageState[] | undefined {
+  const mayChangePageTarget = commandMayChangePageTarget(step, trustedBatchTabSelection);
+  const nextStates: PossibleBatchPageState[] = [];
+  for (const state of possibleStates) {
+    const successState = getResultingPageState({
+      args: step,
+      currentPageUrl: state.currentPageUrl,
+      pageUrlUnknown: state.pageUrlUnknown,
+      trustedBatchTabSelection,
+    });
+    if (nextStates.length >= MAX_NON_BAIL_BATCH_PAGE_STATES) return undefined;
+    nextStates.push({
+      ...successState,
+      retainedAfterFailedNavigation: mayChangePageTarget
+        ? false
+        : state.retainedAfterFailedNavigation,
+    });
+    if (bailOnFirstError || !mayChangePageTarget) continue;
+    if (nextStates.length >= MAX_NON_BAIL_BATCH_PAGE_STATES) return undefined;
+    nextStates.push({ ...state, retainedAfterFailedNavigation: true });
+  }
+  return nextStates;
+}
+
+function getBatchStateAccessValidationError(
+  options: ManagedSessionStateAccessOptions,
+): string | undefined {
+  const batch = getBatchCommandSteps(options.args, options.stdin);
+  if (batch.error) return normalizeBatchArgumentError(batch.error);
+  const bailOnFirstError = batchBailsOnFirstError(options.args);
+  let possibleStates: PossibleBatchPageState[] = [
+    {
+      currentPageUrl: options.currentPageUrl,
+      pageUrlUnknown: options.pageUrlUnknown ?? false,
+      retainedAfterFailedNavigation: false,
+    },
+  ];
+  for (const [index, step] of batch.steps.entries()) {
+    const trustedBatchTabSelection = options.trustedFirstBatchTabSelection === true && index === 0;
+    const stepError = getBatchStepValidationError(
+      options,
+      step,
+      possibleStates,
+      trustedBatchTabSelection,
+    );
+    if (stepError) return stepError;
+    const nextStates = advancePossibleBatchPageStates(
+      possibleStates,
+      step,
+      trustedBatchTabSelection,
+      bailOnFirstError,
+    );
+    if (!nextStates) return NON_BAIL_BATCH_NAVIGATION_MESSAGE;
+    possibleStates = deduplicatePossibleBatchPageStates(nextStates);
+  }
+  return undefined;
+}
+
+function blocksGlobalStateCommand(descriptor: ArgvDescriptor): boolean {
+  const { command, subcommand } = descriptor.commandInfo;
+  if (command !== "state") return false;
+  if (subcommand === "clean") return true;
+  if (subcommand !== "clear") return false;
+  const tokens = descriptor.upstreamCommandTokens;
+  const target = tokens.slice(2).find((token) => !token.startsWith("-"));
+  return (
+    !target ||
+    tokens.includes("--all") ||
+    tokens.includes("-a") ||
+    isWrapperManagedSessionName(target)
+  );
+}
+
+function getRestoreKeyReferenceValidationError(
+  options: ManagedSessionStateAccessOptions,
+  effectiveEnv: NodeJS.ProcessEnv,
+  descriptor: ArgvDescriptor,
+): string | undefined {
   const referencedValues = [
     ...getReferencedValues(options.args, options.cwd, effectiveEnv),
     ...(options.stdin ? [options.stdin] : []),
   ];
   const referencedKeys = [...new Set(referencedValues.flatMap(extractManagedSessionRestoreKeys))];
   if (referencedKeys.length === 0) return undefined;
+  const { command, subcommand } = descriptor.commandInfo;
   if (command === "state" && ["rename", "save"].includes(subcommand ?? ""))
     return BLOCKED_GLOBAL_STATE_MESSAGE;
   if (!hasManagedSessionRestoreProjectIdentity(options.cwd) || !options.managedSessionRestoreKey)
@@ -843,4 +917,38 @@ export function getManagedSessionStateAccessValidationError(options: {
   return referencedKeys.every((key) => key === currentKey)
     ? undefined
     : BLOCKED_GLOBAL_STATE_MESSAGE;
+}
+
+export function getManagedSessionStateAccessValidationError(
+  options: ManagedSessionStateAccessOptions,
+): string | undefined {
+  const effectiveEnv = {
+    ...(options.parentEnv ?? getAgentBrowserProcessEnvironment()),
+    ...options.env,
+  };
+  const descriptor = parseArgvDescriptor(options.args);
+  const command = descriptor.commandInfo.command;
+  if (["close", "exit", "quit"].includes(command ?? "")) return undefined;
+  if (
+    !options.trustedPinnedEmptyConfig &&
+    needsManagedSession(descriptor) &&
+    agentBrowserExplicitConfigIsPresent(effectiveEnv, options.args)
+  )
+    return UPSTREAM_CONFIG_MESSAGE;
+  const isBatch = command === "batch";
+  const batchError = isBatch ? getBatchStateAccessValidationError(options) : undefined;
+  if (batchError) return batchError;
+  const browserFileError = getManagedBrowserFileAccessValidationError({
+    allowUnverifiedPageTransitions: options.allowUnverifiedPageTransitions,
+    args: options.args,
+    currentPageUrl: isBatch ? undefined : options.currentPageUrl,
+    cwd: options.cwd,
+    env: effectiveEnv,
+    pageUrlUnknown: isBatch ? false : options.pageUrlUnknown,
+    stdin: options.stdin,
+    trustedBatchTabSelection: options.trustedFirstBatchTabSelection,
+  });
+  if (browserFileError) return browserFileError;
+  if (blocksGlobalStateCommand(descriptor)) return BLOCKED_GLOBAL_STATE_MESSAGE;
+  return getRestoreKeyReferenceValidationError(options, effectiveEnv, descriptor);
 }

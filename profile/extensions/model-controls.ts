@@ -1,11 +1,19 @@
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { writeGlobalSlot } from "./lib/global-slots.ts";
 import {
   isBoolean,
-  isObject,
+  isFunction,
+  isRuntimeRecord,
+  isRuntimeMap,
   isString,
-  reinterpretHostValue,
   type RuntimeValue,
 } from "./lib/runtime-values.ts";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+  SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
@@ -68,10 +76,11 @@ type FastEditorState = {
 
 export type DaybreakEditorState = { requested: boolean | "auto"; outcome: DaybreakOutcome };
 
-type FocusedModelControlsRegistry = Map<
-  string,
-  { setFast(action: string): string; setDaybreak?(action: string): string }
->;
+type FocusedModelControls = {
+  setFast(action: string): string;
+  setDaybreak?(action: string): string;
+};
+type FocusedModelControlsRegistry = Map<string, FocusedModelControls>;
 type FocusedAgentRuntimeRegistry = {
   [FOCUSED_AGENT_RUNTIME_SYMBOL]?: {
     current():
@@ -135,13 +144,53 @@ export function daybreakEditorBadge(daybreak: DaybreakEditorState | undefined): 
   return DAYBREAK_BADGES[daybreak.outcome];
 }
 
+function isFocusedModelControls(value: RuntimeValue): value is FocusedModelControls {
+  return (
+    isRuntimeRecord(value) &&
+    isFunction(value.setFast) &&
+    (value.setDaybreak === undefined || isFunction(value.setDaybreak))
+  );
+}
+
+function isFocusedModelControlsRegistry(
+  value: RuntimeValue,
+): value is FocusedModelControlsRegistry {
+  if (!isRuntimeMap(value)) return false;
+  for (const [sessionId, controls] of value) {
+    if (!isString(sessionId) || !isFocusedModelControls(controls)) return false;
+  }
+  return true;
+}
+
 function focusedModelControlsRegistry(): FocusedModelControlsRegistry {
-  const host = reinterpretHostValue<
-    typeof globalThis & {
-      [FOCUSED_MODEL_CONTROLS_SYMBOL]?: FocusedModelControlsRegistry;
-    }
-  >(globalThis);
-  return (host[FOCUSED_MODEL_CONTROLS_SYMBOL] ??= new Map());
+  const existing = readGlobalSlot(FOCUSED_MODEL_CONTROLS_SYMBOL);
+  if (isFocusedModelControlsRegistry(existing)) return existing;
+  const registry: FocusedModelControlsRegistry = new Map();
+  writeGlobalSlot(FOCUSED_MODEL_CONTROLS_SYMBOL, registry);
+  return registry;
+}
+
+type FocusedRuntimeSnapshot = ReturnType<
+  NonNullable<FocusedAgentRuntimeRegistry[typeof FOCUSED_AGENT_RUNTIME_SYMBOL]>["current"]
+>;
+
+function focusedDaybreak(current: FocusedRuntimeSnapshot): DaybreakEditorState | undefined {
+  const requested = current?.daybreakRequested;
+  if (!isBoolean(requested) && requested !== "auto") return undefined;
+  const fallback: DaybreakOutcome = requested ? "pending" : "off";
+  const outcome = current?.daybreakOutcome;
+  return { requested, outcome: isDaybreakOutcome(outcome) ? outcome : fallback };
+}
+
+function copyFocusedModelFields(
+  state: FocusedFastEditorState,
+  current: FocusedRuntimeSnapshot,
+): void {
+  if (isString(current?.modelId)) state.modelId = current.modelId;
+  if (isString(current?.modelName)) state.modelName = current.modelName;
+  if (isString(current?.provider)) state.provider = current.provider;
+  if (isString(current?.api)) state.api = current.api;
+  if (isString(current?.baseUrl)) state.baseUrl = current.baseUrl;
 }
 
 function focusedFastEditorState(): FocusedFastEditorState | undefined {
@@ -154,26 +203,11 @@ function focusedFastEditorState(): FocusedFastEditorState | undefined {
     supported: isBoolean(current?.fastModeSupported) && current.fastModeSupported,
     active: isBoolean(current?.fastModeActive) && current.fastModeActive,
   };
-  if (isBoolean(current?.daybreakRequested) || current?.daybreakRequested === "auto") {
-    const fallback: DaybreakOutcome = current.daybreakRequested ? "pending" : "off";
-    state.daybreak = {
-      requested: current.daybreakRequested,
-      outcome: isDaybreakOutcome(current.daybreakOutcome) ? current.daybreakOutcome : fallback,
-    };
-  }
-  if (isString(current?.modelId)) state.modelId = current.modelId;
-  if (isString(current?.modelName)) state.modelName = current.modelName;
-  if (isString(current?.provider)) state.provider = current.provider;
-  if (isString(current?.api)) state.api = current.api;
-  if (isString(current?.baseUrl)) state.baseUrl = current.baseUrl;
+  const daybreak = focusedDaybreak(current);
+  if (daybreak) state.daybreak = daybreak;
+  copyFocusedModelFields(state, current);
   return state;
 }
-
-type FastEditorFactory = EditorFactory & {
-  [FAST_EDITOR_FACTORY]?: FastEditorState;
-  [symbol: symbol]: RuntimeValue;
-};
-
 type EditorFactoryUi = {
   getEditorComponent(): EditorFactory | undefined;
   setEditorComponent(factory: EditorFactory): void;
@@ -185,7 +219,9 @@ type EditorInstallOptions = {
   schedule?: (callback: () => void, delayMs: number) => void;
 };
 
-function supportedThinkingLevels(model: Model<Api>): ThinkingLevel[] {
+function supportedThinkingLevels(
+  model: Pick<Model<Api>, "reasoning" | "thinkingLevelMap">,
+): ThinkingLevel[] {
   if (!model.reasoning) return ["off"];
 
   return THINKING_LEVELS.filter((level) => {
@@ -195,8 +231,18 @@ function supportedThinkingLevels(model: Model<Api>): ThinkingLevel[] {
   });
 }
 
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
+function ownFactoryValue(factory: EditorFactory, key: symbol): RuntimeValue {
+  const value: unknown = Object.getOwnPropertyDescriptor(factory, key)?.value;
+  return value;
+}
+
+function isFastEditorState(value: RuntimeValue): value is FastEditorState {
+  return (
+    isRuntimeRecord(value) &&
+    isFunction(value.getModel) &&
+    isFunction(value.isEnabled) &&
+    isFunction(value.style)
+  );
 }
 
 export function fastInactiveNote(reason: string | undefined): string {
@@ -210,7 +256,11 @@ export function isEffectiveFastModeEnabled(sessionEnabled: boolean): boolean {
 export function restoreFastMode(entries: readonly SessionEntry[], fallback = false): boolean {
   let enabled = fallback;
   for (const entry of entries) {
-    if (entry.type !== "custom" || entry.customType !== FAST_MODE_ENTRY || !isRecord(entry.data))
+    if (
+      entry.type !== "custom" ||
+      entry.customType !== FAST_MODE_ENTRY ||
+      !isRuntimeRecord(entry.data)
+    )
       continue;
     if (isBoolean(entry.data.enabled)) enabled = entry.data.enabled;
   }
@@ -340,15 +390,13 @@ export function wrapFastModeEditorFactory(
   baseFactory: EditorFactory,
   state: FastEditorState,
 ): EditorFactory {
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const existing = (baseFactory as FastEditorFactory)[FAST_EDITOR_FACTORY];
-  if (existing) {
+  const existing = ownFactoryValue(baseFactory, FAST_EDITOR_FACTORY);
+  if (isFastEditorState(existing)) {
     Object.assign(existing, state);
     return baseFactory;
   }
 
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const wrappedFactory = ((...args: Parameters<EditorFactory>) => {
+  const wrappedFactory: EditorFactory = (...args) => {
     const editor = baseFactory(...args);
     const render = editor.render.bind(editor);
     editor.render = (width: number) =>
@@ -362,14 +410,13 @@ export function wrapFastModeEditorFactory(
         state.getDaybreak?.(),
       );
     return editor;
-  }) as FastEditorFactory;
+  };
 
   Object.defineProperty(wrappedFactory, FAST_EDITOR_FACTORY, { value: state });
   for (const symbol of ZENTUI_EDITOR_SYMBOLS) {
     if (!(symbol in baseFactory)) continue;
     Object.defineProperty(wrappedFactory, symbol, {
-      // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      value: (baseFactory as FastEditorFactory)[symbol],
+      value: ownFactoryValue(baseFactory, symbol),
       configurable: true,
     });
   }
@@ -391,8 +438,7 @@ export function installFastModeEditorWhenReady(
     if (!isCurrent()) return;
     try {
       const factory = ui.getEditorComponent();
-      // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      if (factory && Boolean((factory as FastEditorFactory)[ZENTUI_EDITOR_FACTORY])) {
+      if (factory && Boolean(ownFactoryValue(factory, ZENTUI_EDITOR_FACTORY))) {
         ui.setEditorComponent(wrapFastModeEditorFactory(factory, state));
         return;
       }
@@ -405,258 +451,334 @@ export function installFastModeEditorWhenReady(
   schedule(tryInstall, intervalMs);
 }
 
-export default function modelControls(pi: ExtensionAPI): void {
-  const bridge = getFastModeBridge();
-  const daybreakBridge = getDaybreakBridge();
-  let fastEnabled = false;
-  let fastController: FastModeController | undefined;
-  let daybreakController: DaybreakController | undefined;
-  let unsubscribeDaybreak: (() => void) | undefined;
-  let daybreakSeed: Promise<void> = Promise.resolve();
-  let effortCompletions: ThinkingLevel[] = ["off"];
-  let activeModel: Model<Api> | undefined;
-  let editorInstallGeneration = 0;
-  let stateGeneration = 0;
-  let registeredSessionId: string | undefined;
+function supportedLevel(levels: ThinkingLevel[], value: string): ThinkingLevel | undefined {
+  return levels.find((level) => level === value);
+}
 
-  const updateModel = (model: Model<Api> | undefined): void => {
-    activeModel = model;
-    effortCompletions = model ? supportedThinkingLevels(model) : ["off"];
-  };
+async function runEffortCommand(
+  pi: ExtensionAPI,
+  args: string,
+  ctx: ExtensionCommandContext,
+): Promise<void> {
+  if (!ctx.model) {
+    ctx.ui.notify("No model is currently selected.", "warning");
+    return;
+  }
 
-  const setFast = (actionInput: string): string => {
-    const currentController = registeredSessionId
-      ? (bridge.get(registeredSessionId) ?? fastController)
-      : fastController;
-    const action = actionInput.trim().toLowerCase();
-    if (action === "status") {
-      const decision = currentController?.decide(activeModel);
-      return `Fast mode: ${decision?.requested ? "on" : "off"}${decision && !decision.supported ? fastInactiveNote(decision.reason) : ""}`;
+  const current = pi.getThinkingLevel();
+  const levels = supportedThinkingLevels(ctx.model);
+  const requested = args.trim().toLowerCase();
+  if (requested) {
+    const level = supportedLevel(levels, requested);
+    if (level === undefined) {
+      ctx.ui.notify(`Unsupported reasoning effort. Available: ${levels.join(", ")}`, "warning");
+      return;
     }
+    pi.setThinkingLevel(level);
+    ctx.ui.notify(`Reasoning effort: ${requested}`, "info");
+    return;
+  }
+
+  const labels = levels.map((level) => (level === current ? `${level} (current)` : level));
+  if (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS)) return;
+
+  const selected = await ctx.ui.select("Reasoning effort", labels);
+  if (!selected) return;
+
+  const level = supportedLevel(levels, selected.replace(/ \(current\)$/, ""));
+  if (level === undefined) return;
+  pi.setThinkingLevel(level);
+  ctx.ui.notify(`Reasoning effort: ${level}`, "info");
+}
+
+type FastDecision = ReturnType<FastModeController["decide"]>;
+
+function fastStatus(decision: FastDecision | undefined): string {
+  const note = decision && !decision.supported ? fastInactiveNote(decision.reason) : "";
+  return `Fast mode: ${decision?.requested ? "on" : "off"}${note}`;
+}
+
+function requestedFastMode(action: string, controller: FastModeController | undefined): boolean {
+  return action === "on" || (action === "" && !controller?.getState().requested);
+}
+
+function prefixCompletions(values: readonly string[], prefix: string) {
+  const normalized = prefix.trim().toLowerCase();
+  const matches = values.filter((value) => value.startsWith(normalized));
+  return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
+}
+
+class ModelControlsRuntime {
+  private readonly pi: ExtensionAPI;
+  private readonly bridge = getFastModeBridge();
+  private readonly daybreakBridge = getDaybreakBridge();
+  private fastEnabled = false;
+  private fastController: FastModeController | undefined;
+  private daybreakController: DaybreakController | undefined;
+  private unsubscribeDaybreak: (() => void) | undefined;
+  private daybreakSeed: Promise<void> = Promise.resolve();
+  private effortCompletions: ThinkingLevel[] = ["off"];
+  activeModel: Model<Api> | undefined;
+  private editorInstallGeneration = 0;
+  private stateGeneration = 0;
+  private registeredSessionId: string | undefined;
+
+  constructor(pi: ExtensionAPI) {
+    this.pi = pi;
+  }
+
+  updateModel(model: Model<Api> | undefined): void {
+    this.activeModel = model;
+    this.effortCompletions = model ? supportedThinkingLevels(model) : ["off"];
+  }
+
+  private commandFastController(): FastModeController | undefined {
+    const sessionId = this.registeredSessionId;
+    return sessionId ? (this.bridge.get(sessionId) ?? this.fastController) : this.fastController;
+  }
+
+  private activeFastController(): FastModeController | undefined {
+    const sessionId = this.registeredSessionId;
+    return sessionId ? this.bridge.get(sessionId) : this.fastController;
+  }
+
+  setFast(actionInput: string): string {
+    const controller = this.commandFastController();
+    const action = actionInput.trim().toLowerCase();
+    if (action === "status") return fastStatus(controller?.decide(this.activeModel));
     if (action && action !== "on" && action !== "off") {
       throw new Error("Usage: /fast [on|off|status]");
     }
-    const requested =
-      action === "on" || (action === "" && !currentController?.getState().requested);
-    const controller = currentController;
+    const requested = requestedFastMode(action, controller);
     if (!controller) throw new Error("Fast mode state is not initialized.");
     const state = controller.set(requested);
-    fastEnabled = state.requested;
-    const decision = controller.decide(activeModel);
-    return `Fast mode: ${fastEnabled ? "on" : "off"}${decision.supported ? "" : fastInactiveNote(decision.reason)}`;
-  };
+    this.fastEnabled = state.requested;
+    const decision = controller.decide(this.activeModel);
+    return `Fast mode: ${this.fastEnabled ? "on" : "off"}${decision.supported ? "" : fastInactiveNote(decision.reason)}`;
+  }
 
-  const registerState = (ctx: ExtensionContext): void => {
-    updateModel(ctx.model);
-    registeredSessionId = ctx.sessionManager.getSessionId();
-    fastController = bridge.get(registeredSessionId);
-    if (!fastController) {
-      fastController = bridge.register({
-        sessionId: registeredSessionId,
-        owner: pi,
-        generation: stateGeneration,
-        initial: { requested: false, source: "default" },
-        entries: ctx.sessionManager.getBranch(),
-        modelRegistry: ctx.modelRegistry,
-        persist: (state) =>
-          pi.appendEntry(FAST_MODE_ENTRY, {
-            enabled: state.requested,
-            source: state.source,
-            revision: state.revision,
-          }),
-      });
-    }
-    fastEnabled = fastController.getState().requested;
-    registerDaybreak(ctx, registeredSessionId);
-  };
+  private registerState(ctx: ExtensionContext): void {
+    const { pi } = this;
+    this.updateModel(ctx.model);
+    const sessionId = ctx.sessionManager.getSessionId();
+    this.registeredSessionId = sessionId;
+    this.fastController = this.bridge.get(sessionId);
+    this.fastController ??= this.bridge.register({
+      sessionId,
+      owner: pi,
+      generation: this.stateGeneration,
+      initial: { requested: false, source: "default" },
+      entries: ctx.sessionManager.getBranch(),
+      modelRegistry: ctx.modelRegistry,
+      persist: (state) => {
+        pi.appendEntry(FAST_MODE_ENTRY, {
+          enabled: state.requested,
+          source: state.source,
+          revision: state.revision,
+        });
+      },
+    });
+    this.fastEnabled = this.fastController.getState().requested;
+    this.registerDaybreak(ctx, sessionId);
+  }
 
-  const currentDaybreak = (): DaybreakController | undefined =>
-    (registeredSessionId ? daybreakBridge.get(registeredSessionId) : undefined) ??
-    daybreakController;
+  private currentDaybreak(): DaybreakController | undefined {
+    const sessionId = this.registeredSessionId;
+    return (sessionId ? this.daybreakBridge.get(sessionId) : undefined) ?? this.daybreakController;
+  }
 
-  const registerDaybreak = (ctx: ExtensionContext, sessionId: string): void => {
-    const existing = daybreakBridge.get(sessionId);
-    const controller =
-      existing ??
-      daybreakBridge.register({
+  private daybreakControllerFor(ctx: ExtensionContext, sessionId: string): DaybreakController {
+    const { pi } = this;
+    return (
+      this.daybreakBridge.get(sessionId) ??
+      this.daybreakBridge.register({
         sessionId,
         owner: pi,
-        generation: stateGeneration,
+        generation: this.stateGeneration,
         initial: { requested: DEFAULT_DAYBREAK, source: "default" },
         entries: ctx.sessionManager.getBranch(),
         persist: (state) => {
           if (state.source !== "default") pi.appendEntry(DAYBREAK_ENTRY, daybreakEntryData(state));
         },
-      });
-    unsubscribeDaybreak?.();
-    daybreakController = controller;
-    unsubscribeDaybreak = controller.subscribe(() => {
-      if (daybreakBridge.get(sessionId) !== controller) return;
-      withLiveCtx(() => ctx.ui.setStatus("daybreak-refresh", undefined));
-    });
-    if (controller.getState().source !== "default") {
-      daybreakSeed = Promise.resolve();
-      return;
-    }
-    daybreakSeed = readAgentPreferencesAsync().then(
+      })
+    );
+  }
+
+  private seedDaybreak(sessionId: string, controller: DaybreakController): Promise<void> {
+    if (controller.getState().source !== "default") return Promise.resolve();
+    return readAgentPreferencesAsync().then(
       (preferences) => {
-        if (daybreakBridge.get(sessionId) !== controller) return;
+        if (this.daybreakBridge.get(sessionId) !== controller) return;
         const state = controller.getState();
         if (state.source === "default" && state.requested !== preferences.daybreak)
           controller.set(preferences.daybreak, "default");
       },
       () => {},
     );
-  };
+  }
 
-  const setDaybreak = (action: string): string =>
-    applyDaybreakAction(currentDaybreak(), action, activeModel);
+  private registerDaybreak(ctx: ExtensionContext, sessionId: string): void {
+    const controller = this.daybreakControllerFor(ctx, sessionId);
+    this.unsubscribeDaybreak?.();
+    this.daybreakController = controller;
+    this.unsubscribeDaybreak = controller.subscribe(() => {
+      if (this.daybreakBridge.get(sessionId) !== controller) return;
+      withLiveCtx(() => {
+        ctx.ui.setStatus("daybreak-refresh", undefined);
+      });
+    });
+    this.daybreakSeed = this.seedDaybreak(sessionId, controller);
+  }
 
-  const disposeDaybreak = (): void => {
-    unsubscribeDaybreak?.();
-    unsubscribeDaybreak = undefined;
-    daybreakController?.dispose();
-    daybreakController = undefined;
-    daybreakSeed = Promise.resolve();
-  };
+  setDaybreak(action: string): string {
+    return applyDaybreakAction(this.currentDaybreak(), action, this.activeModel);
+  }
 
-  pi.on("session_start", (_event, ctx) => {
-    registerState(ctx);
-    const daybreakSeeded = daybreakSeed;
-    const sessionId = registeredSessionId;
-    if (sessionId) focusedModelControlsRegistry().set(sessionId, { setFast, setDaybreak });
-    const generation = ++editorInstallGeneration;
+  private disposeDaybreak(): void {
+    this.unsubscribeDaybreak?.();
+    this.unsubscribeDaybreak = undefined;
+    this.daybreakController?.dispose();
+    this.daybreakController = undefined;
+    this.daybreakSeed = Promise.resolve();
+  }
+
+  sessionStart(ctx: ExtensionContext): Promise<void> {
+    this.registerState(ctx);
+    const daybreakSeeded = this.daybreakSeed;
+    const sessionId = this.registeredSessionId;
+    if (sessionId) {
+      focusedModelControlsRegistry().set(sessionId, {
+        setFast: (action) => this.setFast(action),
+        setDaybreak: (action) => this.setDaybreak(action),
+      });
+    }
+    const generation = ++this.editorInstallGeneration;
     if (ctx.mode !== "tui") return daybreakSeeded;
     installFastModeEditorWhenReady(
       ctx.ui,
       {
-        getModel: () => activeModel,
-        isEnabled: () => {
-          return (
-            (registeredSessionId ? bridge.get(registeredSessionId) : fastController)?.decide(
-              activeModel,
-            ).active ?? false
-          );
-        },
+        getModel: () => this.activeModel,
+        isEnabled: () => this.activeFastController()?.decide(this.activeModel).active ?? false,
         style: (text) => ctx.ui.theme.fg("muted", text),
         getDaybreak: () => {
-          const state = currentDaybreak()?.getState();
+          const state = this.currentDaybreak()?.getState();
           return state ? { requested: state.requested, outcome: state.outcome } : undefined;
         },
       },
-      () => generation === editorInstallGeneration,
+      () => generation === this.editorInstallGeneration,
     );
     return daybreakSeeded;
-  });
-  pi.on("session_tree", (_event, ctx) => {
-    fastController?.dispose();
-    fastController = undefined;
-    disposeDaybreak();
-    stateGeneration++;
-    registerState(ctx);
-    return daybreakSeed;
-  });
-  pi.on("session_shutdown", () => {
-    editorInstallGeneration++;
-    fastController?.dispose();
-    fastController = undefined;
-    disposeDaybreak();
-    if (registeredSessionId) focusedModelControlsRegistry().delete(registeredSessionId);
-    registeredSessionId = undefined;
-  });
-  pi.on("model_select", (_event, ctx) => updateModel(ctx.model));
+  }
 
+  sessionTree(ctx: ExtensionContext): Promise<void> {
+    this.fastController?.dispose();
+    this.fastController = undefined;
+    this.disposeDaybreak();
+    this.stateGeneration++;
+    this.registerState(ctx);
+    return this.daybreakSeed;
+  }
+
+  sessionShutdown(): void {
+    this.editorInstallGeneration++;
+    this.fastController?.dispose();
+    this.fastController = undefined;
+    this.disposeDaybreak();
+    if (this.registeredSessionId) focusedModelControlsRegistry().delete(this.registeredSessionId);
+    this.registeredSessionId = undefined;
+  }
+
+  effortArgumentCompletions(prefix: string) {
+    return prefixCompletions(this.effortCompletions, prefix);
+  }
+
+  daybreakArgumentCompletions(prefix: string) {
+    if (!isCanonicalCodexSubscriptionModel(this.activeModel)) return null;
+    return prefixCompletions(["on", "off", "status"], prefix);
+  }
+
+  runFastCommand(args: string, ctx: ExtensionCommandContext): void {
+    try {
+      this.updateModel(ctx.model);
+      const status = this.setFast(args);
+      if (
+        ctx.mode !== "tui" ||
+        args.trim().toLowerCase() === "status" ||
+        status.includes("(saved; ")
+      )
+        ctx.ui.notify(status, "info");
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+      return;
+    }
+    ctx.ui.setStatus("fast-mode-refresh", undefined);
+  }
+
+  runDaybreakCommand(args: string, ctx: ExtensionCommandContext): void {
+    try {
+      this.updateModel(ctx.model);
+      ctx.ui.notify(this.setDaybreak(args), "info");
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+    }
+  }
+
+  rewriteProviderRequest(
+    payload: Parameters<typeof stripStaleDaybreakAccess>[0],
+    ctx: ExtensionContext,
+  ) {
+    const stripped = stripStaleDaybreakAccess(payload) ?? payload;
+    const decision = this.activeFastController()?.decide(ctx.model, ctx.modelRegistry);
+    const rewritten = applyFastModeRequest(stripped, decision, ctx.model);
+    if (rewritten !== undefined) return rewritten;
+    return stripped === payload ? undefined : stripped;
+  }
+}
+
+function registerModelCommands(pi: ExtensionAPI, runtime: ModelControlsRuntime): void {
   pi.registerCommand("effort", {
     description: "Set reasoning effort: /effort [off|minimal|low|medium|high|xhigh|max]",
-    getArgumentCompletions: (prefix) => {
-      const normalized = prefix.trim().toLowerCase();
-      const matches = effortCompletions.filter((level) => level.startsWith(normalized));
-      return matches.length > 0 ? matches.map((level) => ({ value: level, label: level })) : null;
-    },
-    handler: async (args, ctx) => {
-      if (!ctx.model) {
-        ctx.ui.notify("No model is currently selected.", "warning");
-        return;
-      }
-
-      const current = pi.getThinkingLevel();
-      const levels = supportedThinkingLevels(ctx.model);
-      const requested = args.trim().toLowerCase();
-      if (requested) {
-        // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-        if (!levels.includes(requested as ThinkingLevel)) {
-          ctx.ui.notify(`Unsupported reasoning effort. Available: ${levels.join(", ")}`, "warning");
-          return;
-        }
-        // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-        pi.setThinkingLevel(requested as ThinkingLevel);
-        ctx.ui.notify(`Reasoning effort: ${requested}`, "info");
-        return;
-      }
-
-      const labels = levels.map((level) => (level === current ? `${level} (current)` : level));
-      if (await openPreferencesPicker(ctx, current, EFFORT_PICKER_FOCUS)) return;
-
-      const selected = await ctx.ui.select("Reasoning effort", labels);
-      if (!selected) return;
-
-      // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      const level = selected.replace(/ \(current\)$/, "") as ThinkingLevel;
-      pi.setThinkingLevel(level);
-      ctx.ui.notify(`Reasoning effort: ${level}`, "info");
-    },
+    getArgumentCompletions: (prefix) => runtime.effortArgumentCompletions(prefix),
+    handler: (args, ctx) => runEffortCommand(pi, args, ctx),
   });
-
   pi.registerCommand("fast", {
     description: "Set the session Fast mode preference: /fast [on|off|status]",
-    handler: async (args, ctx) => {
-      try {
-        updateModel(ctx.model);
-        const status = setFast(args);
-        if (
-          ctx.mode !== "tui" ||
-          args.trim().toLowerCase() === "status" ||
-          status.includes("(saved; ")
-        )
-          ctx.ui.notify(status, "info");
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
-        return;
-      }
-      ctx.ui.setStatus("fast-mode-refresh", undefined);
-    },
+    handler: (args, ctx) =>
+      new Promise<void>((resolve) => {
+        runtime.runFastCommand(args, ctx);
+        resolve();
+      }),
   });
-
   pi.registerCommand("daybreak", {
     description: "Set the session Daybreak request: /daybreak [on|off|status]",
-    getArgumentCompletions: (prefix) => {
-      if (!isCanonicalCodexSubscriptionModel(activeModel)) return null;
-      const normalized = prefix.trim().toLowerCase();
-      const matches = ["on", "off", "status"].filter((value) => value.startsWith(normalized));
-      return matches.length > 0 ? matches.map((value) => ({ value, label: value })) : null;
-    },
-    handler: async (args, ctx) => {
-      try {
-        updateModel(ctx.model);
-        ctx.ui.notify(setDaybreak(args), "info");
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
-      }
-    },
+    getArgumentCompletions: (prefix) => runtime.daybreakArgumentCompletions(prefix),
+    handler: (args, ctx) =>
+      new Promise<void>((resolve) => {
+        runtime.runDaybreakCommand(args, ctx);
+        resolve();
+      }),
   });
+}
 
-  pi.on("before_provider_request", (event, ctx) => {
-    const payload = stripStaleDaybreakAccess(event.payload) ?? event.payload;
-    const decision = (
-      registeredSessionId ? bridge.get(registeredSessionId) : fastController
-    )?.decide(ctx.model, ctx.modelRegistry);
-    const rewritten = applyFastModeRequest(payload, decision, ctx.model);
-    if (rewritten !== undefined) return rewritten;
-    return payload === event.payload ? undefined : payload;
+export default function modelControls(pi: ExtensionAPI): void {
+  const runtime = new ModelControlsRuntime(pi);
+  pi.on("session_start", (_event, ctx) => runtime.sessionStart(ctx));
+  pi.on("session_tree", (_event, ctx) => runtime.sessionTree(ctx));
+  pi.on("session_shutdown", () => {
+    runtime.sessionShutdown();
   });
+  pi.on("model_select", (_event, ctx) => {
+    runtime.updateModel(ctx.model);
+  });
+  registerModelCommands(pi, runtime);
+  pi.on("before_provider_request", (event, ctx) =>
+    runtime.rewriteProviderRequest(event.payload, ctx),
+  );
 
   const xaiFastPricing = createXaiFastPricing();
-  pi.on("provider_stream_event", (event) => xaiFastPricing.observe(event.provider, event.data));
+  pi.on("provider_stream_event", (event) => {
+    xaiFastPricing.observe(event.provider, event.data);
+  });
   pi.on("message_end", (event) => {
     const message = xaiFastPricing.apply(event.message);
     return message ? { message } : undefined;

@@ -42,6 +42,77 @@ export const DIFF_SUBCOMMANDS = [
   { value: "review", description: "Put an agent review instruction into the editor" },
 ] as const;
 
+type VerbParser = (rest: readonly string[]) => DiffCommand;
+
+function bareVerb(kind: "open" | "close" | "focus" | "refresh" | "review"): VerbParser {
+  return (rest) => (rest.length === 0 ? { kind } : { kind: "invalid", message: DIFF_USAGE });
+}
+
+function parseWidth(rest: readonly string[]): DiffCommand {
+  const value = rest.length === 1 ? Number(rest[0]) : Number.NaN;
+  if (!Number.isInteger(value) || value <= 0) {
+    return { kind: "invalid", message: "Usage: /diff width <columns>" };
+  }
+  return { kind: "width", width: value };
+}
+
+function parseWrap(rest: readonly string[]): DiffCommand {
+  const [mode, ...extra] = rest;
+  if (extra.length === 0 && (mode === undefined || mode === "ellipsis" || mode === "soft-wrap")) {
+    return { kind: "wrap", mode };
+  }
+  return { kind: "invalid", message: "Usage: /diff wrap ellipsis | wrap soft-wrap" };
+}
+
+function parseSourceTurn(base: string | undefined): DiffCommand {
+  if (base === undefined) return { kind: "source-turn", turn: undefined };
+  const turn = Number(base);
+  if (Number.isInteger(turn) && turn > 0 && /^\d+$/u.test(base)) {
+    return { kind: "source-turn", turn };
+  }
+  return { kind: "invalid", message: "Usage: /diff source turn [<n>] (n is a turn number)" };
+}
+
+function parseSource(rest: readonly string[]): DiffCommand {
+  const [kind, base, ...extra] = rest;
+  if ((kind === "session" || kind === "uncommitted") && base === undefined) {
+    return { kind: "source", source: { kind } };
+  }
+  if (extra.length > 0) return { kind: "invalid", message: SOURCE_USAGE };
+  if (kind === "turn") return parseSourceTurn(base);
+  if (kind === "branch") return { kind: "source-branch", base };
+  return { kind: "invalid", message: SOURCE_USAGE };
+}
+
+function parseAuto(rest: readonly string[]): DiffCommand {
+  const [setting, ...extra] = rest;
+  if (extra.length === 0 && (setting === undefined || setting === "on" || setting === "off")) {
+    return { kind: "auto", enabled: setting === undefined ? undefined : setting === "on" };
+  }
+  return { kind: "invalid", message: "Usage: /diff auto on | auto off" };
+}
+
+function parseNotes(rest: readonly string[]): DiffCommand {
+  const [action, ...extra] = rest;
+  if ((action === "send" || action === "clear") && extra.length === 0) {
+    return { kind: "notes", action };
+  }
+  return { kind: "invalid", message: "Usage: /diff notes send | notes clear" };
+}
+
+const VERB_PARSERS: ReadonlyMap<string, VerbParser> = new Map<string, VerbParser>([
+  ["open", bareVerb("open")],
+  ["close", bareVerb("close")],
+  ["focus", bareVerb("focus")],
+  ["refresh", bareVerb("refresh")],
+  ["review", bareVerb("review")],
+  ["width", parseWidth],
+  ["wrap", parseWrap],
+  ["source", parseSource],
+  ["auto", parseAuto],
+  ["notes", parseNotes],
+]);
+
 export function parseDiffCommand(args: string): DiffCommand {
   const words = args
     .trim()
@@ -49,66 +120,6 @@ export function parseDiffCommand(args: string): DiffCommand {
     .filter((word) => word.length > 0);
   const [verb, ...rest] = words;
   if (verb === undefined) return { kind: "toggle" };
-  switch (verb) {
-    case "open":
-    case "close":
-    case "focus":
-    case "refresh":
-    case "review":
-      return rest.length === 0 ? { kind: verb } : { kind: "invalid", message: DIFF_USAGE };
-    case "width": {
-      const value = rest.length === 1 ? Number(rest[0]) : Number.NaN;
-      if (!Number.isInteger(value) || value <= 0) {
-        return { kind: "invalid", message: "Usage: /diff width <columns>" };
-      }
-      return { kind: "width", width: value };
-    }
-    case "wrap": {
-      const [mode, ...extra] = rest;
-      if (
-        extra.length === 0 &&
-        (mode === undefined || mode === "ellipsis" || mode === "soft-wrap")
-      ) {
-        return { kind: "wrap", mode };
-      }
-      return { kind: "invalid", message: "Usage: /diff wrap ellipsis | wrap soft-wrap" };
-    }
-    case "source": {
-      const [kind, base, ...extra] = rest;
-      if (kind === "session" && base === undefined) {
-        return { kind: "source", source: { kind: "session" } };
-      }
-      if (kind === "uncommitted" && base === undefined) {
-        return { kind: "source", source: { kind: "uncommitted" } };
-      }
-      if (kind === "turn" && extra.length === 0) {
-        if (base === undefined) return { kind: "source-turn", turn: undefined };
-        const turn = Number(base);
-        if (Number.isInteger(turn) && turn > 0 && /^\d+$/u.test(base)) {
-          return { kind: "source-turn", turn };
-        }
-        return { kind: "invalid", message: "Usage: /diff source turn [<n>] (n is a turn number)" };
-      }
-      if (kind === "branch" && extra.length === 0) {
-        return { kind: "source-branch", base };
-      }
-      return { kind: "invalid", message: SOURCE_USAGE };
-    }
-    case "auto": {
-      const [setting, ...extra] = rest;
-      if (extra.length === 0 && (setting === undefined || setting === "on" || setting === "off")) {
-        return { kind: "auto", enabled: setting === undefined ? undefined : setting === "on" };
-      }
-      return { kind: "invalid", message: "Usage: /diff auto on | auto off" };
-    }
-    case "notes": {
-      const [action, ...extra] = rest;
-      if ((action === "send" || action === "clear") && extra.length === 0) {
-        return { kind: "notes", action };
-      }
-      return { kind: "invalid", message: "Usage: /diff notes send | notes clear" };
-    }
-    default:
-      return { kind: "invalid", message: DIFF_USAGE };
-  }
+  const parse = VERB_PARSERS.get(verb);
+  return parse ? parse(rest) : { kind: "invalid", message: DIFF_USAGE };
 }

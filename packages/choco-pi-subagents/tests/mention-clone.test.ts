@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
+  InMemoryCredentialStore,
   type AssistantMessage,
   type Model,
   type SystemMessage,
@@ -28,12 +29,18 @@ import {
   runMentionClone,
   shouldHandleMentionCloneCompletion,
 } from "../src/mention-clone.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
+import { createModellessSdk, makeExtensionContext } from "./sdk-fixture.ts";
 
-type HostBoundaryValue = {} | null | undefined;
-
-function reinterpretHostValue<Target>(value: HostBoundaryValue): Target {
-  // SAFETY: Test fixtures deliberately provide only the host members reached by each test.
-  return value as Target;
+function agentToolFixture(): ToolDefinition {
+  return {
+    name: "Agent",
+    label: "Agent",
+    description: "fixture",
+    parameters: hostParams(obj({}, { open: true })),
+    execute: () =>
+      Promise.resolve({ content: [{ type: "text", text: "started" }], details: undefined }),
+  };
 }
 
 const captureModel: Model<"openai-responses"> = {
@@ -143,7 +150,11 @@ test("clone preserves the parent prompt verbatim for forced projection", () => {
 test("clone force extension sends empty and non-empty parent prompts verbatim", async () => {
   for (const forcedPrompt of ["", "rules\n\n<cwd>\n/project\n</cwd>"]) {
     let providerPrompt: string | undefined;
-    const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
+    const modelRuntime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      refreshOnCreate: false,
+      modelsPath: null,
+    });
     modelRuntime.registerProvider(captureModel.provider, {
       api: captureModel.api,
       apiKey: "test-key",
@@ -168,7 +179,9 @@ test("clone force extension sends empty and non-empty parent prompts verbatim", 
           stopReason: "stop",
           timestamp: Date.now(),
         };
-        queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
+        queueMicrotask(() => {
+          stream.push({ type: "done", reason: "stop", message });
+        });
         return stream;
       },
     });
@@ -200,9 +213,17 @@ test("clone force extension sends empty and non-empty parent prompts verbatim", 
   }
 });
 
-test("clone snapshots its parent model before resource loading", async () => {
+test("clone snapshots its parent model before resource loading", async (t) => {
+  const host = await createModellessSdk();
+  t.after(() => {
+    host.session.dispose();
+  });
   const selected: string[] = [];
-  const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
+  const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
   const alternate = { ...captureModel, id: "alternate", name: "Alternate" };
   for (const model of [captureModel, alternate]) {
     runtime.registerProvider(model.provider, {
@@ -212,7 +233,7 @@ test("clone snapshots its parent model before resource loading", async () => {
       streamSimple: (selectedModel) => {
         selected.push(selectedModel.id);
         const stream = createAssistantMessageEventStream();
-        queueMicrotask(() =>
+        queueMicrotask(() => {
           stream.push({
             type: "done",
             reason: "stop",
@@ -233,8 +254,8 @@ test("clone snapshots its parent model before resource loading", async () => {
               stopReason: "stop",
               timestamp: Date.now(),
             },
-          }),
-        );
+          });
+        });
         return stream;
       },
     });
@@ -242,23 +263,16 @@ test("clone snapshots its parent model before resource loading", async () => {
   const registry = new ModelRegistry(runtime);
   const manager = SessionManager.inMemory("/project");
   manager.appendMessage(user("parent history"));
-  const fixture = {
+  const ctx = makeExtensionContext(host.ctx, {
     cwd: "/project",
     model: captureModel,
     modelRegistry: registry,
-    thinkingLevel: "off" as const,
+    thinkingLevel: "off",
     sessionManager: manager,
     getSystemPrompt: () => "BASE",
-  };
-  const ctx = reinterpretHostValue<ExtensionContext>(fixture);
-  const tool = reinterpretHostValue<ToolDefinition>({
-    name: "Agent",
-    label: "Agent",
-    description: "fixture",
-    parameters: hostParams(obj({}, { open: true })),
-    execute: () => Promise.resolve({ content: [{ type: "text", text: "started" }] }),
   });
-  const originalReload = DefaultResourceLoader.prototype.reload;
+  const tool = agentToolFixture();
+  const originalReload = ownMethod(DefaultResourceLoader.prototype, "reload");
   let releaseReload: (() => void) | undefined;
   const pendingReload = new Promise<void>((resolve) => {
     releaseReload = resolve;
@@ -266,7 +280,7 @@ test("clone snapshots its parent model before resource loading", async () => {
   DefaultResourceLoader.prototype.reload = () => pendingReload;
   try {
     const clone = runMentionClone({ ctx, type: "reviewer", message: "review", agentTool: tool });
-    fixture.model = alternate;
+    ctx.model = alternate;
     releaseReload?.();
     await clone;
     assert.deepEqual(selected, [captureModel.id]);
@@ -275,42 +289,85 @@ test("clone snapshots its parent model before resource loading", async () => {
   }
 });
 
-test("clone uses the parent's effective forced provider prompt", async () => {
-  const providerPrompts: string[] = [];
-  let parentContext: ExtensionContext | undefined;
-  const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
+type ProviderConfig = Parameters<ModelRuntime["registerProvider"]>[1];
+type CaptureStream = NonNullable<ProviderConfig["streamSimple"]>;
+
+async function captureRuntime(streamSimple: CaptureStream): Promise<ModelRuntime> {
+  const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
   runtime.registerProvider(captureModel.provider, {
     api: captureModel.api,
     apiKey: "test-key",
     models: [captureModel],
-    streamSimple: (_model, transcript) => {
-      providerPrompts.push(getCurrentSystemPrompt(transcript.messages));
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(() =>
-        stream.push({
-          type: "done",
-          reason: "stop",
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "done" }],
-            api: captureModel.api,
-            provider: captureModel.provider,
-            model: captureModel.id,
-            usage: {
-              input: 1,
-              output: 1,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 2,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: "stop",
-            timestamp: Date.now(),
-          },
-        }),
-      );
-      return stream;
-    },
+    streamSimple,
+  });
+  return runtime;
+}
+
+function captureReply(
+  stopReason: "stop" | "toolUse",
+  content: AssistantMessage["content"],
+): ReturnType<typeof createAssistantMessageEventStream> {
+  const stream = createAssistantMessageEventStream();
+  queueMicrotask(() => {
+    stream.push({
+      type: "done",
+      reason: stopReason,
+      message: {
+        role: "assistant",
+        content,
+        api: captureModel.api,
+        provider: captureModel.provider,
+        model: captureModel.id,
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason,
+        timestamp: Date.now(),
+      },
+    });
+  });
+  return stream;
+}
+
+async function observedParentSession(runtime: ModelRuntime, extension: InlineExtension) {
+  const loader = new DefaultResourceLoader({
+    cwd: "/project",
+    agentDir: getAgentDir(),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    systemPromptOverride: () => "BASE",
+    extensionFactories: [extension],
+  });
+  await loader.reload();
+  const { session } = await createAgentSession({
+    cwd: "/project",
+    model: captureModel,
+    modelRuntime: runtime,
+    resourceLoader: loader,
+    sessionManager: SessionManager.inMemory("/project"),
+    noTools: "all",
+  });
+  return session;
+}
+
+test("clone uses the parent's effective forced provider prompt", async () => {
+  const providerPrompts: string[] = [];
+  let parentContext: ExtensionContext | undefined;
+  const runtime = await captureRuntime((_model, transcript) => {
+    providerPrompts.push(getCurrentSystemPrompt(transcript.messages));
+    return captureReply("stop", [{ type: "text", text: "done" }]);
   });
   const forceThenObserve: InlineExtension = {
     name: "force-then-observe",
@@ -322,33 +379,8 @@ test("clone uses the parent's effective forced provider prompt", async () => {
       });
     },
   };
-  const loader = new DefaultResourceLoader({
-    cwd: "/project",
-    agentDir: getAgentDir(),
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPromptOverride: () => "BASE",
-    extensionFactories: [forceThenObserve],
-  });
-  await loader.reload();
-  const { session } = await createAgentSession({
-    cwd: "/project",
-    model: captureModel,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory("/project"),
-    noTools: "all",
-  });
-  const tool = reinterpretHostValue<ToolDefinition>({
-    name: "Agent",
-    label: "Agent",
-    description: "fixture",
-    parameters: hostParams(obj({}, { open: true })),
-    execute: () => Promise.resolve({ content: [{ type: "text", text: "started" }] }),
-  });
+  const session = await observedParentSession(runtime, forceThenObserve);
+  const tool = agentToolFixture();
   try {
     await session.prompt("first turn");
     assert.ok(parentContext);
@@ -374,47 +406,16 @@ function userText(message: UserMessage): string {
 test("clone keeps the parent conversation across its own turn boundary", async () => {
   const requestUserTexts: string[][] = [];
   let parentContext: ExtensionContext | undefined;
-  const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
-  runtime.registerProvider(captureModel.provider, {
-    api: captureModel.api,
-    apiKey: "test-key",
-    models: [captureModel],
-    streamSimple: (_model, transcript) => {
-      requestUserTexts.push(
-        transcript.messages.flatMap((message) =>
-          message.role === "user" ? [userText(message)] : [],
-        ),
-      );
-      const stream = createAssistantMessageEventStream();
-      const firstCloneTurn = requestUserTexts.length === 2;
-      const usage = {
-        input: 1,
-        output: 1,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 2,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      };
-      queueMicrotask(() =>
-        stream.push({
-          type: "done",
-          reason: firstCloneTurn ? "toolUse" : "stop",
-          message: {
-            role: "assistant",
-            content: firstCloneTurn
-              ? [{ type: "toolCall", id: "call-1", name: "Agent", arguments: {} }]
-              : [{ type: "text", text: "done" }],
-            api: captureModel.api,
-            provider: captureModel.provider,
-            model: captureModel.id,
-            usage,
-            stopReason: firstCloneTurn ? "toolUse" : "stop",
-            timestamp: Date.now(),
-          },
-        }),
-      );
-      return stream;
-    },
+  const runtime = await captureRuntime((_model, transcript) => {
+    requestUserTexts.push(
+      transcript.messages.flatMap((message) =>
+        message.role === "user" ? [userText(message)] : [],
+      ),
+    );
+    const firstCloneTurn = requestUserTexts.length === 2;
+    return firstCloneTurn
+      ? captureReply("toolUse", [{ type: "toolCall", id: "call-1", name: "Agent", arguments: {} }])
+      : captureReply("stop", [{ type: "text", text: "done" }]);
   });
   const observe: InlineExtension = {
     name: "observe",
@@ -424,33 +425,8 @@ test("clone keeps the parent conversation across its own turn boundary", async (
       });
     },
   };
-  const loader = new DefaultResourceLoader({
-    cwd: "/project",
-    agentDir: getAgentDir(),
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPromptOverride: () => "BASE",
-    extensionFactories: [observe],
-  });
-  await loader.reload();
-  const { session } = await createAgentSession({
-    cwd: "/project",
-    model: captureModel,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory("/project"),
-    noTools: "all",
-  });
-  const tool = reinterpretHostValue<ToolDefinition>({
-    name: "Agent",
-    label: "Agent",
-    description: "fixture",
-    parameters: hostParams(obj({}, { open: true })),
-    execute: () => Promise.resolve({ content: [{ type: "text", text: "started" }] }),
-  });
+  const session = await observedParentSession(runtime, observe);
+  const tool = agentToolFixture();
   try {
     await session.prompt("parent history");
     assert.ok(parentContext);

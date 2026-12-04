@@ -20,6 +20,7 @@ import {
 
 export const STATUSLINE_SECTION_ID = "statusline";
 export const ADVANCED_SECTION_ID = "advanced";
+export const PROVIDERS_SUBMENU_ID = "providers";
 
 const BACKGROUND_COMPACTION_ROW = "backgroundCompaction.enabled";
 const ANTHROPIC_COMPACTION_ROW = "compactionAnthropic";
@@ -70,10 +71,62 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
     groups: [
       {
         label: "Session",
-        rows: [PI_MODEL_ROW_ID, THINKING_ROW_ID, PI_SCOPED_MODELS_ROW_ID, "fast"],
+        rows: [PI_MODEL_ROW_ID, THINKING_ROW_ID, PI_SCOPED_MODELS_ROW_ID],
       },
       { label: "Defaults", rows: ["model-thinking"] },
-      { label: "Codex execution", rows: ["midTurnSteering", "asyncCodeMode", "verbosity"] },
+      { label: "By provider", rows: [PROVIDERS_SUBMENU_ID] },
+    ],
+    submenus: [
+      {
+        id: PROVIDERS_SUBMENU_ID,
+        label: "Providers",
+        groups: [
+          {
+            label: "OpenAI Codex",
+            rows: [
+              "midTurnSteering",
+              "asyncCodeMode",
+              "fast",
+              "verbosity",
+              "responsesLite",
+              "forceCachedWebSockets",
+              "responsesCompaction",
+              "v2UserMessageRetention",
+              "viewImageFallback",
+              "webRun",
+              "webSearchModel",
+              "applyPatchOnly",
+              "viewImageOnly",
+              "webRunOnly",
+              "steeringDeliveryStatus",
+              "toolRenaming",
+              "compactTools",
+              "codeModeDetails",
+              "cacheDiagnosticsStatus",
+              "cacheDiagnosticsLog",
+              "cacheKeepalive",
+              "additionalProviders",
+              "editConfig",
+              section("codex"),
+            ],
+          },
+          { label: "Anthropic", rows: [ANTHROPIC_COMPACTION_ROW] },
+          { label: "xAI", rows: [XAI_COMPACTION_ROW] },
+          {
+            label: "Synthetic",
+            rows: [
+              "synthetic.webSearch",
+              "synthetic.quotasCommand",
+              "synthetic.usageStatus",
+              "synthetic.quotaWarnings",
+              "synthetic.subBarIntegration",
+              "synthetic.proxyUrl",
+              "synthetic.proxyRequiresAuth",
+              section("synthetic"),
+            ],
+          },
+        ],
+      },
     ],
   },
   {
@@ -83,14 +136,7 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
       { label: "Context", rows: ["contextSoftCap", "notices"] },
       {
         label: "Compaction",
-        rows: [
-          "autocompact",
-          "autoCompactionPoint",
-          "responsesCompaction",
-          ANTHROPIC_COMPACTION_ROW,
-          XAI_COMPACTION_ROW,
-          BACKGROUND_COMPACTION_ROW,
-        ],
+        rows: ["autocompact", "autoCompactionPoint", BACKGROUND_COMPACTION_ROW],
       },
       { label: "Input queue", rows: ["steering-mode", "follow-up-mode"] },
       { label: "Images", rows: ["block-images"] },
@@ -127,10 +173,6 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
         ],
       },
       { label: "User messages", rows: [section("userMessages")] },
-      {
-        label: "Codex display",
-        rows: ["toolRenaming", "compactTools", "codeModeDetails", "steeringDeliveryStatus"],
-      },
       { label: "Panels", rows: [DIFF_PANE_DEFAULT_KEY, DIFF_PANE_WRAP_KEY] },
     ],
   },
@@ -194,27 +236,12 @@ export const PREFERENCES_LAYOUT: readonly PreferencesLayoutTab[] = [
         ],
       },
       { label: "Skills", rows: ["skill-commands"] },
-      {
-        label: "Codex tools",
-        rows: ["viewImageFallback", "webRun", "webSearchModel"],
-      },
-      {
-        label: "Activate only",
-        rows: ["applyPatchOnly", "viewImageOnly", "webRunOnly"],
-      },
-      { label: "Config", rows: ["additionalProviders", "editConfig"] },
     ],
   },
   {
     id: ADVANCED_SECTION_ID,
     label: "Advanced",
     groups: [
-      { label: "Codex transport", rows: ["responsesLite", "forceCachedWebSockets"] },
-      { label: "Codex compaction", rows: ["v2UserMessageRetention"] },
-      {
-        label: "Codex diagnostics",
-        rows: ["cacheDiagnosticsStatus", "cacheDiagnosticsLog", "cacheKeepalive"],
-      },
       {
         label: "Subagents",
         rows: [

@@ -43,6 +43,7 @@ export function createToolContextFixture(
     compact: () => unexpectedHostService("compact"),
     getSystemPrompt: () => "",
     tools: callable,
-    executeTool: options.executeTool ?? (async () => unexpectedHostService("executeTool")),
+    executeTool:
+      options.executeTool ?? (() => Promise.resolve(unexpectedHostService("executeTool"))),
   };
 }

@@ -3,6 +3,8 @@ import { open } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { errorCode } from "@choco-pi/shared/value-guards";
+
 import { createEditorContextStore, type EditorContextStore } from "./context-store.ts";
 import {
   canonicalizeCwd,
@@ -209,8 +211,7 @@ function processIsAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // SAFETY: Caught process.kill failures are inspected only through Node's optional errno code.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return errorCode(error) === "EPERM";
   }
 }
 
@@ -314,30 +315,50 @@ function selectionFromEnvironment(
   return value;
 }
 
-async function runPublish(
+interface PublishDependencies {
+  liveClient: LiveSessionClient;
+  store: EditorContextStore;
+  now: () => number;
+  readSelectionFile: (path: string) => Promise<string>;
+  environment: Readonly<Record<string, string | undefined>>;
+  output: Output;
+  targetStore: ContextTargetStore;
+  pidAlive: (pid: number) => boolean;
+}
+
+interface PublishRequest {
+  cwd: string;
+  bufferPath: string | undefined;
+  line: number | undefined;
+  column: number | undefined;
+  generation: number;
+  selectionFile: string | undefined;
+  selectionTextDisabled: boolean;
+}
+
+interface CliRuntime {
+  liveClient: LiveSessionClient;
+  now: () => number;
+  targetStore: ContextTargetStore;
+  pidAlive: (pid: number) => boolean;
+}
+
+function parsePublishRequest(
   parsed: ParsedArguments,
-  liveClient: LiveSessionClient,
-  store: EditorContextStore,
-  now: () => number,
-  readSelectionFile: (path: string) => Promise<string>,
   environment: Readonly<Record<string, string | undefined>>,
-  output: Output,
-  targetStore: ContextTargetStore,
-  pidAlive: (pid: number) => boolean,
-): Promise<number> {
+): PublishRequest {
   const cwdValue = required(parsed.values, "--cwd");
   const bufferPathValue = parsed.values.get("--path");
   if (!isAbsolute(cwdValue) || (bufferPathValue !== undefined && !isAbsolute(bufferPathValue))) {
     throw new Error("PATH_NOT_ABSOLUTE");
   }
-  const cwd = resolve(cwdValue);
-  const bufferPath = bufferPathValue === undefined ? undefined : resolve(bufferPathValue);
   const zeroBasedPosition = parsed.flags.has("--zero-based-position");
   const line = optionalPosition(parsed.values, "--line", zeroBasedPosition);
   const column = optionalPosition(parsed.values, "--column", zeroBasedPosition);
   const generation = optionalPositiveInteger(parsed.values, "--generation") ?? 1;
   if ((line === undefined) !== (column === undefined))
     throw new Error("CURSOR_REQUIRES_LINE_AND_COLUMN");
+  const bufferPath = bufferPathValue === undefined ? undefined : resolve(bufferPathValue);
   if (
     bufferPath === undefined &&
     (parsed.values.has("--language") || parsed.values.has("--symbol"))
@@ -354,30 +375,40 @@ async function runPublish(
   ) {
     throw new Error("SELECTION_FILE_AND_ENV_CONFLICT");
   }
-  const target = await resolvePublishTarget(
-    parsed.values,
-    liveClient,
-    targetStore,
-    cwd,
-    now,
-    pidAlive,
-    output,
-  );
-  const { sessionId, ownerId } = target;
-  let selectionText: string | undefined;
-  if (!selectionTextDisabled) {
-    selectionText =
-      selectionFile === undefined
-        ? selectionFromEnvironment(parsed.values, environment)
-        : await readSelectionFile(selectionFile);
+  const cwd = resolve(cwdValue);
+  return { cwd, bufferPath, line, column, generation, selectionFile, selectionTextDisabled };
+}
+
+async function readPublishSelection(
+  parsed: ParsedArguments,
+  request: PublishRequest,
+  dependencies: PublishDependencies,
+): Promise<string | undefined> {
+  if (request.selectionTextDisabled) return undefined;
+  if (request.selectionFile === undefined) {
+    return selectionFromEnvironment(parsed.values, dependencies.environment);
   }
-  const capturedAt = now();
-  const document: EditorContextDocument = {
+  return dependencies.readSelectionFile(request.selectionFile);
+}
+
+function buildEditorContextDocument(
+  parsed: ParsedArguments,
+  request: PublishRequest,
+  target: LiveSessionState,
+  selectionText: string | undefined,
+  capturedAt: number,
+): EditorContextDocument {
+  const { bufferPath, line, column } = request;
+  return {
     version: 1,
     requestId: randomUUID(),
     editor: { name: "zed" },
-    session: { sessionId, ownerId, generation },
-    workspace: { root: cwd },
+    session: {
+      sessionId: target.sessionId,
+      ownerId: target.ownerId,
+      generation: request.generation,
+    },
+    workspace: { root: request.cwd },
     buffer:
       bufferPath === undefined
         ? undefined
@@ -391,11 +422,32 @@ async function runPublish(
     capturedAt: new Date(capturedAt).toISOString(),
     expiresAt: new Date(capturedAt + DEFAULT_CONTEXT_TTL_MS).toISOString(),
   };
-  const validation = validateEditorContextDocument(document, {
+}
+
+async function runPublish(
+  parsed: ParsedArguments,
+  dependencies: PublishDependencies,
+): Promise<number> {
+  const { liveClient, now, pidAlive, output } = dependencies;
+  const request = parsePublishRequest(parsed, dependencies.environment);
+  const target = await resolvePublishTarget(
+    parsed.values,
+    liveClient,
+    dependencies.targetStore,
+    request.cwd,
+    now,
+    pidAlive,
+    output,
+  );
+  const { sessionId, ownerId } = target;
+  const selectionText = await readPublishSelection(parsed, request, dependencies);
+  const capturedAt = now();
+  const document = buildEditorContextDocument(parsed, request, target, selectionText, capturedAt);
+  const validation = await validateEditorContextDocument(document, {
     cwd: target.cwd,
     sessionId,
     ownerId,
-    generation,
+    generation: request.generation,
     now: () => capturedAt,
   });
   if (!validation.ok) {
@@ -408,9 +460,50 @@ async function runPublish(
     output("Dry run: editor context is valid; no file written.");
     return 0;
   }
-  await store.write(validation.document);
+  await dependencies.store.write(validation.document);
   output("Editor context published.");
   return 0;
+}
+
+function resolveCliRuntime(dependencies: EditorContextCliDependencies): CliRuntime {
+  const liveClient = dependencies.liveClient ?? createLiveSessionClient();
+  const now = dependencies.now ?? Date.now;
+  const targetStore =
+    dependencies.targetStore ??
+    createContextTargetStore({ bridgeDirectory: liveClient.bridgeDirectory, now });
+  return { liveClient, now, targetStore, pidAlive: dependencies.pidAlive ?? processIsAlive };
+}
+
+async function dispatchCliCommand(
+  parsed: ParsedArguments,
+  dependencies: EditorContextCliDependencies,
+  output: Output,
+): Promise<number> {
+  const runtime = resolveCliRuntime(dependencies);
+  const { liveClient, now, targetStore, pidAlive } = runtime;
+  if (parsed.command === "list" || parsed.command === "diagnose") {
+    return runList(
+      parsed,
+      liveClient,
+      output,
+      dependencies.commandPath ?? process.execPath,
+      dependencies.cliPath ?? process.argv[1] ?? "cli.ts",
+    );
+  }
+  if (parsed.command === "select") {
+    return runSelect(parsed, liveClient, targetStore, now, pidAlive, output);
+  }
+  if (parsed.command === "publish") {
+    return runPublish(parsed, {
+      ...runtime,
+      output,
+      store: dependencies.store ?? createEditorContextStore(),
+      readSelectionFile: dependencies.readSelectionFile ?? defaultReadSelectionFile,
+      environment: dependencies.environment ?? process.env,
+    });
+  }
+  output("Usage: cli.ts publish|select|list|diagnose [options] (publish: --no-selection-text)");
+  return 2;
 }
 
 export async function runEditorContextCli(
@@ -419,41 +512,7 @@ export async function runEditorContextCli(
 ): Promise<number> {
   const output = dependencies.output ?? console.log;
   try {
-    const parsed = parseArguments(argv);
-    const liveClient = dependencies.liveClient ?? createLiveSessionClient();
-    const now = dependencies.now ?? Date.now;
-    const targetStore =
-      dependencies.targetStore ??
-      createContextTargetStore({ bridgeDirectory: liveClient.bridgeDirectory, now });
-    const pidAlive = dependencies.pidAlive ?? processIsAlive;
-    if (parsed.command === "list" || parsed.command === "diagnose") {
-      return await runList(
-        parsed,
-        liveClient,
-        output,
-        dependencies.commandPath ?? process.execPath,
-        dependencies.cliPath ?? process.argv[1] ?? "cli.ts",
-      );
-    }
-    if (parsed.command === "select") {
-      return await runSelect(parsed, liveClient, targetStore, now, pidAlive, output);
-    }
-    if (parsed.command === "publish") {
-      const store = dependencies.store ?? createEditorContextStore();
-      return await runPublish(
-        parsed,
-        liveClient,
-        store,
-        now,
-        dependencies.readSelectionFile ?? defaultReadSelectionFile,
-        dependencies.environment ?? process.env,
-        output,
-        targetStore,
-        pidAlive,
-      );
-    }
-    output("Usage: cli.ts publish|select|list|diagnose [options] (publish: --no-selection-text)");
-    return 2;
+    return await dispatchCliCommand(parseArguments(argv), dependencies, output);
   } catch (error) {
     output(
       `Editor context command failed: ${bounded(error instanceof Error ? error.message : "UNKNOWN")}`,

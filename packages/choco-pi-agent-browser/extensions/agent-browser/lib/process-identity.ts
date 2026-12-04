@@ -70,7 +70,7 @@ let currentProcessStartIdentityPromise: Promise<string | undefined> | undefined;
 async function executeProcessStartIdentityCommand(
   command: ProcessStartIdentityCommand,
 ): Promise<string | undefined> {
-  return await new Promise((resolve) => {
+  return new Promise((resolve) => {
     execFile(
       command.file,
       command.args,
@@ -99,9 +99,7 @@ async function readUncachedProcessStartIdentity(
   pid: number,
   platform: NodeJS.Platform,
 ): Promise<string | undefined> {
-  return await resolveProcessStartIdentityFromCommands(
-    buildProcessStartIdentityCommands(pid, platform),
-  );
+  return resolveProcessStartIdentityFromCommands(buildProcessStartIdentityCommands(pid, platform));
 }
 
 export async function readProcessStartIdentity(
@@ -109,14 +107,14 @@ export async function readProcessStartIdentity(
   platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
   if (pid !== process.pid || platform !== process.platform)
-    return await readUncachedProcessStartIdentity(pid, platform);
+    return readUncachedProcessStartIdentity(pid, platform);
   currentProcessStartIdentityPromise ??= readUncachedProcessStartIdentity(pid, platform).then(
     (identity) => {
       if (!identity) currentProcessStartIdentityPromise = undefined;
       return identity;
     },
   );
-  return await currentProcessStartIdentityPromise;
+  return currentProcessStartIdentityPromise;
 }
 
 export function processStartIdentitiesMatch(

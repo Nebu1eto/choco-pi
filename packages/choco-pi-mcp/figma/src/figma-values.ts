@@ -1,3 +1,5 @@
+import { type JsonData, parseJsonValue } from "@choco-pi/shared/json";
+
 export type FigmaScalar = string | number | boolean | null | undefined;
 export type FigmaValue = FigmaScalar | FigmaValue[] | FigmaRecord;
 
@@ -5,8 +7,17 @@ export interface FigmaRecord {
   [key: string]: FigmaValue;
 }
 
-export function parseFigmaJson(text: string): FigmaValue {
-  return JSON.parse(text);
+export function parseFigmaJson(text: string): JsonData {
+  return parseJsonValue(text);
+}
+
+export function figmaString(value: FigmaValue): string {
+  if (Array.isArray(value))
+    return value
+      .map((entry) => (entry === null || entry === undefined ? "" : figmaString(entry)))
+      .join(",");
+  if (isFigmaRecord(value)) return Object.prototype.toString.call(value);
+  return String(value);
 }
 
 export function isFigmaRecord(value: FigmaValue): value is FigmaRecord {

@@ -130,7 +130,7 @@ function describeTarget(target: MentionTarget): string {
 }
 
 function summarize(description: string): string {
-  const first = (description.match(/^.*?[.!?](?=\s|$)/s)?.[0] ?? description)
+  const first = (/^.*?[.!?](?=\s|$)/s.exec(description)?.[0] ?? description)
     .replace(/\s+/g, " ")
     .trim();
   return first.length > 60 ? `${first.slice(0, 59).trimEnd()}…` : first;

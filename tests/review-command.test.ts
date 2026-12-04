@@ -1,5 +1,5 @@
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import { propertiesWhen } from "../profile/extensions/lib/runtime-values.ts";
+import { isStringArray } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import { access, mkdtemp, rm } from "node:fs/promises";
@@ -7,12 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { buildCommentAnchor } from "../profile/extensions/review/core/anchor.ts";
-import type { GithubReviewPayload } from "../profile/extensions/review/core/github.ts";
 import type {
-  ExtensionAPI,
+  CustomEntry,
   ExtensionCommandContext,
-  RegisteredCommand,
+  SessionEntry,
+  SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
+import { arr, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { parseGitDiff } from "../profile/extensions/lib/changes/patch.ts";
 import { assessDiff } from "../profile/extensions/review/core/heuristics.ts";
 import type {
@@ -28,6 +29,28 @@ import {
   registerReviewExtension,
   type ReviewExtensionDependencies,
 } from "../profile/extensions/review/index.ts";
+import { StubTheme } from "./review-safety-fakes.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeTerminal,
+  makeTui,
+} from "./helpers/host-fixtures.ts";
+import { parseJsonAs } from "./helpers/runtime-load.ts";
+import { mountingCustom } from "./test-fixtures.ts";
+
+const SentReview = compile(
+  obj(
+    {
+      commit_id: str(),
+      body: opt(str()),
+      comments: opt(arr(obj({ side: str(), line: num() }, { open: true }))),
+    },
+    { open: true },
+  ),
+);
 import {
   openReviewView,
   type ReviewViewResult,
@@ -79,40 +102,47 @@ function record(target: ReviewTarget): ReviewRecord {
 
 const resumable = record({ kind: "branch", base: "main" });
 
+function settle<T>(work: () => T): Promise<T> {
+  return new Promise((resolve) => {
+    resolve(work());
+  });
+}
+
 function createStore(): ReviewStore {
   return {
-    load: async () => undefined,
-    save: async () => undefined,
-    list: async () => [resumable],
+    load: () => Promise.resolve(undefined),
+    save: () => Promise.resolve(undefined),
+    list: () => Promise.resolve([resumable]),
   };
 }
 
 function createRunner(calls: string[][]): ExecRunner {
-  return async (command, args) => {
-    calls.push(args);
-    if (command === "gh" && args[0] === "pr" && args[1] === "list") {
-      return { stdout: JSON.stringify([pullRequest]), stderr: "", code: 0 };
-    }
-    if (args.includes("--show-toplevel")) return { stdout: `${root}\n`, stderr: "", code: 0 };
-    if (args.includes("symbolic-ref")) return { stdout: "feature\n", stderr: "", code: 0 };
-    if (args.includes("for-each-ref")) {
-      return { stdout: "feature\nmain\norigin/main\n", stderr: "", code: 0 };
-    }
-    if (args.includes("merge-base")) return { stdout: `${BASE_ID}\n`, stderr: "", code: 0 };
-    if (args.includes("--verify")) return { stdout: "head-sha\n", stderr: "", code: 0 };
-    if (args.includes("status")) {
-      return {
-        stdout: `# branch.oid ${HEAD_ID}\0# branch.head feature\0`,
-        stderr: "",
-        code: 0,
-      };
-    }
-    if (args.includes("diff-index") || args.includes("diff-tree")) {
-      return { stdout: "", stderr: "", code: 0 };
-    }
-    if (args.includes("diff")) return { stdout: patch, stderr: "", code: 0 };
-    throw new Error(`Unexpected ${command} invocation: ${args.join(" ")}`);
-  };
+  return (command, args) =>
+    settle(() => {
+      calls.push(args);
+      if (command === "gh" && args[0] === "pr" && args[1] === "list") {
+        return { stdout: JSON.stringify([pullRequest]), stderr: "", code: 0 };
+      }
+      if (args.includes("--show-toplevel")) return { stdout: `${root}\n`, stderr: "", code: 0 };
+      if (args.includes("symbolic-ref")) return { stdout: "feature\n", stderr: "", code: 0 };
+      if (args.includes("for-each-ref")) {
+        return { stdout: "feature\nmain\norigin/main\n", stderr: "", code: 0 };
+      }
+      if (args.includes("merge-base")) return { stdout: `${BASE_ID}\n`, stderr: "", code: 0 };
+      if (args.includes("--verify")) return { stdout: "head-sha\n", stderr: "", code: 0 };
+      if (args.includes("status")) {
+        return {
+          stdout: `# branch.oid ${HEAD_ID}\0# branch.head feature\0`,
+          stderr: "",
+          code: 0,
+        };
+      }
+      if (args.includes("diff-index") || args.includes("diff-tree")) {
+        return { stdout: "", stderr: "", code: 0 };
+      }
+      if (args.includes("diff")) return { stdout: patch, stderr: "", code: 0 };
+      throw new Error(`Unexpected ${command} invocation: ${args.join(" ")}`);
+    });
 }
 
 const BASE_ID = "b".repeat(40);
@@ -122,7 +152,7 @@ const TREE_2 = "2".repeat(40);
 const TREE_3 = "3".repeat(40);
 const TREE_4 = "4".repeat(40);
 
-function checkpointEntry(id: string, turnIndex: number, tree: string) {
+function checkpointEntry(id: string, turnIndex: number, tree: string): CustomEntry {
   return {
     type: "custom",
     id,
@@ -141,7 +171,7 @@ function checkpointEntry(id: string, turnIndex: number, tree: string) {
   };
 }
 
-function userEntry(id: string, text: string) {
+function userEntry(id: string, text: string): SessionMessageEntry {
   return {
     type: "message",
     id,
@@ -151,7 +181,7 @@ function userEntry(id: string, text: string) {
   };
 }
 
-function checkpointEntries(): any[] {
+function checkpointEntries(): SessionEntry[] {
   return [
     checkpointEntry("checkpoint-2", 2, TREE_2),
     userEntry("user-2", "Second turn"),
@@ -160,7 +190,7 @@ function checkpointEntries(): any[] {
   ];
 }
 
-function threeTurnEntries(): any[] {
+function threeTurnEntries(): SessionEntry[] {
   return [
     checkpointEntry("checkpoint-a", 0, TREE_2),
     userEntry("user-a", "First prompt"),
@@ -174,39 +204,41 @@ function threeTurnEntries(): any[] {
 function commandContext(
   notifications: Array<{ message: string; type?: string }>,
   entries = checkpointEntries(),
-  select: (title: string, options: string[]) => Promise<string | undefined> = async () => undefined,
+  select: (title: string, options: string[]) => Promise<string | undefined> = () =>
+    Promise.resolve(undefined),
   editorText: string[] = [],
   widgets: Array<string | undefined> = [],
-  sessionEntries: any[] = entries,
+  sessionEntries: SessionEntry[] = entries,
 ): ExtensionCommandContext {
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  return {
+  const sessionManager = makeReadonlySessionManager({
+    getSessionId: () => sessionId,
+    getBranch: () => entries,
+    getEntries: () => sessionEntries,
+  });
+  const ui = makeExtensionUIContext({
+    theme: new StubTheme(),
+    notify: (message, type) => {
+      notifications.push({ message, type });
+    },
+    select,
+    setEditorText: (text) => {
+      editorText.push(text);
+    },
+    setWidget: (_key, content) => {
+      widgets.push(isStringArray(content) ? content[0] : undefined);
+    },
+  });
+  return makeExtensionCommandContext({
     cwd: root,
     mode: "tui",
     hasUI: true,
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    sessionManager: {
-      getSessionId: () => sessionId,
-      getBranch: () => entries,
-      getEntries: () => sessionEntries,
-    } as any,
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    ui: {
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      theme: {
-        fg: (_color: string, text: string) => text,
-        inverse: (text: string) => text,
-      } as any,
-      notify: (message: string, type?: string) => notifications.push({ message, type }),
-      select,
-      setEditorText: (text: string) => editorText.push(text),
-      setWidget: (_key: string, content?: string[]) => widgets.push(content?.[0]),
-    } as any,
-    waitForIdle: async () => undefined,
-  } as ExtensionCommandContext;
+    sessionManager,
+    ui,
+    waitForIdle: () => Promise.resolve(undefined),
+  });
 }
 
-function register(
+async function register(
   options: {
     calls?: string[][];
     runner?: ExecRunner;
@@ -225,42 +257,40 @@ function register(
   } = {},
 ) {
   const calls = options.calls ?? [];
-  const handlers = new Map<string, (event: RuntimeValue, ctx: any) => void>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  const api = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, ctx: any) => void) =>
-      handlers.set(event, handler),
-    registerCommand: (name: string, value: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      assert.ok(!commands.has(name), `/${name} is registered once`);
-      commands.set(name, value);
-    },
-    appendEntry: () => undefined,
-  });
-  registerReviewExtension(api, {
+  const dependencies = {
     runner: options.runner ?? createRunner(calls),
     store: options.store ?? createStore(),
-    loadConfig: async () => config,
-    openView: async (view) => {
-      options.onView?.(view.record.target, view.pullRequest);
-      options.onOpen?.({
-        includesWorkingTree: view.includesWorkingTree,
-        refreshes: view.reload !== undefined,
-      });
-      options.onBaseline?.(
-        view.sessionBaseline?.kind === "checkpoint" ? view.sessionBaseline.label : undefined,
-      );
-      if (options.viewError) throw options.viewError;
-      return options.viewResult?.(view.record);
-    },
+    loadConfig: () => Promise.resolve(config),
+    openView: (view) =>
+      settle(() => {
+        options.onView?.(view.record.target, view.pullRequest);
+        options.onOpen?.({
+          includesWorkingTree: view.includesWorkingTree,
+          refreshes: view.reload !== undefined,
+        });
+        options.onBaseline?.(
+          view.sessionBaseline?.kind === "checkpoint" ? view.sessionBaseline.label : undefined,
+        );
+        if (options.viewError) throw options.viewError;
+        return options.viewResult?.(view.record);
+      }),
     ...propertiesWhen(!(options.reviewDirectory === undefined), () => ({
       reviewDirectory: options.reviewDirectory,
     })),
     now: () => "2026-01-03T00:00:00.000Z",
-  } satisfies ReviewExtensionDependencies);
-  assert.deepEqual([...commands.keys()], ["review-assist"]);
-  const command = commands.get("review-assist");
-  assert.ok(command, "/review-assist must be registered");
-  return { command, handlers, calls };
+  } satisfies ReviewExtensionDependencies;
+  const extension = await loadFixtureExtension(
+    (pi) => {
+      registerReviewExtension(pi, dependencies);
+    },
+    { appendEntry: () => undefined },
+  );
+  assert.deepEqual([...extension.extension.commands.keys()], ["review-assist"]);
+  const command = extension.command("review-assist");
+  const emit = (event: string, payload: RuntimeValue, ctx: ExtensionCommandContext): void => {
+    for (const handler of extension.handlers(event)) void handler(payload, ctx);
+  };
+  return { command, emit, calls };
 }
 
 type PrRunnerCall = {
@@ -270,92 +300,107 @@ type PrRunnerCall = {
   input?: string;
 };
 
+type RunnerResult = Awaited<ReturnType<ExecRunner>>;
+
+function succeeded(stdout: string): RunnerResult {
+  return { stdout, stderr: "", code: 0 };
+}
+
+function ghResponse(
+  args: readonly string[],
+  options: { authenticationFailure?: boolean },
+): RunnerResult | undefined {
+  const [group, action] = args;
+  if (group === "pr" && action === "list") return succeeded(JSON.stringify([pullRequest]));
+  if (group === "pr" && action === "view") {
+    if (options.authenticationFailure) {
+      return { stdout: "", stderr: "authentication required; run gh auth login", code: 4 };
+    }
+    return succeeded(JSON.stringify(pullRequest));
+  }
+  if (group === "repo" && action === "view") {
+    return succeeded(
+      JSON.stringify({
+        nameWithOwner: "octo/widget",
+        url: "https://github.com/octo/widget",
+        sshUrl: "git@github.com:octo/widget.git",
+      }),
+    );
+  }
+  if (group === "api" && args.includes("--method")) {
+    return succeeded(JSON.stringify({ id: 9, state: "COMMENTED", html_url: pullRequest.url }));
+  }
+  if (group === "api") {
+    return succeeded(
+      JSON.stringify({ headSha: prHead, baseSha: prBase, headRef: "topic", state: "open" }),
+    );
+  }
+  return undefined;
+}
+
+function gitRepositoryResponse(args: readonly string[]): RunnerResult | undefined {
+  if (args.includes("--show-toplevel")) return succeeded(`${root}\n`);
+  if (args.includes("--git-common-dir")) return succeeded(`${root}/.git\n`);
+  if (args.includes("for-each-ref")) return succeeded("main\n");
+  const remoteIndex = args.indexOf("remote");
+  if (remoteIndex >= 0 && args.length === remoteIndex + 1) return succeeded("origin\n");
+  if (remoteIndex >= 0 && args[remoteIndex + 1] === "get-url") {
+    return succeeded("git@github.com:octo/widget.git\n");
+  }
+  return undefined;
+}
+
+function gitRevisionResponse(args: readonly string[]): RunnerResult | undefined {
+  if (args.includes("fetch")) return succeeded("");
+  if (args.includes("rev-parse") && args.includes("--verify")) return succeeded(`${prHead}\n`);
+  if (args.includes("merge-base")) return succeeded(`${prBase}\n`);
+  if (args.includes("diff")) return succeeded(patch);
+  return undefined;
+}
+
+function gitWorktreeResponse(
+  args: readonly string[],
+  worktreePaths: string[],
+): RunnerResult | undefined {
+  const worktreeIndex = args.indexOf("worktree");
+  if (worktreeIndex < 0) return undefined;
+  if (args[worktreeIndex + 1] === "add") {
+    worktreePaths.push(args[worktreeIndex + 3]);
+    return succeeded("");
+  }
+  if (args[worktreeIndex + 1] === "remove") return succeeded("");
+  return undefined;
+}
+
+function gitResponse(args: readonly string[], worktreePaths: string[]): RunnerResult {
+  const response =
+    gitRepositoryResponse(args) ??
+    gitRevisionResponse(args) ??
+    gitWorktreeResponse(args, worktreePaths);
+  if (response === undefined) throw new Error(`Unexpected git invocation: ${args.join(" ")}`);
+  return response;
+}
+
 function createPullRequestRunner(
   calls: PrRunnerCall[],
   worktreePaths: string[],
   options: { authenticationFailure?: boolean } = {},
 ): ExecRunner {
-  return async (command, args, runnerOptions) => {
-    calls.push({
-      command,
-      args: [...args],
-      ...propertiesWhen(!(runnerOptions?.cwd === undefined), () => ({ cwd: runnerOptions?.cwd })),
-      ...propertiesWhen(
-        // SAFETY: The fixture supplies every host member exercised by this test.
-        !((runnerOptions as { input?: string } | undefined)?.input === undefined),
-        () => ({
-          // SAFETY: The fixture supplies every host member exercised by this test.
-          input: (runnerOptions as { input?: string }).input,
-        }),
-      ),
+  return (command, args, runnerOptions) =>
+    settle(() => {
+      calls.push({
+        command,
+        args: [...args],
+        ...propertiesWhen(!(runnerOptions?.cwd === undefined), () => ({ cwd: runnerOptions?.cwd })),
+        ...propertiesWhen(!(runnerOptions?.input === undefined), () => ({
+          input: runnerOptions?.input,
+        })),
+      });
+      const ghResult = command === "gh" ? ghResponse(args, options) : undefined;
+      if (ghResult !== undefined) return ghResult;
+      if (command !== "git") throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+      return gitResponse(args, worktreePaths);
     });
-    if (command === "gh") {
-      if (args[0] === "pr" && args[1] === "list") {
-        return { stdout: JSON.stringify([pullRequest]), stderr: "", code: 0 };
-      }
-      if (args[0] === "pr" && args[1] === "view") {
-        if (options.authenticationFailure) {
-          return { stdout: "", stderr: "authentication required; run gh auth login", code: 4 };
-        }
-        return { stdout: JSON.stringify(pullRequest), stderr: "", code: 0 };
-      }
-      if (args[0] === "repo" && args[1] === "view") {
-        return {
-          stdout: JSON.stringify({
-            nameWithOwner: "octo/widget",
-            url: "https://github.com/octo/widget",
-            sshUrl: "git@github.com:octo/widget.git",
-          }),
-          stderr: "",
-          code: 0,
-        };
-      }
-      if (args[0] === "api" && args.includes("--method")) {
-        return {
-          stdout: JSON.stringify({ id: 9, state: "COMMENTED", html_url: pullRequest.url }),
-          stderr: "",
-          code: 0,
-        };
-      }
-      if (args[0] === "api") {
-        return {
-          stdout: JSON.stringify({
-            headSha: prHead,
-            baseSha: prBase,
-            headRef: "topic",
-            state: "open",
-          }),
-          stderr: "",
-          code: 0,
-        };
-      }
-    }
-    if (command !== "git") throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
-    if (args.includes("--show-toplevel")) return { stdout: `${root}\n`, stderr: "", code: 0 };
-    if (args.includes("--git-common-dir")) return { stdout: `${root}/.git\n`, stderr: "", code: 0 };
-    if (args.includes("for-each-ref")) return { stdout: "main\n", stderr: "", code: 0 };
-    const remoteIndex = args.indexOf("remote");
-    if (remoteIndex >= 0 && args.length === remoteIndex + 1)
-      return { stdout: "origin\n", stderr: "", code: 0 };
-    if (remoteIndex >= 0 && args[remoteIndex + 1] === "get-url") {
-      return { stdout: "git@github.com:octo/widget.git\n", stderr: "", code: 0 };
-    }
-    if (args.includes("fetch")) return { stdout: "", stderr: "", code: 0 };
-    if (args.includes("rev-parse") && args.includes("--verify")) {
-      return { stdout: `${prHead}\n`, stderr: "", code: 0 };
-    }
-    if (args.includes("merge-base")) return { stdout: `${prBase}\n`, stderr: "", code: 0 };
-    if (args.includes("diff")) return { stdout: patch, stderr: "", code: 0 };
-    const worktreeIndex = args.indexOf("worktree");
-    if (worktreeIndex >= 0 && args[worktreeIndex + 1] === "add") {
-      worktreePaths.push(args[worktreeIndex + 3]!);
-      return { stdout: "", stderr: "", code: 0 };
-    }
-    if (worktreeIndex >= 0 && args[worktreeIndex + 1] === "remove") {
-      return { stdout: "", stderr: "", code: 0 };
-    }
-    throw new Error(`Unexpected git invocation: ${args.join(" ")}`);
-  };
 }
 
 function finishedPullRequestRecord(
@@ -410,7 +455,7 @@ test("invalid review arguments return helpful parse results", async () => {
   }
 
   const notifications: Array<{ message: string; type?: string }> = [];
-  const { command, calls } = register();
+  const { command, calls } = await register();
   await command.handler("branch", commandContext(notifications));
   assert.equal(calls.length, 0, "invalid input must not run git");
   assert.equal(notifications[0]?.type, "warning");
@@ -418,9 +463,9 @@ test("invalid review arguments return helpful parse results", async () => {
 });
 
 test("registers contextual, non-throwing argument completions", async () => {
-  const { command, handlers } = register();
+  const { command, emit } = await register();
   const ctx = commandContext([]);
-  handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+  emit("session_start", { type: "session_start", reason: "startup" }, ctx);
   const complete = command.getArgumentCompletions!;
 
   assert.deepEqual(
@@ -459,30 +504,22 @@ test("registers contextual, non-throwing argument completions", async () => {
 });
 
 test("completion failures are contained", async () => {
-  const handlers = new Map<string, (event: RuntimeValue, ctx: any) => void>();
-  let command: Omit<RegisteredCommand, "name" | "sourceInfo"> | undefined;
-  const api = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, ctx: any) => void) =>
-      handlers.set(event, handler),
-    registerCommand: (name: string, value: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      if (name === "review-assist") command = value;
-    },
+  const extension = await loadFixtureExtension((pi) => {
+    registerReviewExtension(pi, {
+      runner: () => Promise.reject(new Error("git unavailable")),
+      store: createStore(),
+    });
   });
-  registerReviewExtension(api, {
-    runner: async () => {
-      throw new Error("git unavailable");
-    },
-    store: createStore(),
-  });
-  assert.ok(command);
-  handlers.get("session_start")?.({}, commandContext([]));
-  await assert.doesNotReject(async () => command!.getArgumentCompletions!("branch "));
+  const command = extension.command("review-assist");
+  const ctx = commandContext([]);
+  for (const handler of extension.handlers("session_start")) void handler({}, ctx);
+  await assert.doesNotReject(async () => command.getArgumentCompletions!("branch "));
   assert.equal(await command.getArgumentCompletions!("branch "), null);
 });
 
 test("runs branch review through the local diff pipeline", async () => {
   const seen: ReviewTarget[] = [];
-  const { command, calls } = register({ onView: (target) => seen.push(target) });
+  const { command, calls } = await register({ onView: (target) => seen.push(target) });
   await command.handler("branch main", commandContext([]));
   assert.deepEqual(seen, [{ kind: "branch", base: "main" }]);
   assert.ok(calls.some((args) => args.includes("merge-base")));
@@ -494,7 +531,7 @@ test("runs branch review through the local diff pipeline", async () => {
 
 test("runs session and single-turn review through checkpoint data", async () => {
   const seen: ReviewTarget[] = [];
-  const { command, calls } = register({ onView: (target) => seen.push(target) });
+  const { command, calls } = await register({ onView: (target) => seen.push(target) });
   await command.handler("session", commandContext([]));
   await command.handler("session turn 1", commandContext([]));
   assert.deepEqual(seen, [
@@ -507,7 +544,7 @@ test("runs session and single-turn review through checkpoint data", async () => 
 test("session turn 2 of three selects the middle turn: its checkpoint to the next one", async () => {
   const notifications: Array<{ message: string; type?: string }> = [];
   const opened: Array<{ includesWorkingTree: boolean | undefined; refreshes: boolean }> = [];
-  const { command, calls } = register({ onOpen: (view) => opened.push(view) });
+  const { command, calls } = await register({ onOpen: (view) => opened.push(view) });
   await command.handler("session turn 2", commandContext(notifications, threeTurnEntries()));
   assert.deepEqual(notifications, []);
   assert.ok(
@@ -553,14 +590,14 @@ test("a saved record from before positional turns (turnIndex 0) opens its first 
     updatedAt: "2026-01-01T00:00:00.000Z",
   };
   const store: ReviewStore = {
-    load: async () => undefined,
-    save: async () => undefined,
-    list: async () => [legacy],
+    load: () => Promise.resolve(undefined),
+    save: () => Promise.resolve(undefined),
+    list: () => Promise.resolve([legacy]),
   };
-  const { command } = register({ calls, store, onOpen: (view) => opened.push(view) });
+  const { command } = await register({ calls, store, onOpen: (view) => opened.push(view) });
   await command.handler(
     "resume",
-    commandContext([], threeTurnEntries(), async (_title, options) => options[0]),
+    commandContext([], threeTurnEntries(), (_title, options) => Promise.resolve(options[0])),
   );
   assert.ok(
     calls.some((args) => args.includes(TREE_2)),
@@ -576,7 +613,7 @@ test("a saved record from before positional turns (turnIndex 0) opens its first 
 test("session review starts at the session's first checkpoint, the same baseline as /diff", async () => {
   const calls: string[][] = [];
   const labels: Array<string | undefined> = [];
-  const { command } = register({ calls, onBaseline: (label) => labels.push(label) });
+  const { command } = await register({ calls, onBaseline: (label) => labels.push(label) });
   const earlier = [checkpointEntry("checkpoint-1", 0, TREE_1), userEntry("user-1", "Earlier")];
   await command.handler(
     "session",
@@ -604,7 +641,7 @@ test("session review starts at the session's first checkpoint, the same baseline
 test("reports missing session checkpoints without disabling branch review", async () => {
   const notifications: Array<{ message: string; type?: string }> = [];
   const seen: ReviewTarget[] = [];
-  const { command } = register({ onView: (target) => seen.push(target) });
+  const { command } = await register({ onView: (target) => seen.push(target) });
   const ctx = commandContext(notifications, []);
   await command.handler("session", ctx);
   assert.match(
@@ -617,14 +654,16 @@ test("reports missing session checkpoints without disabling branch review", asyn
 
 test("the picker offers the default branch base first and never the checked-out branch", async () => {
   let offered: string[] = [];
-  const { command } = register();
+  const { command } = await register();
   await command.handler(
     "",
-    commandContext([], checkpointEntries(), async (title, options) => {
-      assert.equal(title, "Review target");
-      offered = options;
-      return undefined;
-    }),
+    commandContext([], checkpointEntries(), (title, options) =>
+      settle(() => {
+        assert.equal(title, "Review target");
+        offered = options;
+        return undefined;
+      }),
+    ),
   );
   const bases = offered.filter((option) => option.startsWith("Branch base: "));
   assert.equal(
@@ -644,7 +683,7 @@ test("includes pull requests in the target picker", async (t) => {
   const seen: ReviewTarget[] = [];
   const seenMetadata: unknown[] = [];
   const notifications: Array<{ message: string; type?: string }> = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, worktreePaths),
     reviewDirectory,
     onView: (target, metadata) => {
@@ -654,10 +693,12 @@ test("includes pull requests in the target picker", async (t) => {
   });
   await command.handler(
     "",
-    commandContext(notifications, checkpointEntries(), async (title, options) => {
-      assert.equal(title, "Review target");
-      return options.find((option) => option.includes("Pull request #42"));
-    }),
+    commandContext(notifications, checkpointEntries(), (title, options) =>
+      settle(() => {
+        assert.equal(title, "Review target");
+        return options.find((option) => option.includes("Pull request #42"));
+      }),
+    ),
   );
   assert.deepEqual(seen, [{ kind: "pr", number: 42 }], JSON.stringify(notifications));
   assert.deepEqual(seenMetadata, [
@@ -678,7 +719,7 @@ test("reports pull request resolution failures with gh authentication guidance",
   t.after(() => rm(reviewDirectory, { recursive: true, force: true }));
   const notifications: Array<{ message: string; type?: string }> = [];
   const calls: PrRunnerCall[] = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, [], { authenticationFailure: true }),
     reviewDirectory,
   });
@@ -693,7 +734,7 @@ test("a preparing indicator shows while the pull request review is assembled and
   t.after(() => rm(reviewDirectory, { recursive: true, force: true }));
   const widgets: Array<string | undefined> = [];
   let widgetWhenViewOpened: string | undefined | null = null;
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner([], []),
     reviewDirectory,
     onView: () => {
@@ -702,7 +743,7 @@ test("a preparing indicator shows while the pull request review is assembled and
   });
   await command.handler(
     "pr 42",
-    commandContext([], checkpointEntries(), async () => undefined, [], widgets),
+    commandContext([], checkpointEntries(), () => Promise.resolve(undefined), [], widgets),
   );
   assert.match(widgets[0] ?? "", /Preparing pull request #42/);
   assert.equal(widgetWhenViewOpened, undefined, "the indicator is cleared before the view opens");
@@ -714,19 +755,19 @@ test("disposes the owned pull request worktree when the view closes", async (t) 
   t.after(() => rm(reviewDirectory, { recursive: true, force: true }));
   const calls: PrRunnerCall[] = [];
   const worktreePaths: string[] = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, worktreePaths),
     reviewDirectory,
   });
   await command.handler("pr 42", commandContext([]));
   assert.equal(worktreePaths.length, 1);
-  await assert.rejects(access(worktreePaths[0]!), { code: "ENOENT" });
+  await assert.rejects(access(worktreePaths[0]), { code: "ENOENT" });
   assert.ok(
     calls.some(
       (call) =>
         call.args.includes("worktree") &&
         call.args.includes("remove") &&
-        call.args.includes(worktreePaths[0]!),
+        call.args.includes(worktreePaths[0]),
     ),
   );
 });
@@ -737,14 +778,14 @@ test("disposes the owned pull request worktree when the view throws", async (t) 
   const notifications: Array<{ message: string; type?: string }> = [];
   const calls: PrRunnerCall[] = [];
   const worktreePaths: string[] = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, worktreePaths),
     reviewDirectory,
     viewError: new Error("view crashed"),
   });
   await command.handler("pr 42", commandContext(notifications));
   assert.equal(worktreePaths.length, 1);
-  await assert.rejects(access(worktreePaths[0]!), { code: "ENOENT" });
+  await assert.rejects(access(worktreePaths[0]), { code: "ENOENT" });
   assert.match(notifications.at(-1)?.message ?? "", /Review failed: view crashed/);
 });
 
@@ -764,34 +805,29 @@ test("S records a pull request outcome locally before command-level planning", a
     config,
     reviewRoot: root,
     host: {
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      custom: ((factory: any) =>
-        new Promise((resolve) => {
-          const component = factory(
-            {
-              terminal: { rows: 24 },
-              requestRender: () => undefined,
-            },
-            theme,
-            {},
-            resolve,
-          );
+      custom: mountingCustom({
+        tui: makeTui(makeTerminal({ rows: 24 })),
+        theme: new StubTheme(),
+        drive: (component) => {
+          assert.ok(component.handleInput !== undefined);
           component.handleInput("S");
-        })) as any,
-      input: async () => "Overall summary",
+        },
+      }),
+      input: () => Promise.resolve("Overall summary"),
       notify: (message: string) => notifications.push(message),
-      select: async () => "Approve",
+      select: () => Promise.resolve("Approve"),
       setEditorText: () => undefined,
     },
     store: {
-      load: async () => undefined,
-      save: async (review) => {
+      load: () => Promise.resolve(undefined),
+      save: (review) => {
         saved.push(review);
+        return Promise.resolve();
       },
-      list: async () => [],
+      list: () => Promise.resolve([]),
     },
     // SAFETY: The fixture supplies every host member exercised by this test.
-    styler: theme as any,
+    styler: theme,
     now: () => "2026-01-03T00:00:00.000Z",
   });
   assert.equal(result?.action, "finish");
@@ -809,12 +845,12 @@ test("pull request finish builds a confirmation plan and decline never submits",
   const calls: PrRunnerCall[] = [];
   const loadedTargets: string[] = [];
   const store = createStore();
-  store.load = async (_repository, target) => {
+  store.load = (_repository, target) => {
     loadedTargets.push(target);
-    return undefined;
+    return Promise.resolve(undefined);
   };
   const confirmationTitles: string[] = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, []),
     reviewDirectory,
     store,
@@ -825,17 +861,17 @@ test("pull request finish builds a confirmation plan and decline never submits",
     commandContext(
       notifications,
       checkpointEntries(),
-      async (title, options) => {
+      (title, options) => {
         confirmationTitles.push(title);
-        return options[1];
+        return Promise.resolve(options[1]);
       },
       editorText,
     ),
   );
   assert.deepEqual(loadedTargets, [targetKey({ kind: "pr", number: 42 })]);
   assert.equal(confirmationTitles.length, 1);
-  assert.match(confirmationTitles[0]!, /octo\/widget#42 — Approve/);
-  assert.match(confirmationTitles[0]!, /Confirmation required/);
+  assert.match(confirmationTitles[0], /octo\/widget#42 — Approve/);
+  assert.match(confirmationTitles[0], /Confirmation required/);
   assert.ok(!calls.some((call) => call.command === "gh" && call.args.includes("POST")));
   assert.deepEqual(editorText, ["# Offline review\n"]);
   assert.match(
@@ -848,16 +884,16 @@ test("a plain comment submits through the stub runner without asking for confirm
   const reviewDirectory = await mkdtemp(join(tmpdir(), "choco-pi-review-comment-"));
   t.after(() => rm(reviewDirectory, { recursive: true, force: true }));
   const calls: PrRunnerCall[] = [];
-  const { command } = register({
+  const { command } = await register({
     runner: createPullRequestRunner(calls, []),
     reviewDirectory,
     viewResult: (review) => finishedPullRequestRecord(review, "comment"),
   });
   await command.handler(
     "pr 42",
-    commandContext([], checkpointEntries(), async () => {
-      throw new Error("plain comments must not open a confirmation picker");
-    }),
+    commandContext([], checkpointEntries(), () =>
+      Promise.reject(new Error("plain comments must not open a confirmation picker")),
+    ),
   );
   const submissions = calls.filter((call) => call.command === "gh" && call.args.includes("POST"));
   assert.equal(submissions.length, 1);
@@ -892,8 +928,11 @@ test("completion labels and failure notifications draw branch names and pull req
     return base(command, args, opts);
   };
   const notifications: Array<{ message: string; type?: string }> = [];
-  const { command, handlers } = register({ runner, viewError: new Error(`view ${CONTROL_NAME}`) });
-  handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, commandContext([]));
+  const { command, emit } = await register({
+    runner,
+    viewError: new Error(`view ${CONTROL_NAME}`),
+  });
+  emit("session_start", { type: "session_start", reason: "startup" }, commandContext([]));
   const complete = command.getArgumentCompletions!;
   const items = [...((await complete("branch ")) ?? []), ...((await complete("pr ")) ?? [])];
   assert.equal(items.length, 2);
@@ -959,8 +998,8 @@ async function submitWithHead(
   const calls: PrRunnerCall[] = [];
   const notifications: Array<{ message: string; type?: string }> = [];
   const shown = parseGitDiff(patch, prBase, prHead);
-  const hunk = shown.files[0]!.hunks[0]!;
-  const { command } = register({
+  const hunk = shown.files[0].hunks[0];
+  const { command } = await register({
     runner: movingRunner(calls, moved),
     reviewDirectory,
     viewResult: (review) => {
@@ -983,11 +1022,10 @@ async function submitWithHead(
   });
   await command.handler(
     "pr 42",
-    commandContext(notifications, checkpointEntries(), async () => undefined),
+    commandContext(notifications, checkpointEntries(), () => Promise.resolve(undefined)),
   );
   const post = calls.find((call) => call.command === "gh" && call.args.includes("--method"));
-  // SAFETY: The request body is the JSON this module wrote for GitHub's create-review call.
-  const sent = post?.input ? (JSON.parse(post.input) as GithubReviewPayload) : undefined;
+  const sent = post?.input ? parseJsonAs(SentReview, post.input) : undefined;
   const diffReads = calls.filter(
     (call) => call.command === "git" && call.args.includes("diff"),
   ).length;

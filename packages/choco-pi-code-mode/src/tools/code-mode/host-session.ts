@@ -1,3 +1,4 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { BoundaryRecord, BoundaryValue } from "../boundary.ts";
 import { randomUUID } from "node:crypto";
 import { CodeModeHostConnection } from "./host-connection.ts";
@@ -33,7 +34,10 @@ export class CodeModeHostSession {
   }
 
   async start(): Promise<void> {
-    if (this.ready) return this.ready;
+    if (this.ready) {
+      await this.ready;
+      return;
+    }
     const ready = this.startSession();
     this.ready = ready;
     try {
@@ -96,5 +100,5 @@ function shutdownDeadline(delayMs: number): Promise<void> {
 }
 
 function toError(error: BoundaryValue): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  return error instanceof Error ? error : new Error(errorMessage(error));
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RequestError } from "@agentclientprotocol/sdk";
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent, type SessionManagerLike } from "../src/acp/agent.ts";
 import { SessionStore } from "../src/acp/session-store.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
@@ -25,8 +25,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {
@@ -63,16 +63,16 @@ class FailingModelProbeProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    throw new Error(this.failure);
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.reject(new Error(this.failure));
   }
 
-  async getState(): Promise<PiState> {
-    return this.state;
+  getState(): Promise<PiState> {
+    return Promise.resolve(this.state);
   }
 }
 

@@ -1,4 +1,5 @@
 import { bool, compile, obj, str } from "@earendil-works/pi-schema";
+import type { RuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { finiteNum } from "../schema.ts";
 import type { QuotasResponse } from "../types/quotas.ts";
 
@@ -34,7 +35,7 @@ const RollingFiveHourLimitSchema = obj(
 );
 const isRollingFiveHourLimit = compile(RollingFiveHourLimitSchema).check;
 
-export function detectBillingMode(quotas: QuotasResponse | undefined): BillingMode {
+export function detectBillingMode(quotas: QuotasResponse | RuntimeRecord | undefined): BillingMode {
   return isSubscriptionQuota(quotas?.subscription) ||
     isWeeklyTokenLimit(quotas?.weeklyTokenLimit) ||
     isRollingFiveHourLimit(quotas?.rollingFiveHourLimit)

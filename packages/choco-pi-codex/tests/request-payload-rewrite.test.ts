@@ -54,9 +54,9 @@ test("prewarm transport receives a full payload-hook replacement with arrays int
     },
     {
       useResponsesLite: () => false,
-      prewarmTransport: async (_url, body) => {
+      prewarmTransport: (_url, body) => {
         transported = structuredClone(body);
-        return { socketReused: false };
+        return Promise.resolve({ socketReused: false });
       },
     },
   );
@@ -66,7 +66,7 @@ test("prewarm transport receives a full payload-hook replacement with arrays int
     { type: "message", content: [{ type: "input_text", text: "Rewritten." }] },
   ]);
   assert.deepEqual(transported.include, ["reasoning.encrypted_content"]);
-  assert.deepEqual(transported["rewrite_marker"], { nested: ["kept", { value: 7 }] });
+  assert.deepEqual(transported.rewrite_marker, { nested: ["kept", { value: 7 }] });
 });
 
 test("Responses Lite does not resurrect instructions removed by the payload hook", async () => {

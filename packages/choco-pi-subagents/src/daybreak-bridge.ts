@@ -124,7 +124,7 @@ export function createChildDaybreakExtension(
       generation,
       initial: { requested: initial.requested, source: initial.source },
     });
-    factory?.(pi);
+    return factory?.(pi);
   };
 }
 

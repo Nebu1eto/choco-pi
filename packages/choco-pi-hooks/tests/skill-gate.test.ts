@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createEventBus,
-  type CustomEntry,
   DefaultResourceLoader,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import chocoPiHooks from "../src/extension.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 import { HookEngine, mergeResults } from "../src/engine.ts";
-import { isJsonRecord, isString, type JsonRecord } from "@choco-pi/shared/runtime-values";
+import type { JsonObject } from "@choco-pi/shared/json";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeRecord,
+} from "@choco-pi/shared/runtime-values";
 import type { HookInput } from "../src/types.ts";
 
 const COMMIT = "/skills/commit/SKILL.md";
@@ -38,53 +44,42 @@ async function activate() {
   const extension = loaded.extensions.find((entry) => entry.path === "<inline:skill-gate>");
   assert.ok(extension);
   return {
-    async emit(event: string, payload: JsonRecord, ctx: ExtensionContext) {
-      let last: JsonRecord | undefined;
+    async emit(event: string, payload: JsonObject, ctx: ExtensionContext) {
+      let last: RuntimeRecord | undefined;
       for (const handler of extension.handlers.get(event) ?? []) {
         const returned = await handler(payload, ctx);
-        if (isJsonRecord(returned)) last = returned;
+        if (isRuntimeRecord(returned)) last = returned;
       }
       return last;
     },
-    dispose: () => loaded.runtime.invalidate(),
+    dispose: () => {
+      loaded.runtime.invalidate();
+    },
   };
 }
 
-interface SessionContextDouble {
-  readonly cwd: string;
-  readonly mode: "json";
-  readonly thinkingLevel: "off";
-  readonly hasUI: false;
-  readonly sessionManager: {
-    getSessionId(): string;
-    getSessionFile(): undefined;
-    getSessionName(): undefined;
-    getEntries(): CustomEntry[];
-  };
-}
+const host = createHostFixtures();
 
 function sessionContext(sessionId: string): ExtensionContext {
-  const double: SessionContextDouble = {
+  return host.makeContext({
     cwd: process.cwd(),
     mode: "json",
     thinkingLevel: "off",
     hasUI: false,
-    sessionManager: {
+    sessionManager: host.makeSessionManager({
       getSessionId: () => sessionId,
       getSessionFile: () => undefined,
       getSessionName: () => undefined,
       getEntries: () => [],
-    },
-  };
-  // SAFETY: The double supplies every context member the handlers under test read.
-  return double as ExtensionContext;
+    }),
+  });
 }
 
-function textOf(result: JsonRecord | undefined): string[] {
-  const content = isJsonRecord(result) ? result["content"] : undefined;
-  if (!Array.isArray(content)) return [];
+function textOf(result: RuntimeRecord | undefined): string[] {
+  const content = result?.content;
+  if (!isRuntimeArray(content)) return [];
   return content.flatMap((item) =>
-    isJsonRecord(item) && isString(item["text"]) ? [item["text"]] : [],
+    isRuntimeRecord(item) && isString(item.text) ? [item.text] : [],
   );
 }
 
@@ -94,8 +89,8 @@ async function session(
   prompt: string,
   selectedTools: readonly string[] = [],
 ) {
-  t.mock.method(HookEngine.prototype, "run", async (input: HookInput) =>
-    mergeResults(input.hook_event_name, []),
+  t.mock.method(HookEngine.prototype, "run", (input: HookInput) =>
+    Promise.resolve(mergeResults(input.hook_event_name, [])),
   );
   const hooks = await activate();
   const ctx = sessionContext(sessionId);
@@ -114,24 +109,24 @@ async function session(
     await hooks.emit("session_shutdown", { reason: "quit" }, ctx);
     hooks.dispose();
   });
-  const result = (toolCallId: string, toolName: string, input: JsonRecord, parent?: string) => {
-    const payload: JsonRecord = {
+  const result = (toolCallId: string, toolName: string, input: JsonObject, parent?: string) => {
+    const payload: JsonObject = {
       toolCallId,
       toolName,
       input,
       isError: false,
       content: [{ type: "text", text: "ok" }],
     };
-    if (parent) payload["parentToolCallId"] = parent;
+    if (parent) payload.parentToolCallId = parent;
     return hooks.emit("tool_result", payload, ctx);
   };
-  const call = async (toolCallId: string, toolName: string, input: JsonRecord, parent?: string) => {
-    const payload: JsonRecord = { toolCallId, toolName, input };
-    if (parent) payload["parentToolCallId"] = parent;
+  const call = async (toolCallId: string, toolName: string, input: JsonObject, parent?: string) => {
+    const payload: JsonObject = { toolCallId, toolName, input };
+    if (parent) payload.parentToolCallId = parent;
     const blocked = await hooks.emit("tool_call", payload, ctx);
     assert.equal(blocked, undefined, "a skill check never blocks the call");
   };
-  const run = async (toolCallId: string, toolName: string, input: JsonRecord) => {
+  const run = async (toolCallId: string, toolName: string, input: JsonObject) => {
     await call(toolCallId, toolName, input);
     return textOf(await result(toolCallId, toolName, input));
   };

@@ -1,5 +1,6 @@
 import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
 import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentTools, type Api, type Model, type Tool } from "@earendil-works/pi-ai";
 import {
   buildSessionContext,
@@ -16,13 +17,17 @@ import {
   type SerializeResponsesMessagesOptions,
 } from "../compaction/serializer.ts";
 import { cloneOpaqueCompactedWindow, cloneResponsesInputSlice } from "./payload-structured.ts";
-import { extractFreshAuthoritativePreamble } from "./payload-preamble.ts";
+import {
+  extractFreshAuthoritativePreamble,
+  type FreshAuthoritativePreamble,
+} from "./payload-preamble.ts";
 import {
   buildLenientNativeReplayPayload,
   collectReplayMessages,
   createCompactionSummaryAgentMessage,
   createReplaySlice,
   findReplayMatch,
+  type ReplayMatch,
   type SerializedReplaySlice,
 } from "./native-replay-matching.ts";
 
@@ -107,202 +112,258 @@ export function serializeLiveTailToResponsesInput<TApi extends Api>(args: {
   });
 }
 
-function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
+type NativeReplayArgs<TApi extends Api> = {
   model: Model<TApi>;
   payload: ResponsesCompatibleRequestPayload;
   branchEntries: readonly SessionEntry[];
   compactionEntry: NativeCompactionEntry;
   serializationOptions?: SerializeResponsesMessagesOptions | undefined;
-}): NativeReplayPayloadRewriteResult {
+};
+
+interface NativeReplayContext<TApi extends Api> {
+  readonly args: NativeReplayArgs<TApi>;
+  readonly boundaryIndex: number;
+  readonly firstKeptEntryIndex: number;
+  readonly freshPreamble: FreshAuthoritativePreamble;
+  readonly compactedWindow: BoundaryValue[];
+}
+
+type NativeReplayContextResolution<TApi extends Api> =
+  | { ok: true; context: NativeReplayContext<TApi> }
+  | NativeReplayPayloadRewriteFailure;
+
+interface LatestCompactionReplay {
+  readonly preCompactionEntries: SessionEntry[];
+  readonly postCompactionEntries: SessionEntry[];
+  readonly compactionSummaryMessage: AgentMessage;
+}
+
+function replayFailure(
+  reason: NativeReplayPayloadRewriteFailureReason,
+): NativeReplayPayloadRewriteFailure {
+  return { ok: false, reason };
+}
+
+function buildNativeReplaySegmentsInternal<TApi extends Api>(
+  args: NativeReplayArgs<TApi>,
+): NativeReplayPayloadRewriteResult {
+  const resolution = resolveNativeReplayContext(args);
+  if (!resolution.ok) return resolution;
+  const { context } = resolution;
+  const newerCompactionEntry = args.branchEntries
+    .slice(context.boundaryIndex + 1)
+    .some((entry) => entry.type === "compaction");
+  if (newerCompactionEntry) return replayAcrossNewerCompaction(context);
+  return replayAtLatestCompaction(context);
+}
+
+function resolveNativeReplayContext<TApi extends Api>(
+  args: NativeReplayArgs<TApi>,
+): NativeReplayContextResolution<TApi> {
   const boundaryIndex = findCompactionBoundaryIndex(args.branchEntries, args.compactionEntry.id);
-  if (boundaryIndex === undefined) {
-    return {
-      ok: false,
-      reason: "compaction-boundary-not-found",
-    };
-  }
+  if (boundaryIndex === undefined) return replayFailure("compaction-boundary-not-found");
 
   const firstKeptEntryIndex = findEntryIndexByIdBeforeBoundary(
     args.branchEntries,
     args.compactionEntry.firstKeptEntryId,
     boundaryIndex,
   );
-  if (firstKeptEntryIndex === undefined) {
-    return {
-      ok: false,
-      reason: "first-kept-entry-not-found",
-    };
-  }
+  if (firstKeptEntryIndex === undefined) return replayFailure("first-kept-entry-not-found");
 
   const freshPreamble = extractFreshAuthoritativePreamble(args.payload);
-  if (!freshPreamble) {
-    return {
-      ok: false,
-      reason: "unsupported-instructions",
-    };
-  }
+  if (!freshPreamble) return replayFailure("unsupported-instructions");
 
   const compactedWindow = cloneOpaqueCompactedWindow(
     args.compactionEntry.details?.compactedWindow ?? [],
   );
-  if (!compactedWindow) {
-    return {
-      ok: false,
-      reason: "invalid-compacted-window",
-    };
+  if (!compactedWindow) return replayFailure("invalid-compacted-window");
+
+  return {
+    ok: true,
+    context: { args, boundaryIndex, firstKeptEntryIndex, freshPreamble, compactedWindow },
+  };
+}
+
+function replaySegmentFrame<TApi extends Api>(context: NativeReplayContext<TApi>) {
+  return {
+    boundaryIndex: context.boundaryIndex,
+    firstKeptEntryIndex: context.firstKeptEntryIndex,
+    instructions: context.freshPreamble.instructions,
+    freshPreamble: context.freshPreamble.leadingInput,
+    trailingPreamble: context.freshPreamble.trailingInput,
+  };
+}
+
+function rewrittenReplayPayload<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+  input: BoundaryValue[],
+): ResponsesCompatibleRequestPayload {
+  const { instructions } = context.freshPreamble;
+  return {
+    ...context.args.payload,
+    ...conditionalProperties(instructions !== undefined, { instructions }),
+    input,
+  };
+}
+
+function serializeCompactionSummary<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+  compactionSummaryMessage: AgentMessage,
+): ResponsesInputItem[] {
+  return serializeMessagesToResponsesInput(
+    context.args.model,
+    [compactionSummaryMessage],
+    context.args.serializationOptions,
+  );
+}
+
+function replayAcrossNewerCompaction<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+): NativeReplayPayloadRewriteResult {
+  const { args, freshPreamble, compactedWindow } = context;
+  const compactionSummaryInput = serializeCompactionSummary(
+    context,
+    createCompactionSummaryAgentMessage(args.compactionEntry),
+  );
+  const lenientReplay = buildLenientNativeReplayPayload({
+    payload: args.payload,
+    freshPreamble,
+    compactedWindow,
+    compactionSummaryInput,
+  });
+  const originalPiReplayInput = cloneResponsesInputSlice(args.payload.input);
+  if (!lenientReplay || !originalPiReplayInput) {
+    return replayFailure("unexpected-compaction-after-boundary");
   }
 
-  const newerCompactionEntry = args.branchEntries
-    .slice(boundaryIndex + 1)
-    .some((entry) => entry.type === "compaction");
-  if (newerCompactionEntry) {
-    const compactionSummaryInput = serializeMessagesToResponsesInput(
-      args.model,
-      [createCompactionSummaryAgentMessage(args.compactionEntry)],
-      args.serializationOptions,
-    );
-    const lenientReplay = buildLenientNativeReplayPayload({
-      payload: args.payload,
-      freshPreamble,
+  return {
+    ok: true,
+    segments: {
+      ...replaySegmentFrame(context),
+      compactionSummary: [],
+      preCompactionKeptWindow: createReplaySlice([], [], []),
       compactedWindow,
-      compactionSummaryInput,
-    });
-    const originalPiReplayInput = cloneResponsesInputSlice(args.payload.input);
-    if (!lenientReplay || !originalPiReplayInput) {
-      return {
-        ok: false,
-        reason: "unexpected-compaction-after-boundary",
-      };
-    }
+      postCompactionTail: createReplaySlice(
+        args.branchEntries.slice(context.boundaryIndex + 1),
+        [],
+        lenientReplay.conversationInput,
+      ),
+      originalPiReplayInput,
+      replayInput: lenientReplay.input,
+    },
+    rewrittenPayload: rewrittenReplayPayload(context, lenientReplay.input),
+  };
+}
 
-    return {
-      ok: true,
-      segments: {
-        boundaryIndex,
-        firstKeptEntryIndex,
-        instructions: freshPreamble.instructions,
-        freshPreamble: freshPreamble.leadingInput,
-        trailingPreamble: freshPreamble.trailingInput,
-        compactionSummary: [],
-        preCompactionKeptWindow: createReplaySlice([], [], []),
-        compactedWindow,
-        postCompactionTail: createReplaySlice(
-          args.branchEntries.slice(boundaryIndex + 1),
-          [],
-          lenientReplay.conversationInput,
-        ),
-        originalPiReplayInput,
-        replayInput: lenientReplay.input,
-      },
-      rewrittenPayload: {
-        ...args.payload,
-        ...conditionalProperties(Boolean(freshPreamble.instructions !== undefined), {
-          instructions: freshPreamble.instructions,
-        }),
-        input: lenientReplay.input,
-      },
-    };
-  }
-
-  const preCompactionEntries = args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex);
-  const postCompactionEntries = args.branchEntries.slice(boundaryIndex + 1);
-  const contextPostCompactionTailMessages = collectReplayMessages(postCompactionEntries);
-  const compactionSummaryMessage = createCompactionSummaryAgentMessage(args.compactionEntry);
+function replayAtLatestCompaction<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+): NativeReplayPayloadRewriteResult {
+  const { args, boundaryIndex, firstKeptEntryIndex, freshPreamble } = context;
+  const latest: LatestCompactionReplay = {
+    preCompactionEntries: args.branchEntries.slice(firstKeptEntryIndex, boundaryIndex),
+    postCompactionEntries: args.branchEntries.slice(boundaryIndex + 1),
+    compactionSummaryMessage: createCompactionSummaryAgentMessage(args.compactionEntry),
+  };
   const replayMatch = findReplayMatch({
     model: args.model,
     payloadInput: args.payload.input,
     freshPreamble,
-    compactionSummaryMessage,
-    preCompactionEntries,
-    postCompactionEntries,
+    compactionSummaryMessage: latest.compactionSummaryMessage,
+    preCompactionEntries: latest.preCompactionEntries,
+    postCompactionEntries: latest.postCompactionEntries,
     serializationOptions: args.serializationOptions,
   });
+  if (!replayMatch) return replayWithoutExactMatch(context, latest);
+  return replayExactMatch(context, latest, replayMatch);
+}
 
-  if (!replayMatch) {
-    const compactionSummaryInput = serializeMessagesToResponsesInput(
-      args.model,
-      [compactionSummaryMessage],
-      args.serializationOptions,
-    );
-    const lenientReplay = buildLenientNativeReplayPayload({
-      payload: args.payload,
-      freshPreamble,
+function replayWithoutExactMatch<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+  latest: LatestCompactionReplay,
+): NativeReplayPayloadRewriteResult {
+  const { args, freshPreamble, compactedWindow } = context;
+  const compactionSummaryInput = serializeCompactionSummary(
+    context,
+    latest.compactionSummaryMessage,
+  );
+  const lenientReplay = buildLenientNativeReplayPayload({
+    payload: args.payload,
+    freshPreamble,
+    compactedWindow,
+    compactionSummaryInput,
+  });
+  if (!lenientReplay) return replayParityFailure(context, latest, compactionSummaryInput);
+  return {
+    ok: true,
+    segments: {
+      ...replaySegmentFrame(context),
+      compactionSummary: compactionSummaryInput,
+      preCompactionKeptWindow: createReplaySlice(latest.preCompactionEntries, [], []),
       compactedWindow,
-      compactionSummaryInput,
-    });
-    if (lenientReplay) {
-      return {
-        ok: true,
-        segments: {
-          boundaryIndex,
-          firstKeptEntryIndex,
-          instructions: freshPreamble.instructions,
-          freshPreamble: freshPreamble.leadingInput,
-          trailingPreamble: freshPreamble.trailingInput,
-          compactionSummary: compactionSummaryInput,
-          preCompactionKeptWindow: createReplaySlice(preCompactionEntries, [], []),
-          compactedWindow,
-          postCompactionTail: createReplaySlice(
-            postCompactionEntries,
-            [],
-            lenientReplay.conversationInput,
-          ),
-          originalPiReplayInput: cloneResponsesInputSlice(args.payload.input) ?? [],
-          replayInput: lenientReplay.input,
-        },
-        rewrittenPayload: {
-          ...args.payload,
-          ...conditionalProperties(Boolean(freshPreamble.instructions !== undefined), {
-            instructions: freshPreamble.instructions,
-          }),
-          input: lenientReplay.input,
-        },
-      };
-    }
-    const expectedInput = [
-      ...freshPreamble.leadingInput,
-      ...compactionSummaryInput,
-      ...serializeMessagesToResponsesInput(
-        args.model,
-        collectReplayMessages(preCompactionEntries),
-        args.serializationOptions,
+      postCompactionTail: createReplaySlice(
+        latest.postCompactionEntries,
+        [],
+        lenientReplay.conversationInput,
       ),
-      ...serializeMessagesToResponsesInput(
-        args.model,
-        collectReplayMessages(postCompactionEntries),
-        args.serializationOptions,
-      ),
-      ...freshPreamble.trailingInput,
-    ];
-    const parity = compareResponsesInputParity(args.payload.input, expectedInput);
-    return {
-      ok: false,
-      reason: "expected-pi-replay-mismatch",
-      parity: {
-        actual: parity.actual,
-        expected: parity.expected,
-        mismatches: parity.mismatches,
-      },
-    };
-  }
+      originalPiReplayInput: cloneResponsesInputSlice(args.payload.input) ?? [],
+      replayInput: lenientReplay.input,
+    },
+    rewrittenPayload: rewrittenReplayPayload(context, lenientReplay.input),
+  };
+}
 
+function replayParityFailure<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+  latest: LatestCompactionReplay,
+  compactionSummaryInput: ResponsesInputItem[],
+): NativeReplayPayloadRewriteFailure {
+  const { args, freshPreamble } = context;
+  const expectedInput = [
+    ...freshPreamble.leadingInput,
+    ...compactionSummaryInput,
+    ...serializeMessagesToResponsesInput(
+      args.model,
+      collectReplayMessages(latest.preCompactionEntries),
+      args.serializationOptions,
+    ),
+    ...serializeMessagesToResponsesInput(
+      args.model,
+      collectReplayMessages(latest.postCompactionEntries),
+      args.serializationOptions,
+    ),
+    ...freshPreamble.trailingInput,
+  ];
+  const parity = compareResponsesInputParity(args.payload.input, expectedInput);
+  return {
+    ok: false,
+    reason: "expected-pi-replay-mismatch",
+    parity: {
+      actual: parity.actual,
+      expected: parity.expected,
+      mismatches: parity.mismatches,
+    },
+  };
+}
+
+function replayExactMatch<TApi extends Api>(
+  context: NativeReplayContext<TApi>,
+  latest: LatestCompactionReplay,
+  replayMatch: ReplayMatch,
+): NativeReplayPayloadRewriteResult {
+  const { args, freshPreamble, compactedWindow } = context;
+  const contextPostCompactionTailMessages = collectReplayMessages(latest.postCompactionEntries);
   const freshPreambleCount = freshPreamble.leadingInput.length;
-  const compactionSummaryCount = serializeMessagesToResponsesInput(
-    args.model,
-    [compactionSummaryMessage],
-    args.serializationOptions,
+  const compactionSummaryCount = serializeCompactionSummary(
+    context,
+    latest.compactionSummaryMessage,
   ).length;
-  const preCompactionKeptCount = replayMatch.preCompactionKept.input.length;
+  const keptStart = freshPreambleCount + compactionSummaryCount;
   const actualCompactionSummary = cloneResponsesInputSlice(
-    args.payload.input.slice(freshPreambleCount, freshPreambleCount + compactionSummaryCount),
+    args.payload.input.slice(freshPreambleCount, keptStart),
   );
   const actualPreCompactionKeptWindow = cloneResponsesInputSlice(
-    args.payload.input.slice(
-      freshPreambleCount + compactionSummaryCount,
-      freshPreambleCount + compactionSummaryCount + preCompactionKeptCount,
-    ),
+    args.payload.input.slice(keptStart, keptStart + replayMatch.preCompactionKept.input.length),
   );
-  const actualPostCompactionTail = replayMatch.actualPostCompactionTail;
   const contextPostCompactionTail = [
     ...serializeMessagesToResponsesInput(
       args.model,
@@ -311,56 +372,36 @@ function buildNativeReplaySegmentsInternal<TApi extends Api>(args: {
     ),
     ...replayMatch.extraPostCompactionTail,
   ];
-  if (!actualCompactionSummary || !actualPreCompactionKeptWindow || !actualPostCompactionTail) {
-    return {
-      ok: false,
-      reason: "expected-pi-replay-mismatch",
-    };
+  if (!actualCompactionSummary || !actualPreCompactionKeptWindow) {
+    return replayFailure("expected-pi-replay-mismatch");
   }
 
-  const preCompactionKeptWindow = createReplaySlice(
-    preCompactionEntries,
-    replayMatch.preCompactionKept.messages,
-    actualPreCompactionKeptWindow,
-  );
-  const postCompactionTail = createReplaySlice(
-    postCompactionEntries,
-    contextPostCompactionTailMessages,
-    contextPostCompactionTail,
-  );
-
+  const replayInput = (): BoundaryValue[] => [
+    ...freshPreamble.leadingInput,
+    ...compactedWindow,
+    ...contextPostCompactionTail,
+    ...freshPreamble.trailingInput,
+  ];
   return {
     ok: true,
     segments: {
-      boundaryIndex,
-      firstKeptEntryIndex,
-      instructions: freshPreamble.instructions,
-      freshPreamble: freshPreamble.leadingInput,
-      trailingPreamble: freshPreamble.trailingInput,
+      ...replaySegmentFrame(context),
       compactionSummary: actualCompactionSummary,
-      preCompactionKeptWindow,
+      preCompactionKeptWindow: createReplaySlice(
+        latest.preCompactionEntries,
+        replayMatch.preCompactionKept.messages,
+        actualPreCompactionKeptWindow,
+      ),
       compactedWindow,
-      postCompactionTail,
+      postCompactionTail: createReplaySlice(
+        latest.postCompactionEntries,
+        contextPostCompactionTailMessages,
+        contextPostCompactionTail,
+      ),
       originalPiReplayInput: replayMatch.originalPiReplayInput,
-      replayInput: [
-        ...freshPreamble.leadingInput,
-        ...compactedWindow,
-        ...contextPostCompactionTail,
-        ...freshPreamble.trailingInput,
-      ],
+      replayInput: replayInput(),
     },
-    rewrittenPayload: {
-      ...args.payload,
-      ...conditionalProperties(Boolean(freshPreamble.instructions !== undefined), {
-        instructions: freshPreamble.instructions,
-      }),
-      input: [
-        ...freshPreamble.leadingInput,
-        ...compactedWindow,
-        ...contextPostCompactionTail,
-        ...freshPreamble.trailingInput,
-      ],
-    },
+    rewrittenPayload: rewrittenReplayPayload(context, replayInput()),
   };
 }
 

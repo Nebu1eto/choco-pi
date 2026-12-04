@@ -4,6 +4,8 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const adaptersUrl = new URL("../search-adapters.ts", import.meta.url).href;
 const legacyRouterUrl = new URL("../gemini-search.ts", import.meta.url).href;
@@ -77,17 +79,20 @@ async function runIntegrated(conversationProvider: "anthropic" | "synthetic"): P
 
 for (const provider of ["anthropic", "synthetic"] as const) {
   test(`${provider} integrated search routes through the OpenAI adapter`, async () => {
-    const output: {
-      credentialModels: string[];
-      response: {
-        provider: string;
-        adapterId: string;
-        transport: string;
-        billing: string;
-        answer: string;
-        results: Array<{ url: string }>;
-      };
-    } = JSON.parse((await runIntegrated(provider)).trim());
+    const output = decodeJson(
+      openObject({
+        credentialModels: arr(str()),
+        response: openObject({
+          provider: str(),
+          adapterId: str(),
+          transport: str(),
+          billing: str(),
+          answer: str(),
+          results: arr(openObject({ url: str() })),
+        }),
+      }),
+      (await runIntegrated(provider)).trim(),
+    );
     assert.deepEqual(output.credentialModels, ["openai-codex"]);
     assert.equal(output.response.provider, "openai");
     assert.equal(output.response.adapterId, "web-access.openai");
@@ -146,10 +151,13 @@ test("canonical Exa routing forwards negative domains as excludeDomains", async 
     child.once("close", resolve);
   });
   assert.equal(status, 0, stderr);
-  const output: {
-    requestBody: { includeDomains: string[]; excludeDomains: string[] };
-    adapterId: string;
-  } = JSON.parse(stdout.trim());
+  const output = decodeJson(
+    openObject({
+      requestBody: openObject({ includeDomains: arr(str()), excludeDomains: arr(str()) }),
+      adapterId: str(),
+    }),
+    stdout.trim(),
+  );
   assert.equal(output.adapterId, "web-access.exa");
   assert.deepEqual(output.requestBody.includeDomains, ["allowed.test"]);
   assert.deepEqual(output.requestBody.excludeDomains, ["blocked.test"]);

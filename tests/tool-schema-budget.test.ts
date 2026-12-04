@@ -1,3 +1,4 @@
+import "./helpers/hermetic-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -6,15 +7,13 @@ import {
   type ExtensionAPI,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 
 import { useProfileAgents } from "./helpers/profile-agents.ts";
 import { installAgentTools } from "../profile/extensions/session-bridge.ts";
-import {
-  isObject,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
-import { registerGoalTools } from "../packages/choco-pi-goal/src/tools.ts";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { registerGoalTools, type ToolHost } from "../packages/choco-pi-goal/src/tools.ts";
+import { CacheManager } from "../packages/choco-pi-lsp/clients/cache-manager.ts";
 import { createLensDiagnosticsTool } from "../packages/choco-pi-lsp/tools/diagnostics-report-registration.ts";
 import { createLspDiagnosticsTool } from "../packages/choco-pi-lsp/tools/lsp-diagnostics.ts";
 import {
@@ -25,19 +24,25 @@ import {
 import { createProjectReportTool } from "../packages/choco-pi-lsp/tools/project-report.ts";
 import { createSymbolSearchTool } from "../packages/choco-pi-lsp/tools/symbol-search.ts";
 import { loadExtensionFromFactory } from "../packages/choco-pi-codex/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/index.js";
+import { importModuleRecord } from "./helpers/runtime-load.ts";
 
 const DESCRIPTION_CHARACTER_LIMIT = 60 * 4;
 const PARAMETER_DESCRIPTION_CHARACTER_LIMIT = 25 * 4;
 const PROMPT_SNIPPET_WORD_LIMIT = 10;
 
-interface SchemaNode {
-  description?: string;
-  properties?: Record<string, RuntimeValue>;
-  items?: RuntimeValue;
-  anyOf?: RuntimeValue[];
-  oneOf?: RuntimeValue[];
-  allOf?: RuntimeValue[];
-}
+const JsonSchemaNode = compile(
+  obj(
+    {
+      description: opt(str()),
+      properties: opt(map(unknown())),
+      items: opt(unknown()),
+      anyOf: opt(arr(unknown())),
+      oneOf: opt(arr(unknown())),
+      allOf: opt(arr(unknown())),
+    },
+    { open: true },
+  ),
+);
 
 interface ToolMetadata {
   name: string;
@@ -46,13 +51,8 @@ interface ToolMetadata {
   parameters: RuntimeValue;
 }
 
-interface ExtensionModule {
-  default?: unknown;
-}
-
-function schemaNode(value: RuntimeValue): SchemaNode | undefined {
-  if (!isObject(value) || value === null || Array.isArray(value)) return undefined;
-  return reinterpretHostValue<SchemaNode>(value);
+function schemaNode(value: RuntimeValue) {
+  return JsonSchemaNode.check(value) ? value : undefined;
 }
 
 function parameterDescriptions(value: RuntimeValue, path = "parameters"): string[] {
@@ -77,13 +77,30 @@ function parameterDescriptions(value: RuntimeValue, path = "parameters"): string
   return failures;
 }
 
-function captureRegisteredTools(register: (pi: ExtensionAPI) => void): ToolMetadata[] {
-  const tools: ToolMetadata[] = [];
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    registerTool: (tool: ToolMetadata) => tools.push(tool),
-  });
-  register(pi);
-  return tools;
+function unusedGoalHostMethod(): never {
+  throw new Error("the schema budget test never executes goal tools");
+}
+
+const UNUSED_GOAL_HOST: ToolHost = {
+  getGoal: unusedGoalHostMethod,
+  setGoal: unusedGoalHostMethod,
+  completeGoal: unusedGoalHostMethod,
+  pauseGoalForAgent: unusedGoalHostMethod,
+  amendObjectiveForAgent: unusedGoalHostMethod,
+};
+
+async function captureRegisteredTools(
+  name: string,
+  register: (pi: ExtensionAPI) => void,
+): Promise<ToolMetadata[]> {
+  const extension = await loadExtensionFromFactory(
+    register,
+    process.cwd(),
+    createEventBus(),
+    createExtensionRuntime(),
+    `schema-budget:${name}`,
+  );
+  return [...extension.tools.values()].map((registered) => registered.definition);
 }
 
 function lspTools(): ToolMetadata[] {
@@ -95,18 +112,15 @@ function lspTools(): ToolMetadata[] {
     createReadSymbolTool(root, () => undefined),
     createReadEnclosingTool(root, () => undefined),
     createLspDiagnosticsTool(),
-    createLensDiagnosticsTool(
-      reinterpretHostValue<Parameters<typeof createLensDiagnosticsTool>[0]>({}),
-      root,
-    ),
+    createLensDiagnosticsTool(new CacheManager(), root),
   ];
 }
 
-function registeredTools(): ToolMetadata[] {
-  const sessionTools = captureRegisteredTools(installAgentTools);
-  const goalTools = captureRegisteredTools((pi) =>
-    registerGoalTools(pi, reinterpretHostValue<Parameters<typeof registerGoalTools>[1]>({})),
-  );
+async function registeredTools(): Promise<ToolMetadata[]> {
+  const sessionTools = await captureRegisteredTools("sessions", installAgentTools);
+  const goalTools = await captureRegisteredTools("goal", (pi) => {
+    registerGoalTools(pi, UNUSED_GOAL_HOST);
+  });
   return [...lspTools(), ...sessionTools, ...goalTools];
 }
 
@@ -219,24 +233,20 @@ async function loadFirstPartyTools(): Promise<Map<string, ToolMetadata[]>> {
   return toolsByPackage;
 }
 
-async function loadExtensionModule(path: string): Promise<ExtensionModule> {
-  const moduleValue: unknown = await import(path);
-  if (!isObject(moduleValue) || moduleValue === null || Array.isArray(moduleValue)) {
-    throw new Error(`Extension module ${path} did not return an object`);
-  }
-  return reinterpretHostValue<ExtensionModule>(moduleValue);
+function isExtensionFactory(value: RuntimeValue): value is ExtensionFactory {
+  return isFunction(value);
 }
 
 async function loadExtensionFactory(path: string): Promise<ExtensionFactory> {
-  const module = await loadExtensionModule(path);
+  const module = await importModuleRecord(new URL(path, import.meta.url).href);
   const factory = module.default;
-  if (!(factory instanceof Function)) throw new Error(`Extension module ${path} has no default`);
-  return reinterpretHostValue<ExtensionFactory>(factory);
+  if (!isExtensionFactory(factory)) throw new Error(`Extension module ${path} has no default`);
+  return factory;
 }
 
-test("first-party tool schemas stay within provider prompt budgets", () => {
+test("first-party tool schemas stay within provider prompt budgets", async () => {
   const failures: string[] = [];
-  for (const tool of registeredTools()) {
+  for (const tool of await registeredTools()) {
     if (tool.description.length > DESCRIPTION_CHARACTER_LIMIT) {
       failures.push(`${tool.name} description has ${tool.description.length} characters`);
     }
@@ -252,6 +262,66 @@ test("first-party tool schemas stay within provider prompt budgets", () => {
   assert.deepEqual(failures, []);
 });
 
+function snippetWordCount(tool: ToolMetadata | undefined): number {
+  return tool?.promptSnippet?.trim().split(/\s+/).filter(Boolean).length ?? 0;
+}
+
+function catalogSnippetFailures(label: string, tool: ToolMetadata): string[] {
+  const snippetWords = snippetWordCount(tool);
+  if (snippetWords === 0) return [`${label} has no promptSnippet`];
+  if (snippetWords > PROMPT_SNIPPET_WORD_LIMIT) {
+    return [`${label} promptSnippet has ${snippetWords} words`];
+  }
+  return [];
+}
+
+function packageTool(
+  toolsByPackage: Map<string, ToolMetadata[]>,
+  packageName: string,
+  toolName: string,
+): ToolMetadata | undefined {
+  return toolsByPackage.get(packageName)?.find((tool) => tool.name === toolName);
+}
+
+function assertShellStartForbidsPolling(toolsByPackage: Map<string, ToolMetadata[]>): void {
+  const description = packageTool(toolsByPackage, "shells", "shell_start")?.description ?? "";
+  assert.match(description, /Exit is delivered as a shell-completion notification/);
+  assert.match(description, /do not poll/i);
+}
+
+function assertAgentTypeCatalog(agentDescription: string): void {
+  assert.match(agentDescription, /Available types:\n/);
+  const typeLines = agentDescription
+    .split("\n")
+    .filter((line) => line.startsWith("- "))
+    .map((line) => /^- ([a-z-]+): model \S+, thinking \S+, definition \S+$/.exec(line)?.[1]);
+  assert.deepEqual(
+    typeLines,
+    ["explore", "general", "handoff", "implementer", "planner", "reviewer", "verifier"],
+    "each type is one `- name: model X, thinking Y, definition <path>` line",
+  );
+}
+
+function assertAgentBackgroundParameters(agent: ToolMetadata | undefined): void {
+  const agentParameters = schemaNode(agent?.parameters);
+  const runInBackground = schemaNode(agentParameters?.properties?.run_in_background);
+  const schedule = schemaNode(agentParameters?.properties?.schedule);
+  assert.equal(
+    runInBackground?.description,
+    "Default true: return an ID and notify on completion. false blocks until the agent finishes; use it only when the user asks. Applies unless the agent definition pins it.",
+  );
+  assert.match(schedule?.description ?? "", /refused with run_in_background:false/);
+  assert.match(schedule?.description ?? "", /incompatible with inherit_context\/resume/);
+}
+
+function assertAgentToolCatalog(toolsByPackage: Map<string, ToolMetadata[]>): void {
+  const agent = packageTool(toolsByPackage, "subagents", "Agent");
+  assertAgentTypeCatalog(agent?.description ?? "");
+  const agentSnippetWords = snippetWordCount(agent);
+  assert.ok(agentSnippetWords > 0 && agentSnippetWords <= PROMPT_SNIPPET_WORD_LIMIT);
+  assertAgentBackgroundParameters(agent);
+}
+
 test("every first-party package tool has a bounded catalog snippet", async (t) => {
   await useProfileAgents(t);
   const toolsByPackage = await loadFirstPartyTools();
@@ -264,42 +334,10 @@ test("every first-party package tool has a bounded catalog snippet", async (t) =
       `${packageName} tool inventory changed`,
     );
     for (const tool of tools) {
-      const snippetWords = tool.promptSnippet?.trim().split(/\s+/).filter(Boolean).length ?? 0;
-      if (snippetWords === 0) failures.push(`${packageName}.${tool.name} has no promptSnippet`);
-      if (snippetWords > PROMPT_SNIPPET_WORD_LIMIT) {
-        failures.push(`${packageName}.${tool.name} promptSnippet has ${snippetWords} words`);
-      }
+      failures.push(...catalogSnippetFailures(`${packageName}.${tool.name}`, tool));
     }
   }
-  const shellStart = toolsByPackage.get("shells")?.find((tool) => tool.name === "shell_start");
-  assert.match(
-    shellStart?.description ?? "",
-    /Exit is delivered as a shell-completion notification/,
-  );
-  assert.match(shellStart?.description ?? "", /do not poll/i);
-
-  const agent = toolsByPackage.get("subagents")?.find((tool) => tool.name === "Agent");
-  const agentDescription = agent?.description ?? "";
-  assert.match(agentDescription, /Available types:\n/);
-  const typeLines = agentDescription
-    .split("\n")
-    .filter((line) => line.startsWith("- "))
-    .map((line) => /^- ([a-z-]+): model \S+, thinking \S+, definition \S+$/.exec(line)?.[1]);
-  assert.deepEqual(
-    typeLines,
-    ["explore", "general", "handoff", "implementer", "planner", "reviewer", "verifier"],
-    "each type is one `- name: model X, thinking Y, definition <path>` line",
-  );
-  const agentSnippetWords = agent?.promptSnippet?.trim().split(/\s+/).filter(Boolean).length ?? 0;
-  assert.ok(agentSnippetWords > 0 && agentSnippetWords <= PROMPT_SNIPPET_WORD_LIMIT);
-  const agentParameters = schemaNode(agent?.parameters);
-  const runInBackground = schemaNode(agentParameters?.properties?.run_in_background);
-  const schedule = schemaNode(agentParameters?.properties?.schedule);
-  assert.equal(
-    runInBackground?.description,
-    "Default true: return an ID and notify on completion. false blocks until the agent finishes; use it only when the user asks. Applies unless the agent definition pins it.",
-  );
-  assert.match(schedule?.description ?? "", /refused with run_in_background:false/);
-  assert.match(schedule?.description ?? "", /incompatible with inherit_context\/resume/);
+  assertShellStartForbidsPolling(toolsByPackage);
+  assertAgentToolCatalog(toolsByPackage);
   assert.deepEqual(failures, []);
 });

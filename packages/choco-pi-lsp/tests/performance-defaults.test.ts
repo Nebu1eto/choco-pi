@@ -36,11 +36,13 @@ test("explicit warmFiles opt in independently of automatic language warmup", asy
   const result = await runLanguageServerPrewarm({
     warmFiles: ["src/index.ts"],
     automaticWarmupEnabled: false,
-    warmConfiguredFiles: async (files) => {
+    warmConfiguredFiles: (files) => {
       calls.push(`configured:${files.join(",")}`);
+      return Promise.resolve();
     },
-    warmDominantLanguage: async () => {
+    warmDominantLanguage: () => {
       calls.push("automatic");
+      return Promise.resolve();
     },
   });
 
@@ -53,11 +55,13 @@ test("disabled automatic warmup does not warm a dominant language without warmFi
   const result = await runLanguageServerPrewarm({
     warmFiles: [],
     automaticWarmupEnabled: false,
-    warmConfiguredFiles: async () => {
+    warmConfiguredFiles: () => {
       calls.push("configured");
+      return Promise.resolve();
     },
-    warmDominantLanguage: async () => {
+    warmDominantLanguage: () => {
       calls.push("automatic");
+      return Promise.resolve();
     },
   });
 

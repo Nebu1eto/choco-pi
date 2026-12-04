@@ -1,45 +1,48 @@
 import { awkDataFileOperand, sedReadPath } from "./command-operands.ts";
 
+const PASSTHROUGH_FORMATTERS = new Set([
+  "wc",
+  "tr",
+  "cut",
+  "sort",
+  "uniq",
+  "tee",
+  "column",
+  "yes",
+  "printf",
+]);
+
+const FORMATTER_CHECKS = new Map<string, (tokens: string[]) => boolean>([
+  ["xargs", (tokens) => !isMutatingXargsCommand(tokens)],
+  ["awk", (tokens) => awkDataFileOperand(tokens.slice(1)) === undefined],
+  ["head", isSmallHeadCommand],
+  ["tail", isSmallTailCommand],
+  ["sed", (tokens) => sedReadPath(tokens.slice(1)) === undefined],
+]);
+
 export function isSmallFormattingCommand(tokens: string[]): boolean {
   if (tokens.length === 0) return false;
   const command = tokens[0]!;
-  if (
-    command === "wc" ||
-    command === "tr" ||
-    command === "cut" ||
-    command === "sort" ||
-    command === "uniq" ||
-    command === "tee" ||
-    command === "column" ||
-    command === "yes" ||
-    command === "printf"
-  ) {
-    return true;
-  }
-  if (command === "xargs") return !isMutatingXargsCommand(tokens);
-  if (command === "awk") return awkDataFileOperand(tokens.slice(1)) === undefined;
-  if (command === "head") {
-    if (tokens.length === 1) return true;
-    if (tokens.length === 2) return tokens[1]!.startsWith("-");
-    if (
-      tokens.length === 3 &&
-      (tokens[1] === "-n" || tokens[1] === "-c") &&
-      /^[0-9]+$/.test(tokens[2]!)
-    )
-      return true;
-    return false;
-  }
-  if (command === "tail") {
-    if (tokens.length === 1) return true;
-    if (tokens.length === 2) return tokens[1]!.startsWith("-");
-    if (tokens.length === 3 && (tokens[1] === "-n" || tokens[1] === "-c")) {
-      const value = tokens[2]!.startsWith("+") ? tokens[2]!.slice(1) : tokens[2]!;
-      return value.length > 0 && /^[0-9]+$/.test(value);
-    }
-    return false;
-  }
-  if (command === "sed") return sedReadPath(tokens.slice(1)) === undefined;
-  return false;
+  if (PASSTHROUGH_FORMATTERS.has(command)) return true;
+  return FORMATTER_CHECKS.get(command)?.(tokens) === true;
+}
+
+function isCountFlag(token: string | undefined): boolean {
+  return token === "-n" || token === "-c";
+}
+
+function isSmallHeadCommand(tokens: string[]): boolean {
+  if (tokens.length === 1) return true;
+  if (tokens.length === 2) return tokens[1]!.startsWith("-");
+  return tokens.length === 3 && isCountFlag(tokens[1]) && /^[0-9]+$/.test(tokens[2]!);
+}
+
+function isSmallTailCommand(tokens: string[]): boolean {
+  if (tokens.length === 1) return true;
+  if (tokens.length === 2) return tokens[1]!.startsWith("-");
+  if (tokens.length !== 3 || !isCountFlag(tokens[1])) return false;
+  const value = tokens[2]!.startsWith("+") ? tokens[2]!.slice(1) : tokens[2]!;
+  return value.length > 0 && /^[0-9]+$/.test(value);
 }
 
 function isMutatingXargsCommand(tokens: string[]): boolean {

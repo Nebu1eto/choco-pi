@@ -58,7 +58,9 @@ export function registerApplyPatchDisplay(
       broker = undefined;
     },
   };
-  pi.on("session_shutdown", () => registration.dispose());
+  pi.on("session_shutdown", () => {
+    registration.dispose();
+  });
   pi.events.emit(APPLY_PATCH_DISPLAY_REQUEST_CHANNEL, {
     protocol: APPLY_PATCH_DISPLAY_PROTOCOL,
   });

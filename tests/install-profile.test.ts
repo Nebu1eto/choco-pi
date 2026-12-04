@@ -27,6 +27,15 @@ import {
 } from "@earendil-works/pi-schema";
 import { deriveBackgroundLanes } from "../packages/choco-pi-compaction/src/background/settings.ts";
 import {
+  readChocoPiSectionResult,
+  readTopLevelAgentSetting,
+} from "@choco-pi/shared/agent-settings";
+import {
+  primeCodexConversionConfig,
+  readCodexConversionConfig,
+  takeCodexConversionConfigWarnings,
+} from "../packages/choco-pi-codex/src/adapter/activation/config-store.ts";
+import {
   buildGlobalSettings,
   DEFAULT_PROFILE_MODEL_THINKING_LEVELS,
   DEFAULT_PROFILE_EXTENSIONS,
@@ -34,12 +43,27 @@ import {
   installProfile,
   MIGRATED_SIDECARS,
   PROFILE_LINKS,
-  PROFILE_SEEDS,
   RETIRED_PROFILE_FILES,
 } from "../scripts/install-profile.ts";
 import { profileMarkerPath, readProfileMarker } from "../profile/extensions/lib/profile-marker.ts";
+import { jsonObjectOf } from "@choco-pi/shared/json";
+import { assertStringArray, parseJsonRecord, readJsonRecord } from "./helpers/runtime-load.ts";
+import { runWhileSettingsLocked } from "./helpers/settings-lock-contention.ts";
 
 const CodexConfigSchema = obj({ openai: obj({ fast: bool() }, { open: true }) }, { open: true });
+const isCodexConfig = compile(CodexConfigSchema).check;
+const isBackgroundLanes = compile(
+  obj(
+    {
+      enabled: opt(bool()),
+      text: opt(bool()),
+      codexNative: opt(bool()),
+      anthropicNative: opt(bool()),
+    },
+    { open: true },
+  ),
+).check;
+const LEGACY_SEED_FILES = ["choco-pi-codex.json", "choco-pi-ui.json"];
 
 function parseJson<T extends JsonSchema>(contents: string, schema: T): Static<T> {
   const parsed: unknown = JSON.parse(contents);
@@ -48,6 +72,29 @@ function parseJson<T extends JsonSchema>(contents: string, schema: T): Static<T>
 }
 
 const SidecarSchema = map(unknown());
+
+async function sectionValue(agentDir: string, section: string) {
+  const read = await readChocoPiSectionResult(agentDir, section);
+  if (read.kind === "invalid") assert.fail(read.diagnostic);
+  return read.kind === "ok" ? read.value : undefined;
+}
+
+async function backgroundSection(agentDir: string) {
+  const section = await sectionValue(agentDir, "backgroundCompaction");
+  assert.ok(isBackgroundLanes(section), "the sidecar moved into its section");
+  return section;
+}
+
+async function codexSection(agentDir: string) {
+  const section = await sectionValue(agentDir, "codex");
+  assert.ok(isCodexConfig(section), "the codex section holds a codex config");
+  return section;
+}
+
+async function assertUiSeeded(agentDir: string): Promise<void> {
+  const bundled: unknown = await readJsonRecord(path.resolve("profile/zentui.json"));
+  assert.deepEqual(await sectionValue(agentDir, "ui"), bundled);
+}
 
 const BUNDLED_PACKAGES = [
   "choco-pi-web-search",
@@ -213,24 +260,21 @@ test("profile installer links tracked config and is idempotent", async (context)
   await seedProfileSettings(agentDir, { modelThinkingLevels: thinking });
 
   await installProfile({ root: process.cwd(), agentDir });
+  const settingsText = await readFile(path.join(agentDir, "settings.json"), "utf8");
   await installProfile({ root: process.cwd(), agentDir });
 
-  assert.ok((await lstat(path.join(agentDir, "choco-pi-ui.json"))).isFile());
-  assert.equal(
-    await readFile(path.join(agentDir, "choco-pi-ui.json"), "utf8"),
-    await readFile(path.resolve("profile/zentui.json"), "utf8"),
-  );
-  assert.ok((await lstat(path.join(agentDir, "choco-pi-codex.json"))).isFile());
-  const codexConfig = parseJson(
-    await readFile(path.join(agentDir, "choco-pi-codex.json"), "utf8"),
-    CodexConfigSchema,
-  );
+  assert.equal(await readFile(path.join(agentDir, "settings.json"), "utf8"), settingsText);
+  for (const legacy of LEGACY_SEED_FILES) {
+    await assert.rejects(lstat(path.join(agentDir, legacy)), { code: "ENOENT" }, legacy);
+  }
+  await assertUiSeeded(agentDir);
+  const codexConfig = await codexSection(agentDir);
   const sourceCodexConfig = parseJson(
     await readFile(path.resolve("profile/choco-pi-codex.json"), "utf8"),
     CodexConfigSchema,
   );
   assert.equal(codexConfig.openai.fast, sourceCodexConfig.openai.fast);
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, BUNDLED_PACKAGES);
   assert.deepEqual(settings.extensions, [
     path.resolve("profile/extensions"),
@@ -240,7 +284,9 @@ test("profile installer links tracked config and is idempotent", async (context)
     ...DEFAULT_PROFILE_MODEL_THINKING_LEVELS,
     ...thinking,
   });
-  assert.equal(settings.modelThinkingLevels["anthropic/claude-opus-5-5"], "medium");
+  const thinkingLevels = jsonObjectOf(settings.modelThinkingLevels);
+  assert.ok(thinkingLevels);
+  assert.equal(thinkingLevels["anthropic/claude-opus-5-5"], "medium");
 });
 
 test("without project settings, global settings supply the profile and lose superseded packages", async (context) => {
@@ -252,7 +298,7 @@ test("without project settings, global settings supply the profile and lose supe
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, [...BUNDLED_PACKAGES, "npm:user-package@2.0.0"]);
 });
 
@@ -292,7 +338,7 @@ test("a reinstall from before the offer record adds packages bundled since, in d
 
   const result = await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, [...BUNDLED_PACKAGES, "npm:user-package@2.0.0"]);
   assert.deepEqual(result.addedPackages, [GOOGLE_PACKAGE]);
 });
@@ -307,7 +353,7 @@ test("a reinstall keeps out a bundled package the user removed before the offer 
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(
     settings.packages,
     BUNDLED_PACKAGES.filter((spec) => spec !== mcp),
@@ -326,7 +372,7 @@ test("a reinstall keeps out a recorded bundled package the user removed", async 
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, remaining);
 });
 
@@ -352,7 +398,7 @@ test("a clean machine with no settings at all bootstraps the bundled profile", a
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, BUNDLED_PACKAGES);
   assert.deepEqual(settings.extensions, [
     path.resolve("profile/extensions"),
@@ -373,12 +419,13 @@ test("global settings with only user packages bootstrap the profile and keep the
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.packages, [...BUNDLED_PACKAGES, "npm:user-package@2.0.0"]);
   assert.deepEqual(settings.extensions, [
     path.resolve("profile/extensions"),
     ...DEFAULT_PROFILE_EXTENSIONS,
   ]);
+  await assertUiSeeded(agentDir);
 });
 
 test("a reinstall disables Pi's built-in tool-search, which choco-pi's tool_search replaces", async (context) => {
@@ -396,7 +443,7 @@ test("a reinstall disables Pi's built-in tool-search, which choco-pi's tool_sear
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.extensions, [
     path.resolve("profile/extensions"),
     "+builtin:llama.cpp",
@@ -474,12 +521,79 @@ test("reinstalling keeps exactly one copy of the built-in extension policy", asy
   await installProfile({ root, agentDir });
   await installProfile({ root, agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.extensions, [
     path.join(root, "profile", "extensions"),
     "-builtin:codemode",
   ]);
   assert.equal(settings.deviceId, "d-1");
+});
+
+const INSTALL_PROFILE_MODULE = new URL("../scripts/install-profile.ts", import.meta.url);
+const SECTION_SEED_WRITER = new URL("./helpers/section-seed-writer.ts", import.meta.url);
+const EXTERNAL_PACKAGE = "npm:@example/external-pi-package@1.0.0";
+
+test("packages Pi adds under the lock while the installer waits survive the install", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-lock-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  await seedProfileSettings(agentDir);
+  const settingsPath = path.join(agentDir, "settings.json");
+  await runWhileSettingsLocked(
+    agentDir,
+    {
+      module: INSTALL_PROFILE_MODULE,
+      exportName: "installProfile",
+      args: [{ root: process.cwd(), agentDir }],
+    },
+    async () => {
+      const current = parseJson(await readFile(settingsPath, "utf8"), SidecarSchema);
+      const packages = [...BUNDLED_PACKAGES, EXTERNAL_PACKAGE];
+      await writeFile(
+        settingsPath,
+        `${JSON.stringify({ ...current, packages, theme: "written-by-pi" })}\n`,
+      );
+    },
+  );
+
+  assert.equal(await readTopLevelAgentSetting(agentDir, "theme"), "written-by-pi");
+  const packages = await readTopLevelAgentSetting(agentDir, "packages");
+  assertStringArray(packages);
+  assert.ok(packages.includes(EXTERNAL_PACKAGE), "the package Pi added is kept");
+  for (const bundled of BUNDLED_PACKAGES) assert.ok(packages.includes(bundled), bundled);
+  assert.deepEqual(await readTopLevelAgentSetting(agentDir, "extensions"), [
+    path.resolve("profile/extensions"),
+    ...DEFAULT_PROFILE_EXTENSIONS,
+  ]);
+});
+
+test("a user file that replaces a legacy config link while setup waits for the lock survives", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-race-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  await seedProfileSettings(agentDir);
+  const legacyLink = path.join(agentDir, "choco-pi-ui.json");
+  await symlink(path.resolve("profile/zentui.json"), legacyLink);
+  const userConfig = '{"components":{"footer":{"enabled":false}}}\n';
+
+  const result = await runWhileSettingsLocked(
+    agentDir,
+    {
+      module: SECTION_SEED_WRITER,
+      exportName: "seedProfileSection",
+      args: [process.cwd(), agentDir, "ui"],
+    },
+    async () => {
+      await rm(legacyLink);
+      await writeFile(legacyLink, userConfig);
+    },
+  );
+
+  assert.equal(await readFile(legacyLink, "utf8"), userConfig, "the user's file is not deleted");
+  const outcome = jsonObjectOf(result);
+  assert.ok(outcome);
+  assert.equal(outcome.action, "seeded");
+  assert.deepEqual(outcome.warnings, [
+    `${legacyLink} changed while setup ran, so it was left in place`,
+  ]);
 });
 
 test("profile installer preserves enabled and disabled fast preferences", async (context) => {
@@ -498,59 +612,130 @@ test("profile installer preserves enabled and disabled fast preferences", async 
 
     const firstInstall = await installProfile({ root, agentDir });
     const secondInstall = await installProfile({ root, agentDir });
-    const installedConfig = path.join(agentDir, "choco-pi-codex.json");
 
-    assert.ok((await lstat(installedConfig)).isFile());
+    await assert.rejects(lstat(path.join(agentDir, "choco-pi-codex.json")), { code: "ENOENT" });
     assert.ok(firstInstall.links.every(({ action }) => action === "linked"));
     assert.ok(secondInstall.links.every(({ action }) => action === "unchanged"));
     assert.ok(firstInstall.seeds.every(({ action }) => action === "seeded"));
     assert.ok(secondInstall.seeds.every(({ action }) => action === "unchanged"));
-    assert.equal(
-      parseJson(await readFile(installedConfig, "utf8"), CodexConfigSchema).openai.fast,
-      fast,
-    );
+    assert.equal((await codexSection(agentDir)).openai.fast, fast);
   }
 });
 
-test("profile installer preserves user-modified seeded configs without --backup", async (context) => {
+test("legacy config files are left for each package's own migration and not seeded", async (context) => {
   const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-preserve-"));
   context.after(() => rm(agentDir, { recursive: true, force: true }));
   await seedProfileSettings(agentDir);
-
-  const first = await installProfile({ root: process.cwd(), agentDir });
-  assert.ok(first.seeds.every(({ action }) => action === "seeded"));
-
   const codexPath = path.join(agentDir, "choco-pi-codex.json");
-  const uiPath = path.join(agentDir, "choco-pi-ui.json");
+  const uiPath = path.join(agentDir, "zentui.json");
   const customCodex = JSON.stringify({ openai: { fast: false } }, null, 2) + "\n";
   const customUi = JSON.stringify({ theme: "custom" }, null, 2) + "\n";
   await writeFile(codexPath, customCodex, { encoding: "utf8", mode: 0o600 });
   await writeFile(uiPath, customUi, "utf8");
 
-  const second = await installProfile({ root: process.cwd(), agentDir });
-  assert.ok(second.seeds.every(({ action }) => action === "unchanged"));
-  assert.equal(await readFile(codexPath, "utf8"), customCodex);
-  assert.equal(await readFile(uiPath, "utf8"), customUi);
+  for (let run = 0; run < 2; run++) {
+    const result = await installProfile({ root: process.cwd(), agentDir });
+    assert.ok(result.seeds.every(({ action }) => action === "deferred"));
+    assert.equal(await readFile(codexPath, "utf8"), customCodex);
+    assert.equal(await readFile(uiPath, "utf8"), customUi);
+    assert.equal(await readTopLevelAgentSetting(agentDir, "chocoPi"), undefined);
+  }
 });
 
-test("profile installer detaches checkout symlinks for seeded configs into regular files", async (context) => {
+test("an existing section is never overwritten and every other setting survives seeding", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-section-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  const codex = { openai: { fast: false }, custom: [1, null, "x"] };
+  const advisor = { enabled: false };
+  await writeFile(
+    path.join(agentDir, "settings.json"),
+    `${JSON.stringify({
+      packages: BUNDLED_PACKAGES,
+      extensions: [path.resolve("profile/extensions"), "-builtin:codemode"],
+      userPreference: { nested: [true] },
+      chocoPi: { codex, advisor },
+    })}\n`,
+    "utf8",
+  );
+
+  const first = await installProfile({ root: process.cwd(), agentDir });
+  const settingsText = await readFile(path.join(agentDir, "settings.json"), "utf8");
+  const second = await installProfile({ root: process.cwd(), agentDir });
+
+  assert.deepEqual(
+    first.seeds.map(({ action }) => action),
+    ["unchanged", "seeded"],
+  );
+  assert.ok(second.seeds.every(({ action }) => action === "unchanged"));
+  assert.equal(await readFile(path.join(agentDir, "settings.json"), "utf8"), settingsText);
+  assert.deepEqual(await sectionValue(agentDir, "codex"), codex);
+  assert.deepEqual(await sectionValue(agentDir, "advisor"), advisor);
+  await assertUiSeeded(agentDir);
+  assert.deepEqual(await readTopLevelAgentSetting(agentDir, "userPreference"), {
+    nested: [true],
+  });
+});
+
+test("a migrated legacy file without its section is treated as the user's choice", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-migrated-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  await seedProfileSettings(agentDir);
+  await writeFile(path.join(agentDir, "choco-pi-codex.json.migrated"), "{}\n", "utf8");
+  await writeFile(path.join(agentDir, "zentui.json.migrated"), "{}\n", "utf8");
+
+  for (let run = 0; run < 2; run++) {
+    const result = await installProfile({ root: process.cwd(), agentDir });
+    assert.ok(result.seeds.every(({ action }) => action === "unchanged"));
+    assert.equal(await readTopLevelAgentSetting(agentDir, "chocoPi"), undefined);
+    for (const legacy of [...LEGACY_SEED_FILES, "zentui.json"]) {
+      await assert.rejects(lstat(path.join(agentDir, legacy)), { code: "ENOENT" }, legacy);
+    }
+  }
+});
+
+test("codex reads the seeded section as its global settings without warnings", async (context) => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-codex-"));
+  context.after(() => rm(agentDir, { recursive: true, force: true }));
+  await seedProfileSettings(agentDir);
+  await installProfile({ root: process.cwd(), agentDir });
+
+  await primeCodexConversionConfig(agentDir);
+
+  assert.deepEqual(takeCodexConversionConfigWarnings(), []);
+  const bundled = parseJson(
+    await readFile(path.resolve("profile/choco-pi-codex.json"), "utf8"),
+    obj(
+      {
+        openai: obj({ fast: bool() }, { open: true }),
+        compaction: obj({ responsesCompaction: bool() }, { open: true }),
+      },
+      { open: true },
+    ),
+  );
+  const config = readCodexConversionConfig(agentDir);
+  assert.equal(config.openai.fast, bundled.openai.fast);
+  assert.equal(config.compaction.responsesCompaction, bundled.compaction.responsesCompaction);
+});
+
+test("checkout symlinks for seeded configs give way to the seeded sections", async (context) => {
   const agentDir = await mkdtemp(path.join(tmpdir(), "choco-pi-profile-seed-detach-"));
   context.after(() => rm(agentDir, { recursive: true, force: true }));
   await seedProfileSettings(agentDir);
-  for (const [sourceRelative, targetRelative] of PROFILE_SEEDS) {
+  const links = [
+    ["profile/choco-pi-codex.json", "choco-pi-codex.json"],
+    ["profile/zentui.json", "choco-pi-ui.json"],
+  ] as const;
+  for (const [sourceRelative, targetRelative] of links) {
     await symlink(path.resolve(sourceRelative), path.join(agentDir, targetRelative));
   }
 
   const upgraded = await installProfile({ root: process.cwd(), agentDir });
   assert.ok(upgraded.seeds.every(({ action }) => action === "seeded"));
-  for (const [sourceRelative, targetRelative] of PROFILE_SEEDS) {
-    const target = path.join(agentDir, targetRelative);
-    assert.ok((await lstat(target)).isFile(), `${targetRelative} should be materialized`);
-    assert.equal(
-      await readFile(target, "utf8"),
-      await readFile(path.resolve(sourceRelative), "utf8"),
-    );
+  for (const legacy of LEGACY_SEED_FILES) {
+    await assert.rejects(lstat(path.join(agentDir, legacy)), { code: "ENOENT" }, legacy);
   }
+  await assertUiSeeded(agentDir);
+  await codexSection(agentDir);
 });
 
 test("profile installer preserves a foreign symlink for a seeded config", async (context) => {
@@ -565,9 +750,10 @@ test("profile installer preserves a foreign symlink for a seeded config", async 
   await symlink(dotfilesCodex, target);
 
   const result = await installProfile({ root: process.cwd(), agentDir });
-  const codexSeed = result.seeds.find((entry) => entry.target === target);
-  assert.equal(codexSeed?.action, "unchanged");
+  const codexSeed = result.seeds.find((entry) => entry.target.endsWith("chocoPi.codex"));
+  assert.equal(codexSeed?.action, "deferred");
   assert.equal(await readlink(target), dotfilesCodex);
+  assert.equal(await sectionValue(agentDir, "codex"), undefined);
 });
 
 test("profile installer preserves a conflicting file unless backup is explicit", async (context) => {
@@ -641,12 +827,10 @@ test("installing the profile drops another checkout's resource directories", () 
 
 test("every bundled fork declares the packages it supersedes", async () => {
   for (const name of await readdir("packages")) {
-    const manifest = JSON.parse(
-      await readFile(path.resolve("packages", name, "package.json"), "utf8"),
-    );
+    const manifest = await readJsonRecord(path.resolve("packages", name, "package.json"));
     if (manifest.pi === undefined) continue;
     assert.ok(
-      Array.isArray(manifest.chocoPi?.supersedes),
+      Array.isArray(jsonObjectOf(manifest.chocoPi)?.supersedes),
       `${name} must declare chocoPi.supersedes (use [] when it replaces nothing)`,
     );
   }
@@ -729,22 +913,24 @@ test("install migrates the background sidecar lanes and keeps the master switch"
 
   const first = await installProfile({ root, agentDir });
   assert.deepEqual(first.migrations, [{ target: sidecarPath, action: "migrated" }]);
-  assert.deepEqual(parseJson(await readFile(sidecarPath, "utf8"), SidecarSchema), {
+  assert.deepEqual(await backgroundSection(agentDir), {
     enabled: true,
     text: true,
     codexNative: true,
     anthropicNative: true,
   });
-  assert.equal((await lstat(sidecarPath)).mode & 0o777, 0o600);
+  await assert.rejects(lstat(sidecarPath), { code: "ENOENT" });
+  assert.equal(await readFile(`${sidecarPath}.migrated`, "utf8"), `${LEGACY_SIDECAR}\n`);
 
   const second = await installProfile({ root, agentDir });
-  assert.deepEqual(second.migrations, [{ target: sidecarPath, action: "unchanged" }]);
+  assert.deepEqual(second.migrations, [{ target: sidecarPath, action: "absent" }]);
+  await assert.rejects(lstat(sidecarPath), { code: "ENOENT" });
 });
 
 test("install derives the sidecar lanes from every vendor mode combination", async (context) => {
   for (const openaiServerSide of [true, false]) {
     for (const anthropicServerSide of [true, false]) {
-      const { root, agentDir, sidecarPath } = await sidecarFixture(context, {
+      const { root, agentDir } = await sidecarFixture(context, {
         sidecar: JSON.stringify({ enabled: false, text: false, maxQueued: 7 }),
         responsesCompaction: openaiServerSide,
         compactionAnthropic: anthropicServerSide ? "server-side" : "choco-pi",
@@ -756,7 +942,7 @@ test("install derives the sidecar lanes from every vendor mode combination", asy
         openaiServerSide,
         anthropicServerSide,
       });
-      assert.deepEqual(parseJson(await readFile(sidecarPath, "utf8"), SidecarSchema), {
+      assert.deepEqual(await backgroundSection(agentDir), {
         enabled: false,
         maxQueued: 7,
         ...lanes,
@@ -768,7 +954,7 @@ test("install derives the sidecar lanes from every vendor mode combination", asy
 });
 
 test("choco-pi Anthropic compaction turns the anthropic-native lane off", async (context) => {
-  const { root, agentDir, sidecarPath } = await sidecarFixture(context, {
+  const { root, agentDir } = await sidecarFixture(context, {
     sidecar: LEGACY_SIDECAR,
     responsesCompaction: true,
     compactionAnthropic: "choco-pi",
@@ -776,7 +962,7 @@ test("choco-pi Anthropic compaction turns the anthropic-native lane off", async 
 
   await installProfile({ root, agentDir });
 
-  const sidecar = parseJson(await readFile(sidecarPath, "utf8"), SidecarSchema);
+  const sidecar = await backgroundSection(agentDir);
   assert.equal(sidecar.anthropicNative, false);
   assert.equal(sidecar.enabled, true);
   const settings = parseJson(
@@ -788,14 +974,14 @@ test("choco-pi Anthropic compaction turns the anthropic-native lane off", async 
 
 test("disabled responses compaction turns the codex-native lane off", async (context) => {
   for (const responsesCompaction of [false, undefined]) {
-    const { root, agentDir, sidecarPath } = await sidecarFixture(context, {
+    const { root, agentDir } = await sidecarFixture(context, {
       sidecar: LEGACY_SIDECAR,
       responsesCompaction,
     });
 
     await installProfile({ root, agentDir });
 
-    const sidecar = parseJson(await readFile(sidecarPath, "utf8"), SidecarSchema);
+    const sidecar = await backgroundSection(agentDir);
     assert.equal(sidecar.codexNative, false);
     assert.equal(sidecar.anthropicNative, true);
   }
@@ -834,13 +1020,25 @@ test("an unreadable codex config skips the sidecar migration with a warning", as
   const { root, agentDir, sidecarPath } = await sidecarFixture(context, {
     sidecar: LEGACY_SIDECAR,
   });
-  await writeFile(path.join(root, "profile", "choco-pi-codex.json"), "{ not json", "utf8");
+  await writeFile(path.join(agentDir, "choco-pi-codex.json"), "{ not json", "utf8");
 
   const result = await installProfile({ root, agentDir });
 
   assert.deepEqual(result.migrations, [{ target: sidecarPath, action: "skipped" }]);
   assert.equal(await readFile(sidecarPath, "utf8"), LEGACY_SIDECAR);
   assert.ok(result.warnings.some((warning) => warning.includes("choco-pi-codex.json")));
+  assert.equal(await readFile(path.join(agentDir, "choco-pi-codex.json"), "utf8"), "{ not json");
+});
+
+test("an invalid bundled seed document stops the install before anything is written", async (context) => {
+  const { root, agentDir } = await sidecarFixture(context, {});
+  await writeFile(path.join(root, "profile", "zentui.json"), "[]\n", "utf8");
+
+  await assert.rejects(
+    installProfile({ root, agentDir }),
+    /zentui\.json is not a valid chocoPi\.ui/,
+  );
+  assert.deepEqual(await readdir(agentDir), ["extensions"]);
 });
 
 test("install removes a stale context-cap.json link and reports it once", async (context) => {
@@ -1012,7 +1210,7 @@ test("another checkout's profile directory is dropped only with choco-pi checkou
 
   await installProfile({ root: process.cwd(), agentDir });
 
-  const settings = JSON.parse(await readFile(path.join(agentDir, "settings.json"), "utf8"));
+  const settings = await readJsonRecord(path.join(agentDir, "settings.json"));
   assert.deepEqual(settings.skills, [path.resolve("profile/skills"), userSkills]);
   assert.deepEqual(settings.prompts, [path.resolve("profile/prompts")]);
   assert.deepEqual(settings.extensions, [
@@ -1079,13 +1277,15 @@ test("an old-layout install upgrades in place without --backup and is idempotent
   assert.ok(first.links.every(({ action }) => action === "linked"));
   const settingsPath = path.join(agentDir, "settings.json");
   const settingsText = await readFile(settingsPath, "utf8");
-  const settings = JSON.parse(settingsText);
+  const settings = parseJsonRecord(settingsText);
   const expectedPackages = DEFAULT_PROFILE_PACKAGES.map((spec) => path.resolve(root, spec));
   assert.deepEqual(settings.packages, [...expectedPackages, ...userPackages]);
-  assert.ok(settings.packages.includes(path.join(root, "packages", "choco-pi-web-search")));
-  assert.ok(!settings.packages.some((spec: string) => spec.includes("choco-pi-web-access")));
-  assert.ok(!settings.packages.some((spec: string) => spec.includes("choco-pi-acp")));
-  assert.ok(!settings.packages.some((spec: string) => spec.includes(`${path.sep}.pi${path.sep}`)));
+  const packages = settings.packages;
+  assertStringArray(packages);
+  assert.ok(packages.includes(path.join(root, "packages", "choco-pi-web-search")));
+  assert.ok(!packages.some((spec) => spec.includes("choco-pi-web-access")));
+  assert.ok(!packages.some((spec) => spec.includes("choco-pi-acp")));
+  assert.ok(!packages.some((spec) => spec.includes(`${path.sep}.pi${path.sep}`)));
   assert.deepEqual(settings.extensions, [
     path.join(root, "profile", "extensions"),
     "+builtin:llama.cpp",
@@ -1161,9 +1361,11 @@ test("the CLI installs when its path runs through a symlinked directory", async 
     { cwd: directory, env: environment },
   );
   assert.match(stdout, /^updated: .*settings\.json$/m);
+  assert.match(stdout, /^seeded: .*settings\.json -> chocoPi\.ui$/m);
   assert.ok((await lstat(path.join(agentDir, "settings.json"))).isFile());
   assert.ok((await lstat(path.join(agentDir, "SYSTEM.md"))).isSymbolicLink());
-  assert.ok((await lstat(path.join(agentDir, "choco-pi-ui.json"))).isFile());
+  await assert.rejects(lstat(path.join(agentDir, "choco-pi-ui.json")), { code: "ENOENT" });
+  await assertUiSeeded(agentDir);
 });
 
 test("upgrading removes superseded bundled package paths from local and foreign checkouts", async (context) => {
@@ -1188,11 +1390,13 @@ test("upgrading removes superseded bundled package paths from local and foreign 
     "utf8",
   );
   await installProfile({ root, agentDir });
-  const settings = JSON.parse(await readFile(settingsPath, "utf8"));
-  assert.ok(settings.packages.includes(path.join(root, "packages", "choco-pi-web-search")));
-  assert.ok(settings.packages.includes("npm:user-custom-pkg@1.0.0"));
+  const settings = await readJsonRecord(settingsPath);
+  const packages = settings.packages;
+  assertStringArray(packages);
+  assert.ok(packages.includes(path.join(root, "packages", "choco-pi-web-search")));
+  assert.ok(packages.includes("npm:user-custom-pkg@1.0.0"));
   assert.ok(
-    !settings.packages.some((spec: string) => spec.includes("choco-pi-web-access")),
-    `superseded choco-pi-web-access remained: ${JSON.stringify(settings.packages)}`,
+    !packages.some((spec) => spec.includes("choco-pi-web-access")),
+    `superseded choco-pi-web-access remained: ${JSON.stringify(packages)}`,
   );
 });

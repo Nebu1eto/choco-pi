@@ -164,7 +164,13 @@ function pendingSse(signal: AbortSignal | null | undefined, started: () => void)
   const body = new ReadableStream<Uint8Array>({
     start(stream) {
       stream.enqueue(new TextEncoder().encode(created));
-      signal?.addEventListener("abort", () => stream.error(new Error("aborted")), { once: true });
+      signal?.addEventListener(
+        "abort",
+        () => {
+          stream.error(new Error("aborted"));
+        },
+        { once: true },
+      );
       started();
     },
   });
@@ -271,7 +277,7 @@ test("isolated SSE lane freezes request before auth await, persists exact native
   assert.notEqual(requests[0]?.sessionId, "foreground-session");
   assert.ok(requests[0]?.sessionId.startsWith("foreground-session:background-compaction:"));
   assert.deepEqual(requests[0]?.body.input, [...before.input, { type: "compaction_trigger" }]);
-  const sentInput = requests[0]?.body.input ?? [];
+  const sentInput = requests[0].body.input;
   assert.equal(sentInput.length, 5, "four frozen prefix items plus the trigger");
   assert.deepEqual(sentInput.slice(0, 4), [
     { role: "user", content: [{ type: "input_text", text: "PREFIX PENDING" }] },
@@ -281,9 +287,9 @@ test("isolated SSE lane freezes request before auth await, persists exact native
   ]);
   assert.deepEqual(sentInput.at(-1), { type: "compaction_trigger" });
   assert.equal(JSON.stringify(sentInput).includes("MOVING TAIL NOT IN PREFIX"), false);
-  assert.equal(requests[0]?.body.instructions, before.instructions);
-  assert.equal(requests[0]?.body.instructions, "Frozen instructions");
-  assert.deepEqual(requests[0]?.body.reasoning, before.reasoning);
+  assert.equal(requests[0].body.instructions, before.instructions);
+  assert.equal(requests[0].body.instructions, "Frozen instructions");
+  assert.deepEqual(requests[0].body.reasoning, before.reasoning);
   assert.deepEqual(checkpoint.details.compactedWindow, [
     { ...user("PREFIX PENDING"), type: "message" },
     { ...user("CUT"), type: "message" },
@@ -311,10 +317,42 @@ test("isolated SSE lane freezes request before auth await, persists exact native
   assert.equal(checkpoint.details.background.providerScope.accountScope?.includes(account), false);
 });
 
+async function respondWithoutForegroundTurnState(init: RequestInit | undefined): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  assert.equal(headers.get(CODEX_TURN_STATE_HEADER), null);
+  const bytes = Buffer.from(await new Response(init?.body).arrayBuffer());
+  const decoded =
+    headers.get("content-encoding") === "zstd" ? await promisify(zstdDecompress)(bytes) : bytes;
+  const wire: unknown = JSON.parse(decoded.toString("utf8"));
+  assert.ok(isResponsesBody(wire));
+  assert.equal(wire.client_metadata?.[CODEX_TURN_STATE_HEADER], undefined);
+  assert.deepEqual(wire.input, [...body.input, { type: "compaction_trigger" }]);
+  const response = sse();
+  response.headers.set(CODEX_TURN_STATE_HEADER, "SYNTHETIC-BACKGROUND-TURN-STATE");
+  return response;
+}
+
+function foregroundHintedProvider() {
+  return {
+    provider: model.provider,
+    api: model.api,
+    apiFamily: model.api,
+    codexTransport: true,
+    model: model.id,
+    baseUrl: model.baseUrl,
+    apiKey: token,
+    currentModel: {
+      ...model,
+      headers: { "X-Codex-Turn-State": "SYNTHETIC-MODEL-FOREGROUND-HINT" },
+    },
+    headers: { "X-Codex-Turn-State": "SYNTHETIC-FOREGROUND-HINT" },
+  };
+}
+
 test("registered shared foreground turn state is neither read nor mutated; background owns a private state and raw payload", async () => {
   const foreground = createCodexTurnState();
-  const originalCurrent = foreground.current;
-  const originalCapture = foreground.capture;
+  const originalCurrent = foreground.current.bind(foreground);
+  const originalCapture = foreground.capture.bind(foreground);
   let reads = 0;
   let writes = 0;
   let liteReads = 0;
@@ -346,36 +384,9 @@ test("registered shared foreground turn state is neither read nor mutated; backg
     },
   };
   const { backend, snapshot } = await fixture(
-    async (_url, init) => {
-      const headers = new Headers(init?.headers);
-      assert.equal(headers.get(CODEX_TURN_STATE_HEADER), null);
-      const bytes = Buffer.from(await new Response(init?.body).arrayBuffer());
-      const decoded =
-        headers.get("content-encoding") === "zstd" ? await promisify(zstdDecompress)(bytes) : bytes;
-      const wire: unknown = JSON.parse(decoded.toString("utf8"));
-      assert.ok(isResponsesBody(wire));
-      assert.equal(wire.client_metadata?.[CODEX_TURN_STATE_HEADER], undefined);
-      assert.deepEqual(wire.input, [...body.input, { type: "compaction_trigger" }]);
-      const response = sse();
-      response.headers.set(CODEX_TURN_STATE_HEADER, "SYNTHETIC-BACKGROUND-TURN-STATE");
-      return response;
-    },
+    (_url, init) => respondWithoutForegroundTurnState(init),
     () => true,
-    () =>
-      Promise.resolve({
-        provider: model.provider,
-        api: model.api,
-        apiFamily: model.api,
-        codexTransport: true,
-        model: model.id,
-        baseUrl: model.baseUrl,
-        apiKey: token,
-        currentModel: {
-          ...model,
-          headers: { "X-Codex-Turn-State": "SYNTHETIC-MODEL-FOREGROUND-HINT" },
-        },
-        headers: { "X-Codex-Turn-State": "SYNTHETIC-FOREGROUND-HINT" },
-      }),
+    () => Promise.resolve(foregroundHintedProvider()),
     providerOptions,
   );
   assert.ok(isCodexBackgroundCapture(snapshot.backendCapture));
@@ -503,9 +514,9 @@ test("fast and Daybreak config flips during auth cannot rewrite frozen backgroun
     auth.resolve();
     prepared(await pending);
     assert.equal(wire?.service_tier, "default");
-    assert.equal(wire?.access_programs, undefined);
-    assert.equal(wire?.instructions, body.instructions);
-    assert.deepEqual(wire?.reasoning, body.reasoning);
+    assert.equal(wire.access_programs, undefined);
+    assert.equal(wire.instructions, body.instructions);
+    assert.deepEqual(wire.reasoning, body.reasoning);
     assert.equal(configReads, 0);
     assert.equal(daybreakReads, 0);
   } finally {
@@ -805,15 +816,16 @@ test("EOF without terminal completion is not a checkpoint", async () => {
   });
   assert.deepEqual(result, { ok: false, reason: "malformed", retryable: false });
 });
+const BUDGET_LIMITS = {
+  result: { maxResultBytes: 10 },
+  output: { maxOutputTokens: 1 },
+  input: { maxInputTokens: 1 },
+};
+
 for (const limit of ["result", "output", "input"] as const) {
   test(`${limit} budget rejects honestly`, async () => {
     const { backend, snapshot } = await fixture(() => Promise.resolve(sse()));
-    const limits =
-      limit === "result"
-        ? { maxResultBytes: 10 }
-        : limit === "output"
-          ? { maxOutputTokens: 1 }
-          : { maxInputTokens: 1 };
+    const limits = BUDGET_LIMITS[limit];
     assert.deepEqual(
       await backend.prepare(snapshot, {
         signal: new AbortController().signal,
@@ -829,7 +841,11 @@ for (const stop of ["canceled", "timeout"] as const) {
     const started = deferred<void>();
     const controller = new AbortController();
     const { backend, snapshot } = await fixture((_url, init) =>
-      Promise.resolve(pendingSse(init?.signal, () => started.resolve())),
+      Promise.resolve(
+        pendingSse(init?.signal, () => {
+          started.resolve();
+        }),
+      ),
     );
     const pending = backend.prepare(snapshot, {
       signal: controller.signal,

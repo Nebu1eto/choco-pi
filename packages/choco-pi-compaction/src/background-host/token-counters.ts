@@ -108,7 +108,7 @@ function transportFailure(caller: AbortSignal, combined: AbortSignal): Compactio
 
 function parseAnthropicCount(text: string, status: number): CompactionTokenCountOutcome {
   const malformed = { ok: false, code: "malformed", status, cache: true } as const;
-  let data: ReturnType<typeof JSON.parse>;
+  let data: unknown;
   try {
     data = JSON.parse(text);
   } catch {

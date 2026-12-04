@@ -11,6 +11,7 @@ import {
 import {
   parseArgs,
   type ExtensionAPI,
+  type ExtensionContext,
   type SessionEntry,
   type ToolExposure,
 } from "@earendil-works/pi-coding-agent";
@@ -37,148 +38,178 @@ function loadingForChildSession(): boolean {
   }
 }
 
-export default function toolSearch(pi: ExtensionAPI): void {
-  publishLeanSurface();
-  publishPrefixLock();
-  if (loadingForChildSession()) return;
-  let scheduledImmediate: ReturnType<typeof setImmediate> | undefined;
-  let leanSurfaceInitialized = false;
+class LeanToolSurface {
+  private readonly pi: ExtensionAPI;
+  private scheduledImmediate: ReturnType<typeof setImmediate> | undefined;
+  private initialized = false;
+  private awaited: AwaitedTools = NOTHING_AWAITED;
+  private activeBeforeTree: ReadonlySet<string> | undefined;
 
-  const withoutUnavailableTools = (names: readonly string[]): string[] => {
-    const canonicalSearch = hasCanonicalSearch(pi.events);
+  constructor(pi: ExtensionAPI) {
+    this.pi = pi;
+  }
+
+  withoutUnavailableTools(names: readonly string[]): string[] {
+    const canonicalSearch = hasCanonicalSearch(this.pi.events);
     return names.filter(
       (name) =>
         !DISABLED_TOOL_NAMES.has(name) && (!canonicalSearch || !LEGACY_SEARCH_TOOL_NAMES.has(name)),
     );
-  };
+  }
 
-  pi.registerTool(
-    createToolSearchToolDefinition({
-      host: pi,
-      isAvailable: (name) => withoutUnavailableTools([name]).length === 1,
-    }),
-  );
-
-  const computeLeanSurface = (): string[] => {
+  private computeLeanSurface(): string[] {
     const exposures = new Map<string, ToolExposure | undefined>(
-      pi.getAllTools().map((tool) => [tool.name, tool.exposure]),
+      this.pi.getAllTools().map((tool) => [tool.name, tool.exposure]),
     );
-    const available = new Set(withoutUnavailableTools([...exposures.keys()]));
-    const surface: string[] = [];
-    const included = new Set<string>();
+    const available = new Set(this.withoutUnavailableTools([...exposures.keys()]));
+    const surface = new Set<string>();
     const include = (name: string): void => {
-      if (included.has(name) || !available.has(name)) return;
-      included.add(name);
-      surface.push(name);
+      if (available.has(name)) surface.add(name);
     };
     for (const name of ALWAYS_ACTIVE_TOOL_NAMES) {
       if (name !== TOOL_SEARCH_TOOL_NAME && isDeclarableExposure(exposures.get(name))) {
         include(name);
       }
     }
-    for (const name of pi.getActiveTools()) {
+    for (const name of this.pi.getActiveTools()) {
       if (name === TOOL_SEARCH_TOOL_NAME || !exposures.has(name)) continue;
       const exposure = exposures.get(name);
       if (isSearchLoadedExposure(exposure)) include(name);
-      else if (leanSurfaceInitialized && isDeclarableExposure(exposure)) include(name);
+      else if (this.initialized && isDeclarableExposure(exposure)) include(name);
     }
-    if (exposures.has(TOOL_SEARCH_TOOL_NAME)) {
-      if (isDeclarableExposure(exposures.get(TOOL_SEARCH_TOOL_NAME)))
-        include(TOOL_SEARCH_TOOL_NAME);
+    if (
+      exposures.has(TOOL_SEARCH_TOOL_NAME) &&
+      isDeclarableExposure(exposures.get(TOOL_SEARCH_TOOL_NAME))
+    ) {
+      include(TOOL_SEARCH_TOOL_NAME);
     }
-    return surface;
-  };
+    return [...surface];
+  }
 
-  const commitLeanSurface = (): void => {
+  private commitLeanSurface(): void {
     if (isPrefixLocked()) return;
-    const names = computeLeanSurface();
-    const active = pi.getActiveTools();
-    leanSurfaceInitialized = true;
+    const names = this.computeLeanSurface();
+    const active = this.pi.getActiveTools();
+    this.initialized = true;
     if (active.length === names.length && active.every((name, index) => name === names[index])) {
       return;
     }
-    pi.setActiveTools(names);
-  };
+    this.pi.setActiveTools(names);
+  }
 
-  const cancelScheduledLeanSurface = (): void => {
-    if (scheduledImmediate !== undefined) clearImmediate(scheduledImmediate);
-    scheduledImmediate = undefined;
-  };
+  private cancelScheduledLeanSurface(): void {
+    if (this.scheduledImmediate !== undefined) clearImmediate(this.scheduledImmediate);
+    this.scheduledImmediate = undefined;
+  }
 
-  const scheduleLeanSurface = (): void => {
-    if (scheduledImmediate !== undefined) return;
-    scheduledImmediate = setImmediate(() => {
-      scheduledImmediate = undefined;
-      commitLeanSurface();
+  private scheduleLeanSurface(): void {
+    if (this.scheduledImmediate !== undefined) return;
+    this.scheduledImmediate = setImmediate(() => {
+      this.scheduledImmediate = undefined;
+      this.commitLeanSurface();
     });
-  };
+  }
 
-  let awaited: AwaitedTools = NOTHING_AWAITED;
-
-  const awaitUnregistered = (
+  private awaitUnregistered(
     names: ReadonlySet<string>,
     accepts: AwaitedTools["accepts"],
-  ): AwaitedTools => {
-    const registered = new Set(pi.getAllTools().map((tool) => tool.name));
+  ): AwaitedTools {
+    const registered = new Set(this.pi.getAllTools().map((tool) => tool.name));
     return { names: new Set([...names].filter((name) => !registered.has(name))), accepts };
-  };
+  }
 
-  const activateAwaitedTools = (): void => {
-    const { names, accepts } = awaited;
-    awaited = NOTHING_AWAITED;
+  private activateAwaitedTools(): void {
+    const { names, accepts } = this.awaited;
+    this.awaited = NOTHING_AWAITED;
     if (names.size === 0) return;
-    const exposures = new Map(pi.getAllTools().map((tool) => [tool.name, tool.exposure]));
-    const active = pi.getActiveTools();
+    const exposures = new Map(this.pi.getAllTools().map((tool) => [tool.name, tool.exposure]));
+    const active = this.pi.getActiveTools();
     const ready = [...names].filter(
       (name) => exposures.has(name) && !active.includes(name) && accepts(exposures.get(name)),
     );
-    if (ready.length > 0) pi.setActiveTools([...active, ...ready]);
-  };
+    if (ready.length > 0) this.pi.setActiveTools([...active, ...ready]);
+  }
 
-  pi.on("session_start", (_event, ctx) => {
+  sessionStart(ctx: ExtensionContext): void {
     unlockPrefix();
-    leanSurfaceInitialized = false;
+    this.initialized = false;
     const record = readBranchToolRecord(ctx.sessionManager.getBranch());
-    awaited = record
-      ? awaitUnregistered(withoutCliRemovals(record.current), isSearchLoadedExposure)
+    this.awaited = record
+      ? this.awaitUnregistered(withoutCliRemovals(record.current), isSearchLoadedExposure)
       : NOTHING_AWAITED;
-    scheduleLeanSurface();
-  });
-  pi.on("before_agent_start", () => {
-    cancelScheduledLeanSurface();
-    commitLeanSurface();
-    lockPrefix();
-    activateAwaitedTools();
-  });
-  pi.on("session_shutdown", () => {
-    cancelScheduledLeanSurface();
-  });
-  pi.on("model_select", () => {
-    unlockPrefix();
-    scheduleLeanSurface();
-  });
+    this.scheduleLeanSurface();
+  }
 
-  let activeBeforeTree: ReadonlySet<string> | undefined;
-  pi.on("session_before_tree", () => {
-    activeBeforeTree = new Set(pi.getActiveTools());
-  });
-  pi.on("session_tree", (_event, ctx) => {
-    const before = activeBeforeTree;
-    activeBeforeTree = undefined;
-    awaited = NOTHING_AWAITED;
+  beforeAgentStart(): void {
+    this.cancelScheduledLeanSurface();
+    this.commitLeanSurface();
+    lockPrefix();
+    this.activateAwaitedTools();
+  }
+
+  sessionShutdown(): void {
+    this.cancelScheduledLeanSurface();
+  }
+
+  modelSelect(): void {
+    unlockPrefix();
+    this.scheduleLeanSurface();
+  }
+
+  sessionBeforeTree(): void {
+    this.activeBeforeTree = new Set(this.pi.getActiveTools());
+  }
+
+  sessionTree(ctx: ExtensionContext): void {
+    const before = this.activeBeforeTree;
+    this.activeBeforeTree = undefined;
+    this.awaited = NOTHING_AWAITED;
     const record = before && readBranchToolRecord(ctx.sessionManager.getBranch());
     if (!before || !record) return;
-    const active = pi.getActiveTools();
+    const active = this.pi.getActiveTools();
     const kept = active.filter((name) => before.has(name) || record.mentioned.has(name));
     if (kept.length === active.length) return;
-    awaited = awaitUnregistered(record.current, () => true);
-    pi.setActiveTools(kept);
+    this.awaited = this.awaitUnregistered(record.current, () => true);
+    this.pi.setActiveTools(kept);
+  }
+}
+
+export default function toolSearch(pi: ExtensionAPI): void {
+  publishLeanSurface();
+  publishPrefixLock();
+  if (loadingForChildSession()) return;
+  const surface = new LeanToolSurface(pi);
+
+  pi.registerTool(
+    createToolSearchToolDefinition({
+      host: pi,
+      isAvailable: (name) => surface.withoutUnavailableTools([name]).length === 1,
+    }),
+  );
+
+  pi.on("session_start", (_event, ctx) => {
+    surface.sessionStart(ctx);
+  });
+  pi.on("before_agent_start", () => {
+    surface.beforeAgentStart();
+  });
+  pi.on("session_shutdown", () => {
+    surface.sessionShutdown();
+  });
+  pi.on("model_select", () => {
+    surface.modelSelect();
+  });
+  pi.on("session_before_tree", () => {
+    surface.sessionBeforeTree();
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    surface.sessionTree(ctx);
   });
 }
 
 interface AwaitedTools {
   names: ReadonlySet<string>;
-  accepts(exposure: ToolExposure | undefined): boolean;
+  accepts: (exposure: ToolExposure | undefined) => boolean;
 }
 
 const NOTHING_AWAITED: AwaitedTools = { names: new Set(), accepts: () => false };

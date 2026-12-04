@@ -7,8 +7,9 @@ import {
   type Extension,
   type ExtensionAPI,
   type ExtensionRuntime,
-  type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
+import { bool, compile, nullable, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 import {
   BACKGROUND_WORK_CHANGED_CHANNEL,
   registerBackgroundWorkParticipant,
@@ -18,21 +19,22 @@ import {
 import { registerGoalRuntimeController } from "../src/goal-runtime-controller.ts";
 import { extensionQueuedGoalWorkMessageId } from "../src/queued-goal-work.ts";
 import { CUSTOM_ENTRY_TYPE } from "../src/types.ts";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const ROOT = "goal-gate-root";
-
-type RuntimeValue = {} | null | undefined;
-
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
 const MINUTE = 60_000;
+
+const SentDetailsSchema = nullable(obj({ kind: opt(str()), goalId: opt(str()) }, { open: true }));
+const SentOptionsSchema = nullable(
+  obj({ triggerTurn: opt(bool()), deliverAs: opt(str()) }, { open: true }),
+);
+const isSentDetails = compile(SentDetailsSchema).check;
+const isSentOptions = compile(SentOptionsSchema).check;
 
 interface Sent {
   content: string;
-  details: { kind?: string; goalId?: string } | null;
-  options: { triggerTurn?: boolean; deliverAs?: string } | null;
+  details: Static<typeof SentDetailsSchema>;
+  options: Static<typeof SentOptionsSchema>;
 }
 
 interface LifecycleMessage {
@@ -60,13 +62,20 @@ interface OwnedItem extends BackgroundWorkItem {
   root: string;
 }
 
-interface ToolGoal {
-  goal_id: string;
-  status: string;
-  time_used_seconds: number;
-  pause_reason: string | null;
-  paused_by: string | null;
-}
+const ToolGoalSchema = obj(
+  {
+    goal_id: str(),
+    status: str(),
+    time_used_seconds: finiteNum(),
+    pause_reason: nullable(str()),
+    paused_by: nullable(str()),
+  },
+  { open: true },
+);
+
+type ToolGoal = Static<typeof ToolGoalSchema>;
+
+const isGetGoalText = compile(obj({ goal: nullable(ToolGoalSchema) }, { open: true })).check;
 
 function textOf(content: string | { type: string; text?: string }[]): string {
   return Array.isArray(content) ? content.map((part) => part.text ?? "").join("\n") : content;
@@ -76,15 +85,21 @@ async function settle(ms = 120): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
-  const bus: EventBus = createEventBus();
-  const cwd = process.cwd();
-  const clock = { now: 1_000_000 };
-  const items: OwnedItem[] = [];
-  const disposeParticipant = registerBackgroundWorkParticipant({
-    name: "goal-gate-test",
-    outstanding: (rootSessionId) => items.filter((item) => item.root === rootSessionId),
-  });
+interface HostSignals {
+  idle: boolean;
+  pending: boolean;
+}
+
+interface Clock {
+  now: number;
+}
+
+async function loadGoalGateExtension(
+  bus: EventBus,
+  cwd: string,
+  clock: Clock,
+  statusRefreshIntervalMs: number,
+): Promise<{ extension: Extension; runtime: ExtensionRuntime }> {
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir: cwd,
@@ -92,11 +107,12 @@ async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
     extensionFactories: [
       {
         name: "goal-gate",
-        factory: (pi: ExtensionAPI) =>
+        factory: (pi: ExtensionAPI) => {
           registerGoalRuntimeController(pi, {
             now: () => clock.now,
-            statusRefreshIntervalMs: options.statusRefreshIntervalMs ?? 60_000,
-          }),
+            statusRefreshIntervalMs,
+          });
+        },
       },
     ],
     noExtensions: true,
@@ -113,68 +129,67 @@ async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
     (entry) => entry.path === "<inline:goal-gate>",
   );
   assert.ok(extension);
-  const runtime: ExtensionRuntime = loaded.runtime;
+  return { extension, runtime: loaded.runtime };
+}
+
+function captureSentMessages(runtime: ExtensionRuntime): Sent[] {
   const sent: Sent[] = [];
   runtime.sendMessage = (message, sendOptions) => {
-    const details: Sent["details"] = JSON.parse(JSON.stringify(message.details ?? null));
-    const options: Sent["options"] = JSON.parse(JSON.stringify(sendOptions ?? null));
+    const details: unknown = JSON.parse(JSON.stringify(message.details ?? null));
+    const options: unknown = JSON.parse(JSON.stringify(sendOptions ?? null));
+    assert.ok(isSentDetails(details));
+    assert.ok(isSentOptions(options));
     sent.push({ content: textOf(message.content), details, options });
   };
   runtime.sendUserMessage = (content, sendOptions) => {
-    const options: Sent["options"] = JSON.parse(JSON.stringify(sendOptions ?? null));
+    const options: unknown = JSON.parse(JSON.stringify(sendOptions ?? null));
+    assert.ok(isSentOptions(options));
     sent.push({ content: textOf(content), details: null, options });
   };
   runtime.appendEntry = () => {};
+  return sent;
+}
 
-  const notifications: string[] = [];
-  const statuses: (string | undefined)[] = [];
-  let idle = true;
-  let pending = false;
-  const ctx = {
+function createGateContext(
+  cwd: string,
+  signals: HostSignals,
+  statuses: (string | undefined)[],
+  notifications: string[],
+) {
+  const host = createHostFixtures(cwd);
+  return host.makeToolContext({
     cwd,
     hasUI: false,
     mode: "json",
-    ui: {
-      setStatus: (_key: string, text: string | undefined) => {
+    ui: host.makeUi({
+      setStatus: (_key, text) => {
         statuses.push(text);
       },
-      notify: (message: string) => {
+      notify: (message) => {
         notifications.push(message);
       },
-      confirm: async () => false,
-    },
-    sessionManager: {
+      confirm: () => Promise.resolve(false),
+    }),
+    sessionManager: host.makeSessionManager({
       getSessionId: () => ROOT,
       getBranch: () => [],
       getEntries: () => [],
-    },
-    isIdle: () => idle,
-    hasPendingMessages: () => pending,
+    }),
+    isIdle: () => signals.idle,
+    hasPendingMessages: () => signals.pending,
     getContextUsage: () => undefined,
     abort: () => {},
-  };
-  const toolContext = hostFixture<ExtensionToolContext>(ctx);
-  const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
-    for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
-  };
-  const callTool = async (name: string, params: Record<string, string>): Promise<string> => {
-    const registered = extension.tools.get(name);
-    assert.ok(registered);
-    const result = await registered.definition.execute(
-      "call-1",
-      params,
-      new AbortController().signal,
-      () => {},
-      toolContext,
-    );
-    const first = result.content[0];
-    return first?.type === "text" ? first.text : "";
-  };
-  const currentGoal = async (): Promise<ToolGoal> => {
-    const parsed: { goal: ToolGoal | null } = JSON.parse(await callTool("get_goal", {}));
-    assert.ok(parsed.goal);
-    return parsed.goal;
-  };
+  });
+}
+
+type GateContext = Awaited<ReturnType<typeof createGateContext>>;
+
+function createWorkTracker(bus: EventBus, clock: Clock) {
+  const items: OwnedItem[] = [];
+  const disposeParticipant = registerBackgroundWorkParticipant({
+    name: "goal-gate-test",
+    outstanding: (rootSessionId) => items.filter((item) => item.root === rootSessionId),
+  });
   const emitChanged = (rootSessionId = ROOT): void => {
     bus.emit(BACKGROUND_WORK_CHANGED_CHANNEL, { rootSessionId });
   };
@@ -194,34 +209,83 @@ async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
     items.splice(items.indexOf(item), 1);
     if (emit) emitChanged(item.root);
   };
-  const continuations = () => sent.filter((entry) => entry.details?.kind === "continuation");
-  const runAgent = async (
-    runOptions: { fromContinuation?: string; tools?: string[] } = {},
-  ): Promise<void> => {
-    idle = false;
-    await fire("agent_start", { type: "agent_start" });
-    if (runOptions.fromContinuation !== undefined) {
-      await fire("message_start", {
-        type: "message_start",
-        message: {
-          role: "custom",
-          customType: CUSTOM_ENTRY_TYPE,
-          content: "continuation",
-          display: false,
-          details: { kind: "continuation", goalId: runOptions.fromContinuation },
-          timestamp: clock.now,
-        },
-      });
-    }
-    for (const toolName of runOptions.tools ?? []) {
-      await fire("tool_execution_end", { type: "tool_execution_end", toolName });
-    }
-    idle = true;
-    await fire("agent_end", {
-      type: "agent_end",
-      messages: [{ role: "assistant", stopReason: "stop" }],
-    });
+  return { disposeParticipant, emitChanged, addWork, finishWork };
+}
+
+function createExtensionDriver(extension: Extension, ctx: GateContext) {
+  const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
+    for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };
+  const callTool = async (name: string, params: Record<string, string>): Promise<string> => {
+    const registered = extension.tools.get(name);
+    assert.ok(registered);
+    const result = await registered.definition.execute(
+      "call-1",
+      params,
+      new AbortController().signal,
+      () => {},
+      ctx,
+    );
+    const first = result.content[0];
+    return first?.type === "text" ? first.text : "";
+  };
+  const currentGoal = async (): Promise<ToolGoal> => {
+    const parsed: unknown = JSON.parse(await callTool("get_goal", {}));
+    assert.ok(isGetGoalText(parsed));
+    assert.ok(parsed.goal);
+    return parsed.goal;
+  };
+  return { fire, callTool, currentGoal };
+}
+
+async function runAgentTurn(
+  fire: (name: string, event: LifecycleEvent) => Promise<void>,
+  signals: HostSignals,
+  clock: Clock,
+  runOptions: { fromContinuation?: string; tools?: string[] },
+): Promise<void> {
+  signals.idle = false;
+  await fire("agent_start", { type: "agent_start" });
+  if (runOptions.fromContinuation !== undefined) {
+    await fire("message_start", {
+      type: "message_start",
+      message: {
+        role: "custom",
+        customType: CUSTOM_ENTRY_TYPE,
+        content: "continuation",
+        display: false,
+        details: { kind: "continuation", goalId: runOptions.fromContinuation },
+        timestamp: clock.now,
+      },
+    });
+  }
+  for (const toolName of runOptions.tools ?? []) {
+    await fire("tool_execution_end", { type: "tool_execution_end", toolName });
+  }
+  signals.idle = true;
+  await fire("agent_end", {
+    type: "agent_end",
+    messages: [{ role: "assistant", stopReason: "stop" }],
+  });
+}
+
+async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
+  const bus: EventBus = createEventBus();
+  const cwd = process.cwd();
+  const clock: Clock = { now: 1_000_000 };
+  const work = createWorkTracker(bus, clock);
+  const { extension, runtime } = await loadGoalGateExtension(
+    bus,
+    cwd,
+    clock,
+    options.statusRefreshIntervalMs ?? 60_000,
+  );
+  const sent = captureSentMessages(runtime);
+  const notifications: string[] = [];
+  const statuses: (string | undefined)[] = [];
+  const signals: HostSignals = { idle: true, pending: false };
+  const ctx = createGateContext(cwd, signals, statuses, notifications);
+  const { fire, callTool, currentGoal } = createExtensionDriver(extension, ctx);
   await fire("session_start", { type: "session_start", reason: "startup" });
   return {
     clock,
@@ -231,20 +295,21 @@ async function activate(options: { statusRefreshIntervalMs?: number } = {}) {
     fire,
     callTool,
     currentGoal,
-    emitChanged,
-    addWork,
-    finishWork,
-    continuations,
-    runAgent,
+    emitChanged: work.emitChanged,
+    addWork: work.addWork,
+    finishWork: work.finishWork,
+    continuations: () => sent.filter((entry) => entry.details?.kind === "continuation"),
+    runAgent: (runOptions: { fromContinuation?: string; tools?: string[] } = {}) =>
+      runAgentTurn(fire, signals, clock, runOptions),
     setIdle(value: boolean) {
-      idle = value;
+      signals.idle = value;
     },
     setPending(value: boolean) {
-      pending = value;
+      signals.pending = value;
     },
     async shutdown() {
       await fire("session_shutdown", { type: "session_shutdown", reason: "quit" });
-      disposeParticipant();
+      work.disposeParticipant();
     },
   };
 }

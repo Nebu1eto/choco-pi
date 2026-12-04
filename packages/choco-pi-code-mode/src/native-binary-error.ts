@@ -3,14 +3,14 @@ import { isJsonObject } from "./adapter/runtime-values.ts";
 import { isString } from "./value-guards.ts";
 
 const RECOVERY =
-  "Build the native helpers locally, set `tools.customRustBinariesDir` in `choco-pi-codex.json`, then run `/reload`";
+  "Build the native helpers locally, set `tools.customRustBinariesDir` in `<agentDir>/settings.json` → `chocoPi.codex`, then run `/reload`";
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
 function errorCode(cause: unknown): string | undefined {
-  const code = isJsonObject(cause) ? cause["code"] : undefined;
+  const code = isJsonObject(cause) ? cause.code : undefined;
   return isString(code) ? code : undefined;
 }
 

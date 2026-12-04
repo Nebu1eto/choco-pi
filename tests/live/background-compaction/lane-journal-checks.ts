@@ -1,6 +1,10 @@
 import { str } from "@earendil-works/pi-schema";
-import type { JsonRecord, RuntimeValue } from "../../../profile/extensions/lib/runtime-values.ts";
-import { isRecord, matches } from "./schema-check.ts";
+import {
+  isRuntimeRecord,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../../../profile/extensions/lib/runtime-values.ts";
+import { matches } from "./schema-check.ts";
 
 import {
   isOwnedReason,
@@ -54,10 +58,9 @@ export function laneRecordData(entries: readonly JournalEntry[]): unknown[] {
   );
 }
 
-type JournalFields = JsonRecord;
 const TextSchema = str();
 
-export function credentialFields(record: JournalFields): string[] {
+export function credentialFields(record: RuntimeRecord): string[] {
   return Object.entries(record).flatMap(([key, value]) => {
     if (!matches(TextSchema, value)) return [];
     const closed = CLOSED_FIELDS.get(key);
@@ -119,7 +122,7 @@ export function journalReasons(
   data.forEach((item, index) => {
     if (isLaneRecord(item)) valid.push(item);
     else reasons.push(`lane record ${index} fails the lane record schema`);
-    if (!isRecord(item)) return;
+    if (!isRuntimeRecord(item)) return;
     for (const field of credentialFields(item))
       reasons.push(`lane record ${index} field ${field} looks like a credential`);
   });

@@ -1,5 +1,6 @@
 import { Input } from "@earendil-works/pi-tui";
 import type {
+  DiffSnapshot,
   DiffSource,
   DiffStore,
   DiffStoreState,
@@ -46,8 +47,8 @@ export type PaneActions = {
   requestRender(): void;
   isToggleKey(data: string): boolean;
   isFocusKey(data: string): boolean;
-  ask?(target: AskTarget): void;
-  copy?(target: AskTarget): void;
+  ask?: (target: AskTarget) => void;
+  copy?: (target: AskTarget) => void;
   addNote?(file: FileSummary, hunk: DiffHunk, text: string): void;
   sendNotes?(): void;
   cycleSource?(): void;
@@ -322,11 +323,20 @@ export abstract class ChangesViewState {
       this.excerpts.clear();
       this.cachedRevision = snapshot.revision;
     }
+    this.pruneToSnapshot(snapshot);
+    this.restoreSelection();
+    for (const path of this.expanded) this.ensureBody(path);
+  }
+
+  private pruneToSnapshot(snapshot: DiffSnapshot): void {
     const paths = new Set(snapshot.files.map((file) => file.path));
     for (const path of this.expanded) if (!paths.has(path)) this.expanded.delete(path);
     for (const [path, loaded] of this.bodies) {
       if (!paths.has(path) || loaded.revision !== snapshot.revision) this.bodies.delete(path);
     }
+  }
+
+  private restoreSelection(): void {
     const files = this.files();
     const index =
       this.selectedPath === undefined
@@ -345,7 +355,6 @@ export abstract class ChangesViewState {
       this.selectedItem = undefined;
     }
     if (!this.selectedHunk) this.clearLine();
-    for (const path of this.expanded) this.ensureBody(path);
   }
 
   setRecorded(recorded: FindingsSummary, changeTimes: ReadonlyMap<string, number | null>): void {

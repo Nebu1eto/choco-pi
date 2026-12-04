@@ -9,7 +9,7 @@ import type { QuotasResult } from "../../src/types/quotas.ts";
 import { QuotasComponent } from "./components/quotas-display.ts";
 
 const MISSING_AUTH_MESSAGE =
-  "Synthetic quotas requires a Synthetic subscription or an unauthenticated proxy. Add credentials to ~/.pi/agent/auth.json, set SYNTHETIC_API_KEY, or disable proxy auth in /synthetic:settings.";
+  "Synthetic quotas requires a Synthetic subscription or an unauthenticated proxy. Add credentials to ~/.pi/agent/auth.json, set SYNTHETIC_API_KEY, or disable proxy auth in /preferences -> Model -> Providers -> Synthetic (/preferences providers).";
 
 async function buildQuotasClient(
   config: SyntheticUtilityApiConfig,
@@ -38,40 +38,40 @@ const DEFAULT_DEPENDENCIES: QuotasCommandDependencies = {
   buildClient: buildQuotasClient,
 };
 
-export async function handleQuotasCommand(
-  _args: string,
+async function resolveQuotasClient(
   ctx: ExtensionCommandContext,
   isCurrent: () => boolean,
-  dependencies: QuotasCommandDependencies = DEFAULT_DEPENDENCIES,
-): Promise<void> {
-  if (!isCurrent()) return;
+  dependencies: QuotasCommandDependencies,
+): Promise<QuotasClient | undefined> {
   const config = await dependencies.ensureConfig();
-  if (!isCurrent()) return;
+  if (!isCurrent()) return undefined;
   if (!config.quotasCommand) {
-    if (!isCurrent()) return;
     ctx.ui.notify(
       "Synthetic quotas command is disabled. Restart Pi to unload the command after re-enabling or disabling it.",
       "warning",
     );
-    return;
+    return undefined;
   }
-
   const client = await dependencies.buildClient(config, async () => {
     if (!isCurrent()) return undefined;
     return ctx.modelRegistry.getApiKeyForProvider("synthetic");
   });
-  if (!isCurrent()) return;
+  if (!isCurrent()) return undefined;
   if (!client) {
-    if (!isCurrent()) return;
     ctx.ui.notify(MISSING_AUTH_MESSAGE, "warning");
-    return;
+    return undefined;
   }
-  const quotasClient = client;
+  return client;
+}
 
-  if (!isCurrent()) return;
+function showQuotasOverlay(
+  ctx: ExtensionCommandContext,
+  isCurrent: () => boolean,
+  quotasClient: QuotasClient,
+): Promise<null | undefined> {
   const ui = ctx.ui;
   const custom = ui.custom.bind(ui);
-  const result = await custom<null>((tui, theme, _kb, done) => {
+  return custom<null>((tui, theme, _kb, done) => {
     const controller = new AbortController();
     const component = new QuotasComponent(
       theme,
@@ -110,25 +110,44 @@ export async function handleQuotasCommand(
 
     return {
       render: (width: number) => component.render(width),
-      invalidate: () => component.invalidate(),
-      handleInput: (data: string) => component.handleInput(data),
+      invalidate: () => {
+        component.invalidate();
+      },
+      handleInput: (data: string) => {
+        component.handleInput(data);
+      },
       dispose: () => {
         controller.abort();
         component.destroy();
       },
     };
   });
-  if (!isCurrent()) return;
+}
 
-  if (result === undefined) {
-    const fetchResult = await quotasClient.quotas();
-    if (!isCurrent()) return;
-    if (!fetchResult.success) {
-      if (!isCurrent()) return;
-      ctx.ui.notify(JSON.stringify({ error: fetchResult.error.message }), "error");
-      return;
-    }
-    if (!isCurrent()) return;
-    ctx.ui.notify(JSON.stringify(fetchResult.data.quotas), "info");
+async function reportQuotasInline(
+  ctx: ExtensionCommandContext,
+  isCurrent: () => boolean,
+  quotasClient: QuotasClient,
+): Promise<void> {
+  const fetchResult = await quotasClient.quotas();
+  if (!isCurrent()) return;
+  if (!fetchResult.success) {
+    ctx.ui.notify(JSON.stringify({ error: fetchResult.error.message }), "error");
+    return;
   }
+  ctx.ui.notify(JSON.stringify(fetchResult.data.quotas), "info");
+}
+
+export async function handleQuotasCommand(
+  _args: string,
+  ctx: ExtensionCommandContext,
+  isCurrent: () => boolean,
+  dependencies: QuotasCommandDependencies = DEFAULT_DEPENDENCIES,
+): Promise<void> {
+  if (!isCurrent()) return;
+  const quotasClient = await resolveQuotasClient(ctx, isCurrent, dependencies);
+  if (!quotasClient) return;
+  const result = await showQuotasOverlay(ctx, isCurrent, quotasClient);
+  if (!isCurrent()) return;
+  if (result === undefined) await reportQuotasInline(ctx, isCurrent, quotasClient);
 }

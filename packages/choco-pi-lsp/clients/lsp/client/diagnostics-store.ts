@@ -80,9 +80,7 @@ function pullSourcesFor(
   state: LSPClientState,
   normalizedPath: string,
 ): Map<string, LSPDiagnostic[]> {
-  if (!state.documentPullDiagnosticsBySource) {
-    state.documentPullDiagnosticsBySource = new Map();
-  }
+  state.documentPullDiagnosticsBySource ??= new Map();
   let sources = state.documentPullDiagnosticsBySource.get(normalizedPath);
   if (!sources) {
     sources = new Map();
@@ -120,12 +118,12 @@ export function pullGenerationFor(state: LSPClientState, normalizedPath: string)
 }
 
 function bumpPullGeneration(state: LSPClientState, normalizedPath: string): void {
-  if (!state.pullGenerations) state.pullGenerations = new Map();
+  state.pullGenerations ??= new Map();
   state.pullGenerations.set(normalizedPath, (state.pullGenerations.get(normalizedPath) ?? 0) + 1);
 }
 
 export function claimPullRequestSequence(state: LSPClientState, sourceKey: string): number {
-  if (!state.pullRequestSequences) state.pullRequestSequences = new Map();
+  state.pullRequestSequences ??= new Map();
   const next = (state.pullRequestSequences.get(sourceKey) ?? 0) + 1;
   state.pullRequestSequences.set(sourceKey, next);
   return next;
@@ -173,30 +171,57 @@ export function diagnosticsVersionForPath(state: LSPClientState, normalizedPath:
   return state.diagnosticsVersionsByPath?.get(normalizedPath) ?? 0;
 }
 
+export function trackedDiagnosticKeys(state: LSPClientState): Set<string> {
+  return new Set([...state.pushDiagnostics.keys(), ...state.documentPullDiagnostics.keys()]);
+}
+
+export function latestDiagnosticTimestamp(state: LSPClientState, normalizedPath: string): number {
+  return Math.max(
+    state.pushDiagnosticTimestamps.get(normalizedPath) ?? 0,
+    state.documentPullDiagnosticTimestamps.get(normalizedPath) ?? 0,
+  );
+}
+
 export function clearDiagnosticsForPath(state: LSPClientState, normalizedPath: string): void {
   const legacy: LegacyDiagnosticCacheState = {
     diagnostics: undefined,
     diagnosticTimestamps: undefined,
     ...state,
   };
+  clearPushDiagnostics(state, normalizedPath);
+  clearPullDiagnostics(state, normalizedPath);
+  clearDiagnosticProvenance(state, normalizedPath);
+  resetPullBookkeeping(state, normalizedPath);
+  legacy.diagnostics?.delete(normalizedPath);
+  legacy.diagnosticTimestamps?.delete(normalizedPath);
+}
+
+function clearPushDiagnostics(state: LSPClientState, normalizedPath: string): void {
   state.pushDiagnostics?.delete(normalizedPath);
   const pending = state.pendingDiagnostics?.get(normalizedPath);
   if (pending) clearTimeout(pending);
   state.pendingDiagnostics?.delete(normalizedPath);
   state.pushDiagnosticTimestamps?.delete(normalizedPath);
+}
+
+function clearPullDiagnostics(state: LSPClientState, normalizedPath: string): void {
   state.documentPullDiagnostics?.delete(normalizedPath);
   state.documentPullDiagnosticTimestamps?.delete(normalizedPath);
+}
+
+function clearDiagnosticProvenance(state: LSPClientState, normalizedPath: string): void {
   state.diagnosticDocVersions?.delete(normalizedPath);
   state.diagnosticBindings?.delete(normalizedPath);
   state.diagnosticsVersionsByPath?.delete(normalizedPath);
+}
+
+function resetPullBookkeeping(state: LSPClientState, normalizedPath: string): void {
   for (const key of pullSourceKeysForPath(state, normalizedPath)) {
     state.pullResultIds?.delete(key);
   }
   state.documentPullDiagnosticsBySource?.delete(normalizedPath);
   bumpPullGeneration(state, normalizedPath);
   state.workspacePullResultCache?.delete(normalizedPath);
-  legacy.diagnostics?.delete(normalizedPath);
-  legacy.diagnosticTimestamps?.delete(normalizedPath);
 }
 
 export function logTypeScriptPullSettle(

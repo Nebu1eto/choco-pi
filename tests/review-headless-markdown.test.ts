@@ -55,13 +55,17 @@ async function present(model: DiffModel, env: Record<string, string>): Promise<s
     request: { action: "review", target: { kind: "branch", base: "main" } },
     cwd: "/repo",
     sessionId: "session",
-    ui: { notify: (message) => sent.push(message), select: async () => undefined },
+    ui: { notify: (message) => sent.push(message), select: () => Promise.resolve(undefined) },
     dependencies: {
-      store: { load: async () => undefined, save: async () => {}, list: async () => [] },
-      runner: async () => ({ stdout: "/repo\n", stderr: "", code: 0 }),
-      loadConfig: async () => config,
-      checkpointProvider: { listTurns: async () => [] },
-      readTargetDiff: async () => model,
+      store: {
+        load: () => Promise.resolve(undefined),
+        save: async () => {},
+        list: () => Promise.resolve([]),
+      },
+      runner: () => Promise.resolve({ stdout: "/repo\n", stderr: "", code: 0 }),
+      loadConfig: () => Promise.resolve(config),
+      checkpointProvider: { listTurns: () => Promise.resolve([]) },
+      readTargetDiff: () => Promise.resolve(model),
       isCurrent: () => true,
       env,
     },
@@ -196,8 +200,7 @@ test("a review larger than the message keeps the head whole, shows whole diffs, 
   assert.equal(parsed.open, false);
   const diffsAt = parsed.outside.indexOf("**Diffs**");
   assert.ok(
-    parsed.outside.indexOf(notice) >= 0 &&
-      (diffsAt < 0 || parsed.outside.indexOf(notice) < diffsAt),
+    parsed.outside.includes(notice) && (diffsAt < 0 || parsed.outside.indexOf(notice) < diffsAt),
     "the notice comes before anything that can be left out",
   );
   assert.match(notice, /run `\/review-assist` in a terminal thread/u);
@@ -285,19 +288,22 @@ async function presentFailure(env: Record<string, string>, pick: boolean): Promi
       : { action: "review", target: { kind: "branch", base: "main" } },
     cwd: "/repo",
     sessionId: "session",
-    ui: { notify: (message) => sent.push(message), select: async () => undefined },
+    ui: { notify: (message) => sent.push(message), select: () => Promise.resolve(undefined) },
     dependencies: {
-      store: { load: async () => undefined, save: async () => {}, list: async () => [] },
-      runner: async (command, args) => {
-        if (command === "gh") return { stdout: "", stderr: HOSTILE, code: 1 };
-        if (args.includes("for-each-ref")) return { stdout: "main\n", stderr: "", code: 0 };
-        return { stdout: "/repo\n", stderr: "", code: 0 };
+      store: {
+        load: () => Promise.resolve(undefined),
+        save: async () => {},
+        list: () => Promise.resolve([]),
       },
-      loadConfig: async () => config,
-      checkpointProvider: { listTurns: async () => [] },
-      readTargetDiff: async () => {
-        throw new Error(HOSTILE);
+      runner: (command, args) => {
+        if (command === "gh") return Promise.resolve({ stdout: "", stderr: HOSTILE, code: 1 });
+        if (args.includes("for-each-ref"))
+          return Promise.resolve({ stdout: "main\n", stderr: "", code: 0 });
+        return Promise.resolve({ stdout: "/repo\n", stderr: "", code: 0 });
       },
+      loadConfig: () => Promise.resolve(config),
+      checkpointProvider: { listTurns: () => Promise.resolve([]) },
+      readTargetDiff: () => Promise.reject(new Error(HOSTILE)),
       isCurrent: () => true,
       env,
     },

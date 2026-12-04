@@ -70,6 +70,15 @@ function literalMatches(text: string, query: string, caseInsensitive: boolean): 
   return matches;
 }
 
+function fuzzyEditBudget(queryToken: string): number {
+  if (queryToken.length >= 9) return 2;
+  return queryToken.length >= 5 ? 1 : 0;
+}
+
+function fuzzyTokenMatches(queryToken: string, candidate: string): boolean {
+  return editDistanceWithin(queryToken, candidate, fuzzyEditBudget(queryToken));
+}
+
 function fuzzyMatches(text: string, query: string): Match[] {
   const queryTokens = normalize(query).match(/[\p{L}\p{N}]+/gu) ?? [];
   if (queryTokens.length === 0) return [];
@@ -80,19 +89,12 @@ function fuzzyMatches(text: string, query: string): Match[] {
     if (paragraphText.trim().length === 0 || paragraph.index === undefined) continue;
     const tokens = [...paragraphText.matchAll(/[\p{L}\p{N}]+/gu)];
     const matched = queryTokens.filter((queryToken) =>
-      tokens.some((token) => {
-        const candidate = normalize(token[0]);
-        const maximum = queryToken.length >= 9 ? 2 : queryToken.length >= 5 ? 1 : 0;
-        return editDistanceWithin(queryToken, candidate, maximum);
-      }),
+      tokens.some((token) => fuzzyTokenMatches(queryToken, normalize(token[0]))),
     );
     const required = queryTokens.length === 1 ? 1 : Math.ceil(queryTokens.length * 0.6);
     if (matched.length < required) continue;
     const first = tokens.find((token) =>
-      matched.some((queryToken) => {
-        const maximum = queryToken.length >= 9 ? 2 : queryToken.length >= 5 ? 1 : 0;
-        return editDistanceWithin(queryToken, normalize(token[0]), maximum);
-      }),
+      matched.some((queryToken) => fuzzyTokenMatches(queryToken, normalize(token[0]))),
     );
     const start = paragraph.index + (first?.index ?? 0);
     matches.push({ query, start, end: start + (first?.[0].length ?? query.length) });

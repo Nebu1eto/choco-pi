@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "@choco-pi/shared/runtime-values";
+import type { InputEvent } from "@earendil-works/pi-coding-agent";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+} from "../../../tests/helpers/host-fixtures.ts";
 import { SteeringStatusWidget } from "../src/ui/steering-status.ts";
 import { registerNativeFeatures } from "../src/extension/native-features.ts";
 import { normalizeCodexConversionConfig } from "../src/adapter/activation/config.ts";
@@ -20,16 +25,16 @@ test("steering receipt config defaults off and accepts only booleans", () => {
 function fixture() {
   const frames: (string[] | undefined)[] = [];
   let owner = "owner";
-  const ctx = {
+  const ctx = makeExtensionContext({
     hasUI: true,
-    sessionManager: { getSessionId: () => owner },
-    ui: {
-      setWidget(_key: string, lines: string[] | undefined) {
-        assert.ok(lines === undefined || Array.isArray(lines));
-        frames.push(lines);
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => owner }),
+    ui: makeExtensionUIContext({
+      setWidget: (_key, content) => {
+        assert.ok(content === undefined || Array.isArray(content));
+        frames.push(Array.isArray(content) ? content : undefined);
       },
-    },
-  };
+    }),
+  });
   return {
     ctx,
     frames,
@@ -96,20 +101,19 @@ test("headless widgets never call host UI", async () => {
   assert.equal(frames.length, 0);
 });
 
-test("input hook shows queue-only receipt without consuming or rewriting input", () => {
+test("input hook shows queue-only receipt without consuming or rewriting input", async () => {
   const { ctx, frames } = fixture();
-  const handlers = new Map<string, (event: InputEvent, ctx: ExtensionContext) => void>();
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (name: string, handler: (event: InputEvent, ctx: ExtensionContext) => void) =>
-      handlers.set(name, handler),
-  });
   let showStatus = false;
-  const controls = registerNativeFeatures(
-    pi,
-    () => false,
-    () => showStatus,
-  );
-  const context = reinterpretHostValue<ExtensionContext>({
+  let controls: ReturnType<typeof registerNativeFeatures> | undefined;
+  const loaded = await loadFixtureExtension((pi) => {
+    controls = registerNativeFeatures(
+      pi,
+      () => false,
+      () => showStatus,
+    );
+  });
+  assert.ok(controls);
+  const context = makeExtensionContext({
     ...ctx,
     isIdle: () => false,
     hasPendingMessages: () => false,
@@ -120,17 +124,17 @@ test("input hook shows queue-only receipt without consuming or rewriting input",
     source: "interactive",
     streamingBehavior: "steer",
   };
-  handlers.get("session_start")!(event, context);
-  handlers.get("input")!(event, context);
+  await loaded.handler("session_start")(event, context);
+  await loaded.handler("input")(event, context);
   assert.equal(frames.at(-1), undefined);
   showStatus = true;
-  assert.equal(handlers.get("input")!(event, context), undefined);
+  assert.equal(loaded.handler("input")(event, context), undefined);
   assert.equal(event.text, "keep input");
   assert.match(frames.at(-1)![0]!, /Queued \(Pi path\).*keep input/);
   showStatus = false;
   controls.clearDeliveryStatus(context);
-  handlers.get("input")!(event, context);
+  await loaded.handler("input")(event, context);
   assert.equal(frames.at(-1), undefined);
-  handlers.get("session_shutdown")!(event, context);
+  await loaded.handler("session_shutdown")(event, context);
   assert.equal(frames.at(-1), undefined);
 });

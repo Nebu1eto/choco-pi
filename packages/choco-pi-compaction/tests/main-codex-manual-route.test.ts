@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,16 +26,16 @@ import {
 } from "../src/ownership.ts";
 import { compactionEntries, createHost, mentions, reply } from "./host-boundary-fixture.ts";
 
-const previousAgentDir = process.env["PI_CODING_AGENT_DIR"];
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-codex-manual-agent-"));
 await writeFile(
   join(agentDir, "choco-pi-codex.json"),
   JSON.stringify({ compaction: { responsesCompaction: true } }),
 );
-process.env["PI_CODING_AGENT_DIR"] = agentDir;
+process.env.PI_CODING_AGENT_DIR = agentDir;
 test.after(async () => {
   if (previousAgentDir === undefined) Reflect.deleteProperty(process.env, "PI_CODING_AGENT_DIR");
-  else process.env["PI_CODING_AGENT_DIR"] = previousAgentDir;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   await rm(agentDir, { recursive: true, force: true });
 });
 
@@ -44,14 +45,19 @@ registerBackendFactory(CODEX_BACKEND_SETTING_ID, () => {
   codexFactory.calls += 1;
   const probe: Backend = {
     id: CODEX_BACKEND_SETTING_ID,
-    capability: async () => ({ supported: true }),
+    capability: () => Promise.resolve({ supported: true }),
     isLegalCut: () => {
       codexAttempts.push("isLegalCut");
       return { legal: false, reason: "no-legal-cut", detail: "no_state" };
     },
-    prepare: async () => {
+    prepare: () => {
       codexAttempts.push("prepare");
-      return { ok: false, reason: "no-legal-cut", retryable: false, detail: "no_state" };
+      return Promise.resolve({
+        ok: false,
+        reason: "no-legal-cut",
+        retryable: false,
+        detail: "no_state",
+      });
     },
   };
   return probe;
@@ -86,9 +92,11 @@ function rigExtension(rig: Rig, settingsFile: string) {
         settingsPaths: () => [settingsFile],
         createTextSummarizer: (model: Model<Api>): TextSummarizer => ({
           scope: { provider: model.provider, model: model.id, baseUrl: model.baseUrl },
-          summarize: async (request) => {
+          summarize: (request) => {
             rig.textCalls.push(request.promptText);
-            throw new Error("a Codex-owned session must never be summarized on the text lane");
+            return Promise.reject(
+              new Error("a Codex-owned session must never be summarized on the text lane"),
+            );
           },
         }),
       },
@@ -96,10 +104,15 @@ function rigExtension(rig: Rig, settingsFile: string) {
   };
 }
 
-const REMOVED_DEFERRAL = {
+interface RetiredDeferral {
+  readonly notice: string;
+  readonly reason: string;
+}
+
+const REMOVED_DEFERRAL: RetiredDeferral = {
   notice: "compaction deferred until the next prompt",
   reason: "deferred-until-prompt",
-} as const;
+};
 
 function assertNotDeferred(
   host: { readonly manager: { getEntries(): SessionEntry[] } },
@@ -111,7 +124,7 @@ function assertNotDeferred(
     "no deferral notice",
   );
   const records = laneRecordsOf(host.manager.getEntries()).filter(
-    (record) => record.route === "manual" || String(record.reason) === REMOVED_DEFERRAL.reason,
+    (record) => record.route === "manual" || record.reason === REMOVED_DEFERRAL.reason,
   );
   assert.deepEqual(records, [], "no manual-route journal record");
 }
@@ -133,7 +146,7 @@ for (const instructions of [undefined, "focus on the plan"]) {
     const host = await createHost({
       dir,
       modelIdentity: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6-luna" },
-      respond: async (index) => reply(`R${index}`),
+      respond: (index) => Promise.resolve(reply(`R${index}`)),
       extensions: [rigExtension(rig, settingsFile)],
     });
     try {
@@ -192,7 +205,7 @@ test("with no sidecar the derived default binds the Codex lane through the eligi
     dir,
     contextWindow: 100_000,
     modelIdentity: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6-luna" },
-    respond: async (index) => reply(`R${index}`, { usageInput: 90_000 }),
+    respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 90_000 })),
     extensions: [rigExtension(rig, absentSidecar)],
   });
   try {
@@ -228,7 +241,7 @@ test("control: the slot, not the snapshot, decides; an ineligible slot keeps the
     dir,
     contextWindow: 100_000,
     modelIdentity: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6-luna" },
-    respond: async (index) => reply(`R${index}`, { usageInput: 90_000 }),
+    respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: 90_000 })),
     extensions: [rigExtension(rig, join(dir, "absent-background-compaction.json"))],
   });
   try {
@@ -246,6 +259,68 @@ test("control: the slot, not the snapshot, decides; an ineligible slot keeps the
   }
 });
 
+type CapOrder = "after" | "before" | "after-await";
+
+interface DeferredPromptProbe {
+  readonly preflight: string[];
+  deferredPrompt: Promise<void> | undefined;
+  deferredFailure: unknown;
+  compactions: number;
+  capSettled: string | undefined;
+}
+
+function slowForegroundCompaction(probe: DeferredPromptProbe) {
+  return (pi: ExtensionAPI): void => {
+    pi.on("session_before_compact", async () => {
+      probe.compactions += 1;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return undefined;
+    });
+  };
+}
+
+function contextCapDriver(capOrder: CapOrder, holder: SessionHolder, probe: DeferredPromptProbe) {
+  return (pi: ExtensionAPI): void => {
+    if (capOrder === "after-await") {
+      pi.on("agent_settled", async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    }
+    pi.on("agent_settled", (_event, ctx) => {
+      const session = holder.session;
+      if (session === undefined || probe.deferredPrompt !== undefined) return;
+      ctx.compact({
+        onComplete: () => {
+          probe.capSettled = "complete";
+        },
+        onError: (error) => {
+          probe.capSettled = `error: ${error.message}`;
+        },
+      });
+      probe.deferredPrompt = session
+        .prompt("NEXT-PROMPT", {
+          source: "rpc",
+          preflightResult: (disposition) => {
+            probe.preflight.push(disposition);
+          },
+        })
+        .catch((cause: unknown) => {
+          probe.deferredFailure = cause;
+        });
+    });
+    pi.on("agent_settled", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+  };
+}
+
+async function waitForPreflight(probe: DeferredPromptProbe): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (probe.preflight.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 for (const capOrder of ["after", "before", "after-await"] as const) {
   test(`a prompt deferred during agent_settled is not lost to a context-cap compaction (cap loads ${capOrder})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "choco-pi-codex-settled-"));
@@ -256,54 +331,19 @@ for (const capOrder of ["after", "before", "after-await"] as const) {
     );
     const rig: Rig = { textCalls: [], notices: [], ctx: undefined };
     const holder: SessionHolder = { session: undefined };
-    const preflight: string[] = [];
-    let deferredPrompt: Promise<void> | undefined;
-    let deferredFailure: unknown;
-    let compactions = 0;
-    let capSettled: string | undefined;
-    const slowForeground = (pi: ExtensionAPI): void => {
-      pi.on("session_before_compact", async () => {
-        compactions += 1;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return undefined;
-      });
+    const probe: DeferredPromptProbe = {
+      preflight: [],
+      deferredPrompt: undefined,
+      deferredFailure: undefined,
+      compactions: 0,
+      capSettled: undefined,
     };
-    const contextCapAndDriver = (pi: ExtensionAPI): void => {
-      if (capOrder === "after-await") {
-        pi.on("agent_settled", async () => {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        });
-      }
-      pi.on("agent_settled", (_event, ctx) => {
-        const session = holder.session;
-        if (session === undefined || deferredPrompt !== undefined) return;
-        ctx.compact({
-          onComplete: () => {
-            capSettled = "complete";
-          },
-          onError: (error) => {
-            capSettled = `error: ${error.message}`;
-          },
-        });
-        deferredPrompt = session
-          .prompt("NEXT-PROMPT", {
-            source: "rpc",
-            preflightResult: (disposition) => {
-              preflight.push(disposition);
-            },
-          })
-          .catch((cause: unknown) => {
-            deferredFailure = cause;
-          });
-      });
-      pi.on("agent_settled", async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-    };
+    const slowForeground = slowForegroundCompaction(probe);
+    const contextCapAndDriver = contextCapDriver(capOrder, holder, probe);
     const host = await createHost({
       dir,
       modelIdentity: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6-luna" },
-      respond: async (index) => reply(`R${index}`),
+      respond: (index) => Promise.resolve(reply(`R${index}`)),
       extensions:
         capOrder === "before"
           ? [contextCapAndDriver, rigExtension(rig, settingsFile), slowForeground]
@@ -315,21 +355,22 @@ for (const capOrder of ["after", "before", "after-await"] as const) {
       await host.session.prompt("FIRST").catch((cause: unknown) => {
         firstFailure = cause;
       });
-      const deadline = Date.now() + 3_000;
-      while (preflight.length === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await waitForPreflight(probe);
       assert.equal(
         firstFailure,
         undefined,
         "no deferred-prompt failure leaked into the settled run",
       );
-      assert.deepEqual(preflight.length, 1, "the deferred prompt reached preflight");
-      await deferredPrompt;
-      assert.equal(deferredFailure, undefined);
+      assert.deepEqual(probe.preflight.length, 1, "the deferred prompt reached preflight");
+      await probe.deferredPrompt;
+      assert.equal(probe.deferredFailure, undefined);
       await host.session.waitForIdle();
-      assert.equal(compactions, 1, "the context-cap compaction ran once");
-      assert.equal(capSettled, "complete", "the cap's callback was answered by the compaction");
+      assert.equal(probe.compactions, 1, "the context-cap compaction ran once");
+      assert.equal(
+        probe.capSettled,
+        "complete",
+        "the cap's callback was answered by the compaction",
+      );
       assert.equal(compactionEntries(host.manager.getBranch()).length, 1);
       const next = host.calls.find((call) => mentions(call, "NEXT-PROMPT"));
       assert.ok(next, "the deferred prompt reached the provider");
@@ -367,7 +408,7 @@ async function withCountingHost(
   const host = await createHost({
     dir,
     modelIdentity: { api: "openai-codex-responses", provider: "openai-codex", id: "gpt-6-luna" },
-    respond: async (index) => reply(`R${index}`),
+    respond: (index) => Promise.resolve(reply(`R${index}`)),
     extensions: [rigExtension(rig, settingsFile), counting, extra],
   });
   try {
@@ -381,7 +422,9 @@ async function withCountingHost(
 
 function compactOutcome(ctx: ExtensionContext): Promise<string> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve("pending"), 1_000);
+    const timer = setTimeout(() => {
+      resolve("pending");
+    }, 1_000);
     ctx.compact({
       onComplete: () => {
         clearTimeout(timer);

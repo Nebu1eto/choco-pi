@@ -1,4 +1,4 @@
-import type { ToolCallContent } from "@agentclientprotocol/sdk";
+import type { ToolCallContent } from "@agentclientprotocol/sdk/unstable";
 import { type BoundaryValue, isBoundaryRecord, isNumber, isString } from "../../boundary.ts";
 import {
   stringField,

@@ -1,6 +1,7 @@
 import { setTimeout } from "node:timers/promises";
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
+import { isRuntimeFunction, ownPropertyValue } from "../../../helpers/runtime-load.ts";
 import { matches } from "../schema-check.ts";
 import type { CompactCommandHost } from "../../../../packages/choco-pi-compaction/src/background-host/host-command.ts";
 import { statusArtifact, type ArtifactInput } from "../artifacts.ts";
@@ -25,13 +26,6 @@ const TURN_5 = "HARNESS-MANUAL-TURN-5";
 const SETTLE_DEADLINE_MS = 5000;
 const LIVE_SETTLE_DEADLINE_MS = 180_000;
 const DetailsSchema = obj({ candidateId: str() }, { open: true });
-interface TypedCompactPrototype {
-  handleCompactCommand: (
-    this: CompactCommandHost & { clearStatusIndicator(): void },
-    customInstructions?: string,
-  ) => Promise<void>;
-}
-
 type Checkpoint = {
   readonly id: string;
   readonly candidateId: string | undefined;
@@ -109,15 +103,18 @@ async function awaitHostCompactionEnd(host: Host, label: string): Promise<void> 
 }
 
 async function typeCompact(host: Host): Promise<void> {
-  const prototype: object = InteractiveMode.prototype;
-  // SAFETY: the harness reaches the private method the bridge swaps.
-  const handler = (prototype as TypedCompactPrototype).handleCompactCommand;
-  await handler.call({ session: host.session, clearStatusIndicator: () => {} });
+  const handler = ownPropertyValue(InteractiveMode.prototype, "handleCompactCommand");
+  if (!isRuntimeFunction(handler)) throw new Error("InteractiveMode lost handleCompactCommand");
+  const commandHost: CompactCommandHost & { clearStatusIndicator(): void } = {
+    session: host.session,
+    clearStatusIndicator: () => {},
+  };
+  await Promise.resolve(handler.call(commandHost));
 }
 
 function recordProviderTurn(host: Host): void {
   const last = host.session.messages.findLast((message) => message.role === "assistant");
-  if (!last || last.role !== "assistant" || last.api === "anthropic-messages") return;
+  if (last?.role !== "assistant" || last.api === "anthropic-messages") return;
   host.recorder.record("live-provider-turn", {
     transport: `${last.api} (usage from the assistant message, not the fetch ledger)`,
     stopReason: last.stopReason,

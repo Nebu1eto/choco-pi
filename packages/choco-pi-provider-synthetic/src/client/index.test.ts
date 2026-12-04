@@ -22,13 +22,15 @@ type MockResponseBody = typeof QUOTAS_BODY | SyntheticSearchResponse | Synthetic
 function mockFetchOk(body: MockResponseBody, capture?: (init: RequestInit) => void) {
   return vi
     .spyOn(globalThis, "fetch")
-    .mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    .mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
       capture?.(init ?? {});
-      return new Response(JSON.stringify(body), {
-        status: 200,
-        statusText: "OK",
-        headers: { "Content-Type": "application/json" },
-      });
+      return Promise.resolve(
+        new Response(JSON.stringify(body), {
+          status: 200,
+          statusText: "OK",
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
     });
 }
 
@@ -105,7 +107,7 @@ describe("Synthetic utility API endpoints", () => {
 
 describe("resolveSyntheticClientOptions", () => {
   it("requires the key for direct calls and skips it for authless proxies", async () => {
-    const getApiKey = vi.fn(async () => "synthetic-key");
+    const getApiKey = vi.fn(() => Promise.resolve("synthetic-key"));
 
     const direct = await resolveSyntheticClientOptions({}, getApiKey);
     expect(direct).toEqual({
@@ -126,12 +128,12 @@ describe("resolveSyntheticClientOptions", () => {
   });
 
   it("returns null when auth is required but no key is available", async () => {
-    const result = await resolveSyntheticClientOptions({}, async () => undefined);
+    const result = await resolveSyntheticClientOptions({}, () => Promise.resolve(undefined));
     expect(result).toBeNull();
   });
 
   it("does not invoke the key resolver for authless proxies", async () => {
-    const getApiKey = vi.fn(async () => "should-not-be-called");
+    const getApiKey = vi.fn(() => Promise.resolve("should-not-be-called"));
 
     const result = await resolveSyntheticClientOptions(
       { proxyUrl: "https://proxy.example.com", proxyRequiresAuth: false },

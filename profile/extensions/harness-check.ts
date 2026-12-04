@@ -121,6 +121,43 @@ function sameOwner(
   return left.sessionId === right.sessionId && left.generation === right.generation;
 }
 
+function assertLiveResult(
+  signal: AbortSignal | undefined,
+  owner: CapturedHostIdentity["owner"],
+  dependencies: HarnessCheckExecutionDependencies,
+): void {
+  if (signal?.aborted) throw new Error("harness check cancelled");
+  if (!sameOwner(owner, dependencies.currentOwner())) {
+    throw new Error("harness check result is stale because the session changed");
+  }
+}
+
+function profileMarkerChecks(
+  configRoot: string,
+  profileMarker: ProfileMarkerObservation,
+): HarnessReport["checks"] {
+  if (profileMarker.status !== "valid") {
+    return [{ id: "profile-marker", status: "warn", detail: profileMarker.reason }];
+  }
+  const expectedCheckout = path.resolve(configRoot, "..");
+  const matches = path.resolve(profileMarker.marker.checkout) === expectedCheckout;
+  return [
+    {
+      id: "profile-marker",
+      status: matches ? "pass" : "warn",
+      detail: matches
+        ? `Profile marker matches ${expectedCheckout}`
+        : `Profile marker checkout ${profileMarker.marker.checkout} differs from ${expectedCheckout}`,
+    },
+    {
+      id: "profile-launcher",
+      status: profileMarker.warning ? "warn" : "pass",
+      detail:
+        profileMarker.warning ?? `Recorded Pi launcher reports ${profileMarker.observedPiVersion}`,
+    },
+  ];
+}
+
 export async function executeHarnessCheck(
   input: HarnessCheckInput,
   signal: AbortSignal | undefined,
@@ -141,49 +178,16 @@ export async function executeHarnessCheck(
     ...(hostTools !== undefined && { activeHostTools: hostTools }),
     signal,
   });
-  if (signal?.aborted) throw new Error("harness check cancelled");
-  if (!sameOwner(identity.owner, dependencies.currentOwner())) {
-    throw new Error("harness check result is stale because the session changed");
-  }
+  assertLiveResult(signal, identity.owner, dependencies);
   if (!dependencies.readProfileMarker) return report;
   const profileMarker = await dependencies.readProfileMarker();
-  if (signal?.aborted) throw new Error("harness check cancelled");
-  if (!sameOwner(identity.owner, dependencies.currentOwner())) {
-    throw new Error("harness check result is stale because the session changed");
-  }
-  const checks: HarnessReport["checks"] = [...report.checks];
-  if (profileMarker.status !== "valid") {
-    checks.push({
-      id: "profile-marker",
-      status: "warn",
-      detail: profileMarker.reason,
-    });
-  } else {
-    const expectedCheckout = path.resolve(report.configRoot, "..");
-    const matches = path.resolve(profileMarker.marker.checkout) === expectedCheckout;
-    checks.push({
-      id: "profile-marker",
-      status: matches ? "pass" : "warn",
-      detail: matches
-        ? `Profile marker matches ${expectedCheckout}`
-        : `Profile marker checkout ${profileMarker.marker.checkout} differs from ${expectedCheckout}`,
-    });
-    checks.push({
-      id: "profile-launcher",
-      status: profileMarker.warning ? "warn" : "pass",
-      detail:
-        profileMarker.warning ?? `Recorded Pi launcher reports ${profileMarker.observedPiVersion}`,
-    });
-  }
-  return {
-    ...report,
-    status:
-      checks.some((check) => check.status === "warn") && report.status === "pass"
-        ? "warn"
-        : report.status,
-    checks,
-    profileMarker,
-  };
+  assertLiveResult(signal, identity.owner, dependencies);
+  const checks: HarnessReport["checks"] = [
+    ...report.checks,
+    ...profileMarkerChecks(report.configRoot, profileMarker),
+  ];
+  const warned = checks.some((check) => check.status === "warn") && report.status === "pass";
+  return { ...report, status: warned ? "warn" : report.status, checks, profileMarker };
 }
 
 function isTestRegistration(
@@ -196,7 +200,9 @@ export default function harnessCheckExtension(host: ExtensionAPI | HarnessCheckR
   const registration: HarnessCheckRegistration = isTestRegistration(host)
     ? host
     : {
-        registerHarnessCheckTool: (tool) => host.registerTool(tool),
+        registerHarnessCheckTool: (tool) => {
+          host.registerTool(tool);
+        },
         onSessionStart: (handler) => {
           host.on("session_start", handler);
         },

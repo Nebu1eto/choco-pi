@@ -1,6 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MODEL_GUIDANCE_START } from "./lib/model-guidance.ts";
-import { isJsonRecord, isString, type JsonRecord, type JsonValue } from "./lib/runtime-values.ts";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeProperty,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "./lib/runtime-values.ts";
 
 export const COMPOSED_PROMPT_MARKER = MODEL_GUIDANCE_START;
 
@@ -8,14 +15,18 @@ export function isComposedPrompt(systemPrompt: string): boolean {
   return systemPrompt.includes(COMPOSED_PROMPT_MARKER);
 }
 
-function replaceContent(content: JsonValue, livePrompt: string, composed: string): JsonValue {
+function replaceContent(
+  content: RuntimeProperty,
+  livePrompt: string,
+  composed: string,
+): RuntimeProperty {
   if (isString(content)) return content === livePrompt ? composed : content;
-  if (!Array.isArray(content)) return content;
+  if (!isRuntimeArray(content)) return content;
   let changed = false;
   const next = content.map((part) => {
-    if (!isJsonRecord(part) || !isString(part.text) || part.text !== livePrompt) return part;
+    if (!isRuntimeRecord(part) || !isString(part.text) || part.text !== livePrompt) return part;
     if (part.type !== "text" && part.type !== "input_text") return part;
-    const block: JsonRecord = part;
+    const block: RuntimeRecord = part;
     changed = true;
     return { ...block, text: composed };
   });
@@ -23,19 +34,19 @@ function replaceContent(content: JsonValue, livePrompt: string, composed: string
 }
 
 function replaceSystemMessages(
-  messages: JsonValue,
+  messages: RuntimeProperty,
   livePrompt: string,
   composed: string,
-): JsonValue {
-  if (!Array.isArray(messages)) return messages;
+): RuntimeProperty {
+  if (!isRuntimeArray(messages)) return messages;
   let changed = false;
   const next = messages.map((message) => {
-    if (!isJsonRecord(message) || (message.role !== "system" && message.role !== "developer")) {
+    if (!isRuntimeRecord(message) || (message.role !== "system" && message.role !== "developer")) {
       return message;
     }
     const content = replaceContent(message.content, livePrompt, composed);
     if (content === message.content) return message;
-    const record: JsonRecord = message;
+    const record: RuntimeRecord = message;
     changed = true;
     return { ...record, content };
   });
@@ -43,29 +54,24 @@ function replaceSystemMessages(
 }
 
 export function restoreComposedPrompt(
-  payload: JsonValue,
+  payload: RuntimeValue,
   livePrompt: string,
   composed: string,
-): JsonRecord | undefined {
-  if (!isJsonRecord(payload) || livePrompt === composed) return undefined;
-  const source: JsonRecord = payload;
-  const next: JsonRecord = { ...source };
-  let changed = false;
+): RuntimeRecord | undefined {
+  if (!isRuntimeRecord(payload) || livePrompt === composed) return undefined;
+  const source: RuntimeRecord = payload;
+  const replacements = new Map<string, RuntimeProperty>();
   for (const key of ["system", "instructions", "systemInstruction"] as const) {
     if (!(key in source)) continue;
     const replaced = replaceContent(source[key], livePrompt, composed);
-    if (replaced === source[key]) continue;
-    next[key] = replaced;
-    changed = true;
+    if (replaced !== source[key]) replacements.set(key, replaced);
   }
   for (const key of ["messages", "input"] as const) {
     if (!(key in source)) continue;
     const replaced = replaceSystemMessages(source[key], livePrompt, composed);
-    if (replaced === source[key]) continue;
-    next[key] = replaced;
-    changed = true;
+    if (replaced !== source[key]) replacements.set(key, replaced);
   }
-  return changed ? next : undefined;
+  return replacements.size > 0 ? { ...source, ...Object.fromEntries(replacements) } : undefined;
 }
 
 interface GuardState {
@@ -101,8 +107,12 @@ export function registerStableSystemPrompt(pi: ExtensionAPI): void {
     state.pendingCapture = false;
   };
 
-  pi.on("session_start", (_event, ctx) => reset(sessionIdOf(ctx)));
-  pi.on("session_shutdown", () => reset(undefined));
+  pi.on("session_start", (_event, ctx) => {
+    reset(sessionIdOf(ctx));
+  });
+  pi.on("session_shutdown", () => {
+    reset(undefined);
+  });
   pi.on("before_agent_start", () => {
     state.pendingCapture = true;
   });
@@ -118,8 +128,7 @@ export function registerStableSystemPrompt(pi: ExtensionAPI): void {
     if (composed === undefined || sessionIdOf(ctx) !== state.sessionId) return undefined;
     const livePrompt = livePromptOf(ctx);
     if (livePrompt === undefined || isComposedPrompt(livePrompt)) return undefined;
-    // SAFETY: Pi supplies provider payloads as JSON request bodies at this host boundary.
-    return restoreComposedPrompt(event.payload as JsonValue, livePrompt, composed);
+    return restoreComposedPrompt(event.payload, livePrompt, composed);
   });
 }
 

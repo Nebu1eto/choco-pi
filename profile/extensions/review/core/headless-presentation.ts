@@ -195,6 +195,44 @@ function hiddenLimitation(
   return { line: bounded.text, truncated: bounded.truncated };
 }
 
+type TrimmableSection = { remaining: () => number; dropLast: () => number };
+
+type TrimmableList = HeadlessReviewPresentation[
+  | "diffUnits"
+  | "savedReviews"
+  | "risks"
+  | "locations"];
+
+function trimmableSection(items: TrimmableList): TrimmableSection {
+  const sizes = items.map((item) => bytes(JSON.stringify(item)));
+  return {
+    remaining: () => items.length,
+    dropLast: () => {
+      const separatorBytes = items.length > 1 ? 1 : 0;
+      items.pop();
+      return (sizes.pop() ?? 0) + separatorBytes;
+    },
+  };
+}
+
+function clearUnifiedDiffs(
+  presentation: HeadlessReviewPresentation,
+  serializedBytes: number,
+): number {
+  let remaining = serializedBytes;
+  const unified = presentation.unifiedDiffs ?? [];
+  for (let index = unified.length - 1; index >= 0; index -= 1) {
+    if (remaining <= MAX_HEADLESS_PRESENTATION_BYTES) return remaining;
+    const unit = unified[index];
+    if (unit === undefined || unit.diff === "") continue;
+    const before = bytes(JSON.stringify(unit));
+    unit.diff = "";
+    unit.truncated = true;
+    remaining -= before - bytes(JSON.stringify(unit));
+  }
+  return remaining;
+}
+
 function enforceTotalBound(presentation: HeadlessReviewPresentation): void {
   let serializedBytes = bytes(JSON.stringify(presentation));
   if (serializedBytes <= MAX_HEADLESS_PRESENTATION_BYTES) return;
@@ -203,132 +241,141 @@ function enforceTotalBound(presentation: HeadlessReviewPresentation): void {
     presentation.truncated = true;
     serializedBytes += bytes("true") - bytes("false");
   }
-  const diffUnitBytes = presentation.diffUnits.map((unit) => bytes(JSON.stringify(unit)));
-  const unified = presentation.unifiedDiffs ?? [];
-  for (let index = unified.length - 1; index >= 0; index -= 1) {
-    if (serializedBytes <= MAX_HEADLESS_PRESENTATION_BYTES) return;
-    const unit = unified[index];
-    if (unit === undefined || unit.diff === "") continue;
-    const before = bytes(JSON.stringify(unit));
-    unit.diff = "";
-    unit.truncated = true;
-    serializedBytes -= before - bytes(JSON.stringify(unit));
-  }
-  const savedReviewBytes = presentation.savedReviews.map((review) => bytes(JSON.stringify(review)));
-  const riskBytes = presentation.risks.map((risk) => bytes(JSON.stringify(risk)));
-  const locationBytes = presentation.locations.map((location) => bytes(JSON.stringify(location)));
-
+  const diffUnits = trimmableSection(presentation.diffUnits);
+  serializedBytes = clearUnifiedDiffs(presentation, serializedBytes);
+  if (serializedBytes <= MAX_HEADLESS_PRESENTATION_BYTES) return;
+  const sections = [
+    diffUnits,
+    trimmableSection(presentation.savedReviews),
+    trimmableSection(presentation.risks),
+    trimmableSection(presentation.locations),
+  ];
   while (serializedBytes > MAX_HEADLESS_PRESENTATION_BYTES) {
-    if (presentation.diffUnits.length > 0) {
-      const separatorBytes = presentation.diffUnits.length > 1 ? 1 : 0;
-      presentation.diffUnits.pop();
-      serializedBytes -= (diffUnitBytes.pop() ?? 0) + separatorBytes;
-      continue;
-    }
-    if (presentation.savedReviews.length > 0) {
-      const separatorBytes = presentation.savedReviews.length > 1 ? 1 : 0;
-      presentation.savedReviews.pop();
-      serializedBytes -= (savedReviewBytes.pop() ?? 0) + separatorBytes;
-      continue;
-    }
-    if (presentation.risks.length > 0) {
-      const separatorBytes = presentation.risks.length > 1 ? 1 : 0;
-      presentation.risks.pop();
-      serializedBytes -= (riskBytes.pop() ?? 0) + separatorBytes;
-      continue;
-    }
-    if (presentation.locations.length > 0) {
-      const separatorBytes = presentation.locations.length > 1 ? 1 : 0;
-      presentation.locations.pop();
-      serializedBytes -= (locationBytes.pop() ?? 0) + separatorBytes;
-      continue;
-    }
-    break;
+    const section = sections.find((candidate) => candidate.remaining() > 0);
+    if (!section) break;
+    serializedBytes -= section.dropLast();
   }
+}
+
+type BoundedLabels = { items: string[]; truncated: boolean };
+
+type FileUnits = {
+  locations: HeadlessReviewLocation[];
+  diffUnits: HeadlessReviewDiffUnit[];
+  unifiedDiffs: HeadlessReviewUnifiedDiff[];
+  truncated: boolean;
+};
+
+type ReviewFile = HeadlessReviewPresentationInput["model"]["files"][number];
+
+function boundedLabels(labels: readonly string[], overflow: boolean): BoundedLabels {
+  let truncated = overflow;
+  const items = labels.map((label) => {
+    const bounded = truncateText(label, MAX_LABEL_BYTES);
+    truncated ||= bounded.truncated;
+    return bounded.text;
+  });
+  return { items, truncated };
+}
+
+function addMarkdownUnit(units: FileUnits, file: ReviewFile, path: TruncatedText): void {
+  const diff = unifiedDiff(file);
+  const unitTruncated = diff.truncated || path.truncated;
+  units.truncated ||= unitTruncated;
+  const unit: HeadlessReviewUnifiedDiff = { path: path.text, diff: diff.text, chars: diff.chars };
+  if (unitTruncated) unit.truncated = true;
+  units.unifiedDiffs.push(unit);
+}
+
+function addSideBySideUnit(units: FileUnits, file: ReviewFile, path: TruncatedText): void {
+  const oldSide = reconstructSide(file, "old");
+  const newSide = reconstructSide(file, "new");
+  const unitTruncated = oldSide.truncated || newSide.truncated || path.truncated;
+  units.truncated ||= unitTruncated;
+  const unit: HeadlessReviewDiffUnit = {
+    path: path.text,
+    oldText: oldSide.text,
+    newText: newSide.text,
+  };
+  if (unitTruncated) unit.truncated = true;
+  units.diffUnits.push(unit);
+}
+
+function collectFileUnits(input: HeadlessReviewPresentationInput): FileUnits {
+  const units: FileUnits = {
+    locations: [],
+    diffUnits: [],
+    unifiedDiffs: [],
+    truncated: input.model.files.length > MAX_HEADLESS_REVIEW_FILES,
+  };
+  for (const file of input.model.files.slice(0, MAX_HEADLESS_REVIEW_FILES)) {
+    if (isHiddenInModel(input.model, file)) continue;
+    const boundedPath = truncateText(file.path, MAX_PATH_BYTES);
+    units.truncated ||= boundedPath.truncated;
+    units.locations.push({ path: boundedPath.text, line: firstChangedLine(file) });
+    if (input.format === "markdown") addMarkdownUnit(units, file, boundedPath);
+    else addSideBySideUnit(units, file, boundedPath);
+  }
+  return units;
+}
+
+function reviewSummary(input: HeadlessReviewPresentationInput): string {
+  const { files } = input.model;
+  const additions = files.reduce((total, file) => total + file.additions, 0);
+  const deletions = files.reduce((total, file) => total + file.deletions, 0);
+  const hunks = files.reduce((total, file) => total + file.hunks.length, 0);
+  const riskyFiles = input.assessments.files.filter((file) => file.riskScore > 0);
+  const riskFindings = riskyFiles.reduce((total, file) => total + file.reasons.length, 0);
+  return `${files.length} files, ${hunks} hunks, ${additions} insertions, ${deletions} deletions; ${riskyFiles.length} risky files, ${riskFindings} risk findings`;
+}
+
+function boundedRisks(input: HeadlessReviewPresentationInput): BoundedLabels {
+  const renderedRisks = input.assessments.files
+    .filter((file) => file.riskScore > 0)
+    .flatMap((file) =>
+      file.reasons.length === 0 ? [] : [renderRisk(file.path, file.riskScore, file.reasons)],
+    );
+  return boundedLabels(
+    renderedRisks.slice(0, MAX_HEADLESS_RISKS),
+    renderedRisks.length > MAX_HEADLESS_RISKS,
+  );
+}
+
+function boundedSavedReviews(input: HeadlessReviewPresentationInput): BoundedLabels {
+  const orderedReviews = [...input.savedReviews].sort(
+    (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
+  );
+  return boundedLabels(
+    orderedReviews.slice(0, MAX_HEADLESS_SAVED_REVIEWS).map(renderSavedReview),
+    orderedReviews.length > MAX_HEADLESS_SAVED_REVIEWS,
+  );
 }
 
 export function createHeadlessReviewPresentation(
   input: HeadlessReviewPresentationInput,
 ): HeadlessReviewPresentation {
-  let truncated = input.model.files.length > MAX_HEADLESS_REVIEW_FILES;
-  const files = input.model.files.slice(0, MAX_HEADLESS_REVIEW_FILES);
-  const locations: HeadlessReviewLocation[] = [];
-  const diffUnits: HeadlessReviewDiffUnit[] = [];
-  const markdown = input.format === "markdown";
-  const unifiedDiffs: HeadlessReviewUnifiedDiff[] = [];
-
-  for (const file of files) {
-    if (isHiddenInModel(input.model, file)) continue;
-    const boundedPath = truncateText(file.path, MAX_PATH_BYTES);
-    truncated ||= boundedPath.truncated;
-    locations.push({ path: boundedPath.text, line: firstChangedLine(file) });
-    if (markdown) {
-      const diff = unifiedDiff(file);
-      const unitTruncated = diff.truncated || boundedPath.truncated;
-      truncated ||= unitTruncated;
-      const unit: HeadlessReviewUnifiedDiff = {
-        path: boundedPath.text,
-        diff: diff.text,
-        chars: diff.chars,
-      };
-      if (unitTruncated) unit.truncated = true;
-      unifiedDiffs.push(unit);
-      continue;
-    }
-    const oldSide = reconstructSide(file, "old");
-    const newSide = reconstructSide(file, "new");
-    const unitTruncated = oldSide.truncated || newSide.truncated || boundedPath.truncated;
-    truncated ||= unitTruncated;
-    const unit: HeadlessReviewDiffUnit = {
-      path: boundedPath.text,
-      oldText: oldSide.text,
-      newText: newSide.text,
-    };
-    if (unitTruncated) unit.truncated = true;
-    diffUnits.push(unit);
-  }
-
-  const additions = input.model.files.reduce((total, file) => total + file.additions, 0);
-  const deletions = input.model.files.reduce((total, file) => total + file.deletions, 0);
-  const hunks = input.model.files.reduce((total, file) => total + file.hunks.length, 0);
-  const riskyFiles = input.assessments.files.filter((file) => file.riskScore > 0);
-  const riskFindings = riskyFiles.reduce((total, file) => total + file.reasons.length, 0);
-
-  const renderedRisks = riskyFiles.flatMap((file) =>
-    file.reasons.length === 0 ? [] : [renderRisk(file.path, file.riskScore, file.reasons)],
-  );
-  if (renderedRisks.length > MAX_HEADLESS_RISKS) truncated = true;
-  const risks = renderedRisks.slice(0, MAX_HEADLESS_RISKS).map((risk) => {
-    const bounded = truncateText(risk, MAX_LABEL_BYTES);
-    truncated ||= bounded.truncated;
-    return bounded.text;
-  });
-
-  const orderedReviews = [...input.savedReviews].sort(
-    (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
-  );
-  if (orderedReviews.length > MAX_HEADLESS_SAVED_REVIEWS) truncated = true;
-  const savedReviews = orderedReviews.slice(0, MAX_HEADLESS_SAVED_REVIEWS).map((record) => {
-    const bounded = truncateText(renderSavedReview(record), MAX_LABEL_BYTES);
-    truncated ||= bounded.truncated;
-    return bounded.text;
-  });
-
+  const units = collectFileUnits(input);
+  const risks = boundedRisks(input);
+  const savedReviews = boundedSavedReviews(input);
   const title = truncateText(`Review: ${describeReviewTarget(input.target)}`, MAX_LABEL_BYTES);
-  truncated ||= title.truncated;
   const limits = readLimitations(input.model);
-  truncated ||= limits.truncated;
   const hidden = hiddenLimitation(
     input.model.files.filter((file) => isHiddenInModel(input.model, file)).map(hiddenName),
   );
-  if (hidden) truncated ||= hidden.truncated;
+  const truncated =
+    units.truncated ||
+    risks.truncated ||
+    savedReviews.truncated ||
+    title.truncated ||
+    limits.truncated ||
+    (hidden?.truncated ?? false);
   const presentation: HeadlessReviewPresentation = {
     title: title.text,
-    summary: `${input.model.files.length} files, ${hunks} hunks, ${additions} insertions, ${deletions} deletions; ${riskyFiles.length} risky files, ${riskFindings} risk findings`,
-    locations,
-    diffUnits,
-    risks,
-    savedReviews,
+    summary: reviewSummary(input),
+    locations: units.locations,
+    diffUnits: units.diffUnits,
+    risks: risks.items,
+    savedReviews: savedReviews.items,
     limitations: [
       "This headless review is read-only. Comment editing, approve/reject decisions, and pull-request submission remain TUI-only in this phase.",
       ...limits.lines,
@@ -336,11 +383,10 @@ export function createHeadlessReviewPresentation(
     ],
     truncated,
   };
-  if (markdown) presentation.unifiedDiffs = unifiedDiffs;
+  if (input.format === "markdown") presentation.unifiedDiffs = units.unifiedDiffs;
   enforceTotalBound(presentation);
   return presentation;
 }
-
 export function renderHeadlessReview(presentation: HeadlessReviewPresentation): string[] {
   const lines = [presentation.title, presentation.summary];
   if (presentation.truncated) lines.push("Output was truncated by headless review bounds.");

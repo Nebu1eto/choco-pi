@@ -10,7 +10,7 @@ type Listener = (snapshot: QuotaSnapshot) => void;
 
 export class QuotaStore {
   private snapshot: QuotaSnapshot | undefined;
-  private listeners = new Set<Listener>();
+  private readonly listeners = new Set<Listener>();
   private lastHeaderIngestAt = 0;
   private inFlightRefresh: Promise<QuotaSnapshot | undefined> | undefined;
   private inFlightId = 0;

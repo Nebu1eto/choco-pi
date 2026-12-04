@@ -39,16 +39,16 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*",
     "jpeg-js": "0.4.4",
     "pngjs": "7.0.0",
-    "proxy-from-env": "1.1.0",
-    "smol-toml": "1.7.1",
+    "proxy-from-env": "2.1.0",
+    "smol-toml": "1.9.1",
     "tree-sitter-bash": "0.25.1",
-    "web-tree-sitter": "0.26.12"
+    "web-tree-sitter": "0.27.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "~1.8.0",

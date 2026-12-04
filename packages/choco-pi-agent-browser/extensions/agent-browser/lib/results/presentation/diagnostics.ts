@@ -1,4 +1,12 @@
-import { hasRuntimeType, isRecord } from "../../parsing.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  parseJsonForRedaction,
+  type RuntimeRecord,
+} from "../../parsing.ts";
 import {
   isSensitiveFieldName,
   redactSensitiveText,
@@ -11,6 +19,7 @@ import type {
   AgentBrowserResultValue,
   NetworkRouteDiagnostic,
 } from "../contracts.ts";
+import { parseAgentBrowserResultValue } from "../runtime-guards.ts";
 import {
   classifyNetworkRequestFailure,
   isApiLikeNetworkRequest,
@@ -103,38 +112,43 @@ const AUTH_SHOW_SAFE_FIELDS = [
   "updatedAt",
 ] as const;
 
-export function getTabSummary<Value>(data: Record<string, Value>): string | undefined {
-  const tabs = Array.isArray(data.tabs) ? data.tabs : undefined;
-  if (!tabs) return undefined;
+function getTrimmedStringField<Value>(
+  data: Record<string, Value>,
+  key: string,
+): string | undefined {
+  const value = data[key];
+  return hasRuntimeType(value, "string") && value.trim().length > 0 ? value.trim() : undefined;
+}
 
-  const lines = tabs.map((tab, index) => {
-    if (!isRecord(tab)) return `${index}: <invalid tab>`;
-    const marker = tab.active === true ? "*" : "-";
-    const title = hasRuntimeType(tab.title, "string") ? tab.title : "(untitled)";
-    const url = hasRuntimeType(tab.url, "string") ? tab.url : "(no url)";
-    const label =
-      hasRuntimeType(tab.label, "string") && tab.label.trim().length > 0
-        ? tab.label.trim()
-        : undefined;
-    const tabSelector =
-      hasRuntimeType(tab.tabId, "string") && tab.tabId.trim().length > 0
-        ? tab.tabId.trim()
-        : label
-          ? label
-          : hasRuntimeType(tab.index, "number")
-            ? String(tab.index)
-            : String(index);
-    const labelText =
-      label && label !== tabSelector ? ` label=${redactModelFacingText(label)}` : "";
-    const targetId =
-      hasRuntimeType(tab.targetId, "string") && tab.targetId.trim().length > 0
-        ? tab.targetId.trim()
-        : undefined;
-    const targetText =
-      targetId && targetId !== tabSelector ? ` target=${redactModelFacingText(targetId)}` : "";
-    return `${marker} [${tabSelector}]${labelText}${targetText} ${title} — ${url}`;
-  });
-  return lines.join("\n");
+function getTabSelector<Value>(
+  tab: Record<string, Value>,
+  label: string | undefined,
+  index: number,
+): string {
+  const tabId = getTrimmedStringField(tab, "tabId");
+  if (tabId) return tabId;
+  if (label) return label;
+  return hasRuntimeType(tab.index, "number") ? String(tab.index) : String(index);
+}
+
+function formatTabLine(tab: RuntimeValue, index: number): string {
+  if (!isRecord(tab)) return `${index}: <invalid tab>`;
+  const marker = tab.active === true ? "*" : "-";
+  const title = hasRuntimeType(tab.title, "string") ? tab.title : "(untitled)";
+  const url = hasRuntimeType(tab.url, "string") ? tab.url : "(no url)";
+  const label = getTrimmedStringField(tab, "label");
+  const tabSelector = getTabSelector(tab, label, index);
+  const labelText = label && label !== tabSelector ? ` label=${redactModelFacingText(label)}` : "";
+  const targetId = getTrimmedStringField(tab, "targetId");
+  const targetText =
+    targetId && targetId !== tabSelector ? ` target=${redactModelFacingText(targetId)}` : "";
+  return `${marker} [${tabSelector}]${labelText}${targetText} ${title} — ${url}`;
+}
+
+export function getTabSummary<Value>(data: Record<string, Value>): string | undefined {
+  const tabs = isRuntimeArray(data.tabs) ? data.tabs : undefined;
+  if (!tabs) return undefined;
+  return tabs.map(formatTabLine).join("\n");
 }
 
 export function getStreamSummary<Value>(data: Record<string, Value>): string | undefined {
@@ -192,182 +206,258 @@ function isClearDiagnosticCommand(commandInfo: CommandInfo): boolean {
   );
 }
 
+type DiagnosticSummarizer = <Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+) => string | undefined;
+
+function summarizeSession<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const sessions = getArrayField(data, "sessions");
+  if (sessions) return `Sessions: ${filterCallerOwnedSessionListItems(sessions).length}`;
+  const session = getStringField(data, "session");
+  return session ? `Session: ${session}` : undefined;
+}
+
+function summarizeProfiles<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const profiles = getArrayField(data, "profiles");
+  return profiles ? `Chrome profiles: ${profiles.length}` : undefined;
+}
+
+function summarizeAuth<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const profiles = getArrayField(data, "profiles");
+  if (profiles) return `Auth profiles: ${profiles.length}`;
+  const name =
+    getStringField(data, "name") ?? getStringField(data, "profile") ?? commandInfo.subcommand;
+  if (!name) return undefined;
+  if (commandInfo.subcommand === "show") return `Auth profile: ${name}`;
+  if (["save", "login", "delete"].includes(commandInfo.subcommand ?? ""))
+    return `Auth ${commandInfo.subcommand}: ${name}`;
+  return undefined;
+}
+
+function isClearedResult<Value>(data: Record<string, Value>): boolean {
+  return data.cleared === true || data.clear === true;
+}
+
+function summarizeCookies<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const cookies = getArrayField(data, "cookies");
+  if (cookies) return `Cookies: ${cookies.length}`;
+  const name = getStringField(data, "name");
+  if (name) return name;
+  if (data.set === true) return "Cookie set";
+  return isClearedResult(data) ? "Cookies cleared" : undefined;
+}
+
+function summarizeStorage<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const entries = getArrayField(data, "entries") ?? getArrayField(data, "items");
+  if (entries) return `Storage entries: ${entries.length}`;
+  const key = getStringField(data, "key");
+  const setsValue =
+    commandInfo.subcommand === "set" || data.set === true || Object.hasOwn(data, "value");
+  if (key && setsValue) return `Storage set: ${key}`;
+  return isClearedResult(data) ? "Storage cleared" : undefined;
+}
+
+function summarizeDialog<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  if (hasRuntimeType(data.open, "boolean")) return data.open ? "Dialog open" : "No dialog open";
+  if (data.accepted === true) return "Dialog accepted";
+  return data.dismissed === true ? "Dialog dismissed" : undefined;
+}
+
+function summarizeFrame<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const frame =
+    getStringField(data, "frame") ??
+    getStringField(data, "name") ??
+    getStringField(data, "selector") ??
+    commandInfo.subcommand;
+  return frame ? `Frame: ${frame}` : undefined;
+}
+
+function summarizeState<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const states = getArrayField(data, "states") ?? getArrayField(data, "files");
+  if (states) {
+    const visibleStates =
+      commandInfo.subcommand === "list" ? filterCallerOwnedStateListItems(states) : states;
+    return `States: ${visibleStates.length}`;
+  }
+  if (commandInfo.subcommand === "load") return undefined;
+  const stateName =
+    getStringField(data, "name") ??
+    getStringField(data, "file") ??
+    getStringField(data, "filename") ??
+    getStringField(data, "path") ??
+    commandInfo.subcommand;
+  return stateName ? `State ${commandInfo.subcommand ?? "result"}: ${stateName}` : undefined;
+}
+
+function summarizeNetworkRoute<Value>(
+  data: Record<string, Value>,
+  field: "routed" | "unrouted",
+): string | undefined {
+  return (
+    getStringField(data, field) ?? getStringField(data, "url") ?? getStringField(data, "pattern")
+  );
+}
+
+function summarizeNetwork<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const { subcommand } = commandInfo;
+  if (subcommand === "requests") {
+    const requests = getArrayField(data, "requests");
+    if (!requests) return undefined;
+    return isClearDiagnosticCommand(commandInfo)
+      ? `Network requests reset: ${requests.length} cleared`
+      : `Network requests: ${requests.length}`;
+  }
+  if (subcommand === "route") {
+    const routed = summarizeNetworkRoute(data, "routed");
+    return routed
+      ? `Network route: ${redactModelFacingTextIfSensitive(routed)}`
+      : "Network route configured";
+  }
+  if (subcommand === "unroute") {
+    const unrouted = summarizeNetworkRoute(data, "unrouted");
+    return unrouted
+      ? `Network unroute: ${redactModelFacingTextIfSensitive(unrouted)}`
+      : "Network route removed";
+  }
+  if (subcommand !== "har") return undefined;
+  const state = getStringField(data, "state") ?? getStringField(data, "status") ?? subcommand;
+  return `Network HAR: ${state}`;
+}
+
+function summarizeDiff(commandInfo: CommandInfo): string | undefined {
+  if (commandInfo.subcommand === "snapshot") return "Snapshot diff completed";
+  return commandInfo.subcommand === "url" ? "URL diff completed" : undefined;
+}
+
+function summarizeRecordingTool<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const state =
+    getStringField(data, "state") ?? getStringField(data, "status") ?? commandInfo.subcommand;
+  if (!state) return undefined;
+  return `${commandInfo.command === "trace" ? "Trace" : "Profiler"}: ${state}`;
+}
+
+function summarizeStream<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  if (commandInfo.subcommand === "disable") return "Stream disabled";
+  if (commandInfo.subcommand !== "enable") return undefined;
+  if (data.alreadyEnabled === true) return "Stream already enabled";
+  const port = hasRuntimeType(data.port, "number") ? ` on port ${data.port}` : "";
+  return `Stream enabled${port}`;
+}
+
+function summarizeClearableList<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+  field: string,
+  labels: { cleared: string; listed: string },
+): string | undefined {
+  const items = getArrayField(data, field);
+  if (!items) return undefined;
+  return isClearDiagnosticCommand(commandInfo)
+    ? `${labels.cleared}: ${items.length} cleared`
+    : `${labels.listed}: ${items.length}`;
+}
+
+function summarizeDashboard<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  if (hasRuntimeType(data.port, "number")) return `Dashboard running on port ${data.port}`;
+  if (data.stopped === true) return "Dashboard stopped";
+  if (data.stopped !== false) return undefined;
+  const reason = getStringField(data, "reason");
+  return reason ? `Dashboard not stopped: ${reason}` : "Dashboard not stopped";
+}
+
+function summarizeDoctor<Value>(
+  _commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  const status = getStringField(data, "status") ?? getStringField(data, "result");
+  if (status) return `Doctor: ${status}`;
+  const checks =
+    getArrayField(data, "checks") ??
+    getArrayField(data, "issues") ??
+    getArrayField(data, "problems");
+  return checks ? `Doctor: ${formatCount(checks.length, "item")}` : undefined;
+}
+
+const DIAGNOSTIC_SUMMARIZERS = new Map<string, DiagnosticSummarizer>([
+  ["session", summarizeSession],
+  ["profiles", summarizeProfiles],
+  ["auth", summarizeAuth],
+  ["cookies", summarizeCookies],
+  ["storage", summarizeStorage],
+  ["dialog", summarizeDialog],
+  ["frame", summarizeFrame],
+  ["state", summarizeState],
+  ["network", summarizeNetwork],
+  ["diff", summarizeDiff],
+  ["trace", summarizeRecordingTool],
+  ["profiler", summarizeRecordingTool],
+  ["highlight", () => "Element highlighted"],
+  ["inspect", () => "DevTools inspect opened"],
+  ["clipboard", (commandInfo) => `Clipboard ${commandInfo.subcommand ?? "completed"}`],
+  ["stream", summarizeStream],
+  ["chat", () => "Chat response"],
+  [
+    "console",
+    (commandInfo, data) =>
+      summarizeClearableList(commandInfo, data, "messages", {
+        cleared: "Console reset",
+        listed: "Console messages",
+      }),
+  ],
+  [
+    "errors",
+    (commandInfo, data) =>
+      summarizeClearableList(commandInfo, data, "errors", {
+        cleared: "Page errors reset",
+        listed: "Page errors",
+      }),
+  ],
+  ["dashboard", summarizeDashboard],
+  ["doctor", summarizeDoctor],
+]);
+
 export function formatDiagnosticSummary<Value>(
   commandInfo: CommandInfo,
   data: Record<string, Value>,
 ): string | undefined {
-  if (commandInfo.command === "session") {
-    const sessions = getArrayField(data, "sessions");
-    if (sessions) return `Sessions: ${filterCallerOwnedSessionListItems(sessions).length}`;
-    const session = getStringField(data, "session");
-    if (session) return `Session: ${session}`;
-  }
-
-  if (commandInfo.command === "profiles") {
-    const profiles = getArrayField(data, "profiles");
-    if (profiles) return `Chrome profiles: ${profiles.length}`;
-  }
-
-  if (commandInfo.command === "auth") {
-    const profiles = getArrayField(data, "profiles");
-    if (profiles) return `Auth profiles: ${profiles.length}`;
-    const name =
-      getStringField(data, "name") ?? getStringField(data, "profile") ?? commandInfo.subcommand;
-    if (name && commandInfo.subcommand === "show") return `Auth profile: ${name}`;
-    if (name && ["save", "login", "delete"].includes(commandInfo.subcommand ?? ""))
-      return `Auth ${commandInfo.subcommand}: ${name}`;
-  }
-
-  if (commandInfo.command === "cookies") {
-    const cookies = getArrayField(data, "cookies");
-    if (cookies) return `Cookies: ${cookies.length}`;
-    const name = getStringField(data, "name");
-    if (name) return name;
-    if (data.set === true) return "Cookie set";
-    if (data.cleared === true || data.clear === true) return "Cookies cleared";
-  }
-
-  if (commandInfo.command === "storage") {
-    const entries = getArrayField(data, "entries") ?? getArrayField(data, "items");
-    if (entries) return `Storage entries: ${entries.length}`;
-    const key = getStringField(data, "key");
-    if (
-      key &&
-      (commandInfo.subcommand === "set" || data.set === true || Object.hasOwn(data, "value"))
-    )
-      return `Storage set: ${key}`;
-    if (data.cleared === true || data.clear === true) return "Storage cleared";
-  }
-
-  if (commandInfo.command === "dialog") {
-    const open = hasRuntimeType(data.open, "boolean") ? data.open : undefined;
-    if (open !== undefined) return open ? "Dialog open" : "No dialog open";
-    if (data.accepted === true) return "Dialog accepted";
-    if (data.dismissed === true) return "Dialog dismissed";
-  }
-
-  if (commandInfo.command === "frame") {
-    const frame =
-      getStringField(data, "frame") ??
-      getStringField(data, "name") ??
-      getStringField(data, "selector") ??
-      commandInfo.subcommand;
-    if (frame) return `Frame: ${frame}`;
-  }
-
-  if (commandInfo.command === "state") {
-    const states = getArrayField(data, "states") ?? getArrayField(data, "files");
-    if (states) {
-      const visibleStates =
-        commandInfo.subcommand === "list" ? filterCallerOwnedStateListItems(states) : states;
-      return `States: ${visibleStates.length}`;
-    }
-    if (commandInfo.subcommand === "load") return undefined;
-    const stateName =
-      getStringField(data, "name") ??
-      getStringField(data, "file") ??
-      getStringField(data, "filename") ??
-      getStringField(data, "path") ??
-      commandInfo.subcommand;
-    if (stateName) return `State ${commandInfo.subcommand ?? "result"}: ${stateName}`;
-  }
-
-  if (commandInfo.command === "network") {
-    if (commandInfo.subcommand === "requests") {
-      const requests = getArrayField(data, "requests");
-      if (requests)
-        return isClearDiagnosticCommand(commandInfo)
-          ? `Network requests reset: ${requests.length} cleared`
-          : `Network requests: ${requests.length}`;
-    }
-    if (commandInfo.subcommand === "route") {
-      const routed =
-        getStringField(data, "routed") ??
-        getStringField(data, "url") ??
-        getStringField(data, "pattern");
-      return routed
-        ? `Network route: ${redactModelFacingTextIfSensitive(routed)}`
-        : "Network route configured";
-    }
-    if (commandInfo.subcommand === "unroute") {
-      const unrouted =
-        getStringField(data, "unrouted") ??
-        getStringField(data, "url") ??
-        getStringField(data, "pattern");
-      return unrouted
-        ? `Network unroute: ${redactModelFacingTextIfSensitive(unrouted)}`
-        : "Network route removed";
-    }
-    if (commandInfo.subcommand === "har") {
-      const state =
-        getStringField(data, "state") ?? getStringField(data, "status") ?? commandInfo.subcommand;
-      return `Network HAR: ${state}`;
-    }
-  }
-
-  if (commandInfo.command === "diff") {
-    if (commandInfo.subcommand === "snapshot") return "Snapshot diff completed";
-    if (commandInfo.subcommand === "url") return "URL diff completed";
-  }
-
-  if (["trace", "profiler"].includes(commandInfo.command ?? "")) {
-    const state =
-      getStringField(data, "state") ?? getStringField(data, "status") ?? commandInfo.subcommand;
-    if (state) return `${commandInfo.command === "trace" ? "Trace" : "Profiler"}: ${state}`;
-  }
-
-  if (commandInfo.command === "highlight") return "Element highlighted";
-  if (commandInfo.command === "inspect") return "DevTools inspect opened";
-  if (commandInfo.command === "clipboard")
-    return `Clipboard ${commandInfo.subcommand ?? "completed"}`;
-
-  if (commandInfo.command === "stream") {
-    if (commandInfo.subcommand === "enable") {
-      if (data.alreadyEnabled === true) return "Stream already enabled";
-      const port = hasRuntimeType(data.port, "number") ? ` on port ${data.port}` : "";
-      return `Stream enabled${port}`;
-    }
-    if (commandInfo.subcommand === "disable") return "Stream disabled";
-  }
-
-  if (commandInfo.command === "chat") return "Chat response";
-
-  if (commandInfo.command === "console") {
-    const messages = getArrayField(data, "messages");
-    if (messages)
-      return isClearDiagnosticCommand(commandInfo)
-        ? `Console reset: ${messages.length} cleared`
-        : `Console messages: ${messages.length}`;
-  }
-
-  if (commandInfo.command === "errors") {
-    const errors = getArrayField(data, "errors");
-    if (errors)
-      return isClearDiagnosticCommand(commandInfo)
-        ? `Page errors reset: ${errors.length} cleared`
-        : `Page errors: ${errors.length}`;
-  }
-
-  if (commandInfo.command === "dashboard") {
-    if (hasRuntimeType(data.port, "number")) return `Dashboard running on port ${data.port}`;
-    if (data.stopped === true) return "Dashboard stopped";
-    if (data.stopped === false) {
-      const reason = getStringField(data, "reason");
-      return reason ? `Dashboard not stopped: ${reason}` : "Dashboard not stopped";
-    }
-  }
-
-  if (commandInfo.command === "doctor") {
-    const status = getStringField(data, "status") ?? getStringField(data, "result");
-    if (status) return `Doctor: ${status}`;
-    const checks =
-      getArrayField(data, "checks") ??
-      getArrayField(data, "issues") ??
-      getArrayField(data, "problems");
-    if (checks) return `Doctor: ${formatCount(checks.length, "item")}`;
-  }
-
-  return undefined;
+  return DIAGNOSTIC_SUMMARIZERS.get(commandInfo.command ?? "")?.(commandInfo, data);
 }
 
 function formatSessionText<Value>(data: Record<string, Value>): string | undefined {
@@ -409,7 +499,7 @@ function formatSessionText<Value>(data: Record<string, Value>): string | undefin
   return session ? `Current session: ${redactModelFacingText(session)}` : undefined;
 }
 
-export function formatProfilesText<Value>(profiles: Value[], label: string): string {
+export function formatProfilesText(profiles: RuntimeValue[], label: string): string {
   if (profiles.length === 0) return `No ${label}.`;
   return profiles
     .map((item, index) => {
@@ -446,7 +536,7 @@ function getPreviewCandidate<Value>(
   return undefined;
 }
 
-function formatNetworkPreviewValue<Value>(value: Value, maxChars: number): string | undefined {
+function formatNetworkPreviewValue(value: RuntimeValue, maxChars: number): string | undefined {
   if (value === undefined || value === null) return undefined;
   const previewValue = hasRuntimeType(value, "string") ? parseJsonPreviewString(value) : value;
   const redacted = redactSensitiveValue(previewValue);
@@ -456,10 +546,10 @@ function formatNetworkPreviewValue<Value>(value: Value, maxChars: number): strin
   return truncateText(redactSensitiveText(normalized), maxChars);
 }
 
-function appendNetworkPreview<Value>(
+function appendNetworkPreview(
   lines: string[],
   label: string,
-  value: Value,
+  value: RuntimeValue,
   maxChars: number,
 ): void {
   const preview = formatNetworkPreviewValue(value, maxChars);
@@ -502,31 +592,51 @@ function formatNetworkRequestLine<Value>(item: Record<string, Value>, index: num
   return lines;
 }
 
-function formatNetworkRequestsText<Value>(
-  data: Record<string, Value>,
-  commandInfo: CommandInfo,
-): string | undefined {
-  const requests = getArrayField(data, "requests");
-  if (isClearDiagnosticCommand(commandInfo) && data.cleared === true && !requests)
-    return "Network request buffer cleared.";
-  if (!requests) return undefined;
-  if (isClearDiagnosticCommand(commandInfo)) {
-    return requests.length === 0
-      ? "Network request buffer cleared; no prior request rows were returned. This reset output is not evidence of current-page network activity."
-      : `Network request buffer cleared; upstream returned ${requests.length} cleared/stale row${requests.length === 1 ? "" : "s"}. Treat these as reset output, not current-page request failures.`;
+function formatClearedNetworkRequestsText(requestCount: number): string {
+  return requestCount === 0
+    ? "Network request buffer cleared; no prior request rows were returned. This reset output is not evidence of current-page network activity."
+    : `Network request buffer cleared; upstream returned ${requestCount} cleared/stale row${requestCount === 1 ? "" : "s"}. Treat these as reset output, not current-page request failures.`;
+}
+
+interface IndexedNetworkRequest {
+  index: number;
+  item: AgentBrowserResultValue;
+}
+
+function isArtifactNoiseRow(indexed: IndexedNetworkRequest): boolean {
+  return isRecord(indexed.item) && isNetworkArtifactNoiseRequest(indexed.item);
+}
+
+function getFailureRank(indexed: IndexedNetworkRequest): number {
+  const classification = isRecord(indexed.item)
+    ? classifyNetworkRequestFailure(indexed.item)
+    : undefined;
+  return classification?.impact === "actionable" ? 0 : 1;
+}
+
+function prioritizeFailedRequests(
+  previewRequests: IndexedNetworkRequest[],
+): IndexedNetworkRequest[] {
+  const failedRequests: IndexedNetworkRequest[] = [];
+  const normalRequests: IndexedNetworkRequest[] = [];
+  for (const indexed of previewRequests) {
+    if (isRecord(indexed.item) && classifyNetworkRequestFailure(indexed.item))
+      failedRequests.push(indexed);
+    else normalRequests.push(indexed);
   }
-  if (requests.length === 0)
-    return "No network requests captured. Scope: upstream session aggregate unless the upstream command output says it was cleared or filtered for this page.";
+  failedRequests.sort(
+    (left, right) => getFailureRank(left) - getFailureRank(right) || left.index - right.index,
+  );
+  return [...failedRequests, ...normalRequests];
+}
+
+function formatNetworkRequestPreview(requests: AgentBrowserResultValue[]): string {
   const shown = [
     "Scope: upstream session aggregate unless the upstream command output says it was cleared or filtered for this page; do not attribute old requests to the current page without URL/time evidence.",
   ];
   const indexedRequests = requests.map((item, index) => ({ index, item }));
-  const artifactNoiseRequests = indexedRequests.filter(
-    (indexed) => isRecord(indexed.item) && isNetworkArtifactNoiseRequest(indexed.item),
-  );
-  const previewRequests = indexedRequests.filter(
-    (indexed) => !(isRecord(indexed.item) && isNetworkArtifactNoiseRequest(indexed.item)),
-  );
+  const artifactNoiseCount = indexedRequests.filter(isArtifactNoiseRow).length;
+  const previewRequests = indexedRequests.filter((indexed) => !isArtifactNoiseRow(indexed));
   const networkFailureSummary = summarizeNetworkFailures(
     previewRequests.map((indexed) => indexed.item),
   );
@@ -535,30 +645,12 @@ function formatNetworkRequestsText<Value>(
       `Network failure summary: ${networkFailureSummary.actionableCount} actionable, ${networkFailureSummary.benignCount} benign low-impact (${networkFailureSummary.totalCount} total).`,
     );
   }
-  const failedRequests: typeof indexedRequests = [];
-  const normalRequests: typeof indexedRequests = [];
-  for (const indexed of previewRequests) {
-    if (isRecord(indexed.item) && classifyNetworkRequestFailure(indexed.item))
-      failedRequests.push(indexed);
-    else normalRequests.push(indexed);
-  }
-  if (artifactNoiseRequests.length > 0) {
+  if (artifactNoiseCount > 0) {
     shown.push(
-      `Diagnostic noise hidden from preview: ${artifactNoiseRequests.length} data:image/artifact request row${artifactNoiseRequests.length === 1 ? "" : "s"}; raw rows remain in details.data.requests.`,
+      `Diagnostic noise hidden from preview: ${artifactNoiseCount} data:image/artifact request row${artifactNoiseCount === 1 ? "" : "s"}; raw rows remain in details.data.requests.`,
     );
   }
-  failedRequests.sort((left, right) => {
-    const leftClassification = isRecord(left.item)
-      ? classifyNetworkRequestFailure(left.item)
-      : undefined;
-    const rightClassification = isRecord(right.item)
-      ? classifyNetworkRequestFailure(right.item)
-      : undefined;
-    const leftRank = leftClassification?.impact === "actionable" ? 0 : 1;
-    const rightRank = rightClassification?.impact === "actionable" ? 0 : 1;
-    return leftRank - rightRank || left.index - right.index;
-  });
-  const prioritizedRequests = [...failedRequests, ...normalRequests];
+  const prioritizedRequests = prioritizeFailedRequests(previewRequests);
   shown.push(
     ...prioritizedRequests.slice(0, DIAGNOSTIC_REQUEST_PREVIEW_LIMIT).flatMap(({ item, index }) => {
       if (!isRecord(item)) return [`${index + 1}. ${stringifyModelFacing(item)}`];
@@ -575,6 +667,21 @@ function formatNetworkRequestsText<Value>(
     );
   }
   return shown.join("\n");
+}
+
+function formatNetworkRequestsText<Value>(
+  data: Record<string, Value>,
+  commandInfo: CommandInfo,
+): string | undefined {
+  const requests = getArrayField(data, "requests");
+  const clearsRequests = isClearDiagnosticCommand(commandInfo);
+  if (clearsRequests && data.cleared === true && !requests)
+    return "Network request buffer cleared.";
+  if (!requests) return undefined;
+  if (clearsRequests) return formatClearedNetworkRequestsText(requests.length);
+  if (requests.length === 0)
+    return "No network requests captured. Scope: upstream session aggregate unless the upstream command output says it was cleared or filtered for this page.";
+  return formatNetworkRequestPreview(requests);
 }
 
 function formatNetworkRequestText<Value>(data: Record<string, Value>): string | undefined {
@@ -658,15 +765,17 @@ function getNetworkRequestActionCandidate<Value>(
   const requestId = getNetworkRequestId(item);
   if (!requestId) return undefined;
   const classification = classifyNetworkRequestFailure(item);
-  const kind: NetworkRequestActionCandidate<Value>["kind"] =
-    classification?.impact === "actionable"
-      ? "actionable"
-      : classification?.impact === "benign"
-        ? "benign"
-        : isApiLikeNetworkRequest(item)
-          ? "api"
-          : "request";
+  const kind = getNetworkRequestActionKind(item, classification?.impact);
   return { filter: getNetworkRequestPathFilter(item), item, kind, requestId };
+}
+
+function getNetworkRequestActionKind<Value>(
+  item: Record<string, Value>,
+  impact: string | undefined,
+): NetworkRequestActionCandidate<Value>["kind"] {
+  if (impact === "actionable") return "actionable";
+  if (impact === "benign") return "benign";
+  return isApiLikeNetworkRequest(item) ? "api" : "request";
 }
 
 function chooseNetworkRequestActionCandidate<Value>(
@@ -749,11 +858,66 @@ export function buildNetworkRouteDiagnosticsNextActions(
   return actions;
 }
 
-export function buildNetworkRequestsNextActions<Value>(
-  data: Value,
+function buildNetworkSourceLookupAction<Value>(
+  selected: NetworkRequestActionCandidate<Value>,
   sessionName: string | undefined,
-  routeDiagnostics?: NetworkRouteDiagnostic[],
-): AgentBrowserNextAction[] | undefined {
+  descriptor: string,
+): AgentBrowserNextAction {
+  const networkSourceLookup: NonNullable<
+    AgentBrowserNextAction["params"]
+  >["network_source_lookup"] = { request_id: selected.requestId };
+  if (sessionName) networkSourceLookup.session = sessionName;
+  return {
+    id: "trace-actionable-network-source",
+    params: { network_source_lookup: networkSourceLookup },
+    reason: `Look for local source candidates related to ${descriptor}.`,
+    safety:
+      "Read-only experimental helper; it reports bounded candidates and may miss bundled or dynamic call sites.",
+    tool: "agent_browser",
+  };
+}
+
+function buildNetworkPathFilterAction(
+  filter: string,
+  sessionName: string | undefined,
+): AgentBrowserNextAction {
+  return {
+    id: "filter-network-requests-by-path",
+    params: {
+      args: withOptionalSessionArgs(sessionName, ["network", "requests", "--filter", filter]),
+    },
+    reason: `List captured requests matching ${filter}.`,
+    safety:
+      "Read-only request-list filter; absence from a compact preview is not proof the request did not happen.",
+    tool: "agent_browser",
+  };
+}
+
+function buildNetworkReproActions(sessionName: string | undefined): AgentBrowserNextAction[] {
+  return [
+    {
+      id: "clear-network-requests-before-repro",
+      params: { args: withOptionalSessionArgs(sessionName, ["network", "requests", "--clear"]) },
+      reason:
+        "Clear the aggregate request buffer before reproducing the current-page network behavior.",
+      safety:
+        "This mutates only diagnostic buffers for the session; capture or inspect needed old rows first.",
+      tool: "agent_browser",
+    },
+    {
+      id: "start-network-har-capture",
+      params: { args: withOptionalSessionArgs(sessionName, ["network", "har", "start"]) },
+      reason: "Start HAR capture before reproducing the network behavior again.",
+      safety:
+        "HARs can contain URLs and headers; stop to an explicit path, inspect metadata, and avoid sharing sensitive captures.",
+      tool: "agent_browser",
+    },
+  ];
+}
+
+function selectNetworkRequestActionCandidate(
+  data: RuntimeValue,
+): NetworkRequestActionCandidate<RuntimeValue> | undefined {
   if (!isRecord(data)) return undefined;
   const requests = getArrayField(data, "requests");
   if (!requests) return undefined;
@@ -762,7 +926,15 @@ export function buildNetworkRequestsNextActions<Value>(
     const candidate = getNetworkRequestActionCandidate(item);
     return candidate ? [candidate] : [];
   });
-  const selected = chooseNetworkRequestActionCandidate(candidates);
+  return chooseNetworkRequestActionCandidate(candidates);
+}
+
+export function buildNetworkRequestsNextActions(
+  data: RuntimeValue,
+  sessionName: string | undefined,
+  routeDiagnostics?: NetworkRouteDiagnostic[],
+): AgentBrowserNextAction[] | undefined {
+  const selected = selectNetworkRequestActionCandidate(data);
   if (!selected) return undefined;
   const descriptor = formatNetworkRequestActionDescriptor(selected);
   const actions: AgentBrowserNextAction[] = [
@@ -778,62 +950,19 @@ export function buildNetworkRequestsNextActions<Value>(
     },
   ];
   if (selected.kind === "actionable") {
-    const networkSourceLookup: NonNullable<
-      AgentBrowserNextAction["params"]
-    >["network_source_lookup"] = { request_id: selected.requestId };
-    if (sessionName) networkSourceLookup.session = sessionName;
-    actions.push({
-      id: "trace-actionable-network-source",
-      params: { network_source_lookup: networkSourceLookup },
-      reason: `Look for local source candidates related to ${descriptor}.`,
-      safety:
-        "Read-only experimental helper; it reports bounded candidates and may miss bundled or dynamic call sites.",
-      tool: "agent_browser",
-    });
+    actions.push(buildNetworkSourceLookupAction(selected, sessionName, descriptor));
   }
-  if (selected.filter) {
-    actions.push({
-      id: "filter-network-requests-by-path",
-      params: {
-        args: withOptionalSessionArgs(sessionName, [
-          "network",
-          "requests",
-          "--filter",
-          selected.filter,
-        ]),
-      },
-      reason: `List captured requests matching ${selected.filter}.`,
-      safety:
-        "Read-only request-list filter; absence from a compact preview is not proof the request did not happen.",
-      tool: "agent_browser",
-    });
-  }
-  actions.push({
-    id: "clear-network-requests-before-repro",
-    params: { args: withOptionalSessionArgs(sessionName, ["network", "requests", "--clear"]) },
-    reason:
-      "Clear the aggregate request buffer before reproducing the current-page network behavior.",
-    safety:
-      "This mutates only diagnostic buffers for the session; capture or inspect needed old rows first.",
-    tool: "agent_browser",
-  });
-  actions.push({
-    id: "start-network-har-capture",
-    params: { args: withOptionalSessionArgs(sessionName, ["network", "har", "start"]) },
-    reason: "Start HAR capture before reproducing the network behavior again.",
-    safety:
-      "HARs can contain URLs and headers; stop to an explicit path, inspect metadata, and avoid sharing sensitive captures.",
-    tool: "agent_browser",
-  });
+  if (selected.filter) actions.push(buildNetworkPathFilterAction(selected.filter, sessionName));
+  actions.push(...buildNetworkReproActions(sessionName));
   return [
     ...(buildNetworkRouteDiagnosticsNextActions(routeDiagnostics, sessionName) ?? []),
     ...actions,
   ].slice(0, NETWORK_NEXT_ACTION_LIMIT);
 }
 
-export function buildStreamNextActions<Value>(
+export function buildStreamNextActions(
   commandInfo: CommandInfo,
-  data: Value,
+  data: RuntimeValue,
   sessionName: string | undefined,
 ): AgentBrowserNextAction[] | undefined {
   if (
@@ -896,52 +1025,69 @@ function formatConsoleText<Value>(
   return shown.join("\n");
 }
 
-function formatA11yText<Value>(data: Record<string, Value>): string | undefined {
-  const counts = isRecord(data.counts) ? data.counts : undefined;
-  const violations = getArrayField(data, "violations") ?? [];
-  const incomplete = getArrayField(data, "incomplete") ?? [];
-  if (!counts && violations.length === 0 && incomplete.length === 0) return undefined;
+function getCountField(
+  counts: RuntimeRecord<RuntimeValue> | undefined,
+  key: string,
+): number | undefined {
+  const value = counts?.[key];
+  return hasRuntimeType(value, "number") ? value : undefined;
+}
+
+function formatA11yCountLine(
+  counts: RuntimeRecord<RuntimeValue> | undefined,
+  violationCount: number,
+  incompleteCount: number,
+): string {
+  const countParts = [
+    `${violationCount} violation${violationCount === 1 ? "" : "s"}`,
+    `${incompleteCount} incomplete`,
+  ];
+  const passCount = getCountField(counts, "passes");
+  const inapplicableCount = getCountField(counts, "inapplicable");
+  if (passCount !== undefined) countParts.push(`${passCount} passes`);
+  if (inapplicableCount !== undefined) countParts.push(`${inapplicableCount} inapplicable`);
+  return `A11y audit: ${countParts.join(", ")}.`;
+}
+
+function formatA11yViolationLine(item: AgentBrowserResultValue, index: number): string {
+  if (!isRecord(item)) return `${index + 1}. ${stringifyModelFacing(item)}`;
+  const id = redactModelFacingText(getStringField(item, "id") ?? "rule");
+  const impact = redactModelFacingText(getStringField(item, "impact") ?? "unknown");
+  const help = firstLine(
+    redactModelFacingText(getStringField(item, "help") ?? "")
+      .replace(/\s+/g, " ")
+      .trim(),
+    160,
+  );
+  const nodeCount = hasRuntimeType(item.nodeCount, "number")
+    ? item.nodeCount
+    : getArrayField(item, "nodes")?.length;
+  const nodePart = hasRuntimeType(nodeCount, "number")
+    ? `, ${nodeCount} node${nodeCount === 1 ? "" : "s"}`
+    : "";
+  return `${index + 1}. [${impact}] ${id}${nodePart}${help ? ` — ${help}` : ""}`;
+}
+
+function formatA11yHeaderLines<Value>(data: Record<string, Value>): string[] {
   const lines: string[] = [];
   const axeVersion = getStringField(data, "axeVersion");
   if (axeVersion) lines.push(`axe-core ${redactModelFacingText(axeVersion)}`);
   const url = getStringField(data, "url");
   if (url) lines.push(`URL: ${redactModelFacingText(url)}`);
-  const violationCount = hasRuntimeType(counts?.violations, "number")
-    ? counts.violations
-    : violations.length;
-  const incompleteCount = hasRuntimeType(counts?.incomplete, "number")
-    ? counts.incomplete
-    : incomplete.length;
-  const passCount = hasRuntimeType(counts?.passes, "number") ? counts.passes : undefined;
-  const inapplicableCount = hasRuntimeType(counts?.inapplicable, "number")
-    ? counts.inapplicable
-    : undefined;
-  const countParts = [
-    `${violationCount} violation${violationCount === 1 ? "" : "s"}`,
-    `${incompleteCount} incomplete`,
-  ];
-  if (passCount !== undefined) countParts.push(`${passCount} passes`);
-  if (inapplicableCount !== undefined) countParts.push(`${inapplicableCount} inapplicable`);
-  lines.push(`A11y audit: ${countParts.join(", ")}.`);
+  return lines;
+}
+
+function formatA11yText<Value>(data: Record<string, Value>): string | undefined {
+  const counts = isRecord(data.counts) ? data.counts : undefined;
+  const violations = getArrayField(data, "violations") ?? [];
+  const incomplete = getArrayField(data, "incomplete") ?? [];
+  if (!counts && violations.length === 0 && incomplete.length === 0) return undefined;
+  const lines = formatA11yHeaderLines(data);
+  const violationCount = getCountField(counts, "violations") ?? violations.length;
+  const incompleteCount = getCountField(counts, "incomplete") ?? incomplete.length;
+  lines.push(formatA11yCountLine(counts, violationCount, incompleteCount));
   const previewLimit = Math.min(10, DIAGNOSTIC_LOG_PREVIEW_LIMIT);
-  const preview = violations.slice(0, previewLimit).map((item, index) => {
-    if (!isRecord(item)) return `${index + 1}. ${stringifyModelFacing(item)}`;
-    const id = redactModelFacingText(getStringField(item, "id") ?? "rule");
-    const impact = redactModelFacingText(getStringField(item, "impact") ?? "unknown");
-    const help = firstLine(
-      redactModelFacingText(getStringField(item, "help") ?? "")
-        .replace(/\s+/g, " ")
-        .trim(),
-      160,
-    );
-    const nodeCount = hasRuntimeType(item.nodeCount, "number")
-      ? item.nodeCount
-      : getArrayField(item, "nodes")?.length;
-    const nodePart = hasRuntimeType(nodeCount, "number")
-      ? `, ${nodeCount} node${nodeCount === 1 ? "" : "s"}`
-      : "";
-    return `${index + 1}. [${impact}] ${id}${nodePart}${help ? ` — ${help}` : ""}`;
-  });
+  const preview = violations.slice(0, previewLimit).map(formatA11yViolationLine);
   lines.push(...preview);
   if (violations.length > preview.length) {
     lines.push(
@@ -1014,54 +1160,72 @@ function formatChatText<Value>(data: Record<string, Value>): string | undefined 
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
+const DOCTOR_CHECK_PREVIEW_LIMIT = 30;
+
+function formatDoctorSummaryLine<Value>(data: Record<string, Value>): string | undefined {
+  const summary = isRecord(data.summary) ? data.summary : undefined;
+  if (!summary) return undefined;
+  const parts = ["pass", "warn", "fail"].flatMap((key) =>
+    hasRuntimeType(summary[key], "number") ? [`${key}:${summary[key]}`] : [],
+  );
+  return parts.length > 0 ? `Summary: ${parts.join(", ")}` : undefined;
+}
+
+function getDoctorCheckMessage<Value>(item: Record<string, Value>): string {
+  return (
+    getStringField(item, "message") ??
+    getStringField(item, "name") ??
+    getStringField(item, "title") ??
+    getStringField(item, "check") ??
+    stringifyModelFacing(item)
+  );
+}
+
+function formatDoctorCheckLines(item: AgentBrowserResultValue, index: number): string[] {
+  if (!isRecord(item)) return [`${index + 1}. ${stringifyModelFacing(item)}`];
+  const checkStatus = getStringField(item, "status") ?? "info";
+  const label = [getStringField(item, "category"), getStringField(item, "id")]
+    .filter(Boolean)
+    .join("/");
+  const labelText = label ? ` ${redactModelFacingText(label)}:` : "";
+  const lines = [
+    `${index + 1}. [${redactModelFacingText(checkStatus)}]${labelText} ${firstLine(redactModelFacingText(getDoctorCheckMessage(item)), 220)}`,
+  ];
+  const fix = getStringField(item, "fix");
+  if (fix) lines.push(`   fix: ${redactModelFacingText(fix)}`);
+  return lines;
+}
+
+function formatDoctorChecks(checks: AgentBrowserResultValue[]): string[] {
+  const lines = [`Checks: ${checks.length}`];
+  lines.push(...checks.slice(0, DOCTOR_CHECK_PREVIEW_LIMIT).flatMap(formatDoctorCheckLines));
+  if (checks.length > DOCTOR_CHECK_PREVIEW_LIMIT)
+    lines.push(
+      `... (${checks.length - DOCTOR_CHECK_PREVIEW_LIMIT} additional checks omitted from preview)`,
+    );
+  return lines;
+}
+
+function formatUnrecognizedDoctorFields<Value>(data: Record<string, Value>): string | undefined {
+  const keys = Object.keys(data).filter((key) => key !== "success");
+  if (keys.length === 0) return undefined;
+  return `Doctor diagnostics returned unrecognized fields: ${keys.map(redactModelFacingText).join(", ")}. See details.data for structured diagnostics.`;
+}
+
 function formatDoctorText<Value>(data: Record<string, Value>): string | undefined {
   const lines: string[] = [];
   const status = getStringField(data, "status") ?? getStringField(data, "result");
   if (status) lines.push(`Status: ${redactModelFacingText(status)}`);
-  const summary = isRecord(data.summary) ? data.summary : undefined;
-  if (summary) {
-    const parts = ["pass", "warn", "fail"].flatMap((key) =>
-      hasRuntimeType(summary[key], "number") ? [`${key}:${summary[key]}`] : [],
-    );
-    if (parts.length > 0) lines.push(`Summary: ${parts.join(", ")}`);
-  }
+  const summaryLine = formatDoctorSummaryLine(data);
+  if (summaryLine) lines.push(summaryLine);
   const checks = getArrayField(data, "checks");
-  if (checks) {
-    lines.push(`Checks: ${checks.length}`);
-    for (const [index, item] of checks.slice(0, 30).entries()) {
-      if (!isRecord(item)) {
-        lines.push(`${index + 1}. ${stringifyModelFacing(item)}`);
-        continue;
-      }
-      const checkStatus = getStringField(item, "status") ?? "info";
-      const id = getStringField(item, "id");
-      const category = getStringField(item, "category");
-      const message =
-        getStringField(item, "message") ??
-        getStringField(item, "name") ??
-        getStringField(item, "title") ??
-        getStringField(item, "check") ??
-        stringifyModelFacing(item);
-      const label = [category, id].filter(Boolean).join("/");
-      lines.push(
-        `${index + 1}. [${redactModelFacingText(checkStatus)}]${label ? ` ${redactModelFacingText(label)}:` : ""} ${firstLine(redactModelFacingText(message), 220)}`,
-      );
-      const fix = getStringField(item, "fix");
-      if (fix) lines.push(`   fix: ${redactModelFacingText(fix)}`);
-    }
-    if (checks.length > 30)
-      lines.push(`... (${checks.length - 30} additional checks omitted from preview)`);
-  }
+  if (checks) lines.push(...formatDoctorChecks(checks));
   for (const key of ["issues", "problems"] as const) {
     const items = getArrayField(data, key);
     if (items) lines.push(`${key}: ${items.length}`);
   }
-  if (lines.length === 0) {
-    const keys = Object.keys(data).filter((key) => key !== "success");
-    if (keys.length > 0)
-      return `Doctor diagnostics returned unrecognized fields: ${keys.map(redactModelFacingText).join(", ")}. See details.data for structured diagnostics.`;
-  }
-  return lines.length > 0 ? lines.join("\n") : undefined;
+  if (lines.length === 0) return formatUnrecognizedDoctorFields(data);
+  return lines.join("\n");
 }
 
 function formatCookieRecordText<Value>(item: Record<string, Value>, fallbackName: string): string {
@@ -1109,41 +1273,49 @@ function formatCookiesText<Value>(data: Record<string, Value>): string | undefin
   return undefined;
 }
 
-function valueContainsStorageSecret<Value>(value: Value): boolean {
-  if (hasRuntimeType(value, "string")) {
-    const trimmed = value.trim();
-    if (trimmed.length === 0) return false;
-    if (
-      STORAGE_TOKEN_VALUE_PATTERN.test(trimmed) ||
-      STORAGE_SECRET_VALUE_WORD_PATTERN.test(trimmed) ||
-      STORAGE_EMAIL_VALUE_PATTERN.test(trimmed) ||
-      STORAGE_IDENTITY_VALUE_PATTERN.test(trimmed)
-    )
-      return true;
-    try {
-      const url = new URL(trimmed);
-      if (
-        url.protocol === "http:" ||
-        url.protocol === "https:" ||
-        url.username ||
-        url.password ||
-        url.search
-      )
-        return true;
-    } catch {}
-    if (
-      redactSensitiveText(trimmed) !== trimmed ||
-      redactModelFacingTextIfSensitive(trimmed) !== trimmed
-    )
-      return true;
-    try {
-      const parsed: AgentBrowserResultValue = JSON.parse(trimmed);
-      return valueContainsStorageSecret(parsed);
-    } catch {
-      return false;
-    }
+function isSensitiveStorageUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return Boolean(
+      url.protocol === "http:" ||
+      url.protocol === "https:" ||
+      url.username ||
+      url.password ||
+      url.search,
+    );
+  } catch {
+    return false;
   }
-  if (Array.isArray(value)) return value.some((item) => valueContainsStorageSecret(item));
+}
+
+function matchesStorageSecretPattern(value: string): boolean {
+  return (
+    STORAGE_TOKEN_VALUE_PATTERN.test(value) ||
+    STORAGE_SECRET_VALUE_WORD_PATTERN.test(value) ||
+    STORAGE_EMAIL_VALUE_PATTERN.test(value) ||
+    STORAGE_IDENTITY_VALUE_PATTERN.test(value)
+  );
+}
+
+function stringContainsStorageSecret(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return false;
+  if (matchesStorageSecretPattern(trimmed) || isSensitiveStorageUrl(trimmed)) return true;
+  if (
+    redactSensitiveText(trimmed) !== trimmed ||
+    redactModelFacingTextIfSensitive(trimmed) !== trimmed
+  )
+    return true;
+  try {
+    return valueContainsStorageSecret(parseJsonForRedaction(trimmed));
+  } catch {
+    return false;
+  }
+}
+
+function valueContainsStorageSecret(value: RuntimeValue): boolean {
+  if (hasRuntimeType(value, "string")) return stringContainsStorageSecret(value);
+  if (isRuntimeArray(value)) return value.some((item) => valueContainsStorageSecret(item));
   if (!isRecord(value)) return false;
   return Object.entries(value).some(
     ([key, entryValue]) =>
@@ -1151,7 +1323,7 @@ function valueContainsStorageSecret<Value>(value: Value): boolean {
   );
 }
 
-function shouldRevealStorageValue<Value>(key: string | undefined, value: Value): boolean {
+function shouldRevealStorageValue(key: string | undefined, value: RuntimeValue): boolean {
   if (!key || STORAGE_SECRET_KEY_PATTERN.test(key) || !STORAGE_BENIGN_KEY_PATTERN.test(key))
     return false;
   if (valueContainsStorageSecret(value)) return false;
@@ -1159,7 +1331,7 @@ function shouldRevealStorageValue<Value>(key: string | undefined, value: Value):
   return value === null || hasRuntimeType(value, "number") || hasRuntimeType(value, "boolean");
 }
 
-function formatStorageValue<Value>(key: string | undefined, value: Value): string {
+function formatStorageValue(key: string | undefined, value: RuntimeValue): string {
   if (!shouldRevealStorageValue(key, value)) return "[REDACTED]";
   if (hasRuntimeType(value, "string")) return redactModelFacingText(value);
   return stringifyModelFacing(value);
@@ -1278,40 +1450,42 @@ function formatFrameText<Value>(data: Record<string, Value>): string | undefined
   return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
+function formatSavedStateDetails<Value>(data: Record<string, Value>): string {
+  const filename =
+    getStringField(data, "filename") ?? getStringField(data, "name") ?? "saved state";
+  const summary = getStringField(data, "summary");
+  const lines = [`Saved state: ${redactModelFacingText(filename)}`];
+  if (summary) lines.push(`Summary: ${redactModelFacingText(summary)}`);
+  if (hasRuntimeType(data.encrypted, "boolean"))
+    lines.push(`Encrypted: ${data.encrypted ? "yes" : "no"}`);
+  if (hasRuntimeType(data.size, "number")) lines.push(`Size: ${data.size} bytes`);
+  return lines.join("\n");
+}
+
+function formatStateListItem(item: AgentBrowserResultValue, index: number): string {
+  if (!isRecord(item))
+    return `${index + 1}. ${redactModelFacingTextIfSensitive(stringifyModelFacing(item))}`;
+  const name =
+    getStringField(item, "name") ??
+    getStringField(item, "file") ??
+    getStringField(item, "path") ??
+    `(state ${index + 1})`;
+  const url = getStringField(item, "url");
+  return url
+    ? `${index + 1}. ${redactModelFacingText(name)} — ${redactModelFacingTextIfSensitive(url)}`
+    : `${index + 1}. ${redactModelFacingText(name)}`;
+}
+
 function formatStateText<Value>(
   data: Record<string, Value>,
   subcommand?: string,
 ): string | undefined {
-  if (subcommand === "show") {
-    const filename =
-      getStringField(data, "filename") ?? getStringField(data, "name") ?? "saved state";
-    const summary = getStringField(data, "summary");
-    const lines = [`Saved state: ${redactModelFacingText(filename)}`];
-    if (summary) lines.push(`Summary: ${redactModelFacingText(summary)}`);
-    if (hasRuntimeType(data.encrypted, "boolean"))
-      lines.push(`Encrypted: ${data.encrypted ? "yes" : "no"}`);
-    if (hasRuntimeType(data.size, "number")) lines.push(`Size: ${data.size} bytes`);
-    return lines.join("\n");
-  }
+  if (subcommand === "show") return formatSavedStateDetails(data);
   const states = getArrayField(data, "states") ?? getArrayField(data, "files");
   if (states) {
     const visibleStates = filterCallerOwnedStateListItems(states);
     if (visibleStates.length === 0) return "No caller-owned saved states.";
-    return visibleStates
-      .map((item, index) => {
-        if (!isRecord(item))
-          return `${index + 1}. ${redactModelFacingTextIfSensitive(stringifyModelFacing(item))}`;
-        const name =
-          getStringField(item, "name") ??
-          getStringField(item, "file") ??
-          getStringField(item, "path") ??
-          `(state ${index + 1})`;
-        const url = getStringField(item, "url");
-        return url
-          ? `${index + 1}. ${redactModelFacingText(name)} — ${redactModelFacingTextIfSensitive(url)}`
-          : `${index + 1}. ${redactModelFacingText(name)}`;
-      })
-      .join("\n");
+    return visibleStates.map(formatStateListItem).join("\n");
   }
   if (data.loaded === true)
     return `State loaded: ${redactModelFacingText(getStringField(data, "path") ?? getStringField(data, "name") ?? "ok")}`;
@@ -1355,23 +1529,20 @@ function redactStatefulValues(
   );
 }
 
-export function redactPresentationData<Value>(
+export function redactPresentationData(
   commandInfo: CommandInfo,
-  data: Value,
+  data: RuntimeValue,
 ): AgentBrowserResultValue {
-  // SAFETY: presentation data is decoded from the agent-browser CLI JSON envelope before command-specific redaction.
-  const parsedData = data as AgentBrowserResultValue;
+  const parsedData = parseAgentBrowserResultValue(data);
   if (commandInfo.command === "cookies")
     return redactStatefulValues(parsedData, new Set(["value"]));
   if (commandInfo.command === "storage") return redactStorageData(parsedData);
   if (commandInfo.command === "session" && commandInfo.subcommand === "list") {
-    // SAFETY: filtering session rows preserves the parsed JSON value domain.
-    const filteredData = filterManagedSessionListRows(parsedData) as AgentBrowserResultValue;
+    const filteredData = filterManagedSessionListRows<AgentBrowserResultValue>(parsedData);
     return redactStructuredPresentationValue(filteredData);
   }
   if (commandInfo.command === "state" && commandInfo.subcommand === "list") {
-    // SAFETY: filtering state rows preserves the parsed JSON value domain.
-    const filteredData = filterManagedStateListRows(parsedData) as AgentBrowserResultValue;
+    const filteredData = parseAgentBrowserResultValue(filterManagedStateListRows(parsedData));
     return redactStructuredPresentationValue(filteredData);
   }
   if (commandInfo.command === "state" && commandInfo.subcommand === "show")
@@ -1379,46 +1550,58 @@ export function redactPresentationData<Value>(
   return redactStructuredPresentationValue(parsedData);
 }
 
+function formatNetworkDiagnosticText<Value>(
+  commandInfo: CommandInfo,
+  data: Record<string, Value>,
+): string | undefined {
+  if (commandInfo.subcommand === "requests") return formatNetworkRequestsText(data, commandInfo);
+  if (commandInfo.subcommand === "request") return formatNetworkRequestText(data);
+  return undefined;
+}
+
+function formatClipboardText<Value>(data: Record<string, Value>): string | undefined {
+  const text =
+    getStringField(data, "text") ?? getStringField(data, "value") ?? getStringField(data, "result");
+  return text ? redactModelFacingText(text) : undefined;
+}
+
+function formatProfilesDiagnosticText<Value>(
+  data: Record<string, Value>,
+  label: string,
+): string | undefined {
+  const profiles = getArrayField(data, "profiles");
+  return profiles ? formatProfilesText(profiles, label) : undefined;
+}
+
+const DIAGNOSTIC_TEXT_FORMATTERS = new Map<string, DiagnosticSummarizer>([
+  ["session", (_commandInfo, data) => formatSessionText(data)],
+  ["profiles", (_commandInfo, data) => formatProfilesDiagnosticText(data, "Chrome profiles")],
+  [
+    "auth",
+    (commandInfo, data) =>
+      formatProfilesDiagnosticText(data, "auth profiles") ??
+      (commandInfo.subcommand === "show" ? formatAuthShowText(data) : undefined),
+  ],
+  ["cookies", (_commandInfo, data) => formatCookiesText(data)],
+  ["storage", (_commandInfo, data) => formatStorageText(data)],
+  ["dialog", (_commandInfo, data) => formatDialogText(data)],
+  ["frame", (_commandInfo, data) => formatFrameText(data)],
+  ["state", (commandInfo, data) => formatStateText(data, commandInfo.subcommand)],
+  ["network", formatNetworkDiagnosticText],
+  ["diff", (_commandInfo, data) => stringifyModelFacing(data)],
+  ["clipboard", (_commandInfo, data) => formatClipboardText(data)],
+  ["stream", (_commandInfo, data) => getStreamSummary(data)],
+  ["chat", (_commandInfo, data) => formatChatText(data)],
+  ["console", (commandInfo, data) => formatConsoleText(data, commandInfo)],
+  ["errors", (commandInfo, data) => formatErrorsText(data, commandInfo)],
+  ["a11y", (_commandInfo, data) => formatA11yText(data)],
+  ["dashboard", (_commandInfo, data) => formatDashboardText(data)],
+  ["doctor", (_commandInfo, data) => formatDoctorText(data)],
+]);
+
 export function formatDiagnosticText<Value>(
   commandInfo: CommandInfo,
   data: Record<string, Value>,
 ): string | undefined {
-  if (commandInfo.command === "session") return formatSessionText(data);
-  if (commandInfo.command === "profiles") {
-    const profiles = getArrayField(data, "profiles");
-    if (profiles) return formatProfilesText(profiles, "Chrome profiles");
-  }
-  if (commandInfo.command === "auth") {
-    const profiles = getArrayField(data, "profiles");
-    if (profiles) return formatProfilesText(profiles, "auth profiles");
-    if (commandInfo.subcommand === "show") return formatAuthShowText(data);
-  }
-  if (commandInfo.command === "cookies") return formatCookiesText(data);
-  if (commandInfo.command === "storage") return formatStorageText(data);
-  if (commandInfo.command === "dialog") return formatDialogText(data);
-  if (commandInfo.command === "frame") return formatFrameText(data);
-  if (commandInfo.command === "state") return formatStateText(data, commandInfo.subcommand);
-  if (commandInfo.command === "network" && commandInfo.subcommand === "requests")
-    return formatNetworkRequestsText(data, commandInfo);
-  if (commandInfo.command === "network" && commandInfo.subcommand === "request")
-    return formatNetworkRequestText(data);
-  if (commandInfo.command === "diff") return stringifyModelFacing(data);
-  if (commandInfo.command === "clipboard") {
-    const text =
-      getStringField(data, "text") ??
-      getStringField(data, "value") ??
-      getStringField(data, "result");
-    if (text) return redactModelFacingText(text);
-  }
-  if (commandInfo.command === "stream") {
-    const streamSummary = getStreamSummary(data);
-    if (streamSummary) return streamSummary;
-  }
-  if (commandInfo.command === "chat") return formatChatText(data);
-  if (commandInfo.command === "console") return formatConsoleText(data, commandInfo);
-  if (commandInfo.command === "errors") return formatErrorsText(data, commandInfo);
-  if (commandInfo.command === "a11y") return formatA11yText(data);
-  if (commandInfo.command === "dashboard") return formatDashboardText(data);
-  if (commandInfo.command === "doctor") return formatDoctorText(data);
-  return undefined;
+  return DIAGNOSTIC_TEXT_FORMATTERS.get(commandInfo.command ?? "")?.(commandInfo, data);
 }

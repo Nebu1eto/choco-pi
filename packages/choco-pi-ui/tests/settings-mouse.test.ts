@@ -3,10 +3,8 @@ import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { loadZentuiModule, SKIP_WITHOUT_ZENTUI } from "../../../tests/zentui-build.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../../../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { exportsFunctions, type ZentuiModuleRecord } from "./zentui-exports.ts";
 
 type SettingItem = {
   id: string;
@@ -36,6 +34,12 @@ type SettingsCommandModule = {
   createZentuiPreferencesComponent: (deps: RuntimeValue, options: RuntimeValue) => PanelHandle;
 };
 
+function isSettingsCommandModule(
+  module: ZentuiModuleRecord,
+): module is ZentuiModuleRecord & SettingsCommandModule {
+  return exportsFunctions(module, ["createZentuiPreferencesComponent"]);
+}
+
 const WIDTH = 400;
 
 const noopTheme = {
@@ -49,12 +53,9 @@ const ROW_COUNT = 14;
 const rowLabel = (index: number): string => `Row ${String(index).padStart(2, "0")}`;
 
 async function makePanel(submenu?: SettingItem["submenu"]) {
-  const module = reinterpretHostValue<SettingsCommandModule>(
-    await loadZentuiModule("settings-command.js"),
-  );
-  const config = reinterpretHostValue<{ defaultConfig: RuntimeValue }>(
-    await loadZentuiModule("config.js"),
-  ).defaultConfig;
+  const module = await loadZentuiModule("settings-command.js");
+  assert.ok(isSettingsCommandModule(module), "settings-command.js exports the preferences panel");
+  const config = (await loadZentuiModule("config.js")).defaultConfig;
   const changes: [string, string][] = [];
   const rows: SettingItem[] = Array.from({ length: ROW_COUNT }, (_, index) => ({
     id: `r${index + 1}`,
@@ -79,7 +80,7 @@ async function makePanel(submenu?: SettingItem["submenu"]) {
     handleChange: () => ({ kind: "update" }),
   };
   const deps = {
-    sessionLifecycle: { defer: () => () => {} },
+    sessionLifecycle: { defer: () => () => {}, currentGeneration: () => 1, isCurrent: () => true },
     getConfig: () => config,
     getActiveExtensionStatuses: () => new Map<string, string>(),
     requestRender: () => {},

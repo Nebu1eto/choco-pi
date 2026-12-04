@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { arr, compile, obj, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { getLinterPolicyForCwd, hasStylelintConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -10,18 +12,26 @@ import {
 
 const stylelint = createAvailabilityChecker("stylelint", ".cmd");
 
-interface StylelintWarning {
-  line: number;
-  column: number;
-  severity: string;
-  rule: string;
-  text: string;
-}
-
-interface StylelintResult {
-  source: string;
-  warnings: StylelintWarning[];
-}
+const StylelintOutputSchema = arr(
+  obj(
+    {
+      warnings: arr(
+        obj(
+          {
+            line: finiteNum(),
+            column: finiteNum(),
+            severity: str(),
+            rule: str(),
+            text: str(),
+          },
+          { open: true },
+        ),
+      ),
+    },
+    { open: true },
+  ),
+);
+const isStylelintOutput = compile(StylelintOutputSchema).check;
 
 const STYLELINT_FIXABLE_RULES = new Set<string>([
   "block-no-empty",
@@ -56,7 +66,8 @@ const STYLELINT_FIXABLE_RULES = new Set<string>([
 
 function parseStylelintJson(raw: string, filePath: string): Diagnostic[] {
   try {
-    const results: StylelintResult[] = JSON.parse(raw);
+    const results: unknown = JSON.parse(raw);
+    if (!isStylelintOutput(results)) return [];
     const diagnostics: Diagnostic[] = [];
     for (const result of results) {
       for (const w of result.warnings) {

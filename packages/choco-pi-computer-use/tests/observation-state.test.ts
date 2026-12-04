@@ -7,11 +7,16 @@ import {
   executeObserve,
   ObservationRefreshRequiredError,
   shutdownComputerUseSession,
+  type UiAction,
 } from "../src/bridge.ts";
 import { restoreOutline, type LookResponse, type SerializedOutlineNode } from "../src/outline.ts";
 import { replacePlatformBackendForTest } from "../src/platform/index.ts";
 import { createTestExtensionContext } from "./helpers/extension-context.ts";
-import type { ComputerUsePlatformBackend, PlatformRoot } from "../src/platform/types.ts";
+import type {
+  ComputerUsePlatformBackend,
+  PlatformObserveRequest,
+  PlatformRoot,
+} from "../src/platform/types.ts";
 
 const root: PlatformRoot = {
   kind: "window",
@@ -78,84 +83,89 @@ function contextFixture(): Promise<ExtensionContext> {
   return createTestExtensionContext(process.cwd());
 }
 
-test("observation prerequisites self-heal for reads and fail safely for actions", async () => {
-  let observationCount = 0;
-  let actionCount = 0;
-  const backend: ComputerUsePlatformBackend = {
+interface FixtureCounters {
+  observations: number;
+  actions: number;
+}
+
+function fixtureLook(request: PlatformObserveRequest, counters: FixtureCounters): LookResponse {
+  counters.observations += 1;
+  if (counters.observations === 1) {
+    assert.equal(request.readText, "never", "automatic inspection must use semantic observation");
+    assert.equal(request.includeImage, false, "automatic inspection must not capture an image");
+  }
+  const outline = restoreOutline({
+    lookId: `look-${counters.observations}`,
+    root: serializedNode(),
+  });
+  return {
+    lookId: outline.lookId,
+    capturedAt: Date.now() / 1000,
+    window: {
+      windowId: root.windowId!,
+      rootRef: root.rootRef,
+      framePoints: root.framePoints,
+      scaleFactor: root.scaleFactor,
+      isModal: false,
+      role: root.role!,
+      subrole: root.subrole!,
+    },
+    outline: outline.root,
+    parsedOutline: outline,
+    timings: {},
+    readText: { requested: request.readText, executed: false },
+  };
+}
+
+function fixtureBackend(counters: FixtureCounters): ComputerUsePlatformBackend {
+  return {
     name: "macos",
-    async ensureReady(_ctx, state) {
-      return state;
+    ensureReady(_ctx, state) {
+      return Promise.resolve(state);
     },
-    async listApps() {
-      return [{ appName: root.appName!, bundleId: root.bundleId, pid: root.pid! }];
+    listApps() {
+      return Promise.resolve([{ appName: root.appName!, bundleId: root.bundleId, pid: root.pid! }]);
     },
-    async listRoots() {
-      return [root];
+    listRoots() {
+      return Promise.resolve([root]);
     },
-    async getFrontmost() {
-      return {
+    getFrontmost() {
+      return Promise.resolve({
         appName: root.appName!,
         bundleId: root.bundleId,
         pid: root.pid!,
         windowTitle: root.title,
         windowId: root.windowId,
         rootRef: root.rootRef,
-      };
-    },
-    async focusWindow() {
-      throw new Error("Read-only auto-observation must not focus a window.");
-    },
-    async restoreUserFocus() {
-      throw new Error("Read-only auto-observation must not restore focus.");
-    },
-    async observe(request): Promise<LookResponse> {
-      observationCount += 1;
-      if (observationCount === 1) {
-        assert.equal(
-          request.readText,
-          "never",
-          "automatic inspection must use semantic observation",
-        );
-        assert.equal(request.includeImage, false, "automatic inspection must not capture an image");
-      }
-      const outline = restoreOutline({
-        lookId: `look-${observationCount}`,
-        root: serializedNode(),
       });
-      return {
-        lookId: outline.lookId,
-        capturedAt: Date.now() / 1000,
-        window: {
-          windowId: root.windowId!,
-          rootRef: root.rootRef,
-          framePoints: root.framePoints,
-          scaleFactor: root.scaleFactor,
-          isModal: false,
-          role: root.role!,
-          subrole: root.subrole!,
-        },
-        outline: outline.root,
-        parsedOutline: outline,
-        timings: {},
-        readText: { requested: request.readText, executed: false },
-      };
     },
-    async act() {
-      actionCount += 1;
-      return { outcome: "worked" };
+    focusWindow() {
+      return Promise.reject(new Error("Read-only auto-observation must not focus a window."));
     },
-    async actBatch(requests) {
-      actionCount += requests.length;
-      return {
+    restoreUserFocus() {
+      return Promise.reject(new Error("Read-only auto-observation must not restore focus."));
+    },
+    observe(request): Promise<LookResponse> {
+      return new Promise((resolve) => {
+        resolve(fixtureLook(request, counters));
+      });
+    },
+    act() {
+      counters.actions += 1;
+      return Promise.resolve({ outcome: "worked" });
+    },
+    actBatch(requests) {
+      counters.actions += requests.length;
+      return Promise.resolve({
         outcome: "worked",
         performed: { transaction: true, actionCount: requests.length },
-      };
+      });
     },
-    async readText() {
-      return { text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false };
+    readText() {
+      return Promise.resolve({ text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false });
     },
-    async waitFor() {
-      return { found: true };
+    waitFor() {
+      return Promise.resolve({ found: true });
     },
     isBrowserApp() {
       return false;
@@ -163,97 +173,110 @@ test("observation prerequisites self-heal for reads and fail safely for actions"
     isChromeFamilyApp() {
       return false;
     },
-    async openBrowserLocation() {
-      return false;
+    openBrowserLocation() {
+      return Promise.resolve(false);
     },
   };
-  const restoreBackend = replacePlatformBackendForTest(backend);
-  const ctx = await contextFixture();
-  const signal = new AbortController().signal;
+}
 
+interface ObservationFixture {
+  counters: FixtureCounters;
+  ctx: ExtensionContext;
+  signal: AbortSignal;
+}
+
+function pressAction(stateId?: string): Parameters<typeof executeAct>[1] {
+  const actions: UiAction[] = [{ action: "press", ref: "@e1" }];
+  return stateId === undefined ? { actions } : { stateId, actions };
+}
+
+async function assertInspectSelfHeals(fixture: ObservationFixture): Promise<void> {
+  await shutdownComputerUseSession();
+  const inspected = await executeInspectUi(
+    "inspect-fresh",
+    { ref: "@e1" },
+    fixture.signal,
+    undefined,
+    fixture.ctx,
+  );
+  assert.equal(fixture.counters.observations, 1);
+  assert.match(inspected.content[0]?.type === "text" ? inspected.content[0].text : "", /Continue/);
+}
+
+async function assertActRefusedWithoutState(fixture: ObservationFixture): Promise<void> {
+  await shutdownComputerUseSession();
+  await assert.rejects(
+    executeAct("act-missing", pressAction(), fixture.signal, undefined, fixture.ctx),
+    (error: Error) => {
+      assert.ok(error instanceof ObservationRefreshRequiredError);
+      assert.deepEqual(error.requirement, {
+        code: "observation_refresh_required",
+        operation: "act_ui",
+        reason: "missing",
+        stateId: undefined,
+        refresh: { tool: "observe_ui", arguments: { mode: "fused" } },
+        staleness: undefined,
+      });
+      return true;
+    },
+  );
+  assert.equal(fixture.counters.actions, 0, "missing-state refusal must not deliver an action");
+}
+
+async function assertStaleStateRefused(
+  fixture: ObservationFixture,
+  staleStateId: string,
+): Promise<void> {
+  await assert.rejects(
+    executeAct("act-stale", pressAction(staleStateId), fixture.signal, undefined, fixture.ctx),
+    (error: Error) => {
+      assert.ok(error instanceof ObservationRefreshRequiredError);
+      assert.equal(error.requirement.reason, "stale");
+      assert.equal(error.requirement.stateId, staleStateId);
+      assert.equal(error.requirement.refresh.tool, "observe_ui");
+      assert.equal(error.requirement.refresh.arguments.mode, "fused");
+      assert.equal(error.requirement.refresh.arguments.root, "@r1");
+      assert.equal(error.requirement.staleness?.observationEpoch, 0);
+      assert.equal(error.requirement.staleness?.currentEpoch, 1);
+      return true;
+    },
+  );
+  assert.equal(fixture.counters.actions, 1, "stale-state refusal must not deliver an action");
+}
+
+async function observeStateId(fixture: ObservationFixture, id: string): Promise<string> {
+  const observed = await executeObserve(id, {}, fixture.signal, undefined, fixture.ctx);
+  return stateIdFromContent(observed.content);
+}
+
+test("observation prerequisites self-heal for reads and fail safely for actions", async () => {
+  const counters: FixtureCounters = { observations: 0, actions: 0 };
+  const restoreBackend = replacePlatformBackendForTest(fixtureBackend(counters));
+  const fixture: ObservationFixture = {
+    counters,
+    ctx: await contextFixture(),
+    signal: new AbortController().signal,
+  };
+  const { signal, ctx } = fixture;
   try {
-    await shutdownComputerUseSession();
-    const inspected = await executeInspectUi(
-      "inspect-fresh",
-      { ref: "@e1" },
-      signal,
-      undefined,
-      ctx,
-    );
-    assert.equal(observationCount, 1);
-    assert.match(
-      inspected.content[0]?.type === "text" ? inspected.content[0].text : "",
-      /Continue/,
-    );
+    await assertInspectSelfHeals(fixture);
+    await assertActRefusedWithoutState(fixture);
 
-    await shutdownComputerUseSession();
-    await assert.rejects(
-      executeAct(
-        "act-missing",
-        { actions: [{ action: "press", ref: "@e1" }] },
-        signal,
-        undefined,
-        ctx,
-      ),
-      (error: Error) => {
-        assert.ok(error instanceof ObservationRefreshRequiredError);
-        assert.deepEqual(error.requirement, {
-          code: "observation_refresh_required",
-          operation: "act_ui",
-          reason: "missing",
-          stateId: undefined,
-          refresh: { tool: "observe_ui", arguments: { mode: "fused" } },
-          staleness: undefined,
-        });
-        return true;
-      },
-    );
-    assert.equal(actionCount, 0, "missing-state refusal must not deliver an action");
-
-    const initial = await executeObserve("observe-initial", {}, signal, undefined, ctx);
-    const initialStateId = stateIdFromContent(initial.content);
+    const initialStateId = await observeStateId(fixture, "observe-initial");
     const firstAction = await executeAct(
       "act-first",
-      { stateId: initialStateId, actions: [{ action: "press", ref: "@e1" }] },
+      pressAction(initialStateId),
       signal,
       undefined,
       ctx,
     );
     assert.notEqual(stateIdFromContent(firstAction.content), initialStateId);
-    assert.equal(actionCount, 1);
+    assert.equal(counters.actions, 1);
+    await assertStaleStateRefused(fixture, initialStateId);
 
-    await assert.rejects(
-      executeAct(
-        "act-stale",
-        { stateId: initialStateId, actions: [{ action: "press", ref: "@e1" }] },
-        signal,
-        undefined,
-        ctx,
-      ),
-      (error: Error) => {
-        assert.ok(error instanceof ObservationRefreshRequiredError);
-        assert.equal(error.requirement.reason, "stale");
-        assert.equal(error.requirement.stateId, initialStateId);
-        assert.equal(error.requirement.refresh.tool, "observe_ui");
-        assert.equal(error.requirement.refresh.arguments.mode, "fused");
-        assert.equal(error.requirement.refresh.arguments.root, "@r1");
-        assert.equal(error.requirement.staleness?.observationEpoch, 0);
-        assert.equal(error.requirement.staleness?.currentEpoch, 1);
-        return true;
-      },
-    );
-    assert.equal(actionCount, 1, "stale-state refusal must not deliver an action");
-
-    const refreshed = await executeObserve("observe-refresh", {}, signal, undefined, ctx);
-    const refreshedStateId = stateIdFromContent(refreshed.content);
-    await executeAct(
-      "act-refreshed",
-      { stateId: refreshedStateId, actions: [{ action: "press", ref: "@e1" }] },
-      signal,
-      undefined,
-      ctx,
-    );
-    assert.equal(actionCount, 2, "an action using the refreshed observation must succeed");
+    const refreshedStateId = await observeStateId(fixture, "observe-refresh");
+    await executeAct("act-refreshed", pressAction(refreshedStateId), signal, undefined, ctx);
+    assert.equal(counters.actions, 2, "an action using the refreshed observation must succeed");
   } finally {
     await shutdownComputerUseSession();
     restoreBackend();

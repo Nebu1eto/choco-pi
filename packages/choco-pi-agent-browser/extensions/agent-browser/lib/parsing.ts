@@ -1,35 +1,15 @@
-import { bool, compile, num, str } from "@earendil-works/pi-schema";
+import {
+  isBigInt,
+  isBoolean,
+  isFunction,
+  isNumber,
+  isObject,
+  isString,
+  isSymbol,
+  type RuntimeValue,
+} from "@choco-pi/shared/runtime-values";
 
-const isStringPrimitive = compile(str()).check;
-const isBooleanPrimitive = compile(bool()).check;
-const isFiniteNumber = compile(
-  num({ minimum: -Number.MAX_VALUE, maximum: Number.MAX_VALUE }),
-).check;
-
-function isFunctionValue<Value>(value: Value): boolean {
-  return value instanceof Function;
-}
-
-function isBigIntValue<Value>(value: Value): boolean {
-  const boxed = Object(value);
-  return boxed !== value && boxed instanceof BigInt;
-}
-
-function isSymbolValue<Value>(value: Value): boolean {
-  const boxed = Object(value);
-  return boxed !== value && boxed instanceof Symbol;
-}
-
-function isNumberValue<Value>(value: Value): boolean {
-  return (
-    isFiniteNumber(value) ||
-    Object.is(value, Number.NaN) ||
-    Object.is(value, Number.POSITIVE_INFINITY) ||
-    Object.is(value, Number.NEGATIVE_INFINITY)
-  );
-}
-
-export type RuntimeValue = object | string | number | boolean | bigint | symbol | null | undefined;
+export { isString, type RuntimeValue };
 
 export interface RuntimeRecord<Value> {
   [key: string]: Value;
@@ -52,34 +32,45 @@ export function hasRuntimeType<Value, Kind extends keyof RuntimeTypeMap>(
 ): value is Value & RuntimeTypeMap[Kind] {
   switch (kind) {
     case "bigint":
-      return isBigIntValue(value);
+      return isBigInt(value);
     case "boolean":
-      return isBooleanPrimitive(value);
+      return isBoolean(value);
     case "function":
-      return isFunctionValue(value);
+      return isFunction(value);
     case "number":
-      return isNumberValue(value);
+      return isNumber(value);
     case "object":
-      return value === null || (Object(value) === value && !isFunctionValue(value));
+      return isObject(value);
     case "string":
-      return isStringPrimitive(value);
+      return isString(value);
     case "symbol":
-      return isSymbolValue(value);
+      return isSymbol(value);
     case "undefined":
       return value === undefined;
+    default:
+      return false;
   }
 }
 
-export function isRecord<Value>(value: Value): value is Value & RuntimeRecord<RuntimeValue> {
-  return hasRuntimeType(value, "object") && value !== null;
+export function parseJsonForRedaction(text: string): RuntimeValue {
+  const parsed: unknown = JSON.parse(text);
+  return parsed;
 }
 
-export function isString<Value>(value: Value): value is Value & string {
-  return hasRuntimeType(value, "string");
+export function isRecord<Value>(value: Value): value is Value & RuntimeRecord<RuntimeValue> {
+  return isObject(value) && value !== null;
+}
+
+export function isRuntimeArray<Value>(value: Value): value is Value & RuntimeValue[] {
+  return Array.isArray(value);
+}
+
+export function isAbsentOr<Value>(value: Value, isValid: (present: Value) => boolean): boolean {
+  return value === undefined || isValid(value);
 }
 
 export function parsePositiveInteger(rawValue: string | undefined): number | undefined {
-  if (!hasRuntimeType(rawValue, "string")) return undefined;
+  if (rawValue === undefined) return undefined;
   const normalizedValue = rawValue.trim();
   if (!/^\d+$/.test(normalizedValue)) return undefined;
   const parsedValue = Number(normalizedValue);

@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj } from "@earendil-works/pi-schema";
 import { hostParams } from "../../src/schema-bridge.ts";
 import { type HostValue, isHostObject, isString } from "../../src/value-guards.ts";
+import { promiseFrom } from "../../src/promise-from.ts";
 
 export interface FakeLspCall {
   name: string;
@@ -35,18 +36,20 @@ function operationOf(params: HostValue): string | undefined {
 }
 
 export default function fakeLspExtension(pi: ExtensionAPI): void {
-  const register = (name: string, defaultActive: boolean) =>
+  const register = (name: string, defaultActive: boolean) => {
     pi.registerTool({
       name,
       label: name,
       description: `fake ${name}`,
       parameters: hostParams(obj({}, { open: true })),
       defaultActive,
-      execute: async (_toolCallId, params) => {
-        fakeLspCalls().push({ name, operation: operationOf(params) });
-        return { content: [{ type: "text", text: `${name} ran` }], details: {} };
-      },
+      execute: (_toolCallId, params) =>
+        promiseFrom(() => {
+          fakeLspCalls().push({ name, operation: operationOf(params) });
+          return { content: [{ type: "text", text: `${name} ran` }], details: {} };
+        }),
     });
+  };
   for (const name of FAKE_LSP_ACTIVE_TOOLS) register(name, true);
   for (const name of [...FAKE_LSP_SITUATIONAL_TOOLS, "lsp_activate_tools"]) register(name, false);
 }

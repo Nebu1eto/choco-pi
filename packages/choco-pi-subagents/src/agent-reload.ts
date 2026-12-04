@@ -34,7 +34,9 @@ export function createAgentReloader(deps: AgentReloaderDeps): AgentReloader {
 
   return {
     reload,
-    reregister: () => deps.register(lastLoaded),
+    reregister: () => {
+      deps.register(lastLoaded);
+    },
     invalidate: () => {
       generation++;
       latest = undefined;

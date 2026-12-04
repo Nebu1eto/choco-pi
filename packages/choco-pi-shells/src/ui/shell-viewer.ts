@@ -48,6 +48,20 @@ interface ViewerStreams {
   stderr: StreamState;
 }
 
+interface ScrollPosition {
+  scroll: number;
+  follow: boolean;
+}
+
+interface ViewerLayout {
+  commandLines: string[];
+  paneRows: Record<StreamName, number>;
+}
+
+function followingAt(scroll: number, maxScroll: number): ScrollPosition {
+  return { scroll, follow: scroll >= maxScroll };
+}
+
 function detachedTimeout(callback: () => void, delay: number): ReturnType<typeof setTimeout> {
   const timer = setTimeout(callback, delay);
   timer.unref?.();
@@ -71,9 +85,11 @@ export function sanitizeShellText(line: string): string {
   return visible;
 }
 
+export type ShellTheme = Pick<Theme, "fg">;
+
 export class ShellOutputViewer implements Component {
   private stream: StreamName = "stdout";
-  private streams: ViewerStreams = {
+  private readonly streams: ViewerStreams = {
     stdout: {
       lines: [],
       partial: "",
@@ -109,19 +125,19 @@ export class ShellOutputViewer implements Component {
   private polling = false;
   private viewportRows = 3;
 
-  private tui: TUI;
-  private manager: ShellsManager;
-  private requesterId: string;
-  private theme: Theme;
-  private done: (result: undefined) => void;
-  private keybindings: ShellViewerKeybindings | undefined;
+  private readonly tui: TUI;
+  private readonly manager: ShellsManager;
+  private readonly requesterId: string;
+  private readonly theme: ShellTheme;
+  private readonly done: (result: undefined) => void;
+  private readonly keybindings: ShellViewerKeybindings | undefined;
 
   constructor(
     tui: TUI,
     manager: ShellsManager,
     requesterId: string,
     shell: ShellSummary,
-    theme: Theme,
+    theme: ShellTheme,
     done: (result: undefined) => void,
     keybindings?: ShellViewerKeybindings,
   ) {
@@ -141,69 +157,78 @@ export class ShellOutputViewer implements Component {
       return;
     }
     if (matchesKey(data, "tab")) {
-      this.stopArmed = false;
-      this.stream = this.stream === "stdout" ? "stderr" : "stdout";
-      this.tui.requestRender();
+      this.switchPane();
       return;
     }
     if (matchesKey(data, "x")) {
-      if (this.shell.state !== "running") return;
-      if (!this.stopArmed) {
-        this.stopArmed = true;
-        this.tui.requestRender();
-        return;
-      }
-      this.stopArmed = false;
-      void this.manager
-        .stop({ requesterId: this.requesterId, isAdmin: true, shellId: this.shell.shellId })
-        .then((shell) => {
-          this.shell = shell;
-          this.actionNotice = undefined;
-        })
-        .catch((error) => {
-          this.actionNotice = `Stop failed: ${error instanceof Error ? error.message : String(error)}`;
-        })
-        .finally(() => this.tui.requestRender());
+      this.handleStopKey();
       return;
     }
     if (this.stopArmed) this.stopArmed = false;
+    this.scrollActivePane(data);
+  }
 
-    const state = this.streams[this.stream];
-    const lines = this.contentLines(state);
-    const maxScroll = Math.max(0, lines.length - this.viewportRows);
-    const up = this.key("tui.select.up", "up", data) || matchesKey(data, "k");
-    const down = this.key("tui.select.down", "down", data) || matchesKey(data, "j");
-    if (up) {
-      state.scroll = Math.max(0, state.scroll - 1);
-      state.follow = false;
-    } else if (down) {
-      state.scroll = Math.min(maxScroll, state.scroll + 1);
-      state.follow = state.scroll >= maxScroll;
-    } else if (this.key("tui.select.pageUp", "pageUp", data) || matchesKey(data, "shift+up")) {
-      state.scroll = Math.max(0, state.scroll - this.viewportRows);
-      state.follow = false;
-    } else if (
-      this.key("tui.select.pageDown", "pageDown", data) ||
-      matchesKey(data, "shift+down")
-    ) {
-      state.scroll = Math.min(maxScroll, state.scroll + this.viewportRows);
-      state.follow = state.scroll >= maxScroll;
-    } else if (matchesKey(data, "home")) {
-      state.scroll = 0;
-      state.follow = false;
-    } else if (matchesKey(data, "end")) {
-      state.scroll = maxScroll;
-      state.follow = true;
-    } else {
-      return;
-    }
+  private switchPane(): void {
+    this.stopArmed = false;
+    this.stream = this.stream === "stdout" ? "stderr" : "stdout";
     this.tui.requestRender();
   }
 
-  render(width: number): string[] {
-    if (width < 8) return [];
-    const inner = width - 4;
-    const notice = this.actionNotice ?? this.readNotice;
+  private handleStopKey(): void {
+    if (this.shell.state !== "running") return;
+    if (!this.stopArmed) {
+      this.stopArmed = true;
+      this.tui.requestRender();
+      return;
+    }
+    this.stopArmed = false;
+    void this.manager
+      .stop({ requesterId: this.requesterId, isAdmin: true, shellId: this.shell.shellId })
+      .then((shell) => {
+        this.shell = shell;
+        this.actionNotice = undefined;
+      })
+      .catch((cause: unknown) => {
+        this.actionNotice = `Stop failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+      })
+      .finally(() => {
+        this.tui.requestRender();
+      });
+  }
+
+  private scrollPositionFor(
+    data: string,
+    scroll: number,
+    maxScroll: number,
+  ): ScrollPosition | undefined {
+    if (this.key("tui.select.up", "up", data) || matchesKey(data, "k")) {
+      return { scroll: Math.max(0, scroll - 1), follow: false };
+    }
+    if (this.key("tui.select.down", "down", data) || matchesKey(data, "j")) {
+      return followingAt(Math.min(maxScroll, scroll + 1), maxScroll);
+    }
+    if (this.key("tui.select.pageUp", "pageUp", data) || matchesKey(data, "shift+up")) {
+      return { scroll: Math.max(0, scroll - this.viewportRows), follow: false };
+    }
+    if (this.key("tui.select.pageDown", "pageDown", data) || matchesKey(data, "shift+down")) {
+      return followingAt(Math.min(maxScroll, scroll + this.viewportRows), maxScroll);
+    }
+    if (matchesKey(data, "home")) return { scroll: 0, follow: false };
+    if (matchesKey(data, "end")) return { scroll: maxScroll, follow: true };
+    return undefined;
+  }
+
+  private scrollActivePane(data: string): void {
+    const state = this.streams[this.stream];
+    const maxScroll = Math.max(0, this.contentLines(state).length - this.viewportRows);
+    const position = this.scrollPositionFor(data, state.scroll, maxScroll);
+    if (position === undefined) return;
+    state.scroll = position.scroll;
+    state.follow = position.follow;
+    this.tui.requestRender();
+  }
+
+  private layout(inner: number, notice: string | undefined): ViewerLayout {
     const maxHeight = Math.floor((this.tui.terminal.rows * 70) / 100);
     const showCommand = maxHeight >= 12;
     const contentRows = maxHeight - (notice || this.evicted ? 9 : 8);
@@ -212,10 +237,31 @@ export class ShellOutputViewer implements Component {
       : [];
     const availableRows = Math.max(2, contentRows - commandLines.length);
     const activeRows = Math.min(availableRows - 1, Math.ceil((availableRows * 2) / 3));
-    const paneRows = {
-      stdout: this.stream === "stdout" ? activeRows : availableRows - activeRows,
-      stderr: this.stream === "stderr" ? activeRows : availableRows - activeRows,
+    return {
+      commandLines,
+      paneRows: {
+        stdout: this.stream === "stdout" ? activeRows : availableRows - activeRows,
+        stderr: this.stream === "stderr" ? activeRows : availableRows - activeRows,
+      },
     };
+  }
+
+  private statusNotice(notice: string | undefined): string | undefined {
+    if (this.evicted) return this.theme.fg("warning", "Shell record evicted; output frozen.");
+    if (notice) return this.theme.fg("error", notice);
+    return undefined;
+  }
+
+  private stopHint(): string {
+    if (this.shell.state !== "running") return "";
+    return this.stopArmed ? this.theme.fg("error", "x again to STOP") : "x stop";
+  }
+
+  render(width: number): string[] {
+    if (width < 8) return [];
+    const inner = width - 4;
+    const notice = this.actionNotice ?? this.readNotice;
+    const { commandLines, paneRows } = this.layout(inner, notice);
     this.viewportRows = paneRows[this.stream];
 
     const lines = [this.theme.fg("border", `╭${"─".repeat(width - 2)}╮`)];
@@ -229,17 +275,12 @@ export class ShellOutputViewer implements Component {
     this.renderPane(lines, "stdout", paneRows.stdout, inner);
     lines.push(this.row(this.theme.fg("dim", "─".repeat(inner)), inner));
     this.renderPane(lines, "stderr", paneRows.stderr, inner);
-    if (this.evicted)
-      lines.push(this.row(this.theme.fg("warning", "Shell record evicted; output frozen."), inner));
-    else if (notice) lines.push(this.row(this.theme.fg("error", notice), inner));
+    const status = this.statusNotice(notice);
+    if (status !== undefined) lines.push(this.row(status, inner));
     lines.push(this.row(this.theme.fg("dim", "─".repeat(inner)), inner));
-    let stop = "";
-    if (this.shell.state === "running") {
-      stop = this.stopArmed ? this.theme.fg("error", "x again to STOP") : "x stop";
-    }
     lines.push(
       this.row(
-        [stop, "Tab switch pane", "↑↓/kj · PgUp/PgDn · End follow · Esc/q back"]
+        [this.stopHint(), "Tab switch pane", "↑↓/kj · PgUp/PgDn · End follow · Esc/q back"]
           .filter(Boolean)
           .join(" · "),
         inner,
@@ -287,7 +328,7 @@ export class ShellOutputViewer implements Component {
     } finally {
       this.polling = false;
     }
-    const hasUnread = Object.values(this.streams).some(
+    const hasUnread = [this.streams.stdout, this.streams.stderr].some(
       (state) => state.cursor !== undefined && state.cursor < state.endOffset,
     );
     const madeProgress =

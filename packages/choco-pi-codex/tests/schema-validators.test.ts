@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -18,9 +19,9 @@ function nested(parameters: ReturnType<typeof hostParams>) {
       label: "probe",
       description: "probe",
       parameters,
-      async execute(_id, params) {
+      execute(_id, params) {
         received = params;
-        return { content: [{ type: "text", text: "ok" }], details: undefined };
+        return Promise.resolve({ content: [{ type: "text", text: "ok" }], details: undefined });
       },
     },
     "await tools.probe()",
@@ -89,7 +90,9 @@ test("cloneCodexCompactionJson detaches plain JSON, omits undefined, and rejects
   const cloned = cloneCodexCompactionJson(source);
   assert.deepEqual(cloned, { a: [1, "x", null, true, { c: 2 }] });
   assert.notEqual(cloned, source);
-  const detached = cloneCodexCompactionJson(Object.assign(Object.create(null), { k: 1 }));
+  const nullPrototypeSource = { k: 1 };
+  Object.setPrototypeOf(nullPrototypeSource, null);
+  const detached = cloneCodexCompactionJson(nullPrototypeSource);
   assert.deepEqual(detached, { k: 1 });
   const sparse: number[] = [1];
   sparse[2] = 3;
@@ -106,6 +109,6 @@ test("cloneCodexCompactionJson detaches plain JSON, omits undefined, and rejects
     sparse,
     { fn: () => 1 },
   ]) {
-    assert.equal(cloneCodexCompactionJson(rejected), undefined, String(rejected));
+    assert.equal(cloneCodexCompactionJson(rejected), undefined, inspect(rejected));
   }
 });

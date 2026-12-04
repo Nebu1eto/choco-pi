@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -44,10 +45,11 @@ function nativeProvider(transport: ReturnType<typeof textForeground>): Provider 
     auth: {
       apiKey: {
         name: "Native key",
-        resolve: async () => ({
-          auth: { apiKey: "native-non-secret-placeholder" },
-          source: "test",
-        }),
+        resolve: () =>
+          Promise.resolve({
+            auth: { apiKey: "native-non-secret-placeholder" },
+            source: "test",
+          }),
       },
     },
     getModels: () => [NATIVE_MODEL],
@@ -289,7 +291,11 @@ test(
     const rig = await createXaiRig({
       foreground,
       lane,
-      after: [(pi: ExtensionAPI) => pi.registerProvider(native)],
+      after: [
+        (pi: ExtensionAPI) => {
+          pi.registerProvider(native);
+        },
+      ],
     });
     const sessionId = rig.manager.getSessionId();
     try {

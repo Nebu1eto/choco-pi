@@ -2,11 +2,10 @@ import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ToolCallHeader, ToolFooter } from "@aliou/pi-utils-ui";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { defineTool, formatSize, keyHint, truncateHead } from "@earendil-works/pi-coding-agent";
-import { Container, Text } from "@earendil-works/pi-tui";
-import { obj, str } from "@earendil-works/pi-schema";
+import { type Component, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { arr, bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import {
   resolveSyntheticClientOptions,
@@ -38,6 +37,92 @@ interface WebSearchDetails {
   query?: string;
 }
 
+const WebSearchResultSchema = obj(
+  {
+    title: str(),
+    url: str(),
+    published: str(),
+    truncated: bool(),
+    tempFilePath: opt(str()),
+    totalLines: num(),
+    totalBytes: num(),
+    excerptBytes: num(),
+  },
+  { open: true },
+);
+const isWebSearchDetails = compile(
+  obj({ results: opt(arr(WebSearchResultSchema)), query: opt(str()) }, { open: true }),
+).check;
+
+type RenderedSearchResult = Static<typeof WebSearchResultSchema>;
+type ToolResultContent = AgentToolResult<WebSearchDetails>["content"];
+
+function renderSearchFailure(content: ToolResultContent, theme: Theme): Container {
+  const container = new Container();
+  const textBlock = content.find((c) => c.type === "text");
+  const errorMsg = (textBlock?.type === "text" && textBlock.text) || "Search failed";
+  container.addChild(new Text(theme.fg("error", errorMsg), 0, 0));
+  return container;
+}
+
+function collapsedSearchSummary(results: readonly RenderedSearchResult[], theme: Theme): string {
+  let text = theme.fg("success", `Found ${results.length} result(s)`);
+  if (results.some((r) => r.truncated)) text += theme.fg("warning", " (excerpted)");
+  const first = results[0];
+  if (first) {
+    text += `\n  ${theme.fg("dim", first.title)}`;
+    if (results.length > 1) text += theme.fg("dim", ` (+${results.length - 1} more)`);
+  }
+  return text + theme.fg("muted", ` ${keyHint("app.tools.expand", "to expand")}`);
+}
+
+function addExpandedSearchResult(
+  container: Container,
+  result: RenderedSearchResult,
+  theme: Theme,
+): void {
+  container.addChild(new Text("", 0, 0));
+  container.addChild(
+    new Text(`${theme.fg("dim", ">")} ${theme.fg("accent", theme.bold(result.title))}`, 0, 0),
+  );
+  container.addChild(new Text(`  ${theme.fg("dim", result.url)}`, 0, 0));
+  if (result.published) {
+    container.addChild(new Text(`  ${theme.fg("muted", `Published: ${result.published}`)}`, 0, 0));
+  }
+  if (!result.truncated) return;
+  const excerpt = `Excerpted: ${formatSize(result.excerptBytes)} of ${formatSize(result.totalBytes)}. Full result: ${result.tempFilePath}`;
+  container.addChild(new Text(`  ${theme.fg("warning", excerpt)}`, 0, 0));
+}
+
+function addSearchResults(
+  container: Container,
+  results: readonly RenderedSearchResult[],
+  expanded: boolean,
+  theme: Theme,
+): void {
+  if (results.length === 0) {
+    container.addChild(new Text(theme.fg("muted", "Synthetic: WebSearch: no results"), 0, 0));
+    return;
+  }
+  if (!expanded) {
+    container.addChild(new Text(collapsedSearchSummary(results, theme), 0, 0));
+    return;
+  }
+  container.addChild(new Text(theme.fg("success", `Found ${results.length} result(s)`), 0, 0));
+  for (const result of results) addExpandedSearchResult(container, result, theme);
+}
+
+function searchFooterItems(
+  results: readonly RenderedSearchResult[],
+  expanded: boolean,
+): { label: string; value: string }[] {
+  const footerItems = [{ label: "results", value: `${results.length} result(s)` }];
+  const truncatedCount = results.filter((r) => r.truncated).length;
+  if (truncatedCount > 0) footerItems.push({ label: "excerpted", value: `${truncatedCount}` });
+  if (!expanded) footerItems.push({ label: "", value: keyHint("app.tools.expand", "to expand") });
+  return footerItems;
+}
+
 const SearchParams = obj(
   { query: str({ description: "The search query. Be specific for best results." }) },
   { open: true },
@@ -46,6 +131,27 @@ const SearchParams = obj(
 type SearchParamsType = Static<typeof SearchParams>;
 
 type WriteSearchResultFile = (path: string, content: string, encoding: "utf8") => Promise<void>;
+
+class TruncatedLine implements Component {
+  private readonly line: string;
+
+  constructor(line: string) {
+    this.line = line;
+  }
+
+  invalidate(): void {}
+
+  render(width: number): readonly string[] {
+    return [truncateToWidth(this.line, width)];
+  }
+}
+
+function renderToolFooter(theme: Theme, items: readonly { label: string; value: string }[]) {
+  const parts = items
+    .filter((item) => Boolean(item.value))
+    .map((item) => theme.fg("muted", item.label ? `${item.label}: ${item.value}` : item.value));
+  return new TruncatedLine(parts.join(" | "));
+}
 
 interface FormatWebSearchResultsOptions {
   maxInlineBytes?: number;
@@ -161,7 +267,7 @@ export const syntheticWebSearchTool = defineTool({
     const config = await ensureSyntheticConfig();
     if (!config.webSearch) {
       throw new Error(
-        "Synthetic web search is disabled. Re-enable it with synthetic:settings or pi config.",
+        "Synthetic web search is disabled. Re-enable it in /preferences -> Model -> Providers -> Synthetic (/preferences providers).",
       );
     }
 
@@ -170,7 +276,7 @@ export const syntheticWebSearchTool = defineTool({
     );
     if (!clientOptions) {
       throw new Error(
-        "Synthetic web search requires a Synthetic subscription or an unauthenticated proxy. Add credentials to ~/.pi/agent/auth.json, set SYNTHETIC_API_KEY, or disable proxy auth in /synthetic:settings.",
+        "Synthetic web search requires a Synthetic subscription or an unauthenticated proxy. Add credentials to ~/.pi/agent/auth.json, set SYNTHETIC_API_KEY, or disable proxy auth in /preferences -> Model -> Providers -> Synthetic (/preferences providers).",
       );
     }
 
@@ -195,104 +301,25 @@ export const syntheticWebSearchTool = defineTool({
   },
 
   renderCall(args: SearchParamsType, theme: Theme, _context) {
-    return new ToolCallHeader(
-      {
-        toolName: "Synthetic: WebSearch",
-        mainArg: `"${args.query}"`,
-        showColon: true,
-      },
-      theme,
+    return new Text(
+      `${theme.fg("toolTitle", theme.bold("Synthetic: WebSearch:"))} ${theme.fg("accent", `"${args.query}"`)}`,
+      0,
+      0,
     );
   },
 
   renderResult(result, options, theme: Theme, context) {
     const { expanded, isPartial } = options;
-
     if (isPartial) {
       return new Text(theme.fg("muted", "Synthetic: WebSearch: fetching..."), 0, 0);
     }
+    const results = isWebSearchDetails(result.details) ? result.details.results : undefined;
+    if (context.isError || !results) return renderSearchFailure(result.content, theme);
 
-    // SAFETY: defineTool passes through details returned by this tool's execute handler; error results may omit them.
-    const details = result.details as WebSearchDetails | undefined;
-    const results = details?.results || [];
     const container = new Container();
-
-    if (context.isError || !details?.results) {
-      const textBlock = result.content.find((c) => c.type === "text");
-      const errorMsg = (textBlock?.type === "text" && textBlock.text) || "Search failed";
-      container.addChild(new Text(theme.fg("error", errorMsg), 0, 0));
-      return container;
-    }
-
-    const hasTruncation = results.some((r) => r.truncated);
-
-    if (results.length === 0) {
-      container.addChild(new Text(theme.fg("muted", "Synthetic: WebSearch: no results"), 0, 0));
-    } else if (!expanded) {
-      let text = theme.fg("success", `Found ${results.length} result(s)`);
-      if (hasTruncation) {
-        text += theme.fg("warning", " (excerpted)");
-      }
-      const first = results[0];
-      if (first) {
-        text += `\n  ${theme.fg("dim", first.title)}`;
-        if (results.length > 1) {
-          text += theme.fg("dim", ` (+${results.length - 1} more)`);
-        }
-      }
-      text += theme.fg("muted", ` ${keyHint("app.tools.expand", "to expand")}`);
-      container.addChild(new Text(text, 0, 0));
-    } else {
-      container.addChild(new Text(theme.fg("success", `Found ${results.length} result(s)`), 0, 0));
-
-      for (const r of results) {
-        container.addChild(new Text("", 0, 0));
-        container.addChild(
-          new Text(`${theme.fg("dim", ">")} ${theme.fg("accent", theme.bold(r.title))}`, 0, 0),
-        );
-        container.addChild(new Text(`  ${theme.fg("dim", r.url)}`, 0, 0));
-        if (r.published) {
-          container.addChild(new Text(`  ${theme.fg("muted", `Published: ${r.published}`)}`, 0, 0));
-        }
-
-        if (r.truncated) {
-          container.addChild(
-            new Text(
-              `  ${theme.fg("warning", `Excerpted: ${formatSize(r.excerptBytes)} of ${formatSize(r.totalBytes)}. Full result: ${r.tempFilePath}`)}`,
-              0,
-              0,
-            ),
-          );
-        }
-      }
-    }
-
-    const footerItems: { label: string; value: string }[] = [];
-    footerItems.push({
-      label: "results",
-      value: `${results.length} result(s)`,
-    });
-    if (hasTruncation) {
-      const truncatedCount = results.filter((r) => r.truncated).length;
-      footerItems.push({
-        label: "excerpted",
-        value: `${truncatedCount}`,
-      });
-    }
-    if (!expanded) {
-      footerItems.push({
-        label: "",
-        value: keyHint("app.tools.expand", "to expand"),
-      });
-    }
+    addSearchResults(container, results, expanded, theme);
     container.addChild(new Text("", 0, 0));
-    container.addChild(
-      new ToolFooter(theme, {
-        items: footerItems,
-        separator: " | ",
-      }),
-    );
-
+    container.addChild(renderToolFooter(theme, searchFooterItems(results, expanded)));
     return container;
   },
 });

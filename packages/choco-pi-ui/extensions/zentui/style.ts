@@ -149,6 +149,7 @@ const themeColorTokens = new Set<ThemeColor>([
   "thinkingXhigh",
   "bashMode",
 ]);
+const themeColorNames: ReadonlySet<string> = themeColorTokens;
 
 function terminalColorToAnsi(color: string, isBackground = false): string | undefined {
   const normalized = color.toLowerCase();
@@ -181,8 +182,7 @@ function isSupportedStyleToken(token: string): boolean {
     return terminalColorToAnsi(normalized.slice(3), isBackground) !== undefined;
   }
 
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  return themeColorTokens.has(token as ThemeColor);
+  return themeColorNames.has(token);
 }
 
 export function isSupportedColorSpec(style: ColorSpec): boolean {
@@ -234,41 +234,46 @@ export function colorize(theme: ThemeLike, color: ColorSpec, text: string): stri
   return safeThemeFg(theme, color, text);
 }
 
+const SGR_BASIC_RANGES = [
+  [1, 4],
+  [30, 37],
+  [40, 47],
+  [90, 97],
+  [100, 107],
+] as const;
+
+function isBasicSgrValue(value: number): boolean {
+  return SGR_BASIC_RANGES.some(([low, high]) => value >= low && value <= high);
+}
+
+function isColorChannel(value: number): boolean {
+  return value >= 0 && value <= 255;
+}
+
+function extendedColorArgumentCount(values: number[], markerIndex: number): number | undefined {
+  const mode = values[markerIndex + 1];
+  if (mode === 5) {
+    const color = values[markerIndex + 2];
+    return color !== undefined && isColorChannel(color) ? 2 : undefined;
+  }
+  if (mode === 2) {
+    const channels = values.slice(markerIndex + 2, markerIndex + 5);
+    return channels.length === 3 && channels.every(isColorChannel) ? 4 : undefined;
+  }
+  return undefined;
+}
+
 function isSafeSgrParameters(parameters: string): boolean {
   const tokens = parameters.split(";");
   if (tokens.some((token) => !/^\d+$/.test(token))) return false;
   const values = tokens.map(Number);
   for (let index = 0; index < values.length; index += 1) {
-    const value = values[index];
-    if (
-      value === 1 ||
-      value === 2 ||
-      value === 3 ||
-      value === 4 ||
-      (value !== undefined && value >= 30 && value <= 37) ||
-      (value !== undefined && value >= 40 && value <= 47) ||
-      (value !== undefined && value >= 90 && value <= 97) ||
-      (value !== undefined && value >= 100 && value <= 107)
-    ) {
-      continue;
-    }
+    const value = values[index] ?? Number.NaN;
+    if (isBasicSgrValue(value)) continue;
     if (value !== 38 && value !== 48) return false;
-    const mode = values[index + 1];
-    if (mode === 5) {
-      const color = values[index + 2];
-      if (color === undefined || color < 0 || color > 255) return false;
-      index += 2;
-      continue;
-    }
-    if (mode === 2) {
-      const channels = values.slice(index + 2, index + 5);
-      if (channels.length !== 3 || channels.some((channel) => channel < 0 || channel > 255)) {
-        return false;
-      }
-      index += 4;
-      continue;
-    }
-    return false;
+    const argumentCount = extendedColorArgumentCount(values, index);
+    if (argumentCount === undefined) return false;
+    index += argumentCount;
   }
   return true;
 }

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createCipheriv, createHash } from "node:crypto";
@@ -14,24 +13,52 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { map, nul, str, union } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const moduleUrl = new URL("../chrome-cookies.ts", import.meta.url).href;
 const python = process.platform === "win32" ? null : "python3";
 
-function createFixture(home, profile, rows = [], options = {}) {
+type CookieRow = readonly [string, string, string, string | null, number];
+
+interface FixtureOptions {
+  browser?: "Chrome" | "Brave" | "Edge";
+  targetPlatform?: NodeJS.Platform;
+  windowsKey?: Buffer;
+}
+
+const CookieResultSchema = union([nul(), openObject({ cookies: map(str()) })]);
+const CookieRunSchema = openObject({
+  result: CookieResultSchema,
+  diagnostic: union([str(), nul()]),
+});
+
+function fixtureBrowserBase(
+  home: string,
+  browser: FixtureOptions["browser"],
+  targetPlatform: NodeJS.Platform,
+): string {
+  if (targetPlatform === "darwin") {
+    const appDir = browser === "Brave" ? ["BraveSoftware", "Brave-Browser"] : ["Google", "Chrome"];
+    return join(home, "Library", "Application Support", ...appDir);
+  }
+  if (targetPlatform === "win32") {
+    const appDir = browser === "Edge" ? ["Microsoft", "Edge"] : ["Google", "Chrome"];
+    return join(home, "AppData", "Local", ...appDir, "User Data");
+  }
+  return join(home, ".config", "google-chrome");
+}
+
+function createFixture(
+  home: string,
+  profile: string,
+  rows: readonly CookieRow[] = [],
+  options: FixtureOptions = {},
+) {
   if (!python) return;
   const { browser = "Chrome", targetPlatform = process.platform } = options;
-  const base =
-    targetPlatform === "darwin"
-      ? browser === "Brave"
-        ? join(home, "Library", "Application Support", "BraveSoftware", "Brave-Browser")
-        : join(home, "Library", "Application Support", "Google", "Chrome")
-      : targetPlatform === "win32"
-        ? browser === "Edge"
-          ? join(home, "AppData", "Local", "Microsoft", "Edge", "User Data")
-          : join(home, "AppData", "Local", "Google", "Chrome", "User Data")
-        : join(home, ".config", "google-chrome");
+  const base = fixtureBrowserBase(home, browser, targetPlatform);
   const dbPath =
     targetPlatform === "win32"
       ? join(base, profile, "Network", "Cookies")
@@ -72,7 +99,7 @@ c.close()
   }
 }
 
-function encryptWindowsCookie(value, key, version = "v10", hostKey) {
+function encryptWindowsCookie(value: string, key: Buffer, version = "v10", hostKey?: string) {
   const nonce = Buffer.alloc(12, 7);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   const plaintext = hostKey
@@ -87,15 +114,19 @@ function encryptWindowsCookie(value, key, version = "v10", hostKey) {
   ]).toString("hex");
 }
 
-function writeWindowsDpapiCommand(bin) {
+function writeWindowsDpapiCommand(bin: string) {
   const script =
     '#!/bin/sh\nlast=\nfor arg do last=$arg; done\n[ "$last" = "$DPAPI_PROTECTED" ] || exit 1\nprintf \'%s\' "$DPAPI_KEY"\n';
   writeFileSync(join(bin, "powershell.exe"), script);
   chmodSync(join(bin, "powershell.exe"), 0o755);
 }
 
-function makeEnvironment(home, bin, extra = {}) {
-  const env = {
+function makeEnvironment(
+  home: string,
+  bin: string,
+  extra: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
     USERPROFILE: home,
@@ -108,17 +139,22 @@ function makeEnvironment(home, bin, extra = {}) {
   return env;
 }
 
-function writePasswordCommand(bin, countPath, targetPlatform = process.platform, argsPath) {
+function writePasswordCommand(
+  bin: string,
+  countPath: string,
+  targetPlatform: NodeJS.Platform = process.platform,
+  argsPath?: string,
+): NodeJS.ProcessEnv {
   const command = targetPlatform === "darwin" ? "security" : "secret-tool";
   const script = `#!/bin/sh\nn=0\n[ -f "$COUNT_FILE" ] && n=$(cat "$COUNT_FILE")\nprintf '%s' $((n + 1)) > "$COUNT_FILE"\n[ -n "$ARGS_FILE" ] && printf '%s\\n' "$@" > "$ARGS_FILE"\nprintf peanuts\n`;
   writeFileSync(join(bin, command), script);
   chmodSync(join(bin, command), 0o755);
-  const environment = { COUNT_FILE: countPath };
+  const environment: NodeJS.ProcessEnv = { COUNT_FILE: countPath };
   if (argsPath) environment.ARGS_FILE = argsPath;
   return environment;
 }
 
-function writeFailThenSucceedPasswordCommand(bin, countPath) {
+function writeFailThenSucceedPasswordCommand(bin: string, countPath: string): NodeJS.ProcessEnv {
   const command = process.platform === "darwin" ? "security" : "secret-tool";
   const script = `#!/bin/sh\nn=0\n[ -f "$COUNT_FILE" ] && n=$(cat "$COUNT_FILE")\nn=$((n + 1))\nprintf '%s' $n > "$COUNT_FILE"\n[ "$n" = 1 ] && exit 1\nprintf peanuts\n`;
   writeFileSync(join(bin, command), script);
@@ -127,10 +163,10 @@ function writeFailThenSucceedPasswordCommand(bin, countPath) {
 }
 
 function runCookies(
-  home,
-  env,
+  home: string,
+  env: NodeJS.ProcessEnv,
   options = "{ hosts: ['example.com'], requiredCookies: ['session', 'session_ts'], cookieNames: ['session', 'session_ts'] }",
-  platformOverride,
+  platformOverride?: NodeJS.Platform,
 ) {
   const override = platformOverride
     ? `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platformOverride)} }); `
@@ -141,10 +177,10 @@ function runCookies(
     input: `${override}const m = await import(${JSON.stringify(moduleUrl)}); const r = await m.getBrowserCookiesForHosts(${options}); console.log(JSON.stringify({ result: r, diagnostic: m.getLastBrowserCookieDiagnostic() }));`,
   });
   assert.equal(child.status, 0, child.stderr);
-  return JSON.parse(child.stdout);
+  return decodeJson(CookieRunSchema, child.stdout);
 }
 
-function skipWithoutPython(t) {
+function skipWithoutPython(t: TestContext) {
   if (!python) t.skip("fixture creation requires Python on macOS/Linux");
 }
 
@@ -157,7 +193,7 @@ test("cookie extraction remains opt-in even when a browser database exists", (t)
   delete env.PI_ALLOW_BROWSER_COOKIES;
   const result = runCookies(home, env);
   assert.equal(result.result, null);
-  assert.match(result.diagnostic, /disabled/);
+  assert.match(result.diagnostic ?? "", /disabled/);
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -173,7 +209,7 @@ test("auto-discovery finds a non-default Chromium profile", (t) => {
   const env = makeEnvironment(home, bin);
   Object.assign(env, writePasswordCommand(bin, join(home, "password-count")));
   const result = runCookies(home, env);
-  assert.deepEqual(result.result.cookies, { session_ts: "two", session: "one" });
+  assert.deepEqual(result.result?.cookies, { session_ts: "two", session: "one" });
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -195,7 +231,7 @@ test("auto-discovery finds a Brave profile on macOS", (t) => {
   const argsPath = join(home, "password-args");
   Object.assign(env, writePasswordCommand(bin, join(home, "password-count"), "darwin", argsPath));
   const result = runCookies(home, env, undefined, "darwin");
-  assert.deepEqual(result.result.cookies, { session_ts: "two", session: "one" });
+  assert.deepEqual(result.result?.cookies, { session_ts: "two", session: "one" });
   assert.deepEqual(readFileSync(argsPath, "utf8").trim().split("\n"), [
     "find-generic-password",
     "-w",
@@ -243,7 +279,7 @@ test("Windows Chrome profiles decrypt v10 cookies with DPAPI keys", (t) => {
   });
   writeWindowsDpapiCommand(bin);
   const result = runCookies(home, env, undefined, "win32");
-  assert.deepEqual(result.result.cookies, { session_ts: "two", session: "one" });
+  assert.deepEqual(result.result?.cookies, { session_ts: "two", session: "one" });
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -272,7 +308,7 @@ test("Windows Edge uses the USERPROFILE AppData fallback and reports unsupported
   writeWindowsDpapiCommand(bin);
   const result = runCookies(home, env, undefined, "win32");
   assert.equal(result.result, null);
-  assert.match(result.diagnostic, /v20 app-bound cookies are not supported/);
+  assert.match(result.diagnostic ?? "", /v20 app-bound cookies are not supported/);
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -287,7 +323,7 @@ test("required-cookie preflight avoids password invocation for unrelated profile
   Object.assign(env, writePasswordCommand(bin, countPath));
   const result = runCookies(home, env);
   assert.equal(result.result, null);
-  assert.equal(result.diagnostic.includes("required browser cookies"), true);
+  assert.equal((result.diagnostic ?? "").includes("required browser cookies"), true);
   assert.equal(existsSync(countPath), false);
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
@@ -332,9 +368,12 @@ test("failed password lookups are retried instead of cached", (t) => {
     input: `const { getBrowserCookiesForHosts } = await import(${JSON.stringify(moduleUrl)}); const options = { hosts: ['example.com'], profile: 'Profile 2', requiredCookies: ['session', 'session_ts'], cookieNames: ['session', 'session_ts'] }; const first = await getBrowserCookiesForHosts(options); const second = await getBrowserCookiesForHosts(options); console.log(JSON.stringify({ first, second }));`,
   });
   assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout);
+  const result = decodeJson(
+    openObject({ first: CookieResultSchema, second: CookieResultSchema }),
+    child.stdout,
+  );
   assert.equal(result.first, null);
-  assert.deepEqual(result.second.cookies, { session_ts: "two", session: "one" });
+  assert.deepEqual(result.second?.cookies, { session_ts: "two", session: "one" });
   assert.equal(readFileSync(countPath, "utf8"), "2");
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
@@ -351,7 +390,7 @@ test("configured profile names cannot escape the browser profile root", (t) => {
     "{ hosts: ['example.com'], profile: '../Profile 2', requiredCookies: ['session'], cookieNames: ['session'] }",
   );
   assert.equal(result.result, null);
-  assert.match(result.diagnostic, /profile directory name/);
+  assert.match(result.diagnostic ?? "", /profile directory name/);
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -383,7 +422,7 @@ test("explicit profile symlinks cannot escape the browser profile root", (t) => 
     "{ hosts: ['example.com'], profile: 'link', requiredCookies: ['session', 'session_ts'], cookieNames: ['session', 'session_ts'] }",
   );
   assert.equal(result.result, null);
-  assert.match(result.diagnostic, /inside the browser profile root/);
+  assert.match(result.diagnostic ?? "", /inside the browser profile root/);
   rmSync(home, { recursive: true, force: true });
   rmSync(outsideHome, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
@@ -400,7 +439,7 @@ test("sqlite3 CLI fallback reads a copied database when node sqlite is unavailab
   const env = makeEnvironment(home, bin, { PI_WEB_ACCESS_DISABLE_NODE_SQLITE: "1" });
   Object.assign(env, writePasswordCommand(bin, join(home, "password-count")));
   const result = runCookies(home, env);
-  assert.deepEqual(result.result.cookies, { session_ts: "two", session: "one" });
+  assert.deepEqual(result.result?.cookies, { session_ts: "two", session: "one" });
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });
@@ -413,8 +452,8 @@ test("unavailable SQLite backends produce actionable sanitized diagnostics", (t)
   const env = makeEnvironment(home, bin, { PI_WEB_ACCESS_DISABLE_NODE_SQLITE: "1", PATH: bin });
   const result = runCookies(home, env);
   assert.equal(result.result, null);
-  assert.match(result.diagnostic, /SQLite backend unavailable/);
-  assert.doesNotMatch(result.diagnostic, /one|peanuts|stderr|password/i);
+  assert.match(result.diagnostic ?? "", /SQLite backend unavailable/);
+  assert.doesNotMatch(result.diagnostic ?? "", /one|peanuts|stderr|password/i);
   rmSync(home, { recursive: true, force: true });
   rmSync(bin, { recursive: true, force: true });
 });

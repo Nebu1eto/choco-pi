@@ -47,7 +47,45 @@ function isTypeStub(content: string): boolean {
   return typeOnlyLines.length / lines.length >= 0.75;
 }
 
-export function detectFileRole(filePath: string, content?: string): FileRole {
+const TEST_BASENAME_MARKERS = [".test.", ".spec."];
+const TEST_BASENAME_PREFIXES = ["test_", "spec_"];
+const TEST_DIR_SEGMENTS = ["/__tests__/", "/test/", "/tests/", "/spec/", "/specs/"];
+const CONFIG_SUFFIXES = [".config.ts", ".config.js", ".config.mjs", ".config.cjs"];
+const INDEX_BASENAMES = new Set([
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "index.mjs",
+  "index.cjs",
+  "index.jsx",
+  "__init__.py",
+  "mod.rs",
+]);
+
+function isTestPath(base: string, dir: string): boolean {
+  return (
+    TEST_BASENAME_MARKERS.some((marker) => base.includes(marker)) ||
+    TEST_BASENAME_PREFIXES.some((prefix) => base.startsWith(prefix)) ||
+    TEST_DIR_SEGMENTS.some((segment) => dir.includes(segment)) ||
+    /[/_-]tests?\/?$/.test(dir) ||
+    /[/_-]specs?\/?$/.test(dir)
+  );
+}
+
+function isMigrationPath(dir: string, base: string): boolean {
+  return (
+    dir.includes("/migrations/") ||
+    dir.includes("/migration/") ||
+    /\/\d{4,}_[a-z]/.test(dir + "/" + base)
+  );
+}
+
+interface RolePathParts {
+  readonly base: string;
+  readonly dir: string;
+}
+
+function roleBaseAndDir(filePath: string): RolePathParts {
   const usesWindowsPathSyntax = isWindowsPath(filePath);
   const base = (
     usesWindowsPathSyntax ? win32.basename(filePath) : basename(filePath)
@@ -55,68 +93,19 @@ export function detectFileRole(filePath: string, content?: string): FileRole {
   const dir = (usesWindowsPathSyntax ? win32.dirname(filePath) : dirname(filePath))
     .replace(/\\/g, "/")
     .toLowerCase();
+  return { base, dir };
+}
 
-  if (
-    base.includes(".test.") ||
-    base.includes(".spec.") ||
-    base.startsWith("test_") ||
-    base.startsWith("spec_") ||
-    dir.includes("/__tests__/") ||
-    dir.includes("/test/") ||
-    dir.includes("/tests/") ||
-    dir.includes("/spec/") ||
-    dir.includes("/specs/") ||
-    /[/_-]tests?\/?$/.test(dir) ||
-    /[/_-]specs?\/?$/.test(dir)
-  )
-    return "test";
-
+export function detectFileRole(filePath: string, content?: string): FileRole {
+  const { base, dir } = roleBaseAndDir(filePath);
+  if (isTestPath(base, dir)) return "test";
   if (isGeneratedOrArtifact(filePath, { content, includeDeclarations: false })) {
     return "generated";
   }
-
-  const forwardDir = dir.replace(/\\/g, "/");
-  if (
-    forwardDir.includes("/migrations/") ||
-    forwardDir.includes("/migration/") ||
-    /\/\d{4,}_[a-z]/.test(forwardDir + "/" + base)
-  )
-    return "migration";
-
-  if (
-    base.endsWith(".config.ts") ||
-    base.endsWith(".config.js") ||
-    base.endsWith(".config.mjs") ||
-    base.endsWith(".config.cjs") ||
-    base === "vite.config.ts" ||
-    base === "jest.config.ts" ||
-    base === "jest.config.js" ||
-    base === "webpack.config.js" ||
-    base === "rollup.config.js" ||
-    base === "tailwind.config.js" ||
-    base === "tailwind.config.ts" ||
-    base === "next.config.js" ||
-    base === "next.config.mjs"
-  )
-    return "config";
-
+  if (isMigrationPath(dir, base)) return "migration";
+  if (CONFIG_SUFFIXES.some((suffix) => base.endsWith(suffix))) return "config";
   if (base.endsWith(".d.ts")) return "stub";
   if (content && isTypeStub(content)) return "stub";
-
-  const isIndexFile =
-    base === "index.ts" ||
-    base === "index.tsx" ||
-    base === "index.js" ||
-    base === "index.mjs" ||
-    base === "index.cjs" ||
-    base === "index.jsx" ||
-    base === "__init__.py" ||
-    base === "mod.rs";
-
-  if (isIndexFile) {
-    if (content && isReExportBarrel(content)) return "re-export";
-    return "init";
-  }
-
-  return "source";
+  if (!INDEX_BASENAMES.has(base)) return "source";
+  return content && isReExportBarrel(content) ? "re-export" : "init";
 }

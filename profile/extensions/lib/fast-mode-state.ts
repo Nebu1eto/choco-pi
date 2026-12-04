@@ -10,7 +10,7 @@ import type {
   ExtensionFactory,
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { isBoolean, isFunction, isJsonRecord, isNumber, isString } from "./runtime-values.ts";
+import { isBoolean, isFunction, isRuntimeRecord, isNumber, isString } from "./runtime-values.ts";
 import type { RuntimeValue } from "./runtime-values.ts";
 
 export const FAST_MODE_ENTRY = "choco-pi-fast-mode";
@@ -97,7 +97,7 @@ export function isOpenAISubscriptionSignIn(
   if (!model || !registry || model.provider !== "openai") return false;
   if ((model.baseUrl ?? "").replace(/\/+$/, "") !== OPENAI_PLATFORM_BASE_URL) return false;
   try {
-    return registry.isUsingOAuth(model) === true;
+    return registry.isUsingOAuth(model);
   } catch {
     return false;
   }
@@ -158,6 +158,11 @@ type StoredState = {
   unregisterCleanup: () => void;
 };
 
+function restoredSource(source: RuntimeValue): FastModeSource {
+  if (source === "inherited") return "inherited";
+  return source === "default" ? "default" : "explicit";
+}
+
 function restoredInitialization(
   entries: readonly SessionEntry[] | undefined,
   fallback: FastModeInitialization,
@@ -166,13 +171,8 @@ function restoredInitialization(
   for (const entry of entries ?? []) {
     if (entry.type !== "custom" || entry.customType !== FAST_MODE_ENTRY) continue;
     const data = entry.data;
-    if (!isJsonRecord(data) || !isBoolean(data.enabled)) continue;
-    const source =
-      data.source === "inherited"
-        ? "inherited"
-        : data.source === "default"
-          ? "default"
-          : "explicit";
+    if (!isRuntimeRecord(data) || !isBoolean(data.enabled)) continue;
+    const source = restoredSource(data.source);
     const revision =
       isNumber(data.revision) && Number.isSafeInteger(data.revision) && data.revision >= 0
         ? data.revision
@@ -197,6 +197,11 @@ export function supportsFastMode(
   } catch {
     return false;
   }
+}
+
+function serviceTierFor(supported: boolean, requested: boolean): FastModeDecision["serviceTier"] {
+  if (!supported) return undefined;
+  return requested ? "priority" : "standard";
 }
 
 export function decideFastMode(
@@ -236,7 +241,7 @@ export function decideFastMode(
     ...state,
     supported,
     active: state.requested && supported,
-    serviceTier: supported ? (state.requested ? "priority" : "standard") : undefined,
+    serviceTier: serviceTierFor(supported, state.requested),
   };
 }
 
@@ -245,7 +250,7 @@ export function applyFastModeRequest(
   decision: FastModeDecision | undefined,
   model: Model<Api> | undefined,
 ): RuntimeValue {
-  if (!decision || !isJsonRecord(payload)) return undefined;
+  if (!decision || !isRuntimeRecord(payload)) return undefined;
   if (decision.reason === OPENAI_SIGN_IN_FAST_REASON) {
     if (!("service_tier" in payload)) return undefined;
     const { service_tier: _ignored, ...rest } = payload;
@@ -279,7 +284,7 @@ export function createXaiFastPricing(): XaiFastPricing {
   const confirmed = new Map<string, string>();
   return {
     observe(provider, data) {
-      if (provider !== "xai" || !isJsonRecord(data) || !isJsonRecord(data.response)) return;
+      if (provider !== "xai" || !isRuntimeRecord(data) || !isRuntimeRecord(data.response)) return;
       const { id, model } = data.response;
       if (!isString(id) || !isString(model) || !fastIds.has(model)) return;
       confirmed.delete(id);
@@ -373,13 +378,23 @@ export function createFastModeBridge(): FastModeBridge {
     createExtension(input) {
       return (pi) => {
         installFastModeExtension(bridge, input, {
-          appendEntry: (type, data) => pi.appendEntry(type, data),
-          onSessionStart: (handler) => pi.on("session_start", (_event, ctx) => handler(ctx)),
-          onSessionTree: (handler) => pi.on("session_tree", (_event, ctx) => handler(ctx)),
+          appendEntry: (type, data) => {
+            pi.appendEntry(type, data);
+          },
+          onSessionStart: (handler) =>
+            pi.on("session_start", (_event, ctx) => {
+              handler(ctx);
+            }),
+          onSessionTree: (handler) =>
+            pi.on("session_tree", (_event, ctx) => {
+              handler(ctx);
+            }),
           onBeforeProviderRequest: (handler) =>
             pi.on("before_provider_request", (event, ctx) => handler(event.payload, ctx)),
           onProviderStreamEvent: (handler) =>
-            pi.on("provider_stream_event", (event) => handler(event.provider, event.data)),
+            pi.on("provider_stream_event", (event) => {
+              handler(event.provider, event.data);
+            }),
           onMessageEnd: (handler) =>
             pi.on("message_end", (event) => {
               const message = handler(event.message);
@@ -409,12 +424,13 @@ export function installFastModeExtension(
       sessionId: ctx.sessionManager.getSessionId(),
       generation,
       modelRegistry: ctx.modelRegistry ?? input.modelRegistry,
-      persist: (state) =>
+      persist: (state) => {
         hooks.appendEntry(FAST_MODE_ENTRY, {
           enabled: state.requested,
           source: state.source,
           revision: state.revision,
-        }),
+        });
+      },
     } satisfies Omit<FastModeRegistration, "entries">;
     controller = initialOverridesHistory
       ? bridge.register(registration)
@@ -447,7 +463,9 @@ export function installFastModeExtension(
     );
   });
   const pricing = createXaiFastPricing();
-  hooks.onProviderStreamEvent?.((provider, data) => pricing.observe(provider, data));
+  hooks.onProviderStreamEvent?.((provider, data) => {
+    pricing.observe(provider, data);
+  });
   hooks.onMessageEnd?.((message) => pricing.apply(message));
   hooks.onSessionShutdown(() => controller?.dispose());
 }

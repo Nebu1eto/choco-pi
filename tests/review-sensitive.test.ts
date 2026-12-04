@@ -26,7 +26,7 @@ import type {
 import { presentHeadlessReview } from "../profile/extensions/review/headless.ts";
 import { createTargetDiffReader, hideSensitiveFiles } from "../profile/extensions/review/index.ts";
 import { HIDDEN_FILE_HINT } from "../profile/extensions/review/ui/review-view.ts";
-import { baseRecord, CONFIG, changedFile, mount, NOW } from "./review-safety-fakes.ts";
+import { baseRecord, CONFIG, changedFile, mount, NOW, settle } from "./review-safety-fakes.ts";
 
 const SECRET = "S3CRET-MARKER-7f9c2e";
 const execFileAsync = promisify(execFile);
@@ -78,7 +78,7 @@ function recordingRunner(): Recorder {
   };
 }
 
-const NO_TURNS = { listTurns: async () => [] };
+const NO_TURNS = { listTurns: () => Promise.resolve([]) };
 const UNCOMMITTED = { kind: "branch", base: "HEAD" } as const;
 
 test("the review reader lists sensitive files by name and never has git return their contents", async (t) => {
@@ -159,16 +159,21 @@ test("headless review: sensitive files are named once and their text reaches no 
     sessionId: "session",
     ui: {
       notify: (message, type) => channels.push(`notify:${type}:${message}`),
-      select: async (...args) => {
-        record("select")(...args);
-        return undefined;
-      },
+      select: (...args) =>
+        settle(() => {
+          record("select")(...args);
+          return undefined;
+        }),
       setWidget: record("setWidget"),
     },
     dependencies: {
-      store: { load: async () => saved, save: async () => {}, list: async () => [saved] },
+      store: {
+        load: () => Promise.resolve(saved),
+        save: async () => {},
+        list: () => Promise.resolve([saved]),
+      },
       runner: defaultExecRunner,
-      loadConfig: async () => CONFIG,
+      loadConfig: () => Promise.resolve(CONFIG),
       checkpointProvider: NO_TURNS,
       readTargetDiff: createTargetDiffReader(undefined),
       isCurrent: () => true,
@@ -260,9 +265,9 @@ test("the review view hides a sensitive file until v, and nothing else reveals i
   const view = await mount({
     model,
     record,
-    revealFile: async (path) => {
+    revealFile: (path) => {
       reveals.push(path);
-      return { file: full };
+      return Promise.resolve({ file: full });
     },
     spawnEditor: () => {
       edits += 1;
@@ -324,7 +329,11 @@ test("q leaves at once while a reveal is still reading, and the late contents ar
   await view.press("q");
   const closed = await Promise.race([
     view.closed.then(() => "closed"),
-    new Promise((resolve) => setTimeout(() => resolve("still open"), 500)),
+    new Promise((resolve) =>
+      setTimeout(() => {
+        resolve("still open");
+      }, 500),
+    ),
   ]);
   assert.equal(closed, "closed", "q does not wait for the reveal");
   assert.equal(view.savedRecords.length, 1);
@@ -339,7 +348,11 @@ test("Esc leaves at once too while a reveal is reading", async () => {
   await view.press("\u001b[D", "v", "\u001b");
   const closed = await Promise.race([
     view.closed.then(() => "closed"),
-    new Promise((resolve) => setTimeout(() => resolve("still open"), 500)),
+    new Promise((resolve) =>
+      setTimeout(() => {
+        resolve("still open");
+      }, 500),
+    ),
   ]);
   assert.equal(closed, "closed");
 });

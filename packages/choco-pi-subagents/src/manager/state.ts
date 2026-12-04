@@ -9,6 +9,7 @@ import type {
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { isString } from "../value-guards.ts";
+import { displayString } from "../display-string.ts";
 import {
   admissionRequiredMessage,
   consumeReviewTicket,
@@ -378,7 +379,7 @@ export function assertAbsoluteSpawnCwd(
 ): asserts cwd is string | undefined | null {
   if (cwd == null) return;
   if (!isString(cwd) || !isAbsolute(cwd)) {
-    throw new Error(`SpawnOptions.cwd must be an absolute path: "${String(cwd)}"`);
+    throw new Error(`SpawnOptions.cwd must be an absolute path: "${displayString(cwd)}"`);
   }
 }
 
@@ -895,7 +896,9 @@ export function awaitTerminal(mgr: ManagerState, record: AgentRecord): Promise<v
   }
   return new Promise<void>((resolve) => {
     let done = false;
-    const timer = setTimeout(() => waiter.release(), USER_STOP_SETTLE_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      waiter.release();
+    }, USER_STOP_SETTLE_TIMEOUT_MS);
     timer.unref();
     const waiter: TerminalWaiter = {
       generation,

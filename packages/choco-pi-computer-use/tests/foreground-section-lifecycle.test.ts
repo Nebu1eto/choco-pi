@@ -67,7 +67,7 @@ async function rejection<T>(promise: Promise<T>): Promise<Error> {
     assert.ok(error instanceof Error);
     return error;
   }
-  assert.fail("expected the helper command to reject");
+  return assert.fail("expected the helper command to reject");
 }
 
 test("N4: a cancelled acquire never takes the section; when the holder releases it is free at once", async () => {

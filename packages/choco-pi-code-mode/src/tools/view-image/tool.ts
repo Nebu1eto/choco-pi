@@ -8,7 +8,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
-import { hostParams } from "../../schema-bridge.ts";
+import { hostBoundaryParams } from "../../schema-bridge.ts";
 import { Text } from "@earendil-works/pi-tui";
 import {
   imageContentFromViewImageOutput,
@@ -45,7 +45,7 @@ interface CreateViewImageToolOptions {
 type ViewImageParameters = ReturnType<typeof createViewImageParameters>;
 
 function createViewImageParameters() {
-  return hostParams(obj({ path: str() }, { open: true }));
+  return hostBoundaryParams(obj({ path: str() }, { open: true }));
 }
 
 export function parseViewImageParams(params: BoundaryValue): ViewImageParams {
@@ -64,30 +64,24 @@ export function parseViewImageParams(params: BoundaryValue): ViewImageParams {
   return { path: params.path.startsWith("@") ? params.path.slice(1) : params.path };
 }
 
-function prepareViewImageArguments(args: BoundaryValue): ViewImageParams {
-  if (!args || !isObjectValue(args)) {
-    // SAFETY: prepareArguments precedes schema validation; execute parses path before use, so invalid input remains available for normal rejection.
-    return args as ViewImageParams;
-  }
-
+function prepareViewImageArguments(args: BoundaryValue): BoundaryValue {
+  if (!args || !isObjectValue(args)) return args;
   const prepared: BoundaryRecord = { ...args };
   if (!("path" in prepared)) {
     if ("file_path" in prepared) {
-      prepared["path"] = prepared["file_path"]!;
+      prepared.path = prepared.file_path!;
     } else if ("image_path" in prepared) {
-      prepared["path"] = prepared["image_path"]!;
+      prepared.path = prepared.image_path!;
     }
   }
-  const boundaryValue: BoundaryValue = prepared;
-  // SAFETY: The registered schema and parseViewImageParams verify path before the prepared object reaches the binary.
-  return boundaryValue as ViewImageParams;
+  return prepared;
 }
 
 async function executeRustViewImageContent(
   params: ViewImageParams,
   cwd: string,
   signal: AbortSignal | undefined,
-  customRustBinariesDir?: string | undefined,
+  customRustBinariesDir?: string,
 ): Promise<ViewImageContent> {
   const [{ getBundledToolBinaryPath }, { runBundledTool }] = await Promise.all([
     loadNativeBinary(),
@@ -118,7 +112,7 @@ async function executeRustViewImage(
   params: ViewImageParams,
   cwd: string,
   signal: AbortSignal | undefined,
-  customRustBinariesDir?: string | undefined,
+  customRustBinariesDir?: string,
 ): Promise<AgentToolResult<unknown>> {
   const imageContent = await executeRustViewImageContent(
     params,
@@ -165,11 +159,7 @@ export function createViewImageTool(
   if (options.promptSnippet !== false) tool.promptSnippet = "View image";
   if (options.customRendering !== false) {
     tool.renderCall = (args, theme) =>
-      renderCodexToolCell(
-        "Viewed Image",
-        isStringValue(args["path"]!) ? args["path"]! : undefined,
-        theme,
-      );
+      renderCodexToolCell("Viewed Image", imagePathArgument(args), theme);
     tool.renderResult = (result, { isPartial }, theme, context) => {
       if (isPartial) return new Text(theme.fg("warning", "Loading image..."), 0, 0);
       const textBlock = result.content.find((item) => item.type === "text");
@@ -180,11 +170,15 @@ export function createViewImageTool(
       return renderTextWithImages(text, content, theme, {
         showImages: context.showImages,
         cwd: context.cwd,
-        imagePaths: [isStringValue(context.args.path) ? context.args.path : undefined],
+        imagePaths: [imagePathArgument(context.args)],
       });
     };
   }
   return tool;
+}
+
+function imagePathArgument(args: BoundaryValue): string | undefined {
+  return isObjectValue(args) && isStringValue(args.path) ? args.path : undefined;
 }
 
 export function registerViewImageTool(

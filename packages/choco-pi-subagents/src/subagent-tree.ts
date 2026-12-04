@@ -1,6 +1,7 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { obj, oneOf, opt } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
+import { promiseFrom } from "./promise-from.ts";
 import type { AgentRecord } from "./types.ts";
 import type { JournalAgentSnapshot } from "./revival-journal.ts";
 import { getLifetimeTotal } from "./usage.ts";
@@ -65,9 +66,7 @@ function terminalReason(record: AgentRecord): string | undefined {
   if (!isTerminalStatus(record.status)) return undefined;
   const cancellation = record.cancellation;
   const currentCancellation =
-    cancellation !== undefined && cancellation.generation === (record.resultGeneration ?? 1)
-      ? cancellation.reason
-      : undefined;
+    cancellation?.generation === (record.resultGeneration ?? 1) ? cancellation.reason : undefined;
   const reason = record.error ?? currentCancellation;
   return reason === undefined || reason.trim() === ""
     ? undefined
@@ -129,12 +128,22 @@ export type SubagentTreeView =
   | { kind: "ok"; text: string; entries: SubagentTreeEntry[] }
   | { kind: "unknown-root"; ref: string };
 
-export function buildSubagentTree(
-  records: readonly AgentRecord[],
-  options: { status?: TreeStatusFilter; root?: string; now?: number; selfId?: string } = {},
-): SubagentTreeView {
-  const filter = options.status ?? "all";
-  const now = options.now ?? Date.now();
+type TreeOptions = { status?: TreeStatusFilter; root?: string; now?: number; selfId?: string };
+
+interface RenderedTree {
+  lines: string[];
+  entries: SubagentTreeEntry[];
+}
+
+interface TreeRender {
+  children: Map<string | undefined, AgentRecord[]>;
+  filter: TreeStatusFilter;
+  now: number;
+  selfId: string | undefined;
+  seen: Set<string>;
+}
+
+function childrenByParent(records: readonly AgentRecord[]): Map<string | undefined, AgentRecord[]> {
   const byId = new Map(records.map((record) => [record.id, record]));
   const children = new Map<string | undefined, AgentRecord[]>();
   for (const record of records) {
@@ -147,7 +156,45 @@ export function buildSubagentTree(
     children.set(parent, list);
   }
   for (const list of children.values()) list.sort((a, b) => a.startedAt - b.startedAt);
+  return children;
+}
 
+function renderTreeNode(tree: TreeRender, record: AgentRecord, level: number): RenderedTree {
+  if (tree.seen.has(record.id)) return { lines: [], entries: [] };
+  tree.seen.add(record.id);
+  const below: RenderedTree = { lines: [], entries: [] };
+  for (const child of tree.children.get(record.id) ?? []) {
+    const rendered = renderTreeNode(tree, child, level + 1);
+    below.lines.push(...rendered.lines);
+    below.entries.push(...rendered.entries);
+  }
+  const matches = matchesFilter(record, tree.filter);
+  if (!matches && below.lines.length === 0) return below;
+  const entry = describeSubagent(record, tree.now);
+  const marker = matches ? "-" : "·";
+  const you = record.id === tree.selfId ? " <- you" : "";
+  return {
+    lines: [
+      `${"  ".repeat(level)}${marker} ${formatSubagentStatusLine(entry)}${you}`,
+      ...below.lines,
+    ],
+    entries: matches ? [entry, ...below.entries] : below.entries,
+  };
+}
+
+function treeHeader(entries: SubagentTreeEntry[], filter: TreeStatusFilter, options: TreeOptions) {
+  const rootNote = options.root === undefined ? "" : `, root: ${options.root}`;
+  const summary = `Subagent tree: ${entries.length} matching record${entries.length === 1 ? "" : "s"} (filter: ${filter}${rootNote})`;
+  return options.selfId === undefined ? summary : `${summary}\nRoot: /root`;
+}
+
+export function buildSubagentTree(
+  records: readonly AgentRecord[],
+  options: TreeOptions = {},
+): SubagentTreeView {
+  const filter = options.status ?? "all";
+  const now = options.now ?? Date.now();
+  const children = childrenByParent(records);
   let tops: AgentRecord[];
   if (options.root === undefined) {
     tops = children.get(undefined) ?? [];
@@ -157,43 +204,22 @@ export function buildSubagentTree(
     tops = [scoped];
   }
 
-  interface Rendered {
-    lines: string[];
-    entries: SubagentTreeEntry[];
-  }
-  const seen = new Set<string>();
-  const visit = (record: AgentRecord, level: number): Rendered => {
-    if (seen.has(record.id)) return { lines: [], entries: [] };
-    seen.add(record.id);
-    const below: Rendered = { lines: [], entries: [] };
-    for (const child of children.get(record.id) ?? []) {
-      const rendered = visit(child, level + 1);
-      below.lines.push(...rendered.lines);
-      below.entries.push(...rendered.entries);
-    }
-    const matches = matchesFilter(record, filter);
-    if (!matches && below.lines.length === 0) return below;
-    const entry = describeSubagent(record, now);
-    const marker = matches ? "-" : "·";
-    const you = record.id === options.selfId ? " <- you" : "";
-    return {
-      lines: [
-        `${"  ".repeat(level)}${marker} ${formatSubagentStatusLine(entry)}${you}`,
-        ...below.lines,
-      ],
-      entries: matches ? [entry, ...below.entries] : below.entries,
-    };
+  const tree: TreeRender = {
+    children,
+    filter,
+    now,
+    selfId: options.selfId,
+    seen: new Set(),
   };
   const lines: string[] = [];
   const entries: SubagentTreeEntry[] = [];
   for (const top of tops) {
-    const rendered = visit(top, 0);
+    const rendered = renderTreeNode(tree, top, 0);
     lines.push(...rendered.lines);
     entries.push(...rendered.entries);
   }
 
-  const summary = `Subagent tree: ${entries.length} matching record${entries.length === 1 ? "" : "s"} (filter: ${filter}${options.root === undefined ? "" : `, root: ${options.root}`})`;
-  const header = options.selfId === undefined ? summary : `${summary}\nRoot: /root`;
+  const header = treeHeader(entries, filter, options);
   const text = lines.length === 0 ? `${header}\nNo agents.` : `${header}\n${lines.join("\n")}`;
   return { kind: "ok", text, entries };
 }
@@ -300,15 +326,16 @@ export function createScopedSubagentTreeTool(context: ScopedSubagentTreeContext)
         ),
       }),
     ),
-    execute: async (_toolCallId, params) => {
-      const view = buildSubagentTree(
-        scopedTreeRecords(context.manager.listAgents(), context.agentId),
-        { status: params.status, selfId: context.agentId },
-      );
-      const text = view.kind === "ok" ? view.text : `Agent not found: "${view.ref}".`;
-      const agents = view.kind === "ok" ? view.entries.map(toScopedAgentEntry) : [];
-      return { content: [{ type: "text" as const, text }], details: { agents } };
-    },
+    execute: (_toolCallId, params) =>
+      promiseFrom(() => {
+        const view = buildSubagentTree(
+          scopedTreeRecords(context.manager.listAgents(), context.agentId),
+          { status: params.status, selfId: context.agentId },
+        );
+        const text = view.kind === "ok" ? view.text : `Agent not found: "${view.ref}".`;
+        const agents = view.kind === "ok" ? view.entries.map(toScopedAgentEntry) : [];
+        return { content: [{ type: "text" as const, text }], details: { agents } };
+      }),
   });
 }
 

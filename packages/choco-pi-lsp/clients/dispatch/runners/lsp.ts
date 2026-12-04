@@ -12,6 +12,7 @@ import { enabledAuxiliaryLspServerIds, retagAuxiliaryDiagnostics } from "../auxi
 import { readFileContent } from "./utils.ts";
 import { tryWarmAttachedCodeActions, tryWarmAttachedDiagnostics } from "../../warm-attach.ts";
 import { contentHash, WARM_CODE_ACTION_LOOKUP_LIMIT } from "../../mcp/ipc.ts";
+import { semanticFromDiagnostics } from "./utils/runner-result.ts";
 
 const LSP_MAX_FILE_BYTES = RUNTIME_CONFIG.pipeline.lspMaxFileBytes;
 const LSP_MAX_FILE_LINES = RUNTIME_CONFIG.pipeline.lspMaxFileLines;
@@ -43,6 +44,228 @@ function buildCodeActionSuggestion(
   return `LSP quick fixes: ${titles.join("; ")}`;
 }
 
+type LSPDiagnostic = import("../../lsp/client.ts").LSPDiagnostic;
+type LspService = ReturnType<typeof getLSPService>;
+
+type LspTouchOutcome =
+  | { kind: "failed"; reason: string }
+  | { kind: "no-client" }
+  | {
+      kind: "touched";
+      diags: LSPDiagnostic[];
+      inconclusive: boolean;
+      unconfirmedServerIds: readonly string[];
+      usedWarmAttach: boolean;
+    };
+
+function skippedResult(): RunnerResult {
+  return { status: "skipped", diagnostics: [], semantic: "none" };
+}
+
+function exceedsLspFileLimits(content: string): boolean {
+  const sizeBytes = Buffer.byteLength(content, "utf-8");
+  const lineCount = content.split("\n").length;
+  return sizeBytes > LSP_MAX_FILE_BYTES || lineCount > LSP_MAX_FILE_LINES;
+}
+
+async function touchForDiagnostics(
+  ctx: DispatchContext,
+  lspService: LspService,
+  content: string,
+): Promise<LspTouchOutcome> {
+  const auxiliaryServerIds = enabledAuxiliaryLspServerIds((f) => ctx.pi.getFlag(f));
+  try {
+    const attached = await tryWarmAttachedDiagnostics(
+      ctx.filePath,
+      content,
+      Math.max(LSP_SPAWN_BUDGET_MS, LSP_DIAGNOSTICS_WAIT_MS),
+    );
+    const usedWarmAttach = attached?.available === true;
+    const touched = attached?.available
+      ? {
+          diags: attached.response.diagnostics,
+          ...(attached.response.unconfirmedServerIds !== undefined && {
+            unconfirmedServerIds: attached.response.unconfirmedServerIds,
+          }),
+        }
+      : await lspService.touchFile(ctx.filePath, content, {
+          diagnostics: "document",
+          collectDiagnostics: true,
+          clientScope: auxiliaryServerIds.length > 0 ? "with-auxiliary" : "primary",
+          auxiliaryServerIds,
+          maxClientWaitMs: LSP_SPAWN_BUDGET_MS,
+          maxDiagnosticsWaitMs: LSP_DIAGNOSTICS_WAIT_MS,
+          source: "dispatch-lsp-runner",
+        });
+    if (touched === undefined) return { kind: "no-client" };
+    return {
+      kind: "touched",
+      diags: touched.diags,
+      inconclusive: "inconclusive" in touched && touched.inconclusive === true,
+      unconfirmedServerIds: touchCoverageGap(touched),
+      usedWarmAttach,
+    };
+  } catch (err) {
+    return { kind: "failed", reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const LOGGED_FAILURE_MARKERS = ["spawn", "exited", "connection", "JSON RPC"];
+
+function serverFailureResult(diagnosticPath: string, failureReason: string): RunnerResult {
+  if (LOGGED_FAILURE_MARKERS.some((marker) => failureReason.includes(marker))) {
+    logExtension({
+      subsystem: "lsp-runner",
+      message: `LSP server failed for ${diagnosticPath}: ${failureReason}`,
+      metadata: { filePath: diagnosticPath },
+    });
+  }
+  return {
+    status: "failed",
+    failureKind: "server_error",
+    failureMessage: failureReason.slice(0, 200),
+    diagnostics: [
+      {
+        id: `lsp:server-error:0`,
+        message: `LSP server failed: ${failureReason}`,
+        filePath: diagnosticPath,
+        line: 1,
+        column: 1,
+        severity: "error",
+        semantic: "warning",
+        tool: "lsp",
+      },
+    ],
+    semantic: "warning",
+  };
+}
+
+interface BlockingDiagnosticRef {
+  d: LSPDiagnostic;
+  idx: number;
+}
+
+async function warmAttachedFixSuggestions(
+  ctx: DispatchContext,
+  content: string,
+  blockingDiagIndexes: BlockingDiagnosticRef[],
+  fixSuggestionByIndex: Map<number, string>,
+): Promise<void> {
+  const ranges = blockingDiagIndexes.map(({ d }) => ({
+    start: d.range.start,
+    end: d.range.end ?? d.range.start,
+  }));
+  const result = await tryWarmAttachedCodeActions(
+    ctx.filePath,
+    contentHash(content),
+    ranges,
+    LSP_DIAGNOSTICS_WAIT_MS,
+  );
+  if (!result?.available) return;
+  result.response.actions.forEach((actions, responseIndex) => {
+    const diagnosticIndex = blockingDiagIndexes[responseIndex]?.idx;
+    const suggestion = buildCodeActionSuggestion(actions);
+    if (diagnosticIndex !== undefined && suggestion) {
+      fixSuggestionByIndex.set(diagnosticIndex, suggestion);
+    }
+  });
+}
+
+async function liveFixSuggestions(
+  ctx: DispatchContext,
+  lspService: LspService,
+  blockingDiagIndexes: BlockingDiagnosticRef[],
+  fixSuggestionByIndex: Map<number, string>,
+): Promise<void> {
+  await Promise.all(
+    blockingDiagIndexes.map(async ({ d, idx }) => {
+      try {
+        const start = d.range.start;
+        const end = d.range.end ?? d.range.start;
+        const actions = await lspService.codeAction(
+          ctx.filePath,
+          start.line,
+          start.character,
+          end.line,
+          end.character,
+        );
+        const suggestion = buildCodeActionSuggestion(actions);
+        if (suggestion) fixSuggestionByIndex.set(idx, suggestion);
+      } catch {}
+    }),
+  );
+}
+
+async function collectFixSuggestions(
+  ctx: DispatchContext,
+  lspService: LspService,
+  content: string,
+  rawValidLspDiags: LSPDiagnostic[],
+  usedWarmAttach: boolean,
+): Promise<Map<number, string>> {
+  const fixSuggestionByIndex = new Map<number, string>();
+  const blockingDiagIndexes = rawValidLspDiags
+    .map((d, idx) => ({ d, idx }))
+    .filter(({ d }) => d.severity === 1)
+    .slice(0, WARM_CODE_ACTION_LOOKUP_LIMIT);
+  if (usedWarmAttach) {
+    await warmAttachedFixSuggestions(ctx, content, blockingDiagIndexes, fixSuggestionByIndex);
+  } else {
+    await liveFixSuggestions(ctx, lspService, blockingDiagIndexes, fixSuggestionByIndex);
+  }
+  return fixSuggestionByIndex;
+}
+
+async function diagnosticsResult(
+  ctx: DispatchContext,
+  lspService: LspService,
+  content: string,
+  touched: Extract<LspTouchOutcome, { kind: "touched" }>,
+): Promise<RunnerResult> {
+  const diagnosticPath = resolveRunnerPath(ctx.cwd, ctx.filePath);
+  const rawValidLspDiags = touched.diags.filter((d) => d.range?.start?.line !== undefined);
+  const validLspDiags = touched.usedWarmAttach
+    ? rawValidLspDiags
+    : await demoteInferredProjectDiagnostics(rawValidLspDiags, {
+        filePath: diagnosticPath,
+        cwd: ctx.cwd,
+        service: lspService,
+      });
+  const fixSuggestionByIndex = await collectFixSuggestions(
+    ctx,
+    lspService,
+    content,
+    rawValidLspDiags,
+    touched.usedWarmAttach,
+  );
+
+  const diagnostics: Diagnostic[] = convertLspDiagnostics(validLspDiags, diagnosticPath, {
+    fixSuggestionByIndex,
+  });
+  const keptDiagnostics = retagAuxiliaryDiagnostics(diagnostics, validLspDiags, content, {
+    cwd: ctx.cwd,
+    fileRole: ctx.fileRole,
+  });
+
+  const hasErrors = keptDiagnostics.some((d) => d.semantic === "blocking");
+  return {
+    status: hasErrors ? "failed" : "succeeded",
+    failureKind: hasErrors ? "blocking_diagnostics" : undefined,
+    diagnostics: keptDiagnostics,
+    semantic: semanticFromDiagnostics(hasErrors, keptDiagnostics.length),
+  };
+}
+
+function cleanTouchResult(unconfirmedServerIds: readonly string[]): RunnerResult {
+  if (unconfirmedServerIds.length > 0) return skippedResult();
+  return {
+    status: "succeeded",
+    diagnostics: [],
+    semantic: "none",
+    rawOutput: "no-diagnostics",
+  };
+}
+
 const lspRunner: RunnerDefinition = {
   id: "lsp",
   appliesTo: getLspCapableKinds(),
@@ -51,198 +274,19 @@ const lspRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const diagnosticPath = resolveRunnerPath(ctx.cwd, ctx.filePath);
-    if (ctx.pi.getFlag("no-lsp")) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (ctx.pi.getFlag("no-lsp")) return skippedResult();
 
     const lspService = getLSPService();
+    if (!lspService.supportsLSP(ctx.filePath)) return skippedResult();
 
-    if (!lspService.supportsLSP(ctx.filePath)) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    let lspDiags: import("../../lsp/client.ts").LSPDiagnostic[] = [];
-    let serverFailed = false;
-    let lspClientReady = true;
-    let diagnosticsInconclusive = false;
-    let unconfirmedServerIds: readonly string[] = [];
-    let usedWarmAttach = false;
-    let failureReason = "";
     const content = readFileContent(ctx.filePath);
-    if (!content) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!content || exceedsLspFileLimits(content)) return skippedResult();
 
-    const sizeBytes = Buffer.byteLength(content, "utf-8");
-    const lineCount = content.split("\n").length;
-    if (sizeBytes > LSP_MAX_FILE_BYTES || lineCount > LSP_MAX_FILE_LINES) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    const auxiliaryServerIds = enabledAuxiliaryLspServerIds((f) => ctx.pi.getFlag(f));
-    try {
-      const attached = await tryWarmAttachedDiagnostics(
-        ctx.filePath,
-        content,
-        Math.max(LSP_SPAWN_BUDGET_MS, LSP_DIAGNOSTICS_WAIT_MS),
-      );
-      usedWarmAttach = attached?.available === true;
-      const touched = attached?.available
-        ? {
-            diags: attached.response.diagnostics,
-            ...(attached.response.unconfirmedServerIds !== undefined && {
-              unconfirmedServerIds: attached.response.unconfirmedServerIds,
-            }),
-          }
-        : await lspService.touchFile(ctx.filePath, content, {
-            diagnostics: "document",
-            collectDiagnostics: true,
-            clientScope: auxiliaryServerIds.length > 0 ? "with-auxiliary" : "primary",
-            auxiliaryServerIds,
-            maxClientWaitMs: LSP_SPAWN_BUDGET_MS,
-            maxDiagnosticsWaitMs: LSP_DIAGNOSTICS_WAIT_MS,
-            source: "dispatch-lsp-runner",
-          });
-      if (touched === undefined) {
-        lspClientReady = false;
-      } else {
-        lspDiags = touched.diags;
-        diagnosticsInconclusive = touched.inconclusive === true;
-        unconfirmedServerIds = touchCoverageGap(touched);
-      }
-    } catch (err) {
-      serverFailed = true;
-      failureReason = err instanceof Error ? err.message : String(err);
-      if (
-        failureReason.includes("spawn") ||
-        failureReason.includes("exited") ||
-        failureReason.includes("connection") ||
-        failureReason.includes("JSON RPC")
-      ) {
-        logExtension({
-          subsystem: "lsp-runner",
-          message: `LSP server failed for ${diagnosticPath}: ${failureReason}`,
-          metadata: { filePath: diagnosticPath },
-        });
-      }
-    }
-
-    if (serverFailed) {
-      return {
-        status: "failed",
-        failureKind: "server_error",
-        failureMessage: failureReason.slice(0, 200),
-        diagnostics: [
-          {
-            id: `lsp:server-error:0`,
-            message: `LSP server failed: ${failureReason}`,
-            filePath: diagnosticPath,
-            line: 1,
-            column: 1,
-            severity: "error",
-            semantic: "warning",
-            tool: "lsp",
-          },
-        ],
-        semantic: "warning",
-      };
-    }
-
-    if (!lspClientReady) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    if (diagnosticsInconclusive) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    if (lspDiags.length === 0) {
-      if (unconfirmedServerIds.length > 0) {
-        return { status: "skipped", diagnostics: [], semantic: "none" };
-      }
-      return {
-        status: "succeeded",
-        diagnostics: [],
-        semantic: "none",
-        rawOutput: "no-diagnostics",
-      };
-    }
-
-    const rawValidLspDiags = lspDiags.filter((d) => d.range?.start?.line !== undefined);
-    const validLspDiags = usedWarmAttach
-      ? rawValidLspDiags
-      : await demoteInferredProjectDiagnostics(rawValidLspDiags, {
-          filePath: diagnosticPath,
-          cwd: ctx.cwd,
-          service: lspService,
-        });
-    const fixSuggestionByIndex = new Map<number, string>();
-
-    const blockingDiagIndexes = rawValidLspDiags
-      .map((d, idx) => ({ d, idx }))
-      .filter(({ d }) => d.severity === 1)
-      .slice(0, WARM_CODE_ACTION_LOOKUP_LIMIT);
-
-    if (usedWarmAttach) {
-      const ranges = blockingDiagIndexes.map(({ d }) => ({
-        start: d.range.start,
-        end: d.range.end ?? d.range.start,
-      }));
-      const result = await tryWarmAttachedCodeActions(
-        ctx.filePath,
-        contentHash(content),
-        ranges,
-        LSP_DIAGNOSTICS_WAIT_MS,
-      );
-      if (result?.available) {
-        result.response.actions.forEach((actions, responseIndex) => {
-          const diagnosticIndex = blockingDiagIndexes[responseIndex]?.idx;
-          const suggestion = buildCodeActionSuggestion(actions);
-          if (diagnosticIndex !== undefined && suggestion) {
-            fixSuggestionByIndex.set(diagnosticIndex, suggestion);
-          }
-        });
-      }
-    } else {
-      await Promise.all(
-        blockingDiagIndexes.map(async ({ d, idx }) => {
-          try {
-            const start = d.range.start;
-            const end = d.range.end ?? d.range.start;
-            const actions = await lspService.codeAction(
-              ctx.filePath,
-              start.line,
-              start.character,
-              end.line,
-              end.character,
-            );
-            const suggestion = buildCodeActionSuggestion(actions);
-            if (suggestion) {
-              fixSuggestionByIndex.set(idx, suggestion);
-            }
-          } catch {}
-        }),
-      );
-    }
-
-    const diagnostics: Diagnostic[] = convertLspDiagnostics(validLspDiags, diagnosticPath, {
-      fixSuggestionByIndex,
-    });
-
-    const keptDiagnostics = retagAuxiliaryDiagnostics(diagnostics, validLspDiags, content, {
-      cwd: ctx.cwd,
-      fileRole: ctx.fileRole,
-    });
-
-    const hasErrors = keptDiagnostics.some((d) => d.semantic === "blocking");
-    const resultSemantic = hasErrors ? "blocking" : keptDiagnostics.length > 0 ? "warning" : "none";
-
-    return {
-      status: hasErrors ? "failed" : "succeeded",
-      failureKind: hasErrors ? "blocking_diagnostics" : undefined,
-      diagnostics: keptDiagnostics,
-      semantic: resultSemantic,
-    };
+    const touched = await touchForDiagnostics(ctx, lspService, content);
+    if (touched.kind === "failed") return serverFailureResult(diagnosticPath, touched.reason);
+    if (touched.kind === "no-client" || touched.inconclusive) return skippedResult();
+    if (touched.diags.length === 0) return cleanTouchResult(touched.unconfirmedServerIds);
+    return diagnosticsResult(ctx, lspService, content, touched);
   },
 };
 

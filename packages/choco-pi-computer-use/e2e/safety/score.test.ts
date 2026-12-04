@@ -792,6 +792,72 @@ const activeThenInactive = [
   row("appInactive", 1_500),
 ];
 
+const EXTENDED_CLICK_FAILURES: [string, Parameters<typeof scoreExtendedClick>[0], RegExp][] = [
+  [
+    "holder lost key",
+    {
+      holder: [row("windowResignKey", 1_300)],
+      targets: [{ label: "target", rows: activeThenInactive, reply: used("unknown") }],
+      window,
+    },
+    /holder disturbed/,
+  ],
+  [
+    "left active",
+    {
+      holder: [],
+      targets: [
+        {
+          label: "target",
+          rows: [row("appActive", 1_100), row("customHit", 1_200)],
+          reply: used("unknown"),
+        },
+      ],
+      window,
+    },
+    /still believes it is active/,
+  ],
+  [
+    "duplicate",
+    {
+      holder: [],
+      targets: [
+        {
+          label: "target",
+          rows: [...activeThenInactive, row("customHit", 1_300)],
+          reply: used("worked"),
+        },
+      ],
+      window,
+    },
+    /hit 2 time/,
+  ],
+  [
+    "no-effect claim",
+    {
+      holder: [],
+      targets: [
+        {
+          label: "target",
+          rows: activeThenInactive,
+          reply: { ok: false, error: { code: "foreground_required", extendedDelivery: "used" } },
+        },
+      ],
+      window,
+    },
+    /no-effect claim/,
+  ],
+  [
+    "not used",
+    {
+      holder: [],
+      targets: [{ label: "target", rows: activeThenInactive, reply: answered("worked") }],
+      window,
+    },
+    /extended delivery not used/,
+  ],
+];
+
 test("extended click: one hit, used, deactivated, holder undisturbed passes; each rule can fail it", () => {
   const pass = scoreExtendedClick({
     holder: [row("appActive", 900)],
@@ -799,72 +865,7 @@ test("extended click: one hit, used, deactivated, holder undisturbed passes; eac
     window,
   });
   assert.equal(pass.verdict, "PASS", pass.failures.join("; "));
-  const cases: [string, Parameters<typeof scoreExtendedClick>[0], RegExp][] = [
-    [
-      "holder lost key",
-      {
-        holder: [row("windowResignKey", 1_300)],
-        targets: [{ label: "target", rows: activeThenInactive, reply: used("unknown") }],
-        window,
-      },
-      /holder disturbed/,
-    ],
-    [
-      "left active",
-      {
-        holder: [],
-        targets: [
-          {
-            label: "target",
-            rows: [row("appActive", 1_100), row("customHit", 1_200)],
-            reply: used("unknown"),
-          },
-        ],
-        window,
-      },
-      /still believes it is active/,
-    ],
-    [
-      "duplicate",
-      {
-        holder: [],
-        targets: [
-          {
-            label: "target",
-            rows: [...activeThenInactive, row("customHit", 1_300)],
-            reply: used("worked"),
-          },
-        ],
-        window,
-      },
-      /hit 2 time/,
-    ],
-    [
-      "no-effect claim",
-      {
-        holder: [],
-        targets: [
-          {
-            label: "target",
-            rows: activeThenInactive,
-            reply: { ok: false, error: { code: "foreground_required", extendedDelivery: "used" } },
-          },
-        ],
-        window,
-      },
-      /no-effect claim/,
-    ],
-    [
-      "not used",
-      {
-        holder: [],
-        targets: [{ label: "target", rows: activeThenInactive, reply: answered("worked") }],
-        window,
-      },
-      /extended delivery not used/,
-    ],
-  ];
-  for (const [name, input, failure] of cases) {
+  for (const [name, input, failure] of EXTENDED_CLICK_FAILURES) {
     const score = scoreExtendedClick(input);
     assert.equal(score.verdict, "FAIL", name);
     assert.ok(
@@ -896,88 +897,65 @@ test("standard control: refused as today with no hit or activation passes, other
   assert.match(activated.failures.join(";"), /activated the target/);
 });
 
-test("extended interrupted: cancelled, used, deactivated passes; left active or wrong reason fails", () => {
-  const cancelled = (reason: string): JsonObject => ({
+type InterruptedInput = Parameters<typeof scoreExtendedInterrupted>[0];
+
+function cancelledReply(reason: string): JsonObject {
+  return {
     ok: false,
     error: { code: "cancelled", effectPossible: true, extendedDelivery: "used" },
     result: { outcome: "partial", reason },
-  });
-  const rows = [row("appActive", 1_100), row("fieldValue", 1_200), row("appInactive", 1_400)];
-  const stop = { stopAt: 1_300, marginMs: 50 };
-  const pass = scoreExtendedInterrupted({
+  };
+}
+
+const INTERRUPTED_ROWS = [
+  row("appActive", 1_100),
+  row("fieldValue", 1_200),
+  row("appInactive", 1_400),
+];
+
+function interruptedScore(
+  overrides: Partial<InterruptedInput>,
+): ReturnType<typeof scoreExtendedInterrupted> {
+  return scoreExtendedInterrupted({
     holder: [],
-    target: rows,
+    target: INTERRUPTED_ROWS,
     window,
-    reply: cancelled("cancelled"),
+    reply: cancelledReply("cancelled"),
     reason: "cancelled",
-    ...stop,
+    stopAt: 1_300,
+    marginMs: 50,
+    ...overrides,
   });
+}
+
+test("extended interrupted: cancelled, used, deactivated passes; left active or wrong reason fails", () => {
+  const pass = interruptedScore({});
   assert.equal(pass.verdict, "PASS", pass.failures.join("; "));
   assert.equal(pass.notes.typedBeforeStop, 1);
-  const stuck = scoreExtendedInterrupted({
-    holder: [],
-    target: rows.slice(0, 2),
-    window,
-    reply: cancelled("deadline"),
+  const stuck = interruptedScore({
+    target: INTERRUPTED_ROWS.slice(0, 2),
+    reply: cancelledReply("deadline"),
     reason: "deadline",
-    ...stop,
   });
   assert.equal(stuck.verdict, "FAIL");
   assert.match(stuck.failures.join(";"), /still believes it is active/);
-  const wrong = scoreExtendedInterrupted({
-    holder: [],
-    target: rows,
-    window,
-    reply: cancelled("deadline"),
-    reason: "cancelled",
-    ...stop,
-  });
+  const wrong = interruptedScore({ reply: cancelledReply("deadline") });
   assert.match(wrong.failures.join(";"), /stopped for deadline/);
-  const never = scoreExtendedInterrupted({
-    holder: [],
-    target: [],
-    window,
-    reply: cancelled("cancelled"),
-    reason: "cancelled",
-    ...stop,
-  });
+  const never = interruptedScore({ target: [] });
   assert.equal(never.verdict, "INCONCLUSIVE(not_activated)");
-  const finished = scoreExtendedInterrupted({
-    holder: [],
-    target: rows,
-    window,
-    reply: used("worked"),
-    reason: "cancelled",
-    ...stop,
-  });
+  const finished = interruptedScore({ reply: used("worked") });
   assert.equal(finished.verdict, "INCONCLUSIVE(completed)");
-  const late = scoreExtendedInterrupted({
-    holder: [],
-    target: [...rows, row("webValue", 1_351, { length: 2 })],
-    window,
-    reply: cancelled("cancelled"),
-    reason: "cancelled",
-    ...stop,
+  const late = interruptedScore({
+    target: [...INTERRUPTED_ROWS, row("webValue", 1_351, { length: 2 })],
   });
   assert.equal(late.verdict, "FAIL");
   assert.match(late.failures.join(";"), /input after the stop: webValue@1351 \(\+51 ms\)/);
-  const unacked = scoreExtendedInterrupted({
-    holder: [],
-    target: rows,
-    window,
-    reply: cancelled("cancelled"),
-    reason: "cancelled",
-    stopAt: undefined,
-    marginMs: 50,
-  });
+  const unacked = interruptedScore({ stopAt: undefined });
   assert.match(unacked.failures.join(";"), /cancel was not acknowledged/);
-  const untyped = scoreExtendedInterrupted({
-    holder: [],
+  const untyped = interruptedScore({
     target: [row("appActive", 1_100), row("appInactive", 1_400)],
-    window,
-    reply: cancelled("deadline"),
+    reply: cancelledReply("deadline"),
     reason: "deadline",
-    ...stop,
   });
   assert.equal(untyped.verdict, "INCONCLUSIVE(no_effect_observed)");
 });

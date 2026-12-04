@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isNumber, isObject, isString, type RuntimeValue } from "../runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
+import { isNumber, isString, type RuntimeValue } from "../runtime-values.ts";
 import {
   createFileUsageCacheStorage,
   createUsageCache,
@@ -8,10 +9,6 @@ import {
 import type { ProviderUsage } from "./types.ts";
 
 export const usageCache = createUsageCache({ storage: createFileUsageCacheStorage() });
-
-export function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
 
 export function numberValue(value: RuntimeValue): number | undefined {
   return isNumber(value) && Number.isFinite(value) ? value : undefined;
@@ -31,13 +28,12 @@ export function dateValue(value: RuntimeValue, unixSeconds = false): Date | unde
   return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
-export function parseJwtPayload(token: string): Record<string, RuntimeValue> | undefined {
+export function parseJwtPayload(token: string): JsonObject | undefined {
   try {
     const encoded = token.split(".")[1];
     if (!encoded) return undefined;
     const payload = Buffer.from(encoded, "base64url").toString("utf8");
-    const parsed = JSON.parse(payload);
-    return isRecord(parsed) ? parsed : undefined;
+    return jsonObjectOf(parseJsonValue(payload));
   } catch {
     return undefined;
   }
@@ -120,10 +116,9 @@ export async function providerToken(
 export function providerUsesOAuth(ctx: ExtensionContext, provider: string): boolean | undefined {
   try {
     const registry = ctx.modelRegistry;
-    const model =
-      ctx.model?.provider === provider
-        ? ctx.model
-        : registry.getAll().find((candidate) => candidate.provider === provider);
+    const current =
+      ctx.model?.provider === provider ? registry.find(provider, ctx.model.id) : undefined;
+    const model = current ?? registry.getAll().find((candidate) => candidate.provider === provider);
     return model ? registry.isUsingOAuth(model) : undefined;
   } catch {
     return undefined;

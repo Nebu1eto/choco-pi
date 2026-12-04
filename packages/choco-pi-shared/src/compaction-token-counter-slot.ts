@@ -1,5 +1,6 @@
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isRuntimeArray, isRuntimeMap, type RuntimeValue } from "./runtime-values.ts";
 
 const COMPACTION_TOKEN_COUNTERS_SYMBOL = Symbol.for("choco-pi:compaction-token-counters/v1");
 
@@ -34,12 +35,12 @@ export interface CompactionTokenCounter {
   countTokens(request: CompactionTokenCountRequest): Promise<CompactionTokenCountOutcome>;
 }
 
-function counterTable(): Map<string, CompactionTokenCounter[]> {
+function counterTable(): Map<RuntimeValue, RuntimeValue> {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, COMPACTION_TOKEN_COUNTERS_SYMBOL);
   const found: unknown = descriptor?.value;
-  if (found instanceof Map) return found;
+  if (isRuntimeMap(found)) return found;
   if (descriptor !== undefined) throw new Error("Invalid compaction token counter table");
-  const table = new Map<string, CompactionTokenCounter[]>();
+  const table = new Map<RuntimeValue, RuntimeValue>();
   Object.defineProperty(globalThis, COMPACTION_TOKEN_COUNTERS_SYMBOL, {
     value: table,
     configurable: true,
@@ -56,13 +57,13 @@ export function registerCompactionTokenCounter(
   }
   const table = counterTable();
   const existing = table.get(providerId);
-  table.set(providerId, [...(Array.isArray(existing) ? existing : []), counter]);
+  table.set(providerId, [...(isRuntimeArray(existing) ? existing : []), counter]);
   let disposed = false;
   return () => {
     if (disposed) return;
     disposed = true;
     const current = table.get(providerId);
-    if (!Array.isArray(current)) return;
+    if (!isRuntimeArray(current)) return;
     const index = current.lastIndexOf(counter);
     if (index === -1) return;
     const remaining = current.toSpliced(index, 1);

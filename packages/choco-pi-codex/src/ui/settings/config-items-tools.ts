@@ -6,7 +6,7 @@ import {
   normalizeWebSearchModel,
   WEB_SEARCH_MODELS,
 } from "../../adapter/activation/config.ts";
-import { getCodexConversionConfigPath } from "../../adapter/activation/config-store.ts";
+import { describeGlobalCodexConversionSettings } from "../../adapter/activation/config-store.ts";
 import { type ConfigSetting, setting, toggle } from "./config-items-shared.ts";
 
 export type WebSearchCredentialProvider = "openai" | "openai-codex";
@@ -16,7 +16,7 @@ const WEB_SEARCH_MODEL_PREFIX = /^(?:openai-codex|openai)\//;
 export function buildToolsSettings(
   config: CodexConversionConfig,
   theme: Theme,
-  configPath: string = getCodexConversionConfigPath(),
+  configPath: string = describeGlobalCodexConversionSettings(),
   credentialProvider: WebSearchCredentialProvider = "openai-codex",
 ): ConfigSetting[] {
   return [

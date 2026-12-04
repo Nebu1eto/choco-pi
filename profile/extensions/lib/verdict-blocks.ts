@@ -112,7 +112,11 @@ function fencedBlocks(lines: string[]): FencedBlock[] {
   for (const [index, line] of lines.entries()) {
     if (open) {
       const closing = CLOSING_FENCE.exec(line);
-      if (closing && closing[1][0] === open.fence[0] && closing[1].length >= open.fence.length) {
+      if (
+        closing &&
+        closing[1].startsWith(open.fence[0]) &&
+        closing[1].length >= open.fence.length
+      ) {
         blocks.push({
           info: open.info,
           body: open.lines.join("\n"),
@@ -129,7 +133,7 @@ function fencedBlocks(lines: string[]): FencedBlock[] {
     const opening = OPENING_FENCE.exec(line);
     if (!opening) continue;
     const info = opening[2].trim();
-    if (opening[1][0] === "`" && info.includes("`")) continue;
+    if (opening[1].startsWith("`") && info.includes("`")) continue;
     open = { fence: opening[1], info, lines: [], startLine: index };
   }
   if (open) {
@@ -152,7 +156,7 @@ function fenceMentions(lines: string[], info: string): number[] {
     const fence = FENCE_LIKE.exec(lower);
     if (!fence) continue;
     const rest = fence[2];
-    if (fence[1][0] === "`" && rest.includes("`")) continue;
+    if (fence[1].startsWith("`") && rest.includes("`")) continue;
     if (rest.includes(info)) mentions.push(index);
   }
   return mentions;
@@ -186,10 +190,7 @@ export function validateVerdictBlock(value: RuntimeValue): Validation<VerdictBlo
   return errors.length > 0 ? { ok: false, errors } : { ok: true, value };
 }
 
-export function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock> {
-  if (!reviewValidator.check(value)) {
-    return { ok: false, errors: schemaErrors(reviewValidator.errors(value)) };
-  }
+function reviewVerdictErrors(value: ReviewBlock): string[] {
   const errors: string[] = [];
   if (value.verdict === "NO_FINDINGS" && value.findings.length > 0) {
     errors.push("NO_FINDINGS requires an empty findings array");
@@ -203,7 +204,12 @@ export function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock
   if (value.verdict !== "INCOMPLETE" && value.incomplete !== undefined) {
     errors.push("incomplete is allowed only with verdict INCOMPLETE");
   }
-  for (const finding of value.findings) {
+  return errors;
+}
+
+function reviewFindingErrors(findings: readonly ReviewFinding[]): string[] {
+  const errors: string[] = [];
+  for (const finding of findings) {
     if (
       finding.startLine !== undefined &&
       finding.endLine !== undefined &&
@@ -212,10 +218,93 @@ export function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock
       errors.push(`finding ${finding.id}: endLine is before startLine`);
     }
   }
-  for (const id of duplicates(value.findings.map((finding) => finding.id))) {
+  for (const id of duplicates(findings.map((finding) => finding.id))) {
     errors.push(`duplicate finding id ${id}`);
   }
+  return errors;
+}
+
+export function validateReviewBlock(value: RuntimeValue): Validation<ReviewBlock> {
+  if (!reviewValidator.check(value)) {
+    return { ok: false, errors: schemaErrors(reviewValidator.errors(value)) };
+  }
+  const errors = [...reviewVerdictErrors(value), ...reviewFindingErrors(value.findings)];
   return errors.length > 0 ? { ok: false, errors } : { ok: true, value };
+}
+
+function blockLines(text: string): string[] {
+  return (text.startsWith("\uFEFF") ? text.slice(1) : text)
+    .split("\n")
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+}
+
+function selectionProblem(
+  lines: string[],
+  matching: readonly FencedBlock[],
+  info: string,
+): string | undefined {
+  const openers = new Set(matching.map((block) => block.startLine));
+  const stray = fenceMentions(lines, info).filter((index) => !openers.has(index));
+  if (matching.length > 1) {
+    return `the message has more than one ${info} block (${matching.length}); exactly one is required`;
+  }
+  if (stray.length > 0) {
+    return `line ${stray[0] + 1} names ${info} but is not the one top-level block with exactly that info string`;
+  }
+  return undefined;
+}
+
+function linesInLaterStructuredBlocks(blocks: readonly FencedBlock[], after: number): Set<number> {
+  const covered = new Set<number>();
+  for (const other of blocks) {
+    if (!other.closed || other.startLine <= after || !STRUCTURED_INFOS.includes(other.info))
+      continue;
+    for (let index = other.startLine; index <= other.endLine; index += 1) covered.add(index);
+  }
+  return covered;
+}
+
+function trailingTextLine(
+  lines: readonly string[],
+  blocks: readonly FencedBlock[],
+  block: FencedBlock,
+): number | undefined {
+  const covered = linesInLaterStructuredBlocks(blocks, block.endLine);
+  for (let index = block.endLine + 1; index < lines.length; index += 1) {
+    if (lines[index].trim() !== "" && !covered.has(index)) return index;
+  }
+  return undefined;
+}
+
+function placementProblem(
+  lines: readonly string[],
+  blocks: readonly FencedBlock[],
+  block: FencedBlock,
+  info: string,
+): string | undefined {
+  if (!block.closed) return `the ${info} block is not closed`;
+  const trailing = trailingTextLine(lines, blocks, block);
+  if (trailing !== undefined) {
+    return `text follows the ${info} block (line ${trailing + 1}); the block must end the message`;
+  }
+  if (Buffer.byteLength(block.body, "utf8") > MAX_BLOCK_BYTES) {
+    return `the ${info} block exceeds ${MAX_BLOCK_BYTES} bytes`;
+  }
+  return undefined;
+}
+
+function parseBlockBody<Value>(
+  body: string,
+  info: string,
+  validate: (value: RuntimeValue) => Validation<Value>,
+): BlockParse<Value> {
+  const parsed = parseStrictJson(body);
+  if (!parsed.ok) {
+    return { status: "invalid", reason: `the ${info} block is not valid JSON: ${parsed.error}` };
+  }
+  const result = validate(parsed.value);
+  if (!result.ok) return { status: "invalid", reason: result.errors.join("; ") };
+  return { status: "parsed", value: result.value };
 }
 
 function parseSingleBlock<Value>(
@@ -225,56 +314,16 @@ function parseSingleBlock<Value>(
 ): BlockParse<Value> {
   try {
     if (!isString(text)) return { status: "invalid", reason: "message text is not a string" };
-    const lines = (text.startsWith("\uFEFF") ? text.slice(1) : text)
-      .split("\n")
-      .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+    const lines = blockLines(text);
     const blocks = fencedBlocks(lines);
     const matching = blocks.filter((block) => block.info === info);
-    const openers = new Set(matching.map((block) => block.startLine));
-    const stray = fenceMentions(lines, info).filter((index) => !openers.has(index));
-    if (matching.length > 1) {
-      return {
-        status: "invalid",
-        reason: `the message has more than one ${info} block (${matching.length}); exactly one is required`,
-      };
-    }
-    if (stray.length > 0) {
-      return {
-        status: "invalid",
-        reason: `line ${stray[0] + 1} names ${info} but is not the one top-level block with exactly that info string`,
-      };
-    }
+    const selection = selectionProblem(lines, matching, info);
+    if (selection !== undefined) return { status: "invalid", reason: selection };
     const block = matching.at(0);
     if (!block) return { status: "missing" };
-    if (!block.closed) return { status: "invalid", reason: `the ${info} block is not closed` };
-    const covered = new Set<number>();
-    for (const other of blocks) {
-      if (
-        other.closed &&
-        other.startLine > block.endLine &&
-        STRUCTURED_INFOS.includes(other.info)
-      ) {
-        for (let index = other.startLine; index <= other.endLine; index += 1) covered.add(index);
-      }
-    }
-    for (let index = block.endLine + 1; index < lines.length; index += 1) {
-      if (lines[index].trim() !== "" && !covered.has(index)) {
-        return {
-          status: "invalid",
-          reason: `text follows the ${info} block (line ${index + 1}); the block must end the message`,
-        };
-      }
-    }
-    if (Buffer.byteLength(block.body, "utf8") > MAX_BLOCK_BYTES) {
-      return { status: "invalid", reason: `the ${info} block exceeds ${MAX_BLOCK_BYTES} bytes` };
-    }
-    const parsed = parseStrictJson(block.body);
-    if (!parsed.ok) {
-      return { status: "invalid", reason: `the ${info} block is not valid JSON: ${parsed.error}` };
-    }
-    const result = validate(parsed.value);
-    if (!result.ok) return { status: "invalid", reason: result.errors.join("; ") };
-    return { status: "parsed", value: result.value };
+    const placement = placementProblem(lines, blocks, block, info);
+    if (placement !== undefined) return { status: "invalid", reason: placement };
+    return parseBlockBody(block.body, info, validate);
   } catch (error) {
     const message = error instanceof Error ? error.message : "unexpected failure";
     return { status: "invalid", reason: `could not parse the ${info} block: ${message}` };
@@ -376,7 +425,8 @@ export function verdictRecordsDirectory(scratchDir: string, workTask: string): s
 }
 
 export function agentRecordPath(recordsDir: string, agentId: string): string {
-  if (!isAgentId(agentId)) throw new Error(`agent id is not a safe file name: ${agentId}`);
+  const requested = agentId;
+  if (!isAgentId(agentId)) throw new Error(`agent id is not a safe file name: ${requested}`);
   return path.join(recordsDir, `${agentId}.json`);
 }
 

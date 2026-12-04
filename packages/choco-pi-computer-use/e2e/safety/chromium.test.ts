@@ -37,7 +37,10 @@ test("ownership: descendants recorded while the browser lived, never a reused pi
     userDataDir: DIR,
     selfPid: 9,
   });
-  assert.deepEqual(first.owned.map((entry) => entry.pid).sort(), [100, 101, 102]);
+  assert.deepEqual(
+    first.owned.map((entry) => entry.pid).sort((a, b) => a - b),
+    [100, 101, 102],
+  );
   const after = [
     row(101, 1, HELPER, HELPER + " --type=renderer"),
     row(102, 1, "/bin/zsh", "zsh", T1),
@@ -97,8 +100,14 @@ test("ownership: a non-descendant needs the launched bundle and this run's profi
     userDataDir: DIR,
     selfPid: 9,
   });
-  assert.deepEqual(result.owned.map((entry) => entry.pid).sort(), [200, 204, 206]);
-  assert.deepEqual(result.leftovers.map((entry) => entry.pid).sort(), [201, 202, 203, 205, 207]);
+  assert.deepEqual(
+    result.owned.map((entry) => entry.pid).sort((a, b) => a - b),
+    [200, 204, 206],
+  );
+  assert.deepEqual(
+    result.leftovers.map((entry) => entry.pid).sort((a, b) => a - b),
+    [201, 202, 203, 205, 207],
+  );
   const reasons = new Map(result.leftovers.map((entry) => [entry.pid, entry.reason]));
   assert.match(reasons.get(202) ?? "", /executable outside/);
   assert.match(reasons.get(201) ?? "", /no argument names this run's profile directory/);

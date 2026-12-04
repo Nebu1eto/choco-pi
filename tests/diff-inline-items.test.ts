@@ -88,7 +88,7 @@ function summary(findings: RecordedFinding[]): FindingsSummary {
 }
 
 async function pane(options: HarnessOptions = {}) {
-  const h = harness(options);
+  const h = await harness(options);
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   const store = h.store();
@@ -376,9 +376,9 @@ test("the record lister is read-only and skips what the store did not write", as
 test("comments are read again on a refresh", async () => {
   let reads = 0;
   const h = await pane({
-    readComments: async () => {
+    readComments: () => {
       reads += 1;
-      return [];
+      return Promise.resolve([]);
     },
   });
   await until(() => reads === 1, "first read");
@@ -440,7 +440,7 @@ test("a placed comment is labelled with the lines it was found at, not the lines
 });
 
 test("an item sits inside the code: its marker at the text column of the line it follows", async () => {
-  const h = harness({ renderFileBody: renderUnifiedBody });
+  const h = await harness({ renderFileBody: renderUnifiedBody });
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   h.store().bodies.set(

@@ -70,8 +70,8 @@ const lspServers = new Map<string, LspRecord>();
 let sessionLanguages: string[] = [];
 let requestRenderFn: (() => void) | null = null;
 
-const diagnosticsWriteGuard = new WriteOrderingGuard<string, number>();
-const runnerWriteGuard = new WriteOrderingGuard<string, number>();
+const diagnosticsWriteGuard = new WriteOrderingGuard<string>();
+const runnerWriteGuard = new WriteOrderingGuard<string>();
 
 const MAX_STORED_DIAGNOSTICS_PER_FILE = 12;
 const MAX_INACTIVE_FILE_RECORDS = 1024;
@@ -172,7 +172,7 @@ export function importWidgetState(state: PersistedWidgetState | undefined): bool
     files.set(fileMapKey(f.filePath), {
       filePath: f.filePath,
       runners: new Map(f.runners ?? []),
-      formatters: new Map((f.formatters ?? []).filter(([, outcome]) => outcome?.success !== false)),
+      formatters: new Map((f.formatters ?? []).filter(([, outcome]) => outcome?.success)),
       diagnostics: migrateEntryStamps(f.diagnostics, recordTouchedAt),
       allDiagnostics: migratedAllDiagnostics,
       diagnosticCounts: countDiagnostics(migratedAllDiagnostics),
@@ -557,16 +557,22 @@ export const __testing = {
   },
 };
 
+function lspRecordStatus(status: LspSpawnEvent): LspRecord["status"] {
+  if (status === "spawn_start") return "spawning";
+  return status === "spawn_success" ? "ready" : "failed";
+}
+
+type LspSpawnEvent = "spawn_start" | "spawn_success" | "spawn_failed" | "unavailable";
+
 export function recordLsp(
   serverId: string,
   root: string,
-  status: "spawn_start" | "spawn_success" | "spawn_failed" | "unavailable",
+  status: LspSpawnEvent,
   durationMs?: number,
 ): void {
   const normalizedRoot = normalizeMapKey(root);
   const key = `${serverId}@${normalizedRoot}`;
-  const mapped =
-    status === "spawn_start" ? "spawning" : status === "spawn_success" ? "ready" : "failed";
+  const mapped = lspRecordStatus(status);
   lspServers.set(key, { serverId, root, status: mapped, durationMs });
   while (lspServers.size > MAX_LSP_SERVER_RECORDS) {
     const oldest = lspServers.keys().next().value;
@@ -578,88 +584,119 @@ export function recordLsp(
 
 const HORIZONTAL_MIN_WIDTH = 70;
 
-export function renderWidget(
-  width: number,
-  theme: {
-    fg: (color: string, s: string) => string;
-  },
-): string[] {
-  const dim = (s: string) => theme.fg("dim", s);
-  const red = (s: string) => theme.fg("error", s);
-  const yellow = (s: string) => theme.fg("warning", s);
-  const green = (s: string) => theme.fg("success", s);
-  const cyan = (s: string) => theme.fg("accent", s);
-  const w = Math.max(1, width || 80);
-  const useHorizontal = w >= HORIZONTAL_MIN_WIDTH;
+interface WidgetTheme {
+  fg: (color: string, s: string) => string;
+}
 
-  if (files.size === 0 && lspServers.size === 0) return [];
+interface WidgetPalette {
+  readonly dim: (s: string) => string;
+  readonly red: (s: string) => string;
+  readonly yellow: (s: string) => string;
+  readonly green: (s: string) => string;
+  readonly cyan: (s: string) => string;
+}
 
-  const lines: string[] = [];
+function widgetPalette(theme: WidgetTheme): WidgetPalette {
+  return {
+    dim: (s) => theme.fg("dim", s),
+    red: (s) => theme.fg("error", s),
+    yellow: (s) => theme.fg("warning", s),
+    green: (s) => theme.fg("success", s),
+    cyan: (s) => theme.fg("accent", s),
+  };
+}
 
-  const deduped = dedupeByBasename([...files.values()]);
-  const recencySorted = deduped.filter(shouldRenderFile).slice(0, 5);
-  const langStr = sessionLanguages.slice(0, 6).join(" ");
+function widgetSummary(deduped: FileRecord[], palette: WidgetPalette): string {
   const totalBlocking = countBlockingIn(deduped);
   const totalErrors = countTotalIn("error", deduped);
   const totalWarnings = countTotalIn("warning", deduped);
   const hasPendingAnalysis = deduped.some(isPendingAnalysis);
-  const errorChunk = totalErrors > 0 ? (totalBlocking > 0 ? red : yellow)(`●${totalErrors}E`) : "";
-  const warningChunk = totalWarnings > 0 ? yellow(`!${totalWarnings}W`) : "";
-  const summary = errorChunk
-    ? errorChunk + (warningChunk ? " " + warningChunk : "")
-    : warningChunk
-      ? warningChunk
-      : files.size > 0 && !hasPendingAnalysis
-        ? green("✓ clean")
-        : "";
+  const errorColor = totalBlocking > 0 ? palette.red : palette.yellow;
+  const errorChunk = totalErrors > 0 ? errorColor(`●${totalErrors}E`) : "";
+  const warningChunk = totalWarnings > 0 ? palette.yellow(`!${totalWarnings}W`) : "";
+  if (errorChunk) return errorChunk + (warningChunk ? " " + warningChunk : "");
+  if (warningChunk) return warningChunk;
+  return files.size > 0 && !hasPendingAnalysis ? palette.green("✓ clean") : "";
+}
 
+function widgetHeader(
+  deduped: FileRecord[],
+  spawningCount: number,
+  useHorizontal: boolean,
+  palette: WidgetPalette,
+): string {
+  const langStr = sessionLanguages.slice(0, 6).join(" ");
+  const summary = widgetSummary(deduped, palette);
+  const lspChip = useHorizontal && spawningCount > 0 ? "  " + palette.dim("LSP↑") : "";
+  const languages = langStr ? "  " + palette.dim(langStr) : "";
+  return ` ${palette.cyan("choco-pi-lsp")}${languages}${lspChip}${summary ? "  " + summary : ""}`;
+}
+
+function fileRowLines(
+  recs: FileRecord[],
+  width: number,
+  useHorizontal: boolean,
+  theme: WidgetTheme,
+): string[] {
+  if (!useHorizontal) return recs.map((rec) => fitLine(formatFileRowVertical(rec, theme), width));
+  const rowLine = packHorizontalRow(sortByTierThenRecency(recs), width, theme);
+  return rowLine.length > 0 ? [rowLine] : [];
+}
+
+function isBlockingOrDemoted(d: WidgetDiagnostic): boolean {
+  return isBlocking(d) || d.stale === true;
+}
+
+function blockerLocation(d: WidgetDiagnostic): string {
+  const pastEof = d.stale && (d.staleReason ?? "past-eof") === "past-eof";
+  if (pastEof) return PAST_EOF_STALE_MARKER;
+  return d.line != null ? osc8(d.uri ?? "", `L${d.line}`) : "";
+}
+
+function blockerLine(d: WidgetDiagnostic, width: number, palette: WidgetPalette): string {
+  const rule = d.rule ? palette.dim(` ${d.rule}`) : "";
+  const staleTag = d.stale ? palette.dim(` ${STALE_LINE_MARKER}`) : "";
+  const marker = d.stale ? palette.dim("○") : palette.red("●");
+  const prefix = `   ${marker} ${blockerLocation(d)}${rule}  `;
+  const msgWidth = Math.max(1, width - visibleWidth(prefix) - visibleWidth(staleTag));
+  const msg = fitLine(d.message, msgWidth, "…");
+  return fitLine(`${prefix}${msg}${staleTag}`, width);
+}
+
+function blockerDetailLines(
+  recs: FileRecord[],
+  width: number,
+  useHorizontal: boolean,
+  palette: WidgetPalette,
+): string[] {
+  const rec = recs.find((r) => r.diagnostics.some(isBlockingOrDemoted));
+  if (!rec) return [];
+  applyPastEofGate(rec);
+  const lines: string[] = [];
+  if (!useHorizontal) {
+    lines.push(fitLine(palette.dim("─".repeat(Math.min(width, 60))), width));
+    lines.push(fitLine(` ${palette.dim(path.basename(rec.filePath))}`, width));
+  }
+  const blockers = rec.diagnostics.filter(isBlockingOrDemoted).slice(0, 5);
+  for (const d of blockers) lines.push(blockerLine(d, width, palette));
+  return lines;
+}
+
+export function renderWidget(width: number, theme: WidgetTheme): string[] {
+  const w = Math.max(1, width || 80);
+  if (files.size === 0 && lspServers.size === 0) return [];
+  const palette = widgetPalette(theme);
+  const useHorizontal = w >= HORIZONTAL_MIN_WIDTH;
+  const deduped = dedupeByBasename([...files.values()]);
+  const recencySorted = deduped.filter(shouldRenderFile).slice(0, 5);
   const spawning = [...lspServers.values()].filter((s) => s.status === "spawning");
-  const lspChip = useHorizontal && spawning.length > 0 ? "  " + dim("LSP↑") : "";
-
-  const header = ` ${cyan("choco-pi-lsp")}${langStr ? "  " + dim(langStr) : ""}${lspChip}${summary ? "  " + summary : ""}`;
-  lines.push(fitLine(header, w));
-
-  if (useHorizontal) {
-    const displayOrder = sortByTierThenRecency(recencySorted);
-    const rowLine = packHorizontalRow(displayOrder, w, theme);
-    if (rowLine.length > 0) lines.push(rowLine);
-  } else {
-    for (const rec of recencySorted) {
-      lines.push(fitLine(formatFileRowVertical(rec, theme), w));
-    }
-  }
-
-  const isBlockingOrDemoted = (d: WidgetDiagnostic) => isBlocking(d) || d.stale === true;
-  const withBlocking = recencySorted.filter((r) => r.diagnostics.some(isBlockingOrDemoted));
-  if (withBlocking.length > 0) {
-    const rec = withBlocking[0];
-    applyPastEofGate(rec);
-    if (!useHorizontal) {
-      lines.push(fitLine(dim("─".repeat(Math.min(w, 60))), w));
-      lines.push(fitLine(` ${dim(path.basename(rec.filePath))}`, w));
-    }
-    const blockers = rec.diagnostics.filter(isBlockingOrDemoted).slice(0, 5);
-    for (const d of blockers) {
-      const pastEof = d.stale && (d.staleReason ?? "past-eof") === "past-eof";
-      const loc = pastEof
-        ? PAST_EOF_STALE_MARKER
-        : d.line != null
-          ? osc8(d.uri ?? "", `L${d.line}`)
-          : "";
-      const rule = d.rule ? dim(` ${d.rule}`) : "";
-      const staleTag = d.stale ? dim(` ${STALE_LINE_MARKER}`) : "";
-      const prefix = `   ${d.stale ? dim("○") : red("●")} ${loc}${rule}  `;
-      const msgWidth = Math.max(1, w - visibleWidth(prefix) - visibleWidth(staleTag));
-      const msg = fitLine(d.message, msgWidth, "…");
-      lines.push(fitLine(`${prefix}${msg}${staleTag}`, w));
-    }
-  }
-
+  const lines = [fitLine(widgetHeader(deduped, spawning.length, useHorizontal, palette), w)];
+  lines.push(...fileRowLines(recencySorted, w, useHorizontal, theme));
+  lines.push(...blockerDetailLines(recencySorted, w, useHorizontal, palette));
   if (!useHorizontal && spawning.length > 0) {
     const ids = spawning.map((s) => s.serverId).join(" ");
-    lines.push(fitLine(` ${dim(`LSP spawning: ${ids}`)}`, w));
+    lines.push(fitLine(` ${palette.dim(`LSP spawning: ${ids}`)}`, w));
   }
-
   return lines;
 }
 
@@ -688,50 +725,45 @@ function sortByTierThenRecency(recs: FileRecord[]): FileRecord[] {
   });
 }
 
-function formatFileRowVertical(
-  rec: FileRecord,
-  theme: { fg: (color: string, s: string) => string },
-): string {
-  const dim = (s: string) => theme.fg("dim", s);
-  const red = (s: string) => theme.fg("error", s);
-  const yellow = (s: string) => theme.fg("warning", s);
-  const green = (s: string) => theme.fg("success", s);
+function verticalStatusDot(rec: FileRecord, palette: WidgetPalette): string {
+  const { blocking, errors, warnings } = rec.diagnosticCounts;
+  if (blocking > 0) return palette.red("●");
+  if (hasFailedFormatter(rec)) return palette.red("x");
+  return warnings > 0 || errors > 0 ? palette.yellow("!") : palette.green("✓");
+}
 
-  const base = path.basename(rec.filePath);
-  const blocking = rec.diagnosticCounts.blocking;
-  const errors = rec.diagnosticCounts.errors;
-  const warnings = rec.diagnosticCounts.warnings;
-  const formatterFailed = hasFailedFormatter(rec);
-  const dot =
-    blocking > 0
-      ? red("●")
-      : formatterFailed
-        ? red("x")
-        : warnings > 0 || errors > 0
-          ? yellow("!")
-          : green("✓");
-  const runnerNames = [...rec.runners.entries()]
-    .filter(([, r]) => r.status !== "skipped")
-    .map(([id]) => id)
-    .join(" ");
-  const counts =
-    errors > 0
-      ? " " +
-        (blocking > 0 ? red : yellow)(`${errors}E`) +
-        (warnings > 0 ? " " + yellow(`${warnings}W`) : "")
-      : warnings > 0
-        ? " " + yellow(`${warnings}W`)
-        : " " + dim("clean");
+function verticalCounts(rec: FileRecord, palette: WidgetPalette): string {
+  const { blocking, errors, warnings } = rec.diagnosticCounts;
+  const warningText = warnings > 0 ? " " + palette.yellow(`${warnings}W`) : "";
+  const errorColor = blocking > 0 ? palette.red : palette.yellow;
+  if (errors > 0) return " " + errorColor(`${errors}E`) + warningText;
+  return warningText || " " + palette.dim("clean");
+}
+
+function formatterMarks(rec: FileRecord, palette: WidgetPalette): string {
   const changedFormatters = [...rec.formatters.entries()]
     .filter(([, f]) => f.changed && f.success)
     .map(([name]) => name);
   const failedFormatters = [...rec.formatters.entries()]
     .filter(([, f]) => !f.success)
     .map(([name]) => name);
-  const formatMark =
-    (failedFormatters.length > 0 ? red(` fmt-failed:${failedFormatters.join(",")}`) : "") +
-    (changedFormatters.length > 0 ? dim(` fmt:${changedFormatters.join(",")}`) : "");
-  return ` ${dot} ${base}  ${dim(runnerNames)}${formatMark}${counts}`;
+  const failed =
+    failedFormatters.length > 0 ? palette.red(` fmt-failed:${failedFormatters.join(",")}`) : "";
+  const changed =
+    changedFormatters.length > 0 ? palette.dim(` fmt:${changedFormatters.join(",")}`) : "";
+  return failed + changed;
+}
+
+function formatFileRowVertical(rec: FileRecord, theme: WidgetTheme): string {
+  const palette = widgetPalette(theme);
+  const base = path.basename(rec.filePath);
+  const runnerNames = [...rec.runners.entries()]
+    .filter(([, r]) => r.status !== "skipped")
+    .map(([id]) => id)
+    .join(" ");
+  const dot = verticalStatusDot(rec, palette);
+  const counts = verticalCounts(rec, palette);
+  return ` ${dot} ${base}  ${palette.dim(runnerNames)}${formatterMarks(rec, palette)}${counts}`;
 }
 
 function packHorizontalRow(
@@ -775,8 +807,7 @@ function packHorizontalRow(
     let dropped = recs.length - droppedAt;
     let overflow = " " + dim(`+${dropped}`);
     while (used + visibleWidth(overflow) > totalWidth && addedTokenWidths.length > 0) {
-      // SAFETY: The enclosing non-empty queue check guarantees this removal returns an element.
-      const lastWidth = addedTokenWidths.pop() as number;
+      const lastWidth = addedTokenWidths.pop() ?? 0;
       used -= lastWidth;
       parts.pop();
       if (parts.length > 1) parts.pop();
@@ -790,42 +821,31 @@ function packHorizontalRow(
   return fitLine(parts.join(""), totalWidth);
 }
 
+function horizontalStatusDot(rec: FileRecord, palette: WidgetPalette): string {
+  const { blocking, errors, warnings } = rec.diagnosticCounts;
+  if (blocking > 0) return palette.red("●");
+  if (errors > 0 || warnings > 0) return palette.yellow("!");
+  if (hasFailedFormatter(rec)) return palette.red("x");
+  return hasChangedFormatter(rec) ? palette.dim("✎") : palette.dim("·");
+}
+
+function horizontalCounts(rec: FileRecord, palette: WidgetPalette): string {
+  const { blocking, errors, warnings } = rec.diagnosticCounts;
+  const errorColor = blocking > 0 ? palette.red : palette.yellow;
+  const errorText = errors > 0 ? errorColor(`${errors}E`) : "";
+  const warningText = warnings > 0 ? palette.yellow(`${warnings}W`) : "";
+  const text = errorText + warningText;
+  return text ? " " + text : "";
+}
+
 function formatFileTokenHorizontal(
   rec: FileRecord,
   remainingWidth: number,
-  theme: { fg: (color: string, s: string) => string },
+  theme: WidgetTheme,
 ): string {
-  const dim = (s: string) => theme.fg("dim", s);
-  const red = (s: string) => theme.fg("error", s);
-  const yellow = (s: string) => theme.fg("warning", s);
-
-  const blocking = rec.diagnosticCounts.blocking;
-  const errors = rec.diagnosticCounts.errors;
-  const warnings = rec.diagnosticCounts.warnings;
-  const formatterChanged = hasChangedFormatter(rec);
-  const formatterFailed = hasFailedFormatter(rec);
-
-  let dotChar: string;
-  if (blocking > 0) dotChar = red("●");
-  else if (errors > 0 || warnings > 0) dotChar = yellow("!");
-  else if (formatterChanged) dotChar = dim("✎");
-  else dotChar = dim("·");
-
-  if (formatterFailed && blocking === 0 && errors === 0 && warnings === 0) {
-    dotChar = red("x");
-  }
-
-  let countsStyled = "";
-  if (errors > 0 && warnings > 0) {
-    const eColor = blocking > 0 ? red : yellow;
-    countsStyled = " " + eColor(`${errors}E`) + yellow(`${warnings}W`);
-  } else if (errors > 0) {
-    const eColor = blocking > 0 ? red : yellow;
-    countsStyled = " " + eColor(`${errors}E`);
-  } else if (warnings > 0) {
-    countsStyled = " " + yellow(`${warnings}W`);
-  }
-
+  const palette = widgetPalette(theme);
+  const dotChar = horizontalStatusDot(rec, palette);
+  const countsStyled = horizontalCounts(rec, palette);
   const fullBasename = path.basename(rec.filePath);
   const fixedWidth = visibleWidth(dotChar) + 1 + visibleWidth(countsStyled);
   const basenameBudget = remainingWidth - fixedWidth;

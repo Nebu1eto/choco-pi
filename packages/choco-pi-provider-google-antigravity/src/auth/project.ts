@@ -1,6 +1,7 @@
 import { arr, bool, compile, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { postV1Internal, type FetchLike } from "../client/http.ts";
+import { abortRejection } from "../abort.ts";
 import {
   AntigravityError,
   RpcErrorSchema,
@@ -177,14 +178,14 @@ function infoFrom(
 }
 
 function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     if (signal?.aborted) {
-      reject(signal.reason);
+      resolve(abortRejection(signal));
       return;
     }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal?.reason);
+      if (signal) resolve(abortRejection(signal));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
@@ -194,10 +195,15 @@ function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-async function onboard(
+interface OnboardTier {
+  tier: AntigravityUserTier;
+  tierId: string;
+}
+
+function onboardTier(
   options: DiscoverProjectOptions,
   response: LoadCodeAssistResponse,
-): Promise<AntigravityProjectInfo> {
+): OnboardTier {
   const allowed = response.allowedTiers ?? [];
   const tier = allowed.find((candidate) => candidate.isDefault) ?? allowed[0];
   if (!tier?.id) {
@@ -212,7 +218,15 @@ async function onboard(
       detail: `tier ${tier.id} requires your own Google Cloud project; set project_id in google-antigravity.json`,
     });
   }
-  const body: OnboardUserRequest = { tierId: tier.id, metadata: CLIENT_METADATA };
+  return { tier, tierId: tier.id };
+}
+
+async function onboard(
+  options: DiscoverProjectOptions,
+  response: LoadCodeAssistResponse,
+): Promise<AntigravityProjectInfo> {
+  const { tier, tierId } = onboardTier(options, response);
+  const body: OnboardUserRequest = { tierId, metadata: CLIENT_METADATA };
   if (options.configuredProjectId) body.cloudaicompanionProject = options.configuredProjectId;
   const maxAttempts = options.onboardMaxAttempts ?? 10;
   const interval = options.onboardPollIntervalMs ?? 3000;

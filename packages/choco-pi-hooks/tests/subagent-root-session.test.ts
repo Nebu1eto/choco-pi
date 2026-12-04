@@ -7,6 +7,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import chocoPiHooks from "../src/extension.ts";
+import { createHostFixtures } from "./host-fixtures.ts";
 import { HookEngine, mergeResults } from "../src/engine.ts";
 import type { HookInput, JsonObject } from "../src/types.ts";
 
@@ -35,22 +36,13 @@ async function activate(name: string) {
     emit: async (event: string, payload: JsonObject, ctx: ExtensionContext) => {
       for (const handler of extension.handlers.get(event) ?? []) await handler(payload, ctx);
     },
-    dispose: () => loaded.runtime.invalidate(),
+    dispose: () => {
+      loaded.runtime.invalidate();
+    },
   };
 }
 
-interface SessionContextDouble {
-  readonly cwd: string;
-  readonly mode: "json";
-  readonly thinkingLevel: "off";
-  readonly hasUI: false;
-  readonly sessionManager: {
-    getSessionId(): string;
-    getSessionFile(): undefined;
-    getSessionName(): undefined;
-    getEntries(): CustomEntry[];
-  };
-}
+const host = createHostFixtures();
 
 function sessionContext(sessionId: string, parentSessionId?: string): ExtensionContext {
   const entries: CustomEntry[] = parentSessionId
@@ -65,27 +57,25 @@ function sessionContext(sessionId: string, parentSessionId?: string): ExtensionC
         },
       ]
     : [];
-  const double: SessionContextDouble = {
+  return host.makeContext({
     cwd: process.cwd(),
     mode: "json",
     thinkingLevel: "off",
     hasUI: false,
-    sessionManager: {
+    sessionManager: host.makeSessionManager({
       getSessionId: () => sessionId,
       getSessionFile: () => undefined,
       getSessionName: () => undefined,
       getEntries: () => entries,
-    },
-  };
-  // SAFETY: The double supplies every context member the session lifecycle handlers read.
-  return double as ExtensionContext;
+    }),
+  });
 }
 
 test("subagent hooks fire in the top-level session and skip session-level events", async (t) => {
   const inputs: HookInput[] = [];
-  t.mock.method(HookEngine.prototype, "run", async (input: HookInput) => {
+  t.mock.method(HookEngine.prototype, "run", (input: HookInput) => {
     inputs.push(input);
-    return mergeResults(input.hook_event_name, []);
+    return Promise.resolve(mergeResults(input.hook_event_name, []));
   });
   const children = new Set<string>();
   Object.defineProperty(globalThis, SUBAGENTS_MANAGER_KEY, {

@@ -71,18 +71,18 @@ test("collectBridgedToolsFromPi filters exposure, exclusions, edit/write, and pr
   );
   const readTool = bridged.find((tool) => tool.name === "read");
   assert.equal(readTool?.exposure, "direct");
-  assert.deepEqual(readTool?.promptGuidelines, ["Prefer read over shell cat."]);
+  assert.deepEqual(readTool.promptGuidelines, ["Prefer read over shell cat."]);
 
   const codemodeTool = bridged.find((tool) => tool.name === "codemode_tool");
   assert.equal(codemodeTool?.exposure, "codemode");
-  assert.deepEqual(codemodeTool?.namespace, docsNamespace);
-  assert.deepEqual(codemodeTool?.outputSchema, outputSchema);
+  assert.deepEqual(codemodeTool.namespace, docsNamespace);
+  assert.deepEqual(codemodeTool.outputSchema, outputSchema);
 
   const deferredTool = bridged.find((tool) => tool.name === "mcp__docs__search");
   assert.equal(deferredTool?.exposure, "deferred");
-  assert.equal(deferredTool?.deferLoading, true);
-  assert.deepEqual(deferredTool?.namespace, docsNamespace);
-  assert.deepEqual(deferredTool?.outputSchema, outputSchema);
+  assert.equal(deferredTool.deferLoading, true);
+  assert.deepEqual(deferredTool.namespace, docsNamespace);
+  assert.deepEqual(deferredTool.outputSchema, outputSchema);
 
   const withEditWrite = collectBridgedToolsFromPi(pi, { hasUI: true, excludeEditWrite: false });
   assert.deepEqual(

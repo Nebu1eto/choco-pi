@@ -1,8 +1,5 @@
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import type { ExtensionContext, ThemeColor } from "@earendil-works/pi-coding-agent";
 import assert from "node:assert/strict";
 import test from "node:test";
 import statusCommands, {
@@ -40,8 +37,46 @@ import {
   type UsageCacheStorage,
   type UsageRequestPolicy,
 } from "../profile/extensions/lib/usage-cache.ts";
+import { fetchInputText } from "./helpers/runtime-load.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  modelRegistryWith,
+  PlainTheme,
+  testModel,
+  testModelRegistry,
+} from "./helpers/host-fixtures.ts";
+import { mountingCustom, type MountedComponent } from "./test-fixtures.ts";
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+class TagTheme extends PlainTheme {
+  override fg(color: ThemeColor, text: string): string {
+    return `<${color}>${text}</${color}>`;
+  }
+}
+
+function signedOutRegistry() {
+  const registry = testModelRegistry();
+  registry.getProviderAuthStatus = () => ({ configured: false });
+  return registry;
+}
+
+function loadStatusCommands() {
+  return loadFixtureExtension(statusCommands, { getThinkingLevel: () => "medium" });
+}
+
+function pressUsageKeys(dialog: MountedComponent, opening: number): void {
+  if (opening === 1) {
+    dialog.handleInput?.("r");
+    dialog.handleInput?.("r");
+    return;
+  }
+  dialog.handleInput?.("\r");
+}
 
 const POLICY: UsageRequestPolicy = { minIntervalMs: 60_000, maxStaleMs: 60 * 60_000 };
 
@@ -65,20 +100,14 @@ test("status tabs expose Status, Context, Usage, Preferences, and Statistics in 
 });
 
 test("the usage tab paints its own body instead of one flat colour", async () => {
-  const body = await tabBody(
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    {
-      modelRegistry: {
-        getProviderAuthStatus: (provider: string) => ({ configured: provider === "openai" }),
-        getAll: () => [{ provider: "openai", id: "gpt-6" }],
-        isUsingOAuth: () => true,
-      },
-      ui: { theme: { fg: (color: string, text: string) => `<${color}>${text}</${color}>` } },
-    } as any,
-    "medium",
-    "usage",
-    true,
-  );
+  const modelRegistry = modelRegistryWith([testModel("openai", "gpt-6")]);
+  modelRegistry.getProviderAuthStatus = (provider) => ({ configured: provider === "openai" });
+  modelRegistry.isUsingOAuth = () => true;
+  const ctx = makeExtensionCommandContext({
+    modelRegistry,
+    ui: makeExtensionUIContext({ theme: new TagTheme() }),
+  });
+  const body = await tabBody(ctx, "medium", "usage", true);
   assert.equal(
     body,
     "<accent>ChatGPT</accent><dim> — </dim><text>signed in; quota window not available on api.openai.com</text>",
@@ -86,35 +115,30 @@ test("the usage tab paints its own body instead of one flat colour", async () =>
 });
 
 test("registers /quota as a plain-text alias for /usage outside the TUI", async () => {
-  const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  statusCommands({
-    on: () => {},
-    registerCommand: (
-      name: string,
-      command: { handler: (args: string, ctx: any) => Promise<void> },
-    ) => {
-      commands.set(name, command);
-    },
-    getThinkingLevel: () => "medium",
-  } as any);
+  const extension = await loadStatusCommands();
+  const commands = extension.extension.commands;
 
-  assert.equal(commands.get("quota"), commands.get("usage"));
+  assert.equal(commands.get("quota")?.handler, commands.get("usage")?.handler);
   assert.equal(commands.has("settings"), false);
 
   const notifications: Array<[string, string]> = [];
   const statusKeys: string[] = [];
-  await commands.get("quota")?.handler("", {
-    sessionManager: { getSessionId: () => "session-quota" },
-    modelRegistry: {
-      getProviderAuthStatus: () => ({ configured: false }),
-    },
-    ui: {
-      theme: { fg: (color: string, text: string) => `<${color}>${text}</${color}>` },
-      setStatus: (key: string) => statusKeys.push(key),
-      notify: (text: string, level: string) => notifications.push([text, level]),
-    },
-  });
+  await extension.command("quota").handler(
+    "",
+    makeExtensionCommandContext({
+      sessionManager: makeReadonlySessionManager({ getSessionId: () => "session-quota" }),
+      modelRegistry: signedOutRegistry(),
+      ui: makeExtensionUIContext({
+        theme: new TagTheme(),
+        setStatus: (key) => {
+          statusKeys.push(key);
+        },
+        notify: (text, level = "info") => {
+          notifications.push([text, level]);
+        },
+      }),
+    }),
+  );
 
   assert.deepEqual(statusKeys, ["choco-pi.report"], "the structured report precedes the notice");
   assert.equal(notifications.length, 1);
@@ -123,51 +147,29 @@ test("registers /quota as a plain-text alias for /usage outside the TUI", async 
 });
 
 test("closes an open status dialog when reload starts before its context becomes stale", async () => {
-  type Command = { handler: (args: string, ctx: never) => Promise<void> };
-  type DialogFactory = (
-    tui: { requestRender: () => void },
-    theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
-    keybindings: Record<string, never>,
-    done: (result: RuntimeValue) => void,
-  ) => RuntimeValue;
-
-  const commands = new Map<string, Command>();
-  let sessionStart: (() => void) | undefined;
-  const api = {
-    on: (event: string, handler: () => void) => {
-      if (event === "session_start") sessionStart = handler;
-    },
-    registerCommand: (name: string, command: Command) => commands.set(name, command),
-    getThinkingLevel: () => "medium",
-  };
-  // SAFETY: The fixture supplies every host member the registration path touches.
-  statusCommands(api as never);
+  const extension = await loadStatusCommands();
 
   let dialogOpen = false;
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     mode: "tui",
-    modelRegistry: { getProviderAuthStatus: () => ({ configured: false }) },
-    ui: {
-      custom: (factory: DialogFactory) =>
-        new Promise<RuntimeValue>((resolve) => {
+    modelRegistry: signedOutRegistry(),
+    ui: makeExtensionUIContext({
+      custom: mountingCustom({
+        open: () => {
           dialogOpen = true;
-          void factory(
-            { requestRender: () => {} },
-            { fg: (_color: string, text: string) => text, bold: (text: string) => text },
-            {},
-            (result: RuntimeValue) => {
-              dialogOpen = false;
-              resolve(result);
-            },
-          );
-        }),
-    },
-  };
-  // SAFETY: The fixture supplies every command-context member exercised by the Usage dialog.
-  const command = commands.get("usage")?.handler("", ctx as never);
+        },
+        onDone: () => {
+          dialogOpen = false;
+        },
+      }),
+    }),
+  });
+  const command = extension.command("usage").handler("", ctx);
 
   assert.equal(dialogOpen, true);
-  sessionStart?.();
+  for (const handler of extension.handlers("session_start")) {
+    void handler({ type: "session_start", reason: "reload" }, ctx);
+  }
   await command;
   assert.equal(dialogOpen, false);
 });
@@ -183,7 +185,9 @@ test("contains a synchronous stale-context failure while a tab is switching", as
     failure: (_id, message) => `Failed: ${message}`,
   });
 
-  assert.doesNotThrow(() => controller.activate("context"));
+  assert.doesNotThrow(() => {
+    controller.activate("context");
+  });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(paints, [
     "Loading",
@@ -193,44 +197,25 @@ test("contains a synchronous stale-context failure while a tab is switching", as
 });
 
 test("Usage reset key runs the action once and returns to the Usage menu", async () => {
-  type Command = { handler: (args: string, ctx: never) => Promise<void> };
-  type DialogFactory = (
-    tui: { requestRender(): void },
-    theme: { fg(color: string, text: string): string; bold(text: string): string },
-    keybindings: Record<string, never>,
-    done: (result?: string) => void,
-  ) => { handleInput(data: string): void };
-  const commands = new Map<string, Command>();
-  // SAFETY: Registration uses only these API methods.
-  statusCommands({
-    on: () => {},
-    registerCommand: (name: string, command: Command) => commands.set(name, command),
-    getThinkingLevel: () => "medium",
-  } as never);
+  const extension = await loadStatusCommands();
   let dialogs = 0;
   const notices: string[] = [];
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     mode: "tui",
-    modelRegistry: { getProviderAuthStatus: () => ({ configured: false }) },
-    ui: {
-      notify: (message: string) => notices.push(message),
-      custom: (factory: DialogFactory) =>
-        new Promise<string | undefined>((resolve) => {
-          const dialog = factory(
-            { requestRender: () => {} },
-            { fg: (_color, text) => text, bold: (text) => text },
-            {},
-            resolve,
-          );
-          if (++dialogs === 1) {
-            dialog.handleInput("r");
-            dialog.handleInput("r");
-          } else dialog.handleInput("\r");
-        }),
-    },
-  };
-  // SAFETY: The fixture implements the Usage dialog and disconnected reset path.
-  await commands.get("usage")?.handler("", ctx as never);
+    modelRegistry: signedOutRegistry(),
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+      custom: mountingCustom({
+        drive: (dialog) => {
+          dialogs += 1;
+          pressUsageKeys(dialog, dialogs);
+        },
+      }),
+    }),
+  });
+  await extension.command("usage").handler("", ctx);
   assert.equal(dialogs, 2);
   assert.deepEqual(notices, ["ChatGPT Codex login (openai-codex) is not signed in."]);
 });
@@ -717,7 +702,7 @@ test("backs off a failing endpoint and reports when it retries", async () => {
   const throttled = await cache
     .request("synthetic:usage", failing, POLICY)
     .then(() => undefined)
-    .catch((error: RuntimeValue) => error);
+    .catch((cause: unknown) => cause);
   assert.ok(throttled instanceof UsageThrottledError);
   assert.equal(throttled.retryAt, clock + 60_000);
   assert.equal(usageFailureMessage(throttled), "HTTP 503 · retrying in 1m");
@@ -727,7 +712,7 @@ test("backs off a failing endpoint and reports when it retries", async () => {
   const second = await cache
     .request("synthetic:usage", failing, POLICY)
     .then(() => undefined)
-    .catch((error: RuntimeValue) => error);
+    .catch((cause: unknown) => cause);
   assert.ok(second instanceof UsageThrottledError);
   assert.equal(second.retryAt, clock + 120_000);
 });
@@ -781,12 +766,10 @@ test("marks a usage report that was rebuilt from the cache", () => {
 });
 
 function registryContext(tokens: Record<string, string>): ExtensionContext {
-  return reinterpretHostValue<ExtensionContext>({
-    modelRegistry: {
-      getProviderAuthStatus: (provider: string) => ({ configured: provider in tokens }),
-      getApiKeyForProvider: async (provider: string) => tokens[provider],
-    },
-  });
+  const modelRegistry = modelRegistryWith([]);
+  modelRegistry.getProviderAuthStatus = (provider) => ({ configured: provider in tokens });
+  modelRegistry.getApiKeyForProvider = (provider) => Promise.resolve(tokens[provider]);
+  return makeExtensionContext({ modelRegistry });
 }
 
 type OpenAIFixture = { ctx: ExtensionContext; tokenRequests: string[] };
@@ -797,32 +780,30 @@ function openaiContext(
   activeModel?: { provider: string; id: string },
 ): OpenAIFixture {
   const tokenRequests: string[] = [];
-  const models = [{ provider: "openai", id: "gpt-6.1-sol" }];
-  const ctx = reinterpretHostValue<ExtensionContext>({
-    model: activeModel,
-    modelRegistry: {
-      getProviderAuthStatus: (provider: string) => ({
-        configured:
-          (provider === "openai" && credential !== undefined) ||
-          (provider === "openai-codex" && codexToken !== undefined),
-      }),
-      getApiKeyForProvider: async (provider: string) => {
-        tokenRequests.push(provider);
-        if (provider === "openai") throw new Error("openai token must not be resolved");
-        return provider === "openai-codex" ? codexToken : undefined;
-      },
-      getAll: () => models,
-      isUsingOAuth: (model: { provider: string }) =>
-        model.provider === "openai" && credential === "oauth",
-    },
+  const modelRegistry = modelRegistryWith([testModel("openai", "gpt-6.1-sol")]);
+  modelRegistry.getProviderAuthStatus = (provider) => ({
+    configured:
+      (provider === "openai" && credential !== undefined) ||
+      (provider === "openai-codex" && codexToken !== undefined),
+  });
+  modelRegistry.getApiKeyForProvider = (provider) => {
+    tokenRequests.push(provider);
+    if (provider === "openai")
+      return Promise.reject(new Error("openai token must not be resolved"));
+    return Promise.resolve(provider === "openai-codex" ? codexToken : undefined);
+  };
+  modelRegistry.isUsingOAuth = (model) => model.provider === "openai" && credential === "oauth";
+  const ctx = makeExtensionContext({
+    model: activeModel ? testModel(activeModel.provider, activeModel.id) : undefined,
+    modelRegistry,
   });
   return { ctx, tokenRequests };
 }
 
 test("signed-in openai reports no quota window and never resolves a token", async (t) => {
   const fetches: string[] = [];
-  t.mock.method(globalThis, "fetch", (input: RuntimeValue) => {
-    fetches.push(String(input));
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request) => {
+    fetches.push(fetchInputText(input));
     return Promise.reject(new Error("no network in tests"));
   });
   const { ctx, tokenRequests } = openaiContext("oauth");
@@ -856,17 +837,15 @@ test("openai usage entry distinguishes API keys, absent auth, and a broken regis
     "API key; no subscription quota window",
   );
   assert.equal(openaiUsage(openaiContext(undefined).ctx).status, "not connected");
-  const broken = reinterpretHostValue<ExtensionContext>({
-    modelRegistry: {
-      getProviderAuthStatus: () => {
-        throw new Error("registry unavailable");
-      },
-    },
-  });
+  const brokenRegistry = modelRegistryWith([]);
+  brokenRegistry.getProviderAuthStatus = () => {
+    throw new Error("registry unavailable");
+  };
+  const broken = makeExtensionContext({ modelRegistry: brokenRegistry });
   assert.deepEqual(openaiUsage(broken), { name: "ChatGPT", status: "not connected", windows: [] });
-  const unknownType = reinterpretHostValue<ExtensionContext>({
-    modelRegistry: { getProviderAuthStatus: () => ({ configured: true }) },
-  });
+  const configuredRegistry = modelRegistryWith([]);
+  configuredRegistry.getProviderAuthStatus = () => ({ configured: true });
+  const unknownType = makeExtensionContext({ modelRegistry: configuredRegistry });
   assert.equal(
     openaiUsage(unknownType).status,
     "signed in; quota window not available on api.openai.com",
@@ -897,8 +876,8 @@ test("a Codex sign-in without an account id falls back to the openai state", asy
 
 test("an active openai model leaves a configured Codex credential unresolved", async (t) => {
   const fetches: string[] = [];
-  t.mock.method(globalThis, "fetch", (input: RuntimeValue) => {
-    fetches.push(String(input));
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request) => {
+    fetches.push(fetchInputText(input));
     return Promise.reject(new Error("no network in tests"));
   });
   const { ctx, tokenRequests } = openaiContext("oauth", "stale-codex-token", {

@@ -1,6 +1,17 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { opt, str } from "@earendil-works/pi-schema";
+import { isStringValue } from "../value-guards.ts";
+import { decodeJson, openObject, requestUrl, settle } from "./test-support.ts";
+
+type FetchInput = string | URL | Request;
+
+const UploadBodySchema = openObject({
+  filename: opt(str()),
+  content_type: opt(str()),
+  processing_location: opt(str()),
+});
 
 const originalFetch = globalThis.fetch;
 const originalKey = process.env.DATALAB_API_KEY;
@@ -20,11 +31,12 @@ after(() => {
 });
 
 test("Datalab conversion uploads the PDF, converts with a datalab reference, and polls to completion", async () => {
-  const calls = [];
-  globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), init });
-    return route(url, init);
-  };
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  globalThis.fetch = (url, init) =>
+    settle(() => {
+      calls.push({ url: requestUrl(url), init });
+      return route(url);
+    });
 
   const input = Uint8Array.from([1, 2, 3, 4]).buffer;
   const result = await extractPDFViaDatalab(input, {
@@ -40,22 +52,25 @@ test("Datalab conversion uploads the PDF, converts with a datalab reference, and
   assert.equal(byUrl.filter((url) => url.endsWith("/check/abc123")).length, 1);
 
   const upload = calls.find((call) => call.url.endsWith("/files/upload"));
-  assert.equal(new Headers(upload.init.headers).get("x-api-key"), "synthetic-datalab-key");
-  assert.equal(new Headers(upload.init.headers).get("content-type"), "application/json");
-  const uploadBody = parseJsonBody(upload.init.body);
+  assert.ok(upload);
+  assert.equal(new Headers(upload.init?.headers).get("x-api-key"), "synthetic-datalab-key");
+  assert.equal(new Headers(upload.init?.headers).get("content-type"), "application/json");
+  const uploadBody = parseJsonBody(upload.init?.body);
   assert.ok(uploadBody, "upload body did not parse");
   assert.equal(uploadBody.filename, "sample-document.pdf");
   assert.equal(uploadBody.content_type, "application/pdf");
   assert.equal(uploadBody.processing_location, "us");
 
   const put = calls.find((call) => call.url.includes("/put/"));
-  assert.equal(put.init.method, "PUT");
-  assert.equal(new Headers(put.init.headers).get("content-type"), "application/pdf");
+  assert.ok(put);
+  assert.equal(put.init?.method, "PUT");
+  assert.equal(new Headers(put.init?.headers).get("content-type"), "application/pdf");
 
   const convert = calls.find((call) => call.url.endsWith("/convert"));
-  assert.equal(convert.init.method, "POST");
-  assert.equal(new Headers(convert.init.headers).get("x-api-key"), "synthetic-datalab-key");
-  const body = convert.init.body;
+  assert.ok(convert);
+  assert.equal(convert.init?.method, "POST");
+  assert.equal(new Headers(convert.init?.headers).get("x-api-key"), "synthetic-datalab-key");
+  const body = convert.init?.body;
   assert.ok(body instanceof FormData);
   assert.equal(body.get("file_url"), "datalab://file-7");
   assert.equal(body.get("output_format"), "markdown");
@@ -65,7 +80,7 @@ test("Datalab conversion uploads the PDF, converts with a datalab reference, and
   assert.equal(body.get("processing_location"), null);
 
   const cleanup = calls.find(
-    (call) => call.url.endsWith("/files/7") && call.init.method === "DELETE",
+    (call) => call.url.endsWith("/files/7") && call.init?.method === "DELETE",
   );
   assert.ok(cleanup, "expected best-effort file cleanup after conversion");
 
@@ -75,12 +90,13 @@ test("Datalab conversion uploads the PDF, converts with a datalab reference, and
 });
 
 test("Datalab conversion still succeeds when cleanup fails", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/files/7") && init.method === "DELETE") {
-      throw new Error("cleanup transport failure");
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url, init) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/files/7") && init?.method === "DELETE") {
+        throw new Error("cleanup transport failure");
+      }
+      return route(url);
+    });
 
   const result = await extractPDFViaDatalab(new ArrayBuffer(1), {
     maxPages: 1,
@@ -90,29 +106,30 @@ test("Datalab conversion still succeeds when cleanup fails", async () => {
 });
 
 test("Datalab conversion honors processing location and mode selection", async () => {
-  let capturedLocation = null;
-  let capturedMode = null;
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/files/upload")) {
-      capturedLocation = parseJsonBody(init.body)?.processing_location ?? null;
-      return jsonResponse({
-        file_id: 7,
-        upload_url: "https://storage.test/put/abc",
-        reference: "datalab://file-7",
-      });
-    }
-    if (String(url).endsWith("/convert")) {
-      const body = init.body;
-      capturedMode = body.get("mode");
-      return jsonResponse({
-        status: "complete",
-        success: true,
-        markdown: "<!-- Page 1 -->\nDone",
-        page_count: 1,
-      });
-    }
-    return route(url, init);
-  };
+  let capturedLocation: string | null = null;
+  let capturedMode: FormDataEntryValue | null = null;
+  globalThis.fetch = (url, init) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/files/upload")) {
+        capturedLocation = parseJsonBody(init?.body)?.processing_location ?? null;
+        return jsonResponse({
+          file_id: 7,
+          upload_url: "https://storage.test/put/abc",
+          reference: "datalab://file-7",
+        });
+      }
+      if (requestUrl(url).endsWith("/convert")) {
+        const body = init?.body;
+        capturedMode = body instanceof FormData ? body.get("mode") : null;
+        return jsonResponse({
+          status: "complete",
+          success: true,
+          markdown: "<!-- Page 1 -->\nDone",
+          page_count: 1,
+        });
+      }
+      return route(url);
+    });
 
   process.env.DATALAB_PROCESSING_LOCATION = "eu";
   process.env.DATALAB_MODE = "accurate";
@@ -125,17 +142,18 @@ test("Datalab conversion honors processing location and mode selection", async (
 });
 
 test("Datalab conversion rejects a missing file_id before uploading", async () => {
-  const calls = [];
-  globalThis.fetch = async (url, init) => {
-    calls.push(String(url));
-    if (String(url).endsWith("/files/upload")) {
-      return jsonResponse({
-        upload_url: "https://storage.test/put/abc",
-        reference: "datalab://file-7",
-      });
-    }
-    return route(url, init);
-  };
+  const calls: string[] = [];
+  globalThis.fetch = (url) =>
+    settle(() => {
+      calls.push(requestUrl(url));
+      if (requestUrl(url).endsWith("/files/upload")) {
+        return jsonResponse({
+          upload_url: "https://storage.test/put/abc",
+          reference: "datalab://file-7",
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -149,15 +167,16 @@ test("Datalab conversion rejects a missing file_id before uploading", async () =
 });
 
 test("Datalab conversion rejects valid JSON that is not an object", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/files/upload")) {
-      return new Response("null", {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/files/upload")) {
+        return new Response("null", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -167,18 +186,19 @@ test("Datalab conversion rejects valid JSON that is not an object", async () => 
 
 test("Datalab conversion returns immediately when the convert response is complete", async () => {
   let convertCalls = 0;
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) {
-      convertCalls += 1;
-      return jsonResponse({
-        status: "complete",
-        success: true,
-        markdown: "<!-- Page 1 -->\nFast",
-        page_count: 1,
-      });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/convert")) {
+        convertCalls += 1;
+        return jsonResponse({
+          status: "complete",
+          success: true,
+          markdown: "<!-- Page 1 -->\nFast",
+          page_count: 1,
+        });
+      }
+      return route(url);
+    });
 
   const result = await extractPDFViaDatalab(new ArrayBuffer(1), {
     maxPages: 1,
@@ -189,16 +209,17 @@ test("Datalab conversion returns immediately when the convert response is comple
 });
 
 test("Datalab conversion rejects HTTP errors with the status and redacted body", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/files/upload")) {
-      return new Response(JSON.stringify({ detail: "invalid api key" }), {
-        status: 401,
-        statusText: "Unauthorized",
-        headers: { "content-type": "application/json" },
-      });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/files/upload")) {
+        return new Response(JSON.stringify({ detail: "invalid api key" }), {
+          status: 401,
+          statusText: "Unauthorized",
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -207,13 +228,15 @@ test("Datalab conversion rejects HTTP errors with the status and redacted body",
 });
 
 test("Datalab conversion redacts API keys from transport errors", async () => {
-  globalThis.fetch = async () => {
-    throw new Error("network failure for synthetic-datalab-key");
-  };
+  globalThis.fetch = () =>
+    settle(() => {
+      throw new Error("network failure for synthetic-datalab-key");
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
     (error) => {
+      assert.ok(error instanceof Error);
       assert.equal(error.name, "Error");
       assert.doesNotMatch(error.message, /synthetic-datalab-key/);
       return true;
@@ -222,20 +245,21 @@ test("Datalab conversion redacts API keys from transport errors", async () => {
 });
 
 test("Datalab conversion rejects a streamed response above its byte limit", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/files/upload")) {
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
-            controller.close();
-          },
-        }),
-        { status: 200 },
-      );
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/files/upload")) {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -244,22 +268,23 @@ test("Datalab conversion rejects a streamed response above its byte limit", asyn
 });
 
 test("Datalab conversion rejects failed conversion status", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) {
-      return jsonResponse({
-        status: "processing",
-        request_check_url: "/check/abc",
-      });
-    }
-    if (String(url).endsWith("/check/abc")) {
-      return jsonResponse({
-        status: "failed",
-        success: false,
-        error: "document is corrupt",
-      });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/convert")) {
+        return jsonResponse({
+          status: "processing",
+          request_check_url: "/check/abc",
+        });
+      }
+      if (requestUrl(url).endsWith("/check/abc")) {
+        return jsonResponse({
+          status: "failed",
+          success: false,
+          error: "document is corrupt",
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -268,17 +293,18 @@ test("Datalab conversion rejects failed conversion status", async () => {
 });
 
 test("Datalab conversion rejects empty markdown", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) {
-      return jsonResponse({
-        status: "complete",
-        success: true,
-        markdown: "   ",
-        page_count: 1,
-      });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/convert")) {
+        return jsonResponse({
+          status: "complete",
+          success: true,
+          markdown: "   ",
+          page_count: 1,
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -287,18 +313,19 @@ test("Datalab conversion rejects empty markdown", async () => {
 });
 
 test("Datalab conversion times out while polling without waiting a full poll interval", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) {
-      return jsonResponse({
-        status: "processing",
-        request_check_url: "/check/abc",
-      });
-    }
-    if (String(url).endsWith("/check/abc")) {
-      return jsonResponse({ status: "processing" });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/convert")) {
+        return jsonResponse({
+          status: "processing",
+          request_check_url: "/check/abc",
+        });
+      }
+      if (requestUrl(url).endsWith("/check/abc")) {
+        return jsonResponse({ status: "processing" });
+      }
+      return route(url);
+    });
 
   const started = Date.now();
   await assert.rejects(
@@ -317,26 +344,26 @@ test("Datalab conversion times out while polling without waiting a full poll int
 
 test("Datalab cancellation returns without awaiting best-effort cleanup", async () => {
   const controller = new AbortController();
-  let markConvertSubmitted;
-  const convertSubmitted = new Promise((resolve) => {
+  let markConvertSubmitted: (() => void) | undefined;
+  const convertSubmitted = new Promise<void>((resolve) => {
     markConvertSubmitted = resolve;
   });
-  let markCleanupStarted;
-  const cleanupStarted = new Promise((resolve) => {
+  let markCleanupStarted: (() => void) | undefined;
+  const cleanupStarted = new Promise<void>((resolve) => {
     markCleanupStarted = resolve;
   });
-  let finishCleanup;
-  const cleanupBlocked = new Promise((resolve) => {
+  let finishCleanup: ((response: Response) => void) | undefined;
+  const cleanupBlocked = new Promise<Response>((resolve) => {
     finishCleanup = resolve;
   });
 
   globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) markConvertSubmitted();
-    if (String(url).endsWith("/files/7") && init.method === "DELETE") {
-      markCleanupStarted();
+    if (requestUrl(url).endsWith("/convert")) markConvertSubmitted?.();
+    if (requestUrl(url).endsWith("/files/7") && init?.method === "DELETE") {
+      markCleanupStarted?.();
       return cleanupBlocked;
     }
-    return route(url, init);
+    return route(url);
   };
 
   const extraction = extractPDFViaDatalab(new ArrayBuffer(1), {
@@ -350,22 +377,24 @@ test("Datalab cancellation returns without awaiting best-effort cleanup", async 
 
   const outcome = await settlesWithin(extraction, 100);
   assert.equal(outcome.status, "rejected");
+  assert.ok(outcome.status === "rejected" && outcome.error instanceof Error);
   assert.equal(outcome.error.name, "AbortError");
-  finishCleanup(new Response(null, { status: 200 }));
+  finishCleanup?.(new Response(null, { status: 200 }));
 });
 
 test("Datalab conversion rejects a cross-origin polling URL", async () => {
-  const calls = [];
-  globalThis.fetch = async (url, init) => {
-    calls.push(String(url));
-    if (String(url).endsWith("/convert")) {
-      return jsonResponse({
-        status: "processing",
-        request_check_url: "https://untrusted.example.test/check/abc",
-      });
-    }
-    return route(url, init);
-  };
+  const calls: string[] = [];
+  globalThis.fetch = (url) =>
+    settle(() => {
+      calls.push(requestUrl(url));
+      if (requestUrl(url).endsWith("/convert")) {
+        return jsonResponse({
+          status: "processing",
+          request_check_url: "https://untrusted.example.test/check/abc",
+        });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -379,12 +408,13 @@ test("Datalab conversion rejects a cross-origin polling URL", async () => {
 });
 
 test("Datalab conversion surfaces missing request_check_url", async () => {
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith("/convert")) {
-      return jsonResponse({ status: "processing" });
-    }
-    return route(url, init);
-  };
+  globalThis.fetch = (url) =>
+    settle(() => {
+      if (requestUrl(url).endsWith("/convert")) {
+        return jsonResponse({ status: "processing" });
+      }
+      return route(url);
+    });
 
   await assert.rejects(
     extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" }),
@@ -394,19 +424,20 @@ test("Datalab conversion surfaces missing request_check_url", async () => {
 
 test("Datalab conversion honors a custom API base", async () => {
   process.env.DATALAB_API_BASE = "https://datalab.example.test/api/v1";
-  const seen = [];
-  globalThis.fetch = async (url, init) => {
-    seen.push(String(url));
-    if (String(url).endsWith("/check/abc123")) {
-      return jsonResponse({
-        status: "complete",
-        success: true,
-        markdown: "<!-- Page 1 -->\nCustom",
-        page_count: 1,
-      });
-    }
-    return route(url, init);
-  };
+  const seen: string[] = [];
+  globalThis.fetch = (url) =>
+    settle(() => {
+      seen.push(requestUrl(url));
+      if (requestUrl(url).endsWith("/check/abc123")) {
+        return jsonResponse({
+          status: "complete",
+          success: true,
+          markdown: "<!-- Page 1 -->\nCustom",
+          page_count: 1,
+        });
+      }
+      return route(url);
+    });
 
   assert.equal(getDatalabApiBase(), "https://datalab.example.test/api/v1");
   const result = await extractPDFViaDatalab(new ArrayBuffer(1), {
@@ -442,8 +473,8 @@ test("Datalab conversion rejects invalid processing location env", async () => {
   delete process.env.DATALAB_PROCESSING_LOCATION;
 });
 
-function route(url) {
-  const urlString = String(url);
+function route(url: FetchInput): Response {
+  const urlString = requestUrl(url);
   if (urlString.endsWith("/files/upload")) {
     return jsonResponse({
       file_id: 7,
@@ -488,38 +519,114 @@ function route(url) {
   });
 }
 
-function parseJsonBody(value) {
+function parseJsonBody(value: RequestInit["body"]) {
   try {
-    return JSON.parse(value);
+    return isStringValue(value) ? decodeJson(UploadBodySchema, value) : null;
   } catch {
     return null;
   }
 }
 
-function jsonResponse(value) {
+function jsonResponse(value: RuntimeValue) {
   return new Response(JSON.stringify(value), {
     status: 200,
     headers: { "content-type": "application/json" },
   });
 }
 
-function settlesWithin(promise, timeoutMs) {
-  return new Promise((resolve) => {
-    const timeout = setTimeout(() => resolve({ status: "pending" }), timeoutMs);
+type Settlement = { status: "pending" | "resolved" } | { status: "rejected"; error: unknown };
+
+function settlesWithin(promise: Promise<RuntimeValue>, timeoutMs: number): Promise<Settlement> {
+  return new Promise<Settlement>((resolve) => {
+    const timeout = setTimeout(() => {
+      resolve({ status: "pending" });
+    }, timeoutMs);
     promise.then(
       () => {
         clearTimeout(timeout);
         resolve({ status: "resolved" });
       },
-      (error) => {
+      (cause: unknown) => {
         clearTimeout(timeout);
-        resolve({ status: "rejected", error });
+        resolve({ status: "rejected", error: cause });
       },
     );
   });
 }
 
-function restoreEnv(name, value) {
+function restoreEnv(name: string, value: string | undefined) {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
 }
+
+test("Datalab conversion characterizes malformed uploads, upload failures, and direct outcomes", async () => {
+  const scenarios: Array<{ overrides: Map<string, () => Response>; expected: RegExp | string }> = [
+    {
+      overrides: new Map([["/files/upload", () => jsonResponse({ file_id: 7 })]]),
+      expected: /missing upload_url/,
+    },
+    {
+      overrides: new Map([
+        ["/files/upload", () => jsonResponse({ upload_url: "https://storage.test/put/abc" })],
+      ]),
+      expected: /missing file_id/,
+    },
+    {
+      overrides: new Map([
+        ["/put/", () => new Response(null, { status: 500, statusText: "Boom" })],
+      ]),
+      expected: /Datalab PDF upload failed: HTTP 500 Boom/,
+    },
+    {
+      overrides: new Map([
+        [
+          "/files/upload",
+          () => jsonResponse({ file_id: 7, upload_url: "https://storage.test/put/abc" }),
+        ],
+        ["/files/7/confirm", () => jsonResponse({ file_id: 7 })],
+      ]),
+      expected: /missing file reference/,
+    },
+    {
+      overrides: new Map([
+        ["/check/abc123", () => jsonResponse({ status: "failed", error: "corrupt pdf" })],
+      ]),
+      expected: /Datalab PDF conversion failed: corrupt pdf/,
+    },
+    {
+      overrides: new Map([
+        [
+          "/convert",
+          () => jsonResponse({ status: "complete", markdown: "# Direct", page_count: 3 }),
+        ],
+      ]),
+      expected: "# Direct",
+    },
+  ];
+  for (const scenario of scenarios) {
+    const deleted: string[] = [];
+    globalThis.fetch = (url, init) =>
+      settle(() => {
+        const urlString = requestUrl(url);
+        if (init?.method === "DELETE") deleted.push(urlString);
+        for (const [fragment, respond] of scenario.overrides) {
+          if (urlString.includes(fragment)) return respond();
+        }
+        return route(url);
+      });
+    const outcome = extractPDFViaDatalab(new ArrayBuffer(1), { maxPages: 1, title: "Doc" });
+    if (scenario.expected instanceof RegExp) {
+      await assert.rejects(outcome, scenario.expected);
+    } else {
+      const result = await outcome;
+      assert.equal(result.markdown, scenario.expected);
+      assert.equal(result.pages, 3);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    const uploadStarted = !String(scenario.expected).includes("missing");
+    assert.equal(
+      deleted.length > 0,
+      uploadStarted || String(scenario.expected).includes("reference"),
+    );
+  }
+});

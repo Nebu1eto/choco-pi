@@ -9,6 +9,7 @@ import {
   type WorkflowStepDefinition,
   type WorkflowStepRunner,
 } from "../src/workflow.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const resolveType = (name: string) =>
   new Set(["Explore", "Plan", "implementer"]).has(name) ? name : undefined;
@@ -22,7 +23,9 @@ class DeferredRunner implements WorkflowStepRunner {
   starts: string[] = [];
   prompts = new Map<string, string>();
   signals = new Map<string, AbortSignal>();
-  private pending = new Map<string, (result: WorkflowRunnerResult) => void>();
+  providerKey?: WorkflowStepRunner["providerKey"];
+  isProviderAvailable?: WorkflowStepRunner["isProviderAvailable"];
+  private readonly pending = new Map<string, (result: WorkflowRunnerResult) => void>();
 
   run(
     step: WorkflowStepDefinition,
@@ -174,11 +177,9 @@ test("failure is fail-fast by default", async () => {
 test("provider unavailability skips pending fan-out with one aggregate error", async () => {
   const runner = new DeferredRunner();
   let available = true;
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = () => "anthropic";
-  healthRunner.isProviderAvailable = () => available;
+
+  runner.providerKey = () => "anthropic";
+  runner.isProviderAvailable = () => available;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -211,9 +212,8 @@ test("provider unavailability skips pending fan-out with one aggregate error", a
 
 test("provider failure settles a sealed workflow with no runnable steps as error", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = () => "anthropic";
+
+  runner.providerKey = () => "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -241,9 +241,8 @@ test("provider failure settles a sealed workflow with no runnable steps as error
 
 test("non-continue provider error skips another-provider dependent and fails", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = (step) => step.model;
+
+  runner.providerKey = (step) => step.model;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -276,9 +275,8 @@ test("non-continue provider error skips another-provider dependent and fails", a
 
 test("non-continue provider error with no pending steps fails", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = () => "anthropic";
+
+  runner.providerKey = () => "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([{ id: "hard", subagent_type: "Explore", prompt: "hard" }]),
@@ -299,10 +297,8 @@ test("non-continue provider error with no pending steps fails", async () => {
 for (const finishOrder of ["healthy-first", "provider-first"] as const) {
   test(`non-continue provider error is ordering-independent (${finishOrder})`, async () => {
     const runner = new DeferredRunner();
-    // SAFETY: This test supplies the optional provider identity method immediately below.
-    const healthRunner = runner as DeferredRunner &
-      Required<Pick<WorkflowStepRunner, "providerKey">>;
-    healthRunner.providerKey = (step) => step.model;
+
+    runner.providerKey = (step) => step.model;
     const manager = new WorkflowManager();
     const started = manager.start(
       definition([
@@ -315,11 +311,12 @@ for (const finishOrder of ["healthy-first", "provider-first"] as const) {
     );
 
     await flush();
-    const finishProvider = () =>
+    const finishProvider = () => {
       runner.finish("provider", {
         status: "error",
         error: "Provider anthropic unavailable (temporarily rate limited).",
       });
+    };
     if (finishOrder === "healthy-first") {
       runner.finish("healthy");
       await flush();
@@ -336,9 +333,8 @@ for (const finishOrder of ["healthy-first", "provider-first"] as const) {
 
 test("non-continue provider error skips independent pending work", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = (step) => step.model;
+
+  runner.providerKey = (step) => step.model;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -365,9 +361,8 @@ test("non-continue provider error skips independent pending work", async () => {
 
 test("provider failure remains fail-fast when only continue_on_error dependents are skipped", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = () => "anthropic";
+
+  runner.providerKey = () => "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -402,10 +397,8 @@ test("provider failure remains fail-fast when only continue_on_error dependents 
 for (const finishOrder of ["provider-abort-first", "hard-failure-first"] as const) {
   test(`provider-abort settlement preserves fail-fast status (${finishOrder})`, async () => {
     const runner = new DeferredRunner();
-    // SAFETY: This test supplies the optional provider identity method immediately below.
-    const healthRunner = runner as DeferredRunner &
-      Required<Pick<WorkflowStepRunner, "providerKey">>;
-    healthRunner.providerKey = (step) => step.model;
+
+    runner.providerKey = (step) => step.model;
     const manager = new WorkflowManager();
     const started = manager.start(
       definition([
@@ -440,9 +433,12 @@ for (const finishOrder of ["provider-abort-first", "hard-failure-first"] as cons
     });
     await flush();
 
-    const finishProviderAbort = () => runner.finish("aborted", { status: "cancelled" });
-    const finishHardFailure = () =>
+    const finishProviderAbort = () => {
+      runner.finish("aborted", { status: "cancelled" });
+    };
+    const finishHardFailure = () => {
       runner.finish("hard", { status: "error", error: "unrelated hard failure" });
+    };
     if (finishOrder === "provider-abort-first") {
       finishProviderAbort();
       await flush();
@@ -462,9 +458,8 @@ for (const finishOrder of ["provider-abort-first", "hard-failure-first"] as cons
 
 test("tagged provider abort that settles as a hard error remains fail-fast", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = (step) => step.model;
+
+  runner.providerKey = (step) => step.model;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -512,9 +507,8 @@ test("tagged provider abort that settles as a hard error remains fail-fast", asy
 
 test("tagged provider abort settles through provider path while healthy work remains", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = (step) => step.model;
+
+  runner.providerKey = (step) => step.model;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -561,9 +555,8 @@ test("tagged provider abort settles through provider path while healthy work rem
 
 test("provider failure settles an unsealed workflow instead of leaving wait pending", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = () => "anthropic";
+
+  runner.providerKey = () => "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([{ id: "only", subagent_type: "Explore", prompt: "only" }], true),
@@ -585,11 +578,9 @@ test("provider failure settles an unsealed workflow instead of leaving wait pend
 
 test("provider precheck failure settles an unstarted workflow as error", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = () => "anthropic";
-  healthRunner.isProviderAvailable = () => false;
+
+  runner.providerKey = () => "anthropic";
+  runner.isProviderAvailable = () => false;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -614,11 +605,9 @@ test("provider precheck failure settles an unstarted workflow as error", async (
 
 test("provider precheck skips with continue_on_error complete with errors", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = () => "anthropic";
-  healthRunner.isProviderAvailable = () => false;
+
+  runner.providerKey = () => "anthropic";
+  runner.isProviderAvailable = () => false;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -651,11 +640,9 @@ test("provider precheck skips with continue_on_error complete with errors", asyn
 test("provider precheck failure settles after an earlier step completes", async () => {
   const runner = new DeferredRunner();
   let available = true;
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = () => "anthropic";
-  healthRunner.isProviderAvailable = () => available;
+
+  runner.providerKey = () => "anthropic";
+  runner.isProviderAvailable = () => available;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -719,11 +706,9 @@ test("continue_on_error allows dependents and reports completed_with_errors", as
 
 test("provider unavailability respects continue_on_error across providers", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = (step) => step.model;
-  healthRunner.isProviderAvailable = () => true;
+
+  runner.providerKey = (step) => step.model;
+  runner.isProviderAvailable = () => true;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -756,11 +741,9 @@ test("provider unavailability respects continue_on_error across providers", asyn
 
 test("provider precheck skips only closed-provider steps", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = (step) => step.model;
-  healthRunner.isProviderAvailable = (providerKey) => providerKey !== "anthropic";
+
+  runner.providerKey = (step) => step.model;
+  runner.isProviderAvailable = (providerKey) => providerKey !== "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -786,11 +769,9 @@ test("provider precheck skips only closed-provider steps", async () => {
 
 test("provider closure after a running step does not block another provider", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies both optional health methods immediately below.
-  const healthRunner = runner as DeferredRunner &
-    Required<Pick<WorkflowStepRunner, "providerKey" | "isProviderAvailable">>;
-  healthRunner.providerKey = (step) => step.model;
-  healthRunner.isProviderAvailable = () => true;
+
+  runner.providerKey = (step) => step.model;
+  runner.isProviderAvailable = () => true;
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -821,9 +802,8 @@ test("provider closure after a running step does not block another provider", as
 
 test("continue provider error skips same-provider pending work", async () => {
   const runner = new DeferredRunner();
-  // SAFETY: This test supplies the optional provider identity method immediately below.
-  const healthRunner = runner as DeferredRunner & Required<Pick<WorkflowStepRunner, "providerKey">>;
-  healthRunner.providerKey = () => "anthropic";
+
+  runner.providerKey = () => "anthropic";
   const manager = new WorkflowManager();
   const started = manager.start(
     definition([
@@ -915,7 +895,9 @@ test("waiting on an idle unsealed dynamic workflow returns promptly", async () =
     const result = await Promise.race([
       manager.wait(started.workflowId)!,
       new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), 100);
+        timer = setTimeout(() => {
+          resolve("timeout");
+        }, 100);
       }),
     ]);
     if (timer) clearTimeout(timer);
@@ -1062,10 +1044,11 @@ class RecheckingRunner extends DeferredRunner {
   }
   providerKey = () => "anthropic";
   isProviderAvailable = () => this.available;
-  refreshProvider = async () => {
-    this.refreshes++;
-    this.onRefresh(this);
-  };
+  refreshProvider = () =>
+    promiseFrom(() => {
+      this.refreshes++;
+      this.onRefresh(this);
+    });
 }
 
 test("a closed provider is re-checked once before its steps are skipped", async () => {

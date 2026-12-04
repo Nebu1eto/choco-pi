@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { isJsonObject, isNumber, isString, type JsonField, type JsonValue } from "./json.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isJsonObject, isNumber, isString, type JsonField } from "./json.ts";
 import { currentSessionScope, type SessionScope } from "./runtime.ts";
 
 export interface ComputerUseConfig {
@@ -74,7 +75,9 @@ export const BACKGROUND_DELIVERY_ENV = "PI_COMPUTER_USE_BACKGROUND_DELIVERY";
 
 function parseBoolean(value: JsonField): boolean | undefined {
   if (value === true || value === false) return value;
-  if (isNumber(value)) return value === 1 ? true : value === 0 ? false : undefined;
+  if (value === 1) return true;
+  if (value === 0) return false;
+  if (isNumber(value)) return undefined;
   if (!isString(value)) return undefined;
   const normalized = value.trim().toLowerCase();
   if (["1", "true", "yes", "on", "enabled"].includes(normalized)) return true;
@@ -101,7 +104,7 @@ function parseBundleIdList(value: JsonField): string[] | undefined {
   return parseForegroundGrant(value);
 }
 
-function normalizeAppPolicy(raw: JsonValue): AppPolicyConfigValues {
+function normalizeAppPolicy(raw: RuntimeValue): AppPolicyConfigValues {
   if (!isJsonObject(raw)) return {};
   const source = isJsonObject(raw.computer_use) ? raw.computer_use : raw;
   const out: AppPolicyConfigValues = {};
@@ -134,7 +137,7 @@ export function parseForegroundPrompt(value: JsonField): ForegroundPromptMode | 
   return enabled ? "ask" : "off";
 }
 
-function normalizePartial(raw: JsonValue): Partial<ComputerUseConfig> {
+function normalizePartial(raw: RuntimeValue): Partial<ComputerUseConfig> {
   if (!isJsonObject(raw)) return {};
   const source = isJsonObject(raw.computer_use) ? raw.computer_use : raw;
   const out: Partial<ComputerUseConfig> = {};
@@ -165,7 +168,7 @@ async function readConfigFile(filePath: string): Promise<ComputerUseConfigSource
     return { path: filePath, exists: false };
   }
   try {
-    const parsed: JsonValue = JSON.parse(await readFile(filePath, "utf-8"));
+    const parsed: unknown = JSON.parse(await readFile(filePath, "utf-8"));
     return {
       path: filePath,
       exists: true,

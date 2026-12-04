@@ -12,6 +12,7 @@ import type { NativeProviderLookup } from "../anthropic/capture.ts";
 import { normalizeBaseUrl } from "../anthropic/capability.ts";
 import { REASONS, ownedReasonOf } from "../background/lane-journal.ts";
 import type { AnnouncedRecord } from "../background-host/notices.ts";
+import type { RuntimeValue } from "../guards.ts";
 import { lossAuthorizedFor, OPAQUE_GUARD_NOTICE } from "../opaque-checkpoint.ts";
 import { clearOpaqueBlockOf, setOpaqueBlock } from "../opaque-guard.ts";
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
@@ -80,7 +81,7 @@ const isSummaryFields = compile(
 export function findActiveXaiCheckpoint(branch: readonly SessionEntry[]): CheckpointLookup {
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
-    if (entry === undefined || entry.type !== "compaction") continue;
+    if (entry?.type !== "compaction") continue;
     if (!claimsXai(entry.details)) return { kind: "none" };
     if (!isXaiDetails(entry.details)) return { kind: "invalid", entryId: entry.id };
     return {
@@ -103,7 +104,7 @@ type RewriteOutcome =
   | { readonly ok: true; readonly payload: XaiWireBody }
   | { readonly ok: false; readonly code: XaiReplayRefusalCode };
 
-function wireForm<T>(payload: T): XaiWireBody | undefined {
+function wireForm(payload: RuntimeValue): XaiWireBody | undefined {
   if (isXaiWireBody(payload)) return payload;
   let text: string | undefined;
   try {
@@ -114,8 +115,8 @@ function wireForm<T>(payload: T): XaiWireBody | undefined {
   return text === undefined ? undefined : parseXaiWireBody(text);
 }
 
-export function rewriteXaiReplayPayload<T>(
-  payload: T,
+export function rewriteXaiReplayPayload(
+  payload: RuntimeValue,
   checkpoint: ActiveXaiCheckpoint,
 ): RewriteOutcome {
   const body = wireForm(payload);
@@ -249,15 +250,25 @@ export function createXaiReplayRewriteHandler(options: ReplayRewriteOptions = {}
       guard("refused", code);
       return undefined;
     };
-    if (options.disabled === true) return unreplayable("disabled");
-    if (lookup.kind === "invalid") return unreplayable("details-invalid");
+    if (options.disabled === true) {
+      unreplayable("disabled");
+      return undefined;
+    }
+    if (lookup.kind === "invalid") {
+      unreplayable("details-invalid");
+      return undefined;
+    }
     const checkpoint = lookup.checkpoint;
     if (!xaiCheckpointScopeMatches(checkpoint.details, ctx.model)) {
-      return unreplayable("scope-mismatch");
+      unreplayable("scope-mismatch");
+      return undefined;
     }
     const item = itemFingerprint(checkpoint.details.item);
     const outcome = rewriteXaiReplayPayload(event.payload, checkpoint);
-    if (!outcome.ok) return unreplayable(outcome.code);
+    if (!outcome.ok) {
+      unreplayable(outcome.code);
+      return undefined;
+    }
     const onRefused = options.onRefused;
     if (onRefused !== undefined) call.refusalObservers.push(onRefused);
     call.checks.push((request) => verifyXaiReplayTransport(request, checkpoint));
@@ -332,128 +343,157 @@ export interface XaiReplayBinder {
   ) => XaiWireBody | undefined;
 }
 
-export function createXaiReplayBinder(
-  pi: ExtensionAPI,
-  options: XaiReplayBinderOptions,
-): XaiReplayBinder {
-  let captureRegistered = false;
-  const bound = new Map<string, object>();
-  const announced = new Map<string, Set<string>>();
+interface ReplayBinding {
+  readonly sessionId: string;
+  readonly token: object;
+}
 
-  const disable = (
+class XaiReplayBinding {
+  private readonly pi: ExtensionAPI;
+  private readonly options: XaiReplayBinderOptions;
+  private readonly bound = new Map<string, object>();
+  private readonly announced = new Map<string, Set<string>>();
+  private readonly consent: (sessionId: string, entryId: string) => boolean;
+  private captureRegistered = false;
+
+  constructor(pi: ExtensionAPI, options: XaiReplayBinderOptions) {
+    this.pi = pi;
+    this.options = options;
+    this.consent = options.lossAuthorized ?? lossAuthorizedFor;
+  }
+
+  active(): boolean {
+    return this.bound.size > 0;
+  }
+
+  isBound(sessionId: string): boolean {
+    return this.bound.has(sessionId);
+  }
+
+  private readonly disable = (
     ctx: ExtensionContext,
     binding: { readonly sessionId: string; readonly token: object | undefined },
     code: string,
   ): void => {
-    if (binding.token === undefined || bound.get(binding.sessionId) !== binding.token) return;
-    if (options.session.disable(binding.sessionId, code)) options.onDisabled(ctx, code);
+    if (binding.token === undefined || this.bound.get(binding.sessionId) !== binding.token) return;
+    if (this.options.session.disable(binding.sessionId, code)) this.options.onDisabled(ctx, code);
   };
 
-  const bindSession = (
+  private registerCaptureOnce(registry: NativeProviderLookup | undefined): void {
+    if (this.captureRegistered) return;
+    this.captureRegistered = true;
+    for (const provider of this.options.providers) {
+      registerXaiCapture(this.pi, provider, this.options.capture ?? {}, registry);
+    }
+  }
+
+  bindSession(
     sessionId: string,
     sessionManager: SessionSource,
     registry?: NativeProviderLookup,
-  ): (() => void) => {
-    if (!captureRegistered) {
-      captureRegistered = true;
-      for (const provider of options.providers) {
-        registerXaiCapture(pi, provider, options.capture ?? {}, registry);
-      }
-    }
+  ): () => void {
+    this.registerCaptureOnce(registry);
     const token = {};
-    bound.set(sessionId, token);
+    this.bound.set(sessionId, token);
     const unbind = bindXaiSessionProjection(
       sessionId,
       () => sessionManager.buildSessionProjection().entries,
     );
     return () => {
       unbind();
-      if (bound.get(sessionId) !== token) return;
-      bound.delete(sessionId);
-      announced.delete(sessionId);
+      if (this.bound.get(sessionId) !== token) return;
+      this.bound.delete(sessionId);
+      this.announced.delete(sessionId);
       clearXaiBlock(sessionId);
     };
-  };
+  }
 
-  const onGuard = (ctx: ExtensionContext, guard: XaiReplayGuard): void => {
+  private onGuard(ctx: ExtensionContext, guard: XaiReplayGuard): void {
     const key = `${guard.kind}|${guard.entryId}|${guard.code}`;
-    let keys = announced.get(guard.sessionId);
+    let keys = this.announced.get(guard.sessionId);
     if (keys === undefined) {
       keys = new Set();
-      announced.set(guard.sessionId, keys);
+      this.announced.set(guard.sessionId, keys);
     }
     if (keys.has(key)) return;
     keys.add(key);
-    announceGuard(ctx, guard, options);
-  };
+    announceGuard(ctx, guard, this.options);
+  }
 
-  const handler = (
-    event: BeforeProviderRequestEvent,
-    ctx: ExtensionContext,
-  ): XaiWireBody | undefined => {
+  handle(event: BeforeProviderRequestEvent, ctx: ExtensionContext): XaiWireBody | undefined {
     const sessionId = ctx.sessionManager.getSessionId();
-    const token = bound.get(sessionId);
+    const token = this.bound.get(sessionId);
     if (token === undefined) return undefined;
-    const binding = { sessionId, token };
-    const disabled = options.session.isDisabled(sessionId);
+    const binding: ReplayBinding = { sessionId, token };
+    const options = this.options;
     const rewritten = createXaiReplayRewriteHandler({
-      disabled,
-      onDiagnostic: (diagnostic) => options.onDiagnostic(ctx, diagnostic),
-      onRefused: (code) => onTransportRefused(ctx, binding, code),
-      onGuard: (guard) => onGuard(ctx, guard),
+      disabled: options.session.isDisabled(sessionId),
+      onDiagnostic: (diagnostic) => {
+        options.onDiagnostic(ctx, diagnostic);
+      },
+      onRefused: (code) => {
+        this.onTransportRefused(ctx, binding, code);
+      },
+      onGuard: (guard) => {
+        this.onGuard(ctx, guard);
+      },
       lossAuthorized: options.lossAuthorized,
     })(event, ctx);
     if (rewritten !== undefined) {
-      currentXaiTransportCall()?.responseObservers.push(rejectionObserver(ctx, binding, disable));
+      currentXaiTransportCall()?.responseObservers.push(
+        rejectionObserver(ctx, binding, this.disable),
+      );
     }
     return rewritten;
-  };
+  }
 
-  const consent = options.lossAuthorized ?? lossAuthorizedFor;
-  const publishBlock = (ctx: ExtensionContext): void => {
+  publishBlock(ctx: ExtensionContext): void {
     const sessionId = readSessionId(ctx);
-    if (sessionId === undefined || !bound.has(sessionId)) return;
+    if (sessionId === undefined || !this.bound.has(sessionId)) return;
     const lookup = findActiveXaiCheckpoint(readBranch(ctx) ?? []);
     const model = ctx.model;
     const captured =
-      model !== undefined &&
-      model.api === "openai-responses" &&
-      options.providers.includes(model.provider);
+      model?.api === "openai-responses" && this.options.providers.includes(model.provider);
     if (lookup.kind === "none" || captured) {
       clearXaiBlock(sessionId);
       return;
     }
     const entryId = lookup.kind === "active" ? lookup.checkpoint.entryId : lookup.entryId;
-    if (consent(sessionId, entryId)) clearXaiBlock(sessionId);
+    if (this.consent(sessionId, entryId)) clearXaiBlock(sessionId);
     else setOpaqueBlock(sessionId, { entryId, owner: "xai-native" });
-  };
-  pi.on("model_select", (_event, ctx) => publishBlock(ctx));
-  pi.on("context", (_event, ctx) => {
-    publishBlock(ctx);
-    return undefined;
-  });
+  }
 
-  const onTransportRefused = (
-    ctx: ExtensionContext,
-    binding: { readonly sessionId: string; readonly token: object },
-    code: string,
-  ): void => {
-    if (bound.get(binding.sessionId) !== binding.token) return;
+  private onTransportRefused(ctx: ExtensionContext, binding: ReplayBinding, code: string): void {
+    if (this.bound.get(binding.sessionId) !== binding.token) return;
     const lookup = findActiveXaiCheckpoint(readBranch(ctx) ?? []);
     if (lookup.kind !== "active") return;
-    options.onDiagnostic(ctx, {
+    this.options.onDiagnostic(ctx, {
       kind: "refused",
       sessionId: binding.sessionId,
       entryId: lookup.checkpoint.entryId,
       code: refusalCodeOf(code),
     });
-  };
+  }
+}
 
+export function createXaiReplayBinder(
+  pi: ExtensionAPI,
+  options: XaiReplayBinderOptions,
+): XaiReplayBinder {
+  const binder = new XaiReplayBinding(pi, options);
+  pi.on("model_select", (_event, ctx) => {
+    binder.publishBlock(ctx);
+  });
+  pi.on("context", (_event, ctx) => {
+    binder.publishBlock(ctx);
+    return undefined;
+  });
   return {
-    bindSession,
-    active: () => bound.size > 0,
-    isBound: (sessionId) => bound.has(sessionId),
-    handler,
+    bindSession: (sessionId, sessionManager, registry) =>
+      binder.bindSession(sessionId, sessionManager, registry),
+    active: () => binder.active(),
+    isBound: (sessionId) => binder.isBound(sessionId),
+    handler: (event, ctx) => binder.handle(event, ctx),
   };
 }
 

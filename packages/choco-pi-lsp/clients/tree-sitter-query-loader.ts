@@ -1,7 +1,12 @@
-import { type LspBoundaryValue, type LspDictionaryValue } from "./runtime-guards.ts";
+import {
+  isObjectRecord,
+  type LspBoundaryValue,
+  type LspDictionaryValue,
+} from "./runtime-guards.ts";
 import { compile, oneOf, type Static } from "@earendil-works/pi-schema";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as fs from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { resolvePackagePath } from "./package-root.ts";
 
@@ -10,19 +15,25 @@ const ConfidenceSchema = oneOf(["low", "medium", "high"]);
 const isInlineTier = compile(InlineTierSchema).check;
 const isConfidence = compile(ConfidenceSchema).check;
 
+function yamlText(value: LspBoundaryValue): string {
+  return String(value);
+}
+
 function parseInlineTier(value: LspBoundaryValue): Static<typeof InlineTierSchema> | undefined {
   if (!value) return undefined;
-  const candidate = String(value);
+  const candidate = yamlText(value);
   return isInlineTier(candidate) ? candidate : undefined;
 }
 
 function parseConfidence(value: LspBoundaryValue): Static<typeof ConfidenceSchema> | undefined {
   if (!value) return undefined;
-  const candidate = String(value);
+  const candidate = yamlText(value);
   return isConfidence(candidate) ? candidate : undefined;
 }
 
-interface ParseYamlResultContract extends Record<string, string | string[] | boolean> {}
+type YamlFieldValue = string | string[] | boolean | Record<string, string>;
+
+interface ParseYamlResultContract extends Record<string, YamlFieldValue> {}
 
 export function isDisabledQueryDirectoryName(name: string): boolean {
   return name.endsWith("-disabled");
@@ -40,19 +51,23 @@ export function ruleSourceLanguages(languageId: string): string[] {
   return TYPESCRIPT_RULE_HEIRS.has(languageId) ? [languageId, "typescript"] : [languageId];
 }
 
+function ymlFilesIn(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((file) => file.endsWith(".yml"))
+    .map((file) => path.join(dir, file));
+}
+
 export function ruleFilesForLanguage(languageId: string, rootDir = process.cwd()): string[] {
   const resolvedRoot = path.resolve(rootDir);
   const files = new Set<string>();
   for (const lang of ruleSourceLanguages(languageId)) {
-    for (const dir of [
+    const ruleDirs = [
       path.join(resolvedRoot, "rules", "tree-sitter-queries", lang),
       resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries", lang),
-    ]) {
-      if (!fs.existsSync(dir)) continue;
-      for (const f of fs.readdirSync(dir)) {
-        if (f.endsWith(".yml")) files.add(path.join(dir, f));
-      }
-    }
+    ];
+    for (const ruleFile of ruleDirs.flatMap(ymlFilesIn)) files.add(ruleFile);
   }
   return [...files];
 }
@@ -113,11 +128,232 @@ export interface TreeSitterQuery {
   filePath: string;
 }
 
+function leadingIndent(line: string): number {
+  return /^(\s*)/.exec(line)?.[0].length ?? 0;
+}
+
+function isWrappedIn(value: string, quote: string): boolean {
+  return value.startsWith(quote) && value.endsWith(quote);
+}
+
+function unquoteNestedYamlValue(value: string): string {
+  return isWrappedIn(value, '"') || isWrappedIn(value, "'") ? value.slice(1, -1) : value;
+}
+
+function parseYamlScalar(value: string): string | string[] | boolean {
+  if (value.startsWith("[") && value.endsWith("]")) {
+    return value
+      .slice(1, -1)
+      .split(",")
+      .map((s) => s.trim().replace(/^["']|["']$/g, ""));
+  }
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return isWrappedIn(value, '"') ? value.slice(1, -1) : value;
+}
+
+interface YamlBlock {
+  items: string[];
+  nested: Record<string, string>;
+}
+
+function collectYamlBlock(lines: string[], keyLineIndex: number): YamlBlock {
+  const block: YamlBlock = { items: [], nested: {} };
+  const baseIndent = leadingIndent(lines[keyLineIndex]);
+  for (let j = keyLineIndex + 1; j < lines.length; j++) {
+    const nextLine = lines[j];
+    const dedented = leadingIndent(nextLine) <= baseIndent && nextLine.trim() !== "";
+    if (dedented && /^\S/.test(nextLine)) break;
+
+    const itemMatch = /^\s+-\s*(.+)$/.exec(nextLine);
+    if (itemMatch) {
+      const item = itemMatch[1].trim().replace(/\s*#.*$/, "");
+      if (item) block.items.push(item);
+      continue;
+    }
+
+    const nestedMatch = /^\s+(\w+):\s*(.+)$/.exec(nextLine);
+    if (nestedMatch) block.nested[nestedMatch[1]] = unquoteNestedYamlValue(nestedMatch[2].trim());
+  }
+  return block;
+}
+
+function blockFieldValue(block: YamlBlock, emptyValue: string): YamlFieldValue {
+  if (block.items.length > 0) return block.items;
+  if (Object.keys(block.nested).length > 0) return block.nested;
+  return emptyValue;
+}
+
+function parseYaml(content: string): ParseYamlResultContract {
+  const result: Record<string, YamlFieldValue> = {};
+  const lines = content.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^([a-z_]+):\s*(.*)$/.exec(lines[i]);
+    if (!match) continue;
+    const value = stripInlineComment(match[2].trim());
+    result[match[1]] =
+      value === "" ? blockFieldValue(collectYamlBlock(lines, i), value) : parseYamlScalar(value);
+  }
+  return result;
+}
+
+interface YamlKeyLocation {
+  line: number;
+  indent: number;
+  inlineValue: string;
+}
+
+function locateYamlKey(lines: string[], keyPrefix: string): YamlKeyLocation | undefined {
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (!trimmed.startsWith(keyPrefix)) continue;
+    return {
+      line: i,
+      indent: lines[i].length - trimmed.length,
+      inlineValue: trimmed.slice(keyPrefix.length).trim(),
+    };
+  }
+  return undefined;
+}
+
+function blockValueLines(lines: string[], location: YamlKeyLocation, key: string): string[] {
+  const valueLines: string[] = [];
+  for (let i = location.line + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) {
+      valueLines.push("");
+      continue;
+    }
+    const trimmed = line.trim();
+    const isComment = trimmed.startsWith("#");
+    const atKeyLevel = leadingIndent(line) <= location.indent;
+    if (atKeyLevel && (/^[a-z_]+:/.test(trimmed) || isComment)) break;
+    if (isComment && key !== "query") continue;
+    valueLines.push(line);
+  }
+  return valueLines;
+}
+
+function dedentBlockLines(valueLines: string[], startIndent: number): void {
+  const nonEmpty = valueLines.filter((line) => line.trim().length > 0);
+  if (nonEmpty.length === 0) return;
+  const minExtraIndent = Math.min(...nonEmpty.map((line) => leadingIndent(line) - startIndent));
+  for (let i = 0; i < valueLines.length; i++) {
+    if (valueLines[i].trim().length === 0) continue;
+    valueLines[i] = valueLines[i].slice(startIndent + Math.max(0, minExtraIndent));
+  }
+}
+
+function extractMultilineValue(content: string, key: string): string | null {
+  const lines = content.split("\n");
+  const location = locateYamlKey(lines, `${key}:`);
+  if (!location) return null;
+  if (location.inlineValue && location.inlineValue !== "|") return location.inlineValue;
+  const valueLines = blockValueLines(lines, location, key);
+  dedentBlockLines(valueLines, location.indent);
+  while (valueLines.length > 0 && !valueLines[valueLines.length - 1].trim()) valueLines.pop();
+  return valueLines.length > 0 ? valueLines.join("\n") : null;
+}
+
+function parseSeverity(value: LspBoundaryValue): "error" | "warning" | "info" {
+  if (value === "error") return "error";
+  if (value === "warning") return "warning";
+  if (value === "info") return "info";
+  return "warning";
+}
+
+function extractMetavars(query: string): string[] {
+  const matches = query.match(/@([A-Z_][A-Z0-9_]*)/g);
+  if (!matches) return [];
+  return [...new Set(matches.map((m) => m.slice(1)))];
+}
+
+function optionalYamlText(value: YamlFieldValue | undefined): string | undefined {
+  return value ? yamlText(value) : undefined;
+}
+
+function optionalStringList(value: YamlFieldValue | undefined): string[] | undefined {
+  return Array.isArray(value) ? value.map(String) : undefined;
+}
+
+function toTreeSitterQuery(
+  parsed: ParseYamlResultContract,
+  content: string,
+  filePath: string,
+  language: string,
+): TreeSitterQuery {
+  const postFilterParams = parsed.post_filter_params;
+  return {
+    id: yamlText(parsed.id),
+    name: yamlText(parsed.name || parsed.id),
+    severity: parseSeverity(parsed.severity),
+    category: yamlText(parsed.category || "general"),
+    language: yamlText(parsed.language || language),
+    message: yamlText(parsed.message || `Pattern: ${yamlText(parsed.id)}`),
+    description: optionalYamlText(parsed.description),
+    query: (extractMultilineValue(content, "query") ?? "") || yamlText(parsed.query),
+    metavars: optionalStringList(parsed.metavars) ?? extractMetavars(yamlText(parsed.query)),
+    post_filter: optionalYamlText(parsed.post_filter),
+    post_filter_params: isObjectRecord(postFilterParams) ? postFilterParams : undefined,
+    defect_class: optionalYamlText(parsed.defect_class),
+    inline_tier: parseInlineTier(parsed.inline_tier),
+    skip_test_files: parsed.skip_test_files === true,
+    ignore_paths: optionalStringList(parsed.ignore_paths),
+    tags: optionalStringList(parsed.tags),
+    cwe: optionalStringList(parsed.cwe),
+    owasp: optionalStringList(parsed.owasp),
+    confidence: parseConfidence(parsed.confidence),
+    has_fix: parsed.has_fix === true || parsed.has_fix === "true",
+    fix_action: optionalYamlText(parsed.fix_action),
+    filePath,
+  };
+}
+
+function includesAny(...needles: string[]): (pattern: string) => boolean {
+  return (pattern) => needles.some((needle) => pattern.includes(needle));
+}
+
+const QUERY_PATTERN_ALIASES = new Map<string, (pattern: string) => boolean>([
+  ["empty-catch", includesAny("empty-catch", "catch {}")],
+  ["debugger-statement", includesAny("debugger")],
+  ["await-in-loop", includesAny("await-in-loop", "await")],
+  ["hardcoded-secrets", includesAny("hardcoded", "api_key", "password")],
+  ["dangerously-set-inner-html", includesAny("dangerously", "innerHTML")],
+  ["nested-ternary", includesAny("ternary", "? :")],
+  ["no-eval", (pattern) => pattern.includes("eval") && !pattern.includes("console")],
+  ["deep-promise-chain", (pattern) => pattern.includes(".then") && pattern.includes(".catch")],
+  ["console-statement", (pattern) => pattern.includes("console") && !pattern.includes("test")],
+  ["long-parameter-list", includesAny("PARAMS")],
+  ["bare-except", includesAny("bare-except", "except:")],
+  ["mutable-default-arg", includesAny("mutable", "default")],
+  ["wildcard-import", includesAny("wildcard", "import *")],
+  ["eval-exec", includesAny("eval", "exec")],
+  ["is-vs-equals", includesAny("is", "equals")],
+  ["unreachable-except", includesAny("unreachable", "except")],
+]);
+
+function queryMatchesPattern(query: TreeSitterQuery, pattern: string): boolean {
+  if (pattern.includes(query.id)) return true;
+  return QUERY_PATTERN_ALIASES.get(query.id)?.(pattern) === true;
+}
+
+type QueriesByLanguage = Map<string, TreeSitterQuery[]>;
+
+async function readQueryDirectoryEntries(queriesDir: string): Promise<fs.Dirent[] | undefined> {
+  try {
+    return await readdir(queriesDir, { withFileTypes: true });
+  } catch (err) {
+    if (isObjectRecord(err) && err.code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
 export class TreeSitterQueryLoader {
-  private queries: Map<string, TreeSitterQuery[]> = new Map();
+  private readonly queries: QueriesByLanguage = new Map();
   private loaded = false;
   private loadedRoot: string | null = null;
-  private verbose: boolean;
+  private loadGeneration = 0;
+  private readonly verbose: boolean;
 
   constructor(verbose = false) {
     this.verbose = verbose;
@@ -136,265 +372,82 @@ export class TreeSitterQueryLoader {
   async loadQueries(
     rootDir = process.cwd(),
     options: { force?: boolean } = {},
-  ): Promise<Map<string, TreeSitterQuery[]>> {
+  ): Promise<QueriesByLanguage> {
     const resolvedRoot = path.resolve(rootDir);
     if (!options.force && this.loaded && this.loadedRoot === resolvedRoot) {
       return this.queries;
     }
+    this.loadGeneration += 1;
+    const generation = this.loadGeneration;
+    const loaded: QueriesByLanguage = new Map();
+    const queryDirs = new Set([
+      path.join(resolvedRoot, "rules", "tree-sitter-queries"),
+      resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries"),
+    ]);
+    for (const queriesDir of queryDirs) await this.loadQueryDirectory(queriesDir, loaded);
+    if (generation !== this.loadGeneration) return this.queries;
 
     this.queries.clear();
-    this.loaded = false;
-
-    const queryDirs = [
-      ...new Set([
-        path.join(resolvedRoot, "rules", "tree-sitter-queries"),
-        resolvePackagePath(import.meta.url, "rules", "tree-sitter-queries"),
-      ]),
-    ];
-
-    for (const queriesDir of queryDirs) {
-      if (!fs.existsSync(queriesDir)) {
-        this.dbg(`Queries directory not found: ${queriesDir}`);
-        continue;
-      }
-
-      const languageDirs = fs
-        .readdirSync(queriesDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name);
-
-      for (const lang of languageDirs) {
-        const langDir = path.join(queriesDir, lang);
-        const languageKey = getQueryLanguageKey(lang);
-        const queryFiles = fs.readdirSync(langDir).filter((f) => f.endsWith(".yml"));
-
-        const langQueries = this.queries.get(languageKey) ?? [];
-
-        for (const file of queryFiles) {
-          const filePath = path.join(langDir, file);
-          const query = this.parseQueryFile(filePath, languageKey);
-          if (query) {
-            langQueries.push(query);
-          }
-        }
-
-        if (langQueries.length > 0) {
-          this.queries.set(languageKey, langQueries);
-          this.dbg(`Loaded ${langQueries.length} queries for ${languageKey}`);
-        }
-      }
+    for (const [languageKey, languageQueries] of loaded) {
+      this.queries.set(languageKey, languageQueries);
     }
-
     this.loaded = true;
     this.loadedRoot = resolvedRoot;
     return this.queries;
   }
 
-  private parseQueryFile(filePath: string, language: string): TreeSitterQuery | null {
+  private async loadQueryDirectory(queriesDir: string, loaded: QueriesByLanguage): Promise<void> {
+    const entries = await readQueryDirectoryEntries(queriesDir);
+    if (!entries) {
+      this.dbg(`Queries directory not found: ${queriesDir}`);
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const languageKey = getQueryLanguageKey(entry.name);
+      await this.loadLanguageQueries(path.join(queriesDir, entry.name), languageKey, loaded);
+    }
+  }
+
+  private async loadLanguageQueries(
+    langDir: string,
+    languageKey: string,
+    loaded: QueriesByLanguage,
+  ): Promise<void> {
+    const queryFiles = (await readdir(langDir)).filter((f) => f.endsWith(".yml"));
+    const parsed = await Promise.all(
+      queryFiles.map((file) => this.parseQueryFile(path.join(langDir, file), languageKey)),
+    );
+    const langQueries = loaded.get(languageKey) ?? [];
+    for (const query of parsed) {
+      if (query) langQueries.push(query);
+    }
+    if (langQueries.length > 0) {
+      loaded.set(languageKey, langQueries);
+      this.dbg(`Loaded ${langQueries.length} queries for ${languageKey}`);
+    }
+  }
+
+  private async parseQueryFile(
+    filePath: string,
+    language: string,
+  ): Promise<TreeSitterQuery | null> {
     try {
-      const content = fs.readFileSync(filePath, "utf-8");
-
-      const parsed = this.parseYaml(content);
-
+      const content = await readFile(filePath, "utf-8");
+      const parsed = parseYaml(content);
       if (!parsed.id || !parsed.query) {
         this.dbg(`Invalid query file: ${filePath}`);
         return null;
       }
-
-      return {
-        id: String(parsed.id),
-        name: String(parsed.name || parsed.id),
-        severity: this.parseSeverity(parsed.severity),
-        category: String(parsed.category || "general"),
-        language: String(parsed.language || language),
-        message: String(parsed.message || `Pattern: ${parsed.id}`),
-        description: parsed.description ? String(parsed.description) : undefined,
-        query: this.extractMultilineValue(content, "query") || String(parsed.query),
-        metavars: Array.isArray(parsed.metavars)
-          ? parsed.metavars.map(String)
-          : this.extractMetavars(String(parsed.query)),
-        post_filter: parsed.post_filter ? String(parsed.post_filter) : undefined,
-
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        post_filter_params: parsed.post_filter_params as any,
-        defect_class: parsed.defect_class ? String(parsed.defect_class) : undefined,
-        inline_tier: parseInlineTier(parsed.inline_tier),
-        skip_test_files: parsed.skip_test_files === true,
-        ignore_paths: Array.isArray(parsed.ignore_paths)
-          ? parsed.ignore_paths.map(String)
-          : undefined,
-        predicates: Array.isArray(parsed.predicates)
-          ? parsed.predicates.map((p: any) => ({
-              type: p.type,
-              var: p.var,
-              value: p.value,
-            }))
-          : undefined,
-        tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : undefined,
-        cwe: Array.isArray(parsed.cwe) ? parsed.cwe.map(String) : undefined,
-        owasp: Array.isArray(parsed.owasp) ? parsed.owasp.map(String) : undefined,
-        confidence: parseConfidence(parsed.confidence),
-        has_fix: parsed.has_fix === true || parsed.has_fix === "true",
-        fix_action: parsed.fix_action ? String(parsed.fix_action) : undefined,
-        filePath,
-      };
+      return toTreeSitterQuery(parsed, content, filePath, language);
     } catch (err) {
-      this.dbg(`Failed to parse ${filePath}: ${err}`);
+      this.dbg(`Failed to parse ${filePath}: ${String(err)}`);
       return null;
     }
   }
 
-  private parseYaml(content: string): ParseYamlResultContract {
-    const result: Record<string, string | string[] | boolean> = {};
-    const lines = content.split("\n");
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const match = line.match(/^([a-z_]+):\s*(.*)$/);
-      if (match) {
-        const key = match[1];
-        let value: string | string[] | boolean = stripInlineComment(match[2].trim());
-
-        if (value.startsWith("[") && value.endsWith("]")) {
-          value = value
-            .slice(1, -1)
-            .split(",")
-            .map((s) => s.trim().replace(/^["']|["']$/g, ""));
-        } else if (value === "") {
-          const arrayItems: string[] = [];
-          const nestedObj: Record<string, string> = {};
-          const baseIndent = line.match(/^(\s*)/)?.[0].length || 0;
-
-          for (let j = i + 1; j < lines.length; j++) {
-            const nextLine = lines[j];
-            const nextIndent = nextLine.match(/^(\s*)/)?.[0].length || 0;
-
-            if (nextIndent <= baseIndent && nextLine.trim() !== "" && nextLine.match(/^\S/)) {
-              break;
-            }
-
-            const itemMatch = nextLine.match(/^\s+-\s*(.+)$/);
-            if (itemMatch) {
-              const item = itemMatch[1].trim().replace(/\s*#.*$/, "");
-              if (item) arrayItems.push(item);
-              continue;
-            }
-
-            const nestedMatch = nextLine.match(/^\s+(\w+):\s*(.+)$/);
-            if (nestedMatch) {
-              let nv = nestedMatch[2].trim();
-              if (
-                (nv.startsWith('"') && nv.endsWith('"')) ||
-                (nv.startsWith("'") && nv.endsWith("'"))
-              ) {
-                nv = nv.slice(1, -1);
-              }
-              nestedObj[nestedMatch[1]] = nv;
-            }
-          }
-
-          if (arrayItems.length > 0) {
-            value = arrayItems;
-          } else if (Object.keys(nestedObj).length > 0) {
-            // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-            (result as any)[key] = nestedObj;
-            continue;
-          }
-        } else if (value === "true") value = true;
-        else if (value === "false") value = false;
-        else if (value.startsWith('"') && value.endsWith('"')) {
-          value = value.slice(1, -1);
-        }
-
-        result[key] = value;
-      }
-    }
-
-    return result;
-  }
-
-  private extractMultilineValue(content: string, key: string): string | null {
-    const lines = content.split("\n");
-    let startLine = -1;
-    let startIndent = 0;
-
-    const keyPrefix = `${key}:`;
-
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trimStart();
-      if (trimmed.startsWith(keyPrefix)) {
-        startLine = i;
-        startIndent = lines[i].length - trimmed.length;
-        const afterKey = trimmed.slice(keyPrefix.length).trim();
-        if (afterKey && afterKey !== "|") return afterKey;
-        break;
-      }
-    }
-
-    if (startLine === -1) return null;
-
-    const valueLines: string[] = [];
-    for (let i = startLine + 1; i < lines.length; i++) {
-      const line = lines[i];
-
-      if (!line.trim()) {
-        valueLines.push("");
-        continue;
-      }
-
-      const indentMatch = line.match(/^(\s*)/);
-      const indent = indentMatch ? indentMatch[1].length : 0;
-      const trimmed = line.trim();
-
-      if (indent <= startIndent && trimmed.match(/^[a-z_]+:/)) {
-        break;
-      }
-
-      if (trimmed.startsWith("#") && indent <= startIndent) {
-        break;
-      }
-
-      if (trimmed.startsWith("#") && key !== "query") continue;
-
-      valueLines.push(line);
-    }
-
-    const nonEmpty = valueLines.filter((l: string) => l.trim().length > 0);
-    if (nonEmpty.length > 0) {
-      const minExtraIndent = Math.min(
-        ...nonEmpty.map((l: string) => {
-          const m = l.match(/^(\s*)/);
-          return (m?.[1].length ?? 0) - startIndent;
-        }),
-      );
-      for (let i = 0; i < valueLines.length; i++) {
-        if (valueLines[i].trim().length === 0) continue;
-        valueLines[i] = valueLines[i].slice(startIndent + Math.max(0, minExtraIndent));
-      }
-    }
-
-    while (valueLines.length > 0 && !valueLines[valueLines.length - 1].trim()) {
-      valueLines.pop();
-    }
-
-    return valueLines.length > 0 ? valueLines.join("\n") : null;
-  }
-
-  private parseSeverity(value: LspBoundaryValue): "error" | "warning" | "info" {
-    if (value === "error") return "error";
-    if (value === "warning") return "warning";
-    if (value === "info") return "info";
-    return "warning";
-  }
-
-  private extractMetavars(query: string): string[] {
-    const matches = query.match(/@([A-Z_][A-Z0-9_]*)/g);
-    if (!matches) return [];
-    return [...new Set(matches.map((m) => m.slice(1)))];
-  }
-
   getQueriesForLanguage(language: string): TreeSitterQuery[] {
-    const all = this.queries.get(language) || [];
+    const all = this.queries.get(language) ?? [];
     return all.filter((q) => !isDisabledQueryFilePath(q.filePath));
   }
 
@@ -407,77 +460,13 @@ export class TreeSitterQueryLoader {
   }
 
   findMatchingQuery(pattern: string, language: string): TreeSitterQuery | undefined {
-    const langQueries = this.getQueriesForLanguage(language);
-
-    for (const query of langQueries) {
-      if (pattern.includes(query.id)) return query;
-
-      switch (query.id) {
-        case "empty-catch":
-          if (pattern.includes("empty-catch") || pattern.includes("catch {}")) return query;
-          break;
-        case "debugger-statement":
-          if (pattern.includes("debugger")) return query;
-          break;
-        case "await-in-loop":
-          if (pattern.includes("await-in-loop") || pattern.includes("await")) return query;
-          break;
-        case "hardcoded-secrets":
-          if (
-            pattern.includes("hardcoded") ||
-            pattern.includes("api_key") ||
-            pattern.includes("password")
-          )
-            return query;
-          break;
-        case "dangerously-set-inner-html":
-          if (pattern.includes("dangerously") || pattern.includes("innerHTML")) return query;
-          break;
-        case "nested-ternary":
-          if (pattern.includes("ternary") || pattern.includes("? :")) return query;
-          break;
-        case "no-eval":
-          if (pattern.includes("eval") && !pattern.includes("console")) return query;
-          break;
-        case "deep-promise-chain":
-          if (pattern.includes(".then") && pattern.includes(".catch")) return query;
-          break;
-        case "console-statement":
-          if (pattern.includes("console") && !pattern.includes("test")) return query;
-          break;
-        case "long-parameter-list":
-          if (pattern.includes("PARAMS")) return query;
-          break;
-        case "bare-except":
-          if (pattern.includes("bare-except") || pattern.includes("except:")) return query;
-          break;
-        case "mutable-default-arg":
-          if (pattern.includes("mutable") || pattern.includes("default")) return query;
-          break;
-        case "wildcard-import":
-          if (pattern.includes("wildcard") || pattern.includes("import *")) return query;
-          break;
-        case "eval-exec":
-          if (pattern.includes("eval") || pattern.includes("exec")) return query;
-          break;
-        case "is-vs-equals":
-          if (pattern.includes("is") || pattern.includes("equals")) return query;
-          break;
-        case "unreachable-except":
-          if (pattern.includes("unreachable") || pattern.includes("except")) return query;
-          break;
-      }
-    }
-
-    return undefined;
+    return this.getQueriesForLanguage(language).find((query) =>
+      queryMatchesPattern(query, pattern),
+    );
   }
 
   getAllQueries(): TreeSitterQuery[] {
-    const all: TreeSitterQuery[] = [];
-    for (const queries of this.queries.values()) {
-      all.push(...queries);
-    }
-    return all;
+    return [...this.queries.values()].flat();
   }
 
   async reload(): Promise<void> {

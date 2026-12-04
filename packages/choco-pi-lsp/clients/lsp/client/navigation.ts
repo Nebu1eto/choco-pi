@@ -54,8 +54,8 @@ export async function navRequest<T>(
     normalizedPath !== undefined ? state.documentVersions.get(normalizedPath) : undefined;
   const requestStartedAt = Date.now();
   const requestPromise = safeSendRequest<T>(state.connection, method, params, signal);
-  const result = await withTimeout(requestPromise, timeoutMs).catch((err) => {
-    if (isNavTimeoutError(err, timeoutMs)) {
+  const result = await withTimeout(requestPromise, timeoutMs).catch((cause: unknown) => {
+    if (isNavTimeoutError(cause, timeoutMs)) {
       recordNavTimeoutTelemetry({
         method,
         scope: normalizedPath,
@@ -70,10 +70,10 @@ export async function navRequest<T>(
       });
       return undefined;
     }
-    if (err instanceof Error && err.message.startsWith("Timeout after")) {
+    if (cause instanceof Error && cause.message.startsWith("Timeout after")) {
       return undefined;
     }
-    throw err;
+    throw cause;
   });
   if (normalizedPath !== undefined && requestVersion !== undefined && navStaleDropEnabled()) {
     const currentVersion = state.documentVersions.get(normalizedPath);
@@ -84,8 +84,8 @@ export async function navRequest<T>(
   return result;
 }
 
-function isNavTimeoutError<T>(err: T, timeoutMs: number): boolean {
-  return err instanceof Error && err.message === `Timeout after ${timeoutMs}ms`;
+function isNavTimeoutError(cause: unknown, timeoutMs: number): boolean {
+  return cause instanceof Error && cause.message === `Timeout after ${timeoutMs}ms`;
 }
 
 const NAV_REQUEST_NO_PATH_SCOPE = "*no-path*";

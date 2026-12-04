@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import type { PreferencesExtraSection } from "../../../profile/extensions/lib/agent-preferences.ts";
+import { readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
 import { buildBackgroundCompactionPreferencesSections } from "../../../profile/extensions/lib/background-compaction-preferences.ts";
 import { resolveChildCompactionProvider } from "../../choco-pi-subagents/src/child-compaction-bridge.ts";
 import {
@@ -20,9 +22,11 @@ import {
 } from "../src/anthropic/mode.ts";
 import { getCoordinator } from "../src/background/registry.ts";
 import {
+  BACKGROUND_COMPACTION_SETTINGS_SECTION,
   backgroundSettingsPaths,
   globalBackgroundSettingsPath,
   loadBackgroundSettings,
+  projectBackgroundSettingsPath,
 } from "../src/background/settings.ts";
 import type { TextSummarizer } from "../src/background/text-backend.ts";
 import registerCompaction, {
@@ -97,6 +101,12 @@ async function writeSidecar(path: string, text: string): Promise<void> {
   await writeFile(path, text);
 }
 
+async function savedSection(agentDir: string) {
+  const read = await readChocoPiSectionResult(agentDir, BACKGROUND_COMPACTION_SETTINGS_SECTION);
+  if (read.kind === "invalid") assert.fail(read.diagnostic);
+  return read.kind === "ok" ? read.value : undefined;
+}
+
 interface Gate {
   open(): void;
   readonly opened: Promise<void>;
@@ -104,11 +114,16 @@ interface Gate {
 
 function closedGate(): Gate {
   const { promise, resolve } = Promise.withResolvers<void>();
-  return { open: () => resolve(), opened: promise };
+  return {
+    open: () => {
+      resolve();
+    },
+    opened: promise,
+  };
 }
 
-async function localMode(): Promise<AnthropicCompactionMode> {
-  return "choco-pi";
+function localMode(): Promise<AnthropicCompactionMode> {
+  return Promise.resolve("choco-pi");
 }
 
 interface Probe {
@@ -185,7 +200,8 @@ async function withSession(
   const host = await createHost({
     dir: project,
     contextWindow: 100_000,
-    respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 }),
+    respond: (index) =>
+      Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 })),
     extensions: [recordSession(probe), compactionExtension(probe, options.realMode === true)],
   });
   try {
@@ -196,7 +212,9 @@ async function withSession(
 }
 
 function sectionOf(rig: Rig): PreferencesExtraSection {
-  const sections = buildBackgroundCompactionPreferencesSections(rig.probe.ctx);
+  const ctx = rig.probe.ctx;
+  assert.ok(ctx, "the session recorded its context");
+  const sections = buildBackgroundCompactionPreferencesSections(ctx);
   assert.equal(sections.length, 1, "the running session offers one section");
   const section = sections[0];
   assert.ok(section);
@@ -258,6 +276,7 @@ test(
         assert.deepEqual(rig.probe.notices, []);
       });
       await assert.rejects(readFile(sidecar, "utf8"), { code: "ENOENT" }, "no sidecar written");
+      assert.equal(await savedSection(agentDir), undefined, "no section written");
     });
   },
 );
@@ -266,14 +285,20 @@ test(
   "the row switches the running session on and off without a restart",
   { timeout: 20_000 },
   async () => {
-    await withFreshDirs(async ({ project, sidecar }) => {
+    await withFreshDirs(async ({ agentDir, project, sidecar }) => {
       await writeSidecar(sidecar, JSON.stringify(SWITCHED_OFF));
       await withSession(project, async (rig) => {
+        assert.deepEqual(
+          await savedSection(agentDir),
+          { ...SWITCHED_OFF, ...LOCAL_LANES },
+          "moved at session start with the derived switches",
+        );
+        await assert.rejects(readFile(sidecar, "utf8"), { code: "ENOENT" });
+        assert.deepEqual(JSON.parse(await readFile(`${sidecar}.migrated`, "utf8")), SWITCHED_OFF);
         assert.equal(getCoordinator(rig.ownerKey), undefined, "off at start");
         assert.equal(rowValue(await toggle(rig, "on")), "on");
-        const saved: unknown = JSON.parse(await readFile(sidecar, "utf8"));
         assert.deepEqual(
-          saved,
+          await savedSection(agentDir),
           { ...SWITCHED_OFF, ...LOCAL_LANES, enabled: true },
           "only the switch and the derived backend switches changed",
         );
@@ -297,11 +322,10 @@ test(
 );
 
 test("switching on with no backend on also turns on text", { timeout: 20_000 }, async () => {
-  await withFreshDirs(async ({ project, sidecar }) => {
+  await withFreshDirs(async ({ agentDir, project }) => {
     await withSession(project, async (rig) => {
       assert.equal(rowValue(await toggle(rig, "on")), "on");
-      const saved: unknown = JSON.parse(await readFile(sidecar, "utf8"));
-      assert.deepEqual(saved, { ...LOCAL_LANES, enabled: true });
+      assert.deepEqual(await savedSection(agentDir), { ...LOCAL_LANES, enabled: true });
       assert.ok(getCoordinator(rig.ownerKey), "the text backend got a coordinator");
     });
   });
@@ -320,15 +344,13 @@ test(
       await withSession(
         project,
         async (rig) => {
-          const started: unknown = JSON.parse(await readFile(sidecar, "utf8"));
           assert.deepEqual(
-            started,
+            await savedSection(agentDir),
             { anthropicNative: true, text: true, codexNative: true },
-            "session start re-derived the existing sidecar's switches",
+            "session start moved the sidecar and re-derived its switches",
           );
           await toggle(rig, "on");
-          const saved: unknown = JSON.parse(await readFile(sidecar, "utf8"));
-          assert.deepEqual(saved, {
+          assert.deepEqual(await savedSection(agentDir), {
             anthropicNative: true,
             text: true,
             codexNative: true,
@@ -341,10 +363,11 @@ test(
   },
 );
 
-test("session start leaves a missing global sidecar missing", { timeout: 20_000 }, async () => {
-  await withFreshDirs(async ({ project, sidecar }) => {
+test("session start leaves a missing global section missing", { timeout: 20_000 }, async () => {
+  await withFreshDirs(async ({ agentDir, project, sidecar }) => {
     await withSession(project, async () => {
       await assert.rejects(readFile(sidecar, "utf8"), { code: "ENOENT" });
+      assert.equal(await savedSection(agentDir), undefined);
     });
   });
 });
@@ -364,9 +387,8 @@ test(
         project,
         async (rig) => {
           assert.equal(modeValue(sectionOf(rig)), "server-side", "the default mode");
-          const started: unknown = JSON.parse(await readFile(sidecar, "utf8"));
           assert.deepEqual(
-            started,
+            await savedSection(agentDir),
             { ...SWITCHED_OFF, ...LOCAL_LANES, anthropicNative: true, enabled: true },
             "server-side turns the Anthropic lane on",
           );
@@ -376,16 +398,16 @@ test(
           assert.deepEqual(settings, {
             agentPersona: "pessimistic",
             contextSoftCap: "400k",
+            chocoPi: {
+              backgroundCompaction: { ...SWITCHED_OFF, ...LOCAL_LANES, enabled: true },
+            },
             compactionAnthropic: "choco-pi",
           });
-          const switched: unknown = JSON.parse(await readFile(sidecar, "utf8"));
-          assert.deepEqual(switched, { ...SWITCHED_OFF, ...LOCAL_LANES, enabled: true });
           assert.ok(getCoordinator(rig.ownerKey), "the running session kept a coordinator");
           assert.equal(modeValue(sectionOf(rig)), "choco-pi", "a fresh panel shows the new mode");
 
           await chooseMode(rig, "server-side");
-          const back: unknown = JSON.parse(await readFile(sidecar, "utf8"));
-          assert.deepEqual(back, {
+          assert.deepEqual(await savedSection(agentDir), {
             ...SWITCHED_OFF,
             ...LOCAL_LANES,
             anthropicNative: true,
@@ -399,23 +421,20 @@ test(
   },
 );
 
-test(
-  "a trusted project sidecar that overrides the derived switches warns once at session start",
-  { timeout: 20_000 },
-  async () => {
-    await withFreshDirs(async ({ project }) => {
-      const projectSidecar = join(project, ".pi", "extensions", "background-compaction.json");
-      await writeSidecar(projectSidecar, JSON.stringify({ ...SWITCHED_OFF, text: false }));
-      await withSession(project, async (rig) => {
-        assert.ok(rig.probe.ctx?.isProjectTrusted(), "the fixture project is trusted");
-        assert.equal(rig.probe.notices.length, 1, rig.probe.notices.join("\n"));
-        const notice = rig.probe.notices[0] ?? "";
-        assert.ok(notice.includes(projectSidecar), notice);
-        assert.ok(notice.includes("overrides the OpenAI and Anthropic compaction rows"), notice);
-      });
+test("a trusted project sidecar is no longer read", { timeout: 20_000 }, async () => {
+  await withFreshDirs(async ({ agentDir, project }) => {
+    const projectSidecar = projectBackgroundSettingsPath(project);
+    await writeSidecar(projectSidecar, JSON.stringify(SWITCHED_OFF));
+    await withSession(project, async (rig) => {
+      assert.ok(rig.probe.ctx?.isProjectTrusted(), "the fixture project is trusted");
+      assert.equal(rowValue(sectionOf(rig)), "on", "the project file does not switch it off");
+      assert.ok(getCoordinator(rig.ownerKey), "the global defaults apply");
+      assert.deepEqual(rig.probe.notices, []);
+      assert.equal(await savedSection(agentDir), undefined, "the project file is not promoted");
     });
-  },
-);
+    assert.deepEqual(JSON.parse(await readFile(projectSidecar, "utf8")), SWITCHED_OFF);
+  });
+});
 
 test(
   "a malformed global sidecar keeps the row off, warns once and is never overwritten",

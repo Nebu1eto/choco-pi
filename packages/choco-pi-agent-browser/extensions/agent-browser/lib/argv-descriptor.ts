@@ -114,16 +114,18 @@ function getOpenCommandTarget(commandTokens: string[]): string | undefined {
   return undefined;
 }
 
+function getCommandSubcommand(upstreamCommandTokens: string[]): string | undefined {
+  const command = upstreamCommandTokens[0];
+  if (isOpenNavigationCommand(command)) return getOpenCommandTarget(upstreamCommandTokens);
+  if (command === "wait") return parseWaitCommandTokens(upstreamCommandTokens).subcommand;
+  return upstreamCommandTokens[1];
+}
+
 export function parseCommandInfoFromTokens(commandTokens: string[]): CommandInfo {
   const upstreamCommandTokens = stripUpstreamGlobalFlags(commandTokens);
-  const command = upstreamCommandTokens[0];
   return {
-    command,
-    subcommand: isOpenNavigationCommand(command)
-      ? getOpenCommandTarget(upstreamCommandTokens)
-      : command === "wait"
-        ? parseWaitCommandTokens(upstreamCommandTokens).subcommand
-        : upstreamCommandTokens[1],
+    command: upstreamCommandTokens[0],
+    subcommand: getCommandSubcommand(upstreamCommandTokens),
   };
 }
 

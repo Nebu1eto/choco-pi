@@ -1,3 +1,6 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { containsManagedSessionRestoreKey } from "../../managed-session-capabilities.ts";
 import { hasRuntimeType } from "../../parsing.ts";
 import { redactSensitiveText, redactSensitiveValue } from "../../runtime.ts";
@@ -6,7 +9,7 @@ import { stringifyUnknown, truncateText } from "../text.ts";
 
 const UNTITLED_PAGE_SUMMARY = "(untitled page)";
 
-export function stringifyModelFacing<Value>(value: Value): string {
+export function stringifyModelFacing(value: RuntimeValue): string {
   return stringifyUnknown(redactSensitiveValue(value));
 }
 
@@ -14,8 +17,7 @@ export function parseJsonPreviewString(value: string): AgentBrowserResultValue {
   const trimmed = value.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return value;
   try {
-    const parsed: AgentBrowserResultValue = JSON.parse(trimmed);
-    return parsed;
+    return parseJsonValue(trimmed);
   } catch {
     return value;
   }
@@ -67,7 +69,7 @@ export function getPageSummary<Value>(data: Record<string, Value>): string | und
   if (title === undefined && url === undefined) return undefined;
   if (title && url) return `${title}\n${url}`;
   if (url) return url;
-  return title || UNTITLED_PAGE_SUMMARY;
+  return title !== undefined && title !== "" ? title : UNTITLED_PAGE_SUMMARY;
 }
 
 export function formatCount(count: number, singular: string, plural = `${singular}s`): string {

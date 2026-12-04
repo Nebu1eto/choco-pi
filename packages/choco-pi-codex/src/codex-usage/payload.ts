@@ -1,5 +1,5 @@
 import { isString, isNumber } from "@choco-pi/code-mode/value-guards";
-import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
+import { conditionalProperties, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 const WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
@@ -90,15 +90,15 @@ function integerValue(value: BoundaryValue): number | undefined {
 function parseResetCredit(value: BoundaryValue): CodexRateLimitResetCredit | undefined {
   if (!isRecord(value)) return undefined;
   return {
-    id: stringValue(value["id"]!),
-    resetType: stringValue(value["reset_type"]!),
-    status: stringValue(value["status"]!),
-    grantedAt: stringValue(value["granted_at"]!),
-    expiresAt: stringValue(value["expires_at"]!),
-    redeemStartedAt: stringValue(value["redeem_started_at"]!),
-    redeemedAt: stringValue(value["redeemed_at"]!),
-    title: stringValue(value["title"]!),
-    description: stringValue(value["description"]!),
+    id: stringValue(value.id),
+    resetType: stringValue(value.reset_type),
+    status: stringValue(value.status),
+    grantedAt: stringValue(value.granted_at),
+    expiresAt: stringValue(value.expires_at),
+    redeemStartedAt: stringValue(value.redeem_started_at),
+    redeemedAt: stringValue(value.redeemed_at),
+    title: stringValue(value.title),
+    description: stringValue(value.description),
   };
 }
 
@@ -107,12 +107,12 @@ export function parseCodexRateLimitResetCreditsPayload(
 ): CodexRateLimitResetCredits | undefined {
   const root = isRecord(payload) ? payload : undefined;
   if (!root) return undefined;
-  const availableCount = integerValue(root["available_count"]!);
+  const availableCount = integerValue(root.available_count);
   if (availableCount === undefined) return undefined;
-  const credits = Array.isArray(root["credits"]!)
-    ? root["credits"]!.map(parseResetCredit).filter((credit): credit is CodexRateLimitResetCredit =>
-        Boolean(credit),
-      )
+  const credits = Array.isArray(root.credits!)
+    ? root.credits
+        .map(parseResetCredit)
+        .filter((credit): credit is CodexRateLimitResetCredit => Boolean(credit))
     : [];
   return { availableCount, credits, raw: payload };
 }
@@ -121,18 +121,18 @@ function parseCodexRateLimitResetCreditsSummary(
   value: BoundaryValue,
 ): CodexRateLimitResetCredits | undefined {
   if (!isRecord(value)) return undefined;
-  const availableCount = integerValue(value["available_count"]!);
+  const availableCount = integerValue(value.available_count);
   return availableCount === undefined ? undefined : { availableCount, credits: [], raw: value };
 }
 
 function parseWindow(value: BoundaryValue): CodexUsageWindow | undefined {
   if (!isRecord(value)) return undefined;
-  const usedPercent = numberValue(value["used_percent"]!);
-  const limitWindowSeconds = numberValue(value["limit_window_seconds"]!);
+  const usedPercent = numberValue(value.used_percent);
+  const limitWindowSeconds = numberValue(value.limit_window_seconds);
   const windowMinutes =
-    numberValue(value["window_minutes"]!) ??
+    numberValue(value.window_minutes) ??
     (limitWindowSeconds === undefined ? undefined : Math.ceil(limitWindowSeconds / 60));
-  const resetsAt = numberValue(value["resets_at"]!) ?? numberValue(value["reset_at"]!);
+  const resetsAt = numberValue(value.resets_at) ?? numberValue(value.reset_at);
   return usedPercent === undefined && windowMinutes === undefined && resetsAt === undefined
     ? undefined
     : { usedPercent, windowMinutes, resetsAt };
@@ -145,8 +145,8 @@ interface ParsedRateLimit {
 
 function parseRateLimit(value: BoundaryValue): ParsedRateLimit {
   if (!isRecord(value)) return {} satisfies ParsedRateLimit;
-  const primary = parseWindow(value["primary_window"]!) ?? parseWindow(value["primary"]!);
-  const secondary = parseWindow(value["secondary_window"]!) ?? parseWindow(value["secondary"]!);
+  const primary = parseWindow(value.primary_window) ?? parseWindow(value.primary);
+  const secondary = parseWindow(value.secondary_window) ?? parseWindow(value.secondary);
   if (primary?.windowMinutes === WEEKLY_WINDOW_MINUTES && !secondary) {
     return { secondary: primary } satisfies ParsedRateLimit;
   }
@@ -157,7 +157,7 @@ export function parseCodexUsagePayload(payload: BoundaryValue): CodexUsageSnapsh
   const root = isRecord(payload) ? payload : {};
   const limits: CodexUsageLimit[] = [];
   const addLimit = (limitId: string, limitName: string | undefined, source: BoundaryValue) => {
-    const rateLimit = isRecord(source) && "rate_limit" in source ? source["rate_limit"]! : source;
+    const rateLimit = isRecord(source) && "rate_limit" in source ? source.rate_limit! : source;
     const parsed = parseRateLimit(rateLimit);
     limits.push({
       limitId,
@@ -166,21 +166,21 @@ export function parseCodexUsagePayload(payload: BoundaryValue): CodexUsageSnapsh
       ...conditionalProperties(Boolean(parsed.secondary), { secondary: parsed.secondary }),
     });
   };
-  addLimit("codex", undefined, root["rate_limit"]!);
-  if (Array.isArray(root["additional_rate_limits"]!)) {
-    for (const item of root["additional_rate_limits"]!) {
+  addLimit("codex", undefined, root.rate_limit);
+  if (isBoundaryArray(root.additional_rate_limits)) {
+    for (const item of root.additional_rate_limits) {
       if (!isRecord(item)) continue;
       addLimit(
-        stringValue(item["metered_feature"]!) ?? "additional",
-        stringValue(item["limit_name"]!),
+        stringValue(item.metered_feature) ?? "additional",
+        stringValue(item.limit_name),
         item,
       );
     }
   }
   return {
-    planType: stringValue(root["plan_type"]!),
+    planType: stringValue(root.plan_type),
     limits,
-    resetCredits: parseCodexRateLimitResetCreditsSummary(root["rate_limit_reset_credits"]!),
+    resetCredits: parseCodexRateLimitResetCreditsSummary(root.rate_limit_reset_credits),
     raw: payload,
   };
 }
@@ -188,7 +188,7 @@ export function parseCodexUsagePayload(payload: BoundaryValue): CodexUsageSnapsh
 export function codexWeeklyUsageLeft(snapshot: CodexUsageSnapshot): number | undefined {
   const limit = snapshot.limits.find(({ limitId }) => limitId === "codex");
   const weekly = [limit?.primary, limit?.secondary].find(
-    ({ windowMinutes } = {}) => windowMinutes === WEEKLY_WINDOW_MINUTES,
+    (window) => window?.windowMinutes === WEEKLY_WINDOW_MINUTES,
   );
   if (weekly?.usedPercent === undefined) return undefined;
   return 100 - Math.max(0, Math.min(100, weekly.usedPercent));
@@ -198,7 +198,7 @@ export function parseCodexRateLimitResetConsumePayload(
   payload: BoundaryValue,
 ): CodexRateLimitResetConsumeResult {
   const root = isRecord(payload) ? payload : {};
-  const code = stringValue(root["code"]!);
+  const code = stringValue(root.code);
   const outcome: CodexRateLimitResetConsumeOutcome =
     code === "reset" ||
     code === "already_redeemed" ||
@@ -206,5 +206,5 @@ export function parseCodexRateLimitResetConsumePayload(
     code === "no_credit"
       ? code
       : "unknown";
-  return { outcome, windowsReset: integerValue(root["windows_reset"]!), raw: payload };
+  return { outcome, windowsReset: integerValue(root.windows_reset), raw: payload };
 }

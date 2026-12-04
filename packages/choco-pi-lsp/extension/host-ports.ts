@@ -1,5 +1,7 @@
 import type { RuntimeValue } from "../tools/runtime-values.ts";
-import { isRuntimeUndefined } from "../tools/runtime-values.ts";
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeFunction, isRuntimeUndefined } from "../tools/runtime-values.ts";
+import { readObjectProperty } from "../clients/runtime-guards.ts";
 import { logExtension } from "../clients/extension-log.ts";
 import { recordDegradation } from "../clients/degradation-ledger.ts";
 import { assertInstallAllowed, readProjectTrustFromContext } from "../clients/project-trust.ts";
@@ -9,21 +11,25 @@ import {
   suppressesUserNotify,
   supportsTuiWidget,
 } from "../clients/extension-mode.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createDefaultHostPorts, type HostPorts } from "../clients/host-ports.ts";
-import { getStableSessionId } from "./shared.ts";
+import { getStableSessionId, settleAsync } from "./shared.ts";
 
 export interface CreateHostPortsOptions {
-  getContext: () => RuntimeValue;
+  getContext: () => ExtensionContext | undefined;
   getProjectRoot?: () => string | undefined;
   getRenderInvalidator?: () => (() => void) | undefined;
 }
 
+function lookupHostTool(pi: ExtensionAPI, name: string): RuntimeValue | void {
+  const getTool = readObjectProperty(pi, "getTool");
+  return isRuntimeFunction(getTool) ? getTool.call(pi, name) : undefined;
+}
+
 export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOptions): HostPorts {
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  const context = () => options.getContext() as any;
+  const context = () => options.getContext();
   const currentMode = () => readExtensionMode(context());
-  const emit = <TPayload>(channel: string, payload: TPayload): void => {
+  const emit = (channel: string, payload: HostValue): void => {
     const bus = pi.events;
     bus?.emit?.call(bus, channel, payload);
   };
@@ -55,15 +61,17 @@ export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOption
     },
     log: {
       extension: logExtension,
-      debug: (message, metadata) =>
-        logExtension({ subsystem: "host", level: "debug", message, metadata }),
-      sink: (subsystem) => (entry) =>
+      debug: (message, metadata) => {
+        logExtension({ subsystem: "host", level: "debug", message, metadata });
+      },
+      sink: (subsystem) => (entry) => {
         logExtension({
           subsystem,
           level: "debug",
           message: "host sink entry",
           metadata: { entry },
-        }),
+        });
+      },
     },
     emit: { bus: emit },
     status: { set: (name, value) => context()?.ui?.setStatus?.(name, value) },
@@ -73,9 +81,7 @@ export function createHostPorts(pi: ExtensionAPI, options: CreateHostPortsOption
     workspace: { cwd: () => context()?.cwd, projectRoot: () => options.getProjectRoot?.() },
     flags: { get: (name) => pi.getFlag(name) },
     tools: {
-      has: async (name) =>
-        // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-        !isRuntimeUndefined((pi as { getTool?: (tool: string) => RuntimeValue }).getTool?.(name)),
+      has: (name) => settleAsync(() => !isRuntimeUndefined(lookupHostTool(pi, name))),
       getActive: () => activeTools.getActiveTools?.() ?? [],
       setActive: (names) => activeTools.setActiveTools?.(names),
     },

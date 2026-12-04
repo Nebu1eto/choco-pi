@@ -77,32 +77,73 @@ function imageExtensionForMimeType(mimeType: string): string {
   }
 }
 
+type ImageContentBlock = Extract<CodeModeContentBlock, { type: "image" }>;
+
+interface OrderedResponseContent {
+  readonly ordered: OrderedContentItem[];
+  readonly textSegments: string[];
+  readonly images: ImageContentBlock[];
+}
+
+class ImageBudget {
+  omitted = 0;
+  private count = 0;
+  private chars = 0;
+
+  admit(image: ImageContentBlock): boolean {
+    if (
+      this.count >= MAX_OUTPUT_IMAGE_COUNT ||
+      this.chars + image.data.length > MAX_OUTPUT_IMAGE_CHARS
+    ) {
+      this.omitted += 1;
+      return false;
+    }
+    this.count += 1;
+    this.chars += image.data.length;
+    return true;
+  }
+}
+
+function omittedImagesNotice(omittedImages: number): CodeModeContentBlock | undefined {
+  if (omittedImages <= 0) return undefined;
+  return {
+    type: "text",
+    text: `[${omittedImages} code-mode image${omittedImages === 1 ? "" : "s"} omitted]`,
+  };
+}
+
+function resolveOutputTokens(requested: number | undefined): number {
+  return Math.min(
+    MAX_CODE_MODE_OUTPUT_TOKENS,
+    Math.max(1, requested ?? DEFAULT_CODE_MODE_OUTPUT_TOKENS),
+  );
+}
+
+function buildToolDetails(
+  response: RuntimeResponse,
+  scriptError: string | undefined,
+): CodeModeToolDetails {
+  const details: CodeModeToolDetails = {
+    codeMode: true,
+    cellId: response.cellId,
+    status: response.kind,
+  };
+  if (response.traces) details.traces = response.traces;
+  if (response.droppedTraceCount) details.droppedTraceCount = response.droppedTraceCount;
+  if (response.notebookMemory) details.notebookMemory = response.notebookMemory;
+  if (scriptError) details.scriptError = scriptError;
+  return details;
+}
+
 export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: number) {
   const scriptError = response.kind === "result" ? response.errorText : undefined;
-  const status = scriptError
-    ? `Script error: ${scriptError}`
-    : response.kind === "yielded"
-      ? `Still running (exec cell "${response.cellId}"). Use wait once near expected completion; avoid short polling`
-      : response.kind === "terminated"
-        ? "Script terminated"
-        : "Script completed";
-  let imageChars = 0;
-  let imageCount = 0;
-  let omittedImages = 0;
+  const status = formatStatusHeader(response, scriptError);
+  const budget = new ImageBudget();
   const output = response.contentItems
     .map((item) => {
       const content = toPiContent(item);
       if (content?.type !== "image") return content;
-      if (
-        imageCount >= MAX_OUTPUT_IMAGE_COUNT ||
-        imageChars + content.data.length > MAX_OUTPUT_IMAGE_CHARS
-      ) {
-        omittedImages += 1;
-        return undefined;
-      }
-      imageCount += 1;
-      imageChars += content.data.length;
-      return content;
+      return budget.admit(content) ? content : undefined;
     })
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
   output.unshift(
@@ -114,86 +155,52 @@ export function toCodeModeToolResult(response: RuntimeResponse, maxTokens?: numb
   if (response.notebookMemory) {
     output.unshift({ type: "text", text: formatNotebookMemory(response.notebookMemory) });
   }
-  if (omittedImages > 0)
-    output.push({
-      type: "text",
-      text: `[${omittedImages} code-mode image${omittedImages === 1 ? "" : "s"} omitted]`,
-    });
-  const outputTokens = Math.min(
-    MAX_CODE_MODE_OUTPUT_TOKENS,
-    Math.max(1, maxTokens ?? response.maxOutputTokens ?? DEFAULT_CODE_MODE_OUTPUT_TOKENS),
-  );
-  const details: CodeModeToolDetails = {
-    codeMode: true,
-    cellId: response.cellId,
-    status: response.kind,
-  };
-  if (response.traces) details.traces = response.traces;
-  if (response.droppedTraceCount) details.droppedTraceCount = response.droppedTraceCount;
-  if (response.notebookMemory) details.notebookMemory = response.notebookMemory;
-  if (scriptError) details.scriptError = scriptError;
+  const notice = omittedImagesNotice(budget.omitted);
+  if (notice) output.push(notice);
+  const outputTokens = resolveOutputTokens(maxTokens ?? response.maxOutputTokens);
   const result: CodeModeToolResult = {
     content: [
       { type: "text" as const, text: status },
       ...truncateTextContent(output, outputTokens * 4),
     ],
-    details,
+    details: buildToolDetails(response, scriptError),
   };
   if (response.usage) result.usage = response.usage;
   return result;
 }
 
-/**
- * Formats a Code Mode runtime response, asynchronously saving every emitted image to disk
- * and spilling over-budget text to a temp file while preserving head and tail excerpts.
- */
-export async function formatRuntimeResponseWithArtifacts(
-  response: RuntimeResponse,
-  options?: FormatRuntimeResponseArtifactsOptions,
-): Promise<AgentToolResult<CodeModeToolDetails>> {
-  const scriptError = response.kind === "result" ? response.errorText : undefined;
-  const status = formatStatusHeader(response, scriptError);
-  const baseDir = options?.artifactDir || process.env["PI_SCRATCH_DIR"] || tmpdir();
-  const ordered: OrderedContentItem[] = [];
-  const textSegments: string[] = [];
-  if (response.notebookMemory) {
-    const memoryText = formatNotebookMemory(response.notebookMemory);
-    ordered.push({ kind: "text", text: memoryText });
-    textSegments.push(memoryText);
-  }
-  for (const guidance of runningExecSessionGuidance(response.traces ?? [])) {
-    ordered.push({ kind: "text", text: guidance });
-    textSegments.push(guidance);
-  }
-  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+function nonEmptyText(value: string | undefined): string | undefined {
+  return value === "" ? undefined : value;
+}
+
+function orderResponseContent(response: RuntimeResponse): OrderedResponseContent {
+  const content: OrderedResponseContent = { ordered: [], textSegments: [], images: [] };
+  const pushText = (text: string) => {
+    content.ordered.push({ kind: "text", text });
+    content.textSegments.push(text);
+  };
+  if (response.notebookMemory) pushText(formatNotebookMemory(response.notebookMemory));
+  for (const guidance of runningExecSessionGuidance(response.traces ?? [])) pushText(guidance);
   for (const item of response.contentItems) {
-    const content = toPiContent(item);
-    if (!content) continue;
-    if (content.type === "text") {
-      ordered.push({ kind: "text", text: content.text });
-      textSegments.push(content.text);
-    } else {
-      const imageIndex = images.length;
-      images.push(content);
-      ordered.push({ kind: "image", image: content, imageIndex });
+    const piContent = toPiContent(item);
+    if (!piContent) continue;
+    if (piContent.type === "text") {
+      pushText(piContent.text);
+      continue;
     }
+    content.ordered.push({ kind: "image", image: piContent, imageIndex: content.images.length });
+    content.images.push(piContent);
   }
-  const outputTokens = Math.min(
-    MAX_CODE_MODE_OUTPUT_TOKENS,
-    Math.max(1, options?.maxTokens ?? response.maxOutputTokens ?? DEFAULT_CODE_MODE_OUTPUT_TOKENS),
-  );
-  const [truncated, imageNotes] = await Promise.all([
-    truncateTextWithSpill(
-      textSegments,
-      outputTokens * CHARS_PER_TOKEN,
-      join(baseDir, "choco-pi-codemode-output"),
-    ),
-    saveImageNotes(images, join(baseDir, "choco-pi-codemode-images")),
-  ]);
+  return content;
+}
+
+function assembleBodyBlocks(
+  ordered: readonly OrderedContentItem[],
+  truncated: TruncatedTextResult,
+  imageNotes: readonly string[],
+): CodeModeContentBlock[] {
   const bodyBlocks: CodeModeContentBlock[] = [];
-  let imageChars = 0;
-  let imageCount = 0;
-  let omittedImages = 0;
+  const budget = new ImageBudget();
   let emittedTruncatedText = false;
   for (const entry of ordered) {
     if (entry.kind === "text") {
@@ -207,32 +214,37 @@ export async function formatRuntimeResponseWithArtifacts(
     }
     const note = imageNotes[entry.imageIndex];
     if (note) bodyBlocks.push({ type: "text", text: note });
-    if (
-      imageCount < MAX_OUTPUT_IMAGE_COUNT &&
-      imageChars + entry.image.data.length <= MAX_OUTPUT_IMAGE_CHARS
-    ) {
-      imageCount += 1;
-      imageChars += entry.image.data.length;
-      bodyBlocks.push(entry.image);
-    } else {
-      omittedImages += 1;
-    }
+    if (budget.admit(entry.image)) bodyBlocks.push(entry.image);
   }
-  if (omittedImages > 0) {
-    bodyBlocks.push({
-      type: "text",
-      text: `[${omittedImages} code-mode image${omittedImages === 1 ? "" : "s"} omitted]`,
-    });
-  }
-  const details: CodeModeToolDetails = {
-    codeMode: true,
-    cellId: response.cellId,
-    status: response.kind,
-  };
-  if (response.traces) details.traces = response.traces;
-  if (response.droppedTraceCount) details.droppedTraceCount = response.droppedTraceCount;
-  if (response.notebookMemory) details.notebookMemory = response.notebookMemory;
-  if (scriptError) details.scriptError = scriptError;
+  const notice = omittedImagesNotice(budget.omitted);
+  if (notice) bodyBlocks.push(notice);
+  return bodyBlocks;
+}
+
+/**
+ * Formats a Code Mode runtime response, asynchronously saving every emitted image to disk
+ * and spilling over-budget text to a temp file while preserving head and tail excerpts.
+ */
+export async function formatRuntimeResponseWithArtifacts(
+  response: RuntimeResponse,
+  options?: FormatRuntimeResponseArtifactsOptions,
+): Promise<AgentToolResult<CodeModeToolDetails>> {
+  const scriptError = response.kind === "result" ? response.errorText : undefined;
+  const status = formatStatusHeader(response, scriptError);
+  const baseDir =
+    nonEmptyText(options?.artifactDir) ?? nonEmptyText(process.env.PI_SCRATCH_DIR) ?? tmpdir();
+  const { ordered, textSegments, images } = orderResponseContent(response);
+  const outputTokens = resolveOutputTokens(options?.maxTokens ?? response.maxOutputTokens);
+  const [truncated, imageNotes] = await Promise.all([
+    truncateTextWithSpill(
+      textSegments,
+      outputTokens * CHARS_PER_TOKEN,
+      join(baseDir, "choco-pi-codemode-output"),
+    ),
+    saveImageNotes(images, join(baseDir, "choco-pi-codemode-images")),
+  ]);
+  const bodyBlocks = assembleBodyBlocks(ordered, truncated, imageNotes);
+  const details = buildToolDetails(response, scriptError);
   if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
   const content: CodeModeContentBlock[] = [{ type: "text", text: status }, ...bodyBlocks];
   const result: AgentToolResult<CodeModeToolDetails> = { content, details };
@@ -323,7 +335,7 @@ async function saveImageNotes(
       return `[Image (${image.mimeType}, ${bytes.length} bytes) could not be saved: ${message}]`;
     }
   };
-  return await Promise.all(
+  return Promise.all(
     images.map((image) => {
       const cacheKey = `${image.mimeType}\0${image.data}`;
       let pending = savedNotes.get(cacheKey);
@@ -338,13 +350,13 @@ async function saveImageNotes(
 
 export function formatNotebookMemory(memory: NotebookMemoryUsage): string {
   const ratio = memory.heapLimitBytes > 0 ? memory.heapUsedBytes / memory.heapLimitBytes : 0;
-  const pressure =
-    ratio >= 0.9
-      ? " · CRITICAL: finish essential work and release unneeded notebook state"
-      : ratio >= 0.8
-        ? " · WARNING: release unneeded notebook state"
-        : "";
-  return `Notebook memory: heap ${formatBinaryBytes(memory.heapUsedBytes)} / ${formatBinaryBytes(memory.heapLimitBytes)} · RSS ${formatBinaryBytes(memory.rssBytes)}${pressure}`;
+  return `Notebook memory: heap ${formatBinaryBytes(memory.heapUsedBytes)} / ${formatBinaryBytes(memory.heapLimitBytes)} · RSS ${formatBinaryBytes(memory.rssBytes)}${memoryPressureNote(ratio)}`;
+}
+
+function memoryPressureNote(ratio: number): string {
+  if (ratio >= 0.9) return " · CRITICAL: finish essential work and release unneeded notebook state";
+  if (ratio >= 0.8) return " · WARNING: release unneeded notebook state";
+  return "";
 }
 
 function formatBinaryBytes(bytes: number): string {
@@ -389,7 +401,7 @@ function toPiContent(
   if (item.type === "input_text" && isStringValue(item.text))
     return { type: "text", text: item.text };
   if (item.type === "input_image" && isStringValue(item.image_url)) {
-    const match = item.image_url.match(/^data:([^;,]+);base64,(.+)$/s);
+    const match = /^data:([^;,]+);base64,(.+)$/s.exec(item.image_url);
     if (match) return { type: "image", mimeType: match[1]!, data: match[2]! };
   }
   return undefined;

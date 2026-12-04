@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -24,7 +25,7 @@ test("a resume issued during a running manual compaction waits for it, then prom
   };
   const host = await createHost({
     extensions: [slowCompaction],
-    respond: async () => reply("RESUMED-ANSWER"),
+    respond: () => Promise.resolve(reply("RESUMED-ANSWER")),
   });
   try {
     const compaction = host.session.compact();

@@ -1,4 +1,4 @@
-import { finite } from "./runtime-guards.ts";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { bool, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -61,8 +61,8 @@ export function appendToWorklog(
   try {
     fs.mkdirSync(path.dirname(worklogPath), { recursive: true });
     const timestamp = new Date().toISOString();
-    const model = identity?.model?.trim() || undefined;
-    const provider = identity?.provider?.trim() || undefined;
+    const model = (identity?.model?.trim() ?? "") || undefined;
+    const provider = (identity?.provider?.trim() ?? "") || undefined;
     const lines =
       diagnostics
         .map((d) => {
@@ -96,7 +96,7 @@ export function readWorklog(cwd: string): WorklogEntry[] {
       .filter(Boolean)
       .flatMap((line) => {
         try {
-          const parsed = JSON.parse(line);
+          const parsed: LspBoundaryValue = JSON.parse(line);
           return isWorklogEntry(parsed) ? [parsed] : [];
         } catch {
           return [];

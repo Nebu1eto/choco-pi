@@ -39,7 +39,13 @@ import {
   type FigmaNodeSearchResult,
 } from "./figma-search.ts";
 import { buildFigmaTokenMap } from "./figma-tokens.ts";
-import { asFigmaRecord, type FigmaRecord, type FigmaValue } from "./figma-values.ts";
+import {
+  asFigmaRecord,
+  figmaString,
+  isStringValue,
+  type FigmaRecord,
+  type FigmaValue,
+} from "./figma-values.ts";
 
 export interface FigmaClientOptions {
   baseUrl?: string;
@@ -68,15 +74,6 @@ export interface RenderNodesResult extends FigmaRecord {
   savedFiles: Array<{ nodeId: string; path: string }>;
 }
 
-interface RenderImagesResponse extends FigmaRecord {
-  images?: Record<string, string | null>;
-  err?: string;
-}
-
-interface ImageFillsResponse extends FigmaRecord {
-  meta?: { images?: Record<string, string> };
-}
-
 export interface ExtractAssetsOptions {
   depth?: number;
   assetTypes?: FigmaAssetType[];
@@ -94,10 +91,86 @@ export interface ComponentHintsOptions extends FigmaImplementationContextOptions
 }
 
 const DEFAULT_ASSET_TYPES = ["svgIcons", "nodeRenders", "imageFills"] as const;
-const figmaCache = createTtlCache<unknown>({
+const figmaCache = createTtlCache<FigmaValue>({
   defaultTtlMs: 5 * 60 * 1000,
   maxEntries: 100,
 });
+
+interface RenderedImageUrls {
+  [nodeId: string]: string | null;
+}
+
+interface ImageFillUrls {
+  [imageRef: string]: string;
+}
+
+function renderedImageUrls(value: FigmaValue): RenderedImageUrls {
+  const urls: RenderedImageUrls = {};
+  for (const [nodeId, url] of Object.entries(asFigmaRecord(value))) {
+    if (url === null || isStringValue(url)) urls[nodeId] = url;
+  }
+  return urls;
+}
+
+function imageFillUrls(value: FigmaValue): ImageFillUrls {
+  const urls: ImageFillUrls = {};
+  for (const [imageRef, url] of Object.entries(asFigmaRecord(value))) {
+    if (isStringValue(url)) urls[imageRef] = url;
+  }
+  return urls;
+}
+
+type RenderableAssetCandidate = FigmaAssetCandidate & { nodeId: string };
+type ImageFillAssetCandidate = FigmaAssetCandidate & { imageRef: string };
+
+interface AssetTarget {
+  cwd: string;
+  outputDir: string;
+}
+
+function renderableCandidates(
+  assets: FigmaAssetCandidate[],
+  kind: "svgIcon" | "nodeRender",
+): RenderableAssetCandidate[] {
+  return assets.filter(
+    (asset): asset is RenderableAssetCandidate => asset.kind === kind && Boolean(asset.nodeId),
+  );
+}
+
+function imageFillCandidates(assets: FigmaAssetCandidate[]): ImageFillAssetCandidate[] {
+  return assets.filter(
+    (asset): asset is ImageFillAssetCandidate =>
+      asset.kind === "imageFill" && Boolean(asset.imageRef),
+  );
+}
+
+function imageFillExtension(url: string): "webp" | "jpg" | "png" {
+  if (url.includes(".webp")) return "webp";
+  if (url.includes(".jpg") || url.includes(".jpeg")) return "jpg";
+  return "png";
+}
+
+function extractAssetsMetadata(
+  collected: ReturnType<typeof collectAssetCandidates>["metadata"],
+  manifest: FigmaAssetManifestEntry[],
+): FigmaExtractAssetsResult["metadata"] {
+  const unresolvedFills = manifest.filter(
+    (entry) => entry.kind === "imageFill" && !entry.url,
+  ).length;
+  return {
+    truncated: collected.truncated,
+    truncatedReasons: [
+      ...collected.truncatedReasons,
+      ...(unresolvedFills
+        ? [`${unresolvedFills} image fill(s) could not be resolved to downloadable URLs.`]
+        : []),
+    ],
+    nextSteps: [
+      ...collected.nextSteps,
+      "Use manifest node_path values to map downloaded files back to source Figma layers.",
+    ],
+  };
+}
 
 export class FigmaClient {
   private readonly http: HttpClient;
@@ -160,10 +233,10 @@ export class FigmaClient {
     return components.filter((component) => {
       const record = asFigmaRecord(component);
       return (
-        String(record.name ?? "")
+        figmaString(record.name ?? "")
           .toLowerCase()
           .includes(needle) ||
-        String(record.description ?? "")
+        figmaString(record.description ?? "")
           .toLowerCase()
           .includes(needle)
       );
@@ -327,12 +400,14 @@ export class FigmaClient {
     const ids = normalizeNodeIds(nodeIds).join(",");
     const format = options.format ?? "png";
     const scale = options.scale ?? 2;
-    const response = await this.get<RenderImagesResponse>(
-      `/v1/images/${fileKey}?ids=${encodeURIComponent(ids)}&format=${format}&scale=${scale}`,
+    const response = asFigmaRecord(
+      await this.get(
+        `/v1/images/${fileKey}?ids=${encodeURIComponent(ids)}&format=${format}&scale=${scale}`,
+      ),
     );
-    if (response.err) throw new Error(response.err);
+    if (response.err) throw new Error(figmaString(response.err));
 
-    const images = response.images ?? {};
+    const images = renderedImageUrls(response.images);
     const savedFiles: Array<{ nodeId: string; path: string }> = [];
     if (options.download ?? true) {
       const outputDir = await resolveOutputDir(options.cwd, options.outputDir);
@@ -351,11 +426,63 @@ export class FigmaClient {
     return { images, savedFiles };
   }
 
-  getImageFills(fileKey: string): Promise<Record<string, string>> {
-    return this.cached(`imageFills:${fileKey}`, async () => {
-      const response = await this.get<ImageFillsResponse>(`/v1/files/${fileKey}/images`);
-      return response.meta?.images ?? {};
+  async getImageFills(fileKey: string): Promise<Record<string, string>> {
+    const images = await this.cached(`imageFills:${fileKey}`, async () => {
+      const response = await this.get(`/v1/files/${fileKey}/images`);
+      return asFigmaRecord(asFigmaRecord(response).meta).images ?? {};
     });
+    return imageFillUrls(images);
+  }
+
+  private async renderedManifestEntries(
+    fileKey: string,
+    candidates: RenderableAssetCandidate[],
+    format: "svg" | "png",
+    target: AssetTarget,
+  ): Promise<FigmaAssetManifestEntry[]> {
+    if (!candidates.length) return [];
+    const rendered = await this.renderNodes(
+      fileKey,
+      candidates.map((asset) => asset.nodeId),
+      { cwd: target.cwd, outputDir: target.outputDir, format, download: true },
+    );
+    const entries: FigmaAssetManifestEntry[] = [];
+    for (const candidate of candidates) {
+      const file = rendered.savedFiles.find((saved) => saved.nodeId === candidate.nodeId);
+      const url = rendered.images[candidate.nodeId];
+      entries.push(
+        file
+          ? await manifestEntryFromFile(candidate, file.path, url, format)
+          : manifestEntryFromUrl(candidate, url, format),
+      );
+    }
+    return entries;
+  }
+
+  private async imageFillManifestEntries(
+    fileKey: string,
+    candidates: ImageFillAssetCandidate[],
+    outputDir: string,
+  ): Promise<FigmaAssetManifestEntry[]> {
+    if (!candidates.length) return [];
+    const images = await this.getImageFills(fileKey);
+    const entries: FigmaAssetManifestEntry[] = [];
+    for (const candidate of candidates) {
+      const url = images[candidate.imageRef];
+      if (!url) {
+        entries.push(manifestEntryFromUrl(candidate, null, "unknown"));
+        continue;
+      }
+      const bytes = await this.http.download(url);
+      const extension = imageFillExtension(url);
+      const outputPath = resolve(
+        outputDir,
+        `${safeFilename(candidate.suggestedName.replace(/\.[^.]+$/, ""))}-${safeFilename(candidate.imageRef).slice(0, 12)}.${extension}`,
+      );
+      await writeFile(outputPath, Buffer.from(bytes));
+      entries.push(await manifestEntryFromFile(candidate, outputPath, url, extension));
+    }
+    return entries;
   }
 
   async extractAssets(
@@ -372,105 +499,31 @@ export class FigmaClient {
     });
     const outputDir = await resolveOutputDir(options.cwd, options.outputDir);
     await mkdir(outputDir, { recursive: true });
-    const manifest: FigmaAssetManifestEntry[] = [];
-
-    const svgCandidates = collected.assets.filter(
-      (asset): asset is FigmaAssetCandidate & { nodeId: string } =>
-        asset.kind === "svgIcon" && Boolean(asset.nodeId),
-    );
-    if (svgCandidates.length) {
-      const rendered = await this.renderNodes(
+    const target: AssetTarget = { cwd: options.cwd, outputDir };
+    const manifest: FigmaAssetManifestEntry[] = [
+      ...(await this.renderedManifestEntries(
         fileKey,
-        svgCandidates.map((asset) => asset.nodeId),
-        { cwd: options.cwd, outputDir, format: "svg", download: true },
-      );
-      for (const candidate of svgCandidates) {
-        const file = rendered.savedFiles.find((saved) => saved.nodeId === candidate.nodeId);
-        manifest.push(
-          file
-            ? await manifestEntryFromFile(
-                candidate,
-                file.path,
-                rendered.images[candidate.nodeId],
-                "svg",
-              )
-            : manifestEntryFromUrl(candidate, rendered.images[candidate.nodeId], "svg"),
-        );
-      }
-    }
-
-    const renderCandidates = collected.assets.filter(
-      (asset): asset is FigmaAssetCandidate & { nodeId: string } =>
-        asset.kind === "nodeRender" && Boolean(asset.nodeId),
-    );
-    if (renderCandidates.length) {
-      const rendered = await this.renderNodes(
+        renderableCandidates(collected.assets, "svgIcon"),
+        "svg",
+        target,
+      )),
+      ...(await this.renderedManifestEntries(
         fileKey,
-        renderCandidates.map((asset) => asset.nodeId),
-        { cwd: options.cwd, outputDir, format: "png", download: true },
-      );
-      for (const candidate of renderCandidates) {
-        const file = rendered.savedFiles.find((saved) => saved.nodeId === candidate.nodeId);
-        manifest.push(
-          file
-            ? await manifestEntryFromFile(
-                candidate,
-                file.path,
-                rendered.images[candidate.nodeId],
-                "png",
-              )
-            : manifestEntryFromUrl(candidate, rendered.images[candidate.nodeId], "png"),
-        );
-      }
-    }
-
-    const imageFillCandidates = collected.assets.filter(
-      (asset): asset is FigmaAssetCandidate & { imageRef: string } =>
-        asset.kind === "imageFill" && Boolean(asset.imageRef),
-    );
-    if (imageFillCandidates.length) {
-      const images = await this.getImageFills(fileKey);
-      for (const candidate of imageFillCandidates) {
-        const url = images[candidate.imageRef];
-        if (!url) {
-          manifest.push(manifestEntryFromUrl(candidate, null, "unknown"));
-          continue;
-        }
-        const bytes = await this.http.download(url);
-        const extension = url.includes(".webp")
-          ? "webp"
-          : url.includes(".jpg") || url.includes(".jpeg")
-            ? "jpg"
-            : "png";
-        const outputPath = resolve(
-          outputDir,
-          `${safeFilename(candidate.suggestedName.replace(/\.[^.]+$/, ""))}-${safeFilename(candidate.imageRef).slice(0, 12)}.${extension}`,
-        );
-        await writeFile(outputPath, Buffer.from(bytes));
-        manifest.push(await manifestEntryFromFile(candidate, outputPath, url, extension));
-      }
-    }
-
-    const unresolvedFills = manifest.filter(
-      (entry) => entry.kind === "imageFill" && !entry.url,
-    ).length;
+        renderableCandidates(collected.assets, "nodeRender"),
+        "png",
+        target,
+      )),
+      ...(await this.imageFillManifestEntries(
+        fileKey,
+        imageFillCandidates(collected.assets),
+        outputDir,
+      )),
+    ];
     return {
       nodeId: normalizeNodeId(nodeId),
       assetTypes,
       assets: manifest,
-      metadata: {
-        truncated: collected.metadata.truncated,
-        truncatedReasons: [
-          ...collected.metadata.truncatedReasons,
-          ...(unresolvedFills
-            ? [`${unresolvedFills} image fill(s) could not be resolved to downloadable URLs.`]
-            : []),
-        ],
-        nextSteps: [
-          ...collected.metadata.nextSteps,
-          "Use manifest node_path values to map downloaded files back to source Figma layers.",
-        ],
-      },
+      metadata: extractAssetsMetadata(collected.metadata, manifest),
     };
   }
 
@@ -517,8 +570,8 @@ export class FigmaClient {
     );
   }
 
-  private get<T = FigmaValue>(path: string): Promise<T> {
-    return this.limiter.schedule(() => this.http.get<T>(path));
+  private get(path: string): Promise<FigmaValue> {
+    return this.limiter.schedule(() => this.http.get(path));
   }
 
   private async getTargetDesignContext(fileKey: string, nodeId: string): Promise<FigmaValue> {
@@ -582,9 +635,8 @@ export class FigmaClient {
     return asRecord(file).document;
   }
 
-  private cached<T>(key: string, load: () => Promise<T>): Promise<T> {
-    // SAFETY: each cache key is private to one load function, so a stored value has the same T produced by that function.
-    return figmaCache.getOrSet(key, load) as Promise<T>;
+  private cached(key: string, load: () => Promise<FigmaValue>): Promise<FigmaValue> {
+    return figmaCache.getOrSet(key, load);
   }
 }
 

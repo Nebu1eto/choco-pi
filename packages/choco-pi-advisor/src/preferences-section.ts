@@ -1,4 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { Input, type SettingItem } from "@earendil-works/pi-tui";
 import { modelPickerSubmenu } from "../../choco-pi-ui/extensions/zentui/model-picker.ts";
 import { EFFORTS, type AdvisorSettings, writeGlobalAdvisorSettings } from "./settings.ts";
@@ -156,7 +158,9 @@ export function buildAdvisorPreferencesSection(
             input.onSubmit = (value) => {
               if (definition.apply(value)) done(value);
             };
-            input.onEscape = () => done();
+            input.onEscape = () => {
+              done();
+            };
             return input;
           };
         }
@@ -172,10 +176,11 @@ export function buildAdvisorPreferencesSection(
       const previous = { ...settings };
       settings = { ...settings, ...partial };
       Object.assign(options.settings, partial);
-      writeQueue = writeQueue
-        .then(() => writeGlobalAdvisorSettings(agentDir, partial))
-        .catch((error) => {
-          writeError = `Could not save advisor settings: ${error instanceof Error ? error.message : String(error)}`;
+      writeQueue = writeQueue.then(async () => {
+        try {
+          await writeGlobalAdvisorSettings(agentDir, partial);
+        } catch (error) {
+          writeError = `Could not save advisor settings: ${errorMessage(error)}`;
           if (partial.enabled !== undefined && settings.enabled === partial.enabled)
             settings.enabled = options.settings.enabled = previous.enabled;
           if (partial.model !== undefined && settings.model === partial.model)
@@ -186,7 +191,8 @@ export function buildAdvisorPreferencesSection(
             settings.maxUses = options.settings.maxUses = previous.maxUses;
           if ((!options.isActive || options.isActive()) && options.ctx?.hasUI)
             surfaceAdvisorWriteError(options.ctx);
-        });
+        }
+      });
       return { kind: "rebuild" };
     },
   };
@@ -197,8 +203,7 @@ export function registerAdvisorPreferencesProvider(
   settingsByCwd: Map<string, AdvisorSettings>,
   isActive: () => boolean,
 ): (() => void) | undefined {
-  const registered = () =>
-    Object.getOwnPropertyDescriptor(globalThis, ADVISOR_PREFERENCES_PROVIDER_SYMBOL)?.value;
+  const registered = () => readGlobalSlot(ADVISOR_PREFERENCES_PROVIDER_SYMBOL);
   if (registered() !== undefined) return undefined;
   const provider: AdvisorPreferencesProvider = {
     buildSections: (ctx) => {

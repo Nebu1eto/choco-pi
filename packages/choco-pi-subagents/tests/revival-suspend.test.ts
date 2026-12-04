@@ -34,7 +34,9 @@ const LIMIT = "Codex usage limit reached (plus plan). Resets in ~60m.";
 
 async function setup(t: TestContext): Promise<UsageLimitEnv> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   return env;
 }
 
@@ -85,14 +87,21 @@ function heldCorroboration(t: TestContext, env: UsageLimitEnv) {
     classification: { kind: "quota", confidence: "structured", resetAt: Date.now() + 3_600_000 },
   });
   const installed = installPolicy(state, env.owner);
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const gate = deferred<undefined>();
   installed.policy.corroborate = async (classification) => {
     state.corroborations++;
     await gate.promise;
     return { ready: false, classification };
   };
-  return { state, release: () => gate.resolve(undefined) };
+  return {
+    state,
+    release: () => {
+      gate.resolve(undefined);
+    },
+  };
 }
 
 function afterSuspend(entries: SubagentJournalData[], id: string): SubagentJournalData[] {
@@ -212,7 +221,9 @@ test("suspend of a parked record journals waiting_for_reset with its steers", as
     }),
     env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const { manager, runs, completions, usageEvents } = managed(t);
   const entries = journal(manager, env.owner);
 
@@ -255,7 +266,9 @@ test("a queued post-reset continuation is suspended as a usage wait", async (t) 
     }),
     env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const { manager, runs, resumes } = managed(t, { maxConcurrent: 1 });
   const entries = journal(manager, env.owner);
 

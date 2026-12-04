@@ -1,6 +1,9 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { readFile } from "node:fs/promises";
 
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
+import { hasRuntimeType, isRecord, isRuntimeArray, type RuntimeRecord } from "../parsing.ts";
 import { detectConfirmationRequired } from "./confirmation.ts";
 import { validateUpstreamErrorCode } from "./categories.ts";
 import type { AgentBrowserBatchResult, AgentBrowserEnvelope } from "./contracts.ts";
@@ -9,10 +12,10 @@ import { stringifyUnknown } from "./text.ts";
 function hasStructuredBatchStepFailure<Value>(
   data: Value,
 ): data is Value & AgentBrowserBatchResult[] {
-  return Array.isArray(data) && data.some((item) => isRecord(item) && item.success === false);
+  return isRuntimeArray(data) && data.some((item) => isRecord(item) && item.success === false);
 }
 
-function isAgentBrowserEnvelope<Value>(value: Value): value is Value & AgentBrowserEnvelope {
+export function isAgentBrowserEnvelope<Value>(value: Value): value is Value & AgentBrowserEnvelope {
   return isRecord(value) && hasRuntimeType(value.success, "boolean");
 }
 
@@ -32,14 +35,14 @@ async function readEnvelopeSource(options: {
   }
 }
 
-function extractEnvelopeErrorText<Value>(error: Value): string | undefined {
+function extractEnvelopeErrorText(error: RuntimeValue): string | undefined {
   if (hasRuntimeType(error, "string")) {
     return error.trim() || undefined;
   }
   if (hasRuntimeType(error, "number") || hasRuntimeType(error, "boolean")) {
     return String(error);
   }
-  if (Array.isArray(error)) {
+  if (isRuntimeArray(error)) {
     const parts = error
       .map((item) => extractEnvelopeErrorText(item) ?? stringifyUnknown(item))
       .filter((item) => item.length > 0);
@@ -60,7 +63,7 @@ function extractEnvelopeErrorText<Value>(error: Value): string | undefined {
 
 const UPSTREAM_ERROR_CODE_MAX_DEPTH = 3;
 
-function findUpstreamErrorCode<Value>(error: Value, depth: number): string | undefined {
+function findUpstreamErrorCode(error: RuntimeValue, depth: number): string | undefined {
   if (!isRecord(error) || depth > UPSTREAM_ERROR_CODE_MAX_DEPTH) return undefined;
   const direct = hasRuntimeType(error.code, "string")
     ? validateUpstreamErrorCode(error.code)
@@ -76,10 +79,10 @@ function findUpstreamErrorCode<Value>(error: Value, depth: number): string | und
 export function extractUpstreamErrorCode(
   envelope: AgentBrowserEnvelope | undefined,
 ): string | undefined {
-  if (!envelope || envelope.success !== false) return undefined;
+  if (envelope?.success !== false) return undefined;
   const top = findUpstreamErrorCode(envelope.error, 0);
   if (top) return top;
-  if (!Array.isArray(envelope.data)) return undefined;
+  if (!isRuntimeArray(envelope.data)) return undefined;
   for (const step of envelope.data) {
     if (isRecord(step) && step.success === false) {
       const nested = findUpstreamErrorCode(step.error, 0);
@@ -89,12 +92,56 @@ export function extractUpstreamErrorCode(
   return undefined;
 }
 
+type EnvelopeParseResult = { envelope?: AgentBrowserEnvelope; parseError?: string };
+
+function getPluginEnvelope(parsed: RuntimeRecord<RuntimeValue>): AgentBrowserEnvelope | undefined {
+  const keys = Object.keys(parsed);
+  if (keys.length !== 1) return undefined;
+  if (keys[0] === "plugins" && Array.isArray(parsed.plugins)) {
+    return { success: true, data: { plugins: parsed.plugins } };
+  }
+  if (keys[0] === "plugin" && isRecord(parsed.plugin) && !Array.isArray(parsed.plugin)) {
+    return { success: true, data: { plugin: parsed.plugin } };
+  }
+  return undefined;
+}
+
+function liftTopLevelEnvelopeData(parsed: AgentBrowserEnvelope): AgentBrowserEnvelope {
+  if (Object.hasOwn(parsed, "data")) return parsed;
+  const { success, error, ...topLevelData } = parsed;
+  return Object.keys(topLevelData).length > 0 ? { error, success, data: topLevelData } : parsed;
+}
+
+function interpretEnvelopeJson(parsed: RuntimeValue): EnvelopeParseResult {
+  if (isRuntimeArray(parsed)) {
+    return {
+      envelope: {
+        success: parsed.every((item) => !isRecord(item) || item.success !== false),
+        data: parsed,
+      },
+    };
+  }
+  if (!isRecord(parsed)) {
+    return { parseError: "agent-browser returned JSON, but it was not an object envelope." };
+  }
+  const pluginEnvelope = getPluginEnvelope(parsed);
+  if (pluginEnvelope) return { envelope: pluginEnvelope };
+  if (!("success" in parsed)) {
+    return {
+      parseError: "agent-browser returned an invalid JSON envelope: missing boolean success field.",
+    };
+  }
+  if (!isAgentBrowserEnvelope(parsed)) {
+    return {
+      parseError: "agent-browser returned an invalid JSON envelope: success field must be boolean.",
+    };
+  }
+  return { envelope: liftTopLevelEnvelopeData(parsed) };
+}
+
 export async function parseAgentBrowserEnvelope(
   options: string | { stdout: string; stdoutPath?: string },
-): Promise<{
-  envelope?: AgentBrowserEnvelope;
-  parseError?: string;
-}> {
+): Promise<EnvelopeParseResult> {
   let stdout: string;
   try {
     stdout = hasRuntimeType(options, "string") ? options : await readEnvelopeSource(options);
@@ -108,49 +155,7 @@ export async function parseAgentBrowserEnvelope(
   }
 
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (Array.isArray(parsed)) {
-      return {
-        envelope: {
-          success: parsed.every((item) => !isRecord(item) || item.success !== false),
-          data: parsed,
-        },
-      };
-    }
-    if (!isRecord(parsed)) {
-      return { parseError: "agent-browser returned JSON, but it was not an object envelope." };
-    }
-    const keys = Object.keys(parsed);
-    if (keys.length === 1 && keys[0] === "plugins" && Array.isArray(parsed.plugins)) {
-      return { envelope: { success: true, data: { plugins: parsed.plugins } } };
-    }
-    if (
-      keys.length === 1 &&
-      keys[0] === "plugin" &&
-      isRecord(parsed.plugin) &&
-      !Array.isArray(parsed.plugin)
-    ) {
-      return { envelope: { success: true, data: { plugin: parsed.plugin } } };
-    }
-    if (!("success" in parsed)) {
-      return {
-        parseError:
-          "agent-browser returned an invalid JSON envelope: missing boolean success field.",
-      };
-    }
-    if (!isAgentBrowserEnvelope(parsed)) {
-      return {
-        parseError:
-          "agent-browser returned an invalid JSON envelope: success field must be boolean.",
-      };
-    }
-    if (!Object.hasOwn(parsed, "data")) {
-      const { success, error, ...topLevelData } = parsed;
-      if (Object.keys(topLevelData).length > 0) {
-        return { envelope: { error, success, data: topLevelData } };
-      }
-    }
-    return { envelope: parsed };
+    return interpretEnvelopeJson(parseJsonValue(trimmed));
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { parseError: `agent-browser returned invalid JSON: ${message}` };
@@ -238,7 +243,7 @@ function maybeAppendStaleRefHint(message: string, args?: string[]): string {
   ].join("\n");
 }
 
-export function getAgentBrowserErrorText(options: {
+interface AgentBrowserErrorTextOptions {
   aborted: boolean;
   command?: string;
   effectiveArgs?: string[];
@@ -252,38 +257,35 @@ export function getAgentBrowserErrorText(options: {
   timedOut?: boolean;
   timeoutMs?: number;
   wrapperRecoveryHint?: string;
-}): string | undefined {
-  const {
-    aborted,
-    envelope,
-    exitCode,
-    parseError,
-    plainTextInspection,
-    spawnError,
-    stderr,
-    timedOut,
-  } = options;
-  if (plainTextInspection) return undefined;
-  if (timedOut) return buildWatchdogTimeoutMessage(options);
-  if (aborted) return "agent-browser was aborted.";
-  if (spawnError) return spawnError.message;
-  if (parseError) return parseError;
-  if (envelope?.success === false) {
-    if (
-      (hasStructuredBatchStepFailure(envelope.data) || detectConfirmationRequired(envelope.data)) &&
-      envelope.error === undefined
-    ) {
-      return undefined;
-    }
-    const envelopeErrorText = extractEnvelopeErrorText(envelope.error);
-    if (envelopeErrorText && isUpstreamIpcReadTimeoutMessage(envelopeErrorText)) {
-      return buildUpstreamIpcReadTimeoutMessage();
-    }
-    const fallback = envelopeErrorText ?? (stderr.trim() || buildFailureFallback(options));
-    return maybeAppendStaleRefHint(fallback, options.staleRefArgs ?? options.effectiveArgs);
+}
+
+function getEnvelopeFailureText(
+  options: AgentBrowserErrorTextOptions,
+  envelope: AgentBrowserEnvelope,
+): string | undefined {
+  const reportsStructuredFailure =
+    hasStructuredBatchStepFailure(envelope.data) || detectConfirmationRequired(envelope.data);
+  if (reportsStructuredFailure && envelope.error === undefined) return undefined;
+  const envelopeErrorText = extractEnvelopeErrorText(envelope.error);
+  if (envelopeErrorText && isUpstreamIpcReadTimeoutMessage(envelopeErrorText)) {
+    return buildUpstreamIpcReadTimeoutMessage();
   }
-  if (exitCode !== 0) {
-    return stderr.trim() || buildExitCodeFallback(options);
+  const fallback = envelopeErrorText ?? (options.stderr.trim() || buildFailureFallback(options));
+  return maybeAppendStaleRefHint(fallback, options.staleRefArgs ?? options.effectiveArgs);
+}
+
+export function getAgentBrowserErrorText(
+  options: AgentBrowserErrorTextOptions,
+): string | undefined {
+  const { envelope } = options;
+  if (options.plainTextInspection) return undefined;
+  if (options.timedOut) return buildWatchdogTimeoutMessage(options);
+  if (options.aborted) return "agent-browser was aborted.";
+  if (options.spawnError) return options.spawnError.message;
+  if (options.parseError) return options.parseError;
+  if (envelope?.success === false) return getEnvelopeFailureText(options, envelope);
+  if (options.exitCode !== 0) {
+    return options.stderr.trim() || buildExitCodeFallback(options);
   }
   return undefined;
 }

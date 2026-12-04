@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-
+import {
+  readTopLevelAgentSetting,
+  writeTopLevelAgentSetting,
+} from "@choco-pi/shared/agent-settings";
 import { compile, oneOf } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 
-import { type JsonRecord, type JsonValue, isJsonRecord } from "../background/contract.ts";
+import type { JsonValue } from "../background/contract.ts";
 
 export const ANTHROPIC_COMPACTION_MODE_KEY = "compactionAnthropic";
 
@@ -21,35 +21,6 @@ export type OpaqueHistoryMode = Static<typeof OpaqueHistoryModeSchema>;
 const isOpaqueHistoryMode = compile(OpaqueHistoryModeSchema).check;
 export const DEFAULT_OPAQUE_HISTORY_MODE: OpaqueHistoryMode = "preserve";
 
-type SettingsObject = JsonRecord;
-
-function settingsPath(agentDir: string): string {
-  return join(agentDir, "settings.json");
-}
-
-function isMissingFile<T>(error: T): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-async function readText(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if (isMissingFile(error)) return undefined;
-    throw error;
-  }
-}
-
-function parseObject(text: string): SettingsObject | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  return isJsonRecord(parsed) ? parsed : undefined;
-}
-
 export function parseAnthropicCompactionMode(
   value: JsonValue | undefined,
 ): AnthropicCompactionMode {
@@ -60,14 +31,7 @@ export async function readTopLevelSetting(
   agentDir: string,
   key: string,
 ): Promise<JsonValue | undefined> {
-  let text: string | undefined;
-  try {
-    text = await readText(settingsPath(agentDir));
-  } catch {
-    return undefined;
-  }
-  if (text === undefined) return undefined;
-  return parseObject(text)?.[key];
+  return readTopLevelAgentSetting(agentDir, key);
 }
 
 export async function readAnthropicCompactionMode(
@@ -111,26 +75,7 @@ export async function writeTopLevelSetting(
   key: string,
   value: JsonValue,
 ): Promise<void> {
-  const path = settingsPath(agentDir);
-  const text = await readText(path);
-  const current = text === undefined ? {} : parseObject(text);
-  if (current === undefined) {
-    throw new Error(`${path} is not a JSON object; it was not changed`);
-  }
-  const next: SettingsObject = { ...current, [key]: value };
-  const fileMode = text === undefined ? 0o600 : (await stat(path)).mode & 0o777;
-  const directory = dirname(path);
-  await mkdir(directory, { recursive: true });
-  const temporary = join(directory, `.settings-${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, {
-      flag: "wx",
-      mode: fileMode,
-    });
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await writeTopLevelAgentSetting(agentDir, key, value);
 }
 
 export class AnthropicServerSideSession {

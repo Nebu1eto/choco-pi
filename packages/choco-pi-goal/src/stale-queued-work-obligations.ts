@@ -201,6 +201,17 @@ function consumeObligationAt(
   return obligation ?? null;
 }
 
+function recordGoalBearingConsumption(
+  result: ConsumptionResult,
+  consumed: AgentEndObligation,
+  remainingGoalIds: Set<string>,
+): void {
+  recordConsumedObligation(result, consumed);
+  for (const goalId of consumed.goalIds) {
+    remainingGoalIds.delete(goalId);
+  }
+}
+
 function consumeGoalBearingTerminal(
   obligations: AgentEndObligation[],
   matchedGoalIds: readonly string[],
@@ -211,7 +222,7 @@ function consumeGoalBearingTerminal(
 
   for (const phase of phaseOrder) {
     for (let index = 0; index < obligations.length;) {
-      const obligation = obligations[index]!;
+      const obligation = obligations[index];
       if (
         obligation.phase !== phase ||
         remainingGoalIds.size === 0 ||
@@ -222,12 +233,7 @@ function consumeGoalBearingTerminal(
       }
 
       const consumed = consumeObligationAt(obligations, index);
-      if (consumed) {
-        recordConsumedObligation(result, consumed);
-        for (const goalId of consumed.goalIds) {
-          remainingGoalIds.delete(goalId);
-        }
-      }
+      if (consumed) recordGoalBearingConsumption(result, consumed, remainingGoalIds);
       if (remainingGoalIds.size === 0) {
         return result;
       }
@@ -247,7 +253,7 @@ function consumeAnonymousTerminal(
 
   for (const phase of phaseOrder) {
     for (let index = 0; index < obligations.length; index += 1) {
-      const obligation = obligations[index]!;
+      const obligation = obligations[index];
       const matchesAnonymous = obligation.acceptsAnonymous || phase === fallbackPhase;
       if (obligation.phase !== phase || !matchesAnonymous) {
         continue;

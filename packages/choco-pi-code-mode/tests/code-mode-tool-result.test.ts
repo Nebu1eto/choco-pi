@@ -45,18 +45,20 @@ test("formatRuntimeResponseWithArtifacts writes real PNG and JPEG files and emit
     assert.equal(imageBlocks.length, 2);
 
     const savedMatches = textBlocks
-      .map((line) => line.match(/^\[Image saved to (.+) \((image\/[^,]+), (\d+) bytes\)\]$/))
-      .filter((match): match is RegExpMatchArray => match !== null);
+      .map((line) => /^\[Image saved to (.+) \((image\/[^,]+), (\d+) bytes\)\]$/.exec(line))
+      .filter((match): match is RegExpExecArray => match !== null);
     assert.equal(savedMatches.length, 2);
 
     const pngPath = savedMatches[0]?.[1];
     const jpegPath = savedMatches[1]?.[1];
-    assert.ok(pngPath && pngPath.endsWith(".png"));
-    assert.ok(jpegPath && jpegPath.endsWith(".jpg"));
+    assert.ok(pngPath);
+    assert.ok(pngPath.endsWith(".png"));
+    assert.ok(jpegPath);
+    assert.ok(jpegPath.endsWith(".jpg"));
     assert.equal(savedMatches[0]?.[2], "image/png");
-    assert.equal(Number(savedMatches[0]?.[3]), PNG_BYTES.length);
+    assert.equal(Number(savedMatches[0][3]), PNG_BYTES.length);
     assert.equal(savedMatches[1]?.[2], "image/jpeg");
-    assert.equal(Number(savedMatches[1]?.[3]), JPEG_BYTES.length);
+    assert.equal(Number(savedMatches[1][3]), JPEG_BYTES.length);
 
     assert.deepEqual(await readFile(pngPath), PNG_BYTES);
     assert.deepEqual(await readFile(jpegPath), JPEG_BYTES);
@@ -162,26 +164,14 @@ test("formatRuntimeResponseWithArtifacts preserves alternating text and image or
     assert.deepEqual(result.content[0], { type: "text", text: "Script completed" });
     assert.deepEqual(result.content[1], { type: "text", text: "before" });
     assert.equal(result.content[2]?.type, "text");
-    assert.match(
-      result.content[2]?.type === "text" ? result.content[2].text : "",
-      /^\[Image saved to .+\.png \(image\/png, \d+ bytes\)\]$/,
-    );
+    assert.match(result.content[2].text, /^\[Image saved to .+\.png \(image\/png, \d+ bytes\)\]$/);
     assert.equal(result.content[3]?.type, "image");
-    assert.equal(
-      result.content[3]?.type === "image" ? result.content[3].mimeType : "",
-      "image/png",
-    );
+    assert.equal(result.content[3].mimeType, "image/png");
     assert.deepEqual(result.content[4], { type: "text", text: "after" });
     assert.equal(result.content[5]?.type, "text");
-    assert.match(
-      result.content[5]?.type === "text" ? result.content[5].text : "",
-      /^\[Image saved to .+\.jpg \(image\/jpeg, \d+ bytes\)\]$/,
-    );
+    assert.match(result.content[5].text, /^\[Image saved to .+\.jpg \(image\/jpeg, \d+ bytes\)\]$/);
     assert.equal(result.content[6]?.type, "image");
-    assert.equal(
-      result.content[6]?.type === "image" ? result.content[6].mimeType : "",
-      "image/jpeg",
-    );
+    assert.equal(result.content[6].mimeType, "image/jpeg");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

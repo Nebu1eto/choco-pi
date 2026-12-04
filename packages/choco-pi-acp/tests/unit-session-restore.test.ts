@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PiAcpAgent, type SessionStoreLike } from "../src/acp/agent.ts";
@@ -69,14 +70,12 @@ class FakeSessions {
   }
 
   getOrCreate(sessionId: string, params: SessionBuildParameters): RestoredSession {
-    if (!this.restoredSession) {
-      this.restoredSession = this.buildSession(sessionId, params);
-    }
+    this.restoredSession ??= this.buildSession(sessionId, params);
     return this.restoredSession;
   }
 
-  async create(): Promise<RestoredSession> {
-    throw new Error("FakeSessions.create is not used by these restore tests");
+  create(): Promise<RestoredSession> {
+    return Promise.reject(new Error("FakeSessions.create is not used by these restore tests"));
   }
 
   get(sessionId: string): RestoredSession {
@@ -107,7 +106,7 @@ class RestorableFakeProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(
+  prompt(
     message: string,
     _images: PiPromptImage[] = [],
     hooks: PiPromptHooks = {},
@@ -115,12 +114,12 @@ class RestorableFakeProcess implements PiRpcProcessLike {
     this.promptCalls.push(message);
     hooks.onResponseFrame?.();
     queueMicrotask(() => this.eventHandler?.({ type: "agent_settled" }));
-    return "started";
+    return Promise.resolve("started");
   }
 
-  async shutdown(graceMs?: number): Promise<PiRpcExit> {
+  shutdown(graceMs?: number): Promise<PiRpcExit> {
     this.shutdownCalls.push(graceMs);
-    return { code: null, signal: "SIGTERM" };
+    return Promise.resolve({ code: null, signal: "SIGTERM" });
   }
 }
 
@@ -138,9 +137,9 @@ test("PiAcpAgent: prompt auto-restores a missing session from SessionStore", asy
     sessionId,
     cwd: params.cwd,
     proc: params.proc,
-    async prompt(message: string, images: PiPromptImage[]): Promise<SessionPromptResult> {
+    prompt(message: string, images: PiPromptImage[]): Promise<SessionPromptResult> {
       promptCalls.push({ message, images });
-      return "end_turn";
+      return Promise.resolve("end_turn");
     },
     async cancel() {},
     wasCancelRequested() {
@@ -149,13 +148,13 @@ test("PiAcpAgent: prompt auto-restores a missing session from SessionStore", asy
   }));
 
   const spawner: ProcessSpawner = PiRpcProcess;
-  const originalSpawn = spawner.spawn;
-  spawner.spawn = async (params) => {
+  const originalSpawn = spawner.spawn.bind(spawner);
+  spawner.spawn = (params) => {
     spawnCalls.push(params);
-    return {
+    return Promise.resolve({
       onEvent: () => () => {},
-      prompt: async (): Promise<PiPromptDisposition> => "started",
-    };
+      prompt: (): Promise<PiPromptDisposition> => Promise.resolve("started"),
+    });
   };
 
   try {
@@ -216,11 +215,11 @@ test("PiAcpAgent: prompt transparently respawns a session after idle reaping", a
   });
 
   const spawner: ProcessSpawner = PiRpcProcess;
-  const originalSpawn = spawner.spawn;
+  const originalSpawn = spawner.spawn.bind(spawner);
   const spawnCalls: SpawnParameters[] = [];
-  spawner.spawn = async (params) => {
+  spawner.spawn = (params) => {
     spawnCalls.push(params);
-    return newProc;
+    return Promise.resolve(newProc);
   };
 
   const agent = new PiAcpAgent(asAgentConn(conn), {});
@@ -265,15 +264,13 @@ test("PiAcpAgent: prompt transparently respawns a session after idle reaping", a
   }
 });
 
-test("PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery when SessionStore misses", async () => {
-  const conn = new FakeAgentSideConnection();
-  const root = mkdtempSync(join(tmpdir(), "pi-acp-restore-fallback-"));
+type ModelCall = { provider: string; modelId: string };
+
+async function writeFallbackSessionFile(root: string): Promise<string> {
   const sessionsDir = join(root, "sessions", "--tmp--fallback-project--");
   const sessionFile = join(sessionsDir, "0000_restore_fallback.jsonl");
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-
-  mkdirSync(sessionsDir, { recursive: true });
-  writeFileSync(
+  await mkdir(sessionsDir, { recursive: true });
+  await writeFile(
     sessionFile,
     JSON.stringify({
       type: "session",
@@ -284,11 +281,51 @@ test("PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
     }) + "\n",
     "utf-8",
   );
+  return sessionFile;
+}
 
+function modelSwitchingProcess(state: PiState, setModelCalls: ModelCall[]): PiRpcProcessLike {
+  return {
+    onEvent: () => () => {},
+    prompt: (): Promise<PiPromptDisposition> => Promise.resolve("started"),
+    getAvailableModels: (): Promise<PiAvailableModels> =>
+      Promise.resolve({
+        models: [
+          { provider: "test", id: "alpha", name: "Alpha" },
+          { provider: "test", id: "beta", name: "Beta" },
+        ],
+      }),
+    getState: () => Promise.resolve(state),
+    setModel(provider: string, modelId: string) {
+      setModelCalls.push({ provider, modelId });
+      state.model = { provider, id: modelId };
+
+      return Promise.resolve();
+    },
+  };
+}
+
+function upsertRecordingStore(storeUpserts: SessionStoreEntry[]): SessionStoreLike {
+  return {
+    get() {
+      return null;
+    },
+    upsert(entry) {
+      storeUpserts.push(entry);
+    },
+    delete() {},
+  };
+}
+
+test("PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery when SessionStore misses", async () => {
+  const conn = new FakeAgentSideConnection();
+  const root = mkdtempSync(join(tmpdir(), "pi-acp-restore-fallback-"));
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const sessionFile = await writeFallbackSessionFile(root);
   process.env.PI_CODING_AGENT_DIR = root;
 
   const storeUpserts: SessionStoreEntry[] = [];
-  const setModelCalls: Array<{ provider: string; modelId: string }> = [];
+  const setModelCalls: ModelCall[] = [];
   const spawnCalls: SpawnParameters[] = [];
   const state: PiState = {
     thinkingLevel: "medium",
@@ -302,37 +339,15 @@ test("PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
   }));
 
   const spawner: ProcessSpawner = PiRpcProcess;
-  const originalSpawn = spawner.spawn;
-  spawner.spawn = async (params) => {
+  const originalSpawn = spawner.spawn.bind(spawner);
+  spawner.spawn = (params) => {
     spawnCalls.push(params);
-    return {
-      onEvent: () => () => {},
-      prompt: async (): Promise<PiPromptDisposition> => "started",
-      getAvailableModels: async (): Promise<PiAvailableModels> => ({
-        models: [
-          { provider: "test", id: "alpha", name: "Alpha" },
-          { provider: "test", id: "beta", name: "Beta" },
-        ],
-      }),
-      getState: async () => state,
-      async setModel(provider: string, modelId: string) {
-        setModelCalls.push({ provider, modelId });
-        state.model = { provider, id: modelId };
-      },
-    };
+    return Promise.resolve(modelSwitchingProcess(state, setModelCalls));
   };
 
   try {
     const agent = new PiAcpAgent(asAgentConn(conn), {});
-    const store: SessionStoreLike = {
-      get() {
-        return null;
-      },
-      upsert(entry) {
-        storeUpserts.push(entry);
-      },
-      delete() {},
-    };
+    const store = upsertRecordingStore(storeUpserts);
     Object.assign(agent, { sessions, store } satisfies AgentState<FakeSessions>);
 
     const result = await agent.setSessionConfigOption({
@@ -353,18 +368,12 @@ test("PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
       result.configOptions.find((option) => option.id === "model")?.currentValue,
       "test/beta",
     );
-    assert.deepEqual(storeUpserts, [
-      {
-        sessionId: "fallback-session",
-        cwd: "/tmp/fallback-project",
-        sessionFile,
-      },
-      {
-        sessionId: "fallback-session",
-        cwd: "/tmp/fallback-project",
-        sessionFile,
-      },
-    ]);
+    const restoredEntry = {
+      sessionId: "fallback-session",
+      cwd: "/tmp/fallback-project",
+      sessionFile,
+    };
+    assert.deepEqual(storeUpserts, [restoredEntry, restoredEntry]);
     assert.deepEqual(conn.updates, [
       {
         sessionId: "fallback-session",
@@ -386,13 +395,13 @@ test("PiAcpAgent: cancel ignores stale session IDs without spawning a restore pr
   const spawnCalls: SpawnParameters[] = [];
 
   const spawner: ProcessSpawner = PiRpcProcess;
-  const originalSpawn = spawner.spawn;
-  spawner.spawn = async (params) => {
+  const originalSpawn = spawner.spawn.bind(spawner);
+  spawner.spawn = (params) => {
     spawnCalls.push(params);
-    return {
+    return Promise.resolve({
       onEvent: () => () => {},
-      prompt: async (): Promise<PiPromptDisposition> => "started",
-    };
+      prompt: (): Promise<PiPromptDisposition> => Promise.resolve("started"),
+    });
   };
 
   try {

@@ -6,17 +6,18 @@ import { writeFileAtomic } from "../../atomic-write.ts";
 import { getProjectDataDir } from "../../file-utils.ts";
 import { logReviewGraph } from "../../review-graph-logger.ts";
 import { resolveGitIdentity } from "../git-identity.ts";
-import type {
-  ReviewGraph,
-  ReviewGraphEdge,
-  ReviewGraphNode,
-  ReviewGraphPersistCoverage,
-} from "../types.ts";
+import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import type { ReviewGraphPersistWorkerRequest } from "../persist-worker.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { removeFileOwnedGraphData } from "./file-update.ts";
-import { STAT_YIELD_EVERY, contentHashEntry, rebuildIndexes, yieldToLoop } from "./graph-state.ts";
-import { GRAPH_CHECKPOINT_FILENAME } from "./persist-load.ts";
+import { STAT_YIELD_EVERY, contentHashEntry, yieldToLoop } from "./graph-state.ts";
+import {
+  GRAPH_CHECKPOINT_FILENAME,
+  gitStampMismatch,
+  graphFromPersistedBody,
+} from "./persist-load.ts";
+import { isReviewGraphCheckpointData, type ReviewGraphCheckpointData } from "../graph-schemas.ts";
+import { isObjectRecord, type LspBoundaryValue } from "../../runtime-guards.ts";
 import {
   _checkpointGenerations,
   _checkpointWorkerRequests,
@@ -38,18 +39,6 @@ export function graphCheckpointEveryFiles(): number {
 export function graphCheckpointMinIntervalMs(): number {
   const raw = Number(process.env.CHOCO_PI_LSP_GRAPH_CHECKPOINT_MIN_INTERVAL_MS);
   return Number.isFinite(raw) && raw >= 0 ? raw : GRAPH_CHECKPOINT_MIN_INTERVAL_MS_DEFAULT;
-}
-
-interface ReviewGraphCheckpointData {
-  version: string;
-  builtAt: string;
-  inProgress: true;
-  targetFileCount: number;
-  processedFiles: Array<[string, string]>;
-  ignoredIdsHash: string;
-  nodes: Array<[string, ReviewGraphNode]>;
-  edges: ReviewGraphEdge[];
-  gitStamp?: { headCommit: string; worktreeRoot: string };
 }
 
 function reviewGraphCheckpointPath(cwd: string): string {
@@ -191,70 +180,56 @@ interface LoadedReviewGraphCheckpoint {
   targetFileCount: number;
 }
 
-function loadReviewGraphCheckpoint(cwd: string): LoadedReviewGraphCheckpoint | null {
-  const checkpointPath = reviewGraphCheckpointPath(cwd);
-  let data: ReviewGraphCheckpointData;
+type CheckpointRead =
+  | { kind: "missing" }
+  | { kind: "corrupt" }
+  | { kind: "parsed"; value: LspBoundaryValue };
+
+type CheckpointDiscardReason =
+  | "corrupt"
+  | "version_mismatch"
+  | "not_in_progress"
+  | "git_stamp_mismatch";
+
+function readCheckpointFile(checkpointPath: string): CheckpointRead {
   try {
-    if (!fs.existsSync(checkpointPath)) return null;
-    // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-    data = JSON.parse(
+    if (!fs.existsSync(checkpointPath)) return { kind: "missing" };
+    const value: LspBoundaryValue = JSON.parse(
       gunzipSync(fs.readFileSync(checkpointPath)).toString("utf-8"),
-    ) as ReviewGraphCheckpointData;
+    );
+    return { kind: "parsed", value };
   } catch {
-    logReviewGraph({ cwd, phase: "checkpoint_discarded", reason: "corrupt" });
-    deleteReviewGraphCheckpoint(cwd);
-    return null;
+    return { kind: "corrupt" };
   }
-  if (data.version !== REVIEW_GRAPH_VERSION || data.inProgress !== true) {
-    logReviewGraph({
-      cwd,
-      phase: "checkpoint_discarded",
-      reason: data.version !== REVIEW_GRAPH_VERSION ? "version_mismatch" : "not_in_progress",
-    });
-    deleteReviewGraphCheckpoint(cwd);
-    return null;
-  }
-  if (data.gitStamp) {
-    const current = resolveGitIdentity(cwd);
-    if (
-      current &&
-      (current.headCommit !== data.gitStamp.headCommit ||
-        current.worktreeRoot !== data.gitStamp.worktreeRoot)
-    ) {
-      logReviewGraph({
-        cwd,
-        phase: "checkpoint_discarded",
-        reason: "git_stamp_mismatch",
-      });
-      deleteReviewGraphCheckpoint(cwd);
-      return null;
-    }
-  }
+}
+
+function checkpointHeaderRejection(parsed: LspBoundaryValue): CheckpointDiscardReason | undefined {
+  if (!isObjectRecord(parsed)) return "corrupt";
+  if (parsed.version !== REVIEW_GRAPH_VERSION) return "version_mismatch";
+  if (!parsed.inProgress) return "not_in_progress";
+  return undefined;
+}
+
+function discardCheckpoint(cwd: string, reason: CheckpointDiscardReason): null {
+  logReviewGraph({ cwd, phase: "checkpoint_discarded", reason });
+  deleteReviewGraphCheckpoint(cwd);
+  return null;
+}
+
+function loadedCheckpoint(data: ReviewGraphCheckpointData): LoadedReviewGraphCheckpoint {
   const totalNodes = data.nodes.length;
   const totalEdges = data.edges.length;
-  const graph: ReviewGraph = {
-    version: data.version,
-    builtAt: data.builtAt,
-    nodes: new Map(data.nodes),
-    edges: data.edges,
-    edgesByFrom: new Map(),
-    edgesByTo: new Map(),
-    fileNodes: new Map(),
-    symbolNodesByFile: new Map(),
-    changedSymbolsByFile: new Map(),
-    persistCoverage: {
-      partial: true,
-      inProgress: true,
-      cap: 0,
-      totalNodes,
-      totalEdges,
-      persistedNodes: totalNodes,
-      persistedEdges: totalEdges,
-      totalFiles: data.targetFileCount,
-      persistedFiles: 0,
-    },
-  };
-  rebuildIndexes(graph);
+  const graph = graphFromPersistedBody(data, {
+    partial: true,
+    inProgress: true,
+    cap: 0,
+    totalNodes,
+    totalEdges,
+    persistedNodes: totalNodes,
+    persistedEdges: totalEdges,
+    totalFiles: data.targetFileCount,
+    persistedFiles: 0,
+  });
   if (graph.persistCoverage) {
     graph.persistCoverage.persistedFiles = countRetainedSourceFiles(
       graph,
@@ -267,6 +242,18 @@ function loadReviewGraphCheckpoint(cwd: string): LoadedReviewGraphCheckpoint | n
     ignoredIdsHash: data.ignoredIdsHash,
     targetFileCount: data.targetFileCount,
   };
+}
+
+function loadReviewGraphCheckpoint(cwd: string): LoadedReviewGraphCheckpoint | null {
+  const read = readCheckpointFile(reviewGraphCheckpointPath(cwd));
+  if (read.kind === "missing") return null;
+  if (read.kind === "corrupt") return discardCheckpoint(cwd, "corrupt");
+  const rejection = checkpointHeaderRejection(read.value);
+  if (rejection) return discardCheckpoint(cwd, rejection);
+  const data = read.value;
+  if (!isReviewGraphCheckpointData(data)) return discardCheckpoint(cwd, "corrupt");
+  if (gitStampMismatch(cwd, data.gitStamp)) return discardCheckpoint(cwd, "git_stamp_mismatch");
+  return loadedCheckpoint(data);
 }
 
 function pruneOrphanNonFileNodes(graph: ReviewGraph): void {

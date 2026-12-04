@@ -24,9 +24,7 @@ export function walkDescendantPids(rootPid: number, pairs: Array<[number, number
   const descendants: number[] = [];
   const queue = [rootPid];
   const visited = new Set<number>([rootPid]);
-  while (queue.length > 0) {
-    // SAFETY: The enclosing non-empty queue check guarantees this removal returns an element.
-    const current = queue.shift() as number;
+  for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
     for (const child of childrenByParent.get(current) ?? []) {
       if (visited.has(child)) continue;
       visited.add(child);
@@ -78,6 +76,36 @@ export function __resetWindowsCpuHistoryForTests(): void {
   windowsCpuHistory.clear();
 }
 
+interface WindowsUsageSample {
+  pid: number;
+  workingSet: number;
+  cpuMs: number;
+}
+
+function parseWindowsUsageLine(line: string): WindowsUsageSample | undefined {
+  const parts = line.split(",");
+  if (parts.length < 4) return undefined;
+  const pid = Number(parts[0]);
+  const workingSet = Number(parts[1]);
+  const kernel100ns = Number(parts[2]);
+  const user100ns = Number(parts[3]);
+  if (!Number.isFinite(pid) || pid <= 0) return undefined;
+  if (!Number.isFinite(workingSet)) return undefined;
+  return { pid, workingSet, cpuMs: Math.round(kernel100ns / 1e4) + Math.round(user100ns / 1e4) };
+}
+
+function windowsCpuPercent(
+  prev: WindowsCpuHistoryEntry | undefined,
+  cpuMs: number,
+  now: number,
+): number {
+  if (!prev) return 0;
+  const wallMs = now - prev.ts;
+  if (wallMs <= 0) return 0;
+  const cpuPercent = ((cpuMs - prev.cpuMs) / wallMs) * 100;
+  return !Number.isFinite(cpuPercent) || cpuPercent < 0 ? 0 : cpuPercent;
+}
+
 async function sampleProcessesWindows(valid: number[]): Promise<Map<number, ProcessUsage>> {
   const result = new Map<number, ProcessUsage>();
   if (valid.length === 0) return result;
@@ -103,25 +131,10 @@ async function sampleProcessesWindows(valid: number[]): Promise<Map<number, Proc
     const now = Date.now();
     const seen = new Set<number>();
     for (const line of out.split(/\r?\n/)) {
-      const parts = line.split(",");
-      if (parts.length < 4) continue;
-      const pid = Number(parts[0]);
-      const workingSet = Number(parts[1]);
-      const kernel100ns = Number(parts[2]);
-      const user100ns = Number(parts[3]);
-      if (!Number.isFinite(pid) || pid <= 0) continue;
-      if (!Number.isFinite(workingSet)) continue;
-
-      const cpuMs = Math.round(kernel100ns / 1e4) + Math.round(user100ns / 1e4);
-      const prev = windowsCpuHistory.get(pid);
-      let cpuPercent = 0;
-      if (prev) {
-        const wallMs = now - prev.ts;
-        if (wallMs > 0) {
-          cpuPercent = ((cpuMs - prev.cpuMs) / wallMs) * 100;
-          if (!Number.isFinite(cpuPercent) || cpuPercent < 0) cpuPercent = 0;
-        }
-      }
+      const sample = parseWindowsUsageLine(line);
+      if (!sample) continue;
+      const { pid, workingSet, cpuMs } = sample;
+      const cpuPercent = windowsCpuPercent(windowsCpuHistory.get(pid), cpuMs, now);
       windowsCpuHistory.set(pid, { cpuMs, ts: now });
       seen.add(pid);
       result.set(pid, { rssBytes: workingSet, cpuPercent });
@@ -141,7 +154,7 @@ export async function sampleProcesses(pids: number[]): Promise<Map<number, Proce
   if (valid.length === 0) return result;
 
   if (runningOnWindows()) {
-    return await sampleProcessesWindows(valid);
+    return sampleProcessesWindows(valid);
   }
 
   try {
@@ -207,13 +220,11 @@ export function startSpawnUsageSampler(
   pid: number | undefined,
   intervalMs = 750,
 ): StartSpawnUsageSamplerResultContract {
-  // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-  if (!Number.isFinite(pid) || (pid as number) <= 0) {
+  if (pid === undefined || !Number.isFinite(pid) || pid <= 0) {
     return { stop: () => null };
   }
 
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  const targetPid = pid as number;
+  const targetPid = pid;
   const accumulator = new UsageAccumulator();
   let stopped = false;
 

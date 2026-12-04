@@ -36,7 +36,9 @@ interface Setup {
 
 async function setup(t: TestContext, scratchOverride?: (dir: string) => Promise<string>) {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-verdict-manager-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const scratch = scratchOverride === undefined ? join(dir, "scratch") : await scratchOverride(dir);
@@ -108,7 +110,9 @@ test("background reviewer: parsed record and the line appended to the result", a
 
 test("the completion callback already sees the line and the written record", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-verdict-callback-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const runs: Deferred<RunResult>[] = [];
@@ -324,7 +328,10 @@ test("exempt launches and ungated roles are not recorded", async (t) => {
     reviewTicket: issueExemptTicket("user-mention"),
   });
   const plain = s.manager.spawn(s.env.pi, s.env.context(), "implementer", "p", background);
-  const promises = [s.manager.getRecord(exempt)?.promise, s.manager.getRecord(plain)?.promise];
+  const promises = [exempt, plain].flatMap((id) => {
+    const promise = s.manager.getRecord(id)?.promise;
+    return promise ? [promise] : [];
+  });
   s.h.runs[0].resolve({ responseText: REVIEW_TEXT, session, aborted: false, steered: false });
   s.h.runs[1].resolve({ responseText: REVIEW_TEXT, session, aborted: false, steered: false });
   await Promise.all(promises);

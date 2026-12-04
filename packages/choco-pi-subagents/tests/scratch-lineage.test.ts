@@ -10,6 +10,7 @@ import { SUBAGENT_SCRATCH_ENTRY, runAgent } from "../src/agent-runner.ts";
 import { buildAgentPrompt, buildSubagentRuntimeContext } from "../src/prompts.ts";
 import { unregisterChildSessionId } from "../src/child-context.ts";
 import type { AgentConfig } from "../src/types.ts";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { createSdkFixture } from "./sdk-fixture.ts";
 
 const SCRATCH_ENV_KEYS = ["PI_ROOT_SESSION_ID", "PI_SCRATCH_DIR", "PI_PREVIOUS_SCRATCH_DIR"];
@@ -63,14 +64,72 @@ test("the runtime context builder places the scratch line outside the static sys
   assert.doesNotMatch(buildSubagentRuntimeContext({ cwd: "/w", env }), /Scratch directory/);
 });
 
+type SdkFixture = Awaited<ReturnType<typeof createSdkFixture>>;
+
+async function verifyNestedChild(
+  fixture: SdkFixture,
+  probe: AgentConfig,
+  child: AgentSession,
+  childIds: string[],
+): Promise<void> {
+  const rootId = fixture.ctx.sessionManager.getSessionId();
+  const nestedCtx = { ...fixture.ctx, sessionManager: child.sessionManager };
+  const nested = (
+    await runAgent(nestedCtx, probe.name, "probe", {
+      pi: fixture.pi,
+      agentId: "scratchchild2",
+      signal: AbortSignal.abort(),
+    })
+  ).session;
+  const nestedId = nested.sessionManager.getSessionId();
+  childIds.push(nestedId);
+  try {
+    assert.equal(scratchRootFor(nestedId, {}), rootId);
+    assert.equal(nested.systemPrompt.includes("Scratch directory:"), false);
+  } finally {
+    nested.dispose();
+  }
+}
+
+async function verifyResumedLineage(
+  second: SdkFixture,
+  probe: AgentConfig,
+  sessionFile: string,
+  rootId: string,
+): Promise<void> {
+  const resumed = (
+    await runAgent(second.ctx, probe.name, "probe", {
+      pi: second.pi,
+      signal: AbortSignal.abort(),
+      resumeSessionFile: sessionFile,
+    })
+  ).session;
+  try {
+    const newRoot = second.ctx.sessionManager.getSessionId();
+    assert.notEqual(newRoot, rootId);
+    assert.equal(scratchRootFor(resumed.sessionManager.getSessionId(), {}), newRoot);
+    assert.equal(
+      scratchEnv(resumed.sessionManager.getSessionId(), {}).PI_PREVIOUS_SCRATCH_DIR,
+      scratchDirFor(rootId),
+    );
+    const recorded = resumed.sessionManager
+      .getEntries()
+      .filter((entry) => entry.type === "custom" && entry.customType === SUBAGENT_SCRATCH_ENTRY);
+    assert.deepEqual(
+      recorded.map((entry) => (entry.type === "custom" ? entry.data : undefined)),
+      [{ scratchDir: scratchDirFor(rootId) }, { scratchDir: scratchDirFor(newRoot) }],
+    );
+  } finally {
+    resumed.dispose();
+  }
+}
+
 test("children and nested children share the root's scratch directory and learn of a change", async () => {
   const sessionDir = await mkdtemp(join(tmpdir(), "choco-pi-scratch-lineage-"));
   const fixture = await createSdkFixture();
   const second = await createSdkFixture();
   const probe = config(sessionDir);
   registerAgents(new Map([[probe.name, probe]]));
-  const aborted = new AbortController();
-  aborted.abort();
   const rootId = fixture.ctx.sessionManager.getSessionId();
   const childIds: string[] = [];
   try {
@@ -78,7 +137,7 @@ test("children and nested children share the root's scratch directory and learn 
       await runAgent(fixture.ctx, probe.name, "probe", {
         pi: fixture.pi,
         agentId: "scratchchild1",
-        signal: aborted.signal,
+        signal: AbortSignal.abort(),
       })
     ).session;
     const childId = child.sessionManager.getSessionId();
@@ -91,23 +150,7 @@ test("children and nested children share the root's scratch directory and learn 
         PI_SCRATCH_DIR: scratchDirFor(rootId),
       });
       assert.equal(child.systemPrompt.includes("Scratch directory:"), false);
-
-      const nestedCtx = { ...fixture.ctx, sessionManager: child.sessionManager };
-      const nested = (
-        await runAgent(nestedCtx, probe.name, "probe", {
-          pi: fixture.pi,
-          agentId: "scratchchild2",
-          signal: aborted.signal,
-        })
-      ).session;
-      const nestedId = nested.sessionManager.getSessionId();
-      childIds.push(nestedId);
-      try {
-        assert.equal(scratchRootFor(nestedId, {}), rootId);
-        assert.equal(nested.systemPrompt.includes("Scratch directory:"), false);
-      } finally {
-        nested.dispose();
-      }
+      await verifyNestedChild(fixture, probe, child, childIds);
 
       child.sessionManager.appendMessage({
         role: "user",
@@ -116,33 +159,7 @@ test("children and nested children share the root's scratch directory and learn 
       });
       const sessionFile = child.sessionManager.getSessionFile();
       assert.ok(sessionFile);
-      const resumed = (
-        await runAgent(second.ctx, probe.name, "probe", {
-          pi: second.pi,
-          signal: aborted.signal,
-          resumeSessionFile: sessionFile,
-        })
-      ).session;
-      try {
-        const newRoot = second.ctx.sessionManager.getSessionId();
-        assert.notEqual(newRoot, rootId);
-        assert.equal(scratchRootFor(resumed.sessionManager.getSessionId(), {}), newRoot);
-        assert.equal(
-          scratchEnv(resumed.sessionManager.getSessionId(), {})["PI_PREVIOUS_SCRATCH_DIR"],
-          scratchDirFor(rootId),
-        );
-        const recorded = resumed.sessionManager
-          .getEntries()
-          .filter(
-            (entry) => entry.type === "custom" && entry.customType === SUBAGENT_SCRATCH_ENTRY,
-          );
-        assert.deepEqual(
-          recorded.map((entry) => (entry.type === "custom" ? entry.data : undefined)),
-          [{ scratchDir: scratchDirFor(rootId) }, { scratchDir: scratchDirFor(newRoot) }],
-        );
-      } finally {
-        resumed.dispose();
-      }
+      await verifyResumedLineage(second, probe, sessionFile, rootId);
     } finally {
       child.dispose();
     }

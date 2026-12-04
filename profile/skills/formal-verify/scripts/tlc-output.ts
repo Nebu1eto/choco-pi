@@ -59,7 +59,6 @@ const VIOLATION_CODES: ReadonlySet<number> = new Set([
 
 const START = /@!@!@STARTMSG (\d+):(\d+) @!@!@$/;
 const END = /^@!@!@ENDMSG (\d+) @!@!@$/;
-const MARKER = /@!@!@/;
 const MAX_LEVEL = 4;
 
 export type TlcMessages = {
@@ -82,7 +81,7 @@ export function readMessages(output: string): TlcMessages {
     if (start) {
       if (open) return bad(i + 1, `message ${start[1]} starts inside message ${open.code}`);
       const before = line.slice(0, start.index);
-      if (MARKER.test(before)) return bad(i + 1, "two markers on one line");
+      if (before.includes("@!@!@")) return bad(i + 1, "two markers on one line");
       if (before) parts.push({ kind: "line", text: before });
       const level = Number(start[2]);
       if (level > MAX_LEVEL) return bad(i + 1, `message ${start[1]} has unknown level ${level}`);
@@ -93,7 +92,7 @@ export function readMessages(output: string): TlcMessages {
         return bad(i + 1, `ENDMSG ${end[1]} closes message ${open.code}`);
       parts.push(open);
       open = undefined;
-    } else if (MARKER.test(line)) {
+    } else if (line.includes("@!@!@")) {
       return bad(i + 1, "unrecognised message marker");
     } else if (open) {
       open.body.push({ kind: "line", text: line });
@@ -134,30 +133,37 @@ const isWord = (c: number) =>
   isDigit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 const isLineEnd = (c: number) => c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
 
+function runEnd(s: string, from: number, accepts: (c: number) => boolean): number {
+  let j = from;
+  while (accepts(s.charCodeAt(j))) j++;
+  return j;
+}
+
+function stringTokenEnd(s: string, i: number): number {
+  for (let j = i + 1; j < s.length; j++) {
+    const d = s.charCodeAt(j);
+    if (d === 34) return j + 1;
+    if (d !== 92) continue;
+    j++;
+    if (j >= s.length || isLineEnd(s.charCodeAt(j))) return -1;
+  }
+  return -1;
+}
+
+function numberTokenEnd(s: string, i: number): number {
+  const j = runEnd(s, i + 1, isDigit);
+  return s.charCodeAt(i) === 45 && j === i + 1 ? -1 : j;
+}
+
 function tokenEnd(s: string, i: number): number {
   const c = s.charCodeAt(i);
-  if (c === 34) {
-    for (let j = i + 1; j < s.length; j++) {
-      const d = s.charCodeAt(j);
-      if (d === 34) return j + 1;
-      if (d === 92) {
-        j++;
-        if (j >= s.length || isLineEnd(s.charCodeAt(j))) return -1;
-      }
-    }
-    return -1;
-  }
+  if (c === 34) return stringTokenEnd(s, i);
   const punct = PUNCT.get(c);
   if (punct) return s.startsWith(punct, i) ? i + punct.length : -1;
   if ((c < 128 && BRACKET[c] !== 0) || c === 44) return i + 1;
-  let j = i + 1;
-  if (c === 45 || isDigit(c)) {
-    while (isDigit(s.charCodeAt(j))) j++;
-    return c === 45 && j === i + 1 ? -1 : j;
-  }
+  if (c === 45 || isDigit(c)) return numberTokenEnd(s, i);
   if (!isWord(c)) return -1;
-  while (isWord(s.charCodeAt(j))) j++;
-  return j;
+  return runEnd(s, i + 1, isWord);
 }
 
 const unreadable = (text: string, pos: number) =>
@@ -174,7 +180,9 @@ const UNESCAPED = new Map([
   ["f", "\f"],
 ]);
 
-export function parseValue(text: string): TlaValue {
+type ValueTokens = { tokens: string[]; starts: number[] };
+
+function valueTokens(text: string): ValueTokens {
   const tokens: string[] = [];
   const starts: number[] = [];
   for (let pos = 0; ;) {
@@ -186,99 +194,143 @@ export function parseValue(text: string): TlaValue {
     starts.push(pos);
     pos = end;
   }
-  let i = 0;
-  const fail = (): never => {
+  return { tokens, starts };
+}
+
+class ValueParser {
+  private readonly text: string;
+  private readonly tokens: readonly string[];
+  private readonly starts: readonly number[];
+  private i = 0;
+
+  constructor(text: string) {
+    const { tokens, starts } = valueTokens(text);
+    this.text = text;
+    this.tokens = tokens;
+    this.starts = starts;
+  }
+
+  parse(): TlaValue {
+    const out = this.value();
+    if (this.i < this.tokens.length) {
+      this.i++;
+      this.fail();
+    }
+    return out;
+  }
+
+  private fail(): never {
+    const { i, starts, text } = this;
     throw unreadable(text, i < starts.length ? (starts[Math.max(i - 1, 0)] ?? 0) : text.length);
-  };
-  const next = (): string => {
-    const token = tokens[i];
-    if (token === undefined) return fail();
-    i++;
+  }
+
+  private next(): string {
+    const token = this.tokens[this.i];
+    if (token === undefined) return this.fail();
+    this.i++;
     return token;
-  };
-  const eat = (expected: string) => {
-    if (next() !== expected) fail();
-  };
-  const items = <T>(close: string, item: () => T): T[] => {
+  }
+
+  private eat(expected: string): void {
+    if (this.next() !== expected) this.fail();
+  }
+
+  private items<T>(close: string, item: () => T): T[] {
     const out: T[] = [];
-    if (tokens[i] === close) {
-      i++;
+    if (this.tokens[this.i] === close) {
+      this.i++;
       return out;
     }
     for (;;) {
       out.push(item());
-      const t = next();
+      const t = this.next();
       if (t === close) return out;
-      if (t !== ",") fail();
+      if (t !== ",") this.fail();
     }
-  };
-  const string = (t: string): string => {
+  }
+
+  private string(t: string): string {
     let s = "";
     for (let j = 1, from = 1; ;) {
       const k = t.indexOf("\\", j);
       if (k === -1 || k >= t.length - 1) return s + t.slice(from, -1);
       const c = UNESCAPED.get(t.charAt(k + 1));
-      if (c === undefined) return fail();
+      if (c === undefined) return this.fail();
       s += t.slice(from, k) + c;
       j = from = k + 2;
     }
-  };
-  const value = (): TlaValue => {
-    const t = next();
+  }
+
+  private tuple(): TlaValue {
+    const values = this.items(">>", () => this.value());
+    const keys: TlaValue[] = [];
+    for (let k = 1; k <= values.length; k++) keys.push(k);
+    return { kind: "function", printedAs: "tuple", keys, values };
+  }
+
+  private record(): TlaValue {
+    const keys: TlaValue[] = [];
+    const values: TlaValue[] = [];
+    this.items("]", () => {
+      const name = this.next();
+      if (!NAME.test(name)) this.fail();
+      this.eat("|->");
+      keys.push(name);
+      values.push(this.value());
+    });
+    return { kind: "function", printedAs: "record", keys, values };
+  }
+
+  private pairs(): TlaValue {
+    const keys: TlaValue[] = [];
+    const values: TlaValue[] = [];
+    do {
+      keys.push(this.value());
+      this.eat(":>");
+      values.push(this.value());
+    } while (this.next() === "@@");
+    if (this.tokens[this.i - 1] !== ")") this.fail();
+    return { kind: "function", printedAs: "pairs", keys, values };
+  }
+
+  private integerOrInterval(t: string): TlaValue {
+    if (this.tokens[this.i] !== "..") return Number(t);
+    this.i++;
+    const hi = this.next();
+    if (!INT.test(hi)) this.fail();
+    return { kind: "interval", lo: Number(t), hi: Number(hi) };
+  }
+
+  private scalar(t: string): TlaValue {
+    if (t.charCodeAt(0) === 34) return this.string(t);
+    if (INT.test(t)) return this.integerOrInterval(t);
+    if (NAME.test(t)) return { kind: "model", name: t };
+    return this.fail();
+  }
+
+  private value(): TlaValue {
+    const t = this.next();
     switch (t) {
       case "TRUE":
         return true;
       case "FALSE":
         return false;
       case "{":
-        return { kind: "set", members: items("}", value) };
-      case "<<": {
-        const values = items(">>", value);
-        const keys: TlaValue[] = [];
-        for (let k = 1; k <= values.length; k++) keys.push(k);
-        return { kind: "function", printedAs: "tuple", keys, values };
-      }
-      case "[": {
-        const keys: TlaValue[] = [];
-        const values: TlaValue[] = [];
-        items("]", () => {
-          const name = next();
-          if (!NAME.test(name)) fail();
-          eat("|->");
-          keys.push(name);
-          values.push(value());
-        });
-        return { kind: "function", printedAs: "record", keys, values };
-      }
-      case "(": {
-        const keys: TlaValue[] = [];
-        const values: TlaValue[] = [];
-        do {
-          keys.push(value());
-          eat(":>");
-          values.push(value());
-        } while (next() === "@@");
-        if (tokens[i - 1] !== ")") fail();
-        return { kind: "function", printedAs: "pairs", keys, values };
-      }
+        return { kind: "set", members: this.items("}", () => this.value()) };
+      case "<<":
+        return this.tuple();
+      case "[":
+        return this.record();
+      case "(":
+        return this.pairs();
+      default:
+        return this.scalar(t);
     }
-    if (t.charCodeAt(0) === 34) return string(t);
-    if (INT.test(t)) {
-      if (tokens[i] !== "..") return Number(t);
-      i++;
-      const hi = next();
-      if (!INT.test(hi)) fail();
-      return { kind: "interval", lo: Number(t), hi: Number(hi) };
-    }
-    if (NAME.test(t)) return { kind: "model", name: t };
-    return fail();
-  };
-  const out = value();
-  if (i < tokens.length) {
-    i++;
-    fail();
   }
-  return out;
+}
+
+export function parseValue(text: string): TlaValue {
+  return new ValueParser(text).parse();
 }
 
 const STATE_LINE = /^(\w+)\s*=\s*([\s\S]*)$/;
@@ -333,20 +385,20 @@ const NAMED = new Map<number, ["invariant" | "property", RegExp]>([
   ],
 ]);
 
+function breakOf(m: TlcMessage): TlcBreak | undefined {
+  if (m.code === EC.TLC_DEADLOCK_REACHED) return { kind: "deadlock" };
+  if (m.code === EC.TLC_TEMPORAL_PROPERTY_VIOLATED) return { kind: "temporal" };
+  const named = NAMED.get(m.code);
+  if (!named) return undefined;
+  const name = named[1].exec(textOf(m))?.[1];
+  if (!name) throw new Error(`TLC message ${m.code} does not name the rule it reports`);
+  return { kind: named[0], name };
+}
+
 export function readBreak(parts: Iterable<TlcPart>): TlcBreak | undefined {
   let found: TlcBreak | undefined;
   for (const m of messagesIn(parts)) {
-    let current: TlcBreak | undefined;
-    if (m.code === EC.TLC_DEADLOCK_REACHED) current = { kind: "deadlock" };
-    else if (m.code === EC.TLC_TEMPORAL_PROPERTY_VIOLATED) current = { kind: "temporal" };
-    else {
-      const named = NAMED.get(m.code);
-      if (named) {
-        const name = named[1].exec(textOf(m))?.[1];
-        if (!name) throw new Error(`TLC message ${m.code} does not name the rule it reports`);
-        current = { kind: named[0], name };
-      }
-    }
+    const current = breakOf(m);
     if (current && found) throw new Error("TLC reported more than one violation in one run");
     found ??= current;
   }
@@ -477,35 +529,37 @@ function actionName(label: string): string {
   return name?.[1] ?? label;
 }
 
+function numberedTrace(steps: TraceStep[], loop: TraceLoop | undefined): TlcTrace {
+  steps.forEach((step, i) => {
+    if (step.index !== i + 1)
+      throw new Error(`TLC's trace numbers state ${step.index} where state ${i + 1} belongs`);
+  });
+  return { steps, loop };
+}
+
+function loopBack(m: TlcMessage, steps: readonly TraceStep[]): TraceLoop {
+  const back = /^(\d+): Back to state: <(.*)>\s*$/.exec(textOf(m).split("\n", 1)[0] ?? "");
+  if (!back?.[1] || back[2] === undefined) throw new Error("cannot read TLC's back-to-state step");
+  const toIndex = Number(back[1]);
+  if (!steps.some((step) => step.index === toIndex))
+    throw new Error(`TLC's trace loops back to state ${toIndex}, which it never printed`);
+  return { kind: "back", toIndex, action: actionName(back[2]) };
+}
+
+function printedStep(m: TlcMessage): TraceStep {
+  const header = STEP_HEADER.exec(textOf(m).split("\n", 1)[0] ?? "");
+  if (!header?.[1] || header[2] === undefined)
+    throw new Error(`cannot read the TLC trace step "${textOf(m).slice(0, 80)}"`);
+  return { index: Number(header[1]), action: actionName(header[2]), state: messageState(m) };
+}
+
 export function readTrace(parts: Iterable<TlcPart>): TlcTrace {
   const steps: TraceStep[] = [];
-  const checked = (loop: TraceLoop | undefined): TlcTrace => {
-    steps.forEach((step, i) => {
-      if (step.index !== i + 1)
-        throw new Error(`TLC's trace numbers state ${step.index} where state ${i + 1} belongs`);
-    });
-    return { steps, loop };
-  };
   for (const m of messagesIn(parts)) {
-    if (m.code === EC.TLC_STATE_PRINT3) return checked({ kind: "stuttering" });
-    if (m.code === EC.TLC_BACK_TO_STATE) {
-      const back = /^(\d+): Back to state: <(.*)>\s*$/.exec(textOf(m).split("\n", 1)[0] ?? "");
-      if (!back?.[1] || back[2] === undefined)
-        throw new Error("cannot read TLC's back-to-state step");
-      const toIndex = Number(back[1]);
-      if (!steps.some((step) => step.index === toIndex))
-        throw new Error(`TLC's trace loops back to state ${toIndex}, which it never printed`);
-      return checked({ kind: "back", toIndex, action: actionName(back[2]) });
-    }
+    if (m.code === EC.TLC_STATE_PRINT3) return numberedTrace(steps, { kind: "stuttering" });
+    if (m.code === EC.TLC_BACK_TO_STATE) return numberedTrace(steps, loopBack(m, steps));
     if (m.code === EC.TLC_STATE_PRINT2) {
-      const header = STEP_HEADER.exec(textOf(m).split("\n", 1)[0] ?? "");
-      if (!header?.[1] || header[2] === undefined)
-        throw new Error(`cannot read the TLC trace step "${textOf(m).slice(0, 80)}"`);
-      steps.push({
-        index: Number(header[1]),
-        action: actionName(header[2]),
-        state: messageState(m),
-      });
+      steps.push(printedStep(m));
     } else if (
       m.code === EC.TLC_INVARIANT_VIOLATED_INITIAL ||
       m.code === EC.TLC_PROPERTY_VIOLATED_INITIAL
@@ -513,5 +567,5 @@ export function readTrace(parts: Iterable<TlcPart>): TlcTrace {
       steps.push({ index: 1, action: "Initial predicate", state: messageState(m) });
     }
   }
-  return checked(undefined);
+  return numberedTrace(steps, undefined);
 }

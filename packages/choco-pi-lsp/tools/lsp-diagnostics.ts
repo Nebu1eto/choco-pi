@@ -1,10 +1,9 @@
-import type { ProtocolDictionary } from "./runtime-values.ts";
 import type { RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeFunction, isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
+import { isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { arr, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
 import { getProjectIgnoreMatcher, isExcludedDirName } from "../clients/file-utils.ts";
 import {
@@ -155,7 +154,7 @@ function lspUnavailableMessage(
   filePath: string,
   health: LspHealthLike | undefined,
 ): string | undefined {
-  if (!health || !String(health.health ?? "").startsWith("no_clients")) {
+  if (!health || !(health.health ?? "").startsWith("no_clients")) {
     return undefined;
   }
   const candidates = health.candidateServerIds?.length
@@ -206,12 +205,7 @@ async function mapWithConcurrency<R>(
     async (group) => {
       if (signal?.aborted) return;
       const first = group.files[0];
-      if (
-        first &&
-        lspService &&
-        !isWarmAttached() &&
-        isRuntimeFunction(lspService.ensureWarmForSweep)
-      ) {
+      if (first && lspService && !isWarmAttached() && lspService.ensureWarmForSweep) {
         await lspService.ensureWarmForSweep(first, { signal });
         if (signal?.aborted) return;
       }
@@ -268,6 +262,234 @@ async function collectFiles(
   return files;
 }
 
+type LspServiceHandle = NonNullable<ReturnType<typeof getLSPService>>;
+
+type ServerScope = "primary" | "all";
+
+type FileConfirmation = "clean" | "unconfirmed" | undefined;
+
+interface LspDiagnosticsRenderDetails {
+  mode?: string;
+  phase?: string;
+  completed?: number;
+  total?: number;
+  filePath?: string;
+  diagnostics?: unknown[];
+  totalDiagnostics?: number;
+  filesChecked?: number;
+  filesScanned?: number;
+  cleanFiles?: number;
+  unconfirmedFiles?: number;
+  timedOutFiles?: number;
+  outcomeCounts?: Record<string, number>;
+  incompleteFiles?: number;
+  unconfirmed?: boolean;
+  timedOut?: boolean;
+}
+
+function renderScope(details: LspDiagnosticsRenderDetails | undefined, target: string): string {
+  const files = details?.filesChecked ?? details?.filesScanned;
+  if (isRuntimeNumber(files) && files > 1) return ` across ${files} files`;
+  return target ? ` ${target}` : "";
+}
+
+function notConfirmedOutcomes(outcomeCounts: Record<string, number> | undefined): number {
+  if (!outcomeCounts) return 0;
+  return (
+    (outcomeCounts.inconclusive ?? 0) +
+    (outcomeCounts.unavailable ?? 0) +
+    (outcomeCounts.unsupported ?? 0) +
+    (outcomeCounts.failed ?? 0)
+  );
+}
+
+function unconfirmedFilesSummary(
+  details: LspDiagnosticsRenderDetails | undefined,
+  head: string,
+  counted: string,
+): string {
+  const timedOutFiles = details?.timedOutFiles ?? 0;
+  const suffix = timedOutFiles > 0 ? ` (${timedOutFiles} timed out)` : "";
+  return `${head}${counted} · ${details?.cleanFiles ?? 0} clean · ${details?.unconfirmedFiles ?? 0} unconfirmed${suffix}`;
+}
+
+function emptyUnconfirmedSummary(details: LspDiagnosticsRenderDetails | undefined, head: string) {
+  return details?.timedOut
+    ? `${head}timed out (result may be incomplete)`
+    : `${head}unconfirmed (server cannot confirm clean)`;
+}
+
+function confirmationCaveat(
+  details: LspDiagnosticsRenderDetails | undefined,
+  head: string,
+  counted: string,
+): string | undefined {
+  if ((details?.unconfirmedFiles ?? 0) > 0) return unconfirmedFilesSummary(details, head, counted);
+  const notConfirmed = notConfirmedOutcomes(details?.outcomeCounts);
+  if (notConfirmed > 0) return `${head}${counted} · ${notConfirmed} checks not confirmed`;
+  if ((details?.incompleteFiles ?? 0) > 0) {
+    return `${head}incomplete (${details?.incompleteFiles} files not confirmed)`;
+  }
+  return undefined;
+}
+
+function lspDiagnosticsSummary(details: LspDiagnosticsRenderDetails | undefined, scope: string) {
+  const count = details?.totalDiagnostics ?? details?.diagnostics?.length ?? 0;
+  const head = `lsp_diagnostics${scope} — `;
+  const counted = `${count} ${count === 1 ? "diagnostic" : "diagnostics"}`;
+  const caveat = confirmationCaveat(details, head, counted);
+  if (caveat) return caveat;
+  if (count === 0 && details?.unconfirmed) return emptyUnconfirmedSummary(details, head);
+  return `${head}${counted}`;
+}
+
+const renderLspDiagnosticsResult = compactRenderResult<LspDiagnosticsRenderDetails>(
+  ({ details, args, isError, text }) => {
+    const scanning = scanningSummaryLine(details, text);
+    if (scanning) return scanning;
+    if (isError) {
+      return `lsp_diagnostics — ${text.split("\n")[0] ?? "error"}`;
+    }
+    const target = baseName(details?.filePath ?? args.path) || "workspace";
+    return lspDiagnosticsSummary(details, renderScope(details, target));
+  },
+);
+
+const LspDiagnosticsParameterSchema = obj({
+  path: opt(
+    str({
+      description: "File or directory to check.",
+    }),
+  ),
+  paths: opt(
+    arr(str(), {
+      minItems: 1,
+      maxItems: MAX_BATCH_FILES,
+      description: "Explicit file batch; overrides path.",
+    }),
+  ),
+  severity: opt(
+    oneOf(["error", "warning", "information", "hint", "all"], {
+      description: "Filter by severity level (default: all)",
+    }),
+  ),
+  concurrency: opt(
+    num({
+      description: "Concurrent language-server groups; defaults to 8, maximum 16.",
+    }),
+  ),
+  wait_ms: opt(
+    num({
+      description: "Per-file wait budget in milliseconds.",
+    }),
+  ),
+  server_scope: opt(
+    oneOf(["primary", "all"], {
+      description: "Use the primary server only or all auxiliary scanners.",
+    }),
+  ),
+});
+
+type LspDiagnosticsParams = Static<typeof LspDiagnosticsParameterSchema>;
+
+const LSP_DIAGNOSTICS_PARAMETERS = hostParams(LspDiagnosticsParameterSchema);
+
+interface LspDiagnosticsRequest {
+  path?: string;
+  paths?: string[];
+  severity: string;
+  concurrency: number;
+  waitMs: number | undefined;
+  serverScope: ServerScope;
+}
+
+function readLspDiagnosticsRequest(params: LspDiagnosticsParams): LspDiagnosticsRequest {
+  const waitMs = params.wait_ms;
+  return {
+    path: params.path,
+    paths: params.paths,
+    severity: params.severity ?? "all",
+    concurrency: boundedPositiveInt(
+      params.concurrency,
+      DEFAULT_BATCH_CONCURRENCY,
+      1,
+      MAX_BATCH_CONCURRENCY,
+    ),
+    waitMs: waitMs !== undefined && waitMs >= 0 ? Math.floor(waitMs) : undefined,
+    serverScope: params.server_scope === "primary" ? "primary" : "all",
+  };
+}
+
+function lspDiagnosticsError(text: string, details: { mode?: string; filesChecked?: number } = {}) {
+  return {
+    content: [{ type: "text" as const, text }],
+    isError: true,
+    details,
+  };
+}
+
+function runRequestedBatch(
+  paths: string[],
+  cwd: string,
+  severity: string,
+  lspService: LspServiceHandle,
+  options: BatchOptions,
+) {
+  if (paths.length > MAX_BATCH_FILES) {
+    return lspDiagnosticsError(
+      `paths accepts at most ${MAX_BATCH_FILES} files; received ${paths.length}.`,
+      { mode: "batch", filesChecked: 0 },
+    );
+  }
+  const rawPaths = paths.filter(
+    (entry): entry is string => isRuntimeString(entry) && entry.trim().length > 0,
+  );
+  if (rawPaths.length !== paths.length) {
+    return lspDiagnosticsError("paths must contain non-empty file paths.", {
+      mode: "batch",
+      filesChecked: 0,
+    });
+  }
+  const absPaths = rawPaths.map((entry) =>
+    path.normalize(path.isAbsolute(entry) ? entry : path.resolve(cwd, entry)),
+  );
+  return runBatchFileDiagnostics(absPaths, severity, lspService, options);
+}
+
+async function runRequestedPath(
+  rawPath: string | undefined,
+  severity: string,
+  lspService: LspServiceHandle,
+  options: BatchOptions & { cwd: string },
+) {
+  if (!rawPath || rawPath.trim().length === 0) {
+    return lspDiagnosticsError("path or paths is required.");
+  }
+  const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(options.cwd, rawPath);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(absPath);
+  } catch {
+    return lspDiagnosticsError(`Path not found: ${absPath}`);
+  }
+  if (stat.isDirectory()) {
+    return runDirectoryDiagnostics(absPath, severity, lspService, options);
+  }
+  return runFileDiagnostics(
+    absPath,
+    severity,
+    lspService,
+    options.waitMs,
+    options.nextWriteIndex,
+    options.serverScope,
+    options.cwd,
+    options.onConfirmedNoBlockers,
+  );
+}
+
+const LSP_DISABLED_TEXT =
+  "LSP usage is currently disabled (/lsp off, --no-lsp, or lsp.enabled=false), so lsp_diagnostics did not run. Ask the user to run /lsp on to re-enable it.";
+
 export function createLspDiagnosticsTool(
   nextWriteIndex?: () => number,
   onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
@@ -278,238 +500,43 @@ export function createLspDiagnosticsTool(
     label: "Get LSP diagnostics",
     description: "Get language-server diagnostics for files or directories.",
     promptSnippet: "Check files or directories for language-server diagnostics.",
-    renderResult: compactRenderResult<{
-      mode?: string;
-      phase?: string;
-      completed?: number;
-      total?: number;
-      filePath?: string;
-      diagnostics?: unknown[];
-      totalDiagnostics?: number;
-      filesChecked?: number;
-      filesScanned?: number;
-      cleanFiles?: number;
-      unconfirmedFiles?: number;
-      timedOutFiles?: number;
-      outcomeCounts?: Record<string, number>;
-      incompleteFiles?: number;
-      unconfirmed?: boolean;
-      timedOut?: boolean;
-    }>(({ details, args, isError, text }) => {
-      const scanning = scanningSummaryLine(details, text);
-      if (scanning) return scanning;
-      if (isError) {
-        return `lsp_diagnostics — ${text.split("\n")[0] ?? "error"}`;
-      }
-      const count = details?.totalDiagnostics ?? details?.diagnostics?.length ?? 0;
-      const target = baseName(details?.filePath ?? args.path) || "workspace";
-      const files = details?.filesChecked ?? details?.filesScanned;
-      const scope =
-        isRuntimeNumber(files) && files > 1 ? ` across ${files} files` : target ? ` ${target}` : "";
-      const noun = count === 1 ? "diagnostic" : "diagnostics";
-      const unconfirmedFiles = details?.unconfirmedFiles ?? 0;
-      if (unconfirmedFiles > 0) {
-        const cleanFiles = details?.cleanFiles ?? 0;
-        const timedOutFiles = details?.timedOutFiles ?? 0;
-        const suffix = timedOutFiles > 0 ? ` (${timedOutFiles} timed out)` : "";
-        return `lsp_diagnostics${scope} — ${count} ${noun} · ${cleanFiles} clean · ${unconfirmedFiles} unconfirmed${suffix}`;
-      }
-      const outcomeCounts = details?.outcomeCounts;
-      const notConfirmed = outcomeCounts
-        ? (outcomeCounts.inconclusive ?? 0) +
-          (outcomeCounts.unavailable ?? 0) +
-          (outcomeCounts.unsupported ?? 0) +
-          (outcomeCounts.failed ?? 0)
-        : 0;
-      if (notConfirmed > 0) {
-        return `lsp_diagnostics${scope} — ${count} ${noun} · ${notConfirmed} checks not confirmed`;
-      }
-      if ((details?.incompleteFiles ?? 0) > 0) {
-        return `lsp_diagnostics${scope} — incomplete (${details?.incompleteFiles} files not confirmed)`;
-      }
-      if (count === 0 && details?.unconfirmed) {
-        return details?.timedOut
-          ? `lsp_diagnostics${scope} — timed out (result may be incomplete)`
-          : `lsp_diagnostics${scope} — unconfirmed (server cannot confirm clean)`;
-      }
-      return `lsp_diagnostics${scope} — ${count} ${noun}`;
-    }),
-    parameters: hostParams(
-      obj({
-        path: opt(
-          str({
-            description: "File or directory to check.",
-          }),
-        ),
-        paths: opt(
-          arr(str(), {
-            minItems: 1,
-            maxItems: MAX_BATCH_FILES,
-            description: "Explicit file batch; overrides path.",
-          }),
-        ),
-        severity: opt(
-          oneOf(["error", "warning", "information", "hint", "all"], {
-            description: "Filter by severity level (default: all)",
-          }),
-        ),
-        concurrency: opt(
-          num({
-            description: "Concurrent language-server groups; defaults to 8, maximum 16.",
-          }),
-        ),
-        wait_ms: opt(
-          num({
-            description: "Per-file wait budget in milliseconds.",
-          }),
-        ),
-        server_scope: opt(
-          oneOf(["primary", "all"], {
-            description: "Use the primary server only or all auxiliary scanners.",
-          }),
-        ),
-      }),
-    ),
+    renderResult: renderLspDiagnosticsResult,
+    parameters: LSP_DIAGNOSTICS_PARAMETERS,
     async execute(
       _toolCallId: string,
-      params: ProtocolDictionary,
+      params: LspDiagnosticsParams,
       _signal: AbortSignal | undefined,
       onUpdate: RuntimeValue,
       ctx: { cwd?: string; signal?: AbortSignal },
     ) {
       if (getFlag?.("no-lsp")) {
         return {
-          content: [
-            {
-              type: "text" as const,
-              text: "LSP usage is currently disabled (/lsp off, --no-lsp, or lsp.enabled=false), so lsp_diagnostics did not run. Ask the user to run /lsp on to re-enable it.",
-            },
-          ],
+          content: [{ type: "text" as const, text: LSP_DISABLED_TEXT }],
           details: { lspDisabled: true },
         };
       }
       const signal = combineAbortSignals(_signal, ctx.signal);
       const onProgress = makeProgressReporter(onUpdate, "Scanning LSP diagnostics");
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const typedParams = params as {
-        path?: string;
-        paths?: string[];
-        severity?: string;
-        concurrency?: number;
-        wait_ms?: number;
-        server_scope?: string;
-      };
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const severity = (typedParams.severity ?? "all") as string;
+      const request = readLspDiagnosticsRequest(params);
       const cwd = ctx.cwd ?? process.cwd();
-      const concurrency = boundedPositiveInt(
-        typedParams.concurrency,
-        DEFAULT_BATCH_CONCURRENCY,
-        1,
-        MAX_BATCH_CONCURRENCY,
-      );
-      const waitMs =
-        isRuntimeNumber(typedParams.wait_ms) && typedParams.wait_ms >= 0
-          ? Math.floor(typedParams.wait_ms)
-          : undefined;
-      const serverScope: "primary" | "all" =
-        typedParams.server_scope === "primary" ? "primary" : "all";
 
       const lspService = getLSPService();
-      if (!lspService) {
-        return {
-          content: [{ type: "text" as const, text: "LSP service not available." }],
-          isError: true,
-          details: {},
-        };
-      }
+      if (!lspService) return lspDiagnosticsError("LSP service not available.");
 
-      if (Array.isArray(typedParams.paths) && typedParams.paths.length > 0) {
-        if (typedParams.paths.length > MAX_BATCH_FILES) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `paths accepts at most ${MAX_BATCH_FILES} files; received ${typedParams.paths.length}.`,
-              },
-            ],
-            isError: true,
-            details: { mode: "batch", filesChecked: 0 },
-          };
-        }
-        const rawPaths = typedParams.paths.filter(
-          (entry): entry is string => isRuntimeString(entry) && entry.trim().length > 0,
-        );
-        if (rawPaths.length !== typedParams.paths.length) {
-          return {
-            content: [{ type: "text" as const, text: "paths must contain non-empty file paths." }],
-            isError: true,
-            details: { mode: "batch", filesChecked: 0 },
-          };
-        }
-        const absPaths = rawPaths.map((entry) =>
-          path.normalize(path.isAbsolute(entry) ? entry : path.resolve(cwd, entry)),
-        );
-        return runBatchFileDiagnostics(absPaths, severity, lspService, {
-          concurrency,
-          waitMs,
-          signal,
-          onProgress,
-          nextWriteIndex,
-          serverScope,
-          cwd,
-          onConfirmedNoBlockers,
-        });
-      }
-
-      const rawPath = typedParams.path;
-      if (!rawPath || rawPath.trim().length === 0) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "path or paths is required.",
-            },
-          ],
-          isError: true,
-          details: {},
-        };
-      }
-      const absPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
-
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(absPath);
-      } catch {
-        return {
-          content: [{ type: "text" as const, text: `Path not found: ${absPath}` }],
-          isError: true,
-          details: {},
-        };
-      }
-
-      if (stat.isDirectory()) {
-        return runDirectoryDiagnostics(absPath, severity, lspService, {
-          concurrency,
-          waitMs,
-          signal,
-          onProgress,
-          nextWriteIndex,
-          serverScope,
-          cwd,
-          onConfirmedNoBlockers,
-        });
-      }
-      return runFileDiagnostics(
-        absPath,
-        severity,
-        lspService,
-        waitMs,
+      const options = {
+        concurrency: request.concurrency,
+        waitMs: request.waitMs,
+        signal,
+        onProgress,
         nextWriteIndex,
-        serverScope,
+        serverScope: request.serverScope,
         cwd,
         onConfirmedNoBlockers,
-      );
+      };
+      if (Array.isArray(request.paths) && request.paths.length > 0) {
+        return runRequestedBatch(request.paths, cwd, request.severity, lspService, options);
+      }
+      return runRequestedPath(request.path, request.severity, lspService, options);
     },
   };
 }
@@ -523,78 +550,63 @@ type DiagnosticsCollectionResult = {
   binding?: DiagnosticBinding;
 };
 
-async function collectDiagnosticsForFile(
+async function collectWarmAttachedDiagnostics(
   absPath: string,
-  lspService: NonNullable<ReturnType<typeof getLSPService>>,
-  waitMs?: number,
-  serverScope: "primary" | "all" = "all",
-): Promise<DiagnosticsCollectionResult> {
-  let timedOut = false;
-  let content: string | undefined;
-  let touched: TouchFileResult | undefined;
-  let usedTouch = false;
-  try {
-    content = fs.readFileSync(absPath, "utf-8");
-    if (isWarmAttached()) {
-      const attachedBudgetMs = waitMs ?? 15_000;
-      const attached = await tryWarmAttachedDiagnostics(
-        absPath,
-        content,
-        attachedBudgetMs,
-        "sweep",
-      );
-      if (attached?.available) {
-        const scopedDiagnostics =
-          serverScope === "primary"
-            ? attached.response.diagnostics.filter(
-                (item) => item.source === primaryServerId(absPath),
-              )
-            : attached.response.diagnostics;
-        const filtered = applyAuxiliarySuppressions(scopedDiagnostics, content, {
-          fileRole: detectFileRole(absPath, content),
-        });
-        return {
-          diagnostics: filtered,
-          timedOut: false,
-          confirmedByTouch:
-            attached.response.confirmation !== undefined &&
-            primaryServerId(absPath) !== "typescript",
-          unconfirmedServerIds: attached.response.unconfirmedServerIds ?? [],
-          content,
-        };
-      }
-    }
-    // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-    const serviceWithTouch = lspService as NonNullable<ReturnType<typeof getLSPService>> & {
-      touchFile?: (
-        filePath: string,
-        content: string,
-        options: {
-          diagnostics: "document";
-          collectDiagnostics: true;
-          maxClientWaitMs?: number;
-          source: string;
-          clientScope: "all" | "primary";
-        },
-      ) => Promise<TouchFileResult | undefined>;
-    };
-    if (isRuntimeFunction(serviceWithTouch.touchFile)) {
-      usedTouch = true;
-      touched = await serviceWithTouch.touchFile(absPath, content, {
-        diagnostics: "document",
-        collectDiagnostics: true,
-        maxClientWaitMs: waitMs,
-        source: "lsp_diagnostics",
-        clientScope: serverScope,
-      });
-      timedOut = touched?.inconclusive === true;
-    } else {
-      await lspService.openFile(absPath, content, {
-        preserveDiagnostics: false,
-      });
-    }
-  } catch {}
+  content: string,
+  waitMs: number | undefined,
+  serverScope: ServerScope,
+): Promise<DiagnosticsCollectionResult | undefined> {
+  if (!isWarmAttached()) return undefined;
+  const attached = await tryWarmAttachedDiagnostics(absPath, content, waitMs ?? 15_000, "sweep");
+  if (!attached?.available) return undefined;
+  const scopedDiagnostics =
+    serverScope === "primary"
+      ? attached.response.diagnostics.filter((item) => item.source === primaryServerId(absPath))
+      : attached.response.diagnostics;
+  const filtered = applyAuxiliarySuppressions(scopedDiagnostics, content, {
+    fileRole: detectFileRole(absPath, content),
+  });
+  return {
+    diagnostics: filtered,
+    timedOut: false,
+    confirmedByTouch:
+      attached.response.confirmation !== undefined && primaryServerId(absPath) !== "typescript",
+    unconfirmedServerIds: attached.response.unconfirmedServerIds ?? [],
+    content,
+  };
+}
 
+interface FileProbe {
+  content?: string;
+  touched?: TouchFileResult;
+  usedTouch: boolean;
+}
+
+async function touchFileForDiagnostics(
+  probe: FileProbe,
+  absPath: string,
+  content: string,
+  lspService: LspServiceHandle,
+  waitMs: number | undefined,
+  serverScope: ServerScope,
+): Promise<void> {
+  probe.usedTouch = true;
+  probe.touched = await lspService.touchFile(absPath, content, {
+    diagnostics: "document",
+    collectDiagnostics: true,
+    maxClientWaitMs: waitMs,
+    source: "lsp_diagnostics",
+    clientScope: serverScope,
+  });
+}
+
+async function settleFileProbe(
+  probe: FileProbe,
+  absPath: string,
+  lspService: LspServiceHandle,
+  waitMs: number | undefined,
+): Promise<DiagnosticsCollectionResult> {
+  const { content, touched, usedTouch } = probe;
   const diagnostics =
     usedTouch && touched !== undefined
       ? touched.diags
@@ -605,16 +617,31 @@ async function collectDiagnosticsForFile(
           fileRole: detectFileRole(absPath, content),
         })
       : diagnostics;
-  const binding = usedTouch ? touched?.binding : undefined;
-  const confirmedByTouch = usedTouch && touchCompletedConfirmationPolicy(touched);
   return {
     diagnostics: filtered,
-    timedOut,
-    confirmedByTouch,
+    timedOut: touched?.inconclusive === true,
+    confirmedByTouch: usedTouch && touchCompletedConfirmationPolicy(touched),
     unconfirmedServerIds: usedTouch ? touchCoverageGap(touched) : [],
     content,
-    binding,
+    binding: usedTouch ? touched?.binding : undefined,
   };
+}
+
+async function collectDiagnosticsForFile(
+  absPath: string,
+  lspService: LspServiceHandle,
+  waitMs?: number,
+  serverScope: ServerScope = "all",
+): Promise<DiagnosticsCollectionResult> {
+  const probe: FileProbe = { usedTouch: false };
+  try {
+    const content = await fs.promises.readFile(absPath, "utf-8");
+    probe.content = content;
+    const attached = await collectWarmAttachedDiagnostics(absPath, content, waitMs, serverScope);
+    if (attached) return attached;
+    await touchFileForDiagnostics(probe, absPath, content, lspService, waitMs, serverScope);
+  } catch {}
+  return settleFileProbe(probe, absPath, lspService, waitMs);
 }
 
 function diagnosticsToFileDiags(file: string, diagnostics: LSPDiagnostic[]): FileDiag[] {
@@ -685,10 +712,7 @@ function coveredSourcesForCheck(
   let servers: Array<{ id: string; role?: string }> = [];
   try {
     // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-    servers = (getServersForFileWithConfig(file) ?? []) as Array<{
-      id: string;
-      role?: string;
-    }>;
+    servers = getServersForFileWithConfig(file) ?? [];
   } catch {
     return [];
   }
@@ -748,256 +772,299 @@ function reconcileWidgetFromLspResult(
   }
 }
 
-async function collectFileDiagnosticResult(
-  file: string,
-  severity: string,
-  lspService: NonNullable<ReturnType<typeof getLSPService>>,
-  waitMs?: number,
-  nextWriteIndex?: () => number,
-  serverScope: "primary" | "all" = "all",
-  cacheCtx?: WorkspaceDiagnosticsCacheContext,
-  scopeKey?: string,
-  cwd: string = process.cwd(),
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
-): Promise<FileDiagnosticResult> {
-  const writeIndex = nextWriteIndex?.();
-  let stat: ReturnType<typeof fs.statSync>;
-  try {
-    stat = fs.statSync(file);
-    if (!stat.isFile()) {
-      return { file, diagnostics: [], error: `${file}: not a file` };
-    }
-  } catch {
-    return { file, diagnostics: [], error: `${file}: path not found` };
-  }
+interface FileCheck {
+  file: string;
+  severity: string;
+  lspService: LspServiceHandle;
+  serverScope: ServerScope;
+  cwd: string;
+  writeIndex: number | undefined;
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void;
+}
 
-  if (cacheCtx && scopeKey !== undefined) {
-    const cached = cacheCtx.lookup(file, scopeKey);
-    if (cached && cached.binding.boundToCurrentDisk !== false) {
-      const confirmation: "clean" | undefined =
-        cached.diagnostics.length === 0 ? "clean" : undefined;
-      const cachedDiags = await demoteInferredForFile(file, cached.diagnostics, cwd, lspService);
-      const filteredDiags = applySeverityFilter(cachedDiags, severity);
-      reconcileWidgetFromLspResult(
-        file,
-        cachedDiags,
-        confirmation,
-        writeIndex,
-        cwd,
-        undefined,
-        false,
-        cached.scannedAt,
-      );
-      return {
-        file,
-        diagnostics: diagnosticsToFileDiags(file, filteredDiags),
-        confirmation,
-        primaryServerId: primaryServerId(file),
-      };
-    }
-  }
+interface ConfirmedFileDiagnostics {
+  effectiveRawDiags: LSPDiagnostic[];
+  confirmation: FileConfirmation;
+  boundMismatch: boolean;
+  coverageGapOnly: boolean;
+}
 
-  const {
-    diagnostics: rawDiags,
-    timedOut,
-    confirmedByTouch,
-    unconfirmedServerIds,
-    content: collectedContent,
-    binding,
-  } = await collectDiagnosticsForFile(file, lspService, waitMs, serverScope);
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const health = lspService.getDiagnosticsHealth?.(file) as LspHealthLike | undefined;
-  let effectiveRawDiags = rawDiags;
-  let confirmation: "clean" | "unconfirmed" | undefined;
-  if (timedOut) {
-    if (applySeverityFilter(rawDiags, severity).length === 0) {
-      confirmation = "unconfirmed";
-    }
-  } else if (canTrustTouchConfirmation(file, serverScope, confirmedByTouch)) {
-    if (applySeverityFilter(rawDiags, severity).length === 0) {
-      confirmation = "clean";
-    }
-  } else if (rawDiags.length === 0) {
+function lspHealthFor(lspService: LspServiceHandle, file: string): LspHealthLike | undefined {
+  return lspService.getDiagnosticsHealth?.(file);
+}
+
+function resolvedEmptyConfirmation(resolved: {
+  confirmed: boolean;
+  diagnostics: LSPDiagnostic[];
+}): FileConfirmation {
+  if (!resolved.confirmed) return "unconfirmed";
+  return resolved.diagnostics.length === 0 ? "clean" : undefined;
+}
+
+async function initialConfirmation(
+  check: FileCheck,
+  collected: DiagnosticsCollectionResult,
+): Promise<{ diagnostics: LSPDiagnostic[]; confirmation: FileConfirmation }> {
+  const { file, severity, lspService } = check;
+  const rawDiags = collected.diagnostics;
+  const nothingAtSeverity = applySeverityFilter(rawDiags, severity).length === 0;
+  if (collected.timedOut) {
+    return { diagnostics: rawDiags, confirmation: nothingAtSeverity ? "unconfirmed" : undefined };
+  }
+  if (canTrustTouchConfirmation(file, check.serverScope, collected.confirmedByTouch)) {
+    return { diagnostics: rawDiags, confirmation: nothingAtSeverity ? "clean" : undefined };
+  }
+  if (rawDiags.length === 0) {
     const resolved = await resolveEmptyResult(file, lspService);
-    effectiveRawDiags = resolved.diagnostics;
-    confirmation = resolved.confirmed
-      ? resolved.diagnostics.length === 0
-        ? "clean"
-        : undefined
-      : "unconfirmed";
-  } else if (applySeverityFilter(rawDiags, severity).length === 0) {
-    confirmation = await classifyEmptyResult(file, lspService);
+    return { diagnostics: resolved.diagnostics, confirmation: resolvedEmptyConfirmation(resolved) };
   }
-  const boundMismatch = binding?.boundToCurrentDisk === false;
+  if (nothingAtSeverity) {
+    return { diagnostics: rawDiags, confirmation: await classifyEmptyResult(file, lspService) };
+  }
+  return { diagnostics: rawDiags, confirmation: undefined };
+}
+
+async function confirmCollectedDiagnostics(
+  check: FileCheck,
+  collected: DiagnosticsCollectionResult,
+): Promise<ConfirmedFileDiagnostics> {
+  const initial = await initialConfirmation(check, collected);
+  let confirmation = initial.confirmation;
+  const boundMismatch = collected.binding?.boundToCurrentDisk === false;
   if (boundMismatch) confirmation = "unconfirmed";
-  if (unconfirmedServerIds.length > 0 && confirmation === "clean") {
-    confirmation = "unconfirmed";
-  }
-  effectiveRawDiags = await demoteInferredForFile(file, effectiveRawDiags, cwd, lspService);
-  const filteredDiags = applySeverityFilter(effectiveRawDiags, severity);
-  const verdict = reconcileWidgetFromLspResult(
-    file,
-    effectiveRawDiags,
-    confirmation,
-    writeIndex,
-    cwd,
-    collectedContent,
-    boundMismatch,
+  const coverageGapOnly = collected.unconfirmedServerIds.length > 0 && confirmation === "clean";
+  if (coverageGapOnly) confirmation = "unconfirmed";
+  const effectiveRawDiags = await demoteInferredForFile(
+    check.file,
+    initial.diagnostics,
+    check.cwd,
+    check.lspService,
   );
-  if (verdict.confirmed && !verdict.blocking) {
-    onConfirmedNoBlockers?.({
-      filePath: file,
-      writeIndex,
-      coveredSources: coveredSourcesForCheck(file, serverScope, unconfirmedServerIds),
-      cwd,
-    });
+  return { effectiveRawDiags, confirmation, boundMismatch, coverageGapOnly };
+}
+
+function publishFileVerdict(
+  check: FileCheck,
+  collected: DiagnosticsCollectionResult,
+  confirmed: ConfirmedFileDiagnostics,
+): void {
+  const verdict = reconcileWidgetFromLspResult(
+    check.file,
+    confirmed.effectiveRawDiags,
+    confirmed.confirmation,
+    check.writeIndex,
+    check.cwd,
+    collected.content,
+    confirmed.boundMismatch,
+  );
+  if (!verdict.confirmed || verdict.blocking) return;
+  check.onConfirmedNoBlockers?.({
+    filePath: check.file,
+    writeIndex: check.writeIndex,
+    coveredSources: coveredSourcesForCheck(
+      check.file,
+      check.serverScope,
+      collected.unconfirmedServerIds,
+    ),
+    cwd: check.cwd,
+  });
+}
+
+async function statCheckedFile(file: string): Promise<{ stat: fs.Stats } | { error: string }> {
+  try {
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile()) return { error: `${file}: not a file` };
+    return { stat };
+  } catch {
+    return { error: `${file}: path not found` };
   }
-  if (cacheCtx && scopeKey !== undefined && confirmation !== "unconfirmed") {
-    cacheCtx.record(
+}
+
+interface WorkspaceCacheSlot {
+  cacheCtx: WorkspaceDiagnosticsCacheContext;
+  scopeKey: string;
+}
+
+async function cachedFileDiagnosticResult(
+  check: FileCheck,
+  slot: WorkspaceCacheSlot,
+): Promise<FileDiagnosticResult | undefined> {
+  const { file, cwd } = check;
+  const cached = slot.cacheCtx.lookup(file, slot.scopeKey);
+  if (!cached || cached.binding.boundToCurrentDisk === false) return undefined;
+  const confirmation: "clean" | undefined = cached.diagnostics.length === 0 ? "clean" : undefined;
+  const cachedDiags = await demoteInferredForFile(file, cached.diagnostics, cwd, check.lspService);
+  const filteredDiags = applySeverityFilter(cachedDiags, check.severity);
+  reconcileWidgetFromLspResult(
+    file,
+    cachedDiags,
+    confirmation,
+    check.writeIndex,
+    cwd,
+    undefined,
+    false,
+    cached.scannedAt,
+  );
+  return {
+    file,
+    diagnostics: diagnosticsToFileDiags(file, filteredDiags),
+    confirmation,
+    primaryServerId: primaryServerId(file),
+  };
+}
+
+async function collectFileDiagnosticResult(
+  check: FileCheck,
+  waitMs: number | undefined,
+  slot: WorkspaceCacheSlot | undefined,
+): Promise<FileDiagnosticResult> {
+  const { file, severity, lspService } = check;
+  const target = await statCheckedFile(file);
+  if ("error" in target) return { file, diagnostics: [], error: target.error };
+  if (slot) {
+    const cached = await cachedFileDiagnosticResult(check, slot);
+    if (cached) return cached;
+  }
+
+  const collected = await collectDiagnosticsForFile(file, lspService, waitMs, check.serverScope);
+  const health = lspHealthFor(lspService, file);
+  const confirmed = await confirmCollectedDiagnostics(check, collected);
+  const filteredDiags = applySeverityFilter(confirmed.effectiveRawDiags, severity);
+  publishFileVerdict(check, collected, confirmed);
+  if (slot && confirmed.confirmation !== "unconfirmed") {
+    slot.cacheCtx.record(
       file,
-      scopeKey,
-      effectiveRawDiags,
-      stat.mtimeMs,
-      collectedContent !== undefined ? hashDiagnosticContent(collectedContent) : undefined,
+      slot.scopeKey,
+      confirmed.effectiveRawDiags,
+      target.stat.mtimeMs,
+      collected.content !== undefined ? hashDiagnosticContent(collected.content) : undefined,
     );
   }
   return {
     file,
     diagnostics: diagnosticsToFileDiags(file, filteredDiags),
     unavailable: lspUnavailableMessage(file, health),
-    confirmation,
-    timedOut: confirmation === "unconfirmed" ? timedOut : undefined,
+    confirmation: confirmed.confirmation,
+    timedOut: confirmed.confirmation === "unconfirmed" ? collected.timedOut : undefined,
     primaryServerId: primaryServerId(file),
   };
 }
 
-async function runFileDiagnostics(
-  absPath: string,
-  severity: string,
-  lspService: NonNullable<ReturnType<typeof getLSPService>>,
-  waitMs?: number,
-  nextWriteIndex?: () => number,
-  serverScope: "primary" | "all" = "all",
-  cwd: string = process.cwd(),
-  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
-) {
-  const writeIndex = nextWriteIndex?.();
-  const {
-    diagnostics: rawDiags,
-    timedOut,
-    confirmedByTouch,
-    unconfirmedServerIds,
-    content: collectedContent,
-    binding,
-  } = await collectDiagnosticsForFile(absPath, lspService, waitMs, serverScope);
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const lspHealth = lspService.getDiagnosticsHealth?.(absPath) as LspHealthLike | undefined;
-  const unavailable = lspUnavailableMessage(absPath, lspHealth);
-  let effectiveRawDiags = rawDiags;
-  let confirmation: "clean" | "unconfirmed" | undefined;
-  if (timedOut) {
-    if (applySeverityFilter(rawDiags, severity).length === 0) {
-      confirmation = "unconfirmed";
-    }
-  } else if (canTrustTouchConfirmation(absPath, serverScope, confirmedByTouch)) {
-    if (applySeverityFilter(rawDiags, severity).length === 0) {
-      confirmation = "clean";
-    }
-  } else if (rawDiags.length === 0) {
-    const resolved = await resolveEmptyResult(absPath, lspService);
-    effectiveRawDiags = resolved.diagnostics;
-    confirmation = resolved.confirmed
-      ? resolved.diagnostics.length === 0
-        ? "clean"
-        : undefined
-      : "unconfirmed";
-  } else if (applySeverityFilter(rawDiags, severity).length === 0) {
-    confirmation = await classifyEmptyResult(absPath, lspService);
+function primaryLabel(primaryId: string | undefined): string {
+  return `Primary LSP${primaryId ? ` (${primaryId})` : ""}`;
+}
+
+function primaryStatusLine(
+  collected: DiagnosticsCollectionResult,
+  confirmed: ConfirmedFileDiagnostics,
+  primaryId: string | undefined,
+  primaryCount: number,
+): string {
+  if (collected.timedOut) {
+    return (
+      "Primary LSP: check timed out — NOT the same as 0 diagnostics; the " +
+      "file may still have errors that just hadn't been reported yet. " +
+      "Re-check after the server settles, or increase wait_ms."
+    );
   }
-  const boundMismatch = binding?.boundToCurrentDisk === false;
-  if (boundMismatch) confirmation = "unconfirmed";
-  const primaryCoverageGapOnly = unconfirmedServerIds.length > 0 && confirmation === "clean";
-  if (primaryCoverageGapOnly) confirmation = "unconfirmed";
-  effectiveRawDiags = await demoteInferredForFile(absPath, effectiveRawDiags, cwd, lspService);
-  const filtered = applySeverityFilter(effectiveRawDiags, severity);
-  const total = filtered.length;
-  const truncated = total > MAX_DIAGNOSTICS;
-  const limited = truncated ? filtered.slice(0, MAX_DIAGNOSTICS) : filtered;
-  const unconfirmed = confirmation === "unconfirmed";
-  const verdict = reconcileWidgetFromLspResult(
-    absPath,
-    effectiveRawDiags,
-    confirmation,
-    writeIndex,
-    cwd,
-    collectedContent,
-    boundMismatch,
-  );
-  if (verdict.confirmed && !verdict.blocking) {
-    onConfirmedNoBlockers?.({
-      filePath: absPath,
-      writeIndex,
-      coveredSources: coveredSourcesForCheck(absPath, serverScope, unconfirmedServerIds),
-      cwd,
-    });
+  if (confirmed.confirmation === "unconfirmed" && !confirmed.coverageGapOnly) {
+    return (
+      `${primaryLabel(primaryId)}: unconfirmed — ` +
+      "cannot confirm clean (push-only, silent-on-clean, e.g. classic " +
+      "typescript-language-server never publishes on a clean re-check). " +
+      "NOT the same as 0 diagnostics; re-check after an edit, or use " +
+      "wait_ms to wait longer."
+    );
   }
+  if (primaryCount === 0) return `${primaryLabel(primaryId)}: confirmed clean.`;
+  return `${primaryLabel(primaryId)}: ${primaryCount} diagnostic${primaryCount === 1 ? "" : "s"}.`;
+}
 
-  const primaryId = primaryServerId(absPath);
-  const primaryDiags = limited.filter((d) => d.source === primaryId);
-  const auxiliaryDiags = limited.filter((d) => d.source !== primaryId);
+function auxiliaryCoverageLine(unconfirmedServerIds: readonly string[]): string | undefined {
+  if (unconfirmedServerIds.length === 0) return undefined;
+  const single = unconfirmedServerIds.length === 1;
+  return `Auxiliary coverage INCOMPLETE — ${[...unconfirmedServerIds].join(", ")} did not answer within the wait budget, so ${single ? "its findings are" : "their findings are"} NOT included here. This is not a clean bill of health for ${single ? "that scanner" : "those scanners"}; re-check after the next edit, or use wait_ms to wait longer.`;
+}
 
-  const primaryLine = (() => {
-    if (timedOut) {
-      return (
-        "Primary LSP: check timed out — NOT the same as 0 diagnostics; the " +
-        "file may still have errors that just hadn't been reported yet. " +
-        "Re-check after the server settles, or increase wait_ms."
-      );
-    }
-    if (unconfirmed && !primaryCoverageGapOnly) {
-      return (
-        `Primary LSP${primaryId ? ` (${primaryId})` : ""}: unconfirmed — ` +
-        "cannot confirm clean (push-only, silent-on-clean, e.g. classic " +
-        "typescript-language-server never publishes on a clean re-check). " +
-        "NOT the same as 0 diagnostics; re-check after an edit, or use " +
-        "wait_ms to wait longer."
-      );
-    }
-    if (primaryDiags.length === 0) {
-      return `Primary LSP${primaryId ? ` (${primaryId})` : ""}: confirmed clean.`;
-    }
-    return `Primary LSP${primaryId ? ` (${primaryId})` : ""}: ${primaryDiags.length} diagnostic${primaryDiags.length === 1 ? "" : "s"}.`;
-  })();
+interface FileReportParts {
+  primaryLine: string;
+  coverageLine: string | undefined;
+  unavailable: string | undefined;
+  total: number;
+  truncated: boolean;
+  primaryDiags: LSPDiagnostic[];
+  auxiliaryDiags: LSPDiagnostic[];
+}
 
-  const coverageLine =
-    unconfirmedServerIds.length > 0
-      ? `Auxiliary coverage INCOMPLETE — ${[...unconfirmedServerIds].join(", ")} did not answer within the wait budget, so ${unconfirmedServerIds.length === 1 ? "its findings are" : "their findings are"} NOT included here. This is not a clean bill of health for ${unconfirmedServerIds.length === 1 ? "that scanner" : "those scanners"}; re-check after the next edit, or use wait_ms to wait longer.`
-      : undefined;
-
-  let text: string;
-  if (total === 0) {
-    text = [
+function fileReportText(parts: FileReportParts): string {
+  const { primaryLine, coverageLine, unavailable, primaryDiags, auxiliaryDiags } = parts;
+  if (parts.total === 0) {
+    return [
       primaryLine,
       "",
       unavailable ?? "No auxiliary findings.",
       ...(coverageLine ? [coverageLine] : []),
     ].join("\n");
-  } else {
-    const lines = [primaryLine, ""];
-    if (primaryDiags.length > 0) {
-      lines.push(...primaryDiags.map(formatDiag), "");
-    }
-    if (auxiliaryDiags.length > 0) {
-      lines.push(`Auxiliary findings (${auxiliaryDiags.length}):`);
-      lines.push(...auxiliaryDiags.map(formatDiag));
-    }
-    if (coverageLine) lines.push("", coverageLine);
-    if (unavailable) lines.unshift(unavailable, "");
-    if (truncated) {
-      lines.unshift(`Found ${total} diagnostics (showing first ${MAX_DIAGNOSTICS}):`);
-    }
-    text = lines.join("\n");
   }
+  const lines = [primaryLine, ""];
+  if (primaryDiags.length > 0) {
+    lines.push(...primaryDiags.map(formatDiag), "");
+  }
+  if (auxiliaryDiags.length > 0) {
+    lines.push(`Auxiliary findings (${auxiliaryDiags.length}):`);
+    lines.push(...auxiliaryDiags.map(formatDiag));
+  }
+  if (coverageLine) lines.push("", coverageLine);
+  if (unavailable) lines.unshift(unavailable, "");
+  if (parts.truncated) {
+    lines.unshift(`Found ${parts.total} diagnostics (showing first ${MAX_DIAGNOSTICS}):`);
+  }
+  return lines.join("\n");
+}
+
+async function runFileDiagnostics(
+  absPath: string,
+  severity: string,
+  lspService: LspServiceHandle,
+  waitMs?: number,
+  nextWriteIndex?: () => number,
+  serverScope: ServerScope = "all",
+  cwd: string = process.cwd(),
+  onConfirmedNoBlockers?: (info: ConfirmedNoBlockersInfo) => void,
+) {
+  const check: FileCheck = {
+    file: absPath,
+    severity,
+    lspService,
+    serverScope,
+    cwd,
+    writeIndex: nextWriteIndex?.(),
+    onConfirmedNoBlockers,
+  };
+  const collected = await collectDiagnosticsForFile(absPath, lspService, waitMs, serverScope);
+  const lspHealth = lspHealthFor(lspService, absPath);
+  const unavailable = lspUnavailableMessage(absPath, lspHealth);
+  const confirmed = await confirmCollectedDiagnostics(check, collected);
+  const filtered = applySeverityFilter(confirmed.effectiveRawDiags, severity);
+  const total = filtered.length;
+  const truncated = total > MAX_DIAGNOSTICS;
+  const limited = truncated ? filtered.slice(0, MAX_DIAGNOSTICS) : filtered;
+  const unconfirmed = confirmed.confirmation === "unconfirmed";
+  publishFileVerdict(check, collected, confirmed);
+
+  const primaryId = primaryServerId(absPath);
+  const primaryDiags = limited.filter((d) => d.source === primaryId);
+  const auxiliaryDiags = limited.filter((d) => d.source !== primaryId);
+  const { unconfirmedServerIds } = collected;
+  const text = fileReportText({
+    primaryLine: primaryStatusLine(collected, confirmed, primaryId, primaryDiags.length),
+    coverageLine: auxiliaryCoverageLine(unconfirmedServerIds),
+    unavailable,
+    total,
+    truncated,
+    primaryDiags,
+    auxiliaryDiags,
+  });
 
   return {
     content: [{ type: "text" as const, text }],
@@ -1020,7 +1087,7 @@ async function runFileDiagnostics(
       totalDiagnostics: total,
       truncated,
       unconfirmed,
-      timedOut: unconfirmed ? timedOut : undefined,
+      timedOut: unconfirmed ? collected.timedOut : undefined,
       ...(unconfirmedServerIds.length > 0 && {
         unconfirmedServerIds: [...unconfirmedServerIds],
       }),
@@ -1089,12 +1156,7 @@ function unconfirmedReasonClause(unconfirmed: number, timedOut: number): string 
   );
 }
 
-async function collectBatchDiagnostics(
-  files: string[],
-  severity: string,
-  lspService: NonNullable<ReturnType<typeof getLSPService>>,
-  options: BatchOptions,
-): Promise<{
+interface BatchDiagnosticsSummary {
   results: FileDiagnosticResult[];
   fileErrors: string[];
   lspHealthWarnings: string[];
@@ -1108,64 +1170,87 @@ async function collectBatchDiagnostics(
   timedOut: number;
   outcomeCounts: Record<BatchFileOutcome, number>;
   incompleteFiles: number;
-}> {
-  const resolvedCwd = options.cwd ?? process.cwd();
-  const cacheCtx = createWorkspaceDiagnosticsCacheContext(resolvedCwd);
-  const scopeKey = buildScopeKey(options.serverScope ?? "all");
-  const results = await mapWithConcurrency(
-    files,
-    options.concurrency,
-    async (file) => {
-      const work = collectFileDiagnosticResult(
-        file,
-        severity,
-        lspService,
-        options.waitMs,
-        options.nextWriteIndex,
-        options.serverScope,
-        cacheCtx,
-        scopeKey,
-        resolvedCwd,
-        options.onConfirmedNoBlockers,
-      );
-      const bounded = withDeadline(work, {
-        ms: batchFileDeadlineMs(),
-        onTimeout: "undefined",
-        onReject: "undefined",
-      });
-      const result = options.signal
-        ? await Promise.race([
-            bounded,
-            new Promise<FileDiagnosticResult | undefined>((resolve) => {
-              if (options.signal?.aborted) {
-                resolve(undefined);
-                return;
-              }
-              options.signal?.addEventListener("abort", () => resolve(undefined), {
-                once: true,
-              });
-            }),
-          ])
-        : await bounded;
-      return (
-        result ??
-        inconclusiveBatchResult(
-          file,
-          options.signal?.aborted
-            ? "Batch aborted before this file completed."
-            : `File check exceeded ${batchFileDeadlineMs()}ms.`,
-        )
-      );
-    },
-    lspService,
-    options.signal,
-    options.onProgress,
+}
+
+function abortResolution(signal: AbortSignal): Promise<undefined> {
+  return new Promise<undefined>((resolve) => {
+    if (signal.aborted) {
+      resolve(undefined);
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => {
+        resolve(undefined);
+      },
+      { once: true },
+    );
+  });
+}
+
+interface BatchFileContext {
+  severity: string;
+  lspService: NonNullable<ReturnType<typeof getLSPService>>;
+  options: BatchOptions;
+  cacheCtx: ReturnType<typeof createWorkspaceDiagnosticsCacheContext>;
+  scopeKey: ReturnType<typeof buildScopeKey>;
+  resolvedCwd: string;
+}
+
+async function boundedFileDiagnosticResult(
+  file: string,
+  context: BatchFileContext,
+): Promise<FileDiagnosticResult> {
+  const { options } = context;
+  const check: FileCheck = {
+    file,
+    severity: context.severity,
+    lspService: context.lspService,
+    serverScope: options.serverScope ?? "all",
+    cwd: context.resolvedCwd,
+    writeIndex: options.nextWriteIndex?.(),
+    onConfirmedNoBlockers: options.onConfirmedNoBlockers,
+  };
+  const work = collectFileDiagnosticResult(check, options.waitMs, {
+    cacheCtx: context.cacheCtx,
+    scopeKey: context.scopeKey,
+  });
+  const bounded = withDeadline(work, {
+    ms: batchFileDeadlineMs(),
+    onTimeout: "undefined",
+    onReject: "undefined",
+  });
+  const result = options.signal
+    ? await Promise.race([bounded, abortResolution(options.signal)])
+    : await bounded;
+  return (
+    result ??
+    inconclusiveBatchResult(
+      file,
+      options.signal?.aborted
+        ? "Batch aborted before this file completed."
+        : `File check exceeded ${batchFileDeadlineMs()}ms.`,
+    )
   );
-  cacheCtx.persist();
-  const fileErrors = results.flatMap((result) => (result.error ? [result.error] : []));
-  const lspHealthWarnings = results.flatMap((result) =>
-    result.unavailable ? [result.unavailable] : [],
-  );
+}
+
+function batchOutcomeCounts(results: FileDiagnosticResult[]) {
+  const countOutcome = (outcome: BatchFileOutcome): number =>
+    results.filter((result) => result.outcome === outcome).length;
+  return {
+    clean: countOutcome("clean"),
+    findings: countOutcome("findings"),
+    unsupported: countOutcome("unsupported"),
+    unavailable: countOutcome("unavailable"),
+    failed: countOutcome("failed"),
+    inconclusive: countOutcome("inconclusive"),
+  } satisfies Record<BatchFileOutcome, number>;
+}
+
+function summarizeBatchResults(
+  files: string[],
+  results: FileDiagnosticResult[],
+): BatchDiagnosticsSummary {
   const allDiags = results.flatMap((result) => result.diagnostics);
   const total = allDiags.length;
   const truncated = total > MAX_DIAGNOSTICS;
@@ -1174,79 +1259,83 @@ async function collectBatchDiagnostics(
   for (const result of results) {
     result.outcome = classifyBatchFileOutcome(result);
   }
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const outcomeCounts = Object.fromEntries(
-    (["clean", "findings", "unsupported", "unavailable", "failed", "inconclusive"] as const).map(
-      (outcome) => [outcome, results.filter((result) => result.outcome === outcome).length],
-    ),
-  ) as Record<BatchFileOutcome, number>;
   const primaryIdByFile = new Map(results.map((r) => [r.file, r.primaryServerId] as const));
-  const primaryDisplay = display.filter((d) => d.source === primaryIdByFile.get(d.file));
-  const auxiliaryDisplay = display.filter((d) => d.source !== primaryIdByFile.get(d.file));
   return {
     results,
-    fileErrors,
-    lspHealthWarnings,
+    fileErrors: results.flatMap((result) => (result.error ? [result.error] : [])),
+    lspHealthWarnings: results.flatMap((result) =>
+      result.unavailable ? [result.unavailable] : [],
+    ),
     total,
     truncated,
     display,
-    primaryDisplay,
-    auxiliaryDisplay,
+    primaryDisplay: display.filter((d) => d.source === primaryIdByFile.get(d.file)),
+    auxiliaryDisplay: display.filter((d) => d.source !== primaryIdByFile.get(d.file)),
     clean,
     unconfirmed,
     timedOut,
-    outcomeCounts,
+    outcomeCounts: batchOutcomeCounts(results),
     incompleteFiles: Math.max(0, files.length - results.length),
   };
 }
 
-async function runBatchFileDiagnostics(
-  absPaths: string[],
+async function collectBatchDiagnostics(
+  files: string[],
   severity: string,
   lspService: NonNullable<ReturnType<typeof getLSPService>>,
   options: BatchOptions,
-) {
-  if (absPaths.length === 0) {
-    return {
-      content: [{ type: "text" as const, text: "No file paths provided." }],
-      isError: true,
-      details: { mode: "batch", severity, filesChecked: 0 },
-    };
-  }
+): Promise<BatchDiagnosticsSummary> {
+  const resolvedCwd = options.cwd ?? process.cwd();
+  const context: BatchFileContext = {
+    severity,
+    lspService,
+    options,
+    cacheCtx: createWorkspaceDiagnosticsCacheContext(resolvedCwd),
+    scopeKey: buildScopeKey(options.serverScope ?? "all"),
+    resolvedCwd,
+  };
+  const results = await mapWithConcurrency(
+    files,
+    options.concurrency,
+    (file) => boundedFileDiagnosticResult(file, context),
+    lspService,
+    options.signal,
+    options.onProgress,
+  );
+  context.cacheCtx.persist();
+  return summarizeBatchResults(files, results);
+}
 
-  const {
-    results,
-    fileErrors,
-    lspHealthWarnings,
-    total,
-    truncated,
-    display,
-    primaryDisplay,
-    auxiliaryDisplay,
-    clean,
-    unconfirmed,
-    timedOut,
-    outcomeCounts,
-    incompleteFiles,
-  } = await collectBatchDiagnostics(absPaths, severity, lspService, options);
-
+function batchHeaderLines(summary: BatchDiagnosticsSummary, options: BatchOptions): string[] {
   const lines: string[] = [
-    `Files checked: ${results.length}`,
-    `Total diagnostics: ${total}`,
+    `Files checked: ${summary.results.length}`,
+    `Total diagnostics: ${summary.total}`,
     `Concurrency: ${options.concurrency}`,
   ];
   if (options.waitMs !== undefined) lines.push(`Wait budget: ${options.waitMs}ms`);
   lines.push(
-    `Outcomes: ${Object.entries(outcomeCounts)
+    `Outcomes: ${Object.entries(summary.outcomeCounts)
       .map(([outcome, count]) => `${outcome}=${count}`)
       .join(", ")}`,
   );
-  const notConfirmed =
+  return lines;
+}
+
+function batchNotConfirmedCount(summary: BatchDiagnosticsSummary): number {
+  const { outcomeCounts } = summary;
+  return (
     outcomeCounts.inconclusive +
     outcomeCounts.unavailable +
     outcomeCounts.unsupported +
     outcomeCounts.failed +
-    incompleteFiles;
+    summary.incompleteFiles
+  );
+}
+
+function batchCoverageLines(summary: BatchDiagnosticsSummary): string[] {
+  const { incompleteFiles, fileErrors, lspHealthWarnings, clean, unconfirmed } = summary;
+  const lines: string[] = [];
+  const notConfirmed = batchNotConfirmedCount(summary);
   if (notConfirmed > 0) {
     lines.push(
       "",
@@ -1267,81 +1356,225 @@ async function runBatchFileDiagnostics(
     lines.push(
       "",
       `${clean} file${clean === 1 ? "" : "s"} confirmed clean, ${unconfirmed} unconfirmed: ` +
-        `${unconfirmedReasonClause(unconfirmed, timedOut)} NOT the same as 0 diagnostics.`,
+        `${unconfirmedReasonClause(unconfirmed, summary.timedOut)} NOT the same as 0 diagnostics.`,
     );
   }
-  if (display.length === 0) {
-    if (unconfirmed === 0) {
-      lines.push("", "No diagnostics found.");
-    }
-  } else {
-    if (primaryDisplay.length > 0) {
-      lines.push("", `Primary findings (${primaryDisplay.length}):`);
-      lines.push(...primaryDisplay.map(formatDisplayDiag));
-    }
-    if (auxiliaryDisplay.length > 0) {
-      lines.push("", `Auxiliary findings (${auxiliaryDisplay.length}):`);
-      lines.push(...auxiliaryDisplay.map(formatDisplayDiag));
-    }
-    if (truncated) {
-      lines.push("", `... (${total - MAX_DIAGNOSTICS} more diagnostics not shown)`);
-    }
-  }
+  return lines;
+}
 
+function batchFindingLines(summary: BatchDiagnosticsSummary): string[] {
+  const { display, primaryDisplay, auxiliaryDisplay } = summary;
+  if (display.length === 0) {
+    return summary.unconfirmed === 0 ? ["", "No diagnostics found."] : [];
+  }
+  const lines: string[] = [];
+  if (primaryDisplay.length > 0) {
+    lines.push("", `Primary findings (${primaryDisplay.length}):`);
+    lines.push(...primaryDisplay.map(formatDisplayDiag));
+  }
+  if (auxiliaryDisplay.length > 0) {
+    lines.push("", `Auxiliary findings (${auxiliaryDisplay.length}):`);
+    lines.push(...auxiliaryDisplay.map(formatDisplayDiag));
+  }
+  if (summary.truncated) {
+    lines.push("", `... (${summary.total - MAX_DIAGNOSTICS} more diagnostics not shown)`);
+  }
+  return lines;
+}
+
+function batchFileOutcomes(results: FileDiagnosticResult[]) {
+  return results.map((result) => ({
+    file: result.file,
+    outcome: result.outcome,
+    reason: result.inconclusiveReason ?? result.error ?? result.unavailable,
+    primaryDiagnosticsCount: result.diagnostics.filter(
+      (diagnostic) => diagnostic.source === result.primaryServerId,
+    ).length,
+    auxiliaryDiagnosticsCount: result.diagnostics.filter(
+      (diagnostic) => diagnostic.source !== result.primaryServerId,
+    ).length,
+  }));
+}
+
+function nonEmptyOrUndefined<T>(values: T[]): T[] | undefined {
+  return values.length > 0 ? values : undefined;
+}
+
+function positiveOrUndefined(value: number): number | undefined {
+  return value > 0 ? value : undefined;
+}
+
+function batchDetails(summary: BatchDiagnosticsSummary, severity: string, options: BatchOptions) {
+  return {
+    mode: "batch",
+    severity,
+    serverScope: options.serverScope ?? "all",
+    filesChecked: summary.results.length,
+    concurrency: options.concurrency,
+    waitMs: options.waitMs,
+    diagnostics: summary.display,
+    primaryDiagnosticsCount: summary.primaryDisplay.length,
+    auxiliaryDiagnosticsCount: summary.auxiliaryDisplay.length,
+    totalDiagnostics: summary.total,
+    truncated: summary.truncated,
+    cleanFiles: summary.clean,
+    unconfirmedFiles: summary.unconfirmed,
+    timedOutFiles: positiveOrUndefined(summary.timedOut),
+    outcomes: batchFileOutcomes(summary.results),
+    outcomeCounts: summary.outcomeCounts,
+    incompleteFiles: positiveOrUndefined(summary.incompleteFiles),
+    fileErrors: nonEmptyOrUndefined(summary.fileErrors),
+    lspHealthWarnings: nonEmptyOrUndefined(summary.lspHealthWarnings),
+  };
+}
+
+async function runBatchFileDiagnostics(
+  absPaths: string[],
+  severity: string,
+  lspService: LspServiceHandle,
+  options: BatchOptions,
+) {
+  if (absPaths.length === 0) {
+    return {
+      content: [{ type: "text" as const, text: "No file paths provided." }],
+      isError: true,
+      details: { mode: "batch", severity, filesChecked: 0 },
+    };
+  }
+  const summary = await collectBatchDiagnostics(absPaths, severity, lspService, options);
+  const lines = [
+    ...batchHeaderLines(summary, options),
+    ...batchCoverageLines(summary),
+    ...batchFindingLines(summary),
+  ];
   return {
     content: [{ type: "text" as const, text: lines.join("\n") }],
-    details: {
-      mode: "batch",
-      severity,
-      serverScope: options.serverScope ?? "all",
-      filesChecked: results.length,
-      concurrency: options.concurrency,
-      waitMs: options.waitMs,
-      diagnostics: display,
-      primaryDiagnosticsCount: primaryDisplay.length,
-      auxiliaryDiagnosticsCount: auxiliaryDisplay.length,
-      totalDiagnostics: total,
-      truncated,
-      cleanFiles: clean,
-      unconfirmedFiles: unconfirmed,
-      timedOutFiles: timedOut > 0 ? timedOut : undefined,
-      outcomes: results.map((result) => ({
-        file: result.file,
-        outcome: result.outcome,
-        reason: result.inconclusiveReason ?? result.error ?? result.unavailable,
-        primaryDiagnosticsCount: result.diagnostics.filter(
-          (diagnostic) => diagnostic.source === result.primaryServerId,
-        ).length,
-        auxiliaryDiagnosticsCount: result.diagnostics.filter(
-          (diagnostic) => diagnostic.source !== result.primaryServerId,
-        ).length,
-      })),
-      outcomeCounts,
-      incompleteFiles: incompleteFiles > 0 ? incompleteFiles : undefined,
-      fileErrors: fileErrors.length > 0 ? fileErrors : undefined,
-      lspHealthWarnings: lspHealthWarnings.length > 0 ? lspHealthWarnings : undefined,
-    },
+    details: batchDetails(summary, severity, options),
+  };
+}
+
+async function findDirectorySourceFiles(
+  absPath: string,
+): Promise<{ extension: string | undefined; files: string[] }> {
+  const isIgnored = projectIgnorePredicate(absPath);
+  for (const [ext, exts] of Object.entries(LANG_EXTENSIONS)) {
+    const files = await collectFiles(absPath, exts, MAX_FILES + 1, isIgnored);
+    if (files.length > 0) return { extension: ext, files };
+  }
+  return { extension: undefined, files: [] };
+}
+
+function filesScannedLine(scanned: number, wasCapped: boolean): string {
+  return `Files scanned: ${scanned}${wasCapped ? ` (capped at ${MAX_FILES})` : ""}`;
+}
+
+function cleanDirectoryText(
+  absPath: string,
+  summary: BatchDiagnosticsSummary,
+  scannedLine: string,
+): string {
+  const { clean, unconfirmed, lspHealthWarnings } = summary;
+  const cleanLine =
+    unconfirmed > 0
+      ? `${clean} clean · ${unconfirmed} unconfirmed: ` +
+        `${unconfirmedReasonClause(unconfirmed, summary.timedOut)} NOT the same as 0 diagnostics.`
+      : "No diagnostics found.";
+  return [
+    `Directory: ${absPath}`,
+    scannedLine,
+    ...(lspHealthWarnings.length > 0
+      ? ["LSP unavailable for one or more files:", ...lspHealthWarnings.slice(0, 10)]
+      : [cleanLine]),
+  ].join("\n");
+}
+
+function directoryFindingsText(
+  absPath: string,
+  summary: BatchDiagnosticsSummary,
+  scannedLine: string,
+): string {
+  const { clean, unconfirmed, lspHealthWarnings, display, primaryDisplay, auxiliaryDisplay } =
+    summary;
+  const lines: string[] = [
+    `Directory: ${absPath}`,
+    scannedLine,
+    `Files with errors: ${new Set(display.map((d) => d.file)).size}`,
+    `Total diagnostics: ${summary.total}`,
+    ...(lspHealthWarnings.length > 0
+      ? ["", "LSP health warnings:", ...lspHealthWarnings.slice(0, 10)]
+      : []),
+    ...(unconfirmed > 0
+      ? [
+          "",
+          `${clean} other file${clean === 1 ? "" : "s"} confirmed clean, ${unconfirmed} unconfirmed: ` +
+            unconfirmedReasonClause(unconfirmed, summary.timedOut),
+        ]
+      : []),
+    "",
+  ];
+  const toRelative = (d: FileDiag): FileDiag => ({
+    ...d,
+    file: path.relative(absPath, d.file),
+  });
+  if (primaryDisplay.length > 0) {
+    lines.push(`Primary findings (${primaryDisplay.length}):`);
+    lines.push(...primaryDisplay.map(toRelative).map(formatDisplayDiag));
+    lines.push("");
+  }
+  if (auxiliaryDisplay.length > 0) {
+    lines.push(`Auxiliary findings (${auxiliaryDisplay.length}):`);
+    lines.push(...auxiliaryDisplay.map(toRelative).map(formatDisplayDiag));
+  }
+  if (summary.truncated) {
+    lines.push("", `... (${summary.total - MAX_DIAGNOSTICS} more diagnostics not shown)`);
+  }
+  return lines.join("\n");
+}
+
+function directoryDetails(
+  absPath: string,
+  severity: string,
+  options: BatchOptions,
+  summary: BatchDiagnosticsSummary,
+  scan: { filesScanned: number; capped: boolean },
+) {
+  return {
+    filePath: absPath,
+    mode: "directory",
+    severity,
+    serverScope: options.serverScope ?? "all",
+    filesScanned: scan.filesScanned,
+    capped: scan.capped,
+    diagnostics: summary.display.map((d) => ({
+      file: path.relative(absPath, d.file),
+      line: d.line,
+      character: d.character,
+      severity: d.severity,
+      message: d.message,
+      source: d.source,
+      code: d.code,
+    })),
+    primaryDiagnosticsCount: summary.primaryDisplay.length,
+    auxiliaryDiagnosticsCount: summary.auxiliaryDisplay.length,
+    totalDiagnostics: summary.total,
+    truncated: summary.truncated,
+    cleanFiles: summary.clean,
+    unconfirmedFiles: summary.unconfirmed,
+    timedOutFiles: positiveOrUndefined(summary.timedOut),
+    fileErrors: nonEmptyOrUndefined(summary.fileErrors),
+    lspHealthWarnings: nonEmptyOrUndefined(summary.lspHealthWarnings),
+    concurrency: options.concurrency,
+    waitMs: options.waitMs,
   };
 }
 
 async function runDirectoryDiagnostics(
   absPath: string,
   severity: string,
-  lspService: NonNullable<ReturnType<typeof getLSPService>>,
+  lspService: LspServiceHandle,
   options: BatchOptions,
 ) {
-  let extension: string | undefined;
-  let collectedFiles: string[] = [];
-
-  const isIgnored = projectIgnorePredicate(absPath);
-  for (const [ext, exts] of Object.entries(LANG_EXTENSIONS)) {
-    collectedFiles = await collectFiles(absPath, exts, MAX_FILES + 1, isIgnored);
-    if (collectedFiles.length > 0) {
-      extension = ext;
-      break;
-    }
-  }
-
+  const { extension, files: collectedFiles } = await findDirectorySourceFiles(absPath);
   if (!extension || collectedFiles.length === 0) {
     return {
       content: [
@@ -1361,100 +1594,19 @@ async function runDirectoryDiagnostics(
 
   const wasCapped = collectedFiles.length > MAX_FILES;
   const filesToProcess = collectedFiles.slice(0, MAX_FILES);
-  const {
-    fileErrors,
-    lspHealthWarnings,
-    total,
-    truncated,
-    display,
-    primaryDisplay,
-    auxiliaryDisplay,
-    clean,
-    unconfirmed,
-    timedOut,
-  } = await collectBatchDiagnostics(filesToProcess, severity, lspService, options);
-
-  let text: string;
-  if (total === 0) {
-    const cleanLine =
-      unconfirmed > 0
-        ? `${clean} clean · ${unconfirmed} unconfirmed: ` +
-          `${unconfirmedReasonClause(unconfirmed, timedOut)} NOT the same as 0 diagnostics.`
-        : "No diagnostics found.";
-    text = [
-      `Directory: ${absPath}`,
-      `Files scanned: ${filesToProcess.length}${wasCapped ? ` (capped at ${MAX_FILES})` : ""}`,
-      ...(lspHealthWarnings.length > 0
-        ? ["LSP unavailable for one or more files:", ...lspHealthWarnings.slice(0, 10)]
-        : [cleanLine]),
-    ].join("\n");
-  } else {
-    const lines: string[] = [
-      `Directory: ${absPath}`,
-      `Files scanned: ${filesToProcess.length}${wasCapped ? ` (capped at ${MAX_FILES})` : ""}`,
-      `Files with errors: ${new Set(display.map((d) => d.file)).size}`,
-      `Total diagnostics: ${total}`,
-      ...(lspHealthWarnings.length > 0
-        ? ["", "LSP health warnings:", ...lspHealthWarnings.slice(0, 10)]
-        : []),
-      ...(unconfirmed > 0
-        ? [
-            "",
-            `${clean} other file${clean === 1 ? "" : "s"} confirmed clean, ${unconfirmed} unconfirmed: ` +
-              unconfirmedReasonClause(unconfirmed, timedOut),
-          ]
-        : []),
-      "",
-    ];
-    const toRelative = (d: FileDiag): FileDiag => ({
-      ...d,
-      file: path.relative(absPath, d.file),
-    });
-    if (primaryDisplay.length > 0) {
-      lines.push(`Primary findings (${primaryDisplay.length}):`);
-      lines.push(...primaryDisplay.map(toRelative).map(formatDisplayDiag));
-      lines.push("");
-    }
-    if (auxiliaryDisplay.length > 0) {
-      lines.push(`Auxiliary findings (${auxiliaryDisplay.length}):`);
-      lines.push(...auxiliaryDisplay.map(toRelative).map(formatDisplayDiag));
-    }
-    if (truncated) {
-      lines.push("", `... (${total - MAX_DIAGNOSTICS} more diagnostics not shown)`);
-    }
-    text = lines.join("\n");
-  }
+  const summary = await collectBatchDiagnostics(filesToProcess, severity, lspService, options);
+  const scannedLine = filesScannedLine(filesToProcess.length, wasCapped);
+  const text =
+    summary.total === 0
+      ? cleanDirectoryText(absPath, summary, scannedLine)
+      : directoryFindingsText(absPath, summary, scannedLine);
 
   return {
     content: [{ type: "text" as const, text }],
-    details: {
-      filePath: absPath,
-      mode: "directory",
-      severity,
-      serverScope: options.serverScope ?? "all",
+    details: directoryDetails(absPath, severity, options, summary, {
       filesScanned: filesToProcess.length,
       capped: wasCapped,
-      diagnostics: display.map((d) => ({
-        file: path.relative(absPath, d.file),
-        line: d.line,
-        character: d.character,
-        severity: d.severity,
-        message: d.message,
-        source: d.source,
-        code: d.code,
-      })),
-      primaryDiagnosticsCount: primaryDisplay.length,
-      auxiliaryDiagnosticsCount: auxiliaryDisplay.length,
-      totalDiagnostics: total,
-      truncated,
-      cleanFiles: clean,
-      unconfirmedFiles: unconfirmed,
-      timedOutFiles: timedOut > 0 ? timedOut : undefined,
-      fileErrors: fileErrors.length > 0 ? fileErrors : undefined,
-      lspHealthWarnings: lspHealthWarnings.length > 0 ? lspHealthWarnings : undefined,
-      concurrency: options.concurrency,
-      waitMs: options.waitMs,
-    },
+    }),
   };
 }
 

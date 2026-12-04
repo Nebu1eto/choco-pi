@@ -62,7 +62,7 @@ describe("QuotaHistory", () => {
     const files = await readdir(history);
     expect(files).toEqual(["2026-07-05.jsonl"]);
     const text = await readFile(join(history, "2026-07-05.jsonl"), "utf8");
-    const entry = JSON.parse(text.trim());
+    const entry: unknown = JSON.parse(text.trim());
     expect(entry).toMatchObject({
       version: 1,
       recordedAt: "2026-07-05T12:00:00.000Z",
@@ -95,7 +95,9 @@ describe("QuotaHistory", () => {
     const text = await readFile(join(history, "2026-07-05.jsonl"), "utf8");
     expect(text.trim().split("\n")).toHaveLength(3);
   });
+});
 
+describe("QuotaHistory loading and pruning", () => {
   it("loads valid retained entries and ignores malformed lines", async () => {
     const { history } = await temporaryHistoryPath();
     const now = Date.parse("2026-07-05T12:00:00.000Z");

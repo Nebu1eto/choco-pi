@@ -28,7 +28,7 @@ description: |
 
 query: |
   (if_statement
-    condition: (condition
+    condition: (parenthesized_expression
       (binary_expression
         left: (identifier) @FIELD
         "=="
@@ -37,7 +37,7 @@ query: |
       (synchronized_statement
         body: (block
           (if_statement
-            condition: (condition
+            condition: (parenthesized_expression
               (binary_expression
                 left: (identifier) @FIELD2
                 "=="

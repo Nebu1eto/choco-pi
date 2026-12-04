@@ -111,9 +111,11 @@ function createAdoptionSignal(): BackgroundAdoptionSignal {
   let generation = 0;
   return {
     version: 1,
-    async willAdopt(sessionId, event) {
-      const owner = owners.get(sessionId);
-      return owner === undefined ? false : (await owner.willAdopt(event)) === true;
+    willAdopt(sessionId, event) {
+      return new Promise((resolve) => {
+        const owner = owners.get(sessionId);
+        resolve(owner === undefined ? false : owner.willAdopt(event));
+      });
     },
     isAdoption(sessionId, entry) {
       return owners.get(sessionId)?.isAdoption(entry) === true;
@@ -127,7 +129,9 @@ function createAdoptionSignal(): BackgroundAdoptionSignal {
     },
     registerOwner(sessionId, owner) {
       owners.set(sessionId, owner);
-      return () => unregisterOwner(owners, sessionId, owner);
+      return () => {
+        unregisterOwner(owners, sessionId, owner);
+      };
     },
     publish(notice, ctx) {
       deliverNotice(listeners, notice, ctx);

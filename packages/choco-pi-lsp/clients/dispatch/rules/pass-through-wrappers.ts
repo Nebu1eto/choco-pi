@@ -1,7 +1,6 @@
 import { isTestFile } from "../../file-utils.ts";
 import type { FactRule } from "../fact-provider-types.ts";
 import type { CommentSummary } from "../facts/comment-facts.ts";
-import type { FunctionSummary } from "../facts/function-facts.ts";
 import type { Diagnostic } from "../types.ts";
 
 const ALIAS_COMMENT_RE =
@@ -21,8 +20,8 @@ export const passThroughWrappersRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath) && !isTestFile(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const summaries = store.getFileFact<FunctionSummary[]>(ctx.filePath, "file.functionSummaries");
-    const comments = store.getFileFact<CommentSummary[]>(ctx.filePath, "file.comments");
+    const summaries = store.getFileFact(ctx.filePath, "file.functionSummaries");
+    const comments = store.getFileFact(ctx.filePath, "file.comments");
     if (!summaries || !comments) return [];
 
     const diagnostics: Diagnostic[] = [];

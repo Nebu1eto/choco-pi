@@ -1,4 +1,6 @@
-import { isRuntimeObject } from "../../tools/runtime-values.ts";
+import { bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
+import { isObjectRecord } from "../runtime-guards.ts";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -25,7 +27,25 @@ interface ProbeCacheEntry {
   transient?: boolean;
 }
 
-type ProbeCache = Record<string, ProbeCacheEntry>;
+interface ProbeCache {
+  [toolId: string]: ProbeCacheEntry;
+}
+
+const isProbeCacheEntry = compile(
+  obj({ path: str(), mtimeMs: num(), cachedAt: num(), transient: opt(bool()) }, { open: true }),
+).check;
+
+function parseProbeCache(contents: string): ProbeCache {
+  const parsed: unknown = JSON.parse(contents);
+  if (!isObjectRecord(parsed)) {
+    throw new Error("probe-cache root is not an object");
+  }
+  const cache: ProbeCache = {};
+  for (const [toolId, entry] of Object.entries(parsed)) {
+    if (isProbeCacheEntry(entry)) cache[toolId] = entry;
+  }
+  return cache;
+}
 
 const PROBE_CACHE_PATH = path.join(getGlobalPiLensDir(), "probe-cache.json");
 const PROBE_CACHE_LOCK_STALE_MS = 180_000;
@@ -47,16 +67,9 @@ const _probeCacheChangeVersions = new Map<string, number>();
 export async function readProbeCache(): Promise<ProbeCache> {
   if (_probeCache !== null) return _probeCache;
   try {
-    const raw = await fs.readFile(PROBE_CACHE_PATH, "utf-8");
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || !isRuntimeObject(parsed) || Array.isArray(parsed)) {
-      throw new Error("probe-cache root is not an object");
-    }
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    _probeCache = parsed as ProbeCache;
+    _probeCache = parseProbeCache(await fs.readFile(PROBE_CACHE_PATH, "utf-8"));
   } catch (err) {
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    const code = errorCode(err);
     if (code !== "ENOENT") {
       logSessionStart(
         `auto-install probe-cache: read failed (${code ?? "invalid"}); treating cache as unavailable`,
@@ -113,16 +126,10 @@ function snapshotProbeCacheChanges(): ProbeCacheFlushSnapshot {
 function deserializeProbeCache(contents: string | undefined): ProbeCache {
   if (contents === undefined) return {};
   try {
-    const parsed: unknown = JSON.parse(contents);
-    if (!parsed || !isRuntimeObject(parsed) || Array.isArray(parsed)) {
-      throw new Error("probe-cache root is not an object");
-    }
-    // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-    return parsed as ProbeCache;
+    return parseProbeCache(contents);
   } catch (err) {
     logSessionStart(
-      // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-      `auto-install probe-cache: write-side read was corrupt (${(err as Error).message}); recovering as empty`,
+      `auto-install probe-cache: write-side read was corrupt (${errorMessage(err)}); recovering as empty`,
     );
     return {};
   }
@@ -203,8 +210,7 @@ async function writeProbeCache(): Promise<ProbeCacheFlushResult> {
     return result;
   } catch (err) {
     logSessionStart(
-      // SAFETY: The preceding platform, strategy, status, or cache check establishes the branch-specific installer value used here.
-      `auto-install probe-cache: flush failed (${(err as NodeJS.ErrnoException | undefined)?.code ?? "write error"}); pending update retained`,
+      `auto-install probe-cache: flush failed (${errorCode(err) ?? "write error"}); pending update retained`,
     );
     scheduleProbeFlushRetry();
     return "failed";
@@ -254,7 +260,9 @@ async function verifyAstGrepProbePath(binPath: string): Promise<boolean> {
     proc.on("exit", (code) => {
       resolve(code === 0 && isAstGrepVersionOutput(output));
     });
-    proc.on("error", () => resolve(false));
+    proc.on("error", () => {
+      resolve(false);
+    });
   });
 }
 

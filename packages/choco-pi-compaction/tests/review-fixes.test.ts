@@ -92,9 +92,9 @@ test("manual arbitration compares instructions symmetrically; automatic triggers
 });
 
 test("the typed /compact bridge keeps every live registration and releases only its own", () => {
-  const root = async (host: CompactCommandHost): Promise<boolean> =>
-    host.session.sessionId === "root";
-  const child = async (): Promise<boolean> => false;
+  const root = (host: CompactCommandHost): Promise<boolean> =>
+    Promise.resolve(host.session.sessionId === "root");
+  const child = (): Promise<boolean> => Promise.resolve(false);
   installCompactCommandBridge(root);
   installCompactCommandBridge(child);
   try {
@@ -106,87 +106,96 @@ test("the typed /compact bridge keeps every live registration and releases only 
     releaseCompactCommandBridge(child);
   }
 });
-test("the threshold route falls back from an Anthropic lane that cannot serve to the text lane", () => {
-  const idle = { ownerKey: "k", ownerGeneration: 1, state: "idle" as const };
-  const lanes = ["text", "anthropic-native", "codex-native-v2"];
-  assert.equal(
-    thresholdLane({
+const THRESHOLD_LANES = ["text", "anthropic-native", "codex-native-v2"];
+const IDLE_STATUS = { ownerKey: "k", ownerGeneration: 1, state: "idle" as const };
+const REFUSED_STATUS = {
+  ...IDLE_STATUS,
+  state: "failed" as const,
+  backendId: "anthropic-native",
+  reason: "no-legal-cut" as const,
+};
+
+const THRESHOLD_CASES: readonly {
+  readonly input: Parameters<typeof thresholdLane>[0];
+  readonly expected: string;
+  readonly message?: string;
+}[] = [
+  {
+    input: {
       selected: "anthropic-native",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: true,
-      status: idle,
-    }),
-    "anthropic-native",
-  );
-  assert.equal(
-    thresholdLane({
+      status: IDLE_STATUS,
+    },
+    expected: "anthropic-native",
+  },
+  {
+    input: {
       selected: "anthropic-native",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: false,
-      status: idle,
-    }),
-    "text",
-    "no wire capture yet",
-  );
-  const refused = {
-    ...idle,
-    state: "failed" as const,
-    backendId: "anthropic-native",
-    reason: "no-legal-cut" as const,
-  };
-  assert.equal(
-    thresholdLane({
+      status: IDLE_STATUS,
+    },
+    expected: "text",
+    message: "no wire capture yet",
+  },
+  {
+    input: {
       selected: "anthropic-native",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: true,
-      status: refused,
-    }),
-    "text",
-    "the Anthropic lane just refused the cut",
-  );
-  const codexRefused = { ...refused, backendId: "codex-native-v2" };
-  assert.equal(
-    thresholdLane({
+      status: REFUSED_STATUS,
+    },
+    expected: "text",
+    message: "the Anthropic lane just refused the cut",
+  },
+  {
+    input: {
       selected: "codex-native-v2",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: true,
-      status: codexRefused,
-    }),
-    "codex-native-v2",
-    "a Codex-owned model never yields to text; Codex's handler owns it",
-  );
-  const throttled = { ...refused, reason: "429" as const };
-  assert.equal(
-    thresholdLane({
+      status: { ...REFUSED_STATUS, backendId: "codex-native-v2" },
+    },
+    expected: "codex-native-v2",
+    message: "a Codex-owned model never yields to text; Codex's handler owns it",
+  },
+  {
+    input: {
       selected: "anthropic-native",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: true,
-      status: throttled,
-    }),
-    "anthropic-native",
-    "a transport failure retries the same lane after its cooldown",
-  );
-  assert.equal(
-    thresholdLane({
+      status: { ...REFUSED_STATUS, reason: "429" as const },
+    },
+    expected: "anthropic-native",
+    message: "a transport failure retries the same lane after its cooldown",
+  },
+  {
+    input: {
       selected: "anthropic-native",
       backendIds: ["anthropic-native"],
       hasAnthropicCapture: false,
-      status: idle,
-    }),
-    "anthropic-native",
-    "no text lane to fall back to",
-  );
-  assert.equal(
-    thresholdLane({
+      status: IDLE_STATUS,
+    },
+    expected: "anthropic-native",
+    message: "no text lane to fall back to",
+  },
+  {
+    input: {
       selected: "anthropic-native",
-      backendIds: lanes,
+      backendIds: THRESHOLD_LANES,
       hasAnthropicCapture: true,
       anthropicDisabled: true,
-      status: idle,
-    }),
-    "text",
-    "a replay-disabled Anthropic lane yields to text even with a capture",
-  );
+      status: IDLE_STATUS,
+    },
+    expected: "text",
+    message: "a replay-disabled Anthropic lane yields to text even with a capture",
+  },
+];
+
+test("the threshold route falls back from an Anthropic lane that cannot serve to the text lane", () => {
+  for (const { input, expected, message } of THRESHOLD_CASES) {
+    assert.equal(thresholdLane(input), expected, message);
+  }
 });
 test("manual lanes: text and Anthropic owners keep their lanes, a Codex owner gets none", () => {
   const lanes = ["text", "anthropic-native", "codex-native-v2"];
@@ -221,7 +230,8 @@ test("manual lanes over real captures: non-200 only, usable, disabled, and with 
   const unbind = bindSessionProjection(sessionId, () => manager.buildSessionProjection().entries);
   const statuses: number[] = [];
   const stream = createCapturingStreamSimple({
-    fetch: async () => (statuses.shift() === 200 ? anthropicText("REVIEW-OK") : overloaded()),
+    fetch: () =>
+      Promise.resolve(statuses.shift() === 200 ? anthropicText("REVIEW-OK") : overloaded()),
   });
   const context = normalizeContext({
     messages: [{ role: "user", content: "REVIEW-PROMPT", timestamp: 0 }],

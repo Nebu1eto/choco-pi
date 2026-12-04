@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { hasMypyConfig } from "../../tool-policy.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -7,6 +6,7 @@ import {
   createAvailabilityChecker,
   resolveToolCommandWithInstallFallback,
 } from "./utils/runner-helpers.ts";
+import { resolveReportedPath } from "./utils/diagnostic-parsers.ts";
 
 const mypy = createAvailabilityChecker("mypy", "");
 
@@ -20,8 +20,7 @@ export function parseMypyOutput(raw: string, fallbackPath: string, cwd: string):
     if (level === "note") continue;
     const severity = level === "error" ? "error" : "warning";
     const rule = errorCode ?? "mypy";
-    const filePath =
-      file && file.trim() ? (path.isAbsolute(file) ? file : path.resolve(cwd, file)) : fallbackPath;
+    const filePath = resolveReportedPath(file, cwd, fallbackPath);
     diagnostics.push({
       id: `mypy-${lineNum}-${rule}`,
       message: errorCode ? `[${errorCode}] ${message}` : message,

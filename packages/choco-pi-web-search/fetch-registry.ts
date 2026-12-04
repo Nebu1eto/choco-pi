@@ -1,3 +1,4 @@
+import { isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { DeclaredWebLink } from "./declared-web-links.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
 
@@ -123,15 +124,10 @@ export interface WebAccessScopeCandidate {
   readonly listFetchTransports?: object;
 }
 
-interface WebAccessGlobalHost {
-  [WEB_ACCESS_SCOPE_SYMBOL]?: WebAccessScopeCandidate;
-}
-
-export function isWebAccessScopeLike(
-  candidate: WebAccessScopeCandidate | undefined,
-): candidate is WebAccessScope {
+export function isWebAccessScopeLike(candidate: RuntimeValue): candidate is WebAccessScope {
   return (
     candidate instanceof Object &&
+    isRuntimeRecord(candidate) &&
     candidate.scopeVersion === WEB_ACCESS_SCOPE_VERSION &&
     candidate.extractors instanceof Map &&
     candidate.transports instanceof Map &&
@@ -147,14 +143,26 @@ export function createWebAccessScope(): WebAccessScope {
   return new WebAccessScope();
 }
 
+function readWebAccessScopeSlot(): RuntimeValue {
+  const slot: unknown = Object.getOwnPropertyDescriptor(globalThis, WEB_ACCESS_SCOPE_SYMBOL)?.value;
+  return slot;
+}
+
+function writeWebAccessScopeSlot(scope: WebAccessScope): void {
+  Object.defineProperty(globalThis, WEB_ACCESS_SCOPE_SYMBOL, {
+    value: scope,
+    configurable: true,
+    enumerable: true,
+    writable: true,
+  });
+}
+
 /** Returns the singleton `WebAccessScope` from `globalThis`, creating it on first access. */
 export function getWebAccessScope(): WebAccessScope {
-  // SAFETY: Process-local typed slot keyed by WEB_ACCESS_SCOPE_SYMBOL on globalThis.
-  const host = globalThis as WebAccessGlobalHost;
-  const existing = host[WEB_ACCESS_SCOPE_SYMBOL];
+  const existing = readWebAccessScopeSlot();
   if (isWebAccessScopeLike(existing)) return existing;
   const scope = createWebAccessScope();
-  host[WEB_ACCESS_SCOPE_SYMBOL] = scope;
+  writeWebAccessScopeSlot(scope);
   return scope;
 }
 

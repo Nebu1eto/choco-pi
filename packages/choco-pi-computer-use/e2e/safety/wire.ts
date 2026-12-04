@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { connect } from "node:net";
-import { isJsonObject, isString, type JsonObject, type JsonValue } from "../../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../../src/json.ts";
 
 /** Commands the safety harness never sends and never lets the TS layer send. */
 export const FORBIDDEN_COMMANDS = new Set([
@@ -75,7 +75,11 @@ export class RequestLog {
     const snapshot = this.rows.map((row) => JSON.stringify(row)).join("\n");
     this.writing = this.writing
       .then(() => writeFile(this.path, snapshot ? `${snapshot}\n` : ""))
-      .catch((error: Error) => console.error(`request log write failed: ${error.message}`));
+      .catch((cause: unknown) => {
+        console.error(
+          `request log write failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+      });
     return this.writing;
   }
 }
@@ -118,7 +122,7 @@ export class Wire {
     const request: JsonObject = { id: `safety_${++this.counter}`, cmd, ...args };
     const row = this.log.add(request, "harness");
     const timeoutMs = options.timeoutMs ?? 15_000;
-    return await new Promise<Sent>((resolve, reject) => {
+    return new Promise<Sent>((resolve, reject) => {
       const client = connect(this.socket);
       let buffer = "";
       let done = false;
@@ -131,10 +135,9 @@ export class Wire {
         if (reply) resolve({ reply, row });
         else reject(new WireError(`${cmd}: ${error ?? "no reply"}`));
       };
-      const timer = setTimeout(
-        () => finish(undefined, `timed out after ${timeoutMs} ms`),
-        timeoutMs,
-      );
+      const timer = setTimeout(() => {
+        finish(undefined, `timed out after ${timeoutMs} ms`);
+      }, timeoutMs);
       client.setEncoding("utf8");
       client.on("connect", () => client.write(`${JSON.stringify(request)}\n`));
       client.on("data", (chunk: string) => {
@@ -142,7 +145,7 @@ export class Wire {
         const end = buffer.indexOf("\n");
         if (end < 0) return;
         try {
-          const value: JsonValue = JSON.parse(buffer.slice(0, end));
+          const value: unknown = JSON.parse(buffer.slice(0, end));
           finish(
             isJsonObject(value) ? value : undefined,
             isJsonObject(value) ? undefined : "non-object reply",
@@ -151,8 +154,12 @@ export class Wire {
           finish(undefined, error instanceof Error ? error.message : String(error));
         }
       });
-      client.on("error", (error) => finish(undefined, error.message));
-      client.on("close", () => finish(undefined, "connection closed without a reply"));
+      client.on("error", (error) => {
+        finish(undefined, error.message);
+      });
+      client.on("close", () => {
+        finish(undefined, "connection closed without a reply");
+      });
     });
   }
 

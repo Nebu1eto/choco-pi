@@ -6,8 +6,9 @@ import {
   type EventBus,
   type Extension,
   type ExtensionRuntime,
-  type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
+import { compile, obj, opt, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import shellsExtension from "../src/index.ts";
 import { ShellManager } from "../src/shell-manager.ts";
@@ -19,6 +20,7 @@ import {
   STOP_CONTROL_REPORT_CHANNEL,
   STOP_CONTROL_STOP_SHELLS_CHANNEL,
 } from "@choco-pi/shared/stop-control";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const managerKey = Symbol.for("choco-pi-shells:manager");
 const ROOT = "root-session";
@@ -49,12 +51,31 @@ function removeRegistry(): void {
   Reflect.deleteProperty(globalThis, STOP_CONTROL_REGISTRY_KEY);
 }
 
-interface Report {
-  requestId?: string;
-  participant?: string;
-  phase?: string;
-  counts?: { shells?: number };
-  detail?: string;
+const ReportSchema = obj(
+  {
+    requestId: opt(str()),
+    participant: opt(str()),
+    phase: opt(str()),
+    counts: opt(obj({ shells: opt(finiteNum()) }, { open: true })),
+    detail: opt(str()),
+  },
+  { open: true },
+);
+
+const isReport = compile(ReportSchema).check;
+const isStartedShell = compile(obj({ shell_id: str(), state: str() }, { open: true })).check;
+const isRefusedStart = compile(obj({ error: str() }, { open: true })).check;
+
+function startedShell(text: string) {
+  const value: unknown = JSON.parse(text);
+  assert.ok(isStartedShell(value));
+  return value;
+}
+
+function refusedStart(text: string) {
+  const value: unknown = JSON.parse(text);
+  assert.ok(isRefusedStart(value));
+  return value;
 }
 
 interface SentMessage {
@@ -102,17 +123,26 @@ async function activate() {
     messages.push({ options });
   };
   runtime.appendEntry = () => {};
-  const reports: Report[] = [];
+  const reports: Array<{
+    requestId?: string;
+    participant?: string;
+    phase?: string;
+    counts?: { shells?: number };
+    detail?: string;
+  }> = [];
   bus.on(STOP_CONTROL_REPORT_CHANNEL, (data) => {
-    reports.push(JSON.parse(JSON.stringify(data)));
+    const report: unknown = JSON.parse(JSON.stringify(data));
+    assert.ok(isReport(report));
+    reports.push(report);
   });
-  const ctx = {
+  const host = createHostFixtures(cwd);
+  const toolContext = host.makeToolContext({
     cwd,
     hasUI: false,
     mode: "json",
-    sessionManager: { getSessionId: () => ROOT, getEntries: () => [] },
-  };
-  const toolContext: ExtensionToolContext = Object.assign(Object.create(null), ctx);
+    sessionManager: host.makeSessionManager({ getSessionId: () => ROOT, getEntries: () => [] }),
+  });
+  const ctx = toolContext;
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
     const handlers = extension.handlers.get(name) ?? [];
     for (const handler of handlers) await handler(event, ctx);
@@ -134,7 +164,7 @@ async function activate() {
 }
 
 function manager(): ShellManager {
-  const entry = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
+  const entry: unknown = Object.getOwnPropertyDescriptor(globalThis, managerKey)?.value;
   assert.ok(entry instanceof ShellManager);
   return entry;
 }
@@ -176,7 +206,7 @@ test("stop-shells stops a TERM-resistant group for the listed owners only and ke
   const root = await activate();
   try {
     await root.fire("session_start", { type: "session_start" });
-    const started = JSON.parse(
+    const started = startedShell(
       await root.startShell("trap '' TERM; echo ready; while :; do sleep 0.2; done"),
     );
     const survivor = manager().start({
@@ -232,10 +262,10 @@ test("shell_start is refused while closed and works after reopen", async () => {
   try {
     await root.fire("session_start", { type: "session_start" });
     states.set(ROOT, { epoch: 1, closed: true });
-    assert.equal(JSON.parse(await root.startShell("sleep 5")).error, STOP_REFUSED);
+    assert.equal(refusedStart(await root.startShell("sleep 5")).error, STOP_REFUSED);
     assert.deepEqual(manager().list({ requesterId: ROOT, isAdmin: false }).shells, []);
     states.set(ROOT, { epoch: 2, closed: false });
-    const started = JSON.parse(await root.startShell("sleep 5"));
+    const started = startedShell(await root.startShell("sleep 5"));
     assert.equal(started.state, "running");
   } finally {
     await root.fire("session_shutdown", { type: "session_shutdown", reason: "quit" });

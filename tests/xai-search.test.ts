@@ -33,6 +33,7 @@ import {
   type XaiSearchAdapterOptions,
 } from "../profile/extensions/lib/xai-search.ts";
 import xaiSearchExtension from "../profile/extensions/xai-search.ts";
+import { bodyText } from "./helpers/runtime-load.ts";
 
 const API_KEY = "xai-secret-fixture-key";
 
@@ -71,19 +72,19 @@ function fakeRegistry(options: FakeRegistryOptions = {}): FakeRegistry {
     find: (provider, modelId) =>
       provider === "xai" && modelId === XAI_SEARCH_MODEL ? model : undefined,
     getAll: () => [model],
-    getApiKeyAndHeaders: async () => {
+    getApiKeyAndHeaders: () => {
       registry.credentialReads += 1;
-      return (
+      return Promise.resolve(
         options.auth ?? {
           ok: true,
           apiKey: API_KEY,
           headers: { "x-extra": "1" },
-        }
+        },
       );
     },
-    getApiKeyForProvider: async () => {
+    getApiKeyForProvider: () => {
       registry.credentialReads += 1;
-      return API_KEY;
+      return Promise.resolve(API_KEY);
     },
     isUsingOAuth: () => options.oauth ?? false,
   };
@@ -129,7 +130,7 @@ interface FetchCall {
 function recordingFetch(respond: (call: FetchCall) => Promise<Response> | Response) {
   const calls: FetchCall[] = [];
   const fetch: XaiFetch = async (url, init) => {
-    const body = JSON.parse(String(init.body));
+    const body: unknown = JSON.parse(bodyText(init.body));
     if (!isRequestBody(body)) throw new Error("unexpected xAI request body");
     const call: FetchCall = {
       url,
@@ -243,7 +244,7 @@ async function expectSearchError(
       return cause;
     }
   }
-  assert.fail(`expected SearchError(${kind})`);
+  return assert.fail(`expected SearchError(${kind})`);
 }
 
 test("default family order ends with xai and the adapter declares its contract", () => {
@@ -357,7 +358,7 @@ test("numResults limits sources and domain filters map to xAI filters", async ()
     { scope },
   );
   assert.equal(limited.results.length, 1);
-  assert.ok(limited.warnings?.some((warning) => /limited to 1/.test(warning)));
+  assert.ok(limited.warnings?.some((warning) => warning.includes("limited to 1")));
   assert.deepEqual(calls[0]?.body.tools[0], {
     type: "web_search",
     filters: { allowed_domains: ["x.ai", "wikipedia.org"] },
@@ -452,8 +453,8 @@ test("malformed bodies and empty outputs are invalid responses", async () => {
 });
 
 test("network failures are retryable network errors", async () => {
-  const fetch: XaiFetch = async () => {
-    throw new TypeError(`fetch failed for ${API_KEY}`);
+  const fetch: XaiFetch = () => {
+    return Promise.reject(new TypeError(`fetch failed for ${API_KEY}`));
   };
   const { scope } = setup(fetch);
   const error = await expectSearchError(
@@ -475,9 +476,20 @@ test("credential resolution failures are auth errors", async () => {
 function hangingFetch() {
   let observed: AbortSignal | undefined;
   const fetch: XaiFetch = (_url, init) =>
-    new Promise<Response>((_resolve, reject) => {
-      observed = init.signal ?? undefined;
-      init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+    new Promise<Response>((resolve) => {
+      const signal = init.signal ?? undefined;
+      observed = signal;
+      signal?.addEventListener(
+        "abort",
+        () => {
+          resolve(
+            new Promise<Response>(() => {
+              signal.throwIfAborted();
+            }),
+          );
+        },
+        { once: true },
+      );
     });
   return { fetch, signal: () => observed };
 }
@@ -527,9 +539,9 @@ test("explicit xai selection routes to the adapter even when earlier families ar
     transport: "fixture",
     capabilities: { actions: ["search"] },
     availability: () => ({ status: "available" }),
-    execute: async () => {
+    execute: () => {
       openaiCalls += 1;
-      return { answer: "openai", results: [] };
+      return Promise.resolve({ answer: "openai", results: [] });
     },
   });
   const auto = await search({ query: "fixture" }, { scope });
@@ -574,9 +586,9 @@ test("registration gate follows the configured auth status and never reads crede
     getProviderAuthStatus: (provider: string) => ({
       configured: provider === "xai" && configured,
     }),
-    getApiKeyForProvider: async () => {
+    getApiKeyForProvider: () => {
       credentialReads += 1;
-      return API_KEY;
+      return Promise.resolve(API_KEY);
     },
   };
   assert.equal(gate.sync(registry), false);

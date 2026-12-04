@@ -1,5 +1,7 @@
 import type { BoundaryValue as RuntimeBoundaryValue } from "../adapter/runtime-values.ts";
 
+export { isBoundaryArray, isMutableBoundaryArray } from "../adapter/runtime-values.ts";
+
 export type BoundaryValue = RuntimeBoundaryValue;
 
 export type BoundaryRecord = KeyedValues<BoundaryValue>;
@@ -9,7 +11,7 @@ interface KeyedValues<Value> {
 }
 
 export function isStringValue(value: BoundaryValue): value is string {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof String;
 }
 
@@ -19,6 +21,10 @@ export function isNumberValue(value: BoundaryValue): value is number {
 
 export function isBooleanValue(value: BoundaryValue): value is boolean {
   return value === true || value === false;
+}
+
+export function stringifyJson(value: BoundaryValue): string | undefined {
+  return JSON.stringify(value);
 }
 
 export function isObjectValue(value: BoundaryValue): value is BoundaryRecord {
@@ -42,11 +48,11 @@ export function isUndefinedValue(value: BoundaryValue): value is undefined {
 }
 
 export function isSymbolValue(value: BoundaryValue): value is symbol {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof Symbol;
 }
 
 export function isBigIntValue(value: BoundaryValue): value is bigint {
-  const boxed = Object(value);
+  const boxed: unknown = Object(value);
   return boxed !== value && boxed instanceof BigInt;
 }

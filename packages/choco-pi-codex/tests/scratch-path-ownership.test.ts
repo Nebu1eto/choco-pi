@@ -53,10 +53,10 @@ async function runPrintf(
 }
 
 test("exec_command exports the lineage root and scratch directory, a child keeping its parent's", async () => {
-  const inheritedRoot = process.env["PI_ROOT_SESSION_ID"];
-  const inheritedDir = process.env["PI_SCRATCH_DIR"];
-  delete process.env["PI_ROOT_SESSION_ID"];
-  delete process.env["PI_SCRATCH_DIR"];
+  const inheritedRoot = process.env.PI_ROOT_SESSION_ID;
+  const inheritedDir = process.env.PI_SCRATCH_DIR;
+  delete process.env.PI_ROOT_SESSION_ID;
+  delete process.env.PI_SCRATCH_DIR;
   const sessions = createLazyExecSessionManager({ env: { ...process.env } });
   const root = SessionManager.inMemory(tmpdir());
   const child = SessionManager.inMemory(tmpdir());
@@ -79,22 +79,22 @@ test("exec_command exports the lineage root and scratch directory, a child keepi
   } finally {
     unregisterScratchRoot(child.getSessionId());
     await sessions.shutdown();
-    if (inheritedRoot !== undefined) process.env["PI_ROOT_SESSION_ID"] = inheritedRoot;
-    if (inheritedDir !== undefined) process.env["PI_SCRATCH_DIR"] = inheritedDir;
+    if (inheritedRoot !== undefined) process.env.PI_ROOT_SESSION_ID = inheritedRoot;
+    if (inheritedDir !== undefined) process.env.PI_SCRATCH_DIR = inheritedDir;
   }
 });
 
 test("exec_command keeps an inherited PI_ROOT_SESSION_ID", async () => {
-  const previousRoot = process.env["PI_ROOT_SESSION_ID"];
-  delete process.env["PI_SCRATCH_DIR"];
-  process.env["PI_ROOT_SESSION_ID"] = "inherited-root";
+  const previousRoot = process.env.PI_ROOT_SESSION_ID;
+  delete process.env.PI_SCRATCH_DIR;
+  process.env.PI_ROOT_SESSION_ID = "inherited-root";
   const sessions = createLazyExecSessionManager({ env: { ...process.env } });
   try {
     const output = await runPrintf(sessions, SessionManager.inMemory(tmpdir()));
     assert.ok(output.includes("inherited-root|/tmp/choco-pi/inherited-root/|"), output);
   } finally {
-    if (previousRoot === undefined) delete process.env["PI_ROOT_SESSION_ID"];
-    else process.env["PI_ROOT_SESSION_ID"] = previousRoot;
+    if (previousRoot === undefined) delete process.env.PI_ROOT_SESSION_ID;
+    else process.env.PI_ROOT_SESSION_ID = previousRoot;
     await sessions.shutdown();
   }
 });

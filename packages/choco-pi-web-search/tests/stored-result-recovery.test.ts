@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,8 +22,10 @@ const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-stored-result-recovery-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 await writeFile(
-  join(agentDir, "web-search.json"),
-  JSON.stringify({ webSearch: { enabled: false }, autoOpenBrowser: false }),
+  join(agentDir, "settings.json"),
+  JSON.stringify({
+    chocoPi: { webSearch: { webSearch: { enabled: false }, autoOpenBrowser: false } },
+  }),
   "utf8",
 );
 
@@ -58,6 +61,22 @@ function conversationModel(): Model<Api> {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 100_000,
     maxTokens: 8_192,
+  };
+}
+
+function fixtureContextActions(model: Model<Api>): ExtensionContextActions {
+  return {
+    getModel: () => model,
+    getScopedModels: () => [],
+    isIdle: () => true,
+    isProjectTrusted: () => true,
+    getSignal: () => undefined,
+    abort: () => undefined,
+    hasPendingMessages: () => false,
+    shutdown: () => undefined,
+    getContextUsage: () => undefined,
+    compact: () => undefined,
+    getSystemPrompt: () => "fixture",
   };
 }
 
@@ -101,7 +120,7 @@ before(async () => {
   const actions = {
     sendMessage: () => undefined,
     sendUserMessage: () => undefined,
-    appendEntry: <Value>(customType: string, data?: Value) =>
+    appendEntry: (customType: string, data?: RuntimeValue) =>
       manager.appendCustomEntry(customType, data),
     appendUsage: ({ kind, provider, model, usage, note }) => {
       manager.appendUsage(kind, provider, model, usage, note);
@@ -117,24 +136,11 @@ before(async () => {
     },
     refreshTools: () => undefined,
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => Promise.resolve(true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => undefined,
   } satisfies ExtensionActions;
-  const model = conversationModel();
-  const contextActions = {
-    getModel: () => model,
-    getScopedModels: () => [],
-    isIdle: () => true,
-    isProjectTrusted: () => true,
-    getSignal: () => undefined,
-    abort: () => undefined,
-    hasPendingMessages: () => false,
-    shutdown: () => undefined,
-    getContextUsage: () => undefined,
-    compact: () => undefined,
-    getSystemPrompt: () => "fixture",
-  } satisfies ExtensionContextActions;
+  const contextActions = fixtureContextActions(conversationModel());
   runner.bindCore(actions, contextActions);
   activeTools = runner.getAllRegisteredTools().map(({ definition }) => definition.name);
   await runner.emit({ type: "session_start", reason: "startup" });

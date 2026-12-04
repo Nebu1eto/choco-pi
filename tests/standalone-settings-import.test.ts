@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { compile, map, obj, unknown } from "@earendil-works/pi-schema";
 
-import { isJsonRecord, type JsonRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
 import { FUZZY_FILE_MENTIONS_SETTING } from "../profile/extensions/prompt-editor.ts";
 import {
   DEFAULT_PROFILE_MODEL_THINKING_LEVELS,
@@ -37,6 +37,7 @@ import {
   readSettingsSeed,
   seedStatePath,
 } from "../scripts/standalone/settings-seed.ts";
+import { runWhileSettingsLocked } from "./helpers/settings-lock-contention.ts";
 
 const runFile = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -51,13 +52,13 @@ async function scratch(t: test.TestContext): Promise<string> {
   return directory;
 }
 
-async function readJson(file: string): Promise<JsonRecord> {
-  const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
-  assert.ok(isJsonRecord(parsed), `${file} holds a JSON object`);
+async function readJson(file: string): Promise<JsonObject> {
+  const parsed = jsonObjectOf(parseJsonValue(await readFile(file, "utf8")));
+  assert.ok(parsed, `${file} holds a JSON object`);
   return parsed;
 }
 
-async function writeJson(file: string, value: JsonRecord): Promise<void> {
+async function writeJson(file: string, value: JsonObject): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
 }
@@ -75,11 +76,34 @@ async function seededAgent(directory: string): Promise<string> {
   return agentDir;
 }
 
-async function piSettings(directory: string, settings: JsonRecord): Promise<string> {
+async function piSettings(directory: string, settings: JsonObject): Promise<string> {
   const file = path.join(directory, "pi-home", ".pi", "agent", "settings.json");
   await writeJson(file, settings);
   return file;
 }
+
+const SETTINGS_IMPORT_MODULE = new URL("../scripts/standalone/settings-import.ts", import.meta.url);
+
+test("a key Pi sets under the lock while the import waits keeps Pi's value", async (t) => {
+  const directory = await scratch(t);
+  const agentDir = await seededAgent(directory);
+  const settingsPath = path.join(agentDir, "settings.json");
+  const source = await piSettings(directory, { theme: "dracula", steeringMode: "all" });
+  await runWhileSettingsLocked(
+    agentDir,
+    { module: SETTINGS_IMPORT_MODULE, exportName: "importPiSettings", args: [agentDir, source] },
+    async () => {
+      const current = await readJson(settingsPath);
+      await writeFile(settingsPath, `${JSON.stringify({ ...current, theme: "written-by-pi" })}\n`);
+    },
+  );
+  const settings = await readJson(settingsPath);
+  assert.equal(settings.theme, "written-by-pi");
+  assert.equal(settings.steeringMode, "all");
+  const record = await readImportRecord(agentDir);
+  assert.deepEqual(record?.imported, ["steeringMode"]);
+  assert.deepEqual(record?.kept, ["theme"]);
+});
 
 async function whileReadOnly<Result>(directory: string, body: () => Promise<Result>) {
   await chmod(directory, 0o500);
@@ -331,7 +355,7 @@ test("a second import refuses without --force, and --force never replaces or re-
   ]);
 });
 
-test("the import record is written before settings.json: a failed settings write imports nothing, at most once", async (t) => {
+test("a failed settings write leaves no import record, so the import can run again", async (t) => {
   if (rootSkip !== null) {
     t.skip(rootSkip);
     return;
@@ -343,14 +367,12 @@ test("the import record is written before settings.json: a failed settings write
   const source = await piSettings(directory, { theme: "dracula" });
   await whileReadOnly(agentDir, () => assert.rejects(importPiSettings(agentDir, source), /EACCES/));
   assert.equal(await readFile(settingsPath, "utf8"), before, "settings.json is unchanged");
-  assert.deepEqual((await readImportRecord(agentDir))?.imported, ["theme"]);
-  await assert.rejects(importPiSettings(agentDir, source), /already imported/);
-  const forced = await importPiSettings(agentDir, source, { force: true });
-  assert.deepEqual(forced.imported, []);
-  assert.equal((await readJson(settingsPath)).theme, "nord-dark");
+  assert.equal(await readImportRecord(agentDir), null, "no record claims keys that never landed");
+  assert.deepEqual((await importPiSettings(agentDir, source)).imported, ["theme"]);
+  assert.equal((await readJson(settingsPath)).theme, "dracula");
 });
 
-test("a failed record write leaves settings.json unchanged and the import can run again", async (t) => {
+test("a failed record write after the settings landed lets a rerun record the import", async (t) => {
   if (rootSkip !== null) {
     t.skip(rootSkip);
     return;
@@ -358,14 +380,15 @@ test("a failed record write leaves settings.json unchanged and the import can ru
   const directory = await scratch(t);
   const agentDir = await seededAgent(directory);
   const settingsPath = path.join(agentDir, "settings.json");
-  const before = await readFile(settingsPath, "utf8");
   const source = await piSettings(directory, { theme: "dracula" });
   await whileReadOnly(path.dirname(importRecordPath(agentDir)), () =>
     assert.rejects(importPiSettings(agentDir, source), /EACCES/),
   );
-  assert.equal(await readFile(settingsPath, "utf8"), before);
+  assert.equal((await readJson(settingsPath)).theme, "dracula", "the settings commit landed");
   assert.equal(await readImportRecord(agentDir), null);
-  assert.deepEqual((await importPiSettings(agentDir, source)).imported, ["theme"]);
+  const rerun = await importPiSettings(agentDir, source);
+  assert.deepEqual(rerun.imported, [], "the rerun changes nothing");
+  assert.notEqual(await readImportRecord(agentDir), null, "the rerun records the import");
 });
 
 test("the seed never overwrites a key the import set", async (t) => {
@@ -517,6 +540,7 @@ test("the legacy profile install writes no import or seed state", async (t) => {
   await assert.rejects(readFile(seedStatePath(agentDir)), { code: "ENOENT" });
   const settings = await readJson(path.join(agentDir, "settings.json"));
   assert.deepEqual(Object.keys(settings).toSorted(), [
+    "chocoPi",
     "enabledModels",
     "extensions",
     "modelThinkingLevels",
@@ -524,4 +548,7 @@ test("the legacy profile install writes no import or seed state", async (t) => {
     "prompts",
     "skills",
   ]);
+  const chocoPi = jsonObjectOf(settings.chocoPi);
+  assert.ok(chocoPi, "the profile defaults live in chocoPi");
+  assert.deepEqual(Object.keys(chocoPi).toSorted(), ["codex", "ui"]);
 });

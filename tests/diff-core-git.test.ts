@@ -24,6 +24,8 @@ import { createDiffStore } from "../profile/extensions/lib/changes/git/store.ts"
 import { parseGitDiff } from "../profile/extensions/lib/changes/patch.ts";
 import { defaultExecRunner } from "../profile/extensions/review/core/git.ts";
 import type { DiffFile } from "../profile/extensions/review/core/types.ts";
+import { isObject, isString } from "../profile/extensions/lib/runtime-values.ts";
+import { compareCodeUnits } from "./helpers/code-unit-order.ts";
 
 const execFileAsync = promisify(execFile);
 const TEMP_ROOT = tmpdir();
@@ -128,8 +130,9 @@ const QUOTE_NAME = 'say "hi".txt';
 const SPACE_NAME = "sp ace ü日本.txt";
 const TWO_MB = 2 * 1024 * 1024;
 
-test("uncommitted snapshot lists every change kind with counts, flags, and exact names", async (t) => {
-  const root = await initRepository(join(await tempDirectory(t), "repo"));
+type Snapshot = Awaited<ReturnType<typeof snapshotOf>>;
+
+async function commitEveryChangeKindBase(root: string): Promise<void> {
   await put(root, "modified.txt", lines(30));
   await put(root, "deleted.txt", "remove me\n");
   await put(root, "rename-old.txt", lines(5, "rename"));
@@ -141,7 +144,9 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   await put(root, NEWLINE_NAME, "before\n");
   await put(root, "big.txt", "small\n");
   await commitAll(root, "base");
+}
 
+async function makeEveryChangeKind(root: string): Promise<void> {
   const modified = lines(30).split("\n");
   modified[3] = "line four changed";
   await put(root, "modified.txt", modified.join("\n"));
@@ -165,22 +170,21 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   await put(root, "untracked/deep/new.txt", "a\nb\nc\n");
   await put(root, "untracked-binary.bin", new Uint8Array([65, 0, 66]));
   await put(root, "untracked-big.txt", "y".repeat(TWO_MB));
+}
 
-  const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
-  const snapshot = await snapshotOf(store);
-  const files = byPath(snapshot.files);
-
+function assertSnapshotHeader(root: string, snapshot: Snapshot): void {
   assert.equal(snapshot.repoRoot, root);
   assert.equal(snapshot.branch, "main");
   assert.match(snapshot.head ?? "", /^[0-9a-f]{40,64}$/);
   assert.deepEqual(
     snapshot.files.map((file) => file.path),
-    snapshot.files.map((file) => file.path).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    snapshot.files.map((file) => file.path).sort(compareCodeUnits),
   );
   assert.equal(snapshot.omittedFiles, 0);
   assert.equal(snapshot.totals.files, snapshot.files.length);
+}
 
+function assertTrackedChangeSummaries(files: Map<string, FileSummary>): void {
   assert.deepEqual(pick(files, "modified.txt"), {
     path: "modified.txt",
     status: "modified",
@@ -210,6 +214,9 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
     assert.equal(file.additions, 1);
     assert.equal(file.deletions, 1);
   }
+}
+
+function assertAddedAndUntrackedSummaries(files: Map<string, FileSummary>): void {
   const stagedAdded = pick(files, "staged-added.txt");
   assert.equal(stagedAdded.status, "added");
   assert.equal(stagedAdded.additions, 2);
@@ -231,36 +238,37 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   assert.equal(pick(files, "untracked-binary.bin").binary, true);
   assert.equal(pick(files, "untracked-binary.bin").additions, null);
   assert.equal(pick(files, "untracked-big.txt").additions, null, "too large to count");
+}
 
-  const reviewFile = async (path: string) => {
-    const tracked = await git(
-      root,
-      "diff",
-      "--patch",
-      "-M",
-      "-C",
-      "--no-color",
-      "HEAD",
-      "--",
-      path,
-    );
-    const raw =
-      tracked ||
-      (await execFileAsync(
-        "git",
-        ["diff", "--patch", "--no-color", "--no-index", "--", "/dev/null", path],
-        {
-          cwd: root,
-          env: FIXTURE_ENV,
-          encoding: "utf8",
-        },
-      ).then(
-        (result) => result.stdout,
-        (error: { stdout: string }) => error.stdout,
-      ));
-    return parseGitDiff(raw, "", "").files[0];
-  };
+async function untrackedPatch(root: string, path: string): Promise<string> {
+  return execFileAsync(
+    "git",
+    ["diff", "--patch", "--no-color", "--no-index", "--", "/dev/null", path],
+    {
+      cwd: root,
+      env: FIXTURE_ENV,
+      encoding: "utf8",
+    },
+  ).then(
+    (result) => result.stdout,
+    (cause: unknown) => {
+      assert.ok(isObject(cause) && cause !== null && "stdout" in cause && isString(cause.stdout));
+      return cause.stdout;
+    },
+  );
+}
 
+async function reviewParserFile(root: string, path: string): Promise<DiffFile | undefined> {
+  const tracked = await git(root, "diff", "--patch", "-M", "-C", "--no-color", "HEAD", "--", path);
+  const raw = tracked || (await untrackedPatch(root, path));
+  return parseGitDiff(raw, "", "").files[0];
+}
+
+async function assertBodiesMatchReviewParser(
+  root: string,
+  store: DiffStore,
+  snapshot: Snapshot,
+): Promise<void> {
   const modifiedBody = await store.loadFile("modified.txt");
   assert.equal(modifiedBody.revision, snapshot.revision);
   const modifiedFile = textOf(modifiedBody.body);
@@ -268,22 +276,28 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   assert.equal(modifiedFile.additions, 1);
   assert.deepEqual(
     modifiedFile.hunks.map((hunk) => hunk.id),
-    (await reviewFile("modified.txt"))?.hunks.map((hunk) => hunk.id),
+    (await reviewParserFile(root, "modified.txt"))?.hunks.map((hunk) => hunk.id),
     "hunk ids match /review's parser",
   );
   const untrackedFile = textOf((await store.loadFile("untracked/deep/new.txt")).body);
   assert.equal(untrackedFile.kind, "added");
   assert.deepEqual(
     untrackedFile.hunks.map((hunk) => [hunk.id, hunk.lines]),
-    (await reviewFile("untracked/deep/new.txt"))?.hunks.map((hunk) => [hunk.id, hunk.lines]),
+    (await reviewParserFile(root, "untracked/deep/new.txt"))?.hunks.map((hunk) => [
+      hunk.id,
+      hunk.lines,
+    ]),
   );
+}
 
+function lineTexts(file: DiffFile): string[] {
+  return file.hunks.flatMap((hunk) => hunk.lines.map((line) => `${line.kind}:${line.text}`));
+}
+
+async function assertTextBodiesOfEveryChangeKind(store: DiffStore): Promise<void> {
   const newlineFile = textOf((await store.loadFile(NEWLINE_NAME)).body);
   assert.equal(newlineFile.path, NEWLINE_NAME);
-  assert.deepEqual(
-    newlineFile.hunks.flatMap((hunk) => hunk.lines.map((line) => `${line.kind}:${line.text}`)),
-    ["del:before", "add:after"],
-  );
+  assert.deepEqual(lineTexts(newlineFile), ["del:before", "add:after"]);
   const quoteFile = textOf((await store.loadFile(QUOTE_NAME)).body);
   assert.equal(quoteFile.path, QUOTE_NAME);
   assert.equal(quoteFile.additions, 1);
@@ -296,12 +310,11 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   assert.equal(deletedFile.kind, "deleted");
   assert.equal(deletedFile.deletions, 1);
   const typeFile = textOf((await store.loadFile("type.txt")).body);
-  assert.deepEqual(
-    typeFile.hunks.flatMap((hunk) => hunk.lines.map((line) => `${line.kind}:${line.text}`)),
-    ["del:regular file", "add:modified.txt"],
-  );
+  assert.deepEqual(lineTexts(typeFile), ["del:regular file", "add:modified.txt"]);
   assert.equal(textOf((await store.loadFile("staged-added.txt")).body).additions, 2);
+}
 
+async function assertBinaryAndOversizedBodies(store: DiffStore): Promise<void> {
   assert.deepEqual((await store.loadFile("binary.bin")).body, { kind: "binary" });
   assert.deepEqual((await store.loadFile("untracked-binary.bin")).body, { kind: "binary" });
   const bigBody = (await store.loadFile("big.txt")).body;
@@ -310,7 +323,13 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
     bigBody.kind === "too-large" && bigBody.bytes > TWO_MB && bigBody.limit === 1024 * 1024,
   );
   assert.equal((await store.loadFile("untracked-big.txt")).body.kind, "too-large");
+}
 
+async function assertRevertedFilesReadAsGone(
+  root: string,
+  store: DiffStore,
+  snapshot: Snapshot,
+): Promise<void> {
   assert.deepEqual((await store.loadFile("not-listed.txt")).body, { kind: "gone" });
   await git(root, "checkout", "--", QUOTE_NAME);
   assert.deepEqual((await store.loadFile(QUOTE_NAME)).body.kind, "text", "cached before revert");
@@ -319,6 +338,27 @@ test("uncommitted snapshot lists every change kind with counts, flags, and exact
   assert.ok(afterRevert.revision > snapshot.revision);
   assert.equal(byPath(afterRevert.files).has(QUOTE_NAME), false);
   assert.deepEqual((await store.loadFile(QUOTE_NAME)).body, { kind: "gone" });
+}
+
+test("uncommitted snapshot lists every change kind with counts, flags, and exact names", async (t) => {
+  const root = await initRepository(join(await tempDirectory(t), "repo"));
+  await commitEveryChangeKindBase(root);
+  await makeEveryChangeKind(root);
+
+  const store = createDiffStore({ cwd: root });
+  t.after(() => {
+    store.dispose();
+  });
+  const snapshot = await snapshotOf(store);
+  const files = byPath(snapshot.files);
+
+  assertSnapshotHeader(root, snapshot);
+  assertTrackedChangeSummaries(files);
+  assertAddedAndUntrackedSummaries(files);
+  await assertBodiesMatchReviewParser(root, store, snapshot);
+  await assertTextBodiesOfEveryChangeKind(store);
+  await assertBinaryAndOversizedBodies(store);
+  await assertRevertedFilesReadAsGone(root, store, snapshot);
 });
 
 test("a body read for a file reverted since the snapshot reports gone", async (t) => {
@@ -327,7 +367,9 @@ test("a body read for a file reverted since the snapshot reports gone", async (t
   await commitAll(root, "base");
   await put(root, "a.txt", "two\n");
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await snapshotOf(store);
   await git(root, "checkout", "--", "a.txt");
   assert.deepEqual((await store.loadFile("a.txt")).body, { kind: "gone" });
@@ -346,7 +388,9 @@ test("conflicted files are listed as conflicted with a readable body", async (t)
   await assert.rejects(git(root, "merge", "-q", "other"));
 
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const files = byPath((await snapshotOf(store)).files);
   const conflicted = pick(files, "c.txt");
   assert.equal(conflicted.status, "conflicted");
@@ -362,7 +406,9 @@ test("a repository with no commits lists staged and untracked files against the 
   await put(root, "loose.txt", "c\n");
 
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const snapshot = await snapshotOf(store);
   assert.equal(snapshot.head, null);
   assert.equal(snapshot.branch, "main");
@@ -384,7 +430,9 @@ test("detached HEAD, a subdirectory cwd, and a linked worktree keep repository-r
   await put(root, "sub/inner.txt", "inner changed\n");
 
   const store = createDiffStore({ cwd: join(root, "sub") });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const snapshot = await snapshotOf(store);
   assert.equal(snapshot.branch, null);
   assert.equal(snapshot.repoRoot, root);
@@ -399,7 +447,9 @@ test("detached HEAD, a subdirectory cwd, and a linked worktree keep repository-r
   await put(worktree, "sub/inner.txt", "from worktree\n");
   await put(worktree, "wt-new.txt", "new\n");
   const linked = createDiffStore({ cwd: worktree });
-  t.after(() => linked.dispose());
+  t.after(() => {
+    linked.dispose();
+  });
   const linkedSnapshot = await snapshotOf(linked);
   assert.equal(linkedSnapshot.repoRoot, worktree);
   assert.equal(linkedSnapshot.branch, "linked-branch");
@@ -420,9 +470,14 @@ test("a cwd outside any repository reports not-a-repository without throwing", a
     () => true,
     () => false,
   );
-  if (probe) return t.skip("temporary directory is inside a git repository");
+  if (probe) {
+    t.skip("temporary directory is inside a git repository");
+    return;
+  }
   const store = createDiffStore({ cwd: plain });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   assert.deepEqual(store.getState(), { kind: "not-a-repository", cwd: plain });
   assert.deepEqual((await store.loadFile("x")).body.kind, "unreadable");
@@ -446,7 +501,9 @@ test("submodule entries are listed and their body is unreadable with a reason", 
   await git(inner, "commit", "-qam", "s2");
 
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const files = byPath((await snapshotOf(store)).files);
   assert.equal(pick(files, "sm").status, "modified");
   const body = (await store.loadFile("sm")).body;
@@ -470,9 +527,13 @@ test("branch-base and since-checkpoint sources compare the working tree with the
 
   const store = createDiffStore({
     cwd: root,
-    checkpoints: { listTurns: async () => [{ turnIndex: 0, tree: baseTree, label: "Turn 1" }] },
+    checkpoints: {
+      listTurns: () => Promise.resolve([{ turnIndex: 0, tree: baseTree, label: "Turn 1" }]),
+    },
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   assert.deepEqual(
     (await snapshotOf(store)).files.map((file) => file.path),
     ["shared.txt"],
@@ -519,7 +580,9 @@ test("refreshing never writes the index even when status would refresh stat data
   };
 
   const store = createDiffStore({ cwd: root, exec: defaultExecRunner });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await touchFiles();
   const before = await stat(index);
   const snapshot = await snapshotOf(store);
@@ -546,7 +609,9 @@ test("the listed-file cap counts the rest in omittedFiles and totals", async (t)
   await commitAll(root, "base");
   for (let index = 0; index < 5; index += 1) await put(root, `f${index}.txt`, "x\ny\n");
   const store = createDiffStore({ cwd: root, limits: { maxFiles: 3, maxUntrackedReads: 2 } });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   const snapshot = await snapshotOf(store);
   assert.deepEqual(
     snapshot.files.map((file) => [file.path, file.additions]),

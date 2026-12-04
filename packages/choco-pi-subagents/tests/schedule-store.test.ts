@@ -13,6 +13,8 @@ import {
   ScheduleStore,
 } from "../src/schedule-store.ts";
 import type { ScheduledSubagent, ScheduleStoreData } from "../src/types.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
+import { scheduleStoreDataValidator } from "../src/schedule-store.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -39,7 +41,7 @@ function job(id: string, name = id): ScheduledSubagent {
 }
 
 async function readStore(path: string): Promise<ScheduleStoreData> {
-  return JSON.parse(await readFile(path, "utf-8"));
+  return parseJson(await readFile(path, "utf-8"), scheduleStoreDataValidator);
 }
 
 async function deadPid(): Promise<number> {
@@ -143,4 +145,23 @@ test("one store's mutations apply in call order and reload on open", async (t) =
   assert.equal(await reopened.remove("a"), true);
   await reopened.deleteFileIfEmpty();
   await assert.rejects(readFile(path, "utf-8"), { code: "ENOENT" });
+});
+
+test("a job scheduled with thinking off survives a reopen and a later save", async (t) => {
+  const path = resolveStorePath(await tempDir(t), "session-4");
+  const store = await ScheduleStore.open(path);
+  assert.equal(await store.add({ ...job("quiet"), thinking: "off" }), true);
+
+  const reopened = await ScheduleStore.open(path);
+  assert.equal(reopened.get("quiet")?.thinking, "off");
+
+  assert.equal(await reopened.add(job("other")), true);
+  const stored = await readStore(path);
+  assert.deepEqual(
+    stored.jobs.map((j) => [j.id, j.thinking]),
+    [
+      ["quiet", "off"],
+      ["other", undefined],
+    ],
+  );
 });

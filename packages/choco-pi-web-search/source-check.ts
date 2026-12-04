@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { arr, bool, compile, lit, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { generateId, getResult, storeResult } from "./storage.ts";
 import type { SearchResult } from "./search-types.ts";
 import type { ExtractedContent } from "./extract.ts";
+import { nonEmptyString } from "./value-guards.ts";
 
 export type SourceQuality =
   | "official_docs"
@@ -161,7 +163,7 @@ export function buildPassages(
     }
     const page = fetchedByUrl.get(source.url);
     if (page && !page.error && page.content) {
-      const passageHint = source.snippet?.trim() || hint;
+      const passageHint = nonEmptyString(source.snippet?.trim()) ?? hint;
       for (const [index, span] of extractRelevantSpans(page.content, passageHint).entries()) {
         passages.push({
           passage_id: passageId(source.rank, index + 1),
@@ -221,7 +223,7 @@ function markerIsNegated(value: string, marker: string): boolean {
     .join("\\s+");
   const markerPattern = new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, "i");
   const match = markerPattern.exec(value);
-  if (!match || match.index === undefined) return false;
+  if (match?.index === undefined) return false;
   const matchedMarker = match[0].replace(/^[^a-z0-9]+/i, "");
   const beforeMarker = value.slice(0, match.index + match[0].length - matchedMarker.length);
   return /(?:^|[^a-z0-9])(?:not|no|never|without)\s+$/i.test(beforeMarker);
@@ -313,39 +315,60 @@ export interface BuildArtifactInput {
   domainFilter?: string[];
 }
 
-export function buildResearchArtifact(input: BuildArtifactInput): ResearchArtifact {
-  const filters = input.domainFilter ?? [];
+function researchSource(
+  result: RankedSearchResult,
+  index: number,
+  page: ExtractedContent | undefined,
+): ResearchSource {
+  const source: ResearchSource = {
+    rank: result.rank ?? index + 1,
+    url: result.url,
+    title: result.title,
+    snippet: result.snippet,
+    quality: classifySource(result.url),
+    fetched: Boolean(page && !page.error),
+  };
+  if (!page) return source;
+  source.fetch_timestamp = Date.now();
+  if (page.error) source.fetch_error = page.error;
+  else source.content_hash = hashContent(page.content);
+  return source;
+}
+
+function uniqueResearchSources(input: BuildArtifactInput): ResearchSource[] {
   const fetchedByUrl = new Map((input.fetched ?? []).map((page) => [page.url, page]));
-  const sources: ResearchSource[] = [];
   const seen = new Set<string>();
+  const sources: ResearchSource[] = [];
   for (const [index, result] of input.results.entries()) {
     if (seen.has(result.url)) continue;
     seen.add(result.url);
-    const page = fetchedByUrl.get(result.url);
-    const fetched = Boolean(page && !page.error);
-    const source: ResearchSource = {
-      rank: result.rank ?? index + 1,
-      url: result.url,
-      title: result.title,
-      snippet: result.snippet,
-      quality: classifySource(result.url),
-      fetched,
-    };
-    if (page) source.fetch_timestamp = Date.now();
-    if (page && !page.error) source.content_hash = hashContent(page.content);
-    if (page?.error) source.fetch_error = page.error;
-    sources.push(source);
+    sources.push(researchSource(result, index, fetchedByUrl.get(result.url)));
   }
-  const passages = buildPassages(sources, input.fetched, input.query);
-  const domainInclude = filters.filter((domain) => !domain.startsWith("-"));
-  const domainExclude = filters
-    .filter((domain) => domain.startsWith("-"))
-    .map((domain) => domain.slice(1));
+  return sources;
+}
+
+function researchFilters(input: BuildArtifactInput): NonNullable<ResearchArtifact["filters"]> {
+  const filters = input.domainFilter ?? [];
   const filtersValue: NonNullable<ResearchArtifact["filters"]> = {
-    domain_include: domainInclude,
-    domain_exclude: domainExclude,
+    domain_include: filters.filter((domain) => !domain.startsWith("-")),
+    domain_exclude: filters
+      .filter((domain) => domain.startsWith("-"))
+      .map((domain) => domain.slice(1)),
   };
   if (input.recency !== undefined) filtersValue.recency = input.recency;
+  return filtersValue;
+}
+
+function applyArtifactAttribution(artifact: ResearchArtifact, input: BuildArtifactInput): void {
+  if (input.provider !== undefined) artifact.provider = input.provider;
+  if (input.backend !== undefined) artifact.backend = input.backend;
+  if (input.warnings?.length) artifact.warnings = [...input.warnings];
+  if (input.summary !== undefined) artifact.summary = input.summary;
+}
+
+export function buildResearchArtifact(input: BuildArtifactInput): ResearchArtifact {
+  const sources = uniqueResearchSources(input);
+  const passages = buildPassages(sources, input.fetched, input.query);
   const artifact: ResearchArtifact = {
     id: generateId(),
     type: "research",
@@ -353,12 +376,9 @@ export function buildResearchArtifact(input: BuildArtifactInput): ResearchArtifa
     query: input.query,
     sources,
     passages,
-    filters: filtersValue,
+    filters: researchFilters(input),
   };
-  if (input.provider !== undefined) artifact.provider = input.provider;
-  if (input.backend !== undefined) artifact.backend = input.backend;
-  if (input.warnings?.length) artifact.warnings = [...input.warnings];
-  if (input.summary !== undefined) artifact.summary = input.summary;
+  applyArtifactAttribution(artifact, input);
   if (passages.length > 0)
     artifact.content_hash = hashContent(passages.map((passage) => passage.text).join("\n"));
   return artifact;
@@ -381,166 +401,87 @@ export function storeResearchArtifact(artifact: ResearchArtifact): void {
   });
 }
 
-function isObject<Value>(value: Value): value is Value & object {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isString<Value>(value: Value): value is Value & string {
-  return Object.prototype.toString.call(value) === "[object String]";
-}
-
-function isNumber<Value>(value: Value): value is Value & number {
-  return Object.prototype.toString.call(value) === "[object Number]" && Number.isFinite(value);
-}
-
-function isBoolean<Value>(value: Value): value is Value & boolean {
-  return value === true || value === false;
-}
-
-function isStringArray<Value>(value: Value): value is Value & string[] {
-  return Array.isArray(value) && value.every(isString);
-}
-
-function isSourceQuality<Value>(value: Value): value is Value & SourceQuality {
-  return (
-    value === "official_docs" ||
-    value === "vendor_docs" ||
-    value === "repo_issue" ||
-    value === "blog" ||
-    value === "forum" ||
-    value === "news" ||
-    value === "unknown"
-  );
-}
-
-function isClaimStatus<Value>(value: Value): value is Value & ClaimStatus {
-  return (
-    value === "supported" ||
-    value === "contradicted" ||
-    value === "unclear" ||
-    value === "missing-evidence"
-  );
-}
-
-function isRecencyFilter<Value>(value: Value): value is Value & RecencyFilter {
-  return value === "day" || value === "week" || value === "month" || value === "year";
-}
-
-function isResearchSource<Value>(value: Value): value is Value & ResearchSource {
-  return (
-    isObject(value) &&
-    "rank" in value &&
-    isNumber(value.rank) &&
-    "url" in value &&
-    isString(value.url) &&
-    "title" in value &&
-    isString(value.title) &&
-    "quality" in value &&
-    isSourceQuality(value.quality) &&
-    (!("snippet" in value) || isString(value.snippet)) &&
-    (!("fetch_timestamp" in value) || isNumber(value.fetch_timestamp)) &&
-    (!("content_hash" in value) || isString(value.content_hash)) &&
-    (!("fetched" in value) || isBoolean(value.fetched)) &&
-    (!("fetch_error" in value) || isString(value.fetch_error))
-  );
-}
-
-function isExtractionSpan<Value>(value: Value): value is Value & { start: number; end: number } {
-  return (
-    isObject(value) &&
-    "start" in value &&
-    isNumber(value.start) &&
-    "end" in value &&
-    isNumber(value.end)
-  );
-}
-
-function isResearchPassage<Value>(value: Value): value is Value & ResearchPassage {
-  return (
-    isObject(value) &&
-    "passage_id" in value &&
-    isString(value.passage_id) &&
-    "source_url" in value &&
-    isString(value.source_url) &&
-    "source_rank" in value &&
-    isNumber(value.source_rank) &&
-    "text" in value &&
-    isString(value.text) &&
-    (!("extraction_span" in value) || isExtractionSpan(value.extraction_span)) &&
-    (!("content_hash" in value) || isString(value.content_hash))
-  );
-}
-
-function isClaimAssessment<Value>(value: Value): value is Value & ClaimAssessment {
-  return (
-    isObject(value) &&
-    "claim" in value &&
-    isString(value.claim) &&
-    "status" in value &&
-    isClaimStatus(value.status) &&
-    "supporting_passages" in value &&
-    isStringArray(value.supporting_passages) &&
-    "contradicting_passages" in value &&
-    isStringArray(value.contradicting_passages) &&
-    "rationale" in value &&
-    isString(value.rationale) &&
-    "confidence" in value &&
-    isNumber(value.confidence)
-  );
-}
-
-function isResearchFilters<Value>(
-  value: Value,
-): value is Value & NonNullable<ResearchArtifact["filters"]> {
-  return (
-    isObject(value) &&
-    (!("recency" in value) || isRecencyFilter(value.recency)) &&
-    (!("domain_include" in value) || isStringArray(value.domain_include)) &&
-    (!("domain_exclude" in value) || isStringArray(value.domain_exclude))
-  );
-}
-
-function isResearchError<Value>(value: Value): value is Value & { query: string; error: string } {
-  return (
-    isObject(value) &&
-    "query" in value &&
-    isString(value.query) &&
-    "error" in value &&
-    isString(value.error)
-  );
-}
+const StringListSchema = arr(str());
+const ResearchSourceSchema = obj(
+  {
+    rank: num(),
+    url: str(),
+    title: str(),
+    quality: oneOf([
+      "official_docs",
+      "vendor_docs",
+      "repo_issue",
+      "blog",
+      "forum",
+      "news",
+      "unknown",
+    ] as const),
+    snippet: opt(str()),
+    fetch_timestamp: opt(num()),
+    content_hash: opt(str()),
+    fetched: opt(bool()),
+    fetch_error: opt(str()),
+  },
+  { open: true },
+);
+const ResearchPassageSchema = obj(
+  {
+    passage_id: str(),
+    source_url: str(),
+    source_rank: num(),
+    text: str(),
+    extraction_span: opt(obj({ start: num(), end: num() }, { open: true })),
+    content_hash: opt(str()),
+  },
+  { open: true },
+);
+const ClaimAssessmentSchema = obj(
+  {
+    claim: str(),
+    status: oneOf(["supported", "contradicted", "unclear", "missing-evidence"] as const),
+    supporting_passages: StringListSchema,
+    contradicting_passages: StringListSchema,
+    rationale: str(),
+    confidence: num(),
+  },
+  { open: true },
+);
+const ResearchArtifactSchema = obj(
+  {
+    id: str(),
+    type: lit("research"),
+    timestamp: num(),
+    query: str(),
+    sources: arr(ResearchSourceSchema),
+    passages: arr(ResearchPassageSchema),
+    claims: opt(arr(ClaimAssessmentSchema)),
+    provider: opt(str()),
+    backend: opt(str()),
+    warnings: opt(StringListSchema),
+    summary: opt(str()),
+    content_hash: opt(str()),
+    filters: opt(
+      obj(
+        {
+          recency: opt(oneOf(["day", "week", "month", "year"] as const)),
+          domain_include: opt(StringListSchema),
+          domain_exclude: opt(StringListSchema),
+        },
+        { open: true },
+      ),
+    ),
+    errors: opt(arr(obj({ query: str(), error: str() }, { open: true }))),
+  },
+  { open: true },
+);
+const matchesResearchArtifactSchema = compile(ResearchArtifactSchema).check;
 
 function isResearchArtifact<Value>(value: Value): value is Value & ResearchArtifact {
-  return (
-    isObject(value) &&
-    "id" in value &&
-    isString(value.id) &&
-    "type" in value &&
-    value.type === "research" &&
-    "timestamp" in value &&
-    isNumber(value.timestamp) &&
-    "query" in value &&
-    isString(value.query) &&
-    "sources" in value &&
-    Array.isArray(value.sources) &&
-    value.sources.every(isResearchSource) &&
-    "passages" in value &&
-    Array.isArray(value.passages) &&
-    value.passages.every(isResearchPassage) &&
-    (!("claims" in value) ||
-      (Array.isArray(value.claims) && value.claims.every(isClaimAssessment))) &&
-    (!("provider" in value) || isString(value.provider)) &&
-    (!("backend" in value) || isString(value.backend)) &&
-    (!("warnings" in value) || isStringArray(value.warnings)) &&
-    (!("summary" in value) || isString(value.summary)) &&
-    (!("content_hash" in value) || isString(value.content_hash)) &&
-    (!("filters" in value) || isResearchFilters(value.filters)) &&
-    (!("errors" in value) || (Array.isArray(value.errors) && value.errors.every(isResearchError)))
-  );
+  return matchesResearchArtifactSchema(value);
 }
 
 export function getResearchArtifact(id: string): ResearchArtifact | null {
   const data = getResult(id);
-  if (!data || data.type !== "research" || !isResearchArtifact(data.artifact)) return null;
+  if (data?.type !== "research" || !isResearchArtifact(data.artifact)) return null;
   return data.artifact;
 }

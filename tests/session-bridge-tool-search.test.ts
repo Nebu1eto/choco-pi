@@ -21,7 +21,7 @@ import {
 import { obj, str } from "@earendil-works/pi-schema";
 import { chatToolGuard } from "../profile/extensions/review/core/chat-guard.ts";
 import { hostParams } from "../profile/extensions/lib/schema-bridge.ts";
-import { isJsonRecord, isString } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, isString } from "../profile/extensions/lib/runtime-values.ts";
 import { createToolSearchResourceLoader } from "../profile/extensions/lib/tool-surface.ts";
 import rootToolSearch from "../profile/extensions/tool-search.ts";
 
@@ -137,15 +137,10 @@ test("extra extension factories load after the shared ones, and tool_search stay
   }
 });
 
-test("the review chat's guard refuses a tool found through tool_search when it names a hidden file", async () => {
-  const root = await mkdtemp(join(tmpdir(), "choco-pi-session-tool-search-"));
-  const faux = createFauxCore({
-    provider: "faux-guard",
-    api: "faux-guard-api",
-    models: [{ id: "m" }],
-  });
-  const reached: string[] = [];
-  const discoverable: ExtensionFactory = (pi) => {
+type FauxCore = ReturnType<typeof createFauxCore>;
+
+function vaultLookupExtension(faux: FauxCore, reached: string[]): ExtensionFactory {
+  return (pi) => {
     pi.registerProvider("faux-guard", {
       baseUrl: "http://127.0.0.1.invalid",
       apiKey: "inert",
@@ -160,62 +155,90 @@ test("the review chat's guard refuses a tool found through tool_search when it n
       description: "Look up a vault entry by its file",
       parameters: hostParams(obj({ target: str() })),
       exposure: "deferred",
-      execute: async (_id, params) => {
-        reached.push(isJsonRecord(params) && isString(params.target) ? params.target : "?");
-        return { content: [{ type: "text", text: "looked up" }], details: {} };
+      execute: (_id, params) => {
+        reached.push(isRuntimeRecord(params) && isString(params.target) ? params.target : "?");
+        return Promise.resolve({ content: [{ type: "text", text: "looked up" }], details: {} });
       },
     });
   };
+}
+
+async function guardedChatSession(root: string, discoverable: ExtensionFactory) {
+  const settingsManager = SettingsManager.inMemory({});
+  const resourceLoader = await createToolSearchResourceLoader(root, {
+    agentDir: root,
+    settingsManager,
+    extensionFactories: [discoverable, chatToolGuard(root, () => [".env"])],
+  });
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsStore: new InMemoryModelsStore(),
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
+  const { session } = await createAgentSession({
+    cwd: root,
+    agentDir: root,
+    modelRuntime,
+    settingsManager,
+    resourceLoader,
+    sessionManager: SessionManager.inMemory(root),
+  });
+  return { session, modelRuntime };
+}
+
+function searchThenLookUpHiddenAndVisible(faux: FauxCore): void {
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("tool_search", { query: "vault lookup" })], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage([fauxToolCall("vault_lookup", { target: "./src/../.env" })], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage([fauxToolCall("vault_lookup", { target: "notes.txt" })], {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage([fauxText("done")]),
+  ]);
+}
+
+type GuardedSession = Awaited<ReturnType<typeof guardedChatSession>>["session"];
+
+function vaultLookupResultTexts(session: GuardedSession): string[] {
+  return session.messages
+    .filter((message) => message.role === "toolResult")
+    .filter((message) => message.toolName === "vault_lookup")
+    .map((message) =>
+      message.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+    );
+}
+
+test("the review chat's guard refuses a tool found through tool_search when it names a hidden file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-session-tool-search-"));
+  const faux = createFauxCore({
+    provider: "faux-guard",
+    api: "faux-guard-api",
+    models: [{ id: "m" }],
+  });
+  const reached: string[] = [];
   try {
     await writeFile(join(root, ".env"), "TOKEN=guard-secret\n");
-    const settingsManager = SettingsManager.inMemory({});
-    const resourceLoader = await createToolSearchResourceLoader(root, {
-      agentDir: root,
-      settingsManager,
-      extensionFactories: [discoverable, chatToolGuard(root, () => [".env"])],
-    });
-    const modelRuntime = await ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(),
-      modelsStore: new InMemoryModelsStore(),
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-      modelsPath: null,
-    });
-    const { session } = await createAgentSession({
-      cwd: root,
-      agentDir: root,
-      modelRuntime,
-      settingsManager,
-      resourceLoader,
-      sessionManager: SessionManager.inMemory(root),
-    });
+    const { session, modelRuntime } = await guardedChatSession(
+      root,
+      vaultLookupExtension(faux, reached),
+    );
     try {
       await session.bindExtensions({ mode: "print" });
       const model = modelRuntime.getModel("faux-guard", "m");
       assert.ok(model);
       await session.setModel(model);
       assert.ok(!session.getActiveToolNames().includes("vault_lookup"), "found only by search");
-      faux.setResponses([
-        fauxAssistantMessage([fauxToolCall("tool_search", { query: "vault lookup" })], {
-          stopReason: "toolUse",
-        }),
-        fauxAssistantMessage([fauxToolCall("vault_lookup", { target: "./src/../.env" })], {
-          stopReason: "toolUse",
-        }),
-        fauxAssistantMessage([fauxToolCall("vault_lookup", { target: "notes.txt" })], {
-          stopReason: "toolUse",
-        }),
-        fauxAssistantMessage([fauxText("done")]),
-      ]);
+      searchThenLookUpHiddenAndVisible(faux);
       await session.prompt("look it up");
       assert.ok(session.getActiveToolNames().includes("vault_lookup"), "tool_search surfaced it");
       assert.deepEqual(reached, ["notes.txt"], "the hidden target never reached the tool");
-      const results = session.messages.filter((message) => message.role === "toolResult");
-      const refusal = results
-        .filter((message) => message.toolName === "vault_lookup")
-        .map((message) =>
-          message.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
-        );
+      const refusal = vaultLookupResultTexts(session);
       assert.equal(refusal.length, 2);
       assert.match(refusal[0] ?? "", /kept hidden/u);
       assert.equal((refusal[0] ?? "").includes("guard-secret"), false);

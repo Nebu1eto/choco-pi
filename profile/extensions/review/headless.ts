@@ -101,127 +101,179 @@ function guardedPickerHost(ui: HeadlessReviewUi, isCurrent: () => boolean): Targ
   };
 }
 
-export async function presentHeadlessReview(options: PresentHeadlessReviewOptions): Promise<void> {
-  const request = options.request;
-  const cwd = options.cwd;
-  const sessionId = options.sessionId;
-  const ui = options.ui;
-  const dependencies = options.dependencies;
-  const runner = dependencies.runner ?? defaultExecRunner;
-  const store = dependencies.store ?? createReviewStore();
-  const readConfig = dependencies.loadConfig ?? loadReviewConfig;
-  const provider = dependencies.checkpointProvider;
-  const readTargetDiff = dependencies.readTargetDiff;
-  const isCurrent = dependencies.isCurrent;
-  const markdown = editorRendersMarkdown(dependencies.env ?? process.env);
-  const formatFailure = markdown
-    ? (prefix: string, detail: string) => markdownFailure(prefix.trimEnd(), detail)
-    : (prefix: string, detail: string) => `${prefix}${detail}`;
-  const pickerNotice = (message: string): string =>
-    message.startsWith(PULL_REQUESTS_UNAVAILABLE)
-      ? formatFailure(PULL_REQUESTS_UNAVAILABLE, message.slice(PULL_REQUESTS_UNAVAILABLE.length))
-      : message;
+type NoticeType = "info" | "warning" | "error";
 
-  const notify = (message: string, type: "info" | "warning" | "error"): void => {
-    const safe = markdown ? message : headlessSafeText(message);
-    if (isCurrent()) ui.notify(boundedNotification(safe), type);
+type HeadlessRun = {
+  options: PresentHeadlessReviewOptions;
+  runner: ExecRunner;
+  store: ReviewStore;
+  provider: SessionCheckpointProvider;
+  isCurrent: () => boolean;
+  markdown: boolean;
+};
+
+const PULL_REQUEST_NEEDS_TUI = "Pull request review requires Pi's TUI in this phase.";
+
+function headlessRun(options: PresentHeadlessReviewOptions): HeadlessRun {
+  const { dependencies } = options;
+  return {
+    options,
+    runner: dependencies.runner ?? defaultExecRunner,
+    store: dependencies.store ?? createReviewStore(),
+    provider: dependencies.checkpointProvider,
+    isCurrent: dependencies.isCurrent,
+    markdown: editorRendersMarkdown(dependencies.env ?? process.env),
   };
+}
 
-  try {
-    if (request.action === "review" && request.target.kind === "pr") {
-      notify("Pull request review requires Pi's TUI in this phase.", "warning");
-      return;
-    }
-    const root = await repositoryRoot(cwd, runner);
-    if (!isCurrent()) return;
-    const repository = repoKey(root);
-    let target: ReviewTarget | undefined;
+function formatFailure(run: HeadlessRun, prefix: string, detail: string): string {
+  return run.markdown ? markdownFailure(prefix.trimEnd(), detail) : `${prefix}${detail}`;
+}
 
-    if (request.action === "pick") {
-      const deferredNotifications: Array<{
-        message: string;
-        type: "info" | "warning" | "error";
-      }> = [];
-      let pickerOpened = false;
-      target = await chooseReviewTarget(
-        {
-          cwd,
-          sessionId,
-          ui: {
-            notify: (message, type = "info") => deferredNotifications.push({ message, type }),
-            select: async (title, choices) => {
-              pickerOpened = true;
-              if (!isCurrent()) return undefined;
-              const selected = await ui.select(title, choices);
-              return isCurrent() ? selected : undefined;
-            },
-          },
+function pickerNotice(run: HeadlessRun, message: string): string {
+  if (!message.startsWith(PULL_REQUESTS_UNAVAILABLE)) return message;
+  return formatFailure(
+    run,
+    PULL_REQUESTS_UNAVAILABLE,
+    message.slice(PULL_REQUESTS_UNAVAILABLE.length),
+  );
+}
+
+function notifyHeadless(run: HeadlessRun, message: string, type: NoticeType): void {
+  const safe = run.markdown ? message : headlessSafeText(message);
+  if (run.isCurrent()) run.options.ui.notify(boundedNotification(safe), type);
+}
+
+async function pickTarget(run: HeadlessRun): Promise<ReviewTarget | undefined> {
+  const { options, isCurrent } = run;
+  const deferredNotifications: Array<{ message: string; type: NoticeType }> = [];
+  let pickerOpened = false;
+  const target = await chooseReviewTarget(
+    {
+      cwd: options.cwd,
+      sessionId: options.sessionId,
+      ui: {
+        notify: (message, type = "info") => deferredNotifications.push({ message, type }),
+        select: async (title, choices) => {
+          pickerOpened = true;
+          if (!isCurrent()) return undefined;
+          const selected = await options.ui.select(title, choices);
+          return isCurrent() ? selected : undefined;
         },
-        provider,
-        runner,
-        isCurrent,
-      );
-      if (!isCurrent()) return;
-      for (const deferred of deferredNotifications) {
-        notify(pickerNotice(deferred.message), deferred.type);
-      }
-      if (!target) {
-        if (pickerOpened) notify("Review target selection was cancelled.", "info");
-        return;
-      }
-    } else if (request.action === "resume") {
-      const preferred = await pickReviewRecord(guardedPickerHost(ui, isCurrent), store, repository);
-      if (!isCurrent()) return;
-      if (!preferred) {
-        notify("No saved review was selected.", "info");
-        return;
-      }
-      target = preferred.target;
-    } else {
-      target = request.target;
-    }
+      },
+    },
+    run.provider,
+    run.runner,
+    isCurrent,
+  );
+  if (!isCurrent()) return undefined;
+  for (const deferred of deferredNotifications) {
+    notifyHeadless(run, pickerNotice(run, deferred.message), deferred.type);
+  }
+  if (!target && pickerOpened)
+    notifyHeadless(run, "Review target selection was cancelled.", "info");
+  return target;
+}
 
-    if (target.kind === "pr") {
-      notify("Pull request review requires Pi's TUI in this phase.", "warning");
-      return;
-    }
-    if (
-      (target.kind === "session" || target.kind === "session-turn") &&
-      target.sessionId !== sessionId
-    ) {
-      notify(
-        "That review belongs to another Pi session, whose checkpoints are not loaded. Open that session to resume it; branch review remains available here.",
-        "warning",
-      );
-      return;
-    }
+async function resumeTarget(
+  run: HeadlessRun,
+  repository: string,
+): Promise<ReviewTarget | undefined> {
+  const host = guardedPickerHost(run.options.ui, run.isCurrent);
+  const preferred = await pickReviewRecord(host, run.store, repository);
+  if (!run.isCurrent()) return undefined;
+  if (!preferred) {
+    notifyHeadless(run, "No saved review was selected.", "info");
+    return undefined;
+  }
+  return preferred.target;
+}
 
-    const config = await readConfig({ cwd: root });
-    if (!isCurrent()) return;
-    const model = await readTargetDiff(root, target, provider, runner, isCurrent);
-    if (!isCurrent()) return;
-    const assessments = assessDiff(model, config);
-    const savedReviews = await store.list(repository);
-    if (!isCurrent()) return;
-    const presentation = createHeadlessReviewPresentation({
-      target,
-      model,
-      assessments,
-      savedReviews,
-      format: markdown ? "markdown" : "plain",
-    });
-    if (!markdown) {
-      notify(renderHeadlessReview(presentation).join("\n"), "info");
-    } else if (isCurrent()) {
-      ui.notify(boundedNotification(renderHeadlessReviewMarkdown(presentation)), "info");
-    }
+async function resolveTarget(
+  run: HeadlessRun,
+  repository: string,
+): Promise<ReviewTarget | undefined> {
+  const { request } = run.options;
+  if (request.action === "pick") return pickTarget(run);
+  if (request.action === "resume") return resumeTarget(run, repository);
+  return request.target;
+}
+
+function targetRefusal(target: ReviewTarget, sessionId: string): string | undefined {
+  if (target.kind === "pr") return PULL_REQUEST_NEEDS_TUI;
+  if (
+    (target.kind === "session" || target.kind === "session-turn") &&
+    target.sessionId !== sessionId
+  )
+    return "That review belongs to another Pi session, whose checkpoints are not loaded. Open that session to resume it; branch review remains available here.";
+  return undefined;
+}
+
+async function presentTarget(
+  run: HeadlessRun,
+  root: string,
+  repository: string,
+  target: ReviewTarget,
+): Promise<void> {
+  const { dependencies, ui } = run.options;
+  const readConfig = dependencies.loadConfig ?? loadReviewConfig;
+  const config = await readConfig({ cwd: root });
+  if (!run.isCurrent()) return;
+  const model = await dependencies.readTargetDiff(
+    root,
+    target,
+    run.provider,
+    run.runner,
+    run.isCurrent,
+  );
+  if (!run.isCurrent()) return;
+  const assessments = assessDiff(model, config);
+  const savedReviews = await run.store.list(repository);
+  if (!run.isCurrent()) return;
+  const presentation = createHeadlessReviewPresentation({
+    target,
+    model,
+    assessments,
+    savedReviews,
+    format: run.markdown ? "markdown" : "plain",
+  });
+  if (!run.markdown) {
+    notifyHeadless(run, renderHeadlessReview(presentation).join("\n"), "info");
+  } else if (run.isCurrent()) {
+    ui.notify(boundedNotification(renderHeadlessReviewMarkdown(presentation)), "info");
+  }
+}
+
+async function reviewHeadlessly(run: HeadlessRun): Promise<void> {
+  const { request, cwd, sessionId } = run.options;
+  if (request.action === "review" && request.target.kind === "pr") {
+    notifyHeadless(run, PULL_REQUEST_NEEDS_TUI, "warning");
+    return;
+  }
+  const root = await repositoryRoot(cwd, run.runner);
+  if (!run.isCurrent()) return;
+  const repository = repoKey(root);
+  const target = await resolveTarget(run, repository);
+  if (!target) return;
+  const refusal = targetRefusal(target, sessionId);
+  if (refusal) {
+    notifyHeadless(run, refusal, "warning");
+    return;
+  }
+  await presentTarget(run, root, repository, target);
+}
+
+export async function presentHeadlessReview(options: PresentHeadlessReviewOptions): Promise<void> {
+  const run = headlessRun(options);
+  try {
+    await reviewHeadlessly(run);
   } catch (error) {
-    if (!isCurrent()) {
+    if (!run.isCurrent()) {
       if (error instanceof DiffLoadCancelledError) return;
       rethrowUnlessStaleContext(error);
       return;
     }
     const detail = error instanceof Error ? error.message : String(error);
-    notify(formatFailure("Review failed: ", detail), "error");
+    notifyHeadless(run, formatFailure(run, "Review failed: ", detail), "error");
   }
 }

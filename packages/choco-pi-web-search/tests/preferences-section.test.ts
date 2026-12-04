@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -12,7 +12,7 @@ const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-web-search-pref-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
-const { loadWebSearchConfig } = await import("../config-loader.ts");
+const { loadWebSearchConfig, readWebSearchConfigStrict } = await import("../config-loader.ts");
 const {
   buildPriorityChoices,
   buildWebSearchPreferencesSection,
@@ -35,7 +35,7 @@ test("buildPriorityChoices merges built-ins, aliases, custom families, and searc
     transport: "http",
     capabilities: { actions: ["search"] },
     availability: () => ({ status: "available" }),
-    execute: async () => ({ answer: "", results: [] }),
+    execute: () => Promise.resolve({ answer: "", results: [] }),
   });
   const choices = buildPriorityChoices(
     scope,
@@ -90,7 +90,7 @@ test("web search preferences section edits and persists priority, summary, model
   const submenu = priorityItem.submenu("auto", (value) => {
     committed = value;
   });
-  assert.ok(submenu.handleInput);
+  assert.ok(submenu.handleInput !== undefined);
   assert.ok(submenu.render(100).some((line) => line.includes("Web search priority order")));
   // Open picker with "a", confirm first item ("google/gemini-3.5-flash-lite")
   submenu.handleInput("a");
@@ -111,7 +111,7 @@ test("web search preferences section edits and persists priority, summary, model
   section.handleChange("webSearch.allowBilledApiFallback", "on");
   await waitForWebSearchPreferenceWrites();
 
-  const persisted = JSON.parse(await readFile(join(agentDir, "web-search.json"), "utf8"));
+  const persisted = await readWebSearchConfigStrict();
   assert.deepEqual(persisted.priority, [
     "openai-codex/gpt-6.1-terra",
     "google/gemini-3.5-flash-lite",
@@ -133,7 +133,7 @@ test("web search preferences section edits and persists priority, summary, model
   section.handleChange("webSearch.priority", "auto");
   section.handleChange("webSearch.summaryModel", "auto");
   await waitForWebSearchPreferenceWrites();
-  const afterReset = JSON.parse(await readFile(join(agentDir, "web-search.json"), "utf8"));
+  const afterReset = await readWebSearchConfigStrict();
   assert.equal(afterReset.priority, undefined);
   assert.equal(afterReset.summaryModel, undefined);
 });

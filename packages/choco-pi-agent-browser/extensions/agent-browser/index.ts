@@ -39,25 +39,7 @@ import { registerAgentBrowserSearchAdapters } from "./lib/web-search-backend-reg
 import { createDeferredAgentBrowserWebSearchTool } from "./lib/web-search-registration.ts";
 
 type AgentBrowserTool = ToolDefinition<typeof AGENT_BROWSER_HOST_PARAMS>;
-type RuntimeEvent =
-  | BeforeAgentStartEvent
-  | SessionShutdownEvent
-  | SessionStartEvent
-  | SessionTreeEvent
-  | ToolCallEvent
-  | ToolResultEvent;
-type RuntimeEventName =
-  | "before_agent_start"
-  | "session_shutdown"
-  | "session_start"
-  | "session_tree"
-  | "tool_call"
-  | "tool_result";
-
-interface CapturedRuntime {
-  handlers: Map<RuntimeEventName, CapturedHandler>;
-  tool: AgentBrowserTool;
-}
+type Awaitable<Value> = Value | Promise<Value>;
 
 type DeferredToolResultEventResult = {
   content?: AgentToolResult<unknown>["content"];
@@ -66,15 +48,47 @@ type DeferredToolResultEventResult = {
   usage?: ToolResultEvent["usage"];
 };
 
-type CapturedResult =
-  | BeforeAgentStartEventResult
-  | DeferredToolResultEventResult
-  | ToolCallEventResult
-  | void;
-type CapturedHandler = (
-  event: RuntimeEvent,
-  ctx: ExtensionContext,
-) => CapturedResult | Promise<CapturedResult>;
+interface RuntimeHandlers {
+  before_agent_start?: (
+    event: BeforeAgentStartEvent,
+    ctx: ExtensionContext,
+  ) => Awaitable<BeforeAgentStartEventResult | void>;
+  session_shutdown?: (event: SessionShutdownEvent, ctx: ExtensionContext) => Awaitable<void>;
+  session_start?: (event: SessionStartEvent, ctx: ExtensionContext) => Awaitable<void>;
+  session_tree?: (event: SessionTreeEvent, ctx: ExtensionContext) => Awaitable<void>;
+  tool_call?: (
+    event: ToolCallEvent,
+    ctx: ExtensionContext,
+  ) => Awaitable<ToolCallEventResult | void>;
+  tool_result?: (
+    event: ToolResultEvent,
+    ctx: ExtensionContext,
+  ) => Awaitable<DeferredToolResultEventResult | void>;
+}
+
+type RuntimeEventName = keyof RuntimeHandlers;
+
+const RUNTIME_EVENT_NAMES = [
+  "session_start",
+  "session_tree",
+  "session_shutdown",
+  "before_agent_start",
+  "tool_call",
+  "tool_result",
+] as const satisfies readonly RuntimeEventName[];
+
+interface CapturedRuntime {
+  handlers: RuntimeHandlers;
+  tool: ToolDefinition;
+}
+
+interface RuntimeRegistrationCollector {
+  on: <Name extends RuntimeEventName>(
+    eventName: Name,
+    handler: NonNullable<RuntimeHandlers[Name]>,
+  ) => void;
+  registerTool: (candidate: ToolDefinition) => void;
+}
 
 interface InstalledDocsPaths {
   readmePath: string;
@@ -97,51 +111,85 @@ function shouldIncludeProjectConfig(
   return ctx?.isProjectTrusted?.() ?? true;
 }
 
+function isExtensionApiMember(
+  api: ExtensionAPI,
+  property: string | symbol,
+): property is keyof ExtensionAPI {
+  return property in api;
+}
+
+function createRuntimeRegistrationProxy(
+  pi: ExtensionAPI,
+  collector: RuntimeRegistrationCollector,
+): ExtensionAPI {
+  return new Proxy(pi, {
+    get(target, property) {
+      if (property === "on") return collector.on;
+      if (property === "registerTool") return collector.registerTool;
+      return isExtensionApiMember(target, property) ? target[property] : undefined;
+    },
+  });
+}
+
 async function captureRuntime(pi: ExtensionAPI): Promise<CapturedRuntime> {
-  const handlers = new Map<RuntimeEventName, CapturedHandler>();
-  let tool: AgentBrowserTool | undefined;
-  const captureHandler = (eventName: RuntimeEventName, handler: CapturedHandler): void => {
-    handlers.set(eventName, handler);
-  };
-  const captureTool = (candidate: ToolDefinition): void => {
-    if (candidate.name !== "agent_browser") return;
-    // SAFETY: runtime-extension registers agent_browser with the same AGENT_BROWSER_HOST_PARAMS schema imported above.
-    tool = candidate as AgentBrowserTool;
-  };
-  // SAFETY: runtimePi inherits the live host API and replaces only registration methods with collectors.
-  const runtimePi = Object.create(pi) as ExtensionAPI;
-  Object.defineProperties(runtimePi, {
-    on: { value: captureHandler },
-    registerTool: { value: captureTool },
+  const handlers: RuntimeHandlers = {};
+  let tool: ToolDefinition | undefined;
+  const runtimePi = createRuntimeRegistrationProxy(pi, {
+    on: (eventName, handler) => {
+      handlers[eventName] = handler;
+    },
+    registerTool: (candidate) => {
+      if (candidate.name === "agent_browser") tool = candidate;
+    },
   });
   const runtimeExtension = await import("./lib/runtime-extension.ts");
   runtimeExtension.default(runtimePi);
   if (!tool) throw new Error("agent_browser runtime did not register its tool implementation.");
-  for (const eventName of [
-    "session_start",
-    "session_tree",
-    "session_shutdown",
-    "before_agent_start",
-    "tool_call",
-    "tool_result",
-  ] as const) {
-    if (!handlers.has(eventName))
+  for (const eventName of RUNTIME_EVENT_NAMES) {
+    if (!handlers[eventName])
       throw new Error(`agent_browser runtime did not register its ${eventName} handler.`);
   }
   return { handlers, tool };
 }
 
-async function dispatchRuntimeEvent<Result>(
+async function requireRuntimeHandler<Name extends RuntimeEventName>(
   runtimePromise: Promise<CapturedRuntime>,
-  eventName: RuntimeEventName,
-  event: RuntimeEvent,
-  ctx: ExtensionContext,
-): Promise<Result | void> {
+  eventName: Name,
+): Promise<NonNullable<RuntimeHandlers[Name]>> {
   const runtime = await runtimePromise;
-  const handler = runtime.handlers.get(eventName);
+  const handler = runtime.handlers[eventName];
   if (!handler) throw new Error(`agent_browser runtime handler ${eventName} is unavailable.`);
-  // SAFETY: each proxy is registered for the same Pi event name captured from runtime-extension.
-  return (await handler(event, ctx)) as Result | void;
+  return handler;
+}
+
+function registerRuntimeEventProxies(
+  pi: ExtensionAPI,
+  getRuntime: () => Promise<CapturedRuntime>,
+): void {
+  pi.on("session_start", async (event, ctx) => {
+    await (
+      await requireRuntimeHandler(getRuntime(), "session_start")
+    )(event, ctx);
+  });
+  pi.on("session_tree", async (event, ctx) => {
+    await (
+      await requireRuntimeHandler(getRuntime(), "session_tree")
+    )(event, ctx);
+  });
+  pi.on("session_shutdown", async (event, ctx) => {
+    await (
+      await requireRuntimeHandler(getRuntime(), "session_shutdown")
+    )(event, ctx);
+  });
+  pi.on("before_agent_start", async (event, ctx) =>
+    (await requireRuntimeHandler(getRuntime(), "before_agent_start"))(event, ctx),
+  );
+  pi.on("tool_call", async (event, ctx) =>
+    (await requireRuntimeHandler(getRuntime(), "tool_call"))(event, ctx),
+  );
+  pi.on("tool_result", async (event, ctx) =>
+    (await requireRuntimeHandler(getRuntime(), "tool_result"))(event, ctx),
+  );
 }
 
 export interface AgentBrowserExtensionOptions {
@@ -179,29 +227,7 @@ function registerResolvedAgentBrowserExtension(
   };
   const toolCallAdmissions = new ToolCallAdmissionGate();
 
-  pi.on("session_start", async (event, ctx) => {
-    await dispatchRuntimeEvent(getRuntime(), "session_start", event, ctx);
-  });
-  pi.on("session_tree", async (event, ctx) => {
-    await dispatchRuntimeEvent(getRuntime(), "session_tree", event, ctx);
-  });
-  pi.on("session_shutdown", async (event, ctx) => {
-    await dispatchRuntimeEvent(getRuntime(), "session_shutdown", event, ctx);
-  });
-  pi.on("before_agent_start", async (event, ctx) =>
-    dispatchRuntimeEvent<BeforeAgentStartEventResult>(
-      getRuntime(),
-      "before_agent_start",
-      event,
-      ctx,
-    ),
-  );
-  pi.on("tool_call", async (event, ctx) =>
-    dispatchRuntimeEvent<ToolCallEventResult>(getRuntime(), "tool_call", event, ctx),
-  );
-  pi.on("tool_result", async (event, ctx) =>
-    dispatchRuntimeEvent<DeferredToolResultEventResult>(getRuntime(), "tool_result", event, ctx),
-  );
+  registerRuntimeEventProxies(pi, getRuntime);
 
   const agentBrowserTool = {
     name: "agent_browser",

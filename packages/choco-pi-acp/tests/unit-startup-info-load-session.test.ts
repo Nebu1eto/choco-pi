@@ -37,20 +37,20 @@ class RestoredProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(_message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
-  async getMessages(): Promise<PiMessages> {
-    return { messages: [] };
+  getMessages(): Promise<PiMessages> {
+    return Promise.resolve({ messages: [] });
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return { models: [] };
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve({ models: [] });
   }
 
-  async getState(): Promise<PiState> {
-    return { thinkingLevel: "medium" };
+  getState(): Promise<PiState> {
+    return Promise.resolve({ thinkingLevel: "medium" });
   }
 }
 
@@ -87,8 +87,9 @@ test("PiAcpAgent: does not emit startup info on loadSession", async () => {
   const timers = new TimerRecorder();
   timers.install();
 
-  const originalSpawn = PiRpcProcess.spawn;
-  const spawnRestoredProcess = async (): Promise<PiRpcProcessLike> => new RestoredProcess();
+  const originalSpawn = PiRpcProcess.spawn.bind(PiRpcProcess);
+  const spawnRestoredProcess = (): Promise<PiRpcProcessLike> =>
+    Promise.resolve(new RestoredProcess());
   Object.assign(PiRpcProcess, { spawn: spawnRestoredProcess });
 
   try {

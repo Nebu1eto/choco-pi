@@ -55,7 +55,7 @@ function writeSession(
   writeFileSync(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
 }
 
-test("listPiSessions returns project main sessions only, newest first", () => {
+test("listPiSessions returns project main sessions only, newest first", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-acp-list-main-"));
   const project = join(agentDir, "project");
   const otherProject = join(agentDir, "other");
@@ -101,7 +101,11 @@ test("listPiSessions returns project main sessions only, newest first", () => {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     assert.deepEqual(
-      listPiSessions(project).map(({ sessionId, title, cwd }) => ({ sessionId, title, cwd })),
+      (await listPiSessions(project)).map(({ sessionId, title, cwd }) => ({
+        sessionId,
+        title,
+        cwd,
+      })),
       [
         { sessionId: "continuation", title: "Continuation title", cwd: project },
         { sessionId: "main", title: "Main title", cwd: project },
@@ -114,7 +118,7 @@ test("listPiSessions returns project main sessions only, newest first", () => {
   }
 });
 
-test("listPiSessions matches real and symlinked project roots in both forms", () => {
+test("listPiSessions matches real and symlinked project roots in both forms", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-acp-list-link-"));
   const realProject = join(agentDir, "real-project");
   const linkedProject = join(agentDir, "linked-project");
@@ -138,11 +142,11 @@ test("listPiSessions matches real and symlinked project roots in both forms", ()
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     assert.deepEqual(
-      listPiSessions(linkedProject).map((session) => session.sessionId),
+      (await listPiSessions(linkedProject)).map((session) => session.sessionId),
       ["real-header", "link-header"],
     );
     assert.deepEqual(
-      listPiSessions(realProject).map((session) => session.sessionId),
+      (await listPiSessions(realProject)).map((session) => session.sessionId),
       ["real-header", "link-header"],
     );
   } finally {
@@ -152,7 +156,7 @@ test("listPiSessions matches real and symlinked project roots in both forms", ()
   }
 });
 
-test("listPiSessions rejects the same lexical project path when it is missing", () => {
+test("listPiSessions rejects the same lexical project path when it is missing", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-acp-list-missing-"));
   const missingProject = join(agentDir, "missing-project");
   const projectSessions = join(agentDir, "sessions", encodedProjectDirectory(missingProject));
@@ -166,7 +170,7 @@ test("listPiSessions rejects the same lexical project path when it is missing", 
   const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
-    assert.deepEqual(listPiSessions(missingProject), []);
+    assert.deepEqual(await listPiSessions(missingProject), []);
   } finally {
     if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = oldAgentDir;

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { promisify } from "node:util";
 import { num, obj } from "@earendil-works/pi-schema";
 import {
   cacheableSegments,
@@ -9,13 +10,12 @@ import {
   systemRegionHashes,
   systemText,
 } from "../../profile/extensions/cache-probe.ts";
-import { isJsonRecord, type JsonRecord } from "../../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, type JsonData, type JsonObject } from "@choco-pi/shared/json";
 import { parseJson, validateValue } from "./io.ts";
 import {
   CaptureRecordSchema,
   type AuditReport,
   type CaptureRecord,
-  type JsonValue,
   type SessionUsage,
   type TokenMeasurement,
   type ToolNameDiff,
@@ -31,7 +31,7 @@ interface NamedSection {
 }
 
 interface CountTokensClient {
-  count(system: JsonValue, tools: JsonValue[]): Promise<number>;
+  count(system: JsonData, tools: JsonData[]): Promise<number>;
 }
 
 export function bearerTokenFromOutput(output: string): string | undefined {
@@ -43,13 +43,14 @@ export function bearerTokenFromOutput(output: string): string | undefined {
   return lastLine && !/\s/.test(lastLine) ? lastLine : undefined;
 }
 
-function executeFile(file: string, argumentsToPass: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, argumentsToPass, { timeout: 15_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(stdout);
-    });
+const execFileAsync = promisify(execFile);
+
+async function executeFile(file: string, argumentsToPass: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(file, argumentsToPass, {
+    timeout: 15_000,
+    maxBuffer: 64 * 1024,
   });
+  return stdout;
 }
 
 async function anthropicCountTokensClient(model: string): Promise<CountTokensClient | undefined> {
@@ -93,8 +94,8 @@ async function anthropicCountTokensClient(model: string): Promise<CountTokensCli
   };
 }
 
-function requestObject(payload: JsonValue): JsonRecord {
-  return isJsonRecord(payload) ? payload : {};
+function requestObject(payload: JsonData): JsonObject {
+  return jsonObjectOf(payload) ?? {};
 }
 
 export function countStructuralRewrites(records: readonly CaptureRecord[]): number {
@@ -182,7 +183,7 @@ async function measuredSections(
 }
 
 async function measuredTools(
-  tools: readonly JsonValue[],
+  tools: readonly JsonData[],
   names: readonly string[],
   counter: CountTokensClient | undefined,
   emptyRequestTokens: number | undefined,
@@ -223,8 +224,8 @@ export async function readCaptureRecords(path: string): Promise<CaptureRecord[]>
 async function readPayloads(
   capturePath: string,
   records: readonly CaptureRecord[],
-): Promise<JsonValue[]> {
-  const payloads: JsonValue[] = [];
+): Promise<JsonData[]> {
+  const payloads: JsonData[] = [];
   for (const record of records) {
     payloads.push(
       parseJson(await readFile(`${capturePath}.${record.requestIndex}.payload.json`, "utf8")),
@@ -233,7 +234,7 @@ async function readPayloads(
   return payloads;
 }
 
-function attributionForPayloads(records: readonly CaptureRecord[], payloads: readonly JsonValue[]) {
+function attributionForPayloads(records: readonly CaptureRecord[], payloads: readonly JsonData[]) {
   let previousSegments: ReturnType<typeof cacheableSegments> | undefined;
   let previousRegions: ReturnType<typeof systemRegionHashes> | undefined;
   let previousModel: string | undefined;

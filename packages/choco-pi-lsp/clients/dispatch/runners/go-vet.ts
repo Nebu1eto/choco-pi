@@ -9,6 +9,12 @@ import { PRIORITY } from "../priorities.ts";
 
 const goClient = new GoClient();
 
+function goVetPackagePath(fileRel: string): string {
+  if (fileRel.startsWith("../")) return ".";
+  if (!fileRel.includes("/")) return ".";
+  return "./" + fileRel.slice(0, fileRel.lastIndexOf("/"));
+}
+
 const goVetRunner: RunnerDefinition = {
   id: "go-vet",
   appliesTo: ["go"],
@@ -24,11 +30,7 @@ const goVetRunner: RunnerDefinition = {
 
     const cwd = ctx.cwd || process.cwd();
     const fileRel = relative(cwd, ctx.filePath).split(sep).join(posix.sep);
-    const pkgPath = fileRel.startsWith("../")
-      ? "."
-      : fileRel.includes("/")
-        ? "./" + fileRel.slice(0, fileRel.lastIndexOf("/"))
-        : ".";
+    const pkgPath = goVetPackagePath(fileRel);
 
     const result = await safeSpawnAsync(goExe, ["vet", pkgPath], {
       timeout: 30000,
@@ -45,7 +47,7 @@ const goVetRunner: RunnerDefinition = {
     const relevant = raw
       .split("\n")
       .filter((line) => {
-        const m = line.match(/^(.+?):(\d+):(\d+):\s*(.+)/);
+        const m = /^(.+?):(\d+):(\d+):\s*(.+)/.exec(line);
         return m != null && resolve(cwd, m[1].trim()) === absTarget;
       })
       .join("\n");

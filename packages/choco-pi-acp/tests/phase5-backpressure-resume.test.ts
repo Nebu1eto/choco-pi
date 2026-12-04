@@ -48,7 +48,9 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), 1_000);
+        timer = setTimeout(() => {
+          reject(new Error(`timed out: ${label}`));
+        }, 1_000);
       }),
     ]);
   } finally {

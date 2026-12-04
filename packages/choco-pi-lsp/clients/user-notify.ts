@@ -8,7 +8,11 @@ export function wireUserNotifier(
   portsOrGetter: import("./host-ports.ts").HostPorts | (() => UserNotifier | undefined),
 ): void {
   notifierGetter =
-    portsOrGetter instanceof Function ? portsOrGetter : () => portsOrGetter.notify.user;
+    portsOrGetter instanceof Function
+      ? portsOrGetter
+      : () => (message, level) => {
+          portsOrGetter.notify.user(message, level);
+        };
 }
 
 export function resetUserNotifier(): void {

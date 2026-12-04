@@ -1,13 +1,19 @@
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { isJsonRecord, isString, type RuntimeValue } from "./runtime-values.ts";
+import {
+  isRuntimeArray,
+  isRuntimeMap,
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "./runtime-values.ts";
 
-export const SCRATCH_BASE = "/tmp/choco-pi";
+const SCRATCH_BASE = "/tmp/choco-pi";
 export const ROOT_SESSION_ENV = "PI_ROOT_SESSION_ID";
 export const SCRATCH_DIR_ENV = "PI_SCRATCH_DIR";
 export const PREVIOUS_SCRATCH_DIR_ENV = "PI_PREVIOUS_SCRATCH_DIR";
-export const SCRATCH_GRANTS_KEY = "scratchGrants";
+const SCRATCH_GRANTS_KEY = "scratchGrants";
 
 const ROOTS_KEY = Symbol.for("choco-pi:scratch-roots");
 const PREVIOUS_KEY = Symbol.for("choco-pi:scratch-previous");
@@ -32,7 +38,10 @@ export function scratchDirFor(rootSessionId: string): string {
 }
 
 export function resolveScratch(input: ResolveScratchInput): ScratchResolution {
-  const rootSessionId = input.rootSessionId || input.currentSessionId;
+  const rootSessionId =
+    input.rootSessionId === undefined || input.rootSessionId === ""
+      ? input.currentSessionId
+      : input.rootSessionId;
   const resolution: ScratchResolution = {
     rootSessionId,
     currentSessionId: input.currentSessionId,
@@ -43,10 +52,10 @@ export function resolveScratch(input: ResolveScratchInput): ScratchResolution {
   return resolution;
 }
 
-function sharedMap(key: symbol): Map<string, string> {
-  const existing: RuntimeValue = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
-  if (existing instanceof Map) return existing;
-  const created = new Map<string, string>();
+function sharedMap(key: symbol): Map<RuntimeValue, RuntimeValue> {
+  const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
+  if (isRuntimeMap(existing)) return existing;
+  const created = new Map<RuntimeValue, RuntimeValue>();
   Object.defineProperty(globalThis, key, { value: created, configurable: true });
   return created;
 }
@@ -67,7 +76,8 @@ export function scratchRootFor(
 ): string {
   const fromEnv = inherited[ROOT_SESSION_ENV];
   if (fromEnv) return fromEnv;
-  return sharedMap(ROOTS_KEY).get(sessionId) ?? sessionId;
+  const registered = sharedMap(ROOTS_KEY).get(sessionId);
+  return isString(registered) ? registered : sessionId;
 }
 
 export function scratchDirForSession(
@@ -97,7 +107,8 @@ export function scratchEnv(
   if (!inherited[SCRATCH_DIR_ENV])
     env[SCRATCH_DIR_ENV] = scratchDirForSession(sessionId, inherited);
   const previous = sharedMap(PREVIOUS_KEY).get(sessionId);
-  if (previous && !inherited[PREVIOUS_SCRATCH_DIR_ENV]) env[PREVIOUS_SCRATCH_DIR_ENV] = previous;
+  if (isString(previous) && previous && !inherited[PREVIOUS_SCRATCH_DIR_ENV])
+    env[PREVIOUS_SCRATCH_DIR_ENV] = previous;
   return env;
 }
 
@@ -177,7 +188,7 @@ export async function canonicalizePath(target: string, cwd: string): Promise<str
   }
 }
 
-export function isUnderDirectory(candidate: string, directory: string): boolean {
+function isUnderDirectory(candidate: string, directory: string): boolean {
   const base = directory.endsWith("/") ? directory.slice(0, -1) : directory;
   return candidate === base || candidate.startsWith(`${base}/`);
 }
@@ -190,15 +201,15 @@ export interface ScratchDestination {
 
 const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/;
 
-export function scratchDestinations<Input>(toolName: string, input: Input): ScratchDestination[] {
-  if (!isJsonRecord(input)) return [];
+export function scratchDestinations(toolName: string, input: RuntimeValue): ScratchDestination[] {
+  if (!isRuntimeRecord(input)) return [];
   const name = toolName.toLowerCase();
   if (name === "write" || name === "edit") {
-    const target = [input["path"], input["file_path"]].find(isString);
+    const target = [input.path, input.file_path].find(isString);
     return target ? [{ path: target, directory: false }] : [];
   }
   if (name === "apply_patch") {
-    const patch = [input["input"], input["patch"]].find(isString);
+    const patch = [input.input, input.patch].find(isString);
     if (!patch) return [];
     return patch.split(/\r?\n/).flatMap((line) => {
       const match = PATCH_HEADER.exec(line);
@@ -207,8 +218,8 @@ export function scratchDestinations<Input>(toolName: string, input: Input): Scra
     });
   }
   if (name === "ast_grep_replace") {
-    const paths = input["paths"];
-    if (!Array.isArray(paths)) return [];
+    const paths = input.paths;
+    if (!isRuntimeArray(paths)) return [];
     return paths.filter(isString).map((target) => ({ path: target, directory: true }));
   }
   return [];
@@ -216,7 +227,7 @@ export function scratchDestinations<Input>(toolName: string, input: Input): Scra
 
 function settingsFiles(): string[] {
   const home = homedir();
-  const agentDir = process.env["PI_CODING_AGENT_DIR"] ?? path.join(home, ".pi", "agent");
+  const agentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(home, ".pi", "agent");
   return [
     path.join(home, ".claude", "settings.json"),
     path.join(home, ".agents", "settings.json"),
@@ -229,15 +240,15 @@ export async function loadScratchGrants(
 ): Promise<string[]> {
   const grants: string[] = [];
   for (const file of files) {
-    let parsed: RuntimeValue;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(await readFile(file, "utf8"));
     } catch {
       continue;
     }
-    if (!isJsonRecord(parsed)) continue;
+    if (!isRuntimeRecord(parsed)) continue;
     const value = parsed[SCRATCH_GRANTS_KEY];
-    if (!Array.isArray(value)) continue;
+    if (!isRuntimeArray(value)) continue;
     for (const entry of value)
       if (isString(entry) && path.isAbsolute(entry)) grants.push(path.normalize(entry));
   }
@@ -288,7 +299,9 @@ export function createScratchWarner(options: ScratchWarnerOptions = {}): Scratch
     return warnings;
   }
   return {
-    reset: () => seen.clear(),
+    reset: () => {
+      seen.clear();
+    },
     check: (call) => evaluate(call).catch(() => []),
   };
 }

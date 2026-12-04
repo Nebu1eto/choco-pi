@@ -7,7 +7,9 @@ export const systemClock: SchedulerClock = {
   now: () => Date.now(),
   setTimer(callback, delayMs) {
     const timer = setTimeout(callback, delayMs);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+    };
   },
 };
 
@@ -70,7 +72,9 @@ export class PreparationLimiter {
       signal: options.signal,
       run: options.run,
       finish,
-      detach: () => options.signal.removeEventListener("abort", abort),
+      detach: () => {
+        options.signal.removeEventListener("abort", abort);
+      },
     };
     const abort = () => {
       const index = this.queued.indexOf(job);
@@ -106,8 +110,12 @@ export class PreparationLimiter {
       void Promise.resolve()
         .then(next.run)
         .then(
-          () => this.release(next),
-          (cause: unknown) => this.release(next, { ok: false, cause }),
+          () => {
+            this.release(next);
+          },
+          (cause: unknown) => {
+            this.release(next, { ok: false, cause });
+          },
         );
     }
   }

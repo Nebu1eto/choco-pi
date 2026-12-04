@@ -1,4 +1,9 @@
-import { isString } from "./runtime-guards.ts";
+import {
+  isFiniteNumber,
+  isObjectRecord,
+  isString,
+  type LspBoundaryValue,
+} from "./runtime-guards.ts";
 
 const ANSI_ESCAPE_PREFIX = `${String.fromCharCode(27)}\\[`;
 const ANSI_ESCAPE = new RegExp(`${ANSI_ESCAPE_PREFIX}[0-9;]*m`, "g");
@@ -109,7 +114,7 @@ export function sanitizeTsDiagnostic(output: string): string {
   const fileErrors = lines
     .filter((line) => /^.+?\([\d,]+\):/.test(line))
     .map((line) => {
-      const match = line.match(/^(.+?\([\d,]+\):)\s*(.+)/);
+      const match = /^(.+?\([\d,]+\):)\s*(.+)/.exec(line);
       if (match) {
         return `${match[1]} ${match[2].trim()}`;
       }
@@ -139,8 +144,19 @@ function extractDiagnosticLines(
     .join("\n");
 }
 
-function formatJsonDiagnostics(diags: any[], formatter: (d: any) => string): string {
+function formatJsonDiagnostics(
+  diags: LspBoundaryValue[],
+  formatter: (d: LspBoundaryValue) => string,
+): string {
   return diags.slice(0, 10).map(formatter).join("\n");
+}
+
+function recordField(value: LspBoundaryValue, key: string): LspBoundaryValue {
+  return isObjectRecord(value) ? value[key] : undefined;
+}
+
+function displayText(value: LspBoundaryValue): string {
+  return String(value);
 }
 
 export function sanitizeRustOutput(output: string): string {
@@ -165,19 +181,21 @@ export function sanitizeBiomeOutput(output: string): string {
   if (!output) return "";
 
   try {
-    const data = JSON.parse(output);
-    if (data.diagnostics && Array.isArray(data.diagnostics)) {
-      return formatJsonDiagnostics(data.diagnostics, (d: any) => {
-        const loc = d.location;
-        const file = loc?.path ? `${loc.path}` : "";
-        const line = loc?.span?.start?.line ?? 0;
-        const msg = d.message || "";
+    const data: LspBoundaryValue = JSON.parse(output);
+    const diagnostics = recordField(data, "diagnostics");
+    if (Array.isArray(diagnostics)) {
+      return formatJsonDiagnostics(diagnostics, (d) => {
+        const loc = recordField(d, "location");
+        const locPath = recordField(loc, "path");
+        const file = locPath ? displayText(locPath) : "";
+        const startLine = recordField(recordField(recordField(loc, "span"), "start"), "line");
+        const line = isFiniteNumber(startLine) ? startLine : 0;
+        const message = recordField(d, "message");
+        const msg = message ? displayText(message) : "";
         return file ? `${file}:${line + 1} ${msg}` : msg;
       });
     }
-  } catch (err) {
-    void err;
-  }
+  } catch {}
 
   return extractDiagnosticLines(output, (line) => {
     const clean = stripAnsi(line);
@@ -189,19 +207,20 @@ export function sanitizeRuffOutput(output: string): string {
   if (!output) return "";
 
   try {
-    const data = JSON.parse(output);
+    const data: LspBoundaryValue = JSON.parse(output);
     if (Array.isArray(data)) {
-      return formatJsonDiagnostics(data, (d: any) => {
-        const row = d.location?.row ?? 0;
-        const col = d.location?.column ?? 0;
-        const code = d.code || "";
-        const msg = d.message || "";
-        return `${row}:${col} [${code}] ${msg}`;
+      return formatJsonDiagnostics(data, (d) => {
+        const loc = recordField(d, "location");
+        const row = displayText(recordField(loc, "row") ?? 0);
+        const col = displayText(recordField(loc, "column") ?? 0);
+        const code = recordField(d, "code");
+        const message = recordField(d, "message");
+        const codeText = code ? displayText(code) : "";
+        const msg = message ? displayText(message) : "";
+        return `${row}:${col} [${codeText}] ${msg}`;
       });
     }
-  } catch (err) {
-    void err;
-  }
+  } catch {}
 
   return extractDiagnosticLines(output, (line) => {
     const clean = stripAnsi(line);

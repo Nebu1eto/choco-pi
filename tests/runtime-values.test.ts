@@ -4,9 +4,9 @@ import {
   isBigInt,
   isBoolean,
   isFunction,
-  isJsonRecord,
   isNumber,
   isObject,
+  isRuntimeRecord,
   isString,
   isSymbol,
   runtimeTypeOf,
@@ -63,7 +63,7 @@ test("runtime predicates and runtimeTypeOf match the table", () => {
   }
 });
 
-test("isObject and isJsonRecord keep their semantics", () => {
+test("isObject and isRuntimeRecord keep their semantics", () => {
   assert.equal(isObject(null), true);
   assert.equal(isObject({}), true);
   assert.equal(isObject([]), true);
@@ -72,8 +72,8 @@ test("isObject and isJsonRecord keep their semantics", () => {
     false,
   );
   assert.equal(isObject("a"), false);
-  assert.equal(isJsonRecord(null), false);
-  assert.equal(isJsonRecord([]), false);
-  assert.equal(isJsonRecord({}), true);
-  assert.equal(isJsonRecord(new Sample()), true);
+  assert.equal(isRuntimeRecord(null), false);
+  assert.equal(isRuntimeRecord([]), false);
+  assert.equal(isRuntimeRecord({}), true);
+  assert.equal(isRuntimeRecord(new Sample()), true);
 });

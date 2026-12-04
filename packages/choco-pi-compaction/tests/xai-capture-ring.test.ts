@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -35,7 +36,7 @@ function rig(sessionId: string, respond: (index: number) => Response, options = 
     ? bindXaiSessionProjection(sessionId, () => manager.buildSessionProjection().entries)
     : () => undefined;
   let index = 0;
-  const stream = createXaiCapturingStreamSimple({ fetch: async () => respond(index++) });
+  const stream = createXaiCapturingStreamSimple({ fetch: () => Promise.resolve(respond(index++)) });
   const context = normalizeContext({
     messages: [{ role: "user", content: "XRING-PROMPT", timestamp: 0 }],
   });

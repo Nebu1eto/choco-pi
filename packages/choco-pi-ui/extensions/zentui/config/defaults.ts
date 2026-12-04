@@ -1,6 +1,4 @@
-import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NERD_DEFAULT_ICONS } from "../icons.ts";
 import { PI_WORKING_LINE_MESSAGES } from "../working-line-messages.ts";
 import {
@@ -18,17 +16,13 @@ import {
 export const CONFIG_FILE_NAME = "choco-pi-ui.json";
 export const LEGACY_CONFIG_FILE_NAME = "pi-choco-ui.json";
 export const UPSTREAM_CONFIG_FILE_NAME = "zentui.json";
+export const UI_SETTINGS_SECTION = "ui";
 
-function resolveConfigPath(agentDir: string = getAgentDir()): string {
-  const canonical = join(agentDir, CONFIG_FILE_NAME);
-  if (existsSync(canonical)) return canonical;
-  const legacy = join(agentDir, LEGACY_CONFIG_FILE_NAME);
-  if (existsSync(legacy)) return legacy;
-  const upstream = join(agentDir, UPSTREAM_CONFIG_FILE_NAME);
-  return existsSync(upstream) ? upstream : canonical;
+export function legacyConfigPaths(agentDir: string): string[] {
+  return [CONFIG_FILE_NAME, LEGACY_CONFIG_FILE_NAME, UPSTREAM_CONFIG_FILE_NAME].map((name) =>
+    join(agentDir, name),
+  );
 }
-
-export const configPath = resolveConfigPath();
 
 export const defaultFooterSegments: FooterSegmentsConfig = {
   cwd: true,

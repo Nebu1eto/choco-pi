@@ -13,6 +13,8 @@ import {
   waitForSubagentResult,
 } from "../src/result-read.ts";
 import type { AgentRecord } from "../src/types.ts";
+import { cancellationValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 type ResultWaitRecord = Pick<AgentRecord, "status" | "promise">;
 
@@ -100,12 +102,15 @@ test("stopped runs refuse reads until partial output is atomically published", (
   const pending = claimSubagentResultRead(stopped);
   assert.equal(pending.kind, "terminal-pending");
   if (pending.kind !== "terminal-pending") assert.fail("expected pending terminal result");
-  assert.deepEqual(JSON.parse(formatResultReadRefusal(stopped, pending)).cancellation, {
-    generation: 1,
-    cause: "user_stop",
-    reason: "Stopped by user request.",
-    requested_at: 2,
-  });
+  assert.deepEqual(
+    parseJson(formatResultReadRefusal(stopped, pending), cancellationValidator).cancellation,
+    {
+      generation: 1,
+      cause: "user_stop",
+      reason: "Stopped by user request.",
+      requested_at: 2,
+    },
+  );
   stopped.result = "partial transcript";
   publishTerminalResult(stopped);
   assert.equal(claimSubagentResultRead(stopped).kind, "terminal");

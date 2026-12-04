@@ -1,12 +1,8 @@
 import { arr, bool, compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { finiteNum } from "./finite-number.ts";
-import {
-  isFunction,
-  isJsonRecord,
-  isNumber,
-  isString,
-  reinterpretHostValue,
-} from "./runtime-values.ts";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { writeGlobalSlot } from "./global-slots.ts";
+import { isFunction, isRuntimeRecord, isNumber, isRuntimeMap, isString } from "./runtime-values.ts";
 import type { RuntimeValue } from "./runtime-values.ts";
 
 export const USAGE_LIMIT_POLICY_SYMBOL = Symbol.for("choco-pi.usage-limit-policy");
@@ -160,44 +156,41 @@ export type UsageLimitPolicy = {
 };
 
 export function isUsageLimitPolicy(value: RuntimeValue): value is UsageLimitPolicy {
-  if (!isJsonRecord(value)) return false;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(value);
   return (
-    isString(record.owner) &&
-    isNumber(record.generation) &&
-    isFunction(record.preference) &&
-    isFunction(record.classify) &&
-    isFunction(record.corroborate) &&
-    isFunction(record.pickFallback) &&
-    isFunction(record.closeProvider) &&
-    isFunction(record.isClosed) &&
-    (record.accountId === undefined || isFunction(record.accountId)) &&
-    (record.recheck === undefined || isFunction(record.recheck)) &&
-    (record.reopen === undefined || isFunction(record.reopen))
+    isRuntimeRecord(value) &&
+    isString(value.owner) &&
+    isNumber(value.generation) &&
+    isFunction(value.preference) &&
+    isFunction(value.classify) &&
+    isFunction(value.corroborate) &&
+    isFunction(value.pickFallback) &&
+    isFunction(value.closeProvider) &&
+    isFunction(value.isClosed) &&
+    (value.accountId === undefined || isFunction(value.accountId)) &&
+    (value.recheck === undefined || isFunction(value.recheck)) &&
+    (value.reopen === undefined || isFunction(value.reopen))
   );
 }
 
 function isUsageLimitPolicyMap(value: RuntimeValue): value is Map<string, UsageLimitPolicy> {
-  if (!(value instanceof Map)) return false;
-  const entries = reinterpretHostValue<Map<RuntimeValue, RuntimeValue>>(value);
-  for (const [owner, policy] of entries) {
+  if (!isRuntimeMap(value)) return false;
+  for (const [owner, policy] of value) {
     if (!isString(owner) || !isUsageLimitPolicy(policy)) return false;
   }
   return true;
 }
 
 export function getUsageLimitPolicyMap(): Map<string, UsageLimitPolicy> {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const existing = slots[USAGE_LIMIT_POLICY_SYMBOL];
+  const existing = readGlobalSlot(USAGE_LIMIT_POLICY_SYMBOL);
   if (existing === undefined) {
     const policies = new Map<string, UsageLimitPolicy>();
-    slots[USAGE_LIMIT_POLICY_SYMBOL] = policies;
+    writeGlobalSlot(USAGE_LIMIT_POLICY_SYMBOL, policies);
     return policies;
   }
   if (!isUsageLimitPolicyMap(existing)) {
     throw new TypeError("Usage-limit policy slot must be a Map<string, UsageLimitPolicy>.");
   }
-  return reinterpretHostValue<Map<string, UsageLimitPolicy>>(existing);
+  return existing;
 }
 
 export function getUsageLimitPolicy(owner: string): UsageLimitPolicy | undefined {
@@ -274,23 +267,17 @@ const isCodexUsageLimitEntry = compile(CodexUsageLimitEntrySchema).check;
 export function parseUsageLimitPendingEntry(
   value: RuntimeValue,
 ): UsageLimitPendingEntry | undefined {
-  return isUsageLimitPendingEntry(value)
-    ? reinterpretHostValue<UsageLimitPendingEntry>(value)
-    : undefined;
+  return isUsageLimitPendingEntry(value) ? value : undefined;
 }
 
 export function parseUsageLimitResolvedEntry(
   value: RuntimeValue,
 ): UsageLimitResolvedEntry | undefined {
-  return isUsageLimitResolvedEntry(value)
-    ? reinterpretHostValue<UsageLimitResolvedEntry>(value)
-    : undefined;
+  return isUsageLimitResolvedEntry(value) ? value : undefined;
 }
 
 export function parseCodexUsageLimitEntry(value: RuntimeValue): CodexUsageLimitEntry | undefined {
-  return isCodexUsageLimitEntry(value)
-    ? reinterpretHostValue<CodexUsageLimitEntry>(value)
-    : undefined;
+  return isCodexUsageLimitEntry(value) ? value : undefined;
 }
 
 export type SubagentUsageLimit = {
@@ -317,7 +304,7 @@ export const SubagentUsageLimitSchema = obj(
 const isSubagentUsageLimit = compile(SubagentUsageLimitSchema).check;
 
 export function parseSubagentUsageLimit(value: RuntimeValue): SubagentUsageLimit | undefined {
-  return isSubagentUsageLimit(value) ? reinterpretHostValue<SubagentUsageLimit>(value) : undefined;
+  return isSubagentUsageLimit(value) ? value : undefined;
 }
 
 export const SUBAGENTS_USAGE_LIMIT_EVENT = "subagents:usage_limit";
@@ -346,24 +333,28 @@ const GoalRecoveryOwnershipSchema = obj(
 );
 const isGoalRecoveryOwnership = compile(GoalRecoveryOwnershipSchema).check;
 
+interface GoalRecoverySlot {
+  recoveryOwnership(owner?: string): RuntimeValue;
+}
+
+function isGoalRecoverySlot(value: RuntimeValue): value is GoalRecoverySlot {
+  return isRuntimeRecord(value) && isFunction(value.recoveryOwnership);
+}
+
+function ownershipFrom(slot: GoalRecoverySlot, owner: string | undefined): RuntimeValue {
+  return owner === undefined ? slot.recoveryOwnership() : slot.recoveryOwnership(owner);
+}
+
 export function readGoalRecoveryOwnership(owner?: string): GoalRecoveryOwnership | undefined {
   try {
-    const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-    const entry = slots[GOAL_RECOVERY_SYMBOL];
-    if (!isJsonRecord(entry)) return undefined;
-    const record = reinterpretHostValue<Record<string, RuntimeValue>>(entry);
-    if (!isFunction(record.recoveryOwnership)) return undefined;
-    const recoveryOwnership = reinterpretHostValue<(owner?: string) => RuntimeValue>(
-      record.recoveryOwnership,
-    );
-    const ownership =
-      owner === undefined ? recoveryOwnership.call(entry) : recoveryOwnership.call(entry, owner);
+    const entry = readGlobalSlot(GOAL_RECOVERY_SYMBOL);
+    if (!isGoalRecoverySlot(entry)) return undefined;
+    const ownership = ownershipFrom(entry, owner);
     if (!isGoalRecoveryOwnership(ownership)) return undefined;
-    const parsed = reinterpretHostValue<GoalRecoveryOwnership>(ownership);
-    if (owner !== undefined && parsed.owner !== undefined && parsed.owner !== owner) {
+    if (owner !== undefined && ownership.owner !== undefined && ownership.owner !== owner) {
       return undefined;
     }
-    return parsed;
+    return ownership;
   } catch {
     return undefined;
   }
@@ -374,17 +365,26 @@ export type ChildSessionProbe = {
   isChildSessionId(id: string): boolean;
 };
 
+interface ChildSessionProbeSlot {
+  isChildSessionContext(): RuntimeValue;
+  isChildSessionId(id: string): RuntimeValue;
+}
+
+function isChildSessionProbeSlot(value: RuntimeValue): value is ChildSessionProbeSlot {
+  return (
+    isRuntimeRecord(value) &&
+    isFunction(value.isChildSessionContext) &&
+    isFunction(value.isChildSessionId)
+  );
+}
+
 export function readChildSessionProbe(): ChildSessionProbe | undefined {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const entry = slots[SUBAGENT_MANAGER_SYMBOL];
-  if (!isJsonRecord(entry)) return undefined;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(entry);
-  const { isChildSessionContext, isChildSessionId } = record;
-  if (!isFunction(isChildSessionContext) || !isFunction(isChildSessionId)) return undefined;
-  const contextProbe = reinterpretHostValue<() => RuntimeValue>(isChildSessionContext);
-  const idProbe = reinterpretHostValue<(id: string) => RuntimeValue>(isChildSessionId);
+  const entry = readGlobalSlot(SUBAGENT_MANAGER_SYMBOL);
+  if (!isChildSessionProbeSlot(entry)) return undefined;
+  const contextProbe = entry.isChildSessionContext.bind(entry);
+  const idProbe = entry.isChildSessionId.bind(entry);
   return {
-    isChildSessionContext: () => contextProbe.call(entry) === true,
-    isChildSessionId: (id) => idProbe.call(entry, id) === true,
+    isChildSessionContext: () => contextProbe() === true,
+    isChildSessionId: (id) => idProbe(id) === true,
   };
 }

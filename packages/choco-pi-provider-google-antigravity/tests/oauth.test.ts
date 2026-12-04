@@ -78,9 +78,9 @@ function harness(
         h.prompts.push(prompt);
         return paste(new URL(h.auths[0]?.url ?? "https://invalid.test/"));
       },
-      onSelect: async (prompt) => {
+      onSelect: (prompt) => {
         h.selects.push(prompt);
-        return undefined;
+        return Promise.resolve(undefined);
       },
       signal: options.signal,
     },
@@ -134,10 +134,10 @@ function deps(
   const value: AntigravityOAuthDeps = {
     fetch: fake.fetch,
     env,
-    agentDir: async () => agentDir,
+    agentDir: () => Promise.resolve(agentDir),
     endpoints: [ENDPOINT],
     now: () => 1_000_000,
-    findAgyBinary: async () => undefined,
+    findAgyBinary: () => Promise.resolve(undefined),
     ...extra,
   };
   return { fake, deps: value };
@@ -193,22 +193,7 @@ test("terms warning has no hard line breaks, so the host can wrap it", () => {
   assert.match(ANTIGRAVITY_TERMS_WARNING, /consumer \(personal Google account\) OAuth access/u);
 });
 
-test("login: pasted code, PKCE exchange with the Antigravity redirect, userinfo email, project", async () => {
-  const dir = await agentDirWith();
-  const { fake, deps: d } = deps(googleRoute(await fixture("load-code-assist.json")), dir, ENV);
-  const h = harness(() => `  ${FAKE_CODE}\n`, { manual: true });
-  const credentials = await createAntigravityOAuth(d).login(h.callbacks);
-
-  assert.equal(h.selects.length, 0, "login asks no question, as agy does");
-  assert.equal(h.auths.length, 1);
-  assert.ok(
-    h.auths[0]?.instructions?.startsWith(ANTIGRAVITY_TERMS_WARNING),
-    "the terms warning leads the sign-in instructions",
-  );
-  assert.match(h.auths[0]?.instructions ?? "", /Antigravity page/u);
-  assert.equal(h.manualInputs, 1);
-  assert.equal(h.prompts.length, 0, "the manual code input is the only prompt");
-  const auth = new URL(h.auths[0]?.url ?? "");
+function assertAuthorizationUrl(auth: URL): void {
   assert.equal(`${auth.origin}${auth.pathname}`, "https://accounts.google.com/o/oauth2/auth");
   assert.deepEqual(
     [...auth.searchParams.keys()],
@@ -227,12 +212,14 @@ test("login: pasted code, PKCE exchange with the Antigravity redirect, userinfo 
   assert.equal(auth.searchParams.get("redirect_uri"), REDIRECT);
   assert.equal(auth.searchParams.get("scope"), OAUTH_SCOPES.join(" "));
   assert.ok((auth.searchParams.get("state") ?? "").length >= 32);
+}
 
+function assertCodeExchange(calls: ReturnType<typeof deps>["fake"]["calls"], auth: URL): void {
   assert.deepEqual(
-    fake.calls.map((call) => call.url),
+    calls.map((call) => call.url),
     [GOOGLE_TOKEN_URL, GOOGLE_USERINFO_URL, `${ENDPOINT}/v1internal:loadCodeAssist`],
   );
-  const exchange = new URLSearchParams(fake.calls[0]?.body);
+  const exchange = new URLSearchParams(calls[0]?.body);
   assert.equal(exchange.get("grant_type"), "authorization_code");
   assert.equal(exchange.get("code"), FAKE_CODE, "surrounding whitespace is trimmed");
   assert.equal(exchange.get("redirect_uri"), REDIRECT);
@@ -242,23 +229,43 @@ test("login: pasted code, PKCE exchange with the Antigravity redirect, userinfo 
     createHash("sha256").update(verifier).digest("base64url"),
     auth.searchParams.get("code_challenge"),
   );
-  assert.equal(fake.calls[1]?.headers.get("authorization"), "Bearer fake-access-1");
-  assert.equal(fake.calls[2]?.body, '{"metadata":{"ideType":"ANTIGRAVITY"}}');
-  assert.equal(fake.calls[2]?.headers.get("authorization"), "Bearer fake-access-1");
+  assert.equal(calls[1]?.headers.get("authorization"), "Bearer fake-access-1");
+  assert.equal(calls[2]?.body, '{"metadata":{"ideType":"ANTIGRAVITY"}}');
+  assert.equal(calls[2]?.headers.get("authorization"), "Bearer fake-access-1");
   assert.match(
-    fake.calls[2]?.headers.get("user-agent") ?? "",
+    calls[2]?.headers.get("user-agent") ?? "",
     /^antigravity\/cli\/1\.5\.14 \(aidev_client; os_type=/u,
   );
+}
+
+test("login: pasted code, PKCE exchange with the Antigravity redirect, userinfo email, project", async () => {
+  const dir = await agentDirWith();
+  const { fake, deps: d } = deps(googleRoute(await fixture("load-code-assist.json")), dir, ENV);
+  const h = harness(() => `  ${FAKE_CODE}\n`, { manual: true });
+  const credentials = await createAntigravityOAuth(d).login(h.callbacks);
+
+  assert.equal(h.selects.length, 0, "login asks no question, as agy does");
+  assert.equal(h.auths.length, 1);
+  assert.ok(
+    h.auths[0]?.instructions?.startsWith(ANTIGRAVITY_TERMS_WARNING),
+    "the terms warning leads the sign-in instructions",
+  );
+  assert.match(h.auths[0]?.instructions ?? "", /Antigravity page/u);
+  assert.equal(h.manualInputs, 1);
+  assert.equal(h.prompts.length, 0, "the manual code input is the only prompt");
+  const auth = new URL(h.auths[0]?.url ?? "");
+  assertAuthorizationUrl(auth);
+  assertCodeExchange(fake.calls, auth);
 
   assert.equal(credentials.refresh, "fake-refresh-1");
   assert.equal(credentials.access, "fake-access-1");
   assert.equal(credentials.expires, 1_000_000 + 3600_000 - 300_000);
-  assert.equal(credentials["email"], FAKE_EMAIL);
-  assert.equal(credentials["project_id"], "aicode-consumers");
-  assert.equal(credentials["tier_id"], "free-tier");
-  assert.equal(credentials["paid_tier_name"], "Google AI Ultra");
-  assert.equal(credentials["client_source"], "env");
-  assert.equal(credentials["client_secret"], undefined);
+  assert.equal(credentials.email, FAKE_EMAIL);
+  assert.equal(credentials.project_id, "aicode-consumers");
+  assert.equal(credentials.tier_id, "free-tier");
+  assert.equal(credentials.paid_tier_name, "Google AI Ultra");
+  assert.equal(credentials.client_source, "env");
+  assert.equal(credentials.client_secret, undefined);
   assert.equal(JSON.stringify(credentials).includes(FAKE_CLIENT_SECRET), false);
   assert.equal(JSON.stringify(credentials).includes(FAKE_CODE), false);
 
@@ -354,7 +361,9 @@ test("login: abort during the code prompt rejects once and never requests a toke
     });
     const h = harness(
       () => {
-        setTimeout(() => controller.abort(new Error("user cancelled")), 5);
+        setTimeout(() => {
+          controller.abort(new Error("user cancelled"));
+        }, 5);
         return pasted;
       },
       { signal: controller.signal, manual },
@@ -379,9 +388,9 @@ test("login: an abort before the browser step never shows the URL or prompts", a
   const dir = await agentDirWith();
   const controller = new AbortController();
   const { fake, deps: d } = deps(googleRoute("{}"), dir, ENV, {
-    readFile: async () => {
+    readFile: () => {
       controller.abort(new Error("cancelled early"));
-      return "{}";
+      return Promise.resolve("{}");
     },
   });
   const h = harness(bareCode, { signal: controller.signal, manual: true });
@@ -406,8 +415,8 @@ test("login: a userinfo failure is not fatal; the account key falls back to the 
   for (const userinfo of failures) {
     const { fake, deps: d } = deps(googleRoute(load, { userinfo }), dir, ENV);
     const credentials = await createAntigravityOAuth(d).login(harness(bareCode).callbacks);
-    assert.equal(credentials["email"], undefined);
-    assert.equal(credentials["project_id"], "aicode-consumers");
+    assert.equal(credentials.email, undefined);
+    assert.equal(credentials.project_id, "aicode-consumers");
     assert.equal(fake.calls.length, 3);
     assert.equal(
       parseAntigravityApiKey(createAntigravityOAuth(d).getApiKey(credentials)).accountKey,
@@ -465,15 +474,15 @@ test("client source order: env beats config, config beats agy; agy is scanned on
 
   const envRun = deps(googleRoute(load), dir, ENV);
   const envCreds = await createAntigravityOAuth(envRun.deps).login(harness(bareCode).callbacks);
-  assert.equal(envCreds["client_source"], "env");
+  assert.equal(envCreds.client_source, "env");
   assert.equal(new URLSearchParams(envRun.fake.calls[0]?.body).get("client_id"), FAKE_CLIENT_ID);
 
   const configRun = deps(googleRoute(load), dir, {});
   const configCreds = await createAntigravityOAuth(configRun.deps).login(
     harness(bareCode).callbacks,
   );
-  assert.equal(configCreds["client_source"], "config");
-  assert.equal(configCreds["client_secret"], undefined);
+  assert.equal(configCreds.client_source, "config");
+  assert.equal(configCreds.client_secret, undefined);
   assert.equal(JSON.stringify(configCreds).includes("config-secret-fake"), false);
 
   const empty = await agentDirWith();
@@ -483,13 +492,13 @@ test("client source order: env beats config, config beats agy; agy is scanned on
     empty,
     {},
     {
-      findAgyBinary: async () => "/fake/agy",
-      scanAgyBinary: async () => {
+      findAgyBinary: () => Promise.resolve("/fake/agy"),
+      scanAgyBinary: () => {
         scanned++;
-        return {
+        return Promise.resolve({
           clientIds: [FAKE_CLIENT_ID_2, FAKE_CLIENT_ID],
           clientSecrets: [FAKE_CLIENT_SECRET_2, FAKE_CLIENT_SECRET],
-        };
+        });
       },
       agyClient: {
         clientIdSha256: sha256(FAKE_CLIENT_ID),
@@ -502,9 +511,9 @@ test("client source order: env beats config, config beats agy; agy is scanned on
   const agyCreds = await createAntigravityOAuth(agyRun.deps).login(agyLogin.callbacks);
   assert.equal(scanned, 1);
   assert.equal(agyLogin.selects.length, 0, "discovery asks nothing");
-  assert.equal(agyCreds["client_source"], "agy");
-  assert.equal(agyCreds["client_id"], FAKE_CLIENT_ID);
-  assert.equal(agyCreds["client_secret"], FAKE_CLIENT_SECRET);
+  assert.equal(agyCreds.client_source, "agy");
+  assert.equal(agyCreds.client_id, FAKE_CLIENT_ID);
+  assert.equal(agyCreds.client_secret, FAKE_CLIENT_SECRET);
   await rm(dir, { recursive: true });
   await rm(empty, { recursive: true });
 });
@@ -527,9 +536,9 @@ test("refresh: rotation keeps the new refresh token, absence keeps the old one, 
     dir,
     {},
     {
-      scanAgyBinary: async () => {
+      scanAgyBinary: () => {
         scanned++;
-        return { clientIds: [], clientSecrets: [] };
+        return Promise.resolve({ clientIds: [], clientSecrets: [] });
       },
     },
   );
@@ -542,13 +551,13 @@ test("refresh: rotation keeps the new refresh token, absence keeps the old one, 
   const rotated = await oauth.refreshToken(storedCredential(agy), new AbortController().signal);
   assert.equal(rotated.refresh, "rotated-refresh");
   assert.equal(rotated.access, "fake-access-1");
-  assert.equal(rotated["client_secret"], FAKE_CLIENT_SECRET);
+  assert.equal(rotated.client_secret, FAKE_CLIENT_SECRET);
   const form = new URLSearchParams(run.fake.calls[0]?.body);
   assert.equal(form.get("grant_type"), "refresh_token");
   assert.equal(form.get("refresh_token"), "old-refresh");
   const kept = await oauth.refreshToken(storedCredential(agy), new AbortController().signal);
   assert.equal(kept.refresh, "old-refresh");
-  assert.equal(kept["project_id"], "aicode-consumers");
+  assert.equal(kept.project_id, "aicode-consumers");
   assert.equal(scanned, 0);
   assert.equal(run.fake.calls.length, 2);
   await rm(dir, { recursive: true });
@@ -565,7 +574,7 @@ test("refresh: the stored email survives refresh-token rotation, and so does the
   });
   const after = await oauth.refreshToken(before, new AbortController().signal);
   assert.equal(after.refresh, "rotated-refresh");
-  assert.equal(after["email"], FAKE_EMAIL);
+  assert.equal(after.email, FAKE_EMAIL);
   assert.equal(
     run.fake.calls.some((call) => call.url === GOOGLE_USERINFO_URL),
     false,
@@ -650,11 +659,12 @@ test("login and refresh errors are formatter lines that keep the actionable word
     await formattedRejection(
       createAntigravityOAuth({
         ...run.deps,
-        findAgyBinary: async () => "/fake/agy",
-        scanAgyBinary: async () => ({
-          clientIds: [FAKE_CLIENT_ID],
-          clientSecrets: [FAKE_CLIENT_SECRET],
-        }),
+        findAgyBinary: () => Promise.resolve("/fake/agy"),
+        scanAgyBinary: () =>
+          Promise.resolve({
+            clientIds: [FAKE_CLIENT_ID],
+            clientSecrets: [FAKE_CLIENT_SECRET],
+          }),
       }).login(harness(bareCode).callbacks),
     ),
   ];

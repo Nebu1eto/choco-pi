@@ -1,11 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../runtime-values.ts";
 import { fetchUsageJson, identityKey, type UsageCache } from "../usage-cache.ts";
 import {
   currencyValue,
   dateValue,
   formatNumber,
-  isRecord,
   numberValue,
   providerToken,
   stringValue,
@@ -26,16 +25,21 @@ type RefillReading = { capacity: number; remaining: number };
 
 type SyntheticReadings = { weekly?: RefillReading };
 
+function remainingCreditsDetail(value: RuntimeValue): string | undefined {
+  const remaining = stringValue(value);
+  return remaining ? `${remaining} remaining` : undefined;
+}
+
 export function syntheticReadings(payload: RuntimeValue): SyntheticReadings {
-  if (!isRecord(payload)) return {};
+  if (!isRuntimeRecord(payload)) return {};
   const readings: SyntheticReadings = {};
-  const plan = isRecord(payload.planWeeklyLimit) ? payload.planWeeklyLimit : undefined;
+  const plan = isRuntimeRecord(payload.planWeeklyLimit) ? payload.planWeeklyLimit : undefined;
   const planRemaining = plan ? numberValue(plan.percentRemaining) : undefined;
   if (planRemaining !== undefined) {
     readings.weekly = { capacity: 100, remaining: planRemaining };
     return readings;
   }
-  const weekly = isRecord(payload.weeklyTokenLimit) ? payload.weeklyTokenLimit : undefined;
+  const weekly = isRuntimeRecord(payload.weeklyTokenLimit) ? payload.weeklyTokenLimit : undefined;
   const maxCredits = weekly ? stringValue(weekly.maxCredits) : undefined;
   const remainingCredits = weekly ? stringValue(weekly.remainingCredits) : undefined;
   if (maxCredits && remainingCredits) {
@@ -63,65 +67,74 @@ export function refillPace(
     : { health: "under", label: "refill keeping up" };
 }
 
+type UsageRecord = Record<string, RuntimeValue>;
+
+function withPace(window: UsageWindow, pace: UsageWindow["pace"]): UsageWindow {
+  if (pace) window.pace = pace;
+  return window;
+}
+
+function planWeeklyWindow(plan: UsageRecord, planRemaining: number): UsageWindow {
+  const regenPercent = numberValue(plan.nextRegenPercent);
+  return {
+    label: "Weekly",
+    percent: clampPercent(100 - planRemaining),
+    qualifier: "used",
+    eventAt: dateValue(plan.nextRegenAt),
+    eventLabel:
+      regenPercent === undefined ? "regenerates" : `regenerates ${formatNumber(regenPercent, 0)}%`,
+  };
+}
+
+function creditRegenLabel(weekly: UsageRecord): string {
+  const nextRegenCredits = stringValue(weekly.nextRegenCredits);
+  if (!nextRegenCredits) return "regenerates";
+  const maxCredits = stringValue(weekly.maxCredits);
+  const regenPercent = maxCredits
+    ? (currencyValue(nextRegenCredits) / currencyValue(maxCredits)) * 100
+    : undefined;
+  const share =
+    regenPercent !== undefined && Number.isFinite(regenPercent)
+      ? ` ${formatNumber(regenPercent, 0)}%`
+      : "";
+  return `regenerates${share} (${nextRegenCredits})`;
+}
+
+function creditWeeklyWindow(weekly: UsageRecord, remainingPercent: number): UsageWindow {
+  return {
+    label: "Weekly credits",
+    percent: clampPercent(100 - remainingPercent),
+    qualifier: "used",
+    eventAt: dateValue(weekly.nextRegenAt),
+    eventLabel: creditRegenLabel(weekly),
+    detail: remainingCreditsDetail(weekly.remainingCredits),
+  };
+}
+
 export function normalizeSyntheticUsage(
   payload: RuntimeValue,
   previous?: { payload: RuntimeValue; storedAt: number },
   payloadAt = Date.now(),
 ): ProviderUsage {
-  if (!isRecord(payload)) throw new Error("Unexpected response");
-  const windows: UsageWindow[] = [];
+  if (!isRuntimeRecord(payload)) throw new Error("Unexpected response");
   const readings = syntheticReadings(payload);
   const priorReadings = previous ? syntheticReadings(previous.payload) : {};
   const elapsedMs = previous ? payloadAt - previous.storedAt : Number.NaN;
+  const pace = refillPace(readings.weekly, priorReadings.weekly, elapsedMs);
 
-  const plan = isRecord(payload.planWeeklyLimit) ? payload.planWeeklyLimit : undefined;
+  const plan = isRuntimeRecord(payload.planWeeklyLimit) ? payload.planWeeklyLimit : undefined;
   const planRemaining = plan ? numberValue(plan.percentRemaining) : undefined;
-  if (planRemaining !== undefined) {
-    const regenPercent = numberValue(plan?.nextRegenPercent);
-    const window: UsageWindow = {
-      label: "Weekly",
-      percent: clampPercent(100 - planRemaining),
-      qualifier: "used",
-      eventAt: dateValue(plan?.nextRegenAt),
-      eventLabel:
-        regenPercent === undefined
-          ? "regenerates"
-          : `regenerates ${formatNumber(regenPercent, 0)}%`,
-    };
-    const pace = refillPace(readings.weekly, priorReadings.weekly, elapsedMs);
-    if (pace) window.pace = pace;
-    windows.push(window);
-    return { name: "Synthetic", windows };
+  if (plan && planRemaining !== undefined) {
+    return { name: "Synthetic", windows: [withPace(planWeeklyWindow(plan, planRemaining), pace)] };
   }
 
-  const weekly = isRecord(payload.weeklyTokenLimit) ? payload.weeklyTokenLimit : undefined;
+  const weekly = isRuntimeRecord(payload.weeklyTokenLimit) ? payload.weeklyTokenLimit : undefined;
   const remainingPercent = weekly ? numberValue(weekly.percentRemaining) : undefined;
-  if (remainingPercent !== undefined) {
-    const nextRegenCredits = stringValue(weekly?.nextRegenCredits);
-    const maxCredits = stringValue(weekly?.maxCredits);
-    const regenPercent =
-      nextRegenCredits && maxCredits
-        ? (currencyValue(nextRegenCredits) / currencyValue(maxCredits)) * 100
-        : undefined;
-    const regenDescription = nextRegenCredits
-      ? `regenerates${regenPercent !== undefined && Number.isFinite(regenPercent) ? ` ${formatNumber(regenPercent, 0)}%` : ""} (${nextRegenCredits})`
-      : "regenerates";
-    const window: UsageWindow = {
-      label: "Weekly credits",
-      percent: clampPercent(100 - remainingPercent),
-      qualifier: "used",
-      eventAt: dateValue(weekly?.nextRegenAt),
-      eventLabel: regenDescription,
-      detail: stringValue(weekly?.remainingCredits)
-        ? `${weekly?.remainingCredits} remaining`
-        : undefined,
-    };
-    const pace = refillPace(readings.weekly, priorReadings.weekly, elapsedMs);
-    if (pace) window.pace = pace;
-    windows.push(window);
-  }
-
-  return { name: "Synthetic", windows };
+  if (!weekly || remainingPercent === undefined) return { name: "Synthetic", windows: [] };
+  return {
+    name: "Synthetic",
+    windows: [withPace(creditWeeklyWindow(weekly, remainingPercent), pace)],
+  };
 }
 
 export async function readSyntheticUsage(

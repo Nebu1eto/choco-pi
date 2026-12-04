@@ -1,9 +1,5 @@
-import {
-  isFiniteNumber,
-  isObjectRecord,
-  isString,
-  type LspDictionaryValue,
-} from "./runtime-guards.ts";
+import { arr, compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { finite, isString, type LspDictionaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,6 +40,29 @@ const EMPTY_RESULT: Omit<OpengrepResult, "scannedAt"> = {
 };
 
 const SCAN_TIMEOUT_MS = 180_000;
+
+const isOpengrepReportEnvelope = compile(obj({ results: arr(unknown()) }, { open: true })).check;
+
+const isOpengrepResultEntry = compile(
+  obj(
+    {
+      check_id: str({ minLength: 1 }),
+      path: str({ minLength: 1 }),
+      start: obj({ line: finite() }, { open: true }),
+      end: opt(unknown()),
+      extra: opt(unknown()),
+    },
+    { open: true },
+  ),
+).check;
+
+const hasFiniteLine = compile(obj({ line: finite() }, { open: true })).check;
+const hasFiniteColumn = compile(obj({ col: finite() }, { open: true })).check;
+const hasMessage = compile(obj({ message: str() }, { open: true })).check;
+const hasSeverity = compile(obj({ severity: str() }, { open: true })).check;
+const hasCweList = compile(
+  obj({ metadata: obj({ cwe: arr(unknown()) }, { open: true }) }, { open: true }),
+).check;
 
 export class OpengrepClient extends SecurityScanClient<OpengrepResult> {
   constructor(verbose = false) {
@@ -137,58 +156,25 @@ export function parseOpengrepReport(raw: string): OpengrepFinding[] {
     return [];
   }
 
-  if (!parsed || !isObjectRecord(parsed)) return [];
+  if (!isOpengrepReportEnvelope(parsed)) return [];
+  return parsed.results.flatMap(parseOpengrepResult);
+}
 
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const results = (parsed as Record<string, LspDictionaryValue>).results;
-  if (!Array.isArray(results)) return [];
-  const findings: OpengrepFinding[] = [];
-  for (const entry of results) {
-    if (!entry || !isObjectRecord(entry)) continue;
-
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    const e = entry as Record<string, LspDictionaryValue>;
-
-    const checkId = isString(e.check_id) ? e.check_id : undefined;
-
-    const filePath = isString(e.path) ? e.path : undefined;
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const start = e.start as { line?: unknown; col?: unknown } | undefined;
-
-    // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-    const end = e.end as { line?: unknown; col?: unknown } | undefined;
-
-    const startLine = isFiniteNumber(start?.line) ? start.line : undefined;
-    if (!checkId || !filePath || !Number.isFinite(startLine)) continue;
-
-    // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-    const extra = (e.extra as Record<string, LspDictionaryValue> | undefined) ?? {};
-
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    const metadata = (extra.metadata as Record<string, LspDictionaryValue> | undefined) ?? {};
-    const cwe = Array.isArray(metadata.cwe)
-      ? metadata.cwe.filter((c): c is string => isString(c))
-      : undefined;
-    findings.push({
-      checkId,
-      path: filePath,
-
-      // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-      startLine: startLine as number,
-
-      startCol: isFiniteNumber(start?.col) ? start.col : 1,
-
-      // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-      endLine: isFiniteNumber(end?.line) ? end.line : (startLine as number),
-
-      endCol: isFiniteNumber(end?.col) ? end.col : 1,
-
-      message: isString(extra.message) ? extra.message : "opengrep finding",
-
-      severity: isString(extra.severity) ? extra.severity : "WARNING",
-      cwe,
-    });
-  }
-  return findings;
+function parseOpengrepResult(entry: LspDictionaryValue): OpengrepFinding[] {
+  if (!isOpengrepResultEntry(entry)) return [];
+  const { start, end, extra } = entry;
+  const startLine = start.line;
+  return [
+    {
+      checkId: entry.check_id,
+      path: entry.path,
+      startLine,
+      startCol: hasFiniteColumn(start) ? start.col : 1,
+      endLine: hasFiniteLine(end) ? end.line : startLine,
+      endCol: hasFiniteColumn(end) ? end.col : 1,
+      message: hasMessage(extra) ? extra.message : "opengrep finding",
+      severity: hasSeverity(extra) ? extra.severity : "WARNING",
+      cwe: hasCweList(extra) ? extra.metadata.cwe.filter((cwe) => isString(cwe)) : undefined,
+    },
+  ];
 }

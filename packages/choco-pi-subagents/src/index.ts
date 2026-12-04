@@ -1,7 +1,7 @@
 import { inChildSessionContext } from "./child-context.ts";
 import { registerMentionCloneParentPromptObserver } from "./mention-clone.ts";
 import { ensureEnabledModels } from "./enabled-models.ts";
-import { loadSettings } from "./settings.ts";
+import { loadSettings, type SubagentsSettings } from "./settings.ts";
 import { createAgentReloader } from "./agent-reload.ts";
 import { loadCustomAgents } from "./custom-agents.ts";
 import { registerAgents } from "./agent-types.ts";
@@ -37,17 +37,22 @@ export {
   renderRunningAgentStatus,
 } from "./delegation-render.ts";
 
-export default async function (pi: ExtensionAPI): Promise<void> {
-  if (inChildSessionContext()) return;
-  registerMentionCloneParentPromptObserver(pi);
+type RuntimeBaseKey =
+  | "state"
+  | "initialSettings"
+  | "agentReloader"
+  | "reloadCustomAgents"
+  | "refreshAgentsInBackground"
+  | "agentActivity";
 
-  installMessageRenderers(pi);
+type RuntimeBase = Pick<SubagentsRuntime, RuntimeBaseKey>;
 
-  const activationCwd = process.cwd();
-  void ensureEnabledModels(activationCwd);
-  const initialSettings = await loadSettings(activationCwd);
+type InstalledParts = {
+  -readonly [Key in Exclude<keyof SubagentsRuntime, RuntimeBaseKey>]?: SubagentsRuntime[Key];
+};
 
-  const state: SubagentsState = {
+function initialSubagentsState(initialSettings: SubagentsSettings): SubagentsState {
+  return {
     strictAgentFiles: initialSettings.strictAgentFiles === true,
     fleetSource: undefined,
     shellSectionProvider: undefined,
@@ -78,6 +83,114 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     batchFinalizeTimer: undefined,
     batchCounter: 0,
   };
+}
+
+function installedPart<Key extends keyof InstalledParts>(
+  parts: InstalledParts,
+  key: Key,
+): NonNullable<InstalledParts[Key]> {
+  const part = parts[key];
+  if (part === undefined) {
+    throw new Error(`Subagents runtime part "${key}" was read before it was installed.`);
+  }
+  return part;
+}
+
+function createRuntime(base: RuntimeBase, parts: InstalledParts): SubagentsRuntime {
+  return {
+    ...base,
+    get notifications() {
+      return installedPart(parts, "notifications");
+    },
+    get core() {
+      return installedPart(parts, "core");
+    },
+    get registry() {
+      return installedPart(parts, "registry");
+    },
+    get scheduling() {
+      return installedPart(parts, "scheduling");
+    },
+    get revival() {
+      return installedPart(parts, "revival");
+    },
+    get mentions() {
+      return installedPart(parts, "mentions");
+    },
+    get sessionLifecycle() {
+      return installedPart(parts, "sessionLifecycle");
+    },
+    get views() {
+      return installedPart(parts, "views");
+    },
+    get workflowRuntime() {
+      return installedPart(parts, "workflowRuntime");
+    },
+    get workflowTools() {
+      return installedPart(parts, "workflowTools");
+    },
+    get workflowResume() {
+      return installedPart(parts, "workflowResume");
+    },
+    get stopControl() {
+      return installedPart(parts, "stopControl");
+    },
+    get backgroundWork() {
+      return installedPart(parts, "backgroundWork");
+    },
+    get preferences() {
+      return installedPart(parts, "preferences");
+    },
+    get background() {
+      return installedPart(parts, "background");
+    },
+    get agentTool() {
+      return installedPart(parts, "agentTool");
+    },
+    get agentsMenu() {
+      return installedPart(parts, "agentsMenu");
+    },
+    get settingsMenu() {
+      return installedPart(parts, "settingsMenu");
+    },
+  };
+}
+
+function installRuntimeParts(pi: ExtensionAPI, rt: SubagentsRuntime, parts: InstalledParts): void {
+  parts.notifications = installNotifications(pi, rt);
+  parts.core = installAgentManager(pi, rt);
+  parts.registry = installManagerRegistry(rt);
+  parts.scheduling = installScheduler(pi, rt);
+  parts.revival = installRevival(pi, rt);
+  installSessionStart(pi, rt);
+  parts.mentions = installMentionInput(pi, rt);
+  parts.sessionLifecycle = installSessionLifecycle(pi, rt);
+  parts.views = installFleetView(pi, rt);
+  parts.workflowRuntime = installWorkflowManager(pi, rt);
+  parts.stopControl = installStopIntegration(pi, rt);
+  parts.backgroundWork = installBackgroundWork(pi, rt);
+  parts.preferences = installPreferenceState(rt);
+  parts.background = installBackgroundResume(pi, rt);
+  installLoadedSettings(pi, rt);
+  parts.agentTool = installAgentTools(pi, rt);
+  parts.workflowTools = installWorkflowTools(pi, rt);
+  parts.workflowResume = installWorkflowResume(pi, rt);
+  installAgentControlTools(pi, rt);
+  parts.agentsMenu = installAgentsMenu(pi, rt);
+  parts.settingsMenu = installSettingsMenu(pi, rt);
+  installCommands(pi, rt);
+}
+
+export default async function (pi: ExtensionAPI): Promise<void> {
+  if (inChildSessionContext()) return;
+  registerMentionCloneParentPromptObserver(pi);
+
+  installMessageRenderers(pi);
+
+  const activationCwd = process.cwd();
+  void ensureEnabledModels(activationCwd);
+  const initialSettings = await loadSettings();
+  const state = initialSubagentsState(initialSettings);
 
   const agentReloader = createAgentReloader({
     load: loadCustomAgents,
@@ -86,119 +199,24 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   });
   const reloadCustomAgents = (strict = false): Promise<void> => agentReloader.reload(strict);
   const refreshAgentsInBackground = (): void => {
-    void reloadCustomAgents().catch((error) => {
-      console.warn("[choco-pi-subagents] Agent reload failed:", error);
+    void reloadCustomAgents().catch((cause: unknown) => {
+      console.warn("[choco-pi-subagents] Agent reload failed:", cause);
     });
   };
 
   await reloadCustomAgents(state.strictAgentFiles);
 
-  const agentActivity = new Map<string, AgentActivity>();
-
-  const rt: SubagentsRuntime = {
-    state,
-    initialSettings,
-    agentReloader,
-    reloadCustomAgents,
-    refreshAgentsInBackground,
-    agentActivity,
-    get notifications() {
-      return notifications;
+  const parts: InstalledParts = {};
+  const rt = createRuntime(
+    {
+      state,
+      initialSettings,
+      agentReloader,
+      reloadCustomAgents,
+      refreshAgentsInBackground,
+      agentActivity: new Map<string, AgentActivity>(),
     },
-    get core() {
-      return core;
-    },
-    get registry() {
-      return registry;
-    },
-    get scheduling() {
-      return scheduling;
-    },
-    get revival() {
-      return revival;
-    },
-    get mentions() {
-      return mentions;
-    },
-    get sessionLifecycle() {
-      return sessionLifecycle;
-    },
-    get views() {
-      return views;
-    },
-    get workflowRuntime() {
-      return workflowRuntime;
-    },
-    get workflowTools() {
-      return workflowTools;
-    },
-    get workflowResume() {
-      return workflowResume;
-    },
-    get stopControl() {
-      return stopControl;
-    },
-    get backgroundWork() {
-      return backgroundWork;
-    },
-    get preferences() {
-      return preferences;
-    },
-    get background() {
-      return background;
-    },
-    get agentTool() {
-      return agentTool;
-    },
-    get agentsMenu() {
-      return agentsMenu;
-    },
-    get settingsMenu() {
-      return settingsMenu;
-    },
-  };
-
-  const notifications = installNotifications(pi, rt);
-
-  const core = installAgentManager(pi, rt);
-
-  const registry = installManagerRegistry(rt);
-
-  const scheduling = installScheduler(pi, rt);
-
-  const revival = installRevival(pi, rt);
-
-  installSessionStart(pi, rt);
-
-  const mentions = installMentionInput(pi, rt);
-
-  const sessionLifecycle = installSessionLifecycle(pi, rt);
-
-  const views = installFleetView(pi, rt);
-
-  const workflowRuntime = installWorkflowManager(pi, rt);
-
-  const stopControl = installStopIntegration(pi, rt);
-
-  const backgroundWork = installBackgroundWork(pi, rt);
-
-  const preferences = installPreferenceState(rt);
-
-  const background = installBackgroundResume(pi, rt);
-
-  installLoadedSettings(pi, rt);
-
-  const agentTool = installAgentTools(pi, rt);
-
-  const workflowTools = installWorkflowTools(pi, rt);
-
-  const workflowResume = installWorkflowResume(pi, rt);
-
-  installAgentControlTools(pi, rt);
-
-  const agentsMenu = installAgentsMenu(pi, rt);
-
-  const settingsMenu = installSettingsMenu(pi, rt);
-
-  installCommands(pi, rt);
+    parts,
+  );
+  installRuntimeParts(pi, rt, parts);
 }

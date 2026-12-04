@@ -11,7 +11,7 @@ function at(original: DiffHunk, line: number): DiffHunk {
 }
 
 async function withNote() {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   assert.ok(h.tui.paneFocused(), "the pane has focus");

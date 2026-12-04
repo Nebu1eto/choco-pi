@@ -137,10 +137,14 @@ function emitForSnapshot(
       clearTimeout(timer);
       resolve(value);
     };
-    const timer = setTimeout(() => finish(undefined), timeoutMs);
+    const timer = setTimeout(() => {
+      finish(undefined);
+    }, timeoutMs);
     try {
       events.emit(channel, {
-        respond: (snapshot: RuntimeValue) => finish(snapshot),
+        respond: (snapshot: RuntimeValue) => {
+          finish(snapshot);
+        },
       });
     } catch {
       finish(undefined);

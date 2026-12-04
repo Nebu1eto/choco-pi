@@ -76,7 +76,7 @@ export const tryCatchFactProvider: FactProvider = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   async run(ctx, store) {
-    await extractFactsFromTree(ctx, store, { "file.tryCatchSummaries": [] }, (root) => {
+    await extractFactsFromTree(ctx, store, "file.tryCatchSummaries", [], (root) => {
       const summaries: TryCatchSummary[] = [];
 
       walk(root, (node) => {
@@ -136,7 +136,7 @@ export const tryCatchFactProvider: FactProvider = {
         });
       });
 
-      return { "file.tryCatchSummaries": summaries };
+      return summaries;
     });
   },
 };

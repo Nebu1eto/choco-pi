@@ -1,0 +1,121 @@
+exports[`buildSearchReturn renders results, summaries, stored content, and details 1`] = `
+[
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"An answer.\\\\n\\\\n---\\\\n\\\\n**Sources:**\\\\n1. Doc\\\\n   https://doc.test/a\\\\n   snippet\\\\n\\\\n**Search diagnostics:**\\\\n- Backend: exa\\"}],\\"details\\":{\\"queries\\":[\\"first\\"],\\"queryCount\\":1,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":false,\\"fetchId\\":null,\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"}]}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"}]}}\\"]}",
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"## Query: \\\\\\"first\\\\\\"\\\\n\\\\nAn answer.\\\\n\\\\n---\\\\n\\\\n**Sources:**\\\\n1. Doc\\\\n   https://doc.test/a\\\\n   snippet\\\\n\\\\n**Search diagnostics:**\\\\n- Backend: exa\\\\n\\\\n## Query: \\\\\\"second\\\\\\"\\\\n\\\\nError: Provider exploded\\\\n\\\\n**Search diagnostics:**\\\\n- Backend: kagi via kagi.search (http)\\\\n- Fallback attempt: brave via brave.search (http) failed [quota]: limit\\\\n\\\\n## Query: \\\\\\"third\\\\\\"\\\\n\\\\nError: plain\\"}],\\"details\\":{\\"queries\\":[\\"first\\",\\"second\\",\\"third\\"],\\"queryCount\\":3,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":false,\\"fetchId\\":null,\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"},{\\"query\\":\\"second\\",\\"provider\\":\\"kagi\\",\\"adapterId\\":\\"kagi.search\\",\\"transport\\":\\"http\\",\\"attempts\\":[{\\"adapterId\\":\\"brave.search\\",\\"family\\":\\"brave\\",\\"transport\\":\\"http\\",\\"outcome\\":\\"error\\",\\"errorKind\\":\\"quota\\",\\"reason\\":\\"limit\\"}]},{\\"query\\":\\"third\\"}]}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"},{\\\\\\"query\\\\\\":\\\\\\"second\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"\\\\\\",\\\\\\"results\\\\\\":[],\\\\\\"error\\\\\\":\\\\\\"Provider exploded\\\\\\",\\\\\\"provider\\\\\\":\\\\\\"kagi\\\\\\",\\\\\\"adapterId\\\\\\":\\\\\\"kagi.search\\\\\\",\\\\\\"transport\\\\\\":\\\\\\"http\\\\\\",\\\\\\"attempts\\\\\\":[{\\\\\\"adapterId\\\\\\":\\\\\\"brave.search\\\\\\",\\\\\\"family\\\\\\":\\\\\\"brave\\\\\\",\\\\\\"transport\\\\\\":\\\\\\"http\\\\\\",\\\\\\"outcome\\\\\\":\\\\\\"error\\\\\\",\\\\\\"errorKind\\\\\\":\\\\\\"quota\\\\\\",\\\\\\"reason\\\\\\":\\\\\\"limit\\\\\\"}]},{\\\\\\"query\\\\\\":\\\\\\"third\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"\\\\\\",\\\\\\"results\\\\\\":[],\\\\\\"error\\\\\\":\\\\\\"plain\\\\\\"}]}}\\"]}",
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"Approved summary.\\\\n\\\\n---\\\\nFull raw search results stored [response_id: <id0>]. Call get_search_content({ response_id: \\\\\\"<id0>\\\\\\" }) (query_index=0..1 or find_text=\\\\\\"...\\\\\\") if the summary is not enough.\\"}],\\"details\\":{\\"queries\\":[\\"first\\",\\"second\\"],\\"queryCount\\":2,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":false,\\"fetchId\\":null,\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"},{\\"query\\":\\"second\\",\\"provider\\":\\"kagi\\",\\"adapterId\\":\\"kagi.search\\",\\"transport\\":\\"http\\",\\"attempts\\":[{\\"adapterId\\":\\"brave.search\\",\\"family\\":\\"brave\\",\\"transport\\":\\"http\\",\\"outcome\\":\\"error\\",\\"errorKind\\":\\"quota\\",\\"reason\\":\\"limit\\"}]}],\\"summary\\":{\\"text\\":\\"Approved summary.\\",\\"workflow\\":\\"auto-summary\\",\\"model\\":\\"anthropic/claude\\",\\"durationMs\\":12,\\"tokenEstimate\\":34,\\"fallbackUsed\\":true,\\"fallbackReason\\":\\"timeout\\",\\"edited\\":false}}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"},{\\\\\\"query\\\\\\":\\\\\\"second\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"\\\\\\",\\\\\\"results\\\\\\":[],\\\\\\"error\\\\\\":\\\\\\"Provider exploded\\\\\\",\\\\\\"provider\\\\\\":\\\\\\"kagi\\\\\\",\\\\\\"adapterId\\\\\\":\\\\\\"kagi.search\\\\\\",\\\\\\"transport\\\\\\":\\\\\\"http\\\\\\",\\\\\\"attempts\\\\\\":[{\\\\\\"adapterId\\\\\\":\\\\\\"brave.search\\\\\\",\\\\\\"family\\\\\\":\\\\\\"brave\\\\\\",\\\\\\"transport\\\\\\":\\\\\\"http\\\\\\",\\\\\\"outcome\\\\\\":\\\\\\"error\\\\\\",\\\\\\"errorKind\\\\\\":\\\\\\"quota\\\\\\",\\\\\\"reason\\\\\\":\\\\\\"limit\\\\\\"}]}],\\\\\\"summary\\\\\\":\\\\\\"Approved summary.\\\\\\",\\\\\\"summaryMeta\\\\\\":{\\\\\\"model\\\\\\":\\\\\\"anthropic/claude\\\\\\",\\\\\\"durationMs\\\\\\":12,\\\\\\"tokenEstimate\\\\\\":34,\\\\\\"fallbackUsed\\\\\\":true,\\\\\\"fallbackReason\\\\\\":\\\\\\"timeout\\\\\\",\\\\\\"edited\\\\\\":false}}}\\"]}",
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"Summary only.\\"}],\\"details\\":{\\"queries\\":[\\"first\\"],\\"queryCount\\":1,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":false,\\"fetchId\\":null,\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"}]}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"}],\\\\\\"summary\\\\\\":\\\\\\"Summary only.\\\\\\"}}\\"]}",
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"Summary without meta.\\\\n\\\\n---\\\\nFull content for 1 sources available [<id1>].\\\\n\\\\n---\\\\nFull raw search results stored [response_id: <id0>]. Call get_search_content({ response_id: \\\\\\"<id0>\\\\\\" }) (query_index=0 or find_text=\\\\\\"...\\\\\\") if the summary is not enough.\\"}],\\"details\\":{\\"queries\\":[\\"first\\"],\\"queryCount\\":1,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":true,\\"fetchId\\":\\"<id1>\\",\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"}],\\"summary\\":{\\"text\\":\\"Summary without meta.\\",\\"workflow\\":\\"auto-summary\\",\\"model\\":null,\\"durationMs\\":0,\\"tokenEstimate\\":0,\\"fallbackUsed\\":false,\\"edited\\":false}}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"}],\\\\\\"summary\\\\\\":\\\\\\"Summary without meta.\\\\\\"}}\\",\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id1>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"fetch\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"urlMetadata\\\\\\":[{\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"error\\\\\\":null,\\\\\\"contentLength\\\\\\":4}],\\\\\\"fetchCache\\\\\\":{\\\\\\"version\\\\\\":1,\\\\\\"key\\\\\\":\\\\\\"<id1>.json\\\\\\",\\\\\\"storedAt\\\\\\":0}}}\\"]}",
+  "{\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"An answer.\\\\n\\\\n---\\\\n\\\\n**Sources:**\\\\n1. Doc\\\\n   https://doc.test/a\\\\n   snippet\\\\n\\\\n**Search diagnostics:**\\\\n- Backend: exa\\"}],\\"details\\":{\\"queries\\":[\\"first\\"],\\"queryCount\\":1,\\"successfulQueries\\":1,\\"totalResults\\":1,\\"includeContent\\":true,\\"fetchId\\":null,\\"searchId\\":\\"<id0>\\",\\"searchDiagnostics\\":[{\\"query\\":\\"first\\",\\"provider\\":\\"exa\\"}]}},\\"entries\\":[\\"{\\\\\\"customType\\\\\\":\\\\\\"web-search-results\\\\\\",\\\\\\"data\\\\\\":{\\\\\\"id\\\\\\":\\\\\\"<id0>\\\\\\",\\\\\\"type\\\\\\":\\\\\\"search\\\\\\",\\\\\\"timestamp\\\\\\":0,\\\\\\"queries\\\\\\":[{\\\\\\"query\\\\\\":\\\\\\"first\\\\\\",\\\\\\"answer\\\\\\":\\\\\\"An answer.\\\\\\",\\\\\\"results\\\\\\":[{\\\\\\"title\\\\\\":\\\\\\"Doc\\\\\\",\\\\\\"url\\\\\\":\\\\\\"https://doc.test/a\\\\\\",\\\\\\"snippet\\\\\\":\\\\\\"snippet\\\\\\"}],\\\\\\"error\\\\\\":null,\\\\\\"provider\\\\\\":\\\\\\"exa\\\\\\"}]}}\\"]}"
+]
+`;
+
+exports[`loadSummaryModelChoices scopes available models and picks defaults 1`] = `
+[
+  {
+    "summaryModels": [
+      {
+        "value": "openai/gpt-6-luna",
+        "label": "openai/gpt-6-luna"
+      },
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      }
+    ],
+    "defaultSummaryModel": "anthropic/claude-haiku-5-5"
+  },
+  {
+    "summaryModels": [
+      {
+        "value": "openai/gpt-6-luna",
+        "label": "openai/gpt-6-luna"
+      },
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      },
+      {
+        "value": "xai/grok",
+        "label": "xai/grok"
+      }
+    ],
+    "defaultSummaryModel": "anthropic/claude-haiku-5-5"
+  },
+  {
+    "summaryModels": [
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      },
+      {
+        "value": "anthropic/x",
+        "label": "anthropic/x"
+      }
+    ],
+    "defaultSummaryModel": "anthropic/claude-haiku-5-5"
+  },
+  {
+    "summaryModels": [
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      },
+      {
+        "value": "google/gemini-3.6-flash:low",
+        "label": "google/gemini-3.6-flash:low"
+      }
+    ],
+    "defaultSummaryModel": "google/gemini-3.6-flash:low"
+  },
+  {
+    "summaryModels": [
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      }
+    ],
+    "defaultSummaryModel": "anthropic/claude-haiku-5-5"
+  },
+  {
+    "summaryModels": [
+      {
+        "value": "openai/gpt-6-luna",
+        "label": "openai/gpt-6-luna"
+      },
+      {
+        "value": "anthropic/claude-haiku-5-5",
+        "label": "anthropic/claude-haiku-5-5"
+      },
+      {
+        "value": "openrouter/google/gemini-3.6-flash",
+        "label": "openrouter/google/gemini-3.6-flash"
+      }
+    ],
+    "defaultSummaryModel": "anthropic/claude-haiku-5-5"
+  },
+  {
+    "summaryModels": [],
+    "defaultSummaryModel": null
+  }
+]
+`;

@@ -125,6 +125,58 @@ async function sessionBaselineOf(context: RefreshContext): Promise<SessionBaseli
   return choice;
 }
 
+async function mergeBase(context: RefreshContext, root: string, baseRef: string): Promise<string> {
+  try {
+    const result = await context.runner("git", ["merge-base", "HEAD", baseRef], { cwd: root });
+    if (result.code !== 0) {
+      const detail = result.stderr.trim()
+        ? shortErrorMessage(result.stderr)
+        : `git exited with status ${result.code}`;
+      throw new DiffGitError(`No merge base with ${baseRef}: ${detail}`);
+    }
+    const base = result.stdout.trim();
+    if (!OBJECT_ID.test(base)) throw new DiffGitError(`No merge base with ${baseRef}`);
+    return base;
+  } catch (error) {
+    if (error instanceof DiffGitError) throw error;
+    throw new DiffGitError(
+      `No merge base with ${baseRef}: ${shortErrorMessage(error instanceof Error ? error : String(error))}`,
+    );
+  }
+}
+
+async function branchBase(
+  context: RefreshContext,
+  root: string,
+  status: StatusReport,
+  baseRef: string,
+): Promise<string> {
+  if (!baseRef || baseRef.startsWith("-")) {
+    throw new DiffGitError(`Invalid base revision: ${baseRef}`);
+  }
+  if (status.head === null) throw new DiffGitError("HEAD has no commits to compare with a base");
+  return mergeBase(context, root, baseRef);
+}
+
+async function checkpointTree(
+  context: RefreshContext,
+  source: Extract<DiffSource, { kind: "since-checkpoint" }>,
+): Promise<string> {
+  if (!context.checkpoints) {
+    throw new DiffGitError(
+      "No SessionCheckpointProvider is available, so checkpoint diffs cannot be shown",
+    );
+  }
+  const turns = await context.checkpoints.listTurns();
+  const turn = turns.find(
+    (candidate) =>
+      String(candidate.turnIndex) === source.checkpointId || candidate.tree === source.checkpointId,
+  );
+  if (!turn) throw new DiffGitError(`Checkpoint ${source.label} is no longer available`);
+  if (!OBJECT_ID.test(turn.tree)) throw new DiffGitError(`Checkpoint ${source.label} is invalid`);
+  return turn.tree;
+}
+
 async function resolveBase(
   context: RefreshContext,
   root: string,
@@ -140,44 +192,8 @@ async function resolveBase(
     return status.head ?? (await emptyTree(context.runner, root));
   }
   if (source.kind === "range") return source.base;
-  if (source.kind === "branch-base") {
-    if (!source.base || source.base.startsWith("-")) {
-      throw new DiffGitError(`Invalid base revision: ${source.base}`);
-    }
-    if (status.head === null) throw new DiffGitError("HEAD has no commits to compare with a base");
-    try {
-      const result = await context.runner("git", ["merge-base", "HEAD", source.base], {
-        cwd: root,
-      });
-      if (result.code !== 0) {
-        const detail = result.stderr.trim()
-          ? shortErrorMessage(result.stderr)
-          : `git exited with status ${result.code}`;
-        throw new DiffGitError(`No merge base with ${source.base}: ${detail}`);
-      }
-      const base = result.stdout.trim();
-      if (!OBJECT_ID.test(base)) throw new DiffGitError(`No merge base with ${source.base}`);
-      return base;
-    } catch (error) {
-      if (error instanceof DiffGitError) throw error;
-      throw new DiffGitError(
-        `No merge base with ${source.base}: ${shortErrorMessage(error instanceof Error ? error : String(error))}`,
-      );
-    }
-  }
-  if (!context.checkpoints) {
-    throw new DiffGitError(
-      "No SessionCheckpointProvider is available, so checkpoint diffs cannot be shown",
-    );
-  }
-  const turns = await context.checkpoints.listTurns();
-  const turn = turns.find(
-    (candidate) =>
-      String(candidate.turnIndex) === source.checkpointId || candidate.tree === source.checkpointId,
-  );
-  if (!turn) throw new DiffGitError(`Checkpoint ${source.label} is no longer available`);
-  if (!OBJECT_ID.test(turn.tree)) throw new DiffGitError(`Checkpoint ${source.label} is invalid`);
-  return turn.tree;
+  if (source.kind === "branch-base") return branchBase(context, root, status, source.base);
+  return checkpointTree(context, source);
 }
 
 function fingerprintOf(
@@ -224,7 +240,7 @@ function stagedOf(entry: StatusEntry | undefined): StageFlags {
   if (entry.kind === "untracked" || entry.kind === "unmerged") {
     return { staged: false, unstaged: true };
   }
-  return { staged: entry.xy[0] !== ".", unstaged: entry.xy[1] !== "." };
+  return { staged: !entry.xy.startsWith("."), unstaged: entry.xy[1] !== "." };
 }
 
 type Candidate = {
@@ -517,17 +533,21 @@ async function readRangeSnapshot(
   });
 }
 
-export async function readSnapshot(context: RefreshContext): Promise<RefreshOutcome> {
-  const { runner, limits } = context;
-  const root = await repositoryRootOf(context);
-  context.assertCurrent();
-  if (root === undefined) return { kind: "not-a-repository" };
-  if (context.source.kind === "range") return readRangeSnapshot(context, root, context.source);
+type RawDiff = ReturnType<typeof parseRawNumstat>;
 
-  const statusOutput = await runGit(runner, root, statusArgs());
-  context.assertCurrent();
-  const status = parseStatusV2(statusOutput);
+type BaseComparison = {
+  unchangedSinceBase: Set<string>;
+  againstBase: Awaited<ReturnType<typeof untrackedAgainstBase>>;
+};
 
+type CandidateInputs = {
+  diff: RawDiff;
+  statusByPath: ReadonlyMap<string, StatusEntry>;
+  changedPaths: ReadonlySet<string>;
+  comparison: BaseComparison;
+};
+
+function indexStatus(status: StatusReport): Map<string, StatusEntry> {
   const statusByPath = new Map<string, StatusEntry>();
   for (const entry of status.entries) {
     statusByPath.set(
@@ -535,24 +555,206 @@ export async function readSnapshot(context: RefreshContext): Promise<RefreshOutc
       entry,
     );
   }
-  const signaturePaths = [...statusByPath.keys()].slice(0, limits.maxFiles);
+  return statusByPath;
+}
+
+async function readSignatures(
+  context: RefreshContext,
+  root: string,
+  paths: readonly string[],
+): Promise<Map<string, string>> {
+  const signaturePaths = paths.slice(0, context.limits.maxFiles);
   const signatureList = await mapLimited(signaturePaths, 16, (path) =>
     statSignature(join(root, path)),
   );
   context.assertCurrent();
   const signatures = new Map<string, string>();
-  signaturePaths.forEach((path, index) => signatures.set(path, signatureList[index] ?? "missing"));
+  for (const [index, path] of signaturePaths.entries()) {
+    signatures.set(path, signatureList[index] ?? "missing");
+  }
+  return signatures;
+}
+
+function sessionFingerprintText(session: SessionBaselineChoice | undefined): string {
+  if (session === undefined) return "";
+  if (session.kind === "checkpoint") return `\0checkpoint\0${session.tree}\0${session.label}`;
+  return `\0none\0${session.reason}`;
+}
+
+async function readChanges(context: RefreshContext, root: string, base: string): Promise<RawDiff> {
+  const diffOutput = await runGit(context.runner, root, [
+    "diff-index",
+    "--raw",
+    "--numstat",
+    "-z",
+    "-M",
+    "-C",
+    ...PINNED_DIFF_OPTIONS,
+    base,
+    "--",
+  ]);
+  context.assertCurrent();
+  return parseRawNumstat(diffOutput);
+}
+
+async function changedPathsSince(
+  context: RefreshContext,
+  root: string,
+  base: string,
+  status: StatusReport,
+  statusByPath: ReadonlyMap<string, StatusEntry>,
+): Promise<Set<string>> {
+  const changedPaths = new Set(statusByPath.keys());
+  if (context.source.kind === "uncommitted" || status.head === null) return changedPaths;
+  const committed = await runGit(context.runner, root, [
+    "diff-tree",
+    "-r",
+    "-z",
+    "--name-only",
+    "--no-renames",
+    ...PINNED_DIFF_OPTIONS,
+    base,
+    "HEAD",
+    "--",
+  ]);
+  context.assertCurrent();
+  for (const path of nulFields(committed)) changedPaths.add(path);
+  return changedPaths;
+}
+
+async function compareWithBase(
+  context: RefreshContext,
+  root: string,
+  changes: readonly RawChange[],
+  statusByPath: ReadonlyMap<string, StatusEntry>,
+): Promise<BaseComparison> {
+  if (context.source.kind === "uncommitted") {
+    return {
+      unchangedSinceBase: new Set<string>(),
+      againstBase: { differing: new Map<string, string>(), unchanged: new Set<string>() },
+    };
+  }
+  const { runner, limits } = context;
+  const unchangedSinceBase = await identicalToBase(runner, root, changes, limits.maxFiles);
+  context.assertCurrent();
+  const againstBase = await untrackedAgainstBase(
+    runner,
+    root,
+    changes,
+    statusByPath,
+    limits.maxFiles,
+  );
+  context.assertCurrent();
+  return { unchangedSinceBase, againstBase };
+}
+
+function touchesChangedPath(change: RawChange, changedPaths: ReadonlySet<string>): boolean {
+  if (changedPaths.has(change.path)) return true;
+  return change.oldPath !== undefined && changedPaths.has(change.oldPath);
+}
+
+function withUntrackedBase(candidate: Candidate, blob: string | undefined): Candidate {
+  if (blob === undefined) return candidate;
+  candidate.summary.status = "modified";
+  candidate.summary.additions = null;
+  candidate.summary.deletions = null;
+  candidate.untrackedBase = blob;
+  return candidate;
+}
+
+function changeCandidates(inputs: CandidateInputs, listed: Set<string>): Candidate[] {
+  const { diff, statusByPath, changedPaths, comparison } = inputs;
+  const candidates: Candidate[] = [];
+  for (const change of diff.changes) {
+    if (listed.has(change.path) || !touchesChangedPath(change, changedPaths)) continue;
+    if (comparison.unchangedSinceBase.has(change.path)) continue;
+    listed.add(change.path);
+    if (comparison.againstBase.unchanged.has(change.path)) continue;
+    const candidate = candidateFromChange(change, diff.counts, statusByPath.get(change.path));
+    candidates.push(
+      withUntrackedBase(candidate, comparison.againstBase.differing.get(change.path)),
+    );
+  }
+  return candidates;
+}
+
+function statusOnlyCandidate(path: string, entry: StatusEntry): Candidate | undefined {
+  if (entry.kind === "untracked") {
+    return {
+      summary: {
+        path,
+        status: "untracked",
+        additions: null,
+        deletions: null,
+        binary: false,
+        staged: false,
+        unstaged: true,
+      },
+      submodule: false,
+      untrackedDirectory: entry.path.endsWith("/"),
+    };
+  }
+  if (entry.kind === "unmerged") {
+    return {
+      summary: {
+        path,
+        status: "conflicted",
+        additions: null,
+        deletions: null,
+        binary: false,
+        staged: false,
+        unstaged: true,
+      },
+      submodule: entry.submodule,
+      untrackedDirectory: false,
+    };
+  }
+  return undefined;
+}
+
+function listCandidates(inputs: CandidateInputs): Candidate[] {
+  const listed = new Set<string>();
+  const candidates = changeCandidates(inputs, listed);
+  for (const [path, entry] of inputs.statusByPath) {
+    if (listed.has(path)) continue;
+    const candidate = statusOnlyCandidate(path, entry);
+    if (candidate === undefined) continue;
+    listed.add(path);
+    candidates.push(candidate);
+  }
+  return candidates;
+}
+
+async function collectCandidates(
+  context: RefreshContext,
+  root: string,
+  base: string,
+  status: StatusReport,
+  statusByPath: ReadonlyMap<string, StatusEntry>,
+): Promise<Candidate[]> {
+  const diff = await readChanges(context, root, base);
+  const changedPaths = await changedPathsSince(context, root, base, status, statusByPath);
+  const comparison = await compareWithBase(context, root, diff.changes, statusByPath);
+  context.assertCurrent();
+  return listCandidates({ diff, statusByPath, changedPaths, comparison });
+}
+
+export async function readSnapshot(context: RefreshContext): Promise<RefreshOutcome> {
+  const root = await repositoryRootOf(context);
+  context.assertCurrent();
+  if (root === undefined) return { kind: "not-a-repository" };
+  if (context.source.kind === "range") return readRangeSnapshot(context, root, context.source);
+
+  const statusOutput = await runGit(context.runner, root, statusArgs());
+  context.assertCurrent();
+  const status = parseStatusV2(statusOutput);
+  const statusByPath = indexStatus(status);
+  const signatures = await readSignatures(context, root, [...statusByPath.keys()]);
 
   const session = context.source.kind === "session" ? await sessionBaselineOf(context) : undefined;
   context.assertCurrent();
-  const sessionText =
-    session === undefined
-      ? ""
-      : session.kind === "checkpoint"
-        ? `\0checkpoint\0${session.tree}\0${session.label}`
-        : `\0none\0${session.reason}`;
   const fingerprint = fingerprintOf(
-    `${sourceKey(context.source)}${sessionText}`,
+    `${sourceKey(context.source)}${sessionFingerprintText(session)}`,
     `${root}\0${status.head ?? ""}\0${statusOutput}`,
     signatures,
   );
@@ -581,107 +783,7 @@ export async function readSnapshot(context: RefreshContext): Promise<RefreshOutc
     session?.kind === "checkpoint" ? session.tree : undefined,
   );
   context.assertCurrent();
-
-  const diffOutput = await runGit(runner, root, [
-    "diff-index",
-    "--raw",
-    "--numstat",
-    "-z",
-    "-M",
-    "-C",
-    ...PINNED_DIFF_OPTIONS,
-    base,
-    "--",
-  ]);
-  context.assertCurrent();
-  const { changes, counts } = parseRawNumstat(diffOutput);
-
-  const changedPaths = new Set(statusByPath.keys());
-  if (context.source.kind !== "uncommitted" && status.head !== null) {
-    const committed = await runGit(runner, root, [
-      "diff-tree",
-      "-r",
-      "-z",
-      "--name-only",
-      "--no-renames",
-      ...PINNED_DIFF_OPTIONS,
-      base,
-      "HEAD",
-      "--",
-    ]);
-    context.assertCurrent();
-    for (const path of nulFields(committed)) changedPaths.add(path);
-  }
-
-  const unchangedSinceBase =
-    context.source.kind === "uncommitted"
-      ? new Set<string>()
-      : await identicalToBase(runner, root, changes, limits.maxFiles);
-  context.assertCurrent();
-  const againstBase =
-    context.source.kind === "uncommitted"
-      ? { differing: new Map<string, string>(), unchanged: new Set<string>() }
-      : await untrackedAgainstBase(runner, root, changes, statusByPath, limits.maxFiles);
-  context.assertCurrent();
-
-  const candidates: Candidate[] = [];
-  const listed = new Set<string>();
-  for (const change of changes) {
-    if (listed.has(change.path)) continue;
-    if (
-      !changedPaths.has(change.path) &&
-      (change.oldPath === undefined || !changedPaths.has(change.oldPath))
-    ) {
-      continue;
-    }
-    if (unchangedSinceBase.has(change.path)) continue;
-    listed.add(change.path);
-    if (againstBase.unchanged.has(change.path)) continue;
-    const candidate = candidateFromChange(change, counts, statusByPath.get(change.path));
-    const blob = againstBase.differing.get(change.path);
-    if (blob !== undefined) {
-      candidate.summary.status = "modified";
-      candidate.summary.additions = null;
-      candidate.summary.deletions = null;
-      candidate.untrackedBase = blob;
-    }
-    candidates.push(candidate);
-  }
-  for (const [path, entry] of statusByPath) {
-    if (listed.has(path)) continue;
-    if (entry.kind === "untracked") {
-      listed.add(path);
-      candidates.push({
-        summary: {
-          path,
-          status: "untracked",
-          additions: null,
-          deletions: null,
-          binary: false,
-          staged: false,
-          unstaged: true,
-        },
-        submodule: false,
-        untrackedDirectory: entry.path.endsWith("/"),
-      });
-    } else if (entry.kind === "unmerged") {
-      listed.add(path);
-      candidates.push({
-        summary: {
-          path,
-          status: "conflicted",
-          additions: null,
-          deletions: null,
-          binary: false,
-          staged: false,
-          unstaged: true,
-        },
-        submodule: entry.submodule,
-        untrackedDirectory: false,
-      });
-    }
-  }
-
+  const candidates = await collectCandidates(context, root, base, status, statusByPath);
   const parts: SnapshotParts = {
     root,
     head: status.head,

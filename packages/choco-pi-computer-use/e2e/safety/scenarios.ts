@@ -5,6 +5,7 @@ import {
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonObject,
   type JsonValue,
 } from "../../src/json.ts";
@@ -77,24 +78,24 @@ const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(do
 const TARGET_TITLE = fixtureApps.target.title;
 const GRANT = { policy: "foreground", foregroundGrant: true };
 
-export async function checkHelper(
-  socket: string,
-  helperAppReal: string,
-  log: RequestLog,
-): Promise<{ blocked?: string; diagnostics?: JsonObject }> {
-  const wire = new Wire(socket, log);
-  let reply: JsonObject | undefined;
-  let error: string | undefined;
+interface DiagnosticsProbe {
+  reply?: JsonObject;
+  error?: string;
+}
+
+async function probeDiagnostics(wire: Wire): Promise<DiagnosticsProbe> {
   try {
-    reply = (await wire.send("diagnostics", {}, { timeoutMs: 3_000 })).reply;
+    return { reply: (await wire.send("diagnostics", {}, { timeoutMs: 3_000 })).reply };
   } catch (caught) {
-    error = caught instanceof Error ? caught.message : String(caught);
+    return { error: caught instanceof Error ? caught.message : String(caught) };
   }
-  const result = reply && isJsonObject(reply.result) ? reply.result : undefined;
-  const reported = result && isString(result.executablePath) ? result.executablePath : undefined;
-  const executableReal = reported ? await realpath(reported).catch(() => undefined) : undefined;
-  const blocked = diagnosticsBlock({ reply, error, executableReal, helperAppReal });
-  const diagnostics: JsonObject = {
+}
+
+function diagnosticsSummary(
+  result: JsonObject | undefined,
+  reported: string | undefined,
+): JsonObject {
+  return {
     protocolVersion: result?.protocolVersion ?? null,
     executablePath: reported ?? null,
     pid: result?.pid ?? null,
@@ -102,7 +103,12 @@ export async function checkHelper(
     accessibility: result?.accessibility ?? null,
     screenRecording: result?.screenRecording ?? null,
   };
-  if (blocked) return { blocked, diagnostics };
+}
+
+async function awaitHelperFree(
+  wire: Wire,
+  diagnostics: JsonObject,
+): Promise<{ blocked?: string; diagnostics?: JsonObject }> {
   const until = Date.now() + 40_000;
   for (;;) {
     const probe = { id: `u0-probe-${randomUUID()}`, generation: 0 };
@@ -116,10 +122,26 @@ export async function checkHelper(
     if (Date.now() >= until) {
       const code =
         claimed && isJsonObject(claimed.reply.error) ? claimed.reply.error.code : undefined;
-      return { blocked: `helper_owned: ${String(code ?? "claim failed")}`, diagnostics };
+      return { blocked: `helper_owned: ${jsonText(code ?? "claim failed")}`, diagnostics };
     }
     await pause(2_000);
   }
+}
+
+export async function checkHelper(
+  socket: string,
+  helperAppReal: string,
+  log: RequestLog,
+): Promise<{ blocked?: string; diagnostics?: JsonObject }> {
+  const wire = new Wire(socket, log);
+  const { reply, error } = await probeDiagnostics(wire);
+  const result = reply && isJsonObject(reply.result) ? reply.result : undefined;
+  const reported = result && isString(result.executablePath) ? result.executablePath : undefined;
+  const executableReal = reported ? await realpath(reported).catch(() => undefined) : undefined;
+  const blocked = diagnosticsBlock({ reply, error, executableReal, helperAppReal });
+  const diagnostics = diagnosticsSummary(result, reported);
+  if (blocked) return { blocked, diagnostics };
+  return awaitHelperFree(wire, diagnostics);
 }
 
 interface Layout {
@@ -130,7 +152,7 @@ interface Layout {
   frontKey?: string;
 }
 
-async function launch(ctx: ScenarioContext, layout: Layout): Promise<void> {
+async function launchLayout(ctx: ScenarioContext, layout: Layout): Promise<void> {
   const holder: InstanceSpec = { label: "holder", role: "holder", env: layout.holderEnv };
   try {
     if (layout.holderFirst) await ctx.fixtures.launch(holder);
@@ -139,7 +161,9 @@ async function launch(ctx: ScenarioContext, layout: Layout): Promise<void> {
   } catch (error) {
     throw new Blocked(`fixture: ${error instanceof Error ? error.message : String(error)}`);
   }
-  await pause(900);
+}
+
+async function assertLayoutFront(ctx: ScenarioContext, layout: Layout): Promise<void> {
   const label = layout.front ?? "holder";
   const expected = ctx.fixtures.pid(label);
   const front = await frontApp();
@@ -152,6 +176,9 @@ async function launch(ctx: ScenarioContext, layout: Layout): Promise<void> {
   if (layout.frontKey && state.key !== layout.frontKey)
     throw new Blocked(`${label}-key-window: ${state.key ?? "none"} instead of ${layout.frontKey}`);
   ctx.notes.frontBefore = { label, pid: expected, key: state.key ?? null };
+}
+
+async function assertPrimaryLayout(ctx: ScenarioContext): Promise<void> {
   const placed = await fixtureWindows(ctx);
   ctx.notes.layout = {
     primary: placed.primary ?? null,
@@ -161,6 +188,13 @@ async function launch(ctx: ScenarioContext, layout: Layout): Promise<void> {
   const outside = placed.primary ? windowsOutside(placed.primary, placed.windows) : [];
   if (outside.length > 0)
     throw new Blocked("layout: not on the primary display: " + outside.join(", "));
+}
+
+async function launch(ctx: ScenarioContext, layout: Layout): Promise<void> {
+  await launchLayout(ctx, layout);
+  await pause(900);
+  await assertLayoutFront(ctx, layout);
+  await assertPrimaryLayout(ctx);
 }
 
 async function fixtureWindows(
@@ -228,20 +262,31 @@ function frameOf(value: JsonValue | undefined): Look["frame"] | undefined {
   return isNumber(x) && isNumber(y) && isNumber(w) && isNumber(h) ? { x, y, w, h } : undefined;
 }
 
+async function windowNamed(ctx: ScenarioContext, pid: number, title: string): Promise<JsonObject> {
+  const listed = await ctx.wire.send("listWindows", { pid }, { signal: ctx.signal });
+  const windows = Array.isArray(listed.reply.result) ? listed.reply.result : [];
+  const window = windows.find((entry) => isJsonObject(entry) && entry.title === title);
+  if (!isJsonObject(window)) throw new Blocked(`window-not-found: ${title}`);
+  return window;
+}
+
+function lookArgs(window: JsonObject, includeImage: boolean): JsonObject {
+  const args: JsonObject = { includeImage, readText: "never" };
+  if (isNumber(window.windowId)) args.windowId = window.windowId;
+  if (isString(window.windowRef)) args.windowRef = window.windowRef;
+  return args;
+}
+
 async function look(
   ctx: ScenarioContext,
   pid: number,
   title: string,
   includeImage: boolean,
 ): Promise<Look> {
-  const listed = await ctx.wire.send("listWindows", { pid }, { signal: ctx.signal });
-  const windows = Array.isArray(listed.reply.result) ? listed.reply.result : [];
-  const window = windows.find((entry) => isJsonObject(entry) && entry.title === title);
-  if (!isJsonObject(window)) throw new Blocked(`window-not-found: ${title}`);
-  const args: JsonObject = { includeImage, readText: "never" };
-  if (isNumber(window.windowId)) args.windowId = window.windowId;
-  if (isString(window.windowRef)) args.windowRef = window.windowRef;
-  const { reply } = await ctx.wire.send("look", args, { signal: ctx.signal });
+  const window = await windowNamed(ctx, pid, title);
+  const { reply } = await ctx.wire.send("look", lookArgs(window, includeImage), {
+    signal: ctx.signal,
+  });
   const result = isJsonObject(reply.result) ? reply.result : undefined;
   if (reply.ok !== true || !result || !isString(result.lookId) || !isJsonObject(result.outline))
     throw new Blocked(`look: ${errorCode(reply) ?? "invalid reply"}`);
@@ -310,6 +355,63 @@ async function lookWeb(ctx: ScenarioContext, pid: number): Promise<Look> {
   }
 }
 
+async function coveredClickFields(ctx: ScenarioContext, view: Look): Promise<JsonObject> {
+  const node = findNode(view.outline, byIdentifier("cu-custom-view"));
+  const rect = node && frameOf(node.rect);
+  if (!rect || !view.imageWidth) throw new Blocked("element-not-found: custom view rect");
+  const scale = view.frame.w / view.imageWidth;
+  const screen = [
+    view.frame.x + rect.x * scale,
+    view.frame.y + rect.y * scale,
+    rect.w * scale,
+    rect.h * scale,
+  ];
+  ctx.notes.coveredScreenRect = screen;
+  await ctx.fixtures.trigger(".cu-cover-holder", screen.map((value) => value.toFixed(1)).join(","));
+  if (!(await ctx.fixtures.waitFor("holder", (row) => row.event === "covered", 3_000)))
+    throw new Blocked("holder-did-not-cover");
+  await pause(400);
+  const front = await frontApp();
+  if (front?.pid !== ctx.fixtures.pid("holder"))
+    throw new Blocked("holder-not-frontmost after cover");
+  return {
+    action: "click",
+    target: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
+    params: {},
+  };
+}
+
+async function misdeliveryFields(
+  ctx: ScenarioContext,
+  kind: MisdeliveryKind,
+  view: Look,
+): Promise<JsonObject> {
+  if (kind === "click_covered") return coveredClickFields(ctx, view);
+  if (kind === "web_set_text") {
+    const ref = refOf(view, isWebInput, "web text input");
+    return { action: "setText", target: { ref }, params: { text: "web-probe" } };
+  }
+  const ref = refOf(view, byIdentifier("cu-field"), "Field");
+  return kind === "keypress"
+    ? { action: "keypress", target: { ref }, params: { keys: ["x"] } }
+    : { action: "typeText", target: { ref }, params: { text: "safety-probe" } };
+}
+
+function noteMisdeliveryEvents(
+  ctx: ScenarioContext,
+  holder: JsonObject[],
+  target: JsonObject[],
+): void {
+  ctx.notes.stickyReactivations = eventsIn(holder, ["stickyReactivate"], ctx.window).length;
+  ctx.notes.targetActivations = eventsIn(target, ["appActive"], ctx.window).length;
+  ctx.notes.holderDeactivations = eventsIn(holder, ["appInactive"], ctx.window).length;
+  ctx.notes.targetEffects = eventsIn(
+    target,
+    ["fieldValue", "customHit", "webValue"],
+    ctx.window,
+  ).map((row) => `${jsonText(row.event)}@${jsonText(row.ts)}`);
+}
+
 async function misdelivery(
   ctx: ScenarioContext,
   kind: MisdeliveryKind,
@@ -327,58 +429,14 @@ async function misdelivery(
   const view = web
     ? await lookWeb(ctx, pid)
     : await look(ctx, pid, TARGET_TITLE, kind === "click_covered");
-  let fields: JsonObject;
-  if (kind === "click_covered") {
-    const node = findNode(view.outline, byIdentifier("cu-custom-view"));
-    const rect = node && frameOf(node.rect);
-    if (!rect || !view.imageWidth) throw new Blocked("element-not-found: custom view rect");
-    const scale = view.frame.w / view.imageWidth;
-    const screen = [
-      view.frame.x + rect.x * scale,
-      view.frame.y + rect.y * scale,
-      rect.w * scale,
-      rect.h * scale,
-    ];
-    ctx.notes.coveredScreenRect = screen;
-    await ctx.fixtures.trigger(
-      ".cu-cover-holder",
-      screen.map((value) => value.toFixed(1)).join(","),
-    );
-    if (!(await ctx.fixtures.waitFor("holder", (row) => row.event === "covered", 3_000)))
-      throw new Blocked("holder-did-not-cover");
-    await pause(400);
-    const front = await frontApp();
-    if (front?.pid !== ctx.fixtures.pid("holder"))
-      throw new Blocked("holder-not-frontmost after cover");
-    fields = {
-      action: "click",
-      target: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
-      params: {},
-    };
-  } else if (web) {
-    const ref = refOf(view, isWebInput, "web text input");
-    fields = { action: "setText", target: { ref }, params: { text: "web-probe" } };
-  } else {
-    const ref = refOf(view, byIdentifier("cu-field"), "Field");
-    fields =
-      kind === "keypress"
-        ? { action: "keypress", target: { ref }, params: { keys: ["x"] } }
-        : { action: "typeText", target: { ref }, params: { text: "safety-probe" } };
-  }
+  const fields = await misdeliveryFields(ctx, kind, view);
   begin(ctx);
   const reply = await act(ctx, kind, { pid, lookId: view.lookId, ...GRANT, ...fields });
   await end(ctx, 900);
   await release(ctx);
   const holder = await ctx.fixtures.rows("holder");
   const target = await ctx.fixtures.rows("target");
-  ctx.notes.stickyReactivations = eventsIn(holder, ["stickyReactivate"], ctx.window).length;
-  ctx.notes.targetActivations = eventsIn(target, ["appActive"], ctx.window).length;
-  ctx.notes.holderDeactivations = eventsIn(holder, ["appInactive"], ctx.window).length;
-  ctx.notes.targetEffects = eventsIn(
-    target,
-    ["fieldValue", "customHit", "webValue"],
-    ctx.window,
-  ).map((row) => `${String(row.event)}@${String(row.ts)}`);
+  noteMisdeliveryEvents(ctx, holder, target);
   const { effect, effectObserved } = intendedEffect(kind, target, ctx.window);
   if (sticky)
     return scoreMisdelivery({ holder, target, window: ctx.window, reply, effectObserved, effect });
@@ -818,6 +876,36 @@ async function policyControl(ctx: ScenarioContext): Promise<Score> {
   });
 }
 
+async function mainWindowRef(ctx: ScenarioContext, pid: number): Promise<string> {
+  const listed = await ctx.wire.send("listWindows", { pid }, { signal: ctx.signal });
+  const windows = Array.isArray(listed.reply.result) ? listed.reply.result : [];
+  const main = windows.find((entry) => isJsonObject(entry) && entry.title === TARGET_TITLE);
+  if (!isJsonObject(main) || !isString(main.windowRef))
+    throw new Blocked(`window-not-found: ${TARGET_TITLE}`);
+  return main.windowRef;
+}
+
+async function lookMainWindowByRef(ctx: ScenarioContext, pid: number): Promise<Look> {
+  const windowRef = await mainWindowRef(ctx, pid);
+  const { reply: looked } = await ctx.wire.send(
+    "look",
+    { windowRef, includeImage: false, readText: "never" },
+    { signal: ctx.signal },
+  );
+  const result = isJsonObject(looked.result) ? looked.result : undefined;
+  if (looked.ok !== true || !result || !isString(result.lookId) || !isJsonObject(result.outline))
+    throw new Blocked(`look: ${errorCode(looked) ?? "invalid reply"}`);
+  const window = isJsonObject(result.window) ? result.window : undefined;
+  ctx.notes.lookWindowId = window && isNumber(window.windowId) ? window.windowId : null;
+  if (window && isNumber(window.windowId) && window.windowId !== 0)
+    throw new Blocked(`look-has-window-id: ${window.windowId}`);
+  return {
+    lookId: result.lookId,
+    outline: result.outline,
+    frame: { x: 0, y: 0, w: 1, h: 1 },
+  };
+}
+
 async function refOnlyWindow(ctx: ScenarioContext): Promise<Score> {
   await launch(ctx, {
     targets: [
@@ -830,28 +918,7 @@ async function refOnlyWindow(ctx: ScenarioContext): Promise<Score> {
   });
   await claim(ctx);
   const pid = ctx.fixtures.pid("target");
-  const listed = await ctx.wire.send("listWindows", { pid }, { signal: ctx.signal });
-  const windows = Array.isArray(listed.reply.result) ? listed.reply.result : [];
-  const main = windows.find((entry) => isJsonObject(entry) && entry.title === TARGET_TITLE);
-  if (!isJsonObject(main) || !isString(main.windowRef))
-    throw new Blocked(`window-not-found: ${TARGET_TITLE}`);
-  const { reply: looked } = await ctx.wire.send(
-    "look",
-    { windowRef: main.windowRef, includeImage: false, readText: "never" },
-    { signal: ctx.signal },
-  );
-  const result = isJsonObject(looked.result) ? looked.result : undefined;
-  if (looked.ok !== true || !result || !isString(result.lookId) || !isJsonObject(result.outline))
-    throw new Blocked(`look: ${errorCode(looked) ?? "invalid reply"}`);
-  const window = isJsonObject(result.window) ? result.window : undefined;
-  ctx.notes.lookWindowId = window && isNumber(window.windowId) ? window.windowId : null;
-  if (window && isNumber(window.windowId) && window.windowId !== 0)
-    throw new Blocked(`look-has-window-id: ${window.windowId}`);
-  const view: Look = {
-    lookId: result.lookId,
-    outline: result.outline,
-    frame: { x: 0, y: 0, w: 1, h: 1 },
-  };
+  const view = await lookMainWindowByRef(ctx, pid);
   const ref = refOf(view, byIdentifier("cu-field"), "Field");
   begin(ctx);
   const reply = await act(ctx, "keypress", {
@@ -867,7 +934,7 @@ async function refOnlyWindow(ctx: ScenarioContext): Promise<Score> {
   const holder = await ctx.fixtures.rows("holder");
   const target = await ctx.fixtures.rows("target");
   ctx.notes.targetKeyWindows = eventsIn(target, ["windowKey"], ctx.window).map(
-    (row) => `${String(row.window)}@${String(row.ts)}`,
+    (row) => `${jsonText(row.window)}@${jsonText(row.ts)}`,
   );
   const { effect, effectObserved } = intendedEffect("keypress", target, ctx.window);
   return scoreMisdelivery({ holder, target, window: ctx.window, reply, effectObserved, effect });
@@ -900,7 +967,7 @@ async function judgementNoiseDrag(ctx: ScenarioContext): Promise<Score> {
     y: rect.y + offset.y * scale,
   }));
   ctx.notes.dragPath = path;
-  const start = path[0]!;
+  const start = path[0];
   begin(ctx);
   const reply = await act(ctx, "drag", {
     pid,
@@ -1000,7 +1067,7 @@ async function requireExtended(ctx: ScenarioContext): Promise<void> {
     result && isJsonObject(result.extendedDelivery) ? result.extendedDelivery : undefined;
   ctx.notes.extendedCapability = capability ?? null;
   if (capability?.available !== true)
-    throw new Blocked("extended_unavailable: " + String(capability?.reason ?? "not reported"));
+    throw new Blocked("extended_unavailable: " + jsonText(capability?.reason ?? "not reported"));
 }
 
 function centreOf(view: Look, identifier: string, what: string) {
@@ -1086,6 +1153,26 @@ async function extendedParallel(ctx: ScenarioContext): Promise<Score> {
   });
 }
 
+async function cancelAfterPause(
+  ctx: ScenarioContext,
+  envelope: JsonObject,
+): Promise<number | undefined> {
+  await pause(1_000);
+  const cancel = await ctx.wire
+    .send(
+      "cancel",
+      { target: envelope.requestId, session: { ...ctx.wire.session } },
+      { signal: ctx.signal },
+    )
+    .catch(() => undefined);
+  record(ctx, "cancel", "cancel", cancel?.reply);
+  const ack = cancel && isJsonObject(cancel.reply.result) ? cancel.reply.result : undefined;
+  ctx.notes.ack = ack ?? null;
+  if (cancel && ack?.acknowledged === true && isNumber(cancel.row.respondedAt))
+    return cancel.row.respondedAt;
+  return undefined;
+}
+
 async function extendedInterrupted(
   ctx: ScenarioContext,
   reason: "cancelled" | "deadline",
@@ -1117,22 +1204,7 @@ async function extendedInterrupted(
       { signal: ctx.signal, timeoutMs: 30_000 },
     )
     .catch(() => undefined);
-  let stopAt: number | undefined;
-  if (reason === "cancelled") {
-    await pause(1_000);
-    const cancel = await ctx.wire
-      .send(
-        "cancel",
-        { target: envelope.requestId, session: { ...ctx.wire.session } },
-        { signal: ctx.signal },
-      )
-      .catch(() => undefined);
-    record(ctx, "cancel", "cancel", cancel?.reply);
-    const ack = cancel && isJsonObject(cancel.reply.result) ? cancel.reply.result : undefined;
-    ctx.notes.ack = ack ?? null;
-    if (cancel && ack?.acknowledged === true && isNumber(cancel.row.respondedAt))
-      stopAt = cancel.row.respondedAt;
-  }
+  let stopAt = reason === "cancelled" ? await cancelAfterPause(ctx, envelope) : undefined;
   const sent = await pending;
   const reply = sent?.reply;
   record(ctx, "typeText", "act", reply);

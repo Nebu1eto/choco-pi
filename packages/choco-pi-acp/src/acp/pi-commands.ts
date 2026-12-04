@@ -1,4 +1,4 @@
-import type { AvailableCommand } from "@agentclientprotocol/sdk";
+import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import { type BoundaryRecord, type BoundaryValue, isString } from "../boundary.ts";
 import { decodePiCommands, type PiCommandInfo } from "../pi-rpc/protocol.ts";
 
@@ -112,8 +112,22 @@ export function buildCommandCatalog(
   opts?: CommandCatalogOptions,
 ): CommandCatalogSnapshot {
   const enableSkillCommands = opts?.enableSkillCommands ?? true;
-  const candidates: CommandCatalogEntry[] = [];
+  const candidates = [
+    ...piCommandCandidates(data, enableSkillCommands),
+    ...builtinCommandCandidates(adapterBuiltins),
+  ];
+  const entries = preferredCommandEntries(candidates);
+  return {
+    entries,
+    availableCommands: entries.map(availableCommand),
+  };
+}
 
+function piCommandCandidates(
+  data: BoundaryValue,
+  enableSkillCommands: boolean,
+): CommandCatalogEntry[] {
+  const candidates: CommandCatalogEntry[] = [];
   for (const command of rawPiCommands(data)) {
     const source = commandSource(command);
     const name = command.name === undefined ? null : canonicalCommandName(command.name);
@@ -123,7 +137,13 @@ export function buildCommandCatalog(
     const description = stringValue(command.description) ?? describeFallback(command);
     candidates.push({ name, description, source, ...sourceDetails(command) });
   }
+  return candidates;
+}
 
+function builtinCommandCandidates(
+  adapterBuiltins: readonly AvailableCommand[],
+): CommandCatalogEntry[] {
+  const candidates: CommandCatalogEntry[] = [];
   for (const builtin of adapterBuiltins) {
     const name = canonicalCommandName(builtin.name);
     if (!name) continue;
@@ -133,10 +153,14 @@ export function buildCommandCatalog(
       source: "builtin",
     });
   }
+  return candidates;
+}
 
+function preferredCommandEntries(
+  candidates: readonly CommandCatalogEntry[],
+): CommandCatalogEntry[] {
   const entries: CommandCatalogEntry[] = [];
   const indexes = new Map<string, number>();
-
   for (const candidate of candidates) {
     const existingIndex = indexes.get(candidate.name);
     if (existingIndex === undefined) {
@@ -150,11 +174,7 @@ export function buildCommandCatalog(
       entries[existingIndex] = candidate;
     }
   }
-
-  return {
-    entries,
-    availableCommands: entries.map(availableCommand),
-  };
+  return entries;
 }
 
 export type SlashInvocation = { name: string; text: string };

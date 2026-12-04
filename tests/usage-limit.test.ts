@@ -19,10 +19,8 @@ import type { UsageLimitClassification } from "../profile/extensions/lib/usage-l
 import { formatAntigravityErrorMessage } from "../packages/choco-pi-provider-google-antigravity/src/errors.ts";
 import type { AntigravityErrorFields } from "../packages/choco-pi-provider-google-antigravity/src/errors.ts";
 import type { ProviderUsageSnapshot, UsageWindow } from "../profile/extensions/provider-usage.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { hasFunctions } from "./helpers/runtime-load.ts";
 
 const NOW = Date.parse("2026-05-01T12:00:00.000Z");
 const MIN = 60_000;
@@ -350,7 +348,7 @@ function windowAt(percent: number, resetAt?: number): UsageWindow {
 }
 
 function snapshots(snapshot: ProviderUsageSnapshot | undefined) {
-  return async (): Promise<ProviderUsageSnapshot | undefined> => snapshot;
+  return (): Promise<ProviderUsageSnapshot | undefined> => Promise.resolve(snapshot);
 }
 
 test("anthropic corroboration: exhausted windows give the earliest reset; fresh capacity is ready", async () => {
@@ -495,8 +493,7 @@ function syntheticBus(
   return {
     emit(channel, data) {
       emitted.push(channel);
-      const payload = reinterpretHostValue<{ respond?: (value: RuntimeValue) => void }>(data);
-      payload.respond?.(snapshot);
+      if (hasFunctions(data, ["respond"])) data.respond(snapshot);
     },
   };
 }
@@ -612,8 +609,8 @@ test("corroboration never throws and leaves the input unchanged when data is mis
     ).ready,
     false,
   );
-  const failingReader = async (): Promise<ProviderUsageSnapshot | undefined> => {
-    throw new Error("network");
+  const failingReader = (): Promise<ProviderUsageSnapshot | undefined> => {
+    return Promise.reject(new Error("network"));
   };
   for (const provider of ["anthropic", "openai-codex"]) {
     const result = await corroborateUsageLimit(
@@ -740,102 +737,91 @@ test("pickFallback prefers an available access-program variant and skips a hidde
   );
 });
 
+type FallbackTable = Awaited<ReturnType<typeof loadModelFallbacks>>;
+type ModelRef = { provider: string; id: string };
+
+const GROK = { provider: "xai", id: "grok-4.7" };
+const KIMI_PRO = { provider: "synthetic", id: "hf:moonshotai/Kimi-K3.1-Pro" };
+
+function tableRefs(table: FallbackTable): ModelRef[] {
+  const refs = [
+    ...Object.values(table.tiers).flatMap((tier) => [...tier.primary, ...(tier.secondary ?? [])]),
+    ...table.lastResort,
+  ];
+  return refs.map((ref) => {
+    const slash = ref.indexOf("/");
+    return { provider: ref.slice(0, slash), id: ref.slice(slash + 1) };
+  });
+}
+
+function closedOnly(...providers: string[]): (provider: string) => boolean {
+  return (provider) => providers.includes(provider);
+}
+
+function pickAmong(
+  table: FallbackTable,
+  current: ModelRef,
+  available: ModelRef[],
+  isClosed: (provider: string) => boolean,
+) {
+  return pickFallback(table, current, { available, scoped: [], isClosed });
+}
+
+function assertFirstPartyProvidersFallBackToEachOther(table: FallbackTable, available: ModelRef[]) {
+  for (const current of available.filter((ref) => ref.provider === "anthropic")) {
+    const picked = pickAmong(table, current, available, closedOnly("anthropic"));
+    assert.equal(picked?.provider, "openai-codex", `${current.id} -> ${JSON.stringify(picked)}`);
+  }
+  for (const current of available.filter((ref) => ref.provider === "openai-codex")) {
+    const picked = pickAmong(table, current, available, closedOnly("openai-codex"));
+    assert.equal(picked?.provider, "anthropic", `${current.id} -> ${JSON.stringify(picked)}`);
+  }
+  assert.deepEqual(
+    pickAmong(
+      table,
+      { provider: "openai", id: "gpt-6.1-sol" },
+      available,
+      closedOnly("openai", "anthropic"),
+    ),
+    { provider: "openai-codex", id: "gpt-6.2-sol" },
+  );
+}
+
+function assertOpusFallsToGrokThenKimi(table: FallbackTable, available: ModelRef[]) {
+  const opus = { provider: "anthropic", id: "claude-opus-5-5" };
+  const firstPartyClosed = closedOnly("anthropic", "openai-codex");
+  assert.deepEqual(pickAmong(table, opus, available, firstPartyClosed), GROK);
+  assert.deepEqual(pickAmong(table, opus, [GROK, KIMI_PRO], closedOnly()), GROK);
+  const withoutXai = available.filter((ref) => ref.provider !== "xai");
+  assert.deepEqual(pickAmong(table, opus, withoutXai, firstPartyClosed), KIMI_PRO);
+  assert.deepEqual(
+    pickAmong(
+      table,
+      opus,
+      withoutXai.filter((ref) => ref.id !== KIMI_PRO.id),
+      firstPartyClosed,
+    ),
+    undefined,
+  );
+  assert.deepEqual(
+    pickAmong(table, opus, available, closedOnly("anthropic", "openai-codex", "xai")),
+    KIMI_PRO,
+  );
+}
+
+function assertGrokFallsOnlyToKimi(table: FallbackTable, available: ModelRef[]) {
+  assert.deepEqual(pickAmong(table, GROK, available, closedOnly("xai")), KIMI_PRO);
+  assert.equal(pickAmong(table, GROK, available, closedOnly("xai", "synthetic")), undefined);
+}
+
 test("the repository table offers xai/grok-4.7 only after every first-party candidate", async () => {
   const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-fallbacks-xai-"));
   try {
     const table = await loadModelFallbacks(agentDir);
-    const refs = [
-      ...Object.values(table.tiers).flatMap((tier) => [...tier.primary, ...(tier.secondary ?? [])]),
-      ...table.lastResort,
-    ];
-    const available = refs.map((ref) => {
-      const slash = ref.indexOf("/");
-      return { provider: ref.slice(0, slash), id: ref.slice(slash + 1) };
-    });
-    const grok = { provider: "xai", id: "grok-4.7" };
-    const kimi = { provider: "synthetic", id: "hf:moonshotai/Kimi-K3.1-Pro" };
-    const closedOnly =
-      (...providers: string[]) =>
-      (provider: string): boolean =>
-        providers.includes(provider);
-
-    for (const current of available.filter((ref) => ref.provider === "anthropic")) {
-      const picked = pickFallback(table, current, {
-        available,
-        scoped: [],
-        isClosed: closedOnly("anthropic"),
-      });
-      assert.equal(picked?.provider, "openai-codex", `${current.id} -> ${JSON.stringify(picked)}`);
-    }
-    for (const current of available.filter((ref) => ref.provider === "openai-codex")) {
-      const picked = pickFallback(table, current, {
-        available,
-        scoped: [],
-        isClosed: closedOnly("openai-codex"),
-      });
-      assert.equal(picked?.provider, "anthropic", `${current.id} -> ${JSON.stringify(picked)}`);
-    }
-    assert.deepEqual(
-      pickFallback(
-        table,
-        { provider: "openai", id: "gpt-6.1-sol" },
-        { available, scoped: [], isClosed: closedOnly("openai", "anthropic") },
-      ),
-      { provider: "openai-codex", id: "gpt-6.2-sol" },
-    );
-
-    const opus = { provider: "anthropic", id: "claude-opus-5-5" };
-    const firstPartyClosed = closedOnly("anthropic", "openai-codex");
-    assert.deepEqual(
-      pickFallback(table, opus, { available, scoped: [], isClosed: firstPartyClosed }),
-      grok,
-    );
-    assert.deepEqual(
-      pickFallback(table, opus, {
-        available: [grok, kimi],
-        scoped: [],
-        isClosed: closedOnly(),
-      }),
-      grok,
-    );
-
-    assert.deepEqual(
-      pickFallback(table, opus, {
-        available: available.filter((ref) => ref.provider !== "xai"),
-        scoped: [],
-        isClosed: firstPartyClosed,
-      }),
-      kimi,
-    );
-    assert.deepEqual(
-      pickFallback(table, opus, {
-        available: available.filter((ref) => ref.provider !== "xai" && ref.id !== kimi.id),
-        scoped: [],
-        isClosed: firstPartyClosed,
-      }),
-      undefined,
-    );
-    assert.deepEqual(
-      pickFallback(table, opus, {
-        available,
-        scoped: [],
-        isClosed: closedOnly("anthropic", "openai-codex", "xai"),
-      }),
-      kimi,
-    );
-
-    assert.deepEqual(
-      pickFallback(table, grok, { available, scoped: [], isClosed: closedOnly("xai") }),
-      kimi,
-    );
-    assert.equal(
-      pickFallback(table, grok, {
-        available,
-        scoped: [],
-        isClosed: closedOnly("xai", "synthetic"),
-      }),
-      undefined,
-    );
+    const available = tableRefs(table);
+    assertFirstPartyProvidersFallBackToEachOther(table, available);
+    assertOpusFallsToGrokThenKimi(table, available);
+    assertGrokFallsOnlyToKimi(table, available);
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
@@ -865,7 +851,7 @@ test("policy closes providers per account, expires them, and caps closures at 24
   const policy = createUsageLimitPolicy({
     owner: "root",
     generation: 3,
-    readPreference: async () => "fallback",
+    readPreference: () => Promise.resolve("fallback"),
     fallbacks: TABLE,
     now: () => now,
   });
@@ -909,9 +895,9 @@ test("structured input is confirmed from its own reset, ignoring root-branch dat
   const context = {
     now: () => NOW,
     failedAt: NOW,
-    usageSnapshot: async (): Promise<ProviderUsageSnapshot | undefined> => {
+    usageSnapshot: (): Promise<ProviderUsageSnapshot | undefined> => {
       snapshotReads += 1;
-      return { observedAt: NOW, windows: [windowAt(10, NOW + HOUR)] };
+      return Promise.resolve({ observedAt: NOW, windows: [windowAt(10, NOW + HOUR)] });
     },
     codexEntry: { observedAt: NOW, resetAt: NOW + 5 * HOUR, accountId: "root-acct" },
   };
@@ -949,9 +935,9 @@ test("an elapsed structured reset is not ready while live data shows an exhauste
   const blocked = await corroborateUsageLimit(
     {
       now: () => 2000,
-      usageSnapshot: async (): Promise<ProviderUsageSnapshot | undefined> => {
+      usageSnapshot: (): Promise<ProviderUsageSnapshot | undefined> => {
         snapshotReads += 1;
-        return { observedAt: 2000, windows: [windowAt(100, 100_000)] };
+        return Promise.resolve({ observedAt: 2000, windows: [windowAt(100, 100_000)] });
       },
     },
     structured,
@@ -978,8 +964,8 @@ test("an elapsed structured reset is not ready while live data shows an exhauste
     { now: () => 2000, usageSnapshot: snapshots(undefined) },
     {
       now: () => 2000,
-      usageSnapshot: async (): Promise<ProviderUsageSnapshot | undefined> => {
-        throw new Error("usage endpoint down");
+      usageSnapshot: (): Promise<ProviderUsageSnapshot | undefined> => {
+        return Promise.reject(new Error("usage endpoint down"));
       },
     },
     { now: () => 2000 },
@@ -1008,7 +994,7 @@ test("policy corroborate reads the owner's Codex entry only for the owner's fail
   const policy = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "auto-resume",
+    readPreference: () => Promise.resolve("auto-resume"),
     fallbacks: TABLE,
     now: () => NOW,
     usageSnapshot: snapshots(undefined),
@@ -1042,7 +1028,7 @@ test('policy accountId reports the resolver\'s id and defaults to "default"', ()
   const resolved = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: TABLE,
     resolveAccountId: (provider) => (provider === "openai-codex" ? "acct" : "default"),
   });
@@ -1051,7 +1037,7 @@ test('policy accountId reports the resolver\'s id and defaults to "default"', ()
   const unresolved = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: TABLE,
   });
   assert.equal(unresolved.accountId("openai-codex"), "default");
@@ -1073,7 +1059,12 @@ function deferred<Value>(): Deferred<Value> {
   return { promise, resolve, reject };
 }
 
-const pending = (): Promise<boolean> => new Promise((resolve) => setImmediate(() => resolve(true)));
+const pending = (): Promise<boolean> =>
+  new Promise((resolve) =>
+    setImmediate(() => {
+      resolve(true);
+    }),
+  );
 
 test("policy preference and corroborate wait for a slow fallback table before answering", async () => {
   for (const step of ["preference", "corroborate"] as const) {
@@ -1081,7 +1072,7 @@ test("policy preference and corroborate wait for a slow fallback table before an
     const policy = createUsageLimitPolicy({
       owner: "root",
       generation: 1,
-      readPreference: async () => "none",
+      readPreference: () => Promise.resolve("none"),
       loadFallbacks: () => table.promise,
       usageSnapshot: snapshots(undefined),
     });
@@ -1111,7 +1102,7 @@ test("policy answers without fallbacks once a slow fallback table fails to load"
   const policy = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "fallback",
+    readPreference: () => Promise.resolve("fallback"),
     loadFallbacks: () => {
       loads += 1;
       return table.promise;
@@ -1134,7 +1125,7 @@ test("policy answers without fallbacks once a slow fallback table fails to load"
   const throwing = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     loadFallbacks: () => {
       throw new Error("sync failure");
     },
@@ -1146,8 +1137,8 @@ test("policy preference falls back to none when the reader throws", async () => 
   const policy = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => {
-      throw new Error("settings unreadable");
+    readPreference: () => {
+      return Promise.reject(new Error("settings unreadable"));
     },
     fallbacks: TABLE,
   });
@@ -1158,7 +1149,7 @@ test("policy corroborate passes the codex entry through and never throws", async
   const policy = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "auto-resume",
+    readPreference: () => Promise.resolve("auto-resume"),
     fallbacks: TABLE,
     now: () => NOW,
     usageSnapshot: snapshots({ observedAt: NOW, windows: [] }),
@@ -1171,7 +1162,7 @@ test("policy corroborate passes the codex entry through and never throws", async
   const broken = createUsageLimitPolicy({
     owner: "root",
     generation: 1,
-    readPreference: async () => "auto-resume",
+    readPreference: () => Promise.resolve("auto-resume"),
     fallbacks: TABLE,
     readCodexEntry: () => {
       throw new Error("branch gone");
@@ -1269,7 +1260,7 @@ function recheckPolicy(read: (provider: string) => Promise<ProviderUsageSnapshot
   const policy = createUsageLimitPolicy({
     owner: "recheck-owner",
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => Promise.resolve("none"),
     fallbacks: { tiers: {}, lastResort: [] },
     now: () => clock,
     usageSnapshot: async (provider) => {
@@ -1289,7 +1280,9 @@ function recheckPolicy(read: (provider: string) => Promise<ProviderUsageSnapshot
 
 for (const provider of ["anthropic", "openai-codex"]) {
   test(`${provider}: a closure reopens once a reading taken after it shows capacity`, async () => {
-    const h = recheckPolicy(async () => ({ observedAt: h.now(), windows: [windowAt(40)] }));
+    const h = recheckPolicy(() =>
+      Promise.resolve({ observedAt: h.now(), windows: [windowAt(40)] }),
+    );
     h.policy.closeProvider(provider, "acct", NOW + 24 * HOUR);
     h.advance(MIN);
     assert.equal(
@@ -1307,10 +1300,12 @@ for (const provider of ["anthropic", "openai-codex"]) {
 }
 
 test("recheck keeps a closure an exhausted window still enforces, ending it at that reset", async () => {
-  const h = recheckPolicy(async () => ({
-    observedAt: h.now(),
-    windows: [{ ...windowAt(100, NOW + 2 * HOUR), label: "Opus 7d" }],
-  }));
+  const h = recheckPolicy(() =>
+    Promise.resolve({
+      observedAt: h.now(),
+      windows: [{ ...windowAt(100, NOW + 2 * HOUR), label: "Opus 7d" }],
+    }),
+  );
   h.policy.closeProvider("anthropic", "acct", NOW + 24 * HOUR);
   h.advance(MIN);
   assert.deepEqual(await h.policy.recheck("anthropic", "acct"), {
@@ -1328,7 +1323,7 @@ test("a reading older than the closure keeps it only through a window still exha
     observedAt: NOW - MIN,
     windows: [windowAt(100, NOW + HOUR)],
   };
-  const h = recheckPolicy(async () => snapshot);
+  const h = recheckPolicy(() => Promise.resolve(snapshot));
   h.policy.closeProvider("anthropic", "acct", NOW + 24 * HOUR);
   assert.equal((await h.policy.recheck("anthropic", "acct")).open, false);
   snapshot = { observedAt: NOW - MIN, windows: [windowAt(100, NOW - 1)] };
@@ -1340,7 +1335,7 @@ test("a reading older than the closure keeps it only through a window still exha
 });
 
 test("a provider without a usage reading is reopened and tried", async () => {
-  const h = recheckPolicy(async () => undefined);
+  const h = recheckPolicy(() => Promise.resolve(undefined));
   h.policy.closeProvider("openai", "default", NOW + 30 * MIN);
   assert.deepEqual(await h.policy.recheck("openai", "default"), {
     open: true,
@@ -1350,10 +1345,12 @@ test("a provider without a usage reading is reopened and tried", async () => {
 });
 
 test("a success reopens only when its request started after the closure, and skips the read", async () => {
-  const h = recheckPolicy(async () => ({
-    observedAt: h.now(),
-    windows: [windowAt(100, NOW + HOUR)],
-  }));
+  const h = recheckPolicy(() =>
+    Promise.resolve({
+      observedAt: h.now(),
+      windows: [windowAt(100, NOW + HOUR)],
+    }),
+  );
   h.policy.closeProvider("anthropic", "acct", NOW + 24 * HOUR);
   h.policy.reopen("anthropic", "acct", NOW - 1);
   assert.equal(h.policy.isClosed("anthropic", "acct"), true, "an earlier request proves nothing");

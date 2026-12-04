@@ -5,7 +5,6 @@ import path from "node:path";
 import test from "node:test";
 import type {
   AgentEndEvent,
-  ExtensionAPI,
   ExtensionContext,
   ExtensionEvent,
   SessionEntry,
@@ -26,9 +25,17 @@ import {
   createTaskLineageExtension,
   type TaskLineageDependencies,
 } from "../profile/extensions/task-lineage.ts";
+import { isJsonData, jsonObjectOf } from "@choco-pi/shared/json";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  defaultExtensionContext,
+  loadFixtureExtension,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
+import { makeAssistantMessage } from "./test-fixtures.ts";
 
-type Handler = (event: ExtensionEvent, ctx: ExtensionContext) => Promise<void> | void;
 type Appended = { customType: string; data: JsonValue };
+
 type Deferred<Value> = { promise: Promise<Value>; resolve(value: Value): void };
 
 const rootSessionId = "root-session";
@@ -96,14 +103,10 @@ function event<Type extends ExtensionEvent["type"]>(
 }
 
 function agentEnd(stopReason: "stop" | "error" | "aborted" | "length"): AgentEndEvent {
-  // SAFETY: The lineage handler reads only the assistant role and structural stopReason fields.
-  return {
-    type: "agent_end",
-    messages: [{ role: "assistant", stopReason }],
-  } as AgentEndEvent;
+  return { type: "agent_end", messages: [makeAssistantMessage({ stopReason })] };
 }
 
-function createHarness(
+async function createHarness(
   options: {
     sessionId?: string;
     sessionFile?: string;
@@ -114,7 +117,6 @@ function createHarness(
     overrides?: Partial<TaskLineageDependencies>;
   } = {},
 ) {
-  const handlers = new Map<string, Handler>();
   const entries: Appended[] = [];
   const branch = options.branch ?? [];
   const writes: Array<{ directory: string; summary: TaskLineageSummary }> = [];
@@ -122,33 +124,29 @@ function createHarness(
   const dependencies: Partial<TaskLineageDependencies> = {
     now: () => `2026-09-01T00:00:0${Math.min(taskCounter, 9)}.000Z`,
     createTaskId: () => `task-${++taskCounter}`,
-    snapshotProjectSessions: async () => snapshot,
-    auditTaskLineage: async ({ taskId }) => summary(taskId),
-    writeTaskSummary: async (directory, value) => {
+    snapshotProjectSessions: () => Promise.resolve(snapshot),
+    auditTaskLineage: ({ taskId }) => Promise.resolve(summary(taskId)),
+    writeTaskSummary: (directory, value) => {
       writes.push({ directory, summary: value });
-      return `${directory}/${value.taskId}.summary.json`;
+      return Promise.resolve(`${directory}/${value.taskId}.summary.json`);
     },
     ...options.overrides,
   };
-  const apiFixture = {
-    on(name: string, handler: Handler) {
-      handlers.set(name, handler);
-    },
-    appendEntry(customType: string, data: JsonValue) {
-      entries.push({ customType, data });
-      branch.push({
-        type: "custom",
-        id: `entry-${branch.length}`,
-        parentId: null,
-        timestamp: "2026-09-01T00:00:01.000Z",
-        customType,
-        data,
-      });
-    },
+  const appendEntry = (customType: string, data?: RuntimeValue) => {
+    assert.ok(isJsonData(data), `${customType} entries carry JSON data`);
+    entries.push({ customType, data });
+    branch.push({
+      type: "custom",
+      id: `entry-${branch.length}`,
+      parentId: null,
+      timestamp: "2026-09-01T00:00:01.000Z",
+      customType,
+      data,
+    });
   };
-  // SAFETY: The fixture implements the only ExtensionAPI methods used by task-lineage.
-  const pi = apiFixture as ExtensionAPI;
-  createTaskLineageExtension(dependencies)(pi);
+  const extension = await loadFixtureExtension(createTaskLineageExtension(dependencies), {
+    appendEntry,
+  });
   const sessionId = options.sessionId ?? rootSessionId;
   const header: SessionHeader = {
     type: "session" as const,
@@ -158,28 +156,25 @@ function createHarness(
   };
   if (options.parentSession) header.parentSession = options.parentSession;
   let contextAccesses = 0;
-  const sessionManagerFixture = {
+  const sessionManagerFixture = makeReadonlySessionManager({
     getSessionId: () => sessionId,
     getSessionFile: () => options.sessionFile ?? rootFile,
     getSessionDir: () => options.sessionDirectory ?? "/sessions",
     getHeader: () => header,
     getBranch: () => branch,
     getSessionName: () => options.sessionName,
-  };
-  // SAFETY: The null-prototype fixture receives its typed sessionManager property immediately below.
-  const contextFixture = Object.create(null) as { sessionManager: typeof sessionManagerFixture };
-  Object.defineProperty(contextFixture, "sessionManager", {
-    get: () => {
+  });
+  const ctx: ExtensionContext = {
+    ...defaultExtensionContext(),
+    get sessionManager() {
       contextAccesses += 1;
       return sessionManagerFixture;
     },
-  });
-  // SAFETY: The fixture defines every context property read by task-lineage handlers.
-  const ctx = contextFixture as ExtensionContext;
+  };
   async function emit(name: string, value: ExtensionEvent): Promise<void> {
-    const handler = handlers.get(name);
-    assert.ok(handler, `registered ${name}`);
-    await handler(value, ctx);
+    const handlers = extension.handlers(name);
+    assert.ok(handlers.length > 0, `registered ${name}`);
+    for (const handler of handlers) await handler(value, ctx);
   }
   return {
     branch,
@@ -187,13 +182,12 @@ function createHarness(
     writes,
     emit,
     ctx,
-    handlers,
     contextAccesses: () => contextAccesses,
   };
 }
 
 async function startRootTask(
-  harness: ReturnType<typeof createHarness>,
+  harness: Awaited<ReturnType<typeof createHarness>>,
   prompt: string,
 ): Promise<void> {
   await harness.emit("input", event({ type: "input", text: prompt, source: "interactive" }));
@@ -206,86 +200,77 @@ async function startRootTask(
   );
 }
 
-function records(harness: ReturnType<typeof createHarness>, customType: string): JsonObject[] {
+function records(
+  harness: Awaited<ReturnType<typeof createHarness>>,
+  customType: string,
+): JsonObject[] {
   return harness.entries
     .filter((entry) => entry.customType === customType)
     .map((entry) => {
-      // SAFETY: Lineage constructors produce object records for these custom entry types.
-      return entry.data as JsonObject;
+      const data = jsonObjectOf(entry.data);
+      assert.ok(data, `${customType} records are objects`);
+      return data;
     });
 }
 
-test("task boundaries isolate child resources, completion, index state, and the next task", async () => {
-  const harness = createHarness();
-  await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
+type TaskHarness = Awaited<ReturnType<typeof createHarness>>;
+
+async function callTool(
+  harness: TaskHarness,
+  toolCallId: string,
+  toolName: string,
+  input: Record<string, string>,
+): Promise<void> {
+  await harness.emit("tool_call", event({ type: "tool_call", toolCallId, toolName, input }));
+}
+
+async function toolSucceeded(
+  harness: TaskHarness,
+  toolCallId: string,
+  toolName: string,
+  details: Record<string, string>,
+): Promise<void> {
+  await harness.emit(
+    "tool_result",
+    event({
+      type: "tool_result",
+      toolCallId,
+      toolName,
+      input: {},
+      content: [],
+      details,
+      isError: false,
+    }),
+  );
+}
+
+async function runFirstTaskWithEveryResourceKind(harness: TaskHarness): Promise<void> {
   await startRootTask(harness, "first private prompt");
-  await harness.emit(
-    "tool_call",
-    event({
-      type: "tool_call",
-      toolCallId: "agent-review",
-      toolName: "Agent",
-      input: {
-        subagent_type: "reviewer",
-        reviewRevision: "abcdef1",
-        prompt: "private agent prompt",
-      },
-    }),
-  );
-  await harness.emit(
-    "tool_result",
-    event({
-      type: "tool_result",
-      toolCallId: "agent-review",
-      toolName: "Agent",
-      input: {},
-      content: [],
-      details: { agentId: "agent-review-id" },
-      isError: false,
-    }),
-  );
-  await harness.emit(
-    "tool_call",
-    event({
-      type: "tool_call",
-      toolCallId: "session-e2e",
-      toolName: "session_create",
-      input: { role: "e2e", purpose: "e2e", initial_prompt: "private e2e prompt" },
-    }),
-  );
-  await harness.emit(
-    "tool_result",
-    event({
-      type: "tool_result",
-      toolCallId: "session-e2e",
-      toolName: "session_create",
-      input: {},
-      content: [],
-      details: { sessionId: "e2e-session" },
-      isError: false,
-    }),
-  );
-  await harness.emit(
-    "tool_call",
-    event({
-      type: "tool_call",
-      toolCallId: "session-reused",
-      toolName: "session_send",
-      input: { session_id: "reused-session", message: "private mailbox message" },
-    }),
-  );
-  await harness.emit(
-    "tool_call",
-    event({
-      type: "tool_call",
-      toolCallId: "ledger-create",
-      toolName: "TaskCreate",
-      input: { title: "private title", body: "private body" },
-    }),
-  );
+  await callTool(harness, "agent-review", "Agent", {
+    subagent_type: "reviewer",
+    reviewRevision: "abcdef1",
+    prompt: "private agent prompt",
+  });
+  await toolSucceeded(harness, "agent-review", "Agent", { agentId: "agent-review-id" });
+  await callTool(harness, "session-e2e", "session_create", {
+    role: "e2e",
+    purpose: "e2e",
+    initial_prompt: "private e2e prompt",
+  });
+  await toolSucceeded(harness, "session-e2e", "session_create", { sessionId: "e2e-session" });
+  await callTool(harness, "session-reused", "session_send", {
+    session_id: "reused-session",
+    message: "private mailbox message",
+  });
+  await callTool(harness, "ledger-create", "TaskCreate", {
+    title: "private title",
+    body: "private body",
+  });
   await harness.emit("agent_end", agentEnd("stop"));
   await harness.emit("agent_settled", event({ type: "agent_settled", aborted: false }));
+}
 
+function assertFirstTaskRecords(harness: TaskHarness): void {
   assert.deepEqual(
     records(harness, TASK_BOUNDARY_CUSTOM_TYPE).map((entry) => entry.event),
     ["start", "archive"],
@@ -309,17 +294,16 @@ test("task boundaries isolate child resources, completion, index state, and the 
     },
   ]);
   assert.equal(harness.writes[0]?.directory, "/sessions/.task-lineage");
+}
+
+test("task boundaries isolate child resources, completion, index state, and the next task", async () => {
+  const harness = await createHarness();
+  await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
+  await runFirstTaskWithEveryResourceKind(harness);
+  assertFirstTaskRecords(harness);
 
   await startRootTask(harness, "second private prompt");
-  await harness.emit(
-    "tool_call",
-    event({
-      type: "tool_call",
-      toolCallId: "ledger-update",
-      toolName: "TaskUpdate",
-      input: { task_id: "private" },
-    }),
-  );
+  await callTool(harness, "ledger-update", "TaskUpdate", { task_id: "private" });
   assert.deepEqual(
     records(harness, TASK_BOUNDARY_CUSTOM_TYPE)
       .filter((entry) => entry.event === "start")
@@ -333,7 +317,7 @@ test("task boundaries isolate child resources, completion, index state, and the 
 });
 
 test("reload reconstructs an active task and terminalizes each boundary once", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "before reload");
   await harness.emit(
@@ -362,11 +346,15 @@ test("reload reconstructs an active task and terminalizes each boundary once", a
   assert.equal(records(harness, TASK_OUTCOME_CUSTOM_TYPE)[0]?.retryCount, 1);
 });
 
-test("a child reads real parent JSONL, classifies itself, and writes only its outcome", async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-child-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const parentFile = path.join(directory, "parent.jsonl");
-  const actualChildFile = path.join(directory, "child.jsonl");
+function parentSpawn(fields: Record<string, string | boolean>) {
+  return {
+    type: "custom",
+    customType: TASK_PARTICIPANT_CUSTOM_TYPE,
+    data: { schemaVersion: 1, event: "spawn", taskId: "task-parent", ...fields },
+  };
+}
+
+async function writeParentJsonl(parentFile: string): Promise<void> {
   const parentStart = {
     schemaVersion: 1,
     event: "start",
@@ -378,96 +366,94 @@ test("a child reads real parent JSONL, classifies itself, and writes only its ou
     startedAt: "2026-09-01T00:00:00.000Z",
     snapshot,
   };
-  await writeFile(
-    parentFile,
-    [
-      {
-        type: "session",
-        id: rootSessionId,
-        timestamp: "2026-09-01T00:00:00.000Z",
-        cwd: "/project",
-      },
-      { type: "custom", customType: TASK_BOUNDARY_CUSTOM_TYPE, data: parentStart },
-      {
-        type: "custom",
-        customType: TASK_PARTICIPANT_CUSTOM_TYPE,
-        data: {
-          schemaVersion: 1,
-          event: "spawn",
-          taskId: "task-parent",
-          toolCallId: "spawn-review-child",
-          role: "review",
-          purpose: "review",
-          reviewRevision: "refs/heads/review-child",
-          linkedSessionId: "agent-review-id",
-          auditWorker: false,
-        },
-      },
-      {
-        type: "custom",
-        customType: TASK_PARTICIPANT_CUSTOM_TYPE,
-        data: {
-          schemaVersion: 1,
-          event: "spawn",
-          taskId: "task-parent",
-          toolCallId: "spawn-audit-child",
-          role: "review",
-          purpose: "audit",
-          linkedSessionId: "audit-child",
-          auditWorker: true,
-        },
-      },
-    ]
-      .map((line) => JSON.stringify(line))
-      .join("\n") + "\n",
-  );
+  const lines = [
+    {
+      type: "session",
+      id: rootSessionId,
+      timestamp: "2026-09-01T00:00:00.000Z",
+      cwd: "/project",
+    },
+    { type: "custom", customType: TASK_BOUNDARY_CUSTOM_TYPE, data: parentStart },
+    parentSpawn({
+      toolCallId: "spawn-review-child",
+      role: "review",
+      purpose: "review",
+      reviewRevision: "refs/heads/review-child",
+      linkedSessionId: "agent-review-id",
+      auditWorker: false,
+    }),
+    parentSpawn({
+      toolCallId: "spawn-audit-child",
+      role: "review",
+      purpose: "audit",
+      linkedSessionId: "audit-child",
+      auditWorker: true,
+    }),
+  ];
+  await writeFile(parentFile, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+}
+
+async function startedChild(
+  directory: string,
+  parentFile: string,
+  sessionId: string,
+  sessionName: string,
+): Promise<TaskHarness> {
+  const child = await createHarness({
+    sessionId,
+    sessionFile: path.join(directory, `${sessionId}.jsonl`),
+    parentSession: parentFile,
+    sessionName,
+    sessionDirectory: directory,
+  });
+  await child.emit("session_start", event({ type: "session_start", reason: "startup" }));
+  return child;
+}
+
+function firstParticipant(harness: TaskHarness): JsonObject | undefined {
+  return records(harness, TASK_PARTICIPANT_CUSTOM_TYPE)[0];
+}
+
+test("a child reads real parent JSONL, classifies itself, and writes only its outcome", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-child-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const parentFile = path.join(directory, "parent.jsonl");
+  await writeParentJsonl(parentFile);
   let audits = 0;
-  const harness = createHarness({
+  const harness = await createHarness({
     sessionId: childSessionId,
-    sessionFile: actualChildFile,
+    sessionFile: path.join(directory, "child.jsonl"),
     parentSession: parentFile,
     sessionName: "reviewer-task-parent#agent-review-id",
     sessionDirectory: directory,
     overrides: {
-      auditTaskLineage: async ({ taskId }) => {
+      auditTaskLineage: ({ taskId }) => {
         audits += 1;
-        return summary(taskId);
+        return Promise.resolve(summary(taskId));
       },
     },
   });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await harness.emit("agent_settled", event({ type: "agent_settled", aborted: false }));
-  const secondChild = createHarness({
-    sessionId: "parallel-child",
-    sessionFile: path.join(directory, "parallel-child.jsonl"),
-    parentSession: parentFile,
-    sessionName: "implementer-task-parent",
-    sessionDirectory: directory,
-  });
-  await secondChild.emit("session_start", event({ type: "session_start", reason: "startup" }));
-  const auditChild = createHarness({
-    sessionId: "audit-child",
-    sessionFile: path.join(directory, "audit-child.jsonl"),
-    parentSession: parentFile,
-    sessionName: "implementer-audit",
-    sessionDirectory: directory,
-  });
-  await auditChild.emit("session_start", event({ type: "session_start", reason: "startup" }));
+  const secondChild = await startedChild(
+    directory,
+    parentFile,
+    "parallel-child",
+    "implementer-task-parent",
+  );
+  const auditChild = await startedChild(directory, parentFile, "audit-child", "implementer-audit");
 
-  assert.equal(records(harness, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.event, "start");
-  assert.equal(records(harness, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.toolCallId, "spawn-review-child");
-  assert.equal(records(harness, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.role, "review");
-  assert.equal(records(harness, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.auditWorker, false);
+  assert.equal(firstParticipant(harness)?.event, "start");
+  assert.equal(firstParticipant(harness)?.toolCallId, "spawn-review-child");
+  assert.equal(firstParticipant(harness)?.role, "review");
+  assert.equal(firstParticipant(harness)?.auditWorker, false);
   assert.equal(records(harness, TASK_OUTCOME_CUSTOM_TYPE)[0]?.participantKey, childSessionId);
   assert.equal(records(harness, TASK_BOUNDARY_CUSTOM_TYPE).length, 0);
-  assert.equal(records(secondChild, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.toolCallId, "parallel-child");
-  assert.equal(records(secondChild, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.role, "implementation");
-  assert.equal(
-    records(auditChild, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.toolCallId,
-    "spawn-audit-child",
-  );
-  assert.equal(records(auditChild, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.auditWorker, true);
-  assert.equal(records(auditChild, TASK_PARTICIPANT_CUSTOM_TYPE)[0]?.purpose, "audit");
+  assert.equal(firstParticipant(secondChild)?.toolCallId, "parallel-child");
+  assert.equal(firstParticipant(secondChild)?.role, "implementation");
+  assert.equal(firstParticipant(auditChild)?.toolCallId, "spawn-audit-child");
+  assert.equal(firstParticipant(auditChild)?.auditWorker, true);
+  assert.equal(firstParticipant(auditChild)?.purpose, "audit");
   assert.equal(audits, 0);
 });
 
@@ -515,7 +501,7 @@ test("a fork with an archived parent starts a root task carrying validated ances
       .map((line) => JSON.stringify(line))
       .join("\n") + "\n",
   );
-  const harness = createHarness({
+  const harness = await createHarness({
     sessionId: "fork-session",
     sessionFile: forkFile,
     parentSession: parentFile,
@@ -529,8 +515,8 @@ test("a fork with an archived parent starts a root task carrying validated ances
 });
 
 test("an unavailable Agent child remains explicit in the written summary", async () => {
-  const harness = createHarness({
-    overrides: { auditTaskLineage: async ({ taskId }) => summary(taskId, 1) },
+  const harness = await createHarness({
+    overrides: { auditTaskLineage: ({ taskId }) => Promise.resolve(summary(taskId, 1)) },
   });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "task");
@@ -565,7 +551,7 @@ test("finding counts accept only recognized records in the active task window", 
       data: { schemaVersion: 1, taskId: "prior-task", severity: "critical" },
     },
   ];
-  const harness = createHarness({ branch });
+  const harness = await createHarness({ branch });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "findings");
   branch.push(
@@ -611,7 +597,9 @@ test("finding counts accept only recognized records in the active task window", 
 
 test("a delayed start snapshot cannot append after shutdown and replacement", async () => {
   const delayed = deferred<TaskSessionSnapshot>();
-  const harness = createHarness({ overrides: { snapshotProjectSessions: () => delayed.promise } });
+  const harness = await createHarness({
+    overrides: { snapshotProjectSessions: () => delayed.promise },
+  });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await harness.emit("input", event({ type: "input", text: "private", source: "interactive" }));
   const pending = harness.emit(
@@ -638,7 +626,7 @@ test("prompt, credential, tool output, and unrestricted descriptions never enter
     "TOOL_OUTPUT_PRIVATE",
     "ARBITRARY_DESCRIPTION",
   ];
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, secrets[0]);
   await harness.emit(
@@ -671,7 +659,7 @@ test("three Agent resumes emitted by the extension aggregate as exactly three re
   const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-retries-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const sessionFile = path.join(directory, "root.jsonl");
-  const harness = createHarness({ sessionDirectory: directory, sessionFile });
+  const harness = await createHarness({ sessionDirectory: directory, sessionFile });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "retry aggregation");
   for (let index = 1; index <= 3; index += 1) {
@@ -717,12 +705,14 @@ test("three Agent resumes emitted by the extension aggregate as exactly three re
 });
 
 test("records a stale index state when the summary lock times out", async () => {
-  const harness = createHarness({
+  const harness = await createHarness({
     overrides: {
-      writeTaskSummary: async () => {
-        throw new TaskLineageOperationalError(
-          "summary-lock-timeout",
-          "timed out acquiring task summary lock",
+      writeTaskSummary: () => {
+        return Promise.reject(
+          new TaskLineageOperationalError(
+            "summary-lock-timeout",
+            "timed out acquiring task summary lock",
+          ),
         );
       },
     },
@@ -743,7 +733,7 @@ test("records a stale index state when the summary lock times out", async () => 
 });
 
 test("rejects token-shaped review revisions while accepting commit and refs shapes", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "revision shapes");
   for (const [toolCallId, reviewRevision] of [
@@ -803,7 +793,7 @@ function unarchivedStartBranch(): SessionEntry[] {
 }
 
 test("replayed unarchived start: a later prompt joins it and agent_settled archives it", async () => {
-  const harness = createHarness({ branch: unarchivedStartBranch() });
+  const harness = await createHarness({ branch: unarchivedStartBranch() });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "after replay");
   assert.equal(
@@ -821,7 +811,7 @@ test("replayed unarchived start: a later prompt joins it and agent_settled archi
 });
 
 test("replayed unarchived start: session_shutdown archives it as partial", async () => {
-  const harness = createHarness({ branch: unarchivedStartBranch() });
+  const harness = await createHarness({ branch: unarchivedStartBranch() });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await harness.emit("session_shutdown", event({ type: "session_shutdown", reason: "quit" }));
   const archives = records(harness, TASK_BOUNDARY_CUSTOM_TYPE).filter(
@@ -832,7 +822,7 @@ test("replayed unarchived start: session_shutdown archives it as partial", async
   assert.equal(archives[0]?.outcome, "partial");
 });
 
-function readSkill(harness: ReturnType<typeof createHarness>, id: string, skill: string) {
+function readSkill(harness: Awaited<ReturnType<typeof createHarness>>, id: string, skill: string) {
   return harness.emit(
     "tool_call",
     event({
@@ -844,18 +834,18 @@ function readSkill(harness: ReturnType<typeof createHarness>, id: string, skill:
   );
 }
 
-function archiveOf(harness: ReturnType<typeof createHarness>): JsonObject | undefined {
+function archiveOf(harness: Awaited<ReturnType<typeof createHarness>>): JsonObject | undefined {
   return records(harness, TASK_BOUNDARY_CUSTOM_TYPE).find((entry) => entry.event === "archive");
 }
 
-async function settle(harness: ReturnType<typeof createHarness>): Promise<void> {
+async function settle(harness: Awaited<ReturnType<typeof createHarness>>): Promise<void> {
   await harness.emit("agent_end", agentEnd("stop"));
   await harness.emit("agent_settled", event({ type: "agent_settled", aborted: false }));
 }
 
 for (const kind of ["task", "task-inline", "task-hotfix", "task-dynamic"]) {
   test(`archive records workflowKind ${kind} from a loaded skill`, async () => {
-    const harness = createHarness();
+    const harness = await createHarness();
     await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
     await startRootTask(harness, "work");
     await readSkill(harness, "r1", `/repo/profile/skills/${kind}/SKILL.md`);
@@ -866,7 +856,7 @@ for (const kind of ["task", "task-inline", "task-hotfix", "task-dynamic"]) {
 }
 
 test("archive records workflowKind none when no workflow skill loads", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "work");
   await readSkill(harness, "r1", "/repo/profile/skills/commit/SKILL.md");
@@ -876,7 +866,7 @@ test("archive records workflowKind none when no workflow skill loads", async () 
 });
 
 test("first workflow kind wins and later different kinds only bump the counter", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "work");
   await readSkill(harness, "r1", "/repo/profile/skills/task-inline/SKILL.md");
@@ -888,7 +878,7 @@ test("first workflow kind wins and later different kinds only bump the counter",
 });
 
 test("a /skill: command at the prompt seeds the start record and survives reload", async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await startRootTask(harness, "/skill:task-hotfix fix it");
   await readSkill(harness, "r1", "/repo/profile/skills/task/SKILL.md");
@@ -902,7 +892,7 @@ test("a /skill: command at the prompt seeds the start record and survives reload
 });
 
 test("a journal start without workflowKind (old format) replays and archives as none", async () => {
-  const harness = createHarness({ branch: unarchivedStartBranch() });
+  const harness = await createHarness({ branch: unarchivedStartBranch() });
   await harness.emit("session_start", event({ type: "session_start", reason: "startup" }));
   await harness.emit("session_shutdown", event({ type: "session_shutdown", reason: "quit" }));
   assert.equal(archiveOf(harness)?.workflowKind, "none");

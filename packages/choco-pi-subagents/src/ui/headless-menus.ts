@@ -30,11 +30,42 @@ export async function pickAgentType(
   return item === BACK ? BACK : item.id;
 }
 
+type NumericLabel = (item: SettingItem) => string;
+
+async function editNumericSetting(
+  ui: HeadlessUI,
+  item: SettingItem,
+  label: NumericLabel,
+  applyValue: (id: string, value: string) => void,
+): Promise<void> {
+  let input = await ui.input(label(item), item.currentValue);
+  while (input !== undefined) {
+    const trimmed = input.trim();
+    if (trimmed !== "" && Number.isInteger(Number(trimmed))) {
+      applyValue(item.id, String(Number(trimmed)));
+      return;
+    }
+    ui.notify(`${item.label} needs a whole number.`, "warning");
+    input = await ui.input(label(item), trimmed);
+  }
+}
+
+async function editChoiceSetting(
+  ui: HeadlessUI,
+  item: SettingItem,
+  applyValue: (id: string, value: string) => void,
+): Promise<void> {
+  const values = item.values ?? [];
+  if (values.length === 0) return;
+  const value = await ui.select(`${item.label} (current: ${item.currentValue})`, values);
+  if (value !== undefined) applyValue(item.id, value);
+}
+
 export async function editSettingsWithDialogs(
   ui: HeadlessUI,
   buildItems: () => SettingItem[],
   applyValue: (id: string, value: string) => void,
-  numeric: { ids: ReadonlySet<string>; label: (item: SettingItem) => string },
+  numeric: { ids: ReadonlySet<string>; label: NumericLabel },
 ): Promise<void> {
   for (;;) {
     const item = await selectItem(
@@ -44,23 +75,8 @@ export async function editSettingsWithDialogs(
       (entry) => `${entry.label}: ${entry.currentValue}`,
     );
     if (!item) return;
-    if (numeric.ids.has(item.id)) {
-      let input = await ui.input(numeric.label(item), item.currentValue);
-      while (input !== undefined) {
-        const trimmed = input.trim();
-        if (trimmed !== "" && Number.isInteger(Number(trimmed))) {
-          applyValue(item.id, String(Number(trimmed)));
-          break;
-        }
-        ui.notify(`${item.label} needs a whole number.`, "warning");
-        input = await ui.input(numeric.label(item), trimmed);
-      }
-      continue;
-    }
-    const values = item.values ?? [];
-    if (values.length === 0) continue;
-    const value = await ui.select(`${item.label} (current: ${item.currentValue})`, values);
-    if (value !== undefined) applyValue(item.id, value);
+    if (numeric.ids.has(item.id)) await editNumericSetting(ui, item, numeric.label, applyValue);
+    else await editChoiceSetting(ui, item, applyValue);
   }
 }
 

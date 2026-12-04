@@ -3,11 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { StopReason } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
   DEFAULT_SESSION_AUTO_NAME_MODEL,
   SESSION_AUTO_NAME_FALLBACK_MODEL,
@@ -20,60 +18,49 @@ import {
   sessionTitleSystemPrompt,
   type SessionTitleGenerator,
 } from "../profile/extensions/session-auto-name.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
+import { makeAssistantMessage, makeMessageEntry, makeUserMessage } from "./test-fixtures.ts";
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue | Promise<RuntimeValue>;
-
-interface TestMessageEntry {
-  type: string;
-  message: {
-    role: "user" | "assistant";
-    content: Array<{ type: string; text: string }>;
-    stopReason?: string;
-  };
+function message(
+  role: "user" | "assistant",
+  text: string,
+  stopReason: StopReason = "stop",
+): SessionEntry {
+  const content = [{ type: "text" as const, text }];
+  if (role === "user") return makeMessageEntry(makeUserMessage({ content }));
+  return makeMessageEntry(makeAssistantMessage({ content, stopReason }));
 }
 
-function message(role: "user" | "assistant", text: string, stopReason = "stop") {
-  const entry: TestMessageEntry = {
-    type: "message",
-    message: {
-      role,
-      content: [{ type: "text", text }],
-    },
-  };
-  if (role === "assistant") entry.message.stopReason = stopReason;
-  return entry;
-}
-
-function createHarness(generateTitle: SessionTitleGenerator) {
-  const handlers = new Map<string, Handler[]>();
+async function createHarness(generateTitle: SessionTitleGenerator) {
   let sessionId = "session-one";
   let sessionName: string | undefined;
-  let entries: RuntimeValue[] = [
+  let entries: SessionEntry[] = [
     message("user", "Implement automatic names"),
     message("assistant", "Done"),
   ];
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: Handler) => {
-      const registered = handlers.get(event) ?? [];
-      registered.push(handler);
-      handlers.set(event, registered);
+  const extension = await loadFixtureExtension(
+    (pi) => {
+      registerSessionAutoName(pi, generateTitle);
     },
-    getSessionName: () => sessionName,
-    setSessionName: (name: string) => {
-      sessionName = name;
+    {
+      getSessionName: () => sessionName,
+      setSessionName: (name: string) => {
+        sessionName = name;
+      },
     },
-  });
-  registerSessionAutoName(pi, generateTitle);
-  const ctx = reinterpretHostValue<ExtensionContext>({
-    sessionManager: {
+  );
+  const ctx = makeExtensionContext({
+    sessionManager: makeReadonlySessionManager({
       getSessionId: () => sessionId,
       getEntries: () => entries,
-    },
-    modelRegistry: { getAvailable: () => [] },
-    scopedModels: [],
+    }),
   });
   const emit = async (event: string, payload: RuntimeValue = { type: event }) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    for (const handler of extension.handlers(event)) await handler(payload, ctx);
     await new Promise((resolve) => setImmediate(resolve));
   };
   return {
@@ -85,7 +72,7 @@ function createHarness(generateTitle: SessionTitleGenerator) {
     setName: (name: string | undefined) => {
       sessionName = name;
     },
-    setEntries: (value: RuntimeValue[]) => {
+    setEntries: (value: SessionEntry[]) => {
       entries = value;
     },
     setSessionId: (value: string) => {
@@ -117,8 +104,8 @@ test("title sanitization accepts one clean line and removes presentation syntax"
   assert.equal(sanitizeSessionTitle("\n"), undefined);
 });
 
-test("only one successful assistant interaction is eligible", () => {
-  const one = createHarness(async () => "unused");
+test("only one successful assistant interaction is eligible", async () => {
+  const one = await createHarness(() => Promise.resolve("unused"));
   assert.deepEqual(firstSuccessfulInteraction(one.ctx), {
     user: "Implement automatic names",
     assistant: "Done",
@@ -160,9 +147,9 @@ test(
       JSON.stringify({ agentLanguage: "English" }),
     );
     const languages: Array<string | undefined> = [];
-    const harness = createHarness(async ({ language }) => {
+    const harness = await createHarness(({ language }) => {
       languages.push(language);
-      return "Analyze schemas and plan TypeBox migration";
+      return Promise.resolve("Analyze schemas and plan TypeBox migration");
     });
     await harness.emit("session_start");
     await harness.emit("agent_settled");
@@ -174,9 +161,9 @@ test(
   "the first settled turn prefers the configured model and runs once",
   withAgentDir(async () => {
     const calls: string[] = [];
-    const harness = createHarness(async ({ modelName }) => {
+    const harness = await createHarness(({ modelName }) => {
       calls.push(modelName);
-      return "Automatic Session Naming";
+      return Promise.resolve("Automatic Session Naming");
     });
     await harness.emit("session_start");
     await harness.emit("agent_settled");
@@ -190,10 +177,10 @@ test(
   "an unavailable preferred model falls back to Luna",
   withAgentDir(async () => {
     const calls: string[] = [];
-    const harness = createHarness(async ({ modelName }) => {
+    const harness = await createHarness(({ modelName }) => {
       calls.push(modelName);
-      if (calls.length === 1) throw new Error("unavailable");
-      return "Luna Generated Name";
+      if (calls.length === 1) return Promise.reject(new Error("unavailable"));
+      return Promise.resolve("Luna Generated Name");
     });
     await harness.emit("session_start");
     await harness.emit("agent_settled");
@@ -210,9 +197,9 @@ test(
       JSON.stringify({ sessionAutoName: false, sessionAutoNameModel: "test/custom" }),
     );
     const calls: string[] = [];
-    const harness = createHarness(async ({ modelName }) => {
+    const harness = await createHarness(({ modelName }) => {
       calls.push(modelName);
-      return "Should Not Run";
+      return Promise.resolve("Should Not Run");
     });
     await harness.emit("session_start");
     await harness.emit("agent_settled");
@@ -235,7 +222,7 @@ test(
   "an explicit name set during generation always wins",
   withAgentDir(async () => {
     let finish: ((title: string) => void) | undefined;
-    const harness = createHarness(
+    const harness = await createHarness(
       () =>
         new Promise<string>((resolve) => {
           finish = resolve;
@@ -260,7 +247,7 @@ test(
   "a completion from a replaced session cannot rename the new session",
   withAgentDir(async () => {
     let finish: ((title: string) => void) | undefined;
-    const harness = createHarness(
+    const harness = await createHarness(
       () =>
         new Promise<string>((resolve) => {
           finish = resolve;

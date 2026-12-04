@@ -3,6 +3,8 @@ import { extname } from "node:path";
 import {
   type ClassDeclaration,
   type ClassElement,
+  type EnumDeclaration,
+  type InterfaceDeclaration,
   isClassDeclaration,
   isConstructorDeclaration,
   isEnumDeclaration,
@@ -20,10 +22,13 @@ import {
   type Node,
   type PropertyName,
   type SourceFile,
+  type Statement,
   SyntaxKind,
-} from "typescript/unstable/ast";
-import { API } from "typescript/unstable/async";
-import { createVirtualFileSystem } from "typescript/unstable/fs";
+  type TypeAliasDeclaration,
+  type VariableStatement,
+} from "tsrs/ast";
+import { API } from "tsrs/async";
+import { createFileSystem } from "tsrs/fs";
 
 export const HASH_PREFIX = "sha256:";
 
@@ -69,14 +74,12 @@ interface Candidate {
 }
 
 function hasStaticModifier(node: Node): boolean {
-  if (
-    !(
-      isMethodDeclaration(node) ||
-      isPropertyDeclaration(node) ||
-      isGetAccessorDeclaration(node) ||
-      isSetAccessorDeclaration(node)
-    )
-  ) {
+  if (!(
+    isMethodDeclaration(node) ||
+    isPropertyDeclaration(node) ||
+    isGetAccessorDeclaration(node) ||
+    isSetAccessorDeclaration(node)
+  )) {
     return false;
   }
   return node.modifiers?.some((modifier) => modifier.kind === SyntaxKind.StaticKeyword) ?? false;
@@ -102,45 +105,50 @@ function topLevelCandidates(sourceFile: SourceFile, name: string): Candidate[] {
       }
       return;
     }
-    if (
-      isClassDeclaration(statement) ||
-      isInterfaceDeclaration(statement) ||
-      isTypeAliasDeclaration(statement) ||
-      isEnumDeclaration(statement)
-    ) {
+    if (isSingleNamedDeclaration(statement)) {
       if (statement.name?.text === name) {
         found.push({ node: statement, index, family: "single", isStatic: false, hasBody: true });
       }
       return;
     }
-    if (isVariableStatement(statement)) {
-      const declarations = statement.declarationList.declarations;
-      for (const declaration of declarations) {
-        if (isIdentifier(declaration.name) && declaration.name.text === name) {
-          const [firstDeclarator] = declarations;
-          if (declarations.length === 1 || firstDeclarator === undefined) {
-            found.push({
-              node: statement,
-              index,
-              family: "single",
-              isStatic: false,
-              hasBody: true,
-            });
-          } else {
-            found.push({
-              node: declaration,
-              index,
-              family: "single",
-              isStatic: false,
-              hasBody: true,
-              head: { statement, firstDeclarator },
-            });
-          }
-        }
-      }
-    }
+    if (isVariableStatement(statement)) found.push(...variableCandidates(statement, index, name));
   });
   return found;
+}
+
+function isSingleNamedDeclaration(
+  statement: Statement,
+): statement is ClassDeclaration | InterfaceDeclaration | TypeAliasDeclaration | EnumDeclaration {
+  return (
+    isClassDeclaration(statement) ||
+    isInterfaceDeclaration(statement) ||
+    isTypeAliasDeclaration(statement) ||
+    isEnumDeclaration(statement)
+  );
+}
+
+function variableCandidates(
+  statement: VariableStatement,
+  index: number,
+  name: string,
+): Candidate[] {
+  const declarations = statement.declarationList.declarations;
+  const [firstDeclarator] = declarations;
+  return declarations
+    .filter((declaration) => isIdentifier(declaration.name) && declaration.name.text === name)
+    .map((declaration): Candidate => {
+      if (declarations.length === 1 || firstDeclarator === undefined) {
+        return { node: statement, index, family: "single", isStatic: false, hasBody: true };
+      }
+      return {
+        node: declaration,
+        index,
+        family: "single",
+        isStatic: false,
+        hasBody: true,
+        head: { statement, firstDeclarator },
+      };
+    });
 }
 
 function memberCandidates(declaration: ClassDeclaration, member: string): Candidate[] {
@@ -302,12 +310,15 @@ export async function parseSources(
 
   let api: API;
   try {
-    api = new API({ cwd: "/drift-virtual", fs: createVirtualFileSystem(virtualFiles) });
+    api = new API({ cwd: "/drift-virtual" });
   } catch (error) {
     throw new ParserUnavailableError(`cannot start the TypeScript parser: ${String(error)}`);
   }
   try {
-    const snapshot = await api.updateSnapshot({ openFiles: [...virtualPathByKey.values()] });
+    const snapshot = await api.createSnapshot({
+      openFiles: [...virtualPathByKey.values()],
+      fileSystem: createFileSystem(Object.entries(virtualFiles)),
+    });
     for (const [key, virtualPath] of virtualPathByKey) {
       const project = await snapshot.getDefaultProjectForFile(virtualPath);
       if (project === undefined) {

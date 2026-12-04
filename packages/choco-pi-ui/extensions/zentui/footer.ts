@@ -1,69 +1,95 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionContext,
+  ReadonlyFooterDataProvider,
+  Theme,
+} from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ZentuiConfig } from "./config.ts";
-import { FOOTER_FORMAT_ALIASES } from "./config.ts";
 import { sanitizeEditorMetadataText } from "./editor-metadata-format.ts";
+import { collectExtensionStatusSegments, type ExtensionStatusSegment } from "./extension-status.ts";
 import {
-  collectExtensionStatusSegments,
-  type ExtensionStatusSegment,
-  sanitizeExtensionStatusText,
-} from "./extension-status.ts";
-import {
+  type CompactBoundaryKind,
+  type CompactFormatChunk,
   collectFooterFormatReferences,
   compileCompactFormat,
-  parseFooterFormat,
   renderFormatSplit,
   renderFormatTokens,
   stripOrphanSeparators,
 } from "./footer-format.ts";
 import {
   compactChunkBudget,
+  type FooterZones,
   fullFooterFitsAligned,
   packCompactChunks,
   reflowFullFooter,
 } from "./footer-layout.ts";
-import { readFocusedAgentRuntime, selectFocusScopedUsage } from "./focused-runtime.ts";
 import {
-  buildContextDisplayLabel,
-  buildSessionDurationLabel,
-  contextColorTier,
-  formatCwdLabel,
-  formatGitBranchText,
-  formatGitCommitSegment,
-  formatGitMetricsSegment,
-  formatOsLabel,
-  formatPackageVersionSegment,
-  formatProviderLabel,
-  formatRuntimeSegment,
-  formatTimeLabel,
-  formatUsernameHostLabel,
-} from "./format.ts";
-import { resolveRuntimeSymbol } from "./icons.ts";
+  canonicalFooterVariable,
+  collectFooterLabels,
+  composeBuiltInLeft,
+  composeBuiltInRight,
+  createFooterScope,
+  type FooterFormats,
+  type FooterView,
+  parseFooterFormats,
+  renderFooterVariable,
+} from "./footer-segments.ts";
+import { FOOTER_FORMAT_ALIASES } from "./config.ts";
+import { readFocusedAgentRuntime } from "./focused-runtime.ts";
+import { formatCwdLabel } from "./format.ts";
 import type { LiveContextOverride } from "./live-context.ts";
-import { type FooterState, modelLabelFor, refreshUsageLabels } from "./state.ts";
-import { renderStyleForSource } from "./style.ts";
+import { type FooterState, refreshUsageLabels } from "./state.ts";
 
-const separatorText = {
-  pipe: " | ",
-  dot: " · ",
-  chevron: " › ",
-  none: " ",
+type FooterHooks = {
+  setRequestRender: (fn: (() => void) | undefined) => void;
+  scheduleProjectRefresh: (ctx: ExtensionContext) => void;
+  setExtensionStatusesGetter?: (fn: (() => ReadonlyMap<string, string>) | undefined) => void;
+  getLiveContext?: () => LiveContextOverride | undefined;
+  onDispose?: () => void;
 };
+
+type FooterRenderInput = {
+  readonly ctx: ExtensionContext;
+  readonly state: FooterState;
+  readonly theme: Theme;
+  readonly getConfig: () => ZentuiConfig;
+  readonly getLiveContext: () => LiveContextOverride | undefined;
+  readonly getExtensionStatuses: () => ReadonlyMap<string, string>;
+};
+
+type ExtensionStatusTexts = {
+  readonly left: string[];
+  readonly middle: string[];
+  readonly right: string[];
+};
+
+type FooterLayout = {
+  readonly view: FooterView;
+  readonly formats: FooterFormats;
+  readonly zones: FooterZones;
+  readonly extensions: ExtensionStatusTexts;
+  readonly width: number;
+  readonly innerWidth: number;
+};
+
+type FooterContentParts = {
+  readonly builtInLeft: string;
+  readonly builtInRight: string;
+  readonly extensionLeft: string[];
+  readonly extensionMiddle: string[];
+  readonly extensionRight: string[];
+  readonly separator: string;
+  readonly innerWidth: number;
+};
+
+type StatusSides = { readonly left: string; readonly right: string };
+
+type CompactChunk = { text: string; boundary: CompactBoundaryKind };
+
+const TRUNCATED_COMPACT_VARIABLES = ["cwd", "session_name", "git_branch"];
 
 function joinStatusTexts(statusTexts: string[], separator: string): string {
   return statusTexts.filter(Boolean).join(separator);
-}
-
-function normalizeModelInfoPart(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function composeModelInfoLabel(model: string, provider: string): string {
-  const normalizedModel = normalizeModelInfoPart(model);
-  const normalizedProvider = normalizeModelInfoPart(provider);
-  const providerIsDuplicated =
-    normalizedProvider.length > 0 && normalizedModel.includes(normalizedProvider);
-  return [model, providerIsDuplicated ? "" : provider].filter(Boolean).join(" ");
 }
 
 function fitStatusTexts(statusTexts: string[], maxWidth: number, separator: string): string {
@@ -101,74 +127,55 @@ function prependStatusArea(base: string, statusText: string, separator: string):
 function composeBuiltInFooterContent(left: string, right: string, innerWidth: number): string {
   const leftWidth = visibleWidth(left);
   const rightWidth = visibleWidth(right);
-  return leftWidth >= innerWidth
-    ? truncateToWidth(left, innerWidth, "")
-    : leftWidth + 1 + rightWidth <= innerWidth
-      ? `${left}${" ".repeat(innerWidth - leftWidth - rightWidth)}${right}`
-      : truncateToWidth(left, innerWidth, "");
+  const rightFits = leftWidth < innerWidth && leftWidth + 1 + rightWidth <= innerWidth;
+  if (!rightFits) return truncateToWidth(left, innerWidth, "");
+  return `${left}${" ".repeat(innerWidth - leftWidth - rightWidth)}${right}`;
 }
 
-function composeFooterContent(
-  builtInLeft: string,
-  builtInRight: string,
-  extensionLeft: string[],
-  extensionMiddle: string[],
-  extensionRight: string[],
-  separator: string,
-  innerWidth: number,
-): string {
-  const builtInLeftWidth = visibleWidth(builtInLeft);
-  const builtInRightWidth = visibleWidth(builtInRight);
-  const minimumGap = builtInLeft && builtInRight ? 1 : 0;
+function statusAreaWidth(statusText: string, connectorWidth: number): number {
+  return statusText ? connectorWidth + visibleWidth(statusText) : 0;
+}
 
-  if (builtInLeftWidth + minimumGap + builtInRightWidth > innerWidth) {
-    return composeBuiltInFooterContent(builtInLeft, builtInRight, innerWidth);
-  }
+function connectorWidth(base: string, statusTexts: string[], separator: string): number {
+  return base && statusTexts.length > 0 ? visibleWidth(separator) : 0;
+}
 
-  const available = Math.max(0, innerWidth - builtInLeftWidth - builtInRightWidth - minimumGap);
-  let remaining = available;
-  const leftConnectorWidth = builtInLeft && extensionLeft.length > 0 ? visibleWidth(separator) : 0;
-  const rightConnectorWidth =
-    builtInRight && extensionRight.length > 0 ? visibleWidth(separator) : 0;
-  let leftStatus = "";
-  let rightStatus = "";
+function shareStatusBudget(parts: FooterContentParts, available: number): StatusSides {
+  const { extensionLeft, extensionRight, separator } = parts;
+  const leftConnector = connectorWidth(parts.builtInLeft, extensionLeft, separator);
+  const rightConnector = connectorWidth(parts.builtInRight, extensionRight, separator);
+  const halfBudget = Math.max(0, Math.floor(available / 2) - leftConnector);
+  const initialLeft = fitStatusTexts(extensionLeft, halfBudget, separator);
+  const afterLeft = available - statusAreaWidth(initialLeft, leftConnector);
+  const right = fitStatusTexts(extensionRight, Math.max(0, afterLeft - rightConnector), separator);
+  const afterRight = afterLeft - statusAreaWidth(right, rightConnector);
+  const expandedBudget = Math.max(0, afterRight + visibleWidth(initialLeft));
+  const expandedLeft = fitStatusTexts(extensionLeft, expandedBudget, separator);
+  const left = visibleWidth(expandedLeft) > visibleWidth(initialLeft) ? expandedLeft : initialLeft;
+  return { left, right };
+}
 
+function fitExtensionSides(parts: FooterContentParts, available: number): StatusSides {
+  const { extensionLeft, extensionRight, separator } = parts;
   if (extensionLeft.length > 0 && extensionRight.length > 0) {
-    const leftBudget = Math.max(0, Math.floor(available / 2) - leftConnectorWidth);
-    leftStatus = fitStatusTexts(extensionLeft, leftBudget, separator);
-    remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-
-    const rightBudget = Math.max(0, remaining - rightConnectorWidth);
-    rightStatus = fitStatusTexts(extensionRight, rightBudget, separator);
-    remaining -= rightStatus ? rightConnectorWidth + visibleWidth(rightStatus) : 0;
-
-    const expandedLeftBudget = Math.max(0, remaining + visibleWidth(leftStatus));
-    const expandedLeftStatus = fitStatusTexts(extensionLeft, expandedLeftBudget, separator);
-    if (visibleWidth(expandedLeftStatus) > visibleWidth(leftStatus)) {
-      remaining += leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-      leftStatus = expandedLeftStatus;
-      remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-    }
-  } else if (extensionLeft.length > 0) {
-    leftStatus = fitStatusTexts(
-      extensionLeft,
-      Math.max(0, available - leftConnectorWidth),
-      separator,
-    );
-    remaining -= leftStatus ? leftConnectorWidth + visibleWidth(leftStatus) : 0;
-  } else if (extensionRight.length > 0) {
-    rightStatus = fitStatusTexts(
-      extensionRight,
-      Math.max(0, available - rightConnectorWidth),
-      separator,
-    );
-    remaining -= rightStatus ? rightConnectorWidth + visibleWidth(rightStatus) : 0;
+    return shareStatusBudget(parts, available);
   }
+  if (extensionLeft.length > 0) {
+    const connector = connectorWidth(parts.builtInLeft, extensionLeft, separator);
+    const left = fitStatusTexts(extensionLeft, Math.max(0, available - connector), separator);
+    return { left, right: "" };
+  }
+  if (extensionRight.length > 0) {
+    const connector = connectorWidth(parts.builtInRight, extensionRight, separator);
+    const right = fitStatusTexts(extensionRight, Math.max(0, available - connector), separator);
+    return { left: "", right };
+  }
+  return { left: "", right: "" };
+}
 
-  const left = appendStatusArea(builtInLeft, leftStatus, separator);
-  const right = prependStatusArea(builtInRight, rightStatus, separator);
-  const gapWidth = Math.max(0, innerWidth - visibleWidth(left) - visibleWidth(right));
-  const middle = fitStatusTexts(extensionMiddle, gapWidth, separator);
+function centerMiddleStatuses(left: string, right: string, parts: FooterContentParts): string {
+  const gapWidth = Math.max(0, parts.innerWidth - visibleWidth(left) - visibleWidth(right));
+  const middle = fitStatusTexts(parts.extensionMiddle, gapWidth, parts.separator);
   const middleWidth = visibleWidth(middle);
 
   if (!middle || middleWidth <= 0) {
@@ -180,25 +187,218 @@ function composeFooterContent(
   return `${left}${" ".repeat(leftPadding)}${middle}${" ".repeat(rightPadding)}${right}`;
 }
 
+function composeFooterContent(parts: FooterContentParts): string {
+  const { builtInLeft, builtInRight, separator, innerWidth } = parts;
+  const minimumGap = builtInLeft && builtInRight ? 1 : 0;
+  const builtInWidth = visibleWidth(builtInLeft) + minimumGap + visibleWidth(builtInRight);
+  if (builtInWidth > innerWidth) {
+    return composeBuiltInFooterContent(builtInLeft, builtInRight, innerWidth);
+  }
+
+  const sides = fitExtensionSides(parts, Math.max(0, innerWidth - builtInWidth));
+  const left = appendStatusArea(builtInLeft, sides.left, separator);
+  const right = prependStatusArea(builtInRight, sides.right, separator);
+  return centerMiddleStatuses(left, right, parts);
+}
+
+function composeContentZones(view: FooterView, formats: FooterFormats): FooterZones {
+  const left = composeBuiltInLeft(view);
+  const right = composeBuiltInRight(view);
+  if (!view.starship.format) return { left, middle: "", right };
+
+  const split = renderFormatSplit(formats.wideTokens, (name) => renderFooterVariable(view, name));
+  return {
+    left: stripOrphanSeparators(split.left),
+    middle: stripOrphanSeparators(split.middle),
+    right: stripOrphanSeparators(split.right),
+  };
+}
+
+function renderExtensionStatuses(
+  view: FooterView,
+  statuses: ReadonlyMap<string, string>,
+): ExtensionStatusTexts {
+  const segments = collectExtensionStatusSegments(statuses, view.config);
+  const renderSegment = (segment: ExtensionStatusSegment) =>
+    segment.colorMode === "original"
+      ? segment.text
+      : view.paint(view.config.colors.extensionStatus, segment.text);
+  return {
+    left: segments.left.map(renderSegment),
+    middle: segments.middle.map(renderSegment),
+    right: segments.right.map(renderSegment),
+  };
+}
+
+function frameFooterRows(rows: string[], width: number): string[] {
+  return rows.map((row) => {
+    const framed = width > 2 ? ` ${truncateToWidth(row, width - 2, "")} ` : row;
+    return truncateToWidth(framed, width, "");
+  });
+}
+
+function composeAlignedFooter(layout: FooterLayout): string {
+  const { zones, extensions } = layout;
+  return composeFooterContent({
+    builtInLeft: zones.left,
+    builtInRight: zones.right,
+    extensionLeft: extensions.left,
+    extensionMiddle: zones.middle ? [zones.middle, ...extensions.middle] : extensions.middle,
+    extensionRight: extensions.right,
+    separator: layout.view.separator,
+    innerWidth: layout.innerWidth,
+  });
+}
+
+function joinExtensionZones(layout: FooterLayout): FooterZones {
+  const { zones, extensions } = layout;
+  const { separator } = layout.view;
+  return {
+    left: appendStatusArea(zones.left, joinStatusTexts(extensions.left, separator), separator),
+    middle: appendStatusArea(
+      zones.middle,
+      joinStatusTexts(extensions.middle, separator),
+      separator,
+    ),
+    right: prependStatusArea(zones.right, joinStatusTexts(extensions.right, separator), separator),
+  };
+}
+
+function compactBranchBudget(view: FooterView, chunkBudget: number): number {
+  const statusWidth = view.statusBlock ? visibleWidth(view.statusBlock) + 1 : 0;
+  return Math.max(1, chunkBudget - visibleWidth("on ") - statusWidth);
+}
+
+function createCompactVariableRenderer(
+  view: FooterView,
+  chunkBudget: number,
+): (name: string) => string {
+  const basenameCwd = sanitizeEditorMetadataText(
+    formatCwdLabel(view.ctx.cwd, view.config.icons.cwd, { mode: "basename", depth: 0 }),
+  );
+  const compactOverrides = new Map([
+    ["cwd", truncateToWidth(view.paint(view.config.colors.cwd, basenameCwd), chunkBudget, "…")],
+    [
+      "session_name",
+      truncateToWidth(view.sessionNameLabel, Math.max(1, chunkBudget - visibleWidth("in ")), "…"),
+    ],
+    [
+      "git_branch",
+      truncateToWidth(
+        renderFooterVariable(view, "git_branch"),
+        compactBranchBudget(view, chunkBudget),
+        "…",
+      ),
+    ],
+  ]);
+  return (name) =>
+    compactOverrides.get(canonicalFooterVariable(name)) ?? renderFooterVariable(view, name);
+}
+
+function extensionCompactChunks(texts: string[], boundary: CompactBoundaryKind): CompactChunk[] {
+  return texts.map((text, index) => ({ text, boundary: index === 0 ? boundary : "space" }));
+}
+
+function tokensCompactChunk(
+  chunk: Extract<CompactFormatChunk, { kind: "tokens" }>,
+  renderVariable: (name: string) => string,
+  chunkBudget: number,
+): CompactChunk[] {
+  const rendered = stripOrphanSeparators(renderFormatTokens(chunk.tokens, renderVariable));
+  const references = collectFooterFormatReferences(chunk.tokens, FOOTER_FORMAT_ALIASES);
+  const truncates = TRUNCATED_COMPACT_VARIABLES.some((name) => references.has(name));
+  const text = truncates ? truncateToWidth(rendered, chunkBudget, "…") : rendered;
+  return text ? [{ text, boundary: chunk.boundary }] : [];
+}
+
+function buildCompactChunks(layout: FooterLayout): CompactChunk[] {
+  const { view, extensions } = layout;
+  const chunkBudget = compactChunkBudget(layout.innerWidth);
+  const renderVariable = createCompactVariableRenderer(view, chunkBudget);
+  const extensionTexts = [...extensions.left, ...extensions.middle, ...extensions.right];
+  return compileCompactFormat(layout.formats.compactTokens).flatMap((chunk) =>
+    chunk.kind === "extensions"
+      ? extensionCompactChunks(extensionTexts, chunk.boundary)
+      : tokensCompactChunk(chunk, renderVariable, chunkBudget),
+  );
+}
+
+function renderResponsiveFooter(layout: FooterLayout): string[] {
+  const { view, width, innerWidth } = layout;
+  const fullZones = joinExtensionZones(layout);
+  if (fullFooterFitsAligned(fullZones, innerWidth)) {
+    return frameFooterRows([composeAlignedFooter(layout)], width);
+  }
+
+  const reflowed = reflowFullFooter(fullZones, innerWidth);
+  if (reflowed) return frameFooterRows(reflowed, width);
+
+  const rows = packCompactChunks(
+    buildCompactChunks(layout),
+    innerWidth,
+    view.starship.compactMaxLines,
+    renderFooterVariable(view, "sep"),
+  );
+  return frameFooterRows(rows, width);
+}
+
+function renderFooter(input: FooterRenderInput, width: number): string[] {
+  if (width <= 0) return [""];
+  const config = input.getConfig();
+  refreshUsageLabels(input.state, input.ctx, config.icons.cacheHit);
+  const focusedRuntime = readFocusedAgentRuntime();
+  const scope = createFooterScope(input.ctx, input.state, config, input.theme);
+  const formats = parseFooterFormats(scope.starship);
+  const labels = collectFooterLabels(scope, formats, focusedRuntime, input.getLiveContext);
+  const view: FooterView = { ...scope, ...labels };
+  const zones = composeContentZones(view, formats);
+  const extensions = renderExtensionStatuses(view, input.getExtensionStatuses());
+  const layout: FooterLayout = {
+    view,
+    formats,
+    zones,
+    extensions,
+    width,
+    innerWidth: Math.max(1, width - 2),
+  };
+
+  if (!scope.starship.responsive) return frameFooterRows([composeAlignedFooter(layout)], width);
+  return renderResponsiveFooter(layout);
+}
+
+function createFooterRenderInput(
+  ctx: ExtensionContext,
+  state: FooterState,
+  getConfig: () => ZentuiConfig,
+  hooks: FooterHooks,
+  frame: { theme: Theme; footerData: ReadonlyFooterDataProvider },
+): FooterRenderInput {
+  return {
+    ctx,
+    state,
+    theme: frame.theme,
+    getConfig,
+    getLiveContext: () => hooks.getLiveContext?.(),
+    getExtensionStatuses: () => frame.footerData.getExtensionStatuses(),
+  };
+}
+
 export function installFooter(
   ctx: ExtensionContext,
   state: FooterState,
   getConfig: () => ZentuiConfig,
-  hooks: {
-    setRequestRender: (fn: (() => void) | undefined) => void;
-    scheduleProjectRefresh: (ctx: ExtensionContext) => void;
-    setExtensionStatusesGetter?: (fn: (() => ReadonlyMap<string, string>) | undefined) => void;
-    getLiveContext?: () => LiveContextOverride | undefined;
-    onDispose?: () => void;
-  },
+  hooks: FooterHooks,
 ): void {
   ctx.ui.setFooter((tui, theme, footerData) => {
-    hooks.setRequestRender(() => tui.requestRender());
+    hooks.setRequestRender(() => {
+      tui.requestRender();
+    });
     hooks.setExtensionStatusesGetter?.(() => footerData.getExtensionStatuses());
     const unsubscribeBranch = footerData.onBranchChange(() => {
       hooks.scheduleProjectRefresh(ctx);
       tui.requestRender();
     });
+    const input = createFooterRenderInput(ctx, state, getConfig, hooks, { theme, footerData });
 
     return {
       dispose: () => {
@@ -209,617 +409,7 @@ export function installFooter(
       },
       invalidate() {},
       render(width: number): string[] {
-        if (width <= 0) return [""];
-        const config = getConfig();
-        const footer = config.components.footer;
-        refreshUsageLabels(state, ctx, config.icons.cacheHit);
-        const focusedRuntime = readFocusedAgentRuntime();
-        const footerModelLabel = modelLabelFor(focusedRuntime ?? state, footer.modelLabel);
-        const footerProviderLabel = focusedRuntime
-          ? formatProviderLabel(focusedRuntime.provider)
-          : state.providerLabel;
-        const wideFormatTokens = config.components.footer.styles.starship.format
-          ? parseFooterFormat(config.components.footer.styles.starship.format)
-          : [];
-        const compactFormatTokens = config.components.footer.styles.starship.responsive
-          ? parseFooterFormat(config.components.footer.styles.starship.compactFormat)
-          : [];
-        const wideReferences = collectFooterFormatReferences(
-          wideFormatTokens,
-          FOOTER_FORMAT_ALIASES,
-        );
-        const compactReferences = collectFooterFormatReferences(
-          compactFormatTokens,
-          FOOTER_FORMAT_ALIASES,
-        );
-        const colorSource = config.components.footer.colorSource;
-        const iconMode = config.icons.mode;
-        const formattedCwd = sanitizeEditorMetadataText(
-          formatCwdLabel(ctx.cwd, config.icons.cwd, {
-            mode: config.components.footer.styles.starship.pathDisplay.mode,
-            depth: config.components.footer.styles.starship.pathDisplay.depth,
-          }),
-        );
-        const branch = sanitizeEditorMetadataText(state.branch ?? "") || undefined;
-        const gitStateLabel = sanitizeEditorMetadataText(state.gitStateLabel ?? "");
-        const commit = state.commit
-          ? {
-              ...state.commit,
-              oid: state.commit.oid ? sanitizeEditorMetadataText(state.commit.oid) || null : null,
-              tag: state.commit.tag ? sanitizeEditorMetadataText(state.commit.tag) || null : null,
-            }
-          : undefined;
-        const runtime = state.runtime
-          ? {
-              ...state.runtime,
-              name: sanitizeEditorMetadataText(state.runtime.name),
-              symbol: sanitizeEditorMetadataText(state.runtime.symbol),
-              version: sanitizeEditorMetadataText(state.runtime.version ?? ""),
-            }
-          : undefined;
-        const packageVersion = state.packageVersion
-          ? {
-              ...state.packageVersion,
-              version: sanitizeEditorMetadataText(state.packageVersion.version),
-            }
-          : undefined;
-        const separator = renderStyleForSource(
-          theme,
-          colorSource,
-          config.colors.separator,
-          separatorText[config.components.footer.styles.starship.separator],
-        );
-        const innerWidth = Math.max(1, width - 2);
-        const cwdLabel = renderStyleForSource(theme, colorSource, config.colors.cwd, formattedCwd);
-        const needsSessionName =
-          (config.components.footer.styles.starship.format
-            ? wideReferences.has("session_name")
-            : config.components.footer.styles.starship.segments.sessionName) ||
-          compactReferences.has("session_name");
-        const sessionName = needsSessionName
-          ? sanitizeExtensionStatusText(ctx.sessionManager.getSessionName() ?? "")
-          : "";
-        const sessionNameLabel = sessionName
-          ? renderStyleForSource(theme, colorSource, config.colors.sessionName, sessionName)
-          : "";
-        const builtInSessionNameLabel = sessionNameLabel ? `in ${sessionNameLabel}` : "";
-        const branchText = branch
-          ? formatGitBranchText(
-              branch,
-              config.components.footer.styles.starship.gitBranch.maxLength,
-            )
-          : undefined;
-        const contextUsage = ctx.getContextUsage();
-        const liveContext = hooks.getLiveContext?.();
-        const contextWindow = ctx.model?.contextWindow ?? contextUsage?.contextWindow;
-        const useLiveContext =
-          liveContext !== undefined && contextWindow !== undefined && contextWindow > 0;
-        const contextPercent = useLiveContext
-          ? (liveContext.tokens / contextWindow) * 100
-          : contextUsage?.percent;
-        const mainUsage = { costLabel: state.costLabel, contextPercent, contextWindow };
-        const selectedUsage = selectFocusScopedUsage(mainUsage, focusedRuntime);
-        const focusedUsage = focusedRuntime !== undefined;
-        const contextLabel = buildContextDisplayLabel({
-          percent: selectedUsage.contextPercent,
-          contextWindow: selectedUsage.contextWindow ?? undefined,
-          style: config.components.footer.styles.starship.contextStyle,
-          asciiGauge: iconMode === "ascii",
-        });
-        const tier = contextColorTier(
-          selectedUsage.contextPercent,
-          config.components.footer.styles.starship.contextThresholds,
-        );
-        const contextColor =
-          tier === "error"
-            ? config.colors.contextError
-            : tier === "warning"
-              ? config.colors.contextWarning
-              : config.colors.contextNormal;
-        const tokenLabel =
-          !focusedUsage && state.tokenLabel
-            ? renderStyleForSource(theme, colorSource, config.colors.tokens, state.tokenLabel)
-            : "";
-        const cacheReadLabel =
-          !focusedUsage && state.cacheReadLabel
-            ? renderStyleForSource(theme, colorSource, config.colors.tokens, state.cacheReadLabel)
-            : "";
-        const cacheWriteLabel =
-          !focusedUsage && state.cacheWriteLabel
-            ? renderStyleForSource(theme, colorSource, config.colors.tokens, state.cacheWriteLabel)
-            : "";
-        const subscriptionLabel =
-          !focusedUsage && state.subscription
-            ? renderStyleForSource(theme, colorSource, config.colors.cost, "(sub)")
-            : "";
-        const autoCompactionLabel = state.autoCompaction
-          ? renderStyleForSource(theme, colorSource, contextColor, "(auto)")
-          : "";
-        const gitColor = (text: string) =>
-          renderStyleForSource(theme, colorSource, config.colors.gitBranch, text);
-        const gitStatusColor = (text: string) =>
-          renderStyleForSource(theme, colorSource, config.colors.gitStatus, text);
-        const gitIcon = config.icons.git ? gitColor(config.icons.git) : "";
-        const gitCounts = config.components.footer.styles.starship.segments.gitCounts;
-        const stashLabel =
-          state.stashed > 0
-            ? gitCounts
-              ? `${config.icons.stashed}${state.stashed}`
-              : config.icons.stashed
-            : "";
-        const allStatus = [
-          state.conflicted > 0 ? config.icons.conflicted : "",
-          stashLabel,
-          state.deleted > 0 ? config.icons.deleted : "",
-          state.renamed > 0 ? config.icons.renamed : "",
-          state.modified > 0 ? config.icons.modified : "",
-          state.typechanged > 0 ? config.icons.typechanged : "",
-          state.staged > 0 ? config.icons.staged : "",
-          state.untracked > 0 ? config.icons.untracked : "",
-        ].join("");
-        const aheadBehind = (() => {
-          if (state.ahead > 0 && state.behind > 0) {
-            return gitCounts
-              ? `${config.icons.ahead}${state.ahead}${config.icons.behind}${state.behind}`
-              : config.icons.diverged;
-          }
-          if (state.ahead > 0)
-            return gitCounts ? `${config.icons.ahead}${state.ahead}` : config.icons.ahead;
-          if (state.behind > 0)
-            return gitCounts ? `${config.icons.behind}${state.behind}` : config.icons.behind;
-          return "";
-        })();
-        const statusBlock =
-          allStatus || aheadBehind ? gitStatusColor(`[${allStatus}${aheadBehind}]`) : "";
-        const gitStateBlock = gitStateLabel ? gitStatusColor(gitStateLabel) : "";
-        const renderVariable = (name: string): string => {
-          const canonical = FOOTER_FORMAT_ALIASES[name] ?? name;
-          switch (canonical) {
-            case "cwd":
-              return cwdLabel;
-            case "session_name":
-              return sessionNameLabel;
-            case "git_branch":
-              return branchText
-                ? gitIcon
-                  ? `${gitIcon} ${gitColor(branchText)}`
-                  : gitColor(branchText)
-                : "";
-            case "git_status":
-              return statusBlock;
-            case "git_state":
-              return gitStateBlock;
-            case "runtime": {
-              if (!runtime) return "";
-              const symbol = resolveRuntimeSymbol(runtime.name, runtime.symbol, iconMode);
-              const label = runtime.version ? `${symbol} ${runtime.version}` : symbol;
-              return renderStyleForSource(theme, colorSource, runtime.style, label);
-            }
-            case "model":
-              return sanitizeExtensionStatusText(footerModelLabel);
-            case "provider":
-              return sanitizeExtensionStatusText(footerProviderLabel);
-            case "session_duration":
-              return state.sessionStartEpoch
-                ? renderStyleForSource(
-                    theme,
-                    colorSource,
-                    config.colors.sessionDuration,
-                    buildSessionDurationLabel(state.sessionStartEpoch),
-                  )
-                : "";
-            case "username":
-              return renderStyleForSource(
-                theme,
-                colorSource,
-                config.colors.username,
-                formatUsernameHostLabel(config.icons.username),
-              );
-            case "os":
-              return renderStyleForSource(
-                theme,
-                colorSource,
-                config.colors.os,
-                formatOsLabel(config.icons.os, iconMode),
-              );
-            case "time":
-              return renderStyleForSource(
-                theme,
-                colorSource,
-                config.colors.time,
-                formatTimeLabel(config.icons.time),
-              );
-            case "context":
-              return renderStyleForSource(theme, colorSource, contextColor, contextLabel);
-            case "tokens":
-              return tokenLabel;
-            case "cache_read":
-              return cacheReadLabel;
-            case "cache_write":
-              return cacheWriteLabel;
-            case "cost":
-              return renderStyleForSource(
-                theme,
-                colorSource,
-                config.colors.cost,
-                selectedUsage.costLabel ?? "",
-              );
-            case "subscription":
-              return subscriptionLabel;
-            case "auto_compaction":
-              return autoCompactionLabel;
-            case "package":
-              return formatPackageVersionSegment(
-                theme,
-                packageVersion,
-                colorSource,
-                iconMode,
-                config.icons.package,
-                config.colors.packageVersion,
-              );
-            case "package_version":
-              return packageVersion?.version
-                ? renderStyleForSource(
-                    theme,
-                    colorSource,
-                    config.colors.packageVersion,
-                    packageVersion.version,
-                  )
-                : "";
-            case "sep":
-              return renderStyleForSource(theme, colorSource, config.colors.separator, " | ");
-            case "git_commit":
-              return formatGitCommitSegment(
-                theme,
-                commit,
-                config.components.footer.styles.starship.gitCommit,
-                colorSource,
-                config.colors.gitCommit,
-              );
-            case "git_tag":
-              return config.components.footer.styles.starship.gitCommit.showTag && commit?.tag
-                ? renderStyleForSource(theme, colorSource, config.colors.gitCommit, commit.tag)
-                : "";
-            case "git_metrics":
-              return formatGitMetricsSegment(
-                theme,
-                state.metrics,
-                config.components.footer.styles.starship.gitMetrics,
-                colorSource,
-                config.colors.gitMetricsAdded,
-                config.colors.gitMetricsDeleted,
-              );
-            case "git_added":
-              return state.metrics
-                ? renderStyleForSource(
-                    theme,
-                    colorSource,
-                    config.colors.gitMetricsAdded,
-                    `+${state.metrics.added}`,
-                  )
-                : "";
-            case "git_deleted":
-              return state.metrics
-                ? renderStyleForSource(
-                    theme,
-                    colorSource,
-                    config.colors.gitMetricsDeleted,
-                    `−${state.metrics.deleted}`,
-                  )
-                : "";
-            default:
-              return "";
-          }
-        };
-        const branchParts: string[] = [];
-        if (config.components.footer.styles.starship.segments.gitBranch) {
-          if (branchText) {
-            branchParts.push("on", gitIcon, gitColor(branchText));
-          } else if (commit?.detached) {
-            branchParts.push("on", gitIcon, gitColor("HEAD"));
-            if (config.components.footer.styles.starship.segments.gitCommit && commit.oid) {
-              const shortHash = commit.oid.slice(
-                0,
-                config.components.footer.styles.starship.gitCommit.hashLength,
-              );
-              const tag =
-                config.components.footer.styles.starship.gitCommit.showTag && commit.tag
-                  ? commit.tag
-                  : "";
-              const inner = [shortHash, tag].filter(Boolean).join(" ");
-              branchParts.push(
-                renderStyleForSource(theme, colorSource, config.colors.gitCommit, `(${inner})`),
-              );
-            }
-          }
-        }
-        const gitStatusParts =
-          config.components.footer.styles.starship.segments.gitStatus && statusBlock
-            ? [statusBlock]
-            : [];
-        const showGitState =
-          config.components.footer.styles.starship.segments.gitBranch ||
-          config.components.footer.styles.starship.segments.gitStatus;
-        const gitStateParts = showGitState && gitStateBlock ? [gitStateBlock] : [];
-        const branchLabel = [...branchParts, ...gitStatusParts, ...gitStateParts]
-          .filter(Boolean)
-          .join(" ");
-        const runtimeLabel = config.components.footer.styles.starship.segments.runtime
-          ? formatRuntimeSegment(theme, runtime, config.colors.runtimePrefix, colorSource, iconMode)
-          : "";
-        const packageVersionLabel = config.components.footer.styles.starship.segments.packageVersion
-          ? formatPackageVersionSegment(
-              theme,
-              packageVersion,
-              colorSource,
-              iconMode,
-              config.icons.package,
-              config.colors.packageVersion,
-            )
-          : "";
-        const hashFoldedIntoBranch =
-          commit?.detached && config.components.footer.styles.starship.segments.gitBranch;
-        const gitCommitLabel =
-          config.components.footer.styles.starship.segments.gitCommit && !hashFoldedIntoBranch
-            ? formatGitCommitSegment(
-                theme,
-                commit,
-                config.components.footer.styles.starship.gitCommit,
-                colorSource,
-                config.colors.gitCommit,
-              )
-            : "";
-        const gitMetricsLabel = config.components.footer.styles.starship.segments.gitMetrics
-          ? formatGitMetricsSegment(
-              theme,
-              state.metrics,
-              config.components.footer.styles.starship.gitMetrics,
-              colorSource,
-              config.colors.gitMetricsAdded,
-              config.colors.gitMetricsDeleted,
-            )
-          : "";
-
-        const sessionDurationSegment = (() => {
-          if (
-            !config.components.footer.styles.starship.segments.sessionDuration ||
-            !state.sessionStartEpoch
-          )
-            return "";
-          const timeLabel = buildSessionDurationLabel(state.sessionStartEpoch);
-          const prefix = renderStyleForSource(theme, colorSource, "", "up for");
-          const time = renderStyleForSource(
-            theme,
-            colorSource,
-            config.colors.sessionDuration,
-            timeLabel,
-          );
-          return `${prefix} ${time}`;
-        })();
-        const usernameSegment = config.components.footer.styles.starship.segments.username
-          ? renderStyleForSource(
-              theme,
-              colorSource,
-              config.colors.username,
-              formatUsernameHostLabel(config.icons.username),
-            )
-          : "";
-        const osSegment = config.components.footer.styles.starship.segments.os
-          ? renderStyleForSource(
-              theme,
-              colorSource,
-              config.colors.os,
-              formatOsLabel(config.icons.os, iconMode),
-            )
-          : "";
-        const left = [
-          osSegment,
-          usernameSegment,
-          config.components.footer.styles.starship.segments.cwd ? cwdLabel : "",
-          config.components.footer.styles.starship.segments.sessionName
-            ? builtInSessionNameLabel
-            : "",
-          branchLabel,
-          gitCommitLabel,
-          gitMetricsLabel,
-          packageVersionLabel,
-          runtimeLabel,
-          sessionDurationSegment,
-        ]
-          .filter(Boolean)
-          .join(" ");
-
-        const modelInfoSegment = config.components.footer.styles.starship.segments.modelInfo
-          ? composeModelInfoLabel(
-              sanitizeExtensionStatusText(footerModelLabel),
-              sanitizeExtensionStatusText(footerProviderLabel),
-            )
-          : "";
-        const timeSegment = config.components.footer.styles.starship.segments.time
-          ? renderStyleForSource(
-              theme,
-              colorSource,
-              config.colors.time,
-              formatTimeLabel(config.icons.time),
-            )
-          : "";
-        const builtInContextLabel = [
-          renderStyleForSource(theme, colorSource, contextColor, contextLabel),
-          autoCompactionLabel,
-        ]
-          .filter(Boolean)
-          .join(" ");
-        const builtInTokenLabel = [tokenLabel, cacheReadLabel, cacheWriteLabel]
-          .filter(Boolean)
-          .join(" ");
-        const builtInCostLabel = [
-          renderStyleForSource(
-            theme,
-            colorSource,
-            config.colors.cost,
-            selectedUsage.costLabel ?? "",
-          ),
-          subscriptionLabel,
-        ]
-          .filter(Boolean)
-          .join(" ");
-        const right = [
-          modelInfoSegment,
-          config.components.footer.styles.starship.segments.context ? builtInContextLabel : "",
-          config.components.footer.styles.starship.segments.tokens ? builtInTokenLabel : "",
-          config.components.footer.styles.starship.segments.cost ? builtInCostLabel : "",
-          timeSegment,
-        ]
-          .filter(Boolean)
-          .join(separator);
-
-        let contentLeft = left;
-        let contentMiddle = "";
-        let contentRight = right;
-        if (config.components.footer.styles.starship.format) {
-          const {
-            left: fmtLeft,
-            middle: fmtMiddle,
-            right: fmtRight,
-          } = renderFormatSplit(wideFormatTokens, renderVariable);
-          contentLeft = stripOrphanSeparators(fmtLeft);
-          contentMiddle = stripOrphanSeparators(fmtMiddle);
-          contentRight = stripOrphanSeparators(fmtRight);
-        }
-
-        const extensionStatuses = collectExtensionStatusSegments(
-          footerData.getExtensionStatuses(),
-          config,
-        );
-        const renderExtensionStatus = (segment: ExtensionStatusSegment) =>
-          segment.colorMode === "original"
-            ? segment.text
-            : renderStyleForSource(theme, colorSource, config.colors.extensionStatus, segment.text);
-        const extensionLeftSegments = extensionStatuses.left.map(renderExtensionStatus);
-        const extensionMiddleSegments = extensionStatuses.middle.map(renderExtensionStatus);
-        const extensionRightSegments = extensionStatuses.right.map(renderExtensionStatus);
-        const middleSegments = contentMiddle
-          ? [contentMiddle, ...extensionMiddleSegments]
-          : extensionMiddleSegments;
-        const renderLegacyContent = () =>
-          composeFooterContent(
-            contentLeft,
-            contentRight,
-            extensionLeftSegments,
-            middleSegments,
-            extensionRightSegments,
-            separator,
-            innerWidth,
-          );
-        const frameRows = (rows: string[]) =>
-          rows.map((row) => {
-            const framed = width > 2 ? ` ${truncateToWidth(row, width - 2, "")} ` : row;
-            return truncateToWidth(framed, width, "");
-          });
-
-        if (!config.components.footer.styles.starship.responsive)
-          return frameRows([renderLegacyContent()]);
-
-        const fullZones = {
-          left: appendStatusArea(
-            contentLeft,
-            joinStatusTexts(extensionLeftSegments, separator),
-            separator,
-          ),
-          middle: appendStatusArea(
-            contentMiddle,
-            joinStatusTexts(extensionMiddleSegments, separator),
-            separator,
-          ),
-          right: prependStatusArea(
-            contentRight,
-            joinStatusTexts(extensionRightSegments, separator),
-            separator,
-          ),
-        };
-        if (fullFooterFitsAligned(fullZones, innerWidth)) {
-          return frameRows([renderLegacyContent()]);
-        }
-
-        const reflowed = reflowFullFooter(fullZones, innerWidth);
-        if (reflowed) return frameRows(reflowed);
-
-        const chunkBudget = compactChunkBudget(innerWidth);
-        const compactCwdLabel = truncateToWidth(
-          renderStyleForSource(
-            theme,
-            colorSource,
-            config.colors.cwd,
-            sanitizeEditorMetadataText(
-              formatCwdLabel(ctx.cwd, config.icons.cwd, { mode: "basename", depth: 0 }),
-            ),
-          ),
-          chunkBudget,
-          "…",
-        );
-        const compactSessionNameLabel = truncateToWidth(
-          sessionNameLabel,
-          Math.max(1, chunkBudget - visibleWidth("in ")),
-          "…",
-        );
-        const compactBranchBudget = Math.max(
-          1,
-          chunkBudget - visibleWidth("on ") - (statusBlock ? visibleWidth(statusBlock) + 1 : 0),
-        );
-        const compactBranchLabel = truncateToWidth(
-          renderVariable("git_branch"),
-          compactBranchBudget,
-          "…",
-        );
-        const renderCompactVariable = (name: string): string => {
-          const canonical = FOOTER_FORMAT_ALIASES[name] ?? name;
-          switch (canonical) {
-            case "cwd":
-              return compactCwdLabel;
-            case "session_name":
-              return compactSessionNameLabel;
-            case "git_branch":
-              return compactBranchLabel;
-            default:
-              return renderVariable(name);
-          }
-        };
-        const compactChunks: Array<{
-          text: string;
-          boundary: "space" | "separator";
-        }> = [];
-        for (const chunk of compileCompactFormat(compactFormatTokens)) {
-          if (chunk.kind === "extensions") {
-            const statuses = [
-              ...extensionLeftSegments,
-              ...extensionMiddleSegments,
-              ...extensionRightSegments,
-            ];
-            for (const [index, text] of statuses.entries()) {
-              compactChunks.push({
-                text,
-                boundary: index === 0 ? chunk.boundary : "space",
-              });
-            }
-            continue;
-          }
-          let rendered = stripOrphanSeparators(
-            renderFormatTokens(chunk.tokens, renderCompactVariable),
-          );
-          const references = collectFooterFormatReferences(chunk.tokens, FOOTER_FORMAT_ALIASES);
-          if (["cwd", "session_name", "git_branch"].some((name) => references.has(name))) {
-            rendered = truncateToWidth(rendered, chunkBudget, "…");
-          }
-          if (rendered) compactChunks.push({ text: rendered, boundary: chunk.boundary });
-        }
-        return frameRows(
-          packCompactChunks(
-            compactChunks,
-            innerWidth,
-            config.components.footer.styles.starship.compactMaxLines,
-            renderVariable("sep"),
-          ),
-        );
+        return renderFooter(input, width);
       },
     };
   });

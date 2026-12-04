@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
@@ -10,22 +10,20 @@ import {
 import { stripTerminalSequences, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { obj } from "@earendil-works/pi-schema";
 import { hostParams } from "../src/schema-bridge.ts";
-import type {
-  AgentInvocation,
-  AgentRecord,
-  NotificationDetails,
-  SubagentType,
-} from "../src/types.ts";
+import type { AgentInvocation, AgentRecord, NotificationDetails } from "../src/types.ts";
 import { formatAgentMessage } from "../src/messaging.ts";
 import { ConversationViewer } from "../src/ui/conversation-viewer.ts";
 import { renderSubagentNotification } from "../src/ui/notification-render.ts";
-import { createSdkFixture } from "./sdk-fixture.ts";
+import { createSdkFixture, modellessHost } from "./sdk-fixture.ts";
+import { makeAgentRecord } from "./fixtures/agents.ts";
+import { hostTui } from "./fixtures/tui.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 initTheme("dark", false);
 
 for (const status of ["completed", "running"] as const) {
-  test(`focused reasoning clicks toggle a cached second message (${status})`, () => {
-    const { session } = makeSession([
+  test(`focused reasoning clicks toggle a cached second message (${status})`, async (t) => {
+    const { session } = await makeSession(t, [
       makeUserMessage(Array.from({ length: 60 }, (_, i) => `Earlier row ${i}`).join("\n")),
       makeAssistantMessage([
         { type: "thinking", thinking: "Visible private reasoning" },
@@ -88,41 +86,30 @@ for (const status of ["completed", "running"] as const) {
   });
 }
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the named slice exercised by its subject.
-  return fixture as T;
-}
-
 const theme = {
   fg: (_color: string, text: string) => text,
   bold: (text: string) => text,
 };
 
 function makeTui(): TUI {
-  return partialFixture<TUI>({
-    terminal: partialFixture<TUI["terminal"]>({ rows: 40 }),
-    requestRender() {},
-  });
+  return hostTui([]);
 }
 
-function makeSession(messages: unknown[]) {
+async function makeSession(t: TestContext, messages: AgentSession["messages"]) {
   const listeners: AgentSessionEventListener[] = [];
-  const session = partialFixture<AgentSession>({
-    // SAFETY: each fixture builds pi-ai UserMessage / AssistantMessage /
-    messages: messages as AgentSession["messages"],
-    subscribe: (listener: AgentSessionEventListener) => {
-      listeners.push(listener);
-      return () => {};
-    },
-    getToolDefinition: () => undefined,
-    sessionManager: partialFixture<AgentSession["sessionManager"]>({
-      getCwd: () => "/project",
-    }),
-  });
+  const { session } = await modellessHost(t);
+  session.messages.push(...messages);
+  session.subscribe = (listener: AgentSessionEventListener) => {
+    listeners.push(listener);
+    return () => {};
+  };
+  session.getToolDefinition = () => undefined;
+  session.sessionManager.getCwd = () => "/project";
   return {
     session,
-    fire: (event: AgentSessionEvent = { type: "agent_settled", aborted: false }) =>
-      listeners.forEach((listener) => listener(event)),
+    fire: (event: AgentSessionEvent = { type: "agent_settled", aborted: false }) => {
+      for (const listener of listeners) listener(event);
+    },
   };
 }
 
@@ -130,10 +117,9 @@ function makeRecord(
   session: AgentSession,
   status: AgentRecord["status"] = "completed",
 ): AgentRecord {
-  return partialFixture<AgentRecord>({
+  return makeAgentRecord({
     id: "agent-1",
-    // SAFETY: general is a registered default agent type.
-    type: "general" as SubagentType,
+    type: "general",
     description: "test agent",
     status,
     toolUses: 1,
@@ -200,16 +186,16 @@ function makeViewer(session: AgentSession, record?: AgentRecord) {
   };
 }
 
-test("append-mode roles omit prompt-mode labels while keeping invocation tags", () => {
-  const { session } = makeSession([]);
+test("append-mode roles omit prompt-mode labels while keeping invocation tags", async (t) => {
+  const { session } = await makeSession(t, []);
   const record = makeRecord(session);
-  // SAFETY: general-purpose is a registered default agent type with prompt mode append.
-  record.type = "general-purpose" as SubagentType;
-  record.invocation = partialFixture<AgentInvocation>({
+  record.type = "general-purpose";
+  const invocation: AgentInvocation = {
     modelName: "gpt-5.6 terra",
     thinking: "medium",
     runInBackground: true,
-  });
+  };
+  record.invocation = invocation;
 
   const { rendered } = makeViewer(session, record);
   const output = rendered();
@@ -217,8 +203,8 @@ test("append-mode roles omit prompt-mode labels while keeping invocation tags", 
   assert.match(output, /gpt-5\.6 terra · thinking: medium · background/);
 });
 
-test("user and assistant messages render as styled transcript, not raw labels", () => {
-  const { session } = makeSession([
+test("user and assistant messages render as styled transcript, not raw labels", async (t) => {
+  const { session } = await makeSession(t, [
     makeUserMessage("Explain **why** the build failed."),
     makeAssistantMessage([{ type: "text", text: "It failed because tsc errored." }]),
   ]);
@@ -233,8 +219,8 @@ test("user and assistant messages render as styled transcript, not raw labels", 
   viewer.dispose();
 });
 
-test("agent-message envelopes render with a sender header and no raw markup", () => {
-  const { session } = makeSession([
+test("agent-message envelopes render with a sender header and no raw markup", async (t) => {
+  const { session } = await makeSession(t, [
     makeUserMessage(formatAgentMessage("planner", "Check the second branch.", "TASK")),
   ]);
   const { viewer, rendered } = makeViewer(session);
@@ -245,8 +231,8 @@ test("agent-message envelopes render with a sender header and no raw markup", ()
   viewer.dispose();
 });
 
-test("assistant text renders as markdown: headings lose their # markers", () => {
-  const { session } = makeSession([
+test("assistant text renders as markdown: headings lose their # markers", async (t) => {
+  const { session } = await makeSession(t, [
     makeAssistantMessage([{ type: "text", text: "## Findings\n\nThe answer is **42**." }]),
   ]);
   const { viewer, rendered } = makeViewer(session);
@@ -257,8 +243,8 @@ test("assistant text renders as markdown: headings lose their # markers", () => 
   viewer.dispose();
 });
 
-test("tool calls and their results render through ToolExecutionComponent", () => {
-  const { session } = makeSession([
+test("tool calls and their results render through ToolExecutionComponent", async (t) => {
+  const { session } = await makeSession(t, [
     makeUserMessage("Read workflow.ts"),
     makeAssistantMessage(
       [
@@ -278,8 +264,8 @@ test("tool calls and their results render through ToolExecutionComponent", () =>
   viewer.dispose();
 });
 
-test("bash executions render as transcript bash blocks", () => {
-  const { session } = makeSession([
+test("bash executions render as transcript bash blocks", async (t) => {
+  const { session } = await makeSession(t, [
     {
       role: "bashExecution",
       command: "git status --short",
@@ -287,6 +273,7 @@ test("bash executions render as transcript bash blocks", () => {
       exitCode: 0,
       cancelled: false,
       truncated: false,
+      timestamp: Date.now(),
     },
   ]);
   const { viewer, rendered } = makeViewer(session);
@@ -296,19 +283,23 @@ test("bash executions render as transcript bash blocks", () => {
   viewer.dispose();
 });
 
-test("opening mid-response includes the agent's uncommitted streaming snapshot", () => {
-  const { session } = makeSession([]);
+test("opening mid-response includes the agent's uncommitted streaming snapshot", async (t) => {
+  const { session } = await makeSession(t, []);
   const tail = makeAssistantMessage([{ type: "text", text: "Already streaming" }]);
-  Object.defineProperty(session, "agent", { value: { state: { streamingMessage: tail } } });
+  Object.defineProperty(session.agent.state, "streamingMessage", {
+    value: tail,
+    configurable: true,
+    writable: true,
+  });
   const { viewer, rendered } = makeViewer(session, makeRecord(session, "running"));
   assert.match(rendered(), /Already streaming/);
   assert.equal(session.messages.length, 0);
   viewer.dispose();
 });
 
-test("live assistant deltas render before commit and finalize exactly once", async () => {
+test("live assistant deltas render before commit and finalize exactly once", async (t) => {
   const messages = [makeUserMessage("Work on it.")];
-  const { session, fire } = makeSession(messages);
+  const { session, fire } = await makeSession(t, messages);
   const { viewer, rendered } = makeViewer(session, makeRecord(session, "running"));
   const start = makeAssistantMessage([{ type: "text", text: "Starting" }]);
   fire({ type: "message_start", message: start });
@@ -339,7 +330,7 @@ test("live assistant deltas render before commit and finalize exactly once", asy
   viewer.dispose();
 });
 
-test("tool partial output is routed by call ID before the committed result", () => {
+test("tool partial output is routed by call ID before the committed result", async (t) => {
   const assistant = makeAssistantMessage(
     [
       { type: "toolCall", id: "call-live", name: "stream_output", arguments: { path: "live.ts" } },
@@ -352,7 +343,7 @@ test("tool partial output is routed by call ID before the committed result", () 
     ],
     "toolUse",
   );
-  const { session, fire } = makeSession([]);
+  const { session, fire } = await makeSession(t, []);
   const { viewer, rendered } = makeViewer(session, makeRecord(session, "running"));
   fire({ type: "message_start", message: makeAssistantMessage([]) });
   rendered();
@@ -387,8 +378,8 @@ test("tool partial output is routed by call ID before the committed result", () 
   viewer.dispose();
 });
 
-test("closed viewers ignore assistant and tool events", () => {
-  const { session, fire } = makeSession([]);
+test("closed viewers ignore assistant and tool events", async (t) => {
+  const { session, fire } = await makeSession(t, []);
   let requests = 0;
   const tui = makeTui();
   tui.requestRender = () => {
@@ -419,17 +410,17 @@ test("closed viewers ignore assistant and tool events", () => {
   viewer.dispose();
 });
 
-test("settling flushes the throttled tail into its final render immediately", () => {
-  const messages: unknown[] = [makeUserMessage("Work on it.")];
+test("settling flushes the throttled tail into its final render immediately", async (t) => {
+  const messages: AgentSession["messages"] = [makeUserMessage("Work on it.")];
   const tail = makeAssistantMessage([{ type: "text", text: "Half" }]);
-  const { session, fire } = makeSession(messages);
+  const { session, fire } = await makeSession(t, messages);
   const record = makeRecord(session, "running");
   const { viewer, rendered } = makeViewer(session, record);
   fire({ type: "message_start", message: tail });
   assert.ok(rendered().includes("Half"));
 
   tail.content = [{ type: "text", text: "Half — the full answer." }];
-  messages.push(tail);
+  session.messages.push(tail);
   fire({ type: "message_end", message: tail });
   record.status = "completed";
   record.completedAt = Date.now();
@@ -439,8 +430,8 @@ test("settling flushes the throttled tail into its final render immediately", ()
   viewer.dispose();
 });
 
-test("a settled transcript catches tool results that landed before viewing", () => {
-  const { session } = makeSession([
+test("a settled transcript catches tool results that landed before viewing", async (t) => {
+  const { session } = await makeSession(t, [
     makeAssistantMessage(
       [{ type: "toolCall", id: "call-9", name: "grep", arguments: { pattern: "needle" } }],
       "toolUse",
@@ -452,12 +443,12 @@ test("a settled transcript catches tool results that landed before viewing", () 
   viewer.dispose();
 });
 
-test("focus profile renders the frameless main-transcript look", () => {
-  const session_msgs: unknown[] = [
+test("focus profile renders the frameless main-transcript look", async (t) => {
+  const session_msgs: AgentSession["messages"] = [
     makeUserMessage("Focused question"),
     makeAssistantMessage([{ type: "text", text: "Focused **answer** with detail." }]),
   ];
-  const { session } = makeSession(session_msgs);
+  const { session } = await makeSession(t, session_msgs);
   const viewer = new ConversationViewer(
     makeTui(),
     session,
@@ -483,8 +474,8 @@ test("focus profile renders the frameless main-transcript look", () => {
   viewer.dispose();
 });
 
-test("focused pending messages render only their first terminal line", () => {
-  const { session } = makeSession([]);
+test("focused pending messages render only their first terminal line", async (t) => {
+  const { session } = await makeSession(t, []);
   Object.assign(session, {
     getSteeringMessages: () => ["steer first\nsteer hidden"],
     getFollowUpMessages: () => ["follow first\nfollow hidden"],
@@ -510,13 +501,13 @@ test("focused pending messages render only their first terminal line", () => {
   viewer.dispose();
 });
 
-test("viewer expansion applies to existing and newly arriving tool and bash rows", () => {
+test("viewer expansion applies to existing and newly arriving tool and bash rows", async (t) => {
   const longOutput = (prefix: string) =>
     Array.from(
       { length: 30 },
       (_, index) => `${prefix}-${String(index + 1).padStart(2, "0")}`,
     ).join("\n");
-  const messages: unknown[] = [
+  const messages: AgentSession["messages"] = [
     makeAssistantMessage(
       [{ type: "toolCall", id: "initial-tool", name: "read", arguments: { path: "file.ts" } }],
       "toolUse",
@@ -529,9 +520,10 @@ test("viewer expansion applies to existing and newly arriving tool and bash rows
       exitCode: 0,
       cancelled: false,
       truncated: false,
+      timestamp: Date.now(),
     },
   ];
-  const { session, fire } = makeSession(messages);
+  const { session, fire } = await makeSession(t, messages);
   const viewer = new ConversationViewer(
     makeTui(),
     session,
@@ -558,7 +550,7 @@ test("viewer expansion applies to existing and newly arriving tool and bash rows
   assert.match(rendered(), /initial-tool-30/);
   assert.match(rendered(), /initial-bash-01/);
 
-  messages.push(
+  session.messages.push(
     makeAssistantMessage(
       [{ type: "toolCall", id: "new-tool", name: "read", arguments: { path: "new.ts" } }],
       "toolUse",
@@ -571,6 +563,7 @@ test("viewer expansion applies to existing and newly arriving tool and bash rows
       exitCode: 0,
       cancelled: false,
       truncated: false,
+      timestamp: Date.now(),
     },
   );
   fire();
@@ -695,10 +688,11 @@ test("focused tool renderers resolve historical tools and override registered an
         label: "Registered renderer",
         description: "Renderer regression fixture.",
         parameters: hostParams(obj({}, { open: true })),
-        execute: async () => ({
-          content: [{ type: "text", text: "Unused execution." }],
-          details: undefined,
-        }),
+        execute: () =>
+          promiseFrom(() => ({
+            content: [{ type: "text", text: "Unused execution." }],
+            details: undefined,
+          })),
         renderCall: () => new Text("BASE REGISTERED CALL", 0, 0),
         renderResult: () => new Text("BASE REGISTERED RESULT", 0, 0),
       });
@@ -756,7 +750,7 @@ test("focused tool renderers resolve historical tools and override registered an
   }
 });
 
-test("settled tools keep their result render cache across live deltas", async () => {
+test("settled tools keep their result render cache across live deltas", async (t) => {
   let resultRenders = 0;
   const fixture = await createSdkFixture(undefined, [
     (pi) => {
@@ -777,7 +771,7 @@ test("settled tools keep their result render cache across live deltas", async ()
     [{ type: "toolCall", id: "cached-call", name: "cached-tool", arguments: {} }],
     "toolUse",
   );
-  const { session, fire } = makeSession([
+  const { session, fire } = await makeSession(t, [
     assistant,
     { ...makeToolResult("cached-call", "done"), toolName: "cached-tool" },
   ]);
@@ -808,8 +802,8 @@ test("settled tools keep their result render cache across live deltas", async ()
   }
 });
 
-test("invalidate drops the caches and re-renders identically", () => {
-  const { session } = makeSession([
+test("invalidate drops the caches and re-renders identically", async (t) => {
+  const { session } = await makeSession(t, [
     makeUserMessage("Hello **there**."),
     makeAssistantMessage([{ type: "text", text: "General **Kenobi**." }]),
   ]);
@@ -821,7 +815,7 @@ test("invalidate drops the caches and re-renders identically", () => {
   viewer.dispose();
 });
 
-test("/btw viewers hide inherited main-session history in overlay and focus", () => {
+test("/btw viewers hide inherited main-session history in overlay and focus", async (t) => {
   const forkedAt = Date.now();
   const inheritedUser: UserMessage = {
     role: "user",
@@ -833,7 +827,7 @@ test("/btw viewers hide inherited main-session history in overlay and focus", ()
     timestamp: forkedAt - 4000,
   };
   const inheritedSummary = {
-    role: "compactionSummary",
+    role: "compactionSummary" as const,
     summary: "Inherited compaction summary",
     tokensBefore: 42,
     timestamp: forkedAt - 3000,
@@ -843,7 +837,7 @@ test("/btw viewers hide inherited main-session history in overlay and focus", ()
     ...makeAssistantMessage([{ type: "text", text: "Side answer" }]),
     timestamp: forkedAt + 1000,
   };
-  const { session } = makeSession([
+  const { session } = await makeSession(t, [
     inheritedSummary,
     inheritedUser,
     inheritedAnswer,
@@ -879,8 +873,8 @@ test("/btw viewers hide inherited main-session history in overlay and focus", ()
   ordinary.viewer.dispose();
 });
 
-test("the reply composer accepts multiline input and sends it on Enter", () => {
-  const { session } = makeSession([makeUserMessage("q")]);
+test("the reply composer accepts multiline input and sends it on Enter", async (t) => {
+  const { session } = await makeSession(t, [makeUserMessage("q")]);
   const sent: string[] = [];
   const viewer = new ConversationViewer(
     makeTui(),
@@ -922,4 +916,91 @@ test("the reply composer accepts multiline input and sends it on Enter", () => {
   assert.deepEqual(sent, ["first line\nsecond line"], "Esc cancels without sending");
   assert.doesNotMatch(rendered(), /discard me/);
   viewer.dispose();
+});
+
+function footerScroll(viewer: ConversationViewer): string {
+  const rows = viewer.render(120).map(stripTerminalSequences);
+  const footer = rows.find((line) => / lines · \d+%/.test(line)) ?? "";
+  return /\d+ lines · \d+%/.exec(footer)?.[0] ?? "";
+}
+
+function longTranscript(count: number): AgentSession["messages"] {
+  return Array.from({ length: count }, (_, index) => makeUserMessage(`message ${index}`));
+}
+
+test("viewer scroll keys move the viewport and re-arm auto-scroll at the bottom", async (t) => {
+  const { session } = await makeSession(t, longTranscript(60));
+  const { viewer } = makeViewer(session);
+  const positions = [footerScroll(viewer)];
+  for (const key of ["\x1b[H", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[5~", "\x1b[F"]) {
+    viewer.handleInput(key);
+    positions.push(footerScroll(viewer));
+  }
+  assert.deepEqual(positions, [
+    "239 lines · 100%",
+    "239 lines · 9%",
+    "239 lines · 10%",
+    "239 lines · 19%",
+    "239 lines · 18%",
+    "239 lines · 9%",
+    "239 lines · 100%",
+  ]);
+  viewer.dispose();
+});
+
+test("viewer x arms stop, a second x stops, and any other key disarms", async (t) => {
+  const { session } = await makeSession(t, [makeUserMessage("q")]);
+  let stops = 0;
+  const viewer = new ConversationViewer(
+    makeTui(),
+    session,
+    makeRecord(session, "running"),
+    undefined,
+    theme,
+    () => {},
+    () => {
+      stops++;
+    },
+  );
+  const rendered = () => viewer.render(120).map(stripTerminalSequences).join("\n");
+  assert.match(rendered(), /x stop/);
+  viewer.handleInput("x");
+  assert.match(rendered(), /x again to STOP/);
+  viewer.handleInput("\x1b[A");
+  assert.doesNotMatch(rendered(), /x again to STOP/, "another key disarms the stop");
+  viewer.handleInput("x");
+  viewer.handleInput("x");
+  assert.equal(stops, 1);
+  assert.doesNotMatch(rendered(), /x again to STOP/);
+  viewer.dispose();
+});
+
+test("viewer f hands off to focus and q closes", async (t) => {
+  const { session } = await makeSession(t, [makeUserMessage("q")]);
+  const events: string[] = [];
+  const record = makeRecord(session);
+  const focusable = new ConversationViewer(
+    makeTui(),
+    session,
+    record,
+    undefined,
+    theme,
+    () => events.push("done"),
+    undefined,
+    undefined,
+    undefined,
+    { onFocus: () => events.push("focus") },
+  );
+  focusable.handleInput("f");
+  assert.deepEqual(events, ["done", "focus"]);
+  focusable.dispose();
+
+  const closing = new ConversationViewer(makeTui(), session, record, undefined, theme, () =>
+    events.push("closed"),
+  );
+  closing.handleInput("f");
+  assert.deepEqual(events, ["done", "focus"], "f does nothing without a focus handler");
+  closing.handleInput("q");
+  assert.deepEqual(events, ["done", "focus", "closed"]);
+  closing.dispose();
 });

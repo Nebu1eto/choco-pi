@@ -1,7 +1,8 @@
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { Usage } from "@earendil-works/pi-ai";
-import { isJsonRecord, type JsonRecord } from "@choco-pi/shared/runtime-values";
+import { isRuntimeRecord, type RuntimeRecord } from "@choco-pi/shared/runtime-values";
 import { extractText } from "../context.ts";
+import { nonEmptyText } from "../non-empty-text.ts";
 import type { ModelUsage } from "../usage.ts";
 import { type HostValue, isFiniteNumber, isString } from "../value-guards.ts";
 
@@ -42,8 +43,8 @@ function hostCount(value: HostValue): number {
   return hostNumber(value) ?? 0;
 }
 
-function hostUsage(usage: JsonRecord): Usage {
-  const cost: JsonRecord = isJsonRecord(usage.cost) ? usage.cost : {};
+function hostUsage(usage: RuntimeRecord): Usage {
+  const cost: RuntimeRecord = isRuntimeRecord(usage.cost) ? usage.cost : {};
   return {
     input: hostCount(usage.input),
     output: hostCount(usage.output),
@@ -63,7 +64,7 @@ function hostUsage(usage: JsonRecord): Usage {
 
 export function assistantUsage(message: HostAssistantTrace): AssistantUsage | undefined {
   const usage = message.usage;
-  if (!isJsonRecord(usage)) return undefined;
+  if (!isRuntimeRecord(usage)) return undefined;
   const counts = {
     input: hostCount(usage.input),
     output: hostCount(usage.output),
@@ -107,7 +108,7 @@ export function finalTurnError(session: AgentSession, startIndex = 0): string | 
     const msg = session.messages[i];
     if (msg.role !== "assistant") continue;
     if (msg.stopReason === "error") {
-      return assistantErrorMessage(msg) || "provider error with no output";
+      return nonEmptyText(assistantErrorMessage(msg)) ?? "provider error with no output";
     }
     if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
       return "run hit the output token limit before producing any text";

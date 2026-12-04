@@ -6,8 +6,8 @@ import {
   type EventBus,
   type Extension,
   type ExtensionRuntime,
-  type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
+import { compile, obj, opt, str } from "@earendil-works/pi-schema";
 
 import goalExtension from "../src/index.ts";
 import {
@@ -18,15 +18,9 @@ import {
   STOP_CONTROL_REPORT_CHANNEL,
   STOP_CONTROL_REVOKE_CHANNEL,
 } from "@choco-pi/shared/stop-control";
+import { createHostFixtures } from "./helpers/host-fixtures.ts";
 
 const ROOT = "root-session";
-
-type RuntimeValue = {} | null | undefined;
-
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
 
 interface Report {
   requestId?: string;
@@ -34,6 +28,13 @@ interface Report {
   phase?: string;
   detail?: string;
 }
+
+const isReport = compile(
+  obj(
+    { requestId: opt(str()), participant: opt(str()), phase: opt(str()), detail: opt(str()) },
+    { open: true },
+  ),
+).check;
 
 async function until(accept: () => boolean, timeoutMs = 3_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -87,19 +88,26 @@ async function activate() {
   runtime.appendEntry = () => {};
   const reports: Report[] = [];
   bus.on(STOP_CONTROL_REPORT_CHANNEL, (data) => {
-    reports.push(JSON.parse(JSON.stringify(data)));
+    const report: unknown = JSON.parse(JSON.stringify(data));
+    assert.ok(isReport(report));
+    reports.push(report);
   });
-  const ctx = {
+  const host = createHostFixtures(cwd);
+  const ctx = host.makeToolContext({
     cwd,
     hasUI: false,
     mode: "json",
-    ui: { setStatus: () => {} },
-    sessionManager: { getSessionId: () => ROOT, getBranch: () => [], getEntries: () => [] },
+    ui: host.makeUi({ setStatus: () => {} }),
+    sessionManager: host.makeSessionManager({
+      getSessionId: () => ROOT,
+      getBranch: () => [],
+      getEntries: () => [],
+    }),
     isIdle: () => true,
     hasPendingMessages: () => false,
     getContextUsage: () => undefined,
-  };
-  const toolContext = hostFixture<ExtensionToolContext>(ctx);
+  });
+  const toolContext = ctx;
   const fire = async (name: string, event: LifecycleEvent): Promise<void> => {
     for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
   };

@@ -4,6 +4,27 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 
 import type { AgentBrowserExecutableFingerprint } from "./compatibility-contract.ts";
 
+async function fingerprintExecutableFile(
+  executablePath: string,
+  platform: NodeJS.Platform,
+): Promise<AgentBrowserExecutableFingerprint | undefined> {
+  try {
+    await access(executablePath, fsConstants.X_OK);
+    const canonicalPath = await realpath(executablePath);
+    const metadata = await stat(canonicalPath);
+    if (!metadata.isFile()) return undefined;
+    return {
+      executablePath,
+      realPath: canonicalPath,
+      size: metadata.size,
+      modifiedAtMs: metadata.mtimeMs,
+      platform,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function resolveAgentBrowserExecutable(options: {
   cwd: string;
   path?: string;
@@ -19,20 +40,11 @@ export async function resolveAgentBrowserExecutable(options: {
     if (!pathEntry) continue;
     const directory = isAbsolute(pathEntry) ? pathEntry : resolve(options.cwd, pathEntry);
     for (const extension of extensions) {
-      const executablePath = resolve(directory, `agent-browser${extension}`);
-      try {
-        await access(executablePath, fsConstants.X_OK);
-        const canonicalPath = await realpath(executablePath);
-        const metadata = await stat(canonicalPath);
-        if (!metadata.isFile()) continue;
-        return {
-          executablePath,
-          realPath: canonicalPath,
-          size: metadata.size,
-          modifiedAtMs: metadata.mtimeMs,
-          platform,
-        };
-      } catch {}
+      const fingerprint = await fingerprintExecutableFile(
+        resolve(directory, `agent-browser${extension}`),
+        platform,
+      );
+      if (fingerprint) return fingerprint;
     }
   }
   return undefined;

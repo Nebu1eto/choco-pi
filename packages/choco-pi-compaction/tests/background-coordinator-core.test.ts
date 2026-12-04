@@ -91,40 +91,23 @@ const isDraftIdentity = compile(
   obj({ candidateId: str(), prefixFingerprint: str() }, { open: true }),
 ).check;
 
-function fixture(
-  options: {
-    controlled?: boolean;
-    clock?: Clock;
-    useCanonicalSnapshot?: boolean;
-    generation?: number;
-    ownerKey?: string;
-    staleError?: Error;
-    settings?: Partial<BackgroundCompactionSettings>;
-    delivered?: Map<string, Set<string>>;
-  } = {},
-) {
-  const clock = options.clock ?? new Clock();
-  const backend = new FakeBackend({ controlled: options.controlled });
-  const sink = fakeAppendRecordSink();
-  const history = seededToolPairs(1, 1);
-  const state: FixtureState = {
-    entries: structuredClone(history),
-    branchKey: "branch-a",
-    scope: { provider: "fixture", model: "fixture" },
-    ownerCurrent: true,
-    latest: null,
-    calls: 0,
-    anchors: 0,
-    proposals: [],
-    committed: undefined,
-  };
+interface FixtureOptions {
+  controlled?: boolean;
+  clock?: Clock;
+  useCanonicalSnapshot?: boolean;
+  generation?: number;
+  ownerKey?: string;
+  staleError?: Error;
+  settings?: Partial<BackgroundCompactionSettings>;
+  delivered?: Map<string, Set<string>>;
+}
+
+function fixturePort(state: FixtureState, anchorGate: AnchorGate): CoordinatorPort {
   const access = () => {
     assert.equal(state.ownerCurrent, true, "port touched after owner invalidation");
     state.calls++;
   };
-  const anchorGate: AnchorGate = {};
-  const persistenceGate: PersistenceGate = {};
-  const port: CoordinatorPort = {
+  return {
     getBranch() {
       access();
       return state.entries;
@@ -165,6 +148,85 @@ function fixture(
       return state.committed;
     },
   };
+}
+
+type FreezeOutcome = ReturnType<Parameters<typeof createCoordinator>[0]["freezeSnapshot"]>;
+
+function fixtureSnapshot(
+  context: SnapshotContext,
+  useCanonicalSnapshot: boolean | undefined,
+): FreezeOutcome {
+  if (useCanonicalSnapshot) {
+    const selected = freezeSnapshot(context.entries, {
+      ownerKey: context.ownerKey,
+      ownerGeneration: context.ownerGeneration,
+      providerScope: context.providerScope,
+      capturedAt: context.capturedAt,
+      keepRecentTokens: 0,
+    });
+    return isSnapshotRefusal(selected) ? { refused: true, detail: selected.detail } : selected;
+  }
+  return buildSnapshot({
+    entries: context.entries,
+    cutEntryId: context.entries.at(-1)?.id ?? "missing",
+    tokenEstimate: 1000,
+    prefixFingerprint: fingerprintEntries(context.entries),
+  });
+}
+
+function appendSuffixEntry(state: FixtureState, id: string): void {
+  state.entries.push({
+    type: "message",
+    id,
+    parentId: state.entries.at(-1)?.id ?? null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message: { role: "user", content: id, timestamp: 1 },
+  });
+}
+
+function commitLatestProposal(state: FixtureState): void {
+  const draft = state.proposals.at(-1);
+  assert.ok(draft);
+  const details: unknown = draft.details;
+  assert.ok(isDraftIdentity(details));
+  const id = "host-assigned-entry";
+  state.committed = {
+    id,
+    candidateId: details.candidateId,
+    fingerprint: details.prefixFingerprint,
+  };
+  state.entries.push({
+    type: "compaction",
+    id,
+    parentId: state.entries.at(-1)?.id ?? null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    summary: draft.summary,
+    firstKeptEntryId: draft.firstKeptEntryId ?? id,
+    tokensBefore: 1000,
+    details,
+  });
+  state.latest = { id, version: 1 };
+}
+
+function fixture(options: FixtureOptions = {}) {
+  const clock = options.clock ?? new Clock();
+  const backend = new FakeBackend({ controlled: options.controlled });
+  const sink = fakeAppendRecordSink();
+  const history = seededToolPairs(1, 1);
+  const state: FixtureState = {
+    entries: structuredClone(history),
+    branchKey: "branch-a",
+    scope: { provider: "fixture", model: "fixture" },
+    ownerCurrent: true,
+    latest: null,
+    calls: 0,
+    anchors: 0,
+    proposals: [],
+    committed: undefined,
+  };
+  const anchorGate: AnchorGate = {};
+  const persistenceGate: PersistenceGate = {};
+  const port = fixturePort(state, anchorGate);
   let next = 0;
   const snapshots: SnapshotContext[] = [];
   const coordinator = createCoordinator({
@@ -194,56 +256,9 @@ function fixture(
     createCandidateId: () => `candidate-${++next}`,
     freezeSnapshot(context) {
       snapshots.push(context);
-      if (options.useCanonicalSnapshot) {
-        const selected = freezeSnapshot(context.entries, {
-          ownerKey: context.ownerKey,
-          ownerGeneration: context.ownerGeneration,
-          providerScope: context.providerScope,
-          capturedAt: context.capturedAt,
-          keepRecentTokens: 0,
-        });
-        return isSnapshotRefusal(selected) ? { refused: true, detail: selected.detail } : selected;
-      }
-      return buildSnapshot({
-        entries: context.entries,
-        cutEntryId: context.entries.at(-1)?.id ?? "missing",
-        tokenEstimate: 1000,
-        prefixFingerprint: fingerprintEntries(context.entries),
-      });
+      return fixtureSnapshot(context, options.useCanonicalSnapshot);
     },
   });
-  function appendSuffix(id = "suffix-1"): void {
-    state.entries.push({
-      type: "message",
-      id,
-      parentId: state.entries.at(-1)?.id ?? null,
-      timestamp: "2026-01-01T00:00:00.000Z",
-      message: { role: "user", content: id, timestamp: 1 },
-    });
-  }
-  function commit(): void {
-    const draft = state.proposals.at(-1);
-    assert.ok(draft);
-    const details: unknown = draft.details;
-    assert.ok(isDraftIdentity(details));
-    const id = "host-assigned-entry";
-    state.committed = {
-      id,
-      candidateId: details.candidateId,
-      fingerprint: details.prefixFingerprint,
-    };
-    state.entries.push({
-      type: "compaction",
-      id,
-      parentId: state.entries.at(-1)?.id ?? null,
-      timestamp: "2026-01-01T00:00:00.000Z",
-      summary: draft.summary,
-      firstKeptEntryId: draft.firstKeptEntryId ?? id,
-      tokensBefore: 1000,
-      details,
-    });
-    state.latest = { id, version: 1 };
-  }
   return {
     coordinator,
     backend,
@@ -255,8 +270,12 @@ function fixture(
     port,
     anchorGate,
     persistenceGate,
-    appendSuffix,
-    commit,
+    appendSuffix: (id = "suffix-1") => {
+      appendSuffixEntry(state, id);
+    },
+    commit: () => {
+      commitLatestProposal(state);
+    },
   };
 }
 
@@ -289,7 +308,9 @@ function assertTransitionEdge(state: CandidateState, next: CandidateState): void
     assert.equal(machine.state, next);
     return;
   }
-  assert.throws(() => machine.transition(next), /Illegal compaction transition/);
+  assert.throws(() => {
+    machine.transition(next);
+  }, /Illegal compaction transition/);
   assert.equal(machine.state, state);
 }
 
@@ -579,10 +600,10 @@ test("departed owners' delivery ledgers are bounded while the newest survive for
 test("participants finish before snapshot selection; appended entries belong exactly once to the prefix", async () => {
   const f = fixture();
   const participant = new FakeParticipant(["participant-entry"]);
-  participant.beforeSnapshot = async (context) => {
+  participant.beforeSnapshot = (context) => {
     participant.calls.push(context);
     f.appendSuffix("participant-entry");
-    return { appendedEntryIds: ["participant-entry"] };
+    return Promise.resolve({ appendedEntryIds: ["participant-entry"] });
   };
   f.coordinator.registerParticipant(participant);
   await ready(f);
@@ -879,9 +900,13 @@ test("an in-process reload sharing the delivery ledger does not redeliver the co
 
 test("unexpected thrown undefined is not mistaken for successful background settlement", async () => {
   const f = fixture();
+  const thrownUndefined: unknown = undefined;
   f.coordinator.registerParticipant({
     id: "throw-undefined",
-    beforeSnapshot: () => Promise.reject(undefined),
+    beforeSnapshot: () =>
+      new Promise(() => {
+        throw thrownUndefined;
+      }),
   });
   void f.coordinator.requestPreparation();
   await flush();
@@ -899,7 +924,7 @@ test("unexpected thrown undefined is not mistaken for successful background sett
 
 test("synchronous invalidation in a port read stops the next port read", async () => {
   const f = fixture();
-  const original = f.port.getBranch;
+  const original = f.port.getBranch.bind(f.port);
   f.port.getBranch = () => {
     const entries = original();
     f.state.ownerCurrent = false;

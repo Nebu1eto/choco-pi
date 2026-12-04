@@ -1,6 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  BeforeAgentStartEvent,
+  BeforeAgentStartEventResult,
+  ExtensionAPI,
+  ExtensionContext,
+  ToolCallEvent,
+  ToolCallEventResult,
+} from "@earendil-works/pi-coding-agent";
 import {
   isDirectAgentBrowserBashAllowed,
   isHarmlessAgentBrowserInspectionCommand,
@@ -44,6 +51,7 @@ import {
   syncElectronCleanupManagedSessions,
 } from "./managed-resources.ts";
 import {
+  captureSessionBranch,
   recoverScriptSessionLeasesWithinQueue,
   registerWebSearchToolIfAvailable,
   restoreBranchBackedState,
@@ -51,194 +59,266 @@ import {
   type ExtensionRuntimeState,
 } from "./state.ts";
 
+async function handleSessionStart(
+  state: ExtensionRuntimeState,
+  ctx: ExtensionContext,
+): Promise<void> {
+  state.branchRestoreGeneration += 1;
+  const restoreGeneration = state.branchRestoreGeneration;
+  const snapshot = captureSessionBranch(ctx);
+  const restored = restoreBranchBackedState(state, snapshot, { resetRuntimeOwnership: true });
+  state.electronChildProcesses = new Map<string, ChildProcess>();
+  registerWebSearchToolIfAvailable(
+    state,
+    loadAgentBrowserConfigSync({
+      cwd: snapshot.cwd,
+      includeProjectConfig: shouldIncludeProjectConfig(ctx),
+    }),
+  );
+  await state.artifactExecutionQueue.run(() =>
+    state.managedSessionExecutionQueue.run(() =>
+      restoreGeneration === state.branchRestoreGeneration
+        ? recoverScriptSessionLeasesWithinQueue(
+            state,
+            restored.branch,
+            restored.cwd,
+            () => restoreGeneration === state.branchRestoreGeneration,
+          )
+        : Promise.resolve(),
+    ),
+  );
+}
+
+async function handleSessionTree(
+  state: ExtensionRuntimeState,
+  ctx: ExtensionContext,
+): Promise<void> {
+  state.branchRestoreGeneration += 1;
+  const restoreGeneration = state.branchRestoreGeneration;
+  const snapshot = captureSessionBranch(ctx);
+  for (const controller of state.activeScriptControllers) controller.abort();
+  await runBranchRestoreForGeneration({
+    artifactQueue: state.artifactExecutionQueue,
+    generation: restoreGeneration,
+    isCurrent: (generation) => generation === state.branchRestoreGeneration,
+    managedSessionQueue: state.managedSessionExecutionQueue,
+    recover: (restored, isCurrent) =>
+      recoverScriptSessionLeasesWithinQueue(state, restored.branch, restored.cwd, isCurrent),
+    restore: () => restoreBranchBackedState(state, snapshot, { resetRuntimeOwnership: false }),
+    waitForActiveScripts: async () => {
+      await Promise.allSettled(Array.from(state.activeScriptExecutions));
+    },
+  });
+}
+
+interface ShutdownScope {
+  readonly cwd: string;
+  readonly ownsLiveActivation: () => boolean;
+  readonly quitting: boolean;
+}
+
+function retireOwnerRecordingSession(
+  state: ExtensionRuntimeState,
+  scope: ShutdownScope,
+): (owner: { namespace?: string; sessionName: string }) => void {
+  return (owner) => {
+    if (scope.ownsLiveActivation())
+      retireRecordingSession(state, owner.sessionName, owner.namespace);
+  };
+}
+
+async function closeShutdownManagedSessions(
+  state: ExtensionRuntimeState,
+  scope: ShutdownScope,
+): Promise<void> {
+  if (scope.quitting) {
+    await closeOwnedManagedSessions(
+      state.ownedManagedSessions,
+      state.managedSessionRestoreState,
+      state.implicitSessionCloseTimeoutMs,
+      state.attachedSessionKeys,
+      retireOwnerRecordingSession(state, scope),
+    );
+    return;
+  }
+  await closeOwnedManagedSessionsExcept(
+    state.ownedManagedSessions,
+    state.managedSessionRestoreState,
+    state.managedSessionActive ? state.managedSessionName : undefined,
+    state.implicitSessionCloseTimeoutMs,
+    state.attachedSessionKeys,
+    state.managedSessionActive ? state.managedSessionNamespace : undefined,
+    retireOwnerRecordingSession(state, scope),
+  );
+}
+
+async function cleanupShutdownResources(
+  state: ExtensionRuntimeState,
+  scope: ShutdownScope,
+): Promise<string[]> {
+  const { quitting } = scope;
+  const activeProfileDirs = quitting
+    ? []
+    : getActiveElectronRecords(state.electronLaunchRecords).map((record) => record.userDataDir);
+  const electronRecordsToCleanup = quitting
+    ? state.ownedElectronLaunchRecords
+    : getOffBranchOwnedElectronLaunchRecords(
+        state.ownedElectronLaunchRecords,
+        state.electronLaunchRecords,
+      );
+  const electronCleanupResults = await cleanupActiveElectronHostLaunches({
+    attachedSessionKeys: state.attachedSessionKeys,
+    cwd: scope.cwd,
+    electronChildProcesses: state.electronChildProcesses,
+    electronLaunchRecords: electronRecordsToCleanup,
+    managedSessionRestoreState: state.managedSessionRestoreState,
+    ownedManagedSessions: state.ownedManagedSessions,
+    timeoutMs: state.implicitSessionCloseTimeoutMs,
+  });
+  const preservedElectronProfileDirs = [
+    ...new Set([
+      ...activeProfileDirs,
+      ...getCleanupResultsPreservedUserDataDirs(electronCleanupResults),
+    ]),
+  ];
+  syncElectronCleanupManagedSessions(state.ownedManagedSessions, electronCleanupResults);
+  const retireOwner = retireOwnerRecordingSession(state, scope);
+  for (const identity of getCleanupResultsClosedManagedSessionIdentities(electronCleanupResults))
+    retireOwner(identity);
+  await closeShutdownManagedSessions(state, scope);
+  return preservedElectronProfileDirs;
+}
+
+function persistRecordingReservations(pi: ExtensionAPI, state: ExtensionRuntimeState): void {
+  for (const reservation of state.recordingSessionTombstonesToPersist.values()) {
+    try {
+      appendRecordingReservationTransition(pi, { reservation, state: "closed" });
+    } catch {}
+  }
+  for (const reservation of state.activeRecordingReservations.values()) {
+    try {
+      appendRecordingReservationTransition(pi, { reservation, state: "active" });
+    } catch {}
+  }
+}
+
+function resetSessionScopedState(state: ExtensionRuntimeState): void {
+  state.managedSessionActive = false;
+  state.managedSessionCompatibilityWorkaround = undefined;
+  state.managedSessionHeadedAutosaveDisabled = false;
+  state.managedSessionHeadedAutosaveInterval = undefined;
+  state.managedSessionNamespace = undefined;
+  state.sessionPageState.reset();
+  state.traceOwners = new Map<string, TraceOwner>();
+  state.artifactManifest = undefined;
+  state.activeRecordingReservations = new Map<string, ActiveRecordingReservation>();
+  state.recordingSessionTombstones = new Map<string, ActiveRecordingReservation>();
+  state.recordingSessionTombstonesToPersist = new Map<string, ActiveRecordingReservation>();
+  state.allowedDomainsBySession = new Map<string, AllowedDomainsPolicy>();
+  state.attachedSessionKeys = new Set<string>();
+  state.networkRoutesBySession = new Map<string, NetworkRouteRecord[]>();
+  state.electronLaunchRecords = new Map<string, ElectronLaunchRecord>();
+  state.ownedElectronLaunchRecords = new Map<string, ElectronLaunchRecord>();
+  state.branchOwnedElectronLaunchIds = new Set<string>();
+  state.electronChildProcesses = new Map<string, ChildProcess>();
+  state.ownedManagedSessions.clear();
+}
+
+async function handleSessionShutdown(
+  pi: ExtensionAPI,
+  state: ExtensionRuntimeState,
+  ctxCwd: string | undefined,
+  quitting: boolean,
+): Promise<void> {
+  const shutdownCwd = ctxCwd ?? state.managedSessionCwd;
+  for (const controller of state.activeScriptControllers) controller.abort();
+  await Promise.allSettled(Array.from(state.activeScriptExecutions));
+  state.branchRestoreGeneration += 1;
+  state.branchStateGeneration += 1;
+  const shutdownGeneration = state.branchRestoreGeneration;
+  const scope: ShutdownScope = {
+    cwd: shutdownCwd,
+    ownsLiveActivation: () => state.branchRestoreGeneration === shutdownGeneration,
+    quitting,
+  };
+  let preservedElectronProfileDirs: string[] = [];
+  await state.artifactExecutionQueue.run(() =>
+    state.managedSessionExecutionQueue.run(async () => {
+      preservedElectronProfileDirs = await cleanupShutdownResources(state, scope);
+    }),
+  );
+  if (scope.ownsLiveActivation()) {
+    persistRecordingReservations(pi, state);
+    resetSessionScopedState(state);
+  }
+  cleanupManagedSessionRestoreConfig();
+  await cleanupSecureTempArtifacts({ preservePaths: preservedElectronProfileDirs });
+}
+
+function buildProjectConfigGuidance(ctx: ExtensionContext): string {
+  const runtimeConfig = loadAgentBrowserConfigSync({
+    cwd: ctx.cwd,
+    includeProjectConfig: shouldIncludeProjectConfig(ctx),
+  });
+  const browserGuidance = [
+    runtimeConfig.browserExecutablePathScope === "project"
+      ? buildBrowserExecutablePathGuideline(runtimeConfig.browserExecutablePath)
+      : undefined,
+    runtimeConfig.browserDefaultProfileScope === "project"
+      ? buildBrowserDefaultProfileGuideline(runtimeConfig.browserDefaultProfile)
+      : undefined,
+  ].filter((line): line is string => hasRuntimeType(line, "string") && line.length > 0);
+  if (browserGuidance.length === 0) return "";
+  return `\n\nProject agent_browser config guidance:\n${browserGuidance.map((line) => `- ${line}`).join("\n")}`;
+}
+
+function handleBeforeAgentStart(
+  event: BeforeAgentStartEvent,
+  ctx: ExtensionContext,
+): BeforeAgentStartEventResult | undefined {
+  const prompt =
+    event.messageType === "user"
+      ? event.prompt
+      : getLatestUserPrompt(ctx.sessionManager.getBranch());
+  if (!shouldAppendBrowserSystemPrompt(prompt)) {
+    return undefined;
+  }
+  return {
+    systemPrompt: `${event.systemPrompt}\n\n${PROJECT_RULE_PROMPT}${buildProjectConfigGuidance(ctx)}`,
+  };
+}
+
+async function handleToolCall(
+  event: ToolCallEvent,
+  ctx: ExtensionContext,
+): Promise<ToolCallEventResult | undefined> {
+  const promptPolicy = buildPromptPolicy(getLatestUserPrompt(ctx.sessionManager.getBranch()));
+  if (
+    isBashToolCallEvent(event) &&
+    !promptPolicy.allowLegacyAgentBrowserBash &&
+    looksLikeDirectAgentBrowserBash(event.input.command) &&
+    !isHarmlessAgentBrowserInspectionCommand(event.input.command) &&
+    !(await isDirectAgentBrowserBashAllowed(ctx.cwd))
+  ) {
+    return {
+      block: true,
+      reason:
+        "Use the native agent_browser tool instead of bash for agent-browser in this environment.",
+    };
+  }
+  return undefined;
+}
+
 export function registerExtensionLifecycleHandlers(
   pi: ExtensionAPI,
   state: ExtensionRuntimeState,
 ): void {
-  pi.on("session_start", async (_event, ctx) => {
-    state.branchRestoreGeneration += 1;
-    const restoreGeneration = state.branchRestoreGeneration;
-    const restored = restoreBranchBackedState(state, ctx, { resetRuntimeOwnership: true });
-    state.electronChildProcesses = new Map<string, ChildProcess>();
-    registerWebSearchToolIfAvailable(
-      state,
-      loadAgentBrowserConfigSync({
-        cwd: ctx.cwd,
-        includeProjectConfig: shouldIncludeProjectConfig(ctx),
-      }),
-    );
-    await state.artifactExecutionQueue.run(() =>
-      state.managedSessionExecutionQueue.run(() =>
-        restoreGeneration === state.branchRestoreGeneration
-          ? recoverScriptSessionLeasesWithinQueue(
-              state,
-              restored.branch,
-              restored.cwd,
-              () => restoreGeneration === state.branchRestoreGeneration,
-            )
-          : Promise.resolve(),
-      ),
-    );
-  });
-
-  pi.on("session_tree", async (_event, ctx) => {
-    state.branchRestoreGeneration += 1;
-    const restoreGeneration = state.branchRestoreGeneration;
-    for (const controller of state.activeScriptControllers) controller.abort();
-    await runBranchRestoreForGeneration({
-      artifactQueue: state.artifactExecutionQueue,
-      generation: restoreGeneration,
-      isCurrent: (generation) => generation === state.branchRestoreGeneration,
-      managedSessionQueue: state.managedSessionExecutionQueue,
-      recover: (restored, isCurrent) =>
-        recoverScriptSessionLeasesWithinQueue(state, restored.branch, restored.cwd, isCurrent),
-      restore: () => restoreBranchBackedState(state, ctx, { resetRuntimeOwnership: false }),
-      waitForActiveScripts: async () => {
-        await Promise.allSettled(Array.from(state.activeScriptExecutions));
-      },
-    });
-  });
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    for (const controller of state.activeScriptControllers) controller.abort();
-    await Promise.allSettled(Array.from(state.activeScriptExecutions));
-    state.branchRestoreGeneration += 1;
-    state.branchStateGeneration += 1;
-    let preservedElectronProfileDirs: string[] = [];
-    await state.artifactExecutionQueue.run(() =>
-      state.managedSessionExecutionQueue.run(async () => {
-        const shutdownCwd = ctx?.cwd ?? state.managedSessionCwd;
-        const quitting = event?.reason === "quit";
-        preservedElectronProfileDirs = quitting
-          ? []
-          : getActiveElectronRecords(state.electronLaunchRecords).map(
-              (record) => record.userDataDir,
-            );
-        const electronRecordsToCleanup = quitting
-          ? state.ownedElectronLaunchRecords
-          : getOffBranchOwnedElectronLaunchRecords(
-              state.ownedElectronLaunchRecords,
-              state.electronLaunchRecords,
-            );
-        const electronCleanupResults = await cleanupActiveElectronHostLaunches({
-          attachedSessionKeys: state.attachedSessionKeys,
-          cwd: shutdownCwd,
-          electronChildProcesses: state.electronChildProcesses,
-          electronLaunchRecords: electronRecordsToCleanup,
-          managedSessionRestoreState: state.managedSessionRestoreState,
-          ownedManagedSessions: state.ownedManagedSessions,
-          timeoutMs: state.implicitSessionCloseTimeoutMs,
-        });
-        preservedElectronProfileDirs = [
-          ...new Set([
-            ...preservedElectronProfileDirs,
-            ...getCleanupResultsPreservedUserDataDirs(electronCleanupResults),
-          ]),
-        ];
-        syncElectronCleanupManagedSessions(state.ownedManagedSessions, electronCleanupResults);
-        for (const identity of getCleanupResultsClosedManagedSessionIdentities(
-          electronCleanupResults,
-        ))
-          retireRecordingSession(state, identity.sessionName, identity.namespace);
-        if (quitting) {
-          await closeOwnedManagedSessions(
-            state.ownedManagedSessions,
-            state.managedSessionRestoreState,
-            state.implicitSessionCloseTimeoutMs,
-            state.attachedSessionKeys,
-            (owner) => retireRecordingSession(state, owner.sessionName, owner.namespace),
-          );
-        } else {
-          await closeOwnedManagedSessionsExcept(
-            state.ownedManagedSessions,
-            state.managedSessionRestoreState,
-            state.managedSessionActive ? state.managedSessionName : undefined,
-            state.implicitSessionCloseTimeoutMs,
-            state.attachedSessionKeys,
-            state.managedSessionActive ? state.managedSessionNamespace : undefined,
-            (owner) => retireRecordingSession(state, owner.sessionName, owner.namespace),
-          );
-        }
-      }),
-    );
-    state.managedSessionActive = false;
-    state.managedSessionCompatibilityWorkaround = undefined;
-    state.managedSessionHeadedAutosaveDisabled = false;
-    state.managedSessionHeadedAutosaveInterval = undefined;
-    state.managedSessionNamespace = undefined;
-    for (const reservation of state.recordingSessionTombstonesToPersist.values()) {
-      try {
-        appendRecordingReservationTransition(pi, { reservation, state: "closed" });
-      } catch {}
-    }
-    for (const reservation of state.activeRecordingReservations.values()) {
-      try {
-        appendRecordingReservationTransition(pi, { reservation, state: "active" });
-      } catch {}
-    }
-    state.sessionPageState.reset();
-    state.traceOwners = new Map<string, TraceOwner>();
-    state.artifactManifest = undefined;
-    state.activeRecordingReservations = new Map<string, ActiveRecordingReservation>();
-    state.recordingSessionTombstones = new Map<string, ActiveRecordingReservation>();
-    state.recordingSessionTombstonesToPersist = new Map<string, ActiveRecordingReservation>();
-    state.allowedDomainsBySession = new Map<string, AllowedDomainsPolicy>();
-    state.attachedSessionKeys = new Set<string>();
-    state.networkRoutesBySession = new Map<string, NetworkRouteRecord[]>();
-    state.electronLaunchRecords = new Map<string, ElectronLaunchRecord>();
-    state.ownedElectronLaunchRecords = new Map<string, ElectronLaunchRecord>();
-    state.branchOwnedElectronLaunchIds = new Set<string>();
-    state.electronChildProcesses = new Map<string, ChildProcess>();
-    state.ownedManagedSessions.clear();
-    cleanupManagedSessionRestoreConfig();
-    await cleanupSecureTempArtifacts({ preservePaths: preservedElectronProfileDirs });
-  });
-
-  pi.on("before_agent_start", async (event, ctx) => {
-    const prompt =
-      event.messageType === "user"
-        ? event.prompt
-        : getLatestUserPrompt(ctx.sessionManager.getBranch());
-    if (!shouldAppendBrowserSystemPrompt(prompt)) {
-      return undefined;
-    }
-    const runtimeConfig = loadAgentBrowserConfigSync({
-      cwd: ctx.cwd,
-      includeProjectConfig: shouldIncludeProjectConfig(ctx),
-    });
-    const browserGuidance = [
-      runtimeConfig.browserExecutablePathScope === "project"
-        ? buildBrowserExecutablePathGuideline(runtimeConfig.browserExecutablePath)
-        : undefined,
-      runtimeConfig.browserDefaultProfileScope === "project"
-        ? buildBrowserDefaultProfileGuideline(runtimeConfig.browserDefaultProfile)
-        : undefined,
-    ].filter((line): line is string => hasRuntimeType(line, "string") && line.length > 0);
-    const runtimeConfigPrompt =
-      browserGuidance.length > 0
-        ? `\n\nProject agent_browser config guidance:\n${browserGuidance.map((line) => `- ${line}`).join("\n")}`
-        : "";
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n${PROJECT_RULE_PROMPT}${runtimeConfigPrompt}`,
-    };
-  });
-
-  pi.on("tool_call", async (event, ctx) => {
-    const promptPolicy = buildPromptPolicy(getLatestUserPrompt(ctx.sessionManager.getBranch()));
-    if (
-      isBashToolCallEvent(event) &&
-      !promptPolicy.allowLegacyAgentBrowserBash &&
-      looksLikeDirectAgentBrowserBash(event.input.command) &&
-      !isHarmlessAgentBrowserInspectionCommand(event.input.command) &&
-      !(await isDirectAgentBrowserBashAllowed(ctx.cwd))
-    ) {
-      return {
-        block: true,
-        reason:
-          "Use the native agent_browser tool instead of bash for agent-browser in this environment.",
-      };
-    }
-  });
-
-  pi.on("tool_result", async (event) => buildAgentBrowserToolResultPatch(event));
+  pi.on("session_start", (_event, ctx) => handleSessionStart(state, ctx));
+  pi.on("session_tree", (_event, ctx) => handleSessionTree(state, ctx));
+  pi.on("session_shutdown", (event, ctx) =>
+    handleSessionShutdown(pi, state, ctx?.cwd, event?.reason === "quit"),
+  );
+  pi.on("before_agent_start", handleBeforeAgentStart);
+  pi.on("tool_call", handleToolCall);
+  pi.on("tool_result", (event) => buildAgentBrowserToolResultPatch(event));
 }

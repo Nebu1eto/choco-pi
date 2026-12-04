@@ -3,12 +3,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
 import {
   Container,
   ScrollView,
@@ -25,10 +19,7 @@ import {
   type DiffPaneWrap,
 } from "../profile/extensions/lib/agent-preferences.ts";
 import { DIFF_SUBCOMMANDS, parseDiffCommand } from "../profile/extensions/diff/ui/command.ts";
-import {
-  registerDiffPane,
-  type DiffPaneDependencies,
-} from "../profile/extensions/diff/ui/controller.ts";
+import type { DiffPaneDependencies } from "../profile/extensions/diff/ui/controller.ts";
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
 import { prefsPath } from "../profile/extensions/diff/ui/prefs.ts";
 import type {
@@ -57,11 +48,15 @@ import {
 import { PANE_KEYS, actionFor } from "../profile/extensions/lib/changes/view/keys.ts";
 import { renderUnifiedHunks } from "../profile/extensions/lib/changes/view/changes-view-state.ts";
 import type { PaneScroller } from "../profile/extensions/lib/changes/view/surface.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { FakeClock, FakeTui, loadDiffPane } from "./diff-actions-fakes.ts";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
-import { FakeClock, FakeTui } from "./diff-actions-fakes.ts";
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  plainTheme,
+} from "./helpers/host-fixtures.ts";
 
 const ANSI_REGEX = new RegExp(String.raw`\u001b\[[\d;]*m`, "g");
 
@@ -85,24 +80,21 @@ const plainStyler: DiffStyler = {
   inverse: (text) => `«${text}»`,
 };
 
+const DIFF_FG_ANSI = new Map<string, string>([
+  ["toolDiffAdded", "\u001b[38;2;120;220;140m"],
+  ["toolDiffRemoved", "\u001b[38;2;240;120;120m"],
+]);
+const NEUTRAL_FG_ANSI = "\u001b[38;2;180;180;180m";
+
+function diffFgAnsi(color: string): string {
+  return DIFF_FG_ANSI.get(color) ?? NEUTRAL_FG_ANSI;
+}
+
 const ansiStyler: DiffStyler = {
-  fg: (color, text) => {
-    const code =
-      color === "toolDiffAdded"
-        ? "\u001b[38;2;120;220;140m"
-        : color === "toolDiffRemoved"
-          ? "\u001b[38;2;240;120;120m"
-          : "\u001b[38;2;180;180;180m";
-    return `${code}${text}\u001b[39m`;
-  },
+  fg: (color, text) => `${diffFgAnsi(color)}${text}\u001b[39m`,
   inverse: (text) => `\u001b[7m${text}\u001b[27m`,
   bg: (color, text) => `${ansiStyler.getBgAnsi?.(color) ?? ""}${text}\u001b[49m`,
-  getFgAnsi: (color) =>
-    color === "toolDiffAdded"
-      ? "\u001b[38;2;120;220;140m"
-      : color === "toolDiffRemoved"
-        ? "\u001b[38;2;240;120;120m"
-        : "\u001b[38;2;180;180;180m",
+  getFgAnsi: diffFgAnsi,
   getBgAnsi: (color) =>
     color === "toolSuccessBg" ? "\u001b[48;2;20;40;20m" : "\u001b[48;2;50;20;20m",
   getColorMode: () => "truecolor",
@@ -171,7 +163,7 @@ function staticView(file: DiffFile, wrap: () => DiffWrapMode, onToggleWrap?: () 
   };
   const view = new ChangesView({
     store: {
-      loadFile: async () => ({ revision: 1, body }),
+      loadFile: () => Promise.resolve({ revision: 1, body }),
       peekFile: () => ({ revision: 1, body }),
     },
     styler,
@@ -462,125 +454,135 @@ test("parseDiffCommand and DIFF_SUBCOMMANDS support wrap ellipsis and wrap soft-
   assert.ok(values.includes("wrap soft-wrap"));
 });
 
+type PeekableStore = DiffStore & { peekFile: () => { revision: number; body: FileBody } };
+
+function singleFileStore(diffFile: DiffFile): PeekableStore {
+  const summary: FileSummary = {
+    path: diffFile.path,
+    status: "added",
+    additions: 1,
+    deletions: 0,
+    binary: false,
+    staged: false,
+    unstaged: true,
+  };
+  const snapshot: DiffSnapshot = {
+    revision: 1,
+    repoRoot: "/repo",
+    branch: "main",
+    head: "abc",
+    base: "c0ffee",
+    capturedAt: 0,
+    source: { kind: "session" },
+    files: [summary],
+    omittedFiles: 0,
+    totals: { files: 1, additions: 1, deletions: 0 },
+  };
+  const storeState: DiffStoreState = { kind: "ready", snapshot, refreshing: false };
+  return {
+    getState: () => storeState,
+    subscribe: () => () => {},
+    setVisible: () => {},
+    setSource: () => {},
+    requestRefresh: () => {},
+    refreshNow: async () => {},
+    loadFile: () => Promise.resolve({ revision: 1, body: { kind: "text", file: diffFile } }),
+    loadContext: () =>
+      Promise.resolve({
+        revision: 1,
+        excerpt: { kind: "unavailable", reason: "unused" },
+      }),
+    peekFile: () => ({ revision: 1, body: { kind: "text", file: diffFile } }),
+    dispose: () => {},
+  };
+}
+
+function wrapPaneContext(notices: Array<{ text: string; level: string }>): ExtensionCommandContext {
+  return makeExtensionCommandContext({
+    mode: "tui",
+    cwd: "/repo",
+    ui: makeExtensionUIContext({
+      theme: plainTheme(),
+      notify: (text, level = "info") => {
+        notices.push({ text, level });
+      },
+      getEditorText: () => "",
+      setEditorText: () => undefined,
+    }),
+    sessionManager: makeReadonlySessionManager({
+      getSessionId: () => "sess-1",
+      getEntries: () => [],
+      getBranch: () => [],
+    }),
+  });
+}
+
+function wrapPaneDependencies(
+  agentDir: string,
+  store: DiffStore,
+  tui: FakeTui,
+  clock: FakeClock,
+): DiffPaneDependencies {
+  const savedPrefs = new Map<string, string>([
+    [prefsPath(agentDir), JSON.stringify({ version: 1, width: 46 })],
+  ]);
+  return {
+    createStore: () => store,
+    clock,
+    prefsIo: {
+      read: (filePath) => Promise.resolve(savedPrefs.get(filePath)),
+      write: (filePath, contents) => {
+        savedPrefs.set(filePath, contents);
+        return Promise.resolve();
+      },
+    },
+    agentDir: () => agentDir,
+    probe: () => tui,
+    styler: () => plainPaneStyler,
+    readDefaultStatus: () => Promise.resolve("off"),
+    readWrapMode: async () => (await readAgentPreferencesAsync(agentDir)).diffPaneWrap,
+    writeWrapMode: async (mode: DiffPaneWrap) => {
+      await writeAgentPreferenceIfChanged(DIFF_PANE_WRAP_KEY, mode, agentDir);
+    },
+    onWrapModeChange: (listener) =>
+      onAgentPreferenceChange((change) => {
+        if (change.key !== DIFF_PANE_WRAP_KEY) return;
+        const parsed = parseDiffPaneWrap(change.value);
+        if (parsed !== undefined) listener(parsed);
+      }),
+  };
+}
+
+function dockedTui(): FakeTui {
+  const transcript = new ScrollView(new Container(), { follow: "end", primary: true });
+  const dock = new VStack([{ component: new Lines(["editor"]), shrink: 1, minSize: 3 }]);
+  const root = new VStack([
+    { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
+    { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
+  ]);
+  return new FakeTui(root);
+}
+
 test("controller /diff wrap, w key, live preference changes, and startup persistence work end to end", async () => {
   const agentDir = await mkdtemp(path.join(tmpdir(), "diff-wrap-ctrl-"));
   try {
     const longLine =
       "The client authenticates either with HTTP Basic authentication or with client_id and client_secret in the form body.";
     const diffFile = makeFile([{ kind: "add", newLine: 1, text: longLine }]);
-    const summary: FileSummary = {
-      path: diffFile.path,
-      status: "added",
-      additions: 1,
-      deletions: 0,
-      binary: false,
-      staged: false,
-      unstaged: true,
-    };
-    const snapshot: DiffSnapshot = {
-      revision: 1,
-      repoRoot: "/repo",
-      branch: "main",
-      head: "abc",
-      base: "c0ffee",
-      capturedAt: 0,
-      source: { kind: "session" },
-      files: [summary],
-      omittedFiles: 0,
-      totals: { files: 1, additions: 1, deletions: 0 },
-    };
-    const storeState: DiffStoreState = { kind: "ready", snapshot, refreshing: false };
-    const fakeStore: DiffStore & {
-      peekFile: () => { revision: number; body: FileBody };
-    } = {
-      getState: () => storeState,
-      subscribe: () => () => {},
-      setVisible: () => {},
-      setSource: () => {},
-      requestRefresh: () => {},
-      refreshNow: async () => {},
-      loadFile: async () => ({ revision: 1, body: { kind: "text", file: diffFile } }),
-      loadContext: async () => ({
-        revision: 1,
-        excerpt: { kind: "unavailable", reason: "unused" },
-      }),
-      peekFile: () => ({ revision: 1, body: { kind: "text", file: diffFile } }),
-      dispose: () => {},
-    };
-    const clock = new FakeClock();
-    const transcript = new ScrollView(new Container(), { follow: "end", primary: true });
-    const dock = new VStack([{ component: new Lines(["editor"]), shrink: 1, minSize: 3 }]);
-    const root = new VStack([
-      { component: transcript, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-      { component: dock, basis: "auto", grow: 0, shrink: 1, minSize: 1 },
-    ]);
-    const tui = new FakeTui(root);
-    const commands = new Map<string, Omit<RegisteredCommand, "name">>();
-    const handlers = new Map<
-      string,
-      Array<(event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue>
-    >();
-    const pi = reinterpretHostValue<ExtensionAPI>({
-      on: (name: string, fn: (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue) => {
-        handlers.set(name, [...(handlers.get(name) ?? []), fn]);
-      },
-      events: { on: () => () => {}, emit: () => {} },
-      registerCommand: (name: string, command: Omit<RegisteredCommand, "name">) => {
-        commands.set(name, command);
-      },
-      registerShortcut: () => {},
-    });
     const notices: Array<{ text: string; level: string }> = [];
-    const ctx = reinterpretHostValue<ExtensionCommandContext>({
-      mode: "tui",
-      cwd: "/repo",
-      ui: {
-        theme: plainPaneStyler,
-        notify: (text: string, level = "info") => notices.push({ text, level }),
-        getEditorText: () => "",
-        setEditorText: () => {},
-      },
-      sessionManager: {
-        getSessionId: () => "sess-1",
-        getEntries: () => [],
-        getBranch: () => [],
-      },
-    });
-    const savedPrefs = new Map<string, string>([
-      [prefsPath(agentDir), JSON.stringify({ version: 1, width: 46 })],
-    ]);
-    const deps: DiffPaneDependencies = {
-      createStore: () => fakeStore,
-      clock,
-      prefsIo: {
-        read: async (filePath) => savedPrefs.get(filePath),
-        write: async (filePath, contents) => {
-          savedPrefs.set(filePath, contents);
-        },
-      },
-      agentDir: () => agentDir,
-      probe: () => tui,
-      styler: () => plainPaneStyler,
-      readDefaultStatus: async () => "off",
-      readWrapMode: async () => (await readAgentPreferencesAsync(agentDir)).diffPaneWrap,
-      writeWrapMode: async (mode: DiffPaneWrap) => {
-        await writeAgentPreferenceIfChanged(DIFF_PANE_WRAP_KEY, mode, agentDir);
-      },
-      onWrapModeChange: (listener) =>
-        onAgentPreferenceChange((change) => {
-          if (change.key !== DIFF_PANE_WRAP_KEY) return;
-          const parsed = parseDiffPaneWrap(change.value);
-          if (parsed !== undefined) listener(parsed);
-        }),
-    };
-    const probe = registerDiffPane(pi, deps);
+    const ctx = wrapPaneContext(notices);
+    const deps = wrapPaneDependencies(
+      agentDir,
+      singleFileStore(diffFile),
+      dockedTui(),
+      new FakeClock(),
+    );
+    const { probe, fixture } = await loadDiffPane(deps);
     const fire = async (event: string, payload: RuntimeValue) => {
-      for (const fn of handlers.get(event) ?? []) await fn(payload, ctx);
+      await fixture.emit(event, payload, ctx);
     };
     const run = async (args: string) => {
-      const cmd = commands.get("diff");
-      assert.ok(cmd);
-      await cmd.handler(args, ctx);
+      await fixture.command("diff").handler(args, ctx);
     };
 
     await fire("session_start", { reason: "startup" });

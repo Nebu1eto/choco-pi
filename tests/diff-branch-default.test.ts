@@ -5,14 +5,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
 import { Container, ScrollView, VStack } from "@earendil-works/pi-tui";
-import { registerDiffPane } from "../profile/extensions/diff/ui/controller.ts";
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
 import { createSystemClock } from "../profile/extensions/lib/changes/git/clock.ts";
 import {
@@ -22,11 +15,7 @@ import {
 import { createGitExecRunner } from "../profile/extensions/lib/changes/git/exec.ts";
 import { DEFAULT_DIFF_LIMITS } from "../profile/extensions/lib/changes/git/limits.ts";
 import { createDiffStore } from "../profile/extensions/lib/changes/git/store.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
-import { FakeTui } from "./diff-actions-fakes.ts";
+import { FakeTui, loadDiffPane, noticeCommandContext } from "./diff-actions-fakes.ts";
 
 const execFileAsync = promisify(execFile);
 const TEMP = tmpdir();
@@ -91,11 +80,7 @@ test("the default base is the remote's default branch, then main, then master, e
   });
 });
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-
-function pane(cwd: string) {
-  const handlers = new Map<string, Handler[]>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
+async function pane(cwd: string) {
   const notices: string[] = [];
   const clock = createSystemClock();
   const transcript = new ScrollView(new Container(), { follow: "end", primary: true });
@@ -104,27 +89,12 @@ function pane(cwd: string) {
     { component: new VStack([]), basis: "auto", grow: 0, shrink: 1, minSize: 1 },
   ]);
   const tui = new FakeTui(root);
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    events: { on: () => () => {}, emit: () => {} },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: () => {},
-  };
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    mode: "tui",
-    hasUI: true,
-    cwd,
-    ui: { notify: (message: string) => notices.push(message) },
-  });
-  const probe = registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), {
+  const ctx = noticeCommandContext(cwd, notices);
+  const { probe, fixture } = await loadDiffPane({
     createStore: (storeCwd, checkpoints, source) =>
       createDiffStore({ cwd: storeCwd, clock, checkpoints, source }),
     clock,
-    prefsIo: { read: async () => undefined, write: async () => {} },
+    prefsIo: { read: () => Promise.resolve(undefined), write: async () => {} },
     agentDir: () => "/agent",
     probe: () => tui,
     styler: () => plainPaneStyler,
@@ -133,12 +103,10 @@ function pane(cwd: string) {
     defaultBranchBase: (base) => resolveDefaultBranchBase(runner, base),
   });
   const fire = async (event: string) => {
-    for (const handler of handlers.get(event) ?? []) await handler({ reason: "startup" }, ctx);
+    await fixture.emit(event, { reason: "startup" }, ctx);
   };
   const run = async (args: string) => {
-    const command = commands.get("diff");
-    assert.ok(command);
-    await command.handler(args, ctx);
+    await fixture.command("diff").handler(args, ctx);
   };
   const ready = async () => {
     for (let attempt = 0; attempt < 300; attempt += 1) {
@@ -148,7 +116,7 @@ function pane(cwd: string) {
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.fail("the store never settled");
+    return assert.fail("the store never settled");
   };
   const header = () => probe.session()?.view?.renderHeader(120, false).join("\n") ?? "";
   return { fire, run, ready, header, notices, probe };
@@ -160,7 +128,7 @@ test("/diff source branch works in a repository without main, and says so when n
   await writeFile(join(root, "b.txt"), "feature\n");
   await git(root, "add", "-A");
   await git(root, "commit", "-qm", "feature work");
-  const h = pane(root);
+  const h = await pane(root);
   t.after(() => h.fire("session_shutdown"));
   await h.fire("session_start");
   await h.run("source branch");
@@ -175,7 +143,7 @@ test("/diff source branch works in a repository without main, and says so when n
   assert.match(h.header(), /Changes since master/u);
 
   const lonely = await repository(await tempDir(t), "dev");
-  const none = pane(lonely);
+  const none = await pane(lonely);
   t.after(() => none.fire("session_shutdown"));
   await none.fire("session_start");
   await none.run("source branch");

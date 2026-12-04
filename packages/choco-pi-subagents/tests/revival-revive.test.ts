@@ -61,7 +61,9 @@ interface Setup {
 
 async function setup(t: TestContext, options: HarnessOptions = {}): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-revive-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const h = harness(options);
@@ -372,7 +374,9 @@ test("a session file never released is not opened and the agent stays dormant", 
   const file = await sessionFile(s.dir, "x.jsonl");
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   assert.equal(claimSessionFile(file, "stuck-owner"), true);
-  t.after(() => releaseSessionFile(file, "stuck-owner"));
+  t.after(() => {
+    releaseSessionFile(file, "stuck-owner");
+  });
   const pending = s.manager.reviveFromJournal(
     [input(snap("rev-x", { sessionFile: file }))],
     s.context,
@@ -483,7 +487,9 @@ test("a re-armed wait with a future reset wakes on schedule and reopens the file
     policyState({ preference: "auto-resume", corroborate: () => ({ ready: true }) }),
     s.env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const resetAt = Date.now() + 60_000;
   const reports = await s.manager.reviveFromJournal([input(waiting(s.file, resetAt))], s.context);
   assert.equal(reports[0]?.kind, "rearmed");
@@ -512,7 +518,9 @@ test("a re-armed wait whose reset passed re-checks after a short grace", async (
     policyState({ preference: "auto-resume", corroborate: () => ({ ready: true }) }),
     s.env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   await s.manager.reviveFromJournal([input(waiting(s.file, Date.now() - 1_000))], s.context);
   t.mock.timers.tick(REARM_RESET_GRACE_MS - 1);
   await flush();
@@ -536,7 +544,9 @@ test("a re-armed wake retries while the policy registers late", async (t) => {
     policyState({ preference: "auto-resume", corroborate: () => ({ ready: true }) }),
     s.env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   t.mock.timers.tick(2_000);
   await flush();
   assert.equal(s.h.runs.length, 1, "resumed once the policy appeared");
@@ -627,7 +637,9 @@ test("a revival queued behind the cap journals its file, and a kill then reopens
   const disposition = startupDisposition(queued);
   assert.deepEqual(disposition, { kind: "revive", clean: false, revivals: 1 });
   const next = harness();
-  t.after(() => next.manager.dispose());
+  t.after(() => {
+    next.manager.dispose();
+  });
   const nextEntries: SubagentJournalData[] = [];
   next.manager.setJournalSink({
     rootSessionId: s.env.owner,
@@ -705,7 +717,9 @@ test("a worktree revival queued behind the cap journals its original worktree an
   assert.equal(latest.agent.worktree?.path, second.path, "latest-wins keeps the worktree");
   assert.deepEqual(startupDisposition(latest), { kind: "revive", clean: false, revivals: 1 });
   const next = harness();
-  t.after(() => next.manager.dispose());
+  t.after(() => {
+    next.manager.dispose();
+  });
   next.manager.setJournalSink({ rootSessionId: s.env.owner, append: () => undefined });
   const again = await next.manager.reviveFromJournal([latest], {
     pi: s.env.pi,
@@ -773,21 +787,23 @@ test("a dormant resume with an out-of-scope model is refused like a live resume"
   );
   await loadEnabledModels(cwd);
   setScopeModelsEnabled(true);
-  t.after(() => setScopeModelsEnabled(false));
+  t.after(() => {
+    setScopeModelsEnabled(false);
+  });
   const file = await sessionFile(s.dir, "s.jsonl");
   s.manager.hydrateDormant([snap("dorm-s", { status: "completed", sessionFile: file })]);
   const context: RevivalContext = { ...s.context, ctx: s.env.context({ cwd }) };
   assert.throws(
     () => s.manager.assertResumable("dorm-s", KIMI_REF, { dormant: true, ctx: context.ctx }),
-    (error: Error) => error instanceof ResumeModelError && /not in scope/.test(error.message),
+    (error: Error) => error instanceof ResumeModelError && error.message.includes("not in scope"),
   );
   await assert.rejects(
     s.manager.resumeDormant("dorm-s", "x", context, { model: KIMI_REF }),
-    (error: Error) => error instanceof ResumeModelError && /not in scope/.test(error.message),
+    (error: Error) => error instanceof ResumeModelError && error.message.includes("not in scope"),
   );
   await assert.rejects(
     s.manager.resumeDormant("dorm-s", "x", context, { model: "nobody/nothing" }),
-    (error: Error) => error instanceof ResumeModelError && /not available/.test(error.message),
+    (error: Error) => error instanceof ResumeModelError && error.message.includes("not available"),
   );
   assert.equal(s.h.runs.length, 0);
   assert.equal(s.manager.getDormant("dorm-s")?.status, "completed", "still dormant");
@@ -801,18 +817,20 @@ test("a dormant resume onto a closed provider is refused like a live resume", as
     policyState({ isClosed: (providerKey) => providerKey === "openai" }),
     s.env.owner,
   );
-  t.after(() => installed.remove());
+  t.after(() => {
+    installed.remove();
+  });
   const file = await sessionFile(s.dir, "c2.jsonl");
   s.manager.hydrateDormant([snap("dorm-c", { status: "completed", sessionFile: file })]);
   assert.throws(
     () => s.manager.assertResumable("dorm-c", SOL_REF, { dormant: true, ctx: s.context.ctx }),
     (error: Error) =>
-      error instanceof ResumeModelError && /Provider openai unavailable/.test(error.message),
+      error instanceof ResumeModelError && error.message.includes("Provider openai unavailable"),
   );
   await assert.rejects(
     s.manager.resumeDormant("dorm-c", "x", s.context, { model: SOL_REF }),
     (error: Error) =>
-      error instanceof ResumeModelError && /Provider openai unavailable/.test(error.message),
+      error instanceof ResumeModelError && error.message.includes("Provider openai unavailable"),
   );
   assert.equal(s.h.runs.length, 0);
   assert.equal(sessionFileOwner(file), undefined);
@@ -836,8 +854,8 @@ async function suspendDuringHookRemoval(t: TestContext, outcome: "settles" | "th
   const removal: HookRemoval = { paths: [] };
   interface RemovePayload {
     path: string;
-    claim(): void;
-    done(): void;
+    claim: () => void;
+    done: () => void;
   }
   interface RemoveCandidate {
     path?: HostValue;
@@ -859,7 +877,9 @@ async function suspendDuringHookRemoval(t: TestContext, outcome: "settles" | "th
     payload.claim();
     removal.done = payload.done;
   });
-  t.after(() => unsubscribe());
+  t.after(() => {
+    unsubscribe();
+  });
   const completions = s.h.completions;
   const agent = snap("rev-hook", {
     sessionFile: await sessionFile(s.dir, "hook.jsonl"),

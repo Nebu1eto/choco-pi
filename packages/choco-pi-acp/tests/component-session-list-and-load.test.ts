@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,8 +38,42 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   return path;
 }
 
-test("PiAcpAgent: listSessions lists pi sessions and loadSession replays history", async () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-acp-test-"));
+type SessionFixture = { projectDir: string; sessionFile: string };
+
+function sessionEntries(projectDir: string): string[] {
+  return [
+    JSON.stringify({
+      type: "session",
+      version: 3,
+      id: "sess-1",
+      timestamp: "2026-02-11T00:00:00.000Z",
+      cwd: projectDir,
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "a1b2c3d4",
+      parentId: null,
+      timestamp: "2026-02-11T00:00:01.000Z",
+      message: { role: "user", content: "Hello" },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "b2c3d4e5",
+      parentId: "a1b2c3d4",
+      timestamp: "2026-02-11T00:00:02.000Z",
+      message: { role: "assistant", content: [{ type: "text", text: "Hi there!" }] },
+    }),
+    JSON.stringify({
+      type: "session_info",
+      id: "c3d4e5f6",
+      parentId: "b2c3d4e5",
+      timestamp: "2026-02-11T00:00:03.000Z",
+      name: "My Named Session",
+    }),
+  ];
+}
+
+async function writeNamedSessionFixture(root: string): Promise<SessionFixture> {
   const projectDir = join(root, "project");
   const sessionsDir = join(
     root,
@@ -46,45 +81,77 @@ test("PiAcpAgent: listSessions lists pi sessions and loadSession replays history
     `--${projectDir.replace(/^[/\\]+/, "").replace(/[/\\:]/g, "-")}--`,
   );
   const sessionFile = join(sessionsDir, "0000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl");
+  await mkdir(projectDir);
+  await mkdir(sessionsDir, { recursive: true });
+  await writeFile(sessionFile, sessionEntries(projectDir).join("\n") + "\n", { encoding: "utf8" });
+  return { projectDir, sessionFile };
+}
+
+async function resumedSessionPath(recordsPath: string): Promise<string> {
+  const records = (await readFile(recordsPath, "utf8"))
+    .trim()
+    .split("\n")
+    .map(parseJsonLine)
+    .filter(isBoundaryRecord);
+  const spawn = records.find((record) => record.type === "spawn");
+  assert.ok(spawn);
+  assert.ok(isBoundaryArray(spawn.argv));
+  const resumedPath = spawn.argv.at(-1);
+  assert.ok(isString(resumedPath));
+  return resumedPath;
+}
+
+function replayedTexts(conn: FakeAgentSideConnection): Array<{ kind: string; text: string }> {
+  return conn.updates
+    .map((notification) => notification.update)
+    .flatMap((update) =>
+      (update.sessionUpdate === "user_message_chunk" ||
+        update.sessionUpdate === "agent_message_chunk") &&
+      update.content.type === "text"
+        ? [{ kind: update.sessionUpdate, text: update.content.text }]
+        : [],
+    );
+}
+
+async function assertListsNamedSession(agent: PiAcpAgent, projectDir: string): Promise<void> {
+  const listed = await agent.listSessions({
+    cwd: projectDir,
+    cursor: null,
+    _meta: null,
+  });
+  assert.ok(listed.sessions.length >= 1);
+
+  const s = listed.sessions.find((x) => x.sessionId === "sess-1");
+  assert.ok(s);
+  assert.equal(s?.cwd, projectDir);
+  assert.equal(s?.title, "My Named Session");
+}
+
+async function assertLoadResumesAndReplays(
+  agent: PiAcpAgent,
+  conn: FakeAgentSideConnection,
+  projectDir: string,
+  recordsPath: string,
+): Promise<void> {
+  await agent.loadSession({
+    sessionId: "sess-1",
+    cwd: projectDir,
+    mcpServers: [],
+    _meta: null,
+  });
+
+  const resumedPath = await resumedSessionPath(recordsPath);
+  assert.ok(resumedPath.endsWith("/0000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl"));
+
+  const texts = replayedTexts(conn);
+  assert.ok(texts.some((t) => t.kind === "user_message_chunk" && t.text === "Hello"));
+  assert.ok(texts.some((t) => t.kind === "agent_message_chunk" && t.text === "Hi there!"));
+}
+
+test("PiAcpAgent: listSessions lists pi sessions and loadSession replays history", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-acp-test-"));
+  const { projectDir } = await writeNamedSessionFixture(root);
   const recordsPath = join(root, "records.jsonl");
-
-  mkdirSync(projectDir);
-  mkdirSync(sessionsDir, { recursive: true });
-
-  writeFileSync(
-    sessionFile,
-    [
-      JSON.stringify({
-        type: "session",
-        version: 3,
-        id: "sess-1",
-        timestamp: "2026-02-11T00:00:00.000Z",
-        cwd: projectDir,
-      }),
-      JSON.stringify({
-        type: "message",
-        id: "a1b2c3d4",
-        parentId: null,
-        timestamp: "2026-02-11T00:00:01.000Z",
-        message: { role: "user", content: "Hello" },
-      }),
-      JSON.stringify({
-        type: "message",
-        id: "b2c3d4e5",
-        parentId: "a1b2c3d4",
-        timestamp: "2026-02-11T00:00:02.000Z",
-        message: { role: "assistant", content: [{ type: "text", text: "Hi there!" }] },
-      }),
-      JSON.stringify({
-        type: "session_info",
-        id: "c3d4e5f6",
-        parentId: "b2c3d4e5",
-        timestamp: "2026-02-11T00:00:03.000Z",
-        name: "My Named Session",
-      }),
-    ].join("\n") + "\n",
-    { encoding: "utf8" },
-  );
 
   const oldEnv = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = root;
@@ -95,50 +162,9 @@ test("PiAcpAgent: listSessions lists pi sessions and loadSession replays history
       piCommand: executable(root, recordsPath),
     });
 
-    const listed = await agent.listSessions({
-      cwd: projectDir,
-      cursor: null,
-      _meta: null,
-    });
-    assert.ok(listed.sessions.length >= 1);
-
-    const s = listed.sessions.find((x) => x.sessionId === "sess-1");
-    assert.ok(s);
-    assert.equal(s?.cwd, projectDir);
-    assert.equal(s?.title, "My Named Session");
-
+    await assertListsNamedSession(agent, projectDir);
     try {
-      await agent.loadSession({
-        sessionId: "sess-1",
-        cwd: projectDir,
-        mcpServers: [],
-        _meta: null,
-      });
-
-      const records = readFileSync(recordsPath, "utf8")
-        .trim()
-        .split("\n")
-        .map(parseJsonLine)
-        .filter(isBoundaryRecord);
-      const spawn = records.find((record) => record.type === "spawn");
-      assert.ok(spawn);
-      assert.ok(isBoundaryArray(spawn.argv));
-      const resumedPath = spawn.argv.at(-1);
-      assert.ok(isString(resumedPath));
-      assert.ok(resumedPath.endsWith("/0000_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl"));
-
-      const texts = conn.updates
-        .map((notification) => notification.update)
-        .flatMap((update) =>
-          (update.sessionUpdate === "user_message_chunk" ||
-            update.sessionUpdate === "agent_message_chunk") &&
-          update.content.type === "text"
-            ? [{ kind: update.sessionUpdate, text: update.content.text }]
-            : [],
-        );
-
-      assert.ok(texts.some((t) => t.kind === "user_message_chunk" && t.text === "Hello"));
-      assert.ok(texts.some((t) => t.kind === "agent_message_chunk" && t.text === "Hi there!"));
+      await assertLoadResumesAndReplays(agent, conn, projectDir, recordsPath);
     } finally {
       await agent.shutdown(100);
     }

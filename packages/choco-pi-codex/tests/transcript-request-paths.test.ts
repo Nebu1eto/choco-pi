@@ -1,10 +1,16 @@
+import { isOutputItemCallback } from "./output-item-callback.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import {
   createAssistantMessageEventStream,
   normalizeContext,
+  type Api,
   type AssistantMessage,
+  type AssistantMessageEventStream,
   type Model,
+  type SimpleStreamOptions,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
   buildSessionContext,
@@ -170,9 +176,9 @@ test("WebSocket continuation sends the same normalized body used by SSE fallback
 
 test("prewarm boundary sends the current normalized request through its transport", async () => {
   let captured: TranscriptBody | undefined;
-  const transport: typeof prewarmWebSocket = async (_url, body) => {
+  const transport: typeof prewarmWebSocket = (_url, body) => {
     captured = structuredClone(body);
-    return { socketReused: false };
+    return Promise.resolve({ socketReused: false });
   };
   const tokenPayload = Buffer.from(
     JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } }),
@@ -245,6 +251,67 @@ test("native compaction serializer matches deferred-tool request input item-for-
   assert.match(JSON.stringify(input), /additional_tools|tool_search/);
 });
 
+function completedCompactionMessage(): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: "openai-responses",
+    provider: model.provider,
+    model: model.id,
+    responseId: "response-1",
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: Date.now(),
+  };
+}
+
+async function replayCompactionPayload(
+  stream: AssistantMessageEventStream,
+  request: {
+    readonly model: Model<Api>;
+    readonly context: TranscriptContext;
+    readonly options: SimpleStreamOptions | undefined;
+  },
+  capture: (payload: BoundaryValue) => void,
+): Promise<void> {
+  const { options } = request;
+  const onPayload = options && "onPayload" in options ? options.onPayload : undefined;
+  if (!(onPayload instanceof Function)) {
+    stream.end();
+    return;
+  }
+  capture(await onPayload(buildRequestBody(compatModel, request.context), request.model));
+  const onOutputItemDone =
+    options && "onOutputItemDone" in options ? options.onOutputItemDone : undefined;
+  if (isOutputItemCallback(onOutputItemDone)) {
+    onOutputItemDone({ type: "compaction", id: "cmp-1", encrypted_content: "x" });
+  }
+  stream.push({ type: "done", reason: "stop", message: completedCompactionMessage() });
+}
+
+async function payloadCapturingRegistry(
+  capture: (payload: BoundaryValue) => void,
+): Promise<ModelRegistry> {
+  const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
+  runtime.registerProvider(model.provider, {
+    api: "openai-responses",
+    models: [model],
+    streamSimple: (streamModel, context, options) => {
+      const stream = createAssistantMessageEventStream();
+      void replayCompactionPayload(stream, { model: streamModel, context, options }, capture);
+      return stream;
+    },
+  });
+  return new ModelRegistry(runtime);
+}
+
 test("reconstructed remote compaction sends the projected transcript exactly once", async () => {
   const projected = buildCompactionTranscriptContext(
     deferredTranscript.messages,
@@ -266,48 +333,9 @@ test("reconstructed remote compaction sends the projected transcript exactly onc
   const projectedInput = built.input;
   assert.deepEqual(expected.input, projectedInput);
   let captured: unknown;
-  const runtime = await ModelRuntime.create({ refreshOnCreate: false, modelsPath: null });
-  runtime.registerProvider(model.provider, {
-    api: "openai-responses",
-    models: [model],
-    streamSimple: (_model, context, options) => {
-      const stream = createAssistantMessageEventStream();
-      void (async () => {
-        const onPayload = options && "onPayload" in options ? options.onPayload : undefined;
-        if (!(onPayload instanceof Function)) {
-          stream.end();
-          return;
-        }
-        captured = await onPayload(buildRequestBody(compatModel, context), _model);
-        const onOutputItemDone =
-          options && "onOutputItemDone" in options ? options.onOutputItemDone : undefined;
-        if (onOutputItemDone instanceof Function) {
-          onOutputItemDone({ type: "compaction", id: "cmp-1", encrypted_content: "x" });
-        }
-        const message: AssistantMessage = {
-          role: "assistant",
-          content: [],
-          api: "openai-responses",
-          provider: model.provider,
-          model: model.id,
-          responseId: "response-1",
-          usage: {
-            input: 1,
-            output: 1,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 2,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-          stopReason: "stop",
-          timestamp: Date.now(),
-        };
-        stream.push({ type: "done", reason: "stop", message });
-      })();
-      return stream;
-    },
+  const registry = await payloadCapturingRegistry((payload) => {
+    captured = payload;
   });
-  const registry = new ModelRegistry(runtime);
   await executeRemoteCompactionV2({
     runtime: {
       provider: model.provider,

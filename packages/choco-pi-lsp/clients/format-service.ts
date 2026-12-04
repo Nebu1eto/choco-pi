@@ -25,8 +25,8 @@ export interface FormatSummary {
 }
 
 export class FormatService {
-  private fileTime: FileTime;
-  private enabled: boolean;
+  private readonly fileTime: FileTime;
+  private readonly enabled: boolean;
 
   constructor(sessionID: string, enabled: boolean = true) {
     this.fileTime = new FileTime(sessionID);
@@ -115,10 +115,9 @@ export class FormatService {
       try {
         const timeoutMs = 30000;
         const timeoutPromise = new Promise<FormatterResult>((_, reject) => {
-          formatTimer = setTimeout(
-            () => reject(new Error(`Formatter ${formatter.name} timed out after ${timeoutMs}ms`)),
-            timeoutMs,
-          );
+          formatTimer = setTimeout(() => {
+            reject(new Error(`Formatter ${formatter.name} timed out after ${timeoutMs}ms`));
+          }, timeoutMs);
         });
 
         const result = await Promise.race([
@@ -141,19 +140,11 @@ export class FormatService {
   }
 
   private async getFormattersByName(names: string[]): Promise<FormatterInfo[]> {
-    const { listAllFormatters, ...formatters } = await loadFormatters();
-    const allNames = listAllFormatters();
-
-    return names
-      .filter((name) => allNames.includes(name))
-      .map((name) => {
-        const camel = name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
-        // SAFETY: listAllFormatters supplied this name, and formatter exports follow the
-        const key = `${camel}Formatter` as keyof typeof formatters;
-        // SAFETY: The validated registry entry is a FormatterInfo export.
-        return formatters[key] as FormatterInfo;
-      })
-      .filter(Boolean);
+    const { ALL_FORMATTERS } = await loadFormatters();
+    return names.flatMap((name) => {
+      const formatter = ALL_FORMATTERS.find((candidate) => candidate.name === name);
+      return formatter ? [formatter] : [];
+    });
   }
 
   assertUnchanged(filePath: string): void {
@@ -169,7 +160,9 @@ export class FormatService {
   }
 
   clearCache(): void {
-    void loadFormatters().then(({ clearFormatterRuntimeState }) => clearFormatterRuntimeState());
+    void loadFormatters().then(({ clearFormatterRuntimeState }) => {
+      clearFormatterRuntimeState();
+    });
   }
 }
 
@@ -187,7 +180,9 @@ export function getFormatService(sessionID?: string, enabled: boolean = true): F
 }
 
 export function resetFormatService(): void {
-  void loadFormatters().then(({ clearFormatterRuntimeState }) => clearFormatterRuntimeState());
+  void loadFormatters().then(({ clearFormatterRuntimeState }) => {
+    clearFormatterRuntimeState();
+  });
   globalFormatService = null;
   currentSessionID = null;
 }

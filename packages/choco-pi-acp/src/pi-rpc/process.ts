@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as readline from "node:readline";
 import { NATIVE_DIFF_ENV } from "../acp/native-diff.ts";
-import { type BoundaryValue, errorCode, parseJsonLine } from "../boundary.ts";
+import { asError, type BoundaryValue, errorCode, parseJsonLine } from "../boundary.ts";
 import { PiCommandResolutionError, resolvePiLaunch } from "./command.ts";
 import {
   decodePiAvailableModels,
@@ -188,7 +188,7 @@ export class PiRpcProcess {
           void this.stop(DEFAULT_SHUTDOWN_GRACE_MS, error, "on-exit");
           return;
         }
-        const cleaned = stripAnsi(String(line)).trimEnd();
+        const cleaned = stripAnsi(line).trimEnd();
         if (this.preludeTruncated) return;
         const bytes = Buffer.byteLength(cleaned, "utf8");
         if (!cleaned) return;
@@ -229,7 +229,9 @@ export class PiRpcProcess {
       this.stderrDiagnostic += stripAnsi(chunk.toString("utf8")).slice(0, 8_192);
     });
 
-    child.on("close", (code, signal) => this.finish({ code, signal }));
+    child.on("close", (code, signal) => {
+      this.finish({ code, signal });
+    });
 
     child.on("error", (err) => {
       this.finish({ code: null, signal: null }, err);
@@ -398,7 +400,9 @@ export class PiRpcProcess {
     }, boundedGraceMs);
     timer.unref();
 
-    this.shutdownPromise = this.exitPromise.finally(() => clearTimeout(timer));
+    this.shutdownPromise = this.exitPromise.finally(() => {
+      clearTimeout(timer);
+    });
     return this.shutdownPromise;
   }
 
@@ -520,10 +524,10 @@ export class PiRpcProcess {
     return new Promise<PiRpcResponse>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onResponseFrame });
 
-      void this.writeLine(line, generation).catch((error) => {
+      void this.writeLine(line, generation).catch((cause: unknown) => {
         if (this.generation !== generation) return;
         this.pending.delete(id);
-        reject(error);
+        reject(asError(cause));
       });
     });
   }
@@ -545,8 +549,8 @@ export class PiRpcProcess {
 
           resolve();
         });
-      } catch (error) {
-        reject(error);
+      } catch (cause) {
+        reject(asError(cause));
       }
     });
   }

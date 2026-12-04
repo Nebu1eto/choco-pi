@@ -2,13 +2,71 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { compile, map, obj, str } from "@earendil-works/pi-schema";
+import { isFiniteNumber } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import { realZentuiLoader, SKIP_WITHOUT_ZENTUI, ZENTUI_BUILD } from "./zentui-build.ts";
+import { assertStringArray, hasFunctions, importModuleRecord } from "./helpers/runtime-load.ts";
+
+const LabelTable = compile(map(str()));
+const UserMessageConfig = compile(
+  obj(
+    {
+      components: obj(
+        { userMessages: obj({ style: str(), paddingRows: str() }, { open: true }) },
+        { open: true },
+      ),
+    },
+    { open: true },
+  ),
+);
+const EditorConfig = compile(
+  obj(
+    { components: obj({ editor: obj({ paddingRows: str() }, { open: true }) }, { open: true }) },
+    { open: true },
+  ),
+);
+const ShippedPaddingConfig = compile(
+  obj(
+    {
+      components: obj(
+        {
+          editor: obj({ paddingRows: str() }, { open: true }),
+          userMessages: obj({ paddingRows: str() }, { open: true }),
+        },
+        { open: true },
+      ),
+    },
+    { open: true },
+  ),
+);
 
 async function loadZentuiModule(file: string): Promise<Record<string, RuntimeValue>> {
   await realZentuiLoader();
   assert.ok(ZENTUI_BUILD);
-  return await import(pathToFileURL(path.resolve(ZENTUI_BUILD, file)).href);
+  return importModuleRecord(pathToFileURL(path.resolve(ZENTUI_BUILD, file)).href);
+}
+
+function exportedFunction(
+  module: Record<string, RuntimeValue>,
+  name: string,
+): (...args: RuntimeValue[]) => RuntimeValue {
+  assert.ok(hasFunctions(module, [name]), `the compiled package exports ${name}`);
+  return module[name];
+}
+
+function exportedLabelTable(
+  module: Record<string, RuntimeValue>,
+  name: string,
+): Record<string, string> {
+  const table = module[name];
+  assert.ok(LabelTable.check(table), `the compiled package exports the ${name} label table`);
+  return table;
+}
+
+function renderedRowCount(rows: RuntimeValue): number {
+  assertStringArray(rows, "the renderer returns rendered rows");
+  return rows.length;
 }
 
 test(
@@ -16,11 +74,7 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const module = await loadZentuiModule("tool-labels.js");
-    // SAFETY: the compiled package exports this resolver.
-    const resolve = module.resolveToolLabel as (
-      name: string,
-      overrides?: Record<string, string>,
-    ) => string;
+    const resolve = exportedFunction(module, "resolveToolLabel");
 
     assert.equal(resolve("apply_patch"), "File: Patching");
     assert.equal(resolve("exec_command"), "Shell: Running");
@@ -50,11 +104,7 @@ test(
 
 test("a settled tool call reads in the past tense", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
   const module = await loadZentuiModule("tool-labels.js");
-  // SAFETY: the compiled package exports this resolver.
-  const resolve = module.resolveFinishedToolLabel as (
-    name: string,
-    overrides?: Record<string, string>,
-  ) => string;
+  const resolve = exportedFunction(module, "resolveFinishedToolLabel");
 
   assert.equal(resolve("exec_command"), "Shell: Ran");
   assert.equal(resolve("shell_start"), "Shell: Started");
@@ -82,11 +132,10 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const labels = await loadZentuiModule("tool-labels.js");
-    // SAFETY: the compiled package exports this label table.
-    const table = labels.DEFAULT_TOOL_LABELS as Record<string, string>;
+    const table = exportedLabelTable(labels, "DEFAULT_TOOL_LABELS");
 
     for (const [tool, label] of Object.entries(table)) {
-      const match = label.match(/^([A-Za-z]+): ([A-Z][a-z]+ing)(?: [A-Z][A-Za-z]*)?$/);
+      const match = /^([A-Za-z]+): ([A-Z][a-z]+ing)(?: [A-Z][A-Za-z]*)?$/.exec(label);
       assert.ok(match, `${tool} label "${label}" is not "Category: Doing [Object]"`);
     }
   },
@@ -97,18 +146,16 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const labels = await loadZentuiModule("tool-labels.js");
-    // SAFETY: the compiled package exports both label tables.
-    const running = labels.DEFAULT_TOOL_LABELS as Record<string, string>;
-    // SAFETY: the compiled package exports both label tables.
-    const finished = labels.DEFAULT_FINISHED_TOOL_LABELS as Record<string, string>;
+    const running = exportedLabelTable(labels, "DEFAULT_TOOL_LABELS");
+    const finished = exportedLabelTable(labels, "DEFAULT_FINISHED_TOOL_LABELS");
 
     assert.deepEqual(Object.keys(finished), Object.keys(running));
     for (const [tool, label] of Object.entries(finished)) {
-      const match = label.match(/^([A-Za-z]+): [A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?$/);
+      const match = /^([A-Za-z]+): [A-Z][A-Za-z]*(?: [A-Z][A-Za-z]*)?$/.exec(label);
       assert.ok(match, `${tool} label "${label}" is not "Category: Done [Object]"`);
       assert.equal(
-        match![1],
-        running[tool]!.split(":")[0],
+        match[1],
+        running[tool].split(":")[0],
         `${tool} changes category once it finishes`,
       );
     }
@@ -121,12 +168,10 @@ test(
   async () => {
     const labels = await loadZentuiModule("tool-labels.js");
     const workingLine = await loadZentuiModule("working-line.js");
-    // SAFETY: the compiled package exports this label table.
-    const table = labels.DEFAULT_TOOL_LABELS as Record<string, string>;
-    // SAFETY: the compiled package exports this label table.
-    const finished = labels.DEFAULT_FINISHED_TOOL_LABELS as Record<string, string>;
-    // SAFETY: the compiled package exports this cell budget as a number constant.
-    const max = workingLine.MAX_WORKING_LINE_TOOL_CELLS as number;
+    const table = exportedLabelTable(labels, "DEFAULT_TOOL_LABELS");
+    const finished = exportedLabelTable(labels, "DEFAULT_FINISHED_TOOL_LABELS");
+    const max = workingLine.MAX_WORKING_LINE_TOOL_CELLS;
+    assert.ok(isFiniteNumber(max), "the compiled package exports the cell budget as a number");
 
     for (const [tool, label] of [...Object.entries(table), ...Object.entries(finished)]) {
       assert.ok(
@@ -140,19 +185,15 @@ test(
 test("framed user messages pad only where configured", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
   const module = await loadZentuiModule("user-message-styles.js");
   const configModule = await loadZentuiModule("config.js");
-  // SAFETY: the compiled package exports this renderer.
-  const render = module.renderUserMessageStyle as (input: RuntimeValue) => string[];
-  // SAFETY: the compiled package exports this default config object.
-  const defaults = configModule.defaultConfig as RuntimeValue;
+  const render = exportedFunction(module, "renderUserMessageStyle");
+  const defaults = configModule.defaultConfig;
 
   const rowsFor = (paddingRows: string): number => {
-    // SAFETY: the clone copies the package's own default config, so it carries the asserted members.
-    const base = structuredClone(defaults) as {
-      components: { userMessages: { style: string; paddingRows: string } };
-    };
+    const base = structuredClone(defaults);
+    assert.ok(UserMessageConfig.check(base), "the default config carries user message styles");
     base.components.userMessages.style = "framed";
     base.components.userMessages.paddingRows = paddingRows;
-    return render({ text: "one line", width: 40, config: base }).length;
+    return renderedRowCount(render({ text: "one line", width: 40, config: base }));
   };
 
   const none = rowsFor("none");
@@ -164,32 +205,30 @@ test("framed user messages pad only where configured", { skip: SKIP_WITHOUT_ZENT
 test("the editor frame pads both ends on request", { skip: SKIP_WITHOUT_ZENTUI }, async () => {
   const ui = await loadZentuiModule("ui.js");
   const configModule = await loadZentuiModule("config.js");
-  // SAFETY: the compiled package exports this editor frame renderer.
-  const renderFrame = ui.renderPolishedEditorFrame as (options: RuntimeValue) => string[];
-  // SAFETY: the compiled package exports this default config object.
-  const defaults = configModule.defaultConfig as RuntimeValue;
+  const renderFrame = exportedFunction(ui, "renderPolishedEditorFrame");
+  const defaults = configModule.defaultConfig;
   const theme = { fg: (_role: string, text: string) => text, bold: (text: string) => text };
 
   const rowsFor = (paddingRows: string): number => {
-    // SAFETY: the clone copies the package's own default config, so it carries the asserted members.
-    const config = structuredClone(defaults) as {
-      components: { editor: { paddingRows: string } };
-    };
+    const config = structuredClone(defaults);
+    assert.ok(EditorConfig.check(config), "the default config carries editor settings");
     config.components.editor.paddingRows = paddingRows;
-    return renderFrame({
-      width: 60,
-      editorLines: ["hello"],
-      uiTheme: theme,
-      config,
-      modelMeta: {
-        modelLabel: "model",
-        modelId: "model",
-        modelName: "model",
-        providerLabel: "provider",
-        sessionName: "session",
-      },
-      thinkingLevel: "medium",
-    }).length;
+    return renderedRowCount(
+      renderFrame({
+        width: 60,
+        editorLines: ["hello"],
+        uiTheme: theme,
+        config,
+        modelMeta: {
+          modelLabel: "model",
+          modelId: "model",
+          modelName: "model",
+          providerLabel: "provider",
+          sessionName: "session",
+        },
+        thinkingLevel: "medium",
+      }),
+    );
   };
 
   const none = rowsFor("none");
@@ -207,10 +246,8 @@ test(
   { skip: SKIP_WITHOUT_ZENTUI },
   async () => {
     const configModule = await loadZentuiModule("config.js");
-    // SAFETY: the compiled package exports this default config object.
-    const defaults = configModule.defaultConfig as {
-      components: { editor: { paddingRows: string }; userMessages: { paddingRows: string } };
-    };
+    const defaults = configModule.defaultConfig;
+    assert.ok(ShippedPaddingConfig.check(defaults), "the default config carries padding settings");
     assert.equal(defaults.components.editor.paddingRows, "bottom");
     assert.equal(defaults.components.userMessages.paddingRows, "none");
   },

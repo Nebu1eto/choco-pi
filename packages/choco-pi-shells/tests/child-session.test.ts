@@ -61,8 +61,12 @@ test("unrelated errors from a valid child identity probe are not contained", () 
 
 test("array, function, and null-prototype registries follow the object-with-method rule", () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, MANAGER_KEY);
-  const nullProto = Object.create(null);
-  nullProto.isChildSessionId = () => true;
+  const nullProto: unknown = Object.defineProperty(Object.create(null), "isChildSessionId", {
+    value: () => true,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
   const arrayRegistry = Object.assign([], { isChildSessionId: () => true });
   try {
     for (const [value, expected] of [

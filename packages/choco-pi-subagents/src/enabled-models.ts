@@ -1,9 +1,14 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { arr, compile, obj, unknown } from "@earendil-works/pi-schema";
 import { readTextIfExists } from "./fs-async.ts";
 import type { ModelEntry } from "./model-resolver.ts";
 import { isString } from "./value-guards.ts";
+
+const isEnabledModelsSettings = compile(
+  obj({ enabledModels: arr(unknown()) }, { open: true }),
+).check;
 
 export interface ModelRegistryRef {
   getAll(): ModelEntry[];
@@ -18,8 +23,8 @@ async function readField(path: string): Promise<string[] | undefined> {
   try {
     const text = await readTextIfExists(path);
     if (text === undefined) return undefined;
-    const raw = JSON.parse(text);
-    if (Array.isArray(raw?.enabledModels)) {
+    const raw: unknown = JSON.parse(text);
+    if (isEnabledModelsSettings(raw)) {
       return raw.enabledModels.filter(isString);
     }
   } catch {}
@@ -48,7 +53,7 @@ async function revalidate(cwd: string): Promise<EnabledModelsSnapshot> {
   const [projectHash, globalHash] = await Promise.all([hashOf(project), hashOf(global)]);
   const hash = `${projectHash};${globalHash}`;
   const cached = snapshots.get(cwd);
-  if (cached !== undefined && cached.hash === hash) return cached;
+  if (cached?.hash === hash) return cached;
   const [projectPatterns, globalPatterns] = await Promise.all([
     readField(project),
     readField(global),

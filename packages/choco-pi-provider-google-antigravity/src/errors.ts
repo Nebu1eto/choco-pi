@@ -184,6 +184,35 @@ export function formatAntigravityErrorMessage(fields: AntigravityErrorFields): s
 const MESSAGE_PATTERN =
   /Google Antigravity [^()]*\(kind=([a-z_]+)((?:; [a-z_]+=[^;)]*)*)\)(?:: (.*))?/u;
 
+type MessageFieldParser = (fields: AntigravityErrorFields, value: string) => void;
+
+const MESSAGE_FIELD_PARSERS = new Map<string, MessageFieldParser>([
+  [
+    "status",
+    (fields, value) => {
+      if (/^[0-9]{3}$/u.test(value)) fields.status = Number(value);
+    },
+  ],
+  [
+    "reason",
+    (fields, value) => {
+      if (REASON_PATTERN.test(value)) fields.reason = value;
+    },
+  ],
+  [
+    "resets_at",
+    (fields, value) => {
+      if (ISO_PATTERN.test(value)) fields.resetsAt = value;
+    },
+  ],
+  [
+    "retry_after_ms",
+    (fields, value) => {
+      if (/^[0-9]{1,15}$/u.test(value)) fields.retryAfterMs = Number(value);
+    },
+  ],
+]);
+
 export function parseAntigravityErrorMessage(message: string): AntigravityErrorFields | undefined {
   const match = MESSAGE_PATTERN.exec(message);
   const kind = match?.[1];
@@ -192,14 +221,7 @@ export function parseAntigravityErrorMessage(message: string): AntigravityErrorF
   for (const pair of (match[2] ?? "").split("; ")) {
     const separator = pair.indexOf("=");
     if (separator <= 0) continue;
-    const key = pair.slice(0, separator);
-    const value = pair.slice(separator + 1);
-    if (key === "status" && /^[0-9]{3}$/u.test(value)) fields.status = Number(value);
-    else if (key === "reason" && REASON_PATTERN.test(value)) fields.reason = value;
-    else if (key === "resets_at" && ISO_PATTERN.test(value)) fields.resetsAt = value;
-    else if (key === "retry_after_ms" && /^[0-9]{1,15}$/u.test(value)) {
-      fields.retryAfterMs = Number(value);
-    }
+    MESSAGE_FIELD_PARSERS.get(pair.slice(0, separator))?.(fields, pair.slice(separator + 1));
   }
   if (match[3]) fields.detail = match[3];
   return fields;
@@ -365,25 +387,27 @@ export interface RpcClassificationOptions {
   now?: number | undefined;
 }
 
-export function antigravityErrorFromRpc(
-  rpc: AntigravityRpcError | undefined,
-  options: RpcClassificationOptions = {},
-): AntigravityError {
-  const now = options.now ?? Date.now();
-  const status =
-    options.httpStatus ?? (rpc?.code !== undefined && rpc.code >= 100 ? rpc.code : undefined);
-  const details = rpc?.details ?? [];
-  const reasons = details.flatMap((detail) => (detail.reason ? [detail.reason] : []));
-  const metadata = details.flatMap((detail) => Object.entries(detail.metadata ?? {}));
-  const violations = details.flatMap((detail) => detail.violations ?? []);
-  const rawMessage = rpc?.message ?? "";
+type RpcDetail = NonNullable<AntigravityRpcError["details"]>[number];
+type RpcViolation = NonNullable<RpcDetail["violations"]>[number];
 
+interface RpcTiming {
+  retryAfterMs: number | undefined;
+  resetsAt: string | undefined;
+  validationUrl: string | undefined;
+}
+
+function rpcTiming(
+  details: readonly RpcDetail[],
+  retryAfterHeader: string | null | undefined,
+  now: number,
+): RpcTiming {
   let retryAfterMs: number | undefined;
   for (const detail of details) {
     if (detail.retryDelay) retryAfterMs ??= parseDurationMs(detail.retryDelay);
   }
   let resetsAt: string | undefined;
   let validationUrl: string | undefined;
+  const metadata = details.flatMap((detail) => Object.entries(detail.metadata ?? {}));
   for (const [key, value] of metadata) {
     if (/validation_?url/iu.test(key)) validationUrl ??= acceptedValidationUrl(value);
     else if (/reset/iu.test(key)) {
@@ -391,41 +415,112 @@ export function antigravityErrorFromRpc(
       retryAfterMs ??= parseDurationMs(value);
     }
   }
-  retryAfterMs ??= retryAfterHeaderMs(options.retryAfterHeader, now);
+  retryAfterMs ??= retryAfterHeaderMs(retryAfterHeader, now);
+  return { retryAfterMs, resetsAt, validationUrl };
+}
 
+function kindFromReasons(reasons: readonly string[]): AntigravityErrorKind | undefined {
   let kind: AntigravityErrorKind | undefined;
   for (const reason of reasons) {
     if (CREDIT_REASONS.has(reason) || /CREDIT/u.test(reason)) kind ??= "credits_exhausted";
     kind ??= REASON_KINDS.get(reason);
   }
-  if (kind === undefined && validationUrl !== undefined) kind = "validation_required";
-  if (kind === undefined && violations.length > 0) {
-    const shortWindow = violations.some((violation) =>
-      /per_?(?:minute|second)/iu.test(`${violation.quotaId ?? ""} ${violation.quotaMetric ?? ""}`),
-    );
-    kind = shortWindow ? "rate_limited" : "quota_exhausted";
-  }
-  kind ??= kindForStatus(status) ?? (rpc?.status ? RPC_STATUS_KINDS.get(rpc.status) : undefined);
-  kind ??= "server";
+  return kind;
+}
 
-  if (kind === "rate_limited" && reasons.length === 0 && violations.length === 0) {
-    if (/quota/iu.test(rawMessage) && /reached|exhausted|exceeded/iu.test(rawMessage)) {
-      kind = "quota_exhausted";
-    }
-  }
-  if (kind === "invalid_request" && isContextOverflow(probeMessage(rawMessage))) {
-    kind = "context_overflow";
-  }
-  if (kind === "quota_exhausted" && resetsAt === undefined && retryAfterMs !== undefined) {
-    resetsAt = new Date(now + retryAfterMs).toISOString();
-  }
+function kindFromViolations(violations: readonly RpcViolation[]): AntigravityErrorKind | undefined {
+  if (violations.length === 0) return undefined;
+  const shortWindow = violations.some((violation) =>
+    /per_?(?:minute|second)/iu.test(`${violation.quotaId ?? ""} ${violation.quotaMetric ?? ""}`),
+  );
+  return shortWindow ? "rate_limited" : "quota_exhausted";
+}
 
+function kindFromRpcStatus(rpcStatus: string | undefined): AntigravityErrorKind | undefined {
+  return rpcStatus ? RPC_STATUS_KINDS.get(rpcStatus) : undefined;
+}
+
+interface RpcClassificationSignals {
+  reasons: readonly string[];
+  violations: readonly RpcViolation[];
+  validationUrl: string | undefined;
+  status: number | undefined;
+  rpcStatus: string | undefined;
+}
+
+function classifiedKind(signals: RpcClassificationSignals): AntigravityErrorKind {
+  return (
+    kindFromReasons(signals.reasons) ??
+    (signals.validationUrl === undefined ? undefined : "validation_required") ??
+    kindFromViolations(signals.violations) ??
+    kindForStatus(signals.status) ??
+    kindFromRpcStatus(signals.rpcStatus) ??
+    "server"
+  );
+}
+
+function effectiveResetsAt(
+  kind: AntigravityErrorKind,
+  resetsAt: string | undefined,
+  retryAfterMs: number | undefined,
+  now: number,
+): string | undefined {
+  if (kind !== "quota_exhausted" || resetsAt !== undefined || retryAfterMs === undefined)
+    return resetsAt;
+  return new Date(now + retryAfterMs).toISOString();
+}
+
+function refinedKind(
+  kind: AntigravityErrorKind,
+  rawMessage: string,
+  hasStructuredCause: boolean,
+): AntigravityErrorKind {
+  if (
+    kind === "rate_limited" &&
+    !hasStructuredCause &&
+    /quota/iu.test(rawMessage) &&
+    /reached|exhausted|exceeded/iu.test(rawMessage)
+  )
+    return "quota_exhausted";
+  if (kind === "invalid_request" && isContextOverflow(probeMessage(rawMessage)))
+    return "context_overflow";
+  return kind;
+}
+
+function rpcHttpStatus(
+  rpc: AntigravityRpcError | undefined,
+  httpStatus: number | undefined,
+): number | undefined {
+  if (httpStatus !== undefined) return httpStatus;
+  return rpc?.code !== undefined && rpc.code >= 100 ? rpc.code : undefined;
+}
+
+export function antigravityErrorFromRpc(
+  rpc: AntigravityRpcError | undefined,
+  options: RpcClassificationOptions = {},
+): AntigravityError {
+  const now = options.now ?? Date.now();
+  const status = rpcHttpStatus(rpc, options.httpStatus);
+  const details = rpc?.details ?? [];
+  const reasons = details.flatMap((detail) => (detail.reason ? [detail.reason] : []));
+  const violations = details.flatMap((detail) => detail.violations ?? []);
+  const rawMessage = rpc?.message ?? "";
+  const { retryAfterMs, resetsAt, validationUrl } = rpcTiming(
+    details,
+    options.retryAfterHeader,
+    now,
+  );
+  const kind = refinedKind(
+    classifiedKind({ reasons, violations, validationUrl, status, rpcStatus: rpc?.status }),
+    rawMessage,
+    reasons.length > 0 || violations.length > 0,
+  );
   return new AntigravityError({
     kind,
     status,
     reason: reasons.find((reason) => REASON_PATTERN.test(reason)),
     rpcStatus: rpc?.status,
-    resetsAt,
+    resetsAt: effectiveResetsAt(kind, resetsAt, retryAfterMs, now),
     retryAfterMs,
     detail: rawMessage || undefined,
     validationUrl,

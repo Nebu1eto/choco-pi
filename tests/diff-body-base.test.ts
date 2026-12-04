@@ -36,38 +36,42 @@ function fakeGit(world: World): FakeGit {
   let patches = 0;
   const ok = (stdout: string) => ({ stdout, stderr: "", code: 0 });
   const listing = ":100644 100644 aaaaaaa 0000000 M\0a.txt\0" + "1\t1\ta.txt\0";
-  const exec: ExecRunner = async (command, args) => {
+  const exec: ExecRunner = (command, args) => {
     assert.equal(command, "git");
     const subcommand = subcommandOf(args);
     if (subcommand === "rev-parse") {
       const wanted = args.find((arg) => arg.endsWith("^{object}"));
-      if (wanted === undefined) return ok(`${ROOT}\n`);
+      if (wanted === undefined) return Promise.resolve(ok(`${ROOT}\n`));
       const resolved = world.refs.get(wanted.slice(0, -"^{object}".length));
-      return resolved ? ok(`${resolved}\n`) : { stdout: "", stderr: "unknown revision", code: 1 };
+      return Promise.resolve(
+        resolved ? ok(`${resolved}\n`) : { stdout: "", stderr: "unknown revision", code: 1 },
+      );
     }
     if (subcommand === "status") {
       const records = [`# branch.oid ${world.head}`, "# branch.head main"];
       records.push(`1 .M N... 100644 100644 100644 ${id("a")} ${id("a")} a.txt`);
-      return ok(`${records.join("\0")}\0`);
+      return Promise.resolve(ok(`${records.join("\0")}\0`));
     }
-    if (subcommand === "cat-file") return ok("10\n");
+    if (subcommand === "cat-file") return Promise.resolve(ok("10\n"));
     if (subcommand === "diff-index" || subcommand === "diff-tree") {
-      if (!args.includes("--patch")) return ok(listing);
+      if (!args.includes("--patch")) return Promise.resolve(ok(listing));
       patches += 1;
       const [base, head] = revisionsOf(args, subcommand);
-      return ok(
-        [
-          "diff --git a/a.txt b/a.txt",
-          "--- a/a.txt",
-          "+++ b/a.txt",
-          "@@ -1 +1 @@",
-          `-base ${base}`,
-          `+head ${head ?? "worktree"}`,
-          "",
-        ].join("\n"),
+      return Promise.resolve(
+        ok(
+          [
+            "diff --git a/a.txt b/a.txt",
+            "--- a/a.txt",
+            "+++ b/a.txt",
+            "@@ -1 +1 @@",
+            `-base ${base}`,
+            `+head ${head ?? "worktree"}`,
+            "",
+          ].join("\n"),
+        ),
       );
     }
-    return { stdout: "", stderr: `unexpected ${subcommand}`, code: 1 };
+    return Promise.resolve({ stdout: "", stderr: `unexpected ${subcommand}`, code: 1 });
   };
   return { exec, patches: () => patches };
 }
@@ -84,8 +88,9 @@ function setup(world: World, source: DiffSource, sessionTree?: string) {
   const options: DiffStoreOptions = { cwd: ROOT, exec: git.exec, source };
   if (sessionTree !== undefined) {
     options.checkpoints = {
-      listTurns: async () => [],
-      sessionBaseline: async () => ({ kind: "checkpoint", tree: sessionTree, label: "turn 1" }),
+      listTurns: () => Promise.resolve([]),
+      sessionBaseline: () =>
+        Promise.resolve({ kind: "checkpoint", tree: sessionTree, label: "turn 1" }),
     };
   }
   const store = createDiffStore(options);

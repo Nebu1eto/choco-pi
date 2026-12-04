@@ -1,5 +1,6 @@
 import type { RuntimeValue } from "../tools/runtime-values.ts";
 import { isRuntimeFunction } from "../tools/runtime-values.ts";
+import { readObjectProperty } from "../clients/runtime-guards.ts";
 import { loadBootstrapClients } from "../clients/bootstrap.ts";
 import { reconcileCascadeNeighborLspErrors } from "../clients/widget-state.ts";
 import { getFormatService } from "../clients/format-service.ts";
@@ -31,67 +32,66 @@ export function registerTurnSummaryRenderer(activation: ExtensionActivation): vo
     try {
       pi.registerMessageRenderer(TURN_SUMMARY_CUSTOM_TYPE, renderTurnSummaryMessage);
     } catch (registerRendererErr) {
-      dbg(`turn-summary renderer registration failed: ${registerRendererErr}`);
+      dbg(`turn-summary renderer registration failed: ${String(registerRendererErr)}`);
     }
   }
 }
 
-export function registerQuietWindowHooks(activation: ExtensionActivation): void {
-  const {
-    pi,
+type DeferredDrainCtx = {
+  cwd?: string;
+  signal?: AbortSignal;
+  ui?: {
+    notify?: (message: string, level?: "info" | "warning" | "error") => void;
+    setStatus?: (id: string, text: string | undefined) => void;
+    theme?: LspStatusTheme;
+  };
+};
+
+type Runtime = ExtensionActivation["runtime"];
+
+async function runDeferredMutationDrain(
+  activation: ExtensionActivation,
+  ctx: DeferredDrainCtx,
+): Promise<void> {
+  const { runtime, cacheManager, getLensFlag, getLensFlagSource, updateLspStatus } = activation;
+  const currentSessionId = getStableSessionId(ctx);
+  const emission = classifyCurrentSessionEmission(ctx, currentSessionId);
+  if (emission === "concurrent-secondary") {
+    dbg(
+      `deferred_mutation_drain: concurrent secondary session detected — skipping (sessionId=${currentSessionId})`,
+    );
+    logLatency({
+      type: "phase",
+      filePath: ctx.cwd ?? "<choco-pi-lsp>",
+      phase: "agent_end_concurrent_secondary_skip",
+      durationMs: 0,
+      metadata: { sessionId: currentSessionId },
+    });
+    return;
+  }
+  await handleAgentEnd({
+    ctxCwd: ctx.cwd,
+    getFlag: (name: string, filePath?: string) => getLensFlag(name, filePath),
+    getFlagSource: (name: string, filePath?: string) => getLensFlagSource(name, filePath),
+    notify: (msg, level) => {
+      notifyUi(ctx, msg, level);
+    },
+    dbg,
     runtime,
     cacheManager,
-    activationState,
-    getLensFlag,
-    getLensFlagSource,
-    updateLspStatus,
-  } = activation;
-  type DeferredDrainCtx = {
-    cwd?: string;
-    signal?: AbortSignal;
-    ui?: {
-      setStatus?: (id: string, text: string | undefined) => void;
-      theme?: LspStatusTheme;
-    };
-  };
-
-  async function runDeferredMutationDrain(ctx: DeferredDrainCtx): Promise<void> {
-    const currentSessionId = getStableSessionId(ctx);
-    const emission = classifyCurrentSessionEmission(ctx, currentSessionId);
-    if (emission === "concurrent-secondary") {
-      dbg(
-        `deferred_mutation_drain: concurrent secondary session detected — skipping (sessionId=${currentSessionId})`,
-      );
-      logLatency({
-        type: "phase",
-        filePath: ctx.cwd ?? "<choco-pi-lsp>",
-        phase: "agent_end_concurrent_secondary_skip",
-        durationMs: 0,
-        metadata: { sessionId: currentSessionId },
-      });
-      return;
-    }
-    await handleAgentEnd({
-      ctxCwd: ctx.cwd,
-      getFlag: (name: string, filePath?: string) => getLensFlag(name, filePath),
-      getFlagSource: (name: string, filePath?: string) => getLensFlagSource(name, filePath),
-      notify: (msg, level) => notifyUi(ctx, msg, level),
-      dbg,
-      runtime,
-      cacheManager,
-      getFormatService: () => getFormatService(runtime.telemetrySessionId, true),
-      getAutofixClients: async () => {
-        const { biomeClient, ruffClient } = await loadBootstrapClients();
-        return { biomeClient, ruffClient };
-      },
-      currentSessionId,
-    });
-    if (ctx.ui?.setStatus && ctx.ui.theme) {
-      updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
-    }
+    getFormatService: () => getFormatService(runtime.telemetrySessionId, true),
+    getAutofixClients: async () => {
+      const { biomeClient, ruffClient } = await loadBootstrapClients();
+      return { biomeClient, ruffClient };
+    },
+    currentSessionId,
+  });
+  if (ctx.ui?.setStatus && ctx.ui.theme) {
+    updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
   }
+}
 
-  registerBuiltinQuietWindowTasks(() => runtime);
+function registerCascadeReconcile(runtime: Runtime): void {
   registerCascadeTierReconcileTask(() => getLSPService(), {
     onResolvedFound: ({ filePath, diagnostics }) => {
       const run = buildResolvedFoundCascadeRun(runtime.projectRoot, {
@@ -104,6 +104,86 @@ export function registerQuietWindowHooks(activation: ExtensionActivation): void 
       reconcileCascadeNeighborLspErrors(filePath, [], undefined, publishedAt);
     },
   });
+}
+
+type TurnSummaryEmitCtx = NonNullable<typeof processState.turnSummaryEmitCtx>;
+
+function isTurnSummaryEnabled(emitCtx: TurnSummaryEmitCtx): boolean | string | undefined {
+  try {
+    return emitCtx.getLensFlag("lens-turn-summary");
+  } catch (err) {
+    if (isStaleExtensionCtxError(err)) {
+      dbg(
+        "turn_summary_emit: skipped — captured pi ctx is stale (session replaced/reloaded before the quiet window ran)",
+      );
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+type TurnSummaryDetails = ReturnType<Runtime["turnSummary"]["consume"]>;
+
+type TurnSummaryDelivery = "delivered" | "unavailable" | "failed" | "stale";
+
+function sendTurnSummary(
+  emitCtx: TurnSummaryEmitCtx,
+  line: string,
+  details: TurnSummaryDetails,
+): TurnSummaryDelivery {
+  const hostPi = emitCtx.pi;
+  if (!isRuntimeFunction(readObjectProperty(hostPi, "sendMessage"))) {
+    dbg("turn-summary: pi.sendMessage unavailable on this host, skipping emit");
+    return "unavailable";
+  }
+  try {
+    hostPi.sendMessage({
+      customType: TURN_SUMMARY_CUSTOM_TYPE,
+      content: line,
+      display: true,
+      details,
+    });
+  } catch (sendErr) {
+    if (isStaleExtensionCtxError(sendErr)) {
+      dbg("turn_summary_emit: skipped emit — pi ctx went stale (session replaced/reloaded)");
+      return "stale";
+    }
+    dbg(`turn-summary sendMessage failed: ${String(sendErr)}`);
+    return "failed";
+  }
+  return "delivered";
+}
+
+function emitTurnSummary(runtime: Runtime): void {
+  const emitCtx = processState.turnSummaryEmitCtx;
+  if (!emitCtx || !emitCtx.isLensEnabled()) return;
+  if (!isTurnSummaryEnabled(emitCtx)) return;
+  if (runtime.turnSummary.isEmpty()) return;
+  const summaryStart = Date.now();
+  const cwd = runtime.projectRoot || process.cwd();
+  const details = runtime.turnSummary.consume(runtime.turnIndex, (fp) =>
+    toRunnerDisplayPath(cwd, fp),
+  );
+  if (sendTurnSummary(emitCtx, formatTurnSummaryLine(details), details) === "stale") return;
+  logLatency({
+    type: "phase",
+    toolName: "agent_settled",
+    filePath: cwd,
+    phase: "turn_summary",
+    durationMs: Date.now() - summaryStart,
+    metadata: {
+      files: details.files.length,
+      diagnostics: details.counts.diagnostics,
+      autofixes: details.counts.autofixes,
+      formats: details.counts.formats,
+    },
+  });
+}
+
+export function registerQuietWindowHooks(activation: ExtensionActivation): void {
+  const { pi, runtime, activationState, getLensFlag } = activation;
+  registerBuiltinQuietWindowTasks(() => runtime);
+  registerCascadeReconcile(runtime);
   processState.turnSummaryEmitCtx = {
     pi,
     getLensFlag: (name: string) => getLensFlag(name),
@@ -112,72 +192,17 @@ export function registerQuietWindowHooks(activation: ExtensionActivation): void 
   if (!processState.turnSummaryEmitRegistered) {
     processState.turnSummaryEmitRegistered = true;
     registerQuietWindowTask("turn_summary_emit", () => {
-      const emitCtx = processState.turnSummaryEmitCtx;
-      if (!emitCtx || !emitCtx.isLensEnabled()) return;
-      let turnSummaryEnabled: boolean | string | undefined;
-      try {
-        turnSummaryEnabled = emitCtx.getLensFlag("lens-turn-summary");
-      } catch (err) {
-        if (isStaleExtensionCtxError(err)) {
-          dbg(
-            "turn_summary_emit: skipped — captured pi ctx is stale (session replaced/reloaded before the quiet window ran)",
-          );
-          return;
-        }
-        throw err;
-      }
-      if (!turnSummaryEnabled) return;
-      if (runtime.turnSummary.isEmpty()) return;
-      const summaryStart = Date.now();
-      const cwd = runtime.projectRoot || process.cwd();
-      const details = runtime.turnSummary.consume(runtime.turnIndex, (fp) =>
-        toRunnerDisplayPath(cwd, fp),
-      );
-      const line = formatTurnSummaryLine(details);
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      const sendMessage = (emitCtx.pi as { sendMessage?: (msg: RuntimeValue) => void }).sendMessage;
-      if (isRuntimeFunction(sendMessage)) {
-        try {
-          sendMessage.call(emitCtx.pi, {
-            customType: TURN_SUMMARY_CUSTOM_TYPE,
-            content: line,
-            display: true,
-            details,
-          });
-        } catch (sendErr) {
-          if (isStaleExtensionCtxError(sendErr)) {
-            dbg("turn_summary_emit: skipped emit — pi ctx went stale (session replaced/reloaded)");
-            return;
-          }
-          dbg(`turn-summary sendMessage failed: ${sendErr}`);
-        }
-      } else {
-        dbg("turn-summary: pi.sendMessage unavailable on this host, skipping emit");
-      }
-      logLatency({
-        type: "phase",
-        toolName: "agent_settled",
-        filePath: cwd,
-        phase: "turn_summary",
-        durationMs: Date.now() - summaryStart,
-        metadata: {
-          files: details.files.length,
-          diagnostics: details.counts.diagnostics,
-          autofixes: details.counts.autofixes,
-          formats: details.counts.formats,
-        },
-      });
+      emitTurnSummary(runtime);
     });
   }
   try {
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    (pi as any).on("agent_settled", async (_event: RuntimeValue, ctx: DeferredDrainCtx) => {
+    pi.on("agent_settled", async (_event: RuntimeValue, ctx: DeferredDrainCtx) => {
       if (!activationState.lensEnabled) return;
       setAmbientAbortSignal(ctx?.signal);
       try {
-        await runDeferredMutationDrain(ctx);
+        await runDeferredMutationDrain(activation, ctx);
       } catch (drainErr) {
-        dbg(`agent_settled deferred_mutation_drain crashed: ${drainErr}`);
+        dbg(`agent_settled deferred_mutation_drain crashed: ${String(drainErr)}`);
       } finally {
         setAmbientAbortSignal(undefined);
       }
@@ -185,12 +210,12 @@ export function registerQuietWindowHooks(activation: ExtensionActivation): void 
         runtime,
         dbg,
         cwd: ctx?.cwd,
-      }).catch((err) => {
-        dbg(`quiet_window crashed: ${err}`);
+      }).catch((cause: unknown) => {
+        dbg(`quiet_window crashed: ${String(cause)}`);
       });
       dumpActiveHandles("agent_settled");
     });
   } catch (registerErr) {
-    dbg(`agent_settled registration failed (older pi host?): ${registerErr}`);
+    dbg(`agent_settled registration failed (older pi host?): ${String(registerErr)}`);
   }
 }

@@ -1,11 +1,11 @@
 import { rm } from "node:fs/promises";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { isJsonObject, isString, type JsonObject, type JsonValue } from "../../src/json.ts";
+import { isJsonObject, isString, type JsonObject } from "../../src/json.ts";
 import { FORBIDDEN_COMMANDS, type RequestLog } from "./wire.ts";
 
 function objectOf(line: string): JsonObject | undefined {
   try {
-    const value: JsonValue = JSON.parse(line);
+    const value: unknown = JSON.parse(line);
     return isJsonObject(value) ? value : undefined;
   } catch {
     return undefined;
@@ -27,11 +27,15 @@ export class GuardProxy {
 
   async start(): Promise<void> {
     await rm(this.listen, { force: true });
-    this.server = createServer((client) => this.serve(client));
+    this.server = createServer((client) => {
+      this.serve(client);
+    });
     const server = this.server;
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(this.listen, () => resolve());
+      server.listen(this.listen, () => {
+        resolve();
+      });
     });
   }
 
@@ -92,7 +96,9 @@ export class GuardProxy {
     upstream.on("end", () => client.end());
     client.on("close", () => {
       const timer = setTimeout(close, 30_000);
-      upstream.once("close", () => clearTimeout(timer));
+      upstream.once("close", () => {
+        clearTimeout(timer);
+      });
     });
     upstream.on("close", close);
     client.on("error", close);
@@ -107,7 +113,12 @@ export class GuardProxy {
     this.sockets.clear();
     const server = this.server;
     this.server = undefined;
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server)
+      await new Promise<void>((resolve) =>
+        server.close(() => {
+          resolve();
+        }),
+      );
     await rm(this.listen, { force: true });
   }
 }

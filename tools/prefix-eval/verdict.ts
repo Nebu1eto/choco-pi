@@ -64,7 +64,7 @@ function runCommand(command: string, cwd: string): Promise<CommandResult> {
 
 function passingTests(output: string): number {
   const cleanOutput = stripVTControlCharacters(output);
-  const match = cleanOutput.match(/\bpass\s+(\d+)/);
+  const match = /\bpass\s+(\d+)/.exec(cleanOutput);
   return match?.[1] ? Number(match[1]) : 0;
 }
 

@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import {
   getCompiledSemanticActionCommandIndex,
   isCompiledSemanticActionFindCommand,
@@ -36,6 +38,7 @@ export function formatSemanticActionCompactLine(
   compiled: CompiledAgentBrowserSemanticAction,
 ): string {
   const target = formatSemanticActionTarget(compiled);
+  const actionName: string = compiled.action;
   switch (compiled.action) {
     case "click":
       return `Clicked: ${target}`;
@@ -46,7 +49,7 @@ export function formatSemanticActionCompactLine(
     case "select":
       return `Selected: ${target}`;
     default:
-      return `${compiled.action}: ${target}`;
+      return `${actionName}: ${target}`;
   }
 }
 
@@ -68,9 +71,9 @@ export function resolvePresentationCommandInfo(
   return { ...commandInfo, command: presentationCommand };
 }
 
-export function shouldCaptureSemanticActionNavigationSummary<Value>(
+export function shouldCaptureSemanticActionNavigationSummary(
   compiled: CompiledAgentBrowserSemanticAction | undefined,
-  data: Value,
+  data: RuntimeValue,
 ): boolean {
   if (!compiled || !SEMANTIC_NAVIGATION_PROBE_ACTIONS.has(compiled.action)) return false;
   if (!isCompiledSemanticActionFindCommand(compiled)) return false;

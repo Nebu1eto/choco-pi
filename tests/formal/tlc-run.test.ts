@@ -13,7 +13,11 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TLC = path.join(ROOT, "profile", "skills", "formal-verify", "scripts", "tlc.ts");
 const SPECS = path.join(ROOT, "tests", "fixtures", "tlc", "specs");
-const JAR = process.env.CHOCO_PI_TLA2TOOLS || path.join(ROOT, "formal", ".tools", "tla2tools.jar");
+const configuredJar = process.env.CHOCO_PI_TLA2TOOLS;
+const JAR =
+  configuredJar === undefined || configuredJar === ""
+    ? path.join(ROOT, "formal", ".tools", "tla2tools.jar")
+    : configuredJar;
 
 type Run = { code: number | null; result: CheckResult; elapsedMs: number };
 
@@ -78,8 +82,12 @@ async function probeTlc(): Promise<string | undefined> {
   }
   const java = await new Promise<boolean>((resolve) => {
     const child = spawn("java", ["-version"], { stdio: "ignore" });
-    child.once("error", () => resolve(false));
-    child.once("close", (code) => resolve(code === 0));
+    child.once("error", () => {
+      resolve(false);
+    });
+    child.once("close", (code) => {
+      resolve(code === 0);
+    });
   });
   return java ? undefined : "java is not on PATH";
 }
@@ -87,13 +95,13 @@ async function probeTlc(): Promise<string | undefined> {
 const skipReason = await probeTlc();
 if (skipReason) process.stdout.write(`# tlc-run: skipping real-TLC tests: ${skipReason}\n`);
 
-describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
-  const jar = ["--jar", JAR];
+const JAR_ARGS = ["--jar", JAR];
 
+describe("tlc.ts against real TLC: verdicts", { skip: skipReason ?? false }, () => {
   test("a model whose rules all hold passes", async () => {
     const dir = path.join(SPECS, "pass");
     const before = await readdir(dir);
-    const { code, result } = await runTlc([...spec("pass", "Turnstile"), ...jar]);
+    const { code, result } = await runTlc([...spec("pass", "Turnstile"), ...JAR_ARGS]);
     assert.equal(code, 0);
     assert.equal(result.status, "pass");
     assert.deepEqual(
@@ -112,7 +120,7 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
   });
 
   test("each violated invariant gets its own shortest trace", async () => {
-    const { code, result } = await runTlc([...spec("violated", "Transfer"), ...jar]);
+    const { code, result } = await runTlc([...spec("violated", "Transfer"), ...JAR_ARGS]);
     assert.equal(code, 3);
     assert.equal(result.status, "violated");
     assert.equal(rule(result.invariants, "TypeOK").status, "holds");
@@ -140,7 +148,7 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
   });
 
   test("deadlock variant: found when checked, absent with --no-deadlock", async () => {
-    const found = await runTlc([...spec("violated", "Transfer", "TransferDeadlock"), ...jar]);
+    const found = await runTlc([...spec("violated", "Transfer", "TransferDeadlock"), ...JAR_ARGS]);
     assert.equal(found.code, 3);
     assert.equal(found.result.status, "violated");
     assert.equal(found.result.deadlock.found, true);
@@ -149,21 +157,23 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
 
     const off = await runTlc([
       ...spec("violated", "Transfer", "TransferDeadlock"),
-      ...jar,
+      ...JAR_ARGS,
       "--no-deadlock",
     ]);
     assert.equal(off.code, 0);
     assert.equal(off.result.status, "pass");
     assert.deepEqual(off.result.deadlock, { checked: false, found: false });
   });
+});
 
+describe("tlc.ts against real TLC: errors and bounds", { skip: skipReason ?? false }, () => {
   test("a parse error and a semantic error are errors", async () => {
-    const parse = await runTlc([...spec("broken", "Broken"), ...jar]);
+    const parse = await runTlc([...spec("broken", "Broken"), ...JAR_ARGS]);
     assert.equal(parse.code, 2);
     assert.equal(parse.result.status, "error");
     assert.match(parse.result.errors.join("\n"), /SANY could not parse[\s\S]*Parse Error/);
 
-    const semantic = await runTlc([...spec("broken", "Undefined"), ...jar]);
+    const semantic = await runTlc([...spec("broken", "Undefined"), ...JAR_ARGS]);
     assert.equal(semantic.code, 2);
     assert.equal(semantic.result.status, "error");
     assert.match(semantic.result.errors.join("\n"), /Unknown operator/);
@@ -172,7 +182,7 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
   test("hitting the state bound is inconclusive", async () => {
     const { code, result } = await runTlc([
       ...spec("unbounded", "Unbounded"),
-      ...jar,
+      ...JAR_ARGS,
       "--max-states",
       "500",
     ]);
@@ -186,7 +196,7 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
   test("running out of time is inconclusive and stops TLC", async () => {
     const { code, result, elapsedMs } = await runTlc([
       ...spec("unbounded", "Unbounded"),
-      ...jar,
+      ...JAR_ARGS,
       "--max-states",
       "1000000000",
       "--timeout-ms",
@@ -200,62 +210,125 @@ describe("tlc.ts against real TLC", { skip: skipReason ?? false }, () => {
   });
 });
 
-describe("tlc.ts with a fake Java", () => {
-  let dir = "";
-  let java = "";
-  const pidFile = () => path.join(dir, "pid");
+const FAKE_JAVA_SOURCE = [
+  `#!${process.execPath}`,
+  'import { writeFile } from "node:fs/promises";',
+  "const args = process.argv.slice(2);",
+  "const mode = process.env.FAKE_TLC_MODE;",
+  'if (args.includes("-version")) {',
+  "  process.stderr.write('openjdk version \"21.0.1\" 2024-01-01\\n');",
+  '} else if (args.includes("tla2sany.SANY")) {',
+  '  process.stdout.write("Semantic processing of module Turnstile\\n");',
+  '} else if (mode === "hang") {',
+  '  await writeFile(process.env.FAKE_TLC_PID ?? "", String(process.pid));',
+  "  setInterval(() => {}, 1000);",
+  "} else {",
+  '  process.stdout.write(process.env.FAKE_TLC_OUTPUT ?? "");',
+  "  if (process.env.FAKE_TLC_STDERR) process.stderr.write(`${process.env.FAKE_TLC_STDERR}\\n`);",
+  "  process.exitCode = Number(process.env.FAKE_TLC_EXIT ?? 0);",
+  "}",
+  "",
+].join("\n");
 
+type FakeJava = { dir: string; java: string };
+
+function useFakeJava(): FakeJava {
+  const fixture: FakeJava = { dir: "", java: "" };
   before(async () => {
-    dir = await mkdtemp(path.join(tmpdir(), "tlc-run-test-"));
-    java = path.join(dir, "fake-java.ts");
-    const source = [
-      `#!${process.execPath}`,
-      'import { writeFile } from "node:fs/promises";',
-      "const args = process.argv.slice(2);",
-      "const mode = process.env.FAKE_TLC_MODE;",
-      'if (args.includes("-version")) {',
-      "  process.stderr.write('openjdk version \"21.0.1\" 2024-01-01\\n');",
-      '} else if (args.includes("tla2sany.SANY")) {',
-      '  process.stdout.write("Semantic processing of module Turnstile\\n");',
-      '} else if (mode === "hang") {',
-      '  await writeFile(process.env.FAKE_TLC_PID ?? "", String(process.pid));',
-      "  setInterval(() => {}, 1000);",
-      "} else {",
-      '  process.stdout.write(process.env.FAKE_TLC_OUTPUT ?? "");',
-      "  if (process.env.FAKE_TLC_STDERR) process.stderr.write(`${process.env.FAKE_TLC_STDERR}\\n`);",
-      "  process.exitCode = Number(process.env.FAKE_TLC_EXIT ?? 0);",
-      "}",
-      "",
-    ].join("\n");
-    await writeFile(java, source);
-    await chmod(java, 0o755);
+    fixture.dir = await mkdtemp(path.join(tmpdir(), "tlc-run-test-"));
+    fixture.java = path.join(fixture.dir, "fake-java.ts");
+    await writeFile(fixture.java, FAKE_JAVA_SOURCE);
+    await chmod(fixture.java, 0o755);
   });
-
   after(async () => {
-    await rm(dir, { recursive: true, force: true });
+    await rm(fixture.dir, { recursive: true, force: true });
   });
+  return fixture;
+}
 
+function pidFile(fixture: FakeJava): string {
+  return path.join(fixture.dir, "pid");
+}
+
+function fakeTlc(fixture: FakeJava, output: string, exit: number, mode: string, stderr: string) {
+  return runTlc(
+    [
+      ...spec("pass", "Turnstile"),
+      "--jar",
+      path.join(SPECS, "pass", "Turnstile.tla"),
+      "--timeout-ms",
+      "20000",
+    ],
+    {
+      CHOCO_PI_JAVA: fixture.java,
+      FAKE_TLC_OUTPUT: output,
+      FAKE_TLC_EXIT: String(exit),
+      FAKE_TLC_MODE: mode,
+      FAKE_TLC_PID: pidFile(fixture),
+      FAKE_TLC_STDERR: stderr,
+    },
+  );
+}
+
+function msg(code: number, level: number, ...lines: string[]): string {
+  return [`@!@!@STARTMSG ${code}:${level} @!@!@`, ...lines, `@!@!@ENDMSG ${code} @!@!@`].join("\n");
+}
+
+const VERSION = msg(2262, 0, "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)");
+const SUCCESS = msg(2193, 0, "Model checking completed. No error has been found.");
+const STATS = msg(2199, 0, "8 states generated, 7 distinct states found, 0 states left on queue.");
+const DEPTH = msg(2194, 0, "The depth of the complete state graph search is 7.");
+const FINISHED = msg(2186, 0, "Finished in 214ms at (2026-11-10 15:39:43)");
+const complete = (...parts: string[]) => `${parts.join("\n")}\n`;
+
+const MALFORMED_COMPLETE_RUNS: [string, string, string?][] = [
+  [
+    "an ENDMSG with nothing open",
+    complete(VERSION, SUCCESS, "@!@!@ENDMSG 2193 @!@!@", STATS, DEPTH, FINISHED),
+  ],
+  [
+    "a level outside TLC's range",
+    complete(VERSION, SUCCESS.replace("2193:0", "2193:9"), STATS, DEPTH, FINISHED),
+  ],
+  ["the success message twice", complete(VERSION, SUCCESS, SUCCESS, STATS, DEPTH, FINISHED)],
+  ["the finished message twice", complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, FINISHED)],
+  ["finished before success", complete(VERSION, STATS, DEPTH, FINISHED, SUCCESS)],
+  ["no statistics", complete(VERSION, SUCCESS, DEPTH, FINISHED)],
+  [
+    "unreadable statistics",
+    complete(VERSION, SUCCESS, msg(2199, 0, "many states generated"), DEPTH, FINISHED),
+  ],
+  ["statistics twice", complete(VERSION, SUCCESS, STATS, STATS, DEPTH, FINISHED)],
+  [
+    "a message after finished",
+    complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, msg(2200, 0, "Progress")),
+  ],
+  [
+    "text after finished",
+    complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, "Exception in thread main"),
+  ],
+  [
+    "a trace state with no violation",
+    complete(
+      VERSION,
+      msg(2217, 4, "1: <Initial predicate>", "x = 0"),
+      SUCCESS,
+      STATS,
+      DEPTH,
+      FINISHED,
+    ),
+  ],
+  [
+    "unexpected stderr",
+    complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED),
+    "java.lang.OutOfMemoryError: Java heap space",
+  ],
+];
+
+describe("tlc.ts with a fake Java: malformed TLC output", () => {
+  const fixture = useFakeJava();
   const fake = (output: string, exit: number, mode = "", stderr = "") =>
-    runTlc(
-      [
-        ...spec("pass", "Turnstile"),
-        "--jar",
-        path.join(SPECS, "pass", "Turnstile.tla"),
-        "--timeout-ms",
-        "20000",
-      ],
-      {
-        CHOCO_PI_JAVA: java,
-        FAKE_TLC_OUTPUT: output,
-        FAKE_TLC_EXIT: String(exit),
-        FAKE_TLC_MODE: mode,
-        FAKE_TLC_PID: pidFile(),
-        FAKE_TLC_STDERR: stderr,
-      },
-    );
-
-  const msg = (code: number, level: number, ...lines: string[]) =>
-    [`@!@!@STARTMSG ${code}:${level} @!@!@`, ...lines, `@!@!@ENDMSG ${code} @!@!@`].join("\n");
+    fakeTlc(fixture, output, exit, mode, stderr);
 
   test("garbage output is an error, whatever the exit code", async () => {
     for (const exit of [0, 12]) {
@@ -292,17 +365,12 @@ describe("tlc.ts with a fake Java", () => {
     assert.equal(code, 2);
     assert.match(result.errors.join("\n"), /does not name the rule/);
   });
+});
 
-  const VERSION = msg(2262, 0, "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)");
-  const SUCCESS = msg(2193, 0, "Model checking completed. No error has been found.");
-  const STATS = msg(
-    2199,
-    0,
-    "8 states generated, 7 distinct states found, 0 states left on queue.",
-  );
-  const DEPTH = msg(2194, 0, "The depth of the complete state graph search is 7.");
-  const FINISHED = msg(2186, 0, "Finished in 214ms at (2026-11-10 15:39:43)");
-  const complete = (...parts: string[]) => `${parts.join("\n")}\n`;
+describe("tlc.ts with a fake Java: complete runs", () => {
+  const fixture = useFakeJava();
+  const fake = (output: string, exit: number, mode = "", stderr = "") =>
+    fakeTlc(fixture, output, exit, mode, stderr);
 
   test("control: a well-formed complete run passes", async () => {
     const { code, result } = await fake(complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED), 0);
@@ -327,49 +395,7 @@ describe("tlc.ts with a fake Java", () => {
   });
 
   test("other malformed or contradictory complete runs are errors", async () => {
-    const cases: [string, string, string?][] = [
-      [
-        "an ENDMSG with nothing open",
-        complete(VERSION, SUCCESS, "@!@!@ENDMSG 2193 @!@!@", STATS, DEPTH, FINISHED),
-      ],
-      [
-        "a level outside TLC's range",
-        complete(VERSION, SUCCESS.replace("2193:0", "2193:9"), STATS, DEPTH, FINISHED),
-      ],
-      ["the success message twice", complete(VERSION, SUCCESS, SUCCESS, STATS, DEPTH, FINISHED)],
-      ["the finished message twice", complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, FINISHED)],
-      ["finished before success", complete(VERSION, STATS, DEPTH, FINISHED, SUCCESS)],
-      ["no statistics", complete(VERSION, SUCCESS, DEPTH, FINISHED)],
-      [
-        "unreadable statistics",
-        complete(VERSION, SUCCESS, msg(2199, 0, "many states generated"), DEPTH, FINISHED),
-      ],
-      ["statistics twice", complete(VERSION, SUCCESS, STATS, STATS, DEPTH, FINISHED)],
-      [
-        "a message after finished",
-        complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, msg(2200, 0, "Progress")),
-      ],
-      [
-        "text after finished",
-        complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED, "Exception in thread main"),
-      ],
-      [
-        "a trace state with no violation",
-        complete(
-          VERSION,
-          msg(2217, 4, "1: <Initial predicate>", "x = 0"),
-          SUCCESS,
-          STATS,
-          DEPTH,
-          FINISHED,
-        ),
-      ],
-      [
-        "unexpected stderr",
-        complete(VERSION, SUCCESS, STATS, DEPTH, FINISHED),
-        "java.lang.OutOfMemoryError: Java heap space",
-      ],
-    ];
+    const cases = MALFORMED_COMPLETE_RUNS;
     const accepted: string[] = [];
     for (const [label, output, stderr] of cases) {
       const { code, result } = await fake(output, 0, "", stderr);
@@ -389,6 +415,10 @@ describe("tlc.ts with a fake Java", () => {
     );
     assert.equal(code, 0, JSON.stringify(result.errors));
   });
+});
+
+describe("tlc.ts with a fake Java: process and setup failures", () => {
+  const fixture = useFakeJava();
 
   test("a hung TLC is killed at the time limit", async () => {
     const { code, result, elapsedMs } = await runTlc(
@@ -399,23 +429,26 @@ describe("tlc.ts with a fake Java", () => {
         "--timeout-ms",
         "1500",
       ],
-      { CHOCO_PI_JAVA: java, FAKE_TLC_MODE: "hang", FAKE_TLC_PID: pidFile() },
+      { CHOCO_PI_JAVA: fixture.java, FAKE_TLC_MODE: "hang", FAKE_TLC_PID: pidFile(fixture) },
     );
     assert.equal(code, 4);
     assert.equal(result.status, "inconclusive");
     assert.ok(elapsedMs < 10_000, `took ${elapsedMs} ms`);
-    const pid = Number(await readFile(pidFile(), "utf8"));
+    const pid = Number(await readFile(pidFile(fixture), "utf8"));
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the fake TLC process is gone");
   });
 
   test("a missing jar is an error that names the setup command by absolute path", async () => {
-    const { code, result } = await runTlc([...spec("pass", "Turnstile"), "--tools-dir", dir], {
-      CHOCO_PI_JAVA: java,
-    });
+    const { code, result } = await runTlc(
+      [...spec("pass", "Turnstile"), "--tools-dir", fixture.dir],
+      {
+        CHOCO_PI_JAVA: fixture.java,
+      },
+    );
     assert.equal(code, 2);
     const setup = path.join(ROOT, "profile", "skills", "formal-verify", "scripts", "tlc-setup.ts");
     assert.ok(
-      result.errors.join("\n").includes(`run node ${setup} --dir ${dir}`),
+      result.errors.join("\n").includes(`run node ${setup} --dir ${fixture.dir}`),
       result.errors.join("\n"),
     );
   });
@@ -423,7 +456,7 @@ describe("tlc.ts with a fake Java", () => {
   test("Java missing from PATH is an error that says what to install", async () => {
     const { code, result } = await runTlc(
       [...spec("pass", "Turnstile"), "--jar", path.join(SPECS, "pass", "Turnstile.tla")],
-      { PATH: dir },
+      { PATH: fixture.dir },
     );
     assert.equal(code, 2);
     const errors = result.errors.join("\n");
@@ -433,7 +466,7 @@ describe("tlc.ts with a fake Java", () => {
   });
 
   test("a Java older than 11 is an error that says what to install", async () => {
-    const old = path.join(dir, "old-java.ts");
+    const old = path.join(fixture.dir, "old-java.ts");
     await writeFile(
       old,
       `#!${process.execPath}\nprocess.stderr.write('java version "1.8.0_402"\\n');\n`,
@@ -451,7 +484,7 @@ describe("tlc.ts with a fake Java", () => {
   });
 
   test("a config rule list it cannot read is an error", async () => {
-    const cfg = path.join(dir, "Bad.cfg");
+    const cfg = path.join(fixture.dir, "Bad.cfg");
     await writeFile(cfg, "SPECIFICATION Spec\nINVARIANT TypeOK, Bounded\n");
     const { code, result } = await runTlc(
       [
@@ -462,7 +495,7 @@ describe("tlc.ts with a fake Java", () => {
         "--jar",
         path.join(SPECS, "pass", "Turnstile.tla"),
       ],
-      { CHOCO_PI_JAVA: java },
+      { CHOCO_PI_JAVA: fixture.java },
     );
     assert.equal(code, 2);
     assert.match(result.errors.join("\n"), /list operator names separated by spaces/);

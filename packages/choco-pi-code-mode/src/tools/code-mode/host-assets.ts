@@ -1,3 +1,5 @@
+import { join } from "node:path";
+
 export const HOST_RELEASE = "rust-v0.145.0";
 
 export const HOST_ASSETS = {
@@ -35,6 +37,18 @@ const hostAssets: HostAssetMap = HOST_ASSETS;
 
 export function codeModeHostBinaryName(platform: string): string {
   return platform === "win32" ? "codex-code-mode-host.exe" : "codex-code-mode-host";
+}
+
+/** Agent-directory-relative path where the downloaded Code Mode host binary for a target is cached. */
+export function codeModeHostCacheRelativePath(platform: string, arch: string): string {
+  return join(
+    "cache",
+    "pi-codex-conversion",
+    "code-mode",
+    HOST_RELEASE,
+    `${platform}-${arch}`,
+    codeModeHostBinaryName(platform),
+  );
 }
 
 export function resolveCodeModeHostAsset(

@@ -4,6 +4,16 @@ import { extname } from "node:path";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  defaultExtensionContext,
+  loadFixtureExtension,
+  makeExtensionUIContext,
+  plainTheme,
+  testModel,
+} from "./helpers/host-fixtures.ts";
+import { importModuleRecord } from "./helpers/runtime-load.ts";
+import { exportedValue } from "./test-fixtures.ts";
 
 const STALE_CONTEXT_MESSAGE = "This extension ctx is stale after session replacement or reload.";
 const SYNTHETIC_CONFIG_UPDATED_EVENT = "synthetic:config:updated";
@@ -89,47 +99,48 @@ type ActivateQuotaWarnings = (
 ) => Promise<void>;
 
 const syntheticPackageUrl = new URL("../packages/choco-pi-provider-synthetic/", import.meta.url);
-// SAFETY: These local module paths are fixed, and the assertions describe only their exported activators.
-const usageRuntime = (await import(
-  new URL("extensions/usage-status/runtime.ts", syntheticPackageUrl).href
-)) as { activateUsageStatus: ActivateUsageStatus };
-// SAFETY: These local module paths are fixed, and the assertions describe only their exported activators.
-const warningsRuntime = (await import(
-  new URL("extensions/quota-warnings/runtime.ts", syntheticPackageUrl).href
-)) as { activateQuotaWarnings: ActivateQuotaWarnings };
-const { activateUsageStatus } = usageRuntime;
-const { activateQuotaWarnings } = warningsRuntime;
 
-type LifecycleHandler = (
-  event: Record<string, never>,
-  ctx: ExtensionContext,
-) => void | Promise<void>;
+function isActivateUsageStatus(value: RuntimeValue): value is ActivateUsageStatus {
+  return isFunction(value);
+}
+
+function isActivateQuotaWarnings(value: RuntimeValue): value is ActivateQuotaWarnings {
+  return isFunction(value);
+}
+
+async function syntheticRuntime(path: string): Promise<Record<string, RuntimeValue>> {
+  return importModuleRecord(new URL(path, syntheticPackageUrl).href);
+}
+
+const activateUsageStatus = exportedValue(
+  await syntheticRuntime("extensions/usage-status/runtime.ts"),
+  "activateUsageStatus",
+  isActivateUsageStatus,
+);
+const activateQuotaWarnings = exportedValue(
+  await syntheticRuntime("extensions/quota-warnings/runtime.ts"),
+  "activateQuotaWarnings",
+  isActivateQuotaWarnings,
+);
+
 interface ConfigEventData {
   config: ResolvedSyntheticConfig;
 }
-type ExtensionEventHandler = (data: ConfigEventData) => void;
+type ExtensionEventHandler = (data: RuntimeValue) => void;
 
-function createExtensionApi() {
-  const lifecycleHandlers = new Map<string, LifecycleHandler>();
+async function loadSynthetic(activate: (pi: ExtensionAPI) => Promise<void>) {
   const extensionHandlers = new Map<string, ExtensionEventHandler>();
-  // SAFETY: The extensions only use the on/events members implemented by this fixture.
-  const pi = Object.assign(Object.create(null) as ExtensionAPI, {
-    on(event: string, handler: LifecycleHandler) {
-      lifecycleHandlers.set(event, handler);
+  const events: ExtensionAPI["events"] = {
+    on(event, handler) {
+      extensionHandlers.set(event, handler);
+      return () => undefined;
     },
-    events: {
-      on(event: string, handler: ExtensionEventHandler) {
-        extensionHandlers.set(event, handler);
-        return () => {};
-      },
-      emit() {},
-    },
-  });
-
+    emit: () => undefined,
+  };
+  const extension = await loadFixtureExtension(activate, { events });
   return {
-    pi,
-    invoke(event: string, ctx: ExtensionContext) {
-      return lifecycleHandlers.get(event)?.({}, ctx);
+    async invoke(event: string, ctx: ExtensionContext): Promise<void> {
+      for (const handler of extension.handlers(event)) await handler({ type: event }, ctx);
     },
     emit(event: string, data: ConfigEventData) {
       extensionHandlers.get(event)?.(data);
@@ -142,33 +153,33 @@ function createContext() {
   let accesses = 0;
   const statuses: Array<[string, string | undefined]> = [];
   const notifications: Array<[string, string | undefined]> = [];
-  const ui = {
-    setStatus(id: string, value: string | undefined) {
+  const ui = makeExtensionUIContext({
+    setStatus(id, value) {
       statuses.push([id, value]);
     },
-    notify(message: string, level?: string) {
+    notify(message, level) {
       notifications.push([message, level]);
     },
-    theme: { fg: (_color: string, text: string) => text },
-  };
+    theme: plainTheme(),
+  });
+  const syntheticModel = testModel("synthetic", "synthetic-test");
   const read = <T>(value: T): T => {
     accesses += 1;
     if (stale) throw new Error(STALE_CONTEXT_MESSAGE);
     return value;
   };
-  const fixture = {
+  const ctx: ExtensionContext = {
+    ...defaultExtensionContext(),
     get hasUI() {
       return read(true);
     },
     get model() {
-      return read({ provider: "synthetic" });
+      return read(syntheticModel);
     },
     get ui() {
       return read(ui);
     },
   };
-  // SAFETY: The fixture supplies every context member exercised by these extensions.
-  const ctx = fixture as ExtensionContext;
 
   return {
     ctx,
@@ -235,7 +246,7 @@ function createUsageFixture() {
   let readRespond: ((value: SyntheticQuotasSnapshotPayload | undefined) => void) | undefined;
   let requestRespond: ((value: SyntheticQuotasSnapshotPayload | undefined) => void) | undefined;
   const dependencies = {
-    ensureConfig: async () => usageConfig,
+    ensureConfig: () => Promise.resolve(usageConfig),
     publishConfig() {},
     read(_pi: ExtensionAPI, respond: (value: SyntheticQuotasSnapshotPayload | undefined) => void) {
       readRespond = respond;
@@ -261,7 +272,7 @@ function createWarningsFixture(historyGate = deferred()) {
   let initializeCount = 0;
   let evaluations = 0;
   const dependencies = {
-    ensureConfig: async () => warningConfig,
+    ensureConfig: () => Promise.resolve(warningConfig),
     publishConfig() {},
     createHistory: () => ({
       initialize() {
@@ -304,7 +315,7 @@ function createWarningsFixture(historyGate = deferred()) {
 }
 
 async function shutdownAndStale(
-  api: ReturnType<typeof createExtensionApi>,
+  api: Awaited<ReturnType<typeof loadSynthetic>>,
   oldContext: ReturnType<typeof createContext>,
 ): Promise<number> {
   await api.invoke("session_shutdown", createContext().ctx);
@@ -314,11 +325,10 @@ async function shutdownAndStale(
 
 test("usage status ignores stale deferred reads and requests after shutdown", async () => {
   for (const continuation of ["read", "request"] as const) {
-    const api = createExtensionApi();
     const fixture = createUsageFixture();
     const oldContext = createContext();
-    await activateUsageStatus(api.pi, fixture.dependencies);
-    api.invoke("session_start", oldContext.ctx);
+    const api = await loadSynthetic((pi) => activateUsageStatus(pi, fixture.dependencies));
+    void api.invoke("session_start", oldContext.ctx);
 
     if (continuation === "request") {
       fixture.readRespond()?.(undefined);
@@ -336,13 +346,12 @@ test("usage status ignores stale deferred reads and requests after shutdown", as
 });
 
 test("usage status keeps the current generation live after a cancelled switch", async () => {
-  const api = createExtensionApi();
   const fixture = createUsageFixture();
   const currentContext = createContext();
-  await activateUsageStatus(api.pi, fixture.dependencies);
+  const api = await loadSynthetic((pi) => activateUsageStatus(pi, fixture.dependencies));
 
-  api.invoke("session_start", currentContext.ctx);
-  api.invoke("session_before_switch", currentContext.ctx);
+  void api.invoke("session_start", currentContext.ctx);
+  void api.invoke("session_before_switch", currentContext.ctx);
   fixture.readRespond()?.(undefined);
   fixture.requestRespond()?.(snapshot);
 
@@ -351,11 +360,10 @@ test("usage status keeps the current generation live after a cancelled switch", 
 
 test("quota warnings ignore stale deferred reads and requests after shutdown", async () => {
   for (const continuation of ["read", "request"] as const) {
-    const api = createExtensionApi();
     const fixture = createWarningsFixture();
     const oldContext = createContext();
-    await activateQuotaWarnings(api.pi, fixture.dependencies);
-    api.invoke("session_start", oldContext.ctx);
+    const api = await loadSynthetic((pi) => activateQuotaWarnings(pi, fixture.dependencies));
+    void api.invoke("session_start", oldContext.ctx);
 
     if (continuation === "request") {
       fixture.readRespond()?.(undefined);
@@ -374,16 +382,15 @@ test("quota warnings ignore stale deferred reads and requests after shutdown", a
 });
 
 test("quota warnings do not resume stale history-blocked work after shutdown", async () => {
-  const api = createExtensionApi();
   const fixture = createWarningsFixture();
   const oldContext = createContext();
-  await activateQuotaWarnings(api.pi, fixture.dependencies);
+  const api = await loadSynthetic((pi) => activateQuotaWarnings(pi, fixture.dependencies));
 
   api.emit(SYNTHETIC_CONFIG_UPDATED_EVENT, {
     config: { ...warningConfig, quotaWarnings: false },
   });
   api.emit(SYNTHETIC_CONFIG_UPDATED_EVENT, { config: warningConfig });
-  api.invoke("session_start", oldContext.ctx);
+  void api.invoke("session_start", oldContext.ctx);
   fixture.readRespond()?.(snapshot);
 
   const accessesBeforeContinuation = await shutdownAndStale(api, oldContext);
@@ -397,12 +404,11 @@ test("quota warnings do not resume stale history-blocked work after shutdown", a
 });
 
 test("quota warnings keep the current generation live after a cancelled switch", async () => {
-  const api = createExtensionApi();
   const fixture = createWarningsFixture();
   const currentContext = createContext();
-  await activateQuotaWarnings(api.pi, fixture.dependencies);
+  const api = await loadSynthetic((pi) => activateQuotaWarnings(pi, fixture.dependencies));
 
-  api.invoke("session_start", currentContext.ctx);
+  void api.invoke("session_start", currentContext.ctx);
   await api.invoke("session_before_switch", currentContext.ctx);
   fixture.readRespond()?.(undefined);
   fixture.requestRespond()?.(snapshot);

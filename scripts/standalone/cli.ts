@@ -328,8 +328,11 @@ function pathHint(binDir: string): string | null {
     : `${binDir} is not on PATH; add it, e.g. export PATH="${binDir}:$PATH"`;
 }
 
-export async function installCommand(options: InstallArguments): Promise<void> {
-  const requestedRuntime = options.runtime ?? null;
+type InstallLayout = { home: string; binDir: string; app: string };
+type InstallSource = { source: string | null; ref: string | null; rev: string | null };
+type EnsuredBun = Awaited<ReturnType<typeof ensureBun>>;
+
+async function installLayout(options: InstallArguments): Promise<InstallLayout> {
   const home = await canonicalDirectory(options.home ?? process.env.CHOCO_PI_HOME ?? defaultHome());
   const binDir = await canonicalDirectory(options.binDir ?? path.join(homedir(), ".local", "bin"));
   const app = path.join(home, "app");
@@ -338,94 +341,192 @@ export async function installCommand(options: InstallArguments): Promise<void> {
       `install must run from ${app}/scripts/standalone/manage.ts (this is ${APP_ROOT})`,
     );
   }
-  const previous = await readInstallManifest(home);
-  const local = options.localApp || (previous !== null && previous.source === null);
-  let source: string | null = null;
-  let ref: string | null = null;
-  let rev: string | null = null;
-  if (!local) {
-    if (!(await exists(path.join(app, ".git"))))
-      throw new Error(`${app} is not a git checkout; use install.sh or --local-app`);
-    source = options.source ?? previous?.source ?? null;
-    if (source === null) throw new UsageError("--source is required for a first install");
-    ref = options.ref ?? previous?.ref ?? null;
-    if (ref === null) {
-      try {
-        ref = await git(app, ["symbolic-ref", "--short", "HEAD"]);
-      } catch {
-        throw new UsageError("cannot tell which ref to install; pass --ref");
-      }
-    }
-    rev = await git(app, ["rev-parse", "--verify", "HEAD"]);
+  return { home, binDir, app };
+}
+
+async function checkedOutRef(app: string): Promise<string> {
+  try {
+    return await git(app, ["symbolic-ref", "--short", "HEAD"]);
+  } catch {
+    throw new UsageError("cannot tell which ref to install; pass --ref");
   }
-  const createdNow: string[] = [];
-  const record = recorder(home, createdNow);
-  await assertPiBinEntry(app);
-  const piRuntime = requestedRuntime ?? previous?.runtime ?? DEFAULT_RUNTIME;
-  const bun =
-    piRuntime === "bun"
-      ? await ensureBun(home, app, previous?.bun_path, process.env.PATH ?? "", record)
-      : null;
-  if (bun !== null) log.info("bun: {source} {path} ({version})", bun);
+}
+
+async function installSource(
+  app: string,
+  options: InstallArguments,
+  previous: InstallManifest | null,
+): Promise<InstallSource> {
+  if (options.localApp || previous?.source === null) return { source: null, ref: null, rev: null };
+  if (!(await exists(path.join(app, ".git"))))
+    throw new Error(`${app} is not a git checkout; use install.sh or --local-app`);
+  const source = options.source ?? previous?.source ?? null;
+  if (source === null) throw new UsageError("--source is required for a first install");
+  const ref = options.ref ?? previous?.ref ?? (await checkedOutRef(app));
+  const rev = await git(app, ["rev-parse", "--verify", "HEAD"]);
+  return { source, ref, rev };
+}
+
+async function installRuntimeBun(
+  piRuntime: Runtime,
+  layout: InstallLayout,
+  previous: InstallManifest | null,
+  record: OnCreated,
+): Promise<EnsuredBun | null> {
+  if (piRuntime !== "bun") return null;
+  const bun = await ensureBun(
+    layout.home,
+    layout.app,
+    previous?.bun_path,
+    process.env.PATH ?? "",
+    record,
+  );
+  log.info("bun: {source} {path} ({version})", bun);
+  return bun;
+}
+
+function launcherNodePath(): string {
   const nodePath = process.execPath;
   if (!isLauncherReadablePath(nodePath))
     throw new Error(`unsupported characters in the Node path ${nodePath}`);
-  const now = new Date().toISOString();
-  const manifest: InstallManifest = {
-    schema: 1,
-    name: "choco-pi",
-    home,
-    app,
-    source,
-    ref,
-    rev,
-    node_path: nodePath,
-    runtime: piRuntime,
-    bun_path: bun?.path ?? previous?.bun_path ?? null,
-    bin_link: previous?.bin_link ?? null,
-    created: await ownedPaths(home, previous, createdNow, previous?.bin_link ?? null),
-    installed_at: previous?.installed_at ?? now,
-    updated_at: now,
-  };
-  await writeInstallManifest(manifest);
-  await runLauncher(home, app, ["self", "setup"]);
-  if (piRuntime !== DEFAULT_RUNTIME) await launcherVersionMatches(home, app, piRuntime);
-  const linked = await linkLauncher(binDir, launcherOf(app), previous?.bin_link ?? null);
+  return nodePath;
+}
+
+async function retireOldLink(
+  previous: InstallManifest | null,
+  linked: LinkResult,
+  launcher: string,
+): Promise<void> {
+  const oldLink = previous?.bin_link;
+  if (!oldLink || oldLink === linked.link) return;
+  if (!(await isOurLink(oldLink, launcher))) return;
+  await rm(oldLink, { force: true });
+  log.info("removed old link: {link}", { link: oldLink });
+}
+
+async function linkInstalledLauncher(
+  layout: InstallLayout,
+  manifest: InstallManifest,
+  previous: InstallManifest | null,
+  createdNow: readonly string[],
+  record: OnCreated,
+): Promise<void> {
+  const launcher = launcherOf(layout.app);
+  const linked = await linkLauncher(layout.binDir, launcher, previous?.bin_link ?? null);
   if (linked.action !== "unchanged") await record(linked.link);
-  const created = (await ownedPaths(home, manifest, createdNow, linked.link)).filter(
+  const created = (await ownedPaths(layout.home, manifest, createdNow, linked.link)).filter(
     (entry) => entry !== previous?.bin_link || entry === linked.link,
   );
-  if (
-    previous?.bin_link &&
-    previous.bin_link !== linked.link &&
-    (await isOurLink(previous.bin_link, launcherOf(app)))
-  ) {
-    await rm(previous.bin_link, { force: true });
-    log.info("removed old link: {link}", { link: previous.bin_link });
-  }
+  await retireOldLink(previous, linked, launcher);
   if (!created.includes(linked.link)) created.push(linked.link);
   await writeInstallManifest({ ...manifest, bin_link: linked.link, created });
-  await clearProvenance(home);
-  log.info("{action}: {link} -> {launcher}", { ...linked, launcher: launcherOf(app) });
-  const where = rev === null ? " (local app)" : ` at ${rev.slice(0, 12)} (${ref})`;
+  await clearProvenance(layout.home);
+  log.info("{action}: {link} -> {launcher}", { ...linked, launcher });
+}
+
+function reportInstall(layout: InstallLayout, origin: InstallSource, runtime: Runtime): void {
+  const where =
+    origin.rev === null ? " (local app)" : ` at ${origin.rev.slice(0, 12)} (${origin.ref})`;
   log.info("installed choco-pi in {home}{where}; Pi runs on {runtime}", {
-    home,
+    home: layout.home,
     where,
-    runtime: piRuntime,
+    runtime,
   });
-  const hint = pathHint(binDir);
+  const hint = pathHint(layout.binDir);
   if (hint !== null) log.info("{hint}", { hint });
 }
 
+type ManifestInputs = {
+  layout: InstallLayout;
+  origin: InstallSource;
+  previous: InstallManifest | null;
+  runtime: Runtime;
+  bun: EnsuredBun | null;
+  createdNow: readonly string[];
+};
+
+async function installManifest(inputs: ManifestInputs): Promise<InstallManifest> {
+  const { layout, previous } = inputs;
+  const nodePath = launcherNodePath();
+  const now = new Date().toISOString();
+  const binLink = previous?.bin_link ?? null;
+  return {
+    schema: 1,
+    name: "choco-pi",
+    home: layout.home,
+    app: layout.app,
+    ...inputs.origin,
+    node_path: nodePath,
+    runtime: inputs.runtime,
+    bun_path: inputs.bun?.path ?? previous?.bun_path ?? null,
+    bin_link: binLink,
+    created: await ownedPaths(layout.home, previous, inputs.createdNow, binLink),
+    installed_at: previous?.installed_at ?? now,
+    updated_at: now,
+  };
+}
+
+export async function installCommand(options: InstallArguments): Promise<void> {
+  const requestedRuntime = options.runtime ?? null;
+  const layout = await installLayout(options);
+  const { home, app } = layout;
+  const previous = await readInstallManifest(home);
+  const origin = await installSource(app, options, previous);
+  const createdNow: string[] = [];
+  const record = recorder(home, createdNow);
+  await assertPiBinEntry(app);
+  const runtime = requestedRuntime ?? previous?.runtime ?? DEFAULT_RUNTIME;
+  const bun = await installRuntimeBun(runtime, layout, previous, record);
+  const manifest = await installManifest({ layout, origin, previous, runtime, bun, createdNow });
+  await writeInstallManifest(manifest);
+  await runLauncher(home, app, ["self", "setup"]);
+  if (runtime !== DEFAULT_RUNTIME) await launcherVersionMatches(home, app, runtime);
+  await linkInstalledLauncher(layout, manifest, previous, createdNow, record);
+  reportInstall(layout, origin, runtime);
+}
+
+type SettingsImportModule = typeof import("./settings-import.ts");
+type PendingSettingsImport = { module: SettingsImportModule; source: string };
+type ProfileInstallResult = Awaited<
+  ReturnType<typeof import("../install-profile.ts").installProfile>
+>;
+
+async function pendingSettingsImport(
+  options: SetupArguments,
+  agentDir: string,
+): Promise<PendingSettingsImport | null> {
+  if (!options.importPiSettings) return null;
+  const settingsImport = await import("./settings-import.ts");
+  const source = settingsImport.importSourcePath(options.from);
+  await settingsImport.assertImportAllowed(agentDir, options.force);
+  return { module: settingsImport, source };
+}
+
+function reportProfileInstall(result: ProfileInstallResult): void {
+  for (const link of result.links) log.info("{action}: {target}", link);
+  for (const seed of result.seeds ?? []) log.info("{action}: {target}", seed);
+  log.info("updated: {path}", { path: result.settingsPath });
+  for (const spec of result.addedPackages) log.info("added package: {path}", { path: spec });
+  log.info("updated: {path}", { path: result.markerPath });
+  for (const target of result.removed) log.info("removed: {target}", { target });
+  for (const warning of result.warnings) log.warn("{warning}", { warning });
+}
+
+async function runSettingsImport(
+  pending: PendingSettingsImport,
+  agentDir: string,
+  force: boolean,
+): Promise<void> {
+  const imported = await pending.module.importPiSettings(agentDir, pending.source, { force });
+  for (const line of pending.module.importReport(imported)) log.info("{line}", { line });
+}
+
 export async function setupCommand(options: SetupArguments): Promise<void> {
-  const importing = options.importPiSettings;
-  if (!importing && (options.from !== undefined || options.force))
+  if (!options.importPiSettings && (options.from !== undefined || options.force))
     throw new UsageError("--from and --force apply only with --import-pi-settings");
   const { home, launcher } = requireContract();
   const agentDir = path.join(home, "agent");
-  const settingsImport = importing ? await import("./settings-import.ts") : null;
-  const importSource = settingsImport?.importSourcePath(options.from) ?? null;
-  if (settingsImport !== null) await settingsImport.assertImportAllowed(agentDir, options.force);
+  const pending = await pendingSettingsImport(options, agentDir);
   await assertPiBinEntry(APP_ROOT);
   const { installProfile } = await import("../install-profile.ts");
   const result = await installProfile({
@@ -434,22 +535,11 @@ export async function setupCommand(options: SetupArguments): Promise<void> {
     piLauncher: launcher,
     defaultEnabledModels: [],
   });
-  for (const link of result.links) log.info("{action}: {target}", link);
-  for (const seed of result.seeds ?? []) log.info("{action}: {target}", seed);
-  log.info("updated: {path}", { path: result.settingsPath });
-  for (const spec of result.addedPackages) log.info("added package: {path}", { path: spec });
-  log.info("updated: {path}", { path: result.markerPath });
-  for (const target of result.removed) log.info("removed: {target}", { target });
-  for (const warning of result.warnings) log.warn("{warning}", { warning });
+  reportProfileInstall(result);
   const { applySettingsSeed, readSettingsSeed } = await import("./settings-seed.ts");
   const seed = await applySettingsSeed(agentDir, await readSettingsSeed());
   if (seed.added.length > 0) log.info("seeded: {keys}", { keys: seed.added.join(", ") });
-  if (settingsImport !== null && importSource !== null) {
-    const imported = await settingsImport.importPiSettings(agentDir, importSource, {
-      force: options.force,
-    });
-    for (const line of settingsImport.importReport(imported)) log.info("{line}", { line });
-  }
+  if (pending !== null) await runSettingsImport(pending, agentDir, options.force);
   await launcherVersionMatches(home, APP_ROOT, null);
   if (seed.firstSeed) process.stdout.write(nextStepsHint(home));
 }
@@ -594,67 +684,76 @@ export async function uninstallCommand(options: { purge: boolean }): Promise<voi
     manifest: await readInstallManifest(home),
     purge: options.purge,
     log: {
-      info: (line) => log.info("{line}", { line }),
-      warn: (line) => log.warn("{line}", { line }),
+      info: (line) => {
+        log.info("{line}", { line });
+      },
+      warn: (line) => {
+        log.warn("{line}", { line });
+      },
     },
   });
 }
 
 export type RuntimeReport = { name: string; source: string; binary: string | null };
 
+function configuredBun(bun: string | undefined): string | null {
+  return bun === undefined || bun === "" ? null : bun;
+}
+
 export function runtimeReport(environment: NodeJS.ProcessEnv = process.env): RuntimeReport {
   const name = environment.CHOCO_PI_RUNTIME ?? DEFAULT_RUNTIME;
-  const bun = environment.CHOCO_PI_BUN;
   const binary =
-    name === "bun"
-      ? bun === undefined || bun === ""
-        ? null
-        : bun
-      : (environment.CHOCO_PI_NODE ?? null);
+    name === "bun" ? configuredBun(environment.CHOCO_PI_BUN) : (environment.CHOCO_PI_NODE ?? null);
   return { name, source: environment.CHOCO_PI_RUNTIME_SOURCE ?? "default", binary };
 }
 
-export async function runtimeCommand(options: { runtime?: Runtime | undefined }): Promise<void> {
-  const { home } = requireContract();
-  const manifest = await readInstallManifest(home);
-  const current = runtimeReport();
-  const runtime = options.runtime;
-  if (runtime === undefined) {
-    const source =
-      current.source === "env"
-        ? "env CHOCO_PI_RUNTIME"
-        : current.source === "install.json"
-          ? manifestPathOf(home)
-          : "default";
-    const lines = [
-      `runtime=${current.name}`,
-      `source=${source}`,
-      `binary=${current.binary ?? "(no usable bun found)"}`,
-      `node=${process.env.CHOCO_PI_NODE ?? process.execPath}`,
-    ];
-    if (manifest !== null)
-      lines.push(`persisted=${manifest.runtime ?? `${DEFAULT_RUNTIME} (default)`}`);
-    process.stdout.write(`${lines.join("\n")}\n`);
-    return;
-  }
-  if (manifest === null) {
-    throw new Error(
-      `${manifestPathOf(home)} is missing, so there is nothing to persist; set CHOCO_PI_RUNTIME=${runtime} per invocation instead`,
-    );
-  }
-  let bunPath = manifest.bun_path ?? null;
+function runtimeSourceLabel(source: string, home: string): string {
+  if (source === "env") return "env CHOCO_PI_RUNTIME";
+  if (source === "install.json") return manifestPathOf(home);
+  return "default";
+}
+
+function printRuntime(
+  home: string,
+  manifest: InstallManifest | null,
+  current: RuntimeReport,
+): void {
+  const lines = [
+    `runtime=${current.name}`,
+    `source=${runtimeSourceLabel(current.source, home)}`,
+    `binary=${current.binary ?? "(no usable bun found)"}`,
+    `node=${process.env.CHOCO_PI_NODE ?? process.execPath}`,
+  ];
+  if (manifest !== null)
+    lines.push(`persisted=${manifest.runtime ?? `${DEFAULT_RUNTIME} (default)`}`);
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function persistedBunPath(
+  home: string,
+  manifest: InstallManifest,
+  runtime: Runtime,
+  createdNow: string[],
+): Promise<string | null> {
+  if (runtime !== "bun") return manifest.bun_path ?? null;
+  const bun = await ensureBun(
+    home,
+    manifest.app,
+    manifest.bun_path,
+    process.env.PATH ?? "",
+    recorder(manifest.home, createdNow),
+  );
+  log.info("bun: {source} {path} ({version})", bun);
+  return bun.path;
+}
+
+async function persistRuntime(
+  home: string,
+  manifest: InstallManifest,
+  runtime: Runtime,
+): Promise<void> {
   const createdNow: string[] = [];
-  if (runtime === "bun") {
-    const bun = await ensureBun(
-      home,
-      manifest.app,
-      manifest.bun_path,
-      process.env.PATH ?? "",
-      recorder(manifest.home, createdNow),
-    );
-    log.info("bun: {source} {path} ({version})", bun);
-    bunPath = bun.path;
-  }
+  const bunPath = await persistedBunPath(home, manifest, runtime, createdNow);
   const created = await ownedPaths(manifest.home, manifest, createdNow, manifest.bin_link);
   await writeInstallManifest({
     ...manifest,
@@ -673,6 +772,23 @@ export async function runtimeCommand(options: { runtime?: Runtime | undefined })
       { cause: error },
     );
   }
+}
+
+export async function runtimeCommand(options: { runtime?: Runtime | undefined }): Promise<void> {
+  const { home } = requireContract();
+  const manifest = await readInstallManifest(home);
+  const current = runtimeReport();
+  const runtime = options.runtime;
+  if (runtime === undefined) {
+    printRuntime(home, manifest, current);
+    return;
+  }
+  if (manifest === null) {
+    throw new Error(
+      `${manifestPathOf(home)} is missing, so there is nothing to persist; set CHOCO_PI_RUNTIME=${runtime} per invocation instead`,
+    );
+  }
+  await persistRuntime(home, manifest, runtime);
   log.info("runtime={runtime} (persisted in {file})", { runtime, file: manifestPathOf(home) });
   if (current.source === "env" && current.name !== runtime) {
     log.info("note: CHOCO_PI_RUNTIME={name} in this environment still overrides it", current);

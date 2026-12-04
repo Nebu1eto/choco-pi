@@ -185,7 +185,7 @@ describe("complete runs", () => {
   });
 });
 
-describe("recorded TLC runs", () => {
+describe("recorded TLC runs: verdicts", () => {
   test("invariant violation: the named invariant and a two-state trace", async () => {
     const parts = await fixture("recorded/invariant.out");
     assert.deepEqual(readBreak(parts), { kind: "invariant", name: "Conserved" });
@@ -242,7 +242,9 @@ describe("recorded TLC runs", () => {
     assert.deepEqual(readBreak(parts), { kind: "property", name: "A" });
     assert.equal(readTrace(parts).steps.length, 4);
   });
+});
 
+describe("recorded TLC runs: pstack values and malformed output", () => {
   test("pstack TwoPhase: structured records, sets and functions", async () => {
     const parts = await fixture("pstack/TwoPhase-verdict-1.out");
     assert.deepEqual(readBreak(parts), { kind: "invariant", name: "TCConsistent" });

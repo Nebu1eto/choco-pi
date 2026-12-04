@@ -68,12 +68,12 @@ export interface ShellNotificationGateOptions {
     ShellManager,
     "read" | "pendingCompletions" | "isCompletionAcknowledged" | "acknowledgeCompletion"
   >;
-  flush(shells: ShellResult[]): void;
-  appendEntry(type: string, data: PendingCompletionData): void;
-  delivered?(shells: ShellResult[]): void;
+  flush: (shells: ShellResult[]) => void;
+  appendEntry: (type: string, data: PendingCompletionData) => void;
+  delivered?: (shells: ShellResult[]) => void;
 }
 
-function completionKey(shell: ShellResult): string | undefined {
+function completionKey(shell: Pick<ShellResult, "shellId" | "endedAt">): string | undefined {
   return shell.endedAt === undefined ? undefined : `${shell.shellId}:${shell.endedAt}`;
 }
 
@@ -81,16 +81,19 @@ function isTerminal(shell: ShellResult): boolean {
   return shell.state === "exited" || shell.state === "stopped" || shell.state === "failed";
 }
 
+function isSteerPendingProbe(value: RuntimeValue): value is (sessionId: string) => RuntimeValue {
+  return value instanceof Function;
+}
+
 export function isNativeSteerPending(sessionId: string): boolean {
   try {
     // SAFETY: The symbol-keyed slot is a candidate until its method is proven callable.
     const registry = globalThis as typeof globalThis & NativeSteeringRegistry;
     const candidate = registry[NATIVE_STEERING_SYMBOL];
-    if (!candidate || !(candidate.isNativeSteerPending instanceof Function)) return false;
-    // SAFETY: The function check establishes the only bridge call shape used here.
-    return Boolean(
-      (candidate.isNativeSteerPending as (id: string) => boolean).call(candidate, sessionId),
-    );
+    if (!candidate) return false;
+    const probe: unknown = candidate.isNativeSteerPending;
+    if (!isSteerPendingProbe(probe)) return false;
+    return Boolean(probe.call(candidate, sessionId));
   } catch {
     return false;
   }
@@ -123,12 +126,9 @@ export class ShellNotificationGate {
     const entry = entries.findLast((candidate) => isPendingEntry(candidate));
     if (!entry || !isPendingEntry(entry)) return;
     for (let index = 0; index < entry.data.shells.length; index += 1) {
-      const persisted = entry.data.shells[index];
+      const shell = entry.data.shells[index];
       const persistedKey = entry.data.keys[index];
-      if (!persisted) continue;
-      // SAFETY: PendingEntrySchema validates every persisted ShellResult field and terminal state.
-      const shell = persisted as ShellResult;
-      if (persistedKey !== completionKey(shell)) continue;
+      if (!shell || persistedKey !== completionKey(shell)) continue;
       let resolved: ShellResult;
       try {
         resolved = this.manager.read({
@@ -148,7 +148,7 @@ export class ShellNotificationGate {
         this.appendEntry(SHELL_COMPLETION_PENDING_ENTRY, { keys: [], shells: [] });
       } catch (error) {
         // SAFETY: catch produces unknown; the helper narrows before reading the message.
-        if (!isStaleContextError(error as RuntimeValue)) {
+        if (!isStaleContextError(error)) {
           console.error("[choco-pi-shells] Shell completion persistence failed", error);
         }
       }
@@ -216,7 +216,7 @@ export class ShellNotificationGate {
       this.appendEntry(SHELL_COMPLETION_PENDING_ENTRY, { keys, shells });
     } catch (error) {
       // SAFETY: catch produces unknown; the helper narrows before reading the message.
-      if (!isStaleContextError(error as RuntimeValue)) {
+      if (!isStaleContextError(error)) {
         console.error("[choco-pi-shells] Shell completion persistence failed", error);
       }
       return;
@@ -282,7 +282,7 @@ export class ShellNotificationGate {
       this.deliveredCallback?.(pending.map(([, shell]) => shell));
     } catch (error) {
       // SAFETY: catch produces unknown; the helper narrows before reading the message.
-      if (isStaleContextError(error as RuntimeValue)) {
+      if (isStaleContextError(error)) {
         this.stopped = true;
         this.clearTimer();
         return;

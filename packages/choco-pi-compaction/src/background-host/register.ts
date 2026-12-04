@@ -5,6 +5,10 @@ import type {
   SessionBeforeCompactResult,
 } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  announceLegacyProjectFile,
+  formatLegacyMigrationDiagnostic,
+} from "@choco-pi/shared/agent-settings";
 
 import type { ChildCompactionProvider } from "../background/child-provider-contract.ts";
 import { ANTHROPIC_BACKEND_ID } from "../anthropic/backend.ts";
@@ -41,10 +45,14 @@ import {
 } from "../background/lane-journal.ts";
 import {
   backgroundCompactionActive,
+  BACKGROUND_COMPACTION_SETTINGS_LABEL,
+  BACKGROUND_COMPACTION_SETTINGS_SECTION,
   type BackgroundLaneSwitches,
-  backgroundSettingsPaths,
   deriveBackgroundLanes,
   type LoadedBackgroundSettings,
+  migrateGlobalBackgroundSettings,
+  projectBackgroundSettingsPath,
+  settingsFileExists,
   type SettingsLocation,
   SidecarRefusedError,
   writeGlobalBackgroundSettings,
@@ -90,7 +98,7 @@ import {
   releaseCompactCommandBridge,
 } from "./host-command.ts";
 import { startMainSession } from "./main-session.ts";
-import { announce, createNotifier, errorText, tell } from "./notices.ts";
+import { announce, createNotifier, deliverNotice, errorText, tell } from "./notices.ts";
 import type { BackgroundCompactionOptions } from "./owner-spec.ts";
 import {
   adoptAtBoundary,
@@ -130,6 +138,129 @@ export interface BackgroundCompaction {
   modes(): CompactionModes;
 }
 
+function createForegroundHandlers(
+  rt: HostRuntime,
+  options: BackgroundCompactionOptions,
+): readonly ForegroundCompactHandler[] {
+  const clock = options.clock;
+  const now = clock === undefined ? undefined : () => clock.now();
+  const announceFor: Parameters<typeof createForegroundCompactHandler>[0]["announce"] = (
+    ctx,
+    record,
+    text,
+    level,
+    policy,
+  ) => {
+    announce(rt, ctx, record, text, level, policy);
+  };
+  const foreground = createForegroundCompactHandler({
+    gate: rt.foregroundGate,
+    session: rt.serverSide,
+    mode: () => rt.anthropicMode,
+    codexCompaction: () => rt.readState().codexCompaction,
+    generation: () => rt.lifecycle,
+    captures: capturesFor,
+    fetch: options.anthropic?.fetch,
+    stream: options.anthropic?.stream,
+    now,
+    announce: announceFor,
+  });
+  const xaiForeground = createXaiForegroundCompactHandler({
+    gate: rt.xaiGate,
+    session: rt.xaiServerSide,
+    mode: () => rt.xaiMode,
+    codexCompaction: () => rt.readState().codexCompaction,
+    generation: () => rt.lifecycle,
+    captures: xaiCapturesFor,
+    fetch: options.xai?.fetch,
+    now,
+    announce: announceFor,
+  });
+  return [foreground, xaiForeground];
+}
+
+type TypedCompactDeferral = (
+  host: CompactCommandHost,
+  customInstructions?: string,
+) => Promise<boolean>;
+type SessionCompactDeferral = (
+  host: SessionCompactHost,
+  customInstructions?: string,
+) => Promise<SessionCompactOutcome>;
+
+interface CompactDeferrals {
+  readonly typed: TypedCompactDeferral;
+  readonly session: SessionCompactDeferral;
+}
+
+function createCompactDeferrals(rt: HostRuntime): CompactDeferrals {
+  const typed: TypedCompactDeferral = async (host, customInstructions) => {
+    const owner = rt.main;
+    if (owner === undefined || owner.core.sessionId !== host.session.sessionId) return false;
+    if (!manualBypassesHost(rt, owner, customInstructions)) return false;
+    return startManualPreparation(rt, owner, customInstructions);
+  };
+  const session: SessionCompactDeferral = async (host, customInstructions) => {
+    if (!host.isIdle) return "declined";
+    if (!backgroundCompactionActive(rt.loaded.settings)) return "declined";
+    if (!registryUsable(rt, undefined)) return "declined";
+    const owner = rt.main;
+    if (owner === undefined || owner.core.sessionId !== host.sessionId) return "declined";
+    if (!manualBypassesHost(rt, owner, customInstructions)) return "declined";
+    if (await startManualPreparation(rt, owner, customInstructions)) return "handled";
+    return isCurrent(rt, owner) ? "declined" : "stale";
+  };
+  return { typed, session };
+}
+
+function registerSessionLifecycle(
+  pi: ExtensionAPI,
+  rt: HostRuntime,
+  childProvider: ChildCompactionProvider,
+  deferrals: CompactDeferrals,
+): void {
+  const shutdowns = { count: 0 };
+  pi.on("session_start", async (_event, ctx) => {
+    publishConsent(rt);
+    publishPreferences(rt, ctx, childProvider);
+    rt.unwatchCodexEligibility ??= watchCodexEligibility(rt, () => {});
+    const shutdownCount = shutdowns.count;
+    await settleLegacySettings(rt, ctx, () => shutdownCount === shutdowns.count);
+    if (shutdownCount !== shutdowns.count) return;
+    await syncLanesAtSessionStart(rt, ctx, () => shutdownCount === shutdowns.count);
+    if (shutdownCount !== shutdowns.count) return;
+    await startMainSession(rt, ctx, { reloadSettings: true, childProvider });
+  });
+  pi.on("model_select", async (_event, ctx) => {
+    await startMainSession(rt, ctx, { reloadSettings: false, childProvider });
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    onSessionTree(rt, ctx);
+  });
+  pi.on("session_shutdown", () => {
+    shutdowns.count += 1;
+    releaseCompactCommandBridge(deferrals.typed);
+    releaseSessionCompactBridge(deferrals.session);
+    shutdown(rt);
+  });
+}
+
+function registerTurnBoundaries(pi: ExtensionAPI, rt: HostRuntime): void {
+  pi.on("turn_start", (_event, ctx) => settleCurrentOwner(rt, ctx));
+  pi.on("turn_end", (event, ctx) => adoptAtBoundary(rt, event, ctx));
+  pi.on("agent_before_settle", (event, ctx) => adoptAtBoundary(rt, event, ctx));
+  pi.on("agent_settled", (_event, ctx) => observeSettled(rt, ctx));
+  pi.on("input", async (event, ctx) => {
+    if (event.streamingBehavior !== undefined) return undefined;
+    await adoptOnIdleInput(rt, ctx);
+    return undefined;
+  });
+  pi.on("session_compact", (_event, ctx) => settleCurrentOwner(rt, ctx));
+  pi.on("session_compact_failed", (_event, ctx) => onCompactFailed(rt, ctx));
+  pi.on("before_provider_request", (event, ctx) => rt.replay.handler(event, ctx));
+  pi.on("before_provider_request", (event, ctx) => rt.xaiReplay.handler(event, ctx));
+}
+
 export function registerBackgroundCompaction(
   pi: ExtensionAPI,
   readState: SessionStateReader,
@@ -148,93 +279,12 @@ export function registerBackgroundCompaction(
       return Promise.resolve();
     },
   });
-  const clock = options.clock;
-  const foreground = createForegroundCompactHandler({
-    gate: rt.foregroundGate,
-    session: rt.serverSide,
-    mode: () => rt.anthropicMode,
-    codexCompaction: () => rt.readState().codexCompaction,
-    generation: () => rt.lifecycle,
-    captures: capturesFor,
-    fetch: options.anthropic?.fetch,
-    stream: options.anthropic?.stream,
-    now: clock === undefined ? undefined : () => clock.now(),
-    announce: (ctx, record, text, level, policy) => announce(rt, ctx, record, text, level, policy),
-  });
-  const xaiForeground = createXaiForegroundCompactHandler({
-    gate: rt.xaiGate,
-    session: rt.xaiServerSide,
-    mode: () => rt.xaiMode,
-    codexCompaction: () => rt.readState().codexCompaction,
-    generation: () => rt.lifecycle,
-    captures: xaiCapturesFor,
-    fetch: options.xai?.fetch,
-    now: clock === undefined ? undefined : () => clock.now(),
-    announce: (ctx, record, text, level, policy) => announce(rt, ctx, record, text, level, policy),
-  });
-  const builtInForeground: readonly ForegroundCompactHandler[] = [foreground, xaiForeground];
-  const shutdowns = { count: 0 };
-
-  const deferTypedCompact = async (
-    host: CompactCommandHost,
-    customInstructions?: string,
-  ): Promise<boolean> => {
-    const owner = rt.main;
-    if (owner === undefined || owner.core.sessionId !== host.session.sessionId) return false;
-    if (!manualBypassesHost(rt, owner, customInstructions)) return false;
-    return startManualPreparation(rt, owner, customInstructions);
-  };
-  installCompactCommandBridge(deferTypedCompact);
-
-  const deferSessionCompact = async (
-    host: SessionCompactHost,
-    customInstructions?: string,
-  ): Promise<SessionCompactOutcome> => {
-    if (!host.isIdle) return "declined";
-    if (!backgroundCompactionActive(rt.loaded.settings)) return "declined";
-    if (!registryUsable(rt, undefined)) return "declined";
-    const owner = rt.main;
-    if (owner === undefined || owner.core.sessionId !== host.sessionId) return "declined";
-    if (!manualBypassesHost(rt, owner, customInstructions)) return "declined";
-    if (await startManualPreparation(rt, owner, customInstructions)) return "handled";
-    return isCurrent(rt, owner) ? "declined" : "stale";
-  };
-  installSessionCompactBridge(deferSessionCompact);
-
-  pi.on("session_start", async (_event, ctx) => {
-    publishConsent(rt);
-    publishPreferences(rt, ctx, childProvider);
-    rt.unwatchCodexEligibility ??= watchCodexEligibility(rt, () => {});
-    const shutdownCount = shutdowns.count;
-    const lanes = await syncLanesAtSessionStart(rt, ctx);
-    if (shutdownCount !== shutdowns.count) return;
-    await startMainSession(rt, ctx, { reloadSettings: true, childProvider });
-    if (lanes === undefined || shutdownCount !== shutdowns.count) return;
-    warnOnProjectLanes(rt, ctx, lanes);
-  });
-  pi.on("model_select", async (_event, ctx) => {
-    await startMainSession(rt, ctx, { reloadSettings: false, childProvider });
-  });
-  pi.on("session_tree", (_event, ctx) => onSessionTree(rt, ctx));
-  pi.on("session_shutdown", () => {
-    shutdowns.count += 1;
-    releaseCompactCommandBridge(deferTypedCompact);
-    releaseSessionCompactBridge(deferSessionCompact);
-    shutdown(rt);
-  });
-  pi.on("turn_start", (_event, ctx) => settleCurrentOwner(rt, ctx));
-  pi.on("turn_end", (event, ctx) => adoptAtBoundary(rt, event, ctx));
-  pi.on("agent_before_settle", (event, ctx) => adoptAtBoundary(rt, event, ctx));
-  pi.on("agent_settled", (_event, ctx) => observeSettled(rt, ctx));
-  pi.on("input", async (event, ctx) => {
-    if (event.streamingBehavior !== undefined) return undefined;
-    await adoptOnIdleInput(rt, ctx);
-    return undefined;
-  });
-  pi.on("session_compact", (_event, ctx) => settleCurrentOwner(rt, ctx));
-  pi.on("session_compact_failed", (_event, ctx) => onCompactFailed(rt, ctx));
-  pi.on("before_provider_request", (event, ctx) => rt.replay.handler(event, ctx));
-  pi.on("before_provider_request", (event, ctx) => rt.xaiReplay.handler(event, ctx));
+  const builtInForeground = createForegroundHandlers(rt, options);
+  const deferrals = createCompactDeferrals(rt);
+  installCompactCommandBridge(deferrals.typed);
+  installSessionCompactBridge(deferrals.session);
+  registerSessionLifecycle(pi, rt, childProvider, deferrals);
+  registerTurnBoundaries(pi, rt);
 
   return {
     beforeCompact: (event, ctx) => answerBeforeCompact(rt, event, ctx),
@@ -288,11 +338,125 @@ function requestCurrent(
 ): boolean {
   const start = requests.get(ctx);
   return (
-    start !== undefined &&
-    start.binding !== undefined &&
+    start?.binding !== undefined &&
     start.lifecycle === rt.lifecycle &&
     unbinds.get(start.sessionId) === start.binding
   );
+}
+
+function laneJournal(
+  pi: ExtensionAPI,
+  notify: HostRuntime["notify"],
+  runtime: () => HostRuntime,
+): HostRuntime["journal"] {
+  return (record) => {
+    const rt = runtime();
+    if (rt.nativeSessions.size === 0) return;
+    appendLaneRecord(
+      (customType, data) => {
+        pi.appendEntry(customType, data);
+      },
+      record,
+      (message) => {
+        notify(rt.main?.lastCtx ?? rt.parent?.ctx, message);
+      },
+    );
+  };
+}
+
+interface ServerSideSessions {
+  readonly anthropic: AnthropicServerSideSession;
+  readonly xai: AnthropicServerSideSession;
+}
+
+function createReplays(
+  pi: ExtensionAPI,
+  options: BackgroundCompactionOptions,
+  sessions: ServerSideSessions,
+  runtime: () => HostRuntime,
+): Pick<HostRuntime, "replay" | "xaiReplay"> {
+  const anthropicRequests: ReplayRequests = new WeakMap();
+  const xaiRequests: ReplayRequests = new WeakMap();
+  const anthropicCurrent = (ctx: ExtensionContext): boolean =>
+    requestCurrent(runtime(), anthropicRequests, runtime().replayUnbinds, ctx);
+  const xaiCurrent = (ctx: ExtensionContext): boolean =>
+    requestCurrent(runtime(), xaiRequests, runtime().xaiReplayUnbinds, ctx);
+  const replay = createAnthropicReplayBinder(pi, {
+    providers: capturedProviders(options.anthropic?.allowList),
+    capture: options.anthropic?.capture,
+    session: sessions.anthropic,
+    onDiagnostic: (ctx, diagnostic) => {
+      if (anthropicCurrent(ctx)) reportReplayDiagnostic(runtime(), ctx, diagnostic);
+    },
+    onDisabled: (ctx, code) => {
+      if (anthropicCurrent(ctx)) reportServerSideDisabled(runtime(), ctx, code);
+    },
+  });
+  const xaiReplay = createXaiReplayBinder(pi, {
+    providers: xaiCapturedProviders(options.xai?.allowList),
+    capture: options.xai?.capture,
+    session: sessions.xai,
+    onDiagnostic: (ctx, diagnostic) => {
+      if (xaiCurrent(ctx)) reportXaiReplayDiagnostic(runtime(), ctx, diagnostic);
+    },
+    onDisabled: (ctx, code) => {
+      if (xaiCurrent(ctx)) reportXaiServerSideDisabled(runtime(), ctx, code);
+    },
+    announce: (ctx, record, text, level, policy) => {
+      if (xaiCurrent(ctx)) announce(runtime(), ctx, record, text, level, policy);
+    },
+  });
+  return {
+    replay: {
+      ...replay,
+      handler: trackRequestStart(
+        {
+          requests: anthropicRequests,
+          lifecycle: () => runtime().lifecycle,
+          unbinds: () => runtime().replayUnbinds,
+        },
+        replay.handler,
+      ),
+    },
+    xaiReplay: {
+      ...xaiReplay,
+      handler: trackRequestStart(
+        {
+          requests: xaiRequests,
+          lifecycle: () => runtime().lifecycle,
+          unbinds: () => runtime().xaiReplayUnbinds,
+        },
+        xaiReplay.handler,
+      ),
+    },
+  };
+}
+
+function createGates(
+  options: BackgroundCompactionOptions,
+  runtime: () => HostRuntime,
+): Pick<HostRuntime, "foregroundGate" | "xaiGate"> {
+  const clock = options.clock;
+  const now = clock === undefined ? undefined : () => clock.now();
+  return {
+    foregroundGate: new AnthropicCapabilityGate({
+      enabled: true,
+      cooldownMs: DEFAULT_BACKGROUND_COMPACTION_SETTINGS.cooldownMs,
+      allowList: options.anthropic?.allowList,
+      now,
+      onCooldown: (entry, reason, until) => {
+        announceCooldown(runtime(), "anthropic", { entry, reason, until });
+      },
+    }),
+    xaiGate: createXaiCapabilityGate({
+      cooldownMs: DEFAULT_BACKGROUND_COMPACTION_SETTINGS.cooldownMs,
+      allowList: options.xai?.allowList,
+      now,
+      onCooldown: (entry, reason, until) => {
+        announceCooldown(runtime(), "xai", { entry, reason, until });
+      },
+    }),
+  };
 }
 
 function createRuntime(
@@ -303,52 +467,20 @@ function createRuntime(
   const notify = createNotifier();
   const serverSide = new AnthropicServerSideSession();
   const xaiServerSide = new AnthropicServerSideSession();
-  const clock = options.clock;
-  const now = clock === undefined ? undefined : () => clock.now();
-  const anthropicRequests: ReplayRequests = new WeakMap();
-  const xaiRequests: ReplayRequests = new WeakMap();
-  const anthropicCurrent = (ctx: ExtensionContext): boolean =>
-    requestCurrent(rt, anthropicRequests, rt.replayUnbinds, ctx);
-  const xaiCurrent = (ctx: ExtensionContext): boolean =>
-    requestCurrent(rt, xaiRequests, rt.xaiReplayUnbinds, ctx);
-  const replay = createAnthropicReplayBinder(pi, {
-    providers: capturedProviders(options.anthropic?.allowList),
-    capture: options.anthropic?.capture,
-    session: serverSide,
-    onDiagnostic: (ctx, diagnostic) => {
-      if (anthropicCurrent(ctx)) reportReplayDiagnostic(rt, ctx, diagnostic);
-    },
-    onDisabled: (ctx, code) => {
-      if (anthropicCurrent(ctx)) reportServerSideDisabled(rt, ctx, code);
-    },
-  });
-  const xaiReplay = createXaiReplayBinder(pi, {
-    providers: xaiCapturedProviders(options.xai?.allowList),
-    capture: options.xai?.capture,
-    session: xaiServerSide,
-    onDiagnostic: (ctx, diagnostic) => {
-      if (xaiCurrent(ctx)) reportXaiReplayDiagnostic(rt, ctx, diagnostic);
-    },
-    onDisabled: (ctx, code) => {
-      if (xaiCurrent(ctx)) reportXaiServerSideDisabled(rt, ctx, code);
-    },
-    announce: (ctx, record, text, level, policy) => {
-      if (xaiCurrent(ctx)) announce(rt, ctx, record, text, level, policy);
-    },
-  });
+  const runtime = (): HostRuntime => rt;
+  const replays = createReplays(
+    pi,
+    options,
+    { anthropic: serverSide, xai: xaiServerSide },
+    runtime,
+  );
+  const gates = createGates(options, runtime);
   const rt: HostRuntime = {
     pi,
     readState,
     options,
     notify,
-    journal: (record) => {
-      if (rt.nativeSessions.size === 0) return;
-      appendLaneRecord(
-        (customType, data) => pi.appendEntry(customType, data),
-        record,
-        (message) => notify(rt.main?.lastCtx ?? rt.parent?.ctx, message),
-      );
-    },
+    journal: laneJournal(pi, notify, runtime),
     transitions: new LaneTransitionMemo(),
     opaqueHistory: DEFAULT_OPAQUE_HISTORY_MODE,
     opaqueConsent: new Map(),
@@ -374,51 +506,21 @@ function createRuntime(
     parent: undefined,
     anthropicMode: DEFAULT_ANTHROPIC_COMPACTION_MODE,
     serverSide,
-    foregroundGate: new AnthropicCapabilityGate({
-      enabled: true,
-      cooldownMs: DEFAULT_BACKGROUND_COMPACTION_SETTINGS.cooldownMs,
-      allowList: options.anthropic?.allowList,
-      now: clock === undefined ? undefined : () => clock.now(),
-      onCooldown: (entry, reason, until) =>
-        announceCooldown(rt, "anthropic", { entry, reason, until }),
-    }),
-    replay: {
-      ...replay,
-      handler: trackRequestStart(
-        {
-          requests: anthropicRequests,
-          lifecycle: () => rt.lifecycle,
-          unbinds: () => rt.replayUnbinds,
-        },
-        replay.handler,
-      ),
-    },
+    foregroundGate: gates.foregroundGate,
+    replay: replays.replay,
     replayUnbinds: new Map(),
     xaiMode: DEFAULT_XAI_COMPACTION_MODE,
     xaiServerSide,
-    xaiGate: createXaiCapabilityGate({
-      cooldownMs: DEFAULT_BACKGROUND_COMPACTION_SETTINGS.cooldownMs,
-      allowList: options.xai?.allowList,
-      now,
-      onCooldown: (entry, reason, until) => announceCooldown(rt, "xai", { entry, reason, until }),
-    }),
-    xaiReplay: {
-      ...xaiReplay,
-      handler: trackRequestStart(
-        {
-          requests: xaiRequests,
-          lifecycle: () => rt.lifecycle,
-          unbinds: () => rt.xaiReplayUnbinds,
-        },
-        xaiReplay.handler,
-      ),
-    },
+    xaiGate: gates.xaiGate,
+    xaiReplay: replays.xaiReplay,
     xaiReplayUnbinds: new Map(),
     detachedUnbinds: [],
     nativeSessions: new Set(),
     unregisterNativeRefresher: undefined,
   };
-  rt.onReplayDisabled = (sessionId, provider) => cancelDisabledCandidate(rt, sessionId, provider);
+  rt.onReplayDisabled = (sessionId, provider) => {
+    cancelDisabledCandidate(rt, sessionId, provider);
+  };
   return rt;
 }
 
@@ -523,47 +625,68 @@ async function lanesFor(
   });
 }
 
+async function settleLegacySettings(
+  rt: HostRuntime,
+  ctx: ExtensionContext,
+  current: () => boolean,
+): Promise<void> {
+  if (isChildSession(ctx.sessionManager.getSessionId())) return;
+  const location = locationOf(ctx);
+  const announceProject = ctx.hasUI && location.projectTrusted;
+  const migration = await migrateGlobalBackgroundSettings(location.agentDir);
+  if (!current()) return;
+  if (migration.kind !== "legacy-invalid") {
+    const diagnostic = formatLegacyMigrationDiagnostic(
+      migration,
+      BACKGROUND_COMPACTION_SETTINGS_LABEL,
+    );
+    if (diagnostic !== undefined) rt.notify(ctx, diagnostic);
+  }
+  if (announceProject) await announceProjectSettingsFile(ctx, location, current);
+}
+
+async function announceProjectSettingsFile(
+  ctx: ExtensionContext,
+  location: SettingsLocation,
+  current: () => boolean,
+): Promise<void> {
+  const projectFilePath = projectBackgroundSettingsPath(location.cwd);
+  try {
+    if (!(await settingsFileExists(projectFilePath)) || !current()) return;
+    await announceLegacyProjectFile({
+      agentDir: location.agentDir,
+      section: BACKGROUND_COMPACTION_SETTINGS_SECTION,
+      label: BACKGROUND_COMPACTION_SETTINGS_LABEL,
+      projectFilePath,
+      deliver: (notice) => current() && deliverNotice(ctx, notice, "warning"),
+    });
+  } catch {
+    return;
+  }
+}
+
 async function syncLanesAtSessionStart(
   rt: HostRuntime,
   ctx: ExtensionContext,
-): Promise<BackgroundLaneSwitches | undefined> {
-  if (isChildSession(ctx.sessionManager.getSessionId())) return undefined;
+  current: () => boolean,
+): Promise<void> {
+  if (isChildSession(ctx.sessionManager.getSessionId())) return;
   const location = locationOf(ctx);
   const readMode = rt.options.anthropic?.readMode ?? readAnthropicCompactionMode;
+  const openaiServerSide = rt.readState().codexCompaction?.responsesCompaction ?? false;
+  const anthropicMode = await readMode(location.agentDir);
+  if (!current()) return;
   const lanes = deriveBackgroundLanes({
-    openaiServerSide: rt.readState().codexCompaction?.responsesCompaction ?? false,
-    anthropicServerSide: (await readMode(location.agentDir)) === "server-side",
+    openaiServerSide,
+    anthropicServerSide: anthropicMode === "server-side",
   });
   try {
     await writeGlobalBackgroundSettings(location.agentDir, { lanes, onlyIfExists: true });
   } catch (cause) {
-    if (!(cause instanceof SidecarRefusedError)) {
+    if (current() && !(cause instanceof SidecarRefusedError)) {
       rt.notify(ctx, `backend switches not updated: ${errorText(cause)}`);
     }
   }
-  return lanes;
-}
-
-function warnOnProjectLanes(
-  rt: HostRuntime,
-  ctx: ExtensionContext,
-  lanes: BackgroundLaneSwitches,
-): void {
-  const location = locationOf(ctx);
-  if (!location.projectTrusted) return;
-  const { source, settings, diagnostic } = rt.loaded;
-  if (diagnostic !== undefined || source !== backgroundSettingsPaths(location)[0]) return;
-  if (
-    settings.text === lanes.text &&
-    settings.codexNative === lanes.codexNative &&
-    settings.anthropicNative === lanes.anthropicNative
-  ) {
-    return;
-  }
-  rt.notify(
-    ctx,
-    `${source} sets text=${settings.text}, codexNative=${settings.codexNative}, anthropicNative=${settings.anthropicNative}; it overrides the OpenAI and Anthropic compaction rows (text=${lanes.text}, codexNative=${lanes.codexNative}, anthropicNative=${lanes.anthropicNative})`,
-  );
 }
 
 async function applyEnabled(
@@ -866,11 +989,13 @@ async function answerBeforeCompact(
   return undefined;
 }
 
-async function childAdopts(
-  event: SessionBeforeCompactEvent,
-  ctx: ExtensionContext,
-): Promise<boolean> {
-  const sessionId = ctx.sessionManager.getSessionId();
-  if (!isChildSession(sessionId)) return false;
-  return (await getBackgroundAdoptionSignal().willAdopt(sessionId, event)) === true;
+function childAdopts(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (!isChildSession(sessionId)) {
+      resolve(false);
+      return;
+    }
+    resolve(getBackgroundAdoptionSignal().willAdopt(sessionId, event));
+  });
 }

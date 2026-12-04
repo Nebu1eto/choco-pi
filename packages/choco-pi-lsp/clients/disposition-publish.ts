@@ -119,7 +119,7 @@ export function publishDisposition(args: PublishDispositionArgs): void {
       hasLoggedFailure = true;
       recordStaleBusFailure(BUS_DISPOSITION_EVENT, err);
       args.dbg?.(
-        `disposition-publish: pilens:diagnostic:disposition emit failed (further failures suppressed): ${err}`,
+        `disposition-publish: pilens:diagnostic:disposition emit failed (further failures suppressed): ${String(err)}`,
       );
     }
   }

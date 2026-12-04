@@ -54,53 +54,50 @@ const NORMAL_TOOL_LINES: ReadonlyArray<readonly [string, string]> = [
   ["grep", "Use the grep tool instead of bash grep/rg for content search"],
 ];
 
+function codeModeFileLine(hasRead: boolean, hasGrep: boolean, hasExecCommand: boolean): string {
+  if (hasRead && hasGrep) {
+    return hasExecCommand
+      ? "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec"
+      : "Read and search files with tools.read and tools.grep inside exec";
+  }
+  if (hasRead) {
+    return hasExecCommand
+      ? "Read files with tools.read and search files with tools.exec_command (rg) inside exec"
+      : "Read files with tools.read inside exec";
+  }
+  if (hasGrep) {
+    return hasExecCommand
+      ? "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec"
+      : "Search files with tools.grep inside exec";
+  }
+  return hasExecCommand
+    ? "Read and search files with tools.exec_command (rg, sed -n) inside exec"
+    : "Code Mode has no read or grep tool";
+}
+
+function codeModeToolGuidance(has: Set<string>): string[] {
+  const hasGrep = has.has("grep");
+  const lines = [codeModeFileLine(has.has("read"), hasGrep, has.has("exec_command"))];
+  if (has.has("ast_grep_search")) {
+    lines.push(
+      hasGrep
+        ? "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches"
+        : "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) inside exec",
+    );
+  }
+  if (has.has("apply_patch")) lines.push("Edit files with tools.apply_patch inside exec");
+  lines.push(
+    has.has("tool_search")
+      ? "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest"
+      : "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
+  );
+  return lines;
+}
+
 export function buildToolGuidance(surface: ToolSurface): string[] {
   const has = new Set(surface.tools);
+  if (surface.codeMode) return codeModeToolGuidance(has);
   const lines: string[] = [];
-  if (surface.codeMode) {
-    const hasRead = has.has("read");
-    const hasGrep = has.has("grep");
-    const hasExecCommand = has.has("exec_command");
-    if (hasRead && hasGrep) {
-      lines.push(
-        hasExecCommand
-          ? "Read and search files with tools.read, tools.grep, or tools.exec_command inside exec"
-          : "Read and search files with tools.read and tools.grep inside exec",
-      );
-    } else if (hasRead) {
-      lines.push(
-        hasExecCommand
-          ? "Read files with tools.read and search files with tools.exec_command (rg) inside exec"
-          : "Read files with tools.read inside exec",
-      );
-    } else if (hasGrep) {
-      lines.push(
-        hasExecCommand
-          ? "Search files with tools.grep and read files with tools.exec_command (sed -n) inside exec"
-          : "Search files with tools.grep inside exec",
-      );
-    } else {
-      lines.push(
-        hasExecCommand
-          ? "Read and search files with tools.exec_command (rg, sed -n) inside exec"
-          : "Code Mode has no read or grep tool",
-      );
-    }
-    if (has.has("ast_grep_search")) {
-      lines.push(
-        hasGrep
-          ? "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) rather than tools.grep or shell grep/rg; use tools.grep for plain-text, literal, log, config, or non-code searches"
-          : "Default to tools.ast_grep_search for code search (definitions, call sites, syntax patterns, symbols) inside exec",
-      );
-    }
-    if (has.has("apply_patch")) lines.push("Edit files with tools.apply_patch inside exec");
-    lines.push(
-      has.has("tool_search")
-        ? "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() or tool_search finds the rest"
-        : "Call Pi tools as tools.<name> inside exec; the exec description lists them, and searchTools() finds the rest",
-    );
-    return lines;
-  }
   for (const [name, line] of NORMAL_TOOL_LINES) if (has.has(name)) lines.push(line);
   if (has.has("exec_command") && !has.has("read"))
     lines.push("Read and search files with exec_command (rg, sed -n)");
@@ -158,6 +155,66 @@ function stripCodeModeToolsBlock(prompt: string): string {
   );
 }
 
+function extraPromptSuffix(extras: PromptExtras | undefined): string {
+  const extraSections: string[] = [];
+  if (extras?.memoryBlock) {
+    extraSections.push(extras.memoryBlock);
+  }
+  if (extras?.skillBlocks?.length) {
+    for (const skill of extras.skillBlocks) {
+      extraSections.push(`\n# Preloaded Skill: ${skill.name}\n${skill.content}`);
+    }
+  }
+  if (extras?.readOnly) {
+    extraSections.push(READ_ONLY_SIDE_CONVERSATION_BLOCK);
+  }
+  return extraSections.length > 0 ? "\n\n" + extraSections.join("\n") : "";
+}
+
+interface PromptBlocks {
+  activeAgentTag: string;
+  envBlock: string;
+  worktreeBlock: string;
+  extrasSuffix: string;
+}
+
+function appendModePrompt(
+  config: AgentConfig,
+  parentSystemPrompt: string | undefined,
+  extras: PromptExtras | undefined,
+  { activeAgentTag, envBlock, worktreeBlock, extrasSuffix }: PromptBlocks,
+): string {
+  const identity =
+    (parentSystemPrompt ? stripCodeModeToolsBlock(parentSystemPrompt) : "") || genericBase;
+  const toolLines = buildToolGuidance(extras?.toolSurface ?? DEFAULT_TOOL_SURFACE)
+    .map((line) => `- ${line}\n`)
+    .join("");
+
+  const bridge = `<sub_agent_context>
+You are operating as a sub-agent invoked to handle a specific task.
+${toolLines}- Make independent tool calls in parallel
+- Use absolute file paths
+- Do not use emojis
+- Be concise but complete
+</sub_agent_context>`;
+
+  const customSection = config.systemPrompt?.trim()
+    ? `\n\n<agent_instructions>\n${config.systemPrompt}\n</agent_instructions>`
+    : "";
+
+  return (
+    identity +
+    "\n\n" +
+    bridge +
+    "\n\n" +
+    activeAgentTag +
+    envBlock +
+    worktreeBlock +
+    customSection +
+    extrasSuffix
+  );
+}
+
 export function buildAgentPrompt(
   config: AgentConfig,
   _cwd: string,
@@ -178,50 +235,14 @@ Work only inside your assigned working directory — never in the base repositor
 </worktree_isolation>`
     : "";
 
-  const extraSections: string[] = [];
-  if (extras?.memoryBlock) {
-    extraSections.push(extras.memoryBlock);
-  }
-  if (extras?.skillBlocks?.length) {
-    for (const skill of extras.skillBlocks) {
-      extraSections.push(`\n# Preloaded Skill: ${skill.name}\n${skill.content}`);
-    }
-  }
-  if (extras?.readOnly) {
-    extraSections.push(READ_ONLY_SIDE_CONVERSATION_BLOCK);
-  }
-  const extrasSuffix = extraSections.length > 0 ? "\n\n" + extraSections.join("\n") : "";
-
+  const extrasSuffix = extraPromptSuffix(extras);
   if (config.promptMode === "append") {
-    const identity =
-      (parentSystemPrompt ? stripCodeModeToolsBlock(parentSystemPrompt) : "") || genericBase;
-    const toolLines = buildToolGuidance(extras?.toolSurface ?? DEFAULT_TOOL_SURFACE)
-      .map((line) => `- ${line}\n`)
-      .join("");
-
-    const bridge = `<sub_agent_context>
-You are operating as a sub-agent invoked to handle a specific task.
-${toolLines}- Make independent tool calls in parallel
-- Use absolute file paths
-- Do not use emojis
-- Be concise but complete
-</sub_agent_context>`;
-
-    const customSection = config.systemPrompt?.trim()
-      ? `\n\n<agent_instructions>\n${config.systemPrompt}\n</agent_instructions>`
-      : "";
-
-    return (
-      identity +
-      "\n\n" +
-      bridge +
-      "\n\n" +
-      activeAgentTag +
-      envBlock +
-      worktreeBlock +
-      customSection +
-      extrasSuffix
-    );
+    return appendModePrompt(config, parentSystemPrompt, extras, {
+      activeAgentTag,
+      envBlock,
+      worktreeBlock,
+      extrasSuffix,
+    });
   }
 
   const replaceHeader = `You are a pi coding agent sub-agent.

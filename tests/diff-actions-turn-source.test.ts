@@ -47,9 +47,11 @@ test("since a turn lists only files changed after the checkpoint, even when they
 
   const store = createDiffStore({
     cwd: root,
-    checkpoints: { listTurns: async () => [{ turnIndex: 0, tree, label: "turn 1" }] },
+    checkpoints: { listTurns: () => Promise.resolve([{ turnIndex: 0, tree, label: "turn 1" }]) },
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   let state = store.getState();
   assert.equal(state.kind, "ready");

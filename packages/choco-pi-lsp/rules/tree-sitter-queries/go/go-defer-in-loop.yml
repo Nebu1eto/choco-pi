@@ -19,7 +19,8 @@ description: |
 query: |
   (for_statement
     body: (block
-      (defer_statement) @DEFER))
+      (statement_list
+        (defer_statement) @DEFER)))
 
 metavars:
   - DEFER

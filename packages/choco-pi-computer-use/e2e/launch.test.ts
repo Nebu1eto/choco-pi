@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Plan } from "./isolation.ts";
-import { launch, parseEventLine } from "./launch.ts";
+import { isJsonObject } from "../src/json.ts";
+import { finishedToolName, launch } from "./launch.ts";
 import { KILL_GRACE_MS, WAIT_BOUND_MS } from "./process.ts";
 
 function dummy(dir: string, script: string): Plan {
@@ -25,17 +26,50 @@ function dummy(dir: string, script: string): Plan {
 }
 
 async function scratch(): Promise<string> {
-  return await mkdtemp(join(tmpdir(), "cu-e2e-launch-"));
+  return mkdtemp(join(tmpdir(), "cu-e2e-launch-"));
 }
 
-test("an event line that is not JSON is skipped, JSON is parsed, and nothing else is swallowed", () => {
-  assert.equal(parseEventLine("Pi says hello"), undefined);
-  assert.equal(parseEventLine(""), undefined);
-  assert.deepEqual(parseEventLine('{"type":"tool_execution_end","toolName":"act_ui"}'), {
-    type: "tool_execution_end",
-    toolName: "act_ui",
-  });
-  assert.equal(parseEventLine("42"), 42);
+const NESTING_DEPTH = 100_000;
+
+function toolEndPrefix(toolName: string): string {
+  return `${JSON.stringify({ type: "tool_execution_end", toolName }).slice(0, -1)},"result":`;
+}
+
+function deeplyNestedToolEnd(toolName: string): string {
+  return `${toolEndPrefix(toolName)}${"[".repeat(NESTING_DEPTH)}${"]".repeat(NESTING_DEPTH)}}`;
+}
+
+test("only a finished tool event names its tool; other lines are skipped", () => {
+  assert.equal(finishedToolName("Pi says hello"), undefined);
+  assert.equal(finishedToolName(""), undefined);
+  assert.equal(finishedToolName("42"), undefined);
+  assert.equal(finishedToolName('{"type":"tool_execution_start","toolName":"act_ui"}'), undefined);
+  assert.equal(finishedToolName('{"type":"tool_execution_end","toolName":7}'), undefined);
+  assert.equal(finishedToolName('{"type":"tool_execution_end","toolName":"act_ui"}'), "act_ui");
+  assert.equal(finishedToolName(deeplyNestedToolEnd("observe_ui")), "observe_ui");
+});
+
+test("a deeply nested event payload still triggers the S5 intervention exactly once", async () => {
+  const dir = await scratch();
+  try {
+    const script = [
+      `const prefix = ${JSON.stringify(toolEndPrefix("observe_ui"))};`,
+      `const line = prefix + "[".repeat(${NESTING_DEPTH}) + "]".repeat(${NESTING_DEPTH}) + "}\\n";`,
+      "process.stdout.write(line + line);",
+    ].join("\n");
+    let interventions = 0;
+    const mutate = (): Promise<{ mutated: boolean }> => {
+      interventions += 1;
+      return Promise.resolve({ mutated: true });
+    };
+    const result = await launch(dummy(dir, script), new AbortController().signal, "S5", mutate);
+    assert.deepEqual(result.defects, []);
+    assert.equal(result.code, 0);
+    assert.equal(interventions, 1);
+    assert.deepEqual(result.intervention, { mutated: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("launch returns after Pi exits even though stderr EOF preceded the exit (tier-A hang)", async () => {
@@ -59,7 +93,9 @@ test("launch returns after Pi exits even though stderr EOF preceded the exit (ti
     assert.ok(Date.now() - started < WAIT_BOUND_MS, "must not wait on an already-finished sink");
     const events = (await readFile(join(dir, "S1.events.jsonl"), "utf8")).trim().split("\n");
     assert.equal(events.length, 152);
-    assert.equal(JSON.parse(events.at(-1) ?? "").type, "agent_settled");
+    const lastEvent: unknown = JSON.parse(events.at(-1) ?? "");
+    assert.ok(isJsonObject(lastEvent));
+    assert.equal(lastEvent.type, "agent_settled");
     assert.match(await readFile(join(dir, "S1.stderr"), "utf8"), /^Warning: /);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -70,7 +106,9 @@ test("the deadline SIGKILLs a Pi that ignores SIGTERM and launch returns within 
   const dir = await scratch();
   try {
     const deadline = new AbortController();
-    setTimeout(() => deadline.abort(), 300);
+    setTimeout(() => {
+      deadline.abort();
+    }, 300);
     const started = Date.now();
     const result = await launch(
       dummy(dir, "process.on('SIGTERM',()=>{});setInterval(()=>{},1e3)"),

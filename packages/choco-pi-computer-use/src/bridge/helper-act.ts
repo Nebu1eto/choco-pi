@@ -15,6 +15,8 @@ import {
 import { isNumber } from "../json.ts";
 import type { LookResponse } from "../outline.ts";
 import { currentPlatformBackend } from "../platform/index.ts";
+import { overlayRefusalEvidence } from "../platform/helper-contracts.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 import {
   FOREGROUND_NOT_ACQUIRED,
   HelperInterruption,
@@ -22,6 +24,7 @@ import {
   type HelperActResult,
   type HelperDestinationFailure,
   type HelperRefusalEvidence,
+  type ComputerUsePlatformBackend,
   type PlatformActRequest,
   type PlatformActRequestBase,
   type PlatformRestoreUserFocusRequest,
@@ -160,14 +163,7 @@ export function resultErrorEvidence(
   error: HelperActResult["error"],
 ): HelperRefusalEvidence | undefined {
   if (!error) return undefined;
-  const evidence: HelperRefusalEvidence = { ...error.evidence };
-  if (error.extendedDelivery !== undefined && evidence.extendedDelivery === undefined)
-    evidence.extendedDelivery = error.extendedDelivery;
-  if (error.keyWindowAcquired !== undefined && evidence.keyWindowAcquired === undefined)
-    evidence.keyWindowAcquired = error.keyWindowAcquired;
-  if (error.observedWindowResolved !== undefined && evidence.observedWindowResolved === undefined)
-    evidence.observedWindowResolved = error.observedWindowResolved;
-  return evidence;
+  return overlayRefusalEvidence(error.evidence, error);
 }
 
 const KEY_WINDOW_CAUSE = {
@@ -410,14 +406,19 @@ export function endForegroundSection(
     if (helperHeld) releaseHelperForegroundSection(acquireId);
     lease.release(unconfirmedRequestId);
   };
-  if (!unfinished) return release();
+  if (!unfinished) {
+    release();
+    return;
+  }
   const request = session.lastRequest;
   const requestId = request?.requestId ?? "unknown";
   const budgetEnd = request ? request.sentAt + request.budgetMs : performance.now();
   const boundMs = Math.max(1_000, budgetEnd + UNFINISHED_DELIVERY_GRACE_MS - performance.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
   const bound = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), boundMs);
+    timer = setTimeout(() => {
+      resolve(false);
+    }, boundMs);
     timer.unref?.();
   });
   const confirmed = unfinished.settle
@@ -441,16 +442,27 @@ export async function restoreFocusAfterGrantedInput(
   const steps = execution.steps ?? [execution];
   if (!steps.some((step) => step.foregroundGrant === true)) return;
   const record = focusRestoreRecorder(execution);
-  if (!getComputerUseConfig().restore_focus) return record(false, "disabled");
+  if (!getComputerUseConfig().restore_focus) {
+    record(false, "disabled");
+    return;
+  }
   const before = steps.map((step) => step.frontmostBefore).find(isNumber);
   const after = steps
     .map((step) => step.frontmostAfter)
     .filter(isNumber)
     .at(-1);
-  if (before === undefined || after === undefined) return record(false, "no_frontmost_evidence");
-  if (before === target.pid) return await restoreTargetWindow(target, session, record, signal);
-  if (after !== target.pid)
-    return record(false, after === before ? "focus_not_taken" : "user_switched");
+  if (before === undefined || after === undefined) {
+    record(false, "no_frontmost_evidence");
+    return;
+  }
+  if (before === target.pid) {
+    await restoreTargetWindow(target, session, record, signal);
+    return;
+  }
+  if (after !== target.pid) {
+    record(false, after === before ? "focus_not_taken" : "user_switched");
+    return;
+  }
   await restoreWhileTargetFrontmost(before, target, session, record, () => "user_switched", signal);
 }
 
@@ -472,12 +484,18 @@ async function restoreTargetWindow(
   signal?: AbortSignal,
 ): Promise<void> {
   const user = session?.focusBefore;
-  if (user?.pid !== target.pid) return record(false, "target_was_frontmost");
+  if (user?.pid !== target.pid) {
+    record(false, "target_was_frontmost");
+    return;
+  }
   const otherWindow =
     user.windowId !== undefined && target.windowId > 0
       ? user.windowId !== target.windowId
       : user.windowRef !== undefined && user.windowRef !== target.nativeWindowRef;
-  if (!otherWindow) return record(false, "target_was_frontmost");
+  if (!otherWindow) {
+    record(false, "target_was_frontmost");
+    return;
+  }
   await restoreWhileTargetFrontmost(
     target.pid,
     target,
@@ -503,6 +521,72 @@ function restoreRequest(
   return request;
 }
 
+type RestoreFocusResult = Awaited<ReturnType<ComputerUsePlatformBackend["restoreUserFocus"]>>;
+
+interface FocusRestoreAttempt {
+  before: number;
+  target: ResolvedTarget;
+  windowNamed: boolean;
+}
+
+async function frontmostPidForRestore(
+  record: FocusRestoreRecorder,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  if (signal?.aborted) {
+    record(false, "aborted");
+    return undefined;
+  }
+  let current: number;
+  try {
+    current = (await currentPlatformBackend.getFrontmost(signal)).pid;
+  } catch (error) {
+    if (signal?.aborted) record(false, "aborted");
+    else
+      record(
+        false,
+        `frontmost_check_failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    return undefined;
+  }
+  if (signal?.aborted) {
+    record(false, "aborted");
+    return undefined;
+  }
+  return current;
+}
+
+function recordRestoreResult(
+  attempt: FocusRestoreAttempt,
+  result: RestoreFocusResult,
+  record: FocusRestoreRecorder,
+  notFrontReason: (current: number) => string,
+): void {
+  if (result.reason === "frontmost_changed") {
+    record(false, notFrontReason(result.frontmostPid ?? -1));
+    return;
+  }
+  const windowRestored = attempt.windowNamed ? result.windowRestored === true : undefined;
+  if (attempt.before === attempt.target.pid) {
+    record(
+      windowRestored === true,
+      windowRestored ? "target_window_restored" : "target_window_not_restored",
+      windowRestored,
+    );
+    return;
+  }
+  const appRestored = result.appRestored ?? result.restored;
+  if (!appRestored) {
+    record(false, "helper_did_not_restore", windowRestored);
+    return;
+  }
+  if (!attempt.windowNamed) {
+    record(true, "app_restored");
+    return;
+  }
+  record(true, windowRestored ? "restored" : "app_restored_window_not_restored", windowRestored);
+}
+
 async function restoreWhileTargetFrontmost(
   before: number,
   target: ResolvedTarget,
@@ -511,37 +595,18 @@ async function restoreWhileTargetFrontmost(
   notFrontReason: (current: number) => string,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (signal?.aborted) return record(false, "aborted");
-  let current: number;
-  try {
-    current = (await currentPlatformBackend.getFrontmost(signal)).pid;
-  } catch (error) {
-    if (signal?.aborted) return record(false, "aborted");
-    return record(
-      false,
-      `frontmost_check_failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  const current = await frontmostPidForRestore(record, signal);
+  if (current === undefined) return;
+  if (current !== target.pid) {
+    record(false, notFrontReason(current));
+    return;
   }
-  if (signal?.aborted) return record(false, "aborted");
-  if (current !== target.pid) return record(false, notFrontReason(current));
   const request = restoreRequest(before, target, session);
   const windowNamed =
     request.windowId !== undefined || request.windowRef !== undefined || !!request.windowTitle;
   try {
     const result = await currentPlatformBackend.restoreUserFocus(request, signal);
-    if (result.reason === "frontmost_changed")
-      return record(false, notFrontReason(result.frontmostPid ?? -1));
-    const windowRestored = windowNamed ? result.windowRestored === true : undefined;
-    if (before === target.pid)
-      return record(
-        windowRestored === true,
-        windowRestored ? "target_window_restored" : "target_window_not_restored",
-        windowRestored,
-      );
-    const appRestored = result.appRestored ?? result.restored;
-    if (!appRestored) return record(false, "helper_did_not_restore", windowRestored);
-    if (!windowNamed) return record(true, "app_restored");
-    record(true, windowRestored ? "restored" : "app_restored_window_not_restored", windowRestored);
+    recordRestoreResult({ before, target, windowNamed }, result, record, notFrontReason);
   } catch (error) {
     record(false, `restore_failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -558,17 +623,29 @@ export async function restoreFocusAfterDestinationRefusal(
 ): Promise<void> {
   if (!session?.focusCaptured) return;
   const record = focusRestoreRecorder(execution);
-  if (!getComputerUseConfig().restore_focus) return record(false, "disabled");
+  if (!getComputerUseConfig().restore_focus) {
+    record(false, "disabled");
+    return;
+  }
   const before =
     (execution.steps ?? []).map((step) => step.frontmostBefore).find(isNumber) ??
     refused.frontmostBefore ??
     session.focusBefore?.pid;
-  if (before === undefined) return record(false, "no_frontmost_evidence");
-  if (before === target.pid) return await restoreTargetWindow(target, session, record, signal);
+  if (before === undefined) {
+    record(false, "no_frontmost_evidence");
+    return;
+  }
+  if (before === target.pid) {
+    await restoreTargetWindow(target, session, record, signal);
+    return;
+  }
   try {
     await sleep(LATE_ACTIVATION_SETTLE_MS, signal);
   } catch (error) {
-    if (signal?.aborted) return record(false, "aborted");
+    if (signal?.aborted) {
+      record(false, "aborted");
+      return;
+    }
     throw error;
   }
   await restoreWhileTargetFrontmost(
@@ -587,6 +664,155 @@ export function destinationFailureOf(error: Error): HelperDestinationFailure | u
   return error.destination ?? { inputSent: error.code !== FOREGROUND_NOT_ACQUIRED };
 }
 
+function checkedActResult(candidate: HelperActResult): HelperActResult {
+  if (!candidate || !["worked", "didnt", "unknown"].includes(candidate.outcome)) {
+    throw new Error("Helper act returned an invalid result without an outcome.");
+  }
+  return candidate;
+}
+
+function actTimeoutMs(action: NativePreparedAction): number {
+  const textTimeout =
+    "text" in action.params ? action.params.text.length * 25 + 4_000 : COMMAND_TIMEOUT_MS;
+  return Math.max(COMMAND_TIMEOUT_MS, textTimeout);
+}
+
+function initialDeliveryPolicy(
+  target: ResolvedTarget,
+  action: NativePreparedAction,
+  headless: boolean,
+): DeliveryPolicy {
+  const basePolicy: DeliveryPolicy = headless ? "ax_only" : currentDeliveryPolicy();
+  if (basePolicy !== "background" || target.offSpace) return basePolicy;
+  if (!action.wantsForeground && !mayPidPointerAttempt(action)) return basePolicy;
+  return foregroundGrantCovers(target.bundleId) ? "foreground" : basePolicy;
+}
+
+interface HelperActContext {
+  target: ResolvedTarget;
+  action: NativePreparedAction;
+  headless: boolean;
+  timeoutMs: number;
+  signal: AbortSignal | undefined;
+  session: ForegroundSession | undefined;
+}
+
+function foregroundRequiredAttempt(request: PlatformActRequest, error: Error): HelperAttempt {
+  const evidence = error instanceof PlatformCommandError ? error.evidence : undefined;
+  const keyWindow = keyWindowRefusalOf("foreground_required", evidence);
+  if (keyWindow)
+    return {
+      request,
+      thrown: { message: error.message, effectPossible: false, evidence, keyWindow },
+    };
+  if (usedExtendedDelivery(evidence))
+    return { request, result: extendedEndingResult("foreground_required", error.message) };
+  return {
+    request,
+    thrown: {
+      message: error.message,
+      effectPossible: !refusalProvesNoEffect(
+        errorEffectPossible(error) ? undefined : false,
+        evidence,
+      ),
+      evidence,
+    },
+  };
+}
+
+async function attemptHelperAct(
+  context: HelperActContext,
+  attemptPolicy: DeliveryPolicy,
+): Promise<HelperAttempt> {
+  const { target, action, timeoutMs, signal, session } = context;
+  const request = helperActRequest(target, action, attemptPolicy, timeoutMs);
+  if (session)
+    session.lastRequest = {
+      requestId: request.requestId,
+      policy: attemptPolicy,
+      budgetMs: request.budgetMs,
+      sentAt: performance.now(),
+    };
+  try {
+    const result = checkedActResult(
+      await currentPlatformBackend.act(request, { signal, timeoutMs }),
+    );
+    if (!refusedAfterExtendedDelivery(result)) return { request, result };
+    return {
+      request,
+      result: extendedEndingResult(
+        "foreground_required",
+        result.error?.message ?? "The helper refused after extended delivery was used.",
+      ),
+    };
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "foreground_required"))
+      throw error;
+    return foregroundRequiredAttempt(request, error);
+  }
+}
+
+interface ForegroundEscalation {
+  reason: ExecutionTrace["escalationReason"];
+  prompt: GrantPromptOutcome | undefined;
+}
+
+async function foregroundEscalation(
+  context: HelperActContext,
+  pidPointerAttempted: boolean,
+): Promise<ForegroundEscalation> {
+  const { target, action, session, signal } = context;
+  const mayUseForeground = !target.offSpace;
+  if (mayUseForeground && foregroundGrantCovers(target.bundleId))
+    return { reason: "foreground_required", prompt: undefined };
+  if (!mayUseForeground || !session) return { reason: undefined, prompt: undefined };
+  const prompt = await promptForegroundGrant(
+    session.ctx,
+    { bundleId: target.bundleId, appName: target.appName },
+    { action: action.action, capability: foregroundCapability(action), pidPointerAttempted },
+    signal,
+  );
+  throwIfAborted(signal);
+  if (grantPromptGranted(prompt) && foregroundGrantCovers(target.bundleId))
+    return { reason: prompt.decision === "auto" ? "auto_grant" : "user_grant", prompt };
+  return { reason: undefined, prompt };
+}
+
+function refusedAttemptTrace(
+  context: HelperActContext,
+  policy: DeliveryPolicy,
+  first: HelperAttempt,
+  prompt: GrantPromptOutcome | undefined,
+  delivered: boolean,
+): ExecutionTrace {
+  const refused = attemptTrace(context.target, context.action, context.headless, policy, first);
+  if (prompt) refused.grantPrompt = prompt;
+  if (delivered) deferRetryAfterDelivery(refused, context.target);
+  return refused;
+}
+
+async function retryInForeground(
+  context: HelperActContext,
+  refusal: HelperRefusalSignal,
+  escalation: ForegroundEscalation,
+): Promise<ExecutionTrace> {
+  await enterForegroundSection(context.session, context.signal);
+  const second = await attemptHelperAct(context, "foreground");
+  const trace = attemptTrace(
+    context.target,
+    context.action,
+    context.headless,
+    "foreground",
+    second,
+  );
+  trace.backgroundFirst = true;
+  trace.escalatedToForeground = true;
+  trace.escalationReason = escalation.reason;
+  trace.backgroundAttempt = { outcome: "foreground_required", reason: refusal.message };
+  if (escalation.prompt) trace.grantPrompt = escalation.prompt;
+  return trace;
+}
+
 export async function helperAct(
   target: ResolvedTarget,
   action: NativePreparedAction,
@@ -594,71 +820,11 @@ export async function helperAct(
   signal?: AbortSignal,
   session?: ForegroundSession,
 ): Promise<ExecutionTrace> {
-  const checked = (candidate: HelperActResult): HelperActResult => {
-    if (!candidate || !["worked", "didnt", "unknown"].includes(candidate.outcome)) {
-      throw new Error("Helper act returned an invalid result without an outcome.");
-    }
-    return candidate;
-  };
-  const textTimeout =
-    "text" in action.params ? action.params.text.length * 25 + 4_000 : COMMAND_TIMEOUT_MS;
-  const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, textTimeout);
-  const basePolicy: DeliveryPolicy = headless ? "ax_only" : currentDeliveryPolicy();
-  const mayUseForeground = !target.offSpace;
-  const policy: DeliveryPolicy =
-    basePolicy === "background" &&
-    mayUseForeground &&
-    (action.wantsForeground || mayPidPointerAttempt(action)) &&
-    foregroundGrantCovers(target.bundleId)
-      ? "foreground"
-      : basePolicy;
-  const attempt = async (attemptPolicy: DeliveryPolicy): Promise<HelperAttempt> => {
-    const request = helperActRequest(target, action, attemptPolicy, timeoutMs);
-    if (session)
-      session.lastRequest = {
-        requestId: request.requestId,
-        policy: attemptPolicy,
-        budgetMs: request.budgetMs,
-        sentAt: performance.now(),
-      };
-    try {
-      const result = checked(await currentPlatformBackend.act(request, { signal, timeoutMs }));
-      if (refusedAfterExtendedDelivery(result))
-        return {
-          request,
-          result: extendedEndingResult(
-            "foreground_required",
-            result.error?.message ?? "The helper refused after extended delivery was used.",
-          ),
-        };
-      return { request, result };
-    } catch (error) {
-      const evidence = error instanceof PlatformCommandError ? error.evidence : undefined;
-      if (!(error instanceof Error && "code" in error && error.code === "foreground_required"))
-        throw error;
-      const keyWindow = keyWindowRefusalOf("foreground_required", evidence);
-      if (keyWindow)
-        return {
-          request,
-          thrown: { message: error.message, effectPossible: false, evidence, keyWindow },
-        };
-      if (usedExtendedDelivery(evidence))
-        return { request, result: extendedEndingResult("foreground_required", error.message) };
-      return {
-        request,
-        thrown: {
-          message: error.message,
-          effectPossible: !refusalProvesNoEffect(
-            errorEffectPossible(error) ? undefined : false,
-            evidence,
-          ),
-          evidence,
-        },
-      };
-    }
-  };
+  const timeoutMs = actTimeoutMs(action);
+  const policy = initialDeliveryPolicy(target, action, headless);
+  const context: HelperActContext = { target, action, headless, timeoutMs, signal, session };
   if (policy === "foreground") await enterForegroundSection(session, signal);
-  const first = await attempt(policy);
+  const first = await attemptHelperAct(context, policy);
   const firstRefusal = helperRefusalSignal(first);
   if (firstRefusal?.keyWindow) return attemptTrace(target, action, headless, policy, first);
   if (policy !== "background" || firstRefusal?.effectPossible !== false)
@@ -666,40 +832,10 @@ export async function helperAct(
   const delivered =
     firstRefusal.evidence?.pidPointerAttempted === true ||
     usedExtendedDelivery(firstRefusal.evidence);
-  let escalationReason: ExecutionTrace["escalationReason"];
-  let prompt: GrantPromptOutcome | undefined;
-  if (mayUseForeground && foregroundGrantCovers(target.bundleId))
-    escalationReason = "foreground_required";
-  else if (mayUseForeground && session) {
-    prompt = await promptForegroundGrant(
-      session.ctx,
-      { bundleId: target.bundleId, appName: target.appName },
-      {
-        action: action.action,
-        capability: foregroundCapability(action),
-        pidPointerAttempted: delivered,
-      },
-      signal,
-    );
-    throwIfAborted(signal);
-    if (grantPromptGranted(prompt) && foregroundGrantCovers(target.bundleId))
-      escalationReason = prompt.decision === "auto" ? "auto_grant" : "user_grant";
-  }
-  if (!escalationReason || delivered) {
-    const refused = attemptTrace(target, action, headless, policy, first);
-    if (prompt) refused.grantPrompt = prompt;
-    if (delivered) deferRetryAfterDelivery(refused, target);
-    return refused;
-  }
-  await enterForegroundSection(session, signal);
-  const second = await attempt("foreground");
-  const trace = attemptTrace(target, action, headless, "foreground", second);
-  trace.backgroundFirst = true;
-  trace.escalatedToForeground = true;
-  trace.escalationReason = escalationReason;
-  trace.backgroundAttempt = { outcome: "foreground_required", reason: firstRefusal.message };
-  if (prompt) trace.grantPrompt = prompt;
-  return trace;
+  const escalation = await foregroundEscalation(context, delivered);
+  if (!escalation.reason || delivered)
+    return refusedAttemptTrace(context, policy, first, escalation.prompt, delivered);
+  return retryInForeground(context, firstRefusal, escalation);
 }
 
 export function mayPidPointerAttempt(action: NativePreparedAction): boolean {
@@ -802,6 +938,18 @@ export function attemptTrace(
   return trace;
 }
 
+function backgroundInputHadNoEffect(
+  action: NativePreparedAction,
+  headless: boolean,
+  policy: DeliveryPolicy,
+  result: HelperActResult,
+): boolean {
+  if (policy === "foreground" || result.outcome !== "didnt") return false;
+  if (result.performed?.extendedDelivery === "used") return false;
+  if (headless && !isPointerOnlyClick(action)) return false;
+  return action.wantsForeground || isKeyboardAction(action) || isPointerOnlyClick(action);
+}
+
 export function refusalForResult(
   target: ResolvedTarget,
   action: NativePreparedAction,
@@ -830,11 +978,7 @@ export function refusalForResult(
       evidence,
     );
   }
-  if (policy === "foreground" || result.outcome !== "didnt") return undefined;
-  if (result.performed?.extendedDelivery === "used") return undefined;
-  if (headless && !isPointerOnlyClick(action)) return undefined;
-  if (!action.wantsForeground && !isKeyboardAction(action) && !isPointerOnlyClick(action))
-    return undefined;
+  if (!backgroundInputHadNoEffect(action, headless, policy, result)) return undefined;
   return foregroundRefusal(
     target,
     action,
@@ -891,6 +1035,7 @@ export function helperActRequest(
       case "moveMouse":
         return { ...base, action: action.action, params: { delivery } };
     }
+    return assertNever(action);
   })();
 }
 
@@ -923,21 +1068,33 @@ export function batchPreparationError(actions: UiAction[], index: number, error:
   );
 }
 
-export function aggregateExecutions(steps: ExecutionTrace[]): ExecutionTrace {
+function aggregateOutcome(steps: ExecutionTrace[]): ActOutcome {
   const outcomes = steps.map((step) => step.outcome);
-  const outcome: ActOutcome = outcomes.includes("didnt")
-    ? "didnt"
-    : outcomes.includes("unknown")
-      ? "unknown"
-      : "worked";
+  if (outcomes.includes("didnt")) return "didnt";
+  return outcomes.includes("unknown") ? "unknown" : "worked";
+}
+
+function sharedValue<T>(values: Array<T | undefined>): T | undefined {
+  return values.length > 0 && values.every((value) => value !== undefined && value === values[0])
+    ? values[0]
+    : undefined;
+}
+
+interface RefusedStep {
+  refusedAt: number;
+  refused?: ExecutionTrace;
+}
+
+function firstRefusedStep(steps: ExecutionTrace[]): RefusedStep {
   const refusedAt = steps.findIndex((step) => step.refusal !== undefined);
-  const refused = refusedAt >= 0 ? steps[refusedAt] : undefined;
+  return { refusedAt, refused: refusedAt >= 0 ? steps[refusedAt] : undefined };
+}
+
+export function aggregateExecutions(steps: ExecutionTrace[]): ExecutionTrace {
+  const outcome = aggregateOutcome(steps);
+  const { refusedAt, refused } = firstRefusedStep(steps);
   const escalated = steps.find((step) => step.escalatedToForeground === true);
   const delivering = steps.filter((step) => step.strategy !== "wait");
-  const shared = <T>(values: Array<T | undefined>): T | undefined =>
-    values.length > 0 && values.every((value) => value !== undefined && value === values[0])
-      ? values[0]
-      : undefined;
   return executionTrace(
     "act",
     steps.every((step) => step.variant === "stealth") ? "stealth" : "default",
@@ -949,8 +1106,8 @@ export function aggregateExecutions(steps: ExecutionTrace[]): ExecutionTrace {
       backgroundFirst: delivering.every(
         (step) => step.backgroundFirst ?? step.deliveryPolicy !== "foreground",
       ),
-      deliveryPolicy: shared(delivering.map((step) => step.deliveryPolicy)),
-      delivery: shared(delivering.map((step) => step.delivery)),
+      deliveryPolicy: sharedValue(delivering.map((step) => step.deliveryPolicy)),
+      delivery: sharedValue(delivering.map((step) => step.delivery)),
       refusal: refused?.refusal,
       stoppedAt: refused ? refusedAt : undefined,
       escalatedToForeground: escalated ? true : undefined,
@@ -972,6 +1129,15 @@ export function deliveredActionsText(count: number): string {
   return count === 1 ? "Action 1 was delivered" : `Actions 1-${count} were delivered`;
 }
 
+function stoppedActionLanding(error: Error, subject: string): string {
+  const destination = destinationFailureOf(error);
+  if (destination?.inputSent === false)
+    return "sent no input (the target did not come to the front)";
+  if (destination?.charactersSent !== undefined)
+    return `sent ${destination.charactersSent} character(s) to ${subject} before it stopped being the destination`;
+  return errorEffectPossible(error) ? `may have reached ${subject}` : "delivered nothing";
+}
+
 export function stoppedSummary(
   failure: { index: number; error: Error },
   actions: UiAction[],
@@ -979,15 +1145,7 @@ export function stoppedSummary(
   subject: string,
 ): string {
   const failed = `action ${failure.index + 1} (${actionLabel(actions[failure.index]?.action ?? "unknown")})`;
-  const destination = destinationFailureOf(failure.error);
-  const landed =
-    destination?.inputSent === false
-      ? "sent no input (the target did not come to the front)"
-      : destination?.charactersSent !== undefined
-        ? `sent ${destination.charactersSent} character(s) to ${subject} before it stopped being the destination`
-        : errorEffectPossible(failure.error)
-          ? `may have reached ${subject}`
-          : "delivered nothing";
+  const landed = stoppedActionLanding(failure.error, subject);
   const earlier =
     failure.index === 0 ? "No earlier action was sent" : deliveredActionsText(failure.index);
   return `act_ui stopped at ${failed} in ${where}: ${asSentence(failure.error.message)} ${earlier}; ${failed} ${landed}; later actions were not sent.`;

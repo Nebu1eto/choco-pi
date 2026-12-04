@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   ExtensionContext,
   SessionBeforeCompactEvent,
@@ -52,7 +53,7 @@ export interface ForegroundCompactionDeps {
   ) => void;
 }
 
-type ForegroundModel = NonNullable<ExtensionContext["model"]>;
+type ForegroundModel = Model<Api>;
 
 interface ForegroundRun {
   readonly ctx: ExtensionContext;
@@ -153,11 +154,13 @@ function snapshotRun(
     authMode: "oauth",
   };
   if (deps.gate.match(candidate) === undefined) return undefined;
+  const registered = ctx.modelRegistry.find(model.provider, model.id);
+  if (registered === undefined) return undefined;
   return {
     ctx,
     sessionId,
     generation: deps.generation(),
-    model,
+    model: registered,
     registry: ctx.modelRegistry,
     preparation: event.preparation,
     branchEntryIds: retainableEntryIds(event.branchEntries),
@@ -214,7 +217,7 @@ function chooseCapture(
   let matched = false;
   for (let index = captures.length - 1; index >= 0; index--) {
     const capture = captures[index];
-    if (capture === undefined || capture.status !== 200) continue;
+    if (capture?.status !== 200) continue;
     if (!captureMatchesWireScope(capture, scope)) continue;
     if (!capturedSince(capture.mapping, run.latestCompactionId)) continue;
     matched = true;
@@ -252,7 +255,7 @@ async function attemptCompaction(
   const backendDeps: AnthropicBackendDeps = {
     gate: deps.gate,
     resolveModel: () => run.model,
-    resolveAuth: async () => auth,
+    resolveAuth: () => Promise.resolve(auth),
     findCapture: () => capture,
     fetch: deps.fetch,
     stream: deps.stream,

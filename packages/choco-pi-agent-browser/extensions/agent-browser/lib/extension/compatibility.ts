@@ -58,6 +58,27 @@ const CAPABILITY_FLAG_COMMANDS = new Map<string, ReadonlySet<string> | undefined
 
 const CAPABILITY_VALUE_FLAGS = new Set<string>([...GLOBAL_VALUE_FLAGS, ...COMMAND_VALUE_FLAGS]);
 
+function getFlagCapability(
+  flag: string,
+  command: string | undefined,
+): AgentBrowserCapability | undefined {
+  const capability = CAPABILITY_FLAG_REQUIREMENTS.get(flag);
+  if (!capability) return undefined;
+  const acceptedCommands = CAPABILITY_FLAG_COMMANDS.get(flag);
+  if (acceptedCommands === undefined) return capability;
+  return command !== undefined && acceptedCommands.has(command) ? capability : undefined;
+}
+
+function consumesNextToken(args: readonly string[], index: number, flag: string): boolean {
+  const token = args[index] ?? "";
+  if (token.includes("=")) return false;
+  if (CAPABILITY_VALUE_FLAGS.has(flag)) return true;
+  return (
+    GLOBAL_BOOLEAN_FLAGS_WITH_OPTIONAL_VALUES.has(flag) &&
+    ["true", "false"].includes(args[index + 1] ?? "")
+  );
+}
+
 function inspectCapabilityCommand(
   tokens: readonly string[],
   requested: Set<AgentBrowserCapability>,
@@ -71,21 +92,32 @@ function inspectCapabilityCommand(
     const token = args[index];
     if (token === "--") break;
     const flag = token.split("=", 1)[0] ?? token;
-    const capability = CAPABILITY_FLAG_REQUIREMENTS.get(flag);
-    const acceptedCommands = CAPABILITY_FLAG_COMMANDS.get(flag);
-    if (
-      capability &&
-      (acceptedCommands === undefined || (command !== undefined && acceptedCommands.has(command)))
-    )
-      requested.add(capability);
-    if (!token.includes("=") && CAPABILITY_VALUE_FLAGS.has(flag)) index += 1;
-    else if (
-      !token.includes("=") &&
-      GLOBAL_BOOLEAN_FLAGS_WITH_OPTIONAL_VALUES.has(flag) &&
-      ["true", "false"].includes(args[index + 1] ?? "")
-    )
-      index += 1;
+    const capability = getFlagCapability(flag, command);
+    if (capability) requested.add(capability);
+    if (consumesNextToken(args, index, flag)) index += 1;
   }
+}
+
+function inspectBatchArgumentCapabilities(
+  commandTokens: string[],
+  requested: Set<AgentBrowserCapability>,
+): void {
+  for (const command of commandTokens.slice(1)) {
+    if (command === "--bail") continue;
+    const parsed = parseBatchCommandArgument(command);
+    if (parsed.step) inspectCapabilityCommand(parsed.step, requested);
+  }
+}
+
+function inspectStdinCapabilities(stdin: string, requested: Set<AgentBrowserCapability>): void {
+  const parsed = parseUserBatchStdin(stdin);
+  const steps =
+    parsed.steps ??
+    stdin.split(/\r?\n/u).flatMap((statement) => {
+      const step = parseBatchCommandArgument(statement).step;
+      return step ? [step] : [];
+    });
+  for (const step of steps) inspectCapabilityCommand(step, requested);
 }
 
 export function getRequestedAgentBrowserCapabilities(
@@ -94,26 +126,9 @@ export function getRequestedAgentBrowserCapabilities(
 ): AgentBrowserCapability[] {
   const requested = new Set<AgentBrowserCapability>();
   const commandTokens = extractCommandTokens([...args]);
-  if (commandTokens[0] === "batch") {
-    for (const command of commandTokens.slice(1)) {
-      if (command === "--bail") continue;
-      const parsed = parseBatchCommandArgument(command);
-      if (parsed.step) inspectCapabilityCommand(parsed.step, requested);
-    }
-  } else {
-    inspectCapabilityCommand(args, requested);
-  }
-  if (stdin) {
-    const parsed = parseUserBatchStdin(stdin);
-    if (parsed.steps) {
-      for (const step of parsed.steps) inspectCapabilityCommand(step, requested);
-    } else {
-      for (const statement of stdin.split(/\r?\n/u)) {
-        const command = parseBatchCommandArgument(statement);
-        if (command.step) inspectCapabilityCommand(command.step, requested);
-      }
-    }
-  }
+  if (commandTokens[0] === "batch") inspectBatchArgumentCapabilities(commandTokens, requested);
+  else inspectCapabilityCommand(args, requested);
+  if (stdin) inspectStdinCapabilities(stdin, requested);
   return [...requested];
 }
 

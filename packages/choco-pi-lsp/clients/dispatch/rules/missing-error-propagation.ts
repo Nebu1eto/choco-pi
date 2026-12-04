@@ -1,7 +1,5 @@
 import type { FactRule } from "../fact-provider-types.ts";
 import type { Diagnostic } from "../types.ts";
-import type { FunctionSummary } from "../facts/function-facts.ts";
-import type { TryCatchSummary } from "../facts/try-catch-facts.ts";
 
 export const missingErrorPropagationRule: FactRule = {
   id: "missing-error-propagation",
@@ -10,9 +8,8 @@ export const missingErrorPropagationRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const fns = store.getFileFact<FunctionSummary[]>(ctx.filePath, "file.functionSummaries") ?? [];
-    const catches =
-      store.getFileFact<TryCatchSummary[]>(ctx.filePath, "file.tryCatchSummaries") ?? [];
+    const fns = store.getFileFact(ctx.filePath, "file.functionSummaries") ?? [];
+    const catches = store.getFileFact(ctx.filePath, "file.tryCatchSummaries") ?? [];
 
     const diagnostics: Diagnostic[] = [];
 

@@ -20,23 +20,24 @@ import { createSymbolSearchTool } from "../tools/symbol-search.ts";
 import { recordToolSetMutation, supportsDeferredTools } from "../clients/tool-set-policy.ts";
 import type { ExtensionActivation } from "./activation.ts";
 import { dbg } from "./shared.ts";
+import { readObjectProperty } from "../clients/runtime-guards.ts";
 
 export interface LazyToolRegistration {
   readonly LAZY_TOOL_CATALOG: ActivatableToolInfo[];
   readonly rememberedLazyTools: Set<string>;
 }
 
-export function registerTools(activation: ExtensionActivation): LazyToolRegistration {
-  const {
-    pi,
-    runtime,
-    astGrepClient,
-    cacheManager,
-    codeExplorationGate: gate,
-    getLensFlag,
-    captureLspStatusRepaint,
-  } = activation;
-  const alwaysActiveTools = [
+function createAlwaysActiveTools(activation: ExtensionActivation) {
+  const { runtime, cacheManager, getLensFlag, captureLspStatusRepaint } = activation;
+  const recordSymbolRead: Parameters<typeof createReadSymbolTool>[1] = (filePath, symbol) => {
+    runtime.readGuard.recordSymbolRead(
+      filePath,
+      symbol,
+      runtime.turnIndex,
+      runtime.peekWriteIndex(),
+    );
+  };
+  return [
     createLensDiagnosticsTool(
       cacheManager,
       () => runtime.projectRoot,
@@ -69,29 +70,14 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
     createSymbolSearchTool(() => runtime.projectRoot),
     createProjectReportTool(() => runtime.projectRoot),
     createModuleReportTool(() => runtime.projectRoot),
-    createReadSymbolTool(
-      () => runtime.projectRoot,
-      (filePath, symbol) =>
-        runtime.readGuard.recordSymbolRead(
-          filePath,
-          symbol,
-          runtime.turnIndex,
-          runtime.peekWriteIndex(),
-        ),
-    ),
-    createReadEnclosingTool(
-      () => runtime.projectRoot,
-      (filePath, symbol) =>
-        runtime.readGuard.recordSymbolRead(
-          filePath,
-          symbol,
-          runtime.turnIndex,
-          runtime.peekWriteIndex(),
-        ),
-    ),
+    createReadSymbolTool(() => runtime.projectRoot, recordSymbolRead),
+    createReadEnclosingTool(() => runtime.projectRoot, recordSymbolRead),
   ];
+}
 
-  const lazyTools = [
+function createLazyTools(activation: ExtensionActivation) {
+  const { runtime, astGrepClient, cacheManager, getLensFlag } = activation;
+  return [
     createAstGrepSearchTool(astGrepClient),
     createAstGrepReplaceTool(astGrepClient),
     createAstGrepOutlineTool(astGrepClient),
@@ -110,7 +96,10 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
       }),
     ),
   ];
-  const LAZY_TOOL_CATALOG: ActivatableToolInfo[] = [
+}
+
+function lazyToolCatalog(): ActivatableToolInfo[] {
+  return [
     {
       name: "ast_grep_search",
       summary: "AST-aware structural code search across ~40 languages (ast-grep patterns).",
@@ -139,24 +128,24 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
         "Record a disposition for a diagnostic: false-positive / suppress (inline ignore comment) / defer (this session) / flagged (to fix).",
     },
   ];
-  const rememberedLazyTools = new Set<string>();
-  const activateToolsTool = createActivateToolsTool(
+}
+
+function createActivationTool(
+  activation: ExtensionActivation,
+  catalog: ActivatableToolInfo[],
+  rememberedLazyTools: Set<string>,
+) {
+  return createActivateToolsTool(
     // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    pi as {
-      getActiveTools?: () => string[];
-      setActiveTools?: (names: string[]) => void;
-    },
-    LAZY_TOOL_CATALOG,
+    activation.pi,
+    catalog,
     {
       onActivated: (names) => {
         for (const name of names) rememberedLazyTools.add(name);
       },
       deferredToolSupport: (ctx) => {
         try {
-          return supportsDeferredTools(
-            // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-            (ctx as { model?: Parameters<typeof supportsDeferredTools>[0] })?.model,
-          );
+          return supportsDeferredTools(readObjectProperty(ctx, "model"));
         } catch {
           return false;
         }
@@ -164,17 +153,32 @@ export function registerTools(activation: ExtensionActivation): LazyToolRegistra
       onMutation: recordToolSetMutation,
     },
   );
+}
+
+export function registerTools(activation: ExtensionActivation): LazyToolRegistration {
+  const { pi, codeExplorationGate: gate, getLensFlag } = activation;
+  const alwaysActiveTools = createAlwaysActiveTools(activation);
+  const lazyTools = createLazyTools(activation);
+  const LAZY_TOOL_CATALOG = lazyToolCatalog();
+  const rememberedLazyTools = new Set<string>();
+  const activateToolsTool = createActivationTool(
+    activation,
+    LAZY_TOOL_CATALOG,
+    rememberedLazyTools,
+  );
 
   const compactToolLineEnabled = getLensFlag("lens-compact-tool-line") === true;
   for (const tool of [...alwaysActiveTools, ...lazyTools]) gate.instrument(tool);
-  const toolsToRegister = [...alwaysActiveTools, activateToolsTool, ...lazyTools];
+  const toolsToRegister: Parameters<typeof wrapToolsForCompactLine>[0] = [
+    ...alwaysActiveTools,
+    activateToolsTool,
+    ...lazyTools,
+  ];
   for (const tool of compactToolLineEnabled
-    ? // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      wrapToolsForCompactLine(toolsToRegister as any)
+    ? wrapToolsForCompactLine(toolsToRegister)
     : toolsToRegister) {
     try {
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      pi.registerTool(tool as any);
+      pi.registerTool(tool);
     } catch {}
   }
 

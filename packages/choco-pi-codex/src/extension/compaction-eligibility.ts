@@ -24,8 +24,8 @@ const SLOT_FUNCTIONS = ["isNativeCompactionOwner", "subscribe", "addSource", "bu
 function isPublishedSlot<T>(value: T): value is T & PublishedEligibilitySlot {
   if (!isJsonObject(value)) return false;
   return (
-    value["version"] === 1 &&
-    isNonNegativeInteger(value["revision"]) &&
+    value.version === 1 &&
+    isNonNegativeInteger(value.revision) &&
     SLOT_FUNCTIONS.every((name) => value[name] instanceof Function)
   );
 }

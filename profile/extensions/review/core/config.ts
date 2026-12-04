@@ -1,4 +1,11 @@
-import { isBoolean, isObject, isString, type RuntimeValue } from "../../lib/runtime-values.ts";
+import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
+import { isStringArray } from "@choco-pi/shared/value-guards";
+import { isBoolean, isNumber, type RuntimeValue } from "../../lib/runtime-values.ts";
 import { access, readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -41,16 +48,16 @@ export type LoadReviewConfigOptions = {
 };
 
 function plainObject(
-  value: RuntimeValue,
+  value: JsonData | undefined,
   field: string,
   source: string,
-): Record<string, RuntimeValue> | undefined {
+): JsonObject | undefined {
   if (value === undefined) return undefined;
-  if (!value || !isObject(value) || Array.isArray(value)) {
+  const object = jsonObjectOf(value);
+  if (object === undefined) {
     throw new Error(`${source}: ${field} must be a JSON object`);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return value as Record<string, RuntimeValue>;
+  return object;
 }
 
 function booleanField(value: RuntimeValue, field: string, source: string): boolean | undefined {
@@ -61,24 +68,21 @@ function booleanField(value: RuntimeValue, field: string, source: string): boole
 
 function positiveInteger(value: RuntimeValue, field: string, source: string): number | undefined {
   if (value === undefined) return undefined;
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  if (!Number.isInteger(value) || (value as number) <= 0) {
+  if (!isNumber(value) || !Number.isInteger(value) || value <= 0) {
     throw new Error(`${source}: ${field} must be a positive integer`);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return value as number;
+  return value;
 }
 
 function stringArray(value: RuntimeValue, field: string, source: string): string[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.some((entry) => !isString(entry))) {
+  if (!isStringArray(value)) {
     throw new Error(`${source}: ${field} must be an array of strings`);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  return [...(value as string[])];
+  return [...value];
 }
 
-function editorField(value: RuntimeValue, source: string): EditorConfig | undefined {
+function editorField(value: JsonData | undefined, source: string): EditorConfig | undefined {
   const editor = plainObject(value, "editor", source);
   if (!editor) return undefined;
   const command = stringArray(editor.command, "editor.command", source);
@@ -92,17 +96,16 @@ function editorField(value: RuntimeValue, source: string): EditorConfig | undefi
 }
 
 export function parseReviewConfig(content: string, source: string): ReviewConfig {
-  let parsed: unknown;
+  let parsed: JsonData;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonValue(content);
   } catch (error) {
     throw new Error(`${source} must contain valid JSON`, { cause: error });
   }
-  if (!parsed || !isObject(parsed) || Array.isArray(parsed)) {
+  const root = jsonObjectOf(parsed);
+  if (root === undefined) {
     throw new Error(`${source} must contain a JSON object`);
   }
-  // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-  const root = parsed as Record<string, RuntimeValue>;
   const highlight = plainObject(root.highlight, "highlight", source);
   const heuristics = plainObject(root.heuristics, "heuristics", source);
   return {
@@ -129,7 +132,7 @@ export async function resolveEditor(
   isEditorAvailable: EditorAvailabilityProbe = defaultEditorAvailabilityProbe,
 ): Promise<EditorConfig> {
   if (configured) return { command: [...configured.command], mode: configured.mode };
-  if (await isEditorAvailable(DEFAULT_EDITOR.command[0]!)) {
+  if (await isEditorAvailable(DEFAULT_EDITOR.command[0])) {
     return { command: [...DEFAULT_EDITOR.command], mode: DEFAULT_EDITOR.mode };
   }
   const fromEnv = (env.VISUAL ?? "").trim() || (env.EDITOR ?? "").trim();

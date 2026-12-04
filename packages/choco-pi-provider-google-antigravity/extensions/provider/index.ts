@@ -47,6 +47,8 @@ export function registerGoogleAntigravityProvider(register: RegisterProvider): v
 }
 
 export default function googleAntigravityProvider(pi: ExtensionAPI): void {
-  registerGoogleAntigravityProvider((name, config) => pi.registerProvider(name, config));
+  registerGoogleAntigravityProvider((name, config) => {
+    pi.registerProvider(name, config);
+  });
   bindCompactionTokenCounter(pi, registerAntigravityCompactionTokenCounter);
 }

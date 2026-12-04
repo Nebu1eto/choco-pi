@@ -81,7 +81,9 @@ export function initI18n(pi: {
 export function t(key: string, fallback: string, params: Params = {}): string {
   const template =
     currentLocale === "en" ? fallback : (translations[currentLocale]?.[key] ?? fallback);
-  return template.replaceAll(/\{(\w+)\}/g, (_, name) => String(params[name] ?? `{${name}}`));
+  return template.replaceAll(/\{(\w+)\}/g, (_, name: string) =>
+    String(params[name] ?? `{${name}}`),
+  );
 }
 
 function isLocale(locale: string | undefined): locale is Locale {

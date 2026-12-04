@@ -19,7 +19,7 @@ const globalState: FileTimeState = {
 };
 
 export class FileTime {
-  private sessionID: string;
+  private readonly sessionID: string;
 
   constructor(sessionID: string) {
     this.sessionID = sessionID;

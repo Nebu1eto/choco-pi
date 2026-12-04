@@ -1,10 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import type { Static } from "@earendil-works/pi-schema";
+import { compile, type Static } from "@earendil-works/pi-schema";
 import {
   canonicalSearchParams,
   type SearchAttemptDiagnostic,
-  type SearchCapability,
   type SearchReference,
   type SearchRequest as UnifiedSearchRequest,
 } from "./index.ts";
@@ -13,6 +12,7 @@ import type { FullSearchOptions, SearchProviderSelection } from "./gemini-search
 import type { QueryResultData } from "./storage.ts";
 import { activityMonitor, type ActivityEntry } from "./activity.ts";
 import type { SearchErrorPlan } from "./render-search-error.ts";
+import { CapabilitySchema } from "./src/schema.ts";
 import type { ResearchArtifact } from "./source-check.ts";
 import {
   DEFAULT_TOOL_NAMES,
@@ -47,21 +47,67 @@ export function renderSearchErrorPlan(
   return box;
 }
 
+type CanonicalSearchParams = Static<typeof canonicalSearchParams>;
+
+const SEARCH_ACTIONS = [
+  "search",
+  "image",
+  "open",
+  "click",
+  "find",
+] as const satisfies readonly NonNullable<UnifiedSearchRequest["action"]>[];
+const RESPONSE_LENGTHS = ["short", "medium", "long"] as const satisfies readonly NonNullable<
+  UnifiedSearchRequest["responseLength"]
+>[];
+const SAFESEARCH_LEVELS = ["off", "moderate", "strict"] as const satisfies readonly NonNullable<
+  UnifiedSearchRequest["safesearch"]
+>[];
+const EXA_SEARCH_TYPES = [
+  "auto",
+  "fast",
+  "instant",
+  "deep-lite",
+  "deep",
+  "deep-reasoning",
+] as const satisfies readonly NonNullable<UnifiedSearchRequest["exaSearchType"]>[];
+const ANSWER_MODES = ["answer", "results", "both"] as const satisfies readonly NonNullable<
+  UnifiedSearchRequest["answerMode"]
+>[];
+const SEARCH_CONTEXT_SIZES = ["low", "medium", "high"] as const satisfies readonly NonNullable<
+  UnifiedSearchRequest["searchContextSize"]
+>[];
+
+const isSearchCapability = compile(CapabilitySchema).check;
+
+function isMember<const Values extends readonly string[]>(
+  values: Values,
+  value: string | undefined,
+): value is Values[number] {
+  return values.some((member) => member === value);
+}
+
 export function canonicalRequestForQuery(
-  params: Static<typeof canonicalSearchParams>,
+  params: CanonicalSearchParams,
   query?: string,
 ): UnifiedSearchRequest {
   const request: UnifiedSearchRequest = {};
-  if (query !== undefined) request.query = query;
-  else if (params.query !== undefined) request.query = params.query;
-  if (
-    params.action === "search" ||
-    params.action === "image" ||
-    params.action === "open" ||
-    params.action === "click" ||
-    params.action === "find"
-  )
-    request.action = params.action;
+  const requestQuery = query ?? params.query;
+  if (requestQuery !== undefined) request.query = requestQuery;
+  if (isMember(SEARCH_ACTIONS, params.action)) request.action = params.action;
+  copyNavigationFields(request, params);
+  if (isMember(RESPONSE_LENGTHS, params.responseLength)) {
+    request.responseLength = params.responseLength;
+  }
+  copyResultFilters(request, params);
+  copySearchModes(request, params);
+  if (params.requiredCapabilities !== undefined)
+    request.requiredCapabilities = params.requiredCapabilities.filter(isSearchCapability);
+  if (params.providerOptions !== undefined) request.providerOptions = params.providerOptions;
+  request.provider = resolveRequestedProvider(params.provider);
+  return request;
+}
+
+function copyNavigationFields(request: UnifiedSearchRequest, params: CanonicalSearchParams): void {
   if (params.imageQuery !== undefined) request.imageQuery = params.imageQuery;
   if (params.url !== undefined) request.url = params.url;
   if (params.lineno !== undefined) request.lineno = params.lineno;
@@ -69,12 +115,9 @@ export function canonicalRequestForQuery(
   if (params.click !== undefined) request.click = params.click;
   if (params.find !== undefined) request.find = params.find;
   if (params.reference !== undefined) request.reference = params.reference;
-  if (
-    params.responseLength === "short" ||
-    params.responseLength === "medium" ||
-    params.responseLength === "long"
-  )
-    request.responseLength = params.responseLength;
+}
+
+function copyResultFilters(request: UnifiedSearchRequest, params: CanonicalSearchParams): void {
   if (params.numResults !== undefined) request.numResults = params.numResults;
   const recencyFilter = normalizeRecencyFilter(params.recencyFilter);
   if (recencyFilter !== undefined) request.recencyFilter = recencyFilter;
@@ -83,60 +126,18 @@ export function canonicalRequestForQuery(
   if (params.includeContent !== undefined) request.includeContent = params.includeContent;
   if (params.country !== undefined) request.country = params.country;
   if (params.language !== undefined) request.language = params.language;
-  if (
-    params.safesearch === "off" ||
-    params.safesearch === "moderate" ||
-    params.safesearch === "strict"
-  )
-    request.safesearch = params.safesearch;
+  if (isMember(SAFESEARCH_LEVELS, params.safesearch)) request.safesearch = params.safesearch;
   if (params.offset !== undefined) request.offset = params.offset;
-  if (
-    params.exaSearchType === "auto" ||
-    params.exaSearchType === "fast" ||
-    params.exaSearchType === "instant" ||
-    params.exaSearchType === "deep-lite" ||
-    params.exaSearchType === "deep" ||
-    params.exaSearchType === "deep-reasoning"
-  )
-    request.exaSearchType = params.exaSearchType;
-  if (
-    params.answerMode === "answer" ||
-    params.answerMode === "results" ||
-    params.answerMode === "both"
-  )
-    request.answerMode = params.answerMode;
-  if (
-    params.searchContextSize === "low" ||
-    params.searchContextSize === "medium" ||
-    params.searchContextSize === "high"
-  )
-    request.searchContextSize = params.searchContextSize;
-  if (params.requiredCapabilities !== undefined)
-    request.requiredCapabilities = params.requiredCapabilities.filter(isSearchCapability);
-  if (params.providerOptions !== undefined) request.providerOptions = params.providerOptions;
-  request.provider = resolveRequestedProvider(params.provider);
-  return request;
 }
 
-function isSearchCapability(value: string): value is SearchCapability {
-  return (
-    value === "url" ||
-    value === "lineno" ||
-    value === "numResults" ||
-    value === "recencyFilter" ||
-    value === "recencyDays" ||
-    value === "domainFilter" ||
-    value === "domainExclusions" ||
-    value === "includeContent" ||
-    value === "country" ||
-    value === "language" ||
-    value === "safesearch" ||
-    value === "offset" ||
-    value === "exaSearchType" ||
-    value === "answerMode" ||
-    value === "responseLength" ||
-    value === "searchContextSize"
-  );
+function copySearchModes(request: UnifiedSearchRequest, params: CanonicalSearchParams): void {
+  if (isMember(EXA_SEARCH_TYPES, params.exaSearchType)) {
+    request.exaSearchType = params.exaSearchType;
+  }
+  if (isMember(ANSWER_MODES, params.answerMode)) request.answerMode = params.answerMode;
+  if (isMember(SEARCH_CONTEXT_SIZES, params.searchContextSize)) {
+    request.searchContextSize = params.searchContextSize;
+  }
 }
 
 export function searchOptionsForCanonicalRequest(
@@ -224,32 +225,42 @@ function formatAttemptDiagnostic(attempt: SearchAttemptDiagnostic): string {
   return `- Fallback attempt: ${identity} was ${attempt.outcome}${reason}`;
 }
 
-export function formatSearchDiagnostics(queryData: QueryResultData): string[] {
-  const lines: string[] = [];
-  if (queryData.provider || queryData.adapterId || queryData.transport || queryData.backend) {
-    const provider = queryData.provider ?? "unknown provider";
-    const adapter = queryData.adapterId ? ` via ${queryData.adapterId}` : "";
-    const transport = queryData.transport ?? queryData.backend;
-    const transportText = transport ? ` (${transport})` : "";
-    const billing = queryData.billing ? `, ${queryData.billing} billing` : "";
-    lines.push(`- Backend: ${provider}${adapter}${transportText}${billing}`);
+function backendDiagnosticLines(queryData: QueryResultData): string[] {
+  if (!queryData.provider && !queryData.adapterId && !queryData.transport && !queryData.backend) {
+    return [];
   }
-  const attempts = queryData.attempts ?? [];
+  const provider = queryData.provider ?? "unknown provider";
+  const adapter = queryData.adapterId ? ` via ${queryData.adapterId}` : "";
+  const transport = queryData.transport ?? queryData.backend;
+  const transportText = transport ? ` (${transport})` : "";
+  const billing = queryData.billing ? `, ${queryData.billing} billing` : "";
+  return [`- Backend: ${provider}${adapter}${transportText}${billing}`];
+}
+
+function fallbackAttemptLines(attempts: readonly SearchAttemptDiagnostic[]): string[] {
   const successIndex = attempts.findIndex((attempt) => attempt.outcome === "success");
   const fallbackAttempts = successIndex >= 0 ? attempts.slice(0, successIndex) : attempts;
-  for (const attempt of fallbackAttempts) {
-    if (attempt.outcome !== "success") lines.push(formatAttemptDiagnostic(attempt));
-  }
-  for (const warning of queryData.warnings ?? []) {
-    lines.push(`- Warning: ${boundedSearchText(warning, MAX_SEARCH_DIAGNOSTIC_CHARS)}`);
-  }
-  for (const failure of queryData.providerErrors ?? []) {
-    const kind = failure.kind ? ` [${failure.kind}]` : "";
-    lines.push(
-      `- Partial provider failure: ${failure.provider}${kind}: ${boundedSearchText(failure.error, MAX_SEARCH_DIAGNOSTIC_CHARS)}`,
-    );
-  }
-  return lines;
+  return fallbackAttempts
+    .filter((attempt) => attempt.outcome !== "success")
+    .map(formatAttemptDiagnostic);
+}
+
+function providerFailureLine(
+  failure: NonNullable<QueryResultData["providerErrors"]>[number],
+): string {
+  const kind = failure.kind ? ` [${failure.kind}]` : "";
+  return `- Partial provider failure: ${failure.provider}${kind}: ${boundedSearchText(failure.error, MAX_SEARCH_DIAGNOSTIC_CHARS)}`;
+}
+
+export function formatSearchDiagnostics(queryData: QueryResultData): string[] {
+  return [
+    ...backendDiagnosticLines(queryData),
+    ...fallbackAttemptLines(queryData.attempts ?? []),
+    ...(queryData.warnings ?? []).map(
+      (warning) => `- Warning: ${boundedSearchText(warning, MAX_SEARCH_DIAGNOSTIC_CHARS)}`,
+    ),
+    ...(queryData.providerErrors ?? []).map(providerFailureLine),
+  ];
 }
 
 export function searchDiagnosticDetails(result: QueryResultData): DetailObject {
@@ -388,8 +399,8 @@ function formatEntryLine(entry: ActivityEntry, theme: ExtensionTheme): string {
   const typeStr = entry.type === "api" ? "API" : "GET";
   const target =
     entry.type === "api"
-      ? `"${truncateToWidth(entry.query || "", 28, "")}"`
-      : truncateToWidth(entry.url?.replace(/^https?:\/\//, "") || "", 30, "");
+      ? `"${truncateToWidth(entry.query ?? "", 28, "")}"`
+      : truncateToWidth(entry.url?.replace(/^https?:\/\//, "") ?? "", 30, "");
 
   const duration = entry.endTime
     ? `${((entry.endTime - entry.startTime) / 1000).toFixed(1)}s`

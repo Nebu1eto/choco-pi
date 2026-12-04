@@ -1,7 +1,5 @@
 import * as path from "node:path";
-import { obj, compile } from "@earendil-works/pi-schema";
-import { isRuntimeString } from "../../../tools/runtime-values.ts";
-import { isFiniteNumber } from "../../lsp/schema-guards.ts";
+import { isProtocolDictionary } from "../../../tools/runtime-values.ts";
 import { RuleCache } from "../../cache/rule-cache.ts";
 import { minimatch } from "../../deps/minimatch.ts";
 import { isTestFile } from "../../file-utils.ts";
@@ -26,7 +24,6 @@ import {
   ruleSourceLanguages,
   type TreeSitterQuery,
 } from "../../tree-sitter-query-loader.ts";
-import type { ProtocolDictionary, ProtocolValue } from "../../../tools/runtime-values.ts";
 import { classifyDefect } from "../diagnostic-taxonomy.ts";
 import { PRIORITY } from "../priorities.ts";
 import type {
@@ -36,6 +33,7 @@ import type {
   RunnerDefinition,
   RunnerResult,
 } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 
 const blastCooldownByFile = new Map<string, number>();
 const BLAST_COOLDOWN_MS = 5_000;
@@ -108,28 +106,6 @@ const TS_STRUCTURAL_ENTITY_QUERIES: EntityQueryDef[] = [
     query: "(enum_declaration name: (identifier) @NAME)",
   },
 ];
-
-const ProtocolObjectSchema = obj({}, { open: true });
-const isProtocolObject = compile(ProtocolObjectSchema).check;
-
-function isProtocolValue<T>(value: T): value is T & ProtocolValue {
-  if (
-    value === null ||
-    isRuntimeString(value) ||
-    isFiniteNumber(value) ||
-    value === true ||
-    value === false
-  ) {
-    return true;
-  }
-  if (Array.isArray(value)) return value.every(isProtocolValue);
-  if (!isProtocolObject(value)) return false;
-  return Object.values(value).every(isProtocolValue);
-}
-
-function isProtocolDictionary<T>(value: T): value is T & ProtocolDictionary {
-  return isProtocolObject(value) && Object.values(value).every(isProtocolValue);
-}
 
 function normalizeCachedSeverity(severity: string): TreeSitterQuery["severity"] {
   return severity === "error" || severity === "info" ? severity : "warning";
@@ -383,6 +359,291 @@ function matchesIgnorePaths(
   return patterns.some((pattern) => minimatch(rel, pattern, { dot: true }));
 }
 
+type QueryMatchResult = Awaited<ReturnType<TreeSitterClient["runQueriesOnFile"]>>[number];
+
+interface LoadedQueries {
+  queries: TreeSitterQuery[];
+  cacheHit: boolean;
+}
+
+interface TreeSitterScan {
+  ctx: DispatchContext;
+  client: TreeSitterClient;
+  filePath: string;
+  languageId: string;
+  languageQueries: TreeSitterQuery[];
+  effectiveQueries: TreeSitterQuery[];
+  contentOverride: string | undefined;
+}
+
+function skipRun(filePath: string, reason: string): RunnerResult {
+  logTreeSitter({ phase: "runner_skip", filePath, reason, status: "skipped" });
+  return { status: "skipped", diagnostics: [], semantic: "none" };
+}
+
+async function loadFreshLanguageQueries(
+  languageId: string,
+  cwd: string,
+  cache: RuleCache,
+  ruleFiles: string[],
+): Promise<TreeSitterQuery[]> {
+  await queryLoader.loadQueries(cwd, { force: true });
+  const languageQueries = queriesForLanguage(
+    new Map(
+      ruleSourceLanguages(languageId).map((lang) => [
+        lang,
+        queryLoader.getQueriesForLanguage(lang),
+      ]),
+    ),
+    languageId,
+  );
+  cache.set(
+    ruleFiles,
+    languageQueries.map((q) => ({
+      id: q.id,
+      name: q.name,
+      severity: q.severity,
+      language: q.language,
+      message: q.message,
+      query: q.query,
+      metavars: q.metavars,
+      post_filter: q.post_filter,
+      post_filter_params: isProtocolDictionary(q.post_filter_params)
+        ? q.post_filter_params
+        : undefined,
+      defect_class: q.defect_class,
+      inline_tier: q.inline_tier,
+      skip_test_files: q.skip_test_files,
+      ignore_paths: q.ignore_paths,
+      has_fix: q.has_fix,
+      fix_action: q.fix_action,
+      filePath: q.filePath,
+    })),
+  );
+  return languageQueries;
+}
+
+async function loadLanguageQueries(languageId: string, cwd: string): Promise<LoadedQueries> {
+  const cache = new RuleCache(languageId, cwd);
+  const ruleFiles = ruleFilesForLanguage(languageId, cwd);
+  const cached = cache.get(ruleFiles);
+  if (!cached) {
+    return {
+      queries: await loadFreshLanguageQueries(languageId, cwd, cache, ruleFiles),
+      cacheHit: false,
+    };
+  }
+  const queries = cached.queries
+    .map((q) => ({
+      ...q,
+      severity: normalizeCachedSeverity(q.severity),
+      category: "cached",
+      has_fix: q.has_fix ?? false,
+      filePath: q.filePath ?? "",
+    }))
+    .filter((q) => !isDisabledQueryFilePath(q.filePath));
+  return { queries, cacheHit: true };
+}
+
+function selectEffectiveQueries(
+  ctx: DispatchContext,
+  languageQueries: TreeSitterQuery[],
+): TreeSitterQuery[] {
+  const fileIsTest = isTestFile(ctx.filePath);
+  const ignoreRoot = ctx.projectRoot ?? ctx.cwd;
+  const tierQueries = ctx.blockingOnly
+    ? languageQueries.filter((q) => q.inline_tier !== "review")
+    : languageQueries;
+  return tierQueries.filter(
+    (q) =>
+      !(fileIsTest && q.skip_test_files) &&
+      !matchesIgnorePaths(ctx.filePath, ignoreRoot, q.ignore_paths),
+  );
+}
+
+function severitySemantic(severity: TreeSitterQuery["severity"]): Diagnostic["semantic"] {
+  if (severity === "error") return "blocking";
+  if (severity === "warning") return "warning";
+  return "none";
+}
+
+function configuredDefectClass(
+  defectClass: TreeSitterQuery["defect_class"],
+): DefectClass | undefined {
+  switch (defectClass) {
+    case "silent-error":
+    case "injection":
+    case "secrets":
+    case "async-misuse":
+    case "correctness":
+    case "safety":
+    case "style":
+    case "unknown":
+    case "unused-value":
+      return defectClass;
+    case undefined:
+    default:
+      return undefined;
+  }
+}
+
+function querySuggestion(
+  query: TreeSitterQuery,
+  semantic: Diagnostic["semantic"],
+  defectClass: DefectClass,
+): string | undefined {
+  if (query.has_fix && query.fix_action) return `${query.fix_action} this statement`;
+  if (semantic === "blocking") return defaultFixSuggestion(defectClass, query.id);
+  return undefined;
+}
+
+function isOutsideModifiedBlockingScope(
+  ctx: DispatchContext,
+  query: TreeSitterQuery,
+  line: number,
+) {
+  const isSeverityBlocking =
+    query.severity === "error" ||
+    query.inline_tier === "blocking" ||
+    SILENT_ERROR_QUERY_IDS.has(query.id);
+  return (
+    ctx.blockingOnly && isSeverityBlocking && !isLineInModifiedRanges(line, ctx.modifiedRanges)
+  );
+}
+
+function queryMatchDiagnostic(
+  scan: TreeSitterScan,
+  { queryDef: query, match }: QueryMatchResult,
+): Diagnostic | undefined {
+  const { line, column } = match;
+  if (isOutsideModifiedBlockingScope(scan.ctx, query, line)) return undefined;
+
+  const semantic = severitySemantic(query.severity);
+  const defectClass =
+    configuredDefectClass(query.defect_class) ??
+    classifyDefect(query.id, "tree-sitter", query.message);
+  const hasSuggestedFix = query.has_fix;
+  return {
+    id: `tree-sitter:${query.id}:${line}`,
+    message: query.message.replace(
+      /\{\{(\w+)\}\}/g,
+      (_: string, name: string) => match.captures[name]?.trim() ?? `{{${name}}}`,
+    ),
+    filePath: scan.filePath,
+    line,
+    column,
+    severity: query.severity,
+    semantic,
+    tool: "tree-sitter",
+    rule: query.id,
+    defectClass,
+    fixable: hasSuggestedFix,
+    autoFixAvailable: false,
+    fixKind: hasSuggestedFix ? "suggestion" : undefined,
+    fixSuggestion: querySuggestion(query, semantic, defectClass),
+    matchedText: match.matchedText || undefined,
+    astNodeType: nonEmpty(match.nodeType),
+  };
+}
+
+function logQueryError(scan: TreeSitterScan, msg: string): void {
+  const wasmAborted = msg.includes("Aborted") || msg.includes("abort()");
+  if (wasmAborted) markTreeSitterWasmAborted();
+  logTreeSitter({
+    phase: "query_error",
+    filePath: scan.filePath,
+    languageId: scan.languageId,
+    error: wasmAborted ? "wasm_aborted_fatal" : msg,
+    metadata: { queryIds: scan.effectiveQueries.map((q) => q.id) },
+  });
+}
+
+async function runQueryDiagnostics(scan: TreeSitterScan): Promise<Diagnostic[]> {
+  const diagnostics: Diagnostic[] = [];
+  try {
+    const found = await scan.client.runQueriesOnFile(
+      scan.effectiveQueries,
+      scan.filePath,
+      scan.languageId,
+      { maxResults: 10 },
+      scan.contentOverride,
+    );
+    for (const result of found) {
+      const diagnostic = queryMatchDiagnostic(scan, result);
+      if (diagnostic) diagnostics.push(diagnostic);
+    }
+  } catch (err) {
+    logQueryError(scan, err instanceof Error ? err.message : String(err));
+  }
+  return diagnostics;
+}
+
+function shouldSkipEntityExtraction(modifiedRanges: DispatchContext["modifiedRanges"]): boolean {
+  return (
+    modifiedRanges != null &&
+    modifiedRanges.length > 0 &&
+    getTotalLinesChanged(modifiedRanges) < ENTITY_EXTRACTION_LINE_THRESHOLD
+  );
+}
+
+function scheduleBlastRadius(scan: TreeSitterScan): void {
+  const { ctx, filePath, languageId } = scan;
+  const lastBlast = blastCooldownByFile.get(filePath) ?? 0;
+  if (Date.now() - lastBlast < BLAST_COOLDOWN_MS) {
+    logTreeSitter({
+      phase: "blast_radius",
+      filePath,
+      languageId,
+      metadata: { skipped: "cooldown", cooldownMs: BLAST_COOLDOWN_MS },
+    });
+    return;
+  }
+  blastCooldownByFile.set(filePath, Date.now());
+  runBlastRadiusInBackground(ctx.cwd, filePath, languageId, ctx.facts);
+}
+
+async function recordEntityChanges(scan: TreeSitterScan): Promise<void> {
+  const { ctx, client, filePath, languageId } = scan;
+  const snapshot = await extractEntitySnapshot(client, filePath, languageId, scan.contentOverride);
+  const diff = recordEntitySnapshotDiff(ctx.facts, filePath, snapshot);
+  const changedEntityKeys = [...diff.added, ...diff.modified, ...diff.removed];
+  if (changedEntityKeys.length === 0) return;
+
+  logTreeSitter({
+    phase: "entity_diff",
+    filePath,
+    languageId,
+    metadata: {
+      added: diff.added,
+      modified: diff.modified,
+      removed: diff.removed,
+      totalChanged: changedEntityKeys.length,
+    },
+  });
+  scheduleBlastRadius(scan);
+}
+
+function completeRun(scan: TreeSitterScan, diagnostics: Diagnostic[]): RunnerResult {
+  const blockingCount = diagnostics.filter((d) => d.semantic === "blocking").length;
+  const hasBlocking = blockingCount > 0;
+  logTreeSitter({
+    phase: "runner_complete",
+    filePath: scan.filePath,
+    languageId: scan.languageId,
+    status: hasBlocking ? "failed" : "succeeded",
+    diagnostics: diagnostics.length,
+    blocking: blockingCount,
+    queryCount: scan.languageQueries.length,
+    effectiveQueryCount: scan.effectiveQueries.length,
+  });
+  if (diagnostics.length === 0) return { status: "succeeded", diagnostics: [], semantic: "none" };
+  return {
+    status: hasBlocking ? "failed" : "succeeded",
+    diagnostics,
+    semantic: hasBlocking ? "blocking" : "warning",
+  };
+}
+
 const treeSitterRunner: RunnerDefinition = {
   id: "tree-sitter",
   appliesTo: ["jsts", "python", "go", "rust", "ruby", "cxx", "csharp", "php", "css"],
@@ -394,308 +655,50 @@ const treeSitterRunner: RunnerDefinition = {
     const client = getSharedTreeSitterClient();
     logTreeSitter({ phase: "runner_start", filePath: ctx.filePath });
     if (!client || !client.isAvailable()) {
-      logTreeSitter({
-        phase: "runner_skip",
-        filePath: ctx.filePath,
-        reason: isTreeSitterWasmAborted() ? "wasm_aborted" : "client_unavailable",
-        status: "skipped",
-      });
-      return { status: "skipped", diagnostics: [], semantic: "none" };
+      return skipRun(
+        ctx.filePath,
+        isTreeSitterWasmAborted() ? "wasm_aborted" : "client_unavailable",
+      );
     }
-
-    const initialized = await client.init();
-    if (!initialized) {
-      logTreeSitter({
-        phase: "runner_skip",
-        filePath: ctx.filePath,
-        reason: "client_init_failed",
-        status: "skipped",
-      });
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!(await client.init())) return skipRun(ctx.filePath, "client_init_failed");
 
     const filePath = ctx.filePath;
-    const ext = path.extname(filePath).toLowerCase();
     const languageId = resolveTreeSitterLanguage(filePath);
     if (!languageId) {
-      logTreeSitter({
-        phase: "runner_skip",
-        filePath: ctx.filePath,
-        reason: `unsupported_extension:${ext}`,
-        status: "skipped",
-      });
-      return { status: "skipped", diagnostics: [], semantic: "none" };
+      return skipRun(filePath, `unsupported_extension:${path.extname(filePath).toLowerCase()}`);
     }
 
-    let languageQueries: TreeSitterQuery[] = [];
-    const cache = new RuleCache(languageId, ctx.cwd);
+    const { queries: languageQueries, cacheHit } = await loadLanguageQueries(languageId, ctx.cwd);
+    const scan: TreeSitterScan = {
+      ctx,
+      client,
+      filePath,
+      languageId,
+      languageQueries,
+      effectiveQueries: [],
+      contentOverride: undefined,
+    };
+    if (languageQueries.length === 0) return completeRun(scan, []);
 
-    const ruleFiles = ruleFilesForLanguage(languageId, ctx.cwd);
-
-    const cached = cache.get(ruleFiles);
-    let cacheHit = false;
-    if (cached) {
-      cacheHit = true;
-      languageQueries = cached.queries
-        .map((q) => ({
-          ...q,
-          severity: normalizeCachedSeverity(q.severity),
-          category: "cached",
-          has_fix: q.has_fix ?? false,
-          filePath: q.filePath ?? "",
-        }))
-        .filter((q) => !isDisabledQueryFilePath(q.filePath));
-    } else {
-      await queryLoader.loadQueries(ctx.cwd, { force: true });
-
-      languageQueries = queriesForLanguage(
-        new Map(
-          ruleSourceLanguages(languageId).map((lang) => [
-            lang,
-            queryLoader.getQueriesForLanguage(lang),
-          ]),
-        ),
-        languageId,
-      );
-
-      cache.set(
-        ruleFiles,
-        languageQueries.map((q) => ({
-          id: q.id,
-          name: q.name,
-          severity: q.severity,
-          language: q.language,
-          message: q.message,
-          query: q.query,
-          metavars: q.metavars,
-          post_filter: q.post_filter,
-          post_filter_params: isProtocolDictionary(q.post_filter_params)
-            ? q.post_filter_params
-            : undefined,
-          defect_class: q.defect_class,
-          inline_tier: q.inline_tier,
-          skip_test_files: q.skip_test_files,
-          ignore_paths: q.ignore_paths,
-          has_fix: q.has_fix,
-          fix_action: q.fix_action,
-          filePath: q.filePath,
-        })),
-      );
-    }
-
-    if (languageQueries.length === 0) {
-      logTreeSitter({
-        phase: "runner_complete",
-        filePath,
-        languageId,
-        status: "succeeded",
-        diagnostics: 0,
-        blocking: 0,
-        queryCount: 0,
-        effectiveQueryCount: 0,
-      });
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const fileIsTest = isTestFile(filePath);
-    const ignoreRoot = ctx.projectRoot ?? ctx.cwd;
-    const effectiveQueries = (
-      ctx.blockingOnly ? languageQueries.filter((q) => q.inline_tier !== "review") : languageQueries
-    ).filter(
-      (q) =>
-        !(fileIsTest && q.skip_test_files) &&
-        !matchesIgnorePaths(filePath, ignoreRoot, q.ignore_paths),
-    );
-
+    scan.effectiveQueries = selectEffectiveQueries(ctx, languageQueries);
     logTreeSitter({
       phase: "queries_loaded",
       filePath,
       languageId,
       queryCount: languageQueries.length,
-      effectiveQueryCount: effectiveQueries.length,
+      effectiveQueryCount: scan.effectiveQueries.length,
       cacheHit,
       metadata: { blockingOnly: !!ctx.blockingOnly },
     });
+    scan.contentOverride = ctx.facts.getFileFact(filePath, "file.content") ?? undefined;
 
-    const contentFromFacts = ctx.facts.getFileFact<string | null>(filePath, "file.content");
-    const contentOverride =
-      contentFromFacts !== undefined && contentFromFacts !== null ? contentFromFacts : undefined;
-
-    const diagnostics: Diagnostic[] = [];
-    try {
-      const found = await client.runQueriesOnFile(
-        effectiveQueries,
-        filePath,
-        languageId,
-        { maxResults: 10 },
-        contentOverride,
-      );
-
-      for (const { queryDef: query, match } of found) {
-        const { line, column } = match;
-
-        const isSeverityBlocking =
-          query.severity === "error" ||
-          query.inline_tier === "blocking" ||
-          SILENT_ERROR_QUERY_IDS.has(query.id);
-        if (
-          ctx.blockingOnly &&
-          isSeverityBlocking &&
-          !isLineInModifiedRanges(line, ctx.modifiedRanges)
-        ) {
-          continue;
-        }
-
-        const semantic =
-          query.severity === "error"
-            ? "blocking"
-            : query.severity === "warning"
-              ? "warning"
-              : "none";
-        const configuredDefectClass: DefectClass | undefined = (() => {
-          switch (query.defect_class) {
-            case "silent-error":
-            case "injection":
-            case "secrets":
-            case "async-misuse":
-            case "correctness":
-            case "safety":
-            case "style":
-            case "unknown":
-            case "unused-value":
-              return query.defect_class;
-            default:
-              return undefined;
-          }
-        })();
-        const defectClass =
-          configuredDefectClass ?? classifyDefect(query.id, "tree-sitter", query.message);
-        const suggestion =
-          query.has_fix && query.fix_action
-            ? `${query.fix_action} this statement`
-            : semantic === "blocking"
-              ? defaultFixSuggestion(defectClass, query.id)
-              : undefined;
-
-        const hasSuggestedFix = !!query.has_fix;
-        diagnostics.push({
-          id: `tree-sitter:${query.id}:${line}`,
-          message: query.message.replace(
-            /\{\{(\w+)\}\}/g,
-            (_, name) => match.captures[name]?.trim() ?? `{{${name}}}`,
-          ),
-          filePath,
-          line,
-          column,
-          severity: query.severity,
-          semantic,
-          tool: "tree-sitter",
-          rule: query.id,
-          defectClass,
-          fixable: hasSuggestedFix,
-          autoFixAvailable: false,
-          fixKind: hasSuggestedFix ? "suggestion" : undefined,
-          fixSuggestion: suggestion,
-          matchedText: match.matchedText || undefined,
-          astNodeType: match.nodeType || undefined,
-        });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("Aborted") || msg.includes("abort()")) {
-        markTreeSitterWasmAborted();
-        logTreeSitter({
-          phase: "query_error",
-          filePath,
-          languageId,
-          error: "wasm_aborted_fatal",
-          metadata: { queryIds: effectiveQueries.map((q) => q.id) },
-        });
-      } else {
-        logTreeSitter({
-          phase: "query_error",
-          filePath,
-          languageId,
-          error: msg,
-          metadata: { queryIds: effectiveQueries.map((q) => q.id) },
-        });
-      }
-    }
-
-    const totalLinesChanged = getTotalLinesChanged(ctx.modifiedRanges);
-    const skipEntityExtraction =
-      ctx.modifiedRanges != null &&
-      ctx.modifiedRanges.length > 0 &&
-      totalLinesChanged < ENTITY_EXTRACTION_LINE_THRESHOLD;
-
-    if (!skipEntityExtraction) {
+    const diagnostics = await runQueryDiagnostics(scan);
+    if (!shouldSkipEntityExtraction(ctx.modifiedRanges)) {
       try {
-        const snapshot = await extractEntitySnapshot(client, filePath, languageId, contentOverride);
-        const diff = recordEntitySnapshotDiff(ctx.facts, filePath, snapshot);
-        const changedEntityKeys = [...diff.added, ...diff.modified, ...diff.removed];
-
-        if (changedEntityKeys.length > 0) {
-          logTreeSitter({
-            phase: "entity_diff",
-            filePath,
-            languageId,
-            metadata: {
-              added: diff.added,
-              modified: diff.modified,
-              removed: diff.removed,
-              totalChanged: changedEntityKeys.length,
-            },
-          });
-
-          const lastBlast = blastCooldownByFile.get(filePath) ?? 0;
-          if (Date.now() - lastBlast < BLAST_COOLDOWN_MS) {
-            logTreeSitter({
-              phase: "blast_radius",
-              filePath,
-              languageId,
-              metadata: { skipped: "cooldown", cooldownMs: BLAST_COOLDOWN_MS },
-            });
-          } else {
-            blastCooldownByFile.set(filePath, Date.now());
-            runBlastRadiusInBackground(ctx.cwd, filePath, languageId, ctx.facts);
-          }
-        }
+        await recordEntityChanges(scan);
       } catch {}
     }
-
-    if (diagnostics.length === 0) {
-      logTreeSitter({
-        phase: "runner_complete",
-        filePath,
-        languageId,
-        status: "succeeded",
-        diagnostics: 0,
-        blocking: 0,
-        queryCount: languageQueries.length,
-        effectiveQueryCount: effectiveQueries.length,
-      });
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    const blockingCount = diagnostics.filter((d) => d.semantic === "blocking").length;
-
-    logTreeSitter({
-      phase: "runner_complete",
-      filePath,
-      languageId,
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics: diagnostics.length,
-      blocking: blockingCount,
-      queryCount: languageQueries.length,
-      effectiveQueryCount: effectiveQueries.length,
-    });
-
-    return {
-      status: hasBlocking ? "failed" : "succeeded",
-      diagnostics,
-      semantic: hasBlocking ? "blocking" : "warning",
-    };
+    return completeRun(scan, diagnostics);
   },
 };
 

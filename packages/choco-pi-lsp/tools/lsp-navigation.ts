@@ -1,12 +1,15 @@
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
+import { nonEmptyOr } from "./shared.ts";
 import { includePropertiesWhen } from "../clients/optional-properties.ts";
 import type { ProtocolDictionary } from "./runtime-values.ts";
 import type { RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "./runtime-values.ts";
 import {
-  isRuntimeFunction,
-  isRuntimeNumber,
-  isRuntimeObject,
-  isRuntimeString,
-} from "./runtime-values.ts";
+  isObjectRecord,
+  readObjectProperty,
+  type LspBoundaryValue,
+  type LspDictionaryValue,
+} from "../clients/runtime-guards.ts";
 
 import * as nodeFs from "node:fs";
 import * as path from "node:path";
@@ -131,7 +134,7 @@ interface LspNavigationParams {
   call_hierarchy_item?: LSPCallHierarchyItem;
 }
 
-function normalizeOperation<T>(value: T): string {
+function normalizeOperation(value: HostValue): string {
   if (!isRuntimeString(value)) return "";
   return value.trim().replace(/^["']+|["']+$/g, "");
 }
@@ -160,29 +163,33 @@ function modelResult(
   return ownedResult ? toSnakeCaseKeys(result, { verbatimKeys: LSP_PASSTHROUGH_KEYS }) : result;
 }
 
+type LspOperationSupport = import("../clients/lsp/client.ts").LSPOperationSupport;
+
+const SUPPORT_FLAG_BY_OPERATION = new Map<LspNavigationOperation, keyof LspOperationSupport>([
+  ["definition", "definition"],
+  ["typeDefinition", "typeDefinition"],
+  ["declaration", "declaration"],
+  ["references", "references"],
+  ["hover", "hover"],
+  ["signatureHelp", "signatureHelp"],
+  ["documentSymbol", "documentSymbol"],
+  ["findSymbol", "documentSymbol"],
+  ["workspaceSymbol", "workspaceSymbol"],
+  ["codeAction", "codeAction"],
+  ["rename", "rename"],
+  ["implementation", "implementation"],
+  ["prepareCallHierarchy", "callHierarchy"],
+  ["incomingCalls", "callHierarchy"],
+  ["outgoingCalls", "callHierarchy"],
+]);
+
 function operationSupportStatus(
   operation: LspNavigationOperation,
-  support: import("../clients/lsp/client.ts").LSPOperationSupport | null,
+  support: LspOperationSupport | null,
 ): boolean | null {
   if (!support) return null;
-  if (operation === "definition") return support.definition;
-  if (operation === "typeDefinition") return support.typeDefinition;
-  if (operation === "declaration") return support.declaration;
-  if (operation === "references") return support.references;
-  if (operation === "hover") return support.hover;
-  if (operation === "signatureHelp") return support.signatureHelp;
-  if (operation === "documentSymbol" || operation === "findSymbol") return support.documentSymbol;
-  if (operation === "workspaceSymbol") return support.workspaceSymbol;
-  if (operation === "codeAction") return support.codeAction;
-  if (operation === "rename") return support.rename;
-  if (operation === "implementation") return support.implementation;
-  if (
-    operation === "prepareCallHierarchy" ||
-    operation === "incomingCalls" ||
-    operation === "outgoingCalls"
-  )
-    return support.callHierarchy;
-  return null;
+  const flag = SUPPORT_FLAG_BY_OPERATION.get(operation);
+  return flag ? support[flag] : null;
 }
 
 function emptyReasonForOperation(operation: LspNavigationOperation): string {
@@ -247,6 +254,73 @@ function firstNonWhitespaceCharacter(lineText: string): number {
   return (match?.index ?? 0) + 1;
 }
 
+interface SymbolMatchAttempt {
+  flags: "g" | "gi";
+  strategy: "word-boundary" | "case-insensitive";
+  matchedDebug: (debug: string | undefined) => string | undefined;
+  firstOccurrenceNote: (occurrence: number) => string;
+}
+
+const SYMBOL_MATCH_ATTEMPTS: readonly SymbolMatchAttempt[] = [
+  {
+    flags: "g",
+    strategy: "word-boundary",
+    matchedDebug: (debug) => debug,
+    firstOccurrenceNote: (occurrence) => `occurrence #${occurrence} not found; using #1`,
+  },
+  {
+    flags: "gi",
+    strategy: "case-insensitive",
+    matchedDebug: (debug) => debug ?? "exact-case symbol not found; used case-insensitive match",
+    firstOccurrenceNote: (occurrence) =>
+      `occurrence #${occurrence} not found case-insensitively; using #1`,
+  },
+];
+
+function prefixedDebug(debug: string | undefined, note: string): string {
+  return `${debug ? `${debug}; ` : ""}${note}`;
+}
+
+function matchSymbolOnLine(
+  lineText: string,
+  symbol: string,
+  selector: { baseSymbol: string; occurrence: number; debug?: string },
+): SymbolColumnResolution {
+  const { baseSymbol, occurrence, debug } = selector;
+  const requested = { requestedSymbol: symbol, baseSymbol, requestedOccurrence: occurrence };
+  const pattern = `\\b${escapeRegExp(baseSymbol)}\\b`;
+  for (const attempt of SYMBOL_MATCH_ATTEMPTS) {
+    const regex = new RegExp(pattern, attempt.flags);
+    const nth = findNthMatch(lineText, regex, occurrence);
+    if (nth) {
+      return {
+        character: nth.index + 1,
+        ...requested,
+        usedOccurrence: occurrence,
+        strategy: attempt.strategy,
+        debug: attempt.matchedDebug(debug),
+      };
+    }
+    const first = findNthMatch(lineText, regex, 1);
+    if (first && occurrence !== 1) {
+      return {
+        character: first.index + 1,
+        ...requested,
+        usedOccurrence: 1,
+        strategy: attempt.strategy,
+        debug: prefixedDebug(debug, attempt.firstOccurrenceNote(occurrence)),
+      };
+    }
+  }
+  return {
+    character: firstNonWhitespaceCharacter(lineText),
+    ...requested,
+    usedOccurrence: 1,
+    strategy: "fallback",
+    debug: prefixedDebug(debug, "symbol not found on line; using first non-whitespace column"),
+  };
+}
+
 function resolveSymbolColumn(
   content: string,
   line1: number,
@@ -266,90 +340,26 @@ function resolveSymbolColumn(
     };
   }
 
-  const { baseSymbol, occurrence, debug } = parseSymbolSelector(symbol);
-  if (!baseSymbol) {
+  const selector = parseSymbolSelector(symbol);
+  if (!selector.baseSymbol) {
     return {
       character: firstNonWhitespaceCharacter(lineText),
       requestedSymbol: symbol,
-      baseSymbol,
-      requestedOccurrence: occurrence,
+      baseSymbol: selector.baseSymbol,
+      requestedOccurrence: selector.occurrence,
       usedOccurrence: 1,
       strategy: "fallback",
-      debug: debug ?? "empty symbol selector; using first non-whitespace column",
+      debug: selector.debug ?? "empty symbol selector; using first non-whitespace column",
     };
   }
-
-  const pattern = `\\b${escapeRegExp(baseSymbol)}\\b`;
-  const exactRegex = new RegExp(pattern, "g");
-  const exact = findNthMatch(lineText, exactRegex, occurrence);
-  if (exact) {
-    return {
-      character: exact.index + 1,
-      requestedSymbol: symbol,
-      baseSymbol,
-      requestedOccurrence: occurrence,
-      usedOccurrence: occurrence,
-      strategy: "word-boundary",
-      debug,
-    };
-  }
-
-  const firstExact = findNthMatch(lineText, exactRegex, 1);
-  if (firstExact && occurrence !== 1) {
-    return {
-      character: firstExact.index + 1,
-      requestedSymbol: symbol,
-      baseSymbol,
-      requestedOccurrence: occurrence,
-      usedOccurrence: 1,
-      strategy: "word-boundary",
-      debug: `${debug ? `${debug}; ` : ""}occurrence #${occurrence} not found; using #1`,
-    };
-  }
-
-  const insensitiveRegex = new RegExp(pattern, "gi");
-  const insensitive = findNthMatch(lineText, insensitiveRegex, occurrence);
-  if (insensitive) {
-    return {
-      character: insensitive.index + 1,
-      requestedSymbol: symbol,
-      baseSymbol,
-      requestedOccurrence: occurrence,
-      usedOccurrence: occurrence,
-      strategy: "case-insensitive",
-      debug: debug ?? "exact-case symbol not found; used case-insensitive match",
-    };
-  }
-
-  const firstInsensitive = findNthMatch(lineText, insensitiveRegex, 1);
-  if (firstInsensitive && occurrence !== 1) {
-    return {
-      character: firstInsensitive.index + 1,
-      requestedSymbol: symbol,
-      baseSymbol,
-      requestedOccurrence: occurrence,
-      usedOccurrence: 1,
-      strategy: "case-insensitive",
-      debug: `${debug ? `${debug}; ` : ""}occurrence #${occurrence} not found case-insensitively; using #1`,
-    };
-  }
-
-  return {
-    character: firstNonWhitespaceCharacter(lineText),
-    requestedSymbol: symbol,
-    baseSymbol,
-    requestedOccurrence: occurrence,
-    usedOccurrence: 1,
-    strategy: "fallback",
-    debug: `${debug ? `${debug}; ` : ""}symbol not found on line; using first non-whitespace column`,
-  };
+  return matchSymbolOnLine(lineText, symbol, selector);
 }
 
 function tokenAtPosition(content: string, line1: number, char1: number): string | undefined {
   const lines = content.split(/\r?\n/);
   const line = lines[line1 - 1];
   if (!line) return undefined;
-  const chars = [...line];
+  const chars = Array.from(line);
   const idx = Math.max(0, Math.min(chars.length - 1, char1 - 1));
   const isWord = (ch: string | undefined) => !!ch && /[A-Za-z0-9_?!]/.test(ch);
 
@@ -395,11 +405,12 @@ function symbolKindLabel(kind: number | undefined): string {
 }
 
 function rangeStart(range: ProtocolDictionary | undefined) {
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const start = range?.start as { line?: unknown; character?: unknown } | undefined;
+  const start = asRecord(range?.start);
+  const line = start?.line;
+  const character = start?.character;
   return {
-    line: isRuntimeNumber(start?.line) ? start.line + 1 : undefined,
-    character: isRuntimeNumber(start?.character) ? start.character + 1 : undefined,
+    line: isRuntimeNumber(line) ? line + 1 : undefined,
+    character: isRuntimeNumber(character) ? character + 1 : undefined,
   };
 }
 
@@ -521,28 +532,18 @@ interface NavigationNotes {
   [mode: string]: string;
 }
 
-type RangeLike = {
-  start?: { line?: unknown; character?: unknown };
-  end?: { line?: unknown; character?: unknown };
-};
-
-function asRecord<T>(value: T): ProtocolDictionary | undefined {
-  // SAFETY: The non-null object check establishes an indexable representation; consumers validate every field before use.
-  return isRuntimeObject(value) && value !== null ? (value as ProtocolDictionary) : undefined;
+function asRecord(value: HostValue): Record<string, LspDictionaryValue> | undefined {
+  return isObjectRecord(value) ? value : undefined;
 }
 
-function searchReadFromUriRange<TUri, TRange>(
-  uri: TUri,
-  range: TRange,
-): SearchReadLocation | undefined {
+function searchReadFromUriRange(uri: HostValue, range: HostValue): SearchReadLocation | undefined {
   if (!isRuntimeString(uri) || !uri.startsWith("file:")) return undefined;
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const rangeLike = asRecord(range) as RangeLike | undefined;
-  const startLine = rangeLike?.start?.line;
+  const rangeRecord = asRecord(range);
+  const startLine = asRecord(rangeRecord?.start)?.line;
   if (!isRuntimeNumber(startLine) || !Number.isFinite(startLine)) {
     return undefined;
   }
-  const endLine = rangeLike?.end?.line;
+  const endLine = asRecord(rangeRecord?.end)?.line;
   try {
     return {
       file: fileURLToPath(uri),
@@ -557,14 +558,15 @@ function searchReadFromUriRange<TUri, TRange>(
   }
 }
 
-function pushSearchRead<TUri, TRange>(out: SearchReadLocation[], uri: TUri, range: TRange): void {
+function pushSearchRead(out: SearchReadLocation[], uri: HostValue, range: HostValue): void {
   const loc = searchReadFromUriRange(uri, range);
   if (loc) out.push(loc);
 }
 
-function collectLocationSearchReads<TResult>(result: TResult): SearchReadLocation[] {
+function collectLocationSearchReads(result: HostValue): SearchReadLocation[] {
   const out: SearchReadLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const record = asRecord(entry);
     if (!record) continue;
     pushSearchRead(out, record.uri, record.range);
@@ -573,9 +575,10 @@ function collectLocationSearchReads<TResult>(result: TResult): SearchReadLocatio
   return out;
 }
 
-function collectWorkspaceSymbolSearchReads<TResult>(result: TResult): SearchReadLocation[] {
+function collectWorkspaceSymbolSearchReads(result: HostValue): SearchReadLocation[] {
   const out: SearchReadLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const symbol = asRecord(entry);
     const location = asRecord(symbol?.location);
     if (!location) continue;
@@ -585,29 +588,29 @@ function collectWorkspaceSymbolSearchReads<TResult>(result: TResult): SearchRead
   return out;
 }
 
-function collectCallHierarchySearchReads<TResult>(
-  result: TResult,
+function collectCallHierarchySearchReads(
+  result: HostValue,
   operation: "incomingCalls" | "outgoingCalls",
   callHierarchyItem: LSPCallHierarchyItem | undefined,
 ): SearchReadLocation[] {
   const out: SearchReadLocation[] = [];
-  for (const entry of Array.isArray(result) ? result : [result]) {
+  const entries: readonly unknown[] = Array.isArray(result) ? result : [result];
+  for (const entry of entries) {
     const record = asRecord(entry);
     if (!record) continue;
     const item = asRecord(operation === "incomingCalls" ? record.from : record.to);
     pushSearchRead(out, item?.uri, item?.selectionRange ?? item?.range);
     const rangeUri = operation === "incomingCalls" ? item?.uri : callHierarchyItem?.uri;
     const fromRanges = record.fromRanges;
-    if (Array.isArray(fromRanges)) {
-      for (const range of fromRanges) pushSearchRead(out, rangeUri, range);
-    }
+    const ranges: readonly LspBoundaryValue[] = Array.isArray(fromRanges) ? fromRanges : [];
+    for (const range of ranges) pushSearchRead(out, rangeUri, range);
   }
   return out;
 }
 
-function collectSearchReadsForOperation<TResult>(
+function collectSearchReadsForOperation(
   operation: LspNavigationOperation,
-  result: TResult,
+  result: HostValue,
   callHierarchyItem?: LSPCallHierarchyItem,
 ): SearchReadLocation[] {
   if (
@@ -655,18 +658,18 @@ function formatCapabilities(snapshots: CapabilitySnapshot[], filePath?: string):
   }
 
   const rows: Array<[string, (snapshot: CapabilitySnapshot) => boolean, string?]> = [
-    ["definition", (s) => !!s.operationSupport.definition],
-    ["type_definition", (s) => !!s.operationSupport.typeDefinition],
-    ["declaration", (s) => !!s.operationSupport.declaration],
-    ["references", (s) => !!s.operationSupport.references],
-    ["hover", (s) => !!s.operationSupport.hover],
-    ["rename", (s) => !!s.operationSupport.rename],
-    ["code_action", (s) => !!s.operationSupport.codeAction],
-    ["workspace_symbol", (s) => !!s.operationSupport.workspaceSymbol],
-    ["implementation", (s) => !!s.operationSupport.implementation],
-    ["signature_help", (s) => !!s.operationSupport.signatureHelp],
-    ["incoming_calls", (s) => !!s.operationSupport.callHierarchy],
-    ["outgoing_calls", (s) => !!s.operationSupport.callHierarchy],
+    ["definition", (s) => s.operationSupport.definition],
+    ["type_definition", (s) => s.operationSupport.typeDefinition],
+    ["declaration", (s) => s.operationSupport.declaration],
+    ["references", (s) => s.operationSupport.references],
+    ["hover", (s) => s.operationSupport.hover],
+    ["rename", (s) => s.operationSupport.rename],
+    ["code_action", (s) => s.operationSupport.codeAction],
+    ["workspace_symbol", (s) => s.operationSupport.workspaceSymbol],
+    ["implementation", (s) => s.operationSupport.implementation],
+    ["signature_help", (s) => s.operationSupport.signatureHelp],
+    ["incoming_calls", (s) => s.operationSupport.callHierarchy],
+    ["outgoing_calls", (s) => s.operationSupport.callHierarchy],
     [
       "workspace_diagnostics",
       (s) => s.workspaceDiagnosticsSupport.mode === "pull",
@@ -695,13 +698,14 @@ function formatCapabilities(snapshots: CapabilitySnapshot[], filePath?: string):
   return lines.join("\n");
 }
 
-function classifyCodeActions(actions: Array<{ kind?: string }> | undefined) {
+function classifyCodeActions(actions: readonly LspBoundaryValue[] | undefined) {
   if (!actions || actions.length === 0) return { quickfix: 0, refactor: 0, other: 0 };
   let quickfix = 0;
   let refactor = 0;
   let other = 0;
   for (const action of actions) {
-    const kind = action.kind ?? "";
+    const actionKind = readObjectProperty(action, "kind");
+    const kind = isRuntimeString(actionKind) ? actionKind : "";
     if (kind.startsWith("quickfix")) quickfix += 1;
     else if (kind.startsWith("refactor")) refactor += 1;
     else other += 1;
@@ -722,7 +726,7 @@ async function openFileBestEffort(
   }
   if (!fileContent) return;
   try {
-    if (isRuntimeFunction(lspService.touchFile)) {
+    if (lspService.touchFile) {
       await lspService.touchFile(filePath, fileContent, {
         diagnostics: waitForDiagnostics ? "document" : "none",
         source: "lsp_navigation",
@@ -734,166 +738,1051 @@ async function openFileBestEffort(
   } catch {}
 }
 
-export function createLspNavigationTool(
-  getFlag: (name: string, cwd?: string) => boolean | string | undefined,
-  mutationDeps?: Pick<LspMutationContext, "runtime" | "cacheManager" | "readGuard" | "dbg">,
+const LSP_NAVIGATION_DESCRIPTION =
+  "Navigate code using LSP (Language Server Protocol). LSP is enabled by default; disable with --no-lsp.\n" +
+  "Operations:\n" +
+  "- definition: Jump to where a symbol is defined\n" +
+  "- type_definition: Jump to the definition of a symbol's TYPE (e.g. the class/interface of a variable)\n" +
+  "- declaration: Jump to a symbol's declaration (e.g. an extern/forward decl, distinct from its definition)\n" +
+  "- references: Find all usages of a symbol\n" +
+  "- hover: Get type/doc info at a position\n" +
+  "- signature_help: Show callable signatures at cursor\n" +
+  "- document_symbol: List all symbols (functions/classes/vars) in a file\n" +
+  "- find_symbol: Search document symbols in a file by name/detail with optional kind/top-level/exact filters\n" +
+  "- workspace_symbol: Search symbols across the whole project (best with path context)\n" +
+  "- code_action: Find available quick fixes/refactors at a range\n" +
+  "- rename: Compute or apply workspace edits for renaming a symbol\n" +
+  "- rename_file: Preview/apply LSP-aware source file rename notifications\n" +
+  "- implementation: Jump to interface implementations\n" +
+  "- prepare_call_hierarchy: Get callable item at position (for incoming/outgoing)\n" +
+  "- incoming_calls: Find all functions/methods that CALL this function\n" +
+  "- outgoing_calls: Find all functions/methods CALLED by this function\n" +
+  "- execute_command: Run a server-advertised command via workspace/executeCommand. HARDENED: allowlisted to commands the server advertised; dry-run by default (reports whether advertised) — set apply:true to actually run. Pass command (+ optional command_arguments).\n" +
+  "- workspace_diagnostics: List all diagnostics tracked by active LSP clients\n" +
+  "- capabilities: Show cached operation support for active LSP servers\n\n" +
+  "Line and character are 1-based (as shown in editors). For position-based operations, prefer passing symbol when you know the line but not the exact character; character can be omitted or -1 and choco-pi-lsp will resolve the symbol column. Use symbol#N for repeated symbols on the same line (1-based occurrence).";
+
+interface NavigationRenderDetails {
+  operation?: string;
+  resultCount?: number;
+  supported?: boolean;
+  emptyReason?: string;
+}
+
+function renderedOperationName(
+  details: NavigationRenderDetails | undefined,
+  requestedOperation: string,
+): string {
+  if (details?.operation) return toolOperationName(details.operation);
+  return requestedOperation;
+}
+
+const renderLspNavigationResult = compactRenderResult<NavigationRenderDetails>(
+  ({ details, args, isError, text }) => {
+    const op = renderedOperationName(
+      details,
+      isRuntimeString(args.operation) ? args.operation : "lsp",
+    );
+    if (isError || details?.supported === false) {
+      return `lsp_navigation ${op} — ${details?.emptyReason ?? text.split("\n")[0] ?? "unavailable"}`;
+    }
+    const n = details?.resultCount ?? 0;
+    if (n === 0) {
+      return `lsp_navigation ${op} — ${details?.emptyReason ?? "no results"}`;
+    }
+    return `lsp_navigation ${op} — ${n} result${n === 1 ? "" : "s"}`;
+  },
+);
+
+const LSP_NAVIGATION_PARAMETERS = hostParams(
+  obj({
+    operation: oneOf(TOOL_OPERATIONS, { description: "LSP operation to perform." }),
+    path: opt(
+      str({
+        description:
+          "Absolute or relative file path. Required for file-scoped operations; optional for workspace_symbol/workspace_diagnostics.",
+      }),
+    ),
+    line: opt(
+      num({
+        description:
+          "Line number (1-based). Required for definition/references/hover/implementation",
+      }),
+    ),
+    character: opt(
+      num({
+        description:
+          "Character offset (1-based). Optional when symbol is provided; use -1 to force symbol-column resolution.",
+      }),
+    ),
+    symbol: opt(
+      str({
+        description:
+          "Symbol name on the target line for automatic character resolution. Use symbol#N to select the Nth occurrence on the line.",
+      }),
+    ),
+    end_line: opt(
+      num({
+        description: "End line (1-based). Optional; used by code_action range.",
+      }),
+    ),
+    end_character: opt(
+      num({
+        description: "End character (1-based). Optional; used by code_action range.",
+      }),
+    ),
+    new_name: opt(
+      str({
+        description: "Required for rename operation.",
+      }),
+    ),
+    new_file_path: opt(
+      str({
+        description: "Required for rename_file operation.",
+      }),
+    ),
+    apply: opt(
+      bool({
+        description:
+          "rename/execute_command: apply for real. rename defaults to preview; execute_command defaults to a dry-run that only reports whether the command is advertised — set apply:true to actually run it.",
+      }),
+    ),
+    command: opt(
+      str({
+        description:
+          "execute_command only: the server command id to run. Must be one the server advertised (see the capabilities operation).",
+      }),
+    ),
+    command_arguments: opt(
+      arr(unknown(), {
+        description: "execute_command only: arguments array passed to workspace/executeCommand.",
+      }),
+    ),
+    query: opt(
+      str({
+        description: "Symbol name to search. Used by workspace_symbol and find_symbol.",
+      }),
+    ),
+    kinds: opt(
+      arr(str(), {
+        description:
+          "find_symbol only: restrict matches to symbol kind labels such as function, class, method, variable, interface.",
+      }),
+    ),
+    exact_match: opt(
+      bool({
+        description:
+          "find_symbol only: match whole symbol names/details exactly instead of substring matching.",
+      }),
+    ),
+    top_level_only: opt(
+      bool({
+        description: "find_symbol only: do not search nested child symbols.",
+      }),
+    ),
+    max_results: opt(
+      num({
+        description: "find_symbol only: maximum matches to return. Default 20.",
+      }),
+    ),
+    call_hierarchy_item: opt(
+      obj(
+        {
+          name: str(),
+          kind: num(),
+          uri: str(),
+          range: RANGE_SCHEMA,
+          selectionRange: RANGE_SCHEMA,
+        },
+        {
+          open: true,
+          description: "Call hierarchy item. Required for incoming_calls/outgoing_calls",
+        },
+      ),
+    ),
+  }),
+);
+
+type LspNavigationService = ReturnType<typeof getLSPService>;
+
+type MutationDeps = Pick<LspMutationContext, "runtime" | "cacheManager" | "readGuard" | "dbg">;
+
+type NavigationFlag = (name: string, cwd?: string) => boolean | string | undefined;
+
+interface NavigationState {
+  startedAt: number;
+  supported: boolean | null;
+  diagnosticsMode: "pull" | "push-only" | "unknown";
+  columnResolution?: SymbolColumnResolution;
+  mutationContext?: LspMutationContext;
+  requestedApply: boolean;
+  modelOperation?: string;
+}
+
+interface NavigationPayload {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: boolean;
+  details?: object;
+}
+
+interface NavigationMeta {
+  operation: string;
+  filePath: string;
+  failureKind: string;
+  resultCount: number;
+}
+
+const MUTATING_OPERATIONS: ReadonlySet<string> = new Set([
+  "rename",
+  "rename_file",
+  "executeCommand",
+]);
+
+function finalizeNavigation(
+  state: NavigationState,
+  payload: NavigationPayload,
+  meta: NavigationMeta,
 ) {
+  if (
+    payload.isError &&
+    state.requestedApply &&
+    state.mutationContext &&
+    MUTATING_OPERATIONS.has(meta.operation)
+  ) {
+    recordLspMutationOutcome(state.mutationContext, "failed");
+  }
+  logLatency({
+    type: "phase",
+    phase: "lsp_navigation_result",
+    filePath: meta.filePath.replace(/\\/g, "/"),
+    durationMs: Date.now() - state.startedAt,
+    metadata: {
+      operation: meta.operation,
+      failureKind: meta.failureKind,
+      resultCount: meta.resultCount,
+      supported: state.supported,
+      diagnosticsMode: state.diagnosticsMode,
+      columnResolution: state.columnResolution,
+    },
+  });
+
+  const text = payload.content[0]?.text ?? "";
+  const envelopeOperation = state.modelOperation ?? meta.operation;
+  const modelDetails =
+    payload.details !== undefined && "operation" in payload.details
+      ? { ...payload.details, operation: envelopeOperation }
+      : payload.details;
+  const envelope = buildLspNavigationEnvelope({
+    operation: meta.operation,
+    filePath: meta.filePath,
+    failureKind: meta.failureKind,
+    resultCount: meta.resultCount,
+    text,
+    isError: payload.isError,
+    details: modelDetails,
+  });
+
+  return {
+    ...payload,
+    content: [
+      {
+        type: "text" as const,
+        text: serializeLspToolEnvelope(envelope, envelopeOperation),
+      },
+    ],
+    details: {
+      ...payload.details,
+      failureKind: meta.failureKind,
+    },
+  };
+}
+
+function navigationError(text: string): NavigationPayload {
+  return {
+    content: [{ type: "text" as const, text }],
+    isError: true,
+  };
+}
+
+function unsupportedDetails(operation: string) {
+  return { operation, supported: false, emptyReason: "unsupported" };
+}
+
+function failedMeta(operation: string, filePath: string, failureKind: string): NavigationMeta {
+  return { operation, filePath, failureKind, resultCount: 0 };
+}
+
+const LSP_DISABLED_TEXT =
+  "lsp_navigation requires LSP to be enabled. LSP usage is currently disabled (/lsp off, --no-lsp, or lsp.enabled=false) — ask the user to run /lsp on to re-enable it.";
+
+function invalidOperationResult(
+  state: NavigationState,
+  rawOperation: string | undefined,
+  normalizedOperation: string,
+) {
+  state.modelOperation = normalizedOperation || "invalid";
+  return finalizeNavigation(
+    state,
+    {
+      ...navigationError(
+        `Unknown lsp_navigation operation "${normalizedOperation || (rawOperation ?? "") || ""}". ` +
+          `Valid operations: ${TOOL_OPERATIONS.join(", ")}`,
+      ),
+      details: {
+        rawOperation,
+        normalizedOperation,
+        validOperations: TOOL_OPERATIONS,
+      },
+    },
+    failedMeta(normalizedOperation || "invalid", "(workspace)", "invalid_operation"),
+  );
+}
+
+const WORKSPACE_SCOPED_OPERATIONS: ReadonlySet<LspNavigationOperation> = new Set([
+  "workspaceDiagnostics",
+  "workspaceSymbol",
+  "executeCommand",
+  "capabilities",
+  "incomingCalls",
+  "outgoingCalls",
+]);
+
+interface NavigationTarget {
+  toolOperation: ToolOperation;
+  operation: LspNavigationOperation;
+  rawPath: string | undefined;
+  filePath: string;
+  filePathIsDirectory: boolean;
+  needsFilePath: boolean;
+  cwd: string;
+}
+
+async function isDirectoryPath(filePath: string): Promise<boolean> {
+  if (!filePath) return false;
+  try {
+    return (await nodeFs.promises.stat(filePath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveTargetPath(rawPath: string | undefined, cwd: string): string {
+  if (!rawPath) return "";
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+}
+
+function workspaceScopedPath(target: NavigationTarget): string | undefined {
+  return target.rawPath ? target.filePath : undefined;
+}
+
+function reportedFilePath(target: NavigationTarget): string {
+  return target.rawPath ? target.filePath : "(workspace)";
+}
+
+function noServerResult(state: NavigationState, target: NavigationTarget) {
+  return finalizeNavigation(
+    state,
+    navigationError(
+      `No LSP server available for ${path.basename(target.filePath)}. Check that the language server is installed.`,
+    ),
+    failedMeta(target.operation, target.filePath, "no_server"),
+  );
+}
+
+async function reportCapabilities(
+  state: NavigationState,
+  target: NavigationTarget,
+  lspService: LspNavigationService,
+) {
+  const scopedPath = workspaceScopedPath(target);
+  const snapshots = await lspService.getCapabilitySnapshots(scopedPath);
+  const output = formatCapabilities(snapshots, scopedPath);
+  return finalizeNavigation(
+    state,
+    {
+      content: [{ type: "text" as const, text: output }],
+      details: {
+        operation: target.operation,
+        resultCount: snapshots.length,
+        servers: snapshots.map((snapshot) => snapshot.serverId),
+      },
+    },
+    {
+      operation: target.operation,
+      filePath: reportedFilePath(target),
+      failureKind: snapshots.length === 0 ? "empty_result" : "success",
+      resultCount: snapshots.length,
+    },
+  );
+}
+
+const UNKNOWN_DIAGNOSTICS_MODE_NOTE =
+  "Note: workspace diagnostics mode unknown (no active capability snapshot)";
+
+const FILE_DIAGNOSTICS_NOTES: NavigationNotes = {
+  pull: "Note: path mode requests pull diagnostics for this file and returns the aggregated result",
+  "push-only": "Note: server is push-only; result depends on published diagnostics for this file",
+};
+
+const TRACKED_DIAGNOSTICS_NOTES: NavigationNotes = {
+  "push-only":
+    "Note: push-only tracked diagnostics snapshot (not full workspace pull diagnostics).",
+  pull: "Note: tracked diagnostics snapshot from active clients. Provide path to force file-level diagnostics collection",
+};
+
+function diagnosticsText(note: string, result: RuntimeValue): string {
+  return `${note}\n${stringifySnakeCase(result, { verbatimKeys: LSP_PASSTHROUGH_KEYS })}`;
+}
+
+async function reportFileDiagnostics(
+  state: NavigationState,
+  target: NavigationTarget,
+  lspService: LspNavigationService,
+) {
+  const { filePath, operation } = target;
+  if (!lspService.supportsLSP(filePath)) return noServerResult(state, target);
+  await openFileBestEffort(lspService, filePath, true);
+  const diagnostics = await lspService.getDiagnostics(filePath);
+  const result = [{ filePath, diagnostics, count: diagnostics.length }];
+  const note = FILE_DIAGNOSTICS_NOTES[state.diagnosticsMode] ?? UNKNOWN_DIAGNOSTICS_MODE_NOTE;
+  const resultCount = diagnostics.length;
+  return finalizeNavigation(
+    state,
+    {
+      content: [{ type: "text" as const, text: diagnosticsText(note, result) }],
+      details: {
+        operation,
+        resultCount,
+        diagnosticsMode: state.diagnosticsMode,
+        coverage: "requested-file",
+      },
+    },
+    {
+      operation,
+      filePath,
+      failureKind: resultCount === 0 ? "empty_result" : "success",
+      resultCount,
+    },
+  );
+}
+
+async function reportTrackedDiagnostics(
+  state: NavigationState,
+  target: NavigationTarget,
+  lspService: LspNavigationService,
+) {
+  const allDiagnostics = await lspService.getAllDiagnostics();
+  const result = Array.from(allDiagnostics.entries()).map(([trackedFile, { diags }]) => ({
+    filePath: trackedFile,
+    diagnostics: diags,
+    count: diags.length,
+  }));
+  const note = TRACKED_DIAGNOSTICS_NOTES[state.diagnosticsMode] ?? UNKNOWN_DIAGNOSTICS_MODE_NOTE;
+  return finalizeNavigation(
+    state,
+    {
+      content: [{ type: "text" as const, text: diagnosticsText(note, result) }],
+      details: {
+        operation: target.operation,
+        resultCount: result.length,
+        diagnosticsMode: state.diagnosticsMode,
+        coverage: "tracked-open-files",
+      },
+    },
+    {
+      operation: target.operation,
+      filePath: reportedFilePath(target),
+      failureKind: state.diagnosticsMode === "push-only" ? "tracked_snapshot" : "success",
+      resultCount: result.length,
+    },
+  );
+}
+
+async function reportWorkspaceDiagnostics(
+  state: NavigationState,
+  target: NavigationTarget,
+  lspService: LspNavigationService,
+) {
+  const support = await lspService.getWorkspaceDiagnosticsSupport(workspaceScopedPath(target));
+  state.diagnosticsMode = support?.mode ?? "unknown";
+  if (target.rawPath && !target.filePathIsDirectory) {
+    return reportFileDiagnostics(state, target, lspService);
+  }
+  return reportTrackedDiagnostics(state, target, lspService);
+}
+
+async function rejectUnusableFileTarget(
+  state: NavigationState,
+  target: NavigationTarget,
+  lspService: LspNavigationService,
+) {
+  const { filePath, operation, needsFilePath } = target;
+  if (needsFilePath && target.filePathIsDirectory) {
+    return finalizeNavigation(
+      state,
+      navigationError(
+        `path must be a source file, got directory: ${filePath}. Pass a source file path, or omit path for workspace-level operations.`,
+      ),
+      failedMeta(operation, filePath, "filepath_is_directory"),
+    );
+  }
+  const hasLSP = filePath ? lspService.supportsLSP(filePath) : false;
+  if (needsFilePath && !hasLSP) return noServerResult(state, target);
+  if (!needsFilePath) return undefined;
+
+  state.supported = operationSupportStatus(
+    operation,
+    await lspService.getOperationSupport(filePath),
+  );
+  if (state.supported === false) {
+    return finalizeNavigation(
+      state,
+      {
+        ...navigationError(
+          `LSP server for ${path.basename(filePath)} does not advertise support for ${target.toolOperation}`,
+        ),
+        details: unsupportedDetails(operation),
+      },
+      failedMeta(operation, filePath, "unsupported"),
+    );
+  }
+  await openFileBestEffort(lspService, filePath);
+  return undefined;
+}
+
+const POSITION_OPERATIONS: ReadonlySet<LspNavigationOperation> = new Set([
+  "definition",
+  "typeDefinition",
+  "declaration",
+  "references",
+  "hover",
+  "signatureHelp",
+  "codeAction",
+  "rename",
+  "implementation",
+  "prepareCallHierarchy",
+]);
+
+const RETRY_ON_EMPTY_OPERATIONS: ReadonlySet<LspNavigationOperation> = new Set([
+  "definition",
+  "typeDefinition",
+  "declaration",
+  "references",
+  "hover",
+  "signatureHelp",
+  "codeAction",
+  "rename",
+  "implementation",
+]);
+
+interface NavigationPosition {
+  line: number;
+  character: number;
+  endLine: number;
+  endCharacter: number;
+}
+
+async function readSourceIfPresent(filePath: string): Promise<string> {
+  try {
+    await nodeFs.promises.access(filePath);
+  } catch {
+    return "";
+  }
+  return nodeFs.promises.readFile(filePath, "utf-8");
+}
+
+async function resolveNavigationPosition(
+  state: NavigationState,
+  target: NavigationTarget,
+  params: LspNavigationParams,
+): Promise<NavigationPosition> {
+  const { line, character } = params;
+  const resolved: SymbolColumnResolution =
+    POSITION_OPERATIONS.has(target.operation) && target.filePath
+      ? resolveSymbolColumn(
+          await readSourceIfPresent(target.filePath),
+          line ?? 1,
+          character,
+          params.symbol,
+        )
+      : { character: character ?? 1, strategy: "explicit" };
+  state.columnResolution = resolved;
+  return {
+    line: (line ?? 1) - 1,
+    character: resolved.character - 1,
+    endLine: (params.end_line ?? line ?? 1) - 1,
+    endCharacter: (params.end_character ?? resolved.character) - 1,
+  };
+}
+
+class NavigationRejection extends Error {
+  readonly failure: "unsupported" | "bad_input";
+
+  constructor(failure: "unsupported" | "bad_input", message: string) {
+    super(message);
+    this.failure = failure;
+  }
+}
+
+function requireText(value: string | undefined, message: string): string {
+  if (!value || value.trim().length === 0) throw new NavigationRejection("bad_input", message);
+  return value;
+}
+
+interface OperationCall {
+  state: NavigationState;
+  target: NavigationTarget;
+  params: LspNavigationParams;
+  lspService: LspNavigationService;
+  position: NavigationPosition;
+}
+
+type OperationHandler = (call: OperationCall) => Promise<RuntimeValue>;
+
+type WorkspaceSymbolResponse = Awaited<ReturnType<LspNavigationService["workspaceSymbol"]>>;
+
+function navigableWorkspaceSymbols(raw: WorkspaceSymbolResponse): SymbolNode[] {
+  return (Array.isArray(raw) ? raw : [raw]).filter(
+    (s) => isRuntimeObject(s) && s !== null && (!s.kind || NAVIGABLE_SYMBOL_KINDS.has(s.kind)),
+  );
+}
+
+function objectWorkspaceSymbols(raw: WorkspaceSymbolResponse): SymbolNode[] {
+  return (Array.isArray(raw) ? raw : [raw]).filter((s) => isRuntimeObject(s) && s !== null);
+}
+
+async function retryWorkspaceSymbolWithoutProject(call: OperationCall, query: string) {
+  const { lspService, target } = call;
+  await openFileBestEffort(lspService, target.filePath);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const retryRaw = await lspService.workspaceSymbol(query, target.filePath);
+  return dedupeWorkspaceSymbols(objectWorkspaceSymbols(retryRaw));
+}
+
+async function runWorkspaceSymbol(call: OperationCall): Promise<SymbolNode[]> {
+  const { state, target, lspService } = call;
+  const scopedPath = workspaceScopedPath(target);
+  state.supported = operationSupportStatus(
+    target.operation,
+    await lspService.getOperationSupport(scopedPath),
+  );
+  if (state.supported === false) {
+    throw new NavigationRejection(
+      "unsupported",
+      "Active LSP server does not advertise support for workspace_symbol",
+    );
+  }
+  const query = requireText(call.params.query, "query parameter required for workspace_symbol");
+  if (target.rawPath) await openFileBestEffort(lspService, target.filePath);
+  try {
+    const raw = await lspService.workspaceSymbol(query, scopedPath);
+    return dedupeWorkspaceSymbols(navigableWorkspaceSymbols(raw)).slice(0, 15);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (target.rawPath && /No Project/i.test(msg)) {
+      return retryWorkspaceSymbolWithoutProject(call, query);
+    }
+    throw err;
+  }
+}
+
+async function runFindSymbol(call: OperationCall) {
+  const { params } = call;
+  const query = requireText(params.query, "query parameter required for find_symbol");
+  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
+  const symbols = (await call.lspService.documentSymbol(call.target.filePath)) as SymbolNode[];
+  return findSymbolMatches(symbols, query, {
+    maxResults: Math.max(1, Math.min(100, params.max_results ?? 20)),
+    topLevelOnly: params.top_level_only ?? false,
+    exactMatch: params.exact_match ?? false,
+    kinds: new Set((params.kinds ?? []).map((kind) => kind.trim().toLowerCase()).filter(Boolean)),
+  });
+}
+
+async function reopenTouchedFiles(lspService: LspNavigationService, files: readonly string[]) {
+  for (const touchedFile of files) {
+    try {
+      await openFileBestEffort(lspService, touchedFile, false);
+    } catch {}
+  }
+}
+
+async function runRename(call: OperationCall) {
+  const { lspService, target, params, position } = call;
+  const newName = requireText(params.new_name, "new_name parameter required for rename");
+  const edit = await lspService.rename(target.filePath, position.line, position.character, newName);
+  if (!edit) return null;
+  if (!params.apply) {
+    return { applied: false, summary: summarizeWorkspaceEdit(edit, target.cwd), edit };
+  }
+  const applied = await applyWorkspaceEdit(edit, target.cwd, {
+    mutationContext: call.state.mutationContext,
+  });
+  await reopenTouchedFiles(lspService, applied.files);
+  return { applied: true, ...applied };
+}
+
+async function runRenameFile(call: OperationCall) {
+  const { lspService, target, params } = call;
+  const newFilePath = requireText(
+    params.new_file_path,
+    "new_file_path parameter required for rename_file",
+  );
+  const { mutationContext } = call.state;
+  const result = await lspService.renameFile(
+    target.filePath,
+    resolveTargetPath(newFilePath, target.cwd),
+    {
+      cwd: target.cwd,
+      apply: params.apply ?? false,
+      ...includePropertiesWhen(mutationContext, () => ({ mutationContext })),
+    },
+  );
+  if (result.applied) await reopenTouchedFiles(lspService, result.files ?? []);
+  return result;
+}
+
+async function runExecuteCommand(call: OperationCall) {
+  const { lspService, params } = call;
+  const command = requireText(params.command, "command parameter required for execute_command");
+  const scopedPath = workspaceScopedPath(call.target);
+  const advertised = await lspService.getAdvertisedCommands(scopedPath);
+  const isAdvertised = advertised.includes(command);
+  if (params.apply !== true) {
+    return {
+      executed: false,
+      dryRun: true,
+      command,
+      advertised: isAdvertised,
+      advertisedCommands: advertised,
+      note: isAdvertised
+        ? "Command is advertised. Re-run with apply:true to execute."
+        : "Command is NOT advertised by the active server; execution would be refused.",
+    };
+  }
+  if (!isAdvertised) {
+    throw new NavigationRejection(
+      "unsupported",
+      `command "${command}" is not advertised by the active LSP server (advertised: ${advertised.join(", ") || "none"})`,
+    );
+  }
+  return lspService.executeCommand(
+    scopedPath,
+    command,
+    params.command_arguments,
+    call.state.mutationContext,
+  );
+}
+
+function requireCallHierarchyItem(
+  call: OperationCall,
+  toolOperation: string,
+): LSPCallHierarchyItem {
+  const item = call.params.call_hierarchy_item;
+  if (!item) {
+    throw new NavigationRejection(
+      "bad_input",
+      `call_hierarchy_item parameter required for ${toolOperation}`,
+    );
+  }
+  return item;
+}
+
+const OPERATION_HANDLERS = new Map<LspNavigationOperation, OperationHandler>([
+  [
+    "definition",
+    ({ lspService, target, position }) =>
+      lspService.definition(target.filePath, position.line, position.character),
+  ],
+  [
+    "typeDefinition",
+    ({ lspService, target, position }) =>
+      lspService.typeDefinition(target.filePath, position.line, position.character),
+  ],
+  [
+    "declaration",
+    ({ lspService, target, position }) =>
+      lspService.declaration(target.filePath, position.line, position.character),
+  ],
+  [
+    "references",
+    ({ lspService, target, position }) =>
+      lspService.references(target.filePath, position.line, position.character),
+  ],
+  [
+    "hover",
+    ({ lspService, target, position }) =>
+      lspService.hover(target.filePath, position.line, position.character),
+  ],
+  [
+    "signatureHelp",
+    ({ lspService, target, position }) =>
+      lspService.signatureHelp(target.filePath, position.line, position.character),
+  ],
+  ["documentSymbol", ({ lspService, target }) => lspService.documentSymbol(target.filePath)],
+  ["findSymbol", runFindSymbol],
+  ["workspaceSymbol", runWorkspaceSymbol],
+  [
+    "codeAction",
+    ({ lspService, target, position }) =>
+      lspService.codeAction(
+        target.filePath,
+        position.line,
+        position.character,
+        position.endLine,
+        position.endCharacter,
+      ),
+  ],
+  ["rename", runRename],
+  ["rename_file", runRenameFile],
+  [
+    "implementation",
+    ({ lspService, target, position }) =>
+      lspService.implementation(target.filePath, position.line, position.character),
+  ],
+  [
+    "prepareCallHierarchy",
+    ({ lspService, target, position }) =>
+      lspService.prepareCallHierarchy(target.filePath, position.line, position.character),
+  ],
+  ["executeCommand", runExecuteCommand],
+  [
+    "incomingCalls",
+    (call) => call.lspService.incomingCalls(requireCallHierarchyItem(call, "incoming_calls")),
+  ],
+  [
+    "outgoingCalls",
+    (call) => call.lspService.outgoingCalls(requireCallHierarchyItem(call, "outgoing_calls")),
+  ],
+]);
+
+function isEmptyResult(result: RuntimeValue): boolean {
+  return !result || (Array.isArray(result) && result.length === 0);
+}
+
+async function documentSymbolFallback(call: OperationCall) {
+  const { lspService, target, params } = call;
+  const content = await nodeFs.promises.readFile(target.filePath, "utf-8");
+  const token =
+    params.line && params.character
+      ? tokenAtPosition(content, params.line, params.character)
+      : undefined;
+  if (!token) return [];
+  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
+  const docSymbols = (await lspService.documentSymbol(target.filePath)) as SymbolNode[];
+  return pickLocalSymbolLocation(docSymbols, token, target.filePath);
+}
+
+interface OperationOutcome {
+  result: RuntimeValue;
+  usedDocumentSymbolFallback: boolean;
+}
+
+async function performOperation(call: OperationCall): Promise<OperationOutcome> {
+  const { target } = call;
+  const handler = OPERATION_HANDLERS.get(target.operation);
+  const runOnce = async (): Promise<RuntimeValue> => (handler ? handler(call) : []);
+  let result = await runOnce();
+  if (
+    isEmptyResult(result) &&
+    target.needsFilePath &&
+    RETRY_ON_EMPTY_OPERATIONS.has(target.operation)
+  ) {
+    await openFileBestEffort(call.lspService, target.filePath, true);
+    result = await runOnce();
+  }
+  if (isEmptyResult(result) && target.needsFilePath && target.operation === "definition") {
+    const locations = await documentSymbolFallback(call);
+    if (locations.length > 0) return { result: locations, usedDocumentSymbolFallback: true };
+  }
+  return { result, usedDocumentSymbolFallback: false };
+}
+
+function resultFlagIsFalse(result: RuntimeValue, key: string): boolean {
+  return Boolean(result) && isObjectRecord(result) && key in result && result[key] === false;
+}
+
+function mutationOutcomeFor(operation: LspNavigationOperation, result: RuntimeValue) {
+  if (operation === "rename_file" && resultFlagIsFalse(result, "applied")) return "failed";
+  if (operation === "executeCommand" && resultFlagIsFalse(result, "executed")) return "failed";
+  return "skipped";
+}
+
+function recordMutationSummary(
+  state: NavigationState,
+  operation: LspNavigationOperation,
+  result: RuntimeValue,
+) {
+  const { mutationContext } = state;
+  if (!mutationContext || !state.requestedApply || mutationContext.summaryEmitted) return;
+  recordLspMutationOutcome(mutationContext, mutationOutcomeFor(operation, result));
+}
+
+function rejectionResult(
+  state: NavigationState,
+  target: NavigationTarget,
+  rejection: NavigationRejection,
+) {
+  const { operation, filePath } = target;
+  if (rejection.failure === "unsupported") {
+    return finalizeNavigation(
+      state,
+      { ...navigationError(rejection.message), details: unsupportedDetails(operation) },
+      failedMeta(operation, filePath, "unsupported"),
+    );
+  }
+  return finalizeNavigation(
+    state,
+    { ...navigationError(rejection.message), details: {} },
+    failedMeta(operation, filePath, "bad_input"),
+  );
+}
+
+function lspErrorResult(state: NavigationState, target: NavigationTarget, message: string) {
+  return finalizeNavigation(
+    state,
+    { ...navigationError(`LSP error: ${message}`), details: {} },
+    failedMeta(target.operation, target.filePath, "lsp_error"),
+  );
+}
+
+function navigationOutputText(
+  call: OperationCall,
+  outcome: OperationOutcome,
+  actionStats: ReturnType<typeof classifyCodeActions> | null,
+): string {
+  const { target, params, state } = call;
+  const { operation } = target;
+  const { result } = outcome;
+  const isEmpty = isEmptyResult(result);
+  const fileCtx = target.filePath ? " at " + path.basename(target.filePath) : "";
+  const lineCtx = params.line ? ":" + params.line + ":" + params.character : "";
+  const lines = [
+    isEmpty
+      ? "No results for " + target.toolOperation + fileCtx + lineCtx
+      : JSON.stringify(modelResult(operation, result, state.requestedApply)),
+  ];
+  if (isEmpty && operation === "workspaceSymbol" && !target.rawPath) {
+    lines.push("Hint: provide path to scope workspace_symbol to the active language server/root.");
+  }
+  if (outcome.usedDocumentSymbolFallback) {
+    lines.push("Note: served from document_symbol fallback due to empty primary result.");
+  }
+  if (operation === "references" && Array.isArray(result) && result.length <= 2) {
+    lines.push(
+      "Hint: references from usage sites can be partial; retry from the symbol definition for broader cross-file results.",
+    );
+  }
+  if (actionStats?.quickfix === 0 && actionStats.refactor > 0) {
+    lines.push("Note: no diagnostic quick fixes returned; refactor-only actions available.");
+  }
+  return lines.join("\n");
+}
+
+function resultCountOf(result: RuntimeValue): number {
+  if (Array.isArray(result)) return result.length;
+  return result ? 1 : 0;
+}
+
+function successFailureKind(isEmpty: boolean, usedDocumentSymbolFallback: boolean): string {
+  if (isEmpty) return "empty_result";
+  return usedDocumentSymbolFallback ? "fallback_success" : "success";
+}
+
+function operationSuccessResult(call: OperationCall, outcome: OperationOutcome) {
+  const { state, target } = call;
+  const { operation } = target;
+  const { result } = outcome;
+  const isEmpty = isEmptyResult(result);
+  const actionStats =
+    operation === "codeAction" && Array.isArray(result) ? classifyCodeActions(result) : null;
+  const output = navigationOutputText(call, outcome, actionStats);
+  const resultCount = resultCountOf(result);
+  const searchReads = collectSearchReadsForOperation(
+    operation,
+    result,
+    call.params.call_hierarchy_item,
+  );
+  return finalizeNavigation(
+    state,
+    {
+      content: [{ type: "text" as const, text: output }],
+      details: {
+        operation,
+        supported: state.supported,
+        searchReads: searchReads.length > 0 ? searchReads : undefined,
+        emptyReason: isEmpty ? emptyReasonForOperation(operation) : undefined,
+        codeActionKinds: actionStats ?? undefined,
+        columnResolution:
+          state.columnResolution?.strategy === "explicit" ? undefined : state.columnResolution,
+        resultCount,
+      },
+    },
+    {
+      operation,
+      filePath: reportedFilePath(target),
+      failureKind: successFailureKind(isEmpty, outcome.usedDocumentSymbolFallback),
+      resultCount,
+    },
+  );
+}
+
+async function runNavigationOperation(call: OperationCall) {
+  let outcome: OperationOutcome;
+  try {
+    outcome = await performOperation(call);
+    recordMutationSummary(call.state, call.target.operation, outcome.result);
+  } catch (err) {
+    if (err instanceof NavigationRejection) return rejectionResult(call.state, call.target, err);
+    return lspErrorResult(
+      call.state,
+      call.target,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+  return operationSuccessResult(call, outcome);
+}
+
+async function navigate(
+  state: NavigationState,
+  target: NavigationTarget,
+  params: LspNavigationParams,
+) {
+  const lspService = getLSPService();
+  if (target.operation === "capabilities") return reportCapabilities(state, target, lspService);
+  if (target.operation === "workspaceDiagnostics") {
+    return reportWorkspaceDiagnostics(state, target, lspService);
+  }
+  const rejected = await rejectUnusableFileTarget(state, target, lspService);
+  if (rejected) return rejected;
+  const position = await resolveNavigationPosition(state, target, params);
+  return runNavigationOperation({ state, target, params, lspService, position });
+}
+
+function createMutationContext(
+  toolCallId: string,
+  cwd: string,
+  getFlag: NavigationFlag,
+  mutationDeps: MutationDeps | undefined,
+): LspMutationContext {
+  return {
+    cwd,
+    correlationId: newLspMutationCorrelationId(toolCallId),
+    tool: "lsp_navigation",
+    source: "lsp-edit",
+    ...mutationDeps,
+    readGuard: getFlag("no-read-guard", cwd) ? undefined : mutationDeps?.readGuard,
+  };
+}
+
+export function createLspNavigationTool(getFlag: NavigationFlag, mutationDeps?: MutationDeps) {
   return {
     name: "lsp_navigation" as const,
     label: "Navigate code with LSP",
-    description:
-      "Navigate code using LSP (Language Server Protocol). LSP is enabled by default; disable with --no-lsp.\n" +
-      "Operations:\n" +
-      "- definition: Jump to where a symbol is defined\n" +
-      "- type_definition: Jump to the definition of a symbol's TYPE (e.g. the class/interface of a variable)\n" +
-      "- declaration: Jump to a symbol's declaration (e.g. an extern/forward decl, distinct from its definition)\n" +
-      "- references: Find all usages of a symbol\n" +
-      "- hover: Get type/doc info at a position\n" +
-      "- signature_help: Show callable signatures at cursor\n" +
-      "- document_symbol: List all symbols (functions/classes/vars) in a file\n" +
-      "- find_symbol: Search document symbols in a file by name/detail with optional kind/top-level/exact filters\n" +
-      "- workspace_symbol: Search symbols across the whole project (best with path context)\n" +
-      "- code_action: Find available quick fixes/refactors at a range\n" +
-      "- rename: Compute or apply workspace edits for renaming a symbol\n" +
-      "- rename_file: Preview/apply LSP-aware source file rename notifications\n" +
-      "- implementation: Jump to interface implementations\n" +
-      "- prepare_call_hierarchy: Get callable item at position (for incoming/outgoing)\n" +
-      "- incoming_calls: Find all functions/methods that CALL this function\n" +
-      "- outgoing_calls: Find all functions/methods CALLED by this function\n" +
-      "- execute_command: Run a server-advertised command via workspace/executeCommand. HARDENED: allowlisted to commands the server advertised; dry-run by default (reports whether advertised) — set apply:true to actually run. Pass command (+ optional command_arguments).\n" +
-      "- workspace_diagnostics: List all diagnostics tracked by active LSP clients\n" +
-      "- capabilities: Show cached operation support for active LSP servers\n\n" +
-      "Line and character are 1-based (as shown in editors). For position-based operations, prefer passing symbol when you know the line but not the exact character; character can be omitted or -1 and choco-pi-lsp will resolve the symbol column. Use symbol#N for repeated symbols on the same line (1-based occurrence).",
+    description: LSP_NAVIGATION_DESCRIPTION,
     promptSnippet: "Find definitions, references, and hover info via LSP",
-    renderResult: compactRenderResult<{
-      operation?: string;
-      resultCount?: number;
-      supported?: boolean;
-      emptyReason?: string;
-    }>(({ details, args, isError, text }) => {
-      const op = details?.operation
-        ? toolOperationName(details.operation)
-        : isRuntimeString(args.operation)
-          ? args.operation
-          : "lsp";
-      if (isError || details?.supported === false) {
-        return `lsp_navigation ${op} — ${details?.emptyReason ?? text.split("\n")[0] ?? "unavailable"}`;
-      }
-      const n = details?.resultCount ?? 0;
-      if (n === 0) {
-        return `lsp_navigation ${op} — ${details?.emptyReason ?? "no results"}`;
-      }
-      return `lsp_navigation ${op} — ${n} result${n === 1 ? "" : "s"}`;
-    }),
-    parameters: hostParams(
-      obj({
-        operation: oneOf(TOOL_OPERATIONS, { description: "LSP operation to perform." }),
-        path: opt(
-          str({
-            description:
-              "Absolute or relative file path. Required for file-scoped operations; optional for workspace_symbol/workspace_diagnostics.",
-          }),
-        ),
-        line: opt(
-          num({
-            description:
-              "Line number (1-based). Required for definition/references/hover/implementation",
-          }),
-        ),
-        character: opt(
-          num({
-            description:
-              "Character offset (1-based). Optional when symbol is provided; use -1 to force symbol-column resolution.",
-          }),
-        ),
-        symbol: opt(
-          str({
-            description:
-              "Symbol name on the target line for automatic character resolution. Use symbol#N to select the Nth occurrence on the line.",
-          }),
-        ),
-        end_line: opt(
-          num({
-            description: "End line (1-based). Optional; used by code_action range.",
-          }),
-        ),
-        end_character: opt(
-          num({
-            description: "End character (1-based). Optional; used by code_action range.",
-          }),
-        ),
-        new_name: opt(
-          str({
-            description: "Required for rename operation.",
-          }),
-        ),
-        new_file_path: opt(
-          str({
-            description: "Required for rename_file operation.",
-          }),
-        ),
-        apply: opt(
-          bool({
-            description:
-              "rename/execute_command: apply for real. rename defaults to preview; execute_command defaults to a dry-run that only reports whether the command is advertised — set apply:true to actually run it.",
-          }),
-        ),
-        command: opt(
-          str({
-            description:
-              "execute_command only: the server command id to run. Must be one the server advertised (see the capabilities operation).",
-          }),
-        ),
-        command_arguments: opt(
-          arr(unknown(), {
-            description:
-              "execute_command only: arguments array passed to workspace/executeCommand.",
-          }),
-        ),
-        query: opt(
-          str({
-            description: "Symbol name to search. Used by workspace_symbol and find_symbol.",
-          }),
-        ),
-        kinds: opt(
-          arr(str(), {
-            description:
-              "find_symbol only: restrict matches to symbol kind labels such as function, class, method, variable, interface.",
-          }),
-        ),
-        exact_match: opt(
-          bool({
-            description:
-              "find_symbol only: match whole symbol names/details exactly instead of substring matching.",
-          }),
-        ),
-        top_level_only: opt(
-          bool({
-            description: "find_symbol only: do not search nested child symbols.",
-          }),
-        ),
-        max_results: opt(
-          num({
-            description: "find_symbol only: maximum matches to return. Default 20.",
-          }),
-        ),
-        call_hierarchy_item: opt(
-          obj(
-            {
-              name: str(),
-              kind: num(),
-              uri: str(),
-              range: RANGE_SCHEMA,
-              selectionRange: RANGE_SCHEMA,
-            },
-            {
-              open: true,
-              description: "Call hierarchy item. Required for incoming_calls/outgoing_calls",
-            },
-          ),
-        ),
-      }),
-    ),
+    renderResult: renderLspNavigationResult,
+    parameters: LSP_NAVIGATION_PARAMETERS,
     async execute(
       _toolCallId: string,
       params: LspNavigationParams,
@@ -901,775 +1790,51 @@ export function createLspNavigationTool(
       _onUpdate: RuntimeValue,
       ctx: { cwd?: string },
     ) {
-      const startedAt = Date.now();
-      let supported: boolean | null = null;
-      let diagnosticsMode: "pull" | "push-only" | "unknown" = "unknown";
-      let columnResolution: SymbolColumnResolution | undefined;
-      let mutationContext: LspMutationContext | undefined;
-      let requestedApply = false;
-      let modelOperation: string | undefined;
-
-      const finalize = (
-        payload: {
-          content: Array<{ type: "text"; text: string }>;
-          isError?: boolean;
-          details?: object;
-        },
-        meta: {
-          operation: string;
-          filePath: string;
-          failureKind: string;
-          resultCount: number;
-        },
-      ): typeof payload & {
-        details: typeof payload.details & {
-          failureKind: string;
-        };
-      } => {
-        if (
-          payload.isError &&
-          requestedApply &&
-          mutationContext &&
-          ["rename", "rename_file", "executeCommand"].includes(meta.operation)
-        ) {
-          recordLspMutationOutcome(mutationContext, "failed");
-        }
-        const normalizedFilePath = meta.filePath.replace(/\\/g, "/");
-        logLatency({
-          type: "phase",
-          phase: "lsp_navigation_result",
-          filePath: normalizedFilePath,
-          durationMs: Date.now() - startedAt,
-          metadata: {
-            operation: meta.operation,
-            failureKind: meta.failureKind,
-            resultCount: meta.resultCount,
-            supported,
-            diagnosticsMode,
-            columnResolution,
-          },
-        });
-
-        const text = payload.content[0]?.text ?? "";
-        const envelopeOperation = modelOperation ?? meta.operation;
-        const modelDetails =
-          payload.details !== undefined && "operation" in payload.details
-            ? { ...payload.details, operation: envelopeOperation }
-            : payload.details;
-        const envelope = buildLspNavigationEnvelope({
-          operation: meta.operation,
-          filePath: meta.filePath,
-          failureKind: meta.failureKind,
-          resultCount: meta.resultCount,
-          text,
-          isError: payload.isError,
-          details: modelDetails,
-        });
-
-        return {
-          ...payload,
-          content: [
-            {
-              type: "text" as const,
-              text: serializeLspToolEnvelope(envelope, envelopeOperation),
-            },
-          ],
-          details: {
-            ...payload.details,
-            failureKind: meta.failureKind,
-          },
-        };
+      const state: NavigationState = {
+        startedAt: Date.now(),
+        supported: null,
+        diagnosticsMode: "unknown",
+        requestedApply: false,
       };
-
       if (getFlag("no-lsp", ctx.cwd)) {
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: "lsp_navigation requires LSP to be enabled. LSP usage is currently disabled (/lsp off, --no-lsp, or lsp.enabled=false) — ask the user to run /lsp on to re-enable it.",
-              },
-            ],
-            isError: true,
-          },
-          {
-            operation: "precheck",
-            filePath: "(workspace)",
-            failureKind: "lsp_disabled",
-            resultCount: 0,
-          },
+        return finalizeNavigation(
+          state,
+          navigationError(LSP_DISABLED_TEXT),
+          failedMeta("precheck", "(workspace)", "lsp_disabled"),
         );
       }
-
-      const {
-        operation: rawOperation,
-        path: rawPath,
-        line,
-        character,
-        symbol,
-        end_line: endLine,
-        end_character: endCharacter,
-        new_name: newName,
-        new_file_path: newFilePath,
-        apply,
-        command,
-        command_arguments: commandArguments,
-        query,
-        kinds,
-        exact_match: exactMatch,
-        top_level_only: topLevelOnly,
-        max_results: maxResults,
-        call_hierarchy_item: callHierarchyItem,
-      } = params;
-      const normalizedOperation = normalizeOperation(rawOperation);
+      const normalizedOperation = normalizeOperation(params.operation);
       if (!isToolOperation(normalizedOperation)) {
-        modelOperation = normalizedOperation || "invalid";
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text:
-                  `Unknown lsp_navigation operation "${normalizedOperation || String(rawOperation ?? "") || ""}". ` +
-                  `Valid operations: ${TOOL_OPERATIONS.join(", ")}`,
-              },
-            ],
-            isError: true,
-            details: {
-              rawOperation,
-              normalizedOperation,
-              validOperations: TOOL_OPERATIONS,
-            },
-          },
-          {
-            operation: normalizedOperation || "invalid",
-            filePath: "(workspace)",
-            failureKind: "invalid_operation",
-            resultCount: 0,
-          },
-        );
+        return invalidOperationResult(state, params.operation, normalizedOperation);
       }
-      const toolOperation = normalizedOperation;
-      const operation = INTERNAL_OPERATION[toolOperation];
-      modelOperation = toolOperation;
-      requestedApply = apply === true;
-      if (requestedApply && ["rename", "rename_file", "executeCommand"].includes(operation)) {
-        const cwd = ctx.cwd || ".";
-        mutationContext = {
-          cwd,
-          correlationId: newLspMutationCorrelationId(_toolCallId),
-          tool: "lsp_navigation",
-          source: "lsp-edit",
-          ...mutationDeps,
-          readGuard: getFlag("no-read-guard", cwd) ? undefined : mutationDeps?.readGuard,
-        };
+      const operation = INTERNAL_OPERATION[normalizedOperation];
+      const cwd = nonEmptyOr(ctx.cwd, ".");
+      state.modelOperation = normalizedOperation;
+      state.requestedApply = params.apply === true;
+      if (state.requestedApply && MUTATING_OPERATIONS.has(operation)) {
+        state.mutationContext = createMutationContext(_toolCallId, cwd, getFlag, mutationDeps);
       }
 
-      const isCallHierarchyTraversal =
-        operation === "incomingCalls" || operation === "outgoingCalls";
-      const needsFilePath =
-        operation !== "workspaceDiagnostics" &&
-        operation !== "workspaceSymbol" &&
-        operation !== "executeCommand" &&
-        operation !== "capabilities" &&
-        !isCallHierarchyTraversal;
+      const rawPath = params.path;
+      const needsFilePath = !WORKSPACE_SCOPED_OPERATIONS.has(operation);
       if (needsFilePath && (!rawPath || rawPath.trim().length === 0)) {
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: `path is required for ${toolOperation}`,
-              },
-            ],
-            isError: true,
-          },
-          {
-            operation,
-            filePath: "(workspace)",
-            failureKind: "missing_file_path",
-            resultCount: 0,
-          },
+        return finalizeNavigation(
+          state,
+          navigationError(`path is required for ${normalizedOperation}`),
+          failedMeta(operation, "(workspace)", "missing_file_path"),
         );
       }
-
-      const filePath = rawPath
-        ? path.isAbsolute(rawPath)
-          ? rawPath
-          : path.resolve(ctx.cwd || ".", rawPath)
-        : "";
-
-      let filePathIsDirectory = false;
-      if (filePath) {
-        try {
-          filePathIsDirectory = nodeFs.statSync(filePath).isDirectory();
-        } catch {}
-      }
-
-      const lspService = getLSPService();
-      if (operation === "capabilities") {
-        const snapshots = await lspService.getCapabilitySnapshots(rawPath ? filePath : undefined);
-        const output = formatCapabilities(snapshots, rawPath ? filePath : undefined);
-        return finalize(
-          {
-            content: [{ type: "text" as const, text: output }],
-            details: {
-              operation,
-              resultCount: snapshots.length,
-              servers: snapshots.map((snapshot) => snapshot.serverId),
-            },
-          },
-          {
-            operation,
-            filePath: rawPath ? filePath : "(workspace)",
-            failureKind: snapshots.length === 0 ? "empty_result" : "success",
-            resultCount: snapshots.length,
-          },
-        );
-      }
-
-      if (operation === "workspaceDiagnostics") {
-        const wsDiagSupport = await lspService.getWorkspaceDiagnosticsSupport(
-          rawPath ? filePath : undefined,
-        );
-        diagnosticsMode = wsDiagSupport?.mode ?? "unknown";
-
-        if (rawPath && !filePathIsDirectory) {
-          const hasLSP = lspService.supportsLSP(filePath);
-          if (!hasLSP) {
-            return finalize(
-              {
-                content: [
-                  {
-                    type: "text" as const,
-                    text: `No LSP server available for ${path.basename(filePath)}. Check that the language server is installed.`,
-                  },
-                ],
-                isError: true,
-              },
-              {
-                operation,
-                filePath,
-                failureKind: "no_server",
-                resultCount: 0,
-              },
-            );
-          }
-
-          await openFileBestEffort(lspService, filePath, true);
-          const diagnostics = await lspService.getDiagnostics(filePath);
-          const result = [
-            {
-              filePath,
-              diagnostics,
-              count: diagnostics.length,
-            },
-          ];
-          const noteMap: NavigationNotes = {
-            pull: "Note: path mode requests pull diagnostics for this file and returns the aggregated result",
-            "push-only":
-              "Note: server is push-only; result depends on published diagnostics for this file",
-          };
-          const note =
-            noteMap[diagnosticsMode] ??
-            "Note: workspace diagnostics mode unknown (no active capability snapshot)";
-          const resultCount = diagnostics.length;
-          return finalize(
-            {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `${note}\n${stringifySnakeCase(result, { verbatimKeys: LSP_PASSTHROUGH_KEYS })}`,
-                },
-              ],
-              details: {
-                operation,
-                resultCount,
-                diagnosticsMode,
-                coverage: "requested-file",
-              },
-            },
-            {
-              operation,
-              filePath,
-              failureKind: resultCount === 0 ? "empty_result" : "success",
-              resultCount,
-            },
-          );
-        }
-
-        const allDiagnostics = await lspService.getAllDiagnostics();
-        const result = Array.from(allDiagnostics.entries()).map(([trackedFile, { diags }]) => ({
-          filePath: trackedFile,
-          diagnostics: diags,
-          count: diags.length,
-        }));
-        const noteMap2: NavigationNotes = {
-          "push-only":
-            "Note: push-only tracked diagnostics snapshot (not full workspace pull diagnostics).",
-          pull: "Note: tracked diagnostics snapshot from active clients. Provide path to force file-level diagnostics collection",
-        };
-        const note =
-          noteMap2[diagnosticsMode] ??
-          "Note: workspace diagnostics mode unknown (no active capability snapshot)";
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: `${note}\n${stringifySnakeCase(result, { verbatimKeys: LSP_PASSTHROUGH_KEYS })}`,
-              },
-            ],
-            details: {
-              operation,
-              resultCount: result.length,
-              diagnosticsMode,
-              coverage: "tracked-open-files",
-            },
-          },
-          {
-            operation,
-            filePath: rawPath ? filePath : "(workspace)",
-            failureKind: diagnosticsMode === "push-only" ? "tracked_snapshot" : "success",
-            resultCount: result.length,
-          },
-        );
-      }
-
-      if (needsFilePath && filePathIsDirectory) {
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: `path must be a source file, got directory: ${filePath}. Pass a source file path, or omit path for workspace-level operations.`,
-              },
-            ],
-            isError: true,
-          },
-          {
-            operation,
-            filePath,
-            failureKind: "filepath_is_directory",
-            resultCount: 0,
-          },
-        );
-      }
-
-      const hasLSP = filePath ? lspService.supportsLSP(filePath) : false;
-      if (needsFilePath && !hasLSP) {
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: `No LSP server available for ${path.basename(filePath)}. Check that the language server is installed.`,
-              },
-            ],
-            isError: true,
-          },
-          {
-            operation,
-            filePath,
-            failureKind: "no_server",
-            resultCount: 0,
-          },
-        );
-      }
-
-      if (needsFilePath) {
-        const support = await lspService.getOperationSupport(filePath);
-        supported = operationSupportStatus(operation, support);
-        if (supported === false) {
-          return finalize(
-            {
-              content: [
-                {
-                  type: "text" as const,
-                  text: `LSP server for ${path.basename(filePath)} does not advertise support for ${toolOperation}`,
-                },
-              ],
-              isError: true,
-              details: {
-                operation,
-                supported: false,
-                emptyReason: "unsupported",
-              },
-            },
-            { operation, filePath, failureKind: "unsupported", resultCount: 0 },
-          );
-        }
-
-        await openFileBestEffort(lspService, filePath);
-      }
-
-      const lspLine = (line ?? 1) - 1;
-      const needsPosition = [
-        "definition",
-        "typeDefinition",
-        "declaration",
-        "references",
-        "hover",
-        "signatureHelp",
-        "codeAction",
-        "rename",
-        "implementation",
-        "prepareCallHierarchy",
-      ].includes(operation);
-      const resolvedCharacter =
-        needsPosition && filePath
-          ? resolveSymbolColumn(
-              nodeFs.existsSync(filePath) ? nodeFs.readFileSync(filePath, "utf-8") : "",
-              line ?? 1,
-              character,
-              symbol,
-            )
-          : ({
-              character: character ?? 1,
-              strategy: "explicit",
-            } satisfies SymbolColumnResolution);
-      columnResolution = resolvedCharacter;
-      const lspChar = resolvedCharacter.character - 1;
-      const lspEndLine = (endLine ?? line ?? 1) - 1;
-      const lspEndChar = (endCharacter ?? resolvedCharacter.character) - 1;
-
-      const runWorkspaceSymbolOperation = async (): Promise<SymbolNode[]> => {
-        supported = operationSupportStatus(
-          operation,
-          await lspService.getOperationSupport(rawPath ? filePath : undefined),
-        );
-        if (supported === false) {
-          throw new Error(
-            "__UNSUPPORTED__ Active LSP server does not advertise support for workspace_symbol",
-          );
-        }
-        if (!query || query.trim().length === 0) {
-          throw new Error("__BADINPUT__ query parameter required for workspace_symbol");
-        }
-        if (rawPath) {
-          await openFileBestEffort(lspService, filePath);
-        }
-        try {
-          const raw = await lspService.workspaceSymbol(query ?? "", rawPath ? filePath : undefined);
-          // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-          const filtered = (Array.isArray(raw) ? raw : [raw]).filter(
-            (s) =>
-              isRuntimeObject(s) && s !== null && (!s.kind || NAVIGABLE_SYMBOL_KINDS.has(s.kind)),
-          ) as SymbolNode[];
-          return dedupeWorkspaceSymbols(filtered).slice(0, 15);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (rawPath && /No Project/i.test(msg)) {
-            await openFileBestEffort(lspService, filePath);
-            await new Promise((resolve) => setTimeout(resolve, 120));
-            const retryRaw = await lspService.workspaceSymbol(query ?? "", filePath);
-            // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-            const retrySymbols = (Array.isArray(retryRaw) ? retryRaw : [retryRaw]).filter(
-              (s) => isRuntimeObject(s) && s !== null,
-            ) as SymbolNode[];
-            return dedupeWorkspaceSymbols(retrySymbols);
-          }
-          throw err;
-        }
+      const filePath = resolveTargetPath(rawPath, cwd);
+      const target: NavigationTarget = {
+        toolOperation: normalizedOperation,
+        operation,
+        rawPath,
+        filePath,
+        filePathIsDirectory: await isDirectoryPath(filePath),
+        needsFilePath,
+        cwd,
       };
-
-      const runOperation = async (): Promise<RuntimeValue> => {
-        switch (operation) {
-          case "definition":
-            return lspService.definition(filePath, lspLine, lspChar);
-          case "typeDefinition":
-            return lspService.typeDefinition(filePath, lspLine, lspChar);
-          case "declaration":
-            return lspService.declaration(filePath, lspLine, lspChar);
-          case "references":
-            return lspService.references(filePath, lspLine, lspChar);
-          case "hover":
-            return lspService.hover(filePath, lspLine, lspChar);
-          case "signatureHelp":
-            return lspService.signatureHelp(filePath, lspLine, lspChar);
-          case "documentSymbol":
-            return lspService.documentSymbol(filePath);
-          case "findSymbol": {
-            if (!query || query.trim().length === 0) {
-              throw new Error("__BADINPUT__ query parameter required for find_symbol");
-            }
-            // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-            const symbols = (await lspService.documentSymbol(filePath)) as SymbolNode[];
-            return findSymbolMatches(symbols, query, {
-              maxResults: Math.max(1, Math.min(100, maxResults ?? 20)),
-              topLevelOnly: topLevelOnly ?? false,
-              exactMatch: exactMatch ?? false,
-              kinds: new Set(
-                (kinds ?? []).map((kind) => kind.trim().toLowerCase()).filter(Boolean),
-              ),
-            });
-          }
-          case "workspaceSymbol":
-            return runWorkspaceSymbolOperation();
-          case "codeAction":
-            return lspService.codeAction(filePath, lspLine, lspChar, lspEndLine, lspEndChar);
-          case "rename": {
-            if (!newName || newName.trim().length === 0) {
-              throw new Error("__BADINPUT__ new_name parameter required for rename");
-            }
-            const edit = await lspService.rename(filePath, lspLine, lspChar, newName);
-            if (!edit) return null;
-            if (!apply) {
-              return {
-                applied: false,
-                summary: summarizeWorkspaceEdit(edit, ctx.cwd || "."),
-                edit,
-              };
-            }
-            const applied = await applyWorkspaceEdit(edit, ctx.cwd || ".", { mutationContext });
-            for (const touchedFile of applied.files) {
-              try {
-                await openFileBestEffort(lspService, touchedFile, false);
-              } catch {}
-            }
-            return { applied: true, ...applied };
-          }
-          case "rename_file": {
-            if (!newFilePath || newFilePath.trim().length === 0) {
-              throw new Error("__BADINPUT__ new_file_path parameter required for rename_file");
-            }
-            const resolvedNewFilePath = path.isAbsolute(newFilePath)
-              ? newFilePath
-              : path.resolve(ctx.cwd || ".", newFilePath);
-            const result = await lspService.renameFile(filePath, resolvedNewFilePath, {
-              cwd: ctx.cwd || ".",
-              apply: apply ?? false,
-              ...includePropertiesWhen(mutationContext, () => ({ mutationContext })),
-            });
-            if (result.applied) {
-              for (const touchedFile of result.files ?? []) {
-                try {
-                  await openFileBestEffort(lspService, touchedFile, false);
-                } catch {}
-              }
-            }
-            return result;
-          }
-          case "implementation":
-            return lspService.implementation(filePath, lspLine, lspChar);
-          case "prepareCallHierarchy":
-            return lspService.prepareCallHierarchy(filePath, lspLine, lspChar);
-          case "executeCommand": {
-            if (!command || command.trim().length === 0) {
-              throw new Error("__BADINPUT__ command parameter required for execute_command");
-            }
-            const advertised = await lspService.getAdvertisedCommands(
-              rawPath ? filePath : undefined,
-            );
-            const isAdvertised = advertised.includes(command);
-            if (apply !== true) {
-              return {
-                executed: false,
-                dryRun: true,
-                command,
-                advertised: isAdvertised,
-                advertisedCommands: advertised,
-                note: isAdvertised
-                  ? "Command is advertised. Re-run with apply:true to execute."
-                  : "Command is NOT advertised by the active server; execution would be refused.",
-              };
-            }
-            if (!isAdvertised) {
-              throw new Error(
-                `__UNSUPPORTED__ command "${command}" is not advertised by the active LSP server (advertised: ${advertised.join(", ") || "none"})`,
-              );
-            }
-            return lspService.executeCommand(
-              rawPath ? filePath : undefined,
-              command,
-              commandArguments,
-              mutationContext,
-            );
-          }
-          case "incomingCalls": {
-            if (!callHierarchyItem) {
-              throw new Error(
-                "__BADINPUT__ call_hierarchy_item parameter required for incoming_calls",
-              );
-            }
-            return lspService.incomingCalls(callHierarchyItem);
-          }
-          case "outgoingCalls": {
-            if (!callHierarchyItem) {
-              throw new Error(
-                "__BADINPUT__ call_hierarchy_item parameter required for outgoing_calls",
-              );
-            }
-            return lspService.outgoingCalls(callHierarchyItem);
-          }
-          default:
-            return [];
-        }
-      };
-
-      let result: RuntimeValue;
-      let usedDocumentSymbolFallback = false;
-      try {
-        result = await runOperation();
-        const isEmptyInitial = !result || (Array.isArray(result) && result.length === 0);
-        const shouldRetryOnEmpty =
-          isEmptyInitial &&
-          needsFilePath &&
-          [
-            "definition",
-            "typeDefinition",
-            "declaration",
-            "references",
-            "hover",
-            "signatureHelp",
-            "codeAction",
-            "rename",
-            "implementation",
-          ].includes(operation);
-        if (shouldRetryOnEmpty) {
-          await openFileBestEffort(lspService, filePath, true);
-          result = await runOperation();
-        }
-
-        const stillEmpty = !result || (Array.isArray(result) && result.length === 0);
-        if (stillEmpty && needsFilePath && operation === "definition") {
-          const content = nodeFs.readFileSync(filePath, "utf-8");
-          const token = line && character ? tokenAtPosition(content, line, character) : undefined;
-          if (token) {
-            // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-            const docSymbols = (await lspService.documentSymbol(filePath)) as SymbolNode[];
-            const locations = pickLocalSymbolLocation(docSymbols, token, filePath);
-            if (locations.length > 0) {
-              result = locations;
-              usedDocumentSymbolFallback = true;
-            }
-          }
-        }
-        if (mutationContext && requestedApply && !mutationContext.summaryEmitted) {
-          const outcome =
-            operation === "rename_file" &&
-            result &&
-            isRuntimeObject(result) &&
-            "applied" in result &&
-            // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-            (result as { applied?: unknown }).applied === false
-              ? "failed"
-              : operation === "executeCommand" &&
-                  result &&
-                  isRuntimeObject(result) &&
-                  "executed" in result &&
-                  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-                  (result as { executed?: unknown }).executed === false
-                ? "failed"
-                : "skipped";
-          recordLspMutationOutcome(mutationContext, outcome);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.startsWith("__UNSUPPORTED__ ")) {
-          return finalize(
-            {
-              content: [
-                {
-                  type: "text" as const,
-                  text: msg.replace("__UNSUPPORTED__ ", ""),
-                },
-              ],
-              isError: true,
-              details: {
-                operation,
-                supported: false,
-                emptyReason: "unsupported",
-              },
-            },
-            { operation, filePath, failureKind: "unsupported", resultCount: 0 },
-          );
-        }
-        if (msg.startsWith("__BADINPUT__ ")) {
-          return finalize(
-            {
-              content: [
-                {
-                  type: "text" as const,
-                  text: msg.replace("__BADINPUT__ ", ""),
-                },
-              ],
-              isError: true,
-              details: {},
-            },
-            { operation, filePath, failureKind: "bad_input", resultCount: 0 },
-          );
-        }
-        return finalize(
-          {
-            content: [
-              {
-                type: "text" as const,
-                text: `LSP error: ${err instanceof Error ? err.message : String(err)}`,
-              },
-            ],
-            isError: true,
-            details: {},
-          },
-          { operation, filePath, failureKind: "lsp_error", resultCount: 0 },
-        );
-      }
-
-      const isEmpty = !result || (Array.isArray(result) && result.length === 0);
-      const fileCtx = filePath ? " at " + path.basename(filePath) : "";
-      const lineCtx = line ? ":" + line + ":" + character : "";
-      let output = isEmpty
-        ? "No results for " + toolOperation + fileCtx + lineCtx
-        : JSON.stringify(modelResult(operation, result, requestedApply));
-      if (isEmpty && operation === "workspaceSymbol" && !rawPath) {
-        output +=
-          "\nHint: provide path to scope workspace_symbol to the active language server/root.";
-      }
-      if (usedDocumentSymbolFallback) {
-        output += "\nNote: served from document_symbol fallback due to empty primary result.";
-      }
-      if (operation === "references" && Array.isArray(result) && result.length <= 2) {
-        output +=
-          "\nHint: references from usage sites can be partial; retry from the symbol definition for broader cross-file results.";
-      }
-      const actionStats =
-        operation === "codeAction" && Array.isArray(result)
-          ? // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-            classifyCodeActions(result as Array<{ kind?: string }>)
-          : null;
-      if (operation === "codeAction" && actionStats) {
-        if (actionStats.quickfix === 0 && actionStats.refactor > 0) {
-          output += "\nNote: no diagnostic quick fixes returned; refactor-only actions available.";
-        }
-      }
-
-      const resultCount = Array.isArray(result) ? result.length : result ? 1 : 0;
-      const searchReads = collectSearchReadsForOperation(operation, result, callHierarchyItem);
-      return finalize(
-        {
-          content: [{ type: "text" as const, text: output }],
-          details: {
-            operation,
-            supported,
-            searchReads: searchReads.length > 0 ? searchReads : undefined,
-            emptyReason: isEmpty ? emptyReasonForOperation(operation) : undefined,
-            codeActionKinds: actionStats ?? undefined,
-            columnResolution:
-              columnResolution?.strategy === "explicit" ? undefined : columnResolution,
-            resultCount,
-          },
-        },
-        {
-          operation,
-          filePath: rawPath ? filePath : "(workspace)",
-          failureKind: isEmpty
-            ? "empty_result"
-            : usedDocumentSymbolFallback
-              ? "fallback_success"
-              : "success",
-          resultCount,
-        },
-      );
+      return navigate(state, target, params);
     },
   };
 }

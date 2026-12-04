@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { FigmaRecord } from "../src/figma-values.ts";
 
 export interface ToolResultOptions {
@@ -15,7 +16,7 @@ export function textToolResult(text: string, details: FigmaRecord = {}): ToolRes
   return { content: [{ type: "text", text }], details };
 }
 
-export function jsonToolResult<T>(data: T, options: ToolResultOptions = {}): ToolResult {
+export function jsonToolResult(data: RuntimeValue, options: ToolResultOptions = {}): ToolResult {
   const pretty = JSON.stringify(data, null, 2);
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const truncated = pretty.length > maxChars;

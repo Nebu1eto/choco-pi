@@ -1,9 +1,11 @@
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { writeGlobalSlot } from "../global-slots.ts";
 import {
   isFunction,
+  isRuntimeRecord,
   isNumber,
-  isObject,
+  isRuntimeMap,
   isString,
-  reinterpretHostValue,
   type RuntimeValue,
 } from "../runtime-values.ts";
 import type { UsageLimitClassification } from "../usage-limit-contract.ts";
@@ -28,31 +30,28 @@ export type UsageLimitClassifier = {
 };
 
 function isUsageLimitClassifier(value: RuntimeValue): value is UsageLimitClassifier {
-  if (!isObject(value) || value === null) return false;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(value);
   return (
-    isString(record.id) &&
-    Array.isArray(record.providers) &&
-    isNumber(record.priority) &&
-    isFunction(record.classify)
+    isRuntimeRecord(value) &&
+    isString(value.id) &&
+    Array.isArray(value.providers) &&
+    isNumber(value.priority) &&
+    isFunction(value.classify)
   );
 }
 
 function isClassifierMap(value: RuntimeValue): value is Map<string, UsageLimitClassifier> {
-  if (!(value instanceof Map)) return false;
-  const entries = reinterpretHostValue<Map<RuntimeValue, RuntimeValue>>(value);
-  for (const [id, classifier] of entries) {
+  if (!isRuntimeMap(value)) return false;
+  for (const [id, classifier] of value) {
     if (!isString(id) || !isUsageLimitClassifier(classifier)) return false;
   }
   return true;
 }
 
 function getRegistryMap(): Map<string, UsageLimitClassifier> {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const existing = slots[USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL];
+  const existing = readGlobalSlot(USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL);
   if (existing === undefined) {
     const map = new Map<string, UsageLimitClassifier>();
-    slots[USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL] = map;
+    writeGlobalSlot(USAGE_LIMIT_CLASSIFIER_REGISTRY_SYMBOL, map);
     return map;
   }
   if (!isClassifierMap(existing)) {
@@ -60,7 +59,7 @@ function getRegistryMap(): Map<string, UsageLimitClassifier> {
       "Usage-limit classifier registry slot must be a Map<string, UsageLimitClassifier>.",
     );
   }
-  return reinterpretHostValue<Map<string, UsageLimitClassifier>>(existing);
+  return existing;
 }
 
 export function registerUsageLimitClassifier(classifier: UsageLimitClassifier): () => void {

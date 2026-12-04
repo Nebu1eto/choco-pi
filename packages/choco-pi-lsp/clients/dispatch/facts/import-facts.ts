@@ -42,21 +42,31 @@ function parseStaticImport(
 
   const entry: ImportEntry = { source, names: [], moduleType };
   for (const child of clause.children ?? []) {
-    if (!child) continue;
-    if (child.type === "identifier") {
-      entry.defaultName = child.text;
-    } else if (child.type === "namespace_import") {
-      const id = firstChildOfType(child, "identifier");
-      if (id) entry.namespace = id.text;
-    } else if (child.type === "named_imports") {
-      for (const spec of childrenOfType(child, "import_specifier")) {
-        const ids = childrenOfType(spec, "identifier");
-        const local = ids.length ? ids[ids.length - 1].text : undefined;
-        if (local) entry.names.push(local);
-      }
-    }
+    if (child) applyImportClauseChild(entry, child);
   }
   return entry;
+}
+
+function lastIdentifierText(node: TsNode): string | undefined {
+  const ids = childrenOfType(node, "identifier");
+  return ids.length ? ids[ids.length - 1].text : undefined;
+}
+
+function applyImportClauseChild(entry: ImportEntry, child: TsNode): void {
+  if (child.type === "identifier") {
+    entry.defaultName = child.text;
+    return;
+  }
+  if (child.type === "namespace_import") {
+    const id = firstChildOfType(child, "identifier");
+    if (id) entry.namespace = id.text;
+    return;
+  }
+  if (child.type !== "named_imports") return;
+  for (const spec of childrenOfType(child, "import_specifier")) {
+    const local = lastIdentifierText(spec);
+    if (local) entry.names.push(local);
+  }
 }
 
 function parseReExport(node: TsNode): ReExportEntry | null {
@@ -70,11 +80,136 @@ function parseReExport(node: TsNode): ReExportEntry | null {
   }
   const names: string[] = [];
   for (const spec of childrenOfType(clause, "export_specifier")) {
-    const ids = childrenOfType(spec, "identifier");
-    const name = ids.length ? ids[ids.length - 1].text : undefined;
+    const name = lastIdentifierText(spec);
     if (name) names.push(name);
   }
   return { source, names };
+}
+
+type ModuleType = "esm" | "cjs" | "unknown";
+
+interface DynamicImport {
+  source: string;
+  kind: "import" | "require";
+}
+
+interface TopLevelModuleStatements {
+  hasEsm: boolean;
+  importNodes: TsNode[];
+  reExportNodes: TsNode[];
+}
+
+function classifyTopLevelStatements(root: TsNode): TopLevelModuleStatements {
+  const statements: TopLevelModuleStatements = {
+    hasEsm: false,
+    importNodes: [],
+    reExportNodes: [],
+  };
+  for (const child of root.children ?? []) {
+    if (!child) continue;
+    if (child.type === "import_statement") {
+      statements.hasEsm = true;
+      statements.importNodes.push(child);
+      continue;
+    }
+    if (child.type !== "export_statement") continue;
+    const isReExport = Boolean(firstChildOfType(child, "string"));
+    if (isReExport || firstChildOfType(child, "export_clause")) statements.hasEsm = true;
+    if (isReExport) statements.reExportNodes.push(child);
+  }
+  return statements;
+}
+
+function dynamicImportOf(node: TsNode): DynamicImport | undefined {
+  const callee = node.children?.[0];
+  const args = firstChildOfType(node, "arguments");
+  const strArg = args ? firstChildOfType(args, "string") : undefined;
+  if (!strArg) return undefined;
+  const source = stripQuotes(strArg.text);
+  if (callee?.type === "import") return { source, kind: "import" };
+  if (callee?.type === "identifier" && callee.text === "require") {
+    return { source, kind: "require" };
+  }
+  return undefined;
+}
+
+function isModuleExportsAccess(node: TsNode): boolean {
+  const obj = node.children?.[0];
+  if (obj?.type !== "identifier" || obj.text !== "module") return false;
+  return firstChildOfType(node, "property_identifier")?.text === "exports";
+}
+
+interface DynamicImportScan {
+  dynamicImports: DynamicImport[];
+  hasCjs: boolean;
+}
+
+function collectDynamicImports(root: TsNode): DynamicImportScan {
+  const dynamicImports: DynamicImport[] = [];
+  let hasCjs = false;
+  walk(root, (node) => {
+    if (node.type === "call_expression") {
+      const dynamicImport = dynamicImportOf(node);
+      if (!dynamicImport) return;
+      dynamicImports.push(dynamicImport);
+      if (dynamicImport.kind === "require") hasCjs = true;
+    } else if (node.type === "member_expression" && isModuleExportsAccess(node)) {
+      hasCjs = true;
+    }
+  });
+  return { dynamicImports, hasCjs };
+}
+
+function resolveModuleType(hasEsm: boolean, hasCjs: boolean): ModuleType {
+  if (hasEsm) return "esm";
+  if (hasCjs) return "cjs";
+  return "unknown";
+}
+
+function buildImportEntries(
+  importNodes: TsNode[],
+  dynamicImports: DynamicImport[],
+  moduleType: ModuleType,
+): ImportEntry[] {
+  const imports: ImportEntry[] = [];
+  for (const node of importNodes) {
+    const entry = parseStaticImport(node, moduleType);
+    if (entry) imports.push(entry);
+  }
+  for (const d of dynamicImports) {
+    imports.push(
+      d.kind === "import"
+        ? { source: d.source, names: [], isDynamic: true, moduleType }
+        : { source: d.source, names: [], moduleType: "cjs" },
+    );
+  }
+  return imports;
+}
+
+function logImportFacts(
+  filePath: string,
+  moduleType: ModuleType,
+  imports: ImportEntry[],
+  dynamicCount: number,
+  reexports: ReExportEntry[],
+): void {
+  if (dynamicCount === 0 && reexports.length === 0) return;
+  const event = Object.assign(
+    { type: "phase" as const },
+    {
+      type: "call_graph_facts" as const,
+      filePath,
+      durationMs: 0,
+      metadata: {
+        moduleType,
+        staticImports: imports.length - dynamicCount,
+        dynamicImports: dynamicCount,
+        reexports: reexports.length,
+        starReexports: reexports.filter((r) => r.names.length === 0).length,
+      },
+    },
+  );
+  logLatency(event);
 }
 
 export const importFactProvider: FactProvider = {
@@ -85,7 +220,7 @@ export const importFactProvider: FactProvider = {
     return isJstsFactFile(ctx.filePath);
   },
   async run(ctx, store) {
-    const content = store.getFileFact<string>(ctx.filePath, "file.content");
+    const content = store.getFileFact(ctx.filePath, "file.content");
     const setEmpty = (complete = false) => {
       store.setFileFact(ctx.filePath, "file.imports", []);
       store.setFileFact(ctx.filePath, "file.reexports", []);
@@ -101,103 +236,21 @@ export const importFactProvider: FactProvider = {
     }
 
     const parsed = await withFactTree(ctx.filePath, content, (root) => {
-      let hasEsm = false;
-      let hasCjs = false;
-      const importNodes: TsNode[] = [];
-      const reExportNodes: TsNode[] = [];
+      const statements = classifyTopLevelStatements(root);
+      const { dynamicImports, hasCjs } = collectDynamicImports(root);
+      const moduleType = resolveModuleType(statements.hasEsm, hasCjs);
 
-      for (const child of root.children ?? []) {
-        if (!child) continue;
-        if (child.type === "import_statement") {
-          hasEsm = true;
-          importNodes.push(child);
-        } else if (child.type === "export_statement") {
-          const isReExport = Boolean(firstChildOfType(child, "string"));
-          if (isReExport || firstChildOfType(child, "export_clause")) {
-            hasEsm = true;
-          }
-          if (isReExport) reExportNodes.push(child);
-        }
-      }
-
-      const dynamicRaw: Array<{ source: string; kind: "import" | "require" }> = [];
-      walk(root, (node) => {
-        if (node.type === "call_expression") {
-          const callee = node.children?.[0];
-          const args = firstChildOfType(node, "arguments");
-          const strArg = args ? firstChildOfType(args, "string") : undefined;
-          if (!strArg) return;
-          const source = stripQuotes(strArg.text);
-          if (callee?.type === "import") {
-            dynamicRaw.push({ source, kind: "import" });
-          } else if (callee?.type === "identifier" && callee.text === "require") {
-            dynamicRaw.push({ source, kind: "require" });
-            hasCjs = true;
-          }
-        } else if (node.type === "member_expression") {
-          const obj = node.children?.[0];
-          if (obj?.type === "identifier" && obj.text === "module") {
-            const prop = firstChildOfType(node, "property_identifier");
-            if (prop?.text === "exports") hasCjs = true;
-          }
-        }
-      });
-
-      const moduleType: "esm" | "cjs" | "unknown" =
-        hasEsm && !hasCjs
-          ? "esm"
-          : hasCjs && !hasEsm
-            ? "cjs"
-            : hasEsm || hasCjs
-              ? "esm"
-              : "unknown";
-
-      const imports: ImportEntry[] = [];
-      for (const node of importNodes) {
-        const entry = parseStaticImport(node, moduleType);
-        if (entry) imports.push(entry);
-      }
-      let dynamicCount = 0;
-      for (const d of dynamicRaw) {
-        if (d.kind === "import") {
-          imports.push({
-            source: d.source,
-            names: [],
-            isDynamic: true,
-            moduleType,
-          });
-        } else {
-          imports.push({ source: d.source, names: [], moduleType: "cjs" });
-        }
-        dynamicCount++;
-      }
+      const imports = buildImportEntries(statements.importNodes, dynamicImports, moduleType);
       store.setFileFact(ctx.filePath, "file.imports", imports);
 
       const reexports: ReExportEntry[] = [];
-      for (const node of reExportNodes) {
+      for (const node of statements.reExportNodes) {
         const r = parseReExport(node);
         if (r) reexports.push(r);
       }
       store.setFileFact(ctx.filePath, "file.reexports", reexports);
 
-      if (dynamicCount > 0 || reexports.length > 0) {
-        const event = Object.assign(
-          { type: "phase" as const },
-          {
-            type: "call_graph_facts" as const,
-            filePath: ctx.filePath,
-            durationMs: 0,
-            metadata: {
-              moduleType,
-              staticImports: imports.length - dynamicCount,
-              dynamicImports: dynamicCount,
-              reexports: reexports.length,
-              starReexports: reexports.filter((r) => r.names.length === 0).length,
-            },
-          },
-        );
-        logLatency(event);
-      }
+      logImportFacts(ctx.filePath, moduleType, imports, dynamicImports.length, reexports);
     });
     if (!parsed.parsed) setEmpty();
     else store.setFileFact(ctx.filePath, "file.importFactsCoverage", "complete");

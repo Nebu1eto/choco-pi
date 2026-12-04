@@ -1,6 +1,8 @@
 import { lstat, readFile } from "node:fs/promises";
-import path from "node:path";
 import { compile, obj, opt, unknown } from "@earendil-works/pi-schema";
+import { readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
+import { parseJsonValue, type JsonData } from "@choco-pi/shared/json";
+import { errorCode, errorMessage } from "@choco-pi/shared/value-guards";
 
 import { readAnthropicCompactionMode } from "../../packages/choco-pi-compaction/src/anthropic/mode.ts";
 import {
@@ -9,6 +11,11 @@ import {
   SidecarRefusedError,
   writeGlobalBackgroundSettings,
 } from "../../packages/choco-pi-compaction/src/background/settings.ts";
+import {
+  CODEX_SETTINGS_SECTION,
+  getCodexConversionConfigPath,
+} from "../../packages/choco-pi-codex/src/adapter/activation/config-store.ts";
+import { sectionSeedTarget } from "./section-seeds.ts";
 
 export type SidecarMigrationResult = {
   target: string;
@@ -24,17 +31,27 @@ const CodexCompactionSchema = obj(
 const isCodexCompaction = compile(CodexCompactionSchema).check;
 
 async function readCodexResponsesCompaction(agentDir: string): Promise<boolean> {
-  const target = path.join(agentDir, "choco-pi-codex.json");
+  const section = await readChocoPiSectionResult(agentDir, CODEX_SETTINGS_SECTION);
+  if (section.kind === "invalid") throw new Error(section.diagnostic);
+  if (section.kind === "ok") {
+    if (!isCodexCompaction(section.value)) {
+      throw new Error(
+        `${sectionSeedTarget(agentDir, CODEX_SETTINGS_SECTION)} is not a codex config object`,
+      );
+    }
+    return section.value.compaction?.responsesCompaction === true;
+  }
+  const target = getCodexConversionConfigPath(agentDir);
   let contents: string;
   try {
     contents = await readFile(target, "utf8");
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    if (errorCode(error) === "ENOENT") return false;
     throw error;
   }
-  let parsed: unknown;
+  let parsed: JsonData;
   try {
-    parsed = JSON.parse(contents);
+    parsed = parseJsonValue(contents);
   } catch (error) {
     throw new Error(`${target} does not contain valid JSON`, { cause: error });
   }
@@ -49,12 +66,12 @@ export async function migrateBackgroundCompactionSidecar(
   warnings: string[],
 ): Promise<SidecarMigrationResult> {
   const target = globalBackgroundSettingsPath(agentDir);
+  if (!(await sidecarPresent(target))) return { target, action: "absent" };
   let openaiServerSide: boolean;
   try {
     openaiServerSide = await readCodexResponsesCompaction(agentDir);
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    warnings.push(`${target} was not migrated: ${reason}`);
+    warnings.push(`${target} was not migrated: ${errorMessage(error)}`);
     return { target, action: "skipped" };
   }
   const anthropicServerSide = (await readAnthropicCompactionMode(agentDir)) === "server-side";
@@ -63,22 +80,25 @@ export async function migrateBackgroundCompactionSidecar(
     anthropicServerSide,
   });
   try {
-    await lstat(target);
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return { target, action: "absent" };
-    }
-    throw error;
-  }
-  try {
     const changed = await writeGlobalBackgroundSettings(agentDir, {
       lanes,
       onlyIfExists: true,
     });
-    return { target, action: changed ? "migrated" : "unchanged" };
+    const moved = !(await sidecarPresent(target));
+    return { target, action: changed || moved ? "migrated" : "unchanged" };
   } catch (error) {
     if (!(error instanceof SidecarRefusedError)) throw error;
     warnings.push(error.message);
     return { target, action: "skipped" };
+  }
+}
+
+async function sidecarPresent(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
   }
 }

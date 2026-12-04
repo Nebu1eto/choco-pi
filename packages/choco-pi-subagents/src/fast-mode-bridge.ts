@@ -122,7 +122,7 @@ export function createChildFastModeExtension(
       generation,
       initial: { requested: initial.requested, source: initial.source },
     });
-    factory?.(pi);
+    return factory?.(pi);
   };
 }
 

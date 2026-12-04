@@ -1,4 +1,4 @@
-import { type McpServer, RequestError } from "@agentclientprotocol/sdk";
+import { type McpServer, RequestError } from "@agentclientprotocol/sdk/unstable";
 import { type BoundaryValue, isNumber, isString } from "../boundary.ts";
 import { SessionStore } from "./session-store.ts";
 import {
@@ -54,7 +54,7 @@ export async function shutdownSession(session: PiAcpSession, graceMs?: number): 
 }
 
 export class SessionManager {
-  private sessions = new Map<string, PiAcpSession>();
+  private readonly sessions = new Map<string, PiAcpSession>();
   private readonly recency = new Map<string, true>();
   private readonly store = new SessionStore();
   private readonly sessionIdleMs: number;
@@ -195,7 +195,9 @@ export class SessionManager {
       conn,
       fileCommands,
       idleMs: this.sessionIdleMs,
-      onIdle: () => this.reapIdle(sessionId, session),
+      onIdle: () => {
+        this.reapIdle(sessionId, session);
+      },
     });
 
     this.sessions.set(sessionId, session);
@@ -227,7 +229,9 @@ export class SessionManager {
       conn: params.conn,
       fileCommands: params.fileCommands ?? [],
       idleMs: this.sessionIdleMs,
-      onIdle: () => this.reapIdle(sessionId, session),
+      onIdle: () => {
+        this.reapIdle(sessionId, session);
+      },
     });
 
     this.sessions.set(sessionId, session);

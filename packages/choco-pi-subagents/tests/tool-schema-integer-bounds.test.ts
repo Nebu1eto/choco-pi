@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { compile, num } from "@earendil-works/pi-schema";
 
 import subagentsExtension from "../src/index.ts";
 import { createNestedSubagentTools, type NestedAgentManager } from "../src/nested-tools.ts";
 import { isHostObject } from "../src/value-guards.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { loadExtensionHost } from "./fixtures/extension-host.ts";
+import { modellessHost } from "./sdk-fixture.ts";
 
 type RuntimeValue = {} | null | undefined;
-type LifecycleResult = RuntimeValue | Promise<RuntimeValue>;
-type LifecycleHandler = (...args: RuntimeValue[]) => LifecycleResult;
 
 const INTEGER_BOUND_KEYS = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"];
 const isNumber = compile(num()).check;
@@ -65,49 +62,26 @@ function assertProviderSafeIntegers(tools: Iterable<ToolDefinition>, expected: s
   assert.deepEqual(unsafe, []);
 }
 
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The fixture implements every ExtensionAPI member tool registration exercises.
-  return value as ExtensionAPI;
-}
-
-function asExtensionContext(value: RuntimeValue): ExtensionContext {
-  // SAFETY: The fixture supplies the session-binding reads session_start performs.
-  return value as ExtensionContext;
-}
-
-test("root tool schemas keep integer bounds within the safe integer range", async () => {
-  const handlers = new Map<string, LifecycleHandler>();
-  const tools = new Map<string, ToolDefinition>();
+test("root tool schemas keep integer bounds within the safe integer range", async (t) => {
   const noop = () => undefined;
-  const pi = asExtensionAPI({
-    events: { emit: noop, on: () => noop },
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
-    registerCommand: noop,
-    registerMessageRenderer: noop,
-    registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
-    appendEntry: noop,
-    sendMessage: noop,
+  const host = await loadExtensionHost(t, subagentsExtension, {
+    sessionId: "tool-schema-integer-bounds",
+    overrides: {
+      events: { emit: noop, on: () => noop },
+      appendEntry: noop,
+      sendMessage: noop,
+    },
   });
-  await subagentsExtension(pi);
-  const start = handlers.get("session_start");
-  assert.ok(start);
-  await start(
-    {},
-    asExtensionContext({
-      cwd: process.cwd(),
-      sessionManager: { getSessionId: () => "tool-schema-integer-bounds", getEntries: () => [] },
-    }),
-  );
+  await host.start();
   try {
-    assertProviderSafeIntegers(tools.values(), ["Agent", "subagent_limits", "workflow_run"]);
+    assertProviderSafeIntegers(host.tools(), ["Agent", "subagent_limits", "workflow_run"]);
   } finally {
-    const shutdown = handlers.get("session_shutdown");
-    assert.ok(shutdown);
-    await shutdown();
+    await host.shutdown();
   }
 });
 
-test("nested tool schemas keep integer bounds within the safe integer range", async () => {
+test("nested tool schemas keep integer bounds within the safe integer range", async (t) => {
+  const { pi } = await modellessHost(t);
   const manager: NestedAgentManager = {
     spawn: () => assert.fail("must not spawn"),
     spawnAndWait: () => assert.fail("must not spawn and wait"),
@@ -117,11 +91,11 @@ test("nested tool schemas keep integer bounds within the safe integer range", as
     getScheduledActiveCount: () => 0,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    resume: async () => undefined,
+    resume: () => promiseFrom(() => undefined),
   };
   const tools = await createNestedSubagentTools({
     manager,
-    pi: asExtensionAPI({}),
+    pi,
     parentAgentId: "parent",
     depth: 1,
     maxSubagentDepth: 3,

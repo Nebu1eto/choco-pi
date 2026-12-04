@@ -1,4 +1,11 @@
-import { getCachedWebSearchConfig, isConfigObject } from "./config-loader.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { arr, compile, oneOf, unknown } from "@earendil-works/pi-schema";
+import {
+  getCachedWebSearchConfig,
+  isConfigObject,
+  type ConfigObject,
+  type ConfigValue,
+} from "./config-loader.ts";
 import { isAbortError, isBooleanValue, isNumberValue, isStringValue } from "./value-guards.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -28,8 +35,8 @@ import { CredentialResolutionError } from "./credential-source.ts";
 import { isExaAvailable, searchWithExa } from "./exa.ts";
 import { isKagiAvailable, searchWithKagi } from "./kagi.ts";
 import { isOpenAISearchAvailable, searchWithOpenAI } from "./openai-search.ts";
-import type { SearchOptions, SearchResponse, SearchResult } from "./search-types.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import type { SearchOptions, SearchResponse } from "./search-types.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
 
 export const RESOLVED_SEARCH_PROVIDERS = searchProviderFamilies;
 export const SEARCH_PROVIDERS = searchProviderSelections;
@@ -106,9 +113,11 @@ export interface AttributedSearchResponse extends SearchResponse {
   attempts?: readonly SearchAttemptDiagnostic[];
 }
 
-const CONFIG_PATH = getWebSearchConfigPath();
+const CONFIG_LOCATION = getWebSearchConfigLocation();
 const ALL_SEARCH_PROVIDERS: ResolvedSearchProvider[] = [...RESOLVED_SEARCH_PROVIDERS];
 const VALID_ROUTING_KINDS = ["transient", "quota", "network", "invalid-response"] as const;
+const isNonEmptyList = compile(arr(unknown(), { minItems: 1 })).check;
+const isFallbackKindList = compile(arr(oneOf(VALID_ROUTING_KINDS), { minItems: 1 })).check;
 const MIN_ATTEMPT_TIMEOUT_MS = 1_000;
 const MAX_ATTEMPT_TIMEOUT_MS = 120_000;
 const MIN_TOTAL_TIMEOUT_MS = 5_000;
@@ -137,15 +146,48 @@ function isFallbackKind(value: string): value is RoutingFallbackKind {
   return VALID_ROUTING_KINDS.some((kind) => kind === value);
 }
 
+function conflictingConfiguration(detail: string): Error {
+  return new Error(`Conflicting search configuration in ${CONFIG_LOCATION}: ${detail}`);
+}
+
+function hasConfiguredValue(raw: ConfigObject, key: string): boolean {
+  return Object.hasOwn(raw, key) && raw[key] !== undefined;
+}
+
+function priorityRouting(raw: ConfigObject): SearchRoutingConfig | undefined {
+  const targets = normalizePriorityTargets(raw.priority, `priority in ${CONFIG_LOCATION}`);
+  if (targets.length === 0) return undefined;
+  return {
+    providers: targets.map((target) => target.family),
+    targets,
+    configuredPriority: true,
+  };
+}
+
+function configuredSearchRouting(
+  raw: ConfigObject,
+  searchProviderConfigured: boolean,
+): SearchRoutingConfig | undefined {
+  const hasPriority = hasConfiguredValue(raw, "priority");
+  const hasSearchRouting = hasConfiguredValue(raw, "searchRouting");
+  if (hasPriority && hasSearchRouting) {
+    throw conflictingConfiguration("use priority or searchRouting, not both");
+  }
+  if (hasPriority) return priorityRouting(raw);
+  if (!hasSearchRouting) return undefined;
+  if (searchProviderConfigured) {
+    throw conflictingConfiguration("use searchProvider/provider or searchRouting, not both");
+  }
+  return normalizeSearchRouting(raw.searchRouting);
+}
+
 function getSearchConfig(): SearchConfig {
   const raw = getCachedWebSearchConfig();
 
   const searchProviderConfigured =
     Object.hasOwn(raw, "searchProvider") || Object.hasOwn(raw, "provider");
   if (Object.hasOwn(raw, "searchProvider") && Object.hasOwn(raw, "provider")) {
-    throw new Error(
-      `Conflicting search configuration in ${CONFIG_PATH}: both searchProvider and provider are present`,
-    );
+    throw conflictingConfiguration("both searchProvider and provider are present");
   }
   const providerValue = raw.searchProvider ?? raw.provider;
   const config: SearchConfig = {
@@ -154,37 +196,17 @@ function getSearchConfig(): SearchConfig {
     allowBilledApiFallback:
       raw.allowBilledApiFallback === undefined
         ? false
-        : normalizeBoolean(raw.allowBilledApiFallback, `allowBilledApiFallback in ${CONFIG_PATH}`),
+        : normalizeBoolean(
+            raw.allowBilledApiFallback,
+            `allowBilledApiFallback in ${CONFIG_LOCATION}`,
+          ),
   };
-  const hasPriority = Object.hasOwn(raw, "priority") && raw.priority !== undefined;
-  const hasSearchRouting = Object.hasOwn(raw, "searchRouting") && raw.searchRouting !== undefined;
-  if (hasPriority && hasSearchRouting) {
-    throw new Error(
-      `Conflicting search configuration in ${CONFIG_PATH}: use priority or searchRouting, not both`,
-    );
-  }
-  if (hasPriority) {
-    const targets = normalizePriorityTargets(raw.priority, `priority in ${CONFIG_PATH}`);
-    if (targets.length > 0) {
-      config.searchRouting = {
-        providers: targets.map((target) => target.family),
-        targets,
-        configuredPriority: true,
-      };
-    }
-  }
-  if (hasSearchRouting) {
-    if (searchProviderConfigured) {
-      throw new Error(
-        `Conflicting search configuration in ${CONFIG_PATH}: use searchProvider/provider or searchRouting, not both`,
-      );
-    }
-    config.searchRouting = normalizeSearchRouting(raw.searchRouting);
-  }
+  const searchRouting = configuredSearchRouting(raw, searchProviderConfigured);
+  if (searchRouting) config.searchRouting = searchRouting;
   if (raw.attemptTimeoutMs !== undefined) {
     config.attemptTimeoutMs = normalizeTimeoutMs(
       raw.attemptTimeoutMs,
-      `attemptTimeoutMs in ${CONFIG_PATH}`,
+      `attemptTimeoutMs in ${CONFIG_LOCATION}`,
       MIN_ATTEMPT_TIMEOUT_MS,
       MAX_ATTEMPT_TIMEOUT_MS,
     );
@@ -192,7 +214,7 @@ function getSearchConfig(): SearchConfig {
   if (raw.totalTimeoutMs !== undefined) {
     config.totalTimeoutMs = normalizeTimeoutMs(
       raw.totalTimeoutMs,
-      `totalTimeoutMs in ${CONFIG_PATH}`,
+      `totalTimeoutMs in ${CONFIG_LOCATION}`,
       MIN_TOTAL_TIMEOUT_MS,
       MAX_TOTAL_TIMEOUT_MS,
     );
@@ -200,15 +222,15 @@ function getSearchConfig(): SearchConfig {
   return config;
 }
 
-function normalizeTimeoutMs<Value>(value: Value, label: string, min: number, max: number): number {
+function normalizeTimeoutMs(value: RuntimeValue, label: string, min: number, max: number): number {
   if (!isNumberValue(value) || !Number.isFinite(value) || value < min || value > max) {
     throw new Error(`${label} must be a number between ${min} and ${max}`);
   }
   return Math.floor(value);
 }
 
-export function normalizePriorityTargets<Value>(
-  value: Value,
+export function normalizePriorityTargets(
+  value: RuntimeValue,
   label = "priority",
 ): SearchRouteTarget[] {
   if (!Array.isArray(value)) {
@@ -232,62 +254,60 @@ export function normalizePriorityTargets<Value>(
   return targets;
 }
 
-function normalizeConfiguredSearchProvider<Value>(value: Value): SearchProviderSelection {
+function normalizeConfiguredSearchProvider(value: RuntimeValue): SearchProviderSelection {
   if (isStringValue(value)) {
     const normalized = value.trim().toLowerCase();
     if (!isSearchProvider(normalized)) {
-      throw new Error(`Invalid provider in ${CONFIG_PATH}: ${value}`);
+      throw new Error(`Invalid provider in ${CONFIG_LOCATION}: ${value}`);
     }
   }
-  return normalizeSearchProviderSelection(value, `provider in ${CONFIG_PATH}`);
+  return normalizeSearchProviderSelection(value, `provider in ${CONFIG_LOCATION}`);
 }
 
-function normalizeBoolean<Value>(value: Value, label: string): boolean {
+function normalizeBoolean(value: RuntimeValue, label: string): boolean {
   if (!isBooleanValue(value)) throw new Error(`${label} must be a boolean`);
   return value;
 }
 
-function normalizeSearchRouting<Value>(value: Value): SearchRoutingConfig {
-  if (!isConfigObject(value)) {
-    throw new Error(`searchRouting in ${CONFIG_PATH} must be an object`);
-  }
-  const raw = value;
-  if (!Array.isArray(raw.providers) || raw.providers.length === 0) {
-    throw new Error(`searchRouting.providers in ${CONFIG_PATH} must be a non-empty array`);
-  }
-  const hasTargetEntry = raw.providers.some(
-    (entry) =>
-      isStringValue(entry) &&
-      (entry.includes("/") || entry.trim().toLowerCase() === "openai-codex"),
+function namesRouteTarget(entry: RuntimeValue): boolean {
+  return (
+    isStringValue(entry) && (entry.includes("/") || entry.trim().toLowerCase() === "openai-codex")
   );
-  const targets = hasTargetEntry
-    ? normalizePriorityTargets(raw.providers, `searchRouting.providers in ${CONFIG_PATH}`)
+}
+
+function normalizeFallbackKinds(
+  value: RuntimeValue,
+): NonNullable<SearchRoutingConfig["fallbackOn"]> {
+  if (!isNonEmptyList(value)) {
+    throw new Error(`searchRouting.fallbackOn in ${CONFIG_LOCATION} must be a non-empty array`);
+  }
+  if (!isFallbackKindList(value)) {
+    throw new Error(
+      `searchRouting.fallbackOn in ${CONFIG_LOCATION} may only contain transient, quota, network, or invalid-response`,
+    );
+  }
+  return [...new Set(value)];
+}
+
+function normalizeSearchRouting(value: ConfigValue | undefined): SearchRoutingConfig {
+  if (!isConfigObject(value)) {
+    throw new Error(`searchRouting in ${CONFIG_LOCATION} must be an object`);
+  }
+  const configured = value.providers;
+  if (!isNonEmptyList(configured)) {
+    throw new Error(`searchRouting.providers in ${CONFIG_LOCATION} must be a non-empty array`);
+  }
+  const label = `searchRouting.providers in ${CONFIG_LOCATION}`;
+  const targets = configured.some(namesRouteTarget)
+    ? normalizePriorityTargets(configured, label)
     : undefined;
   const providers = targets
     ? targets.map((target) => target.family)
-    : normalizeProviderFamilyList(
-        raw.providers,
-        `searchRouting.providers in ${CONFIG_PATH}`,
-        isValidSearchProviderFamily,
-      );
-  if (raw.fallbackOn === undefined) {
-    const result: SearchRoutingConfig = { providers, configuredPriority: true };
-    if (targets) result.targets = targets;
-    return result;
-  }
-  if (!Array.isArray(raw.fallbackOn) || raw.fallbackOn.length === 0) {
-    throw new Error(`searchRouting.fallbackOn in ${CONFIG_PATH} must be a non-empty array`);
-  }
-  const fallbackOn: RoutingFallbackKind[] = [];
-  for (const kind of raw.fallbackOn) {
-    if (!isStringValue(kind) || !isFallbackKind(kind)) {
-      throw new Error(
-        `searchRouting.fallbackOn in ${CONFIG_PATH} may only contain transient, quota, network, or invalid-response`,
-      );
-    }
-    if (!fallbackOn.includes(kind)) fallbackOn.push(kind);
-  }
-  const result: SearchRoutingConfig = { providers, fallbackOn };
+    : normalizeProviderFamilyList(configured, label, isValidSearchProviderFamily);
+  const result: SearchRoutingConfig =
+    value.fallbackOn === undefined
+      ? { providers, configuredPriority: true }
+      : { providers, fallbackOn: normalizeFallbackKinds(value.fallbackOn) };
   if (targets) result.targets = targets;
   return result;
 }
@@ -318,15 +338,15 @@ export function getConfiguredSearchDeadlines(): SearchDeadlines {
   return { attemptDeadlineMs, totalDeadlineMs };
 }
 
-function normalizeResolvedProviderList<Value>(
-  value: Value,
+function normalizeResolvedProviderList(
+  value: RuntimeValue,
   label: string,
 ): ResolvedSearchProvider[] {
   return normalizeProviderFamilyList(value, label, isResolvedSearchProvider);
 }
 
-function normalizeProviderFamilyList<Value>(
-  value: Value,
+function normalizeProviderFamilyList(
+  value: RuntimeValue,
   label: string,
   isAccepted: (candidate: string) => boolean,
 ): ResolvedSearchProvider[] {
@@ -346,8 +366,8 @@ function normalizeProviderFamilyList<Value>(
   return providers;
 }
 
-export function normalizeSearchProviderSelection<Value>(
-  value: Value,
+export function normalizeSearchProviderSelection(
+  value: RuntimeValue,
   label = "provider",
 ): SearchProviderSelection {
   if (Array.isArray(value)) return normalizeResolvedProviderList(value, label);
@@ -414,26 +434,17 @@ function fromCoreResponse(response: CoreSearchResponse): AttributedSearchRespons
   return mapped;
 }
 
-async function searchWithCore(
-  query: string,
-  options: FullSearchOptions,
-  config: SearchConfig,
-  provider: SearchProviderSelection,
-): Promise<AttributedSearchResponse | undefined> {
-  const context = options.extensionContext;
-  if (!context || !resolveSearchScope(context)) return undefined;
-  let routing: SearchRouting | undefined;
-  if (
-    (!config.searchProviderConfigured || config.searchProvider === "auto") &&
-    config.searchRouting
-  ) {
-    routing = { providers: config.searchRouting.providers };
-    if (config.searchRouting.targets) routing.targets = config.searchRouting.targets;
-    if (config.searchRouting.fallbackOn) routing.fallbackOn = config.searchRouting.fallbackOn;
-    if (config.searchRouting.configuredPriority === true) routing.configuredPriority = true;
-  }
-  const request: SearchRequest = { query };
-  if (!(routing && provider === "auto")) request.provider = provider;
+function coreRouting(config: SearchConfig): SearchRouting | undefined {
+  if (config.searchProviderConfigured && config.searchProvider !== "auto") return undefined;
+  if (!config.searchRouting) return undefined;
+  const routing: SearchRouting = { providers: config.searchRouting.providers };
+  if (config.searchRouting.targets) routing.targets = config.searchRouting.targets;
+  if (config.searchRouting.fallbackOn) routing.fallbackOn = config.searchRouting.fallbackOn;
+  if (config.searchRouting.configuredPriority === true) routing.configuredPriority = true;
+  return routing;
+}
+
+function copyResultScopeOptions(request: SearchRequest, options: FullSearchOptions): void {
   if (options.numResults !== undefined) request.numResults = options.numResults;
   if (options.recencyFilter) request.recencyFilter = options.recencyFilter;
   if (options.recencyDays !== undefined) request.recencyDays = options.recencyDays;
@@ -443,12 +454,30 @@ async function searchWithCore(
   if (options.language) request.language = options.language;
   if (options.safesearch) request.safesearch = options.safesearch;
   if (options.offset !== undefined) request.offset = options.offset;
+}
+
+function copyProviderTuningOptions(request: SearchRequest, options: FullSearchOptions): void {
   if (options.exaSearchType) request.exaSearchType = options.exaSearchType;
   if (options.answerMode) request.answerMode = options.answerMode;
   if (options.responseLength) request.responseLength = options.responseLength;
   if (options.searchContextSize) request.searchContextSize = options.searchContextSize;
   if (options.requiredCapabilities) request.requiredCapabilities = options.requiredCapabilities;
   if (options.providerOptions) request.providerOptions = options.providerOptions;
+}
+
+async function searchWithCore(
+  query: string,
+  options: FullSearchOptions,
+  config: SearchConfig,
+  provider: SearchProviderSelection,
+): Promise<AttributedSearchResponse | undefined> {
+  const context = options.extensionContext;
+  if (!context || !resolveSearchScope(context)) return undefined;
+  const routing = coreRouting(config);
+  const request: SearchRequest = { query };
+  if (!(routing && provider === "auto")) request.provider = provider;
+  copyResultScopeOptions(request, options);
+  copyProviderTuningOptions(request, options);
   const attemptDeadlineMs = config.attemptTimeoutMs ?? DEFAULT_ATTEMPT_DEADLINE_MS;
   const totalDeadlineMs = Math.max(
     config.totalTimeoutMs ?? DEFAULT_TOTAL_DEADLINE_MS,
@@ -493,9 +522,58 @@ async function tryOpenAIInAuto(
 }
 
 function providerErrorStatus(message: string): number | undefined {
-  const match = message.match(/\b(?:error|status|http)\s+(\d{3})\b/i);
+  const match = /\b(?:error|status|http)\s+(\d{3})\b/i.exec(message);
   return match ? Number(match[1]) : undefined;
 }
+
+interface ProviderErrorEvidence {
+  cause: unknown;
+  lower: string;
+  status: number | undefined;
+}
+
+const PROVIDER_ERROR_RULES: ReadonlyArray<
+  readonly [(evidence: ProviderErrorEvidence) => boolean, SearchProviderErrorKind]
+> = [
+  [
+    ({ cause, lower }) =>
+      cause instanceof CredentialResolutionError ||
+      /(?:api )?key (?:not found|missing)|credential resolution/.test(lower),
+    "credential",
+  ],
+  [({ cause }) => isAbortError(cause), "aborted"],
+  [({ status }) => status === 401 || status === 403, "auth"],
+  [({ status }) => status === 400 || status === 422, "invalid-request"],
+  [({ status }) => status === 402 || status === 429, "quota"],
+  [
+    ({ status }) => status !== undefined && (status === 408 || status === 425 || status >= 500),
+    "transient",
+  ],
+  [({ lower }) => /rate limit|quota|too many requests/.test(lower), "quota"],
+  [({ lower }) => /unauthorized|forbidden|permission denied/.test(lower), "auth"],
+  [({ lower }) => /bad request|invalid request/.test(lower), "invalid-request"],
+  [
+    ({ lower }) =>
+      /invalid json|no parseable response|no parseable results|invalid response|returned empty response/.test(
+        lower,
+      ),
+    "invalid-response",
+  ],
+  [({ lower }) => /temporar|service unavailable|server error/.test(lower), "transient"],
+  [
+    ({ cause, lower }) =>
+      cause instanceof TypeError ||
+      /fetch failed|network|econnreset|econnrefused|enotfound|etimedout|timed out|socket/.test(
+        lower,
+      ),
+    "network",
+  ],
+  [
+    ({ lower }) =>
+      /invalid or missing|invalid config|failed to parse|must be an? |configuration/.test(lower),
+    "config",
+  ],
+];
 
 function classifyProviderError(
   provider: ResolvedSearchProvider,
@@ -503,40 +581,13 @@ function classifyProviderError(
 ): SearchProviderError {
   if (cause instanceof SearchProviderError) return cause;
   const message = errorMessage(cause);
-  const lower = message.toLowerCase();
-  const status = providerErrorStatus(message);
-  let kind: SearchProviderErrorKind = "unknown";
-  if (
-    cause instanceof CredentialResolutionError ||
-    /(?:api )?key (?:not found|missing)|credential resolution/.test(lower)
-  )
-    kind = "credential";
-  else if (isAbortError(cause)) kind = "aborted";
-  else if (status === 401 || status === 403) kind = "auth";
-  else if (status === 400 || status === 422) kind = "invalid-request";
-  else if (status === 402 || status === 429) kind = "quota";
-  else if (status !== undefined && (status === 408 || status === 425 || status >= 500))
-    kind = "transient";
-  else if (/rate limit|quota|too many requests/.test(lower)) kind = "quota";
-  else if (/unauthorized|forbidden|permission denied/.test(lower)) kind = "auth";
-  else if (/bad request|invalid request/.test(lower)) kind = "invalid-request";
-  else if (
-    /invalid json|no parseable response|no parseable results|invalid response|returned empty response/.test(
-      lower,
-    )
-  )
-    kind = "invalid-response";
-  else if (/temporar|service unavailable|server error/.test(lower)) kind = "transient";
-  else if (
-    cause instanceof TypeError ||
-    /fetch failed|network|econnreset|econnrefused|enotfound|etimedout|timed out|socket/.test(lower)
-  )
-    kind = "network";
-  else if (
-    /invalid or missing|invalid config|failed to parse|must be an? |configuration/.test(lower)
-  )
-    kind = "config";
-  return new SearchProviderError(provider, kind, message, status, cause);
+  const evidence: ProviderErrorEvidence = {
+    cause,
+    lower: message.toLowerCase(),
+    status: providerErrorStatus(message),
+  };
+  const kind = PROVIDER_ERROR_RULES.find(([matches]) => matches(evidence))?.[1] ?? "unknown";
+  return new SearchProviderError(provider, kind, message, evidence.status, cause);
 }
 
 async function searchWithResolvedProvider(
@@ -588,76 +639,87 @@ function providerLabel(provider: ResolvedSearchProvider): string {
   }
 }
 
+interface ProviderSearchOutcomes {
+  successes: ProviderSearchResponse[];
+  failures: ProviderSearchFailure[];
+}
+
+async function availableProviders(options: FullSearchOptions): Promise<ResolvedSearchProvider[]> {
+  const availability = await Promise.all(
+    ALL_SEARCH_PROVIDERS.map(async (provider) => ({
+      provider,
+      available: await isResolvedProviderAvailable(provider, options),
+    })),
+  );
+  return availability.filter((entry) => entry.available).map((entry) => entry.provider);
+}
+
+async function searchEachProvider(
+  providers: ResolvedSearchProvider[],
+  query: string,
+  options: FullSearchOptions,
+): Promise<ProviderSearchOutcomes> {
+  const settled = await Promise.allSettled(
+    providers.map((provider) => searchWithResolvedProvider(provider, query, options)),
+  );
+  if (options.signal?.aborted) throw new Error("Aborted");
+  const outcomes: ProviderSearchOutcomes = { successes: [], failures: [] };
+  for (const [index, outcome] of settled.entries()) {
+    const provider = providers[index];
+    if (!provider) continue;
+    if (outcome.status === "fulfilled") outcomes.successes.push(outcome.value);
+    else outcomes.failures.push({ provider, error: errorMessage(outcome.reason) });
+  }
+  return outcomes;
+}
+
+function uniqueByUrl<Item extends { url: string }>(items: Item[]): Item[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (seen.has(item.url)) return false;
+    seen.add(item.url);
+    return true;
+  });
+}
+
+function combinedProviderAnswer(outcomes: ProviderSearchOutcomes): string {
+  const sections = outcomes.successes.map(
+    (response) =>
+      `## ${providerLabel(response.provider)}\n\n${response.answer || "(No answer text returned.)"}`,
+  );
+  if (outcomes.failures.length > 0) {
+    const errors = outcomes.failures
+      .map(({ provider, error }) => `- **${providerLabel(provider)}:** ${error}`)
+      .join("\n");
+    sections.push(`## Provider errors\n\n${errors}`);
+  }
+  return sections.join("\n\n");
+}
+
 async function searchWithProviders(
   query: string,
   options: FullSearchOptions,
   selectedProviders?: ResolvedSearchProvider[],
 ): Promise<AttributedSearchResponse> {
-  const providers =
-    selectedProviders ??
-    (
-      await Promise.all(
-        ALL_SEARCH_PROVIDERS.map(async (provider) => ({
-          provider,
-          available: await isResolvedProviderAvailable(provider, options),
-        })),
-      )
-    )
-      .filter((entry) => entry.available)
-      .map((entry) => entry.provider);
+  const providers = selectedProviders ?? (await availableProviders(options));
   if (providers.length === 0)
     throw new Error('No configured search provider available for provider "all".');
 
-  const settled = await Promise.allSettled(
-    providers.map((provider) => searchWithResolvedProvider(provider, query, options)),
-  );
-  if (options.signal?.aborted) throw new Error("Aborted");
-  const successes: ProviderSearchResponse[] = [];
-  const failures: ProviderSearchFailure[] = [];
-  for (let index = 0; index < settled.length; index++) {
-    const outcome = settled[index];
-    const provider = providers[index];
-    if (!outcome || !provider) continue;
-    if (outcome.status === "fulfilled") successes.push(outcome.value);
-    else failures.push({ provider, error: errorMessage(outcome.reason) });
-  }
+  const outcomes = await searchEachProvider(providers, query, options);
+  const { successes, failures } = outcomes;
   if (successes.length === 0) {
     const label = selectedProviders ? "Selected-provider" : "All-provider";
-    throw new Error(
-      `${label} search failed:\n  - ${failures.map(({ provider, error }) => `${providerLabel(provider)}: ${error}`).join("\n  - ")}`,
-    );
+    const details = failures
+      .map(({ provider, error }) => `${providerLabel(provider)}: ${error}`)
+      .join("\n  - ");
+    throw new Error(`${label} search failed:\n  - ${details}`);
   }
 
-  const results: SearchResult[] = [];
-  const seenResultUrls = new Set<string>();
-  const inlineContent: NonNullable<SearchResponse["inlineContent"]> = [];
-  const seenInlineUrls = new Set<string>();
-  for (const response of successes) {
-    for (const result of response.results) {
-      if (!seenResultUrls.has(result.url)) {
-        seenResultUrls.add(result.url);
-        results.push(result);
-      }
-    }
-    for (const content of response.inlineContent ?? []) {
-      if (!seenInlineUrls.has(content.url)) {
-        seenInlineUrls.add(content.url);
-        inlineContent.push(content);
-      }
-    }
-  }
-  const answerSections = successes.map(
-    (response) =>
-      `## ${providerLabel(response.provider)}\n\n${response.answer || "(No answer text returned.)"}`,
-  );
-  if (failures.length > 0)
-    answerSections.push(
-      `## Provider errors\n\n${failures.map(({ provider, error }) => `- **${providerLabel(provider)}:** ${error}`).join("\n")}`,
-    );
+  const inlineContent = uniqueByUrl(successes.flatMap((response) => response.inlineContent ?? []));
   const response: AttributedSearchResponse = {
     provider: "all",
-    answer: answerSections.join("\n\n"),
-    results,
+    answer: combinedProviderAnswer(outcomes),
+    results: uniqueByUrl(successes.flatMap((success) => success.results)),
     providerResponses: successes,
   };
   if (failures.length > 0) response.providerErrors = failures;
@@ -698,6 +760,57 @@ async function searchWithConfiguredRouting(
   throw new Error(`Configured search routing exhausted:\n  - ${diagnostics.join("\n  - ")}`);
 }
 
+async function tryExaInAuto(
+  query: string,
+  options: FullSearchOptions,
+  fallbackErrors: string[],
+): Promise<AttributedSearchResponse | null> {
+  if (!isExaAvailable()) return null;
+  try {
+    const result = await searchWithExa(query, options);
+    return result ? { ...result, provider: "exa" } : null;
+  } catch (cause) {
+    if (cause instanceof CredentialResolutionError || isAbortError(cause)) throw cause;
+    fallbackErrors.push(`Exa: ${errorMessage(cause)}`);
+    return null;
+  }
+}
+
+async function tryKagiInAuto(
+  query: string,
+  options: FullSearchOptions,
+  fallbackErrors: string[],
+): Promise<AttributedSearchResponse | null> {
+  if (!isKagiAvailable()) return null;
+  try {
+    return { ...(await searchWithKagi(query, options)), provider: "kagi" };
+  } catch (cause) {
+    if (isAbortError(cause)) throw cause;
+    fallbackErrors.push(`Kagi: ${errorMessage(cause)}`);
+    return null;
+  }
+}
+
+async function searchWithAutoFallbacks(
+  query: string,
+  options: FullSearchOptions,
+): Promise<AttributedSearchResponse> {
+  const fallbackErrors: string[] = [];
+  const attempts = [tryOpenAIInAuto, tryExaInAuto, tryKagiInAuto];
+  for (const attempt of attempts) {
+    const result = await attempt(query, options, fallbackErrors);
+    if (result) return result;
+  }
+  if (fallbackErrors.length > 0)
+    throw new Error(`Auto provider search failed:\n  - ${fallbackErrors.join("\n  - ")}`);
+  throw new Error(
+    "No search provider available. Either:\n" +
+      "  1. Use /login to sign in with a Codex subscription for OpenAI web search\n" +
+      `  2. Set openaiApiKey, exaApiKey, or kagiApiKey in ${CONFIG_LOCATION}\n` +
+      "  3. Set OPENAI_API_KEY, EXA_API_KEY, or KAGI_API_KEY env vars",
+  );
+}
+
 export async function search(
   query: string,
   options: FullSearchOptions = {},
@@ -715,33 +828,5 @@ export async function search(
   if (provider !== "auto") return searchWithResolvedProvider(provider, query, options);
   if (!config.searchProviderConfigured && config.searchRouting)
     return searchWithConfiguredRouting(query, options, config.searchRouting);
-
-  const fallbackErrors: string[] = [];
-  const openAIResult = await tryOpenAIInAuto(query, options, fallbackErrors);
-  if (openAIResult) return openAIResult;
-  if (isExaAvailable()) {
-    try {
-      const result = await searchWithExa(query, options);
-      if (result) return { ...result, provider: "exa" };
-    } catch (err) {
-      if (err instanceof CredentialResolutionError || isAbortError(err)) throw err;
-      fallbackErrors.push(`Exa: ${errorMessage(err)}`);
-    }
-  }
-  if (isKagiAvailable()) {
-    try {
-      return { ...(await searchWithKagi(query, options)), provider: "kagi" };
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      fallbackErrors.push(`Kagi: ${errorMessage(err)}`);
-    }
-  }
-  if (fallbackErrors.length > 0)
-    throw new Error(`Auto provider search failed:\n  - ${fallbackErrors.join("\n  - ")}`);
-  throw new Error(
-    "No search provider available. Either:\n" +
-      "  1. Use /login to sign in with a Codex subscription for OpenAI web search\n" +
-      `  2. Set openaiApiKey, exaApiKey, or kagiApiKey in ${CONFIG_PATH}\n` +
-      "  3. Set OPENAI_API_KEY, EXA_API_KEY, or KAGI_API_KEY env vars",
-  );
+  return searchWithAutoFallbacks(query, options);
 }

@@ -78,6 +78,28 @@ function formatStatus(ctx: ExtensionContext, windows: WindowStatus[]): string {
   return parts.join(" ");
 }
 
+function renderSnapshot(
+  ctx: ExtensionContext,
+  snapshot: SyntheticQuotasSnapshotPayload | undefined,
+): void {
+  if (!ctx.hasUI) return;
+  if (!snapshot) {
+    ctx.ui.setStatus(EXTENSION_ID, ctx.ui.theme.fg("dim", "loading usage..."));
+    return;
+  }
+  const windows = parseSnapshot(snapshot.quotas);
+  if (windows.length === 0) {
+    ctx.ui.setStatus(EXTENSION_ID, undefined);
+    return;
+  }
+  ctx.ui.setStatus(EXTENSION_ID, formatStatus(ctx, windows));
+}
+
+function clearStatus(ctx: ExtensionContext): void {
+  if (!ctx.hasUI) return;
+  ctx.ui.setStatus(EXTENSION_ID, undefined);
+}
+
 export async function activateUsageStatus(
   pi: ExtensionAPI,
   dependencies: UsageStatusDependencies = DEFAULT_DEPENDENCIES,
@@ -100,30 +122,6 @@ export async function activateUsageStatus(
     return activeGeneration === capturedGeneration;
   }
 
-  function renderSnapshot(
-    ctx: ExtensionContext,
-    snapshot: SyntheticQuotasSnapshotPayload | undefined,
-  ): void {
-    if (!ctx.hasUI) return;
-    if (!snapshot) {
-      ctx.ui.setStatus(EXTENSION_ID, ctx.ui.theme.fg("dim", "loading usage..."));
-      return;
-    }
-
-    const windows = parseSnapshot(snapshot.quotas);
-    if (windows.length === 0) {
-      ctx.ui.setStatus(EXTENSION_ID, undefined);
-      return;
-    }
-
-    ctx.ui.setStatus(EXTENSION_ID, formatStatus(ctx, windows));
-  }
-
-  function clearStatus(ctx: ExtensionContext): void {
-    if (!ctx.hasUI) return;
-    ctx.ui.setStatus(EXTENSION_ID, undefined);
-  }
-
   function renderFromStoreOrRefresh(ctx: ExtensionContext, capturedGeneration: number): void {
     if (!isCurrent(capturedGeneration)) return;
     if (!enabled || ctx.model?.provider !== "synthetic") {
@@ -144,6 +142,10 @@ export async function activateUsageStatus(
     });
   }
 
+  function refreshActive(ctx: ExtensionContext): void {
+    if (activeGeneration !== undefined) renderFromStoreOrRefresh(ctx, activeGeneration);
+  }
+
   pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
     if (!isSyntheticConfigUpdatedPayload(data)) return;
     enabled = data.config.usageStatus;
@@ -155,15 +157,15 @@ export async function activateUsageStatus(
   });
 
   pi.on("model_select", (_event, ctx) => {
-    if (activeGeneration !== undefined) renderFromStoreOrRefresh(ctx, activeGeneration);
+    refreshActive(ctx);
   });
 
   pi.on("agent_end", (_event, ctx) => {
-    if (activeGeneration !== undefined) renderFromStoreOrRefresh(ctx, activeGeneration);
+    refreshActive(ctx);
   });
 
   pi.on("turn_end", (_event, ctx) => {
-    if (activeGeneration !== undefined) renderFromStoreOrRefresh(ctx, activeGeneration);
+    refreshActive(ctx);
   });
 
   pi.on("session_before_switch", (_event, ctx) => {

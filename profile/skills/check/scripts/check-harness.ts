@@ -1,7 +1,14 @@
 #!/usr/bin/env node
 import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
+import {
   isNumber,
-  isObject,
+  isRuntimeArray,
+  isRuntimeRecord,
   isString,
   type RuntimeValue,
 } from "../../../extensions/lib/runtime-values.ts";
@@ -26,6 +33,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { chocoPiSectionLocation, readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 
 export type Capability = "tui" | "subagents" | "resources" | "lsp";
@@ -34,7 +42,6 @@ type CheckStatus = "pass" | "warn" | "fail";
 
 type Check = { id: string; status: CheckStatus; detail: string };
 type Settings = { packages?: unknown; tuiMode?: unknown; extensions?: unknown };
-type SubagentsSettings = { disableDefaultAgents?: unknown; fallbackSubagent?: unknown };
 
 export const DISABLED_BUILTIN_EXTENSIONS = ["codemode", "tool-search"] as const;
 
@@ -97,10 +104,6 @@ function isCapability(value: string): value is Capability {
   return capabilityNames.has(value);
 }
 
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
-
 async function defaultExists(target: string): Promise<boolean> {
   try {
     await access(target);
@@ -123,7 +126,7 @@ async function defaultRun(
     });
     return { status: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error: unknown) {
-    const value = isRecord(error) ? error : {};
+    const value = isRuntimeRecord(error) ? error : {};
     return {
       status: isNumber(value.code) ? value.code : 1,
       stdout: isString(value.stdout) ? value.stdout : "",
@@ -148,10 +151,11 @@ function atLeast(actual: string, expected: string): boolean {
   return true;
 }
 
-function hasPiEntryPoint(manifest: Record<string, RuntimeValue>): boolean {
-  if (!isRecord(manifest.pi)) return false;
-  return Object.values(manifest.pi).some(
-    (value) => Array.isArray(value) && value.some((entry) => isString(entry) && entry.length > 0),
+function hasPiEntryPoint(manifest: JsonObject): boolean {
+  const entryPoints = jsonObjectOf(manifest.pi);
+  if (!entryPoints) return false;
+  return Object.values(entryPoints).some(
+    (value) => isRuntimeArray(value) && value.some((entry) => isString(entry) && entry.length > 0),
   );
 }
 
@@ -175,392 +179,560 @@ export function parseCliArgs(
   return { mode: "automatic", requiredCapabilities: required };
 }
 
-export async function checkHarness(options: HarnessOptions): Promise<HarnessReport> {
+type AddCheck = (id: string, rawStatus: CheckStatus, detail: string) => void;
+
+type HarnessContext = {
+  options: HarnessOptions;
+  configRoot: string;
+  checkoutRoot: string;
+  agentDir: string;
+  env: Readonly<Record<string, string | undefined>>;
+  readText: (target: string) => Promise<string>;
+  exists: (target: string) => Promise<boolean>;
+  run: RunCommand;
+  add: AddCheck;
+};
+
+type PrimaryRuntime = {
+  id: "active-host" | "imported-sdk";
+  runtime: RuntimeVersionObservation;
+};
+
+type LoadedSettings = {
+  settings: Settings;
+  fromProject: boolean;
+  settingsPath: string;
+  projectSettingsPath: string;
+};
+
+const EXTENSION_ISSUES_NOTE =
+  "Pi does not expose extension load warnings to extensions; check [Extension issues] at startup";
+
+const REQUIRED_RESOURCES = [
+  "../tsconfig.json",
+  "../package.json",
+  "../pnpm-lock.yaml",
+  "../pnpm-workspace.yaml",
+  "../scripts/install-profile.ts",
+  "SYSTEM.md",
+  "choco-pi-codex.json",
+  "zentui.json",
+  "extensions/apex-provider.ts",
+  "extensions/apex-provider.json",
+  "extensions/command-filter.ts",
+  "extensions/context-status.ts",
+  "extensions/runtime-model-prompt.ts",
+  "extensions/runtime-writing-prompt.ts",
+  "extensions/model-context-cap.ts",
+  "extensions/review.json",
+  "extensions/review/index.ts",
+  "extensions/model-controls.ts",
+  "extensions/session-aliases.ts",
+  "extensions/session-bridge.ts",
+  "extensions/tool-search.ts",
+  "extensions/file-checkpoints.ts",
+  "extensions/exec-session-guidance.ts",
+  "extensions/harness-check.ts",
+  "extensions/lib/pi-runtime-identity.ts",
+  "extensions/provider-usage.ts",
+  "extensions/verdict-block-render.ts",
+  "review-policy.md",
+  "writing-policy.md",
+  "subagents.json",
+  "model-guidance.md",
+  "agents/general.md",
+  "agents/planner.md",
+  "agents/implementer.md",
+  "agents/reviewer.md",
+  "agents/verifier.md",
+  "agents/handoff.md",
+  "skills/check/SKILL.md",
+  "skills/effective-writing/SKILL.md",
+  "skills/task-core/SKILL.md",
+  "skills/task-inline/SKILL.md",
+  "skills/task/SKILL.md",
+  "skills/commit/SKILL.md",
+  "skills/review/SKILL.md",
+  "skills/verify/SKILL.md",
+  "skills/check/scripts/check-harness.ts",
+  "scripts/checkout-mutation-lease.ts",
+  "prompts/check.md",
+  "prompts/task-inline.md",
+  "prompts/task.md",
+  "prompts/commit.md",
+  "prompts/review.md",
+];
+
+const CORE_RESOURCES = new Set([
+  "SYSTEM.md",
+  "writing-policy.md",
+  "skills/check/SKILL.md",
+  "skills/check/scripts/check-harness.ts",
+  "skills/task-core/SKILL.md",
+  "scripts/checkout-mutation-lease.ts",
+]);
+
+const SUBAGENT_ROLES = ["general", "planner", "implementer", "reviewer", "verifier", "handoff"];
+
+function isMissingFileError(error: RuntimeValue): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function nonEmptyFindings(values: readonly (string | null)[]): string[] {
+  return values.filter((value): value is string => value !== null);
+}
+
+function effectiveStatus(
+  id: string,
+  rawStatus: CheckStatus,
+  options: HarnessOptions,
+  required: ReadonlySet<Capability>,
+): CheckStatus {
+  if (rawStatus !== "fail" || options.mode !== "automatic") return rawStatus;
+  const capability = capabilityForCheck(id);
+  return capability && !required.has(capability) ? "warn" : rawStatus;
+}
+
+function overallStatus(checks: readonly Check[]): CheckStatus {
+  if (checks.some((check) => check.status === "fail")) return "fail";
+  if (checks.some((check) => check.status === "warn")) return "warn";
+  return "pass";
+}
+
+function createHarnessContext(
+  options: HarnessOptions,
+  required: ReadonlySet<Capability>,
+  checks: Check[],
+): HarnessContext {
   const configRoot = options.configRoot ?? defaultConfigRoot;
-  const checkoutRoot = path.dirname(configRoot);
-  const readText = options.readText ?? ((target: string) => readFile(target, "utf8"));
-  const exists = options.pathExists ?? defaultExists;
-  const run = options.runCommand ?? defaultRun;
-  const required = new Set(options.requiredCapabilities ?? []);
-  const checks: Check[] = [];
-  const add = (id: string, rawStatus: CheckStatus, detail: string): void => {
-    const capability = capabilityForCheck(id);
-    const status =
-      rawStatus === "fail" &&
-      options.mode === "automatic" &&
-      capability &&
-      !required.has(capability)
-        ? "warn"
-        : rawStatus;
-    checks.push({ id, status, detail });
-  };
-
-  const nodeVersion = options.nodeVersion ?? process.version;
   const env = options.env ?? process.env;
-  add("node", atLeast(nodeVersion, "24.0.0") ? "pass" : "fail", `${nodeVersion}; required >=24`);
+  return {
+    options,
+    configRoot,
+    checkoutRoot: path.dirname(configRoot),
+    agentDir: options.agentDir ?? piAgentDir(env, options.homeDir ?? homedir()),
+    env,
+    readText: options.readText ?? ((target: string) => readFile(target, "utf8")),
+    exists: options.pathExists ?? defaultExists,
+    run: options.runCommand ?? defaultRun,
+    add: (id, rawStatus, detail) => {
+      checks.push({ id, status: effectiveStatus(id, rawStatus, options, required), detail });
+    },
+  };
+}
 
-  const importedRuntime = await (options.readImportedRuntime ?? readImportedSdkVersion)();
-  const primaryRuntime = options.runtimeIdentity ?? importedRuntime;
-  const primaryId = options.runtimeIdentity ? "active-host" : "imported-sdk";
-  const primaryProvenanceValid = options.runtimeIdentity
-    ? primaryRuntime.source === "active-host" && primaryRuntime.authoritative
-    : primaryRuntime.source === "imported-sdk" && primaryRuntime.authoritative;
-  if (!primaryProvenanceValid) {
+function checkNode(context: HarnessContext): void {
+  const nodeVersion = context.options.nodeVersion ?? process.version;
+  context.add(
+    "node",
+    atLeast(nodeVersion, "24.0.0") ? "pass" : "fail",
+    `${nodeVersion}; required >=24`,
+  );
+}
+
+function addRuntimeVersionCheck(
+  add: AddCheck,
+  id: string,
+  runtime: RuntimeVersionObservation,
+  unavailableDetail: string,
+): void {
+  if (!runtime.version) {
+    add(id, "fail", runtime.error ?? unavailableDetail);
+    return;
+  }
+  const location = runtime.path ? `; ${runtime.path}` : "";
+  add(
+    id,
+    isSupportedPiVersion(runtime.version) ? "pass" : "fail",
+    `Pi ${runtime.version}; required ${PI_SDK_REQUIREMENT}${location}`,
+  );
+}
+
+function checkPrimaryRuntime(add: AddCheck, primary: PrimaryRuntime): void {
+  const { id, runtime } = primary;
+  if (runtime.source !== id || !runtime.authoritative) {
+    const authority = runtime.authoritative ? "authoritative" : "non-authoritative";
     add(
-      primaryId,
+      id,
       "fail",
-      `invalid primary runtime provenance: received ${primaryRuntime.source} (${primaryRuntime.authoritative ? "authoritative" : "non-authoritative"}); expected authoritative ${primaryId} evidence`,
+      `invalid primary runtime provenance: received ${runtime.source} (${authority}); expected authoritative ${id} evidence`,
     );
-  } else if (!primaryRuntime.version) {
-    add(primaryId, "fail", primaryRuntime.error ?? `${primaryId} version is unavailable`);
-  } else {
-    add(
-      primaryId,
-      isSupportedPiVersion(primaryRuntime.version) ? "pass" : "fail",
-      `Pi ${primaryRuntime.version}; required ${PI_SDK_REQUIREMENT}${primaryRuntime.path ? `; ${primaryRuntime.path}` : ""}`,
-    );
+    return;
   }
-  if (primaryRuntime.source !== "imported-sdk") {
-    if (importedRuntime.source !== "imported-sdk" || !importedRuntime.authoritative) {
-      add("imported-sdk", "fail", "invalid imported SDK provenance");
-    } else if (!importedRuntime.version) {
-      add("imported-sdk", "fail", importedRuntime.error ?? "imported SDK version is unavailable");
-    } else {
-      add(
-        "imported-sdk",
-        isSupportedPiVersion(importedRuntime.version) ? "pass" : "fail",
-        `Pi ${importedRuntime.version}; required ${PI_SDK_REQUIREMENT}${importedRuntime.path ? `; ${importedRuntime.path}` : ""}`,
-      );
-    }
-  }
-  if (options.mode === "full") {
-    const chocoLauncher = env.CHOCO_PI_LAUNCHER || undefined;
-    if (chocoLauncher === undefined && standaloneHome(env) !== undefined) {
-      add(
-        "launcher",
-        "warn",
-        `standalone mode without CHOCO_PI_LAUNCHER; start Pi through the choco-pi launcher; not used for ${primaryId} validation`,
-      );
-    } else {
-      const launcher = await probeLauncherVersion({
-        runCommand: run,
-        signal: options.signal,
-        executable: chocoLauncher ?? "pi",
-      });
-      const subject = chocoLauncher ? `choco-pi launcher ${chocoLauncher}` : "direct PATH";
-      const launcherDetail = launcher.version
-        ? `${subject} resolves Pi ${launcher.version}; not used for ${primaryId} validation`
-        : `${subject}: ${launcher.error ?? "unavailable"}; not used for ${primaryId} validation`;
-      add(
-        "launcher",
-        launcher.version === primaryRuntime.version ? "pass" : "warn",
-        launcherDetail,
-      );
-    }
-  }
+  addRuntimeVersionCheck(add, id, runtime, `${id} version is unavailable`);
+}
 
-  let settings: Settings | undefined;
-  const projectSettingsPath = path.join(checkoutRoot, ".pi", "settings.json");
-  const agentDir = options.agentDir ?? piAgentDir(env, options.homeDir ?? homedir());
-  let fromProject = true;
-  let settingsPath = projectSettingsPath;
-  try {
-    let text: string;
-    try {
-      text = await readText(projectSettingsPath);
-    } catch (error: unknown) {
-      const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
-      if (!missing) throw error;
-      fromProject = false;
-      settingsPath = path.join(agentDir, "settings.json");
-      text = await readText(settingsPath);
-    }
-    const parsed: unknown = JSON.parse(text);
-    if (!isRecord(parsed)) throw new Error("settings.json must contain an object");
-    settings = parsed;
+function checkImportedSdk(add: AddCheck, importedRuntime: RuntimeVersionObservation): void {
+  if (importedRuntime.source !== "imported-sdk" || !importedRuntime.authoritative) {
+    add("imported-sdk", "fail", "invalid imported SDK provenance");
+    return;
+  }
+  addRuntimeVersionCheck(
+    add,
+    "imported-sdk",
+    importedRuntime,
+    "imported SDK version is unavailable",
+  );
+}
+
+async function checkRuntimes(context: HarnessContext): Promise<PrimaryRuntime> {
+  const { options, add } = context;
+  const importedRuntime = await (options.readImportedRuntime ?? readImportedSdkVersion)();
+  const primary: PrimaryRuntime = options.runtimeIdentity
+    ? { id: "active-host", runtime: options.runtimeIdentity }
+    : { id: "imported-sdk", runtime: importedRuntime };
+  checkPrimaryRuntime(add, primary);
+  if (primary.runtime.source !== "imported-sdk") checkImportedSdk(add, importedRuntime);
+  return primary;
+}
+
+async function checkLauncher(context: HarnessContext, primary: PrimaryRuntime): Promise<void> {
+  const { env, add } = context;
+  const chocoLauncher = env.CHOCO_PI_LAUNCHER === "" ? undefined : env.CHOCO_PI_LAUNCHER;
+  const disclaimer = `not used for ${primary.id} validation`;
+  if (chocoLauncher === undefined && standaloneHome(env) !== undefined) {
     add(
+      "launcher",
+      "warn",
+      `standalone mode without CHOCO_PI_LAUNCHER; start Pi through the choco-pi launcher; ${disclaimer}`,
+    );
+    return;
+  }
+  const launcher = await probeLauncherVersion({
+    runCommand: context.run,
+    signal: context.options.signal,
+    executable: chocoLauncher ?? "pi",
+  });
+  const subject = chocoLauncher ? `choco-pi launcher ${chocoLauncher}` : "direct PATH";
+  const detail = launcher.version
+    ? `${subject} resolves Pi ${launcher.version}; ${disclaimer}`
+    : `${subject}: ${launcher.error ?? "unavailable"}; ${disclaimer}`;
+  add("launcher", launcher.version === primary.runtime.version ? "pass" : "warn", detail);
+}
+
+async function readSettingsSource(
+  context: HarnessContext,
+  projectSettingsPath: string,
+): Promise<{ text: string; fromProject: boolean; settingsPath: string }> {
+  try {
+    const text = await context.readText(projectSettingsPath);
+    return { text, fromProject: true, settingsPath: projectSettingsPath };
+  } catch (error: unknown) {
+    if (!isMissingFileError(error)) throw error;
+    const settingsPath = path.join(context.agentDir, "settings.json");
+    const text = await context.readText(settingsPath);
+    return { text, fromProject: false, settingsPath };
+  }
+}
+
+async function loadSettings(context: HarnessContext): Promise<LoadedSettings | undefined> {
+  const projectSettingsPath = path.join(context.checkoutRoot, ".pi", "settings.json");
+  try {
+    const { text, fromProject, settingsPath } = await readSettingsSource(
+      context,
+      projectSettingsPath,
+    );
+    const parsed = jsonObjectOf(parseJsonValue(text));
+    if (!parsed) throw new Error("settings.json must contain an object");
+    context.add(
       "settings",
       "pass",
       fromProject ? settingsPath : `${settingsPath} (no ${projectSettingsPath})`,
     );
+    return { settings: parsed, fromProject, settingsPath, projectSettingsPath };
   } catch (error: unknown) {
-    add("settings", "fail", error instanceof Error ? error.message : String(error));
+    context.add("settings", "fail", error instanceof Error ? error.message : String(error));
+    return undefined;
   }
-  const settingsLabel = fromProject ? "project" : "agent";
+}
 
-  if (settings) {
-    add(
-      "tui-mode",
-      settings.tuiMode === "fullscreen" ? "pass" : "fail",
-      settings.tuiMode === "fullscreen"
-        ? "fullscreen application-owned scrolling enabled"
-        : "expected tuiMode=fullscreen for stable multiplexed-terminal scrolling",
-    );
-    if (!Array.isArray(settings.packages))
-      add("packages", "fail", "settings.packages must be an array");
-    else {
-      const bundledRoot = path.join(checkoutRoot, "packages");
-      const bundledDir = (spec: RuntimeValue): string | undefined => {
-        if (!isString(spec)) return undefined;
-        if (/^\.\.\/packages\/[^/]+$/.test(spec))
-          return path.resolve(path.dirname(projectSettingsPath), spec);
-        if (!fromProject && path.isAbsolute(spec) && path.dirname(spec) === bundledRoot)
-          return spec;
-        return undefined;
-      };
-      const specs = fromProject
-        ? settings.packages
-        : settings.packages.filter((spec) => bundledDir(spec) !== undefined);
-      const packageResults = await Promise.all(
-        specs.map(async (spec) => {
-          const packageDir = bundledDir(spec);
-          if (!isString(spec) || packageDir === undefined) {
-            return { error: `${String(spec)}: expected ../packages/<name>` };
-          }
-          try {
-            const manifest: unknown = JSON.parse(
-              await readText(path.join(packageDir, "package.json")),
-            );
-            if (!isRecord(manifest))
-              return { error: `${spec}: package.json must contain an object` };
-            if (!hasPiEntryPoint(manifest))
-              return { error: `${spec}: package.json has no pi entry point` };
-            return {};
-          } catch (error: unknown) {
-            return { error: `${spec}: ${error instanceof Error ? error.message : String(error)}` };
-          }
-        }),
-      );
-      const errors = packageResults.flatMap((result) => (result.error ? [result.error] : []));
-      if (!fromProject && specs.length === 0)
-        errors.push(
-          `${settingsPath} lists no packages under ${bundledRoot}; run pnpm install:profile`,
-        );
-      add(
-        "packages",
-        errors.length ? "fail" : "pass",
-        errors.length ? errors.join("; ") : "all configured local packages have valid Pi manifests",
-      );
-    }
-
-    const entries: readonly RuntimeValue[] = Array.isArray(settings.extensions)
-      ? settings.extensions
-      : [];
-    const enabledByPolicy = DISABLED_BUILTIN_EXTENSIONS.filter(
-      (name) => !entries.includes(`-builtin:${name}`) || !projectDisablesBuiltin(entries, name),
-    );
-    const observedLoaded = (options.loadedBuiltinExtensions ?? []).filter((name) =>
-      DISABLED_BUILTIN_EXTENSIONS.some((disabled) => disabled === name),
-    );
-    const disabledReplacements = ["mcp"].filter((name) =>
-      entries.some((entry) => entry === `-builtin:${name}` || entry === `!builtin:${name}`),
-    );
-    const findings = [
-      settings.extensions !== undefined && !Array.isArray(settings.extensions)
-        ? "settings.extensions must be an array"
-        : null,
-      enabledByPolicy.length
-        ? `settings.extensions does not disable ${enabledByPolicy.map((name) => `builtin:${name}`).join(", ")}`
-        : null,
-      disabledReplacements.length
-        ? `settings.extensions must not exclude ${disabledReplacements.map((name) => `builtin:${name}`).join(", ")}`
-        : null,
-      options.activeHostTools !== undefined && !options.activeHostTools.chocoToolSearch
-        ? "active host has not registered choco-pi's tool_search"
-        : null,
-      options.activeHostTools?.adapterTools.length
-        ? `active host registered custom MCP adapter tools: ${options.activeHostTools.adapterTools.join(", ")}`
-        : null,
-      observedLoaded.length
-        ? `active host registered tools or commands from ${observedLoaded.map((name) => `builtin:${name}`).join(", ")}`
-        : null,
-    ].filter((value): value is string => value !== null);
-    const hostEvidence =
-      options.loadedBuiltinExtensions === undefined
-        ? "active host not observed"
-        : "active host registers no built-in codemode or tool-search tools or commands";
-    add(
-      "builtin-extensions",
-      findings.length ? "warn" : "pass",
-      [
-        findings.length
-          ? findings.join("; ")
-          : `${settingsLabel} settings disable builtin:codemode and builtin:tool-search and enable built-in MCP; ${hostEvidence}`,
-        "Pi does not expose extension load warnings to extensions; check [Extension issues] at startup",
-      ].join("; "),
-    );
+function checkTuiMode(add: AddCheck, settings: Settings): void {
+  if (settings.tuiMode === "fullscreen") {
+    add("tui-mode", "pass", "fullscreen application-owned scrolling enabled");
+    return;
   }
+  add("tui-mode", "fail", "expected tuiMode=fullscreen for stable multiplexed-terminal scrolling");
+}
 
+function bundledPackageDir(
+  spec: RuntimeValue,
+  loaded: LoadedSettings,
+  bundledRoot: string,
+): string | undefined {
+  if (!isString(spec)) return undefined;
+  if (/^\.\.\/packages\/[^/]+$/.test(spec)) {
+    return path.resolve(path.dirname(loaded.projectSettingsPath), spec);
+  }
+  if (!loaded.fromProject && path.isAbsolute(spec) && path.dirname(spec) === bundledRoot) {
+    return spec;
+  }
+  return undefined;
+}
+
+async function packageSpecError(
+  context: HarnessContext,
+  spec: RuntimeValue,
+  packageDir: string | undefined,
+): Promise<string | undefined> {
+  if (!isString(spec) || packageDir === undefined) {
+    return `${isString(spec) ? spec : JSON.stringify(spec)}: expected ../packages/<name>`;
+  }
   try {
-    const parsed: unknown = JSON.parse(await readText(path.join(configRoot, "subagents.json")));
-    if (!isRecord(parsed)) throw new Error("subagents.json must contain an object");
-    // SAFETY: isRecord above establishes the only runtime shape used from this settings object.
-    const subagents = parsed as SubagentsSettings;
-    const valid =
+    const manifest = jsonObjectOf(
+      parseJsonValue(await context.readText(path.join(packageDir, "package.json"))),
+    );
+    if (!manifest) return `${spec}: package.json must contain an object`;
+    if (!hasPiEntryPoint(manifest)) return `${spec}: package.json has no pi entry point`;
+    return undefined;
+  } catch (error: unknown) {
+    return `${spec}: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+async function checkPackages(context: HarnessContext, loaded: LoadedSettings): Promise<void> {
+  const { packages } = loaded.settings;
+  if (!isRuntimeArray(packages)) {
+    context.add("packages", "fail", "settings.packages must be an array");
+    return;
+  }
+  const bundledRoot = path.join(context.checkoutRoot, "packages");
+  const bundledDir = (spec: RuntimeValue) => bundledPackageDir(spec, loaded, bundledRoot);
+  const specs = loaded.fromProject
+    ? packages
+    : packages.filter((spec) => bundledDir(spec) !== undefined);
+  const packageErrors = await Promise.all(
+    specs.map((spec) => packageSpecError(context, spec, bundledDir(spec))),
+  );
+  const errors = packageErrors.filter((error): error is string => error !== undefined);
+  if (!loaded.fromProject && specs.length === 0) {
+    errors.push(
+      `${loaded.settingsPath} lists no packages under ${bundledRoot}; run pnpm install:profile`,
+    );
+  }
+  context.add(
+    "packages",
+    errors.length ? "fail" : "pass",
+    errors.length ? errors.join("; ") : "all configured local packages have valid Pi manifests",
+  );
+}
+
+function builtinList(names: readonly string[]): string {
+  return names.map((name) => `builtin:${name}`).join(", ");
+}
+
+function settingsExtensionFindings(settings: Settings): string[] {
+  const entries: readonly RuntimeValue[] = Array.isArray(settings.extensions)
+    ? settings.extensions
+    : [];
+  const enabledByPolicy = DISABLED_BUILTIN_EXTENSIONS.filter(
+    (name) => !entries.includes(`-builtin:${name}`) || !projectDisablesBuiltin(entries, name),
+  );
+  const disabledReplacements = ["mcp"].filter((name) =>
+    entries.some((entry) => entry === `-builtin:${name}` || entry === `!builtin:${name}`),
+  );
+  return nonEmptyFindings([
+    settings.extensions !== undefined && !Array.isArray(settings.extensions)
+      ? "settings.extensions must be an array"
+      : null,
+    enabledByPolicy.length
+      ? `settings.extensions does not disable ${builtinList(enabledByPolicy)}`
+      : null,
+    disabledReplacements.length
+      ? `settings.extensions must not exclude ${builtinList(disabledReplacements)}`
+      : null,
+  ]);
+}
+
+function activeHostFindings(options: HarnessOptions): string[] {
+  const observedLoaded = (options.loadedBuiltinExtensions ?? []).filter((name) =>
+    DISABLED_BUILTIN_EXTENSIONS.some((disabled) => disabled === name),
+  );
+  return nonEmptyFindings([
+    options.activeHostTools !== undefined && !options.activeHostTools.chocoToolSearch
+      ? "active host has not registered choco-pi's tool_search"
+      : null,
+    options.activeHostTools?.adapterTools.length
+      ? `active host registered custom MCP adapter tools: ${options.activeHostTools.adapterTools.join(", ")}`
+      : null,
+    observedLoaded.length
+      ? `active host registered tools or commands from ${builtinList(observedLoaded)}`
+      : null,
+  ]);
+}
+
+function checkBuiltinExtensions(context: HarnessContext, loaded: LoadedSettings): void {
+  const { options } = context;
+  const findings = [...settingsExtensionFindings(loaded.settings), ...activeHostFindings(options)];
+  if (findings.length) {
+    context.add("builtin-extensions", "warn", [...findings, EXTENSION_ISSUES_NOTE].join("; "));
+    return;
+  }
+  const hostEvidence =
+    options.loadedBuiltinExtensions === undefined
+      ? "active host not observed"
+      : "active host registers no built-in codemode or tool-search tools or commands";
+  const settingsLabel = loaded.fromProject ? "project" : "agent";
+  context.add(
+    "builtin-extensions",
+    "pass",
+    `${settingsLabel} settings disable builtin:codemode and builtin:tool-search and enable built-in MCP; ${hostEvidence}; ${EXTENSION_ISSUES_NOTE}`,
+  );
+}
+
+async function checkSettings(context: HarnessContext): Promise<void> {
+  const loaded = await loadSettings(context);
+  if (!loaded) return;
+  checkTuiMode(context.add, loaded.settings);
+  await checkPackages(context, loaded);
+  checkBuiltinExtensions(context, loaded);
+}
+
+async function readSubagentSettings(
+  context: HarnessContext,
+): Promise<Record<string, RuntimeValue>> {
+  const bundled = jsonObjectOf(
+    parseJsonValue(await context.readText(path.join(context.configRoot, "subagents.json"))),
+  );
+  if (!bundled) throw new Error("subagents.json must contain an object");
+  const configured = await readChocoPiSectionResult(context.agentDir, "subagents");
+  if (configured.kind === "absent") return bundled;
+  if (configured.kind === "invalid") throw new Error(configured.diagnostic);
+  const overrides = jsonObjectOf(configured.value);
+  if (!overrides) {
+    throw new Error(`${chocoPiSectionLocation(context.agentDir, "subagents")} must be an object`);
+  }
+  return { ...bundled, ...overrides };
+}
+
+async function hasOverridableRoleDefaults(context: HarnessContext, role: string): Promise<boolean> {
+  const content = await context.readText(path.join(context.configRoot, "agents", `${role}.md`));
+  const { frontmatter } = parseFrontmatter<Record<string, RuntimeValue>>(content);
+  return (
+    isString(frontmatter.model) &&
+    isString(frontmatter.thinking) &&
+    frontmatter.model_locked !== true
+  );
+}
+
+async function checkSubagents(context: HarnessContext): Promise<void> {
+  try {
+    const subagents = await readSubagentSettings(context);
+    const fallbackPolicyValid =
       subagents.disableDefaultAgents === true &&
       (subagents.fallbackSubagent === "none" || subagents.fallbackSubagent === "general");
-    const roleFiles = ["general", "planner", "implementer", "reviewer", "verifier", "handoff"];
-    const roleResults = await Promise.all(
-      roleFiles.map(async (role) => {
-        const content = await readText(path.join(configRoot, "agents", `${role}.md`));
-        const { frontmatter } = parseFrontmatter<Record<string, RuntimeValue>>(content);
-        return {
-          role,
-          valid:
-            isString(frontmatter.model) &&
-            isString(frontmatter.thinking) &&
-            frontmatter.model_locked !== true,
-        };
-      }),
+    const roleValidity = await Promise.all(
+      SUBAGENT_ROLES.map((role) => hasOverridableRoleDefaults(context, role)),
     );
-    const invalidRoles = roleResults.filter((result) => !result.valid).map((result) => result.role);
-    add(
+    const invalidRoles = SUBAGENT_ROLES.filter((_role, index) => !roleValidity[index]);
+    const problems = nonEmptyFindings([
+      fallbackPolicyValid
+        ? null
+        : "expected disableDefaultAgents=true and fallbackSubagent=none|general",
+      invalidRoles.length ? `locked or missing role defaults: ${invalidRoles.join(", ")}` : null,
+    ]);
+    context.add(
       "subagents",
-      valid && invalidRoles.length === 0 ? "pass" : "fail",
-      valid && invalidRoles.length === 0
-        ? "custom roles fail closed or fall back to general; model and thinking defaults remain spawn-overridable"
-        : [
-            valid ? null : "expected disableDefaultAgents=true and fallbackSubagent=none|general",
-            invalidRoles.length
-              ? `locked or missing role defaults: ${invalidRoles.join(", ")}`
-              : null,
-          ]
-            .filter((value): value is string => value !== null)
-            .join("; "),
+      problems.length ? "fail" : "pass",
+      problems.length
+        ? problems.join("; ")
+        : "custom roles fail closed or fall back to general; model and thinking defaults remain spawn-overridable",
     );
   } catch (error: unknown) {
-    add("subagents", "fail", error instanceof Error ? error.message : String(error));
+    context.add("subagents", "fail", error instanceof Error ? error.message : String(error));
   }
+}
 
-  const requiredResources = [
-    "../tsconfig.json",
-    "../package.json",
-    "../pnpm-lock.yaml",
-    "../pnpm-workspace.yaml",
-    "../scripts/install-profile.ts",
-    "SYSTEM.md",
-    "choco-pi-codex.json",
-    "zentui.json",
-    "extensions/apex-provider.ts",
-    "extensions/apex-provider.json",
-    "extensions/command-filter.ts",
-    "extensions/context-status.ts",
-    "extensions/runtime-model-prompt.ts",
-    "extensions/runtime-writing-prompt.ts",
-    "extensions/model-context-cap.ts",
-    "extensions/review.json",
-    "extensions/review/index.ts",
-    "extensions/model-controls.ts",
-    "extensions/session-aliases.ts",
-    "extensions/session-bridge.ts",
-    "extensions/tool-search.ts",
-    "extensions/file-checkpoints.ts",
-    "extensions/exec-session-guidance.ts",
-    "extensions/harness-check.ts",
-    "extensions/lib/pi-runtime-identity.ts",
-    "extensions/provider-usage.ts",
-    "extensions/verdict-block-render.ts",
-    "review-policy.md",
-    "writing-policy.md",
-    "subagents.json",
-    "model-guidance.md",
-    "agents/general.md",
-    "agents/planner.md",
-    "agents/implementer.md",
-    "agents/reviewer.md",
-    "agents/verifier.md",
-    "agents/handoff.md",
-    "skills/check/SKILL.md",
-    "skills/effective-writing/SKILL.md",
-    "skills/task-core/SKILL.md",
-    "skills/task-inline/SKILL.md",
-    "skills/task/SKILL.md",
-    "skills/commit/SKILL.md",
-    "skills/review/SKILL.md",
-    "skills/verify/SKILL.md",
-    "skills/check/scripts/check-harness.ts",
-    "scripts/checkout-mutation-lease.ts",
-    "prompts/check.md",
-    "prompts/task-inline.md",
-    "prompts/task.md",
-    "prompts/commit.md",
-    "prompts/review.md",
-  ];
-  const resourceResults = await Promise.all(
-    requiredResources.map(async (entry) => ({
-      entry,
-      exists: await exists(path.join(configRoot, entry)),
-    })),
-  );
-  const missingResources = resourceResults
-    .filter((result) => !result.exists)
-    .map((result) => result.entry);
-  const coreResources = new Set([
-    "SYSTEM.md",
-    "writing-policy.md",
-    "skills/check/SKILL.md",
-    "skills/check/scripts/check-harness.ts",
-    "skills/task-core/SKILL.md",
-    "scripts/checkout-mutation-lease.ts",
-  ]);
-  const missingCore = missingResources.filter((entry) => coreResources.has(entry));
+function addMissingResourcesCheck(
+  add: AddCheck,
+  id: string,
+  missing: readonly string[],
+  presentDetail: string,
+): void {
   add(
+    id,
+    missing.length ? "fail" : "pass",
+    missing.length ? `missing: ${missing.join(", ")}` : presentDetail,
+  );
+}
+
+async function checkResources(context: HarnessContext): Promise<void> {
+  const presence = await Promise.all(
+    REQUIRED_RESOURCES.map((entry) => context.exists(path.join(context.configRoot, entry))),
+  );
+  const missingResources = REQUIRED_RESOURCES.filter((_entry, index) => !presence[index]);
+  addMissingResourcesCheck(
+    context.add,
     "core-resources",
-    missingCore.length ? "fail" : "pass",
-    missingCore.length
-      ? `missing: ${missingCore.join(", ")}`
-      : "shared instructions and mutation-ownership resources present",
+    missingResources.filter((entry) => CORE_RESOURCES.has(entry)),
+    "shared instructions and mutation-ownership resources present",
   );
-  add(
+  addMissingResourcesCheck(
+    context.add,
     "resources",
-    missingResources.length ? "fail" : "pass",
-    missingResources.length
-      ? `missing: ${missingResources.join(", ")}`
-      : "system prompt, agents, workflows, and command aliases present",
+    missingResources,
+    "system prompt, agents, workflows, and command aliases present",
   );
+}
 
-  const lspRoot = path.join(checkoutRoot, "packages", "choco-pi-lsp");
+function manifestVersion(manifest: JsonData): string | undefined {
+  const version = jsonObjectOf(manifest)?.version;
+  return isString(version) ? version : undefined;
+}
+
+async function readManifestVersion(
+  context: HarnessContext,
+  packageRoot: string,
+): Promise<string | undefined> {
+  return manifestVersion(
+    parseJsonValue(await context.readText(path.join(packageRoot, "package.json"))),
+  );
+}
+
+async function checkLsp(context: HarnessContext): Promise<void> {
+  const lspRoot = path.join(context.checkoutRoot, "packages", "choco-pi-lsp");
   try {
-    const rootManifest: unknown = JSON.parse(
-      await readText(path.join(checkoutRoot, "package.json")),
-    );
-    const expectedVersion =
-      isRecord(rootManifest) && isString(rootManifest.version) ? rootManifest.version : undefined;
-    const manifest: unknown = JSON.parse(await readText(path.join(lspRoot, "package.json")));
-    const version = isRecord(manifest) && isString(manifest.version) ? manifest.version : undefined;
-    const versionMatches = expectedVersion !== undefined && version === expectedVersion;
-    const grammarPresent = await exists(
+    const expectedVersion = await readManifestVersion(context, context.checkoutRoot);
+    const version = await readManifestVersion(context, lspRoot);
+    const grammarPresent = await context.exists(
       path.join(lspRoot, "grammars", "tree-sitter-typescript.wasm"),
     );
-    const astGrepPresent = await exists(path.join(lspRoot, "node_modules", "@ast-grep", "napi"));
-    const valid = versionMatches && grammarPresent && astGrepPresent;
-    add(
+    const astGrepPresent = await context.exists(
+      path.join(lspRoot, "node_modules", "@ast-grep", "napi"),
+    );
+    const versionMatches = expectedVersion !== undefined && version === expectedVersion;
+    const problems = nonEmptyFindings([
+      versionMatches
+        ? null
+        : `expected checkout version ${expectedVersion ?? "unknown"}, found ${version ?? "unknown"}`,
+      grammarPresent ? null : "tree-sitter-typescript.wasm is missing",
+      astGrepPresent ? null : "@ast-grep/napi is missing",
+    ]);
+    context.add(
       "choco-pi-lsp",
-      valid ? "pass" : "fail",
-      valid
-        ? `choco-pi-lsp ${version}; semantic tools available`
-        : [
-            versionMatches
-              ? null
-              : `expected checkout version ${expectedVersion ?? "unknown"}, found ${version ?? "unknown"}`,
-            grammarPresent ? null : "tree-sitter-typescript.wasm is missing",
-            astGrepPresent ? null : "@ast-grep/napi is missing",
-          ]
-            .filter((value): value is string => value !== null)
-            .join("; "),
+      problems.length ? "fail" : "pass",
+      problems.length ? problems.join("; ") : `choco-pi-lsp ${version}; semantic tools available`,
     );
   } catch (error: unknown) {
-    add("choco-pi-lsp", "fail", error instanceof Error ? error.message : String(error));
+    context.add("choco-pi-lsp", "fail", error instanceof Error ? error.message : String(error));
   }
+}
 
-  const status: CheckStatus = checks.some((check) => check.status === "fail")
-    ? "fail"
-    : checks.some((check) => check.status === "warn")
-      ? "warn"
-      : "pass";
+export async function checkHarness(options: HarnessOptions): Promise<HarnessReport> {
+  const required = new Set(options.requiredCapabilities ?? []);
+  const checks: Check[] = [];
+  const context = createHarnessContext(options, required, checks);
+
+  checkNode(context);
+  const primary = await checkRuntimes(context);
+  if (options.mode === "full") await checkLauncher(context, primary);
+  await checkSettings(context);
+  await checkSubagents(context);
+  await checkResources(context);
+  await checkLsp(context);
+
   return {
-    status,
-    configRoot,
+    status: overallStatus(checks),
+    configRoot: context.configRoot,
     mode: options.mode,
     requiredCapabilities: options.mode === "full" ? "all" : [...required],
     checks,

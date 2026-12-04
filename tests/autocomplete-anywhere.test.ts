@@ -12,43 +12,54 @@ import {
   SLASH_COMPLETION_ITEM,
   slashTokenBeforeCursor,
 } from "../profile/extensions/lib/autocomplete-anywhere.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { globalPropertyValue } from "./helpers/runtime-load.ts";
 
-type PrototypeRecord = Record<PropertyKey, RuntimeValue>;
+const PATCHED_EDITOR_METHODS = ["isAtStartOfMessage", "isInSlashCommandContext"];
+const PATCHED_PROVIDER_METHODS = ["getSuggestions", "applyCompletion"];
 
-function editorPrototype(): PrototypeRecord {
-  // SAFETY: the extension patches these pinned host methods by name.
-  return reinterpretHostValue<PrototypeRecord>(Editor.prototype);
+type PropertyOwner = Editor | CombinedAutocompleteProvider | AutocompleteItem;
+
+type EditorProbe = (this: RuntimeValue, ...args: string[]) => RuntimeValue;
+
+function ownValue(owner: PropertyOwner, key: PropertyKey): RuntimeValue {
+  const value: unknown = Object.getOwnPropertyDescriptor(owner, key)?.value;
+  return value;
 }
 
-function providerPrototype(): PrototypeRecord {
-  // SAFETY: the extension patches these pinned host methods by name.
-  return reinterpretHostValue<PrototypeRecord>(CombinedAutocompleteProvider.prototype);
+function isEditorProbe(value: RuntimeValue): value is EditorProbe {
+  return isFunction(value);
+}
+
+function snapshotProperties(owner: PropertyOwner, keys: readonly PropertyKey[]): () => void {
+  const saved = keys.map((key) => [key, ownValue(owner, key)] as const);
+  return () => {
+    for (const [key, value] of saved) Reflect.set(owner, key, value);
+  };
+}
+
+function snapshotBridge(): () => void {
+  const originalBridge = globalPropertyValue(AUTOCOMPLETE_ANYWHERE_BRIDGE);
+  return () => {
+    if (originalBridge === undefined)
+      Reflect.deleteProperty(globalThis, AUTOCOMPLETE_ANYWHERE_BRIDGE);
+    else Reflect.set(globalThis, AUTOCOMPLETE_ANYWHERE_BRIDGE, originalBridge);
+  };
 }
 
 function withInstalledPatches(run: () => void | Promise<void>) {
   return async () => {
-    // SAFETY: the test restores only the symbol-keyed registry entry it temporarily replaces.
-    const store = reinterpretHostValue<PrototypeRecord>(globalThis);
-    const originalEditorStart = editorPrototype()["isAtStartOfMessage"];
-    const originalEditorContext = editorPrototype()["isInSlashCommandContext"];
-    const originalGetSuggestions = providerPrototype()["getSuggestions"];
-    const originalApplyCompletion = providerPrototype()["applyCompletion"];
-    const originalBridge = store[AUTOCOMPLETE_ANYWHERE_BRIDGE];
-    delete store[AUTOCOMPLETE_ANYWHERE_BRIDGE];
+    const restorers = [
+      snapshotProperties(Editor.prototype, PATCHED_EDITOR_METHODS),
+      snapshotProperties(CombinedAutocompleteProvider.prototype, PATCHED_PROVIDER_METHODS),
+      snapshotBridge(),
+    ];
+    Reflect.deleteProperty(globalThis, AUTOCOMPLETE_ANYWHERE_BRIDGE);
     try {
       installAutocompleteAnywhere();
       await run();
     } finally {
-      editorPrototype()["isAtStartOfMessage"] = originalEditorStart;
-      editorPrototype()["isInSlashCommandContext"] = originalEditorContext;
-      providerPrototype()["getSuggestions"] = originalGetSuggestions;
-      providerPrototype()["applyCompletion"] = originalApplyCompletion;
-      if (originalBridge === undefined) delete store[AUTOCOMPLETE_ANYWHERE_BRIDGE];
-      else store[AUTOCOMPLETE_ANYWHERE_BRIDGE] = originalBridge;
+      for (const restore of restorers) restore();
     }
   };
 }
@@ -146,11 +157,7 @@ test(
       assert.equal(suggestions?.prefix, "/rel");
       const reload = suggestions?.items.find((item) => item.value === "reload");
       assert.ok(reload);
-      // SAFETY: the extension deliberately adds this symbol property to command items.
-      assert.equal(
-        reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(reload)[SLASH_COMPLETION_ITEM],
-        true,
-      );
+      assert.equal(ownValue(reload, SLASH_COMPLETION_ITEM), true);
       assert.equal(
         Object.prototype.propertyIsEnumerable.call(reload, SLASH_COMPLETION_ITEM),
         false,
@@ -200,17 +207,17 @@ test(
   }),
 );
 
-interface EditorFixture {
-  state: { lines: string[]; cursorLine: number; cursorCol: number };
+function editorFixture(lines: string[], cursorLine: number, cursorCol: number): RuntimeValue {
+  const fixture: unknown = Object.create(Editor.prototype, {
+    state: { configurable: true, writable: true, value: { lines, cursorLine, cursorCol } },
+  });
+  return fixture;
 }
 
-function editorFixture(lines: string[], cursorLine: number, cursorCol: number): EditorFixture {
-  // SAFETY: these tests need only the state read by the patched private methods.
-  return reinterpretHostValue<EditorFixture>(
-    Object.create(Editor.prototype, {
-      state: { configurable: true, writable: true, value: { lines, cursorLine, cursorCol } },
-    }),
-  );
+function callEditorMethod(name: string, editor: RuntimeValue, ...args: string[]): RuntimeValue {
+  const probe = ownValue(Editor.prototype, name);
+  assert.ok(isEditorProbe(probe), `Editor.prototype.${name} is a method`);
+  return probe.call(editor, ...args);
 }
 
 test(
@@ -218,16 +225,8 @@ test(
   withInstalledPatches(() => {
     const start = editorFixture(["plain", "next /"], 1, 6);
     const middle = editorFixture(["use /reload now"], 0, 7);
-    // SAFETY: the runtime prototype owns these private methods even though the declaration omits them.
-    const isAtStart = reinterpretHostValue<(this: EditorFixture) => boolean>(
-      editorPrototype()["isAtStartOfMessage"],
-    );
-    // SAFETY: the runtime prototype owns these private methods even though the declaration omits them.
-    const isInContext = reinterpretHostValue<(this: EditorFixture, text: string) => boolean>(
-      editorPrototype()["isInSlashCommandContext"],
-    );
-    assert.equal(isAtStart.call(start), true);
-    assert.equal(isInContext.call(middle, "use /re"), true);
+    assert.equal(callEditorMethod("isAtStartOfMessage", start), true);
+    assert.equal(callEditorMethod("isInSlashCommandContext", middle, "use /re"), true);
   }),
 );
 
@@ -236,16 +235,8 @@ test(
   withInstalledPatches(() => {
     const fenced = editorFixture(["```", "/"], 1, 1);
     const path = editorFixture(["src/fa"], 0, 6);
-    // SAFETY: the runtime prototype owns these private methods even though the declaration omits them.
-    const isAtStart = reinterpretHostValue<(this: EditorFixture) => boolean>(
-      editorPrototype()["isAtStartOfMessage"],
-    );
-    // SAFETY: the runtime prototype owns these private methods even though the declaration omits them.
-    const isInContext = reinterpretHostValue<(this: EditorFixture, text: string) => boolean>(
-      editorPrototype()["isInSlashCommandContext"],
-    );
-    assert.equal(isAtStart.call(fenced), false);
-    assert.equal(isInContext.call(fenced, "/"), false);
-    assert.equal(isInContext.call(path, "src/fa"), false);
+    assert.equal(callEditorMethod("isAtStartOfMessage", fenced), false);
+    assert.equal(callEditorMethod("isInSlashCommandContext", fenced, "/"), false);
+    assert.equal(callEditorMethod("isInSlashCommandContext", path, "src/fa"), false);
   }),
 );

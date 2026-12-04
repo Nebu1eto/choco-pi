@@ -1,6 +1,6 @@
 export const PRINT_WAIT_ENV = "CHOCO_PI_PRINT_BACKGROUND_WAIT_MS";
 export const DEFAULT_PRINT_WAIT_MS = 600_000;
-export const PRINT_WAIT_POLL_MS = 250;
+const PRINT_WAIT_POLL_MS = 250;
 
 export type BackgroundSettleOutcome = "idle" | "delivered" | "cancelled" | "timeout";
 

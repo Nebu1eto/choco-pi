@@ -37,7 +37,10 @@ export class SteeringStatusWidget {
   clear(ctx: SteeringUIContext): void {
     this.generation++;
     this.rows = [];
-    if (ctx.hasUI) withLiveCtx(() => ctx.ui.setWidget(WIDGET, undefined));
+    if (ctx.hasUI)
+      withLiveCtx(() => {
+        ctx.ui.setWidget(WIDGET, undefined);
+      });
   }
 
   add(text: string, ctx: SteeringUIContext): SteeringObserver {

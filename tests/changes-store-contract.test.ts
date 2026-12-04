@@ -47,7 +47,9 @@ test("the fake store reports each load's revision as the real store does", async
   await git("commit", "-qm", "base");
   await writeFile(join(root, "a.txt"), "two\n");
   const real = createDiffStore({ cwd: root });
-  t.after(() => real.dispose());
+  t.after(() => {
+    real.dispose();
+  });
   real.setSource({ kind: "uncommitted" });
   await real.refreshNow();
   const realRevisions = await sequence(
@@ -65,11 +67,13 @@ test("the fake store reports each load's revision as the real store does", async
   fake.holdLoads = true;
   const fakeRevisions = await sequence(
     fake,
-    async () => {
+    () => {
       fake.ready(2, [file("a.txt")]);
+      return Promise.resolve();
     },
-    async () => {
+    () => {
       for (const entry of [...fake.held].reverse()) entry.release();
+      return Promise.resolve();
     },
   );
 

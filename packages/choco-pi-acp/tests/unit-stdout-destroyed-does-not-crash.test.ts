@@ -12,9 +12,14 @@ test("stdout writer: resolves even if stdout is destroyed", async () => {
 
   const write = (chunk: Uint8Array) =>
     new Promise<void>((resolve) => {
-      if (stdout.destroyed || !stdout.writable) return resolve();
+      if (stdout.destroyed || !stdout.writable) {
+        resolve();
+        return;
+      }
       try {
-        stdout.write(chunk, () => resolve());
+        stdout.write(chunk, () => {
+          resolve();
+        });
       } catch {
         resolve();
       }

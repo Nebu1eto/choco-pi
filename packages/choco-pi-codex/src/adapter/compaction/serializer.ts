@@ -1,5 +1,5 @@
 import { isString } from "@choco-pi/code-mode/value-guards";
-import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
+import { conditionalProperties, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { jsonValueType, isJsonObject } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { readFileSync } from "node:fs";
@@ -137,6 +137,26 @@ function isResponsesModelCompat<T>(value: T): value is T & ResponsesModelCompat 
   return isJsonObject(value);
 }
 
+function deferredToolsModeFor(
+  compat: ResponsesModelCompat | undefined,
+): "additional-tools" | "tool-search" | undefined {
+  if (compat?.supportsAdditionalTools) return "additional-tools";
+  if (compat?.supportsToolSearch) return "tool-search";
+  return undefined;
+}
+
+function toolsOutsideBaseline(
+  placement: ReturnType<typeof splitDeferredTools>,
+  baselineTools: readonly Tool[] | undefined,
+): Map<string, Tool> {
+  const baselineToolNames = new Set(baselineTools?.map((tool) => tool.name) ?? []);
+  return new Map(
+    [...placement.immediate, ...placement.deferred.values()]
+      .filter((tool) => !baselineToolNames.has(tool.name))
+      .map((tool) => [tool.name, tool]),
+  );
+}
+
 function isRecord(value: BoundaryValue): value is JsonObject {
   return isJsonObject(value);
 }
@@ -146,11 +166,9 @@ let cachedBlockImagesSetting: boolean | undefined;
 function readBlockImagesSetting(): boolean {
   if (cachedBlockImagesSetting !== undefined) return cachedBlockImagesSetting;
   try {
-    const parsed: BoundaryValue = JSON.parse(
-      readFileSync(join(getAgentDir(), "settings.json"), "utf-8"),
-    );
+    const parsed: unknown = JSON.parse(readFileSync(join(getAgentDir(), "settings.json"), "utf-8"));
     cachedBlockImagesSetting =
-      isRecord(parsed) && isRecord(parsed["images"]!) && parsed["images"]["blockImages"] === true;
+      isRecord(parsed) && isRecord(parsed.images) && parsed.images.blockImages === true;
   } catch {
     cachedBlockImagesSetting = false;
   }
@@ -167,7 +185,7 @@ function replaceImagesWithDisabledPlaceholder<TMessage extends UserMessage | Too
       item.type === "image" ? { type: "text", text: "Image reading is disabled." } : item,
     )
     .filter((item, index, items) => {
-      const previous = items[index - 1]!;
+      const previous = items[index - 1];
       return !(
         item.type === "text" &&
         item.text === "Image reading is disabled." &&
@@ -214,11 +232,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
       : CODEX_TOOL_CALL_PROVIDERS;
   const compat = isResponsesModelCompat(model.compat) ? model.compat : undefined;
   const supportsMidConvoSystemMessages = compat?.supportsMidConvoSystemMessages;
-  const deferredToolsMode = compat?.supportsAdditionalTools
-    ? "additional-tools"
-    : compat?.supportsToolSearch
-      ? "tool-search"
-      : undefined;
+  const deferredToolsMode = deferredToolsModeFor(compat);
   const context = resolveTranscript(
     normalizeContext({
       messages: llmMessages,
@@ -230,16 +244,10 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
     supportsMidConvoSystemMessages,
   );
   const toolPlacement = splitDeferredTools(context, deferredToolsMode !== undefined);
-  const baselineToolNames = new Set(options.baselineTools?.map((tool) => tool.name) ?? []);
   const deferredTools =
     options.leadingSystemHandled === false
-      ? new Map(
-          [...toolPlacement.immediate, ...toolPlacement.deferred.values()]
-            .filter((tool) => !baselineToolNames.has(tool.name))
-            .map((tool) => [tool.name, tool]),
-        )
+      ? toolsOutsideBaseline(toolPlacement, options.baselineTools)
       : toolPlacement.deferred;
-  // SAFETY: convertResponsesMessages is the provider serializer and returns Responses API input items for this model.
   return convertResponsesMessages(model, context, allowedToolCallProviders, {
     includeSystemPrompt: options.includeInstructionsInInput ?? false,
     leadingSystemHandled: options.leadingSystemHandled,
@@ -249,7 +257,7 @@ export function serializeMessagesToResponsesInput<TApi extends Api>(
     ...conditionalProperties(Boolean(options.grammarToolInputProperties), {
       grammarToolInputProperties: options.grammarToolInputProperties,
     }),
-  }) as ResponsesInputItem[];
+  }).filter(isJsonObject);
 }
 
 export function createResponsesInputParitySignature(input: readonly BoundaryValue[]): string[] {
@@ -266,8 +274,8 @@ export function compareResponsesInputParity(
   const mismatches: string[] = [];
 
   for (let index = 0; index < maxLength; index++) {
-    const actualValue = actualSignature[index]!;
-    const expectedValue = expectedSignature[index]!;
+    const actualValue = actualSignature[index];
+    const expectedValue = expectedSignature[index];
     if (actualValue !== expectedValue) {
       mismatches.push(
         `index ${index}: expected ${expectedValue ?? "<missing>"}, got ${actualValue ?? "<missing>"}`,
@@ -289,17 +297,15 @@ function describeResponsesInputItem(item: BoundaryValue): string {
   }
 
   const record = item;
-  const type = isString(record["type"]!) ? record["type"]! : undefined;
+  const type = isString(record.type) ? record.type : undefined;
   if (type === "message") {
     const phase =
-      record["phase"] === "commentary" || record["phase"] === "final_answer"
-        ? `:${record["phase"]!}`
-        : "";
-    return `message:${isString(record["role"]!) ? record["role"]! : "unknown"}${phase}`;
+      record.phase === "commentary" || record.phase === "final_answer" ? `:${record.phase}` : "";
+    return `message:${isString(record.role) ? record.role : "unknown"}${phase}`;
   }
 
   if (type === "function_call") {
-    return `function_call:${isString(record["name"]!) ? record["name"]! : "unknown"}`;
+    return `function_call:${isString(record.name) ? record.name : "unknown"}`;
   }
 
   if (type === "function_call_output") {
@@ -310,9 +316,9 @@ function describeResponsesInputItem(item: BoundaryValue): string {
     return "reasoning";
   }
 
-  if (isString(record["role"]!)) {
-    const content = Array.isArray(record["content"]!) ? `[${record["content"]!.length}]` : "";
-    return `input:${record["role"]!}${content}`;
+  if (isString(record.role)) {
+    const content = isBoundaryArray(record.content) ? `[${record.content.length}]` : "";
+    return `input:${record.role}${content}`;
   }
 
   return type ? `item:${type}` : "object";

@@ -1,4 +1,5 @@
 import type { HookEventName, JsonObject } from "./types.ts";
+import { scalarText } from "./validation.ts";
 
 const NARROW_EXACT = new Set<HookEventName>(["FileChanged", "StopFailure"]);
 const NO_MATCHER = new Set<HookEventName>([
@@ -25,40 +26,54 @@ export function canonicalModelName(model: string): string {
     .replace(/-\d{8}$/, "");
 }
 
+type MatcherValueReader = (input: JsonObject) => string;
+
+function inputField(field: string): MatcherValueReader {
+  return (input) => scalarText(input[field]);
+}
+
+const toolName = inputField("tool_name");
+const trigger = inputField("trigger");
+const source = inputField("source");
+const agentType = inputField("agent_type");
+const mcpServerName = inputField("mcp_server_name");
+
+function changedFileName(input: JsonObject): string {
+  return scalarText(input.file_path).replaceAll("\\", "/").split("/").at(-1) ?? "";
+}
+
+function targetModel(input: JsonObject): string {
+  return canonicalModelName(scalarText(input.to_model));
+}
+
+const MATCHER_VALUE_READERS = new Map<HookEventName, MatcherValueReader>([
+  ["PreToolUse", toolName],
+  ["PostToolUse", toolName],
+  ["PostToolUseFailure", toolName],
+  ["PermissionRequest", toolName],
+  ["PermissionDenied", toolName],
+  ["SessionStart", source],
+  ["Setup", trigger],
+  ["SessionEnd", inputField("reason")],
+  ["Notification", inputField("notification_type")],
+  ["SubagentStart", agentType],
+  ["SubagentStop", agentType],
+  ["PreCompact", trigger],
+  ["PostCompact", trigger],
+  ["ConfigChange", source],
+  ["DirectoryAdded", source],
+  ["FileChanged", changedFileName],
+  ["StopFailure", inputField("error")],
+  ["InstructionsLoaded", inputField("load_reason")],
+  ["UserPromptExpansion", inputField("command_name")],
+  ["Elicitation", mcpServerName],
+  ["ElicitationResult", mcpServerName],
+  ["PreModelSwitch", targetModel],
+  ["PostModelSwitch", targetModel],
+]);
+
 export function matcherValue(event: HookEventName, input: JsonObject): string {
-  if (
-    [
-      "PreToolUse",
-      "PostToolUse",
-      "PostToolUseFailure",
-      "PermissionRequest",
-      "PermissionDenied",
-    ].includes(event)
-  )
-    return String(input.tool_name ?? "");
-  if (event === "SessionStart") return String(input.source ?? "");
-  if (event === "Setup") return String(input.trigger ?? "");
-  if (event === "SessionEnd") return String(input.reason ?? "");
-  if (event === "Notification") return String(input.notification_type ?? "");
-  if (event === "SubagentStart" || event === "SubagentStop") return String(input.agent_type ?? "");
-  if (event === "PreCompact" || event === "PostCompact") return String(input.trigger ?? "");
-  if (event === "ConfigChange") return String(input.source ?? "");
-  if (event === "DirectoryAdded") return String(input.source ?? "");
-  if (event === "FileChanged")
-    return (
-      String(input.file_path ?? "")
-        .replaceAll("\\", "/")
-        .split("/")
-        .at(-1) ?? ""
-    );
-  if (event === "StopFailure") return String(input.error ?? "");
-  if (event === "InstructionsLoaded") return String(input.load_reason ?? "");
-  if (event === "UserPromptExpansion") return String(input.command_name ?? "");
-  if (event === "Elicitation" || event === "ElicitationResult")
-    return String(input.mcp_server_name ?? "");
-  if (event === "PreModelSwitch" || event === "PostModelSwitch")
-    return canonicalModelName(String(input.to_model ?? ""));
-  return "";
+  return MATCHER_VALUE_READERS.get(event)?.(input) ?? "";
 }
 
 export function matches(

@@ -4,7 +4,7 @@ import {
   runWithAuthRetry,
   type AuthConfiguratorOptions,
 } from "../common/auth-config.ts";
-import { jsonToolResult, textToolResult } from "../common/tool-result.ts";
+import { jsonToolResult, textToolResult, type ToolResult } from "../common/tool-result.ts";
 import type { FigmaAssetKind, FigmaAssetType, FigmaExtractAssetsResult } from "./figma-assets.ts";
 import { FigmaClient, parseFigmaUrl } from "./figma-client.ts";
 import {
@@ -71,15 +71,25 @@ function withFigmaAuth<T>(ctx: ExtensionContext, operation: () => Promise<T>): P
 export function registerFigmaTools(pi: ExtensionAPI): void {
   const client = new FigmaClient();
   registerAuthConfigurator(pi, FIGMA_AUTH);
+  registerFigmaNavigationTools(pi, client);
+  registerFigmaNodeInsightTools(pi, client);
+  registerFigmaRawJsonTools(pi, client);
+  registerFigmaLibraryTools(pi, client);
+  registerFigmaAssetTools(pi, client);
+  registerFigmaCodeConnectTools(pi, client);
+}
 
+function registerFigmaNavigationTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_parse_url",
     label: "Parse Figma URL",
     description: "Parse a Figma URL into file_key and node_id values for the other figma_* tools.",
     promptSnippet: "Parse Figma URLs into file key and node ID.",
     parameters: hostParams(FigmaParseUrlParams),
-    async execute(_toolCallId, params) {
-      return jsonToolResult(toFigmaOutput(parseFigmaUrl(params.url)));
+    execute(_toolCallId, params) {
+      return new Promise<ToolResult>((resolve) => {
+        resolve(jsonToolResult(toFigmaOutput(parseFigmaUrl(params.url))));
+      });
     },
   });
 
@@ -140,7 +150,9 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
       });
     },
   });
+}
 
+function registerFigmaNodeInsightTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_get_node_summary",
     label: "Get Figma node summary",
@@ -222,7 +234,9 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
       });
     },
   });
+}
 
+function registerFigmaRawJsonTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_get_file",
     label: "Get Figma file",
@@ -270,7 +284,9 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
       });
     },
   });
+}
 
+function registerFigmaLibraryTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_get_styles",
     label: "Get Figma styles",
@@ -343,7 +359,9 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
       });
     },
   });
+}
 
+function registerFigmaAssetTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_render_nodes",
     label: "Render Figma nodes",
@@ -390,7 +408,9 @@ export function registerFigmaTools(pi: ExtensionAPI): void {
       });
     },
   });
+}
 
+function registerFigmaCodeConnectTools(pi: ExtensionAPI, client: FigmaClient): void {
   pi.registerTool({
     name: "figma_find_code_connect_mapping",
     label: "Find Figma Code Connect mapping",

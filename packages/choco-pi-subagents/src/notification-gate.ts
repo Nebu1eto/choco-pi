@@ -1,4 +1,5 @@
 import { STALE_CONTEXT_ERROR_PREFIX } from "@choco-pi/shared/lifecycle";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export const NUDGE_HOLD_MS = 200;
 const STREAMING_HOLD_MS = 5_000;
@@ -7,7 +8,9 @@ const STEER_POLL_MS = 250;
 const NATIVE_STEERING_SYMBOL: unique symbol = Symbol.for("choco-pi-codex:native-steering");
 
 interface NativeSteeringRegistry {
-  [NATIVE_STEERING_SYMBOL]?: { isNativeSteerPending?: unknown } | null;
+  [NATIVE_STEERING_SYMBOL]?: {
+    isNativeSteerPending?: ((sessionId: string) => RuntimeValue) | RuntimeValue;
+  } | null;
 }
 
 export function isNativeSteerPending(sessionId: string): boolean {
@@ -139,15 +142,18 @@ export class NotificationGate<Record extends NotificationRecord> {
     let cap = this.streaming ? STREAMING_HOLD_MS : Infinity;
     if (pending) cap = STEER_HOLD_MS;
     if (Date.now() < this.idleReadyAt && age < cap) {
-      return this.schedule(Math.min(this.idleReadyAt - Date.now(), cap - age));
+      this.schedule(Math.min(this.idleReadyAt - Date.now(), cap - age));
+      return;
     }
     if (pending) {
       const remaining = STEER_HOLD_MS - age;
-      if (remaining > 0) return this.schedule(Math.min(STEER_POLL_MS, remaining));
-    } else {
-      if (this.streaming && !this.turnBoundary && age < STREAMING_HOLD_MS) {
-        return this.schedule(Math.min(STEER_POLL_MS, STREAMING_HOLD_MS - age));
+      if (remaining > 0) {
+        this.schedule(Math.min(STEER_POLL_MS, remaining));
+        return;
       }
+    } else if (this.streaming && !this.turnBoundary && age < STREAMING_HOLD_MS) {
+      this.schedule(Math.min(STEER_POLL_MS, STREAMING_HOLD_MS - age));
+      return;
     }
     this.flush();
   }

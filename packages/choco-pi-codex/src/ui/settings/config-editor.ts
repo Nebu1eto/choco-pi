@@ -1,11 +1,17 @@
 import { spawn } from "node:child_process";
 import {
-  readCodexConversionConfig,
-  writeCodexConversionConfig,
+  type CodexConversionConfigScope,
+  ensureGlobalCodexConversionSection,
+  refreshCodexConversionConfig,
 } from "../../adapter/activation/config-store.ts";
 
 export function editorCommand(): string | undefined {
-  return process.env["VISUAL"]?.trim() || process.env["EDITOR"]?.trim() || undefined;
+  return nonEmptyCommand(process.env.VISUAL) ?? nonEmptyCommand(process.env.EDITOR);
+}
+
+function nonEmptyCommand(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed === "" ? undefined : trimmed;
 }
 
 export function splitEditorCommand(
@@ -52,14 +58,14 @@ export function splitEditorCommand(
 
 export async function openCodexConfigInExternalEditor(
   file: string,
-  preserveProjectCacheKeepalive: boolean,
+  scope: CodexConversionConfigScope,
   stopTui: () => void,
   startTui: () => void,
   requestRender: (full?: boolean) => void,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const editorCmd = editorCommand();
   if (!editorCmd) return { ok: false, error: "Set $VISUAL or $EDITOR to edit the config file." };
-  writeCodexConversionConfig(readCodexConversionConfig(file), file, preserveProjectCacheKeepalive);
+  if (scope === "global") await ensureGlobalCodexConversionSection();
   try {
     stopTui();
     const status = await new Promise<number | null>((resolve) => {
@@ -69,11 +75,15 @@ export async function openCodexConfigInExternalEditor(
         return;
       }
       const child = spawn(command, [...args, file], { stdio: "inherit", shell: false });
-      child.on("error", () => resolve(null));
-      child.on("close", (code) => resolve(code));
+      child.on("error", () => {
+        resolve(null);
+      });
+      child.on("close", (code) => {
+        resolve(code);
+      });
     });
     if (status !== 0) return { ok: false, error: "Editor exited without saving." };
-    return { ok: true };
+    return scope === "folder" ? { ok: true } : await refreshCodexConversionConfig();
   } finally {
     startTui();
     requestRender(true);

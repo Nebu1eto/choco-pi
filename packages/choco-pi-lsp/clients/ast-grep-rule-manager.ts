@@ -2,10 +2,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RuleDescription } from "./ast-grep-types.ts";
 
+function parseRuleMessage(content: string): string | undefined {
+  const msgMatch =
+    /^message:\s*"([^"]+)"/m.exec(content) ??
+    /^message:\s*'([^']+)'/m.exec(content) ??
+    /^message:\s*(.+)$/m.exec(content);
+  if (!msgMatch) return undefined;
+  return (msgMatch[3] || msgMatch[2] || msgMatch[1]).trim();
+}
+
 export class AstGrepRuleManager {
   private ruleDescriptions: Map<string, RuleDescription> | null = null;
-  private ruleDir: string;
-  private log: (msg: string) => void;
+  private readonly ruleDir: string;
+  private readonly log: (msg: string) => void;
 
   constructor(ruleDir: string, log: (msg: string) => void) {
     this.ruleDir = ruleDir;
@@ -41,8 +50,10 @@ export class AstGrepRuleManager {
           descriptions.set(rule.id, rule);
         }
       }
-    } catch (err: any) {
-      this.log(`Failed to load rule descriptions: ${err.message}`);
+    } catch (err) {
+      this.log(
+        `Failed to load rule descriptions: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     this.ruleDescriptions = descriptions;
@@ -50,46 +61,36 @@ export class AstGrepRuleManager {
   }
 
   private parseRuleYaml(content: string): RuleDescription | null {
-    const result: Partial<RuleDescription> = {};
+    const id = /^id:\s*(.+)$/m.exec(content)?.[1].trim();
+    const message = parseRuleMessage(content);
+    const sevMatch = /^severity:\s*(.+)$/m.exec(content);
+    const severity = sevMatch ? this.mapSeverity(sevMatch[1].trim()) : undefined;
+    if (!id || !message || !severity) return null;
 
-    const idMatch = content.match(/^id:\s*(.+)$/m);
-    if (idMatch) result.id = idMatch[1].trim();
+    const rule: RuleDescription = { id, message, severity };
 
-    const msgMatch =
-      content.match(/^message:\s*"([^"]+)"/m) ||
-      content.match(/^message:\s*'([^']+)'/m) ||
-      content.match(/^message:\s*(.+)$/m);
-    if (msgMatch) result.message = (msgMatch[3] || msgMatch[2] || msgMatch[1]).trim();
-
-    const noteMatch = content.match(/^note:\s*\|([\s\S]*?)(?=^\w|\n\n|\nrule:)/m);
+    const noteMatch = /^note:\s*\|([\s\S]*?)(?=^\w|\n\n|\nrule:)/m.exec(content);
     if (noteMatch) {
-      result.note = noteMatch[1]
+      rule.note = noteMatch[1]
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line.length > 0)
         .join(" ");
     }
 
-    const sevMatch = content.match(/^severity:\s*(.+)$/m);
-    if (sevMatch) result.severity = this.mapSeverity(sevMatch[1].trim());
+    const gradeMatch = /Grade\s+(\d+\.\d+)/i.exec(content);
+    if (gradeMatch) rule.grade = parseFloat(gradeMatch[1]);
 
-    const gradeMatch = content.match(/Grade\s+(\d+\.\d+)/i);
-    if (gradeMatch) result.grade = parseFloat(gradeMatch[1]);
-
-    const fixMatch = content.match(/^fix:\s*\|?([\s\S]*?)(?=^\w|^rule:|Z)/m);
+    const fixMatch = /^fix:\s*\|?([\s\S]*?)(?=^\w|^rule:|Z)/m.exec(content);
     if (fixMatch) {
-      result.fix = fixMatch[1]
+      rule.fix = fixMatch[1]
         .split(/\r?\n/)
         .map((line) => line.replace(/^\s*\|?\s*/, ""))
         .filter((line) => line.length > 0)
         .join("\n");
     }
 
-    if (result.id && result.message && result.severity) {
-      // SAFETY: All required RuleDescription fields were checked above; remaining fields are optional.
-      return result as RuleDescription;
-    }
-    return null;
+    return rule;
   }
 
   private mapSeverity(severity: string): RuleDescription["severity"] {

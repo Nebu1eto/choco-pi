@@ -113,7 +113,9 @@ if (isSharedWriterState(existingGlobalState)) {
   if (needsFlusherMigration) {
     for (const state of existingGlobalState.writers.values()) {
       const staleExitFlusher = state.exitFlusher;
-      const currentExitFlusher = () => flushStateSync(state);
+      const currentExitFlusher = () => {
+        flushStateSync(state);
+      };
       state.exitFlusher = currentExitFlusher;
       existingGlobalState.exitFlushers.delete(staleExitFlusher);
       existingGlobalState.exitFlushers.add(currentExitFlusher);
@@ -202,25 +204,25 @@ function applyQueueItemSync(state: NdjsonWriterState, item: QueueItem): void {
   });
 }
 
+function inFlightRepairStart(state: NdjsonWriterState): number {
+  if (state.inFlightBatch?.[0]?.kind === "truncate") return 0;
+  return state.queue.findIndex((item) => item.kind === "truncate");
+}
+
 function flushStateSync(state: NdjsonWriterState): void {
   const inFlight = state.inFlightBatch;
-  const inFlightAtHead =
-    inFlight !== null && inFlight.every((item, index) => state.queue[index] === item);
-  const repairStart = inFlightAtHead
-    ? inFlight?.[0]?.kind === "truncate"
-      ? 0
-      : state.queue.findIndex((item) => item.kind === "truncate")
-    : -1;
+  const inFlightAtHead = inFlight?.every((item, index) => state.queue[index] === item) ?? false;
+  const repairStart = inFlightAtHead ? inFlightRepairStart(state) : -1;
   if (state.syncRepairItems) {
     state.syncRepairItems.push(...state.queue);
   } else if (repairStart >= 0) {
     state.syncRepairItems = state.queue.slice(repairStart);
   }
 
-  while (state.queue.length > 0) {
-    // SAFETY: The enclosing non-empty queue check guarantees this removal returns an element.
-    const item = state.queue.shift() as QueueItem;
+  let item = state.queue.shift();
+  while (item !== undefined) {
     applyQueueItemSync(state, item);
+    item = state.queue.shift();
   }
 }
 
@@ -237,17 +239,19 @@ function createWriterState(
     return existing;
   }
 
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  const state = {} as NdjsonWriterState;
-  state.file = file;
-  state.maxBytes = maxBytes;
-  state.backupPath = backupPath;
-  state.queue = [];
-  state.drainPromise = null;
-  state.inFlightBatch = null;
-  state.syncRepairItems = null;
-  state.ensuredDir = false;
-  state.exitFlusher = () => flushStateSync(state);
+  const state: NdjsonWriterState = {
+    file,
+    maxBytes,
+    backupPath,
+    queue: [],
+    drainPromise: null,
+    inFlightBatch: null,
+    syncRepairItems: null,
+    ensuredDir: false,
+    exitFlusher: () => {
+      flushStateSync(state);
+    },
+  };
   globalState.writers.set(file, state);
   registerWriter(state);
   return state;
@@ -275,7 +279,9 @@ function rotateIfNeeded(state: NdjsonWriterState): void {
     const size = fs.statSync(state.file).size;
     if (size < state.maxBytes) return;
     const backup = state.backupPath ?? `${state.file}.1`;
-    runBestEffort(() => fs.rmSync(backup, { force: true }));
+    runBestEffort(() => {
+      fs.rmSync(backup, { force: true });
+    });
     fs.renameSync(state.file, backup);
   } catch {}
 }
@@ -292,53 +298,69 @@ async function applyQueueItemAsync(state: NdjsonWriterState, item: QueueItem): P
   } catch {}
 }
 
+function queuedLines(items: readonly QueueItem[]): string {
+  return items.flatMap((queued) => (queued.kind === "line" ? [queued.line] : [])).join("");
+}
+
+function nextPendingBatch(state: NdjsonWriterState, head: QueueItem): QueueItem[] {
+  if (head.kind === "truncate") return [head];
+  const truncateIndex = state.queue.findIndex((queued) => queued.kind === "truncate");
+  return state.queue.slice(0, truncateIndex === -1 ? state.queue.length : truncateIndex);
+}
+
+async function writePendingBatch(
+  state: NdjsonWriterState,
+  head: QueueItem,
+  pending: readonly QueueItem[],
+): Promise<void> {
+  try {
+    if (head.kind === "truncate") {
+      await fs.promises.writeFile(state.file, "");
+      return;
+    }
+    rotateIfNeeded(state);
+    await fs.promises.appendFile(state.file, queuedLines(pending));
+  } catch {}
+}
+
+function dequeueWritten(state: NdjsonWriterState, pending: readonly QueueItem[]): void {
+  for (const written of pending) {
+    if (state.queue[0] !== written) break;
+    state.queue.shift();
+  }
+}
+
+async function applySyncRepairs(
+  state: NdjsonWriterState,
+  pending: readonly QueueItem[],
+): Promise<void> {
+  if (state.inFlightBatch !== pending) return;
+  state.inFlightBatch = null;
+  const repairItems = state.syncRepairItems ?? [];
+  state.syncRepairItems = null;
+  for (const repairItem of repairItems) {
+    await applyQueueItemAsync(state, repairItem);
+  }
+}
+
 async function drainLoop(state: NdjsonWriterState): Promise<void> {
   while (state.queue.length > 0) {
-    const item = state.queue[0];
+    const head = state.queue[0];
     await ensureDirAsync(state);
-    const truncateIndex =
-      item.kind === "line" ? state.queue.findIndex((queued) => queued.kind === "truncate") : 0;
-    const pendingEnd = truncateIndex === -1 ? state.queue.length : truncateIndex;
-    const pending = item.kind === "truncate" ? [item] : state.queue.slice(0, pendingEnd);
+    const pending = nextPendingBatch(state, head);
     state.inFlightBatch = pending;
-    try {
-      if (item.kind === "truncate") {
-        await fs.promises.writeFile(state.file, "");
-      } else {
-        rotateIfNeeded(state);
-        await fs.promises.appendFile(
-          state.file,
-
-          // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-          pending.map((queued) => (queued as { kind: "line"; line: string }).line).join(""),
-        );
-      }
-    } catch {}
-    for (const written of pending) {
-      if (state.queue[0] !== written) break;
-      state.queue.shift();
-    }
-    if (state.inFlightBatch === pending) {
-      state.inFlightBatch = null;
-      const repairItems = state.syncRepairItems;
-      state.syncRepairItems = null;
-      if (repairItems) {
-        for (const repairItem of repairItems) {
-          await applyQueueItemAsync(state, repairItem);
-        }
-      }
-    }
+    await writePendingBatch(state, head, pending);
+    dequeueWritten(state, pending);
+    await applySyncRepairs(state, pending);
   }
 }
 
 function drain(state: NdjsonWriterState): Promise<void> {
-  if (!state.drainPromise) {
-    state.drainPromise = Promise.resolve()
-      .then(() => drainLoop(state))
-      .finally(() => {
-        state.drainPromise = null;
-      });
-  }
+  state.drainPromise ??= Promise.resolve()
+    .then(() => drainLoop(state))
+    .finally(() => {
+      state.drainPromise = null;
+    });
   return state.drainPromise;
 }
 
@@ -384,10 +406,10 @@ export function createNdjsonLogger(options: NdjsonLoggerOptions): NdjsonLogger {
 
   return {
     log(obj: LspBoundaryValue): void {
-      const serialized = String(JSON.stringify(obj));
+      const serialized: string | undefined = JSON.stringify(obj);
       enqueue({
         kind: "line",
-        line: `${redactSecrets(serialized)}\n`,
+        line: `${redactSecrets(serialized ?? "undefined")}\n`,
       });
     },
     append(line: string): void {

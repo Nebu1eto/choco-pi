@@ -4,6 +4,7 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import {
   createAvailabilityChecker,
   resolveToolCommandWithInstallFallback,
@@ -47,8 +48,8 @@ export function isGitHubWorkflowFile(filePath: string): boolean {
 function toDiagnostic(issue: ActionlintIssue, filePath: string): Diagnostic {
   const line = issue.line && issue.line > 0 ? issue.line : 1;
   const column = issue.column && issue.column > 0 ? issue.column : 1;
-  const rule = issue.kind || "actionlint";
-  const message = issue.message || "GitHub Actions workflow issue";
+  const rule = nonEmpty(issue.kind) ?? "actionlint";
+  const message = nonEmpty(issue.message) ?? "GitHub Actions workflow issue";
   const idMessage = message
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -69,27 +70,29 @@ function toDiagnostic(issue: ActionlintIssue, filePath: string): Diagnostic {
   };
 }
 
+function parseActionlintJsonLines(output: string, filePath: string): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isActionlintIssue(parsed)) diagnostics.push(toDiagnostic(parsed, filePath));
+    } catch {}
+  }
+  return diagnostics;
+}
+
 export function parseActionlintJson(raw: string, filePath: string): Diagnostic[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
 
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed: unknown = JSON.parse(trimmed);
     if (!isActionlintOutput(parsed)) return [];
     const issues = Array.isArray(parsed) ? parsed : [parsed];
     return issues.map((issue) => toDiagnostic(issue, filePath));
   } catch {
-    const diagnostics: Diagnostic[] = [];
-    for (const line of trimmed.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (isActionlintIssue(parsed)) {
-          diagnostics.push(toDiagnostic(parsed, filePath));
-        }
-      } catch {}
-    }
-    return diagnostics;
+    return parseActionlintJsonLines(trimmed, filePath);
   }
 }
 

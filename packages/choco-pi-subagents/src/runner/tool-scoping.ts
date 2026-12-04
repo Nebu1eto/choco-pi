@@ -101,7 +101,9 @@ export function withLiveSystemPrompt(
     getSystemPromptSource: () => inner.getSystemPromptSource(),
     getAppendSystemPrompt: () => inner.getAppendSystemPrompt(),
     getAppendSystemPromptSources: () => inner.getAppendSystemPromptSources(),
-    extendResources: (paths) => inner.extendResources(paths),
+    extendResources: (paths) => {
+      inner.extendResources(paths);
+    },
     reload: (reloadOptions) => inner.reload(reloadOptions),
   };
 }
@@ -285,12 +287,12 @@ type ToolCallGuard = (name: string, input: HostValue) => string | undefined;
 interface ToolScopeRegistry {
   isToolAllowed(sessionManager: ToolScopeOwner, name: string): boolean;
   restrict(sessionManager: ToolScopeOwner, allows: (name: string) => boolean): void;
-  guardToolCalls?(sessionManager: ToolScopeOwner, guard: ToolCallGuard): void;
-  toolCallBlock?(
+  guardToolCalls?: (sessionManager: ToolScopeOwner, guard: ToolCallGuard) => void;
+  toolCallBlock?: (
     sessionManager: ToolScopeOwner,
     name: string,
     input: HostValue,
-  ): string | undefined;
+  ) => string | undefined;
 }
 
 interface ToolScopeRegistryCandidate {
@@ -324,7 +326,7 @@ function withCallGuards(registry: ToolScopeRegistry): Required<ToolScopeRegistry
 }
 
 function toolScopeRegistry(): Required<ToolScopeRegistry> {
-  const existing: HostValue = Object.getOwnPropertyDescriptor(globalThis, TOOL_SCOPE_SYMBOL)?.value;
+  const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, TOOL_SCOPE_SYMBOL)?.value;
   if (isToolScopeRegistry(existing)) return withCallGuards(existing);
   const scopes = new WeakMap<ToolScopeOwner, (name: string) => boolean>();
   const registry: ToolScopeRegistry = {

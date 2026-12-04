@@ -1,5 +1,5 @@
 import { setTimeout } from "node:timers/promises";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { arr, lit, num, obj, str } from "@earendil-works/pi-schema";
 import { matches } from "../schema-check.ts";
@@ -141,17 +141,19 @@ interface Frames {
 
 async function reportFrames(host: Host, phase: Phase): Promise<Frames> {
   const ui = host.session.extensionRunner.getUIContext();
-  const original = ui.setStatus;
+  const previous = Object.getOwnPropertyDescriptor(ui, "setStatus");
+  const original = ui.setStatus.bind(ui);
   const frames: unknown[] = [];
   ui.setStatus = (key, text) => {
     if (key === REPORT_STATUS_KEY && text !== undefined) frames.push(JSON.parse(text));
-    return original.call(ui, key, text);
+    original(key, text);
   };
   try {
     await host.session.prompt("/status");
     await host.session.prompt("/context");
   } finally {
-    ui.setStatus = original;
+    if (previous) Object.defineProperty(ui, "setStatus", previous);
+    else Reflect.deleteProperty(ui, "setStatus");
   }
   const statusFrame = frames.find((frame) => matches(StatusFrameSchema, frame));
   const contextFrame = frames.find((frame) => matches(ContextFrameSchema, frame));
@@ -321,7 +323,8 @@ async function boundary(host: Host, phase: Phase, expected: Expected): Promise<O
 }
 
 function computedPoint(host: Host, phase: Phase, expected: Expected): Observation[] {
-  const model = host.parent().ctx.model;
+  const hostModel = host.parent().ctx.model;
+  const model: Model<Api> | undefined = hostModel && { ...hostModel };
   const policy = model
     ? resolvePolicy(model, subjectOf(host).native, {
         softCap: phase.softCap,
@@ -346,7 +349,7 @@ function computedPoint(host: Host, phase: Phase, expected: Expected): Observatio
 
 function recordProviderTurn(host: Host): void {
   const last = host.session.messages.findLast((message) => message.role === "assistant");
-  if (!last || last.role !== "assistant" || last.api === "anthropic-messages") return;
+  if (last?.role !== "assistant" || last.api === "anthropic-messages") return;
   host.recorder.record("live-provider-turn", {
     transport: `${last.api} (usage from the assistant message, not the fetch ledger)`,
     stopReason: last.stopReason,

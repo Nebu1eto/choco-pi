@@ -8,6 +8,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { compile, lit, obj } from "@earendil-works/pi-schema";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { readAgentPreferencesAsync, renderPreferredLanguageLine } from "./agent-preferences.ts";
 import { createProcessSources } from "./host-bridge/sources.ts";
 import { isStaleContextError } from "./lifecycle.ts";
@@ -364,128 +365,129 @@ interface SuggestionAttempt {
 function reportFailure(ctx: ExtensionContext, error: RuntimeValue): void {
   if (isStaleContextError(error)) return;
   try {
-    ctx.ui.notify(
-      "Prompt suggestion failed: " + (error instanceof Error ? error.message : String(error)),
-      "error",
-    );
+    ctx.ui.notify("Prompt suggestion failed: " + errorMessage(error), "error");
   } catch (notifyError) {
     if (!isStaleContextError(notifyError)) throw notifyError;
+  }
+}
+
+type SuggestionCore = {
+  generate: NonNullable<PromptSuggestionOptions["generate"]>;
+  readPreferences: NonNullable<PromptSuggestionOptions["readPreferences"]>;
+  slot: PromptSuggestionSlot;
+  generation: number;
+  ownerSessionId: string | undefined;
+  pending: AbortController | undefined;
+};
+
+function renderSuggestion(core: SuggestionCore): void {
+  try {
+    core.slot.requestRender?.();
+  } catch (error) {
+    if (!isStaleContextError(error)) throw error;
+  }
+}
+
+function invalidateSuggestion(core: SuggestionCore): void {
+  core.generation += 1;
+  core.pending?.abort();
+  core.pending = undefined;
+  if (core.slot.text === undefined) return;
+  core.slot.text = undefined;
+  renderSuggestion(core);
+}
+
+function eligibleSession(ctx: ExtensionContext, sessionId: string | undefined): string | undefined {
+  if (ctx.mode !== "tui" || sessionId === undefined) return undefined;
+  if (ctx.sessionManager.getSessionId() !== sessionId) return undefined;
+  if (ctx.ui.getEditorText() !== "") return undefined;
+  if (agentContinuesUnprompted(ctx, sessionId)) return undefined;
+  return sessionId;
+}
+
+function beginSuggestion(
+  core: SuggestionCore,
+  ctx: ExtensionContext,
+): SuggestionAttempt | undefined {
+  invalidateSuggestion(core);
+  const attempt = core.generation;
+  const sessionId = eligibleSession(ctx, core.ownerSessionId);
+  if (sessionId === undefined) return undefined;
+  const branch = ctx.sessionManager.getBranch();
+  const transcript = suggestionTranscript(branch);
+  if (!transcript) return undefined;
+  const controller = new AbortController();
+  core.pending = controller;
+  const isCurrent = (): boolean =>
+    attempt === core.generation &&
+    !controller.signal.aborted &&
+    core.ownerSessionId === sessionId &&
+    ctx.sessionManager.getSessionId() === sessionId;
+  return { ctx, sessionId, transcript, branch, controller, isCurrent };
+}
+
+async function requestSuggestion(core: SuggestionCore, attempt: SuggestionAttempt): Promise<void> {
+  const { ctx, sessionId, transcript, branch, controller, isCurrent } = attempt;
+  const { enabled, language } = await core.readPreferences();
+  if (!enabled || !isCurrent()) return;
+  const allowedScripts = allowedSuggestionScripts(branch, language);
+  for (const modelName of [PROMPT_SUGGESTION_MODEL, PROMPT_SUGGESTION_FALLBACK_MODEL]) {
+    if (!isCurrent()) return;
+    let text: string | undefined;
+    try {
+      text = await core.generate({
+        ctx,
+        modelName,
+        transcript,
+        language,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+      });
+    } catch {
+      continue;
+    }
+    if (!isCurrent() || text === undefined) return;
+    if (!usesAllowedScripts(text, allowedScripts)) return;
+    if (agentContinuesUnprompted(ctx, sessionId)) return;
+    core.slot.text = text;
+    renderSuggestion(core);
+    return;
   }
 }
 
 export function createPromptSuggestionController(
   options: PromptSuggestionOptions = {},
 ): PromptSuggestionController {
-  const generate = options.generate ?? generatePromptSuggestion;
-  const readPreferences = options.readPreferences ?? readSuggestionPreferences;
-  const slot: PromptSuggestionSlot = {
-    text: undefined,
-    requestRender: undefined,
+  const core: SuggestionCore = {
+    generate: options.generate ?? generatePromptSuggestion,
+    readPreferences: options.readPreferences ?? readSuggestionPreferences,
+    slot: { text: undefined, requestRender: undefined },
+    generation: 0,
+    ownerSessionId: undefined,
+    pending: undefined,
   };
-  let generation = 0;
-  let ownerSessionId: string | undefined;
-  let pending: AbortController | undefined;
-
-  const render = (): void => {
-    try {
-      slot.requestRender?.();
-    } catch (error) {
-      if (!isStaleContextError(error)) throw error;
-    }
-  };
-
-  const invalidate = (): void => {
-    generation += 1;
-    pending?.abort();
-    pending = undefined;
-    if (slot.text === undefined) return;
-    slot.text = undefined;
-    render();
-  };
-
-  const begin = (ctx: ExtensionContext): SuggestionAttempt | undefined => {
-    invalidate();
-    const attempt = generation;
-    const sessionId = ownerSessionId;
-    if (ctx.mode !== "tui" || sessionId === undefined) return undefined;
-    if (ctx.sessionManager.getSessionId() !== sessionId) return undefined;
-    if (ctx.ui.getEditorText() !== "") return undefined;
-    if (agentContinuesUnprompted(ctx, sessionId)) return undefined;
-    const branch = ctx.sessionManager.getBranch();
-    const transcript = suggestionTranscript(branch);
-    if (!transcript) return undefined;
-    const controller = new AbortController();
-    pending = controller;
-    const isCurrent = (): boolean =>
-      attempt === generation &&
-      !controller.signal.aborted &&
-      ownerSessionId === sessionId &&
-      ctx.sessionManager.getSessionId() === sessionId;
-    return {
-      ctx,
-      sessionId,
-      transcript,
-      branch,
-      controller,
-      isCurrent,
-    };
-  };
-
-  const request = async ({
-    ctx,
-    sessionId,
-    transcript,
-    branch,
-    controller,
-    isCurrent,
-  }: SuggestionAttempt) => {
-    const { enabled, language } = await readPreferences();
-    if (!enabled || !isCurrent()) return;
-    const allowedScripts = allowedSuggestionScripts(branch, language);
-    for (const modelName of [PROMPT_SUGGESTION_MODEL, PROMPT_SUGGESTION_FALLBACK_MODEL]) {
-      if (!isCurrent()) return;
-      let text: string | undefined;
-      try {
-        text = await generate({
-          ctx,
-          modelName,
-          transcript,
-          language,
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-        });
-      } catch {
-        continue;
-      }
-      if (!isCurrent() || text === undefined) return;
-      if (!usesAllowedScripts(text, allowedScripts)) return;
-      if (agentContinuesUnprompted(ctx, sessionId)) return;
-      slot.text = text;
-      render();
-      return;
-    }
-  };
-
   return {
-    slot,
+    slot: core.slot,
     start(sessionId) {
-      invalidate();
-      ownerSessionId = sessionId;
+      invalidateSuggestion(core);
+      core.ownerSessionId = sessionId;
     },
-    invalidate,
+    invalidate: () => {
+      invalidateSuggestion(core);
+    },
     stop() {
-      invalidate();
-      ownerSessionId = undefined;
-      slot.requestRender = undefined;
+      invalidateSuggestion(core);
+      core.ownerSessionId = undefined;
+      core.slot.requestRender = undefined;
     },
     async settled(ctx) {
       let attempt: SuggestionAttempt | undefined;
       try {
-        attempt = begin(ctx);
-        if (attempt) await request(attempt);
+        attempt = beginSuggestion(core, ctx);
+        if (attempt) await requestSuggestion(core, attempt);
       } catch (error) {
         reportFailure(ctx, error);
       } finally {
-        if (attempt && pending === attempt.controller) pending = undefined;
+        if (attempt && core.pending === attempt.controller) core.pending = undefined;
       }
     },
   };

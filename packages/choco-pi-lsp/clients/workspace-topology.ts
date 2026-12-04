@@ -93,7 +93,9 @@ export function resetWorkspaceTopology(): void {
   for (const key of walkCache.keys()) deleteWalk(key);
 }
 
-registerIdleTimerRelease(() => releaseWorkspaceTopologyIdleTimers());
+registerIdleTimerRelease(() => {
+  releaseWorkspaceTopologyIdleTimers();
+});
 
 export function releaseWorkspaceTopologyIdleTimers(): void {
   for (const entry of dirMarkerCache.values()) {
@@ -126,7 +128,7 @@ export function getDirectoryMarkers(dir: string): DirectoryMarkers {
   const resolvedDir = path.resolve(dir);
   const dirMtimeMs = safeDirMtimeMs(resolvedDir);
   const cached = dirMarkerCache.get(resolvedDir);
-  if (cached && cached.dirMtimeMs === dirMtimeMs) {
+  if (cached?.dirMtimeMs === dirMtimeMs) {
     touchDirMarker(resolvedDir, cached);
     return cached.markers;
   }
@@ -289,7 +291,7 @@ export function findPiLensConfigMarkerInDir(dir: string): PiLensConfigMarker | u
   if (!markers.piLensConfigPath) return undefined;
   const stat = (() => {
     try {
-      return fs.statSync(markers.piLensConfigPath!);
+      return fs.statSync(markers.piLensConfigPath);
     } catch {
       return undefined;
     }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isObject, isString, type RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeArray, isRuntimeRecord, isString } from "./runtime-values.ts";
 
 const RESET_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 export class CodexResetError extends Error {}
@@ -10,10 +10,6 @@ export type CodexResetClient = {
   list(): Promise<CodexReset[]>;
   consume(creditId: string, requestId: string): Promise<string>;
 };
-
-function record(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
 
 export function createCodexResetClient(
   token: string,
@@ -47,7 +43,7 @@ export function createCodexResetClient(
         `Reset service returned HTTP ${response.status}.${body ? " Check usage before retrying." : ""}`,
       );
     try {
-      const payload: RuntimeValue = await response.json();
+      const payload: unknown = await response.json();
       return payload;
     } catch {
       throw new CodexResetError(
@@ -61,12 +57,12 @@ export function createCodexResetClient(
     accountId,
     async list() {
       const payload = await request();
-      if (!record(payload) || !Array.isArray(payload.credits))
+      if (!isRuntimeRecord(payload) || !isRuntimeArray(payload.credits))
         throw new CodexResetError("Invalid saved-reset response.");
       return payload.credits
         .flatMap((credit): CodexReset[] => {
           if (
-            !record(credit) ||
+            !isRuntimeRecord(credit) ||
             credit.status !== "available" ||
             !isString(credit.id) ||
             !credit.id
@@ -85,7 +81,7 @@ export function createCodexResetClient(
     },
     async consume(creditId, requestId) {
       const payload = await request({ credit_id: creditId, redeem_request_id: requestId });
-      if (!record(payload) || !isString(payload.code))
+      if (!isRuntimeRecord(payload) || !isString(payload.code))
         throw new CodexResetError("Reset outcome unknown. Check usage before retrying.");
       return payload.code;
     },
@@ -103,7 +99,9 @@ const OUTCOMES = new Map([
 
 async function refreshAfterReset(refresh: () => Promise<void>): Promise<void> {
   const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Error("Usage refresh timed out.")), 10_000);
+  const timer = setTimeout(() => {
+    timeout.reject(new Error("Usage refresh timed out."));
+  }, 10_000);
   try {
     await Promise.race([refresh(), timeout.promise]);
   } finally {
@@ -111,53 +109,81 @@ async function refreshAfterReset(refresh: () => Promise<void>): Promise<void> {
   }
 }
 
-export async function runCodexResetFlow(options: {
+type CodexResetFlowOptions = {
   client: CodexResetClient;
-  select(title: string, choices: string[]): Promise<string | undefined>;
-  isCurrent(): boolean;
-  refresh(): Promise<void>;
-}): Promise<string | undefined> {
+  select: (title: string, choices: string[]) => Promise<string | undefined>;
+  isCurrent: () => boolean;
+  refresh: () => Promise<void>;
+};
+
+async function pickReset(
+  select: CodexResetFlowOptions["select"],
+  resets: readonly CodexReset[],
+  isCurrent: () => boolean,
+): Promise<CodexReset | undefined> {
+  const labels = resets.map((reset, index) => `Reset ${index + 1} — expires ${reset.expiresAt}`);
+  const selected = await select("Saved ChatGPT resets (earliest expiry first)", [
+    "Cancel",
+    ...labels,
+  ]);
+  if (!isCurrent()) return undefined;
+  const reset = selected ? resets[labels.indexOf(selected)] : undefined;
+  if (!reset) return undefined;
+  const confirmed = await select(
+    `Spend this saved reset? Eligible ChatGPT usage windows will reset. This cannot be undone.\nExpires ${reset.expiresAt}`,
+    ["Cancel", "Use reset"],
+  );
+  if (!isCurrent() || confirmed !== "Use reset") return undefined;
+  return reset;
+}
+
+async function consumeReset(
+  client: CodexResetClient,
+  accountId: string,
+  reset: CodexReset,
+): Promise<string> {
+  const key = JSON.stringify([accountId, reset.id]);
+  const requestId = pendingRequests.get(key) ?? randomUUID();
+  pendingRequests.set(key, requestId);
+  try {
+    const code = await client.consume(reset.id, requestId);
+    if (OUTCOMES.has(code)) pendingRequests.delete(key);
+    return OUTCOMES.get(code) ?? "Unknown reset outcome. Check usage before retrying.";
+  } catch (error) {
+    if (!(error instanceof CodexResetError)) throw error;
+    return error.message;
+  }
+}
+
+async function resetFlow(
+  options: CodexResetFlowOptions,
+  accountId: string,
+): Promise<string | undefined> {
   const { client, select, isCurrent, refresh } = options;
-  const accountId = client.accountId;
+  const resets = await client.list();
+  if (!isCurrent()) return undefined;
+  if (resets.length === 0) return "No saved ChatGPT reset is available.";
+  const reset = await pickReset(select, resets, isCurrent);
+  if (!reset) return undefined;
+  let message = await consumeReset(client, accountId, reset);
+  if (!isCurrent()) return undefined;
+  try {
+    await refreshAfterReset(refresh);
+  } catch {
+    message += " Usage refresh failed; displayed data may be stale.";
+  }
+  if (!isCurrent()) return undefined;
+  return message;
+}
+
+export async function runCodexResetFlow(
+  options: CodexResetFlowOptions,
+): Promise<string | undefined> {
+  const accountId = options.client.accountId;
   if (activeAccounts.has(accountId)) return "A ChatGPT reset action is already in progress.";
   activeAccounts.add(accountId);
   try {
-    const resets = await client.list();
-    if (!isCurrent()) return;
-    if (resets.length === 0) return "No saved ChatGPT reset is available.";
-    const labels = resets.map((reset, index) => `Reset ${index + 1} — expires ${reset.expiresAt}`);
-    const selected = await select("Saved ChatGPT resets (earliest expiry first)", [
-      "Cancel",
-      ...labels,
-    ]);
-    if (!isCurrent()) return;
-    const reset = selected ? resets[labels.indexOf(selected)] : undefined;
-    if (!reset) return;
-    const confirmed = await select(
-      `Spend this saved reset? Eligible ChatGPT usage windows will reset. This cannot be undone.\nExpires ${reset.expiresAt}`,
-      ["Cancel", "Use reset"],
-    );
-    if (!isCurrent() || confirmed !== "Use reset") return;
-    const key = JSON.stringify([accountId, reset.id]);
-    const requestId = pendingRequests.get(key) ?? randomUUID();
-    pendingRequests.set(key, requestId);
-    let message: string;
-    try {
-      const code = await client.consume(reset.id, requestId);
-      if (OUTCOMES.has(code)) pendingRequests.delete(key);
-      message = OUTCOMES.get(code) ?? "Unknown reset outcome. Check usage before retrying.";
-    } catch (error) {
-      if (!(error instanceof CodexResetError)) throw error;
-      message = error.message;
-    }
-    if (!isCurrent()) return;
-    try {
-      await refreshAfterReset(refresh);
-    } catch {
-      message += " Usage refresh failed; displayed data may be stale.";
-    }
-    if (!isCurrent()) return;
-    return message;
+    return await resetFlow(options, accountId);
   } finally {
     activeAccounts.delete(accountId);
   }

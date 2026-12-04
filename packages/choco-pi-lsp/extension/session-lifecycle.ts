@@ -52,80 +52,353 @@ import {
   resetDispatchBaselines,
   warmDispatchAtSessionStart,
 } from "./process-state.ts";
-import { cleanStaleTsBuildInfo, dbg, getStableSessionId, log, notifyUi } from "./shared.ts";
+import {
+  cleanStaleTsBuildInfo,
+  dbg,
+  errorStack,
+  getStableSessionId,
+  log,
+  notifyUi,
+  settleAsync,
+} from "./shared.ts";
 import type { LazyToolRegistration } from "./tool-registrations.ts";
+import { readObjectProperty } from "../clients/runtime-guards.ts";
+
+type SessionStartCtx = Parameters<Parameters<ExtensionActivation["pi"]["on"]>[1]>[1];
+
+interface PrimarySessionStart {
+  readonly sessionStartFiredAt: number;
+  readonly sessionReason: string | undefined;
+  readonly stableSessionId: string | undefined;
+  readonly ctxCwd: string | undefined;
+  readonly cwd: string;
+  readonly isOwner: () => boolean;
+}
+
+function invalidateSessionOwnership(activation: ExtensionActivation): void {
+  activation.activationState.sessionToken += 1;
+}
+
+function claimSessionOwnership(activation: ExtensionActivation): () => boolean {
+  const { activationState } = activation;
+  invalidateSessionOwnership(activation);
+  const sessionToken = activationState.sessionToken;
+  return () => activationState.sessionToken === sessionToken;
+}
+
+function startBackgroundWarmups(): void {
+  void warmLspService().catch((cause: unknown) => {
+    logExtension({
+      subsystem: "lsp",
+      level: "warn",
+      message: `LSP warm failed: ${String(cause)}`,
+    });
+  });
+  void warmFormatters().catch((cause: unknown) => {
+    logExtension({
+      subsystem: "format",
+      level: "warn",
+      message: `formatter warm failed: ${String(cause)}`,
+    });
+  });
+}
+
+function logProjectTrust(activation: ExtensionActivation): void {
+  const trustState = adoptProjectTrustFromPorts(activation.hostPorts);
+  if (trustState !== "unknown") {
+    dbg(`session_start: project trust = ${trustState}`);
+  }
+  if (trustState === "untrusted") {
+    dbg(
+      "session_start: untrusted project — tool auto-install and LSP spawns are disabled for this session",
+    );
+  }
+}
+
+function restoreLazyToolSet(
+  activation: ExtensionActivation,
+  lazyTools: LazyToolRegistration,
+  sessionReason: string | undefined,
+  ctx: SessionStartCtx,
+): void {
+  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
+  const piWithActiveTools = activation.pi as {
+    getActiveTools?: () => string[];
+    setActiveTools?: (names: string[]) => void;
+  };
+  const getActiveTools = piWithActiveTools.getActiveTools;
+  const setActiveTools = piWithActiveTools.setActiveTools;
+  if (!getActiveTools || !setActiveTools) return;
+  const lazyNames = lazyTools.LAZY_TOOL_CATALOG.map((t) => t.name);
+  if (activation.getLensFlag("no-lazy-tools") === true) {
+    const active = getActiveTools();
+    const missing = lazyNames.filter((name) => !active.includes(name));
+    if (missing.length > 0) setActiveTools([...active, ...missing]);
+    return;
+  }
+  const freshSession = isFreshSessionStart(sessionReason);
+  if (freshSession) lazyTools.rememberedLazyTools.clear();
+  const plan = planToolSet(getActiveTools(), new Set(lazyNames), lazyTools.rememberedLazyTools);
+  if (!plan.changed) return;
+  setActiveTools(plan.desired);
+  recordToolSetMutation({
+    addedCount: plan.addedCount,
+    removedCount: plan.removedCount,
+    reason: freshSession ? "fresh_session_lazy_deactivation" : "session_rebuild_restore",
+    deferralApplies: supportsDeferredTools(readObjectProperty(ctx, "model")),
+  });
+}
+
+function startCrossProcessHousekeeping(cwd: string): void {
+  void registerInstance(cwd).catch(() => {});
+  void readInstanceRegistry()
+    .then((registry) => {
+      logVanishedInstances(registry);
+    })
+    .catch(() => {})
+    .finally(() => {
+      void sweepOrphans();
+    });
+  void sweepUntrackedOrphans();
+  void checkCrossProcessLspBudget();
+  void readCrossProcessTouchesForSessionStart({ cwd })
+    .then((entries) => {
+      if (entries.length === 0) return;
+      recordCrossProcessTouches(entries.map((e) => ({ path: e.path, reason: e.reason })));
+      dbg(`session_start: cross-process nudge — ${entries.length} file(s) from other instance(s)`);
+    })
+    .catch((cause: unknown) => {
+      dbg(`session_start: cross-process nudge read failed: ${String(cause)}`);
+    });
+}
+
+async function runSessionStartHandler(
+  activation: ExtensionActivation,
+  ctx: SessionStartCtx,
+  start: PrimarySessionStart,
+): Promise<void> {
+  const { runtime, getLensFlag, cacheManager, astGrepClient } = activation;
+  try {
+    await ensureLSPConfigInitialized(start.cwd);
+  } catch (cfgErr) {
+    dbg(`lsp config init failed: ${String(cfgErr)}`);
+  }
+  if (!start.isOwner()) return;
+
+  const bootstrapClientsStartedAt = Date.now();
+  const {
+    metricsClient,
+    todoScanner,
+    biomeClient,
+    ruffClient,
+    opengrepClient,
+    testRunnerClient,
+    goClient,
+    rustClient,
+  } = await loadBootstrapClients();
+  if (!start.isOwner()) return;
+  const bootstrapClientsDurationMs = Date.now() - bootstrapClientsStartedAt;
+  const handlerEnteredAt = Date.now();
+  await handleSessionStart({
+    ctxCwd: start.ctxCwd,
+    sessionStartFiredAt: start.sessionStartFiredAt,
+    sessionReason: start.sessionReason,
+    handlerEnteredAt,
+    bootstrapClientsStartedAt,
+    bootstrapClientsDurationMs,
+    getFlag: (name: string) => getLensFlag(name),
+    notify: (msg, level) => {
+      notifyUi(ctx, msg, level);
+    },
+    dbg,
+    log,
+    runtime,
+    metricsClient,
+    cacheManager,
+    todoScanner,
+    astGrepClient,
+    biomeClient,
+    ruffClient,
+    opengrepClient,
+    testRunnerClient,
+    goClient,
+    rustClient,
+    ensureTool: async (name: string) =>
+      (await import("../clients/installer/index.ts")).ensureTool(name),
+    cleanStaleTsBuildInfo,
+    resetDispatchBaselines,
+    resetLSPService,
+  });
+}
+
+function adoptForkedWidgetState(activation: ExtensionActivation, start: PrimarySessionStart): void {
+  const { activationState, runtime } = activation;
+  const { stableSessionId } = start;
+  const snapshot = activationState.pendingForkSnapshot;
+  if (!snapshot) return;
+  clearWidgetState();
+  importWidgetState(snapshot);
+  const forkedFileCount = snapshot.files.length;
+  activationState.pendingForkSnapshot = undefined;
+  let forkReadImport: { imported: number; dropped: number } | undefined;
+  if (activationState.pendingForkReadGuard) {
+    forkReadImport = runtime.readGuard.importState(activationState.pendingForkReadGuard);
+    activationState.pendingForkReadGuard = undefined;
+  }
+  if (stableSessionId) {
+    void saveSessionState(
+      start.cwd,
+      stableSessionId,
+      exportWidgetState(),
+      runtime.readGuard.exportState(),
+    );
+  }
+  dbg(
+    `session_start: fork — branched ${forkedFileCount} file(s) from source` +
+      (forkReadImport
+        ? `, read-guard +${forkReadImport.imported} (dropped ${forkReadImport.dropped})`
+        : ""),
+  );
+}
+
+function discardPendingFork(activation: ExtensionActivation): void {
+  activation.activationState.pendingForkSnapshot = undefined;
+  activation.activationState.pendingForkReadGuard = undefined;
+  clearWidgetState();
+}
+
+function rehydratedStateSummary(
+  dropped: number,
+  readImport: { imported: number; dropped: number },
+): string {
+  const droppedNote = dropped > 0 ? `, dropped ${dropped} stale` : "";
+  const readNote =
+    readImport.imported > 0 || readImport.dropped > 0
+      ? `; read-guard +${readImport.imported} read(s) (dropped ${readImport.dropped} stale)`
+      : "";
+  return droppedNote + readNote;
+}
+
+async function rehydratePersistedWidgetState(
+  activation: ExtensionActivation,
+  start: PrimarySessionStart,
+): Promise<void> {
+  const { stableSessionId } = start;
+  const reasonLabel = start.sessionReason ?? "startup";
+  discardPendingFork(activation);
+  if (!stableSessionId) {
+    dbg(`session_start: ${reasonLabel} — no stable session id (clean)`);
+    return;
+  }
+  const persisted = await loadSessionState(start.cwd, stableSessionId);
+  if (!start.isOwner()) return;
+  if (!persisted?.widget) {
+    dbg(`session_start: ${reasonLabel} ${stableSessionId} — no persisted state (clean)`);
+    return;
+  }
+  const fresh = await dropStaleFiles(persisted.widget, persisted.savedAt);
+  if (!start.isOwner()) return;
+  const dropped = persisted.widget.files.length - fresh.files.length;
+  importWidgetState(fresh);
+  const readImport = activation.runtime.readGuard.importState(persisted.readGuard);
+  dbg(
+    `session_start: ${reasonLabel} ${stableSessionId} — rehydrated ${fresh.files.length} file(s)` +
+      rehydratedStateSummary(dropped, readImport),
+  );
+}
+
+function restoreWidgetStateInPlace(
+  activation: ExtensionActivation,
+  start: PrimarySessionStart,
+): boolean {
+  const { activationState } = activation;
+  const startMode = sessionStartMode(start.sessionReason, !!activationState.pendingForkSnapshot);
+  if (startMode === "fork" && activationState.pendingForkSnapshot) {
+    adoptForkedWidgetState(activation, start);
+    return true;
+  }
+  if (startMode === "keep") {
+    dbg("session_start: reload — keeping widget state");
+    return true;
+  }
+  if (startMode === "clean") {
+    discardPendingFork(activation);
+    dbg("session_start: new — clean widget");
+    return true;
+  }
+  return false;
+}
+
+async function startPrimarySession(
+  activation: ExtensionActivation,
+  lazyTools: LazyToolRegistration,
+  ctx: SessionStartCtx,
+  start: PrimarySessionStart,
+): Promise<void> {
+  const { sessionReason, stableSessionId } = start;
+  try {
+    restoreLazyToolSet(activation, lazyTools, sessionReason, ctx);
+  } catch (toolSetErr) {
+    dbg(
+      `dynamic tool set restore failed (older pi host lacking getActiveTools/setActiveTools, or a genuine host error): ${String(toolSetErr)}`,
+    );
+  }
+
+  await configureWarmAttach(start.cwd);
+  if (!start.isOwner()) return;
+  startCrossProcessHousekeeping(start.cwd);
+  activation.updateRuntimeIdentityFromCtx(ctx);
+  await runSessionStartHandler(activation, ctx, start);
+  if (!start.isOwner()) return;
+  if (ctx.ui) {
+    const ui = ctx.ui;
+    activation.updateLspStatus((key, text) => {
+      ui.setStatus(key, text);
+    }, ui.theme);
+  }
+
+  activation.runtime.setSessionLifecycle({
+    sessionId: stableSessionId,
+    reason: sessionReason,
+  });
+  if (!restoreWidgetStateInPlace(activation, start)) {
+    await rehydratePersistedWidgetState(activation, start);
+    if (!start.isOwner()) return;
+  }
+
+  if (activation.activationState.lensWidgetVisible) {
+    activation.mountLensWidget(ctx.ui, readExtensionMode(ctx));
+  }
+}
 
 export function registerSessionStartHooks(
   activation: ExtensionActivation,
   lazyTools: LazyToolRegistration,
 ): void {
-  const {
-    pi,
-    hostPorts,
-    runtime,
-    contextInjectionHistory,
-    astGrepClient,
-    cacheManager,
-    activationState,
-    getLensFlag,
-    rememberOwnEventCtx,
-    refreshCtxDerivedPlumbing,
-    updateLspStatus,
-    mountLensWidget,
-    updateRuntimeIdentityFromCtx,
-  } = activation;
-  const { LAZY_TOOL_CATALOG, rememberedLazyTools } = lazyTools;
-  pi.on("resources_discover", async (_event, _ctx) => {
-    const skillsDir = resolvePackagePath(import.meta.url, "skills");
+  const { pi, runtime, contextInjectionHistory, activationState } = activation;
+  pi.on("resources_discover", (_event, _ctx) =>
+    settleAsync(() => {
+      const skillsDir = resolvePackagePath(import.meta.url, "skills");
 
-    return {
-      skillPaths: [skillsDir],
-    };
-  });
+      return {
+        skillPaths: [skillsDir],
+      };
+    }),
+  );
 
   pi.on("session_start", async (event, ctx) => {
     resumeIdleEvictionTimers();
     contextInjectionHistory.clear(getStableSessionId(ctx));
     warmDispatchAtSessionStart();
-    void warmLspService().catch((err) =>
-      logExtension({ subsystem: "lsp", level: "warn", message: `LSP warm failed: ${err}` }),
-    );
-    void warmFormatters().catch((err) =>
-      logExtension({
-        subsystem: "format",
-        level: "warn",
-        message: `formatter warm failed: ${err}`,
-      }),
-    );
-    rememberOwnEventCtx(ctx);
-    refreshCtxDerivedPlumbing();
+    startBackgroundWarmups();
+    activation.rememberOwnEventCtx(ctx);
+    activation.refreshCtxDerivedPlumbing();
     const sessionStartFiredAt = Date.now();
     try {
       dbg("session_start fired");
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      const sessionReason = (event as { reason?: string }).reason;
-
-      const trustState = adoptProjectTrustFromPorts(hostPorts);
-      if (trustState !== "unknown") {
-        dbg(`session_start: project trust = ${trustState}`);
-      }
-      if (trustState === "untrusted") {
-        dbg(
-          "session_start: untrusted project — tool auto-install and LSP spawns are disabled for this session",
-        );
-      }
-
-      const stableSessionId = (() => {
-        try {
-          // SAFETY: Pi session-start contexts provide a signature-compatible sessionManager accessor when present.
-          return (
-            ctx as { sessionManager?: { getSessionId?: () => string } }
-          )?.sessionManager?.getSessionId?.();
-        } catch {
-          return undefined;
-        }
-      })();
-
+      const sessionReason: string | undefined = event.reason;
+      logProjectTrust(activation);
+      const stableSessionId = getStableSessionId(ctx);
       const sessionStartDecision = decideSessionStart(ctx, stableSessionId);
       if (!sessionStartDecision.runFullSessionStart) {
         dbg(
@@ -134,198 +407,26 @@ export function registerSessionStartHooks(
         logConcurrentSessionBind({
           secondaryCount: sessionStartDecision.secondaryCount,
           sessionReason,
-          // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-          sameCwd: (ctx as { cwd?: string })?.cwd === process.cwd(),
+          sameCwd: ctx.cwd === process.cwd(),
         });
         return;
       }
-
-      try {
-        // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-        const piWithActiveTools = pi as {
-          getActiveTools?: () => string[];
-          setActiveTools?: (names: string[]) => void;
-        };
-        const getActiveTools = piWithActiveTools.getActiveTools;
-        const setActiveTools = piWithActiveTools.setActiveTools;
-        const lazyNames = LAZY_TOOL_CATALOG.map((t) => t.name);
-        if (getActiveTools && setActiveTools && getLensFlag("no-lazy-tools") === true) {
-          const active = getActiveTools();
-          const missing = lazyNames.filter((name) => !active.includes(name));
-          if (missing.length > 0) setActiveTools([...active, ...missing]);
-        } else if (getActiveTools && setActiveTools) {
-          if (isFreshSessionStart(sessionReason)) rememberedLazyTools.clear();
-          const plan = planToolSet(getActiveTools(), new Set(lazyNames), rememberedLazyTools);
-          if (plan.changed) {
-            setActiveTools(plan.desired);
-            recordToolSetMutation({
-              addedCount: plan.addedCount,
-              removedCount: plan.removedCount,
-              reason: isFreshSessionStart(sessionReason)
-                ? "fresh_session_lazy_deactivation"
-                : "session_rebuild_restore",
-              deferralApplies: supportsDeferredTools(
-                // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-                (ctx as { model?: Parameters<typeof supportsDeferredTools>[0] })?.model,
-              ),
-            });
-          }
-        }
-      } catch (toolSetErr) {
-        dbg(
-          `dynamic tool set restore failed (older pi host lacking getActiveTools/setActiveTools, or a genuine host error): ${toolSetErr}`,
-        );
-      }
-
-      await configureWarmAttach(ctx.cwd ?? process.cwd());
-      void registerInstance(ctx.cwd ?? process.cwd()).catch(() => {});
-      void readInstanceRegistry()
-        .then((registry) => logVanishedInstances(registry))
-        .catch(() => {})
-        .finally(() => {
-          void sweepOrphans();
-        });
-      void sweepUntrackedOrphans();
-      void checkCrossProcessLspBudget();
-      void readCrossProcessTouchesForSessionStart({
-        cwd: ctx.cwd ?? process.cwd(),
-      })
-        .then((entries) => {
-          if (entries.length === 0) return;
-          recordCrossProcessTouches(entries.map((e) => ({ path: e.path, reason: e.reason })));
-          dbg(
-            `session_start: cross-process nudge — ${entries.length} file(s) from other instance(s)`,
-          );
-        })
-        .catch((err) => {
-          dbg(`session_start: cross-process nudge read failed: ${err}`);
-        });
-      updateRuntimeIdentityFromCtx(ctx);
-      try {
-        await ensureLSPConfigInitialized(ctx.cwd ?? process.cwd());
-      } catch (cfgErr) {
-        dbg(`lsp config init failed: ${cfgErr}`);
-      }
-
-      const bootstrapClientsStartedAt = Date.now();
-      const {
-        metricsClient,
-        todoScanner,
-        biomeClient,
-        ruffClient,
-        opengrepClient,
-        testRunnerClient,
-        goClient,
-        rustClient,
-      } = await loadBootstrapClients();
-      const bootstrapClientsDurationMs = Date.now() - bootstrapClientsStartedAt;
-      const handlerEnteredAt = Date.now();
-      await handleSessionStart({
-        ctxCwd: ctx.cwd,
+      const ctxCwd: string | undefined = ctx.cwd;
+      await startPrimarySession(activation, lazyTools, ctx, {
         sessionStartFiredAt,
         sessionReason,
-        handlerEnteredAt,
-        bootstrapClientsStartedAt,
-        bootstrapClientsDurationMs,
-        getFlag: (name: string) => getLensFlag(name),
-        notify: (msg, level) => notifyUi(ctx, msg, level),
-        dbg,
-        log,
-        runtime,
-        metricsClient,
-        cacheManager,
-        todoScanner,
-        astGrepClient,
-        biomeClient,
-        ruffClient,
-        opengrepClient,
-        testRunnerClient,
-        goClient,
-        rustClient,
-        ensureTool: async (name: string) =>
-          (await import("../clients/installer/index.ts")).ensureTool(name),
-        cleanStaleTsBuildInfo,
-        resetDispatchBaselines,
-        resetLSPService,
+        stableSessionId,
+        ctxCwd,
+        cwd: ctxCwd ?? process.cwd(),
+        isOwner: claimSessionOwnership(activation),
       });
-      if (ctx.ui) updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
-
-      runtime.setSessionLifecycle({
-        sessionId: stableSessionId,
-        reason: sessionReason,
-      });
-
-      const reasonLabel = sessionReason ?? "startup";
-      const startMode = sessionStartMode(sessionReason, !!activationState.pendingForkSnapshot);
-      if (startMode === "fork" && activationState.pendingForkSnapshot) {
-        clearWidgetState();
-        importWidgetState(activationState.pendingForkSnapshot);
-        const forkedFileCount = activationState.pendingForkSnapshot.files.length;
-        activationState.pendingForkSnapshot = undefined;
-        let forkReadImport: { imported: number; dropped: number } | undefined;
-        if (activationState.pendingForkReadGuard) {
-          forkReadImport = runtime.readGuard.importState(activationState.pendingForkReadGuard);
-          activationState.pendingForkReadGuard = undefined;
-        }
-        if (stableSessionId) {
-          void saveSessionState(
-            ctx.cwd ?? process.cwd(),
-            stableSessionId,
-            exportWidgetState(),
-            runtime.readGuard.exportState(),
-          );
-        }
-        dbg(
-          `session_start: fork — branched ${forkedFileCount} file(s) from source` +
-            (forkReadImport
-              ? `, read-guard +${forkReadImport.imported} (dropped ${forkReadImport.dropped})`
-              : ""),
-        );
-      } else if (startMode === "keep") {
-        dbg("session_start: reload — keeping widget state");
-      } else if (startMode === "clean") {
-        activationState.pendingForkSnapshot = undefined;
-        activationState.pendingForkReadGuard = undefined;
-        clearWidgetState();
-        dbg("session_start: new — clean widget");
-      } else {
-        activationState.pendingForkSnapshot = undefined;
-        activationState.pendingForkReadGuard = undefined;
-        clearWidgetState();
-        if (stableSessionId) {
-          const persisted = await loadSessionState(ctx.cwd ?? process.cwd(), stableSessionId);
-          if (persisted?.widget) {
-            const fresh = await dropStaleFiles(persisted.widget, persisted.savedAt);
-            const dropped = persisted.widget.files.length - fresh.files.length;
-            importWidgetState(fresh);
-            const readImport = runtime.readGuard.importState(persisted.readGuard);
-            dbg(
-              `session_start: ${reasonLabel} ${stableSessionId} — rehydrated ${fresh.files.length} file(s)` +
-                (dropped > 0 ? `, dropped ${dropped} stale` : "") +
-                (readImport.imported > 0 || readImport.dropped > 0
-                  ? `; read-guard +${readImport.imported} read(s) (dropped ${readImport.dropped} stale)`
-                  : ""),
-            );
-          } else {
-            dbg(`session_start: ${reasonLabel} ${stableSessionId} — no persisted state (clean)`);
-          }
-        } else {
-          dbg(`session_start: ${reasonLabel} — no stable session id (clean)`);
-        }
-      }
-
-      if (activationState.lensWidgetVisible) {
-        mountLensWidget(ctx.ui, readExtensionMode(ctx));
-      }
     } catch (sessionErr) {
-      dbg(`session_start crashed: ${sessionErr}`);
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      dbg(`session_start crash stack: ${(sessionErr as Error).stack}`);
+      dbg(`session_start crashed: ${String(sessionErr)}`);
+      dbg(`session_start crash stack: ${errorStack(sessionErr)}`);
     }
   });
 
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  (pi as any).on("session_before_fork", () => {
+  pi.on("session_before_fork", () => {
     try {
       activationState.pendingForkSnapshot = exportWidgetState();
       activationState.pendingForkReadGuard = runtime.readGuard.exportState();
@@ -333,25 +434,15 @@ export function registerSessionStartHooks(
         `session_before_fork: stashed ${activationState.pendingForkSnapshot.files.length} file(s) + ${activationState.pendingForkReadGuard.reads.length} read-guard file(s) for the fork`,
       );
     } catch (forkErr) {
-      dbg(`session_before_fork crashed: ${forkErr}`);
+      dbg(`session_before_fork crashed: ${String(forkErr)}`);
     }
   });
 }
 
 export function registerSessionShutdown(activation: ExtensionActivation): void {
   const { pi, runtime, contextInjectionHistory } = activation;
-  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-  (pi as any).on("session_shutdown", (_event: RuntimeValue, ctx: RuntimeValue) => {
-    const stableSessionId = (() => {
-      try {
-        // SAFETY: Pi session-shutdown contexts provide a signature-compatible sessionManager accessor when present.
-        return (
-          ctx as { sessionManager?: { getSessionId?: () => string } }
-        )?.sessionManager?.getSessionId?.();
-      } catch {
-        return undefined;
-      }
-    })();
+  pi.on("session_shutdown", (_event: RuntimeValue, ctx: RuntimeValue) => {
+    const stableSessionId = getStableSessionId(ctx);
     contextInjectionHistory.clear(stableSessionId);
     const shutdownClassification = noteSessionShutdown(ctx, stableSessionId);
     if (shutdownClassification === "secondary") {
@@ -359,6 +450,7 @@ export function registerSessionShutdown(activation: ExtensionActivation): void {
       dbg("session_shutdown: concurrent secondary — skipping shared-infra teardown");
       return;
     }
+    invalidateSessionOwnership(activation);
 
     clearCachePrefixSession(stableSessionId);
 

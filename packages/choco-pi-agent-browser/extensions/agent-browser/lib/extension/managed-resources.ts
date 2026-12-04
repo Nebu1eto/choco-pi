@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import {
   extractExplicitSessionName,
@@ -13,16 +14,18 @@ import {
   findElectronLaunchRecordForSession,
   getActiveElectronRecords,
 } from "../orchestration/browser-run/session-state.ts";
-import type { ElectronLaunchRecord } from "../orchestration/electron-host/index.ts";
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import { isElectronLaunchRecord, type ElectronLaunchRecord } from "../electron/launch.ts";
+import { hasRuntimeType, isRecord, isRuntimeArray, type RuntimeRecord } from "../parsing.ts";
 import { extractUpstreamCommandTokens, type CompatibilityWorkaround } from "../runtime.ts";
 import {
   detailsReportCloseAllApplied,
+  getAgentBrowserBranchResults,
   getCleanupResultClosedManagedSessionIdentities,
   getCleanupResultsClosedManagedSessionIdentities,
   getManagedSessionOutcome,
   getRecognizedCompatibilityWorkaround,
   getSuccessfulToolResult,
+  type AgentBrowserBranchResult,
   type ElectronClosedManagedSessionIdentity,
 } from "./branch-restore.ts";
 
@@ -106,6 +109,22 @@ export function untrackOwnedManagedSessionFromBranchClose(
   sessions.delete(sessionName);
 }
 
+function getStringField(
+  record: RuntimeRecord<RuntimeValue> | undefined,
+  key: string,
+): string | undefined {
+  const value = record?.[key];
+  return hasRuntimeType(value, "string") ? value : undefined;
+}
+
+function isActiveSessionOutcome(outcome: RuntimeRecord<RuntimeValue> | undefined): boolean {
+  const status = getStringField(outcome, "status");
+  return (
+    outcome?.activeAfter === true &&
+    (status === "created" || status === "replaced" || status === "unchanged")
+  );
+}
+
 export function syncOwnedManagedSessionsFromResult(
   sessions: Map<string, OwnedManagedSession>,
   result: AgentToolResult<unknown>,
@@ -116,38 +135,27 @@ export function syncOwnedManagedSessionsFromResult(
     ? details.managedSessionOutcome
     : undefined;
   if (!outcome) return;
-  const succeeded = outcome.succeeded === true;
-  const status = hasRuntimeType(outcome.status, "string") ? outcome.status : undefined;
-  const currentSessionName = hasRuntimeType(outcome.currentSessionName, "string")
-    ? outcome.currentSessionName
-    : undefined;
-  const attemptedSessionName = hasRuntimeType(outcome.attemptedSessionName, "string")
-    ? outcome.attemptedSessionName
-    : undefined;
-  const namespace =
-    isRecord(details) && hasRuntimeType(details.namespace, "string")
-      ? details.namespace
-      : undefined;
-  if (
-    outcome.activeAfter === true &&
-    (status === "created" || status === "replaced" || status === "unchanged")
-  ) {
+  const currentSessionName = getStringField(outcome, "currentSessionName");
+  const namespace = getStringField(details, "namespace");
+  if (isActiveSessionOutcome(outcome)) {
     trackOwnedManagedSession(sessions, currentSessionName, cwd, {
       compatibilityWorkaround: getRecognizedCompatibilityWorkaround(
         details?.compatibilityWorkaround,
       ),
       headedManagedAutosaveDisabled: details?.managedSessionHeadedAutosaveDisabled === true,
-      headedManagedAutosaveInterval: hasRuntimeType(
-        details?.managedSessionHeadedAutosaveInterval,
-        "string",
-      )
-        ? details.managedSessionHeadedAutosaveInterval
-        : undefined,
+      headedManagedAutosaveInterval: getStringField(
+        details,
+        "managedSessionHeadedAutosaveInterval",
+      ),
       namespace,
     });
   }
-  if (succeeded && status === "closed") {
-    untrackOwnedManagedSession(sessions, attemptedSessionName ?? currentSessionName, namespace);
+  if (outcome.succeeded === true && outcome.status === "closed") {
+    untrackOwnedManagedSession(
+      sessions,
+      getStringField(outcome, "attemptedSessionName") ?? currentSessionName,
+      namespace,
+    );
   }
 }
 
@@ -265,21 +273,6 @@ export function getElectronHostLaunchRecordsForInput(options: {
   return options.branchRecords;
 }
 
-export function isElectronLaunchRecord<Value>(value: Value): value is Value & ElectronLaunchRecord {
-  if (!isRecord(value)) return false;
-  return (
-    value.version === 1 &&
-    value.launchedByWrapper === true &&
-    (value.namespace === undefined || hasRuntimeType(value.namespace, "string")) &&
-    hasRuntimeType(value.launchId, "string") &&
-    hasRuntimeType(value.appName, "string") &&
-    hasRuntimeType(value.executablePath, "string") &&
-    hasRuntimeType(value.userDataDir, "string") &&
-    hasRuntimeType(value.port, "number") &&
-    hasRuntimeType(value.createdAtMs, "number")
-  );
-}
-
 export function getCleanupResultsElectronRecords(
   cleanupResults: unknown[],
 ): ElectronLaunchRecord[] {
@@ -297,13 +290,13 @@ export function mergeElectronCleanupRecords(
   }
 }
 
-function setBranchRankForString<Value>(map: Map<string, number>, value: Value, rank: number): void {
+function setBranchRankForString(map: Map<string, number>, value: RuntimeValue, rank: number): void {
   if (hasRuntimeType(value, "string") && value.length > 0) map.set(value, rank);
 }
 
-function setBranchManagedSessionActive<SessionName>(
+function setBranchManagedSessionActive(
   events: BranchManagedResourceEvents,
-  sessionName: SessionName,
+  sessionName: RuntimeValue,
   namespace: string | undefined,
   rank: number,
 ): void {
@@ -313,156 +306,184 @@ function setBranchManagedSessionActive<SessionName>(
   events.managedSessionActiveRanks.set(key, rank);
 }
 
-export function collectBranchManagedResourceEvents(branch: unknown[]): BranchManagedResourceEvents {
-  const events: BranchManagedResourceEvents = {
+interface BranchResourceResultContext {
+  args: string[];
+  closeAllApplied: boolean;
+  command: string | undefined;
+  details: RuntimeRecord<RuntimeValue>;
+  endsClosed: boolean | undefined;
+  namespace: string | undefined;
+  outcome: RuntimeRecord<RuntimeValue> | undefined;
+  sessionName: string | undefined;
+  succeeded: boolean;
+}
+
+function getStringArgs(value: RuntimeValue): string[] {
+  return isRuntimeArray(value) && value.every((arg): arg is string => hasRuntimeType(arg, "string"))
+    ? value
+    : [];
+}
+
+function getBranchResourceResultContext({
+  details,
+  message,
+}: AgentBrowserBranchResult): BranchResourceResultContext {
+  const succeeded = getSuccessfulToolResult(details, message);
+  const args = getStringArgs(details.args);
+  return {
+    args,
+    closeAllApplied: detailsReportCloseAllApplied(details, succeeded),
+    command: getStringField(details, "command") ?? extractUpstreamCommandTokens(args)[0],
+    details,
+    endsClosed: getSuccessfulBatchCloseLifecycle(details.batchSteps)?.endsClosed,
+    namespace: getStringField(details, "namespace"),
+    outcome: getManagedSessionOutcome(details),
+    sessionName: getStringField(details, "sessionName"),
+    succeeded,
+  };
+}
+
+function marksManagedSessionActive(context: BranchResourceResultContext): boolean {
+  const { details } = context;
+  return (
+    details.usedImplicitSession === true ||
+    details.sessionMode === "fresh" ||
+    details.managedSessionHeadedAutosaveDisabled === true ||
+    hasRuntimeType(details.managedSessionHeadedAutosaveInterval, "string")
+  );
+}
+
+class BranchManagedResourceEventCollector {
+  readonly events: BranchManagedResourceEvents = {
     electronLaunchActiveRanks: new Map<string, number>(),
     electronLaunchCleanupRanks: new Map<string, number>(),
     managedSessionActiveIdentities: new Map<string, { namespace?: string; sessionName: string }>(),
     managedSessionActiveRanks: new Map<string, number>(),
     managedSessionCloseRanks: new Map<string, number>(),
   };
-  let eventRank = 0;
-  for (const entry of branch) {
-    if (!isRecord(entry) || entry.type !== "message") continue;
-    const message = isRecord(entry.message) ? entry.message : undefined;
-    if (!message || message.toolName !== "agent_browser") continue;
-    const details = isRecord(message.details) ? message.details : undefined;
-    if (!details) continue;
-    eventRank += 1;
-    const succeeded = getSuccessfulToolResult(details, message);
-    const args =
-      Array.isArray(details.args) && details.args.every((arg) => hasRuntimeType(arg, "string"))
-        ? details.args
-        : [];
-    const command = hasRuntimeType(details.command, "string")
-      ? details.command
-      : extractUpstreamCommandTokens(args)[0];
-    const sessionName = hasRuntimeType(details.sessionName, "string")
-      ? details.sessionName
-      : undefined;
-    const namespace = hasRuntimeType(details.namespace, "string") ? details.namespace : undefined;
-    const sessionMode =
-      details.sessionMode === "fresh" || details.sessionMode === "auto"
-        ? details.sessionMode
+  private rank = 0;
+
+  collect(result: AgentBrowserBranchResult): void {
+    this.rank += 1;
+    const context = getBranchResourceResultContext(result);
+    this.recordOutcome(context);
+    this.recordCommand(context);
+    if (context.closeAllApplied) this.recordCloseAll(context);
+    this.recordElectron(context.details, context.namespace);
+  }
+
+  private markClosed(sessionName: string | undefined, namespace: string | undefined): void {
+    setBranchRankForString(
+      this.events.managedSessionCloseRanks,
+      getSessionContextKey(sessionName, namespace),
+      this.rank,
+    );
+  }
+
+  private recordOutcome(context: BranchResourceResultContext): void {
+    const { namespace, outcome } = context;
+    const currentSessionName = getStringField(outcome, "currentSessionName");
+    if (isActiveSessionOutcome(outcome)) {
+      setBranchManagedSessionActive(this.events, currentSessionName, namespace, this.rank);
+    }
+    if (outcome?.succeeded === true && outcome.status === "closed") {
+      this.markClosed(
+        getStringField(outcome, "attemptedSessionName") ??
+          currentSessionName ??
+          context.sessionName,
+        namespace,
+      );
+    }
+    if (outcome?.status === "replaced" && outcome.replacedSessionClosed !== false) {
+      this.markClosed(
+        getStringField(outcome, "replacedSessionName"),
+        getStringField(outcome, "replacedSessionNamespace") ?? namespace,
+      );
+    }
+  }
+
+  private recordCommand(context: BranchResourceResultContext): void {
+    const { command, namespace, sessionName, succeeded } = context;
+    if (!succeeded) return;
+    if (!isCloseCommand(command)) {
+      if (sessionName && marksManagedSessionActive(context))
+        setBranchManagedSessionActive(this.events, sessionName, namespace, this.rank);
+      return;
+    }
+    this.markClosed(
+      extractExplicitSessionName(context.args) ??
+        sessionName ??
+        getStringField(context.outcome, "attemptedSessionName") ??
+        getStringField(context.outcome, "currentSessionName"),
+      namespace,
+    );
+  }
+
+  private recordCloseAll(context: BranchResourceResultContext): void {
+    const { namespace } = context;
+    const retainedSessionKey =
+      context.endsClosed === false
+        ? getSessionContextKey(context.sessionName, namespace)
         : undefined;
-    const usedImplicitSession = details.usedImplicitSession === true;
-    const explicitSessionName = extractExplicitSessionName(args);
-    const batchCloseLifecycle = getSuccessfulBatchCloseLifecycle(details.batchSteps);
-    const closeAllApplied = detailsReportCloseAllApplied(details, succeeded);
-    const outcome = getManagedSessionOutcome(details);
-    const outcomeSucceeded = outcome?.succeeded === true;
-    const outcomeStatus = hasRuntimeType(outcome?.status, "string") ? outcome.status : undefined;
-    const outcomeCurrentSessionName = hasRuntimeType(outcome?.currentSessionName, "string")
-      ? outcome.currentSessionName
-      : undefined;
-    const outcomeAttemptedSessionName = hasRuntimeType(outcome?.attemptedSessionName, "string")
-      ? outcome.attemptedSessionName
-      : undefined;
-    if (
-      outcome?.activeAfter === true &&
-      (outcomeStatus === "created" || outcomeStatus === "replaced" || outcomeStatus === "unchanged")
-    ) {
-      setBranchManagedSessionActive(events, outcomeCurrentSessionName, namespace, eventRank);
-    }
-    if (outcomeSucceeded && outcomeStatus === "closed") {
-      setBranchRankForString(
-        events.managedSessionCloseRanks,
-        getSessionContextKey(
-          outcomeAttemptedSessionName ?? outcomeCurrentSessionName ?? sessionName,
-          namespace,
-        ),
-        eventRank,
-      );
-    }
-    if (outcome && outcomeStatus === "replaced" && outcome.replacedSessionClosed !== false) {
-      const replacedSessionNamespace = hasRuntimeType(outcome.replacedSessionNamespace, "string")
-        ? outcome.replacedSessionNamespace
-        : namespace;
-      setBranchRankForString(
-        events.managedSessionCloseRanks,
-        getSessionContextKey(
-          hasRuntimeType(outcome.replacedSessionName, "string")
-            ? outcome.replacedSessionName
-            : undefined,
-          replacedSessionNamespace,
-        ),
-        eventRank,
-      );
-    }
-    if (
-      succeeded &&
-      !isCloseCommand(command) &&
-      sessionName &&
-      (usedImplicitSession ||
-        sessionMode === "fresh" ||
-        details.managedSessionHeadedAutosaveDisabled === true ||
-        hasRuntimeType(details.managedSessionHeadedAutosaveInterval, "string"))
-    ) {
-      setBranchManagedSessionActive(events, sessionName, namespace, eventRank);
-    }
-    if (succeeded && isCloseCommand(command)) {
-      setBranchRankForString(
-        events.managedSessionCloseRanks,
-        getSessionContextKey(
-          explicitSessionName ??
-            sessionName ??
-            outcomeAttemptedSessionName ??
-            outcomeCurrentSessionName,
-          namespace,
-        ),
-        eventRank,
-      );
-    }
-    if (closeAllApplied) {
-      const retainedSessionKey =
-        batchCloseLifecycle?.endsClosed === false
-          ? getSessionContextKey(sessionName, namespace)
-          : undefined;
-      for (const sessionKey of events.managedSessionActiveIdentities.keys()) {
-        if (
-          sessionKey !== retainedSessionKey &&
-          isAgentBrowserSessionIdentityKeyInNamespace(sessionKey, namespace)
-        ) {
-          events.managedSessionCloseRanks.set(sessionKey, eventRank);
-        }
+    for (const sessionKey of this.events.managedSessionActiveIdentities.keys()) {
+      if (
+        sessionKey !== retainedSessionKey &&
+        isAgentBrowserSessionIdentityKeyInNamespace(sessionKey, namespace)
+      ) {
+        this.events.managedSessionCloseRanks.set(sessionKey, this.rank);
       }
     }
+  }
 
+  private recordElectron(
+    details: RuntimeRecord<RuntimeValue>,
+    namespace: string | undefined,
+  ): void {
     const electron = isRecord(details.electron) ? details.electron : undefined;
     const launch =
       electron && isElectronLaunchRecord(electron.launch) ? electron.launch : undefined;
     if (launch && getActiveElectronRecords(new Map([[launch.launchId, launch]])).length > 0) {
-      events.electronLaunchActiveRanks.set(launch.launchId, eventRank);
+      this.events.electronLaunchActiveRanks.set(launch.launchId, this.rank);
     }
     const cleanup = isRecord(electron?.cleanup) ? electron.cleanup : undefined;
-    const cleanupRecords = Array.isArray(cleanup?.records) ? cleanup.records : [];
-    for (const cleanupRecord of cleanupRecords) {
-      if (isElectronLaunchRecord(cleanupRecord))
-        events.electronLaunchCleanupRanks.set(cleanupRecord.launchId, eventRank);
+    const cleanupRecords = isRuntimeArray(cleanup?.records) ? cleanup.records : [];
+    for (const cleanupRecord of cleanupRecords.filter(isElectronLaunchRecord)) {
+      this.events.electronLaunchCleanupRanks.set(cleanupRecord.launchId, this.rank);
     }
-    const cleanupResults = Array.isArray(cleanup?.results) ? cleanup.results : [];
-    for (const cleanupResult of cleanupResults) {
-      if (isRecord(cleanupResult) && isElectronLaunchRecord(cleanupResult.record)) {
-        events.electronLaunchCleanupRanks.set(cleanupResult.record.launchId, eventRank);
-      }
-      for (const identity of getCleanupResultClosedManagedSessionIdentities(
-        cleanupResult,
-        namespace,
-      )) {
-        events.managedSessionCloseRanks.set(
-          getSessionContextKey(identity.sessionName, identity.namespace) ?? identity.sessionName,
-          eventRank,
-        );
-      }
+    const cleanupResults = isRuntimeArray(cleanup?.results) ? cleanup.results : [];
+    for (const cleanupResult of cleanupResults) this.recordCleanupResult(cleanupResult, namespace);
+  }
+
+  private recordCleanupResult(cleanupResult: RuntimeValue, namespace: string | undefined): void {
+    if (isRecord(cleanupResult) && isElectronLaunchRecord(cleanupResult.record)) {
+      this.events.electronLaunchCleanupRanks.set(cleanupResult.record.launchId, this.rank);
+    }
+    for (const identity of getCleanupResultClosedManagedSessionIdentities(
+      cleanupResult,
+      namespace,
+    )) {
+      this.events.managedSessionCloseRanks.set(
+        getSessionContextKey(identity.sessionName, identity.namespace) ?? identity.sessionName,
+        this.rank,
+      );
     }
   }
-  return events;
+}
+
+export function collectBranchManagedResourceEvents(branch: unknown[]): BranchManagedResourceEvents {
+  const collector = new BranchManagedResourceEventCollector();
+  for (const result of getAgentBrowserBranchResults(branch)) collector.collect(result);
+  return collector.events;
 }
 
 export function getCleanupResultsPreservedUserDataDirs(cleanupResults: unknown[]): string[] {
   const userDataDirs = new Set<string>();
   for (const result of cleanupResults) {
-    if (!isRecord(result) || !Array.isArray(result.steps) || !isElectronLaunchRecord(result.record))
+    if (
+      !isRecord(result) ||
+      !isRuntimeArray(result.steps) ||
+      !isElectronLaunchRecord(result.record)
+    )
       continue;
     const userDataDirStep = result.steps.find(
       (step) => isRecord(step) && step.resource === "user-data-dir",
@@ -602,7 +623,7 @@ export class KeyedAsyncExecutionQueue {
     try {
       return await entry.queue.run(async () => {
         await barrier;
-        return await work();
+        return work();
       });
     } finally {
       entry.users -= 1;
@@ -621,7 +642,7 @@ export class KeyedAsyncExecutionQueue {
     this.barriers.set(namespaceKey, barrier);
     const drains = [...this.entries]
       .filter(([key]) => isAgentBrowserSessionIdentityKeyInNamespace(key, namespace))
-      .map(([, { queue }]) => queue.run(async () => undefined));
+      .map(([, { queue }]) => queue.run(() => Promise.resolve(undefined)));
     await previous;
     await Promise.all(drains);
     try {

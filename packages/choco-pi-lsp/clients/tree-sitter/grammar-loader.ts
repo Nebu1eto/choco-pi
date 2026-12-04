@@ -1,4 +1,4 @@
-import { isFunction, type LspBoundaryValue } from "../runtime-guards.ts";
+import type { LspBoundaryValue } from "../runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -7,7 +7,7 @@ import {
   recordDegradation,
   recordDegradationOnce,
 } from "../degradation-ledger.ts";
-import { loadWebTreeSitter } from "../deps/web-tree-sitter.ts";
+import { loadWebTreeSitter, type WebTreeSitter } from "../deps/web-tree-sitter.ts";
 import { transientRetryDelayMs } from "../dispatch/runners/utils/availability-policy.ts";
 import {
   downloadGrammarDetailed,
@@ -140,18 +140,6 @@ export function findGrammarsDir(): string {
   if (grammarsDir && fs.existsSync(path.join(grammarsDir, "tree-sitter-typescript.wasm"))) {
     return grammarsDir;
   }
-
-  try {
-    const wasmsOut = path.join(
-      path.dirname(_require.resolve("tree-sitter-wasms/package.json")),
-      "out",
-    );
-    if (fs.existsSync(wasmsOut)) return wasmsOut;
-  } catch {}
-
-  const cwdWasms = path.join(process.cwd(), "node_modules", "tree-sitter-wasms", "out");
-  if (fs.existsSync(cwdWasms)) return cwdWasms;
-
   return "";
 }
 
@@ -295,18 +283,18 @@ function recordGrammarFailure(
     retryDelayMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + retryDelayMs,
   );
 
-  const unavailable = retryable
-    ? `tree-sitter grammar '${grammarFile}' is unavailable — symbol search, ` +
-      `module reports and structural rules for this language will be degraded. ` +
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      `${detail} choco-pi-lsp will retry automatically in ${Math.round((retryDelayMs as number) / 1000)}s; ` +
-      `if the problem persists, allow the package manager's build scripts ` +
-      `(pnpm approve-builds / bun trustedDependencies) or restore network access.`
-    : `tree-sitter grammar '${grammarFile}' is unavailable — symbol search, ` +
-      `module reports and structural rules for this language will be degraded. ` +
-      `${detail} The grammar source reports it does not exist (not a network problem), so this will not ` +
-      `resolve on retry. Fix: reinstall with a manager that runs postinstall, allow its build scripts ` +
-      `(pnpm approve-builds / bun trustedDependencies), or restore network access.`;
+  const unavailable =
+    retryDelayMs !== undefined
+      ? `tree-sitter grammar '${grammarFile}' is unavailable — symbol search, ` +
+        `module reports and structural rules for this language will be degraded. ` +
+        `${detail} choco-pi-lsp will retry automatically in ${Math.round(retryDelayMs / 1000)}s; ` +
+        `if the problem persists, allow the package manager's build scripts ` +
+        `(pnpm approve-builds / bun trustedDependencies) or restore network access.`
+      : `tree-sitter grammar '${grammarFile}' is unavailable — symbol search, ` +
+        `module reports and structural rules for this language will be degraded. ` +
+        `${detail} The grammar source reports it does not exist (not a network problem), so this will not ` +
+        `resolve on retry. Fix: reinstall with a manager that runs postinstall, allow its build scripts ` +
+        `(pnpm approve-builds / bun trustedDependencies), or restore network access.`;
 
   logTreeSitterDiagnostic({
     subsystem: "tree-sitter-client",
@@ -390,22 +378,19 @@ export async function init(core: TreeSitterClientInternals): Promise<boolean> {
         throw err;
       }
 
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      const anyMod = mod as any;
-      const ParserClass = anyMod.Parser || anyMod.default || anyMod;
+      const ParserClass: WebTreeSitter["Parser"] | undefined = mod.Parser;
 
-      if (!ParserClass || !isFunction(ParserClass.init)) {
+      if (!ParserClass || !(ParserClass.init instanceof Function)) {
         dbg(core, "Parser class not found or missing init method");
         return false;
       }
 
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      core.ParserClass = ParserClass as any;
+      core.ParserClass = ParserClass;
       core.LanguageLoader = mod.Language;
 
-      const wasmPath = resolveWebTreeSitterAsset("tree-sitter.wasm");
+      const wasmPath = resolveWebTreeSitterAsset("web-tree-sitter.wasm");
       if (!wasmPath) {
-        dbg(core, "Could not resolve tree-sitter.wasm");
+        dbg(core, "Could not resolve web-tree-sitter.wasm");
         return false;
       }
       const wasmDir = path.dirname(wasmPath);
@@ -422,7 +407,7 @@ export async function init(core: TreeSitterClientInternals): Promise<boolean> {
       return true;
     } catch (err) {
       core.client.reportWasmAbort(err);
-      dbg(core, `Init error: ${err}`);
+      dbg(core, `Init error: ${String(err)}`);
       return false;
     } finally {
       core.initPromise = null;
@@ -434,6 +419,55 @@ export async function init(core: TreeSitterClientInternals): Promise<boolean> {
 
 export function resetLoadStateForSession(core: TreeSitterClientInternals): void {
   core.webTreeSitterLoadFailed = false;
+}
+
+function isGrammarBlocked(core: TreeSitterClientInternals, grammarFile: string): boolean {
+  const blockReason = grammarBlockReason(grammarFile);
+  if (!blockReason) return false;
+  dbg(core, `Grammar ${grammarFile} blocked on this runtime — ${blockReason}`);
+  recordDegradation({
+    kind: "grammar-blocked",
+    subject: grammarFile,
+    reason: blockReason,
+  });
+  return true;
+}
+
+async function locateGrammar(
+  core: TreeSitterClientInternals,
+  grammarFile: string,
+): Promise<string | undefined> {
+  const resolved = resolveGrammarFile(core, grammarFile);
+  if (resolved) return resolved;
+  if (await ensureGrammar(core, grammarFile)) return resolveGrammarFile(core, grammarFile);
+  return resolved;
+}
+
+async function instantiateLanguage(
+  core: TreeSitterClientInternals,
+  languageId: string,
+  grammarPath: string,
+  grammarFile: string,
+): Promise<TreeSitterLanguage | null> {
+  try {
+    if (!core.LanguageLoader?.load) {
+      dbg(core, `LanguageLoader.load not available`);
+      return null;
+    }
+    dbg(core, `Calling Language.load...`);
+    const language = await core.LanguageLoader.load(grammarPath);
+    dbg(core, `Language loaded: ${language.name ?? "unknown"}`);
+    if (language) {
+      core.languages.set(languageId, language);
+    }
+    return language;
+  } catch (err) {
+    if (!core.client.reportWasmAbort(err)) {
+      recordGrammarLoadFailure(core, grammarPath, grammarFile, err);
+    }
+    dbg(core, `Language load error: ${String(err)}`);
+    return null;
+  }
 }
 
 export async function loadLanguage(
@@ -459,23 +493,9 @@ export async function loadLanguage(
     return null;
   }
 
-  const blockReason = grammarBlockReason(grammarFile);
-  if (blockReason) {
-    dbg(core, `Grammar ${grammarFile} blocked on this runtime — ${blockReason}`);
-    recordDegradation({
-      kind: "grammar-blocked",
-      subject: grammarFile,
-      reason: blockReason,
-    });
-    return null;
-  }
+  if (isGrammarBlocked(core, grammarFile)) return null;
 
-  let grammarPath = resolveGrammarFile(core, grammarFile);
-  if (!grammarPath) {
-    if (await ensureGrammar(core, grammarFile)) {
-      grammarPath = resolveGrammarFile(core, grammarFile);
-    }
-  }
+  const grammarPath = await locateGrammar(core, grammarFile);
   dbg(core, `Grammar path: ${grammarPath}, exists: ${grammarPath && fs.existsSync(grammarPath)}`);
 
   if (!grammarPath || !fs.existsSync(grammarPath)) {
@@ -483,25 +503,7 @@ export async function loadLanguage(
     return null;
   }
 
-  try {
-    if (!core.LanguageLoader?.load) {
-      dbg(core, `LanguageLoader.load not available`);
-      return null;
-    }
-    dbg(core, `Calling Language.load...`);
-    const language = await core.LanguageLoader.load(grammarPath);
-    dbg(core, `Language loaded: ${language?.name || "unknown"}`);
-    if (language) {
-      core.languages.set(languageId, language);
-    }
-    return language;
-  } catch (err) {
-    if (!core.client.reportWasmAbort(err)) {
-      recordGrammarLoadFailure(core, grammarPath, grammarFile, err);
-    }
-    dbg(core, `Language load error: ${err}`);
-    return null;
-  }
+  return instantiateLanguage(core, languageId, grammarPath, grammarFile);
 }
 
 export async function getParser(

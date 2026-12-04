@@ -53,7 +53,7 @@ export function isLauncherReadablePath(value: string): boolean {
   return true;
 }
 
-export function manifestProblems(manifest: InstallManifest): string[] {
+function fieldProblems(manifest: InstallManifest): string[] {
   const problems: string[] = [];
   const absolute: [string, string | null][] = [
     ["home", manifest.home],
@@ -68,14 +68,33 @@ export function manifestProblems(manifest: InstallManifest): string[] {
   }
   if (!isLauncherReadablePath(manifest.node_path))
     problems.push("node_path contains characters JSON escapes");
-  if (manifest.bun_path !== undefined && manifest.bun_path !== null) {
-    if (!isLauncherReadablePath(manifest.bun_path))
-      problems.push("bun_path contains characters JSON escapes");
-  }
+  const bunPath = manifest.bun_path ?? null;
+  if (bunPath !== null && !isLauncherReadablePath(bunPath))
+    problems.push("bun_path contains characters JSON escapes");
   if (!Number.isFinite(Date.parse(manifest.installed_at)))
     problems.push("installed_at is not a timestamp");
   if (!Number.isFinite(Date.parse(manifest.updated_at)))
     problems.push("updated_at is not a timestamp");
+  return problems;
+}
+
+function createdPathProblem(
+  manifest: InstallManifest,
+  reserved: ReadonlySet<string>,
+  created: string,
+): string | undefined {
+  if (!isNormalizedAbsolute(created))
+    return `created path is not a normalized absolute path: ${created}`;
+  if (created === manifest.bin_link) return undefined;
+  if (reserved.has(created) || !isInside(manifest.home, created))
+    return `created path is outside the installer-owned part of the home: ${created}`;
+  if (USER_STATE_ENTRIES.some((entry) => isInside(path.join(manifest.home, entry), created)))
+    return `created path is inside user state: ${created}`;
+  return undefined;
+}
+
+function createdPathProblems(manifest: InstallManifest): string[] {
+  const problems: string[] = [];
   const reserved = new Set([
     manifest.home,
     ...USER_STATE_ENTRIES.map((entry) => path.join(manifest.home, entry)),
@@ -84,19 +103,14 @@ export function manifestProblems(manifest: InstallManifest): string[] {
   for (const created of manifest.created) {
     if (seen.has(created)) problems.push(`created path listed twice: ${created}`);
     seen.add(created);
-    if (!isNormalizedAbsolute(created)) {
-      problems.push(`created path is not a normalized absolute path: ${created}`);
-    } else if (created === manifest.bin_link) {
-      continue;
-    } else if (reserved.has(created) || !isInside(manifest.home, created)) {
-      problems.push(`created path is outside the installer-owned part of the home: ${created}`);
-    } else if (
-      USER_STATE_ENTRIES.some((entry) => isInside(path.join(manifest.home, entry), created))
-    ) {
-      problems.push(`created path is inside user state: ${created}`);
-    }
+    const problem = createdPathProblem(manifest, reserved, created);
+    if (problem !== undefined) problems.push(problem);
   }
   return problems;
+}
+
+export function manifestProblems(manifest: InstallManifest): string[] {
+  return [...fieldProblems(manifest), ...createdPathProblems(manifest)];
 }
 
 export function parseInstallManifest(text: string, origin: string): InstallManifest {

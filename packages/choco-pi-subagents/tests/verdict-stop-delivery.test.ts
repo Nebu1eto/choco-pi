@@ -34,7 +34,9 @@ interface Setup {
 
 async function setup(t: TestContext, maxConcurrent: number): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-verdict-delivery-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const h = harness({ maxConcurrent });

@@ -22,7 +22,7 @@ export interface RateLimitInfo {
 export class ActivityMonitor {
   private entries: ActivityEntry[] = [];
   private readonly maxEntries = 10;
-  private listeners = new Set<() => void>();
+  private readonly listeners = new Set<() => void>();
   private rateLimitInfo: RateLimitInfo = {
     used: 0,
     max: 10,

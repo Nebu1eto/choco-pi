@@ -86,9 +86,9 @@ async function send(sessionId: string, fetch: typeof globalThis.fetch) {
 test("a refused request fails before any transport call; the next request decides afresh", async () => {
   const sessionId = `refusal-${Date.now()}`;
   let calls = 0;
-  const fetch: typeof globalThis.fetch = async () => {
+  const fetch: typeof globalThis.fetch = () => {
     calls++;
-    return completed();
+    return Promise.resolve(completed());
   };
   try {
     recordCodexRequestDecision(sessionId, "compaction cancelled: fixture exits text");
@@ -111,9 +111,9 @@ test("a refusal for one session never blocks another session's request", async (
   const refusedSession = `refused-${Date.now()}`;
   const otherSession = `other-${Date.now()}`;
   let calls = 0;
-  const fetch: typeof globalThis.fetch = async () => {
+  const fetch: typeof globalThis.fetch = () => {
     calls++;
-    return completed();
+    return Promise.resolve(completed());
   };
   try {
     recordCodexRequestDecision(refusedSession, "refused");
@@ -179,8 +179,8 @@ async function opaqueSession(run: (rig: Awaited<ReturnType<typeof opaqueRig>>) =
     join(agentDir, "choco-pi-codex.json"),
     JSON.stringify({ compaction: { responsesCompaction: false } }),
   );
-  const previous = process.env["PI_CODING_AGENT_DIR"];
-  process.env["PI_CODING_AGENT_DIR"] = agentDir;
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
   const rig = await opaqueRig();
   try {
     await run(rig);
@@ -190,12 +190,37 @@ async function opaqueSession(run: (rig: Awaited<ReturnType<typeof opaqueRig>>) =
     await rig.emit(SHUTDOWN_EVENT);
     rig.dispose();
     if (previous === undefined) Reflect.deleteProperty(process.env, "PI_CODING_AGENT_DIR");
-    else process.env["PI_CODING_AGENT_DIR"] = previous;
+    else process.env.PI_CODING_AGENT_DIR = previous;
     await rm(agentDir, { recursive: true, force: true });
   }
 }
 
-async function opaqueRig() {
+const opaqueGuardFactory: ExtensionFactory = (pi) => {
+  const runtime = createCodexExtensionRuntime(pi);
+  runtime.configureDiagnostics = () => Promise.resolve();
+  runtime.startPrewarm = () => undefined;
+  runtime.execEnv = () => ({});
+  registerCodexEvents(
+    pi,
+    runtime,
+    { applyConfig() {}, ensureOptionalTools() {} },
+    {
+      invalidateUsageStatus() {},
+      applyConfig() {},
+      refreshUsageStatus: () => Promise.resolve(),
+    },
+    {
+      prepare: () => Promise.resolve(),
+      refreshPromptTools: (prompt: string) => prompt,
+      checkpointNotebook: () => Promise.resolve(),
+      shutdownHost: () => Promise.resolve(),
+      shutdown: () => Promise.resolve(),
+    },
+    { applyConfig() {}, shutdown() {} },
+  );
+};
+
+function seedOpaqueCheckpointSession() {
   const manager = SessionManager.inMemory();
   const kept = manager.appendMessage({ role: "user", content: "earlier work", timestamp: 1 });
   const entryId = manager.appendCompaction("placeholder", kept, 1000, {
@@ -203,40 +228,15 @@ async function opaqueRig() {
     schemaVersion: 1,
   });
   manager.appendMessage({ role: "user", content: "after the checkpoint", timestamp: 2 });
-  const sessionId = manager.getSessionId();
-  const records: LaneRecord[] = [];
-  const notices: string[] = [];
-  const sdk = await createSdkFixture();
-  const cwd = process.cwd();
-  const factory: ExtensionFactory = (pi) => {
-    const runtime = createCodexExtensionRuntime(pi);
-    runtime.configureDiagnostics = () => Promise.resolve();
-    runtime.startPrewarm = () => undefined;
-    runtime.execEnv = () => ({});
-    registerCodexEvents(
-      pi,
-      runtime,
-      { applyConfig() {}, ensureOptionalTools() {} },
-      {
-        invalidateUsageStatus() {},
-        applyConfig() {},
-        refreshUsageStatus: () => Promise.resolve(),
-      },
-      {
-        prepare: () => Promise.resolve(),
-        refreshPromptTools: (prompt: string) => prompt,
-        checkpointNotebook: () => Promise.resolve(),
-        shutdownHost: () => Promise.resolve(),
-        shutdown: () => Promise.resolve(),
-      },
-      { applyConfig() {}, shutdown() {} },
-    );
-  };
+  return { manager, entryId, sessionId: manager.getSessionId() };
+}
+
+async function loadOpaqueGuardExtension(cwd: string) {
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir: cwd,
     eventBus: createEventBus(),
-    extensionFactories: [{ name: "codex-opaque-guard", factory }],
+    extensionFactories: [{ name: "codex-opaque-guard", factory: opaqueGuardFactory }],
     noExtensions: true,
     disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
     noSkills: true,
@@ -249,26 +249,30 @@ async function opaqueRig() {
   assert.deepEqual(loaded.errors, []);
   const extension = loaded.extensions.find((entry) => entry.path === "<inline:codex-opaque-guard>");
   assert.ok(extension);
-  const extensionRuntime = loaded.runtime;
-  const runner = new HeadlessRunner(
-    [extension],
-    extensionRuntime,
-    cwd,
-    manager,
-    sdk.ctx.modelRegistry,
-  );
-  let currentModel: Model<Api> = model;
+  return { extension, extensionRuntime: loaded.runtime };
+}
+
+function bindOpaqueRunner(
+  runner: HeadlessRunner,
+  sdk: Awaited<ReturnType<typeof createSdkFixture>>,
+  sink: {
+    readonly manager: SessionManager;
+    readonly records: LaneRecord[];
+    readonly notices: string[];
+    readonly currentModel: () => Model<Api>;
+  },
+): void {
   runner.bindCore(
     {
       ...sdk.pi,
       refreshTools() {},
       appendEntry: (name, data) => {
-        if (isLaneRecord(data)) records.push(data);
-        manager.appendCustomEntry(name, data);
+        if (isLaneRecord(data)) sink.records.push(data);
+        sink.manager.appendCustomEntry(name, data);
       },
     },
     {
-      getModel: () => currentModel,
+      getModel: sink.currentModel,
       getScopedModels: () => [],
       isIdle: () => true,
       isProjectTrusted: () => false,
@@ -284,9 +288,54 @@ async function opaqueRig() {
   runner.setUIContext({
     ...runner.getUIContext(),
     notify: (message: string) => {
-      notices.push(message);
+      sink.notices.push(message);
     },
   });
+}
+
+function promptThroughRunner(
+  runner: HeadlessRunner,
+  sessionId: string,
+  hooks: { readonly settle: () => void; readonly onFetch: () => void },
+) {
+  return createOpenAICodexProviderStream(
+    model,
+    normalizeContext({ messages: [{ role: "user", content: "next", timestamp: 3 }] }),
+    {
+      apiKey: tokenFor("fixture-account"),
+      sessionId,
+      transport: "sse",
+      maxRetries: 0,
+      fetch: () => {
+        hooks.onFetch();
+        return Promise.resolve(completed());
+      },
+      onPayload: async (payload) => {
+        const next = await runner.emitBeforeProviderRequest(payload);
+        hooks.settle();
+        return next;
+      },
+    },
+    { useResponsesLite: () => false, onPreparedPayload: assertCodexRequestAllowed },
+  ).result();
+}
+
+async function opaqueRig() {
+  const { manager, entryId, sessionId } = seedOpaqueCheckpointSession();
+  const records: LaneRecord[] = [];
+  const notices: string[] = [];
+  const sdk = await createSdkFixture();
+  const cwd = process.cwd();
+  const { extension, extensionRuntime } = await loadOpaqueGuardExtension(cwd);
+  const runner = new HeadlessRunner(
+    [extension],
+    extensionRuntime,
+    cwd,
+    manager,
+    sdk.ctx.modelRegistry,
+  );
+  let currentModel: Model<Api> = model;
+  bindOpaqueRunner(runner, sdk, { manager, records, notices, currentModel: () => currentModel });
   const failures: ExtensionError[] = [];
   runner.onError((error) => {
     failures.push(error);
@@ -301,27 +350,9 @@ async function opaqueRig() {
     return result;
   };
   let fetchCalls = 0;
-  const prompt = () =>
-    createOpenAICodexProviderStream(
-      model,
-      normalizeContext({ messages: [{ role: "user", content: "next", timestamp: 3 }] }),
-      {
-        apiKey: tokenFor("fixture-account"),
-        sessionId,
-        transport: "sse",
-        maxRetries: 0,
-        fetch: async () => {
-          fetchCalls++;
-          return completed();
-        },
-        onPayload: async (payload) => {
-          const next = await runner.emitBeforeProviderRequest(payload);
-          settle();
-          return next;
-        },
-      },
-      { useResponsesLite: () => false, onPreparedPayload: assertCodexRequestAllowed },
-    ).result();
+  const onFetch = () => {
+    fetchCalls++;
+  };
   return {
     dispose: () => {
       extensionRuntime.invalidate();
@@ -336,7 +367,7 @@ async function opaqueRig() {
     records,
     notices,
     emit,
-    prompt,
+    prompt: () => promptThroughRunner(runner, sessionId, { settle, onFetch }),
     fetchCalls: () => fetchCalls,
   };
 }
@@ -355,8 +386,8 @@ test("opaque Codex checkpoint, responsesCompaction off, no sidecar: the prompt i
     const refusals = rig.records.filter((record) => record.event === "refuse");
     assert.equal(refusals.length, 1, "one refuse record");
     assert.equal(refusals[0]?.reason, "opaque-checkpoint");
-    assert.equal(refusals[0]?.checkpointEntryId, rig.entryId);
-    assert.equal(refusals[0]?.provider, "codex");
+    assert.equal(refusals[0].checkpointEntryId, rig.entryId);
+    assert.equal(refusals[0].provider, "codex");
     const cancelled = await rig.emit(manualCompactEvent());
     assert.ok(isCancel(cancelled));
     assert.equal(rig.records.filter((record) => record.event === "cancel").length, 1);

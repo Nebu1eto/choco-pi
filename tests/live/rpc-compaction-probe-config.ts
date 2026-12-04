@@ -24,7 +24,7 @@ import {
   MANUAL_ONLY_LIVE_MODELS,
   SWITCH_ONLY_LIVE_MODELS,
 } from "./background-compaction/budget.ts";
-import { isJsonRecord, type JsonRecord } from "../../profile/extensions/lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonObject } from "@choco-pi/shared/json";
 
 export const USAGE = `Manual, billable real-Pi RPC compaction probe (never run by the unit suite).
 
@@ -98,11 +98,7 @@ export function defaultSwitchModel(model: string): string | undefined {
   return APPROVED_LIVE_MODELS.find(sameProvider) ?? SWITCH_ONLY_LIVE_MODELS.find(sameProvider);
 }
 
-export function parseCli(
-  argv: readonly string[],
-  checkout: string,
-  env: NodeJS.ProcessEnv = process.env,
-): ParsedCli {
+function readCliValues(argv: readonly string[]) {
   const { values } = parseArgs({
     args: [...argv],
     strict: true,
@@ -125,14 +121,56 @@ export function parseCli(
       help: { type: "boolean", default: false },
     },
   });
-  if (values.help) return { help: true };
-  const model = values.model;
+  return values;
+}
+
+function approvedSubject(model: string | undefined) {
   if (model === undefined) throw new Error("Missing --model");
   const separator = model.indexOf("/");
   if (separator <= 0 || separator === model.length - 1)
     throw new Error("--model must be provider/model");
   if (!APPROVED_LIVE_MODELS.includes(model))
     throw new Error(`Unapproved live model ${model}; approved: ${APPROVED_LIVE_MODELS.join(", ")}`);
+  return { model, provider: model.slice(0, separator), modelId: model.slice(separator + 1) };
+}
+
+function checkedSwitchModel(
+  model: string,
+  provider: string,
+  requested: string | undefined,
+): string | undefined {
+  const switchModel = requested ?? defaultSwitchModel(model);
+  if (switchModel === undefined) return undefined;
+  if (switchModel === model || !switchModel.startsWith(`${provider}/`))
+    throw new Error(`--switch-model must be another ${provider} model`);
+  if (!APPROVED_LIVE_MODELS.includes(switchModel) && !SWITCH_ONLY_LIVE_MODELS.includes(switchModel))
+    throw new Error(`Unapproved switch model ${switchModel}`);
+  return switchModel;
+}
+
+function requireLiveRunInputs(
+  values: Pick<ReturnType<typeof readCliValues>, "dry-run" | "pi-launcher" | "capture">,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (values["dry-run"]) return;
+  if (env.CHOCO_PI_LIVE_E2E !== "1")
+    throw new Error("A live probe run requires CHOCO_PI_LIVE_E2E=1 (or --dry-run)");
+  if (values["pi-launcher"] === undefined) throw new Error("Missing --pi-launcher");
+  if (values.capture === undefined) throw new Error("Missing --capture");
+}
+
+function resolvedOptional(path: string | undefined): string | undefined {
+  return path === undefined ? undefined : resolve(path);
+}
+
+export function parseCli(
+  argv: readonly string[],
+  checkout: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedCli {
+  const values = readCliValues(argv);
+  if (values.help) return { help: true };
+  const { model, provider, modelId } = approvedSubject(values.model);
   const logic = pickOne("--logic", values.logic, ["server-side", "choco-pi"]);
   const background = pickOne("--background", values.background, ["on", "off", "both"]);
   const point = pickOne("--point", values.point, ["auto", "manual", "both"]);
@@ -143,36 +181,20 @@ export function parseCli(
     );
   if (MANUAL_ONLY_LIVE_MODELS.includes(model) && point !== "manual")
     throw new Error(`${model} runs manual cells only: pass --point manual`);
-  const provider = model.slice(0, separator);
-  const switchModel = values["switch-model"] ?? defaultSwitchModel(model);
-  if (switchModel !== undefined) {
-    if (switchModel === model || !switchModel.startsWith(`${provider}/`))
-      throw new Error(`--switch-model must be another ${provider} model`);
-    if (
-      !APPROVED_LIVE_MODELS.includes(switchModel) &&
-      !SWITCH_ONLY_LIVE_MODELS.includes(switchModel)
-    )
-      throw new Error(`Unapproved switch model ${switchModel}`);
-  }
+  const switchModel = checkedSwitchModel(model, provider, values["switch-model"]);
   const softCap = pickOne("--soft-cap", values["soft-cap"], CONTEXT_PRESET_VALUES);
   const compactionPoint = pickOne(
     "--compaction-point",
     values["compaction-point"],
     CONTEXT_PRESET_VALUES,
   );
-  const dryRun = values["dry-run"];
-  const launcher = values["pi-launcher"];
-  const capture = values.capture;
-  if (!dryRun && env.CHOCO_PI_LIVE_E2E !== "1")
-    throw new Error("A live probe run requires CHOCO_PI_LIVE_E2E=1 (or --dry-run)");
-  if (!dryRun && launcher === undefined) throw new Error("Missing --pi-launcher");
-  if (!dryRun && capture === undefined) throw new Error("Missing --capture");
+  requireLiveRunInputs(values, env);
   return {
     help: false,
     options: {
       model,
       provider,
-      modelId: model.slice(separator + 1),
+      modelId,
       logic,
       text: logic === "choco-pi" || text === "on",
       switchModel,
@@ -180,13 +202,13 @@ export function parseCli(
       points: point === "both" ? ["manual", "auto"] : [point],
       softCap,
       compactionPoint,
-      launcher: launcher === undefined ? undefined : resolve(launcher),
-      capture: capture === undefined ? undefined : resolve(capture),
+      launcher: resolvedOptional(values["pi-launcher"]),
+      capture: resolvedOptional(values.capture),
       source: resolve(values["source-agent-dir"]),
       checkout,
       caseTimeoutMs: positiveInteger("--case-timeout-ms", values["case-timeout-ms"]),
       seedTurns: positiveInteger("--seed-turns", values["seed-turns"]),
-      dryRun,
+      dryRun: values["dry-run"],
     },
   };
 }
@@ -293,10 +315,9 @@ async function readOptional(path: string): Promise<string | undefined> {
   }
 }
 
-function parseObject(text: string, path: string): JsonRecord {
-  const parsed: JsonRecord | JsonRecord[string] = JSON.parse(text);
-  if (Array.isArray(parsed) || !isJsonRecord(parsed))
-    throw new Error(`${path} is not a JSON object`);
+function parseObject(text: string, path: string): JsonObject {
+  const parsed = jsonObjectOf(parseJsonValue(text));
+  if (parsed === undefined) throw new Error(`${path} is not a JSON object`);
   return parsed;
 }
 
@@ -325,13 +346,37 @@ export interface LaunchSettings {
   readonly sidecarReserveTokens: number;
 }
 
+export type ProbeBackgroundCompaction = {
+  readonly enabled: boolean;
+  readonly text: boolean;
+  readonly codexNative: boolean;
+  readonly anthropicNative: boolean;
+  readonly prepareAt: number;
+  readonly hysteresis: number;
+  readonly minReductionTokens: number;
+  readonly reserveTokens: number;
+  readonly cooldownMs: number;
+  readonly retryBaseMs: number;
+  readonly timeoutMs: number;
+};
+
 export interface AgentFiles {
-  readonly settingsOverrides: JsonRecord;
-  readonly settings: string;
-  readonly backgroundSidecar: string;
-  readonly codexConfig: string;
+  readonly settingsOverrides: JsonObject;
+  readonly settings: JsonObject;
+  readonly backgroundCompaction: ProbeBackgroundCompaction;
+  readonly codex: JsonObject;
   readonly systemPrompt: string;
   readonly systemPromptSource: "SYSTEM.md" | "none";
+}
+
+async function readCodexSource(
+  sourceSections: JsonObject,
+  codexSource: string,
+): Promise<JsonObject> {
+  const section = jsonObjectOf(sourceSections.codex);
+  if (section) return section;
+  const codexText = await readOptional(codexSource);
+  return codexText === undefined ? {} : parseObject(codexText, codexSource);
 }
 
 export async function buildAgentFiles(
@@ -342,7 +387,8 @@ export async function buildAgentFiles(
   const switches = logicSwitches(options.logic, options.text);
   const settingsPath = join(options.source, "settings.json");
   const sourceSettings = parseObject(await readFile(settingsPath, "utf8"), settingsPath);
-  const settingsOverrides: JsonRecord = {
+  const sourceSections = jsonObjectOf(sourceSettings.chocoPi) ?? {};
+  const settingsOverrides: JsonObject = {
     packages: [
       join(options.checkout, "packages/choco-pi-compaction"),
       join(options.checkout, "packages/choco-pi-codex"),
@@ -355,40 +401,38 @@ export async function buildAgentFiles(
     [CONTEXT_SOFT_CAP_KEY]: options.softCap,
     [AUTO_COMPACTION_POINT_KEY]: options.compactionPoint,
   };
-  const codexText = await readOptional(codexSource);
-  const codex = codexText === undefined ? {} : parseObject(codexText, codexSource);
-  const codexCompaction = codex["compaction"];
-  const compaction: JsonRecord = {};
-  if (!Array.isArray(codexCompaction) && isJsonRecord(codexCompaction))
-    Object.assign(compaction, codexCompaction);
-  compaction["responsesCompaction"] = switches.responsesCompaction;
-  const codexConfig: JsonRecord = { ...codex, compaction };
+  const codex = await readCodexSource(sourceSections, codexSource);
+  const compaction: JsonObject = { ...jsonObjectOf(codex.compaction) };
+  compaction.responsesCompaction = switches.responsesCompaction;
+  const codexSection: JsonObject = { ...codex, compaction };
   const systemSource = await readOptional(join(options.source, "SYSTEM.md"));
   const systemPrompt =
     systemSource === undefined
       ? `${SYSTEM_PROMPT_FIRST_LINE}\n`
       : `${SYSTEM_PROMPT_FIRST_LINE}\n\n${systemSource}`;
+  const backgroundCompaction: ProbeBackgroundCompaction = {
+    enabled: launch.background,
+    text: switches.text,
+    codexNative: switches.codexNative,
+    anthropicNative: switches.anthropicNative,
+    prepareAt: SIDECAR_PREPARE_AT,
+    hysteresis: SIDECAR_HYSTERESIS,
+    minReductionTokens: 0,
+    reserveTokens: launch.sidecarReserveTokens,
+    cooldownMs: 0,
+    retryBaseMs: 0,
+    timeoutMs: 180_000,
+  };
+  const chocoPi: JsonObject = {
+    ...sourceSections,
+    backgroundCompaction,
+    codex: codexSection,
+  };
   return {
     settingsOverrides,
-    settings: JSON.stringify({ ...sourceSettings, ...settingsOverrides }, null, 2),
-    backgroundSidecar: JSON.stringify(
-      {
-        enabled: launch.background,
-        text: switches.text,
-        codexNative: switches.codexNative,
-        anthropicNative: switches.anthropicNative,
-        prepareAt: SIDECAR_PREPARE_AT,
-        hysteresis: SIDECAR_HYSTERESIS,
-        minReductionTokens: 0,
-        reserveTokens: launch.sidecarReserveTokens,
-        cooldownMs: 0,
-        retryBaseMs: 0,
-        timeoutMs: 180_000,
-      },
-      null,
-      2,
-    ),
-    codexConfig: JSON.stringify(codexConfig, null, 2),
+    settings: { ...sourceSettings, ...settingsOverrides, chocoPi },
+    backgroundCompaction,
+    codex: codexSection,
     systemPrompt,
     systemPromptSource: systemSource === undefined ? "none" : "SYSTEM.md",
   };

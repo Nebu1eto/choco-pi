@@ -3,7 +3,13 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isObject, isString, type RuntimeValue } from "../../lib/runtime-values.ts";
+import {
+  isRuntimeRecord,
+  isObject,
+  isRuntimeArray,
+  isString,
+  type RuntimeValue,
+} from "../../lib/runtime-values.ts";
 
 export type HiddenPaths = () => readonly string[];
 
@@ -112,10 +118,11 @@ function stringArguments(input: RuntimeValue, toolName: string): StringArgument[
     }
     if (!isObject(value) || value === null || seen.has(value)) continue;
     seen.add(value);
-    if (Array.isArray(value)) {
+    if (isRuntimeArray(value)) {
       for (const entry of value) pending.push({ value: entry, field });
       continue;
     }
+    if (!isRuntimeRecord(value)) continue;
     for (const [key, entry] of Object.entries(value)) {
       out.push({ text: key, written: false });
       pending.push({ value: entry, field: key });
@@ -147,18 +154,24 @@ function pathForms(text: string): string[] {
   return [...forms].filter((form) => form.length > 0);
 }
 
+function foldedTextNames(
+  fold: (text: string) => string,
+  texts: ReadonlySet<string>,
+  needles: readonly string[],
+): boolean {
+  for (const source of texts) {
+    const haystack = fold(source);
+    if (needles.some((needle) => namedAt(haystack, needle))) return true;
+  }
+  return false;
+}
+
 function namesInText(text: string, file: HiddenFile): boolean {
   const keyed = comparisonKey(text, file.caseInsensitive);
   const texts = new Set([keyed, comparisonKey(percentDecoded(text), file.caseInsensitive)]);
   for (const fold of FOLDS) {
     if (fold(file.names.at(-1) ?? "").length === 0) continue;
-    const needles = file.names.map(fold);
-    for (const source of texts) {
-      const haystack = fold(source);
-      for (const needle of needles) {
-        if (namedAt(haystack, needle)) return true;
-      }
-    }
+    if (foldedTextNames(fold, texts, file.names.map(fold))) return true;
   }
   return false;
 }
@@ -196,16 +209,24 @@ export async function hiddenTargetOf(
       isAbsolute(form) ? resolve(form) : resolve(root, form),
     );
     for (const file of files) {
-      if (!value.written && namesInText(value.text, file)) return file.path;
-      for (const candidate of candidates) {
-        if (comparisonKey(candidate, file.caseInsensitive) === file.key) return file.path;
-        if (file.identity && sameIdentity(file.identity, await identity(candidate))) {
-          return file.path;
-        }
-      }
+      if (await argumentTargets(value, candidates, file, identity)) return file.path;
     }
   }
   return undefined;
+}
+
+async function argumentTargets(
+  value: StringArgument,
+  candidates: readonly string[],
+  file: HiddenFile,
+  identity: (path: string) => Promise<Identity | undefined>,
+): Promise<boolean> {
+  if (!value.written && namesInText(value.text, file)) return true;
+  for (const candidate of candidates) {
+    if (comparisonKey(candidate, file.caseInsensitive) === file.key) return true;
+    if (file.identity && sameIdentity(file.identity, await identity(candidate))) return true;
+  }
+  return false;
 }
 
 export function hiddenFileRefusal(path: string, toolName: string): string {

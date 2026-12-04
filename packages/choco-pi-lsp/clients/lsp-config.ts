@@ -14,6 +14,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   assignFlagConfigSection,
+  ensureConfigSection,
+  type LensFlagSpec,
+  type MutableConfigDictionary,
   flagConfigSectionKeys,
   flagValueFromConfig,
   getLensFlagSpec,
@@ -23,8 +26,6 @@ import {
 } from "./lsp-flag-registry.ts";
 import { findNestedProjectMutationValue, type PiLensProjectConfig } from "./project-lsp-config.ts";
 import { typeAcquisitionEnabledFromConfig } from "./lsp/typescript-config.ts";
-
-interface MutableConfigDictionary extends Record<string, LspDictionaryValue> {}
 
 export type PiLensFormatMode = "deferred" | "immediate";
 
@@ -125,8 +126,7 @@ export function persistPiLensGlobalConfigKey(
       const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8")) as unknown;
 
       if (parsed && isObjectRecord(parsed) && !Array.isArray(parsed)) {
-        // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-        raw = parsed as Record<string, LspDictionaryValue>;
+        raw = parsed;
       }
     } catch {}
     const segments = configKey.split(".");
@@ -154,108 +154,91 @@ export function persistPiLensGlobalConfigKey(
 
 function asConfigObject(value: LspBoundaryValue): Record<string, LspDictionaryValue> | undefined {
   if (!value || !isObjectRecord(value) || Array.isArray(value)) return undefined;
-  // SAFETY: TypeBox established a non-array object, so string-key access preserves its runtime values.
-  return value as Record<string, LspDictionaryValue>;
+  return value;
 }
 
-function parsePiLensGlobalConfig(
-  parsed: LspBoundaryValue,
-  configPath: string,
-): PiLensGlobalConfig | undefined {
-  if (!parsed || !isObjectRecord(parsed)) return undefined;
+type ConfigWarning = (reason: string) => void;
 
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const raw = parsed as Record<string, LspDictionaryValue>;
-  const warnInvalid = (reason: string) => warnInvalidGlobalConfigOnce(configPath, reason);
-
-  const config: Record<string, LspDictionaryValue> = {};
-
-  for (const spec of LENS_FLAGS) {
-    if (spec.readGlobal) continue;
-    assignFlagConfigSection(raw, config, spec.configKey, warnInvalid);
-  }
-
-  const ignore = Array.isArray(raw.ignore)
-    ? raw.ignore.filter((p): p is string => isString(p))
-    : undefined;
+function parseIgnorePatterns(raw: MutableConfigDictionary, config: MutableConfigDictionary): void {
+  const ignore = Array.isArray(raw.ignore) ? raw.ignore.filter((p) => isString(p)) : undefined;
   if (ignore && ignore.length > 0) config.ignore = ignore;
+}
 
+function parseDispatchSection(
+  raw: MutableConfigDictionary,
+  config: MutableConfigDictionary,
+  warnInvalid: ConfigWarning,
+): void {
   const dispatch = asConfigObject(raw.dispatch);
-  if (dispatch) {
-    const floor = dispatch.runnerTimeoutFloorMs;
-
-    if (isFiniteNumber(floor) && Number.isFinite(floor) && floor > 0) {
-      config.dispatch = { runnerTimeoutFloorMs: floor };
-    } else {
-      if ("runnerTimeoutFloorMs" in dispatch) {
-        warnInvalid("dispatch.runnerTimeoutFloorMs must be a positive finite number");
-      }
-      config.dispatch = { runnerTimeoutFloorMs: undefined };
-    }
+  if (!dispatch) return;
+  const floor = dispatch.runnerTimeoutFloorMs;
+  if (isFiniteNumber(floor) && Number.isFinite(floor) && floor > 0) {
+    config.dispatch = { runnerTimeoutFloorMs: floor };
+    return;
   }
-
-  const typeAcquisition = asConfigObject(raw.typeAcquisition);
-  if (typeAcquisition) {
-    if (isBoolean(typeAcquisition.enabled)) {
-      config.typeAcquisition = { enabled: typeAcquisition.enabled };
-    } else {
-      if ("enabled" in typeAcquisition) {
-        warnInvalid("typeAcquisition.enabled must be a boolean");
-      }
-      config.typeAcquisition = { enabled: undefined };
-    }
+  if ("runnerTimeoutFloorMs" in dispatch) {
+    warnInvalid("dispatch.runnerTimeoutFloorMs must be a positive finite number");
   }
+  config.dispatch = { runnerTimeoutFloorMs: undefined };
+}
 
+function parseBooleanSection(
+  raw: MutableConfigDictionary,
+  config: MutableConfigDictionary,
+  section: { name: "typeAcquisition" | "widget"; field: "enabled" | "visible" },
+  warnInvalid: ConfigWarning,
+): void {
+  const source = asConfigObject(raw[section.name]);
+  if (!source) return;
+  const value = source[section.field];
+  if (isBoolean(value)) {
+    config[section.name] = { [section.field]: value };
+    return;
+  }
+  if (section.field in source) {
+    warnInvalid(`${section.name}.${section.field} must be a boolean`);
+  }
+  config[section.name] = { [section.field]: undefined };
+}
+
+function parseAutoFixMaxFixes(
+  raw: MutableConfigDictionary,
+  config: MutableConfigDictionary,
+  warnInvalid: ConfigWarning,
+): void {
   const autoFix = asConfigObject(asConfigObject(raw.actionableWarnings)?.autoFix);
-  if (autoFix && "maxFixes" in autoFix) {
-    if (
-      isFiniteNumber(autoFix.maxFixes) &&
-      Number.isFinite(autoFix.maxFixes) &&
-      autoFix.maxFixes >= 0
-    ) {
-      config.actionableWarnings ??= {};
-
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const warnings = config.actionableWarnings as Record<string, LspDictionaryValue>;
-      warnings.autoFix ??= {};
-
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      (warnings.autoFix as Record<string, LspDictionaryValue>).maxFixes = Math.floor(
-        autoFix.maxFixes,
-      );
-    } else {
-      warnInvalid("actionableWarnings.autoFix.maxFixes must be a non-negative finite number");
-    }
+  if (!autoFix || !("maxFixes" in autoFix)) return;
+  const maxFixes = autoFix.maxFixes;
+  if (isFiniteNumber(maxFixes) && Number.isFinite(maxFixes) && maxFixes >= 0) {
+    const warnings = ensureConfigSection(config, "actionableWarnings");
+    ensureConfigSection(warnings, "autoFix").maxFixes = Math.floor(maxFixes);
+    return;
   }
+  warnInvalid("actionableWarnings.autoFix.maxFixes must be a non-negative finite number");
+}
 
-  const widget = asConfigObject(raw.widget);
-  if (widget) {
-    if (isBoolean(widget.visible)) {
-      config.widget = { visible: widget.visible };
-    } else {
-      if ("visible" in widget) {
-        warnInvalid("widget.visible must be a boolean");
-      }
-      config.widget = { visible: undefined };
-    }
-  }
-
+function parseFormatMode(
+  raw: MutableConfigDictionary,
+  config: MutableConfigDictionary,
+  warnInvalid: ConfigWarning,
+): void {
   const format = asConfigObject(raw.format);
-  if (format) {
-    config.format ??= {};
-
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    const formatSection = config.format as Record<string, LspDictionaryValue>;
-    if (format.mode === "immediate" || format.mode === "deferred") {
-      formatSection.mode = format.mode;
-    } else {
-      if ("mode" in format) {
-        warnInvalid('format.mode must be "immediate" or "deferred"');
-      }
-      formatSection.mode = undefined;
-    }
+  if (!format) return;
+  const formatSection = ensureConfigSection(config, "format");
+  if (format.mode === "immediate" || format.mode === "deferred") {
+    formatSection.mode = format.mode;
+    return;
   }
+  if ("mode" in format) {
+    warnInvalid('format.mode must be "immediate" or "deferred"');
+  }
+  formatSection.mode = undefined;
+}
 
+function warnUnknownGlobalConfigKeys(
+  raw: MutableConfigDictionary,
+  warnInvalid: ConfigWarning,
+): void {
   const knownGlobalConfigKeys = new Set<string>([
     ...flagConfigSectionKeys(LENS_FLAGS),
     ...GLOBAL_NON_FLAG_CONFIG_SECTIONS,
@@ -267,9 +250,35 @@ function parsePiLensGlobalConfig(
       );
     }
   }
+}
 
-  // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-  return config as PiLensGlobalConfig;
+function parsePiLensGlobalConfig(
+  parsed: LspBoundaryValue,
+  configPath: string,
+): PiLensGlobalConfig | undefined {
+  if (!parsed || !isObjectRecord(parsed)) return undefined;
+
+  const raw = parsed;
+  const warnInvalid: ConfigWarning = (reason) => {
+    warnInvalidGlobalConfigOnce(configPath, reason);
+  };
+
+  const config: MutableConfigDictionary = {};
+
+  for (const spec of LENS_FLAGS) {
+    if (spec.readGlobal) continue;
+    assignFlagConfigSection(raw, config, spec.configKey, warnInvalid);
+  }
+
+  parseIgnorePatterns(raw, config);
+  parseDispatchSection(raw, config, warnInvalid);
+  parseBooleanSection(raw, config, { name: "typeAcquisition", field: "enabled" }, warnInvalid);
+  parseAutoFixMaxFixes(raw, config, warnInvalid);
+  parseBooleanSection(raw, config, { name: "widget", field: "visible" }, warnInvalid);
+  parseFormatMode(raw, config, warnInvalid);
+  warnUnknownGlobalConfigKeys(raw, warnInvalid);
+
+  return config;
 }
 
 export function loadPiLensGlobalConfig(
@@ -359,6 +368,30 @@ export interface ResolvedPiLensFlag {
   source: PiLensFlagSource;
 }
 
+function resolveProjectScopedFlag(
+  spec: LensFlagSpec,
+  projectConfig: PiLensProjectConfig | undefined,
+  editedFilePath: string | undefined,
+  projectRoot: string | undefined,
+): ResolvedPiLensFlag | undefined {
+  const nested =
+    editedFilePath && projectRoot
+      ? findNestedProjectMutationValue(spec, editedFilePath, projectRoot)
+      : undefined;
+  if (nested && projectRoot) {
+    return {
+      value: flagValueFromConfig(spec, nested.value),
+      source:
+        path.resolve(nested.dir) === path.resolve(projectRoot)
+          ? "project"
+          : (`nested-project:${nested.dir}` as const),
+    };
+  }
+  const projectValue = readFlagConfigValue(projectConfig, spec.configKey);
+  if (projectValue === undefined) return undefined;
+  return { value: flagValueFromConfig(spec, projectValue), source: "project" };
+}
+
 export function resolvePiLensFlagWithSource(
   name: string,
   value: boolean | string | undefined,
@@ -379,32 +412,12 @@ export function resolvePiLensFlagWithSource(
   if (!spec) return { value, source: "default" };
 
   if (spec.scope === "project") {
-    const nested =
-      editedFilePath && projectRoot
-        ? findNestedProjectMutationValue(spec, editedFilePath, projectRoot)
-        : undefined;
-    if (nested) {
-      return {
-        value: flagValueFromConfig(spec, nested.value),
-        source:
-          // SAFETY: The checked element count and construction order establish this fixed tuple representation.
-          path.resolve(nested.dir) === path.resolve(projectRoot as string)
-            ? "project"
-            : (`nested-project:${nested.dir}` as const),
-      };
-    }
-    const projectValue = readFlagConfigValue(projectConfig, spec.configKey);
-    if (projectValue !== undefined) {
-      return {
-        value: flagValueFromConfig(spec, projectValue),
-        source: "project",
-      };
-    }
+    const projectFlag = resolveProjectScopedFlag(spec, projectConfig, editedFilePath, projectRoot);
+    if (projectFlag) return projectFlag;
   }
 
   const globalValue = spec.readGlobal
-    ? // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      spec.readGlobal((config ?? {}) as Record<string, LspDictionaryValue>)
+    ? spec.readGlobal(config ?? {})
     : readFlagConfigValue(config, spec.configKey);
   if (globalValue !== undefined) {
     return { value: flagValueFromConfig(spec, globalValue), source: "global" };

@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -166,9 +167,9 @@ test("publishedCodexResponsesCompaction: the live slot value, undefined when unk
 function stubBackend(id: string): Backend {
   return {
     id,
-    capability: async () => ({ supported: false, reason: "unsupported" }),
+    capability: () => Promise.resolve({ supported: false, reason: "unsupported" }),
     isLegalCut: () => ({ legal: false, reason: "unsupported" }),
-    prepare: async () => ({ ok: false, reason: "unsupported", retryable: false }),
+    prepare: () => Promise.resolve({ ok: false, reason: "unsupported", retryable: false }),
   };
 }
 
@@ -316,7 +317,7 @@ test("a changed decision journals one config-change record and replaces the main
     assert.equal(rig.records().length, 2);
     assert.equal(rig.records()[1]?.to, "codex-native-v2");
     assert.deepEqual(
-      rig.notices.filter((notice) => /eligibility/.test(notice)),
+      rig.notices.filter((notice) => notice.includes("eligibility")),
       [],
     );
   } finally {
@@ -331,7 +332,7 @@ test("a restart failure is reported, a stale-context failure is not", async () =
     rig.slot.bump(() => false);
     await settle();
     assert.deepEqual(
-      rig.notices.filter((notice) => /eligibility/.test(notice)),
+      rig.notices.filter((notice) => notice.includes("eligibility")),
       [],
     );
     rig.failure.error = new Error("settings exploded");
@@ -341,7 +342,7 @@ test("a restart failure is reported, a stale-context failure is not", async () =
       "the failure was reported",
     );
     await settle();
-    const reported = rig.notices.filter((notice) => /eligibility/.test(notice));
+    const reported = rig.notices.filter((notice) => notice.includes("eligibility"));
     assert.equal(reported.length, 1);
     assert.match(reported[0] ?? "", /Codex eligibility refresh failed: settings exploded/);
   } finally {

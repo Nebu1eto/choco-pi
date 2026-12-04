@@ -292,6 +292,90 @@ function emptyResult(query: string, closeNames: readonly string[], guidance: str
     : head + " " + guidance;
 }
 
+type SearchPool = {
+  query: string;
+  limit: number;
+  namespace: string | undefined;
+  active: readonly string[];
+  activeSet: ReadonlySet<string>;
+  registered: ToolInfoEntry[];
+};
+
+function toolCount(count: number): string {
+  return count + " tool" + (count === 1 ? "" : "s");
+}
+
+function codeModeSearch(pool: SearchPool, fileWords: boolean): ToolSearchOutcome {
+  const { query, activeSet } = pool;
+  const callable = pool.registered.filter(
+    (tool) =>
+      (!EXEC_DIRECT_ONLY_TOOL_NAMES.has(tool.name) && !outsideExecBridge(tool)) ||
+      activeSet.has(tool.name),
+  );
+  const callFor = (tool: ToolInfoEntry): string =>
+    EXEC_DIRECT_ONLY_TOOL_NAMES.has(tool.name) || outsideExecBridge(tool)
+      ? "declared tool; call it directly"
+      : execCall(tool);
+  const matches = rankCandidates(callable, query, pool.limit, pool.namespace);
+  const entries = matches.map((tool) => toResultEntry(tool, callFor(tool)));
+  const lines =
+    entries.length > 0
+      ? ["Found " + toolCount(entries.length) + "; nothing was loaded:\n" + formatEntries(entries)]
+      : [
+          emptyResult(
+            query,
+            closeToolNames(
+              query,
+              callable.map((tool) => tool.name),
+            ),
+            CODE_MODE_EMPTY_GUIDANCE,
+          ),
+        ];
+  if (fileWords) lines.push(CODE_MODE_FILE_NOTE);
+  return { mode: "code", tools: entries, loaded: [], output: lines.join("\n") };
+}
+
+function loadedHeadline(loaded: readonly string[]): string {
+  if (loaded.length === 0) return "No new tools were loaded; these are already available:\n";
+  return "Loaded " + toolCount(loaded.length) + ". They are available from your next call:\n";
+}
+
+function normalSearch(options: ToolSearchOptions, pool: SearchPool): ToolSearchOutcome {
+  const { query, activeSet } = pool;
+  const candidates = pool.registered.filter(
+    (tool) =>
+      activeSet.has(tool.name) ||
+      tool.exposure === "deferred" ||
+      tool.exposure === "codemode" ||
+      isDeclaredExposure(tool.exposure),
+  );
+  const matches = rankCandidates(candidates, query, pool.limit, pool.namespace);
+  const loaded = matches.filter((tool) => !activeSet.has(tool.name)).map((tool) => tool.name);
+  if (loaded.length > 0) {
+    options.host.setActiveTools([...pool.active, ...loaded]);
+    options.onActivate?.(loaded);
+  }
+  const loadedSet = new Set(loaded);
+  const entries = matches.map((tool) =>
+    toResultEntry(
+      tool,
+      loadedSet.has(tool.name) ? "loaded for your next call" : "already available",
+    ),
+  );
+  const output =
+    entries.length > 0
+      ? loadedHeadline(loaded) + formatEntries(entries)
+      : emptyResult(
+          query,
+          closeToolNames(
+            query,
+            candidates.map((tool) => tool.name),
+          ),
+          NORMAL_EMPTY_GUIDANCE,
+        );
+  return { mode: "normal", tools: entries, loaded, output };
+}
+
 export function searchTools(
   options: ToolSearchOptions,
   query: string,
@@ -308,83 +392,10 @@ export function searchTools(
       (tool) =>
         tool.exposure !== "hidden" && !NEVER_RETURNED.has(tool.name) && isAvailable(tool.name),
     );
-  const codeMode = activeSet.has(CODE_MODE_TOOL_NAME);
+  const pool: SearchPool = { query, limit, namespace, active, activeSet, registered };
+  if (!activeSet.has(CODE_MODE_TOOL_NAME)) return normalSearch(options, pool);
   const fileWords = normalizeToolQuery(query).terms.some((term) => FILE_TOOL_WORDS.has(term));
-
-  if (codeMode) {
-    const callable = registered.filter(
-      (tool) =>
-        (!EXEC_DIRECT_ONLY_TOOL_NAMES.has(tool.name) && !outsideExecBridge(tool)) ||
-        activeSet.has(tool.name),
-    );
-    const callFor = (tool: ToolInfoEntry): string =>
-      EXEC_DIRECT_ONLY_TOOL_NAMES.has(tool.name) || outsideExecBridge(tool)
-        ? "declared tool; call it directly"
-        : execCall(tool);
-    const matches = rankCandidates(callable, query, limit, namespace);
-    const entries = matches.map((tool) => toResultEntry(tool, callFor(tool)));
-    const lines =
-      entries.length > 0
-        ? [
-            "Found " +
-              entries.length +
-              " tool" +
-              (entries.length === 1 ? "" : "s") +
-              "; nothing was loaded:\n" +
-              formatEntries(entries),
-          ]
-        : [
-            emptyResult(
-              query,
-              closeToolNames(
-                query,
-                callable.map((tool) => tool.name),
-              ),
-              CODE_MODE_EMPTY_GUIDANCE,
-            ),
-          ];
-    if (fileWords) lines.push(CODE_MODE_FILE_NOTE);
-    return { mode: "code", tools: entries, loaded: [], output: lines.join("\n") };
-  }
-
-  const candidates = registered.filter(
-    (tool) =>
-      activeSet.has(tool.name) ||
-      tool.exposure === "deferred" ||
-      tool.exposure === "codemode" ||
-      isDeclaredExposure(tool.exposure),
-  );
-  const matches = rankCandidates(candidates, query, limit, namespace);
-  const loaded = matches.filter((tool) => !activeSet.has(tool.name)).map((tool) => tool.name);
-  if (loaded.length > 0) {
-    host.setActiveTools([...active, ...loaded]);
-    options.onActivate?.(loaded);
-  }
-  const loadedSet = new Set(loaded);
-  const entries = matches.map((tool) =>
-    toResultEntry(
-      tool,
-      loadedSet.has(tool.name) ? "loaded for your next call" : "already available",
-    ),
-  );
-  const output =
-    entries.length > 0
-      ? (loaded.length > 0
-          ? "Loaded " +
-            loaded.length +
-            " tool" +
-            (loaded.length === 1 ? "" : "s") +
-            ". They are available from your next call:\n"
-          : "No new tools were loaded; these are already available:\n") + formatEntries(entries)
-      : emptyResult(
-          query,
-          closeToolNames(
-            query,
-            candidates.map((tool) => tool.name),
-          ),
-          NORMAL_EMPTY_GUIDANCE,
-        );
-  return { mode: "normal", tools: entries, loaded, output };
+  return codeModeSearch(pool, fileWords);
 }
 
 export const TOOL_SEARCH_DESCRIPTION =
@@ -410,12 +421,14 @@ export function createToolSearchToolDefinition(
     exposure: "model-only",
     defaultActive: false,
     reachesTools: () => "all",
-    async execute(_toolCallId, { query, limit, namespace }) {
-      if (query.trim() === "") throw new Error("query must not be empty");
-      const max = limit ?? DEFAULT_TOOL_SEARCH_LIMIT;
-      if (!Number.isInteger(max) || max <= 0) throw new Error("limit must be a positive integer");
-      const outcome = searchTools(options, query, max, namespace);
-      return { content: [{ type: "text", text: outcome.output }], details: outcome };
+    execute(_toolCallId, { query, limit, namespace }) {
+      return new Promise((resolve) => {
+        if (query.trim() === "") throw new Error("query must not be empty");
+        const max = limit ?? DEFAULT_TOOL_SEARCH_LIMIT;
+        if (!Number.isInteger(max) || max <= 0) throw new Error("limit must be a positive integer");
+        const outcome = searchTools(options, query, max, namespace);
+        resolve({ content: [{ type: "text", text: outcome.output }], details: outcome });
+      });
     },
   };
 }

@@ -43,7 +43,7 @@ class NativeProvider implements Provider {
   readonly id = "xai";
   readonly name = "Native";
   readonly auth = {
-    apiKey: { name: "Key", resolve: async () => ({ auth: {}, source: "test" }) },
+    apiKey: { name: "Key", resolve: () => Promise.resolve({ auth: {}, source: "test" }) },
   };
   readonly #owner = "native";
   getModels(): readonly Model<Api>[] {
@@ -58,18 +58,18 @@ class NativeProvider implements Provider {
   streamSimple(): ReturnType<Provider["streamSimple"]> {
     return createAssistantMessageEventStream();
   }
-  async generateImages(model: ImageModel<ImageApi>): Promise<AssistantImages> {
-    return {
+  generateImages(model: ImageModel<ImageApi>): Promise<AssistantImages> {
+    return Promise.resolve({
       api: model.api,
       provider: this.id,
       model: `${this.#owner}:${model.id}`,
       output: [],
       stopReason: "stop",
       timestamp: 0,
-    };
+    });
   }
-  async classify(): Promise<ClassifierResult> {
-    throw new Error(this.#owner);
+  classify(): Promise<ClassifierResult> {
+    return Promise.reject(new Error(this.#owner));
   }
 }
 
@@ -80,8 +80,9 @@ test("a native overlay replaces only streams and keeps image and classifier oper
     streamSimple: () => createAssistantMessageEventStream(),
   };
   const wrapper = overlayNativeProvider(native, streams);
-  assert.equal(wrapper.stream, streams.stream);
-  assert.equal(wrapper.streamSimple, streams.streamSimple);
+  const overlaid: { readonly stream: unknown; readonly streamSimple: unknown } = wrapper;
+  assert.equal(overlaid.stream, streams.stream);
+  assert.equal(overlaid.streamSimple, streams.streamSimple);
   assert.equal(wrapper.id, native.id);
   assert.deepEqual(wrapper.getAllModels?.(), [CHAT, IMAGE]);
   assert.ok(wrapper.generateImages !== undefined && wrapper.classify !== undefined);

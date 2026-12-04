@@ -93,7 +93,8 @@ export class CodeModeHostProcess {
       const payload = this.buffer.subarray(4, length + 4);
       this.buffer = this.buffer.subarray(length + 4);
       try {
-        this.onMessage(JSON.parse(payload.toString("utf8")));
+        const message: unknown = JSON.parse(payload.toString("utf8"));
+        this.onMessage(message);
       } catch (error) {
         this.onFailure(error instanceof Error ? error : new Error(String(error)));
       }

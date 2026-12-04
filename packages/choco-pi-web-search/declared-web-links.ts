@@ -65,7 +65,7 @@ function addDeclaredLink(
     for (const relation of candidate.relations) {
       if (!existing.relations.includes(relation)) existing.relations.push(relation);
     }
-    if (!existing.type) existing.type = normalizeMetadata(candidate.type);
+    existing.type ??= normalizeMetadata(candidate.type);
     return;
   }
   if (links.size >= MAX_DECLARED_LINKS) return;
@@ -102,33 +102,50 @@ function resolveHttpUrl(value: string | null | undefined, baseUrl: string): stri
   }
 }
 
+interface SyntaxScanState {
+  inTarget: boolean;
+  inQuotes: boolean;
+  escaped: boolean;
+}
+
+function scanQuotedCharacter(state: SyntaxScanState, character: string): void {
+  if (state.escaped) state.escaped = false;
+  else if (character === "\\") state.escaped = true;
+  else if (character === '"') state.inQuotes = false;
+}
+
+function scanUnquotedCharacter(
+  state: SyntaxScanState,
+  character: string,
+  separator: string,
+  protectTargets: boolean,
+): boolean {
+  if (character === '"' && !state.inTarget) state.inQuotes = true;
+  else if (protectTargets && character === "<") state.inTarget = true;
+  else if (protectTargets && character === ">") state.inTarget = false;
+  else return character === separator && !state.inTarget;
+  return false;
+}
+
 function splitOutsideSyntax(
   input: string,
   separator: string,
   protectTargets: boolean,
 ): string[] | null {
   const parts: string[] = [];
+  const state: SyntaxScanState = { inTarget: false, inQuotes: false, escaped: false };
   let start = 0;
-  let inTarget = false;
-  let inQuotes = false;
-  let escaped = false;
   for (let index = 0; index < input.length; index++) {
     const character = input[index];
-    if (inQuotes) {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === '"') inQuotes = false;
+    if (state.inQuotes) {
+      scanQuotedCharacter(state, character);
       continue;
     }
-    if (character === '"' && !inTarget) inQuotes = true;
-    else if (protectTargets && character === "<") inTarget = true;
-    else if (protectTargets && character === ">") inTarget = false;
-    else if (character === separator && !inTarget) {
-      parts.push(input.slice(start, index));
-      start = index + 1;
-    }
+    if (!scanUnquotedCharacter(state, character, separator, protectTargets)) continue;
+    parts.push(input.slice(start, index));
+    start = index + 1;
   }
-  if (inQuotes || inTarget) return null;
+  if (state.inQuotes || state.inTarget) return null;
   parts.push(input.slice(start));
   return parts;
 }
@@ -171,6 +188,7 @@ function relationLabel(relation: string | undefined): string {
       return "Service documentation";
     case "service-meta":
       return "Service metadata";
+    case undefined:
     default:
       return "Declared link";
   }

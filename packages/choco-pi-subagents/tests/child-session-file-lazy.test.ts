@@ -105,12 +105,12 @@ test("runAgent tolerates a persisted child session whose file is created lazily"
       const header: unknown = JSON.parse(headerLine);
       assert.ok(isSessionHeader(header), "the file starts with a session header");
       assert.equal(header.parentSession, fixture.ctx.sessionManager.getSessionFile());
-      const markers = [];
-      for (const line of lines) {
-        if (!line.includes(SUBAGENT_SESSION_MARKER)) continue;
-        const entry: unknown = JSON.parse(line);
-        if (isSubagentMarker(entry)) markers.push(entry);
-      }
+      const markers = lines
+        .filter((line) => line.includes(SUBAGENT_SESSION_MARKER))
+        .flatMap((line) => {
+          const entry: unknown = JSON.parse(line);
+          return isSubagentMarker(entry) ? [entry] : [];
+        });
       assert.equal(markers.length, 1, "exactly one subagent marker is written at spawn");
       assert.deepEqual(markers[0]?.data, {
         schemaVersion: 1,

@@ -1,11 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   Component,
   OverlayHandle,
@@ -15,10 +10,13 @@ import type {
   TuiMode,
 } from "@earendil-works/pi-tui";
 import { Container, HStack, ScrollView, VStack, isFocusable } from "@earendil-works/pi-tui";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  defaultStatusDependencies,
+  loadDiffPane,
+  paneCommandContext,
+  type DefaultStatusOptions,
+} from "./diff-actions-fakes.ts";
 import type { DiffClock } from "../profile/extensions/lib/changes/git/clock.ts";
 import type {
   DiffSnapshot,
@@ -31,14 +29,12 @@ import type {
 import type { PaneTui } from "../profile/extensions/diff/host/types.ts";
 import {
   FOCUS_SHORTCUT,
-  registerDiffPane,
   TOGGLE_SHORTCUT,
   type DiffPaneDependencies,
 } from "../profile/extensions/diff/ui/controller.ts";
 import { plainPaneStyler } from "../profile/extensions/diff/ui/format.ts";
 import { PaneView } from "../profile/extensions/diff/ui/pane-view.ts";
 import { prefsPath, type PrefsIo } from "../profile/extensions/diff/ui/prefs.ts";
-import type { DiffPaneDefault } from "../profile/extensions/lib/agent-preferences.ts";
 
 class Lines implements Component {
   readonly lines: string[];
@@ -111,8 +107,12 @@ class FakeTui implements PaneTui {
       },
       setHidden: () => {},
       isHidden: () => record.hidden,
-      focus: () => this.setFocus(component),
-      unfocus: () => this.setFocus(this.editor),
+      focus: () => {
+        this.setFocus(component);
+      },
+      unfocus: () => {
+        this.setFocus(this.editor);
+      },
       isFocused: () => this.focused === component,
       getBounds: () => undefined,
     };
@@ -205,21 +205,22 @@ class FakeStore implements DiffStore {
   requestRefresh(reason: RefreshReason): void {
     this.reasons.push(reason);
   }
-  async refreshNow(): Promise<void> {
+  refreshNow(): Promise<void> {
     this.refreshNowCalls += 1;
     this.emit({
       kind: "ready",
       snapshot: snapshot(1, [file("src/a.ts", 3, 1)]),
       refreshing: false,
     });
+    return Promise.resolve();
   }
-  async loadFile(path: string): Promise<{ revision: number; body: FileBody }> {
+  loadFile(path: string): Promise<{ revision: number; body: FileBody }> {
     this.loads.push(path);
     const revision = this.state.kind === "ready" ? this.state.snapshot.revision : 0;
-    return { revision, body: this.bodies.get(path) ?? { kind: "binary" } };
+    return Promise.resolve({ revision, body: this.bodies.get(path) ?? { kind: "binary" } });
   }
-  async loadContext(): Promise<never> {
-    throw new Error("not used");
+  loadContext(): Promise<never> {
+    return Promise.reject(new Error("not used"));
   }
   setSource(): void {}
   setVisible(visible: boolean): void {
@@ -231,24 +232,27 @@ class FakeStore implements DiffStore {
   }
 }
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-type Shortcut = { handler: (ctx: ExtensionContext) => Promise<void> | void };
+function recordingPrefsIo(files: Map<string, string>, reads: string[], writes: string[]): PrefsIo {
+  return {
+    read: (path) => {
+      reads.push(path);
+      return Promise.resolve(files.get(path));
+    },
+    write: (path, contents) => {
+      writes.push(contents);
+      files.set(path, contents);
+      return Promise.resolve();
+    },
+  };
+}
 
-function harness(
-  options: {
+async function harness(
+  options: DefaultStatusOptions & {
     mode?: ExtensionContext["mode"];
     root?: RuntimeValue;
     files?: Map<string, string>;
-    defaultStatus?: DiffPaneDefault;
-    readDefaultStatus?: () => Promise<DiffPaneDefault>;
-    writeDefaultStatus?: (status: DiffPaneDefault) => Promise<void>;
-    onDefaultStatusChange?: (listener: (status: DiffPaneDefault) => void) => () => void;
   } = {},
 ) {
-  const handlers = new Map<string, Handler[]>();
-  const bus = new Map<string, Array<(data: RuntimeValue) => void>>();
-  const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  const shortcuts = new Map<string, Shortcut>();
   const notices: string[] = [];
   const stores: FakeStore[] = [];
   const clock = new FakeClock();
@@ -258,43 +262,7 @@ function harness(
   let probes = 0;
   const viewport = chatViewport();
   const tui = new FakeTui(options.root === undefined ? viewport.root : options.root);
-
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    events: {
-      on: (channel: string, handler: (data: RuntimeValue) => void) => {
-        bus.set(channel, [...(bus.get(channel) ?? []), handler]);
-        return () => {};
-      },
-      emit: (channel: string, data: RuntimeValue) => {
-        for (const handler of bus.get(channel) ?? []) handler(data);
-      },
-    },
-    registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
-      commands.set(name, command);
-    },
-    registerShortcut: (key: string, shortcut: Shortcut) => {
-      shortcuts.set(key, shortcut);
-    },
-  };
-  const ctx = reinterpretHostValue<ExtensionCommandContext>({
-    mode: options.mode ?? "tui",
-    hasUI: (options.mode ?? "tui") !== "print",
-    cwd: "/repo",
-    ui: { notify: (message: string) => notices.push(message) },
-  });
-  const io: PrefsIo = {
-    read: async (path) => {
-      reads.push(path);
-      return files.get(path);
-    },
-    write: async (path, contents) => {
-      writes.push(contents);
-      files.set(path, contents);
-    },
-  };
+  const ctx = paneCommandContext(options.mode ?? "tui", notices);
   const deps: DiffPaneDependencies = {
     createStore: (cwd) => {
       const store = new FakeStore(cwd);
@@ -302,7 +270,7 @@ function harness(
       return store;
     },
     clock,
-    prefsIo: io,
+    prefsIo: recordingPrefsIo(files, reads, writes),
     agentDir: () => "/agent",
     probe: () => {
       probes += 1;
@@ -310,30 +278,22 @@ function harness(
     },
     styler: () => plainPaneStyler,
     renderFileBody: (diffFile) => diffFile.hunks.map((hunk) => hunk.header),
+    ...defaultStatusDependencies(options),
   };
-  if (options.readDefaultStatus) deps.readDefaultStatus = options.readDefaultStatus;
-  else if (options.defaultStatus !== undefined) {
-    const status = options.defaultStatus;
-    deps.readDefaultStatus = async () => status;
-  }
-  if (options.writeDefaultStatus) deps.writeDefaultStatus = options.writeDefaultStatus;
-  if (options.onDefaultStatusChange) deps.onDefaultStatusChange = options.onDefaultStatusChange;
-  const probe = registerDiffPane(reinterpretHostValue<ExtensionAPI>(fakePi), deps);
+  const { probe, fixture } = await loadDiffPane(deps);
 
   const fire = async (event: string, payload: RuntimeValue = {}) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    await fixture.emit(event, payload, ctx);
   };
   const run = async (args = "") => {
-    const command = commands.get("diff");
-    assert.ok(command);
-    await command.handler(args, ctx);
+    await fixture.command("diff").handler(args, ctx);
   };
   return {
     fire,
     run,
-    fakePi,
-    handlers,
-    shortcuts,
+    fakePi: fixture.pi,
+    handlers: fixture.handlers,
+    shortcuts: fixture.extension.shortcuts,
     ctx,
     tui,
     viewport,
@@ -351,7 +311,7 @@ function harness(
 const PREFS = prefsPath("/agent");
 
 test("nothing is created before the pane is first opened or a tool may have changed files", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.fire("tool_execution_end", { toolName: "read" });
   await h.fire("turn_start");
@@ -364,7 +324,7 @@ test("nothing is created before the pane is first opened or a tool may have chan
 });
 
 test("/diff opens a docked pane without taking focus and toggles closed without persisting open state", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("");
   const store = h.stores[0];
@@ -383,7 +343,7 @@ test("/diff opens a docked pane without taking focus and toggles closed without 
 });
 
 test("refresh wiring calls requestRefresh for each event while the pane is open", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
   const store = h.stores[0];
@@ -409,7 +369,7 @@ test("refresh wiring calls requestRefresh for each event while the pane is open"
 });
 
 test("Kitty-encoded Esc returns focus to the editor and a second Esc closes", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   assert.notEqual(h.tui.focused, h.tui.editor, "focus moved into the pane");
@@ -424,7 +384,7 @@ test("Kitty-encoded Esc returns focus to the editor and a second Esc closes", as
 });
 
 test("legacy Esc and q return focus; a late Esc goes to the editor", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   h.tui.input("\u001b");
@@ -447,7 +407,7 @@ test("legacy Esc and q return focus; a late Esc goes to the editor", async () =>
 });
 
 test("width is clamped on every change and on terminal resize, and persisted", async () => {
-  const h = harness();
+  const h = await harness();
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
   await h.run("width 500");
@@ -476,7 +436,7 @@ test("width is clamped on every change and on terminal resize, and persisted", a
 });
 
 test("session_shutdown disposes everything synchronously, flushes width, and respects defaultStatus on restart", async () => {
-  const h = harness({ defaultStatus: "on" });
+  const h = await harness({ defaultStatus: "on" });
   await h.fire("session_start", { reason: "startup" });
   assert.ok(h.viewport.root.children[0] instanceof HStack, "defaultStatus on opens at startup");
   await h.run("width 44");
@@ -484,8 +444,7 @@ test("session_shutdown disposes everything synchronously, flushes width, and res
   assert.ok(store);
   const before = h.clock.timers.size;
   assert.equal(before, 1, "debounced preference write pending");
-  for (const handler of h.handlers.get("session_shutdown") ?? [])
-    handler({ reason: "quit" }, h.ctx);
+  for (const handler of h.handlers("session_shutdown")) void handler({ reason: "quit" }, h.ctx);
   assert.equal(store.disposed, true);
   assert.equal(store.listeners.size, 0);
   assert.equal(h.viewport.root.children[0], h.viewport.transcript);
@@ -496,7 +455,7 @@ test("session_shutdown disposes everything synchronously, flushes width, and res
   await Promise.resolve();
   assert.deepEqual(JSON.parse(h.files.get(PREFS) ?? "null"), { version: 1, width: 44 });
 
-  const restarted = harness({ files: h.files, defaultStatus: "on" });
+  const restarted = await harness({ files: h.files, defaultStatus: "on" });
   await restarted.fire("session_start", { reason: "startup" });
   assert.ok(
     restarted.viewport.root.children[0] instanceof HStack,
@@ -507,7 +466,7 @@ test("session_shutdown disposes everything synchronously, flushes width, and res
 });
 
 test("/new and /reload start clean: the old session's host and store are gone", async () => {
-  const h = harness({ defaultStatus: "on" });
+  const h = await harness({ defaultStatus: "on" });
   await h.fire("session_start", { reason: "startup" });
   await h.fire("session_shutdown", { reason: "new" });
   await h.fire("session_start", { reason: "new" });
@@ -522,7 +481,7 @@ test("/new and /reload start clean: the old session's host and store are gone", 
 });
 
 test("an unexpected layout root selects the overlay host, which shutdown hides", async () => {
-  const h = harness({ root: new VStack([new Lines(["only child"])]) });
+  const h = await harness({ root: new VStack([new Lines(["only child"])]) });
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
   assert.equal(h.probe.session()?.host?.kind, "overlay");
@@ -535,7 +494,7 @@ test("an unexpected layout root selects the overlay host, which shutdown hides",
 });
 
 test("no-UI sessions answer inline and never install a host", async () => {
-  const h = harness({ mode: "print" });
+  const h = await harness({ mode: "print" });
   await h.fire("session_start", { reason: "startup" });
   assert.deepEqual(h.reads, [], "no preference read without a UI");
   await h.run("");
@@ -548,7 +507,7 @@ test("no-UI sessions answer inline and never install a host", async () => {
 });
 
 test("regular TUI mode and narrow terminals print the inline list and say why", async () => {
-  const h = harness();
+  const h = await harness();
   h.tui.mode = "regular";
   await h.fire("session_start", { reason: "startup" });
   await h.run("");
@@ -563,7 +522,7 @@ test("regular TUI mode and narrow terminals print the inline list and say why", 
 
 test("a corrupt preference file is ignored and rewritten", async () => {
   const files = new Map([[PREFS, "{not json"]]);
-  const h = harness({ files });
+  const h = await harness({ files });
   await h.fire("session_start", { reason: "startup" });
   assert.equal(h.probe.session()?.host, undefined);
   h.clock.advance(200);
@@ -571,7 +530,7 @@ test("a corrupt preference file is ignored and rewritten", async () => {
   await Promise.resolve();
   assert.deepEqual(JSON.parse(files.get(PREFS) ?? "null"), { version: 1, width: 56 });
   files.set(PREFS, JSON.stringify({ version: 1, open: "yes", width: 40 }));
-  const again = harness({ files });
+  const again = await harness({ files });
   await again.fire("session_start", { reason: "startup" });
   assert.equal(again.probe.session()?.host, undefined);
 });

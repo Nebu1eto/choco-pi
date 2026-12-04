@@ -1,4 +1,5 @@
 import { isStaleContextError } from "@choco-pi/shared/lifecycle";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isBoundaryValue, type BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 
 export function isStaleExtensionContextError(error: BoundaryValue): boolean {
@@ -13,9 +14,9 @@ export function withLiveCtx<Result>(
   try {
     const result = action();
     if (result instanceof Promise) {
-      return result.catch((error: BoundaryValue) => {
-        if (isStaleExtensionContextError(error)) return undefined;
-        throw error;
+      return result.catch((cause: unknown) => {
+        if (isStaleExtensionContextError(cause)) return undefined;
+        throw cause;
       });
     }
     return result;
@@ -23,4 +24,17 @@ export function withLiveCtx<Result>(
     if (isBoundaryValue(error) && isStaleExtensionContextError(error)) return undefined;
     throw error;
   }
+}
+
+export interface SessionOwner {
+  readonly ctx: ExtensionContext;
+  readonly sessionId: string;
+}
+
+export function captureSessionOwner(ctx: ExtensionContext): SessionOwner {
+  return { ctx, sessionId: ctx.sessionManager.getSessionId() };
+}
+
+export function ownsSession(owner: SessionOwner): boolean {
+  return withLiveCtx(() => owner.ctx.sessionManager.getSessionId() === owner.sessionId) === true;
 }

@@ -87,21 +87,21 @@ function redactSecrets(value: string, secrets: readonly string[]): string {
 
 function errorCode(value: BoundaryValue): string | undefined {
   if (!isObjectValue(value)) return undefined;
-  return isStringValue(value["code"]) ? value["code"] : undefined;
+  return isStringValue(value.code) ? value.code : undefined;
 }
 
 function structuredFailure(text: string): StructuredFailure | undefined {
-  let parsed: BoundaryValue;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return undefined;
   }
   if (!isObjectValue(parsed)) return undefined;
-  const nested = isObjectValue(parsed["error"]) ? parsed["error"] : undefined;
-  const statusValue = parsed["status"] ?? parsed["status_code"] ?? nested?.["status"];
-  const codeValue = parsed["code"] ?? nested?.["code"];
-  const messageValue = parsed["message"] ?? nested?.["message"];
+  const nested = isObjectValue(parsed.error) ? parsed.error : undefined;
+  const statusValue = parsed.status ?? parsed.status_code ?? nested?.status;
+  const codeValue = parsed.code ?? nested?.code;
+  const messageValue = parsed.message ?? nested?.message;
   return {
     status: isNumberValue(statusValue) ? statusValue : undefined,
     code: isStringValue(codeValue) ? codeValue : undefined,
@@ -124,6 +124,7 @@ function classifyStructuredFailure(failure: StructuredFailure): CodexWebRunTrans
       return "quota";
     case "invalid_request_error":
       return "request";
+    case undefined:
     default:
       return "transport";
   }
@@ -138,6 +139,44 @@ function assertRunnable(
     throw new CodexWebRunTransportError("stale_session", "web_run session is no longer current");
 }
 
+function processErrorKind(error: Error): CodexWebRunTransportErrorKind {
+  const errorValue = errorCode(error);
+  if (errorValue === "ENOENT") return "missing_binary";
+  if (NETWORK_ERROR_CODES.has(errorValue ?? "")) return "network";
+  return "transport";
+}
+
+function processFailure(
+  error: Error,
+  binaryPath: string,
+  secrets: readonly string[],
+): CodexWebRunTransportError {
+  return new CodexWebRunTransportError(
+    processErrorKind(error),
+    redactSecrets(formatNativeBinaryError("web_run", error, { binaryPath }), secrets),
+    { cause: error },
+  );
+}
+
+function exitFailure(
+  code: number | null,
+  stderr: string,
+  secrets: readonly string[],
+): CodexWebRunTransportError | undefined {
+  if (code === 0) return undefined;
+  const redactedStderr = redactSecrets(stderr, secrets).trim();
+  const detail = redactedStderr || `web_run exited with code ${code ?? "unknown"}`;
+  const nativeFailure = nativeBinaryRecoveryMessage("web_run", detail);
+  if (nativeFailure) return new CodexWebRunTransportError("transport", nativeFailure);
+  const failure = structuredFailure(redactedStderr);
+  const failureMessage = failure?.message?.trim();
+  return new CodexWebRunTransportError(
+    failure ? classifyStructuredFailure(failure) : "transport",
+    failureMessage === undefined || failureMessage === "" ? detail : failureMessage,
+    { status: failure?.status },
+  );
+}
+
 function runWebRunBinary(
   binaryPath: string,
   request: WebRunRequest,
@@ -147,12 +186,7 @@ function runWebRunBinary(
   isSessionCurrent: (() => boolean) | undefined,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    try {
-      assertRunnable(signal, isSessionCurrent);
-    } catch (error) {
-      reject(error);
-      return;
-    }
+    assertRunnable(signal, isSessionCurrent);
 
     let stdout = "";
     let stderr = "";
@@ -193,48 +227,17 @@ function runWebRunBinary(
     child.on("error", (error) => {
       processError = error;
     });
-    child.on("close", (code) =>
+    child.on("close", (code) => {
       finish(() => {
-        if (terminationError) {
-          reject(terminationError);
-          return;
-        }
-        if (processError) {
-          const error = processError;
-          const errorValue = errorCode(error);
-          let kind: CodexWebRunTransportErrorKind = "transport";
-          if (errorValue === "ENOENT") kind = "missing_binary";
-          else if (NETWORK_ERROR_CODES.has(errorValue ?? "")) kind = "network";
-          reject(
-            new CodexWebRunTransportError(
-              kind,
-              redactSecrets(formatNativeBinaryError("web_run", error, { binaryPath }), secrets),
-              { cause: error },
-            ),
-          );
-          return;
-        }
-        if (code === 0) {
-          resolve(stdout);
-          return;
-        }
-        const detail =
-          redactSecrets(stderr, secrets).trim() || `web_run exited with code ${code ?? "unknown"}`;
-        const nativeFailure = nativeBinaryRecoveryMessage("web_run", detail);
-        if (nativeFailure) {
-          reject(new CodexWebRunTransportError("transport", nativeFailure));
-          return;
-        }
-        const failure = structuredFailure(redactSecrets(stderr, secrets).trim());
-        reject(
-          new CodexWebRunTransportError(
-            failure ? classifyStructuredFailure(failure) : "transport",
-            failure?.message?.trim() || detail,
-            { status: failure?.status },
-          ),
-        );
-      }),
-    );
+        const failure =
+          terminationError ??
+          (processError
+            ? processFailure(processError, binaryPath, secrets)
+            : exitFailure(code, stderr, secrets));
+        if (failure) reject(failure);
+        else resolve(stdout);
+      });
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
     child.stdin.on("error", (error) => {
       if (settled) return;
@@ -250,14 +253,10 @@ function runWebRunBinary(
 }
 
 function formatWebRunOutput(parsed: BoundaryRecord): string | undefined {
-  const outputText = parsed["output"] ?? parsed["output_text"] ?? parsed["text"];
+  const outputText = parsed.output ?? parsed.output_text ?? parsed.text;
   if (isStringValue(outputText) && outputText.trim()) return outputText;
-  if (parsed["search_results"] !== undefined) return JSON.stringify(parsed, null, 2);
-  if (
-    Array.isArray(parsed["content"]) ||
-    Array.isArray(parsed["open"]) ||
-    Array.isArray(parsed["find"])
-  )
+  if (parsed.search_results !== undefined) return JSON.stringify(parsed, null, 2);
+  if (Array.isArray(parsed.content) || Array.isArray(parsed.open) || Array.isArray(parsed.find))
     return JSON.stringify(parsed, null, 2);
   return undefined;
 }
@@ -287,7 +286,7 @@ async function executeCodexWebRun(
   if (provider.openAIPlatform)
     throw new CodexWebRunTransportError("config", OPENAI_PLATFORM_WEB_RUN_UNSUPPORTED_REASON);
   const request: WebRunRequest = { ...params, id: sessionId };
-  if (model) request["model"] = model;
+  if (model) request.model = model;
   const stdout = await runWebRunBinary(
     binaryPath,
     request,
@@ -297,7 +296,7 @@ async function executeCodexWebRun(
     isSessionCurrent,
   );
   assertRunnable(signal, isSessionCurrent);
-  let parsed: BoundaryValue;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch (error) {

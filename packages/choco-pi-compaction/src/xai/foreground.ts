@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   ExtensionContext,
   SessionBeforeCompactEvent,
@@ -51,7 +52,7 @@ export interface XaiForegroundDeps {
   readonly announce?: XaiAnnounce;
 }
 
-type ForegroundModel = NonNullable<ExtensionContext["model"]>;
+type ForegroundModel = Model<Api>;
 
 interface ForegroundRun {
   readonly ctx: ExtensionContext;
@@ -222,11 +223,13 @@ function snapshotRun(
   if (deps.session.isDisabled(sessionId)) return undefined;
   noteResumeWithoutCaptures(deps, { ctx, sessionId, branch: event.branchEntries, resumed });
   if (!xaiGateAdmitsModel(deps.gate, model)) return undefined;
+  const registered = ctx.modelRegistry.find(model.provider, model.id);
+  if (registered === undefined) return undefined;
   return {
     ctx,
     sessionId,
     generation: deps.generation(),
-    model,
+    model: registered,
     registry: ctx.modelRegistry,
     preparation: event.preparation,
     branchEntryIds: retainableEntryIds(event.branchEntries),
@@ -308,7 +311,7 @@ function chooseCapture(
   let matched = false;
   for (let index = captures.length - 1; index >= 0; index--) {
     const capture = captures[index];
-    if (capture === undefined || capture.status !== 200) continue;
+    if (capture?.status !== 200) continue;
     if (!xaiCaptureMatchesScope(capture, scope)) continue;
     if (!capturedSince(capture.mapping, run.latestCompactionId)) continue;
     matched = true;

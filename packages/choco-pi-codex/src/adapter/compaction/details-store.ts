@@ -6,7 +6,11 @@ import type {
 import type { LaneRoute } from "../../../../choco-pi-compaction/src/background/lane-journal.ts";
 import { jsonEqual } from "../../../../choco-pi-compaction/src/background/json-equal.ts";
 import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
-import { isJsonObject, type BoundaryValue } from "@choco-pi/code-mode/runtime-values";
+import {
+  isJsonObject,
+  type BoundaryValue,
+  isBoundaryArray,
+} from "@choco-pi/code-mode/runtime-values";
 import { isCanonicalCodexBaseUrl } from "../prompt/codex-model.ts";
 import {
   isJsonRecord,
@@ -18,8 +22,10 @@ import { buildRemoteCompactionV2Window, canonicalCompactionOutput } from "./remo
 import {
   isNativeCompactionEntry,
   isNativeCompactionDetails,
+  type BackgroundNativeMetadata,
   type BackgroundNativeCompactionDetails,
   type NativeCompactionEntry,
+  type NativeCompactionDetails,
   type NativeCompactionIdentity,
 } from "../compaction/types.ts";
 
@@ -27,13 +33,13 @@ export type NativeCompactionEntryMatch = Partial<NativeCompactionIdentity> & {
   readonly accountScope?: string | undefined;
 };
 
-function constructJsonValue<T>(value: T): JsonValue | undefined {
+function constructJsonValue(value: BoundaryValue): JsonValue | undefined {
   if (value === null) return null;
   if (isBoolean(value)) return value;
   if (isNumber(value)) return value;
   if (isString(value)) return value;
-  if (Array.isArray(value)) {
-    const members: BoundaryValue[] = value;
+  if (isBoundaryArray(value)) {
+    const members = value;
     const output: JsonValue[] = [];
     for (let index = 0; index < members.length; index += 1) {
       const detached = constructJsonValue(members[index]);
@@ -59,42 +65,64 @@ function constructJsonValue<T>(value: T): JsonValue | undefined {
   }
   return output;
 }
-export function cloneCodexCompactionJson<T>(value: T): JsonValue | undefined {
+export function cloneCodexCompactionJson(value: BoundaryValue): JsonValue | undefined {
   return constructJsonValue(value);
 }
+
+const ACCOUNT_SCOPE_PATTERN = /^sha256:[a-f0-9]{64}$/;
+
+type BackgroundCandidateDetails = NativeCompactionDetails & {
+  background: BackgroundNativeMetadata;
+};
 
 export function isBackgroundNativeCompactionDetails<T>(
   value: T,
 ): value is T & BackgroundNativeCompactionDetails {
-  if (
-    !isJsonValue(value) ||
-    !isNativeCompactionDetails(value) ||
-    value.strategy !== "openai-responses-compaction-v2" ||
-    value.schemaVersion !== 1 ||
-    !value.candidateId ||
-    !value.prefixFingerprint ||
-    !value.background
-  )
-    return false;
+  if (!isJsonValue(value) || !isNativeCompactionDetails(value)) return false;
+  if (!isBackgroundCandidate(value)) return false;
+  return (
+    hasCanonicalCodexOAuthScope(value) &&
+    matchesBackgroundProviderScope(value) &&
+    hasCanonicalV2CompactedWindow(value)
+  );
+}
+
+function isBackgroundCandidate(
+  value: NativeCompactionDetails,
+): value is BackgroundCandidateDetails {
+  return (
+    value.strategy === "openai-responses-compaction-v2" &&
+    value.schemaVersion === 1 &&
+    Boolean(value.candidateId) &&
+    Boolean(value.prefixFingerprint) &&
+    Boolean(value.background)
+  );
+}
+
+function hasCanonicalCodexOAuthScope(value: BackgroundCandidateDetails): boolean {
   const scope = value.background.providerScope;
-  if (
-    value.api !== "openai-codex-responses" ||
-    scope.provider !== "openai-codex" ||
-    scope.authMode !== "oauth" ||
-    !/^sha256:[a-f0-9]{64}$/.test(scope.accountScope ?? "") ||
-    !isCanonicalCodexBaseUrl(scope.baseUrl)
-  )
-    return false;
-  if (
-    value.provider !== scope.provider ||
-    value.model !== scope.model ||
-    value.baseUrl !== scope.baseUrl
-  )
-    return false;
+  return (
+    value.api === "openai-codex-responses" &&
+    scope.provider === "openai-codex" &&
+    scope.authMode === "oauth" &&
+    ACCOUNT_SCOPE_PATTERN.test(scope.accountScope ?? "") &&
+    isCanonicalCodexBaseUrl(scope.baseUrl)
+  );
+}
+
+function matchesBackgroundProviderScope(value: BackgroundCandidateDetails): boolean {
+  const scope = value.background.providerScope;
+  return (
+    value.provider === scope.provider &&
+    value.model === scope.model &&
+    value.baseUrl === scope.baseUrl
+  );
+}
+
+function hasCanonicalV2CompactedWindow(value: NativeCompactionDetails): boolean {
   const nativeItems = value.compactedWindow.filter(
     (item) =>
-      isJsonRecord(item) &&
-      (item["type"] === "compaction" || item["type"] === "compaction_summary"),
+      isJsonRecord(item) && (item.type === "compaction" || item.type === "compaction_summary"),
   );
   const compaction =
     nativeItems.length === 1 ? canonicalCompactionOutput(nativeItems[0]) : undefined;
@@ -267,8 +295,7 @@ export function resolveLatestNativeCompactionEntry(
 
   const latestCompaction = entries[latestCompactionIndex];
   if (
-    !latestCompaction ||
-    latestCompaction.type !== "compaction" ||
+    latestCompaction?.type !== "compaction" ||
     !isPersistedNativeCompactionEntry(latestCompaction)
   ) {
     const latestCompactionEntry =

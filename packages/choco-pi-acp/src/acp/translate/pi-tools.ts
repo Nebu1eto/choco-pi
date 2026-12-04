@@ -1,4 +1,4 @@
-import { type BoundaryValue, isBoundaryRecord, isNumber } from "../../boundary.ts";
+import { type BoundaryValue, boundaryText, isBoundaryRecord, isNumber } from "../../boundary.ts";
 import { stringField, toolResultText, type PiToolResult } from "../../pi-rpc/protocol.ts";
 
 function propertyValue(value: BoundaryValue, key: string): BoundaryValue {
@@ -16,38 +16,54 @@ export function toolResultToText(result: PiToolResult): string {
   const details = propertyValue(result, "details");
 
   const diff = stringField(details, "diff");
-  if (diff !== undefined && diff.trim()) {
+  if (diff?.trim()) {
     return diff;
   }
 
   const blocks = toolResultText(result);
   if (blocks) return blocks;
 
-  const stdout =
+  return processOutputText(result, details) ?? serializedToolResult(result);
+}
+
+function processStdout(result: PiToolResult, details: BoundaryValue): string | undefined {
+  return (
     stringField(details, "stdout") ??
     stringField(result, "stdout") ??
     stringField(details, "output") ??
-    stringField(result, "output");
+    stringField(result, "output")
+  );
+}
 
-  const stderr = stringField(details, "stderr") ?? stringField(result, "stderr");
-
-  const exitCode =
+function processExitCode(result: PiToolResult, details: BoundaryValue): number | undefined {
+  return (
     anyNumberField(details, "exitCode") ??
     anyNumberField(result, "exitCode") ??
     anyNumberField(details, "code") ??
-    anyNumberField(result, "code");
+    anyNumberField(result, "code")
+  );
+}
 
-  if ((stdout !== undefined && stdout.trim()) || (stderr !== undefined && stderr.trim())) {
-    const parts: string[] = [];
-    if (stdout !== undefined && stdout.trim()) parts.push(stdout);
-    if (stderr !== undefined && stderr.trim()) parts.push(`stderr:\n${stderr}`);
-    if (exitCode !== undefined) parts.push(`exit code: ${exitCode}`);
-    return parts.join("\n\n").trimEnd();
-  }
+function nonBlank(text: string | undefined): string | undefined {
+  return text?.trim() ? text : undefined;
+}
 
+function processOutputText(result: PiToolResult, details: BoundaryValue): string | undefined {
+  const stdout = nonBlank(processStdout(result, details));
+  const stderr = nonBlank(stringField(details, "stderr") ?? stringField(result, "stderr"));
+  const exitCode = processExitCode(result, details);
+  if (stdout === undefined && stderr === undefined) return undefined;
+  const parts: string[] = [];
+  if (stdout !== undefined) parts.push(stdout);
+  if (stderr !== undefined) parts.push(`stderr:\n${stderr}`);
+  if (exitCode !== undefined) parts.push(`exit code: ${exitCode}`);
+  return parts.join("\n\n").trimEnd();
+}
+
+function serializedToolResult(result: PiToolResult): string {
   try {
     return JSON.stringify(result, null, 2);
   } catch {
-    return String(result);
+    return boundaryText(result);
   }
 }

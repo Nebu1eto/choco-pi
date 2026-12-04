@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isString } from "@choco-pi/code-mode/value-guards";
 import {
   appendAssistantMessageDiagnostic,
@@ -167,7 +168,7 @@ function codexStreamMaxRetries(options: OpenAICodexStreamOptions | undefined): n
   return Math.min(Math.floor(configured), MAX_STREAM_MAX_RETRIES);
 }
 
-function rateLimitRecoveryBudgetError<T>(error: T): NonRetryableProviderError {
+function rateLimitRecoveryBudgetError(error: BoundaryValue): NonRetryableProviderError {
   const requestedDelayMs = codexStreamRetryDelay(error);
   const detail =
     requestedDelayMs === undefined
@@ -181,7 +182,7 @@ function rateLimitRecoveryBudgetError<T>(error: T): NonRetryableProviderError {
 export function getEffectiveCodexTransport(
   transport: Transport | undefined,
   config: Pick<CodexConversionConfig["openai"], "forceCachedWebSockets"> | undefined,
-  sessionId?: string | undefined,
+  sessionId?: string,
 ): Transport {
   const configuredTransport = transport ?? "auto";
   const preferredTransport =
@@ -193,6 +194,104 @@ export function getEffectiveCodexTransport(
     : preferredTransport;
 }
 
+type CodexErrorInfo = Awaited<ReturnType<typeof parseErrorResponse>>;
+
+function assertRequestNotAborted(options: OpenAICodexStreamOptions | undefined): void {
+  if (options?.signal?.aborted) throw new Error("Request was aborted");
+}
+
+function sseRequestRetries(options: OpenAICodexStreamOptions | undefined): number {
+  if (options?.backgroundCompactionLane === true && options.maxRetries !== undefined) {
+    return Math.min(MAX_SSE_REQUEST_RETRIES, codexStreamMaxRetries(options));
+  }
+  return MAX_SSE_REQUEST_RETRIES;
+}
+
+async function fetchCodexSSE<TApi extends Api>(
+  model: Model<TApi>,
+  requestBody: string | Uint8Array<ArrayBuffer>,
+  baseHeaders: Headers,
+  options: OpenAICodexStreamOptions | undefined,
+  turnState: CodexTurnState | undefined,
+): Promise<Response> {
+  const requestFetch = options?.fetch ?? fetch;
+  const headerTimeout = createSSEHeaderTimeout(DEFAULT_SSE_HEADER_TIMEOUT_MS);
+  const combinedSignal = combineAbortSignals([options?.signal, headerTimeout.signal]);
+  try {
+    return await requestFetch(resolveCodexUrl(model.baseUrl), {
+      method: "POST",
+      headers: withCodexTurnStateHeader(baseHeaders, turnState),
+      body: requestBody,
+      signal: combinedSignal.signal,
+    });
+  } catch (error) {
+    const timeoutError = headerTimeout.error();
+    throw timeoutError && !options?.signal?.aborted ? timeoutError : error;
+  } finally {
+    combinedSignal.cleanup();
+    headerTimeout.clear();
+  }
+}
+
+function rethrowAbortError(error: BoundaryValue): void {
+  if (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.message === "Request was aborted")
+  ) {
+    throw new Error("Request was aborted");
+  }
+}
+
+async function readSseErrorResponse(
+  response: Response,
+  options: OpenAICodexStreamOptions | undefined,
+): Promise<{ info: CodexErrorInfo; message: string }> {
+  const errorText = await response.text();
+  assertRequestNotAborted(options);
+  const info = await parseErrorResponse(
+    new Response(errorText, { status: response.status, statusText: response.statusText }),
+  );
+  assertRequestNotAborted(options);
+  const message = (info.friendlyMessage === "" ? undefined : info.friendlyMessage) ?? info.message;
+  return { info, message };
+}
+
+function sseStatusError(info: CodexErrorInfo, message: string, status: number): Error {
+  if (info.code)
+    return attachCodexUsageLimitDetails(
+      createCodexHttpError(message, info.code, status),
+      info.usageLimit,
+    );
+  return attachCodexUsageLimitDetails(
+    isRetryableStreamStatus(status) ? new Error(message) : new NonRetryableProviderError(message),
+    info.usageLimit,
+  );
+}
+
+async function acceptSseResponse<TApi extends Api>(
+  model: Model<TApi>,
+  response: Response,
+  options: OpenAICodexStreamOptions | undefined,
+  turnState: CodexTurnState | undefined,
+  canRetry: boolean,
+): Promise<Response | "retry"> {
+  assertRequestNotAborted(options);
+  if (response.ok) turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
+  await options?.onResponse?.(
+    { status: response.status, headers: headersToRecord(response.headers) },
+    model,
+  );
+  assertRequestNotAborted(options);
+  if (response.ok) return response;
+
+  const { info, message } = await readSseErrorResponse(response, options);
+  if (info.code === "server_is_overloaded" || info.code === "slow_down") {
+    throw createCodexHttpError(message, info.code, response.status);
+  }
+  if (isRetryableRequestStatus(response.status) && canRetry) return "retry";
+  throw sseStatusError(info, message, response.status);
+}
+
 async function openCodexSSE<TApi extends Api>(
   model: Model<TApi>,
   body: string | Uint8Array,
@@ -201,82 +300,24 @@ async function openCodexSSE<TApi extends Api>(
   turnState: CodexTurnState | undefined,
 ): Promise<Response> {
   const requestBody = snapshotCodexSSEBody(body);
-  const requestFetch = options?.fetch ?? fetch;
-  const requestRetries =
-    options?.backgroundCompactionLane === true && options.maxRetries !== undefined
-      ? Math.min(MAX_SSE_REQUEST_RETRIES, codexStreamMaxRetries(options))
-      : MAX_SSE_REQUEST_RETRIES;
+  const requestRetries = sseRequestRetries(options);
   let lastError: Error | undefined;
   for (let attempt = 0; attempt <= requestRetries; attempt++) {
-    if (options?.signal?.aborted) throw new Error("Request was aborted");
+    assertRequestNotAborted(options);
+    const canRetry = attempt < requestRetries;
     let response: Response;
     try {
-      const headerTimeout = createSSEHeaderTimeout(DEFAULT_SSE_HEADER_TIMEOUT_MS);
-      const combinedSignal = combineAbortSignals([options?.signal, headerTimeout.signal]);
-      try {
-        response = await requestFetch(resolveCodexUrl(model.baseUrl), {
-          method: "POST",
-          headers: withCodexTurnStateHeader(baseHeaders, turnState),
-          body: requestBody,
-          signal: combinedSignal.signal,
-        });
-      } catch (error) {
-        const timeoutError = headerTimeout.error();
-        throw timeoutError && !options?.signal?.aborted ? timeoutError : error;
-      } finally {
-        combinedSignal.cleanup();
-        headerTimeout.clear();
-      }
+      response = await fetchCodexSSE(model, requestBody, baseHeaders, options, turnState);
     } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.name === "AbortError" || error.message === "Request was aborted")
-      ) {
-        throw new Error("Request was aborted");
-      }
+      rethrowAbortError(error);
       lastError = error instanceof Error ? error : new Error(String(error));
-      if (attempt < requestRetries) {
-        await sleep(codexStreamRetryDelayMs(attempt + 1), options?.signal);
-        continue;
-      }
-      throw lastError;
-    }
-
-    if (options?.signal?.aborted) throw new Error("Request was aborted");
-    if (response.ok) turnState?.capture(response.headers.get(CODEX_TURN_STATE_HEADER));
-    await options?.onResponse?.(
-      { status: response.status, headers: headersToRecord(response.headers) },
-      model,
-    );
-    if (options?.signal?.aborted) throw new Error("Request was aborted");
-    if (response.ok) return response;
-
-    const errorText = await response.text();
-    if (options?.signal?.aborted) throw new Error("Request was aborted");
-    const info = await parseErrorResponse(
-      new Response(errorText, { status: response.status, statusText: response.statusText }),
-    );
-    if (options?.signal?.aborted) throw new Error("Request was aborted");
-    const message = info.friendlyMessage || info.message;
-    if (info.code === "server_is_overloaded" || info.code === "slow_down") {
-      throw createCodexHttpError(message, info.code, response.status);
-    }
-    const requestRetryable = isRetryableRequestStatus(response.status);
-    if (requestRetryable && attempt < requestRetries) {
+      if (!canRetry) throw lastError;
       await sleep(codexStreamRetryDelayMs(attempt + 1), options?.signal);
       continue;
     }
-    if (info.code)
-      throw attachCodexUsageLimitDetails(
-        createCodexHttpError(message, info.code, response.status),
-        info.usageLimit,
-      );
-    throw attachCodexUsageLimitDetails(
-      isRetryableStreamStatus(response.status)
-        ? new Error(message)
-        : new NonRetryableProviderError(message),
-      info.usageLimit,
-    );
+    const accepted = await acceptSseResponse(model, response, options, turnState, canRetry);
+    if (accepted !== "retry") return accepted;
+    await sleep(codexStreamRetryDelayMs(attempt + 1), options?.signal);
   }
   throw lastError ?? new Error("Failed after retries");
 }
@@ -341,6 +382,41 @@ interface RetryPlan {
   readonly delayMs: number | undefined;
 }
 
+export function usesResponsesLite<TApi extends Api>(
+  model: Model<TApi>,
+  useResponsesLite: CodexTransportRecoveryDependencies["useResponsesLite"],
+  runtimeConfig: CodexProviderRuntimeConfig | undefined,
+  backgroundLane: boolean,
+): boolean {
+  if (backgroundLane) return false;
+  return (
+    useResponsesLite?.(model) ??
+    ((runtimeConfig?.executionMode === "code" || runtimeConfig?.executionMode === "notebook") &&
+      supportsResponsesLiteModel(model.id))
+  );
+}
+
+function effectiveStreamOptions(
+  options: OpenAICodexStreamOptions | undefined,
+  runtimeConfig: CodexProviderRuntimeConfig | undefined,
+  backgroundLane: boolean,
+  overrides: Pick<OpenAICodexStreamOptions, "transport" | "grammarToolInputProperties">,
+): OpenAICodexStreamOptions {
+  const effectiveOptions: OpenAICodexStreamOptions = options
+    ? { ...options, ...overrides }
+    : { ...overrides };
+  effectiveOptions.midTurnSteering =
+    !backgroundLane && runtimeConfig?.openai.midTurnSteering === true;
+  effectiveOptions.asyncCodeMode =
+    !backgroundLane &&
+    runtimeConfig?.executionMode === "code" &&
+    runtimeConfig.openai.asyncCodeMode;
+  if (options && runtimeConfig?.compaction?.responsesCompaction) {
+    effectiveOptions.headers = withRemoteCompactionV2Feature(options.headers);
+  }
+  return effectiveOptions;
+}
+
 function resolveTransportSetup<TApi extends Api>(
   model: Model<TApi>,
   context: TranscriptContext,
@@ -350,12 +426,12 @@ function resolveTransportSetup<TApi extends Api>(
   const backgroundLane = options?.backgroundCompactionLane === true;
   const runtimeConfig = backgroundLane ? undefined : deps.getConfig?.();
   const turnState = backgroundLane ? createCodexTurnState() : deps.turnState;
-  let responsesLite = false;
-  if (!backgroundLane)
-    responsesLite =
-      deps.useResponsesLite?.(model) ??
-      ((runtimeConfig?.executionMode === "code" || runtimeConfig?.executionMode === "notebook") &&
-        supportsResponsesLiteModel(model.id));
+  const responsesLite = usesResponsesLite(
+    model,
+    deps.useResponsesLite,
+    runtimeConfig,
+    backgroundLane,
+  );
   const grammarToolInputProperties = createGrammarToolInputProperties(
     getDeclaredTools(context.messages),
     responsesLite,
@@ -366,18 +442,10 @@ function resolveTransportSetup<TApi extends Api>(
     runtimeConfig?.openai,
     options?.sessionId,
   );
-  const effectiveOptions: OpenAICodexStreamOptions = options
-    ? { ...options, transport: effectiveTransport, grammarToolInputProperties }
-    : { transport: effectiveTransport, grammarToolInputProperties };
-  effectiveOptions.midTurnSteering =
-    !backgroundLane && runtimeConfig?.openai.midTurnSteering === true;
-  effectiveOptions.asyncCodeMode =
-    !backgroundLane &&
-    runtimeConfig?.executionMode === "code" &&
-    runtimeConfig.openai.asyncCodeMode === true;
-  if (options && runtimeConfig?.compaction?.responsesCompaction) {
-    effectiveOptions.headers = withRemoteCompactionV2Feature(options.headers);
-  }
+  const effectiveOptions = effectiveStreamOptions(options, runtimeConfig, backgroundLane, {
+    transport: effectiveTransport,
+    grammarToolInputProperties,
+  });
   const stream = createAssistantMessageEventStream();
   return {
     model,
@@ -395,10 +463,10 @@ function resolveTransportSetup<TApi extends Api>(
   };
 }
 
-function recordTransportFailure<T, TApi extends Api>(
+function recordTransportFailure<TApi extends Api>(
   run: TransportRun<TApi>,
   transport: DiagnosticTransport,
-  error: T,
+  error: BoundaryValue,
 ): void {
   if (!run.diagnostics) return;
   run.diagnosticsFailureRecorded = true;
@@ -416,41 +484,37 @@ function pushStreamStart<TApi extends Api>(run: TransportRun<TApi>): void {
   run.stream.push({ type: "start", partial: run.output });
 }
 
-async function prepareTransportRequest<TApi extends Api>(
-  run: TransportRun<TApi>,
-): Promise<PreparedTransportRequest> {
-  const { model, effectiveOptions, backgroundLane, responsesLite } = run;
-  const apiKey = effectiveOptions?.apiKey;
-  if (!apiKey) {
-    throw new Error(`No API key for provider: ${model.provider}`);
-  }
-
-  const accountId = extractAccountId(apiKey);
-  run.usageLimitAccountId = accountId;
-  const canonicalSessionToken = captureCanonicalSessionToken(effectiveOptions?.sessionId);
-  const reconstructedBody = await run.deps.prepareRequestBody(
-    model,
-    run.context,
-    effectiveOptions,
-    responsesLite,
+function canonicalHistoryFor(
+  effectiveOptions: OpenAICodexStreamOptions,
+  baseUrl: string,
+  accountId: string,
+  body: ResponsesBody,
+): CanonicalHistoryDecision | undefined {
+  if (effectiveOptions.canonicalCompaction) return "compaction";
+  return validateCanonicalSessionRequest(
+    effectiveOptions.sessionId,
+    resolveCodexWebSocketUrl(baseUrl),
+    accountId,
+    body,
   );
-  effectiveOptions.signal?.throwIfAborted();
-  const body = reconstructedBody;
-  const canonicalHistory: CanonicalHistoryDecision | undefined =
-    effectiveOptions?.canonicalCompaction
-      ? "compaction"
-      : validateCanonicalSessionRequest(
-          effectiveOptions?.sessionId,
-          resolveCodexWebSocketUrl(model.baseUrl),
-          accountId,
-          body,
-        );
-  run.lane = diagnosticsLane(body);
-  if (!backgroundLane) run.deps.onPreparedPayload?.(body);
-  effectiveOptions.signal?.throwIfAborted();
-  if (backgroundLane && !effectiveOptions.validateBackgroundCompactionPayload?.(body))
-    throw new Error("Unsupported background compaction payload drift");
-  const websocketRequestId = effectiveOptions?.sessionId || createCodexRequestId();
+}
+
+function webSocketRequestId(sessionId: string | undefined): string {
+  return sessionId === undefined || sessionId === "" ? createCodexRequestId() : sessionId;
+}
+
+function buildTransportHeaders<TApi extends Api>(
+  model: Model<TApi>,
+  effectiveOptions: OpenAICodexStreamOptions,
+  identity: {
+    readonly accountId: string;
+    readonly apiKey: string;
+    readonly responsesLite: boolean;
+  },
+  body: ResponsesBody,
+) {
+  const { accountId, apiKey, responsesLite } = identity;
+  const websocketRequestId = webSocketRequestId(effectiveOptions.sessionId);
   const routing = resolveCodexRequestRouting({
     model: body.model,
     serviceTier: body.service_tier === null ? undefined : body.service_tier,
@@ -462,10 +526,10 @@ async function prepareTransportRequest<TApi extends Api>(
   };
   const baseSseHeaders = buildSSEHeaders(
     model.headers,
-    effectiveOptions?.headers,
+    effectiveOptions.headers,
     accountId,
     apiKey,
-    effectiveOptions?.sessionId,
+    effectiveOptions.sessionId,
     responsesLite,
     routing.originator,
     routing.routingHint,
@@ -473,13 +537,48 @@ async function prepareTransportRequest<TApi extends Api>(
   );
   const websocketHeaders = buildWebSocketHeaders(
     model.headers,
-    effectiveOptions?.headers,
+    effectiveOptions.headers,
     accountId,
     apiKey,
     websocketRequestId,
     routing.originator,
     routing.routingHint,
     turnMetadata,
+  );
+  return { baseSseHeaders, websocketHeaders };
+}
+
+async function prepareTransportRequest<TApi extends Api>(
+  run: TransportRun<TApi>,
+): Promise<PreparedTransportRequest> {
+  const { model, effectiveOptions, backgroundLane, responsesLite } = run;
+  const apiKey = effectiveOptions.apiKey;
+  if (!apiKey) {
+    throw new Error(`No API key for provider: ${model.provider}`);
+  }
+
+  const accountId = extractAccountId(apiKey);
+  run.usageLimitAccountId = accountId;
+  const canonicalSessionToken = captureCanonicalSessionToken(effectiveOptions.sessionId);
+  const reconstructedBody = await run.deps.prepareRequestBody(
+    model,
+    run.context,
+    effectiveOptions,
+    responsesLite,
+  );
+  effectiveOptions.signal?.throwIfAborted();
+  const body = reconstructedBody;
+  const canonicalHistory = canonicalHistoryFor(effectiveOptions, model.baseUrl, accountId, body);
+  run.lane = diagnosticsLane(body);
+  if (!backgroundLane) run.deps.onPreparedPayload?.(body);
+  effectiveOptions.signal?.throwIfAborted();
+  if (backgroundLane && !effectiveOptions.validateBackgroundCompactionPayload?.(body))
+    throw new Error("Unsupported background compaction payload drift");
+  const { baseSseHeaders, websocketHeaders } = buildTransportHeaders(
+    model,
+    effectiveOptions,
+    { accountId, apiKey, responsesLite },
+    body,
   );
   const bodyJson = JSON.stringify(body);
   const websocketBody = responsesLite ? applyResponsesLiteWebSocketMetadata(body) : body;
@@ -502,7 +601,7 @@ async function prepareTransportRequest<TApi extends Api>(
   };
 }
 
-function planRetry<T>(budget: RetryBudget, error: T, retryCount: number): RetryPlan {
+function planRetry(budget: RetryBudget, error: BoundaryValue, retryCount: number): RetryPlan {
   const overload = isCodexOverloadError(error);
   const rateLimit = isCodexRateLimitError(error);
   const fallbackDelayMs = codexStreamRetryDelayMs(retryCount);
@@ -530,13 +629,13 @@ async function waitBeforeRetry(
   return true;
 }
 
-async function retryAfterFailure<T, TApi extends Api>(
+async function retryAfterFailure<TApi extends Api>(
   run: TransportRun<TApi>,
   budget: RetryBudget,
   failure: {
     readonly transport: DiagnosticTransport;
     readonly attempt: number;
-    readonly error: T;
+    readonly error: BoundaryValue;
     readonly plan: RetryPlan;
   },
 ): Promise<void> {
@@ -549,7 +648,7 @@ async function retryAfterFailure<T, TApi extends Api>(
   };
   if (failure.plan.delayMs !== undefined) retryEvent.delayMs = failure.plan.delayMs;
   run.diagnostics?.(retryEvent);
-  await waitBeforeRetry(budget, failure.plan, run.effectiveOptions?.signal);
+  await waitBeforeRetry(budget, failure.plan, run.effectiveOptions.signal);
 }
 
 function requestByteLength(bodyJson: string): number {
@@ -584,7 +683,7 @@ async function runWebSocketAttempt<TApi extends Api>(
       decision: request.canonicalHistory,
     },
   );
-  if (effectiveOptions?.signal?.aborted) throw new Error("Request was aborted");
+  if (effectiveOptions.signal?.aborted) throw new Error("Request was aborted");
   finalizeUsage(run.output);
   assertSuccessfulCodexOutput(run.output);
   recordUsage(diagnostics, run.lane, "websocket", run.output);
@@ -617,59 +716,82 @@ function terminalWebSocketError<T, TApi extends Api>(
   return error;
 }
 
-async function handleWebSocketFailure<T, TApi extends Api>(
-  run: TransportRun<TApi>,
-  request: PreparedTransportRequest,
-  budget: RetryBudget,
-  failure: { readonly error: T; readonly attempt: number; readonly websocketStarted: boolean },
-): Promise<"retry" | "fallback"> {
-  const { error, attempt, websocketStarted } = failure;
-  const { effectiveOptions } = run;
-  const unauthorized = isWebSocketUnauthorizedError(error);
-  if (unauthorized || isWebSocketForbiddenError(error))
-    invalidateCodexDaybreakEntitlement(request.apiKey, run.daybreakBaseUrl);
-  if (effectiveOptions?.signal?.aborted) throw error;
+interface WebSocketFailureClass {
+  readonly unauthorized: boolean;
+  readonly upgradeRequired: boolean;
+  readonly messageTooBig: boolean;
+  readonly retryable: boolean;
+  readonly plan: RetryPlan;
+  readonly rateLimitBudgetExhausted: boolean;
+  readonly fallbackArmed: boolean;
+  readonly retryAllowed: boolean;
+}
+
+function classifyWebSocketFailure(
+  error: BoundaryValue,
+  unauthorized: boolean,
+  attempt: number,
+  limits: { readonly budget: RetryBudget; readonly streamMaxRetries: number },
+): WebSocketFailureClass {
   const upgradeRequired = isWebSocketUpgradeRequiredError(error);
   const messageTooBig = isWebSocketMessageTooBigError(error);
-  const retryableWebSocketError =
+  const retryable =
     (isCodexApiError(error) || !isPermanentWebSocketError(error)) &&
     isRetryableCodexStreamError(error);
-  const plan = planRetry(budget, error, attempt + 1);
+  const plan = planRetry(limits.budget, error, attempt + 1);
   const overloadBudgetExhausted = plan.overload && plan.delayMs === undefined;
   const rateLimitBudgetExhausted = plan.rateLimit && plan.delayMs === undefined;
   const immediateFallback = upgradeRequired || messageTooBig || unauthorized;
-  const fallbackArmed =
-    immediateFallback ||
-    (retryableWebSocketError && (attempt >= request.streamMaxRetries || overloadBudgetExhausted));
+  const retriesExhausted = attempt >= limits.streamMaxRetries;
+  return {
+    unauthorized,
+    upgradeRequired,
+    messageTooBig,
+    retryable,
+    plan,
+    rateLimitBudgetExhausted,
+    fallbackArmed:
+      immediateFallback || (retryable && (retriesExhausted || overloadBudgetExhausted)),
+    retryAllowed:
+      !immediateFallback &&
+      retryable &&
+      !retriesExhausted &&
+      !overloadBudgetExhausted &&
+      !rateLimitBudgetExhausted,
+  };
+}
+
+function appendWebSocketFailureDiagnostic<TApi extends Api>(
+  run: TransportRun<TApi>,
+  request: PreparedTransportRequest,
+  error: BoundaryValue,
+  failure: { readonly classification: WebSocketFailureClass; readonly websocketStarted: boolean },
+): void {
+  const { classification, websocketStarted } = failure;
   appendAssistantMessageDiagnostic(
     run.output,
     createAssistantMessageDiagnostic(
-      retryableWebSocketError ? "provider_transport_failure" : "provider_stream_failure",
+      classification.retryable ? "provider_transport_failure" : "provider_stream_failure",
       error,
       {
         configuredTransport: run.preferredTransport,
-        ...conditionalProperties(fallbackArmed, { fallbackTransport: "sse" as const }),
+        ...conditionalProperties(classification.fallbackArmed, {
+          fallbackTransport: "sse" as const,
+        }),
         eventsEmitted: websocketStarted,
         phase: websocketStarted ? "after_message_stream_start" : "before_message_stream_start",
         requestBytes: requestByteLength(request.bodyJson),
       },
     ),
   );
-  if (
-    !immediateFallback &&
-    retryableWebSocketError &&
-    attempt < request.streamMaxRetries &&
-    !overloadBudgetExhausted &&
-    !rateLimitBudgetExhausted
-  ) {
-    await retryAfterFailure(run, budget, { transport: "websocket", attempt, error, plan });
-    return "retry";
-  }
-  if (rateLimitBudgetExhausted) {
-    throw rateLimitRecoveryBudgetError(error);
-  }
-  if (!fallbackArmed) throw terminalWebSocketError(run, error, websocketStarted);
-  if (!unauthorized) recordWebSocketSseFallback(effectiveOptions?.sessionId);
+}
+
+function fallBackToSse<TApi extends Api>(
+  run: TransportRun<TApi>,
+  classification: WebSocketFailureClass,
+): "fallback" {
+  const { unauthorized, upgradeRequired, messageTooBig } = classification;
+  if (!unauthorized) recordWebSocketSseFallback(run.effectiveOptions.sessionId);
   run.diagnostics?.({
     type: "fallback",
     lane: run.lane,
@@ -679,6 +801,38 @@ async function handleWebSocketFailure<T, TApi extends Api>(
   });
   run.output = createInitialAssistantMessage(run.model);
   return "fallback";
+}
+
+async function handleWebSocketFailure<TApi extends Api>(
+  run: TransportRun<TApi>,
+  request: PreparedTransportRequest,
+  budget: RetryBudget,
+  failure: {
+    readonly error: unknown;
+    readonly attempt: number;
+    readonly websocketStarted: boolean;
+  },
+): Promise<"retry" | "fallback"> {
+  const { error, attempt, websocketStarted } = failure;
+  const unauthorized = isWebSocketUnauthorizedError(error);
+  if (unauthorized || isWebSocketForbiddenError(error))
+    invalidateCodexDaybreakEntitlement(request.apiKey, run.daybreakBaseUrl);
+  if (run.effectiveOptions.signal?.aborted) throw error;
+  const classification = classifyWebSocketFailure(error, unauthorized, attempt, {
+    budget,
+    streamMaxRetries: request.streamMaxRetries,
+  });
+  appendWebSocketFailureDiagnostic(run, request, error, { classification, websocketStarted });
+  if (classification.retryAllowed) {
+    const plan = classification.plan;
+    await retryAfterFailure(run, budget, { transport: "websocket", attempt, error, plan });
+    return "retry";
+  }
+  if (classification.rateLimitBudgetExhausted) {
+    throw rateLimitRecoveryBudgetError(error);
+  }
+  if (!classification.fallbackArmed) throw terminalWebSocketError(run, error, websocketStarted);
+  return fallBackToSse(run, classification);
 }
 
 async function runWebSocketAttempts<TApi extends Api>(
@@ -709,7 +863,7 @@ function recordSseRequest<TApi extends Api>(
 ): void {
   const { effectiveOptions } = run;
   const { body } = request;
-  if (effectiveOptions?.compactionDiagnostics) {
+  if (effectiveOptions.compactionDiagnostics) {
     Object.assign(effectiveOptions.compactionDiagnostics, {
       transport: "sse",
       continuation: undefined,
@@ -753,19 +907,19 @@ async function runSseAttempt<TApi extends Api>(
   if (!response.body) throw new Error("No response body");
   pushStreamStart(run);
   await processCodexResponsesStream(
-    parseSSE(response, effectiveOptions?.signal, sseIdleTimeoutMs),
+    parseSSE(response, effectiveOptions.signal, sseIdleTimeoutMs),
     run.output,
     run.stream,
     model,
     { ...effectiveOptions, onOutputItemDone: (item) => responseItems.push(item) },
   );
   finalizeUsage(run.output);
-  if (effectiveOptions?.signal?.aborted) throw new Error("Request was aborted");
+  if (effectiveOptions.signal?.aborted) throw new Error("Request was aborted");
   assertSuccessfulCodexOutput(run.output);
   recordUsage(run.diagnostics, run.lane, "sse", run.output);
-  for (const item of responseItems) effectiveOptions?.onOutputItemDone?.(item);
+  for (const item of responseItems) effectiveOptions.onOutputItemDone?.(item);
   recordCanonicalSessionResponse({
-    sessionId: effectiveOptions?.sessionId,
+    sessionId: effectiveOptions.sessionId,
     url: resolveCodexWebSocketUrl(model.baseUrl),
     accountId: request.accountId,
     requestBody: request.body,
@@ -777,14 +931,14 @@ async function runSseAttempt<TApi extends Api>(
   run.stream.end();
 }
 
-async function handleSseFailure<T, TApi extends Api>(
+async function handleSseFailure<TApi extends Api>(
   run: TransportRun<TApi>,
   request: PreparedTransportRequest,
   budget: RetryBudget,
-  failure: { readonly error: T; readonly attempt: number },
+  failure: { readonly error: unknown; readonly attempt: number },
 ): Promise<void> {
   const { error, attempt } = failure;
-  if (run.effectiveOptions?.signal?.aborted) throw error;
+  if (run.effectiveOptions.signal?.aborted) throw error;
   const retryable =
     !(error instanceof NonRetryableProviderError) && isRetryableCodexStreamError(error);
   const plan = planRetry(budget, error, attempt + 1);
@@ -830,7 +984,7 @@ async function runSseAttempts<TApi extends Api>(
   budget: RetryBudget,
 ): Promise<void> {
   const sseIdleTimeoutMs = normalizeTimeoutMs(
-    run.effectiveOptions?.timeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    run.effectiveOptions.timeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     "timeoutMs",
   );
   for (let attempt = 0; attempt <= request.streamMaxRetries; attempt++) {
@@ -844,11 +998,11 @@ async function runSseAttempts<TApi extends Api>(
   }
 }
 
-function emitTransportError<T, TApi extends Api>(run: TransportRun<TApi>, error: T): void {
+function emitTransportError<TApi extends Api>(run: TransportRun<TApi>, error: BoundaryValue): void {
   if (!run.diagnosticsFailureRecorded)
     recordTransportFailure(run, run.effectiveTransport === "sse" ? "sse" : "websocket", error);
   const { effectiveOptions } = run;
-  const aborted = !!effectiveOptions?.signal?.aborted;
+  const aborted = !!effectiveOptions.signal?.aborted;
   const errorMessage = createErrorMessage(run.output, error, aborted);
   const sessionId = effectiveOptions.sessionId;
   const usageLimit = aborted || !sessionId ? undefined : resolveCodexUsageLimitDetails(error);

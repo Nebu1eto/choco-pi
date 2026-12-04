@@ -52,7 +52,9 @@ async function mount(t: Cleanup, options: Partial<ChangesViewOptions> = {}) {
   await writeFile(join(root, "a.ts"), "new a\n");
   await writeFile(join(root, "b.ts"), "new b\n");
   const store = createDiffStore({ cwd: root });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   store.setSource({ kind: "uncommitted" });
   const unfocused: string[] = [];
   let renders = 0;
@@ -75,7 +77,9 @@ async function mount(t: Cleanup, options: Partial<ChangesViewOptions> = {}) {
     },
     ...options,
   });
-  t.after(() => view.dispose());
+  t.after(() => {
+    view.dispose();
+  });
   await store.refreshNow();
   view.setState(store.getState());
   return { view, unfocused, renders: () => renders };
@@ -241,7 +245,8 @@ async function lineView(options: Partial<ChangesViewOptions> = {}): Promise<Chan
   }));
   const view = new ChangesView({
     store: {
-      loadFile: async (path) => ({ revision: 1, body: { kind: "text", file: fileNamed(path) } }),
+      loadFile: (path) =>
+        Promise.resolve({ revision: 1, body: { kind: "text", file: fileNamed(path) } }),
     },
     styler: MARKING,
     keyHint: "hint",
@@ -688,31 +693,34 @@ test("moving the cursor or the selection never renders a file's hunks again; a f
   assert.ok(renders > again, "and so does a new width");
 });
 
-test("the blocks kept for earlier cursor positions are bounded", async () => {
-  const lines = Array.from({ length: 80 }, (_unused, index) => ({
+function longAddedFile(lineCount: number): DiffFile {
+  const lines = Array.from({ length: lineCount }, (_unused, index) => ({
     kind: "add" as const,
     newLine: index + 1,
     text: `line ${index + 1}`,
   }));
-  const long: DiffFile = {
+  return {
     path: "long.ts",
     kind: "added",
-    additions: 80,
+    additions: lineCount,
     deletions: 0,
     hunks: [
       {
         id: "long",
-        header: "@@ -0,0 +1,80 @@",
+        header: `@@ -0,0 +1,${lineCount} @@`,
         oldStart: 0,
         oldLines: 0,
         newStart: 1,
-        newLines: 80,
+        newLines: lineCount,
         lines,
       },
     ],
   };
+}
+
+async function expandedAddedFileView(file: DiffFile): Promise<ChangesView> {
   const view = new ChangesView({
-    store: { loadFile: async () => ({ revision: 1, body: { kind: "text", file: long } }) },
+    store: { loadFile: () => Promise.resolve({ revision: 1, body: { kind: "text", file } }) },
     styler: MARKING,
     keyHint: "hint",
     helpLines: [],
@@ -741,34 +749,38 @@ test("the blocks kept for earlier cursor positions are bounded", async () => {
       capturedAt: 0,
       files: [
         {
-          path: long.path,
+          path: file.path,
           status: "added",
-          additions: 80,
+          additions: file.additions,
           deletions: 0,
           binary: false,
           staged: false,
           unstaged: true,
         },
       ],
-      totals: { files: 1, additions: 80, deletions: 0 },
+      totals: { files: 1, additions: file.additions, deletions: 0 },
       omittedFiles: 0,
     },
   });
-  view.expand(long.path);
+  view.expand(file.path);
   await until(() => view.bodies.size === 1, "body loaded");
+  return view;
+}
+
+function pressAndRender(view: ChangesView, key: string): string[] {
+  view.handleKey(key);
+  return view.renderBody(80, true);
+}
+
+test("the blocks kept for earlier cursor positions are bounded", async () => {
+  const view = await expandedAddedFileView(longAddedFile(80));
   view.renderBody(80, true);
-  view.handleKey(DOWN);
-  view.renderBody(80, true);
+  pressAndRender(view, DOWN);
   const first = view.blockRenders;
-  view.handleKey(DOWN);
-  view.renderBody(80, true);
-  view.handleKey("\u001b[A");
-  view.renderBody(80, true);
+  pressAndRender(view, DOWN);
+  pressAndRender(view, UP);
   assert.equal(view.blockRenders, first + 1, "one position back is still kept");
-  for (let step = 0; step < 60; step += 1) {
-    view.handleKey(DOWN);
-    view.renderBody(80, true);
-  }
+  for (let step = 0; step < 60; step += 1) pressAndRender(view, DOWN);
   const far = view.blockRenders;
   view.handleKey("g");
   view.handleKey(DOWN);

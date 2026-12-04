@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { FigmaValue } from "../figma/src/figma-values.ts";
+import { isFigmaRecord, type FigmaValue } from "../figma/src/figma-values.ts";
 import { toFigmaOutput } from "../figma/src/figma-output-keys.ts";
 import { summarizeNode } from "../figma/src/figma-summarizer.ts";
 import { collectAssetCandidates } from "../figma/src/figma-assets.ts";
@@ -10,7 +10,7 @@ import { jsonToolResult } from "../figma/common/tool-result.ts";
 
 function allKeys(value: FigmaValue, keys = new Set<string>()): Set<string> {
   if (Array.isArray(value)) for (const item of value) allKeys(item, keys);
-  else if (Object.prototype.toString.call(value) === "[object Object]" && value) {
+  else if (isFigmaRecord(value)) {
     for (const [key, child] of Object.entries(value)) {
       keys.add(key);
       allKeys(child, keys);

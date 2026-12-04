@@ -1,12 +1,11 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
-import { isString, type RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeArray, isRuntimeRecord, isString, type RuntimeValue } from "../runtime-values.ts";
 import { fetchUsageJson, type UsageCache } from "../usage-cache.ts";
 import { OPENAI_API_KEY_STATUS } from "./codex.ts";
 import {
   dateValue,
   formatNumber,
-  isRecord,
   numberValue,
   providerConfigured,
   providerToken,
@@ -82,44 +81,66 @@ export function grokPeriodLabel(type: string | undefined): string {
 }
 
 function grokCents(value: RuntimeValue): number | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
   const raw = value.val;
   const cents = isString(raw) && raw.trim().length > 0 ? Number(raw) : numberValue(raw);
   return cents !== undefined && Number.isFinite(cents) ? cents : undefined;
 }
 
+type GrokPeriod = { type: string | undefined; start: Date | undefined; end: Date | undefined };
+
+function grokPeriodOf(value: RuntimeValue): GrokPeriod {
+  const period = isRuntimeRecord(value) ? value : undefined;
+  return {
+    type: stringValue(period?.type),
+    start: dateValue(period?.start),
+    end: dateValue(period?.end),
+  };
+}
+
+function grokProductUsage(value: RuntimeValue): string[] {
+  if (!isRuntimeArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!isRuntimeRecord(entry)) return [];
+    const product = grokProductLabel(stringValue(entry.product));
+    const used = numberValue(entry.usagePercent);
+    return product && used !== undefined ? [`${product} ${formatNumber(used, 1)}%`] : [];
+  });
+}
+
+function periodSeconds(period: GrokPeriod): number | undefined {
+  if (!period.start || !period.end) return undefined;
+  const seconds = (period.end.getTime() - period.start.getTime()) / 1000;
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+}
+
+function grokWindow(period: GrokPeriod, percent: number, products: readonly string[]): UsageWindow {
+  const window: UsageWindow = {
+    label: grokPeriodLabel(period.type),
+    percent: clampPercent(percent),
+    qualifier: "used",
+    eventAt: period.end,
+    eventLabel: "resets",
+  };
+  if (products.length > 0) window.detail = products.join(" · ");
+  const seconds = periodSeconds(period);
+  if (seconds !== undefined) window.windowSeconds = seconds;
+  return window;
+}
+
 export function normalizeGrokUsage(payload: RuntimeValue): ProviderUsage {
-  if (!isRecord(payload) || !isRecord(payload.config)) throw new Error("Unexpected response");
+  if (!isRuntimeRecord(payload) || !isRuntimeRecord(payload.config))
+    throw new Error("Unexpected response");
   const config = payload.config;
-  const period = isRecord(config.currentPeriod) ? config.currentPeriod : undefined;
-  const start = dateValue(period?.start);
-  const end = dateValue(period?.end);
-  const validPeriod = start !== undefined && end !== undefined && end.getTime() > start.getTime();
+  const period = grokPeriodOf(config.currentPeriod);
+  const validPeriod =
+    period.start !== undefined &&
+    period.end !== undefined &&
+    period.end.getTime() > period.start.getTime();
   const percent = numberValue(config.creditUsagePercent) ?? (validPeriod ? 0 : undefined);
-  const products = Array.isArray(config.productUsage)
-    ? config.productUsage.flatMap((entry) => {
-        if (!isRecord(entry)) return [];
-        const product = grokProductLabel(stringValue(entry.product));
-        const used = numberValue(entry.usagePercent);
-        return product && used !== undefined ? [`${product} ${formatNumber(used, 1)}%`] : [];
-      })
-    : [];
+  const products = grokProductUsage(config.productUsage);
   const windows: UsageWindow[] = [];
-  if (percent !== undefined) {
-    const window: UsageWindow = {
-      label: grokPeriodLabel(stringValue(period?.type)),
-      percent: clampPercent(percent),
-      qualifier: "used",
-      eventAt: end,
-      eventLabel: "resets",
-    };
-    if (products.length > 0) window.detail = products.join(" · ");
-    const seconds = start && end ? (end.getTime() - start.getTime()) / 1000 : undefined;
-    if (seconds !== undefined && Number.isFinite(seconds) && seconds > 0) {
-      window.windowSeconds = seconds;
-    }
-    windows.push(window);
-  }
+  if (percent !== undefined) windows.push(grokWindow(period, percent, products));
   const cents = grokCents(config.prepaidBalance);
   const usage: ProviderUsage = { name: GROK_USAGE_NAME, windows };
   if (cents !== undefined && cents > 0)

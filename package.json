@@ -5,33 +5,34 @@
   "type": "module",
   "scripts": {
     "install:profile": "node scripts/install-profile.ts",
-    "lint": "oxlint",
-    "lint:fix": "oxlint --fix",
+    "lint": "TSRS_FAST=0 oxlint",
+    "lint:fix": "TSRS_FAST=0 oxlint --fix",
     "fmt": "oxfmt .",
     "fmt:check": "oxfmt --check .",
     "test": "node scripts/test.ts",
-    "typecheck": "tsc --noEmit && node scripts/typecheck-packages.ts"
+    "typecheck": "tsrs --noEmit && node scripts/typecheck-packages.ts"
   },
   "dependencies": {
     "@choco-pi/code-mode": "workspace:*",
     "@choco-pi/shared": "workspace:*",
     "@earendil-works/pi-coding-agent": "~1.8.0",
     "@earendil-works/pi-schema": "~1.8.0",
-    "@logtape/logtape": "2.4.2",
-    "@optique/core": "1.3.6",
+    "@logtape/logtape": "2.4.3",
+    "@optique/core": "1.4.0",
     "lovely-mermaid": "0.3.3",
-    "typescript": "^7.0.2"
+    "tsrs": "7.1.0-beta.tsrs9"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "~1.8.0",
     "@earendil-works/pi-ai": "~1.8.0",
     "@earendil-works/pi-tui": "~1.8.0",
-    "@oxlint/plugins": "1.79.0",
-    "@types/node": "^26.0.0",
-    "fast-check": "4.10.2",
-    "oxfmt": "0.64.0",
-    "oxlint": "1.79.0",
-    "typebox": "^1.3.29"
+    "@oxlint/plugins": "1.96.0",
+    "@types/node": "^26.6.11",
+    "fast-check": "4.11.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "typebox": "^1.3.29",
+    "typescript": "^7.0.2"
   },
-  "packageManager": "pnpm@12.21.0"
+  "packageManager": "pnpm@12.26.0"
 }

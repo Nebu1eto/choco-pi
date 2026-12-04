@@ -13,7 +13,7 @@ function isNativeRuntime<Value>(value: Value): value is Value & NativeRuntime {
 const slot = Symbol.for("choco-pi-codex:native-responses-runtime:v1");
 
 function runtime(): NativeRuntime {
-  const existing = Object.getOwnPropertyDescriptor(globalThis, slot)?.value;
+  const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, slot)?.value;
   if (
     isNativeRuntime(existing) &&
     existing.bySocket instanceof WeakMap &&

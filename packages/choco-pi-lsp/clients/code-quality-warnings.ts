@@ -139,8 +139,7 @@ export function recordFromCodeQualityDiagnostic(
     displayPath: toRunnerDisplayPath(cwd, filePath),
     line: diagnostic.line,
     column: diagnostic.column,
-    severity:
-      diagnostic.severity === "hint" ? "hint" : diagnostic.severity === "info" ? "info" : "warning",
+    severity: codeQualitySeverity(diagnostic.severity),
     tool: diagnostic.tool,
     rule: diagnostic.rule,
     code: diagnostic.code,
@@ -148,6 +147,11 @@ export function recordFromCodeQualityDiagnostic(
     category: categorize(diagnostic),
     origin: "dispatch",
   };
+}
+
+function codeQualitySeverity(severity: string | undefined): "hint" | "info" | "warning" {
+  if (severity === "hint") return "hint";
+  return severity === "info" ? "info" : "warning";
 }
 
 export function buildCodeQualityWarningsReport(args: {

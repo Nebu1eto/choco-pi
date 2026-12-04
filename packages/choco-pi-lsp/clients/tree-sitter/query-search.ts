@@ -1,6 +1,7 @@
-import type { LspBoundaryValue } from "../runtime-guards.ts";
+import { isFunction, type LspBoundaryValue } from "../runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { Query, QueryCapture, QueryMatch } from "../deps/web-tree-sitter.ts";
 import { recordDegradationOnce } from "../degradation-ledger.ts";
 import { getProjectIgnoreMatcher, isExcludedDirName } from "../file-utils.ts";
 import { logTreeSitterDiagnostic } from "../tree-sitter-logger.ts";
@@ -8,11 +9,13 @@ import type { TreeSitterQuery } from "../tree-sitter-query-loader.ts";
 import type { TreeSitterClientInternals } from "./internals.ts";
 import { parseFileAndUse } from "./parse.ts";
 import { applyPostFilter } from "./post-filters.ts";
+import type { CaptureNodes } from "./post-filter-context.ts";
 import { compileQuery, compileQueryBatch, compileRawQuery } from "./query-compiler.ts";
 import { dbg } from "./runtime.ts";
 import {
   TREE_SITTER_MAX_SCAN_FILES,
   describeQueryPredicateValue,
+  type QueryBatch,
   type StructuralMatch,
   type TreeSitterNode,
 } from "./shared.ts";
@@ -35,7 +38,7 @@ export async function structuralSearch(
   try {
     await core.queryLoader.loadQueries(rootDir);
   } catch (err) {
-    dbg(core, `Failed to load queries for ${rootDir}: ${err}`);
+    dbg(core, `Failed to load queries for ${rootDir}: ${String(err)}`);
   }
 
   dbg(core, `Compiling pattern: ${pattern.slice(0, 50)}...`);
@@ -55,16 +58,12 @@ export async function structuralSearch(
   for (const file of files) {
     if (matches.length >= maxResults) break;
 
-    const fileMatches = await searchFileWithQuery(
-      core,
-      file,
-      compiled.query,
-      compiled.metavars,
+    const fileMatches = await searchFileWithQuery(core, {
+      filePath: file,
+      query: compiled.query,
       languageId,
-      pattern,
-      compiled.postFilter,
-      compiled.postFilterParams,
-    );
+      filter: compiled,
+    });
     matches.push(...fileMatches);
   }
 
@@ -95,20 +94,21 @@ export async function runQueryOnFile(
   );
   if (!compiled) return [];
 
-  const matches = await searchFileWithQuery(
-    core,
+  const matches = await searchFileWithQuery(core, {
     filePath,
-    compiled.query,
-    compiled.metavars,
+    query: compiled.query,
     languageId,
-    queryDef.id,
-    compiled.postFilter,
-    compiled.postFilterParams,
+    filter: compiled,
     contentOverride,
-  );
+  });
 
   const maxResults = options.maxResults ?? 50;
   return matches.slice(0, maxResults);
+}
+
+interface QueryMatchResult {
+  queryDef: TreeSitterQuery;
+  match: StructuralMatch;
 }
 
 export async function runQueriesOnFile(
@@ -118,7 +118,7 @@ export async function runQueriesOnFile(
   languageId: string,
   options: { maxResults?: number } = {},
   contentOverride?: string,
-): Promise<Array<{ queryDef: TreeSitterQuery; match: StructuralMatch }>> {
+): Promise<QueryMatchResult[]> {
   if (queryDefs.length === 0) return [];
   if (!core.initialized) {
     const ok = await core.client.init();
@@ -128,84 +128,139 @@ export async function runQueriesOnFile(
 
   const batch = await compileQueryBatch(core, queryDefs, languageId);
   if (!batch) {
-    const results: Array<{
-      queryDef: TreeSitterQuery;
-      match: StructuralMatch;
-    }> = [];
-    for (const queryDef of queryDefs) {
-      const matches = await core.client.runQueryOnFile(
-        queryDef,
-        filePath,
-        languageId,
-        options,
-        contentOverride,
-      );
-      for (const match of matches) results.push({ queryDef, match });
-    }
-    return results;
+    return runQueriesOneByOne(core, queryDefs, filePath, languageId, options, contentOverride);
   }
 
   const perQuery = new Map<number, StructuralMatch[]>();
   await parseFileAndUse(core, filePath, languageId, contentOverride, (tree) => {
     try {
-      for (const match of batch.query.matches(tree.rootNode)) {
-        const owner = batch.ownerOfPattern[match.patternIndex];
-        if (owner === undefined) continue;
-        const bucket = perQuery.get(owner) ?? [];
-        if (bucket.length >= maxResults) continue;
-        const entry = batch.entries[owner];
-        const captures: Record<string, TreeSitterNode> = {};
-        for (const capture of match.captures) {
-          if (entry.metavars.includes(capture.name)) {
-            captures[capture.name] = capture.node;
-          }
-        }
-        if (!evaluatePredicates(core, batch.query, match)) continue;
-        if (
-          entry.postFilter &&
-          !applyPostFilter(core, entry.postFilter, entry.postFilterParams, captures, tree.rootNode)
-        ) {
-          continue;
-        }
-        if (match.captures.length === 0) continue;
-        const firstNode = match.captures[0].node;
-        const textCaptures: Record<string, string> = {};
-        for (const [name, node] of Object.entries(captures)) {
-          // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-          textCaptures[name] = (node as TreeSitterNode).text;
-        }
-        bucket.push({
-          file: filePath,
-          line: firstNode.startPosition.row + 1,
-          column: firstNode.startPosition.column + 1,
-          matchedText: firstNode.text,
-
-          // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-          nodeType: firstNode.type as string | undefined,
-          captures: textCaptures,
-        });
-        perQuery.set(owner, bucket);
-      }
+      collectBatchMatches(core, batch, tree.rootNode, { filePath, maxResults, perQuery });
     } catch (err) {
       core.client.reportWasmAbort(err);
-      dbg(core, `Batched query matching error: ${err}`);
+      dbg(core, `Batched query matching error: ${String(err)}`);
     }
   });
 
-  const results: Array<{
-    queryDef: TreeSitterQuery;
-    match: StructuralMatch;
-  }> = [];
-  for (let i = 0; i < batch.entries.length; i++) {
-    for (const match of perQuery.get(i) ?? []) {
-      results.push({ queryDef: batch.entries[i].queryDef, match });
-    }
+  return batch.entries.flatMap((entry, index) =>
+    (perQuery.get(index) ?? []).map((match) => ({ queryDef: entry.queryDef, match })),
+  );
+}
+
+async function runQueriesOneByOne(
+  core: TreeSitterClientInternals,
+  queryDefs: TreeSitterQuery[],
+  filePath: string,
+  languageId: string,
+  options: { maxResults?: number },
+  contentOverride: string | undefined,
+): Promise<QueryMatchResult[]> {
+  const results: QueryMatchResult[] = [];
+  for (const queryDef of queryDefs) {
+    const matches = await core.client.runQueryOnFile(
+      queryDef,
+      filePath,
+      languageId,
+      options,
+      contentOverride,
+    );
+    for (const match of matches) results.push({ queryDef, match });
   }
   return results;
 }
 
-function hasValidTextPredicates(core: TreeSitterClientInternals, query: any): boolean {
-  const valid = Array.isArray(query?.textPredicates);
+interface BatchMatchSink {
+  filePath: string;
+  maxResults: number;
+  perQuery: Map<number, StructuralMatch[]>;
+}
+
+function collectBatchMatches(
+  core: TreeSitterClientInternals,
+  batch: QueryBatch,
+  rootNode: TreeSitterNode,
+  sink: BatchMatchSink,
+): void {
+  for (const match of batch.query.matches(rootNode)) {
+    const owner = batch.ownerOfPattern[match.patternIndex];
+    if (owner === undefined) continue;
+    const bucket = sink.perQuery.get(owner) ?? [];
+    if (bucket.length >= sink.maxResults) continue;
+    const entry = batch.entries[owner];
+    const accepted = acceptMatch(core, batch.query, match, entry, rootNode, sink.filePath);
+    if (!accepted) continue;
+    bucket.push(accepted);
+    sink.perQuery.set(owner, bucket);
+  }
+}
+
+interface MatchFilter {
+  metavars: string[];
+  postFilter?: string;
+  postFilterParams?: LspBoundaryValue;
+}
+
+function metavarCaptures(match: QueryMatch, metavars: string[]): CaptureNodes {
+  const captures: CaptureNodes = {};
+  for (const capture of match.captures) {
+    if (metavars.includes(capture.name)) {
+      captures[capture.name] = capture.node;
+    }
+  }
+  return captures;
+}
+
+function toStructuralMatch(
+  filePath: string,
+  firstNode: TreeSitterNode,
+  captures: CaptureNodes,
+): StructuralMatch {
+  const textCaptures: Record<string, string> = {};
+  for (const [name, node] of Object.entries(captures)) {
+    textCaptures[name] = node.text;
+  }
+  return {
+    file: filePath,
+    line: firstNode.startPosition.row + 1,
+    column: firstNode.startPosition.column + 1,
+    matchedText: firstNode.text,
+    nodeType: firstNode.type,
+    captures: textCaptures,
+  };
+}
+
+function acceptMatch(
+  core: TreeSitterClientInternals,
+  query: Query,
+  match: QueryMatch,
+  filter: MatchFilter,
+  rootNode: TreeSitterNode,
+  filePath: string,
+): StructuralMatch | undefined {
+  const captures = metavarCaptures(match, filter.metavars);
+  if (!evaluatePredicates(core, query, match)) return undefined;
+  if (
+    filter.postFilter &&
+    !applyPostFilter(core, filter.postFilter, filter.postFilterParams, captures, rootNode)
+  ) {
+    return undefined;
+  }
+  if (match.captures.length === 0) return undefined;
+  return toStructuralMatch(filePath, match.captures[0].node, captures);
+}
+
+type TextPredicate = (captures: QueryCapture[]) => boolean;
+
+function textPredicatesOf(query: Query): LspBoundaryValue {
+  return "textPredicates" in query ? query.textPredicates : undefined;
+}
+
+function isTextPredicateList(value: LspBoundaryValue): value is TextPredicate[] {
+  return Array.isArray(value) && value.every((entry) => isFunction(entry));
+}
+
+function hasValidTextPredicates(core: TreeSitterClientInternals, query: Query): boolean {
+  const textPredicates = textPredicatesOf(query);
+  const valid = Array.isArray(textPredicates);
   if (!valid) {
     if (!core.textPredicatesInvalidLogged) {
       core.textPredicatesInvalidLogged = true;
@@ -216,7 +271,7 @@ function hasValidTextPredicates(core: TreeSitterClientInternals, query: any): bo
           "#match?/#eq? predicates cannot be evaluated. Failing CLOSED: matches " +
           "for this query are dropped rather than reported unfiltered.",
 
-        metadata: { textPredicatesType: describeQueryPredicateValue(query?.textPredicates) },
+        metadata: { textPredicatesType: describeQueryPredicateValue(textPredicates) },
       });
     }
     recordDegradationOnce({
@@ -231,69 +286,43 @@ function hasValidTextPredicates(core: TreeSitterClientInternals, query: any): bo
   return valid;
 }
 
-function evaluatePredicates(core: TreeSitterClientInternals, query: any, match: any): boolean {
+function evaluatePredicates(
+  core: TreeSitterClientInternals,
+  query: Query,
+  match: QueryMatch,
+): boolean {
   if (!hasValidTextPredicates(core, query)) return false;
+  const textPredicates = textPredicatesOf(query);
+  const forPattern: LspBoundaryValue = Array.isArray(textPredicates)
+    ? textPredicates[match.patternIndex]
+    : undefined;
+  if (forPattern === undefined || forPattern === null) return true;
+  if (!isTextPredicateList(forPattern)) {
+    throw new TypeError("web-tree-sitter text predicates are not callable");
+  }
+  return forPattern.every((fn) => fn(match.captures));
+}
 
-  const predicates: Array<(captures: LspBoundaryValue) => boolean> =
-    query.textPredicates?.[match.patternIndex] ?? [];
-  return predicates.every((fn) => fn(match.captures));
+interface FileQuerySearch {
+  filePath: string;
+  query: Query;
+  languageId: string;
+  filter: MatchFilter;
+  contentOverride?: string;
 }
 
 async function searchFileWithQuery(
   core: TreeSitterClientInternals,
-  filePath: string,
-  query: any,
-  metavars: string[],
-  languageId: string,
-  _originalPattern?: string,
-  postFilter?: string,
-  postFilterParams?: any,
-  contentOverride?: string,
+  search: FileQuerySearch,
 ): Promise<StructuralMatch[]> {
+  const { filePath, query, filter } = search;
   const matches: StructuralMatch[] = [];
 
-  await parseFileAndUse(core, filePath, languageId, contentOverride, (tree) => {
+  await parseFileAndUse(core, filePath, search.languageId, search.contentOverride, (tree) => {
     try {
-      const queryMatches = query.matches(tree.rootNode);
-
-      for (const match of queryMatches) {
-        const captures: Record<string, TreeSitterNode> = {};
-
-        for (const capture of match.captures) {
-          if (metavars.includes(capture.name)) {
-            captures[capture.name] = capture.node;
-          }
-        }
-
-        if (!evaluatePredicates(core, query, match)) {
-          continue;
-        }
-
-        if (
-          postFilter &&
-          !applyPostFilter(core, postFilter, postFilterParams, captures, tree.rootNode)
-        ) {
-          continue;
-        }
-
-        if (match.captures.length > 0) {
-          const firstNode = match.captures[0].node;
-          const textCaptures: Record<string, string> = {};
-          for (const [name, node] of Object.entries(captures)) {
-            // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-            textCaptures[name] = (node as TreeSitterNode).text;
-          }
-          matches.push({
-            file: filePath,
-            line: firstNode.startPosition.row + 1,
-            column: firstNode.startPosition.column + 1,
-            matchedText: firstNode.text,
-
-            // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-            nodeType: firstNode.type as string | undefined,
-            captures: textCaptures,
-          });
-        }
+      for (const match of query.matches(tree.rootNode)) {
+        const accepted = acceptMatch(core, query, match, filter, tree.rootNode, filePath);
+        if (accepted) matches.push(accepted);
       }
 
       if (matches.length > 0) {
@@ -301,11 +330,46 @@ async function searchFileWithQuery(
       }
     } catch (err) {
       core.client.reportWasmAbort(err);
-      dbg(core, `Query matching error: ${err}`);
+      dbg(core, `Query matching error: ${String(err)}`);
     }
   });
 
   return matches;
+}
+
+interface FileCollection {
+  files: string[];
+  extensions: string[];
+  ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>;
+  fileFilter?: (path: string) => boolean;
+}
+
+function isCollectedSourceFile(full: string, name: string, collection: FileCollection): boolean {
+  if (!collection.extensions.some((ext) => name.endsWith(ext))) return false;
+  if (collection.ignoreMatcher.isIgnored(full, false)) return false;
+  return !collection.fileFilter || collection.fileFilter(full);
+}
+
+function visitDirectoryEntry(full: string, entry: fs.Dirent, collection: FileCollection): void {
+  if (!entry.isDirectory()) {
+    if (isCollectedSourceFile(full, entry.name, collection)) collection.files.push(full);
+    return;
+  }
+  if (isExcludedDirName(entry.name)) return;
+  if (collection.ignoreMatcher.isIgnored(full, true)) return;
+  scanDirectory(full, collection);
+}
+
+function scanDirectory(directory: string, collection: FileCollection): void {
+  const { files } = collection;
+  if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
+  try {
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
+      visitDirectoryEntry(path.join(directory, entry.name), entry, collection);
+    }
+  } catch {}
 }
 
 function collectFiles(
@@ -313,34 +377,15 @@ function collectFiles(
   languageId: string,
   fileFilter?: (path: string) => boolean,
 ): string[] {
-  const files: string[] = [];
-  const extensions = getExtensionsForLanguage(languageId);
   const rootDir = path.resolve(dir);
-  const ignoreMatcher = getProjectIgnoreMatcher(rootDir);
-
-  const scan = (d: string) => {
-    if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
-    try {
-      const entries = fs.readdirSync(d, { withFileTypes: true });
-      for (const entry of entries) {
-        if (files.length >= TREE_SITTER_MAX_SCAN_FILES) return;
-        const full = path.join(d, entry.name);
-        if (entry.isDirectory()) {
-          if (isExcludedDirName(entry.name)) continue;
-          if (ignoreMatcher.isIgnored(full, true)) continue;
-          scan(full);
-        } else if (extensions.some((ext) => entry.name.endsWith(ext))) {
-          if (ignoreMatcher.isIgnored(full, false)) continue;
-          if (!fileFilter || fileFilter(full)) {
-            files.push(full);
-          }
-        }
-      }
-    } catch {}
+  const collection: FileCollection = {
+    files: [],
+    extensions: getExtensionsForLanguage(languageId),
+    ignoreMatcher: getProjectIgnoreMatcher(rootDir),
+    fileFilter,
   };
-
-  scan(rootDir);
-  return files;
+  scanDirectory(rootDir, collection);
+  return collection.files;
 }
 
 function getExtensionsForLanguage(languageId: string): string[] {
@@ -363,6 +408,36 @@ function getExtensionsForLanguage(languageId: string): string[] {
   return mapping[languageId] || [];
 }
 
+function regexLineMatch(file: string, lineIndex: number, match: RegExpExecArray): StructuralMatch {
+  const captures: Record<string, string> = {};
+  for (let j = 1; j < match.length; j++) {
+    captures[`$${j}`] = match[j];
+  }
+  return {
+    file,
+    line: lineIndex + 1,
+    column: match.index + 1,
+    matchedText: match[0],
+    captures,
+  };
+}
+
+function appendLineMatches(
+  file: string,
+  regex: RegExp,
+  matches: StructuralMatch[],
+  maxResults: number,
+): void {
+  const lines = fs.readFileSync(file, "utf-8").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    regex.lastIndex = 0;
+    const match = regex.exec(lines[i]);
+    if (!match) continue;
+    matches.push(regexLineMatch(file, i, match));
+    if (matches.length >= maxResults) return;
+  }
+}
+
 export function regexStructuralSearch(
   pattern: string,
   files: string[],
@@ -382,31 +457,8 @@ export function regexStructuralSearch(
 
     for (const file of files) {
       if (matches.length >= maxResults) break;
-
       try {
-        const content = fs.readFileSync(file, "utf-8");
-        const lines = content.split("\n");
-
-        for (let i = 0; i < lines.length; i++) {
-          regex.lastIndex = 0;
-          const match = regex.exec(lines[i]);
-          if (match) {
-            const captures: Record<string, string> = {};
-            for (let j = 1; j < match.length; j++) {
-              captures[`$${j}`] = match[j];
-            }
-
-            matches.push({
-              file,
-              line: i + 1,
-              column: match.index + 1,
-              matchedText: match[0],
-              captures,
-            });
-
-            if (matches.length >= maxResults) break;
-          }
-        }
+        appendLineMatches(file, regex, matches, maxResults);
       } catch {}
     }
   } catch {}

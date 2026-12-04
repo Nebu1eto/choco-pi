@@ -157,7 +157,7 @@ export async function withOwnedManagedSessionContext<T>(
   context: OwnedManagedSessionContext | undefined,
   run: () => Promise<T>,
 ): Promise<T> {
-  return await ownedManagedSessionStorage.run(context, run);
+  return ownedManagedSessionStorage.run(context, run);
 }
 
 export function getOwnedManagedSessionRestoreKey(): string | undefined {
@@ -357,7 +357,8 @@ function resolveManagedSessionRestorePolicy(options: ManagedSessionRestoreEnvOpt
   const ownedContext = ownedContextMatches(sessionName, namespace);
   const restoreState = ownedContext?.restoreState ?? options.restoreState;
   const owned =
-    (options.ownedManagedSession || ownedContext !== undefined) && restoreState !== undefined;
+    (options.ownedManagedSession === true || ownedContext !== undefined) &&
+    restoreState !== undefined;
   return { namespace, owned, ownedContext, parentEnv, restoreState, sessionName };
 }
 
@@ -557,30 +558,58 @@ export function validateManagedSessionRestoreContextForSpawn(
   );
 }
 
+interface ActiveRestorePolicy {
+  namespace: string | undefined;
+  ownedContext: OwnedManagedSessionContext | undefined;
+  parentEnv: NodeJS.ProcessEnv;
+  restoreState: ManagedSessionRestoreState;
+  sessionName: string | undefined;
+}
+
+function resolveActiveRestorePolicy(
+  options: ManagedSessionRestoreEnvOptions,
+): ActiveRestorePolicy | undefined {
+  const { namespace, owned, ownedContext, parentEnv, restoreState, sessionName } =
+    resolveManagedSessionRestorePolicy(options);
+  if (!owned || !restoreState || closesBrowserSession(options.args)) return undefined;
+  return { namespace, ownedContext, parentEnv, restoreState, sessionName };
+}
+
+function isUndecidedRestoreSuppressed(
+  options: ManagedSessionRestoreEnvOptions,
+  policy: ActiveRestorePolicy,
+): boolean {
+  const policyOptions = { ...options, parentEnv: policy.parentEnv };
+  if (managedSessionRestoreOptedOut(policyOptions)) return true;
+  if (policy.ownedContext?.restoreSuppressed) return true;
+  return isManagedSessionRestoreIncompatible(policyOptions);
+}
+
+function getDecidedRestoreEnv(
+  options: ManagedSessionRestoreEnvOptions,
+  policy: ActiveRestorePolicy,
+  ownedContext: OwnedManagedSessionContext,
+): NodeJS.ProcessEnv {
+  const { namespace, restoreState, sessionName } = policy;
+  if (
+    ownedContext.restoreDecision !== "enabled" ||
+    restoreState.isDisabled(sessionName, namespace) ||
+    !sessionName ||
+    !ownedContext.restoreKey ||
+    !validateManagedSessionRestoreContextForSpawn(options)
+  )
+    return {};
+  return { [AGENT_BROWSER_RESTORE_ENV]: ownedContext.restoreKey };
+}
+
 export function getManagedSessionRestoreEnv(
   options: ManagedSessionRestoreEnvOptions,
 ): NodeJS.ProcessEnv {
-  const { namespace, owned, ownedContext, parentEnv, restoreState, sessionName } =
-    resolveManagedSessionRestorePolicy(options);
-  if (!owned || !restoreState || closesBrowserSession(options.args)) return {};
-  if (ownedContext?.restoreDecision) {
-    if (
-      ownedContext.restoreDecision !== "enabled" ||
-      restoreState.isDisabled(sessionName, namespace) ||
-      !sessionName ||
-      !ownedContext.restoreKey ||
-      !validateManagedSessionRestoreContextForSpawn(options)
-    )
-      return {};
-    return { [AGENT_BROWSER_RESTORE_ENV]: ownedContext.restoreKey };
-  }
-  const policyOptions = { ...options, parentEnv };
-  if (
-    managedSessionRestoreOptedOut(policyOptions) ||
-    ownedContext?.restoreSuppressed ||
-    isManagedSessionRestoreIncompatible(policyOptions)
-  )
-    return {};
+  const policy = resolveActiveRestorePolicy(options);
+  if (!policy) return {};
+  const { namespace, ownedContext, restoreState, sessionName } = policy;
+  if (ownedContext?.restoreDecision) return getDecidedRestoreEnv(options, policy, ownedContext);
+  if (isUndecidedRestoreSuppressed(options, policy)) return {};
   if (restoreState.isDisabled(sessionName, namespace) || !sessionName) return {};
   return {
     [AGENT_BROWSER_RESTORE_ENV]: createManagedSessionRestoreKey(
@@ -590,42 +619,53 @@ export function getManagedSessionRestoreEnv(
   };
 }
 
+function commitDecidedRestoreSuppression(
+  options: ManagedSessionRestoreEnvOptions,
+  policy: ActiveRestorePolicy,
+  ownedContext: OwnedManagedSessionContext,
+): void {
+  const { namespace, restoreState, sessionName } = policy;
+  const alreadyDisabled = restoreState.isDisabled(sessionName, namespace);
+  if (ownedContext.restoreDecision !== "enabled") {
+    if (options.ownedManagedSession)
+      restoreState.recordDaemonRestoreKey(
+        sessionName,
+        namespace,
+        ownedContext.expectedDaemonRestoreKey ?? null,
+      );
+    restoreState.disable(sessionName, namespace);
+    return;
+  }
+  if (!options.ownedManagedSession) return;
+  if (!alreadyDisabled && ownedContext.restoreKey) {
+    restoreState.recordDaemonRestoreKey(sessionName, namespace, ownedContext.restoreKey);
+    return;
+  }
+  if (alreadyDisabled && !restoreState.hasDaemonRestoreKey(sessionName, namespace)) {
+    restoreState.recordDaemonRestoreKey(sessionName, namespace, null);
+  }
+}
+
 export function commitManagedSessionRestoreSuppression(
   options: ManagedSessionRestoreEnvOptions,
 ): void {
-  const { namespace, owned, ownedContext, parentEnv, restoreState, sessionName } =
-    resolveManagedSessionRestorePolicy(options);
-  if (!owned || !restoreState || closesBrowserSession(options.args)) return;
+  const policy = resolveActiveRestorePolicy(options);
+  if (!policy) return;
+  const { namespace, ownedContext, restoreState, sessionName } = policy;
   if (ownedContext?.restoreDecision) {
-    const alreadyDisabled = restoreState.isDisabled(sessionName, namespace);
-    if (ownedContext.restoreDecision === "enabled") {
-      if (options.ownedManagedSession && !alreadyDisabled && ownedContext.restoreKey) {
-        restoreState.recordDaemonRestoreKey(sessionName, namespace, ownedContext.restoreKey);
-      } else if (
-        options.ownedManagedSession &&
-        alreadyDisabled &&
-        !restoreState.hasDaemonRestoreKey(sessionName, namespace)
-      ) {
-        restoreState.recordDaemonRestoreKey(sessionName, namespace, null);
-      }
-    } else {
-      if (options.ownedManagedSession)
-        restoreState.recordDaemonRestoreKey(
-          sessionName,
-          namespace,
-          ownedContext.expectedDaemonRestoreKey ?? null,
-        );
-      restoreState.disable(sessionName, namespace);
-    }
+    commitDecidedRestoreSuppression(options, policy, ownedContext);
     return;
   }
-  const policyOptions = { ...options, parentEnv };
-  if (
-    managedSessionRestoreOptedOut(policyOptions) ||
-    ownedContext?.restoreSuppressed ||
-    isManagedSessionRestoreIncompatible(policyOptions)
-  )
-    restoreState.disable(sessionName, namespace);
+  if (isUndecidedRestoreSuppressed(options, policy)) restoreState.disable(sessionName, namespace);
+}
+
+function getRestoreDecision(
+  optedOut: boolean,
+  incompatible: boolean,
+): NonNullable<OwnedManagedSessionContext["restoreDecision"]> {
+  if (optedOut) return "opted-out";
+  if (incompatible) return "incompatible";
+  return "enabled";
 }
 
 export function buildOwnedManagedSessionRestoreContext(options: {
@@ -684,7 +724,7 @@ export function buildOwnedManagedSessionRestoreContext(options: {
     protectedStorageEnv: enabled
       ? getManagedSessionRestoreProtectedStorageEnv(true, effectiveEnv)
       : undefined,
-    restoreDecision: optedOut ? "opted-out" : incompatible ? "incompatible" : "enabled",
+    restoreDecision: getRestoreDecision(optedOut, incompatible),
     restoreKey,
     restoreScope,
     restoreSuppressed: optedOut || incompatible,

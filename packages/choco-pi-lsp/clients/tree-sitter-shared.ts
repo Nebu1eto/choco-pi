@@ -3,6 +3,7 @@ import { notifyUserDegradation } from "./user-notify.ts";
 import * as path from "node:path";
 import { type ParsedTreeOutcome, TreeSitterClient } from "./tree-sitter-client.ts";
 import { logTreeSitter } from "./tree-sitter-logger.ts";
+import type { Node } from "./deps/web-tree-sitter.ts";
 
 let _shared: TreeSitterClient | null = null;
 let _wasmAborted = false;
@@ -108,7 +109,7 @@ export function resolveTreeSitterLanguage(filePath: string): string | undefined 
   return EXT_TO_LANG[path.extname(filePath).toLowerCase()];
 }
 
-export type TsNode = any;
+export type TsNode = Node;
 
 export async function withTreeSitterRoot<T>(
   filePath: string,
@@ -118,18 +119,15 @@ export async function withTreeSitterRoot<T>(
   const languageId = resolveTreeSitterLanguage(filePath);
   const client = getSharedTreeSitterClient();
   if (!languageId || !client || !(await client.init())) return { parsed: false };
-  return client.withParsedTree(filePath, languageId, content, (tree) =>
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    consume(tree.rootNode as TsNode),
-  );
+  return client.withParsedTree(filePath, languageId, content, (tree) => consume(tree.rootNode));
 }
 
 export function childrenOfType(node: TsNode, type: string): TsNode[] {
-  return (node.children ?? []).filter((c: TsNode) => c && c.type === type);
+  return (node.children ?? []).filter((c: TsNode) => c?.type === type);
 }
 
 export function firstChildOfType(node: TsNode, type: string): TsNode | undefined {
-  return (node.children ?? []).find((c: TsNode) => c && c.type === type);
+  return (node.children ?? []).find((c: TsNode) => c?.type === type);
 }
 
 export function walk(node: TsNode, visit: (n: TsNode) => void): void {

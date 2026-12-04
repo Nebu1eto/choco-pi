@@ -9,5 +9,5 @@
 # installer ships. pnpm moves together with package.json packageManager and
 # pnpm_version there. tests/workspace-policy.test.ts checks both.
 [tools]
-node = "26.13.1"
-pnpm = "12.21.0"
+node = "26.14.0"
+pnpm = "12.26.0"

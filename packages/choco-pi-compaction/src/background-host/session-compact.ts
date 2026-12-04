@@ -56,6 +56,10 @@ interface SessionCompactPrototype {
   compact: CompactMethod;
 }
 
+interface SessionPromptPrototype {
+  readonly prompt: PromptMethod;
+}
+
 function isPromptPatch<T>(value: T): value is T & PromptPatch {
   return (
     hasMethods(value, ["original", "patched"]) &&
@@ -76,9 +80,8 @@ function isBridge<T>(value: T): value is T & SessionCompactBridge {
 }
 
 function hostPrototype(): SessionCompactPrototype {
-  const prototype: object = AgentSession.prototype;
-  // SAFETY: `AgentSession.prototype.compact` is a method taking optional
-  return prototype as SessionCompactPrototype;
+  const prototype: SessionCompactPrototype = AgentSession.prototype;
+  return prototype;
 }
 
 function readBridge(): SessionCompactBridge | undefined {
@@ -112,16 +115,14 @@ async function promptWhenCompacted(
 function installPromptPatch(): PromptPatch | undefined {
   const prototype: object = AgentSession.prototype;
   const descriptor = Object.getOwnPropertyDescriptor(prototype, PROMPT_METHOD);
-  const found = {
-    value: descriptor?.value,
-    writable: descriptor?.writable,
-    enumerable: descriptor?.enumerable,
-    configurable: descriptor?.configurable,
-  };
-  const { value, writable, enumerable, configurable } = found;
+  const value: unknown = descriptor?.value;
+  const writable = descriptor?.writable;
+  const enumerable = descriptor?.enumerable;
+  const configurable = descriptor?.configurable;
   if (!isFunction(value) || !isBoolean(writable) || !isBoolean(enumerable)) return undefined;
   if (configurable !== true) return undefined;
-  const original: PromptMethod = AgentSession.prototype.prompt;
+  const promptPrototype: SessionPromptPrototype = AgentSession.prototype;
+  const original = promptPrototype.prompt;
   const patched: PromptMethod = function promptAfterCompaction(
     this: AgentSession,
     text: string,

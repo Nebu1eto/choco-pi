@@ -236,7 +236,9 @@ export function removeRecord(
     const shutdown = emitChildSessionShutdown(session);
     if (shutdown) {
       void shutdown
-        .then(() => session.dispose?.())
+        .then(() => {
+          session.dispose?.();
+        })
         .catch(() => undefined)
         .finally(releaseClaim);
     } else {
@@ -302,7 +304,10 @@ export function abortAll(mgr: ManagerState): number {
     if (record) {
       stopQueuedRecord(mgr, record, "shutdown", "Manager shutdown requested.");
       if (queued.finalize !== undefined) queued.finalize(false);
-      else finishDeferredWorktreeThen(mgr, record, () => publishTerminal(mgr, record));
+      else
+        finishDeferredWorktreeThen(mgr, record, () => {
+          publishTerminal(mgr, record);
+        });
       count++;
     }
   }
@@ -331,8 +336,7 @@ export async function waitForAll(mgr: ManagerState): Promise<void> {
     drainQueue(mgr);
     const pending = [...mgr.agents.values()]
       .filter(ownsUnsettledGeneration)
-      .map((r) => r.promise)
-      .filter(Boolean);
+      .flatMap((r) => (r.promise ? [r.promise] : []));
     if (pending.length === 0) break;
     await Promise.allSettled(pending);
   }

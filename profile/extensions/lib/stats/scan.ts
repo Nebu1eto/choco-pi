@@ -1,7 +1,19 @@
 import type { Dirent } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { isBoolean, isJsonRecord, type RuntimeValue } from "../runtime-values.ts";
+import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
+import {
+  isBoolean,
+  isRuntimeArray,
+  isRuntimeRecord,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../runtime-values.ts";
 import {
   COMPACTION_CANDIDATE_TYPE,
   COMPACTION_LANE_TYPE,
@@ -108,11 +120,11 @@ function newScan(path: string): SessionScan {
 }
 
 function nestedMcpServers(message: RuntimeValue): string[] {
-  if (!isJsonRecord(message)) return [];
-  const nested = message["nestedCalls"];
-  if (!isJsonRecord(nested)) return [];
-  const calls = nested["calls"];
-  if (!Array.isArray(calls)) return [];
+  if (!isRuntimeRecord(message)) return [];
+  const nested = message.nestedCalls;
+  if (!isRuntimeRecord(nested)) return [];
+  const calls = nested.calls;
+  if (!isRuntimeArray(calls)) return [];
   const servers: string[] = [];
   for (const call of calls) {
     const name = stringField(call, "name");
@@ -122,27 +134,30 @@ function nestedMcpServers(message: RuntimeValue): string[] {
   return servers;
 }
 
+function traceResultSize(trace: RuntimeRecord): number {
+  const result = trace.result;
+  if (!isRuntimeRecord(result)) return 0;
+  const content = result.content;
+  if (!isRuntimeArray(content)) return 0;
+  let size = 0;
+  for (const part of content) {
+    const text = stringField(part, "text");
+    if (text !== undefined) size += text.length;
+  }
+  return size;
+}
+
 function nestedCallsOf(message: RuntimeValue): NestedCall[] {
-  if (!isJsonRecord(message)) return [];
-  const details = message["details"];
-  if (!isJsonRecord(details) || details["codeMode"] !== true) return [];
-  const traces = details["traces"];
-  if (!Array.isArray(traces)) return [];
+  if (!isRuntimeRecord(message)) return [];
+  const details = message.details;
+  if (!isRuntimeRecord(details) || details.codeMode !== true) return [];
+  const traces = details.traces;
+  if (!isRuntimeArray(traces)) return [];
   const calls: NestedCall[] = [];
   for (const trace of traces) {
     const name = stringField(trace, "name");
-    if (name === undefined || !isJsonRecord(trace)) continue;
-    let size = 0;
-    const result = trace["result"];
-    if (isJsonRecord(result)) {
-      const content = result["content"];
-      if (Array.isArray(content))
-        for (const part of content) {
-          const text = stringField(part, "text");
-          if (text !== undefined) size += text.length;
-        }
-    }
-    calls.push({ name, size });
+    if (name === undefined || !isRuntimeRecord(trace)) continue;
+    calls.push({ name, size: traceResultSize(trace) });
   }
   return calls;
 }
@@ -163,7 +178,7 @@ function pushRecord(
     messageAt: number | undefined;
     provider: string;
     model: string;
-    usage: NonNullable<ReturnType<typeof readCallUsage>>;
+    usage: CallUsage;
     durationMs?: number;
     ttftMs?: number;
     stopReason?: string;
@@ -200,83 +215,107 @@ function pushRecord(
   return record;
 }
 
-function applyMessage(scan: SessionScan, entry: RuntimeValue, message: RuntimeValue): void {
-  if (!isJsonRecord(entry) || !isJsonRecord(message)) return;
-  const role = stringField(message, "role");
+type CallUsage = NonNullable<ReturnType<typeof readCallUsage>>;
+
+type AssistantCall = {
+  provider: string;
+  model: string;
+  responseModel: string | undefined;
+  usage: CallUsage;
+  messageAt: number | undefined;
+  at: number;
+};
+
+function applyToolResult(scan: SessionScan, entry: JsonObject, message: JsonObject): void {
   const id = stringField(entry, "id");
-  if (role === "toolResult") {
-    const toolName = stringField(message, "toolName") ?? "";
-    if (id !== undefined)
-      scan.parents.set(id, {
-        toolName,
-        nestedMcpServers: nestedMcpServers(message),
-        nestedCalls: nestedCallsOf(message),
-      });
-    const usage = readCallUsage(message["usage"]);
-    if (usage === undefined) return;
-    const at = numberField(message, "timestamp") ?? entryAt(entry);
-    if (at === undefined) return;
-    pushRecord(scan, entry, {
-      kind: "tool",
-      at,
-      messageAt: numberField(message, "timestamp"),
-      provider: "tool",
-      model: toolName,
-      usage,
-      feature: FEATURE_TOOL_INTERNAL,
-      failed: false,
+  const toolName = stringField(message, "toolName") ?? "";
+  if (id !== undefined)
+    scan.parents.set(id, {
+      toolName,
+      nestedMcpServers: nestedMcpServers(message),
+      nestedCalls: nestedCallsOf(message),
     });
-    return;
-  }
-  if (role !== "assistant") return;
-  const usage = readCallUsage(message["usage"]);
+  const usage = readCallUsage(message.usage);
+  if (usage === undefined) return;
+  const at = numberField(message, "timestamp") ?? entryAt(entry);
+  if (at === undefined) return;
+  pushRecord(scan, entry, {
+    kind: "tool",
+    at,
+    messageAt: numberField(message, "timestamp"),
+    provider: "tool",
+    model: toolName,
+    usage,
+    feature: FEATURE_TOOL_INTERNAL,
+    failed: false,
+  });
+}
+
+function readAssistantCall(entry: JsonObject, message: JsonObject): AssistantCall | undefined {
+  const usage = readCallUsage(message.usage);
   const provider = stringField(message, "provider");
   const rawModel = stringField(message, "model");
   const responseModel = stringField(message, "responseModel");
   const model =
     provider === undefined ? undefined : recordedModelId(provider, rawModel, responseModel);
-  if (usage === undefined || provider === undefined || model === undefined) return;
+  if (usage === undefined || provider === undefined || model === undefined) return undefined;
   const messageAt = numberField(message, "timestamp");
   const at = messageAt ?? entryAt(entry);
-  if (at === undefined) return;
+  if (at === undefined) return undefined;
+  return { provider, model, responseModel, usage, messageAt, at };
+}
+
+function timingKeysOf(call: AssistantCall): string[] {
+  const key = timingKey(call.provider, call.model, call.at);
+  if (call.responseModel === undefined || call.responseModel === call.model) return [key];
+  return [key, timingKey(call.provider, call.responseModel, call.at)];
+}
+
+function takeTiming(scan: SessionScan, keys: readonly string[]): number | undefined {
+  const ttftMs = keys.map((key) => scan.timings.get(key)).find((value) => value !== undefined);
+  for (const key of keys) scan.timings.delete(key);
+  return ttftMs;
+}
+
+function applyAssistant(scan: SessionScan, entry: JsonObject, message: JsonObject): void {
+  const call = readAssistantCall(entry, message);
+  if (call === undefined) return;
   const parentId = stringField(entry, "parentId");
   const trigger = parentId === undefined ? undefined : scan.parents.get(parentId);
-  const key = timingKey(provider, model, at);
-  const fallbackKey =
-    responseModel !== undefined && responseModel !== model
-      ? timingKey(provider, responseModel, at)
-      : undefined;
-  const ttftMs =
-    scan.timings.get(key) ??
-    (fallbackKey === undefined ? undefined : scan.timings.get(fallbackKey));
-  scan.timings.delete(key);
-  if (fallbackKey !== undefined) scan.timings.delete(fallbackKey);
-  const failed = totalTokens(usage.tokens) === 0 && usage.cost.total === 0;
-  scan.lastModel = { provider, model };
+  const keys = timingKeysOf(call);
+  const ttftMs = takeTiming(scan, keys);
+  const failed = totalTokens(call.usage.tokens) === 0 && call.usage.cost.total === 0;
+  scan.lastModel = { provider: call.provider, model: call.model };
   const record = pushRecord(scan, entry, {
     kind: "assistant",
-    at,
-    messageAt,
-    provider,
-    model,
-    usage,
+    at: call.at,
+    messageAt: call.messageAt,
+    provider: call.provider,
+    model: call.model,
+    usage: call.usage,
     durationMs: numberField(message, "durationMs"),
     ttftMs,
     stopReason: stringField(message, "stopReason"),
-    responseModel,
+    responseModel: call.responseModel,
     feature: featureForTrigger(trigger),
     nestedCalls: trigger?.nestedCalls ?? [],
     failed,
   });
-  if (ttftMs === undefined && !failed) {
-    scan.untimed.set(key, record);
-    if (fallbackKey !== undefined) scan.untimed.set(fallbackKey, record);
-  }
+  if (ttftMs !== undefined || failed) return;
+  for (const key of keys) scan.untimed.set(key, record);
+}
+
+function applyMessage(scan: SessionScan, entry: JsonObject, value: JsonData | undefined): void {
+  const message = jsonObjectOf(value);
+  if (message === undefined) return;
+  const role = stringField(message, "role");
+  if (role === "toolResult") applyToolResult(scan, entry, message);
+  else if (role === "assistant") applyAssistant(scan, entry, message);
 }
 
 function applySummary(scan: SessionScan, entry: RuntimeValue, kind: CallKind): void {
-  if (!isJsonRecord(entry)) return;
-  const usage = readCallUsage(entry["usage"]);
+  if (!isRuntimeRecord(entry)) return;
+  const usage = readCallUsage(entry.usage);
   const at = entryAt(entry);
   if (usage === undefined || at === undefined) return;
   pushRecord(scan, entry, {
@@ -291,9 +330,15 @@ function applySummary(scan: SessionScan, entry: RuntimeValue, kind: CallKind): v
   });
 }
 
+function usageFeature(kind: string): string {
+  if (kind === SUBAGENT_USAGE_KIND) return FEATURE_SUBAGENTS;
+  if (kind === "cache_warm") return FEATURE_CACHE_WARMING;
+  return `usage: ${kind}`;
+}
+
 function applyUsageEntry(scan: SessionScan, entry: RuntimeValue): void {
-  if (!isJsonRecord(entry)) return;
-  const usage = readCallUsage(entry["usage"]);
+  if (!isRuntimeRecord(entry)) return;
+  const usage = readCallUsage(entry.usage);
   const at = entryAt(entry);
   const provider = stringField(entry, "provider");
   const model = stringField(entry, "model");
@@ -308,11 +353,7 @@ function applyUsageEntry(scan: SessionScan, entry: RuntimeValue): void {
     provider,
     model,
     usage,
-    feature: reportsSubagent
-      ? FEATURE_SUBAGENTS
-      : kind === "cache_warm"
-        ? FEATURE_CACHE_WARMING
-        : `usage: ${kind}`,
+    feature: usageFeature(kind),
     failed: false,
   });
   if (!reportsSubagent) return;
@@ -321,16 +362,16 @@ function applyUsageEntry(scan: SessionScan, entry: RuntimeValue): void {
 }
 
 function applyCompactionEvent(scan: SessionScan, entry: RuntimeValue): void {
-  if (!isJsonRecord(entry)) return;
+  if (!isRuntimeRecord(entry)) return;
   const id = stringField(entry, "id");
   const at = entryAt(entry);
   if (id === undefined || at === undefined) return;
-  const details = entry["details"];
+  const details = entry.details;
   const strategy = strategyOf(details);
-  const candidateId = isJsonRecord(details) ? stringField(details, "candidateId") : undefined;
-  const fromHook = entry["fromHook"] === true;
+  const candidateId = isRuntimeRecord(details) ? stringField(details, "candidateId") : undefined;
+  const fromHook = entry.fromHook === true;
   const candidate = candidateId === undefined ? undefined : scan.candidates.get(candidateId);
-  const recorded = isJsonRecord(details)
+  const recorded = isRuntimeRecord(details)
     ? triggerOfField(stringField(details, "trigger"))
     : undefined;
   const lane = candidateId === undefined ? undefined : scan.laneRoutes.get(candidateId);
@@ -351,15 +392,15 @@ function applyCompactionEvent(scan: SessionScan, entry: RuntimeValue): void {
 
 function applyCandidate(scan: SessionScan, data: RuntimeValue): void {
   const candidateId = stringField(data, "candidateId");
-  if (candidateId === undefined || !isJsonRecord(data)) return;
-  const identity = data["identity"];
-  const scope = isJsonRecord(identity) ? identity["providerScope"] : undefined;
+  if (candidateId === undefined || !isRuntimeRecord(data)) return;
+  const identity = data.identity;
+  const scope = isRuntimeRecord(identity) ? identity.providerScope : undefined;
   const provider = stringField(scope, "provider");
   if (provider !== undefined) scan.candidates.set(candidateId, provider);
 }
 
 function applyLane(scan: SessionScan, entry: RuntimeValue, data: RuntimeValue): void {
-  if (!isJsonRecord(entry)) return;
+  if (!isRuntimeRecord(entry)) return;
   const id = stringField(entry, "id");
   const at = numberField(data, "at") ?? entryAt(entry);
   const event = stringField(data, "event");
@@ -383,30 +424,19 @@ function applyLane(scan: SessionScan, entry: RuntimeValue, data: RuntimeValue): 
   });
 }
 
-function applyCustom(scan: SessionScan, entry: RuntimeValue): void {
-  if (!isJsonRecord(entry)) return;
-  const customType = stringField(entry, "customType");
-  if (customType === SUBAGENT_MARKER_TYPE) {
-    scan.isSubagent = true;
-    scan.parentSessionId = stringField(entry["data"], "parentSessionId");
-    scan.rootSessionId = stringField(entry["data"], "rootSessionId");
-    return;
-  }
-  if (customType === COMPACTION_CANDIDATE_TYPE) {
-    applyCandidate(scan, entry["data"]);
-    return;
-  }
-  if (customType === COMPACTION_LANE_TYPE) {
-    applyLane(scan, entry, entry["data"]);
-    return;
-  }
-  if (customType === FAST_MODE_ENTRY_TYPE) {
-    const data = entry["data"];
-    if (isJsonRecord(data) && isBoolean(data["enabled"])) scan.fastRequested = data["enabled"];
-    return;
-  }
-  if (customType !== TIMING_ENTRY_TYPE) return;
-  const data = entry["data"];
+function applySubagentMarker(scan: SessionScan, entry: JsonObject): void {
+  scan.isSubagent = true;
+  scan.parentSessionId = stringField(entry.data, "parentSessionId");
+  scan.rootSessionId = stringField(entry.data, "rootSessionId");
+}
+
+function applyFastMode(scan: SessionScan, entry: JsonObject): void {
+  const data = entry.data;
+  if (isRuntimeRecord(data) && isBoolean(data.enabled)) scan.fastRequested = data.enabled;
+}
+
+function applyTiming(scan: SessionScan, entry: JsonObject): void {
+  const data = entry.data;
   const provider = stringField(data, "provider");
   const model = stringField(data, "model");
   const at = numberField(data, "at");
@@ -415,20 +445,43 @@ function applyCustom(scan: SessionScan, entry: RuntimeValue): void {
     return;
   const key = timingKey(provider, model, at);
   const waiting = scan.untimed.get(key);
-  if (waiting !== undefined) {
-    waiting.ttftMs = ttftMs;
-    scan.untimed.delete(key);
-    if (waiting.responseModel !== undefined && waiting.responseModel !== waiting.model) {
-      scan.untimed.delete(timingKey(waiting.provider, waiting.model, at));
-      scan.untimed.delete(timingKey(waiting.provider, waiting.responseModel, at));
-    }
+  if (waiting === undefined) {
+    scan.timings.set(key, ttftMs);
     return;
   }
-  scan.timings.set(key, ttftMs);
+  waiting.ttftMs = ttftMs;
+  scan.untimed.delete(key);
+  if (waiting.responseModel === undefined || waiting.responseModel === waiting.model) return;
+  scan.untimed.delete(timingKey(waiting.provider, waiting.model, at));
+  scan.untimed.delete(timingKey(waiting.provider, waiting.responseModel, at));
+}
+
+type EntryHandler = (scan: SessionScan, entry: JsonObject) => void;
+
+function applyCandidateEntry(scan: SessionScan, entry: JsonObject): void {
+  applyCandidate(scan, entry.data);
+}
+
+function applyLaneEntry(scan: SessionScan, entry: JsonObject): void {
+  applyLane(scan, entry, entry.data);
+}
+
+const CUSTOM_ENTRY_HANDLERS = new Map<string, EntryHandler>([
+  [SUBAGENT_MARKER_TYPE, applySubagentMarker],
+  [COMPACTION_CANDIDATE_TYPE, applyCandidateEntry],
+  [COMPACTION_LANE_TYPE, applyLaneEntry],
+  [FAST_MODE_ENTRY_TYPE, applyFastMode],
+  [TIMING_ENTRY_TYPE, applyTiming],
+]);
+
+function applyCustom(scan: SessionScan, entry: JsonObject): void {
+  const customType = stringField(entry, "customType");
+  if (customType === undefined) return;
+  CUSTOM_ENTRY_HANDLERS.get(customType)?.(scan, entry);
 }
 
 function applyHeader(scan: SessionScan, entry: RuntimeValue): boolean {
-  if (!isJsonRecord(entry) || entry["type"] !== "session") return false;
+  if (!isRuntimeRecord(entry) || entry.type !== "session") return false;
   const id = stringField(entry, "id");
   if (id === undefined) return false;
   scan.sessionId = id;
@@ -438,31 +491,54 @@ function applyHeader(scan: SessionScan, entry: RuntimeValue): boolean {
   return true;
 }
 
+function applyMessageEntry(scan: SessionScan, entry: JsonObject): void {
+  applyMessage(scan, entry, entry.message);
+}
+
+function applyCompactionEntry(scan: SessionScan, entry: JsonObject): void {
+  applySummary(scan, entry, "compaction");
+  applyCompactionEvent(scan, entry);
+}
+
+function applyBranchSummary(scan: SessionScan, entry: JsonObject): void {
+  applySummary(scan, entry, "branch_summary");
+}
+
+const ENTRY_HANDLERS = new Map<string, EntryHandler>([
+  ["message", applyMessageEntry],
+  ["compaction", applyCompactionEntry],
+  ["branch_summary", applyBranchSummary],
+  ["usage", applyUsageEntry],
+  ["custom", applyCustom],
+]);
+
+function parseEntry(scan: SessionScan, line: string): JsonData | undefined {
+  try {
+    return parseJsonValue(line);
+  } catch {
+    scan.malformedLines += 1;
+    return undefined;
+  }
+}
+
+function applyEntry(scan: SessionScan, entry: JsonObject, line: string): boolean {
+  const type = stringField(entry, "type");
+  if (type === "session") {
+    if (scan.sessionId.length > 0) return false;
+    if (applyHeader(scan, entry)) scan.headerBytes = Buffer.from(line, "utf8");
+    return true;
+  }
+  if (scan.sessionId.length === 0 || type === undefined) return true;
+  ENTRY_HANDLERS.get(type)?.(scan, entry);
+  return true;
+}
+
 export function applyLines(scan: SessionScan, lines: readonly string[]): boolean {
   for (const line of lines) {
     if (line.length === 0) continue;
-    let entry: RuntimeValue;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      scan.malformedLines += 1;
-      continue;
-    }
-    if (!isJsonRecord(entry)) continue;
-    const type = entry["type"];
-    if (type === "session") {
-      if (scan.sessionId.length > 0) return false;
-      if (applyHeader(scan, entry)) scan.headerBytes = Buffer.from(line, "utf8");
-      continue;
-    }
-    if (scan.sessionId.length === 0) continue;
-    if (type === "message") applyMessage(scan, entry, entry["message"]);
-    else if (type === "compaction") {
-      applySummary(scan, entry, "compaction");
-      applyCompactionEvent(scan, entry);
-    } else if (type === "branch_summary") applySummary(scan, entry, "branch_summary");
-    else if (type === "usage") applyUsageEntry(scan, entry);
-    else if (type === "custom") applyCustom(scan, entry);
+    const entry = jsonObjectOf(parseEntry(scan, line));
+    if (entry === undefined) continue;
+    if (!applyEntry(scan, entry, line)) return false;
   }
   if (scan.isSubagent) {
     for (const record of scan.records) record.isSubagent = true;
@@ -480,6 +556,28 @@ async function headerUnchanged(path: string, expected: Buffer): Promise<boolean>
   } finally {
     await handle.close();
   }
+}
+
+type ChunkLines = { lines: string[]; carry: Buffer[]; lineEnd: number | undefined };
+
+function joinLine(carry: readonly Buffer[], tail: Buffer): string {
+  if (carry.length === 0) return tail.toString("utf8");
+  return Buffer.concat([...carry, tail]).toString("utf8");
+}
+
+function splitChunk(view: Buffer, carry: Buffer[], collect: boolean): ChunkLines {
+  const lines: string[] = [];
+  let pending = carry;
+  let start = 0;
+  let lineEnd: number | undefined;
+  for (let end = view.indexOf(0x0a); end >= 0; end = view.indexOf(0x0a, start)) {
+    if (collect) lines.push(joinLine(pending, view.subarray(start, end)));
+    pending = [];
+    start = end + 1;
+    lineEnd = start;
+  }
+  if (collect && start < view.length) pending.push(Buffer.from(view.subarray(start)));
+  return { lines, carry: pending, lineEnd };
 }
 
 async function parseCompleteLines(
@@ -501,29 +599,14 @@ async function parseCompleteLines(
       const want = Math.min(chunk.length, size - position);
       const { bytesRead } = await handle.read(chunk, 0, want, position);
       if (bytesRead === 0) break;
-      const view = chunk.subarray(0, bytesRead);
-      const lines: string[] = [];
-      let start = 0;
-      for (let end = view.indexOf(0x0a); end >= 0; end = view.indexOf(0x0a, start)) {
-        if (ok) {
-          const tail = view.subarray(start, end);
-          lines.push(
-            carry.length === 0
-              ? tail.toString("utf8")
-              : Buffer.concat([...carry, tail]).toString("utf8"),
-          );
-        }
-        carry = [];
-        start = end + 1;
-        nextOffset = position + start;
-      }
-      if (ok && start < bytesRead) carry.push(Buffer.from(view.subarray(start)));
+      const split = splitChunk(chunk.subarray(0, bytesRead), carry, ok);
+      carry = split.carry;
+      if (split.lineEnd !== undefined) nextOffset = position + split.lineEnd;
       position += bytesRead;
-      if (ok && !applyLines(scan, lines)) {
-        if (stopOnRewrite) return { ok: false, nextOffset };
-        ok = false;
-        carry = [];
-      }
+      if (!ok || applyLines(scan, split.lines)) continue;
+      if (stopOnRewrite) return { ok: false, nextOffset };
+      ok = false;
+      carry = [];
     }
     return { ok, nextOffset };
   } finally {
@@ -535,7 +618,7 @@ async function scanFile(path: string, previous: SessionScan | undefined): Promis
   const info = await stat(path);
   const size = info.size;
   const mtimeMs = info.mtimeMs;
-  if (previous && previous.size === size && previous.mtimeMs === mtimeMs) return previous;
+  if (previous?.size === size && previous.mtimeMs === mtimeMs) return previous;
   const appended =
     previous !== undefined &&
     size >= previous.size &&
@@ -552,28 +635,38 @@ async function scanFile(path: string, previous: SessionScan | undefined): Promis
   return scan;
 }
 
+async function readEntriesOrNone(dir: string): Promise<Dirent[]> {
+  try {
+    return await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+async function readNamesOrNone(dir: string): Promise<string[]> {
+  try {
+    return await readdir(dir);
+  } catch {
+    return [];
+  }
+}
+
+async function addNestedSessionFiles(dir: string, files: Set<string>): Promise<void> {
+  for (const name of await readNamesOrNone(dir)) {
+    if (name.endsWith(".jsonl")) files.add(join(dir, name));
+  }
+}
+
+async function addRootSessionFiles(root: string, files: Set<string>): Promise<void> {
+  for (const entry of await readEntriesOrNone(root)) {
+    if (entry.isFile() && entry.name.endsWith(".jsonl")) files.add(join(root, entry.name));
+    if (entry.isDirectory()) await addNestedSessionFiles(join(root, entry.name), files);
+  }
+}
+
 async function listSessionFiles(roots: readonly string[]): Promise<string[]> {
   const files = new Set<string>();
-  for (const root of roots) {
-    let entries: Dirent[];
-    try {
-      entries = await readdir(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".jsonl")) files.add(join(root, entry.name));
-      if (!entry.isDirectory()) continue;
-      const dir = join(root, entry.name);
-      let names: string[];
-      try {
-        names = await readdir(dir);
-      } catch {
-        continue;
-      }
-      for (const name of names) if (name.endsWith(".jsonl")) files.add(join(dir, name));
-    }
-  }
+  for (const root of roots) await addRootSessionFiles(root, files);
   return [...files];
 }
 

@@ -6,7 +6,7 @@ const RIGHT_MARGIN = 2;
 
 export function displayDescription(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
-  const normalized = [...value]
+  const normalized = Array.from(value)
     .map((character) => {
       const codePoint = character.codePointAt(0)!;
       return codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f) ? " " : character;
@@ -18,7 +18,7 @@ export function displayDescription(value: string | undefined): string | undefine
 }
 
 export function fitDisplayDescription(description: string, columns: number): string {
-  const characters = [...description];
+  const characters = Array.from(description);
   if (characters.length <= MIN_DISPLAY_DESCRIPTION_LENGTH) return description;
   const least =
     visibleWidth(characters.slice(0, MIN_DISPLAY_DESCRIPTION_LENGTH - 1).join("")) +
@@ -56,14 +56,15 @@ export function describedTitle(
 }
 
 export function codeDisplayDescription(code: string): string | undefined {
-  const description = code.match(/^[ \t]*\/\/\s*@description:\s*([^\r\n]*)/)?.[1];
+  const description = /^[ \t]*\/\/\s*@description:\s*([^\r\n]*)/.exec(code)?.[1];
   return displayDescription(description ?? firstExecCommandDescription(code));
 }
 
 function firstExecCommandDescription(code: string): string | undefined {
-  const match = code.match(
-    /\btools(?:\.exec_command|\s*\[\s*["']exec_command["']\s*\])\s*\(\s*\{[\s\S]{0,500}?\bdescription\s*:\s*(["'`])((?:\\.|(?!\1)[\s\S])*)\1/,
-  );
+  const match =
+    /\btools(?:\.exec_command|\s*\[\s*["']exec_command["']\s*\])\s*\(\s*\{[\s\S]{0,500}?\bdescription\s*:\s*(["'`])((?:\\.|(?!\1)[\s\S])*)\1/.exec(
+      code,
+    );
   if (!match?.[2]) return undefined;
   return match[2].replace(/\\([\\"'`nrt])/g, (_source, escaped: string) => {
     if (escaped === "n") return "\n";

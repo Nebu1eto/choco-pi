@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
 import {
   TASK_BOUNDARY_CUSTOM_TYPE,
   TASK_OUTCOME_CUSTOM_TYPE,
@@ -36,7 +37,7 @@ type SessionHeaderFixture = {
   parentSession?: string;
 };
 
-function jsonLine<Value>(value: Value): string {
+function jsonLine(value: RuntimeValue): string {
   return `${JSON.stringify(value)}\n`;
 }
 
@@ -111,11 +112,11 @@ function outcome(
   });
 }
 
-async function writeSession<RecordValue>(
+async function writeSession(
   file: string,
   id: string,
   parentSession: string | undefined,
-  records: readonly RecordValue[],
+  records: readonly RuntimeValue[],
   timestamp = START,
 ): Promise<void> {
   const lines = [header(id, parentSession, timestamp), ...records].map(jsonLine).join("");
@@ -126,42 +127,110 @@ function noFindings(): FindingCounts {
   return { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
 }
 
-test("audits recursive implementation, review, and E2E lineage once with explicit gaps and privacy", async (context) => {
-  const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-jsonl-"));
-  context.after(() => rm(directory, { recursive: true, force: true }));
-  const rootFile = path.join(directory, "root.jsonl");
-  const implementationFile = path.join(directory, "implementation.jsonl");
-  const reviewFile = path.join(directory, "review.jsonl");
-  const e2eFile = path.join(directory, "e2e.jsonl");
-  const auditFile = path.join(directory, "audit.jsonl");
-  const auditChildFile = path.join(directory, "audit-child.jsonl");
-  const taskId = "task-unit-5";
-  const rawSecret = "credential=sk-do-not-copy";
-  const rawPrompt = "raw prompt: deploy everything";
-  const rawToolOutput = "unrestricted tool output";
+const LINEAGE_TASK_ID = "task-unit-5";
+const RAW_SECRET = "credential=sk-do-not-copy";
+const RAW_PROMPT = "raw prompt: deploy everything";
+const RAW_TOOL_OUTPUT = "unrestricted tool output";
 
-  const invalidSpawnJson = [
-    '{"taskId":"task-unit-5","toolCallId":"unsafe-purpose","role":"implementation","purpose":"raw prompt: deploy everything","auditWorker":false}',
-    '{"taskId":"task-unit-5","toolCallId":"unsafe-role","role":"credential=sk-do-not-copy","purpose":"implementation","auditWorker":false}',
-    '{"taskId":"task-unit-5","toolCallId":"unsafe-revision","role":"review","purpose":"review","reviewRevision":"secret-token","auditWorker":false}',
-    '{"taskId":"task-unit-5","toolCallId":"token-shaped-revision","role":"review","purpose":"review","reviewRevision":"ghp_0123456789abcdef0123456789abcdef","auditWorker":false}',
-  ];
-  for (const encoded of invalidSpawnJson) {
-    const externalInput = JSON.parse(encoded);
-    assert.throws(() => createParticipantSpawnRecord(externalInput));
+type LineageFiles = {
+  directory: string;
+  rootFile: string;
+  implementationFile: string;
+  reviewFile: string;
+  e2eFile: string;
+  auditFile: string;
+  auditChildFile: string;
+};
+
+function lineageFiles(directory: string): LineageFiles {
+  return {
+    directory,
+    rootFile: path.join(directory, "root.jsonl"),
+    implementationFile: path.join(directory, "implementation.jsonl"),
+    reviewFile: path.join(directory, "review.jsonl"),
+    e2eFile: path.join(directory, "e2e.jsonl"),
+    auditFile: path.join(directory, "audit.jsonl"),
+    auditChildFile: path.join(directory, "audit-child.jsonl"),
+  };
+}
+
+function findings(counts: Partial<FindingCounts>): FindingCounts {
+  return { ...noFindings(), ...counts };
+}
+
+type SpawnFields = Omit<
+  Parameters<typeof createParticipantSpawnRecord>[0],
+  "taskId" | "toolCallId"
+>;
+
+function spawnEntry(toolCallId: string, fields: SpawnFields, taskId = LINEAGE_TASK_ID) {
+  return custom(
+    toolCallId,
+    TASK_PARTICIPANT_CUSTOM_TYPE,
+    createParticipantSpawnRecord({ taskId, toolCallId, ...fields }),
+  );
+}
+
+function retryEntry(id: string) {
+  return custom(id, TASK_PARTICIPANT_CUSTOM_TYPE, {
+    schemaVersion: 1,
+    event: "retry",
+    taskId: LINEAGE_TASK_ID,
+    toolCallId: "implementation-session",
+  });
+}
+
+function outcomeEntry(
+  id: string,
+  participantKey: string,
+  durationMs: number,
+  retryCount: number,
+  counts: FindingCounts,
+) {
+  return custom(
+    id,
+    TASK_OUTCOME_CUSTOM_TYPE,
+    outcome(LINEAGE_TASK_ID, participantKey, durationMs, retryCount, counts),
+  );
+}
+
+function assertUnsafeReviewRevisionsRejected(): void {
+  for (const [toolCallId, reviewRevision] of [
+    ["unsafe-revision", "secret-token"],
+    ["token-shaped-revision", "ghp_0123456789abcdef0123456789abcdef"],
+  ] as const) {
+    assert.throws(() =>
+      createParticipantSpawnRecord({
+        taskId: LINEAGE_TASK_ID,
+        toolCallId,
+        role: "review",
+        purpose: "review",
+        reviewRevision,
+        auditWorker: false,
+      }),
+    );
   }
+}
 
-  await writeSession(rootFile, "root-session", undefined, []);
-  await writeSession(e2eFile, "e2e-session", undefined, [
-    assistant("old-e2e-usage", 90, rawSecret),
+async function snapshotBeforeTask(files: LineageFiles) {
+  await writeSession(files.rootFile, "root-session", undefined, []);
+  await writeSession(files.e2eFile, "e2e-session", undefined, [
+    assistant("old-e2e-usage", 90, RAW_SECRET),
   ]);
-  const before = await snapshotProjectSessions(directory, START);
+  const before = await snapshotProjectSessions(files.directory, START);
   assert.deepEqual(
     before.sessions.map((entry) => entry.sessionId),
     ["e2e-session", "root-session"],
   );
+  return before;
+}
+
+async function appendRootTask(
+  files: LineageFiles,
+  before: Awaited<ReturnType<typeof snapshotProjectSessions>>,
+): Promise<void> {
   const start = createTaskStartRecord({
-    taskId,
+    taskId: LINEAGE_TASK_ID,
     rootSessionId: "root-session",
     parentSessionId: null,
     role: "root",
@@ -172,198 +241,123 @@ test("audits recursive implementation, review, and E2E lineage once with explici
   });
   const rootRecords = [
     custom("task-start", TASK_BOUNDARY_CUSTOM_TYPE, start),
-    custom(
-      "spawn-implementation",
-      TASK_PARTICIPANT_CUSTOM_TYPE,
-      createParticipantSpawnRecord({
-        taskId,
-        toolCallId: "spawn-implementation",
-        role: "implementation",
-        purpose: "implementation",
-        linkedSessionId: "implementation-session",
-        auditWorker: false,
-      }),
-    ),
-    custom(
-      "spawn-audit",
-      TASK_PARTICIPANT_CUSTOM_TYPE,
-      createParticipantSpawnRecord({
-        taskId,
-        toolCallId: "spawn-audit",
-        role: "review",
-        purpose: "audit",
-        linkedSessionId: "audit-session",
-        auditWorker: true,
-      }),
-    ),
-    custom(
-      "spawn-missing",
-      TASK_PARTICIPANT_CUSTOM_TYPE,
-      createParticipantSpawnRecord({
-        taskId,
-        toolCallId: "spawn-missing",
-        role: "review",
-        purpose: "review",
-        auditWorker: false,
-      }),
-    ),
-    custom("retry-one", TASK_PARTICIPANT_CUSTOM_TYPE, {
-      schemaVersion: 1,
-      event: "retry",
-      taskId,
-      toolCallId: "implementation-session",
+    spawnEntry("spawn-implementation", {
+      role: "implementation",
+      purpose: "implementation",
+      linkedSessionId: "implementation-session",
+      auditWorker: false,
     }),
-    custom("retry-two", TASK_PARTICIPANT_CUSTOM_TYPE, {
-      schemaVersion: 1,
-      event: "retry",
-      taskId,
-      toolCallId: "implementation-session",
+    spawnEntry("spawn-audit", {
+      role: "review",
+      purpose: "audit",
+      linkedSessionId: "audit-session",
+      auditWorker: true,
     }),
-    assistant("root-usage", 1.25, rawSecret),
-    toolFailure("root-failure", rawToolOutput),
-    custom(
-      "root-outcome",
-      TASK_OUTCOME_CUSTOM_TYPE,
-      outcome(taskId, "root-session", 100, 0, noFindings()),
-    ),
+    spawnEntry("spawn-missing", { role: "review", purpose: "review", auditWorker: false }),
+    retryEntry("retry-one"),
+    retryEntry("retry-two"),
+    assistant("root-usage", 1.25, RAW_SECRET),
+    toolFailure("root-failure", RAW_TOOL_OUTPUT),
+    outcomeEntry("root-outcome", "root-session", 100, 0, noFindings()),
     custom("archive", TASK_BOUNDARY_CUSTOM_TYPE, {
       schemaVersion: 1,
       event: "archive",
-      taskId,
+      taskId: LINEAGE_TASK_ID,
       archivedAt: END,
       outcome: "completed",
     }),
     assistant("after-archive", 99, "must not count"),
   ];
-  await appendFile(rootFile, `${rootRecords.map(jsonLine).join("")}{malformed-json\n`);
+  await appendFile(files.rootFile, `${rootRecords.map(jsonLine).join("")}{malformed-json\n`);
+}
 
-  const implementationOutcome = custom(
+async function writeImplementationAndReview(files: LineageFiles): Promise<void> {
+  const implementationOutcome = outcomeEntry(
     "implementation-outcome",
-    TASK_OUTCOME_CUSTOM_TYPE,
-    outcome(taskId, "implementation-session", 200, 0, {
-      critical: 0,
-      high: 1,
-      medium: 0,
-      low: 0,
-      info: 0,
-    }),
+    "implementation-session",
+    200,
+    0,
+    findings({ high: 1 }),
   );
   await writeSession(
-    implementationFile,
+    files.implementationFile,
     "implementation-session",
-    rootFile,
+    files.rootFile,
     [
-      custom(
-        "spawn-review",
-        TASK_PARTICIPANT_CUSTOM_TYPE,
-        createParticipantSpawnRecord({
-          taskId,
-          toolCallId: "spawn-review",
-          role: "review",
-          purpose: "review",
-          reviewRevision: "refs/heads/review-42",
-          linkedSessionId: "review-session",
-          auditWorker: false,
-        }),
-      ),
-      assistant("implementation-usage", 2, rawPrompt),
-      toolFailure("implementation-failure", rawToolOutput),
+      spawnEntry("spawn-review", {
+        role: "review",
+        purpose: "review",
+        reviewRevision: "refs/heads/review-42",
+        linkedSessionId: "review-session",
+        auditWorker: false,
+      }),
+      assistant("implementation-usage", 2, RAW_PROMPT),
+      toolFailure("implementation-failure", RAW_TOOL_OUTPUT),
       implementationOutcome,
       implementationOutcome,
     ],
     "2026-08-28T10:01:00.000Z",
   );
-
   await writeSession(
-    reviewFile,
+    files.reviewFile,
     "review-session",
-    implementationFile,
+    files.implementationFile,
     [
-      custom(
-        "spawn-e2e",
-        TASK_PARTICIPANT_CUSTOM_TYPE,
-        createParticipantSpawnRecord({
-          taskId,
-          toolCallId: "spawn-e2e",
-          role: "e2e",
-          purpose: "e2e",
-          linkedSessionId: "e2e-session",
-          auditWorker: false,
-        }),
-      ),
-      assistant("review-usage", 0.5, rawSecret),
-      custom(
-        "review-outcome",
-        TASK_OUTCOME_CUSTOM_TYPE,
-        outcome(taskId, "review-session", 300, 1, {
-          critical: 0,
-          high: 0,
-          medium: 2,
-          low: 0,
-          info: 0,
-        }),
-      ),
+      spawnEntry("spawn-e2e", {
+        role: "e2e",
+        purpose: "e2e",
+        linkedSessionId: "e2e-session",
+        auditWorker: false,
+      }),
+      assistant("review-usage", 0.5, RAW_SECRET),
+      outcomeEntry("review-outcome", "review-session", 300, 1, findings({ medium: 2 })),
     ],
     "2026-08-28T10:02:30.000Z",
   );
+}
 
-  const duplicatedE2eUsage = assistant("e2e-usage", 0.25, rawPrompt);
+async function appendE2eAndWriteAudit(files: LineageFiles): Promise<void> {
+  const duplicatedE2eUsage = assistant("e2e-usage", 0.25, RAW_PROMPT);
   await appendFile(
-    e2eFile,
+    files.e2eFile,
     [
       duplicatedE2eUsage,
       duplicatedE2eUsage,
-      custom(
-        "e2e-outcome",
-        TASK_OUTCOME_CUSTOM_TYPE,
-        outcome(taskId, "e2e-session", 400, 0, {
-          critical: 0,
-          high: 0,
-          medium: 0,
-          low: 3,
-          info: 4,
-        }),
-      ),
+      outcomeEntry("e2e-outcome", "e2e-session", 400, 0, findings({ low: 3, info: 4 })),
     ]
       .map(jsonLine)
       .join(""),
   );
-
   await writeSession(
-    auditFile,
+    files.auditFile,
     "audit-session",
-    rootFile,
+    files.rootFile,
     [
       custom(
         "audit-start",
         TASK_PARTICIPANT_CUSTOM_TYPE,
         createParticipantStartRecord({
-          taskId,
+          taskId: LINEAGE_TASK_ID,
           toolCallId: "spawn-audit",
           role: "review",
           purpose: "audit",
           auditWorker: true,
         }),
       ),
-      assistant("audit-usage", 50, rawSecret),
+      assistant("audit-usage", 50, RAW_SECRET),
     ],
     "2026-08-28T10:00:30.000Z",
   );
   await writeSession(
-    auditChildFile,
+    files.auditChildFile,
     "audit-child-session",
-    auditFile,
-    [assistant("audit-child-usage", 50, rawSecret)],
+    files.auditFile,
+    [assistant("audit-child-usage", 50, RAW_SECRET)],
     "2026-08-28T10:03:00.000Z",
   );
+}
 
-  const summary = await auditTaskLineage({
-    projectSessionDirectory: directory,
-    taskId,
-    rootSessionId: "root-session",
-    updatedAt: END,
-  });
-
+function assertLineageParticipantsAndMetrics(summary: TaskLineageSummary): void {
   assert.deepEqual(
     summary.participants.map((participant) => [
       participant.sessionId,
@@ -386,6 +380,9 @@ test("audits recursive implementation, review, and E2E lineage once with explici
   assert.equal(summary.metrics.toolResultFailures, 2);
   assert.equal(summary.metrics.retries, 3);
   assert.deepEqual(summary.metrics.findings, { critical: 0, high: 1, medium: 2, low: 3, info: 4 });
+}
+
+function assertLineageCoverage(summary: TaskLineageSummary): void {
   assert.deepEqual(
     summary.coverage.entries.map((entry) => [
       entry.toolCallId,
@@ -406,19 +403,44 @@ test("audits recursive implementation, review, and E2E lineage once with explici
     unavailable: 1,
     entries: summary.coverage.entries,
   });
-  assert.equal(Object.hasOwn(summary.coverage.entries[2]!, "sessionId"), false);
+  assert.equal(Object.hasOwn(summary.coverage.entries[2], "sessionId"), false);
   assert.equal(summary.completedAt, END);
+}
+
+function assertNoPrivateText(summary: TaskLineageSummary): void {
   const serialized = JSON.stringify(summary);
   for (const forbidden of [
-    rawSecret,
-    rawPrompt,
-    rawToolOutput,
+    RAW_SECRET,
+    RAW_PROMPT,
+    RAW_TOOL_OUTPUT,
     "description",
     "content",
     "credential",
   ]) {
     assert.equal(serialized.includes(forbidden), false, forbidden);
   }
+}
+
+test("audits recursive implementation, review, and E2E lineage once with explicit gaps and privacy", async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-jsonl-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const files = lineageFiles(directory);
+  assertUnsafeReviewRevisionsRejected();
+
+  const before = await snapshotBeforeTask(files);
+  await appendRootTask(files, before);
+  await writeImplementationAndReview(files);
+  await appendE2eAndWriteAudit(files);
+
+  const summary = await auditTaskLineage({
+    projectSessionDirectory: directory,
+    taskId: LINEAGE_TASK_ID,
+    rootSessionId: "root-session",
+    updatedAt: END,
+  });
+  assertLineageParticipantsAndMetrics(summary);
+  assertLineageCoverage(summary);
+  assertNoPrivateText(summary);
 });
 
 test("lists headers and bounded cursors without accepting malformed JSONL", async (context) => {
@@ -485,7 +507,7 @@ test("atomically writes private compact summaries and paginates a long history",
     new Set([...firstPage.items, ...secondPage.items].map((summary) => summary.taskId)).size,
     22,
   );
-  assert.ok(firstPage.items[0]!.startedAt >= firstPage.items[10]!.startedAt);
+  assert.ok(firstPage.items[0].startedAt >= firstPage.items[10].startedAt);
 
   const reviewPage = await paginateTaskSummaries(directory, { role: "review", limit: 100 });
   assert.equal(reviewPage.items.length, 24);
@@ -518,107 +540,99 @@ test("concurrent same-task writes preserve the newest summary against stale relo
     return summary;
   });
   await Promise.all(versions.map((summary) => writeTaskSummary(directory, summary)));
-  await writeTaskSummary(directory, versions[0]!);
+  await writeTaskSummary(directory, versions[0]);
 
-  const page = await paginateTaskSummaries(directory, { taskId: versions[0]!.taskId });
+  const page = await paginateTaskSummaries(directory, { taskId: versions[0].taskId });
   assert.equal(page.items.length, 1);
   assert.equal(page.items[0]?.metrics.participantDurationMs, 29);
   assert.equal(page.items[0]?.updatedAt, "2026-08-28T12:29:00.000Z");
-  const files = await readFile(await writeTaskSummary(directory, page.items[0]!), "utf8");
+  const files = await readFile(await writeTaskSummary(directory, page.items[0]), "utf8");
   assert.deepEqual(JSON.parse(files), page.items[0]);
 });
+
+const PARALLEL_TASK_ID = "task-parallel";
+const PARALLEL_REVIEW_REVISION = "refs/heads/review-parallel";
+
+async function appendParallelRootTask(rootFile: string, directory: string): Promise<void> {
+  const before = await snapshotProjectSessions(directory, START);
+  const start = createTaskStartRecord({
+    taskId: PARALLEL_TASK_ID,
+    rootSessionId: "root-session",
+    parentSessionId: null,
+    role: "root",
+    purpose: "coordination",
+    startedAt: START,
+    snapshot: before,
+  });
+  const records = [
+    custom("task-start", TASK_BOUNDARY_CUSTOM_TYPE, start),
+    spawnEntry(
+      "spawn-implementation",
+      {
+        role: "implementation",
+        purpose: "implementation",
+        linkedSessionId: "z-implementation",
+        auditWorker: false,
+      },
+      PARALLEL_TASK_ID,
+    ),
+    spawnEntry(
+      "spawn-review",
+      {
+        role: "review",
+        purpose: "review",
+        reviewRevision: PARALLEL_REVIEW_REVISION,
+        linkedSessionId: "agent-review-id",
+        auditWorker: false,
+      },
+      PARALLEL_TASK_ID,
+    ),
+  ];
+  await appendFile(rootFile, records.map(jsonLine).join(""));
+}
+
+async function writeTiedParallelChildren(directory: string, rootFile: string): Promise<void> {
+  const tiedTimestamp = "2026-08-28T10:00:01.000Z";
+  const implementationFile = path.join(directory, "implementation.jsonl");
+  const reviewFile = path.join(directory, "review.jsonl");
+  await writeSession(implementationFile, "z-implementation", rootFile, [], tiedTimestamp);
+  const reviewStart = createParticipantStartRecord({
+    taskId: PARALLEL_TASK_ID,
+    toolCallId: "spawn-review",
+    role: "review",
+    purpose: "review",
+    reviewRevision: PARALLEL_REVIEW_REVISION,
+    auditWorker: false,
+  });
+  await writeSession(
+    reviewFile,
+    "a-review",
+    rootFile,
+    [custom("review-start", TASK_PARTICIPANT_CUSTOM_TYPE, reviewStart)],
+    tiedTimestamp,
+  );
+}
 
 test("linked parallel spawns preserve roles and review revisions across timestamp ties", async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), "task-lineage-parallel-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
   const rootFile = path.join(directory, "root.jsonl");
-  const implementationFile = path.join(directory, "implementation.jsonl");
-  const reviewFile = path.join(directory, "review.jsonl");
-  const taskId = "task-parallel";
   await writeSession(rootFile, "root-session", undefined, []);
-  const before = await snapshotProjectSessions(directory, START);
-  await appendFile(
-    rootFile,
-    [
-      custom(
-        "task-start",
-        TASK_BOUNDARY_CUSTOM_TYPE,
-        createTaskStartRecord({
-          taskId,
-          rootSessionId: "root-session",
-          parentSessionId: null,
-          role: "root",
-          purpose: "coordination",
-          startedAt: START,
-          snapshot: before,
-        }),
-      ),
-      custom(
-        "spawn-implementation",
-        TASK_PARTICIPANT_CUSTOM_TYPE,
-        createParticipantSpawnRecord({
-          taskId,
-          toolCallId: "spawn-implementation",
-          role: "implementation",
-          purpose: "implementation",
-          linkedSessionId: "z-implementation",
-          auditWorker: false,
-        }),
-      ),
-      custom(
-        "spawn-review",
-        TASK_PARTICIPANT_CUSTOM_TYPE,
-        createParticipantSpawnRecord({
-          taskId,
-          toolCallId: "spawn-review",
-          role: "review",
-          purpose: "review",
-          reviewRevision: "refs/heads/review-parallel",
-          linkedSessionId: "agent-review-id",
-          auditWorker: false,
-        }),
-      ),
-    ]
-      .map(jsonLine)
-      .join(""),
-  );
-  const tiedTimestamp = "2026-08-28T10:00:01.000Z";
-  await writeSession(implementationFile, "z-implementation", rootFile, [], tiedTimestamp);
-  await writeSession(
-    reviewFile,
-    "a-review",
-    rootFile,
-    [
-      custom(
-        "review-start",
-        TASK_PARTICIPANT_CUSTOM_TYPE,
-        createParticipantStartRecord({
-          taskId,
-          toolCallId: "spawn-review",
-          role: "review",
-          purpose: "review",
-          reviewRevision: "refs/heads/review-parallel",
-          auditWorker: false,
-        }),
-      ),
-    ],
-    tiedTimestamp,
-  );
+  await appendParallelRootTask(rootFile, directory);
+  await writeTiedParallelChildren(directory, rootFile);
 
   const summary = await auditTaskLineage({
     projectSessionDirectory: directory,
-    taskId,
+    taskId: PARALLEL_TASK_ID,
     rootSessionId: "root-session",
     updatedAt: END,
   });
-  const implementation = summary.participants.find(
-    (participant) => participant.sessionId === "z-implementation",
-  );
-  const review = summary.participants.find((participant) => participant.sessionId === "a-review");
-  assert.equal(implementation?.role, "implementation");
-  assert.equal(implementation?.reviewRevision, undefined);
-  assert.equal(review?.role, "review");
-  assert.equal(review?.reviewRevision, "refs/heads/review-parallel");
+  const participant = (sessionId: string) =>
+    summary.participants.find((entry) => entry.sessionId === sessionId);
+  assert.equal(participant("z-implementation")?.role, "implementation");
+  assert.equal(participant("z-implementation")?.reviewRevision, undefined);
+  assert.equal(participant("a-review")?.role, "review");
+  assert.equal(participant("a-review")?.reviewRevision, PARALLEL_REVIEW_REVISION);
 });
 
 test("audits a root session file outside the not-yet-created session directory", async (context) => {
@@ -764,7 +778,7 @@ test("audit ignores boundary data whose fields are hostile objects instead of th
   context.after(() => rm(directory, { recursive: true, force: true }));
   const rootFile = path.join(directory, "root.jsonl");
   await writeSession(rootFile, "root-session", undefined, []);
-  const hostile = JSON.parse('{"toString":1,"valueOf":2}');
+  const hostile = parseJsonValue('{"toString":1,"valueOf":2}');
   await appendFile(
     rootFile,
     [

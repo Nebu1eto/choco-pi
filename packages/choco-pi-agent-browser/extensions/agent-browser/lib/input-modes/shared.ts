@@ -1,4 +1,5 @@
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { hasRuntimeType, isRecord, isRuntimeArray } from "../parsing.ts";
 import {
   SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES,
   SOURCE_LOOKUP_MAX_WORKSPACE_FILES,
@@ -46,7 +47,7 @@ export function isStringArray<Value>(value: Value): value is Value & string[] {
   return Array.isArray(value) && value.every(isString);
 }
 
-export function parseStringArray<Value>(value: Value): string[] | undefined {
+export function parseStringArray(value: RuntimeValue): string[] | undefined {
   return Array.isArray(value) && value.every(isString) ? value : undefined;
 }
 
@@ -81,8 +82,8 @@ export function getSelectValues(input: InputRecord, context: string): SelectValu
   return { error: `${context}.value or ${context}.values is required for select.` };
 }
 
-export function getBatchResultItems<Data>(data: Data): InputRecord[] {
-  return Array.isArray(data) ? data.filter(isInputRecord) : [];
+export function getBatchResultItems(data: RuntimeValue): InputRecord[] {
+  return isRuntimeArray(data) ? data.filter(isInputRecord) : [];
 }
 
 export function getCommandNameFromBatchItem(item: InputRecord): string | undefined {
@@ -90,8 +91,8 @@ export function getCommandNameFromBatchItem(item: InputRecord): string | undefin
   return Array.isArray(command) && isString(command[0]) ? command[0] : undefined;
 }
 
-export function validateLookupMaxWorkspaceFiles<Value>(
-  value: Value,
+export function validateLookupMaxWorkspaceFiles(
+  value: RuntimeValue,
   fieldName: string,
 ): ValueValidationResult<number> {
   if (value === undefined) return { value: SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES };

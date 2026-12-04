@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import { parseJsonValue } from "@choco-pi/shared/json";
 import type { UiAction } from "../src/contract.ts";
 import { isJsonObject, isNumber, isString, type JsonObject, type JsonValue } from "../src/json.ts";
 import {
@@ -34,6 +35,7 @@ import {
   type FakeHelperDaemon,
   type FakeHelperDaemonOptions,
 } from "./helpers/fake-helper-daemon.ts";
+import { actResult, objectResult } from "./helpers/helper-results.ts";
 
 const scratch = await mkdtemp(path.join(os.tmpdir(), "cu-helper-"));
 const socketPath = path.join(scratch, "bridge.sock");
@@ -84,8 +86,8 @@ function actArgs(
 }
 
 async function lookId(client: InstanceType<typeof helper.MacosHelperClient>): Promise<string> {
-  const look = await client.command<{ lookId?: string }>("look", { pid: FAKE_APP.pid });
-  assert.ok(look.lookId, "fake look returns a lookId");
+  const look = objectResult(await client.command("look", { pid: FAKE_APP.pid }));
+  assert.ok(isString(look.lookId), "fake look returns a lookId");
   return look.lookId;
 }
 
@@ -96,7 +98,7 @@ async function rejection<T>(promise: Promise<T>): Promise<Error> {
     assert.ok(error instanceof Error, "helper commands reject with Error instances");
     return error;
   }
-  assert.fail("expected the helper command to reject");
+  return assert.fail("expected the helper command to reject");
 }
 
 function wireBackend(act?: ComputerUsePlatformBackend["act"]): ComputerUsePlatformBackend {
@@ -115,7 +117,7 @@ function wireBackend(act?: ComputerUsePlatformBackend["act"]): ComputerUsePlatfo
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
   };
 }
 
@@ -182,7 +184,7 @@ async function actThroughBridge(
       undefined,
       ctx,
     );
-    const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+    const parsed: unknown = JSON.parse(JSON.stringify(result.details));
     assert.ok(isJsonObject(parsed));
     return { details: parsed, text: textOf(result.content) };
   } finally {
@@ -237,7 +239,9 @@ test("abort sends cancel for the semantic requestId and records the ack", async 
   });
   const controller = new AbortController();
   const started = Date.now();
-  setTimeout(() => controller.abort(), 150);
+  setTimeout(() => {
+    controller.abort();
+  }, 150);
   const error = await rejection(
     client.command("act", args, { signal: controller.signal, timeoutMs: 30_000 }),
   );
@@ -262,11 +266,15 @@ test("abort sends cancel for the semantic requestId and records the ack", async 
   assert.deepEqual(cancels[0]?.ack, error.cancel);
 });
 
+function jsonLine(line: string): JsonValue | undefined {
+  return parseJsonValue(line);
+}
+
 async function logLines(logPath: string): Promise<JsonObject[]> {
   return (await readFile(logPath, "utf8"))
     .split("\n")
     .filter((line) => line.length > 0)
-    .map((line): JsonValue => JSON.parse(line))
+    .map(jsonLine)
     .filter(isJsonObject);
 }
 
@@ -311,14 +319,14 @@ test("s4 holds typeText past the client timeout and honors cancel at once", asyn
   assert.ok(actAt >= 0 && cancelAt > actAt, "the act line precedes the cancel line");
   assert.equal(commands.lastIndexOf("act"), actAt, "no later act reaches the fake");
   assert.equal(commands.length, cancelAt + 1, "the cancel is the last line");
-  const act = lines[actAt]!;
+  const act = lines[actAt];
   assert.equal(act.requestId, args.requestId);
   assert.deepEqual(act.response, {
     ok: false,
     error: { code: "cancelled", message: "Request was cancelled", effectPossible: true },
     result: { outcome: "partial", stoppedAt: 1, reason: "cancelled" },
   });
-  const cancel = lines[cancelAt]!;
+  const cancel = lines[cancelAt];
   assert.equal(cancel.target, args.requestId, "cancel targets the semantic requestId");
   assert.deepEqual(cancel.ack, error.cancel);
 });
@@ -359,7 +367,7 @@ test("s4 with a deadline overrun: a timeout equal to budgetMs cancels the act st
     error: { code: "cancelled", message: "Request was cancelled", effectPossible: true },
     result: { outcome: "partial", stoppedAt: 1, reason: "cancelled" },
   });
-  assert.equal(lines.filter((line) => line.cmd === "cancel")[0]?.target, args.requestId);
+  assert.equal(lines.find((line) => line.cmd === "cancel")?.target, args.requestId);
 });
 
 test("act log rows carry the response, including a stale_look refusal", async () => {
@@ -457,7 +465,7 @@ test("a stopping cancel ack is non-terminal: effect stays possible and nothing r
 test("bridge does not report a stopping ack as a stop", async () => {
   await startDaemon({ script: "s1-ok" });
   const { details, text } = await actThroughBridge(
-    wireBackend(async () => {
+    wireBackend(() => {
       const error = new helper.HelperTransportError(
         "Daemon command 'act' timed out after 15000ms.",
       );
@@ -468,7 +476,7 @@ test("bridge does not report a stopping ack as a stop", async () => {
         cancel: error.cancel,
         clientTimeout: true,
       });
-      throw error;
+      return Promise.reject(error);
     }),
   );
 
@@ -490,15 +498,19 @@ test("a cancel before registration tombstones the id and the act is refused befo
   const owner = session();
   const args = actArgs(owner, look, { action: "click", target: { ref: "button-1" } });
 
-  const foreign = await client.command<JsonObject>("cancel", {
-    target: args.requestId,
-    session: session(),
-  });
+  const foreign = objectResult(
+    await client.command("cancel", {
+      target: args.requestId,
+      session: session(),
+    }),
+  );
   assert.deepEqual(foreign, { acknowledged: true, state: "not_found" });
-  const ack = await client.command<JsonObject>("cancel", {
-    target: args.requestId,
-    session: owner,
-  });
+  const ack = objectResult(
+    await client.command("cancel", {
+      target: args.requestId,
+      session: owner,
+    }),
+  );
   assert.deepEqual(ack, { acknowledged: true, state: "not_found" });
 
   const refused = await rejection(client.command("act", args));
@@ -512,15 +524,17 @@ test("a cancel before registration tombstones the id and the act is refused befo
     reason: "cancelled",
   });
 
-  const after = await client.command<{ outline?: JsonObject }>("look", { pid: FAKE_APP.pid });
+  const after = objectResult(await client.command("look", { pid: FAKE_APP.pid }));
   assert.match(JSON.stringify(after.outline), /"Ready"/);
-  const other = await client.command<{ outcome?: string }>(
-    "act",
-    actArgs(owner, look, { action: "click", target: { ref: "button-1" } }),
+  const other = actResult(
+    await client.command(
+      "act",
+      actArgs(owner, look, { action: "click", target: { ref: "button-1" } }),
+    ),
   );
   assert.equal(other.outcome, "worked");
   const acts = fake.requests.filter((request) => request.cmd === "act");
-  assert.equal(field(field(acts[0]!, "response"), "result").outcome, "rejected_before_delivery");
+  assert.equal(field(field(acts[0], "response"), "result").outcome, "rejected_before_delivery");
 });
 
 test("ensureProtocol shuts down a protocol-7 daemon once and accepts protocol 8", async () => {
@@ -552,7 +566,7 @@ test("ensureProtocol restarts a same-protocol daemon that reports no startedAt",
 
 class RebuildingClient extends helper.MacosHelperClient {
   setups = 0;
-  onSetup: () => Promise<void> = async () => undefined;
+  onSetup: () => Promise<void> = () => Promise.resolve();
 
   override canRebuildInstalledHelper(): boolean {
     return true;
@@ -571,7 +585,10 @@ test("ensureProtocol rebuilds an installed helper that is still an older protoco
     relaunchProtocolVersion: 7,
   });
   const client = new RebuildingClient();
-  client.onSetup = async () => fake.setProtocolVersion(8);
+  client.onSetup = () => {
+    fake.setProtocolVersion(8);
+    return Promise.resolve();
+  };
   const diagnostics = await client.ensureProtocol();
 
   assert.equal(diagnostics.protocolVersion, 8);
@@ -594,9 +611,7 @@ test("ensureProtocol reports the mismatch when the rebuild leaves the helper on 
 test("ensureProtocol names a failed rebuild and the command that repairs it", async () => {
   await startDaemon({ script: "s1-ok", initialProtocolVersion: 7, relaunchProtocolVersion: 7 });
   const client = new RebuildingClient();
-  client.onSetup = async () => {
-    throw new Error("swiftc not found");
-  };
+  client.onSetup = () => Promise.reject(new Error("swiftc not found"));
 
   await assert.rejects(
     client.ensureProtocol(),
@@ -719,9 +734,11 @@ test("effectPossible:false from a helper error reaches HelperCommandError", asyn
   assert.match(axOnly.message, /no accessibility action/);
   assert.equal(axOnly.evidence, undefined);
 
-  const pressed = await client.command<JsonObject>(
-    "act",
-    actArgs(owner, look, { action: "click", target: { ref: "button-1" } }),
+  const pressed = actResult(
+    await client.command(
+      "act",
+      actArgs(owner, look, { action: "click", target: { ref: "button-1" } }),
+    ),
   );
   assert.equal(pressed.outcome, "worked");
   assert.deepEqual(pressed.performed, { delivery: "ax", grounding: "description" });
@@ -760,18 +777,16 @@ test("the fake reports executablePath only when configured and grants foreground
   assert.equal(background.code, "foreground_required");
   assert.equal(background.effectPossible, false);
 
-  const granted = await client.command<{
-    outcome?: string;
-    frontmostBefore?: number;
-    frontmostAfter?: number;
-  }>(
-    "act",
-    actArgs(owner, look, {
-      action: "click",
-      target: { ref: CUSTOM_VIEW_REF },
-      policy: "foreground",
-      foregroundGrant: true,
-    }),
+  const granted = actResult(
+    await client.command(
+      "act",
+      actArgs(owner, look, {
+        action: "click",
+        target: { ref: CUSTOM_VIEW_REF },
+        policy: "foreground",
+        foregroundGrant: true,
+      }),
+    ),
   );
   assert.equal(granted.outcome, "unknown", "HID delivery cannot be evaluated through AX");
   assert.notEqual(granted.frontmostBefore, FAKE_APP.pid);
@@ -782,15 +797,17 @@ test("a granted pid click on a view without an AX action reports didnt", async (
   await startDaemon({ script: "s6-grant" });
   const client = new helper.MacosHelperClient();
   const look = await lookId(client);
-  const result = await client.command<JsonObject>(
-    "act",
-    actArgs(session(), look, {
-      action: "click",
-      target: { ref: CUSTOM_VIEW_REF },
-      policy: "foreground",
-      foregroundGrant: true,
-      params: { delivery: "pid" },
-    }),
+  const result = actResult(
+    await client.command(
+      "act",
+      actArgs(session(), look, {
+        action: "click",
+        target: { ref: CUSTOM_VIEW_REF },
+        policy: "foreground",
+        foregroundGrant: true,
+        params: { delivery: "pid" },
+      }),
+    ),
   );
   assert.equal(result.outcome, "didnt");
   assert.deepEqual(result.evidence, { observableChange: false });
@@ -803,12 +820,14 @@ test("a window resized since the look refuses the act as stale_look before deliv
   const client = new helper.MacosHelperClient();
   const owner = session();
   const first = await lookId(client);
-  const resized = await client.command<{ lookId?: string; window?: JsonObject }>("look", {
-    pid: FAKE_APP.pid,
-    fixtureMutation: "resize",
-  });
-  assert.ok(resized.lookId && resized.lookId !== first);
-  assert.deepEqual(resized.window?.framePoints, RESIZED_FRAME);
+  const resized = objectResult(
+    await client.command("look", {
+      pid: FAKE_APP.pid,
+      fixtureMutation: "resize",
+    }),
+  );
+  assert.ok(isString(resized.lookId) && resized.lookId !== first);
+  assert.deepEqual(objectResult(resized.window).framePoints, RESIZED_FRAME);
 
   const refused = await rejection(
     client.command(
@@ -825,29 +844,31 @@ test("a window resized since the look refuses the act as stale_look before deliv
   assert.equal(refused.effectPossible, false);
   assert.equal(refused.message, `Window frame changed since look ${first}; observe again`);
 
-  const fresh = await client.command<{ outcome?: string }>(
-    "act",
-    actArgs(owner, resized.lookId, {
-      action: "setText",
-      target: { ref: "field-1" },
-      params: { text: "fresh" },
-    }),
+  const fresh = actResult(
+    await client.command(
+      "act",
+      actArgs(owner, resized.lookId, {
+        action: "setText",
+        target: { ref: "field-1" },
+        params: { text: "fresh" },
+      }),
+    ),
   );
   assert.equal(fresh.outcome, "worked", "a look taken after the resize acts");
-  const text = await client.command<{ text?: string }>("axReadText", { pid: FAKE_APP.pid });
+  const text = objectResult(await client.command("axReadText", { pid: FAKE_APP.pid }));
   assert.equal(text.text, "fresh", "the stale act delivered nothing");
   await fake.close();
   daemon = undefined;
   const acts = (await logLines(logPath)).filter((line) => line.cmd === "act");
   assert.equal(acts.length, 2);
-  assert.equal(field(field(acts[0]!, "response"), "error").code, "stale_look");
+  assert.equal(field(field(acts[0], "response"), "error").code, "stale_look");
 });
 
 test("S6 refuses the custom view in background and clicks it with a grant", async () => {
   await startDaemon({ script: "s6-grant" });
   const client = new helper.MacosHelperClient();
-  const outline = await client.command<{ outline?: JsonObject }>("look", { pid: FAKE_APP.pid });
-  const children = outline.outline?.children;
+  const outline = objectResult(await client.command("look", { pid: FAKE_APP.pid }));
+  const children = objectResult(outline.outline).children;
   assert.ok(Array.isArray(children));
   const custom = children.find((child) => isJsonObject(child) && child.ref === CUSTOM_VIEW_REF);
   assert.ok(isJsonObject(custom));
@@ -867,14 +888,16 @@ test("S6 refuses the custom view in background and clicks it with a grant", asyn
   assert.equal(background.code, "foreground_required");
   assert.equal(background.effectPossible, false);
 
-  const granted = await client.command<JsonObject>(
-    "act",
-    actArgs(owner, look, {
-      action: "click",
-      target: { ref: CUSTOM_VIEW_REF },
-      policy: "foreground",
-      foregroundGrant: true,
-    }),
+  const granted = actResult(
+    await client.command(
+      "act",
+      actArgs(owner, look, {
+        action: "click",
+        target: { ref: CUSTOM_VIEW_REF },
+        policy: "foreground",
+        foregroundGrant: true,
+      }),
+    ),
   );
   assert.equal(granted.outcome, "unknown");
   assert.deepEqual(granted.performed, {
@@ -901,7 +924,7 @@ test("bridge: an S6 custom-view ref click under the grant goes to foreground dir
   }
   assert.equal(acts[0]?.policy, "foreground");
   assert.equal(acts[0]?.foregroundGrant, true);
-  assert.equal(field(acts[0]!, "response").ok, true);
+  assert.equal(field(acts[0], "response").ok, true);
   const execution = field(details, "execution");
   assert.equal(execution.outcome, "unknown");
   assert.notEqual(execution.escalatedToForeground, true);
@@ -931,7 +954,7 @@ test("bridge: an S2 custom-view ref click reaches the fake by ref and is refused
   assert.deepEqual(acts[0]?.target, { ref: CUSTOM_VIEW_REF });
   assert.equal(acts[0]?.pid, FAKE_APP.pid);
   assert.equal(acts[0]?.policy, "background");
-  const error = field(field(acts[0]!, "response"), "error");
+  const error = field(field(acts[0], "response"), "error");
   assert.equal(error.code, "foreground_required");
   assert.equal(error.effectPossible, false, "the pid attempt verifiably changed nothing");
   assert.equal(field(error, "evidence").pidPointerAttempted, true);
@@ -947,7 +970,9 @@ test("a cancel during a background pid attempt's settle wait is cancelled with a
   const args = actArgs(session(), look, { action: "click", target: { ref: CUSTOM_VIEW_REF } });
   const controller = new AbortController();
   const started = Date.now();
-  setTimeout(() => controller.abort(), 150);
+  setTimeout(() => {
+    controller.abort();
+  }, 150);
   const error = await rejection(
     client.command("act", args, { signal: controller.signal, timeoutMs: 30_000 }),
   );
@@ -975,8 +1000,11 @@ test("bridge: an aborted background pid attempt reports cancelled, not a no-chan
   try {
     outcome = await actThroughBridge(
       wireBackend(),
-      async () => {
-        setTimeout(() => controller.abort(), 150);
+      () => {
+        setTimeout(() => {
+          controller.abort();
+        }, 150);
+        return Promise.resolve();
       },
       { ref: "@e5", findFixture: true, signal: controller.signal },
     );
@@ -986,8 +1014,8 @@ test("bridge: an aborted background pid attempt reports cancelled, not a no-chan
   }
   const acts = fake.requests.filter((request) => request.cmd === "act");
   assert.equal(acts.length, 1, "no retry or second attempt");
-  assert.equal(field(field(acts[0]!, "response"), "error").code, "cancelled");
-  assert.equal(field(field(acts[0]!, "response"), "error").effectPossible, true);
+  assert.equal(field(field(acts[0], "response"), "error").code, "cancelled");
+  assert.equal(field(field(acts[0], "response"), "error").effectPossible, true);
   if (outcome) {
     assert.equal(outcome.details.status, "cancelled");
     assert.equal(field(outcome.details, "execution").effectPossible, true);
@@ -1026,13 +1054,18 @@ test("bridge maps an ownership refusal to a structured owned_by_other_session re
 test("bridge maps a helper cancelled error to partial execution with stoppedAt", async () => {
   await startDaemon({ script: "s1-ok" });
   const { details, text } = await actThroughBridge(
-    wireBackend(async () => {
-      throw new helper.HelperCommandError(
-        "Request deadline passed before delivery completed",
-        "cancelled",
-        { effectPossible: true, result: { outcome: "partial", stoppedAt: 0, reason: "deadline" } },
-      );
-    }),
+    wireBackend(() =>
+      Promise.reject(
+        new helper.HelperCommandError(
+          "Request deadline passed before delivery completed",
+          "cancelled",
+          {
+            effectPossible: true,
+            result: { outcome: "partial", stoppedAt: 0, reason: "deadline" },
+          },
+        ),
+      ),
+    ),
   );
 
   assert.equal(details.status, "cancelled");
@@ -1048,7 +1081,7 @@ test("bridge maps a helper cancelled error to partial execution with stoppedAt",
 test("bridge maps an acknowledged client-timeout cancel without delivery to rejected_before_delivery", async () => {
   await startDaemon({ script: "s1-ok" });
   const { details } = await actThroughBridge(
-    wireBackend(async () => {
+    wireBackend(() => {
       const error = new helper.HelperTransportError(
         "Daemon command 'act' timed out after 15000ms.",
       );
@@ -1060,7 +1093,7 @@ test("bridge maps an acknowledged client-timeout cancel without delivery to reje
         cancel: error.cancel,
         clientTimeout: true,
       });
-      throw error;
+      return Promise.reject(error);
     }),
   );
 
@@ -1081,7 +1114,7 @@ class LaunchTrackingClient extends helper.MacosHelperClient {
 
   override async ensureDaemon(signal?: AbortSignal): Promise<boolean> {
     this.launches.push("ensureDaemon");
-    return await super.ensureDaemon(signal);
+    return super.ensureDaemon(signal);
   }
 
   override async launchDaemon(signal?: AbortSignal): Promise<void> {
@@ -1133,7 +1166,11 @@ test("release against a helper that never answers is bounded at 500 ms", async (
     assert.deepEqual(client.launches, []);
   } finally {
     for (const socket of accepted) socket.destroy();
-    await new Promise<void>((resolve) => silent.close(() => resolve()));
+    await new Promise<void>((resolve) =>
+      silent.close(() => {
+        resolve();
+      }),
+    );
   }
 });
 
@@ -1150,7 +1187,7 @@ test("a second release sends nothing", async () => {
   const lines = (await readFile(logPath, "utf8"))
     .split("\n")
     .filter((line) => line.length > 0)
-    .map((line): JsonValue => JSON.parse(line));
+    .map(jsonLine);
   const releases = lines.filter((line) => isJsonObject(line) && line.cmd === "release");
   assert.equal(releases.length, 1, "exactly one release line reaches the helper");
 });
@@ -1182,7 +1219,7 @@ async function idleClient(sock: string): Promise<{ socket: net.Socket; apps: Jso
     socket.on("data", onData);
     socket.write(`${JSON.stringify({ id: 1, cmd: "listApps" })}\n`);
   });
-  const parsed: JsonValue = JSON.parse(line);
+  const parsed: unknown = JSON.parse(line);
   assert.ok(isJsonObject(parsed) && isJsonObject(parsed.result));
   return { socket, apps: parsed.result.apps ?? null };
 }
@@ -1199,7 +1236,11 @@ test("close() destroys idle client connections, unlinks the socket, and resolves
   const { socket, apps } = await idleClient(sock);
   assert.ok(Array.isArray(apps));
   assert.ok(apps.some((app) => isJsonObject(app) && app.appName === "CU Fixture Target"));
-  const clientClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+  const clientClosed = new Promise<void>((resolve) =>
+    socket.once("close", () => {
+      resolve();
+    }),
+  );
   const started = Date.now();
   await fake.close();
   const elapsed = Date.now() - started;
@@ -1219,7 +1260,9 @@ test("the CLI exits on SIGTERM within 500 ms with an idle client connected", asy
   );
   try {
     const exited = new Promise<number | null>((resolve) =>
-      child.once("exit", (code) => resolve(code)),
+      child.once("exit", (code) => {
+        resolve(code);
+      }),
     );
     await new Promise<void>((resolve, reject) => {
       let out = "";
@@ -1228,7 +1271,9 @@ test("the CLI exits on SIGTERM within 500 ms with an idle client connected", asy
         out += chunk;
         if (out.includes("ready ")) resolve();
       });
-      child.once("exit", (code) => reject(new Error(`fake exited early with ${code}`)));
+      child.once("exit", (code) => {
+        reject(new Error(`fake exited early with ${code}`));
+      });
     });
     const { socket } = await idleClient(sock);
     try {
@@ -1251,14 +1296,16 @@ test("bridge: an act after its session went quiet past the helper TTL still uses
   const fake = await startDaemon({ script: "s1-ok", ownerTtlMs: 100 });
   const { details } = await actThroughBridge(
     wireBackend(),
-    async () => await new Promise((resolve) => setTimeout(resolve, 350)),
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    },
     { findFixture: true, actions: [{ action: "press", ref: "@e3" }] },
   );
   assert.equal(details.status, "ok");
   assert.equal(field(details, "execution").outcome, "worked");
   const acts = fake.requests.filter((request) => request.cmd === "act");
   assert.equal(acts.length, 1);
-  assert.equal(field(acts[0]!, "response").ok, true, "the helper still had the look");
+  assert.equal(field(acts[0], "response").ok, true, "the helper still had the look");
 });
 
 test("bridge: an observation the helper no longer has asks for a refresh and attributes the refused act", async () => {
@@ -1282,7 +1329,7 @@ test("bridge: an observation the helper no longer has asks for a refresh and att
   });
   assert.equal(field(details, "error").code, "stale_look");
   assert.equal(field(details, "error").inputSent, false);
-  const requirement: JsonValue = JSON.parse(text);
+  const requirement: unknown = JSON.parse(text);
   assert.ok(isJsonObject(requirement));
   assert.equal(requirement.code, "observation_refresh_required");
   assert.equal(requirement.operation, "act_ui");
@@ -1294,7 +1341,7 @@ test("bridge: an observation the helper no longer has asks for a refresh and att
   assert.equal(execution.stoppedAt, 0);
   const logged = (await logLines(logPath)).filter((line) => line.cmd === "act");
   assert.equal(logged.length, 1, "the act was not retried");
-  assert.equal(field(field(logged[0]!, "response"), "error").code, "stale_look");
+  assert.equal(field(field(logged[0], "response"), "error").code, "stale_look");
   const steps = execution.steps;
   assert.ok(Array.isArray(steps) && steps.length === 1 && isJsonObject(steps[0]));
   assert.equal(steps[0].requestId, logged[0]?.requestId, "the refused act is in the trace");
@@ -1309,7 +1356,7 @@ test("a stale_look at action 2 over the wire returns a partial successor with bo
     acts += 1;
     if (acts === 2)
       await mutator.command("look", { pid: FAKE_APP.pid, fixtureMutation: "bump_root_generation" });
-    return await macosBackend.act(request, options);
+    return macosBackend.act(request, options);
   });
   const { details, text } = await actThroughBridge(backend, undefined, {
     findFixture: true,
@@ -1330,7 +1377,7 @@ test("a stale_look at action 2 over the wire returns a partial successor with bo
   assert.ok(Array.isArray(steps) && steps.length === 2);
   const logged = (await logLines(logPath)).filter((line) => line.cmd === "act");
   assert.equal(logged.length, 2, "action 3 never reached the helper");
-  assert.equal(field(field(logged[1]!, "response"), "error").code, "stale_look");
+  assert.equal(field(field(logged[1], "response"), "error").code, "stale_look");
   for (const [index, step] of steps.entries()) {
     assert.ok(isJsonObject(step));
     assert.equal(step.requestId, logged[index]?.requestId, "each logged act matches a step");
@@ -1385,7 +1432,7 @@ for (const activates of [true, false]) {
     const acts = fake.requests.filter((request) => request.cmd === "act");
     assert.equal(acts.length, 1, "the refused action is never sent again in the same call");
     assert.equal(acts[0]?.policy, "foreground");
-    assert.equal(field(field(acts[0]!, "response"), "error").inputSent, false);
+    assert.equal(field(field(acts[0], "response"), "error").inputSent, false);
     assert.equal(details.status, "foreground_not_acquired");
     assert.equal(field(details, "error").code, "foreground_not_acquired");
     assert.equal(field(details, "error").inputSent, false);
@@ -1433,7 +1480,7 @@ test("bridge: foreground_lost mid-typing is a partial result with stoppedAt and 
     ["background", "foreground"],
     "one granted escalation and no retry after the loss",
   );
-  assert.equal(field(field(acts[1]!, "response"), "error").code, "foreground_lost");
+  assert.equal(field(field(acts[1], "response"), "error").code, "foreground_lost");
   assert.equal(details.status, "partial");
   const execution = field(details, "execution");
   assert.equal(execution.stoppedAt, 0);
@@ -1501,7 +1548,7 @@ async function prepareCustomView(
 ): Promise<PreparedTarget> {
   const signal = new AbortController().signal;
   const found = await bridge.executeFind("find", { app }, signal, undefined, ctx);
-  const parsed: JsonValue = JSON.parse(JSON.stringify(found.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(found.details));
   assert.ok(isJsonObject(parsed) && Array.isArray(parsed.windows));
   const window = parsed.windows.find((entry) => isJsonObject(entry) && entry.windowTitle === title);
   assert.ok(isJsonObject(window) && isString(window.windowRef), `root ${title}`);
@@ -1561,7 +1608,7 @@ async function actCustomView(
     undefined,
     ctx,
   );
-  const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(result.details));
   assert.ok(isJsonObject(parsed));
   return parsed;
 }
@@ -1635,7 +1682,9 @@ test("bridge: an unfinished foreground delivery keeps the section closed until t
     const second = await prepareCustomView(ctx, FAKE_APP_B.appName, FAKE_WINDOW_TITLE_B);
     const controller = new AbortController();
     const aborted = actCustomView(ctx, first, controller.signal);
-    setTimeout(() => controller.abort(), 200);
+    setTimeout(() => {
+      controller.abort();
+    }, 200);
     await assert.rejects(aborted, /aborted/i);
     const firstAck = fake.requests.find((request) => request.cmd === "cancel");
     assert.equal(field(firstAck!, "ack").state, "stopping", "the helper had not stopped yet");
@@ -1678,10 +1727,12 @@ test("cancel from another session is refused and does not stop the request", asy
   );
   assert.ok(refused instanceof helper.HelperCommandError);
   assert.equal(refused.code, "not_request_owner");
-  const ack = await client.command<JsonObject>("cancel", {
-    target: args.requestId,
-    session: owner,
-  });
+  const ack = objectResult(
+    await client.command("cancel", {
+      target: args.requestId,
+      session: owner,
+    }),
+  );
   assert.equal(ack.state, "stopped");
   const stopped = await pending;
   assert.ok(stopped instanceof helper.HelperCommandError);
@@ -1730,9 +1781,9 @@ test("bridge: a background pid click that changed only pixels outside the target
     ref: "@e5",
     findFixture: true,
     ui: {
-      select: async (title) => {
+      select: (title) => {
         prompts.push(title);
-        return undefined;
+        return Promise.resolve(undefined);
       },
     },
   });
@@ -1740,7 +1791,7 @@ test("bridge: a background pid click that changed only pixels outside the target
   assert.equal(acts.length, 1, "the delivered background click is never retried");
   assert.equal(acts[0]?.policy, "background");
   assert.equal(acts[0]?.foregroundGrant, undefined);
-  const result = field(field(acts[0]!, "response"), "result");
+  const result = field(field(acts[0], "response"), "result");
   assert.equal(result.outcome, "unknown");
   assert.deepEqual(field(result, "evidence"), { ...PID_OUTSIDE_TARGET_EVIDENCE });
   assert.deepEqual(prompts, [], "an unverified effect asks for no foreground grant");
@@ -1809,9 +1860,9 @@ test("bridge: the helper's app_blocked on the element an act resolves sends noth
       ref: "@e5",
       findFixture: true,
       ui: {
-        select: async (title) => {
+        select: (title) => {
           prompts.push(title);
-          return undefined;
+          return Promise.resolve(undefined);
         },
       },
     }),
@@ -1820,7 +1871,7 @@ test("bridge: the helper's app_blocked on the element an act resolves sends noth
   assert.match(error.message, /^app_blocked: computer-use is not allowed to operate Terminal/);
   const acts = fake.requests.filter((request) => request.cmd === "act");
   assert.equal(acts.length, 1, "no retry and no foreground escalation");
-  const refusal = field(field(acts[0]!, "response"), "error");
+  const refusal = field(field(acts[0], "response"), "error");
   assert.equal(refusal.code, "app_blocked");
   assert.equal(refusal.inputSent, false);
   assert.equal(refusal.effectPossible, false);
@@ -1994,7 +2045,7 @@ test("bridge: a granted HID act refused before any input reports inputSent false
             pid: FAKE_APP.pid,
             fixtureMutation: "bump_root_generation",
           });
-        return await macosBackend.act(request, options);
+        return macosBackend.act(request, options);
       }),
     );
     try {
@@ -2011,7 +2062,7 @@ test("bridge: a granted HID act refused before any input reports inputSent false
         undefined,
         ctx,
       );
-      const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+      const parsed: unknown = JSON.parse(JSON.stringify(result.details));
       assert.ok(isJsonObject(parsed));
       assert.equal(parsed.status, "partial");
       const error = field(field(parsed, "execution"), "error");

@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type JsonData, jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
+import { isStringValue, nonEmptyString } from "./value-guards.ts";
 
 export type SummaryThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-
 interface SummarySettings {
-  enabledModels?: JsonValue;
+  enabledModels?: JsonData;
 }
 
 export interface SummaryModelSelector {
@@ -45,24 +45,20 @@ export function findModelWithProviderRouting<T extends ModelLike>(
 }
 
 function getAgentDir(): string {
-  return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  return nonEmptyString(process.env.PI_CODING_AGENT_DIR) ?? join(homedir(), ".pi", "agent");
 }
 
-function isJsonObject(value: JsonValue): value is { [key: string]: JsonValue } {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function parseSettings(value: JsonValue): SummarySettings {
-  if (!isJsonObject(value)) throw new Error("settings must contain a JSON object");
-  return Object.hasOwn(value, "enabledModels") ? { enabledModels: value.enabledModels } : {};
+function parseSettings(value: JsonData): SummarySettings {
+  const settings = jsonObjectOf(value);
+  if (!settings) throw new Error("settings must contain a JSON object");
+  return Object.hasOwn(settings, "enabledModels") ? { enabledModels: settings.enabledModels } : {};
 }
 
 function readSettings(path: string): SummarySettings {
   if (!existsSync(path)) return {};
   const raw = readFileSync(path, "utf8");
   try {
-    const parsed: JsonValue = JSON.parse(raw);
-    return parseSettings(parsed);
+    return parseSettings(parseJsonValue(raw));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to parse ${path}: ${message}`);
@@ -80,17 +76,13 @@ export function loadEnabledModelPatterns(ctx: SummaryModelScopeContext): string[
   if (value === undefined) return null;
   if (!Array.isArray(value)) throw new Error("enabledModels must be an array");
   return value
-    .filter(isString)
+    .filter(isStringValue)
     .map((item) => item.trim())
     .filter(Boolean);
 }
 
 export function summaryModelValue(model: ModelLike): string {
   return `${model.provider}/${model.id}`;
-}
-
-function isString(value: JsonValue): value is string {
-  return Object.prototype.toString.call(value) === "[object String]";
 }
 
 function isSummaryThinkingLevel(value: string): value is SummaryThinkingLevel {

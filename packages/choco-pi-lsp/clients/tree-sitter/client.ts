@@ -24,6 +24,7 @@ import {
   withParseCacheMeasurement,
 } from "./runtime.ts";
 import {
+  type CompiledQueryEntry,
   createParserCounters,
   type GetRuntimeStatsResultContract,
   type ParseCacheMeasurement,
@@ -71,7 +72,7 @@ function createTreeSitterClientInternals(
     trustNotificationsGeneration: getProjectTrustGeneration(),
     ParserClass: null,
     LanguageLoader: null,
-    queryCache: new Map<string, any>(),
+    queryCache: new Map<string, CompiledQueryEntry>(),
     queryBatchCache: new Map<string, QueryBatch | null>(),
     queryBatchLoadFailures: new Map<string, number>(),
     queryLoader: new TreeSitterQueryLoader(),
@@ -112,7 +113,7 @@ export class TreeSitterClient {
   }
 
   ensureTreeCacheCapacity(fileCount: number): void {
-    return ensureTreeCacheCapacity(this.core, fileCount);
+    ensureTreeCacheCapacity(this.core, fileCount);
   }
 
   withParseCacheMeasurement<T>(
@@ -127,7 +128,7 @@ export class TreeSitterClient {
   }
 
   resetLoadStateForSession(): void {
-    return resetLoadStateForSession(this.core);
+    resetLoadStateForSession(this.core);
   }
 
   parseFile(

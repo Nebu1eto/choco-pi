@@ -201,7 +201,10 @@ test("an even newer save is never overwritten when a raced save is put back", as
   const path = await writeRecord(base, REPO, "raced", 8 * DAY);
   const fileSystem = hooked({
     async rename(from, to) {
-      if (from !== path) return nodeReviewCleanupFileSystem.rename(from, to);
+      if (from !== path) {
+        await nodeReviewCleanupFileSystem.rename(from, to);
+        return;
+      }
       await writeFile(`${path}.tmp`, "first save");
       await rename(`${path}.tmp`, path);
       await nodeReviewCleanupFileSystem.rename(from, to);
@@ -483,8 +486,8 @@ test("filesystem errors are contained per entry and never thrown", async (t) => 
 
   const listing = await run(base, {
     fileSystem: hooked({
-      async list() {
-        throw failure("EIO");
+      list() {
+        return Promise.reject(failure("EIO"));
       },
     }),
   });

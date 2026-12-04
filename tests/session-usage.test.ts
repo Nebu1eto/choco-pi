@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { InteractiveMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode } from "@earendil-works/pi-coding-agent";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import statusCommands from "../profile/extensions/status-commands.ts";
 import {
   computeCacheWaste,
@@ -19,11 +21,10 @@ import {
   type MainUsage,
   type SubagentUsage,
 } from "../profile/extensions/lib/session-usage.ts";
-import {
-  isFunction,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isFunction, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { loadFixtureExtension } from "./helpers/host-fixtures.ts";
+import { ownPropertyValue } from "./helpers/runtime-load.ts";
+import { makeAssistantMessage, makeMessageEntry, makeUserMessage } from "./test-fixtures.ts";
 
 type UsageInput = {
   input?: number;
@@ -57,7 +58,19 @@ function usage(values: UsageInput) {
   };
 }
 
+type UsageEntry = Extract<SessionEntry, { type: "usage" }>;
+
 let nextEntryId = 0;
+const ENTRY_TIMESTAMP = "2026-01-01T00:00:00.000Z";
+
+function nextId(): string {
+  nextEntryId += 1;
+  return `e${nextEntryId}`;
+}
+
+function messageEntry(message: AgentMessage): SessionEntry {
+  return makeMessageEntry(message, { id: nextId(), timestamp: ENTRY_TIMESTAMP });
+}
 
 function assistantEntry(
   provider: string,
@@ -65,38 +78,56 @@ function assistantEntry(
   values: UsageInput,
   extra: { responseModel?: string; toolCalls?: number } = {},
 ): SessionEntry {
-  const toolCalls = Array.from({ length: extra.toolCalls ?? 0 }, () => ({ type: "toolCall" }));
-  // SAFETY: the fixture supplies every message member the summarizers read.
-  return reinterpretHostValue<SessionEntry>({
-    type: "message",
-    id: `e${(nextEntryId += 1)}`,
-    parentId: null,
-    timestamp: "2026-01-01T00:00:00.000Z",
-    message: {
-      role: "assistant",
-      provider,
-      model,
-      responseModel: extra.responseModel,
-      content: toolCalls,
-      usage: usage(values),
-      timestamp: nextEntryId,
-    },
+  const toolCalls = Array.from({ length: extra.toolCalls ?? 0 }, (_unused, index) => ({
+    type: "toolCall" as const,
+    id: `call-${index}`,
+    name: "tool",
+    arguments: {},
+  }));
+  const id = nextId();
+  const message = makeAssistantMessage({
+    provider,
+    model,
+    responseModel: extra.responseModel,
+    content: toolCalls,
+    usage: usage(values),
+    timestamp: nextEntryId,
   });
+  return makeMessageEntry(message, { id, timestamp: ENTRY_TIMESTAMP });
 }
 
-function simpleEntry(type: string, extra: Record<string, RuntimeValue> = {}): SessionEntry {
-  // SAFETY: the fixture supplies every entry member the summarizers read.
-  return reinterpretHostValue<SessionEntry>({
-    type,
-    id: `e${(nextEntryId += 1)}`,
-    parentId: null,
-    timestamp: "2026-01-01T00:00:00.000Z",
-    ...extra,
-  });
+function userEntry(): SessionEntry {
+  return messageEntry(makeUserMessage({ content: [] }));
+}
+
+function toolResultEntry(values?: UsageInput): SessionEntry {
+  const message: ToolResultMessage = {
+    role: "toolResult",
+    toolCallId: "call-0",
+    toolName: "tool",
+    content: [],
+    isError: false,
+    timestamp: 0,
+  };
+  if (values) message.usage = usage(values);
+  return messageEntry(message);
+}
+
+function usageEntry(
+  fields: Omit<UsageEntry, "type" | "id" | "parentId" | "timestamp">,
+): SessionEntry {
+  return { type: "usage", id: nextId(), parentId: null, timestamp: ENTRY_TIMESTAMP, ...fields };
+}
+
+function resetEntry(type: "compaction" | "branch_summary", values?: UsageInput): SessionEntry {
+  const base = { id: nextId(), parentId: null, timestamp: ENTRY_TIMESTAMP, summary: "" };
+  const summaryUsage = values ? usage(values) : undefined;
+  if (type === "branch_summary") return { ...base, type, fromId: "e0", usage: summaryUsage };
+  return { ...base, type, firstKeptEntryId: "e0", tokensBefore: 0, usage: summaryUsage };
 }
 
 function warmingEntry(values: UsageInput): SessionEntry {
-  return simpleEntry("usage", {
+  return usageEntry({
     kind: "cache_warm",
     provider: "anthropic",
     model: "claude-fable-5",
@@ -118,7 +149,7 @@ test("formatTokens matches Pi's compact scale at every boundary", () => {
 
 test("summarizeMainUsage counts messages and attributes cost per response model", () => {
   const entries: SessionEntry[] = [
-    simpleEntry("message", { message: { role: "user", content: [] } }),
+    userEntry(),
     assistantEntry(
       "anthropic",
       "claude-fable-5",
@@ -127,10 +158,8 @@ test("summarizeMainUsage counts messages and attributes cost per response model"
         toolCalls: 2,
       },
     ),
-    simpleEntry("message", {
-      message: { role: "toolResult", usage: usage({ input: 7, costTotal: 0.25 }) },
-    }),
-    simpleEntry("message", { message: { role: "toolResult" } }),
+    toolResultEntry({ input: 7, costTotal: 0.25 }),
+    toolResultEntry(),
     assistantEntry(
       "openrouter",
       "auto",
@@ -139,7 +168,7 @@ test("summarizeMainUsage counts messages and attributes cost per response model"
         responseModel: "gpt-5.6-sol",
       },
     ),
-    simpleEntry("compaction", { usage: usage({ input: 3, costTotal: 0.1 }) }),
+    resetEntry("compaction", { input: 3, costTotal: 0.1 }),
   ];
 
   const summary = summarizeMainUsage(entries);
@@ -176,14 +205,14 @@ test("summarizeMainUsage keeps cache warming outside conversation totals", () =>
 test("summarizeMainUsage counts appended usage but leaves subagent usage to the sub section", () => {
   const summary = summarizeMainUsage([
     assistantEntry("anthropic", "claude-fable-5", { input: 100, costTotal: 1.25 }),
-    simpleEntry("usage", {
+    usageEntry({
       kind: "subagent",
       provider: "openai",
       model: "gpt-5.6-sol",
       note: "reviewer",
       usage: usage({ input: 500, costTotal: 3 }),
     }),
-    simpleEntry("usage", {
+    usageEntry({
       kind: "image_generation",
       provider: "google",
       model: "imagen",
@@ -258,10 +287,10 @@ test("computeCacheWaste does not count a cold-start prompt", () => {
 });
 
 test("computeCacheWaste restarts after compaction and branch summaries", () => {
-  for (const resetType of ["compaction", "branch_summary"]) {
+  for (const resetType of ["compaction", "branch_summary"] as const) {
     const entries: SessionEntry[] = [
       assistantEntry("anthropic", "claude-fable-5", { cacheWrite: 150_000 }),
-      simpleEntry(resetType),
+      resetEntry(resetType),
       assistantEntry("anthropic", "claude-fable-5", { input: 150_000, costInput: 0.45 }),
     ];
     const waste = computeCacheWaste(entries, { find: () => undefined });
@@ -284,11 +313,11 @@ test("computeCacheWaste charges a material miss across a model switch", () => {
 
 test("summarizeSubagentUsage totals every agent transcript under one root session", async (context) => {
   const root = await mkdtemp(path.join(tmpdir(), "choco-pi-subagent-usage-"));
-  const originalTmp = process.env["TMPDIR"];
-  process.env["TMPDIR"] = root;
+  const originalTmp = process.env.TMPDIR;
+  process.env.TMPDIR = root;
   context.after(async () => {
-    if (originalTmp === undefined) delete process.env["TMPDIR"];
-    else process.env["TMPDIR"] = originalTmp;
+    if (originalTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmp;
     await rm(root, { recursive: true, force: true });
   });
 
@@ -350,11 +379,11 @@ test("summarizeSubagentUsage totals every agent transcript under one root sessio
 
 test("recorded subagent usage entries replace transcripts without double counting", async (context) => {
   const root = await mkdtemp(path.join(tmpdir(), "choco-pi-subagent-entries-"));
-  const originalTmp = process.env["TMPDIR"];
-  process.env["TMPDIR"] = root;
+  const originalTmp = process.env.TMPDIR;
+  process.env.TMPDIR = root;
   context.after(async () => {
-    if (originalTmp === undefined) delete process.env["TMPDIR"];
-    else process.env["TMPDIR"] = originalTmp;
+    if (originalTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmp;
     await rm(root, { recursive: true, force: true });
   });
 
@@ -379,7 +408,7 @@ test("recorded subagent usage entries replace transcripts without double countin
     })}\n`,
   );
   const report = (note: string, model: string, costTotal: number) =>
-    simpleEntry("usage", {
+    usageEntry({
       kind: "subagent",
       provider: "openai",
       model,
@@ -562,40 +591,41 @@ test("Pi still exposes the /session handler this extension retires", () => {
   );
 });
 
-type SessionCommandPrototype = {
-  handleSessionCommand: () => void;
-  isExtensionCommand: (text: string) => boolean;
-  __chocoPiSessionCommandApplied?: boolean;
-};
+type HostMethod = (this: RuntimeValue) => void;
 
-test("the extension points Pi's built-in /session at /status", (t) => {
-  const prototype = reinterpretHostValue<SessionCommandPrototype>(InteractiveMode.prototype);
-  const original = prototype.handleSessionCommand;
-  const originalIsExtensionCommand = prototype.isExtensionCommand;
+function isHostMethod(value: RuntimeValue): value is HostMethod {
+  return isFunction(value);
+}
+
+test("the extension points Pi's built-in /session at /status", async (t) => {
+  const prototype = InteractiveMode.prototype;
+  const original = ownPropertyValue(prototype, "handleSessionCommand");
+  const originalIsExtensionCommand = ownPropertyValue(prototype, "isExtensionCommand");
   t.after(() => {
-    prototype.handleSessionCommand = original;
-    prototype.isExtensionCommand = originalIsExtensionCommand;
-    prototype.__chocoPiSessionCommandApplied = undefined;
+    Reflect.set(prototype, "handleSessionCommand", original);
+    Reflect.set(prototype, "isExtensionCommand", originalIsExtensionCommand);
+    Reflect.set(prototype, "__chocoPiSessionCommandApplied", undefined);
   });
 
-  const commands = new Set<string>();
-  statusCommands(
-    reinterpretHostValue<ExtensionAPI>({
-      on: () => {},
-      registerCommand: (name: string) => commands.add(name),
-      getThinkingLevel: () => "medium",
-    }),
-  );
+  const extension = await loadFixtureExtension(statusCommands, {
+    getThinkingLevel: () => "medium",
+  });
+  const commands = extension.extension.commands;
 
   assert.ok(commands.has("status"), "/status must stay registered");
   assert.ok(!commands.has("session"), "a built-in name cannot be taken by an extension command");
-  assert.notEqual(prototype.handleSessionCommand, original);
+  const patched = ownPropertyValue(prototype, "handleSessionCommand");
+  assert.notEqual(patched, original);
+  assert.ok(isHostMethod(patched));
 
   const prompts: string[] = [];
-  prototype.handleSessionCommand.call({
+  patched.call({
     session: {
       cacheWarmingStatus: undefined,
-      prompt: async (text: string) => void prompts.push(text),
+      prompt: (text: string) => {
+        prompts.push(text);
+        return Promise.resolve();
+      },
     },
     settingsManager: { getCacheWarmingMode: () => "off" },
   });

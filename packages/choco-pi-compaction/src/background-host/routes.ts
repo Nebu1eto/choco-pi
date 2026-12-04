@@ -379,7 +379,9 @@ function idleCandidate(
 }
 
 function runHostCompaction(ctx: ExtensionContext): Promise<Error | undefined> {
-  return new Promise<Error | undefined>((resolve) => requestCompaction(ctx, resolve));
+  return new Promise<Error | undefined>((resolve) => {
+    requestCompaction(ctx, resolve);
+  });
 }
 
 function requestCompaction(
@@ -388,8 +390,12 @@ function requestCompaction(
 ): void {
   try {
     ctx.compact({
-      onComplete: () => settle(undefined),
-      onError: (error) => settle(error),
+      onComplete: () => {
+        settle(undefined);
+      },
+      onError: (error) => {
+        settle(error);
+      },
     });
   } catch (cause) {
     settle(cause instanceof Error ? cause : new Error(String(cause)));
@@ -469,7 +475,10 @@ export async function runIdleCompaction(
   owner: MainOwner,
   ctx: ExtensionContext,
 ): Promise<void> {
-  if (owner.idleRunning !== undefined) return owner.idleRunning;
+  if (owner.idleRunning !== undefined) {
+    await owner.idleRunning;
+    return;
+  }
   const request = owner.idlePending;
   if (request === undefined) return;
   if (!isCurrent(rt, owner)) {
@@ -563,7 +572,9 @@ export async function observeSettled(rt: HostRuntime, ctx: ExtensionContext): Pr
     scheduleIdleCompaction(owner, {
       kind: "adopt",
       trigger: "manual",
-      onSettled: () => settleManual(owner),
+      onSettled: () => {
+        settleManual(owner);
+      },
     });
   }
 }

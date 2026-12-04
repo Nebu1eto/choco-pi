@@ -20,7 +20,7 @@ export function parseCommandTokens(command: string[]): ParsedShellCommand[] {
   const parsed = parseCommandImpl(command);
   const deduped: ParsedShellCommand[] = [];
   for (const part of parsed) {
-    const previous = deduped[deduped.length - 1]!;
+    const previous = deduped.at(-1);
     if (previous && JSON.stringify(previous) === JSON.stringify(part)) continue;
     deduped.push(part);
   }
@@ -36,7 +36,7 @@ function parseCommandImpl(command: string[]): ParsedShellCommand[] {
 
   const powerShellScript = extractPowerShellCommand(command);
   if (powerShellScript) {
-    return [{ kind: "unknown", command: powerShellScript[1]! }];
+    return [{ kind: "unknown", command: powerShellScript[1] }];
   }
 
   const normalized = normalizeTokens(command);
@@ -65,10 +65,10 @@ function parseCommandImpl(command: string[]): ParsedShellCommand[] {
   }
 
   let simplified = commands;
-  while (true) {
-    const next = simplifyOnce(simplified);
-    if (!next) break;
+  let next = simplifyOnce(simplified);
+  while (next) {
     simplified = next;
+    next = simplifyOnce(simplified);
   }
 
   return simplified;
@@ -76,7 +76,7 @@ function parseCommandImpl(command: string[]): ParsedShellCommand[] {
 
 function singleUnknownForCommand(command: string[]): ParsedShellCommand {
   const shell = extractShellCommand(command);
-  if (shell) return { kind: "unknown", command: shell[1]! };
+  if (shell) return { kind: "unknown", command: shell[1] };
   return { kind: "unknown", command: joinCommandTokens(command) };
 }
 
@@ -145,10 +145,10 @@ function parseShellLcCommands(original: string[]): ParsedShellCommand[] | undefi
     commands = commands.filter(
       (command) => !(command.kind === "unknown" && command.command === "true"),
     );
-    while (true) {
-      const next = simplifyOnce(commands);
-      if (!next) break;
+    let next = simplifyOnce(commands);
+    while (next) {
       commands = next;
+      next = simplifyOnce(commands);
     }
   }
 
@@ -193,7 +193,7 @@ function simplifyOnce(commands: ParsedShellCommand[]): ParsedShellCommand[] | un
   if (commands.length <= 1) return undefined;
 
   if (commands[0]?.kind === "unknown") {
-    const tokens = shellSplit(commands[0]!.command);
+    const tokens = shellSplit(commands[0].command);
     if (tokens[0] === "echo") return commands.slice(1);
   }
 

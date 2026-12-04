@@ -47,7 +47,7 @@ export function getDefaultCodexRuntimeShell(configuredShellPath?: string): strin
   if (process.platform === "win32") {
     return getShellConfig().shell;
   }
-  return getCodexRuntimeShell(process.env["SHELL"]);
+  return getCodexRuntimeShell(process.env.SHELL);
 }
 
 export function getPiCodexRuntimeShell(
@@ -58,7 +58,7 @@ export function getPiCodexRuntimeShell(
   try {
     return getDefaultCodexRuntimeShell(configuredShellPath);
   } catch {
-    return getCodexRuntimeShell(configuredShellPath ?? process.env["SHELL"]);
+    return getCodexRuntimeShell(configuredShellPath ?? process.env.SHELL);
   }
 }
 

@@ -14,6 +14,7 @@ import {
   installPolicyObject,
   type UsageLimitEnv,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const HOUR = 3_600_000;
 const background = { description: "recheck", isBackground: true, isolated: true };
@@ -32,7 +33,7 @@ function realPolicy(owner: string, read: () => Promise<ProviderUsageSnapshot | u
   const policy = createUsageLimitPolicy({
     owner,
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => promiseFrom(() => "none"),
     fallbacks: { tiers: {}, lastResort: [] },
     usageSnapshot: async () => {
       reads += 1;
@@ -48,7 +49,7 @@ function capacity(): ProviderUsageSnapshot {
 
 test("a root closure the live reading disproves no longer refuses a spawn (incident)", async (t) => {
   const env = await setup(t);
-  const { policy, reads } = realPolicy(env.owner, async () => capacity());
+  const { policy, reads } = realPolicy(env.owner, () => promiseFrom(() => capacity()));
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs } = harness();
   try {
@@ -77,10 +78,12 @@ test("a root closure the live reading disproves no longer refuses a spawn (incid
 test("a closure the reading confirms keeps refusing with the reading's reset and reason", async (t) => {
   const env = await setup(t);
   const resetAt = Date.now() + 2 * HOUR;
-  const { policy } = realPolicy(env.owner, async () => ({
-    observedAt: Date.now(),
-    windows: [{ label: "Opus 7d", percent: 100, qualifier: "used", eventAt: new Date(resetAt) }],
-  }));
+  const { policy } = realPolicy(env.owner, () =>
+    promiseFrom(() => ({
+      observedAt: Date.now(),
+      windows: [{ label: "Opus 7d", percent: 100, qualifier: "used", eventAt: new Date(resetAt) }],
+    })),
+  );
   const installed = installPolicyObject(policy, env.owner);
   const { manager } = harness();
   try {
@@ -112,7 +115,7 @@ test("a policy replaced during the reading changes nothing", async (t) => {
   try {
     policy.closeProvider("anthropic", "default", Date.now() + HOUR);
     const pending = manager.refreshProviderBlock("anthropic", env.owner);
-    const replacement = realPolicy(env.owner, async () => undefined).policy;
+    const replacement = realPolicy(env.owner, () => promiseFrom(() => undefined)).policy;
     replacement.closeProvider("anthropic", "default", Date.now() + HOUR);
     installPolicyObject(replacement, env.owner);
     release();
@@ -128,7 +131,7 @@ test("a policy replaced during the reading changes nothing", async (t) => {
 test("resume re-checks the closure before its synchronous gate", async (t) => {
   const env = await setup(t);
   const session = await env.childSession();
-  const { policy } = realPolicy(env.owner, async () => capacity());
+  const { policy } = realPolicy(env.owner, () => promiseFrom(() => capacity()));
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs, resumes, resumePrompts } = harness();
   try {
@@ -171,12 +174,14 @@ function assistantAt(timestamp: number): AgentSession["messages"][number] {
 test("a child whose last request started after the closure reopens it; an older one does not", async (t) => {
   const env = await setup(t);
   const session = await env.childSession();
-  const { policy, reads } = realPolicy(env.owner, async () => ({
-    observedAt: Date.now(),
-    windows: [
-      { label: "5h", percent: 100, qualifier: "used", eventAt: new Date(Date.now() + HOUR) },
-    ],
-  }));
+  const { policy, reads } = realPolicy(env.owner, () =>
+    promiseFrom(() => ({
+      observedAt: Date.now(),
+      windows: [
+        { label: "5h", percent: 100, qualifier: "used", eventAt: new Date(Date.now() + HOUR) },
+      ],
+    })),
+  );
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs } = harness();
   try {
@@ -203,7 +208,7 @@ test("a child whose last request started after the closure reopens it; an older 
 
 test("a nested spawn re-checks the closure under its parent's root owner", async (t) => {
   const env = await setup(t);
-  const { policy } = realPolicy(env.owner, async () => capacity());
+  const { policy } = realPolicy(env.owner, () => promiseFrom(() => capacity()));
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs } = harness();
   try {

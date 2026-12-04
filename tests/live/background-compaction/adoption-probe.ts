@@ -75,7 +75,7 @@ function restoreSubscribe(
 
 export function installAdoptionProbe(recorder: Recorder) {
   const signal = getBackgroundAdoptionSignal();
-  const originalSubscribe = signal.subscribe;
+  const originalSubscribe = signal.subscribe.bind(signal);
   const previousDescriptor = Object.getOwnPropertyDescriptor(signal, "subscribe");
   const releases: (() => void)[] = [];
   const notices: SignalNotice[] = [];
@@ -90,7 +90,7 @@ export function installAdoptionProbe(recorder: Recorder) {
     const release = originalSubscribe.call(signal, (notice, ctx) => {
       if (!current) throw new Error("Signal reached disposed adoption probe");
       recordConsumerInvocation(recorder, consumers, consumer, notice);
-      return listener(notice, ctx);
+      listener(notice, ctx);
     });
     releases.push(release);
     return release;

@@ -18,7 +18,7 @@ class RecordingSessionStore implements SessionStoreLike {
 
   get(sessionId: string): StoredSession | null {
     const entry = this.entry;
-    return entry && entry.sessionId === sessionId ? entry : null;
+    return entry?.sessionId === sessionId ? entry : null;
   }
 
   delete(sessionId: string): void {

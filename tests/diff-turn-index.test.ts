@@ -5,9 +5,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { CHECKPOINT_ENTRY, type FileCheckpoint } from "../profile/extensions/checkpoints/turns.ts";
+import { CHECKPOINT_ENTRY } from "../profile/extensions/checkpoints/turns.ts";
 import {
   chooseTurn,
   createTurnCheckpointProvider,
@@ -17,12 +16,20 @@ import {
 } from "../profile/extensions/diff/core/checkpoints.ts";
 import fileCheckpoints from "../profile/extensions/file-checkpoints.ts";
 import { createDiffStore } from "../profile/extensions/lib/changes/git/store.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { compile, num, obj, str } from "@earendil-works/pi-schema";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 
 const execFileAsync = promisify(execFile);
+
+const recordedCheckpointValidator = compile(
+  obj({ label: str(), turnIndex: num() }, { open: true }),
+);
 const TEMP = tmpdir();
 const ISOLATED = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
@@ -45,8 +52,6 @@ async function repository(t: { after(fn: () => Promise<void>): void }): Promise<
   return root;
 }
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-
 test("file-checkpoints records Pi's per-prompt turn index, so every checkpoint says 0", async (t) => {
   const root = await repository(t);
   const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
@@ -57,30 +62,23 @@ test("file-checkpoints records Pi's per-prompt turn index, so every checkpoint s
     if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
     else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
   });
-  const handlers = new Map<string, Handler[]>();
-  const recorded: FileCheckpoint[] = [];
-  const fakePi = {
-    on: (event: string, handler: Handler) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-    },
-    registerCommand: () => {},
-    appendEntry: (customType: string, data: FileCheckpoint) => {
+  const recorded: RuntimeValue[] = [];
+  const fixture = await loadFixtureExtension(fileCheckpoints, {
+    appendEntry: (customType, data) => {
       if (customType === CHECKPOINT_ENTRY) recorded.push(data);
     },
-  };
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  });
+  const ctx = makeExtensionContext({
     cwd: root,
     mode: "tui",
     hasUI: false,
-    ui: { notify: () => {} },
-    sessionManager: {
+    sessionManager: makeReadonlySessionManager({
       getSessionId: () => "turn-index-test",
-      getEntries: (): SessionEntry[] => [],
-    },
+      getEntries: () => [],
+    }),
   });
-  fileCheckpoints(reinterpretHostValue<ExtensionAPI>(fakePi));
   const fire = async (event: string, payload: RuntimeValue) => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    await fixture.emit(event, payload, ctx);
   };
   await fire("session_start", { reason: "startup" });
   for (const [prompt, file] of [
@@ -98,7 +96,10 @@ test("file-checkpoints records Pi's per-prompt turn index, so every checkpoint s
   }
   await fire("session_shutdown", { reason: "quit" });
   assert.deepEqual(
-    recorded.map((checkpoint) => [checkpoint.label, checkpoint.turnIndex]),
+    recorded.map((data) => {
+      const checkpoint = assertValid(recordedCheckpointValidator, data, "checkpoint entry");
+      return [checkpoint.label, checkpoint.turnIndex];
+    }),
     [
       ["first prompt", 0],
       ["second prompt", 0],
@@ -143,7 +144,9 @@ test("/diff source turn picks a middle turn although every checkpoint recorded t
     checkpoints: createTurnCheckpointProvider(() => turns),
     source: turnSource(middle.turn),
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   const state = store.getState();
   assert.equal(state.kind, "ready", state.kind === "error" ? state.message : state.kind);
@@ -212,7 +215,9 @@ test("each turn alone: its checkpoint against the next, and a prompt without one
       checkpoints: createTurnCheckpointProvider(() => turns),
       source,
     });
-    t.after(() => store.dispose());
+    t.after(() => {
+      store.dispose();
+    });
     await store.refreshNow();
     const state = store.getState();
     assert.equal(state.kind, "ready", state.kind === "error" ? state.message : state.kind);

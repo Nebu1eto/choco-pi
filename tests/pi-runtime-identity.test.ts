@@ -42,9 +42,13 @@ test("launcher probing uses a literal executable and never invokes a shell", asy
   const observation = await probeLauncherVersion({
     executable: "/tmp/fake managers/pi alias",
     timeoutMs: 25,
-    runCommand: async (executable, args, options) => {
+    runCommand: (executable, args, options) => {
       calls.push({ executable, args, timeoutMs: options.timeoutMs });
-      return { status: 0, stdout: "0.87.1\n", stderr: "startup banner was not sourced" };
+      return Promise.resolve({
+        status: 0,
+        stdout: "0.87.1\n",
+        stderr: "startup banner was not sourced",
+      });
     },
   });
   assert.deepEqual(calls, [
@@ -59,9 +63,9 @@ test("launcher probe preserves cancellation and timeout failures as launcher evi
   controller.abort();
   const observation = await probeLauncherVersion({
     signal: controller.signal,
-    runCommand: async (_executable, _args, options) => {
+    runCommand: (_executable, _args, options) => {
       assert.equal(options.signal?.aborted, true);
-      throw new Error("cancelled");
+      return Promise.reject(new Error("cancelled"));
     },
   });
   assert.equal(observation.version, undefined);
@@ -70,9 +74,9 @@ test("launcher probe preserves cancellation and timeout failures as launcher evi
 
 test("launcher probe defaults to CHOCO_PI_LAUNCHER, else the PATH pi", async () => {
   const executables: string[] = [];
-  const runCommand = async (executable: string) => {
+  const runCommand = (executable: string) => {
     executables.push(executable);
-    return { status: 0, stdout: "1.8.0\n", stderr: "" };
+    return Promise.resolve({ status: 0, stdout: "1.8.0\n", stderr: "" });
   };
   await probeLauncherVersion({
     runCommand,

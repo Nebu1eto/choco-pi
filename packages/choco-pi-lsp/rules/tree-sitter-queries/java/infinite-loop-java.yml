@@ -25,7 +25,7 @@ description: |
 
 query: |
   (while_statement
-    condition: (condition (true) @COND)
+    condition: (parenthesized_expression (true) @COND)
     body: (block) @BODY)
   (for_statement
     !condition

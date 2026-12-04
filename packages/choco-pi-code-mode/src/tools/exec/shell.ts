@@ -61,7 +61,10 @@ function shellEscape(value: string): string {
 
 function shouldSyncBashEnv(requestedShell: string | undefined, effectiveShell: string): boolean {
   return (
-    effectiveShell === CODEX_FALLBACK_SHELL && isFishShell(requestedShell || process.env["SHELL"]!)
+    effectiveShell === CODEX_FALLBACK_SHELL &&
+    isFishShell(
+      requestedShell === undefined || requestedShell === "" ? process.env.SHELL! : requestedShell,
+    )
   );
 }
 
@@ -84,7 +87,7 @@ export function resolveExecution(
   const shell = resolveShell(requestedShell);
   const env: NodeJS.ProcessEnv = { ...baseEnv, ...extraEnv };
   if (!shouldSyncBashEnv(requestedShell, shell)) return { shell, command, env };
-  env["SHELL"] = CODEX_FALLBACK_SHELL;
+  env.SHELL = CODEX_FALLBACK_SHELL;
   return { shell, command: buildSyncedBashCommand(command, env), env };
 }
 

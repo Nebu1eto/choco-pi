@@ -1,8 +1,15 @@
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { displayString } from "./display-string.ts";
 import { BUILTIN_TOOL_NAMES } from "./agent-types.ts";
-import type { AgentConfig, IsolationMode, MemoryScope, ThinkingLevel } from "./types.ts";
+import {
+  isThinkingLevel,
+  type AgentConfig,
+  type IsolationMode,
+  type MemoryScope,
+  type ThinkingLevel,
+} from "./types.ts";
 import { isNonNegativeFiniteNumber, isString } from "./value-guards.ts";
 
 const RESERVED_IN_TYPE = ":";
@@ -138,6 +145,55 @@ async function readAgentDir(dir: string): Promise<AgentFileRead[]> {
   );
 }
 
+function optionalFlag(value: FrontmatterValue | undefined): boolean | undefined {
+  return value == null ? undefined : value === true;
+}
+
+interface AgentFileFacts {
+  name: string;
+  fm: AgentFrontmatter;
+  body: string;
+  source: "project" | "global";
+  path: string;
+}
+
+function agentConfigFrom({ name, fm, body, source, path }: AgentFileFacts): AgentConfig {
+  const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+  return {
+    name,
+    displayName: str(fm.display_name),
+    color: str(fm.color),
+    description: str(fm.description) ?? name,
+    builtinToolNames,
+    extSelectors,
+    disallowedTools: csvListOptional(fm.disallowed_tools),
+    extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
+    excludeExtensions: csvListOptional(fm.exclude_extensions),
+    skills: inheritField(fm.skills ?? fm.inherit_skills),
+    model: str(fm.model) ?? str(fm.default_model),
+    thinking: parseThinkingLevel(fm.thinking) ?? parseThinkingLevel(fm.default_thinking),
+    modelLocked: fm.model_locked === true ? true : undefined,
+    maxTurns: nonNegativeInt(fm.max_turns),
+    persistSession: optionalFlag(fm.persist_session),
+    outputTranscript: fm.output_transcript == null ? undefined : fm.output_transcript !== false,
+    sessionDir: str(fm.session_dir),
+    allowedSubagents: parseAllowedSubagents(fm.allowed_subagents),
+    systemPrompt: body.trim(),
+    promptMode: fm.prompt_mode === "append" ? "append" : "replace",
+    inheritContext: optionalFlag(fm.inherit_context),
+    runInBackground: optionalFlag(fm.run_in_background),
+    isolated: optionalFlag(fm.isolated),
+    fastMode: optionalFlag(fm.fast_mode),
+    daybreak: optionalFlag(fm.daybreak),
+    memory: parseMemory(fm.memory),
+    isolation: parseIsolation(fm.isolation),
+    enabled: fm.enabled !== false,
+    internal: fm.internal === true,
+    source,
+    sourcePath: path,
+  };
+}
+
 function applyDir(
   files: AgentFileRead[],
   agents: Map<string, AgentConfig>,
@@ -165,47 +221,13 @@ function applyDir(
       );
       continue;
     }
-    const name = declared || filenameType;
+    const name = declared === undefined || declared === "" ? filenameType : declared;
 
     warnUnknownKeys(path, fm, warned);
     warnDeprecatedModelKeys(path, fm, warned);
     warnShadowed(name, path, parsed.text, agents, warned);
 
-    const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
-
-    const config: AgentConfig = {
-      name,
-      displayName: str(fm.display_name),
-      color: str(fm.color),
-      description: str(fm.description) ?? name,
-      builtinToolNames,
-      extSelectors,
-      disallowedTools: csvListOptional(fm.disallowed_tools),
-      extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
-      excludeExtensions: csvListOptional(fm.exclude_extensions),
-      skills: inheritField(fm.skills ?? fm.inherit_skills),
-      model: str(fm.model) ?? str(fm.default_model),
-      thinking: parseThinkingLevel(fm.thinking) ?? parseThinkingLevel(fm.default_thinking),
-      modelLocked: fm.model_locked === true ? true : undefined,
-      maxTurns: nonNegativeInt(fm.max_turns),
-      persistSession: fm.persist_session == null ? undefined : fm.persist_session === true,
-      outputTranscript: fm.output_transcript == null ? undefined : fm.output_transcript !== false,
-      sessionDir: str(fm.session_dir),
-      allowedSubagents: parseAllowedSubagents(fm.allowed_subagents),
-      systemPrompt: body.trim(),
-      promptMode: fm.prompt_mode === "append" ? "append" : "replace",
-      inheritContext: fm.inherit_context == null ? undefined : fm.inherit_context === true,
-      runInBackground: fm.run_in_background == null ? undefined : fm.run_in_background === true,
-      isolated: fm.isolated == null ? undefined : fm.isolated === true,
-      fastMode: fm.fast_mode == null ? undefined : fm.fast_mode === true,
-      daybreak: fm.daybreak == null ? undefined : fm.daybreak === true,
-      memory: parseMemory(fm.memory),
-      isolation: parseIsolation(fm.isolation),
-      enabled: fm.enabled !== false,
-      internal: fm.internal === true,
-      source,
-      sourcePath: path,
-    };
+    const config = agentConfigFrom({ name, fm, body, source, path });
     sourceTextOf.set(config, parsed.text);
     agents.set(name, config);
   }
@@ -296,24 +318,12 @@ function nonNegativeInt(val: FrontmatterValue | undefined): number | undefined {
 }
 
 function parseThinkingLevel(val: FrontmatterValue | undefined): ThinkingLevel | undefined {
-  if (
-    val === "off" ||
-    val === "minimal" ||
-    val === "low" ||
-    val === "medium" ||
-    val === "high" ||
-    val === "xhigh" ||
-    val === "max"
-  ) {
-    // SAFETY: Pi accepts the advertised "off" level at runtime although ThinkingLevel omits it.
-    return val as ThinkingLevel;
-  }
-  return undefined;
+  return isThinkingLevel(val) ? val : undefined;
 }
 
 function parseCsvField(val: FrontmatterValue | undefined): string[] | undefined {
   if (val === undefined || val === null) return undefined;
-  const s = String(val).trim();
+  const s = displayString(val).trim();
   if (!s || s === "none") return undefined;
   const items = s
     .split(",")

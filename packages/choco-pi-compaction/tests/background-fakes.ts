@@ -11,7 +11,6 @@ import {
 import type {
   Adoption,
   AdoptionConsumer,
-  AppendRecord,
   Backend,
   CandidateRecord,
   CapabilityVerdict,
@@ -24,6 +23,7 @@ import type {
   PreSnapshotParticipant,
   ProviderScope,
 } from "../src/background/contract.ts";
+import type { RuntimeValue } from "../src/guards.ts";
 
 export interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -60,7 +60,7 @@ export async function reopenedEntry(
     await rm(dir, { recursive: true, force: true });
   }
 }
-export async function persistedCustomEntry<T>(data: T): Promise<CustomEntry> {
+export async function persistedCustomEntry(data: RuntimeValue): Promise<CustomEntry> {
   const entry = await reopenedEntry((manager) =>
     manager.appendCustomEntry("choco-compaction-candidate", data),
   );
@@ -255,7 +255,7 @@ export class FakeParticipant implements PreSnapshotParticipant {
 }
 export interface FakeRecordSink {
   records: CandidateRecord[];
-  appendRecord: AppendRecord;
+  appendRecord: (record: CandidateRecord) => void;
 }
 export function fakeAppendRecordSink(): FakeRecordSink {
   const records: CandidateRecord[] = [];

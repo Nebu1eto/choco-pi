@@ -2,10 +2,12 @@ import fs from "node:fs/promises";
 import type { BigIntStats, Stats } from "node:fs";
 import path from "node:path";
 import { URL } from "node:url";
+import { isRuntimeArray, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   arr,
   bool,
   int,
+  map,
   nul,
   obj,
   opt,
@@ -99,6 +101,29 @@ export interface AppliedWorkspaceEdit {
   fileDetails: AppliedWorkspaceFileDetail[];
 }
 
+const AppliedWorkspaceEditSchema = obj({
+  descriptions: arr(str()),
+  files: arr(str()),
+  operationTotal: int(),
+  appliedOperationTotal: int(),
+  appliedOperationIndexes: arr(int()),
+  operationCounts: obj({ textEdits: int(), create: int(), rename: int(), delete: int() }),
+  fileDetails: arr(
+    obj({
+      filePath: str(),
+      range: opt(obj({ start: int(), end: int() })),
+      importsChanged: opt(bool()),
+    }),
+  ),
+});
+const isAppliedWorkspaceEdit = compile(AppliedWorkspaceEditSchema).check;
+
+export function partialAppliedWorkspaceEdit(cause: unknown): AppliedWorkspaceEdit | undefined {
+  if (!(cause instanceof Error) || !("appliedWorkspaceEdit" in cause)) return undefined;
+  const partial = cause.appliedWorkspaceEdit;
+  return isAppliedWorkspaceEdit(partial) ? partial : undefined;
+}
+
 export interface ApplyWorkspaceEditOptions {
   positionEncoding?: PositionEncoding;
   documentVersions?: ReadonlyMap<string, number>;
@@ -129,6 +154,11 @@ const TextDocumentEditSchema = obj(
   { open: true },
 );
 const isTextDocumentEdit = compile(TextDocumentEditSchema).check;
+const WorkspaceEditEnvelopeSchema = obj(
+  { changes: opt(map(arr(unknown()))), documentChanges: opt(arr(unknown())) },
+  { open: true },
+);
+export const isWorkspaceEditEnvelope = compile(WorkspaceEditEnvelopeSchema).check;
 const ResourceOptionsSchema = obj(
   {
     overwrite: opt(bool()),
@@ -172,22 +202,22 @@ function isTextEdit<T>(value: T): value is T & LSPTextEdit {
   return isWireTextEdit(value) && isRange(value.range);
 }
 
-function parseTextEdits<T>(value: T, context: string): LSPTextEdit[] {
-  if (!Array.isArray(value)) throw new Error(`${context}.edits must be an array`);
+function parseTextEdits(value: RuntimeValue, context: string): LSPTextEdit[] {
+  if (!isRuntimeArray(value)) throw new Error(`${context}.edits must be an array`);
   if (!value.every(isTextEdit)) throw new Error(`malformed text edit in ${context}`);
   return value;
 }
 
-function parseVersion<T>(value: T, context: string): number | null | undefined {
+function parseVersion(value: RuntimeValue, context: string): number | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
   if (!isNonNegativeInteger(value)) {
     throw new Error(`${context}.version must be a nonnegative integer or null`);
   }
-  return Number(value);
+  return value;
 }
 
-function parseResourceOptions<T>(value: T, kind: string): ResourceOptions | undefined {
+function parseResourceOptions(value: RuntimeValue, kind: string): ResourceOptions | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value)) throw new Error(`${kind}.options must be an object`);
   const allowed = new Set(
@@ -213,7 +243,7 @@ function parseResourceOptions<T>(value: T, kind: string): ResourceOptions | unde
   return value;
 }
 
-function parseTextDocumentEdit<T>(value: T, context: string): TextDocumentEdit | null {
+function parseTextDocumentEdit(value: RuntimeValue, context: string): TextDocumentEdit | null {
   if (!isTextDocumentEdit(value)) return null;
   const version = parseVersion(value.textDocument.version, `${context}.textDocument`);
   return {
@@ -391,6 +421,21 @@ export function applyTextEditsToString(
   return lines.join("\n");
 }
 
+function normalizeDocumentChange(
+  change: RuntimeValue,
+  index: number,
+  normalizedByOrigin: ReadonlyMap<string, LSPTextEdit[]>,
+): RuntimeValue {
+  const text = parseTextDocumentEdit(change, `documentChanges[${index}]`);
+  if (!text || !isTextDocumentEdit(change)) return change;
+  return {
+    ...change,
+    edits:
+      normalizedByOrigin.get(textEditOriginKey({ kind: "documentChanges", index, edits: [] })) ??
+      [],
+  };
+}
+
 export async function normalizeWorkspaceEditToUtf16(
   edit: { changes?: Record<string, unknown[]>; documentChanges?: unknown[] },
   positionEncoding: PositionEncoding,
@@ -417,22 +462,9 @@ export async function normalizeWorkspaceEditToUtf16(
     changes[uri] =
       normalizedByOrigin.get(textEditOriginKey({ kind: "changes", uri, edits: [] })) ?? [];
   }
-  const documentChanges: unknown[] = [];
-  for (const [index, change] of (edit.documentChanges ?? []).entries()) {
-    const text = parseTextDocumentEdit(change, `documentChanges[${index}]`);
-    if (!text) {
-      documentChanges.push(change);
-      continue;
-    }
-    // SAFETY: TextDocumentEditSchema verified that this JSON-RPC change is an object.
-    const original = change as object;
-    documentChanges.push({
-      ...original,
-      edits:
-        normalizedByOrigin.get(textEditOriginKey({ kind: "documentChanges", index, edits: [] })) ??
-        [],
-    });
-  }
+  const documentChanges = (edit.documentChanges ?? []).map((change, index) =>
+    normalizeDocumentChange(change, index, normalizedByOrigin),
+  );
   const normalized: NormalizedWorkspaceEdit = {};
   if (edit.changes !== undefined) normalized.changes = changes;
   if (edit.documentChanges !== undefined) normalized.documentChanges = documentChanges;
@@ -479,16 +511,46 @@ export interface MergeWorkspaceEditsResult {
   serverIds: string[];
 }
 
+interface MergeBucket {
+  uri: string;
+  edits: LSPTextEdit[];
+}
+
+interface MergeCounters {
+  droppedConflicts: number;
+  inputEditCount: number;
+}
+
+function mergeUriEdits(
+  bucket: MergeBucket,
+  uri: string,
+  edits: LSPTextEdit[],
+  seenExact: Set<string>,
+  counters: MergeCounters,
+): void {
+  const kept = bucket.edits;
+  for (const edit of edits) {
+    counters.inputEditCount += 1;
+    const exactKey = isEmptyRange(edit.range) ? undefined : textEditKey(uri, edit);
+    if (exactKey !== undefined && seenExact.has(exactKey)) continue;
+    if (kept.some((existing) => rangesOverlap(existing.range, edit.range))) {
+      counters.droppedConflicts += 1;
+      continue;
+    }
+    if (exactKey !== undefined) seenExact.add(exactKey);
+    kept.push(edit);
+  }
+}
+
 export function mergeWorkspaceTextEditsByPriority(
   entries: Array<{
     serverId: string;
     edit: { changes?: Record<string, unknown[]>; documentChanges?: unknown[] } | null | undefined;
   }>,
 ): MergeWorkspaceEditsResult {
-  const merged = new Map<string, { uri: string; edits: LSPTextEdit[] }>();
+  const merged = new Map<string, MergeBucket>();
   const seenExact = new Set<string>();
-  let droppedConflicts = 0;
-  let inputEditCount = 0;
+  const counters: MergeCounters = { droppedConflicts: 0, inputEditCount: 0 };
   const serverIds: string[] = [];
   for (const entry of entries) {
     serverIds.push(entry.serverId);
@@ -496,24 +558,18 @@ export function mergeWorkspaceTextEditsByPriority(
     for (const [uri, edits] of flattenWorkspaceTextEdits(entry.edit)) {
       const key = pathIndexKey(uri);
       const bucket = merged.get(key) ?? { uri, edits: [] };
-      const kept = bucket.edits;
-      for (const edit of edits) {
-        inputEditCount += 1;
-        const exactKey = isEmptyRange(edit.range) ? undefined : textEditKey(uri, edit);
-        if (exactKey !== undefined && seenExact.has(exactKey)) continue;
-        if (kept.some((existing) => rangesOverlap(existing.range, edit.range))) {
-          droppedConflicts += 1;
-          continue;
-        }
-        if (exactKey !== undefined) seenExact.add(exactKey);
-        kept.push(edit);
-      }
-      if (kept.length > 0) merged.set(key, bucket);
+      mergeUriEdits(bucket, uri, edits, seenExact, counters);
+      if (bucket.edits.length > 0) merged.set(key, bucket);
     }
   }
   const changes: Record<string, LSPTextEdit[]> = {};
   for (const { uri, edits } of merged.values()) changes[uri] = edits;
-  return { edit: { changes }, droppedConflicts, inputEditCount, serverIds };
+  return {
+    edit: { changes },
+    droppedConflicts: counters.droppedConflicts,
+    inputEditCount: counters.inputEditCount,
+    serverIds,
+  };
 }
 
 type TextEditOrigin =
@@ -540,7 +596,10 @@ function textEditOriginKey(origin: TextEditOrigin): string {
   return origin.kind === "changes" ? `changes:${origin.uri}` : `documentChanges:${origin.index}`;
 }
 
-function parseResource<T>(change: T): WorkspaceEditOp {
+type ResourceOp = CreateFileOp | RenameFileOp | DeleteFileOp;
+type TextEditOp = Extract<WorkspaceEditOp, { kind: "text" }>;
+
+function parseResource(change: RuntimeValue): ResourceOp {
   if (!isResourceOperation(change)) {
     throw new Error("malformed workspace resource operation");
   }
@@ -559,7 +618,156 @@ function parseResource<T>(change: T): WorkspaceEditOp {
   if (kind === "delete" && change.uri !== undefined) {
     return { kind, uri: change.uri, options: parseResourceOptions(change.options, kind) };
   }
-  throw new Error(`unsupported workspace resource operation: ${String(kind)}`);
+  throw new Error(`unsupported workspace resource operation: ${kind}`);
+}
+
+interface PendingTextEdit {
+  uri: string;
+  edits: LSPTextEdit[];
+  version?: number | null;
+  origins?: TextEditOrigin[];
+}
+
+interface WorkspaceEditPlan {
+  ops: WorkspaceEditOp[];
+  pending: Map<string, PendingTextEdit>;
+  descendants: Map<string, Set<string>>;
+  indexedAncestors: Map<string, string[]>;
+  seenResources: Set<string>;
+  pathKeys: Map<string, string>;
+  trackOrigins: boolean;
+}
+
+function planIndexKey(plan: WorkspaceEditPlan, uri: string): string {
+  const cached = plan.pathKeys.get(uri);
+  if (cached !== undefined) return cached;
+  const key = pathIndexKey(uri);
+  plan.pathKeys.set(uri, key);
+  return key;
+}
+
+function addPlanIndex(plan: WorkspaceEditPlan, key: string): void {
+  const ancestors: string[] = [];
+  let current = key;
+  while (true) {
+    const set = plan.descendants.get(current) ?? new Set<string>();
+    set.add(key);
+    plan.descendants.set(current, set);
+    ancestors.push(current);
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  plan.indexedAncestors.set(key, ancestors);
+}
+
+function removePlanIndex(plan: WorkspaceEditPlan, key: string): void {
+  for (const ancestor of plan.indexedAncestors.get(key) ?? []) {
+    plan.descendants.get(ancestor)?.delete(key);
+  }
+  plan.indexedAncestors.delete(key);
+}
+
+function numericVersion(version: number | null | undefined): number | undefined {
+  return version === null ? undefined : version;
+}
+
+function mergeIntoPending(
+  existing: PendingTextEdit,
+  uri: string,
+  edits: LSPTextEdit[],
+  version: number | null | undefined,
+  origin: TextEditOrigin | undefined,
+): void {
+  const existingNumeric = numericVersion(existing.version);
+  const incomingNumeric = numericVersion(version);
+  if (
+    existingNumeric !== undefined &&
+    incomingNumeric !== undefined &&
+    existingNumeric !== incomingNumeric
+  ) {
+    throw new Error(`conflicting text document versions for ${uri}`);
+  }
+  existing.edits.push(...edits);
+  if (origin) (existing.origins ??= []).push(origin);
+  if (existingNumeric === undefined && incomingNumeric !== undefined) existing.version = version;
+}
+
+function queueTextEdits(
+  plan: WorkspaceEditPlan,
+  uri: string,
+  edits: LSPTextEdit[],
+  version: number | null | undefined,
+  origin: TextEditOrigin | undefined,
+): void {
+  const key = planIndexKey(plan, uri);
+  const existing = plan.pending.get(key);
+  if (existing) {
+    mergeIntoPending(existing, uri, edits, version, origin);
+    return;
+  }
+  plan.pending.set(
+    key,
+    origin
+      ? { uri, edits: [...edits], version, origins: [origin] }
+      : { uri, edits: [...edits], version },
+  );
+  addPlanIndex(plan, key);
+}
+
+function flushPlannedUri(plan: WorkspaceEditPlan, uri: string): void {
+  const key = planIndexKey(plan, uri);
+  const item = plan.pending.get(key);
+  if (!item) return;
+  plan.pending.delete(key);
+  removePlanIndex(plan, key);
+  plan.ops.push({ kind: "text", ...item });
+}
+
+function flushPlannedSubtree(plan: WorkspaceEditPlan, uri: string): void {
+  for (const candidate of plan.descendants.get(planIndexKey(plan, uri)) ?? []) {
+    const item = plan.pending.get(candidate);
+    if (item) flushPlannedUri(plan, item.uri);
+  }
+}
+
+function resourcePlanKey(plan: WorkspaceEditPlan, resource: ResourceOp): string {
+  if (resource.kind === "rename") {
+    return `rename:${planIndexKey(plan, resource.oldUri)}:${planIndexKey(plan, resource.newUri)}`;
+  }
+  return `${resource.kind}:${planIndexKey(plan, resource.uri)}`;
+}
+
+function flushBeforeResource(plan: WorkspaceEditPlan, resource: ResourceOp): void {
+  if (resource.kind === "create") {
+    flushPlannedUri(plan, resource.uri);
+    return;
+  }
+  if (resource.kind === "rename") {
+    flushPlannedSubtree(plan, resource.oldUri);
+    flushPlannedSubtree(plan, resource.newUri);
+    return;
+  }
+  flushPlannedSubtree(plan, resource.uri);
+}
+
+function planDocumentChange(plan: WorkspaceEditPlan, change: RuntimeValue, index: number): void {
+  const text = parseTextDocumentEdit(change, `documentChanges[${index}]`);
+  if (text) {
+    const origin: TextEditOrigin | undefined = plan.trackOrigins
+      ? { kind: "documentChanges", index, edits: text.edits }
+      : undefined;
+    queueTextEdits(plan, text.textDocument.uri, text.edits, text.textDocument.version, origin);
+    return;
+  }
+  const resource = parseResource(change);
+  const resourceKey = resourcePlanKey(plan, resource);
+  if (plan.seenResources.has(resourceKey)) {
+    throw new Error(`duplicate workspace resource operation: ${resourceKey}`);
+  }
+  plan.seenResources.add(resourceKey);
+  flushBeforeResource(plan, resource);
+  plan.ops.push(resource);
 }
 
 function planWorkspaceEdit(
@@ -567,144 +775,27 @@ function planWorkspaceEdit(
   trackOrigins = false,
 ): WorkspaceEditOp[] {
   parseWorkspaceEdit(edit);
-  const ops: WorkspaceEditOp[] = [];
-  const pending = new Map<
-    string,
-    {
-      uri: string;
-      edits: LSPTextEdit[];
-      version?: number | null;
-      origins?: TextEditOrigin[];
-    }
-  >();
-  const descendants = new Map<string, Set<string>>();
-  const indexedAncestors = new Map<string, string[]>();
-  const seenResources = new Set<string>();
-  const pathKeys = new Map<string, string>();
-  const indexKey = (uri: string): string => {
-    const cached = pathKeys.get(uri);
-    if (cached !== undefined) return cached;
-    const key = pathIndexKey(uri);
-    pathKeys.set(uri, key);
-    return key;
-  };
-  const addIndex = (key: string): void => {
-    const ancestors: string[] = [];
-    let current = key;
-    while (true) {
-      const set = descendants.get(current) ?? new Set<string>();
-      set.add(key);
-      descendants.set(current, set);
-      ancestors.push(current);
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-    indexedAncestors.set(key, ancestors);
-  };
-  const removeIndex = (key: string): void => {
-    for (const ancestor of indexedAncestors.get(key) ?? []) descendants.get(ancestor)?.delete(key);
-    indexedAncestors.delete(key);
-  };
-  const queue = (
-    uri: string,
-    edits: LSPTextEdit[],
-    version: number | null | undefined,
-    origin?: TextEditOrigin,
-  ): void => {
-    const key = indexKey(uri);
-    const existing = pending.get(key);
-    if (existing) {
-      const existingNumeric = existing.version === null ? undefined : existing.version;
-      const incomingNumeric = version === null ? undefined : version;
-      if (
-        existingNumeric !== undefined &&
-        incomingNumeric !== undefined &&
-        existingNumeric !== incomingNumeric
-      ) {
-        throw new Error(`conflicting text document versions for ${uri}`);
-      }
-      existing.edits.push(...edits);
-      if (origin) (existing.origins ??= []).push(origin);
-      if (existingNumeric === undefined && incomingNumeric !== undefined)
-        existing.version = version;
-      return;
-    }
-    if (origin) {
-      pending.set(key, { uri, edits: [...edits], version, origins: [origin] });
-    } else {
-      pending.set(key, { uri, edits: [...edits], version });
-    }
-    addIndex(key);
-  };
-  const flushUri = (uri: string): void => {
-    const key = indexKey(uri);
-    const item = pending.get(key);
-    if (!item) return;
-    pending.delete(key);
-    removeIndex(key);
-    if (item.origins) {
-      ops.push({
-        kind: "text",
-        uri: item.uri,
-        edits: item.edits,
-        version: item.version,
-        origins: item.origins,
-      });
-    } else {
-      ops.push({ kind: "text", uri: item.uri, edits: item.edits, version: item.version });
-    }
-  };
-  const flushSubtree = (uri: string): void => {
-    const key = indexKey(uri);
-    for (const candidate of descendants.get(key) ?? []) {
-      const item = pending.get(candidate);
-      if (item) flushUri(item.uri);
-    }
+  const plan: WorkspaceEditPlan = {
+    ops: [],
+    pending: new Map(),
+    descendants: new Map(),
+    indexedAncestors: new Map(),
+    seenResources: new Set(),
+    pathKeys: new Map(),
+    trackOrigins,
   };
   for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
     const parsed = parseTextEdits(edits, `changes[${uri}]`);
-    queue(
-      uri,
-      parsed,
-      undefined,
-      trackOrigins ? { kind: "changes", uri, edits: parsed } : undefined,
-    );
+    const origin: TextEditOrigin | undefined = trackOrigins
+      ? { kind: "changes", uri, edits: parsed }
+      : undefined;
+    queueTextEdits(plan, uri, parsed, undefined, origin);
   }
   for (const [index, change] of (edit.documentChanges ?? []).entries()) {
-    const text = parseTextDocumentEdit(change, `documentChanges[${index}]`);
-    if (text) {
-      queue(
-        text.textDocument.uri,
-        text.edits,
-        text.textDocument.version,
-        trackOrigins
-          ? {
-              kind: "documentChanges",
-              index,
-              edits: text.edits,
-            }
-          : undefined,
-      );
-      continue;
-    }
-    const resource = parseResource(change);
-    const resourceKey =
-      resource.kind === "rename"
-        ? `rename:${indexKey(resource.oldUri)}:${indexKey(resource.newUri)}`
-        : `${resource.kind}:${indexKey(resource.uri)}`;
-    if (seenResources.has(resourceKey))
-      throw new Error(`duplicate workspace resource operation: ${resourceKey}`);
-    seenResources.add(resourceKey);
-    if (resource.kind === "create") flushUri(resource.uri);
-    else if (resource.kind === "rename") {
-      flushSubtree(resource.oldUri);
-      flushSubtree(resource.newUri);
-    } else flushSubtree(resource.uri);
-    ops.push(resource);
+    planDocumentChange(plan, change, index);
   }
-  for (const item of pending.values()) flushUri(item.uri);
-  return ops;
+  for (const item of plan.pending.values()) flushPlannedUri(plan, item.uri);
+  return plan.ops;
 }
 
 export function __planWorkspaceEditForTest(edit: {
@@ -852,178 +943,398 @@ export async function validateWorkspaceEdit(
   await preflightWorkspaceEdit(planned, cwd, {});
 }
 
+interface VirtualMove {
+  from: string;
+  to: string;
+  directory: boolean;
+}
+
+interface VirtualWorkspace {
+  files: Map<string, VirtualFile>;
+  overrides: Map<string, VirtualFile>;
+  moves: VirtualMove[];
+  tombstones: Array<{ path: string; directory: boolean }>;
+}
+
+function resolveVirtualPath(vfs: VirtualWorkspace, filePath: string): string | undefined {
+  let resolved = filePath;
+  for (let index = vfs.moves.length - 1; index >= 0; index--) {
+    const move = vfs.moves[index];
+    if (isUnderDir(resolved, move.to) && (move.directory || pathsEqual(resolved, move.to))) {
+      const suffix = path.relative(move.to, resolved);
+      resolved = suffix ? path.join(move.from, suffix) : move.from;
+      continue;
+    }
+    if (isUnderDir(resolved, move.from) && (move.directory || pathsEqual(resolved, move.from))) {
+      return undefined;
+    }
+  }
+  return resolved;
+}
+
+function isTombstoned(vfs: VirtualWorkspace, filePath: string): boolean {
+  return vfs.tombstones.some(
+    (tombstone) =>
+      pathsEqual(filePath, tombstone.path) ||
+      (tombstone.directory && isUnderDir(filePath, tombstone.path)),
+  );
+}
+
+function clearTombstonesUnder(vfs: VirtualWorkspace, filePath: string): void {
+  for (let index = vfs.tombstones.length - 1; index >= 0; index--) {
+    const tombstone = vfs.tombstones[index];
+    if (pathsEqual(tombstone.path, filePath) || isUnderDir(tombstone.path, filePath)) {
+      vfs.tombstones.splice(index, 1);
+    }
+  }
+}
+
+async function virtualStateFor(vfs: VirtualWorkspace, filePath: string): Promise<VirtualFile> {
+  if (isTombstoned(vfs, filePath)) return { exists: false, directory: false };
+  const physicalPath = resolveVirtualPath(vfs, filePath);
+  if (!physicalPath) {
+    return vfs.overrides.get(normalizeMapKey(filePath)) ?? { exists: false, directory: false };
+  }
+  const key = normalizeMapKey(physicalPath);
+  const known = vfs.files.get(key);
+  if (known) return known;
+  const stat = await lstatOrMissing(physicalPath);
+  const value = { exists: Boolean(stat), directory: stat?.isDirectory() ?? false };
+  vfs.files.set(key, value);
+  return value;
+}
+
+async function virtualContentFor(
+  vfs: VirtualWorkspace,
+  filePath: string,
+  state: VirtualFile,
+): Promise<string> {
+  if (!state.exists || state.directory) {
+    throw new Error(`text edit target is not a file: ${filePath}`);
+  }
+  if (state.content !== undefined) return state.content;
+  const physicalPath = resolveVirtualPath(vfs, filePath);
+  if (!physicalPath) throw new Error(`text edit target does not exist: ${filePath}`);
+  const content = await fs.readFile(physicalPath, "utf-8");
+  state.content = content;
+  return content;
+}
+
+interface PreflightResult {
+  text: Map<WorkspaceEditOp, LSPTextEdit[]>;
+  textByOrigin: Map<string, LSPTextEdit[]>;
+  ignored: Set<WorkspaceEditOp>;
+}
+
+interface PreflightContext extends PreflightResult {
+  confine: (uri: string) => Promise<string>;
+  vfs: VirtualWorkspace;
+  options: ApplyWorkspaceEditOptions;
+}
+
+function assertCurrentDocumentVersion(
+  version: number | null | undefined,
+  filePath: string,
+  options: ApplyWorkspaceEditOptions,
+): void {
+  if (version === undefined || version === null) return;
+  const current = options.documentVersions?.get(normalizeMapKey(filePath));
+  if (current === undefined || current !== version) {
+    throw new Error(
+      `stale text document version for ${filePath}: expected ${version}, current ${current ?? "unknown"}`,
+    );
+  }
+}
+
+async function preflightTextOp(ctx: PreflightContext, op: TextEditOp): Promise<void> {
+  const filePath = await ctx.confine(op.uri);
+  const state = await virtualStateFor(ctx.vfs, filePath);
+  assertCurrentDocumentVersion(op.version, filePath, ctx.options);
+  const content = await virtualContentFor(ctx.vfs, filePath, state);
+  const encoding = ctx.options.positionEncoding ?? "utf-16";
+  const normalized = normalizeTextEditsForContent(content, op.edits, encoding);
+  ctx.text.set(op, normalized);
+  for (const origin of op.origins ?? []) {
+    ctx.textByOrigin.set(
+      textEditOriginKey(origin),
+      normalizeTextEditsForContent(content, origin.edits, encoding),
+    );
+  }
+  state.content = applyTextEditsToString(content, normalized);
+}
+
+async function preflightCreateOp(ctx: PreflightContext, op: CreateFileOp): Promise<void> {
+  const filePath = await ctx.confine(op.uri);
+  const state = await virtualStateFor(ctx.vfs, filePath);
+  await assertParentIsUsable(filePath, (candidate) => virtualStateFor(ctx.vfs, candidate));
+  if (state.exists) {
+    if (op.options?.ignoreIfExists) {
+      ctx.ignored.add(op);
+      return;
+    }
+    if (!op.options?.overwrite || state.directory) {
+      throw new Error(`create target already exists: ${filePath}`);
+    }
+    state.content = "";
+    return;
+  }
+  clearTombstonesUnder(ctx.vfs, filePath);
+  state.exists = true;
+  state.directory = false;
+  state.content = "";
+  const physicalPath = resolveVirtualPath(ctx.vfs, filePath);
+  if (physicalPath) ctx.vfs.files.set(normalizeMapKey(physicalPath), state);
+  else ctx.vfs.overrides.set(normalizeMapKey(filePath), state);
+}
+
+function sameResolvedDiskPath(oldDisk: string, newDisk: string): boolean {
+  return path.resolve(oldDisk).replace(/\\/g, "/") === path.resolve(newDisk).replace(/\\/g, "/");
+}
+
+async function renameDestinationAccepted(
+  ctx: PreflightContext,
+  op: RenameFileOp,
+  endpoints: { source: VirtualFile; destination: VirtualFile; oldDisk: string; newDisk: string },
+  newPath: string,
+): Promise<boolean> {
+  const { source, destination, oldDisk, newDisk } = endpoints;
+  if (!destination.exists) return true;
+  if (destination === source || (await isSameFsEntry(oldDisk, newDisk))) return true;
+  if (op.options?.ignoreIfExists) {
+    ctx.ignored.add(op);
+    return false;
+  }
+  if (!op.options?.overwrite) throw new Error(`rename destination already exists: ${newPath}`);
+  return true;
+}
+
+function recordVirtualRename(
+  vfs: VirtualWorkspace,
+  move: VirtualMove,
+  source: VirtualFile,
+  sourceFromOverride: boolean,
+): void {
+  if (!sourceFromOverride) {
+    vfs.moves.push(move);
+    return;
+  }
+  vfs.overrides.delete(normalizeMapKey(move.from));
+  const destinationPhysicalPath = resolveVirtualPath(vfs, move.to);
+  if (destinationPhysicalPath) vfs.files.set(normalizeMapKey(destinationPhysicalPath), source);
+  else vfs.overrides.set(normalizeMapKey(move.to), source);
+}
+
+async function preflightRenameOp(ctx: PreflightContext, op: RenameFileOp): Promise<void> {
+  const oldPath = await ctx.confine(op.oldUri);
+  const newPath = await ctx.confine(op.newUri);
+  const oldDisk = uriToDiskPath(op.oldUri);
+  const newDisk = uriToDiskPath(op.newUri);
+  if (sameResolvedDiskPath(oldDisk, newDisk)) {
+    throw new Error("rename source and destination must differ");
+  }
+  const source = await virtualStateFor(ctx.vfs, oldPath);
+  if (!source.exists) throw new Error(`rename source does not exist: ${oldPath}`);
+  const sourceFromOverride = resolveVirtualPath(ctx.vfs, oldPath) === undefined;
+  await assertParentIsUsable(newPath, (candidate) => virtualStateFor(ctx.vfs, candidate));
+  const destination = await virtualStateFor(ctx.vfs, newPath);
+  const endpoints = { source, destination, oldDisk, newDisk };
+  if (!(await renameDestinationAccepted(ctx, op, endpoints, newPath))) return;
+  clearTombstonesUnder(ctx.vfs, newPath);
+  if (!source.directory) await virtualContentFor(ctx.vfs, oldPath, source);
+  const move = { from: oldPath, to: newPath, directory: source.directory };
+  recordVirtualRename(ctx.vfs, move, source, sourceFromOverride);
+}
+
+async function preflightDeleteOp(ctx: PreflightContext, op: DeleteFileOp): Promise<void> {
+  const filePath = await ctx.confine(op.uri);
+  const state = await virtualStateFor(ctx.vfs, filePath);
+  if (!state.exists) {
+    if (!op.options?.ignoreIfNotExists) {
+      throw new Error(`delete target does not exist: ${filePath}`);
+    }
+    ctx.ignored.add(op);
+    return;
+  }
+  if (state.directory && !op.options?.recursive) {
+    throw new Error(`delete directory requires recursive: ${filePath}`);
+  }
+  state.exists = false;
+  state.content = undefined;
+  ctx.vfs.tombstones.push({ path: filePath, directory: state.directory });
+}
+
+function preflightOperation(ctx: PreflightContext, op: WorkspaceEditOp): Promise<void> {
+  if (op.kind === "text") return preflightTextOp(ctx, op);
+  if (op.kind === "create") return preflightCreateOp(ctx, op);
+  if (op.kind === "rename") return preflightRenameOp(ctx, op);
+  return preflightDeleteOp(ctx, op);
+}
+
 async function preflightWorkspaceEdit(
   planned: WorkspaceEditOp[],
   cwd: string,
   options: ApplyWorkspaceEditOptions,
-): Promise<{
-  text: Map<WorkspaceEditOp, LSPTextEdit[]>;
-  textByOrigin: Map<string, LSPTextEdit[]>;
-  ignored: Set<WorkspaceEditOp>;
-}> {
-  const confine = await createWorkspaceUriConfiner(cwd);
-  const virtual = new Map<string, VirtualFile>();
-  const virtualOverrides = new Map<string, VirtualFile>();
-  const virtualMoves: Array<{
-    from: string;
-    to: string;
-    directory: boolean;
-  }> = [];
-  const virtualTombstones: Array<{ path: string; directory: boolean }> = [];
-  const text = new Map<WorkspaceEditOp, LSPTextEdit[]>();
-  const textByOrigin = new Map<string, LSPTextEdit[]>();
-  const ignored = new Set<WorkspaceEditOp>();
-  const resolveVirtualPath = (filePath: string): string | undefined => {
-    let resolved = filePath;
-    for (let index = virtualMoves.length - 1; index >= 0; index--) {
-      const move = virtualMoves[index];
-      if (isUnderDir(resolved, move.to) && (move.directory || pathsEqual(resolved, move.to))) {
-        const suffix = path.relative(move.to, resolved);
-        resolved = suffix ? path.join(move.from, suffix) : move.from;
-        continue;
-      }
-      if (isUnderDir(resolved, move.from) && (move.directory || pathsEqual(resolved, move.from))) {
-        return undefined;
-      }
-    }
-    return resolved;
+): Promise<PreflightResult> {
+  const ctx: PreflightContext = {
+    confine: await createWorkspaceUriConfiner(cwd),
+    vfs: { files: new Map(), overrides: new Map(), moves: [], tombstones: [] },
+    options,
+    text: new Map(),
+    textByOrigin: new Map(),
+    ignored: new Set(),
   };
-  const isTombstoned = (filePath: string): boolean =>
-    virtualTombstones.some(
-      (tombstone) =>
-        pathsEqual(filePath, tombstone.path) ||
-        (tombstone.directory && isUnderDir(filePath, tombstone.path)),
-    );
-  const clearTombstonesUnder = (filePath: string): void => {
-    for (let index = virtualTombstones.length - 1; index >= 0; index--) {
-      const tombstone = virtualTombstones[index];
-      if (pathsEqual(tombstone.path, filePath) || isUnderDir(tombstone.path, filePath)) {
-        virtualTombstones.splice(index, 1);
-      }
-    }
-  };
-  const stateFor = async (filePath: string): Promise<VirtualFile> => {
-    if (isTombstoned(filePath)) return { exists: false, directory: false };
-    const physicalPath = resolveVirtualPath(filePath);
-    if (!physicalPath) {
-      return virtualOverrides.get(normalizeMapKey(filePath)) ?? { exists: false, directory: false };
-    }
-    const key = normalizeMapKey(physicalPath);
-    const known = virtual.get(key);
-    if (known) return known;
-    const stat = await lstatOrMissing(physicalPath);
-    const value = { exists: Boolean(stat), directory: stat?.isDirectory() ?? false };
-    virtual.set(key, value);
-    return value;
-  };
-  const contentFor = async (filePath: string, state: VirtualFile): Promise<string> => {
-    if (!state.exists || state.directory)
-      throw new Error(`text edit target is not a file: ${filePath}`);
-    if (state.content !== undefined) return state.content;
-    const physicalPath = resolveVirtualPath(filePath);
-    if (!physicalPath) throw new Error(`text edit target does not exist: ${filePath}`);
-    const content = await fs.readFile(physicalPath, "utf-8");
-    state.content = content;
-    return content;
-  };
-  for (const op of planned) {
-    if (op.kind === "text") {
-      const filePath = await confine(op.uri);
-      const state = await stateFor(filePath);
-      if (op.version !== undefined && op.version !== null) {
-        const current = options.documentVersions?.get(normalizeMapKey(filePath));
-        if (current === undefined || current !== op.version)
-          throw new Error(
-            `stale text document version for ${filePath}: expected ${op.version}, current ${current ?? "unknown"}`,
-          );
-      }
-      const content = await contentFor(filePath, state);
-      const encoding = options.positionEncoding ?? "utf-16";
-      const normalized = normalizeTextEditsForContent(content, op.edits, encoding);
-      text.set(op, normalized);
+  for (const op of planned) await preflightOperation(ctx, op);
+  return { text: ctx.text, textByOrigin: ctx.textByOrigin, ignored: ctx.ignored };
+}
 
-      for (const origin of op.origins ?? []) {
-        textByOrigin.set(
-          textEditOriginKey(origin),
-          normalizeTextEditsForContent(content, origin.edits, encoding),
-        );
-      }
-      state.content = applyTextEditsToString(content, normalized);
-      continue;
-    }
-    if (op.kind === "create") {
-      const filePath = await confine(op.uri);
-      const state = await stateFor(filePath);
-      await assertParentIsUsable(filePath, stateFor);
-      if (state.exists) {
-        if (op.options?.ignoreIfExists) {
-          ignored.add(op);
-          continue;
-        }
-        if (!op.options?.overwrite || state.directory)
-          throw new Error(`create target already exists: ${filePath}`);
-        state.content = "";
-      } else {
-        clearTombstonesUnder(filePath);
-        state.exists = true;
-        state.directory = false;
-        state.content = "";
-        const physicalPath = resolveVirtualPath(filePath);
-        if (physicalPath) virtual.set(normalizeMapKey(physicalPath), state);
-        else virtualOverrides.set(normalizeMapKey(filePath), state);
-      }
-      continue;
-    }
-    if (op.kind === "rename") {
-      const oldPath = await confine(op.oldUri);
-      const newPath = await confine(op.newUri);
-      const oldDisk = uriToDiskPath(op.oldUri);
-      const newDisk = uriToDiskPath(op.newUri);
-      if (path.resolve(oldDisk).replace(/\\/g, "/") === path.resolve(newDisk).replace(/\\/g, "/")) {
-        throw new Error("rename source and destination must differ");
-      }
-      const source = await stateFor(oldPath);
-      if (!source.exists) throw new Error(`rename source does not exist: ${oldPath}`);
-      const sourceFromOverride = resolveVirtualPath(oldPath) === undefined;
-      await assertParentIsUsable(newPath, stateFor);
-      const destination = await stateFor(newPath);
-      if (destination.exists) {
-        const aliasesSource = destination === source || (await isSameFsEntry(oldDisk, newDisk));
-        if (!aliasesSource) {
-          if (op.options?.ignoreIfExists) {
-            ignored.add(op);
-            continue;
-          }
-          if (!op.options?.overwrite)
-            throw new Error(`rename destination already exists: ${newPath}`);
-        }
-      }
-      clearTombstonesUnder(newPath);
-      if (!source.directory) await contentFor(oldPath, source);
-      if (sourceFromOverride) {
-        virtualOverrides.delete(normalizeMapKey(oldPath));
-        const destinationPhysicalPath = resolveVirtualPath(newPath);
-        if (destinationPhysicalPath) virtual.set(normalizeMapKey(destinationPhysicalPath), source);
-        else virtualOverrides.set(normalizeMapKey(newPath), source);
-      } else {
-        virtualMoves.push({ from: oldPath, to: newPath, directory: source.directory });
-      }
-      continue;
-    }
-    const filePath = await confine(op.uri);
-    const state = await stateFor(filePath);
-    if (!state.exists) {
-      if (op.options?.ignoreIfNotExists) ignored.add(op);
-      else throw new Error(`delete target does not exist: ${filePath}`);
-    } else {
-      if (state.directory && !op.options?.recursive)
-        throw new Error(`delete directory requires recursive: ${filePath}`);
-      state.exists = false;
-      state.content = undefined;
-      virtualTombstones.push({ path: filePath, directory: state.directory });
+interface ApplyProgress {
+  cwd: string;
+  descriptions: string[];
+  touchedFiles: Set<string>;
+  fileDetails: AppliedWorkspaceFileDetail[];
+  appliedOperationIndexes: number[];
+  appliedOperationTotal: number;
+  operationIndex: number;
+  operationTotal: number;
+  operationCounts: AppliedWorkspaceEdit["operationCounts"];
+  prepared: PreflightResult | undefined;
+}
+
+function operationSize(progress: ApplyProgress, op: WorkspaceEditOp): number {
+  return op.kind === "text" ? (progress.prepared?.text.get(op)?.length ?? 0) : 1;
+}
+
+function markApplied(progress: ApplyProgress, op: WorkspaceEditOp): void {
+  const count = operationSize(progress, op);
+  for (let index = 0; index < count; index++) {
+    if (progress.appliedOperationIndexes.length < 100) {
+      progress.appliedOperationIndexes.push(progress.operationIndex + index);
     }
   }
-  return { text, textByOrigin, ignored };
+  progress.appliedOperationTotal += count;
+  progress.operationIndex += count;
+}
+
+function skipOperation(progress: ApplyProgress, op: WorkspaceEditOp): void {
+  progress.operationIndex += operationSize(progress, op);
+}
+
+function progressResult(progress: ApplyProgress): AppliedWorkspaceEdit {
+  return {
+    descriptions: progress.descriptions,
+    files: [...progress.touchedFiles],
+    operationTotal: progress.operationTotal,
+    appliedOperationTotal: progress.appliedOperationTotal,
+    appliedOperationIndexes: progress.appliedOperationIndexes,
+    operationCounts: progress.operationCounts,
+    fileDetails: progress.fileDetails,
+  };
+}
+
+function countPlannedOperations(progress: ApplyProgress, planned: WorkspaceEditOp[]): void {
+  for (const op of planned) {
+    const size = operationSize(progress, op);
+    if (op.kind === "text") progress.operationCounts.textEdits += size;
+    else progress.operationCounts[op.kind]++;
+    progress.operationTotal += size;
+  }
+}
+
+async function applyTextOp(progress: ApplyProgress, op: TextEditOp): Promise<void> {
+  const filePath = uriToPath(op.uri);
+  const diskPath = uriToDiskPath(op.uri);
+  const edits = progress.prepared?.text.get(op) ?? [];
+  if (edits.length === 0) {
+    skipOperation(progress, op);
+    return;
+  }
+  const content = await fs.readFile(diskPath, "utf-8");
+  const updated = applyTextEditsToString(content, edits, "utf-16");
+  await fs.writeFile(diskPath, updated, "utf-8");
+  const start = Math.min(...edits.map((item) => item.range.start.line + 1));
+  const end = Math.max(...edits.map((item) => item.range.end.line + 1));
+  progress.touchedFiles.add(filePath);
+  progress.fileDetails.push({
+    filePath,
+    range: { start, end },
+    importsChanged: importsSignature(content) !== importsSignature(updated),
+  });
+  markApplied(progress, op);
+  progress.descriptions.push(
+    `Applied ${edits.length} edit(s) to ${relativeToCwd(filePath, progress.cwd)}`,
+  );
+}
+
+async function applyCreateOp(progress: ApplyProgress, op: CreateFileOp): Promise<void> {
+  const filePath = uriToPath(op.uri);
+  const diskPath = uriToDiskPath(op.uri);
+  await fs.mkdir(path.dirname(diskPath), { recursive: true });
+  if (op.options?.overwrite) await fs.writeFile(diskPath, "", "utf-8");
+  else await fs.writeFile(diskPath, "", { flag: "wx" });
+  progress.touchedFiles.add(filePath);
+  progress.fileDetails.push({ filePath, range: { start: 1, end: 1 }, importsChanged: false });
+  markApplied(progress, op);
+  progress.descriptions.push(`Created ${relativeToCwd(filePath, progress.cwd)}`);
+}
+
+async function applyRenameOp(progress: ApplyProgress, op: RenameFileOp): Promise<void> {
+  const oldPath = uriToPath(op.oldUri);
+  const newPath = uriToPath(op.newUri);
+  const newDisk = uriToDiskPath(op.newUri);
+  await fs.mkdir(path.dirname(newDisk), { recursive: true });
+  if (op.options?.overwrite) await fs.rm(newDisk, { recursive: true, force: true });
+  await fs.rename(uriToDiskPath(op.oldUri), newDisk);
+  progress.touchedFiles.add(oldPath);
+  progress.touchedFiles.add(newPath);
+  progress.fileDetails.push(
+    { filePath: oldPath, range: { start: 1, end: 1 }, importsChanged: true },
+    { filePath: newPath, range: { start: 1, end: 1 }, importsChanged: true },
+  );
+  markApplied(progress, op);
+  const { cwd } = progress;
+  progress.descriptions.push(
+    `Renamed ${relativeToCwd(oldPath, cwd)} → ${relativeToCwd(newPath, cwd)}`,
+  );
+}
+
+async function applyDeleteOp(progress: ApplyProgress, op: DeleteFileOp): Promise<void> {
+  const filePath = uriToPath(op.uri);
+  await fs.rm(uriToDiskPath(op.uri), { recursive: op.options?.recursive === true, force: false });
+  progress.touchedFiles.add(filePath);
+  progress.fileDetails.push({ filePath, range: { start: 1, end: 1 }, importsChanged: true });
+  markApplied(progress, op);
+  progress.descriptions.push(`Deleted ${relativeToCwd(filePath, progress.cwd)}`);
+}
+
+function applyPlannedOperation(progress: ApplyProgress, op: WorkspaceEditOp): Promise<void> {
+  if (op.kind === "text") return applyTextOp(progress, op);
+  if (op.kind === "create") return applyCreateOp(progress, op);
+  if (op.kind === "rename") return applyRenameOp(progress, op);
+  return applyDeleteOp(progress, op);
+}
+
+function recordObservedMutation(
+  options: ApplyWorkspaceEditOptions,
+  result: AppliedWorkspaceEdit,
+  status: "failed" | "success" | "skipped",
+): void {
+  if (options.mutationContext && options.observe !== false) {
+    recordLspMutation(options.mutationContext, { results: [result], status });
+  }
+}
+
+function midApplicationFailure(
+  cause: string,
+  partial: AppliedWorkspaceEdit,
+  cwd: string,
+): Error & { appliedWorkspaceEdit: AppliedWorkspaceEdit } {
+  const alreadyList = partial.files.map((f) => `  • ${relativeToCwd(f, cwd)}`).join("\n");
+  return Object.assign(
+    new Error(
+      `Workspace edit failed mid-application — ${partial.files.length} file(s) already written, no rollback performed:\n${alreadyList}\nCause: ${cause}`,
+    ),
+    { appliedWorkspaceEdit: partial },
+  );
 }
 
 export async function applyWorkspaceEdit(
@@ -1031,136 +1342,40 @@ export async function applyWorkspaceEdit(
   cwd: string,
   options: ApplyWorkspaceEditOptions = {},
 ): Promise<AppliedWorkspaceEdit> {
-  const descriptions: string[] = [];
-  const touchedFiles = new Set<string>();
-  const fileDetails: AppliedWorkspaceFileDetail[] = [];
-  const appliedOperationIndexes: number[] = [];
-  let appliedOperationTotal = 0;
-  let operationIndex = 0;
-  const operationCounts = { textEdits: 0, create: 0, rename: 0, delete: 0 };
+  const progress: ApplyProgress = {
+    cwd,
+    descriptions: [],
+    touchedFiles: new Set(),
+    fileDetails: [],
+    appliedOperationIndexes: [],
+    appliedOperationTotal: 0,
+    operationIndex: 0,
+    operationTotal: 0,
+    operationCounts: { textEdits: 0, create: 0, rename: 0, delete: 0 },
+    prepared: undefined,
+  };
   const planned = planWorkspaceEdit(edit);
-  let operationTotal = 0;
-  let prepared: Awaited<ReturnType<typeof preflightWorkspaceEdit>>;
-  const operationSize = (op: WorkspaceEditOp): number =>
-    op.kind === "text" ? (prepared.text.get(op)?.length ?? 0) : 1;
-  const markApplied = (op: WorkspaceEditOp): void => {
-    const count = operationSize(op);
-    for (let index = 0; index < count; index++) {
-      if (appliedOperationIndexes.length < 100) {
-        appliedOperationIndexes.push(operationIndex + index);
-      }
-    }
-    appliedOperationTotal += count;
-    operationIndex += count;
-  };
-  const skipOperation = (op: WorkspaceEditOp): void => {
-    operationIndex += operationSize(op);
-  };
-  const makeResult = (): AppliedWorkspaceEdit => ({
-    descriptions,
-    files: [...touchedFiles],
-    operationTotal,
-    appliedOperationTotal,
-    appliedOperationIndexes,
-    operationCounts,
-    fileDetails,
-  });
   try {
-    prepared = await preflightWorkspaceEdit(planned, cwd, options);
+    const prepared = await preflightWorkspaceEdit(planned, cwd, options);
+    progress.prepared = prepared;
+    countPlannedOperations(progress, planned);
     for (const op of planned) {
-      const size = operationSize(op);
-      if (op.kind === "text") operationCounts.textEdits += size;
-      else operationCounts[op.kind]++;
-      operationTotal += size;
-    }
-    for (const op of planned) {
-      if (prepared.ignored.has(op)) {
-        skipOperation(op);
-        continue;
-      }
-      if (op.kind === "text") {
-        const filePath = uriToPath(op.uri);
-        const diskPath = uriToDiskPath(op.uri);
-        const edits = prepared.text.get(op) ?? [];
-        if (edits.length === 0) {
-          skipOperation(op);
-          continue;
-        }
-        const content = await fs.readFile(diskPath, "utf-8");
-        const updated = applyTextEditsToString(content, edits, "utf-16");
-        await fs.writeFile(diskPath, updated, "utf-8");
-        const start = Math.min(...edits.map((item) => item.range.start.line + 1));
-        const end = Math.max(...edits.map((item) => item.range.end.line + 1));
-        touchedFiles.add(filePath);
-        fileDetails.push({
-          filePath,
-          range: { start, end },
-          importsChanged: importsSignature(content) !== importsSignature(updated),
-        });
-        markApplied(op);
-        descriptions.push(`Applied ${edits.length} edit(s) to ${relativeToCwd(filePath, cwd)}`);
-      } else if (op.kind === "create") {
-        const filePath = uriToPath(op.uri);
-        const diskPath = uriToDiskPath(op.uri);
-        await fs.mkdir(path.dirname(diskPath), { recursive: true });
-        if (op.options?.overwrite) await fs.writeFile(diskPath, "", "utf-8");
-        else await fs.writeFile(diskPath, "", { flag: "wx" });
-        touchedFiles.add(filePath);
-        fileDetails.push({ filePath, range: { start: 1, end: 1 }, importsChanged: false });
-        markApplied(op);
-        descriptions.push(`Created ${relativeToCwd(filePath, cwd)}`);
-      } else if (op.kind === "rename") {
-        const oldPath = uriToPath(op.oldUri);
-        const newPath = uriToPath(op.newUri);
-        const oldDisk = uriToDiskPath(op.oldUri);
-        const newDisk = uriToDiskPath(op.newUri);
-        await fs.mkdir(path.dirname(newDisk), { recursive: true });
-        if (op.options?.overwrite) await fs.rm(newDisk, { recursive: true, force: true });
-        await fs.rename(oldDisk, newDisk);
-        touchedFiles.add(oldPath);
-        touchedFiles.add(newPath);
-        fileDetails.push(
-          { filePath: oldPath, range: { start: 1, end: 1 }, importsChanged: true },
-          { filePath: newPath, range: { start: 1, end: 1 }, importsChanged: true },
-        );
-        markApplied(op);
-        descriptions.push(
-          `Renamed ${relativeToCwd(oldPath, cwd)} → ${relativeToCwd(newPath, cwd)}`,
-        );
-      } else {
-        const filePath = uriToPath(op.uri);
-        const diskPath = uriToDiskPath(op.uri);
-        await fs.rm(diskPath, { recursive: op.options?.recursive === true, force: false });
-        touchedFiles.add(filePath);
-        fileDetails.push({ filePath, range: { start: 1, end: 1 }, importsChanged: true });
-        markApplied(op);
-        descriptions.push(`Deleted ${relativeToCwd(filePath, cwd)}`);
-      }
+      if (prepared.ignored.has(op)) skipOperation(progress, op);
+      else await applyPlannedOperation(progress, op);
     }
   } catch (err) {
-    const partial = makeResult();
-    if (options.mutationContext && options.observe !== false) {
-      recordLspMutation(options.mutationContext, { results: [partial], status: "failed" });
-    }
-    const already = [...touchedFiles];
-    if (already.length > 0) {
-      const alreadyList = already.map((f) => `  • ${relativeToCwd(f, cwd)}`).join("\n");
-      const failure: Error & { appliedWorkspaceEdit: AppliedWorkspaceEdit } = Object.assign(
-        new Error(
-          `Workspace edit failed mid-application — ${already.length} file(s) already written, no rollback performed:\n${alreadyList}\nCause: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-        { appliedWorkspaceEdit: partial },
-      );
-      throw failure;
+    const partial = progressResult(progress);
+    recordObservedMutation(options, partial, "failed");
+    if (partial.files.length > 0) {
+      throw midApplicationFailure(err instanceof Error ? err.message : String(err), partial, cwd);
     }
     throw err;
   }
-  const applied = makeResult();
-  if (options.mutationContext && options.observe !== false) {
-    recordLspMutation(options.mutationContext, {
-      results: [applied],
-      status: appliedOperationTotal > 0 ? "success" : "skipped",
-    });
-  }
+  const applied = progressResult(progress);
+  recordObservedMutation(
+    options,
+    applied,
+    progress.appliedOperationTotal > 0 ? "success" : "skipped",
+  );
   return applied;
 }

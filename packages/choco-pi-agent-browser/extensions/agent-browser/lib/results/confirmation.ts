@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { hasRuntimeType, isRecord, type RuntimeRecord } from "../parsing.ts";
 
 export interface ConfirmationRequiredPresentation {
@@ -59,8 +61,8 @@ function getNestedConfirmationRecord<Value>(
   return undefined;
 }
 
-export function detectConfirmationRequired<Value>(
-  data: Value,
+export function detectConfirmationRequired(
+  data: RuntimeValue,
 ): ConfirmationRequiredPresentation | undefined {
   if (!isRecord(data)) {
     return undefined;

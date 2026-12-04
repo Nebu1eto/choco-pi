@@ -39,6 +39,24 @@ async function exists(file: string): Promise<boolean> {
   }
 }
 
+async function writeBoundedDownload(
+  partial: string,
+  body: NonNullable<Response["body"]>,
+): Promise<void> {
+  let bytes = 0;
+  const file = await open(partial, "wx");
+  try {
+    for await (const chunk of body) {
+      bytes += chunk.byteLength;
+      if (bytes > TLA_TOOLS_SIZE)
+        throw new Error(`download is larger than ${TLA_TOOLS_SIZE} bytes`);
+      await file.write(chunk);
+    }
+  } finally {
+    await file.close();
+  }
+}
+
 async function download(target: string): Promise<void> {
   const partial = `${target}.part-${randomBytes(6).toString("hex")}`;
   try {
@@ -48,18 +66,7 @@ async function download(target: string): Promise<void> {
     });
     if (!response.ok || !response.body)
       throw new Error(`download of ${TLA_TOOLS_URL} failed with HTTP ${response.status}`);
-    let bytes = 0;
-    const file = await open(partial, "wx");
-    try {
-      for await (const chunk of response.body) {
-        bytes += chunk.byteLength;
-        if (bytes > TLA_TOOLS_SIZE)
-          throw new Error(`download is larger than ${TLA_TOOLS_SIZE} bytes`);
-        await file.write(chunk);
-      }
-    } finally {
-      await file.close();
-    }
+    await writeBoundedDownload(partial, response.body);
     const digest = await sha256File(partial);
     if (digest !== TLA_TOOLS_SHA256)
       throw new Error(

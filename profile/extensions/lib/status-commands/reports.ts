@@ -207,115 +207,151 @@ export interface ReportAutoPublishOptions {
 function defaultTimer(callback: () => void, ms: number): () => void {
   const handle = setTimeout(callback, ms);
   handle.unref();
-  return () => clearTimeout(handle);
+  return () => {
+    clearTimeout(handle);
+  };
+}
+
+type ReportPublisher = {
+  pi: ReportApi;
+  options: ReportAutoPublishOptions;
+  setTimer: NonNullable<ReportAutoPublishOptions["setTimer"]>;
+  warn: (message: string) => void;
+  readUsage: NonNullable<ReportAutoPublishOptions["readUsage"]>;
+  now: () => number;
+  generation: number;
+  cancel: (() => void) | undefined;
+  lastKey: string | undefined;
+  usageDue: boolean;
+  lastUsageQuery: number | undefined;
+  usageInFlight: number | undefined;
+};
+
+function usageAllowed(publisher: ReportPublisher): boolean {
+  return (
+    publisher.usageInFlight !== publisher.generation &&
+    (publisher.lastUsageQuery === undefined ||
+      publisher.now() - publisher.lastUsageQuery >= USAGE_REPORT_INTERVAL_MS)
+  );
+}
+
+function enabledSession(publisher: ReportPublisher, ctx: ExtensionContext): string | undefined {
+  if (!hostFramesEnabled(ctx.mode, publisher.options.host)) return undefined;
+  const sessionId = ctx.sessionManager.getSessionId();
+  return publisher.options.isChildSession?.(sessionId) === true ? undefined : sessionId;
+}
+
+function publishContextReport(
+  publisher: ReportPublisher,
+  ctx: ExtensionContext,
+  sessionId: string,
+  scheduled: number,
+): void {
+  if (scheduled !== publisher.generation) return;
+  try {
+    if (ctx.sessionManager.getSessionId() !== sessionId) return;
+    const source = getLatestPromptOptions();
+    if (source?.sessionId !== sessionId) return;
+    const frame = buildContextReport(publisher.pi, ctx, source.read());
+    const key = JSON.stringify({ ...frame, at: "" });
+    if (key === publisher.lastKey) return;
+    publishReport(ctx.ui, frame);
+    publisher.lastKey = key;
+  } catch (error) {
+    if (isStaleContextError(error)) return;
+    publisher.warn(
+      `[status-commands] automatic context report failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function publishUsageReport(
+  publisher: ReportPublisher,
+  ctx: ExtensionContext,
+  sessionId: string,
+  scheduled: number,
+): Promise<void> {
+  if (scheduled !== publisher.generation || !usageAllowed(publisher)) return;
+  publisher.usageInFlight = scheduled;
+  publisher.lastUsageQuery = publisher.now();
+  try {
+    if (ctx.sessionManager.getSessionId() !== sessionId) return;
+    const report = await publisher.readUsage(ctx);
+    if (scheduled !== publisher.generation) return;
+    if (ctx.sessionManager.getSessionId() !== sessionId) return;
+    if (!hasUsageWindows(report)) return;
+    publishReport(ctx.ui, usageReportFrame(sessionId, report));
+  } catch (error) {
+    if (isStaleContextError(error)) return;
+    publisher.warn(
+      `[status-commands] automatic usage report failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    if (publisher.usageInFlight === scheduled) publisher.usageInFlight = undefined;
+  }
+}
+
+function scheduleReports(publisher: ReportPublisher, ctx: ExtensionContext, turnEnd = false): void {
+  let sessionId: string | undefined;
+  try {
+    sessionId = enabledSession(publisher, ctx);
+  } catch (error) {
+    rethrowUnlessStaleContext(error);
+    return;
+  }
+  if (sessionId === undefined) return;
+  if (turnEnd && usageAllowed(publisher)) publisher.usageDue = true;
+  publisher.cancel?.();
+  const scheduled = publisher.generation;
+  const target = sessionId;
+  publisher.cancel = publisher.setTimer(() => {
+    publisher.cancel = undefined;
+    publishContextReport(publisher, ctx, target, scheduled);
+    if (!publisher.usageDue || scheduled !== publisher.generation) return;
+    publisher.usageDue = false;
+    void publishUsageReport(publisher, ctx, target, scheduled);
+  }, REPORT_DEBOUNCE_MS);
+}
+
+function resetReports(publisher: ReportPublisher): void {
+  publisher.generation += 1;
+  publisher.cancel?.();
+  publisher.cancel = undefined;
+  publisher.lastKey = undefined;
+  publisher.usageDue = false;
+  publisher.lastUsageQuery = undefined;
 }
 
 export function registerReportAutoPublish(pi: ReportApi, options: ReportAutoPublishOptions): void {
   if (options.inChildLoad === true) return;
-  const setTimer = options.setTimer ?? defaultTimer;
-  const warn = options.warn ?? ((message: string) => console.warn(message));
-  const readUsage = options.readUsage ?? readProviderUsages;
-  const now = options.now ?? Date.now;
-  let generation = 0;
-  let cancel: (() => void) | undefined;
-  let lastKey: string | undefined;
-  let usageDue = false;
-  let lastUsageQuery: number | undefined;
-  let usageInFlight: number | undefined;
-
-  const usageAllowed = (): boolean =>
-    usageInFlight !== generation &&
-    (lastUsageQuery === undefined || now() - lastUsageQuery >= USAGE_REPORT_INTERVAL_MS);
-
-  const enabledSession = (ctx: ExtensionContext): string | undefined => {
-    if (!hostFramesEnabled(ctx.mode, options.host)) return undefined;
-    const sessionId = ctx.sessionManager.getSessionId();
-    return options.isChildSession?.(sessionId) === true ? undefined : sessionId;
+  const publisher: ReportPublisher = {
+    pi,
+    options,
+    setTimer: options.setTimer ?? defaultTimer,
+    warn:
+      options.warn ??
+      ((message: string) => {
+        console.warn(message);
+      }),
+    readUsage: options.readUsage ?? readProviderUsages,
+    now: options.now ?? Date.now,
+    generation: 0,
+    cancel: undefined,
+    lastKey: undefined,
+    usageDue: false,
+    lastUsageQuery: undefined,
+    usageInFlight: undefined,
   };
-
-  const publish = (ctx: ExtensionContext, sessionId: string, scheduled: number): void => {
-    if (scheduled !== generation) return;
-    try {
-      if (ctx.sessionManager.getSessionId() !== sessionId) return;
-      const source = getLatestPromptOptions();
-      if (source?.sessionId !== sessionId) return;
-      const frame = buildContextReport(pi, ctx, source.read());
-      const key = JSON.stringify({ ...frame, at: "" });
-      if (key === lastKey) return;
-      publishReport(ctx.ui, frame);
-      lastKey = key;
-    } catch (error) {
-      if (isStaleContextError(error)) return;
-      warn(
-        `[status-commands] automatic context report failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  };
-
-  const publishUsage = async (
-    ctx: ExtensionContext,
-    sessionId: string,
-    scheduled: number,
-  ): Promise<void> => {
-    if (scheduled !== generation || !usageAllowed()) return;
-    usageInFlight = scheduled;
-    lastUsageQuery = now();
-    try {
-      if (ctx.sessionManager.getSessionId() !== sessionId) return;
-      const report = await readUsage(ctx);
-      if (scheduled !== generation) return;
-      if (ctx.sessionManager.getSessionId() !== sessionId) return;
-      if (!hasUsageWindows(report)) return;
-      publishReport(ctx.ui, usageReportFrame(sessionId, report));
-    } catch (error) {
-      if (isStaleContextError(error)) return;
-      warn(
-        `[status-commands] automatic usage report failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    } finally {
-      if (usageInFlight === scheduled) usageInFlight = undefined;
-    }
-  };
-
-  const schedule = (ctx: ExtensionContext, turnEnd = false): void => {
-    let sessionId: string | undefined;
-    try {
-      sessionId = enabledSession(ctx);
-    } catch (error) {
-      rethrowUnlessStaleContext(error);
-      return;
-    }
-    if (sessionId === undefined) return;
-    if (turnEnd && usageAllowed()) usageDue = true;
-    cancel?.();
-    const scheduled = generation;
-    const target = sessionId;
-    cancel = setTimer(() => {
-      cancel = undefined;
-      publish(ctx, target, scheduled);
-      if (!usageDue || scheduled !== generation) return;
-      usageDue = false;
-      void publishUsage(ctx, target, scheduled);
-    }, REPORT_DEBOUNCE_MS);
-  };
-
-  const reset = (): void => {
-    generation += 1;
-    cancel?.();
-    cancel = undefined;
-    lastKey = undefined;
-    usageDue = false;
-    lastUsageQuery = undefined;
-  };
-
   pi.on("session_start", (_event, ctx) => {
-    reset();
-    schedule(ctx);
+    resetReports(publisher);
+    scheduleReports(publisher, ctx);
   });
-  pi.on("session_shutdown", reset);
+  pi.on("session_shutdown", () => {
+    resetReports(publisher);
+  });
   pi.on("before_agent_start", (event, ctx) => {
     try {
-      const sessionId = enabledSession(ctx);
+      const sessionId = enabledSession(publisher, ctx);
       if (sessionId === undefined) return;
       const promptOptions = event.systemPromptOptions;
       setLatestPromptOptions({ sessionId, read: () => promptOptions });
@@ -323,8 +359,12 @@ export function registerReportAutoPublish(pi: ReportApi, options: ReportAutoPubl
       rethrowUnlessStaleContext(error);
     }
   });
-  pi.on("turn_end", (_event, ctx) => schedule(ctx, true));
-  pi.on("model_select", (_event, ctx) => schedule(ctx));
+  pi.on("turn_end", (_event, ctx) => {
+    scheduleReports(publisher, ctx, true);
+  });
+  pi.on("model_select", (_event, ctx) => {
+    scheduleReports(publisher, ctx);
+  });
 }
 
 export function contextBody(

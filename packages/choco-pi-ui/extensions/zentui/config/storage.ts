@@ -1,21 +1,16 @@
-import { randomUUID } from "node:crypto";
 import {
-  closeSync,
-  existsSync,
-  fchmodSync,
-  fsyncSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { type BoundaryValue, isObjectValue, parseBoundaryValue } from "../runtime-values.ts";
-import { configPath } from "./defaults.ts";
+  chocoPiSectionLocation,
+  formatLegacyMigrationDiagnostic,
+  migrateLegacySettings,
+  readChocoPiSectionResult,
+  type SettingsValue,
+  updateChocoPiSection,
+} from "@choco-pi/shared/agent-settings";
+import { isJsonObject, parseJsonValue } from "@choco-pi/shared/json";
+import { readGlobalSlot, writeGlobalSlot } from "@choco-pi/shared/symbols";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type BoundaryValue, isObjectValue, isString } from "../runtime-values.ts";
+import { legacyConfigPaths, UI_SETTINGS_SECTION } from "./defaults.ts";
 import { type ConfigRecord, isRecord } from "./parse.ts";
 import {
   mergeConfig,
@@ -24,95 +19,139 @@ import {
   unsupportedSelectedStyleId,
 } from "./resolve.ts";
 import type { ComponentStyleOwner, ComponentsConfig, PolishedTuiConfig } from "./types.ts";
-type ConfigFileState =
-  | { kind: "missing"; record: ConfigRecord; writePath: string }
-  | { kind: "valid"; record: ConfigRecord; writePath: string; mode: number }
-  | { kind: "corrupt"; error: BoundaryValue };
 
-function errorCode(error: BoundaryValue): string | undefined {
-  return isObjectValue(error) && error !== null && "code" in error ? String(error.code) : undefined;
+const CONFIG_STORE_KEY = Symbol.for("choco-pi.zentui-config-store");
+
+type ConfigSnapshot = { agentDir: string; record: ConfigRecord };
+
+type ConfigStore = { snapshot: ConfigSnapshot | undefined; queue: Promise<void> };
+
+type SectionRead = { record: ConfigRecord; warning?: string };
+
+function isConfigSnapshot(value: BoundaryValue): value is ConfigSnapshot {
+  return (
+    isObjectValue(value) &&
+    "agentDir" in value &&
+    isString(value.agentDir) &&
+    "record" in value &&
+    isRecord(value.record)
+  );
 }
 
-function readConfigFileState(path: string): ConfigFileState {
-  let writePath = path;
-  try {
-    const pathStat = lstatSync(path);
-    if (pathStat.isSymbolicLink()) writePath = realpathSync(path);
-    const targetStat = statSync(writePath);
-    const parsed = JSON.parse(readFileSync(writePath, "utf8"));
-    return isRecord(parsed)
-      ? { kind: "valid", record: parsed, writePath, mode: targetStat.mode & 0o7777 }
-      : { kind: "corrupt", error: new Error("top-level value must be a JSON object") };
-  } catch (error) {
-    const caughtError = parseBoundaryValue(error);
-    if (errorCode(caughtError) === "ENOENT") {
-      try {
-        lstatSync(path);
-      } catch (pathError) {
-        if (errorCode(parseBoundaryValue(pathError)) === "ENOENT")
-          return { kind: "missing", record: {}, writePath: path };
-      }
-    }
-    return { kind: "corrupt", error: caughtError };
+function isConfigStore(value: BoundaryValue): value is ConfigStore {
+  return (
+    isObjectValue(value) &&
+    "queue" in value &&
+    value.queue instanceof Promise &&
+    "snapshot" in value &&
+    (value.snapshot === undefined || isConfigSnapshot(value.snapshot))
+  );
+}
+
+function configStore(): ConfigStore {
+  const existing = readGlobalSlot(CONFIG_STORE_KEY);
+  if (isConfigStore(existing)) return existing;
+  const created: ConfigStore = { snapshot: undefined, queue: Promise.resolve() };
+  writeGlobalSlot(CONFIG_STORE_KEY, created);
+  return created;
+}
+
+function serialized<Result>(task: () => Promise<Result>): Promise<Result> {
+  const store = configStore();
+  const run = store.queue.then(task);
+  store.queue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function settingsRecordOf(record: ConfigRecord): ConfigRecord & SettingsValue {
+  const copy = parseJsonValue(JSON.stringify(record));
+  return isJsonObject(copy) ? copy : {};
+}
+
+function mergedRecord(record: ConfigRecord): PolishedTuiConfig {
+  return mergeConfig(settingsRecordOf(record));
+}
+
+function sectionLabel(agentDir: string): string {
+  return chocoPiSectionLocation(agentDir, UI_SETTINGS_SECTION);
+}
+
+function editableRecord(current: SettingsValue | undefined, agentDir: string): ConfigRecord {
+  if (current === undefined) return {};
+  if (isRecord(current)) return current;
+  throw new Error(
+    `Refusing to save choco-ui settings because ${sectionLabel(agentDir)} is not a JSON object; fix or remove it first.`,
+  );
+}
+
+async function migrateLegacyConfig(agentDir: string): Promise<string | undefined> {
+  const result = await migrateLegacySettings({
+    agentDir,
+    section: UI_SETTINGS_SECTION,
+    legacyPaths: legacyConfigPaths(agentDir),
+    convert: (legacy) =>
+      isJsonObject(legacy)
+        ? { kind: "converted", value: legacy }
+        : { kind: "rejected", reason: "it is not a JSON object" },
+  });
+  return formatLegacyMigrationDiagnostic(result, "choco-ui");
+}
+
+async function readSectionRecord(agentDir: string): Promise<SectionRead> {
+  const read = await readChocoPiSectionResult(agentDir, UI_SETTINGS_SECTION);
+  if (read.kind === "absent") return { record: {} };
+  if (read.kind === "invalid") {
+    return {
+      record: {},
+      warning: `${read.diagnostic}; choco-ui uses default settings until it is fixed.`,
+    };
   }
+  if (isJsonObject(read.value)) return { record: read.value };
+  return {
+    record: {},
+    warning: `${sectionLabel(agentDir)} is not a JSON object; choco-ui uses default settings until it is fixed.`,
+  };
 }
 
-function writeConfigAtomically(path: string, record: ConfigRecord, mode?: number): void {
-  const tempPath = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-  let file: number | undefined;
-  try {
-    file = openSync(tempPath, "wx", mode ?? 0o666);
-    if (mode !== undefined) fchmodSync(file, mode);
-    writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-    fsyncSync(file);
-    closeSync(file);
-    file = undefined;
-    renameSync(tempPath, path);
-  } catch (error) {
-    if (file !== undefined) {
-      try {
-        closeSync(file);
-      } catch {}
-    }
+export function refreshConfig(agentDir: string = getAgentDir()): Promise<string | undefined> {
+  return serialized(async () => {
+    const migrationWarning = await migrateLegacyConfig(agentDir);
+    let read: SectionRead;
     try {
-      unlinkSync(tempPath);
-    } catch (cleanupError) {
-      if (errorCode(parseBoundaryValue(cleanupError)) !== "ENOENT") {
-      }
+      read = await readSectionRecord(agentDir);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      read = {
+        record: {},
+        warning: `Could not read ${sectionLabel(agentDir)}: ${detail}`,
+      };
     }
-    throw error;
-  }
+    configStore().snapshot = { agentDir, record: read.record };
+    return read.warning ?? migrationWarning;
+  });
 }
 
 export function mutateConfig(
-  path: string,
+  agentDir: string,
   mutate: (record: ConfigRecord) => void,
-): PolishedTuiConfig {
-  const state = readConfigFileState(path);
-  if (state.kind === "corrupt") {
-    const detail = state.error instanceof Error ? ` (${state.error.message})` : "";
-    throw new Error(
-      `Refusing to save choco-ui config because ${path} is corrupt or unreadable; fix or remove it first.${detail}`,
-    );
-  }
-  mutate(state.record);
-  writeConfigAtomically(
-    state.writePath,
-    state.record,
-    state.kind === "valid" ? state.mode : undefined,
-  );
-  return mergeConfig(state.record);
+): Promise<PolishedTuiConfig> {
+  return serialized(async () => {
+    const stored = await updateChocoPiSection(agentDir, UI_SETTINGS_SECTION, (current) => {
+      const record = editableRecord(current, agentDir);
+      mutate(record);
+      return settingsRecordOf(record);
+    });
+    const record = isRecord(stored) ? stored : {};
+    configStore().snapshot = { agentDir, record };
+    return mergedRecord(record);
+  });
 }
 
-export function ensureConfigExists(_path = configPath): void {}
-
 export function loadConfig(): PolishedTuiConfig {
-  try {
-    if (!existsSync(configPath)) return mergeConfig({});
-    return mergeConfig(JSON.parse(readFileSync(configPath, "utf8")));
-  } catch {
-    return mergeConfig({});
-  }
+  return mergedRecord(configStore().snapshot?.record ?? {});
 }
 
 function overlayKnown(raw: BoundaryValue, known: BoundaryValue): BoundaryValue {
@@ -136,6 +175,13 @@ type PreservedStyleIds = {
   footer?: string;
 };
 
+const STYLE_OWNERS: readonly ComponentStyleOwner[] = [
+  "editor",
+  "userMessages",
+  "selectorBorders",
+  "footer",
+];
+
 function unknownSelectedStyleIds(record: ConfigRecord): PreservedStyleIds {
   return {
     editor: unsupportedSelectedStyleId(record, "editor"),
@@ -151,8 +197,8 @@ function restoreUnknownSelectedStyleIds(
   replacedStyle?: ComponentStyleOwner,
 ): void {
   const components = recordValue(record.components);
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  for (const [owner, style] of Object.entries(preserved) as [ComponentStyleOwner, string][]) {
+  for (const owner of STYLE_OWNERS) {
+    const style = preserved[owner];
     if (style === undefined || owner === replacedStyle) continue;
     const component = recordValue(components[owner]);
     component.style = style;
@@ -163,11 +209,11 @@ function restoreUnknownSelectedStyleIds(
 
 export function saveComponentsMutation(
   update: (components: ComponentsConfig) => void,
-  path: string,
+  agentDir: string,
   cleanupRaw?: (record: ConfigRecord) => void,
   replacedStyle?: ComponentStyleOwner,
-): PolishedTuiConfig {
-  return mutateConfig(path, (record) => {
+): Promise<PolishedTuiConfig> {
+  return mutateConfig(agentDir, (record) => {
     const preservedStyles = unknownSelectedStyleIds(record);
     const components = mergeConfig(record).components;
     update(components);

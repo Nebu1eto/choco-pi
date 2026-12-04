@@ -226,61 +226,73 @@ function parseNode(raw: JsonField, parent?: OutlineNode): OutlineNode {
   return node;
 }
 
+function parseLookWindow(raw: JsonField): LookWindow {
+  const window = isJsonObject(raw) ? raw : {};
+  return {
+    windowId: Math.trunc(toNumber(window.windowId)),
+    rootRef: toString(window.rootRef) || undefined,
+    kind: toString(window.kind) || undefined,
+    framePoints: parseRect(window.framePoints),
+    scaleFactor: Math.max(1, toNumber(window.scaleFactor, 1)),
+    isModal: toBoolean(window.isModal),
+    metadata: isJsonObject(window.metadata) ? window.metadata : undefined,
+    role: toString(window.role),
+    subrole: toString(window.subrole),
+  };
+}
+
+function parseLookImage(raw: JsonField): LookImage | undefined {
+  if (!isJsonObject(raw)) return undefined;
+  return {
+    jpegBase64: toString(raw.jpegBase64),
+    mimeType: raw.mimeType === "image/png" ? "image/png" : "image/jpeg",
+    width: Math.max(1, Math.trunc(toNumber(raw.width, 1))),
+    height: Math.max(1, Math.trunc(toNumber(raw.height, 1))),
+  };
+}
+
+function parseLookTimings(raw: JsonField): Record<string, number> {
+  if (!isJsonObject(raw)) return {};
+  return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, toNumber(value)]));
+}
+
+function parseLookReadText(raw: JsonField): LookResponse["readText"] {
+  if (!isJsonObject(raw)) return undefined;
+  const requested =
+    raw.requested === "auto" || raw.requested === "always" || raw.requested === "never"
+      ? raw.requested
+      : undefined;
+  return { requested, executed: toBoolean(raw.executed) };
+}
+
+function parseLookOffSpace(raw: JsonField): LookResponse["offSpace"] {
+  if (!isJsonObject(raw)) return undefined;
+  const offSpace: NonNullable<LookResponse["offSpace"]> = {
+    discoveryActivation: raw.discoveryActivation === true,
+  };
+  const resolvedBy = toString(raw.resolvedBy);
+  if (resolvedBy) offSpace.resolvedBy = resolvedBy;
+  if (raw.spacesUnchanged === true || raw.spacesUnchanged === false)
+    offSpace.spacesUnchanged = raw.spacesUnchanged;
+  return offSpace;
+}
+
 export function parseLookResponse(raw: JsonValue): LookResponse {
   const record = isJsonObject(raw) ? raw : {};
-  const image = isJsonObject(record.image) ? record.image : undefined;
-  const window = isJsonObject(record.window) ? record.window : {};
-  const metadata = isJsonObject(window.metadata) ? window.metadata : undefined;
   const outline = buildOutline(toString(record.lookId), parseNode(record.outline));
-  const readText = isJsonObject(record.readText) ? record.readText : undefined;
-  const requestedReadText =
-    readText?.requested === "auto" ||
-    readText?.requested === "always" ||
-    readText?.requested === "never"
-      ? readText.requested
-      : undefined;
   const look: LookResponse = {
     lookId: toString(record.lookId),
     capturedAt: toNumber(record.capturedAt, Date.now() / 1000),
-    window: {
-      windowId: Math.trunc(toNumber(window.windowId)),
-      rootRef: toString(window.rootRef) || undefined,
-      kind: toString(window.kind) || undefined,
-      framePoints: parseRect(window.framePoints),
-      scaleFactor: Math.max(1, toNumber(window.scaleFactor, 1)),
-      isModal: toBoolean(window.isModal),
-      metadata,
-      role: toString(window.role),
-      subrole: toString(window.subrole),
-    },
-    image: image
-      ? {
-          jpegBase64: toString(image.jpegBase64),
-          mimeType: image.mimeType === "image/png" ? "image/png" : "image/jpeg",
-          width: Math.max(1, Math.trunc(toNumber(image.width, 1))),
-          height: Math.max(1, Math.trunc(toNumber(image.height, 1))),
-        }
-      : undefined,
+    window: parseLookWindow(record.window),
+    image: parseLookImage(record.image),
     outline: outline.root,
-    timings: isJsonObject(record.timings)
-      ? Object.fromEntries(
-          Object.entries(record.timings).map(([key, value]) => [key, toNumber(value)]),
-        )
-      : {},
-    readText: readText
-      ? { requested: requestedReadText, executed: toBoolean(readText.executed) }
-      : undefined,
+    timings: parseLookTimings(record.timings),
+    readText: parseLookReadText(record.readText),
     parsedOutline: outline,
   };
   if (!look.lookId) throw new Error("Helper returned a look without lookId.");
-  const offSpace = isJsonObject(record.offSpace) ? record.offSpace : undefined;
-  if (offSpace) {
-    look.offSpace = { discoveryActivation: offSpace.discoveryActivation === true };
-    const resolvedBy = toString(offSpace.resolvedBy);
-    if (resolvedBy) look.offSpace.resolvedBy = resolvedBy;
-    if (offSpace.spacesUnchanged === true || offSpace.spacesUnchanged === false)
-      look.offSpace.spacesUnchanged = offSpace.spacesUnchanged;
-  }
+  const offSpace = parseLookOffSpace(record.offSpace);
+  if (offSpace) look.offSpace = offSpace;
   return look;
 }
 
@@ -473,15 +485,20 @@ export function foldToBudget(
   };
 }
 
+const CAPABILITY_FLAGS = new Map<string, (node: OutlineNode) => boolean>([
+  ["press", (node) => node.canPress],
+  ["focus", (node) => node.canFocus],
+  ["set_value", (node) => node.canSetValue],
+  ["set_text", (node) => node.canSetValue],
+  ["text_input", (node) => node.isTextInput],
+  ["scroll", (node) => node.canScroll],
+  ["increment", (node) => node.canIncrement],
+  ["decrement", (node) => node.canDecrement],
+]);
+
 function actionMatches(node: OutlineNode, action: string): boolean {
   const query = action.toLowerCase();
-  if (query === "press" && node.canPress) return true;
-  if (query === "focus" && node.canFocus) return true;
-  if ((query === "set_value" || query === "set_text") && node.canSetValue) return true;
-  if (query === "text_input" && node.isTextInput) return true;
-  if (query === "scroll" && node.canScroll) return true;
-  if (query === "increment" && node.canIncrement) return true;
-  if (query === "decrement" && node.canDecrement) return true;
+  if (CAPABILITY_FLAGS.get(query)?.(node)) return true;
   return node.actions.some((candidate) => candidate.toLowerCase().includes(query));
 }
 
@@ -493,11 +510,17 @@ function normalizedSearchRole(value: string): string {
     .replace(/[ _-]+/g, "");
 }
 
+function initialEditDistance(row: number, col: number): number {
+  if (row === 0) return col;
+  if (col === 0) return row;
+  return 0;
+}
+
 function damerauLevenshtein(a: string, b: string): number {
   const rows = a.length + 1;
   const cols = b.length + 1;
   const matrix = Array.from({ length: rows }, (_, i) =>
-    Array.from({ length: cols }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
+    Array.from({ length: cols }, (_, j) => initialEditDistance(i, j)),
   );
   for (let i = 1; i < rows; i += 1) {
     for (let j = 1; j < cols; j += 1) {
@@ -550,6 +573,69 @@ export interface RankedOutlineMatches {
   totalMatches: number;
 }
 
+type SearchMatchReason = NonNullable<OutlineSearchMatch["matchReason"]>;
+
+interface OrderedSearchMatch extends OutlineSearchMatch {
+  matchReason: SearchMatchReason;
+  score: number;
+  order: number;
+}
+
+interface OutlineSearchQuery {
+  text: string | undefined;
+  role: string | undefined;
+  capability: string | undefined;
+}
+
+const MATCH_REASON_RANK = { exact: 0, prefix: 1, substring: 2, filter: 3, fuzzy: 4 } as const;
+
+function passesSearchFilters(node: OutlineNode, query: OutlineSearchQuery): boolean {
+  if (query.role && normalizedSearchRole(node.role) !== query.role) return false;
+  if (query.capability && !actionMatches(node, query.capability)) return false;
+  return true;
+}
+
+function searchableValues(node: OutlineNode, label: string): string[] {
+  return [
+    label,
+    node.identifier,
+    node.title,
+    node.description,
+    node.value,
+    ...node.text.map((item) => item.string),
+  ];
+}
+
+function orderedSearchMatch(
+  node: OutlineNode,
+  order: number,
+  query: OutlineSearchQuery,
+): OrderedSearchMatch | undefined {
+  if (!passesSearchFilters(node, query)) return undefined;
+  const label = outlineNodeLabel(node);
+  const match = query.text ? rankedTextMatch(searchableValues(node, label), query.text) : undefined;
+  if (query.text && !match) return undefined;
+  return {
+    ref: node.ref,
+    role: node.role,
+    label,
+    actions: node.actions,
+    path: outlineNodePath(node),
+    matchReason: match?.reason ?? "filter",
+    score: match?.score ?? 1,
+    node,
+    order,
+  };
+}
+
+function byRankThenScore(a: OrderedSearchMatch, b: OrderedSearchMatch): number {
+  return MATCH_REASON_RANK[a.matchReason] - MATCH_REASON_RANK[b.matchReason] || byScore(a, b);
+}
+
+function byScore(a: OrderedSearchMatch, b: OrderedSearchMatch): number {
+  return b.score - a.score || a.order - b.order;
+}
+
 export function searchOutlineRanked(
   outline: Outline,
   text?: string,
@@ -557,51 +643,20 @@ export function searchOutlineRanked(
   capability?: string,
   limit = 12,
 ): RankedOutlineMatches {
-  const query = text?.trim();
-  const roleQuery = role ? normalizedSearchRole(role) : undefined;
-  const actionQuery = capability?.trim();
-  const strong: Array<OutlineSearchMatch & { order: number }> = [];
-  const fuzzy: Array<OutlineSearchMatch & { order: number }> = [];
+  const query: OutlineSearchQuery = {
+    text: text?.trim(),
+    role: role ? normalizedSearchRole(role) : undefined,
+    capability: capability?.trim(),
+  };
+  const strong: OrderedSearchMatch[] = [];
+  const fuzzy: OrderedSearchMatch[] = [];
   for (const [order, node] of outline.nodes.entries()) {
-    if (roleQuery && normalizedSearchRole(node.role) !== roleQuery) continue;
-    if (actionQuery && !actionMatches(node, actionQuery)) continue;
-    const label = outlineNodeLabel(node);
-    const match = query
-      ? rankedTextMatch(
-          [
-            label,
-            node.identifier,
-            node.title,
-            node.description,
-            node.value,
-            ...node.text.map((item) => item.string),
-          ],
-          query,
-        )
-      : undefined;
-    if (query && !match) continue;
-    const result = {
-      ref: node.ref,
-      role: node.role,
-      label,
-      actions: node.actions,
-      path: outlineNodePath(node),
-      matchReason: match?.reason ?? ("filter" as const),
-      score: match?.score ?? 1,
-      node,
-      order,
-    };
-    (match?.reason === "fuzzy" ? fuzzy : strong).push(result);
+    const match = orderedSearchMatch(node, order, query);
+    if (match) (match.matchReason === "fuzzy" ? fuzzy : strong).push(match);
   }
-  const rank = { exact: 0, prefix: 1, substring: 2, filter: 3, fuzzy: 4 } as const;
-  const sorted = [
-    ...strong.sort(
-      (a, b) =>
-        rank[a.matchReason!] - rank[b.matchReason!] || b.score! - a.score! || a.order - b.order,
-    ),
-  ];
+  const sorted = [...strong.sort(byRankThenScore)];
   const useFuzzy = sorted.length < limit;
-  if (useFuzzy) sorted.push(...fuzzy.sort((a, b) => b.score! - a.score! || a.order - b.order));
+  if (useFuzzy) sorted.push(...fuzzy.sort(byScore));
   return {
     matches: sorted.slice(0, limit).map(({ order: _order, ...match }) => match),
     totalMatches: strong.length + (useFuzzy ? fuzzy.length : 0),

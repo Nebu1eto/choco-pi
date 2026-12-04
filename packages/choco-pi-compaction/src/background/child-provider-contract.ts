@@ -74,7 +74,7 @@ function isProvider<T extends RuntimeValue>(value: T): value is T & ChildCompact
 
 /** Reads and validates the active `ChildCompactionProvider` from the `globalThis` symbol slot. */
 export function resolveChildCompactionProvider(): ChildCompactionProvider | undefined {
-  const found: RuntimeValue = Object.getOwnPropertyDescriptor(
+  const found: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     CHILD_COMPACTION_PROVIDER_SYMBOL,
   )?.value;
@@ -89,7 +89,7 @@ export function publishChildCompactionProvider(provider: ChildCompactionProvider
     configurable: true,
   });
   return () => {
-    const current: RuntimeValue = Object.getOwnPropertyDescriptor(
+    const current: unknown = Object.getOwnPropertyDescriptor(
       globalThis,
       CHILD_COMPACTION_PROVIDER_SYMBOL,
     )?.value;

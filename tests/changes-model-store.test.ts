@@ -32,7 +32,7 @@ test("a moved base or head with identical hunks is a changed model with the new 
       model: next,
       source: { kind: "range", base: "main", head: "feature", label: "main…feature" },
       repoRoot: "/repo",
-      reload: async () => next,
+      reload: () => Promise.resolve(next),
     });
     next = model(base, head);
     assert.equal(
@@ -52,7 +52,7 @@ test("the same comparison and hunks is still unchanged", async () => {
     model: model("a".repeat(40), "h".repeat(40)),
     source: { kind: "session" },
     repoRoot: "/repo",
-    reload: async () => model("a".repeat(40), "h".repeat(40)),
+    reload: () => Promise.resolve(model("a".repeat(40), "h".repeat(40))),
   });
   assert.equal(await store.refresh(), "unchanged");
   assert.deepEqual(snapshotIds(store), ["a".repeat(40), "h".repeat(40), 1]);
@@ -79,7 +79,7 @@ test("an identical hunk that moved is a changed model with its new coordinates a
     model: next,
     source: { kind: "session" },
     repoRoot: "/repo",
-    reload: async () => next,
+    reload: () => Promise.resolve(next),
   });
   next = at(10);
   const before = store.model().files[0]?.hunks[0];

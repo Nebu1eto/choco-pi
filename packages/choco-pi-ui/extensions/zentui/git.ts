@@ -2,12 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import {
-  type BoundaryValue,
-  isBoundaryValue,
-  isString,
-  parseBoundaryValue,
-} from "./runtime-values.ts";
+import { type BoundaryValue, isBoundaryValue, isString } from "./runtime-values.ts";
 
 const execFileAsync = promisify(execFile);
 const GIT_COMMAND_TIMEOUT_MS = 2_000;
@@ -86,70 +81,96 @@ export function emptyGitStatus(): GitStatusSummary {
   };
 }
 
+type GitChangeCounter = "renamed" | "deleted" | "typechanged" | "modified";
+
+type BranchHeader = { oid: string | null; sawBranchHead: boolean; detached: boolean };
+
+const INDEX_CHANGE_COUNTERS = new Map<string, GitChangeCounter>([
+  ["R", "renamed"],
+  ["D", "deleted"],
+  ["T", "typechanged"],
+]);
+
+const WORKTREE_CHANGE_COUNTERS = new Map<string, GitChangeCounter>([
+  ["M", "modified"],
+  ["D", "deleted"],
+  ["T", "typechanged"],
+]);
+
+function applyBranchHead(line: string, status: GitStatusSummary, header: BranchHeader): void {
+  header.sawBranchHead = true;
+  const branch = line.slice("# branch.head ".length).trim();
+  if (branch === "(detached)") {
+    header.detached = true;
+    status.branch = undefined;
+    return;
+  }
+  if (branch) status.branch = branch;
+}
+
+function applyAheadBehind(line: string, status: GitStatusSummary): void {
+  const match = /\+(\d+)\s+-(\d+)/.exec(line);
+  if (!match) return;
+  status.ahead = Number(match[1] ?? 0);
+  status.behind = Number(match[2] ?? 0);
+}
+
+function applyHeaderLine(line: string, status: GitStatusSummary, header: BranchHeader): boolean {
+  if (line.startsWith("# branch.oid ")) {
+    const value = line.slice("# branch.oid ".length).trim();
+    if (value && value !== "(initial)") header.oid = value;
+    return true;
+  }
+  if (line.startsWith("# branch.head ")) {
+    applyBranchHead(line, status, header);
+    return true;
+  }
+  if (line.startsWith("# branch.ab ")) {
+    applyAheadBehind(line, status);
+    return true;
+  }
+  return line.startsWith("#");
+}
+
+function countIndexChange(status: GitStatusSummary, code: string): void {
+  const counter = INDEX_CHANGE_COUNTERS.get(code);
+  if (counter) status[counter] += 1;
+  else if (code !== "." && code !== " ") status.staged += 1;
+}
+
+function countWorktreeChange(status: GitStatusSummary, code: string): void {
+  const counter = WORKTREE_CHANGE_COUNTERS.get(code);
+  if (counter) status[counter] += 1;
+}
+
+function applyEntryLine(line: string, status: GitStatusSummary): void {
+  status.dirty = true;
+  if (line.startsWith("? ")) {
+    status.untracked += 1;
+    return;
+  }
+  if (line.startsWith("u ")) {
+    status.conflicted += 1;
+    return;
+  }
+  if (!(line.startsWith("1 ") || line.startsWith("2 "))) return;
+  const xy = line.split(" ")[1] ?? "..";
+  countIndexChange(status, xy[0] ?? ".");
+  countWorktreeChange(status, xy[1] ?? ".");
+}
+
 export function parseGitStatusPorcelain(stdoutText: string, stashCount: number): GitStatusSummary {
   const status = emptyGitStatus();
   status.stashed = stashCount;
-
-  let oid: string | null = null;
-  let sawBranchHead = false;
-  let detached = false;
+  const header: BranchHeader = { oid: null, sawBranchHead: false, detached: false };
 
   for (const line of stdoutText.split(/\r?\n/)) {
-    if (!line) continue;
-    if (line.startsWith("# branch.oid ")) {
-      const value = line.slice("# branch.oid ".length).trim();
-      if (value && value !== "(initial)") oid = value;
-      continue;
-    }
-    if (line.startsWith("# branch.head ")) {
-      sawBranchHead = true;
-      const branch = line.slice("# branch.head ".length).trim();
-      if (branch === "(detached)") {
-        detached = true;
-        status.branch = undefined;
-      } else if (branch) {
-        status.branch = branch;
-      }
-      continue;
-    }
-    if (line.startsWith("# branch.ab ")) {
-      const match = line.match(/\+(\d+)\s+-(\d+)/);
-      if (match) {
-        status.ahead = Number(match[1] ?? 0);
-        status.behind = Number(match[2] ?? 0);
-      }
-      continue;
-    }
-    if (line.startsWith("#")) continue;
-
-    status.dirty = true;
-
-    if (line.startsWith("? ")) {
-      status.untracked += 1;
-      continue;
-    }
-    if (line.startsWith("u ")) {
-      status.conflicted += 1;
-      continue;
-    }
-    if (!(line.startsWith("1 ") || line.startsWith("2 "))) continue;
-
-    const xy = line.split(" ")[1] ?? "..";
-    const x = xy[0] ?? ".";
-    const y = xy[1] ?? ".";
-
-    if (x === "R") status.renamed += 1;
-    else if (x === "D") status.deleted += 1;
-    else if (x === "T") status.typechanged += 1;
-    else if (x !== "." && x !== " ") status.staged += 1;
-
-    if (y === "M") status.modified += 1;
-    else if (y === "D") status.deleted += 1;
-    else if (y === "T") status.typechanged += 1;
+    if (!line || applyHeaderLine(line, status, header)) continue;
+    applyEntryLine(line, status);
   }
 
-  if (sawBranchHead) {
-    status.commit = { oid, detached, tag: null };
+  if (header.sawBranchHead) {
+    status.commit = { oid: header.oid, detached: header.detached, tag: null };
   }
 
   return status;
@@ -250,13 +271,21 @@ async function readGitOperationState(cwd: string): Promise<{
   });
 }
 
+function gitErrorText(error: BoundaryValue): string {
+  if (isString(error)) return error;
+  if (!(error instanceof Error)) return "";
+  const stderr = "stderr" in error && isBoundaryValue(error.stderr) ? stderrText(error.stderr) : "";
+  return `${error.message}\n${stderr}`;
+}
+
 function isNotARepoError(error: BoundaryValue): boolean {
-  const stderr =
-    error instanceof Error && "stderr" in error && isBoundaryValue(error.stderr)
-      ? String(error.stderr ?? "")
-      : "";
-  const message = error instanceof Error ? `${error.message}\n${stderr}` : String(error);
-  return /not a git repository|outside repository|not a git repo/i.test(message);
+  return /not a git repository|outside repository|not a git repo/i.test(gitErrorText(error));
+}
+
+function stderrText(stderr: BoundaryValue): string {
+  if (isString(stderr)) return stderr;
+  if (Buffer.isBuffer(stderr)) return stderr.toString();
+  return "";
 }
 
 export type ReadGitStatusOptions = {
@@ -265,86 +294,75 @@ export type ReadGitStatusOptions = {
   ignoreSubmodules?: boolean;
 };
 
+function runGit(cwd: string, args: string[]) {
+  return execFileAsync("git", args, { cwd, timeout: GIT_COMMAND_TIMEOUT_MS });
+}
+
+function outputText(output: string | Buffer): string {
+  return isString(output) ? output : String(output);
+}
+
+function readOptionalGitOutput(cwd: string, args: string[]): Promise<string> {
+  return runGit(cwd, args).then(
+    (result) => outputText(result.stdout),
+    () => "",
+  );
+}
+
+function numstatArgs(options: ReadGitStatusOptions): string[] {
+  const args = ["diff", "HEAD", "--numstat"];
+  if (options.ignoreSubmodules) args.push("--ignore-submodules=all");
+  return args;
+}
+
+function countStashEntries(stashStdout: string): number {
+  return stashStdout.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
+}
+
+async function readRepositoryStatus(
+  cwd: string,
+  options: ReadGitStatusOptions,
+): Promise<GitStatusSummary> {
+  const readMetrics = options.readMetrics === true;
+  const [statusStdout, stashStdout, tagStdout, metrics] = await Promise.all([
+    runGit(cwd, ["status", "--porcelain=2", "--branch"]).then((result) =>
+      outputText(result.stdout),
+    ),
+    readOptionalGitOutput(cwd, ["stash", "list"]),
+    options.readExactTag === true
+      ? readOptionalGitOutput(cwd, ["describe", "--tags", "--exact-match", "HEAD"])
+      : Promise.resolve(""),
+    readMetrics
+      ? runGit(cwd, numstatArgs(options)).then(
+          (result) => parseGitNumstat(outputText(result.stdout)),
+          () => null,
+        )
+      : Promise.resolve(null),
+  ]);
+  const status = parseGitStatusPorcelain(statusStdout, countStashEntries(stashStdout));
+  if (status.commit) status.commit = { ...status.commit, tag: tagStdout.trim() || null };
+  if (readMetrics) status.metrics = metrics;
+  const operation = await readGitOperationState(cwd);
+  return { ...status, ...operation };
+}
+
+async function classifyGitFailure(cwd: string, failure: BoundaryValue): Promise<GitReadResult> {
+  if (isNotARepoError(failure)) return { kind: "not_a_repo" };
+  try {
+    const { stdout } = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
+    return outputText(stdout).trim() === "true" ? { kind: "error" } : { kind: "not_a_repo" };
+  } catch (inner) {
+    return isNotARepoError(inner) ? { kind: "not_a_repo" } : { kind: "error" };
+  }
+}
+
 export async function readGitStatus(
   cwd: string,
   options: ReadGitStatusOptions = {},
 ): Promise<GitReadResult> {
-  const readExactTag = options.readExactTag === true;
-  const readMetrics = options.readMetrics === true;
   try {
-    const numstatArgs = ["diff", "HEAD", "--numstat"];
-    if (options.ignoreSubmodules) numstatArgs.push("--ignore-submodules=all");
-    const [{ stdout: statusStdout }, stashResult, tagResult, metricsResult] = await Promise.all([
-      execFileAsync("git", ["status", "--porcelain=2", "--branch"], {
-        cwd,
-        timeout: GIT_COMMAND_TIMEOUT_MS,
-      }),
-      execFileAsync("git", ["stash", "list"], {
-        cwd,
-        timeout: GIT_COMMAND_TIMEOUT_MS,
-      }).catch(() => ({ stdout: "" })),
-      readExactTag
-        ? execFileAsync("git", ["describe", "--tags", "--exact-match", "HEAD"], {
-            cwd,
-            timeout: GIT_COMMAND_TIMEOUT_MS,
-          }).then(
-            (r) => ({ stdout: isString(r.stdout) ? r.stdout : String(r.stdout) }),
-            () => ({ stdout: "" }),
-          )
-        : Promise.resolve({ stdout: "" }),
-      readMetrics
-        ? execFileAsync("git", numstatArgs, {
-            cwd,
-            timeout: GIT_COMMAND_TIMEOUT_MS,
-          }).then(
-            (r) => ({ stdout: isString(r.stdout) ? r.stdout : String(r.stdout) }),
-            () => ({ stdout: "", failed: true as const }),
-          )
-        : Promise.resolve({ stdout: "", failed: true as const }),
-    ]);
-    const stdoutText = isString(statusStdout) ? statusStdout : String(statusStdout);
-    const stashStdout = isString(stashResult.stdout)
-      ? stashResult.stdout
-      : String(stashResult.stdout);
-    const stashCount = stashStdout.split(/\r?\n/).filter((line) => line.trim().length > 0).length;
-    const status = parseGitStatusPorcelain(stdoutText, stashCount);
-    if (status.commit) {
-      const tagStdout = isString(tagResult.stdout) ? tagResult.stdout : String(tagResult.stdout);
-      const tag = tagStdout.trim();
-      status.commit = { ...status.commit, tag: tag || null };
-    }
-    if (readMetrics) {
-      if ("failed" in metricsResult && metricsResult.failed) {
-        status.metrics = null;
-      } else {
-        const metricsStdout = isString(metricsResult.stdout)
-          ? metricsResult.stdout
-          : String(metricsResult.stdout);
-        status.metrics = parseGitNumstat(metricsStdout);
-      }
-    }
-    const operation = await readGitOperationState(cwd);
-    return {
-      kind: "ok",
-      status: {
-        ...status,
-        ...operation,
-      },
-    };
+    return { kind: "ok", status: await readRepositoryStatus(cwd, options) };
   } catch (error) {
-    if (isNotARepoError(parseBoundaryValue(error))) return { kind: "not_a_repo" };
-
-    try {
-      const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-        cwd,
-        timeout: GIT_COMMAND_TIMEOUT_MS,
-      });
-      const inside = (isString(stdout) ? stdout : String(stdout)).trim();
-      if (inside !== "true") return { kind: "not_a_repo" };
-      return { kind: "error" };
-    } catch (inner) {
-      if (isNotARepoError(parseBoundaryValue(inner))) return { kind: "not_a_repo" };
-      return { kind: "error" };
-    }
+    return classifyGitFailure(cwd, error);
   }
 }

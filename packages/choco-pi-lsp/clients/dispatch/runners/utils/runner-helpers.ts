@@ -20,6 +20,7 @@ import { findGlobalBinary } from "../../../package-manager.ts";
 import { safeSpawnAsync } from "../../../safe-spawn.ts";
 import { getToolCommandSpec, shouldAutoInstallTool } from "../../../tool-policy.ts";
 import type { DispatchContext } from "../../types.ts";
+import { nonEmpty } from "../../utils/falsy-fallback.ts";
 import {
   type AvailabilityCause,
   type AvailabilityLatch,
@@ -269,7 +270,7 @@ export async function getManagedToolEnvironment(
   }
   if (!cwd) return env;
   const separator = process.platform === "win32" ? ";" : ":";
-  const currentPath = env.PATH || env.Path || process.env.PATH || "";
+  const currentPath = nonEmpty(env.PATH) ?? nonEmpty(env.Path) ?? process.env.PATH ?? "";
   const localBin = path.join(cwd, "node_modules", ".bin");
   const augmentedPath = `${localBin}${separator}${currentPath}`;
   const augmentedEnv: NodeJS.ProcessEnv = {
@@ -385,6 +386,8 @@ function sourceTagForToolId(toolId: string): ProbeEvidence["source"] {
       return "archive-dist";
     case "maven":
       return "maven-jar";
+    case "gem":
+    case undefined:
     default:
       return undefined;
   }
@@ -470,245 +473,326 @@ export interface AvailabilityChecker {
   reset: () => void;
 }
 
+interface AvailabilityDecisionInput {
+  available: boolean;
+  outcome: AvailabilityOutcome;
+  cause: AvailabilityCause;
+  elapsedMs: number;
+  hostStallMs?: number;
+  classifiedBy?: "probe" | "caller";
+  evidence?: ProbeEvidence;
+}
+
+type AvailabilityGeneration = ReturnType<typeof availabilityGeneration.current>;
+
+function trackLatchedUnavailable(
+  cwd: string,
+  tool: string,
+  available: boolean,
+  outcome: AvailabilityOutcome,
+): boolean {
+  const latched = available || isLatchingOutcome(outcome);
+  if (!available && latched) {
+    noteLatchedUnavailable(cwd, tool);
+  } else if (available) {
+    clearLatchedUnavailable(cwd, ...latchKeysFor(tool));
+  }
+  return latched;
+}
+
+interface AvailabilityCheckerState {
+  readonly command: string;
+  readonly versionArgs: string[];
+  readonly options: AvailabilityCheckerOptions;
+  readonly findCommand: (cwd: string) => Promise<string>;
+  readonly cacheByCwd: PathKeyedMap<AvailabilityCache>;
+  readonly inFlightByCwd: PathKeyedMap<Promise<boolean>>;
+  generation: AvailabilityGeneration;
+}
+
+function resetCheckerState(state: AvailabilityCheckerState): void {
+  state.cacheByCwd.clear();
+  state.inFlightByCwd.clear();
+  state.generation = availabilityGeneration.current();
+}
+
+function ensureCheckerGeneration(state: AvailabilityCheckerState): void {
+  if (state.generation === availabilityGeneration.current()) return;
+  resetCheckerState(state);
+}
+
+function checkerCache(state: AvailabilityCheckerState, cwd: string): AvailabilityCache {
+  ensureCheckerGeneration(state);
+  const key = path.resolve(cwd || process.cwd());
+  const existing = state.cacheByCwd.get(key);
+  if (existing) return existing;
+  const created: AvailabilityCache = {
+    available: null,
+    command: null,
+    outcome: null,
+    cause: null,
+    elapsedMs: 0,
+    retryAtMs: 0,
+    transientAttempts: 0,
+  };
+  state.cacheByCwd.set(key, created);
+  return created;
+}
+
+function recordCacheVerdict(
+  cache: AvailabilityCache,
+  verdict: AvailabilityDecisionInput,
+): number | undefined {
+  cache.available = verdict.available;
+  cache.outcome = verdict.outcome;
+  cache.cause = verdict.cause;
+  cache.elapsedMs = verdict.elapsedMs;
+  if (verdict.available || isLatchingOutcome(verdict.outcome)) {
+    cache.retryAtMs = 0;
+    cache.transientAttempts = 0;
+    return undefined;
+  }
+  cache.transientAttempts += 1;
+  const retryAfterMs = transientRetryDelayMs(cache.transientAttempts, verdict.cause);
+  cache.retryAtMs = Date.now() + retryAfterMs;
+  return retryAfterMs;
+}
+
+function noteCheckerDecision(
+  state: AvailabilityCheckerState,
+  cache: AvailabilityCache,
+  resolvedCwd: string,
+  verdict: AvailabilityDecisionInput,
+): void {
+  const retryAfterMs = recordCacheVerdict(cache, verdict);
+  const latched = trackLatchedUnavailable(
+    resolvedCwd,
+    state.command,
+    verdict.available,
+    verdict.outcome,
+  );
+  logAvailabilityDecision(
+    {
+      tool: state.command,
+      verdict: verdict.available ? "available" : "unavailable",
+      outcome: verdict.outcome,
+      cause: verdict.cause,
+      elapsedMs: verdict.elapsedMs,
+      latched,
+      ...(verdict.classifiedBy !== undefined && {
+        classifiedBy: verdict.classifiedBy,
+      }),
+      ...(verdict.evidence !== undefined && { evidence: verdict.evidence }),
+      ...(verdict.hostStallMs !== undefined && {
+        hostStallMs: verdict.hostStallMs,
+      }),
+      ...(retryAfterMs !== undefined && { retryAfterMs }),
+      budgetMs: state.options.probeTimeout ?? 5000,
+    },
+    resolvedCwd,
+  );
+}
+
+function stillLatchedUnavailable(cache: AvailabilityCache): boolean {
+  if (cache.available !== false) return false;
+  if (cache.outcome !== "transient" || Date.now() < cache.retryAtMs) return true;
+  cache.available = null;
+  return false;
+}
+
+function forgetCachedCommand(cache: AvailabilityCache): void {
+  cache.available = null;
+  cache.command = null;
+  cache.outcome = null;
+  cache.cause = null;
+}
+
+async function isDirectory(dirPath: string): Promise<boolean> {
+  try {
+    return (await fs.promises.stat(dirPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+interface VersionProbe {
+  cmd: string;
+  result: Awaited<ReturnType<typeof safeSpawnAsync>>;
+  hostStallMs: number;
+  elapsedMs: number;
+}
+
+async function runVersionProbe(
+  state: AvailabilityCheckerState,
+  resolvedCwd: string,
+): Promise<VersionProbe> {
+  const cmd = await state.findCommand(resolvedCwd);
+  const env = await state.options.environment?.(resolvedCwd);
+  const stallSampler = startHostStallSampler();
+  const startedAt = Date.now();
+  let result: Awaited<ReturnType<typeof safeSpawnAsync>>;
+  let hostStallMs: number;
+  try {
+    result = await safeSpawnAsync(cmd, state.versionArgs, {
+      timeout: state.options.probeTimeout ?? 5000,
+      cwd: resolvedCwd,
+      env,
+    });
+  } finally {
+    hostStallMs = stallSampler.stop();
+  }
+  return { cmd, result, hostStallMs, elapsedMs: Date.now() - startedAt };
+}
+
+function recordVersionProbe(
+  state: AvailabilityCheckerState,
+  cache: AvailabilityCache,
+  resolvedCwd: string,
+  probe: VersionProbe,
+): boolean {
+  const { cmd, result, hostStallMs, elapsedMs } = probe;
+  if (!result.error && result.status === 0) {
+    cache.command = cmd;
+    noteCheckerDecision(state, cache, resolvedCwd, {
+      available: true,
+      outcome: "success",
+      cause: "ok",
+      elapsedMs,
+      hostStallMs,
+      classifiedBy: "probe",
+      evidence: describeProbeEvidence(result),
+    });
+    return true;
+  }
+
+  const { outcome, cause, evidence } = classifyProbeFailure(result, {
+    hostStallMs,
+    unclassifiedFailureOutcome: state.options.unclassifiedFailureOutcome,
+  });
+  if (result.spawnFailure?.kind === "tool-not-found") resetPathWalkMemo();
+  noteCheckerDecision(state, cache, resolvedCwd, {
+    available: false,
+    outcome,
+    cause,
+    elapsedMs,
+    hostStallMs,
+    classifiedBy: "probe",
+    evidence,
+  });
+  return false;
+}
+
+async function probeAvailability(
+  state: AvailabilityCheckerState,
+  cache: AvailabilityCache,
+  resolvedCwd: string,
+): Promise<boolean> {
+  const fastPath = await state.options.fastPath?.();
+  if (fastPath) {
+    cache.command = fastPath;
+    noteCheckerDecision(state, cache, resolvedCwd, {
+      available: true,
+      outcome: "success",
+      cause: "fast-path",
+      elapsedMs: 0,
+      classifiedBy: "caller",
+    });
+    return true;
+  }
+
+  if (!(await isDirectory(resolvedCwd))) {
+    noteCheckerDecision(state, cache, resolvedCwd, {
+      available: false,
+      outcome: "non-installable",
+      cause: "bad-cwd",
+      elapsedMs: 0,
+      classifiedBy: "caller",
+    });
+    return false;
+  }
+
+  const probe = await runVersionProbe(state, resolvedCwd);
+  return recordVersionProbe(state, cache, resolvedCwd, probe);
+}
+
+function joinOrStartAvailabilityProbe(
+  state: AvailabilityCheckerState,
+  cache: AvailabilityCache,
+  resolvedCwd: string,
+): Promise<boolean> {
+  const key = path.resolve(resolvedCwd);
+  const existing = state.inFlightByCwd.get(key);
+  if (existing) return existing;
+
+  const promiseGeneration = state.generation;
+  let promise: Promise<boolean>;
+  promise = probeAvailability(state, cache, resolvedCwd).finally(() => {
+    if (state.generation === promiseGeneration && state.inFlightByCwd.get(key) === promise) {
+      state.inFlightByCwd.delete(key);
+    }
+  });
+  state.inFlightByCwd.set(key, promise);
+  return promise;
+}
+
+async function isCheckerAvailable(
+  state: AvailabilityCheckerState,
+  cwd: string | undefined,
+): Promise<boolean> {
+  ensureCheckerGeneration(state);
+  const resolvedCwd = nonEmpty(cwd) ?? process.cwd();
+  const cache = checkerCache(state, resolvedCwd);
+  if (stillLatchedUnavailable(cache)) return false;
+  if (cache.available === true && cache.command) {
+    if (await isSpawnableCommand(cache.command)) return true;
+    forgetCachedCommand(cache);
+  }
+  return joinOrStartAvailabilityProbe(state, cache, resolvedCwd);
+}
+
+function checkerVerdict(state: AvailabilityCheckerState, cwd?: string): AvailabilityVerdict {
+  ensureCheckerGeneration(state);
+  const cache = checkerCache(state, nonEmpty(cwd) ?? process.cwd());
+  return {
+    outcome: cache.outcome,
+    cause: cache.cause,
+    elapsedMs: cache.elapsedMs,
+    latched: cache.available !== false || isLatchingOutcome(cache.outcome ?? "missing"),
+    retryAtMs: cache.retryAtMs,
+  };
+}
+
 export function createAvailabilityChecker(
   command: string,
   windowsExt = "",
   versionArgs: string[] = ["--version"],
   options: AvailabilityCheckerOptions = {},
 ): AvailabilityChecker {
-  const cacheByCwd = new PathKeyedMap<AvailabilityCache>(normalizeEphemeralMapKey);
-  const inFlightByCwd = new PathKeyedMap<Promise<boolean>>(normalizeEphemeralMapKey);
-  let checkerGeneration = availabilityGeneration.current();
-
-  const findCommand = createVenvFinder(command, windowsExt);
-
-  function ensureCurrentGeneration(): void {
-    if (checkerGeneration === availabilityGeneration.current()) return;
-    cacheByCwd.clear();
-    inFlightByCwd.clear();
-    checkerGeneration = availabilityGeneration.current();
-  }
-
-  const reset = (): void => {
-    cacheByCwd.clear();
-    inFlightByCwd.clear();
-    checkerGeneration = availabilityGeneration.current();
+  const state: AvailabilityCheckerState = {
+    command,
+    versionArgs,
+    options,
+    cacheByCwd: new PathKeyedMap<AvailabilityCache>(normalizeEphemeralMapKey),
+    inFlightByCwd: new PathKeyedMap<Promise<boolean>>(normalizeEphemeralMapKey),
+    generation: availabilityGeneration.current(),
+    findCommand: createVenvFinder(command, windowsExt),
   };
 
-  function getCache(cwd: string): AvailabilityCache {
-    ensureCurrentGeneration();
-    const key = path.resolve(cwd || process.cwd());
-    const existing = cacheByCwd.get(key);
-    if (existing) return existing;
-    const created: AvailabilityCache = {
-      available: null,
-      command: null,
-      outcome: null,
-      cause: null,
-      elapsedMs: 0,
-      retryAtMs: 0,
-      transientAttempts: 0,
-    };
-    cacheByCwd.set(key, created);
-    return created;
-  }
-
-  function noteDecision(
-    cache: AvailabilityCache,
-    resolvedCwd: string,
-    verdict: {
-      available: boolean;
-      outcome: AvailabilityOutcome;
-      cause: AvailabilityCause;
-      elapsedMs: number;
-      hostStallMs?: number;
-      classifiedBy?: "probe" | "caller";
-      evidence?: ProbeEvidence;
+  return {
+    isAvailableAsync: (cwd?: string) => isCheckerAvailable(state, cwd),
+    getCommand: (cwd?: string) => {
+      ensureCheckerGeneration(state);
+      return checkerCache(state, nonEmpty(cwd) ?? process.cwd()).command;
     },
-  ): void {
-    cache.available = verdict.available;
-    cache.outcome = verdict.outcome;
-    cache.cause = verdict.cause;
-    cache.elapsedMs = verdict.elapsedMs;
-    let retryAfterMs: number | undefined;
-    if (verdict.available) {
-      cache.retryAtMs = 0;
-      cache.transientAttempts = 0;
-    } else if (isLatchingOutcome(verdict.outcome)) {
-      cache.retryAtMs = 0;
-      cache.transientAttempts = 0;
-    } else {
-      cache.transientAttempts += 1;
-      retryAfterMs = transientRetryDelayMs(cache.transientAttempts, verdict.cause);
-      cache.retryAtMs = Date.now() + retryAfterMs;
-    }
-    const latched = verdict.available || isLatchingOutcome(verdict.outcome);
-    if (!verdict.available && latched) {
-      noteLatchedUnavailable(resolvedCwd, command);
-    } else if (verdict.available) {
-      clearLatchedUnavailable(resolvedCwd, ...latchKeysFor(command));
-    }
-    logAvailabilityDecision(
-      {
-        tool: command,
-        verdict: verdict.available ? "available" : "unavailable",
-        outcome: verdict.outcome,
-        cause: verdict.cause,
-        elapsedMs: verdict.elapsedMs,
-        latched,
-        ...(verdict.classifiedBy !== undefined && {
-          classifiedBy: verdict.classifiedBy,
-        }),
-        ...(verdict.evidence !== undefined && { evidence: verdict.evidence }),
-        ...(verdict.hostStallMs !== undefined && {
-          hostStallMs: verdict.hostStallMs,
-        }),
-        ...(retryAfterMs !== undefined && { retryAfterMs }),
-        budgetMs: options.probeTimeout ?? 5000,
-      },
-      resolvedCwd,
-    );
-  }
-
-  async function isAvailableAsync(cwd?: string): Promise<boolean> {
-    ensureCurrentGeneration();
-    const resolvedCwd = cwd || process.cwd();
-    const cache = getCache(resolvedCwd);
-    if (cache.available === false) {
-      if (cache.outcome !== "transient") return false;
-      if (Date.now() < cache.retryAtMs) return false;
-      cache.available = null;
-    }
-    if (cache.available === true && cache.command) {
-      if (await isSpawnableCommand(cache.command)) return true;
-      cache.available = null;
-      cache.command = null;
-      cache.outcome = null;
-      cache.cause = null;
-    }
-
-    const key = path.resolve(resolvedCwd);
-    const existing = inFlightByCwd.get(key);
-    if (existing) return existing;
-
-    const promiseGeneration = checkerGeneration;
-    let promise: Promise<boolean>;
-    promise = (async () => {
-      const fastPath = await options.fastPath?.();
-      if (fastPath) {
-        cache.command = fastPath;
-        noteDecision(cache, resolvedCwd, {
-          available: true,
-          outcome: "success",
-          cause: "fast-path",
-          elapsedMs: 0,
-          classifiedBy: "caller",
-        });
-        return true;
-      }
-
-      try {
-        const cwdStat = await fs.promises.stat(resolvedCwd);
-        if (!cwdStat.isDirectory()) {
-          noteDecision(cache, resolvedCwd, {
-            available: false,
-            outcome: "non-installable",
-            cause: "bad-cwd",
-            elapsedMs: 0,
-            classifiedBy: "caller",
-          });
-          return false;
-        }
-      } catch {
-        noteDecision(cache, resolvedCwd, {
-          available: false,
-          outcome: "non-installable",
-          cause: "bad-cwd",
-          elapsedMs: 0,
-          classifiedBy: "caller",
-        });
-        return false;
-      }
-
-      const cmd = await findCommand(resolvedCwd);
-      const env = await options.environment?.(resolvedCwd);
-      const stallSampler = startHostStallSampler();
-      const startedAt = Date.now();
-      let result: Awaited<ReturnType<typeof safeSpawnAsync>>;
-      let hostStallMs: number;
-      try {
-        result = await safeSpawnAsync(cmd, versionArgs, {
-          timeout: options.probeTimeout ?? 5000,
-          cwd: resolvedCwd,
-          env,
-        });
-      } finally {
-        hostStallMs = stallSampler.stop();
-      }
-      const elapsedMs = Date.now() - startedAt;
-
-      if (!result.error && result.status === 0) {
-        cache.command = cmd;
-        noteDecision(cache, resolvedCwd, {
-          available: true,
-          outcome: "success",
-          cause: "ok",
-          elapsedMs,
-          hostStallMs,
-          classifiedBy: "probe",
-          evidence: describeProbeEvidence(result),
-        });
-        return true;
-      }
-
-      const { outcome, cause, evidence } = classifyProbeFailure(result, {
-        hostStallMs,
-        unclassifiedFailureOutcome: options.unclassifiedFailureOutcome,
-      });
-      if (result.spawnFailure?.kind === "tool-not-found") resetPathWalkMemo();
-      noteDecision(cache, resolvedCwd, {
-        available: false,
-        outcome,
-        cause,
-        elapsedMs,
-        hostStallMs,
-        classifiedBy: "probe",
-        evidence,
-      });
-      return false;
-    })().finally(() => {
-      if (checkerGeneration === promiseGeneration && inFlightByCwd.get(key) === promise) {
-        inFlightByCwd.delete(key);
-      }
-    });
-    inFlightByCwd.set(key, promise);
-    return promise;
-  }
-
-  function getCommand(cwd?: string): string | null {
-    ensureCurrentGeneration();
-    const cache = getCache(cwd || process.cwd());
-    return cache.command;
-  }
-
-  function getOutcome(cwd?: string): AvailabilityOutcome | null {
-    ensureCurrentGeneration();
-    return getCache(cwd || process.cwd()).outcome;
-  }
-
-  function getVerdict(cwd?: string): AvailabilityVerdict {
-    ensureCurrentGeneration();
-    const cache = getCache(cwd || process.cwd());
-    return {
-      outcome: cache.outcome,
-      cause: cache.cause,
-      elapsedMs: cache.elapsedMs,
-      latched: cache.available !== false || isLatchingOutcome(cache.outcome ?? "missing"),
-      retryAtMs: cache.retryAtMs,
-    };
-  }
-
-  return { isAvailableAsync, getCommand, getOutcome, getVerdict, reset };
+    getOutcome: (cwd?: string) => {
+      ensureCheckerGeneration(state);
+      return checkerCache(state, nonEmpty(cwd) ?? process.cwd()).outcome;
+    },
+    getVerdict: (cwd?: string) => checkerVerdict(state, cwd),
+    reset: () => {
+      resetCheckerState(state);
+    },
+  };
 }
 
 export interface CwdProbeResult extends ProbeFailureResult {
@@ -727,154 +811,164 @@ export interface CwdCachedProbe {
   reset(): void;
 }
 
+interface CwdProbeState {
+  readonly probe: (cwd: string) => Promise<CwdProbeResult>;
+  readonly options: CwdCachedProbeOptions;
+  readonly latchByCwd: PathKeyedMap<AvailabilityLatch>;
+  readonly inFlightByCwd: PathKeyedMap<Promise<boolean>>;
+  generation: AvailabilityGeneration;
+}
+
+function clearCwdProbeState(state: CwdProbeState): void {
+  state.latchByCwd.clear();
+  state.inFlightByCwd.clear();
+}
+
+function ensureCwdProbeGeneration(state: CwdProbeState): void {
+  if (state.generation === availabilityGeneration.current()) return;
+  clearCwdProbeState(state);
+  state.generation = availabilityGeneration.current();
+}
+
+function cwdProbeLatch(state: CwdProbeState, key: string): AvailabilityLatch {
+  const existing = state.latchByCwd.get(key);
+  if (existing) return existing;
+  const created = createAvailabilityLatch();
+  state.latchByCwd.set(key, created);
+  return created;
+}
+
+function noteCwdProbeDecision(
+  state: CwdProbeState,
+  latch: AvailabilityLatch,
+  key: string,
+  verdict: AvailabilityDecisionInput & { hostStallMs: number },
+): void {
+  let retryAfterMs: number | undefined;
+  if (verdict.available) {
+    latch.noteAvailable(verdict.cause);
+  } else {
+    const delay = latch.noteUnavailable(verdict.outcome, verdict.cause);
+    if (delay > 0) retryAfterMs = delay;
+  }
+  const { tool, budgetMs } = state.options;
+  const latched = trackLatchedUnavailable(key, tool, verdict.available, verdict.outcome);
+  logAvailabilityDecision(
+    {
+      tool,
+      verdict: verdict.available ? "available" : "unavailable",
+      outcome: verdict.outcome,
+      cause: verdict.cause,
+      elapsedMs: verdict.elapsedMs,
+      latched,
+      hostStallMs: verdict.hostStallMs,
+      ...(retryAfterMs !== undefined && { retryAfterMs }),
+      ...(budgetMs !== undefined && { budgetMs }),
+      classifiedBy: "probe",
+      ...(verdict.evidence !== undefined && { evidence: verdict.evidence }),
+    },
+    key,
+  );
+}
+
+async function runTimedCwdProbe(
+  state: CwdProbeState,
+  latch: AvailabilityLatch,
+  key: string,
+): Promise<boolean> {
+  const stallSampler = startHostStallSampler();
+  const startedAt = Date.now();
+  let result: CwdProbeResult | undefined;
+  let thrown: unknown;
+  try {
+    result = await state.probe(key);
+  } catch (error) {
+    thrown = error;
+  }
+  const hostStallMs = stallSampler.stop();
+  const elapsedMs = Date.now() - startedAt;
+  const probeResult: CwdProbeResult = result ?? {
+    error: thrown instanceof Error ? thrown : new Error(String(thrown)),
+  };
+
+  if (result && !result.error && result.status === 0) {
+    noteCwdProbeDecision(state, latch, key, {
+      available: true,
+      outcome: "success",
+      cause: "ok",
+      elapsedMs,
+      hostStallMs,
+      evidence: describeProbeEvidence(result, state.options.tool),
+    });
+    return true;
+  }
+
+  const { outcome, cause, evidence } = classifyProbeFailure(probeResult, {
+    hostStallMs,
+    command: state.options.tool,
+    unclassifiedFailureOutcome: state.options.unclassifiedFailureOutcome,
+  });
+  noteCwdProbeDecision(state, latch, key, {
+    available: false,
+    outcome,
+    cause,
+    elapsedMs,
+    hostStallMs,
+    evidence,
+  });
+  return false;
+}
+
+function runCwdCachedProbe(state: CwdProbeState, cwd: string): Promise<boolean> {
+  ensureCwdProbeGeneration(state);
+  const key = path.resolve(cwd || process.cwd());
+  const latch = cwdProbeLatch(state, key);
+  const memo = latch.read();
+  if (memo !== null) return Promise.resolve(memo);
+
+  const existing = state.inFlightByCwd.get(key);
+  if (existing) return existing;
+
+  const promiseGeneration = state.generation;
+  let promise: Promise<boolean>;
+  promise = runTimedCwdProbe(state, latch, key).finally(() => {
+    if (state.generation === promiseGeneration && state.inFlightByCwd.get(key) === promise) {
+      state.inFlightByCwd.delete(key);
+    }
+  });
+  state.inFlightByCwd.set(key, promise);
+  return promise;
+}
+
+function cwdProbeVerdict(state: CwdProbeState, cwd: string): AvailabilityVerdict {
+  ensureCwdProbeGeneration(state);
+  const latch = cwdProbeLatch(state, path.resolve(cwd || process.cwd()));
+  const outcome = latch.getOutcome();
+  return {
+    outcome,
+    cause: latch.getCause(),
+    elapsedMs: 0,
+    latched: outcome !== null && isLatchingOutcome(outcome),
+    retryAtMs: latch.getRetryAtMs(),
+  };
+}
+
 export function createCwdCachedProbe(
   probe: (cwd: string) => Promise<CwdProbeResult>,
   options: CwdCachedProbeOptions,
 ): CwdCachedProbe {
-  const latchByCwd = new PathKeyedMap<AvailabilityLatch>(normalizeEphemeralMapKey);
-  const inFlightByCwd = new PathKeyedMap<Promise<boolean>>(normalizeEphemeralMapKey);
-  let probeGeneration = availabilityGeneration.current();
-
-  function clear(): void {
-    latchByCwd.clear();
-    inFlightByCwd.clear();
-  }
-
-  function ensureCurrentGeneration(): void {
-    if (probeGeneration === availabilityGeneration.current()) return;
-    clear();
-    probeGeneration = availabilityGeneration.current();
-  }
-
-  function latchFor(key: string): AvailabilityLatch {
-    const existing = latchByCwd.get(key);
-    if (existing) return existing;
-    const created = createAvailabilityLatch();
-    latchByCwd.set(key, created);
-    return created;
-  }
-
-  function note(
-    latch: AvailabilityLatch,
-    key: string,
-    verdict: {
-      available: boolean;
-      outcome: AvailabilityOutcome;
-      cause: AvailabilityCause;
-      elapsedMs: number;
-      hostStallMs: number;
-      evidence?: ProbeEvidence;
-    },
-  ): void {
-    let retryAfterMs: number | undefined;
-    if (verdict.available) {
-      latch.noteAvailable(verdict.cause);
-    } else {
-      const delay = latch.noteUnavailable(verdict.outcome, verdict.cause);
-      if (delay > 0) retryAfterMs = delay;
-    }
-    const latched = verdict.available || isLatchingOutcome(verdict.outcome);
-    if (!verdict.available && latched) {
-      noteLatchedUnavailable(key, options.tool);
-    } else if (verdict.available) {
-      clearLatchedUnavailable(key, ...latchKeysFor(options.tool));
-    }
-    logAvailabilityDecision(
-      {
-        tool: options.tool,
-        verdict: verdict.available ? "available" : "unavailable",
-        outcome: verdict.outcome,
-        cause: verdict.cause,
-        elapsedMs: verdict.elapsedMs,
-        latched,
-        hostStallMs: verdict.hostStallMs,
-        ...(retryAfterMs !== undefined && { retryAfterMs }),
-        ...(options.budgetMs !== undefined && { budgetMs: options.budgetMs }),
-        classifiedBy: "probe",
-        ...(verdict.evidence !== undefined && { evidence: verdict.evidence }),
-      },
-      key,
-    );
-  }
-
-  const run = (cwd: string): Promise<boolean> => {
-    ensureCurrentGeneration();
-    const key = path.resolve(cwd || process.cwd());
-    const latch = latchFor(key);
-    const memo = latch.read();
-    if (memo !== null) return Promise.resolve(memo);
-
-    const existing = inFlightByCwd.get(key);
-    if (existing) return existing;
-
-    const promiseGeneration = probeGeneration;
-    let promise: Promise<boolean>;
-    promise = (async () => {
-      const stallSampler = startHostStallSampler();
-      const startedAt = Date.now();
-      let result: CwdProbeResult | undefined;
-      let thrown: unknown;
-      try {
-        result = await probe(key);
-      } catch (error) {
-        thrown = error;
-      }
-      const hostStallMs = stallSampler.stop();
-      const elapsedMs = Date.now() - startedAt;
-      const probeResult: CwdProbeResult = result ?? {
-        error: thrown instanceof Error ? thrown : new Error(String(thrown)),
-      };
-
-      if (result && !result.error && result.status === 0) {
-        note(latch, key, {
-          available: true,
-          outcome: "success",
-          cause: "ok",
-          elapsedMs,
-          hostStallMs,
-          evidence: describeProbeEvidence(result, options.tool),
-        });
-        return true;
-      }
-
-      const { outcome, cause, evidence } = classifyProbeFailure(probeResult, {
-        hostStallMs,
-        command: options.tool,
-        unclassifiedFailureOutcome: options.unclassifiedFailureOutcome,
-      });
-      note(latch, key, {
-        available: false,
-        outcome,
-        cause,
-        elapsedMs,
-        hostStallMs,
-        evidence,
-      });
-      return false;
-    })().finally(() => {
-      if (probeGeneration === promiseGeneration && inFlightByCwd.get(key) === promise) {
-        inFlightByCwd.delete(key);
-      }
-    });
-    inFlightByCwd.set(key, promise);
-    return promise;
+  const state: CwdProbeState = {
+    probe,
+    options,
+    latchByCwd: new PathKeyedMap<AvailabilityLatch>(normalizeEphemeralMapKey),
+    inFlightByCwd: new PathKeyedMap<Promise<boolean>>(normalizeEphemeralMapKey),
+    generation: availabilityGeneration.current(),
   };
-
-  const getVerdict = (cwd: string): AvailabilityVerdict => {
-    ensureCurrentGeneration();
-    const latch = latchFor(path.resolve(cwd || process.cwd()));
-    const outcome = latch.getOutcome();
-    return {
-      outcome,
-      cause: latch.getCause(),
-      elapsedMs: 0,
-      latched: outcome !== null && isLatchingOutcome(outcome),
-      retryAtMs: latch.getRetryAtMs(),
-    };
-  };
+  const run = (cwd: string): Promise<boolean> => runCwdCachedProbe(state, cwd);
+  const getVerdict = (cwd: string): AvailabilityVerdict => cwdProbeVerdict(state, cwd);
   const reset = (): void => {
-    clear();
-    probeGeneration = availabilityGeneration.current();
+    clearCwdProbeState(state);
+    state.generation = availabilityGeneration.current();
   };
   return Object.assign(run, { getVerdict, reset });
 }
@@ -1080,8 +1174,10 @@ export function resolveAvailableOrInstall(
 }
 
 const sgLatch = createAvailabilityLatch();
-let sgCmd: string | null = null;
-let sgCmdArgs: string[] = [];
+export type SgResolution = { kind: "binary"; command: string } | { kind: "npx" };
+
+const SG_NPX_PREFIX = ["--no", "--", "ast-grep"] as const;
+let sgResolution: SgResolution | undefined;
 let sgSweepSawTransient = false;
 let sgSweepTransientCause: AvailabilityCause = "probe-timeout";
 let sgSweepHostStallMs = 0;
@@ -1123,10 +1219,15 @@ async function probeAstGrepCommandAsync(cmd: string, argsPrefix: string[] = []):
   return false;
 }
 
+function sgBinaryExtensions(isWin: boolean, hasBash: boolean): string[] {
+  if (!isWin) return [""];
+  return hasBash ? ["", ".exe", ".cmd"] : [".cmd", ".exe", ""];
+}
+
 function buildSgLocalBins(): string[] {
   const isWin = process.platform === "win32";
-  const hasBash = !!(process.env.MSYSTEM || process.env.GIT_SHELL || process.env.BASH);
-  const extensions = isWin ? (hasBash ? ["", ".exe", ".cmd"] : [".cmd", ".exe", ""]) : [""];
+  const hasBash = [process.env.MSYSTEM, process.env.GIT_SHELL, process.env.BASH].some(Boolean);
+  const extensions = sgBinaryExtensions(isWin, hasBash);
   const binaryCandidates = ["ast-grep", "sg"].flatMap((base) =>
     extensions.map((ext) => `${base}${ext}`),
   );
@@ -1151,8 +1252,7 @@ let sgAvailabilityGeneration = availabilityGeneration.current();
 function ensureCurrentSgGeneration(): void {
   if (sgAvailabilityGeneration === availabilityGeneration.current()) return;
   sgLatch.reset();
-  sgCmd = null;
-  sgCmdArgs = [];
+  sgResolution = undefined;
   sgAvailableInFlight = null;
   sgAvailabilityGeneration = availabilityGeneration.current();
 }
@@ -1172,8 +1272,7 @@ export async function isSgAvailableAsync(): Promise<boolean> {
     sgSweepDurablyMissing = [];
     for (const localBin of buildSgLocalBins()) {
       if (await probeAstGrepCommandAsync(localBin)) {
-        sgCmd = localBin;
-        sgCmdArgs = [];
+        sgResolution = { kind: "binary", command: localBin };
         noteSgAvailable(startedAt);
         return true;
       }
@@ -1181,8 +1280,7 @@ export async function isSgAvailableAsync(): Promise<boolean> {
 
     for (const cmd of ["ast-grep", "sg"]) {
       if (await probeAstGrepCommandAsync(cmd)) {
-        sgCmd = cmd;
-        sgCmdArgs = [];
+        sgResolution = { kind: "binary", command: cmd };
         noteSgAvailable(startedAt);
         return true;
       }
@@ -1191,16 +1289,14 @@ export async function isSgAvailableAsync(): Promise<boolean> {
     for (const name of ["ast-grep", "sg"]) {
       const globalBin = await findGlobalBinary(name);
       if (globalBin && (await probeAstGrepCommandAsync(globalBin))) {
-        sgCmd = globalBin;
-        sgCmdArgs = [];
+        sgResolution = { kind: "binary", command: globalBin };
         noteSgAvailable(startedAt);
         return true;
       }
     }
 
-    if (await probeAstGrepCommandAsync("npx", ["--no", "--", "ast-grep"])) {
-      sgCmd = "npx";
-      sgCmdArgs = ["--no", "--", "ast-grep"];
+    if (await probeAstGrepCommandAsync("npx", [...SG_NPX_PREFIX])) {
+      sgResolution = { kind: "npx" };
       noteSgAvailable(startedAt);
       return true;
     }
@@ -1208,8 +1304,8 @@ export async function isSgAvailableAsync(): Promise<boolean> {
     if (
       sgSweepSawTransient &&
       sgLatch.isProvisional() &&
-      sgCmd !== null &&
-      !sgSweepDurablyMissing.includes(sgCmd)
+      sgResolution !== undefined &&
+      !sgSweepDurablyMissing.includes(sgCommandFor(sgResolution).cmd)
     ) {
       noteSgAvailable(startedAt, { retained: true });
       return true;
@@ -1278,12 +1374,14 @@ export interface ResolvedCommand {
   args: string[];
 }
 
+export function sgCommandFor(resolution: SgResolution | undefined): ResolvedCommand {
+  if (resolution?.kind === "binary") return { cmd: resolution.command, args: [] };
+  return { cmd: "npx", args: [...SG_NPX_PREFIX] };
+}
+
 export function getSgCommand(): ResolvedCommand {
   ensureCurrentSgGeneration();
-  return {
-    cmd: sgCmd ?? "npx",
-    args: sgCmdArgs.length ? sgCmdArgs : ["--no", "--", "ast-grep"],
-  };
+  return sgCommandFor(sgResolution);
 }
 
 export async function resolveLocalFirstAsync(

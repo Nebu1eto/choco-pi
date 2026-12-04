@@ -1,6 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { memoizedImport } from "../../memoized-import.ts";
-import { isFunctionValue, isObjectValue, isStringValue, type BoundaryValue } from "../boundary.ts";
 import type { CodeModeHostClient } from "./host-client.ts";
 import type {
   CodeModeToolDefinition,
@@ -49,14 +49,17 @@ export interface CodeModeExecutionClient {
 }
 
 export interface CodeModeToolProvider {
-  getTools(ctx?: BoundaryValue, registeredTools?: readonly AgentTool[]): CodeModeToolDefinition[];
-  scopeTools?(tools: CodeModeToolDefinition[], ctx?: BoundaryValue): CodeModeToolDefinition[];
+  getTools(
+    ctx?: ExtensionContext,
+    registeredTools?: readonly AgentTool[],
+  ): CodeModeToolDefinition[];
+  scopeTools?(tools: CodeModeToolDefinition[], ctx?: ExtensionContext): CodeModeToolDefinition[];
   documentationPath?: string | undefined;
-  isActive?(ctx: BoundaryValue): boolean;
+  isActive?(ctx: ExtensionContext | undefined): boolean;
   providesRenderers?: boolean | undefined;
   richRendering?(): boolean;
-  executionKind?(ctx: BoundaryValue): CodeModeExecutionKind;
-  notebookOptions?(ctx: BoundaryValue): NotebookRuntimeOptions;
+  executionKind?(ctx: ExtensionContext | undefined): CodeModeExecutionKind;
+  notebookOptions?(ctx: ExtensionContext | undefined): NotebookRuntimeOptions;
   consumeAsyncCall?(owner: string, toolCallId: string): boolean;
 }
 
@@ -86,27 +89,27 @@ export class SharedCodeModeRuntime {
     this.providers.delete(id);
   }
 
-  activeProviders(ctx?: BoundaryValue): CodeModeToolProvider[] {
+  activeProviders(ctx?: ExtensionContext): CodeModeToolProvider[] {
     return [...this.providers.values()].filter(
       (provider) => !provider.isActive || provider.isActive(ctx),
     );
   }
 
-  collectTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  collectTools(ctx?: ExtensionContext): CodeModeToolDefinition[] {
     const tools = this.collectProviderTools(ctx);
     return this.customPromptToolsSnapshot
       ? applyCustomPromptState(tools, this.customPromptToolsSnapshot)
       : tools;
   }
 
-  refreshPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  refreshPromptTools(ctx?: ExtensionContext): CodeModeToolDefinition[] {
     const tools = this.collectProviderTools(ctx);
     this.customPromptToolsSnapshot = tools.filter(isCustomTool);
     this.promptToolsLock = { owner: readPromptOwner(ctx), tools };
     return [...tools];
   }
 
-  resetPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  resetPromptTools(ctx?: ExtensionContext): CodeModeToolDefinition[] {
     this.promptSectionSnapshot = undefined;
     this.promptToolsLock = undefined;
     const tools = this.collectProviderTools(ctx);
@@ -114,7 +117,7 @@ export class SharedCodeModeRuntime {
     return tools;
   }
 
-  collectPromptTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  collectPromptTools(ctx?: ExtensionContext): CodeModeToolDefinition[] {
     const owner = readPromptOwner(ctx);
     const lock = this.promptToolsLock;
     if (lock && lock.owner === owner) return [...lock.tools];
@@ -143,7 +146,7 @@ export class SharedCodeModeRuntime {
     return this.registeredToolsSnapshot;
   }
 
-  scopeTools(tools: CodeModeToolDefinition[], ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  scopeTools(tools: CodeModeToolDefinition[], ctx?: ExtensionContext): CodeModeToolDefinition[] {
     let scoped = tools;
     for (const provider of this.activeProviders(ctx)) {
       if (provider.scopeTools) scoped = provider.scopeTools(scoped, ctx);
@@ -161,8 +164,9 @@ export class SharedCodeModeRuntime {
 
   useRichRendering(): boolean {
     return (
-      [...this.providers.values()].find((provider) => provider.richRendering)?.richRendering?.() ??
-      true
+      [...this.providers.values()]
+        .find((provider) => provider.richRendering instanceof Function)
+        ?.richRendering?.() ?? true
     );
   }
 
@@ -173,7 +177,7 @@ export class SharedCodeModeRuntime {
     return found;
   }
 
-  executionKind(ctx?: BoundaryValue): CodeModeExecutionKind {
+  executionKind(ctx?: ExtensionContext): CodeModeExecutionKind {
     const explicit = new Set(
       this.activeProviders(ctx)
         .map((provider) => provider.executionKind?.(ctx))
@@ -183,7 +187,7 @@ export class SharedCodeModeRuntime {
     return explicit.values().next().value ?? "code";
   }
 
-  async getClient(ctx?: BoundaryValue): Promise<CodeModeExecutionClient> {
+  async getClient(ctx?: ExtensionContext): Promise<CodeModeExecutionClient> {
     if (this.executionKind(ctx) === "notebook") {
       return Promise.reject(new Error("Notebook Mode is not included in choco-pi-codex"));
     }
@@ -211,7 +215,7 @@ export class SharedCodeModeRuntime {
     return this.clientPromise;
   }
 
-  prepare(ctx?: BoundaryValue): Promise<void> | undefined {
+  prepare(ctx?: ExtensionContext): Promise<void> | undefined {
     if (this.activeProviders(ctx).length === 0) return undefined;
     return this.getClient(ctx).then(() => undefined);
   }
@@ -231,7 +235,7 @@ export class SharedCodeModeRuntime {
     }
   }
 
-  private collectProviderTools(ctx?: BoundaryValue): CodeModeToolDefinition[] {
+  private collectProviderTools(ctx?: ExtensionContext): CodeModeToolDefinition[] {
     return collectUniqueTools(this.activeProviders(ctx), ctx, this.registeredToolsSnapshot);
   }
 }
@@ -240,14 +244,8 @@ function isCustomTool(tool: CodeModeToolDefinition): boolean {
   return "command" in tool;
 }
 
-function readPromptOwner(ctx?: BoundaryValue): string | undefined {
-  if (!ctx || !isObjectValue(ctx) || !("sessionManager" in ctx)) return undefined;
-  const manager = ctx.sessionManager;
-  if (!manager || !isObjectValue(manager) || !("getSessionId" in manager)) return undefined;
-  const getSessionId = manager.getSessionId;
-  if (!isFunctionValue(getSessionId)) return undefined;
-  const value: unknown = getSessionId.call(manager);
-  return isStringValue(value) ? value : undefined;
+function readPromptOwner(ctx?: ExtensionContext): string | undefined {
+  return ctx?.sessionManager.getSessionId();
 }
 
 function applyCustomPromptState(
@@ -269,7 +267,7 @@ function applyCustomPromptState(
 
 function collectUniqueTools(
   providers: CodeModeToolProvider[],
-  ctx?: BoundaryValue,
+  ctx?: ExtensionContext,
   registeredTools?: readonly AgentTool[],
 ): CodeModeToolDefinition[] {
   const tools = providers.flatMap((provider) => provider.getTools(ctx, registeredTools));

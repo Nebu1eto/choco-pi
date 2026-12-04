@@ -22,6 +22,7 @@ import {
   installPolicyObject,
   policyState,
 } from "./usage-limit-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 const DAY = 86_400_000;
 const SOL = "openai/gpt-5.6-sol";
@@ -60,7 +61,7 @@ test("a child's Fable limit closes Fable and Mythos only; Opus still spawns", as
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => promiseFrom(() => "none"),
     fallbacks: {
       tiers: {
         flagship: { primary: ["anthropic/claude-fable-5-2", SOL], next: "workhorse" },
@@ -68,7 +69,7 @@ test("a child's Fable limit closes Fable and Mythos only; Opus still spawns", as
       },
       lastResort: [],
     },
-    usageSnapshot: async () => fableOnlyExhausted(),
+    usageSnapshot: () => promiseFrom(() => fableOnlyExhausted()),
   });
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs } = harness();
@@ -154,9 +155,9 @@ test("a Fable re-check drops the stale account-wide mirror, so Opus runs again",
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => promiseFrom(() => "none"),
     fallbacks: { tiers: {}, lastResort: [] },
-    usageSnapshot: async () => fableOnlyExhausted(),
+    usageSnapshot: () => promiseFrom(() => fableOnlyExhausted()),
   });
   const installed = installPolicyObject(policy, env.owner);
   const { manager } = harness();
@@ -192,22 +193,23 @@ test("a re-check drops a recovered Fable closure but keeps an unknown-scope one 
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => promiseFrom(() => "none"),
     fallbacks: { tiers: {}, lastResort: [] },
-    usageSnapshot: async () => ({
-      observedAt: Date.now(),
-      windows: [
-        { label: "5h", percent: 30, qualifier: "used" },
-        { label: "Fable 7d", percent: 40, qualifier: "used", scope: "Fable" },
-        {
-          label: "Nova 7d",
-          percent: 100,
-          qualifier: "used",
-          eventAt: new Date(Date.now() + DAY),
-          scope: "Nova",
-        },
-      ],
-    }),
+    usageSnapshot: () =>
+      promiseFrom(() => ({
+        observedAt: Date.now(),
+        windows: [
+          { label: "5h", percent: 30, qualifier: "used" },
+          { label: "Fable 7d", percent: 40, qualifier: "used", scope: "Fable" },
+          {
+            label: "Nova 7d",
+            percent: 100,
+            qualifier: "used",
+            eventAt: new Date(Date.now() + DAY),
+            scope: "Nova",
+          },
+        ],
+      })),
   });
   const installed = installPolicyObject(policy, env.owner);
   const { manager } = harness();
@@ -246,9 +248,9 @@ test("without live usage data, a Fable 429 blocks only Fable; Opus keeps spawnin
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "auto-resume",
+    readPreference: () => promiseFrom(() => "auto-resume"),
     fallbacks: { tiers: {}, lastResort: [] },
-    usageSnapshot: async () => undefined,
+    usageSnapshot: () => promiseFrom(() => undefined),
   });
   const installed = installPolicyObject(policy, env.owner);
   const { manager, runs } = harness();
@@ -340,9 +342,9 @@ test("a policy-only exact closure refuses the model, not the provider, so workfl
   const policy = createUsageLimitPolicy({
     owner: env.owner,
     generation: 1,
-    readPreference: async () => "none",
+    readPreference: () => promiseFrom(() => "none"),
     fallbacks: { tiers: {}, lastResort: [] },
-    usageSnapshot: async () => undefined,
+    usageSnapshot: () => promiseFrom(() => undefined),
   });
   policy.closeProvider("anthropic", "default", Date.now() + DAY, {
     name: "unconfirmed",
@@ -374,9 +376,9 @@ test("a closure a success removed during the re-check is not recreated by its re
   const policy: UsageLimitPolicy = {
     owner: env.owner,
     generation: 1,
-    preference: async () => "none",
+    preference: () => promiseFrom(() => "none"),
     classify: () => undefined,
-    corroborate: async (classification) => ({ ready: false, classification }),
+    corroborate: (classification) => promiseFrom(() => ({ ready: false, classification })),
     pickFallback: () => undefined,
     closeProvider: () => undefined,
     isClosed: () => false,

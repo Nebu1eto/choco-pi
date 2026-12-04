@@ -88,7 +88,7 @@ export function makeReviewGraphBuildMetadata(
           ),
           { sourceFiles: options.sourceFileCount ?? graph.fileNodes.size },
         ),
-        options.sourceFileCountTruncated || graph.persistCoverage?.sourceFilesTruncated,
+        (options.sourceFileCountTruncated ?? false) || graph.persistCoverage?.sourceFilesTruncated,
         () => ({ sourceFilesTruncated: true }),
       ),
       { nodes: graph.nodes.size, edges: graph.edges.length },

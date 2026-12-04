@@ -225,10 +225,37 @@ function buildUserMessagesItems(config: PolishedTuiConfig): SettingItem[] {
     },
   ];
 }
-function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
-  const workingLine = config.components.workingLine;
-  const staticText = workingLine.textAnimation === "disabled";
-  const staticNote = staticText ? " Inactive in Static mode; saved for animated modes." : "";
+type WorkingLineConfig = PolishedTuiConfig["components"]["workingLine"];
+
+const WORKING_LINE_SEGMENT_ROWS = [
+  {
+    key: "tool",
+    id: "workingLineTool",
+    label: "Tool",
+    description: "Show the latest active tool.",
+  },
+  {
+    key: "elapsed",
+    id: "workingLineElapsed",
+    label: "Elapsed",
+    description: "Show whole-interaction elapsed time.",
+  },
+  {
+    key: "thought",
+    id: "workingLineThought",
+    label: "Thinking",
+    description: "Show cumulative wall-clock thinking time and active updates.",
+  },
+  {
+    key: "tokens",
+    id: "workingLineTokens",
+    label: "Tokens",
+    description:
+      "Show whole-interaction tokens as ↑input ↓output; live output may be estimated until final usage reconciles.",
+  },
+] as const;
+
+function workingLineToggleItems(workingLine: WorkingLineConfig): SettingItem[] {
   return [
     {
       id: "workingLineEnabled",
@@ -246,6 +273,16 @@ function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
       currentValue: featureValue(workingLine.turnSummary),
       values: featureStateValues,
     },
+  ];
+}
+
+function workingLineAnimationItems(workingLine: WorkingLineConfig): SettingItem[] {
+  const staticNote =
+    workingLine.textAnimation === "disabled"
+      ? " Inactive in Static mode; saved for animated modes."
+      : "";
+  const range = `${MIN_WORKING_LINE_INTERVAL_MS}–${MAX_WORKING_LINE_INTERVAL_MS} ms`;
+  return [
     {
       id: "workingLineSpinner",
       label: "Spinner",
@@ -256,7 +293,7 @@ function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
     {
       id: "workingLineSpinnerSpeed",
       label: "Spinner speed",
-      description: `Set glyph cadence (${MIN_WORKING_LINE_INTERVAL_MS}–${MAX_WORKING_LINE_INTERVAL_MS} ms).`,
+      description: `Set glyph cadence (${range}).`,
       currentValue: workingLineSpeedLabel(
         workingLine.spinnerIntervalMs,
         workingLineSpinnerSpeedPresets,
@@ -280,10 +317,28 @@ function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
     {
       id: "workingLineTextSpeed",
       label: "Text motion speed",
-      description: `Set Classic/KITT color cadence (${MIN_WORKING_LINE_INTERVAL_MS}–${MAX_WORKING_LINE_INTERVAL_MS} ms).${staticNote}`,
+      description: `Set Classic/KITT color cadence (${range}).${staticNote}`,
       currentValue: workingLineSpeedLabel(workingLine.textIntervalMs, workingLineTextSpeedPresets),
       values: speedValues(workingLineTextSpeedPresets),
     },
+  ];
+}
+
+function workingLineSegmentItems(workingLine: WorkingLineConfig): SettingItem[] {
+  return WORKING_LINE_SEGMENT_ROWS.map((row) => ({
+    id: row.id,
+    label: row.label,
+    description: row.description,
+    currentValue: featureValue(workingLine.segments[row.key]),
+    values: featureStateValues,
+  }));
+}
+
+function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
+  const workingLine = config.components.workingLine;
+  return [
+    ...workingLineToggleItems(workingLine),
+    ...workingLineAnimationItems(workingLine),
     {
       id: "workingLineColorSource",
       label: "Color source",
@@ -291,35 +346,7 @@ function buildWorkingLineItems(config: PolishedTuiConfig): SettingItem[] {
       currentValue: workingLine.colorSource,
       values: colorSourceValues,
     },
-    {
-      id: "workingLineTool",
-      label: "Tool",
-      description: "Show the latest active tool.",
-      currentValue: featureValue(workingLine.segments.tool),
-      values: featureStateValues,
-    },
-    {
-      id: "workingLineElapsed",
-      label: "Elapsed",
-      description: "Show whole-interaction elapsed time.",
-      currentValue: featureValue(workingLine.segments.elapsed),
-      values: featureStateValues,
-    },
-    {
-      id: "workingLineThought",
-      label: "Thinking",
-      description: "Show cumulative wall-clock thinking time and active updates.",
-      currentValue: featureValue(workingLine.segments.thought),
-      values: featureStateValues,
-    },
-    {
-      id: "workingLineTokens",
-      label: "Tokens",
-      description:
-        "Show whole-interaction tokens as ↑input ↓output; live output may be estimated until final usage reconciles.",
-      currentValue: featureValue(workingLine.segments.tokens),
-      values: featureStateValues,
-    },
+    ...workingLineSegmentItems(workingLine),
   ];
 }
 
@@ -440,7 +467,7 @@ function buildSegmentsItems(config: PolishedTuiConfig): SettingItem[] {
 function branchLengthValues(maxLength: GitBranchMaxLength): string[] {
   const current = String(maxLength);
   // SAFETY: the adjacent membership check restricts this string to the asserted settings option union.
-  return branchLengthPresetValues.includes(current as never)
+  return branchLengthPresetValues.includes(current)
     ? [...branchLengthPresetValues]
     : [current, ...branchLengthPresetValues];
 }

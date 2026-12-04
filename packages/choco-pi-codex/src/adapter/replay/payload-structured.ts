@@ -1,5 +1,5 @@
 import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
-import { jsonValueType, isJsonObject } from "@choco-pi/code-mode/runtime-values";
+import { jsonValueType, isJsonObject, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import type { JsonObject, BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import type {
   ResponsesInputContentItem,
@@ -14,11 +14,10 @@ export function isRecord(value: BoundaryValue): value is JsonObject {
 export function isResponsesInputContentItem(
   value: BoundaryValue,
 ): value is ResponsesInputContentItem {
-  if (!isRecord(value) || !isString(value["type"]!)) return false;
-  if (value["type"] === "input_text") return isString(value["text"]!);
-  if (value["type"] === "input_image")
-    return value["detail"] === "auto" && isString(value["image_url"]!);
-  if (value["type"] === "encrypted_content") return isString(value["encrypted_content"]!);
+  if (!isRecord(value) || !isString(value.type!)) return false;
+  if (value.type === "input_text") return isString(value.text!);
+  if (value.type === "input_image") return value.detail === "auto" && isString(value.image_url!);
+  if (value.type === "encrypted_content") return isString(value.encrypted_content!);
   return false;
 }
 export function isResponsesInputMessageRole(
@@ -36,7 +35,7 @@ export function isPreambleRole(
 export function isResponsesInputMessageItem(
   value: BoundaryValue,
 ): value is ResponsesInputMessageItem {
-  if (!isRecord(value) || !isResponsesInputMessageRole(value["role"]!)) return false;
+  if (!isRecord(value) || !isResponsesInputMessageRole(value.role)) return false;
   const { content } = value;
   return (
     isString(content) || (Array.isArray(content) && content.every(isResponsesInputContentItem))
@@ -114,22 +113,27 @@ export function cloneResponsesInputSlice(
 
 export function areEquivalentValues(left: BoundaryValue, right: BoundaryValue): boolean {
   if (Object.is(left, right)) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-    for (let index = 0; index < left.length; index++) {
-      if (!areEquivalentValues(left[index]!, right[index]!)) return false;
-    }
-    return true;
-  }
-  if (isRecord(left) || isRecord(right)) {
-    if (!isRecord(left) || !isRecord(right)) return false;
-    const leftKeys = Object.keys(left).sort();
-    const rightKeys = Object.keys(right).sort();
-    if (!areEquivalentValues(leftKeys, rightKeys)) return false;
-    for (const key of leftKeys) {
-      if (!areEquivalentValues(left[key]!, right[key]!)) return false;
-    }
-    return true;
-  }
+  if (isBoundaryArray(left) || isBoundaryArray(right)) return areEquivalentArrays(left, right);
+  if (isRecord(left) || isRecord(right)) return areEquivalentRecords(left, right);
   return false;
+}
+
+function areEquivalentArrays(left: BoundaryValue, right: BoundaryValue): boolean {
+  if (!isBoundaryArray(left) || !isBoundaryArray(right) || left.length !== right.length)
+    return false;
+  for (let index = 0; index < left.length; index++) {
+    if (!areEquivalentValues(left[index], right[index])) return false;
+  }
+  return true;
+}
+
+function areEquivalentRecords(left: BoundaryValue, right: BoundaryValue): boolean {
+  if (!isRecord(left) || !isRecord(right)) return false;
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (!areEquivalentValues(leftKeys, rightKeys)) return false;
+  for (const key of leftKeys) {
+    if (!areEquivalentValues(left[key], right[key])) return false;
+  }
+  return true;
 }

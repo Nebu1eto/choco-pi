@@ -54,7 +54,9 @@ export async function getOpenDocumentSymbols(
     return await Promise.race([
       spawned.client.documentSymbol(filePath),
       new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), timeoutMs);
+        timer = setTimeout(() => {
+          resolve(undefined);
+        }, timeoutMs);
       }),
     ]);
   } catch {

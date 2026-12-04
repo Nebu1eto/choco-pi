@@ -1,4 +1,5 @@
 import { ensureEnabledModels } from "../enabled-models.ts";
+import { nonEmptyText } from "../non-empty-text.ts";
 import { type AgentActivity, getDisplayName } from "../ui/agent-widget.ts";
 import type { ExtensionContext, AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isAdmissionOpen } from "@choco-pi/shared/stop-control";
@@ -33,22 +34,35 @@ import { getStatusNote } from "../status-note.ts";
 import { createActivityTracker, textResult, errorResult } from "./helpers.ts";
 import type { SubagentsRuntime } from "./runtime.ts";
 
-export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
-  const REVIVAL_START_DELAY_MS = 250;
+const REVIVAL_START_DELAY_MS = 250;
 
-  async function refreshAgentsForSession(): Promise<boolean> {
-    const generation = rt.state.revivalGeneration;
-    const cwd = rt.state.currentCtx?.cwd;
+export interface ResumeTargets {
+  live: AgentRecord[];
+  saved: JournalSnapshotWithMeta[];
+}
+
+class RevivalController {
+  private readonly pi: ExtensionAPI;
+  private readonly rt: SubagentsRuntime;
+  readonly revivalTrackers = new Map<string, AgentActivity>();
+
+  constructor(pi: ExtensionAPI, rt: SubagentsRuntime) {
+    this.pi = pi;
+    this.rt = rt;
+  }
+
+  async refreshAgentsForSession(): Promise<boolean> {
+    const generation = this.rt.state.revivalGeneration;
+    const cwd = this.rt.state.currentCtx?.cwd;
     await Promise.all([
-      rt.reloadCustomAgents(),
+      this.rt.reloadCustomAgents(),
       cwd === undefined ? undefined : ensureEnabledModels(cwd),
     ]);
-    return generation === rt.state.revivalGeneration;
+    return generation === this.rt.state.revivalGeneration;
   }
-  const revivalTrackers = new Map<string, AgentActivity>();
 
-  function journalEligible(ctx: ExtensionContext): boolean {
-    if (!rt.registry.ownsManagerRegistry) return false;
+  journalEligible(ctx: ExtensionContext): boolean {
+    if (!this.rt.registry.ownsManagerRegistry) return false;
     if (ctx.mode === "print" || ctx.mode === "json") return false;
     let file: string | undefined;
     try {
@@ -59,21 +73,18 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     return file !== undefined && file.length > 0;
   }
 
-  function findTopLevelDormant(ref: string): JournalAgentSnapshot | undefined {
-    const byId = rt.core.manager.getDormant(ref);
+  findTopLevelDormant(ref: string): JournalAgentSnapshot | undefined {
+    const byId = this.rt.core.manager.getDormant(ref);
     if (byId !== undefined) return byId.parentAgentId === undefined ? byId : undefined;
-    return rt.core.manager.findDormantByHandle(ref);
+    return this.rt.core.manager.findDormantByHandle(ref);
   }
 
-  function revivalCallbacks(
-    snapshot: JournalAgentSnapshot,
-    ctx: ExtensionContext,
-  ): RevivalRunCallbacks {
+  revivalCallbacks(snapshot: JournalAgentSnapshot, ctx: ExtensionContext): RevivalRunCallbacks {
     const { state, callbacks } = createActivityTracker(snapshot.options.maxTurns);
     const reopened = snapshot.sessionFile !== undefined;
     const onSessionCreated = (session: AgentSession): void => {
       callbacks.onSessionCreated(session);
-      const record = rt.core.manager.getRecord(snapshot.id);
+      const record = this.rt.core.manager.getRecord(snapshot.id);
       if (record?.outputFile) {
         record.outputCleanup = streamToOutputFile(
           session,
@@ -85,7 +96,7 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
       }
     };
     if (snapshot.parentAgentId !== undefined) return { onSessionCreated };
-    revivalTrackers.set(snapshot.id, state);
+    this.revivalTrackers.set(snapshot.id, state);
     return {
       onToolActivity: callbacks.onToolActivity,
       onTextDelta: callbacks.onTextDelta,
@@ -95,20 +106,20 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     };
   }
 
-  function onAgentRevived(record: AgentRecord): void {
-    const state = revivalTrackers.get(record.id);
-    revivalTrackers.delete(record.id);
+  onAgentRevived(record: AgentRecord): void {
+    const state = this.revivalTrackers.get(record.id);
+    this.revivalTrackers.delete(record.id);
     if (record.parentAgentId !== undefined) return;
     record.toolCallId = undefined;
-    const joinMode = resolveJoinMode(rt.state.defaultJoinMode, true);
+    const joinMode = resolveJoinMode(this.rt.state.defaultJoinMode, true);
     if (joinMode) record.joinMode = joinMode;
-    if (state !== undefined) rt.agentActivity.set(record.id, state);
-    rt.views.fleet.markRunning(record.id);
-    if (rt.state.currentCtx?.hasUI) {
-      rt.views.fleet.ensureTimer();
-      rt.views.fleet.update();
+    if (state !== undefined) this.rt.agentActivity.set(record.id, state);
+    this.rt.views.fleet.markRunning(record.id);
+    if (this.rt.state.currentCtx?.hasUI) {
+      this.rt.views.fleet.ensureTimer();
+      this.rt.views.fleet.update();
     }
-    rt.notifications.emitLifecycle("subagents:created", {
+    this.rt.notifications.emitLifecycle("subagents:created", {
       id: record.id,
       type: record.type,
       description: record.description,
@@ -116,7 +127,7 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     });
   }
 
-  function deliverRevivalReport(report: RevivalReport, ctx: ExtensionContext): void {
+  deliverRevivalReport(report: RevivalReport, ctx: ExtensionContext): void {
     const name = report.handle === undefined ? report.agentId : `@${report.handle}`;
     if (report.kind === "revived" || report.kind === "rearmed") {
       if (ctx.hasUI) ctx.ui.notify(`Subagent ${name}: ${report.message}`, "info");
@@ -131,19 +142,19 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     const content =
       `Subagent ${label} "${report.description}" was not revived after the restart ` +
       `(${report.kind}): ${report.message}\n${howToContinue}`;
-    pi.sendMessage(
+    this.pi.sendMessage(
       { customType: "subagent-revival", content, display: true },
       { deliverAs: "steer", triggerTurn: false },
     );
   }
 
-  function revivalContext(ctx: ExtensionContext, generation: number): RevivalContext {
+  revivalContext(ctx: ExtensionContext, generation: number): RevivalContext {
     const revivalCwd = ctx.cwd;
     return {
-      pi,
+      pi: this.pi,
       ctx,
       resolveType: async (type) => {
-        await Promise.all([rt.reloadCustomAgents(), ensureEnabledModels(revivalCwd)]);
+        await Promise.all([this.rt.reloadCustomAgents(), ensureEnabledModels(revivalCwd)]);
         const dispatch = resolveSpawnType(type);
         if (!dispatch.ok) return { ok: false, message: dispatch.message };
         if (dispatch.fellBackFrom !== undefined) {
@@ -151,39 +162,42 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
         }
         return { ok: true, type: dispatch.type };
       },
-      callbacksFor: (snapshot) => revivalCallbacks(snapshot, ctx),
+      callbacksFor: (snapshot) => this.revivalCallbacks(snapshot, ctx),
       onRevived: (record) => {
-        if (generation === rt.state.revivalGeneration) onAgentRevived(record);
+        if (generation === this.rt.state.revivalGeneration) this.onAgentRevived(record);
       },
       onRevivalReport: (report) => {
-        if (generation === rt.state.revivalGeneration) deliverRevivalReport(report, ctx);
+        if (generation === this.rt.state.revivalGeneration) this.deliverRevivalReport(report, ctx);
       },
     };
   }
 
-  function scheduleRevival(ctx: ExtensionContext, rootSessionId: string, generation: number) {
-    if (rt.state.revivalTimer !== undefined) clearTimeout(rt.state.revivalTimer);
-    rt.state.revivalTimer = setTimeout(() => {
-      rt.state.revivalTimer = undefined;
-      if (generation !== rt.state.revivalGeneration) return;
+  scheduleRevival(ctx: ExtensionContext, rootSessionId: string, generation: number) {
+    if (this.rt.state.revivalTimer !== undefined) clearTimeout(this.rt.state.revivalTimer);
+    this.rt.state.revivalTimer = setTimeout(() => {
+      this.rt.state.revivalTimer = undefined;
+      if (generation !== this.rt.state.revivalGeneration) return;
       if (!isAdmissionOpen(rootSessionId)) return;
       void (async () => {
-        if (!(await refreshAgentsForSession())) return;
-        if (generation !== rt.state.revivalGeneration || !isAdmissionOpen(rootSessionId)) return;
-        rt.workflowResume.resumeAfterStart(ctx, rootSessionId);
+        if (!(await this.refreshAgentsForSession())) return;
+        if (generation !== this.rt.state.revivalGeneration || !isAdmissionOpen(rootSessionId))
+          return;
+        this.rt.workflowResume.resumeAfterStart(ctx, rootSessionId);
         const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
-        await rt.core.manager.reviveFromJournal(
-          [...snapshots.values()].filter((snapshot) => !isWorkflowOwned(snapshot.agent, snapshots)),
-          revivalContext(ctx, generation),
+        await this.rt.core.manager.reviveFromJournal(
+          [...snapshots.values()].filter(
+            (snapshot) => !this.isWorkflowOwned(snapshot.agent, snapshots),
+          ),
+          this.revivalContext(ctx, generation),
         );
-      })().catch((error) => {
-        if (generation !== rt.state.revivalGeneration) return;
-        console.error("[choco-pi-subagents] Subagent revival failed", error);
+      })().catch((cause: unknown) => {
+        if (generation !== this.rt.state.revivalGeneration) return;
+        console.error("[choco-pi-subagents] Subagent revival failed", cause);
       });
     }, REVIVAL_START_DELAY_MS);
   }
 
-  function isWorkflowOwned(
+  isWorkflowOwned(
     agent: Pick<JournalAgentSnapshot, "options" | "parentAgentId">,
     snapshots: ReadonlyMap<string, JournalSnapshotWithMeta>,
   ): boolean {
@@ -194,14 +208,14 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
       const parentId: string | undefined = current.parentAgentId;
       if (parentId === undefined || seen.has(parentId)) return false;
       seen.add(parentId);
-      const live = rt.core.manager.getRecord(parentId);
+      const live = this.rt.core.manager.getRecord(parentId);
       if (live?.workflowId !== undefined) return true;
       current = snapshots.get(parentId)?.agent;
     }
     return false;
   }
 
-  function isDescendantOf(
+  isDescendantOf(
     agent: Pick<JournalAgentSnapshot, "parentAgentId">,
     ancestorId: string,
     snapshots: ReadonlyMap<string, JournalSnapshotWithMeta>,
@@ -213,27 +227,27 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
       seen.add(parentId);
       parentId =
         snapshots.get(parentId)?.agent.parentAgentId ??
-        rt.core.manager.getRecord(parentId)?.parentAgentId;
+        this.rt.core.manager.getRecord(parentId)?.parentAgentId;
     }
     return false;
   }
 
-  async function resumeLiveRecord(
+  async resumeLiveRecord(
     ctx: ExtensionContext,
     record: AgentRecord,
     prompt: string,
   ): Promise<boolean> {
-    const admission = await rt.registry.admitReviewRound(
+    const admission = await this.rt.registry.admitReviewRound(
       ctx,
       record.type,
       record.verdictTask?.workTask,
       "agent-resume",
     );
     if (admission.kind === "refused") return false;
-    const reviewTicket = rt.registry.ticketOf(admission);
+    const reviewTicket = this.rt.registry.ticketOf(admission);
     let resumed: AgentRecord | undefined;
     try {
-      resumed = await rt.core.manager.resume(record.id, prompt, undefined, {
+      resumed = await this.rt.core.manager.resume(record.id, prompt, undefined, {
         isBackground: true,
         reviewTicket,
       });
@@ -241,48 +255,48 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
       resumed = undefined;
     }
     if (resumed === undefined) {
-      if (reviewTicket !== undefined) await rt.registry.reviewRounds.release(reviewTicket);
+      if (reviewTicket !== undefined) await this.rt.registry.reviewRounds.release(reviewTicket);
       return false;
     }
-    rt.views.fleet.markRunning(record.id);
-    rt.views.fleet.update();
+    this.rt.views.fleet.markRunning(record.id);
+    this.rt.views.fleet.update();
     return true;
   }
 
-  function reviveDescendants(
+  reviveDescendants(
     ctx: ExtensionContext,
     parentId: string,
     stoppedEpoch: number | undefined,
   ): void {
-    const root = rt.state.activeRootSessionId;
+    const root = this.rt.state.activeRootSessionId;
     if (root === undefined) return;
-    const generation = rt.state.revivalGeneration;
+    const generation = this.rt.state.revivalGeneration;
     const snapshots = reduceJournal(ctx.sessionManager.getEntries(), root);
     if (stoppedEpoch !== undefined) {
       const prompt = buildInterruptionPrompt({ unclean: false, steers: [], cause: "stop" });
-      for (const record of rt.core.manager.listAgents()) {
+      for (const record of this.rt.core.manager.listAgents()) {
         if (record.stoppedEpoch !== stoppedEpoch || record.status !== "stopped") continue;
-        if (!isDescendantOf(record, parentId, snapshots)) continue;
-        void resumeLiveRecord(ctx, record, prompt);
+        if (!this.isDescendantOf(record, parentId, snapshots)) continue;
+        void this.resumeLiveRecord(ctx, record, prompt);
       }
     }
     const saved = [...snapshots.values()].filter(
       (snapshot) =>
-        rt.core.manager.getRecord(snapshot.agent.id) === undefined &&
-        isDescendantOf(snapshot.agent, parentId, snapshots),
+        this.rt.core.manager.getRecord(snapshot.agent.id) === undefined &&
+        this.isDescendantOf(snapshot.agent, parentId, snapshots),
     );
     if (saved.length === 0) return;
-    rt.core.manager
-      .reviveFromJournal(saved, revivalContext(ctx, generation), { stoppedEpoch })
-      .catch((error) => {
-        if (generation !== rt.state.revivalGeneration) return;
-        console.error("[choco-pi-subagents] Subagent revival failed", error);
+    this.rt.core.manager
+      .reviveFromJournal(saved, this.revivalContext(ctx, generation), { stoppedEpoch })
+      .catch((cause: unknown) => {
+        if (generation !== this.rt.state.revivalGeneration) return;
+        console.error("[choco-pi-subagents] Subagent revival failed", cause);
       });
   }
 
-  function resumeTargets(ctx: ExtensionContext, rootSessionId: string, stoppedEpoch: number) {
+  resumeTargets(ctx: ExtensionContext, rootSessionId: string, stoppedEpoch: number) {
     const snapshots = reduceJournal(ctx.sessionManager.getEntries(), rootSessionId);
-    const live = rt.core.manager
+    const live = this.rt.core.manager
       .listAgents()
       .filter(
         (record) =>
@@ -290,12 +304,12 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
           record.status === "stopped" &&
           record.workflowId === undefined &&
           !record.sideConversation &&
-          !isWorkflowOwned({ options: {}, parentAgentId: record.parentAgentId }, snapshots),
+          !this.isWorkflowOwned({ options: {}, parentAgentId: record.parentAgentId }, snapshots),
       );
     const saved = [...snapshots.values()].filter((snapshot) => {
       const agent = snapshot.agent;
-      if (rt.core.manager.getRecord(agent.id) !== undefined) return false;
-      if (isWorkflowOwned(agent, snapshots)) return false;
+      if (this.rt.core.manager.getRecord(agent.id) !== undefined) return false;
+      if (this.isWorkflowOwned(agent, snapshots)) return false;
       if (agent.stoppedEpoch === stoppedEpoch) return isResumableAfterStop(agent);
       const disposition = startupDisposition(snapshot).kind;
       return disposition === "revive" || disposition === "rearm-wait";
@@ -303,21 +317,25 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     return { live, saved };
   }
 
-  async function resumeAfterReopen(
+  async resumeAfterReopen(
     ctx: ExtensionContext,
-    targets: ReturnType<typeof resumeTargets>,
+    targets: ResumeTargets,
     stoppedEpoch: number,
   ): Promise<void> {
-    const generation = rt.state.revivalGeneration;
+    const generation = this.rt.state.revivalGeneration;
     const prompt = buildInterruptionPrompt({ unclean: false, steers: [], cause: "stop" });
-    await Promise.all(targets.live.map((record) => resumeLiveRecord(ctx, record, prompt)));
-    if (generation !== rt.state.revivalGeneration || targets.saved.length === 0) return;
-    await rt.core.manager.reviveFromJournal(targets.saved, revivalContext(ctx, generation), {
-      stoppedEpoch,
-    });
+    await Promise.all(targets.live.map((record) => this.resumeLiveRecord(ctx, record, prompt)));
+    if (generation !== this.rt.state.revivalGeneration || targets.saved.length === 0) return;
+    await this.rt.core.manager.reviveFromJournal(
+      targets.saved,
+      this.revivalContext(ctx, generation),
+      {
+        stoppedEpoch,
+      },
+    );
   }
 
-  async function resumeDormantFromTool(
+  async resumeDormantFromTool(
     ctx: ExtensionContext,
     dormant: JournalAgentSnapshot,
     prompt: string,
@@ -326,15 +344,15 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     workTask: string | undefined,
   ) {
     const id = dormant.id;
-    if (rt.core.manager.isRevivalPending(id)) {
+    if (this.rt.core.manager.isRevivalPending(id)) {
       return textResult(
         `Agent "${id}" is being revived right now. ${TERMINAL_RESULT_RETRIEVAL_GUIDANCE}`,
       );
     }
-    await rt.core.manager.refreshResumeProvider(id, model, ctx);
+    await this.rt.core.manager.refreshResumeProvider(id, model, ctx);
     let resumable: boolean;
     try {
-      resumable = rt.core.manager.assertResumable(id, model, { dormant: true, ctx });
+      resumable = this.rt.core.manager.assertResumable(id, model, { dormant: true, ctx });
     } catch (error) {
       if (error instanceof ResumeModelError) {
         return textResult(`Failed to resume agent "${id}": ${error.message}`);
@@ -346,7 +364,7 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
         `Agent "${id}" has no saved session to resume (saved status: ${dormant.status}).`,
       );
     }
-    const admission = await rt.registry.admitReviewRound(
+    const admission = await this.rt.registry.admitReviewRound(
       ctx,
       dormant.type,
       workTask,
@@ -355,17 +373,18 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     if (admission.kind === "refused") return textResult(admission.message);
     let record: AgentRecord;
     try {
-      record = await rt.core.manager.resumeDormant(
+      record = await this.rt.core.manager.resumeDormant(
         id,
         prompt,
-        revivalContext(ctx, rt.state.revivalGeneration),
+        this.revivalContext(ctx, this.rt.state.revivalGeneration),
         {
           model,
-          reviewTicket: rt.registry.ticketOf(admission),
+          reviewTicket: this.rt.registry.ticketOf(admission),
         },
       );
     } catch (error) {
-      if (admission.kind === "admitted") await rt.registry.reviewRounds.release(admission.ticket);
+      if (admission.kind === "admitted")
+        await this.rt.registry.reviewRounds.release(admission.ticket);
       return textResult(
         `Failed to resume agent "${id}": ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -374,13 +393,13 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     const isQueued = record.status === "queued";
     const address = record.alias ?? record.handle ?? record.id;
     return textResult(
-      `${rt.registry.noticeOf(admission)}Agent ${isQueued ? "queued" : "resumed"} in background from its saved session (it was not running: ${dormant.status}).\n` +
+      `${this.rt.registry.noticeOf(admission)}Agent ${isQueued ? "queued" : "resumed"} in background from its saved session (it was not running: ${dormant.status}).\n` +
         `Agent ID: ${id}\n` +
         `Alias: @${address}\n` +
         `Type: ${record.type}\n` +
         (record.outputFile ? `Output file: ${record.outputFile}\n` : "") +
         (isQueued
-          ? `Position: queued (cap ${formatConcurrencyCap(rt.core.manager.getMaxConcurrent())})\n`
+          ? `Position: queued (cap ${formatConcurrencyCap(this.rt.core.manager.getMaxConcurrent())})\n`
           : "") +
         `\nYou will be notified when this agent completes.\n` +
         `${TERMINAL_RESULT_RETRIEVAL_GUIDANCE} Use agent_message to send it messages.`,
@@ -388,13 +407,13 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     );
   }
 
-  function readDormantResult(dormant: JournalAgentSnapshot, verbose: boolean | undefined) {
+  readDormantResult(dormant: JournalAgentSnapshot, verbose: boolean | undefined) {
     if (isDormantRunUnfinished(dormant.status)) {
       return textResult(formatDormantNotRunning(dormant));
     }
     if (dormant.resultConsumed) return errorResult(formatDormantResultConsumed(dormant));
-    rt.core.manager.markDormantResultConsumed(dormant.id);
-    rt.notifications.cancelNudge(dormant.id);
+    this.rt.core.manager.markDormantResultConsumed(dormant.id);
+    this.rt.notifications.cancelNudge(dormant.id);
     let output =
       `Agent: ${dormant.id}\n` +
       `Type: ${getDisplayName(dormant.type)} | Status: ${dormant.status}${getStatusNote(dormant.status)} | Not running (saved result)\n` +
@@ -402,26 +421,28 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
     output +=
       dormant.status === "error"
         ? `Error: ${dormant.error ?? "unknown error"}`
-        : dormant.result?.trim() || dormant.error?.trim() || "No output.";
+        : (nonEmptyText(dormant.result?.trim()) ??
+          nonEmptyText(dormant.error?.trim()) ??
+          "No output.");
     if (verbose && dormant.sessionFile !== undefined) {
       output += `\n\nFull conversation: ${dormant.sessionFile}`;
     }
     return textResult(output);
   }
 
-  function stopDormantAgent(ref: string, dormant: JournalAgentSnapshot) {
+  stopDormantAgent(ref: string, dormant: JournalAgentSnapshot) {
     if (!isDormantRunUnfinished(dormant.status)) {
       return textResult(
         `Agent "${ref}" is not running (status: ${dormant.status}); nothing to stop.` +
           (dormant.resultConsumed ? "" : " Its result is readable once with get_subagent_result."),
       );
     }
-    if (rt.core.manager.isRevivalPending(dormant.id)) {
+    if (this.rt.core.manager.isRevivalPending(dormant.id)) {
       return errorResult(
         `Agent "${ref}" is being revived right now; call stop_subagent again in a moment.`,
       );
     }
-    if (rt.core.manager.stopDormant(dormant.id) === undefined) {
+    if (this.rt.core.manager.stopDormant(dormant.id) === undefined) {
       return errorResult(`Failed to stop agent ${dormant.id}.`);
     }
     return textResult(
@@ -429,19 +450,22 @@ export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
         "It is now marked stopped and will not be revived. Resume it later with Agent resume if needed.",
     );
   }
+}
 
+export function installRevival(pi: ExtensionAPI, rt: SubagentsRuntime) {
+  const revival = new RevivalController(pi, rt);
   return {
-    journalEligible,
-    scheduleRevival,
-    revivalContext,
-    reviveDescendants,
-    resumeTargets,
-    resumeAfterReopen,
-    refreshAgentsForSession,
-    revivalTrackers,
-    findTopLevelDormant,
-    resumeDormantFromTool,
-    readDormantResult,
-    stopDormantAgent,
+    journalEligible: revival.journalEligible.bind(revival),
+    scheduleRevival: revival.scheduleRevival.bind(revival),
+    revivalContext: revival.revivalContext.bind(revival),
+    reviveDescendants: revival.reviveDescendants.bind(revival),
+    resumeTargets: revival.resumeTargets.bind(revival),
+    resumeAfterReopen: revival.resumeAfterReopen.bind(revival),
+    refreshAgentsForSession: revival.refreshAgentsForSession.bind(revival),
+    revivalTrackers: revival.revivalTrackers,
+    findTopLevelDormant: revival.findTopLevelDormant.bind(revival),
+    resumeDormantFromTool: revival.resumeDormantFromTool.bind(revival),
+    readDormantResult: revival.readDormantResult.bind(revival),
+    stopDormantAgent: revival.stopDormantAgent.bind(revival),
   };
 }

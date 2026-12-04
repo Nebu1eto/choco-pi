@@ -64,7 +64,7 @@ export function createGoalPersistence(deps: GoalPersistenceDeps) {
   };
 
   const maybeFlushRuntimePersistence = (source: GoalEntrySource): void => {
-    if (!goal || goal.status !== "active") {
+    if (goal?.status !== "active") {
       return;
     }
     const now = Date.now();

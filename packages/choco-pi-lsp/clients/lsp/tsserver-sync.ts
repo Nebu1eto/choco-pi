@@ -3,6 +3,8 @@ import { finiteNum } from "./schema-guards.ts";
 import type { LSPDiagnostic } from "./client.ts";
 import { logLatency } from "../latency-logger.ts";
 import { normalizeMapKey } from "../path-utils.ts";
+import { isRuntimeArray, type RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
 export interface TsserverSyncRawDiagnostic {
   message: string;
@@ -86,27 +88,35 @@ export interface TsserverProjectIdentity {
 
 const INFERRED_PROJECT_SENTINEL = /^(?:[A-Za-z]:)?[/\\]dev[/\\]null[/\\]inferredProject\d*\*?$/i;
 
-export function classifyProjectInfo<T>(body: T): TsserverProjectIdentity {
+function projectKindFor(
+  configFile: string | undefined,
+  inferred: boolean,
+): TsserverProjectIdentity["projectKind"] {
+  if (!configFile) return "unassociated";
+  if (inferred) return "inferred";
+  return /(?:^|[/\\])(?:tsconfig|jsconfig)\.json$/i.test(configFile)
+    ? "configured"
+    : "unassociated";
+}
+
+function projectAssociationFor(
+  languageServiceDisabled: boolean,
+  projectKind: TsserverProjectIdentity["projectKind"],
+): TsserverProjectIdentity["association"] {
+  if (languageServiceDisabled) return "language-service-disabled";
+  return projectKind === "unassociated" ? "unassociated" : "associated";
+}
+
+export function classifyProjectInfo(body: RuntimeValue): TsserverProjectIdentity {
   if (!isProjectInfo(body)) {
     return { projectKind: "unassociated", association: "unassociated" };
   }
-  const configFile = body.configFileName || undefined;
+  const configFile = nonEmpty(body.configFileName);
   const inferred = configFile ? INFERRED_PROJECT_SENTINEL.test(configFile) : false;
-  const projectKind = configFile
-    ? inferred
-      ? "inferred"
-      : /(?:^|[/\\])(?:tsconfig|jsconfig)\.json$/i.test(configFile)
-        ? "configured"
-        : "unassociated"
-    : "unassociated";
+  const projectKind = projectKindFor(configFile, inferred);
   const identity: TsserverProjectIdentity = {
     projectKind,
-    association:
-      body.languageServiceDisabled === true
-        ? "language-service-disabled"
-        : projectKind === "unassociated"
-          ? "unassociated"
-          : "associated",
+    association: projectAssociationFor(body.languageServiceDisabled === true, projectKind),
   };
   if (configFile) identity.configFile = configFile;
   return identity;
@@ -120,7 +130,7 @@ export async function probeTsserverProjectIdentity(
   const logOutcome = (
     outcome: "ok" | "not-executed" | "no-response" | "unsuccessful" | "threw",
     metadata: IdentityLatencyMetadata = {},
-  ) =>
+  ) => {
     logLatency({
       type: "phase",
       phase: "lsp_typescript_project_identity",
@@ -134,6 +144,7 @@ export async function probeTsserverProjectIdentity(
         ...metadata,
       },
     });
+  };
   if (
     options.serverId !== "typescript" ||
     options.launchVariant !== "classic" ||
@@ -251,7 +262,7 @@ export async function runTsserverSyncCommand(
   ]);
   if (!outcome.executed) return undefined;
   const result = outcome.result;
-  if (!isTsserverResponse(result) || result.success !== true || !Array.isArray(result.body)) {
+  if (!isTsserverResponse(result) || result.success !== true || !isRuntimeArray(result.body)) {
     return undefined;
   }
   return result.body.filter(isTsserverSyncRawDiagnostic);

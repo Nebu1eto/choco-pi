@@ -32,96 +32,136 @@ export interface ShellCommandSegment {
   unsupported: boolean;
 }
 
-export function tokenizeShellCommand(command: string): ShellCommandSegment[] {
-  const segments: ShellCommandSegment[] = [];
-  let tokens: string[] = [];
-  let word = "";
-  let quote: "single" | "double" | undefined;
-  let escaped = false;
-  let unsupported = false;
-  let atTokenStart = true;
-  const flushWord = () => {
-    if (word) tokens.push(word);
-    word = "";
-    atTokenStart = true;
-  };
-  const flushSegment = () => {
-    flushWord();
-    if (tokens.length > 0 || unsupported) segments.push({ tokens, unsupported });
-    tokens = [];
-    unsupported = false;
-    atTokenStart = true;
-  };
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    const next = command[i + 1];
-    if (quote === "single") {
-      if (ch === "'") quote = undefined;
-      else word += ch;
-      continue;
-    }
-    if (quote === "double") {
-      if (escaped) {
-        word += ch;
-        escaped = false;
-      } else if (ch === "\\") escaped = true;
-      else if (ch === '"') quote = undefined;
-      else word += ch;
-      continue;
-    }
-    if (escaped) {
-      if (ch !== "\n") word += ch;
-      escaped = false;
-      atTokenStart = false;
-      continue;
-    }
-    if (ch === "\\") {
-      if (next === "\n" || /[\s\\'";$|&<>]/.test(next ?? "")) {
-        escaped = true;
-      } else {
-        word += ch;
-        atTokenStart = false;
-      }
-      atTokenStart = false;
-      continue;
-    }
-    if (ch === "'") {
-      quote = "single";
-      atTokenStart = false;
-      continue;
-    }
-    if (ch === '"') {
-      quote = "double";
-      atTokenStart = false;
-      continue;
-    }
-    if (ch === "#" && atTokenStart) {
-      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      flushWord();
-      continue;
-    }
-    if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
-      flushWord();
-      if (ch === "|" && next === "|") i++;
-      else if (ch === "&" && next === "&") i++;
-      else if (ch === "|" || ch === "&") unsupported = true;
-      flushSegment();
-      continue;
-    }
-    if (ch === "<" || ch === ">") {
-      flushWord();
-      unsupported = true;
-      continue;
-    }
-    word += ch;
-    atTokenStart = false;
+type ShellQuote = "single" | "double";
+
+interface ShellTokenizer {
+  readonly command: string;
+  readonly segments: ShellCommandSegment[];
+  index: number;
+  tokens: string[];
+  word: string;
+  quote: ShellQuote | undefined;
+  escaped: boolean;
+  unsupported: boolean;
+  atTokenStart: boolean;
+}
+
+const ESCAPABLE_AFTER_BACKSLASH = /[\s\\'";$|&<>]/;
+const SEGMENT_SEPARATORS = new Set([";", "\n", "|", "&"]);
+
+function flushShellWord(tokenizer: ShellTokenizer): void {
+  if (tokenizer.word) tokenizer.tokens.push(tokenizer.word);
+  tokenizer.word = "";
+  tokenizer.atTokenStart = true;
+}
+
+function flushShellSegment(tokenizer: ShellTokenizer): void {
+  flushShellWord(tokenizer);
+  if (tokenizer.tokens.length > 0 || tokenizer.unsupported) {
+    tokenizer.segments.push({ tokens: tokenizer.tokens, unsupported: tokenizer.unsupported });
   }
-  if (quote || escaped) unsupported = true;
-  flushSegment();
-  return segments;
+  tokenizer.tokens = [];
+  tokenizer.unsupported = false;
+  tokenizer.atTokenStart = true;
+}
+
+function consumeSingleQuoted(tokenizer: ShellTokenizer, ch: string): void {
+  if (ch === "'") tokenizer.quote = undefined;
+  else tokenizer.word += ch;
+}
+
+function consumeDoubleQuoted(tokenizer: ShellTokenizer, ch: string): void {
+  if (tokenizer.escaped) {
+    tokenizer.word += ch;
+    tokenizer.escaped = false;
+  } else if (ch === "\\") {
+    tokenizer.escaped = true;
+  } else if (ch === '"') {
+    tokenizer.quote = undefined;
+  } else {
+    tokenizer.word += ch;
+  }
+}
+
+function consumeEscaped(tokenizer: ShellTokenizer, ch: string): void {
+  if (ch !== "\n") tokenizer.word += ch;
+  tokenizer.escaped = false;
+  tokenizer.atTokenStart = false;
+}
+
+function startShellEscape(tokenizer: ShellTokenizer, next: string): void {
+  if (next === "\n" || ESCAPABLE_AFTER_BACKSLASH.test(next)) tokenizer.escaped = true;
+  else tokenizer.word += "\\";
+  tokenizer.atTokenStart = false;
+}
+
+function openShellQuote(tokenizer: ShellTokenizer, quote: ShellQuote): void {
+  tokenizer.quote = quote;
+  tokenizer.atTokenStart = false;
+}
+
+function skipShellComment(tokenizer: ShellTokenizer): void {
+  const { command } = tokenizer;
+  while (tokenizer.index + 1 < command.length && command[tokenizer.index + 1] !== "\n") {
+    tokenizer.index += 1;
+  }
+}
+
+function endShellSegment(tokenizer: ShellTokenizer, ch: string, next: string): void {
+  flushShellWord(tokenizer);
+  const isOperatorChar = ch === "|" || ch === "&";
+  if (isOperatorChar && next === ch) tokenizer.index += 1;
+  else if (isOperatorChar) tokenizer.unsupported = true;
+  flushShellSegment(tokenizer);
+}
+
+function consumeUnquoted(tokenizer: ShellTokenizer, ch: string): void {
+  const next = tokenizer.command.charAt(tokenizer.index + 1);
+  if (ch === "\\") {
+    startShellEscape(tokenizer, next);
+  } else if (ch === "'") {
+    openShellQuote(tokenizer, "single");
+  } else if (ch === '"') {
+    openShellQuote(tokenizer, "double");
+  } else if (ch === "#" && tokenizer.atTokenStart) {
+    skipShellComment(tokenizer);
+  } else if (/\s/.test(ch)) {
+    flushShellWord(tokenizer);
+  } else if (SEGMENT_SEPARATORS.has(ch)) {
+    endShellSegment(tokenizer, ch, next);
+  } else if (ch === "<" || ch === ">") {
+    flushShellWord(tokenizer);
+    tokenizer.unsupported = true;
+  } else {
+    tokenizer.word += ch;
+    tokenizer.atTokenStart = false;
+  }
+}
+
+function consumeShellChar(tokenizer: ShellTokenizer): void {
+  const ch = tokenizer.command.charAt(tokenizer.index);
+  if (tokenizer.quote === "single") consumeSingleQuoted(tokenizer, ch);
+  else if (tokenizer.quote === "double") consumeDoubleQuoted(tokenizer, ch);
+  else if (tokenizer.escaped) consumeEscaped(tokenizer, ch);
+  else consumeUnquoted(tokenizer, ch);
+}
+
+export function tokenizeShellCommand(command: string): ShellCommandSegment[] {
+  const tokenizer: ShellTokenizer = {
+    command,
+    segments: [],
+    index: 0,
+    tokens: [],
+    word: "",
+    quote: undefined,
+    escaped: false,
+    unsupported: false,
+    atTokenStart: true,
+  };
+  for (; tokenizer.index < command.length; tokenizer.index += 1) consumeShellChar(tokenizer);
+  if (tokenizer.quote || tokenizer.escaped) tokenizer.unsupported = true;
+  flushShellSegment(tokenizer);
+  return tokenizer.segments;
 }
 
 function resolveCandidate(token: string, cwd: string): string | null {
@@ -143,133 +183,197 @@ function commandSegments(command: string): string[][] {
   return tokenizeShellCommand(command).map((segment) => segment.tokens);
 }
 
+interface QuoteState {
+  quote: ShellQuote | undefined;
+  escaped: boolean;
+}
+
+function consumeDoubleQuotedRedirectChar(state: QuoteState, ch: string): void {
+  if (state.escaped) state.escaped = false;
+  else if (ch === "\\") state.escaped = true;
+  else if (ch === '"') state.quote = undefined;
+}
+
+function consumedByQuoting(state: QuoteState, ch: string): boolean {
+  if (state.quote === "single") {
+    if (ch === "'") state.quote = undefined;
+    return true;
+  }
+  if (state.quote === "double") {
+    consumeDoubleQuotedRedirectChar(state, ch);
+    return true;
+  }
+  if (state.escaped) {
+    state.escaped = false;
+    return true;
+  }
+  if (ch === "\\") {
+    state.escaped = true;
+    return true;
+  }
+  if (ch === "'" || ch === '"') {
+    state.quote = ch === "'" ? "single" : "double";
+    return true;
+  }
+  return false;
+}
+
+function skipWhitespaceAfter(command: string, index: number): number {
+  let i = index;
+  while (i + 1 < command.length && /\s/.test(command[i + 1])) i += 1;
+  return i;
+}
+
+const REDIRECT_TARGET_TERMINATORS = new Set([";", "|", "&"]);
+
+interface RedirectTarget {
+  target: string;
+  end: number;
+}
+
+function readRedirectTarget(command: string, redirectIndex: number): RedirectTarget {
+  let i = skipWhitespaceAfter(command, redirectIndex);
+  if (command[i + 1] === ">") i += 1;
+  i = skipWhitespaceAfter(command, i);
+  let target = "";
+  for (i += 1; i < command.length; i += 1) {
+    const next = command[i];
+    if (/\s/.test(next) || REDIRECT_TARGET_TERMINATORS.has(next)) return { target, end: i - 1 };
+    target += next;
+  }
+  return { target, end: i };
+}
+
 function extractRedirectTargets(command: string): string[] {
   const targets: string[] = [];
-  let quote: "single" | "double" | undefined;
-  let escaped = false;
+  const state: QuoteState = { quote: undefined, escaped: false };
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
-    if (quote === "single") {
-      if (ch === "'") quote = undefined;
-      continue;
-    }
-    if (quote === "double") {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') quote = undefined;
-      continue;
-    }
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'") {
-      quote = "single";
-      continue;
-    }
-    if (ch === '"') {
-      quote = "double";
-      continue;
-    }
-    if (ch !== ">") continue;
-    while (i + 1 < command.length && /\s/.test(command[i + 1])) i += 1;
-    if (command[i + 1] === ">") i += 1;
-    while (i + 1 < command.length && /\s/.test(command[i + 1])) i += 1;
-    let target = "";
-    for (i += 1; i < command.length; i += 1) {
-      const next = command[i];
-      if (/\s/.test(next) || next === ";" || next === "|" || next === "&") {
-        i -= 1;
-        break;
-      }
-      target += next;
-    }
-    if (target) targets.push(target);
+    if (consumedByQuoting(state, ch) || ch !== ">") continue;
+    const redirect = readRedirectTarget(command, i);
+    i = redirect.end;
+    if (redirect.target) targets.push(redirect.target);
   }
   return targets;
 }
 
-export function extractReadPathsFromCommand(command: string, cwd: string): ReadSpan[] {
-  const spans: ReadSpan[] = [];
-  const seen = new Set<string>();
+interface ReadableFile {
+  abs: string;
+  total: number;
+}
 
-  const resolveFile = (token: string): { abs: string; total: number } | null => {
-    const abs = resolveCandidate(token, cwd);
-    if (!abs) return null;
-    try {
-      if (!nodeFs.statSync(abs).isFile()) return null;
-    } catch {
-      return null;
+function resolveReadableFile(token: string, cwd: string): ReadableFile | null {
+  const abs = resolveCandidate(token, cwd);
+  if (!abs) return null;
+  try {
+    if (!nodeFs.statSync(abs).isFile()) return null;
+  } catch {
+    return null;
+  }
+  return { abs, total: countFileLines(abs) };
+}
+
+interface ReadSpanCollector {
+  readonly cwd: string;
+  readonly spans: ReadSpan[];
+  readonly seen: Set<string>;
+}
+
+function addReadSpan(
+  collector: ReadSpanCollector,
+  token: string,
+  start: number,
+  count: number,
+): void {
+  const file = resolveReadableFile(token, collector.cwd);
+  if (!file) return;
+  const offset = Math.min(Math.max(1, start), file.total);
+  const limit = Math.min(count, file.total - offset + 1);
+  if (limit < 1) return;
+  const key = `${file.abs}:${offset}:${limit}`;
+  if (collector.seen.has(key)) return;
+  collector.seen.add(key);
+  collector.spans.push({ filePath: file.abs, offset, limit });
+}
+
+function collectWholeFileReads(collector: ReadSpanCollector, args: string[]): void {
+  for (const arg of args) addReadSpan(collector, arg, 1, Number.MAX_SAFE_INTEGER);
+}
+
+interface HeadTailArgs {
+  count: number | undefined;
+  files: string[];
+}
+
+function parseHeadTailArgs(args: string[]): HeadTailArgs {
+  let count: number | undefined;
+  const files: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-n" || arg === "-c") {
+      const next = args[i + 1];
+      if (next !== undefined) {
+        count = parseCountFlag(next) ?? count;
+        i++;
+      }
+    } else if (/^-n?\d+$/.test(arg)) {
+      count = parseCountFlag(arg) ?? count;
+    } else if (!arg.startsWith("-")) {
+      files.push(arg);
     }
-    return { abs, total: countFileLines(abs) };
-  };
+  }
+  return { count, files };
+}
 
-  const addSpan = (token: string, start: number, count: number) => {
-    const file = resolveFile(token);
-    if (!file) return;
-    const offset = Math.min(Math.max(1, start), file.total);
-    const limit = Math.min(count, file.total - offset + 1);
-    if (limit < 1) return;
-    const key = `${file.abs}:${offset}:${limit}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    spans.push({ filePath: file.abs, offset, limit });
-  };
+function collectHeadTailReads(collector: ReadSpanCollector, args: string[], verb: string): void {
+  const { count, files } = parseHeadTailArgs(args);
+  const lineCount = count ?? 10;
+  for (const fileArg of files) {
+    const file = resolveReadableFile(fileArg, collector.cwd);
+    if (!file) continue;
+    const start = verb === "head" ? 1 : file.total - lineCount + 1;
+    addReadSpan(collector, fileArg, start, lineCount);
+  }
+}
 
+function findSedPrintRange(args: string[]): { start: number; end: number } | undefined {
+  for (const arg of args) {
+    const match = /^(\d+),(\d+)p$/.exec(stripQuotes(arg));
+    if (match) {
+      return { start: Number.parseInt(match[1], 10), end: Number.parseInt(match[2], 10) };
+    }
+  }
+  return undefined;
+}
+
+function collectSedRangeReads(collector: ReadSpanCollector, args: string[]): void {
+  if (args.includes("-i")) return;
+  const range = findSedPrintRange(args);
+  if (!range) return;
+  for (const arg of args) addReadSpan(collector, arg, range.start, range.end - range.start + 1);
+}
+
+type ReadCommandCollector = (collector: ReadSpanCollector, args: string[], verb: string) => void;
+
+const READ_COMMAND_COLLECTORS = new Map<string, ReadCommandCollector>([
+  ["cat", collectWholeFileReads],
+  ["bat", collectWholeFileReads],
+  ["less", collectWholeFileReads],
+  ["more", collectWholeFileReads],
+  ["nl", collectWholeFileReads],
+  ["head", collectHeadTailReads],
+  ["tail", collectHeadTailReads],
+  ["sed", collectSedRangeReads],
+]);
+
+export function extractReadPathsFromCommand(command: string, cwd: string): ReadSpan[] {
+  const collector: ReadSpanCollector = { cwd, spans: [], seen: new Set<string>() };
   for (const tokens of commandSegments(command)) {
     if (tokens.length === 0) continue;
     const verb = path.basename(tokens[0] ?? "");
-    const args = tokens.slice(1);
-
-    if (["cat", "bat", "less", "more", "nl"].includes(verb)) {
-      for (const a of args) addSpan(a, 1, Number.MAX_SAFE_INTEGER);
-    } else if (verb === "head" || verb === "tail") {
-      let count: number | undefined;
-      const files: string[] = [];
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i];
-        if (a === "-n" || a === "-c") {
-          const next = args[i + 1];
-          if (next !== undefined) {
-            count = parseCountFlag(next) ?? count;
-            i++;
-          }
-        } else if (/^-n?\d+$/.test(a)) {
-          count = parseCountFlag(a) ?? count;
-        } else if (!a.startsWith("-")) {
-          files.push(a);
-        }
-      }
-      const n = count ?? 10;
-      for (const f of files) {
-        const file = resolveFile(f);
-        if (!file) continue;
-        if (verb === "head") addSpan(f, 1, n);
-        else addSpan(f, file.total - n + 1, n);
-      }
-    } else if (verb === "sed") {
-      if (args.includes("-i")) continue;
-      let range: { start: number; end: number } | undefined;
-      for (const a of args) {
-        const m = stripQuotes(a).match(/^(\d+),(\d+)p$/);
-        if (m) {
-          range = {
-            start: Number.parseInt(m[1], 10),
-            end: Number.parseInt(m[2], 10),
-          };
-          break;
-        }
-      }
-      if (!range) continue;
-      for (const a of args) addSpan(a, range.start, range.end - range.start + 1);
-    }
+    READ_COMMAND_COLLECTORS.get(verb)?.(collector, tokens.slice(1), verb);
   }
-
-  return spans;
+  return collector.spans;
 }
 
 function grepHasLineNumbers(args: string[]): boolean {
@@ -405,6 +509,34 @@ export function extractGrepSearchReadsFromOutput(
   return parseGrepOutputSearchReads(output, cwd, singleFile);
 }
 
+function nonFlagArgs(args: string[]): string[] {
+  return args.filter((arg) => !arg.startsWith("-"));
+}
+
+function lastNonFlagArg(args: string[]): string[] {
+  const last = nonFlagArgs(args).at(-1);
+  return last === undefined ? [] : [last];
+}
+
+function gitWrittenFileArgs(args: string[]): string[] {
+  const subcommand = args[0];
+  if (subcommand === "mv") return lastNonFlagArg(args.slice(1));
+  if (subcommand !== "checkout" && subcommand !== "restore") return [];
+  const dashDash = args.indexOf("--");
+  if (dashDash >= 0) return args.slice(dashDash + 1);
+  return subcommand === "restore" ? nonFlagArgs(args.slice(1)) : [];
+}
+
+const WRITTEN_FILE_ARGS = new Map<string, (args: string[]) => string[]>([
+  ["tee", nonFlagArgs],
+  ["touch", nonFlagArgs],
+  ["sed", (args) => (args.includes("-i") ? args : [])],
+  ["cp", lastNonFlagArg],
+  ["mv", lastNonFlagArg],
+  ["install", lastNonFlagArg],
+  ["git", gitWrittenFileArgs],
+]);
+
 export function extractWrittenPathsFromCommand(command: string, cwd: string): string[] {
   const out = new Set<string>();
   const add = (token: string) => {
@@ -412,77 +544,48 @@ export function extractWrittenPathsFromCommand(command: string, cwd: string): st
     if (abs) out.add(abs);
   };
 
-  for (const tokens of commandSegments(command)) {
-    if (tokens.length === 0) continue;
-
+  if (commandSegments(command).some((tokens) => tokens.length > 0)) {
     for (const target of extractRedirectTargets(command)) add(target);
-    break;
   }
   for (const tokens of commandSegments(command)) {
     if (tokens.length === 0) continue;
     const verb = path.basename(tokens[0] ?? "");
-    const args = tokens.slice(1);
-
-    if (verb === "tee" || verb === "touch") {
-      for (const a of args) if (!a.startsWith("-")) add(a);
-    } else if (verb === "sed" && args.includes("-i")) {
-      for (const a of args) add(a);
-    } else if (verb === "cp" || verb === "mv" || verb === "install") {
-      const files = args.filter((a) => !a.startsWith("-"));
-      if (files.length >= 1) add(files[files.length - 1]);
-    } else if (verb === "git") {
-      const sub = args[0];
-      if (sub === "checkout" || sub === "restore") {
-        const dashDash = args.indexOf("--");
-        const fileArgs =
-          dashDash >= 0
-            ? args.slice(dashDash + 1)
-            : sub === "restore"
-              ? args.slice(1).filter((a) => !a.startsWith("-"))
-              : [];
-        for (const a of fileArgs) add(a);
-      } else if (sub === "mv") {
-        const files = args.slice(1).filter((a) => !a.startsWith("-"));
-        if (files.length >= 1) add(files[files.length - 1]);
-      }
-    }
+    const fileArgs = WRITTEN_FILE_ARGS.get(verb)?.(tokens.slice(1)) ?? [];
+    for (const fileArg of fileArgs) add(fileArg);
   }
 
   return Array.from(out);
 }
 
+function moveSourceArgs(args: string[]): string[] {
+  const files = nonFlagArgs(args);
+  return files.length >= 2 ? files.slice(0, -1) : [];
+}
+
+function gitDeletedFileArgs(args: string[]): string[] {
+  if (args[0] === "mv") return moveSourceArgs(args.slice(1));
+  if (args[0] !== "rm") return [];
+  const rmArgs = args.slice(1);
+  const dashDash = rmArgs.indexOf("--");
+  return dashDash >= 0 ? rmArgs.slice(dashDash + 1) : nonFlagArgs(rmArgs);
+}
+
+const DELETED_FILE_ARGS = new Map<string, (args: string[]) => string[]>([
+  ["rm", nonFlagArgs],
+  ["git", gitDeletedFileArgs],
+  ["mv", moveSourceArgs],
+]);
+
 export function extractDeletedPathsFromCommand(command: string, cwd: string): string[] {
   const out = new Set<string>();
-  const add = (token: string) => {
-    const abs = resolveCandidate(token, cwd);
-    if (abs) out.add(abs);
-  };
-  const addMoveSources = (args: string[]) => {
-    const files = args.filter((a) => !a.startsWith("-"));
-    if (files.length >= 2) {
-      for (const src of files.slice(0, -1)) add(src);
-    }
-  };
-
   for (const tokens of commandSegments(command)) {
     if (tokens.length === 0) continue;
     const verb = path.basename(tokens[0] ?? "");
-    const args = tokens.slice(1);
-
-    if (verb === "rm") {
-      for (const a of args) if (!a.startsWith("-")) add(a);
-    } else if (verb === "git" && args[0] === "rm") {
-      const rmArgs = args.slice(1);
-      const dashDash = rmArgs.indexOf("--");
-      const fileArgs =
-        dashDash >= 0 ? rmArgs.slice(dashDash + 1) : rmArgs.filter((a) => !a.startsWith("-"));
-      for (const a of fileArgs) add(a);
-    } else if (verb === "git" && args[0] === "mv") {
-      addMoveSources(args.slice(1));
-    } else if (verb === "mv") {
-      addMoveSources(args);
+    const fileArgs = DELETED_FILE_ARGS.get(verb)?.(tokens.slice(1)) ?? [];
+    for (const fileArg of fileArgs) {
+      const abs = resolveCandidate(fileArg, cwd);
+      if (abs) out.add(abs);
     }
   }
-
   return Array.from(out);
 }

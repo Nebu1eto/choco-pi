@@ -1,5 +1,5 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
-import { isFiniteNumber, type LspBoundaryValue } from "./runtime-guards.ts";
+import { isFiniteNumber, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { detectFileKind } from "./file-kinds.ts";
@@ -14,7 +14,12 @@ import {
 } from "./call-graph.ts";
 import { resolveImportToFiles } from "./review-graph/import-resolvers.ts";
 import { buildSymbolId } from "./review-graph/symbol-id.ts";
-import type { ReviewGraph, ReviewGraphEdgeKind } from "./review-graph/types.ts";
+import type {
+  ReviewGraph,
+  ReviewGraphEdge,
+  ReviewGraphEdgeKind,
+  ReviewGraphNode,
+} from "./review-graph/types.ts";
 import type { Symbol as ExtractedSymbol } from "./symbol-types.ts";
 import { getSharedTreeSitterClient, resolveTreeSitterLanguage } from "./tree-sitter-shared.ts";
 import { type ImportRef, TreeSitterSymbolExtractor } from "./tree-sitter-symbol-extractor.ts";
@@ -279,9 +284,9 @@ async function getExtractor(languageId: string): Promise<TreeSitterSymbolExtract
       const extractor = new TreeSitterSymbolExtractor(languageId, client);
       const ok = await extractor.init();
       return ok ? extractor : null;
-    })().catch((err) => {
+    })().catch((cause: unknown) => {
       extractorCache.delete(languageId);
-      throw err;
+      throw cause;
     });
     extractorCache.set(languageId, cached);
   }
@@ -394,6 +399,37 @@ function readArgsFor(
   return { path: filePath, offset, limit };
 }
 
+function usedByFile(from: ReviewGraphNode | undefined, edge: ReviewGraphEdge): string {
+  return from?.filePath ?? (edge.from.startsWith("file:") ? edge.from.slice("file:".length) : "");
+}
+
+function usedByLine(from: ReviewGraphNode | undefined, edge: ReviewGraphEdge): number {
+  const fromLine = from?.metadata?.line;
+  if (isFiniteNumber(fromLine)) return fromLine;
+  const edgeLine = edge.metadata?.line;
+  return isFiniteNumber(edgeLine) ? edgeLine : 0;
+}
+
+function usedByEntryFor(
+  graph: ReviewGraph,
+  edge: ReviewGraphEdge,
+  projectRoot: string,
+): ModuleSymbolUsedBy | undefined {
+  const from = graph.nodes.get(edge.from);
+  const rawFile = usedByFile(from, edge);
+  if (!rawFile) return undefined;
+  const usedByEntry: ModuleSymbolUsedBy = {
+    file: toDisplayPath(rawFile, projectRoot),
+    symbol: from?.qualifiedName ?? from?.symbolName ?? "",
+    line: usedByLine(from, edge),
+    relation: edge.kind,
+  };
+  if (edge.resolution && edge.resolution !== "unresolved") {
+    usedByEntry.resolution = edge.resolution;
+  }
+  return usedByEntry;
+}
+
 function resolveUsedBy(
   graph: ReviewGraph,
   symbolNodeId: string,
@@ -404,24 +440,11 @@ function resolveUsedBy(
   const seen = new Set<string>();
   for (const edge of graph.edgesByTo.get(symbolNodeId) ?? []) {
     if (edge.kind !== "calls" && edge.kind !== "references") continue;
-    const from = graph.nodes.get(edge.from);
-    const rawFile =
-      from?.filePath ?? (edge.from.startsWith("file:") ? edge.from.slice("file:".length) : "");
-    if (!rawFile) continue;
-    const file = toDisplayPath(rawFile, projectRoot);
-    const symbol = from?.qualifiedName ?? from?.symbolName ?? "";
-    const line =
-      // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-      (isFiniteNumber(from?.metadata?.line) ? (from.metadata.line as number) : undefined) ??
-      // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-      (isFiniteNumber(edge.metadata?.line) ? (edge.metadata.line as number) : 0);
-    const key = `${file} ${symbol} ${edge.kind}`;
+    const usedByEntry = usedByEntryFor(graph, edge, projectRoot);
+    if (!usedByEntry) continue;
+    const key = `${usedByEntry.file} ${usedByEntry.symbol} ${edge.kind}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const usedByEntry: ModuleSymbolUsedBy = { file, symbol, line, relation: edge.kind };
-    if (edge.resolution && edge.resolution !== "unresolved") {
-      usedByEntry.resolution = edge.resolution;
-    }
     out.push(usedByEntry);
     if (out.length >= cap) break;
   }
@@ -446,11 +469,13 @@ function collectImports(
       const target = graph.nodes.get(edge.to);
       if (!target) continue;
       if (target.kind === "external") {
-        external.add(String(target.metadata?.source ?? edge.to));
+        const source = target.metadata?.source;
+        external.add(isString(source) ? source : edge.to);
       } else if (target.filePath) {
         internal.add(toDisplayPath(target.filePath, projectRoot));
       } else {
-        internal.add(String(target.metadata?.source ?? edge.to));
+        const source = target.metadata?.source;
+        internal.add(isString(source) ? source : edge.to);
       }
     }
   }
@@ -516,6 +541,67 @@ function coldImports(
   };
 }
 
+type ReviewGraphNodeMetadata = NonNullable<ReviewGraphNode["metadata"]>;
+
+function entryFlags(
+  sym: ExtractedSymbol,
+  fanout: number | undefined,
+  complexity: number | undefined,
+  metadata: ReviewGraphNodeMetadata,
+): string[] {
+  const flags: string[] = [];
+  if (sym.isAsync) flags.push("async");
+  if (fanout !== undefined && fanout >= 4) flags.push("high fanout");
+  if (complexity !== undefined && complexity >= 8) flags.push("high complexity");
+  if (metadata.isBoundaryWrapper) flags.push("boundary wrapper");
+  return flags;
+}
+
+function isPublicExport(sym: ExtractedSymbol, node: ReviewGraphNode | undefined): boolean {
+  const nonPublic = sym.visibility === "private" || sym.visibility === "protected";
+  return (sym.isExported || !!node?.exported) && !nonPublic;
+}
+
+interface EntryGraphFacts {
+  exported: boolean;
+  fanout: number | undefined;
+  complexity: number | undefined;
+  flags: string[];
+  usedBy: ModuleSymbolUsedBy[] | undefined;
+}
+
+function assembleEntry(sym: ExtractedSymbol, facts: EntryGraphFacts): ModuleSymbolEntry {
+  const { exported, fanout, complexity, flags, usedBy } = facts;
+  const identity = assignOptionalProperties(
+    assignOptionalProperties(
+      {
+        name: sym.name,
+        kind: sym.kind,
+        startLine: sym.line,
+        endLine: sym.endLine ?? sym.line,
+        exported,
+      },
+      sym.visibility,
+      () => ({ visibility: sym.visibility }),
+    ),
+    sym.decorators?.length,
+    () => ({ decorators: sym.decorators }),
+  );
+  return Object.assign(
+    assignOptionalProperties(
+      Object.assign(identity, {
+        signature: sym.signature,
+        doc: sym.doc,
+        fanout: fanout && fanout > 0 ? fanout : undefined,
+        complexity,
+      }),
+      flags.length > 0,
+      () => ({ flags }),
+    ),
+    { usedBy: usedBy && usedBy.length > 0 ? usedBy : undefined },
+  );
+}
+
 function toEntry(
   sym: ExtractedSymbol,
   normalizedPath: string,
@@ -524,54 +610,25 @@ function toEntry(
   projectRoot: string,
   fileKind: string | undefined,
 ): ModuleSymbolEntry {
-  const startLine = sym.line;
-  const endLine = sym.endLine ?? sym.line;
   const idKind = fileKind === "jsts" ? "function" : sym.kind;
   const symbolNodeId = buildSymbolId(normalizedPath, sym.name, idKind, sym.line);
   const node = graph?.nodes.get(symbolNodeId);
   const metadata = node?.metadata ?? {};
-
   const complexity = isFiniteNumber(metadata.cyclomaticComplexity)
     ? metadata.cyclomaticComplexity
     : undefined;
   const fanout = graph
     ? (graph.edgesByFrom.get(symbolNodeId) ?? []).filter((edge) => edge.kind === "calls").length
     : undefined;
-
-  const nonPublic = sym.visibility === "private" || sym.visibility === "protected";
-  const exported = (sym.isExported || !!node?.exported) && !nonPublic;
-  const flags: string[] = [];
-  if (sym.isAsync) flags.push("async");
-  if (fanout !== undefined && fanout >= 4) flags.push("high fanout");
-  if (complexity !== undefined && complexity >= 8) flags.push("high complexity");
-  if (metadata.isBoundaryWrapper) flags.push("boundary wrapper");
-
+  const flags = entryFlags(sym, fanout, complexity, metadata);
   const usedBy = graph ? resolveUsedBy(graph, symbolNodeId, maxRefs, projectRoot) : undefined;
-
-  return Object.assign(
-    assignOptionalProperties(
-      Object.assign(
-        assignOptionalProperties(
-          assignOptionalProperties(
-            { name: sym.name, kind: sym.kind, startLine, endLine, exported },
-            sym.visibility,
-            () => ({ visibility: sym.visibility }),
-          ),
-          sym.decorators?.length,
-          () => ({ decorators: sym.decorators }),
-        ),
-        {
-          signature: sym.signature,
-          doc: sym.doc,
-          fanout: fanout && fanout > 0 ? fanout : undefined,
-          complexity,
-        },
-      ),
-      flags.length > 0,
-      () => ({ flags }),
-    ),
-    { usedBy: usedBy && usedBy.length > 0 ? usedBy : undefined },
-  );
+  return assembleEntry(sym, {
+    exported: isPublicExport(sym, node),
+    fanout,
+    complexity,
+    flags,
+    usedBy,
+  });
 }
 
 function nestEntries(entries: ModuleSymbolEntry[]): ModuleSymbolEntry[] {
@@ -590,7 +647,7 @@ function nestEntries(entries: ModuleSymbolEntry[]): ModuleSymbolEntry[] {
   for (const e of entries) {
     const parent = containerOf.get(e);
     if (!parent) continue;
-    if (!parent.members) parent.members = [];
+    parent.members ??= [];
     parent.members.push(e);
   }
   for (const e of entries) {
@@ -853,13 +910,14 @@ const ARGUMENT_CONTAINER_NODE_KINDS = new Set([
 
 const CALL_NODE_KINDS = new Set(["call_expression", "call"]);
 
-function callNameForCallback(node: ModuleReportNode): string | undefined {
+function callExpressionForCallback(node: ModuleReportNode): ModuleReportNode | null | undefined {
   const parent = node.parent;
-  const call = ARGUMENT_CONTAINER_NODE_KINDS.has(parent?.type ?? "")
-    ? parent?.parent
-    : CALL_NODE_KINDS.has(parent?.type ?? "")
-      ? parent
-      : undefined;
+  if (ARGUMENT_CONTAINER_NODE_KINDS.has(parent?.type ?? "")) return parent?.parent;
+  return CALL_NODE_KINDS.has(parent?.type ?? "") ? parent : undefined;
+}
+
+function callNameForCallback(node: ModuleReportNode): string | undefined {
+  const call = callExpressionForCallback(node);
   if (!call || !CALL_NODE_KINDS.has(call.type)) return undefined;
   const callee = call.children.find((child) => !ARGUMENT_CONTAINER_NODE_KINDS.has(child.type));
   return callee?.text;
@@ -949,36 +1007,38 @@ function descendantOfType(
   return undefined;
 }
 
-function classifyGenericCallback(ctx: CallbackContext): CallbackClassification {
-  const { node, callName, propertyName, assignedName } = ctx;
-  let kind: string;
-  if (callName === "setTimeout" || callName === "setInterval" || callName === "setImmediate") {
-    kind = "timer_callback";
-  } else if (callName === "pi.on" || callName?.endsWith(".on")) {
-    kind = "event_handler";
-  } else if (
-    callName?.endsWith(".then") ||
-    callName?.endsWith(".catch") ||
-    callName?.endsWith(".finally")
-  ) {
-    kind = "promise_callback";
-  } else if (propertyName) {
-    kind = "object_property_callback";
-  } else if (assignedName) {
-    kind = "assigned_callback";
-  } else {
-    kind = "callback";
+const TIMER_CALL_NAMES = new Set(["setTimeout", "setInterval", "setImmediate"]);
+const PROMISE_CALL_SUFFIXES = [".then", ".catch", ".finally"];
+
+function genericCallbackKind(ctx: CallbackContext): string {
+  const { callName } = ctx;
+  if (callName !== undefined && TIMER_CALL_NAMES.has(callName)) return "timer_callback";
+  if (callName === "pi.on" || callName?.endsWith(".on")) return "event_handler";
+  if (PROMISE_CALL_SUFFIXES.some((suffix) => callName?.endsWith(suffix) === true)) {
+    return "promise_callback";
   }
+  if (ctx.propertyName) return "object_property_callback";
+  if (ctx.assignedName) return "assigned_callback";
+  return "callback";
+}
+
+function genericCallbackFlags(node: ModuleReportNode, kind: string): string[] {
   const flags: string[] = [];
   if (node.text.trimStart().startsWith("async")) flags.push("async");
   if (/\bctx\s*\.\s*ui\b/.test(node.text)) flags.push("captures ctx.ui");
   else if (/\bctx\b/.test(node.text)) flags.push("captures ctx");
   if (kind === "timer_callback") flags.push("detached timer");
   if (kind === "event_handler") flags.push("lifecycle");
+  return flags;
+}
+
+function classifyGenericCallback(ctx: CallbackContext): CallbackClassification {
+  const kind = genericCallbackKind(ctx);
+  const flags = genericCallbackFlags(ctx.node, kind);
   const include =
     kind !== "callback" ||
-    !!propertyName ||
-    !!assignedName ||
+    !!ctx.propertyName ||
+    !!ctx.assignedName ||
     flags.some((flag) => flag.startsWith("captures "));
 
   return Object.assign(
@@ -1133,9 +1193,7 @@ const cppCallbackRules: CallbackLanguageRules = {
 };
 
 function lastCalleeSegment(text: string | undefined): string {
-  const m = String(text ?? "")
-    .trim()
-    .match(/([A-Za-z_$][\w$]*)\s*$/);
+  const m = /([A-Za-z_$][\w$]*)\s*$/.exec((text ?? "").trim());
   return m ? m[1] : "";
 }
 
@@ -1147,14 +1205,24 @@ const KOTLIN_COROUTINE_BUILDERS = new Set([
   "coroutineScope",
   "supervisorScope",
 ]);
+const KOTLIN_CALLEE_TYPES = new Set([
+  "navigation_expression",
+  "identifier",
+  "simple_identifier",
+  "call_expression",
+]);
+
+function kotlinCalleeName(call: ModuleReportNode | undefined): string {
+  const callee = call?.children?.find((c) => KOTLIN_CALLEE_TYPES.has(c.type));
+  if (callee?.type === "call_expression") return kotlinCalleeName(callee);
+  return lastCalleeSegment(callee?.text);
+}
+
 const kotlinCallbackRules: CallbackLanguageRules = {
   classify(ctx) {
     const base = classifyGenericCallback(ctx);
     const call = ancestorOfType(ctx.node, new Set(["call_expression"]), 4);
-    const callee = call?.children?.find(
-      (c) => c.type === "navigation_expression" || c.type === "simple_identifier",
-    );
-    const name = lastCalleeSegment(callee?.text);
+    const name = kotlinCalleeName(call);
     if (KOTLIN_COROUTINE_BUILDERS.has(name)) {
       return {
         kind: "coroutine",
@@ -1175,7 +1243,7 @@ const javaCallbackRules: CallbackLanguageRules = {
     const base = classifyGenericCallback(ctx);
     const obj = ancestorOfType(ctx.node, new Set(["object_creation_expression"]), 3);
     const created = obj?.children?.find((c) => c.type === "type_identifier");
-    if (created && created.text.endsWith("Thread")) {
+    if (created?.text?.endsWith("Thread")) {
       return {
         kind: "task",
         flags: withFlag(base.flags, "thread"),
@@ -1214,7 +1282,7 @@ const csharpCallbackRules: CallbackLanguageRules = {
   classify(ctx) {
     const base = classifyGenericCallback(ctx);
     const parent = ctx.node.parent;
-    if (parent?.type === "assignment_expression" && /\+=/.test(parent.text)) {
+    if (parent?.type === "assignment_expression" && parent.text.includes("+=")) {
       return {
         kind: "event_handler",
         flags: withFlag(base.flags, "event +="),
@@ -1270,6 +1338,53 @@ function callbackSupportFor(languageId: string | undefined): "tuned" | "generic"
   return languageId && CALLBACK_RULES[languageId] ? "tuned" : "generic";
 }
 
+function ownedName(owner: string | undefined, name: string): string {
+  return owner ? `${owner}.${name}` : name;
+}
+
+function defaultCallbackBaseName(ctx: CallbackContext, owner: string | undefined): string {
+  if (ctx.propertyName) return ownedName(owner, ctx.propertyName);
+  if (ctx.assignedName) return ownedName(owner, ctx.assignedName);
+  if (ctx.eventName && ctx.callName) return `${ctx.callName}(${ctx.eventName})`;
+  return ctx.callName ?? "callback";
+}
+
+function callbackEntryFor(
+  node: ModuleReportNode,
+  owners: CallbackOwner[],
+  rules: CallbackLanguageRules,
+): ModuleCallbackEntry | undefined {
+  const startLine = nodeLine(node);
+  const endLine = nodeEndLine(node);
+  const ctx: CallbackContext = {
+    node,
+    callName: callNameForCallback(node),
+    eventName: eventNameForCallback(node),
+    propertyName: propertyNameForCallback(node),
+    assignedName: assignedNameForCallback(node),
+  };
+  const owner = findNearestSymbolName(owners, startLine, endLine);
+  const cls = rules.classify(ctx, owner);
+  if (!cls.include) return undefined;
+  const base = cls.nameBase ?? defaultCallbackBaseName(ctx, owner);
+  return assignOptionalProperties(
+    assignOptionalProperties(
+      {
+        name: `${base}@${startLine}`,
+        kind: cls.kind,
+        rawKind: node.type,
+        startLine,
+        endLine,
+        signature: firstLine(node.text),
+      },
+      owner,
+      (includedOwner) => ({ parentChain: [includedOwner] }),
+    ),
+    cls.flags,
+    (includedFlags) => ({ flags: includedFlags }),
+  );
+}
+
 function extractCallbacks(
   root: ModuleReportNode | undefined,
   entries: CallbackOwner[],
@@ -1287,47 +1402,8 @@ function extractCallbacks(
       return;
     }
     if (INLINE_EXECUTABLE_NODE_KINDS.has(node.type)) {
-      const startLine = nodeLine(node);
-      const endLine = nodeEndLine(node);
-      const callName = callNameForCallback(node);
-      const eventName = eventNameForCallback(node);
-      const propertyName = propertyNameForCallback(node);
-      const assignedName = assignedNameForCallback(node);
-      const owner = findNearestSymbolName(entries, startLine, endLine);
-      const cls = rules.classify({ node, callName, eventName, propertyName, assignedName }, owner);
-      if (cls.include) {
-        const base =
-          cls.nameBase ??
-          (propertyName
-            ? owner
-              ? `${owner}.${propertyName}`
-              : propertyName
-            : assignedName
-              ? owner
-                ? `${owner}.${assignedName}`
-                : assignedName
-              : eventName && callName
-                ? `${callName}(${eventName})`
-                : (callName ?? "callback"));
-        callbacks.push(
-          assignOptionalProperties(
-            assignOptionalProperties(
-              {
-                name: `${base}@${startLine}`,
-                kind: cls.kind,
-                rawKind: node.type,
-                startLine,
-                endLine,
-                signature: firstLine(node.text),
-              },
-              owner,
-              (includedOwner) => ({ parentChain: [includedOwner] }),
-            ),
-            cls.flags,
-            (includedFlags) => ({ flags: includedFlags }),
-          ),
-        );
-      }
+      const callback = callbackEntryFor(node, entries, rules);
+      if (callback) callbacks.push(callback);
     }
     for (const child of node.children ?? []) visit(child, depth + 1);
   };
@@ -1498,88 +1574,59 @@ function unavailableReport(displayPath: string, error?: string): ModuleReport {
   );
 }
 
-export async function moduleReport(
-  file: string,
-  cwd: string,
-  options?: ModuleReportOptions,
-): Promise<ModuleReport> {
-  const startedAt = Date.now();
-  const maxRefs = normalizeMaxRefsPerSymbol(options?.maxRefsPerSymbol);
-  const maxCallGraphEntries = Math.min(
-    CALL_GRAPH_MAX_ENTRY_CAP,
-    Math.max(1, Math.floor(options?.maxCallGraphEntries ?? CALL_GRAPH_DEFAULT_ENTRY_CAP)),
-  );
-  const absPath = path.resolve(cwd, file);
-  const normalizedPath = normalizeMapKey(absPath);
+type ModuleExtraction = Awaited<ReturnType<typeof extractFile>>;
 
-  let content: string;
+function emptyExtraction(): ModuleExtraction {
+  return {
+    symbols: [],
+    imports: [],
+    callbacks: [],
+    callbackError: undefined,
+    error: undefined,
+    warnings: undefined,
+  };
+}
+
+function readModuleSource(absPath: string): string | undefined {
   try {
-    content = fs.readFileSync(absPath, "utf-8");
+    return fs.readFileSync(absPath, "utf-8");
   } catch {
-    return unavailableReport(toDisplayPath(absPath, cwd));
+    return undefined;
   }
+}
 
-  const kind = detectFileKind(absPath);
-  const languageId = tsLangForFile(absPath, kind);
-  const lineCount = content.split(/\r?\n/).length;
+interface ReviewGraphContext {
+  graph: ReviewGraph | undefined;
+  graphFileCap: number | undefined;
+  callGraphIdentity: CallGraphCacheIdentity | undefined;
+}
 
-  const {
-    symbols: extracted,
-    imports: extractedImports,
-    callbacks,
-    callbackError,
-    error: extractionError,
-    warnings: extractionWarnings,
-  } = languageId
-    ? await extractFile(absPath, languageId, content)
-    : {
-        symbols: [],
-        imports: [],
-        callbacks: [],
-        callbackError: undefined,
-        error: undefined,
-        warnings: undefined,
-      };
-  if (extractionError) {
-    return unavailableReport(toDisplayPath(absPath, cwd), extractionError);
-  }
+function toCallGraphIdentity(
+  identity: { version: string; signature: string } | undefined,
+): CallGraphCacheIdentity | undefined {
+  if (!identity) return undefined;
+  return { reviewGraphVersion: identity.version, reviewGraphSignature: identity.signature };
+}
 
-  let graph: ReviewGraph | undefined;
+async function loadReviewGraphContext(cwd: string): Promise<ReviewGraphContext> {
   let graphFileCap: number | undefined;
-  let callGraphIdentity: CallGraphCacheIdentity | undefined;
   try {
     const { getCachedReviewGraph, getReviewGraphCacheIdentity, getReviewGraphSizeSkipVerdict } =
       await import("./review-graph/builder.ts");
-    graph = getCachedReviewGraph(cwd);
+    const graph = getCachedReviewGraph(cwd);
     graphFileCap = getReviewGraphSizeSkipVerdict(cwd)?.maxFileCount;
-    callGraphIdentity = graph
-      ? (() => {
-          const identity = getReviewGraphCacheIdentity(cwd, graph);
-          return identity
-            ? {
-                reviewGraphVersion: identity.version,
-                reviewGraphSignature: identity.signature,
-              }
-            : undefined;
-        })()
+    const callGraphIdentity = graph
+      ? toCallGraphIdentity(getReviewGraphCacheIdentity(cwd, graph))
       : undefined;
+    return { graph, graphFileCap, callGraphIdentity };
   } catch {
-    graph = undefined;
-    callGraphIdentity = undefined;
+    return { graph: undefined, graphFileCap, callGraphIdentity: undefined };
   }
+}
 
-  const outlineSymbols = extracted.filter((sym) => !sym.local);
-
-  const entries = outlineSymbols.map((sym) =>
-    toEntry(sym, normalizedPath, graph, maxRefs, cwd, kind),
-  );
-  const topLevel = nestEntries(entries);
-
-  annotateMiddleMan(entries, content, languageId);
-
-  const api = topLevel.filter((entry) => entry.exported);
-  const internal = topLevel.filter((entry) => !entry.exported);
-  const warnings: string[] = [...(extractionWarnings ?? [])];
+function extractionWarningsFor(extraction: ModuleExtraction, absPath: string): string[] {
+  const warnings: string[] = [...(extraction.warnings ?? [])];
+  const { callbackError } = extraction;
   if (callbackError) {
     warnings.push(`Failed to extract callbacks: ${callbackError}`);
     logLatency({
@@ -1590,40 +1637,221 @@ export async function moduleReport(
       metadata: { error: callbackError },
     });
   }
-  if (graphFileCap !== undefined) {
-    warnings.push(
-      `who-uses-this is unavailable: review graph disabled because the project ` +
-        `has more than ${graphFileCap} files (cap ${graphFileCap}) — raise ` +
-        "maxProjectFiles in .choco-pi-lsp.json or set " +
-        "CHOCO_PI_LSP_REVIEW_GRAPH_MAX_FILES; for CI/cron, run npx choco-pi-lsp " +
-        "build-graph after configuring the cap",
-    );
-  }
+  return warnings;
+}
 
+function reviewGraphFileCapWarning(graphFileCap: number): string {
+  return (
+    `who-uses-this is unavailable: review graph disabled because the project ` +
+    `has more than ${graphFileCap} files (cap ${graphFileCap}) — raise ` +
+    "maxProjectFiles in .choco-pi-lsp.json or set " +
+    "CHOCO_PI_LSP_REVIEW_GRAPH_MAX_FILES; for CI/cron, run npx choco-pi-lsp " +
+    "build-graph after configuring the cap"
+  );
+}
+
+const MISSING_GRAPH_NODE_WARNING =
+  "who-uses-this is unavailable for this file: the cached review graph " +
+  "exists but has no node for it (likely added/changed after the graph " +
+  "was last built). Run pilens_rebuild to refresh it.";
+
+interface ReportImports {
+  imports: CollectImportsResultContract;
+  fromSyntax: boolean;
+  warnings: string[];
+}
+
+interface ImportSource {
+  graph: ReviewGraph | undefined;
+  extractedImports: ImportRef[];
+  languageId: string | undefined;
+  absPath: string;
+  normalizedPath: string;
+  cwd: string;
+}
+
+function resolveReportImports(source: ImportSource): ReportImports {
+  const { graph, languageId, cwd } = source;
   const warmImports = graph
-    ? collectImports(graph, normalizedPath, cwd)
+    ? collectImports(graph, source.normalizedPath, cwd)
     : { external: [], internal: [] };
-  const coldImportResult =
-    warmImports.external.length + warmImports.internal.length > 0 || !languageId
-      ? undefined
-      : coldImports(extractedImports, languageId, absPath, cwd);
-  if (coldImportResult?.warnings.length) warnings.push(...coldImportResult.warnings);
-  const imports = coldImportResult
-    ? {
-        external: coldImportResult.external,
-        internal: coldImportResult.internal,
-      }
-    : warmImports;
-
-  const hasGraphNode = graph?.fileNodes.has(normalizedPath) ?? false;
-
-  if (graph && !hasGraphNode) {
-    warnings.push(
-      "who-uses-this is unavailable for this file: the cached review graph " +
-        "exists but has no node for it (likely added/changed after the graph " +
-        "was last built). Run pilens_rebuild to refresh it.",
-    );
+  if (warmImports.external.length + warmImports.internal.length > 0 || !languageId) {
+    return { imports: warmImports, fromSyntax: false, warnings: [] };
   }
+  const cold = coldImports(source.extractedImports, languageId, source.absPath, cwd);
+  return {
+    imports: { external: cold.external, internal: cold.internal },
+    fromSyntax: true,
+    warnings: cold.warnings,
+  };
+}
+
+interface ModuleReportParts {
+  options: ModuleReportOptions | undefined;
+  absPath: string;
+  cwd: string;
+  kind: ReturnType<typeof detectFileKind>;
+  languageId: string | undefined;
+  lineCount: number;
+  entries: ModuleSymbolEntry[];
+  api: ModuleSymbolEntry[];
+  internal: ModuleSymbolEntry[];
+  callbacks: ModuleCallbackEntry[];
+  imports: ReportImports;
+  graph: ReviewGraph | undefined;
+  graphFileCap: number | undefined;
+  hasGraphNode: boolean;
+  blastRadius: BlastRadius | undefined;
+  callGraph: ModuleCallGraph | undefined;
+  warnings: string[];
+}
+
+type ModuleReportProvenance = NonNullable<ModuleReport["provenance"]>;
+
+function unavailableGraphSource(graphFileCap: number | undefined): "unavailable:file-cap" | "none" {
+  return graphFileCap !== undefined ? "unavailable:file-cap" : "none";
+}
+
+function importsProvenance(parts: ModuleReportParts): ModuleReportProvenance["imports"] {
+  if (parts.imports.fromSyntax) return "syntax";
+  return parts.graph ? "cached-review-graph" : "none";
+}
+
+function callGraphProvenance(
+  callGraph: ModuleCallGraph | undefined,
+): NonNullable<ModuleReportProvenance["callGraph"]> {
+  if (callGraph?.available) return "cached-call-graph";
+  return callGraph?.reason === "file-cap" ? "unavailable:file-cap" : "none";
+}
+
+function moduleReportProvenance(
+  parts: ModuleReportParts,
+  summaryView: boolean,
+): ModuleReportProvenance {
+  const unavailableGraph = unavailableGraphSource(parts.graphFileCap);
+  const provenance: ModuleReportProvenance = {
+    symbols: parts.languageId ? "syntax" : "none",
+    imports: importsProvenance(parts),
+    usedBy: parts.hasGraphNode ? "cached-review-graph" : unavailableGraph,
+    callbacks: parts.languageId && !summaryView ? "heuristic-tree-sitter" : "none",
+  };
+  if (parts.options?.blastRadius) {
+    provenance.blastRadius = parts.blastRadius ? "cached-review-graph" : unavailableGraph;
+  }
+  if (parts.options?.callGraph) provenance.callGraph = callGraphProvenance(parts.callGraph);
+  return provenance;
+}
+
+function moduleReportBase(
+  parts: ModuleReportParts,
+  summaryView: boolean,
+): Omit<ModuleReport, "provenance" | "semantic"> {
+  const { entries, api, internal, hasGraphNode, callbacks } = parts;
+  const { imports } = parts.imports;
+  return {
+    available: entries.length > 0 || hasGraphNode,
+    staleness: entries.length === 0 && !hasGraphNode ? "unavailable" : "fresh",
+    path: toDisplayPath(parts.absPath, parts.cwd),
+    language: parts.kind ?? undefined,
+    lineCount: parts.lineCount,
+    summary: {
+      imports: imports.external.length + imports.internal.length,
+      exports: api.length,
+      symbols: entries.length,
+    },
+    imports,
+    api: summaryView ? summarizeEntries(api) : api,
+    internal: summaryView ? summarizeEntries(internal) : internal,
+    callbacks: summaryView ? [] : callbacks,
+    callbackSupport: callbackSupportFor(parts.languageId),
+    recommendedReads: rankRecommendedReads(entries, callbacks, 5, parts.options?.focus),
+  };
+}
+
+function assembleModuleReport(parts: ModuleReportParts): ModuleReport {
+  const view = parts.options?.view ?? "default";
+  const summaryView = view === "summary";
+  const provenance = moduleReportProvenance(parts, summaryView);
+  const reportBase = moduleReportBase(parts, summaryView);
+  if (parts.warnings.length > 0) reportBase.warnings = parts.warnings;
+  if (summaryView) reportBase.view = "summary";
+  if (view === "compact") reportBase.view = "compact";
+  if (parts.blastRadius && !summaryView) reportBase.blastRadius = parts.blastRadius;
+  if (parts.callGraph) reportBase.callGraph = parts.callGraph;
+  if (parts.graph) reportBase.graphBuiltAt = parts.graph.builtAt;
+  const semantic: ModuleReport["semantic"] = {
+    source: parts.hasGraphNode ? "review-graph" : unavailableGraphSource(parts.graphFileCap),
+    references: parts.hasGraphNode,
+    implementations: false,
+  };
+  return Object.assign(reportBase, { provenance, semantic });
+}
+
+function normalizeMaxCallGraphEntries(value: number | undefined): number {
+  return Math.min(
+    CALL_GRAPH_MAX_ENTRY_CAP,
+    Math.max(1, Math.floor(value ?? CALL_GRAPH_DEFAULT_ENTRY_CAP)),
+  );
+}
+
+interface ModuleSource {
+  readonly absPath: string;
+  readonly normalizedPath: string;
+  readonly cwd: string;
+  readonly kind: ReturnType<typeof detectFileKind>;
+  readonly languageId: string | undefined;
+  readonly content: string;
+}
+
+interface ModuleOutline {
+  entries: ModuleSymbolEntry[];
+  api: ModuleSymbolEntry[];
+  internal: ModuleSymbolEntry[];
+}
+
+function buildModuleOutline(
+  source: ModuleSource,
+  extraction: ModuleExtraction,
+  graph: ReviewGraph | undefined,
+  maxRefs: number,
+): ModuleOutline {
+  const entries = extraction.symbols
+    .filter((sym) => !sym.local)
+    .map((sym) => toEntry(sym, source.normalizedPath, graph, maxRefs, source.cwd, source.kind));
+  const topLevel = nestEntries(entries);
+  annotateMiddleMan(entries, source.content, source.languageId);
+  return {
+    entries,
+    api: topLevel.filter((entry) => entry.exported),
+    internal: topLevel.filter((entry) => !entry.exported),
+  };
+}
+
+async function reportExtractedModule(
+  source: ModuleSource,
+  extraction: ModuleExtraction,
+  options: ModuleReportOptions | undefined,
+  startedAt: number,
+): Promise<ModuleReport> {
+  const { absPath, normalizedPath, cwd, languageId } = source;
+  const { graph, graphFileCap, callGraphIdentity } = await loadReviewGraphContext(cwd);
+  const maxRefs = normalizeMaxRefsPerSymbol(options?.maxRefsPerSymbol);
+  const { entries, api, internal } = buildModuleOutline(source, extraction, graph, maxRefs);
+
+  const warnings = extractionWarningsFor(extraction, absPath);
+  if (graphFileCap !== undefined) warnings.push(reviewGraphFileCapWarning(graphFileCap));
+  const extractedImports = extraction.imports;
+  const imports = resolveReportImports({
+    graph,
+    extractedImports,
+    languageId,
+    absPath,
+    normalizedPath,
+    cwd,
+  });
+  warnings.push(...imports.warnings);
+  const hasGraphNode = graph?.fileNodes.has(normalizedPath) ?? false;
+  if (graph && !hasGraphNode) warnings.push(MISSING_GRAPH_NODE_WARNING);
 
   const blastRadius =
     options?.blastRadius && graph && hasGraphNode
@@ -1638,82 +1866,62 @@ export async function moduleReport(
     ? readCallGraph(
         cwd,
         normalizedPath,
-        maxCallGraphEntries,
+        normalizeMaxCallGraphEntries(options.maxCallGraphEntries),
         graphFileCap,
         callGraphIdentity,
         graph,
       )
     : undefined;
 
-  const view = options?.view ?? "default";
-  const summaryView = view === "summary";
-  const compactView = view === "compact";
-  let importsProvenance: NonNullable<ModuleReport["provenance"]>["imports"] = "none";
-  if (coldImportResult) {
-    importsProvenance = "syntax";
-  } else if (graph) {
-    importsProvenance = "cached-review-graph";
-  }
-  const unavailableGraphProvenance = graphFileCap !== undefined ? "unavailable:file-cap" : "none";
-  const blastRadiusProvenance = blastRadius ? "cached-review-graph" : unavailableGraphProvenance;
-  const callGraphProvenance = callGraph?.available
-    ? "cached-call-graph"
-    : callGraph?.reason === "file-cap"
-      ? "unavailable:file-cap"
-      : "none";
-  const provenance: NonNullable<ModuleReport["provenance"]> = {
-    symbols: languageId ? "syntax" : "none",
-    imports: importsProvenance,
-    usedBy: hasGraphNode ? "cached-review-graph" : unavailableGraphProvenance,
-    callbacks: languageId && !summaryView ? "heuristic-tree-sitter" : "none",
-  };
-  if (options?.blastRadius) provenance.blastRadius = blastRadiusProvenance;
-  if (options?.callGraph) provenance.callGraph = callGraphProvenance;
-
-  const reportBase: Omit<ModuleReport, "provenance" | "semantic"> = {
-    available: entries.length > 0 || hasGraphNode,
-    staleness: entries.length === 0 && !hasGraphNode ? "unavailable" : "fresh",
-    path: toDisplayPath(absPath, cwd),
-    language: kind ?? undefined,
-    lineCount,
-    summary: {
-      imports: imports.external.length + imports.internal.length,
-      exports: api.length,
-      symbols: entries.length,
-    },
+  const report = assembleModuleReport({
+    options,
+    absPath,
+    cwd,
+    kind: source.kind,
+    languageId,
+    lineCount: source.content.split(/\r?\n/).length,
+    entries,
+    api,
+    internal,
+    callbacks: extraction.callbacks,
     imports,
-    api: summaryView ? summarizeEntries(api) : api,
-    internal: summaryView ? summarizeEntries(internal) : internal,
-    callbacks: summaryView ? [] : callbacks,
-    callbackSupport: callbackSupportFor(languageId),
-    recommendedReads: rankRecommendedReads(entries, callbacks, 5, options?.focus),
-  };
-  if (warnings.length > 0) reportBase.warnings = warnings;
-  if (summaryView) reportBase.view = "summary";
-  if (compactView) reportBase.view = "compact";
-  if (blastRadius && !summaryView) reportBase.blastRadius = blastRadius;
-  if (callGraph) reportBase.callGraph = callGraph;
-  if (graph) reportBase.graphBuiltAt = graph.builtAt;
-  const semantic: ModuleReport["semantic"] = {
-    source: hasGraphNode ? "review-graph" : unavailableGraphProvenance,
-    references: hasGraphNode,
-    implementations: false,
-  };
-  const report: ModuleReport = Object.assign(reportBase, { provenance, semantic });
+    graph,
+    graphFileCap,
+    hasGraphNode,
+    blastRadius,
+    callGraph,
+    warnings,
+  });
 
   logLatency({
     type: "phase",
     phase: "module_report",
     filePath: absPath,
     durationMs: Date.now() - startedAt,
-    metadata: {
-      graph: graph ? "cached" : "cold",
-      symbols: entries.length,
-      exported: api.length,
-    },
+    metadata: { graph: graph ? "cached" : "cold", symbols: entries.length, exported: api.length },
   });
-
   return report;
+}
+
+export async function moduleReport(
+  file: string,
+  cwd: string,
+  options?: ModuleReportOptions,
+): Promise<ModuleReport> {
+  const startedAt = Date.now();
+  const absPath = path.resolve(cwd, file);
+  const content = readModuleSource(absPath);
+  if (content === undefined) return unavailableReport(toDisplayPath(absPath, cwd));
+
+  const kind = detectFileKind(absPath);
+  const languageId = tsLangForFile(absPath, kind);
+  const normalizedPath = normalizeMapKey(absPath);
+  const source: ModuleSource = { absPath, normalizedPath, cwd, kind, languageId, content };
+  const extraction = languageId
+    ? await extractFile(absPath, languageId, content)
+    : emptyExtraction();
+  if (extraction.error) return unavailableReport(toDisplayPath(absPath, cwd), extraction.error);
+  return reportExtractedModule(source, extraction, options, startedAt);
 }
 
 function padRange(startLine: number, endLine: number, width: number): string {
@@ -1769,75 +1977,88 @@ function compactCallbackLine(callback: ModuleCallbackEntry, width: number): stri
   return `  ${range}${kind}${callback.name}${flagsSuffix}${ownerSuffix}`;
 }
 
-export function renderCompactModuleReport(report: ModuleReport): string {
-  if (!report.available) {
-    return `${report.path} — unavailable${report.error ? `: ${report.error}` : ""}`;
-  }
+function compactRangeWidth(report: ModuleReport): number {
   const allEntries = [...report.api, ...report.internal];
   const allRanges = allEntries.flatMap((e) => [e, ...(e.members ?? [])]);
-  const width =
+  return (
     Math.max(
       5,
       ...allRanges.map((e) => `${e.startLine}-${e.endLine}`.length),
       ...report.callbacks.map((c) => `${c.startLine}-${c.endLine}`.length),
-    ) + 2;
+    ) + 2
+  );
+}
 
+function compactImportsSuffix(report: ModuleReport): string {
   const importsList = [...report.imports.internal, ...report.imports.external];
-  const importsSuffix =
-    importsList.length > 0
-      ? ` | imports: ${importsList
-          .slice(0, 6)
-          .map((i) => baseNameNoExt(i))
-          .join(", ")}${importsList.length > 6 ? ", …" : ""}`
-      : "";
-  const lines: string[] = [
-    `${report.path} ${report.language ?? "?"} ${report.lineCount ?? "?"}L — ` +
-      `${report.summary.symbols} symbols, ${report.summary.exports} exported${importsSuffix}`,
-  ];
-  for (const warning of report.warnings ?? []) {
-    lines.push(`WARNING: ${warning}`);
-  }
+  if (importsList.length === 0) return "";
+  const shown = importsList
+    .slice(0, 6)
+    .map((i) => baseNameNoExt(i))
+    .join(", ");
+  return ` | imports: ${shown}${importsList.length > 6 ? ", …" : ""}`;
+}
 
-  if (report.api.length > 0) {
-    lines.push("API:");
-    for (const entry of report.api) {
-      lines.push(compactEntryLine(entry, width));
-      lines.push(...compactMemberLines(entry, width, "    "));
-    }
+function compactHeaderLine(report: ModuleReport): string {
+  return (
+    `${report.path} ${report.language ?? "?"} ${report.lineCount ?? "?"}L — ` +
+    `${report.summary.symbols} symbols, ${report.summary.exports} exported${compactImportsSuffix(report)}`
+  );
+}
+
+function compactEntrySection(title: string, entries: ModuleSymbolEntry[], width: number): string[] {
+  if (entries.length === 0) return [];
+  return [
+    title,
+    ...entries.flatMap((entry) => [
+      compactEntryLine(entry, width),
+      ...compactMemberLines(entry, width, "    "),
+    ]),
+  ];
+}
+
+function compactCallbackSection(callbacks: ModuleCallbackEntry[], width: number): string[] {
+  if (callbacks.length === 0) return [];
+  return ["CALLBACKS:", ...callbacks.map((callback) => compactCallbackLine(callback, width))];
+}
+
+function compactCallGraphSection(callGraph: ModuleCallGraph | undefined): string[] {
+  if (!callGraph) return [];
+  if (!callGraph.available) {
+    return ["CALL GRAPH:", `  unavailable (${callGraph.reason ?? "unknown"})`];
   }
-  if (report.internal.length > 0) {
-    lines.push("INTERNAL:");
-    for (const entry of report.internal) {
-      lines.push(compactEntryLine(entry, width));
-      lines.push(...compactMemberLines(entry, width, "    "));
-    }
+  const suffix = callGraph.truncated ? " (truncated)" : "";
+  return [
+    "CALL GRAPH:",
+    `  callers: ${callGraph.callers.length} · callees: ${callGraph.callees.length}` +
+      ` · coverage: ${callGraph.coverage.status}${suffix}`,
+  ];
+}
+
+function compactRecommendedSection(reads: RecommendedRead[], width: number): string[] {
+  if (reads.length === 0) return [];
+  return [
+    "RECOMMENDED:",
+    ...reads.map(
+      (r) => `  ${padRange(r.startLine, r.endLine, width)}${r.symbol ?? ""}  — ${r.reason}`,
+    ),
+  ];
+}
+
+export function renderCompactModuleReport(report: ModuleReport): string {
+  if (!report.available) {
+    return `${report.path} — unavailable${report.error ? `: ${report.error}` : ""}`;
   }
-  if (report.callbacks.length > 0) {
-    lines.push("CALLBACKS:");
-    for (const callback of report.callbacks) {
-      lines.push(compactCallbackLine(callback, width));
-    }
-  }
-  if (report.callGraph) {
-    const callGraph = report.callGraph;
-    const suffix = callGraph.truncated ? " (truncated)" : "";
-    lines.push("CALL GRAPH:");
-    if (!callGraph.available) {
-      lines.push(`  unavailable (${callGraph.reason ?? "unknown"})`);
-    } else {
-      lines.push(
-        `  callers: ${callGraph.callers.length} · callees: ${callGraph.callees.length}` +
-          ` · coverage: ${callGraph.coverage.status}${suffix}`,
-      );
-    }
-  }
-  if (report.recommendedReads.length > 0) {
-    lines.push("RECOMMENDED:");
-    for (const r of report.recommendedReads) {
-      lines.push(`  ${padRange(r.startLine, r.endLine, width)}${r.symbol ?? ""}  — ${r.reason}`);
-    }
-  }
-  return lines.join("\n");
+  const width = compactRangeWidth(report);
+  return [
+    compactHeaderLine(report),
+    ...(report.warnings ?? []).map((warning) => `WARNING: ${warning}`),
+    ...compactEntrySection("API:", report.api, width),
+    ...compactEntrySection("INTERNAL:", report.internal, width),
+    ...compactCallbackSection(report.callbacks, width),
+    ...compactCallGraphSection(report.callGraph),
+    ...compactRecommendedSection(report.recommendedReads, width),
+  ].join("\n");
 }
 
 function baseNameNoExt(p: string): string {
@@ -1929,6 +2150,103 @@ function suggestSimilarNames(candidates: string[], target: string): string[] {
     .map((entry) => entry.name);
 }
 
+interface SymbolReadContext {
+  readonly absPath: string;
+  readonly symbolName: string;
+  readonly startedAt: number;
+  readonly lines: string[];
+  readonly extraction: ModuleExtraction;
+  readonly log: (found: boolean) => void;
+}
+
+function selectSymbol(
+  symbols: ExtractedSymbol[],
+  symbolName: string,
+  kind: string | undefined,
+): SymbolSelection {
+  const qualified = resolveQualifiedMatch(symbols, symbolName, kind);
+  if (qualified) return qualified;
+  return selectMatch(
+    symbols.filter((candidate) => candidate.name === symbolName),
+    kind,
+  );
+}
+
+function symbolReadResult(
+  absPath: string,
+  lines: string[],
+  sym: ExtractedSymbol,
+  ambiguous: SymbolSelection["ambiguous"],
+): ReadSymbolResult {
+  const startLine = sym.docStartLine ?? sym.line;
+  const endLine = sym.endLine ?? sym.line;
+  return assignOptionalProperties(
+    {
+      found: true,
+      path: absPath,
+      name: sym.name,
+      kind: sym.kind,
+      startLine,
+      endLine,
+      signature: sym.signature,
+      source: lines.slice(startLine - 1, endLine).join("\n"),
+    },
+    ambiguous,
+    () => ({ ambiguous }),
+  );
+}
+
+function missingSymbolResult(context: SymbolReadContext): ReadSymbolResult {
+  const { absPath, symbolName, extraction } = context;
+  const callbackWarnings = [...(extraction.warnings ?? [])];
+  const corpus = [
+    ...extraction.symbols.filter((candidate) => !candidate.local).map((c) => c.name),
+    ...extraction.callbacks.map((c) => c.name),
+  ];
+  const suggestions = suggestSimilarNames(corpus, symbolName);
+  return assignOptionalProperties(
+    assignOptionalProperties(
+      { found: false, path: absPath, name: symbolName },
+      callbackWarnings.length > 0,
+      () => ({ warnings: callbackWarnings }),
+    ),
+    suggestions.length > 0,
+    () => ({ suggestions }),
+  );
+}
+
+function readCallbackSymbol(context: SymbolReadContext): ReadSymbolResult {
+  const { absPath, symbolName, extraction, log } = context;
+  if (extraction.callbackError) {
+    const message = `Callback extraction failed: ${extraction.callbackError}`;
+    logLatency({
+      type: "phase",
+      phase: "read_symbol_callback_extract_error",
+      filePath: absPath,
+      durationMs: Date.now() - context.startedAt,
+      metadata: { symbol: symbolName, error: message },
+    });
+    log(false);
+    return { found: false, path: absPath, name: symbolName, error: message };
+  }
+  const callback = extraction.callbacks.find((candidate) => candidate.name === symbolName);
+  if (!callback) {
+    log(false);
+    return missingSymbolResult(context);
+  }
+  log(true);
+  return {
+    found: true,
+    path: absPath,
+    name: callback.name,
+    kind: callback.kind,
+    startLine: callback.startLine,
+    endLine: callback.endLine,
+    signature: callback.signature,
+    source: context.lines.slice(callback.startLine - 1, callback.endLine).join("\n"),
+  };
+}
+
 export async function readSymbol(
   file: string,
   symbolName: string,
@@ -1948,109 +2266,26 @@ export async function readSymbol(
     });
   };
 
-  let content: string;
-  try {
-    content = fs.readFileSync(absPath, "utf-8");
-  } catch {
+  const content = readModuleSource(absPath);
+  const languageId =
+    content === undefined ? undefined : tsLangForFile(absPath, detectFileKind(absPath));
+  if (content === undefined || !languageId) {
     log(false);
     return { found: false, path: absPath, name: symbolName };
   }
 
-  const kind = detectFileKind(absPath);
-  const languageId = tsLangForFile(absPath, kind);
-  if (!languageId) {
+  const extraction = await extractFile(absPath, languageId, content);
+  if (extraction.error) {
     log(false);
-    return { found: false, path: absPath, name: symbolName };
-  }
-
-  const {
-    symbols,
-    callbacks: allCallbacks,
-    callbackError,
-    error: extractionError,
-    warnings: extractionWarnings,
-  } = await extractFile(absPath, languageId, content);
-  if (extractionError) {
-    log(false);
-    return {
-      found: false,
-      path: absPath,
-      name: symbolName,
-      error: extractionError,
-    };
+    return { found: false, path: absPath, name: symbolName, error: extraction.error };
   }
   const lines = content.split(/\r?\n/);
-
-  const qualified = resolveQualifiedMatch(symbols, symbolName, symbolKindFilter);
-  const unqualifiedMatches = symbols.filter((candidate) => candidate.name === symbolName);
-  const selection = qualified ?? selectMatch(unqualifiedMatches, symbolKindFilter);
-
+  const selection = selectSymbol(extraction.symbols, symbolName, symbolKindFilter);
   if (selection.match) {
-    const sym = selection.match;
-    const startLine = sym.docStartLine ?? sym.line;
-    const endLine = sym.endLine ?? sym.line;
-    const source = lines.slice(startLine - 1, endLine).join("\n");
-
     log(true);
-    return assignOptionalProperties(
-      {
-        found: true,
-        path: absPath,
-        name: sym.name,
-        kind: sym.kind,
-        startLine,
-        endLine,
-        signature: sym.signature,
-        source,
-      },
-      selection.ambiguous,
-      () => ({ ambiguous: selection.ambiguous }),
-    );
+    return symbolReadResult(absPath, lines, selection.match, selection.ambiguous);
   }
-
-  if (callbackError) {
-    const message = `Callback extraction failed: ${callbackError}`;
-    logLatency({
-      type: "phase",
-      phase: "read_symbol_callback_extract_error",
-      filePath: absPath,
-      durationMs: Date.now() - startedAt,
-      metadata: { symbol: symbolName, error: message },
-    });
-    log(false);
-    return { found: false, path: absPath, name: symbolName, error: message };
-  }
-  const callbackWarnings = [...(extractionWarnings ?? [])];
-  const callback = allCallbacks.find((candidate) => candidate.name === symbolName);
-  if (!callback) {
-    log(false);
-    const corpus = [
-      ...symbols.filter((candidate) => !candidate.local).map((c) => c.name),
-      ...allCallbacks.map((c) => c.name),
-    ];
-    const suggestions = suggestSimilarNames(corpus, symbolName);
-    return assignOptionalProperties(
-      assignOptionalProperties(
-        { found: false, path: absPath, name: symbolName },
-        callbackWarnings.length > 0,
-        () => ({ warnings: callbackWarnings }),
-      ),
-      suggestions.length > 0,
-      () => ({ suggestions }),
-    );
-  }
-  const source = lines.slice(callback.startLine - 1, callback.endLine).join("\n");
-  log(true);
-  return {
-    found: true,
-    path: absPath,
-    name: callback.name,
-    kind: callback.kind,
-    startLine: callback.startLine,
-    endLine: callback.endLine,
-    signature: callback.signature,
-    source,
-  };
+  return readCallbackSymbol({ absPath, symbolName, startedAt, lines, extraction, log });
 }
 
 type EnclosingCandidate = {
@@ -2167,71 +2402,23 @@ function enclosingOutline(
     .slice(0, 25);
 }
 
-export async function readEnclosing(
-  file: string,
-  line: number,
-  cwd: string,
-  options?: ReadEnclosingOptions,
-): Promise<ReadEnclosingResult> {
-  const startedAt = Date.now();
-  const absPath = path.resolve(cwd, file);
-  const targetLine = Math.max(1, Math.floor(line));
-  const log = (found: boolean): void => {
-    logLatency({
-      type: "phase",
-      phase: "read_enclosing",
-      filePath: absPath,
-      durationMs: Date.now() - startedAt,
-      metadata: { line: targetLine, found },
-    });
-  };
+interface EnclosingRead {
+  readonly absPath: string;
+  readonly targetLine: number;
+  readonly lines: string[];
+  readonly warnings: string[];
+  readonly symbols: ExtractedSymbol[];
+  readonly callbacks: ModuleCallbackEntry[];
+  readonly filters: Set<string>;
+  readonly log: (found: boolean) => void;
+}
 
-  let content: string;
-  try {
-    content = fs.readFileSync(absPath, "utf-8");
-  } catch {
-    log(false);
-    return { found: false, path: absPath, line: targetLine };
-  }
-
-  const kind = detectFileKind(absPath);
-  const languageId = tsLangForFile(absPath, kind);
-  if (!languageId) {
-    log(false);
-    return { found: false, path: absPath, line: targetLine };
-  }
-
-  const {
-    symbols,
-    callbacks,
-    callbackError,
-    error: extractionError,
-    warnings: extractionWarnings,
-  } = await extractFile(absPath, languageId, content);
-  if (extractionError) {
-    log(false);
-    return {
-      found: false,
-      path: absPath,
-      line: targetLine,
-      error: extractionError,
-    };
-  }
-
-  const filters = new Set((options?.kinds ?? []).map((value) => value.toLowerCase()));
-  const warnings = [...(extractionWarnings ?? [])];
-  if (callbackError) {
-    const message = `Callback extraction failed: ${callbackError}`;
-    warnings.push(message);
-    logLatency({
-      type: "phase",
-      phase: "read_enclosing_callback_extract_error",
-      filePath: absPath,
-      durationMs: Date.now() - startedAt,
-      metadata: { line: targetLine, error: message },
-    });
-  }
-
+function enclosingCandidates(
+  symbols: ExtractedSymbol[],
+  callbacks: ModuleCallbackEntry[],
+  targetLine: number,
+  filters: Set<string>,
+): EnclosingCandidate[] {
   const candidates: EnclosingCandidate[] = [];
   for (const sym of symbols.filter((candidate) => !candidate.local)) {
     const startLine = sym.line;
@@ -2261,83 +2448,90 @@ export async function readEnclosing(
       priority: 0,
     });
   }
-
-  candidates.sort((a, b) => {
+  return candidates.sort((a, b) => {
     const span = a.endLine - a.startLine - (b.endLine - b.startLine);
     return span || a.priority - b.priority || a.startLine - b.startLine;
   });
-  const selected = candidates[0];
-  if (!selected) {
-    log(false);
-    return assignOptionalProperties(
-      { found: false, path: absPath, line: targetLine },
-      warnings.length > 0,
-      () => ({ warnings }),
-    );
-  }
+}
 
-  const lines = content.split(/\r?\n/);
+function enclosingWarnings(
+  extraction: ModuleExtraction,
+  absPath: string,
+  startedAt: number,
+  targetLine: number,
+): string[] {
+  const warnings = [...(extraction.warnings ?? [])];
+  if (extraction.callbackError) {
+    const message = `Callback extraction failed: ${extraction.callbackError}`;
+    warnings.push(message);
+    logLatency({
+      type: "phase",
+      phase: "read_enclosing_callback_extract_error",
+      filePath: absPath,
+      durationMs: Date.now() - startedAt,
+      metadata: { line: targetLine, error: message },
+    });
+  }
+  return warnings;
+}
+
+function oversizedEnclosing(
+  read: EnclosingRead,
+  selected: EnclosingCandidate,
+  options: ReadEnclosingOptions & { maxLines: number },
+): ReadEnclosingResult {
+  const { absPath, targetLine, warnings, log } = read;
   const limit = selected.endLine - selected.startLine + 1;
-  if (options?.maxLines && limit > options.maxLines) {
-    const oversize = options.onOversize ?? "error";
-    const base = assignOptionalProperties(
-      {
-        path: absPath,
-        line: targetLine,
-        name: selected.name,
-        kind: selected.kind,
-        startLine: selected.startLine,
-        endLine: selected.endLine,
-        signature: selected.signature,
-        parentChain: selected.parentChain,
-        enclosingStartLine: selected.startLine,
-        enclosingEndLine: selected.endLine,
-      },
-      warnings.length > 0,
-      () => ({ warnings }),
-    );
-    if (oversize === "slice") {
-      const sliceLimit = Math.max(1, Math.floor(options.aroundLine ?? options.maxLines ?? 80));
-      const slice = clampSliceRange(targetLine, selected.startLine, selected.endLine, sliceLimit);
-      const source = lines.slice(slice.startLine - 1, slice.endLine).join("\n");
-      log(true);
-      return {
-        ...base,
-        found: true,
-        startLine: slice.startLine,
-        endLine: slice.endLine,
-        partial: true,
-        selection: {
-          strategy: "oversize-slice",
-          source: "tree-sitter",
-          confidence: "medium",
-        },
-        source,
-      };
-    }
-    if (oversize === "outline") {
-      log(false);
-      return {
-        ...base,
-        found: false,
-        selection: {
-          strategy: "oversize-outline",
-          source: "tree-sitter",
-          confidence: "medium",
-        },
-        outline: enclosingOutline(selected, symbols, callbacks, filters, absPath),
-        error: `Enclosing ${selected.kind} spans ${limit} lines, above max_lines ${options.maxLines}`,
-      };
-    }
-    log(false);
+  const oversize = options.onOversize ?? "error";
+  const base = assignOptionalProperties(
+    {
+      path: absPath,
+      line: targetLine,
+      name: selected.name,
+      kind: selected.kind,
+      startLine: selected.startLine,
+      endLine: selected.endLine,
+      signature: selected.signature,
+      parentChain: selected.parentChain,
+      enclosingStartLine: selected.startLine,
+      enclosingEndLine: selected.endLine,
+    },
+    warnings.length > 0,
+    () => ({ warnings }),
+  );
+  const error = `Enclosing ${selected.kind} spans ${limit} lines, above max_lines ${options.maxLines}`;
+  if (oversize === "slice") {
+    const sliceLimit = Math.max(1, Math.floor(options.aroundLine ?? options.maxLines ?? 80));
+    const slice = clampSliceRange(targetLine, selected.startLine, selected.endLine, sliceLimit);
+    const source = read.lines.slice(slice.startLine - 1, slice.endLine).join("\n");
+    log(true);
+    return {
+      ...base,
+      found: true,
+      startLine: slice.startLine,
+      endLine: slice.endLine,
+      partial: true,
+      selection: { strategy: "oversize-slice", source: "tree-sitter", confidence: "medium" },
+      source,
+    };
+  }
+  log(false);
+  if (oversize === "outline") {
     return {
       ...base,
       found: false,
-      error: `Enclosing ${selected.kind} spans ${limit} lines, above max_lines ${options.maxLines}`,
+      selection: { strategy: "oversize-outline", source: "tree-sitter", confidence: "medium" },
+      outline: enclosingOutline(selected, read.symbols, read.callbacks, read.filters, absPath),
+      error,
     };
   }
-  const source = lines.slice(selected.startLine - 1, selected.endLine).join("\n");
-  log(true);
+  return { ...base, found: false, error };
+}
+
+function fullEnclosing(read: EnclosingRead, selected: EnclosingCandidate): ReadEnclosingResult {
+  const { absPath, targetLine, warnings } = read;
+  const source = read.lines.slice(selected.startLine - 1, selected.endLine).join("\n");
+  read.log(true);
   return Object.assign(
     assignOptionalProperties(
       {
@@ -2363,4 +2557,68 @@ export async function readEnclosing(
     ),
     { source },
   );
+}
+
+export async function readEnclosing(
+  file: string,
+  line: number,
+  cwd: string,
+  options?: ReadEnclosingOptions,
+): Promise<ReadEnclosingResult> {
+  const startedAt = Date.now();
+  const absPath = path.resolve(cwd, file);
+  const targetLine = Math.max(1, Math.floor(line));
+  const log = (found: boolean): void => {
+    logLatency({
+      type: "phase",
+      phase: "read_enclosing",
+      filePath: absPath,
+      durationMs: Date.now() - startedAt,
+      metadata: { line: targetLine, found },
+    });
+  };
+
+  const content = readModuleSource(absPath);
+  const languageId =
+    content === undefined ? undefined : tsLangForFile(absPath, detectFileKind(absPath));
+  if (content === undefined || !languageId) {
+    log(false);
+    return { found: false, path: absPath, line: targetLine };
+  }
+
+  const extraction = await extractFile(absPath, languageId, content);
+  if (extraction.error) {
+    log(false);
+    return { found: false, path: absPath, line: targetLine, error: extraction.error };
+  }
+
+  const filters = new Set((options?.kinds ?? []).map((value) => value.toLowerCase()));
+  const warnings = enclosingWarnings(extraction, absPath, startedAt, targetLine);
+  const { symbols, callbacks } = extraction;
+  const selected = enclosingCandidates(symbols, callbacks, targetLine, filters)[0];
+  if (!selected) {
+    log(false);
+    return assignOptionalProperties(
+      { found: false, path: absPath, line: targetLine },
+      warnings.length > 0,
+      () => ({ warnings }),
+    );
+  }
+
+  const lines = content.split(/\r?\n/);
+  const read: EnclosingRead = {
+    absPath,
+    targetLine,
+    lines,
+    warnings,
+    symbols,
+    callbacks,
+    filters,
+    log,
+  };
+  const maxLines = options?.maxLines;
+  if (maxLines && selected.endLine - selected.startLine + 1 > maxLines) {
+    return oversizedEnclosing(read, selected, { ...options, maxLines });
+  }
+  return fullEnclosing(read, selected);
 }

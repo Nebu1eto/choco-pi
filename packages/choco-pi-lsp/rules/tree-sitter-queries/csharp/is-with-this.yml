@@ -25,7 +25,7 @@ description: |
 
 query: |
   (binary_expression
-    left: (this_expression) @THIS
+    left: "this" @THIS
     right: (_) @TYPE)
 
 metavars:

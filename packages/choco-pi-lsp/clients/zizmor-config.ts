@@ -98,14 +98,16 @@ async function deriveGhCliToken(): Promise<string | undefined> {
       });
       return token;
     }
-    return recordGhTokenUnavailable(
+    recordGhTokenUnavailable(
       { outcome: "non-installable", cause: "empty-result" },
       elapsedMs,
       hostStallMs,
     );
+    return undefined;
   }
 
-  return recordGhTokenUnavailable(classifyGhTokenFailure(res, hostStallMs), elapsedMs, hostStallMs);
+  recordGhTokenUnavailable(classifyGhTokenFailure(res, hostStallMs), elapsedMs, hostStallMs);
+  return undefined;
 }
 
 function recordGhTokenUnavailable(
@@ -144,11 +146,13 @@ function recordZizmorOfflineDegradation(reason: string): void {
 export async function resolveZizmorGitHubToken(): Promise<string | undefined> {
   if (process.env.ZIZMOR_OFFLINE) return undefined;
   const fromEnv =
-    process.env.ZIZMOR_GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+    (process.env.ZIZMOR_GITHUB_TOKEN ?? "") ||
+    (process.env.GH_TOKEN ?? "") ||
+    process.env.GITHUB_TOKEN;
   if (fromEnv) return fromEnv;
   const memo = ghTokenLatch.read();
   if (memo !== null) {
-    if (memo === false && ghTokenLatch.getOutcome() === "transient") {
+    if (!memo && ghTokenLatch.getOutcome() === "transient") {
       const cause = ghTokenLatch.getCause();
       if (cause === null) {
         throw new Error(

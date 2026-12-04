@@ -7,15 +7,19 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./agent-settings": "./src/agent-settings.ts",
     "./background-work": "./src/background-work.ts",
     "./codex-compaction-contract": "./src/codex-compaction-contract.ts",
     "./codex-model": "./src/codex-model.ts",
     "./compaction-token-counter-slot": "./src/compaction-token-counter-slot.ts",
+    "./exhaustiveness": "./src/exhaustiveness.ts",
+    "./json": "./src/json.ts",
     "./lifecycle": "./src/lifecycle.ts",
     "./mistral-model": "./src/mistral-model.ts",
     "./node-runtime": "./src/node-runtime.ts",
     "./pi-paths": "./src/pi-paths.ts",
     "./print-settle-wait": "./src/print-settle-wait.ts",
+    "./proxy-env": "./src/proxy-env.ts",
     "./runtime-values": "./src/runtime-values.ts",
     "./scratch-path": "./src/scratch-path.ts",
     "./stop-control": "./src/stop-control.ts",
@@ -25,10 +29,14 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "~1.8.0"
+    "@earendil-works/pi-schema": "~1.8.0",
+    "proper-lockfile": "4.1.2"
+  },
+  "devDependencies": {
+    "@types/proper-lockfile": "4.1.4"
   },
   "engines": {
     "node": ">=24.0.0"

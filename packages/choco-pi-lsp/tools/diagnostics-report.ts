@@ -1,7 +1,7 @@
 import { includePropertiesWhen } from "../clients/optional-properties.ts";
 import type { ProtocolDictionary } from "./runtime-values.ts";
 import type { RuntimeValue } from "./runtime-values.ts";
-import { isRuntimeNumber, isRuntimeString } from "./runtime-values.ts";
+import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "./runtime-values.ts";
 
 import { promises as fs } from "node:fs";
 import * as fsSync from "node:fs";
@@ -20,7 +20,7 @@ import { gateFindingsByPathFreshness } from "../clients/advisory-provenance.ts";
 import { normalizeRuleId } from "../clients/dispatch/rule-id-normalize.ts";
 import { applyRulePolicy, rulePolicyMapFromConfig } from "../clients/dispatch/rule-policy.ts";
 import { loadPiLensProjectConfig } from "../clients/project-lsp-config.ts";
-import { compactRenderResult } from "./render-compact.ts";
+import { renderDiagnosticsReportResult } from "./diagnostics-report-render.ts";
 import { combineAbortSignals } from "../clients/deadline-utils.ts";
 import { getProjectIgnoreMatcher } from "../clients/file-utils.ts";
 import { isAtOrAboveHomeDir, normalizeFilePath } from "../clients/path-utils.ts";
@@ -55,8 +55,6 @@ import type {
   ProjectDiagnosticsDeltaReport,
   ProjectDiagnosticsSnapshot,
 } from "../clients/project-diagnostics/types.ts";
-import type { ActionableWarningsReport } from "../clients/actionable-warnings.ts";
-import type { CodeQualityWarningsReport } from "../clients/code-quality-warnings.ts";
 import {
   getFileDiagnosticSummaries,
   type FileDiagnosticSummary,
@@ -70,12 +68,16 @@ import { convertLspDiagnostics } from "../clients/dispatch/utils/lsp-diagnostics
 import { retagAuxiliaryDiagnostics } from "../clients/dispatch/auxiliary-lsp.ts";
 import { detectFileRole } from "../clients/file-role.ts";
 import { STALE_LINE_MARKER } from "../clients/stale-marker.ts";
-import { makeProgressReporter, scanningSummaryLine } from "./scan-progress.ts";
+import { makeProgressReporter } from "./scan-progress.ts";
 import {
   demotePastEofDiagnostics,
   PAST_EOF_STALE_MARKER,
   resyncDocumentOnPastEof,
 } from "../clients/diagnostic-line-freshness.ts";
+import {
+  isActionableWarningsReport,
+  isCodeQualityWarningsReport,
+} from "../clients/cache-record-schemas.ts";
 
 const MAX_DIAGNOSTICS_PER_FILE = 50;
 
@@ -115,22 +117,24 @@ const FULL_SCAN_WALL_CLOCK_MS = getFullScanWallClockMs();
 
 const FULL_SCAN_BINDING_YIELD_EVERY = 16;
 
+async function hasStaleDiskBinding(result: WorkspaceLspDiagnosticResult): Promise<boolean> {
+  if (result.boundToCurrentDisk === false) return true;
+  if (result.boundToCurrentDisk === true || result.contentHash === undefined) return false;
+  try {
+    const content = await fs.readFile(result.filePath, "utf-8");
+    return hashDiagnosticContent(content) !== result.contentHash;
+  } catch {
+    return false;
+  }
+}
+
 async function findFullScanBindingMismatches(
   results: readonly WorkspaceLspDiagnosticResult[],
 ): Promise<WeakSet<WorkspaceLspDiagnosticResult>> {
   const mismatched = new WeakSet<WorkspaceLspDiagnosticResult>();
   let sinceYield = 0;
   for (const result of results) {
-    if (result.boundToCurrentDisk === false) {
-      mismatched.add(result);
-    } else if (result.boundToCurrentDisk !== true && result.contentHash !== undefined) {
-      try {
-        const content = await fs.readFile(result.filePath, "utf-8");
-        if (hashDiagnosticContent(content) !== result.contentHash) {
-          mismatched.add(result);
-        }
-      } catch {}
-    }
+    if (await hasStaleDiskBinding(result)) mismatched.add(result);
     sinceYield += 1;
     if (sinceYield >= FULL_SCAN_BINDING_YIELD_EVERY) {
       sinceYield = 0;
@@ -140,6 +144,202 @@ async function findFullScanBindingMismatches(
   return mismatched;
 }
 
+interface DiagnosticsReportRequest {
+  mode: string;
+  severity: string;
+  refreshRunners: ProtocolDictionary[string];
+  maxProjectFiles: number | undefined;
+  maxLspFiles: number | undefined;
+  includeGenerated: boolean;
+}
+
+function positiveIntegerParam(value: RuntimeValue): number | undefined {
+  return isRuntimeNumber(value) && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function parseDiagnosticsReportRequest(params: ProtocolDictionary): DiagnosticsReportRequest {
+  return {
+    mode: isRuntimeString(params.mode) ? params.mode : "delta",
+    severity: isRuntimeString(params.severity) ? params.severity : "all",
+    refreshRunners: params.refresh_runners,
+    maxProjectFiles: positiveIntegerParam(params.max_project_files),
+    maxLspFiles: positiveIntegerParam(params.max_lsp_files),
+    includeGenerated: params.include_generated === true,
+  };
+}
+
+function pathsErrorResult(mode: string, cause: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: cause instanceof Error ? cause.message : String(cause),
+      },
+    ],
+    isError: true,
+    details: { mode, pathsError: true },
+  };
+}
+
+async function reportAllMode(request: {
+  cwd: string;
+  severity: string;
+  staleDropped: Awaited<ReturnType<typeof reconcileStaleWidgetFiles>>;
+  pathsScope: PathsScope | undefined;
+  turnIndex: number | undefined;
+}) {
+  const { cwd, severity, staleDropped, pathsScope } = request;
+  const dependencyGateStart = Date.now();
+  const { demoted: dependencyDemoted, truncatedImports } =
+    await reconcileStaleWidgetDependencyBlockers(cwd, request.turnIndex);
+  logLatency({
+    type: "phase",
+    toolName: "diagnostics_report",
+    filePath: cwd,
+    phase: "blocker_freshness_widget_gate",
+    durationMs: Date.now() - dependencyGateStart,
+    metadata: {
+      demoted: dependencyDemoted,
+      truncatedImports,
+      surface: "mode=all",
+    },
+  });
+  return formatAllMode(
+    cwd,
+    severity,
+    undefined,
+    undefined,
+    staleDropped,
+    pathsScope,
+    dependencyDemoted,
+  );
+}
+
+const DIAGNOSTICS_REPORT_DESCRIPTION =
+  "Query choco-pi-lsp's diagnostic state. mode=delta/all are cache-only and instant; " +
+  "mode=full is an expensive active project-wide LSP scan merged with cached runner state.\n\n" +
+  "IMPORTANT: unlike lsp_diagnostics (LSP only), this tool covers ALL dispatch " +
+  "runners: LSP errors, tree-sitter structural rules, ast-grep security rules, " +
+  "biome/ruff/eslint lint findings, complexity violations, and more.\n\n" +
+  "mode=delta (default): all warnings for the current agent turn — fixable warnings " +
+  "(actionable-warnings cache) AND code quality/style/complexity issues " +
+  "(code-quality-warnings cache). Same scope as the turn-end advisory, current turn only.\n\n" +
+  "mode=all: blocking errors and warnings — with the actual messages (line, rule, " +
+  "text), not just counts — for every file the agent has " +
+  "EDITED this session (files that went through the dispatch pipeline). " +
+  "NOTE: unedited files with pre-existing errors do NOT appear here — this is " +
+  "not a full project scan. Use before declaring work done; stale blocking " +
+  "errors from earlier turns are visible even if they dropped from turn-end context.\n\n" +
+  "mode=full: EXPENSIVE active scan. Runs project-wide LSP diagnostics for " +
+  "all supported files (including unedited files), then merges/deduplicates " +
+  "that with mode=all cached runner state. Optional refresh_runners=cheap/all/cached " +
+  "folds in project-wide runner findings: the in-process scanners (tree-sitter + " +
+  "fact-rules + ast-grep) plus a FRESH opengrep run — rather than a " +
+  "possibly-stale session_start cache; each analyzer de-dupes against a " +
+  "concurrent background run of itself, so this can't double-spawn.";
+
+const DIAGNOSTICS_REPORT_PARAMETERS = hostParams(
+  obj({
+    mode: opt(
+      oneOf(["delta", "all", "full"], {
+        description:
+          "delta = current turn's fixable warnings (default). " +
+          "all = session diagnostics for edited/dispatched files. " +
+          "full = expensive active project-wide LSP scan plus cached runner diagnostics.",
+      }),
+    ),
+    refresh_runners: opt(
+      union([bool(), oneOf(["cached", "cheap", "all", "none"])], {
+        description:
+          "mode=full only: false/none = LSP + widget state only. cached/cheap/all trigger a FRESH run (#585) of the project analyzers (opengrep) instead of reading a possibly-stale session_start cache; safe to relaunch since each analyzer de-dupes concurrent runs against the same project root. cheap/all additionally refresh the in-process runners (tree-sitter + fact-rules + ast-grep) first.",
+      }),
+    ),
+    max_project_files: opt(
+      num({
+        description:
+          "mode=full refresh_runners=cheap/all only: cap project files scanned by the cheap project runners (tree-sitter + fact-rules + ast-grep). Does NOT bound the LSP sweep — use max_lsp_files for that.",
+      }),
+    ),
+    max_lsp_files: opt(
+      num({
+        description:
+          "mode=full only: cap the number of files routed through the language server for the project-wide LSP sweep. On large projects (e.g. a Next.js app with thousands of source files) the uncapped sweep can take many minutes; set this to bound it. Default is generous (env CHOCO_PI_LSP_LSP_WORKSPACE_MAX_FILES, else 5000).",
+      }),
+    ),
+    include_generated: opt(
+      bool({
+        description:
+          "mode=full refresh_runners=cheap/all only (no effect with refresh_runners=cached/none, since no project scan runs to apply it to): scan WITHOUT the generated/artifact NAME-heuristic filter (lockfiles, gen.ts-style names, generated/ dirs, …). Default false. Use when a scan's 'excluded by generated-name heuristics' notice suggests a real file was skipped.",
+      }),
+    ),
+    severity: opt(
+      oneOf(["error", "warning", "all"], {
+        description: "Filter by severity (default: all).",
+      }),
+    ),
+    paths: opt(
+      arr(str(), {
+        maxItems: MAX_PATHS_ENTRIES,
+        description:
+          `Restrict any mode to an explicit file/directory list (max ${MAX_PATHS_ENTRIES} entries; ` +
+          "more errors instead of silently truncating). Entries may be relative " +
+          "(resolved against cwd) or absolute, and a directory entry matches all " +
+          'files under it (e.g. "src/"). mode=delta/all are a pure post-filter ' +
+          "of cached/session state — they can only show findings for files choco-pi-lsp " +
+          "has already dispatched, so an unseen file shows nothing (use mode=full " +
+          "for an active scan). mode=full actively scans exactly these paths (LSP " +
+          "sweep + cheap in-process runners); the project snapshot is still a post-filtered " +
+          "cache reads, never relaunched. Explicitly-listed files are NOT filtered " +
+          "through the project ignore matcher (matching lsp_diagnostics' paths " +
+          "semantics) — naming a file is assumed to mean it regardless of " +
+          ".gitignore/.choco-pi-lsp.json; a directory entry's expansion still honors " +
+          "ignore (and when the list mixes directories and files, mode=full scans " +
+          "via the ignore-filtered walk, so an ignore-excluded file entry is only " +
+          "guaranteed an active scan in a files-only list). Nonexistent entries " +
+          "are skipped (mode=full notes them; useful for git-staged-file wrappers " +
+          "where a deleted-but-staged path can appear).",
+      }),
+    ),
+  }),
+);
+
+type RuntimeCoordinator = import("../clients/runtime-coordinator.ts").RuntimeCoordinator;
+
+interface FullModeReportRequest {
+  cwd: string;
+  request: DiagnosticsReportRequest;
+  abortSignal: AbortSignal | undefined;
+  onUpdate: RuntimeValue;
+  repaintLspStatus: (() => void) | undefined;
+  pathsScope: PathsScope | undefined;
+  getLspService: () => LSPServiceLike;
+  cacheManager: CacheManager;
+  nextWriteIndex: (() => number) | undefined;
+  getRuntime: (() => RuntimeCoordinator | undefined) | undefined;
+}
+
+function reportFullMode(input: FullModeReportRequest) {
+  const { request } = input;
+  const ceiling = AbortSignal.timeout(FULL_SCAN_WALL_CLOCK_MS);
+  const fullSignal = combineAbortSignals(input.abortSignal, ceiling);
+  const onProgress = makeProgressReporter(input.onUpdate);
+  return formatFullMode(input.cwd, request.severity, input.getLspService(), input.cacheManager, {
+    refreshRunners: request.refreshRunners,
+    maxProjectFiles: request.maxProjectFiles,
+    maxLspFiles: request.maxLspFiles,
+    includeGenerated: request.includeGenerated,
+    signal: fullSignal,
+    wallClockMs: FULL_SCAN_WALL_CLOCK_MS,
+    onProgress,
+    onServerReady: input.repaintLspStatus,
+    pathsScope: input.pathsScope,
+    nextWriteIndex: input.nextWriteIndex,
+    runtime: input.getRuntime?.(),
+  });
+}
+
 export function createLensDiagnosticsTool(
   cacheManager: CacheManager,
   getCwd: () => string,
@@ -147,145 +347,15 @@ export function createLensDiagnosticsTool(
   flushPending: () => Promise<void> = async () => {},
   nextWriteIndex?: () => number,
   captureLspStatusRepaint?: (ctx: RuntimeValue) => (() => void) | undefined,
-  getRuntime?: () => import("../clients/runtime-coordinator.ts").RuntimeCoordinator | undefined,
+  getRuntime?: () => RuntimeCoordinator | undefined,
 ) {
   return {
     name: "diagnostics_report" as const,
     label: "Project diagnostics",
-    description:
-      "Query choco-pi-lsp's diagnostic state. mode=delta/all are cache-only and instant; " +
-      "mode=full is an expensive active project-wide LSP scan merged with cached runner state.\n\n" +
-      "IMPORTANT: unlike lsp_diagnostics (LSP only), this tool covers ALL dispatch " +
-      "runners: LSP errors, tree-sitter structural rules, ast-grep security rules, " +
-      "biome/ruff/eslint lint findings, complexity violations, and more.\n\n" +
-      "mode=delta (default): all warnings for the current agent turn — fixable warnings " +
-      "(actionable-warnings cache) AND code quality/style/complexity issues " +
-      "(code-quality-warnings cache). Same scope as the turn-end advisory, current turn only.\n\n" +
-      "mode=all: blocking errors and warnings — with the actual messages (line, rule, " +
-      "text), not just counts — for every file the agent has " +
-      "EDITED this session (files that went through the dispatch pipeline). " +
-      "NOTE: unedited files with pre-existing errors do NOT appear here — this is " +
-      "not a full project scan. Use before declaring work done; stale blocking " +
-      "errors from earlier turns are visible even if they dropped from turn-end context.\n\n" +
-      "mode=full: EXPENSIVE active scan. Runs project-wide LSP diagnostics for " +
-      "all supported files (including unedited files), then merges/deduplicates " +
-      "that with mode=all cached runner state. Optional refresh_runners=cheap/all/cached " +
-      "folds in project-wide runner findings: the in-process scanners (tree-sitter + " +
-      "fact-rules + ast-grep) plus a FRESH opengrep run — rather than a " +
-      "possibly-stale session_start cache; each analyzer de-dupes against a " +
-      "concurrent background run of itself, so this can't double-spawn.",
+    description: DIAGNOSTICS_REPORT_DESCRIPTION,
     promptSnippet: "Review cached or project-wide diagnostics.",
-    renderResult: compactRenderResult<{
-      mode?: string;
-      phase?: string;
-      completed?: number;
-      total?: number;
-      actionableWarnings?: number;
-      qualityIssues?: number;
-      projectDiagnostics?: number;
-      filesWithIssues?: number;
-      filesChecked?: number;
-      totalBlocking?: number;
-      totalErrors?: number;
-      totalWarnings?: number;
-      coldRunners?: string[];
-      failedAnalyzers?: { id: string; summary: string }[];
-    }>(({ details, args, isError, text }) => {
-      const scanning = scanningSummaryLine(details, text);
-      if (scanning) return scanning;
-      const mode = details?.mode ?? (isRuntimeString(args.mode) ? args.mode : "delta");
-      if (isError) {
-        return `diagnostics_report ${mode} — ${text.split("\n")[0] ?? "error"}`;
-      }
-      const coldSuffix =
-        details?.coldRunners && details.coldRunners.length > 0
-          ? ` (${details.coldRunners.length} cold: ${details.coldRunners.join(", ")})`
-          : "";
-      const failedSuffix =
-        details?.failedAnalyzers && details.failedAnalyzers.length > 0
-          ? ` (${details.failedAnalyzers.length} failed: ${details.failedAnalyzers.map((item) => item.id).join(", ")})`
-          : "";
-      if (mode === "delta") {
-        const aw = details?.actionableWarnings ?? 0;
-        const cq = details?.qualityIssues ?? 0;
-        const pd = details?.projectDiagnostics ?? 0;
-        if (aw + cq + pd === 0)
-          return `diagnostics_report delta — clean${coldSuffix}${failedSuffix}`;
-        return `diagnostics_report delta — ${aw} actionable · ${cq} quality · ${pd} project${coldSuffix}${failedSuffix}`;
-      }
-      const b = details?.totalBlocking ?? 0;
-      const e = details?.totalErrors ?? 0;
-      const w = details?.totalWarnings ?? 0;
-      const files = details?.filesWithIssues ?? details?.filesChecked ?? 0;
-      if (b + e + w === 0) {
-        return `diagnostics_report ${mode} — clean (${files} files)${coldSuffix}${failedSuffix}`;
-      }
-      return `diagnostics_report ${mode} — ${b} blocking · ${e} errors · ${w} warnings (${files} files)${coldSuffix}${failedSuffix}`;
-    }),
-    parameters: hostParams(
-      obj({
-        mode: opt(
-          oneOf(["delta", "all", "full"], {
-            description:
-              "delta = current turn's fixable warnings (default). " +
-              "all = session diagnostics for edited/dispatched files. " +
-              "full = expensive active project-wide LSP scan plus cached runner diagnostics.",
-          }),
-        ),
-        refresh_runners: opt(
-          union([bool(), oneOf(["cached", "cheap", "all", "none"])], {
-            description:
-              "mode=full only: false/none = LSP + widget state only. cached/cheap/all trigger a FRESH run (#585) of the project analyzers (opengrep) instead of reading a possibly-stale session_start cache; safe to relaunch since each analyzer de-dupes concurrent runs against the same project root. cheap/all additionally refresh the in-process runners (tree-sitter + fact-rules + ast-grep) first.",
-          }),
-        ),
-        max_project_files: opt(
-          num({
-            description:
-              "mode=full refresh_runners=cheap/all only: cap project files scanned by the cheap project runners (tree-sitter + fact-rules + ast-grep). Does NOT bound the LSP sweep — use max_lsp_files for that.",
-          }),
-        ),
-        max_lsp_files: opt(
-          num({
-            description:
-              "mode=full only: cap the number of files routed through the language server for the project-wide LSP sweep. On large projects (e.g. a Next.js app with thousands of source files) the uncapped sweep can take many minutes; set this to bound it. Default is generous (env CHOCO_PI_LSP_LSP_WORKSPACE_MAX_FILES, else 5000).",
-          }),
-        ),
-        include_generated: opt(
-          bool({
-            description:
-              "mode=full refresh_runners=cheap/all only (no effect with refresh_runners=cached/none, since no project scan runs to apply it to): scan WITHOUT the generated/artifact NAME-heuristic filter (lockfiles, gen.ts-style names, generated/ dirs, …). Default false. Use when a scan's 'excluded by generated-name heuristics' notice suggests a real file was skipped.",
-          }),
-        ),
-        severity: opt(
-          oneOf(["error", "warning", "all"], {
-            description: "Filter by severity (default: all).",
-          }),
-        ),
-        paths: opt(
-          arr(str(), {
-            maxItems: MAX_PATHS_ENTRIES,
-            description:
-              `Restrict any mode to an explicit file/directory list (max ${MAX_PATHS_ENTRIES} entries; ` +
-              "more errors instead of silently truncating). Entries may be relative " +
-              "(resolved against cwd) or absolute, and a directory entry matches all " +
-              'files under it (e.g. "src/"). mode=delta/all are a pure post-filter ' +
-              "of cached/session state — they can only show findings for files choco-pi-lsp " +
-              "has already dispatched, so an unseen file shows nothing (use mode=full " +
-              "for an active scan). mode=full actively scans exactly these paths (LSP " +
-              "sweep + cheap in-process runners); the project snapshot is still a post-filtered " +
-              "cache reads, never relaunched. Explicitly-listed files are NOT filtered " +
-              "through the project ignore matcher (matching lsp_diagnostics' paths " +
-              "semantics) — naming a file is assumed to mean it regardless of " +
-              ".gitignore/.choco-pi-lsp.json; a directory entry's expansion still honors " +
-              "ignore (and when the list mixes directories and files, mode=full scans " +
-              "via the ignore-filtered walk, so an ignore-excluded file entry is only " +
-              "guaranteed an active scan in a files-only list). Nonexistent entries " +
-              "are skipped (mode=full notes them; useful for git-staged-file wrappers " +
-              "where a deleted-but-staged path can appear).",
-          }),
-        ),
-      }),
-    ),
+    renderResult: renderDiagnosticsReportResult,
+    parameters: DIAGNOSTICS_REPORT_PARAMETERS,
     async execute(
       _toolCallId: string,
       params: ProtocolDictionary,
@@ -294,34 +364,14 @@ export function createLensDiagnosticsTool(
       ctx: { cwd?: string; signal?: AbortSignal },
     ) {
       const repaintLspStatus = captureLspStatusRepaint?.(ctx);
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const mode = (params.mode as string | undefined) ?? "delta";
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      const severity = (params.severity as string | undefined) ?? "all";
-      const refreshRunners = params.refresh_runners;
-      const parsePositiveInt = (value: RuntimeValue): number | undefined =>
-        isRuntimeNumber(value) && Number.isFinite(value) && value > 0
-          ? Math.floor(value)
-          : undefined;
-      const maxProjectFiles = parsePositiveInt(params.max_project_files);
-      const maxLspFiles = parsePositiveInt(params.max_lsp_files);
-      const includeGenerated = params.include_generated === true;
+      const request = parseDiagnosticsReportRequest(params);
       const cwd = ctx.cwd ?? getCwd();
 
       let pathsScope: PathsScope | undefined;
       try {
         pathsScope = resolvePathsScope(cwd, params.paths);
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: err instanceof Error ? err.message : String(err),
-            },
-          ],
-          isError: true,
-          details: { mode, pathsError: true },
-        };
+      } catch (cause) {
+        return pathsErrorResult(request.mode, cause);
       }
 
       const abortSignal = combineAbortSignals(signal, ctx.signal);
@@ -329,51 +379,30 @@ export function createLensDiagnosticsTool(
       await flushPending();
       const staleDropped = await reconcileStaleWidgetFiles();
 
-      if (mode === "all") {
-        const dependencyGateStart = Date.now();
-        const { demoted: dependencyDemoted, truncatedImports } =
-          await reconcileStaleWidgetDependencyBlockers(cwd, getRuntime?.()?.turnIndex);
-        logLatency({
-          type: "phase",
-          toolName: "diagnostics_report",
-          filePath: cwd,
-          phase: "blocker_freshness_widget_gate",
-          durationMs: Date.now() - dependencyGateStart,
-          metadata: {
-            demoted: dependencyDemoted,
-            truncatedImports,
-            surface: "mode=all",
-          },
-        });
-        return formatAllMode(
+      if (request.mode === "all") {
+        return reportAllMode({
           cwd,
-          severity,
-          undefined,
-          undefined,
+          severity: request.severity,
           staleDropped,
           pathsScope,
-          dependencyDemoted,
-        );
-      }
-      if (mode === "full") {
-        const ceiling = AbortSignal.timeout(FULL_SCAN_WALL_CLOCK_MS);
-        const fullSignal = combineAbortSignals(abortSignal, ceiling);
-        const onProgress = makeProgressReporter(onUpdate);
-        return formatFullMode(cwd, severity, getLspService(), cacheManager, {
-          refreshRunners,
-          maxProjectFiles,
-          maxLspFiles,
-          includeGenerated,
-          signal: fullSignal,
-          wallClockMs: FULL_SCAN_WALL_CLOCK_MS,
-          onProgress,
-          onServerReady: repaintLspStatus,
-          pathsScope,
-          nextWriteIndex,
-          runtime: getRuntime?.(),
+          turnIndex: getRuntime?.()?.turnIndex,
         });
       }
-      return formatDeltaMode(cacheManager, cwd, severity, pathsScope);
+      if (request.mode === "full") {
+        return reportFullMode({
+          cwd,
+          request,
+          abortSignal,
+          onUpdate,
+          repaintLspStatus,
+          pathsScope,
+          getLspService,
+          cacheManager,
+          nextWriteIndex,
+          getRuntime,
+        });
+      }
+      return formatDeltaMode(cacheManager, cwd, request.severity, pathsScope);
     },
   };
 }
@@ -480,22 +509,90 @@ function applyDeltaFreshnessGate<W extends DispositionCandidate>(
     .filter((file) => file.warnings.length > 0);
 }
 
+interface DeltaWarningLine {
+  stale?: boolean;
+  line?: number;
+  rule?: string;
+  code?: string;
+  tool: string;
+  message: string;
+}
+
+interface DeltaWarningFile {
+  filePath: string;
+  warnings: DeltaWarningLine[];
+}
+
+function pluralSuffix(count: number): string {
+  return count === 1 ? "" : "s";
+}
+
+function appendDeltaWarningLines(
+  lines: string[],
+  files: DeltaWarningFile[],
+  format: { cwd: string; marker: string; fileHeader: "always" | "once" },
+): void {
+  for (const file of files) {
+    const rel = path.relative(format.cwd, file.filePath);
+    if (format.fileHeader === "always" || !lines.includes(rel)) lines.push(rel);
+    for (const w of file.warnings) {
+      const where = w.stale ? STALE_LINE_MARKER : `L${w.line ?? "?"}`;
+      lines.push(`  ${format.marker} ${where}  ${w.rule ?? w.code ?? w.tool}  ${w.message}`);
+    }
+  }
+}
+
+function countDeltaWarnings(files: DeltaWarningFile[]): number {
+  return files.reduce((count, file) => count + file.warnings.length, 0);
+}
+
+function emptyDeltaResult(
+  cwd: string,
+  severity: string,
+  scope: {
+    includeFile: (filePath: string) => boolean;
+    policyMap: ReturnType<typeof loadProjectRulePolicyMap>;
+    pathsScope: PathsScope | undefined;
+  },
+): DiagnosticsToolResult {
+  let text = `No ${severity === "all" ? "" : severity + " "}issues in the current turn delta.`;
+  const carried = getFileDiagnosticSummaries()
+    .filter((f) => scope.includeFile(f.filePath))
+    .map((f) => ({
+      ...f,
+      diagnostics: applyRulePolicy(
+        applyWeakDispositions(f.diagnostics, cwd, f.filePath),
+        scope.policyMap,
+      ),
+    }))
+    .filter((f) => f.diagnostics.length > 0);
+  const carriedIssues = carried.reduce((n, f) => n + f.diagnostics.length, 0);
+  if (carried.length > 0) {
+    text += ` ${carriedIssues} finding${pluralSuffix(carriedIssues)} across ${carried.length} file${pluralSuffix(carried.length)} carried over from earlier this session — use mode=all to see them.`;
+  }
+  text += pathsScopeCacheOnlyNote(scope.pathsScope);
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { mode: "delta", warnings: 0, carriedOverFiles: carried.length },
+  };
+}
+
 function formatDeltaMode(
   cacheManager: CacheManager,
   cwd: string,
   severity: string,
   pathsScope?: PathsScope,
 ): DiagnosticsToolResult {
-  const actionableEntry = cacheManager.readCache<ActionableWarningsReport>(
+  const actionable = cacheManager.readCache(
     "actionable-warnings",
     cwd,
-  );
-  const qualityEntry = cacheManager.readCache<CodeQualityWarningsReport>(
+    isActionableWarningsReport,
+  )?.data;
+  const quality = cacheManager.readCache(
     "code-quality-warnings",
     cwd,
-  );
-  const actionable = actionableEntry?.data;
-  const quality = qualityEntry?.data;
+    isCodeQualityWarningsReport,
+  )?.data;
   const policyMap = loadProjectRulePolicyMap(cwd);
   const projectDelta = filterDeltaReportDispositions(
     loadProjectDiagnosticsDeltaReport(cwd),
@@ -530,29 +627,10 @@ function formatDeltaMode(
   );
 
   const lines: string[] = [];
-
   if (severity !== "error") {
-    for (const file of actionableFiles) {
-      const rel = path.relative(cwd, file.filePath);
-      lines.push(`${rel}`);
-      for (const w of file.warnings) {
-        const where = w.stale ? STALE_LINE_MARKER : `L${w.line ?? "?"}`;
-        lines.push(`  ⚠ ${where}  ${w.rule ?? w.code ?? w.tool}  ${w.message}`);
-      }
-    }
+    appendDeltaWarningLines(lines, actionableFiles, { cwd, marker: "⚠", fileHeader: "always" });
+    appendDeltaWarningLines(lines, qualityFiles, { cwd, marker: "ℹ", fileHeader: "once" });
   }
-
-  if (severity !== "error") {
-    for (const file of qualityFiles) {
-      const rel = path.relative(cwd, file.filePath);
-      if (!lines.includes(rel)) lines.push(rel);
-      for (const w of file.warnings) {
-        const where = w.stale ? STALE_LINE_MARKER : `L${w.line ?? "?"}`;
-        lines.push(`  ℹ ${where}  ${w.rule ?? w.code ?? w.tool}  ${w.message}`);
-      }
-    }
-  }
-
   const projectDeltaCount = appendProjectDiagnosticsDeltaLines(
     lines,
     cwd,
@@ -560,34 +638,13 @@ function formatDeltaMode(
     severity,
     includeFile,
   );
-
-  const aw = actionableFiles.reduce((count, file) => count + file.warnings.length, 0);
-  const cq = qualityFiles.reduce((count, file) => count + file.warnings.length, 0);
-
   if (lines.length === 0) {
-    let text = `No ${severity === "all" ? "" : severity + " "}issues in the current turn delta.`;
-    const carried = getFileDiagnosticSummaries()
-      .filter((f) => includeFile(f.filePath))
-      .map((f) => ({
-        ...f,
-        diagnostics: applyRulePolicy(
-          applyWeakDispositions(f.diagnostics, cwd, f.filePath),
-          policyMap,
-        ),
-      }))
-      .filter((f) => f.diagnostics.length > 0);
-    const carriedIssues = carried.reduce((n, f) => n + f.diagnostics.length, 0);
-    if (carried.length > 0) {
-      text += ` ${carriedIssues} finding${carriedIssues === 1 ? "" : "s"} across ${carried.length} file${carried.length === 1 ? "" : "s"} carried over from earlier this session — use mode=all to see them.`;
-    }
-    text += pathsScopeCacheOnlyNote(pathsScope);
-    return {
-      content: [{ type: "text" as const, text }],
-      details: { mode: "delta", warnings: 0, carriedOverFiles: carried.length },
-    };
+    return emptyDeltaResult(cwd, severity, { includeFile, policyMap, pathsScope });
   }
 
-  const summary = `\nSummary (turn delta): ${aw} actionable warning${aw === 1 ? "" : "s"} · ${cq} quality issue${cq === 1 ? "" : "s"} · ${projectDeltaCount} project diagnostic${projectDeltaCount === 1 ? "" : "s"}`;
+  const aw = countDeltaWarnings(actionableFiles);
+  const cq = countDeltaWarnings(qualityFiles);
+  const summary = `\nSummary (turn delta): ${aw} actionable warning${pluralSuffix(aw)} · ${cq} quality issue${pluralSuffix(cq)} · ${projectDeltaCount} project diagnostic${pluralSuffix(projectDeltaCount)}`;
   return {
     content: [{ type: "text" as const, text: lines.join("\n") + summary }],
     details: {
@@ -628,7 +685,8 @@ function resolvePathsScope(cwd: string, rawPaths: RuntimeValue): PathsScope | un
         "Narrow the list or omit paths to scan without a restriction.",
     );
   }
-  const entries = rawPaths
+  const candidates: readonly unknown[] = rawPaths;
+  const entries = candidates
     .filter((entry): entry is string => isRuntimeString(entry) && entry.trim().length > 0)
     .map((entry) => path.resolve(path.isAbsolute(entry) ? entry : path.resolve(cwd, entry)));
 
@@ -1059,112 +1117,185 @@ async function getProjectDiagnosticsSnapshotForFullMode(
   return undefined;
 }
 
-async function formatFullMode(
+interface FullModeOptions {
+  refreshRunners?: RuntimeValue;
+  maxProjectFiles?: number;
+  maxLspFiles?: number;
+  signal?: AbortSignal;
+  wallClockMs?: number;
+  onProgress?: (completed: number, total: number) => void;
+  onServerReady?: () => void;
+  pathsScope?: PathsScope;
+  nextWriteIndex?: () => number;
+  runtime?: RuntimeCoordinator;
+  includeGenerated?: boolean;
+}
+
+interface FullModeRun {
+  cwd: string;
+  lspService: LSPServiceLike;
+  cacheManager: CacheManager;
+  options: FullModeOptions;
+  includeFile: (filePath: string) => boolean;
+  explicitFiles: string[] | undefined;
+  projectRunnersRequested: boolean;
+}
+
+interface FullScanInputs {
+  rawLspResults: WorkspaceLspDiagnosticResult[];
+  rawProjectSnapshot: ProjectDiagnosticsSnapshot | undefined;
+  extracted: FreshProjectDiagnosticsResult;
+  aborted: boolean;
+}
+
+interface LspSweepPartition {
+  confirmed: WorkspaceLspDiagnosticResult[];
+  unconfirmed: WorkspaceLspDiagnosticResult[];
+  mismatched: WeakSet<WorkspaceLspDiagnosticResult>;
+}
+
+interface FullModeFindings {
+  projectSnapshot: ProjectDiagnosticsSnapshot | undefined;
+  projectDelta: ProjectDiagnosticsDeltaReport | undefined;
+  summaries: FileDiagnosticSummary[];
+}
+
+interface FullModeObservations {
+  lspServerBreakdown: Map<string, { confirmed: number; total: number }>;
+  lspPrimaryVsAuxiliary: { primary: number; auxiliary: number };
+  walkUnsafeRoot: boolean;
+  abortedIds: Set<string>;
+}
+
+function createFullModeRun(
   cwd: string,
-  severity: string,
   lspService: LSPServiceLike,
   cacheManager: CacheManager,
-  options: {
-    refreshRunners?: RuntimeValue;
-    maxProjectFiles?: number;
-    maxLspFiles?: number;
-    signal?: AbortSignal;
-    wallClockMs?: number;
-    onProgress?: (completed: number, total: number) => void;
-    onServerReady?: () => void;
-    pathsScope?: PathsScope;
-    nextWriteIndex?: () => number;
-    runtime?: import("../clients/runtime-coordinator.ts").RuntimeCoordinator;
-    includeGenerated?: boolean;
-  } = {},
-): Promise<{ content: [{ type: "text"; text: string }]; details: object }> {
-  const runWorkspaceDiagnostics = lspService.runWorkspaceDiagnostics;
-  if (!runWorkspaceDiagnostics) {
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text: "LSP service does not support project-wide workspace diagnostics.",
-        },
-      ],
-      details: { mode: "full", filesChecked: 0, lspUnavailable: true },
-    };
-  }
-  const { signal, pathsScope, nextWriteIndex } = options;
+  options: FullModeOptions,
+): FullModeRun {
+  const { pathsScope } = options;
   const ignoreFile = createCurrentIgnoreFilter(cwd);
-  const includeFile = (filePath: string) =>
-    ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
-  const explicitFiles =
-    pathsScope && !pathsScope.hasDirectoryEntries ? pathsScope.existingEntries : undefined;
-  const projectRunnersRequested = shouldIncludeProjectRunners(options.refreshRunners);
-  const analyzersPromise = projectRunnersRequested
-    ? loadBootstrapClients().then((clients) =>
-        fetchFreshProjectDiagnostics(cacheManager, cwd, clients, signal, {
-          runtime: options.runtime,
-        }),
-      )
-    : Promise.resolve<FreshProjectDiagnosticsResult>({
-        diagnostics: [],
-        runners: [],
-        cold: [...ANALYZER_IDS],
-        coldReasons: Object.fromEntries(ANALYZER_IDS.map((id) => [id, NOT_REQUESTED_REASON])),
-        failed: [],
-        timings: {},
-      });
+  return {
+    cwd,
+    lspService,
+    cacheManager,
+    options,
+    includeFile: (filePath: string) =>
+      ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath)),
+    explicitFiles:
+      pathsScope && !pathsScope.hasDirectoryEntries ? pathsScope.existingEntries : undefined,
+    projectRunnersRequested: shouldIncludeProjectRunners(options.refreshRunners),
+  };
+}
+
+function notRequestedAnalyzerResult(): FreshProjectDiagnosticsResult {
+  return {
+    diagnostics: [],
+    runners: [],
+    cold: [...ANALYZER_IDS],
+    coldReasons: Object.fromEntries(ANALYZER_IDS.map((id) => [id, NOT_REQUESTED_REASON])),
+    failed: [],
+    timings: {},
+  };
+}
+
+function fetchFullModeAnalyzers(run: FullModeRun): Promise<FreshProjectDiagnosticsResult> {
+  if (!run.projectRunnersRequested) {
+    return Promise.resolve<FreshProjectDiagnosticsResult>(notRequestedAnalyzerResult());
+  }
+  return loadBootstrapClients().then((clients) =>
+    fetchFreshProjectDiagnostics(run.cacheManager, run.cwd, clients, run.options.signal, {
+      runtime: run.options.runtime,
+    }),
+  );
+}
+
+async function collectFullScanInputs(
+  run: FullModeRun,
+  runWorkspaceDiagnostics: NonNullable<LSPServiceLike["runWorkspaceDiagnostics"]>,
+): Promise<FullScanInputs> {
+  const { options } = run;
+  const analyzersPromise = fetchFullModeAnalyzers(run);
   const [rawLspResults, rawProjectSnapshot, extracted] = await Promise.all([
-    runWorkspaceDiagnostics.call(lspService, cwd, {
+    runWorkspaceDiagnostics.call(run.lspService, run.cwd, {
       maxFiles: options.maxLspFiles,
-      signal,
+      signal: options.signal,
       onProgress: options.onProgress,
       onServerReady: options.onServerReady,
       nextWriteIndex: options.nextWriteIndex,
-      files: explicitFiles,
+      files: run.explicitFiles,
     }),
-    getProjectDiagnosticsSnapshotForFullMode(cwd, {
+    getProjectDiagnosticsSnapshotForFullMode(run.cwd, {
       ...options,
-      files: explicitFiles,
+      files: run.explicitFiles,
     }),
     analyzersPromise,
   ]);
-  const aborted = signal?.aborted ?? false;
+  return {
+    rawLspResults,
+    rawProjectSnapshot,
+    extracted,
+    aborted: options.signal?.aborted ?? false,
+  };
+}
+
+async function partitionLspSweep(
+  run: FullModeRun,
+  rawLspResults: WorkspaceLspDiagnosticResult[],
+): Promise<LspSweepPartition> {
   const lspResults = await demoteInferredProjectSweepResults(
-    rawLspResults.filter((result) => includeFile(result.filePath)),
-    cwd,
-    lspService,
-    signal,
+    rawLspResults.filter((result) => run.includeFile(result.filePath)),
+    run.cwd,
+    run.lspService,
+    run.options.signal,
   );
-  const mismatchedLspResults = await findFullScanBindingMismatches(lspResults);
-  const confirmedLspResults = lspResults.filter(
-    (result) => !result.timedOut && !result.error && !mismatchedLspResults.has(result),
-  );
-  const unconfirmedLspResults = lspResults.filter(
-    (result) => result.timedOut || result.error || mismatchedLspResults.has(result),
-  );
-  for (const result of confirmedLspResults) {
+  const mismatched = await findFullScanBindingMismatches(lspResults);
+  const isConfirmed = (result: WorkspaceLspDiagnosticResult) =>
+    !result.timedOut && !result.error && !mismatched.has(result);
+  return {
+    confirmed: lspResults.filter(isConfirmed),
+    unconfirmed: lspResults.filter((result) => !isConfirmed(result)),
+    mismatched,
+  };
+}
+
+function recordConfirmedLspDiagnostics(
+  run: FullModeRun,
+  confirmed: WorkspaceLspDiagnosticResult[],
+) {
+  for (const result of confirmed) {
     try {
       const diagnostics = convertLspDiagnostics(result.diagnostics, result.filePath, {
         scanOrigin: "lens_diagnostics_full",
       });
       const retagged = retagAuxiliaryDiagnostics(diagnostics, result.diagnostics, "", {
-        cwd,
+        cwd: run.cwd,
         fileRole: detectFileRole(result.filePath),
       });
       reconcileScanDiagnostics(
         result.filePath,
         retagged,
         true,
-        result.writeIndex ?? nextWriteIndex?.(),
+        result.writeIndex ?? run.options.nextWriteIndex?.(),
         result.observedAt,
       );
     } catch {}
   }
+}
+
+async function mergeFullModeFindings(
+  run: FullModeRun,
+  inputs: FullScanInputs,
+  confirmed: WorkspaceLspDiagnosticResult[],
+): Promise<FullModeFindings> {
+  const { cwd, includeFile } = run;
   const policyMap = loadProjectRulePolicyMap(cwd);
-  const scannedSnapshot = filterProjectDiagnosticsSnapshot(rawProjectSnapshot, includeFile);
+  const scannedSnapshot = filterProjectDiagnosticsSnapshot(inputs.rawProjectSnapshot, includeFile);
   const projectSnapshot = applyProjectRulePolicy(
     foldExtraDiagnosticsIntoSnapshot(
       scannedSnapshot,
-      extracted.diagnostics.filter((d) => includeFile(d.filePath)),
-      extracted.runners,
+      inputs.extracted.diagnostics.filter((d) => includeFile(d.filePath)),
+      inputs.extracted.runners,
       cwd,
     ),
     policyMap,
@@ -1176,17 +1307,22 @@ async function formatFullMode(
   const summaries = await applyInlineSuppressionsToSummaries(
     mergeDiagnosticsWithWidgetSummaries(
       getFileDiagnosticSummaries().filter((summary) => includeFile(summary.filePath)),
-      confirmedLspResults,
+      confirmed,
       projectSnapshot,
       projectDelta,
     ),
     cwd,
     policyMap,
   );
-  const result = formatAllMode(cwd, severity, summaries, {
+  return { projectSnapshot, projectDelta, summaries };
+}
+
+function fullModeDetailOverrides(inputs: FullScanInputs, findings: FullModeFindings) {
+  const { projectSnapshot, projectDelta } = findings;
+  return {
     mode: "full",
-    lspFilesChecked: rawLspResults.length,
-    partial: aborted,
+    lspFilesChecked: inputs.rawLspResults.length,
+    partial: inputs.aborted,
     projectDiagnostics:
       projectSnapshot === undefined
         ? undefined
@@ -1204,226 +1340,406 @@ async function formatFullMode(
             sources: projectDelta.sources,
             turnIndex: projectDelta.turnIndex,
           },
-  });
-  const missingNote = pathsScopeMissingNote(pathsScope);
-  const unconfirmedByReason = tallyUnconfirmedReasons(unconfirmedLspResults, mismatchedLspResults);
-  const lspServerBreakdown = tallyLspByPrimaryServer(confirmedLspResults, unconfirmedLspResults);
+  };
+}
+
+function unconfirmedLspNote(
+  partition: LspSweepPartition,
+  breakdown: FullModeObservations["lspServerBreakdown"],
+): string {
+  const { confirmed, unconfirmed, mismatched } = partition;
+  if (unconfirmed.length === 0) return "";
+  const reasons = formatUnconfirmedReasonClause(tallyUnconfirmedReasons(unconfirmed, mismatched));
   const serverBreakdownClause =
-    lspServerBreakdown.size > 1
-      ? ` — by server: ${formatLspServerBreakdown(lspServerBreakdown)}.`
-      : "";
-  const unconfirmedLspNote =
-    unconfirmedLspResults.length > 0
-      ? `\n\n⚠ LSP sweep: ${confirmedLspResults.length} file(s) confirmed via LSP, ` +
-        `${unconfirmedLspResults.length} unconfirmed (${formatUnconfirmedReasonClause(
-          unconfirmedByReason,
-        )})${serverBreakdownClause} — NOT the same as 0 diagnostics for: ${unconfirmedLspResults
-          .slice(0, 20)
-          .map((result) => result.filePath)
-          .join(
-            ", ",
-          )}${unconfirmedLspResults.length > 20 ? ", …" : ""}. These files' LSP contribution is excluded from this result; re-run mode=full to retry them (they may still show findings above from cached/project-runner state).`
-      : "";
-  const lspPrimaryVsAuxiliary = tallyLspPrimaryVsAuxiliary(confirmedLspResults);
-  const lspPrimaryVsAuxiliaryNote =
-    lspPrimaryVsAuxiliary.primary + lspPrimaryVsAuxiliary.auxiliary > 0
-      ? `\n\nLSP sweep findings: ${lspPrimaryVsAuxiliary.primary} primary (language server), ` +
-        `${lspPrimaryVsAuxiliary.auxiliary} auxiliary (ast-grep/opengrep/zizmor/typos/marksman/...).`
-      : "";
-  const abortedIds = new Set(extracted.abortedIds ?? []);
+    breakdown.size > 1 ? ` — by server: ${formatLspServerBreakdown(breakdown)}.` : "";
+  const files = unconfirmed
+    .slice(0, 20)
+    .map((result) => result.filePath)
+    .join(", ");
+  const more = unconfirmed.length > 20 ? ", …" : "";
+  return (
+    `\n\n⚠ LSP sweep: ${confirmed.length} file(s) confirmed via LSP, ` +
+    `${unconfirmed.length} unconfirmed (${reasons})${serverBreakdownClause} — NOT the same as 0 diagnostics for: ${files}${more}. These files' LSP contribution is excluded from this result; re-run mode=full to retry them (they may still show findings above from cached/project-runner state).`
+  );
+}
+
+function lspPrimaryVsAuxiliaryNote(tally: FullModeObservations["lspPrimaryVsAuxiliary"]): string {
+  if (tally.primary + tally.auxiliary === 0) return "";
+  return (
+    `\n\nLSP sweep findings: ${tally.primary} primary (language server), ` +
+    `${tally.auxiliary} auxiliary (ast-grep/opengrep/zizmor/typos/marksman/...).`
+  );
+}
+
+function coldAnalyzersNote(
+  extracted: FreshProjectDiagnosticsResult,
+  projectRunnersRequested: boolean,
+  abortedIds: Set<string>,
+): string {
+  if (extracted.unsafeRoot) {
+    return `\n\nheavyweight analyzers skipped: the working directory resolves at or above the home directory, so a fresh project scan would walk every unrelated tree under it. Re-run from inside a project directory. Absence of their findings is NOT a clean verdict.`;
+  }
   const genuinelyColdIds = extracted.cold.filter((id) => !abortedIds.has(id));
-  const coldNote = extracted.unsafeRoot
-    ? `\n\nheavyweight analyzers skipped: the working directory resolves at or above the home directory, so a fresh project scan would walk every unrelated tree under it. Re-run from inside a project directory. Absence of their findings is NOT a clean verdict.`
-    : !projectRunnersRequested && genuinelyColdIds.length > 0
-      ? `\n\nnot run this call (quick mode): ${genuinelyColdIds.join(", ")}. ${NOT_REQUESTED_REASON}. Absence of their findings is NOT a clean verdict.`
-      : genuinelyColdIds.length > 0
-        ? `\n\ncold (not applicable / unavailable this run): ${genuinelyColdIds
-            .map((id) => formatNotRunEntry(id, extracted.coldReasons))
-            .join(
-              ", ",
-            )}. These analyzers have not contributed to this result — absence of their findings is NOT a clean verdict.`
-        : "";
-  const testRunnerEditScopedNote = extracted.runners.includes("test-runner")
-    ? `\n\ntest-runner coverage is edit-scoped, NOT a full-project run: its findings only reflect the test file(s) touched by the most recent edit's turn_end fire, not a fresh whole-project test suite run (mode=full never re-runs the suite — see fresh-fetch.ts). Absence of test-runner findings elsewhere in the project is NOT a clean verdict, and presence here does not mean "just checked" — it may be from several turns ago.`
-    : "";
-  const failedAnalyzers = extracted.failed ?? [];
-  const failedNote =
-    failedAnalyzers.length > 0
-      ? `\n\nfailed (ran, but no trustworthy result): ${failedAnalyzers
-          .map(({ id, summary }) => `${id} — ${summary}`)
-          .join(
-            ", ",
-          )}. These analyzers were not cached and will be retried; absence of their findings is NOT a clean verdict.`
-      : "";
-  const dispositionSuppressedByLaneText = Object.entries(
-    extracted.dispositionSuppressedByLane ?? {},
-  )
+  if (genuinelyColdIds.length === 0) return "";
+  if (!projectRunnersRequested) {
+    return `\n\nnot run this call (quick mode): ${genuinelyColdIds.join(", ")}. ${NOT_REQUESTED_REASON}. Absence of their findings is NOT a clean verdict.`;
+  }
+  const entries = genuinelyColdIds
+    .map((id) => formatNotRunEntry(id, extracted.coldReasons))
+    .join(", ");
+  return `\n\ncold (not applicable / unavailable this run): ${entries}. These analyzers have not contributed to this result — absence of their findings is NOT a clean verdict.`;
+}
+
+function testRunnerEditScopedNote(extracted: FreshProjectDiagnosticsResult): string {
+  if (!extracted.runners.includes("test-runner")) return "";
+  return `\n\ntest-runner coverage is edit-scoped, NOT a full-project run: its findings only reflect the test file(s) touched by the most recent edit's turn_end fire, not a fresh whole-project test suite run (mode=full never re-runs the suite — see fresh-fetch.ts). Absence of test-runner findings elsewhere in the project is NOT a clean verdict, and presence here does not mean "just checked" — it may be from several turns ago.`;
+}
+
+function failedAnalyzersNote(failedAnalyzers: { id: string; summary: string }[]): string {
+  if (failedAnalyzers.length === 0) return "";
+  const entries = failedAnalyzers.map(({ id, summary }) => `${id} — ${summary}`).join(", ");
+  return `\n\nfailed (ran, but no trustworthy result): ${entries}. These analyzers were not cached and will be retried; absence of their findings is NOT a clean verdict.`;
+}
+
+function dispositionSuppressedNote(extracted: FreshProjectDiagnosticsResult): string {
+  const suppressed = extracted.dispositionSuppressed ?? 0;
+  if (!(suppressed > 0)) return "";
+  const byLane = Object.entries(extracted.dispositionSuppressedByLane ?? {})
     .map(([id, count]) => `${id} ${count}`)
     .join(", ");
-  const dispositionSuppressedNote =
-    (extracted.dispositionSuppressed ?? 0) > 0
-      ? `\n\nsuppressed by disposition: ${extracted.dispositionSuppressed} finding(s) dropped from this result because they're marked false-positive or won't-fix (${dispositionSuppressedByLaneText}). Not a clean verdict for those locations — they were found, then intentionally hidden.`
-      : "";
-  const walkUnsafeRoot = explicitFiles === undefined && isAtOrAboveHomeDir(cwd);
-  const walkUnsafeRootNote = walkUnsafeRoot
-    ? `\n\nproject file walk skipped: the working directory resolves at or above the home directory, so the cheap project scan and the LSP workspace sweep would each enumerate every unrelated tree under it. Re-run from inside a project directory. Absence of their findings is NOT a clean verdict.`
-    : "";
-  const scanTruncatedNoticeText = projectSnapshot
-    ? scanTruncationNotice(projectSnapshot)
-    : undefined;
-  const scanTruncatedNote = scanTruncatedNoticeText ? `\n\n${scanTruncatedNoticeText}` : "";
-  const generatedSkipNoticeText = projectSnapshot
-    ? generatedSkipNotice(projectSnapshot)
-    : undefined;
-  const generatedSkipNote = generatedSkipNoticeText ? `\n\n${generatedSkipNoticeText}` : "";
-  const cheapScanScannedAtMs = rawProjectSnapshot?.scannedAt
-    ? Date.parse(rawProjectSnapshot.scannedAt)
-    : undefined;
-  const cheapScanStatusNote = !projectRunnersRequested
-    ? `\n\ncheap project scan (tree-sitter/fact-rules/ast-grep): not run this call (${NOT_REQUESTED_REASON}).`
-    : options.refreshRunners === "cached"
-      ? cheapScanScannedAtMs !== undefined && Number.isFinite(cheapScanScannedAtMs)
-        ? `\n\ncheap project scan (tree-sitter/fact-rules/ast-grep): served from cache, ${formatCacheAge(
-            Date.now() - cheapScanScannedAtMs,
-          )} old — not re-run this call.`
-        : `\n\ncheap project scan (tree-sitter/fact-rules/ast-grep): not run (no cached scan; refresh with refresh_runners=cheap/all to populate).`
-      : "";
-  const abortedNote =
-    abortedIds.size > 0
-      ? `\n\nstopped mid-scan (still running in the background, not reflected in this result): ${[
-          ...abortedIds,
-        ].join(
-          ", ",
-        )}. Not a clean verdict for these — re-run mode=full to pick up their result once it's cached.`
-      : "";
+  return `\n\nsuppressed by disposition: ${extracted.dispositionSuppressed} finding(s) dropped from this result because they're marked false-positive or won't-fix (${byLane}). Not a clean verdict for those locations — they were found, then intentionally hidden.`;
+}
+
+function walkUnsafeRootNote(walkUnsafeRoot: boolean): string {
+  if (!walkUnsafeRoot) return "";
+  return `\n\nproject file walk skipped: the working directory resolves at or above the home directory, so the cheap project scan and the LSP workspace sweep would each enumerate every unrelated tree under it. Re-run from inside a project directory. Absence of their findings is NOT a clean verdict.`;
+}
+
+function projectSnapshotNotices(projectSnapshot: ProjectDiagnosticsSnapshot | undefined): string {
+  if (!projectSnapshot) return "";
+  const notices = [scanTruncationNotice(projectSnapshot), generatedSkipNotice(projectSnapshot)];
+  return notices.map((notice) => (notice ? `\n\n${notice}` : "")).join("");
+}
+
+function abortedAnalyzersNote(abortedIds: Set<string>): string {
+  if (abortedIds.size === 0) return "";
+  return `\n\nstopped mid-scan (still running in the background, not reflected in this result): ${[...abortedIds].join(", ")}. Not a clean verdict for these — re-run mode=full to pick up their result once it's cached.`;
+}
+
+function analyzerFreshnessNotes(extracted: FreshProjectDiagnosticsResult): string {
   const cachedAgeMs = extracted.cachedAgeMs ?? {};
   const timingEntries = Object.entries(extracted.timings ?? {}).filter(
     ([id]) => !(id in cachedAgeMs),
   );
   const freshNote =
     timingEntries.length > 0
-      ? `\n\nfetched fresh this call: ${timingEntries
-          .map(([id, ms]) => `${id} (${Math.round(ms)}ms)`)
-          .join(", ")}.`
+      ? `\n\nfetched fresh this call: ${timingEntries.map(([id, ms]) => `${id} (${Math.round(ms)}ms)`).join(", ")}.`
       : "";
   const cachedAgeEntries = Object.entries(cachedAgeMs);
   const cachedAgeNote =
     cachedAgeEntries.length > 0
-      ? `\n\nserved from cache this call (not re-run): ${cachedAgeEntries
-          .map(([id, ms]) => `${id} (${formatCacheAge(ms)} old)`)
-          .join(", ")}.`
+      ? `\n\nserved from cache this call (not re-run): ${cachedAgeEntries.map(([id, ms]) => `${id} (${formatCacheAge(ms)} old)`).join(", ")}.`
       : "";
-  const resultWithCold = {
-    ...result,
-    details: {
-      ...result.details,
-      coldRunners: extracted.cold,
-      coldReasons: extracted.coldReasons ?? {},
-      failedAnalyzers,
-      analyzerTimingsMs: extracted.timings,
-      dispositionSuppressed: extracted.dispositionSuppressed ?? 0,
-      dispositionSuppressedByLane: extracted.dispositionSuppressedByLane ?? {},
-      analyzersCachedAgeMs: cachedAgeMs,
-      analyzersAborted: extracted.aborted ?? false,
-      analyzersAbortedIds: extracted.abortedIds ?? [],
-      analyzersUnsafeRoot: extracted.unsafeRoot ?? false,
-      projectWalkUnsafeRoot: walkUnsafeRoot,
-      lspFilesConfirmed: confirmedLspResults.length,
-      lspFilesUnconfirmed: unconfirmedLspResults.length,
-      unconfirmedLspFiles: unconfirmedLspResults.map((result) => result.filePath),
-      lspServerBreakdown: Object.fromEntries(lspServerBreakdown),
-      lspPrimaryDiagnosticsCount: lspPrimaryVsAuxiliary.primary,
-      lspAuxiliaryDiagnosticsCount: lspPrimaryVsAuxiliary.auxiliary,
-      projectScanTruncated: projectSnapshot?.scanTruncated ?? false,
-      ...includePropertiesWhen(projectSnapshot?.generatedFileSkips, () => ({
-        projectGeneratedFileSkips: projectSnapshot?.generatedFileSkips ?? 0,
-      })),
-      ...includePropertiesWhen(projectSnapshot?.generatedNameOnlySkips, () => ({
-        projectGeneratedNameOnlySkips: projectSnapshot?.generatedNameOnlySkips ?? 0,
-      })),
-      ...includePropertiesWhen(projectSnapshot?.generatedDirSkips, () => ({
-        projectGeneratedDirSkips: projectSnapshot?.generatedDirSkips ?? 0,
-      })),
-    },
+  return freshNote + cachedAgeNote;
+}
+
+function cheapScanStatusNote(
+  run: FullModeRun,
+  rawProjectSnapshot: ProjectDiagnosticsSnapshot | undefined,
+): string {
+  const label = "\n\ncheap project scan (tree-sitter/fact-rules/ast-grep)";
+  if (!run.projectRunnersRequested) {
+    return `${label}: not run this call (${NOT_REQUESTED_REASON}).`;
+  }
+  if (run.options.refreshRunners !== "cached") return "";
+  const scannedAtMs = rawProjectSnapshot?.scannedAt
+    ? Date.parse(rawProjectSnapshot.scannedAt)
+    : undefined;
+  if (scannedAtMs !== undefined && Number.isFinite(scannedAtMs)) {
+    return `${label}: served from cache, ${formatCacheAge(Date.now() - scannedAtMs)} old — not re-run this call.`;
+  }
+  return `${label}: not run (no cached scan; refresh with refresh_runners=cheap/all to populate).`;
+}
+
+function fullModeNotes(
+  run: FullModeRun,
+  inputs: FullScanInputs,
+  partition: LspSweepPartition,
+  findings: FullModeFindings,
+  observations: FullModeObservations,
+): string {
+  const { extracted } = inputs;
+  return [
+    unconfirmedLspNote(partition, observations.lspServerBreakdown),
+    lspPrimaryVsAuxiliaryNote(observations.lspPrimaryVsAuxiliary),
+    coldAnalyzersNote(extracted, run.projectRunnersRequested, observations.abortedIds),
+    testRunnerEditScopedNote(extracted),
+    failedAnalyzersNote(extracted.failed ?? []),
+    dispositionSuppressedNote(extracted),
+    walkUnsafeRootNote(observations.walkUnsafeRoot),
+    projectSnapshotNotices(findings.projectSnapshot),
+    abortedAnalyzersNote(observations.abortedIds),
+    analyzerFreshnessNotes(extracted),
+    cheapScanStatusNote(run, inputs.rawProjectSnapshot),
+    pathsScopeMissingNote(run.options.pathsScope),
+  ].join("");
+}
+
+function fullModeAnalyzerDetails(
+  extracted: FreshProjectDiagnosticsResult,
+  partition: LspSweepPartition,
+  projectSnapshot: ProjectDiagnosticsSnapshot | undefined,
+  observations: FullModeObservations,
+) {
+  return {
+    coldRunners: extracted.cold,
+    coldReasons: extracted.coldReasons ?? {},
+    failedAnalyzers: extracted.failed ?? [],
+    analyzerTimingsMs: extracted.timings,
+    dispositionSuppressed: extracted.dispositionSuppressed ?? 0,
+    dispositionSuppressedByLane: extracted.dispositionSuppressedByLane ?? {},
+    analyzersCachedAgeMs: extracted.cachedAgeMs ?? {},
+    analyzersAborted: extracted.aborted ?? false,
+    analyzersAbortedIds: extracted.abortedIds ?? [],
+    analyzersUnsafeRoot: extracted.unsafeRoot ?? false,
+    projectWalkUnsafeRoot: observations.walkUnsafeRoot,
+    lspFilesConfirmed: partition.confirmed.length,
+    lspFilesUnconfirmed: partition.unconfirmed.length,
+    unconfirmedLspFiles: partition.unconfirmed.map((result) => result.filePath),
+    lspServerBreakdown: Object.fromEntries(observations.lspServerBreakdown),
+    lspPrimaryDiagnosticsCount: observations.lspPrimaryVsAuxiliary.primary,
+    lspAuxiliaryDiagnosticsCount: observations.lspPrimaryVsAuxiliary.auxiliary,
+    projectScanTruncated: projectSnapshot?.scanTruncated ?? false,
+    ...includePropertiesWhen(projectSnapshot?.generatedFileSkips, () => ({
+      projectGeneratedFileSkips: projectSnapshot?.generatedFileSkips ?? 0,
+    })),
+    ...includePropertiesWhen(projectSnapshot?.generatedNameOnlySkips, () => ({
+      projectGeneratedNameOnlySkips: projectSnapshot?.generatedNameOnlySkips ?? 0,
+    })),
+    ...includePropertiesWhen(projectSnapshot?.generatedDirSkips, () => ({
+      projectGeneratedDirSkips: projectSnapshot?.generatedDirSkips ?? 0,
+    })),
   };
-  if (aborted) {
-    const timedOut =
-      // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-      (signal as (AbortSignal & { reason?: { name?: string } }) | undefined)?.reason?.name ===
-      "TimeoutError";
-    const note = timedOut
-      ? `\n\n⚠ Scan exceeded its ${Math.round((options.wallClockMs ?? 0) / 1000)}s time budget and was stopped — results are partial. ` +
-        "Narrow it with max_lsp_files, or raise CHOCO_PI_LSP_LENS_DIAGNOSTICS_FULL_TIMEOUT_MS."
-      : "\n\n⚠ Scan cancelled before completion — results are partial. " +
-        "Re-run with a smaller max_lsp_files to finish within budget.";
+}
+
+function interruptedScanNote(signal: AbortSignal | undefined, wallClockMs: number | undefined) {
+  const abortReason: unknown = signal?.reason;
+  const timedOut =
+    isRuntimeObject(abortReason) &&
+    abortReason !== null &&
+    "name" in abortReason &&
+    abortReason.name === "TimeoutError";
+  const note = timedOut
+    ? `\n\n⚠ Scan exceeded its ${Math.round((wallClockMs ?? 0) / 1000)}s time budget and was stopped — results are partial. ` +
+      "Narrow it with max_lsp_files, or raise CHOCO_PI_LSP_LENS_DIAGNOSTICS_FULL_TIMEOUT_MS."
+    : "\n\n⚠ Scan cancelled before completion — results are partial. " +
+      "Re-run with a smaller max_lsp_files to finish within budget.";
+  return { note, timedOut };
+}
+
+async function formatFullMode(
+  cwd: string,
+  severity: string,
+  lspService: LSPServiceLike,
+  cacheManager: CacheManager,
+  options: FullModeOptions = {},
+): Promise<{ content: [{ type: "text"; text: string }]; details: object }> {
+  const runWorkspaceDiagnostics = lspService.runWorkspaceDiagnostics;
+  if (!runWorkspaceDiagnostics) {
     return {
       content: [
         {
           type: "text" as const,
-          text:
-            result.content[0].text +
-            note +
-            unconfirmedLspNote +
-            lspPrimaryVsAuxiliaryNote +
-            coldNote +
-            testRunnerEditScopedNote +
-            failedNote +
-            dispositionSuppressedNote +
-            walkUnsafeRootNote +
-            scanTruncatedNote +
-            generatedSkipNote +
-            abortedNote +
-            freshNote +
-            cachedAgeNote +
-            cheapScanStatusNote +
-            missingNote,
+          text: "LSP service does not support project-wide workspace diagnostics.",
         },
       ],
-      details: { ...resultWithCold.details, timedOut },
+      details: { mode: "full", filesChecked: 0, lspUnavailable: true },
     };
   }
-  if (
-    missingNote ||
-    coldNote ||
-    testRunnerEditScopedNote ||
-    failedNote ||
-    dispositionSuppressedNote ||
-    walkUnsafeRootNote ||
-    scanTruncatedNote ||
-    generatedSkipNote ||
-    abortedNote ||
-    freshNote ||
-    cachedAgeNote ||
-    cheapScanStatusNote ||
-    unconfirmedLspNote ||
-    lspPrimaryVsAuxiliaryNote
-  ) {
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text:
-            result.content[0].text +
-            unconfirmedLspNote +
-            lspPrimaryVsAuxiliaryNote +
-            coldNote +
-            testRunnerEditScopedNote +
-            failedNote +
-            dispositionSuppressedNote +
-            walkUnsafeRootNote +
-            scanTruncatedNote +
-            generatedSkipNote +
-            abortedNote +
-            freshNote +
-            cachedAgeNote +
-            cheapScanStatusNote +
-            missingNote,
-        },
-      ],
-      details: resultWithCold.details,
-    };
+  const run = createFullModeRun(cwd, lspService, cacheManager, options);
+  const inputs = await collectFullScanInputs(run, runWorkspaceDiagnostics);
+  const partition = await partitionLspSweep(run, inputs.rawLspResults);
+  recordConfirmedLspDiagnostics(run, partition.confirmed);
+  const findings = await mergeFullModeFindings(run, inputs, partition.confirmed);
+  const result = formatAllMode(
+    cwd,
+    severity,
+    findings.summaries,
+    fullModeDetailOverrides(inputs, findings),
+  );
+  const observations: FullModeObservations = {
+    lspServerBreakdown: tallyLspByPrimaryServer(partition.confirmed, partition.unconfirmed),
+    lspPrimaryVsAuxiliary: tallyLspPrimaryVsAuxiliary(partition.confirmed),
+    walkUnsafeRoot: run.explicitFiles === undefined && isAtOrAboveHomeDir(cwd),
+    abortedIds: new Set(inputs.extracted.abortedIds ?? []),
+  };
+  const notes = fullModeNotes(run, inputs, partition, findings, observations);
+  const details = {
+    ...result.details,
+    ...fullModeAnalyzerDetails(inputs.extracted, partition, findings.projectSnapshot, observations),
+  };
+  if (!inputs.aborted) {
+    return { content: [{ type: "text" as const, text: result.content[0].text + notes }], details };
   }
-  return resultWithCold;
+  const interrupted = interruptedScanNote(options.signal, options.wallClockMs);
+  return {
+    content: [{ type: "text" as const, text: result.content[0].text + interrupted.note + notes }],
+    details: { ...details, timedOut: interrupted.timedOut },
+  };
+}
+
+function staleOmissionNote(staleDropped: number, dependencyDemoted: number): string {
+  const omitted =
+    staleDropped > 0
+      ? ` (${staleDropped} changed file${staleDropped === 1 ? "" : "s"} omitted as stale — use mode=full to rescan)`
+      : "";
+  const demoted =
+    dependencyDemoted > 0
+      ? ` (${dependencyDemoted} blocking finding${dependencyDemoted === 1 ? "" : "s"} demoted to [stale] — an imported file changed since; re-run to confirm)`
+      : "";
+  return omitted + demoted;
+}
+
+function applyWeakSummaryPolicies(
+  summaries: FileDiagnosticSummary[],
+  cwd: string,
+  policyMap: ReturnType<typeof loadProjectRulePolicyMap>,
+): FileDiagnosticSummary[] {
+  return summaries.map((s) => {
+    const kept = applyWeakDispositions(s.diagnostics ?? [], cwd, s.filePath);
+    const policyKept = applyRulePolicy(kept, policyMap);
+    if (policyKept.length === kept.length && kept.length === (s.diagnostics?.length ?? 0)) {
+      return s;
+    }
+    return summarizeDiagnostics(s.filePath, policyKept, s.hasFinalSnapshot);
+  });
+}
+
+function demotePastEofSummaries(
+  summaries: FileDiagnosticSummary[],
+  cwd: string,
+): FileDiagnosticSummary[] {
+  return summaries.map((s) => {
+    const { diagnostics, demotedCount } = demotePastEofDiagnostics({
+      store: "diagnostics_report",
+      cwd,
+      filePath: s.filePath,
+      diagnostics: s.diagnostics ?? [],
+      resync: resyncDocumentOnPastEof,
+    });
+    if (demotedCount === 0) return s;
+    return summarizeDiagnostics(s.filePath, diagnostics, s.hasFinalSnapshot);
+  });
+}
+
+function visibleSessionSummaries(
+  cwd: string,
+  summaries: FileDiagnosticSummary[],
+  isFullMode: boolean,
+  pathsScope: PathsScope | undefined,
+): FileDiagnosticSummary[] {
+  const ignoreFile = createCurrentIgnoreFilter(cwd);
+  const includeFile = (filePath: string) =>
+    ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
+  const policyMap = loadProjectRulePolicyMap(cwd);
+  const dispositioned = isFullMode
+    ? summaries
+    : applyWeakSummaryPolicies(summaries, cwd, policyMap);
+  return demotePastEofSummaries(dispositioned, cwd).filter((s) => includeFile(s.filePath));
+}
+
+function hasIssuesAtSeverity(s: FileDiagnosticSummary, severity: string): boolean {
+  if (severity === "error") return s.blocking > 0 || s.errors > 0;
+  if (severity === "warning") return s.warnings > 0;
+  return (
+    s.blocking > 0 || s.errors > 0 || s.warnings > 0 || (s.diagnostics ?? []).some((d) => d.stale)
+  );
+}
+
+function noIssuesText(visibleCount: number, severity: string): string {
+  if (visibleCount === 0) return "No files diagnosed yet this session.";
+  const scope = severity === "all" ? "" : severity + " ";
+  return `No ${scope}issues across ${visibleCount} file${visibleCount === 1 ? "" : "s"} diagnosed this session. ✓`;
+}
+
+function fileIssueHeader(s: FileDiagnosticSummary, cwd: string): string {
+  const parts: string[] = [];
+  if (s.blocking > 0) parts.push(`🔴 ${s.blocking} blocking`);
+  if (s.errors > 0 && s.blocking === 0) parts.push(`${s.errors}E`);
+  if (s.warnings > 0) parts.push(`${s.warnings}W`);
+  if (!s.hasFinalSnapshot) parts.push(`(pending)`);
+  const staleCount = (s.diagnostics ?? []).filter((d) => d.stale).length;
+  if (staleCount > 0) {
+    parts.push(`${staleCount} stale — re-run to confirm`);
+  }
+  return `${path.relative(cwd, s.filePath)}  ${parts.join("  ")}`;
+}
+
+function blockingMarker(d: WidgetDiagnostic): string {
+  if (d.stale || !isErrorLike(d)) return "";
+  return d.semantic === "blocking" ? "🔴 " : "";
+}
+
+function sessionDiagnosticLine(d: WidgetDiagnostic): string {
+  const label = d.rule ?? d.tool;
+  const tag = label ? ` [${label}]` : "";
+  const flaggedTag = d.flagged ? " 📌 flagged-to-fix" : "";
+  const msg = d.message.replace(/\s+/g, " ").trim();
+  const pastEof = d.stale && (d.staleReason ?? "past-eof") === "past-eof";
+  const loc = pastEof ? PAST_EOF_STALE_MARKER : `L${d.line ?? "?"}`;
+  const staleTag = d.stale && !pastEof ? ` ${STALE_LINE_MARKER}` : "";
+  return `  ${blockingMarker(d)}${loc}: ${msg}${tag}${flaggedTag}${staleTag}`;
+}
+
+function appendFileIssueLines(
+  lines: string[],
+  s: FileDiagnosticSummary,
+  severity: string,
+  cwd: string,
+): void {
+  lines.push(fileIssueHeader(s, cwd));
+  const matching = (s.diagnostics ?? [])
+    .filter((d) => matchesSeverity(d, severity))
+    .sort(bySeverityThenLine);
+  const shown = matching.slice(0, MAX_DIAGNOSTICS_PER_FILE);
+  for (const d of shown) lines.push(sessionDiagnosticLine(d));
+  if (matching.length > shown.length) {
+    lines.push(
+      `  … ${matching.length - shown.length} more in this file (showing ${shown.length} of ${matching.length})`,
+    );
+  }
+}
+
+interface IssueTotals {
+  totalBlocking: number;
+  totalErrors: number;
+  totalWarnings: number;
+}
+
+function sumIssueTotals(summaries: FileDiagnosticSummary[]): IssueTotals {
+  return summaries.reduce(
+    (totals, s) => ({
+      totalBlocking: totals.totalBlocking + s.blocking,
+      totalErrors: totals.totalErrors + s.errors,
+      totalWarnings: totals.totalWarnings + s.warnings,
+    }),
+    { totalBlocking: 0, totalErrors: 0, totalWarnings: 0 },
+  );
+}
+
+function pluralCount(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function issueTotalsSummary(visibleCount: number, totals: IssueTotals): string {
+  return [
+    `\nSummary (${visibleCount} files diagnosed this session):`,
+    totals.totalBlocking > 0 ? `  🔴 ${pluralCount(totals.totalBlocking, "blocking error")}` : null,
+    totals.totalErrors > 0 ? `  ${pluralCount(totals.totalErrors, "error")}` : null,
+    totals.totalWarnings > 0 ? `  ${pluralCount(totals.totalWarnings, "warning")}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function formatAllMode(
@@ -1435,62 +1751,20 @@ function formatAllMode(
   pathsScope?: PathsScope,
   dependencyDemoted = 0,
 ): DiagnosticsToolResult {
-  const staleNote =
-    (staleDropped > 0
-      ? ` (${staleDropped} changed file${staleDropped === 1 ? "" : "s"} omitted as stale — use mode=full to rescan)`
-      : "") +
-    (dependencyDemoted > 0
-      ? ` (${dependencyDemoted} blocking finding${dependencyDemoted === 1 ? "" : "s"} demoted to [stale] — an imported file changed since; re-run to confirm)`
-      : "");
-
-  // SAFETY: The tool schema or typed LSP producer establishes this shape; consumers validate optional response fields before use.
-  const isFullMode = (detailOverrides as { mode?: string }).mode === "full";
-
-  const ignoreFile = createCurrentIgnoreFilter(cwd);
-  const includeFile = (filePath: string) =>
-    ignoreFile(filePath) && (!pathsScope || pathsScope.includeFile(filePath));
-  const policyMap = loadProjectRulePolicyMap(cwd);
-  const dispositioned = isFullMode
-    ? summaries
-    : summaries.map((s) => {
-        const kept = applyWeakDispositions(s.diagnostics ?? [], cwd, s.filePath);
-        const policyKept = applyRulePolicy(kept, policyMap);
-        if (policyKept.length === kept.length && kept.length === (s.diagnostics?.length ?? 0))
-          return s;
-        return summarizeDiagnostics(s.filePath, policyKept, s.hasFinalSnapshot);
-      });
-  const eofGated = dispositioned.map((s) => {
-    const { diagnostics, demotedCount } = demotePastEofDiagnostics({
-      store: "diagnostics_report",
-      cwd,
-      filePath: s.filePath,
-      diagnostics: s.diagnostics ?? [],
-      resync: resyncDocumentOnPastEof,
-    });
-    if (demotedCount === 0) return s;
-    return summarizeDiagnostics(s.filePath, diagnostics, s.hasFinalSnapshot);
-  });
-  const visibleSummaries = eofGated.filter((s) => includeFile(s.filePath));
-
-  const withIssues = visibleSummaries.filter((s) => {
-    if (severity === "error") return s.blocking > 0 || s.errors > 0;
-    if (severity === "warning") return s.warnings > 0;
-    return (
-      s.blocking > 0 || s.errors > 0 || s.warnings > 0 || (s.diagnostics ?? []).some((d) => d.stale)
-    );
-  });
-
-  const pathsNote = isFullMode ? "" : pathsScopeCacheOnlyNote(pathsScope);
+  const staleNote = staleOmissionNote(staleDropped, dependencyDemoted);
+  const isFullMode = detailOverrides.mode === "full";
+  const visibleSummaries = visibleSessionSummaries(cwd, summaries, isFullMode, pathsScope);
+  const withIssues = visibleSummaries.filter((s) => hasIssuesAtSeverity(s, severity));
 
   if (withIssues.length === 0) {
-    const text =
-      (visibleSummaries.length === 0
-        ? "No files diagnosed yet this session."
-        : `No ${severity === "all" ? "" : severity + " "}issues across ${visibleSummaries.length} file${visibleSummaries.length === 1 ? "" : "s"} diagnosed this session. ✓`) +
-      staleNote +
-      pathsNote;
+    const pathsNote = isFullMode ? "" : pathsScopeCacheOnlyNote(pathsScope);
     return {
-      content: [{ type: "text" as const, text }],
+      content: [
+        {
+          type: "text" as const,
+          text: noIssuesText(visibleSummaries.length, severity) + staleNote + pathsNote,
+        },
+      ],
       details: {
         ...detailOverrides,
         filesChecked: visibleSummaries.length,
@@ -1502,70 +1776,17 @@ function formatAllMode(
   const sorted = withIssues.sort(
     (a, b) => b.blocking - a.blocking || b.errors - a.errors || b.warnings - a.warnings,
   );
-
   const lines: string[] = [];
-  let totalBlocking = 0;
-  let totalErrors = 0;
-  let totalWarnings = 0;
-
-  for (const s of sorted) {
-    const rel = path.relative(cwd, s.filePath);
-    const parts: string[] = [];
-    if (s.blocking > 0) parts.push(`🔴 ${s.blocking} blocking`);
-    if (s.errors > 0 && s.blocking === 0) parts.push(`${s.errors}E`);
-    if (s.warnings > 0) parts.push(`${s.warnings}W`);
-    if (!s.hasFinalSnapshot) parts.push(`(pending)`);
-    const staleCount = (s.diagnostics ?? []).filter((d) => d.stale).length;
-    if (staleCount > 0) {
-      parts.push(`${staleCount} stale — re-run to confirm`);
-    }
-    lines.push(`${rel}  ${parts.join("  ")}`);
-
-    const matching = (s.diagnostics ?? [])
-      .filter((d) => matchesSeverity(d, severity))
-      .sort(bySeverityThenLine);
-    const shown = matching.slice(0, MAX_DIAGNOSTICS_PER_FILE);
-    for (const d of shown) {
-      const marker = d.stale ? "" : isErrorLike(d) ? (d.semantic === "blocking" ? "🔴 " : "") : "";
-      const label = d.rule ?? d.tool;
-      const tag = label ? ` [${label}]` : "";
-      const flaggedTag = d.flagged ? " 📌 flagged-to-fix" : "";
-      const msg = d.message.replace(/\s+/g, " ").trim();
-      const pastEof = d.stale && (d.staleReason ?? "past-eof") === "past-eof";
-      const loc = pastEof ? PAST_EOF_STALE_MARKER : `L${d.line ?? "?"}`;
-      const staleTag = d.stale && !pastEof ? ` ${STALE_LINE_MARKER}` : "";
-      lines.push(`  ${marker}${loc}: ${msg}${tag}${flaggedTag}${staleTag}`);
-    }
-    if (matching.length > shown.length) {
-      lines.push(
-        `  … ${matching.length - shown.length} more in this file (showing ${shown.length} of ${matching.length})`,
-      );
-    }
-
-    totalBlocking += s.blocking;
-    totalErrors += s.errors;
-    totalWarnings += s.warnings;
-  }
-
-  const summary = [
-    `\nSummary (${visibleSummaries.length} files diagnosed this session):`,
-    totalBlocking > 0
-      ? `  🔴 ${totalBlocking} blocking error${totalBlocking === 1 ? "" : "s"}`
-      : null,
-    totalErrors > 0 ? `  ${totalErrors} error${totalErrors === 1 ? "" : "s"}` : null,
-    totalWarnings > 0 ? `  ${totalWarnings} warning${totalWarnings === 1 ? "" : "s"}` : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  for (const s of sorted) appendFileIssueLines(lines, s, severity, cwd);
+  const totals = sumIssueTotals(sorted);
+  const summary = issueTotalsSummary(visibleSummaries.length, totals);
 
   return {
     content: [{ type: "text" as const, text: lines.join("\n") + summary + staleNote }],
     details: {
       ...detailOverrides,
       filesWithIssues: withIssues.length,
-      totalBlocking,
-      totalErrors,
-      totalWarnings,
+      ...totals,
       staleDropped,
     },
   };

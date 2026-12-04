@@ -1,4 +1,3 @@
-import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { resolve } from "node:path";
 import { launchEditor } from "../core/editor-launch.ts";
 import { assessDiff } from "../core/heuristics.ts";
@@ -30,9 +29,9 @@ export function copySelection(ctx: ReviewContext, target: AskTarget): void {
   void (async () => {
     await write(text);
     if (!ctx.closed) notify(ctx, copied, "info");
-  })().catch((error: RuntimeValue) =>
-    notify(ctx, `Cannot copy to the clipboard: ${failureLine(error)}`, "warning"),
-  );
+  })().catch((cause: unknown) => {
+    notify(ctx, `Cannot copy to the clipboard: ${failureLine(cause)}`, "warning");
+  });
 }
 
 export function seedFolds(ctx: ReviewContext): void {
@@ -115,8 +114,7 @@ export async function search(ctx: ReviewContext): Promise<void> {
   if (query === undefined || ctx.closed) return;
   ctx.changes.setSearch(query);
   const found = ctx.changes.searchState;
-  if (found && found.matches.length === 0)
-    notify(ctx, `No changed line contains “${query}”.`, "info");
+  if (found?.matches.length === 0) notify(ctx, `No changed line contains “${query}”.`, "info");
 }
 
 export function editorLine(ctx: ReviewContext): number {

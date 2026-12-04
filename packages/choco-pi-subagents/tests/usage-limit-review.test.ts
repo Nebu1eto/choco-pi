@@ -11,6 +11,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { ResumeModelError } from "../src/agent-manager.ts";
 import { createNestedSubagentTools } from "../src/nested-tools.ts";
 import { ProviderUnavailableError } from "../src/provider-health.ts";
+import type { AgentRecord } from "../src/types.ts";
 import { setWorktreeIsolationEnabled } from "../src/worktree.ts";
 import { toolContext } from "./fixtures/tool-context.ts";
 import {
@@ -36,7 +37,9 @@ const run = promisify(execFile);
 
 async function setup(t: TestContext): Promise<{ env: UsageLimitEnv; session: AgentSession }> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   return { env, session: await env.childSession() };
 }
 
@@ -218,7 +221,7 @@ test("the owning root's policy closure blocks spawn and drain; other owners are 
       () => manager.spawn(env.pi, env.context(), "implementer", "blocked", background),
       (error: Error) =>
         error instanceof ProviderUnavailableError &&
-        /Provider anthropic unavailable/.test(error.message),
+        error.message.includes("Provider anthropic unavailable"),
     );
     assert.equal(manager.isProviderAvailable("anthropic", env.owner), false);
     assert.equal(manager.isProviderAvailable("anthropic"), true, "no transient closure");
@@ -601,6 +604,37 @@ test("resume model errors stay ResumeModelError instances across modules", () =>
   assert.equal(new ResumeModelError("x").name, "ResumeModelError");
 });
 
+type RecordWorktree = NonNullable<AgentRecord["worktree"]>;
+
+async function assertRetainedWorktree(
+  record: AgentRecord,
+  worktree: RecordWorktree,
+): Promise<void> {
+  const head = (await run("git", ["rev-parse", "HEAD"], { cwd: worktree.path })).stdout.trim();
+  assert.equal(record.worktreeResult?.retained, true);
+  assert.equal(record.worktreeResult?.hasChanges, true);
+  assert.equal(await exists(join(worktree.path, "partial.txt")), true, "dirty file kept");
+  assert.equal(head, worktree.baseSha, "nothing committed");
+  const status = await run("git", ["status", "--porcelain"], {
+    cwd: worktree.path,
+  });
+  assert.match(status.stdout, /partial\.txt/, "still uncommitted");
+  const result = record.result ?? "";
+  assert.match(result, /Work retained in worktree/);
+  assert.match(result, /user_stop/);
+  assert.ok(result.includes(worktree.path));
+}
+
+async function assertCommittedWorktree(
+  record: AgentRecord,
+  worktree: RecordWorktree,
+): Promise<void> {
+  assert.equal(record.worktreeResult?.retained, undefined);
+  assert.equal(record.worktreeResult?.hasChanges, true);
+  assert.equal(await exists(worktree.path), false, "removed on a normal settle");
+  assert.match(record.result ?? "", /Changes saved to branch/);
+}
+
 for (const cancel of ["stop", "complete"] as const) {
   test(`a running worktree agent ${cancel === "stop" ? "stopped by the user retains" : "that completes commits to a branch and removes"} its dirty worktree`, async (t) => {
     const { env, session } = await setup(t);
@@ -614,11 +648,12 @@ for (const cancel of ["stop", "complete"] as const) {
       });
       await waitFor(() => runs.length > 0, "the run started");
       const record = manager.getRecord(id);
-      const worktree = record?.worktree;
+      assert.ok(record);
+      const worktree = record.worktree;
       assert.ok(worktree, "worktree created");
       t.after(() => rm(worktree.path, { recursive: true, force: true }));
       await writeFile(join(worktree.path, "partial.txt"), "partial\n");
-      const settled = record?.promise;
+      const settled = record.promise;
       if (cancel === "stop") assert.equal(manager.abort(id), true);
       runs[0].resolve({
         responseText: "partial answer",
@@ -627,28 +662,9 @@ for (const cancel of ["stop", "complete"] as const) {
         steered: false,
       });
       await settled;
-      await waitFor(() => record?.worktreeResult !== undefined, "worktree outcome");
-      if (cancel === "stop") {
-        const head = (
-          await run("git", ["rev-parse", "HEAD"], { cwd: worktree.path })
-        ).stdout.trim();
-        assert.equal(record?.worktreeResult?.retained, true);
-        assert.equal(record?.worktreeResult?.hasChanges, true);
-        assert.equal(await exists(join(worktree.path, "partial.txt")), true, "dirty file kept");
-        assert.equal(head, worktree.baseSha, "nothing committed");
-        const status = await run("git", ["status", "--porcelain"], {
-          cwd: worktree.path,
-        });
-        assert.match(status.stdout, /partial\.txt/, "still uncommitted");
-        assert.match(record?.result ?? "", /Work retained in worktree/);
-        assert.match(record?.result ?? "", /user_stop/);
-        assert.ok((record?.result ?? "").includes(worktree.path));
-      } else {
-        assert.equal(record?.worktreeResult?.retained, undefined);
-        assert.equal(record?.worktreeResult?.hasChanges, true);
-        assert.equal(await exists(worktree.path), false, "removed on a normal settle");
-        assert.match(record?.result ?? "", /Changes saved to branch/);
-      }
+      await waitFor(() => record.worktreeResult !== undefined, "worktree outcome");
+      if (cancel === "stop") await assertRetainedWorktree(record, worktree);
+      else await assertCommittedWorktree(record, worktree);
     } finally {
       manager.dispose();
       cleanupProviders();

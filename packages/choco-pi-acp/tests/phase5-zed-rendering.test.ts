@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { SessionUpdate } from "@agentclientprotocol/sdk";
+import type { SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpSession, sanitizeExtensionUiText } from "../src/acp/session.ts";
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from "./helpers-fakes.ts";
 
@@ -31,7 +31,7 @@ function toolCallNotification(
     }
     if (update.toolCallId === toolCallId && update.status === status) return update;
   }
-  assert.fail(`no ${status} tool call notification for ${toolCallId}`);
+  return assert.fail(`no ${status} tool call notification for ${toolCallId}`);
 }
 
 function makeSession(cwd = process.cwd()) {
@@ -86,7 +86,7 @@ test("sanitizes the observed context notification before emitting ACP text", asy
 
   const [update] = agentMessageChunks(conn);
   const content = update?.content;
-  const text = content !== undefined && content.type === "text" ? content.text : "";
+  const text = content?.type === "text" ? content.text : "";
   assert.match(text, /Context Usage/);
   assert.match(text, /14k\/600k tokens \(2\.3%\)/);
   assert.match(text, /21 skills · 1\.7k tokens/);

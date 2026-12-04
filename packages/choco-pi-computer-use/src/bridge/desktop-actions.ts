@@ -11,17 +11,21 @@ import {
 import { getComputerUseConfig } from "../config.ts";
 import type { ActParams, UiAction } from "../contract.ts";
 import { noteAfterAct, noteRegionKeyForRef, type WindowNote } from "../note.ts";
-import { nodeByRef, type LookResponse, type Outline } from "../outline.ts";
+import { nodeByRef, type LookResponse, type Outline, type OutlineNode } from "../outline.ts";
 import { currentPlatformBackend } from "../platform/index.ts";
 import {
   HelperInterruption,
   PlatformCommandError,
+  type ComputerUsePlatformBackend,
   type HelperActResult,
+  type HelperDestinationFailure,
   type HelperInterruptionState,
+  type PlatformActRequest,
   type PlatformRoot as HelperWindow,
 } from "../platform/types.ts";
 import type { OperationState } from "../state.ts";
 import { actionLabel } from "../tool-params.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 import {
   aggregateExecutions,
   batchPreparationError,
@@ -48,6 +52,7 @@ import {
   outlineConditionPresent,
   platformRole,
   validateCondition,
+  verificationStatus,
 } from "./read-wait.ts";
 import {
   AUTO_IMAGE_MAX_DIMENSION,
@@ -84,6 +89,7 @@ import type {
   ResolvedTarget,
   TerminalDesktopActionDetails,
   UnverifiedAction,
+  ValidatedCondition,
 } from "./types.ts";
 
 export function prepareUiAction(
@@ -97,7 +103,9 @@ export function prepareUiAction(
     image: look.image,
     node: outlineNodeByRef,
     center: outlineNodeCenter,
-    validatePoint: (x, y, label) => ensurePointIsInLookImage(x, y, look, label),
+    validatePoint: (x, y, label) => {
+      ensurePointIsInLookImage(x, y, look, label);
+    },
   });
 }
 
@@ -152,6 +160,164 @@ export async function assertImplicitFocusWindow(
   );
 }
 
+type BatchBackend = ComputerUsePlatformBackend & {
+  actBatch: NonNullable<ComputerUsePlatformBackend["actBatch"]>;
+};
+
+function supportsActBatch(backend: ComputerUsePlatformBackend): backend is BatchBackend {
+  return backend.actBatch !== undefined;
+}
+
+function batchTimeoutMs(prepared: NativePreparedAction[]): number {
+  const textLength = prepared.reduce(
+    (sum, action) => sum + ("text" in action.params ? action.params.text.length : 0),
+    0,
+  );
+  return Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000);
+}
+
+function batchExecution(
+  result: HelperActResult,
+  prepared: NativePreparedAction[],
+  target: ResolvedTarget,
+  requests: PlatformActRequest[],
+): ExecutionTrace {
+  if (!result.steps || result.steps.length === 0)
+    throw new Error("Native action transaction returned no checked steps.");
+  const execution = aggregateExecutions(
+    result.steps.map((step, index) =>
+      nativeBatchStepTrace(step, prepared[index], target, requests[index]?.requestId),
+    ),
+  );
+  const batchTrace = executionTraceFromAct(result, "ax_only");
+  execution.outcome = result.outcome;
+  execution.performed = result.performed;
+  execution.rootDelta = batchTrace.rootDelta;
+  execution.stoppedAt = result.stoppedAt ?? execution.stoppedAt;
+  execution.frontmostBefore = batchTrace.frontmostBefore;
+  execution.frontmostAfter = batchTrace.frontmostAfter;
+  return execution;
+}
+
+async function dispatchHeadlessBatch(
+  backend: BatchBackend,
+  prepared: NativePreparedAction[],
+  target: ResolvedTarget,
+  signal?: AbortSignal,
+): Promise<DesktopDispatch> {
+  const timeoutMs = batchTimeoutMs(prepared);
+  const requests = prepared.map((action) => helperActRequest(target, action, "ax_only", timeoutMs));
+  let result: HelperActResult;
+  try {
+    result = await backend.actBatch(requests, { signal, timeoutMs });
+  } catch (error) {
+    const first = requests[0];
+    if (signal?.aborted || !(error instanceof Error) || !first || !isLookGone(error)) throw error;
+    return {
+      execution: aggregateExecutions([]),
+      failure: { index: 0, error, request: { requestId: first.requestId, policy: "ax_only" } },
+    };
+  }
+  return { execution: batchExecution(result, prepared, target, requests) };
+}
+
+interface SequentialContext {
+  target: ResolvedTarget;
+  headless: boolean;
+  session: ForegroundSession;
+  signal: AbortSignal | undefined;
+}
+
+interface SequentialProgress {
+  steps: ExecutionTrace[];
+  failure?: DesktopDispatchFailure;
+  unfinished?: HelperInterruption;
+}
+
+async function actOrRecordFailure(
+  context: SequentialContext,
+  progress: SequentialProgress,
+  index: number,
+  action: NativePreparedAction,
+): Promise<ExecutionTrace | undefined> {
+  const { target, headless, session, signal } = context;
+  try {
+    return await helperAct(target, action, headless, signal, session);
+  } catch (error) {
+    if (error instanceof Error) progress.unfinished = unfinishedDelivery(error);
+    if (signal?.aborted || !(error instanceof Error)) throw error;
+    progress.failure = {
+      index,
+      error,
+      request: session.lastRequest,
+      interruption: helperInterruption(error),
+    };
+    return undefined;
+  }
+}
+
+function endsTransaction(step: ExecutionTrace): boolean {
+  return step.refusal !== undefined || step.outcome === "didnt" || endedAfterExtendedDelivery(step);
+}
+
+async function runSequentialActions(
+  context: SequentialContext,
+  prepared: NativePreparedAction[],
+  progress: SequentialProgress,
+): Promise<void> {
+  for (const [index, action] of prepared.entries()) {
+    context.session.lastRequest = undefined;
+    const step = await actOrRecordFailure(context, progress, index, action);
+    if (!step) return;
+    progress.steps.push(step);
+    if (endsTransaction(step)) return;
+  }
+}
+
+async function restoreFocusAfterDispatch(
+  execution: ExecutionTrace,
+  context: SequentialContext,
+  progress: SequentialProgress,
+): Promise<void> {
+  const { target, session, signal } = context;
+  if (progress.unfinished) {
+    if (progress.steps.some((step) => step.foregroundGrant === true)) {
+      execution.focusRestored = false;
+      execution.focusRestoreReason = "delivery_may_continue";
+    }
+    return;
+  }
+  const failure = progress.failure;
+  const refused =
+    failure && !failure.interruption ? destinationFailureOf(failure.error) : undefined;
+  if (refused) {
+    await restoreFocusAfterDestinationRefusal(execution, target, session, refused, signal);
+    return;
+  }
+  await restoreFocusAfterGrantedInput(execution, target, session, signal);
+}
+
+async function dispatchSequentially(
+  prepared: NativePreparedAction[],
+  target: ResolvedTarget,
+  headless: boolean,
+  signal?: AbortSignal,
+  ctx?: ExtensionContext,
+): Promise<DesktopDispatch> {
+  const session: ForegroundSession = { ctx, focusCaptured: false };
+  const context: SequentialContext = { target, headless, session, signal };
+  const progress: SequentialProgress = { steps: [] };
+  try {
+    await runSequentialActions(context, prepared, progress);
+    const execution = aggregateExecutions(progress.steps);
+    if (session.section) execution.foregroundSection = session.section.trace;
+    await restoreFocusAfterDispatch(execution, context, progress);
+    return { execution, failure: progress.failure };
+  } finally {
+    endForegroundSection(session, progress.unfinished);
+  }
+}
+
 export async function dispatchUiTransaction(
   prepared: NativePreparedAction[],
   target: ResolvedTarget,
@@ -159,84 +325,10 @@ export async function dispatchUiTransaction(
   signal?: AbortSignal,
   ctx?: ExtensionContext,
 ): Promise<DesktopDispatch> {
-  if (headless && currentPlatformBackend.actBatch) {
-    const textLength = prepared.reduce(
-      (sum, action) => sum + ("text" in action.params ? action.params.text.length : 0),
-      0,
-    );
-    const timeoutMs = Math.max(COMMAND_TIMEOUT_MS, textLength * 25 + 6_000);
-    const requests = prepared.map((action) =>
-      helperActRequest(target, action, "ax_only", timeoutMs),
-    );
-    let result: HelperActResult;
-    try {
-      result = await currentPlatformBackend.actBatch(requests, { signal, timeoutMs });
-    } catch (error) {
-      const first = requests[0];
-      if (signal?.aborted || !(error instanceof Error) || !first || !isLookGone(error)) throw error;
-      return {
-        execution: aggregateExecutions([]),
-        failure: { index: 0, error, request: { requestId: first.requestId, policy: "ax_only" } },
-      };
-    }
-    if (!result.steps || result.steps.length === 0)
-      throw new Error("Native action transaction returned no checked steps.");
-    const execution = aggregateExecutions(
-      result.steps.map((step, index) =>
-        nativeBatchStepTrace(step, prepared[index], target, requests[index]?.requestId),
-      ),
-    );
-    const batchTrace = executionTraceFromAct(result, "ax_only");
-    execution.outcome = result.outcome;
-    execution.performed = result.performed;
-    execution.rootDelta = batchTrace.rootDelta;
-    execution.stoppedAt = result.stoppedAt ?? execution.stoppedAt;
-    execution.frontmostBefore = batchTrace.frontmostBefore;
-    execution.frontmostAfter = batchTrace.frontmostAfter;
-    return { execution };
-  }
-  const steps: ExecutionTrace[] = [];
-  const session: ForegroundSession = { ctx, focusCaptured: false };
-  let failure: DesktopDispatchFailure | undefined;
-  let unfinished: HelperInterruption | undefined;
-  try {
-    for (const [index, action] of prepared.entries()) {
-      session.lastRequest = undefined;
-      let step: ExecutionTrace;
-      try {
-        step = await helperAct(target, action, headless, signal, session);
-      } catch (error) {
-        if (error instanceof Error) unfinished = unfinishedDelivery(error);
-        if (signal?.aborted || !(error instanceof Error)) throw error;
-        failure = {
-          index,
-          error,
-          request: session.lastRequest,
-          interruption: helperInterruption(error),
-        };
-        break;
-      }
-      steps.push(step);
-      if (step.refusal || step.outcome === "didnt" || endedAfterExtendedDelivery(step)) break;
-    }
-    const execution = aggregateExecutions(steps);
-    if (session.section) execution.foregroundSection = session.section.trace;
-    const refused =
-      failure && !failure.interruption ? destinationFailureOf(failure.error) : undefined;
-    if (unfinished) {
-      if (steps.some((step) => step.foregroundGrant === true)) {
-        execution.focusRestored = false;
-        execution.focusRestoreReason = "delivery_may_continue";
-      }
-    } else if (refused) {
-      await restoreFocusAfterDestinationRefusal(execution, target, session, refused, signal);
-    } else {
-      await restoreFocusAfterGrantedInput(execution, target, session, signal);
-    }
-    return { execution, failure };
-  } finally {
-    endForegroundSection(session, unfinished);
-  }
+  const backend = currentPlatformBackend;
+  if (headless && supportsActBatch(backend))
+    return dispatchHeadlessBatch(backend, prepared, target, signal);
+  return dispatchSequentially(prepared, target, headless, signal, ctx);
 }
 
 export function nativeBatchStepTrace(
@@ -372,6 +464,80 @@ export function clearDesktopOperationState(state: OperationState): void {
   state.currentNote = undefined;
 }
 
+export function terminalTargetDetails(
+  target: ResolvedTarget,
+): TerminalDesktopActionDetails["target"] {
+  return {
+    app: target.appName,
+    bundleId: target.bundleId,
+    pid: target.pid,
+    windowTitle: target.windowTitle,
+    windowId: target.windowId,
+    windowRef: target.windowRef,
+    nativeWindowRef: target.nativeWindowRef,
+  };
+}
+
+async function probeExactRoot(target: ResolvedTarget): Promise<boolean | undefined> {
+  let available: boolean | undefined;
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const roots = await currentPlatformBackend.listRoots({ pid: target.pid });
+      available = roots.some((root) => exactPlatformRootMatchesTarget(root, target));
+      if (available) break;
+      if (attempt < 2) await sleep(75);
+    }
+  } catch {
+    return available;
+  }
+  return available;
+}
+
+function recordClosedSourceRoot(execution: ExecutionTrace, target: ResolvedTarget): void {
+  const deltas = execution.rootDelta ?? [];
+  const alreadyRecorded = deltas.some(
+    (delta) =>
+      delta.change === "closed" &&
+      delta.pid === target.pid &&
+      (delta.ref === target.windowRef || delta.ref === target.nativeWindowRef),
+  );
+  if (alreadyRecorded) return;
+  execution.rootDelta = [
+    ...deltas,
+    {
+      change: "closed",
+      kind: "window",
+      ref: target.windowRef,
+      title: target.windowTitle,
+      pid: target.pid,
+      metadata: { source: "post_action_identity_probe" },
+    },
+  ];
+}
+
+function verifyAgainstClosedRoot(
+  execution: ExecutionTrace,
+  condition: ReturnType<typeof validateCondition>,
+): void {
+  const verificationStatus = condition.gone ? "verified" : "failed";
+  execution.verification = {
+    status: verificationStatus,
+    text: condition.text,
+    role: condition.role,
+    value: condition.value,
+    gone: condition.gone || undefined,
+    timeoutMs: condition.timeoutMs,
+  };
+  execution.outcome = outcomeAfterCheck(execution.outcome ?? "unknown", verificationStatus);
+  if (verificationStatus === "failed") {
+    execution.error = {
+      code: "postcondition_failed",
+      message:
+        "The source root closed before the requested presence or value postcondition could be verified.",
+    };
+  }
+}
+
 export async function terminalDesktopActionResult(
   target: ResolvedTarget,
   baseStateId: string,
@@ -379,79 +545,24 @@ export async function terminalDesktopActionResult(
   cause: unknown,
   condition?: ReturnType<typeof validateCondition>,
 ): Promise<AgentToolResult<TerminalDesktopActionDetails>> {
-  let exactRootAvailable: boolean | undefined;
-  try {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const roots = await currentPlatformBackend.listRoots({ pid: target.pid });
-      exactRootAvailable = roots.some((root) => exactPlatformRootMatchesTarget(root, target));
-      if (exactRootAvailable) break;
-      if (attempt < 2) await sleep(75);
-    }
-  } catch {}
-  const targetClosed = exactRootAvailable === false;
-  if (
-    targetClosed &&
-    !(execution.rootDelta ?? []).some(
-      (delta) =>
-        delta.change === "closed" &&
-        delta.pid === target.pid &&
-        (delta.ref === target.windowRef || delta.ref === target.nativeWindowRef),
-    )
-  ) {
-    execution.rootDelta = [
-      ...(execution.rootDelta ?? []),
-      {
-        change: "closed",
-        kind: "window",
-        ref: target.windowRef,
-        title: target.windowTitle,
-        pid: target.pid,
-        metadata: { source: "post_action_identity_probe" },
-      },
-    ];
-  }
-  if (targetClosed && condition) {
-    const verificationStatus = condition.gone ? "verified" : "failed";
-    execution.verification = {
-      status: verificationStatus,
-      text: condition.text,
-      role: condition.role,
-      value: condition.value,
-      gone: condition.gone || undefined,
-      timeoutMs: condition.timeoutMs,
-    };
-    execution.outcome = outcomeAfterCheck(execution.outcome ?? "unknown", verificationStatus);
-    if (verificationStatus === "failed") {
-      execution.error = {
-        code: "postcondition_failed",
-        message:
-          "The source root closed before the requested presence or value postcondition could be verified.",
-      };
-    }
-  }
+  const targetClosed = (await probeExactRoot(target)) === false;
+  if (targetClosed) recordClosedSourceRoot(execution, target);
+  if (targetClosed && condition) verifyAgainstClosedRoot(execution, condition);
   const status = targetClosed ? "target_closed" : "post_action_observation_failed";
-  const code = targetClosed ? "target_closed" : "post_action_observation_failed";
   const message = cause instanceof Error ? cause.message : String(cause);
   clearDesktopOperationState(operationState());
   const details: TerminalDesktopActionDetails = {
     tool: "act_ui",
     status,
     baseStateId,
-    target: {
-      app: target.appName,
-      bundleId: target.bundleId,
-      pid: target.pid,
-      windowTitle: target.windowTitle,
-      windowId: target.windowId,
-      windowRef: target.windowRef,
-      nativeWindowRef: target.nativeWindowRef,
-    },
+    target: terminalTargetDetails(target),
     execution,
-    error: { code, message },
+    error: { code: status, message },
   };
+  const where = `${target.appName} — ${target.windowTitle}`;
   const result = targetClosed
-    ? `The action was delivered, and its source root ${target.appName} — ${target.windowTitle} closed before a successor observation could be captured.`
-    : `The action was delivered, but its source root ${target.appName} — ${target.windowTitle} could not be observed afterward: ${message}`;
+    ? `The action was delivered, and its source root ${where} closed before a successor observation could be captured.`
+    : `The action was delivered, but its source root ${where} could not be observed afterward: ${message}`;
   return {
     content: [
       {
@@ -461,6 +572,14 @@ export async function terminalDesktopActionResult(
     ],
     details,
   };
+}
+
+function refusalNoEffectText(refusal: ForegroundRefusal, target: ResolvedTarget): string {
+  if (refusal.nextStep)
+    return `The input was sent to ${target.appName} in the background and produced no observable change; it was not repeated in the foreground in this call.`;
+  if (refusal.pidPointerAttempted)
+    return "The refused action was posted as background pointer input and produced no observable change.";
+  return "The refused action delivered no input.";
 }
 
 export function foregroundRequiredResult(
@@ -507,11 +626,7 @@ export function foregroundRequiredResult(
       details,
     };
   }
-  const noEffect = refusal.nextStep
-    ? `The input was sent to ${target.appName} in the background and produced no observable change; it was not repeated in the foreground in this call.`
-    : refusal.pidPointerAttempted
-      ? "The refused action was posted as background pointer input and produced no observable change."
-      : "The refused action delivered no input.";
+  const noEffect = refusalNoEffectText(refusal, target);
   const effect = refusal.effectPossible
     ? "The refused action may still have reached the app; observe before continuing."
     : noEffect;
@@ -547,6 +662,19 @@ export function busyCodeOf(error: Error): SessionConflictCode | undefined {
   return SESSION_CONFLICT_CODES.find((code) => code === error.code);
 }
 
+function sessionConflictHeadline(code: SessionConflictCode, target: ResolvedTarget): string {
+  const where = `${target.appName} — ${target.windowTitle}`;
+  switch (code) {
+    case "target_busy":
+      return `target_busy: another computer-use session was acting on ${where} and did not finish within the wait; nothing was sent.`;
+    case "foreground_busy":
+      return `foreground_busy: another computer-use session held the foreground and did not finish within the wait; nothing was sent to ${where}.`;
+    case "key_window_conflict":
+      return `key_window_conflict: keyboard input of ${target.appName} goes to another of its windows, not ${where}; no key was sent.`;
+  }
+  return assertNever(code);
+}
+
 export function sessionConflictResult(
   target: ResolvedTarget,
   baseStateId: string,
@@ -579,13 +707,7 @@ export function sessionConflictResult(
     nextStep,
     config: detailsConfig(),
   };
-  const where = `${target.appName} — ${target.windowTitle}`;
-  const headline =
-    code === "target_busy"
-      ? `target_busy: another computer-use session was acting on ${where} and did not finish within the wait; nothing was sent.`
-      : code === "foreground_busy"
-        ? `foreground_busy: another computer-use session held the foreground and did not finish within the wait; nothing was sent to ${where}.`
-        : `key_window_conflict: keyboard input of ${target.appName} goes to another of its windows, not ${where}; no key was sent.`;
+  const headline = sessionConflictHeadline(code, target);
   const advice =
     code === "key_window_conflict"
       ? "next step: retry_later_or_other_window — another session or the user may be using that window; retry later, or observe and act on the window that has the keyboard focus. The state_id is still usable."
@@ -648,11 +770,32 @@ export function lookGoneResult(
   return { content: [{ type: "text", text: JSON.stringify(requirement) }], details };
 }
 
+function interruptionOf(error: Error): HelperInterruption | undefined {
+  return "interruption" in error && error.interruption instanceof HelperInterruption
+    ? error.interruption
+    : undefined;
+}
+
+function interruptedOutcome(
+  interruption: HelperInterruption,
+  effectPossible: boolean,
+): InterruptedExecutionTrace["outcome"] {
+  if (interruption.state === "stopping") return "partial";
+  if (interruption.result?.outcome === "rejected_before_delivery" || !effectPossible)
+    return "rejected_before_delivery";
+  return "partial";
+}
+
+function interruptionReason(interruption: HelperInterruption): InterruptedExecutionTrace["reason"] {
+  const reported = interruption.result?.reason;
+  if (reported !== undefined) return reported;
+  if (interruption.clientTimeout) return "client_timeout";
+  if (interruption.connectionLost) return "connection_lost";
+  return undefined;
+}
+
 export function helperInterruption(error: Error): HelperInterruptionOutcome | undefined {
-  const interruption =
-    "interruption" in error && error.interruption instanceof HelperInterruption
-      ? error.interruption
-      : undefined;
+  const interruption = interruptionOf(error);
   if (!interruption) return undefined;
   const effectPossible = interruption.effectPossible !== false;
   if (interruption.code === "owned_by_other_session") {
@@ -663,25 +806,15 @@ export function helperInterruption(error: Error): HelperInterruptionOutcome | un
     };
   }
   const { result, cancel, state } = interruption;
-  const stopping = state === "stopping";
   const execution: InterruptedExecutionTrace = {
     strategy: "act",
-    outcome:
-      !stopping && (result?.outcome === "rejected_before_delivery" || !effectPossible)
-        ? "rejected_before_delivery"
-        : "partial",
-    effectPossible: stopping || effectPossible,
+    outcome: interruptedOutcome(interruption, effectPossible),
+    effectPossible: state === "stopping" || effectPossible,
     state,
   };
   const stoppedAt = result?.stoppedAt ?? cancel?.stoppedAt;
   if (stoppedAt !== undefined) execution.stoppedAt = stoppedAt;
-  const reason =
-    result?.reason ??
-    (interruption.clientTimeout
-      ? "client_timeout"
-      : interruption.connectionLost
-        ? "connection_lost"
-        : undefined);
+  const reason = interruptionReason(interruption);
   if (reason) execution.reason = reason;
   if (interruption.reason) execution.stateReason = interruption.reason;
   if (cancel) execution.cancel = cancel;
@@ -690,6 +823,7 @@ export function helperInterruption(error: Error): HelperInterruptionOutcome | un
 
 export function cancelledHeadline(execution: InterruptedExecutionTrace): string {
   const at = execution.stoppedAt === undefined ? "" : ` at action ${execution.stoppedAt + 1}`;
+  const stopped = `cancelled: the helper stopped this act_ui request (${execution.outcome}${at}).`;
   switch (execution.state) {
     case "stopping":
       return `cancelled: the helper acknowledged the cancel but had not stopped this act_ui request; ${execution.stateReason ?? "delivery may continue until the helper reports stopped"}.`;
@@ -699,9 +833,12 @@ export function cancelledHeadline(execution: InterruptedExecutionTrace): string 
       return "cancelled: the helper had not registered this act_ui request; it refuses the request if it arrives within 60 s.";
     case "unacknowledged":
       return "cancelled: the helper did not acknowledge the cancel; whether this act_ui request is still delivering is unknown.";
-    default:
-      return `cancelled: the helper stopped this act_ui request (${execution.outcome}${at}).`;
+    case "refused":
+    case "stopped":
+    case undefined:
+      return stopped;
   }
+  return stopped;
 }
 
 export function helperInterruptedResult(
@@ -775,30 +912,40 @@ export function refusalMayHaveChangedUi(
   );
 }
 
+function failedStepCode(error: Error): string {
+  if (error instanceof PlatformCommandError && error.code !== undefined) return error.code;
+  if (error instanceof AppBlockedError && error.code !== undefined) return error.code;
+  return "action_failed";
+}
+
+function applyDeliveryEvidence(
+  traceError: NonNullable<ExecutionTrace["error"]>,
+  error: Error,
+  destination: HelperDestinationFailure | undefined,
+): void {
+  if (!destination) {
+    if (error instanceof PlatformCommandError && error.inputSent !== undefined)
+      traceError.inputSent = error.inputSent;
+    return;
+  }
+  traceError.inputSent = destination.inputSent;
+  if (destination.activationAttempted !== undefined)
+    traceError.activationAttempted = destination.activationAttempted;
+  if (destination.charactersSent !== undefined)
+    traceError.charactersSent = destination.charactersSent;
+  if (destination.reason !== undefined) traceError.destinationReason = destination.reason;
+}
+
 export function failedStepTrace(failure: DesktopDispatchFailure): ExecutionTrace {
   const effectPossible = errorEffectPossible(failure.error);
-  const code =
-    (failure.error instanceof PlatformCommandError ? failure.error.code : undefined) ??
-    (failure.error instanceof AppBlockedError ? failure.error.code : undefined) ??
-    "action_failed";
+  const code = failedStepCode(failure.error);
   const destination = destinationFailureOf(failure.error);
   const error: NonNullable<ExecutionTrace["error"]> = {
     code,
     message: failure.error.message,
     effectPossible,
   };
-  if (destination) {
-    error.inputSent = destination.inputSent;
-    if (destination.activationAttempted !== undefined)
-      error.activationAttempted = destination.activationAttempted;
-    if (destination.charactersSent !== undefined) error.charactersSent = destination.charactersSent;
-    if (destination.reason !== undefined) error.destinationReason = destination.reason;
-  } else if (
-    failure.error instanceof PlatformCommandError &&
-    failure.error.inputSent !== undefined
-  ) {
-    error.inputSent = failure.error.inputSent;
-  }
+  applyDeliveryEvidence(error, failure.error, destination);
   return executionTrace("act", "default", {
     outcome: effectPossible && destination?.inputSent !== false ? "unknown" : "didnt",
     error,
@@ -863,12 +1010,233 @@ export function foregroundNotAcquiredResult(
   };
 }
 
+interface DesktopTransaction {
+  state: OperationState;
+  look: LookResponse;
+  baseView: { stateId: string; outline: Outline };
+  condition: ValidatedCondition | undefined;
+  scopeNode: OutlineNode | undefined;
+  headless: boolean;
+  prepared: NativePreparedAction[];
+  target: ResolvedTarget;
+  noteBefore: WindowNote | undefined;
+  actions: UiAction[];
+  signal: AbortSignal | undefined;
+  ctx: ExtensionContext | undefined;
+}
+
+type DesktopActResult = AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>;
+
+function firstActionFailureResult(
+  transaction: DesktopTransaction,
+  execution: ExecutionTrace,
+  failure: DesktopDispatchFailure,
+): DesktopActResult | undefined {
+  const { target, baseView, actions } = transaction;
+  const busy = busyCodeOf(failure.error);
+  if (busy) return sessionConflictResult(target, baseView.stateId, execution, failure, busy);
+  if (isLookGone(failure.error))
+    return lookGoneResult(target, baseView.stateId, execution, failure);
+  const destination = destinationFailureOf(failure.error);
+  if (!destination) throw failure.error;
+  if (!destination.inputSent)
+    return foregroundNotAcquiredResult(target, baseView.stateId, execution, failure, actions);
+  return undefined;
+}
+
+function earlyDispatchResult(
+  transaction: DesktopTransaction,
+  dispatched: DesktopDispatch,
+): DesktopActResult | undefined {
+  const { target, baseView, state } = transaction;
+  const { failure, execution } = dispatched;
+  if (failure?.interruption)
+    return helperInterruptedResult(
+      target,
+      baseView.stateId,
+      failure.interruption,
+      failure.index > 0 ? { index: failure.index, execution } : undefined,
+    );
+  if (failure?.index === 0) {
+    const firstFailure = firstActionFailureResult(transaction, execution, failure);
+    if (firstFailure) return firstFailure;
+  }
+  if (!execution.refusal) return undefined;
+  if (refusalMayHaveChangedUi(execution, execution.refusal)) clearDesktopOperationState(state);
+  return foregroundRequiredResult(target, baseView.stateId, execution, execution.refusal);
+}
+
+function withFailedStep(
+  execution: ExecutionTrace,
+  failure: DesktopDispatchFailure | undefined,
+): ExecutionTrace {
+  if (!failure) return execution;
+  const failedStep = failedStepTrace(failure);
+  const merged = aggregateExecutions([...(execution.steps ?? []), failedStep]);
+  merged.stoppedAt = failure.index;
+  merged.error = failedStep.error;
+  merged.focusRestored = execution.focusRestored;
+  merged.focusRestoreReason = execution.focusRestoreReason;
+  return merged;
+}
+
+async function verifyDesktopCondition(
+  transaction: DesktopTransaction,
+  condition: ValidatedCondition,
+  execution: ExecutionTrace,
+): Promise<void> {
+  const { look, target, scopeNode, signal } = transaction;
+  const { text, role, value, scopeExact, gone, timeoutMs } = condition;
+  const desiredWasPreexisting = outlineConditionPresent(look.parsedOutline!, condition) !== gone;
+  const verification = await currentPlatformBackend.waitFor(
+    {
+      ...nativeWindowRequest(target),
+      lookId: look.parsedOutline!.lookId,
+      text,
+      role: platformRole(look.parsedOutline!, role),
+      value,
+      scopeRef: scopeNode ? wireRefForNode(scopeNode) : undefined,
+      scopeExact,
+      gone,
+      timeoutMs,
+    },
+    { signal, timeoutMs: timeoutMs + 2_000 },
+  );
+  execution.verification = {
+    status: verificationStatus(verification.found, desiredWasPreexisting),
+    text,
+    role,
+    value,
+    gone: gone || undefined,
+    timeoutMs,
+  };
+  execution.outcome = outcomeAfterCheck(
+    execution.outcome ?? "unknown",
+    execution.verification.status,
+  );
+  if (!verification.found) {
+    execution.error = {
+      code: "postcondition_failed",
+      message: `The action was delivered but its postcondition was not satisfied within ${timeoutMs}ms.`,
+    };
+  }
+}
+
+type DesktopCapture = Awaited<ReturnType<typeof captureCurrentTarget>>;
+
+function applyObservedValues(
+  execution: ExecutionTrace,
+  executedActions: UiAction[],
+  capture: DesktopCapture,
+): void {
+  const valueWriteOnly = (execution.steps ?? [execution]).some(
+    (step) => step.evidence?.valueWriteOnly === true,
+  );
+  if (valueWriteOnly) return;
+  execution.outcome = outcomeAfterObservedValues(
+    execution.outcome ?? "unknown",
+    executedActions,
+    (ref) => nodeByRef(capture.outline, ref)?.value,
+  );
+}
+
+function updateNoteAfterActions(
+  transaction: DesktopTransaction,
+  execution: ExecutionTrace,
+  executedActions: UiAction[],
+  capture: DesktopCapture,
+  unverified: UnverifiedAction[],
+): void {
+  const { state, noteBefore } = transaction;
+  const unverifiedIndexes = new Set(unverified.map((entry) => entry.index));
+  for (const [index, action] of executedActions.entries()) {
+    state.currentNote = noteAfterAct(
+      state.currentNote ?? noteBefore,
+      unverifiedIndexes.has(index) ? undefined : action.ref,
+      capture.outline,
+      {
+        window: noteWindowForTarget(capture.target, capture.look),
+        rootDelta: execution.rootDelta,
+      },
+    );
+  }
+  markUnverifiedRegions(state.currentNote, capture.outline, unverified);
+}
+
+function desktopActSummary(
+  transaction: DesktopTransaction,
+  execution: ExecutionTrace,
+  executedActions: UiAction[],
+  capture: DesktopCapture,
+  failure: DesktopDispatchFailure | undefined,
+): string {
+  const { actions, target } = transaction;
+  const stateId = capture.capture.stateId;
+  if (failure) return partialSummary(failure, actions, stateId, target);
+  const plural = executedActions.length === 1 ? "" : "s";
+  return `Executed ${executedActions.length} checked UI action${plural} in ${target.appName} — ${target.windowTitle}. Returned state ${stateId}.`;
+}
+
+async function observeAfterDesktopActions(
+  transaction: DesktopTransaction,
+  execution: ExecutionTrace,
+  failure: DesktopDispatchFailure | undefined,
+): Promise<DesktopActResult> {
+  const { state, actions, condition, target, baseView, signal } = transaction;
+  const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
+  try {
+    if (condition && !failure) await verifyDesktopCondition(transaction, condition, execution);
+    else await sleep(settleMsForExecution(execution), signal);
+    const capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
+    if (!failure) applyObservedValues(execution, executedActions, capture);
+    const unverified = unverifiedActions(execution, executedActions);
+    updateNoteAfterActions(transaction, execution, executedActions, capture, unverified);
+    const summary = desktopActSummary(transaction, execution, executedActions, capture, failure);
+    const notSent = failure ? "" : notSentText(executedActions.length, actions.length);
+    const result = await buildToolResult({
+      tool: "act_ui",
+      summary: `${summary}${unverifiedEffectText(unverified)}${extendedDeliveryText(execution)}${offSpaceActText(execution)}${notSent}`,
+      result: capture,
+      execution,
+      imageMode: state.currentImageMode,
+      base: baseView,
+    });
+    if (failure) result.details.status = "partial";
+    return result;
+  } catch (error) {
+    if (signal?.aborted) {
+      clearDesktopOperationState(state);
+      throw error;
+    }
+    return terminalDesktopActionResult(target, baseView.stateId, execution, error, condition);
+  }
+}
+
+async function commitDesktopTransaction(
+  transaction: DesktopTransaction,
+): Promise<DesktopActResult> {
+  const { prepared, target, headless, signal, ctx, baseView } = transaction;
+  let dispatched: DesktopDispatch;
+  try {
+    dispatched = await dispatchUiTransaction(prepared, target, headless, signal, ctx);
+  } catch (error) {
+    const interruption =
+      signal?.aborted || !(error instanceof Error) ? undefined : helperInterruption(error);
+    if (!interruption) throw error;
+    return helperInterruptedResult(target, baseView.stateId, interruption);
+  }
+  const early = earlyDispatchResult(transaction, dispatched);
+  if (early) return early;
+  const execution = withFailedStep(dispatched.execution, dispatched.failure);
+  return observeAfterDesktopActions(transaction, execution, dispatched.failure);
+}
+
 export async function performDesktopTransaction(
   params: ActParams,
   actions: UiAction[],
   signal?: AbortSignal,
   ctx?: ExtensionContext,
-): Promise<AgentToolResult<ComputerUseDetails | TerminalDesktopActionDetails>> {
+): Promise<DesktopActResult> {
   const state = operationState();
   state.currentImageMode = "auto";
   validateStateId(params.stateId);
@@ -881,153 +1249,21 @@ export async function performDesktopTransaction(
   const target = await ensureTargetWindowId(await resolveCurrentTarget(signal), signal);
   const noteBefore = state.currentNote;
   if (usesImplicitFocus(prepared)) await assertImplicitFocusWindow(target, signal);
-  return await withWindowWriteLock(target, async () => {
-    let dispatched: DesktopDispatch;
-    try {
-      dispatched = await dispatchUiTransaction(prepared, target, headless, signal, ctx);
-    } catch (error) {
-      const interruption =
-        signal?.aborted || !(error instanceof Error) ? undefined : helperInterruption(error);
-      if (!interruption) throw error;
-      return helperInterruptedResult(target, baseView.stateId, interruption);
-    }
-    const { failure } = dispatched;
-    let execution = dispatched.execution;
-    if (failure?.interruption)
-      return helperInterruptedResult(
-        target,
-        baseView.stateId,
-        failure.interruption,
-        failure.index > 0 ? { index: failure.index, execution } : undefined,
-      );
-    if (failure?.index === 0) {
-      const busy = busyCodeOf(failure.error);
-      if (busy) return sessionConflictResult(target, baseView.stateId, execution, failure, busy);
-      if (isLookGone(failure.error))
-        return lookGoneResult(target, baseView.stateId, execution, failure);
-      const destination = destinationFailureOf(failure.error);
-      if (!destination) throw failure.error;
-      if (!destination.inputSent)
-        return foregroundNotAcquiredResult(target, baseView.stateId, execution, failure, actions);
-    }
-    if (execution.refusal) {
-      if (refusalMayHaveChangedUi(execution, execution.refusal)) clearDesktopOperationState(state);
-      return foregroundRequiredResult(target, baseView.stateId, execution, execution.refusal);
-    }
-    if (failure) {
-      const failedStep = failedStepTrace(failure);
-      const { focusRestored, focusRestoreReason } = execution;
-      execution = aggregateExecutions([...(execution.steps ?? []), failedStep]);
-      execution.stoppedAt = failure.index;
-      execution.error = failedStep.error;
-      execution.focusRestored = focusRestored;
-      execution.focusRestoreReason = focusRestoreReason;
-    }
-    const executedActions = actions.slice(0, execution.actionCount ?? actions.length);
-    try {
-      if (condition && !failure) {
-        const {
-          text: expectedText,
-          role: expectedRole,
-          value: expectedValue,
-          scopeExact,
-          gone,
-          timeoutMs,
-        } = condition;
-        const beforePresent = outlineConditionPresent(look.parsedOutline!, condition);
-        const desiredWasPreexisting = beforePresent !== gone;
-        const verification = await currentPlatformBackend.waitFor(
-          {
-            ...nativeWindowRequest(target),
-            lookId: look.parsedOutline!.lookId,
-            text: expectedText,
-            role: platformRole(look.parsedOutline!, expectedRole),
-            value: expectedValue,
-            scopeRef: scopeNode ? wireRefForNode(scopeNode) : undefined,
-            scopeExact,
-            gone,
-            timeoutMs,
-          },
-          { signal, timeoutMs: timeoutMs + 2_000 },
-        );
-        execution.verification = {
-          status: verification.found
-            ? desiredWasPreexisting
-              ? "preexisting"
-              : "verified"
-            : "failed",
-          text: expectedText,
-          role: expectedRole,
-          value: expectedValue,
-          gone: gone || undefined,
-          timeoutMs,
-        };
-        execution.outcome = outcomeAfterCheck(
-          execution.outcome ?? "unknown",
-          execution.verification.status,
-        );
-        if (!verification.found) {
-          execution.error = {
-            code: "postcondition_failed",
-            message: `The action was delivered but its postcondition was not satisfied within ${timeoutMs}ms.`,
-          };
-        }
-      } else {
-        await sleep(settleMsForExecution(execution), signal);
-      }
-      const capture = await captureCurrentTarget(signal, "auto", AUTO_IMAGE_MAX_DIMENSION, target);
-      const valueWriteOnly = (execution.steps ?? [execution]).some(
-        (step) => step.evidence?.valueWriteOnly === true,
-      );
-      if (!failure && !valueWriteOnly)
-        execution.outcome = outcomeAfterObservedValues(
-          execution.outcome ?? "unknown",
-          executedActions,
-          (ref) => nodeByRef(capture.outline, ref)?.value,
-        );
-      const unverified = unverifiedActions(execution, executedActions);
-      const unverifiedIndexes = new Set(unverified.map((entry) => entry.index));
-      for (const [index, action] of executedActions.entries()) {
-        state.currentNote = noteAfterAct(
-          state.currentNote ?? noteBefore,
-          unverifiedIndexes.has(index) ? undefined : action.ref,
-          capture.outline,
-          {
-            window: noteWindowForTarget(capture.target, capture.look),
-            rootDelta: execution.rootDelta,
-          },
-        );
-      }
-      markUnverifiedRegions(state.currentNote, capture.outline, unverified);
-      const plural = executedActions.length === 1 ? "" : "s";
-      const summary = failure
-        ? partialSummary(failure, actions, capture.capture.stateId, target)
-        : `Executed ${executedActions.length} checked UI action${plural} in ${target.appName} — ${target.windowTitle}. Returned state ${capture.capture.stateId}.`;
-      const result = await buildToolResult(
-        "act_ui",
-        `${summary}${unverifiedEffectText(unverified)}${extendedDeliveryText(execution)}${offSpaceActText(execution)}${failure ? "" : notSentText(executedActions.length, actions.length)}`,
-        capture,
-        execution,
-        signal,
-        state.currentImageMode,
-        baseView,
-      );
-      if (failure) result.details.status = "partial";
-      return result;
-    } catch (error) {
-      if (signal?.aborted) {
-        clearDesktopOperationState(state);
-        throw error;
-      }
-      return await terminalDesktopActionResult(
-        target,
-        baseView.stateId,
-        execution,
-        error,
-        condition,
-      );
-    }
-  });
+  const transaction: DesktopTransaction = {
+    state,
+    look,
+    baseView,
+    condition,
+    scopeNode,
+    headless,
+    prepared,
+    target,
+    noteBefore,
+    actions,
+    signal,
+    ctx,
+  };
+  return withWindowWriteLock(target, async () => commitDesktopTransaction(transaction));
 }
 
 export function partialSummary(

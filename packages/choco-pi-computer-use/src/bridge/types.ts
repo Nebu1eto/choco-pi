@@ -103,7 +103,7 @@ export interface ExecutionTrace {
   deliveryPolicy?: DeliveryPolicy;
   outcome?: ActOutcome;
   performed?: HelperActPerformed;
-  evidence?: JsonObject;
+  evidence?: HelperActResult["evidence"];
   error?: HelperActResult["error"];
   rootDelta?: HelperActResult["rootDelta"];
   steps?: ExecutionTrace[];

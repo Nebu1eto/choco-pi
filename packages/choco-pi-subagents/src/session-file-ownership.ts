@@ -47,7 +47,9 @@ function createRegistry(): OwnershipRegistry {
       owners.delete(file);
       const pending = listeners.get(file);
       listeners.delete(file);
-      pending?.forEach((listener) => listener());
+      pending?.forEach((listener) => {
+        listener();
+      });
     },
     owner: (file) => owners.get(file),
     onRelease(file, listener) {
@@ -68,12 +70,14 @@ function createRegistry(): OwnershipRegistry {
 }
 
 function registry(): OwnershipRegistry {
-  const existing: HostValue = Object.getOwnPropertyDescriptor(globalThis, OWNERS_SYMBOL)?.value;
+  const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, OWNERS_SYMBOL)?.value;
   if (isOwnershipRegistry(existing)) {
     return {
       version: 1,
       claim: (file, ownerToken) => existing.claim(file, ownerToken),
-      release: (file, ownerToken) => existing.release(file, ownerToken),
+      release: (file, ownerToken) => {
+        existing.release(file, ownerToken);
+      },
       owner: (file) => existing.owner(file),
       onRelease: (file, listener) => existing.onRelease(file, listener),
     };
@@ -121,7 +125,9 @@ export function waitForSessionFileRelease(
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
-    const onAbort = (): void => finish("aborted");
+    const onAbort = (): void => {
+      finish("aborted");
+    };
     function finish(outcome: SessionFileWaitOutcome): void {
       if (settled) return;
       settled = true;
@@ -130,8 +136,15 @@ export function waitForSessionFileRelease(
       signal?.removeEventListener("abort", onAbort);
       settleWith(outcome);
     }
-    unsubscribe = owners.onRelease(path, () => finish("released"));
+    unsubscribe = owners.onRelease(path, () => {
+      finish("released");
+    });
     signal?.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(() => finish("timeout"), Math.max(0, options.timeoutMs));
+    timer = setTimeout(
+      () => {
+        finish("timeout");
+      },
+      Math.max(0, options.timeoutMs),
+    );
   });
 }

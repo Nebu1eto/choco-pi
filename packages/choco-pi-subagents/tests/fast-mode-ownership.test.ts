@@ -5,6 +5,7 @@ import type { RunOptions } from "../src/agent-runner.ts";
 import { createNestedSubagentTools, type NestedAgentManager } from "../src/nested-tools.ts";
 import type { AgentRecord } from "../src/types.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 function record(id: string, parentAgentId?: string): AgentRecord {
   return {
@@ -39,7 +40,7 @@ test("nested fast-mode control reaches retained descendants but rejects siblings
     getScheduledActiveCount: () => 0,
     getMaxConcurrent: () => 4,
     abort: () => false,
-    resume: async () => undefined,
+    resume: () => promiseFrom(() => undefined),
     setFastMode(id, requested) {
       const target = records.get(id);
       if (!target) return undefined;
@@ -100,16 +101,17 @@ test("an accepted update mutates initialization before the first child request",
     runAgent(_ctx, _type, _prompt, options) {
       captured = options;
       return new Promise((resolve) => {
-        settle = () =>
+        settle = () => {
           resolve({
             responseText: "done",
             session: fixture.session,
             aborted: false,
             steered: false,
           });
+        };
       });
     },
-    resumeAgent: async () => ({ text: "unused" }),
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
   };
   const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
   try {

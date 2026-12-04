@@ -26,277 +26,417 @@ import {
   PUB_DEBUG,
   isDynamicRegistrationParams,
   parseWorkspaceEditPayload,
+  type DynamicRegistrationParams,
   type JsonObject,
+  type JsonValue,
   type MutableDynamicRegistration,
 } from "./schemas.ts";
 import type { LSPClientState, LSPDiagnostic } from "./types.ts";
+
+interface PublishDiagnosticsParams {
+  uri: string;
+  diagnostics?: LSPDiagnostic[];
+  version?: number;
+}
+
+interface PushPublication {
+  normalizedPath: string;
+  diagnostics: LSPDiagnostic[];
+  version: number | undefined;
+  receivedAt: number;
+  publicationIndex: number;
+  diagnosticCodes: string[];
+}
+
+type PushSettleSource = "first-push" | "quiet-window" | "publication";
+
+type DynamicRegistrationEntry = NonNullable<DynamicRegistrationParams["registrations"]>[number];
+
+type RegistrationOptions = NonNullable<DynamicRegistrationEntry["registerOptions"]>;
+
+interface ParsedRegistrationOptions {
+  commands: string[] | undefined;
+  identifier: string | undefined;
+  workspaceDiagnostics: boolean | undefined;
+}
+
+interface UnregistrationParams {
+  unregisterations?: Array<{ id: string }>;
+}
+
+interface ApplyEditParams {
+  edit?: { changes?: unknown; documentChanges?: unknown };
+}
+
+interface ApplyEditResult {
+  applied: boolean;
+  failureReason?: string;
+}
+
+interface ConfigurationParams {
+  items?: Array<{ section?: string }>;
+}
 
 export function setupIncomingHandlers(
   state: LSPClientState,
   initialization: JsonObject | undefined,
 ): void {
-  state.connection.onNotification(
+  const { connection } = state;
+  connection.onNotification(
     "textDocument/publishDiagnostics",
-    (params: { uri: string; diagnostics?: LSPDiagnostic[]; version?: number }) => {
-      const publishReceivedAt = Date.now();
-      const filePath = uriToPath(params.uri);
-      const normalizedPath = normalizeMapKey(filePath);
-      if (state.closedDocuments?.has(normalizedPath)) return;
-      const newDiags = normalizeLspDiagnostics(params.diagnostics || []);
-      const docVersion = params.version;
-      if (PUB_DEBUG) {
-        logExtension({
-          subsystem: "lsp-pub",
-          level: "debug",
-          message: `server=${state.serverId} pubVersion=${docVersion} docVersion=${state.documentVersions?.get(normalizedPath)} diags=${newDiags.length}`,
-        });
-      }
-      const strategy = getStrategy(state.serverId, state.launchVariant);
-      const isTypeScriptTelemetry = state.serverId === "typescript";
-      const publicationIndex = isTypeScriptTelemetry
-        ? (state.diagnosticPublicationCounts.get(normalizedPath) ?? 0) + 1
-        : 0;
-      if (isTypeScriptTelemetry) {
-        state.diagnosticPublicationCounts.set(normalizedPath, publicationIndex);
-      }
-      const diagnosticCodes = isTypeScriptTelemetry
-        ? [
-            ...new Set(
-              newDiags
-                .map((diagnostic) => diagnostic.code)
-                .filter((code): code is string | number => code !== undefined)
-                .map(String),
-            ),
-          ].slice(0, 8)
-        : [];
-      const logSequence = (
-        settledReturn: boolean,
-        settleSource: "first-push" | "quiet-window" | "publication",
-        durationMs: number,
-      ): void => {
-        if (state.serverId !== "typescript") return;
-        const elapsedSinceDidOpenMs = Math.max(
-          0,
-          Date.now() - (state.documentOpenedAt.get(normalizedPath) ?? Date.now()),
-        );
-        logLatency({
-          type: "phase",
-          phase: "lsp_typescript_diagnostic_sequence",
-          filePath: normalizedPath,
-          durationMs,
-          metadata: {
-            launchVariant: state.launchVariant ?? "unknown",
-            publicationIndex,
-            version: docVersion ?? "push-unversioned",
-            diagnosticCount: newDiags.length,
-            diagnosticCodes,
-            elapsedSinceDidOpenMs,
-            settledReturn,
-            settleSource,
-          },
-        });
-      };
-      const recordDocVersion = (): void => {
-        if (docVersion !== undefined) {
-          state.diagnosticDocVersions.set(normalizedPath, docVersion);
-        }
-        recordBinding();
-      };
-      const recordBinding = (): void => {
-        if (docVersion === undefined) {
-          state.diagnosticBindings.delete(normalizedPath);
-          return;
-        }
-        const sent = state.documentContentHashes.get(normalizedPath);
-        state.diagnosticBindings.set(normalizedPath, {
-          version: docVersion,
-          contentHash: sent && sent.version === docVersion ? sent.hash : undefined,
-        });
-      };
-
-      const isSupersededPush = (): boolean => {
-        if (docVersion === undefined) return false;
-        const currentVersion = state.documentVersions.get(normalizedPath);
-        return currentVersion !== undefined && docVersion < currentVersion;
-      };
-
-      if (strategy.seedFirstPush && !state.pushDiagnostics.has(normalizedPath)) {
-        if (isSupersededPush()) return;
-        state.pushDiagnostics.set(normalizedPath, newDiags);
-        state.pushDiagnosticTimestamps.set(normalizedPath, Date.now());
-        recordDocVersion();
-        bumpDiagnosticsVersion(state, normalizedPath);
-        state.diagnosticEmitter.emit("diagnostics", normalizedPath);
-        logSequence(true, "first-push", 0);
-        return;
-      }
-      logSequence(false, "publication", 0);
-
-      const existingTimer = state.pendingDiagnostics.get(normalizedPath);
-      if (existingTimer) clearTimeout(existingTimer);
-
-      const timer = setTimeout(() => {
-        state.pendingDiagnostics.delete(normalizedPath);
-        if (isSupersededPush()) return;
-        state.pushDiagnostics.set(normalizedPath, newDiags);
-        state.pushDiagnosticTimestamps.set(normalizedPath, Date.now());
-        recordDocVersion();
-        bumpDiagnosticsVersion(state, normalizedPath);
-        state.diagnosticEmitter.emit("diagnostics", normalizedPath);
-        logSequence(true, "quiet-window", Date.now() - publishReceivedAt);
-      }, strategy.debounceMs);
-
-      state.pendingDiagnostics.set(normalizedPath, timer);
+    (params: PublishDiagnosticsParams) => {
+      handlePublishDiagnostics(state, params);
     },
   );
-
-  state.connection.onRequest("workspace/workspaceFolders", () => [
+  connection.onRequest("workspace/workspaceFolders", () => [
     { name: "workspace", uri: pathToFileURL(state.root).href },
   ]);
-  state.connection.onRequest("client/registerCapability", async (rawParams) => {
+  connection.onRequest("client/registerCapability", (rawParams) => {
     if (!isDynamicRegistrationParams(rawParams)) return;
-    for (const reg of rawParams.registrations ?? []) {
-      const options = reg.registerOptions ?? undefined;
-      const commands = Array.isArray(options?.commands)
-        ? options.commands.filter((command): command is string => isRuntimeString(command))
-        : undefined;
-      const identifier = isRuntimeString(options?.identifier) ? options.identifier : undefined;
-      const workspaceDiagnostics = isBooleanValue(options?.workspaceDiagnostics)
-        ? options.workspaceDiagnostics
-        : undefined;
-      if (reg.id && reg.method) {
-        const registration: MutableDynamicRegistration = { method: reg.method };
-        if (identifier) registration.identifier = identifier;
-        if (workspaceDiagnostics !== undefined) {
-          registration.workspaceDiagnostics = workspaceDiagnostics;
-        }
-        if (commands) registration.commands = commands;
-        state.dynamicRegistrations.set(reg.id, registration);
-      }
-      if (reg.method === "workspace/executeCommand" && commands) {
-        for (const cmd of commands) state.advertisedCommands.add(cmd);
-      }
-    }
-    applyDynamicCapabilities(state);
+    registerCapabilities(state, rawParams);
   });
-  state.connection.onRequest(
-    "client/unregisterCapability",
-    async (params: { unregisterations?: Array<{ id: string }> }) => {
-      const retiredIdentifiers = new Set<string>();
-      for (const unreg of params?.unregisterations ?? []) {
-        if (!unreg.id) continue;
-        const registration = state.dynamicRegistrations.get(unreg.id);
-        state.dynamicRegistrations.delete(unreg.id);
-        if (registration?.method === "textDocument/diagnostic" && registration.identifier) {
-          retiredIdentifiers.add(registration.identifier);
-        }
-      }
-      const stillRegistered = new Set(
-        [...state.dynamicRegistrations.values()]
-          .filter((r) => r.method === "textDocument/diagnostic")
-          .map((r) => r.identifier),
-      );
-      for (const identifier of retiredIdentifiers) {
-        if (!stillRegistered.has(identifier)) {
-          retirePullSource(state, identifier);
-        }
-      }
-      applyDynamicCapabilities(state);
-    },
+  connection.onRequest("client/unregisterCapability", (params: UnregistrationParams) => {
+    unregisterCapabilities(state, params);
+  });
+  connection.onRequest("workspace/applyEdit", (params: ApplyEditParams) =>
+    applyServerEdit(state, params),
   );
-  state.connection.onRequest(
-    "workspace/applyEdit",
-    async (params: {
-      edit?: { changes?: unknown; documentChanges?: unknown };
-    }): Promise<{ applied: boolean; failureReason?: string }> => {
-      if (state.serverEditsAllowed <= 0 || !params?.edit) {
-        return { applied: false, failureReason: "edit not solicited" };
-      }
-      const edit = parseWorkspaceEditPayload(params.edit);
-      if (!edit) return { applied: false, failureReason: "malformed workspace edit" };
-      const context =
-        (state.activeMutationDepth ?? 0) === 1 ? state.activeMutationContext : undefined;
-      const telemetryContext: LspMutationContext = context ?? {
-        cwd: state.root,
-        correlationId: newLspMutationCorrelationId(),
-        tool: "lsp-workspace-applyEdit",
-        source: "lsp-edit",
-      };
-      try {
-        await applyWorkspaceEdit(edit, state.root, {
-          positionEncoding: state.positionEncoding,
-          documentVersions: state.documentVersions,
-          mutationContext: telemetryContext,
-        });
-        return { applied: true };
-      } catch (err) {
-        return {
-          applied: false,
-          failureReason: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+  connection.onRequest("workspace/configuration", (params: ConfigurationParams) =>
+    resolveConfigurationItems(initialization, params),
   );
-  state.connection.onRequest(
-    "workspace/configuration",
-    async (params: { items?: Array<{ section?: string }> }) => {
-      const items = params?.items ?? [];
-      return items.map((item) => resolveConfigurationSection(initialization, item?.section));
-    },
-  );
-  state.connection.onRequest("window/workDoneProgress/create", async () => {});
-  let refreshRepullRunning = false;
-  let refreshRepullRerunRequested = false;
-
-  const runRefreshRepullPool = async (): Promise<void> => {
-    do {
-      refreshRepullRerunRequested = false;
-      const toRepull =
-        state.workspaceDiagnosticsSupport.mode === "pull" ? [...state.openDocuments] : [];
-      if (toRepull.length > 0) {
-        try {
-          await mapWithConcurrency(toRepull, REFRESH_REPULL_CONCURRENCY, async (normalizedPath) => {
-            const uri = state.openDocumentUris?.get(normalizedPath);
-            const filePath = uri ? uriToPath(uri) : normalizedPath;
-            await clientRequestPullDiagnostics(state, filePath);
-          });
-        } catch (err) {
-          incrementDegradationCount({
-            kind: "lsp-pull-unconfirmed",
-            subject: state.serverId,
-            reason: `refresh re-pull threw: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        }
-      }
-    } while (refreshRepullRerunRequested);
-    refreshRepullRunning = false;
-  };
-
-  state.connection.onRequest("workspace/diagnostic/refresh", async () => {
-    state.workspacePullResultCache.clear();
-    clearAllWorkspaceDiagnosticsCaches();
-    clearWorkspaceDiagnosticsCache(state.root);
-    for (const normalizedPath of state.openDocuments) {
-      clearDiagnosticsForPath(state, normalizedPath);
-    }
-    if (state.workspaceDiagnosticsSupport.mode === "pull" && state.openDocuments.size > 0) {
-      if (refreshRepullRunning) {
-        refreshRepullRerunRequested = true;
-      } else {
-        refreshRepullRunning = true;
-        setImmediate(() => {
-          void runRefreshRepullPool();
-        });
-      }
-    }
+  connection.onRequest("window/workDoneProgress/create", async () => {});
+  const refreshRepull = new RefreshRepullQueue(state);
+  connection.onRequest("workspace/diagnostic/refresh", () => {
+    handleDiagnosticRefresh(state, refreshRepull);
     return null;
   });
 }
 
-function markExitedIfUnset(state: LSPClientState): void {
-  if (state.exitedAt === undefined) {
-    state.exitedAt = Date.now();
+function handlePublishDiagnostics(state: LSPClientState, params: PublishDiagnosticsParams): void {
+  const receivedAt = Date.now();
+  const normalizedPath = normalizeMapKey(uriToPath(params.uri));
+  if (state.closedDocuments?.has(normalizedPath)) return;
+  const diagnostics = normalizeLspDiagnostics(params.diagnostics ?? []);
+  const version = params.version;
+  logPublicationDebug(state, normalizedPath, version, diagnostics.length);
+  const strategy = getStrategy(state.serverId, state.launchVariant);
+  const publication: PushPublication = {
+    normalizedPath,
+    diagnostics,
+    version,
+    receivedAt,
+    ...countTypeScriptPublication(state, normalizedPath, diagnostics),
+  };
+  if (strategy.seedFirstPush && !state.pushDiagnostics.has(normalizedPath)) {
+    if (isSupersededPush(state, publication)) return;
+    commitPushDiagnostics(state, publication);
+    logDiagnosticSequence(state, publication, true, "first-push", 0);
+    return;
   }
+  logDiagnosticSequence(state, publication, false, "publication", 0);
+  schedulePushCommit(state, publication, strategy.debounceMs);
+}
+
+function logPublicationDebug(
+  state: LSPClientState,
+  normalizedPath: string,
+  version: number | undefined,
+  diagnosticCount: number,
+): void {
+  if (!PUB_DEBUG) return;
+  logExtension({
+    subsystem: "lsp-pub",
+    level: "debug",
+    message: `server=${state.serverId} pubVersion=${version} docVersion=${state.documentVersions?.get(normalizedPath)} diags=${diagnosticCount}`,
+  });
+}
+
+function countTypeScriptPublication(
+  state: LSPClientState,
+  normalizedPath: string,
+  diagnostics: LSPDiagnostic[],
+): Pick<PushPublication, "publicationIndex" | "diagnosticCodes"> {
+  if (state.serverId !== "typescript") return { publicationIndex: 0, diagnosticCodes: [] };
+  const publicationIndex = (state.diagnosticPublicationCounts.get(normalizedPath) ?? 0) + 1;
+  state.diagnosticPublicationCounts.set(normalizedPath, publicationIndex);
+  return { publicationIndex, diagnosticCodes: distinctDiagnosticCodes(diagnostics) };
+}
+
+function distinctDiagnosticCodes(diagnostics: LSPDiagnostic[]): string[] {
+  const codes = diagnostics
+    .map((diagnostic) => diagnostic.code)
+    .filter((code): code is string | number => code !== undefined)
+    .map(String);
+  return [...new Set(codes)].slice(0, 8);
+}
+
+function isSupersededPush(state: LSPClientState, publication: PushPublication): boolean {
+  if (publication.version === undefined) return false;
+  const currentVersion = state.documentVersions.get(publication.normalizedPath);
+  return currentVersion !== undefined && publication.version < currentVersion;
+}
+
+function schedulePushCommit(
+  state: LSPClientState,
+  publication: PushPublication,
+  debounceMs: number,
+): void {
+  const { normalizedPath } = publication;
+  const existingTimer = state.pendingDiagnostics.get(normalizedPath);
+  if (existingTimer) clearTimeout(existingTimer);
+  const timer = setTimeout(() => {
+    state.pendingDiagnostics.delete(normalizedPath);
+    if (isSupersededPush(state, publication)) return;
+    commitPushDiagnostics(state, publication);
+    logDiagnosticSequence(
+      state,
+      publication,
+      true,
+      "quiet-window",
+      Date.now() - publication.receivedAt,
+    );
+  }, debounceMs);
+  state.pendingDiagnostics.set(normalizedPath, timer);
+}
+
+function commitPushDiagnostics(state: LSPClientState, publication: PushPublication): void {
+  const { normalizedPath } = publication;
+  state.pushDiagnostics.set(normalizedPath, publication.diagnostics);
+  state.pushDiagnosticTimestamps.set(normalizedPath, Date.now());
+  recordPublishedVersion(state, publication);
+  bumpDiagnosticsVersion(state, normalizedPath);
+  state.diagnosticEmitter.emit("diagnostics", normalizedPath);
+}
+
+function recordPublishedVersion(state: LSPClientState, publication: PushPublication): void {
+  const { normalizedPath, version } = publication;
+  if (version === undefined) {
+    state.diagnosticBindings.delete(normalizedPath);
+    return;
+  }
+  state.diagnosticDocVersions.set(normalizedPath, version);
+  const sent = state.documentContentHashes.get(normalizedPath);
+  state.diagnosticBindings.set(normalizedPath, {
+    version,
+    contentHash: sent?.version === version ? sent.hash : undefined,
+  });
+}
+
+function logDiagnosticSequence(
+  state: LSPClientState,
+  publication: PushPublication,
+  settledReturn: boolean,
+  settleSource: PushSettleSource,
+  durationMs: number,
+): void {
+  if (state.serverId !== "typescript") return;
+  const { normalizedPath } = publication;
+  const elapsedSinceDidOpenMs = Math.max(
+    0,
+    Date.now() - (state.documentOpenedAt.get(normalizedPath) ?? Date.now()),
+  );
+  logLatency({
+    type: "phase",
+    phase: "lsp_typescript_diagnostic_sequence",
+    filePath: normalizedPath,
+    durationMs,
+    metadata: {
+      launchVariant: state.launchVariant ?? "unknown",
+      publicationIndex: publication.publicationIndex,
+      version: publication.version ?? "push-unversioned",
+      diagnosticCount: publication.diagnostics.length,
+      diagnosticCodes: publication.diagnosticCodes,
+      elapsedSinceDidOpenMs,
+      settledReturn,
+      settleSource,
+    },
+  });
+}
+
+function registerCapabilities(state: LSPClientState, params: DynamicRegistrationParams): void {
+  for (const registration of params.registrations ?? []) {
+    registerCapability(state, registration);
+  }
+  applyDynamicCapabilities(state);
+}
+
+function registerCapability(state: LSPClientState, registration: DynamicRegistrationEntry): void {
+  const options = parseRegistrationOptions(registration.registerOptions ?? undefined);
+  if (registration.id && registration.method) {
+    state.dynamicRegistrations.set(
+      registration.id,
+      buildDynamicRegistration(registration.method, options),
+    );
+  }
+  if (registration.method === "workspace/executeCommand" && options.commands) {
+    for (const command of options.commands) state.advertisedCommands.add(command);
+  }
+}
+
+function parseRegistrationOptions(
+  options: RegistrationOptions | undefined,
+): ParsedRegistrationOptions {
+  const commands = Array.isArray(options?.commands)
+    ? options.commands.filter((command): command is string => isRuntimeString(command))
+    : undefined;
+  const identifier = isRuntimeString(options?.identifier) ? options.identifier : undefined;
+  const workspaceDiagnostics = isBooleanValue(options?.workspaceDiagnostics)
+    ? options.workspaceDiagnostics
+    : undefined;
+  return { commands, identifier, workspaceDiagnostics };
+}
+
+function buildDynamicRegistration(
+  method: string,
+  options: ParsedRegistrationOptions,
+): MutableDynamicRegistration {
+  const registration: MutableDynamicRegistration = { method };
+  if (options.identifier) registration.identifier = options.identifier;
+  if (options.workspaceDiagnostics !== undefined) {
+    registration.workspaceDiagnostics = options.workspaceDiagnostics;
+  }
+  if (options.commands) registration.commands = options.commands;
+  return registration;
+}
+
+function unregisterCapabilities(state: LSPClientState, params: UnregistrationParams): void {
+  const retiredIdentifiers = removeRegistrations(state, params?.unregisterations ?? []);
+  const stillRegistered = new Set(
+    [...state.dynamicRegistrations.values()]
+      .filter((registration) => registration.method === "textDocument/diagnostic")
+      .map((registration) => registration.identifier),
+  );
+  for (const identifier of retiredIdentifiers) {
+    if (!stillRegistered.has(identifier)) retirePullSource(state, identifier);
+  }
+  applyDynamicCapabilities(state);
+}
+
+function removeRegistrations(
+  state: LSPClientState,
+  unregistrations: Array<{ id: string }>,
+): Set<string> {
+  const retiredIdentifiers = new Set<string>();
+  for (const unregistration of unregistrations) {
+    if (!unregistration.id) continue;
+    const registration = state.dynamicRegistrations.get(unregistration.id);
+    state.dynamicRegistrations.delete(unregistration.id);
+    if (registration?.method === "textDocument/diagnostic" && registration.identifier) {
+      retiredIdentifiers.add(registration.identifier);
+    }
+  }
+  return retiredIdentifiers;
+}
+
+async function applyServerEdit(
+  state: LSPClientState,
+  params: ApplyEditParams,
+): Promise<ApplyEditResult> {
+  if (state.serverEditsAllowed <= 0 || !params?.edit) {
+    return { applied: false, failureReason: "edit not solicited" };
+  }
+  const edit = parseWorkspaceEditPayload(params.edit);
+  if (!edit) return { applied: false, failureReason: "malformed workspace edit" };
+  try {
+    await applyWorkspaceEdit(edit, state.root, {
+      positionEncoding: state.positionEncoding,
+      documentVersions: state.documentVersions,
+      mutationContext: serverEditMutationContext(state),
+    });
+    return { applied: true };
+  } catch (err) {
+    return {
+      applied: false,
+      failureReason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function serverEditMutationContext(state: LSPClientState): LspMutationContext {
+  const context = (state.activeMutationDepth ?? 0) === 1 ? state.activeMutationContext : undefined;
+  return (
+    context ?? {
+      cwd: state.root,
+      correlationId: newLspMutationCorrelationId(),
+      tool: "lsp-workspace-applyEdit",
+      source: "lsp-edit",
+    }
+  );
+}
+
+function resolveConfigurationItems(
+  initialization: JsonObject | undefined,
+  params: ConfigurationParams,
+): Array<JsonValue | undefined> {
+  const items = params?.items ?? [];
+  return items.map((item) => resolveConfigurationSection(initialization, item?.section));
+}
+
+function handleDiagnosticRefresh(state: LSPClientState, refreshRepull: RefreshRepullQueue): void {
+  state.workspacePullResultCache.clear();
+  clearAllWorkspaceDiagnosticsCaches();
+  clearWorkspaceDiagnosticsCache(state.root);
+  for (const normalizedPath of state.openDocuments) {
+    clearDiagnosticsForPath(state, normalizedPath);
+  }
+  if (state.workspaceDiagnosticsSupport.mode === "pull" && state.openDocuments.size > 0) {
+    refreshRepull.request();
+  }
+}
+
+class RefreshRepullQueue {
+  private readonly state: LSPClientState;
+  private running = false;
+  private rerunRequested = false;
+
+  constructor(state: LSPClientState) {
+    this.state = state;
+  }
+
+  request(): void {
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
+    this.running = true;
+    setImmediate(() => {
+      void this.drain();
+    });
+  }
+
+  private async drain(): Promise<void> {
+    do {
+      this.rerunRequested = false;
+      await repullOpenDocuments(this.state);
+    } while (this.rerunRequested);
+    this.running = false;
+  }
+}
+
+async function repullOpenDocuments(state: LSPClientState): Promise<void> {
+  const toRepull =
+    state.workspaceDiagnosticsSupport.mode === "pull" ? [...state.openDocuments] : [];
+  if (toRepull.length === 0) return;
+  try {
+    await mapWithConcurrency(toRepull, REFRESH_REPULL_CONCURRENCY, async (normalizedPath) => {
+      const uri = state.openDocumentUris?.get(normalizedPath);
+      const filePath = uri ? uriToPath(uri) : normalizedPath;
+      await clientRequestPullDiagnostics(state, filePath);
+    });
+  } catch (err) {
+    incrementDegradationCount({
+      kind: "lsp-pull-unconfirmed",
+      subject: state.serverId,
+      reason: `refresh re-pull threw: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
+
+function markConnectionLost(state: LSPClientState): void {
+  state.isConnected = false;
+  state.isDestroyed = true;
+  state.exitedAt ??= Date.now();
+  disposeClientConnection(state);
 }
 
 export function setupConnectionLifecycle(
@@ -305,39 +445,29 @@ export function setupConnectionLifecycle(
 ): void {
   state.connection.onError(([error]: [Error, ...unknown[]]) => {
     state.lastError = error instanceof Error ? error : new Error(String(error));
-    state.isConnected = false;
-    state.isDestroyed = true;
-    markExitedIfUnset(state);
-    disposeClientConnection(state);
+    markConnectionLost(state);
   });
 
   state.connection.onClose(() => {
-    state.isConnected = false;
-    state.isDestroyed = true;
-    markExitedIfUnset(state);
-    disposeClientConnection(state);
+    markConnectionLost(state);
   });
 
   state.lspProcess.process.on("exit", (code, signal) => {
     const wasIntentional = state.shutdownRequested;
-    state.isConnected = false;
-    state.isDestroyed = true;
-    markExitedIfUnset(state);
-    disposeClientConnection(state);
-    if (!wasIntentional) {
-      logLatency({
-        type: "phase",
-        phase: "lsp_server_unexpected_exit",
-        filePath: state.root,
-        durationMs: 0,
-        metadata: {
-          serverId: state.serverId,
-          pid: state.lspProcess.pid,
-          exitCode: code ?? null,
-          exitSignal: signal ?? null,
-          stderrTail: recentStderr(20),
-        },
-      });
-    }
+    markConnectionLost(state);
+    if (wasIntentional) return;
+    logLatency({
+      type: "phase",
+      phase: "lsp_server_unexpected_exit",
+      filePath: state.root,
+      durationMs: 0,
+      metadata: {
+        serverId: state.serverId,
+        pid: state.lspProcess.pid,
+        exitCode: code ?? null,
+        exitSignal: signal ?? null,
+        stderrTail: recentStderr(20),
+      },
+    });
   });
 }

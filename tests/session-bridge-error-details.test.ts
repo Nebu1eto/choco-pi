@@ -10,7 +10,11 @@ import {
   installLiveSessionBridge,
   type LiveSessionBridgeDependencies,
 } from "../profile/extensions/session-bridge.ts";
-import { isObject, isString, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "../profile/extensions/lib/runtime-values.ts";
 import { createSessionSdkFixture } from "./helpers/session-sdk-fixture.ts";
 
 type ErrorRecord = { content: RuntimeValue; details: RuntimeValue };
@@ -28,7 +32,9 @@ async function runBridge(
   dependencies: LiveSessionBridgeDependencies,
   prepare: (mailbox: string) => Promise<void>,
 ): Promise<ErrorRecord[]> {
-  const factory: ExtensionFactory = (pi) => installLiveSessionBridge(pi, dependencies);
+  const factory: ExtensionFactory = (pi) => {
+    installLiveSessionBridge(pi, dependencies);
+  };
   const fixture = await createSessionSdkFixture(root, [factory]);
   try {
     await prepare(dependencies.mailboxPath(fixture.session.sessionId));
@@ -55,14 +61,20 @@ function dependenciesFor(
 ): LiveSessionBridgeDependencies {
   return {
     mailboxPath: (sessionId) => join(mailboxRoot, sessionId),
-    publishLiveState: async () => undefined,
-    removeOwnedLiveState: async () => undefined,
+    publishLiveState: () => Promise.resolve(undefined),
+    removeOwnedLiveState: () => Promise.resolve(undefined),
     watchMailbox:
       watch ??
       (async (_directory, signal) => {
-        await new Promise<void>((resolve) =>
-          signal.addEventListener("abort", () => resolve(), { once: true }),
-        );
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              resolve();
+            },
+            { once: true },
+          );
+        });
       }),
   };
 }
@@ -119,10 +131,10 @@ test("watcher failure reports a watch stage", async () => {
   try {
     const records = await runBridge(
       root,
-      dependenciesFor(root, join(root, "mail"), async () => {
-        throw new TypeError("watcher exploded");
-      }),
-      async () => undefined,
+      dependenciesFor(root, join(root, "mail"), () =>
+        Promise.reject(new TypeError("watcher exploded")),
+      ),
+      () => Promise.resolve(undefined),
     );
     const watch = records.find((record) => isStage(record.details, "watch"));
     assert.ok(watch);
@@ -133,9 +145,5 @@ test("watcher failure reports a watch stage", async () => {
 });
 
 function isStage(details: RuntimeValue, stage: string): boolean {
-  return isRecord(details) && details.stage === stage;
-}
-
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null;
+  return isRuntimeRecord(details) && details.stage === stage;
 }

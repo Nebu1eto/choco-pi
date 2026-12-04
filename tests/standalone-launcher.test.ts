@@ -33,6 +33,13 @@ import {
 import { findSystemBun, readRuntimePins } from "../scripts/standalone/provision.ts";
 
 const runFile = promisify(execFile);
+
+function launchFailureOf(
+  cause: unknown,
+): Error & { code?: number; stdout?: string; stderr?: string } {
+  assert.ok(cause instanceof Error);
+  return cause;
+}
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LAUNCHER = path.join(ROOT, "bin", "choco-pi");
 const NODE_DIR = path.dirname(process.execPath);
@@ -207,10 +214,7 @@ test("Pi dispatch refuses to start without a profile marker", async (t) => {
   const directory = await scratch(t);
   const result = await runFile(LAUNCHER, ["--mode", "rpc"], {
     env: { ...process.env, CHOCO_PI_HOME: path.join(directory, "home"), HOME: directory },
-  }).then(
-    () => null,
-    (error: Error & { code?: number; stderr?: string }) => error,
-  );
+  }).then(() => null, launchFailureOf);
   assert.ok(result !== null);
   assert.equal(result.code, 1);
   assert.match(String(result.stderr), /run choco-pi self setup/);
@@ -363,11 +367,14 @@ async function runLauncher(
 ): Promise<Outcome> {
   return runFile(launcher, args, { env: environment, timeout: 60_000 }).then(
     ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
-    (error: Error & { code?: number; stdout?: string; stderr?: string }) => ({
-      code: error.code ?? -1,
-      stdout: error.stdout ?? "",
-      stderr: error.stderr ?? "",
-    }),
+    (cause: unknown) => {
+      const error = launchFailureOf(cause);
+      return {
+        code: error.code ?? -1,
+        stdout: error.stdout ?? "",
+        stderr: error.stderr ?? "",
+      };
+    },
   );
 }
 

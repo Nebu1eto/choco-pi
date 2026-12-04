@@ -3,6 +3,7 @@ import {
   getSearchScope,
   registerSearchAdapter,
   SearchError,
+  type SearchAdapter,
   type SearchAdapterContext,
   type SearchAdapterResponse,
   type SearchErrorKind,
@@ -49,6 +50,10 @@ function coreErrorKind(kind: SearchTransportFailureKind): SearchErrorKind {
       return "stale-context";
     case "transient":
       return "transient";
+    default: {
+      const unhandled: never = kind;
+      return unhandled;
+    }
   }
 }
 
@@ -139,11 +144,20 @@ async function executeQueries(
   return combineLegacyResponses(responses);
 }
 
-export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">): void {
-  if (!pi.events) return;
-  const scope = getSearchScope(pi.events);
+function openAIAuthRequest(context: SearchAdapterContext): OpenAIAuthRequestSnapshot {
+  const authRequest: OpenAIAuthRequestSnapshot = {
+    signal: context.signal,
+    isCurrent: () => context.session.active && context.session.generation === context.generation,
+  };
+  if (context.targetModel !== undefined) authRequest.modelOverride = context.targetModel;
+  if (context.targetAuthProvider !== undefined) {
+    authRequest.providersOverride = [context.targetAuthProvider];
+  }
+  return authRequest;
+}
 
-  registerSearchAdapter(scope, {
+function openAISearchAdapter(): SearchAdapter {
+  return {
     id: "web-access.openai",
     family: "openai",
     transport: "responses-api",
@@ -159,16 +173,7 @@ export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">
     },
     async availability(context) {
       try {
-        const authRequest: OpenAIAuthRequestSnapshot = {
-          signal: context.signal,
-          isCurrent: () =>
-            context.session.active && context.session.generation === context.generation,
-        };
-        if (context.targetModel !== undefined) authRequest.modelOverride = context.targetModel;
-        if (context.targetAuthProvider !== undefined) {
-          authRequest.providersOverride = [context.targetAuthProvider];
-        }
-        const auth = await resolveOpenAIAuth(context.context, authRequest);
+        const auth = await resolveOpenAIAuth(context.context, openAIAuthRequest(context));
         if (!auth)
           return { status: "unavailable", reason: "OpenAI credentials are not configured" };
         openAIAuthByAttempt.set(context, auth);
@@ -192,9 +197,11 @@ export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">
         throw adapterError(cause, "openai", "web-access.openai");
       }
     },
-  });
+  };
+}
 
-  registerSearchAdapter(scope, {
+function exaSearchAdapter(): SearchAdapter {
+  return {
     id: "web-access.exa",
     family: "exa",
     transport: "exa-dynamic",
@@ -244,9 +251,11 @@ export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">
         throw adapterError(cause, "exa", "web-access.exa");
       }
     },
-  });
+  };
+}
 
-  registerSearchAdapter(scope, {
+function kagiSearchAdapter(): SearchAdapter {
+  return {
     id: "web-access.kagi",
     family: "kagi",
     transport: "kagi-api",
@@ -278,5 +287,13 @@ export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">
         throw adapterError(cause, "kagi", "web-access.kagi");
       }
     },
-  });
+  };
+}
+
+export function registerWebAccessSearchAdapters(pi: Pick<ExtensionAPI, "events">): void {
+  if (!pi.events) return;
+  const scope = getSearchScope(pi.events);
+  registerSearchAdapter(scope, openAISearchAdapter());
+  registerSearchAdapter(scope, exaSearchAdapter());
+  registerSearchAdapter(scope, kagiSearchAdapter());
 }

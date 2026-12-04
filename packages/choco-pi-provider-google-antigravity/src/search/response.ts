@@ -1,6 +1,7 @@
 import { arr, bool, compile, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import type { SearchResult } from "../../../choco-pi-web-search/index.ts";
+import { nonEmptyText } from "../text.ts";
 
 const WebChunkSchema = obj(
   { uri: opt(str()), title: opt(str()), domain: opt(str()), text: opt(str()) },
@@ -120,6 +121,91 @@ function annotate(answer: string, citations: readonly GroundingCitation[]): stri
   return annotated;
 }
 
+type GroundingCandidate = NonNullable<GroundingResponse["response"]["candidates"]>[number];
+type GroundingMetadata = NonNullable<GroundingCandidate["groundingMetadata"]>;
+type GroundingChunk = NonNullable<GroundingMetadata["groundingChunks"]>[number];
+type GroundingSupport = NonNullable<GroundingMetadata["groundingSupports"]>[number];
+
+interface GroundingSources {
+  results: SearchResult[];
+  numberByChunk: Map<number, number>;
+  snippets: string[][];
+}
+
+function candidateText(candidate: GroundingCandidate): string {
+  return (candidate.content?.parts ?? [])
+    .filter((part) => part.thought !== true && part.text)
+    .map((part) => part.text ?? "")
+    .join("")
+    .trim();
+}
+
+function chunkTitle(chunk: GroundingChunk, url: string): string {
+  return (
+    nonEmptyText(chunk.web?.title?.trim()) ?? nonEmptyText(chunk.web?.domain?.trim()) ?? hostOf(url)
+  );
+}
+
+function collectSources(chunks: readonly GroundingChunk[]): GroundingSources {
+  const sources: GroundingSources = { results: [], numberByChunk: new Map(), snippets: [] };
+  const numberByUrl = new Map<string, number>();
+  chunks.forEach((chunk, index) => {
+    const url = httpUrl(chunk.web?.uri);
+    if (!url) return;
+    let number = numberByUrl.get(url);
+    if (number === undefined) {
+      sources.results.push({ title: chunkTitle(chunk, url), url, snippet: "" });
+      number = sources.results.length;
+      numberByUrl.set(url, number);
+      sources.snippets.push(chunk.web?.text ? [chunk.web.text] : []);
+    }
+    sources.numberByChunk.set(index, number);
+  });
+  return sources;
+}
+
+function supportSourceNumbers(
+  support: GroundingSupport,
+  numberByChunk: ReadonlyMap<number, number>,
+): number[] {
+  const numbers: number[] = [];
+  for (const index of support.groundingChunkIndices ?? []) {
+    const number = numberByChunk.get(index);
+    if (number !== undefined && !numbers.includes(number)) numbers.push(number);
+  }
+  return numbers;
+}
+
+function collectCitations(
+  supports: readonly GroundingSupport[],
+  sources: GroundingSources,
+): GroundingCitation[] {
+  const citations: GroundingCitation[] = [];
+  for (const support of supports) {
+    const segment = support.segment?.text?.trim();
+    if (!segment) continue;
+    const numbers = supportSourceNumbers(support, sources.numberByChunk);
+    if (numbers.length === 0) continue;
+    citations.push({ text: segment, sources: numbers });
+    for (const number of numbers) {
+      const bucket = sources.snippets[number - 1];
+      if (bucket && !bucket.includes(segment)) bucket.push(segment);
+    }
+  }
+  return citations;
+}
+
+function answerWithSources(
+  text: string,
+  citations: readonly GroundingCitation[],
+  results: readonly SearchResult[],
+): string {
+  const answer = annotate(text, citations);
+  if (results.length === 0) return answer;
+  const sources = results.map((result, index) => `[${index + 1}] ${result.title}: ${result.url}`);
+  return `${answer}\n\nSources:\n${sources.join("\n")}`.trim();
+}
+
 export function normalizeGrounding(
   value: GroundingResponse,
 ): NormalizedGrounding | GroundingFailure {
@@ -128,61 +214,19 @@ export function normalizeGrounding(
     const reason = value.response.promptFeedback?.blockReason;
     return reason ? { kind: "blocked", reason } : { kind: "empty", finishReason: undefined };
   }
-  const text = (candidate.content?.parts ?? [])
-    .filter((part) => part.thought !== true && part.text)
-    .map((part) => part.text ?? "")
-    .join("")
-    .trim();
+  const text = candidateText(candidate);
   const metadata = candidate.groundingMetadata;
-
-  const results: SearchResult[] = [];
-  const numberByChunk = new Map<number, number>();
-  const numberByUrl = new Map<string, number>();
-  const snippets: string[][] = [];
-  (metadata?.groundingChunks ?? []).forEach((chunk, index) => {
-    const url = httpUrl(chunk.web?.uri);
-    if (!url) return;
-    let number = numberByUrl.get(url);
-    if (number === undefined) {
-      const title = chunk.web?.title?.trim() || chunk.web?.domain?.trim() || hostOf(url);
-      results.push({ title, url, snippet: "" });
-      number = results.length;
-      numberByUrl.set(url, number);
-      snippets.push(chunk.web?.text ? [chunk.web.text] : []);
-    }
-    numberByChunk.set(index, number);
-  });
-
-  const citations: GroundingCitation[] = [];
-  for (const support of metadata?.groundingSupports ?? []) {
-    const segment = support.segment?.text?.trim();
-    if (!segment) continue;
-    const sources: number[] = [];
-    for (const index of support.groundingChunkIndices ?? []) {
-      const number = numberByChunk.get(index);
-      if (number !== undefined && !sources.includes(number)) sources.push(number);
-    }
-    if (sources.length === 0) continue;
-    citations.push({ text: segment, sources });
-    for (const number of sources) {
-      const bucket = snippets[number - 1];
-      if (bucket && !bucket.includes(segment)) bucket.push(segment);
-    }
-  }
+  const sources = collectSources(metadata?.groundingChunks ?? []);
+  const citations = collectCitations(metadata?.groundingSupports ?? [], sources);
+  const { results } = sources;
   results.forEach((result, index) => {
-    result.snippet = clip((snippets[index] ?? []).join(" "));
+    result.snippet = clip((sources.snippets[index] ?? []).join(" "));
   });
-
   if (!text && results.length === 0) {
     return { kind: "empty", finishReason: candidate.finishReason };
   }
-  let answer = annotate(text, citations);
-  if (results.length > 0) {
-    const sources = results.map((result, index) => `[${index + 1}] ${result.title}: ${result.url}`);
-    answer = `${answer}\n\nSources:\n${sources.join("\n")}`.trim();
-  }
   return {
-    answer,
+    answer: answerWithSources(text, citations, results),
     results,
     citations,
     webSearchQueries: [...(metadata?.webSearchQueries ?? [])],

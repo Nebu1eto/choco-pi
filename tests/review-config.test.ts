@@ -38,7 +38,7 @@ test("the project config wins over the agent-directory config", async (t) => {
     cwd: box.cwd,
     agentDir: box.agentDir,
     env: {},
-    isEditorAvailable: async () => true,
+    isEditorAvailable: () => Promise.resolve(true),
   });
   assert.equal(config.highlight.maxDiffLines, 111);
   assert.equal(config.highlight.enabled, true);
@@ -52,7 +52,7 @@ test("the agent-directory config is used when the project has none", async (t) =
     cwd: box.cwd,
     agentDir: box.agentDir,
     env: {},
-    isEditorAvailable: async () => true,
+    isEditorAvailable: () => Promise.resolve(true),
   });
   assert.equal(config.highlight.maxFileBytes, 4096);
 });
@@ -64,7 +64,7 @@ test("missing config files fall back to the built-in defaults when Zed is availa
     cwd: box.cwd,
     agentDir: box.agentDir,
     env: {},
-    isEditorAvailable: async () => true,
+    isEditorAvailable: () => Promise.resolve(true),
   });
   assert.deepEqual(config, {
     editor: { command: ["zed", "--wait", "{path}:{line}"], mode: "gui" },
@@ -125,37 +125,38 @@ test("a configured editor command wins over Zed and VISUAL/EDITOR", async (t) =>
     cwd: box.cwd,
     agentDir: box.agentDir,
     env: { VISUAL: "vim", EDITOR: "nano" },
-    isEditorAvailable: async () => true,
+    isEditorAvailable: () => Promise.resolve(true),
   });
   assert.deepEqual(config.editor, { command: ["code", "-w", "{path}:{line}"], mode: "gui" });
 });
 
 test("Zed wins over a set EDITOR when the zed executable is available", async () => {
-  const editor = await resolveEditor(
-    undefined,
-    { EDITOR: "nvim" },
-    async (command) => command === "zed",
+  const editor = await resolveEditor(undefined, { EDITOR: "nvim" }, (command) =>
+    Promise.resolve(command === "zed"),
   );
   assert.deepEqual(editor, DEFAULT_EDITOR);
 });
 
 test("VISUAL and EDITOR resolve to a terminal editor when Zed is absent", async () => {
   assert.deepEqual(
-    await resolveEditor(undefined, { VISUAL: "hx", EDITOR: "nano" }, async () => false),
+    await resolveEditor(undefined, { VISUAL: "hx", EDITOR: "nano" }, () => Promise.resolve(false)),
     {
       command: ["hx", "{path}"],
       mode: "terminal",
     },
   );
-  assert.deepEqual(await resolveEditor(undefined, { EDITOR: "emacs -nw" }, async () => false), {
-    command: ["emacs", "-nw", "{path}"],
-    mode: "terminal",
-  });
+  assert.deepEqual(
+    await resolveEditor(undefined, { EDITOR: "emacs -nw" }, () => Promise.resolve(false)),
+    {
+      command: ["emacs", "-nw", "{path}"],
+      mode: "terminal",
+    },
+  );
 });
 
 test("a blank VISUAL falls through to EDITOR when Zed is absent", async () => {
   assert.deepEqual(
-    await resolveEditor(undefined, { VISUAL: "   ", EDITOR: "vi" }, async () => false),
+    await resolveEditor(undefined, { VISUAL: "   ", EDITOR: "vi" }, () => Promise.resolve(false)),
     {
       command: ["vi", "{path}"],
       mode: "terminal",
@@ -164,7 +165,10 @@ test("a blank VISUAL falls through to EDITOR when Zed is absent", async () => {
 });
 
 test("no editor anywhere falls back to the Zed default so the view still opens", async () => {
-  assert.deepEqual(await resolveEditor(undefined, {}, async () => false), DEFAULT_EDITOR);
+  assert.deepEqual(
+    await resolveEditor(undefined, {}, () => Promise.resolve(false)),
+    DEFAULT_EDITOR,
+  );
 });
 
 test("loadReviewConfig falls back to the Zed default when no editor is found", async (t) => {
@@ -174,7 +178,7 @@ test("loadReviewConfig falls back to the Zed default when no editor is found", a
     cwd: box.cwd,
     agentDir: box.agentDir,
     env: {},
-    isEditorAvailable: async () => false,
+    isEditorAvailable: () => Promise.resolve(false),
   });
   assert.deepEqual(config.editor, DEFAULT_EDITOR);
 });

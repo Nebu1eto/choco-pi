@@ -1,5 +1,6 @@
 import type { RuntimeValue } from "../tools/runtime-values.ts";
-import { isRuntimeFunction } from "../tools/runtime-values.ts";
+import { isRuntimeFunction, isRuntimeString } from "../tools/runtime-values.ts";
+import { readObjectProperty, type LspBoundaryValue } from "../clients/runtime-guards.ts";
 import { logExtension } from "../clients/extension-log.ts";
 import {
   type ExtensionRunMode,
@@ -22,6 +23,17 @@ import { dbg } from "./shared.ts";
 export type LspStatusTheme = {
   fg: (color: "accent" | "success" | "error" | "warning" | "dim", text: string) => string;
 };
+
+function hostStatusTheme(hostTheme: LspBoundaryValue): LspStatusTheme {
+  return {
+    fg: (color, text) => {
+      const fg = readObjectProperty(hostTheme, "fg");
+      if (!isRuntimeFunction(fg)) throw new TypeError("host theme.fg is not a function");
+      const styled = fg.call(hostTheme, color, text);
+      return isRuntimeString(styled) ? styled : text;
+    },
+  };
+}
 
 export interface LspStatusUpdaters {
   updateLspStatus: (
@@ -60,36 +72,30 @@ export function createLspStatusUpdaters(
         parts.length > 0 ? parts.join(" · ") : theme.fg("dim", "LSP Inactive"),
       );
     } catch (err) {
-      dbg(`lsp status update skipped: ${err}`);
+      dbg(`lsp status update skipped: ${String(err)}`);
     }
   }
 
   function captureLspStatusRepaint(ctx: RuntimeValue): (() => void) | undefined {
-    let ui:
-      | {
-          setStatus?: (id: string, text: string | undefined) => void;
-          theme?: LspStatusTheme;
-        }
-      | undefined;
+    let ui: LspBoundaryValue;
     try {
-      // SAFETY: Pi command contexts define ui with these optional status and theme members.
-      ui = (
-        ctx as {
-          ui?: {
-            setStatus?: (id: string, text: string | undefined) => void;
-            theme?: LspStatusTheme;
-          };
-        }
-      ).ui;
+      ui = readObjectProperty(ctx, "ui");
     } catch (err) {
-      dbg(`lsp status repaint capture skipped: ${err}`);
+      dbg(`lsp status repaint capture skipped: ${String(err)}`);
       return undefined;
     }
-    if (!ui || !isRuntimeFunction(ui.setStatus) || !ui.theme) {
+    const hostSetStatus = readObjectProperty(ui, "setStatus");
+    const hostTheme = readObjectProperty(ui, "theme");
+    if (!ui || !isRuntimeFunction(hostSetStatus) || !hostTheme) {
       return undefined;
     }
-    const { setStatus, theme } = ui;
-    return () => updateLspStatus(setStatus, theme);
+    const theme = hostStatusTheme(hostTheme);
+    const setStatus = (id: string, text: string | undefined): void => {
+      hostSetStatus(id, text);
+    };
+    return () => {
+      updateLspStatus(setStatus, theme);
+    };
   }
   return { updateLspStatus, captureLspStatusRepaint };
 }
@@ -138,7 +144,9 @@ export function createLensWidgetMount(
     setWidget(
       "choco-pi-lsp",
       (tui: LensWidgetTui, theme: LensWidgetTheme) => {
-        activationState.renderInvalidator = () => tui.requestRender();
+        activationState.renderInvalidator = () => {
+          tui.requestRender();
+        };
         setRenderCallback(() => {
           scheduleStaleReconcile();
           hostPorts.render.invalidate();

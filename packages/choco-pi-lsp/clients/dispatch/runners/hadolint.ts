@@ -30,7 +30,7 @@ const isHadolintOutput = compile(HadolintOutputSchema).check;
 
 function parseHadolintOutput(raw: string, filePath: string): Diagnostic[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isHadolintOutput(parsed)) return [];
 
     return parsed.map((item) => {

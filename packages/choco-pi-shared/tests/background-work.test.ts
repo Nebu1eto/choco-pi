@@ -10,12 +10,12 @@ import {
   readBackgroundWork,
   registerBackgroundWorkParticipant,
 } from "../src/background-work.ts";
-import { reinterpretHostValue, type RuntimeValue } from "../src/runtime-values.ts";
+import { isRuntimeMap, type RuntimeValue } from "../src/runtime-values.ts";
 
 const execFileAsync = promisify(execFile);
 
 function slotValue(): RuntimeValue {
-  const value: RuntimeValue = Object.getOwnPropertyDescriptor(
+  const value: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     BACKGROUND_WORK_REGISTRY_KEY,
   )?.value;
@@ -27,6 +27,27 @@ function participant(
   byRoot: Record<string, readonly BackgroundWorkItem[]>,
 ): BackgroundWorkParticipant {
   return { name, outstanding: (rootSessionId) => byRoot[rootSessionId] ?? [] };
+}
+
+function sharedRegistry(): Map<RuntimeValue, RuntimeValue> {
+  const existing = slotValue();
+  if (isRuntimeMap(existing)) return existing;
+  const registry = new Map<RuntimeValue, RuntimeValue>();
+  Object.defineProperty(globalThis, BACKGROUND_WORK_REGISTRY_KEY, {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: registry,
+  });
+  return registry;
+}
+
+function registerForeignParticipant(name: string, outstanding: () => RuntimeValue): () => void {
+  const registry = sharedRegistry();
+  registry.set(name, { name, outstanding });
+  return () => {
+    registry.delete(name);
+  };
 }
 
 afterEach(() => {
@@ -125,7 +146,7 @@ test("never clobbers a foreign slot value", () => {
 });
 
 test("ignores throwing participants and malformed items", () => {
-  const malformed = reinterpretHostValue<readonly BackgroundWorkItem[]>([
+  const malformed: RuntimeValue[] = [
     { kind: "shell", id: "good", label: "ok", startedAt: 7 },
     { kind: "shell", id: "", label: "empty id", startedAt: 1 },
     { kind: "unknown", id: "bad-kind", label: "", startedAt: 1 },
@@ -134,21 +155,15 @@ test("ignores throwing participants and malformed items", () => {
     { kind: "shell", id: "no-label", startedAt: 1 },
     null,
     "text",
-  ]);
+  ];
   const disposeThrowing = registerBackgroundWorkParticipant({
     name: "throwing",
     outstanding: () => {
       throw new Error("boom");
     },
   });
-  const disposeNonArray = registerBackgroundWorkParticipant({
-    name: "non-array",
-    outstanding: () => reinterpretHostValue<readonly BackgroundWorkItem[]>({ length: 1 }),
-  });
-  const disposeMalformed = registerBackgroundWorkParticipant({
-    name: "malformed",
-    outstanding: () => malformed,
-  });
+  const disposeNonArray = registerForeignParticipant("non-array", () => ({ length: 1 }));
+  const disposeMalformed = registerForeignParticipant("malformed", () => malformed);
   const snapshot = readBackgroundWork("a");
   assert.deepEqual(snapshot.items, [{ kind: "shell", id: "good", label: "ok", startedAt: 7 }]);
   assert.equal(snapshot.total, 1);
@@ -201,14 +216,14 @@ test("never redefines a configurable accessor or an undefined data slot", () => 
     participant("p", { a: [{ kind: "shell", id: "x", label: "", startedAt: 1 }] }),
   );
   assert.equal(
-    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get,
-    getter,
+    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get === getter,
+    true,
   );
   assert.equal(readBackgroundWork("a").total, 0);
   dispose();
   assert.equal(
-    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get,
-    getter,
+    Object.getOwnPropertyDescriptor(globalThis, BACKGROUND_WORK_REGISTRY_KEY)?.get === getter,
+    true,
   );
   assert.equal(hidden.size, 1);
 

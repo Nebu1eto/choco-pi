@@ -170,21 +170,33 @@ function resolveExtensionStatuses(
 }
 
 // SAFETY: the config parser has validated the value or constructed it from the named canonical key set.
-const FOOTER_SEGMENT_KEYS = Object.keys(defaultFooterSegments) as Array<keyof FooterSegmentsConfig>;
-
 function resolveFooterSegments(
   canonical: BoundaryValue,
   legacy: BoundaryValue,
 ): FooterSegmentsConfig {
   const canonicalRecord = recordValue(canonical);
   const legacyRecord = recordValue(legacy);
-  // SAFETY: the source keys and values are filtered against the asserted domain immediately before conversion.
-  return Object.fromEntries(
-    FOOTER_SEGMENT_KEYS.map((key) => [
-      key,
-      parseBoolean(resolvedValue(canonicalRecord, key, legacyRecord), defaultFooterSegments[key]),
-    ]),
-  ) as FooterSegmentsConfig;
+  const segment = (key: keyof FooterSegmentsConfig): boolean =>
+    parseBoolean(resolvedValue(canonicalRecord, key, legacyRecord), defaultFooterSegments[key]);
+  return {
+    cwd: segment("cwd"),
+    sessionName: segment("sessionName"),
+    gitBranch: segment("gitBranch"),
+    gitStatus: segment("gitStatus"),
+    gitCounts: segment("gitCounts"),
+    gitCommit: segment("gitCommit"),
+    gitMetrics: segment("gitMetrics"),
+    runtime: segment("runtime"),
+    modelInfo: segment("modelInfo"),
+    context: segment("context"),
+    tokens: segment("tokens"),
+    cost: segment("cost"),
+    sessionDuration: segment("sessionDuration"),
+    username: segment("username"),
+    time: segment("time"),
+    os: segment("os"),
+    packageVersion: segment("packageVersion"),
+  };
 }
 
 function legacyCopyFriendly(record: ConfigRecord): boolean {
@@ -273,229 +285,282 @@ function resolveWorkingLineMessages(messages: ConfigRecord): WorkingLineMessages
   return { custom, values: hasOwn(messages, "values") ? legacyValues : preset() };
 }
 
-export function resolveComponents(config: ConfigRecord): ComponentsConfig {
-  const components = recordValue(config.components);
-  const editor = recordValue(components.editor);
-  const editorStyles = recordValue(editor.styles);
+type ResolveSources = {
+  config: ConfigRecord;
+  components: ConfigRecord;
+  features: ConfigRecord;
+  colorSources: ConfigRecord;
+};
+
+function oneOf<Choice extends string>(
+  value: BoundaryValue,
+  choices: readonly Choice[],
+  fallback: Choice,
+): Choice {
+  return choices.find((choice) => choice === value) ?? fallback;
+}
+
+function firstOwn(records: readonly ConfigRecord[], key: string, fallback: BoundaryValue) {
+  const owner = records.find((record) => hasOwn(record, key));
+  return owner ? owner[key] : fallback;
+}
+
+function resolveEditorMetadataFormats(editorStyles: ConfigRecord, config: ConfigRecord) {
   const opencode = recordValue(editorStyles.opencode);
   const polished = recordValue(editorStyles.polished);
-  const opencodeCopyFriendly = recordValue(editorStyles["opencode-copy-friendly"]);
-  const polishedCopyFriendly = recordValue(editorStyles["polished-copy-friendly"]);
-  const minimalist = recordValue(editorStyles.minimalist);
-  const userMessages = recordValue(components.userMessages);
-  const userMessageStyles = recordValue(userMessages.styles);
-  const framed = recordValue(userMessageStyles.framed);
-  const workingLine = recordValue(components.workingLine);
-  const workingLineMessages = recordValue(workingLine.messages);
-  const workingLineSegments = recordValue(workingLine.segments);
-  const selectorBorders = recordValue(components.selectorBorders);
-  const footer = recordValue(components.footer);
-  const footerStyles = recordValue(footer.styles);
-  const starship = recordValue(footerStyles.starship);
-  const features = recordValue(config.features);
-  const colorSources = recordValue(config.colorSources);
+  const metadataFormat = hasOwn(opencode, "metadataFormat")
+    ? opencode.metadataFormat
+    : resolvedValue(polished, "metadataFormat", config, "editorMetadataFormat");
+  const lowRailMetadataFormat = firstOwn(
+    [
+      recordValue(editorStyles["opencode-copy-friendly"]),
+      recordValue(editorStyles["polished-copy-friendly"]),
+    ],
+    "metadataFormat",
+    metadataFormat,
+  );
+  return {
+    opencode: parseNonEmptyString(metadataFormat, DEFAULT_EDITOR_METADATA_FORMAT),
+    copyFriendly: parseNonEmptyString(lowRailMetadataFormat, DEFAULT_EDITOR_METADATA_FORMAT),
+  };
+}
 
-  const minimalistThresholds = resolveContextThresholds(
-    minimalist.contextThresholds,
-    config.contextThresholds,
-    defaultMinimalistStyle.contextThresholds,
-  );
-  const footerThresholds = resolveContextThresholds(
-    starship.contextThresholds,
-    config.contextThresholds,
-    defaultStarshipStyle.contextThresholds,
-  );
-  const compactFormat = resolvedValue(starship, "compactFormat", config, "compactFooterFormat");
+function resolveMinimalistStyle(
+  minimalist: ConfigRecord,
+  config: ConfigRecord,
+): ComponentsConfig["editor"]["styles"]["minimalist"] {
+  return {
+    pathDisplay: oneOf(
+      minimalist.pathDisplay,
+      ["compact", "project", "full"],
+      defaultMinimalistStyle.pathDisplay,
+    ),
+    contextFormat: oneOf(
+      minimalist.contextFormat,
+      ["percent", "percent-total"],
+      defaultMinimalistStyle.contextFormat,
+    ),
+    contextGauge: parseBoolean(minimalist.contextGauge, defaultMinimalistStyle.contextGauge),
+    showSessionName: parseBoolean(
+      minimalist.showSessionName,
+      defaultMinimalistStyle.showSessionName,
+    ),
+    showTimer: parseBoolean(minimalist.showTimer, defaultMinimalistStyle.showTimer),
+    showCost: parseBoolean(minimalist.showCost, defaultMinimalistStyle.showCost),
+    showGit: parseBoolean(minimalist.showGit, defaultMinimalistStyle.showGit),
+    contextThresholds: resolveContextThresholds(
+      minimalist.contextThresholds,
+      config.contextThresholds,
+      defaultMinimalistStyle.contextThresholds,
+    ),
+  };
+}
+
+function resolveEditorComponent({
+  config,
+  components,
+  features,
+  colorSources,
+}: ResolveSources): ComponentsConfig["editor"] {
+  const editor = recordValue(components.editor);
+  const editorStyles = recordValue(editor.styles);
+  const metadataFormats = resolveEditorMetadataFormats(editorStyles, config);
+  const defaults = defaultComponents.editor;
+  return {
+    enabled: parseBoolean(resolvedValue(editor, "enabled", features, "editor"), defaults.enabled),
+    style: resolveEditorStyle(editor, recordValue(editorStyles.polished), features),
+    colorSource: parseColorSource(
+      resolvedValue(editor, "colorSource", colorSources, "editor"),
+      defaults.colorSource,
+    ),
+    borderColorMode: parseEditorBorderColorMode(
+      resolvedValue(editor, "borderColorMode", config, "editorBorderColorMode"),
+    ),
+    modelLabel: parseEditorModelLabel(
+      resolvedValue(editor, "modelLabel", config, "editorModelLabel"),
+      defaults.modelLabel,
+    ),
+    viewportIndicators: parseBoolean(
+      resolvedValue(editor, "viewportIndicators", features, "viewportIndicators"),
+      defaults.viewportIndicators,
+    ),
+    paddingRows: isPaddingRows(editor.paddingRows) ? editor.paddingRows : defaults.paddingRows,
+    styles: {
+      opencode: { metadataFormat: metadataFormats.opencode },
+      "opencode-copy-friendly": { metadataFormat: metadataFormats.copyFriendly },
+      minimalist: resolveMinimalistStyle(recordValue(editorStyles.minimalist), config),
+    },
+  };
+}
+
+function resolveUserMessagesComponent({
+  components,
+  features,
+  colorSources,
+}: ResolveSources): ComponentsConfig["userMessages"] {
+  const userMessages = recordValue(components.userMessages);
+  const framed = recordValue(recordValue(userMessages.styles).framed);
+  const selection = resolveUserMessagesSelection(userMessages, framed, features);
+  const defaults = defaultComponents.userMessages;
+  return {
+    enabled: selection.enabled,
+    style: selection.style,
+    colorSource: parseColorSource(
+      resolvedValue(userMessages, "colorSource", colorSources, "userMessages"),
+      defaults.colorSource,
+    ),
+    paddingRows: isPaddingRows(userMessages.paddingRows)
+      ? userMessages.paddingRows
+      : defaults.paddingRows,
+    styles: { framed: {}, "framed-copy-friendly": {}, compact: {}, labeled: {} },
+  };
+}
+
+function resolveWorkingLineSegments(
+  segments: ConfigRecord,
+): ComponentsConfig["workingLine"]["segments"] {
+  const defaults = defaultComponents.workingLine.segments;
+  return {
+    tool: parseBoolean(segments.tool, defaults.tool),
+    elapsed: parseBoolean(segments.elapsed, defaults.elapsed),
+    thought: parseBoolean(segments.thought, defaults.thought),
+    tokens: parseBoolean(segments.tokens, defaults.tokens),
+  };
+}
+
+function resolveWorkingLineComponent({
+  components,
+}: ResolveSources): ComponentsConfig["workingLine"] {
+  const workingLine = recordValue(components.workingLine);
+  const defaults = defaultComponents.workingLine;
   const spinnerIntervalMs = resolvedValue(
     workingLine,
     "spinnerIntervalMs",
     workingLine,
     "intervalMs",
   );
-  const starshipFormat = resolvedValue(starship, "format", config, "footerFormat");
-  const metadataFormat = hasOwn(opencode, "metadataFormat")
-    ? opencode.metadataFormat
-    : resolvedValue(polished, "metadataFormat", config, "editorMetadataFormat");
-  const lowRailMetadataFormat = hasOwn(opencodeCopyFriendly, "metadataFormat")
-    ? opencodeCopyFriendly.metadataFormat
-    : hasOwn(polishedCopyFriendly, "metadataFormat")
-      ? polishedCopyFriendly.metadataFormat
-      : metadataFormat;
-  const userMessagesSelection = resolveUserMessagesSelection(userMessages, framed, features);
-
   return {
-    editor: {
-      enabled: parseBoolean(
-        resolvedValue(editor, "enabled", features, "editor"),
-        defaultComponents.editor.enabled,
-      ),
-      style: resolveEditorStyle(editor, polished, features),
-      colorSource: parseColorSource(
-        resolvedValue(editor, "colorSource", colorSources, "editor"),
-        defaultComponents.editor.colorSource,
-      ),
-      borderColorMode: parseEditorBorderColorMode(
-        resolvedValue(editor, "borderColorMode", config, "editorBorderColorMode"),
-      ),
-      modelLabel: parseEditorModelLabel(
-        resolvedValue(editor, "modelLabel", config, "editorModelLabel"),
-        defaultComponents.editor.modelLabel,
-      ),
-      viewportIndicators: parseBoolean(
-        resolvedValue(editor, "viewportIndicators", features, "viewportIndicators"),
-        defaultComponents.editor.viewportIndicators,
-      ),
-      paddingRows: isPaddingRows(editor.paddingRows)
-        ? editor.paddingRows
-        : defaultComponents.editor.paddingRows,
-      styles: {
-        opencode: {
-          metadataFormat: parseNonEmptyString(metadataFormat, DEFAULT_EDITOR_METADATA_FORMAT),
-        },
-        "opencode-copy-friendly": {
-          metadataFormat: parseNonEmptyString(
-            lowRailMetadataFormat,
-            DEFAULT_EDITOR_METADATA_FORMAT,
-          ),
-        },
-        minimalist: {
-          pathDisplay:
-            minimalist.pathDisplay === "compact" ||
-            minimalist.pathDisplay === "project" ||
-            minimalist.pathDisplay === "full"
-              ? minimalist.pathDisplay
-              : defaultMinimalistStyle.pathDisplay,
-          contextFormat:
-            minimalist.contextFormat === "percent" || minimalist.contextFormat === "percent-total"
-              ? minimalist.contextFormat
-              : defaultMinimalistStyle.contextFormat,
-          contextGauge: parseBoolean(minimalist.contextGauge, defaultMinimalistStyle.contextGauge),
-          showSessionName: parseBoolean(
-            minimalist.showSessionName,
-            defaultMinimalistStyle.showSessionName,
-          ),
-          showTimer: parseBoolean(minimalist.showTimer, defaultMinimalistStyle.showTimer),
-          showCost: parseBoolean(minimalist.showCost, defaultMinimalistStyle.showCost),
-          showGit: parseBoolean(minimalist.showGit, defaultMinimalistStyle.showGit),
-          contextThresholds: minimalistThresholds,
-        },
-      },
-    },
-    userMessages: {
-      enabled: userMessagesSelection.enabled,
-      style: userMessagesSelection.style,
-      colorSource: parseColorSource(
-        resolvedValue(userMessages, "colorSource", colorSources, "userMessages"),
-        defaultComponents.userMessages.colorSource,
-      ),
-      paddingRows: isPaddingRows(userMessages.paddingRows)
-        ? userMessages.paddingRows
-        : defaultComponents.userMessages.paddingRows,
-      styles: {
-        framed: {},
-        "framed-copy-friendly": {},
-        compact: {},
-        labeled: {},
-      },
-    },
-    workingLine: {
-      enabled: parseBoolean(workingLine.enabled, defaultComponents.workingLine.enabled),
-      turnSummary: parseBoolean(workingLine.turnSummary, defaultComponents.workingLine.turnSummary),
-      spinner:
-        workingLine.spinner === "braille" ||
-        workingLine.spinner === "star-bloom" ||
-        workingLine.spinner === "pinwheel" ||
-        workingLine.spinner === "claude-inspired" ||
-        workingLine.spinner === "pulse"
-          ? workingLine.spinner
-          : defaultComponents.workingLine.spinner,
-      spinnerIntervalMs: isValidWorkingLineIntervalMs(spinnerIntervalMs)
-        ? spinnerIntervalMs
-        : defaultComponents.workingLine.spinnerIntervalMs,
-      animateSpinnerColor: parseBoolean(
-        workingLine.animateSpinnerColor,
-        defaultComponents.workingLine.animateSpinnerColor,
-      ),
-      textIntervalMs: isValidWorkingLineIntervalMs(workingLine.textIntervalMs)
-        ? workingLine.textIntervalMs
-        : defaultComponents.workingLine.textIntervalMs,
-      textAnimation:
-        workingLine.textAnimation === "classic" ||
-        workingLine.textAnimation === "kitt" ||
-        workingLine.textAnimation === "disabled"
-          ? workingLine.textAnimation
-          : defaultComponents.workingLine.textAnimation,
-      colorSource: parseColorSource(
-        workingLine.colorSource,
-        defaultComponents.workingLine.colorSource,
-      ),
-      messages: resolveWorkingLineMessages(workingLineMessages),
-      segments: {
-        tool: parseBoolean(workingLineSegments.tool, defaultComponents.workingLine.segments.tool),
-        elapsed: parseBoolean(
-          workingLineSegments.elapsed,
-          defaultComponents.workingLine.segments.elapsed,
-        ),
-        thought: parseBoolean(
-          workingLineSegments.thought,
-          defaultComponents.workingLine.segments.thought,
-        ),
-        tokens: parseBoolean(
-          workingLineSegments.tokens,
-          defaultComponents.workingLine.segments.tokens,
-        ),
-      },
-      toolLabels: parseToolLabels(workingLine.toolLabels),
-    },
-    selectorBorders: {
-      enabled: parseBoolean(
-        resolvedValue(selectorBorders, "enabled", features, "editor"),
-        defaultComponents.selectorBorders.enabled,
-      ),
-      style: parseSelectorBorderStyle(resolvedValue(selectorBorders, "style")),
-      colorSource: parseColorSource(
-        resolvedValue(selectorBorders, "colorSource", colorSources, "editor"),
-        defaultComponents.selectorBorders.colorSource,
-      ),
-    },
-    footer: {
-      style: resolveFooterStyle(footer, features),
-      colorSource: parseColorSource(
-        resolvedValue(footer, "colorSource", colorSources, "starship"),
-        defaultComponents.footer.colorSource,
-      ),
-      modelLabel: parseEditorModelLabel(
-        resolvedValue(footer, "modelLabel", config, "editorModelLabel"),
-        defaultComponents.footer.modelLabel,
-      ),
-      styles: {
-        starship: {
-          format: isString(starshipFormat) ? starshipFormat : defaultStarshipStyle.format,
-          responsive: parseBoolean(
-            resolvedValue(starship, "responsive", config, "responsiveFooter"),
-            defaultStarshipStyle.responsive,
-          ),
-          compactFormat: parseNonEmptyString(compactFormat, defaultStarshipStyle.compactFormat),
-          compactMaxLines: parseCompactFooterMaxLines(
-            resolvedValue(starship, "compactMaxLines", config, "compactFooterMaxLines"),
-          ),
-          separator: parseSeparatorStyle(resolvedValue(starship, "separator", config, "separator")),
-          contextStyle: parseContextStyle(
-            resolvedValue(starship, "contextStyle", config, "contextStyle"),
-          ),
-          contextThresholds: footerThresholds,
-          pathDisplay: resolvePathDisplay(starship.pathDisplay, config.pathDisplay),
-          segments: resolveFooterSegments(starship.segments, config.footerSegments),
-          gitBranch: resolveGitBranch(starship.gitBranch, config.gitBranch),
-          gitCommit: resolveGitCommit(starship.gitCommit, config.gitCommit),
-          gitMetrics: resolveGitMetrics(starship.gitMetrics, config.gitMetrics),
-          extensionStatuses: resolveExtensionStatuses(
-            starship.extensionStatuses,
-            config.extensionStatuses,
-          ),
-        },
-      },
-    },
+    enabled: parseBoolean(workingLine.enabled, defaults.enabled),
+    turnSummary: parseBoolean(workingLine.turnSummary, defaults.turnSummary),
+    spinner: oneOf(
+      workingLine.spinner,
+      ["braille", "star-bloom", "pinwheel", "claude-inspired", "pulse"],
+      defaults.spinner,
+    ),
+    spinnerIntervalMs: isValidWorkingLineIntervalMs(spinnerIntervalMs)
+      ? spinnerIntervalMs
+      : defaults.spinnerIntervalMs,
+    animateSpinnerColor: parseBoolean(
+      workingLine.animateSpinnerColor,
+      defaults.animateSpinnerColor,
+    ),
+    textIntervalMs: isValidWorkingLineIntervalMs(workingLine.textIntervalMs)
+      ? workingLine.textIntervalMs
+      : defaults.textIntervalMs,
+    textAnimation: oneOf(
+      workingLine.textAnimation,
+      ["classic", "kitt", "disabled"],
+      defaults.textAnimation,
+    ),
+    colorSource: parseColorSource(workingLine.colorSource, defaults.colorSource),
+    messages: resolveWorkingLineMessages(recordValue(workingLine.messages)),
+    segments: resolveWorkingLineSegments(recordValue(workingLine.segments)),
+    toolLabels: parseToolLabels(workingLine.toolLabels),
+  };
+}
+
+function resolveSelectorBordersComponent({
+  components,
+  features,
+  colorSources,
+}: ResolveSources): ComponentsConfig["selectorBorders"] {
+  const selectorBorders = recordValue(components.selectorBorders);
+  const defaults = defaultComponents.selectorBorders;
+  return {
+    enabled: parseBoolean(
+      resolvedValue(selectorBorders, "enabled", features, "editor"),
+      defaults.enabled,
+    ),
+    style: parseSelectorBorderStyle(resolvedValue(selectorBorders, "style")),
+    colorSource: parseColorSource(
+      resolvedValue(selectorBorders, "colorSource", colorSources, "editor"),
+      defaults.colorSource,
+    ),
+  };
+}
+
+function resolveStarshipStyle(
+  starship: ConfigRecord,
+  config: ConfigRecord,
+): ComponentsConfig["footer"]["styles"]["starship"] {
+  const starshipFormat = resolvedValue(starship, "format", config, "footerFormat");
+  const compactFormat = resolvedValue(starship, "compactFormat", config, "compactFooterFormat");
+  return {
+    format: isString(starshipFormat) ? starshipFormat : defaultStarshipStyle.format,
+    responsive: parseBoolean(
+      resolvedValue(starship, "responsive", config, "responsiveFooter"),
+      defaultStarshipStyle.responsive,
+    ),
+    compactFormat: parseNonEmptyString(compactFormat, defaultStarshipStyle.compactFormat),
+    compactMaxLines: parseCompactFooterMaxLines(
+      resolvedValue(starship, "compactMaxLines", config, "compactFooterMaxLines"),
+    ),
+    separator: parseSeparatorStyle(resolvedValue(starship, "separator", config, "separator")),
+    contextStyle: parseContextStyle(
+      resolvedValue(starship, "contextStyle", config, "contextStyle"),
+    ),
+    contextThresholds: resolveContextThresholds(
+      starship.contextThresholds,
+      config.contextThresholds,
+      defaultStarshipStyle.contextThresholds,
+    ),
+    pathDisplay: resolvePathDisplay(starship.pathDisplay, config.pathDisplay),
+    segments: resolveFooterSegments(starship.segments, config.footerSegments),
+    gitBranch: resolveGitBranch(starship.gitBranch, config.gitBranch),
+    gitCommit: resolveGitCommit(starship.gitCommit, config.gitCommit),
+    gitMetrics: resolveGitMetrics(starship.gitMetrics, config.gitMetrics),
+    extensionStatuses: resolveExtensionStatuses(
+      starship.extensionStatuses,
+      config.extensionStatuses,
+    ),
+  };
+}
+
+function resolveFooterComponent({
+  config,
+  components,
+  features,
+  colorSources,
+}: ResolveSources): ComponentsConfig["footer"] {
+  const footer = recordValue(components.footer);
+  const starship = recordValue(recordValue(footer.styles).starship);
+  return {
+    style: resolveFooterStyle(footer, features),
+    colorSource: parseColorSource(
+      resolvedValue(footer, "colorSource", colorSources, "starship"),
+      defaultComponents.footer.colorSource,
+    ),
+    modelLabel: parseEditorModelLabel(
+      resolvedValue(footer, "modelLabel", config, "editorModelLabel"),
+      defaultComponents.footer.modelLabel,
+    ),
+    styles: { starship: resolveStarshipStyle(starship, config) },
+  };
+}
+
+export function resolveComponents(config: ConfigRecord): ComponentsConfig {
+  const sources: ResolveSources = {
+    config,
+    components: recordValue(config.components),
+    features: recordValue(config.features),
+    colorSources: recordValue(config.colorSources),
+  };
+  return {
+    editor: resolveEditorComponent(sources),
+    userMessages: resolveUserMessagesComponent(sources),
+    workingLine: resolveWorkingLineComponent(sources),
+    selectorBorders: resolveSelectorBordersComponent(sources),
+    footer: resolveFooterComponent(sources),
   };
 }
 

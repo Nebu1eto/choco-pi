@@ -26,14 +26,18 @@ export function reviewTurnsFromEntries(
 export function createSessionCheckpointProvider(
   options: SessionCheckpointAdapterOptions,
 ): SessionCheckpointProvider {
-  const readEntries = isFunction(options.entries)
-    ? options.entries
-    : // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-      () => options.entries as readonly SessionEntry[];
+  const entries = options.entries;
+  const readEntries = isFunction(entries) ? entries : () => entries;
   return {
-    listTurns: async () => reviewTurnsFromEntries(readEntries()),
+    listTurns: () =>
+      new Promise((resolve) => {
+        resolve(reviewTurnsFromEntries(readEntries()));
+      }),
     ...propertiesWhen(options.sessionEntries, () => ({
-      sessionBaseline: async () => sessionBaselineOf(options.sessionEntries?.() ?? []),
+      sessionBaseline: () =>
+        new Promise((resolve) => {
+          resolve(sessionBaselineOf(options.sessionEntries?.() ?? []));
+        }),
     })),
     ...propertiesWhen(options.appendEntry, () => ({
       appendReviewState: (record: ReviewRecord) => {

@@ -28,7 +28,7 @@ function readQuoted(value: string, start: number): { text: string; end: number }
   const bytes: number[] = [];
   let index = start + 1;
   while (index < value.length) {
-    const character = value[index]!;
+    const character = value[index];
     if (character === '"')
       return { text: utf8Decoder.decode(new Uint8Array(bytes)), end: index + 1 };
     if (character !== "\\") {
@@ -123,6 +123,11 @@ function parseDiffGitPaths(header: string): FileHeaderPaths {
   };
 }
 
+function lineMarker(kind: DiffLine["kind"]): string {
+  if (kind === "context") return " ";
+  return kind === "add" ? "+" : "-";
+}
+
 function hunkId(path: string, header: string, lines: readonly DiffLine[]): string {
   const match = HUNK_HEADER.exec(header);
   const section = match?.[5] ?? header;
@@ -132,7 +137,7 @@ function hunkId(path: string, header: string, lines: readonly DiffLine[]): strin
   hash.update(section);
   for (const line of lines) {
     hash.update("\n");
-    hash.update(line.kind === "context" ? " " : line.kind === "add" ? "+" : "-");
+    hash.update(lineMarker(line.kind));
     hash.update(line.text);
   }
   return hash.digest("hex");
@@ -148,70 +153,106 @@ function isMarkerLine(line: string | undefined): boolean {
   return line?.startsWith("\\") === true;
 }
 
+type HunkRange = { oldStart: number; oldLines: number; newStart: number; newLines: number };
+
+type HunkCursor = { oldLeft: number; newLeft: number; oldLine: number; newLine: number };
+
+type LineLocator = (index: number) => string;
+
+type HunkRead = { hunk: DiffHunk; next: number };
+
+function hunkRange(header: string, where: string): HunkRange {
+  const match = HUNK_HEADER.exec(header);
+  if (!match) throw new PatchSectionError(`${where} is not a hunk header`);
+  const range: HunkRange = {
+    oldStart: Number(match[1]),
+    oldLines: match[2] === undefined ? 1 : Number(match[2]),
+    newStart: Number(match[3]),
+    newLines: match[4] === undefined ? 1 : Number(match[4]),
+  };
+  if (range.oldLines === 0 && range.newLines === 0) {
+    throw new PatchSectionError(`the hunk at ${where} has no lines`);
+  }
+  return range;
+}
+
+function takeHunkLine(cursor: HunkCursor, rawLine: string): DiffLine | undefined {
+  const marker = rawLine === "" ? " " : rawLine[0];
+  const text = rawLine.slice(1);
+  if (marker === " " && cursor.oldLeft > 0 && cursor.newLeft > 0) {
+    const line: DiffLine = {
+      kind: "context",
+      oldLine: cursor.oldLine,
+      newLine: cursor.newLine,
+      text,
+    };
+    cursor.oldLine += 1;
+    cursor.newLine += 1;
+    cursor.oldLeft -= 1;
+    cursor.newLeft -= 1;
+    return line;
+  }
+  if (marker === "+" && cursor.newLeft > 0) {
+    const line: DiffLine = { kind: "add", newLine: cursor.newLine, text };
+    cursor.newLine += 1;
+    cursor.newLeft -= 1;
+    return line;
+  }
+  if (marker === "-" && cursor.oldLeft > 0) {
+    const line: DiffLine = { kind: "del", oldLine: cursor.oldLine, text };
+    cursor.oldLine += 1;
+    cursor.oldLeft -= 1;
+    return line;
+  }
+  return undefined;
+}
+
+function readHunk(
+  section: readonly string[],
+  headerAt: number,
+  path: string,
+  at: LineLocator,
+): HunkRead {
+  const header = section[headerAt] ?? "";
+  const range = hunkRange(header, at(headerAt));
+  const cursor: HunkCursor = {
+    oldLeft: range.oldLines,
+    newLeft: range.newLines,
+    oldLine: range.oldStart,
+    newLine: range.newStart,
+  };
+  const lines: DiffLine[] = [];
+  let index = headerAt + 1;
+  for (; cursor.oldLeft > 0 || cursor.newLeft > 0; index += 1) {
+    const rawLine = section[index];
+    if (rawLine === undefined) {
+      throw new PatchSectionError(
+        `the hunk at ${at(headerAt)} ends before the ${range.oldLines} old and ${range.newLines} new lines its header counts`,
+      );
+    }
+    if (isMarkerLine(rawLine)) continue;
+    const line = takeHunkLine(cursor, rawLine);
+    if (!line) {
+      throw new PatchSectionError(
+        `${at(index)} does not fit the hunk at ${at(headerAt)} (${cursor.oldLeft} old and ${cursor.newLeft} new lines left)`,
+      );
+    }
+    lines.push(line);
+  }
+  while (isMarkerLine(section[index])) index += 1;
+  return { hunk: { id: hunkId(path, header, lines), header, ...range, lines }, next: index };
+}
+
 function parseHunks(section: readonly string[], path: string, firstLine: number): DiffHunk[] {
   const hunks: DiffHunk[] = [];
-  const at = (index: number) => `line ${firstLine + index}`;
+  const at: LineLocator = (index) => `line ${firstLine + index}`;
   let index = section.findIndex((line) => line.startsWith("@@"));
   if (index < 0) return hunks;
   while (index < section.length) {
     if (section.slice(index).every((line) => line === "")) break;
-    const header = section[index] ?? "";
-    const match = HUNK_HEADER.exec(header);
-    if (!match) throw new PatchSectionError(`${at(index)} is not a hunk header`);
-    const oldStart = Number(match[1]);
-    const oldLines = match[2] === undefined ? 1 : Number(match[2]);
-    const newStart = Number(match[3]);
-    const newLines = match[4] === undefined ? 1 : Number(match[4]);
-    if (oldLines === 0 && newLines === 0) {
-      throw new PatchSectionError(`the hunk at ${at(index)} has no lines`);
-    }
-    const headerAt = index;
-    let oldLeft = oldLines;
-    let newLeft = newLines;
-    let oldLine = oldStart;
-    let newLine = newStart;
-    const lines: DiffLine[] = [];
-    for (index += 1; oldLeft > 0 || newLeft > 0; index += 1) {
-      const rawLine = section[index];
-      if (rawLine === undefined) {
-        throw new PatchSectionError(
-          `the hunk at ${at(headerAt)} ends before the ${oldLines} old and ${newLines} new lines its header counts`,
-        );
-      }
-      if (isMarkerLine(rawLine)) continue;
-      const marker = rawLine === "" ? " " : rawLine[0];
-      const text = rawLine.slice(1);
-      if (marker === " " && oldLeft > 0 && newLeft > 0) {
-        lines.push({ kind: "context", oldLine, newLine, text });
-        oldLine += 1;
-        newLine += 1;
-        oldLeft -= 1;
-        newLeft -= 1;
-      } else if (marker === "+" && newLeft > 0) {
-        lines.push({ kind: "add", newLine, text });
-        newLine += 1;
-        newLeft -= 1;
-      } else if (marker === "-" && oldLeft > 0) {
-        lines.push({ kind: "del", oldLine, text });
-        oldLine += 1;
-        oldLeft -= 1;
-      } else {
-        throw new PatchSectionError(
-          `${at(index)} does not fit the hunk at ${at(headerAt)} (${oldLeft} old and ${newLeft} new lines left)`,
-        );
-      }
-    }
-    while (isMarkerLine(section[index])) index += 1;
-
-    hunks.push({
-      id: hunkId(path, header, lines),
-      header,
-      oldStart,
-      oldLines,
-      newStart,
-      newLines,
-      lines,
-    });
+    const { hunk, next } = readHunk(section, index, path, at);
+    hunks.push(hunk);
+    index = next;
   }
   return hunks;
 }
@@ -228,73 +269,120 @@ function unreadableFile(path: string, reason: string): ParsedSection {
   };
 }
 
+type HeaderPathField =
+  | "oldPath"
+  | "newPath"
+  | "renamedFrom"
+  | "renamedTo"
+  | "copiedFrom"
+  | "copiedTo";
+
+type ExtendedHeader = Record<HeaderPathField, string | undefined> & {
+  added: boolean;
+  deleted: boolean;
+  binary: boolean;
+};
+
+const HEADER_PATH_LINES: ReadonlyArray<
+  [prefix: string, field: HeaderPathField, read: (value: string) => string | undefined]
+> = [
+  ["--- ", "oldPath", stripPatchPrefix],
+  ["+++ ", "newPath", stripPatchPrefix],
+  ["rename from ", "renamedFrom", patchPath],
+  ["rename to ", "renamedTo", patchPath],
+  ["copy from ", "copiedFrom", patchPath],
+  ["copy to ", "copiedTo", patchPath],
+];
+
+function applyHeaderLine(header: ExtendedHeader, line: string): void {
+  const pathLine = HEADER_PATH_LINES.find(([prefix]) => line.startsWith(prefix));
+  if (pathLine) {
+    const [prefix, field, read] = pathLine;
+    header[field] = read(line.slice(prefix.length));
+  } else if (line.startsWith("new file mode ")) header.added = true;
+  else if (line.startsWith("deleted file mode ")) header.deleted = true;
+  else if (line.startsWith("Binary files ") || line === "GIT binary patch") header.binary = true;
+}
+
+function readExtendedHeader(lines: readonly string[]): ExtendedHeader {
+  const header: ExtendedHeader = {
+    oldPath: undefined,
+    newPath: undefined,
+    renamedFrom: undefined,
+    renamedTo: undefined,
+    copiedFrom: undefined,
+    copiedTo: undefined,
+    added: false,
+    deleted: false,
+    binary: false,
+  };
+  for (const line of lines) {
+    if (line.startsWith("@@")) break;
+    applyHeaderLine(header, line);
+  }
+  return header;
+}
+
+function diffGitPathsOf(header: string): FileHeaderPaths | undefined {
+  try {
+    return parseDiffGitPaths(header);
+  } catch {
+    return undefined;
+  }
+}
+
+function countLines(hunks: readonly DiffHunk[], kind: DiffLine["kind"]): number {
+  return hunks.reduce(
+    (total, hunk) => total + hunk.lines.filter((line) => line.kind === kind).length,
+    0,
+  );
+}
+
+function classifiedFile(
+  header: ExtendedHeader,
+  path: string,
+  basePath: string,
+  hunks: DiffHunk[],
+): DiffFile {
+  const additions = countLines(hunks, "add");
+  const deletions = countLines(hunks, "del");
+  if (header.binary) return { path, kind: "binary", hunks, additions, deletions };
+  if (header.renamedFrom !== undefined || header.renamedTo !== undefined) {
+    return { path, oldPath: basePath, kind: "renamed", hunks, additions, deletions };
+  }
+  if (header.copiedFrom !== undefined || header.copiedTo !== undefined) {
+    return { path, oldPath: basePath, kind: "copied", hunks, additions, deletions };
+  }
+  if (header.added) return { path, kind: "added", hunks, additions, deletions };
+  if (header.deleted) return { path, kind: "deleted", hunks, additions, deletions };
+  return { path, kind: "modified", hunks, additions, deletions };
+}
+
 function parseFile(section: readonly string[], firstLine: number): ParsedSection {
   const header = section[0];
   if (!header) throw new Error("A diff file section must have a header.");
-  let headerPaths: FileHeaderPaths;
-  try {
-    headerPaths = parseDiffGitPaths(header);
-  } catch {
+  const headerPaths = diffGitPathsOf(header);
+  if (!headerPaths) {
     return unreadableFile(
       header.slice("diff --git ".length),
       `line ${firstLine} is not a diff --git header git writes`,
     );
   }
-  let oldPath: string | undefined;
-  let newPath: string | undefined;
-  let renamedFrom: string | undefined;
-  let renamedTo: string | undefined;
-  let copiedFrom: string | undefined;
-  let copiedTo: string | undefined;
-  let added = false;
-  let deleted = false;
-  let binary = false;
-
-  for (const line of section.slice(1)) {
-    if (line.startsWith("@@")) break;
-    if (line.startsWith("--- ")) oldPath = stripPatchPrefix(line.slice(4));
-    else if (line.startsWith("+++ ")) newPath = stripPatchPrefix(line.slice(4));
-    else if (line.startsWith("rename from "))
-      renamedFrom = patchPath(line.slice("rename from ".length));
-    else if (line.startsWith("rename to ")) renamedTo = patchPath(line.slice("rename to ".length));
-    else if (line.startsWith("copy from ")) copiedFrom = patchPath(line.slice("copy from ".length));
-    else if (line.startsWith("copy to ")) copiedTo = patchPath(line.slice("copy to ".length));
-    else if (line.startsWith("new file mode ")) added = true;
-    else if (line.startsWith("deleted file mode ")) deleted = true;
-    else if (line.startsWith("Binary files ") || line === "GIT binary patch") binary = true;
+  const extended = readExtendedHeader(section.slice(1));
+  const basePath =
+    extended.renamedFrom ?? extended.copiedFrom ?? extended.oldPath ?? headerPaths.oldPath;
+  const headPath =
+    extended.renamedTo ?? extended.copiedTo ?? extended.newPath ?? headerPaths.newPath;
+  const path = extended.deleted ? basePath : headPath;
+  if (extended.binary) return { file: classifiedFile(extended, path, basePath, []) };
+  let hunks: DiffHunk[];
+  try {
+    hunks = parseHunks(section, path, firstLine);
+  } catch (error) {
+    if (!(error instanceof PatchSectionError)) throw error;
+    return unreadableFile(path, error.message);
   }
-
-  const basePath = renamedFrom ?? copiedFrom ?? oldPath ?? headerPaths.oldPath;
-  const headPath = renamedTo ?? copiedTo ?? newPath ?? headerPaths.newPath;
-  const path = deleted ? basePath : headPath;
-  let hunks: DiffHunk[] = [];
-  if (!binary) {
-    try {
-      hunks = parseHunks(section, path, firstLine);
-    } catch (error) {
-      if (!(error instanceof PatchSectionError)) throw error;
-      return unreadableFile(path, error.message);
-    }
-  }
-  const additions = hunks.reduce(
-    (total, hunk) => total + hunk.lines.filter((line) => line.kind === "add").length,
-    0,
-  );
-  const deletions = hunks.reduce(
-    (total, hunk) => total + hunk.lines.filter((line) => line.kind === "del").length,
-    0,
-  );
-
-  if (binary) return { file: { path, kind: "binary", hunks, additions, deletions } };
-  if (renamedFrom !== undefined || renamedTo !== undefined) {
-    return { file: { path, oldPath: basePath, kind: "renamed", hunks, additions, deletions } };
-  }
-  if (copiedFrom !== undefined || copiedTo !== undefined) {
-    return { file: { path, oldPath: basePath, kind: "copied", hunks, additions, deletions } };
-  }
-  if (added) return { file: { path, kind: "added", hunks, additions, deletions } };
-  if (deleted) return { file: { path, kind: "deleted", hunks, additions, deletions } };
-  return { file: { path, kind: "modified", hunks, additions, deletions } };
+  return { file: classifiedFile(extended, path, basePath, hunks) };
 }
 
 export function parseGitDiff(rawDiff: string, baseSha: string, headSha: string): DiffModel {

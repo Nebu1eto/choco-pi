@@ -1,15 +1,23 @@
+export function abortReasonRejection(signal: AbortSignal): Promise<never> {
+  return new Promise<never>(() => {
+    signal.throwIfAborted();
+  });
+}
+
 export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) return abortReasonRejection(signal);
 
-  return new Promise<T>((resolve, reject) => {
+  return new Promise<T>((resolve) => {
     let settled = false;
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
     const onAbort = () => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(signal.reason);
+      resolve(abortReasonRejection(signal));
     };
 
     signal.addEventListener("abort", onAbort, { once: true });
@@ -20,11 +28,11 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
         cleanup();
         resolve(value);
       },
-      (error) => {
+      () => {
         if (settled) return;
         settled = true;
         cleanup();
-        reject(error);
+        resolve(promise);
       },
     );
   });

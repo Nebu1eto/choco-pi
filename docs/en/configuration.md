@@ -2,27 +2,26 @@
 
 [한국어](../ko/configuration.md)
 
-This page lists the files that configure choco-pi, shows a complete global `settings.json`, and covers the advisor, Pi's built-in extensions, and MCP servers. In a standalone install, every path under `~/.pi/agent` is under `~/.choco-pi/agent` instead ([details](installation.md#separation-from-pi)).
+This page lists the files that configure choco-pi, shows a complete global `settings.json`, and covers choco-pi extension settings, the advisor, Pi's built-in extensions, and MCP servers. In a standalone install, every path under `~/.pi/agent` is under `~/.choco-pi/agent` instead ([details](installation.md#separation-from-pi)).
 
-| File or directory                                                                                                                                          | Purpose                                                                     |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| Global `~/.pi/agent/settings.json`; the checkout ships no `.pi/settings.json`                                                                              | Loaded packages, theme, TUI mode, per-model thinking levels, and compaction |
-| [`profile/SYSTEM.md`](../../profile/SYSTEM.md)                                                                                                             | Profile-wide agent behavior and authority rules                             |
-| [`profile/model-guidance.md`](../../profile/model-guidance.md)                                                                                             | Model routing and model-specific policy                                     |
-| [`profile/writing-policy.md`](../../profile/writing-policy.md) and [`profile/review-policy.md`](../../profile/review-policy.md)                            | Response prose and review policy                                            |
-| [`AGENTS.md`](../../AGENTS.md) and a [package example](../../packages/choco-pi-subagents/AGENTS.md)                                                        | Root and path-scoped repository rules                                       |
-| [`profile/agents`](../../profile/agents), [`profile/skills`](../../profile/skills), and [`profile/prompts`](../../profile/prompts)                         | Agent roles, workflow skills, and slash-command prompts                     |
-| [`profile/subagents.json`](../../profile/subagents.json)                                                                                                   | Subagent concurrency, depth, fleet view, and worktree isolation             |
-| [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json)                                                                                         | Code Mode, Codex tools, notebook, and compaction settings                   |
-| [`profile/zentui.json`](../../profile/zentui.json)                                                                                                         | TUI colors, components, and icons                                           |
-| [`profile/models.json`](../../profile/models.json) and [`profile/keybindings.json`](../../profile/keybindings.json)                                        | Provider model overrides and key bindings                                   |
-| [`apex-provider.json`](../../profile/extensions/apex-provider.json)                                                                                        | Callstack Apex provider discovery defaults                                  |
-| [`review.json`](../../profile/extensions/review.json)                                                                                                      | Local review interface configuration                                        |
-| Global `~/.pi/agent/advisor.json`, with the project override `.pi/advisor.json`                                                                            | Advisor enablement, model, effort, and per-turn cap                         |
-| `~/.pi/agent/mcp.json` (standalone: `~/.choco-pi/agent/mcp.json`), based on [`profile/mcp.example.json`](../../profile/mcp.example.json)                   | Untracked MCP server configuration in Pi's built-in format                  |
-| Each package's [`AGENTS.md`](../../packages/choco-pi-agent-browser/AGENTS.md) and [`VENDORED.md`](../../packages/choco-pi-agent-browser/VENDORED.md) files | Package policy and recorded differences from upstream                       |
+| File or directory                                                                                                                                          | Purpose                                                                                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Global `~/.pi/agent/settings.json`; the checkout ships no `.pi/settings.json`                                                                              | Loaded packages, theme, TUI mode, per-model thinking levels, compaction, and [choco-pi extension settings](#choco-pi-extension-settings) under `chocoPi` |
+| [`profile/SYSTEM.md`](../../profile/SYSTEM.md)                                                                                                             | Profile-wide agent behavior and authority rules                                                                                                          |
+| [`profile/model-guidance.md`](../../profile/model-guidance.md)                                                                                             | Model routing and model-specific policy                                                                                                                  |
+| [`profile/writing-policy.md`](../../profile/writing-policy.md) and [`profile/review-policy.md`](../../profile/review-policy.md)                            | Response prose and review policy                                                                                                                         |
+| [`AGENTS.md`](../../AGENTS.md) and a [package example](../../packages/choco-pi-subagents/AGENTS.md)                                                        | Root and path-scoped repository rules                                                                                                                    |
+| [`profile/agents`](../../profile/agents), [`profile/skills`](../../profile/skills), and [`profile/prompts`](../../profile/prompts)                         | Agent roles, workflow skills, and slash-command prompts                                                                                                  |
+| [`profile/subagents.json`](../../profile/subagents.json)                                                                                                   | Bundled subagent defaults for concurrency, depth, fleet view, and worktree isolation; your own values go in `chocoPi.subagents`                          |
+| [`profile/choco-pi-codex.json`](../../profile/choco-pi-codex.json)                                                                                         | Default Code Mode, Codex tools, notebook, and compaction settings, seeded into `chocoPi.codex`                                                           |
+| [`profile/zentui.json`](../../profile/zentui.json)                                                                                                         | Default TUI colors, components, and icons, seeded into `chocoPi.ui`                                                                                      |
+| [`profile/models.json`](../../profile/models.json) and [`profile/keybindings.json`](../../profile/keybindings.json)                                        | Provider model overrides and key bindings                                                                                                                |
+| [`apex-provider.json`](../../profile/extensions/apex-provider.json)                                                                                        | Callstack Apex provider discovery defaults                                                                                                               |
+| [`review.json`](../../profile/extensions/review.json)                                                                                                      | Local review interface configuration                                                                                                                     |
+| `~/.pi/agent/mcp.json` (standalone: `~/.choco-pi/agent/mcp.json`), based on [`profile/mcp.example.json`](../../profile/mcp.example.json)                   | Untracked MCP server configuration in Pi's built-in format                                                                                               |
+| Each package's [`AGENTS.md`](../../packages/choco-pi-agent-browser/AGENTS.md) and [`VENDORED.md`](../../packages/choco-pi-agent-browser/VENDORED.md) files | Package policy and recorded differences from upstream                                                                                                    |
 
-`npm run install:profile` (`choco-pi self setup` for the standalone command) links the policy files, `subagents.json`, `choco-pi-codex.json`, `models.json`, `keybindings.json`, the agent definitions, and the two extension JSON files (`extensions/apex-provider.json` and `extensions/review.json`) into `~/.pi/agent`; `zentui.json` is linked as `choco-pi-ui.json`. It also migrates an existing `~/.pi/agent/extensions/background-compaction.json` to the current layout: it derives the backend switches again from the OpenAI and Anthropic compaction modes, and keeps `enabled` and the other keys. It does not create the file if it is missing.
+`npm run install:profile` (`choco-pi self setup` for the standalone command) links the policy files, `subagents.json`, `models.json`, `keybindings.json`, the agent definitions, and the two extension JSON files (`extensions/apex-provider.json` and `extensions/review.json`) into `~/.pi/agent`. The linked `subagents.json` holds the bundled subagent defaults; `chocoPi.subagents` overrides them. When `chocoPi.codex` or `chocoPi.ui` is missing, the installer seeds it from `choco-pi-codex.json` or `zentui.json` and removes the links that older installs created; if you still have your own `choco-pi-codex.json` or `choco-pi-ui.json`, it leaves that file for the extension to migrate. It also moves an existing `~/.pi/agent/extensions/background-compaction.json` into `chocoPi.backgroundCompaction`: it derives the backend switches again from the OpenAI and Anthropic compaction modes, and keeps `enabled` and the other keys. It does not create the section if the file is missing.
 
 Since Pi 1.0.3, `Home`/`End` move the editor cursor. Use `Ctrl+Home`/`Ctrl+End` to jump to the top or bottom of the transcript.
 
@@ -174,20 +173,44 @@ A complete global file looks like this. Replace `/path/to/choco-pi` with your ch
 | `agentLanguage`, `agentStyle`, `agentPersona`, `agentOnUsageLimit`, `sessionAutoName`, `sessionAutoNameModel`, `promptSuggestion` | You or `/preferences` | choco-pi reads these only from the global file. `agentStyle` is `balanced` (the default), `concise`, `explanatory`, or the name of a style file in `~/.pi/agent/agent-styles/`. Defaults: `agentPersona` is `pessimistic`, `agentOnUsageLimit` is `none` (the other values are `fallback` and `auto-resume`), `sessionAutoNameModel` is `openai/gpt-6-luna`, and `promptSuggestion` is `true`. |
 | `hooks`                                                                                                                           | You                   | Claude Code hook format. choco-pi-hooks also reads hooks from `.claude` and `.agents` settings files, as its [README](../../packages/choco-pi-hooks/README.md) describes.                                                                                                                                                                                                                      |
 
+## choco-pi extension settings
+
+choco-pi extensions keep their settings in the global `settings.json`, under one top-level `chocoPi` key with one object per extension. Pi carries this key through unchanged when it saves its own settings.
+
+| Key                            | Extension             | Former file in the agent directory                                                     |
+| ------------------------------ | --------------------- | -------------------------------------------------------------------------------------- |
+| `chocoPi.advisor`              | Advisor               | `advisor.json`                                                                         |
+| `chocoPi.webSearch`            | Web search            | `web-search.json` ([other locations](web-search.md#provider-selection-and-precedence)) |
+| `chocoPi.synthetic`            | Synthetic provider    | `extensions/synthetic.json`                                                            |
+| `chocoPi.subagents`            | Subagents             | `subagents.json`, when it is your own file and not the installer's link                |
+| `chocoPi.backgroundCompaction` | Background compaction | `extensions/background-compaction.json`                                                |
+| `chocoPi.codex`                | Codex adapter         | `choco-pi-codex.json`                                                                  |
+| `chocoPi.ui`                   | TUI                   | `choco-pi-ui.json`, then `pi-choco-ui.json` and `zentui.json`                          |
+
+Change these settings in `/preferences` rather than by hand where you can. Provider-specific settings are in one submenu, `/preferences` → Model → Providers (or `/preferences providers`), with a section each for OpenAI Codex, Anthropic, xAI, and Synthetic; a section appears only when its provider's settings are available. Synthetic's switches (web search, the quotas command, usage status, quota warnings, and the sub bar integration) and its utility API proxy are in its Synthetic section; the `/synthetic:settings` command has been removed.
+
+When an extension starts and its section is missing, it copies its former file into the section once and renames the file to `<name>.migrated`, for example `advisor.json.migrated`. It never overwrites an existing section, so a later copy of the old file is ignored. A former file that is not valid JSON, or that the extension rejects, stays where it is and the extension shows a warning; fix or delete the file.
+
+These settings are global only. Project files that used to override them (`.pi/advisor.json`, `.pi/subagents.json`, `.pi/extensions/synthetic.json`, and `.pi/extensions/background-compaction.json`) are no longer read and are never copied into the global file, and a `chocoPi` key in a project `.pi/settings.json` is ignored too. When such a project file exists, an interactive session shows a one-time notice: `<path> is no longer read. <Name> settings are global only: <agentDir>/settings.json → chocoPi.<section>.` choco-pi records each notice it has shown in `chocoPi.legacyProjectNotices`. The folder-scoped Codex file `.pi/choco-pi-codex.json` keeps working as before.
+
 ## Advisor settings
 
-The advisor has its own file, `~/.pi/agent/advisor.json`. A project `.pi/advisor.json` overrides it key by key:
+The advisor reads `chocoPi.advisor` from the global settings:
 
 ```json
 {
-  "enabled": true,
-  "model": "anthropic/claude-fable-5-2",
-  "effort": "low",
-  "maxUses": 3
+  "chocoPi": {
+    "advisor": {
+      "enabled": true,
+      "model": "anthropic/claude-fable-5-2",
+      "effort": "low",
+      "maxUses": 3
+    }
+  }
 }
 ```
 
-`effort` accepts `off` through `max`, and `maxUses` must be at least 1. Without the file, the advisor is disabled. The [advisor README](../../packages/choco-pi-advisor/README.md) lists the defaults and limits.
+`effort` accepts `off` through `max`, and `maxUses` must be at least 1. Without the section, the advisor is disabled. The [advisor README](../../packages/choco-pi-advisor/README.md) lists the defaults and limits.
 
 ## Built-in extensions
 

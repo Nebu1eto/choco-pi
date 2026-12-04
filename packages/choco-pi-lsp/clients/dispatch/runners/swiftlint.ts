@@ -94,7 +94,7 @@ function parseSwiftLintOutput(raw: string, filePath: string): Diagnostic[] {
   if (!raw.trim()) return diagnostics;
 
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isSwiftLintOutput(parsed)) return diagnostics;
 
     for (const item of parsed) {

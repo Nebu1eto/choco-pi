@@ -1,3 +1,4 @@
+import { isJsonObject, type BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -295,7 +296,7 @@ for (const terminal of ["response.completed", "response.incomplete"]) {
       connection.close();
       assert.deepEqual(statuses, ["sent", "accepted", "applied"], "close cannot overwrite applied");
       assert.deepEqual(
-        socket.sent.map((raw) => JSON.parse(raw).type),
+        socket.sent.map((raw) => sentMessageType(raw)),
         ["response.steer"],
       );
     } finally {
@@ -385,7 +386,8 @@ test("failed successors reconnect without reusing an invalidated response ID and
       cwd: directory,
       agentDir: directory,
       onError(error) {
-        throw error;
+        const thrown: unknown = error;
+        throw thrown;
       },
     });
     try {
@@ -450,10 +452,9 @@ test("zero idle timeout waits for delayed frames instead of closing immediately"
   const connection = openNativeSteering(socket, "zero-idle");
   const signal = AbortSignal.timeout(2000);
   connection.begin(body(), signal);
-  const timer = setTimeout(
-    () => socket.emit({ type: "response.completed", response: { id: "r1", status: "completed" } }),
-    30,
-  );
+  const timer = setTimeout(() => {
+    socket.emit({ type: "response.completed", response: { id: "r1", status: "completed" } });
+  }, 30);
   try {
     const events: CodexStreamEvent[] = [];
     for await (const event of connection.responseEvents(signal, 0)) events.push(event);
@@ -466,10 +467,9 @@ test("zero idle timeout waits for delayed frames instead of closing immediately"
 
 test("zero continuation timeout waits for accepted steering's successor", async () => {
   const { socket, connection } = await active("zero-prepare");
-  const timer = setTimeout(
-    () => socket.emit({ type: "response.created", response: { id: "r2" } }),
-    30,
-  );
+  const timer = setTimeout(() => {
+    socket.emit({ type: "response.created", response: { id: "r2" } });
+  }, 30);
   try {
     const next = {
       ...body(),
@@ -509,9 +509,9 @@ for (const errorFirst of [false, true]) {
 test("oversized close between turns marks the owner for SSE without an active reader", async () => {
   const owner = "parked-1009";
   const socket = new Socket();
-  const connection = openNativeSteering(socket, owner, undefined, () =>
-    recordWebSocketSseFallback(owner),
-  );
+  const connection = openNativeSteering(socket, owner, undefined, () => {
+    recordWebSocketSseFallback(owner);
+  });
   connection.begin(body());
   const events = connection.responseEvents(undefined, 1000)[Symbol.asyncIterator]();
   socket.emit({ type: "response.created", response: { id: "r1" } });
@@ -529,3 +529,8 @@ test("oversized close between turns marks the owner for SSE without an active re
     closeOpenAICodexWebSocketSessions(owner);
   }
 });
+
+function sentMessageType(raw: string): BoundaryValue {
+  const parsed: unknown = JSON.parse(raw);
+  return isJsonObject(parsed) ? parsed.type : undefined;
+}

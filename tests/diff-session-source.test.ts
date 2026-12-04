@@ -172,10 +172,12 @@ test("a commit during the session is picked up by the open pane's probe", async 
     source: { kind: "session" },
     limits: { debounceMs: 0, pollIntervalMs: 20 },
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   const before = store.getState();
-  assert.ok(before.kind === "ready" && before.snapshot.files[0]?.unstaged === true);
+  assert.ok(before.kind === "ready" && before.snapshot.files[0]?.unstaged);
   const revision = before.snapshot.revision;
   await git(root, {}, "commit", "-qam", "agent commit");
   store.setVisible(true);
@@ -223,7 +225,7 @@ test("without a checkpoint the session source lists nothing, not the working tre
   assert.deepEqual(listed(noProvider), []);
   assert.equal(noProvider.baseline?.kind, "none");
 
-  const turnsOnly: TurnTreeProvider = { listTurns: async () => [] };
+  const turnsOnly: TurnTreeProvider = { listTurns: () => Promise.resolve([]) };
   const fallback = await read(root, turnsOnly);
   assert.deepEqual(fallback.baseline, { kind: "none", reason: NO_SESSION_CHECKPOINT });
 });
@@ -235,7 +237,9 @@ test("outside a git repository the session source reports it and lists nothing",
     checkpoints: provider({ kind: "none", reason: NO_SESSION_CHECKPOINT }),
     source: { kind: "session" },
   });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   assert.equal(store.getState().kind, "not-a-repository");
 });

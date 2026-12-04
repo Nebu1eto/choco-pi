@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   DAYBREAK_DEFAULT_KEY,
@@ -24,18 +24,19 @@ import {
   installDaybreakExtension,
   OPENAI_SIGN_IN_DAYBREAK_REASON,
 } from "../profile/extensions/lib/daybreak-state.ts";
-import {
-  isJsonRecord,
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import modelControls, { applyDaybreakAction } from "../profile/extensions/model-controls.ts";
 import { reseedDaybreakDefault } from "../profile/extensions/runtime-agent-preferences.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+} from "./helpers/host-fixtures.ts";
 
-type Handler = (event: RuntimeValue, ctx: RuntimeValue) => RuntimeValue;
 type FocusedControls = Map<
   string,
-  { setFast(action: string): string; setDaybreak?(action: string): string }
+  { setFast: (action: string) => string; setDaybreak?: (action: string) => string }
 >;
 
 function codexModel(): Model<Api> {
@@ -71,95 +72,101 @@ async function withAgentDir<T>(
   }
 }
 
-function daybreakSession(id: string, entries: RuntimeValue[] = []) {
-  const handlers = new Map<string, Handler>();
-  const commands = new Map<string, (args: string, ctx: RuntimeValue) => Promise<void>>();
-  const completions = new Map<
-    string,
-    (prefix: string) => { value: string; label: string }[] | null
-  >();
+function daybreakEntry(data: { enabled: boolean; source: string; revision: number }): SessionEntry {
+  return {
+    type: "custom",
+    id: `daybreak-${data.revision}`,
+    parentId: null,
+    timestamp: "2026-01-01T00:00:00.000Z",
+    customType: DAYBREAK_ENTRY,
+    data,
+  };
+}
+
+async function daybreakSession(id: string, entries: SessionEntry[] = []) {
   const appended: { type: string; data: RuntimeValue }[] = [];
   const notices: string[] = [];
   const refreshes: string[] = [];
-  const ctx = {
+  const ctx = makeExtensionCommandContext({
     mode: "rpc",
     model: codexModel(),
-    sessionManager: { getBranch: () => entries, getSessionId: () => id },
-    ui: {
-      notify: (message: string) => notices.push(message),
-      setStatus: (key: string) => refreshes.push(key),
-    },
-  };
-  modelControls(
-    reinterpretHostValue<ExtensionAPI>({
-      on: (name: string, handler: Handler) => handlers.set(name, handler),
-      registerCommand: (
-        name: string,
-        options: {
-          handler: (args: string, context: RuntimeValue) => Promise<void>;
-          getArgumentCompletions?: (prefix: string) => { value: string; label: string }[] | null;
-        },
-      ) => {
-        commands.set(name, options.handler);
-        if (options.getArgumentCompletions) completions.set(name, options.getArgumentCompletions);
-      },
-      appendEntry: (type: string, data: RuntimeValue) => appended.push({ type, data }),
+    sessionManager: makeReadonlySessionManager({
+      getBranch: () => entries,
+      getSessionId: () => id,
     }),
-  );
+    ui: makeExtensionUIContext({
+      notify: (message) => {
+        notices.push(message);
+      },
+      setStatus: (key) => {
+        refreshes.push(key);
+      },
+    }),
+  });
+  const fixture = await loadFixtureExtension(modelControls, {
+    appendEntry: (type, data) => {
+      appended.push({ type, data });
+    },
+  });
+  const emit = (event: string, payload: RuntimeValue) => fixture.emit(event, payload, ctx);
+  const daybreak = fixture.command("daybreak");
   return {
     appended,
     notices,
     refreshes,
-    start: () => handlers.get("session_start")?.({}, ctx),
-    tree: () => handlers.get("session_tree")?.({}, ctx),
-    stop: () => handlers.get("session_shutdown")?.({}, ctx),
-    run: (args: string) => commands.get("daybreak")?.(args, ctx),
-    request: (payload: RuntimeValue) => handlers.get("before_provider_request")?.({ payload }, ctx),
+    start: () => emit("session_start", {}),
+    tree: () => emit("session_tree", {}),
+    stop: () => emit("session_shutdown", {}),
+    run: (args: string) => daybreak.handler(args, ctx),
+    request: async (payload: RuntimeValue) => {
+      const [result] = await emit("before_provider_request", { payload });
+      return result;
+    },
     state: () => getDaybreakBridge().get(id)?.getState(),
-    complete: (prefix: string) => completions.get("daybreak")?.(prefix),
+    complete: async (prefix: string) => daybreak.getArgumentCompletions?.(prefix),
     select: (model: Model<Api>) => {
       ctx.model = model;
-      handlers.get("model_select")?.({}, ctx);
+      return emit("model_select", {});
     },
   };
 }
 
 test("Daybreak command suppresses completions and mutations on an Anthropic model", async () => {
   await withAgentDir(undefined, async () => {
-    const session = daybreakSession("db-hidden");
+    const session = await daybreakSession("db-hidden");
     await session.start();
     try {
       assert.deepEqual(
-        session.complete("")?.map((item) => item.value),
+        (await session.complete(""))?.map((item) => item.value),
         ["on", "off", "status"],
       );
-      session.select({
+      await session.select({
         ...codexModel(),
         provider: "anthropic",
         api: "anthropic-messages",
         baseUrl: "https://api.anthropic.com",
       });
-      assert.equal(session.complete(""), null);
+      assert.equal(await session.complete(""), null);
       const before = session.state();
       await session.run("on");
       assert.match(session.notices.at(-1) ?? "", /only to OpenAI Codex ChatGPT-account models/);
       assert.deepEqual(session.state(), before);
-      session.select(codexModel());
+      await session.select(codexModel());
       assert.deepEqual(
-        session.complete("o")?.map((item) => item.value),
+        (await session.complete("o"))?.map((item) => item.value),
         ["on", "off"],
       );
       await session.run("on");
       assert.equal(session.state()?.requested, true);
     } finally {
-      session.stop();
+      await session.stop();
     }
   });
 });
 
 test("/daybreak on|off|status persists the request and status does not advance revision", async () => {
   await withAgentDir(undefined, async () => {
-    const session = daybreakSession("db-command");
+    const session = await daybreakSession("db-command");
     await session.start();
     try {
       assert.equal(session.state()?.requested, false);
@@ -192,7 +199,7 @@ test("/daybreak on|off|status persists the request and status does not advance r
       );
       assert.ok(session.appended.every((item) => item.type === DAYBREAK_ENTRY));
     } finally {
-      session.stop();
+      await session.stop();
     }
     assert.equal(session.state(), undefined, "shutdown disposes the controller");
   });
@@ -200,43 +207,31 @@ test("/daybreak on|off|status persists the request and status does not advance r
 
 test("persisted entries restore on session start and tree", async () => {
   await withAgentDir({ [DAYBREAK_DEFAULT_KEY]: false }, async () => {
-    const entries: RuntimeValue[] = [
-      {
-        type: "custom",
-        customType: DAYBREAK_ENTRY,
-        data: { enabled: true, source: "explicit", revision: 4 },
-      },
+    const entries: SessionEntry[] = [
+      daybreakEntry({ enabled: true, source: "explicit", revision: 4 }),
     ];
-    const session = daybreakSession("db-restore", entries);
+    const session = await daybreakSession("db-restore", entries);
     await session.start();
     try {
       assert.equal(session.state()?.requested, true);
       assert.equal(session.state()?.revision, 4);
       assert.equal(session.state()?.outcome, "pending", "outcome is not restored");
-      entries.push({
-        type: "custom",
-        customType: DAYBREAK_ENTRY,
-        data: { enabled: false, source: "explicit", revision: 5 },
-      });
+      entries.push(daybreakEntry({ enabled: false, source: "explicit", revision: 5 }));
       await session.tree();
       assert.equal(session.state()?.requested, false);
       assert.equal(session.state()?.generation, 1);
     } finally {
-      session.stop();
+      await session.stop();
     }
   });
 });
 
 test("the global preference seeds only default-source state", async () => {
   await withAgentDir({ [DAYBREAK_DEFAULT_KEY]: true }, async () => {
-    const seeded = daybreakSession("db-seeded");
+    const seeded = await daybreakSession("db-seeded");
     await seeded.start();
-    const explicit = daybreakSession("db-explicit", [
-      {
-        type: "custom",
-        customType: DAYBREAK_ENTRY,
-        data: { enabled: false, source: "explicit", revision: 1 },
-      },
+    const explicit = await daybreakSession("db-explicit", [
+      daybreakEntry({ enabled: false, source: "explicit", revision: 1 }),
     ]);
     await explicit.start();
     try {
@@ -256,8 +251,8 @@ test("the global preference seeds only default-source state", async () => {
       assert.equal(seeded.state()?.requested, "auto");
       assert.equal(explicit.state()?.requested, false);
     } finally {
-      seeded.stop();
-      explicit.stop();
+      await seeded.stop();
+      await explicit.stop();
     }
   });
 });
@@ -275,7 +270,7 @@ test("an existing default controller follows auto; explicit and inherited stay",
         initial: { requested: false, source: sources[index] },
       }),
     );
-    const sessions = owners.map((sessionId) => daybreakSession(sessionId));
+    const sessions = await Promise.all(owners.map((sessionId) => daybreakSession(sessionId)));
     try {
       for (const session of sessions) await session.start();
       assert.deepEqual(
@@ -283,7 +278,7 @@ test("an existing default controller follows auto; explicit and inherited stay",
         ["auto", false, false],
       );
     } finally {
-      for (const session of sessions) session.stop();
+      for (const session of sessions) await session.stop();
       for (const sessionId of owners) bridge.get(sessionId)?.dispose();
     }
   });
@@ -291,27 +286,28 @@ test("an existing default controller follows auto; explicit and inherited stay",
 
 test("provider requests strip access_programs and never add it", async () => {
   await withAgentDir(undefined, async () => {
-    const session = daybreakSession("db-request");
+    const session = await daybreakSession("db-request");
     await session.start();
     try {
       await session.run("on");
       const controller = getDaybreakBridge().get("db-request");
       controller?.report("blue", controller.getState().revision);
       const stripped = session.request({ model: "m", access_programs: ["daybreak_blue"] });
-      assert.ok(isJsonRecord(stripped) && !("access_programs" in stripped));
+      assert.ok(isRuntimeRecord(stripped) && !("access_programs" in stripped));
       const untouched = session.request({ model: "m" });
       assert.ok(
-        untouched === undefined || (isJsonRecord(untouched) && !("access_programs" in untouched)),
+        untouched === undefined ||
+          (isRuntimeRecord(untouched) && !("access_programs" in untouched)),
       );
     } finally {
-      session.stop();
+      await session.stop();
     }
   });
 });
 
 test("focused routing exposes setDaybreak beside setFast", async () => {
   await withAgentDir(undefined, async () => {
-    const session = daybreakSession("db-focused");
+    const session = await daybreakSession("db-focused");
     await session.start();
     try {
       const host: typeof globalThis & {
@@ -324,7 +320,7 @@ test("focused routing exposes setDaybreak beside setFast", async () => {
       assert.equal(session.state()?.requested, true);
       assert.equal(focused.setDaybreak("status"), "Daybreak: requested; checking availability");
     } finally {
-      session.stop();
+      await session.stop();
     }
   });
 });
@@ -347,8 +343,12 @@ test("preferences: daybreak defaults false, parses, and writes through /preferen
       ["daybreak off", "daybreak on"],
     );
     const notices: string[] = [];
-    const ctx = reinterpretHostValue<ExtensionCommandContext>({
-      ui: { notify: (message: string) => notices.push(message) },
+    const ctx = makeExtensionCommandContext({
+      ui: makeExtensionUIContext({
+        notify: (message) => {
+          notices.push(message);
+        },
+      }),
     });
     assert.deepEqual(resolveAgentPreferencesArgs("daybreak", ctx), {
       open: true,
@@ -436,7 +436,7 @@ test("openai sign-in Daybreak is unavailable with a reason and never sends acces
   try {
     assert.equal(controller?.getState().outcome, "auth-not-eligible");
     const stripped = request?.({ model: "m", access_programs: ["daybreak_blue"] }, signIn);
-    assert.ok(isJsonRecord(stripped) && !("access_programs" in stripped));
+    assert.ok(isRuntimeRecord(stripped) && !("access_programs" in stripped));
     assert.equal(request?.({ model: "m" }, signIn), undefined);
     assert.equal(
       daybreakStatusValue(controller?.getState(), true),

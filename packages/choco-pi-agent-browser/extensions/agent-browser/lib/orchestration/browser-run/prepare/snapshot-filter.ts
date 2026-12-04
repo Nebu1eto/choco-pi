@@ -40,6 +40,16 @@ interface SnapshotFilterRequest {
   viewport?: boolean;
 }
 
+function readOptionValue(commandTokens: string[], index: number): string | undefined {
+  const value = commandTokens[index + 1];
+  return value !== undefined && !value.startsWith("-") ? value : undefined;
+}
+
+function parseRoleFilter(value: string): string | undefined {
+  const roleMatch = /^role=(.+)$/i.exec(value.trim());
+  return roleMatch?.[1] ? roleMatch[1].trim().toLowerCase() : undefined;
+}
+
 function parseSnapshotFilterRequest(commandTokens: string[]): SnapshotFilterRequest | undefined {
   if (commandTokens[0] !== "snapshot") return undefined;
   const cleanArgs: string[] = [];
@@ -47,26 +57,18 @@ function parseSnapshotFilterRequest(commandTokens: string[]): SnapshotFilterRequ
   let search: string | undefined;
   for (let index = 0; index < commandTokens.length; index += 1) {
     const token = commandTokens[index];
-    if (token === "--viewport") continue;
-    if (token === "--diff") continue;
-    if (token === "--search") {
-      const value = commandTokens[index + 1];
-      if (value !== undefined && !value.startsWith("-")) {
-        search = value;
-        index += 1;
-        continue;
-      }
+    if (token === "--viewport" || token === "--diff") continue;
+    const value =
+      token === "--search" || token === "--filter"
+        ? readOptionValue(commandTokens, index)
+        : undefined;
+    if (value === undefined) {
+      cleanArgs.push(token);
+      continue;
     }
-    if (token === "--filter") {
-      const value = commandTokens[index + 1];
-      if (value !== undefined && !value.startsWith("-")) {
-        const roleMatch = /^role=(.+)$/i.exec(value.trim());
-        if (roleMatch?.[1]) role = roleMatch[1].trim().toLowerCase();
-        index += 1;
-        continue;
-      }
-    }
-    cleanArgs.push(token);
+    if (token === "--search") search = value;
+    else role = parseRoleFilter(value) ?? role;
+    index += 1;
   }
   const viewport = commandTokens.includes("--viewport");
   const diff = commandTokens.includes("--diff");
@@ -122,6 +124,42 @@ function buildSnapshotDiff(
   };
 }
 
+function refMatchesFilter(
+  refValue: RuntimeRecord<RuntimeValue>,
+  request: SnapshotFilterRequest,
+  normalizedSearch: string | undefined,
+): boolean {
+  const role = hasRuntimeType(refValue.role, "string") ? refValue.role.toLowerCase() : "";
+  const name = hasRuntimeType(refValue.name, "string") ? refValue.name : "";
+  const roleMatches = request.role ? role === request.role : true;
+  const searchMatches = normalizedSearch
+    ? `${role} ${name}`.toLowerCase().includes(normalizedSearch)
+    : true;
+  return roleMatches && searchMatches;
+}
+
+function findMatchingRefIds(
+  refs: RuntimeRecord<RuntimeValue>,
+  request: SnapshotFilterRequest,
+  normalizedSearch: string | undefined,
+): Set<string> {
+  const matchingRefIds = new Set<string>();
+  for (const [refId, refValue] of Object.entries(refs)) {
+    if (isRecord(refValue) && refMatchesFilter(refValue, request, normalizedSearch))
+      matchingRefIds.add(refId);
+  }
+  return matchingRefIds;
+}
+
+function describeSnapshotFilter(request: SnapshotFilterRequest): string {
+  return [
+    request.role ? `role=${request.role}` : undefined,
+    request.search ? `search=${JSON.stringify(request.search)}` : undefined,
+  ]
+    .filter((part): part is string => part !== undefined)
+    .join(", ");
+}
+
 function filterSnapshotData(
   data: SnapshotCommandData,
   request: SnapshotFilterRequest,
@@ -130,17 +168,7 @@ function filterSnapshotData(
   const refs = isRecord(data.refs) ? data.refs : {};
   const snapshot = hasRuntimeType(data.snapshot, "string") ? data.snapshot : "";
   const normalizedSearch = request.search?.trim().toLowerCase();
-  const matchingRefIds = new Set<string>();
-  for (const [refId, refValue] of Object.entries(refs)) {
-    if (!isRecord(refValue)) continue;
-    const role = hasRuntimeType(refValue.role, "string") ? refValue.role.toLowerCase() : "";
-    const name = hasRuntimeType(refValue.name, "string") ? refValue.name : "";
-    const roleMatches = request.role ? role === request.role : true;
-    const searchMatches = normalizedSearch
-      ? `${role} ${name}`.toLowerCase().includes(normalizedSearch)
-      : true;
-    if (roleMatches && searchMatches) matchingRefIds.add(refId);
-  }
+  const matchingRefIds = findMatchingRefIds(refs, request, normalizedSearch);
   const lines = snapshot.split(/\r?\n/);
   const visibleLines = lines.filter((line) => {
     const normalizedLine = line.toLowerCase();
@@ -152,16 +180,10 @@ function filterSnapshotData(
   const filteredRefs = Object.fromEntries(
     Object.entries(refs).filter(([refId]) => matchingRefIds.has(refId)),
   );
-  const description = [
-    request.role ? `role=${request.role}` : undefined,
-    request.search ? `search=${JSON.stringify(request.search)}` : undefined,
-  ]
-    .filter((part): part is string => part !== undefined)
-    .join(", ");
   const filteredSnapshot =
     visibleLines.length > 0
       ? visibleLines.join("\n")
-      : `(no snapshot lines matched ${description})`;
+      : `(no snapshot lines matched ${describeSnapshotFilter(request)})`;
   return {
     data: { ...data, refs: filteredRefs, snapshot: filteredSnapshot },
     matchedRefs: Object.keys(filteredRefs).length,
@@ -171,7 +193,7 @@ function filterSnapshotData(
   };
 }
 
-export async function trySnapshotFilter(options: {
+interface SnapshotFilterOptions {
   artifactManifest?: SessionArtifactManifest;
   commandTokens: string[];
   compatibilityWorkaround?: CompatibilityWorkaround;
@@ -189,9 +211,72 @@ export async function trySnapshotFilter(options: {
   sessionPageStateUpdate: ReturnType<BrowserRunOptions["state"]["sessionPageState"]["beginUpdate"]>;
   signal?: AbortSignal;
   usedImplicitSession: boolean;
-}): Promise<SnapshotFilterResult | undefined> {
-  const request = parseSnapshotFilterRequest(options.commandTokens);
-  if (!request || !options.sessionName) return undefined;
+}
+
+interface SnapshotFilterOutcome {
+  diff: SnapshotDiffSummary | undefined;
+  filtered: FilteredSnapshotData;
+  fullSnapshot: SessionRefSnapshot | undefined;
+  request: SnapshotFilterRequest;
+  summary: string;
+  viewport: Awaited<ReturnType<typeof collectScrollPositionSnapshot>>;
+}
+
+function isContentFilter(request: SnapshotFilterRequest): boolean {
+  return Boolean(request.role) || Boolean(request.search);
+}
+
+function countSnapshotRefs(snapshotData: RuntimeRecord<RuntimeValue>): number {
+  return isRecord(snapshotData.refs) ? Object.keys(snapshotData.refs).length : 0;
+}
+
+function buildUnfilteredSnapshotData(
+  snapshotData: SnapshotCommandData,
+): FilteredSnapshotData | undefined {
+  if (!isRecord(snapshotData)) return undefined;
+  const snapshotText = hasRuntimeType(snapshotData.snapshot, "string")
+    ? snapshotData.snapshot
+    : undefined;
+  const snapshotLineCount =
+    snapshotText?.split(/\r?\n/).filter((line) => line.length > 0).length ?? 0;
+  return {
+    data: snapshotData,
+    matchedRefs: countSnapshotRefs(snapshotData),
+    totalLines: snapshotLineCount,
+    totalRefs: countSnapshotRefs(snapshotData),
+    visibleLines: snapshotLineCount,
+  };
+}
+
+function buildContentFilterSummary(
+  request: SnapshotFilterRequest,
+  filtered: FilteredSnapshotData,
+): string {
+  const roleText = request.role ? ` role=${request.role}` : "";
+  const searchText = request.search ? ` search ${JSON.stringify(request.search)}` : "";
+  const lineNoun = filtered.visibleLines === 1 ? "line" : "lines";
+  return `Snapshot filter: ${filtered.matchedRefs}/${filtered.totalRefs} direct refs matched${roleText}${searchText}; ${filtered.visibleLines} surrounding snapshot ${lineNoun} shown.`;
+}
+
+function buildSnapshotFilterSummary(
+  request: SnapshotFilterRequest,
+  filtered: FilteredSnapshotData,
+  diff: SnapshotDiffSummary | undefined,
+): string {
+  if (isContentFilter(request)) return buildContentFilterSummary(request, filtered);
+  if (request.diff) return diff?.summary ?? "Snapshot diff unavailable.";
+  return "Snapshot viewport metadata collected.";
+}
+
+function buildViewportText(viewport: SnapshotFilterOutcome["viewport"]): string | undefined {
+  if (!viewport) return undefined;
+  return `Viewport: ${viewport.innerWidth}×${viewport.innerHeight}, scroll ${viewport.scrollX},${viewport.scrollY}, document ${viewport.scrollWidth}×${viewport.scrollHeight}, sampled scroll containers ${viewport.containers.length}/${viewport.containerCount}.`;
+}
+
+async function collectSnapshotFilterOutcome(
+  options: SnapshotFilterOptions & { sessionName: string },
+  request: SnapshotFilterRequest,
+): Promise<SnapshotFilterOutcome | undefined> {
   const snapshotData = await runSessionCommandData({
     args: request.cleanArgs,
     cwd: options.cwd,
@@ -199,24 +284,9 @@ export async function trySnapshotFilter(options: {
     sessionName: options.sessionName,
     signal: options.signal,
   });
-  const snapshotText =
-    isRecord(snapshotData) && hasRuntimeType(snapshotData.snapshot, "string")
-      ? snapshotData.snapshot
-      : undefined;
-  const snapshotLineCount =
-    snapshotText?.split(/\r?\n/).filter((line) => line.length > 0).length ?? 0;
-  const filtered: FilteredSnapshotData | undefined =
-    request.role || request.search
-      ? filterSnapshotData(snapshotData, request)
-      : isRecord(snapshotData)
-        ? {
-            data: snapshotData,
-            matchedRefs: isRecord(snapshotData.refs) ? Object.keys(snapshotData.refs).length : 0,
-            totalLines: snapshotLineCount,
-            totalRefs: isRecord(snapshotData.refs) ? Object.keys(snapshotData.refs).length : 0,
-            visibleLines: snapshotLineCount,
-          }
-        : undefined;
+  const filtered = isContentFilter(request)
+    ? filterSnapshotData(snapshotData, request)
+    : buildUnfilteredSnapshotData(snapshotData);
   if (!filtered) return undefined;
   const viewport = request.viewport
     ? await collectScrollPositionSnapshot({
@@ -236,29 +306,43 @@ export async function trySnapshotFilter(options: {
       snapshot: fullSnapshot,
       update: options.sessionPageStateUpdate,
     });
-  const presentation = await buildSnapshotPresentation(
-    filtered.data,
-    options.persistentArtifactStore,
-    options.artifactManifest,
-  );
-  const summary =
-    request.role || request.search
-      ? `Snapshot filter: ${filtered.matchedRefs}/${filtered.totalRefs} direct refs matched${request.role ? ` role=${request.role}` : ""}${request.search ? ` search ${JSON.stringify(request.search)}` : ""}; ${filtered.visibleLines} surrounding snapshot line${filtered.visibleLines === 1 ? "" : "s"} shown.`
-      : request.diff
-        ? (diff?.summary ?? "Snapshot diff unavailable.")
-        : "Snapshot viewport metadata collected.";
-  const viewportText = viewport
-    ? `Viewport: ${viewport.innerWidth}×${viewport.innerHeight}, scroll ${viewport.scrollX},${viewport.scrollY}, document ${viewport.scrollWidth}×${viewport.scrollHeight}, sampled scroll containers ${viewport.containers.length}/${viewport.containerCount}.`
-    : undefined;
-  const diffText = diff && (request.role || request.search) ? diff.summary : undefined;
-  const prefix = [summary, diffText, viewportText]
+  const summary = buildSnapshotFilterSummary(request, filtered, diff);
+  return { diff, filtered, fullSnapshot, request, summary, viewport };
+}
+
+function buildSnapshotFilterDetail(outcome: SnapshotFilterOutcome) {
+  const { filtered, request } = outcome;
+  if (!isContentFilter(request)) return undefined;
+  return {
+    cleanArgs: request.cleanArgs,
+    matchedRefs: filtered.matchedRefs,
+    role: request.role,
+    search: request.search,
+    totalLines: filtered.totalLines,
+    totalRefs: filtered.totalRefs,
+    visibleLines: filtered.visibleLines,
+  };
+}
+
+function prefixSnapshotPresentation(
+  presentation: Awaited<ReturnType<typeof buildSnapshotPresentation>>,
+  outcome: SnapshotFilterOutcome,
+): void {
+  const diffText =
+    outcome.diff && isContentFilter(outcome.request) ? outcome.diff.summary : undefined;
+  const prefix = [outcome.summary, diffText, buildViewportText(outcome.viewport)]
     .filter((line): line is string => line !== undefined)
     .join("\n");
-  if (presentation.content[0]?.type === "text")
-    presentation.content[0] = {
-      ...presentation.content[0],
-      text: `${prefix}\n\n${presentation.content[0].text}`,
-    };
+  const [first] = presentation.content;
+  if (first?.type === "text")
+    presentation.content[0] = { ...first, text: `${prefix}\n\n${first.text}` };
+}
+
+function buildSnapshotFilterResult(
+  options: SnapshotFilterOptions & { sessionName: string },
+  outcome: SnapshotFilterOutcome,
+  presentation: Awaited<ReturnType<typeof buildSnapshotPresentation>>,
+): SnapshotFilterResult {
   return {
     artifactManifest: presentation.artifactManifest,
     result: {
@@ -273,22 +357,11 @@ export async function trySnapshotFilter(options: {
         effectiveArgs: options.effectiveArgs,
         fullOutputPath: presentation.fullOutputPath,
         fullOutputPaths: presentation.fullOutputPaths,
-        refSnapshot: fullSnapshot,
+        refSnapshot: outcome.fullSnapshot,
         sessionMode: options.sessionMode,
-        snapshotDiff: diff,
-        snapshotFilter:
-          request.role || request.search
-            ? {
-                cleanArgs: request.cleanArgs,
-                matchedRefs: filtered.matchedRefs,
-                role: request.role,
-                search: request.search,
-                totalLines: filtered.totalLines,
-                totalRefs: filtered.totalRefs,
-                visibleLines: filtered.visibleLines,
-              }
-            : undefined,
-        snapshotViewport: viewport,
+        snapshotDiff: outcome.diff,
+        snapshotFilter: buildSnapshotFilterDetail(outcome),
+        snapshotViewport: outcome.viewport,
         ...buildAgentBrowserResultCategoryDetails({
           args: options.effectiveArgs,
           command: "snapshot",
@@ -300,9 +373,27 @@ export async function trySnapshotFilter(options: {
           options.namespace,
           options.managedSessionRestoreDisabled(),
         ),
-        summary,
+        summary: outcome.summary,
       },
       isError: false,
     },
   };
+}
+
+export async function trySnapshotFilter(
+  options: SnapshotFilterOptions,
+): Promise<SnapshotFilterResult | undefined> {
+  const request = parseSnapshotFilterRequest(options.commandTokens);
+  const { sessionName } = options;
+  if (!request || !sessionName) return undefined;
+  const sessionOptions = { ...options, sessionName };
+  const outcome = await collectSnapshotFilterOutcome(sessionOptions, request);
+  if (!outcome) return undefined;
+  const presentation = await buildSnapshotPresentation(
+    outcome.filtered.data,
+    options.persistentArtifactStore,
+    options.artifactManifest,
+  );
+  prefixSnapshotPresentation(presentation, outcome);
+  return buildSnapshotFilterResult(sessionOptions, outcome, presentation);
 }

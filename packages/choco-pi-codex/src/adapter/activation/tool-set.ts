@@ -5,24 +5,35 @@ interface StatusTheme {
   fg(role: string, text: string): string;
 }
 
-function formatStatusText(suffix: string, theme?: StatusTheme | undefined): string {
+function formatStatusText(suffix: string, theme?: StatusTheme): string {
   if (!theme) return `${STATUS_TEXT}${suffix}`;
   return `${theme.fg("accent", STATUS_TEXT)}${suffix ? theme.fg("dim", suffix) : ""}`;
 }
 
-export function buildExtraToolsOnlyStatusText(
-  tools: string[],
-  theme?: StatusTheme | undefined,
-): string {
+export function buildExtraToolsOnlyStatusText(tools: string[], theme?: StatusTheme): string {
   return formatStatusText(
     ` • extra tools${tools.length > 0 ? `: ${tools.join(", ")}` : ""}`,
     theme,
   );
 }
 
+type StatusMode = "normal" | "code" | "notebook";
+
+function modeStatusLabel(mode: StatusMode | undefined): string | undefined {
+  if (mode === "notebook") return "notebook mode";
+  if (mode === "code") return "code mode";
+  return undefined;
+}
+
+function abbreviateVerbosity(verbosity: string | undefined): string | undefined {
+  if (verbosity === "medium") return "mid";
+  if (verbosity === "high") return "hi";
+  return verbosity;
+}
+
 export function buildStatusText(
   options: {
-    mode?: "normal" | "code" | "notebook" | undefined;
+    mode?: StatusMode | undefined;
     verbosity?: string | undefined;
     webSearch?: boolean | undefined;
     fast: boolean;
@@ -31,14 +42,10 @@ export function buildStatusText(
     compaction?: boolean | undefined;
     weeklyUsageLeft?: number | undefined;
   },
-  theme?: StatusTheme | undefined,
+  theme?: StatusTheme,
 ): string {
   const extras = [
-    options.mode === "notebook"
-      ? "notebook mode"
-      : options.mode === "code"
-        ? "code mode"
-        : undefined,
+    modeStatusLabel(options.mode),
     options.useOnAllModels ? "all models" : undefined,
     options.additionalProvider ? "additional provider" : undefined,
     options.webSearch ? "web search" : undefined,
@@ -50,12 +57,7 @@ export function buildStatusText(
   ]
     .filter(Boolean)
     .join(" • ");
-  const verbosity =
-    options.verbosity === "medium"
-      ? "mid"
-      : options.verbosity === "high"
-        ? "hi"
-        : options.verbosity;
+  const verbosity = abbreviateVerbosity(options.verbosity);
   return formatStatusText(
     `${verbosity ? ` V: ${verbosity}` : ""}${extras ? ` • ${extras}` : ""}`,
     theme,

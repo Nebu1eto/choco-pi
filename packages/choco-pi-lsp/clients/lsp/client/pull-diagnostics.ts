@@ -81,6 +81,28 @@ function aggregatePullOutcomes(
     : { status: "unavailable" };
 }
 
+interface RelatedDocumentReport {
+  kind?: string;
+  resultId?: string;
+  items?: LSPDiagnostic[];
+}
+
+interface DocumentDiagnosticReport extends RelatedDocumentReport {
+  relatedDocuments?: Record<string, RelatedDocumentReport>;
+}
+
+interface PullRequest {
+  normalizedPath: string;
+  identifier: string | undefined;
+  sourceKey: string;
+  previousResultId: string | undefined;
+  generation: number;
+  requestSequence: number;
+  startedAt: number;
+  timeoutMs: number;
+  promise: Promise<DocumentDiagnosticReport | undefined>;
+}
+
 async function pullDiagnosticSource(
   state: LSPClientState,
   filePath: string,
@@ -90,121 +112,30 @@ async function pullDiagnosticSource(
   if (!isClientAlive(state)) return { status: "unavailable" };
   const normalizedPath = normalizeMapKey(filePath);
   if (budgetMs < PULL_MIN_USABLE_BUDGET_MS) {
-    emitBounded(
-      "lsp_pull_skipped_budget_exhausted",
-      `${state.serverId}::${pullSourceKey(normalizedPath, identifier)}`,
-      {
-        type: "phase",
-        filePath: normalizedPath,
-        durationMs: 0,
-        metadata: {
-          identifier: identifier ?? "bare",
-          remainingBudgetMs: budgetMs,
-          server: state.serverId,
-        },
-      },
-      {
-        ledgerKind: "lsp-pull-skipped-budget-exhausted",
-        reason: `pull skipped on ${state.serverId}: budget already exhausted (${budgetMs}ms remaining)`,
-      },
-    );
+    recordPullSkippedForBudget({
+      server: state.serverId,
+      scope: normalizedPath,
+      subject: pullSourceKey(normalizedPath, identifier),
+      identifier,
+      budgetMs,
+      label: "pull",
+    });
     return { status: "unavailable" };
   }
-  const uri = pathToFileURL(filePath).href;
-  const sourceKey = pullSourceKey(normalizedPath, identifier);
-  const previousResultId = state.pullResultIds.get(sourceKey);
-  const generation = pullGenerationFor(state, normalizedPath);
-  const requestSequence = claimPullRequestSequence(state, sourceKey);
-  const requestStartedAt = Date.now();
-  const effectiveTimeoutMs = Math.max(1, Math.min(PULL_REQUEST_TIMEOUT_MS, budgetMs));
-  const requestPromise = safeSendRequest<{
-    kind?: string;
-    resultId?: string;
-    items?: LSPDiagnostic[];
-    relatedDocuments?: Record<
-      string,
-      { kind?: string; resultId?: string; items?: LSPDiagnostic[] }
-    >;
-  }>(state.connection, "textDocument/diagnostic", {
-    textDocument: { uri },
-    ...(identifier !== undefined && { identifier }),
-    ...(previousResultId !== undefined && { previousResultId }),
-  });
+  const request = sendPullRequest(state, filePath, normalizedPath, identifier, budgetMs);
   try {
-    const report = await withTimeout(requestPromise, effectiveTimeoutMs);
-
-    if (!report) {
-      recordPullFailure(state, "textDocument/diagnostic", new Error("empty response"));
-      return { status: "unavailable" };
-    }
-
-    const now = Date.now();
-    const sentHash = state.documentContentHashes.get(normalizedPath)?.hash;
-    if (
-      pullGenerationFor(state, normalizedPath) !== generation ||
-      !isNewestPullRequest(state, sourceKey, requestSequence)
-    ) {
-      return { status: "unavailable" };
-    }
-    let primaryCount: number;
-    if (report.kind === "unchanged") {
-      primaryCount = pullSourceDiagnostics(state, normalizedPath, identifier).length;
-      state.documentPullDiagnosticTimestamps.set(normalizedPath, now);
-    } else {
-      const primaryItems = normalizeLspDiagnostics(report.items ?? []);
-      storePullSourceDiagnostics(state, normalizedPath, identifier, primaryItems);
-      state.documentPullDiagnosticTimestamps.set(normalizedPath, now);
-      bumpDiagnosticsVersion(state, normalizedPath);
-      state.diagnosticBindings.set(normalizedPath, { contentHash: sentHash });
-      primaryCount = primaryItems.length;
-    }
-    let totalCount = primaryCount;
-    if (report.resultId !== undefined) {
-      state.pullResultIds.set(sourceKey, report.resultId);
-    } else {
-      state.pullResultIds.delete(sourceKey);
-    }
-
-    if (report.relatedDocuments) {
-      for (const [relatedUri, related] of Object.entries(report.relatedDocuments)) {
-        const relatedPath = uriToPath(relatedUri);
-        const relatedNormalized = normalizeMapKey(relatedPath);
-        if (related?.kind === "unchanged") {
-          totalCount += pullSourceDiagnostics(state, relatedNormalized, identifier).length;
-          state.documentPullDiagnosticTimestamps.set(relatedNormalized, now);
-        } else {
-          const relatedItems = normalizeLspDiagnostics(related?.items ?? []);
-          storePullSourceDiagnostics(state, relatedNormalized, identifier, relatedItems);
-          state.documentPullDiagnosticTimestamps.set(relatedNormalized, now);
-          state.diagnosticBindings.delete(relatedNormalized);
-          totalCount += relatedItems.length;
-        }
-        if (related?.resultId !== undefined) {
-          state.pullResultIds.set(pullSourceKey(relatedNormalized, identifier), related.resultId);
-        }
-      }
-    }
-
-    state.diagnosticEmitter.emit("diagnostics", normalizedPath);
-    return totalCount > 0
-      ? { status: "found", count: totalCount, primaryCount }
-      : { status: "clean" };
+    const report = await withTimeout(request.promise, request.timeoutMs);
+    return applyPullReport(state, request, report);
   } catch (err) {
-    if (isPullTimeoutError(err, effectiveTimeoutMs)) {
-      recordPullTimeoutTelemetry({
+    if (isPullTimeoutError(err, request.timeoutMs)) {
+      recordPullTimeout({
+        requestPromise: request.promise,
         scope: normalizedPath,
         identifier,
-        effectiveBudgetMs: effectiveTimeoutMs,
-        hadPreviousResultId: previousResultId !== undefined,
-        elapsedMs: Date.now() - requestStartedAt,
-        server: state.serverId,
-      });
-      armLateAnswerTelemetry({
-        requestPromise,
-        scope: normalizedPath,
-        identifier,
-        subject: sourceKey,
-        requestStartedAt,
+        subject: request.sourceKey,
+        effectiveBudgetMs: request.timeoutMs,
+        hadPreviousResultId: request.previousResultId !== undefined,
+        requestStartedAt: request.startedAt,
         server: state.serverId,
       });
     }
@@ -213,11 +144,203 @@ async function pullDiagnosticSource(
   }
 }
 
-export function isPullTimeoutError<T>(err: T, timeoutMs: number): boolean {
-  return err instanceof Error && err.message === `Timeout after ${timeoutMs}ms`;
+function sendPullRequest(
+  state: LSPClientState,
+  filePath: string,
+  normalizedPath: string,
+  identifier: string | undefined,
+  budgetMs: number,
+): PullRequest {
+  const uri = pathToFileURL(filePath).href;
+  const sourceKey = pullSourceKey(normalizedPath, identifier);
+  const previousResultId = state.pullResultIds.get(sourceKey);
+  const generation = pullGenerationFor(state, normalizedPath);
+  const requestSequence = claimPullRequestSequence(state, sourceKey);
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(1, Math.min(PULL_REQUEST_TIMEOUT_MS, budgetMs));
+  const promise = safeSendRequest<DocumentDiagnosticReport>(
+    state.connection,
+    "textDocument/diagnostic",
+    {
+      textDocument: { uri },
+      ...(identifier !== undefined && { identifier }),
+      ...(previousResultId !== undefined && { previousResultId }),
+    },
+  );
+  return {
+    normalizedPath,
+    identifier,
+    sourceKey,
+    previousResultId,
+    generation,
+    requestSequence,
+    startedAt,
+    timeoutMs,
+    promise,
+  };
 }
 
-export function recordPullTimeoutTelemetry(args: {
+function applyPullReport(
+  state: LSPClientState,
+  request: PullRequest,
+  report: DocumentDiagnosticReport | undefined,
+): PullSourceOutcome {
+  if (!report) {
+    recordPullFailure(state, "textDocument/diagnostic", new Error("empty response"));
+    return { status: "unavailable" };
+  }
+  const now = Date.now();
+  const sentHash = state.documentContentHashes.get(request.normalizedPath)?.hash;
+  if (isSupersededPull(state, request)) return { status: "unavailable" };
+  const primaryCount = storePrimaryReport(state, request, report, now, sentHash);
+  rememberPullResultId(state, request.sourceKey, report.resultId);
+  const relatedCount = storeRelatedReports(state, request.identifier, report.relatedDocuments, now);
+  const totalCount = primaryCount + relatedCount;
+  state.diagnosticEmitter.emit("diagnostics", request.normalizedPath);
+  if (totalCount === 0) return { status: "clean" };
+  return { status: "found", count: totalCount, primaryCount };
+}
+
+function isSupersededPull(state: LSPClientState, request: PullRequest): boolean {
+  return (
+    pullGenerationFor(state, request.normalizedPath) !== request.generation ||
+    !isNewestPullRequest(state, request.sourceKey, request.requestSequence)
+  );
+}
+
+function storePrimaryReport(
+  state: LSPClientState,
+  request: PullRequest,
+  report: DocumentDiagnosticReport,
+  now: number,
+  sentHash: string | undefined,
+): number {
+  const { normalizedPath, identifier } = request;
+  if (report.kind === "unchanged") {
+    const unchangedCount = pullSourceDiagnostics(state, normalizedPath, identifier).length;
+    state.documentPullDiagnosticTimestamps.set(normalizedPath, now);
+    return unchangedCount;
+  }
+  const primaryItems = normalizeLspDiagnostics(report.items ?? []);
+  storePullSourceDiagnostics(state, normalizedPath, identifier, primaryItems);
+  state.documentPullDiagnosticTimestamps.set(normalizedPath, now);
+  bumpDiagnosticsVersion(state, normalizedPath);
+  state.diagnosticBindings.set(normalizedPath, { contentHash: sentHash });
+  return primaryItems.length;
+}
+
+function rememberPullResultId(
+  state: LSPClientState,
+  sourceKey: string,
+  resultId: string | undefined,
+): void {
+  if (resultId !== undefined) {
+    state.pullResultIds.set(sourceKey, resultId);
+  } else {
+    state.pullResultIds.delete(sourceKey);
+  }
+}
+
+function storeRelatedReports(
+  state: LSPClientState,
+  identifier: string | undefined,
+  relatedDocuments: Record<string, RelatedDocumentReport> | undefined,
+  now: number,
+): number {
+  if (!relatedDocuments) return 0;
+  let count = 0;
+  for (const [relatedUri, related] of Object.entries(relatedDocuments)) {
+    count += storeRelatedReport(state, identifier, relatedUri, related, now);
+  }
+  return count;
+}
+
+function storeRelatedReport(
+  state: LSPClientState,
+  identifier: string | undefined,
+  relatedUri: string,
+  related: RelatedDocumentReport | undefined,
+  now: number,
+): number {
+  const relatedNormalized = normalizeMapKey(uriToPath(relatedUri));
+  let count: number;
+  if (related?.kind === "unchanged") {
+    count = pullSourceDiagnostics(state, relatedNormalized, identifier).length;
+    state.documentPullDiagnosticTimestamps.set(relatedNormalized, now);
+  } else {
+    const relatedItems = normalizeLspDiagnostics(related?.items ?? []);
+    storePullSourceDiagnostics(state, relatedNormalized, identifier, relatedItems);
+    state.documentPullDiagnosticTimestamps.set(relatedNormalized, now);
+    state.diagnosticBindings.delete(relatedNormalized);
+    count = relatedItems.length;
+  }
+  if (related?.resultId !== undefined) {
+    state.pullResultIds.set(pullSourceKey(relatedNormalized, identifier), related.resultId);
+  }
+  return count;
+}
+
+export function recordPullSkippedForBudget(args: {
+  server: string;
+  scope: string;
+  subject: string;
+  identifier: string | undefined;
+  budgetMs: number;
+  label: "pull" | "workspace pull";
+}): void {
+  emitBounded(
+    "lsp_pull_skipped_budget_exhausted",
+    `${args.server}::${args.subject}`,
+    {
+      type: "phase",
+      filePath: args.scope,
+      durationMs: 0,
+      metadata: {
+        identifier: args.identifier ?? "bare",
+        remainingBudgetMs: args.budgetMs,
+        server: args.server,
+      },
+    },
+    {
+      ledgerKind: "lsp-pull-skipped-budget-exhausted",
+      reason: `${args.label} skipped on ${args.server}: budget already exhausted (${args.budgetMs}ms remaining)`,
+    },
+  );
+}
+
+export function recordPullTimeout(args: {
+  requestPromise: Promise<unknown>;
+  scope: string;
+  identifier: string | undefined;
+  subject: string;
+  effectiveBudgetMs: number;
+  hadPreviousResultId: boolean;
+  requestStartedAt: number;
+  server: string;
+}): void {
+  recordPullTimeoutTelemetry({
+    scope: args.scope,
+    identifier: args.identifier,
+    effectiveBudgetMs: args.effectiveBudgetMs,
+    hadPreviousResultId: args.hadPreviousResultId,
+    elapsedMs: Date.now() - args.requestStartedAt,
+    server: args.server,
+  });
+  armLateAnswerTelemetry({
+    requestPromise: args.requestPromise,
+    scope: args.scope,
+    identifier: args.identifier,
+    subject: args.subject,
+    requestStartedAt: args.requestStartedAt,
+    server: args.server,
+  });
+}
+
+export function isPullTimeoutError(cause: unknown, timeoutMs: number): boolean {
+  return cause instanceof Error && cause.message === `Timeout after ${timeoutMs}ms`;
+}
+
+function recordPullTimeoutTelemetry(args: {
   scope: string;
   identifier: string | undefined;
   effectiveBudgetMs: number;
@@ -246,7 +369,7 @@ export function recordPullTimeoutTelemetry(args: {
   );
 }
 
-export function armLateAnswerTelemetry(args: {
+function armLateAnswerTelemetry(args: {
   requestPromise: Promise<unknown>;
   scope: string;
   identifier: string | undefined;
@@ -274,10 +397,10 @@ export function armLateAnswerTelemetry(args: {
         );
       } catch {}
     },
-    (err) => {
+    (cause: unknown) => {
       try {
         const elapsedMs = Date.now() - args.requestStartedAt;
-        const candidate: ErrorDetails = isErrorDetails(err) ? err : {};
+        const candidate: ErrorDetails = isErrorDetails(cause) ? cause : {};
         const code = candidate.code;
         emitBounded(
           "lsp_pull_late_rejection",
@@ -304,12 +427,12 @@ export function armLateAnswerTelemetry(args: {
 
 const PULL_FAILURE_HISTORY_LIMIT = 10;
 
-export function recordPullFailure<T>(
+export function recordPullFailure(
   state: LSPClientState,
   method: LSPPullFailure["method"],
-  error: T,
+  cause: unknown,
 ): void {
-  const candidate: ErrorDetails = isErrorDetails(error) ? error : {};
+  const candidate: ErrorDetails = isErrorDetails(cause) ? cause : {};
   const message = candidate.message ?? "";
   const unsupportedMessage = /^(?:method not found|unknown method|unsupported method)(?::|$)/i;
   if (
@@ -321,7 +444,7 @@ export function recordPullFailure<T>(
   const failure: LSPPullFailure = {
     timestamp: Date.now(),
     method,
-    message: candidate.message ?? String(error),
+    message: candidate.message ?? String(cause),
   };
   if (candidate.code !== undefined) failure.code = candidate.code;
   state.pullFailureHistory.push(failure);

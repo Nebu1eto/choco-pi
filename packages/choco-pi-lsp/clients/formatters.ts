@@ -27,6 +27,7 @@ import {
   findPSScriptAnalyzerConfigPath,
   getAutoInstallToolIdForFormatter,
   getFormatterPolicyForFile,
+  type FormatterPolicy,
   getSmartDefaultFormatterName,
   hasBiomeConfig,
   hasBlackConfig,
@@ -124,10 +125,12 @@ async function findUp(
 
 const WHICH_BUDGET_MS = 5000;
 
-const whichLatchByCommand = new Map<
-  string,
-  { latch: AvailabilityLatch; resolved: string | null }
->();
+interface WhichLatchEntry {
+  latch: AvailabilityLatch;
+  resolved: string | null;
+}
+
+const whichLatchByCommand = new Map<string, WhichLatchEntry>();
 
 const whichTransientCommands = new Set<string>();
 
@@ -139,6 +142,11 @@ interface CandidateOutcome {
   name: string;
   verdict: CandidateVerdict;
   stalledCommands: string[];
+}
+
+function candidateVerdict(detected: boolean, stalledCommands: string[]): CandidateVerdict {
+  if (detected) return "available";
+  return stalledCommands.length > 0 ? "unreachable" : "missing";
 }
 
 async function detectCandidate(
@@ -159,7 +167,7 @@ async function detectCandidate(
     ...(error !== undefined && { error }),
     outcome: {
       name: formatter.name,
-      verdict: detected ? "available" : stalledCommands.length > 0 ? "unreachable" : "missing",
+      verdict: candidateVerdict(detected, stalledCommands),
       stalledCommands,
     },
   };
@@ -201,47 +209,55 @@ function noteCooldownServedVerdict(command: string, latch: AvailabilityLatch): v
   });
 }
 
-async function which(command: string): Promise<string | null> {
-  probedCommandsStorage.getStore()?.add(command);
-  let entry = whichLatchByCommand.get(command);
-  if (!entry) {
-    entry = { latch: createAvailabilityLatch(), resolved: null };
-    whichLatchByCommand.set(command, entry);
-  }
-  const memo = entry.latch.read();
-  if (memo !== null) {
-    if (!memo) noteCooldownServedVerdict(command, entry.latch);
-    return memo ? entry.resolved : null;
-  }
+type SpawnOutcome = Awaited<ReturnType<typeof safeSpawnAsync>>;
 
-  const stallSampler = startHostStallSampler();
-  const startedAt = Date.now();
-  const result = await safeSpawnAsync(process.platform === "win32" ? "where" : "which", [command], {
-    timeout: WHICH_BUDGET_MS,
+function whichLatchEntry(command: string): WhichLatchEntry {
+  const existing = whichLatchByCommand.get(command);
+  if (existing) return existing;
+  const entry: WhichLatchEntry = { latch: createAvailabilityLatch(), resolved: null };
+  whichLatchByCommand.set(command, entry);
+  return entry;
+}
+
+function firstResolvedPath(result: SpawnOutcome): string | null {
+  if (result.error || result.status !== 0) return null;
+  return result.stdout?.trim().split(/\r?\n/)[0] ?? null;
+}
+
+interface WhichProbeTiming {
+  readonly elapsedMs: number;
+  readonly hostStallMs: number;
+}
+
+function recordWhichResolved(
+  command: string,
+  entry: WhichLatchEntry,
+  resolved: string,
+  timing: WhichProbeTiming,
+): void {
+  entry.resolved = resolved;
+  entry.latch.noteAvailable();
+  whichTransientCommands.delete(command);
+  cooldownRecordedForRetryAtMs.delete(command);
+  logAvailabilityDecision({
+    tool: command,
+    verdict: "available",
+    outcome: "success",
+    cause: "ok",
+    elapsedMs: timing.elapsedMs,
+    latched: true,
+    hostStallMs: timing.hostStallMs,
+    budgetMs: WHICH_BUDGET_MS,
   });
-  const hostStallMs = stallSampler.stop();
-  const elapsedMs = Date.now() - startedAt;
+}
 
-  const resolved =
-    !result.error && result.status === 0 ? (result.stdout?.trim().split(/\r?\n/)[0] ?? null) : null;
-  if (resolved) {
-    entry.resolved = resolved;
-    entry.latch.noteAvailable();
-    whichTransientCommands.delete(command);
-    cooldownRecordedForRetryAtMs.delete(command);
-    logAvailabilityDecision({
-      tool: command,
-      verdict: "available",
-      outcome: "success",
-      cause: "ok",
-      elapsedMs,
-      latched: true,
-      hostStallMs,
-      budgetMs: WHICH_BUDGET_MS,
-    });
-    return resolved;
-  }
-
+function recordWhichUnavailable(
+  command: string,
+  entry: WhichLatchEntry,
+  result: SpawnOutcome,
+  timing: WhichProbeTiming,
+): void {
+  const { elapsedMs, hostStallMs } = timing;
   entry.resolved = null;
   const proberRan = !result.error;
   const classified = classifyProbeFailure(result, {
@@ -268,6 +284,29 @@ async function which(command: string): Promise<string | null> {
     ...(retryAfterMs > 0 && { retryAfterMs }),
     budgetMs: WHICH_BUDGET_MS,
   });
+}
+
+async function which(command: string): Promise<string | null> {
+  probedCommandsStorage.getStore()?.add(command);
+  const entry = whichLatchEntry(command);
+  const memo = entry.latch.read();
+  if (memo !== null) {
+    if (!memo) noteCooldownServedVerdict(command, entry.latch);
+    return memo ? entry.resolved : null;
+  }
+
+  const stallSampler = startHostStallSampler();
+  const startedAt = Date.now();
+  const result = await safeSpawnAsync(process.platform === "win32" ? "where" : "which", [command], {
+    timeout: WHICH_BUDGET_MS,
+  });
+  const timing = { hostStallMs: stallSampler.stop(), elapsedMs: Date.now() - startedAt };
+  const resolved = firstResolvedPath(result);
+  if (resolved) {
+    recordWhichResolved(command, entry, resolved, timing);
+    return resolved;
+  }
+  recordWhichUnavailable(command, entry, result, timing);
   return null;
 }
 
@@ -502,8 +541,10 @@ export const biomeFormatter: FormatterInfo = {
     ".html",
     ".htm",
   ],
-  async detect(cwd: string) {
-    return hasBiomeConfig(cwd) || hasNearestPackageJsonDependency(cwd, "@biomejs/biome");
+  detect(cwd: string) {
+    return Promise.resolve(
+      hasBiomeConfig(cwd) || hasNearestPackageJsonDependency(cwd, "@biomejs/biome"),
+    );
   },
 };
 
@@ -546,11 +587,11 @@ export const prettierFormatter: FormatterInfo = {
     ".graphql",
     ".gql",
   ],
-  async detect(cwd: string) {
-    return (
+  detect(cwd: string) {
+    return Promise.resolve(
       hasPrettierConfig(cwd) ||
-      hasNearestPackageJsonDependency(cwd, "prettier") ||
-      hasNearestPackageJsonField(cwd, "prettier")
+        hasNearestPackageJsonDependency(cwd, "prettier") ||
+        hasNearestPackageJsonField(cwd, "prettier"),
     );
   },
 };
@@ -573,12 +614,12 @@ export const oxfmtFormatter: FormatterInfo = {
     return null;
   },
   extensions: [...OXFMT_SUPPORTED_EXTENSIONS],
-  async detect(cwd: string) {
-    return (
+  detect(cwd: string) {
+    return Promise.resolve(
       hasOxfmtConfig(cwd) ||
-      hasVitePlusConfig(cwd) ||
-      hasNearestPackageJsonDependency(cwd, "oxfmt") ||
-      hasNearestPackageJsonDependency(cwd, "@oxc-project/oxfmt")
+        hasVitePlusConfig(cwd) ||
+        hasNearestPackageJsonDependency(cwd, "oxfmt") ||
+        hasNearestPackageJsonDependency(cwd, "@oxc-project/oxfmt"),
     );
   },
 };
@@ -617,8 +658,8 @@ export const blackFormatter: FormatterInfo = {
     if (venv) return [venv, filePath];
     return null;
   },
-  async detect(cwd: string) {
-    return hasBlackConfig(cwd);
+  detect(cwd: string) {
+    return Promise.resolve(hasBlackConfig(cwd));
   },
 };
 
@@ -637,8 +678,8 @@ export const sqlfluffFormatter: FormatterInfo = {
     if (venv) return [venv, "fix", "--force", filePath];
     return null;
   },
-  async detect(cwd: string) {
-    return hasSqlfluffConfig(cwd);
+  detect(cwd: string) {
+    return Promise.resolve(hasSqlfluffConfig(cwd));
   },
 };
 
@@ -783,8 +824,8 @@ export const ktfmtFormatter: FormatterInfo = {
     const installed = await ensureTool("ktfmt");
     return installed ? [installed, filePath] : null;
   },
-  async detect(cwd: string) {
-    return hasKtfmtConfig(cwd);
+  detect(cwd: string) {
+    return Promise.resolve(hasKtfmtConfig(cwd));
   },
 };
 
@@ -929,9 +970,9 @@ export const styluaFormatter: FormatterInfo = {
   name: "stylua",
   command: ["stylua", "$FILE"],
   extensions: [".lua"],
-  async resolveCommand(filePath, cwd) {
+  resolveCommand(filePath, cwd) {
     const local = findLocalBinUpwards("stylua", cwd);
-    return local ? [local, filePath] : null;
+    return Promise.resolve(local ? [local, filePath] : null);
   },
   async detect(cwd: string) {
     const local = findLocalBinUpwards("stylua", cwd);
@@ -1185,6 +1226,176 @@ async function formatterConfigSignature(cwd: string): Promise<string> {
   return parts.join("|");
 }
 
+interface FormatterLookup {
+  readonly filePath: string;
+  readonly cwd: string;
+  readonly ext: string;
+  readonly policy: FormatterPolicy | undefined;
+  readonly candidates: FormatterInfo[];
+  readonly outcomes: CandidateOutcome[];
+}
+
+function currentDetectionCache(normalizedCwd: string, configSignature: string) {
+  let cached = detectionCache.get(normalizedCwd);
+  if (cached && cached.signature !== configSignature) {
+    detectionCache.delete(normalizedCwd);
+    cached = undefined;
+    resetWhichLatches();
+  }
+  if (!cached) {
+    cached = { signature: configSignature, entries: new Map() };
+    detectionCache.set(normalizedCwd, cached);
+  }
+  return cached;
+}
+
+function formattersNamed(enabledNames: string[] | undefined): FormatterInfo[] {
+  if (!enabledNames || enabledNames.length === 0) return [];
+  return ALL_FORMATTERS.filter((f) => enabledNames.includes(f.name));
+}
+
+function formatterLookup(
+  filePath: string,
+  cwd: string,
+  ext: string,
+  base: string,
+): FormatterLookup {
+  const matching = ALL_FORMATTERS.filter(
+    (f) => f.extensions.includes(ext) || f.filenames?.includes(base),
+  );
+  const policy = getFormatterPolicyForFile(filePath);
+  const candidates = policy?.formatterNames?.length
+    ? matching.filter((f) => policy.formatterNames.includes(f.name))
+    : matching;
+  return { filePath, cwd, ext, policy, candidates, outcomes: [] };
+}
+
+function pickConfiguredFormatter(
+  configured: FormatterInfo[],
+  defaultFormatter: string | undefined,
+): FormatterInfo | undefined {
+  if (!defaultFormatter) return configured[0];
+  return configured.find((f) => f.name === defaultFormatter) ?? configured[0];
+}
+
+async function selectSmartDefaultFormatter(
+  lookup: FormatterLookup,
+  smartDefaultName: string,
+): Promise<FormatterInfo | undefined> {
+  const smartDefault = lookup.candidates.find((f) => f.name === smartDefaultName);
+  if (!smartDefault) return undefined;
+  if (getAutoInstallToolIdForFormatter(smartDefault.name)) return smartDefault;
+  const candidate = await detectCandidate(smartDefault, lookup.cwd);
+  lookup.outcomes.push(candidate.outcome);
+  if ("error" in candidate) throw candidate.error;
+  return candidate.detected ? smartDefault : undefined;
+}
+
+async function selectPolicyFormatter(
+  lookup: FormatterLookup,
+  policy: FormatterPolicy,
+): Promise<FormatterInfo | undefined> {
+  const configured = lookup.candidates.filter((formatter) =>
+    hasExplicitFormatterConfig(formatter.name, lookup.cwd, lookup.ext),
+  );
+  if (configured.length > 0) return pickConfiguredFormatter(configured, policy.defaultFormatter);
+  const smartDefaultName = getSmartDefaultFormatterName(lookup.filePath);
+  return smartDefaultName ? selectSmartDefaultFormatter(lookup, smartDefaultName) : undefined;
+}
+
+function logDetectionFailure(formatter: FormatterInfo, reason: string, cwd: string): void {
+  logExtension({
+    subsystem: "format",
+    message: `Detection failed for ${formatter.name}: ${reason}`,
+    metadata: { formatter: formatter.name, cwd },
+  });
+}
+
+async function detectFirstAvailableFormatter(
+  lookup: FormatterLookup,
+): Promise<FormatterInfo | undefined> {
+  for (const formatter of lookup.candidates) {
+    const candidate = await detectCandidate(formatter, lookup.cwd);
+    lookup.outcomes.push(candidate.outcome);
+    if ("error" in candidate) {
+      const { error } = candidate;
+      logDetectionFailure(
+        formatter,
+        error instanceof Error ? error.message : String(error),
+        lookup.cwd,
+      );
+      continue;
+    }
+    if (candidate.detected) return formatter;
+  }
+  return undefined;
+}
+
+function unreachablePreferredFormatters(
+  outcomes: readonly CandidateOutcome[],
+  selected: FormatterInfo | undefined,
+): string[] {
+  const winnerIndex = selected
+    ? outcomes.findIndex((outcome) => outcome.name === selected.name)
+    : -1;
+  return outcomes
+    .slice(0, winnerIndex === -1 ? 0 : winnerIndex)
+    .filter((outcome) => outcome.verdict === "unreachable")
+    .map((outcome) => outcome.name);
+}
+
+interface SelectionHealth {
+  readonly poisonedByTransientProbe: boolean;
+  readonly degradedSelection: boolean;
+}
+
+function formatterSelectionReason(
+  lookup: FormatterLookup,
+  selected: FormatterInfo | undefined,
+  health: SelectionHealth,
+): string {
+  if (health.poisonedByTransientProbe) return "probe-timeout";
+  if (health.degradedSelection) return "preferred-unreachable";
+  if (!selected) return "none";
+  if (!lookup.policy) return "detect";
+  const explicit = lookup.candidates.some((f) =>
+    hasExplicitFormatterConfig(f.name, lookup.cwd, lookup.ext),
+  );
+  return explicit ? "explicit-config" : "smart-default";
+}
+
+function recordFormatterSelection(
+  lookup: FormatterLookup,
+  selected: FormatterInfo | undefined,
+): boolean {
+  const stalledCandidateCommands = [
+    ...new Set(lookup.outcomes.flatMap((outcome) => outcome.stalledCommands)),
+  ];
+  const unreachablePreferred = unreachablePreferredFormatters(lookup.outcomes, selected);
+  const health: SelectionHealth = {
+    poisonedByTransientProbe: !selected && stalledCandidateCommands.length > 0,
+    degradedSelection: unreachablePreferred.length > 0,
+  };
+  const provisional = health.poisonedByTransientProbe || health.degradedSelection;
+  logLatency({
+    type: "phase",
+    phase: "formatter_selected",
+    filePath: lookup.filePath,
+    durationMs: 0,
+    metadata: {
+      formatter: selected?.name ?? null,
+      reason: formatterSelectionReason(lookup, selected, health),
+      cwd: lookup.cwd,
+      ...(provisional && {
+        cached: false,
+        stalledProbes: stalledCandidateCommands,
+      }),
+      ...(health.degradedSelection && { unreachablePreferred }),
+    },
+  });
+  return provisional;
+}
+
 export async function getFormattersForFile(
   filePath: string,
   cwd: string,
@@ -1196,133 +1407,20 @@ export async function getFormattersForFile(
     ? `${normalizedCwd}:${ext}:${base}`
     : `${normalizedCwd}:${ext}`;
 
-  const configSignature = await formatterConfigSignature(cwd);
-  let cached = detectionCache.get(normalizedCwd);
-  if (cached && cached.signature !== configSignature) {
-    detectionCache.delete(normalizedCwd);
-    cached = undefined;
-    resetWhichLatches();
-  }
-  if (!cached) {
-    cached = { signature: configSignature, entries: new Map() };
-    detectionCache.set(normalizedCwd, cached);
-  }
+  const cached = currentDetectionCache(normalizedCwd, await formatterConfigSignature(cwd));
+  if (cached.entries.has(cacheKey)) return formattersNamed(cached.entries.get(cacheKey));
 
-  if (cached.entries.has(cacheKey)) {
-    const enabledNames = cached.entries.get(cacheKey);
-    if (!enabledNames || enabledNames.length === 0) return [];
-    return ALL_FORMATTERS.filter((f) => enabledNames.includes(f.name));
-  }
-
-  const matching = ALL_FORMATTERS.filter(
-    (f) => f.extensions.includes(ext) || f.filenames?.includes(base),
-  );
-  const formatterPolicy = getFormatterPolicyForFile(filePath);
-  const smartDefaultFormatterName = getSmartDefaultFormatterName(filePath);
-
-  const candidateFormatters = formatterPolicy?.formatterNames?.length
-    ? matching.filter((f) => formatterPolicy.formatterNames.includes(f.name))
-    : matching;
-
-  let selected: FormatterInfo | undefined;
-  const candidateOutcomes: CandidateOutcome[] = [];
-  if (formatterPolicy) {
-    const explicitlyConfigured = candidateFormatters.filter((formatter) =>
-      hasExplicitFormatterConfig(formatter.name, cwd, ext),
-    );
-    if (explicitlyConfigured.length > 0) {
-      selected = formatterPolicy.defaultFormatter
-        ? (explicitlyConfigured.find((f) => f.name === formatterPolicy.defaultFormatter) ??
-          explicitlyConfigured[0])
-        : explicitlyConfigured[0];
-    } else if (smartDefaultFormatterName) {
-      const smartDefaultFormatter = candidateFormatters.find(
-        (f) => f.name === smartDefaultFormatterName,
-      );
-      if (smartDefaultFormatter) {
-        const autoInstallToolId = getAutoInstallToolIdForFormatter(smartDefaultFormatter.name);
-        if (autoInstallToolId) {
-          selected = smartDefaultFormatter;
-        } else {
-          const { detected, error, outcome } = await detectCandidate(smartDefaultFormatter, cwd);
-          candidateOutcomes.push(outcome);
-          if (error !== undefined) throw error;
-          if (detected) selected = smartDefaultFormatter;
-        }
-      }
-    }
-  } else {
-    for (const formatter of candidateFormatters) {
-      const { detected, error, outcome } = await detectCandidate(formatter, cwd);
-      candidateOutcomes.push(outcome);
-      if (error !== undefined) {
-        logExtension({
-          subsystem: "format",
-          message: `Detection failed for ${formatter.name}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-          metadata: { formatter: formatter.name, cwd },
-        });
-        continue;
-      }
-      if (detected) {
-        selected = formatter;
-        break;
-      }
-    }
-  }
-
+  const lookup = formatterLookup(filePath, cwd, ext, base);
+  const { policy } = lookup;
+  const selected = policy
+    ? await selectPolicyFormatter(lookup, policy)
+    : await detectFirstAvailableFormatter(lookup);
   const enabled = selected ? [selected] : [];
-  const stalledCandidateCommands = [
-    ...new Set(candidateOutcomes.flatMap((outcome) => outcome.stalledCommands)),
-  ];
-  const poisonedByTransientProbe = enabled.length === 0 && stalledCandidateCommands.length > 0;
-
-  const winnerIndex = selected
-    ? candidateOutcomes.findIndex((outcome) => outcome.name === selected.name)
-    : -1;
-  const unreachablePreferred = candidateOutcomes
-    .slice(0, winnerIndex === -1 ? 0 : winnerIndex)
-    .filter((outcome) => outcome.verdict === "unreachable")
-    .map((outcome) => outcome.name);
-  const degradedSelection = unreachablePreferred.length > 0;
-
-  let selectionReason: string;
-  if (poisonedByTransientProbe) {
-    selectionReason = "probe-timeout";
-  } else if (degradedSelection) {
-    selectionReason = "preferred-unreachable";
-  } else if (!selected) {
-    selectionReason = "none";
-  } else if (!formatterPolicy) {
-    selectionReason = "detect";
-  } else {
-    selectionReason = candidateFormatters.some((f) => hasExplicitFormatterConfig(f.name, cwd, ext))
-      ? "explicit-config"
-      : "smart-default";
-  }
-  const provisional = poisonedByTransientProbe || degradedSelection;
-  logLatency({
-    type: "phase",
-    phase: "formatter_selected",
-    filePath: filePath,
-    durationMs: 0,
-    metadata: {
-      formatter: selected?.name ?? null,
-      reason: selectionReason,
-      cwd,
-      ...(provisional && {
-        cached: false,
-        stalledProbes: stalledCandidateCommands,
-      }),
-      ...(degradedSelection && { unreachablePreferred }),
-    },
-  });
-
-  if (provisional) return enabled;
-
-  const enabledNames = enabled.map((f) => f.name);
-  cached.entries.set(cacheKey, enabledNames);
+  if (recordFormatterSelection(lookup, selected)) return enabled;
+  cached.entries.set(
+    cacheKey,
+    enabled.map((f) => f.name),
+  );
   return enabled;
 }
 
@@ -1368,6 +1466,25 @@ async function resolveFormatterCommand(
   return fallback;
 }
 
+function acceptsExitStatus(formatter: FormatterInfo, result: SpawnOutcome): boolean {
+  if (result.error) return false;
+  if (result.status === 0) return true;
+  return (
+    formatter.lenientExitCode !== undefined &&
+    result.status !== null &&
+    (formatter.lenientStatuses ?? []).includes(result.status)
+  );
+}
+
+function formatterFailureMessage(formatter: FormatterInfo, result: SpawnOutcome): string {
+  return (
+    (result.error?.message ?? "") ||
+    (firstDiagnosticLine(result.stderr) ?? "") ||
+    (firstDiagnosticLine(result.stdout) ?? "") ||
+    `${formatter.name} exited with status ${result.status}`
+  );
+}
+
 export async function formatFile(
   filePath: string,
   formatter: FormatterInfo,
@@ -1385,33 +1502,15 @@ export async function formatFile(
       timeout: 15000,
       cwd,
     });
-
-    const lenientOk =
-      formatter.lenientExitCode !== undefined &&
-      result.status !== null &&
-      (formatter.lenientStatuses ?? []).includes(result.status);
     if (isIgnoredFileExit(formatter.ignoredFileExit, result)) {
       return { success: true, changed: false };
     }
-    if (result.error || (result.status !== 0 && !lenientOk)) {
-      return {
-        success: false,
-        changed: false,
-        error:
-          result.error?.message ||
-          firstDiagnosticLine(result.stderr) ||
-          firstDiagnosticLine(result.stdout) ||
-          `${formatter.name} exited with status ${result.status}`,
-      };
+    if (!acceptsExitStatus(formatter, result)) {
+      return { success: false, changed: false, error: formatterFailureMessage(formatter, result) };
     }
 
     const contentAfter = await fs.readFile(absolutePath, "utf-8");
-    const changed = contentBefore !== contentAfter;
-
-    return {
-      success: true,
-      changed,
-    };
+    return { success: true, changed: contentBefore !== contentAfter };
   } catch (err) {
     return {
       success: false,

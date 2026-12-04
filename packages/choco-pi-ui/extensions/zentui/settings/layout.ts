@@ -5,9 +5,10 @@ import { safeThemeFg } from "../style.ts";
 import { buildSectionItems } from "./sections.ts";
 import {
   type PreferencesExtraSection,
+  type PreferencesLayoutGroup,
+  type PreferencesLayoutSubmenu,
   type PreferencesLayoutTab,
   sectionLabels,
-  type SettingsSection,
   settingsSections,
 } from "./types.ts";
 export function standaloneExtras(extras: PreferencesExtraSection[]): PreferencesExtraSection[] {
@@ -61,10 +62,187 @@ export interface PlacedTab {
   groups: PlacedGroup[];
 }
 
+export interface PlacedSubmenu {
+  id: string;
+  label: string;
+  groups: PlacedGroup[];
+}
+
 export interface Placement {
   tabs: PlacedTab[];
   owners: Map<string, PreferencesExtraSection>;
   rowSource: Map<string, string>;
+  submenus: Map<string, PlacedSubmenu>;
+  nestedIn: Map<string, string>;
+}
+
+export const SUBMENU_OPENER_VALUE = "configure";
+
+function layoutGroups(tab: PreferencesLayoutTab): readonly PreferencesLayoutGroup[] {
+  return [...tab.groups, ...(tab.submenus ?? []).flatMap((submenu) => submenu.groups)];
+}
+
+function explicitRowIds(specs: readonly PreferencesLayoutTab[]): Set<string> {
+  return new Set(
+    specs.flatMap((tab) =>
+      layoutGroups(tab).flatMap((group) =>
+        group.rows.filter((row) => !row.startsWith(SECTION_ROW_PREFIX)),
+      ),
+    ),
+  );
+}
+
+class RowPlacer {
+  readonly #sources: readonly RowSource[];
+  readonly #hidden: ReadonlySet<string>;
+  readonly #explicit: Set<string>;
+  readonly #sourceById: Map<string, RowSource>;
+  readonly #built = new Map<string, SettingItem[]>();
+  readonly #byId = new Map<string, SettingItem>();
+  readonly #rowSource = new Map<string, string>();
+  readonly #owners = new Map<string, PreferencesExtraSection>();
+  readonly #indexed = new Set<string>();
+  readonly #taken = new Set<string>();
+  readonly #submenus = new Map<string, PlacedSubmenu>();
+  readonly #nestedIn = new Map<string, string>();
+
+  constructor(
+    specs: readonly PreferencesLayoutTab[],
+    sources: readonly RowSource[],
+    hidden: ReadonlySet<string>,
+  ) {
+    this.#sources = sources;
+    this.#hidden = hidden;
+    this.#explicit = explicitRowIds(specs);
+    this.#sourceById = new Map(sources.map((source) => [source.id, source]));
+  }
+
+  place(specs: readonly PreferencesLayoutTab[], withFallback: boolean): Placement {
+    if (this.#explicit.size > 0 || withFallback) {
+      for (const source of this.#sources) this.#index(source);
+    }
+    const tabs = specs.map((spec) => this.#placeTab(spec));
+    if (withFallback) this.#appendFallbackRows(tabs);
+    return {
+      tabs,
+      owners: this.#owners,
+      rowSource: this.#rowSource,
+      submenus: this.#submenus,
+      nestedIn: this.#nestedIn,
+    };
+  }
+
+  #rowsOf(source: RowSource): SettingItem[] {
+    let rows = this.#built.get(source.id);
+    if (rows === undefined) {
+      rows = source.build();
+      this.#built.set(source.id, rows);
+    }
+    return rows;
+  }
+
+  #index(source: RowSource): void {
+    if (this.#indexed.has(source.id)) return;
+    this.#indexed.add(source.id);
+    for (const item of this.#rowsOf(source)) {
+      if (this.#rowSource.has(item.id)) continue;
+      this.#byId.set(item.id, item);
+      this.#rowSource.set(item.id, source.id);
+      if (source.owner) this.#owners.set(item.id, source.owner);
+    }
+  }
+
+  #take(item: SettingItem, rows: SettingItem[]): void {
+    this.#taken.add(item.id);
+    rows.push(item);
+  }
+
+  #isAvailable(id: string): boolean {
+    return !this.#taken.has(id) && !this.#hidden.has(id);
+  }
+
+  #placeSourceRows(sourceId: string, rows: SettingItem[]): void {
+    const source = this.#sourceById.get(sourceId);
+    if (source === undefined) return;
+    this.#index(source);
+    for (const item of this.#rowsOf(source)) {
+      if (this.#rowSource.get(item.id) !== source.id) continue;
+      if (this.#explicit.has(item.id) || !this.#isAvailable(item.id)) continue;
+      this.#take(item, rows);
+    }
+  }
+
+  #placeGroup(
+    group: PreferencesLayoutGroup,
+    openerFor: (entry: string) => SettingItem | undefined,
+  ): PlacedGroup {
+    const rows: SettingItem[] = [];
+    for (const entry of group.rows) {
+      if (entry.startsWith(SECTION_ROW_PREFIX)) {
+        this.#placeSourceRows(entry.slice(SECTION_ROW_PREFIX.length), rows);
+        continue;
+      }
+      const item = openerFor(entry) ?? this.#availableItem(entry);
+      if (item !== undefined) this.#take(item, rows);
+    }
+    const placed: PlacedGroup = { rows };
+    if (group.label !== undefined) placed.label = group.label;
+    return placed;
+  }
+
+  #availableItem(entry: string): SettingItem | undefined {
+    const item = this.#byId.get(entry);
+    return item !== undefined && this.#isAvailable(entry) ? item : undefined;
+  }
+
+  #placeSubmenu(spec: PreferencesLayoutSubmenu): SettingItem | undefined {
+    if (this.#taken.has(spec.id) || this.#submenus.has(spec.id)) return undefined;
+    const groups = spec.groups.map((group) => this.#placeGroup(group, () => undefined));
+    const filled = groups.filter((group) => group.rows.length > 0);
+    if (filled.length === 0) return undefined;
+    this.#submenus.set(spec.id, { id: spec.id, label: spec.label, groups });
+    for (const row of filled.flatMap((group) => group.rows)) this.#nestedIn.set(row.id, spec.id);
+    const labels = filled.flatMap((group) => (group.label === undefined ? [] : [group.label]));
+    return {
+      id: spec.id,
+      label: spec.label,
+      description: spec.description ?? labels.join(", "),
+      currentValue: SUBMENU_OPENER_VALUE,
+    };
+  }
+
+  #placeTab(spec: PreferencesLayoutTab): PlacedTab {
+    const nested = new Map((spec.submenus ?? []).map((submenu) => [submenu.id, submenu]));
+    const openerFor = (entry: string): SettingItem | undefined => {
+      const submenu = nested.get(entry);
+      return submenu === undefined ? undefined : this.#placeSubmenu(submenu);
+    };
+    return {
+      id: spec.id,
+      label: spec.label,
+      groups: spec.groups.map((group) => this.#placeGroup(group, openerFor)),
+    };
+  }
+
+  #appendFallbackRows(tabs: PlacedTab[]): void {
+    for (const source of this.#sources) {
+      const rest = this.#rowsOf(source).filter(
+        (item) => this.#rowSource.get(item.id) === source.id && this.#isAvailable(item.id),
+      );
+      if (rest.length === 0) continue;
+      for (const item of rest) this.#taken.add(item.id);
+      const existing = tabs.find((tab) => tab.id === source.home);
+      if (existing) {
+        existing.groups.push({ label: source.label, rows: rest });
+        continue;
+      }
+      tabs.push({
+        id: source.home,
+        label: this.#sourceById.get(source.home)?.label ?? source.label,
+        groups: [{ rows: rest }],
+      });
+    }
+  }
 }
 
 export function placeRows(
@@ -73,91 +251,7 @@ export function placeRows(
   hidden: ReadonlySet<string>,
   withFallback: boolean,
 ): Placement {
-  const built = new Map<string, SettingItem[]>();
-  const rowsOf = (source: RowSource): SettingItem[] => {
-    let rows = built.get(source.id);
-    if (rows === undefined) {
-      rows = source.build();
-      built.set(source.id, rows);
-    }
-    return rows;
-  };
-  const byId = new Map<string, SettingItem>();
-  const rowSource = new Map<string, string>();
-  const owners = new Map<string, PreferencesExtraSection>();
-  const indexed = new Set<string>();
-  const index = (source: RowSource): void => {
-    if (indexed.has(source.id)) return;
-    indexed.add(source.id);
-    for (const item of rowsOf(source)) {
-      if (rowSource.has(item.id)) continue;
-      byId.set(item.id, item);
-      rowSource.set(item.id, source.id);
-      if (source.owner) owners.set(item.id, source.owner);
-    }
-  };
-  const explicit = new Set(
-    specs.flatMap((tab) =>
-      tab.groups.flatMap((group) =>
-        group.rows.filter((row) => !row.startsWith(SECTION_ROW_PREFIX)),
-      ),
-    ),
-  );
-  if (explicit.size > 0 || withFallback) for (const source of sources) index(source);
-  const sourceById = new Map(sources.map((source) => [source.id, source]));
-  const taken = new Set<string>();
-  const take = (item: SettingItem, rows: SettingItem[]): void => {
-    taken.add(item.id);
-    rows.push(item);
-  };
-  const tabs: PlacedTab[] = specs.map((spec) => ({
-    id: spec.id,
-    label: spec.label,
-    groups: spec.groups.map((group) => {
-      const rows: SettingItem[] = [];
-      for (const entry of group.rows) {
-        if (entry.startsWith(SECTION_ROW_PREFIX)) {
-          const source = sourceById.get(entry.slice(SECTION_ROW_PREFIX.length));
-          if (source === undefined) continue;
-          index(source);
-          for (const item of rowsOf(source)) {
-            if (rowSource.get(item.id) !== source.id) continue;
-            if (taken.has(item.id) || explicit.has(item.id) || hidden.has(item.id)) continue;
-            take(item, rows);
-          }
-          continue;
-        }
-        const item = byId.get(entry);
-        if (item === undefined || taken.has(entry) || hidden.has(entry)) continue;
-        take(item, rows);
-      }
-      const placed: PlacedGroup = { rows };
-      if (group.label !== undefined) placed.label = group.label;
-      return placed;
-    }),
-  }));
-  if (withFallback) {
-    for (const source of sources) {
-      const rest = rowsOf(source).filter(
-        (item) =>
-          rowSource.get(item.id) === source.id && !taken.has(item.id) && !hidden.has(item.id),
-      );
-      if (rest.length === 0) continue;
-      for (const item of rest) taken.add(item.id);
-      const existing = tabs.find((tab) => tab.id === source.home);
-      if (existing) {
-        existing.groups.push({ label: source.label, rows: rest });
-        continue;
-      }
-      const homeSource = sourceById.get(source.home);
-      tabs.push({
-        id: source.home,
-        label: homeSource?.label ?? source.label,
-        groups: [{ rows: rest }],
-      });
-    }
-  }
-  return { tabs, owners, rowSource };
+  return new RowPlacer(specs, sources, hidden).place(specs, withFallback);
 }
 
 export function legacyLayout(
@@ -188,23 +282,39 @@ export interface TabItems {
   headers: Set<string>;
 }
 
-export function tabItems(
-  tab: PlacedTab | undefined,
+export function groupItems(
+  headerPrefix: string,
+  groups: readonly PlacedGroup[],
   theme: ExtensionContext["ui"]["theme"],
 ): TabItems {
   const items: SettingItem[] = [];
   const headers = new Set<string>();
-  if (tab === undefined) return { items, headers };
-  tab.groups.forEach((group, index) => {
+  groups.forEach((group, index) => {
     if (group.rows.length === 0) return;
     if (group.label !== undefined) {
-      const id = `sectionHeader:${tab.id}:${index}`;
+      const id = `${headerPrefix}:${index}`;
       headers.add(id);
       items.push({ id, label: safeThemeFg(theme, "dim", group.label), currentValue: "" });
     }
     items.push(...group.rows);
   });
   return { items, headers };
+}
+
+export function tabItems(
+  tab: PlacedTab | undefined,
+  theme: ExtensionContext["ui"]["theme"],
+): TabItems {
+  if (tab === undefined) return { items: [], headers: new Set() };
+  return groupItems(`sectionHeader:${tab.id}`, tab.groups, theme);
+}
+
+export function submenuItems(
+  submenu: PlacedSubmenu | undefined,
+  theme: ExtensionContext["ui"]["theme"],
+): TabItems {
+  if (submenu === undefined) return { items: [], headers: new Set() };
+  return groupItems(`submenuHeader:${submenu.id}`, submenu.groups, theme);
 }
 
 export function sectionOrder(
@@ -229,8 +339,8 @@ export function sectionOrder(
 export function sectionLabel(section: string, extras: PreferencesExtraSection[]): string {
   const extra = standaloneExtras(extras).find((candidate) => candidate.id === section);
   if (extra) return extra.label;
-  // SAFETY: the lookup is nullish-guarded, so a section outside the built-in union falls back to its own id.
-  return sectionLabels[section as SettingsSection] ?? section;
+  const builtIn = settingsSections.find((candidate) => candidate === section);
+  return builtIn === undefined ? section : sectionLabels[builtIn];
 }
 export function nextSection(section: string, order: readonly string[]): string {
   return order[(order.indexOf(section) + 1) % order.length] ?? order[0] ?? "appearance";
@@ -352,21 +462,22 @@ export function sectionAtColumn(
     (cell) => x >= cell.column && x < cell.column + visibleWidth(cell.text),
   )?.section;
 }
+
+const SECTION_FOOTERS = {
+  section: "  Enter/Space to change · ←/→ to switch sections · / to search · Esc to close",
+  search: "  Type to filter · Enter/Space to change · Esc to stop searching",
+  submenu: "  Enter/Space to change · Esc to go back",
+} as const;
+
 export function withSectionFooter(
   lines: readonly string[],
   theme: ExtensionContext["ui"]["theme"],
-  mode: "section" | "search" = "section",
+  mode: "section" | "search" | "submenu" = "section",
 ): string[] {
   const copy = [...lines];
   for (let index = copy.length - 1; index >= 0; index -= 1) {
     if (copy[index]?.includes(" to change · ")) {
-      copy[index] = safeThemeFg(
-        theme,
-        "muted",
-        mode === "search"
-          ? "  Type to filter · Enter/Space to change · Esc to stop searching"
-          : "  Enter/Space to change · ←/→ to switch sections · / to search · Esc to close",
-      );
+      copy[index] = safeThemeFg(theme, "muted", SECTION_FOOTERS[mode]);
       break;
     }
   }

@@ -1,10 +1,29 @@
+import {
+  decodeFocusWindowResult,
+  decodeHelperActResult,
+  decodePlatformDiagnostics,
+  decodeReadTextResponse,
+  decodeWaitForResponse,
+} from "../helper-contracts.ts";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isJsonObject, isNumber, type JsonField, type JsonValue } from "../../json.ts";
+import {
+  isJsonObject,
+  jsonValueOf,
+  type JsonField,
+  type JsonObject,
+  type JsonValue,
+} from "../../json.ts";
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
 import { assertPlatformArchitecture } from "../architecture.ts";
-import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
+import {
+  arrayOrKeyedField,
+  toBoolean,
+  toFiniteNumber,
+  toOptionalInteger,
+  toOptionalString,
+} from "../coerce.ts";
 import type {
   ComputerUsePlatformBackend,
   FramePoints,
@@ -12,7 +31,6 @@ import type {
   ManagedBrowserKind,
   PlatformActRequest,
   PlatformApp,
-  PlatformDiagnostics,
   PlatformFocusWindowResult,
   PlatformFrontmostResult,
   PlatformObserveRequest,
@@ -59,13 +77,15 @@ function classifyBrowser(appName: string): false | "chromium" | "firefox" {
   }
 }
 
+function frameRecord(raw: JsonField): JsonObject {
+  if (!isJsonObject(raw)) return {};
+  if (isJsonObject(raw.framePoints)) return raw.framePoints;
+  if (isJsonObject(raw.bounds)) return raw.bounds;
+  return {};
+}
+
 function parseFramePoints(raw: JsonField): FramePoints {
-  const record = isJsonObject(raw) ? raw : {};
-  const frame = isJsonObject(record.framePoints)
-    ? record.framePoints
-    : isJsonObject(record.bounds)
-      ? record.bounds
-      : {};
+  const frame = frameRecord(raw);
   return {
     x: toFiniteNumber(frame.x, 0),
     y: toFiniteNumber(frame.y, 0),
@@ -85,7 +105,7 @@ function parseRootKind(raw: JsonField): PlatformRootKind {
 }
 
 function parseRoots(result: JsonValue): PlatformRoot[] {
-  const roots = Array.isArray(result) ? result : isJsonObject(result) ? result.roots : undefined;
+  const roots = arrayOrKeyedField(result, "roots");
   if (!Array.isArray(roots)) return [];
   return roots.map((value, index): PlatformRoot => {
     const raw = isJsonObject(value) ? value : {};
@@ -93,11 +113,8 @@ function parseRoots(result: JsonValue): PlatformRoot[] {
       kind: parseRootKind(raw.kind),
       rootRef: toOptionalString(raw.rootRef ?? raw.windowRef ?? raw.ref),
       windowRef: toOptionalString(raw.windowRef ?? raw.rootRef ?? raw.ref),
-      windowId:
-        isNumber(raw.windowId) && Number.isFinite(raw.windowId)
-          ? Math.trunc(raw.windowId)
-          : undefined,
-      pid: isNumber(raw.pid) && Number.isFinite(raw.pid) ? Math.trunc(raw.pid) : undefined,
+      windowId: toOptionalInteger(raw.windowId),
+      pid: toOptionalInteger(raw.pid),
       appName: toOptionalString(raw.appName ?? raw.processName),
       bundleId: toOptionalString(raw.bundleId ?? raw.desktopId),
       title: toOptionalString(raw.title) ?? "",
@@ -147,10 +164,8 @@ async function ensureReady(
   signal?: AbortSignal,
 ): Promise<PlatformReadyState> {
   await linuxHelper.ensureInstalled(signal);
-  const diagnostics = await linuxHelper.command<PlatformDiagnostics>(
-    "diagnostics",
-    {},
-    { signal, timeoutMs: 5_000 },
+  const diagnostics = decodePlatformDiagnostics(
+    await linuxHelper.command("diagnostics", {}, { signal, timeoutMs: 5_000 }),
   );
   if (diagnostics?.protocolVersion !== LINUX_HELPER_PROTOCOL_VERSION) {
     throw new Error(
@@ -173,21 +188,25 @@ export const linuxBackend: ComputerUsePlatformBackend = {
   },
   ensureReady,
   async listApps(signal?: AbortSignal): Promise<PlatformApp[]> {
-    return appsFromRoots(parseRoots(await linuxHelper.command("listRoots", {}, { signal })));
+    return appsFromRoots(
+      parseRoots(jsonValueOf(await linuxHelper.command("listRoots", {}, { signal }))),
+    );
   },
   async listRoots(query: PlatformRootQuery, signal?: AbortSignal): Promise<PlatformRoot[]> {
     const roots = parseRoots(
-      await linuxHelper.command(
-        "listRoots",
-        Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {},
-        { signal },
+      jsonValueOf(
+        await linuxHelper.command(
+          "listRoots",
+          Number.isFinite(query.pid) ? { pid: Math.trunc(query.pid!) } : {},
+          { signal },
+        ),
       ),
     );
     const title = query.title?.trim().toLowerCase();
     return title ? roots.filter((root) => root.title.trim().toLowerCase().includes(title)) : roots;
   },
   async getFrontmost(signal?: AbortSignal): Promise<PlatformFrontmostResult> {
-    const roots = parseRoots(await linuxHelper.command("listRoots", {}, { signal }));
+    const roots = parseRoots(jsonValueOf(await linuxHelper.command("listRoots", {}, { signal })));
     const focused = roots.find((root) => root.isFocused) ?? roots[0];
     if (!focused?.pid) throw new Error("No frontmost window was available.");
     return {
@@ -203,27 +222,33 @@ export const linuxBackend: ComputerUsePlatformBackend = {
     target: PlatformTarget,
     signal?: AbortSignal,
   ): Promise<PlatformFocusWindowResult> {
-    return await linuxHelper.command("focusWindow", { ...target }, { signal });
+    return decodeFocusWindowResult(
+      await linuxHelper.command("focusWindow", { ...target }, { signal }),
+    );
   },
-  async restoreUserFocus(): Promise<never> {
-    throw new Error("pi-computer-use does not support restoreUserFocus on platform 'linux' yet.");
+  restoreUserFocus(): Promise<never> {
+    return Promise.reject(
+      new Error("pi-computer-use does not support restoreUserFocus on platform 'linux' yet."),
+    );
   },
   async observe(
     request: PlatformObserveRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<LookResponse> {
     return parseLookResponse(
-      await linuxHelper.command(
-        "look",
-        {
-          ...request.target,
-          baseLookId: request.baseLookId,
-          maxDimension: request.maxDimension,
-          readText: request.readText,
-          scopeRef: request.scopeRef,
-          includeImage: request.includeImage,
-        },
-        options,
+      jsonValueOf(
+        await linuxHelper.command(
+          "look",
+          {
+            ...request.target,
+            baseLookId: request.baseLookId,
+            maxDimension: request.maxDimension,
+            readText: request.readText,
+            scopeRef: request.scopeRef,
+            includeImage: request.includeImage,
+          },
+          options,
+        ),
       ),
     );
   },
@@ -231,25 +256,37 @@ export const linuxBackend: ComputerUsePlatformBackend = {
     request: PlatformActRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HelperActResult> {
-    return await linuxHelper.command("act", helperAction(request), options);
+    return decodeHelperActResult(
+      "act",
+      await linuxHelper.command("act", helperAction(request), options),
+    );
   },
   async actBatch(
     requests: PlatformActRequest[],
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HelperActResult> {
-    return await linuxHelper.command("actBatch", { actions: requests.map(helperAction) }, options);
+    return decodeHelperActResult(
+      "actBatch",
+      await linuxHelper.command("actBatch", { actions: requests.map(helperAction) }, options),
+    );
   },
   async readText(
     args: PlatformReadTextRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PlatformReadTextResponse> {
-    return await linuxHelper.command("atspiReadText", { ...args }, options);
+    return decodeReadTextResponse(
+      "atspiReadText",
+      await linuxHelper.command("atspiReadText", { ...args }, options),
+    );
   },
   async waitFor(
     args: PlatformWaitForRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PlatformWaitForResponse> {
-    return await linuxHelper.command("atspiWaitFor", { ...args }, options);
+    return decodeWaitForResponse(
+      "atspiWaitFor",
+      await linuxHelper.command("atspiWaitFor", { ...args }, options),
+    );
   },
   isBrowserApp(appName: string): boolean {
     return classifyBrowser(appName) !== false;

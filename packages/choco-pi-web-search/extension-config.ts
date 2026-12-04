@@ -1,6 +1,8 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
-import { arr, bool, compile, map, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { formatLegacyMigrationDiagnostic } from "@choco-pi/shared/agent-settings";
+import { arr, bool, compile, map, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { JsonSchema, Schema } from "@earendil-works/pi-schema";
 import {
   canonicalSearchParams,
@@ -13,6 +15,7 @@ import {
   getCachedWebSearchConfig,
   isConfigObject,
   loadWebSearchConfig,
+  migrateLegacyWebSearchConfig,
   saveWebSearchConfig,
   type ConfigObject,
   type ConfigValue,
@@ -29,7 +32,8 @@ import {
   type SearchProviderSelection,
   type ResolvedSearchProvider,
 } from "./gemini-search.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { getWebSearchConfigLocation } from "./utils.ts";
+import { isKeyId } from "./key-id.ts";
 import { storeFetchedContentResult, type StoredSearchData } from "./storage.ts";
 import type { AuthFetchProfile } from "./auth-fetch.ts";
 import { isExaAvailable } from "./exa.ts";
@@ -39,7 +43,7 @@ import { SUMMARY_GENERATION_DEADLINE_MS } from "./summary-review.ts";
 import type { RecencyFilter } from "./source-check.ts";
 
 export type ExtensionTheme = ExtensionContext["ui"]["theme"];
-export const WEB_SEARCH_CONFIG_PATH = getWebSearchConfigPath();
+export const WEB_SEARCH_CONFIG_LOCATION = getWebSearchConfigLocation();
 export { isConfigObject, type ConfigObject, type ConfigValue };
 
 export type DetailScalar = boolean | number | string | null | undefined;
@@ -62,19 +66,12 @@ export interface WebSearchConfig extends ConfigObject {
   summaryModel?: string;
   summaryGenerationDeadlineMs?: ConfigValue;
   maxInlineContentChars?: ConfigValue;
-  webSearch?: {
-    enabled?: boolean;
-  };
-  tools?: Partial<Record<keyof ToolNames, { enabled?: boolean }>>;
-  commands?: Partial<Record<"search", { enabled?: boolean }>>;
-  toolNames?: Partial<ToolNames>;
-  shortcuts?: {
-    activity?: KeyId;
-  };
-  ssrf?: {
-    allowRanges?: string[];
-    trustEnvProxy?: boolean;
-  };
+  webSearch?: ConfigValue;
+  tools?: ConfigValue;
+  commands?: ConfigValue;
+  toolNames?: ConfigValue;
+  shortcuts?: ConfigValue;
+  ssrf?: ConfigValue;
 }
 
 export interface ProviderAvailability {
@@ -110,12 +107,9 @@ export async function saveConfig(
   await saveWebSearchConfig(patch, removeKeys);
 }
 
-export type ToolNames = {
-  webSearch: string;
-  sourceCheck: string;
-  fetchContent: string;
-  getSearchContent: string;
-};
+const TOOL_NAME_KEYS = ["webSearch", "sourceCheck", "fetchContent", "getSearchContent"] as const;
+
+export type ToolNames = { [Key in (typeof TOOL_NAME_KEYS)[number]]: string };
 
 export const DEFAULT_TOOL_NAMES: ToolNames = {
   webSearch: "web_search",
@@ -135,6 +129,8 @@ export type WebSearchParams = SnakeWebSearchParams;
 
 const isSchemaPropertyMap = compile(map(map(unknown()))).check;
 const isRequiredList = compile(arr(str())).check;
+const isEnabledSwitch = compile(obj({ enabled: opt(bool()) }, { open: true })).check;
+const isShortcutGroup = compile(obj({ activity: opt(str()) }, { open: true })).check;
 
 function canonicalSchemaProperties(): Record<string, Schema> {
   const { properties } = canonicalSearchParams;
@@ -177,14 +173,29 @@ export function searchProviderSchema(description: string) {
   return { ...canonicalSearchProviderSchema(description) };
 }
 
+function switchedOff(entry: ConfigValue | undefined): boolean {
+  return isEnabledSwitch(entry) && entry.enabled === false;
+}
+
+function switchOverride(group: ConfigValue | undefined, key: string): boolean | undefined {
+  if (!isConfigObject(group)) return undefined;
+  const entry = group[key];
+  return isEnabledSwitch(entry) ? entry.enabled : undefined;
+}
+
 export function isToolEnabled(config: WebSearchConfig, key: keyof ToolNames): boolean {
-  const override = config.tools?.[key]?.enabled;
-  if (isBooleanValue(override)) return override;
-  return (key !== "webSearch" && key !== "sourceCheck") || config.webSearch?.enabled !== false;
+  const override = switchOverride(config.tools, key);
+  if (override !== undefined) return override;
+  return (key !== "webSearch" && key !== "sourceCheck") || !switchedOff(config.webSearch);
 }
 
 export function isCommandEnabled(config: WebSearchConfig, name: "search"): boolean {
-  return config.commands?.[name]?.enabled !== false;
+  return switchOverride(config.commands, name) !== false;
+}
+
+export function activityShortcut(config: WebSearchConfig): KeyId {
+  const activity = isShortcutGroup(config.shortcuts) ? config.shortcuts.activity : undefined;
+  return activity !== undefined && isKeyId(activity) ? activity : DEFAULT_SHORTCUTS.activity;
 }
 
 export function joinToolNames(names: string[]): string {
@@ -195,35 +206,32 @@ export function joinToolNames(names: string[]): string {
 }
 
 export function resolveToolNames(config: WebSearchConfig): ToolNames {
-  if (config.toolNames !== undefined && !isConfigObject(config.toolNames)) {
-    throw new Error(`toolNames in ${WEB_SEARCH_CONFIG_PATH} must be an object`);
+  const configured = config.toolNames;
+  if (configured !== undefined && !isConfigObject(configured)) {
+    throw new Error(`toolNames in ${WEB_SEARCH_CONFIG_LOCATION} must be an object`);
   }
   const names = { ...DEFAULT_TOOL_NAMES };
-  // SAFETY: DEFAULT_TOOL_NAMES is a closed ToolNames object, so Object.keys returns only ToolNames keys.
-  for (const key of Object.keys(DEFAULT_TOOL_NAMES) as Array<keyof ToolNames>) {
-    const value = config.toolNames?.[key];
+  for (const key of TOOL_NAME_KEYS) {
+    const value = configured?.[key];
     if (value === undefined) continue;
     if (!isStringValue(value))
-      throw new Error(`toolNames.${key} in ${WEB_SEARCH_CONFIG_PATH} must be a string`);
+      throw new Error(`toolNames.${key} in ${WEB_SEARCH_CONFIG_LOCATION} must be a string`);
     const trimmed = value.trim();
     if (!TOOL_NAME_PATTERN.test(trimmed)) {
       throw new Error(
-        `toolNames.${key} in ${WEB_SEARCH_CONFIG_PATH} must start with a letter and contain only letters, numbers, underscores, or hyphens`,
+        `toolNames.${key} in ${WEB_SEARCH_CONFIG_LOCATION} must start with a letter and contain only letters, numbers, underscores, or hyphens`,
       );
     }
     names[key] = trimmed;
   }
-  // SAFETY: DEFAULT_TOOL_NAMES is a closed ToolNames object, so Object.keys returns only ToolNames keys.
-  const registeredKeys = (Object.keys(DEFAULT_TOOL_NAMES) as Array<keyof ToolNames>).filter((key) =>
-    isToolEnabled(config, key),
-  );
+  const registeredKeys = TOOL_NAME_KEYS.filter((key) => isToolEnabled(config, key));
   const seen = new Map<string, keyof ToolNames>();
   for (const key of registeredKeys) {
     const name = names[key];
     const previous = seen.get(name);
     if (previous)
       throw new Error(
-        `toolNames.${key} duplicates toolNames.${previous} in ${WEB_SEARCH_CONFIG_PATH}`,
+        `toolNames.${key} duplicates toolNames.${previous} in ${WEB_SEARCH_CONFIG_LOCATION}`,
       );
     seen.set(name, key);
   }
@@ -241,6 +249,7 @@ export function loadConfigForExtensionInit(): WebSearchConfig {
 }
 
 export async function loadConfigForExtensionInitAsync(): Promise<WebSearchConfig> {
+  await migrateLegacyConfigForExtensionInit();
   try {
     return await loadWebSearchConfig({ fresh: true });
   } catch (err) {
@@ -250,22 +259,30 @@ export async function loadConfigForExtensionInitAsync(): Promise<WebSearchConfig
   }
 }
 
-export function normalizeProviderInput<Value>(
-  value: Value,
+async function migrateLegacyConfigForExtensionInit(): Promise<void> {
+  const diagnostic = formatLegacyMigrationDiagnostic(
+    await migrateLegacyWebSearchConfig(),
+    "web search",
+  );
+  if (diagnostic !== undefined) console.error(`[pi-web-access] ${diagnostic}`);
+}
+
+export function normalizeProviderInput(
+  value: RuntimeValue,
   label = "provider",
 ): SearchProviderSelection | undefined {
   if (value === undefined) return undefined;
   return normalizeSearchProviderSelection(value, label);
 }
 
-export function resolveRequestedProvider<Value>(requested: Value): SearchProviderSelection {
+export function resolveRequestedProvider(requested: RuntimeValue): SearchProviderSelection {
   const normalizedRequested = normalizeProviderInput(requested);
   if (normalizedRequested && normalizedRequested !== "auto") return normalizedRequested;
   const config = loadConfig();
   return (
     normalizeProviderInput(
       config.searchProvider ?? config.provider,
-      `provider in ${WEB_SEARCH_CONFIG_PATH}`,
+      `provider in ${WEB_SEARCH_CONFIG_LOCATION}`,
     ) ?? "auto"
   );
 }
@@ -277,7 +294,7 @@ export function toProviderLabel(
   return provider === "auto" ? undefined : provider;
 }
 
-export function normalizeRecencyFilter<Value>(value: Value): RecencyFilter | undefined {
+export function normalizeRecencyFilter(value: RuntimeValue): RecencyFilter | undefined {
   if (!isStringValue(value)) return undefined;
   switch (value) {
     case "day":
@@ -402,17 +419,10 @@ export function resolveProvider(
   available: ProviderAvailability,
 ): Exclude<SearchProvider, "auto"> {
   if (Array.isArray(provider)) return "all";
-  if (provider === "auto") {
-    const routing = getConfiguredSearchRouting();
-    if (routing) {
-      for (const candidate of routing.providers) {
-        if (available[candidate]) return candidate;
-      }
-      return routing.providers[0];
-    }
-    return firstAvailableProvider(available, "openai");
-  }
-  return provider;
+  if (provider !== "auto") return provider;
+  const routing = getConfiguredSearchRouting();
+  if (!routing) return firstAvailableProvider(available, "openai");
+  return routing.providers.find((candidate) => available[candidate]) ?? routing.providers[0];
 }
 
 const DEFAULT_MAX_INLINE_CONTENT_CHARS = 30_000;
@@ -431,7 +441,7 @@ export function stripThumbnails(results: ExtractedContent[]): ExtractedContent[]
 }
 
 export function storeFetchResult(
-  pi: { appendEntry<Value>(type: string, data: Value): void },
+  pi: Pick<ExtensionAPI, "appendEntry">,
   responseId: string,
   data: StoredSearchData & { type: "fetch"; urls: ExtractedContent[] },
   authProfile?: AuthFetchProfile,
@@ -481,13 +491,13 @@ export function normalizeFindQueries(value: string | string[]): string[] {
   return queries;
 }
 
-export function formatInputValue<Value>(value: Value): string {
+export function formatInputValue(value: RuntimeValue): string {
+  if (value === undefined) return "undefined";
   if (isStringValue(value)) return JSON.stringify(value);
   if (isNumberValue(value)) return Number.isNaN(value) ? "NaN" : String(value);
   try {
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? String(value) : serialized;
+    return JSON.stringify(value);
   } catch {
-    return String(value);
+    return Object.prototype.toString.call(value);
   }
 }

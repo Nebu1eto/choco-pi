@@ -4,10 +4,12 @@ import { obj, opt, str, unknown, compile } from "@earendil-works/pi-schema";
 import {
   type AstGrepNapi,
   loadAstGrepNapi,
-  type NapiConfig,
+  type SgNode,
   type SgRoot,
 } from "../../deps/ast-grep-napi.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { minimatch } from "../../deps/minimatch.ts";
+import { nativeRuleConfig } from "./native-rule-config.ts";
 import { type AstGrepRuleSource, getAstGrepRuleSources } from "../../sgconfig.ts";
 import { logLatency } from "../../latency-logger.ts";
 import { hasEslintConfig } from "../../tool-policy.ts";
@@ -18,6 +20,7 @@ import { isAuxiliaryLspAlive } from "../../lsp/index.ts";
 import { resolveAstGrepNativeExe } from "../../lsp/wait-policy/index.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import {
   calculateRuleComplexity,
   isOverlyBroadPattern,
@@ -26,13 +29,33 @@ import {
   loadYamlRulesFresh,
   MAX_BLOCKING_RULE_COMPLEXITY,
   type YamlRule,
-  type YamlRuleCondition,
 } from "./yaml-rule-parser.ts";
+import { semanticFromDiagnostics } from "./utils/runner-result.ts";
 
-interface RawNativeConfig {
-  rule: YamlRuleCondition;
-  constraints?: YamlRule["constraints"];
-  utils?: YamlRule["utils"];
+function logNativeRejection(
+  log: ((msg: string) => void) | undefined,
+  ruleId: string,
+  reason: string,
+) {
+  log?.(`ast-grep-napi: rule "${ruleId}" rejected by native engine (${reason})`);
+}
+
+function findRuleMatches(
+  rootNode: SgNode,
+  rule: YamlRule,
+  log: ((msg: string) => void) | undefined,
+): SgNode[] {
+  const nativeConfig = nativeRuleConfig(rule);
+  if (nativeConfig.kind === "invalid") {
+    logNativeRejection(log, rule.id, nativeConfig.reason);
+    return [];
+  }
+  try {
+    return rootNode.findAll(nativeConfig.config);
+  } catch (err) {
+    logNativeRejection(log, rule.id, errorMessage(err));
+    return [];
+  }
 }
 
 const defaultUnsupportedLanguageLog = new Set<string>();
@@ -68,32 +91,32 @@ const ErrorCauseSchema = obj(
 );
 const isErrorCause = compile(ErrorCauseSchema).check;
 
-function collectErrorChain<T>(err: T): ErrorChain {
+function describeThrownValue(cause: unknown): string {
+  return String(cause);
+}
+
+function collectErrorChain(cause: unknown): ErrorChain {
   const codes: string[] = [];
   const messages: string[] = [];
-  let current: unknown = err;
+  let current: unknown = cause;
   const seen = new Set<unknown>();
   while (current !== undefined && current !== null && !seen.has(current)) {
     seen.add(current);
-    if (current instanceof Error) {
-      messages.push(current.message);
-      const candidate: unknown = current;
-      if (isErrorCause(candidate)) {
-        if (candidate.code !== undefined) codes.push(candidate.code);
-        current = candidate.cause;
-      } else {
-        break;
-      }
-    } else {
-      messages.push(String(current));
+    if (!(current instanceof Error)) {
+      messages.push(describeThrownValue(current));
       break;
     }
+    messages.push(current.message);
+    const candidate: unknown = current;
+    if (!isErrorCause(candidate)) break;
+    if (candidate.code !== undefined) codes.push(candidate.code);
+    current = candidate.cause;
   }
   return { codes, messages };
 }
 
-function classifyAstGrepLoadFailure<T>(err: T): "transient" | "genuine" {
-  const { codes, messages } = collectErrorChain(err);
+function classifyAstGrepLoadFailure(cause: unknown): "transient" | "genuine" {
+  const { codes, messages } = collectErrorChain(cause);
   const hasKnownGenuineMessage = messages.some((message) =>
     KNOWN_GENUINE_NATIVE_LOAD_MESSAGES.some((pattern) => pattern.test(message)),
   );
@@ -135,7 +158,7 @@ export async function loadSg(): Promise<AstGrepNapi | undefined> {
     }
   })();
   sgLoadPromise = task;
-  task.finally(() => {
+  void task.finally(() => {
     if (sgLoadPromise === task) sgLoadPromise = undefined;
   });
   return task;
@@ -238,21 +261,27 @@ export function ruleLanguageForFile(
   }
 }
 
-export function getLang(filePath: string, sgModule: AstGrepNapi) {
+export function getLang(
+  filePath: string,
+  sgModule: AstGrepNapi,
+): { parse: (src: string) => SgRoot } | undefined {
   const ext = path.extname(filePath).toLowerCase();
+  const parserFor = (lang: AstGrepNapi["Lang"][keyof AstGrepNapi["Lang"]]) => ({
+    parse: (src: string): SgRoot => sgModule.parse(lang, src),
+  });
   switch (ext) {
     case ".ts":
-      return sgModule.ts;
+      return parserFor(sgModule.Lang.TypeScript);
     case ".tsx":
-      return sgModule.tsx;
+      return parserFor(sgModule.Lang.Tsx);
     case ".js":
     case ".jsx":
-      return sgModule.js;
+      return parserFor(sgModule.Lang.JavaScript);
     case ".css":
-      return sgModule.css;
+      return parserFor(sgModule.Lang.Css);
     case ".html":
     case ".htm":
-      return sgModule.html;
+      return parserFor(sgModule.Lang.Html);
     default:
       return undefined;
   }
@@ -316,9 +345,169 @@ export function normalizeRuleSeverity(raw: string | undefined): Diagnostic["seve
     case "info":
     case "hint":
       return raw;
+    case undefined:
     default:
       return "warning";
   }
+}
+
+interface RuleEvaluationContext {
+  filePath: string;
+  rootNode: ReturnType<SgRoot["root"]>;
+  ignoreRoot: string;
+  fileLang: ReturnType<typeof ruleLanguageForFile>;
+  blockingOnly: boolean;
+  suppressLinterOverlap: boolean;
+  maxMatchesPerRule: number;
+  maxTotalDiagnostics: number;
+  log: ((message: string) => void) | undefined;
+  unsupportedLanguageLog: Set<string>;
+  newlyUnsupported: Map<string, string[]>;
+  diagnostics: Diagnostic[];
+  seenRuleIds: Set<string>;
+}
+
+function flushUnsupportedRuleSkips(context: RuleEvaluationContext): void {
+  const { newlyUnsupported, unsupportedLanguageLog } = context;
+  if (newlyUnsupported.size === 0) return;
+  const firstSeenLanguages = Array.from(newlyUnsupported.entries()).filter(
+    ([language]) => !unsupportedLanguageLog.has(language),
+  );
+  for (const [language] of firstSeenLanguages) unsupportedLanguageLog.add(language);
+  newlyUnsupported.clear();
+  if (firstSeenLanguages.length === 0) return;
+  logLatency({
+    type: "phase",
+    phase: "astgrep_napi_unsupported_rules_skipped",
+    filePath: context.filePath,
+    durationMs: 0,
+    metadata: {
+      skippedByLanguage: Object.fromEntries(
+        firstSeenLanguages.map(([language, ruleIds]) => [
+          language,
+          { count: ruleIds.length, ruleIds: ruleIds.slice(0, UNSUPPORTED_RULE_ID_SAMPLE_SIZE) },
+        ]),
+      ),
+    },
+  });
+}
+
+function noteUnsupportedRule(context: RuleEvaluationContext, key: string, ruleId: string): void {
+  if (context.unsupportedLanguageLog.has(key)) return;
+  const ids = context.newlyUnsupported.get(key) ?? [];
+  ids.push(ruleId);
+  context.newlyUnsupported.set(key, ids);
+}
+
+function unsupportedLanguageKey(
+  ruleLang: string | undefined,
+  fileLang: RuleEvaluationContext["fileLang"],
+): string | undefined {
+  if (!ruleLang) return undefined;
+  if (ruleLang !== "typescript" && ruleLang !== "tsx" && ruleLang !== "javascript") return ruleLang;
+  if (!fileLang || ruleLang === fileLang) return undefined;
+  if (fileLang === "tsx" && ruleLang === "typescript") return undefined;
+  return `mismatch:${ruleLang}->${fileLang}`;
+}
+
+function isSuppressedLinterOverlap(context: RuleEvaluationContext, ruleId: string): boolean {
+  const normalized = normalizeRuleId(ruleId);
+  return (
+    context.suppressLinterOverlap &&
+    LINTER_OVERLAP.has(normalized) &&
+    !NON_SUPPRESSIBLE.has(normalized)
+  );
+}
+
+function isRuleFilteredOut(context: RuleEvaluationContext, rule: YamlRule): boolean {
+  if (context.blockingOnly && rule.severity !== "error") return true;
+  if (matchesRuleIgnores(context.filePath, context.ignoreRoot, rule.ignores)) return true;
+  if (isSuppressedLinterOverlap(context, rule.id)) return true;
+  if (rule.rule && isOverlyBroadPattern(rule.rule.pattern) && !isStructuredRule(rule)) return true;
+  const languageKey = unsupportedLanguageKey(rule.language?.toLowerCase(), context.fileLang);
+  if (languageKey) {
+    noteUnsupportedRule(context, languageKey, rule.id);
+    return true;
+  }
+  if (!rule.rule) return true;
+  return context.blockingOnly && calculateRuleComplexity(rule.rule) > MAX_BLOCKING_RULE_COMPLEXITY;
+}
+
+function ruleMatchDiagnostic(rule: YamlRule, match: SgNode, filePath: string): Diagnostic {
+  const range = match.range();
+  const severity = normalizeRuleSeverity(rule.severity);
+  const semantic = severity === "error" ? "blocking" : "warning";
+  const ruleMessage = nonEmpty(rule.message) ?? rule.id;
+  const defectClass = classifyDefect(rule.id, "ast-grep-napi", ruleMessage);
+  const ruleFix = explicitRuleFixSuggestion(rule);
+  return {
+    id: `ast-grep-napi-${range.start.line}-${rule.id}`,
+    message: `[${nonEmpty(rule.metadata?.category) ?? "slop"}] ${ruleMessage}`,
+    filePath,
+    line: range.start.line + 1,
+    column: range.start.column + 1,
+    severity,
+    semantic,
+    tool: "ast-grep-napi",
+    rule: rule.id,
+    defectClass,
+    fixable: !!ruleFix,
+    autoFixAvailable: false,
+    fixKind: ruleFix ? "suggestion" : undefined,
+    fixSuggestion:
+      semantic === "blocking" ? (ruleFix ?? defaultFixSuggestion(defectClass, rule.id)) : ruleFix,
+  };
+}
+
+function appendRuleMatches(context: RuleEvaluationContext, rule: YamlRule): void {
+  try {
+    const matches = findRuleMatches(context.rootNode, rule, context.log);
+    for (const match of matches.slice(0, context.maxMatchesPerRule)) {
+      if (context.diagnostics.length >= context.maxTotalDiagnostics) return;
+      context.diagnostics.push(ruleMatchDiagnostic(rule, match, context.filePath));
+    }
+  } catch {}
+}
+
+function claimRuleId(context: RuleEvaluationContext, rule: YamlRule, duplicates: Set<string>) {
+  if (duplicates.has(rule.id) || context.seenRuleIds.has(rule.id)) return false;
+  context.seenRuleIds.add(rule.id);
+  return true;
+}
+
+function loadSourceRules(source: AstGrepRuleSource): YamlRule[] | undefined {
+  try {
+    const loader = source.origin === "project" ? loadYamlRulesFresh : loadYamlRules;
+    return loader(source.dir);
+  } catch {
+    return undefined;
+  }
+}
+
+function evaluateRuleSource(context: RuleEvaluationContext, source: AstGrepRuleSource): boolean {
+  const rules = loadSourceRules(source);
+  if (!rules) return false;
+  const duplicates = duplicateRuleIds(rules);
+  const { diagnostics, seenRuleIds, filePath, maxTotalDiagnostics } = context;
+  if (
+    appendDuplicateRuleDiagnostics(
+      diagnostics,
+      seenRuleIds,
+      duplicates,
+      source,
+      filePath,
+      maxTotalDiagnostics,
+    )
+  ) {
+    return true;
+  }
+  const duplicateSet = new Set(duplicates);
+  for (const rule of rules) {
+    if (!claimRuleId(context, rule, duplicateSet) || isRuleFilteredOut(context, rule)) continue;
+    appendRuleMatches(context, rule);
+    if (diagnostics.length >= maxTotalDiagnostics) break;
+  }
+  return false;
 }
 
 export function evaluateAstGrepRules(
@@ -328,186 +517,75 @@ export function evaluateAstGrepRules(
   kind: string | undefined,
   options: AstGrepEvaluateOptions = {},
 ): Diagnostic[] {
-  const maxMatchesPerRule = options.maxMatchesPerRule ?? MAX_MATCHES_PER_RULE;
-  const maxTotalDiagnostics = options.maxTotalDiagnostics ?? MAX_TOTAL_DIAGNOSTICS;
-  const blockingOnly = options.blockingOnly === true;
-  const log = options.log;
-  const unsupportedLanguageLog = options.unsupportedLanguageLog ?? defaultUnsupportedLanguageLog;
-
-  const diagnostics: Diagnostic[] = [];
-  const seenRuleIds = new Set<string>();
-  const suppressLinterOverlap = kind === "jsts" && hasEslintConfig(cwd);
-  const fileLang = ruleLanguageForFile(filePath);
-  const newlyUnsupported = new Map<string, string[]>();
-  const flushUnsupportedRuleSkips = (): void => {
-    if (newlyUnsupported.size === 0) return;
-    const firstSeenLanguages = Array.from(newlyUnsupported.entries()).filter(
-      ([language]) => !unsupportedLanguageLog.has(language),
-    );
-    for (const [language] of firstSeenLanguages) {
-      unsupportedLanguageLog.add(language);
-    }
-    if (firstSeenLanguages.length === 0) {
-      newlyUnsupported.clear();
-      return;
-    }
-    for (const [language] of firstSeenLanguages) unsupportedLanguageLog.add(language);
-    logLatency({
-      type: "phase",
-      phase: "astgrep_napi_unsupported_rules_skipped",
-      filePath,
-      durationMs: 0,
-      metadata: {
-        skippedByLanguage: Object.fromEntries(
-          firstSeenLanguages.map(([language, ruleIds]) => [
-            language,
-            {
-              count: ruleIds.length,
-              ruleIds: ruleIds.slice(0, UNSUPPORTED_RULE_ID_SAMPLE_SIZE),
-            },
-          ]),
-        ),
-      },
-    });
-    newlyUnsupported.clear();
-  };
-
   const ignoreRoot = options.projectRoot ?? cwd;
-  const ruleSources = getAstGrepRuleSources(ignoreRoot);
-
-  for (const source of ruleSources) {
-    let rules: YamlRule[];
-    try {
-      const loader = source.origin === "project" ? loadYamlRulesFresh : loadYamlRules;
-      rules = loader(source.dir);
-    } catch {
-      continue;
-    }
-
-    const duplicates = duplicateRuleIds(rules);
-    if (
-      appendDuplicateRuleDiagnostics(
-        diagnostics,
-        seenRuleIds,
-        duplicates,
-        source,
-        filePath,
-        maxTotalDiagnostics,
-      )
-    ) {
-      flushUnsupportedRuleSkips();
-      return diagnostics;
-    }
-    const duplicateSet = new Set(duplicates);
-
-    for (const rule of rules) {
-      if (duplicateSet.has(rule.id)) continue;
-      if (seenRuleIds.has(rule.id)) continue;
-      seenRuleIds.add(rule.id);
-      if (blockingOnly && rule.severity !== "error") continue;
-      if (matchesRuleIgnores(filePath, ignoreRoot, rule.ignores)) continue;
-
-      if (
-        suppressLinterOverlap &&
-        LINTER_OVERLAP.has(normalizeRuleId(rule.id)) &&
-        !NON_SUPPRESSIBLE.has(normalizeRuleId(rule.id))
-      ) {
-        continue;
-      }
-
-      if (rule.rule && isOverlyBroadPattern(rule.rule.pattern) && !isStructuredRule(rule)) {
-        continue;
-      }
-
-      const lang = rule.language?.toLowerCase();
-      if (lang && lang !== "typescript" && lang !== "tsx" && lang !== "javascript") {
-        if (!unsupportedLanguageLog.has(lang)) {
-          const ids = newlyUnsupported.get(lang) ?? [];
-          ids.push(rule.id);
-          newlyUnsupported.set(lang, ids);
-        }
-        continue;
-      }
-      if (lang && fileLang && lang !== fileLang) {
-        const runsAsTsOnTsx = fileLang === "tsx" && lang === "typescript";
-        if (!runsAsTsOnTsx) {
-          const key = `mismatch:${lang}->${fileLang}`;
-          if (!unsupportedLanguageLog.has(key)) {
-            const ids = newlyUnsupported.get(key) ?? [];
-            ids.push(rule.id);
-            newlyUnsupported.set(key, ids);
-          }
-          continue;
-        }
-      }
-
-      if (blockingOnly && rule.rule) {
-        const complexity = calculateRuleComplexity(rule.rule);
-        if (complexity > MAX_BLOCKING_RULE_COMPLEXITY) {
-          continue;
-        }
-      }
-
-      if (!rule.rule) continue;
-
-      try {
-        let matches: ReturnType<typeof rootNode.findAll> = [];
-
-        const rawNativeConfig: RawNativeConfig = { rule: rule.rule };
-        if (rule.constraints) rawNativeConfig.constraints = rule.constraints;
-        if (rule.utils) rawNativeConfig.utils = rule.utils;
-        // SAFETY: findAll validates the complete native grammar and rejection is handled below.
-        const nativeConfig = rawNativeConfig as NapiConfig;
-        try {
-          matches = rootNode.findAll(nativeConfig);
-        } catch (err) {
-          matches = [];
-          log?.(
-            `ast-grep-napi: rule "${rule.id}" rejected by native engine (${
-              err instanceof Error ? err.message : String(err)
-            })`,
-          );
-        }
-
-        const limitedMatches = matches.slice(0, maxMatchesPerRule);
-
-        for (const match of limitedMatches) {
-          if (diagnostics.length >= maxTotalDiagnostics) break;
-
-          const range = match.range();
-          const severity = normalizeRuleSeverity(rule.severity);
-          const semantic = severity === "error" ? "blocking" : "warning";
-          const defectClass = classifyDefect(rule.id, "ast-grep-napi", rule.message || rule.id);
-          const ruleFix = explicitRuleFixSuggestion(rule);
-
-          diagnostics.push({
-            id: `ast-grep-napi-${range.start.line}-${rule.id}`,
-            message: `[${rule.metadata?.category || "slop"}] ${rule.message || rule.id}`,
-            filePath,
-            line: range.start.line + 1,
-            column: range.start.column + 1,
-            severity,
-            semantic,
-            tool: "ast-grep-napi",
-            rule: rule.id,
-            defectClass,
-            fixable: !!ruleFix,
-            autoFixAvailable: false,
-            fixKind: ruleFix ? "suggestion" : undefined,
-            fixSuggestion:
-              semantic === "blocking"
-                ? (ruleFix ?? defaultFixSuggestion(defectClass, rule.id))
-                : ruleFix,
-          });
-        }
-
-        if (diagnostics.length >= maxTotalDiagnostics) break;
-      } catch {}
-    }
+  const context: RuleEvaluationContext = {
+    filePath,
+    rootNode,
+    ignoreRoot,
+    fileLang: ruleLanguageForFile(filePath),
+    blockingOnly: options.blockingOnly === true,
+    suppressLinterOverlap: kind === "jsts" && hasEslintConfig(cwd),
+    maxMatchesPerRule: options.maxMatchesPerRule ?? MAX_MATCHES_PER_RULE,
+    maxTotalDiagnostics: options.maxTotalDiagnostics ?? MAX_TOTAL_DIAGNOSTICS,
+    log: options.log,
+    unsupportedLanguageLog: options.unsupportedLanguageLog ?? defaultUnsupportedLanguageLog,
+    newlyUnsupported: new Map(),
+    diagnostics: [],
+    seenRuleIds: new Set(),
+  };
+  for (const source of getAstGrepRuleSources(ignoreRoot)) {
+    if (evaluateRuleSource(context, source)) break;
   }
+  flushUnsupportedRuleSkips(context);
+  return context.diagnostics;
+}
 
-  flushUnsupportedRuleSkips();
-  return diagnostics;
+const MAX_SCANNABLE_FILE_BYTES = 1024 * 1024;
+
+function skippedResult(): RunnerResult {
+  return { status: "skipped", diagnostics: [], semantic: "none" };
+}
+
+async function astGrepLspHandlesFile(ctx: DispatchContext): Promise<boolean> {
+  const astGrepLspEnabled = enabledAuxiliaryLspServerIds((f) => ctx.pi?.getFlag?.(f)).includes(
+    "ast-grep",
+  );
+  if (!astGrepLspEnabled) return false;
+  if (await isAuxiliaryLspAlive("ast-grep", ctx.filePath)) return true;
+  return Boolean(resolveAstGrepNativeExe()) || (await ctx.hasTool("ast-grep"));
+}
+
+async function readScannableContent(ctx: DispatchContext): Promise<string | undefined> {
+  try {
+    const stats = await fs.promises.stat(ctx.filePath);
+    if (stats.size > MAX_SCANNABLE_FILE_BYTES) return undefined;
+  } catch {
+    return undefined;
+  }
+  const contentFromFacts = ctx.facts.getFileFact(ctx.filePath, "file.content");
+  if (contentFromFacts !== undefined && contentFromFacts !== null) return contentFromFacts;
+  try {
+    return await fs.promises.readFile(ctx.filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+function parseRootNode(
+  lang: NonNullable<ReturnType<typeof getLang>>,
+  content: string,
+): ReturnType<SgRoot["root"]> | undefined {
+  let root: SgRoot;
+  try {
+    root = lang.parse(content);
+  } catch {
+    return undefined;
+  }
+  try {
+    return root.root();
+  } catch {
+    return undefined;
+  }
 }
 
 const astGrepNapiRunner: RunnerDefinition = {
@@ -518,92 +596,36 @@ const astGrepNapiRunner: RunnerDefinition = {
   skipTestFiles: true,
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
-    if (!canHandle(ctx.filePath)) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    const astGrepLspEnabled = enabledAuxiliaryLspServerIds((f) => ctx.pi?.getFlag?.(f)).includes(
-      "ast-grep",
-    );
-    const astGrepLspAlive = astGrepLspEnabled
-      ? await isAuxiliaryLspAlive("ast-grep", ctx.filePath)
-      : false;
-    let astGrepBinaryResolvable = false;
-    if (astGrepLspEnabled && !astGrepLspAlive) {
-      astGrepBinaryResolvable =
-        Boolean(resolveAstGrepNativeExe()) || (await ctx.hasTool("ast-grep"));
-    }
-    if (astGrepLspEnabled && (astGrepLspAlive || astGrepBinaryResolvable)) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!canHandle(ctx.filePath)) return skippedResult();
+    if (await astGrepLspHandlesFile(ctx)) return skippedResult();
 
     const sgModule = await loadSg();
-    if (!sgModule) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!sgModule) return skippedResult();
 
-    if (!fs.existsSync(ctx.filePath)) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!fs.existsSync(ctx.filePath)) return skippedResult();
 
     const lang = getLang(ctx.filePath, sgModule);
-    if (!lang) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    if (!lang) return skippedResult();
 
-    let stats: import("fs").Stats;
-    try {
-      stats = fs.statSync(ctx.filePath);
-    } catch {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-    if (stats.size > 1024 * 1024) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    const content = await readScannableContent(ctx);
+    if (content === undefined) return skippedResult();
 
-    let content: string;
-    const contentFromFacts = ctx.facts.getFileFact<string | null>(ctx.filePath, "file.content");
-    if (contentFromFacts !== undefined && contentFromFacts !== null) {
-      content = contentFromFacts;
-    } else {
-      try {
-        content = fs.readFileSync(ctx.filePath, "utf-8");
-      } catch {
-        return { status: "skipped", diagnostics: [], semantic: "none" };
-      }
-    }
-
-    let root: SgRoot;
-    try {
-      root = lang.parse(content);
-    } catch {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    let rootNode: ReturnType<SgRoot["root"]>;
-    try {
-      rootNode = root.root();
-    } catch {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    const rootNode = parseRootNode(lang, content);
+    if (!rootNode) return skippedResult();
 
     const diagnostics = evaluateAstGrepRules(ctx.filePath, rootNode, ctx.cwd, ctx.kind, {
       blockingOnly: ctx.blockingOnly,
       projectRoot: ctx.projectRoot,
-      log: (message: string) => ctx.log(message),
+      log: (message: string) => {
+        ctx.log(message);
+      },
     });
 
     const hasBlocking = diagnostics.some((d) => d.semantic === "blocking");
-    let semantic: "blocking" | "warning" | "none" = "none";
-    if (hasBlocking) {
-      semantic = "blocking";
-    } else if (diagnostics.length > 0) {
-      semantic = "warning";
-    }
     return {
       status: hasBlocking ? "failed" : "succeeded",
       diagnostics,
-      semantic,
+      semantic: semanticFromDiagnostics(hasBlocking, diagnostics.length),
     };
   },
 };

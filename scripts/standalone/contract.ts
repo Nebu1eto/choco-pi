@@ -1,6 +1,12 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
+type ManifestValue = {} | null | undefined;
+
+function isVersionText(value: ManifestValue): value is string {
+  return value !== "" && Object.prototype.toString.call(value) === "[object String]";
+}
+
 export const PI_PACKAGE_RELATIVE = "node_modules/@earendil-works/pi-coding-agent";
 export const PI_BIN_ENTRY = "dist/bundle/cli.js";
 export const PI_CLI_RELATIVE = `${PI_PACKAGE_RELATIVE}/${PI_BIN_ENTRY}`;
@@ -103,10 +109,10 @@ export async function installedPiVersion(appRoot: string): Promise<string> {
     await readFile(path.join(appRoot, PI_PACKAGE_RELATIVE, "package.json"), "utf8"),
   );
   const version = parsed instanceof Object && "version" in parsed ? parsed.version : undefined;
-  if (version === undefined || version === null || String(version) === "") {
+  if (!isVersionText(version)) {
     throw new Error("Pi's package manifest has no version");
   }
-  return String(version);
+  return version;
 }
 
 export class UsageError extends Error {

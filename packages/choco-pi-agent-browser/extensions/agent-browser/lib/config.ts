@@ -102,10 +102,7 @@ async function readConfigLayer(
     );
     return undefined;
   }
-  // SAFETY: config-policy validates and returns only ConfigLayer fields; @ts-nocheck hides that converted module's declaration precision.
-  return parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings) as
-    | ConfigLayer
-    | undefined;
+  return parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings);
 }
 
 export async function loadAgentBrowserConfig(

@@ -24,7 +24,7 @@ test("renders a 4x4 red/blue checkerboard as truecolor half-block lines", () => 
 test("caps mosaic width and keeps its cell count", () => {
   const lines = renderHalfBlockImage(CHECKERBOARD_PNG, "image/png", { maxWidthCells: 2 });
   assert.equal(lines?.length, 1);
-  assert.equal([...(lines ?? [""])[0]!.matchAll(/▀/g)].length, 2);
+  assert.equal([...lines[0]!.matchAll(/▀/g)].length, 2);
 });
 
 test("composites transparent pixels onto the dark mosaic background", () => {

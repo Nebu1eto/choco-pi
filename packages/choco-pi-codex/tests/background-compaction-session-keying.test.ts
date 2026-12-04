@@ -59,12 +59,14 @@ const scope = {
 
 async function registry(): Promise<ModelRegistry> {
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor(account),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3_600_000,
-  }));
+  await credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor(account),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3_600_000,
+    }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     refreshOnCreate: false,
@@ -106,7 +108,7 @@ async function asChildSession<T>(childId: string, run: () => Promise<T>): Promis
   }
 }
 
-const enabled = async () => ({ enabled: true, blockImages: false });
+const enabled = () => Promise.resolve({ enabled: true, blockImages: false });
 
 test("the compaction owner-key prefix matches the subagent bridge's", async () => {
   const bridge = await import("../../choco-pi-subagents/src/child-compaction-bridge.ts");
@@ -234,9 +236,9 @@ test("the per-session refresher re-runs the restore for that session only", asyn
   let settingsReads = 0;
   const controller = createCodexBackgroundIntegration({
     state: {},
-    resolveSettings: async () => {
+    resolveSettings: () => {
       settingsReads += 1;
-      return { enabled: true, blockImages: false };
+      return Promise.resolve({ enabled: true, blockImages: false });
     },
     onInstalled: () => {},
   });

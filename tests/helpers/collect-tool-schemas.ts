@@ -2,13 +2,9 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
-import {
-  discoverAndLoadExtensions,
-  type ExtensionAPI,
-  type ExtensionFactory,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import { isFunction, reinterpretHostValue } from "../../profile/extensions/lib/runtime-values.ts";
+import { discoverAndLoadExtensions, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { makeExtensionAPI } from "./host-fixtures.ts";
+import { importModuleRecord, isRuntimeFunction } from "./runtime-load.ts";
 
 export const OUTPUT_PREFIX = "TOOL_SCHEMAS_JSON:";
 
@@ -66,26 +62,24 @@ export async function packageExtensionEntries(root: string): Promise<string[]> {
 
 async function registerWithStubApi(
   entry: string,
-  onTool: (tool: ToolDefinition) => void,
+  onTool: (tool: Pick<ToolDefinition, "name" | "parameters">) => void,
 ): Promise<string> {
   try {
-    const loaded: { default?: unknown } = await import(pathToFileURL(entry).href);
-    if (!isFunction(loaded.default)) return "no default factory export";
-    const noop = () => undefined;
-    const events = { on: noop, emit: noop };
-    const api = new Proxy(
-      {},
-      {
-        get: (_target, key) => {
-          if (key === "registerTool") return onTool;
-          return key === "events" ? events : noop;
-        },
+    const loaded = await importModuleRecord(pathToFileURL(entry).href);
+    const factory = loaded.default;
+    if (!isRuntimeFunction(factory)) return "no default factory export";
+    const api = makeExtensionAPI({
+      registerTool: (tool) => {
+        onTool(tool);
       },
-    );
-    const factory = reinterpretHostValue<ExtensionFactory>(loaded.default);
+    });
     const settled = await Promise.race([
-      Promise.resolve(factory(reinterpretHostValue<ExtensionAPI>(api))).then(() => "loaded"),
-      new Promise<string>((resolve) => setTimeout(() => resolve("loaded"), 5_000).unref()),
+      Promise.resolve(factory(api)).then(() => "loaded"),
+      new Promise<string>((resolve) =>
+        setTimeout(() => {
+          resolve("loaded");
+        }, 5_000).unref(),
+      ),
     ]);
     return settled;
   } catch (error) {

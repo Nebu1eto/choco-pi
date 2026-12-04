@@ -11,6 +11,7 @@ import {
   contentHash,
   createWarmIpcLineReader,
   diagnosticsIpcPathForCwd,
+  isWarmLspRequest,
   requestWarmCodeActions,
   requestWarmDiagnostics,
   type WarmCodeActionRange,
@@ -23,6 +24,7 @@ import {
   WARM_DIAGNOSTICS_SCHEMA_VERSION,
 } from "./mcp/ipc.ts";
 import { normalizeFilePath } from "./path-utils.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 interface AttachState {
   cwd?: string;
@@ -69,53 +71,84 @@ export function selectWarmAttachIncumbent(
     .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt))[0];
 }
 
-async function serveRequest(
-  req: WarmDiagnosticsRequest | WarmCodeActionsRequest,
-): Promise<{ result?: unknown; error?: string }> {
-  if (req.route === "code-actions") {
-    if (
-      req.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION ||
-      req.ranges.length > WARM_CODE_ACTION_LOOKUP_LIMIT ||
-      Date.now() > req.deadlineAt ||
-      state.servedDiagnosticHashes.get(normalizeFilePath(req.file)) !== req.contentHash
-    ) {
-      return { error: "stale request" };
-    }
-    try {
-      const actions = await Promise.all(
-        req.ranges.map(async (range) => {
-          if (Date.now() > req.deadlineAt) {
-            throw new Error("deadline exceeded");
-          }
-          return (await loadLspService())
-            .getLSPService()
-            .codeAction(
-              req.file,
-              range.start.line,
-              range.start.character,
-              range.end.line,
-              range.end.character,
-            );
-        }),
-      );
-      const servedAt = Date.now();
-      if (servedAt > req.deadlineAt) return { error: "deadline exceeded" };
-      return {
-        result: {
-          route: "code-actions",
-          version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
-          contentHash: req.contentHash,
-          servedAt,
-          actions,
-        } satisfies WarmCodeActionsResponse,
-      };
-    } catch (error) {
-      return { error: String(error) };
-    }
+type LspTouchResult = Awaited<
+  ReturnType<ReturnType<Awaited<ReturnType<typeof loadLspService>>["getLSPService"]>["touchFile"]>
+>;
+
+interface WarmServeOutcome {
+  result?: unknown;
+  error?: string;
+}
+
+function isStaleCodeActionRequest(req: WarmCodeActionsRequest): boolean {
+  return (
+    req.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION ||
+    req.ranges.length > WARM_CODE_ACTION_LOOKUP_LIMIT ||
+    Date.now() > req.deadlineAt ||
+    state.servedDiagnosticHashes.get(normalizeFilePath(req.file)) !== req.contentHash
+  );
+}
+
+async function codeActionsForRange(req: WarmCodeActionsRequest, range: WarmCodeActionRange) {
+  if (Date.now() > req.deadlineAt) {
+    throw new Error("deadline exceeded");
   }
-  if (req.route !== "diagnostics" || req.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION) {
-    return { error: "schema mismatch" };
+  return (await loadLspService())
+    .getLSPService()
+    .codeAction(
+      req.file,
+      range.start.line,
+      range.start.character,
+      range.end.line,
+      range.end.character,
+    );
+}
+
+async function serveCodeActions(req: WarmCodeActionsRequest): Promise<WarmServeOutcome> {
+  if (isStaleCodeActionRequest(req)) return { error: "stale request" };
+  try {
+    const actions = await Promise.all(req.ranges.map((range) => codeActionsForRange(req, range)));
+    const servedAt = Date.now();
+    if (servedAt > req.deadlineAt) return { error: "deadline exceeded" };
+    return {
+      result: {
+        route: "code-actions",
+        version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
+        contentHash: req.contentHash,
+        servedAt,
+        actions,
+      } satisfies WarmCodeActionsResponse,
+    };
+  } catch (error) {
+    return { error: String(error) };
   }
+}
+
+function diagnosticsResult(req: WarmDiagnosticsRequest, touched: LspTouchResult, servedAt: number) {
+  const coverageGap = touchCoverageGap(touched);
+  return assignOptionalProperties(
+    assignOptionalProperties(
+      {
+        route: "diagnostics",
+        version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
+        diagnostics: touched?.diags ?? [],
+        contentHash: req.contentHash,
+        servedAt,
+        fresh: servedAt <= req.deadlineAt && touched !== undefined,
+        inconclusive: touched?.inconclusive === true,
+      },
+      touched?.confirmation === "confirmed",
+      () => ({ confirmation: "confirmed" as const }),
+    ),
+    coverageGap.length > 0,
+    () => ({
+      confirmation: "partial" as const,
+      unconfirmedServerIds: [...coverageGap],
+    }),
+  );
+}
+
+async function serveDiagnostics(req: WarmDiagnosticsRequest): Promise<WarmServeOutcome> {
   if (Date.now() > req.deadlineAt || contentHash(req.content) !== req.contentHash) {
     return { error: "stale request" };
   }
@@ -128,32 +161,20 @@ async function serveRequest(
     source: "warm-attach-incumbent",
   });
   const servedAt = Date.now();
-  const coverageGap = touchCoverageGap(touched);
   if (servedAt <= req.deadlineAt && touched !== undefined && !touched.inconclusive) {
     state.servedDiagnosticHashes.set(normalizeFilePath(req.file), req.contentHash);
   }
-  return {
-    result: assignOptionalProperties(
-      assignOptionalProperties(
-        {
-          route: "diagnostics",
-          version: WARM_DIAGNOSTICS_SCHEMA_VERSION,
-          diagnostics: touched?.diags ?? [],
-          contentHash: req.contentHash,
-          servedAt,
-          fresh: servedAt <= req.deadlineAt && touched !== undefined,
-          inconclusive: touched?.inconclusive === true,
-        },
-        touched?.confirmation === "confirmed",
-        () => ({ confirmation: "confirmed" as const }),
-      ),
-      coverageGap.length > 0,
-      () => ({
-        confirmation: "partial" as const,
-        unconfirmedServerIds: [...coverageGap],
-      }),
-    ),
-  };
+  return { result: diagnosticsResult(req, touched, servedAt) };
+}
+
+async function serveRequest(
+  req: WarmDiagnosticsRequest | WarmCodeActionsRequest,
+): Promise<WarmServeOutcome> {
+  if (req.route === "code-actions") return serveCodeActions(req);
+  if (req.route !== "diagnostics" || req.version !== WARM_DIAGNOSTICS_SCHEMA_VERSION) {
+    return { error: "schema mismatch" };
+  }
+  return serveDiagnostics(req);
 }
 
 function startServer(cwd: string): void {
@@ -171,9 +192,11 @@ function startServer(cwd: string): void {
       createWarmIpcLineReader((line) => {
         void (async () => {
           try {
-            // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-            const req = JSON.parse(line) as WarmDiagnosticsRequest | WarmCodeActionsRequest;
-            socket.end(`${JSON.stringify(await serveRequest(req))}\n`);
+            const req: LspBoundaryValue = JSON.parse(line);
+            const reply = isWarmLspRequest(req)
+              ? await serveRequest(req)
+              : { error: "schema mismatch" };
+            socket.end(`${JSON.stringify(reply)}\n`);
           } catch (error) {
             socket.end(`${JSON.stringify({ error: String(error) })}\n`);
           }

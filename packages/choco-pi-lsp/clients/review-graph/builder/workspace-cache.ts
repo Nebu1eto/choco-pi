@@ -1,12 +1,12 @@
 import { idleEvictionTimersSuspended, registerIdleTimerRelease } from "../../idle-timer-release.ts";
-import { KIND_EXTENSIONS } from "../../file-kinds.ts";
+import { KIND_EXTENSIONS, type FileKind } from "../../file-kinds.ts";
 import { normalizeMapKey } from "../../path-utils.ts";
 import type { TreeSitterSymbolExtractor } from "../../tree-sitter-symbol-extractor.ts";
 import type { ReviewGraph } from "../types.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 
 export const REVIEW_GRAPH_VERSION = "v8";
-export const MAIN_KINDS = new Set([
+export const MAIN_KINDS: ReadonlySet<FileKind> = new Set<FileKind>([
   "jsts",
   "python",
   "go",
@@ -27,15 +27,14 @@ export const MAIN_KINDS = new Set([
 ]);
 
 export const MAIN_KIND_EXTENSIONS: string[] = Array.from(MAIN_KINDS).flatMap(
-  // SAFETY: The fact-store, parser, or cache producer establishes this review-graph shape; adjacent checks reject unavailable values.
-  (kind) => KIND_EXTENSIONS[kind as keyof typeof KIND_EXTENSIONS] ?? [],
+  (kind) => KIND_EXTENSIONS[kind],
 );
 export const REVIEW_GRAPH_SOURCE_EXTENSIONS: readonly string[] = MAIN_KIND_EXTENSIONS;
 export const CHANGED_SYMBOLS_PREFIX = "session.reviewGraph.changedSymbols:";
 export const extractorCache = new Map<string, TreeSitterSymbolExtractor | null>();
 
 export const _buildCache = new Map<string, Promise<ReviewGraph>>();
-interface WorkspaceGraphCacheEntry {
+export interface WorkspaceGraphCacheEntry {
   signature: string;
   fileSignatures: Map<string, string>;
   fileHashes?: Map<string, string>;

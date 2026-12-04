@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 export function getCodexSkillPaths(cwd: string, home: string = homedir()): string[] {
   const skillPaths = [join(home, ".agents", "skills")];
   let currentDir = resolve(cwd);
-  while (true) {
+  for (;;) {
     skillPaths.push(join(currentDir, ".agents", "skills"));
     const parentDir = resolve(currentDir, "..");
     if (parentDir === currentDir) {

@@ -18,6 +18,8 @@ import {
   SubagentJournalDataSchema,
   usageClassificationOf,
 } from "../src/revival-journal.ts";
+import { jsonValueValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 const ROOT = "root-session";
 const isJournalData = compile(SubagentJournalDataSchema).check;
@@ -111,6 +113,19 @@ test("result and error are capped at 64 KiB with a truncation note", () => {
 
 test("buildJournalData rejects an invalid snapshot", () => {
   assert.throws(() => data({ revivals: -1 }), /Invalid subagent journal entry/);
+});
+
+test("a thinking:off agent journals, reduces, and revives with thinking off", () => {
+  const options = {
+    maxTurns: 5,
+    isBackground: true,
+    thinkingLevel: "off" as const,
+    invocation: { thinking: "off" as const },
+  };
+  const reduced = reduceJournal([custom(data({ options }))], ROOT).get("agent-1");
+  assert.equal(reduced?.agent.options.thinkingLevel, "off");
+  assert.equal(reduced?.agent.options.invocation?.thinking, "off");
+  assert.equal(reduced === undefined ? undefined : startupDisposition(reduced).kind, "revive");
 });
 
 test("reducer: file order wins, foreign roots and malformed entries are ignored", () => {
@@ -314,11 +329,11 @@ const FULL_ENTRY = {
     worktree: { path: "/w", branch: "b", baseSha: "x", repo: "/r" },
     revivals: 0,
     resultConsumed: false,
-  },
+  } satisfies JournalAgentSnapshot,
 };
 
 function jsonCopy(value: JsonValue): JsonValue {
-  return JSON.parse(JSON.stringify(value));
+  return parseJson(JSON.stringify(value), jsonValueValidator);
 }
 
 test("writer projection strips unknown keys at every nesting level", () => {
@@ -373,12 +388,13 @@ test("writer projection never repairs an invalid known field", () => {
 });
 
 test("buildJournalData rejects an invalid array member instead of dropping it", () => {
-  const bad: JournalAgentSnapshot = JSON.parse(
-    JSON.stringify({
-      ...FULL_ENTRY.agent,
-      usageWait: { ...FULL_ENTRY.agent.usageWait, steers: ["ok", 5] },
-    }),
-  );
+  const bad = structuredClone(FULL_ENTRY.agent);
+  Object.defineProperty(bad.usageWait.steers, bad.usageWait.steers.length, {
+    value: 5,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
   assert.throws(
     () => buildJournalData({ rootSessionId: ROOT, at: 1, suspended: false, agent: bad }),
     /Invalid subagent journal entry for agent-full: \/agent\/usageWait\/steers/,
@@ -393,7 +409,8 @@ test("writer projection is detached and reads only own properties", () => {
   input.agent.usageWait.steers.push("mutated");
   input.agent.options.scopedModels.push("mutated");
   assert.deepEqual(projected, FULL_ENTRY);
-  const inherited = Object.create({ v: 1, rootSessionId: "inherited" });
+  const inherited: JsonValue = {};
+  Object.setPrototypeOf(inherited, { v: 1, rootSessionId: "inherited" });
   assert.deepEqual(projectJournalDataForWrite(inherited), {});
 });
 

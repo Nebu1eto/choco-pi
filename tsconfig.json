@@ -10,6 +10,7 @@
     "types": ["node"]
   },
   "include": [
+    "oxlint.config.ts",
     "profile/extensions/**/*.ts",
     "profile/scripts/**/*.ts",
     "profile/skills/**/scripts/**/*.ts",

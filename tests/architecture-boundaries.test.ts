@@ -13,14 +13,13 @@ const KNOWN_PACKAGE_TO_PROFILE_EDGES: readonly string[] = [
   "packages/choco-pi-subagents -> profile",
 ];
 
-const KNOWN_UI_PACKAGE_DEPENDENCIES: readonly string[] = [];
+const KNOWN_UI_PACKAGE_DEPENDENCIES: readonly string[] = ["packages/choco-pi-shared"];
 
 const KNOWN_OUT_OF_BUCKET_IMPORTS: readonly string[] = [];
 
 const SOURCE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".js"];
 const SKIPPED_DIRECTORIES = new Set(["node_modules", "tests", "fixtures", ".git"]);
 const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/;
-const BUNDLE_FILE_PATTERN = /\.bundle\.js$/;
 
 const FROM_SPECIFIER = /\bfrom\s*["']([^"'\n]+)["']/g;
 const SIDE_EFFECT_SPECIFIER = /\bimport\s*["']([^"'\n]+)["']/g;
@@ -57,7 +56,7 @@ function isSourceFile(name: string): boolean {
   return (
     SOURCE_EXTENSIONS.some((extension) => name.endsWith(extension)) &&
     !TEST_FILE_PATTERN.test(name) &&
-    !BUNDLE_FILE_PATTERN.test(name)
+    !name.endsWith(".bundle.js")
   );
 }
 

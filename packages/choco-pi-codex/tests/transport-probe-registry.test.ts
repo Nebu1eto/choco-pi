@@ -35,14 +35,18 @@ test("transport probe validates and synchronously publishes once", () => {
 });
 
 test("transport probe absence and observer failures cannot affect transport", () => {
-  assert.doesNotThrow(() => publishTransportProbe(record));
+  assert.doesNotThrow(() => {
+    publishTransportProbe(record);
+  });
   Reflect.set(globalThis, TRANSPORT_PROBE_SYMBOL, {
     publish() {
       throw new Error("probe failure");
     },
   });
   try {
-    assert.doesNotThrow(() => publishTransportProbe(record));
+    assert.doesNotThrow(() => {
+      publishTransportProbe(record);
+    });
   } finally {
     Reflect.deleteProperty(globalThis, TRANSPORT_PROBE_SYMBOL);
   }
@@ -82,7 +86,7 @@ test("prepared websocket sends publish actual counts and automatic staging publi
     assert.equal(sent.length, 1);
     assert.equal(received.length, 1);
     assert.equal(received[0]?.sentInputItemCount, body.input.length);
-    assert.equal(received[0]?.previousResponseId, true);
+    assert.equal(received[0].previousResponseId, true);
   } finally {
     Reflect.deleteProperty(globalThis, TRANSPORT_PROBE_SYMBOL);
   }

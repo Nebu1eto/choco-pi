@@ -16,7 +16,7 @@ interface MacProductVersionCache {
 
 const macProductVersion: MacProductVersionCache = { current: undefined };
 
-if (globalThis.process?.platform === "darwin") {
+if (process.platform === "darwin") {
   import("node:fs/promises")
     .then((fs) => fs.readFile("/System/Library/CoreServices/SystemVersion.plist", "utf8"))
     .then((plist) => {
@@ -46,13 +46,14 @@ function terminalToken(): string {
 }
 
 function rawTerminalToken(): string {
-  const env = globalThis.process?.env ?? {};
-  const program = env["TERM_PROGRAM"]?.trim();
+  const env = process.env;
+  const program = env.TERM_PROGRAM?.trim();
   if (program && program.toLowerCase() !== "tmux") {
-    const version = env["TERM_PROGRAM_VERSION"]?.trim();
+    const version = env.TERM_PROGRAM_VERSION?.trim();
     return version ? `${program}/${version}` : program;
   }
-  return env["TERM"]?.trim() || "unknown";
+  const term = env.TERM?.trim();
+  return term === undefined || term === "" ? "unknown" : term;
 }
 
 function sanitizeHeaderValue(value: string): string {

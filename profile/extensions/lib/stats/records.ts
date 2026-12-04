@@ -1,4 +1,4 @@
-import { isJsonRecord, isNumber, isString, type RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeRecord, isNumber, isString, type RuntimeValue } from "../runtime-values.ts";
 
 export type CallTokens = {
   input: number;
@@ -57,13 +57,13 @@ export function recordedModelId(
 export function readCallUsage(
   value: RuntimeValue,
 ): { tokens: CallTokens; cost: CallCost } | undefined {
-  if (!isJsonRecord(value)) return undefined;
-  const cost = value["cost"];
-  if (!isJsonRecord(cost)) return undefined;
+  if (!isRuntimeRecord(value)) return undefined;
+  const cost = value.cost;
+  if (!isRuntimeRecord(cost)) return undefined;
   const buckets = ["input", "output", "cacheRead", "cacheWrite"] as const;
   const tokens = buckets.map((bucket) => value[bucket]);
   const costs = buckets.map((bucket) => cost[bucket]);
-  const total = cost["total"];
+  const total = cost.total;
   if (!isNumber(total) || !tokens.every(isNumber) || !costs.every(isNumber)) return undefined;
   const [input, output, cacheRead, cacheWrite] = tokens;
   const [costInput, costOutput, costCacheRead, costCacheWrite] = costs;
@@ -80,13 +80,13 @@ export function readCallUsage(
 }
 
 export function stringField(record: RuntimeValue, key: string): string | undefined {
-  if (!isJsonRecord(record)) return undefined;
+  if (!isRuntimeRecord(record)) return undefined;
   const value = record[key];
   return isString(value) ? value : undefined;
 }
 
 export function numberField(record: RuntimeValue, key: string): number | undefined {
-  if (!isJsonRecord(record)) return undefined;
+  if (!isRuntimeRecord(record)) return undefined;
   const value = record[key];
   return isNumber(value) && Number.isFinite(value) ? value : undefined;
 }

@@ -3,18 +3,15 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 
+import type { AgentConfig } from "../packages/choco-pi-subagents/src/types.ts";
 import { useProfileAgents } from "./helpers/profile-agents.ts";
 
 const READ_ONLY_ROLES = ["explore", "planner", "reviewer", "handoff"];
 
 test("read-only roles deny mutation tools while keeping extensions", async (t) => {
   await useProfileAgents(t);
-  const packageRoot = resolve("packages/choco-pi-subagents/src");
-  const { loadCustomAgents } = await import(
-    pathToFileURL(resolve(packageRoot, "custom-agents.ts")).href
-  );
+  const { loadCustomAgents } = await import("../packages/choco-pi-subagents/src/custom-agents.ts");
   const agents = await loadCustomAgents(process.cwd());
 
   for (const role of READ_ONLY_ROLES) {
@@ -27,10 +24,7 @@ test("read-only roles deny mutation tools while keeping extensions", async (t) =
 
 test("the verifier role keeps write tools for scratch and runs with fresh context", async (t) => {
   await useProfileAgents(t);
-  const packageRoot = resolve("packages/choco-pi-subagents/src");
-  const { loadCustomAgents } = await import(
-    pathToFileURL(resolve(packageRoot, "custom-agents.ts")).href
-  );
+  const { loadCustomAgents } = await import("../packages/choco-pi-subagents/src/custom-agents.ts");
   const verifier = (await loadCustomAgents(process.cwd())).get("verifier");
   assert.ok(verifier, "verifier role loads");
   assert.ok(
@@ -42,13 +36,9 @@ test("the verifier role keeps write tools for scratch and runs with fresh contex
 
 test("role model and thinking follow model_locked pin, caller, then role default precedence", async (t) => {
   await useProfileAgents(t);
-  const packageRoot = resolve("packages/choco-pi-subagents/src");
-  const { loadCustomAgents } = await import(
-    pathToFileURL(resolve(packageRoot, "custom-agents.ts")).href
-  );
-  const { resolveAgentInvocationConfig } = await import(
-    pathToFileURL(resolve(packageRoot, "invocation-config.ts")).href
-  );
+  const { loadCustomAgents } = await import("../packages/choco-pi-subagents/src/custom-agents.ts");
+  const { resolveAgentInvocationConfig } =
+    await import("../packages/choco-pi-subagents/src/invocation-config.ts");
   const implementer = (await loadCustomAgents(process.cwd())).get("implementer");
   assert.ok(implementer);
   assert.ok(implementer.model, "implementer declares a default model");
@@ -126,12 +116,22 @@ test("role model and thinking follow model_locked pin, caller, then role default
 });
 
 test("spawn results explain discarded overrides and unavailable role models", async () => {
-  const packageRoot = resolve("packages/choco-pi-subagents/src");
-  const { describeModelResolution, resolveAgentInvocationConfig } = await import(
-    pathToFileURL(resolve(packageRoot, "invocation-config.ts")).href
-  );
+  const { describeModelResolution, resolveAgentInvocationConfig } =
+    await import("../packages/choco-pi-subagents/src/invocation-config.ts");
   const parentModel = { provider: "anthropic", id: "parent-model" };
-  const role = { model: "openai-codex/role-default", thinking: "medium" };
+  const modelFree: AgentConfig = {
+    name: "reviewer",
+    description: "reviewer",
+    extensions: true,
+    skills: true,
+    systemPrompt: "",
+    promptMode: "append",
+  };
+  const role: AgentConfig = {
+    ...modelFree,
+    model: "openai-codex/role-default",
+    thinking: "medium",
+  };
 
   const honored = describeModelResolution({
     agentLabel: "reviewer",
@@ -143,7 +143,7 @@ test("spawn results explain discarded overrides and unavailable role models", as
 
   const inherited = describeModelResolution({
     agentLabel: "reviewer",
-    resolved: resolveAgentInvocationConfig({}, {}),
+    resolved: resolveAgentInvocationConfig(modelFree, {}),
     modelUnavailable: false,
     parentModel,
   });
@@ -154,7 +154,7 @@ test("spawn results explain discarded overrides and unavailable role models", as
 
   const callerChosen = describeModelResolution({
     agentLabel: "reviewer",
-    resolved: resolveAgentInvocationConfig({}, { model: "other/model", thinking: "low" }),
+    resolved: resolveAgentInvocationConfig(modelFree, { model: "other/model", thinking: "low" }),
     modelUnavailable: false,
     parentModel,
   });
@@ -237,17 +237,14 @@ test("fallbacks and role defaults route OpenAI through openai-codex only", async
 
 test("the advisor role is internal: only the advisor tool may spawn it", async (t) => {
   await useProfileAgents(t);
-  const packageRoot = resolve("packages/choco-pi-subagents/src");
-  const { loadCustomAgents } = await import(
-    pathToFileURL(resolve(packageRoot, "custom-agents.ts")).href
-  );
+  const { loadCustomAgents } = await import("../packages/choco-pi-subagents/src/custom-agents.ts");
   const {
     buildAgentRegistry,
     getAgentConfigIn,
     getAvailableTypesIn,
     resolveEnabledTypeIn,
     resolveSpawnTypeIn,
-  } = await import(pathToFileURL(resolve(packageRoot, "agent-types.ts")).href);
+  } = await import("../packages/choco-pi-subagents/src/agent-types.ts");
   const registry = buildAgentRegistry(await loadCustomAgents(process.cwd()));
 
   const advisor = getAgentConfigIn(registry, "advisor");

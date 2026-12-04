@@ -24,25 +24,25 @@ interface CodeModeProcessState {
 export interface RegisterCodeModeToolsOptions extends CodeModeToolProvider {}
 
 export interface CodeModeRegistration {
-  prepare(ctx?: BoundaryValue): Promise<void> | undefined;
-  refreshPromptTools(systemPrompt: string, ctx?: BoundaryValue): string;
+  prepare(ctx?: ExtensionContext): Promise<void> | undefined;
+  refreshPromptTools(systemPrompt: string, ctx?: ExtensionContext): string;
   checkpointNotebook(): Promise<void>;
   shutdownHost(): Promise<void>;
   shutdown(): Promise<void>;
 }
 
+function resolveToolsDirs(toolsDir: string | readonly string[] | undefined): string[] {
+  if (toolsDir === undefined) return [getCustomToolsDir()];
+  return isStringValue(toolsDir) ? [toolsDir] : [...toolsDir];
+}
+
 export async function registerCustomTools(
   pi: ExtensionAPI,
   toolsDir?: string | readonly string[],
-  options: { isActive?(ctx: BoundaryValue): boolean } = {},
+  options: Pick<CodeModeToolProvider, "isActive"> = {},
 ): Promise<CodeModeRegistration> {
   const usesDefaultDirs = toolsDir === undefined;
-  const toolsDirs =
-    toolsDir === undefined
-      ? [getCustomToolsDir()]
-      : isStringValue(toolsDir)
-        ? [toolsDir]
-        : [...toolsDir];
+  const toolsDirs = resolveToolsDirs(toolsDir);
   let previousErrors = new Map<string, string>();
   return registerCodeModeTools(pi, {
     getTools: (ctx) => {

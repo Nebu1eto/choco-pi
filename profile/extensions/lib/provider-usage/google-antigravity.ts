@@ -6,12 +6,11 @@ import {
 } from "../../../../packages/choco-pi-provider-google-antigravity/src/client/quota.ts";
 import { SIGN_IN_HINT as GOOGLE_SIGN_IN_HINT } from "../../../../packages/choco-pi-provider-google-antigravity/src/config.ts";
 import { AntigravityError } from "../../../../packages/choco-pi-provider-google-antigravity/src/errors.ts";
-import { recordOf, type RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeArray, isRuntimeRecord, recordOf, type RuntimeValue } from "../runtime-values.ts";
 import { identityKey, UsageHttpError, type UsageCache } from "../usage-cache.ts";
 import {
   dateValue,
   formatCredits,
-  isRecord,
   numberValue,
   providerConfigured,
   providerToken,
@@ -52,64 +51,72 @@ function antigravityWindowRank(windowName: string): number {
   return 2;
 }
 
+type RankedWindow = { rank: number; window: UsageWindow };
+
+type RankedGroup = { rank: number; windows: RankedWindow[] };
+
+function antigravityBucketWindow(
+  bucket: RuntimeValue,
+  groupName: string | undefined,
+): RankedWindow | undefined {
+  if (!isRuntimeRecord(bucket) || bucket.disabled === true) return undefined;
+  const remaining = numberValue(bucket.remainingFraction);
+  const windowName = stringValue(bucket.window) ?? stringValue(bucket.displayName);
+  if (remaining === undefined || windowName === undefined) return undefined;
+  const windowLabel = usageWindowPeriodLabel(windowName);
+  const window: UsageWindow = {
+    label: groupName === undefined ? windowLabel : `${groupName} ${windowLabel}`,
+    percent: clampPercent((1 - remaining) * 100),
+    qualifier: "used",
+    eventAt: dateValue(bucket.resetTime),
+    eventLabel: "resets",
+  };
+  const windowSeconds = ANTIGRAVITY_WINDOW_SECONDS[windowName];
+  if (windowSeconds !== undefined) window.windowSeconds = windowSeconds;
+  if (groupName !== undefined) window.scope = groupName;
+  return { rank: antigravityWindowRank(windowName), window };
+}
+
+function antigravityGroup(group: RuntimeValue): RankedGroup | undefined {
+  if (!isRuntimeRecord(group) || !isRuntimeArray(group.buckets)) return undefined;
+  const groupName = stringValue(group.displayName);
+  const windows = group.buckets.flatMap((bucket) => {
+    const ranked = antigravityBucketWindow(bucket, groupName);
+    return ranked ? [ranked] : [];
+  });
+  if (windows.length === 0) return undefined;
+  windows.sort((a, b) => a.rank - b.rank);
+  return { rank: antigravityGroupRank(groupName), windows };
+}
+
 export function normalizeGoogleAntigravityUsage(payload: RuntimeValue): ProviderUsage {
-  if (isRecord(payload) && payload.kind === "no_quota_for_tier") {
+  if (isRuntimeRecord(payload) && payload.kind === "no_quota_for_tier") {
     return {
       name: GOOGLE_ANTIGRAVITY_USAGE_NAME,
       status: GOOGLE_ANTIGRAVITY_NO_QUOTA_STATUS,
       windows: [],
     };
   }
-  const groups = isRecord(payload) && Array.isArray(payload.groups) ? payload.groups : [];
-  const normalizedGroups: Array<{
-    rank: number;
-    windows: Array<{ rank: number; window: UsageWindow }>;
-  }> = [];
-  for (const group of groups) {
-    if (!isRecord(group) || !Array.isArray(group.buckets)) continue;
-    const groupName = stringValue(group.displayName);
-    const groupWindows: Array<{ rank: number; window: UsageWindow }> = [];
-    for (const bucket of group.buckets) {
-      if (!isRecord(bucket) || bucket.disabled === true) continue;
-      const remaining = numberValue(bucket.remainingFraction);
-      const windowName = stringValue(bucket.window) ?? stringValue(bucket.displayName);
-      if (remaining === undefined || windowName === undefined) continue;
-      const windowLabel = usageWindowPeriodLabel(windowName);
-      const window: UsageWindow = {
-        label: groupName === undefined ? windowLabel : `${groupName} ${windowLabel}`,
-        percent: clampPercent((1 - remaining) * 100),
-        qualifier: "used",
-        eventAt: dateValue(bucket.resetTime),
-        eventLabel: "resets",
-      };
-      const windowSeconds = ANTIGRAVITY_WINDOW_SECONDS[windowName];
-      if (windowSeconds !== undefined) window.windowSeconds = windowSeconds;
-      if (groupName !== undefined) window.scope = groupName;
-      groupWindows.push({ rank: antigravityWindowRank(windowName), window });
-    }
-    if (groupWindows.length > 0) {
-      groupWindows.sort((a, b) => a.rank - b.rank);
-      normalizedGroups.push({
-        rank: antigravityGroupRank(groupName),
-        windows: groupWindows,
-      });
-    }
-  }
-  normalizedGroups.sort((a, b) => a.rank - b.rank);
-  const windows = normalizedGroups.flatMap((group) => group.windows.map((entry) => entry.window));
+  const groups = isRuntimeRecord(payload) && isRuntimeArray(payload.groups) ? payload.groups : [];
+  const rankedGroups = groups.flatMap((group) => {
+    const ranked = antigravityGroup(group);
+    return ranked ? [ranked] : [];
+  });
+  rankedGroups.sort((a, b) => a.rank - b.rank);
+  const windows = rankedGroups.flatMap((group) => group.windows.map((entry) => entry.window));
   return { name: GOOGLE_ANTIGRAVITY_USAGE_NAME, windows };
 }
 
 export type GoogleAntigravityPlan = { plan?: string; credits?: string };
 
 export function googleAntigravityPlan(payload: RuntimeValue): GoogleAntigravityPlan {
-  if (!isRecord(payload)) return {};
+  if (!isRuntimeRecord(payload)) return {};
   const result: GoogleAntigravityPlan = {};
   const plan = stringValue(payload.planLabel);
   if (plan !== undefined) result.plan = plan;
-  const credits = Array.isArray(payload.credits) ? payload.credits : [];
+  const credits = isRuntimeArray(payload.credits) ? payload.credits : [];
   const amounts = credits.flatMap((credit) => {
-    const amount = isRecord(credit) ? formatCredits(credit.creditAmount) : undefined;
+    const amount = isRuntimeRecord(credit) ? formatCredits(credit.creditAmount) : undefined;
     return amount === undefined ? [] : [amount];
   });
   if (amounts.length > 0) result.credits = `${amounts.join(" + ")} AI credits`;

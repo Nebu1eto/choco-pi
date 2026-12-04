@@ -1,14 +1,24 @@
 import {
   isBoolean,
   isFunction,
+  isRuntimeArray,
+  isRuntimeRecord,
   isString,
   type RuntimeValue,
 } from "@choco-pi/shared/runtime-values";
-import { finiteNum, isRecord } from "@choco-pi/shared/value-guards";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 import { compile, int, str } from "@earendil-works/pi-schema";
 import type { Schema } from "@earendil-works/pi-schema";
 
-export { finiteNum, isBoolean, isFunction, isRecord, isString, type RuntimeValue };
+export {
+  finiteNum,
+  isBoolean,
+  isFunction,
+  isRuntimeRecord,
+  isRuntimeArray,
+  isString,
+  type RuntimeValue,
+};
 
 export function nonNegative(): Schema<number> {
   return finiteNum({ minimum: 0 });
@@ -44,17 +54,20 @@ export function readProperty(value: RuntimeValue, key: string): RuntimeValue {
   while (owner !== null && owner !== undefined) {
     const descriptor = Object.getOwnPropertyDescriptor(owner, key);
     if (descriptor !== undefined) {
-      return descriptor.get === undefined ? descriptor.value : descriptor.get.call(value);
+      const found: unknown =
+        descriptor.get === undefined ? descriptor.value : descriptor.get.call(value);
+      return found;
     }
-    owner = Object.getPrototypeOf(owner);
+    const prototype: unknown = Object.getPrototypeOf(owner);
+    owner = prototype;
   }
   return undefined;
 }
 
-export function hasProperty<Value>(value: Value, key: string): boolean {
-  return isRecord(value) && key in value;
+export function hasProperty(value: RuntimeValue, key: string): boolean {
+  return isRuntimeRecord(value) && key in value;
 }
 
-export function hasMethods<Value>(value: Value, keys: readonly string[]): boolean {
-  return isRecord(value) && keys.every((key) => isFunction(readProperty(value, key)));
+export function hasMethods(value: RuntimeValue, keys: readonly string[]): boolean {
+  return isRuntimeRecord(value) && keys.every((key) => isFunction(readProperty(value, key)));
 }

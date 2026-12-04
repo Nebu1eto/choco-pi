@@ -8,8 +8,10 @@ import {
 } from "../agent-preferences.ts";
 import { buildBackgroundCompactionPreferencesSections } from "../background-compaction-preferences.ts";
 import { buildCodexPreferencesSections } from "../codex-preferences.ts";
-import { buildNativeSettingsSections } from "../native-settings.ts";
+import { buildNativeSettingsSections, MODEL_SECTION_ID } from "../native-settings.ts";
+import { PROVIDERS_SUBMENU_ID } from "../preferences-layout.ts";
 import { buildSubagentPreferencesSections } from "../subagent-preferences.ts";
+import { buildSyntheticPreferencesSections } from "../synthetic-preferences.ts";
 import { buildWebSearchPreferencesSections } from "../web-search-preferences.ts";
 
 export type PreferencesFocus = {
@@ -19,7 +21,18 @@ export type PreferencesFocus = {
 };
 
 export const PREFERENCES_USAGE =
-  "Usage: /preferences [editor|messages|statusline|viewport-indicators] [enable|disable|toggle], /preferences [messages|user-messages|working-line|statusline|agent], /preferences [language <name>|style <name>|daybreak on|off|auto|diff on|off|auto|diff-wrap ellipsis|soft-wrap], or /preferences format <template>";
+  "Usage: /preferences [editor|messages|statusline|viewport-indicators] [enable|disable|toggle], /preferences [messages|user-messages|working-line|statusline|agent|providers], /preferences [language <name>|style <name>|daybreak on|off|auto|diff on|off|auto|diff-wrap ellipsis|soft-wrap], or /preferences format <template>";
+
+export function resolveLayoutPreferencesArgs(args: string): PreferencesFocus | undefined {
+  if (args.trim().toLowerCase() !== PROVIDERS_SUBMENU_ID) return undefined;
+  return { section: MODEL_SECTION_ID, focusId: PROVIDERS_SUBMENU_ID, openSubmenu: true };
+}
+
+export function layoutPreferencesCompletions(prefix: string): { value: string; label: string }[] {
+  return PROVIDERS_SUBMENU_ID.startsWith(prefix.trimStart().toLowerCase())
+    ? [{ value: PROVIDERS_SUBMENU_ID, label: PROVIDERS_SUBMENU_ID }]
+    : [];
+}
 
 export function buildPreferencesExtraSections(
   ctx: ExtensionCommandContext,
@@ -31,6 +44,7 @@ export function buildPreferencesExtraSections(
     ...buildAdvisorPreferencesSections(ctx),
     ...buildBackgroundCompactionPreferencesSections(ctx),
     ...buildWebSearchPreferencesSections(ctx),
+    ...buildSyntheticPreferencesSections(ctx),
     buildAgentPreferencesSection(ctx),
   ];
 }

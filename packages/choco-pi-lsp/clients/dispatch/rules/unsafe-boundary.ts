@@ -72,9 +72,8 @@ export const unsafeBoundaryRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const fns = store.getFileFact<FunctionSummary[]>(ctx.filePath, "file.functionSummaries") ?? [];
-    const catches =
-      store.getFileFact<TryCatchSummary[]>(ctx.filePath, "file.tryCatchSummaries") ?? [];
+    const fns = store.getFileFact(ctx.filePath, "file.functionSummaries") ?? [];
+    const catches = store.getFileFact(ctx.filePath, "file.tryCatchSummaries") ?? [];
 
     const diagnostics: Diagnostic[] = [];
 

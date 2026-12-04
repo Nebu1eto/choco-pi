@@ -105,7 +105,7 @@ function configuredSource(options: CredentialOptions): string | null {
 }
 
 function explicitEnvironmentName(source: string): string | null {
-  const match = source.match(ENV_SOURCE);
+  const match = ENV_SOURCE.exec(source);
   return match ? (match[1] ?? match[2]) : null;
 }
 
@@ -171,43 +171,56 @@ export async function resolveCredential(options: CredentialOptions): Promise<str
   const source = configuredSource(options);
   const escaped = source ? escapedSource(source) : null;
   if (escaped !== null) return escaped;
-  if (source?.startsWith("!")) {
-    const command = source.slice(1).trim();
-    if (!command) throw new CredentialResolutionError(options.provider, "invalid-source");
-    let result: CredentialCommandResult;
-    try {
-      result = await (options.runCommand ?? defaultRunCommand)(command, {
-        signal: options.signal,
-        timeoutMs: COMMAND_TIMEOUT_MS,
-        maxOutputBytes: MAX_CREDENTIAL_BYTES,
-        environment: commandEnvironment(options.environment ?? process.env),
-      });
-    } catch (error) {
-      throw new CredentialResolutionError(
-        options.provider,
-        commandFailureCategory(error, options.signal),
-      );
-    }
-    const stdout = Buffer.isBuffer(result.stdout) ? result.stdout.toString("utf8") : result.stdout;
-    if (Buffer.byteLength(stdout, "utf8") > MAX_CREDENTIAL_BYTES) {
-      throw new CredentialResolutionError(options.provider, "command-output-too-large");
-    }
-    const value = stdout.trim();
-    if (!value) throw new CredentialResolutionError(options.provider, "command-empty");
-    if (/[\p{Cc}&&\p{ASCII}]/v.test(value)) {
-      throw new CredentialResolutionError(options.provider, "command-invalid-output");
-    }
-    return value;
-  }
+  if (source?.startsWith("!")) return resolveCommandCredential(options, source.slice(1).trim());
   if (source && isMalformedExplicitSource(source)) {
     throw new CredentialResolutionError(options.provider, "invalid-source");
   }
-  if (source?.startsWith("$")) {
-    const name = explicitEnvironmentName(source);
-    if (!name) throw new CredentialResolutionError(options.provider, "invalid-source");
-    const value = normalize((options.environment ?? process.env)[name]);
-    if (!value) throw new CredentialResolutionError(options.provider, "environment-empty");
-    return value;
-  }
+  if (source?.startsWith("$")) return resolveEnvironmentReference(options, source);
   return normalize(options.environmentValue) ?? source;
+}
+
+async function resolveCommandCredential(
+  options: CredentialOptions,
+  command: string,
+): Promise<string> {
+  if (!command) throw new CredentialResolutionError(options.provider, "invalid-source");
+  let result: CredentialCommandResult;
+  try {
+    result = await (options.runCommand ?? defaultRunCommand)(command, {
+      signal: options.signal,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      maxOutputBytes: MAX_CREDENTIAL_BYTES,
+      environment: commandEnvironment(options.environment ?? process.env),
+    });
+  } catch (cause) {
+    throw new CredentialResolutionError(
+      options.provider,
+      commandFailureCategory(cause, options.signal),
+    );
+  }
+  return validatedCommandOutput(options, result);
+}
+
+function validatedCommandOutput(
+  options: CredentialOptions,
+  result: CredentialCommandResult,
+): string {
+  const stdout = Buffer.isBuffer(result.stdout) ? result.stdout.toString("utf8") : result.stdout;
+  if (Buffer.byteLength(stdout, "utf8") > MAX_CREDENTIAL_BYTES) {
+    throw new CredentialResolutionError(options.provider, "command-output-too-large");
+  }
+  const value = stdout.trim();
+  if (!value) throw new CredentialResolutionError(options.provider, "command-empty");
+  if (/[\p{Cc}&&\p{ASCII}]/v.test(value)) {
+    throw new CredentialResolutionError(options.provider, "command-invalid-output");
+  }
+  return value;
+}
+
+function resolveEnvironmentReference(options: CredentialOptions, source: string): string {
+  const name = explicitEnvironmentName(source);
+  if (!name) throw new CredentialResolutionError(options.provider, "invalid-source");
+  const value = normalize((options.environment ?? process.env)[name]);
+  if (!value) throw new CredentialResolutionError(options.provider, "environment-empty");
+  return value;
 }

@@ -6,17 +6,17 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@choco-pi/shared": "workspace:*",
     "@mozilla/readability": "0.6.0",
-    "linkedom": "0.16.11",
-    "p-limit": "6.2.0",
-    "promise.try": "2.0.1",
-    "turndown": "7.2.4",
-    "unpdf": "1.8.0"
+    "linkedom": "0.18.15",
+    "p-limit": "7.3.3",
+    "promise.try": "2.0.2",
+    "turndown": "7.2.5",
+    "unpdf": "2.2.3"
   },
   "devDependencies": {
     "@types/turndown": "^5.0.6"

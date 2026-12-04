@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 
 import {
   createOutputFilePath,
@@ -13,6 +13,8 @@ import {
   streamToOutputFile,
   writeInitialEntry,
 } from "../src/output-file.ts";
+import { messageLineValidator, rawLineValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 interface FakeMessage {
   role: "user" | "assistant";
@@ -44,17 +46,6 @@ function fakeSession(): FakeSession {
   };
 }
 
-type RuntimeValue = {} | null | undefined;
-
-function reinterpretHostValue<Target>(value: RuntimeValue): Target {
-  // SAFETY: streamToOutputFile reads only `messages` and `subscribe`, which FakeSession implements.
-  return value as Target;
-}
-
-function asAgentSession(session: FakeSession): AgentSession {
-  return reinterpretHostValue<AgentSession>(session);
-}
-
 async function testBase(t: TestContext): Promise<{ base: string; root: string; cwd: string }> {
   const base = await mkdtemp(join(import.meta.dirname, ".output-file-"));
   t.after(() => rm(base, { recursive: true, force: true }));
@@ -70,15 +61,15 @@ async function rawLines(path: string): Promise<{ subtype?: string }[]> {
   return text
     .trimEnd()
     .split("\n")
-    .map((line) => JSON.parse(line));
+    .map((line) => parseJson(line, rawLineValidator));
 }
 
-async function lines(path: string): Promise<{ content: string }[]> {
+async function lines(path: string): Promise<{ content?: string }[]> {
   const text = await readFile(path, "utf-8");
   return text
     .trimEnd()
     .split("\n")
-    .map((line) => JSON.parse(line).message);
+    .map((line) => parseJson(line, messageLineValidator).message ?? {});
 }
 
 test("concurrent streams keep each transcript's entries in production order", async (t) => {
@@ -88,7 +79,7 @@ test("concurrent streams keep each transcript's entries in production order", as
   const cleanups = sessions.map((session, index) => {
     writeInitialEntry(paths[index], `agent-${index}`, `prompt ${index}`, cwd);
     session.messages.push({ role: "user", content: `prompt ${index}` });
-    return streamToOutputFile(asAgentSession(session), paths[index], `agent-${index}`, cwd);
+    return streamToOutputFile(session, paths[index], `agent-${index}`, cwd);
   });
 
   for (let turn = 0; turn < 50; turn++) {
@@ -139,7 +130,7 @@ test("a deleted transcript directory is recreated and the write succeeds", async
   const path = transcriptPath(root, cwd);
   writeInitialEntry(path, "agent", "first", cwd);
   session.messages.push({ role: "user", content: "first" });
-  const cleanup = streamToOutputFile(asAgentSession(session), path, "agent", cwd);
+  const cleanup = streamToOutputFile(session, path, "agent", cwd);
   session.messages.push({ role: "assistant", content: "before" });
   session.emitTurnEnd();
   await flushOutputFile(path);

@@ -40,7 +40,9 @@ const _sizeSkipTtl = lazyEnvNumber(
   DEFAULT_REVIEW_GRAPH_SIZE_SKIP_TTL_MS,
 );
 
-export const _resetReviewGraphSizeSkipTtlForTests = _sizeSkipTtl._resetForTests;
+export const _resetReviewGraphSizeSkipTtlForTests = (): void => {
+  _sizeSkipTtl._resetForTests();
+};
 
 export interface ReviewGraphSizeSkipVerdict {
   sourceFileCount: number;

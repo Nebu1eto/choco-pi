@@ -23,7 +23,7 @@ Independent hard fork of `@tintinweb/pi-subagents@0.17.1` maintained in choco-pi
 ## Before finishing a change
 
 ```bash
-cd packages/choco-pi-subagents && npx tsc --noEmit
+cd packages/choco-pi-subagents && ../../node_modules/.bin/tsrs --noEmit
 cd <repo root> && node --test tests/subagent-config.test.ts
 ```
 

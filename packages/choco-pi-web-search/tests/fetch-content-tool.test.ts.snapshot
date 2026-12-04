@@ -1,0 +1,1005 @@
+exports[`fetch_content answer mode reports per-page answer failures 1`] = `
+{
+  "name": "answerSingle",
+  "params": {
+    "url": "test://short",
+    "mode": "answer",
+    "prompt": "What?"
+  },
+  "observed": {
+    "text": "Error: Page answer failed: No current model available for page answering",
+    "details": {
+      "urls": [
+        "test://short"
+      ],
+      "urlCount": 1,
+      "successful": 0,
+      "error": "Page answer failed: No current model available for page answering",
+      "prompt": "What?",
+      "responseId": "<response-id>"
+    },
+    "collapsed": "[toolErrorBg] <error>Page answer failed: No current model available for page answering</error>\\n[toolErrorBg] <dim>urls: 0/1 succeeded</dim>\\n[toolErrorBg] <dim>response id: <response-id></dim>\\n[toolErrorBg] <muted>... (4 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Page answer failed: No current model available for page answering</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 0/1 succeeded</toolOutput>\\n<toolOutput>  response id: <response-id></toolOutput>\\n<toolOutput>    ▸ test://short</toolOutput>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content answer mode reports per-page answer failures 2`] = `
+{
+  "name": "answerMulti",
+  "params": {
+    "urls": [
+      "test://image",
+      "test://error",
+      "test://short"
+    ],
+    "mode": "answer",
+    "prompt": "What?"
+  },
+  "observed": {
+    "text": "## Fetched URLs\\n\\n- [0] test://image: Error - Page answer requires textual fetched content\\n- [1] test://error: Error - Fixture failure\\n- [2] test://short: Error - Page answer failed: No current model available for page answering\\n\\n---\\nContent is stored, not inlined. Slices are at most 60 chars; each slice footer names the next offset.",
+    "details": {
+      "urls": [
+        "test://image",
+        "test://error",
+        "test://short"
+      ],
+      "urlCount": 3,
+      "successful": 0,
+      "totalChars": 40,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<error>0/3 URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>0/3 URLs</error><muted> (content stored)</muted>\\n<dim>## Fetched URLs\\n\\n- [0] test://image: Error - Page answer requires textual fetched content\\n- [1] test://error: Error - Fixture failure\\n- [2] test://short: Error - Page answer failed: No current model available for page answering\\n\\n---\\nContent is stored, not inlined. Slices are at most 60 chars; each slice footer names the next offset.</dim>",
+    "updates": [
+      "Fetching 3 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 1`] = `
+{
+  "name": "noUrl",
+  "params": {},
+  "observed": {
+    "text": "Error: No URL provided.",
+    "details": {
+      "error": "No URL provided"
+    },
+    "collapsed": "[toolErrorBg] <error>No URL provided</error>",
+    "expanded": "<error>No URL provided</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 10`] = `
+{
+  "name": "unknownProfile",
+  "params": {
+    "url": "test://short",
+    "auth": "nobody"
+  },
+  "observed": {
+    "text": "Error: Unknown authFetch profile: nobody",
+    "details": {
+      "error": "Unknown authFetch profile: nobody"
+    },
+    "collapsed": "[toolErrorBg] <error>Unknown authFetch profile: nobody</error>",
+    "expanded": "<error>Unknown authFetch profile: nobody</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 11`] = `
+{
+  "name": "legacyName",
+  "params": {
+    "url": "test://short",
+    "forceClone": true
+  },
+  "observed": {
+    "throws": "Unknown parameter forceClone; use force_clone."
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 2`] = `
+{
+  "name": "badMode",
+  "params": {
+    "url": "test://short",
+    "mode": "bogus"
+  },
+  "observed": {
+    "text": "Error: mode must be \\"readable\\", \\"raw\\", or \\"answer\\"",
+    "details": {
+      "error": "mode must be \\"readable\\", \\"raw\\", or \\"answer\\""
+    },
+    "collapsed": "[toolErrorBg] <error>mode must be \\"readable\\", \\"raw\\", or \\"answer\\"</error>",
+    "expanded": "<error>mode must be \\"readable\\", \\"raw\\", or \\"answer\\"</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 3`] = `
+{
+  "name": "badAuth",
+  "params": {
+    "url": "test://short",
+    "auth": 5
+  },
+  "observed": {
+    "text": "Error: auth must be a profile name, true, or false",
+    "details": {
+      "error": "auth must be a profile name, true, or false"
+    },
+    "collapsed": "[toolErrorBg] <error>auth must be a profile name, true, or false</error>",
+    "expanded": "<error>auth must be a profile name, true, or false</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 4`] = `
+{
+  "name": "answerWithoutPrompt",
+  "params": {
+    "url": "test://short",
+    "mode": "answer"
+  },
+  "observed": {
+    "text": "Error: mode answer requires prompt.",
+    "details": {
+      "error": "mode answer requires prompt"
+    },
+    "collapsed": "[toolErrorBg] <error>mode answer requires prompt</error>",
+    "expanded": "<error>mode answer requires prompt</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 5`] = `
+{
+  "name": "rawForceClone",
+  "params": {
+    "url": "test://short",
+    "mode": "raw",
+    "force_clone": true
+  },
+  "observed": {
+    "text": "Error: mode raw cannot be combined with force_clone, prompt, or answer_model.",
+    "details": {
+      "error": "Incompatible raw mode options"
+    },
+    "collapsed": "[toolErrorBg] <error>Incompatible raw mode options</error>",
+    "expanded": "<error>Incompatible raw mode options</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 6`] = `
+{
+  "name": "rawPrompt",
+  "params": {
+    "url": "test://short",
+    "mode": "raw",
+    "prompt": "p"
+  },
+  "observed": {
+    "text": "Error: mode raw cannot be combined with force_clone, prompt, or answer_model.",
+    "details": {
+      "error": "Incompatible raw mode options"
+    },
+    "collapsed": "[toolErrorBg] <error>Incompatible raw mode options</error>",
+    "expanded": "<error>Incompatible raw mode options</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 7`] = `
+{
+  "name": "rawAnswerModel",
+  "params": {
+    "url": "test://short",
+    "mode": "raw",
+    "answer_model": "m"
+  },
+  "observed": {
+    "text": "Error: mode raw cannot be combined with force_clone, prompt, or answer_model.",
+    "details": {
+      "error": "Incompatible raw mode options"
+    },
+    "collapsed": "[toolErrorBg] <error>Incompatible raw mode options</error>",
+    "expanded": "<error>Incompatible raw mode options</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 8`] = `
+{
+  "name": "answerModelWithoutAnswer",
+  "params": {
+    "url": "test://short",
+    "answer_model": "m"
+  },
+  "observed": {
+    "text": "Error: answer_model requires mode answer.",
+    "details": {
+      "error": "answer_model requires mode answer"
+    },
+    "collapsed": "[toolErrorBg] <error>answer_model requires mode answer</error>",
+    "expanded": "<error>answer_model requires mode answer</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content rejects invalid parameter combinations 9`] = `
+{
+  "name": "answerWithAuth",
+  "params": {
+    "url": "test://short",
+    "mode": "answer",
+    "prompt": "p",
+    "auth": true
+  },
+  "observed": {
+    "text": "Error: auth cannot be combined with mode answer.",
+    "details": {
+      "error": "auth cannot be combined with mode answer"
+    },
+    "collapsed": "[toolErrorBg] <error>auth cannot be combined with mode answer</error>",
+    "expanded": "<error>auth cannot be combined with mode answer</error>",
+    "updates": [],
+    "partials": []
+  }
+}
+`;
+
+exports[`fetch_content renders call summaries 1`] = `
+{
+  "args": {},
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><error>(no URL)</error>"
+}
+`;
+
+exports[`fetch_content renders call summaries 2`] = `
+{
+  "args": {
+    "url": "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...</accent>"
+}
+`;
+
+exports[`fetch_content renders call summaries 3`] = `
+{
+  "args": {
+    "urls": [
+      "https://u0.test/",
+      "https://u1.test/bbbbbbbbbbbb",
+      "https://u2.test/bbbbbbbbbbbbbbbbbbbbbbbb",
+      "https://u3.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "https://u4.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "https://u5.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "https://u6.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ]
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>7 URLs</accent>\\n<muted>  https://u0.test/</muted>\\n<muted>  https://u1.test/bbbbbbbbbbbb</muted>\\n<muted>  https://u2.test/bbbbbbbbbbbbbbbbbbbbbbbb</muted>\\n<muted>  https://u3.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</muted>\\n<muted>  https://u4.test/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...</muted>\\n<muted>  ... and 2 more</muted>"
+}
+`;
+
+exports[`fetch_content renders call summaries 4`] = `
+{
+  "args": {
+    "url": "https://x.test/",
+    "mode": "readable"
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>https://x.test/</accent>"
+}
+`;
+
+exports[`fetch_content renders call summaries 5`] = `
+{
+  "args": {
+    "url": "https://x.test/",
+    "mode": "answer",
+    "prompt": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+    "answer_model": "provider/model"
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>https://x.test/</accent>\\n<dim>  mode: </dim><warning>answer</warning>\\n<dim>  prompt:\\n</dim><muted>\\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\nqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\\nqqqqqqqqqqqqqqqqqqqqq...\\"</muted>\\n<dim>  answer model: </dim><warning>provider/model</warning>"
+}
+`;
+
+exports[`fetch_content renders call summaries 6`] = `
+{
+  "args": {
+    "url": "https://x.test/",
+    "auth": true
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>https://x.test/</accent>\\n<dim>  auth: </dim><warning>true</warning>"
+}
+`;
+
+exports[`fetch_content renders call summaries 7`] = `
+{
+  "args": {
+    "url": "https://x.test/",
+    "auth": "work",
+    "mode": "raw"
+  },
+  "rendered": "<toolTitle><b>fetch </b></toolTitle><accent>https://x.test/</accent>\\n<dim>  mode: </dim><warning>raw</warning>\\n<dim>  auth: </dim><warning>work</warning>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 1`] = `
+{
+  "detail": {
+    "phase": "fetch",
+    "progress": 0.55
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "phase": "fetch",
+      "progress": 0.55
+    },
+    "collapsed": "<error>undefined/undefined URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>undefined/undefined URLs</error><muted> (content stored)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[█████░░░░░] fetch</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 10`] = `
+{
+  "text": "z",
+  "details": {
+    "urlCount": 2,
+    "successful": 1
+  },
+  "collapsed": "<success>1/2 URLs</success><muted> (content fetched)</muted>",
+  "expanded": "<success>1/2 URLs</success><muted> (content fetched)</muted>\\n<dim>z</dim>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 2`] = `
+{
+  "detail": {},
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {},
+    "collapsed": "<error>undefined/undefined URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>undefined/undefined URLs</error><muted> (content stored)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 3`] = `
+{
+  "detail": {
+    "error": "Boom",
+    "urls": [
+      "https://u0.test/",
+      "https://u1.test/",
+      "https://u2.test/",
+      "https://u3.test/",
+      "https://u4.test/",
+      "https://u5.test/",
+      "https://u6.test/",
+      "https://u7.test/",
+      "https://u8.test/",
+      "https://u9.test/"
+    ],
+    "urlCount": 10,
+    "successful": 0,
+    "responseId": "rid"
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "error": "Boom",
+      "urls": [
+        "https://u0.test/",
+        "https://u1.test/",
+        "https://u2.test/",
+        "https://u3.test/",
+        "https://u4.test/",
+        "https://u5.test/",
+        "https://u6.test/",
+        "https://u7.test/",
+        "https://u8.test/",
+        "https://u9.test/"
+      ],
+      "urlCount": 10,
+      "successful": 0,
+      "responseId": "rid"
+    },
+    "collapsed": "[toolErrorBg] <error>Boom</error>\\n[toolErrorBg] <dim>urls: 0/10 succeeded</dim>\\n[toolErrorBg] <dim>response id: rid</dim>\\n[toolErrorBg] <muted>... (12 more lines, 15 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Boom</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 0/10 succeeded</toolOutput>\\n<toolOutput>  response id: rid</toolOutput>\\n<toolOutput>    ▸ https://u0.test/</toolOutput>\\n<toolOutput>    ▸ https://u1.test/</toolOutput>\\n<toolOutput>    ▸ https://u2.test/</toolOutput>\\n<toolOutput>    ▸ https://u3.test/</toolOutput>\\n<toolOutput>    ▸ https://u4.test/</toolOutput>\\n<toolOutput>    ▸ https://u5.test/</toolOutput>\\n<toolOutput>    ▸ https://u6.test/</toolOutput>\\n<toolOutput>    ▸ https://u7.test/</toolOutput>\\n<toolOutput>    ... and 2 more</toolOutput>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 4`] = `
+{
+  "detail": {
+    "error": "Boom",
+    "successful": 1
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "error": "Boom",
+      "successful": 1
+    },
+    "collapsed": "[toolErrorBg] <error>Boom</error>\\n[toolErrorBg] <dim>urls: 1/0 succeeded</dim>\\n[toolErrorBg] <muted>... (3 more lines, 5 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Boom</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 1/0 succeeded</toolOutput>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 5`] = `
+{
+  "detail": {
+    "urlCount": 1,
+    "title": "",
+    "imageCount": 2,
+    "totalChars": 5,
+    "truncated": true,
+    "prompt": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "urlCount": 1,
+      "title": "",
+      "imageCount": 2,
+      "totalChars": 5,
+      "truncated": true,
+      "prompt": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+    },
+    "collapsed": "<success>Untitled</success><muted> (5 chars)</muted><accent> [2 images]</accent><warning> [truncated]</warning>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>",
+    "expanded": "<success>Untitled</success><muted> (5 chars)</muted><accent> [2 images]</accent><warning> [truncated]</warning>\\n<dim>  prompt:\\n\\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\\npppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\\npppppppp...\\"</dim>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 6`] = `
+{
+  "detail": {
+    "urlCount": 1,
+    "title": "T",
+    "hasImage": true,
+    "prompt": "short prompt"
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "urlCount": 1,
+      "title": "T",
+      "hasImage": true,
+      "prompt": "short prompt"
+    },
+    "collapsed": "<success>T</success><muted> (0 chars)</muted><accent> [image]</accent>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>",
+    "expanded": "<success>T</success><muted> (0 chars)</muted><accent> [image]</accent>\\n<dim>  prompt: \\"short prompt\\"</dim>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 7`] = `
+{
+  "detail": {
+    "urlCount": 1,
+    "title": "T",
+    "hasImage": false
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "urlCount": 1,
+      "title": "T",
+      "hasImage": false
+    },
+    "collapsed": "<success>T</success><muted> (0 chars)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>",
+    "expanded": "<success>T</success><muted> (0 chars)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 8`] = `
+{
+  "detail": {
+    "urlCount": 3,
+    "successful": 0
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "urlCount": 3,
+      "successful": 0
+    },
+    "collapsed": "<error>0/3 URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>0/3 URLs</error><muted> (content stored)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content renders synthetic partial, error, and success details 9`] = `
+{
+  "detail": {
+    "urlCount": 3,
+    "successful": 2
+  },
+  "observed": {
+    "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+    "details": {
+      "urlCount": 3,
+      "successful": 2
+    },
+    "collapsed": "<success>2/3 URLs</success><muted> (content stored)</muted>",
+    "expanded": "<success>2/3 URLs</success><muted> (content stored)</muted>\\n<dim>yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\nyyyyyyyyyyyyyyyyyyyyyyyyy...</dim>"
+  },
+  "partial": "<accent>[░░░░░░░░░░] fetching</accent>"
+}
+`;
+
+exports[`fetch_content returns single URL content inline 1`] = `
+{
+  "name": "short",
+  "params": {
+    "url": "test://short"
+  },
+  "observed": {
+    "text": "short body",
+    "details": {
+      "urls": [
+        "test://short"
+      ],
+      "urlCount": 1,
+      "successful": 1,
+      "totalChars": 10,
+      "title": "Short page",
+      "truncated": false,
+      "hasImage": false,
+      "imageCount": 0,
+      "mode": "readable",
+      "totalBytes": 10,
+      "totalLines": 1,
+      "shownBytes": 10,
+      "shownLines": 1,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>Short page</success><muted> (10 chars)</muted>\\n<dim>short body</dim>",
+    "expanded": "<success>Short page</success><muted> (10 chars)</muted>\\n<dim>short body</dim>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 2`] = `
+{
+  "name": "dedupedUrls",
+  "params": {
+    "urls": [
+      "test://short",
+      "test://short"
+    ]
+  },
+  "observed": {
+    "text": "short body",
+    "details": {
+      "urls": [
+        "test://short"
+      ],
+      "urlCount": 1,
+      "successful": 1,
+      "totalChars": 10,
+      "title": "Short page",
+      "truncated": false,
+      "hasImage": false,
+      "imageCount": 0,
+      "mode": "readable",
+      "totalBytes": 10,
+      "totalLines": 1,
+      "shownBytes": 10,
+      "shownLines": 1,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>Short page</success><muted> (10 chars)</muted>\\n<dim>short body</dim>",
+    "expanded": "<success>Short page</success><muted> (10 chars)</muted>\\n<dim>short body</dim>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 3`] = `
+{
+  "name": "truncated",
+  "params": {
+    "url": "test://long"
+  },
+  "observed": {
+    "text": "012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Use get_search_content({ response_id: \\"<response-id>\\", url_index: 0, offset: 60 }) for the next slice.",
+    "details": {
+      "urls": [
+        "test://long"
+      ],
+      "urlCount": 1,
+      "successful": 1,
+      "totalChars": 200,
+      "title": "Long page",
+      "truncated": true,
+      "hasImage": false,
+      "imageCount": 0,
+      "mode": "readable",
+      "totalBytes": 200,
+      "totalLines": 1,
+      "shownBytes": 60,
+      "shownLines": 1,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>Long page</success><muted> (200 chars)</muted><warning> [truncated]</warning>\\n<dim>012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Use get_search_content({ response_id: \\"<response-id>\\",\\nurl_index: 0, offs...</dim>",
+    "expanded": "<success>Long page</success><muted> (200 chars)</muted><warning> [truncated]</warning>\\n<dim>012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Use get_search_content({ response_id: \\"<response-id>\\",\\nurl_index: 0, offset: 60 }) for the next slice.</dim>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 4`] = `
+{
+  "name": "image",
+  "params": {
+    "url": "test://image"
+  },
+  "observed": {
+    "text": "[image]\\nImage fetched (1×1, image/png)",
+    "details": {
+      "urls": [
+        "test://image"
+      ],
+      "urlCount": 1,
+      "successful": 1,
+      "totalChars": 30,
+      "title": "pixel.png",
+      "truncated": false,
+      "hasImage": true,
+      "imageCount": 1,
+      "mode": "readable",
+      "mimeType": "image/png",
+      "status": 200,
+      "totalBytes": 31,
+      "totalLines": 1,
+      "shownBytes": 31,
+      "shownLines": 1,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>pixel.png</success><muted> (30 chars)</muted><accent> [image]</accent>\\n<dim>Image fetched (1×1, image/png)</dim>",
+    "expanded": "<success>pixel.png</success><muted> (30 chars)</muted><accent> [image]</accent>\\n<dim>Image fetched (1×1, image/png)</dim>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 5`] = `
+{
+  "name": "error",
+  "params": {
+    "url": "test://error"
+  },
+  "observed": {
+    "text": "Error: Fixture failure",
+    "details": {
+      "urls": [
+        "test://error"
+      ],
+      "urlCount": 1,
+      "successful": 0,
+      "error": "Fixture failure",
+      "responseId": "<response-id>"
+    },
+    "collapsed": "[toolErrorBg] <error>Fixture failure</error>\\n[toolErrorBg] <dim>urls: 0/1 succeeded</dim>\\n[toolErrorBg] <dim>response id: <response-id></dim>\\n[toolErrorBg] <muted>... (4 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Fixture failure</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 0/1 succeeded</toolOutput>\\n<toolOutput>  response id: <response-id></toolOutput>\\n<toolOutput>    ▸ test://error</toolOutput>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 6`] = `
+{
+  "name": "raw",
+  "params": {
+    "url": "test://short",
+    "mode": "raw"
+  },
+  "observed": {
+    "text": "Error: Only HTTP and HTTPS URLs can be fetched remotely",
+    "details": {
+      "urls": [
+        "test://short"
+      ],
+      "urlCount": 1,
+      "successful": 0,
+      "error": "Only HTTP and HTTPS URLs can be fetched remotely",
+      "responseId": "<response-id>"
+    },
+    "collapsed": "[toolErrorBg] <error>Only HTTP and HTTPS URLs can be fetched remotely</error>\\n[toolErrorBg] <dim>urls: 0/1 succeeded</dim>\\n[toolErrorBg] <dim>response id: <response-id></dim>\\n[toolErrorBg] <muted>... (4 more lines, 7 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Only HTTP and HTTPS URLs can be fetched remotely</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 0/1 succeeded</toolOutput>\\n<toolOutput>  response id: <response-id></toolOutput>\\n<toolOutput>    ▸ test://short</toolOutput>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 7`] = `
+{
+  "name": "authCacheOff",
+  "params": {
+    "url": "test://long",
+    "auth": "work"
+  },
+  "observed": {
+    "text": "Error: Only HTTP and HTTPS URLs can be fetched remotely",
+    "details": {
+      "urls": [
+        "test://long"
+      ],
+      "urlCount": 1,
+      "successful": 0,
+      "error": "Only HTTP and HTTPS URLs can be fetched remotely"
+    },
+    "collapsed": "[toolErrorBg] <error>Only HTTP and HTTPS URLs can be fetched remotely</error>\\n[toolErrorBg] <dim>urls: 0/1 succeeded</dim>\\n[toolErrorBg] <dim>  ▸ test://long</dim>\\n[toolErrorBg] <muted>... (3 more lines, 6 total, ctrl+o to expand)</muted>",
+    "expanded": "<error>Only HTTP and HTTPS URLs can be fetched remotely</error>\\n<toolOutput></toolOutput>\\n<toolOutput></toolOutput>\\n<toolOutput>Details:</toolOutput>\\n<toolOutput>  urls: 0/1 succeeded</toolOutput>\\n<toolOutput>    ▸ test://long</toolOutput>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content returns single URL content inline 8`] = `
+{
+  "name": "truncatedUnregistered",
+  "params": {
+    "url": "test://long"
+  },
+  "observed": {
+    "text": "012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Content retrieval is not registered.",
+    "details": {
+      "urls": [
+        "test://long"
+      ],
+      "urlCount": 1,
+      "successful": 1,
+      "totalChars": 200,
+      "title": "Long page",
+      "truncated": true,
+      "hasImage": false,
+      "imageCount": 0,
+      "mode": "readable",
+      "totalBytes": 200,
+      "totalLines": 1,
+      "shownBytes": 60,
+      "shownLines": 1,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>Long page</success><muted> (200 chars)</muted><warning> [truncated]</warning>\\n<dim>012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Content retrieval is not registered.</dim>",
+    "expanded": "<success>Long page</success><muted> (200 chars)</muted><warning> [truncated]</warning>\\n<dim>012345678901234567890123456789012345678901234567890123456789\\n\\n---\\nShowing 60 of 200 chars, 60 of 200 bytes, and 1 of 1 lines. Content retrieval is not registered.</dim>",
+    "updates": [
+      "Fetching 1 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content summarizes multiple URLs 1`] = `
+{
+  "name": "multiStored",
+  "params": {
+    "urls": [
+      "test://short",
+      "test://error",
+      "test://long",
+      "test://untitled"
+    ]
+  },
+  "observed": {
+    "text": "## Fetched URLs\\n\\n- [0] Short page (test://short) offset 0, length 10 chars\\n  Continue with get_search_content({ response_id: \\"<response-id>\\", url_index: 0, offset: 0, limit: 10 })\\n- [1] test://error: Error - Fixture failure\\n- [2] Long page (test://long) offset 0, length 200 chars\\n  Continue with get_search_content({ response_id: \\"<response-id>\\", url_index: 2, offset: 0, limit: 60 })\\n- [3] test://untitled (test://untitled) offset 0, length 13 chars\\n  Continue with get_search_content({ response_id: \\"<response-id>\\", url_index: 3, offset: 0, limit: 13 })\\n\\n---\\nContent is stored, not inlined. Slices are at most 60 chars; each slice footer names the next offset.",
+    "details": {
+      "urls": [
+        "test://short",
+        "test://error",
+        "test://long",
+        "test://untitled"
+      ],
+      "urlCount": 4,
+      "successful": 3,
+      "totalChars": 223,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>3/4 URLs</success><muted> (content stored)</muted>",
+    "expanded": "<success>3/4 URLs</success><muted> (content stored)</muted>\\n<dim>## Fetched URLs\\n\\n- [0] Short page (test://short) offset 0, length 10 chars\\n  Continue with get_search_content({ response_id: \\"<response-id>\\", url_index: 0, offset: 0, limit: 10 })\\n- [1] test://error: Error - Fixture failure\\n- [2] Long page (test://long) offset 0, length 200 chars\\n  Continue with get_search_content({ response_id: \\"<response-id>\\", url_index: 2, offset: 0, limit: 60 })\\n- [3] test://untitled (test://untitled) offset 0, length 13 chars\\n  Continue with get_search_content({ response_...</dim>",
+    "updates": [
+      "Fetching 4 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content summarizes multiple URLs 2`] = `
+{
+  "name": "multiAllFailed",
+  "params": {
+    "urls": [
+      "test://error",
+      "test://missing"
+    ]
+  },
+  "observed": {
+    "text": "## Fetched URLs\\n\\n- [0] test://error: Error - Fixture failure\\n- [1] test://missing: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n\\n---\\nContent is stored, not inlined. Slices are at most 60 chars; each slice footer names the next offset.",
+    "details": {
+      "urls": [
+        "test://error",
+        "test://missing"
+      ],
+      "urlCount": 2,
+      "successful": 0,
+      "totalChars": 0,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<error>0/2 URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>0/2 URLs</error><muted> (content stored)</muted>\\n<dim>## Fetched URLs\\n\\n- [0] test://error: Error - Fixture failure\\n- [1] test://missing: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n\\n---\\nContent is stored, not inlined. Slices are at most 60 chars; each slice footer names the next offset.</dim>",
+    "updates": [
+      "Fetching 2 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content summarizes multiple URLs 3`] = `
+{
+  "name": "multiAuthCacheOff",
+  "params": {
+    "urls": [
+      "test://short",
+      "test://error",
+      "test://long",
+      "test://untitled"
+    ],
+    "auth": "work"
+  },
+  "observed": {
+    "text": "## Fetched URLs\\n\\n- [0] test://short: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [1] test://error: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [2] test://long: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [3] test://untitled: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n\\n---\\nAuthenticated fetch cache is off; repeat the fetch to read content.",
+    "details": {
+      "urls": [
+        "test://short",
+        "test://error",
+        "test://long",
+        "test://untitled"
+      ],
+      "urlCount": 4,
+      "successful": 0,
+      "totalChars": 0
+    },
+    "collapsed": "<error>0/4 URLs</error><muted> (content stored)</muted>",
+    "expanded": "<error>0/4 URLs</error><muted> (content stored)</muted>\\n<dim>## Fetched URLs\\n\\n- [0] test://short: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [1] test://error: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [2] test://long: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n- [3] test://untitled: Error - Only HTTP and HTTPS URLs can be fetched remotely\\n\\n---\\nAuthenticated fetch cache is off; repeat the fetch to read content.</dim>",
+    "updates": [
+      "Fetching 4 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;
+
+exports[`fetch_content summarizes multiple URLs 4`] = `
+{
+  "name": "multiUnregistered",
+  "params": {
+    "urls": [
+      "test://short",
+      "test://error",
+      "test://long",
+      "test://untitled"
+    ]
+  },
+  "observed": {
+    "text": "## Fetched URLs\\n\\n- [0] Short page (test://short) offset 0, length 10 chars\\n- [1] test://error: Error - Fixture failure\\n- [2] Long page (test://long) offset 0, length 200 chars\\n- [3] test://untitled (test://untitled) offset 0, length 13 chars\\n\\n---\\nContent retrieval is not registered.",
+    "details": {
+      "urls": [
+        "test://short",
+        "test://error",
+        "test://long",
+        "test://untitled"
+      ],
+      "urlCount": 4,
+      "successful": 3,
+      "totalChars": 223,
+      "responseId": "<response-id>"
+    },
+    "collapsed": "<success>3/4 URLs</success><muted> (content fetched)</muted>",
+    "expanded": "<success>3/4 URLs</success><muted> (content fetched)</muted>\\n<dim>## Fetched URLs\\n\\n- [0] Short page (test://short) offset 0, length 10 chars\\n- [1] test://error: Error - Fixture failure\\n- [2] Long page (test://long) offset 0, length 200 chars\\n- [3] test://untitled (test://untitled) offset 0, length 13 chars\\n\\n---\\nContent retrieval is not registered.</dim>",
+    "updates": [
+      "Fetching 4 URL(s)..."
+    ],
+    "partials": [
+      "<accent>[░░░░░░░░░░] fetch</accent>"
+    ]
+  }
+}
+`;

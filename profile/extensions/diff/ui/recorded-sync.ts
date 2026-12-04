@@ -72,9 +72,9 @@ export async function reloadRecorded(pane: DiffPaneController, session: Session)
     if (!scratch) return;
     session.recordedGeneration += 1;
     generation = session.recordedGeneration;
-    const listing = await read(scratch).catch((error: RuntimeValue) => ({
+    const listing = await read(scratch).catch((cause: unknown) => ({
       tasks: [],
-      errors: [`Cannot read the review records: ${errorText(error)}`],
+      errors: [`Cannot read the review records: ${errorText(cause)}`],
     }));
     if (!session.alive || generation !== session.recordedGeneration) return;
     const recorded = summarizeFindings(listing);

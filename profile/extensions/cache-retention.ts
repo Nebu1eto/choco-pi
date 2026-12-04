@@ -4,7 +4,8 @@ const DEFAULT_RETENTION = "long";
 export function applyDefaultCacheRetention(
   env: Record<string, string | undefined> = process.env,
 ): void {
-  if (!env[CACHE_RETENTION_ENV]) {
+  const configured = env[CACHE_RETENTION_ENV];
+  if (configured === undefined || configured === "") {
     env[CACHE_RETENTION_ENV] = DEFAULT_RETENTION;
   }
 }

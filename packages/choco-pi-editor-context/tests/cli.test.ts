@@ -45,10 +45,10 @@ function liveClient(overrides: Partial<LiveSessionClient> = {}): LiveSessionClie
     bridgeDirectory: "/tmp/bridge",
     liveDirectory: "/tmp/bridge/live",
     liveStatePath: (sessionId, ownerId) => `/tmp/${sessionId}.${ownerId}.json`,
-    readLiveState: async () => state(),
-    listLiveStates: async () => [],
-    publishLiveState: async () => undefined,
-    removeOwnedLiveState: async () => undefined,
+    readLiveState: () => Promise.resolve(state()),
+    listLiveStates: () => Promise.resolve([]),
+    publishLiveState: () => Promise.resolve(undefined),
+    removeOwnedLiveState: () => Promise.resolve(undefined),
     ...overrides,
   };
 }
@@ -57,13 +57,13 @@ function store(writes: EditorContextDocument[]): EditorContextStore {
   return {
     directory: "/tmp/editor-context",
     contextPath: (sessionId, ownerId) => `/tmp/${sessionId}.${ownerId}.json`,
-    write: async (document) => {
+    write: (document) => {
       writes.push(document);
-      return "/tmp/context.json";
+      return Promise.resolve("/tmp/context.json");
     },
-    consume: async () => ({ status: "missing" }),
-    cleanup: async () => ({ inspected: 0, removed: 0, retainedLive: 0 }),
-    removeOwned: async () => undefined,
+    consume: () => Promise.resolve({ status: "missing" }),
+    cleanup: () => Promise.resolve({ inspected: 0, removed: 0, retainedLive: 0 }),
+    removeOwned: () => Promise.resolve(undefined),
   };
 }
 
@@ -74,9 +74,9 @@ function memoryTargetStore(initial?: PersistedContextTarget) {
     cleared,
     store: {
       directory: "/tmp/bridge/editor-context/targets",
-      targetPath: async () => "/tmp/target.json",
-      read: async () => target,
-      write: async (cwd, sessionId, ownerId) => {
+      targetPath: () => Promise.resolve("/tmp/target.json"),
+      read: () => Promise.resolve(target),
+      write: (cwd, sessionId, ownerId) => {
         target = {
           version: 1,
           sessionId,
@@ -84,11 +84,12 @@ function memoryTargetStore(initial?: PersistedContextTarget) {
           cwd,
           recordedAt: new Date(NOW).toISOString(),
         };
-        return "/tmp/target.json";
+        return Promise.resolve("/tmp/target.json");
       },
-      clear: async (cwd) => {
+      clear: (cwd) => {
         cleared.push(cwd);
         target = undefined;
+        return Promise.resolve();
       },
     } satisfies ContextTargetStore,
   };
@@ -135,7 +136,7 @@ test("publish dry-run validates live ownership and selection without writing or 
       liveClient: liveClient(),
       store: store(writes),
       now: () => NOW,
-      readSelectionFile: async () => sentinel,
+      readSelectionFile: () => Promise.resolve(sentinel),
       output: (line) => output.push(line),
     },
   );
@@ -192,7 +193,7 @@ test("publish and dry-run reject consumer-invalid roots without writing", async 
     bridgeDirectory,
     liveStatePath: (sessionId, ownerId) =>
       join(bridgeDirectory, "live", `${sessionId}.${ownerId}.json`),
-    readLiveState: async () => rejectedState,
+    readLiveState: () => Promise.resolve(rejectedState),
   });
 
   for (const dryRun of [false, true]) {
@@ -237,7 +238,7 @@ test("publish accepts a symlink cwd for a realpath live cwd and writes consumabl
     bridgeDirectory,
     liveStatePath: (sessionId, ownerId) =>
       join(bridgeDirectory, "live", `${sessionId}.${ownerId}.json`),
-    readLiveState: async () => linkedState,
+    readLiveState: () => Promise.resolve(linkedState),
   });
   const output: string[] = [];
 
@@ -275,7 +276,7 @@ test("publish auto-targets the only fresh canonical-cwd session", async () => {
   const output: string[] = [];
   const writes: EditorContextDocument[] = [];
   const exitCode = await runEditorContextCli(["publish", "--cwd", CWD], {
-    liveClient: liveClient({ listLiveStates: async () => [state()] }),
+    liveClient: liveClient({ listLiveStates: () => Promise.resolve([state()]) }),
     store: store(writes),
     now: () => NOW,
     output: (line) => output.push(line),
@@ -293,7 +294,7 @@ test("publish auto-targets the only fresh canonical-cwd session", async () => {
 test("select persists a canonical target atomically with private permissions", async (t) => {
   const bridgeDirectory = await mkdtemp(join(tmpdir(), "choco-pi-target-"));
   t.after(async () => rm(bridgeDirectory, { recursive: true, force: true }));
-  const client = liveClient({ bridgeDirectory, readLiveState: async () => state() });
+  const client = liveClient({ bridgeDirectory, readLiveState: () => Promise.resolve(state()) });
   const output: string[] = [];
 
   assert.equal(
@@ -348,7 +349,7 @@ test("select accepts a stale heartbeat only while its pid is alive", async () =>
   ];
   assert.equal(
     await runEditorContextCli(argv, {
-      liveClient: liveClient({ readLiveState: async () => stale }),
+      liveClient: liveClient({ readLiveState: () => Promise.resolve(stale) }),
       targetStore: selected.store,
       now: () => NOW,
       pidAlive: () => true,
@@ -358,7 +359,7 @@ test("select accepts a stale heartbeat only while its pid is alive", async () =>
   );
   assert.equal(
     await runEditorContextCli(argv, {
-      liveClient: liveClient({ readLiveState: async () => stale }),
+      liveClient: liveClient({ readLiveState: () => Promise.resolve(stale) }),
       targetStore: memoryTargetStore().store,
       now: () => NOW,
       pidAlive: () => false,
@@ -377,16 +378,17 @@ test("publish target precedence is explicit then persisted then single live", as
   ]);
   const explicitStore: ContextTargetStore = {
     directory: "/tmp/targets",
-    targetPath: async () => "/tmp/target.json",
-    read: async () => {
-      throw new Error("persisted target must not be read");
+    targetPath: () => Promise.resolve("/tmp/target.json"),
+    read: () => {
+      return Promise.reject(new Error("persisted target must not be read"));
     },
-    write: async () => "/tmp/target.json",
-    clear: async () => undefined,
+    write: () => Promise.resolve("/tmp/target.json"),
+    clear: () => Promise.resolve(undefined),
   };
   const client = liveClient({
-    readLiveState: async (sessionId) => states.get(sessionId),
-    listLiveStates: async () => [state({ sessionId: "session-single", ownerId: "owner-single" })],
+    readLiveState: (sessionId) => Promise.resolve(states.get(sessionId)),
+    listLiveStates: () =>
+      Promise.resolve([state({ sessionId: "session-single", ownerId: "owner-single" })]),
   });
 
   assert.equal(
@@ -430,9 +432,9 @@ test("publish clears a stale persisted target and falls back to the single live 
   const fallback = state({ sessionId: "session-fallback", ownerId: "owner-fallback" });
   const exitCode = await runEditorContextCli(["publish", "--cwd", CWD], {
     liveClient: liveClient({
-      readLiveState: async (sessionId) =>
-        sessionId === staleState.sessionId ? staleState : fallback,
-      listLiveStates: async () => [fallback],
+      readLiveState: (sessionId) =>
+        Promise.resolve(sessionId === staleState.sessionId ? staleState : fallback),
+      listLiveStates: () => Promise.resolve([fallback]),
     }),
     store: store(writes),
     targetStore: targets.store,
@@ -452,7 +454,7 @@ test("publish converts zero-based Zed positions to one-based protocol positions"
   const exitCode = await runEditorContextCli(
     ["publish", "--cwd", CWD, "--line", "0", "--column", "0", "--zero-based-position"],
     {
-      liveClient: liveClient({ listLiveStates: async () => [state()] }),
+      liveClient: liveClient({ listLiveStates: () => Promise.resolve([state()]) }),
       store: store(writes),
       now: () => NOW,
       output: () => undefined,
@@ -468,7 +470,7 @@ test("publish passes one-based real-Zed positions through unchanged", async () =
   const exitCode = await runEditorContextCli(
     ["publish", "--cwd", CWD, "--line", "3", "--column", "2"],
     {
-      liveClient: liveClient({ listLiveStates: async () => [state()] }),
+      liveClient: liveClient({ listLiveStates: () => Promise.resolve([state()]) }),
       store: store(writes),
       now: () => NOW,
       output: () => undefined,
@@ -483,7 +485,8 @@ test("publish requires an explicit target when canonical-cwd matches are ambiguo
   const output: string[] = [];
   const writes: EditorContextDocument[] = [];
   const client = liveClient({
-    listLiveStates: async () => [state(), state({ sessionId: "session-2", ownerId: "owner-2" })],
+    listLiveStates: () =>
+      Promise.resolve([state(), state({ sessionId: "session-2", ownerId: "owner-2" })]),
   });
 
   const ambiguous = await runEditorContextCli(["publish", "--cwd", CWD], {
@@ -597,7 +600,7 @@ test("publish rejects owner mismatch and oversized selection with bounded code-o
       liveClient: liveClient(),
       store: store(writes),
       now: () => NOW,
-      readSelectionFile: async () => sentinel.repeat(2_000),
+      readSelectionFile: () => Promise.resolve(sentinel.repeat(2_000)),
       output: (line) => output.push(line),
     },
   );
@@ -611,11 +614,12 @@ test("diagnose dry-run lists only canonical cwd matches from newest to oldest", 
   const output: string[] = [];
   const exitCode = await runEditorContextCli(["diagnose", "--cwd", CWD, "--dry-run"], {
     liveClient: liveClient({
-      listLiveStates: async () => [
-        state({ ownerId: "owner-old", updatedAt: new Date(NOW - 2_000).toISOString() }),
-        state({ ownerId: "owner-new", updatedAt: new Date(NOW - 1_000).toISOString() }),
-        state({ sessionId: "session-other", ownerId: "owner-other", cwd: "/workspace/other" }),
-      ],
+      listLiveStates: () =>
+        Promise.resolve([
+          state({ ownerId: "owner-old", updatedAt: new Date(NOW - 2_000).toISOString() }),
+          state({ ownerId: "owner-new", updatedAt: new Date(NOW - 1_000).toISOString() }),
+          state({ sessionId: "session-other", ownerId: "owner-other", cwd: "/workspace/other" }),
+        ]),
     }),
     output: (line) => output.push(line),
   });
@@ -630,7 +634,9 @@ test("diagnose dry-run lists only canonical cwd matches from newest to oldest", 
 test("list prints a copy-ready select command with status and model", async () => {
   const output: string[] = [];
   const exitCode = await runEditorContextCli(["list", "--cwd", CWD], {
-    liveClient: liveClient({ listLiveStates: async () => [state({ model: "provider/model" })] }),
+    liveClient: liveClient({
+      listLiveStates: () => Promise.resolve([state({ model: "provider/model" })]),
+    }),
     commandPath: "/fixture/node",
     cliPath: "/fixture/cli.ts",
     output: (line) => output.push(line),

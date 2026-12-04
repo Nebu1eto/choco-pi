@@ -5,14 +5,16 @@ import {
   printWaitLimitMs,
   waitForBackgroundSettle,
 } from "@choco-pi/shared/print-settle-wait";
+import { promiseFrom } from "../src/promise-from.ts";
 
 function clock() {
   let time = 0;
   return {
     now: () => time,
-    sleep: async (ms: number) => {
-      time += ms;
-    },
+    sleep: (ms: number) =>
+      promiseFrom(() => {
+        time += ms;
+      }),
   };
 }
 
@@ -23,9 +25,10 @@ test("subagents: returns at once when nothing is pending", async () => {
     deliveries: () => 0,
     isCancelled: () => false,
     maxWaitMs: 1_000,
-    sleep: async () => {
-      slept = true;
-    },
+    sleep: () =>
+      promiseFrom(() => {
+        slept = true;
+      }),
   });
   assert.equal(outcome, "idle");
   assert.equal(slept, false);
@@ -85,9 +88,10 @@ test("subagents: stops at the cap and on cancellation", async () => {
     deliveries: () => 0,
     isCancelled: () => cancelled,
     maxWaitMs: 10_000,
-    sleep: async () => {
-      cancelled = true;
-    },
+    sleep: () =>
+      promiseFrom(() => {
+        cancelled = true;
+      }),
   });
   assert.equal(stopped, "cancelled");
 });

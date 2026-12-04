@@ -1,4 +1,6 @@
-import { getCurrentSystemMessage, getCurrentSystemPrompt, type Model } from "@earendil-works/pi-ai";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { compile, map, type Static, unknown } from "@earendil-works/pi-schema";
 import {
   buildSessionContext,
   createAgentSession,
@@ -15,18 +17,18 @@ import { runInChildSessionContext } from "./child-context.ts";
 import { createChildFastModeExtension, snapshotFastMode } from "./fast-mode-bridge.ts";
 import { createChildDaybreakExtension, snapshotDaybreak } from "./daybreak-bridge.ts";
 import { agentMentionReminder } from "./mention.ts";
-import type { SubagentType, ThinkingLevel } from "./types.ts";
+import { parentModelRuntime } from "./parent-model-runtime.ts";
+import type { SubagentType } from "./types.ts";
 
-interface ModelRegistryWithRuntime {
-  runtime?: unknown;
-}
+const ToolParamsRecord = map(unknown());
+type ToolParamsRecord = Static<typeof ToolParamsRecord>;
+const isToolParamsRecord = compile(ToolParamsRecord).check;
 
-interface ContextWithThinkingLevel {
-  thinkingLevel?: ThinkingLevel;
-}
+const UNLINKED_TOOL_CALL_ID = "";
 
-interface MentionAgentToolParams {
-  run_in_background?: boolean;
+function backgroundToolParams(params: RuntimeValue): ToolParamsRecord {
+  if (!isToolParamsRecord(params)) return { run_in_background: true };
+  return { ...params, run_in_background: true };
 }
 
 export interface MentionCloneOptions {
@@ -82,6 +84,14 @@ export function seedCloneConversation(
         break;
       case "branchSummary":
         manager.branchWithSummary(manager.getLeafId(), message.summary);
+        break;
+      case "assistant":
+      case "bashExecution":
+      case "custom":
+      case "system":
+      case "toolResult":
+      case "user":
+        manager.appendMessage(message);
         break;
       default:
         manager.appendMessage(message);
@@ -152,11 +162,17 @@ export function bindToolContextToSession(
     get signal() {
       return session.signal;
     },
-    abort: () => session.abort(),
+    abort: () => {
+      session.abort();
+    },
     hasPendingMessages: () => session.hasPendingMessages(),
-    shutdown: () => session.shutdown(),
+    shutdown: () => {
+      session.shutdown();
+    },
     getContextUsage: () => session.getContextUsage(),
-    compact: (options) => session.compact(options),
+    compact: (options) => {
+      session.compact(options);
+    },
     getSystemPrompt: () => session.getSystemPrompt(),
     get tools() {
       return call.tools;
@@ -186,10 +202,9 @@ export function createMentionCloneAgentTool(
         });
       }
       state.spawned = true;
-      // SAFETY: Synthetic clone calls intentionally omit the tool-call id, and the registered
       return agentTool.execute(
-        undefined as never,
-        { ...(params as MentionAgentToolParams), run_in_background: true },
+        UNLINKED_TOOL_CALL_ID,
+        backgroundToolParams(params),
         signal,
         onUpdate,
         bindToolContextToSession(ctx, cloneCtx),
@@ -215,12 +230,8 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
   mentionGenerations.set(sessionId, mentionGeneration);
   const cwd = ctx.cwd;
   const model = ctx.model;
-  const modelRegistry = ctx.modelRegistry;
-  // SAFETY: Supported Pi registries may expose the optional runtime field before their public facade types do.
-  const registryFacade = Object(modelRegistry) as ModelRegistryWithRuntime;
-  const parentModelRuntime = registryFacade.runtime;
-  // SAFETY: Pi 0.82+ ExtensionContext instances own this optional documented thinking level.
-  const thinkingLevel = (ctx as ContextWithThinkingLevel).thinkingLevel;
+  const modelRuntime = parentModelRuntime(ctx.modelRegistry);
+  const thinkingLevel = ctx.thinkingLevel;
   const conversation = buildMentionCloneContext(ctx);
   const promptSnapshot = parentPromptSnapshots.get(sessionId);
   const systemPrompt = promptSnapshot?.systemPrompt ?? conversation.systemPrompt;
@@ -230,8 +241,6 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
 
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
   try {
-    // SAFETY: Supported Pi registries may expose the optional runtime field before their public facade types do.
-    // SAFETY: Pi 0.82+ ExtensionContext instances own this optional documented thinking level.
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: getAgentDir(),
@@ -258,19 +267,17 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
     if (mentionGenerations.get(sessionId) !== mentionGeneration) {
       return { spawned: false, error: "the parent session changed while preparing the clone" };
     }
-    // SAFETY: The compatibility-only modelRuntime and model generic match the parent session that owns both values.
     const created = await runInChildSessionContext(() =>
       createAgentSession({
         cwd,
         sessionManager: SessionManager.inMemory(cwd),
-        model: model as Model<never> | undefined,
+        model,
         ...(thinkingLevel && { thinkingLevel }),
-        modelRegistry,
-        ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
+        ...(modelRuntime !== undefined && { modelRuntime }),
         resourceLoader,
         tools: [cloneAgentTool.name],
         customTools: [cloneAgentTool],
-      } as Parameters<typeof createAgentSession>[0]),
+      }),
     );
     if (mentionGenerations.get(sessionId) !== mentionGeneration) {
       created.session.dispose();

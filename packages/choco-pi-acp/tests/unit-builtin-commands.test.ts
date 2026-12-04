@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import { PiAcpAgent, type SessionManagerLike } from "../src/acp/agent.ts";
 import { PiAcpSession } from "../src/acp/session.ts";
 import type { PiRpcEvent, PiRpcProcessLike } from "../src/pi-rpc/process.ts";
@@ -14,8 +14,8 @@ class SingleSessionManager implements SessionManagerLike {
     this.session = session;
   }
 
-  async create(): Promise<PiAcpSession> {
-    return this.session;
+  create(): Promise<PiAcpSession> {
+    return Promise.resolve(this.session);
   }
 
   maybeGet(): PiAcpSession {
@@ -51,17 +51,19 @@ class BuiltinCommandProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
+  prompt(message: string, _images: PiPromptImage[] = []): Promise<PiPromptDisposition> {
     this.prompts.push(message);
-    return "started";
+    return Promise.resolve("started");
   }
 
-  async getState(): Promise<PiState> {
-    return this.state;
+  getState(): Promise<PiState> {
+    return Promise.resolve(this.state);
   }
 
-  async setSessionName(name: string): Promise<void> {
+  setSessionName(name: string): Promise<void> {
     this.sessionName = name;
+
+    return Promise.resolve();
   }
 }
 

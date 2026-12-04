@@ -2,10 +2,9 @@ import {
   isFiniteNumber,
   isObjectRecord,
   isString,
+  readObjectProperty,
   type LspBoundaryValue,
-  type LspDictionaryValue,
 } from "./runtime-guards.ts";
-import type { EditToolInput } from "@earendil-works/pi-coding-agent";
 import * as nodeFs from "node:fs";
 import {
   hostWouldApplyOldText,
@@ -140,15 +139,101 @@ function combineRanges(ranges: [number, number][]): GuardLineResult {
   };
 }
 
-function getHashlineOperations(input: Record<string, LspDictionaryValue>): unknown[] {
-  if (Array.isArray(input.operations)) return input.operations;
-  if (Array.isArray(input.ops)) return input.ops;
-  if (input.set_line || input.replace_lines || input.replace_symbol) return [input];
-  return [];
+const HASHLINE_SINGLE_OPERATION_KEYS = ["set_line", "replace_lines", "replace_symbol"] as const;
+
+function getHashlineOperations(input: LspBoundaryValue): LspBoundaryValue[] {
+  const operations = readObjectProperty(input, "operations");
+  if (Array.isArray(operations)) return operations;
+  const ops = readObjectProperty(input, "ops");
+  if (Array.isArray(ops)) return ops;
+  const hasSingleOperation = HASHLINE_SINGLE_OPERATION_KEYS.some((key) =>
+    Boolean(readObjectProperty(input, key)),
+  );
+  return hasSingleOperation ? [input] : [];
+}
+
+type HashlineOperationRange = { range: [number, number] } | { error: string };
+
+function hashlineOperationRange(op: LspBoundaryValue, index: number): HashlineOperationRange {
+  const setLine = readObjectProperty(op, "set_line");
+  if (setLine) {
+    const line = parseHashlineAnchor(readObjectProperty(setLine, "anchor"));
+    return line
+      ? { range: [line, line] }
+      : { error: `operation[${index}].set_line.anchor is malformed` };
+  }
+  const replaceLines = readObjectProperty(op, "replace_lines");
+  if (replaceLines) {
+    const start = parseHashlineAnchor(readObjectProperty(replaceLines, "start_anchor"));
+    const end = parseHashlineAnchor(readObjectProperty(replaceLines, "end_anchor"));
+    if (!start || !end) return { error: `operation[${index}].replace_lines anchors are malformed` };
+    if (start > end) return { error: `operation[${index}].replace_lines range is inverted` };
+    return { range: [start, end] };
+  }
+  if (readObjectProperty(op, "replace_symbol")) {
+    return {
+      error: `operation[${index}].replace_symbol cannot be resolved safely yet; use line anchors or a native ranged edit`,
+    };
+  }
+  return { error: `operation[${index}] is not a recognized hashline edit` };
+}
+
+interface HashlineLogContext {
+  filePath: string | undefined;
+  sessionId: string | undefined;
+  correlationId: string | undefined;
+}
+
+function blockedHashlineResult(
+  operationCount: number,
+  errors: string[],
+  log: HashlineLogContext,
+): GuardLineResult {
+  const { filePath, sessionId, correlationId } = log;
+  const editBatchSummary = createReadGuardEditBatchSummary({
+    requestedIndexes: boundedIndexesForCount(operationCount),
+    requestedTotal: operationCount,
+    rejectedReasons: boundedIndexesForCount(operationCount).map((index) => ({
+      index,
+      code: "preflight_blocked" as const,
+    })),
+    rejectedTotal: operationCount,
+    durationMs: 0,
+    terminalStatus: "blocked",
+  });
+  if (filePath) {
+    logReadGuardEvent({
+      event: "edit_preflight_blocked",
+      correlationId,
+      sessionId,
+      filePath,
+      metadata: {
+        tool: "edit",
+        source: "hashline_edit",
+        reasonKind: "unsupported_hashline_edit_target",
+        operationCount,
+        errorCount: errors.length,
+        errors: errors.slice(0, 10),
+      },
+    });
+    logReadGuardEvent({
+      event: "edit_batch_summary",
+      correlationId,
+      filePath,
+      metadata: { tool: "edit", editBatchSummary },
+    });
+  }
+  const target = filePath ? `\`${filePath}\`` : "the file";
+  const retryHint = `Re-read ${target} to get current #line anchors, then retry using set_line / replace_lines with those anchors — or use a native ranged edit.`;
+  return {
+    touchedLines: undefined,
+    preflightError: `🔴 BLOCKED — Unsupported hashline edit target\n\n${errors.join("\n")}\n\n${retryHint}`,
+    editBatchSummary,
+  };
 }
 
 function resolveHashlineEditInput(
-  input: Record<string, LspDictionaryValue>,
+  input: LspBoundaryValue,
   filePath: string | undefined,
   sessionId: string | undefined,
   correlationId?: string,
@@ -157,87 +242,14 @@ function resolveHashlineEditInput(
   if (operations.length === 0) return undefined;
   const ranges: [number, number][] = [];
   const errors: string[] = [];
-
-  for (let index = 0; index < operations.length; index += 1) {
-    // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-    const op = operations[index] as Record<string, LspDictionaryValue>;
-    if (op.set_line) {
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const payload = op.set_line as Record<string, LspDictionaryValue>;
-      const line = parseHashlineAnchor(payload.anchor);
-      if (!line) {
-        errors.push(`operation[${index}].set_line.anchor is malformed`);
-        continue;
-      }
-      ranges.push([line, line]);
-      continue;
-    }
-    if (op.replace_lines) {
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      const payload = op.replace_lines as Record<string, LspDictionaryValue>;
-      const start = parseHashlineAnchor(payload.start_anchor);
-      const end = parseHashlineAnchor(payload.end_anchor);
-      if (!start || !end) {
-        errors.push(`operation[${index}].replace_lines anchors are malformed`);
-        continue;
-      }
-      if (start > end) {
-        errors.push(`operation[${index}].replace_lines range is inverted`);
-        continue;
-      }
-      ranges.push([start, end]);
-      continue;
-    }
-    if (op.replace_symbol) {
-      errors.push(
-        `operation[${index}].replace_symbol cannot be resolved safely yet; use line anchors or a native ranged edit`,
-      );
-      continue;
-    }
-    errors.push(`operation[${index}] is not a recognized hashline edit`);
-  }
+  operations.forEach((op, index) => {
+    const outcome = hashlineOperationRange(op, index);
+    if ("range" in outcome) ranges.push(outcome.range);
+    else errors.push(outcome.error);
+  });
 
   if (errors.length > 0) {
-    const editBatchSummary = createReadGuardEditBatchSummary({
-      requestedIndexes: boundedIndexesForCount(operations.length),
-      requestedTotal: operations.length,
-      rejectedReasons: boundedIndexesForCount(operations.length).map((index) => ({
-        index,
-        code: "preflight_blocked" as const,
-      })),
-      rejectedTotal: operations.length,
-      durationMs: 0,
-      terminalStatus: "blocked",
-    });
-    if (filePath) {
-      logReadGuardEvent({
-        event: "edit_preflight_blocked",
-        correlationId,
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "edit",
-          source: "hashline_edit",
-          reasonKind: "unsupported_hashline_edit_target",
-          operationCount: operations.length,
-          errorCount: errors.length,
-          errors: errors.slice(0, 10),
-        },
-      });
-      logReadGuardEvent({
-        event: "edit_batch_summary",
-        correlationId,
-        filePath,
-        metadata: { tool: "edit", editBatchSummary },
-      });
-    }
-    const target = filePath ? `\`${filePath}\`` : "the file";
-    const retryHint = `Re-read ${target} to get current #line anchors, then retry using set_line / replace_lines with those anchors — or use a native ranged edit.`;
-    return {
-      touchedLines: undefined,
-      preflightError: `🔴 BLOCKED — Unsupported hashline edit target\n\n${errors.join("\n")}\n\n${retryHint}`,
-      editBatchSummary,
-    };
+    return blockedHashlineResult(operations.length, errors, { filePath, sessionId, correlationId });
   }
   if (ranges.length === 0) return undefined;
   const result = combineRanges(ranges);
@@ -334,339 +346,456 @@ function exactOldTextForApply(
   return undefined;
 }
 
-function resolveOldTextEdits(
-  edits: Array<{ oldText?: string; newText?: string; originalIndex?: number }>,
+type OldTextEdit = { oldText?: string; newText?: string; originalIndex?: number };
+type ReadGuardEventEntry = Parameters<typeof logReadGuardEvent>[0];
+
+interface OldTextResolution {
+  readonly filePath: string;
+  readonly sessionId: string | undefined;
+  readonly correlationId: string | undefined;
+  readonly logBatchEvent: (entry: ReadGuardEventEntry) => void;
+  readonly rawContent: string;
+  readonly rawContentLf: string;
+  readonly content: string;
+  readonly requestedIndexes: number[];
+  readonly errors: string[];
+  readonly failureKinds: string[];
+  readonly failedEditIndexes: number[];
+  readonly failedOldTextPreviews: string[];
+  readonly rejectedReasons: EditBatchRejection[];
+  readonly resolvedIndexes: number[];
+  readonly resolvedRanges: [number, number][];
+  readonly passedEdits: PartiallyApplicableEdit[];
+  maxFailCount: number;
+}
+
+const BATCH_RECORD_LIMIT = 100;
+
+function oldTextPreview(oldText: string): string {
+  return oldText.trimStart().substring(0, 60).replace(/\n/g, "↵");
+}
+
+function unreadableFileResult(
+  edits: OldTextEdit[],
   filePath: string,
   sessionId: string | undefined,
-  correlationId?: string,
+  logBatchEvent: (entry: ReadGuardEventEntry) => void,
 ): GuardLineResult {
-  const startedAt = Date.now();
-  const requestedIndexes: number[] = [];
-  const logBatchEvent = (entry: Parameters<typeof logReadGuardEvent>[0]): void =>
-    logReadGuardEvent({ ...entry, correlationId });
-  let rawContent: string;
-  try {
-    rawContent = nodeFs.readFileSync(filePath, "utf-8");
-  } catch {
-    const editBatchSummary = createReadGuardEditBatchSummary({
-      requestedIndexes: edits.map((edit, index) => edit.originalIndex ?? index),
-      rejectedReasons: edits.map((edit, index) => ({
-        index: edit.originalIndex ?? index,
-        code: "preflight_blocked" as const,
-      })),
+  const editBatchSummary = createReadGuardEditBatchSummary({
+    requestedIndexes: edits.map((edit, index) => edit.originalIndex ?? index),
+    rejectedReasons: edits.map((edit, index) => ({
+      index: edit.originalIndex ?? index,
+      code: "preflight_blocked" as const,
+    })),
+  });
+  logBatchEvent({
+    event: "touched_lines_missing",
+    sessionId,
+    filePath,
+    metadata: { tool: "edit", source: "edits_without_ranges", editCount: edits.length },
+  });
+  logBatchEvent({
+    event: "edit_batch_summary",
+    filePath,
+    metadata: { tool: "edit", editBatchSummary },
+  });
+  return { touchedLines: undefined, editBatchSummary };
+}
+
+interface LocatedOldText {
+  needle: string;
+  occurrenceLines: number[];
+}
+
+function locateOldText(
+  state: OldTextResolution,
+  oldText: string,
+  editIndex: number,
+): LocatedOldText {
+  const needle = normalizeContent(oldText);
+  const occurrenceLines = findOccurrenceLines(state.content, needle);
+  if (occurrenceLines.length > 0) return { needle, occurrenceLines };
+  const corrected = tryCorrectIndentationMismatchFromContent(oldText, state.rawContentLf);
+  if (corrected === undefined) return { needle, occurrenceLines };
+  const correctedNeedle = normalizeContent(corrected);
+  const correctedLines = findOccurrenceLines(state.content, correctedNeedle);
+  if (correctedLines.length > 0) {
+    state.logBatchEvent({
+      event: "oldtext_indent_corrected",
+      sessionId: state.sessionId,
+      filePath: state.filePath,
+      metadata: { tool: "edit", source: "edits_without_ranges", editIndex },
     });
-    logBatchEvent({
-      event: "touched_lines_missing",
-      sessionId,
-      filePath,
-      metadata: {
-        tool: "edit",
-        source: "edits_without_ranges",
-        editCount: edits.length,
-      },
-    });
-    logBatchEvent({
-      event: "edit_batch_summary",
-      filePath,
-      metadata: { tool: "edit", editBatchSummary },
-    });
-    return { touchedLines: undefined, editBatchSummary };
   }
+  return { needle: correctedNeedle, occurrenceLines: correctedLines };
+}
 
-  const rawContentLf = rawContent.replace(/\r\n/g, "\n");
-  const content = normalizeContent(rawContent);
-  const errors: string[] = [];
-  const failureKinds: string[] = [];
-  const failedEditIndexes: number[] = [];
-  const failedOldTextPreviews: string[] = [];
-  const rejectedReasons: EditBatchRejection[] = [];
-  const resolvedIndexes: number[] = [];
-  const resolvedRanges: [number, number][] = [];
-  const passedEdits: Array<{
-    oldText: string;
-    newText: string | undefined;
-    originalIndex: number;
-  }> = [];
-  let maxFailCount = 0;
-
-  for (let i = 0; i < edits.length; i++) {
-    const oldText = edits[i].oldText;
-    const editIndex = edits[i].originalIndex ?? i;
-    if (requestedIndexes.length < 100) requestedIndexes.push(editIndex);
-    if (!oldText) continue;
-
-    let needle = normalizeContent(oldText);
-    let occurrenceLines = findOccurrenceLines(content, needle);
-
-    if (occurrenceLines.length === 0) {
-      const corrected = tryCorrectIndentationMismatchFromContent(oldText, rawContentLf);
-      if (corrected !== undefined) {
-        needle = normalizeContent(corrected);
-        occurrenceLines = findOccurrenceLines(content, needle);
-        if (occurrenceLines.length > 0) {
-          logBatchEvent({
-            event: "oldtext_indent_corrected",
-            sessionId,
-            filePath,
-            metadata: {
-              tool: "edit",
-              source: "edits_without_ranges",
-              editIndex,
-            },
-          });
-        }
-      }
-    }
-
-    if (occurrenceLines.length === 0) {
-      const preview = oldText.trimStart().substring(0, 60).replace(/\n/g, "↵");
-      failureKinds.push("oldtext_not_found");
-      if (failedEditIndexes.length < 100) {
-        failedEditIndexes.push(editIndex);
-        failedOldTextPreviews.push(preview);
-      }
-      if (rejectedReasons.length < 100) {
-        rejectedReasons.push({ index: editIndex, code: "oldtext_not_found" });
-      }
-      const failCount = trackOldTextFailure(filePath, preview);
-      if (failCount > maxFailCount) maxFailCount = failCount;
-      let errorMsg = `edits[${editIndex}].oldText ("${preview}") was not found in the current file content.`;
-      const quoteSwapCandidates: string[] = [];
-      if (needle.includes('"')) quoteSwapCandidates.push(needle.replace(/"/g, "'"));
-      if (needle.includes("'")) quoteSwapCandidates.push(needle.replace(/'/g, '"'));
-      const quoteHit = quoteSwapCandidates.find(
-        (s) => s !== needle && findOccurrenceLines(content, s).length === 1,
-      );
-      if (quoteHit !== undefined) {
-        errorMsg += ` The file uses a different quote style — your oldText has ${needle.includes('"') ? "double" : "single"} quotes but the file has ${needle.includes('"') ? "single" : "double"} quotes. Fix the quote style in both oldText and newText before retrying.`;
-      } else {
-        const lineHint = findFirstLineOfOldText(content, oldText);
-        const offsetHint =
-          lineHint !== undefined ? `\`offset=${Math.max(1, lineHint - 2)} limit=20\`` : undefined;
-        if (lineHint !== undefined) {
-          if (failCount >= 2) {
-            errorMsg +=
-              ` This is attempt #${failCount} — the first line of your oldText appears near line ${lineHint}` +
-              ` but the surrounding content no longer matches. This is a content-drift failure,` +
-              ` not an indentation issue (indentation autopatch already ran and did not fix it).` +
-              ` Re-read ${offsetHint} and rebuild oldText verbatim from the current file.`;
-          } else {
-            errorMsg +=
-              ` The first line of your oldText appears near line ${lineHint} but the rest doesn't match.` +
-              ` The file has likely changed since your last read — this is a content-drift issue, not indentation.` +
-              ` Re-read ${offsetHint} and rebuild oldText from the verbatim file content.`;
-          }
-        } else {
-          if (failCount >= 2) {
-            errorMsg +=
-              ` This is attempt #${failCount} — this text does not appear anywhere in the file,` +
-              ` even ignoring whitespace differences. Do NOT retry from memory.` +
-              ` Re-read the relevant section before rebuilding your edit.`;
-          } else {
-            errorMsg +=
-              ` This text does not appear anywhere in the file, even ignoring indentation differences —` +
-              ` the file has likely changed significantly. Re-read the relevant section before retrying.`;
-          }
-        }
-      }
-      if (!errorMsg.includes("quote style")) {
-        const similarLines = findSimilarLines(
-          content,
-          oldText.replace(/\r\n/g, "\n").split("\n")[0],
-          { nearLine: findFirstLineOfOldText(content, oldText) },
-        );
-        if (similarLines.length > 0) {
-          errorMsg += formatSimilarLines(similarLines, normalizeToLF(stripBom(rawContent).text));
-        }
-      }
-      errors.push(errorMsg);
-      const hostMatch = hostWouldApplyOldText(rawContent, oldText);
-      logBatchEvent({
-        event: "oldtext_not_found",
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "edit",
-          source: "edits_without_ranges",
-          editIndex,
-          oldTextPreview: preview,
-          repeatFailureCount: failCount,
-          hostWouldApply: hostMatch.wouldApply,
-          hostOccurrences: hostMatch.occurrences,
-          hostUsedFuzzyMatch: hostMatch.usedFuzzyMatch,
-        },
-      });
-    } else if (occurrenceLines.length === 1) {
-      const startLine = occurrenceLines[0];
-      const endLine = startLine + needle.split("\n").length - 1;
-      resolvedRanges.push([startLine, endLine]);
-      if (resolvedIndexes.length < 100) resolvedIndexes.push(editIndex);
-      const applyOldText = exactOldTextForApply(rawContentLf, oldText, needle);
-      if (applyOldText !== undefined) {
-        passedEdits.push({
-          oldText: applyOldText,
-          newText: edits[i].newText,
-          originalIndex: editIndex,
-        });
-      }
-      logBatchEvent({
-        event: "oldtext_resolved",
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "edit",
-          source: "edits_without_ranges",
-          editIndex,
-          touchedLines: [startLine, endLine],
-        },
-      });
-    } else {
-      const preview = oldText.trimStart().substring(0, 60).replace(/\n/g, "↵");
-      failureKinds.push("oldtext_duplicate");
-      if (failedEditIndexes.length < 100) {
-        failedEditIndexes.push(editIndex);
-        failedOldTextPreviews.push(preview);
-      }
-      if (rejectedReasons.length < 100) {
-        rejectedReasons.push({ index: editIndex, code: "oldtext_duplicate" });
-      }
-      const matchSpanLines = needle.split("\n").length;
-      const contextBlock = formatOccurrenceContext(content, occurrenceLines, matchSpanLines);
-      errors.push(
-        `edits[${editIndex}].oldText ("${preview}") appears ${occurrenceLines.length} times:\n${contextBlock}\nPick the location you want and extend your oldText with the unique line above or below it (shown as context).`,
-      );
-      logBatchEvent({
-        event: "oldtext_duplicate",
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "edit",
-          source: "edits_without_ranges",
-          editIndex,
-          occurrenceLines: occurrenceLines.slice(0, 100),
-          occurrenceCount: occurrenceLines.length,
-          oldTextPreview: preview,
-        },
-      });
-    }
+function recordRejection(
+  state: OldTextResolution,
+  code: "oldtext_not_found" | "oldtext_duplicate",
+  editIndex: number,
+  preview: string,
+): void {
+  state.failureKinds.push(code);
+  if (state.failedEditIndexes.length < BATCH_RECORD_LIMIT) {
+    state.failedEditIndexes.push(editIndex);
+    state.failedOldTextPreviews.push(preview);
   }
-
-  const oldTextEditCount = edits.filter((edit) => !!edit.oldText).length;
-  if (errors.length > 0 || resolvedRanges.length !== oldTextEditCount) {
-    const failureDetails =
-      errors.length > 0
-        ? errors
-        : [
-            "One or more edit targets could not be resolved to exact lines. Re-read the relevant section and retry with the exact content as it appears in the file.",
-          ];
-    const uniqueFailureKinds = [...new Set(failureKinds)];
-    const editBatchSummary = createReadGuardEditBatchSummary({
-      requestedIndexes,
-      requestedTotal: edits.length,
-      resolvedIndexes,
-      resolvedTotal: resolvedRanges.length,
-      rejectedReasons,
-      rejectedTotal: Math.max(0, oldTextEditCount - resolvedRanges.length),
-      durationMs: Date.now() - startedAt,
-      terminalStatus: "blocked",
-    });
-    logBatchEvent({
-      event: "edit_preflight_blocked",
-      correlationId,
-      sessionId,
-      filePath,
-      metadata: {
-        tool: "edit",
-        source: "edits_without_ranges",
-        reasonKind:
-          uniqueFailureKinds.length === 1 ? uniqueFailureKinds[0] : "oldtext_resolution_failed",
-        failureKinds: uniqueFailureKinds,
-        editCount: edits.length,
-        oldTextEditCount,
-        resolvedOldTextEditCount: resolvedRanges.length,
-        unresolvedOldTextEditCount: oldTextEditCount - resolvedRanges.length,
-        failedEditIndexes,
-        oldTextPreviews: failedOldTextPreviews.slice(0, 5),
-        errorCount: errors.length,
-      },
-    });
-    const appliedNote =
-      passedEdits.length > 0
-        ? `\n\n${passedEdits.map((e) => `edits[${e.originalIndex}]`).join(", ")} ${passedEdits.length === 1 ? "was" : "were"} applied — do NOT re-submit ${passedEdits.length === 1 ? "it" : "them"}.`
-        : "";
-    const header =
-      maxFailCount >= 2
-        ? `🛑 RE-READ REQUIRED — You have submitted this oldText before and it still does not match.\n\nDo NOT retry from memory. Re-read \`${filePath}\` to get the current content, then rebuild your edit from the verbatim file text.`
-        : `🔄 RETRYABLE — Edit target not found`;
-    logBatchEvent({
-      event: "edit_batch_summary",
-      correlationId,
-      filePath,
-      metadata: { tool: "edit", editBatchSummary },
-    });
-    return {
-      touchedLines: undefined,
-      preflightError: `${header}\n\n${failureDetails.join("\n\n")}${appliedNote}`,
-      partiallyApplicable: passedEdits.length > 0 ? passedEdits : undefined,
-      editBatchSummary,
-    };
+  if (state.rejectedReasons.length < BATCH_RECORD_LIMIT) {
+    state.rejectedReasons.push({ index: editIndex, code });
   }
+}
 
-  if (resolvedRanges.length === 0) {
-    const editBatchSummary = createReadGuardEditBatchSummary({
-      requestedIndexes,
-      requestedTotal: edits.length,
-      rejectedTotal: oldTextEditCount,
-      terminalStatus: "blocked",
-    });
-    logBatchEvent({
-      event: "touched_lines_missing",
-      sessionId,
-      filePath,
-      metadata: {
-        tool: "edit",
-        source: "edits_without_ranges",
-        editCount: edits.length,
-      },
-    });
-    logBatchEvent({
-      event: "edit_batch_summary",
-      filePath,
-      metadata: { tool: "edit", editBatchSummary },
-    });
-    return { touchedLines: undefined, editBatchSummary };
+function quoteStyleHint(content: string, needle: string): string | undefined {
+  const quoteSwapCandidates: string[] = [];
+  if (needle.includes('"')) quoteSwapCandidates.push(needle.replace(/"/g, "'"));
+  if (needle.includes("'")) quoteSwapCandidates.push(needle.replace(/'/g, '"'));
+  const quoteHit = quoteSwapCandidates.find(
+    (s) => s !== needle && findOccurrenceLines(content, s).length === 1,
+  );
+  if (quoteHit === undefined) return undefined;
+  const usesDouble = needle.includes('"');
+  return ` The file uses a different quote style — your oldText has ${usesDouble ? "double" : "single"} quotes but the file has ${usesDouble ? "single" : "double"} quotes. Fix the quote style in both oldText and newText before retrying.`;
+}
+
+function missingTextHint(failCount: number): string {
+  if (failCount >= 2) {
+    return (
+      ` This is attempt #${failCount} — this text does not appear anywhere in the file,` +
+      ` even ignoring whitespace differences. Do NOT retry from memory.` +
+      ` Re-read the relevant section before rebuilding your edit.`
+    );
   }
+  return (
+    ` This text does not appear anywhere in the file, even ignoring indentation differences —` +
+    ` the file has likely changed significantly. Re-read the relevant section before retrying.`
+  );
+}
 
+function contentDriftHint(lineHint: number, failCount: number): string {
+  const offsetHint = `\`offset=${Math.max(1, lineHint - 2)} limit=20\``;
+  if (failCount >= 2) {
+    return (
+      ` This is attempt #${failCount} — the first line of your oldText appears near line ${lineHint}` +
+      ` but the surrounding content no longer matches. This is a content-drift failure,` +
+      ` not an indentation issue (indentation autopatch already ran and did not fix it).` +
+      ` Re-read ${offsetHint} and rebuild oldText verbatim from the current file.`
+    );
+  }
+  return (
+    ` The first line of your oldText appears near line ${lineHint} but the rest doesn't match.` +
+    ` The file has likely changed since your last read — this is a content-drift issue, not indentation.` +
+    ` Re-read ${offsetHint} and rebuild oldText from the verbatim file content.`
+  );
+}
+
+function similarLinesHint(state: OldTextResolution, oldText: string): string {
+  const { content } = state;
+  const similarLines = findSimilarLines(content, oldText.replace(/\r\n/g, "\n").split("\n")[0], {
+    nearLine: findFirstLineOfOldText(content, oldText),
+  });
+  if (similarLines.length === 0) return "";
+  return formatSimilarLines(similarLines, normalizeToLF(stripBom(state.rawContent).text));
+}
+
+function notFoundMessage(
+  state: OldTextResolution,
+  located: LocatedOldText,
+  oldText: string,
+  failure: { editIndex: number; preview: string; failCount: number },
+): string {
+  const { content } = state;
+  const lineHint = findFirstLineOfOldText(content, oldText);
+  const guidance =
+    quoteStyleHint(content, located.needle) ??
+    (lineHint === undefined
+      ? missingTextHint(failure.failCount)
+      : contentDriftHint(lineHint, failure.failCount));
+  const message = `edits[${failure.editIndex}].oldText ("${failure.preview}") was not found in the current file content.${guidance}`;
+  return message.includes("quote style") ? message : message + similarLinesHint(state, oldText);
+}
+
+function recordNotFound(
+  state: OldTextResolution,
+  located: LocatedOldText,
+  oldText: string,
+  editIndex: number,
+): void {
+  const preview = oldTextPreview(oldText);
+  recordRejection(state, "oldtext_not_found", editIndex, preview);
+  const failCount = trackOldTextFailure(state.filePath, preview);
+  if (failCount > state.maxFailCount) state.maxFailCount = failCount;
+  state.errors.push(notFoundMessage(state, located, oldText, { editIndex, preview, failCount }));
+  const hostMatch = hostWouldApplyOldText(state.rawContent, oldText);
+  state.logBatchEvent({
+    event: "oldtext_not_found",
+    sessionId: state.sessionId,
+    filePath: state.filePath,
+    metadata: {
+      tool: "edit",
+      source: "edits_without_ranges",
+      editIndex,
+      oldTextPreview: preview,
+      repeatFailureCount: failCount,
+      hostWouldApply: hostMatch.wouldApply,
+      hostOccurrences: hostMatch.occurrences,
+      hostUsedFuzzyMatch: hostMatch.usedFuzzyMatch,
+    },
+  });
+}
+
+function recordResolved(
+  state: OldTextResolution,
+  located: LocatedOldText,
+  edit: OldTextEdit & { oldText: string },
+  editIndex: number,
+): void {
+  const startLine = located.occurrenceLines[0];
+  const endLine = startLine + located.needle.split("\n").length - 1;
+  state.resolvedRanges.push([startLine, endLine]);
+  if (state.resolvedIndexes.length < BATCH_RECORD_LIMIT) state.resolvedIndexes.push(editIndex);
+  const applyOldText = exactOldTextForApply(state.rawContentLf, edit.oldText, located.needle);
+  if (applyOldText !== undefined) {
+    state.passedEdits.push({
+      oldText: applyOldText,
+      newText: edit.newText,
+      originalIndex: editIndex,
+    });
+  }
+  state.logBatchEvent({
+    event: "oldtext_resolved",
+    sessionId: state.sessionId,
+    filePath: state.filePath,
+    metadata: {
+      tool: "edit",
+      source: "edits_without_ranges",
+      editIndex,
+      touchedLines: [startLine, endLine],
+    },
+  });
+}
+
+function recordDuplicate(
+  state: OldTextResolution,
+  located: LocatedOldText,
+  oldText: string,
+  editIndex: number,
+): void {
+  const { occurrenceLines } = located;
+  const preview = oldTextPreview(oldText);
+  recordRejection(state, "oldtext_duplicate", editIndex, preview);
+  const matchSpanLines = located.needle.split("\n").length;
+  const contextBlock = formatOccurrenceContext(state.content, occurrenceLines, matchSpanLines);
+  state.errors.push(
+    `edits[${editIndex}].oldText ("${preview}") appears ${occurrenceLines.length} times:\n${contextBlock}\nPick the location you want and extend your oldText with the unique line above or below it (shown as context).`,
+  );
+  state.logBatchEvent({
+    event: "oldtext_duplicate",
+    sessionId: state.sessionId,
+    filePath: state.filePath,
+    metadata: {
+      tool: "edit",
+      source: "edits_without_ranges",
+      editIndex,
+      occurrenceLines: occurrenceLines.slice(0, BATCH_RECORD_LIMIT),
+      occurrenceCount: occurrenceLines.length,
+      oldTextPreview: preview,
+    },
+  });
+}
+
+function resolveOldTextEdit(state: OldTextResolution, edit: OldTextEdit, editIndex: number): void {
+  const { oldText } = edit;
+  if (!oldText) return;
+  const located = locateOldText(state, oldText, editIndex);
+  const occurrences = located.occurrenceLines.length;
+  if (occurrences === 0) recordNotFound(state, located, oldText, editIndex);
+  else if (occurrences === 1) recordResolved(state, located, { ...edit, oldText }, editIndex);
+  else recordDuplicate(state, located, oldText, editIndex);
+}
+
+const UNRESOLVED_TARGETS_MESSAGE =
+  "One or more edit targets could not be resolved to exact lines. Re-read the relevant section and retry with the exact content as it appears in the file.";
+
+function partialApplyNote(passedEdits: PartiallyApplicableEdit[]): string {
+  if (passedEdits.length === 0) return "";
+  const single = passedEdits.length === 1;
+  const applied = passedEdits.map((e) => `edits[${e.originalIndex}]`).join(", ");
+  return `\n\n${applied} ${single ? "was" : "were"} applied — do NOT re-submit ${single ? "it" : "them"}.`;
+}
+
+function blockedPreflightHeader(maxFailCount: number, filePath: string): string {
+  if (maxFailCount >= 2) {
+    return `🛑 RE-READ REQUIRED — You have submitted this oldText before and it still does not match.\n\nDo NOT retry from memory. Re-read \`${filePath}\` to get the current content, then rebuild your edit from the verbatim file text.`;
+  }
+  return `🔄 RETRYABLE — Edit target not found`;
+}
+
+interface OldTextBatch {
+  editCount: number;
+  oldTextEditCount: number;
+  startedAt: number;
+}
+
+function blockedOldTextResult(state: OldTextResolution, batch: OldTextBatch): GuardLineResult {
+  const { errors, resolvedRanges, passedEdits, correlationId, filePath } = state;
+  const { oldTextEditCount } = batch;
+  const failureDetails = errors.length > 0 ? errors : [UNRESOLVED_TARGETS_MESSAGE];
+  const uniqueFailureKinds = [...new Set(state.failureKinds)];
+  const editBatchSummary = createReadGuardEditBatchSummary({
+    requestedIndexes: state.requestedIndexes,
+    requestedTotal: batch.editCount,
+    resolvedIndexes: state.resolvedIndexes,
+    resolvedTotal: resolvedRanges.length,
+    rejectedReasons: state.rejectedReasons,
+    rejectedTotal: Math.max(0, oldTextEditCount - resolvedRanges.length),
+    durationMs: Date.now() - batch.startedAt,
+    terminalStatus: "blocked",
+  });
+  state.logBatchEvent({
+    event: "edit_preflight_blocked",
+    correlationId,
+    sessionId: state.sessionId,
+    filePath,
+    metadata: {
+      tool: "edit",
+      source: "edits_without_ranges",
+      reasonKind:
+        uniqueFailureKinds.length === 1 ? uniqueFailureKinds[0] : "oldtext_resolution_failed",
+      failureKinds: uniqueFailureKinds,
+      editCount: batch.editCount,
+      oldTextEditCount,
+      resolvedOldTextEditCount: resolvedRanges.length,
+      unresolvedOldTextEditCount: oldTextEditCount - resolvedRanges.length,
+      failedEditIndexes: state.failedEditIndexes,
+      oldTextPreviews: state.failedOldTextPreviews.slice(0, 5),
+      errorCount: errors.length,
+    },
+  });
+  const appliedNote = partialApplyNote(passedEdits);
+  const header = blockedPreflightHeader(state.maxFailCount, filePath);
+  state.logBatchEvent({
+    event: "edit_batch_summary",
+    correlationId,
+    filePath,
+    metadata: { tool: "edit", editBatchSummary },
+  });
+  return {
+    touchedLines: undefined,
+    preflightError: `${header}\n\n${failureDetails.join("\n\n")}${appliedNote}`,
+    partiallyApplicable: passedEdits.length > 0 ? passedEdits : undefined,
+    editBatchSummary,
+  };
+}
+
+function nothingResolvedResult(state: OldTextResolution, batch: OldTextBatch): GuardLineResult {
+  const editBatchSummary = createReadGuardEditBatchSummary({
+    requestedIndexes: state.requestedIndexes,
+    requestedTotal: batch.editCount,
+    rejectedTotal: batch.oldTextEditCount,
+    terminalStatus: "blocked",
+  });
+  state.logBatchEvent({
+    event: "touched_lines_missing",
+    sessionId: state.sessionId,
+    filePath: state.filePath,
+    metadata: { tool: "edit", source: "edits_without_ranges", editCount: batch.editCount },
+  });
+  state.logBatchEvent({
+    event: "edit_batch_summary",
+    filePath: state.filePath,
+    metadata: { tool: "edit", editBatchSummary },
+  });
+  return { touchedLines: undefined, editBatchSummary };
+}
+
+function resolvedOldTextResult(state: OldTextResolution, batch: OldTextBatch): GuardLineResult {
+  const { resolvedRanges } = state;
   const starts = resolvedRanges.map(([s]) => s);
   const ends = resolvedRanges.map(([, e]) => e);
   const touchedLines: [number, number] = [Math.min(...starts), Math.max(...ends)];
   const editRanges = resolvedRanges.length > 1 ? resolvedRanges : undefined;
-  logBatchEvent({
+  state.logBatchEvent({
     event: "touched_lines_detected",
-    sessionId,
-    filePath,
+    sessionId: state.sessionId,
+    filePath: state.filePath,
     metadata: {
       tool: "edit",
       source: "oldtext_resolved",
       touchedLines,
       resolvedEditCount: resolvedRanges.length,
-      totalEditCount: edits.length,
+      totalEditCount: batch.editCount,
     },
   });
   const editBatchSummary = createReadGuardEditBatchSummary({
-    requestedIndexes,
-    requestedTotal: edits.length,
-    resolvedIndexes,
+    requestedIndexes: state.requestedIndexes,
+    requestedTotal: batch.editCount,
+    resolvedIndexes: state.resolvedIndexes,
     resolvedTotal: resolvedRanges.length,
-    durationMs: Date.now() - startedAt,
+    durationMs: Date.now() - batch.startedAt,
     terminalStatus: "success",
   });
-  return {
-    touchedLines,
-    editRanges,
-    contentMatchValidated: true,
-    editBatchSummary,
+  return { touchedLines, editRanges, contentMatchValidated: true, editBatchSummary };
+}
+
+function readRawContent(filePath: string): string | undefined {
+  try {
+    return nodeFs.readFileSync(filePath, "utf-8");
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveOldTextEdits(
+  edits: OldTextEdit[],
+  filePath: string,
+  sessionId: string | undefined,
+  correlationId?: string,
+): GuardLineResult {
+  const startedAt = Date.now();
+  const logBatchEvent = (entry: ReadGuardEventEntry): void => {
+    logReadGuardEvent({ ...entry, correlationId });
   };
+  const rawContent = readRawContent(filePath);
+  if (rawContent === undefined) {
+    return unreadableFileResult(edits, filePath, sessionId, logBatchEvent);
+  }
+
+  const state: OldTextResolution = {
+    filePath,
+    sessionId,
+    correlationId,
+    logBatchEvent,
+    rawContent,
+    rawContentLf: rawContent.replace(/\r\n/g, "\n"),
+    content: normalizeContent(rawContent),
+    requestedIndexes: [],
+    errors: [],
+    failureKinds: [],
+    failedEditIndexes: [],
+    failedOldTextPreviews: [],
+    rejectedReasons: [],
+    resolvedIndexes: [],
+    resolvedRanges: [],
+    passedEdits: [],
+    maxFailCount: 0,
+  };
+  for (let i = 0; i < edits.length; i++) {
+    const editIndex = edits[i].originalIndex ?? i;
+    if (state.requestedIndexes.length < BATCH_RECORD_LIMIT) state.requestedIndexes.push(editIndex);
+    resolveOldTextEdit(state, edits[i], editIndex);
+  }
+
+  const batch: OldTextBatch = {
+    editCount: edits.length,
+    oldTextEditCount: edits.filter((edit) => !!edit.oldText).length,
+    startedAt,
+  };
+  if (state.errors.length > 0 || state.resolvedRanges.length !== batch.oldTextEditCount) {
+    return blockedOldTextResult(state, batch);
+  }
+  if (state.resolvedRanges.length === 0) return nothingResolvedResult(state, batch);
+  return resolvedOldTextResult(state, batch);
 }
 
 export function stripOldTextTrailingWhitespace(value: string): string {
@@ -904,51 +1033,252 @@ function findUnicodePunctuationInsensitiveCandidate(
   return candidate === oldText ? undefined : candidate;
 }
 
+function rangePosition(range: LspBoundaryValue, edge: "start" | "end"): LspBoundaryValue {
+  return readObjectProperty(range, edge);
+}
+
+function shiftPositionLine(position: LspBoundaryValue, delta: number): void {
+  if (!isObjectRecord(position)) return;
+  const line = position.line;
+  if (isFiniteNumber(line)) position.line = line + delta;
+}
+
+function relocateOldRange(
+  oldRange: LspBoundaryValue,
+  from: [number, number],
+  delta: number,
+): boolean {
+  const start = rangePosition(oldRange, "start");
+  const end = rangePosition(oldRange, "end");
+  const startLine = readObjectProperty(start, "line");
+  const endLine = readObjectProperty(end, "line");
+  if (startLine !== from[0] || endLine !== from[1]) return false;
+  shiftPositionLine(start, delta);
+  shiftPositionLine(end, delta);
+  return true;
+}
+
+function relocateEditEntryRange(
+  edit: LspBoundaryValue,
+  from: [number, number],
+  delta: number,
+): boolean {
+  const range = readObjectProperty(edit, "range");
+  const start = rangePosition(range, "start");
+  const end = rangePosition(range, "end");
+  const startLine = readObjectProperty(start, "line");
+  const endLine = readObjectProperty(end, "line") ?? startLine;
+  if (startLine !== from[0] || endLine !== from[1]) return false;
+  shiftPositionLine(start, delta);
+  shiftPositionLine(end, delta);
+  return true;
+}
+
 export function relocateEditRange(
   input: LspBoundaryValue,
   from: [number, number],
   to: [number, number],
 ): boolean {
   const delta = to[0] - from[0];
-
   if (delta === 0 || !input || !isObjectRecord(input)) return false;
 
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  const editInput = input as {
-    oldRange?: { start?: { line?: number }; end?: { line?: number } };
-    edits?: Array<{
-      range?: { start?: { line?: number }; end?: { line?: number } };
-    }>;
-  };
-  const matchesFrom = (start?: number, end?: number) => start === from[0] && end === from[1];
-  let applied = false;
-
-  const oldRange = editInput.oldRange;
-  if (
-    oldRange?.start?.line !== undefined &&
-    oldRange.end?.line !== undefined &&
-    matchesFrom(oldRange.start.line, oldRange.end.line)
-  ) {
-    oldRange.start.line += delta;
-    oldRange.end.line += delta;
-    applied = true;
-  }
-
-  if (Array.isArray(editInput.edits)) {
-    for (const edit of editInput.edits) {
-      const start = edit.range?.start?.line;
-      const end = edit.range?.end?.line ?? start;
-      if (start !== undefined && matchesFrom(start, end)) {
-        edit.range!.start!.line = start + delta;
-        if (edit.range?.end?.line !== undefined) {
-          edit.range.end.line += delta;
-        }
-        applied = true;
-      }
+  let applied = relocateOldRange(input.oldRange, from, delta);
+  const edits = input.edits;
+  if (Array.isArray(edits)) {
+    for (const edit of edits) {
+      if (relocateEditEntryRange(edit, from, delta)) applied = true;
     }
   }
-
   return applied;
+}
+
+interface GuardEditEntry {
+  oldText?: string;
+  newText?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+function optionalLine(value: LspBoundaryValue): number | undefined {
+  return isFiniteNumber(value) ? value : undefined;
+}
+
+function optionalText(value: LspBoundaryValue): string | undefined {
+  return isString(value) ? value : undefined;
+}
+
+function readGuardEditEntry(edit: LspBoundaryValue): GuardEditEntry {
+  const range = readObjectProperty(edit, "range");
+  const startLine = optionalLine(readObjectProperty(readObjectProperty(range, "start"), "line"));
+  const endLine = optionalLine(readObjectProperty(readObjectProperty(range, "end"), "line"));
+  return {
+    oldText: optionalText(readObjectProperty(edit, "oldText")),
+    newText: optionalText(readObjectProperty(edit, "newText")),
+    startLine,
+    endLine: endLine ?? startLine,
+  };
+}
+
+function nativeOldRange(input: LspBoundaryValue): [number, number] | undefined {
+  const oldRange = readObjectProperty(input, "oldRange");
+  if (!oldRange) return undefined;
+  const start = readObjectProperty(readObjectProperty(oldRange, "start"), "line");
+  const end = readObjectProperty(readObjectProperty(oldRange, "end"), "line");
+  return isFiniteNumber(start) && isFiniteNumber(end) ? [start, end] : undefined;
+}
+
+function rangedEditLines(edit: GuardEditEntry): [number, number] | undefined {
+  const { startLine, endLine } = edit;
+  return startLine !== undefined && endLine !== undefined ? [startLine, endLine] : undefined;
+}
+
+interface GuardLogContext {
+  filePath: string | undefined;
+  sessionId: string | undefined;
+  correlationId: string | undefined;
+}
+
+function oldTextTouchedRanges(
+  edits: GuardEditEntry[],
+  log: GuardLogContext,
+): GuardLineResult | undefined {
+  const unresolvedOldTextEdits = edits
+    .map((edit, index) => ({ ...edit, originalIndex: index }))
+    .filter((edit) => edit.startLine === undefined && !!edit.oldText);
+  if (unresolvedOldTextEdits.length === 0 || !log.filePath) return undefined;
+  return resolveOldTextEdits(
+    unresolvedOldTextEdits,
+    log.filePath,
+    log.sessionId,
+    log.correlationId,
+  );
+}
+
+function combinedEditRanges(
+  rangedEdits: [number, number][],
+  oldText: GuardLineResult | undefined,
+): GuardLineResult {
+  const starts = rangedEdits.map(([start]) => start);
+  const ends = rangedEdits.map(([, end]) => end);
+  const oldTextTouchedLines = oldText?.touchedLines;
+  if (oldTextTouchedLines) {
+    starts.push(oldTextTouchedLines[0]);
+    ends.push(oldTextTouchedLines[1]);
+  }
+  const allEditRanges = [...rangedEdits];
+  if (oldText?.editRanges?.length) {
+    allEditRanges.push(...oldText.editRanges);
+  } else if (oldTextTouchedLines) {
+    allEditRanges.push(oldTextTouchedLines);
+  }
+  return {
+    touchedLines: [Math.min(...starts), Math.max(...ends)],
+    editRanges: allEditRanges.length > 1 ? allEditRanges : undefined,
+  };
+}
+
+function nativeEditsTouchedLines(edits: GuardEditEntry[], log: GuardLogContext): GuardLineResult {
+  const rangedEdits = edits.flatMap((edit) => {
+    const lines = rangedEditLines(edit);
+    return lines ? [lines] : [];
+  });
+  if (rangedEdits.length === 0) {
+    if (log.filePath) {
+      return resolveOldTextEdits(edits, log.filePath, log.sessionId, log.correlationId);
+    }
+    return { touchedLines: undefined };
+  }
+  const oldText = oldTextTouchedRanges(edits, log);
+  if (oldText?.preflightError) return oldText;
+  const result = combinedEditRanges(rangedEdits, oldText);
+  const resolvedOldTextEditCount = edits.filter(
+    (edit) => edit.startLine === undefined && !!edit.oldText,
+  ).length;
+  if (log.filePath) {
+    logReadGuardEvent({
+      event: "touched_lines_detected",
+      correlationId: log.correlationId,
+      sessionId: log.sessionId,
+      filePath: log.filePath,
+      metadata: {
+        tool: "edit",
+        source: resolvedOldTextEditCount > 0 ? "edits_mixed" : "edits_ranges",
+        touchedLines: result.touchedLines,
+        rangedEditCount: rangedEdits.length,
+        resolvedOldTextEditCount,
+        totalEditCount: edits.length,
+      },
+    });
+  }
+  return result;
+}
+
+function logUnknownEditSchema(input: LspBoundaryValue, log: GuardLogContext): void {
+  if (!log.filePath) return;
+  logReadGuardEvent({
+    event: "touched_lines_missing",
+    correlationId: log.correlationId,
+    sessionId: log.sessionId,
+    filePath: log.filePath,
+    metadata: {
+      tool: "edit",
+      source: "unknown_edit_schema",
+      topLevelKeys: isObjectRecord(input) ? Object.keys(input) : [],
+      hasNativeOldRange: !!readObjectProperty(input, "oldRange"),
+      hasNativeEdits: Array.isArray(readObjectProperty(input, "edits")),
+      hasHashlineSetLine: !!readObjectProperty(input, "set_line"),
+      hasHashlineReplaceLines: !!readObjectProperty(input, "replace_lines"),
+      hasHashlineReplaceSymbol: !!readObjectProperty(input, "replace_symbol"),
+      hasHashlineBatch:
+        Array.isArray(readObjectProperty(input, "operations")) ||
+        Array.isArray(readObjectProperty(input, "ops")),
+      strictModeWouldBlock: true,
+    },
+  });
+}
+
+function editTouchedLines(input: LspBoundaryValue, log: GuardLogContext): GuardLineResult {
+  const hashlineResult = resolveHashlineEditInput(
+    input,
+    log.filePath,
+    log.sessionId,
+    log.correlationId,
+  );
+  if (hashlineResult) return hashlineResult;
+  const oldRange = nativeOldRange(input);
+  if (oldRange) {
+    if (log.filePath) {
+      logReadGuardEvent({
+        event: "touched_lines_detected",
+        correlationId: log.correlationId,
+        sessionId: log.sessionId,
+        filePath: log.filePath,
+        metadata: { tool: "edit", source: "oldRange", touchedLines: oldRange },
+      });
+    }
+    return { touchedLines: oldRange };
+  }
+  const edits = readObjectProperty(input, "edits");
+  if (Array.isArray(edits) && edits.length > 0) {
+    return nativeEditsTouchedLines(edits.map(readGuardEditEntry), log);
+  }
+  logUnknownEditSchema(input, log);
+  return { touchedLines: undefined };
+}
+
+function writeTouchedLines(log: GuardLogContext): GuardLineResult {
+  const lineCount = log.filePath ? countFileLines(log.filePath) : 1;
+  const touchedLines: [number, number] = [1, lineCount];
+  if (log.filePath) {
+    logReadGuardEvent({
+      event: "touched_lines_detected",
+      correlationId: log.correlationId,
+      sessionId: log.sessionId,
+      filePath: log.filePath,
+      metadata: { tool: "write", source: "full_file_write", touchedLines, lineCount },
+    });
+  }
+  return { touchedLines };
 }
 
 export function getTouchedLinesForGuard(
@@ -957,168 +1287,10 @@ export function getTouchedLinesForGuard(
   sessionId?: string,
   correlationId?: string,
 ): GuardLineResult {
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  if (isToolCallEventType("edit", event as any)) {
-    // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-    const editInput = (event as { input?: unknown }).input as Partial<
-      Pick<EditToolInput, "path">
-    > & {
-      oldRange?: { start: { line: number }; end: { line: number } };
-      edits?: Array<
-        Partial<EditToolInput["edits"][number]> & {
-          range?: { start?: { line: number }; end?: { line: number } };
-        }
-      >;
-      operations?: unknown[];
-      ops?: unknown[];
-      set_line?: unknown;
-      replace_lines?: unknown;
-      replace_symbol?: unknown;
-    };
-    const hashlineResult = resolveHashlineEditInput(
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      editInput as Record<string, LspDictionaryValue>,
-      filePath,
-      sessionId,
-      correlationId,
-    );
-    if (hashlineResult) return hashlineResult;
-    if (editInput.oldRange) {
-      const touchedLines: [number, number] = [
-        editInput.oldRange.start.line,
-        editInput.oldRange.end.line,
-      ];
-      if (filePath) {
-        logReadGuardEvent({
-          event: "touched_lines_detected",
-          correlationId,
-          sessionId,
-          filePath,
-          metadata: {
-            tool: "edit",
-            source: "oldRange",
-            touchedLines,
-          },
-        });
-      }
-      return { touchedLines };
-    }
-    if (editInput.edits?.length) {
-      const rangedEdits = editInput.edits
-        .map((edit) => {
-          const start = edit.range?.start?.line;
-          const end = edit.range?.end?.line ?? start;
-
-          if (!isFiniteNumber(start) || !isFiniteNumber(end)) {
-            return null;
-          }
-
-          // SAFETY: The checked element count and construction order establish this fixed tuple representation.
-          return [start, end] as [number, number];
-        })
-        .filter((range): range is [number, number] => range !== null);
-      const unresolvedOldTextEdits = editInput.edits
-        .map((edit, index) => ({ ...edit, originalIndex: index }))
-
-        .filter((edit) => !isFiniteNumber(edit.range?.start?.line) && !!edit.oldText);
-      if (rangedEdits.length === 0) {
-        if (filePath) {
-          return resolveOldTextEdits(editInput.edits, filePath, sessionId, correlationId);
-        }
-        return { touchedLines: undefined };
-      }
-      let oldTextTouchedLines: [number, number] | undefined;
-      let oldTextEditRanges: [number, number][] | undefined;
-      if (unresolvedOldTextEdits.length > 0 && filePath) {
-        const resolved = resolveOldTextEdits(
-          unresolvedOldTextEdits,
-          filePath,
-          sessionId,
-          correlationId,
-        );
-        if (resolved.preflightError) {
-          return resolved;
-        }
-        oldTextTouchedLines = resolved.touchedLines;
-        oldTextEditRanges = resolved.editRanges;
-      }
-      const starts = rangedEdits.map(([start]) => start);
-      const ends = rangedEdits.map(([, end]) => end);
-      if (oldTextTouchedLines) {
-        starts.push(oldTextTouchedLines[0]);
-        ends.push(oldTextTouchedLines[1]);
-      }
-      const touchedLines: [number, number] = [Math.min(...starts), Math.max(...ends)];
-      const allEditRanges = [...rangedEdits];
-      if (oldTextEditRanges?.length) {
-        allEditRanges.push(...oldTextEditRanges);
-      } else if (oldTextTouchedLines) {
-        allEditRanges.push(oldTextTouchedLines);
-      }
-      const editRanges = allEditRanges.length > 1 ? allEditRanges : undefined;
-      if (filePath) {
-        logReadGuardEvent({
-          event: "touched_lines_detected",
-          correlationId,
-          sessionId,
-          filePath,
-          metadata: {
-            tool: "edit",
-            source: unresolvedOldTextEdits.length > 0 ? "edits_mixed" : "edits_ranges",
-            touchedLines,
-            rangedEditCount: rangedEdits.length,
-            resolvedOldTextEditCount: unresolvedOldTextEdits.length,
-            totalEditCount: editInput.edits.length,
-          },
-        });
-      }
-      return { touchedLines, editRanges };
-    }
-    if (filePath) {
-      // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-      const topLevelKeys = Object.keys(editInput as Record<string, LspDictionaryValue>);
-      logReadGuardEvent({
-        event: "touched_lines_missing",
-        correlationId,
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "edit",
-          source: "unknown_edit_schema",
-          topLevelKeys,
-          hasNativeOldRange: !!editInput.oldRange,
-          hasNativeEdits: Array.isArray(editInput.edits),
-          hasHashlineSetLine: !!editInput.set_line,
-          hasHashlineReplaceLines: !!editInput.replace_lines,
-          hasHashlineReplaceSymbol: !!editInput.replace_symbol,
-          hasHashlineBatch: Array.isArray(editInput.operations) || Array.isArray(editInput.ops),
-          strictModeWouldBlock: true,
-        },
-      });
-    }
-    return { touchedLines: undefined };
+  const log: GuardLogContext = { filePath, sessionId, correlationId };
+  if (isToolCallEventType("edit", event)) {
+    return editTouchedLines(readObjectProperty(event, "input"), log);
   }
-
-  // SAFETY: The host tool discriminator and adjacent array/object checks establish the accessed event payload member before use.
-  if (isToolCallEventType("write", event as any)) {
-    const lineCount = filePath ? countFileLines(filePath) : 1;
-    const touchedLines: [number, number] = [1, lineCount];
-    if (filePath) {
-      logReadGuardEvent({
-        event: "touched_lines_detected",
-        correlationId,
-        sessionId,
-        filePath,
-        metadata: {
-          tool: "write",
-          source: "full_file_write",
-          touchedLines,
-          lineCount,
-        },
-      });
-    }
-    return { touchedLines };
-  }
-
+  if (isToolCallEventType("write", event)) return writeTouchedLines(log);
   return { touchedLines: undefined };
 }

@@ -20,12 +20,14 @@ import {
 import {
   classifyLink,
   installLink,
-  installSeed,
   removeRetiredProfileFiles,
-  validateSeedTarget,
   type InstallLinkResult,
-  type InstallSeedResult,
 } from "./install-profile/fs-linking.ts";
+import {
+  installSectionSeed,
+  prepareSectionSeeds,
+  type InstallSeedResult,
+} from "./install-profile/section-seeds.ts";
 import {
   buildGlobalSettings,
   confirmedForeignCheckouts,
@@ -33,7 +35,8 @@ import {
   readJson,
   readProfileSettings,
   supersededPackageNames,
-  writeSettings,
+  installerOwnedSettingKeys,
+  writeOwnedSettings,
 } from "./install-profile/settings-merge.ts";
 import {
   migrateBackgroundCompactionSidecar,
@@ -68,6 +71,45 @@ export type InstallProfileOptions = {
 
 const SCRIPT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+type ProfileProject = Awaited<ReturnType<typeof readProfileSettings>>;
+type ExistingSettings = Awaited<ReturnType<typeof readJson>>;
+type ResolvedPiLauncher = Awaited<ReturnType<typeof resolvePiLauncher>>;
+
+function newlyOfferedPackages(
+  root: string,
+  project: ProfileProject,
+  existingSettings: ExistingSettings,
+  offeredPackageNames: ReadonlySet<string>,
+): string[] {
+  const bundledDir = path.join(root, "packages");
+  const existingPackages = existingSettings.packages ?? [];
+  return project.packages.filter(
+    (spec) =>
+      path.dirname(spec) === bundledDir &&
+      !offeredPackageNames.has(path.basename(spec)) &&
+      !existingPackages.includes(spec),
+  );
+}
+
+async function assertNoLinkConflicts(
+  root: string,
+  agentDir: string,
+  links: typeof PROFILE_LINKS,
+): Promise<void> {
+  for (const [sourceRelative, targetRelative] of links) {
+    const target = path.resolve(agentDir, targetRelative);
+    if ((await classifyLink(root, sourceRelative, target)) === "conflict") {
+      throw new Error(`${target} already exists; rerun with --backup to preserve and replace it`);
+    }
+  }
+}
+
+function piLauncherWarning(pi: ResolvedPiLauncher): string | undefined {
+  if (pi.launcher !== null && pi.version !== null && isSupportedPiVersion(pi.version))
+    return undefined;
+  return `No compatible Pi ${PI_SDK_REQUIREMENT} launcher: ${pi.launcher ?? "none found"} (${pi.version ?? "unavailable"}). Set --pi-launcher or CHOCO_PI_LAUNCHER.`;
+}
+
 export async function installProfile({
   root = SCRIPT_ROOT,
   agentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(homedir(), ".pi", "agent"),
@@ -84,25 +126,10 @@ export async function installProfile({
     defaultEnabledModels,
     offeredPackageNames,
   );
-  const bundledDir = path.join(root, "packages");
-  const addedPackages = project.packages.filter(
-    (spec) =>
-      path.dirname(spec) === bundledDir &&
-      !offeredPackageNames.has(path.basename(spec)) &&
-      !(existingSettings.packages ?? []).includes(spec),
-  );
+  const addedPackages = newlyOfferedPackages(root, project, existingSettings, offeredPackageNames);
   const links = [...PROFILE_LINKS];
-  if (!backup) {
-    for (const [sourceRelative, targetRelative] of links) {
-      const target = path.resolve(agentDir, targetRelative);
-      if ((await classifyLink(root, sourceRelative, target)) === "conflict") {
-        throw new Error(`${target} already exists; rerun with --backup to preserve and replace it`);
-      }
-    }
-  }
-  for (const [, targetRelative] of PROFILE_SEEDS) {
-    await validateSeedTarget(path.resolve(agentDir, targetRelative));
-  }
+  if (!backup) await assertNoLinkConflicts(root, agentDir, links);
+  const sectionSeeds = await prepareSectionSeeds(root);
 
   const results = [];
   for (const [sourceRelative, targetRelative] of links) {
@@ -110,26 +137,22 @@ export async function installProfile({
       await installLink(root, sourceRelative, path.resolve(agentDir, targetRelative), backup),
     );
   }
-  const seeds = [];
-  for (const [sourceRelative, targetRelative] of PROFILE_SEEDS) {
-    seeds.push(await installSeed(root, sourceRelative, path.resolve(agentDir, targetRelative)));
-  }
   const superseded = await supersededPackageNames(root, project);
   const foreignCheckouts = await confirmedForeignCheckouts(existingSettings, root);
-  await writeSettings(
-    settingsPath,
-    buildGlobalSettings(project, existingSettings, root, superseded, foreignCheckouts),
+  await writeOwnedSettings(agentDir, installerOwnedSettingKeys(project), (current) =>
+    buildGlobalSettings(project, current, root, superseded, foreignCheckouts),
   );
+  const warnings: string[] = [];
+  const seeds: InstallSeedResult[] = [];
+  for (const seed of sectionSeeds) {
+    seeds.push(await installSectionSeed(root, agentDir, seed, warnings));
+  }
   const pi = await resolvePiLauncher(piLauncher);
   const markerPath = await writeProfileMarker(agentDir, root, pi, DEFAULT_PROFILE_PACKAGE_NAMES);
-  const warnings: string[] = [];
   const migrations = [await migrateBackgroundCompactionSidecar(agentDir, warnings)];
   const removed = await removeRetiredProfileFiles(agentDir, warnings);
-  if (pi.launcher === null || pi.version === null || !isSupportedPiVersion(pi.version)) {
-    warnings.push(
-      `No compatible Pi ${PI_SDK_REQUIREMENT} launcher: ${pi.launcher ?? "none found"} (${pi.version ?? "unavailable"}). Set --pi-launcher or CHOCO_PI_LAUNCHER.`,
-    );
-  }
+  const launcherWarning = piLauncherWarning(pi);
+  if (launcherWarning !== undefined) warnings.push(launcherWarning);
   return {
     agentDir,
     settingsPath,

@@ -3,35 +3,15 @@ import {
   bool,
   int,
   lit,
-  map,
-  nul,
   nullable,
   num,
   obj,
   oneOf,
   opt,
-  recursive,
   str,
   union,
-  type Schema,
   type Static,
 } from "@earendil-works/pi-schema";
-import type { JsonValue as RuntimeJsonValue } from "../../profile/extensions/lib/runtime-values.ts";
-
-export const JsonSchema: Schema<RuntimeJsonValue> = recursive<RuntimeJsonValue>(
-  "JsonValue",
-  (self) =>
-    union([
-      nul(),
-      bool(),
-      num({ minimum: -Number.MAX_VALUE, maximum: Number.MAX_VALUE }),
-      str(),
-      arr(self),
-      map(self),
-    ]),
-);
-
-export type JsonValue = RuntimeJsonValue;
 
 export const CaptureRecordSchema = obj(
   {

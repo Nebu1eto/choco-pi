@@ -52,5 +52,9 @@ export function registerNativeFeatures(
       return;
     steerNativeResponse(currentOwner, event.text, observe);
   });
-  return { clearDeliveryStatus: (ctx: ExtensionContext) => widget.clear(ctx) };
+  return {
+    clearDeliveryStatus: (ctx: ExtensionContext) => {
+      widget.clear(ctx);
+    },
+  };
 }

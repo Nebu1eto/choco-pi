@@ -20,8 +20,8 @@ import {
 } from "../src/print-settle-wait.ts";
 import {
   isBoolean,
-  isJsonRecord,
   isNumber,
+  isRuntimeRecord,
   isString,
   runtimeTypeOf,
 } from "../src/runtime-values.ts";
@@ -38,7 +38,6 @@ import {
   errorMessage,
   finiteNum,
   isFiniteNumber,
-  isRecord,
   isStringArray,
   stringValue,
 } from "../src/value-guards.ts";
@@ -55,8 +54,12 @@ test("lifecycle owner invalidates leases synchronously and matches stale-context
   assert.equal(isStaleContextError(new Error(STALE_CONTEXT_ERROR_PREFIX)), true);
   assert.equal(isStaleContextError(new Error(`${STALE_CONTEXT_ERROR_PREFIX} Details.`)), true);
   assert.equal(isStaleContextError(new Error("Other error")), false);
-  assert.doesNotThrow(() => rethrowUnlessStaleContext(new Error(STALE_CONTEXT_ERROR_PREFIX)));
-  assert.throws(() => rethrowUnlessStaleContext(new Error("boom")), /boom/);
+  assert.doesNotThrow(() => {
+    rethrowUnlessStaleContext(new Error(STALE_CONTEXT_ERROR_PREFIX));
+  });
+  assert.throws(() => {
+    rethrowUnlessStaleContext(new Error("boom"));
+  }, /boom/);
 });
 
 test("stop-control reads globalThis registry statelessly and falls back to open epoch 0", () => {
@@ -88,8 +91,6 @@ test("value guards and runtime-values reject NaN/Infinity in finiteNum and class
   assert.equal(checkFinite(Number.POSITIVE_INFINITY), false);
   assert.equal(isFiniteNumber(1.5), true);
   assert.equal(isFiniteNumber(Number.NaN), false);
-  assert.equal(isRecord({ a: 1 }), true);
-  assert.equal(isRecord([]), false);
   assert.equal(isStringArray(["a", "b"]), true);
   assert.equal(isStringArray(["a", 1]), false);
   assert.equal(stringValue("hi"), "hi");
@@ -99,7 +100,8 @@ test("value guards and runtime-values reject NaN/Infinity in finiteNum and class
   assert.equal(isBoolean(false), true);
   assert.equal(isNumber(Number.NaN), true);
   assert.equal(isString("x"), true);
-  assert.equal(isJsonRecord({}), true);
+  assert.equal(isRuntimeRecord({}), true);
+  assert.equal(isRuntimeRecord([]), false);
   assert.equal(runtimeTypeOf(undefined), "undefined");
 });
 
@@ -156,7 +158,7 @@ function sharedCounterTableEntries(providerId: string): unknown[] {
 }
 
 test("compaction token counter slot removes one lease per idempotent disposer", () => {
-  const counter: CompactionTokenCounter = { countTokens: async () => ({ skipped: true }) };
+  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const first = registerCompactionTokenCounter("test-provider", counter);
   const second = registerCompactionTokenCounter("test-provider", counter);
   try {
@@ -172,7 +174,7 @@ test("compaction token counter slot removes one lease per idempotent disposer", 
 });
 
 test("compaction token counter slot rejects blank provider ids without touching the table", () => {
-  const counter: CompactionTokenCounter = { countTokens: async () => ({ skipped: true }) };
+  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const unregister = registerCompactionTokenCounter("test-intact", counter);
   try {
     for (const providerId of ["", "   "]) {

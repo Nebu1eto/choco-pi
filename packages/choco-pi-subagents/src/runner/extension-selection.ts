@@ -1,7 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { arr, compile, obj, str, unknown } from "@earendil-works/pi-schema";
 import { hostString } from "./result-collection.ts";
+
+const isExtensionPackageManifest = compile(
+  obj({ name: str(), pi: obj({ extensions: arr(unknown()) }, { open: true }) }, { open: true }),
+).check;
 
 export function extensionCanonicalName(extPath: string): string {
   const base = basename(extPath);
@@ -17,7 +22,7 @@ async function readExtensionPackageName(extPath: string): Promise<string | undef
   let dir = dirname(extPath);
   for (;;) {
     if (basename(dir) === "node_modules") return undefined;
-    let pkg: { name?: unknown; pi?: { extensions?: unknown } };
+    let pkg: unknown;
     try {
       pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf-8"));
     } catch {
@@ -26,11 +31,10 @@ async function readExtensionPackageName(extPath: string): Promise<string | undef
       dir = parent;
       continue;
     }
-    const packageName = hostString(pkg.name);
-    const entries = pkg.pi?.extensions;
+    if (!isExtensionPackageManifest(pkg)) return undefined;
+    const packageName = pkg.name;
+    const entries = pkg.pi.extensions;
     if (
-      packageName !== undefined &&
-      Array.isArray(entries) &&
       entries.some((candidate) => {
         const extensionEntry = hostString(candidate);
         return extensionEntry !== undefined && resolve(dir, extensionEntry) === entry;

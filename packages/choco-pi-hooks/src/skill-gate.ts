@@ -1,7 +1,7 @@
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { scratchDestinations } from "@choco-pi/shared/scratch-path";
-import { isString, type JsonRecord } from "@choco-pi/shared/runtime-values";
+import { isString, type RuntimeRecord } from "@choco-pi/shared/runtime-values";
 
 export interface LoadedSkill {
   readonly name: string;
@@ -10,7 +10,7 @@ export interface LoadedSkill {
 
 export interface SkillGateCall {
   readonly toolName: string;
-  readonly input: JsonRecord;
+  readonly input: RuntimeRecord;
   readonly cwd: string;
   readonly rootSession: boolean;
 }
@@ -31,16 +31,16 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function commandText(toolName: string, input: JsonRecord): string | undefined {
+function commandText(toolName: string, input: RuntimeRecord): string | undefined {
   const field = COMMAND_FIELDS.get(toolName);
   if (!field) return undefined;
   const value = input[field];
   return isString(value) ? value : undefined;
 }
 
-function readTexts(toolName: string, input: JsonRecord): string[] {
+function readTexts(toolName: string, input: RuntimeRecord): string[] {
   if (toolName === "read") {
-    const target = [input["path"], input["file_path"]].find(isString);
+    const target = [input.path, input.file_path].find(isString);
     return target ? [target] : [];
   }
   const command = commandText(toolName, input);
@@ -62,7 +62,7 @@ function isTemporary(target: string): boolean {
   return TEMPORARY_ROOTS.some((root) => target === root || target.startsWith(`${root}${path.sep}`));
 }
 
-function editsProjectFile(toolName: string, input: JsonRecord, cwd: string): boolean {
+function editsProjectFile(toolName: string, input: RuntimeRecord, cwd: string): boolean {
   return scratchDestinations(toolName, input).some(
     (destination) => !isTemporary(absolutePath(destination.path, cwd)),
   );

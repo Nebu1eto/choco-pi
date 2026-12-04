@@ -17,6 +17,7 @@ import {
   normalizeContext,
   type Credential,
   type Model,
+  type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
   rewriteCodexProviderRequest,
@@ -102,7 +103,7 @@ async function contextFor(
   });
   await loader.reload();
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify("openai", async () => credential);
+  await credentials.modify("openai", () => Promise.resolve(credential));
   const runtime = await ModelRuntime.create({
     credentials,
     modelsStore: new InMemoryModelsStore(),
@@ -123,7 +124,12 @@ async function contextFor(
     created.session.dispose();
     throw new Error("fixture did not capture an extension context");
   }
-  return { ctx, dispose: () => created.session.dispose() };
+  return {
+    ctx,
+    dispose: () => {
+      created.session.dispose();
+    },
+  };
 }
 
 function adapterState(fast: boolean): AdapterState {
@@ -188,12 +194,41 @@ test("subscription sign-in requests never carry service_tier or access_programs"
       );
       assert.equal(Object.hasOwn(rewritten, "service_tier"), false, `fast=${fast}`);
       assert.equal(Object.hasOwn(rewritten, "access_programs"), false, `fast=${fast}`);
-      assert.equal(rewritten["model"], "gpt-6.1-sol");
+      assert.equal(rewritten.model, "gpt-6.1-sol");
     }
   } finally {
     dispose();
   }
 });
+
+async function assertCodeModeRequestRewrite(
+  transcript: TranscriptContext,
+  provider: string,
+  supportsAdditionalTools: boolean,
+): Promise<void> {
+  const model: Model<"openai-responses"> = {
+    ...openaiModel,
+    provider,
+    compat: supportsAdditionalTools
+      ? { supportsAdditionalTools: true }
+      : { supportsLongCacheRetention: false },
+  };
+  const { ctx, dispose } = await contextFor(apiKeyCredential, model);
+  try {
+    const state = adapterState(false);
+    state.executionMode = "code";
+    state.config = { ...state.config, scope: { ...state.config.scope, allProviders: "on" } };
+    const body = buildRequestBody(model, transcript);
+    const expected = supportsAdditionalTools ? applyResponsesLiteRequest(body) : body;
+    assert.deepEqual(await rewriteCodexProviderRequest(body, ctx, state), expected);
+    assert.deepEqual(rewriteCodexPrewarmProviderRequest(body, ctx, state), expected);
+    if (supportsAdditionalTools) return;
+    assert.doesNotMatch(JSON.stringify(body.input), /additional_tools|tool_search_/);
+    assert.match(JSON.stringify(body.tools), /"name":"read"/);
+  } finally {
+    dispose();
+  }
+}
 
 test("Code Mode preserves plain Responses for models without additional-tools support", async () => {
   const transcript = normalizeContext({
@@ -216,29 +251,7 @@ test("Code Mode preserves plain Responses for models without additional-tools su
   });
   for (const provider of ["xai", "responses-proxy", "openai"]) {
     for (const supportsAdditionalTools of [false, true]) {
-      const model: Model<"openai-responses"> = {
-        ...openaiModel,
-        provider,
-        compat: supportsAdditionalTools
-          ? { supportsAdditionalTools: true }
-          : { supportsLongCacheRetention: false },
-      };
-      const { ctx, dispose } = await contextFor(apiKeyCredential, model);
-      try {
-        const state = adapterState(false);
-        state.executionMode = "code";
-        state.config = { ...state.config, scope: { ...state.config.scope, allProviders: "on" } };
-        const body = buildRequestBody(model, transcript);
-        const expected = supportsAdditionalTools ? applyResponsesLiteRequest(body) : body;
-        assert.deepEqual(await rewriteCodexProviderRequest(body, ctx, state), expected);
-        assert.deepEqual(rewriteCodexPrewarmProviderRequest(body, ctx, state), expected);
-        if (!supportsAdditionalTools) {
-          assert.doesNotMatch(JSON.stringify(body.input), /additional_tools|tool_search_/);
-          assert.match(JSON.stringify(body.tools), /"name":"read"/);
-        }
-      } finally {
-        dispose();
-      }
+      await assertCodeModeRequestRewrite(transcript, provider, supportsAdditionalTools);
     }
   }
 });
@@ -251,12 +264,13 @@ test("Code Mode proxy gates its final wire body and header on additional-tools s
     const fetch = t.mock.method(
       globalThis,
       "fetch",
-      async (_input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
-        assert.ok(isString(init?.body));
-        capturedBody = init.body;
-        capturedHeaders = new Headers(init?.headers);
-        throw new Error("Request captured without network access");
-      },
+      (_input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          assert.ok(isString(init?.body));
+          capturedBody = init.body;
+          capturedHeaders = new Headers(init.headers);
+          reject(new Error("Request captured without network access"));
+        }),
     );
     try {
       const model: Model<"openai-responses"> = {
@@ -293,7 +307,7 @@ test("API-key openai requests keep the authoritative Fast service tier", async (
     const rewritten = parsePayload(
       await rewriteCodexProviderRequest(structuredClone(requestPayload), ctx, adapterState(true)),
     );
-    assert.equal(rewritten["service_tier"], "priority");
+    assert.equal(rewritten.service_tier, "priority");
     assert.equal(Object.hasOwn(rewritten, "access_programs"), false);
   } finally {
     dispose();

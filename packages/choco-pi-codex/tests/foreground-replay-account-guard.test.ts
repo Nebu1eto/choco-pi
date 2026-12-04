@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -83,12 +84,14 @@ function nativeDetails(background: { readonly account?: string }): NativeCompact
 
 async function fixture(options: { readonly checkpointAccount?: string; readonly account: string }) {
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(model.provider, async () => ({
-    type: "oauth",
-    access: tokenFor(options.account),
-    refresh: "synthetic-unused-refresh",
-    expires: Date.now() + 3600000,
-  }));
+  await credentials.modify(model.provider, () =>
+    Promise.resolve({
+      type: "oauth",
+      access: tokenFor(options.account),
+      refresh: "synthetic-unused-refresh",
+      expires: Date.now() + 3600000,
+    }),
+  );
   const runtime = await ModelRuntime.create({
     credentials,
     refreshOnCreate: false,
@@ -134,7 +137,7 @@ async function fixture(options: { readonly checkpointAccount?: string; readonly 
   };
   const records: LaneRecord[] = [];
   const pi = {
-    appendEntry: <T>(_customType: string, data?: T) => {
+    appendEntry: (_customType: string, data?: BoundaryValue) => {
       if (isLaneRecord(data)) records.push(structuredClone(data));
     },
   };
@@ -174,7 +177,7 @@ test("background checkpoint, another account: request refused with the exits tex
   assert.ok(setup.notices.includes(OPAQUE_GUARD_NOTICE("codex", entryId)));
   const refusal = setup.records.find((record) => record.event === "refuse");
   assert.equal(refusal?.reason, "scope-mismatch");
-  assert.equal(refusal?.checkpointEntryId, entryId);
+  assert.equal(refusal.checkpointEntryId, entryId);
   const latest = resolveLatestNativeCompactionEntry(setup.manager.getBranch(), {
     provider: model.provider,
     api: model.api,
@@ -182,7 +185,7 @@ test("background checkpoint, another account: request refused with the exits tex
     accountScope: codexBackgroundAccountScope("account-b"),
   });
   assert.equal(latest.ok, false);
-  assert.equal(latest.ok ? undefined : latest.reason, "latest-native-compaction-mismatch");
+  assert.equal(latest.reason, "latest-native-compaction-mismatch");
 });
 
 test("foreground checkpoint without background scope keeps provider/api/baseUrl matching", async () => {

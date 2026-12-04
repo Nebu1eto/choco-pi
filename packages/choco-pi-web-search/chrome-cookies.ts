@@ -1,17 +1,11 @@
 import { execFile } from "node:child_process";
 import { pbkdf2Sync, createDecipheriv } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir, homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { isBrowserCookieAccessAllowed } from "./gemini-web-config.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
 
 export type CookieMap = Record<string, string>;
 
@@ -47,8 +41,7 @@ function isNumberValue(value: DatabaseValue | undefined): value is number {
 }
 
 function parseJson(text: string): JsonValue {
-  // SAFETY: JSON.parse accepts only JSON syntax, whose runtime values are exactly JsonValue.
-  return JSON.parse(text) as JsonValue;
+  return parseJsonValue(text);
 }
 
 function parseJsonRows(value: JsonValue): SqliteRow[] | null {
@@ -76,7 +69,10 @@ interface EmitWarningOptions {
 }
 
 type EmitWarningArgument = string | Function | EmitWarningOptions | undefined;
-type EmitWarningForwarder = (warning: string | Error, ...args: EmitWarningArgument[]) => void;
+
+interface WarningForwarder {
+  forward(warning: string | Error, ...args: EmitWarningArgument[]): void;
+}
 
 const MACOS_BROWSER_CONFIGS: BrowserConfig[] = [
   {
@@ -124,196 +120,344 @@ export function getLastBrowserCookieDiagnostic(): string | null {
   return lastCookieDiagnostic;
 }
 
-export async function getBrowserCookiesForHosts(options: {
+interface CookieLookupOptions {
   hosts: string[];
   profile?: string;
   requiredCookies?: string[];
   cookieNames?: Iterable<string>;
   requiredLabel?: string;
   requestUrl?: URL;
-}): Promise<BrowserCookieResult | null> {
+}
+
+interface CookieRequest {
+  platform: NodeJS.Platform;
+  home: string;
+  hosts: string[];
+  requestedProfile: string | undefined;
+  requiredCookies: string[] | undefined;
+  cookieNames: string[] | undefined;
+  requiredLabel: string | undefined;
+  requestUrl: URL | undefined;
+}
+
+type PreparedCookieLookup =
+  | { ok: true; request: CookieRequest; configs: BrowserConfig[] }
+  | { ok: false; diagnostic: string };
+
+interface CookieScan {
+  warnings: Set<string>;
+  sawCookieDatabase: boolean;
+  sawRequiredCookies: boolean;
+  sawAnyHostCookie: boolean;
+  backendFailure: SqliteFailure | undefined;
+  sawUnsafeProfilePath: boolean;
+  sawWindowsAppBoundCookie: boolean;
+}
+
+interface CookieDecryption {
+  platform: NodeJS.Platform;
+  key: Buffer;
+  stripHash: boolean;
+  requestUrl: URL | undefined;
+}
+
+interface DecodedCookies {
+  entries: BrowserCookieEntry[];
+  cookies: CookieMap;
+}
+
+const BROWSER_CONFIGS_BY_PLATFORM = new Map<NodeJS.Platform, BrowserConfig[]>([
+  ["darwin", MACOS_BROWSER_CONFIGS],
+  ["linux", LINUX_BROWSER_CONFIGS],
+  ["win32", WINDOWS_BROWSER_CONFIGS],
+]);
+
+export async function getBrowserCookiesForHosts(
+  options: CookieLookupOptions,
+): Promise<BrowserCookieResult | null> {
   lastCookieDiagnostic = null;
+  const prepared = prepareCookieLookup(options);
+  if (!prepared.ok) {
+    lastCookieDiagnostic = prepared.diagnostic;
+    return null;
+  }
+  const { request, configs } = prepared;
+  const scan = createCookieScan();
+  for (const config of configs) {
+    const result = await scanBrowserProfiles(request, config, scan);
+    if (result) return result;
+  }
+  lastCookieDiagnostic = describeCookieScanFailure(request, scan);
+  return null;
+}
+
+function prepareCookieLookup(options: CookieLookupOptions): PreparedCookieLookup {
   if (!isBrowserCookieAccessAllowed()) {
-    lastCookieDiagnostic =
-      "Browser cookie access is disabled; enable allowBrowserCookies to use browser cookies.";
-    return null;
+    return {
+      ok: false,
+      diagnostic:
+        "Browser cookie access is disabled; enable allowBrowserCookies to use browser cookies.",
+    };
   }
-
-  const currentPlatform = process.platform;
-  const configs =
-    currentPlatform === "darwin"
-      ? MACOS_BROWSER_CONFIGS
-      : currentPlatform === "linux"
-        ? LINUX_BROWSER_CONFIGS
-        : currentPlatform === "win32"
-          ? WINDOWS_BROWSER_CONFIGS
-          : [];
+  const platform = process.platform;
+  const configs = BROWSER_CONFIGS_BY_PLATFORM.get(platform) ?? [];
   if (configs.length === 0) {
-    lastCookieDiagnostic = "Chromium cookie extraction is unsupported on this platform.";
-    return null;
+    return { ok: false, diagnostic: "Chromium cookie extraction is unsupported on this platform." };
   }
-
-  const warningSet = new Set<string>();
-  const rawProfile =
-    Object.prototype.toString.call(options.profile) === "[object String]" &&
-    Object(options.profile) !== options.profile
-      ? String(options.profile).trim()
-      : "";
+  const rawProfile = isStringValue(options.profile) ? options.profile.trim() : "";
   const requestedProfile = normalizeProfileName(options.profile);
   if (rawProfile && !requestedProfile) {
-    lastCookieDiagnostic =
-      "Configured Chromium profile must be a profile directory name, not a path.";
-    return null;
+    return {
+      ok: false,
+      diagnostic: "Configured Chromium profile must be a profile directory name, not a path.",
+    };
   }
   const requiredCookies = normalizeCookieNames(options.requiredCookies);
   const cookieNames = normalizeCookieNames(
     options.cookieNames ? [...options.cookieNames] : undefined,
   );
   const hosts = normalizeHosts(options.hosts);
-  if (hosts.length === 0) {
-    lastCookieDiagnostic = "No valid cookie hosts were requested.";
-    return null;
-  }
-  const home = currentPlatform === "win32" ? process.env.USERPROFILE || homedir() : homedir();
-  let sawCookieDatabase = false;
-  let sawRequiredCookies = false;
-  let sawAnyHostCookie = false;
-  let sawBackendFailure: SqliteFailure | undefined;
-  let sawUnsafeProfilePath = false;
-  let sawWindowsAppBoundCookie = false;
+  if (hosts.length === 0) return { ok: false, diagnostic: "No valid cookie hosts were requested." };
+  const request: CookieRequest = {
+    platform,
+    home: cookieHomeDirectory(platform),
+    hosts,
+    requestedProfile,
+    requiredCookies,
+    cookieNames,
+    requiredLabel: options.requiredLabel,
+    requestUrl: options.requestUrl,
+  };
+  return { ok: true, request, configs };
+}
 
-  for (const config of configs) {
-    const profiles = requestedProfile ? [requestedProfile] : listBrowserProfiles(home, config);
-    for (const profile of profiles) {
-      const profilePath = resolveProfilePath(home, config, profile);
-      if (profilePath === "outside-root") {
-        sawUnsafeProfilePath = true;
-        continue;
-      }
-      if (!profilePath) continue;
-      const cookiesPath = cookieDatabasePath(profilePath, config);
-      if (!cookiesPath) continue;
-      sawCookieDatabase = true;
+function cookieHomeDirectory(platform: NodeJS.Platform): string {
+  const userProfile = process.env.USERPROFILE;
+  return platform === "win32" && userProfile ? userProfile : homedir();
+}
 
-      const tempDir = mkdtempSync(join(tmpdir(), "pi-chrome-cookies-"));
-      try {
-        const tempDb = join(tempDir, "Cookies");
-        copyFileSync(cookiesPath, tempDb);
-        copySidecar(cookiesPath, tempDb, "-wal");
-        copySidecar(cookiesPath, tempDb, "-shm");
+function createCookieScan(): CookieScan {
+  return {
+    warnings: new Set(),
+    sawCookieDatabase: false,
+    sawRequiredCookies: false,
+    sawAnyHostCookie: false,
+    backendFailure: undefined,
+    sawUnsafeProfilePath: false,
+    sawWindowsAppBoundCookie: false,
+  };
+}
 
-        if (requiredCookies?.length) {
-          const preflight = await hasCookieNames(tempDb, hosts, requiredCookies);
-          if (preflight.failure) sawBackendFailure = preflight.failure;
-          if (!preflight.present) continue;
-          sawRequiredCookies = true;
-        }
-
-        const key =
-          currentPlatform === "win32"
-            ? await readWindowsEncryptionKey(config, home)
-            : await readBrowserPassword(config, currentPlatform).then((password) =>
-                password
-                  ? pbkdf2Sync(
-                      password,
-                      "saltysalt",
-                      currentPlatform === "darwin" ? 1003 : 1,
-                      16,
-                      "sha1",
-                    )
-                  : null,
-              );
-        if (!key) {
-          warningSet.add(
-            currentPlatform === "win32"
-              ? `Could not read ${config.name} Windows cookie encryption key`
-              : `Could not read ${config.name} cookie encryption password`,
-          );
-          continue;
-        }
-        const metaVersion = await readMetaVersion(tempDb);
-        if (metaVersion.failure) sawBackendFailure = metaVersion.failure;
-        if (metaVersion.value === null) continue;
-        const rowsResult = await queryCookieRows(
-          tempDb,
-          hosts,
-          cookieNames ?? null,
-          Boolean(options.requestUrl),
-        );
-        if (rowsResult.status === "failure") {
-          sawBackendFailure = rowsResult.failure;
-          continue;
-        }
-
-        const entries: BrowserCookieEntry[] = [];
-        const cookies: CookieMap = {};
-        for (const row of rowsResult.rows) {
-          const name = isStringValue(row.name) ? row.name : "";
-          if (!name) continue;
-          let value = isStringValue(row.value) && row.value.length > 0 ? row.value : null;
-          if (
-            !value &&
-            isStringValue(row.encrypted_value_hex) &&
-            /^[0-9a-f]*$/i.test(row.encrypted_value_hex)
-          ) {
-            const encrypted = Buffer.from(row.encrypted_value_hex, "hex");
-            if (currentPlatform === "win32" && encrypted.subarray(0, 3).toString("utf8") === "v20")
-              sawWindowsAppBoundCookie = true;
-            value =
-              currentPlatform === "win32"
-                ? decryptWindowsCookieValue(encrypted, key, metaVersion.value >= 24)
-                : decryptCookieValue(encrypted, key, metaVersion.value >= 24);
-          }
-          if (!value) continue;
-          const path = isStringValue(row.path) && row.path.startsWith("/") ? row.path : "/";
-          if (options.requestUrl && !pathMatches(options.requestUrl.pathname || "/", path))
-            continue;
-          entries.push({ name, value, path });
-          if (!cookies[name]) cookies[name] = value;
-        }
-
-        if (entries.length > 0) sawAnyHostCookie = true;
-        if (requiredCookies?.length && !requiredCookies.every((name) => Boolean(cookies[name])))
-          continue;
-        if (entries.length === 0) continue;
-        const result: BrowserCookieResult = {
-          cookies,
-          warnings: [...warningSet],
-        };
-        if (options.requestUrl) result.cookieHeader = buildCookieHeader(entries);
-        return result;
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
-    }
-  }
-
-  if (sawBackendFailure === "unavailable") {
-    lastCookieDiagnostic =
-      "SQLite backend unavailable: install sqlite3 or use a runtime with SQLite support.";
-  } else if (sawBackendFailure === "query") {
-    lastCookieDiagnostic = "SQLite query failed while reading the copied Chromium cookie database.";
-  } else if (sawUnsafeProfilePath) {
-    lastCookieDiagnostic =
-      "Configured Chromium profile must resolve inside the browser profile root.";
-  } else if (!sawCookieDatabase) {
-    lastCookieDiagnostic = requestedProfile
-      ? `Chromium profile '${requestedProfile}' does not contain a cookie database.`
-      : "No detected Chromium profile contains a cookie database.";
-  } else if (requiredCookies?.length && !sawRequiredCookies) {
-    lastCookieDiagnostic = `No detected Chromium profile contains the required ${options.requiredLabel ?? "browser"} cookies.`;
-  } else if (sawWindowsAppBoundCookie) {
-    lastCookieDiagnostic = "Windows Chromium v20 app-bound cookies are not supported.";
-  } else if (!sawAnyHostCookie) {
-    lastCookieDiagnostic = options.requestUrl
-      ? "No detected Chromium profile contains cookies for the requested URL."
-      : "No detected Chromium profile contains cookies for the requested host.";
-  } else if (warningSet.size > 0) {
-    lastCookieDiagnostic = [...warningSet][0];
-  } else {
-    lastCookieDiagnostic = "Required browser cookies were not available or could not be decrypted.";
+async function scanBrowserProfiles(
+  request: CookieRequest,
+  config: BrowserConfig,
+  scan: CookieScan,
+): Promise<BrowserCookieResult | null> {
+  const profiles = request.requestedProfile
+    ? [request.requestedProfile]
+    : listBrowserProfiles(request.home, config);
+  for (const profile of profiles) {
+    const cookiesPath = locateCookieDatabase(request, config, profile, scan);
+    if (!cookiesPath) continue;
+    const result = await readProfileCookies(request, config, cookiesPath, scan);
+    if (result) return result;
   }
   return null;
+}
+
+function locateCookieDatabase(
+  request: CookieRequest,
+  config: BrowserConfig,
+  profile: string,
+  scan: CookieScan,
+): string | null {
+  const profilePath = resolveProfilePath(request.home, config, profile);
+  if (profilePath === "outside-root") {
+    scan.sawUnsafeProfilePath = true;
+    return null;
+  }
+  if (!profilePath) return null;
+  const cookiesPath = cookieDatabasePath(profilePath, config);
+  if (!cookiesPath) return null;
+  scan.sawCookieDatabase = true;
+  return cookiesPath;
+}
+
+async function readProfileCookies(
+  request: CookieRequest,
+  config: BrowserConfig,
+  cookiesPath: string,
+  scan: CookieScan,
+): Promise<BrowserCookieResult | null> {
+  const tempDir = await mkdtemp(join(tmpdir(), "pi-chrome-cookies-"));
+  try {
+    const tempDb = join(tempDir, "Cookies");
+    await copyFile(cookiesPath, tempDb);
+    await copySidecar(cookiesPath, tempDb, "-wal");
+    await copySidecar(cookiesPath, tempDb, "-shm");
+    return await readCopiedCookieDatabase(request, config, tempDb, scan);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function readCopiedCookieDatabase(
+  request: CookieRequest,
+  config: BrowserConfig,
+  tempDb: string,
+  scan: CookieScan,
+): Promise<BrowserCookieResult | null> {
+  if (!(await hasRequiredCookies(request, tempDb, scan))) return null;
+  const key = await readCookieEncryptionKey(request, config);
+  if (!key) {
+    scan.warnings.add(missingEncryptionKeyWarning(request.platform, config));
+    return null;
+  }
+  const metaVersion = await readMetaVersion(tempDb);
+  if (metaVersion.failure) scan.backendFailure = metaVersion.failure;
+  if (metaVersion.value === null) return null;
+  const rowsResult = await queryCookieRows(
+    tempDb,
+    request.hosts,
+    request.cookieNames ?? null,
+    Boolean(request.requestUrl),
+  );
+  if (rowsResult.status === "failure") {
+    scan.backendFailure = rowsResult.failure;
+    return null;
+  }
+  const decryption: CookieDecryption = {
+    platform: request.platform,
+    key,
+    stripHash: metaVersion.value >= 24,
+    requestUrl: request.requestUrl,
+  };
+  return buildCookieResult(request, decodeCookieRows(rowsResult.rows, decryption, scan), scan);
+}
+
+async function hasRequiredCookies(
+  request: CookieRequest,
+  tempDb: string,
+  scan: CookieScan,
+): Promise<boolean> {
+  if (!request.requiredCookies?.length) return true;
+  const preflight = await hasCookieNames(tempDb, request.hosts, request.requiredCookies);
+  if (preflight.failure) scan.backendFailure = preflight.failure;
+  if (!preflight.present) return false;
+  scan.sawRequiredCookies = true;
+  return true;
+}
+
+async function readCookieEncryptionKey(
+  request: CookieRequest,
+  config: BrowserConfig,
+): Promise<Buffer | null> {
+  if (request.platform === "win32") return readWindowsEncryptionKey(config, request.home);
+  const password = await readBrowserPassword(config, request.platform);
+  if (!password) return null;
+  const iterations = request.platform === "darwin" ? 1003 : 1;
+  return pbkdf2Sync(password, "saltysalt", iterations, 16, "sha1");
+}
+
+function missingEncryptionKeyWarning(platform: NodeJS.Platform, config: BrowserConfig): string {
+  return platform === "win32"
+    ? `Could not read ${config.name} Windows cookie encryption key`
+    : `Could not read ${config.name} cookie encryption password`;
+}
+
+function decodeCookieRows(
+  rows: SqliteRow[],
+  decryption: CookieDecryption,
+  scan: CookieScan,
+): DecodedCookies {
+  const entries: BrowserCookieEntry[] = [];
+  const cookies: CookieMap = {};
+  for (const row of rows) {
+    const entry = decodeCookieRow(row, decryption, scan);
+    if (!entry) continue;
+    entries.push(entry);
+    if (!cookies[entry.name]) cookies[entry.name] = entry.value;
+  }
+  return { entries, cookies };
+}
+
+function decodeCookieRow(
+  row: SqliteRow,
+  decryption: CookieDecryption,
+  scan: CookieScan,
+): BrowserCookieEntry | null {
+  const name = isStringValue(row.name) ? row.name : "";
+  if (!name) return null;
+  const value = plainCookieValue(row) ?? decryptCookieRow(row, decryption, scan);
+  if (!value) return null;
+  const path = isStringValue(row.path) && row.path.startsWith("/") ? row.path : "/";
+  const { requestUrl } = decryption;
+  if (requestUrl && !pathMatches(requestUrl.pathname || "/", path)) return null;
+  return { name, value, path };
+}
+
+function plainCookieValue(row: SqliteRow): string | null {
+  return isStringValue(row.value) && row.value.length > 0 ? row.value : null;
+}
+
+function decryptCookieRow(
+  row: SqliteRow,
+  decryption: CookieDecryption,
+  scan: CookieScan,
+): string | null {
+  const encryptedHex = row.encrypted_value_hex;
+  if (!isStringValue(encryptedHex) || !/^[0-9a-f]*$/i.test(encryptedHex)) return null;
+  const encrypted = Buffer.from(encryptedHex, "hex");
+  const { key, stripHash } = decryption;
+  if (decryption.platform !== "win32") return decryptCookieValue(encrypted, key, stripHash);
+  if (encrypted.subarray(0, 3).toString("utf8") === "v20") scan.sawWindowsAppBoundCookie = true;
+  return decryptWindowsCookieValue(encrypted, key, stripHash);
+}
+
+function buildCookieResult(
+  request: CookieRequest,
+  { entries, cookies }: DecodedCookies,
+  scan: CookieScan,
+): BrowserCookieResult | null {
+  if (entries.length > 0) scan.sawAnyHostCookie = true;
+  const requiredCookies = request.requiredCookies;
+  if (requiredCookies?.length && !requiredCookies.every((name) => Boolean(cookies[name]))) {
+    return null;
+  }
+  if (entries.length === 0) return null;
+  const result: BrowserCookieResult = { cookies, warnings: [...scan.warnings] };
+  if (request.requestUrl) result.cookieHeader = buildCookieHeader(entries);
+  return result;
+}
+
+function describeCookieScanFailure(request: CookieRequest, scan: CookieScan): string {
+  if (scan.backendFailure === "unavailable") {
+    return "SQLite backend unavailable: install sqlite3 or use a runtime with SQLite support.";
+  }
+  if (scan.backendFailure === "query") {
+    return "SQLite query failed while reading the copied Chromium cookie database.";
+  }
+  if (scan.sawUnsafeProfilePath) {
+    return "Configured Chromium profile must resolve inside the browser profile root.";
+  }
+  if (!scan.sawCookieDatabase) {
+    return request.requestedProfile
+      ? `Chromium profile '${request.requestedProfile}' does not contain a cookie database.`
+      : "No detected Chromium profile contains a cookie database.";
+  }
+  if (request.requiredCookies?.length && !scan.sawRequiredCookies) {
+    return `No detected Chromium profile contains the required ${request.requiredLabel ?? "browser"} cookies.`;
+  }
+  if (scan.sawWindowsAppBoundCookie) {
+    return "Windows Chromium v20 app-bound cookies are not supported.";
+  }
+  if (!scan.sawAnyHostCookie) {
+    return request.requestUrl
+      ? "No detected Chromium profile contains cookies for the requested URL."
+      : "No detected Chromium profile contains cookies for the requested host.";
+  }
+  const [firstWarning] = scan.warnings;
+  return firstWarning ?? "Required browser cookies were not available or could not be decrypted.";
 }
 
 function normalizeProfileName(value: string | undefined): string | undefined {
@@ -336,11 +480,7 @@ function normalizeProfileName(value: string | undefined): string | undefined {
   return normalized;
 }
 
-function resolveProfilePath(
-  home: string,
-  config: BrowserConfig,
-  profile: string,
-): string | "outside-root" | null {
+function resolveProfilePath(home: string, config: BrowserConfig, profile: string): string | null {
   const basePath = browserBasePath(home, config);
   const profilePath = join(basePath, profile);
   if (!cookieDatabasePath(profilePath, config)) return null;
@@ -364,8 +504,14 @@ function cookieDatabasePath(profilePath: string, config: BrowserConfig): string 
 
 function browserBasePath(home: string, config: BrowserConfig): string {
   return config.usesLocalAppData
-    ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), config.baseDir)
+    ? join(localAppDataPath(home), config.baseDir)
     : join(home, config.baseDir);
+}
+
+function localAppDataPath(home: string): string {
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) return localAppData;
+  return join(home, "AppData", "Local");
 }
 
 function normalizeCookieNames(names: string[] | undefined): string[] | undefined {
@@ -373,7 +519,7 @@ function normalizeCookieNames(names: string[] | undefined): string[] | undefined
   const normalized = names
     .flatMap((name) =>
       Object.prototype.toString.call(name) === "[object String]" && Object(name) !== name
-        ? [String(name).trim()]
+        ? [name.trim()]
         : [],
     )
     .filter(Boolean);
@@ -474,6 +620,25 @@ function removePkcs7Padding(buf: Buffer): Buffer {
   return !padding || padding > 16 ? buf : buf.subarray(0, buf.length - padding);
 }
 
+interface PasswordLookup {
+  password: string | null;
+  cacheable: boolean;
+}
+
+function readUncachedBrowserPassword(
+  config: BrowserConfig,
+  currentPlatform: typeof process.platform,
+): Promise<PasswordLookup> {
+  if (currentPlatform === "linux") return readLinuxPassword(config.secretToolApp);
+  if (currentPlatform !== "darwin" || !config.keychainAccount || !config.keychainService) {
+    return Promise.resolve({ password: null, cacheable: false });
+  }
+  return readKeychainPassword(config.keychainAccount, config.keychainService).then((password) => ({
+    password,
+    cacheable: Boolean(password),
+  }));
+}
+
 function readBrowserPassword(
   config: BrowserConfig,
   currentPlatform: typeof process.platform,
@@ -481,25 +646,14 @@ function readBrowserPassword(
   const cacheKey = `${currentPlatform}:${config.name}`;
   const cached = browserPasswordCache.get(cacheKey);
   if (cached) return cached;
-  const passwordResult =
-    currentPlatform === "darwin"
-      ? config.keychainAccount && config.keychainService
-        ? readKeychainPassword(config.keychainAccount, config.keychainService).then((password) => ({
-            password,
-            cacheable: Boolean(password),
-          }))
-        : Promise.resolve({ password: null, cacheable: false })
-      : currentPlatform === "linux"
-        ? readLinuxPassword(config.secretToolApp)
-        : Promise.resolve({ password: null, cacheable: false });
-  const passwordPromise = passwordResult.then(
+  const passwordPromise = readUncachedBrowserPassword(config, currentPlatform).then(
     ({ password, cacheable }) => {
       if (!cacheable) browserPasswordCache.delete(cacheKey);
       return password;
     },
-    (error) => {
+    (cause: unknown) => {
       browserPasswordCache.delete(cacheKey);
-      throw error;
+      throw cause;
     },
   );
   browserPasswordCache.set(cacheKey, passwordPromise);
@@ -596,15 +750,14 @@ async function importSqlite(): Promise<typeof import("node:sqlite") | null> {
   if (sqliteImportAttempted) return sqliteModule;
   sqliteImportAttempted = true;
   const orig = process.emitWarning.bind(process);
-  // SAFETY: EmitWarningForwarder lists every positional argument accepted by Node's emitWarning overloads.
-  const forwardWarning = orig as EmitWarningForwarder;
+  const original: WarningForwarder = { forward: orig };
   const emitWarning = (warning: string | Error, ...args: EmitWarningArgument[]): void => {
     const msg = warning instanceof Error ? warning.message : warning;
     if (msg.includes("SQLite is an experimental feature")) return;
-    forwardWarning(warning, ...args);
+    original.forward(warning, ...args);
   };
   // SAFETY: emitWarning accepts every documented emitWarning overload and preserves its arguments unchanged.
-  process.emitWarning = emitWarning as typeof process.emitWarning;
+  process.emitWarning = emitWarning;
   try {
     sqliteModule = await import("node:sqlite");
   } catch {
@@ -628,7 +781,7 @@ async function runSqliteQuery(dbPath: string, sql: string): Promise<QueryResult>
       try {
         const rows = db.prepare(sql).all();
         // SAFETY: node:sqlite returns row objects whose values are SQLite scalar values.
-        return { status: "success", rows: rows as SqliteRow[] };
+        return { status: "success", rows: rows };
       } finally {
         db.close();
       }
@@ -810,10 +963,8 @@ function domainCookieHosts(host: string): string[] {
   return [...candidates];
 }
 
-function copySidecar(srcDb: string, targetDb: string, suffix: string): void {
-  const sidecar = `${srcDb}${suffix}`;
-  if (!existsSync(sidecar)) return;
+async function copySidecar(srcDb: string, targetDb: string, suffix: string): Promise<void> {
   try {
-    copyFileSync(sidecar, `${targetDb}${suffix}`);
+    await copyFile(`${srcDb}${suffix}`, `${targetDb}${suffix}`);
   } catch {}
 }

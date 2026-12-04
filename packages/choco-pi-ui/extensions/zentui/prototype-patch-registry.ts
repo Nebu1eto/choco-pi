@@ -38,6 +38,15 @@ type PatchRegistry = Map<PrototypePatchAdapter, PatchRecord>;
 
 type PatchTarget = BoundaryPropertyMap;
 
+function isPatchTarget(value: BoundaryValue): value is PatchTarget {
+  return value !== null && Object(value) === value;
+}
+
+function patchTargetOf(value: BoundaryValue, method: string): PatchTarget {
+  if (!isPatchTarget(value)) throw new TypeError(`Cannot patch ${method}: target is not an object`);
+  return value;
+}
+
 function existingRegistry(target: PatchTarget): PatchRegistry | undefined {
   const existing = target[ZENTUI_PROTOTYPE_PATCH_REGISTRY];
   // SAFETY: the preceding runtime guard validates the members used through this structural view.
@@ -112,12 +121,11 @@ export function installPrototypePatch(
   adapter: PrototypePatchAdapter,
   behavior: PatchBehavior,
 ): () => void {
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  const target = targetValue as PatchTarget;
+  const target = patchTargetOf(targetValue, method);
   const registry = registryFor(target);
   let record = registry.get(adapter);
 
-  if (!(record && record.method === method && target[method] === record.wrapper)) {
+  if (!(record?.method === method && target[method] === record.wrapper)) {
     const displacedRecord = record;
     const predecessorDescriptor = Object.getOwnPropertyDescriptor(target, method);
     const predecessor = target[method];
@@ -128,7 +136,7 @@ export function installPrototypePatch(
     const nextRecord: PatchRecord = {
       method,
       // SAFETY: the preceding runtime guard validates the members used through this structural view.
-      predecessor: predecessor as PrototypeMethod,
+      predecessor: predecessor,
       predecessorDescriptor,
       wrapper: () => undefined,
     };
@@ -163,8 +171,7 @@ export function removePrototypePatch(
   method: "render" | "invalidate",
   adapter: PrototypePatchAdapter,
 ): void {
-  // SAFETY: the preceding runtime guard validates the members used through this structural view.
-  const target = targetValue as PatchTarget;
+  const target = patchTargetOf(targetValue, method);
   const registry = existingRegistry(target);
   const record = registry?.get(adapter);
   if (!registry || !record || record.method !== method) return;

@@ -1,6 +1,7 @@
 import type { BoundaryValue } from "../boundary.ts";
 import { isObjectValue, isStringValue } from "../boundary.ts";
 import { type Component, Container, Spacer, Text } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
   expandHint,
   imagesByMimeType,
@@ -31,7 +32,7 @@ interface CodeModeResultDetails {
 export function renderTrackedCodeModeResult(
   result: { content: RenderedToolContent[]; details?: unknown },
   options: { expanded: boolean; isPartial: boolean },
-  theme: CodeModeRenderTheme,
+  theme: Theme,
   context: CodeModeRenderContext | undefined,
   tracker: CodeModeRenderTracker,
   tools: CodeModeToolDefinition[] = [],
@@ -43,78 +44,130 @@ export function renderTrackedCodeModeResult(
   return renderCodeModeResult(result, options, theme, context, tools);
 }
 
+type RenderedImageContent = RenderedToolContent & { data: string; mimeType: string };
+
+function visibleResultContent(
+  content: RenderedToolContent[],
+  details: CodeModeResultDetails,
+  notebookMemoryText: string | undefined,
+): RenderedToolContent[] {
+  const afterSummary =
+    details.notification || details.status === undefined ? content : content.slice(1);
+  const first = afterSummary[0];
+  const startsWithMemory =
+    Boolean(notebookMemoryText) && first?.type === "text" && first.text === notebookMemoryText;
+  return startsWithMemory ? afterSummary.slice(1) : afterSummary;
+}
+
+function isScriptErrorRenderedByTrace(details: CodeModeResultDetails): boolean {
+  if (!details.scriptError) return false;
+  return (
+    details.traces?.some(
+      (trace) => trace.status === "error" && trace.error === details.scriptError,
+    ) ?? false
+  );
+}
+
+function resultTone(
+  context: CodeModeRenderContext | undefined,
+  details: CodeModeResultDetails,
+): "error" | "accent" | "toolOutput" {
+  if (context?.isError) return "error";
+  return details.status === "yielded" ? "accent" : "toolOutput";
+}
+
+function isRenderedImage(item: RenderedToolContent): item is RenderedImageContent {
+  return item.type === "image" && isStringValue(item.data) && isStringValue(item.mimeType);
+}
+
+function renderResultOutput(
+  renderedText: string,
+  outputText: string,
+  imageCount: number,
+  expanded: boolean,
+  theme: Theme,
+) {
+  if (expanded)
+    return { output: renderTextAndImages(renderedText, [], theme), hideCollapsedOutput: false };
+  const hideCollapsedOutput = Boolean(renderedText || imageCount > 0);
+  const output = hideCollapsedOutput
+    ? renderHiddenOutputSummary(outputText, imageCount, theme)
+    : new Container();
+  return { output, hideCollapsedOutput };
+}
+
+function notebookMemoryTone(memory: NotebookMemoryUsage): "error" | "accent" | "muted" {
+  const ratio = memory.heapLimitBytes > 0 ? memory.heapUsedBytes / memory.heapLimitBytes : 0;
+  if (ratio >= 0.9) return "error";
+  return ratio >= 0.8 ? "accent" : "muted";
+}
+
+function withNotebookMemory(
+  body: Component,
+  memory: NotebookMemoryUsage,
+  memoryText: string,
+  showBody: boolean,
+  theme: Theme,
+): Component {
+  const container = new Container();
+  container.addChild(new Text(theme.fg(notebookMemoryTone(memory), memoryText), 0, 0));
+  if (showBody) {
+    container.addChild(new Spacer(1));
+    container.addChild(body);
+  }
+  return container;
+}
+
+function hasResultBody(
+  details: CodeModeResultDetails,
+  renderedText: string,
+  imageCount: number,
+): boolean {
+  if (details.traces?.length || details.droppedTraceCount) return true;
+  return Boolean(renderedText) || imageCount > 0;
+}
+
 function renderCodeModeResult(
   result: { content: RenderedToolContent[]; details?: unknown },
   options: { expanded: boolean; isPartial: boolean },
-  theme: CodeModeRenderTheme,
+  theme: Theme,
   context: CodeModeRenderContext | undefined,
   tools: CodeModeToolDefinition[],
 ): Component {
   const details = asDetails(result.details);
-  const content =
-    details.notification || details.status === undefined ? result.content : result.content.slice(1);
   const notebookMemoryText = details.notebookMemory
     ? formatNotebookMemory(details.notebookMemory)
     : undefined;
-  const renderedContent =
-    notebookMemoryText && content[0]?.type === "text" && content[0].text === notebookMemoryText
-      ? content.slice(1)
-      : content;
+  const renderedContent = visibleResultContent(result.content, details, notebookMemoryText);
   const text = renderedContent
     .filter((item) => item.type === "text" && isStringValue(item.text))
     .map((item) => item.text)
     .join("\n");
-  const scriptErrorRenderedByTrace = Boolean(
-    details.scriptError &&
-    details.traces?.some(
-      (trace) => trace.status === "error" && trace.error === details.scriptError,
-    ),
-  );
-  const status = scriptErrorRenderedByTrace ? "" : statusText(details);
+  const status = isScriptErrorRenderedByTrace(details) ? "" : statusText(details);
   const outputText = [text, status].filter(Boolean).join("\n");
-  const tone = context?.isError ? "error" : details.status === "yielded" ? "accent" : "toolOutput";
-  const renderedText = outputText ? theme.fg(tone, outputText) : "";
-  const images = renderedContent.filter(
-    (item): item is RenderedToolContent & { data: string; mimeType: string } =>
-      item.type === "image" && isStringValue(item.data) && isStringValue(item.mimeType),
+  const renderedText = outputText ? theme.fg(resultTone(context, details), outputText) : "";
+  const images = renderedContent.filter(isRenderedImage);
+  const { output, hideCollapsedOutput } = renderResultOutput(
+    renderedText,
+    outputText,
+    images.length,
+    options.expanded,
+    theme,
   );
-  const emittedImages = imagesByMimeType(images);
-  const showOutput = options.expanded;
-  const hideCollapsedOutput = !showOutput && Boolean(renderedText || images.length > 0);
-  const output = showOutput
-    ? renderTextAndImages(renderedText, [], theme)
-    : hideCollapsedOutput
-      ? renderHiddenOutputSummary(outputText, images.length, theme)
-      : new Container();
   const body = renderTraceAndOutput(
     details.traces ?? [],
     details.droppedTraceCount ?? 0,
     tools,
     output,
-    hideCollapsedOutput || (showOutput && Boolean(renderedText)),
+    hideCollapsedOutput || (options.expanded && Boolean(renderedText)),
     options,
     theme,
     context,
-    emittedImages,
+    imagesByMimeType(images),
   );
   if (!details.notebookMemory || !notebookMemoryText) return body;
-  const container = new Container();
-  const ratio =
-    details.notebookMemory.heapLimitBytes > 0
-      ? details.notebookMemory.heapUsedBytes / details.notebookMemory.heapLimitBytes
-      : 0;
-  container.addChild(
-    new Text(
-      theme.fg(ratio >= 0.9 ? "error" : ratio >= 0.8 ? "accent" : "muted", notebookMemoryText),
-      0,
-      0,
-    ),
-  );
-  if (details.traces?.length || details.droppedTraceCount || renderedText || images.length) {
-    container.addChild(new Spacer(1));
-    container.addChild(body);
-  }
-  return container;
+  const showBody = hasResultBody(details, renderedText, images.length);
+  return withNotebookMemory(body, details.notebookMemory, notebookMemoryText, showBody, theme);
 }
 
 function renderHiddenOutputSummary(
@@ -136,7 +189,7 @@ function renderHiddenOutputSummary(
 
 function asDetails(value: BoundaryValue): CodeModeResultDetails {
   // SAFETY: Registered code-mode tools are the sole producers of these details and construct CodeModeResultDetails; the object check rejects absent foreign details.
-  return value && isObjectValue(value) ? (value as CodeModeResultDetails) : {};
+  return value && isObjectValue(value) ? value : {};
 }
 
 function statusText(details: CodeModeResultDetails): string {

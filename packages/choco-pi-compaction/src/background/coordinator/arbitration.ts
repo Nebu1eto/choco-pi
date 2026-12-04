@@ -22,7 +22,7 @@ function committedEntryMatches(
   const entry = state.deps.port
     .getBranch()
     .find((item) => item.id === committed.id && item.type === "compaction");
-  const details = entry && entry.type === "compaction" ? entry.details : undefined;
+  const details = entry?.type === "compaction" ? entry.details : undefined;
   return (
     isAdoptionIdentity(details) &&
     details.candidateId === candidateId &&
@@ -72,7 +72,7 @@ async function installCommitted(
 
 async function observeCommit(state: CoordinatorState, draftFinished: boolean): Promise<void> {
   const current = state.candidate;
-  if (!current || current.machine.state !== "adopting" || !ownerCurrent(state)) return;
+  if (current?.machine.state !== "adopting" || !ownerCurrent(state)) return;
   const fingerprint = current.snapshot?.prefixFingerprint;
   if (!fingerprint) return;
   const committed = findCommit(state, current.id, fingerprint);
@@ -192,15 +192,30 @@ function firstOf(
     };
     for (const signal of signals) {
       if (signal === undefined) continue;
-      if (signal.aborted) return finishWith(false);
-      const onAbort = (): void => finishWith(false);
+      if (signal.aborted) {
+        finishWith(false);
+        return;
+      }
+      const onAbort = (): void => {
+        finishWith(false);
+      };
       signal.addEventListener("abort", onAbort, { once: true });
-      cleanups.push(() => signal.removeEventListener("abort", onAbort));
+      cleanups.push(() => {
+        signal.removeEventListener("abort", onAbort);
+      });
     }
-    cleanups.push(state.clock.setTimer(() => finishWith(false), state.settings.timeoutMs));
+    cleanups.push(
+      state.clock.setTimer(() => {
+        finishWith(false);
+      }, state.settings.timeoutMs),
+    );
     work.then(
-      (result) => finishWith(result.ok),
-      () => finishWith(false),
+      (result) => {
+        finishWith(result.ok);
+      },
+      () => {
+        finishWith(false);
+      },
     );
   });
 }

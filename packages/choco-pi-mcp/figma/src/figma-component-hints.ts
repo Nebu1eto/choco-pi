@@ -7,7 +7,7 @@ import {
 } from "./figma-implementation.ts";
 import type { FigmaImplementationContext, FigmaNodeSummary } from "./figma-summarizer.ts";
 import type { CodeConnectScanResult } from "./code-connect.ts";
-import { asFigmaRecord, type FigmaRecord } from "./figma-values.ts";
+import { asFigmaRecord, isStringValue, type FigmaRecord, type FigmaValue } from "./figma-values.ts";
 
 export interface FigmaComponentHintOptions {
   framework?: FigmaFramework;
@@ -29,6 +29,10 @@ export interface FigmaComponentImplementationHints extends FigmaRecord {
   metadata: { truncated: boolean; truncatedReasons: string[]; nextSteps: string[] };
 }
 
+function stringListOf(value: FigmaValue): string[] | undefined {
+  return Array.isArray(value) && value.every(isStringValue) ? value : undefined;
+}
+
 export function buildComponentImplementationHints(
   summary: FigmaNodeSummary,
   implementationContext: FigmaImplementationContext,
@@ -43,8 +47,7 @@ export function buildComponentImplementationHints(
     styling: options.styling,
     includeCodeSnippets: options.includeSnippet,
   });
-  // SAFETY: buildFrameworkHints constructs fileHints exclusively from string template literals.
-  const suggestedFiles = frameworkHints?.fileHints as string[] | undefined;
+  const suggestedFiles = stringListOf(frameworkHints?.fileHints);
   const resolvedTokens = implementationContext.designTokens?.resolved;
   const nextSteps = [
     "Use these hints as starter guidance; map to existing app components and design tokens before coding.",
@@ -102,6 +105,6 @@ function collectVariants(summary: FigmaNodeSummary): FigmaRecord[] {
 
 function hasRole(summary: FigmaNodeSummary, role: string): boolean {
   return flatten(summary).some(
-    (node) => node.roleGuess === role || String(node.name).toLowerCase().includes(role),
+    (node) => node.roleGuess === role || node.name.toLowerCase().includes(role),
   );
 }

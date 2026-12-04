@@ -254,7 +254,7 @@ export function extractRequestedRestoreKey(
   sessionName: string,
   envValue: string | undefined,
 ): string | null {
-  let restoreKey = envValue || null;
+  let restoreKey = envValue === undefined || envValue === "" ? null : envValue;
   let seenCommand = false;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index];

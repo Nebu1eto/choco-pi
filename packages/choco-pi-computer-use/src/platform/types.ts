@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { JsonObject, JsonValue } from "../json.ts";
+import type { JsonObject } from "../json.ts";
 import type { LookResponse } from "../outline.ts";
 import type { PermissionStatus } from "../permissions.ts";
 
@@ -91,7 +91,29 @@ export interface PlatformFrontmostResult {
 export interface PlatformFocusWindowResult {
   focused: boolean;
   alreadyFocused?: boolean;
-  reason?: string;
+  setMain?: boolean;
+  setFocused?: boolean;
+  raised?: boolean;
+  reason?: "window_not_found" | "focus_failed";
+}
+
+export interface HelperFrontmostResponse {
+  appName: string;
+  pid: number;
+  bundleId?: string;
+  windowSource: "focused" | "main" | "unknown";
+  windowTitle?: string;
+  windowRef?: string;
+  windowId?: number;
+}
+
+export interface HelperPointerRestoreReport {
+  lastPosted: PlatformPoint;
+  restored: boolean;
+  reason?: "start_unknown" | "pointer_unreadable" | "user_moved" | "not_moved" | "warp_failed";
+  start?: PlatformPoint;
+  found?: PlatformPoint;
+  after?: PlatformPoint;
 }
 
 export interface PlatformRestoreUserFocusRequest {
@@ -118,7 +140,7 @@ export interface HelperActPerformed {
   delivery?: "ax" | NativeInputDelivery;
   verification?: "caller_required";
   refound?: boolean;
-  deltaSource?: string;
+  deltaSource?: "snapshot" | "cg-poll" | "events";
   selectionGrounding?: "ax" | "keyboard";
   transaction?: boolean;
   actionCount?: number;
@@ -128,7 +150,12 @@ export interface HelperActPerformed {
   destinationWindow?: "verified" | "unverified";
   extendedDelivery?: ExtendedDeliveryStatus;
   extendedDeliveryReason?: string;
-  textEntry?: "characters";
+  textEntry?: "characters" | "selected_text";
+  textCommit?: "selected_text" | "value";
+  textCommitUnavailable?: string;
+  focusResolution?: "ax_focused_element";
+  keyDestination?: "verified" | "single_window";
+  pointerRestore?: HelperPointerRestoreReport;
   offSpace?: boolean;
 }
 
@@ -136,12 +163,25 @@ export type ExtendedDeliveryStatus = "used" | "unavailable" | "not_applicable";
 
 export interface PlatformRootDelta {
   change: "appeared" | "closed" | "focused";
-  kind: string;
+  kind: PlatformRootKind | "app";
   ref?: string;
   title?: string;
   pid: number;
   isModal?: boolean;
-  metadata?: JsonObject;
+  metadata?: RootDeltaMetadata;
+}
+
+export interface RootDeltaMetadata {
+  sheetCount?: unknown;
+  source?: unknown;
+}
+
+export interface HelperActEvidence {
+  valueWriteOnly?: unknown;
+  pidPointerAttempted?: unknown;
+  extendedDelivery?: unknown;
+  extendedDeliveryEnding?: unknown;
+  observableChange?: unknown;
 }
 
 export interface HelperRefusalEvidence {
@@ -207,11 +247,11 @@ export class PlatformCommandError extends Error {
 export interface HelperActResult {
   outcome: ActOutcome;
   performed?: HelperActPerformed;
-  evidence?: JsonObject;
+  evidence?: HelperActEvidence;
   error?: {
     code?: string;
     message?: string;
-    whatIsThere?: JsonValue;
+    whatIsThere?: unknown;
     effectPossible?: boolean;
     evidence?: HelperRefusalEvidence;
     inputSent?: boolean;
@@ -226,8 +266,8 @@ export interface HelperActResult {
   rootDelta?: PlatformRootDelta[];
   steps?: HelperActResult[];
   stoppedAt?: number;
-  frontmostBefore?: JsonValue;
-  frontmostAfter?: JsonValue;
+  frontmostBefore?: number;
+  frontmostAfter?: number;
 }
 
 export interface PlatformTarget {
@@ -289,6 +329,18 @@ export interface HelperSettlement {
   state: HelperCancelState;
 }
 
+function initialInterruptionState(fields: {
+  code: HelperInterruption["code"];
+  cancel?: HelperCancelAck;
+  result?: HelperCancelledResult;
+  state?: HelperInterruptionState;
+}): HelperInterruptionState {
+  if (fields.state !== undefined) return fields.state;
+  if (fields.code === "owned_by_other_session") return "refused";
+  if (fields.result) return "stopped";
+  return fields.cancel?.state ?? "unacknowledged";
+}
+
 export class HelperInterruption {
   readonly code: "cancelled" | "owned_by_other_session";
   readonly effectPossible?: boolean;
@@ -311,13 +363,7 @@ export class HelperInterruption {
     settle?: () => Promise<HelperSettlement>;
   }) {
     this.code = fields.code;
-    this.state =
-      fields.state ??
-      (fields.code === "owned_by_other_session"
-        ? "refused"
-        : fields.result
-          ? "stopped"
-          : (fields.cancel?.state ?? "unacknowledged"));
+    this.state = initialInterruptionState(fields);
     const stopping = this.state === "stopping";
     this.effectPossible = stopping ? true : fields.effectPossible;
     if (stopping) this.reason = HELPER_STOPPING_REASON;
@@ -393,17 +439,19 @@ export interface PlatformWaitForResponse {
   gone?: boolean;
   timedOut?: boolean;
   nodeCount?: number;
+  reason?: "window_not_found";
+  target?: unknown;
 }
 
 export interface ComputerUsePlatformBackend {
   name: PlatformName;
   shutdown?(): void | Promise<void>;
-  foregroundSection?(
+  foregroundSection?: (
     op: "acquire" | "release",
     waitMs: number,
     signal?: AbortSignal,
     acquireId?: string,
-  ): Promise<boolean | undefined>;
+  ) => Promise<boolean | undefined>;
   ensureReady(
     ctx: ExtensionContext,
     state: PlatformReadyState,
@@ -425,10 +473,10 @@ export interface ComputerUsePlatformBackend {
     request: PlatformActRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HelperActResult>;
-  actBatch?(
+  actBatch?: (
     requests: PlatformActRequest[],
     options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<HelperActResult>;
+  ) => Promise<HelperActResult>;
   readText(
     args: PlatformReadTextRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },

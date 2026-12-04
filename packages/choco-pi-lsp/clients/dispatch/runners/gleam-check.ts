@@ -1,6 +1,7 @@
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { createAvailabilityChecker } from "./utils/runner-helpers.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty } from "../utils/falsy-fallback.ts";
 import { PRIORITY } from "../priorities.ts";
 
 const gleam = createAvailabilityChecker("gleam", ".exe");
@@ -9,7 +10,7 @@ function parseGleamOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const lines = raw.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const location = lines[i].match(/^(.+?):(\d+):(\d+)$/);
+    const location = /^(.+?):(\d+):(\d+)$/.exec(lines[i]);
     if (!location) continue;
     const [, sourcePath, lineStr, colStr] = location;
     if (!sourcePath.replace(/\\/g, "/").endsWith(filePath.replace(/\\/g, "/"))) {
@@ -18,7 +19,7 @@ function parseGleamOutput(raw: string, filePath: string): Diagnostic[] {
     const message = lines.slice(i + 1).find((line) => line.trim().length > 0);
     diagnostics.push({
       id: `gleam-check-${lineStr}-${colStr}`,
-      message: message?.trim() || "gleam check reported an error",
+      message: nonEmpty(message?.trim()) ?? "gleam check reported an error",
       filePath,
       line: Number.parseInt(lineStr, 10) || 1,
       column: Number.parseInt(colStr, 10) || 1,
@@ -33,7 +34,7 @@ function parseGleamOutput(raw: string, filePath: string): Diagnostic[] {
 }
 
 function firstOutputLine(result: { stdout?: string; stderr?: string }): string {
-  return `${result.stderr || ""}\n${result.stdout || ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
+  return `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
 }
 
 const gleamCheckRunner: RunnerDefinition = {

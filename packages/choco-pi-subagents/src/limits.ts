@@ -1,10 +1,12 @@
 import {
+  type BeforeAgentStartEventResult,
   defineTool,
   type ExtensionAPI,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { int, obj, opt } from "@earendil-works/pi-schema";
 import { hostParams } from "./schema-bridge.ts";
+import { promiseFrom } from "./promise-from.ts";
 
 export const MAX_CONCURRENT_SANITY_CAP = 1024;
 export const SUBAGENT_DEPTH_CEILING = 16;
@@ -94,21 +96,25 @@ export function buildSubagentReminder(source: SubagentReminderSource): string | 
   );
 }
 
+export function subagentStatusMessage(
+  source: SubagentReminderSource,
+): BeforeAgentStartEventResult | undefined {
+  const reminder = buildSubagentReminder(source);
+  if (reminder === undefined) return undefined;
+  return {
+    message: {
+      customType: "subagent-status",
+      content: reminder,
+      display: false,
+    },
+  };
+}
+
 export function registerSubagentStatusMessage(
   pi: Pick<ExtensionAPI, "on">,
   source: SubagentReminderSource,
 ): void {
-  pi.on("before_agent_start", () => {
-    const reminder = buildSubagentReminder(source);
-    if (reminder === undefined) return undefined;
-    return {
-      message: {
-        customType: "subagent-status",
-        content: reminder,
-        display: false,
-      },
-    };
-  });
+  pi.on("before_agent_start", () => subagentStatusMessage(source));
 }
 
 export function createSubagentLimitsTool(controller: SubagentLimitController): ToolDefinition {
@@ -141,17 +147,18 @@ export function createSubagentLimitsTool(controller: SubagentLimitController): T
         { open: false },
       ),
     ),
-    execute: async (_toolCallId, params) => ({
-      content: [
-        {
-          type: "text" as const,
-          text: applySubagentLimits(
-            { maxConcurrent: params.max_concurrent, maxSubagentDepth: params.max_subagent_depth },
-            controller,
-          ),
-        },
-      ],
-      details: {},
-    }),
+    execute: (_toolCallId, params) =>
+      promiseFrom(() => ({
+        content: [
+          {
+            type: "text" as const,
+            text: applySubagentLimits(
+              { maxConcurrent: params.max_concurrent, maxSubagentDepth: params.max_subagent_depth },
+              controller,
+            ),
+          },
+        ],
+        details: {},
+      })),
   });
 }

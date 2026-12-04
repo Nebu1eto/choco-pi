@@ -178,17 +178,12 @@ function abortedReply(reply: ScriptedReply): ScriptedReply {
   return { ...reply, stopReason: "aborted", errorMessage: reply.errorMessage ?? "Aborted" };
 }
 
-export async function createCompactionHost(
-  options: CompactionHostOptions,
-): Promise<CompactionHost> {
-  const script = options.script;
-  const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-compaction-"));
-  const provider = options.provider ?? FIXTURE_PROVIDER_ID;
-  const model: Model<"anthropic-messages"> = {
+function fixtureModel(options: CompactionHostOptions): Model<"anthropic-messages"> {
+  return {
     id: FIXTURE_MODEL_ID,
     name: "Fixture Summarizer",
     api: "anthropic-messages",
-    provider,
+    provider: options.provider ?? FIXTURE_PROVIDER_ID,
     baseUrl: "https://invalid.example",
     reasoning: false,
     input: ["text"],
@@ -196,6 +191,64 @@ export async function createCompactionHost(
     contextWindow: options.contextWindow,
     maxTokens: options.maxTokens,
   };
+}
+
+function scriptedStream(
+  model: Model<"anthropic-messages">,
+  reply: ScriptedReply,
+  signal: AbortSignal | undefined,
+): AssistantMessageEventStream {
+  const stream = createAssistantMessageEventStream();
+  if (!reply.awaitAbort) {
+    queueMicrotask(() => {
+      emitReply(stream, model, reply);
+    });
+    return stream;
+  }
+  if (!signal || signal.aborted) {
+    queueMicrotask(() => {
+      emitReply(stream, model, abortedReply(reply));
+    });
+    return stream;
+  }
+  signal.addEventListener(
+    "abort",
+    () => {
+      emitReply(stream, model, abortedReply(reply));
+    },
+    { once: true },
+  );
+  return stream;
+}
+
+function recordingSummarizer(
+  model: Model<"anthropic-messages">,
+  calls: RecordedSummarizationCall[],
+  script: CompactionScript | undefined,
+) {
+  return (
+    _model: Model<string>,
+    context: TranscriptContext,
+    streamOptions?: SimpleStreamOptions,
+  ): AssistantMessageEventStream => {
+    const call: RecordedSummarizationCall = {
+      systemPrompt: getCurrentSystemPrompt(context.messages),
+      promptText: lastUserText(context.messages),
+      options: streamOptions,
+    };
+    const index = calls.length;
+    calls.push(call);
+    const reply = script ? script(call, index) : {};
+    return scriptedStream(model, reply, streamOptions?.signal);
+  };
+}
+
+export async function createCompactionHost(
+  options: CompactionHostOptions,
+): Promise<CompactionHost> {
+  const agentDir = await mkdtemp(join(tmpdir(), "choco-pi-compaction-"));
+  const model = fixtureModel(options);
+  const provider = model.provider;
   const calls: RecordedSummarizationCall[] = [];
 
   let session: AgentSession | undefined;
@@ -210,34 +263,7 @@ export async function createCompactionHost(
       api: model.api,
       apiKey: "fixture-api-key",
       models: [model],
-      streamSimple: (
-        _model: Model<string>,
-        context: TranscriptContext,
-        streamOptions?: SimpleStreamOptions,
-      ): AssistantMessageEventStream => {
-        const call: RecordedSummarizationCall = {
-          systemPrompt: getCurrentSystemPrompt(context.messages),
-          promptText: lastUserText(context.messages),
-          options: streamOptions,
-        };
-        const index = calls.length;
-        calls.push(call);
-        const reply = script ? script(call, index) : {};
-        const stream = createAssistantMessageEventStream();
-        if (!reply.awaitAbort) {
-          queueMicrotask(() => emitReply(stream, model, reply));
-          return stream;
-        }
-        const signal = streamOptions?.signal;
-        if (!signal || signal.aborted) {
-          queueMicrotask(() => emitReply(stream, model, abortedReply(reply)));
-          return stream;
-        }
-        signal.addEventListener("abort", () => emitReply(stream, model, abortedReply(reply)), {
-          once: true,
-        });
-        return stream;
-      },
+      streamSimple: recordingSummarizer(model, calls, options.script),
     });
 
     const settingsManager = SettingsManager.inMemory({

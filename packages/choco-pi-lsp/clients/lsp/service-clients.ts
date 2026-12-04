@@ -12,6 +12,40 @@ import { ensureClientForServer } from "./service-spawn.ts";
 import { getLspClientCeiling, getTypeScriptIdleEvictMs } from "./service-tunables.ts";
 import type { LSPTouchClientScope, LSPTouchFileOptions, SpawnedServer } from "./service-types.ts";
 
+function nearestClientAncestorKey(
+  core: LSPServiceInternals,
+  serverId: string,
+  rootKey: string,
+): string | undefined {
+  const prefix = `${serverId}:`;
+  let nearestAncestor: string | undefined;
+  for (const key of new Set([...core.state.clients.keys(), ...core.state.inFlight.keys()])) {
+    if (!key.startsWith(prefix)) continue;
+    const ancestorKey = key.slice(prefix.length);
+    const pathApi = isWindowsPath(ancestorKey) || isWindowsPath(rootKey) ? path.win32 : path;
+    const relative = pathApi.relative(ancestorKey, rootKey);
+    const isStrictAncestor =
+      relative !== "" && !relative.startsWith("..") && !pathApi.isAbsolute(relative);
+    if (isStrictAncestor && (!nearestAncestor || ancestorKey.length > nearestAncestor.length)) {
+      nearestAncestor = ancestorKey;
+    }
+  }
+  return nearestAncestor;
+}
+
+function cachedProjectBoundary(
+  core: LSPServiceInternals,
+  root: string,
+  rootKey: string,
+): Promise<boolean> {
+  let boundary = core.projectBoundaryCache.get(rootKey);
+  if (!boundary) {
+    boundary = hasProjectBoundaryMarker(root);
+    core.projectBoundaryCache.set(rootKey, boundary);
+  }
+  return boundary;
+}
+
 export async function resolveServerRoot(
   core: LSPServiceInternals,
   server: LSPServerInfo,
@@ -23,27 +57,9 @@ export async function resolveServerRoot(
   if (normalizeMapKey(root) === normalizeMapKey(process.cwd())) return root;
 
   const rootKey = normalizeMapKey(root);
-  const prefix = `${server.id}:`;
-  let nearestAncestor: string | undefined;
-  for (const key of new Set([...core.state.clients.keys(), ...core.state.inFlight.keys()])) {
-    if (!key.startsWith(prefix)) continue;
-    const ancestorKey = key.slice(prefix.length);
-    const pathApi = isWindowsPath(ancestorKey) || isWindowsPath(rootKey) ? path.win32 : path;
-    const relative = pathApi.relative(ancestorKey, rootKey);
-    if (relative === "" || relative.startsWith("..") || pathApi.isAbsolute(relative)) {
-      continue;
-    }
-    if (!nearestAncestor || ancestorKey.length > nearestAncestor.length) {
-      nearestAncestor = ancestorKey;
-    }
-  }
+  const nearestAncestor = nearestClientAncestorKey(core, server.id, rootKey);
   if (!nearestAncestor) return root;
-  let boundary = core.projectBoundaryCache.get(rootKey);
-  if (!boundary) {
-    boundary = hasProjectBoundaryMarker(root);
-    core.projectBoundaryCache.set(rootKey, boundary);
-  }
-  if (await boundary) return root;
+  if (await cachedProjectBoundary(core, root, rootKey)) return root;
   return core.state.clients.get(`${server.id}:${nearestAncestor}`)?.root ?? nearestAncestor;
 }
 
@@ -84,13 +100,18 @@ export async function acquireClientLease(
 ): Promise<string | undefined> {
   const key = await clientKeyFor(core, entry, filePath);
   if (!key) return undefined;
-  return withClientSpawnGate(core, async () => {
-    if (core.isDestroyed || core.state.clients.get(key) !== entry.client) {
-      return undefined;
-    }
-    core.clientLeases.set(key, (core.clientLeases.get(key) ?? 0) + 1);
-    return key;
-  });
+  return withClientSpawnGate(
+    core,
+    () =>
+      new Promise<string | undefined>((resolve) => {
+        if (core.isDestroyed || core.state.clients.get(key) !== entry.client) {
+          resolve(undefined);
+          return;
+        }
+        core.clientLeases.set(key, (core.clientLeases.get(key) ?? 0) + 1);
+        resolve(key);
+      }),
+  );
 }
 
 export async function acquireClientLeases(
@@ -102,18 +123,23 @@ export async function acquireClientLeases(
   const presentKeys = keys.filter((key): key is string => key !== undefined);
   if (presentKeys.length !== keys.length) return undefined;
   const keyed = entries.map((entry, index) => [presentKeys[index], entry] as const);
-  return withClientSpawnGate(core, async () => {
-    if (
-      core.isDestroyed ||
-      keyed.some(([key, entry]) => core.state.clients.get(key) !== entry.client)
-    ) {
-      return undefined;
-    }
-    for (const [key] of keyed) {
-      core.clientLeases.set(key, (core.clientLeases.get(key) ?? 0) + 1);
-    }
-    return keyed.map(([key]) => key);
-  });
+  return withClientSpawnGate(
+    core,
+    () =>
+      new Promise<string[] | undefined>((resolve) => {
+        if (
+          core.isDestroyed ||
+          keyed.some(([key, entry]) => core.state.clients.get(key) !== entry.client)
+        ) {
+          resolve(undefined);
+          return;
+        }
+        for (const [key] of keyed) {
+          core.clientLeases.set(key, (core.clientLeases.get(key) ?? 0) + 1);
+        }
+        resolve(keyed.map(([key]) => key));
+      }),
+  );
 }
 
 export function releaseClientLease(core: LSPServiceInternals, key: string): void {
@@ -311,6 +337,98 @@ export function activeClientsForCwd(
   );
 }
 
+function effectiveClientWaitMs(
+  servers: LSPServerInfo[],
+  maxWaitMs: number | undefined,
+  hardCapMs: number | undefined,
+): number {
+  const serverWaitOverrideMs = servers.reduce(
+    (max, server) => Math.max(max, server.clientWaitTimeoutMs ?? 0),
+    0,
+  );
+  const serverBaseMs = Math.max(maxWaitMs ?? 0, serverWaitOverrideMs);
+  if (hardCapMs === undefined) return serverBaseMs;
+  return serverBaseMs > 0 ? Math.min(serverBaseMs, hardCapMs) : hardCapMs;
+}
+
+async function logUnavailableServers(
+  core: LSPServiceInternals,
+  filePath: string,
+  servers: LSPServerInfo[],
+): Promise<void> {
+  const unavailable = (
+    await Promise.all(
+      servers.map(async (server) => {
+        const root = await server.root(filePath);
+        return {
+          server,
+          key: `${server.id}:${root ? normalizeMapKey(root) : "<unresolved>"}`,
+        };
+      }),
+    )
+  ).filter(({ key }) => !core.unavailableLogged.has(key));
+  for (const { key } of unavailable) core.unavailableLogged.add(key);
+  if (unavailable.length === 0) return;
+  logLatency({
+    type: "phase",
+    phase: "lsp_client_unavailable",
+    filePath,
+    durationMs: 0,
+    metadata: {
+      candidateCount: unavailable.length,
+      servers: unavailable.map(({ server }) => server.id),
+    },
+  });
+}
+
+async function selectPrimaryClient(
+  core: LSPServiceInternals,
+  filePath: string,
+  servers: LSPServerInfo[],
+): Promise<SpawnedServer | undefined> {
+  if (servers.length === 0) return undefined;
+  for (const server of servers) {
+    const spawned = await ensureClientForServer(core, filePath, server);
+    if (!spawned) continue;
+    logLatency({
+      type: "phase",
+      phase: "lsp_client_selected",
+      filePath,
+      durationMs: 0,
+      metadata: { serverId: server.id, candidateCount: servers.length },
+    });
+    return spawned;
+  }
+  await logUnavailableServers(core, filePath, servers);
+  return undefined;
+}
+
+function logClientWaitTimeout(
+  core: LSPServiceInternals,
+  filePath: string,
+  servers: LSPServerInfo[],
+  waitMs: number,
+): void {
+  const knownHealth = [...core.state.clients.entries()]
+    .filter(([k]) => servers.some((s) => k.startsWith(`${s.id}:`)))
+    .map(([k, c]) => ({
+      serverId: k.split(":")[0],
+      alive: c.isAlive(),
+      spawnedAt: core.state.clientSpawnedAt.get(k) ?? null,
+    }));
+  logLatency({
+    type: "phase",
+    phase: "lsp_client_wait_timeout",
+    filePath,
+    durationMs: waitMs,
+    metadata: {
+      maxWaitMs: waitMs,
+      serverIds: servers.map((s) => s.id),
+      knownClientHealth: knownHealth,
+    },
+  });
+}
+
 export async function getClientForFile(
   core: LSPServiceInternals,
   filePath: string,
@@ -319,106 +437,27 @@ export async function getClientForFile(
 ): Promise<SpawnedServer | undefined> {
   if (checkDestroyed(core)) return undefined;
   const servers = getServersForFileWithConfig(filePath).filter((s) => s.role !== "auxiliary");
-  const serverWaitOverrideMs = servers.reduce(
-    (max, server) => Math.max(max, server.clientWaitTimeoutMs ?? 0),
-    0,
-  );
-  const serverBaseMs = Math.max(maxWaitMs ?? 0, serverWaitOverrideMs);
-  const effectiveMaxWaitMs =
-    hardCapMs !== undefined
-      ? serverBaseMs > 0
-        ? Math.min(serverBaseMs, hardCapMs)
-        : hardCapMs
-      : serverBaseMs;
-
-  const withBudget = async (): Promise<SpawnedServer | undefined> => {
-    if (servers.length === 0) return undefined;
-
-    for (const server of servers) {
-      const spawned = await ensureClientForServer(core, filePath, server);
-      if (spawned) {
-        logLatency({
-          type: "phase",
-          phase: "lsp_client_selected",
-          filePath,
-          durationMs: 0,
-          metadata: {
-            serverId: server.id,
-            candidateCount: servers.length,
-          },
-        });
-        return spawned;
-      }
-    }
-
-    const unavailable = (
-      await Promise.all(
-        servers.map(async (server) => {
-          const root = await server.root(filePath);
-          return {
-            server,
-            key: `${server.id}:${root ? normalizeMapKey(root) : "<unresolved>"}`,
-          };
-        }),
-      )
-    ).filter(({ key }) => !core.unavailableLogged.has(key));
-    for (const { key } of unavailable) core.unavailableLogged.add(key);
-    if (unavailable.length === 0) return undefined;
-    logLatency({
-      type: "phase",
-      phase: "lsp_client_unavailable",
-      filePath,
-      durationMs: 0,
-      metadata: {
-        candidateCount: unavailable.length,
-        servers: unavailable.map(({ server }) => server.id),
-      },
-    });
-
-    return undefined;
-  };
-
-  if (!effectiveMaxWaitMs || effectiveMaxWaitMs <= 0) {
-    return withBudget();
-  }
+  const waitMs = effectiveClientWaitMs(servers, maxWaitMs, hardCapMs);
+  if (!waitMs || waitMs <= 0) return selectPrimaryClient(core, filePath, servers);
 
   const timeoutSentinel = Symbol("lsp-client-wait-timeout");
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
   let waitResult: SpawnedServer | undefined | typeof timeoutSentinel;
   try {
     waitResult = await Promise.race<SpawnedServer | undefined | typeof timeoutSentinel>([
-      withBudget(),
+      selectPrimaryClient(core, filePath, servers),
       new Promise<typeof timeoutSentinel>((resolve) => {
-        waitTimer = setTimeout(() => resolve(timeoutSentinel), effectiveMaxWaitMs);
+        waitTimer = setTimeout(() => {
+          resolve(timeoutSentinel);
+        }, waitMs);
       }),
     ]);
   } finally {
     if (waitTimer) clearTimeout(waitTimer);
   }
-
-  if (waitResult === timeoutSentinel) {
-    const knownHealth = [...core.state.clients.entries()]
-      .filter(([k]) => servers.some((s) => k.startsWith(`${s.id}:`)))
-      .map(([k, c]) => ({
-        serverId: k.split(":")[0],
-        alive: c.isAlive(),
-        spawnedAt: core.state.clientSpawnedAt.get(k) ?? null,
-      }));
-    logLatency({
-      type: "phase",
-      phase: "lsp_client_wait_timeout",
-      filePath,
-      durationMs: effectiveMaxWaitMs,
-      metadata: {
-        maxWaitMs: effectiveMaxWaitMs,
-        serverIds: servers.map((s) => s.id),
-        knownClientHealth: knownHealth,
-      },
-    });
-    return undefined;
-  }
-
-  return waitResult;
+  if (waitResult !== timeoutSentinel) return waitResult;
+  logClientWaitTimeout(core, filePath, servers, waitMs);
+  return undefined;
 }
 
 export async function getClientsForFile(

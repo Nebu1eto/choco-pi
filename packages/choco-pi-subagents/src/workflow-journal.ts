@@ -117,6 +117,7 @@ export function journalEventOf(event: WorkflowEvent): WorkflowJournalEvent | und
           }
         : undefined;
   }
+  return undefined;
 }
 
 export function buildWorkflowJournalData(
@@ -124,12 +125,13 @@ export function buildWorkflowJournalData(
   workflowId: string,
   event: WorkflowJournalEvent,
 ): WorkflowJournalData {
-  const data: WorkflowJournalData = {
+  const clonedEvent: unknown = JSON.parse(JSON.stringify(event));
+  const data = {
     v: 1,
     rootSessionId,
     workflowId,
     at: Date.now(),
-    event: JSON.parse(JSON.stringify(event)),
+    event: clonedEvent,
   };
   if (!isWorkflowJournalData(data)) {
     throw new Error(`Invalid workflow journal entry for ${workflowId}.`);
@@ -143,65 +145,84 @@ export interface WorkflowJournalEntryView {
   data?: unknown;
 }
 
+type StartEvent = Extract<WorkflowJournalEvent, { kind: "start" }>;
+
+type ProgressEvent = Exclude<WorkflowJournalEvent, StartEvent>;
+
+function startedWorkflowState(workflowId: string, event: StartEvent): WorkflowJournalState {
+  const steps = new Map<string, WorkflowStepResult>();
+  for (const step of event.definition.steps) {
+    steps.set(step.id, { id: step.id, status: "pending" });
+  }
+  return {
+    workflowId,
+    startedAt: event.startedAt,
+    definition: event.definition,
+    sealed: event.definition.dynamic !== true,
+    steps,
+    cancelled: false,
+    notified: false,
+  };
+}
+
+function applyWorkflowEvent(state: WorkflowJournalState, event: ProgressEvent): void {
+  switch (event.kind) {
+    case "definition":
+      state.definition = event.definition;
+      state.sealed = event.sealed;
+      for (const step of event.definition.steps) {
+        if (!state.steps.has(step.id)) state.steps.set(step.id, { id: step.id, status: "pending" });
+      }
+      break;
+    case "step":
+      state.steps.set(event.step.id, { ...event.step });
+      break;
+    case "cancel":
+      state.cancelled = true;
+      break;
+    case "settle":
+      state.settled = { status: event.status, completedAt: event.completedAt };
+      break;
+    case "stop":
+      if (state.settled === undefined) state.stoppedEpoch = event.epoch;
+      break;
+    case "resume":
+      state.settled = undefined;
+      state.stoppedEpoch = undefined;
+      state.cancelled = false;
+      state.notified = false;
+      break;
+    case "notified":
+      state.notified = true;
+      break;
+  }
+}
+
+function journalDataOf(
+  entry: WorkflowJournalEntryView,
+  rootSessionId: string,
+): WorkflowJournalData | undefined {
+  if (entry.type !== "custom" || entry.customType !== WORKFLOW_JOURNAL_ENTRY) return undefined;
+  const data = entry.data;
+  if (!isWorkflowJournalData(data) || data.rootSessionId !== rootSessionId) return undefined;
+  return data;
+}
+
 export function reduceWorkflowJournal(
   entries: readonly WorkflowJournalEntryView[],
   rootSessionId: string,
 ): Map<string, WorkflowJournalState> {
   const states = new Map<string, WorkflowJournalState>();
   for (const entry of entries) {
-    if (entry.type !== "custom" || entry.customType !== WORKFLOW_JOURNAL_ENTRY) continue;
-    const data = entry.data;
-    if (!isWorkflowJournalData(data) || data.rootSessionId !== rootSessionId) continue;
+    const data = journalDataOf(entry, rootSessionId);
+    if (data === undefined) continue;
     const event = data.event;
     if (event.kind === "start") {
-      const steps = new Map<string, WorkflowStepResult>();
-      for (const step of event.definition.steps) {
-        steps.set(step.id, { id: step.id, status: "pending" });
-      }
-      states.set(data.workflowId, {
-        workflowId: data.workflowId,
-        startedAt: event.startedAt,
-        definition: event.definition,
-        sealed: event.definition.dynamic !== true,
-        steps,
-        cancelled: false,
-        notified: false,
-      });
+      states.set(data.workflowId, startedWorkflowState(data.workflowId, event));
       continue;
     }
     const state = states.get(data.workflowId);
-    if (state === undefined) continue;
-    switch (event.kind) {
-      case "definition":
-        state.definition = event.definition;
-        state.sealed = event.sealed;
-        for (const step of event.definition.steps) {
-          if (!state.steps.has(step.id))
-            state.steps.set(step.id, { id: step.id, status: "pending" });
-        }
-        break;
-      case "step":
-        state.steps.set(event.step.id, { ...event.step });
-        break;
-      case "cancel":
-        state.cancelled = true;
-        break;
-      case "settle":
-        state.settled = { status: event.status, completedAt: event.completedAt };
-        break;
-      case "stop":
-        if (state.settled === undefined) state.stoppedEpoch = event.epoch;
-        break;
-      case "resume":
-        state.settled = undefined;
-        state.stoppedEpoch = undefined;
-        state.cancelled = false;
-        state.notified = false;
-        break;
-      case "notified":
-        state.notified = true;
-        break;
-    }
+    if (state !== undefined) applyWorkflowEvent(state, event);
   }
   return states;
 }

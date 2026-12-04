@@ -114,6 +114,91 @@ function isAbort(context: RefreshModelsContext, cause: unknown): boolean {
   return context.signal.aborted || (cause instanceof DOMException && cause.name === "AbortError");
 }
 
+interface RefreshTarget {
+  access: string;
+  projectId: string;
+  credentialKey: string;
+}
+
+function credentialKeyOf(credential: RefreshModelsContext["credential"]): string | undefined {
+  return isOAuthCredential(credential) ? catalogCredentialKey(credential.refresh) : undefined;
+}
+
+function fallbackCatalogFor(
+  cached: CachedCatalog | undefined,
+  credentialKey: string | undefined,
+): AntigravityCatalog {
+  if (cached && (credentialKey === undefined || cached.credentialKey === credentialKey))
+    return cached.catalog;
+  return FALLBACK_CATALOG;
+}
+
+function refreshTargetOf(
+  context: RefreshModelsContext,
+  credentialKey: string | undefined,
+): RefreshTarget | undefined {
+  const credential = context.credential;
+  if (!context.allowNetwork || credentialKey === undefined) return undefined;
+  if (!isOAuthCredential(credential) || !credential.project_id) return undefined;
+  return { access: credential.access, projectId: credential.project_id, credentialKey };
+}
+
+function freshCachedCatalog(
+  cached: CachedCatalog | undefined,
+  context: RefreshModelsContext,
+  credentialKey: string,
+  isWithinTtl: (checkedAt: number) => boolean,
+): AntigravityCatalog | undefined {
+  if (!cached || context.force || cached.credentialKey !== credentialKey) return undefined;
+  if (cached.checkedAt === undefined || !isWithinTtl(cached.checkedAt)) return undefined;
+  return cached.catalog;
+}
+
+async function fetchLiveCatalog(
+  fetchCatalog: FetchCatalog,
+  context: RefreshModelsContext,
+  target: RefreshTarget,
+): Promise<AntigravityCatalog | undefined> {
+  try {
+    const catalog = buildAntigravityCatalog(
+      await fetchCatalog(target.access, target.projectId, context.signal),
+    );
+    return catalog.models.length === 0 ? undefined : catalog;
+  } catch (cause) {
+    if (isAbort(context, cause)) throw cause;
+    return undefined;
+  }
+}
+
+async function publishCatalog(
+  context: RefreshModelsContext,
+  catalog: AntigravityCatalog,
+  credentialKey: string,
+  checkedAt: number,
+): Promise<void> {
+  const entry: AntigravityStoreEntry = {
+    models: [],
+    ...context.stored,
+    [STORE_KEY]: {
+      schema_version: 2,
+      credential_key: credentialKey,
+      checked_at: checkedAt,
+      catalog,
+    },
+  };
+  try {
+    await context.publish({
+      persist: entry,
+      update: () => {
+        setActiveCatalog(catalog);
+      },
+    });
+  } catch (cause) {
+    if (isAbort(context, cause)) throw cause;
+    setActiveCatalog(catalog);
+  }
+}
+
 export function createAntigravityRefreshModels(
   deps: AntigravityRefreshDeps = {},
 ): (context: RefreshModelsContext) => Promise<ProviderModelConfig[]> {
@@ -123,6 +208,7 @@ export function createAntigravityRefreshModels(
     deps.fetchCatalog ??
     ((token, projectId, signal) =>
       fetchAvailableModels({ token, projectId, signal, fetch: deps.fetch }));
+  const isWithinTtl = (checkedAt: number): boolean => now() - checkedAt < ttl;
 
   const use = (catalog: AntigravityCatalog): ProviderModelConfig[] => {
     setActiveCatalog(catalog === FALLBACK_CATALOG ? undefined : catalog);
@@ -131,53 +217,16 @@ export function createAntigravityRefreshModels(
 
   return async (context) => {
     const cached = readCache(context);
-    const credential = context.credential;
-    const credentialKey = isOAuthCredential(credential)
-      ? catalogCredentialKey(credential.refresh)
-      : undefined;
-    const fallback =
-      cached && (credentialKey === undefined || cached.credentialKey === credentialKey)
-        ? cached.catalog
-        : FALLBACK_CATALOG;
-    if (
-      !context.allowNetwork ||
-      credentialKey === undefined ||
-      !isOAuthCredential(credential) ||
-      !credential.project_id
-    ) {
-      return use(fallback);
-    }
-    if (
-      cached &&
-      !context.force &&
-      cached.credentialKey === credentialKey &&
-      cached.checkedAt !== undefined &&
-      now() - cached.checkedAt < ttl
-    ) {
-      return use(cached.catalog);
-    }
-    let catalog: AntigravityCatalog;
-    try {
-      catalog = buildAntigravityCatalog(
-        await fetchCatalog(credential.access, credential.project_id, context.signal),
-      );
-      if (catalog.models.length === 0) return use(fallback);
-    } catch (cause) {
-      if (isAbort(context, cause)) throw cause;
-      return use(fallback);
-    }
+    const credentialKey = credentialKeyOf(context.credential);
+    const fallback = fallbackCatalogFor(cached, credentialKey);
+    const target = refreshTargetOf(context, credentialKey);
+    if (!target) return use(fallback);
+    const fresh = freshCachedCatalog(cached, context, target.credentialKey, isWithinTtl);
+    if (fresh) return use(fresh);
+    const catalog = await fetchLiveCatalog(fetchCatalog, context, target);
+    if (!catalog) return use(fallback);
     context.signal.throwIfAborted();
-    const entry: AntigravityStoreEntry = {
-      models: [],
-      ...context.stored,
-      [STORE_KEY]: { schema_version: 2, credential_key: credentialKey, checked_at: now(), catalog },
-    };
-    try {
-      await context.publish({ persist: entry, update: () => setActiveCatalog(catalog) });
-    } catch (cause) {
-      if (isAbort(context, cause)) throw cause;
-      setActiveCatalog(catalog);
-    }
+    await publishCatalog(context, catalog, target.credentialKey, now());
     return catalogToProviderModels(catalog);
   };
 }

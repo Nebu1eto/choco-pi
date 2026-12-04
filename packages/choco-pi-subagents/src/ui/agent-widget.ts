@@ -177,11 +177,10 @@ export function getDisplayName(type: SubagentType): string {
 
 export function renderAgentTreeLabel(
   agent: Pick<AgentRecord, "type" | "handle" | "alias">,
-  depth: number,
+  _depth: number,
   theme: Theme,
   style: AgentTreeLabelStyle = {},
 ): string {
-  void depth;
   if (!agent.alias) return renderAgentName(agent.type, theme, style.topLevel);
   return renderAgentNameLabel(`@${agent.alias}`, getConfig(agent.type).color, theme, {
     ...style.topLevel,

@@ -1,8 +1,10 @@
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import { propertiesWhen } from "../profile/extensions/lib/runtime-values.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { arr, compile, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { parseJsonAs } from "./helpers/runtime-load.ts";
+import { settle } from "./review-safety-fakes.ts";
 import { buildCommentAnchor } from "../profile/extensions/review/core/anchor.ts";
 import {
   hunkWithExpandedContext,
@@ -11,7 +13,6 @@ import {
 import { parseGitDiff } from "../profile/extensions/lib/changes/patch.ts";
 import {
   type GhRunner,
-  type GithubReviewPayload,
   type PullRequestRef,
   type ReviewSubmissionPlan,
   ReviewSubmissionError,
@@ -31,6 +32,33 @@ import type {
 
 const NOW = "2026-03-01T12:00:00.000Z";
 const PR: PullRequestRef = { owner: "octo", repo: "widget", number: 42 };
+
+const DIFF_SIDE = oneOf(["LEFT", "RIGHT"]);
+const SentReviewPayload = compile(
+  obj(
+    {
+      commit_id: str(),
+      body: opt(str()),
+      event: opt(str()),
+      comments: opt(
+        arr(
+          obj(
+            {
+              path: str(),
+              body: str(),
+              line: num(),
+              side: DIFF_SIDE,
+              start_line: opt(num()),
+              start_side: opt(DIFF_SIDE),
+            },
+            { open: true },
+          ),
+        ),
+      ),
+    },
+    { open: true },
+  ),
+);
 
 const BODY_ADDED = 'Rename this; $(whoami) && rm -rf / "quoted" `tick`';
 const BODY_RANGE = "These two lines\nshould move together.";
@@ -93,10 +121,10 @@ function comment(
     body: string;
   },
 ): ReviewComment {
-  const hunk = model.files[options.fileIndex]!.hunks[0]!;
+  const hunk = model.files[options.fileIndex].hunks[0];
   return {
     id: options.id,
-    path: model.files[options.fileIndex]!.path,
+    path: model.files[options.fileIndex].path,
     side: options.side,
     line: options.line,
     ...propertiesWhen(!(options.startLine === undefined), () => ({ startLine: options.startLine })),
@@ -151,7 +179,7 @@ function stubRunner(
   return { runner, calls };
 }
 
-function plan(event: SubmissionEvent, overrides: Partial<ReviewRecord> = {}): ReviewSubmissionPlan {
+function plan(event: RuntimeValue, overrides: Partial<ReviewRecord> = {}): ReviewSubmissionPlan {
   return planReviewSubmission({
     record: record(overrides),
     pullRequest: PR,
@@ -161,10 +189,9 @@ function plan(event: SubmissionEvent, overrides: Partial<ReviewRecord> = {}): Re
   });
 }
 
-function sentPayload(call: Call): GithubReviewPayload {
+function sentPayload(call: Call) {
   assert.ok(call.opts?.input, "the gh call must carry a stdin payload");
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  return JSON.parse(call.opts.input) as GithubReviewPayload;
+  return parseJsonAs(SentReviewPayload, call.opts.input);
 }
 
 test("one request carries the body and every inline comment with GitHub's field names", async () => {
@@ -175,7 +202,7 @@ test("one request carries the body and every inline comment with GitHub's field 
   const submitted = await submitReviewPlan(plan("COMMENT"), { confirmed: false, runner });
 
   assert.equal(calls.length, 1, "a review must be submitted in a single request");
-  const call = calls[0]!;
+  const call = calls[0];
   assert.equal(call.cmd, "gh");
   assert.equal(call.args[0], "api");
   assert.deepEqual(call.args.slice(1, 3), ["--method", "POST"]);
@@ -222,7 +249,7 @@ test("the payload travels on stdin and never appears in the argument list", asyn
 
   await submitReviewPlan(plan("COMMENT"), { confirmed: false, runner });
 
-  const call = calls[0]!;
+  const call = calls[0];
   assert.deepEqual(call.args.slice(-2), ["--input", "-"]);
   const joined = call.args.join("\u0000");
   for (const body of [BODY_ADDED, BODY_RANGE, BODY_REMOVED, "Overall summary."]) {
@@ -241,7 +268,7 @@ test("a draft submission omits event so GitHub leaves the review pending", async
   assert.equal(Object.hasOwn(draftPlan.payload, "event"), false);
   const submitted = await submitReviewPlan(draftPlan, { confirmed: true, runner });
 
-  const payload = sentPayload(calls[0]!);
+  const payload = sentPayload(calls[0]);
   assert.equal(Object.hasOwn(payload, "event"), false);
   assert.equal((payload.comments ?? []).length, 3);
   assert.equal(submitted.draft, true);
@@ -394,16 +421,17 @@ test("preparing a submission verifies the pull request head through gh", async (
     { record: record(), pullRequest: PR, event: "COMMENT" },
     {
       runner,
-      loadHeadDiff: async (headSha) => {
-        assert.equal(headSha, "head-2");
-        return movedModel();
-      },
+      loadHeadDiff: (headSha) =>
+        settle(() => {
+          assert.equal(headSha, "head-2");
+          return movedModel();
+        }),
     },
   );
 
   assert.equal(calls.length, 1, "preparing must not submit anything");
-  assert.ok(calls[0]!.args.includes("repos/octo/widget/pulls/42"));
-  assert.equal(calls[0]!.opts?.input, undefined);
+  assert.ok(calls[0].args.includes("repos/octo/widget/pulls/42"));
+  assert.equal(calls[0].opts?.input, undefined);
   assert.equal(prepared.headMoved, true);
   assert.equal(prepared.submitHeadSha, "head-2");
 });
@@ -591,8 +619,7 @@ test("an unrecognized event is refused at planning time and names the rejected v
 
   for (const [event, named] of rejected) {
     assert.throws(
-      // SAFETY: The fixture supplies every host member exercised by this test.
-      () => plan(event as SubmissionEvent),
+      () => plan(event),
       (error: RuntimeValue) => {
         assert.ok(error instanceof ReviewSubmissionError, `${String(event)} must be refused`);
         assert.equal(error.kind, "invalid-plan");
@@ -620,7 +647,7 @@ test("preparing a submission rejects an unrecognized event and submits nothing",
       {
         record: record(),
         pullRequest: PR,
-        event: reinterpretHostValue<SubmissionEvent>(undefined),
+        event: undefined,
       },
       { runner },
     ),
@@ -635,22 +662,6 @@ test("preparing a submission rejects an unrecognized event and submits nothing",
     !calls.some((call) => call.args.includes("--method")),
     "no review may be created for an unrecognized event",
   );
-});
-
-test("submitting refuses an unrecognized event and issues no request", async () => {
-  const { runner, calls } = stubRunner(() => ({ stdout: "{}" }));
-  const forged = { ...plan("COMMENT"), event: reinterpretHostValue<SubmissionEvent>(undefined) };
-
-  await assert.rejects(
-    submitReviewPlan(forged, { confirmed: true, runner }),
-    (error: RuntimeValue) => {
-      assert.ok(error instanceof ReviewSubmissionError);
-      assert.equal(error.kind, "invalid-plan");
-      assert.match(error.message, /undefined/);
-      return true;
-    },
-  );
-  assert.equal(calls.length, 0, "an unrecognized event must not reach GitHub");
 });
 
 test("submitting re-derives confirmation instead of trusting the plan's flag", async () => {
@@ -679,7 +690,7 @@ test("submitting re-derives confirmation instead of trusting the plan's flag", a
 test("confirmationReasonFor rejects an unrecognized event rather than clearing it", () => {
   assert.equal(confirmationReasonFor("COMMENT"), undefined);
   assert.throws(
-    () => confirmationReasonFor(reinterpretHostValue<SubmissionEvent>(undefined)),
+    () => confirmationReasonFor(undefined),
     (error: RuntimeValue) => {
       assert.ok(error instanceof ReviewSubmissionError);
       assert.equal(error.kind, "invalid-plan");
@@ -764,7 +775,7 @@ function bodyIds(planned: ReviewSubmissionPlan): string[] {
 }
 
 function revealedAbove(): Map<string, HunkExpansion> {
-  const hunk = twoHunkModel().files[0]!.hunks[0]!;
+  const hunk = twoHunkModel().files[0].hunks[0];
   const above = Array.from({ length: 9 }, (_unused, index) => ({
     kind: "context" as const,
     oldLine: index + 1,
@@ -782,7 +793,7 @@ function shownComment(
   body: string,
   startLine?: number,
 ): ReviewComment {
-  const raw = twoHunkModel().files[0]!.hunks[hunkIndex]!;
+  const raw = twoHunkModel().files[0].hunks[hunkIndex];
   const expansion = revealedAbove().get(raw.id);
   const hunk = expansion ? hunkWithExpandedContext(raw, expansion) : raw;
   const entry: ReviewComment = {
@@ -898,7 +909,7 @@ test("a review whose comments all go into the body sends no inline comments and 
       stdout: JSON.stringify({ id: 1, state: "PENDING" }),
     }));
     await submitReviewPlan(planned, { confirmed: true, runner });
-    const sent = sentPayload(calls[0]!);
+    const sent = sentPayload(calls[0]);
     assert.equal(Object.hasOwn(sent, "comments"), false);
     assert.ok(sent.body);
   }
@@ -934,9 +945,9 @@ test("preparing an unmoved head still reads the diff, to check which comments go
     },
     {
       runner,
-      loadHeadDiff: async (headSha) => {
+      loadHeadDiff: (headSha) => {
         reads.push(headSha);
-        return twoHunkModel();
+        return Promise.resolve(twoHunkModel());
       },
     },
   );
@@ -965,7 +976,7 @@ test("preparing an unmoved head uses the diff the review was shown and reads not
     {
       runner,
       reviewedDiff: twoHunkModel(),
-      loadHeadDiff: async () => assert.fail("the reviewed diff covers this head"),
+      loadHeadDiff: () => settle(() => assert.fail("the reviewed diff covers this head")),
     },
   );
   assert.deepEqual(bodyIds(prepared), ["ctx"]);

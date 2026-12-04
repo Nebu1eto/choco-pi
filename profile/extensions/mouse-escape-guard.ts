@@ -46,18 +46,26 @@ export function installMouseEscapeGuard(ctx: GuardContext, stdin: RawInput): Ins
   if (target === undefined) return undefined;
   const guard = new MouseEscapeGuard({
     now: () => performance.now(),
-    replay: (data) => target.handleTerminalInput(data),
+    replay: (data) => {
+      target.handleTerminalInput(data);
+    },
     after: (ms, run) => {
       const timer = setTimeout(run, ms);
-      return () => clearTimeout(timer);
+      return () => {
+        clearTimeout(timer);
+      };
     },
     afterPendingInput: (run) => {
       const immediate = setImmediate(run);
-      return () => clearImmediate(immediate);
+      return () => {
+        clearImmediate(immediate);
+      };
     },
   });
   const unsubscribe = ctx.ui.onTerminalInput((data) => guard.handleInput(data));
-  const observe: RawInputListener = (chunk) => guard.observeRaw(rawInputText(chunk));
+  const observe: RawInputListener = (chunk) => {
+    guard.observeRaw(rawInputText(chunk));
+  };
   stdin.prependListener("data", observe);
   let disposed = false;
   return {

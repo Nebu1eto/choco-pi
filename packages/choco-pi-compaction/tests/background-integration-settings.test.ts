@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { agentSettingsPath, readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
 
 import { codexBackgroundAccountScope } from "../../choco-pi-codex/src/adapter/compaction/background-v2.ts";
 import { ANTHROPIC_BACKEND_ID } from "../src/anthropic/backend.ts";
@@ -12,12 +24,18 @@ import { DEFAULT_BACKGROUND_COMPACTION_SETTINGS } from "../src/background/contra
 import {
   ANTHROPIC_BACKEND_SETTING_ID,
   backgroundCompactionActive,
+  BACKGROUND_COMPACTION_SETTINGS_SECTION,
   backgroundSettingsPaths,
+  backgroundSettingsSectionLocation,
   CODEX_BACKEND_SETTING_ID,
   deriveBackgroundLanes,
   globalBackgroundSettingsPath,
   isBackendEnabled,
+  loadAgentBackgroundSettings,
   loadBackgroundSettings,
+  loadEffectiveBackgroundSettings,
+  migrateGlobalBackgroundSettings,
+  projectBackgroundSettingsPath,
   SidecarRefusedError,
   TEXT_BACKEND_SETTING_ID,
   writeGlobalBackgroundEnabled,
@@ -26,6 +44,7 @@ import {
 } from "../src/background/settings.ts";
 import { TEXT_BACKEND_ID } from "../src/background/text-backend.ts";
 import { resolveProviderScope } from "../src/extension.ts";
+import { readCodexCompactionSnapshot } from "../src/session-state.ts";
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-background-settings-"));
@@ -77,42 +96,136 @@ for (const [name, text, fragment] of [
   });
 }
 
-test("an untrusted project cannot supply the sidecar", () => {
+async function readSection(agentDir: string) {
+  const read = await readChocoPiSectionResult(agentDir, BACKGROUND_COMPACTION_SETTINGS_SECTION);
+  if (read.kind === "invalid") assert.fail(read.diagnostic);
+  return read.kind === "ok" ? read.value : undefined;
+}
+
+test("no project file is a settings source, trusted or not", () => {
   const trusted = backgroundSettingsPaths({ cwd: "/p", agentDir: "/a", projectTrusted: true });
   const untrusted = backgroundSettingsPaths({ cwd: "/p", agentDir: "/a", projectTrusted: false });
-  assert.equal(trusted[0], join("/p", ".pi", "extensions", "background-compaction.json"));
-  assert.equal(trusted[1], join("/a", "extensions", "background-compaction.json"));
-  assert.equal(trusted.length, 3);
-  assert.ok(trusted[2]?.endsWith(join("profile", "extensions", "background-compaction.json")));
-  assert.deepEqual(untrusted, trusted.slice(1));
+  assert.equal(trusted[0], join("/a", "extensions", "background-compaction.json"));
+  assert.equal(trusted.length, 2);
+  assert.ok(trusted[1]?.endsWith(join("profile", "extensions", "background-compaction.json")));
+  assert.deepEqual(untrusted, trusted);
 });
 
-test("the Preferences switch writes an owner-only global sidecar a trusted project still overrides", async () => {
+test("the Preferences switch writes chocoPi.backgroundCompaction and a project file is ignored", async () => {
   await withDir(async (dir) => {
     const location = {
       cwd: join(dir, "project"),
       agentDir: join(dir, "agent"),
       projectTrusted: true,
     };
-    const global = globalBackgroundSettingsPath(location.agentDir);
+    const settingsPath = agentSettingsPath(location.agentDir);
     await writeGlobalBackgroundEnabled(location.agentDir, true);
-    assert.deepEqual(JSON.parse(await readFile(global, "utf8")), { enabled: true, text: true });
-    assert.equal((await stat(global)).mode & 0o777, 0o600);
-    assert.deepEqual(
-      await readdir(dirname(global)),
-      ["background-compaction.json"],
-      "no temp file",
-    );
-    const paths = backgroundSettingsPaths(location);
-    assert.equal((await loadBackgroundSettings(paths)).source, global);
-    const project = paths[0] ?? "";
+    assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), {
+      chocoPi: { backgroundCompaction: { enabled: true, text: true } },
+    });
+    assert.equal((await stat(settingsPath)).mode & 0o777, 0o600);
+    assert.deepEqual(await readdir(location.agentDir), ["settings.json"], "no temp file");
+    const sectionLocation = backgroundSettingsSectionLocation(location.agentDir);
+    assert.equal((await loadAgentBackgroundSettings(location.agentDir)).source, sectionLocation);
+    const project = projectBackgroundSettingsPath(location.cwd);
     await mkdir(dirname(project), { recursive: true });
     await writeFile(project, JSON.stringify({ enabled: false }));
-    const loaded = await loadBackgroundSettings(paths);
-    assert.equal(loaded.source, project);
-    assert.equal(loaded.settings.enabled, false);
+    const loaded = await loadEffectiveBackgroundSettings(location, {
+      openaiServerSide: false,
+      anthropicServerSide: false,
+    });
+    assert.equal(loaded.source, sectionLocation);
+    assert.equal(loaded.settings.enabled, true);
   });
 });
+
+test("the legacy global sidecar moves into chocoPi.backgroundCompaction once", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const legacy = globalBackgroundSettingsPath(agentDir);
+    const settingsPath = agentSettingsPath(agentDir);
+    const document = { enabled: false, prepareAt: 0.6, codexNative: true };
+    await mkdir(dirname(legacy), { recursive: true });
+    await writeFile(legacy, JSON.stringify(document));
+    await writeFile(settingsPath, JSON.stringify({ theme: "dark" }));
+    const before = await loadAgentBackgroundSettings(agentDir);
+    assert.equal(before.source, legacy, "read-only fallback before the move");
+    assert.equal(before.settings.enabled, false);
+
+    assert.equal((await migrateGlobalBackgroundSettings(agentDir)).kind, "migrated");
+    assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), {
+      theme: "dark",
+      chocoPi: { backgroundCompaction: document },
+    });
+    await assert.rejects(stat(legacy), { code: "ENOENT" });
+    assert.deepEqual(JSON.parse(await readFile(`${legacy}.migrated`, "utf8")), document);
+    const after = await loadAgentBackgroundSettings(agentDir);
+    assert.equal(after.source, backgroundSettingsSectionLocation(agentDir));
+    assert.equal(after.settings.prepareAt, 0.6);
+
+    const migratedText = await readFile(settingsPath, "utf8");
+    assert.equal(
+      (await migrateGlobalBackgroundSettings(agentDir)).kind,
+      "already-present",
+      "second run",
+    );
+    assert.equal(await readFile(settingsPath, "utf8"), migratedText, "second run is a no-op");
+
+    await writeFile(legacy, JSON.stringify({ enabled: true, text: false }));
+    assert.equal((await migrateGlobalBackgroundSettings(agentDir)).kind, "already-present");
+    assert.deepEqual(await readSection(agentDir), document, "the existing section wins");
+    assert.equal(await readFile(settingsPath, "utf8"), migratedText);
+  });
+});
+
+test("an invalid legacy sidecar stays in place and still disables the feature", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const legacy = globalBackgroundSettingsPath(agentDir);
+    await mkdir(dirname(legacy), { recursive: true });
+    await writeFile(legacy, JSON.stringify({ enabled: true, prepareAt: 0.2, hysteresis: 0.3 }));
+    assert.equal((await migrateGlobalBackgroundSettings(agentDir)).kind, "legacy-invalid");
+    assert.equal(await readSection(agentDir), undefined);
+    assert.ok((await stat(legacy)).isFile(), "left in place");
+    const loaded = await loadAgentBackgroundSettings(agentDir);
+    assert.equal(loaded.settings.enabled, false);
+    assert.ok(loaded.diagnostic?.startsWith(legacy), loaded.diagnostic);
+    const lanes = deriveBackgroundLanes({ openaiServerSide: false, anthropicServerSide: false });
+    await assert.rejects(
+      writeGlobalBackgroundSettings(agentDir, { enabled: true, lanes }),
+      (error) => error instanceof SidecarRefusedError,
+    );
+    assert.equal(await readSection(agentDir), undefined, "the refused write adds no section");
+  });
+});
+
+for (const [name, settingsText] of [
+  ["malformed JSON", "{ not json"],
+  ["a scalar chocoPi", JSON.stringify({ chocoPi: 3 })],
+  ["an array chocoPi", JSON.stringify({ chocoPi: [] })],
+] as const) {
+  test(`settings.json with ${name} disables the feature instead of falling back`, async () => {
+    await withDir(async (dir) => {
+      const agentDir = join(dir, "agent");
+      const legacy = globalBackgroundSettingsPath(agentDir);
+      await mkdir(dirname(legacy), { recursive: true });
+      await writeFile(legacy, JSON.stringify({ enabled: true, text: true }));
+      await writeFile(agentSettingsPath(agentDir), settingsText);
+      const loaded = await loadEffectiveBackgroundSettings(
+        { cwd: dir, agentDir, projectTrusted: false },
+        { openaiServerSide: false, anthropicServerSide: false },
+      );
+      assert.equal(loaded.settings.enabled, false);
+      assert.equal(backgroundCompactionActive(loaded.settings), false);
+      const diagnostic = loaded.diagnostic ?? "";
+      assert.ok(diagnostic.includes(agentSettingsPath(agentDir)), diagnostic);
+      assert.ok(diagnostic.includes("disabled"), diagnostic);
+      await unlink(legacy);
+      const withoutSidecar = await loadAgentBackgroundSettings(agentDir);
+      assert.equal(withoutSidecar.settings.enabled, false, "no sidecar still fails closed");
+    });
+  });
+}
 
 test("the vendor compaction rows derive the backend switches", () => {
   const table: readonly [boolean, boolean, boolean, boolean][] = [
@@ -167,51 +280,143 @@ test("with no sidecar the default switches are on and the native lanes follow th
 test("the derived writer keeps other keys, skips unchanged files and refuses malformed ones", async () => {
   await withDir(async (dir) => {
     const agentDir = join(dir, "agent");
-    const global = globalBackgroundSettingsPath(agentDir);
+    const settingsPath = agentSettingsPath(agentDir);
     const lanes = deriveBackgroundLanes({ openaiServerSide: true, anthropicServerSide: false });
     assert.equal(
       await writeGlobalBackgroundSettings(agentDir, { lanes, onlyIfExists: true }),
       false,
-      "a missing sidecar stays missing",
+      "a missing section stays missing",
     );
-    await assert.rejects(readFile(global, "utf8"), { code: "ENOENT" });
+    await assert.rejects(readFile(settingsPath, "utf8"), { code: "ENOENT" });
 
     assert.equal(await writeGlobalBackgroundSettings(agentDir, { enabled: true, lanes }), true);
-    assert.deepEqual(JSON.parse(await readFile(global, "utf8")), {
+    assert.deepEqual(await readSection(agentDir), {
       text: true,
       codexNative: true,
       anthropicNative: false,
       enabled: true,
     });
-    assert.equal((await stat(global)).mode & 0o777, 0o600);
+    assert.equal((await stat(settingsPath)).mode & 0o777, 0o600);
 
     await writeFile(
-      global,
-      JSON.stringify({ enabled: true, prepareAt: 0.6, anthropicNative: true }),
+      settingsPath,
+      JSON.stringify({
+        theme: "dark",
+        chocoPi: { backgroundCompaction: { enabled: true, prepareAt: 0.6, anthropicNative: true } },
+      }),
     );
     assert.equal(await writeGlobalBackgroundSettings(agentDir, { lanes }), true);
     assert.deepEqual(
-      JSON.parse(await readFile(global, "utf8")),
-      { enabled: true, prepareAt: 0.6, anthropicNative: false, text: true, codexNative: true },
-      "the master switch and tunables are kept",
+      JSON.parse(await readFile(settingsPath, "utf8")),
+      {
+        theme: "dark",
+        chocoPi: {
+          backgroundCompaction: {
+            enabled: true,
+            prepareAt: 0.6,
+            anthropicNative: false,
+            text: true,
+            codexNative: true,
+          },
+        },
+      },
+      "the master switch, tunables and other settings are kept",
     );
+    const unchanged = await readFile(settingsPath, "utf8");
     assert.equal(
       await writeGlobalBackgroundSettings(agentDir, { lanes, onlyIfExists: true }),
       false,
-      "an unchanged file is not rewritten",
+      "an unchanged section is not rewritten",
     );
+    assert.equal(await readFile(settingsPath, "utf8"), unchanged);
 
-    await writeFile(global, "{ enabled: true");
-    await assert.rejects(
-      writeGlobalBackgroundSettings(agentDir, { lanes }),
-      (error) => error instanceof SidecarRefusedError,
-    );
-    assert.equal(await readFile(global, "utf8"), "{ enabled: true", "file untouched");
-    assert.deepEqual(
-      await readdir(dirname(global)),
-      ["background-compaction.json"],
-      "no temp file",
-    );
+    for (const text of [
+      "{ enabled: true",
+      JSON.stringify({ chocoPi: { backgroundCompaction: { enabled: true, turbo: true } } }),
+    ]) {
+      await writeFile(settingsPath, text);
+      await assert.rejects(
+        writeGlobalBackgroundSettings(agentDir, { lanes }),
+        (error) => error instanceof SidecarRefusedError,
+      );
+      assert.equal(await readFile(settingsPath, "utf8"), text, "file untouched");
+      assert.deepEqual(await readdir(agentDir), ["settings.json"], "no temp file");
+    }
+  });
+});
+
+test("the Codex compaction layer comes from chocoPi.codex, else the legacy global file", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      const legacy = join(agentDir, "choco-pi-codex.json");
+      await mkdir(agentDir, { recursive: true });
+      await writeFile(
+        legacy,
+        JSON.stringify({
+          compaction: { responsesCompaction: true },
+          scope: { additionalProviders: ["Acme"] },
+        }),
+      );
+      assert.deepEqual(await readCodexCompactionSnapshot(dir, false), {
+        responsesCompaction: true,
+        additionalProviders: ["acme"],
+      });
+      await writeFile(
+        agentSettingsPath(agentDir),
+        JSON.stringify({ chocoPi: { codex: { compaction: { responsesCompaction: false } } } }),
+      );
+      assert.deepEqual(await readCodexCompactionSnapshot(dir, false), {
+        responsesCompaction: false,
+        additionalProviders: [],
+      });
+      assert.ok((await stat(legacy)).isFile(), "the legacy file is never moved here");
+    } finally {
+      if (previous === undefined) Reflect.deleteProperty(process.env, "PI_CODING_AGENT_DIR");
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
+  });
+});
+
+test("a trusted project file that aliases the global codex file is not a project layer", async () => {
+  await withDir(async (dir) => {
+    const agentDir = join(dir, "agent");
+    const project = join(dir, "project");
+    const projectFile = join(project, ".pi", "choco-pi-codex.json");
+    const legacy = join(agentDir, "choco-pi-codex.json");
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await mkdir(agentDir, { recursive: true });
+      await mkdir(dirname(projectFile), { recursive: true });
+      await writeFile(legacy, JSON.stringify({ compaction: { responsesCompaction: true } }));
+      await writeFile(
+        agentSettingsPath(agentDir),
+        JSON.stringify({ chocoPi: { codex: { compaction: { responsesCompaction: false } } } }),
+      );
+      const off = { responsesCompaction: false, additionalProviders: [] };
+
+      await writeFile(projectFile, JSON.stringify({ compaction: { responsesCompaction: true } }));
+      assert.equal(
+        (await readCodexCompactionSnapshot(project, true)).responsesCompaction,
+        true,
+        "a real project file is a layer",
+      );
+
+      await unlink(projectFile);
+      await symlink(legacy, projectFile);
+      assert.deepEqual(await readCodexCompactionSnapshot(project, true), off, "global alias");
+
+      await unlink(projectFile);
+      await rename(legacy, `${legacy}.migrated`);
+      await symlink(`${legacy}.migrated`, projectFile);
+      assert.deepEqual(await readCodexCompactionSnapshot(project, true), off, "migrated alias");
+    } finally {
+      if (previous === undefined) Reflect.deleteProperty(process.env, "PI_CODING_AGENT_DIR");
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
   });
 });
 
@@ -252,7 +457,7 @@ test("Codex sessions get an OAuth scope bound to the hashed account", async () =
     maxTokens: 1_000,
   };
   const registry = (apiKey: string) => ({
-    getApiKeyAndHeaders: async () => ({ ok: true as const, apiKey, headers: {} }),
+    getApiKeyAndHeaders: () => Promise.resolve({ ok: true as const, apiKey, headers: {} }),
   });
   const on = { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, enabled: true, codexNative: true };
   const scope = await resolveProviderScope(model, registry(token), on);

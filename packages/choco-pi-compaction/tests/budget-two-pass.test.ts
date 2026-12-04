@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -15,7 +16,7 @@ import { compactionExtension, type CompactionHost, createCompactionHost } from "
 const HISTORY_PASS_TEXT = "## Goal\nhistory pass output marker";
 
 async function hostFor(contextWindow: number, keepRecentTokens = 200): Promise<CompactionHost> {
-  return await createCompactionHost({
+  return createCompactionHost({
     keepRecentTokens,
     reserveTokens: 1_000,
     contextWindow,

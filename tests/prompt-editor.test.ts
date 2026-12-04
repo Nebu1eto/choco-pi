@@ -1,11 +1,13 @@
 import {
-  reinterpretHostValue,
+  isNumber,
+  isRuntimeMap,
+  isRuntimeRecord,
   type RuntimeValue,
 } from "../profile/extensions/lib/runtime-values.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionAPI, ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent";
-import { Editor, type EditorComponent } from "@earendil-works/pi-tui";
+import type { ExtensionContext, InputEvent } from "@earendil-works/pi-coding-agent";
+import { Editor, type EditorComponent, type EditorTheme } from "@earendil-works/pi-tui";
 import {
   createPromptEditor,
   createPromptStashController,
@@ -16,6 +18,15 @@ import {
   type PromptStash,
   type PromptStashStore,
 } from "../profile/extensions/prompt-editor.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeTui,
+  testKeybindings,
+} from "./helpers/host-fixtures.ts";
+import { ownPropertyValue } from "./helpers/runtime-load.ts";
 
 type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
@@ -25,33 +36,36 @@ type EditorFixtureInternals = EditorComponent & {
   pasteCounter: number;
 };
 
+const EDITOR_THEME: EditorTheme = {
+  borderColor: (text) => text,
+  selectList: {
+    selectedPrefix: (text) => text,
+    selectedText: (text) => text,
+    description: (text) => text,
+    scrollInfo: (text) => text,
+    noMatch: (text) => text,
+  },
+};
+
+const ZENTUI_FACTORY_KEY = Symbol.for("pi-zentui.editor-factory");
+
+class SubmittingEditor extends Editor {
+  override handleInput(data: string): void {
+    if (data === "\r") this.onSubmit?.(this.getText());
+  }
+}
+
+function hasFixtureInternals(editor: EditorComponent): editor is EditorFixtureInternals {
+  return (
+    isRuntimeRecord(ownPropertyValue(editor, "state")) &&
+    isRuntimeMap(ownPropertyValue(editor, "pastes")) &&
+    isNumber(ownPropertyValue(editor, "pasteCounter"))
+  );
+}
+
 function editorFixture(initialText = "draft"): EditorComponent {
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  const editor = Object.assign(Object.create(Editor.prototype) as EditorComponent, {
-    state: { lines: [initialText], cursorLine: 0, cursorCol: initialText.length },
-    pastes: new Map<number, string>(),
-    pasteCounter: 0,
-    undoStack: { clear: () => {} },
-    historyIndex: -1,
-    historyDraft: null,
-    scrollOffset: 0,
-    preferredVisualCol: null,
-    snappedFromCursorCol: null,
-    lastAction: null,
-    render() {
-      return [this.state.lines.join("\n")];
-    },
-    invalidate: () => {},
-    getText() {
-      return this.state.lines.join("\n");
-    },
-    setText(value: string) {
-      this.state = { lines: value.split("\n"), cursorLine: 0, cursorCol: value.length };
-    },
-    handleInput(this: EditorComponent, data: string) {
-      if (data === "\r") this.onSubmit?.(this.getText());
-    },
-  });
+  const editor = new SubmittingEditor(makeTui(), EDITOR_THEME);
+  editor.setText(initialText);
   return editor;
 }
 
@@ -67,8 +81,6 @@ function memoryStore(): PromptStashStore & { value: PromptStash | undefined } {
   };
 }
 
-type Handler = (event: RuntimeValue, ctx: ExtensionContext) => RuntimeValue;
-
 type Harness = {
   emit(name: string, event: RuntimeValue): RuntimeValue;
   widgets: Array<string[] | undefined>;
@@ -78,54 +90,58 @@ type Harness = {
 };
 
 function zentuiFactory(text = ""): EditorFactory {
-  return Object.assign(
-    reinterpretHostValue<EditorFactory>(() => editorFixture(text)),
-    { [Symbol.for("pi-zentui.editor-factory")]: true },
-  );
+  const factory: EditorFactory = () => editorFixture(text);
+  return Object.assign(factory, { [ZENTUI_FACTORY_KEY]: true });
 }
 
-function startHarness(store: PromptStashStore): Harness {
-  const handlers = new Map<string, Handler>();
+function factoryOwnership(factory: EditorFactory | undefined): RuntimeValue {
+  return ownPropertyValue(factory, ZENTUI_FACTORY_KEY);
+}
+
+async function startHarness(store: PromptStashStore): Promise<Harness> {
   const scheduled: Array<() => void> = [];
+  const extension = await loadFixtureExtension(
+    createPromptEditor({
+      store,
+      agentDir: () => "/nonexistent/choco-pi-prompt-editor-agent",
+      schedule: (callback) => scheduled.push(callback),
+    }),
+  );
   const harness: Harness = {
     widgets: [],
     scheduled,
     current: zentuiFactory(),
     emit(name, event) {
-      return handlers.get(name)?.(event, ctx);
+      let result: RuntimeValue;
+      for (const handler of extension.handlers(name)) result = handler(event, ctx);
+      return result;
     },
     build(requestRender = () => {}) {
       const factory = harness.current;
       assert.ok(factory);
-      return reinterpretHostValue<EditorFixtureInternals>(
-        factory(
-          reinterpretHostValue<Parameters<EditorFactory>[0]>({ requestRender }),
-          reinterpretHostValue<Parameters<EditorFactory>[1]>(undefined),
-          reinterpretHostValue<Parameters<EditorFactory>[2]>(undefined),
-        ),
-      );
+      const tui = makeTui();
+      tui.requestRender = requestRender;
+      const editor = factory(tui, EDITOR_THEME, testKeybindings());
+      assert.ok(hasFixtureInternals(editor), "the factory builds an Editor");
+      return editor;
     },
   };
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  const ctx = makeExtensionContext({
     mode: "tui",
     cwd: "/nonexistent/choco-pi-prompt-editor-test",
-    sessionManager: { getSessionId: () => "prompt-editor-test-session" },
-    ui: {
-      setWidget: (_key: string, lines: string[] | undefined) => harness.widgets.push(lines),
+    sessionManager: makeReadonlySessionManager({
+      getSessionId: () => "prompt-editor-test-session",
+    }),
+    ui: makeExtensionUIContext({
+      setWidget: (_key, content) => {
+        harness.widgets.push(Array.isArray(content) ? content : undefined);
+      },
       getEditorComponent: () => harness.current,
-      setEditorComponent: (factory: EditorFactory | undefined) => {
+      setEditorComponent: (factory) => {
         harness.current = factory;
       },
-    },
+    }),
   });
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (name: string, handler: Handler) => handlers.set(name, handler),
-  });
-  createPromptEditor({
-    store,
-    agentDir: () => "/nonexistent/choco-pi-prompt-editor-agent",
-    schedule: (callback) => scheduled.push(callback),
-  })(pi);
   harness.emit("session_start", { type: "session_start", reason: "startup" });
   return harness;
 }
@@ -160,31 +176,18 @@ test("prompt stash decorates the Zentui editor without changing Editor identity"
 });
 
 test("prompt factory preserves Zentui ownership symbols and editor identity", () => {
-  const zentuiKey = Symbol.for("pi-zentui.editor-factory");
-  const base = reinterpretHostValue<EditorFactory & { [zentuiKey]?: boolean }>(() =>
-    editorFixture(),
-  );
-  base[zentuiKey] = true;
+  const base = zentuiFactory("draft");
   const wrapped = wrapPromptEditorFactory(base, { onStashChange: () => {} });
-  const editor = wrapped(
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    { requestRender: () => {} } as never,
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    undefined as never,
-    // SAFETY: The fixture supplies every host member exercised by this test.
-    undefined as never,
-  );
+  const editor = wrapped(makeTui(), EDITOR_THEME, testKeybindings());
 
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal((wrapped as typeof base)[zentuiKey], true);
+  assert.equal(factoryOwnership(wrapped), true);
   assert.equal(editor instanceof Editor, true);
 });
 
 test("prompt editor installation waits for the standalone Zentui factory", () => {
-  const zentuiKey = Symbol.for("pi-zentui.editor-factory");
-  const plain = reinterpretHostValue<EditorFactory>(() => editorFixture());
-  const zentui = Object.assign(reinterpretHostValue<EditorFactory>(plain.bind(undefined)), {
-    [zentuiKey]: true,
+  const plain: EditorFactory = () => editorFixture();
+  const zentui = Object.assign(plain.bind(undefined), {
+    [ZENTUI_FACTORY_KEY]: true,
   });
   let current = plain;
   const scheduled: Array<() => void> = [];
@@ -207,8 +210,7 @@ test("prompt editor installation waits for the standalone Zentui factory", () =>
   current = zentui;
   scheduled.shift()?.();
   assert.notEqual(current, zentui);
-  // SAFETY: The fixture supplies every host member exercised by this test.
-  assert.equal((current as { [zentuiKey]?: boolean })[zentuiKey], true);
+  assert.equal(factoryOwnership(current), true);
 });
 
 test("submitting while stashed does not restore the draft", () => {
@@ -250,7 +252,6 @@ test("an async submit handler leaves the stash intact", () => {
   let pending: Promise<void> | undefined;
   editor.onSubmit = () => {
     pending = new Promise<void>(() => {});
-    return pending;
   };
 
   editor.handleInput("\x13");
@@ -260,9 +261,9 @@ test("an async submit handler leaves the stash intact", () => {
   assert.deepEqual(store.get()?.state.lines, ["draft"]);
 });
 
-test("an interactive input event restores lines, cursor, and pastes", () => {
+test("an interactive input event restores lines, cursor, and pastes", async () => {
   const store = memoryStore();
-  const harness = startHarness(store);
+  const harness = await startHarness(store);
   harness.scheduled.shift()?.();
   let renders = 0;
   const decorated = harness.build(() => {
@@ -318,19 +319,19 @@ test("a replacement editor sharing the store sees the stash", () => {
   assert.deepEqual(changes, [true, false]);
 });
 
-test("session_start re-shows the stash widget when the store holds a draft", () => {
+test("session_start re-shows the stash widget when the store holds a draft", async () => {
   const store = memoryStore();
   store.set({
     state: { lines: ["kept"], cursorLine: 0, cursorCol: 4 },
     pastes: new Map(),
     pasteCounter: 0,
   });
-  const harness = startHarness(store);
+  const harness = await startHarness(store);
   assert.deepEqual(harness.widgets, [["Prompt stashed - Ctrl+S to restore"]]);
   harness.emit("session_shutdown", { type: "session_shutdown" });
 });
 
-test("restore is a no-op once the session generation changes", () => {
+test("restore is a no-op once the session generation changes", async () => {
   const store = memoryStore();
   const controller = createPromptStashController();
   const editor = decoratePromptEditor(
@@ -349,7 +350,7 @@ test("restore is a no-op once the session generation changes", () => {
   assert.equal(editor.getText(), "");
   assert.notEqual(store.get(), undefined);
 
-  const harness = startHarness(store);
+  const harness = await startHarness(store);
   harness.scheduled.shift()?.();
   const live = harness.build();
   harness.emit("session_shutdown", { type: "session_shutdown" });
@@ -358,9 +359,9 @@ test("restore is a no-op once the session generation changes", () => {
   assert.notEqual(store.get(), undefined);
 });
 
-test("closing a dialog re-decorates a fresh Zentui editor factory", () => {
+test("closing a dialog re-decorates a fresh Zentui editor factory", async () => {
   const store = memoryStore();
-  const harness = startHarness(store);
+  const harness = await startHarness(store);
   harness.scheduled.shift()?.();
   const installed = harness.current;
   harness.emit("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt", kind: "custom" });

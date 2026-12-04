@@ -17,12 +17,17 @@ import {
   formatSubagentLimits,
   MAX_CONCURRENT_SANITY_CAP,
   registerSubagentStatusMessage,
+  subagentStatusMessage,
   type SubagentLimitController,
   type SubagentReminderSource,
 } from "../src/limits.ts";
 import { sanitizeSettings } from "../src/settings.ts";
 import type { AgentRecord } from "../src/types.ts";
 import { FleetPanel } from "../src/ui/fleet-panel.ts";
+import { toolSchemaValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
+import { loadExtension } from "./fixtures/load-extension.ts";
+import { modellessHost } from "./sdk-fixture.ts";
 
 interface AgentManagerSchedulerFixture {
   runningBackground: number;
@@ -60,21 +65,14 @@ interface CapturedStatusHandler {
   handler: BeforeAgentStartHandler;
 }
 
-function captureSubagentStatusHandler(source: SubagentReminderSource): CapturedStatusHandler {
-  let registeredEvent: string | undefined;
-  let handler: BeforeAgentStartHandler | undefined;
-  // SAFETY: This fake implements the only ExtensionAPI member the registration accesses.
-  registerSubagentStatusMessage(
-    {
-      on(event: string, candidate: BeforeAgentStartHandler) {
-        registeredEvent = event;
-        handler = candidate;
-      },
-    } as never,
-    source,
-  );
-  if (handler === undefined) throw new Error("subagent status handler was not registered");
-  return { registeredEvent, handler };
+async function captureSubagentStatusHandler(
+  source: SubagentReminderSource,
+): Promise<CapturedStatusHandler> {
+  const loaded = await loadExtension((api) => {
+    registerSubagentStatusMessage(api, source);
+  });
+  const [registeredEvent] = loaded.handlers.keys();
+  return { registeredEvent, handler: () => subagentStatusMessage(source) };
 }
 
 function assistantMessage(text: string): AssistantMessage {
@@ -160,7 +158,8 @@ test("settings accept maxConcurrent 0 and reject negatives", () => {
   assert.deepEqual(sanitizeSettings({ toolDescriptionMode: "compact" }), {});
 });
 
-test("unlimited manager scheduling drains immediately to the sanity cap", () => {
+test("unlimited manager scheduling drains immediately to the sanity cap", async (t) => {
+  const host = await modellessHost(t);
   const manager = new AgentManager(undefined, 1);
   const scheduler: AgentManagerSchedulerFixture = {
     runningBackground: 0,
@@ -177,13 +176,14 @@ test("unlimited manager scheduling drains immediately to the sanity cap", () => 
       },
     },
     startAgent: {
-      value: (id: string, record: AgentRecord) => scheduler.startAgent(id, record),
+      value: (id: string, record: AgentRecord) => {
+        scheduler.startAgent(id, record);
+      },
     },
   });
 
   for (let index = 0; index < MAX_CONCURRENT_SANITY_CAP + 1; index++) {
-    // SAFETY: The patched startAgent does not observe the placeholder host objects.
-    manager.spawn({} as never, {} as never, "general-purpose", `task ${index}`, {
+    manager.spawn(host.pi, host.ctx, "general-purpose", `task ${index}`, {
       description: `task ${index}`,
       isBackground: true,
     });
@@ -204,25 +204,24 @@ test("unlimited manager scheduling drains immediately to the sanity cap", () => 
   manager.dispose();
 });
 
-test("scheduled active count excludes nested and foreground records", () => {
+test("scheduled active count excludes nested and foreground records", async (t) => {
+  const { pi, ctx } = await modellessHost(t);
   const manager = new AgentManager(undefined, 8);
   Object.defineProperty(manager, "startAgent", {
     value: (_id: string, record: AgentRecord) => {
       record.status = "running";
     },
   });
-  // SAFETY: The patched startAgent does not observe the placeholder host object.
-  const host = {} as never;
-  const topLevelId = manager.spawn(host, host, "general-purpose", "top", {
+  const topLevelId = manager.spawn(pi, ctx, "general-purpose", "top", {
     description: "top",
     isBackground: true,
   });
-  manager.spawn(host, host, "general-purpose", "nested", {
+  manager.spawn(pi, ctx, "general-purpose", "nested", {
     description: "nested",
     isBackground: true,
     parentAgentId: topLevelId,
   });
-  manager.spawn(host, host, "general-purpose", "foreground", {
+  manager.spawn(pi, ctx, "general-purpose", "foreground", {
     description: "foreground",
     isBackground: false,
   });
@@ -294,9 +293,9 @@ test("subagents runtime forbids transient context injectors package-wide", () =>
   }
 });
 
-test("status registration persists one hidden custom message per active agent-run start", () => {
+test("status registration persists one hidden custom message per active agent-run start", async () => {
   let active = 0;
-  const { registeredEvent, handler } = captureSubagentStatusHandler({
+  const { registeredEvent, handler } = await captureSubagentStatusHandler({
     getActiveCount: () => active,
     getScheduledActiveCount: () => active,
     getMaxConcurrent: () => 4,
@@ -325,10 +324,10 @@ test("status registration persists one hidden custom message per active agent-ru
   assert.deepEqual(event, originalEvent, "the hook does not mutate event context");
 });
 
-test("persisted handler messages keep reconstructed requests cache-prefix stable", () => {
+test("persisted handler messages keep reconstructed requests cache-prefix stable", async () => {
   let scheduled = 1;
   let tree = 1;
-  const { registeredEvent, handler } = captureSubagentStatusHandler({
+  const { registeredEvent, handler } = await captureSubagentStatusHandler({
     getActiveCount: () => tree,
     getScheduledActiveCount: () => scheduled,
     getMaxConcurrent: () => 4,
@@ -355,8 +354,8 @@ test("persisted handler messages keep reconstructed requests cache-prefix stable
   assertCacheStablePrefix(requestNWithAssistant, requestNPlusOne);
 });
 
-test("cache-prefix proof rejects an outbound-only transient status message", () => {
-  const { handler } = captureSubagentStatusHandler({
+test("cache-prefix proof rejects an outbound-only transient status message", async () => {
+  const { handler } = await captureSubagentStatusHandler({
     getActiveCount: () => 1,
     getScheduledActiveCount: () => 1,
     getMaxConcurrent: () => 4,
@@ -371,33 +370,33 @@ test("cache-prefix proof rejects an outbound-only transient status message", () 
   const requestNPlusOne = host.startTurn("P2");
 
   assert.throws(
-    () => assertCacheStablePrefix(requestNWithAssistant, requestNPlusOne),
+    () => {
+      assertCacheStablePrefix(requestNWithAssistant, requestNPlusOne);
+    },
     /request N plus assistant A must strictly prefix the reconstructed request N\+1/,
     "the same prefix assertion must fail when provider-visible status is not persisted",
   );
 });
 
-test("agent widget status compares scheduled and whole-tree active counts", () => {
+test("agent widget status compares scheduled and whole-tree active counts", async (t) => {
+  const { pi, ctx } = await modellessHost(t);
   const manager = new AgentManager(undefined, 4);
   Object.defineProperty(manager, "startAgent", {
     value: (_id: string, record: AgentRecord) => {
       record.status = "running";
     },
   });
-  // SAFETY: The patched startAgent does not observe the placeholder host object.
-  const host = {} as never;
-  const topLevelId = manager.spawn(host, host, "general-purpose", "top", {
+  const topLevelId = manager.spawn(pi, ctx, "general-purpose", "top", {
     description: "top",
     isBackground: true,
   });
-  manager.spawn(host, host, "general-purpose", "nested", {
+  manager.spawn(pi, ctx, "general-purpose", "nested", {
     description: "nested",
     isBackground: true,
     parentAgentId: topLevelId,
   });
   let statusText: string | undefined;
   const panel = new FleetPanel(manager, new Map(), {}, { widgetMode: () => "background" });
-  // SAFETY: This fake implements the FleetPanel members reached by update and dispose.
   panel.setUICtx({
     setStatus: (_name: string, value: string | undefined) => {
       statusText = value;
@@ -406,8 +405,9 @@ test("agent widget status compares scheduled and whole-tree active counts", () =
     onTerminalInput: () => () => {},
     getEditorText: () => "",
     notify: () => {},
-    custom: async () => undefined,
-  } as never);
+    custom: <T>(): Promise<T> =>
+      Promise.reject(new Error("custom UI is not reached by update and dispose")),
+  });
 
   panel.update();
 
@@ -418,7 +418,7 @@ test("agent widget status compares scheduled and whole-tree active counts", () =
 test("subagent_limits tool takes snake_case inputs, rejects camelCase ones and reports snake_case labels", () => {
   const controller = limitController(3, 1);
   const tool = createSubagentLimitsTool(controller);
-  const schema = JSON.parse(JSON.stringify(tool.parameters));
+  const schema = parseJson(JSON.stringify(tool.parameters), toolSchemaValidator);
   assert.deepEqual(Object.keys(schema.properties).sort(), ["max_concurrent", "max_subagent_depth"]);
   assert.equal(schema.additionalProperties, false);
   assert.equal(schema.properties.maxConcurrent, undefined);

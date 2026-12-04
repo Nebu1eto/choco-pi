@@ -80,7 +80,9 @@ function spawnWorker(args: readonly string[]): Promise<Exit> {
       stderr = (stderr + chunk).slice(-2000);
     });
     child.once("error", reject);
-    child.once("exit", (code, signal) => resolve({ code, signal, stderrTail: stderr }));
+    child.once("exit", (code, signal) => {
+      resolve({ code, signal, stderrTail: stderr });
+    });
   });
 }
 

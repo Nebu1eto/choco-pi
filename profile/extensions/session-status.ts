@@ -1,4 +1,10 @@
-import { isObject, isString, type RuntimeValue } from "./lib/runtime-values.ts";
+import { jsonObjectOf, parseJsonValue, type JsonData } from "@choco-pi/shared/json";
+import {
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "./lib/runtime-values.ts";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -53,10 +59,6 @@ export function formatCacheWarming(
   return `${warming.mode} · Decision in ${warmingDuration(status.nextWarmAt, now)} (${economics})`;
 }
 
-function isRecord(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return isObject(value) && value !== null && !Array.isArray(value);
-}
-
 function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR ?? path.join(homedir(), ".pi", "agent");
 }
@@ -87,18 +89,18 @@ export function describePath(filePath: string, cwd: string): string {
   }
 }
 
-function readJsonFile(filePath: string): RuntimeValue | undefined {
+function readJsonFile(filePath: string): JsonData | undefined {
   try {
     if (!existsSync(filePath)) return undefined;
-    return JSON.parse(readFileSync(filePath, "utf8"));
+    return parseJsonValue(readFileSync(filePath, "utf8"));
   } catch {
     return undefined;
   }
 }
 
-async function readMcpConfig(filePath: string): Promise<RuntimeValue | undefined> {
+async function readMcpConfig(filePath: string): Promise<JsonData | undefined> {
   try {
-    return JSON.parse((await readFile(filePath, "utf8")).replace(/^\uFEFF/, ""));
+    return parseJsonValue((await readFile(filePath, "utf8")).replace(/^\uFEFF/, ""));
   } catch {
     return undefined;
   }
@@ -111,14 +113,13 @@ async function mcpEnabled(cwd: string, registeredNames: readonly string[]): Prom
     readMcpConfig(agentPath),
     readMcpConfig(projectPath),
   ]);
-  const agentServers = isRecord(agent) && isRecord(agent.mcpServers) ? agent.mcpServers : {};
-  const projectServers =
-    isRecord(project) && isRecord(project.mcpServers) ? project.mcpServers : {};
+  const agentServers = jsonObjectOf(jsonObjectOf(agent)?.mcpServers) ?? {};
+  const projectServers = jsonObjectOf(jsonObjectOf(project)?.mcpServers) ?? {};
   const registrations = Object.fromEntries(registeredNames.map((name) => [name, {}]));
   const merged = { ...registrations, ...agentServers, ...projectServers };
   return new Set(
     Object.entries(merged).flatMap(([name, definition]) =>
-      isRecord(definition) && (definition.disabled === true || definition.enabled === false)
+      isRuntimeRecord(definition) && (definition.disabled === true || definition.enabled === false)
         ? []
         : [name],
     ),
@@ -137,7 +138,7 @@ function sessionStartedAt(ctx: {
   sessionManager: { getHeader(): RuntimeValue };
 }): string | undefined {
   const header: unknown = ctx.sessionManager.getHeader();
-  if (!isRecord(header) || !isString(header.timestamp)) return undefined;
+  if (!isRuntimeRecord(header) || !isString(header.timestamp)) return undefined;
   const date = new Date(header.timestamp);
   return Number.isNaN(date.getTime()) ? undefined : date.toLocaleString();
 }
@@ -149,14 +150,14 @@ export function lookupModelRecord(
 ): ModelRecord | undefined {
   if (!provider || !modelId) return undefined;
   for (const root of [agentDir(), path.join(ctx.cwd, ".pi")]) {
-    const raw = readJsonFile(path.join(root, "models-store.json"));
-    if (!isRecord(raw)) continue;
-    const entry = raw[provider];
-    if (!isRecord(entry) || !Array.isArray(entry.models)) continue;
-    const record = entry.models.find(
-      (candidate) => isRecord(candidate) && candidate.id === modelId,
+    const entry = jsonObjectOf(
+      jsonObjectOf(readJsonFile(path.join(root, "models-store.json")))?.[provider],
     );
-    if (isRecord(record)) return record;
+    if (!entry || !isRuntimeArray(entry.models)) continue;
+    for (const candidate of entry.models) {
+      const record = jsonObjectOf(candidate);
+      if (record?.id === modelId) return record;
+    }
   }
   return undefined;
 }
@@ -202,11 +203,12 @@ function isDefaultProviderUrl(provider: string, rawBaseUrl: string): boolean {
 }
 
 function usesOAuth(
-  modelRegistry: Pick<ExtensionCommandContext["modelRegistry"], "isUsingOAuth">,
-  model: NonNullable<ExtensionCommandContext["model"]>,
+  modelRegistry: Pick<ExtensionCommandContext["modelRegistry"], "find" | "isUsingOAuth">,
+  model: Pick<NonNullable<ExtensionCommandContext["model"]>, "id" | "provider">,
 ): boolean | undefined {
   try {
-    return modelRegistry.isUsingOAuth(model);
+    const registered = modelRegistry.find(model.provider, model.id);
+    return registered ? modelRegistry.isUsingOAuth(registered) : undefined;
   } catch {
     return undefined;
   }
@@ -218,7 +220,7 @@ export function contextWindowLabel(
   },
   model: { provider?: string; id?: string; contextWindow?: number } | undefined,
 ): string | undefined {
-  if (!model || model.contextWindow === undefined) return undefined;
+  if (model?.contextWindow === undefined) return undefined;
   const registryModel =
     model.provider && model.id ? modelRegistry.find(model.provider, model.id) : undefined;
   const native = readNativeContextWindow(model) ?? registryModel?.contextWindow;
@@ -231,12 +233,12 @@ export function contextWindowLabel(
 type AgentFrontmatter = { model?: string; thinking?: string };
 
 export function parseAgentFrontmatter(content: string): AgentFrontmatter {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
   if (!match) return {};
   const current: AgentFrontmatter = {};
   const deprecated: AgentFrontmatter = {};
   for (const line of match[1].split("\n")) {
-    const pair = line.match(/^(default_)?(model|thinking):\s*(.+?)\s*$/);
+    const pair = /^(default_)?(model|thinking):\s*(.+?)\s*$/.exec(line);
     if (!pair) continue;
     const value = pair[3].replace(/^["']|["']$/g, "");
     if (value.length === 0) continue;
@@ -293,18 +295,17 @@ function bridgeSummary(cwd: string): string | undefined {
   }
   if (sessionDirs.length === 0) return undefined;
   const alive = sessionDirs.filter((sessionDir) => {
-    const state = readJsonFile(path.join(sessionDir, "state.json"));
-    return isRecord(state) && state.alive === true;
+    return jsonObjectOf(readJsonFile(path.join(sessionDir, "state.json")))?.alive === true;
   });
   if (alive.length === 0) return `${sessionDirs.length} bridge entries, none alive`;
   return `${alive.length} live session${alive.length === 1 ? "" : "s"} of ${sessionDirs.length} bridge entries · ${displayPath(directory, cwd)}`;
 }
 
 function themeLabel(cwd: string): string {
-  const agent = readJsonFile(path.join(agentDir(), "settings.json"));
-  if (isRecord(agent) && isString(agent.theme)) return agent.theme;
-  const project = readJsonFile(path.join(cwd, ".pi", "settings.json"));
-  return isRecord(project) && isString(project.theme) ? project.theme : "default";
+  const agent = jsonObjectOf(readJsonFile(path.join(agentDir(), "settings.json")));
+  if (agent && isString(agent.theme)) return agent.theme;
+  const project = jsonObjectOf(readJsonFile(path.join(cwd, ".pi", "settings.json")));
+  return project && isString(project.theme) ? project.theme : "default";
 }
 
 function corePackageLabel(): string | undefined {
@@ -338,31 +339,29 @@ function corePackageLabel(): string | undefined {
     ),
   ];
   for (const candidate of candidates) {
-    const raw = readJsonFile(candidate);
-    if (isRecord(raw) && isString(raw.version)) return `pi-coding-agent ${raw.version}`;
+    const raw = jsonObjectOf(readJsonFile(candidate));
+    if (raw && isString(raw.version)) return `pi-coding-agent ${raw.version}`;
   }
   return undefined;
 }
 
-export function summarizeStatusRows(
-  ctx: Pick<
-    ExtensionCommandContext,
-    | "cwd"
-    | "model"
-    | "sessionManager"
-    | "getContextUsage"
-    | "modelRegistry"
-    | "getSystemPromptOptions"
-  >,
-  thinkingLevel: string,
-  mcpLabel = "checking configuration (see /mcp)",
-): StatusRow[] {
-  const cwd = ctx.cwd;
-  const rows: StatusRow[] = [];
+type StatusContext = Pick<
+  ExtensionCommandContext,
+  | "cwd"
+  | "model"
+  | "sessionManager"
+  | "getContextUsage"
+  | "modelRegistry"
+  | "getSystemPromptOptions"
+>;
 
-  rows.push({ label: "Pi version", value: VERSION });
-  rows.push({ label: "Session name", value: ctx.sessionManager.getSessionName() ?? "(unnamed)" });
-  rows.push({ label: "Session ID", value: ctx.sessionManager.getSessionId() });
+function sessionRows(ctx: StatusContext): StatusRow[] {
+  const cwd = ctx.cwd;
+  const rows: StatusRow[] = [
+    { label: "Pi version", value: VERSION },
+    { label: "Session name", value: ctx.sessionManager.getSessionName() ?? "(unnamed)" },
+    { label: "Session ID", value: ctx.sessionManager.getSessionId() },
+  ];
   const startedAt = sessionStartedAt(ctx);
   if (startedAt) rows.push({ label: "Session started", value: startedAt });
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -370,16 +369,30 @@ export function summarizeStatusRows(
     label: "Session file",
     value: sessionFile ? describePath(sessionFile, cwd) : "(no persisted record yet)",
   });
-
   rows.push({ label: "cwd", value: displayPath(cwd, cwd) });
+  return rows;
+}
 
+function contextUsageRow(ctx: StatusContext): StatusRow | undefined {
+  const usage = ctx.getContextUsage();
+  if (usage?.percent == null) return undefined;
+  const tokens = usage.tokens == null ? "unknown" : usage.tokens.toLocaleString();
+  return {
+    label: "Context usage",
+    value: `${usage.percent.toFixed(1)}% (${tokens} tokens) · details in /context`,
+  };
+}
+
+function modelRows(ctx: StatusContext, thinkingLevel: string): StatusRow[] {
   const model = ctx.model;
   const record = lookupModelRecord(ctx, model?.provider, model?.id);
-  rows.push({
-    label: "Model",
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    value: modelDisplay(model?.id, record?.name as string | undefined, model?.name),
-  });
+  const recordName = record?.name;
+  const rows: StatusRow[] = [
+    {
+      label: "Model",
+      value: modelDisplay(model?.id, isString(recordName) ? recordName : undefined, model?.name),
+    },
+  ];
   if (model) {
     rows.push({
       label: "Model provider",
@@ -387,51 +400,74 @@ export function summarizeStatusRows(
     });
     const windowLabel = contextWindowLabel(ctx.modelRegistry, model);
     if (windowLabel) rows.push({ label: "Context window", value: windowLabel });
-    const usage = ctx.getContextUsage();
-    if (usage?.percent != null) {
-      const tokens = usage.tokens == null ? "unknown" : usage.tokens.toLocaleString();
-      rows.push({
-        label: "Context usage",
-        value: `${usage.percent.toFixed(1)}% (${tokens} tokens) · details in /context`,
-      });
-    }
+    const usageRow = contextUsageRow(ctx);
+    if (usageRow) rows.push(usageRow);
   }
   rows.push({ label: "Reasoning effort", value: thinkingLevel });
+  return rows;
+}
 
+function countedList(count: number, emptyLabel: string, summary: string): string {
+  return count === 0 ? emptyLabel : summary;
+}
+
+function promptRows(ctx: StatusContext): StatusRow[] {
+  const cwd = ctx.cwd;
   const contextFiles = ctx.getSystemPromptOptions().contextFiles ?? [];
-  rows.push({
-    label: "Context files",
-    value:
-      contextFiles.length === 0
-        ? "none"
-        : `${contextFiles.length} loaded\n  ${contextFiles
-            .map((file) => describePath(file.path, cwd))
-            .join("\n  ")}`,
-  });
-
   const skills = (ctx.getSystemPromptOptions().skills ?? []).map((skill) => skill.name);
-  const skillValue =
-    skills.length === 0 ? "none loaded" : `${skills.length} loaded\n  ${skills.join(", ")}`;
-  rows.push({ label: "Skills", value: skillValue });
-
   const agents = agentLabels(path.join(agentDir(), "agents"));
-  rows.push({
-    label: "Agent roles",
-    value:
-      agents.length === 0 ? "none defined" : `${agents.length} defined\n  ${agents.join("\n  ")}`,
-  });
+  const contextPaths = contextFiles.map((file) => describePath(file.path, cwd)).join("\n  ");
+  return [
+    {
+      label: "Context files",
+      value: countedList(
+        contextFiles.length,
+        "none",
+        `${contextFiles.length} loaded\n  ${contextPaths}`,
+      ),
+    },
+    {
+      label: "Skills",
+      value: countedList(
+        skills.length,
+        "none loaded",
+        `${skills.length} loaded\n  ${skills.join(", ")}`,
+      ),
+    },
+    {
+      label: "Agent roles",
+      value: countedList(
+        agents.length,
+        "none defined",
+        `${agents.length} defined\n  ${agents.join("\n  ")}`,
+      ),
+    },
+  ];
+}
 
+function environmentRows(cwd: string, mcpLabel: string): StatusRow[] {
+  const rows: StatusRow[] = [];
   const bridge = bridgeSummary(cwd);
   if (bridge) rows.push({ label: "Live Pi sessions", value: bridge });
-
   rows.push({ label: "MCP servers", value: mcpLabel });
-
   rows.push({ label: "Theme", value: themeLabel(cwd) });
   const core = corePackageLabel();
   if (core)
     rows.push({ label: "Packages", value: `${configuredPackageCount(cwd)} configured · ${core}` });
-
   return rows;
+}
+
+export function summarizeStatusRows(
+  ctx: StatusContext,
+  thinkingLevel: string,
+  mcpLabel = "checking configuration (see /mcp)",
+): StatusRow[] {
+  return [
+    ...sessionRows(ctx),
+    ...modelRows(ctx, thinkingLevel),
+    ...promptRows(ctx),
+    ...environmentRows(ctx.cwd, mcpLabel),
+  ];
 }
 
 function configuredPackageCount(cwd: string): number {
@@ -440,8 +476,8 @@ function configuredPackageCount(cwd: string): number {
     path.join(agentDir(), "settings.json"),
     path.join(cwd, ".pi", "settings.json"),
   ]) {
-    const raw = readJsonFile(settingsPath);
-    if (!isRecord(raw) || !Array.isArray(raw.packages)) continue;
+    const raw = jsonObjectOf(readJsonFile(settingsPath));
+    if (!raw || !isRuntimeArray(raw.packages)) continue;
     for (const entry of raw.packages) {
       if (isString(entry)) names.add(normalizePackageKey(entry));
     }
@@ -513,11 +549,15 @@ function statusPainter(style: StatusStyle | undefined): StatusPainter {
   };
 }
 
+function contextUsageColor(percentage: number, paint: StatusPainter): StatusPainter["good"] {
+  if (percentage < 60) return paint.good;
+  return percentage <= 85 ? paint.warn : paint.bad;
+}
+
 function contextUsageValue(value: string, paint: StatusPainter): string {
-  const match = value.match(/^(\d+(?:\.\d+)?)%(.*)$/);
+  const match = /^(\d+(?:\.\d+)?)%(.*)$/.exec(value);
   if (!match) return paint.value(value);
-  const percentage = Number(match[1]);
-  const color = percentage < 60 ? paint.good : percentage <= 85 ? paint.warn : paint.bad;
+  const color = contextUsageColor(Number(match[1]), paint);
   return `${color(`${match[1]}%`)}${paint.value(match[2])}`;
 }
 

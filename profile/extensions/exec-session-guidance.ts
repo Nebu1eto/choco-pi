@@ -33,9 +33,9 @@ export function clarifyExecSessionGuidance<T extends ToolContent>(content: T[]):
 
 export default function execSessionGuidance(pi: ExtensionAPI): void {
   pi.on("tool_result", (event: ToolResultEvent) => {
-    if (event.toolName !== "exec") return;
+    if (event.toolName !== "exec") return undefined;
     const content = clarifyExecSessionGuidance(event.content);
-    if (content === event.content) return;
+    if (content === event.content) return undefined;
     return { content };
   });
 }

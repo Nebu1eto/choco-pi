@@ -77,7 +77,7 @@ test("saving replaces the record atomically without leaving temporary files", as
   const names = await readdir(repositoryDirectory);
   assert.deepEqual(names, [`${targetKey(original.target)}.json`]);
   assert.deepEqual(
-    JSON.parse(await readFile(join(repositoryDirectory, names[0]!), "utf8")),
+    JSON.parse(await readFile(join(repositoryDirectory, names[0]), "utf8")),
     replacement,
   );
 });
@@ -238,9 +238,9 @@ test("a save does not retry a failure other than a missing directory", async (t)
   const failure = Object.assign(new Error("disk full"), { code: "ENOSPC" });
   const store = createReviewStore(directory, undefined, {
     cleanup: false,
-    beforeWrite: async () => {
+    beforeWrite: () => {
       attempts += 1;
-      throw failure;
+      return Promise.reject(failure);
     },
   });
   await assert.rejects(store.save(record()), failure);

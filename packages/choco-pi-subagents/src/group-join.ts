@@ -15,11 +15,11 @@ const DEFAULT_TIMEOUT = 30_000;
 const STRAGGLER_TIMEOUT = 15_000;
 
 export class GroupJoinManager {
-  private groups = new Map<string, AgentGroup>();
-  private agentToGroup = new Map<string, string>();
+  private readonly groups = new Map<string, AgentGroup>();
+  private readonly agentToGroup = new Map<string, string>();
 
-  private deliverCb: DeliveryCallback;
-  private groupTimeout: number;
+  private readonly deliverCb: DeliveryCallback;
+  private readonly groupTimeout: number;
 
   constructor(deliverCb: DeliveryCallback, groupTimeout: number = DEFAULT_TIMEOUT) {
     this.deliverCb = deliverCb;

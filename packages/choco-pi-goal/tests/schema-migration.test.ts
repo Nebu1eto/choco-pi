@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { arr, bool, compile, map, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import { finiteNum } from "@choco-pi/shared/value-guards";
 
 import {
   isActiveGoalQueuedDetails,
@@ -21,6 +23,7 @@ import {
 import { registerGoalTools, type ToolHost } from "../src/tools.ts";
 import { CUSTOM_ENTRY_TYPE, type SessionEntryLike } from "../src/types.ts";
 import { classifyViaSeam, USAGE_LIMIT_POLICY_SYMBOL } from "../src/usage-limit-seam.ts";
+import { publishedRecoveryEntry } from "./helpers/recovery-entry.ts";
 
 const goalFixture = {
   goalId: "g1",
@@ -285,9 +288,9 @@ test("recovery slot skips junk readers and malformed ownership, keeps valid ones
   });
   publisher.install();
   try {
-    const entry = Object.getOwnPropertyDescriptor(globalThis, GOAL_RECOVERY_SYMBOL)?.value;
-    assert.ok(entry instanceof Object);
-    const readers = Object.getOwnPropertyDescriptor(entry, "readers")?.value;
+    const entry = publishedRecoveryEntry();
+    assert.ok(entry);
+    const readers = entry.readers;
     assert.ok(readers instanceof Set);
     readers.clear();
     readers.add("junk");
@@ -313,31 +316,35 @@ test("recovery slot skips junk readers and malformed ownership, keeps valid ones
       providerLimitResumeScheduled: false,
       extra: 1,
     }));
-    const read = Object.getOwnPropertyDescriptor(entry, "recoveryOwnership")?.value;
-    assert.ok(read instanceof Function);
-    assert.deepEqual(read.call(entry), {
+    assert.deepEqual(entry.readOwnership(), {
       owner: "o",
       goalId: "x",
       status: "paused",
       providerLimitResumeScheduled: false,
     });
-    assert.equal(read.call(entry, "other"), undefined);
+    assert.equal(entry.readOwnership("other"), undefined);
   } finally {
     Reflect.deleteProperty(globalThis, GOAL_RECOVERY_SYMBOL);
   }
 });
 
-interface ToolProperty {
-  type?: string;
-  minimum?: number;
-  enum?: string[];
-}
+const ToolPropertySchema = obj(
+  { type: opt(str()), minimum: opt(finiteNum()), enum: opt(arr(str())) },
+  { open: true },
+);
 
-interface CapturedParameters {
-  properties?: Record<string, ToolProperty>;
-  required?: string[];
-  additionalProperties?: boolean;
-}
+const CapturedParametersSchema = obj(
+  {
+    properties: opt(map(ToolPropertySchema)),
+    required: opt(arr(str())),
+    additionalProperties: opt(bool()),
+  },
+  { open: true },
+);
+
+type CapturedParameters = Static<typeof CapturedParametersSchema>;
+
+const isCapturedParameters = compile(CapturedParametersSchema).check;
 
 interface CapturedTool {
   name: string;
@@ -356,7 +363,8 @@ function captureTools(): CapturedTool[] {
   registerGoalTools(
     {
       registerTool(definition) {
-        const parameters: CapturedParameters = JSON.parse(JSON.stringify(definition.parameters));
+        const parameters: unknown = JSON.parse(JSON.stringify(definition.parameters));
+        assert.ok(isCapturedParameters(parameters));
         captured.push({ name: definition.name, parameters });
       },
     },

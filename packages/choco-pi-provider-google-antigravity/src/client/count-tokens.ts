@@ -50,6 +50,10 @@ function codeFor(error: AntigravityError): CountTokensErrorCode {
       return "malformed";
     case "network":
       return "network";
+    case "context_overflow":
+    case "invalid_request":
+    case "model_unavailable":
+    case "server":
     default:
       return "http";
   }

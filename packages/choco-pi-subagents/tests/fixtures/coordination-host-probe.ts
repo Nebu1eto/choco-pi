@@ -105,9 +105,7 @@ let traceWrites = mkdir(dirname(tracePath), { recursive: true })
 function trace(event: string, details: Record<string, TraceValue> = {}): void {
   const line = `${JSON.stringify({ sequence: ++sequence, at: Date.now(), owner, event, ...details })}\n`;
   traceWrites = traceWrites
-    .then(() => {
-      if (!traceFailure) return appendFile(tracePath, line);
-    })
+    .then(() => (traceFailure ? undefined : appendFile(tracePath, line)))
     .catch(reportTraceFailure);
 }
 
@@ -255,63 +253,54 @@ async function bounded<T>(promise: Promise<T>, ms: number, failure: string): Pro
         if (owner !== activeOwner) reject(new Error("fixture session is stale"));
         else resolve(value);
       },
-      (error: Error) => {
+      () => {
         clearTimeout(timer);
         ownedTimers.delete(timer);
-        reject(error);
+        resolve(promise);
       },
     );
   });
 }
 
-function streamFixture(model: Model<Api>, context: Context) {
-  trace("provider_request", { model: model.id, messageCount: context.messages.length });
-  if (model.id === "child") {
-    childRequests += 1;
-    if (childRequests === 1) {
-      trace("child_calls_agent_message");
-      return completeTool(model, "agent_message", {
-        to: "/root",
-        message: marker,
-        type: "MESSAGE",
-      });
-    }
-    if (childRequests === 2) {
-      const result = toolResults(context, "agent_message")[0];
-      if (!result || !contentText(result.content).startsWith("Message steered to /root;")) {
-        throw new Error("actual child agent_message tool did not report root delivery");
-      }
-      trace("child_finishes_normally");
-      return completeText(model, "coordination child completed normally");
-    }
-    throw new Error(`child provider received unexpected request ${childRequests}`);
-  }
-
-  if (model.id !== "parent") throw new Error(`unexpected local model ${model.id}`);
-  const agentResults = toolResults(context, "Agent");
-  if (agentResults.length === 0) {
-    return completeTool(model, "Agent", {
-      prompt:
-        "Use your available coordination tool to send one MESSAGE to /root, then finish normally.",
-      description: "Probe coordination delivery",
-      name: childAlias,
-      subagent_type: "general",
-      model: "coordination-fixture/child",
-      thinking: "off",
-      max_turns: 3,
-      timeout_ms: 15_000,
-      max_tool_calls: 2,
-      run_in_background: true,
-      isolated: true,
+function streamCoordinationChild(model: Model<Api>, context: Context) {
+  childRequests += 1;
+  if (childRequests === 1) {
+    trace("child_calls_agent_message");
+    return completeTool(model, "agent_message", {
+      to: "/root",
+      message: marker,
+      type: "MESSAGE",
     });
   }
-
-  const id = captureChildId(context);
-  if (toolResults(context, "coordination_delivery_barrier").length === 0) {
-    return completeTool(model, "coordination_delivery_barrier", { agent_id: id });
+  if (childRequests === 2) {
+    const result = toolResults(context, "agent_message")[0];
+    if (!result || !contentText(result.content).startsWith("Message steered to /root;")) {
+      throw new Error("actual child agent_message tool did not report root delivery");
+    }
+    trace("child_finishes_normally");
+    return completeText(model, "coordination child completed normally");
   }
+  throw new Error(`child provider received unexpected request ${childRequests}`);
+}
 
-  const messages = userTexts(context);
+function spawnCoordinationChild(model: Model<Api>) {
+  return completeTool(model, "Agent", {
+    prompt:
+      "Use your available coordination tool to send one MESSAGE to /root, then finish normally.",
+    description: "Probe coordination delivery",
+    name: childAlias,
+    subagent_type: "general",
+    model: "coordination-fixture/child",
+    thinking: "off",
+    max_turns: 3,
+    timeout_ms: 15_000,
+    max_tool_calls: 2,
+    run_in_background: true,
+    isolated: true,
+  });
+}
+
+function assertSingleCoordinationEnvelope(messages: readonly string[]): void {
   const exactEnvelope = messages.filter(
     (text) =>
       text === `<agent-message from="${childAlias}" type="MESSAGE">\n${marker}\n</agent-message>`,
@@ -319,23 +308,19 @@ function streamFixture(model: Model<Api>, context: Context) {
   if (exactEnvelope.length !== 1) {
     throw new Error("actual coordination envelope was absent from the immediate parent context");
   }
-  if (toolResults(context, "coordination_settlement_barrier").length === 0) {
-    trace("local_parent_observed_coordination");
-    return completeTool(model, "coordination_settlement_barrier", { agent_id: id });
-  }
+}
 
+function assertTerminalNoticeFor(messages: readonly string[], id: string): void {
   const notices = messages.map(terminalIdentity);
   if (!notices.some((notice) => notice.id === id && notice.generation === childGeneration)) {
     throw new Error("actual terminal notification was absent from the immediate parent context");
   }
-  if (toolResults(context, "get_subagent_result").length === 0) {
-    trace("local_parent_observed_terminal");
-    return completeTool(model, "get_subagent_result", { agent_id: id });
-  }
+}
 
+function finishWithConsumedResult(model: Model<Api>, context: Context, id: string) {
   const results = toolResults(context, "get_subagent_result");
   if (results.length !== 1) throw new Error("get_subagent_result was not consumed exactly once");
-  const resultText = contentText(results[0]!.content);
+  const resultText = contentText(results[0].content);
   if (!resultText.includes(`Agent: ${id}\n`) || !resultText.includes("Status: completed")) {
     throw new Error("terminal result did not identify the completed fixture child");
   }
@@ -343,36 +328,57 @@ function streamFixture(model: Model<Api>, context: Context) {
   return completeText(model, "COORDINATION_HOST_OBSERVATION complete");
 }
 
-export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<void> {
-  let completionUnsubscribe: (() => void) | undefined;
-  let messageUnsubscribe: (() => void) | undefined;
-  const wrapped = new Proxy(pi, {
-    get(target, property) {
-      if (property !== "sendMessage") {
-        // SAFETY: Proxy keys come from ExtensionAPI access and preserve the original member value.
-        return target[property as keyof ExtensionAPI];
-      }
-      const sendMessage: ExtensionAPI["sendMessage"] = (message, options) => {
-        trace("send_message", {
-          customType: message.customType,
-          content: contentText(message.content),
-          deliverAs: options?.deliverAs,
-          triggerTurn: options?.triggerTurn === true,
-        });
-        if (
-          message.customType === "subagent-message" &&
-          contentText(message.content).includes(marker)
-        ) {
-          coordinationSent.resolve();
-        }
-        if (message.customType === "subagent-notification") terminalSent.resolve();
-        target.sendMessage(message, options);
-      };
-      return sendMessage;
-    },
-  });
-  await subagentsExtension(wrapped);
-  messageUnsubscribe = pi.events.on("subagents:message", (eventData) => {
+function streamCoordinationParent(model: Model<Api>, context: Context) {
+  if (toolResults(context, "Agent").length === 0) return spawnCoordinationChild(model);
+
+  const id = captureChildId(context);
+  if (toolResults(context, "coordination_delivery_barrier").length === 0) {
+    return completeTool(model, "coordination_delivery_barrier", { agent_id: id });
+  }
+
+  const messages = userTexts(context);
+  assertSingleCoordinationEnvelope(messages);
+  if (toolResults(context, "coordination_settlement_barrier").length === 0) {
+    trace("local_parent_observed_coordination");
+    return completeTool(model, "coordination_settlement_barrier", { agent_id: id });
+  }
+
+  assertTerminalNoticeFor(messages, id);
+  if (toolResults(context, "get_subagent_result").length === 0) {
+    trace("local_parent_observed_terminal");
+    return completeTool(model, "get_subagent_result", { agent_id: id });
+  }
+  return finishWithConsumedResult(model, context, id);
+}
+
+function streamFixture(model: Model<Api>, context: Context) {
+  trace("provider_request", { model: model.id, messageCount: context.messages.length });
+  if (model.id === "child") return streamCoordinationChild(model, context);
+  if (model.id !== "parent") throw new Error(`unexpected local model ${model.id}`);
+  return streamCoordinationParent(model, context);
+}
+
+function tracedSendMessage(pi: ExtensionAPI): ExtensionAPI["sendMessage"] {
+  return (message, options) => {
+    trace("send_message", {
+      customType: message.customType,
+      content: contentText(message.content),
+      deliverAs: options?.deliverAs,
+      triggerTurn: options?.triggerTurn === true,
+    });
+    if (
+      message.customType === "subagent-message" &&
+      contentText(message.content).includes(marker)
+    ) {
+      coordinationSent.resolve();
+    }
+    if (message.customType === "subagent-notification") terminalSent.resolve();
+    pi.sendMessage(message, options);
+  };
+}
+
+function traceMessageEvents(pi: ExtensionAPI): () => void {
+  return pi.events.on("subagents:message", (eventData) => {
     const message = parseSubagentMessageNotification(eventData);
     if (!message) return;
     trace("message_event", {
@@ -382,7 +388,10 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
       queued: message.queued,
     });
   });
-  completionUnsubscribe = pi.events.on("subagents:completed", (eventData) => {
+}
+
+function traceCompletionEvents(pi: ExtensionAPI): () => void {
+  return pi.events.on("subagents:completed", (eventData) => {
     if (!isCompletedEvent(eventData)) return;
     const record = managerRecord(eventData.id);
     if (
@@ -401,7 +410,9 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
     });
     productionPublished.resolve();
   });
+}
 
+function registerFixtureProvider(pi: ExtensionAPI): void {
   pi.registerProvider("coordination-fixture", {
     baseUrl: "http://127.0.0.1.invalid",
     apiKey: "fixture-inert-local-key",
@@ -429,7 +440,9 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
     ],
     streamSimple: streamFixture,
   });
+}
 
+function registerDeliveryBarrier(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "coordination_delivery_barrier",
     label: "Coordination delivery barrier",
@@ -456,7 +469,9 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
       };
     },
   });
+}
 
+function registerSettlementBarrier(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "coordination_settlement_barrier",
     label: "Coordination settlement barrier",
@@ -497,17 +512,19 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
       };
     },
   });
+}
 
-  pi.on("tool_execution_start", (event) =>
-    trace("tool_start", { toolName: event.toolName, args: JSON.stringify(event.args) }),
-  );
-  pi.on("tool_execution_end", (event) =>
+function registerTraceHandlers(pi: ExtensionAPI): void {
+  pi.on("tool_execution_start", (event) => {
+    trace("tool_start", { toolName: event.toolName, args: JSON.stringify(event.args) });
+  });
+  pi.on("tool_execution_end", (event) => {
     trace("tool_end", {
       toolName: event.toolName,
       result: JSON.stringify(event.result),
       isError: event.isError,
-    }),
-  );
+    });
+  });
   pi.on("context", (event) => {
     const coordination = event.messages.filter(
       (message) =>
@@ -539,6 +556,17 @@ export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<v
       throw new Error("outer agent ended before both coordination messages reached context");
     }
   });
+}
+
+export default async function coordinationHostProbe(pi: ExtensionAPI): Promise<void> {
+  const wrapped: ExtensionAPI = { ...pi, sendMessage: tracedSendMessage(pi) };
+  await subagentsExtension(wrapped);
+  let messageUnsubscribe: (() => void) | undefined = traceMessageEvents(pi);
+  let completionUnsubscribe: (() => void) | undefined = traceCompletionEvents(pi);
+  registerFixtureProvider(pi);
+  registerDeliveryBarrier(pi);
+  registerSettlementBarrier(pi);
+  registerTraceHandlers(pi);
   pi.on("session_shutdown", async () => {
     owner += 1;
     completionUnsubscribe?.();

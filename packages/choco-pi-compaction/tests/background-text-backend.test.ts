@@ -594,16 +594,16 @@ test("prompt-input assertion rejects any post-cut entry", () => {
     systemPrompt: "",
     promptText: "",
   });
-  assert.doesNotThrow(() => assertPrefixOnlyInput(transcript.snapshot, input([prefixId])));
-  assert.throws(
-    () => assertPrefixOnlyInput(transcript.snapshot, input([transcript.snapshot.firstKeptEntryId])),
-    PostCutInputError,
-  );
+  assert.doesNotThrow(() => {
+    assertPrefixOnlyInput(transcript.snapshot, input([prefixId]));
+  });
+  assert.throws(() => {
+    assertPrefixOnlyInput(transcript.snapshot, input([transcript.snapshot.firstKeptEntryId]));
+  }, PostCutInputError);
   const later = transcript.branch.entries.at(-1)?.id ?? "";
-  assert.throws(
-    () => assertPrefixOnlyInput(transcript.snapshot, input([later])),
-    PostCutInputError,
-  );
+  assert.throws(() => {
+    assertPrefixOnlyInput(transcript.snapshot, input([later]));
+  }, PostCutInputError);
 });
 
 test("snapshots without a first retained entry are refused, not repaired", async () => {
@@ -616,7 +616,7 @@ test("snapshots without a first retained entry are refused, not repaired", async
     budget: BUDGET,
     candidateId: "foreign-snapshot",
   });
-  assert.ok("ok" in result && result.ok === false);
+  assert.ok("ok" in result && !result.ok);
   assert.equal(summarizer.requests.length, 0);
 });
 

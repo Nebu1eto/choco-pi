@@ -1,3 +1,5 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+
 import { isCloseAllCommand, isCloseCommand } from "../command-taxonomy.ts";
 import {
   canonicalizeExplicitArtifactDestination,
@@ -6,7 +8,7 @@ import {
 import type { AgentBrowserToolResult } from "../orchestration/browser-run/index.ts";
 import { parseBatchCommandArgument, parseUserBatchStdin } from "../orchestration/batch-stdin.ts";
 import { normalizeRequestedOutputPath } from "../orchestration/output-file.ts";
-import { hasRuntimeType, isRecord } from "../parsing.ts";
+import { hasRuntimeType, isRecord, isRuntimeArray } from "../parsing.ts";
 import {
   assertRecordingDestinationsAvailable,
   getRecordingContactSheetRequest,
@@ -54,103 +56,198 @@ export function getArtifactCommandSteps(
     : { batch, steps: parsed.steps ?? [] };
 }
 
-export function getArtifactPreflightValidationError(options: {
+export interface ArtifactPreflightOptions {
   activeRecordingReservations?: Iterable<ActiveRecordingReservation>;
   args: string[];
   cwd: string;
   outputPath?: string;
   stdin?: string;
-}): string | undefined {
-  const { batch, error, steps } = getArtifactCommandSteps(options.args, options.stdin);
-  if (error) return error;
+}
 
-  const activeRecordingDestinations = new Set<string>();
-  const cleanupOnly =
+interface CanonicalPathResult {
+  error?: string;
+  path?: string;
+}
+
+interface ActiveRecordingDestinationsResult {
+  destinations: Set<string>;
+  error?: string;
+}
+
+function describeCanonicalizationError(error: RuntimeValue, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
+
+function isCleanupOnlySteps(steps: string[][]): boolean {
+  return (
     steps.length > 0 &&
     steps.every((step) => {
       const [command, subcommand] = extractUpstreamCommandTokens(step);
       return isCloseCommand(command) || (command === "record" && subcommand === "stop");
-    });
-  for (const reservation of options.activeRecordingReservations ?? []) {
+    })
+  );
+}
+
+function collectActiveRecordingDestinations(
+  reservations: Iterable<ActiveRecordingReservation>,
+  cleanupOnly: boolean,
+): ActiveRecordingDestinationsResult {
+  const destinations = new Set<string>();
+  for (const reservation of reservations) {
     try {
       for (const destination of enumerateRecordingReservationDestinations(reservation))
-        activeRecordingDestinations.add(
+        destinations.add(
           canonicalizeExplicitArtifactDestination(reservation.cwd, destination.absolutePath),
         );
     } catch (canonicalizationError) {
-      if (!cleanupOnly)
-        return canonicalizationError instanceof Error
-          ? canonicalizationError.message
-          : "An active recording destination could not be resolved safely.";
+      if (!cleanupOnly) {
+        return {
+          destinations,
+          error: describeCanonicalizationError(
+            canonicalizationError,
+            "An active recording destination could not be resolved safely.",
+          ),
+        };
+      }
     }
+  }
+  return { destinations };
+}
+
+function canonicalizeOutputPath(
+  options: ArtifactPreflightOptions,
+  activeRecordingDestinations: Set<string>,
+): CanonicalPathResult {
+  if (!options.outputPath) return {};
+  let path: string;
+  try {
+    path = canonicalizeExplicitArtifactDestination(
+      options.cwd,
+      normalizeRequestedOutputPath(options.outputPath),
+    );
+  } catch (canonicalizationError) {
+    return {
+      error: describeCanonicalizationError(
+        canonicalizationError,
+        `output_path ${options.outputPath} could not be resolved safely.`,
+      ),
+    };
+  }
+  if (activeRecordingDestinations.has(path)) {
+    return {
+      error: `Unsupported output_path: ${options.outputPath} is reserved by an active recording. Stop that recording first or use a distinct path.`,
+    };
+  }
+  return { path };
+}
+
+class ArtifactStepPreflight {
+  private readonly activeRecordingDestinations: Set<string>;
+  private readonly artifactDestinations = new Map<string, number>();
+  private readonly batch: boolean;
+  private readonly canonicalOutputPath: string | undefined;
+  private readonly options: ArtifactPreflightOptions;
+  private sawBatchClose = false;
+
+  constructor(
+    options: ArtifactPreflightOptions,
+    batch: boolean,
+    activeRecordingDestinations: Set<string>,
+    canonicalOutputPath: string | undefined,
+  ) {
+    this.options = options;
+    this.batch = batch;
+    this.activeRecordingDestinations = activeRecordingDestinations;
+    this.canonicalOutputPath = canonicalOutputPath;
   }
 
-  let canonicalOutputPath: string | undefined;
-  if (options.outputPath) {
-    try {
-      canonicalOutputPath = canonicalizeExplicitArtifactDestination(
-        options.cwd,
-        normalizeRequestedOutputPath(options.outputPath),
-      );
-      if (activeRecordingDestinations.has(canonicalOutputPath)) {
-        return `Unsupported output_path: ${options.outputPath} is reserved by an active recording. Stop that recording first or use a distinct path.`;
-      }
-    } catch (canonicalizationError) {
-      return canonicalizationError instanceof Error
-        ? canonicalizationError.message
-        : `output_path ${options.outputPath} could not be resolved safely.`;
-    }
-  }
-  const artifactDestinations = new Map<string, number>();
-  let sawBatchClose = false;
-  for (const [index, step] of steps.entries()) {
+  getStepError(step: string[], index: number): string | undefined {
     const commandStep = extractUpstreamCommandTokens(step);
-    if (batch) {
-      const stepValidationError = validateToolArgs(step);
-      if (stepValidationError) return `Unsupported batch step ${index + 1}: ${stepValidationError}`;
-      if (
-        sawBatchClose &&
-        commandStep[0] === "record" &&
-        (commandStep[1] === "start" || commandStep[1] === "restart")
-      ) {
-        return `Unsupported batch step ${index + 1}: record ${commandStep[1]} cannot follow close, quit, or exit in one upstream batch because upstream can report success without starting a recording. Split the close and recording into separate agent_browser calls.`;
-      }
-      if (isCloseCommand(commandStep[0])) sawBatchClose = true;
-    }
-    const artifactDestination = getExplicitArtifactDestination(commandStep);
-    if (artifactDestination) {
-      let canonicalDestination: string;
-      try {
-        canonicalDestination = canonicalizeExplicitArtifactDestination(
-          options.cwd,
-          artifactDestination,
-        );
-      } catch (canonicalizationError) {
-        return canonicalizationError instanceof Error
-          ? canonicalizationError.message
-          : `Artifact destination ${artifactDestination} could not be resolved safely.`;
-      }
-      if (canonicalOutputPath === canonicalDestination) {
-        return `Unsupported output_path: ${options.outputPath} resolves to the same destination as artifact path ${artifactDestination}. Use distinct paths so the tool-result JSON cannot overwrite the browser artifact.`;
-      }
-      if (activeRecordingDestinations.has(canonicalDestination)) {
-        const prefix = batch
-          ? `Unsupported batch artifact destination in step ${index + 1}`
-          : "Unsupported artifact destination";
-        return `${prefix}: ${artifactDestination} is reserved by an active recording. Stop that recording first or use a distinct path.`;
-      }
-      const priorStep = artifactDestinations.get(canonicalDestination);
-      if (priorStep !== undefined) {
-        return `Unsupported batch artifact destination in step ${index + 1}: ${artifactDestination} is already written by step ${priorStep + 1}. Use distinct paths or split the batch so each artifact can be verified independently.`;
-      }
-      artifactDestinations.set(canonicalDestination, index);
-    }
-    if (batch && commandStep[0] === "screenshot" && step.includes("--annotate")) {
+    const batchError = this.batch ? this.getBatchStepError(step, commandStep, index) : undefined;
+    if (batchError) return batchError;
+    const destinationError = this.getDestinationError(commandStep, index);
+    if (destinationError) return destinationError;
+    if (this.batch && commandStep[0] === "screenshot" && step.includes("--annotate")) {
       return [
         `Unsupported batch screenshot annotation in step ${index + 1}: put --annotate in top-level args, not inside the batch step.`,
         `Use: { "args": ["--annotate", "batch"], "stdin": "[[\\"screenshot\\",\\"/path/to/image.png\\"]]" }`,
       ].join("\n");
     }
+    return undefined;
+  }
+
+  private getBatchStepError(
+    step: string[],
+    commandStep: string[],
+    index: number,
+  ): string | undefined {
+    const stepValidationError = validateToolArgs(step);
+    if (stepValidationError) return `Unsupported batch step ${index + 1}: ${stepValidationError}`;
+    if (
+      this.sawBatchClose &&
+      commandStep[0] === "record" &&
+      (commandStep[1] === "start" || commandStep[1] === "restart")
+    ) {
+      return `Unsupported batch step ${index + 1}: record ${commandStep[1]} cannot follow close, quit, or exit in one upstream batch because upstream can report success without starting a recording. Split the close and recording into separate agent_browser calls.`;
+    }
+    if (isCloseCommand(commandStep[0])) this.sawBatchClose = true;
+    return undefined;
+  }
+
+  private getDestinationError(commandStep: string[], index: number): string | undefined {
+    const artifactDestination = getExplicitArtifactDestination(commandStep);
+    if (!artifactDestination) return undefined;
+    let canonicalDestination: string;
+    try {
+      canonicalDestination = canonicalizeExplicitArtifactDestination(
+        this.options.cwd,
+        artifactDestination,
+      );
+    } catch (canonicalizationError) {
+      return describeCanonicalizationError(
+        canonicalizationError,
+        `Artifact destination ${artifactDestination} could not be resolved safely.`,
+      );
+    }
+    if (this.canonicalOutputPath === canonicalDestination) {
+      return `Unsupported output_path: ${this.options.outputPath} resolves to the same destination as artifact path ${artifactDestination}. Use distinct paths so the tool-result JSON cannot overwrite the browser artifact.`;
+    }
+    if (this.activeRecordingDestinations.has(canonicalDestination)) {
+      const prefix = this.batch
+        ? `Unsupported batch artifact destination in step ${index + 1}`
+        : "Unsupported artifact destination";
+      return `${prefix}: ${artifactDestination} is reserved by an active recording. Stop that recording first or use a distinct path.`;
+    }
+    const priorStep = this.artifactDestinations.get(canonicalDestination);
+    if (priorStep !== undefined) {
+      return `Unsupported batch artifact destination in step ${index + 1}: ${artifactDestination} is already written by step ${priorStep + 1}. Use distinct paths or split the batch so each artifact can be verified independently.`;
+    }
+    this.artifactDestinations.set(canonicalDestination, index);
+    return undefined;
+  }
+}
+
+export function getArtifactPreflightValidationError(
+  options: ArtifactPreflightOptions,
+): string | undefined {
+  const { batch, error, steps } = getArtifactCommandSteps(options.args, options.stdin);
+  if (error) return error;
+  const active = collectActiveRecordingDestinations(
+    options.activeRecordingReservations ?? [],
+    isCleanupOnlySteps(steps),
+  );
+  if (active.error) return active.error;
+  const outputPath = canonicalizeOutputPath(options, active.destinations);
+  if (outputPath.error) return outputPath.error;
+  const stepPreflight = new ArtifactStepPreflight(
+    options,
+    batch,
+    active.destinations,
+    outputPath.path,
+  );
+  for (const [index, step] of steps.entries()) {
+    const stepError = stepPreflight.getStepError(step, index);
+    if (stepError) return stepError;
   }
   return undefined;
 }
@@ -250,10 +347,10 @@ export function isResultFileArtifact<Artifact>(
 
 export function getResultFileArtifacts(result: AgentBrowserToolResult): FileArtifactMetadata[] {
   const details = isRecord(result.details) ? result.details : undefined;
-  return Array.isArray(details?.artifacts) ? details.artifacts.filter(isResultFileArtifact) : [];
+  return isRuntimeArray(details?.artifacts) ? details.artifacts.filter(isResultFileArtifact) : [];
 }
 
-export function reportsNoRecordingInProgress<Value>(value: Value): boolean {
+export function reportsNoRecordingInProgress(value: RuntimeValue): boolean {
   try {
     return /no recording in progress/i.test(JSON.stringify(value));
   } catch {
@@ -261,10 +358,11 @@ export function reportsNoRecordingInProgress<Value>(value: Value): boolean {
   }
 }
 
-export function batchStepReportsNoRecordingInProgress<Step>(step: Step): boolean {
+export function batchStepReportsNoRecordingInProgress(step: RuntimeValue): boolean {
   if (!isRecord(step) || step.success !== false) return false;
   const command =
-    Array.isArray(step.command) && step.command.every((token) => hasRuntimeType(token, "string"))
+    isRuntimeArray(step.command) &&
+    step.command.every((token): token is string => hasRuntimeType(token, "string"))
       ? extractUpstreamCommandTokens(step.command)
       : [];
   return command[0] === "record" && command[1] === "stop" && reportsNoRecordingInProgress(step);

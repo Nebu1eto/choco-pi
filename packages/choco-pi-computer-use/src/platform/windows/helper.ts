@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { piAgentDir } from "@choco-pi/shared/pi-paths";
-import type { JsonValue } from "../../json.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isJsonObject, isNumber, isString, type JsonField } from "../../json.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const SETUP_HELPER_SCRIPT = path.join(PACKAGE_ROOT, "scripts", "setup-helper.ts");
@@ -18,19 +19,41 @@ export function windowsHelperPath(
   env: Readonly<Record<string, string | undefined>> = process.env,
   home: string = os.homedir(),
 ): string {
-  return (
-    env.PI_COMPUTER_USE_WINDOWS_HELPER_PATH ||
-    path.join(piAgentDir(env, home), "helpers", "pi-computer-use", "windows-bridge.exe")
-  );
+  const override = env.PI_COMPUTER_USE_WINDOWS_HELPER_PATH;
+  if (override) return override;
+  return path.join(piAgentDir(env, home), "helpers", "pi-computer-use", "windows-bridge.exe");
 }
 export const WINDOWS_HELPER_PATH = windowsHelperPath();
 
 interface HelperResponseEnvelope {
   id: string;
   protocolVersion?: number;
-  ok?: boolean;
-  result: JsonValue;
+  ok?: JsonField;
+  result: JsonField;
   error?: { message?: string; code?: string };
+}
+
+function decodeEnvelopeLine(line: string): HelperResponseEnvelope | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!isJsonObject(parsed) || !isString(parsed.id)) return undefined;
+  const { id, protocolVersion, ok, result, error } = parsed;
+  return {
+    id,
+    protocolVersion: isNumber(protocolVersion) ? protocolVersion : undefined,
+    ok,
+    result,
+    error: isJsonObject(error)
+      ? {
+          message: isString(error.message) ? error.message : undefined,
+          code: isString(error.code) ? error.code : undefined,
+        }
+      : undefined,
+  };
 }
 
 interface Pending<T> {
@@ -86,7 +109,10 @@ async function runProcess(
     });
     child.on("close", (code) => {
       cleanup();
-      if (code === 0) return resolve();
+      if (code === 0) {
+        resolve();
+        return;
+      }
       const output = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n");
       reject(new Error(`Command failed (${code}): ${command} ${args.join(" ")}\n${output}`.trim()));
     });
@@ -98,7 +124,7 @@ export class WindowsHelperClient {
   private installChecked = false;
   private child?: ChildProcessWithoutNullStreams;
   private buffer = "";
-  private pending = new Map<string, Pending<JsonValue>>();
+  private readonly pending = new Map<string, Pending<JsonField>>();
 
   dispose(): void {
     const error = new Error("Windows helper closed because the Pi session ended.");
@@ -135,12 +161,14 @@ export class WindowsHelperClient {
 
   private async process(signal?: AbortSignal): Promise<ChildProcessWithoutNullStreams> {
     await this.ensureInstalled(signal);
-    if (this.child && this.child.exitCode === null && !this.child.killed) return this.child;
+    if (this.child?.exitCode === null && !this.child.killed) return this.child;
     const child = spawn(WINDOWS_HELPER_PATH, [], { stdio: ["pipe", "pipe", "pipe"] });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdin.setDefaultEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
+    child.stdout.on("data", (chunk: string) => {
+      this.onStdout(chunk);
+    });
     child.on("exit", () => {
       if (this.child === child) this.child = undefined;
     });
@@ -160,12 +188,8 @@ export class WindowsHelperClient {
       const line = this.buffer.slice(0, newline).trim();
       this.buffer = this.buffer.slice(newline + 1);
       if (!line) continue;
-      let parsed: HelperResponseEnvelope;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
+      const parsed = decodeEnvelopeLine(line);
+      if (!parsed) continue;
       const pending = this.pending.get(parsed.id);
       if (!pending) continue;
       this.pending.delete(parsed.id);
@@ -188,24 +212,21 @@ export class WindowsHelperClient {
     }
   }
 
-  async command<T = JsonValue, TArgs extends object = object>(
+  async command(
     cmd: string,
-    args: TArgs,
+    args: RuntimeValue,
     options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<T> {
+  ): Promise<JsonField> {
     const child = await this.process(options?.signal);
     const id = randomUUID();
     const timeoutMs = options?.timeoutMs ?? COMMAND_TIMEOUT_MS;
-    return await new Promise<T>((resolve, reject) => {
+    return new Promise<JsonField>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Helper command '${cmd}' timed out after ${timeoutMs}ms.`));
       }, timeoutMs);
       this.pending.set(id, {
-        resolve: (value) => {
-          // SAFETY: The selected T is the response type for this command in the native helper protocol.
-          resolve(value as T);
-        },
+        resolve,
         reject,
         timer,
       });

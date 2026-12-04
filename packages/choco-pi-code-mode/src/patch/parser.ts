@@ -11,7 +11,7 @@ function parserIsDone({
   if (state.index >= state.lines.length) {
     return true;
   }
-  if (prefixes && prefixes.some((prefix) => state.lines[state.index]!.startsWith(prefix))) {
+  if (prefixes?.some((prefix) => state.lines[state.index]!.startsWith(prefix))) {
     return true;
   }
   return false;
@@ -69,105 +69,139 @@ const VALID_HUNK_HEADERS = [
   "'*** Update File: {path}'",
 ].join(", ");
 
+const UPDATE_FILE_HEADER = "*** Update File: ";
+const DELETE_FILE_HEADER = "*** Delete File: ";
+const ADD_FILE_HEADER = "*** Add File: ";
+const MOVE_TO_HEADER = "*** Move to: ";
+
+type PatchParseContext = {
+  lines: string[];
+  bodyEnd: number;
+  actions: ParsedPatchAction[];
+  seenPaths: Set<string>;
+};
+
+type HunkParser = (context: PatchParseContext, index: number, path: string) => number;
+
+const HUNK_PARSERS: ReadonlyArray<readonly [string, HunkParser]> = [
+  [UPDATE_FILE_HEADER, parseUpdateHunk],
+  [DELETE_FILE_HEADER, parseDeleteHunk],
+  [ADD_FILE_HEADER, parseAddHunk],
+];
+
 export function parsePatchActions({ text }: { text: string }): ParsedPatchAction[] {
   const lines = text.trim().split("\n");
-  if (
-    lines.length < 2 ||
-    !lines[0]!.startsWith("*** Begin Patch") ||
-    lines[lines.length - 1] !== "*** End Patch"
-  ) {
+  if (!isEnvelopedPatch(lines)) {
     throw new DiffError("Invalid patch text");
   }
 
-  const actions: ParsedPatchAction[] = [];
-  const seenPaths = new Set<string>();
+  const context: PatchParseContext = {
+    lines,
+    bodyEnd: lines.length - 1,
+    actions: [],
+    seenPaths: new Set<string>(),
+  };
   let index = 1;
-
-  while (index < lines.length - 1) {
-    const line = lines[index]!;
-    const lineNumber = index + 1;
-
-    if (line.startsWith("*** Update File: ")) {
-      const updatePath = normalizePatchPath({ path: line.slice("*** Update File: ".length) });
-      if (seenPaths.has(updatePath)) {
-        throw new DiffError(`Update File Error: Duplicate Path: ${updatePath}`);
-      }
-      seenPaths.add(updatePath);
-      index += 1;
-      let movePath: string | undefined;
-      if (index < lines.length - 1 && lines[index]!.startsWith("*** Move to: ")) {
-        movePath = normalizePatchPath({ path: lines[index]!.slice("*** Move to: ".length) });
-        index += 1;
-      }
-      const bodyStart = index;
-      while (
-        index < lines.length - 1 &&
-        !lines[index]!.startsWith("*** Update File: ") &&
-        !lines[index]!.startsWith("*** Delete File: ") &&
-        !lines[index]!.startsWith("*** Add File: ")
-      ) {
-        index += 1;
-      }
-      const bodyLines = lines.slice(bodyStart, index);
-      if (bodyLines.length === 0) {
-        throw new DiffError(
-          `Invalid patch hunk on line ${lineNumber}: Update file hunk for path '${updatePath}' is empty`,
-        );
-      }
-      actions.push({
-        type: "update",
-        path: updatePath,
-        movePath,
-        lines: bodyLines,
-      });
-      continue;
-    }
-
-    if (line.startsWith("*** Delete File: ")) {
-      const deletePath = normalizePatchPath({ path: line.slice("*** Delete File: ".length) });
-      if (seenPaths.has(deletePath)) {
-        throw new DiffError(`Delete File Error: Duplicate Path: ${deletePath}`);
-      }
-      seenPaths.add(deletePath);
-      actions.push({
-        type: "delete",
-        path: deletePath,
-      });
-      index += 1;
-      continue;
-    }
-
-    if (line.startsWith("*** Add File: ")) {
-      const addPath = normalizePatchPath({ path: line.slice("*** Add File: ".length) });
-      const previous = actions.at(-1);
-      const replacesDeletedPath = previous?.type === "delete" && previous.path === addPath;
-      if (seenPaths.has(addPath) && !replacesDeletedPath) {
-        throw new DiffError(`Add File Error: Duplicate Path: ${addPath}`);
-      }
-      seenPaths.add(addPath);
-      const state: ParserState = {
-        lines,
-        index: index + 1,
-        fuzz: 0,
-      };
-      const action = parseAddFile({ state });
-      actions.push({
-        type: "add",
-        path: addPath,
-        newFile: action.newFile,
-      });
-      index = state.index;
-      continue;
-    }
-
-    throw new DiffError(
-      `Invalid patch hunk on line ${lineNumber}: '${line}' is not a valid hunk header. Valid hunk headers: ${VALID_HUNK_HEADERS}`,
-    );
+  while (index < context.bodyEnd) {
+    index = parseHunk(context, index);
   }
 
-  if (actions.length === 0) {
+  if (context.actions.length === 0) {
     throw new DiffError("No files were modified.");
   }
 
-  return actions;
+  return context.actions;
+}
+
+function isEnvelopedPatch(lines: string[]): boolean {
+  return (
+    lines.length >= 2 &&
+    lines[0]!.startsWith("*** Begin Patch") &&
+    lines[lines.length - 1] === "*** End Patch"
+  );
+}
+
+function isFileHeader(line: string): boolean {
+  return HUNK_PARSERS.some(([header]) => line.startsWith(header));
+}
+
+function parseHunk(context: PatchParseContext, index: number): number {
+  const line = context.lines[index]!;
+  for (const [header, parse] of HUNK_PARSERS) {
+    if (line.startsWith(header)) {
+      return parse(context, index, normalizePatchPath({ path: line.slice(header.length) }));
+    }
+  }
+  throw new DiffError(
+    `Invalid patch hunk on line ${index + 1}: '${line}' is not a valid hunk header. Valid hunk headers: ${VALID_HUNK_HEADERS}`,
+  );
+}
+
+function claimUniquePath(
+  context: PatchParseContext,
+  path: string,
+  operation: "Update" | "Delete",
+): void {
+  if (context.seenPaths.has(path)) {
+    throw new DiffError(`${operation} File Error: Duplicate Path: ${path}`);
+  }
+  context.seenPaths.add(path);
+}
+
+function parseUpdateHunk(context: PatchParseContext, index: number, updatePath: string): number {
+  claimUniquePath(context, updatePath, "Update");
+  const { lines, bodyEnd } = context;
+  let next = index + 1;
+  let movePath: string | undefined;
+  if (next < bodyEnd && lines[next]!.startsWith(MOVE_TO_HEADER)) {
+    movePath = normalizePatchPath({ path: lines[next]!.slice(MOVE_TO_HEADER.length) });
+    next += 1;
+  }
+  const bodyStart = next;
+  while (next < bodyEnd && !isFileHeader(lines[next]!)) {
+    next += 1;
+  }
+  const bodyLines = lines.slice(bodyStart, next);
+  if (bodyLines.length === 0) {
+    throw new DiffError(
+      `Invalid patch hunk on line ${index + 1}: Update file hunk for path '${updatePath}' is empty`,
+    );
+  }
+  context.actions.push({
+    type: "update",
+    path: updatePath,
+    movePath,
+    lines: bodyLines,
+  });
+  return next;
+}
+
+function parseDeleteHunk(context: PatchParseContext, index: number, deletePath: string): number {
+  claimUniquePath(context, deletePath, "Delete");
+  context.actions.push({
+    type: "delete",
+    path: deletePath,
+  });
+  return index + 1;
+}
+
+function parseAddHunk(context: PatchParseContext, index: number, addPath: string): number {
+  const previous = context.actions.at(-1);
+  const replacesDeletedPath = previous?.type === "delete" && previous.path === addPath;
+  if (context.seenPaths.has(addPath) && !replacesDeletedPath) {
+    throw new DiffError(`Add File Error: Duplicate Path: ${addPath}`);
+  }
+  context.seenPaths.add(addPath);
+  const state: ParserState = {
+    lines: context.lines,
+    index: index + 1,
+    fuzz: 0,
+  };
+  const action = parseAddFile({ state });
+  context.actions.push({
+    type: "add",
+    path: addPath,
+    newFile: action.newFile,
+  });
+  return state.index;
 }

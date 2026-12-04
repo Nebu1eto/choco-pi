@@ -1,10 +1,11 @@
 import { compile, obj, opt, str } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 const FETCH_TIMEOUT_MS = 15_000;
 const ErrorPayloadSchema = obj({ error: opt(str()) }, { open: true });
 const isErrorPayload = compile(ErrorPayloadSchema).check;
 
-export function isTimeoutReason(reason: Error | DOMException | undefined): boolean {
+export function isTimeoutReason(reason: RuntimeValue): boolean {
   return (
     (reason instanceof DOMException && reason.name === "TimeoutError") ||
     (reason instanceof Error && reason.name === "TimeoutError")
@@ -30,7 +31,7 @@ export async function parseErrorMessage(response: Response): Promise<string> {
     const body = await response.text();
     if (!body) return message;
     try {
-      const parsed = JSON.parse(body);
+      const parsed: unknown = JSON.parse(body);
       return isErrorPayload(parsed) && parsed.error ? parsed.error : body;
     } catch {
       return body;

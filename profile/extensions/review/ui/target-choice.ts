@@ -1,3 +1,4 @@
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { resolveDefaultBranchBase } from "../../lib/changes/git/default-base.ts";
 import { listBranches, repositoryRoot } from "../core/git.ts";
 import { listPullRequests } from "../core/pr.ts";
@@ -62,8 +63,8 @@ export async function chooseReviewTarget(
   const [turns, branches, pullRequests, current, base] = await Promise.all([
     provider.listTurns().catch(() => []),
     listBranches(root, runner),
-    listPullRequests(root, runner).catch((error: Error) => {
-      pullRequestWarning = error.message;
+    listPullRequests(root, runner).catch((cause: unknown) => {
+      pullRequestWarning = errorMessage(cause);
       return [];
     }),
     currentBranch(root, runner),

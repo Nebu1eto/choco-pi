@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { withBudget } from "./deadline-utils.ts";
+import type { Node } from "./deps/web-tree-sitter.ts";
 import type { TreeSitterClient } from "./tree-sitter-client.ts";
 
 export const EXPANSION_LIMIT_LINES = 100;
@@ -125,15 +126,13 @@ export interface ExpandedRead {
 }
 
 function findEnclosingNodeForRange(
-  node: any,
+  node: Node,
   startRow: number,
   endRow: number,
   types: string[],
-): any {
+): Node | undefined {
   const nodeStartRow: number = node.startPosition?.row ?? 0;
-
-  // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-  const nodeEndRow: number = (node as any).endPosition?.row ?? nodeStartRow;
+  const nodeEndRow: number = node.endPosition?.row ?? nodeStartRow;
 
   if (endRow < nodeStartRow || startRow > nodeEndRow) return undefined;
 
@@ -145,33 +144,27 @@ function findEnclosingNodeForRange(
   return types.includes(node.type) ? node : undefined;
 }
 
-function getSymbolName(node: any): string {
+function getSymbolName(node: Node): string {
   for (const child of node.children ?? []) {
     if (
       child.type === "identifier" ||
       child.type === "property_identifier" ||
       child.type === "name"
     ) {
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      return child.text as string;
+      return child.text;
     }
   }
-
-  // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-  return node.type as string;
+  return node.type;
 }
 
-function buildAncestryChain(node: any, types: string[]): AncestorSymbol[] {
+function buildAncestryChain(node: Node, types: string[]): AncestorSymbol[] {
   const chain: AncestorSymbol[] = [];
-  let current: any = node.parent;
+  let current = node.parent;
   while (current) {
-    // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-    if (types.includes(current.type as string)) {
+    if (types.includes(current.type)) {
       chain.push({
         name: getSymbolName(current),
-
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        kind: current.type as string,
+        kind: current.type,
         startLine: (current.startPosition?.row ?? 0) + 1,
       });
     }
@@ -194,7 +187,7 @@ function tryExpandMarkdownSection(
   let headingText = "";
 
   for (let i = requestedStartRow; i >= 0; i--) {
-    const match = lines[i]?.match(/^(#{1,6})\s+(.*)/);
+    const match = /^(#{1,6})\s+(.*)/.exec(lines[i]);
     if (match) {
       headingLevel = match[1].length;
       sectionStartRow = i;
@@ -205,7 +198,7 @@ function tryExpandMarkdownSection(
 
   let sectionEndRow = lastRow;
   for (let i = sectionStartRow + 1; i <= lastRow; i++) {
-    const match = lines[i]?.match(/^(#{1,6})\s+/);
+    const match = /^(#{1,6})\s+/.exec(lines[i]);
     if (match && match[1].length <= headingLevel) {
       sectionEndRow = i - 1;
       break;
@@ -231,6 +224,81 @@ function tryExpandMarkdownSection(
   };
 }
 
+interface EnclosingSymbol {
+  name: string;
+  kind: string;
+  startRow: number;
+  endRow: number;
+  ancestry: AncestorSymbol[];
+}
+
+interface EnclosingSymbolRequest {
+  readonly filePath: string;
+  readonly content: string;
+  readonly languageId: string;
+  readonly enclosingTypes: string[];
+  readonly startRow: number;
+  readonly endRow: number;
+  readonly startedAt: number;
+}
+
+async function enclosingSymbolFor(
+  tsClient: TreeSitterClient,
+  request: EnclosingSymbolRequest,
+): Promise<EnclosingSymbol | undefined> {
+  const initOk = await withBudget(tsClient.init(), EXPANSION_BUDGET_MS);
+  if (!initOk) return undefined;
+  const remaining = Math.max(0, EXPANSION_BUDGET_MS - (Date.now() - request.startedAt));
+  const parsed = await withBudget(
+    tsClient.withParsedTree(request.filePath, request.languageId, request.content, (tree) => {
+      const node = findEnclosingNodeForRange(
+        tree.rootNode,
+        request.startRow,
+        request.endRow,
+        request.enclosingTypes,
+      );
+      if (!node) return undefined;
+      return {
+        name: getSymbolName(node),
+        kind: node.type,
+        startRow: node.startPosition.row,
+        endRow: node.endPosition?.row ?? node.startPosition.row,
+        ancestry: buildAncestryChain(node, request.enclosingTypes),
+      };
+    }),
+    remaining,
+  );
+  return parsed?.parsed ? parsed.value : undefined;
+}
+
+function expansionAroundSymbol(
+  enclosing: EnclosingSymbol,
+  requestedOffset: number,
+  requestedLimit: number,
+  requestedEndRow: number,
+  startedAt: number,
+): ExpandedRead | undefined {
+  const symbolStart = enclosing.startRow + 1;
+  const symbolEnd = enclosing.endRow + 1;
+  const expandedStart = Math.min(requestedOffset, symbolStart);
+  const expandedEnd = Math.max(requestedEndRow + 1, symbolEnd);
+  const expandedSize = expandedEnd - expandedStart + 1;
+  if (expandedSize > EXPANDED_SIZE_CAP_LINES) return undefined;
+  if (expandedSize <= requestedLimit) return undefined;
+  return {
+    newOffset: expandedStart,
+    newLimit: expandedSize,
+    enclosingSymbol: {
+      name: enclosing.name,
+      kind: enclosing.kind,
+      startLine: symbolStart,
+      endLine: symbolEnd,
+    },
+    ancestry: enclosing.ancestry.length > 0 ? enclosing.ancestry : undefined,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
 export async function tryExpandRead(
   filePath: string,
   requestedOffset: number,
@@ -246,80 +314,39 @@ export async function tryExpandRead(
 
   try {
     const content = fs.readFileSync(filePath, "utf8");
-
     if (ext === ".md" || ext === ".mdx") {
-      const requestedStartRow = requestedOffset - 1;
       const result = tryExpandMarkdownSection(
         content,
-        requestedStartRow,
+        requestedOffset - 1,
         requestedLimit,
         totalLines,
       );
-      if (!result) return undefined;
-      return { ...result, durationMs: Date.now() - startedAt };
+      return result ? { ...result, durationMs: Date.now() - startedAt } : undefined;
     }
 
     const languageId = EXT_TO_LANG[ext];
     if (!languageId) return undefined;
-
     const enclosingTypes = ENCLOSING_TYPES[languageId];
     if (!enclosingTypes) return undefined;
-    const initOk = await withBudget(tsClient.init(), EXPANSION_BUDGET_MS);
-    if (!initOk) return undefined;
 
-    const remaining = Math.max(0, EXPANSION_BUDGET_MS - (Date.now() - startedAt));
-    const requestedStartRow = requestedOffset - 1;
     const requestedEndRow = Math.min(totalLines - 1, requestedOffset + requestedLimit - 2);
-    const parsed = await withBudget(
-      tsClient.withParsedTree(filePath, languageId, content, (tree) => {
-        const node = findEnclosingNodeForRange(
-          // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-          tree.rootNode as any,
-          requestedStartRow,
-          requestedEndRow,
-          enclosingTypes,
-        );
-        if (!node) return undefined;
-        return {
-          name: getSymbolName(node),
-
-          // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-          kind: node.type as string,
-          startRow: node.startPosition.row,
-
-          // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-          endRow: (node as any).endPosition?.row ?? node.startPosition.row,
-          ancestry: buildAncestryChain(node, enclosingTypes),
-        };
-      }),
-      remaining,
-    );
-    const enclosing = parsed?.parsed ? parsed.value : undefined;
+    const enclosing = await enclosingSymbolFor(tsClient, {
+      filePath,
+      content,
+      languageId,
+      enclosingTypes,
+      startRow: requestedOffset - 1,
+      endRow: requestedEndRow,
+      startedAt,
+    });
     if (!enclosing) return undefined;
-
-    const symbolStart: number = enclosing.startRow + 1;
-    const symbolEnd: number = enclosing.endRow + 1;
-    const requestedStartLine = requestedOffset;
-    const requestedEndLine = requestedEndRow + 1;
-    const expandedStart = Math.min(requestedStartLine, symbolStart);
-    const expandedEnd = Math.max(requestedEndLine, symbolEnd);
-    const expandedSize = expandedEnd - expandedStart + 1;
-
-    if (expandedSize > EXPANDED_SIZE_CAP_LINES) return undefined;
-    if (expandedSize <= requestedLimit) return undefined;
-
-    return {
-      newOffset: expandedStart,
-      newLimit: expandedSize,
-      enclosingSymbol: {
-        name: enclosing.name,
-        kind: enclosing.kind,
-        startLine: symbolStart,
-        endLine: symbolEnd,
-      },
-      ancestry: enclosing.ancestry.length > 0 ? enclosing.ancestry : undefined,
-      durationMs: Date.now() - startedAt,
-    };
+    return expansionAroundSymbol(
+      enclosing,
+      requestedOffset,
+      requestedLimit,
+      requestedEndRow,
+      startedAt,
+    );
   } catch {
     return undefined;
   }

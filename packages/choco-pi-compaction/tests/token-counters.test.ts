@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 
@@ -21,6 +22,7 @@ import {
   registerAntigravityCompactionTokenCounter,
 } from "../../choco-pi-provider-google-antigravity/src/compaction/token-counter.ts";
 import { registerSyntheticCompactionTokenCounter } from "../../choco-pi-provider-synthetic/src/compaction/token-counter.ts";
+import { requestBodyText } from "./request-body.ts";
 
 const unregisterProviders: (() => void)[] = [];
 before(() => {
@@ -116,8 +118,18 @@ const totalTokens = (count: number) => () =>
 const hang = (call: Call) =>
   new Promise<Response>((_resolve, reject) => {
     const signal = call.init?.signal;
-    if (!signal) return reject(new Error("no signal"));
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    if (!signal) {
+      reject(new Error("no signal"));
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => {
+        const reason: unknown = signal.reason;
+        reject(reason instanceof Error ? reason : new Error("aborted"));
+      },
+      { once: true },
+    );
   });
 
 function registry(apiKey: string | undefined, headers: Record<string, string> = {}) {
@@ -126,9 +138,9 @@ function registry(apiKey: string | undefined, headers: Record<string, string> = 
     get calls() {
       return calls;
     },
-    getApiKeyAndHeaders: async (_model: Model<Api>) => {
+    getApiKeyAndHeaders: (_model: Model<Api>) => {
       calls++;
-      return { ok: true as const, apiKey, headers };
+      return Promise.resolve({ ok: true as const, apiKey, headers });
     },
   };
 }
@@ -156,7 +168,7 @@ test("synthetic: a count is returned from the Anthropic-compatible endpoint", as
   assert.equal(stub.calls.length, 1);
   assert.equal(stub.calls[0]?.url, "https://api.synthetic.new/anthropic/v1/messages/count_tokens");
   assert.equal(headerOf(stub.calls[0], "x-api-key"), "syn-key");
-  const body = JSON.parse(String(stub.calls[0]?.init?.body));
+  const body: unknown = JSON.parse(requestBodyText(stub.calls[0]?.init, "undefined"));
   assert.deepEqual(body, {
     model: "hf:zai-org/GLM-5.3",
     system: "SYSTEM",
@@ -230,7 +242,7 @@ test("anthropic: counts with x-api-key and anthropic-version", async () => {
   assert.equal(headerOf(call, "x-api-key"), "sk-ant-api03-test");
   assert.equal(headerOf(call, "anthropic-version"), "2023-06-01");
   assert.equal(headerOf(call, "anthropic-beta"), "x");
-  assert.deepEqual(JSON.parse(String(call?.init?.body)), {
+  assert.deepEqual(JSON.parse(requestBodyText(call?.init, "undefined")), {
     model: "claude-test",
     system: "SYSTEM",
     messages: [{ role: "user", content: [{ type: "text", text: "PROMPT" }] }],
@@ -302,7 +314,7 @@ test("google (Antigravity): counts through v1internal:countTokens with the runti
   const call = stub.calls[0];
   assert.equal(call?.url, "https://daily-cloudcode-pa.googleapis.com/v1internal:countTokens");
   assert.equal(headerOf(call, "authorization"), "Bearer fake-access-token");
-  assert.deepEqual(JSON.parse(String(call?.init?.body)), {
+  assert.deepEqual(JSON.parse(requestBodyText(call?.init, "undefined")), {
     request: {
       model: "gemini-3.8-flash-low",
       contents: [{ role: "user", parts: [{ text: "PROMPT" }] }],
@@ -399,9 +411,8 @@ test("an unsupported provider makes no request and resolves no auth", async () =
 
 test("a failure that would throw is contained", async () => {
   const throwingRegistry = {
-    getApiKeyAndHeaders: async (): Promise<{ ok: true; apiKey: string }> => {
-      throw new Error("registry exploded");
-    },
+    getApiKeyAndHeaders: (): Promise<{ ok: true; apiKey: string }> =>
+      Promise.reject(new Error("registry exploded")),
   };
   const notes: string[] = [];
   const counter = createProviderTokenCounter({
@@ -455,7 +466,7 @@ test("ownerTokenCounter: default provider counter, injected seam, and countToken
   );
   assert.equal(auth.calls, 0);
 
-  const injected: TokenCounter = { countTokens: async () => 5 };
+  const injected: TokenCounter = { countTokens: () => Promise.resolve(5) };
   assert.equal(ownerTokenCounter(spec, { tokenCounter: injected })?.counter, injected);
 
   const off = { ...spec, settings: { ...settings, countTokens: false } };
@@ -466,7 +477,7 @@ test("ownerTokenCounter: default provider counter, injected seam, and countToken
 test("registry: the newest registration answers and unregister removes only its own", async () => {
   const provider = "test-provider-registry";
   const counter = (tokens: number): CompactionTokenCounter => ({
-    countTokens: async () => ({ ok: true, inputTokens: tokens }),
+    countTokens: () => Promise.resolve({ ok: true, inputTokens: tokens }),
   });
   const first = counter(1);
   const second = counter(2);
@@ -507,7 +518,7 @@ test("registry: a counter failure code, cache override, and an unreadable answer
     { ok: false, code: "network", cache: true },
   ];
   const drop = registerCompactionTokenCounter(provider, {
-    countTokens: async () => answers.shift() ?? { skipped: true },
+    countTokens: () => Promise.resolve(answers.shift() ?? { skipped: true }),
   });
   try {
     let now = 0;
@@ -535,7 +546,7 @@ test("registry: a counter failure code, cache override, and an unreadable answer
 
   const malformed = "test-provider-malformed";
   const dropMalformed = registerCompactionTokenCounter(malformed, {
-    countTokens: async () => ({ ok: true, inputTokens: -1 }),
+    countTokens: () => Promise.resolve({ ok: true, inputTokens: -1 }),
   });
   try {
     const notes: string[] = [];
@@ -554,7 +565,7 @@ test("registry: a counter failure code, cache override, and an unreadable answer
 });
 
 test("the same counter registered twice keeps one lease after an idempotent first unregister", () => {
-  const counter: CompactionTokenCounter = { countTokens: async () => ({ skipped: true }) };
+  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const first = registerCompactionTokenCounter("test-provider", counter);
   const second = registerCompactionTokenCounter("test-provider", counter);
   try {
@@ -570,7 +581,7 @@ test("the same counter registered twice keeps one lease after an idempotent firs
 });
 
 test("shared slot: the same counter registered twice keeps one lease after an idempotent first unregister", () => {
-  const counter: CompactionTokenCounter = { countTokens: async () => ({ skipped: true }) };
+  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const first = registerSharedCompactionTokenCounter("test-provider", counter);
   const second = registerSharedCompactionTokenCounter("test-provider", counter);
   try {
@@ -586,7 +597,7 @@ test("shared slot: the same counter registered twice keeps one lease after an id
 });
 
 test("a blank provider id is rejected by both registries and valid lookups stay intact", () => {
-  const counter: CompactionTokenCounter = { countTokens: async () => ({ skipped: true }) };
+  const counter: CompactionTokenCounter = { countTokens: () => Promise.resolve({ skipped: true }) };
   const unregister = registerCompactionTokenCounter("test-intact", counter);
   try {
     for (const providerId of ["", "   "]) {

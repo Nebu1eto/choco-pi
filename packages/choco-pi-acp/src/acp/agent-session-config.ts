@@ -1,4 +1,4 @@
-import { type SessionConfigOption, RequestError } from "@agentclientprotocol/sdk";
+import { type SessionConfigOption, RequestError } from "@agentclientprotocol/sdk/unstable";
 import type { PiState, PiAvailableModels } from "../pi-rpc/protocol.ts";
 import type { PiRpcProcessLike } from "../pi-rpc/process.ts";
 import { missingPiCapability } from "./agent-rpc.ts";
@@ -62,9 +62,8 @@ export async function getThinkingState(
     pre?.state ??
     (await (async () => {
       try {
-        const getState = proc.getState;
-        if (!getState) throw missingPiCapability("get_state");
-        return await getState.call(proc);
+        if (!proc.getState) throw missingPiCapability("get_state");
+        return await proc.getState();
       } catch {
         return null;
       }
@@ -141,63 +140,60 @@ export async function getModelState(
   proc: PiRpcProcessLike,
   pre?: PiPreloadedState,
 ): Promise<ModelState | null> {
-  let availableModels: AdvertisedModel[] = [];
+  const data = pre?.availableModels ?? (await fetchAvailableModels(proc));
+  const availableModels = advertisedModels(data);
+  const state = pre?.state ?? (await fetchState(proc));
+  const currentModelId = currentModelIdOf(state);
 
-  const data =
-    pre?.availableModels ??
-    (await (async () => {
-      try {
-        const getAvailableModels = proc.getAvailableModels;
-        if (!getAvailableModels) throw missingPiCapability("get_available_models");
-        return await getAvailableModels.call(proc);
-      } catch {
-        return null;
-      }
-    })());
+  if (!availableModels.length && !currentModelId) return null;
 
-  const models = data?.models ?? [];
-  for (const model of models) {
+  return {
+    availableModels,
+    currentModelId: currentModelId ?? availableModels[0]?.modelId ?? "default",
+  };
+}
+
+async function fetchAvailableModels(proc: PiRpcProcessLike): Promise<PiAvailableModels | null> {
+  try {
+    if (!proc.getAvailableModels) throw missingPiCapability("get_available_models");
+    return await proc.getAvailableModels();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchState(proc: PiRpcProcessLike): Promise<PiState | null> {
+  try {
+    if (!proc.getState) throw missingPiCapability("get_state");
+    return await proc.getState();
+  } catch {
+    return null;
+  }
+}
+
+function advertisedModels(data: PiAvailableModels | null): AdvertisedModel[] {
+  const availableModels: AdvertisedModel[] = [];
+  for (const model of data?.models ?? []) {
     const provider = model.provider.trim();
     const id = model.id.trim();
     if (!provider || !id) continue;
 
-    const name = String(model.name ?? id);
+    const name = model.name ?? id;
     availableModels.push({
       modelId: `${provider}/${id}`,
       name: `${provider}/${name}`,
       description: null,
     });
   }
+  return availableModels;
+}
 
-  let currentModelId: string | null = null;
-
-  const state =
-    pre?.state ??
-    (await (async () => {
-      try {
-        const getState = proc.getState;
-        if (!getState) throw missingPiCapability("get_state");
-        return await getState.call(proc);
-      } catch {
-        return null;
-      }
-    })());
-
+function currentModelIdOf(state: PiState | null): string | null {
   const model = state?.model;
-  if (model) {
-    const provider = String(model.provider ?? "").trim();
-    const id = String(model.id ?? "").trim();
-    if (provider && id) currentModelId = `${provider}/${id}`;
-  }
-
-  if (!availableModels.length && !currentModelId) return null;
-
-  if (!currentModelId) currentModelId = availableModels[0]?.modelId ?? "default";
-
-  return {
-    availableModels,
-    currentModelId: currentModelId ?? availableModels[0]?.modelId ?? "default",
-  };
+  if (!model) return null;
+  const provider = (model.provider ?? "").trim();
+  const id = (model.id ?? "").trim();
+  return provider && id ? `${provider}/${id}` : null;
 }
 
 export async function emitConfigOptionsUpdate(
@@ -234,13 +230,12 @@ export async function setSessionModel(
   }
 
   if (!provider) {
-    const getAvailableModels = proc.getAvailableModels;
-    if (!getAvailableModels) throw missingPiCapability("get_available_models");
-    const data = await getAvailableModels.call(proc);
-    const found = data.models.find((model) => String(model.id) === modelId);
+    if (!proc.getAvailableModels) throw missingPiCapability("get_available_models");
+    const data = await proc.getAvailableModels();
+    const found = data.models.find((model) => model.id === modelId);
     if (found) {
-      provider = String(found.provider);
-      modelId = String(found.id);
+      provider = found.provider;
+      modelId = found.id;
     }
   }
 
@@ -248,7 +243,6 @@ export async function setSessionModel(
     throw RequestError.invalidParams(`Unknown modelId: ${requestedModelId}`);
   }
 
-  const setModel = proc.setModel;
-  if (!setModel) throw missingPiCapability("set_model");
-  await setModel.call(proc, provider, modelId);
+  if (!proc.setModel) throw missingPiCapability("set_model");
+  await proc.setModel(provider, modelId);
 }

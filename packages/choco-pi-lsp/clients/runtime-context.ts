@@ -1,14 +1,17 @@
 import { isString } from "./runtime-guards.ts";
 import type { CacheManager } from "./cache-manager.ts";
-import type { TurnEndFindingsCache } from "./git-guard.ts";
 import type { RuntimeCoordinator } from "./runtime-coordinator.ts";
 import {
   provenanceStamp,
   validateAdvisoryProvenance,
   type AdvisoryProvenance,
 } from "./advisory-provenance.ts";
-import type { TestRunnerFindingsCache } from "./project-diagnostics/runner-adapters/runner-findings.ts";
 import { logLatency } from "./latency-logger.ts";
+import {
+  isPartialTurnEndFindingsCache,
+  isSessionStartGuidance,
+  isTestRunnerFindingsCache,
+} from "./cache-record-schemas.ts";
 
 type TurnEndMessageResultContract = { role: "user"; content: string };
 
@@ -73,11 +76,11 @@ export function peekTurnEndFindings(
   runtime?: RuntimeCoordinator,
   logDelivery = false,
 ): ContextResult | undefined {
-  const findings = cacheManager.readCache<Partial<TurnEndFindingsCache>>("turn-end-findings", cwd);
-  if (!findings?.data?.content || findings.data.consumed === true) return;
+  const findings = cacheManager.readCache("turn-end-findings", cwd, isPartialTurnEndFindingsCache);
+  if (!findings?.data?.content || findings.data.consumed === true) return undefined;
   const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
   if (logDelivery) logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
-  if (validation.allFilesDeleted) return;
+  if (validation.allFilesDeleted) return undefined;
   return {
     messages: [
       turnEndMessage(
@@ -94,8 +97,8 @@ export function consumeTurnEndFindings(
   cwd: string,
   runtime?: RuntimeCoordinator,
 ): ContextResult | undefined {
-  const findings = cacheManager.readCache<Partial<TurnEndFindingsCache>>("turn-end-findings", cwd);
-  if (!findings?.data?.content || findings.data.consumed === true) return;
+  const findings = cacheManager.readCache("turn-end-findings", cwd, isPartialTurnEndFindingsCache);
+  if (!findings?.data?.content || findings.data.consumed === true) return undefined;
   const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
   logProvenanceDecision(validation, findings.data.provenance, "turn-end", cwd);
 
@@ -104,7 +107,7 @@ export function consumeTurnEndFindings(
   } else {
     cacheManager.clearCache("turn-end-findings", cwd);
   }
-  if (validation.allFilesDeleted) return;
+  if (validation.allFilesDeleted) return undefined;
   return {
     messages: [
       turnEndMessage(
@@ -122,12 +125,12 @@ export function peekTestFindings(
   runtime?: RuntimeCoordinator,
   logDelivery = false,
 ): ContextResult | undefined {
-  const findings = cacheManager.readCache<TestRunnerFindingsCache>("test-runner-findings", cwd);
-  if (!findings?.data?.content) return;
+  const findings = cacheManager.readCache("test-runner-findings", cwd, isTestRunnerFindingsCache);
+  if (!findings?.data?.content) return undefined;
   const validation = validateAdvisoryProvenance(findings.data, cwd, runtime);
   if (logDelivery)
     logProvenanceDecision(validation, findings.data.provenance, "test-findings", cwd);
-  if (validation.allFilesDeleted) return;
+  if (validation.allFilesDeleted) return undefined;
   const current = validation.status === "current";
   return {
     messages: [
@@ -146,26 +149,26 @@ export function consumeTestFindings(
   cwd: string,
   runtime?: RuntimeCoordinator,
 ): ContextResult | undefined {
-  const record = cacheManager.readCache<TestRunnerFindingsCache>("test-runner-findings", cwd);
-  if (!record?.data?.content) return;
+  const record = cacheManager.readCache("test-runner-findings", cwd, isTestRunnerFindingsCache);
+  if (!record?.data?.content) return undefined;
   const findings = peekTestFindings(cacheManager, cwd, runtime, true);
-  if (!findings) return;
-  const priorGeneration = cacheManager.readCache<TestRunnerFindingsCache>(
+  if (!findings) return undefined;
+  const priorGeneration = cacheManager.readCache(
     "test-runner-findings",
     cwd,
+    isTestRunnerFindingsCache,
   )?.data?.testRunGeneration;
   cacheManager.writeCache(
     "test-runner-findings",
 
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    { content: "", testRunGeneration: priorGeneration } as TestRunnerFindingsCache,
+    { content: "", testRunGeneration: priorGeneration },
     cwd,
   );
   return findings;
 }
 
 export function acknowledgeTurnEndFindings(cacheManager: CacheManager, cwd: string): void {
-  const findings = cacheManager.readCache<Partial<TurnEndFindingsCache>>("turn-end-findings", cwd);
+  const findings = cacheManager.readCache("turn-end-findings", cwd, isPartialTurnEndFindingsCache);
   if (!findings?.data?.content || findings.data.consumed === true) return;
 
   if (findings.data.hasBlockers === true && isString(findings.data.sessionId)) {
@@ -176,16 +179,15 @@ export function acknowledgeTurnEndFindings(cacheManager: CacheManager, cwd: stri
 }
 
 export function acknowledgeTestFindings(cacheManager: CacheManager, cwd: string): void {
-  const findings = cacheManager.readCache<TestRunnerFindingsCache>("test-runner-findings", cwd);
+  const findings = cacheManager.readCache("test-runner-findings", cwd, isTestRunnerFindingsCache);
   if (!findings?.data?.content) return;
   cacheManager.writeCache(
     "test-runner-findings",
 
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
     {
       content: "",
       testRunGeneration: findings.data.testRunGeneration,
-    } as TestRunnerFindingsCache,
+    },
     cwd,
   );
 }
@@ -194,8 +196,8 @@ export function consumeSessionStartGuidance(
   cacheManager: CacheManager,
   cwd: string,
 ): ContextResult | undefined {
-  const guidance = cacheManager.readCache<{ content: string }>("session-start-guidance", cwd);
-  if (!guidance?.data?.content) return;
+  const guidance = cacheManager.readCache("session-start-guidance", cwd, isSessionStartGuidance);
+  if (!guidance?.data?.content) return undefined;
 
   cacheManager.writeCache("session-start-guidance", null, cwd);
 

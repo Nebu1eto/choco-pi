@@ -64,90 +64,138 @@ function xaiModeOf(value: string): XaiCompactionMode | undefined {
   return XAI_VALUES.find((mode) => mode === value);
 }
 
+interface ShownSection {
+  enabled: boolean;
+  anthropicMode: AnthropicCompactionMode | undefined;
+  xaiMode: XaiCompactionMode | undefined;
+}
+
+function enabledRow(enabled: boolean): BackgroundCompactionPreferenceItem {
+  return {
+    id: ROW_ID,
+    label: "Background compaction",
+    description:
+      "Turns on background compaction. Text summaries always run; the native Codex and Anthropic lanes follow the OpenAI and Anthropic compaction rows. Saved in settings.json under chocoPi.backgroundCompaction.",
+    currentValue: enabled ? "on" : "off",
+    values: ["off", "on"],
+  };
+}
+
+function anthropicRows(
+  mode: AnthropicCompactionMode | undefined,
+): BackgroundCompactionPreferenceItem[] {
+  if (mode === undefined) return [];
+  return [
+    {
+      id: ANTHROPIC_ROW_ID,
+      label: "Anthropic compaction",
+      description:
+        "server-side uses Anthropic's on-demand compaction (OAuth, supported Claude models) and falls back to choco-pi's local summary on failure; choco-pi summarizes locally.",
+      currentValue: mode,
+      values: [...ANTHROPIC_VALUES],
+    },
+  ];
+}
+
+function xaiRows(mode: XaiCompactionMode | undefined): BackgroundCompactionPreferenceItem[] {
+  if (mode === undefined) return [];
+  return [
+    {
+      id: XAI_ROW_ID,
+      label: "xAI compaction",
+      description:
+        "server-side uses xAI's /responses/compact (Grok models on api.x.ai) and falls back to choco-pi's local summary on failure; choco-pi summarizes locally.",
+      currentValue: mode,
+      values: [...XAI_VALUES],
+    },
+  ];
+}
+
+function changeXaiMode(
+  feature: BackgroundCompactionSwitch,
+  ctx: ExtensionContext,
+  shown: ShownSection,
+  value: string,
+): void {
+  const xai = feature.xai;
+  const mode = xaiModeOf(value);
+  if (mode === undefined || xai === undefined) return;
+  shown.xaiMode = mode;
+  changes = changes
+    .then(() => xai.set(mode, ctx))
+    .then(() => {
+      shown.xaiMode = xai.mode();
+      shown.enabled = feature.enabled();
+    });
+}
+
+function changeAnthropicMode(
+  feature: BackgroundCompactionSwitch,
+  ctx: ExtensionContext,
+  shown: ShownSection,
+  value: string,
+): void {
+  const anthropic = feature.anthropic;
+  const mode = anthropicModeOf(value);
+  if (mode === undefined || anthropic === undefined) return;
+  shown.anthropicMode = mode;
+  changes = changes
+    .then(() => anthropic.set(mode, ctx))
+    .then(() => {
+      shown.anthropicMode = anthropic.mode();
+      shown.enabled = feature.enabled();
+    });
+}
+
+function changeEnabled(
+  feature: BackgroundCompactionSwitch,
+  ctx: ExtensionContext,
+  shown: ShownSection,
+  value: string,
+): void {
+  if (value !== "on" && value !== "off") return;
+  const enabled = value === "on";
+  shown.enabled = enabled;
+  changes = changes
+    .then(() => feature.setEnabled(enabled, ctx))
+    .then(() => {
+      shown.enabled = feature.enabled();
+    });
+}
+
+type SectionChange = (
+  feature: BackgroundCompactionSwitch,
+  ctx: ExtensionContext,
+  shown: ShownSection,
+  value: string,
+) => void;
+
+const SECTION_CHANGES = new Map<string, SectionChange>([
+  [XAI_ROW_ID, changeXaiMode],
+  [ANTHROPIC_ROW_ID, changeAnthropicMode],
+  [ROW_ID, changeEnabled],
+]);
+
 function buildSection(
   feature: BackgroundCompactionSwitch,
   ctx: ExtensionContext,
 ): BackgroundCompactionPreferencesSection {
-  let shown = feature.enabled();
-  const anthropic = feature.anthropic;
-  let shownMode = anthropic?.mode();
-  const xai = feature.xai;
-  let shownXaiMode = xai?.mode();
-  const anthropicRows = (): BackgroundCompactionPreferenceItem[] =>
-    shownMode === undefined
-      ? []
-      : [
-          {
-            id: ANTHROPIC_ROW_ID,
-            label: "Anthropic compaction",
-            description:
-              "server-side uses Anthropic's on-demand compaction (OAuth, supported Claude models) and falls back to choco-pi's local summary on failure; choco-pi summarizes locally.",
-            currentValue: shownMode,
-            values: [...ANTHROPIC_VALUES],
-          },
-        ];
-  const xaiRows = (): BackgroundCompactionPreferenceItem[] =>
-    shownXaiMode === undefined
-      ? []
-      : [
-          {
-            id: XAI_ROW_ID,
-            label: "xAI compaction",
-            description:
-              "server-side uses xAI's /responses/compact (Grok models on api.x.ai) and falls back to choco-pi's local summary on failure; choco-pi summarizes locally.",
-            currentValue: shownXaiMode,
-            values: [...XAI_VALUES],
-          },
-        ];
+  const shown: ShownSection = {
+    enabled: feature.enabled(),
+    anthropicMode: feature.anthropic?.mode(),
+    xaiMode: feature.xai?.mode(),
+  };
   return {
     id: "backgroundCompaction",
     label: "Background Compaction",
     mergeInto: "agent",
     buildItems: () => [
-      {
-        id: ROW_ID,
-        label: "Background compaction",
-        description:
-          "Turns on background compaction. Text summaries always run; the native Codex and Anthropic lanes follow the OpenAI and Anthropic compaction rows. A trusted project's background-compaction.json takes precedence.",
-        currentValue: shown ? "on" : "off",
-        values: ["off", "on"],
-      },
-      ...anthropicRows(),
-      ...xaiRows(),
+      enabledRow(shown.enabled),
+      ...anthropicRows(shown.anthropicMode),
+      ...xaiRows(shown.xaiMode),
     ],
     handleChange: (id, newValue) => {
-      if (id === XAI_ROW_ID) {
-        const mode = xaiModeOf(newValue);
-        if (mode === undefined || xai === undefined) return { kind: "rebuild" };
-        shownXaiMode = mode;
-        changes = changes
-          .then(() => xai.set(mode, ctx))
-          .then(() => {
-            shownXaiMode = xai.mode();
-            shown = feature.enabled();
-          });
-        return { kind: "rebuild" };
-      }
-      if (id === ANTHROPIC_ROW_ID) {
-        const mode = anthropicModeOf(newValue);
-        if (mode === undefined || anthropic === undefined) return { kind: "rebuild" };
-        shownMode = mode;
-        changes = changes
-          .then(() => anthropic.set(mode, ctx))
-          .then(() => {
-            shownMode = anthropic.mode();
-            shown = feature.enabled();
-          });
-        return { kind: "rebuild" };
-      }
-      if (id !== ROW_ID || (newValue !== "on" && newValue !== "off")) return { kind: "rebuild" };
-      const enabled = newValue === "on";
-      shown = enabled;
-      changes = changes
-        .then(() => feature.setEnabled(enabled, ctx))
-        .then(() => {
-          shown = feature.enabled();
-        });
+      SECTION_CHANGES.get(id)?.(feature, ctx, shown, newValue);
       return { kind: "rebuild" };
     },
   };

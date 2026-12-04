@@ -10,6 +10,7 @@ import {
   type StaleQueuedWorkState,
 } from "../packages/choco-pi-goal/src/stale-queued-work-reducer.ts";
 import { CUSTOM_ENTRY_TYPE } from "../packages/choco-pi-goal/src/types.ts";
+import { compareCodeUnits } from "./helpers/code-unit-order.ts";
 
 const RUNS = { seed: 0x60a1_d0e5, numRuns: 2000 };
 
@@ -103,7 +104,9 @@ function view(state: StaleQueuedWorkState): StateView {
   const cleanup = state.terminalCleanup;
   if (cleanup) {
     result.cleanup = {
-      turnEnds: [...cleanup.pendingTurnEndIndexes].sort(),
+      turnEnds: [...cleanup.pendingTurnEndIndexes].sort((left, right) =>
+        compareCodeUnits(String(left), String(right)),
+      ),
       obligations: cleanup.pendingAgentEndObligations.map((obligation) => ({
         goalIds: [...obligation.goalIds].sort(),
         acceptsAnonymous: obligation.acceptsAnonymous,

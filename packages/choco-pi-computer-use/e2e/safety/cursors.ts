@@ -1,10 +1,15 @@
-import { access, mkdir, realpath, writeFile } from "node:fs/promises";
-import { arch } from "node:os";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { isJsonObject, isNumber, isString, type JsonObject } from "../../src/json.ts";
+import {
+  isJsonObject,
+  isNumber,
+  isString,
+  type JsonObject,
+  type JsonValue,
+} from "../../src/json.ts";
 import { unregisterFixture } from "../desktop.ts";
 import { buildFixture } from "../fixture/build.ts";
-import { socketBusy } from "../preflight.ts";
+import { decodeSuccessfulLook, preflightProblemText, runnerPreflight } from "./runner-checks.ts";
 import {
   centre,
   distance,
@@ -31,7 +36,6 @@ import {
 } from "./cursors-score.ts";
 import { FixtureSet, frontApp, sweepFixtureProcesses, type FrontApp } from "./fixtures.ts";
 import { checkHelper } from "./scenarios.ts";
-import { isMainHelper } from "./score.ts";
 import { RequestLog, Wire, WireError } from "./wire.ts";
 
 type Kind = "click" | "click_ref" | "scroll" | "drag" | "move" | "press_ax" | "scroll_std";
@@ -70,6 +74,17 @@ function isKind(value: string): value is Kind {
   return KINDS.some((kind) => kind === value);
 }
 
+function parseKinds(kindsArg: string | undefined): Kind[] {
+  const kinds: Kind[] = [];
+  for (const raw of kindsArg ? kindsArg.split(",") : KINDS) {
+    const kind = raw.trim();
+    if (!isKind(kind))
+      throw new ArgumentError("unknown kind " + kind + " (" + KINDS.join(",") + ")");
+    kinds.push(kind);
+  }
+  return kinds;
+}
+
 function parse(argv: string[]): Options {
   const value = (flag: string): string | undefined => {
     const index = argv.indexOf(flag);
@@ -92,14 +107,7 @@ function parse(argv: string[]): Options {
   const reps = Number(value("--reps") ?? "1");
   if (!Number.isSafeInteger(reps) || reps < 1)
     throw new ArgumentError("--reps takes a positive integer");
-  const kindsArg = value("--kinds");
-  const kinds: Kind[] = [];
-  for (const raw of kindsArg ? kindsArg.split(",") : KINDS) {
-    const kind = raw.trim();
-    if (!isKind(kind))
-      throw new ArgumentError("unknown kind " + kind + " (" + KINDS.join(",") + ")");
-    kinds.push(kind);
-  }
+  const kinds = parseKinds(value("--kinds"));
   return {
     helperApp: resolve(helperApp),
     helperSocket: resolve(helperSocket),
@@ -110,15 +118,6 @@ function parse(argv: string[]): Options {
     kinds,
     offSpace: argv.includes("--off-space"),
   };
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 interface Look {
@@ -159,6 +158,20 @@ interface Target {
 interface Sample {
   at: number;
   report: CursorStateReport;
+}
+
+function parseCursorLook(reply: JsonObject, label: string, windowId: number): Look {
+  const look = decodeSuccessfulLook(reply);
+  if (!look)
+    throw new Error("look " + label + ": " + JSON.stringify(reply.error ?? "invalid reply"));
+  return {
+    lookId: look.lookId,
+    windowId,
+    outline: look.outline,
+    frame: look.frame,
+    imageWidth: look.imageWidth,
+    imageHeight: look.imageHeight,
+  };
 }
 
 class Run {
@@ -236,30 +249,7 @@ class Run {
       includeImage: true,
       readText: "never",
     });
-    const result = isJsonObject(reply.result) ? reply.result : undefined;
-    const win = result && isJsonObject(result.window) ? result.window : undefined;
-    const image = result && isJsonObject(result.image) ? result.image : undefined;
-    const frame = win ? rectOf(win.framePoints) : undefined;
-    if (
-      !result ||
-      !isString(result.lookId) ||
-      !isJsonObject(result.outline) ||
-      !frame ||
-      !image ||
-      !isNumber(image.width) ||
-      !isNumber(image.height)
-    )
-      throw new Error(
-        "look " + target.label + ": " + JSON.stringify(reply.error ?? "invalid reply"),
-      );
-    return {
-      lookId: result.lookId,
-      windowId: window.windowId,
-      outline: result.outline,
-      frame,
-      imageWidth: image.width,
-      imageHeight: image.height,
-    };
+    return parseCursorLook(reply, target.label, window.windowId);
   }
 
   async act(target: Target, fields: JsonObject): Promise<JsonObject> {
@@ -279,7 +269,7 @@ class Run {
   async ownerWindows(label: string): Promise<JsonObject | undefined> {
     const seq = ++this.ownerSeq;
     await this.fixtures.trigger(".cu-owner-windows-" + label, this.helperPid + " " + seq + "\n");
-    return await this.fixtures.waitFor(
+    return this.fixtures.waitFor(
       label,
       (row) => row.event === "ownerWindows" && row.seq === seq,
       3_000,
@@ -292,7 +282,7 @@ class Run {
     match: (row: JsonObject) => boolean,
     ms = 3_000,
   ): Promise<JsonObject | undefined> {
-    return await this.fixtures.waitFor(
+    return this.fixtures.waitFor(
       label,
       (row) => isNumber(row.ts) && row.ts >= since && match(row),
       ms,
@@ -327,6 +317,166 @@ interface Planned {
   received: (since: number) => Promise<Point | undefined>;
 }
 
+interface PlanContext {
+  run: Run;
+  target: Target;
+  view: Look;
+  kind: Kind;
+  rep: number;
+  offset: Point;
+}
+
+function jittered(context: PlanContext, rect: Rect | undefined): Point | undefined {
+  if (!rect) return undefined;
+  const middle = centre(rect);
+  return { x: middle.x + context.offset.x, y: middle.y + context.offset.y };
+}
+
+function arrival(
+  context: PlanContext,
+  event: string,
+  extra?: (row: JsonObject) => boolean,
+): (since: number) => Promise<Point | undefined> {
+  return async (since) =>
+    pointOf(
+      (
+        await context.run.rowAfter(
+          context.target.label,
+          since,
+          (entry) => entry.event === event && (extra ? extra(entry) : true),
+        )
+      )?.at,
+    );
+}
+
+function planClick(context: PlanContext): Planned | undefined {
+  const { view } = context;
+  const custom = jittered(context, context.target.views.customView);
+  if (!custom) return undefined;
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...EXTENDED,
+      action: "click",
+      target: imagePoint(view, custom),
+      params: {},
+    },
+    point: custom,
+    draws: true,
+    received: arrival(context, "customHit"),
+  };
+}
+
+function planClickRef(context: PlanContext): Planned | undefined {
+  const { view } = context;
+  const node = findNode(view.outline, "cu-custom-view");
+  const frame = context.target.views.customView;
+  if (!node || !isString(node.ref) || !frame) return undefined;
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...EXTENDED,
+      action: "click",
+      target: { ref: node.ref },
+      params: {},
+    },
+    point: centre(frame),
+    draws: true,
+    received: arrival(context, "customHit"),
+  };
+}
+
+function planScroll(context: PlanContext): Planned | undefined {
+  const { view, kind, rep } = context;
+  const point = jittered(context, context.target.views.scrollView);
+  if (!point) return undefined;
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...(kind === "scroll" ? EXTENDED : STANDARD),
+      action: "scroll",
+      target: imagePoint(view, point),
+      params: { scrollX: 0, scrollY: rep % 2 === 0 ? 120 : -120 },
+    },
+    point,
+    draws: true,
+    received: arrival(context, "targetScrollWheel"),
+  };
+}
+
+function planDrag(context: PlanContext): Planned | undefined {
+  const { view, offset } = context;
+  const drag = context.target.views.dragView;
+  if (!drag) return undefined;
+  const y = drag.y + drag.h / 2 + offset.y;
+  const from = { x: drag.x + drag.w * 0.15, y };
+  const to = { x: drag.x + drag.w * 0.85 + offset.x, y: y + 6.4 };
+  const path = [0, 1 / 3, 2 / 3, 1].map((step) => ({
+    x: from.x + (to.x - from.x) * step,
+    y: from.y + (to.y - from.y) * step,
+  }));
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...EXTENDED,
+      action: "drag",
+      target: imagePoint(view, centre(drag)),
+      params: { path: path.map((point) => imagePoint(view, point)) },
+    },
+    point: to,
+    path,
+    draws: true,
+    received: arrival(context, "dragUp"),
+  };
+}
+
+function planMove(context: PlanContext): Planned | undefined {
+  const { view } = context;
+  const custom = jittered(context, context.target.views.customView);
+  if (!custom) return undefined;
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...EXTENDED,
+      action: "moveMouse",
+      target: imagePoint(view, custom),
+      params: {},
+    },
+    point: custom,
+    draws: true,
+    received: arrival(context, "targetPointer", (entry) => entry.type === "moved"),
+  };
+}
+
+function planPressAx(context: PlanContext): Planned | undefined {
+  const { view } = context;
+  const node = findNode(view.outline, "cu-increment");
+  const frame = context.target.views.increment;
+  if (!node || !isString(node.ref) || !frame) return undefined;
+  return {
+    fields: {
+      lookId: view.lookId,
+      ...STANDARD,
+      action: "press",
+      target: { ref: node.ref },
+      params: {},
+    },
+    point: centre(frame),
+    draws: true,
+    received: () => Promise.resolve(undefined),
+  };
+}
+
+const PLANNERS = new Map<Kind, (context: PlanContext) => Planned | undefined>([
+  ["click", planClick],
+  ["click_ref", planClickRef],
+  ["scroll", planScroll],
+  ["scroll_std", planScroll],
+  ["drag", planDrag],
+  ["move", planMove],
+  ["press_ax", planPressAx],
+]);
+
 function plan(
   run: Run,
   target: Target,
@@ -335,128 +485,8 @@ function plan(
   rep: number,
   index: number,
 ): Planned | undefined {
-  const offset = jitter(rep, index);
-  const at = (rect: Rect | undefined): Point | undefined => {
-    if (!rect) return undefined;
-    const middle = centre(rect);
-    return { x: middle.x + offset.x, y: middle.y + offset.y };
-  };
-  const row = (event: string, extra?: (row: JsonObject) => boolean) => async (since: number) =>
-    pointOf(
-      (
-        await run.rowAfter(
-          target.label,
-          since,
-          (entry) => entry.event === event && (extra ? extra(entry) : true),
-        )
-      )?.at,
-    );
-  const custom = at(target.views.customView);
-  switch (kind) {
-    case "click":
-      if (!custom) return undefined;
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...EXTENDED,
-          action: "click",
-          target: imagePoint(view, custom),
-          params: {},
-        },
-        point: custom,
-        draws: true,
-        received: row("customHit"),
-      };
-    case "click_ref": {
-      const node = findNode(view.outline, "cu-custom-view");
-      const frame = target.views.customView;
-      if (!node || !isString(node.ref) || !frame) return undefined;
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...EXTENDED,
-          action: "click",
-          target: { ref: node.ref },
-          params: {},
-        },
-        point: centre(frame),
-        draws: true,
-        received: row("customHit"),
-      };
-    }
-    case "scroll":
-    case "scroll_std": {
-      const point = at(target.views.scrollView);
-      if (!point) return undefined;
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...(kind === "scroll" ? EXTENDED : STANDARD),
-          action: "scroll",
-          target: imagePoint(view, point),
-          params: { scrollX: 0, scrollY: rep % 2 === 0 ? 120 : -120 },
-        },
-        point,
-        draws: true,
-        received: row("targetScrollWheel"),
-      };
-    }
-    case "drag": {
-      const drag = target.views.dragView;
-      if (!drag) return undefined;
-      const y = drag.y + drag.h / 2 + offset.y;
-      const from = { x: drag.x + drag.w * 0.15, y };
-      const to = { x: drag.x + drag.w * 0.85 + offset.x, y: y + 6.4 };
-      const path = [0, 1 / 3, 2 / 3, 1].map((step) => ({
-        x: from.x + (to.x - from.x) * step,
-        y: from.y + (to.y - from.y) * step,
-      }));
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...EXTENDED,
-          action: "drag",
-          target: imagePoint(view, centre(drag)),
-          params: { path: path.map((point) => imagePoint(view, point)) },
-        },
-        point: to,
-        path,
-        draws: true,
-        received: row("dragUp"),
-      };
-    }
-    case "move":
-      if (!custom) return undefined;
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...EXTENDED,
-          action: "moveMouse",
-          target: imagePoint(view, custom),
-          params: {},
-        },
-        point: custom,
-        draws: true,
-        received: row("targetPointer", (entry) => entry.type === "moved"),
-      };
-    case "press_ax": {
-      const node = findNode(view.outline, "cu-increment");
-      const frame = target.views.increment;
-      if (!node || !isString(node.ref) || !frame) return undefined;
-      return {
-        fields: {
-          lookId: view.lookId,
-          ...STANDARD,
-          action: "press",
-          target: { ref: node.ref },
-          params: {},
-        },
-        point: centre(frame),
-        draws: true,
-        received: async () => undefined,
-      };
-    }
-  }
+  const planner = PLANNERS.get(kind);
+  return planner?.({ run, target, view, kind, rep, offset: jitter(rep, index) });
 }
 
 interface BurstResult {
@@ -467,65 +497,182 @@ interface BurstResult {
   detail: JsonObject;
 }
 
-async function burst(run: Run, targets: Target[], kind: Kind, rep: number): Promise<BurstResult> {
-  const name = kind + "_r" + rep;
-  const checks: Check[] = [];
-  const looks = await Promise.all(targets.map((target) => run.look(target)));
-  const planned = targets.map((target, index) => plan(run, target, looks[index], kind, rep, index));
-  const acted: Acted[] = [];
-  const since = Date.now();
-  const sentAt: number[] = [];
-  let running = true;
-  const samples: Sample[] = [];
-  const sampler = (async () => {
-    while (running) {
+class CursorSampler {
+  readonly samples: Sample[] = [];
+  #running = true;
+  readonly #loop: Promise<void>;
+
+  constructor(run: Run) {
+    this.#loop = this.#sample(run);
+  }
+
+  async #sample(run: Run): Promise<void> {
+    while (this.#running) {
       const report = await run.state().catch(() => undefined);
-      if (report) samples.push({ at: Date.now(), report });
+      if (report) this.samples.push({ at: Date.now(), report });
       await pause(20);
     }
-  })();
-  const replies = await Promise.all(
-    targets.map(async (target, index) => {
+  }
+
+  async stop(): Promise<void> {
+    this.#running = false;
+    await this.#loop;
+  }
+}
+
+interface BurstContext {
+  run: Run;
+  targets: Target[];
+  name: string;
+  looks: Look[];
+  planned: (Planned | undefined)[];
+  since: number;
+  sentAt: number[];
+  checks: Check[];
+}
+
+async function sendBurst(context: BurstContext): Promise<JsonObject[]> {
+  const { run, planned, sentAt } = context;
+  return Promise.all(
+    context.targets.map(async (target, index) => {
       const step = planned[index];
       if (!step) return { ok: false, skipped: "not planned" } satisfies JsonObject;
       sentAt[index] = Date.now();
-      return await run.act(target, step.fields);
+      return run.act(target, step.fields);
     }),
   );
-  running = false;
-  await sampler;
-  for (const [index, target] of targets.entries()) {
+}
+
+async function recordActed(context: BurstContext, replies: JsonObject[]): Promise<Acted[]> {
+  const { run, planned, checks, name } = context;
+  const acted: Acted[] = [];
+  for (const [index, target] of context.targets.entries()) {
     const step = planned[index];
     checks.push(replyCheck(name + "_" + target.label + "_reply", replies[index]));
     if (!step) continue;
     run.actedPoints.push(step.point, ...(step.path ?? []));
-    const received = await step.received(since);
+    const received = await step.received(context.since);
     acted.push({
       session: target.wire.session.id,
       label: target.label,
-      windowId: looks[index].windowId,
+      windowId: context.looks[index].windowId,
       point: step.point,
       path: step.path,
       received,
       draws: step.draws,
     });
   }
+  return acted;
+}
+
+function cursorsAtRest(report: CursorStateReport | undefined, acted: Acted[]): boolean {
+  return (
+    report !== undefined &&
+    acted.every((entry) => {
+      const cursor = cursorOf(report, entry);
+      return !entry.draws || (cursor !== undefined && !cursor.animating);
+    })
+  );
+}
+
+async function settleCursors(
+  run: Run,
+  acted: Acted[],
+  samples: Sample[],
+): Promise<CursorStateReport | undefined> {
   const until = Date.now() + 3_000;
-  let settled: CursorStateReport | undefined;
   for (;;) {
     const report = await run.state();
     if (report) samples.push({ at: Date.now(), report });
-    const done =
-      report !== undefined &&
-      acted.every((entry) => {
-        const cursor = cursorOf(report, entry);
-        return !entry.draws || (cursor !== undefined && !cursor.animating);
-      });
-    if (done || Date.now() >= until) break;
+    if (cursorsAtRest(report, acted) || Date.now() >= until) break;
     await pause(40);
   }
   await pause(60);
-  settled = await run.state(true);
+  return run.state(true);
+}
+
+interface BurstTimings {
+  latencies: number[];
+  queueLatencies: number[];
+  clientArrivals: number[];
+}
+
+type CursorEntry = NonNullable<ReturnType<typeof cursorOf>>;
+
+function arrivalLatency(cursor: CursorEntry | undefined): number | undefined {
+  if (cursor?.arrivedAt === null || cursor?.arrivedAt === undefined || cursor.issuedAt === null)
+    return undefined;
+  return (cursor.arrivedAt - cursor.issuedAt) * 1000;
+}
+
+function drawnLatency(cursor: CursorEntry | undefined): number | undefined {
+  if (cursor?.drawnAt === null || cursor?.drawnAt === undefined || cursor.issuedAt === null)
+    return undefined;
+  return (cursor.drawnAt - cursor.issuedAt) * 1000;
+}
+
+function restedAt(sample: Sample, entry: Acted, from: number): boolean {
+  const found = cursorOf(sample.report, entry);
+  return (
+    sample.at >= from &&
+    found !== undefined &&
+    !found.animating &&
+    found.target !== undefined &&
+    distance(found.target, entry.point) <= 0.5
+  );
+}
+
+function burstTimings(
+  context: BurstContext,
+  acted: Acted[],
+  settled: CursorStateReport | undefined,
+  samples: Sample[],
+): BurstTimings {
+  const { sentAt, since } = context;
+  const timings: BurstTimings = { latencies: [], queueLatencies: [], clientArrivals: [] };
+  for (const [index, entry] of acted.entries()) {
+    const cursor = settled ? cursorOf(settled, entry) : undefined;
+    const latency = arrivalLatency(cursor);
+    if (latency !== undefined) timings.latencies.push(latency);
+    const queued = drawnLatency(cursor);
+    if (queued !== undefined) timings.queueLatencies.push(queued);
+    const first = samples.find((sample) => restedAt(sample, entry, sentAt[index] ?? since));
+    if (first && sentAt[index] !== undefined) timings.clientArrivals.push(first.at - sentAt[index]);
+  }
+  return timings;
+}
+
+function actedJson(entry: Acted): JsonObject {
+  return {
+    label: entry.label,
+    session: entry.session,
+    windowId: entry.windowId,
+    point: { ...entry.point },
+    received: entry.received ? { ...entry.received } : null,
+  };
+}
+
+async function burst(run: Run, targets: Target[], kind: Kind, rep: number): Promise<BurstResult> {
+  const name = kind + "_r" + rep;
+  const checks: Check[] = [];
+  const looks = await Promise.all(targets.map((target) => run.look(target)));
+  const planned = targets.map((target, index) => plan(run, target, looks[index], kind, rep, index));
+  const context: BurstContext = {
+    run,
+    targets,
+    name,
+    looks,
+    planned,
+    since: Date.now(),
+    sentAt: [],
+    checks,
+  };
+  const sampler = new CursorSampler(run);
+  const replies = await sendBurst(context);
+  await sampler.stop();
+  const { samples } = sampler;
+  const acted = await recordActed(context, replies);
+  const settled = await settleCursors(run, acted, samples);
   checks.push(...scoreSettled(name, acted, settled, run.screens));
   checks.push(
     ...scoreSamples(
@@ -534,48 +681,20 @@ async function burst(run: Run, targets: Target[], kind: Kind, rep: number): Prom
       samples.map((sample) => sample.report),
     ),
   );
-  const latencies: number[] = [];
-  const queueLatencies: number[] = [];
-  const clientArrivals: number[] = [];
-  for (const [index, entry] of acted.entries()) {
-    const cursor = settled ? cursorOf(settled, entry) : undefined;
-    if (cursor?.arrivedAt !== null && cursor?.arrivedAt !== undefined && cursor.issuedAt !== null)
-      latencies.push((cursor.arrivedAt - cursor.issuedAt) * 1000);
-    if (cursor?.drawnAt !== null && cursor?.drawnAt !== undefined && cursor.issuedAt !== null)
-      queueLatencies.push((cursor.drawnAt - cursor.issuedAt) * 1000);
-    const first = samples.find((sample) => {
-      const found = cursorOf(sample.report, entry);
-      return (
-        sample.at >= (sentAt[index] ?? since) &&
-        found !== undefined &&
-        !found.animating &&
-        found.target !== undefined &&
-        distance(found.target, entry.point) <= 0.5
-      );
-    });
-    if (first && sentAt[index] !== undefined) clientArrivals.push(first.at - sentAt[index]);
-  }
+  const timings = burstTimings(context, acted, settled, samples);
   await run.guardFront("after " + name);
   return {
     checks,
-    latencies,
-    queueLatencies,
-    clientArrivals,
+    ...timings,
     detail: {
       kind,
       rep,
       samples: samples.length,
-      acted: acted.map((entry) => ({
-        label: entry.label,
-        session: entry.session,
-        windowId: entry.windowId,
-        point: { ...entry.point },
-        received: entry.received ? { ...entry.received } : null,
-      })),
+      acted: acted.map(actedJson),
       settledCursors: settled ? settled.cursors.length : null,
-      latencyMs: latencies,
-      queueLatencyMs: queueLatencies,
-      clientArrivalMs: clientArrivals,
+      latencyMs: timings.latencies,
+      queueLatencyMs: timings.queueLatencies,
+      clientArrivalMs: timings.clientArrivals,
     },
   };
 }
@@ -606,90 +725,102 @@ async function waitUntil(
   }
 }
 
-async function lifecycle(
+function ownCursors(report: CursorStateReport | undefined, session: string): number {
+  return report
+    ? report.cursors.filter(
+        (cursor) => cursor.session === session || (report.legacy && cursor.visible),
+      ).length
+    : 0;
+}
+
+async function checkReleasedSession(run: Run, targets: Target[], checks: Check[]): Promise<void> {
+  const released = targets[0].wire;
+  const start = Date.now();
+  await released.send("release", { session: { ...released.session } });
+  const gone = await waitUntil(
+    async () => ownCursors(await run.state(), released.session.id) === 0,
+    RELEASE_BOUND_MS + 1_000,
+  );
+  const after = await run.state();
+  checks.push({
+    name: "released_session_cursor_removed",
+    ok:
+      gone !== null &&
+      Date.now() - start <= RELEASE_BOUND_MS + 1_000 &&
+      (gone ?? Infinity) <= RELEASE_BOUND_MS,
+    detail: { removedAfterMs: gone, boundMs: RELEASE_BOUND_MS },
+  });
+  checks.push({
+    name: "released_session_others_kept",
+    ok: targets.slice(1).every((target) => ownCursors(after, target.wire.session.id) >= 1),
+    detail: { remaining: after ? after.cursors.length : null },
+  });
+  await released.send("claim", { session: { ...released.session } });
+}
+
+function createdAfter(
+  report: CursorStateReport | undefined,
+  windowId: number | null,
+  helperNow: number | null,
+): CursorStateReport["history"] {
+  return (report?.history ?? []).filter(
+    (event) =>
+      event.kind === "created" &&
+      windowId !== null &&
+      event.windowId === windowId &&
+      helperNow !== null &&
+      event.at > helperNow,
+  );
+}
+
+async function checkQuitTarget(run: Run, quitting: Target, checks: Check[]): Promise<void> {
+  const before = await run.state();
+  const windowId =
+    before?.cursors.find((cursor) => cursor.session === quitting.wire.session.id)?.windowId ?? null;
+  const quitAt = Date.now();
+  const helperNow = before?.now ?? null;
+  process.kill(quitting.pid, "SIGTERM");
+  const gone = await waitUntil(
+    async () => ownCursors(await run.state(), quitting.wire.session.id) === 0,
+    QUIT_BOUND_MS + 2_000,
+  );
+  const after = await run.state();
+  const lateCreates = createdAfter(after, windowId, helperNow);
+  checks.push({
+    name: "quit_target_cursor_removed",
+    ok: gone !== null && gone <= QUIT_BOUND_MS,
+    detail: {
+      removedAfterMs: gone,
+      boundMs: QUIT_BOUND_MS,
+      sinceQuitMs: Date.now() - quitAt,
+      windowId,
+    },
+  });
+  checks.push({
+    name: "no_cursor_created_after_target_gone",
+    ok: after?.legacy ? null : lateCreates.length === 0,
+    detail: { lateCreates: lateCreates.map((event) => ({ ...event })) },
+  });
+}
+
+interface IdleWindow {
+  idleMs: number;
+  fadeMs: number;
+}
+
+async function checkIdleFade(
   run: Run,
-  targets: Target[],
-  wires: Wire[],
-  idleMs: number,
-  fadeMs: number,
-): Promise<Check[]> {
-  const checks: Check[] = [];
-  const ours = (report: CursorStateReport | undefined, session: string): number =>
-    report
-      ? report.cursors.filter(
-          (cursor) => cursor.session === session || (report.legacy && cursor.visible),
-        ).length
-      : 0;
-  await burst(run, targets, "click", 99);
-  if (targets.length >= 2) {
-    const released = targets[0].wire;
-    const start = Date.now();
-    await released.send("release", { session: { ...released.session } });
-    const gone = await waitUntil(
-      async () => ours(await run.state(), released.session.id) === 0,
-      RELEASE_BOUND_MS + 1_000,
-    );
-    const after = await run.state();
-    checks.push({
-      name: "released_session_cursor_removed",
-      ok:
-        gone !== null &&
-        Date.now() - start <= RELEASE_BOUND_MS + 1_000 &&
-        (gone ?? Infinity) <= RELEASE_BOUND_MS,
-      detail: { removedAfterMs: gone, boundMs: RELEASE_BOUND_MS },
-    });
-    checks.push({
-      name: "released_session_others_kept",
-      ok: targets.slice(1).every((target) => ours(after, target.wire.session.id) >= 1),
-      detail: { remaining: after ? after.cursors.length : null },
-    });
-    await released.send("claim", { session: { ...released.session } });
-  }
-  if (targets.length >= 2) {
-    const quitting = targets[1];
-    const before = await run.state();
-    const windowId =
-      before?.cursors.find((cursor) => cursor.session === quitting.wire.session.id)?.windowId ??
-      null;
-    const quitAt = Date.now();
-    const helperNow = before?.now ?? null;
-    process.kill(quitting.pid, "SIGTERM");
-    const gone = await waitUntil(
-      async () => ours(await run.state(), quitting.wire.session.id) === 0,
-      QUIT_BOUND_MS + 2_000,
-    );
-    const after = await run.state();
-    const lateCreates = (after?.history ?? []).filter(
-      (event) =>
-        event.kind === "created" &&
-        windowId !== null &&
-        event.windowId === windowId &&
-        helperNow !== null &&
-        event.at > helperNow,
-    );
-    checks.push({
-      name: "quit_target_cursor_removed",
-      ok: gone !== null && gone <= QUIT_BOUND_MS,
-      detail: {
-        removedAfterMs: gone,
-        boundMs: QUIT_BOUND_MS,
-        sinceQuitMs: Date.now() - quitAt,
-        windowId,
-      },
-    });
-    checks.push({
-      name: "no_cursor_created_after_target_gone",
-      ok: after?.legacy ? null : lateCreates.length === 0,
-      detail: { lateCreates: lateCreates.map((event) => ({ ...event })) },
-    });
-  }
-  const live = targets.filter((target, index) => index !== 1 || targets.length < 2);
+  live: Target[],
+  idle: IdleWindow,
+  checks: Check[],
+): Promise<void> {
+  const { idleMs, fadeMs } = idle;
   await burst(run, live, "click", 97);
   const idleFrom = Date.now();
   const allGone = await waitUntil(
     async () => {
       const report = await run.state();
-      return report !== undefined && report.cursors.length === 0;
+      return report?.cursors.length === 0;
     },
     idleMs + fadeMs + 3_000,
     200,
@@ -717,7 +848,9 @@ async function lifecycle(
       })),
     },
   });
-  const remaining = live;
+}
+
+async function checkTargetsQuit(run: Run, remaining: Target[], checks: Check[]): Promise<void> {
   await burst(run, remaining, "click", 98);
   for (const target of remaining) process.kill(target.pid, "SIGTERM");
   const quitAt = Date.now();
@@ -734,6 +867,22 @@ async function lifecycle(
     ok: cleared !== null && cleared <= QUIT_BOUND_MS,
     detail: { clearedAfterMs: cleared, boundMs: QUIT_BOUND_MS, sinceQuitMs: Date.now() - quitAt },
   });
+}
+
+async function lifecycle(
+  run: Run,
+  targets: Target[],
+  wires: Wire[],
+  idleMs: number,
+  fadeMs: number,
+): Promise<Check[]> {
+  const checks: Check[] = [];
+  await burst(run, targets, "click", 99);
+  if (targets.length >= 2) await checkReleasedSession(run, targets, checks);
+  if (targets.length >= 2) await checkQuitTarget(run, targets[1], checks);
+  const live = targets.filter((target, index) => index !== 1 || targets.length < 2);
+  await checkIdleFade(run, live, { idleMs, fadeMs }, checks);
+  await checkTargetsQuit(run, live, checks);
   for (const wire of wires)
     await wire
       .send("release", { session: { ...wire.session } }, { timeoutMs: 3_000 })
@@ -741,23 +890,55 @@ async function lifecycle(
   return checks;
 }
 
-async function offSpace(run: Run, target: Target): Promise<Check[]> {
-  const checks: Check[] = [];
-  const view = await run.look(target);
-  const point = centre(target.views.customView ?? target.window);
-  await run.act(target, {
+function hasCursorFor(report: CursorStateReport | undefined, windowId: number): boolean {
+  return report?.cursors.some((cursor) => cursor.windowId === windowId) ?? false;
+}
+
+function offSpaceDrawCheck(
+  reply: JsonObject,
+  view: Look,
+  before: CursorStateReport | undefined,
+  after: CursorStateReport | undefined,
+): Check {
+  const result = isJsonObject(reply.result) ? reply.result : undefined;
+  const performed = result && isJsonObject(result.performed) ? result.performed : undefined;
+  const created = createdAfter(after, view.windowId, before?.now ?? null);
+  return {
+    name: "off_space_act_draws_no_cursor",
+    ok: after?.legacy
+      ? !(after.cursors[0]?.visible ?? false)
+      : created.length === 0 && !hasCursorFor(after, view.windowId),
+    detail: {
+      reply: {
+        ok: reply.ok ?? null,
+        offSpace: performed?.offSpace ?? null,
+        error: reply.error ?? null,
+      },
+      created: created.length,
+    },
+  };
+}
+
+async function clickAt(run: Run, target: Target, view: Look, point: Point): Promise<JsonObject> {
+  return run.act(target, {
     lookId: view.lookId,
     ...EXTENDED,
     action: "click",
     target: imagePoint(view, point),
     params: {},
   });
+}
+
+async function offSpace(run: Run, target: Target): Promise<Check[]> {
+  const checks: Check[] = [];
+  const view = await run.look(target);
+  const point = centre(target.views.customView ?? target.window);
+  await clickAt(run, target, view, point);
   await pause(500);
-  const shown = await run.state();
-  const hadCursor = shown?.cursors.some((cursor) => cursor.windowId === view.windowId) ?? false;
+  const hadCursor = hasCursorFor(await run.state(), view.windowId);
   await run.fixtures.trigger(".cu-space-" + target.label, "auto\n");
   const moved = await run.fixtures.waitFor(target.label, (row) => row.event === "spaceMove", 4_000);
-  if (!moved || moved.moved !== true || moved.space === -1)
+  if (moved?.moved !== true || moved.space === -1)
     return [
       {
         name: "off_space",
@@ -768,8 +949,7 @@ async function offSpace(run: Run, target: Target): Promise<Check[]> {
   await pause(400);
   await run.guardFront("after moving a fixture off-Space");
   const gone = await waitUntil(
-    async () =>
-      !((await run.state())?.cursors.some((cursor) => cursor.windowId === view.windowId) ?? false),
+    async () => !hasCursorFor(await run.state(), view.windowId),
     QUIT_BOUND_MS + 1_000,
   );
   checks.push({
@@ -778,42 +958,410 @@ async function offSpace(run: Run, target: Target): Promise<Check[]> {
     detail: { hadCursor, removedAfterMs: gone },
   });
   const before = await run.state();
-  const reply = await run.act(target, {
-    lookId: view.lookId,
-    ...EXTENDED,
-    action: "click",
-    target: imagePoint(view, point),
-    params: {},
-  });
+  const reply = await clickAt(run, target, view, point);
   await pause(600);
   const after = await run.state();
-  const result = isJsonObject(reply.result) ? reply.result : undefined;
-  const performed = result && isJsonObject(result.performed) ? result.performed : undefined;
-  const created = (after?.history ?? []).filter(
-    (event) =>
-      event.kind === "created" &&
-      event.windowId === view.windowId &&
-      before?.now !== null &&
-      before?.now !== undefined &&
-      event.at > before.now,
-  );
-  checks.push({
-    name: "off_space_act_draws_no_cursor",
-    ok: after?.legacy
-      ? !(after.cursors[0]?.visible ?? false)
-      : created.length === 0 &&
-        !(after?.cursors.some((cursor) => cursor.windowId === view.windowId) ?? false),
-    detail: {
-      reply: {
-        ok: reply.ok ?? null,
-        offSpace: performed?.offSpace ?? null,
-        error: reply.error ?? null,
-      },
-      created: created.length,
-    },
-  });
+  checks.push(offSpaceDrawCheck(reply, view, before, after));
   await run.guardFront("after the off-Space act");
   return checks;
+}
+
+async function startupProblem(options: Options, summaryPath: string): Promise<string | undefined> {
+  const failure = await runnerPreflight(options, summaryPath);
+  return failure ? preflightProblemText(failure, "the cursor check") : undefined;
+}
+
+function frontJson(front: FrontApp | undefined): JsonObject | null {
+  return front ? { pid: front.pid ?? null, bundleId: front.bundleId ?? null } : null;
+}
+
+function initialSummary(options: Options, frontBefore: FrontApp | undefined): JsonObject {
+  return {
+    startedAt: new Date().toISOString(),
+    helper: { app: options.helperApp, socket: options.helperSocket },
+    options: {
+      clients: options.clients,
+      displays: options.displays,
+      reps: options.reps,
+      kinds: options.kinds,
+      offSpace: options.offSpace,
+    },
+    frontBefore: frontJson(frontBefore),
+  };
+}
+
+interface ChosenScreens {
+  screens: Screen[];
+  chosen: Screen[];
+}
+
+async function chooseScreens(
+  options: Options,
+  fixtures: FixtureSet,
+  summary: JsonObject,
+): Promise<ChosenScreens> {
+  await fixtures.launch({
+    label: "screens",
+    role: "target",
+    env: { CU_FIXTURE_SCREENS_ONLY: "1" },
+  });
+  const screensRow = await fixtures.waitFor("screens", (row) => row.event === "screens", 5_000);
+  const screens = parseScreens(screensRow?.screens);
+  summary.screens = screens.map((screen) => ({
+    ...screen,
+    bounds: rectJson(screen.bounds),
+    topLeftFrame: rectJson(screen.topLeftFrame),
+  }));
+  const unknown = options.displays.filter((id) => !screens.some((screen) => screen.id === id));
+  if (unknown.length > 0)
+    throw new Error("BLOCKED(unknown display ids: " + unknown.join(",") + ")");
+  const chosen = options.displays
+    .map((id) => screens.find((screen) => screen.id === id))
+    .filter((screen): screen is Screen => screen !== undefined);
+  return { screens, chosen };
+}
+
+function originEnv(screen: Screen, slot: Point, dx = 0): string {
+  return String(screen.bounds.x + slot.x + dx) + "," + String(screen.bounds.y + slot.y);
+}
+
+interface PlannedTarget {
+  label: string;
+  screen: Screen;
+  wanted?: Point;
+}
+
+async function launchCursorFixtures(
+  options: Options,
+  fixtures: FixtureSet,
+  chosen: Screen[],
+): Promise<PlannedTarget[]> {
+  const first = chosen[0];
+  await fixtures.launch({
+    label: "obs",
+    role: "target",
+    env: { CU_FIXTURE_POINTER_SAMPLER: "1", CU_FIXTURE_ORIGIN: originEnv(first, OBSERVER_SLOT) },
+  });
+  const placed: PlannedTarget[] = [];
+  for (let index = 0; index < options.clients; index++) {
+    const screen = chosen[index % chosen.length];
+    const slot = SLOTS[Math.floor(index / chosen.length)];
+    const label = "t" + index;
+    await fixtures.launch({
+      label,
+      role: "target",
+      env: {
+        CU_FIXTURE_PARALLEL: "1",
+        CU_FIXTURE_INPUT_LOG: "1",
+        CU_FIXTURE_ORIGIN: originEnv(screen, slot),
+      },
+    });
+    placed.push({
+      label,
+      screen,
+      wanted: {
+        x: screen.bounds.x + slot.x + MAIN_OFFSET.x,
+        y: screen.bounds.y + slot.y + MAIN_OFFSET.y,
+      },
+    });
+  }
+  if (!options.offSpace) return placed;
+  await fixtures.launch({
+    label: "off",
+    role: "target",
+    env: {
+      CU_FIXTURE_PARALLEL: "1",
+      CU_FIXTURE_ORIGIN: originEnv(first, SLOTS[SLOTS.length - 1], 300),
+    },
+  });
+  return [...placed, { label: "off", screen: first, wanted: undefined }];
+}
+
+async function nextLayoutRows(fixtures: FixtureSet, label: string): Promise<JsonObject[]> {
+  const before = (await fixtures.rows(label)).filter((row) => row.event === "layout").length;
+  await fixtures.trigger(".cu-layout-" + label);
+  const until = Date.now() + 2_000;
+  let rows = await fixtures.rows(label);
+  while (rows.filter((row) => row.event === "layout").length <= before && Date.now() < until) {
+    await pause(40);
+    rows = await fixtures.rows(label);
+  }
+  return rows;
+}
+
+async function readLayout(fixtures: FixtureSet, label: string): Promise<JsonObject | undefined> {
+  let layout: JsonObject | undefined;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const rows = await nextLayoutRows(fixtures, label);
+    layout = rows.filter((row) => row.event === "layout").at(-1);
+    const windows = Array.isArray(layout?.windows) ? layout.windows : [];
+    if (windows.every((row) => isJsonObject(row) && row.onActiveSpace === true)) break;
+    await pause(300);
+  }
+  return layout;
+}
+
+function mainWindowOf(value: JsonObject | undefined): JsonObject | undefined {
+  return (Array.isArray(value?.windows) ? value.windows : []).find(
+    (row): row is JsonObject => isJsonObject(row) && row.window === "main",
+  );
+}
+
+interface PlacedLayout {
+  layout: JsonObject | undefined;
+  main: JsonObject | undefined;
+  frame: Rect | undefined;
+  replaced: boolean;
+}
+
+interface PlacementRun {
+  options: Options;
+  fixtures: FixtureSet;
+  log: RequestLog;
+}
+
+async function placedLayout(
+  placement: PlacementRun,
+  planned: PlannedTarget,
+): Promise<PlacedLayout> {
+  const { fixtures, log } = placement;
+  const { label, screen, wanted } = planned;
+  await fixtures.waitFor(label, (row) => row.event === "layout", 5_000);
+  const layout = await readLayout(fixtures, label);
+  const main = mainWindowOf(layout);
+  const frame = main ? rectOf(main.frame) : undefined;
+  if (!wanted || !frame || !main || !isNumber(main.windowNumber) || inside(frame, screen.bounds))
+    return { layout, main, frame, replaced: false };
+  const fixer = new Wire(placement.options.helperSocket, log);
+  await fixer.send("claim", { session: { ...fixer.session } });
+  await fixer.send("setWindowFrame", {
+    session: { ...fixer.session },
+    pid: fixtures.pid(label),
+    windowId: main.windowNumber,
+    x: wanted.x,
+    y: wanted.y,
+    width: frame.w,
+    height: frame.h,
+  });
+  await fixer.send("release", { session: { ...fixer.session } });
+  await pause(300);
+  const replacedLayout = await readLayout(fixtures, label);
+  const replacedMain = mainWindowOf(replacedLayout);
+  return {
+    layout: replacedLayout,
+    main: replacedMain,
+    frame: replacedMain ? rectOf(replacedMain.frame) : undefined,
+    replaced: true,
+  };
+}
+
+function layoutViews(layout: JsonObject | undefined): Target["views"] {
+  const views: Target["views"] = {};
+  if (layout && isJsonObject(layout.views))
+    for (const [key, value] of Object.entries(layout.views)) {
+      const rect = rectOf(value);
+      if (rect) views[key] = rect;
+    }
+  return views;
+}
+
+interface CursorTargets {
+  targets: Target[];
+  offTarget?: Target;
+  placement: JsonObject[];
+}
+
+async function placeTargets(
+  placement: PlacementRun,
+  planned: PlannedTarget[],
+  wires: Wire[],
+): Promise<CursorTargets> {
+  const { fixtures, options, log } = placement;
+  const found: CursorTargets = { targets: [], placement: [] };
+  for (const entry of planned) {
+    const { label, screen } = entry;
+    const { layout, main, frame, replaced } = await placedLayout(placement, entry);
+    const views = layoutViews(layout);
+    const usable =
+      frame !== undefined && main?.onActiveSpace === true && inside(frame, screen.bounds);
+    found.placement.push({
+      label,
+      display: screen.id,
+      frame: frame ? rectJson(frame) : null,
+      usable,
+      replaced,
+    });
+    if (!usable || !frame) continue;
+    const wire = new Wire(options.helperSocket, log);
+    const target: Target = { label, screen, wire, pid: fixtures.pid(label), views, window: frame };
+    if (label === "off") found.offTarget = target;
+    else {
+      found.targets.push(target);
+      wires.push(wire);
+    }
+  }
+  return found;
+}
+
+async function claimTargets(wires: Wire[], offTarget: Target | undefined): Promise<void> {
+  for (const wire of wires) {
+    const { reply } = await wire.send("claim", { session: { ...wire.session } });
+    if (reply.ok !== true)
+      throw new Error("BLOCKED(claim refused: " + JSON.stringify(reply.error ?? null) + ")");
+  }
+  if (offTarget) {
+    await offTarget.wire.send("claim", { session: { ...offTarget.wire.session } });
+    wires.push(offTarget.wire);
+  }
+}
+
+async function runBursts(
+  run: Run,
+  options: Options,
+  targets: Target[],
+  all: Check[],
+): Promise<JsonObject> {
+  const bursts: JsonObject[] = [];
+  const latencies: number[] = [];
+  const queue: number[] = [];
+  const client: number[] = [];
+  for (let rep = 0; rep < options.reps; rep++)
+    for (const kind of options.kinds) {
+      const result = await burst(run, targets, kind, rep);
+      all.push(...result.checks);
+      latencies.push(...result.latencies);
+      queue.push(...result.queueLatencies);
+      client.push(...result.clientArrivals);
+      bursts.push({
+        ...result.detail,
+        verdict: verdictOf(result.checks),
+        failed: result.checks.filter((check) => check.ok === false).map((check) => ({ ...check })),
+      });
+    }
+  return {
+    bursts,
+    latency: {
+      eventToArrivalMs: stats(latencies),
+      eventToDrawnMs: stats(queue),
+      clientSendToRestMs: stats(client),
+    },
+  };
+}
+
+async function pointerCheck(run: Run, runFrom: number): Promise<Check> {
+  const pointerRows = (await run.fixtures.rows("obs")).filter((row) => row.event === "pointer");
+  const pointerSamples = pointerRows.flatMap((row) =>
+    isNumber(row.x) && isNumber(row.y) && isNumber(row.ts)
+      ? [{ x: row.x, y: row.y, ts: row.ts }]
+      : [],
+  );
+  return scorePointer(pointerSamples, run.actedPoints, { from: runFrom, to: Date.now() });
+}
+
+function finalCursors(final: CursorStateReport | undefined): JsonObject | null {
+  return final
+    ? {
+        cursors: final.cursors.length,
+        dropped: final.dropped,
+        history: final.history.slice(-40).map((event) => ({ ...event })),
+      }
+    : null;
+}
+
+interface CursorRunState {
+  summary: JsonObject;
+  status: string;
+  verdict: string;
+  all: Check[];
+  wires: Wire[];
+}
+
+async function runCursorChecks(
+  run: Run,
+  options: Options,
+  found: CursorTargets,
+  state: CursorRunState,
+): Promise<void> {
+  const { summary, all, wires } = state;
+  const { targets, offTarget } = found;
+  await claimTargets(wires, offTarget);
+  const runFrom = Date.now();
+  const measured = await runBursts(run, options, targets, all);
+  summary.bursts = measured.bursts;
+  summary.latency = measured.latency;
+  if (offTarget) all.push(...(await offSpace(run, offTarget)));
+  const settings = await run.state();
+  all.push(
+    ...(await lifecycle(run, targets, wires, settings?.idleMs ?? 8_000, settings?.fadeMs ?? 250)),
+  );
+  all.push(await pointerCheck(run, runFrom));
+  summary.final = finalCursors(await run.state());
+  await run.guardFront("at the end");
+  state.verdict = verdictOf(all);
+}
+
+interface CursorSession {
+  options: Options;
+  helperAppReal: string;
+  log: RequestLog;
+  probe: Wire;
+  frontBefore: FrontApp | undefined;
+  fixtures: FixtureSet;
+}
+
+async function runCursors(session: CursorSession, state: CursorRunState): Promise<void> {
+  const { options, log, fixtures } = session;
+  const { summary } = state;
+  const checked = await checkHelper(options.helperSocket, session.helperAppReal, log);
+  summary.diagnostics = checked.diagnostics ?? null;
+  const helperPid = checked.diagnostics?.pid;
+  if (checked.blocked || !isNumber(helperPid))
+    throw new Error("BLOCKED(" + (checked.blocked ?? "no helper pid") + ")");
+  const { screens, chosen } = await chooseScreens(options, fixtures, summary);
+  const run = new Run(session.probe, fixtures, session.frontBefore, helperPid, screens);
+  const planned = await launchCursorFixtures(options, fixtures, chosen);
+  await pause(700);
+  await run.guardFront("after launching the fixtures");
+  const found = await placeTargets({ options, fixtures, log }, planned, state.wires);
+  summary.placement = found.placement;
+  if (found.targets.length < options.clients) {
+    state.status =
+      "SKIP(only " +
+      found.targets.length +
+      " of " +
+      options.clients +
+      " fixture windows are on a showing Space inside their display)";
+    state.verdict = "SKIP";
+    return;
+  }
+  await runCursorChecks(run, options, found, state);
+}
+
+interface CursorReport {
+  verdict: string;
+  status: string;
+  summaryPath: string;
+  latency: JsonValue | undefined;
+}
+
+function printCursors(report: CursorReport, all: Check[]): void {
+  const failed = all.filter((check) => check.ok === false);
+  const latency = isJsonObject(report.latency) ? report.latency : undefined;
+  console.log("cursors " + report.verdict + " " + report.status + " (" + report.summaryPath + ")");
+  console.log(
+    "  checks " +
+      all.length +
+      ", failed " +
+      failed.length +
+      (failed.length > 0
+        ? ": " +
+          failed
+            .slice(0, 12)
+            .map((check) => check.name)
+            .join(", ")
+        : ""),
+  );
+  if (latency) console.log("  latency " + JSON.stringify(latency));
 }
 
 async function main(): Promise<number> {
@@ -824,21 +1372,10 @@ async function main(): Promise<number> {
     console.error("ARGUMENT " + (error instanceof Error ? error.message : String(error)));
     return 2;
   }
-  if (isMainHelper(options.helperApp, options.helperSocket)) {
-    console.error("HELPER_IS_MAIN the cursor check must not use the main helper app or socket");
-    return 2;
-  }
-  if (process.platform !== "darwin" || arch() !== "arm64") {
-    console.error("ARCH_UNSUPPORTED " + process.platform + "/" + arch());
-    return 2;
-  }
   const summaryPath = join(options.out, "summary.json");
-  if (await exists(summaryPath)) {
-    console.error("OUT_NOT_FRESH " + summaryPath + " exists; choose a new --out");
-    return 2;
-  }
-  if (!(await socketBusy(options.helperSocket))) {
-    console.error("HELPER_SOCKET no daemon listening at " + options.helperSocket);
+  const problem = await startupProblem(options, summaryPath);
+  if (problem) {
+    console.error(problem);
     return 2;
   }
   await mkdir(options.out, { recursive: true });
@@ -849,263 +1386,19 @@ async function main(): Promise<number> {
   const build = await buildFixture(join(options.out, "fixture-build"));
   const fixtures = new FixtureSet(join(options.out, "fixture"), build);
   await fixtures.prepare();
-  const summary: JsonObject = {
-    startedAt: new Date().toISOString(),
-    helper: { app: options.helperApp, socket: options.helperSocket },
-    options: {
-      clients: options.clients,
-      displays: options.displays,
-      reps: options.reps,
-      kinds: options.kinds,
-      offSpace: options.offSpace,
-    },
-    frontBefore: frontBefore
-      ? { pid: frontBefore.pid ?? null, bundleId: frontBefore.bundleId ?? null }
-      : null,
+  const state: CursorRunState = {
+    summary: initialSummary(options, frontBefore),
+    status: "complete",
+    verdict: "FAIL",
+    all: [],
+    wires: [],
   };
-  let status = "complete";
-  let verdict = "FAIL";
-  const all: Check[] = [];
-  const wires: Wire[] = [];
+  const { summary, all, wires } = state;
   try {
-    const checked = await checkHelper(options.helperSocket, helperAppReal, log);
-    summary.diagnostics = checked.diagnostics ?? null;
-    const helperPid = checked.diagnostics?.pid;
-    if (checked.blocked || !isNumber(helperPid))
-      throw new Error("BLOCKED(" + (checked.blocked ?? "no helper pid") + ")");
-    await fixtures.launch({
-      label: "screens",
-      role: "target",
-      env: { CU_FIXTURE_SCREENS_ONLY: "1" },
-    });
-    const screensRow = await fixtures.waitFor("screens", (row) => row.event === "screens", 5_000);
-    const screens = parseScreens(screensRow?.screens);
-    summary.screens = screens.map((screen) => ({
-      ...screen,
-      bounds: rectJson(screen.bounds),
-      topLeftFrame: rectJson(screen.topLeftFrame),
-    }));
-    const unknown = options.displays.filter((id) => !screens.some((screen) => screen.id === id));
-    if (unknown.length > 0)
-      throw new Error("BLOCKED(unknown display ids: " + unknown.join(",") + ")");
-    const chosen = options.displays
-      .map((id) => screens.find((screen) => screen.id === id))
-      .filter((screen): screen is Screen => screen !== undefined);
-    const run = new Run(probe, fixtures, frontBefore, helperPid, screens);
-    const first = chosen[0];
-    await fixtures.launch({
-      label: "obs",
-      role: "target",
-      env: {
-        CU_FIXTURE_POINTER_SAMPLER: "1",
-        CU_FIXTURE_ORIGIN:
-          String(first.bounds.x + OBSERVER_SLOT.x) + "," + String(first.bounds.y + OBSERVER_SLOT.y),
-      },
-    });
-    const placed: { label: string; screen: Screen; wanted: Point }[] = [];
-    for (let index = 0; index < options.clients; index++) {
-      const screen = chosen[index % chosen.length];
-      const slot = SLOTS[Math.floor(index / chosen.length)];
-      const label = "t" + index;
-      await fixtures.launch({
-        label,
-        role: "target",
-        env: {
-          CU_FIXTURE_PARALLEL: "1",
-          CU_FIXTURE_INPUT_LOG: "1",
-          CU_FIXTURE_ORIGIN:
-            String(screen.bounds.x + slot.x) + "," + String(screen.bounds.y + slot.y),
-        },
-      });
-      placed.push({
-        label,
-        screen,
-        wanted: {
-          x: screen.bounds.x + slot.x + MAIN_OFFSET.x,
-          y: screen.bounds.y + slot.y + MAIN_OFFSET.y,
-        },
-      });
-    }
-    let offTarget: Target | undefined;
-    if (options.offSpace) {
-      const slot = SLOTS[SLOTS.length - 1];
-      await fixtures.launch({
-        label: "off",
-        role: "target",
-        env: {
-          CU_FIXTURE_PARALLEL: "1",
-          CU_FIXTURE_ORIGIN:
-            String(first.bounds.x + slot.x + 300) + "," + String(first.bounds.y + slot.y),
-        },
-      });
-    }
-    await pause(700);
-    await run.guardFront("after launching the fixtures");
-    const targets: Target[] = [];
-    const placement: JsonObject[] = [];
-    for (const { label, screen, wanted } of [
-      ...placed,
-      ...(options.offSpace ? [{ label: "off", screen: first, wanted: undefined }] : []),
-    ]) {
-      await fixtures.waitFor(label, (row) => row.event === "layout", 5_000);
-      const readLayout = async (): Promise<JsonObject | undefined> => {
-        let layout: JsonObject | undefined;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          const before = (await fixtures.rows(label)).filter(
-            (row) => row.event === "layout",
-          ).length;
-          await fixtures.trigger(".cu-layout-" + label);
-          const until = Date.now() + 2_000;
-          let rows = await fixtures.rows(label);
-          while (
-            rows.filter((row) => row.event === "layout").length <= before &&
-            Date.now() < until
-          ) {
-            await pause(40);
-            rows = await fixtures.rows(label);
-          }
-          layout = rows.filter((row) => row.event === "layout").at(-1);
-          const windows = Array.isArray(layout?.windows) ? layout.windows : [];
-          if (windows.every((row) => isJsonObject(row) && row.onActiveSpace === true)) break;
-          await pause(300);
-        }
-        return layout;
-      };
-      const mainOf = (value: JsonObject | undefined): JsonObject | undefined =>
-        (Array.isArray(value?.windows) ? value.windows : []).find(
-          (row): row is JsonObject => isJsonObject(row) && row.window === "main",
-        );
-      let layout = await readLayout();
-      let main = mainOf(layout);
-      let frame = main ? rectOf(main.frame) : undefined;
-      let replaced = false;
-      if (wanted && frame && main && isNumber(main.windowNumber) && !inside(frame, screen.bounds)) {
-        const fixer = new Wire(options.helperSocket, log);
-        await fixer.send("claim", { session: { ...fixer.session } });
-        await fixer.send("setWindowFrame", {
-          session: { ...fixer.session },
-          pid: fixtures.pid(label),
-          windowId: main.windowNumber,
-          x: wanted.x,
-          y: wanted.y,
-          width: frame.w,
-          height: frame.h,
-        });
-        await fixer.send("release", { session: { ...fixer.session } });
-        await pause(300);
-        replaced = true;
-        layout = await readLayout();
-        main = mainOf(layout);
-        frame = main ? rectOf(main.frame) : undefined;
-      }
-      const views: Record<string, Rect> = {};
-      if (layout && isJsonObject(layout.views))
-        for (const [key, value] of Object.entries(layout.views)) {
-          const rect = rectOf(value);
-          if (rect) views[key] = rect;
-        }
-      const usable =
-        frame !== undefined && main?.onActiveSpace === true && inside(frame, screen.bounds);
-      placement.push({
-        label,
-        display: screen.id,
-        frame: frame ? rectJson(frame) : null,
-        usable,
-        replaced,
-      });
-      if (!usable || !frame) continue;
-      const wire = new Wire(options.helperSocket, log);
-      const target: Target = {
-        label,
-        screen,
-        wire,
-        pid: fixtures.pid(label),
-        views,
-        window: frame,
-      };
-      if (label === "off") offTarget = target;
-      else {
-        targets.push(target);
-        wires.push(wire);
-      }
-    }
-    summary.placement = placement;
-    if (targets.length < options.clients) {
-      status =
-        "SKIP(only " +
-        targets.length +
-        " of " +
-        options.clients +
-        " fixture windows are on a showing Space inside their display)";
-      verdict = "SKIP";
-    } else {
-      for (const wire of wires) {
-        const { reply } = await wire.send("claim", { session: { ...wire.session } });
-        if (reply.ok !== true)
-          throw new Error("BLOCKED(claim refused: " + JSON.stringify(reply.error ?? null) + ")");
-      }
-      if (offTarget) {
-        await offTarget.wire.send("claim", { session: { ...offTarget.wire.session } });
-        wires.push(offTarget.wire);
-      }
-      const runFrom = Date.now();
-      const bursts: JsonObject[] = [];
-      const latencies: number[] = [];
-      const queue: number[] = [];
-      const client: number[] = [];
-      for (let rep = 0; rep < options.reps; rep++)
-        for (const kind of options.kinds) {
-          const result = await burst(run, targets, kind, rep);
-          all.push(...result.checks);
-          latencies.push(...result.latencies);
-          queue.push(...result.queueLatencies);
-          client.push(...result.clientArrivals);
-          bursts.push({
-            ...result.detail,
-            verdict: verdictOf(result.checks),
-            failed: result.checks
-              .filter((check) => check.ok === false)
-              .map((check) => ({ ...check })),
-          });
-        }
-      summary.bursts = bursts;
-      summary.latency = {
-        eventToArrivalMs: stats(latencies),
-        eventToDrawnMs: stats(queue),
-        clientSendToRestMs: stats(client),
-      };
-      if (offTarget) all.push(...(await offSpace(run, offTarget)));
-      const settings = await run.state();
-      all.push(
-        ...(await lifecycle(
-          run,
-          targets,
-          wires,
-          settings?.idleMs ?? 8_000,
-          settings?.fadeMs ?? 250,
-        )),
-      );
-      const pointerRows = (await fixtures.rows("obs")).filter((row) => row.event === "pointer");
-      const pointerSamples = pointerRows.flatMap((row) =>
-        isNumber(row.x) && isNumber(row.y) && isNumber(row.ts)
-          ? [{ x: row.x, y: row.y, ts: row.ts }]
-          : [],
-      );
-      all.push(scorePointer(pointerSamples, run.actedPoints, { from: runFrom, to: Date.now() }));
-      const final = await run.state();
-      summary.final = final
-        ? {
-            cursors: final.cursors.length,
-            dropped: final.dropped,
-            history: final.history.slice(-40).map((event) => ({ ...event })),
-          }
-        : null;
-      await run.guardFront("at the end");
-      verdict = verdictOf(all);
-    }
+    await runCursors({ options, helperAppReal, log, probe, frontBefore, fixtures }, state);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    status =
+    state.status =
       error instanceof FrontChanged || !message.startsWith("BLOCKED")
         ? "ABORTED(" + message + ")"
         : message;
@@ -1117,36 +1410,19 @@ async function main(): Promise<number> {
     summary.cleanup = await fixtures.quitAll();
     summary.sweptFixturePids = await sweepFixtureProcesses(build);
     await unregisterFixture(build).catch(() => undefined);
-    const frontAfter = await frontApp();
-    summary.frontAfter = frontAfter
-      ? { pid: frontAfter.pid ?? null, bundleId: frontAfter.bundleId ?? null }
-      : null;
+    summary.frontAfter = frontJson(await frontApp());
     await log.flush();
   }
+  const { status } = state;
   summary.status = status;
-  summary.verdict = status === "complete" || verdict === "SKIP" ? verdict : "BLOCKED";
+  const verdict = status === "complete" || state.verdict === "SKIP" ? state.verdict : "BLOCKED";
+  summary.verdict = verdict;
   summary.checks = all.map((check) => ({ ...check }));
   summary.failed = all.filter((check) => check.ok === false).map((check) => check.name);
   summary.finishedAt = new Date().toISOString();
   await writeFile(summaryPath, JSON.stringify(summary, null, 2) + "\n");
-  const latency = isJsonObject(summary.latency) ? summary.latency : undefined;
-  console.log("cursors " + String(summary.verdict) + " " + status + " (" + summaryPath + ")");
-  console.log(
-    "  checks " +
-      all.length +
-      ", failed " +
-      all.filter((check) => check.ok === false).length +
-      (all.some((check) => check.ok === false)
-        ? ": " +
-          all
-            .filter((check) => check.ok === false)
-            .slice(0, 12)
-            .map((check) => check.name)
-            .join(", ")
-        : ""),
-  );
-  if (latency) console.log("  latency " + JSON.stringify(latency));
-  return summary.verdict === "PASS" || summary.verdict === "SKIP" ? 0 : 1;
+  printCursors({ verdict, status, summaryPath, latency: summary.latency }, all);
+  return verdict === "PASS" || verdict === "SKIP" ? 0 : 1;
 }
 
 process.exit(await main());

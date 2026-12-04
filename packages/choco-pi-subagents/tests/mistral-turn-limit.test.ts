@@ -9,6 +9,7 @@ import {
   TURN_LIMIT_STEER as STEER,
   type TurnLimitSession,
 } from "../src/runner/turn-limit.ts";
+import { promiseFrom } from "../src/promise-from.ts";
 
 type Hook = NonNullable<NonNullable<TurnLimitSession["agent"]>["beforeToolCall"]>;
 type HookContext = Parameters<Hook>[0];
@@ -43,10 +44,11 @@ function fakeSession() {
   const listeners = new Set<AgentSessionEventListener>();
   const steers: string[] = [];
   let priorCalls = 0;
-  const prior: Hook = async () => {
-    priorCalls += 1;
-    return undefined;
-  };
+  const prior: Hook = () =>
+    promiseFrom(() => {
+      priorCalls += 1;
+      return undefined;
+    });
   const agent: NonNullable<TurnLimitSession["agent"]> = { beforeToolCall: prior };
   const session: TurnLimitSession = {
     subscribe(listener: AgentSessionEventListener) {
@@ -55,9 +57,11 @@ function fakeSession() {
         listeners.delete(listener);
       };
     },
-    async steer(text: string) {
-      steers.push(text);
-      return "queued" as const;
+    steer(text: string) {
+      return promiseFrom(() => {
+        steers.push(text);
+        return "queued" as const;
+      });
     },
     async abort() {},
     clearQueue() {

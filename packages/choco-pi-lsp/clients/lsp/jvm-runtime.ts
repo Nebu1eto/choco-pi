@@ -23,9 +23,9 @@ function jdkHomeFrom(dir: string): string | undefined {
 }
 
 function parseMajorVersion(name: string): number {
-  const legacy = name.match(/(?<!\d)1\.(\d+)/);
+  const legacy = /(?<!\d)1\.(\d+)/.exec(name);
   if (legacy) return Number.parseInt(legacy[1], 10);
-  const modern = name.match(/(?<!\d)(\d{1,2})/);
+  const modern = /(?<!\d)(\d{1,2})/.exec(name);
   return modern ? Number.parseInt(modern[1], 10) : 0;
 }
 

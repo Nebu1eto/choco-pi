@@ -3,8 +3,7 @@ import { isCodexStreamEvent, type CodexStreamEvent } from "./types.ts";
 const REQUEST_COMPRESSION_ZSTD_LEVEL = 3;
 
 export function compressRequestBodyZstd(bodyJson: string): Uint8Array | null {
-  const zlib = process.getBuiltinModule?.("node:zlib");
-  if (!zlib?.zstdCompressSync) return null;
+  const zlib = process.getBuiltinModule("node:zlib");
   try {
     const compressed = zlib.zstdCompressSync(bodyJson, {
       params: { [zlib.constants.ZSTD_c_compressionLevel]: REQUEST_COMPRESSION_ZSTD_LEVEL },
@@ -66,7 +65,9 @@ export function combineAbortSignals(signals: Array<AbortSignal | undefined>): Co
       controller.abort(signal.reason);
       break;
     }
-    const listener = () => controller.abort(signal.reason);
+    const listener = () => {
+      controller.abort(signal.reason);
+    };
     signal.addEventListener("abort", listener);
     listeners.push({ signal, listener });
   }
@@ -93,9 +94,95 @@ export function createSSEHeaderTimeout(timeoutMs: number): SSEHeaderTimeout {
   }, timeoutMs);
   return {
     signal: controller.signal,
-    clear: () => clearTimeout(timeout),
+    clear: () => {
+      clearTimeout(timeout);
+    },
     error: () => error,
   };
+}
+
+function withIdleTimeout<T>(read: Promise<T>, idleTimeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const idleTimer = setTimeout(() => {
+      reject(new Error(`Codex SSE stream idle timeout after ${idleTimeoutMs}ms`));
+    }, idleTimeoutMs);
+    read.then(resolve, reject).finally(() => {
+      clearTimeout(idleTimer);
+    });
+  });
+}
+
+type SseReader = ReadableStreamDefaultReader<Uint8Array>;
+type SseReadResult = Awaited<ReturnType<SseReader["read"]>>;
+
+interface SseBuffer {
+  text: string;
+}
+
+function readSseChunk(
+  reader: SseReader,
+  idleTimeoutMs: number | undefined,
+): Promise<SseReadResult> {
+  const read = reader.read();
+  return idleTimeoutMs === undefined || idleTimeoutMs <= 0
+    ? read
+    : withIdleTimeout(read, idleTimeoutMs);
+}
+
+function throwIfRequestAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error("Request was aborted");
+}
+
+function decodeSseChunk(decoder: TextDecoder, result: SseReadResult): string {
+  if (result.done) return decoder.decode();
+  const chunk: unknown = result.value;
+  if (!(chunk instanceof Uint8Array))
+    throw new TypeError("Codex SSE stream chunk is not a byte array");
+  return decoder.decode(chunk, { stream: true });
+}
+
+function normalizeSseBuffer(buffer: string, done: boolean): string {
+  const trailingCarriageReturn = buffer.endsWith("\r");
+  const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
+  const normalized =
+    complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
+  return done && normalized.trim() ? `${normalized}\n\n` : normalized;
+}
+
+function parseSseEventBlock(block: string): CodexStreamEvent | undefined {
+  const dataLines = block
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim());
+  if (dataLines.length === 0) return undefined;
+  const data = dataLines.join("\n").trim();
+  if (!data || data === "[DONE]") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(data);
+    return isCodexStreamEvent(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function* drainSseEvents(buffer: SseBuffer): Generator<CodexStreamEvent> {
+  let idx = buffer.text.indexOf("\n\n");
+  while (idx !== -1) {
+    const block = buffer.text.slice(0, idx);
+    buffer.text = buffer.text.slice(idx + 2);
+    const event = parseSseEventBlock(block);
+    if (event) yield event;
+    idx = buffer.text.indexOf("\n\n");
+  }
+}
+
+async function releaseSseReader(reader: SseReader): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {}
+  try {
+    reader.releaseLock();
+  } catch {}
 }
 
 export async function* parseSSE(
@@ -107,70 +194,23 @@ export async function* parseSSE(
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const buffer: SseBuffer = { text: "" };
   const onAbort = () => {
     void reader.cancel().catch(() => {});
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    while (true) {
-      if (signal?.aborted) {
-        throw new Error("Request was aborted");
-      }
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
-      const read = reader.read();
-      const { done, value } =
-        idleTimeoutMs === undefined || idleTimeoutMs <= 0
-          ? await read
-          : await Promise.race([
-              read,
-              new Promise<never>((_resolve, reject) => {
-                idleTimer = setTimeout(
-                  () => reject(new Error(`Codex SSE stream idle timeout after ${idleTimeoutMs}ms`)),
-                  idleTimeoutMs,
-                );
-              }),
-            ]).finally(() => {
-              if (idleTimer) clearTimeout(idleTimer);
-            });
-      if (signal?.aborted) {
-        throw new Error("Request was aborted");
-      }
-      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      const trailingCarriageReturn = buffer.endsWith("\r");
-      const complete = trailingCarriageReturn ? buffer.slice(0, -1) : buffer;
-      buffer =
-        complete.replace(/\r\n/g, "\n").replace(/\r/g, "\n") + (trailingCarriageReturn ? "\r" : "");
-      if (done && buffer.trim()) buffer += "\n\n";
-      let idx = buffer.indexOf("\n\n");
-      while (idx !== -1) {
-        const chunk = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        const dataLines = chunk
-          .split("\n")
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trim());
-        if (dataLines.length > 0) {
-          const data = dataLines.join("\n").trim();
-          if (data && data !== "[DONE]") {
-            try {
-              const parsed: object = JSON.parse(data);
-              if (isCodexStreamEvent(parsed)) yield parsed;
-            } catch {}
-          }
-        }
-        idx = buffer.indexOf("\n\n");
-      }
-      if (done) break;
+    for (;;) {
+      throwIfRequestAborted(signal);
+      const result = await readSseChunk(reader, idleTimeoutMs);
+      throwIfRequestAborted(signal);
+      buffer.text = normalizeSseBuffer(buffer.text + decodeSseChunk(decoder, result), result.done);
+      yield* drainSseEvents(buffer);
+      if (result.done) break;
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    try {
-      await reader.cancel();
-    } catch {}
-    try {
-      reader.releaseLock();
-    } catch {}
+    await releaseSseReader(reader);
   }
 }

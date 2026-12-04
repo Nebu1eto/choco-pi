@@ -84,6 +84,112 @@ function describeFailedActions(error: ExecutePatchError, cwd: string): string[] 
   );
 }
 
+type PatchFailureReport = {
+  failedTargets: string[];
+  rawMessage: string;
+  contextGuidance: ReturnType<typeof enrichApplyPatchContextFailure>;
+};
+
+function describePatchFailure(
+  error: ExecutePatchError,
+  cwd: string,
+  partial: boolean,
+): PatchFailureReport {
+  const failedTargets = describeFailedActions(error, cwd);
+  const failedTargetSummary = failedTargets.join(", ");
+  const prefix = partial
+    ? `apply_patch partially failed after ${summarizePatchCounts(error.result)}`
+    : "apply_patch failed";
+  const cause = summarizePatchCause(error.message);
+  const rawMessage = failedTargetSummary
+    ? `${prefix} while patching ${failedTargetSummary}: ${cause}`
+    : `${prefix}: ${cause}`;
+  return { failedTargets, rawMessage, contextGuidance: enrichApplyPatchContextFailure(error, cwd) };
+}
+
+function partialFailureRecoveryMessage(
+  error: ExecutePatchError,
+  report: PatchFailureReport,
+): string {
+  const failedFiles = getFailedPaths(error);
+  const appliedFiles = error.result.changedFiles.filter((path) => !failedFiles.includes(path));
+  const lines = [report.rawMessage];
+  if (report.contextGuidance) lines.push(report.contextGuidance);
+  if (failedFiles.length > 0) {
+    lines.push(`Failed file${failedFiles.length === 1 ? "" : "s"}: ${failedFiles.join(", ")}`);
+    lines.push(`Recovery: MUST read ${failedFiles.join(", ")} before retrying`);
+  }
+  if (appliedFiles.length > 0) {
+    lines.push("Earlier file actions in this patch were already applied");
+    lines.push(
+      "Recovery: MUST NOT reread other files from this patch unless a specific dependency requires it",
+    );
+  }
+  return lines.join("\n");
+}
+
+function reportPartialPatchFailure(
+  toolCallId: string,
+  error: ExecutePatchError,
+  report: PatchFailureReport,
+) {
+  const recoveryMessage = partialFailureRecoveryMessage(error, report);
+  markApplyPatchPartialFailure(toolCallId, report.failedTargets);
+  const details = {
+    status: "partial_failure",
+    result: error.result,
+    failedTargets: report.failedTargets,
+  } satisfies ApplyPatchPartialFailureDetails;
+  recordApplyPatchDisplayOutcome(toolCallId, {
+    content: recoveryMessage,
+    details,
+    error: recoveryMessage,
+    isError: true,
+  });
+  return { content: [{ type: "text" as const, text: recoveryMessage }], details };
+}
+
+function throwPatchFailure(
+  toolCallId: string,
+  error: ExecutePatchError,
+  report: PatchFailureReport,
+): never {
+  const preview = expectedContextPreview(error.message);
+  const message = [
+    report.rawMessage,
+    report.contextGuidance,
+    preview === undefined
+      ? undefined
+      : `Recovery: MUST read ${report.failedTargets.join(", ") || "the failed file"} and retry only the failed edit against current contents`,
+  ]
+    .filter((line): line is string => Boolean(line))
+    .join("\n");
+  markApplyPatchFailure(toolCallId, "failed", report.failedTargets);
+  recordApplyPatchDisplayOutcome(toolCallId, { error: message, isError: true });
+  throw new Error(message);
+}
+
+function reportPatchError(toolCallId: string, error: ExecutePatchError, cwd: string) {
+  const partial = error.hasPartialSuccess();
+  const report = describePatchFailure(error, cwd, partial);
+  if (partial) return reportPartialPatchFailure(toolCallId, error, report);
+  return throwPatchFailure(toolCallId, error, report);
+}
+
+function reportPatchSuccess(toolCallId: string, result: ExecutePatchResult) {
+  const summary = [
+    "Applied patch successfully",
+    `Changed files: ${result.changedFiles.length}`,
+    `Created files: ${result.createdFiles.length}`,
+    `Deleted files: ${result.deletedFiles.length}`,
+    `Moved files: ${result.movedFiles.length}`,
+    `Fuzz: ${result.fuzz}`,
+  ].join("\n");
+  const details = { status: "success", result } satisfies ApplyPatchSuccessDetails;
+  recordApplyPatchDisplayOutcome(toolCallId, { content: summary, details, isError: false });
+  return { content: [{ type: "text" as const, text: summary }], details };
+}
+
 export async function executeApplyPatch(
   toolCallId: string,
   patchText: string,
@@ -97,66 +203,7 @@ export async function executeApplyPatch(
       executePatchWithRust({ cwd, patchText, signal, customRustBinariesDir }),
     );
   } catch (error) {
-    if (error instanceof ExecutePatchError) {
-      const partial = error.hasPartialSuccess();
-      const failedTargets = describeFailedActions(error, cwd);
-      const failedTargetSummary = failedTargets.join(", ");
-      const prefix = partial
-        ? `apply_patch partially failed after ${summarizePatchCounts(error.result)}`
-        : "apply_patch failed";
-      const cause = summarizePatchCause(error.message);
-      const rawMessage = failedTargetSummary
-        ? `${prefix} while patching ${failedTargetSummary}: ${cause}`
-        : `${prefix}: ${cause}`;
-      const contextGuidance = enrichApplyPatchContextFailure(error, cwd);
-      if (partial) {
-        const failedFiles = getFailedPaths(error);
-        const appliedFiles = error.result.changedFiles.filter(
-          (path) => !failedFiles.includes(path),
-        );
-        const lines = [rawMessage];
-        if (contextGuidance) lines.push(contextGuidance);
-        if (failedFiles.length > 0) {
-          lines.push(
-            `Failed file${failedFiles.length === 1 ? "" : "s"}: ${failedFiles.join(", ")}`,
-          );
-          lines.push(`Recovery: MUST read ${failedFiles.join(", ")} before retrying`);
-        }
-        if (appliedFiles.length > 0) {
-          lines.push("Earlier file actions in this patch were already applied");
-          lines.push(
-            "Recovery: MUST NOT reread other files from this patch unless a specific dependency requires it",
-          );
-        }
-        const recoveryMessage = lines.join("\n");
-        markApplyPatchPartialFailure(toolCallId, failedTargets);
-        const details = {
-          status: "partial_failure",
-          result: error.result,
-          failedTargets,
-        } satisfies ApplyPatchPartialFailureDetails;
-        recordApplyPatchDisplayOutcome(toolCallId, {
-          content: recoveryMessage,
-          details,
-          error: recoveryMessage,
-          isError: true,
-        });
-        return { content: [{ type: "text" as const, text: recoveryMessage }], details };
-      }
-      const preview = expectedContextPreview(error.message);
-      const message = [
-        rawMessage,
-        contextGuidance,
-        preview === undefined
-          ? undefined
-          : `Recovery: MUST read ${failedTargets.join(", ") || "the failed file"} and retry only the failed edit against current contents`,
-      ]
-        .filter((line): line is string => Boolean(line))
-        .join("\n");
-      markApplyPatchFailure(toolCallId, "failed", failedTargets);
-      recordApplyPatchDisplayOutcome(toolCallId, { error: message, isError: true });
-      throw new Error(message);
-    }
+    if (error instanceof ExecutePatchError) return reportPatchError(toolCallId, error, cwd);
     markApplyPatchFailure(toolCallId, "failed");
     recordApplyPatchDisplayOutcome(toolCallId, {
       error: error instanceof Error ? error.message : String(error),
@@ -164,15 +211,5 @@ export async function executeApplyPatch(
     });
     throw error;
   }
-  const summary = [
-    "Applied patch successfully",
-    `Changed files: ${result.changedFiles.length}`,
-    `Created files: ${result.createdFiles.length}`,
-    `Deleted files: ${result.deletedFiles.length}`,
-    `Moved files: ${result.movedFiles.length}`,
-    `Fuzz: ${result.fuzz}`,
-  ].join("\n");
-  const details = { status: "success", result } satisfies ApplyPatchSuccessDetails;
-  recordApplyPatchDisplayOutcome(toolCallId, { content: summary, details, isError: false });
-  return { content: [{ type: "text" as const, text: summary }], details };
+  return reportPatchSuccess(toolCallId, result);
 }

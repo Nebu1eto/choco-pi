@@ -1,13 +1,12 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
   type AssistantMessage,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
   type JsonObject,
   type Message,
   type Model,
@@ -15,15 +14,11 @@ import {
 import {
   type AgentSession,
   type CompactionEntry,
-  createAgentSession,
-  DefaultResourceLoader,
   defineTool,
   type ExtensionAPI,
-  ModelRuntime,
   type ProjectedSessionEntry,
   type SessionEntry,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { arr, compile, lit, obj, str, unknown } from "@earendil-works/pi-schema";
 
@@ -76,6 +71,17 @@ import registerCompaction, {
   mainOwnerKey,
 } from "../src/index.ts";
 import { persistedCustomEntry } from "./background-fakes.ts";
+import { requestBodyText } from "./request-body.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  quietCompactionSettings,
+  recordNotices,
+  registerSealedAnthropic,
+  startBoundSession,
+  writeLaneSidecar,
+} from "./bound-session.ts";
+import type { RuntimeValue } from "../src/guards.ts";
 
 const PROVIDER = "native-backend";
 const BASE_URL = "https://native.invalid";
@@ -113,9 +119,10 @@ const BLOCK = {
 
 type Frame = JsonObject & { readonly type: string };
 
-function keyPaths<T>(value: T, prefix = ""): string[] {
+function keyPaths(value: RuntimeValue, prefix = ""): string[] {
   if (!(value instanceof Object)) return [];
-  return Object.entries(value).flatMap(([key, child]) => [
+  const entries: [string, unknown][] = Object.entries(value);
+  return entries.flatMap(([key, child]) => [
     `${prefix}${key}`,
     ...keyPaths(child, `${prefix}${key}.`),
   ]);
@@ -214,10 +221,10 @@ function recordingFetch(respond: (index: number) => Response): RecordingFetch {
   const sent: Sent[] = [];
   return {
     sent,
-    fetch: async (_input, init) => {
-      const text = String(init?.body ?? "");
+    fetch: (_input, init) => {
+      const text = requestBodyText(init);
       sent.push({ headers: new Headers(init?.headers), text, body: parseWireBody(text) });
-      return respond(sent.length - 1);
+      return Promise.resolve(respond(sent.length - 1));
     },
   };
 }
@@ -241,7 +248,7 @@ function deps(
     gate: new AnthropicCapabilityGate({ enabled: true, cooldownMs: 60_000, allowList: [ALLOW] }),
     resolveModel: (scope) =>
       scope.provider === PROVIDER && scope.model === MODEL.id ? MODEL : undefined,
-    resolveAuth: async () => ({ ok: true, apiKey: API_KEY }),
+    resolveAuth: () => Promise.resolve({ ok: true, apiKey: API_KEY }),
     findCapture: (snapshot) => capturesFor(snapshot.ownerKey).at(-1),
     fetch: lane,
     ...overrides,
@@ -591,13 +598,15 @@ test("preparation refusals happen before any request", async () => {
     {
       name: "resolved credential is a different auth mode",
       snapshot: {},
-      deps: { resolveAuth: async () => ({ ok: true, apiKey: "sk-ant-oat01-placeholder" }) },
+      deps: {
+        resolveAuth: () => Promise.resolve({ ok: true, apiKey: "sk-ant-oat01-placeholder" }),
+      },
       expected: { ok: false, reason: "unsupported", retryable: false },
     },
     {
       name: "credential resolution failed",
       snapshot: {},
-      deps: { resolveAuth: async () => ({ ok: false, error: "no credential" }) },
+      deps: { resolveAuth: () => Promise.resolve({ ok: false, error: "no credential" }) },
       expected: { ok: false, reason: "auth", retryable: false },
     },
     {
@@ -631,10 +640,123 @@ const STEP_TOOL = defineTool({
   label: "step",
   description: "deterministic step",
   parameters: hostParams(obj({ label: str() })),
-  async execute(_id, params) {
-    return { content: [{ type: "text", text: `result-${params.label}` }], details: {} };
+  execute(_id, params) {
+    return Promise.resolve({
+      content: [{ type: "text", text: `result-${params.label}` }],
+      details: {},
+    });
   },
 });
+
+type RecordedFetch = ReturnType<typeof recordingFetch>;
+
+interface NativeLoopState {
+  readonly backend: ReturnType<typeof createAnthropicNativeBackend>;
+  readonly prepared: PreparedCheckpoint<AnthropicDetails>[];
+  readonly chosenCuts: string[];
+}
+
+function nativeLoopCut(branch: SessionEntry[], sessionId: string, chosenCuts: string[]): string {
+  const capture = capturesFor(sessionId).at(-1);
+  assert.ok(capture, "the first request was captured");
+  const go = branch.findIndex(
+    (entry) => entry.type === "message" && JSON.stringify(entry.message).includes("NATIVE-GO"),
+  );
+  const preferred = branch[go - 1]?.id;
+  assert.ok(preferred);
+  const cut = chooseLegalCutEntry(capture, preferred);
+  assert.notEqual(cut, "defer");
+  chosenCuts.push(preferred, cut);
+  return cut;
+}
+
+function nativeLoopSnapshot(cut: string, ownerKey: string, branch: SessionEntry[]): FrozenSnapshot {
+  return {
+    cutEntryId: cut,
+    prefixFingerprint: "native-loop-fingerprint",
+    priorCheckpointId: null,
+    priorCheckpointVersion: null,
+    ownerKey,
+    ownerGeneration: 1,
+    providerScope: SCOPE,
+    entries: branch,
+    splitTurn: false,
+    governingUserRequest: null,
+    fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+    tokenEstimate: 100,
+    capturedAt: Date.now(),
+  };
+}
+
+function nativeLoopExtension(foreground: RecordedFetch, state: NativeLoopState) {
+  return (pi: ExtensionAPI): void => {
+    pi.registerTool(STEP_TOOL);
+    registerAnthropicCapture(pi, PROVIDER, { fetch: foreground.fetch });
+    pi.on("session_start", (_event, ctx) => {
+      const manager = ctx.sessionManager;
+      bindSessionProjection(manager.getSessionId(), () => manager.buildSessionProjection().entries);
+    });
+    pi.on("turn_end", async (event, ctx) => {
+      if (state.prepared.length > 0) return undefined;
+      const branch = structuredClone(ctx.sessionManager.getBranch());
+      const sessionId = ctx.sessionManager.getSessionId();
+      const cut = nativeLoopCut(branch, sessionId, state.chosenCuts);
+      const frozen = nativeLoopSnapshot(cut, sessionId, branch);
+      assert.deepEqual(state.backend.isLegalCut(frozen), { legal: true });
+      const result = await state.backend.prepare(frozen, {
+        signal: new AbortController().signal,
+        budget: budget(),
+        candidateId: "native-loop-candidate",
+      });
+      assert.ok(isPrepared(result), JSON.stringify(result));
+      state.prepared.push(result);
+      return { entries: [...event.entries, result.draft] };
+    });
+    pi.on("before_provider_request", createReplayRewriteHandler());
+  };
+}
+
+function assertNativeLaneRequest(lane: RecordedFetch): void {
+  assert.equal(lane.sent.length, 1);
+  const laneBody = lane.sent[0]?.body;
+  assert.ok(laneBody);
+  assert.equal(laneBody.messages.length, 2);
+  assert.ok(lane.sent[0]?.text.includes("NATIVE-PREFIX-B"));
+  assert.equal(lane.sent[0]?.text.includes("NATIVE-KEPT-C"), false);
+  assert.equal(lane.sent[0]?.text.includes("NATIVE-GO"), false);
+}
+
+function assertCommittedCheckpoint(
+  manager: SessionManager,
+  checkpoint: PreparedCheckpoint<AnthropicDetails>,
+  firstKeptEntryId: string,
+): void {
+  const committed = manager
+    .getBranch()
+    .filter((entry): entry is CompactionEntry => entry.type === "compaction");
+  assert.equal(committed.length, 1);
+  assert.equal(committed[0]?.firstKeptEntryId, firstKeptEntryId);
+  assert.ok(jsonEqual(committed[0]?.details, checkpoint.details));
+  const committedBlock = isAnthropicDetails(committed[0]?.details)
+    ? committed[0].details.block
+    : undefined;
+  assert.ok(
+    isCompactionBlock(committedBlock) && sameBlock(committedBlock, checkpoint.details.block),
+  );
+}
+
+function assertNativeReplay(foreground: RecordedFetch): void {
+  assert.equal(foreground.sent.length, 2, "no abort, no extra request");
+  const replay = foreground.sent[1];
+  assert.ok(replay?.body);
+  assert.deepEqual(replay.body.messages[0], { role: "assistant", content: [BLOCK] });
+  assert.equal(replay.text.includes("NATIVE-PREFIX-A"), false);
+  assert.equal(replay.text.includes("NATIVE-PREFIX-B"), false);
+  for (const text of ["NATIVE-KEPT-C", "NATIVE-GO", "toolu_native_loop"]) {
+    assert.ok(replay.text.includes(text), text);
+  }
+  assert.ok(parseBetaHeader(replay.headers.get("anthropic-beta")).includes(COMPACT_BETA));
+}
 
 test(
   "capture -> legal cut -> lane -> committed draft -> replay verified at the transport",
@@ -645,147 +767,40 @@ test(
       index === 0 ? toolResponse("toolu_native_loop") : textResponse("NATIVE-FINAL"),
     );
     const lane = recordingFetch(() => compactionResponse());
-    const backend = createAnthropicNativeBackend(deps(lane.fetch));
-    const prepared: PreparedCheckpoint<AnthropicDetails>[] = [];
-    const chosenCuts: string[] = [];
-    let sessionId = "";
-    const runtime = await ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(),
-      modelsStore: new InMemoryModelsStore(),
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-      modelsPath: null,
-    });
-    runtime.registerProvider(PROVIDER, {
-      api: "anthropic-messages",
-      apiKey: API_KEY,
-      models: [MODEL],
-      streamSimple: () => {
-        throw new Error("unwrapped provider stream used");
-      },
-    });
-    const settings = SettingsManager.inMemory({
-      compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-      retry: { enabled: false },
-    });
-    const extension = (pi: ExtensionAPI): void => {
-      pi.registerTool(STEP_TOOL);
-      registerAnthropicCapture(pi, PROVIDER, { fetch: foreground.fetch });
-      pi.on("session_start", (_event, ctx) => {
-        const manager = ctx.sessionManager;
-        bindSessionProjection(
-          manager.getSessionId(),
-          () => manager.buildSessionProjection().entries,
-        );
-      });
-      pi.on("turn_end", async (event, ctx) => {
-        if (prepared.length > 0) return undefined;
-        const branch = structuredClone(ctx.sessionManager.getBranch());
-        const capture = capturesFor(ctx.sessionManager.getSessionId()).at(-1);
-        assert.ok(capture, "the first request was captured");
-        const go = branch.findIndex(
-          (entry) =>
-            entry.type === "message" && JSON.stringify(entry.message).includes("NATIVE-GO"),
-        );
-        const preferred = branch[go - 1]?.id;
-        assert.ok(preferred);
-        const cut = chooseLegalCutEntry(capture, preferred);
-        assert.notEqual(cut, "defer");
-        chosenCuts.push(preferred, cut);
-        const frozen: FrozenSnapshot = {
-          cutEntryId: cut,
-          prefixFingerprint: "native-loop-fingerprint",
-          priorCheckpointId: null,
-          priorCheckpointVersion: null,
-          ownerKey: ctx.sessionManager.getSessionId(),
-          ownerGeneration: 1,
-          providerScope: SCOPE,
-          entries: branch,
-          splitTurn: false,
-          governingUserRequest: null,
-          fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-          tokenEstimate: 100,
-          capturedAt: Date.now(),
-        };
-        assert.deepEqual(backend.isLegalCut(frozen), { legal: true });
-        const result = await backend.prepare(frozen, {
-          signal: new AbortController().signal,
-          budget: budget(),
-          candidateId: "native-loop-candidate",
-        });
-        assert.ok(isPrepared(result), JSON.stringify(result));
-        prepared.push(result);
-        return { entries: [...event.entries, result.draft] };
-      });
-      pi.on("before_provider_request", createReplayRewriteHandler());
+    const state: NativeLoopState = {
+      backend: createAnthropicNativeBackend(deps(lane.fetch)),
+      prepared: [],
+      chosenCuts: [],
     };
-    const loader = new DefaultResourceLoader({
-      cwd: dir,
-      agentDir: dir,
-      settingsManager: settings,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [extension],
-    });
-    await loader.reload();
+    let sessionId = "";
+    const runtime = await createOfflineModelRuntime();
+    registerSealedAnthropic(runtime, API_KEY, [MODEL], PROVIDER);
     const manager = SessionManager.inMemory(dir);
     const a = manager.appendMessage({ role: "user", content: "NATIVE-PREFIX-A", timestamp: 0 });
     const b = manager.appendMessage(assistantMessage("NATIVE-PREFIX-B"));
     const c = manager.appendMessage({ role: "user", content: "NATIVE-KEPT-C", timestamp: 0 });
     let session: AgentSession | undefined;
     try {
-      ({ session } = await createAgentSession({
-        cwd: dir,
-        agentDir: dir,
+      session = await startBoundSession({
+        dir,
         model: MODEL,
-        modelRuntime: runtime,
-        resourceLoader: loader,
-        sessionManager: manager,
-        settingsManager: settings,
-        noTools: "builtin",
-      }));
-      await session.bindExtensions({});
+        runtime,
+        settings: quietCompactionSettings(),
+        manager,
+        extensions: [nativeLoopExtension(foreground, state)],
+      });
       sessionId = manager.getSessionId();
       await session.prompt("NATIVE-GO");
 
-      assert.equal(chosenCuts.length, 2);
-      assert.notEqual(chosenCuts[0], b);
-      assert.equal(chosenCuts[1], b);
-      const [checkpoint] = prepared;
+      assert.equal(state.chosenCuts.length, 2);
+      assert.notEqual(state.chosenCuts[0], b);
+      assert.equal(state.chosenCuts[1], b);
+      const [checkpoint] = state.prepared;
       assert.ok(checkpoint);
       assert.equal(checkpoint.draft.firstKeptEntryId, c);
-      assert.equal(lane.sent.length, 1);
-      const laneBody = lane.sent[0]?.body;
-      assert.ok(laneBody);
-      assert.equal(laneBody.messages.length, 2);
-      assert.ok(lane.sent[0]?.text.includes("NATIVE-PREFIX-B"));
-      assert.equal(lane.sent[0]?.text.includes("NATIVE-KEPT-C"), false);
-      assert.equal(lane.sent[0]?.text.includes("NATIVE-GO"), false);
-      const committed = manager
-        .getBranch()
-        .filter((entry): entry is CompactionEntry => entry.type === "compaction");
-      assert.equal(committed.length, 1);
-      assert.equal(committed[0]?.firstKeptEntryId, c);
-      assert.ok(jsonEqual(committed[0]?.details, checkpoint.details));
-      const committedBlock = isAnthropicDetails(committed[0]?.details)
-        ? committed[0].details.block
-        : undefined;
-      assert.ok(
-        isCompactionBlock(committedBlock) && sameBlock(committedBlock, checkpoint.details.block),
-      );
-      assert.equal(foreground.sent.length, 2, "no abort, no extra request");
-      const replay = foreground.sent[1];
-      assert.ok(replay?.body);
-      assert.deepEqual(replay.body.messages[0], { role: "assistant", content: [BLOCK] });
-      assert.equal(replay.text.includes("NATIVE-PREFIX-A"), false);
-      assert.equal(replay.text.includes("NATIVE-PREFIX-B"), false);
-      for (const text of ["NATIVE-KEPT-C", "NATIVE-GO", "toolu_native_loop"]) {
-        assert.ok(replay.text.includes(text), text);
-      }
-      assert.ok(parseBetaHeader(replay.headers.get("anthropic-beta")).includes(COMPACT_BETA));
+      assertNativeLaneRequest(lane);
+      assertCommittedCheckpoint(manager, checkpoint, c);
+      assertNativeReplay(foreground);
       assert.deepEqual(transportRefusals(sessionId), []);
       assert.equal(session.messages.at(-1)?.role, "assistant");
       assert.ok(JSON.stringify(session.messages.at(-1)).includes("NATIVE-FINAL"));
@@ -868,80 +883,70 @@ async function waitUntil(label: string, predicate: () => boolean): Promise<void>
   }
 }
 
+function ownerCompaction(lane: RecordedFetch, foreground: RecordedFetch, sidecar: string) {
+  return (pi: ExtensionAPI): void => {
+    registerCompaction(pi, {
+      retryPolicy: NO_RETRY_POLICY,
+      compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
+      background: {
+        settingsPaths: () => [sidecar],
+        anthropic: {
+          readMode: () => Promise.resolve("server-side"),
+          fetch: lane.fetch,
+          capture: { fetch: foreground.fetch },
+        },
+      },
+    });
+  };
+}
+
+function assertReadyOwnerCandidate(lane: RecordedFetch, manager: SessionManager) {
+  assert.equal(lane.sent.length, 1, "one paid lane request");
+  assert.deepEqual(ownerTurns(lane.sent[0]?.body), OWNER_LANE_TURNS);
+  assert.ok(
+    parseBetaHeader(lane.sent[0]?.headers.get("anthropic-beta") ?? null).includes(COMPACT_BETA),
+  );
+  const [record, ...moreRecords] = persistedCandidates(manager);
+  assert.ok(record, "the ready candidate was persisted before adoption");
+  assert.equal(moreRecords.length, 0);
+  assert.equal(record.backendId, "anthropic-native");
+  assert.ok(isAnthropicDetails(record.checkpoint.draft.details));
+  assert.deepEqual(record.checkpoint.draft.details.block, ownerBlock(0));
+  return record;
+}
+
+function committedOwnerEntry(manager: SessionManager, notices: string[]) {
+  const committed = manager
+    .getBranch()
+    .filter((entry): entry is CompactionEntry => entry.type === "compaction");
+  assert.equal(committed.length, 1, JSON.stringify(notices));
+  const [entry] = committed;
+  assert.ok(entry && isAnthropicDetails(entry.details), "the native draft was committed");
+  assert.deepEqual(entry.details.block, ownerBlock(0));
+  return entry;
+}
+
+function assertOwnerReplay(foreground: RecordedFetch, before: number, sessionId: string): void {
+  assert.equal(foreground.sent.length, before + 1, "no extra or aborted request");
+  const replay = foreground.sent.at(-1);
+  assert.deepEqual(replay?.body?.messages[0], { role: "assistant", content: [ownerBlock(0)] });
+  assert.ok(parseBetaHeader(replay?.headers.get("anthropic-beta") ?? null).includes(COMPACT_BETA));
+  assert.equal(replay?.text.includes("NATIVE-OWNER-0"), false, "the compacted prefix is gone");
+  assert.ok(replay?.text.includes("NATIVE-OWNER-NEXT"));
+  assert.deepEqual(transportRefusals(sessionId), []);
+}
+
 test(
   "owner and coordinator: capture -> prepared candidate -> vetted adoption at the idle boundary -> replay",
   { timeout: 30_000 },
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "choco-pi-native-owner-"));
-    const sidecar = join(dir, "background-compaction.json");
-    await writeFile(
-      sidecar,
-      JSON.stringify({
-        enabled: true,
-        text: false,
-        anthropicNative: true,
-        prepareAt: 0.99,
-        hysteresis: 0,
-        reserveTokens: 0,
-        retryBaseMs: 0,
-        cooldownMs: 0,
-        timeoutMs: 20_000,
-        maxOutputTokens: 1_000,
-      }),
-    );
+    const sidecar = await writeLaneSidecar(dir, { text: false });
     const foreground = recordingFetch((index) => textResponse(`NATIVE-OWNER-ACK-${index}`));
     const lane = recordingFetch((index) => ownerBlockResponse(index));
-    const runtime = await ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(),
-      modelsStore: new InMemoryModelsStore(),
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-      modelsPath: null,
-    });
-    runtime.registerProvider("anthropic", {
-      api: "anthropic-messages",
-      apiKey: OWNER_OAUTH_KEY,
-      models: [OWNER_MODEL],
-      streamSimple: () => {
-        throw new Error("unwrapped provider stream used");
-      },
-    });
-    const settings = SettingsManager.inMemory({
-      compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-      retry: { enabled: false },
-    });
+    const runtime = await createOfflineModelRuntime();
+    registerSealedAnthropic(runtime, OWNER_OAUTH_KEY, [OWNER_MODEL]);
     const notices: string[] = [];
-    const extension = (pi: ExtensionAPI): void => {
-      pi.on("session_start", (_event, ctx) => {
-        ctx.ui.notify = (message) => {
-          notices.push(message);
-        };
-      });
-      registerCompaction(pi, {
-        retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
-        compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
-        background: {
-          settingsPaths: () => [sidecar],
-          anthropic: {
-            readMode: async () => "server-side",
-            fetch: lane.fetch,
-            capture: { fetch: foreground.fetch },
-          },
-        },
-      });
-    };
-    const loader = new DefaultResourceLoader({
-      cwd: dir,
-      agentDir: dir,
-      settingsManager: settings,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [extension],
-    });
-    await loader.reload();
     const manager = SessionManager.inMemory(dir);
     const adoptions: BackgroundAdoptionNotice[] = [];
     const unsubscribe = getBackgroundAdoptionSignal().subscribe((notice) => {
@@ -949,17 +954,14 @@ test(
     });
     let session: AgentSession | undefined;
     try {
-      ({ session } = await createAgentSession({
-        cwd: dir,
-        agentDir: dir,
+      session = await startBoundSession({
+        dir,
         model: OWNER_MODEL,
-        modelRuntime: runtime,
-        resourceLoader: loader,
-        sessionManager: manager,
-        settingsManager: settings,
-        noTools: "builtin",
-      }));
-      await session.bindExtensions({});
+        runtime,
+        settings: quietCompactionSettings(),
+        manager,
+        extensions: [recordNotices(notices), ownerCompaction(lane, foreground, sidecar)],
+      });
       for (const turn of ["NATIVE-OWNER-0", "NATIVE-OWNER-1", "NATIVE-OWNER-2"]) {
         await session.prompt(turn);
       }
@@ -972,29 +974,12 @@ test(
       });
       assert.ok(request.accepted, JSON.stringify(request));
       await waitUntil("a ready native candidate", () => coordinator.status().state === "ready");
-      assert.equal(lane.sent.length, 1, "one paid lane request");
-      assert.deepEqual(ownerTurns(lane.sent[0]?.body), OWNER_LANE_TURNS);
-      assert.ok(
-        parseBetaHeader(lane.sent[0]?.headers.get("anthropic-beta") ?? null).includes(COMPACT_BETA),
-      );
-      const [record, ...moreRecords] = persistedCandidates(manager);
-      assert.ok(record, "the ready candidate was persisted before adoption");
-      assert.equal(moreRecords.length, 0);
-      assert.equal(record.backendId, "anthropic-native");
-      assert.ok(isAnthropicDetails(record.checkpoint.draft.details));
-      assert.deepEqual(record.checkpoint.draft.details.block, ownerBlock(0));
+      const record = assertReadyOwnerCandidate(lane, manager);
 
       const before = foreground.sent.length;
       await session.prompt("NATIVE-OWNER-NEXT");
-      const committed = manager
-        .getBranch()
-        .filter((entry): entry is CompactionEntry => entry.type === "compaction");
-      assert.equal(committed.length, 1, JSON.stringify(notices));
-      const [entry] = committed;
-      assert.ok(entry && isAnthropicDetails(entry.details), "the native draft was committed");
-      assert.deepEqual(entry.details.block, ownerBlock(0));
-      const identity = readAdoptionIdentity(entry);
-      assert.equal(identity?.ownerKey, ownerKey);
+      const entry = committedOwnerEntry(manager, notices);
+      assert.equal(readAdoptionIdentity(entry)?.ownerKey, ownerKey);
       assert.ok(manager.getBranch().some((item) => item.id === entry.firstKeptEntryId));
       assert.equal(entry.firstKeptEntryId, record.checkpoint.draft.firstKeptEntryId);
       assert.deepEqual(
@@ -1002,15 +987,7 @@ test(
         [["anthropic-native", entry.id]],
       );
       assert.equal(coordinator.status().state, "installed");
-      assert.equal(foreground.sent.length, before + 1, "no extra or aborted request");
-      const replay = foreground.sent.at(-1);
-      assert.deepEqual(replay?.body?.messages[0], { role: "assistant", content: [ownerBlock(0)] });
-      assert.ok(
-        parseBetaHeader(replay?.headers.get("anthropic-beta") ?? null).includes(COMPACT_BETA),
-      );
-      assert.equal(replay?.text.includes("NATIVE-OWNER-0"), false, "the compacted prefix is gone");
-      assert.ok(replay?.text.includes("NATIVE-OWNER-NEXT"));
-      assert.deepEqual(transportRefusals(manager.getSessionId()), []);
+      assertOwnerReplay(foreground, before, manager.getSessionId());
     } finally {
       unsubscribe();
       session?.dispose();

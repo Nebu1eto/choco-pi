@@ -84,6 +84,36 @@ export function stabilizeRefs(base: Outline | undefined, next: Outline): Outline
 type ComparableNode = Omit<SerializedOutlineNode, "children">;
 type ChangedNodeFields = Partial<ComparableNode>;
 
+const COMPARABLE_NODE_KEYS = {
+  ref: true,
+  wireRef: true,
+  role: true,
+  subrole: true,
+  identifier: true,
+  title: true,
+  description: true,
+  value: true,
+  actions: true,
+  canPress: true,
+  canFocus: true,
+  canSetValue: true,
+  canScroll: true,
+  canIncrement: true,
+  canDecrement: true,
+  isTextInput: true,
+  rect: true,
+  focused: true,
+  offscreen: true,
+  pictureOnly: true,
+  truncated: true,
+  scrollExtent: true,
+  text: true,
+} as const satisfies { readonly [Key in keyof ComparableNode]-?: true };
+
+function isComparableNodeKey(key: string): key is keyof ComparableNode {
+  return Object.hasOwn(COMPARABLE_NODE_KEYS, key);
+}
+
 function comparable(node: OutlineNode): ComparableNode {
   const { children: _children, ...fields } = serializeOutlineNode(node);
   return {
@@ -115,10 +145,8 @@ function changedFields(base: OutlineNode, next: OutlineNode): ChangedNodeFields 
   const before = comparable(base);
   const after = comparable(next);
   const fields: ChangedNodeFields = {};
-  // SAFETY: Object.keys(after) can only return own keys declared by ComparableNode.
-  const keys = Object.keys(after) as Array<keyof ComparableNode>;
-  for (const key of keys) {
-    if (key === "ref" || key === "wireRef") continue;
+  for (const key of Object.keys(after)) {
+    if (!isComparableNodeKey(key) || key === "ref" || key === "wireRef") continue;
     if (JSON.stringify(before[key]) !== JSON.stringify(after[key]))
       setChangedField(fields, key, after[key]);
   }
@@ -147,29 +175,11 @@ export function changesBetween(base: Outline, next: Outline): OutlineDiff {
   }
   const before = new Map(base.nodes.map((node) => [node.ref, node]));
   const after = new Map(next.nodes.map((node) => [node.ref, node]));
-  const changes: OutlineChange[] = [];
-  for (const node of next.nodes) {
-    const previous = before.get(node.ref);
-    if (!previous)
-      changes.push({
-        type: "added",
-        ref: node.ref,
-        parent: node.parent?.ref,
-        node: { ...serializeOutlineNode(node), children: [] },
-      });
-    else {
-      const fields = changedFields(previous, node);
-      if (Object.keys(fields).length > 0)
-        changes.push({ type: "updated", ref: node.ref, path: refPath(node), fields });
-    }
-  }
+  const changes = next.nodes.flatMap((node) => nodeChange(before.get(node.ref), node));
   for (const node of base.nodes)
     if (!after.has(node.ref))
       changes.push({ type: "removed", ref: node.ref, parent: node.parent?.ref });
-  const identityConfidence =
-    next.nodes.length === 0
-      ? 1
-      : next.nodes.filter((node) => before.has(node.ref)).length / next.nodes.length;
+  const identityConfidence = retainedRefRatio(before, next);
   const changeRatio = changes.length / Math.max(1, Math.max(base.nodes.length, next.nodes.length));
   const identityLow = next.nodes.length > 8 && identityConfidence < 0.4;
   const overBudget = changes.length > 100 || (changes.length > 20 && changeRatio > 0.65);
@@ -178,12 +188,34 @@ export function changesBetween(base: Outline, next: Outline): OutlineDiff {
     changedNodeCount: changes.length,
     fullNodeCount: next.nodes.length,
     useFullView: identityLow || overBudget,
-    reason: identityLow
-      ? "identity_confidence_low"
-      : overBudget
-        ? "change_budget_exceeded"
-        : undefined,
+    reason: fullViewReason(identityLow, overBudget),
   };
+}
+
+function nodeChange(previous: OutlineNode | undefined, node: OutlineNode): OutlineChange[] {
+  if (!previous)
+    return [
+      {
+        type: "added",
+        ref: node.ref,
+        parent: node.parent?.ref,
+        node: { ...serializeOutlineNode(node), children: [] },
+      },
+    ];
+  const fields = changedFields(previous, node);
+  if (Object.keys(fields).length === 0) return [];
+  return [{ type: "updated", ref: node.ref, path: refPath(node), fields }];
+}
+
+function retainedRefRatio(before: ReadonlyMap<string, OutlineNode>, next: Outline): number {
+  if (next.nodes.length === 0) return 1;
+  return next.nodes.filter((node) => before.has(node.ref)).length / next.nodes.length;
+}
+
+function fullViewReason(identityLow: boolean, overBudget: boolean): OutlineDiff["reason"] {
+  if (identityLow) return "identity_confidence_low";
+  if (overBudget) return "change_budget_exceeded";
+  return undefined;
 }
 
 function label(node: SerializedOutlineNode): string {

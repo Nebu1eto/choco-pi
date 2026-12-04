@@ -82,7 +82,9 @@ let dispose: (() => void) | undefined;
 test.before(async () => {
   const fixture = await createSdkFixture();
   theme = fixture.ctx.ui.theme;
-  dispose = () => fixture.session.dispose();
+  dispose = () => {
+    fixture.session.dispose();
+  };
 });
 test.after(() => dispose?.());
 

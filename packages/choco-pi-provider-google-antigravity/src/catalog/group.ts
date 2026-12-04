@@ -2,6 +2,7 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { arr, bool, compile, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { AntigravityError } from "../errors.ts";
+import { nonEmptyText } from "../text.ts";
 import type { AntigravityModelDetails, FetchAvailableModelsResponse } from "./fetch.ts";
 import { costForAntigravityModel } from "./pricing.ts";
 
@@ -149,19 +150,41 @@ interface Placement {
   level: CatalogLevel | undefined;
 }
 
+type ThinkingLevelEntries = NonNullable<
+  NonNullable<FetchAvailableModelsResponse["groupedModels"]>[string]["supportedThinkingLevels"]
+>;
+
+function groupedLevel(
+  id: string,
+  base: string,
+  entries: ThinkingLevelEntries,
+): CatalogLevel | undefined {
+  for (const entry of entries) {
+    if (!entry.thinkingSuffix || id !== `${base}-${entry.thinkingSuffix}`) continue;
+    const level = normalizeSuffix(entry.thinkingSuffix);
+    if (level) return level;
+  }
+  return undefined;
+}
+
+function groupedPlacement(
+  id: string,
+  response: FetchAvailableModelsResponse,
+): Placement | undefined {
+  for (const [base, group] of Object.entries(response.groupedModels ?? {})) {
+    const level = groupedLevel(id, base, group.supportedThinkingLevels ?? []);
+    if (level) return { base, level };
+  }
+  return undefined;
+}
+
 function placementOf(
   id: string,
   details: AntigravityModelDetails,
   response: FetchAvailableModelsResponse,
 ): Placement {
-  for (const [base, group] of Object.entries(response.groupedModels ?? {})) {
-    for (const entry of group.supportedThinkingLevels ?? []) {
-      if (entry.thinkingSuffix && id === `${base}-${entry.thinkingSuffix}`) {
-        const level = normalizeSuffix(entry.thinkingSuffix);
-        if (level) return { base, level };
-      }
-    }
-  }
+  const grouped = groupedPlacement(id, response);
+  if (grouped) return grouped;
   const match = LEVEL_SUFFIX.exec(id);
   const suffixLevel = normalizeSuffix(match?.[2]);
   if (match?.[1] && suffixLevel) return { base: match[1], level: suffixLevel };
@@ -215,9 +238,63 @@ function imageModelsOf(response: FetchAvailableModelsResponse): CatalogImageMode
     if (!RUNTIME_ID.test(id) || isHiddenModelId(id) || !isUsable(details)) continue;
     if (details === undefined && response.imageGenerationModelIds === undefined) continue;
     const fallback = FALLBACK_IMAGE_MODELS.find((model) => model.id === id);
-    models.push({ id, name: details?.displayName?.trim() || fallback?.name || id });
+    models.push({
+      id,
+      name: nonEmptyText(details?.displayName?.trim()) ?? nonEmptyText(fallback?.name) ?? id,
+    });
   }
   return models;
+}
+
+function draftFor(
+  drafts: Map<string, Draft>,
+  base: string,
+  id: string,
+  details: AntigravityModelDetails,
+  response: FetchAvailableModelsResponse,
+): Draft {
+  const existing = drafts.get(base);
+  if (existing) return existing;
+  const draft: Draft = {
+    id: base,
+    name: response.groupedModels?.[base]?.displayName,
+    family: familyOf(id, details),
+    reasoning: false,
+    images: false,
+    contextWindows: [],
+    variants: [],
+  };
+  drafts.set(base, draft);
+  return draft;
+}
+
+function addVariant(
+  draft: Draft,
+  id: string,
+  level: CatalogLevel | undefined,
+  details: AntigravityModelDetails,
+): void {
+  if (draft.variants.some((variant) => variant.level === level)) return;
+  draft.name ??= nonEmptyText(details.displayName?.replace(DISPLAY_LEVEL, "").trim());
+  draft.reasoning ||= details.supportsThinking === true;
+  draft.images ||= details.supportsImages === true;
+  if (details.maxTokens && details.maxTokens > 0) draft.contextWindows.push(details.maxTokens);
+  draft.variants.push(variantOf(id, level, details));
+}
+
+function catalogModelOf(draft: Draft): CatalogModel {
+  draft.variants.sort((a, b) => levelIndex(a.level) - levelIndex(b.level));
+  return {
+    id: draft.id,
+    name: draft.name ?? draft.id,
+    family: draft.family,
+    reasoning: draft.reasoning,
+    images: draft.images,
+    contextWindow:
+      draft.contextWindows.length > 0 ? Math.min(...draft.contextWindows) : DEFAULT_CONTEXT_WINDOW,
+    maxTokens: Math.min(...draft.variants.map((variant) => variant.maxOutputTokens)),
+    variants: draft.variants,
+  };
 }
 
 export function buildAntigravityCatalog(
@@ -232,45 +309,10 @@ export function buildAntigravityCatalog(
     const details = response.models[id];
     if (!details || !isSelectable(id, details, selectable, utility, images)) continue;
     const { base, level } = placementOf(id, details, response);
-    let draft = drafts.get(base);
-    if (!draft) {
-      draft = {
-        id: base,
-        name: response.groupedModels?.[base]?.displayName,
-        family: familyOf(id, details),
-        reasoning: false,
-        images: false,
-        contextWindows: [],
-        variants: [],
-      };
-      drafts.set(base, draft);
-    }
-    if (draft.variants.some((variant) => variant.level === level)) continue;
-    draft.name ??= details.displayName?.replace(DISPLAY_LEVEL, "").trim() || undefined;
-    draft.reasoning ||= details.supportsThinking === true;
-    draft.images ||= details.supportsImages === true;
-    if (details.maxTokens && details.maxTokens > 0) draft.contextWindows.push(details.maxTokens);
-    draft.variants.push(variantOf(id, level, details));
-  }
-  const models: CatalogModel[] = [];
-  for (const draft of drafts.values()) {
-    draft.variants.sort((a, b) => levelIndex(a.level) - levelIndex(b.level));
-    models.push({
-      id: draft.id,
-      name: draft.name ?? draft.id,
-      family: draft.family,
-      reasoning: draft.reasoning,
-      images: draft.images,
-      contextWindow:
-        draft.contextWindows.length > 0
-          ? Math.min(...draft.contextWindows)
-          : DEFAULT_CONTEXT_WINDOW,
-      maxTokens: Math.min(...draft.variants.map((variant) => variant.maxOutputTokens)),
-      variants: draft.variants,
-    });
+    addVariant(draftFor(drafts, base, id, details, response), id, level, details);
   }
   const catalog: AntigravityCatalog = {
-    models,
+    models: [...drafts.values()].map(catalogModelOf),
     imageModels: imageModelsOf(response),
     webSearchModelIds: [...(response.webSearchModelIds ?? [])],
   };

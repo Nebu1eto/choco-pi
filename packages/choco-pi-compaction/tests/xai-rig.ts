@@ -3,23 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import {
-  type AssistantMessage,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type AssistantMessage, type JsonObject, type Model } from "@earendil-works/pi-ai";
 import { streamSimple as installedStreamSimple } from "@earendil-works/pi-ai/api/openai-responses";
 import {
   type AgentSession,
   type CompactionEntry,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
   type ExtensionContext,
   type ExtensionFactory,
-  ModelRuntime,
+  type ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -34,6 +26,8 @@ import {
 } from "../src/xai/capture.ts";
 import type { XaiCompactionMode } from "../src/xai/mode.ts";
 import { BACKGROUND_OFF_SETTINGS_PATHS } from "./host-harness.ts";
+import { requestBodyText, requestUrl } from "./request-body.ts";
+import { createOfflineModelRuntime, NO_RETRY_POLICY, startBoundSession } from "./bound-session.ts";
 
 export const XAI_API_KEY = "xai-rig-non-secret-placeholder";
 export const XAI_NOTICE_PREFIX = "xAI server-side compaction";
@@ -159,9 +153,9 @@ export function recordingFetch(
   return {
     sent,
     fetch: async (input, init) => {
-      const text = String(init?.body ?? "");
+      const text = requestBodyText(init);
       const entry: Sent = {
-        url: String(input),
+        url: requestUrl(input),
         headers: new Headers(init?.headers),
         text,
         body: parseXaiWireBody(text),
@@ -229,15 +223,10 @@ export interface XaiRigOptions {
   readonly clock?: { now(): number; setTimer(callback: () => void, delayMs: number): () => void };
 }
 
-export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
-  const dir = options.dir ?? (await mkdtemp(join(tmpdir(), "choco-pi-xai-rig-")));
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+function registerXaiProviders(
+  runtime: ModelRuntime,
+  foregroundFetch: typeof globalThis.fetch,
+): RecordingFetch {
   runtime.registerProvider("xai", {
     api: "openai-responses",
     apiKey: XAI_API_KEY,
@@ -245,7 +234,7 @@ export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
     streamSimple: (active, context, streamOptions) =>
       installedStreamSimple(active.id === XAI_MODEL_B.id ? XAI_MODEL_B : XAI_MODEL, context, {
         ...streamOptions,
-        fetch: options.foreground.fetch,
+        fetch: foregroundFetch,
       }),
   });
   const other = recordingFetch(() => textResponse("XR-OTHER-ANSWER"));
@@ -256,6 +245,22 @@ export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
     streamSimple: (_active, context, streamOptions) =>
       installedStreamSimple(OTHER_MODEL, context, { ...streamOptions, fetch: other.fetch }),
   });
+  return other;
+}
+
+function seededXaiManager(dir: string): SessionManager {
+  const manager = SessionManager.inMemory(dir);
+  manager.appendMessage({ role: "user", content: "XR-PREFIX-A", timestamp: 0 });
+  manager.appendMessage(assistantMessage("XR-PREFIX-B"));
+  manager.appendMessage({ role: "user", content: "XR-KEPT-C", timestamp: 0 });
+  manager.appendMessage(assistantMessage("XR-KEPT-D"));
+  return manager;
+}
+
+export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
+  const dir = options.dir ?? (await mkdtemp(join(tmpdir(), "choco-pi-xai-rig-")));
+  const runtime = await createOfflineModelRuntime();
+  const other = registerXaiProviders(runtime, options.foreground.fetch);
   const settings = SettingsManager.inMemory({
     compaction: {
       enabled: options.autoCompaction === true,
@@ -267,7 +272,7 @@ export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
   const notices: string[] = [];
   let captured: ExtensionContext | undefined;
   const auth = options.auth;
-  const readMode = options.readMode ?? (async () => options.mode ?? "server-side");
+  const readMode = options.readMode ?? (() => Promise.resolve(options.mode ?? "server-side"));
   const extension = (pi: ExtensionAPI): void => {
     for (const tool of options.tools ?? []) pi.registerTool(tool);
     pi.on("session_start", (_event, ctx) => {
@@ -276,16 +281,16 @@ export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
         notices.push(message);
       };
       if (auth !== undefined) {
-        ctx.modelRegistry.getApiKeyAndHeaders = async () => auth();
+        ctx.modelRegistry.getApiKeyAndHeaders = () => Promise.resolve(auth());
       }
     });
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => BACKGROUND_OFF_SETTINGS_PATHS,
         clock: options.clock,
-        readOpaqueHistoryMode: async () => options.opaqueHistory ?? "preserve",
+        readOpaqueHistoryMode: () => Promise.resolve(options.opaqueHistory ?? "preserve"),
         xai: {
           readMode,
           fetch: options.lane.fetch,
@@ -294,41 +299,19 @@ export async function createXaiRig(options: XaiRigOptions): Promise<XaiRig> {
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [extension, ...(options.after ?? [])],
-  });
-  await loader.reload();
-  let manager = options.manager;
-  if (manager === undefined) {
-    manager = SessionManager.inMemory(dir);
-    manager.appendMessage({ role: "user", content: "XR-PREFIX-A", timestamp: 0 });
-    manager.appendMessage(assistantMessage("XR-PREFIX-B"));
-    manager.appendMessage({ role: "user", content: "XR-KEPT-C", timestamp: 0 });
-    manager.appendMessage(assistantMessage("XR-KEPT-D"));
-  }
+  const manager = options.manager ?? seededXaiManager(dir);
   if (options.child === true) {
     publishChildManager();
     CHILD_IDS.add(manager.getSessionId());
   }
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model: XAI_MODEL,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [extension, ...(options.after ?? [])],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   const bound = manager;
   return {

@@ -1,4 +1,4 @@
-import { isNonEmptyString, isRecord, readProperty } from "./guards.ts";
+import { isNonEmptyString, isRuntimeRecord, readProperty } from "./guards.ts";
 import { lossAuthorizedFor, type OpaqueOwner } from "./opaque-checkpoint.ts";
 
 export interface OpaqueBlock {
@@ -16,7 +16,7 @@ const MAX_BLOCKS = 64;
 
 function isBlockSlot<T>(value: T): value is T & OpaqueBlockSlot {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     readProperty(value, "version") === 1 &&
     readProperty(value, "blocks") instanceof Map
   );
@@ -24,7 +24,7 @@ function isBlockSlot<T>(value: T): value is T & OpaqueBlockSlot {
 
 function isBlock<T>(value: T): value is T & OpaqueBlock {
   return (
-    isRecord(value) &&
+    isRuntimeRecord(value) &&
     isNonEmptyString(readProperty(value, "entryId")) &&
     (readProperty(value, "owner") === "xai-native" ||
       readProperty(value, "owner") === "codex-native")

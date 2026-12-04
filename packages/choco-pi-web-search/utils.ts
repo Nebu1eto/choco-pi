@@ -1,6 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { agentSettingsPath } from "@choco-pi/shared/agent-settings";
 import { legacyPiFallbacks, piAgentDir } from "@choco-pi/shared/pi-paths";
+import { isStringValue } from "./value-guards.ts";
+
+const LEGACY_CONFIG_FILE = "web-search.json";
 
 export function getWebSearchConfigDir(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -13,8 +17,28 @@ export function getWebSearchConfigDir(
   return legacyRoot;
 }
 
-export function getWebSearchConfigPath(): string {
-  return join(getWebSearchConfigDir(), "web-search.json");
+export function getWebSearchAgentDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): string {
+  return piAgentDir(env, home);
+}
+
+export function getWebSearchConfigLocation(agentDir: string = getWebSearchAgentDir()): string {
+  return `chocoPi.webSearch of ${agentSettingsPath(agentDir)}`;
+}
+
+export function getLegacyWebSearchConfigPaths(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  home: string = homedir(),
+): readonly string[] {
+  if (env.PI_CODING_AGENT_DIR) return [join(env.PI_CODING_AGENT_DIR, LEGACY_CONFIG_FILE)];
+  const fallbackRoots = legacyPiFallbacks(env, home);
+  if (fallbackRoots.length === 0) return [join(piAgentDir(env, home), LEGACY_CONFIG_FILE)];
+  const roots = env.XDG_CONFIG_HOME
+    ? [join(env.XDG_CONFIG_HOME, "pi"), ...fallbackRoots]
+    : fallbackRoots;
+  return roots.map((root) => join(root, LEGACY_CONFIG_FILE));
 }
 
 type ConfigValue = null | boolean | number | string | ConfigValue[] | ConfigObject;
@@ -37,11 +61,8 @@ export function resolveApiBaseUrl(options: ApiBaseUrlOptions): string {
 
   const source = fromEnvironment
     ? options.environmentKey
-    : `${options.configKey} in ${getWebSearchConfigPath()}`;
-  const stringValue =
-    Object.prototype.toString.call(value) === "[object String]" && Object(value) !== value
-      ? String(value)
-      : "";
+    : `${options.configKey} in ${getWebSearchConfigLocation()}`;
+  const stringValue = isStringValue(value) ? value : "";
   if (stringValue.trim().length === 0) {
     throw new Error(`${source} must be an absolute HTTP(S) URL`);
   }
@@ -87,33 +108,48 @@ export async function fetchWithCredentialRedirects(
 
   for (let redirects = 0; ; redirects++) {
     const response = await fetch(current, { ...requestInit, redirect: "manual" });
-    if (!API_REDIRECT_STATUSES.has(response.status)) return response;
-
-    const location = response.headers.get("location");
-    if (!location) return response;
-    if (redirects === MAX_API_REDIRECTS) {
-      throw new Error(`Too many API redirects from ${url}`);
-    }
-
-    const next = new URL(location, current);
-    if (next.protocol !== "http:" && next.protocol !== "https:") {
-      throw new Error(`API redirect from ${current.origin} must use HTTP(S)`);
-    }
-    const method = requestInit.method?.toUpperCase() ?? "GET";
-    if (
-      ((response.status === 301 || response.status === 302) && method === "POST") ||
-      (response.status === 303 && method !== "GET" && method !== "HEAD")
-    ) {
-      const headers = new Headers(requestInit.headers);
-      for (const name of API_REQUEST_BODY_HEADERS) headers.delete(name);
-      const { body: _body, ...withoutBody } = requestInit;
-      requestInit = { ...withoutBody, method: "GET", headers };
-    }
+    const next = apiRedirectTarget(response, current, redirects, url);
+    if (!next) return response;
+    requestInit = redirectedRequestInit(requestInit, response.status);
     if (next.origin !== current.origin) {
-      const headers = new Headers(requestInit.headers);
-      for (const name of credentialHeaders) headers.delete(name);
-      requestInit = { ...requestInit, headers };
+      requestInit = withoutHeaders(requestInit, credentialHeaders);
     }
     current = next;
   }
+}
+
+function apiRedirectTarget(
+  response: Response,
+  current: URL,
+  redirects: number,
+  originalUrl: string,
+): URL | null {
+  if (!API_REDIRECT_STATUSES.has(response.status)) return null;
+  const location = response.headers.get("location");
+  if (!location) return null;
+  if (redirects === MAX_API_REDIRECTS) {
+    throw new Error(`Too many API redirects from ${originalUrl}`);
+  }
+  const next = new URL(location, current);
+  if (next.protocol !== "http:" && next.protocol !== "https:") {
+    throw new Error(`API redirect from ${current.origin} must use HTTP(S)`);
+  }
+  return next;
+}
+
+function redirectDropsBody(status: number, method: string): boolean {
+  if (status === 303) return method !== "GET" && method !== "HEAD";
+  return (status === 301 || status === 302) && method === "POST";
+}
+
+function redirectedRequestInit(init: RequestInit, status: number): RequestInit {
+  if (!redirectDropsBody(status, init.method?.toUpperCase() ?? "GET")) return init;
+  const { body: _body, ...withoutBody } = withoutHeaders(init, API_REQUEST_BODY_HEADERS);
+  return { ...withoutBody, method: "GET" };
+}
+
+function withoutHeaders(init: RequestInit, names: readonly string[]): RequestInit {
+  const headers = new Headers(init.headers);
+  for (const name of names) headers.delete(name);
+  return { ...init, headers };
 }

@@ -58,158 +58,151 @@ export type SessionReloadContext = StatusContext & {
   sessionManager: Pick<ExtensionContext["sessionManager"], "getBranch">;
 };
 
-export function createGoalStateController(deps: GoalStateControllerDeps) {
-  const getGoal = (): ThreadGoal | null => deps.persistence.getGoal();
+type GoalTransitionPlan = ReturnType<typeof planGoalTransition>;
 
-  const isCurrentActiveGoalId = (goalId: string): boolean => {
-    const goal = getGoal();
-    return goal?.goalId === goalId && goal.status === "active";
-  };
+function currentGoal(deps: GoalStateControllerDeps): ThreadGoal | null {
+  return deps.persistence.getGoal();
+}
 
-  const applyGoalTransition = (
-    request: GoalTransitionRequest,
-    ctx: StatusContext | null,
-  ): boolean => {
-    const plan = planGoalTransition(getGoal(), request);
-
-    applyGoalTransitionEffects(plan.beforePersist, deps.transitionEffectHandlers);
-
-    if (plan.persist === "clear") {
-      const clearedGoalId = getGoal()?.goalId ?? null;
-      deps.persistence.appendClearEntry(clearedGoalId, plan.source);
-      applyGoalTransitionEffects(plan.afterPersist, deps.transitionEffectHandlers);
-      if (ctx) {
-        deps.refreshUi(ctx);
-      }
-      return true;
-    }
-
-    if (plan.persist === "skip") {
-      applyGoalTransitionEffects(plan.afterPersist, deps.transitionEffectHandlers);
-      if (ctx) {
-        deps.refreshUi(ctx);
-      }
-      return false;
-    }
-
-    if (plan.persist === "defer") {
-      deps.persistence.setGoalSnapshot(plan.nextGoal);
-      if (ctx) {
-        deps.refreshUi(ctx);
-      }
-      return false;
-    }
-
-    deps.persistence.setGoalSnapshot(plan.nextGoal);
-    const persisted = deps.persistence.flushGoalPersistence(plan.source);
+function persistGoalTransition(deps: GoalStateControllerDeps, plan: GoalTransitionPlan): boolean {
+  if (plan.persist === "clear") {
+    const clearedGoalId = currentGoal(deps)?.goalId ?? null;
+    deps.persistence.appendClearEntry(clearedGoalId, plan.source);
     applyGoalTransitionEffects(plan.afterPersist, deps.transitionEffectHandlers);
-    if (ctx) {
-      deps.refreshUi(ctx);
-    }
+    return true;
+  }
+  if (plan.persist === "skip") {
+    applyGoalTransitionEffects(plan.afterPersist, deps.transitionEffectHandlers);
+    return false;
+  }
+  if (plan.persist === "defer") {
+    deps.persistence.setGoalSnapshot(plan.nextGoal);
+    return false;
+  }
+  deps.persistence.setGoalSnapshot(plan.nextGoal);
+  const persisted = deps.persistence.flushGoalPersistence(plan.source);
+  applyGoalTransitionEffects(plan.afterPersist, deps.transitionEffectHandlers);
+  return persisted;
+}
 
-    return persisted;
-  };
-
-  const persistHostOverflowUserReset = (needsReset: boolean): void => {
-    if (!applyHostOverflowUserResetPersistence(deps.getRecoveryState(), needsReset)) {
-      return;
-    }
-    deps.pi.appendEntry(CUSTOM_ENTRY_TYPE, hostOverflowCapResetEntry(needsReset));
-  };
-
-  const beginOverflowRecovery = (ctx: StatusContext): void => {
-    const goal = getGoal();
-    const hasActiveGoal = Boolean(goal && goal.status === "active");
-    let shouldPersist: boolean;
-
-    if (hasActiveGoal) {
-      applyGoalTransitionEffects([{ type: "clearContinuation" }], deps.transitionEffectHandlers);
-      const { persistHostOverflowCapReset } = beginHostOverflowRecovery(deps.getRecoveryState());
-      shouldPersist = persistHostOverflowCapReset;
-      deps.refreshUi(ctx);
-    } else {
-      shouldPersist = requireHostOverflowUserReset(deps.getRecoveryState());
-    }
-
-    if (shouldPersist) {
-      deps.pi.appendEntry(CUSTOM_ENTRY_TYPE, hostOverflowCapResetEntry(true));
-    }
-  };
-
-  const reloadFromSession = (ctx: SessionReloadContext): void => {
-    const previousGoal = getGoal();
-    const previousGoalId = previousGoal?.goalId ?? null;
-    const branch = ctx.sessionManager.getBranch();
-    const reconstructed = reconstructGoal(branch).goal;
-    deps.persistence.setGoalSnapshot(reconstructed);
-    deps.persistence.syncPersistedSnapshot(reconstructed);
-    if (!sameGoalState(previousGoal, reconstructed)) {
-      deps.persistence.emitGoalChanged(reconstructed);
-    }
-    syncHostOverflowUserResetFromSession(
-      deps.getRecoveryState(),
-      reconstructHostOverflowCapNeedsUserReset(branch),
-    );
-    applyGoalTransitionEffects(
-      reloadGoalRuntimeEffects(previousGoalId, reconstructed),
-      deps.transitionEffectHandlers,
-    );
+function applyGoalTransition(
+  deps: GoalStateControllerDeps,
+  request: GoalTransitionRequest,
+  ctx: StatusContext | null,
+): boolean {
+  const plan = planGoalTransition(currentGoal(deps), request);
+  applyGoalTransitionEffects(plan.beforePersist, deps.transitionEffectHandlers);
+  const persisted = persistGoalTransition(deps, plan);
+  if (ctx) {
     deps.refreshUi(ctx);
-  };
+  }
+  return persisted;
+}
 
-  const pauseForAbort = (ctx: ExtensionContext, reason = ABORTED_PAUSE_REASON): void => {
-    const goal = getGoal();
-    if (!goal || goal.status !== "active") {
-      return;
-    }
+function persistHostOverflowUserReset(deps: GoalStateControllerDeps, needsReset: boolean): void {
+  if (!applyHostOverflowUserResetPersistence(deps.getRecoveryState(), needsReset)) {
+    return;
+  }
+  deps.pi.appendEntry(CUSTOM_ENTRY_TYPE, hostOverflowCapResetEntry(needsReset));
+}
 
-    applyGoalTransition({ kind: "abort_pause", reason }, ctx);
-  };
+function beginOverflowRecovery(deps: GoalStateControllerDeps, ctx: StatusContext): void {
+  const hasActiveGoal = currentGoal(deps)?.status === "active";
+  let shouldPersist: boolean;
 
-  const pauseForRecovery = (ctx: ExtensionContext, recoveryReason: string): void => {
-    const goal = getGoal();
-    if (!goal || goal.status !== "active") {
-      return;
-    }
+  if (hasActiveGoal) {
+    applyGoalTransitionEffects([{ type: "clearContinuation" }], deps.transitionEffectHandlers);
+    const { persistHostOverflowCapReset } = beginHostOverflowRecovery(deps.getRecoveryState());
+    shouldPersist = persistHostOverflowCapReset;
+    deps.refreshUi(ctx);
+  } else {
+    shouldPersist = requireHostOverflowUserReset(deps.getRecoveryState());
+  }
 
-    applyGoalTransition({ kind: "recovery_pause", recoveryReason }, ctx);
-  };
+  if (shouldPersist) {
+    deps.pi.appendEntry(CUSTOM_ENTRY_TYPE, hostOverflowCapResetEntry(true));
+  }
+}
 
-  const resumePausedGoal = (ctx: StatusContext): void => {
-    const goal = getGoal();
-    if (!goal || goal.status !== "paused") {
-      return;
-    }
+function reloadFromSession(deps: GoalStateControllerDeps, ctx: SessionReloadContext): void {
+  const previousGoal = currentGoal(deps);
+  const previousGoalId = previousGoal?.goalId ?? null;
+  const branch = ctx.sessionManager.getBranch();
+  const reconstructed = reconstructGoal(branch).goal;
+  deps.persistence.setGoalSnapshot(reconstructed);
+  deps.persistence.syncPersistedSnapshot(reconstructed);
+  if (!sameGoalState(previousGoal, reconstructed)) {
+    deps.persistence.emitGoalChanged(reconstructed);
+  }
+  syncHostOverflowUserResetFromSession(
+    deps.getRecoveryState(),
+    reconstructHostOverflowCapNeedsUserReset(branch),
+  );
+  applyGoalTransitionEffects(
+    reloadGoalRuntimeEffects(previousGoalId, reconstructed),
+    deps.transitionEffectHandlers,
+  );
+  deps.refreshUi(ctx);
+}
 
-    applyGoalTransition({ kind: "resume_active" }, ctx);
-  };
+function transitionWhenStatus(
+  deps: GoalStateControllerDeps,
+  status: ThreadGoal["status"],
+  request: GoalTransitionRequest,
+  ctx: StatusContext,
+): void {
+  if (currentGoal(deps)?.status !== status) {
+    return;
+  }
+  applyGoalTransition(deps, request, ctx);
+}
 
-  const completeGoal = (source: GoalEntrySource, ctx: ExtensionContext): GoalResult => {
-    const goal = getGoal();
-    const result = updateGoalStatus(goal, "complete");
-    if (!result.ok || !result.goal) {
-      return result;
-    }
-    if (goal && goalsEquivalent(goal, result.goal)) {
-      return result;
-    }
-    applyGoalTransition({ kind: "set", nextGoal: result.goal, source }, ctx);
+function completeGoal(
+  deps: GoalStateControllerDeps,
+  source: GoalEntrySource,
+  ctx: ExtensionContext,
+): GoalResult {
+  const goal = currentGoal(deps);
+  const result = updateGoalStatus(goal, "complete");
+  if (!result.ok || !result.goal) {
     return result;
-  };
+  }
+  if (goal && goalsEquivalent(goal, result.goal)) {
+    return result;
+  }
+  applyGoalTransition(deps, { kind: "set", nextGoal: result.goal, source }, ctx);
+  return result;
+}
 
+export function createGoalStateController(deps: GoalStateControllerDeps) {
   const controller: GoalStateController = {
-    applyGoalTransition,
-    beginOverflowRecovery,
-    completeGoal,
+    applyGoalTransition: (request, ctx) => applyGoalTransition(deps, request, ctx),
+    beginOverflowRecovery: (ctx) => {
+      beginOverflowRecovery(deps, ctx);
+    },
+    completeGoal: (source, ctx) => completeGoal(deps, source, ctx),
     flushGoalPersistence: deps.persistence.flushGoalPersistence,
-    getGoal,
-    isCurrentActiveGoalId,
+    getGoal: () => currentGoal(deps),
+    isCurrentActiveGoalId: (goalId) => {
+      const goal = currentGoal(deps);
+      return goal?.goalId === goalId && goal.status === "active";
+    },
     maybeFlushRuntimePersistence: deps.persistence.maybeFlushRuntimePersistence,
-    pauseForAbort,
-    pauseForRecovery,
-    persistHostOverflowUserReset,
-    reloadFromSession,
-    resumePausedGoal,
+    pauseForAbort: (ctx, reason = ABORTED_PAUSE_REASON) => {
+      transitionWhenStatus(deps, "active", { kind: "abort_pause", reason }, ctx);
+    },
+    pauseForRecovery: (ctx, recoveryReason) => {
+      transitionWhenStatus(deps, "active", { kind: "recovery_pause", recoveryReason }, ctx);
+    },
+    persistHostOverflowUserReset: (needsReset) => {
+      persistHostOverflowUserReset(deps, needsReset);
+    },
+    reloadFromSession: (ctx) => {
+      reloadFromSession(deps, ctx);
+    },
+    resumePausedGoal: (ctx) => {
+      transitionWhenStatus(deps, "paused", { kind: "resume_active" }, ctx);
+    },
   };
 
   return controller;

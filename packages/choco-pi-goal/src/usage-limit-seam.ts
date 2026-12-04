@@ -1,6 +1,7 @@
 import { compile, obj, oneOf, opt, str, unknown, type Static } from "@earendil-works/pi-schema";
 
 import { finiteNum } from "@choco-pi/shared/value-guards";
+import { isRuntimeMap } from "@choco-pi/shared/runtime-values";
 
 export const USAGE_LIMIT_POLICY_SYMBOL = Symbol.for("choco-pi.usage-limit-policy");
 
@@ -31,22 +32,28 @@ const isUsageLimitClassification = compile(UsageLimitClassificationSchema).check
 
 const hasClassifyMember = compile(obj({ classify: unknown() }, { open: true })).check;
 
+function isClassifyCallback(
+  value: RuntimeSlot,
+): value is (input: { provider: string; modelId: string; errorMessage: string }) => RuntimeSlot {
+  return value instanceof Function;
+}
+
 export function classifyViaSeam(
   owner: string,
   input: UsageLimitClassifyInput,
 ): UsageLimitClassification | undefined {
   try {
-    const slot: RuntimeSlot = Object.getOwnPropertyDescriptor(
+    const slot: unknown = Object.getOwnPropertyDescriptor(
       globalThis,
       USAGE_LIMIT_POLICY_SYMBOL,
     )?.value;
-    if (!(slot instanceof Map)) return undefined;
+    if (!isRuntimeMap(slot)) return undefined;
     const policies: ReadonlyMap<RuntimeSlot, RuntimeSlot> = slot;
     const policy = policies.get(owner);
-    if (!hasClassifyMember(policy) || !(policy.classify instanceof Function)) {
+    if (!hasClassifyMember(policy) || !isClassifyCallback(policy.classify)) {
       return undefined;
     }
-    const classification: RuntimeSlot = policy.classify.call(policy, {
+    const classification = policy.classify({
       provider: input.provider,
       modelId: input.modelId,
       errorMessage: input.errorMessage,

@@ -1,3 +1,4 @@
+import "./helpers/hermetic-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import {
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type ExtensionAPI,
   type ExtensionFactory,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -50,9 +52,9 @@ function probe(name: string, exposure: "deferred" | "direct", executed: string[]
     description: `Inspect widget probe state (${name})`,
     parameters: hostParams(obj({}, { open: true })),
     exposure,
-    execute: async () => {
+    execute: () => {
       executed.push(name);
-      return { content: [{ type: "text", text: `${name} ran` }], details: {} };
+      return Promise.resolve({ content: [{ type: "text", text: `${name} ran` }], details: {} });
     },
   };
   if (exposure === "direct") tool.defaultActive = false;
@@ -63,72 +65,95 @@ interface ScopeSlot {
   isReachable?: (name: string) => boolean;
 }
 
-async function harness(): Promise<Harness> {
-  publishLeanSurface();
-  const root = await mkdtemp(join(tmpdir(), "choco-pi-child-scope-"));
-  const executed: string[] = [];
-  const bridgeResults: string[] = [];
-  const faux = createFauxCore({
-    provider: PROVIDER,
-    api: `${PROVIDER}-api`,
-    models: [{ id: "m" }],
+type FauxCore = ReturnType<typeof createFauxCore>;
+
+interface ScopeFixture {
+  root: string;
+  faux: FauxCore;
+  executed: string[];
+  bridgeResults: string[];
+  probes: Map<string, ToolDefinition>;
+  registerTool?: (tool: ToolDefinition) => void;
+}
+
+function registerFauxProvider(pi: ExtensionAPI, faux: FauxCore): void {
+  pi.registerProvider(PROVIDER, {
+    baseUrl: "http://127.0.0.1.invalid",
+    apiKey: "inert",
+    api: faux.api,
+    authHeader: false,
+    models: faux.models.map((model) => ({ ...model, name: model.id })),
+    streamSimple: faux.streamSimple,
   });
-  const probes = new Map<string, ToolDefinition>(
-    [
-      probe("mcp__allowed__probe", "deferred", executed),
-      probe("mcp__denied__probe", "deferred", executed),
-      probe("direct_denied_probe", "direct", executed),
-    ].map((tool) => [tool.name, tool]),
-  );
-  const slot: ScopeSlot = {};
-  let registerTool: ((tool: ToolDefinition) => void) | undefined;
+}
 
-  const tools: ExtensionFactory = (pi) => {
-    registerTool = (tool) => pi.registerTool(tool);
-    pi.registerProvider(PROVIDER, {
-      baseUrl: "http://127.0.0.1.invalid",
-      apiKey: "inert",
-      api: faux.api,
-      authHeader: false,
-      models: faux.models.map((model) => ({ ...model, name: model.id })),
-      streamSimple: faux.streamSimple,
-    });
-    for (const tool of probes.values()) pi.registerTool(tool);
-    pi.registerTool({
-      name: "bridge",
-      label: "bridge",
-      description: "Run a registered tool through the code-mode bridge adapter",
-      parameters: hostParams(obj({ name: str() }, { open: true })),
-      execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
-        const target = probes.get(params.name);
-        if (!target) throw new Error(`unknown ${params.name}`);
-        const nested = toNestedTool(target, "", {}, { dispatch: "session" });
-        try {
-          await nested.invoke(
-            {},
-            { cwd: root, toolCallId, extensionContext: ctx },
-            signal ?? new AbortController().signal,
-          );
-          bridgeResults.push(`${params.name}:ok`);
-        } catch (error) {
-          bridgeResults.push(`${params.name}:${error instanceof Error ? error.message : "error"}`);
-        }
-        return { content: [{ type: "text", text: "bridged" }], details: {} };
-      },
-    });
-    pi.registerTool({
-      name: "raw_bridge",
-      label: "raw_bridge",
-      description: "Run a tool through ctx.executeTool",
-      parameters: hostParams(obj({ name: str() }, { open: true })),
-      execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-        const outcome = await ctx.executeTool(params.name, {});
-        bridgeResults.push(`raw:${params.name}:${outcome.isError ? "blocked" : "ok"}`);
-        return { content: [{ type: "text", text: "raw" }], details: {} };
-      },
-    });
+function registerBridgeTools(pi: ExtensionAPI, fixture: ScopeFixture): void {
+  const { root, probes, bridgeResults } = fixture;
+  pi.registerTool({
+    name: "bridge",
+    label: "bridge",
+    description: "Run a registered tool through the code-mode bridge adapter",
+    parameters: hostParams(obj({ name: str() }, { open: true })),
+    execute: async (toolCallId, params, signal, _onUpdate, ctx) => {
+      const target = probes.get(params.name);
+      if (!target) throw new Error(`unknown ${params.name}`);
+      const nested = toNestedTool(target, "", {}, { dispatch: "session" });
+      try {
+        await nested.invoke(
+          {},
+          { cwd: root, toolCallId, extensionContext: ctx },
+          signal ?? new AbortController().signal,
+        );
+        bridgeResults.push(`${params.name}:ok`);
+      } catch (error) {
+        bridgeResults.push(`${params.name}:${error instanceof Error ? error.message : "error"}`);
+      }
+      return { content: [{ type: "text", text: "bridged" }], details: {} };
+    },
+  });
+  pi.registerTool({
+    name: "raw_bridge",
+    label: "raw_bridge",
+    description: "Run a tool through ctx.executeTool",
+    parameters: hostParams(obj({ name: str() }, { open: true })),
+    execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
+      const outcome = await ctx.executeTool(params.name, {});
+      bridgeResults.push(`raw:${params.name}:${outcome.isError ? "blocked" : "ok"}`);
+      return { content: [{ type: "text", text: "raw" }], details: {} };
+    },
+  });
+}
+
+function scopeProbeExtension(fixture: ScopeFixture): ExtensionFactory {
+  return (pi) => {
+    fixture.registerTool = (tool) => {
+      pi.registerTool(tool);
+    };
+    registerFauxProvider(pi, fixture.faux);
+    for (const tool of fixture.probes.values()) pi.registerTool(tool);
+    registerBridgeTools(pi, fixture);
   };
+}
 
+async function fauxModelRuntime(): Promise<ModelRuntime> {
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify(PROVIDER, () =>
+    Promise.resolve({
+      type: "api_key",
+      key: "inert",
+    }),
+  );
+  return ModelRuntime.create({
+    credentials,
+    modelsStore: new InMemoryModelsStore(),
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
+}
+
+async function scopedChildSession(fixture: ScopeFixture, slot: ScopeSlot) {
+  const { root } = fixture;
   const settingsManager = SettingsManager.inMemory({});
   const loader = new DefaultResourceLoader({
     cwd: root,
@@ -140,23 +165,12 @@ async function harness(): Promise<Harness> {
     noThemes: true,
     noContextFiles: true,
     extensionFactories: [
-      tools,
+      scopeProbeExtension(fixture),
       createChildToolSearchExtension((name) => slot.isReachable?.(name) === true),
     ],
   });
   await loader.reload();
-  const credentials = new InMemoryCredentialStore();
-  await credentials.modify(PROVIDER, async () => ({
-    type: "api_key",
-    key: "inert",
-  }));
-  const modelRuntime = await ModelRuntime.create({
-    credentials,
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+  const modelRuntime = await fauxModelRuntime();
   const { session } = await createAgentSession({
     cwd: root,
     agentDir: root,
@@ -169,7 +183,14 @@ async function harness(): Promise<Harness> {
   const model = modelRuntime.getModel(PROVIDER, "m");
   assert.ok(model, "faux model registered");
   await session.setModel(model);
+  return { session, loader };
+}
 
+function applyChildToolScope(
+  session: AgentSession,
+  loader: DefaultResourceLoader,
+  slot: ScopeSlot,
+): void {
   const isReachable = installExtensionToolScope(session, {
     loader,
     toolNames: ["read", "bridge", "raw_bridge", "late_probe"],
@@ -181,15 +202,39 @@ async function harness(): Promise<Harness> {
   });
   slot.isReachable = isReachable;
   restrictSessionToolScope(session.sessionManager, isReachable);
+}
+
+async function harness(): Promise<Harness> {
+  publishLeanSurface();
+  const root = await mkdtemp(join(tmpdir(), "choco-pi-child-scope-"));
+  const executed: string[] = [];
+  const faux = createFauxCore({
+    provider: PROVIDER,
+    api: `${PROVIDER}-api`,
+    models: [{ id: "m" }],
+  });
+  const probes = new Map<string, ToolDefinition>(
+    [
+      probe("mcp__allowed__probe", "deferred", executed),
+      probe("mcp__denied__probe", "deferred", executed),
+      probe("direct_denied_probe", "direct", executed),
+    ].map((tool) => [tool.name, tool]),
+  );
+  const fixture: ScopeFixture = { root, faux, executed, bridgeResults: [], probes };
+  const slot: ScopeSlot = {};
+  const { session, loader } = await scopedChildSession(fixture, slot);
+  applyChildToolScope(session, loader, slot);
 
   return {
     session,
     executed,
-    bridgeResults,
-    setResponses: (responses) => faux.setResponses(responses),
+    bridgeResults: fixture.bridgeResults,
+    setResponses: (responses) => {
+      faux.setResponses(responses);
+    },
     registerLate: (name) => {
-      assert.ok(registerTool, "the probe extension loaded");
-      registerTool(probe(name, "direct", executed));
+      assert.ok(fixture.registerTool, "the probe extension loaded");
+      fixture.registerTool(probe(name, "direct", executed));
     },
     close: async () => {
       session.dispose();
@@ -229,7 +274,7 @@ test("a tool-denied child reaches allowed deferred tools and never denied ones",
     const searchResult = h.session.messages.find(
       (message) => message.role === "toolResult" && message.toolName === "tool_search",
     );
-    assert.ok(searchResult && searchResult.role === "toolResult");
+    assert.ok(searchResult?.role === "toolResult");
     const searchText = searchResult.content
       .flatMap((item) => (item.type === "text" ? [item.text] : []))
       .join("\n");

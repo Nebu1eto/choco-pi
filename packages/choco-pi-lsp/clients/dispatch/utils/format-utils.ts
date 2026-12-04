@@ -1,4 +1,4 @@
-import type { Diagnostic, OutputSemantic } from "../types.ts";
+import type { Diagnostic } from "../types.ts";
 
 interface EmojiMap {
   [semantic: string]: string;
@@ -22,7 +22,7 @@ export function formatDiagnostic(d: Diagnostic): string {
 
 export function formatDiagnostics(
   diagnostics: Diagnostic[],
-  semantic: OutputSemantic | string,
+  semantic: string,
   maxDisplay = 10,
 ): string {
   if (diagnostics.length === 0) return "";

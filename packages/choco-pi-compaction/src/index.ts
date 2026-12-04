@@ -201,7 +201,7 @@ export default function registerCompaction(
     const guarded = guardBeforeLocalSummary({ modes, owner, announce: announceGuard }, event, ctx);
     if (guarded !== undefined) return guarded;
     const summarized = await summarize(event, ctx);
-    return summarized === undefined ? undefined : summarized;
+    return summarized ?? undefined;
   }
 }
 
@@ -215,9 +215,13 @@ function guardAnnouncer(pi: ExtensionAPI): OpaqueGuardAnnounce {
   };
   return (ctx, record, text) => {
     appendLaneRecord(
-      (customType, data) => pi.appendEntry(customType, data),
+      (customType, data) => {
+        pi.appendEntry(customType, data);
+      },
       { ...record, noticeAttempted: true },
-      (message) => show(ctx, message),
+      (message) => {
+        show(ctx, message);
+      },
     );
     show(ctx, text);
   };
@@ -230,13 +234,13 @@ function injectedBackgroundOptions(
   const background = options.background ?? { settingsPaths: () => [] };
   const anthropic =
     background.anthropic?.readMode === undefined
-      ? { ...background.anthropic, readMode: async () => "choco-pi" as const }
+      ? { ...background.anthropic, readMode: () => Promise.resolve("choco-pi" as const) }
       : background.anthropic;
   const xai =
     background.xai?.readMode === undefined
-      ? { ...background.xai, readMode: async () => "choco-pi" as const }
+      ? { ...background.xai, readMode: () => Promise.resolve("choco-pi" as const) }
       : background.xai;
   const readOpaqueHistoryMode =
-    background.readOpaqueHistoryMode ?? (async () => "preserve" as const);
+    background.readOpaqueHistoryMode ?? (() => Promise.resolve("preserve" as const));
   return { ...background, anthropic, xai, readOpaqueHistoryMode };
 }

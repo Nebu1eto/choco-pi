@@ -13,9 +13,20 @@ import {
   toScriptBrowserEnvelopeView,
   validateAgentBrowserScriptBrowserParams,
 } from "../input-modes/script.ts";
-import { hasRuntimeType, isRecord, type RuntimeRecord, type RuntimeValue } from "../parsing.ts";
+import {
+  hasRuntimeType,
+  isRecord,
+  isRuntimeArray,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "../parsing.ts";
 import { parseCommandInfo, redactSensitiveText } from "../runtime.ts";
-import type { AgentBrowserNextAction, ArtifactVerificationSummary } from "../results/contracts.ts";
+import type {
+  AgentBrowserNextAction,
+  ArtifactVerificationEntry,
+  ArtifactVerificationSummary,
+  SessionArtifactManifestEntry,
+} from "../results/contracts.ts";
 import { isSessionArtifactManifest } from "../results/artifact-manifest.ts";
 import { redactPresentationData } from "../results/presentation/diagnostics.ts";
 import {
@@ -23,7 +34,7 @@ import {
   parseAgentBrowserDiagnostic,
 } from "../results/presentation/errors.ts";
 import { classifyAgentBrowserDiagnostic } from "../results/categories.ts";
-import { truncateText } from "../results/text.ts";
+import { formatAsStringConversion, truncateText } from "../results/text.ts";
 import type { AgentBrowserToolResult } from "./browser-run/index.ts";
 
 const SCRIPT_SESSION_ENTRY_TYPE = "agent-browser-script-session";
@@ -33,41 +44,79 @@ type ScriptSessionCleanupState = "active" | "closed" | "failed";
 type ScriptPayload = AgentBrowserScriptBrowserEnvelope["data"];
 type ScriptResultValue = AgentBrowserToolResult["details"];
 
-function isFailureCategory(
-  value: RuntimeValue,
-): value is NonNullable<AgentBrowserScriptBrowserEnvelope["failureCategory"]> {
+function isWrapperNextAction<Value>(value: Value): value is Value & AgentBrowserNextAction {
   return (
-    value === "aborted" ||
-    value === "artifact-missing" ||
-    value === "cleanup-failed" ||
-    value === "confirmation-required" ||
-    value === "download-not-verified" ||
-    value === "missing-binary" ||
-    value === "parse-failure" ||
-    value === "policy-blocked" ||
-    value === "qa-failure" ||
-    value === "script-error" ||
-    value === "selector-not-found" ||
-    value === "selector-unsupported" ||
-    value === "stale-ref" ||
-    value === "tab-drift" ||
-    value === "tab-gone" ||
-    value === "timeout" ||
-    value === "upstream-error" ||
-    value === "validation-error"
+    isRecord(value) &&
+    hasRuntimeType(value.id, "string") &&
+    hasRuntimeType(value.reason, "string") &&
+    value.tool === "agent_browser"
   );
 }
 
-function isSuccessCategory(
-  value: RuntimeValue,
-): value is NonNullable<AgentBrowserScriptBrowserEnvelope["successCategory"]> {
+const ARTIFACT_VERIFICATION_KINDS = new Set([
+  "download",
+  "file",
+  "har",
+  "image",
+  "pdf",
+  "profile",
+  "spill",
+  "trace",
+  "video",
+]);
+const ARTIFACT_VERIFICATION_STATES = new Set(["missing", "pending", "unverified", "verified"]);
+
+function isArtifactVerificationEntry<Value>(
+  value: Value,
+): value is Value & ArtifactVerificationEntry {
   return (
-    value === "artifact-pending" ||
-    value === "artifact-saved" ||
-    value === "artifact-unverified" ||
-    value === "completed" ||
-    value === "inspection"
+    isRecord(value) &&
+    hasRuntimeType(value.path, "string") &&
+    hasRuntimeType(value.kind, "string") &&
+    ARTIFACT_VERIFICATION_KINDS.has(value.kind) &&
+    hasRuntimeType(value.state, "string") &&
+    ARTIFACT_VERIFICATION_STATES.has(value.state)
   );
+}
+
+type ScriptFailureCategory = NonNullable<AgentBrowserScriptBrowserEnvelope["failureCategory"]>;
+type ScriptSuccessCategory = NonNullable<AgentBrowserScriptBrowserEnvelope["successCategory"]>;
+
+const SCRIPT_FAILURE_CATEGORIES = new Set<RuntimeValue>([
+  "aborted",
+  "artifact-missing",
+  "cleanup-failed",
+  "confirmation-required",
+  "download-not-verified",
+  "missing-binary",
+  "parse-failure",
+  "policy-blocked",
+  "qa-failure",
+  "script-error",
+  "selector-not-found",
+  "selector-unsupported",
+  "stale-ref",
+  "tab-drift",
+  "tab-gone",
+  "timeout",
+  "upstream-error",
+  "validation-error",
+] satisfies ScriptFailureCategory[]);
+
+const SCRIPT_SUCCESS_CATEGORIES = new Set<RuntimeValue>([
+  "artifact-pending",
+  "artifact-saved",
+  "artifact-unverified",
+  "completed",
+  "inspection",
+] satisfies ScriptSuccessCategory[]);
+
+function isFailureCategory(value: RuntimeValue): value is ScriptFailureCategory {
+  return SCRIPT_FAILURE_CATEGORIES.has(value);
+}
+
+function isSuccessCategory(value: RuntimeValue): value is ScriptSuccessCategory {
+  return SCRIPT_SUCCESS_CATEGORIES.has(value);
 }
 
 interface NormalizedScriptNextActionParams {
@@ -136,52 +185,67 @@ export function appendScriptSessionLease(
   });
 }
 
-async function readVerifiedScriptSpill(
-  result: AgentBrowserToolResult,
-): Promise<ScriptPayload | undefined> {
-  const details = isRecord(result.details) ? result.details : undefined;
+type ScriptResultDetails = RuntimeRecord<RuntimeValue>;
+type ScriptFileHandle = Awaited<ReturnType<typeof open>>;
+function isRetainedScriptSpillEntry(entry: SessionArtifactManifestEntry, path: string): boolean {
+  return (
+    entry.kind === "spill" &&
+    (entry.path === path || entry.absolutePath === path) &&
+    (entry.storageScope === "persistent-session" || entry.storageScope === "process-temp") &&
+    (entry.retentionState === "live" || entry.retentionState === "ephemeral")
+  );
+}
+
+function getVerifiedScriptSpillPath(details: ScriptResultDetails | undefined): string | undefined {
   const path = hasRuntimeType(details?.fullOutputPath, "string")
     ? details.fullOutputPath
     : undefined;
-  const manifest = isSessionArtifactManifest(details?.artifactManifest)
-    ? details.artifactManifest
+  if (!path || !isSessionArtifactManifest(details?.artifactManifest)) return undefined;
+  return details.artifactManifest.entries.some((entry) => isRetainedScriptSpillEntry(entry, path))
+    ? path
     : undefined;
-  if (
-    !path ||
-    !manifest?.entries.some(
-      (entry) =>
-        entry.kind === "spill" &&
-        (entry.path === path || entry.absolutePath === path) &&
-        (entry.storageScope === "persistent-session" || entry.storageScope === "process-temp") &&
-        (entry.retentionState === "live" || entry.retentionState === "ephemeral"),
-    )
-  )
-    return undefined;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+}
+
+async function readFileHandleText(handle: ScriptFileHandle, size: number): Promise<string> {
+  const buffer = Buffer.alloc(size);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return buffer.subarray(0, offset).toString("utf8");
+}
+
+async function readBoundedScriptSpillText(path: string): Promise<string | undefined> {
+  let handle: ScriptFileHandle | undefined;
   try {
     handle = await open(path, "r");
     const stats = await handle.stat();
     if (!stats.isFile() || stats.size < 0 || stats.size > AGENT_BROWSER_SCRIPT_SPILL_MAX_BYTES)
       return undefined;
-    const buffer = Buffer.alloc(stats.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    const text = buffer.subarray(0, offset).toString("utf8");
-    try {
-      const payload: ScriptPayload = JSON.parse(text);
-      return payload;
-    } catch {
-      return undefined;
-    }
+    return await readFileHandleText(handle, stats.size);
   } catch {
     return undefined;
   } finally {
     await handle?.close().catch(() => undefined);
   }
+}
+
+function parseScriptPayload(text: string): ScriptPayload {
+  try {
+    const payload: ScriptPayload = JSON.parse(text);
+    return payload;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readVerifiedScriptSpill(result: AgentBrowserToolResult): Promise<ScriptPayload> {
+  const path = getVerifiedScriptSpillPath(isRecord(result.details) ? result.details : undefined);
+  if (!path) return undefined;
+  const text = await readBoundedScriptSpillText(path);
+  return text === undefined ? undefined : parseScriptPayload(text);
 }
 
 function getToolResultText(result: AgentBrowserToolResult): string {
@@ -207,18 +271,17 @@ function getScriptCompatibleNextActions(
   value: ScriptResultValue,
   sessionName: string | undefined,
 ): AgentBrowserNextAction[] | undefined {
-  if (!Array.isArray(value)) return undefined;
+  if (!isRuntimeArray(value)) return undefined;
   const actions = value.flatMap((action): AgentBrowserNextAction[] => {
-    if (!isRecord(action)) return [];
+    if (!isWrapperNextAction(action)) return [];
     if (!isRecord(action.params)) {
       if (!hasRuntimeType(action.artifactPath, "string")) return [];
-      // SAFETY: nextActions originates from wrapper result builders; artifact-only actions require no params transformation.
-      return [action as AgentBrowserNextAction];
+      return [action];
     }
     if (Object.keys(action.params).some((key) => key !== "args" && key !== "stdin")) return [];
     if (
-      !Array.isArray(action.params.args) ||
-      action.params.args.some((token: RuntimeValue) => !hasRuntimeType(token, "string"))
+      !isRuntimeArray(action.params.args) ||
+      !action.params.args.every((token): token is string => hasRuntimeType(token, "string"))
     )
       return [];
     if (action.params.stdin !== undefined && !hasRuntimeType(action.params.stdin, "string"))
@@ -228,8 +291,8 @@ function getScriptCompatibleNextActions(
     };
     if (hasRuntimeType(action.params.stdin, "string")) normalizedParams.stdin = action.params.stdin;
     if (!validateAgentBrowserScriptBrowserParams(normalizedParams).params) return [];
-    // SAFETY: wrapper-built next actions supply the metadata fields, and params was normalized through the script browser schema above.
-    return [{ ...action, params: normalizedParams } as AgentBrowserNextAction];
+    const wrapperAction: AgentBrowserNextAction = action;
+    return [{ ...wrapperAction, params: normalizedParams }];
   });
   return actions.length > 0 ? actions : undefined;
 }
@@ -273,6 +336,80 @@ function buildOversizedScriptBrowserEnvelope(): AgentBrowserScriptBrowserEnvelop
   };
 }
 
+type ScriptResultCategory = AgentBrowserScriptBrowserEnvelope["resultCategory"];
+type ScriptCommandInfo = ReturnType<typeof parseCommandInfo>;
+
+interface ScriptEnvelopeClassification {
+  diagnostic?: ReturnType<typeof parseAgentBrowserDiagnostic>;
+  failureCategory?: ScriptFailureCategory;
+  successCategory?: ScriptSuccessCategory;
+}
+
+function getScriptResultCategory(
+  result: AgentBrowserToolResult,
+  details: ScriptResultDetails | undefined,
+): ScriptResultCategory {
+  return details?.resultCategory === "failure" || result.isError === true ? "failure" : "success";
+}
+
+function buildScriptBrowserSummary(details: ScriptResultDetails | undefined, text: string): string {
+  const summary = hasRuntimeType(details?.summary, "string")
+    ? details.summary
+    : text.split("\n", 1)[0] || "Browser call completed.";
+  return truncateText(redactSensitiveText(summary), SCRIPT_BROWSER_SUMMARY_MAX_CHARS);
+}
+
+function getRedactedScriptNextActions(
+  commandInfo: ScriptCommandInfo,
+  details: ScriptResultDetails | undefined,
+  scriptSessionName: string | undefined,
+): AgentBrowserNextAction[] | undefined {
+  const compatibleNextActions = getScriptCompatibleNextActions(
+    details?.nextActions,
+    scriptSessionName,
+  );
+  return getScriptCompatibleNextActions(
+    redactPresentationData(commandInfo, compatibleNextActions),
+    undefined,
+  );
+}
+
+function classifyScriptEnvelope(
+  details: ScriptResultDetails | undefined,
+  resultCategory: ScriptResultCategory,
+): ScriptEnvelopeClassification {
+  if (resultCategory === "failure")
+    return {
+      diagnostic: parseAgentBrowserDiagnostic(details?.diagnostic),
+      failureCategory: isFailureCategory(details?.failureCategory)
+        ? details.failureCategory
+        : undefined,
+    };
+  return {
+    successCategory: isSuccessCategory(details?.successCategory)
+      ? details.successCategory
+      : undefined,
+  };
+}
+
+function buildScriptEnvelopeDetails(
+  commandInfo: ScriptCommandInfo,
+  details: ScriptResultDetails | undefined,
+  resultCategory: ScriptResultCategory,
+  classification: ScriptEnvelopeClassification,
+): NonNullable<AgentBrowserScriptBrowserEnvelope["details"]> {
+  const envelopeDetails = redactPresentationData(commandInfo, {
+    artifactVerification: details?.artifactVerification,
+    artifacts: details?.artifacts,
+    diagnostic: classification.diagnostic,
+    failureCategory: classification.failureCategory,
+    pageChangeSummary: details?.pageChangeSummary,
+    resultCategory,
+    successCategory: classification.successCategory,
+  });
+  return isRecord(envelopeDetails) ? envelopeDetails : { resultCategory };
+}
+
 export async function buildScriptBrowserEnvelope(
   result: AgentBrowserToolResult,
   args: string[],
@@ -281,67 +418,23 @@ export async function buildScriptBrowserEnvelope(
   const details = isRecord(result.details) ? result.details : undefined;
   const fullData = await readVerifiedScriptSpill(result);
   const commandInfo = parseCommandInfo(args);
-  const data = redactPresentationData(commandInfo, fullData ?? details?.data ?? null);
-  const resultCategory =
-    details?.resultCategory === "failure" || result.isError === true ? "failure" : "success";
+  const resultCategory = getScriptResultCategory(result, details);
   const text = truncateText(
     redactSensitiveText(getToolResultText(result)),
     SCRIPT_BROWSER_TEXT_MAX_CHARS,
   );
-  const summary = truncateText(
-    redactSensitiveText(
-      hasRuntimeType(details?.summary, "string")
-        ? details.summary
-        : text.split("\n", 1)[0] || "Browser call completed.",
-    ),
-    SCRIPT_BROWSER_SUMMARY_MAX_CHARS,
-  );
-  const compatibleNextActions = getScriptCompatibleNextActions(
-    details?.nextActions,
-    scriptSessionName,
-  );
-  const redactedNextActions = getScriptCompatibleNextActions(
-    redactPresentationData(commandInfo, compatibleNextActions),
-    undefined,
-  );
-  const failureCategory =
-    resultCategory === "failure" && isFailureCategory(details?.failureCategory)
-      ? details.failureCategory
-      : undefined;
-  const diagnostic =
-    resultCategory === "failure" ? parseAgentBrowserDiagnostic(details?.diagnostic) : undefined;
-  const successCategory =
-    resultCategory === "success" && isSuccessCategory(details?.successCategory)
-      ? details.successCategory
-      : undefined;
-  const envelopeDetails = redactPresentationData(commandInfo, {
-    artifactVerification: details?.artifactVerification,
-    artifacts: details?.artifacts,
-    diagnostic,
-    failureCategory,
-    pageChangeSummary: details?.pageChangeSummary,
-    resultCategory,
-    successCategory,
-  });
-  let boundedEnvelopeDetails: NonNullable<AgentBrowserScriptBrowserEnvelope["details"]> = {
-    resultCategory,
-  };
-  if (isRecord(envelopeDetails)) {
-    // SAFETY: redactPresentationData emits only JSON-compatible InputValue leaves for this bounded details object.
-    boundedEnvelopeDetails = envelopeDetails as NonNullable<
-      AgentBrowserScriptBrowserEnvelope["details"]
-    >;
-  }
+  const summary = buildScriptBrowserSummary(details, text);
+  const classification = classifyScriptEnvelope(details, resultCategory);
   const envelope: AgentBrowserScriptBrowserEnvelope = {
-    data,
-    details: boundedEnvelopeDetails,
-    diagnostic,
+    data: redactPresentationData(commandInfo, fullData ?? details?.data ?? null),
+    details: buildScriptEnvelopeDetails(commandInfo, details, resultCategory, classification),
+    diagnostic: classification.diagnostic,
     error: resultCategory === "failure" ? summary : undefined,
-    failureCategory,
-    nextActions: redactedNextActions,
+    failureCategory: classification.failureCategory,
+    nextActions: getRedactedScriptNextActions(commandInfo, details, scriptSessionName),
     ok: resultCategory === "success",
     resultCategory,
-    successCategory,
+    successCategory: classification.successCategory,
     summary,
     text,
   };
@@ -353,11 +446,11 @@ function collectUniqueArtifacts(
 ): RuntimeRecord<RuntimeValue>[] | undefined {
   const records = results.flatMap((result) => {
     const details = isRecord(result.details) ? result.details : undefined;
-    return Array.isArray(details?.artifacts) ? details.artifacts.filter(isRecord) : [];
+    return isRuntimeArray(details?.artifacts) ? details.artifacts.filter(isRecord) : [];
   });
   const unique = new Map(
     records.map((record) => [
-      String(record.absolutePath ?? record.path ?? JSON.stringify(record)),
+      formatAsStringConversion(record.absolutePath ?? record.path ?? JSON.stringify(record)),
       record,
     ]),
   );
@@ -372,21 +465,17 @@ function collectScriptArtifactVerification(
     const verification = isRecord(details?.artifactVerification)
       ? details.artifactVerification
       : undefined;
-    return Array.isArray(verification?.artifacts) ? verification.artifacts.filter(isRecord) : [];
+    return isRuntimeArray(verification?.artifacts)
+      ? verification.artifacts.filter(isArtifactVerificationEntry)
+      : [];
   });
   const unique = [
-    ...new Map(
-      entries.map((entry) => [
-        String(entry.absolutePath ?? entry.path ?? JSON.stringify(entry)),
-        entry,
-      ]),
-    ).values(),
+    ...new Map(entries.map((entry) => [entry.absolutePath ?? entry.path, entry])).values(),
   ];
   if (unique.length === 0) return undefined;
   const count = (state: string) => unique.filter((entry) => entry.state === state).length;
   return {
-    // SAFETY: artifactVerification is emitted by the wrapper's ArtifactVerificationSummary owner; deduplication preserves each entry unchanged.
-    artifacts: unique as ArtifactVerificationSummary["artifacts"],
+    artifacts: unique,
     missingCount: count("missing"),
     pendingCount: count("pending"),
     unverifiedCount: count("unverified"),
@@ -419,121 +508,203 @@ function buildScriptCloseNextAction(sessionName: string): AgentBrowserNextAction
   };
 }
 
-export function buildScriptToolResult(options: {
+interface ScriptToolResultOptions {
   cleanupError?: string;
   innerResults: AgentBrowserToolResult[];
   run: AgentBrowserScriptRunResult;
   sessionName?: string;
-}): AgentBrowserToolResult {
-  let data: AgentBrowserScriptRunResult["data"];
-  let serializedData: string | undefined;
-  let outputError: string | undefined;
+}
+
+interface RenderedScriptOutput {
+  data: AgentBrowserScriptRunResult["data"];
+  outputError?: string;
+  serializedData?: string;
+}
+
+type ScriptStep = AgentBrowserScriptRunResult["steps"][number];
+
+interface ScriptOutcomeFacts {
+  failedCallCount: number;
+  outputError?: string;
+  rejectedFailureCategory?: ScriptStep["failureCategory"];
+}
+
+const UNRENDERABLE_SCRIPT_OUTPUT: RenderedScriptOutput = {
+  data: undefined,
+  outputError: "Final script output could not be safely rendered as bounded JSON.",
+  serializedData: undefined,
+};
+
+function renderScriptOutput(runData: AgentBrowserScriptRunResult["data"]): RenderedScriptOutput {
   try {
-    data = redactPresentationData({ command: "script" }, options.run.data);
-    serializedData = data === undefined ? undefined : JSON.stringify(data);
-    if (data !== undefined && serializedData === undefined)
-      throw new TypeError("Script output is not JSON-serializable.");
+    const data = redactPresentationData({ command: "script" }, runData);
+    if (data === undefined) return { data, serializedData: undefined };
+    const serializedData: string | undefined = JSON.stringify(data);
     if (
-      serializedData !== undefined &&
+      serializedData === undefined ||
       Buffer.byteLength(serializedData, "utf8") > AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES
-    ) {
-      throw new RangeError(
-        `Redacted script output exceeds ${AGENT_BROWSER_SCRIPT_FINAL_OUTPUT_MAX_BYTES} bytes.`,
-      );
-    }
+    )
+      return UNRENDERABLE_SCRIPT_OUTPUT;
+    return { data, serializedData };
   } catch {
-    data = undefined;
-    serializedData = undefined;
-    outputError = "Final script output could not be safely rendered as bounded JSON.";
+    return UNRENDERABLE_SCRIPT_OUTPUT;
   }
-  const steps = options.run.steps.map((step) => ({
-    ...step,
-    summary: redactSensitiveText(step.summary),
-  }));
-  const rejectedFailureCategory =
-    steps.find((step) => step.failureCategory === "policy-blocked")?.failureCategory ??
-    (options.run.rejectedCallCount > 0 ? "validation-error" : undefined);
-  const failureCategory = options.cleanupError
-    ? "cleanup-failed"
-    : outputError
-      ? "validation-error"
-      : (options.run.failureCategory ?? rejectedFailureCategory);
-  const failed = failureCategory !== undefined || !options.run.ok;
-  const diagnostic = failed
-    ? classifyAgentBrowserDiagnostic({
-        command: "script",
-        errorText: options.cleanupError ?? outputError ?? options.run.error,
-        failureCategory: failureCategory ?? "script-error",
-        timedOut: options.run.timedOut,
-      })
-    : undefined;
-  const failedStepCount = steps.filter((step) => !step.ok).length;
-  const failedCallCount = Math.max(0, failedStepCount - options.run.rejectedCallCount);
-  const successfulCallCount = steps.filter((step) => step.ok).length;
-  const cleanupSuffix =
-    options.sessionName && !options.cleanupError ? " Isolated script session closed." : "";
-  const summary = `${
-    options.cleanupError
-      ? `Script completed, but isolated session cleanup failed: ${redactSensitiveText(options.cleanupError)}`
-      : outputError
-        ? `Script failed: ${outputError}`
-        : options.run.ok
-          ? rejectedFailureCategory
-            ? `Script failed: ${options.run.rejectedCallCount} browser call${options.run.rejectedCallCount === 1 ? " was" : "s were"} rejected before dispatch.`
-            : failedCallCount > 0
-              ? `Script completed (${options.run.callCount} browser call${options.run.callCount === 1 ? "" : "s"}; ${failedCallCount} returned failure for script handling).`
-              : `Script completed (${options.run.callCount} browser call${options.run.callCount === 1 ? "" : "s"}).`
-          : `Script failed: ${redactSensitiveText(options.run.error ?? "sandbox execution failed")}`
-  }${cleanupSuffix}`;
+}
+
+function getRejectedScriptFailureCategory(
+  run: AgentBrowserScriptRunResult,
+  steps: ScriptStep[],
+): ScriptStep["failureCategory"] {
+  const policyBlockedStep = steps.find((step) => step.failureCategory === "policy-blocked");
+  if (policyBlockedStep) return policyBlockedStep.failureCategory;
+  return run.rejectedCallCount > 0 ? "validation-error" : undefined;
+}
+
+function resolveScriptFailureCategory(
+  options: ScriptToolResultOptions,
+  outputError: string | undefined,
+  rejectedFailureCategory: ScriptStep["failureCategory"],
+) {
+  if (options.cleanupError) return "cleanup-failed";
+  if (outputError) return "validation-error";
+  return options.run.failureCategory ?? rejectedFailureCategory;
+}
+
+function buildScriptDiagnostic(
+  options: ScriptToolResultOptions,
+  outputError: string | undefined,
+  failureCategory: ReturnType<typeof resolveScriptFailureCategory>,
+) {
+  return classifyAgentBrowserDiagnostic({
+    command: "script",
+    errorText: options.cleanupError ?? outputError ?? options.run.error,
+    failureCategory: failureCategory ?? "script-error",
+    timedOut: options.run.timedOut,
+  });
+}
+
+function countBrowserCalls(count: number): string {
+  return `${count} browser call${count === 1 ? "" : "s"}`;
+}
+
+function describeScriptOutcome(
+  options: ScriptToolResultOptions,
+  facts: ScriptOutcomeFacts,
+): string {
+  const { cleanupError, run } = options;
+  if (cleanupError)
+    return `Script completed, but isolated session cleanup failed: ${redactSensitiveText(cleanupError)}`;
+  if (facts.outputError) return `Script failed: ${facts.outputError}`;
+  if (!run.ok)
+    return `Script failed: ${redactSensitiveText(run.error ?? "sandbox execution failed")}`;
+  if (facts.rejectedFailureCategory)
+    return `Script failed: ${countBrowserCalls(run.rejectedCallCount)} ${run.rejectedCallCount === 1 ? "was" : "were"} rejected before dispatch.`;
+  if (facts.failedCallCount > 0)
+    return `Script completed (${countBrowserCalls(run.callCount)}; ${facts.failedCallCount} returned failure for script handling).`;
+  return `Script completed (${countBrowserCalls(run.callCount)}).`;
+}
+
+function describeScriptSessionCleanup(options: ScriptToolResultOptions): string {
+  return options.sessionName && !options.cleanupError ? " Isolated script session closed." : "";
+}
+
+function getCleanupRetrySessionName(options: ScriptToolResultOptions): string | undefined {
+  if (!options.cleanupError || !options.sessionName) return undefined;
+  return options.sessionName;
+}
+
+function buildScriptResultText(
+  summary: string,
+  serializedData: string | undefined,
+  diagnostic: ReturnType<typeof buildScriptDiagnostic> | undefined,
+  cleanupRetrySessionName: string | undefined,
+): string {
   const dataText = serializedData === undefined ? "" : `\n\n${serializedData}`;
   const diagnosticText = diagnostic ? `\n\n${formatAgentBrowserDiagnosticText(diagnostic)}` : "";
-  const cleanupActionText =
-    options.cleanupError && options.sessionName
-      ? `\n\nNext action: ${JSON.stringify({ args: createAgentBrowserScriptCloseArgs(options.sessionName) })}`
-      : "";
-  const artifactManifest = getLatestScriptResultDetail(options.innerResults, "artifactManifest");
-  const artifactRetentionSummary = getLatestScriptResultDetail(
-    options.innerResults,
-    "artifactRetentionSummary",
-  );
-  const artifacts = collectUniqueArtifacts(options.innerResults);
-  const artifactVerification = collectScriptArtifactVerification(options.innerResults);
-  const nextActions =
-    options.cleanupError && options.sessionName
-      ? [buildScriptCloseNextAction(options.sessionName)]
-      : undefined;
-  let scriptSession: ScriptSessionDetails | undefined;
-  if (options.sessionName) {
-    scriptSession = {
-      cleanup: options.cleanupError ? "failed" : "closed",
-      closeCommandArgs: createAgentBrowserScriptCloseArgs(options.sessionName),
-      launchAttempted: true,
-      sessionName: options.sessionName,
-    };
-    if (options.cleanupError) scriptSession.error = redactSensitiveText(options.cleanupError);
-  }
+  const cleanupActionText = cleanupRetrySessionName
+    ? `\n\nNext action: ${JSON.stringify({ args: createAgentBrowserScriptCloseArgs(cleanupRetrySessionName) })}`
+    : "";
+  return `${summary}${dataText}${diagnosticText}${cleanupActionText}`;
+}
+
+function buildScriptSessionDetails(
+  options: ScriptToolResultOptions,
+): ScriptSessionDetails | undefined {
+  const { cleanupError, sessionName } = options;
+  if (!sessionName) return undefined;
+  const scriptSession: ScriptSessionDetails = {
+    cleanup: cleanupError ? "failed" : "closed",
+    closeCommandArgs: createAgentBrowserScriptCloseArgs(sessionName),
+    launchAttempted: true,
+    sessionName,
+  };
+  if (cleanupError) scriptSession.error = redactSensitiveText(cleanupError);
+  return scriptSession;
+}
+
+function buildScriptRunDetails(run: AgentBrowserScriptRunResult, steps: ScriptStep[]) {
+  const failedStepCount = steps.filter((step) => !step.ok).length;
   return {
-    content: [{ type: "text", text: `${summary}${dataText}${diagnosticText}${cleanupActionText}` }],
+    aborted: run.aborted,
+    callCount: run.callCount,
+    emitCount: run.emitCount,
+    failedCallCount: Math.max(0, failedStepCount - run.rejectedCallCount),
+    preDispatchRejectedCallCount: run.rejectedCallCount,
+    successfulCallCount: steps.filter((step) => step.ok).length,
+    timedOut: run.timedOut,
+  };
+}
+
+export function buildScriptToolResult(options: ScriptToolResultOptions): AgentBrowserToolResult {
+  const { innerResults, run } = options;
+  const output = renderScriptOutput(run.data);
+  const steps = run.steps.map((step) => ({ ...step, summary: redactSensitiveText(step.summary) }));
+  const rejectedFailureCategory = getRejectedScriptFailureCategory(run, steps);
+  const failureCategory = resolveScriptFailureCategory(
+    options,
+    output.outputError,
+    rejectedFailureCategory,
+  );
+  const failed = failureCategory !== undefined || !run.ok;
+  const diagnostic = failed
+    ? buildScriptDiagnostic(options, output.outputError, failureCategory)
+    : undefined;
+  const scriptRun = buildScriptRunDetails(run, steps);
+  const summary = `${describeScriptOutcome(options, {
+    failedCallCount: scriptRun.failedCallCount,
+    outputError: output.outputError,
+    rejectedFailureCategory,
+  })}${describeScriptSessionCleanup(options)}`;
+  const cleanupRetrySessionName = getCleanupRetrySessionName(options);
+  return {
+    content: [
+      {
+        type: "text",
+        text: buildScriptResultText(
+          summary,
+          output.serializedData,
+          diagnostic,
+          cleanupRetrySessionName,
+        ),
+      },
+    ],
     details: {
-      artifactManifest,
-      artifactRetentionSummary,
-      artifacts,
-      artifactVerification,
-      data,
+      artifactManifest: getLatestScriptResultDetail(innerResults, "artifactManifest"),
+      artifactRetentionSummary: getLatestScriptResultDetail(
+        innerResults,
+        "artifactRetentionSummary",
+      ),
+      artifacts: collectUniqueArtifacts(innerResults),
+      artifactVerification: collectScriptArtifactVerification(innerResults),
+      data: output.data,
       diagnostic,
       failureCategory,
-      nextActions,
+      nextActions: cleanupRetrySessionName
+        ? [buildScriptCloseNextAction(cleanupRetrySessionName)]
+        : undefined,
       resultCategory: failed ? "failure" : "success",
-      scriptRun: {
-        aborted: options.run.aborted,
-        callCount: options.run.callCount,
-        emitCount: options.run.emitCount,
-        failedCallCount,
-        preDispatchRejectedCallCount: options.run.rejectedCallCount,
-        successfulCallCount,
-        timedOut: options.run.timedOut,
-      },
-      scriptSession,
+      scriptRun,
+      scriptSession: buildScriptSessionDetails(options),
       scriptSteps: steps,
       successCategory: failed ? undefined : "completed",
       summary,

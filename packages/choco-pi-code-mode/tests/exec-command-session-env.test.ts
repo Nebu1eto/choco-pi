@@ -11,7 +11,7 @@ import { createLazyExecSessionManager } from "../src/tools/exec/lazy-session-man
 import { createToolContextFixture } from "./tool-context-fixture.ts";
 
 test("exec_command exports the executing session's PI_SESSION_ID per call", async () => {
-  const inheritedBefore = process.env["PI_SESSION_ID"];
+  const inheritedBefore = process.env.PI_SESSION_ID;
   const sessions = createLazyExecSessionManager({
     env: { ...process.env, PI_SESSION_ID: "stale-construction" },
   });
@@ -39,7 +39,7 @@ test("exec_command exports the executing session's PI_SESSION_ID per call", asyn
     const childOutput = await run(child);
     assert.ok(childOutput.includes(child.getSessionId()));
     assert.doesNotMatch(childOutput, /stale-/);
-    assert.equal(process.env["PI_SESSION_ID"], inheritedBefore);
+    assert.equal(process.env.PI_SESSION_ID, inheritedBefore);
   } finally {
     await sessions.shutdown();
   }
@@ -50,7 +50,7 @@ test("exec_command accepts descriptions over 60 characters and still rejects emp
   const longDescription =
     "Inspect workspace policy checks and verify every changed package compiles cleanly";
   assert.ok(longDescription.length > 60);
-  const validated = validateToolArguments(
+  const validated: unknown = validateToolArguments(
     { name: tool.name, description: tool.description, parameters: tool.parameters },
     {
       type: "toolCall",

@@ -84,33 +84,33 @@ const OUTCOMES: ReadonlySet<unknown> = new Set<DaybreakOutcome>([
 function isDaybreakState<Value>(value: Value): value is Value & DaybreakState {
   return (
     isJsonObject(value) &&
-    isString(value["sessionId"]) &&
-    (isBoolean(value["requested"]) || value["requested"] === "auto") &&
-    SOURCES.has(value["source"]) &&
-    isRevision(value["revision"]) &&
-    isRevision(value["generation"]) &&
-    OUTCOMES.has(value["outcome"])
+    isString(value.sessionId) &&
+    (isBoolean(value.requested) || value.requested === "auto") &&
+    SOURCES.has(value.source) &&
+    isRevision(value.revision) &&
+    isRevision(value.generation) &&
+    OUTCOMES.has(value.outcome)
   );
 }
 
 function isDaybreakBridge<Value>(value: Value): value is Value & DaybreakBridge {
   return (
     isJsonObject(value) &&
-    value["version"] === 1 &&
-    isFunction(value["register"]) &&
-    isFunction(value["get"]) &&
-    isFunction(value["createExtension"])
+    value.version === 1 &&
+    isFunction(value.register) &&
+    isFunction(value.get) &&
+    isFunction(value.createExtension)
   );
 }
 
 function isDaybreakController<Value>(value: Value): value is Value & DaybreakController {
   return (
     isJsonObject(value) &&
-    isFunction(value["getState"]) &&
-    isFunction(value["subscribe"]) &&
-    isFunction(value["set"]) &&
-    isFunction(value["report"]) &&
-    isFunction(value["dispose"])
+    isFunction(value.getState) &&
+    isFunction(value.subscribe) &&
+    isFunction(value.set) &&
+    isFunction(value.report) &&
+    isFunction(value.dispose)
   );
 }
 
@@ -264,6 +264,48 @@ function publish(owner: DecisionOwner, decision: CodexDaybreakDecision): CodexDa
   return decision;
 }
 
+type TicketCredentials = NonNullable<TicketRecord["credentials"]>;
+type DaybreakAccount = NonNullable<ReturnType<typeof daybreakAccount>>;
+type ModelSupport = Awaited<ReturnType<typeof lookupCodexDaybreakModelSupport>>;
+type DaybreakEntitlement = Awaited<
+  ReturnType<typeof lookupCodexDaybreakEntitlement>
+>["entitlement"];
+
+function unsupportedAvailabilityOutcome(availability: ModelSupport): DaybreakOutcome {
+  return availability === "unsupported" ? "model-not-supported" : "lookup-failed";
+}
+
+function ticketStillCurrent(
+  record: TicketRecord,
+  owner: DecisionOwner,
+  decision: CodexDaybreakDecision,
+): boolean {
+  return record.isCurrent?.() !== false && ownerCurrent(owner.controller, decision);
+}
+
+function programCandidates(entitlement: DaybreakEntitlement): readonly DaybreakTargetProgram[] {
+  return entitlement === "red" ? ["daybreak_red", "daybreak_blue"] : ["daybreak_blue"];
+}
+
+async function firstSupportedProgram(
+  account: DaybreakAccount,
+  credentials: TicketCredentials,
+  modelId: string,
+  candidates: readonly DaybreakTargetProgram[],
+): Promise<DaybreakTargetProgram | undefined> {
+  for (const candidate of candidates) {
+    const support = await lookupCodexDaybreakModelSupport(account, credentials, modelId, candidate);
+    if (support === "supported") return candidate;
+  }
+  return undefined;
+}
+
+function programOutcome(program: DaybreakTargetProgram | undefined): DaybreakOutcome {
+  if (program === "daybreak_red") return "red";
+  if (program === "daybreak_blue") return "blue";
+  return "model-not-supported";
+}
+
 async function resolveTicket(record: TicketRecord): Promise<CodexDaybreakDecision> {
   const { state, sessionId, credentials } = record;
   const account =
@@ -281,36 +323,22 @@ async function resolveTicket(record: TicketRecord): Promise<CodexDaybreakDecisio
   if (availability !== "supported")
     return publish(
       owner,
-      decisionFrom(
-        sessionId,
-        state,
-        availability === "unsupported" ? "model-not-supported" : "lookup-failed",
-      ),
+      decisionFrom(sessionId, state, unsupportedAvailabilityOutcome(availability)),
     );
   const checked = decisionFrom(sessionId, state, "off");
-  if (record.isCurrent?.() === false || !ownerCurrent(owner.controller, checked))
-    return publish(owner, checked);
+  if (!ticketStillCurrent(record, owner, checked)) return publish(owner, checked);
   const result = await lookupCodexDaybreakEntitlement(account, credentials, record.turnedOn);
   if (result.entitlement === "security-key-required")
     return publish(owner, decisionFrom(sessionId, state, "security-key-required"));
-  const preferred: DaybreakTargetProgram =
-    result.entitlement === "red" ? "daybreak_red" : "daybreak_blue";
   const current = decisionFrom(sessionId, state, "off");
-  if (record.isCurrent?.() === false || !ownerCurrent(owner.controller, current))
-    return publish(owner, current);
-  let program: DaybreakTargetProgram | undefined;
-  const candidates: readonly DaybreakTargetProgram[] =
-    preferred === "daybreak_red" ? ["daybreak_red", "daybreak_blue"] : ["daybreak_blue"];
-  for (const candidate of candidates) {
-    const support = await lookupCodexDaybreakModelSupport(account, credentials, modelId, candidate);
-    if (support !== "supported") continue;
-    program = candidate;
-    break;
-  }
-  let outcome: DaybreakOutcome = "model-not-supported";
-  if (program === "daybreak_red") outcome = "red";
-  else if (program === "daybreak_blue") outcome = "blue";
-  return publish(owner, decisionFrom(sessionId, state, outcome));
+  if (!ticketStillCurrent(record, owner, current)) return publish(owner, current);
+  const program = await firstSupportedProgram(
+    account,
+    credentials,
+    modelId,
+    programCandidates(result.entitlement),
+  );
+  return publish(owner, decisionFrom(sessionId, state, programOutcome(program)));
 }
 
 export function resolveCodexDaybreakTicket(

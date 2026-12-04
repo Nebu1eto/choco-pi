@@ -67,25 +67,16 @@ export function registerCodexUi(
   };
   const refreshUsageStatus = async (ctx: ExtensionContext) => {
     const generation = ++usageGeneration;
-    if (
-      !ctx.hasUI ||
-      runtime.state.config.voiceFeaturesOnly ||
-      !runtime.state.config.ui.statusLine
-    ) {
+    const usageStatusHidden = (): boolean =>
+      !ctx.hasUI || runtime.state.config.voiceFeaturesOnly || !runtime.state.config.ui.statusLine;
+    if (usageStatusHidden()) {
       runtime.state.weeklyUsageLeft = undefined;
       return;
     }
     if (!isAdapterRuntime(resolveCodexRuntimePlanForState(ctx, runtime.state))) return;
     const weeklyUsageLeft = await fetchCodexWeeklyUsageLeft(ctx);
     const plan = resolveCodexRuntimePlanForState(ctx, runtime.state);
-    if (
-      generation !== usageGeneration ||
-      !ctx.hasUI ||
-      runtime.state.config.voiceFeaturesOnly ||
-      !runtime.state.config.ui.statusLine ||
-      !isAdapterRuntime(plan)
-    )
-      return;
+    if (generation !== usageGeneration || usageStatusHidden() || !isAdapterRuntime(plan)) return;
     runtime.state.weeklyUsageLeft = weeklyUsageLeft;
     renderCodexStatus(ctx, runtime.state, plan);
   };

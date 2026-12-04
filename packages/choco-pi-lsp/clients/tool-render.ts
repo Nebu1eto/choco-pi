@@ -46,13 +46,13 @@ function captureComponentText(component: Component): string {
   }
 }
 
-export function wrapToolForCompactLine<T extends ToolDefinition<any, any, any>>(tool: T): T {
+export function wrapToolForCompactLine<T extends ToolDefinition<any, any>>(tool: T): T {
   const originalRenderResult = tool.renderResult;
   if (!originalRenderResult) return tool;
   const originalRenderCall = tool.renderCall;
 
-  const renderCall: ToolDefinition<any, any, any>["renderCall"] = (args, theme, context) => {
-    if (!context.expanded && context.isPartial === false) {
+  const renderCall: ToolDefinition<any, any>["renderCall"] = (args, theme, context) => {
+    if (!context.expanded && !context.isPartial) {
       return EMPTY_COMPONENT;
     }
     if (originalRenderCall) return originalRenderCall(args, theme, context);
@@ -63,7 +63,7 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any, any>>(
     };
   };
 
-  const renderResult: ToolDefinition<any, any, any>["renderResult"] = (
+  const renderResult: ToolDefinition<any, any>["renderResult"] = (
     result,
     options,
     theme,
@@ -95,7 +95,7 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any, any>>(
     // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
     const contextIsError = (context as { isError?: boolean } | undefined)?.isError;
     const isError = contextIsError ?? resultLike.isError === true;
-    const line = buildCompactToolLine(summaryText, isError === true, theme);
+    const line = buildCompactToolLine(summaryText, isError, theme);
     return {
       render: (width: number) => fitLines([line], width),
       invalidate: () => {},
@@ -105,7 +105,7 @@ export function wrapToolForCompactLine<T extends ToolDefinition<any, any, any>>(
   return { ...tool, renderCall, renderResult };
 }
 
-export function wrapToolsForCompactLine<T extends ToolDefinition<any, any, any>>(
+export function wrapToolsForCompactLine<T extends ToolDefinition<any, any>>(
   tools: readonly T[],
 ): T[] {
   return tools.map((tool) => wrapToolForCompactLine(tool));

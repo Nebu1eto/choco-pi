@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
-import { compile, obj, oneOf } from "@earendil-works/pi-schema";
+import { bool, compile, lit, map, obj, oneOf, opt, str, unknown } from "@earendil-works/pi-schema";
+import { type JsonData, jsonObjectOf, parseJsonValue } from "@choco-pi/shared/json";
 import type {
   CommandHook,
   HookHandler,
@@ -13,12 +14,7 @@ import type {
   ModelHook,
   MergedHookResult,
 } from "./types.ts";
-import {
-  isBooleanValue,
-  isStringValue,
-  parseRuntimeRecord,
-  type RuntimeValue,
-} from "./validation.ts";
+import { isStringValue } from "./validation.ts";
 
 export interface ParsedHookOutput {
   output?: HookOutput;
@@ -215,7 +211,9 @@ function spawnCommand(
       stderr ||= error.message;
       settle(1);
     });
-    child.on("close", (code) => settle(code ?? 1));
+    child.on("close", (code) => {
+      settle(code ?? 1);
+    });
     child.stdin.write(payload, onStdinError);
     child.stdin.end();
   });
@@ -260,10 +258,9 @@ const OUTPUT_FIELDS = new Set([
   "hookSpecificOutput",
 ]);
 
-function parseJson(text: string): { value: RuntimeValue } | undefined {
+function parseJson(text: string): JsonData | undefined {
   try {
-    const value: RuntimeValue = JSON.parse(text);
-    return { value };
+    return parseJsonValue(text);
   } catch {
     return undefined;
   }
@@ -273,14 +270,14 @@ function unparsedOutput(trimmed: string, stdout: string): ParsedHookOutput {
   const lines = trimmed.split(/\r?\n/).filter((line) => line.trim());
   const failure = { validationError: "hook output is not valid JSON" };
   if (lines.length < 2) return failure;
-  const values: RuntimeValue[] = [];
+  const values: JsonData[] = [];
   for (const line of lines) {
     const parsed = parseJson(line);
-    if (!parsed) return failure;
-    values.push(parsed.value);
+    if (parsed === undefined) return failure;
+    values.push(parsed);
   }
   const setsField = values.some((value) => {
-    const record = parseRuntimeRecord(value);
+    const record = jsonObjectOf(value);
     return record !== undefined && Object.keys(record).some((key) => OUTPUT_FIELDS.has(key));
   });
   return setsField
@@ -288,35 +285,49 @@ function unparsedOutput(trimmed: string, stdout: string): ParsedHookOutput {
     : { plainText: stdout };
 }
 
+const hookOutputValidator = compile(
+  obj(
+    {
+      continue: opt(bool()),
+      suppressOutput: opt(bool()),
+      stopReason: opt(str()),
+      systemMessage: opt(str()),
+      terminalSequence: opt(str()),
+      reason: opt(str()),
+      decision: opt(lit("block")),
+      hookSpecificOutput: opt(map(unknown())),
+    },
+    { open: true },
+  ),
+);
+
+const NOT_AN_OBJECT = "hook output must be a JSON object";
+
+const HOOK_OUTPUT_FIELD_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ["continue", "continue must be boolean"],
+  ["suppressOutput", "suppressOutput must be boolean"],
+  ["stopReason", "stopReason must be string"],
+  ["systemMessage", "systemMessage must be string"],
+  ["terminalSequence", "terminalSequence must be string"],
+  ["reason", "reason must be string"],
+  ["decision", 'decision must be "block"'],
+  ["hookSpecificOutput", "hookSpecificOutput must be an object"],
+]);
+
+function hookOutputError(output: JsonObject): string {
+  const [first] = hookOutputValidator.errors(output);
+  const field = first?.path.split("/")[1];
+  return (field === undefined ? undefined : HOOK_OUTPUT_FIELD_MESSAGES.get(field)) ?? NOT_AN_OBJECT;
+}
+
 export function parseOutput(stdout: string): ParsedHookOutput {
   const trimmed = stdout.trim();
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return { plainText: stdout };
   const parsed = parseJson(trimmed);
-  if (!parsed) return unparsedOutput(trimmed, stdout);
-  if (!parseRuntimeRecord(parsed.value))
-    return { validationError: "hook output must be a JSON object" };
-  // SAFETY: JSON parsing plus parseRuntimeRecord establishes the HookOutput property-bag representation.
-  const output = parsed.value as HookOutput;
-  const booleanFields = [
-    [output.continue, "continue"],
-    [output.suppressOutput, "suppressOutput"],
-  ] as const;
-  for (const [field, name] of booleanFields)
-    if (field !== undefined && !isBooleanValue(field))
-      return { validationError: `${name} must be boolean` };
-  const stringFields = [
-    [output.stopReason, "stopReason"],
-    [output.systemMessage, "systemMessage"],
-    [output.terminalSequence, "terminalSequence"],
-    [output.reason, "reason"],
-  ] as const;
-  for (const [field, name] of stringFields)
-    if (field !== undefined && !isStringValue(field))
-      return { validationError: `${name} must be string` };
-  if (output.decision !== undefined && output.decision !== "block")
-    return { validationError: 'decision must be "block"' };
-  if (output.hookSpecificOutput !== undefined && !parseRuntimeRecord(output.hookSpecificOutput))
-    return { validationError: "hookSpecificOutput must be an object" };
+  if (parsed === undefined) return unparsedOutput(trimmed, stdout);
+  const output = jsonObjectOf(parsed);
+  if (output === undefined) return { validationError: NOT_AN_OBJECT };
+  if (!hookOutputValidator.check(output)) return { validationError: hookOutputError(output) };
   return { output };
 }
 
@@ -336,6 +347,50 @@ function runsWithoutTimeout(handler: HookHandler): boolean {
   return handler.type === "command" && handler.async === true && handler.asyncRewake !== true;
 }
 
+type BackendStart =
+  | { kind: "unavailable"; result: RawExecution }
+  | { kind: "started"; execution: Promise<RawExecution> };
+
+function unavailableBackend(stderr: string): BackendStart {
+  return { kind: "unavailable", result: { exitCode: 1, stdout: "", stderr } };
+}
+
+function startBackend(
+  handler: HookHandler,
+  input: HookInput,
+  backends: HookBackends,
+  signal: AbortSignal,
+): BackendStart {
+  if (handler.type === "command")
+    return { kind: "started", execution: (backends.command ?? runCommand)(handler, input, signal) };
+  if (handler.type === "http")
+    return { kind: "started", execution: (backends.http ?? runHttp)(handler, input, signal) };
+  if (handler.type === "mcp_tool")
+    return unavailableBackend(
+      "MCP hook backend is unavailable: choco-pi uses Pi's built-in MCP, which exposes tool execution only inside tool calls; use a command hook instead",
+    );
+  if (!backends.model) return unavailableBackend(`${handler.type} hook backend is not configured`);
+  const prompt = handler.prompt.includes("$ARGUMENTS")
+    ? handler.prompt.replaceAll("$ARGUMENTS", hookPayload(input))
+    : `${handler.prompt}\n${hookPayload(input)}`;
+  return { kind: "started", execution: backends.model({ ...handler, prompt }, input, signal) };
+}
+
+function startTimeout(
+  handler: HookHandler,
+  input: HookInput,
+  timeoutMs: number | undefined,
+  controller: AbortController,
+): ReturnType<typeof setTimeout> | undefined {
+  if (runsWithoutTimeout(handler)) return undefined;
+  return setTimeout(
+    () => {
+      controller.abort();
+    },
+    timeoutMs ?? timeoutFor(handler, input.hook_event_name),
+  );
+}
+
 export async function executeHandler(
   handler: HookHandler,
   input: HookInput,
@@ -344,37 +399,16 @@ export async function executeHandler(
   cancel?: AbortSignal,
 ): Promise<RawExecution> {
   const controller = new AbortController();
-  const onCancel = () => controller.abort();
+  const onCancel = () => {
+    controller.abort();
+  };
   if (cancel?.aborted) controller.abort();
   else cancel?.addEventListener("abort", onCancel, { once: true });
-  const timer = runsWithoutTimeout(handler)
-    ? undefined
-    : setTimeout(() => controller.abort(), timeoutMs ?? timeoutFor(handler, input.hook_event_name));
+  const timer = startTimeout(handler, input, timeoutMs, controller);
   try {
-    let result: RawExecution;
-    if (handler.type === "command")
-      result = await (backends.command ?? runCommand)(handler, input, controller.signal);
-    else if (handler.type === "http")
-      result = await (backends.http ?? runHttp)(handler, input, controller.signal);
-    else if (handler.type === "mcp_tool") {
-      return {
-        exitCode: 1,
-        stdout: "",
-        stderr:
-          "MCP hook backend is unavailable: choco-pi uses Pi's built-in MCP, which exposes tool execution only inside tool calls; use a command hook instead",
-      };
-    } else {
-      if (!backends.model)
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: `${handler.type} hook backend is not configured`,
-        };
-      const prompt = handler.prompt.includes("$ARGUMENTS")
-        ? handler.prompt.replaceAll("$ARGUMENTS", hookPayload(input))
-        : `${handler.prompt}\n${hookPayload(input)}`;
-      result = await backends.model({ ...handler, prompt }, input, controller.signal);
-    }
+    const start = startBackend(handler, input, backends, controller.signal);
+    if (start.kind === "unavailable") return start.result;
+    const result = await start.execution;
     return controller.signal.aborted ? { ...result, timedOut: true } : result;
   } catch (error) {
     if (controller.signal.aborted)

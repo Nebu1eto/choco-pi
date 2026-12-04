@@ -1,3 +1,4 @@
+import { isOutputItemCallback } from "./output-item-callback.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -133,7 +134,7 @@ async function runCompaction(
         }
         const onOutputItemDone =
           options && "onOutputItemDone" in options ? options.onOutputItemDone : undefined;
-        assert.ok(onOutputItemDone instanceof Function);
+        assert.ok(isOutputItemCallback(onOutputItemDone));
         onOutputItemDone({ type: "compaction", id: "cmp-1", encrypted_content: "synthetic" });
         stream.push({ type: "done", reason: "stop", message: successMessage() });
       })();
@@ -200,7 +201,7 @@ test("an overflow the input cannot shrink below fails as context-overflow withou
   assert.equal(sent.length, 1, "the identical input is not sent twice");
   assert.equal(payloadAttempts, 2);
   assert.equal(result.ok, false);
-  assert.equal(!result.ok && result.reason, "context-overflow");
+  assert.equal(result.reason, "context-overflow");
 });
 
 test("a caller that disabled retries gets no reduced overflow retry", async () => {

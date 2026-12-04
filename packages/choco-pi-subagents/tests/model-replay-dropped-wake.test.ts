@@ -56,11 +56,15 @@ interface Scenario {
 
 async function queuedContinuation(t: TestContext): Promise<Scenario> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const session: AgentSession = await env.childSession();
   const repo = await createRepo(t);
   setWorktreeIsolationEnabled(true);
-  t.after(() => setWorktreeIsolationEnabled(false));
+  t.after(() => {
+    setWorktreeIsolationEnabled(false);
+  });
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const state = policyState({
     preference: "auto-resume",

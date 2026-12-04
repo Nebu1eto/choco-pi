@@ -5,75 +5,41 @@ import {
   createMessageConnection,
   StreamMessageReader,
   StreamMessageWriter,
+  type MessageConnection,
 } from "../../deps/vscode-jsonrpc.ts";
-import { recordLspChild, removeLspChild } from "../../instance-registry.ts";
-import { logLatency } from "../../latency-logger.ts";
-import type { StoredDiagnosticBinding } from "../diagnostic-binding.ts";
+import { recordLspChild } from "../../instance-registry.ts";
 import { installLspCrashGuard } from "../crash-guard.ts";
 import type { LSPProcess } from "../launch.ts";
-import { normalizeMapKey } from "../../path-utils.ts";
 import { negotiatePositionEncoding } from "../position-encoding.ts";
 import { negotiateSyncKind, TEXT_DOCUMENT_SYNC_KIND_FULL } from "../sync-kind.ts";
-import { WatchedFilesQueue } from "../watch-queue.ts";
+import { WatchedFilesQueue, type WatchedFileChange } from "../watch-queue.ts";
 import {
   detectExecuteCommands,
   detectOperationSupport,
   detectWorkspaceDiagnosticsSupport,
 } from "./capabilities.ts";
-import {
-  normalizeClientWorkspaceEdit,
-  resolveCodeActionBestEffort,
-  runReadOnlyServerCommand,
-  runServerCommand,
-} from "./commands.ts";
-import {
-  CLIENT_CAPABILITIES,
-  DIAGNOSTICS_WAIT_TIMEOUT_MS,
-  EXECUTE_COMMAND_TIMEOUT_MS,
-  INITIALIZE_TIMEOUT_MS,
-} from "./constants.ts";
-import {
-  clearDiagnosticsForPath,
-  diagnosticsVersionForPath,
-  getMergedDiagnosticsForPath,
-} from "./diagnostics-store.ts";
-import {
-  closeDocument,
-  handleNotifyChange,
-  handleNotifyExternalChange,
-  handleNotifyOpen,
-} from "./document-sync.ts";
+import { buildClientInfo } from "./client-info.ts";
+import { CLIENT_CAPABILITIES, INITIALIZE_TIMEOUT_MS } from "./constants.ts";
 import { setupConnectionLifecycle, setupIncomingHandlers } from "./incoming-handlers.ts";
-import { clientPingLiveness, navRequest, toWirePosition } from "./navigation.ts";
-import { clientShutdown, isClientAlive, killProcessTree } from "./process.ts";
+import {
+  isClientAlive,
+  killProcessTree,
+  logRegistryWriteFailure,
+  unregisterLspChild,
+} from "./process.ts";
 import {
   extractSpawnMarker,
   isInitializeResult,
-  isLspCodeAction,
-  parseWorkspaceEditPayload,
   type InitializeResult,
   type JsonObject,
   type JsonValue,
 } from "./schemas.ts";
-import { activeRequestsByConnection, safeSendNotification, safeSendRequest } from "./transport.ts";
-import type {
-  LSPCallHierarchyIncomingCall,
-  LSPCallHierarchyItem,
-  LSPCallHierarchyOutgoingCall,
-  LSPClientInfo,
-  LSPClientState,
-  LSPCodeAction,
-  LSPDiagnostic,
-  LSPHover,
-  LSPLocation,
-  LSPShutdownOptions,
-  LSPSignatureHelp,
-  LSPSymbol,
-} from "./types.ts";
-import {
-  clientRequestWorkspaceDiagnostics,
-  clientWaitForDiagnostics,
-} from "./workspace-diagnostics.ts";
+import { safeSendNotification, safeSendRequest } from "./transport.ts";
+import type { LSPClientInfo, LSPClientState } from "./types.ts";
+
+const MAX_STDERR_LINES = 100;
+const STARTUP_STDERR_CAPTURE_LIMIT = 4096;
+const FAILED_INITIALIZE_FORCE_KILL_DELAY_MS = 2000;
 
 interface LspStartupState {
   exitCode: number | null;
@@ -81,6 +47,20 @@ interface LspStartupState {
   closeCode: number | null;
   closeSignal: NodeJS.Signals | null;
   stderr: string;
+}
+
+interface StartupWatch {
+  readonly state: LspStartupState;
+  readonly recentStderr: (lines?: number) => string;
+  readonly stopCapturingStderr: () => void;
+}
+
+interface ClientStateInit {
+  serverId: string;
+  launchVariant: "classic" | "native-ts7" | undefined;
+  root: string;
+  lspProcess: LSPProcess;
+  connection: MessageConnection;
 }
 
 export async function createLSPClient(options: {
@@ -102,21 +82,39 @@ export async function createLSPClient(options: {
     launchVariant,
   } = options;
 
+  registerSpawnedChild(serverId, lspProcess);
+  const startup = watchStartup(lspProcess);
+  ignoreStreamErrors(lspProcess);
+  const connection = createMessageConnection(
+    new StreamMessageReader(lspProcess.stdout),
+    new StreamMessageWriter(lspProcess.stdin),
+  );
+  const state = createClientState({ serverId, launchVariant, root, lspProcess, connection });
+
+  setupIncomingHandlers(state, initialization);
+  connection.listen();
+  setupConnectionLifecycle(state, startup.recentStderr);
+
+  const rawInitResult = await sendInitialize(state, startup, initialization, initializeTimeoutMs);
+  if (rawInitResult === undefined) throw initializationFailure(state, startup.state);
+  applyServerCapabilities(state, rawInitResult);
+  await announceInitialized(connection, initialization);
+
+  return buildClientInfo(state, startup.recentStderr);
+}
+
+function registerSpawnedChild(serverId: string, lspProcess: LSPProcess): void {
   void recordLspChild({
     pid: lspProcess.pid,
     serverId,
     command: lspProcess.command,
     marker: extractSpawnMarker(lspProcess.args),
-  }).catch((err) => {
-    logLatency({
-      type: "phase",
-      phase: "lsp_registry_write_failed",
-      filePath: "",
-      durationMs: 0,
-      metadata: { op: "record", pid: lspProcess.pid, error: String(err) },
-    });
+  }).catch((cause: unknown) => {
+    logRegistryWriteFailure("record", lspProcess.pid, cause);
   });
+}
 
+function watchStartup(lspProcess: LSPProcess): StartupWatch {
   const startupState: LspStartupState = {
     exitCode: null,
     exitSignal: null,
@@ -124,80 +122,51 @@ export async function createLSPClient(options: {
     closeSignal: null,
     stderr: "",
   };
-
   const stderrRing: string[] = [];
-  const MAX_STDERR_LINES = 100;
-
   const onStderr = (chunk: Buffer | string): void => {
     stderrRing.push(chunk.toString());
     if (stderrRing.length > MAX_STDERR_LINES) stderrRing.shift();
-    if (startupState.stderr.length < 4096) {
+    if (startupState.stderr.length < STARTUP_STDERR_CAPTURE_LIMIT) {
       startupState.stderr += chunk.toString();
     }
   };
-
-  const recentStderr = (lines = 10): string => stderrRing.slice(-lines).join("").trim();
-
-  const checkProcessAlive = (): string | undefined => {
-    const exited = lspProcess.process.exitCode;
-    if (exited !== null) {
-      const tail = recentStderr(20);
-      return `LSP server ${serverId} exited with code ${exited}${tail ? `. stderr: ${tail}` : ""}`;
-    }
-    if (lspProcess.process.killed) {
-      return `LSP server ${serverId} was killed`;
-    }
-    return undefined;
-  };
-
-  const onProcessExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+  lspProcess.stderr.on("data", onStderr);
+  lspProcess.process.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
     startupState.exitCode = code;
     startupState.exitSignal = signal;
-  };
-  const onProcessClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+  });
+  lspProcess.process.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
     startupState.closeCode = code;
     startupState.closeSignal = signal;
+  });
+  return {
+    state: startupState,
+    recentStderr: (lines = 10) => stderrRing.slice(-lines).join("").trim(),
+    stopCapturingStderr: () => {
+      lspProcess.stderr.off("data", onStderr);
+    },
   };
+}
 
-  lspProcess.stderr.on("data", onStderr);
-  lspProcess.process.on("exit", onProcessExit);
-  lspProcess.process.on("close", onProcessClose);
+function ignoreStreamErrors(lspProcess: LSPProcess): void {
+  for (const stream of [lspProcess.stdin, lspProcess.stdout, lspProcess.stderr]) {
+    stream.on("error", ignoreStreamError);
+  }
+}
 
-  const streamErrorHandler = (_label: string) => (err: Error & { code?: string }) => {
-    if (
-      err.code === "ERR_STREAM_DESTROYED" ||
-      err.code === "ERR_STREAM_WRITE_AFTER_END" ||
-      err.code === "EPIPE" ||
-      err.code === "ECONNRESET"
-    )
-      return;
-  };
-  lspProcess.stdin.on("error", streamErrorHandler("stdin"));
-  lspProcess.stdout.on("error", streamErrorHandler("stdout"));
-  lspProcess.stderr.on("error", streamErrorHandler("stderr"));
+function ignoreStreamError(): void {}
 
-  const connection = createMessageConnection(
-    new StreamMessageReader(lspProcess.stdout),
-    new StreamMessageWriter(lspProcess.stdin),
-  );
-
+function createClientState(init: ClientStateInit): LSPClientState {
   const diagnosticEmitter = new EventEmitter();
   diagnosticEmitter.setMaxListeners(50);
-
-  let state: LSPClientState;
-  const watchQueue = new WatchedFilesQueue((changes) => {
-    if (!isClientAlive(state)) return;
-    void safeSendNotification(state.connection, "workspace/didChangeWatchedFiles", { changes });
-  });
-
-  state = {
+  const state: LSPClientState = {
     isConnected: true,
     isDestroyed: false,
     shutdownRequested: false,
     exitedAt: undefined,
     connectionDisposed: false,
     lastError: undefined,
-    connection,
+    connection: init.connection,
     pushDiagnostics: new Map(),
     pushDiagnosticTimestamps: new Map(),
     documentPullDiagnostics: new Map(),
@@ -232,77 +201,89 @@ export async function createLSPClient(options: {
     advertisedCommands: new Set(),
     serverEditsAllowed: 0,
     activeMutationDepth: 0,
-    serverId,
-    launchVariant,
-    root,
-    lspProcess,
-    watchQueue,
+    serverId: init.serverId,
+    launchVariant: init.launchVariant,
+    root: init.root,
+    lspProcess: init.lspProcess,
+    watchQueue: new WatchedFilesQueue((changes) => {
+      flushWatchedFiles(state, changes);
+    }),
   };
+  return state;
+}
 
-  setupIncomingHandlers(state, initialization);
-  connection.listen();
-  setupConnectionLifecycle(state, recentStderr);
+function flushWatchedFiles(state: LSPClientState, changes: WatchedFileChange[]): void {
+  if (!isClientAlive(state)) return;
+  void safeSendNotification(state.connection, "workspace/didChangeWatchedFiles", { changes });
+}
 
-  let rawInitResult: Awaited<ReturnType<typeof safeSendRequest>>;
+async function sendInitialize(
+  state: LSPClientState,
+  startup: StartupWatch,
+  initialization: JsonObject | undefined,
+  initializeTimeoutMs: number,
+): Promise<JsonValue | undefined> {
   try {
-    rawInitResult = await withTimeout(
-      safeSendRequest(connection, "initialize", {
-        processId: process.pid,
-        rootUri: pathToFileURL(root).href,
-        workspaceFolders: [{ name: "workspace", uri: pathToFileURL(root).href }],
-        capabilities: CLIENT_CAPABILITIES,
-        initializationOptions: initialization,
-      }),
+    return await withTimeout(
+      safeSendRequest(state.connection, "initialize", initializeParams(state.root, initialization)),
       initializeTimeoutMs,
     );
   } catch (err) {
-    const pid = lspProcess.pid;
-    void killProcessTree(lspProcess.process, pid);
-    void removeLspChild(pid, extractSpawnMarker(lspProcess.args)).catch((err) => {
-      logLatency({
-        type: "phase",
-        phase: "lsp_registry_write_failed",
-        filePath: "",
-        durationMs: 0,
-        metadata: { op: "remove", pid, error: String(err) },
-      });
-    });
-    setTimeout(() => {
-      if (
-        lspProcess.process.exitCode === null &&
-        lspProcess.process.signalCode === null &&
-        process.platform !== "win32"
-      ) {
-        lspProcess.process.kill("SIGKILL");
-      }
-    }, 2000);
+    abandonUninitializedServer(state.lspProcess);
     throw err;
   } finally {
-    lspProcess.stderr.off("data", onStderr);
+    startup.stopCapturingStderr();
   }
+}
 
-  if (rawInitResult === undefined) {
-    const compactStderr = startupState.stderr.replace(/\s+/g, " ").trim().slice(0, 320);
-    const reinstallHint =
-      serverId === "cpp"
-        ? "Install clangd (LLVM/clang-tools) and ensure clangd.exe is on PATH."
-        : `Try reinstalling: npm install -g ${serverId}-language-server.`;
-    const telemetry = [
-      `pid=${lspProcess.pid}`,
-      `exitCode=${startupState.exitCode ?? "none"}`,
-      `exitSignal=${startupState.exitSignal ?? "none"}`,
-      `closeCode=${startupState.closeCode ?? "none"}`,
-      `closeSignal=${startupState.closeSignal ?? "none"}`,
-      `root=${root}`,
-      compactStderr ? `stderr=${compactStderr}` : "stderr=<empty>",
-    ].join(" ");
-    throw new Error(
-      `[lsp] ${serverId} failed to initialize - stream may have been destroyed. ` +
-        `The server binary may be missing or crashed immediately. ${reinstallHint} ` +
-        `telemetry: ${telemetry}`,
-    );
-  }
+function initializeParams(root: string, initialization: JsonObject | undefined) {
+  const rootUri = pathToFileURL(root).href;
+  return {
+    processId: process.pid,
+    rootUri,
+    workspaceFolders: [{ name: "workspace", uri: rootUri }],
+    capabilities: CLIENT_CAPABILITIES,
+    initializationOptions: initialization,
+  };
+}
 
+function abandonUninitializedServer(lspProcess: LSPProcess): void {
+  void killProcessTree(lspProcess.process, lspProcess.pid);
+  unregisterLspChild(lspProcess);
+  setTimeout(() => {
+    const child = lspProcess.process;
+    if (child.exitCode === null && child.signalCode === null && process.platform !== "win32") {
+      child.kill("SIGKILL");
+    }
+  }, FAILED_INITIALIZE_FORCE_KILL_DELAY_MS);
+}
+
+function initializationFailure(state: LSPClientState, startupState: LspStartupState): Error {
+  const { serverId } = state;
+  const compactStderr = startupState.stderr.replace(/\s+/g, " ").trim().slice(0, 320);
+  const telemetry = [
+    `pid=${state.lspProcess.pid}`,
+    `exitCode=${startupState.exitCode ?? "none"}`,
+    `exitSignal=${startupState.exitSignal ?? "none"}`,
+    `closeCode=${startupState.closeCode ?? "none"}`,
+    `closeSignal=${startupState.closeSignal ?? "none"}`,
+    `root=${state.root}`,
+    compactStderr ? `stderr=${compactStderr}` : "stderr=<empty>",
+  ].join(" ");
+  return new Error(
+    `[lsp] ${serverId} failed to initialize - stream may have been destroyed. ` +
+      `The server binary may be missing or crashed immediately. ${reinstallHint(serverId)} ` +
+      `telemetry: ${telemetry}`,
+  );
+}
+
+function reinstallHint(serverId: string): string {
+  if (serverId === "cpp")
+    return "Install clangd (LLVM/clang-tools) and ensure clangd.exe is on PATH.";
+  return `Try reinstalling: npm install -g ${serverId}-language-server.`;
+}
+
+function applyServerCapabilities(state: LSPClientState, rawInitResult: JsonValue): void {
   const initResult: InitializeResult = isInitializeResult(rawInitResult) ? rawInitResult : {};
   const serverCapabilities = initResult.capabilities ?? undefined;
   state.workspaceDiagnosticsSupport = detectWorkspaceDiagnosticsSupport(serverCapabilities);
@@ -316,382 +297,16 @@ export async function createLSPClient(options: {
     state.advertisedCommands.add(cmd);
   }
   state.staticDiagnosticsMode = state.workspaceDiagnosticsSupport.mode;
+}
 
+async function announceInitialized(
+  connection: MessageConnection,
+  initialization: JsonObject | undefined,
+): Promise<void> {
   await safeSendNotification(connection, "initialized", {});
   if (initialization) {
     await safeSendNotification(connection, "workspace/didChangeConfiguration", {
       settings: initialization,
     });
   }
-
-  return {
-    serverId,
-    root,
-    connection,
-    isAlive: () => isClientAlive(state),
-
-    processExited: () => lspProcess.process.exitCode !== null || lspProcess.process.killed === true,
-
-    wasShutdownIntentional: () => state.shutdownRequested,
-
-    getExitedAt: () => state.exitedAt,
-
-    recentStderr: (lines?: number) => recentStderr(lines),
-    getPullFailureHistory: () =>
-      state.pullFailureHistory.map((entry) => ({
-        ...entry,
-        message: entry.message.slice(0, 200),
-      })),
-
-    checkAlive: () => checkProcessAlive(),
-
-    pingLiveness: (timeoutMs?: number) => clientPingLiveness(state, timeoutMs),
-
-    notify: {
-      async open(filePath, content, languageId, preserveDiagnostics, silent) {
-        return handleNotifyOpen(state, filePath, content, languageId, preserveDiagnostics, silent);
-      },
-      async change(filePath, content) {
-        return handleNotifyChange(state, filePath, content);
-      },
-      watchedFileChange(filePath, type) {
-        handleNotifyExternalChange(state, filePath, type);
-      },
-    },
-
-    getDiagnostics(filePath) {
-      return getMergedDiagnosticsForPath(state, normalizeMapKey(filePath));
-    },
-
-    getDiagnosticBinding(filePath) {
-      return state.diagnosticBindings.get(normalizeMapKey(filePath));
-    },
-
-    getDiagnosticsVersionForPath(filePath) {
-      return diagnosticsVersionForPath(state, normalizeMapKey(filePath));
-    },
-
-    getAllDiagnostics() {
-      const result = new Map<
-        string,
-        {
-          diags: LSPDiagnostic[];
-          ts: number;
-          binding?: StoredDiagnosticBinding;
-        }
-      >();
-      const keys = new Set([
-        ...state.pushDiagnostics.keys(),
-        ...state.documentPullDiagnostics.keys(),
-      ]);
-      for (const key of keys) {
-        result.set(key, {
-          diags: getMergedDiagnosticsForPath(state, key),
-          ts: Math.max(
-            state.pushDiagnosticTimestamps.get(key) ?? 0,
-            state.documentPullDiagnosticTimestamps.get(key) ?? 0,
-          ),
-          binding: state.diagnosticBindings.get(key),
-        });
-      }
-      return result;
-    },
-
-    getTrackedDiagnosticPaths() {
-      return [
-        ...new Set([...state.pushDiagnostics.keys(), ...state.documentPullDiagnostics.keys()]),
-      ].map((filePath) =>
-        process.platform === "win32" ? filePath.replace(/\//g, "\\") : filePath,
-      );
-    },
-
-    pruneDiagnostics(predicate) {
-      let removed = 0;
-      const keys = new Set([
-        ...state.pushDiagnostics.keys(),
-        ...state.documentPullDiagnostics.keys(),
-      ]);
-      for (const key of keys) {
-        const diags = getMergedDiagnosticsForPath(state, key);
-        const ts = Math.max(
-          state.pushDiagnosticTimestamps.get(key) ?? 0,
-          state.documentPullDiagnosticTimestamps.get(key) ?? 0,
-        );
-        if (!predicate(key, ts, diags)) continue;
-        clearDiagnosticsForPath(state, key);
-        removed++;
-      }
-      return removed;
-    },
-
-    getWorkspaceDiagnosticsSupport() {
-      return state.workspaceDiagnosticsSupport;
-    },
-
-    requestWorkspaceDiagnostics(budgetMs: number) {
-      return clientRequestWorkspaceDiagnostics(state, budgetMs);
-    },
-
-    getOperationSupport() {
-      return state.operationSupport;
-    },
-
-    getAdvertisedCommands() {
-      return [...state.advertisedCommands];
-    },
-
-    getRawCapabilityKeys() {
-      return state.rawCapabilityKeys ?? [];
-    },
-
-    getLaunchVariant() {
-      return state.launchVariant;
-    },
-
-    async executeCommand(command, args, mutationContext) {
-      return runServerCommand(state, command, args, EXECUTE_COMMAND_TIMEOUT_MS, mutationContext);
-    },
-
-    async executeReadOnlyCommand(command, args) {
-      return runReadOnlyServerCommand(state, command, args);
-    },
-
-    get diagnosticsVersion() {
-      return state.diagnosticsVersion;
-    },
-
-    async waitForDiagnostics(filePath, timeoutMs = DIAGNOSTICS_WAIT_TIMEOUT_MS, options) {
-      return clientWaitForDiagnostics(state, filePath, timeoutMs, options);
-    },
-
-    async definition(filePath, line, character) {
-      const result = await navRequest<LSPLocation | LSPLocation[]>(
-        state,
-        "textDocument/definition",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      if (!result) return [];
-      return Array.isArray(result) ? result : [result];
-    },
-
-    async typeDefinition(filePath, line, character) {
-      const result = await navRequest<LSPLocation | LSPLocation[]>(
-        state,
-        "textDocument/typeDefinition",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      if (!result) return [];
-      return Array.isArray(result) ? result : [result];
-    },
-
-    async declaration(filePath, line, character) {
-      const result = await navRequest<LSPLocation | LSPLocation[]>(
-        state,
-        "textDocument/declaration",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      if (!result) return [];
-      return Array.isArray(result) ? result : [result];
-    },
-
-    async references(filePath, line, character, includeDeclaration = true) {
-      const result = await navRequest<LSPLocation[]>(
-        state,
-        "textDocument/references",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-          context: { includeDeclaration },
-        },
-        filePath,
-      );
-      return result ?? [];
-    },
-
-    async hover(filePath, line, character) {
-      const result = await navRequest<LSPHover>(
-        state,
-        "textDocument/hover",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      return result ?? null;
-    },
-
-    async signatureHelp(filePath, line, character) {
-      const result = await navRequest<LSPSignatureHelp>(
-        state,
-        "textDocument/signatureHelp",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      return result ?? null;
-    },
-
-    async documentSymbol(filePath) {
-      const result = await navRequest<LSPSymbol[]>(
-        state,
-        "textDocument/documentSymbol",
-        { textDocument: { uri: pathToFileURL(filePath).href } },
-        filePath,
-      );
-      return result ?? [];
-    },
-
-    isDocumentOpen(filePath) {
-      return state.openDocuments.has(normalizeMapKey(filePath));
-    },
-
-    isBusy() {
-      return (activeRequestsByConnection.get(connection) ?? 0) > 0;
-    },
-
-    getDocumentUri(filePath) {
-      return state.openDocumentUris?.get(normalizeMapKey(filePath));
-    },
-
-    async workspaceSymbol(query) {
-      if (!isClientAlive(state)) return [];
-      const result = await navRequest<LSPSymbol[]>(state, "workspace/symbol", {
-        query,
-      });
-      return result ?? [];
-    },
-
-    async codeAction(filePath, line, character, endLine, endCharacter) {
-      if (!isClientAlive(state)) return [];
-      const uri = pathToFileURL(filePath).href;
-      const result = await navRequest<JsonValue[]>(
-        state,
-        "textDocument/codeAction",
-        {
-          textDocument: { uri },
-          range: {
-            start: await toWirePosition(state, filePath, line, character),
-            end: await toWirePosition(state, filePath, endLine, endCharacter),
-          },
-          context: {
-            diagnostics: getMergedDiagnosticsForPath(state, normalizeMapKey(filePath)),
-          },
-        },
-        filePath,
-      );
-      if (!result || !Array.isArray(result)) return [];
-      const actions: LSPCodeAction[] = [];
-      for (const item of result) {
-        if (isLspCodeAction(item)) actions.push(item);
-      }
-      return Promise.all(actions.map((action) => resolveCodeActionBestEffort(state, action)));
-    },
-
-    async rename(filePath, line, character, newName) {
-      const result = await navRequest<JsonValue>(
-        state,
-        "textDocument/rename",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-          newName,
-        },
-        filePath,
-      );
-      const edit = parseWorkspaceEditPayload(result);
-      return edit ? await normalizeClientWorkspaceEdit(state, edit) : null;
-    },
-
-    closeDocument: (filePath) => closeDocument(state, filePath),
-
-    async willRenameFiles(oldFilePath, newFilePath) {
-      const result = await navRequest<JsonValue>(state, "workspace/willRenameFiles", {
-        files: [
-          {
-            oldUri: pathToFileURL(oldFilePath).href,
-            newUri: pathToFileURL(newFilePath).href,
-          },
-        ],
-      });
-      const edit = parseWorkspaceEditPayload(result);
-      return edit ? await normalizeClientWorkspaceEdit(state, edit) : null;
-    },
-
-    async didRenameFiles(oldFilePath, newFilePath, oldUri, newUri) {
-      if (!isClientAlive(state)) return;
-      await safeSendNotification(state.connection, "workspace/didRenameFiles", {
-        files: [
-          {
-            oldUri: oldUri ?? pathToFileURL(oldFilePath).href,
-            newUri: newUri ?? pathToFileURL(newFilePath).href,
-          },
-        ],
-      });
-    },
-
-    async implementation(filePath, line, character) {
-      const result = await navRequest<LSPLocation | LSPLocation[]>(
-        state,
-        "textDocument/implementation",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      if (!result) return [];
-      return Array.isArray(result) ? result : [result];
-    },
-
-    async prepareCallHierarchy(filePath, line, character) {
-      const result = await navRequest<LSPCallHierarchyItem | LSPCallHierarchyItem[]>(
-        state,
-        "textDocument/prepareCallHierarchy",
-        {
-          textDocument: { uri: pathToFileURL(filePath).href },
-          position: await toWirePosition(state, filePath, line, character),
-        },
-        filePath,
-      );
-      if (!result) return [];
-      return Array.isArray(result) ? result : [result];
-    },
-
-    async incomingCalls(item) {
-      const result = await navRequest<LSPCallHierarchyIncomingCall[]>(
-        state,
-        "callHierarchy/incomingCalls",
-        { item },
-      );
-      return result ?? [];
-    },
-
-    async outgoingCalls(item) {
-      const result = await navRequest<LSPCallHierarchyOutgoingCall[]>(
-        state,
-        "callHierarchy/outgoingCalls",
-        { item },
-      );
-      return result ?? [];
-    },
-
-    async shutdown(options?: LSPShutdownOptions) {
-      return clientShutdown(state, options);
-    },
-  };
 }

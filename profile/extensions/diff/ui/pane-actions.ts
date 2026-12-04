@@ -1,7 +1,6 @@
 import type { DiffSource, DiffStore, FileBody, FileSummary } from "../../lib/changes/git/model.ts";
 import { plural } from "../../lib/changes/view/rows.ts";
 import type { DiffHunk } from "../../lib/changes/types.ts";
-import type { RuntimeValue } from "../../lib/runtime-values.ts";
 import { NotesBook, noteStatus, type DiffNote } from "../../lib/changes/notes.ts";
 import type { AskTarget } from "./pane-view.ts";
 import {
@@ -93,9 +92,9 @@ export function copy(pane: DiffPaneController, session: Session, target: AskTarg
   void (async () => {
     await write(text);
     if (session.alive) say(pane, session, copied);
-  })().catch((error: RuntimeValue) =>
-    reportFailure(pane, session, `Cannot copy to the clipboard: ${errorText(error)}`, error),
-  );
+  })().catch((cause: unknown) => {
+    reportFailure(pane, session, `Cannot copy to the clipboard: ${errorText(cause)}`, cause);
+  });
 }
 
 export function notesFor(pane: DiffPaneController, session: Session): NotesBook {
@@ -115,11 +114,9 @@ export function notesFor(pane: DiffPaneController, session: Session): NotesBook 
   });
   session.notes = book;
   if (session.view) session.view.notes = book;
-  void book
-    .load()
-    .catch((error: RuntimeValue) =>
-      reportFailure(pane, session, `Cannot read the diff notes: ${errorText(error)}`, error),
-    );
+  void book.load().catch((cause: unknown) => {
+    reportFailure(pane, session, `Cannot read the diff notes: ${errorText(cause)}`, cause);
+  });
   return book;
 }
 

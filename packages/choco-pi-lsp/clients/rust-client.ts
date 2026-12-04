@@ -17,15 +17,15 @@ export interface RustDiagnostic {
 }
 
 const CARGO_WINDOWS_PATHS = [
-  path.join(process.env.USERPROFILE || "", ".cargo", "bin", "cargo.exe"),
-  path.join(process.env.SYSTEMDRIVE || "C:", "\\cargo", "bin", "cargo.exe"),
+  path.join(process.env.USERPROFILE ?? "", ".cargo", "bin", "cargo.exe"),
+  path.join((process.env.SYSTEMDRIVE ?? "") || "C:", "\\cargo", "bin", "cargo.exe"),
   "cargo.exe",
 ];
 
 const PROBE_TIMEOUT_MS = 3_000;
 
 const CARGO_UNIX_PATHS = [
-  path.join(process.env.HOME || "", ".cargo", "bin", "cargo"),
+  path.join(process.env.HOME ?? "", ".cargo", "bin", "cargo"),
   "/usr/local/cargo/bin/cargo",
   "/usr/bin/cargo",
   "cargo",
@@ -33,7 +33,7 @@ const CARGO_UNIX_PATHS = [
 
 export class RustClient {
   private readonly availability: ToolchainAvailability;
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("rust") : () => {};
@@ -44,7 +44,9 @@ export class RustClient {
       unixPaths: CARGO_UNIX_PATHS,
       probeArgs: ["--version"],
       budgetMs: PROBE_TIMEOUT_MS,
-      log: (msg) => this.log(msg),
+      log: (msg) => {
+        this.log(msg);
+      },
     });
   }
 

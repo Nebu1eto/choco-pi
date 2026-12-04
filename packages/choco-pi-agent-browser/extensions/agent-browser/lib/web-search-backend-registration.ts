@@ -43,6 +43,7 @@ function freshnessFor(request: SearchRequest): AgentBrowserSearchBackendRequest[
       return "pm";
     case "year":
       return "py";
+    case undefined:
     default:
       return undefined;
   }

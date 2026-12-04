@@ -1,11 +1,8 @@
-import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
 import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
 import type {
   BeforeAgentStartEventResult,
   ExtensionContext,
   ExtensionFactory,
-  LoadExtensionsResult,
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -17,20 +14,8 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { isJsonRecord } from "@choco-pi/shared/runtime-values";
+import { scratchDirForSession, scratchPromptLine } from "@choco-pi/shared/scratch-path";
 import {
-  registerScratchRoot,
-  scratchChangedNotice,
-  scratchDirForSession,
-  scratchPromptLine,
-  scratchRootFor,
-  setPreviousScratchDir,
-  unregisterScratchRoot,
-} from "@choco-pi/shared/scratch-path";
-import { createAgentMessageTool } from "../agent-message.ts";
-import { createScopedSubagentTreeTool } from "../subagent-tree.ts";
-import {
-  BUILTIN_TOOL_NAMES,
   getAgentConfig,
   getConfig,
   getMemoryToolNames,
@@ -38,25 +23,12 @@ import {
   getToolNamesForType,
 } from "../agent-types.ts";
 import { createChildCompactionBridge } from "../child-compaction-bridge.ts";
-import {
-  registerChildSessionId,
-  runInChildSessionContext,
-  unregisterChildSessionId,
-} from "../child-context.ts";
+import { runInChildSessionContext } from "../child-context.ts";
 import { buildParentContext } from "../context.ts";
-import {
-  createChildDaybreakExtension,
-  reconcileChildDaybreak,
-  type DaybreakSnapshot,
-} from "../daybreak-bridge.ts";
+import type { DaybreakSnapshot } from "../daybreak-bridge.ts";
 import { DEFAULT_AGENTS } from "../default-agents.ts";
 import { detectEnv } from "../env.ts";
-import {
-  createChildFastModeExtension,
-  reconcileChildFastMode,
-  type FastModeSnapshot,
-} from "../fast-mode-bridge.ts";
-import { registerSubagentStatusMessage } from "../limits.ts";
+import type { FastModeSnapshot } from "../fast-mode-bridge.ts";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "../memory.ts";
 import type { AssistantUsage } from "./result-collection.ts";
 import {
@@ -75,34 +47,38 @@ import {
 import { preloadSkills } from "../skill-loader.ts";
 import type { AgentConfig, SubagentType, ThinkingLevel } from "../types.ts";
 import { isString } from "../value-guards.ts";
-import { createSubagentCacheTtlExtension } from "./cache-ttl-bridge.ts";
 import {
-  extensionCanonicalNames,
-  parseExtensionsSpec,
-  parseExtSelectors,
-  shouldKeepExtension,
-  warmExtensionPackageNames,
-} from "./extension-selection.ts";
+  ChildExtensionFilter,
+  childExtensionFactories,
+  emitLoaderWarnings,
+  type SubagentStatusSource,
+} from "./child-extensions.ts";
+import {
+  applyChildToolScope,
+  bindChildExtensions,
+  childSessionOptions,
+  createMessagingTools,
+  disallowedToolSet,
+  inactiveToolNames,
+  labelChildSession,
+  nestedToolsRequest,
+  openChildSessionManager,
+  reconcileChildRuntimeToggles,
+  reconcileScratchDir,
+  refreshObservedToolGuidance,
+  registerChildSession,
+  resolveChildModel,
+  type ChildToolGateNames,
+} from "./child-session-setup.ts";
+import { parseExtSelectors } from "./extension-selection.ts";
 import {
   type ChildToolScopeSlot,
   computeChildToolGate,
-  createChildToolSearchExtension,
   guardSessionReadOnlyToolCalls,
-  installExtensionToolScope,
   lacksFileMutationTools,
-  observedChildToolSurface,
   predictChildToolSurface,
-  READ_ONLY_DENIED_TOOL_NAMES,
   READ_ONLY_TOOL_NAMES,
-  restrictSessionToolScope,
-  sameToolGuidance,
-  withLiveSystemPrompt,
 } from "./tool-scoping.ts";
-import { getRememberAgents } from "./turn-limit.ts";
-
-interface ModelRegistryWithRuntime {
-  runtime?: unknown;
-}
 
 export const SUBAGENT_SESSION_MARKER = "choco-pi:subagent";
 export const SUBAGENT_SCRATCH_ENTRY = "choco-pi:scratch";
@@ -242,16 +218,7 @@ export function buildEffectivePrompt(
   return parentContext ? parentContext + prompt : prompt;
 }
 
-function resolveConfiguredSessionDir(
-  sessionDir: string | undefined,
-  cwd: string,
-): string | undefined {
-  if (!sessionDir) return undefined;
-  if (sessionDir === "~" || sessionDir.startsWith("~/"))
-    return resolve(homedir(), sessionDir.slice(2));
-  if (isAbsolute(sessionDir)) return sessionDir;
-  return resolve(cwd, sessionDir);
-}
+export type LoaderOptions = ConstructorParameters<typeof DefaultResourceLoader>[0];
 
 export interface PreparedChildSession {
   session: AgentSession;
@@ -260,7 +227,7 @@ export interface PreparedChildSession {
   runtimeContext?: string;
 }
 
-interface LoadedChildContext {
+export interface LoadedChildContext {
   agentConfig: AgentConfig | undefined;
   effectiveCwd: string;
   configCwd: string;
@@ -283,80 +250,167 @@ interface LoadedChildContext {
   runtimeContext: string | undefined;
 }
 
-export async function prepareAgentResourceLoader(
+type ResourceSelection = Pick<
+  ReturnType<typeof getConfig>,
+  "extensions" | "excludeExtensions" | "skills"
+>;
+
+function childResourceSelection(type: SubagentType, options: RunOptions): ResourceSelection {
+  const config = getConfig(type);
+  const extensionsBlocked = options.isolated === true || options.readOnly === true;
+  return {
+    extensions: extensionsBlocked ? false : config.extensions,
+    excludeExtensions: extensionsBlocked ? undefined : config.excludeExtensions,
+    skills: options.isolated ? false : config.skills,
+  };
+}
+
+function subagentStatusSourceFor(
+  statusRuntime: RunOptions["nestedRuntime"],
+  effectiveMaxDepth: number,
+): SubagentStatusSource | undefined {
+  if (!statusRuntime) return undefined;
+  return {
+    getActiveCount: () => statusRuntime.manager.getActiveCount(),
+    getScheduledActiveCount: () => statusRuntime.manager.getScheduledActiveCount(),
+    getMaxConcurrent: () => statusRuntime.manager.getMaxConcurrent(),
+    getMaxSubagentDepth: () => effectiveMaxDepth,
+    depth: statusRuntime.depth,
+  };
+}
+
+function withExtraToolNames(toolNames: string[], extraNames: string[]): string[] {
+  return extraNames.length > 0 ? [...toolNames, ...extraNames] : toolNames;
+}
+
+interface ChildToolNames {
+  toolNames: string[];
+  memoryBlock: Promise<string> | undefined;
+}
+
+function resolveChildToolNames(
+  type: SubagentType,
+  agentConfig: AgentConfig | undefined,
+  options: RunOptions,
+  configCwd: string,
+): ChildToolNames {
+  const typeToolNames = getToolNamesForType(type);
+  const toolNames = options.readOnly
+    ? typeToolNames.filter((name) => READ_ONLY_TOOL_NAMES.has(name))
+    : typeToolNames;
+  if (!agentConfig?.memory) return { toolNames, memoryBlock: undefined };
+  const existingNames = new Set(toolNames);
+  const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
+  const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);
+  if (effectivelyHas("write") || effectivelyHas("edit")) {
+    return {
+      toolNames: withExtraToolNames(toolNames, getMemoryToolNames(existingNames)),
+      memoryBlock: buildMemoryBlock(agentConfig.name, agentConfig.memory, configCwd),
+    };
+  }
+  return {
+    toolNames: withExtraToolNames(toolNames, getReadOnlyMemoryToolNames(existingNames)),
+    memoryBlock: buildReadOnlyMemoryBlock(agentConfig.name, agentConfig.memory, configCwd),
+  };
+}
+
+interface ChildLoadPlan extends ChildToolNames {
+  type: SubagentType;
+  options: RunOptions;
+  selection: ResourceSelection;
+  agentConfig: AgentConfig | undefined;
+  effectiveCwd: string;
+  configCwd: string;
+  effectiveMaxDepth: number;
+  subagentStatusSource: SubagentStatusSource | undefined;
+  fileReadOnly: boolean;
+}
+
+function planChildLoad(
   ctx: ExtensionContext,
   type: SubagentType,
   options: RunOptions,
-): Promise<LoadedChildContext> {
-  const config = getConfig(type);
+): ChildLoadPlan {
+  const selection = childResourceSelection(type, options);
   const agentConfig = getAgentConfig(type);
-
   const effectiveCwd = options.cwd ?? ctx.cwd;
   const configCwd = options.configCwd ?? effectiveCwd;
-  const statusRuntime = options.nestedRuntime;
-  const effectiveMaxDepth = statusRuntime?.maxSubagentDepth ?? getMaxSubagentDepth();
-  const subagentStatusSource = statusRuntime
-    ? {
-        getActiveCount: () => statusRuntime.manager.getActiveCount(),
-        getScheduledActiveCount: () => statusRuntime.manager.getScheduledActiveCount(),
-        getMaxConcurrent: () => statusRuntime.manager.getMaxConcurrent(),
-        getMaxSubagentDepth: () => effectiveMaxDepth,
-        depth: statusRuntime.depth,
-      }
-    : undefined;
-
-  const extensions = options.isolated || options.readOnly ? false : config.extensions;
-  const excludeExtensions =
-    options.isolated || options.readOnly ? undefined : config.excludeExtensions;
-  const skills = options.isolated ? false : config.skills;
-
-  let toolNames = getToolNamesForType(type);
-  if (options.readOnly) {
-    toolNames = toolNames.filter((name) => READ_ONLY_TOOL_NAMES.has(name));
-  }
-
-  let memoryBlock: Promise<string> | undefined;
-  if (agentConfig?.memory) {
-    const existingNames = new Set(toolNames);
-    const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
-    const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);
-    const hasWriteTools = effectivelyHas("write") || effectivelyHas("edit");
-
-    if (hasWriteTools) {
-      const extraNames = getMemoryToolNames(existingNames);
-      if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
-      memoryBlock = buildMemoryBlock(agentConfig.name, agentConfig.memory, configCwd);
-    } else {
-      const extraNames = getReadOnlyMemoryToolNames(existingNames);
-      if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
-      memoryBlock = buildReadOnlyMemoryBlock(agentConfig.name, agentConfig.memory, configCwd);
-    }
-  }
-
+  const effectiveMaxDepth = options.nestedRuntime?.maxSubagentDepth ?? getMaxSubagentDepth();
+  const subagentStatusSource = subagentStatusSourceFor(options.nestedRuntime, effectiveMaxDepth);
+  const { toolNames, memoryBlock } = resolveChildToolNames(type, agentConfig, options, configCwd);
   const fileReadOnly = lacksFileMutationTools(
     toolNames,
     agentConfig?.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined,
   );
-  const [env, loadedSkills, loadedMemoryBlock] = await Promise.all([
-    detectEnv(options.pi, effectiveCwd),
-    Array.isArray(skills) ? preloadSkills(skills, configCwd) : undefined,
+  return {
+    type,
+    options,
+    selection,
+    agentConfig,
+    effectiveCwd,
+    configCwd,
+    effectiveMaxDepth,
+    subagentStatusSource,
+    toolNames,
     memoryBlock,
+    fileReadOnly,
+  };
+}
+
+interface PreloadedChildInputs {
+  env: Awaited<ReturnType<typeof detectEnv>>;
+  loadedSkills: Awaited<ReturnType<typeof preloadSkills>> | undefined;
+  loadedMemoryBlock: string | undefined;
+}
+
+async function preloadChildInputs(plan: ChildLoadPlan): Promise<PreloadedChildInputs> {
+  const skills = plan.selection.skills;
+  const [env, loadedSkills, loadedMemoryBlock] = await Promise.all([
+    detectEnv(plan.options.pi, plan.effectiveCwd),
+    Array.isArray(skills) ? preloadSkills(skills, plan.configCwd) : undefined,
+    plan.memoryBlock,
   ]);
+  return { env, loadedSkills, loadedMemoryBlock };
+}
 
-  const parentSystemPrompt = ctx.getSystemPrompt();
-
+function buildPromptExtras(
+  plan: ChildLoadPlan,
+  preloaded: PreloadedChildInputs,
+  scratchLine: string | undefined,
+): PromptExtras {
+  const { options } = plan;
+  const { loadedSkills, loadedMemoryBlock } = preloaded;
   const extras: PromptExtras = {};
-  const parentSessionId = ctx.sessionManager?.getSessionId?.();
-  const scratchDir = parentSessionId ? scratchDirForSession(parentSessionId) : undefined;
-  const scratchLine = parentSessionId ? scratchPromptLine(parentSessionId) : undefined;
   if (scratchLine) extras.scratchLine = scratchLine;
   if (options.worktreeBase) extras.worktreeBase = options.worktreeBase;
   if (options.readOnly) extras.readOnly = true;
   if (options.identity !== undefined) {
-    extras.identity = { ...options.identity, maxDepth: effectiveMaxDepth };
+    extras.identity = { ...options.identity, maxDepth: plan.effectiveMaxDepth };
   }
   if (loadedSkills !== undefined && loadedSkills.length > 0) extras.skillBlocks = loadedSkills;
   if (loadedMemoryBlock !== undefined) extras.memoryBlock = loadedMemoryBlock;
+  return extras;
+}
+
+interface ChildPromptPlan {
+  parentSessionId: string | undefined;
+  scratchDir: string | undefined;
+  runtimeContext: string | undefined;
+  composePrompt: (surface: ToolSurface) => string;
+  toolSurface: ToolSurface;
+}
+
+function planChildPrompt(
+  ctx: ExtensionContext,
+  plan: ChildLoadPlan,
+  preloaded: PreloadedChildInputs,
+): ChildPromptPlan {
+  const { options } = plan;
+  const parentSystemPrompt = ctx.getSystemPrompt();
+  const parentSessionId = ctx.sessionManager?.getSessionId?.();
+  const scratchDir = parentSessionId ? scratchDirForSession(parentSessionId) : undefined;
+  const scratchLine = parentSessionId ? scratchPromptLine(parentSessionId) : undefined;
+  const extras = buildPromptExtras(plan, preloaded, scratchLine);
 
   const mainSessionFork = options.mainSessionFork;
   if (mainSessionFork && !options.readOnly)
@@ -364,62 +418,100 @@ export async function prepareAgentResourceLoader(
   const runtimeContext = mainSessionFork
     ? undefined
     : buildSubagentRuntimeContext({
-        cwd: effectiveCwd,
-        env,
+        cwd: plan.effectiveCwd,
+        env: preloaded.env,
         scratchLine,
         worktreeBase: options.worktreeBase,
         identity: extras.identity,
       });
-  const promptConfig = mainSessionFork ? undefined : (agentConfig ?? fallbackAgentConfig(type));
-  const composePrompt = (surface: ToolSurface): string =>
-    promptConfig === undefined
-      ? buildReadOnlySideConversationPrompt(options.mainSessionFork?.systemPrompt ?? "")
-      : buildAgentPrompt(promptConfig, effectiveCwd, env, parentSystemPrompt, {
-          ...extras,
-          toolSurface: surface,
-        });
+  const composePrompt = childPromptComposer(plan, preloaded.env, parentSystemPrompt, extras);
   const toolSurface = predictChildToolSurface({
     parentActiveTools: parentActiveToolNames(options.pi),
-    extensionsEnabled: extensions !== false,
-    toolNames,
-    disallowedTools: agentConfig?.disallowedTools,
+    extensionsEnabled: plan.selection.extensions !== false,
+    toolNames: plan.toolNames,
+    disallowedTools: plan.agentConfig?.disallowedTools,
   });
-  let systemPrompt = composePrompt(toolSurface);
+  return { parentSessionId, scratchDir, runtimeContext, composePrompt, toolSurface };
+}
 
+function childPromptComposer(
+  plan: ChildLoadPlan,
+  env: PreloadedChildInputs["env"],
+  parentSystemPrompt: string,
+  extras: PromptExtras,
+): (surface: ToolSurface) => string {
+  const { options } = plan;
+  if (options.mainSessionFork) {
+    return () => buildReadOnlySideConversationPrompt(options.mainSessionFork?.systemPrompt ?? "");
+  }
+  const promptConfig = plan.agentConfig ?? fallbackAgentConfig(plan.type);
+  return (surface) =>
+    buildAgentPrompt(promptConfig, plan.effectiveCwd, env, parentSystemPrompt, {
+      ...extras,
+      toolSurface: surface,
+    });
+}
+
+interface ChildLoaderParts {
+  agentDir: string;
+  noExtensions: boolean;
+  filter: ChildExtensionFilter;
+  childToolScope: ChildToolScopeSlot;
+  childCompaction: ReturnType<typeof createChildCompactionBridge>;
+  runtimeContext: string | undefined;
+  getSystemPrompt: () => string;
+}
+
+function createChildLoader(plan: ChildLoadPlan, parts: ChildLoaderParts): DefaultResourceLoader {
+  const { options } = plan;
+  const skills = plan.selection.skills;
   const noSkills =
     options.mainSessionFork !== undefined || skills === false || Array.isArray(skills);
+  const loaderOptions: LoaderOptions = {
+    cwd: plan.configCwd,
+    agentDir: parts.agentDir,
+    noExtensions: parts.noExtensions,
+    additionalExtensionPaths: parts.filter.additionalExtensionPaths,
+    extensionsOverride: parts.filter.override,
+    extensionFactories: childExtensionFactories({
+      options,
+      subagentStatusSource: plan.subagentStatusSource,
+      noExtensions: parts.noExtensions,
+      childToolScope: parts.childToolScope,
+      fileReadOnly: plan.fileReadOnly,
+      childCompaction: parts.childCompaction,
+      runtimeContext: parts.runtimeContext,
+    }),
+    noSkills,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    systemPromptOverride: parts.getSystemPrompt,
+    appendSystemPromptOverride: () => [],
+  };
+  return options.createResourceLoader
+    ? options.createResourceLoader(loaderOptions)
+    : new DefaultResourceLoader(loaderOptions);
+}
+
+export async function prepareAgentResourceLoader(
+  ctx: ExtensionContext,
+  type: SubagentType,
+  options: RunOptions,
+): Promise<LoadedChildContext> {
+  const plan = planChildLoad(ctx, type, options);
+  const preloaded = await preloadChildInputs(plan);
+  const prompt = planChildPrompt(ctx, plan, preloaded);
+  let systemPrompt = prompt.composePrompt(prompt.toolSurface);
+  const getSystemPrompt = () => systemPrompt;
+
   const agentDir = getAgentDir();
-
   const { extNames, narrowing } = parseExtSelectors(
-    options.isolated || options.readOnly ? [] : (agentConfig?.extSelectors ?? []),
+    options.isolated || options.readOnly ? [] : (plan.agentConfig?.extSelectors ?? []),
   );
+  const { extensions, excludeExtensions } = plan.selection;
   const noExtensions = extensions === false;
-
-  const extensionsSpec = Array.isArray(extensions)
-    ? parseExtensionsSpec(extensions, configCwd)
-    : undefined;
-  const keepNames = extensionsSpec?.names ?? new Set<string>();
-  const excludeNames = new Set((excludeExtensions ?? []).map((n) => n.toLowerCase()));
-  const hasExcludes = excludeNames.size > 0;
-  const loadAll = extensions === true || extensionsSpec?.wildcard === true;
-  const additionalExtensionPaths = extensionsSpec?.paths.length ? extensionsSpec.paths : undefined;
-  let discoveredNames: Set<string> | undefined;
-  const keepExtension = (extension: { path: string }) =>
-    shouldKeepExtension(extension.path, { loadAll, keepNames, excludeNames });
-  let overrideBase: LoadExtensionsResult | undefined;
-  let ownedExtensions: LoadExtensionsResult | undefined;
-  const extensionsOverride: ((base: LoadExtensionsResult) => LoadExtensionsResult) | undefined =
-    noExtensions || (loadAll && !hasExcludes)
-      ? undefined
-      : (base) => {
-          overrideBase = base;
-          discoveredNames = new Set(
-            base.extensions.flatMap((e) => extensionCanonicalNames(e.path)),
-          );
-          ownedExtensions = { ...base, extensions: base.extensions.filter(keepExtension) };
-          return ownedExtensions;
-        };
-
+  const filter = new ChildExtensionFilter(extensions, excludeExtensions, plan.configCwd);
   const childToolScope: ChildToolScopeSlot = { searchLoaded: new Set() };
   const childCompaction = createChildCompactionBridge({
     parentSessionId: ctx.sessionManager?.getSessionId?.(),
@@ -429,128 +521,30 @@ export async function prepareAgentResourceLoader(
     onError: (message) =>
       options.onToolActivity?.({ type: "end", toolName: `extension-error:${message}` }),
   });
-  const loaderOptions: ConstructorParameters<typeof DefaultResourceLoader>[0] = {
-    cwd: configCwd,
+  const loader = createChildLoader(plan, {
     agentDir,
     noExtensions,
-    additionalExtensionPaths,
-    extensionsOverride,
-    extensionFactories: [
-      ...(options.fastMode
-        ? [
-            {
-              name: "subagent-fast-mode",
-              hidden: true,
-              factory: createChildFastModeExtension(
-                options.nestedRuntime?.manager ?? options,
-                options.fastModeGeneration ?? 1,
-                options.fastMode,
-              ),
-            },
-          ]
-        : []),
-      ...(options.daybreak
-        ? [
-            {
-              name: "subagent-daybreak",
-              hidden: true,
-              factory: createChildDaybreakExtension(
-                options.nestedRuntime?.manager ?? options,
-                options.daybreakGeneration ?? 1,
-                options.daybreak,
-              ),
-            },
-          ]
-        : []),
-      ...(subagentStatusSource
-        ? [
-            {
-              name: "subagent-status",
-              hidden: true,
-              factory: (childPi: ExtensionAPI) =>
-                registerSubagentStatusMessage(childPi, subagentStatusSource),
-            },
-          ]
-        : []),
-      ...(noExtensions
-        ? []
-        : [
-            {
-              name: "subagent-tool-search",
-              hidden: true,
-              factory: createChildToolSearchExtension(
-                (name) => childToolScope.isReachable?.(name) === true,
-                (names) => {
-                  for (const name of names) childToolScope.searchLoaded.add(name);
-                },
-                fileReadOnly,
-              ),
-            },
-          ]),
-      ...(childCompaction ? [childCompaction.extension] : []),
-      ...(runtimeContext
-        ? [
-            {
-              name: "subagent-runtime-context-reanchor",
-              hidden: true,
-              factory: createSubagentRuntimeContextReanchorExtension(runtimeContext),
-            },
-          ]
-        : []),
-      ...(!options.resumeSessionFile && !options.mainSessionFork
-        ? [
-            {
-              name: "subagent-cache-ttl",
-              hidden: true,
-              factory: createSubagentCacheTtlExtension(),
-            },
-          ]
-        : []),
-    ],
-    noSkills,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    systemPromptOverride: () => systemPrompt,
-    appendSystemPromptOverride: () => [],
-  };
-  const loader = options.createResourceLoader
-    ? options.createResourceLoader(loaderOptions)
-    : new DefaultResourceLoader(loaderOptions);
-  await runInChildSessionContext(() => loader.reload());
-  {
-    const base = overrideBase;
-    const owned = ownedExtensions;
-    const loaded = base?.extensions ?? loader.getExtensions().extensions;
-    await warmExtensionPackageNames(loaded.map((extension) => extension.path));
-    if (base !== undefined && owned !== undefined) {
-      discoveredNames = new Set(base.extensions.flatMap((e) => extensionCanonicalNames(e.path)));
-      owned.extensions = base.extensions.filter(keepExtension);
-    }
-  }
-
-  emitLoaderWarnings({
-    type,
-    agentConfig,
-    options,
-    loader,
-    noExtensions,
-    hasExcludes,
-    discoveredNames,
-    excludeNames,
-    keepNames,
-    extNames,
+    filter,
+    childToolScope,
+    childCompaction,
+    runtimeContext: prompt.runtimeContext,
+    getSystemPrompt,
   });
+  await runInChildSessionContext(() => loader.reload());
+  await filter.settleAfterReload(loader);
+
+  const { agentConfig } = plan;
+  emitLoaderWarnings({ type, agentConfig, options, loader, noExtensions, filter, extNames });
 
   return {
     agentConfig,
-    effectiveCwd,
-    configCwd,
-    effectiveMaxDepth,
-    toolNames,
-    fileReadOnly,
-    parentSessionId,
-    scratchDir,
+    effectiveCwd: plan.effectiveCwd,
+    configCwd: plan.configCwd,
+    effectiveMaxDepth: plan.effectiveMaxDepth,
+    toolNames: plan.toolNames,
+    fileReadOnly: plan.fileReadOnly,
+    parentSessionId: prompt.parentSessionId,
+    scratchDir: prompt.scratchDir,
     agentDir,
     noExtensions,
     extNames,
@@ -558,92 +552,14 @@ export async function prepareAgentResourceLoader(
     childToolScope,
     childCompaction,
     loader,
-    toolSurface,
-    composePrompt,
-    getSystemPrompt: () => systemPrompt,
+    toolSurface: prompt.toolSurface,
+    composePrompt: prompt.composePrompt,
+    getSystemPrompt,
     setSystemPrompt: (value: string) => {
       systemPrompt = value;
     },
-    runtimeContext,
+    runtimeContext: prompt.runtimeContext,
   };
-}
-
-function emitLoaderWarnings(params: {
-  type: SubagentType;
-  agentConfig: AgentConfig | undefined;
-  options: RunOptions;
-  loader: DefaultResourceLoader;
-  noExtensions: boolean;
-  hasExcludes: boolean;
-  discoveredNames: Set<string> | undefined;
-  excludeNames: Set<string>;
-  keepNames: Set<string>;
-  extNames: Set<string>;
-}): void {
-  const {
-    type,
-    agentConfig,
-    options,
-    loader,
-    noExtensions,
-    hasExcludes,
-    discoveredNames,
-    excludeNames,
-    keepNames,
-    extNames,
-  } = params;
-
-  if (agentConfig?.builtinToolNames?.length) {
-    const knownBuiltins = new Set(BUILTIN_TOOL_NAMES);
-    for (const name of agentConfig.builtinToolNames) {
-      if (!knownBuiltins.has(name)) {
-        options.onToolActivity?.({
-          type: "end",
-          toolName: `tools-error:tool "${name}" requested by agent "${type}" is not a known built-in`,
-        });
-      }
-    }
-  }
-
-  if (hasExcludes && noExtensions) {
-    options.onToolActivity?.({
-      type: "end",
-      toolName: `extension-error:exclude_extensions has no effect for agent "${type}" — extensions: false loads nothing`,
-    });
-  }
-  if (hasExcludes && discoveredNames) {
-    for (const name of excludeNames) {
-      if (!discoveredNames.has(name)) {
-        options.onToolActivity?.({
-          type: "end",
-          toolName: `extension-error:exclude_extensions: "${name}" for agent "${type}" did not match any discovered extension`,
-        });
-      }
-    }
-  }
-  if (keepNames.size > 0 || extNames.size > 0) {
-    const survivingNames = new Set(
-      loader.getExtensions().extensions.flatMap((e) => extensionCanonicalNames(e.path)),
-    );
-    for (const name of keepNames) {
-      if (!survivingNames.has(name)) {
-        options.onToolActivity?.({
-          type: "end",
-          toolName: excludeNames.has(name)
-            ? `extension-error:extension "${name}" is in both extensions: and exclude_extensions: for agent "${type}" — exclude wins`
-            : `extension-error:extension "${name}" requested by agent "${type}" was not loaded`,
-        });
-      }
-    }
-    for (const name of extNames) {
-      if (!survivingNames.has(name)) {
-        options.onToolActivity?.({
-          type: "end",
-          toolName: `extension-error:ext:${name} referenced by agent "${type}" but extension "${name}" is not loaded (check extensions:/exclude_extensions:)`,
-        });
-      }
-    }
-  }
 }
 
 export async function createAndBindChildSession(
@@ -652,233 +568,44 @@ export async function createAndBindChildSession(
   options: RunOptions,
   loaded: LoadedChildContext,
 ): Promise<PreparedChildSession> {
-  const {
-    agentConfig,
-    effectiveCwd,
-    configCwd,
-    effectiveMaxDepth,
-    toolNames,
-    fileReadOnly,
-    parentSessionId,
-    scratchDir,
-    agentDir,
-    noExtensions,
-    extNames,
-    narrowing,
-    childToolScope,
-    childCompaction,
-    loader,
-    toolSurface,
-    composePrompt,
-    getSystemPrompt,
-    setSystemPrompt,
-    runtimeContext,
-  } = loaded;
-
-  const locked = agentConfig?.modelLocked === true;
-  let model = ctx.model;
-  let thinkingLevel = locked
-    ? agentConfig?.thinking
-    : (options.thinkingLevel ?? agentConfig?.thinking);
-  if (options.mainSessionFork) {
-    model = options.mainSessionFork.model;
-    thinkingLevel = options.mainSessionFork.thinkingLevel;
-  } else if (locked) {
-    model = resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model);
-  } else if (options.model) {
-    model = options.model;
-  } else {
-    model = resolveDefaultModel(ctx.model, ctx.modelRegistry, agentConfig?.model);
-  }
-
-  const disallowedNames = [
-    ...(agentConfig?.disallowedTools ?? []),
-    ...(fileReadOnly ? READ_ONLY_DENIED_TOOL_NAMES : []),
-  ];
-  const disallowedSet = disallowedNames.length > 0 ? new Set(disallowedNames) : undefined;
-
-  const messagingTools = options.nestedRuntime
-    ? [
-        createAgentMessageTool({
-          manager: options.nestedRuntime.manager,
-          pi: options.pi,
-          senderAgentId: options.nestedRuntime.parentAgentId,
-        }),
-        createScopedSubagentTreeTool({
-          manager: options.nestedRuntime.manager,
-          agentId: options.nestedRuntime.parentAgentId,
-        }),
-      ]
-    : [];
+  const { agentConfig, childCompaction, runtimeContext } = loaded;
+  const { model, thinkingLevel } = resolveChildModel(ctx, options, agentConfig);
+  const disallowedSet = disallowedToolSet(loaded);
+  const messagingTools = createMessagingTools(options);
   const alwaysToolNames = new Set(messagingTools.map((tool) => tool.name));
-
-  const nestedRuntime =
-    options.nestedRuntime && options.nestedRuntime.depth < effectiveMaxDepth
-      ? options.nestedRuntime
-      : undefined;
-  const nestedTools =
-    agentConfig?.allowedSubagents && nestedRuntime && !options.isolated && !options.readOnly
-      ? await createNestedSubagentTools({
-          manager: nestedRuntime.manager,
-          pi: options.pi,
-          parentAgentId: nestedRuntime.parentAgentId,
-          depth: nestedRuntime.depth,
-          maxSubagentDepth: effectiveMaxDepth,
-          allowedSubagents: agentConfig.allowedSubagents,
-          configCwd,
-        })
-      : [];
+  const nestedRequest = nestedToolsRequest(options, loaded);
+  const nestedTools = nestedRequest ? await createNestedSubagentTools(nestedRequest) : [];
   const nestedToolNames = new Set(nestedTools.map((tool) => tool.name));
-  const childTools = [...messagingTools, ...nestedTools];
+  const gate: ChildToolGateNames = { disallowedSet, nestedToolNames, alwaysToolNames };
 
   const { sessionTools, sessionExcludeTools } = computeChildToolGate({
-    noExtensions,
-    toolNames,
-    disallowedSet,
-    nestedToolNames,
-    alwaysToolNames,
+    noExtensions: loaded.noExtensions,
+    toolNames: loaded.toolNames,
+    ...gate,
   });
-
-  const settingsManager = SettingsManager.create(configCwd, agentDir);
-  const configuredSessionDir = resolveConfiguredSessionDir(agentConfig?.sessionDir, effectiveCwd);
-  const defaultSessionDir =
-    process.env.PI_CODING_AGENT_SESSION_DIR ?? settingsManager.getSessionDir?.();
-  const persistSession = agentConfig?.persistSession ?? getRememberAgents();
-  const sessionManager = options.mainSessionFork
-    ? options.mainSessionFork.sessionManager
-    : options.resumeSessionFile
-      ? SessionManager.open(
-          options.resumeSessionFile,
-          configuredSessionDir ?? defaultSessionDir ?? dirname(resolve(options.resumeSessionFile)),
-        )
-      : persistSession
-        ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
-            parentSession: ctx.sessionManager?.getSessionFile?.(),
-          })
-        : SessionManager.inMemory(effectiveCwd);
-
-  // SAFETY: Supported Pi registries may expose the optional runtime field before their public facade types do.
-  const registryFacade = Object(ctx.modelRegistry) as ModelRegistryWithRuntime;
-  const parentModelRuntime = registryFacade.runtime;
-  const sessionOpts: Parameters<typeof createAgentSession>[0] & {
-    modelRegistry: ExtensionContext["modelRegistry"];
-    modelRuntime?: unknown;
-  } = {
-    cwd: effectiveCwd,
-    agentDir,
-    sessionManager,
+  const settingsManager = SettingsManager.create(loaded.configCwd, loaded.agentDir);
+  const sessionOpts = childSessionOptions(ctx, loaded, {
+    sessionManager: openChildSessionManager(ctx, options, loaded, settingsManager),
     settingsManager,
-    modelRegistry: ctx.modelRegistry,
-    // SAFETY: This compatibility field comes from the same parent registry facade passed above.
-    ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
     model,
     tools: sessionTools,
-    customTools: childTools,
-    resourceLoader: withLiveSystemPrompt(loader, getSystemPrompt),
-  };
-  if (sessionExcludeTools) {
-    sessionOpts.excludeTools = sessionExcludeTools;
-  }
-  if (thinkingLevel) {
-    sessionOpts.thinkingLevel = thinkingLevel;
-  }
+    customTools: [...messagingTools, ...nestedTools],
+    excludeTools: sessionExcludeTools,
+    thinkingLevel,
+  });
 
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
   const childSessionId = session.sessionManager.getSessionId();
-  registerChildSessionId(childSessionId);
-  if (parentSessionId) registerScratchRoot(childSessionId, scratchRootFor(parentSessionId));
-  childCompaction?.bindSession(session);
+  registerChildSession(session, childSessionId, loaded);
+  labelChildSession(ctx, session, type, options, agentConfig);
+  const scratchNotice = reconcileScratchDir(session, childSessionId, loaded.scratchDir);
 
-  const baseSessionName = agentConfig?.name ?? type;
-  session.setSessionName(
-    options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
-  );
-  if (!options.resumeSessionFile) {
-    session.sessionManager.appendCustomEntry(SUBAGENT_SESSION_MARKER, {
-      schemaVersion: 1,
-      agentId: options.agentId ?? null,
-      agentType: type,
-      parentSessionId: ctx.sessionManager?.getSessionId?.() ?? null,
-      ...(options.rootSessionId !== undefined && { rootSessionId: options.rootSessionId }),
-    });
-  }
-
-  let scratchNotice: string | undefined;
-  if (scratchDir) {
-    const recorded = session.sessionManager
-      .getEntries()
-      .findLast((entry) => entry.type === "custom" && entry.customType === SUBAGENT_SCRATCH_ENTRY);
-    const recordedData = recorded?.type === "custom" ? recorded.data : undefined;
-    const previous =
-      isJsonRecord(recordedData) && isString(recordedData["scratchDir"])
-        ? recordedData["scratchDir"]
-        : undefined;
-    if (previous !== scratchDir) {
-      if (previous) {
-        scratchNotice = scratchChangedNotice(previous, scratchDir);
-        setPreviousScratchDir(childSessionId, previous);
-      }
-      session.sessionManager.appendCustomEntry(SUBAGENT_SCRATCH_ENTRY, { scratchDir });
-    }
-  }
-
-  const activeBeforeBind = new Set(session.getActiveToolNames());
-  const inactiveBeforeBind = new Set(
-    session
-      .getAllTools()
-      .map((tool) => tool.name)
-      .filter((name) => !activeBeforeBind.has(name)),
-  );
-  try {
-    await session.bindExtensions({
-      onError: (err) => {
-        options.onToolActivity?.({
-          type: "end",
-          toolName: `extension-error:${err.extensionPath}`,
-        });
-      },
-    });
-  } catch (error) {
-    unregisterChildSessionId(childSessionId);
-    unregisterScratchRoot(childSessionId);
-    childCompaction?.dispose();
-    throw error;
-  }
-  if (options.nestedRuntime && options.agentId) {
-    reconcileChildFastMode(session.sessionManager.getSessionId(), {
-      id: options.agentId,
-      manager: options.nestedRuntime.manager,
-    });
-    reconcileChildDaybreak(session.sessionManager.getSessionId(), {
-      id: options.agentId,
-      manager: options.nestedRuntime.manager,
-    });
-  }
-
-  if (!noExtensions) {
-    const isReachable = installExtensionToolScope(session, {
-      loader,
-      toolNames,
-      disallowedSet,
-      extNames,
-      narrowing,
-      nestedToolNames,
-      alwaysToolNames,
-      searchLoaded: childToolScope.searchLoaded,
-      inactiveBeforeBind,
-    });
-    childToolScope.isReachable = isReachable;
-    restrictSessionToolScope(session.sessionManager, isReachable);
-  }
-  if (fileReadOnly) guardSessionReadOnlyToolCalls(session.sessionManager);
-
-  if (!options.mainSessionFork) {
-    const observed = observedChildToolSurface(session, childToolScope.isReachable);
-    if (!sameToolGuidance(toolSurface, observed)) {
-      setSystemPrompt(composePrompt(observed));
-      session.setActiveToolsByName(session.getActiveToolNames());
-    }
-  }
+  const inactiveBeforeBind = inactiveToolNames(session);
+  await bindChildExtensions(session, childSessionId, options, loaded);
+  reconcileChildRuntimeToggles(session, options);
+  applyChildToolScope(session, loaded, gate, inactiveBeforeBind);
+  if (loaded.fileReadOnly) guardSessionReadOnlyToolCalls(session.sessionManager);
+  refreshObservedToolGuidance(session, options, loaded);
 
   options.onSessionCreated?.(session);
 

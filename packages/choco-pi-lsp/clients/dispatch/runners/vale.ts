@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { arr, obj, opt, str, unknown, compile } from "@earendil-works/pi-schema";
+import { arr, obj, opt, str, unknown, compile, type Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -28,35 +28,26 @@ function findValeConfig(cwd: string): string | undefined {
   return undefined;
 }
 
+const ValeAlertSchema = obj(
+  {
+    Line: opt(finiteNum()),
+    Column: opt(finiteNum()),
+    Severity: opt(str()),
+    Message: opt(str()),
+    Check: opt(str()),
+    Action: opt(unknown()),
+  },
+  { open: true },
+);
+type ValeAlert = Static<typeof ValeAlertSchema>;
+
 const ValeOutputSchema = obj(
   {
     Data: opt(
       obj(
         {
           Files: opt(
-            arr(
-              obj(
-                {
-                  Path: opt(str()),
-                  Alerts: opt(
-                    arr(
-                      obj(
-                        {
-                          Line: opt(finiteNum()),
-                          Column: opt(finiteNum()),
-                          Severity: opt(str()),
-                          Message: opt(str()),
-                          Check: opt(str()),
-                          Action: opt(unknown()),
-                        },
-                        { open: true },
-                      ),
-                    ),
-                  ),
-                },
-                { open: true },
-              ),
-            ),
+            arr(obj({ Path: opt(str()), Alerts: opt(arr(ValeAlertSchema)) }, { open: true })),
           ),
         },
         { open: true },
@@ -71,51 +62,43 @@ interface SeverityMap {
   [severity: string]: "error" | "warning" | "info";
 }
 
-function parseValeOutput(raw: string, filePath: string): Diagnostic[] {
-  const diagnostics: Diagnostic[] = [];
+const VALE_SEVERITY: SeverityMap = {
+  error: "error",
+  warning: "warning",
+  info: "info",
+  suggestion: "info",
+};
 
-  if (!raw.trim()) return diagnostics;
+function valeDiagnostic(alert: ValeAlert, message: string, filePath: string): Diagnostic {
+  const severity = VALE_SEVERITY[alert.Severity?.toLowerCase() ?? ""] ?? "warning";
+  return {
+    id: `vale-${alert.Line}-${alert.Check ?? "unknown"}`,
+    message: `[${alert.Check ?? "vale"}] ${message}`,
+    filePath,
+    line: alert.Line ?? 1,
+    column: alert.Column ?? 1,
+    severity,
+    semantic: severity === "error" ? "blocking" : "warning",
+    tool: "vale",
+    rule: alert.Check ?? "vale",
+    fixable: false,
+  };
+}
+
+function parseValeOutput(raw: string, filePath: string): Diagnostic[] {
+  if (!raw.trim()) return [];
 
   try {
-    const parsed = JSON.parse(raw);
-    if (!isValeOutput(parsed)) return diagnostics;
-
-    const files = parsed.Data?.Files;
-    if (!files) return diagnostics;
-
-    for (const file of files) {
-      if (!file.Alerts) continue;
-
-      for (const alert of file.Alerts) {
-        if (!alert.Message) continue;
-
-        const severityMap: SeverityMap = {
-          error: "error",
-          warning: "warning",
-          info: "info",
-          suggestion: "info",
-        };
-        const severity = severityMap[alert.Severity?.toLowerCase() ?? ""] ?? "warning";
-
-        diagnostics.push({
-          id: `vale-${alert.Line}-${alert.Check ?? "unknown"}`,
-          message: `[${alert.Check ?? "vale"}] ${alert.Message}`,
-          filePath,
-          line: alert.Line ?? 1,
-          column: alert.Column ?? 1,
-          severity,
-          semantic: severity === "error" ? "blocking" : "warning",
-          tool: "vale",
-          rule: alert.Check ?? "vale",
-          fixable: false,
-        });
-      }
-    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValeOutput(parsed)) return [];
+    return (parsed.Data?.Files ?? []).flatMap((file) =>
+      (file.Alerts ?? []).flatMap((alert) =>
+        alert.Message ? [valeDiagnostic(alert, alert.Message, filePath)] : [],
+      ),
+    );
   } catch {
-    return diagnostics;
+    return [];
   }
-
-  return diagnostics;
 }
 
 const valeRunner: RunnerDefinition = {

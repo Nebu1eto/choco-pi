@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { arr, compile, nullable, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { incrementDegradationCount } from "../../degradation-ledger.ts";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync, type SpawnResult } from "../../safe-spawn.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { PRIORITY } from "../priorities.ts";
@@ -15,13 +17,19 @@ import {
   startHostStallSampler,
 } from "./utils/availability-policy.ts";
 
-interface PSAnalyzerResult {
-  RuleName?: string;
-  Severity?: string;
-  Line?: number;
-  Column?: number;
-  Message?: string;
-}
+const PSAnalyzerResultSchema = obj(
+  {
+    RuleName: opt(nullable(str())),
+    Severity: opt(nullable(str())),
+    Line: opt(nullable(finiteNum())),
+    Column: opt(nullable(finiteNum())),
+    Message: opt(nullable(str())),
+  },
+  { open: true },
+);
+const isPSAnalyzerOutput = compile(
+  union([PSAnalyzerResultSchema, arr(PSAnalyzerResultSchema)]),
+).check;
 
 const PS_SCRIPT = `
 param([string]$FilePath)
@@ -188,27 +196,29 @@ async function checkModuleAvailable(cmd: string): Promise<boolean> {
   return false;
 }
 
+function psAnalyzerSeverity(label: string): "error" | "warning" | "info" {
+  const sev = label.toLowerCase();
+  if (sev === "error" || sev === "parseerror") return "error";
+  if (sev === "information") return "info";
+  return "warning";
+}
+
 function parsePSAnalyzerOutput(raw: string, filePath: string): Diagnostic[] | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed === "[]") return [];
-  let parsed: PSAnalyzerResult | PSAnalyzerResult[];
+  let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }
+  if (!isPSAnalyzerOutput(parsed)) return null;
   const items = Array.isArray(parsed) ? parsed : [parsed];
   return items
     .filter((item) => item.Message && item.Line)
     .map((item) => {
-      const sev = (item.Severity ?? "Warning").toLowerCase();
-      const severity: "error" | "warning" | "info" =
-        sev === "error" || sev === "parseerror"
-          ? "error"
-          : sev === "information"
-            ? "info"
-            : "warning";
+      const severity = psAnalyzerSeverity(item.Severity ?? "Warning");
       const rule = item.RuleName ?? "PSScriptAnalyzer";
       return {
         id: `psscriptanalyzer-${rule}-${item.Line}`,
@@ -225,6 +235,158 @@ function parsePSAnalyzerOutput(raw: string, filePath: string): Diagnostic[] | nu
     });
 }
 
+type PsLatch = ReturnType<typeof createAvailabilityLatch>;
+
+interface PsAnalysisRun {
+  cmd: string;
+  execLatch: PsLatch;
+  result: SpawnResult;
+  hostStallMs: number;
+  elapsedMs: number;
+}
+
+function skippedResult(): RunnerResult {
+  return { status: "skipped", diagnostics: [], semantic: "none" };
+}
+
+function execLatchFor(cmd: string): PsLatch {
+  const existing = psExecLatchByCmd.get(cmd);
+  if (existing) return existing;
+  const latch = createAvailabilityLatch();
+  psExecLatchByCmd.set(cmd, latch);
+  return latch;
+}
+
+async function runPsAnalysis(
+  cmd: string,
+  execLatch: PsLatch,
+  tmpScript: string,
+  absPath: string,
+): Promise<PsAnalysisRun> {
+  const sampler = startHostStallSampler();
+  const startedAt = Date.now();
+  const result = await spawnPs(cmd, [
+    "-NoProfile",
+    "-NonInteractive",
+    "-File",
+    tmpScript,
+    "-FilePath",
+    absPath,
+  ]);
+  const hostStallMs = sampler.stop();
+  return { cmd, execLatch, result, hostStallMs, elapsedMs: Date.now() - startedAt };
+}
+
+function noteExecUnavailable(run: PsAnalysisRun, verdict: AvailabilityClassification): void {
+  notePsDecision(run.execLatch, "psscriptanalyzer-exec", {
+    available: false,
+    outcome: verdict.outcome,
+    cause: verdict.cause,
+    elapsedMs: run.elapsedMs,
+    hostStallMs: run.hostStallMs,
+  });
+}
+
+function recordPsDegradation(reason: string): void {
+  incrementDegradationCount({ kind: "grammar-blocked", subject: "psscriptanalyzer", reason });
+}
+
+function transientUnlessClassified(
+  classified: AvailabilityClassification,
+): AvailabilityClassification {
+  if (classified.outcome === "transient") return classified;
+  return { outcome: "transient", cause: "probe-rejected" };
+}
+
+function recordCrashedAnalysis(run: PsAnalysisRun): RunnerResult {
+  const classified = classifyProbeFailure(run.result, { hostStallMs: run.hostStallMs });
+  noteExecUnavailable(run, transientUnlessClassified(classified));
+  recordPsDegradation(
+    `PowerShell (${run.cmd}) -File analysis exited with no status -- crash or signal-killed process`,
+  );
+  return skippedResult();
+}
+
+function isExecutionPolicyDenial(stderrText: string): boolean {
+  return (
+    /securityerror/i.test(stderrText) &&
+    (/execution polic(y|ies)/i.test(stderrText) ||
+      /running scripts is disabled/i.test(stderrText) ||
+      /unauthorizedaccess/i.test(stderrText))
+  );
+}
+
+function failedAnalysisReason(
+  cmd: string,
+  status: number,
+  stderrText: string,
+  policyDenied: boolean,
+): string {
+  if (policyDenied) {
+    return `PowerShell execution policy blocked -File analysis for ${cmd}: ${stderrText.trim().split("\n")[0] || "SecurityError"}`;
+  }
+  return `PowerShell -File analysis for ${cmd} exited ${status}: ${stderrText.trim().slice(0, 200) || "no stderr"}`;
+}
+
+function recordFailedAnalysis(run: PsAnalysisRun, status: number): RunnerResult {
+  const stderrText = run.result.stderr ?? "";
+  const policyDenied = isExecutionPolicyDenial(stderrText);
+  const classified = classifyProbeFailure(run.result, { hostStallMs: run.hostStallMs });
+  noteExecUnavailable(
+    run,
+    policyDenied
+      ? { outcome: "non-installable", cause: "policy-denied" }
+      : transientUnlessClassified(classified),
+  );
+  recordPsDegradation(failedAnalysisReason(run.cmd, status, stderrText, policyDenied));
+  return skippedResult();
+}
+
+function recordUnreadableStdout(run: PsAnalysisRun): RunnerResult {
+  const unreadableReason = run.result.stdout.trim() ? "unparseable" : "empty";
+  logAvailabilityDecision({
+    tool: "psscriptanalyzer-stdout",
+    verdict: "unavailable",
+    outcome: "transient",
+    cause: "empty-result",
+    elapsedMs: run.elapsedMs,
+    latched: false,
+    hostStallMs: run.hostStallMs,
+    budgetMs: PS_TIMEOUT_MS,
+  });
+  recordPsDegradation(
+    `PowerShell -File analysis for ${run.cmd} exited 0 but stdout was ${unreadableReason}`,
+  );
+  return skippedResult();
+}
+
+function psAnalyzerResult(diagnostics: Diagnostic[]): RunnerResult {
+  if (diagnostics.length === 0) {
+    return { status: "succeeded", diagnostics: [], semantic: "none" };
+  }
+  const hasErrors = diagnostics.some((d) => d.severity === "error");
+  return {
+    status: hasErrors ? "failed" : "succeeded",
+    diagnostics,
+    semantic: hasErrors ? "blocking" : "warning",
+  };
+}
+
+function interpretPsAnalysis(run: PsAnalysisRun, filePath: string): RunnerResult {
+  if (run.result.status === null) return recordCrashedAnalysis(run);
+  if (run.result.status !== 0) return recordFailedAnalysis(run, run.result.status);
+  if (run.execLatch.read() === null) {
+    notePsDecision(run.execLatch, "psscriptanalyzer-exec", {
+      available: true,
+      elapsedMs: run.elapsedMs,
+      hostStallMs: run.hostStallMs,
+    });
+  }
+  const diagnostics = parsePSAnalyzerOutput(run.result.stdout, filePath);
+  if (diagnostics === null) return recordUnreadableStdout(run);
+  return psAnalyzerResult(diagnostics);
+}
+
 const psScriptAnalyzerRunner: RunnerDefinition = {
   id: "psscriptanalyzer",
   appliesTo: ["powershell"],
@@ -234,20 +396,11 @@ const psScriptAnalyzerRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cmd = await resolvePowerShellCmd();
-    if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
+    if (!cmd) return skippedResult();
+    if (!(await checkModuleAvailable(cmd))) return skippedResult();
 
-    if (!(await checkModuleAvailable(cmd))) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
-
-    let execLatch = psExecLatchByCmd.get(cmd);
-    if (!execLatch) {
-      execLatch = createAvailabilityLatch();
-      psExecLatchByCmd.set(cmd, execLatch);
-    }
-    if (execLatch.read() === false) {
-      return { status: "skipped", diagnostics: [], semantic: "none" };
-    }
+    const execLatch = execLatchFor(cmd);
+    if (execLatch.read() === false) return skippedResult();
 
     const cwd = ctx.cwd || process.cwd();
     const absPath = path.resolve(cwd, ctx.filePath);
@@ -256,114 +409,8 @@ const psScriptAnalyzerRunner: RunnerDefinition = {
     await fs.writeFile(tmpScript, PS_SCRIPT, "utf-8");
 
     try {
-      const sampler = startHostStallSampler();
-      const startedAt = Date.now();
-      const result = await spawnPs(cmd, [
-        "-NoProfile",
-        "-NonInteractive",
-        "-File",
-        tmpScript,
-        "-FilePath",
-        absPath,
-      ]);
-      const hostStallMs = sampler.stop();
-      const elapsedMs = Date.now() - startedAt;
-
-      if (result.status === null) {
-        const classified = classifyProbeFailure(result, { hostStallMs });
-        let { outcome, cause } = classified;
-        if (outcome !== "transient") {
-          outcome = "transient";
-          cause = "probe-rejected";
-        }
-        notePsDecision(execLatch, "psscriptanalyzer-exec", {
-          available: false,
-          outcome,
-          cause,
-          elapsedMs,
-          hostStallMs,
-        });
-        incrementDegradationCount({
-          kind: "grammar-blocked",
-          subject: "psscriptanalyzer",
-          reason: `PowerShell (${cmd}) -File analysis exited with no status -- crash or signal-killed process`,
-        });
-        return { status: "skipped", diagnostics: [], semantic: "none" };
-      }
-
-      if (result.status !== 0) {
-        const stderrText = result.stderr ?? "";
-        const policyDenied =
-          /securityerror/i.test(stderrText) &&
-          (/execution polic(y|ies)/i.test(stderrText) ||
-            /running scripts is disabled/i.test(stderrText) ||
-            /unauthorizedaccess/i.test(stderrText));
-        const classified = classifyProbeFailure(result, { hostStallMs });
-        let { outcome, cause } = classified;
-        if (policyDenied) {
-          outcome = "non-installable";
-          cause = "policy-denied";
-        } else if (outcome !== "transient") {
-          outcome = "transient";
-          cause = "probe-rejected";
-        }
-        notePsDecision(execLatch, "psscriptanalyzer-exec", {
-          available: false,
-          outcome,
-          cause,
-          elapsedMs,
-          hostStallMs,
-        });
-        incrementDegradationCount({
-          kind: "grammar-blocked",
-          subject: "psscriptanalyzer",
-          reason: policyDenied
-            ? `PowerShell execution policy blocked -File analysis for ${cmd}: ${stderrText.trim().split("\n")[0] || "SecurityError"}`
-            : `PowerShell -File analysis for ${cmd} exited ${result.status}: ${stderrText.trim().slice(0, 200) || "no stderr"}`,
-        });
-        return { status: "skipped", diagnostics: [], semantic: "none" };
-      }
-
-      if (execLatch.read() === null) {
-        notePsDecision(execLatch, "psscriptanalyzer-exec", {
-          available: true,
-          elapsedMs,
-          hostStallMs,
-        });
-      }
-
-      const diagnostics = parsePSAnalyzerOutput(result.stdout, ctx.filePath);
-
-      if (diagnostics === null) {
-        const unreadableReason = result.stdout.trim() ? "unparseable" : "empty";
-        logAvailabilityDecision({
-          tool: "psscriptanalyzer-stdout",
-          verdict: "unavailable",
-          outcome: "transient",
-          cause: "empty-result",
-          elapsedMs,
-          latched: false,
-          hostStallMs,
-          budgetMs: PS_TIMEOUT_MS,
-        });
-        incrementDegradationCount({
-          kind: "grammar-blocked",
-          subject: "psscriptanalyzer",
-          reason: `PowerShell -File analysis for ${cmd} exited 0 but stdout was ${unreadableReason}`,
-        });
-        return { status: "skipped", diagnostics: [], semantic: "none" };
-      }
-
-      if (diagnostics.length === 0) {
-        return { status: "succeeded", diagnostics: [], semantic: "none" };
-      }
-
-      const hasErrors = diagnostics.some((d) => d.severity === "error");
-      return {
-        status: hasErrors ? "failed" : "succeeded",
-        diagnostics,
-        semantic: hasErrors ? "blocking" : "warning",
-      };
+      const analysis = await runPsAnalysis(cmd, execLatch, tmpScript, absPath);
+      return interpretPsAnalysis(analysis, ctx.filePath);
     } finally {
       await fs.unlink(tmpScript).catch(() => {});
     }

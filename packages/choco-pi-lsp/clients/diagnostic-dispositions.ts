@@ -1,4 +1,15 @@
-import { compile, map, nullable, obj, opt, unknown } from "@earendil-works/pi-schema";
+import {
+  compile,
+  map,
+  nullable,
+  num,
+  obj,
+  oneOf,
+  opt,
+  str,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -8,6 +19,8 @@ import { publishDisposition } from "./disposition-publish.ts";
 import { getProjectDataDir } from "./file-utils.ts";
 import { normalizeMapKey } from "./path-utils.ts";
 import { lineContentHash } from "./read-guard.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
+import type { RuntimeGuard } from "../tools/runtime-values.ts";
 
 export interface DispositionCandidate {
   tool?: string;
@@ -38,6 +51,36 @@ const DispositionStateFileSchema = obj(
   { open: true },
 );
 const isDispositionStateFile = compile(DispositionStateFileSchema).check;
+
+const isDispositionEntry: RuntimeGuard<DispositionEntry> = compile(
+  obj(
+    {
+      disposition: oneOf(["false-positive", "suppress", "flagged"]),
+      reason: opt(str()),
+      createdAt: str(),
+      lastSeenAt: str(),
+      line: opt(num()),
+      lineText: opt(str()),
+    },
+    { open: true },
+  ),
+).check;
+
+function validDispositionEntries(
+  dispositions: Static<typeof DispositionStateFileSchema>["dispositions"],
+) {
+  if (!dispositions) return undefined;
+  const entries: Record<string, DispositionEntry> = {};
+  for (const [anchor, entry] of Object.entries(dispositions)) {
+    if (isDispositionEntry(entry)) entries[anchor] = entry;
+  }
+  return entries;
+}
+
+function parseDispositionState(parsed: LspBoundaryValue): DispositionStateFile {
+  if (!isDispositionStateFile(parsed)) return {};
+  return { ...parsed, dispositions: validDispositionEntries(parsed.dispositions) };
+}
 
 const deferredThisSession = new Set<string>();
 
@@ -150,7 +193,7 @@ function readState(cwd: string): DispositionStateFile {
   try {
     stat = dispositionStatSync(p);
   } catch {
-    if (stateCache && stateCache.path === p && stateCache.missing) {
+    if (stateCache?.path === p && stateCache.missing) {
       return stateCache.state;
     }
     const empty: DispositionStateFile = {};
@@ -158,8 +201,7 @@ function readState(cwd: string): DispositionStateFile {
     return empty;
   }
   if (
-    stateCache &&
-    stateCache.path === p &&
+    stateCache?.path === p &&
     !stateCache.missing &&
     stateCache.mtimeMs === stat.mtimeMs &&
     stateCache.size === stat.size
@@ -168,9 +210,7 @@ function readState(cwd: string): DispositionStateFile {
   }
   let state: DispositionStateFile;
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, "utf-8"));
-    // SAFETY: The shallow schema matches the legacy loader; individual fields remain guarded at use sites.
-    state = isDispositionStateFile(parsed) ? (parsed as DispositionStateFile) : {};
+    state = parseDispositionState(JSON.parse(fs.readFileSync(p, "utf-8")));
   } catch {
     state = {};
   }
@@ -186,9 +226,7 @@ function readState(cwd: string): DispositionStateFile {
 
 function deserializeState(contents: string | undefined): DispositionStateFile {
   try {
-    const parsed = JSON.parse(contents ?? "");
-    // SAFETY: The shallow schema matches the legacy loader; individual fields remain guarded at use sites.
-    return isDispositionStateFile(parsed) ? (parsed as DispositionStateFile) : {};
+    return parseDispositionState(JSON.parse(contents ?? ""));
   } catch {
     return {};
   }
@@ -259,8 +297,8 @@ function emitMarkTelemetry(
       reason,
       anchor,
       previousDisposition: existing?.disposition,
-      model: identity?.model || undefined,
-      provider: identity?.provider || undefined,
+      model: (identity?.model ?? "") || undefined,
+      provider: (identity?.provider ?? "") || undefined,
     });
     publishDisposition({
       cwd,
@@ -273,6 +311,35 @@ function emitMarkTelemetry(
       reason,
     });
   } catch {}
+}
+
+function capturedLineText(
+  target: DispositionMarkTarget,
+  existing: DispositionEntry | undefined,
+  capturesFixContext: boolean,
+): string | undefined {
+  if (!capturesFixContext) return existing?.lineText;
+  const lineIndex = target.line !== undefined ? target.line - 1 : -1;
+  return (target.content?.split(/\r?\n/)[lineIndex] ?? existing?.lineText)?.trim();
+}
+
+function nextDispositionEntry(
+  target: DispositionMarkTarget,
+  disposition: PersistedDisposition,
+  reason: string | undefined,
+  existing: DispositionEntry | undefined,
+): DispositionEntry {
+  const now = new Date().toISOString();
+  const capturesFixContext = disposition === "flagged";
+  const lineText = capturedLineText(target, existing, capturesFixContext);
+  return {
+    disposition,
+    reason: reason ?? existing?.reason,
+    createdAt: existing?.createdAt ?? now,
+    lastSeenAt: now,
+    line: capturesFixContext ? (target.line ?? existing?.line) : existing?.line,
+    lineText,
+  };
 }
 
 export function markDisposition(
@@ -291,23 +358,7 @@ export function markDisposition(
     return anchor;
   }
 
-  const now = new Date().toISOString();
-  const capturesFixContext = disposition === "flagged";
-  const lineText = capturesFixContext
-    ? (
-        target.content?.split(/\r?\n/)[target.line !== undefined ? target.line - 1 : -1] ??
-        existing?.lineText
-      )?.trim()
-    : existing?.lineText;
-  const entry: DispositionEntry = {
-    disposition,
-    reason: reason ?? existing?.reason,
-    createdAt: existing?.createdAt ?? now,
-    lastSeenAt: now,
-    line: capturesFixContext ? (target.line ?? existing?.line) : existing?.line,
-    lineText,
-  };
-  commitDisposition(cwd, anchor, entry);
+  commitDisposition(cwd, anchor, nextDispositionEntry(target, disposition, reason, existing));
   emitMarkTelemetry(cwd, target, disposition, anchor, reason, existing, identity);
   return anchor;
 }

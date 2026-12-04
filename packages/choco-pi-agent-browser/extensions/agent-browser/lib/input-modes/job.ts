@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import type { ArtifactVerificationSummary } from "../results/contracts.ts";
 import { summarizeNetworkFailures } from "../results/network.ts";
 import {
@@ -25,8 +26,8 @@ import {
   type CompiledAgentBrowserJob,
   type CompiledAgentBrowserJobStep,
   type CompiledAgentBrowserQaPreset,
-  type CompiledAgentBrowserSemanticAction,
 } from "./types.ts";
+import { formatAsStringConversion } from "../results/text.ts";
 
 type RequiredJobStringResult = { error: string } | { value: string };
 
@@ -86,7 +87,7 @@ function compileJobClickOrFillStep(
   if (compiled.error)
     return { error: compiled.error.replaceAll("semantic_action", `job step ${action}`) };
   // SAFETY: compileAgentBrowserSemanticAction returns a compiled action whenever it does not return an error.
-  const compiledAction = compiled.compiled as CompiledAgentBrowserSemanticAction;
+  const compiledAction = compiled.compiled!;
   return { args: compiledAction.args };
 }
 
@@ -129,61 +130,81 @@ const JOB_STEP_ALLOWED_FIELDS = {
 
 type JobStepCompiler = (step: InputRecord, index: number) => CompileJobStepResult;
 
-function compileJobTypeSteps(step: InputRecord): CompileJobTypeResult {
-  const text = getRequiredJobString(step, "text", "type");
-  if ("error" in text) return { error: text.error };
-  const selector = step.selector;
-  if (selector !== undefined && !isNonEmptyString(selector)) {
-    return { error: "job step type selector must be a non-empty string when provided." };
+function getJobTypeOptionError(step: InputRecord): string | undefined {
+  if (step.selector !== undefined && !isNonEmptyString(step.selector)) {
+    return "job step type selector must be a non-empty string when provided.";
   }
   const delayMs = step.delay_ms;
   if (delayMs !== undefined && (!isNumber(delayMs) || !Number.isInteger(delayMs) || delayMs <= 0)) {
-    return { error: "job step type delay_ms must be a positive integer when provided." };
+    return "job step type delay_ms must be a positive integer when provided.";
   }
-  const press = step.press;
-  if (press !== undefined && !isNonEmptyString(press)) {
-    return { error: "job step type press must be a non-empty key string when provided." };
+  if (step.press !== undefined && !isNonEmptyString(step.press)) {
+    return "job step type press must be a non-empty key string when provided.";
   }
-  const typedText = text.value;
-  const typedChars = Array.from(typedText);
-  if (typedChars.length === 0) return { error: "job step type requires non-empty text." };
-  if (
-    delayMs !== undefined &&
-    typedChars.length > AGENT_BROWSER_JOB_TYPE_DELAYED_TEXT_MAX_CHARACTERS
-  ) {
-    return {
-      error: `job step type delay_ms supports at most ${AGENT_BROWSER_JOB_TYPE_DELAYED_TEXT_MAX_CHARACTERS} characters; split longer text into shorter calls or omit delay_ms.`,
-    };
+  return undefined;
+}
+
+function getJobTypeTextError(typedChars: string[], hasDelay: boolean): string | undefined {
+  if (typedChars.length === 0) return "job step type requires non-empty text.";
+  if (hasDelay && typedChars.length > AGENT_BROWSER_JOB_TYPE_DELAYED_TEXT_MAX_CHARACTERS) {
+    return `job step type delay_ms supports at most ${AGENT_BROWSER_JOB_TYPE_DELAYED_TEXT_MAX_CHARACTERS} characters; split longer text into shorter calls or omit delay_ms.`;
   }
-  const compiledSteps: CompiledAgentBrowserJobStep[] = [];
-  if (delayMs === undefined) {
-    compiledSteps.push({
+  return undefined;
+}
+
+function buildDelayedTypingSteps(
+  selector: string | undefined,
+  typedChars: string[],
+  delayMs: number,
+): CompiledAgentBrowserJobStep[] {
+  const steps: CompiledAgentBrowserJobStep[] = [];
+  if (selector !== undefined)
+    steps.push({ action: "type", args: ["focus", selector], generatedFrom: "type.selector" });
+  for (const [index, char] of typedChars.entries()) {
+    steps.push({
       action: "type",
-      args: isString(selector) ? ["type", selector, typedText] : ["keyboard", "type", typedText],
+      args: ["keyboard", "type", char],
+      generatedFrom: "type.delay_ms",
     });
-  } else {
-    if (isString(selector))
-      compiledSteps.push({
-        action: "type",
-        args: ["focus", selector],
-        generatedFrom: "type.selector",
-      });
-    for (const [index, char] of typedChars.entries()) {
-      compiledSteps.push({
-        action: "type",
-        args: ["keyboard", "type", char],
+    if (index < typedChars.length - 1)
+      steps.push({
+        action: "wait",
+        args: ["wait", String(delayMs)],
         generatedFrom: "type.delay_ms",
       });
-      if (index < typedChars.length - 1)
-        compiledSteps.push({
-          action: "wait",
-          args: ["wait", String(delayMs)],
-          generatedFrom: "type.delay_ms",
-        });
-    }
   }
-  if (isString(press))
-    compiledSteps.push({ action: "type", args: ["press", press], generatedFrom: "type.press" });
+  return steps;
+}
+
+function compileJobTypeSteps(step: InputRecord): CompileJobTypeResult {
+  const text = getRequiredJobString(step, "text", "type");
+  if ("error" in text) return { error: text.error };
+  const optionError = getJobTypeOptionError(step);
+  if (optionError) return { error: optionError };
+  const typedText = text.value;
+  const typedChars = Array.from(typedText);
+  const delayMs = isNumber(step.delay_ms) ? step.delay_ms : undefined;
+  const textError = getJobTypeTextError(typedChars, delayMs !== undefined);
+  if (textError) return { error: textError };
+  const selector = isString(step.selector) ? step.selector : undefined;
+  const compiledSteps: CompiledAgentBrowserJobStep[] =
+    delayMs === undefined
+      ? [
+          {
+            action: "type",
+            args:
+              selector === undefined
+                ? ["keyboard", "type", typedText]
+                : ["type", selector, typedText],
+          },
+        ]
+      : buildDelayedTypingSteps(selector, typedChars, delayMs);
+  if (isString(step.press))
+    compiledSteps.push({
+      action: "type",
+      args: ["press", step.press],
+      generatedFrom: "type.press",
+    });
   return { steps: compiledSteps };
 }
 
@@ -287,8 +308,8 @@ const JOB_STEP_COMPILERS = {
   wait_for_download: (step) => compilePathArtifactJobStep(step, "wait_for_download"),
 } satisfies Record<AgentBrowserJobStepAction, JobStepCompiler>;
 
-export function compileAgentBrowserJob<Input>(
-  input: Input,
+export function compileAgentBrowserJob(
+  input: RuntimeValue,
 ): CompilationResult<CompiledAgentBrowserJob> {
   if (!isInputRecord(input)) {
     return { error: "job must be an object." };
@@ -391,6 +412,30 @@ export function extractQaPageContext(options: {
   return {};
 }
 
+function qaChecksDiagnostics(checks: CompiledAgentBrowserQaPreset["checks"]): boolean {
+  return checks.checkNetwork || checks.checkConsole || checks.checkErrors;
+}
+
+function formatQaDiagnosticScopeLine(
+  checks: CompiledAgentBrowserQaPreset["checks"],
+): string | undefined {
+  if (!qaChecksDiagnostics(checks)) return undefined;
+  if (checks.diagnosticsResetAtStart)
+    return "Diagnostic isolation: URL QA clears enabled network/console buffers, then snapshots any page-error residue before opening the target. Only unchanged residue is ignored because upstream page-error clear is not reliable.";
+  if (checks.attached)
+    return "Attached diagnostics: existing upstream session console/network/error buffers were preserved; rows may include events from before qa.attached started.";
+  return undefined;
+}
+
+function formatQaScreenshotLine(
+  screenshotPath: string,
+  verification: ArtifactVerificationSummary | undefined,
+): string {
+  return verification
+    ? `Screenshot: ${screenshotPath} (${verification.verifiedCount}/${verification.artifacts.length} verified on disk)`
+    : `Screenshot: ${screenshotPath}`;
+}
+
 export function buildQaCompactPassText(options: {
   artifactVerification?: ArtifactVerificationSummary;
   batchStepCount: number;
@@ -398,38 +443,19 @@ export function buildQaCompactPassText(options: {
   page?: { title?: string; url?: string };
   qaPreset: AgentBrowserQaPresetAnalysis;
 }): string {
+  const { batchStepCount, checks } = options;
   const lines = [options.qaPreset.summary];
   const pageParts = [options.page?.title, options.page?.url].filter(
     (part): part is string => isString(part) && part.length > 0,
   );
   if (pageParts.length > 0) lines.push(`Page: ${pageParts.join(" — ")}`);
   lines.push(
-    `Checks run: ${describeQaChecksRun(options.checks)} (${options.batchStepCount} batch step${options.batchStepCount === 1 ? "" : "s"})`,
+    `Checks run: ${describeQaChecksRun(checks)} (${batchStepCount} batch step${batchStepCount === 1 ? "" : "s"})`,
   );
-  if (
-    options.checks.diagnosticsResetAtStart &&
-    (options.checks.checkNetwork || options.checks.checkConsole || options.checks.checkErrors)
-  ) {
-    lines.push(
-      "Diagnostic isolation: URL QA clears enabled network/console buffers, then snapshots any page-error residue before opening the target. Only unchanged residue is ignored because upstream page-error clear is not reliable.",
-    );
-  }
-  if (
-    options.checks.attached &&
-    !options.checks.diagnosticsResetAtStart &&
-    (options.checks.checkNetwork || options.checks.checkConsole || options.checks.checkErrors)
-  ) {
-    lines.push(
-      "Attached diagnostics: existing upstream session console/network/error buffers were preserved; rows may include events from before qa.attached started.",
-    );
-  }
-  if (options.checks.screenshotPath) {
-    const verification = options.artifactVerification;
-    lines.push(
-      verification
-        ? `Screenshot: ${options.checks.screenshotPath} (${verification.verifiedCount}/${verification.artifacts.length} verified on disk)`
-        : `Screenshot: ${options.checks.screenshotPath}`,
-    );
+  const diagnosticScopeLine = formatQaDiagnosticScopeLine(checks);
+  if (diagnosticScopeLine) lines.push(diagnosticScopeLine);
+  if (checks.screenshotPath) {
+    lines.push(formatQaScreenshotLine(checks.screenshotPath, options.artifactVerification));
   }
   lines.push("Full diagnostic matrix: see details.qaPreset and details.batchSteps.");
   return lines.join("\n");
@@ -527,12 +553,12 @@ function extractQaTextAssertionResultText(
   return undefined;
 }
 
-function qaErrorSignature<ErrorValue>(error: ErrorValue): string {
+function qaErrorSignature(error: RuntimeValue): string {
   if (isString(error)) return error;
   try {
     return JSON.stringify(error);
   } catch {
-    return String(error);
+    return formatAsStringConversion(error);
   }
 }
 
@@ -589,153 +615,220 @@ export function analyzeQaPresetTimeout(
   };
 }
 
-export function analyzeQaPresetResults<Data>(
-  data: Data,
+type QaBatchItem = ReturnType<typeof getBatchResultItems>[number];
+
+interface QaFindings {
+  failedChecks: string[];
+  warnings: string[];
+}
+
+interface QaErrorBaseline {
+  errors: RuntimeValue[];
+  index: number;
+}
+
+function getQaErrorBaseline(
+  items: QaBatchItem[],
+  compiled: CompiledAgentBrowserQaPreset | undefined,
+): QaErrorBaseline {
+  const index =
+    compiled?.checks.diagnosticsResetAtStart && compiled.checks.checkErrors
+      ? compiled.steps.findIndex((step) => step.generatedFrom === "qa.error_baseline_after_clear")
+      : -1;
+  const baselineItem = index >= 0 ? items[index] : undefined;
+  const baselineResult = isInputRecord(baselineItem?.result) ? baselineItem.result : undefined;
+  return {
+    errors: Array.isArray(baselineResult?.errors) ? baselineResult.errors : [],
+    index,
+  };
+}
+
+function analyzeQaErrorsResult(
+  result: InputRecord,
+  baseline: QaErrorBaseline,
+  findings: QaFindings,
+): void {
+  if (!Array.isArray(result.errors) || result.errors.length === 0) return;
+  const { ignoredCount, novelErrors } = subtractQaBaselineErrors(result.errors, baseline.errors);
+  if (novelErrors.length > 0) findings.failedChecks.push(`${novelErrors.length} page error(s)`);
+  if (ignoredCount > 0)
+    findings.warnings.push(
+      `${ignoredCount} post-clear page error residue row(s) ignored as unchanged`,
+    );
+}
+
+function isConsoleErrorMessage(message: RuntimeValue): boolean {
+  return (
+    isInputRecord(message) &&
+    /error/i.test(formatAsStringConversion(message.type ?? message.level ?? ""))
+  );
+}
+
+function analyzeQaConsoleResult(result: InputRecord, findings: QaFindings): void {
+  if (!Array.isArray(result.messages)) return;
+  const errorCount = result.messages.filter(isConsoleErrorMessage).length;
+  if (errorCount > 0) findings.failedChecks.push(`${errorCount} console error message(s)`);
+}
+
+function analyzeQaNetworkResult(result: InputRecord, findings: QaFindings): void {
+  if (!Array.isArray(result.requests)) return;
+  const networkFailures = summarizeNetworkFailures(result.requests);
+  if (networkFailures.actionableCount > 0)
+    findings.failedChecks.push(
+      `${networkFailures.actionableCount} actionable failed network request(s)`,
+    );
+  if (networkFailures.benignCount > 0)
+    findings.warnings.push(
+      `${networkFailures.benignCount} benign network request failure(s) ignored`,
+    );
+}
+
+function analyzeQaDiagnosticItem(
+  item: QaBatchItem,
+  baseline: QaErrorBaseline,
+  findings: QaFindings,
+): void {
+  const result = isInputRecord(item.result) ? item.result : undefined;
+  if (!result) return;
+  const commandName = getCommandNameFromBatchItem(item);
+  if (commandName === "errors") analyzeQaErrorsResult(result, baseline, findings);
+  if (commandName === "console") analyzeQaConsoleResult(result, findings);
+  if (commandName === "network") analyzeQaNetworkResult(result, findings);
+}
+
+function analyzeQaExpectedText(
+  items: QaBatchItem[],
+  compiled: CompiledAgentBrowserQaPreset,
+  findings: QaFindings,
+): void {
+  let expectedTextIndex = 0;
+  compiled.steps.forEach((step, index) => {
+    if (step.action !== "assert_text") return;
+    const expected = compiled.checks.expectedText[expectedTextIndex++];
+    if (!expected) return;
+    if (qaVisibleTextWaitPassed(items[index], step) === true) return;
+    const actual = extractQaTextAssertionResultText(items[index]);
+    if (!actual || !actual.includes(expected))
+      findings.failedChecks.push(
+        `expected text not found: ${formatQaExpectedTextPreview(expected)}`,
+      );
+  });
+}
+
+function formatQaPresetSummary(failures: string[], warnings: string[]): string {
+  if (failures.length > 0) return `QA preset failed: ${failures.join("; ")}.`;
+  if (warnings.length > 0) return `QA preset passed with warnings: ${warnings.join("; ")}.`;
+  return "QA preset passed.";
+}
+
+export function analyzeQaPresetResults(
+  data: RuntimeValue,
   compiled?: CompiledAgentBrowserQaPreset,
 ): AgentBrowserQaPresetAnalysis | undefined {
   const items = getBatchResultItems(data);
   if (items.length === 0) return undefined;
-  const failedChecks: string[] = [];
-  const warnings: string[] = [];
-  const baselineErrorIndex =
-    compiled?.checks.diagnosticsResetAtStart && compiled.checks.checkErrors
-      ? compiled.steps.findIndex((step) => step.generatedFrom === "qa.error_baseline_after_clear")
-      : -1;
-  const baselineErrorItem = baselineErrorIndex >= 0 ? items[baselineErrorIndex] : undefined;
-  const baselineErrorResult = isInputRecord(baselineErrorItem?.result)
-    ? baselineErrorItem.result
-    : undefined;
-  const baselineErrors = Array.isArray(baselineErrorResult?.errors)
-    ? baselineErrorResult.errors
-    : [];
+  const findings: QaFindings = { failedChecks: [], warnings: [] };
+  const baseline = getQaErrorBaseline(items, compiled);
   for (const [index, item] of items.entries()) {
     if (item.success === false) {
-      failedChecks.push(`${getCommandNameFromBatchItem(item) ?? "step"} failed`);
+      findings.failedChecks.push(`${getCommandNameFromBatchItem(item) ?? "step"} failed`);
     }
-    if (index === baselineErrorIndex) continue;
-    const result = isInputRecord(item.result) ? item.result : undefined;
-    const commandName = getCommandNameFromBatchItem(item);
-    if (compiled?.checks.diagnosticsResetAtStart && isDiagnosticResetCommand(item)) {
-      continue;
-    }
-    if (commandName === "errors" && Array.isArray(result?.errors) && result.errors.length > 0) {
-      const { ignoredCount, novelErrors } = subtractQaBaselineErrors(result.errors, baselineErrors);
-      if (novelErrors.length > 0) failedChecks.push(`${novelErrors.length} page error(s)`);
-      if (ignoredCount > 0)
-        warnings.push(`${ignoredCount} post-clear page error residue row(s) ignored as unchanged`);
-    }
-    if (commandName === "console" && Array.isArray(result?.messages)) {
-      const errorCount = result.messages.filter(
-        (message) =>
-          isInputRecord(message) && /error/i.test(String(message.type ?? message.level ?? "")),
-      ).length;
-      if (errorCount > 0) failedChecks.push(`${errorCount} console error message(s)`);
-    }
-    if (commandName === "network" && Array.isArray(result?.requests)) {
-      const networkFailures = summarizeNetworkFailures(result.requests);
-      if (networkFailures.actionableCount > 0)
-        failedChecks.push(
-          `${networkFailures.actionableCount} actionable failed network request(s)`,
-        );
-      if (networkFailures.benignCount > 0)
-        warnings.push(`${networkFailures.benignCount} benign network request failure(s) ignored`);
-    }
+    if (index === baseline.index) continue;
+    if (compiled?.checks.diagnosticsResetAtStart && isDiagnosticResetCommand(item)) continue;
+    analyzeQaDiagnosticItem(item, baseline, findings);
   }
-  if (compiled?.checks.expectedText.length) {
-    let expectedTextIndex = 0;
-    compiled.steps.forEach((step, index) => {
-      if (step.action !== "assert_text") return;
-      const expected = compiled.checks.expectedText[expectedTextIndex++];
-      if (!expected) return;
-      const visibleTextPassed = qaVisibleTextWaitPassed(items[index], step);
-      if (visibleTextPassed === true) return;
-      const actual = extractQaTextAssertionResultText(items[index]);
-      if (!actual || !actual.includes(expected))
-        failedChecks.push(`expected text not found: ${formatQaExpectedTextPreview(expected)}`);
-    });
-  }
-  const uniqueFailures = [...new Set(failedChecks)];
-  const uniqueWarnings = [...new Set(warnings)];
+  if (compiled?.checks.expectedText.length) analyzeQaExpectedText(items, compiled, findings);
+  const uniqueFailures = [...new Set(findings.failedChecks)];
+  const uniqueWarnings = [...new Set(findings.warnings)];
   return {
     failedChecks: uniqueFailures,
     passed: uniqueFailures.length === 0,
-    summary:
-      uniqueFailures.length === 0
-        ? uniqueWarnings.length === 0
-          ? "QA preset passed."
-          : `QA preset passed with warnings: ${uniqueWarnings.join("; ")}.`
-        : `QA preset failed: ${uniqueFailures.join("; ")}.`,
+    summary: formatQaPresetSummary(uniqueFailures, uniqueWarnings),
     warnings: uniqueWarnings,
   };
 }
 
-export function compileAgentBrowserQaPreset<Input>(
-  input: Input,
-): CompilationResult<CompiledAgentBrowserQaPreset> {
-  if (!isInputRecord(input)) {
-    return { error: "qa must be an object." };
+type QaPresetChecks = CompiledAgentBrowserQaPreset["checks"];
+
+type QaPresetChecksResult = { error: string } | { checks: QaPresetChecks };
+
+const QA_EXPECTED_TEXT_ERROR =
+  "qa.expected_text must be a non-empty string or array of non-empty strings when provided.";
+
+function getQaTargetError(input: InputRecord): string | undefined {
+  if (input.attached !== undefined && !isBoolean(input.attached)) {
+    return "qa.attached must be a boolean when provided.";
   }
   const attached = input.attached === true;
-  if (input.attached !== undefined && !isBoolean(input.attached)) {
-    return { error: "qa.attached must be a boolean when provided." };
+  if (attached && input.url !== undefined) {
+    return "qa.url must be omitted when qa.attached is true.";
   }
-  const url = input.url;
-  if (attached && url !== undefined) {
-    return { error: "qa.url must be omitted when qa.attached is true." };
+  if (!attached && !isNonEmptyString(input.url)) {
+    return "qa.url must be a non-empty string.";
   }
-  if (!attached && !isNonEmptyString(url)) {
-    return { error: "qa.url must be a non-empty string." };
+  return undefined;
+}
+
+function parseQaExpectedText(value: InputRecord["expected_text"]): string[] | undefined {
+  if (value === undefined) return [];
+  const expectedText = parseStringArray(isString(value) ? [value] : value);
+  if (!expectedText || expectedText.some((text) => text.trim().length === 0)) return undefined;
+  return expectedText;
+}
+
+function getQaOptionError(input: InputRecord): string | undefined {
+  if (input.expected_selector !== undefined && !isNonEmptyString(input.expected_selector)) {
+    return "qa.expected_selector must be a non-empty string when provided.";
   }
-  const normalizedUrl = isString(url) ? url.trim() : undefined;
-  const expectedTextInput =
-    input.expected_text === undefined
-      ? []
-      : isString(input.expected_text)
-        ? [input.expected_text]
-        : input.expected_text;
-  const expectedText = parseStringArray(expectedTextInput);
-  if (!expectedText) {
-    return {
-      error:
-        "qa.expected_text must be a non-empty string or array of non-empty strings when provided.",
-    };
+  if (input.screenshot_path !== undefined && !isNonEmptyString(input.screenshot_path)) {
+    return "qa.screenshot_path must be a non-empty string when provided.";
   }
-  if (expectedText.some((text) => text.trim().length === 0)) {
-    return {
-      error:
-        "qa.expected_text must be a non-empty string or array of non-empty strings when provided.",
-    };
+  const invalidCheckField = (["check_console", "check_errors", "check_network"] as const).find(
+    (field) => input[field] !== undefined && !isBoolean(input[field]),
+  );
+  if (invalidCheckField) return `qa.${invalidCheckField} must be a boolean when provided.`;
+  if (input.load_state !== undefined && !isOneOf(input.load_state, AGENT_BROWSER_QA_LOAD_STATES)) {
+    return `qa.load_state must be one of: ${AGENT_BROWSER_QA_LOAD_STATES.join(", ")}.`;
   }
-  const expectedSelector = input.expected_selector;
-  if (expectedSelector !== undefined && !isNonEmptyString(expectedSelector)) {
-    return { error: "qa.expected_selector must be a non-empty string when provided." };
-  }
-  const screenshotPath = input.screenshot_path;
-  if (screenshotPath !== undefined && !isNonEmptyString(screenshotPath)) {
-    return { error: "qa.screenshot_path must be a non-empty string when provided." };
-  }
-  for (const field of ["check_console", "check_errors", "check_network"] as const) {
-    if (input[field] !== undefined && !isBoolean(input[field])) {
-      return { error: `qa.${field} must be a boolean when provided.` };
-    }
-  }
-  const rawLoadState = input.load_state;
-  if (rawLoadState !== undefined && !isOneOf(rawLoadState, AGENT_BROWSER_QA_LOAD_STATES)) {
-    return { error: `qa.load_state must be one of: ${AGENT_BROWSER_QA_LOAD_STATES.join(", ")}.` };
-  }
-  const checkConsole = isBoolean(input.check_console) ? input.check_console : !attached;
-  const checkErrors = isBoolean(input.check_errors) ? input.check_errors : !attached;
-  const checkNetwork = isBoolean(input.check_network) ? input.check_network : !attached;
-  const loadState = isOneOf(rawLoadState, AGENT_BROWSER_QA_LOAD_STATES)
-    ? rawLoadState
-    : "domcontentloaded";
-  const diagnosticsResetAtStart = !attached;
+  return undefined;
+}
+
+function getQaCheckFlag(value: InputRecord["check_console"], attached: boolean): boolean {
+  return isBoolean(value) ? value : !attached;
+}
+
+function parseQaPresetChecks(input: InputRecord): QaPresetChecksResult {
+  const targetError = getQaTargetError(input);
+  if (targetError) return { error: targetError };
+  const expectedText = parseQaExpectedText(input.expected_text);
+  if (!expectedText) return { error: QA_EXPECTED_TEXT_ERROR };
+  const optionError = getQaOptionError(input);
+  if (optionError) return { error: optionError };
+  const attached = input.attached === true;
+  return {
+    checks: {
+      attached,
+      checkConsole: getQaCheckFlag(input.check_console, attached),
+      checkErrors: getQaCheckFlag(input.check_errors, attached),
+      checkNetwork: getQaCheckFlag(input.check_network, attached),
+      diagnosticsResetAtStart: !attached,
+      expectedSelector: isString(input.expected_selector) ? input.expected_selector : undefined,
+      expectedText,
+      loadState: isOneOf(input.load_state, AGENT_BROWSER_QA_LOAD_STATES)
+        ? input.load_state
+        : "domcontentloaded",
+      screenshotPath: isString(input.screenshot_path) ? input.screenshot_path : undefined,
+      url: isString(input.url) ? input.url.trim() : undefined,
+    },
+  };
+}
+
+function buildQaDiagnosticResetSteps(checks: QaPresetChecks): CompiledAgentBrowserJobStep[] {
+  if (!checks.diagnosticsResetAtStart) return [];
   const steps: CompiledAgentBrowserJobStep[] = [];
-  if (diagnosticsResetAtStart && checkNetwork)
-    steps.push({ action: "wait", args: ["network", "requests", "--clear"] });
-  if (diagnosticsResetAtStart && checkConsole)
-    steps.push({ action: "wait", args: ["console", "--clear"] });
-  if (diagnosticsResetAtStart && checkErrors) {
+  if (checks.checkNetwork) steps.push({ action: "wait", args: ["network", "requests", "--clear"] });
+  if (checks.checkConsole) steps.push({ action: "wait", args: ["console", "--clear"] });
+  if (checks.checkErrors) {
     steps.push({ action: "wait", args: ["errors", "--clear"] });
     steps.push({
       action: "wait",
@@ -743,45 +836,64 @@ export function compileAgentBrowserQaPreset<Input>(
       generatedFrom: "qa.error_baseline_after_clear",
     });
   }
-  if (!attached && normalizedUrl) steps.push({ action: "open", args: ["open", normalizedUrl] });
-  steps.push({ action: "wait", args: ["wait", "--load", loadState] });
-  if (checkConsole || checkErrors)
+  return steps;
+}
+
+function buildQaPageReadySteps(checks: QaPresetChecks): CompiledAgentBrowserJobStep[] {
+  const steps: CompiledAgentBrowserJobStep[] = [];
+  if (!checks.attached && checks.url) steps.push({ action: "open", args: ["open", checks.url] });
+  steps.push({ action: "wait", args: ["wait", "--load", checks.loadState] });
+  if (checks.checkConsole || checks.checkErrors)
     steps.push({ action: "wait", args: ["wait", "150"], generatedFrom: "qa.diagnostic_settle" });
-  for (const text of expectedText) {
-    steps.push({
-      action: "assert_text",
-      args: [
-        "wait",
-        "--fn",
-        buildQaVisibleTextPredicate(text),
-        "--timeout",
-        String(QA_VISIBLE_TEXT_TIMEOUT_MS),
-      ],
-    });
+  return steps;
+}
+
+function buildQaAssertionSteps(checks: QaPresetChecks): CompiledAgentBrowserJobStep[] {
+  const steps: CompiledAgentBrowserJobStep[] = checks.expectedText.map((text) => ({
+    action: "assert_text",
+    args: [
+      "wait",
+      "--fn",
+      buildQaVisibleTextPredicate(text),
+      "--timeout",
+      String(QA_VISIBLE_TEXT_TIMEOUT_MS),
+    ],
+  }));
+  if (checks.expectedSelector !== undefined) {
+    steps.push({ action: "wait", args: ["wait", checks.expectedSelector] });
   }
-  if (isString(expectedSelector)) {
-    steps.push({ action: "wait", args: ["wait", expectedSelector] });
+  return steps;
+}
+
+function buildQaDiagnosticReadSteps(checks: QaPresetChecks): CompiledAgentBrowserJobStep[] {
+  const steps: CompiledAgentBrowserJobStep[] = [];
+  if (checks.checkNetwork) steps.push({ action: "wait", args: ["network", "requests"] });
+  if (checks.checkConsole) steps.push({ action: "wait", args: ["console"] });
+  if (checks.checkErrors) steps.push({ action: "wait", args: ["errors"] });
+  if (checks.screenshotPath !== undefined)
+    steps.push({ action: "screenshot", args: ["screenshot", checks.screenshotPath] });
+  return steps;
+}
+
+export function compileAgentBrowserQaPreset(
+  input: RuntimeValue,
+): CompilationResult<CompiledAgentBrowserQaPreset> {
+  if (!isInputRecord(input)) {
+    return { error: "qa must be an object." };
   }
-  if (checkNetwork) steps.push({ action: "wait", args: ["network", "requests"] });
-  if (checkConsole) steps.push({ action: "wait", args: ["console"] });
-  if (checkErrors) steps.push({ action: "wait", args: ["errors"] });
-  if (isString(screenshotPath))
-    steps.push({ action: "screenshot", args: ["screenshot", screenshotPath] });
+  const parsed = parseQaPresetChecks(input);
+  if ("error" in parsed) return { error: parsed.error };
+  const { checks } = parsed;
+  const steps = [
+    ...buildQaDiagnosticResetSteps(checks),
+    ...buildQaPageReadySteps(checks),
+    ...buildQaAssertionSteps(checks),
+    ...buildQaDiagnosticReadSteps(checks),
+  ];
   return {
     compiled: {
       args: ["batch", "--bail"],
-      checks: {
-        attached,
-        checkConsole,
-        checkErrors,
-        checkNetwork,
-        diagnosticsResetAtStart,
-        expectedSelector,
-        expectedText,
-        loadState,
-        screenshotPath,
-        url: normalizedUrl,
-      },
+      checks,
       failFast: true,
       stdin: JSON.stringify(steps.map((step) => step.args)),
       steps,

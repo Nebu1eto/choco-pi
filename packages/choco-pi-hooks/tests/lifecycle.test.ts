@@ -12,15 +12,21 @@ test("only the canonical stale-context error is contained", () => {
   const unrelated = new Error("dispatch failed");
 
   assert.equal(isStaleContextError(stale), true);
-  assert.doesNotThrow(() => rethrowUnlessStaleContext(stale));
+  assert.doesNotThrow(() => {
+    rethrowUnlessStaleContext(stale);
+  });
   assert.equal(isStaleContextError(lookalike), false);
   assert.throws(
-    () => rethrowUnlessStaleContext(lookalike),
+    () => {
+      rethrowUnlessStaleContext(lookalike);
+    },
     (error) => error === lookalike,
   );
   assert.equal(isStaleContextError(unrelated), false);
   assert.throws(
-    () => rethrowUnlessStaleContext(unrelated),
+    () => {
+      rethrowUnlessStaleContext(unrelated);
+    },
     (error) => error === unrelated,
   );
 });

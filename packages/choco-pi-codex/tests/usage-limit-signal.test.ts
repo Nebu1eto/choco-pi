@@ -102,7 +102,7 @@ test("usage-limit parsing keeps the friendly text and exposes resetAt in epoch m
     headers: { "x-codex-primary-reset-at": String(RESETS_AT_SECONDS) },
   });
   assert.equal(headerOnly?.details.resetAt, RESETS_AT_SECONDS * 1000);
-  assert.equal(headerOnly?.details.planType, undefined);
+  assert.equal(headerOnly.details.planType, undefined);
 
   assert.equal(parseCodexUsageLimitError('{"error":{"code":"server_is_overloaded"}}'), undefined);
 });
@@ -127,12 +127,13 @@ test("usage-limit details resolve from attached HTTP errors and WebSocket payloa
   assert.deepEqual(resolveCodexUsageLimitDetails(attached), { resetAt: 42 });
   assert.equal(resolveCodexUsageLimitDetails(new Error("Connection reset")), undefined);
 
-  async function* events(): AsyncIterable<CodexStreamEvent> {
-    yield {
-      type: "error",
-      error: { type: "usage_limit_reached", message: "limit", resets_at: RESETS_AT_SECONDS },
-    };
-  }
+  const events = (): AsyncIterable<CodexStreamEvent> =>
+    ReadableStream.from<CodexStreamEvent>([
+      {
+        type: "error",
+        error: { type: "usage_limit_reached", message: "limit", resets_at: RESETS_AT_SECONDS },
+      },
+    ]);
   let thrown: Error | undefined;
   try {
     for await (const event of mapCodexEvents(events())) assert.fail(String(event.type));
@@ -230,23 +231,24 @@ test("SSE usage-limit failure records a signal before the error event", async ()
     maxTokens: 16_000,
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(usageLimitBody(), { status: 429 });
+  globalThis.fetch = () => Promise.resolve(new Response(usageLimitBody(), { status: 429 }));
   try {
     const stream = createCodexTransportStream(
       model,
       normalizeContext({ messages: [] }),
       { apiKey: fakeCodexToken("acct-sse"), sessionId: "sse-session", transport: "sse" },
       {
-        prepareRequestBody: async () => ({
-          model: model.id,
-          store: false,
-          stream: true,
-          input: [],
-          text: { verbosity: "medium" },
-          include: [],
-          tool_choice: "auto",
-          parallel_tool_calls: false,
-        }),
+        prepareRequestBody: () =>
+          Promise.resolve({
+            model: model.id,
+            store: false,
+            stream: true,
+            input: [],
+            text: { verbosity: "medium" },
+            include: [],
+            tool_choice: "auto",
+            parallel_tool_calls: false,
+          }),
       },
     );
     let errorMessage: string | undefined;

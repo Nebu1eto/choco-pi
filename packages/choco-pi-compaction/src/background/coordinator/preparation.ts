@@ -248,10 +248,15 @@ async function runPreparation(
   current.startedAt = state.clock.now();
   const capability = await backend.capability(snapshot.providerScope);
   if (!validate(state, current)) return;
-  if (!capability.supported) return failAndCool(state, current, capability.reason);
+  if (!capability.supported) {
+    failAndCool(state, current, capability.reason);
+    return;
+  }
   const legality = backend.isLegalCut(snapshot);
-  if (!legality.legal)
-    return fail(state, current, { reason: legality.reason, detail: legality.detail, cool: false });
+  if (!legality.legal) {
+    fail(state, current, { reason: legality.reason, detail: legality.detail, cool: false });
+    return;
+  }
   if (counterActive(state)) {
     const count = await countPromptTokens(state, current, snapshot);
     if (!validate(state, current)) return;
@@ -358,7 +363,10 @@ async function recordPreparedCheckpoint(
 ): Promise<void> {
   const { state, current } = context;
   const checked = recordForCheckpoint(context, checkpoint);
-  if ("reason" in checked) return failAndCool(state, current, checked.reason, checked.detail);
+  if ("reason" in checked) {
+    failAndCool(state, current, checked.reason, checked.detail);
+    return;
+  }
   if (!validate(state, current)) return;
   await state.deps.appendRecord(checked.record);
   if (!validate(state, current)) return;
@@ -444,10 +452,9 @@ export function requestPreparation(
   current.attempt = attempt;
   if (request.tokensAtTrigger !== undefined) current.tokensAtTrigger = request.tokensAtTrigger;
   state.candidate = current;
-  current.cancelDeadline = state.clock.setTimer(
-    () => failAndCool(state, current, "timeout"),
-    state.settings.timeoutMs,
-  );
+  current.cancelDeadline = state.clock.setTimer(() => {
+    failAndCool(state, current, "timeout");
+  }, state.settings.timeoutMs);
   launch(state, current, backend);
   return { accepted: true, candidateId: current.id };
 }

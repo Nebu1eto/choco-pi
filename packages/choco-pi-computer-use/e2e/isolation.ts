@@ -33,15 +33,12 @@ export interface TierBHelper {
 }
 export const scratchRoot = (
   env: Readonly<Record<string, string | undefined>> = process.env,
-): string =>
-  env.PI_SCRATCH_DIR
-    ? join(env.PI_SCRATCH_DIR, "e2e")
-    : join(
-        "/tmp/choco-pi",
-        env.PI_SESSION_ID?.replaceAll(/[^a-zA-Z0-9_-]/g, "_") ||
-          new Date().toISOString().replaceAll(/[^a-zA-Z0-9_-]/g, "_"),
-        "e2e",
-      );
+): string => {
+  if (env.PI_SCRATCH_DIR) return join(env.PI_SCRATCH_DIR, "e2e");
+  const session = env.PI_SESSION_ID?.replaceAll(/[^a-zA-Z0-9_-]/g, "_");
+  if (session) return join("/tmp/choco-pi", session, "e2e");
+  return join("/tmp/choco-pi", new Date().toISOString().replaceAll(/[^a-zA-Z0-9_-]/g, "_"), "e2e");
+};
 export const slug = (model: string): string => model.replaceAll(/[^a-zA-Z0-9_-]/g, "-");
 export function plan(
   root: string,

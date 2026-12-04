@@ -1,7 +1,9 @@
+import { isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { memoizedImport } from "@choco-pi/code-mode/memoized-import";
 import type { BoundaryValue } from "@choco-pi/code-mode/tools/boundary";
 import { isObjectValue, isStringValue } from "@choco-pi/code-mode/tools/boundary";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ViewImageContent } from "@choco-pi/code-mode/tools/view-image/output";
 import type { ImageDescribeFallbackPort } from "@choco-pi/code-mode/tools/view-image/tool";
 import { OPENAI_PLATFORM_BASE_URL } from "../../adapter/openai-sign-in.ts";
@@ -16,15 +18,15 @@ const IMAGE_DESCRIPTION_PROMPT =
 function extractOutputText(value: BoundaryValue): string | undefined {
   if (!value || !isObjectValue(value)) return undefined;
   const record = value;
-  const outputText = record["output_text"];
+  const outputText = record.output_text;
   if (isStringValue(outputText) && outputText.trim()) return outputText;
-  const output = record["output"];
-  if (!Array.isArray(output)) return undefined;
+  const output = record.output;
+  if (!isBoundaryArray(output)) return undefined;
   const parts: string[] = [];
   for (const item of output) {
     if (!item || !isObjectValue(item)) continue;
     const content = item.content;
-    if (!Array.isArray(content)) continue;
+    if (!isBoundaryArray(content)) continue;
     for (const block of content) {
       if (!block || !isObjectValue(block)) continue;
       const text = block.text;
@@ -36,18 +38,18 @@ function extractOutputText(value: BoundaryValue): string | undefined {
 }
 
 function isUsableDescriptionModel(
-  model: ExtensionContext["model"],
+  model: Model<Api> | undefined,
   providerName: string = "openai-codex",
 ): boolean {
   return (
     (model?.provider ?? "").toLowerCase() === providerName &&
-    Boolean(model?.api?.includes("responses")) &&
+    Boolean(model?.api.includes("responses")) &&
     (!Array.isArray(model?.input) || model.input.includes("image"))
   );
 }
 
 function modelVersionScore(id: string): number[] {
-  return [...id.matchAll(/\d+/g)].map((match) => Number.parseInt(match[0]!, 10));
+  return [...id.matchAll(/\d+/g)].map((match) => Number.parseInt(match[0], 10));
 }
 
 function compareModelIdsDescending(left: string, right: string): number {
@@ -67,21 +69,61 @@ export function resolveImageDescriptionModel(
 ): string {
   // SAFETY: ExtensionContext supplies Pi's model registry; this narrows only the documented optional lookup methods used below.
   const registry = ctx.modelRegistry as {
-    getAvailable?: () => ExtensionContext["model"][];
-    getAll?: () => ExtensionContext["model"][];
-    find?: (provider: string, modelId: string) => ExtensionContext["model"] | undefined;
+    getAvailable?: () => Model<Api>[];
+    getAll?: () => Model<Api>[];
+    find?: (provider: string, modelId: string) => Model<Api> | undefined;
   };
   const models = [...(registry.getAvailable?.() ?? []), ...(registry.getAll?.() ?? [])].filter(
     (model) => isUsableDescriptionModel(model, providerName),
   );
   const mini = models
-    .filter((model) => model?.id?.toLowerCase().includes("mini"))
-    .sort((left, right) => compareModelIdsDescending(left!.id, right!.id))[0];
+    .filter((model) => model.id.toLowerCase().includes("mini"))
+    .sort((left, right) => compareModelIdsDescending(left.id, right.id))[0];
   if (mini?.id) return mini.id;
   const direct = registry.find?.(providerName, IMAGE_DESCRIPTION_MODEL);
   return isUsableDescriptionModel(direct, providerName) && direct?.id
     ? direct.id
     : IMAGE_DESCRIPTION_MODEL;
+}
+
+function imageDescriptionRequestBody(
+  model: string,
+  image: ViewImageContent,
+  openAIPlatform: boolean,
+): string {
+  return JSON.stringify({
+    model,
+    store: false,
+    stream: true,
+    instructions: IMAGE_DESCRIPTION_PROMPT,
+    text: { verbosity: "low" },
+    reasoning: openAIPlatform ? { effort: "low" } : { effort: "low", summary: "auto" },
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: "Describe the image" },
+          {
+            type: "input_image",
+            image_url: `data:${image.mimeType};base64,${image.data}`,
+            detail: image.detail,
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function appendDescriptionEvent(text: string, event: BoundaryValue): string {
+  if (!isObjectValue(event)) return text;
+  let next = text;
+  if (event.type === "response.output_text.delta" && isStringValue(event.delta))
+    next += event.delta;
+  if (event.type === "response.output_text.done" && !next.trim() && isStringValue(event.text))
+    next = event.text;
+  if (event.type === "response.completed" && !next.trim())
+    next = extractOutputText(event.response) ?? "";
+  return next;
 }
 
 export async function describeImageContentForTextModel(
@@ -106,47 +148,14 @@ export async function describeImageContentForTextModel(
     method: "POST",
     headers,
     signal: signal ?? null,
-    body: JSON.stringify({
-      model,
-      store: false,
-      stream: true,
-      instructions: IMAGE_DESCRIPTION_PROMPT,
-      text: { verbosity: "low" },
-      reasoning: openAIPlatform ? { effort: "low" } : { effort: "low", summary: "auto" },
-      input: [
-        {
-          role: "user",
-          content: [
-            { type: "input_text", text: "Describe the image" },
-            {
-              type: "input_image",
-              image_url: `data:${image.mimeType};base64,${image.data}`,
-              detail: image.detail,
-            },
-          ],
-        },
-      ],
-    }),
+    body: imageDescriptionRequestBody(model, image, openAIPlatform),
   });
   if (!response.ok)
     throw new Error(
       `view_image description failed: HTTP ${response.status} ${await response.text()}`,
     );
   let text = "";
-  for await (const event of parseSSE(response, signal)) {
-    if (!isObjectValue(event)) continue;
-    const record = event;
-    if (record["type"] === "response.output_text.delta" && isStringValue(record["delta"]))
-      text += record["delta"];
-    if (
-      record["type"] === "response.output_text.done" &&
-      !text.trim() &&
-      isStringValue(record["text"])
-    )
-      text = record["text"];
-    if (record["type"] === "response.completed" && !text.trim())
-      text = extractOutputText(record["response"]) ?? "";
-  }
+  for await (const event of parseSSE(response, signal)) text = appendDescriptionEvent(text, event);
   const trimmed = text.trim();
   if (!trimmed) throw new Error("view_image description returned no text");
   return trimmed;

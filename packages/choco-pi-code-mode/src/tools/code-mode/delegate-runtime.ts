@@ -168,13 +168,13 @@ export class CodeModeDelegateRuntime {
     const invocation = request.invocation;
     const cellId = invocation.cell_id;
     const toolName = codeModeNameForToolIdentity(invocation.tool_name);
-    const input = invocation?.input;
+    const input = invocation.input;
     try {
       const result = await this.invokeTool(
         cellId,
         toolName,
         input,
-        String(invocation?.runtime_tool_call_id ?? message.id),
+        invocation.runtime_tool_call_id,
         controller,
       );
       this.respond(message.id, {
@@ -228,7 +228,9 @@ export class CodeModeDelegateRuntime {
         trace.result = this.traces.captureResult(cellId, trace, result);
         this.traces.emitUpdate(cellId, context);
       },
-      refreshTrace: () => this.traces.emitUpdate(cellId, context),
+      refreshTrace: () => {
+        this.traces.emitUpdate(cellId, context);
+      },
     };
     try {
       const warnings = await runCodeModeToolPreflight(
@@ -243,8 +245,7 @@ export class CodeModeDelegateRuntime {
       const result = isCustomToolDefinition(tool)
         ? await runCustomTool(tool, input, invocationContext.cwd, controller.signal)
         : await tool.invoke(input, invocationContext, controller.signal);
-      if (!trace.result)
-        trace.result = this.traces.captureResult(cellId, trace, toolResultFromValue(result));
+      trace.result ??= this.traces.captureResult(cellId, trace, toolResultFromValue(result));
       trace.status = "done";
       this.traces.emitUpdate(cellId, context);
       return result;

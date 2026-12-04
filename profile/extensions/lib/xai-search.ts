@@ -1,5 +1,15 @@
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
-import { arr, compile, lit, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import {
+  arr,
+  compile,
+  lit,
+  num,
+  obj,
+  opt,
+  str,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
 import {
   registerSearchAdapter,
   SearchError,
@@ -146,8 +156,13 @@ function defaultRegistry(context: SearchAdapterContext): XaiModelRegistry | unde
   return context.context?.modelRegistry;
 }
 
+function preferredModelId(modelId: string | undefined): string {
+  const trimmed = modelId?.trim();
+  return trimmed === undefined || trimmed === "" ? XAI_SEARCH_MODEL : trimmed;
+}
+
 function findSearchModel(registry: XaiModelRegistry, modelId?: string): Model<Api> | undefined {
-  const preferredId = modelId?.trim() || XAI_SEARCH_MODEL;
+  const preferredId = preferredModelId(modelId);
   return (
     registry.find(XAI_PROVIDER_ID, preferredId) ??
     registry.find(XAI_PROVIDER_ID, XAI_SEARCH_MODEL) ??
@@ -218,7 +233,7 @@ export function buildXaiRequestBody(query: string, request: SearchRequest, model
   const filters = buildXaiDomainFilters(request.domainFilter);
   const tool = filters ? { type: "web_search", filters } : { type: "web_search" };
   return {
-    model: modelId?.trim() || XAI_SEARCH_MODEL,
+    model: preferredModelId(modelId),
     input: [
       { role: "system", content: instructionsFor(request) },
       { role: "user", content: query },
@@ -267,7 +282,7 @@ function httpErrorKind(status: number): XaiHttpFailure {
 }
 
 function displayTitle(title: string | undefined, url: string): string {
-  if (title && title.trim() && !/^\d+$/.test(title.trim())) return title.trim();
+  if (title?.trim() && !/^\d+$/.test(title.trim())) return title.trim();
   try {
     return new URL(url).hostname;
   } catch {
@@ -293,7 +308,22 @@ interface ParsedXaiResponse {
   results: SearchResult[];
 }
 
-export function parseXaiResponse(text: string, status?: number): ParsedXaiResponse {
+type XaiResponse = Static<typeof XaiResponseSchema>;
+
+type ResultCollector = { results: SearchResult[]; seen: Set<string> };
+
+function addResult(
+  collector: ResultCollector,
+  url: string,
+  title: string | undefined,
+  snippet: string,
+): void {
+  if (collector.seen.has(url)) return;
+  collector.seen.add(url);
+  collector.results.push({ title: displayTitle(title, url), url, snippet });
+}
+
+function readXaiResponse(text: string, status: number | undefined): XaiResponse {
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -309,42 +339,55 @@ export function parseXaiResponse(text: string, status?: number): ParsedXaiRespon
       retryable: true,
     });
   }
-  const results: SearchResult[] = [];
-  const seen = new Set<string>();
-  const add = (url: string, title: string | undefined, snippet: string) => {
-    if (seen.has(url)) return;
-    seen.add(url);
-    results.push({ title: displayTitle(title, url), url, snippet });
-  };
-  const answers: string[] = [];
-  for (const item of value.output) {
-    if (isMessageItem(item)) {
-      for (const part of item.content) {
-        if (!isOutputText(part)) continue;
-        if (part.text.trim()) answers.push(part.text);
-        for (const annotation of part.annotations ?? []) {
-          if (!isAnnotation(annotation)) continue;
-          add(
-            annotation.url,
-            annotation.title,
-            snippetAround(part.text, annotation.start_index, annotation.end_index),
-          );
-        }
-      }
-    } else if (isWebSearchCall(item)) {
-      for (const source of item.action?.sources ?? []) {
-        if (isSource(source)) add(source.url, source.title, "");
-      }
+  return value;
+}
+
+function collectMessage(
+  item: Static<typeof MessageItemSchema>,
+  answers: string[],
+  collector: ResultCollector,
+): void {
+  for (const part of item.content) {
+    if (!isOutputText(part)) continue;
+    if (part.text.trim()) answers.push(part.text);
+    for (const annotation of part.annotations ?? []) {
+      if (!isAnnotation(annotation)) continue;
+      addResult(
+        collector,
+        annotation.url,
+        annotation.title,
+        snippetAround(part.text, annotation.start_index, annotation.end_index),
+      );
     }
   }
+}
+
+function collectSearchCall(
+  item: Static<typeof WebSearchCallSchema>,
+  collector: ResultCollector,
+): void {
+  for (const source of item.action?.sources ?? []) {
+    if (isSource(source)) addResult(collector, source.url, source.title, "");
+  }
+}
+
+export function parseXaiResponse(text: string, status?: number): ParsedXaiResponse {
+  const value = readXaiResponse(text, status);
+  const collector: ResultCollector = { results: [], seen: new Set() };
+  const answers: string[] = [];
+  for (const item of value.output) {
+    if (isMessageItem(item)) collectMessage(item, answers, collector);
+    else if (isWebSearchCall(item)) collectSearchCall(item, collector);
+  }
   for (const citation of value.citations ?? []) {
-    if (isCitationUrl(citation) && citation.trim()) add(citation.trim(), undefined, "");
+    if (isCitationUrl(citation) && citation.trim())
+      addResult(collector, citation.trim(), undefined, "");
   }
   return {
     id: value.id,
     status: value.status,
     answer: answers.join("\n").trim(),
-    results,
+    results: collector.results,
   };
 }
 
@@ -470,24 +513,149 @@ async function callXai(
   return result;
 }
 
-export function createXaiSearchAdapter(options: XaiSearchAdapterOptions = {}): SearchAdapter {
-  const fetchImpl: XaiFetch = options.fetch ?? ((url, init) => fetch(url, init));
-  const timeoutMs = options.timeoutMs ?? XAI_SEARCH_TIMEOUT_MS;
-  const getRegistry = options.getRegistry ?? defaultRegistry;
-  const snapshots = new WeakMap<SearchAdapterContext, XaiAttemptSnapshot>();
+type XaiAdapterRuntime = {
+  fetchImpl: XaiFetch;
+  timeoutMs: number;
+  getRegistry: NonNullable<XaiSearchAdapterOptions["getRegistry"]>;
+  snapshots: WeakMap<SearchAdapterContext, XaiAttemptSnapshot>;
+};
 
-  function registryFor(
-    context: SearchAdapterContext,
-    generation: number,
-  ): XaiModelRegistry | undefined {
-    try {
-      return getRegistry(context);
-    } catch (cause) {
-      assertCurrent(context, generation);
-      throw xaiError("config", "Pi model registry is unavailable for xAI search", { cause });
-    }
+type XaiSearchTotals = {
+  answers: string[];
+  results: SearchResult[];
+  seen: Set<string>;
+  responseIds: JsonValue[];
+  warnings: string[];
+};
+
+function unavailable(reason: string): SearchAvailability {
+  return { status: "unavailable", reason, transport: XAI_SEARCH_TRANSPORT };
+}
+
+function registryFor(
+  runtime: XaiAdapterRuntime,
+  context: SearchAdapterContext,
+  generation: number,
+): XaiModelRegistry | undefined {
+  try {
+    return runtime.getRegistry(context);
+  } catch (cause) {
+    assertCurrent(context, generation);
+    throw xaiError("config", "Pi model registry is unavailable for xAI search", { cause });
   }
+}
 
+function xaiAvailability(
+  runtime: XaiAdapterRuntime,
+  context: SearchAdapterContext,
+): SearchAvailability {
+  const generation = context.generation;
+  assertCurrent(context, generation);
+  const registry = registryFor(runtime, context, generation);
+  if (!registry) return unavailable("xAI search requires a Pi host context with a model registry");
+  let configured: boolean;
+  let model: Model<Api> | undefined;
+  let billing: SearchBilling;
+  try {
+    configured = registry.getProviderAuthStatus(XAI_PROVIDER_ID).configured;
+    model = configured ? findSearchModel(registry, context.targetModel) : undefined;
+    billing = configured ? billingFor(registry, model) : "api";
+  } catch (cause) {
+    assertCurrent(context, generation);
+    const message = cause instanceof Error ? cause.message : "registry lookup failed";
+    return unavailable(`xAI provider status could not be read: ${message}`);
+  }
+  if (!configured) {
+    return unavailable("xAI provider is not configured; run /login for xAI or set XAI_API_KEY");
+  }
+  runtime.snapshots.set(context, { model, billing });
+  return { status: "available", transport: XAI_SEARCH_TRANSPORT, billing };
+}
+
+function absorbParsed(
+  totals: XaiSearchTotals,
+  parsed: ParsedXaiResponse,
+  query: string,
+  multiQuery: boolean,
+): void {
+  if (parsed.id) totals.responseIds.push(parsed.id);
+  if (parsed.status === "incomplete") {
+    totals.warnings.push("xAI returned an incomplete response; the answer may be truncated.");
+  }
+  if (parsed.answer)
+    totals.answers.push(multiQuery ? `## ${query}\n\n${parsed.answer}` : parsed.answer);
+  for (const result of parsed.results) {
+    if (totals.seen.has(result.url)) continue;
+    totals.seen.add(result.url);
+    totals.results.push(result);
+  }
+}
+
+function searchResponse(totals: XaiSearchTotals, request: SearchRequest): SearchAdapterResponse {
+  const limit = request.numResults ?? XAI_DEFAULT_RESULT_LIMIT;
+  if (totals.results.length > limit) {
+    totals.warnings.push(`xAI returned ${totals.results.length} sources; limited to ${limit}.`);
+  }
+  const response: SearchAdapterResponse = {
+    answer: totals.answers.join("\n\n"),
+    results: totals.results.slice(0, limit),
+    native: {
+      backend: XAI_SEARCH_ADAPTER_ID,
+      model: XAI_SEARCH_MODEL,
+      responseIds: totals.responseIds,
+    },
+  };
+  if (totals.warnings.length > 0) response.warnings = totals.warnings;
+  return response;
+}
+
+async function executeXaiSearch(
+  runtime: XaiAdapterRuntime,
+  request: SearchRequest,
+  context: SearchAdapterContext,
+): Promise<SearchAdapterResponse> {
+  const generation = context.generation;
+  assertCurrent(context, generation);
+  const queries = queriesFor(request);
+  buildXaiDomainFilters(request.domainFilter);
+  const registry = registryFor(runtime, context, generation);
+  if (!registry) {
+    throw xaiError("config", "xAI search requires a Pi host context with a model registry");
+  }
+  const snapshot = runtime.snapshots.get(context) ?? {
+    model: findSearchModel(registry, context.targetModel),
+    billing: "unknown",
+  };
+  const auth = await resolveCallAuth(registry, snapshot.model, context, generation);
+  const totals: XaiSearchTotals = {
+    answers: [],
+    results: [],
+    seen: new Set(),
+    responseIds: [],
+    warnings: [],
+  };
+  for (const query of queries) {
+    const parsed = await callXai(
+      runtime.fetchImpl,
+      auth,
+      query,
+      request,
+      context,
+      generation,
+      runtime.timeoutMs,
+    );
+    absorbParsed(totals, parsed, query, queries.length > 1);
+  }
+  return searchResponse(totals, request);
+}
+
+export function createXaiSearchAdapter(options: XaiSearchAdapterOptions = {}): SearchAdapter {
+  const runtime: XaiAdapterRuntime = {
+    fetchImpl: options.fetch ?? ((url, init) => fetch(url, init)),
+    timeoutMs: options.timeoutMs ?? XAI_SEARCH_TIMEOUT_MS,
+    getRegistry: options.getRegistry ?? defaultRegistry,
+    snapshots: new WeakMap(),
+  };
   return {
     id: XAI_SEARCH_ADAPTER_ID,
     family: "xai",
@@ -502,100 +670,8 @@ export function createXaiSearchAdapter(options: XaiSearchAdapterOptions = {}): S
         domainExclusions: true,
       },
     },
-    availability(context): SearchAvailability {
-      const generation = context.generation;
-      assertCurrent(context, generation);
-      const registry = registryFor(context, generation);
-      if (!registry) {
-        return {
-          status: "unavailable",
-          reason: "xAI search requires a Pi host context with a model registry",
-          transport: XAI_SEARCH_TRANSPORT,
-        };
-      }
-      let configured: boolean;
-      let model: Model<Api> | undefined;
-      let billing: SearchBilling;
-      try {
-        configured = registry.getProviderAuthStatus(XAI_PROVIDER_ID).configured;
-        model = configured ? findSearchModel(registry, context.targetModel) : undefined;
-        billing = configured ? billingFor(registry, model) : "api";
-      } catch (cause) {
-        assertCurrent(context, generation);
-        const message = cause instanceof Error ? cause.message : "registry lookup failed";
-        return {
-          status: "unavailable",
-          reason: `xAI provider status could not be read: ${message}`,
-          transport: XAI_SEARCH_TRANSPORT,
-        };
-      }
-      if (!configured) {
-        return {
-          status: "unavailable",
-          reason: "xAI provider is not configured; run /login for xAI or set XAI_API_KEY",
-          transport: XAI_SEARCH_TRANSPORT,
-        };
-      }
-      snapshots.set(context, { model, billing });
-      return { status: "available", transport: XAI_SEARCH_TRANSPORT, billing };
-    },
-    async execute(request, context): Promise<SearchAdapterResponse> {
-      const generation = context.generation;
-      assertCurrent(context, generation);
-      const queries = queriesFor(request);
-      buildXaiDomainFilters(request.domainFilter);
-      const registry = registryFor(context, generation);
-      if (!registry) {
-        throw xaiError("config", "xAI search requires a Pi host context with a model registry");
-      }
-      const snapshot = snapshots.get(context) ?? {
-        model: findSearchModel(registry, context.targetModel),
-        billing: "unknown",
-      };
-      const auth = await resolveCallAuth(registry, snapshot.model, context, generation);
-      const answers: string[] = [];
-      const results: SearchResult[] = [];
-      const seen = new Set<string>();
-      const responseIds: JsonValue[] = [];
-      const warnings: string[] = [];
-      for (const query of queries) {
-        const parsed = await callXai(
-          fetchImpl,
-          auth,
-          query,
-          request,
-          context,
-          generation,
-          timeoutMs,
-        );
-        if (parsed.id) responseIds.push(parsed.id);
-        if (parsed.status === "incomplete") {
-          warnings.push("xAI returned an incomplete response; the answer may be truncated.");
-        }
-        if (parsed.answer)
-          answers.push(queries.length > 1 ? `## ${query}\n\n${parsed.answer}` : parsed.answer);
-        for (const result of parsed.results) {
-          if (seen.has(result.url)) continue;
-          seen.add(result.url);
-          results.push(result);
-        }
-      }
-      const limit = request.numResults ?? XAI_DEFAULT_RESULT_LIMIT;
-      if (results.length > limit) {
-        warnings.push(`xAI returned ${results.length} sources; limited to ${limit}.`);
-      }
-      const response: SearchAdapterResponse = {
-        answer: answers.join("\n\n"),
-        results: results.slice(0, limit),
-        native: {
-          backend: XAI_SEARCH_ADAPTER_ID,
-          model: XAI_SEARCH_MODEL,
-          responseIds,
-        },
-      };
-      if (warnings.length > 0) response.warnings = warnings;
-      return response;
-    },
+    availability: (context) => xaiAvailability(runtime, context),
+    execute: (request, context) => executeXaiSearch(runtime, request, context),
   };
 }
 

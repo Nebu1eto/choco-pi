@@ -141,7 +141,13 @@ export function hangingSseResponse(
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode(first));
-      signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+      signal?.addEventListener(
+        "abort",
+        () => {
+          controller.error(signal.reason);
+        },
+        { once: true },
+      );
     },
   });
   return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
@@ -168,7 +174,7 @@ export function sentBodies(fake: FakeFetch): JsonValue[] {
 
 export function keyPaths(value: JsonValue | undefined, depth: number, prefix = ""): string[] {
   if (depth === 0 || value === null || value === undefined) return [];
-  if (Array.isArray(value)) return keyPaths(value[0], depth, `${prefix}[]`);
+  if (isJsonArray(value)) return keyPaths(value[0], depth, `${prefix}[]`);
   if (!isJsonObject(value)) return [];
   const paths: string[] = [];
   for (const [key, child] of Object.entries(value)) {

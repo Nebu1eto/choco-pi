@@ -7,6 +7,7 @@ import {
   map,
   nul,
   obj,
+  oneOf,
   opt,
   str,
   union,
@@ -14,6 +15,7 @@ import {
   compile,
 } from "@earendil-works/pi-schema";
 import type { LSPDiagnostic, LSPWorkspaceEdit } from "./types.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 export const PUB_DEBUG = Boolean(process.env.PILENS_PUB_DEBUG);
 
@@ -54,6 +56,19 @@ export interface LegacyDiagnosticCacheState extends LegacyDiagnosticsState {
 }
 
 export type JsonValue = string | number | boolean | null | JsonObject | JsonValue[];
+
+const LspPositionSchema = obj({ line: finiteNum(), character: finiteNum() }, { open: true });
+
+export const LspDiagnosticSchema = obj(
+  {
+    severity: oneOf([1, 2, 3, 4]),
+    message: str(),
+    range: obj({ start: LspPositionSchema, end: LspPositionSchema }, { open: true }),
+    code: opt(union([str(), finiteNum()])),
+    source: opt(str()),
+  },
+  { open: true },
+);
 
 const JsonObjectSchema = obj({}, { open: true });
 export const isJsonRecord = compile(JsonObjectSchema).check;
@@ -107,14 +122,13 @@ const VersionedTextDocumentChangeSchema = obj(
 );
 export const isVersionedTextDocumentChange = compile(VersionedTextDocumentChangeSchema).check;
 
-export function parseWorkspaceEditPayload<T>(value: T): LSPWorkspaceEdit | undefined {
+export function parseWorkspaceEditPayload(value: RuntimeValue): LSPWorkspaceEdit | undefined {
   if (!isWorkspaceEdit(value)) return undefined;
   const edit: LSPWorkspaceEdit = {};
   if (value.changes) edit.changes = value.changes;
   if (value.documentChanges) edit.documentChanges = value.documentChanges;
   if (value.changeAnnotations) {
-    // SAFETY: JsonObjectSchema established a JSON object; pi-schema types an open empty-object schema as an empty object type.
-    edit.changeAnnotations = value.changeAnnotations as JsonObject;
+    edit.changeAnnotations = value.changeAnnotations;
   }
   return edit;
 }
@@ -197,6 +211,8 @@ const DynamicRegistrationParamsSchema = obj(
   { open: true },
 );
 export const isDynamicRegistrationParams = compile(DynamicRegistrationParamsSchema).check;
+
+export type DynamicRegistrationParams = Static<typeof DynamicRegistrationParamsSchema>;
 
 export interface MutableDynamicRegistration {
   method: string;

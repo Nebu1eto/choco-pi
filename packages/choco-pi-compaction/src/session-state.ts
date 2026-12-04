@@ -1,11 +1,18 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import type { Api, Model, RetryPolicy } from "@earendil-works/pi-ai";
 import { CONFIG_DIR_NAME, getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { readChocoPiSectionResult } from "@choco-pi/shared/agent-settings";
 import { readRegisteredCodexCompactionSnapshot } from "@choco-pi/shared/codex-compaction-contract";
 
-import { isBoolean, isRecord, isString, type RuntimeValue } from "./guards.ts";
+import {
+  isBoolean,
+  isRuntimeRecord,
+  isRuntimeArray,
+  isString,
+  type RuntimeValue,
+} from "./guards.ts";
 import type { CodexCompactionSnapshot } from "./ownership.ts";
 
 export interface CompactionSessionState {
@@ -73,6 +80,8 @@ export async function readCodexCompactionSnapshot(
 }
 
 const CODEX_CONFIG_BASENAME = "choco-pi-codex.json";
+const CODEX_SETTINGS_SECTION = "codex";
+const LEGACY_MIGRATED_SUFFIX = ".migrated";
 const DEFAULT_RESPONSES_COMPACTION = false;
 
 interface CodexConfigLayer {
@@ -84,10 +93,15 @@ async function readCodexConfigFiles(
   cwd: string,
   projectTrusted: boolean,
 ): Promise<CodexCompactionSnapshot> {
-  const globalPath = resolve(getAgentDir(), CODEX_CONFIG_BASENAME);
+  const agentDir = getAgentDir();
+  const globalPath = resolve(agentDir, CODEX_CONFIG_BASENAME);
   const projectPath = resolve(cwd, CONFIG_DIR_NAME, CODEX_CONFIG_BASENAME);
-  const layers = [await readCodexConfigLayer(globalPath)];
-  if (projectTrusted && projectPath !== globalPath) {
+  const layers = [await readGlobalCodexConfigLayer(agentDir, globalPath)];
+  if (
+    projectTrusted &&
+    projectPath !== globalPath &&
+    !(await projectLayerAliasesGlobal(projectPath, globalPath))
+  ) {
     layers.push(await readCodexConfigLayer(projectPath));
   }
   let responsesCompaction = DEFAULT_RESPONSES_COMPACTION;
@@ -99,29 +113,62 @@ async function readCodexConfigFiles(
   return { responsesCompaction, additionalProviders };
 }
 
+async function projectLayerAliasesGlobal(
+  projectPath: string,
+  legacyPath: string,
+): Promise<boolean> {
+  const [current, migrated] = await Promise.all([
+    pathsAliasSameFile(projectPath, legacyPath),
+    pathsAliasSameFile(projectPath, `${legacyPath}${LEGACY_MIGRATED_SUFFIX}`),
+  ]);
+  return current || migrated;
+}
+
+async function pathsAliasSameFile(first: string, second: string): Promise<boolean> {
+  try {
+    const [firstReal, secondReal] = await Promise.all([realpath(first), realpath(second)]);
+    return firstReal === secondReal;
+  } catch {
+    return false;
+  }
+}
+
+async function readGlobalCodexConfigLayer(
+  agentDir: string,
+  legacyPath: string,
+): Promise<CodexConfigLayer> {
+  const read = await readChocoPiSectionResult(agentDir, CODEX_SETTINGS_SECTION);
+  if (read.kind === "absent") return readCodexConfigLayer(legacyPath);
+  return read.kind === "ok" ? codexConfigLayer(read.value) : {};
+}
+
 async function readCodexConfigLayer(path: string): Promise<CodexConfigLayer> {
-  let parsed: RuntimeValue;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(path, "utf8"));
   } catch {
     return {};
   }
-  if (!isRecord(parsed)) return {};
+  return codexConfigLayer(parsed);
+}
+
+function codexConfigLayer(parsed: RuntimeValue): CodexConfigLayer {
+  if (!isRuntimeRecord(parsed)) return {};
   const layer: CodexConfigLayer = {};
-  const compaction = parsed["compaction"];
-  if (isRecord(compaction)) {
-    const responsesCompaction = compaction["responsesCompaction"];
+  const compaction = parsed.compaction;
+  if (isRuntimeRecord(compaction)) {
+    const responsesCompaction = compaction.responsesCompaction;
     if (isBoolean(responsesCompaction)) layer.responsesCompaction = responsesCompaction;
   }
-  const scope = parsed["scope"];
-  if (isRecord(scope) && Object.hasOwn(scope, "additionalProviders")) {
-    layer.additionalProviders = providerList(scope["additionalProviders"]);
+  const scope = parsed.scope;
+  if (isRuntimeRecord(scope) && Object.hasOwn(scope, "additionalProviders")) {
+    layer.additionalProviders = providerList(scope.additionalProviders);
   }
   return layer;
 }
 
 function providerList(value: RuntimeValue): string[] {
-  if (!Array.isArray(value)) return [];
+  if (!isRuntimeArray(value)) return [];
   const providers = new Set<string>();
   for (const entry of value) {
     if (!isString(entry)) continue;

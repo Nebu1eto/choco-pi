@@ -1,6 +1,6 @@
-import { isFunction, type LspBoundaryValue } from "./runtime-guards.ts";
+import { isFunction, readObjectProperty, type LspBoundaryValue } from "./runtime-guards.ts";
 
-let activeCtx: unknown | undefined;
+let activeCtx: LspBoundaryValue;
 let activeSessionId: string | undefined;
 let secondarySessionCount = 0;
 
@@ -31,15 +31,9 @@ function guardEnabled(): boolean {
 
 export function probeCtxActive(ctx: LspBoundaryValue): boolean | undefined {
   try {
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    const candidate = ctx as { isIdle?: unknown } | null | undefined;
-
-    if (candidate === null || candidate === undefined || !isFunction(candidate.isIdle)) {
-      return undefined;
-    }
-
-    // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-    (candidate.isIdle as () => LspBoundaryValue)();
+    const isIdle = readObjectProperty(ctx, "isIdle");
+    if (!isFunction(isIdle)) return undefined;
+    isIdle.call(ctx);
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

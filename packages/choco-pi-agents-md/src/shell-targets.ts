@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import { resolvePath } from "./paths.ts";
+import { pathExists, resolvePath } from "./paths.ts";
 
 const DISCOVERY_COMMANDS = new Set([
   "ls",
@@ -18,49 +17,61 @@ const PATTERN_FIRST_COMMANDS = new Set(["rg", "grep"]);
 
 const FILE_OPERAND_COMMANDS = new Set(["cat", "head", "tail"]);
 
-function tokenize(value: string): string[] {
-  const parts: string[] = [];
-  let current = "";
-  let quote = "";
-  let escaped = false;
-  for (const char of value) {
-    if (escaped) {
-      current += char;
-      escaped = false;
-      continue;
-    }
-    if (char === "\\" && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = "";
-      else current += char;
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    if (/\s/.test(char)) {
-      if (current) {
-        parts.push(current);
-        current = "";
-      }
-      continue;
-    }
-    if (char === ";" || char === "|" || char === "&") {
-      if (current) {
-        parts.push(current);
-        current = "";
-      }
-      parts.push(";");
-      continue;
-    }
-    current += char;
+const SEPARATOR_CHARS = new Set([";", "|", "&"]);
+
+type TokenizerState = {
+  parts: string[];
+  current: string;
+  quote: string;
+  escaped: boolean;
+};
+
+function flushToken(state: TokenizerState): void {
+  if (!state.current) return;
+  state.parts.push(state.current);
+  state.current = "";
+}
+
+function appendQuoted(state: TokenizerState, char: string): void {
+  if (char === state.quote) state.quote = "";
+  else state.current += char;
+}
+
+function tokenizeChar(state: TokenizerState, char: string): void {
+  if (state.escaped) {
+    state.current += char;
+    state.escaped = false;
+    return;
   }
-  if (current) parts.push(current);
-  return parts.filter(Boolean);
+  if (char === "\\" && state.quote !== "'") {
+    state.escaped = true;
+    return;
+  }
+  if (state.quote) {
+    appendQuoted(state, char);
+    return;
+  }
+  if (char === "'" || char === '"') {
+    state.quote = char;
+    return;
+  }
+  if (/\s/.test(char)) {
+    flushToken(state);
+    return;
+  }
+  if (SEPARATOR_CHARS.has(char)) {
+    flushToken(state);
+    state.parts.push(";");
+    return;
+  }
+  state.current += char;
+}
+
+function tokenize(value: string): string[] {
+  const state: TokenizerState = { parts: [], current: "", quote: "", escaped: false };
+  for (const char of value) tokenizeChar(state, char);
+  flushToken(state);
+  return state.parts.filter(Boolean);
 }
 
 export function isDiscoveryShellCommand(value: string): boolean {
@@ -80,10 +91,42 @@ export function isDiscoveryShellCommand(value: string): boolean {
   return false;
 }
 
-export function shellTargets(value: string, base: string): string[] {
+function isOptionOrAssignment(arg: string): boolean {
+  return !arg || arg.startsWith("-") || arg.includes("=");
+}
+
+type OperandScan = {
+  paths: string[];
+  end: number;
+};
+
+async function existingOperandPaths(
+  parts: string[],
+  start: number,
+  command: string,
+  cwd: string,
+): Promise<OperandScan> {
+  const candidates: string[] = [];
+  let skipNext = PATTERN_FIRST_COMMANDS.has(command);
+  let cursor = start;
+  while (cursor < parts.length && parts[cursor] !== ";") {
+    const arg = parts[cursor];
+    cursor += 1;
+    if (isOptionOrAssignment(arg)) continue;
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    candidates.push(resolvePath(arg, cwd));
+  }
+  const present = await Promise.all(candidates.map(pathExists));
+  return { paths: candidates.filter((_, index) => present[index]), end: cursor };
+}
+
+export async function shellTargets(value: string, base: string): Promise<string[]> {
   const parts = tokenize(value);
   if (!parts.length) return [base];
-  const paths: string[] = [];
+  let paths: string[] = [];
   let cwd = base;
   for (let index = 0; index < parts.length; index += 1) {
     const item = parts[index];
@@ -94,27 +137,11 @@ export function shellTargets(value: string, base: string): string[] {
       index += 1;
       continue;
     }
-    if (!DISCOVERY_COMMANDS.has(item.toLowerCase())) continue;
-    const skipFirstPathLikeToken = PATTERN_FIRST_COMMANDS.has(item.toLowerCase());
-    let skipNext = skipFirstPathLikeToken;
-    let foundPath = false;
-    let cursor = index + 1;
-    while (cursor < parts.length && parts[cursor] !== ";") {
-      const arg = parts[cursor];
-      cursor += 1;
-      if (!arg || arg.startsWith("-") || arg.includes("=")) continue;
-      if (skipNext) {
-        skipNext = false;
-        continue;
-      }
-      const resolved = resolvePath(arg, cwd);
-      if (fs.existsSync(resolved)) {
-        paths.push(resolved);
-        foundPath = true;
-      }
-    }
-    if (!foundPath) paths.push(cwd);
-    index = cursor - 1;
+    const command = item.toLowerCase();
+    if (!DISCOVERY_COMMANDS.has(command)) continue;
+    const operands = await existingOperandPaths(parts, index + 1, command, cwd);
+    paths = paths.concat(operands.paths.length ? operands.paths : [cwd]);
+    index = operands.end - 1;
   }
   return paths.length ? paths : [cwd];
 }

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
 import type { AgentManager } from "../agent-manager.ts";
 import { captureMainSessionFork } from "../agent-runner.ts";
 import {
@@ -14,14 +15,15 @@ import { isRunningStatus } from "../types.ts";
 import type { AgentActivity, Theme } from "./agent-widget.ts";
 import { ConversationViewer, VIEWPORT_HEIGHT_PCT } from "./conversation-viewer.ts";
 import { describeAgentResult, headlessConversationNotice } from "./headless-menus.ts";
+import type { ViewerKeybindings } from "./viewer-keys.ts";
 
 export type SideConversationUICtx = {
   notify(message: string, type?: "info" | "warning" | "error"): void;
   custom<T>(
     factory: (
-      tui: any,
+      tui: TUI,
       theme: Theme,
-      keybindings: any,
+      keybindings: ViewerKeybindings,
       done: (result: T) => void,
     ) => { render(width: number): string[]; invalidate(): void; dispose?(): void },
     options?: { overlay?: boolean; overlayOptions?: unknown },
@@ -31,7 +33,7 @@ export type SideConversationUICtx = {
 export type SideConversationOptions = {
   getActivity?: (id: string) => AgentActivity | undefined;
   onSteered?: (id: string, message: string) => void;
-  focusAgent?: (record: AgentRecord, tui: any, theme: Theme) => boolean;
+  focusAgent?: (record: AgentRecord, tui: TUI, theme: Theme) => boolean;
 };
 
 export const SIDE_CHAT_TYPE = "side-chat";
@@ -67,10 +69,10 @@ function handleOf(record: AgentRecord): string {
 }
 
 export class SideConversationController {
-  private manager: AgentManager;
-  private options: SideConversationOptions;
+  private readonly manager: AgentManager;
+  private readonly options: SideConversationOptions;
   private ui: SideConversationUICtx | undefined;
-  private autoOpen = new Set<string>();
+  private readonly autoOpen = new Set<string>();
   private openAgentId: string | undefined;
   private closeOverlay: (() => void) | undefined;
   private terminal = true;
@@ -102,7 +104,9 @@ export class SideConversationController {
       sideConversation: true,
       readOnly: true,
       rootSessionId: ctx.sessionManager?.getSessionId?.(),
-      onSessionCreated: () => queueMicrotask(reveal),
+      onSessionCreated: () => {
+        queueMicrotask(reveal);
+      },
     });
     if (!this.terminal) return id;
     this.autoOpen.add(id);
@@ -131,7 +135,9 @@ export class SideConversationController {
     void ui
       .custom<undefined>(
         (tui, theme, keybindings, done) => {
-          this.closeOverlay = () => done(undefined);
+          this.closeOverlay = () => {
+            done(undefined);
+          };
           return new ConversationViewer(
             tui,
             session,
@@ -141,7 +147,9 @@ export class SideConversationController {
             done,
             undefined,
             keybindings,
-            (message) => this.reply(record, message),
+            (message) => {
+              this.reply(record, message);
+            },
             {
               allowReplyWhenFinished: true,
               replyLabel: "reply",
@@ -161,8 +169,12 @@ export class SideConversationController {
         },
       )
       .then(
-        () => this.clearOverlay(record.id),
-        () => this.clearOverlay(record.id),
+        () => {
+          this.clearOverlay(record.id);
+        },
+        () => {
+          this.clearOverlay(record.id);
+        },
       );
     return true;
   }
@@ -208,9 +220,9 @@ export class SideConversationController {
       .then((resumed) => {
         if (!resumed) this.ui?.notify("This BTW conversation cannot be resumed.", "warning");
       })
-      .catch((error) => {
+      .catch((cause: unknown) => {
         this.ui?.notify(
-          `Could not resume BTW conversation: ${error instanceof Error ? error.message : String(error)}`,
+          `Could not resume BTW conversation: ${cause instanceof Error ? cause.message : String(cause)}`,
           "warning",
         );
       });

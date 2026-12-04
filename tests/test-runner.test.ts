@@ -1,20 +1,32 @@
 import assert from "node:assert/strict";
-import { glob } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { glob, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
+  assertProcessIsolation,
+  callerAgentDir,
   DEFAULT_TESTS,
   FORMAL_FLAG,
   FORMAL_NOTICE,
   FORMAL_TESTS,
+  hostCacheRelativePath,
+  isolatedProfileArgs,
+  isolatedProfileEnv,
   NICENESS_ENV,
+  PROFILE_ROOT_ENV,
+  shareHostCache,
+  SHARED_HOST_CACHE_DIR,
   testCommand,
   testNiceness,
   TEST_NICENESS,
 } from "../scripts/test.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const execFileAsync = promisify(execFile);
 
 async function matched(patterns: readonly string[]): Promise<string[]> {
   const files: string[] = [];
@@ -73,5 +85,177 @@ test("a test run lowers its CPU priority and never raises it", () => {
   assert.equal(testNiceness(0, "0"), undefined);
   for (const bad of ["-1", "20", "1.5", "low"]) {
     assert.throws(() => testNiceness(0, bad), new RegExp(NICENESS_ENV));
+  }
+});
+
+const LIVE_ROOT = "/live";
+
+const LIVE_SESSION_VARIABLES = [
+  "PILENS_DATA_DIR",
+  "PI_SESSION_ID",
+  "PI_ROOT_SESSION_ID",
+  "PI_SCRATCH_DIR",
+  "PI_PREVIOUS_SCRATCH_DIR",
+  "PI_SESSION_FILE",
+  "PI_CODING_AGENT_SESSION_DIR",
+  "PI_SUBAGENT_CHILD",
+  "PI_SUBAGENT_CHILD_AGENT",
+  "PI_SUBAGENT_PARENT_PID",
+  "PI_SUBAGENT_RUN_ID",
+  "CHOCO_PI_STANDALONE",
+  "CHOCO_PI_LAUNCHER",
+  "PI_ACP_PI_COMMAND",
+  "CHOCO_PI_HOOKS_PI_BIN",
+  "CHOCO_PI_LEASE_DIR",
+  "CHOCO_PI_SESSION_BRIDGE_LIVE_DIR",
+];
+
+function liveCallerEnv(): NodeJS.ProcessEnv {
+  return {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== "NODE_TEST_CONTEXT"),
+    ),
+    ...Object.fromEntries(LIVE_SESSION_VARIABLES.map((name) => [name, `${LIVE_ROOT}/${name}`])),
+    PI_CODING_AGENT_DIR: `${LIVE_ROOT}/agent`,
+    CHOCO_PI_HOME: LIVE_ROOT,
+    CHOCO_PI_LSP_HOME: `${LIVE_ROOT}/lsp`,
+  };
+}
+
+function profileProbeSource(): string {
+  return [
+    'import test from "node:test";',
+    'test("probe", () => {',
+    `  const live = Object.entries(process.env).filter(([, value]) => value?.startsWith(${JSON.stringify(LIVE_ROOT)})).map(([name]) => name);`,
+    `  console.log(["PROFILE", process.env.PI_CODING_AGENT_DIR, process.env.CHOCO_PI_HOME, process.env.CHOCO_PI_LSP_HOME, process.env.${PROFILE_ROOT_ENV} ?? "unset", live.join(",")].join("\\t"));`,
+    "});",
+    "",
+  ].join("\n");
+}
+
+type ProbedProfile = {
+  agentDir: string;
+  home: string;
+  lspHome: string;
+  root: string;
+  live: string;
+};
+
+function probedProfiles(stdout: string): ProbedProfile[] {
+  return stdout
+    .split("\n")
+    .filter((line) => line.startsWith("PROFILE\t"))
+    .map((line) => {
+      const [, agentDir = "", home = "", lspHome = "", root = "", live = ""] = line.split("\t");
+      return { agentDir, home, lspHome, root, live };
+    });
+}
+
+test("every test file runs against its own temporary profile and none of the caller's live state", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "choco-pi-test-runner-"));
+  try {
+    const profileRoot = path.join(scratch, "profiles");
+    const files = [path.join(scratch, "a.test.mjs"), path.join(scratch, "b.test.mjs")];
+    const probe = profileProbeSource();
+    await Promise.all([...files.map((file) => writeFile(file, probe)), mkdir(profileRoot)]);
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      isolatedProfileArgs(ROOT, ["--test", "--test-reporter=spec", ...files]),
+      { cwd: ROOT, env: isolatedProfileEnv(liveCallerEnv(), profileRoot) },
+    );
+    const seen = probedProfiles(stdout);
+    assert.equal(seen.length, 2, stdout);
+    for (const profile of seen) {
+      assert.equal(profile.root, "unset");
+      assert.equal(path.dirname(profile.home), profileRoot);
+      assert.equal(profile.agentDir, path.join(profile.home, "agent"));
+      assert.equal(profile.lspHome, path.join(profile.home, "lsp"));
+      assert.equal(profile.live, "", "no variable points at the caller's live state");
+    }
+    assert.notEqual(seen[0]?.home, seen[1]?.home);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("the runner refuses a test isolation mode that would put every file on one profile", () => {
+  for (const args of [
+    ["--test-isolation=none"],
+    ["--test-isolation", "none"],
+    ["--experimental-test-isolation=none"],
+    ["--test-isolation"],
+  ]) {
+    assert.throws(() => testCommand(args), /test isolation mode/, args.join(" "));
+  }
+  assert.throws(() => {
+    assertProcessIsolation(["--max-old-space-size=4096", "--test-isolation=none"]);
+  });
+  assert.deepEqual(testCommand(["--test-isolation=process"]).args, [
+    "--test",
+    "--test-isolation=process",
+    ...DEFAULT_TESTS,
+  ]);
+});
+
+test("each test profile sees the caller's code-mode host through a run-root copy, never the caller's file", async () => {
+  const scratch = await mkdtemp(path.join(tmpdir(), "choco-pi-test-runner-"));
+  try {
+    const callerHome = path.join(scratch, "caller");
+    const callerEnv = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) => key !== "NODE_TEST_CONTEXT" && key !== "PI_CODING_AGENT_DIR",
+        ),
+      ),
+      CHOCO_PI_HOME: callerHome,
+    };
+    const callerAgent = callerAgentDir(callerEnv);
+    assert.equal(callerAgent, path.join(callerHome, "agent"));
+    const relative = hostCacheRelativePath();
+    const callerHost = path.join(callerAgent, relative);
+    const profileRoot = path.join(scratch, "profiles");
+    const probeFile = path.join(scratch, "host.test.mjs");
+    const probe = [
+      'import { readFile, realpath, stat } from "node:fs/promises";',
+      'import path from "node:path";',
+      'import test from "node:test";',
+      'test("probe", async () => {',
+      `  const host = path.join(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(relative)});`,
+      "  const mode = (await stat(host)).mode & 0o777;",
+      '  console.log(["HOST", await realpath(host), await readFile(host, "utf8"), mode.toString(8)].join("\\t"));',
+      "});",
+      "",
+    ].join("\n");
+    await Promise.all([
+      mkdir(path.dirname(callerHost), { recursive: true }),
+      mkdir(profileRoot),
+      writeFile(probeFile, probe),
+    ]);
+    await writeFile(callerHost, "fake-host", { mode: 0o755 });
+    const callerTree = async () => (await readdir(callerHome, { recursive: true })).sort();
+    const before = await stat(callerHost);
+    const treeBefore = await callerTree();
+
+    assert.equal(await shareHostCache(callerAgent, profileRoot), true);
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      isolatedProfileArgs(ROOT, ["--test", "--test-reporter=spec", probeFile]),
+      { cwd: ROOT, env: isolatedProfileEnv(callerEnv, profileRoot) },
+    );
+
+    const line = stdout.split("\n").find((entry) => entry.startsWith("HOST\t"));
+    assert.ok(line, stdout);
+    const [, resolved = "", content = "", mode = ""] = line.split("\t");
+    const sharedCopy = path.join(profileRoot, SHARED_HOST_CACHE_DIR, relative);
+    assert.equal(resolved, await realpath(sharedCopy));
+    assert.equal(content, "fake-host");
+    assert.equal(mode, "755");
+    const after = await stat(callerHost);
+    assert.equal(after.ino, before.ino);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.equal(after.mode, before.mode);
+    assert.deepEqual(await callerTree(), treeBefore);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
 });

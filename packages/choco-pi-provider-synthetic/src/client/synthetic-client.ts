@@ -28,6 +28,40 @@ export class SyntheticSearchClientError extends Error {
   }
 }
 
+function searchHttpError(status: number): SyntheticSearchClientError {
+  if (status === 401 || status === 403) {
+    return new SyntheticSearchClientError("auth", "Synthetic credentials were rejected.", false);
+  }
+  if (status === 402 || status === 429) {
+    return new SyntheticSearchClientError(
+      "quota",
+      "Synthetic quota prevents web search.",
+      status === 429,
+    );
+  }
+  return new SyntheticSearchClientError(
+    "request",
+    "Synthetic web search request failed.",
+    status >= 500,
+  );
+}
+
+async function readSearchResponse(response: Response): Promise<SyntheticSearchResponse> {
+  try {
+    const data: unknown = await response.json();
+    if (!isSyntheticSearchResponse(data)) {
+      throw new Error("Synthetic search API returned an invalid response");
+    }
+    return data;
+  } catch {
+    throw new SyntheticSearchClientError(
+      "request",
+      "Synthetic web search returned an invalid response.",
+      false,
+    );
+  }
+}
+
 export class SyntheticClient {
   private readonly apiKey: string | undefined;
   private readonly proxyUrl: string | undefined;
@@ -78,7 +112,7 @@ export class SyntheticClient {
         };
       }
 
-      const data = await response.json();
+      const data: unknown = await response.json();
       if (!isQuotasResponse(data)) {
         throw new Error("Synthetic quotas API returned an invalid response");
       }
@@ -86,7 +120,8 @@ export class SyntheticClient {
     } catch (err: unknown) {
       const isAbort = signal.aborted || (err instanceof DOMException && err.name === "AbortError");
       if (isAbort) {
-        if (isTimeoutReason(signal.reason)) {
+        const reason: unknown = signal.reason;
+        if (isTimeoutReason(reason)) {
           return {
             success: false,
             error: { message: "Request timed out", kind: "timeout" },
@@ -136,37 +171,8 @@ export class SyntheticClient {
       );
     }
 
-    if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
-        throw new SyntheticSearchClientError("auth", "Synthetic credentials were rejected.", false);
-      }
-      if (response.status === 402 || response.status === 429) {
-        throw new SyntheticSearchClientError(
-          "quota",
-          "Synthetic quota prevents web search.",
-          response.status === 429,
-        );
-      }
-      throw new SyntheticSearchClientError(
-        "request",
-        "Synthetic web search request failed.",
-        response.status >= 500,
-      );
-    }
-
-    try {
-      const data = await response.json();
-      if (!isSyntheticSearchResponse(data)) {
-        throw new Error("Synthetic search API returned an invalid response");
-      }
-      return data;
-    } catch {
-      throw new SyntheticSearchClientError(
-        "request",
-        "Synthetic web search returned an invalid response.",
-        false,
-      );
-    }
+    if (!response.ok) throw searchHttpError(response.status);
+    return readSearchResponse(response);
   }
 
   async models(options: SyntheticClientRequestOptions = {}): Promise<SyntheticModelsResponse> {
@@ -185,14 +191,15 @@ export class SyntheticClient {
         throw new Error(`Synthetic models API error: ${response.status} ${await response.text()}`);
       }
 
-      const data = await response.json();
+      const data: unknown = await response.json();
       if (!isSyntheticModelsResponse(data)) {
         throw new Error("Synthetic models API returned an invalid response");
       }
       return data;
     } catch (err: unknown) {
       const isAbort = signal.aborted || (err instanceof DOMException && err.name === "AbortError");
-      if (isAbort && isTimeoutReason(signal.reason)) {
+      const reason: unknown = signal.reason;
+      if (isAbort && isTimeoutReason(reason)) {
         throw new Error("Synthetic models API request timed out");
       }
       throw err;

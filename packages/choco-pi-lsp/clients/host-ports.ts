@@ -2,6 +2,7 @@ import type { ExtensionLogEntry } from "./extension-log.ts";
 import type { ExtensionRunMode } from "./extension-mode.ts";
 import type { ProjectTrustState } from "./project-trust.ts";
 import type { UserNotifyLevel } from "./user-notify.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
 
 export type HostLogValue =
   | string
@@ -31,7 +32,7 @@ export interface HostPorts {
     sink(subsystem: string): HostLogSink;
   };
   readonly emit: {
-    bus<T>(channel: string, payload: T): void;
+    bus(channel: string, payload: LspBoundaryValue): void;
   };
   readonly status: {
     set(name: string, value: string): void;
@@ -82,7 +83,7 @@ export function createDefaultHostPorts(overrides: HostPortsOverrides = {}): Host
     session: { id: () => undefined },
     workspace: { cwd: () => undefined, projectRoot: () => undefined },
     flags: { get: () => undefined },
-    tools: { has: async () => false, getActive: () => [], setActive: () => {} },
+    tools: { has: () => Promise.resolve(false), getActive: () => [], setActive: () => {} },
   };
   return {
     notify: { ...defaults.notify, ...overrides.notify },

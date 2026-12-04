@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import {
@@ -17,6 +16,9 @@ import {
   resetProviderHealth,
   usageLimitClosure,
 } from "../src/provider-health.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { createSdkFixture, type SdkHost } from "./sdk-fixture.ts";
+import { testModel } from "../../../tests/helpers/host-fixtures.ts";
 
 type RunResult = {
   responseText: string;
@@ -26,23 +28,13 @@ type RunResult = {
   failure?: string;
 };
 
-function model(provider: string): Model<Api> {
-  // SAFETY: AgentManager consumes only provider; the injected runner ignores the model.
-  return { provider, id: `${provider}-model` } as Model<Api>;
+async function hostFor(t: TestContext, provider: string): Promise<SdkHost> {
+  const host = await createSdkFixture(testModel(provider, `${provider}-model`));
+  t.after(() => {
+    host.session.dispose();
+  });
+  return host;
 }
-
-function context(provider: string): ExtensionContext {
-  // SAFETY: AgentManager consumes only cwd and model from this context fixture.
-  return { cwd: process.cwd(), model: model(provider) } as ExtensionContext;
-}
-
-// SAFETY: The injected runner does not inspect ExtensionAPI.
-const pi = {} as ExtensionAPI;
-// SAFETY: AgentManager consumes only the session manager and dispose method from this fixture.
-const session = {
-  sessionManager: { getSessionFile: () => undefined },
-  dispose: () => undefined,
-} as AgentSession;
 
 const background = { description: "provider health", isBackground: true, isolated: true };
 
@@ -73,13 +65,15 @@ test("terminal rate_limit_error closes the failed model's gate for queued childr
       invocations++;
       return new Promise<RunResult>((resolve) => pending.push(resolve));
     },
-    resumeAgent: async () => ({ text: "unused" }),
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
   };
   const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
   const provider = "anthropic-provider-health-rate-limit";
+  const host = await hostFor(t, provider);
+  const session = host.session;
   try {
     const ids = Array.from({ length: 4 }, (_, index) =>
-      manager.spawn(pi, context(provider), "implementer", `child-${index}`, background),
+      manager.spawn(host.pi, host.ctx, "implementer", `child-${index}`, background),
     );
     assert.equal(invocations, 1);
 
@@ -108,7 +102,7 @@ test("terminal rate_limit_error closes the failed model's gate for queued childr
       true,
       "Retry-After reopens the gate",
     );
-    const recovered = manager.spawn(pi, context(provider), "implementer", "recovered", background);
+    const recovered = manager.spawn(host.pi, host.ctx, "implementer", "recovered", background);
     pending[1]({ responseText: "ok", session, aborted: false, steered: false });
     await manager.getRecord(recovered)?.promise;
     assert.equal(
@@ -122,7 +116,12 @@ test("terminal rate_limit_error closes the failed model's gate for queued childr
   }
 });
 
-test("ordinary errors and cancellation do not close a provider or its peers", async () => {
+test("ordinary errors and cancellation do not close a provider or its peers", async (t) => {
+  const anthropic = "anthropic-provider-health-nonterminal";
+  const openai = "openai-codex-provider-health-isolation";
+  const anthropicHost = await hostFor(t, anthropic);
+  const openaiHost = await hostFor(t, openai);
+  const session = anthropicHost.session;
   const results: RunResult[] = [
     {
       responseText: "",
@@ -136,25 +135,37 @@ test("ordinary errors and cancellation do not close a provider or its peers", as
   ];
   let invocations = 0;
   const runner: AgentManagerRunner = {
-    async runAgent() {
-      return results[invocations++];
+    runAgent() {
+      return promiseFrom(() => {
+        return results[invocations++];
+      });
     },
-    resumeAgent: async () => ({ text: "unused" }),
+    resumeAgent: () => promiseFrom(() => ({ text: "unused" })),
   };
   const manager = new AgentManager(undefined, 1, undefined, undefined, runner);
-  const anthropic = "anthropic-provider-health-nonterminal";
-  const openai = "openai-codex-provider-health-isolation";
   try {
-    const failed = manager.spawn(pi, context(anthropic), "implementer", "failed", background);
+    const failed = manager.spawn(
+      anthropicHost.pi,
+      anthropicHost.ctx,
+      "implementer",
+      "failed",
+      background,
+    );
     await manager.getRecord(failed)?.promise;
     assert.equal(manager.isProviderAvailable(anthropic), true);
 
-    const cancelled = manager.spawn(pi, context(anthropic), "implementer", "cancelled", background);
+    const cancelled = manager.spawn(
+      anthropicHost.pi,
+      anthropicHost.ctx,
+      "implementer",
+      "cancelled",
+      background,
+    );
     await manager.getRecord(cancelled)?.promise;
     assert.equal(manager.isProviderAvailable(anthropic), true);
     assert.equal(manager.isProviderAvailable(openai), true);
 
-    const peer = manager.spawn(pi, context(openai), "implementer", "peer", background);
+    const peer = manager.spawn(openaiHost.pi, openaiHost.ctx, "implementer", "peer", background);
     await manager.getRecord(peer)?.promise;
     assert.equal(invocations, 3);
   } finally {

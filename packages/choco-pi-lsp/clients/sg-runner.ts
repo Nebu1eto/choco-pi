@@ -1,5 +1,5 @@
 import { assignOptionalProperties } from "./optional-properties.ts";
-import { finite } from "./runtime-guards.ts";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 import { arr, compile, obj, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
 import * as fs from "node:fs";
@@ -129,7 +129,7 @@ function formatMetaVarCaptures(mv: SgMatch["metaVariables"]): string | undefined
 
 function tryParseSgMatches(stdout: string): SgMatch[] | null {
   try {
-    const parsed = JSON.parse(stdout);
+    const parsed: LspBoundaryValue = JSON.parse(stdout);
     if (isSgMatches(parsed)) return parsed;
 
     if (isSgMatch(parsed)) return [parsed];
@@ -146,8 +146,86 @@ function tryParseNonZeroSgMatches(
   return tryParseSgMatches(result.stdout.trim());
 }
 
+interface LocatedSgBinary {
+  readonly cmd: string;
+  readonly argsPrefix: string[];
+  readonly message: string;
+}
+
+const PLATFORM_PACKAGE_SUFFIXES = new Map<string, string>([
+  ["linux-x64", "linux-x64-gnu"],
+  ["linux-arm64", "linux-arm64-gnu"],
+  ["darwin-arm64", "darwin-arm64"],
+  ["darwin-x64", "darwin-x64"],
+  ["win32-x64", "win32-x64-msvc"],
+  ["win32-arm64", "win32-arm64-msvc"],
+]);
+
+function nodeModulesSearchRoots(start: string): string[] {
+  const searchRoots: string[] = [];
+  let dir = start;
+  for (let depth = 0; depth < 5; depth++) {
+    searchRoots.push(path.join(dir, "node_modules"));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return searchRoots;
+}
+
+interface SgSpawnTarget {
+  readonly cmd: string;
+  readonly args: string[];
+}
+
+function sgSpawnTarget(cmd: string, allArgs: string[]): SgSpawnTarget {
+  const isWindows = process.platform === "win32";
+  const hasBash = Boolean((process.env.MSYSTEM ?? "") || process.env.GIT_SHELL);
+  if (isWindows && hasBash) return { cmd: "bash", args: buildBashRunArgs(cmd, allArgs) };
+  return { cmd, args: allArgs };
+}
+
+function emptySgResult(): SgResult {
+  return { matches: [], totalMatches: 0, truncated: false };
+}
+
+function sgSpawnFailureMessage(failure: SgFailureKind, result: SpawnResult): string {
+  if (failure === "unavailable") return "ast-grep CLI not found. Install: npm i -D @ast-grep/cli";
+  return (result.error?.message ?? "") || "ast-grep CLI failed to start";
+}
+
+function parsedSgExecOutput(result: SpawnResult): SgResult {
+  if (!result.stdout.trim()) return emptySgResult();
+  if (result.outputTruncated) {
+    return { ...emptySgResult(), error: "Failed to parse output: output was truncated" };
+  }
+  const matches = tryParseSgMatches(result.stdout);
+  if (matches) return { matches, totalMatches: matches.length, truncated: false };
+  return { ...emptySgResult(), error: "Failed to parse output" };
+}
+
+function parsedSgScanOutput(result: SpawnResult): SgScanResult {
+  if (!result.stdout.trim()) return { matches: [], status: result.status };
+  if (result.outputTruncated) {
+    return {
+      matches: [],
+      status: result.status,
+      error: "Failed to parse ast-grep scan output: output was truncated",
+      failure: "parse-failure",
+    };
+  }
+  const matches = tryParseSgMatches(result.stdout);
+  if (matches) return { matches, status: result.status };
+  return {
+    matches: [],
+    status: result.status,
+    error: "Failed to parse ast-grep scan output: invalid JSON",
+    failure: "parse-failure",
+  };
+}
+
 export class SgRunner {
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
   private sgPath: string | null = null;
   private sgArgsPrefix: string[] = [];
   private readonly availabilityLatch = createAvailabilityLatch();
@@ -172,6 +250,19 @@ export class SgRunner {
 
   private async doEnsureAvailable(): Promise<boolean> {
     const startedAt = Date.now();
+    this.resetSweep();
+    const located = await this.locateBinary();
+    if (located) {
+      this.sgPath = located.cmd;
+      this.sgArgsPrefix = located.argsPrefix;
+      this.noteAvailable(startedAt, located.message);
+      return true;
+    }
+    if (this.sweepSawTransient) return this.resolveStalledSweep(startedAt);
+    return this.installOrGiveUp(startedAt);
+  }
+
+  private resetSweep(): void {
     this.sweepSawTransient = false;
     this.sweepTransientCause = "probe-timeout";
     this.sweepUnreachable = [];
@@ -179,67 +270,76 @@ export class SgRunner {
     this.sweepFallbackCause = "probe-timeout";
     this.sweepHostStallMs = 0;
     this.sweepDurablyMissing = [];
+  }
 
+  private async locateBinary(): Promise<LocatedSgBinary | undefined> {
     const pathCommand = await this.probeCommandCandidates([
       { cmd: "ast-grep", argsPrefix: [] },
       { cmd: "sg", argsPrefix: [] },
       { cmd: "npx", argsPrefix: ["--no", "--", "ast-grep"], fallback: true },
     ]);
     if (pathCommand) {
-      this.sgPath = pathCommand.cmd;
-      this.sgArgsPrefix = pathCommand.argsPrefix;
-      this.noteAvailable(startedAt, `ast-grep found on PATH: ${pathCommand.cmd}`);
-      return true;
+      return {
+        cmd: pathCommand.cmd,
+        argsPrefix: pathCommand.argsPrefix,
+        message: `ast-grep found on PATH: ${pathCommand.cmd}`,
+      };
     }
-
-    for (const name of ["ast-grep", "sg"]) {
-      const globalBin = await findGlobalBinary(name);
-      if (globalBin && (await this.probeCommand(globalBin, []))) {
-        this.sgPath = globalBin;
-        this.sgArgsPrefix = [];
-        this.noteAvailable(startedAt, `ast-grep found in global bin: ${globalBin}`);
-        return true;
-      }
+    const globalBin = await this.findGlobalBinary();
+    if (globalBin) {
+      return {
+        cmd: globalBin,
+        argsPrefix: [],
+        message: `ast-grep found in global bin: ${globalBin}`,
+      };
     }
-
     const platformBinary = await this.probePlatformPackageBinary();
     if (platformBinary) {
-      this.sgPath = platformBinary;
-      this.sgArgsPrefix = [];
-      this.noteAvailable(startedAt, `ast-grep found via platform package: ${platformBinary}`);
+      return {
+        cmd: platformBinary,
+        argsPrefix: [],
+        message: `ast-grep found via platform package: ${platformBinary}`,
+      };
+    }
+    if (process.platform !== "darwin") return undefined;
+    const brewBinary = await this.probeHomebrew();
+    if (!brewBinary) return undefined;
+    return {
+      cmd: brewBinary,
+      argsPrefix: [],
+      message: `ast-grep found via Homebrew: ${brewBinary}`,
+    };
+  }
+
+  private async findGlobalBinary(): Promise<string | undefined> {
+    for (const name of ["ast-grep", "sg"]) {
+      const globalBin = await findGlobalBinary(name);
+      if (globalBin && (await this.probeCommand(globalBin, []))) return globalBin;
+    }
+    return undefined;
+  }
+
+  private resolveStalledSweep(startedAt: number): boolean {
+    if (
+      this.availabilityLatch.isProvisional() &&
+      this.sgPath &&
+      !this.sweepDurablyMissing.includes(this.sgPath)
+    ) {
+      this.noteAvailable(startedAt, `ast-grep re-probe stalled; keeping ${this.sgPath}`, {
+        retained: true,
+      });
       return true;
     }
+    this.log("ast-grep availability probe timed out; will retry (not installing)");
+    return this.noteUnavailable(startedAt, "transient", this.sweepTransientCause);
+  }
 
-    if (process.platform === "darwin") {
-      const brewBinary = await this.probeHomebrew();
-      if (brewBinary) {
-        this.sgPath = brewBinary;
-        this.sgArgsPrefix = [];
-        this.noteAvailable(startedAt, `ast-grep found via Homebrew: ${brewBinary}`);
-        return true;
-      }
-    }
-
-    if (this.sweepSawTransient) {
-      if (
-        this.availabilityLatch.isProvisional() &&
-        this.sgPath &&
-        !this.sweepDurablyMissing.includes(this.sgPath)
-      ) {
-        this.noteAvailable(startedAt, `ast-grep re-probe stalled; keeping ${this.sgPath}`, {
-          retained: true,
-        });
-        return true;
-      }
-      this.log("ast-grep availability probe timed out; will retry (not installing)");
-      return this.noteUnavailable(startedAt, "transient", this.sweepTransientCause);
-    }
-
+  private async installOrGiveUp(startedAt: number): Promise<boolean> {
     const { resolveManagedToolClient } = await import("./dispatch/runners/utils/runner-helpers.ts");
     const installed = await resolveManagedToolClient({
       toolId: "ast-grep",
       cwd: process.cwd(),
-      probe: async () => ({ outcome: "missing" as const }),
+      probe: () => Promise.resolve({ outcome: "missing" as const }),
       acceptInstalled: async (installedPath) =>
         (await this.probeCommand(installedPath, [])) ? installedPath : null,
     });
@@ -323,37 +423,23 @@ export class SgRunner {
 
   private async probePlatformPackageBinary(): Promise<string | undefined> {
     const { platform, arch } = process;
+    const suffix = PLATFORM_PACKAGE_SUFFIXES.get(`${platform}-${arch}`);
+    if (!suffix) return undefined;
     const exeName = platform === "win32" ? "sg.exe" : "sg";
-
-    const pkgSuffixes: string[] = [];
-    if (platform === "linux" && arch === "x64") pkgSuffixes.push("linux-x64-gnu");
-    if (platform === "linux" && arch === "arm64") pkgSuffixes.push("linux-arm64-gnu");
-    if (platform === "darwin" && arch === "arm64") pkgSuffixes.push("darwin-arm64");
-    if (platform === "darwin" && arch === "x64") pkgSuffixes.push("darwin-x64");
-    if (platform === "win32" && arch === "x64") pkgSuffixes.push("win32-x64-msvc");
-    if (platform === "win32" && arch === "arm64") pkgSuffixes.push("win32-arm64-msvc");
-
-    const searchRoots: string[] = [];
-    let dir = process.cwd();
-    for (let depth = 0; depth < 5; depth++) {
-      searchRoots.push(path.join(dir, "node_modules"));
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-
-    for (const suffix of pkgSuffixes) {
-      const pkgName = `@ast-grep/cli-${suffix}`;
-      for (const root of searchRoots) {
-        const candidate = path.join(root, pkgName, exeName);
-        try {
-          if (fs.existsSync(candidate) && (await this.probeCommand(candidate, []))) {
-            return candidate;
-          }
-        } catch {}
-      }
+    const pkgName = `@ast-grep/cli-${suffix}`;
+    for (const root of nodeModulesSearchRoots(process.cwd())) {
+      const candidate = path.join(root, pkgName, exeName);
+      if (await this.probeExistingCommand(candidate)) return candidate;
     }
     return undefined;
+  }
+
+  private async probeExistingCommand(candidate: string): Promise<boolean> {
+    try {
+      return fs.existsSync(candidate) && (await this.probeCommand(candidate, []));
+    } catch {
+      return false;
+    }
   }
 
   private async probeHomebrew(): Promise<string | undefined> {
@@ -435,7 +521,7 @@ export class SgRunner {
 
   private getSgCommand(): GetSgCommandResultContract {
     return {
-      cmd: this.sgPath || "ast-grep",
+      cmd: (this.sgPath ?? "") || "ast-grep",
       argsPrefix: this.sgArgsPrefix,
     };
   }
@@ -459,6 +545,7 @@ export class SgRunner {
       case undefined:
         return result.error ? "cli-failure" : undefined;
     }
+    return undefined;
   }
 
   private formatPatternError(stderr: string, args: string[]): string {
@@ -513,75 +600,34 @@ export class SgRunner {
 
   async exec(args: string[], options: SgExecutionOptions = {}): Promise<SgResult> {
     const command = this.getSgCommand();
-    const allArgs = [...command.argsPrefix, ...args];
-    const isWindows = process.platform === "win32";
-    const hasBash = Boolean(process.env.MSYSTEM || process.env.GIT_SHELL);
-    const useBash = isWindows && hasBash;
-    const result = await safeSpawnAsync(
-      useBash ? "bash" : command.cmd,
-      useBash ? buildBashRunArgs(command.cmd, allArgs) : allArgs,
-      {
-        timeout: DEFAULT_EXEC_TIMEOUT_MS,
-        deadlineAt: options.deadlineAt,
-        signal: options.signal,
-        maxOutputBytes: MAX_SG_OUTPUT_BYTES,
-      },
-    );
-    const empty = (): SgResult => ({
-      matches: [],
-      totalMatches: 0,
-      truncated: false,
+    const target = sgSpawnTarget(command.cmd, [...command.argsPrefix, ...args]);
+    const result = await safeSpawnAsync(target.cmd, target.args, {
+      timeout: DEFAULT_EXEC_TIMEOUT_MS,
+      deadlineAt: options.deadlineAt,
+      signal: options.signal,
+      maxOutputBytes: MAX_SG_OUTPUT_BYTES,
     });
     const spawnFailure = this.failureForSpawnResult(result);
     if (spawnFailure) {
-      return {
-        ...empty(),
-        error:
-          spawnFailure === "unavailable"
-            ? "ast-grep CLI not found. Install: npm i -D @ast-grep/cli"
-            : result.error?.message || "ast-grep CLI failed to start",
-      };
+      return { ...emptySgResult(), error: sgSpawnFailureMessage(spawnFailure, result) };
     }
-    if (result.status !== 0) {
-      const stdout = result.stdout.trim();
-      const stderr = result.stderr.trim();
-      if (result.status === 1 && stdout) {
-        const matches = tryParseNonZeroSgMatches(result);
-        if (matches) {
-          return {
-            matches,
-            totalMatches: matches.length,
-            truncated: false,
-          };
-        }
-      }
-      if (result.status === 1 && !stdout && !stderr) return empty();
-      return {
-        ...empty(),
-        error: this.formatPatternError(
-          stderr || `Command failed with exit code ${result.status}`,
-          args,
-        ),
-      };
-    }
-    if (!result.stdout.trim()) return empty();
-    if (result.outputTruncated) {
-      return {
-        ...empty(),
-        error: "Failed to parse output: output was truncated",
-      };
-    }
-    {
-      const matches = tryParseSgMatches(result.stdout);
-      if (matches) {
-        return {
-          matches,
-          totalMatches: matches.length,
-          truncated: false,
-        };
-      }
-      return { ...empty(), error: "Failed to parse output" };
-    }
+    if (result.status !== 0) return this.nonZeroExecResult(result, args);
+    return parsedSgExecOutput(result);
+  }
+
+  private nonZeroExecResult(result: SpawnResult, args: string[]): SgResult {
+    const stdout = result.stdout.trim();
+    const stderr = result.stderr.trim();
+    const matches = result.status === 1 && stdout ? tryParseNonZeroSgMatches(result) : undefined;
+    if (matches) return { matches, totalMatches: matches.length, truncated: false };
+    if (result.status === 1 && !stdout && !stderr) return emptySgResult();
+    return {
+      ...emptySgResult(),
+      error: this.formatPatternError(
+        stderr || `Command failed with exit code ${result.status}`,
+        args,
+      ),
+    };
   }
 
   private prepareTempScan(ruleId: string, ruleYaml: string): PrepareTempScanResultContract {
@@ -609,53 +655,31 @@ export class SgRunner {
       return {
         matches: [],
         status: result.status,
-        error: result.error?.message || "ast-grep CLI failed to start",
+        error: (result.error?.message ?? "") || "ast-grep CLI failed to start",
         failure,
       };
     }
-    if (result.status !== 0) {
-      const stdout = result.stdout.trim();
-      const stderr = result.stderr.trim();
-      if (result.status === 1 && stdout) {
-        const matches = tryParseNonZeroSgMatches(result);
-        if (matches) {
-          return { matches, status: result.status };
-        }
-      }
-      if (result.status === 1 && !stdout && !stderr) {
-        return { matches: [], status: result.status };
-      }
-      return {
-        matches: [],
-        status: result.status,
-        error: this.formatPatternError(
-          stderr || `ast-grep scan failed with exit code ${result.status}`,
-          args,
-        ),
-        failure: "cli-failure",
-      };
+    if (result.status !== 0) return this.nonZeroScanResult(result, args);
+    return parsedSgScanOutput(result);
+  }
+
+  private nonZeroScanResult(result: SpawnResult, args: string[]): SgScanResult {
+    const stdout = result.stdout.trim();
+    const stderr = result.stderr.trim();
+    const matches = result.status === 1 && stdout ? tryParseNonZeroSgMatches(result) : undefined;
+    if (matches) return { matches, status: result.status };
+    if (result.status === 1 && !stdout && !stderr) {
+      return { matches: [], status: result.status };
     }
-    if (!result.stdout.trim()) return { matches: [], status: result.status };
-    if (result.outputTruncated) {
-      return {
-        matches: [],
-        status: result.status,
-        error: "Failed to parse ast-grep scan output: output was truncated",
-        failure: "parse-failure",
-      };
-    }
-    {
-      const matches = tryParseSgMatches(result.stdout);
-      if (matches) {
-        return { matches, status: result.status };
-      }
-      return {
-        matches: [],
-        status: result.status,
-        error: "Failed to parse ast-grep scan output: invalid JSON",
-        failure: "parse-failure",
-      };
-    }
+    return {
+      matches: [],
+      status: result.status,
+      error: this.formatPatternError(
+        stderr || `ast-grep scan failed with exit code ${result.status}`,
+        args,
+      ),
+      failure: "cli-failure",
+    };
   }
 
   async tempScanDetailedAsync(
@@ -752,7 +776,7 @@ export class SgRunner {
         return {
           matches: [],
           error:
-            applyResult.error?.message ||
+            (applyResult.error?.message ?? "") ||
             `ast-grep apply failed with exit code ${applyResult.status}`,
         };
       }

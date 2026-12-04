@@ -36,10 +36,11 @@ function mount(
   };
   const view = new ChangesView({
     store: {
-      loadFile: async (path: string) => ({
-        revision: 1,
-        body: bodies.get(path) ?? { kind: "gone" },
-      }),
+      loadFile: (path: string) =>
+        Promise.resolve({
+          revision: 1,
+          body: bodies.get(path) ?? { kind: "gone" },
+        }),
     },
     styler: plainPaneStyler,
     renderFileBody: counting,

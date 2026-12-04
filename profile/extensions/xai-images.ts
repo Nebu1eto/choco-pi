@@ -229,6 +229,69 @@ async function errorDetail(response: Response): Promise<string> {
   return bounded === "" ? `HTTP ${response.status}` : `HTTP ${response.status}: ${bounded}`;
 }
 
+type XaiRequest = {
+  model: ImageModel<ImageApi>;
+  apiKey: string;
+  options: ImagesOptions | undefined;
+  signal: AbortSignal;
+};
+
+async function postImages(request: XaiRequest, prepared: PreparedRequest): Promise<Response> {
+  const { model, apiKey, options, signal } = request;
+  const replaced = await options?.onPayload?.(prepared.payload, model);
+  const payload = replaced === undefined ? prepared.payload : replaced;
+  const send = options?.fetch ?? globalThis.fetch;
+  const baseUrl = model.baseUrl.replace(/\/+$/, "");
+  const response = await send(`${baseUrl}/images/${prepared.endpoint}`, {
+    method: "POST",
+    headers: requestHeaders(model, apiKey, options),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  await options?.onResponse?.(
+    { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
+    model,
+  );
+  return response;
+}
+
+async function collectImages(
+  result: AssistantImages,
+  response: Response,
+): Promise<AssistantImages> {
+  if (!response.ok) {
+    return failed(result, `xAI image request failed: ${await errorDetail(response)}`);
+  }
+  const body: unknown = await response.json();
+  if (!imagesResponse.check(body))
+    return failed(result, "xAI image response has an unexpected shape");
+  for (const item of body.data) {
+    const data = item.b64_json;
+    if (data === undefined || data === "") continue;
+    result.output.push({ type: "image", data, mimeType: detectImageMimeType(data) });
+  }
+  if (result.output.length === 0) return failed(result, "xAI returned no images");
+  return result;
+}
+
+async function requestImages(
+  result: AssistantImages,
+  model: ImageModel<ImageApi>,
+  context: ImagesContext,
+  options: ImagesOptions | undefined,
+  signal: AbortSignal,
+): Promise<AssistantImages> {
+  if (options?.signal?.aborted === true) return failed(result, "xAI image request aborted", true);
+  const apiKey = options?.apiKey;
+  if (apiKey === undefined || apiKey === "") {
+    return failed(result, `No API key for provider: ${model.provider}`);
+  }
+  const prepared = prepare(model, context, options);
+  if (!prepared.ok) return failed(result, prepared.message);
+  const response = await postImages({ model, apiKey, options, signal }, prepared);
+  return collectImages(result, response);
+}
+
 /**
  * Generate or edit images through xAI Imagine. Text-only input calls `/images/generations`;
  * input with image references calls `/images/edits`. Never rejects.
@@ -244,39 +307,7 @@ export async function generateXaiImages(
   const signal =
     options?.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
   try {
-    if (options?.signal?.aborted === true) return failed(result, "xAI image request aborted", true);
-    const apiKey = options?.apiKey;
-    if (apiKey === undefined || apiKey === "") {
-      return failed(result, `No API key for provider: ${model.provider}`);
-    }
-    const prepared = prepare(model, context, options);
-    if (!prepared.ok) return failed(result, prepared.message);
-    const replaced = await options?.onPayload?.(prepared.payload, model);
-    const payload = replaced === undefined ? prepared.payload : replaced;
-    const request = options?.fetch ?? globalThis.fetch;
-    const baseUrl = model.baseUrl.replace(/\/+$/, "");
-    const response = await request(`${baseUrl}/images/${prepared.endpoint}`, {
-      method: "POST",
-      headers: requestHeaders(model, apiKey, options),
-      body: JSON.stringify(payload),
-      signal,
-    });
-    await options?.onResponse?.(
-      { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
-      model,
-    );
-    if (!response.ok)
-      return failed(result, `xAI image request failed: ${await errorDetail(response)}`);
-    const body: unknown = await response.json();
-    if (!imagesResponse.check(body))
-      return failed(result, "xAI image response has an unexpected shape");
-    for (const item of body.data) {
-      const data = item.b64_json;
-      if (data === undefined || data === "") continue;
-      result.output.push({ type: "image", data, mimeType: detectImageMimeType(data) });
-    }
-    if (result.output.length === 0) return failed(result, "xAI returned no images");
-    return result;
+    return await requestImages(result, model, context, options, signal);
   } catch (error) {
     if (options?.signal?.aborted === true) return failed(result, "xAI image request aborted", true);
     if (timeout.aborted) return failed(result, `xAI image request timed out after ${timeoutMs} ms`);
@@ -326,9 +357,8 @@ export function registerXaiPlatformImages(
 /** Register xAI Imagine image models and their `xai-images` implementation on session start. */
 export default function xaiImagesExtension(pi: ExtensionAPI): void {
   pi.on("session_start", (_event, ctx) => {
-    registerXaiPlatformImages(
-      (name, config) => pi.registerProvider(name, config),
-      ctx.modelRegistry,
-    );
+    registerXaiPlatformImages((name, config) => {
+      pi.registerProvider(name, config);
+    }, ctx.modelRegistry);
   });
 }

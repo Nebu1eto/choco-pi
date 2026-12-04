@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { join } from "node:path";
 import { InMemoryCredentialStore, type Api, type Model } from "@earendil-works/pi-ai";
 import {
@@ -73,7 +74,7 @@ let activeTools: string[] = [];
 const actions = {
   sendMessage: () => undefined,
   sendUserMessage: () => undefined,
-  appendEntry: <Value>(customType: string, data?: Value) =>
+  appendEntry: (customType: string, data?: RuntimeValue) =>
     manager.appendCustomEntry(customType, data),
   appendUsage: ({ kind, provider, model, usage, note }) => {
     manager.appendUsage(kind, provider, model, usage, note);
@@ -89,7 +90,7 @@ const actions = {
   },
   refreshTools: () => undefined,
   getCommands: () => [],
-  setModel: async () => true,
+  setModel: () => Promise.resolve(true),
   getThinkingLevel: () => "medium",
   setThinkingLevel: () => undefined,
 } satisfies ExtensionActions;

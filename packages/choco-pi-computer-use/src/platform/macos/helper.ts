@@ -5,15 +5,25 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
   isJsonObject,
   isNumber,
   isString,
+  jsonObjectOf,
   type JsonField,
   type JsonObject,
   type JsonValue,
 } from "../../json.ts";
 import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
+import {
+  decodeHelperClaimResult,
+  decodeHelperEnvelope,
+  decodeRefusalEvidence,
+  overlayRefusalEvidence,
+  type HelperErrorDetails,
+  type HelperResponseEnvelope,
+} from "../helper-contracts.ts";
 import {
   HelperInterruption,
   type HelperAppBlock,
@@ -30,88 +40,6 @@ import {
   type PlatformRequestSession,
 } from "../types.ts";
 import { resolveMacosHelperAppPath } from "./helper-path.ts";
-
-interface HelperResponseEnvelope {
-  ok: boolean;
-  result?: JsonValue;
-  error?: {
-    message?: string;
-    code?: string;
-    effectPossible?: boolean;
-    activeRequests?: number;
-    evidence?: JsonValue;
-    inputSent?: JsonValue;
-    activationAttempted?: JsonValue;
-    charactersSent?: JsonValue;
-    destinationReason?: JsonValue;
-    frontmostPid?: JsonValue;
-    frontmostBefore?: JsonValue;
-    frontmostAfter?: JsonValue;
-    blockedPid?: JsonValue;
-    blockedApp?: JsonValue;
-    blockedBundleId?: JsonValue;
-    blockMatch?: JsonValue;
-    extendedDelivery?: JsonValue;
-    extendedDeliveryReason?: JsonValue;
-    keyWindowAcquired?: JsonValue;
-    observedWindowResolved?: JsonValue;
-  };
-}
-
-export function decodeHelperEnvelope(value: JsonValue): HelperResponseEnvelope | undefined {
-  if (!isJsonObject(value)) return undefined;
-  const ok = booleanField(value.ok);
-  if (ok === undefined) return undefined;
-  const result = value.result;
-  if (ok) return { ok, result };
-  const error = value.error;
-  if (!isJsonObject(error)) return undefined;
-  return {
-    ok,
-    result,
-    error: {
-      message: isString(error.message) ? error.message : undefined,
-      code: isString(error.code) ? error.code : undefined,
-      effectPossible: booleanField(error.effectPossible),
-      activeRequests: numberField(error.activeRequests),
-      evidence: error.evidence,
-      inputSent: error.inputSent,
-      activationAttempted: error.activationAttempted,
-      charactersSent: error.charactersSent,
-      destinationReason: error.destinationReason,
-      frontmostPid: error.frontmostPid,
-      frontmostBefore: error.frontmostBefore,
-      frontmostAfter: error.frontmostAfter,
-      blockedPid: error.blockedPid,
-      blockedApp: error.blockedApp,
-      blockedBundleId: error.blockedBundleId,
-      blockMatch: error.blockMatch,
-      extendedDelivery: error.extendedDelivery,
-      extendedDeliveryReason: error.extendedDeliveryReason,
-      keyWindowAcquired: error.keyWindowAcquired,
-      observedWindowResolved: error.observedWindowResolved,
-    },
-  };
-}
-
-interface DiagnosticsResponse {
-  protocolVersion?: number;
-  architectureVersion?: number;
-  invariants?: JsonValue[];
-  pid?: number;
-  parentPid?: number;
-  parentAppName?: string;
-  parentBundleId?: string;
-  parentPath?: string;
-  executablePath?: string;
-  startedAt?: number;
-  macOS?: string;
-  arch?: string;
-  accessibility?: boolean;
-  screenRecording?: boolean;
-  extendedDelivery?: JsonValue;
-  offSpace?: JsonValue;
-}
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const CANCEL_ACK_TIMEOUT_MS = 500;
@@ -243,45 +171,9 @@ function numberField(value: JsonField): number | undefined {
   return isNumber(value) && Number.isFinite(value) ? value : undefined;
 }
 
-export function parseRefusalEvidence(value: JsonField): HelperRefusalEvidence | undefined {
-  if (!isJsonObject(value)) return undefined;
-  const evidence: HelperRefusalEvidence = {};
-  const attempted = booleanField(value.pidPointerAttempted);
-  if (attempted !== undefined) evidence.pidPointerAttempted = attempted;
-  const changed = booleanField(value.observableChange);
-  if (changed !== undefined) evidence.observableChange = changed;
-  if (isString(value.deliveryUsed)) evidence.deliveryUsed = value.deliveryUsed;
-  if (isString(value.pixelCheck)) evidence.pixelCheck = value.pixelCheck;
-  const pixelChange = booleanField(value.pixelChange);
-  if (pixelChange !== undefined) evidence.pixelChange = pixelChange;
-  const outside = booleanField(value.pixelChangeOutsideTarget);
-  if (outside !== undefined) evidence.pixelChangeOutsideTarget = outside;
-  const elsewhere = booleanField(value.frontmostChangedElsewhere);
-  if (elsewhere !== undefined) evidence.frontmostChangedElsewhere = elsewhere;
-  const changedTo = numberField(value.frontmostChangedTo);
-  if (changedTo !== undefined) evidence.frontmostChangedTo = changedTo;
-  if (isString(value.extendedDelivery)) evidence.extendedDelivery = value.extendedDelivery;
-  const keyWindowAcquired = booleanField(value.keyWindowAcquired);
-  if (keyWindowAcquired !== undefined) evidence.keyWindowAcquired = keyWindowAcquired;
-  const resolved = booleanField(value.observedWindowResolved);
-  if (resolved !== undefined) evidence.observedWindowResolved = resolved;
-  return Object.keys(evidence).length > 0 ? evidence : undefined;
-}
-
-export function parseErrorEvidence(
-  error: HelperResponseEnvelope["error"],
-): HelperRefusalEvidence | undefined {
-  const parsed = parseRefusalEvidence(error?.evidence);
-  const evidence: HelperRefusalEvidence = { ...parsed };
-  const extended = error?.extendedDelivery;
-  if (isString(extended) && evidence.extendedDelivery === undefined)
-    evidence.extendedDelivery = extended;
-  const keyWindowAcquired = booleanField(error?.keyWindowAcquired);
-  if (keyWindowAcquired !== undefined && evidence.keyWindowAcquired === undefined)
-    evidence.keyWindowAcquired = keyWindowAcquired;
-  const resolved = booleanField(error?.observedWindowResolved);
-  if (resolved !== undefined && evidence.observedWindowResolved === undefined)
-    evidence.observedWindowResolved = resolved;
+function errorEvidence(error: HelperErrorDetails | undefined): HelperRefusalEvidence | undefined {
+  if (!error) return undefined;
+  const evidence = overlayRefusalEvidence(decodeRefusalEvidence(error.evidence), error);
   return Object.keys(evidence).length > 0 ? evidence : undefined;
 }
 
@@ -306,36 +198,29 @@ function parseOffSpaceCapability(value: JsonValue | undefined): PlatformDiagnost
   return capability;
 }
 
-function parseAppBlock(error: HelperResponseEnvelope["error"]): HelperAppBlock | undefined {
-  if (error?.code !== "app_blocked") return undefined;
-  const pid = numberField(error.blockedPid);
-  if (pid === undefined) return undefined;
-  const block: HelperAppBlock = { pid: Math.trunc(pid) };
-  if (isString(error.blockedApp)) block.appName = error.blockedApp;
-  if (isString(error.blockedBundleId)) block.bundleId = error.blockedBundleId;
-  if (isString(error.blockMatch)) block.match = error.blockMatch;
+function parseAppBlock(error: HelperErrorDetails | undefined): HelperAppBlock | undefined {
+  if (error?.code !== "app_blocked" || error.blockedPid === undefined) return undefined;
+  const block: HelperAppBlock = { pid: Math.trunc(error.blockedPid) };
+  if (error.blockedApp !== undefined) block.appName = error.blockedApp;
+  if (error.blockedBundleId !== undefined) block.bundleId = error.blockedBundleId;
+  if (error.blockMatch !== undefined) block.match = error.blockMatch;
   return block;
 }
 
 export function parseDestinationFailure(
-  error: HelperResponseEnvelope["error"],
+  error: HelperErrorDetails | undefined,
 ): HelperDestinationFailure | undefined {
   if (!error || !isForegroundDestinationCode(error.code)) return undefined;
-  const inputSent = booleanField(error.inputSent);
   const failure: HelperDestinationFailure = {
-    inputSent: inputSent ?? error.code !== "foreground_not_acquired",
+    inputSent: error.inputSent ?? error.code !== "foreground_not_acquired",
   };
-  const activationAttempted = booleanField(error.activationAttempted);
-  if (activationAttempted !== undefined) failure.activationAttempted = activationAttempted;
-  const charactersSent = numberField(error.charactersSent);
-  if (charactersSent !== undefined) failure.charactersSent = charactersSent;
-  if (isString(error.destinationReason)) failure.reason = error.destinationReason;
-  const frontmostPid = numberField(error.frontmostPid);
-  if (frontmostPid !== undefined) failure.frontmostPid = frontmostPid;
-  const frontmostBefore = numberField(error.frontmostBefore);
-  if (frontmostBefore !== undefined) failure.frontmostBefore = frontmostBefore;
-  const frontmostAfter = numberField(error.frontmostAfter);
-  if (frontmostAfter !== undefined) failure.frontmostAfter = frontmostAfter;
+  if (error.activationAttempted !== undefined)
+    failure.activationAttempted = error.activationAttempted;
+  if (error.charactersSent !== undefined) failure.charactersSent = error.charactersSent;
+  if (error.destinationReason !== undefined) failure.reason = error.destinationReason;
+  if (error.frontmostPid !== undefined) failure.frontmostPid = error.frontmostPid;
+  if (error.frontmostBefore !== undefined) failure.frontmostBefore = error.frontmostBefore;
+  if (error.frontmostAfter !== undefined) failure.frontmostAfter = error.frontmostAfter;
   return failure;
 }
 
@@ -380,15 +265,15 @@ function requestSession(wire: JsonObject): PlatformRequestSession | undefined {
 
 function interruptedResponse(envelope: HelperResponseEnvelope): HelperInterruptedResponse {
   return {
-    ok: envelope.ok === true,
+    ok: envelope.ok,
     code: envelope.error?.code,
     effectPossible: envelope.error?.effectPossible,
     result: envelope.result,
   };
 }
 
-function wireArgs<TArgs extends object>(args: TArgs): JsonObject {
-  const wire: JsonValue = JSON.parse(JSON.stringify(args));
+function wireArgs(args: RuntimeValue): JsonObject {
+  const wire: unknown = JSON.parse(JSON.stringify(args));
   return isJsonObject(wire) ? wire : {};
 }
 
@@ -537,6 +422,269 @@ export async function runProcess(
   });
 }
 
+function parseMacosDiagnostics(result: JsonObject): PlatformDiagnostics {
+  return {
+    protocolVersion: Math.trunc(toFiniteNumber(result.protocolVersion, 0)),
+    architectureVersion: Math.trunc(toFiniteNumber(result.architectureVersion, 0)),
+    invariants: Array.isArray(result.invariants) ? result.invariants.filter(isString) : [],
+    pid: Math.trunc(toFiniteNumber(result.pid, 0)),
+    parentPid: Math.trunc(toFiniteNumber(result.parentPid, 0)) || undefined,
+    parentAppName: toOptionalString(result.parentAppName),
+    parentBundleId: toOptionalString(result.parentBundleId),
+    parentPath: toOptionalString(result.parentPath),
+    executablePath: toOptionalString(result.executablePath),
+    startedAt: toStartedAt(result.startedAt),
+    os: toOptionalString(result.macOS),
+    arch: toOptionalString(result.arch),
+    accessibility: toBoolean(result.accessibility),
+    screenRecording: toBoolean(result.screenRecording),
+    extendedDelivery: parseExtendedDeliveryCapability(result.extendedDelivery),
+    offSpace: parseOffSpaceCapability(result.offSpace),
+  };
+}
+
+type DaemonReply =
+  | { kind: "incomplete" }
+  | { kind: "undecodable"; reason: string }
+  | { kind: "envelope"; envelope: HelperResponseEnvelope };
+
+function decodeDaemonReply(buffer: string): DaemonReply {
+  const newline = buffer.indexOf("\n");
+  if (newline < 0) return { kind: "incomplete" };
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(buffer.slice(0, newline));
+  } catch (error) {
+    return { kind: "undecodable", reason: error instanceof Error ? error.message : String(error) };
+  }
+  const envelope = decodeHelperEnvelope(decoded);
+  if (!envelope) return { kind: "undecodable", reason: "not a response envelope" };
+  return { kind: "envelope", envelope };
+}
+
+function daemonCommandError(cmd: string, envelope: HelperResponseEnvelope): HelperCommandError {
+  const error = envelope.error;
+  return new HelperCommandError(error?.message ?? `Daemon command '${cmd}' failed.`, error?.code, {
+    effectPossible: error?.effectPossible,
+    result: envelope.result ?? undefined,
+    activeRequests: error?.activeRequests,
+    evidence: errorEvidence(error),
+    destination: parseDestinationFailure(error),
+    inputSent: error?.inputSent,
+    appBlock: parseAppBlock(error),
+  });
+}
+
+type InterruptedDaemonError = HelperTransportError | HelperAbortedError;
+
+function cancelEffectPossible(
+  state: HelperCancelState,
+  ack: HelperCancelAck,
+  stoppedByHelper: boolean,
+  lateResponse: HelperResponseEnvelope | undefined,
+): boolean | undefined {
+  if (state === "stopping") return true;
+  const helperEffect = lateResponse?.error?.effectPossible;
+  if (stoppedByHelper && helperEffect !== undefined) return helperEffect;
+  return ack.acknowledged ? ack.effectPossible : undefined;
+}
+
+function recordCancellation(
+  error: InterruptedDaemonError,
+  ack: HelperCancelAck,
+  lateResponse: HelperResponseEnvelope | undefined,
+  settlement: () => () => Promise<HelperSettlement>,
+): void {
+  error.cancel = ack;
+  const stoppedByHelper = lateResponse?.error?.code === "cancelled";
+  const state = stoppedByHelper ? "stopped" : ack.state;
+  const effectPossible = cancelEffectPossible(state, ack, stoppedByHelper, lateResponse);
+  if (effectPossible !== undefined) error.effectPossible = effectPossible;
+  if (lateResponse) error.response = interruptedResponse(lateResponse);
+  error.interruption = new HelperInterruption({
+    code: "cancelled",
+    effectPossible: error.effectPossible,
+    cancel: ack,
+    result: stoppedByHelper ? parseCancelledResult(lateResponse?.result) : undefined,
+    clientTimeout: error instanceof HelperTransportError && !error.connectionLost,
+    connectionLost: error instanceof HelperTransportError && error.connectionLost,
+    state,
+    settle: state === "stopped" || state === "completed" ? undefined : settlement(),
+  });
+}
+
+interface DaemonRequest {
+  id: string;
+  cmd: string;
+  wire: JsonObject;
+  timeoutMs: number;
+  signal: AbortSignal | undefined;
+}
+
+interface DaemonCancellation {
+  send: () => Promise<HelperCancelAck>;
+  settlement: () => () => Promise<HelperSettlement>;
+}
+
+interface DaemonOutcome {
+  resolve: (value: JsonField) => void;
+  reject: (error: Error) => void;
+}
+
+interface TransportFailure {
+  afterSend: string;
+  beforeSend: string;
+  destroySocket: boolean;
+}
+
+class DaemonCommandExchange {
+  private buffer = "";
+  private settled = false;
+  private interrupted = false;
+  private written = false;
+  private lateResponse: HelperResponseEnvelope | undefined;
+  private readonly request: DaemonRequest;
+  private readonly cancellation: DaemonCancellation | undefined;
+  private readonly outcome: DaemonOutcome;
+  private readonly socket: net.Socket;
+  private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly onAbort = (): void => {
+    this.interrupt(new HelperAbortedError());
+  };
+
+  static start(
+    request: DaemonRequest,
+    cancellation: DaemonCancellation | undefined,
+    outcome: DaemonOutcome,
+  ): void {
+    new DaemonCommandExchange(request, cancellation, outcome).listen();
+  }
+
+  private constructor(
+    request: DaemonRequest,
+    cancellation: DaemonCancellation | undefined,
+    outcome: DaemonOutcome,
+  ) {
+    this.request = request;
+    this.cancellation = cancellation;
+    this.outcome = outcome;
+    this.socket = net.createConnection(HELPER_SOCKET_PATH);
+    this.timer = setTimeout(() => {
+      this.interrupt(
+        new HelperTransportError(
+          `Daemon command '${request.cmd}' timed out after ${request.timeoutMs}ms.`,
+        ),
+      );
+    }, request.timeoutMs);
+    request.signal?.addEventListener("abort", this.onAbort, { once: true });
+  }
+
+  private listen(): void {
+    this.socket.setEncoding("utf8");
+    this.socket.on("connect", () => {
+      this.written = true;
+      const { id, cmd, wire } = this.request;
+      this.socket.write(`${JSON.stringify({ id, cmd, ...wire })}\n`);
+    });
+    this.socket.on("data", (chunk) => {
+      this.receive(chunk.toString());
+    });
+    this.socket.on("error", (error) => {
+      this.connectionLost(`failed (${error.message})`);
+    });
+    this.socket.on("close", () => {
+      this.connectionLost("closed before a response");
+    });
+  }
+
+  private receive(chunk: string): void {
+    this.buffer += chunk;
+    const reply = decodeDaemonReply(this.buffer);
+    if (reply.kind === "incomplete") return;
+    if (reply.kind === "undecodable") {
+      if (!this.interrupted) this.undecodableReply(reply.reason);
+      return;
+    }
+    if (this.interrupted) {
+      this.lateResponse = reply.envelope;
+      return;
+    }
+    this.settleWithReply(reply.envelope);
+  }
+
+  private settleWithReply(envelope: HelperResponseEnvelope): void {
+    this.settle(() => {
+      this.socket.end();
+      if (envelope.ok) this.outcome.resolve(envelope.result);
+      else this.outcome.reject(daemonCommandError(this.request.cmd, envelope));
+    });
+  }
+
+  private cleanup(): void {
+    clearTimeout(this.timer);
+    this.request.signal?.removeEventListener("abort", this.onAbort);
+  }
+
+  private settle(finish: () => void): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.cleanup();
+    finish();
+  }
+
+  private destroyAndReject(error: Error): void {
+    this.settle(() => {
+      this.socket.destroy();
+      this.outcome.reject(error);
+    });
+  }
+
+  private interrupt(error: InterruptedDaemonError): void {
+    if (this.settled || this.interrupted) return;
+    this.interrupted = true;
+    this.cleanup();
+    const cancellation = this.cancellation;
+    if (!cancellation) {
+      this.destroyAndReject(error);
+      return;
+    }
+    void cancellation.send().then((ack) => {
+      recordCancellation(error, ack, this.lateResponse, cancellation.settlement);
+      this.destroyAndReject(error);
+    });
+  }
+
+  private failBeforeReply(failure: TransportFailure): void {
+    if (this.settled || this.interrupted) return;
+    if (this.written && this.cancellation) {
+      this.interrupt(new HelperTransportError(failure.afterSend, true));
+      return;
+    }
+    this.settle(() => {
+      if (failure.destroySocket) this.socket.destroy();
+      this.outcome.reject(new HelperTransportError(failure.beforeSend));
+    });
+  }
+
+  private connectionLost(reason: string): void {
+    const cmd = this.request.cmd;
+    this.failBeforeReply({
+      afterSend: `Daemon connection ${reason} after '${cmd}' was sent.`,
+      beforeSend: `Daemon connection ${reason}.`,
+      destroySocket: false,
+    });
+  }
+
+  private undecodableReply(reason: string): void {
+    const cmd = this.request.cmd;
+    this.failBeforeReply({
+      afterSend: `Daemon reply to '${cmd}' could not be decoded (${reason}) after it was sent.`,
+      beforeSend: `Daemon reply to '${cmd}' could not be decoded (${reason}).`,
+      destroySocket: true,
+    });
+  }
+}
+
 export class MacosHelperClient {
   private daemonAvailable = false;
   private requestSequence = 0;
@@ -571,10 +719,13 @@ export class MacosHelperClient {
       session: { id: session.id, generation: session.generation },
     };
     if (acquireId) args.acquireId = acquireId;
-    return await this.command<JsonObject>("foregroundSection", args, {
+    const result = await this.command("foregroundSection", args, {
       signal,
       timeoutMs: waitMs + COMMAND_TIMEOUT_MS,
     });
+    if (!isJsonObject(result))
+      throw new Error("Helper foregroundSection returned an invalid result.");
+    return result;
   }
 
   get diagnostics(): PlatformDiagnostics | undefined {
@@ -642,165 +793,30 @@ export class MacosHelperClient {
     );
   }
 
-  async daemonCommand<T, TArgs extends object = object>(
+  async daemonCommand(
     cmd: string,
-    args: TArgs,
+    args: RuntimeValue,
     timeoutMs: number,
     signal?: AbortSignal,
-  ): Promise<T> {
+  ): Promise<JsonField> {
     throwIfAborted(signal);
-    return await new Promise<T>((resolve, reject) => {
+    return new Promise<JsonField>((resolve, reject) => {
       const id = `req_${++this.requestSequence}`;
       const wire = wireArgs(args);
       const requestId = semanticRequestId(wire);
       const owner = requestSession(wire);
       const budgetMs = numberField(wire.budgetMs) ?? timeoutMs;
       const settleBy = performance.now() + budgetMs + SETTLE_GRACE_MS;
-      const socket = net.createConnection(HELPER_SOCKET_PATH);
-      let buffer = "";
-      let settled = false;
-      let interrupted = false;
-      let written = false;
-      let lateResponse: HelperResponseEnvelope | undefined;
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const settle = (finish: () => void) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        finish();
-      };
-      const interrupt = (error: HelperTransportError | HelperAbortedError) => {
-        if (settled || interrupted) return;
-        interrupted = true;
-        cleanup();
-        if (!requestId) {
-          settle(() => {
-            socket.destroy();
-            reject(error);
-          });
-          return;
-        }
-        void this.sendCancel(requestId, owner).then((ack) => {
-          error.cancel = ack;
-          const stoppedByHelper = lateResponse?.error?.code === "cancelled";
-          const state = stoppedByHelper ? "stopped" : ack.state;
-          if (state === "stopping") error.effectPossible = true;
-          else if (stoppedByHelper && lateResponse?.error?.effectPossible !== undefined)
-            error.effectPossible = lateResponse.error.effectPossible;
-          else if (ack.acknowledged && ack.effectPossible !== undefined)
-            error.effectPossible = ack.effectPossible;
-          if (lateResponse) error.response = interruptedResponse(lateResponse);
-          error.interruption = new HelperInterruption({
-            code: "cancelled",
-            effectPossible: error.effectPossible,
-            cancel: ack,
-            result: stoppedByHelper ? parseCancelledResult(lateResponse?.result) : undefined,
-            clientTimeout: error instanceof HelperTransportError && !error.connectionLost,
-            connectionLost: error instanceof HelperTransportError && error.connectionLost,
-            state,
-            settle:
-              state === "stopped" || state === "completed"
-                ? undefined
-                : this.settlement(requestId, owner, settleBy),
-          });
-          settle(() => {
-            socket.destroy();
-            reject(error);
-          });
-        });
-      };
-      const timer = setTimeout(
-        () =>
-          interrupt(
-            new HelperTransportError(`Daemon command '${cmd}' timed out after ${timeoutMs}ms.`),
-          ),
-        timeoutMs,
-      );
-      const onAbort = () => interrupt(new HelperAbortedError());
-      signal?.addEventListener("abort", onAbort, { once: true });
-      socket.setEncoding("utf8");
-      socket.on("connect", () => {
-        written = true;
-        socket.write(`${JSON.stringify({ id, cmd, ...wire })}\n`);
+      const cancellation: DaemonCancellation | undefined = requestId
+        ? {
+            send: () => this.sendCancel(requestId, owner),
+            settlement: () => this.settlement(requestId, owner, settleBy),
+          }
+        : undefined;
+      DaemonCommandExchange.start({ id, cmd, wire, timeoutMs, signal }, cancellation, {
+        resolve,
+        reject,
       });
-      socket.on("data", (chunk) => {
-        buffer += chunk;
-        const newline = buffer.indexOf("\n");
-        if (newline < 0) return;
-        let decoded: JsonValue;
-        try {
-          decoded = JSON.parse(buffer.slice(0, newline));
-        } catch (error) {
-          if (!interrupted)
-            undecodableReply(error instanceof Error ? error.message : String(error));
-          return;
-        }
-        const parsed = decodeHelperEnvelope(decoded);
-        if (!parsed) {
-          if (!interrupted) undecodableReply("not a response envelope");
-          return;
-        }
-        if (interrupted) {
-          lateResponse = parsed;
-          return;
-        }
-        settle(() => {
-          socket.end();
-          if (parsed.ok) {
-            // SAFETY: Each command call selects T from the matching helper protocol response; the daemon envelope carries that command's result unchanged.
-            const result = parsed.result as T;
-            resolve(result);
-          } else
-            reject(
-              new HelperCommandError(
-                parsed.error?.message ?? `Daemon command '${cmd}' failed.`,
-                parsed.error?.code,
-                {
-                  effectPossible: parsed.error?.effectPossible,
-                  result: parsed.result ?? undefined,
-                  activeRequests: parsed.error?.activeRequests,
-                  evidence: parseErrorEvidence(parsed.error),
-                  destination: parseDestinationFailure(parsed.error),
-                  inputSent: booleanField(parsed.error?.inputSent),
-                  appBlock: parseAppBlock(parsed.error),
-                },
-              ),
-            );
-        });
-      });
-      const connectionLost = (reason: string) => {
-        if (settled || interrupted) return;
-        if (written && requestId) {
-          interrupt(
-            new HelperTransportError(`Daemon connection ${reason} after '${cmd}' was sent.`, true),
-          );
-          return;
-        }
-        settle(() => reject(new HelperTransportError(`Daemon connection ${reason}.`)));
-      };
-      socket.on("error", (error) => connectionLost(`failed (${error.message})`));
-      socket.on("close", () => connectionLost("closed before a response"));
-      const undecodableReply = (reason: string) => {
-        if (settled || interrupted) return;
-        if (written && requestId) {
-          interrupt(
-            new HelperTransportError(
-              `Daemon reply to '${cmd}' could not be decoded (${reason}) after it was sent.`,
-              true,
-            ),
-          );
-          return;
-        }
-        settle(() => {
-          socket.destroy();
-          reject(
-            new HelperTransportError(`Daemon reply to '${cmd}' could not be decoded (${reason}).`),
-          );
-        });
-      };
     });
   }
 
@@ -833,7 +849,7 @@ export class MacosHelperClient {
       target: requestId,
     };
     if (owner) request.session = { id: owner.id, generation: owner.generation };
-    return await new Promise<HelperCancelAck>((resolve) => {
+    return new Promise<HelperCancelAck>((resolve) => {
       const socket = net.createConnection(HELPER_SOCKET_PATH);
       let buffer = "";
       let done = false;
@@ -844,18 +860,17 @@ export class MacosHelperClient {
         socket.destroy();
         resolve(ack);
       };
-      const timer = setTimeout(
-        () => finish({ acknowledged: false, state: "unacknowledged" }),
-        CANCEL_ACK_TIMEOUT_MS,
-      );
+      const timer = setTimeout(() => {
+        finish({ acknowledged: false, state: "unacknowledged" });
+      }, CANCEL_ACK_TIMEOUT_MS);
       socket.setEncoding("utf8");
       socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
       socket.on("data", (chunk) => {
-        buffer += chunk;
+        buffer += chunk.toString();
         const newline = buffer.indexOf("\n");
         if (newline < 0) return;
         try {
-          const decoded: JsonValue = JSON.parse(buffer.slice(0, newline));
+          const decoded: unknown = JSON.parse(buffer.slice(0, newline));
           const parsed = decodeHelperEnvelope(decoded);
           finish(
             parsed?.ok === true
@@ -866,7 +881,9 @@ export class MacosHelperClient {
           finish({ acknowledged: false, state: "unacknowledged" });
         }
       });
-      socket.on("error", () => finish({ acknowledged: false, state: "unacknowledged" }));
+      socket.on("error", () => {
+        finish({ acknowledged: false, state: "unacknowledged" });
+      });
     });
   }
 
@@ -883,7 +900,7 @@ export class MacosHelperClient {
   async claim(signal?: AbortSignal): Promise<HelperClaimResult | undefined> {
     const session = this.session;
     if (!session) return undefined;
-    const result = await this.command<HelperClaimResult>("claim", { session }, { signal });
+    const result = decodeHelperClaimResult(await this.command("claim", { session }, { signal }));
     this.claimedSession = session;
     return result;
   }
@@ -895,13 +912,8 @@ export class MacosHelperClient {
     if (!session) return false;
     try {
       if (!(await stat(HELPER_SOCKET_PATH)).isSocket()) return false;
-      const result = await this.daemonCommand<{ released?: boolean }>(
-        "release",
-        { session },
-        RELEASE_TIMEOUT_MS,
-        signal,
-      );
-      return result?.released === true;
+      const result = await this.daemonCommand("release", { session }, RELEASE_TIMEOUT_MS, signal);
+      return jsonObjectOf(result)?.released === true;
     } catch {
       return false;
     }
@@ -930,11 +942,11 @@ export class MacosHelperClient {
     return false;
   }
 
-  async command<T = JsonValue, TArgs extends object = object>(
+  async command(
     cmd: string,
-    args: TArgs,
+    args: RuntimeValue,
     options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<T> {
+  ): Promise<JsonField> {
     const timeoutMs = options?.timeoutMs ?? COMMAND_TIMEOUT_MS;
     if (!(await this.ensureDaemon(options?.signal))) {
       throw new HelperTransportError(
@@ -942,7 +954,7 @@ export class MacosHelperClient {
       );
     }
     try {
-      return await this.daemonCommand<T>(
+      return await this.daemonCommand(
         cmd,
         this.withSession(cmd, wireArgs(args)),
         timeoutMs,
@@ -966,25 +978,9 @@ export class MacosHelperClient {
   }
 
   async diagnosticsCommand(signal?: AbortSignal): Promise<PlatformDiagnostics> {
-    const result = await this.command<DiagnosticsResponse>("diagnostics", {}, { signal });
-    const diagnostics = {
-      protocolVersion: Math.trunc(toFiniteNumber(result?.protocolVersion, 0)),
-      architectureVersion: Math.trunc(toFiniteNumber(result?.architectureVersion, 0)),
-      invariants: Array.isArray(result?.invariants) ? result.invariants.filter(isString) : [],
-      pid: Math.trunc(toFiniteNumber(result?.pid, 0)),
-      parentPid: Math.trunc(toFiniteNumber(result?.parentPid, 0)) || undefined,
-      parentAppName: toOptionalString(result?.parentAppName),
-      parentBundleId: toOptionalString(result?.parentBundleId),
-      parentPath: toOptionalString(result?.parentPath),
-      executablePath: toOptionalString(result?.executablePath),
-      startedAt: toStartedAt(result?.startedAt),
-      os: toOptionalString(result?.macOS),
-      arch: toOptionalString(result?.arch),
-      accessibility: toBoolean(result?.accessibility),
-      screenRecording: toBoolean(result?.screenRecording),
-      extendedDelivery: parseExtendedDeliveryCapability(result?.extendedDelivery),
-      offSpace: parseOffSpaceCapability(result?.offSpace),
-    };
+    const diagnostics = parseMacosDiagnostics(
+      jsonObjectOf(await this.command("diagnostics", {}, { signal })) ?? {},
+    );
     this.diagnosticsCache = diagnostics;
     return diagnostics;
   }

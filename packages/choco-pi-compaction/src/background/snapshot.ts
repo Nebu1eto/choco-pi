@@ -87,6 +87,9 @@ function isTurnStartRole(message: CompactionMessage): boolean {
     case "branchSummary":
     case "compactionSummary":
       return true;
+    case "assistant":
+    case "system":
+    case "toolResult":
     default:
       return false;
   }
@@ -735,36 +738,34 @@ function openCallsAtEnd(snapshot: FrozenSnapshot): number {
   return open.size;
 }
 
-export function checkSnapshotLegality(snapshot: FrozenSnapshot): LegalityVerdict {
+function hasMalformedPrefix(snapshot: FrozenSnapshot): boolean {
   const entries = snapshot.entries;
-  if (entries.length === 0 || entries.at(-1)?.id !== snapshot.cutEntryId) {
-    return { legal: false, reason: "malformed" };
-  }
-  if (chainProblem(entries)) {
-    return { legal: false, reason: "malformed" };
-  }
-  if (fingerprintEntries(entries) !== snapshot.prefixFingerprint) {
-    return { legal: false, reason: "malformed" };
-  }
+  if (entries.length === 0 || entries.at(-1)?.id !== snapshot.cutEntryId) return true;
+  if (chainProblem(entries)) return true;
+  return fingerprintEntries(entries) !== snapshot.prefixFingerprint;
+}
+
+function priorCheckpointIdOf(entries: FrozenSnapshot["entries"]): string | null {
+  const compactionIndex = latestCompactionIndex(entries);
+  return compactionIndex >= 0 ? (entries[compactionIndex]?.id ?? null) : null;
+}
+
+function lacksLegalCut(snapshot: FrozenSnapshot, previousId: string | null): boolean {
+  if (openCallsAtEnd(snapshot) > 0) return true;
+  if (snapshot.splitTurn && !snapshot.governingUserRequest && previousId === null) return true;
+  const evidence = collectPrefixEvidence(snapshot);
+  return evidence.history.length + evidence.turnPrefix.length === 0;
+}
+
+export function checkSnapshotLegality(snapshot: FrozenSnapshot): LegalityVerdict {
+  if (hasMalformedPrefix(snapshot)) return { legal: false, reason: "malformed" };
   const firstKept = readFirstKeptEntryId(snapshot);
-  if (firstKept === undefined || entries.some((entry) => entry.id === firstKept)) {
+  if (firstKept === undefined || snapshot.entries.some((entry) => entry.id === firstKept)) {
     return { legal: false, reason: "incompatible" };
   }
-  const compactionIndex = latestCompactionIndex(entries);
-  const previousId = compactionIndex >= 0 ? (entries[compactionIndex]?.id ?? null) : null;
-  if (previousId !== snapshot.priorCheckpointId) {
-    return { legal: false, reason: "malformed" };
-  }
-  if (openCallsAtEnd(snapshot) > 0) {
-    return { legal: false, reason: "no-legal-cut" };
-  }
-  if (snapshot.splitTurn && !snapshot.governingUserRequest && previousId === null) {
-    return { legal: false, reason: "no-legal-cut" };
-  }
-  const evidence = collectPrefixEvidence(snapshot);
-  if (evidence.history.length + evidence.turnPrefix.length === 0) {
-    return { legal: false, reason: "no-legal-cut" };
-  }
+  const previousId = priorCheckpointIdOf(snapshot.entries);
+  if (previousId !== snapshot.priorCheckpointId) return { legal: false, reason: "malformed" };
+  if (lacksLegalCut(snapshot, previousId)) return { legal: false, reason: "no-legal-cut" };
   return { legal: true };
 }
 

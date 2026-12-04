@@ -1,25 +1,16 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
-  type AssistantMessage,
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type AssistantMessage, type JsonObject, type Model } from "@earendil-works/pi-ai";
 import { streamSimple as installedStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import {
   type AgentSession,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
-  ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import { releaseSessionCaptures } from "../src/anthropic/capture.ts";
@@ -32,6 +23,13 @@ import {
   type OpaqueConsentResolver,
 } from "../src/opaque-checkpoint.ts";
 import { BACKGROUND_OFF_SETTINGS_PATHS } from "./host-harness.ts";
+import {
+  createOfflineModelRuntime,
+  NO_RETRY_POLICY,
+  quietCompactionSettings,
+  recordNotices,
+  startBoundSession,
+} from "./bound-session.ts";
 
 const OAUTH_KEY = "sk-ant-oat01-register-announce-non-secret-placeholder";
 const MODEL: Model<"anthropic-messages"> = {
@@ -148,13 +146,7 @@ async function createRig(options: {
   readonly seed?: (manager: SessionManager) => void;
 }): Promise<Rig> {
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-register-announce-"));
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+  const runtime = await createOfflineModelRuntime();
   runtime.registerProvider("anthropic", {
     api: "anthropic-messages",
     apiKey: OAUTH_KEY,
@@ -162,59 +154,36 @@ async function createRig(options: {
     streamSimple: (_active, context, streamOptions) =>
       installedStreamSimple(MODEL, context, { ...streamOptions, fetch: options.foreground }),
   });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  const settings = quietCompactionSettings();
   const notices: string[] = [];
-  const extension = (pi: ExtensionAPI): void => {
-    pi.on("session_start", (_event, ctx) => {
-      ctx.ui.notify = (message) => {
-        notices.push(message);
-      };
-    });
+  const compaction = (pi: ExtensionAPI): void => {
     registerCompaction(pi, {
-      retryPolicy: { enabled: false, maxRetries: 0, baseDelayMs: 0, maxAgentDelayMs: 0 },
+      retryPolicy: NO_RETRY_POLICY,
       compactionPolicy: () => ({ keepRecentTokens: 1, reserveTokens: 16_384 }),
       background: {
         settingsPaths: () => BACKGROUND_OFF_SETTINGS_PATHS,
         anthropic: {
-          readMode: async () => "server-side",
+          readMode: () => Promise.resolve("server-side"),
           fetch: options.lane,
           capture: { fetch: options.foreground },
         },
       },
     });
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [extension],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
   manager.appendMessage({ role: "user", content: "AN-PREFIX-A", timestamp: 0 });
   manager.appendMessage(assistantMessage("AN-PREFIX-B"));
   manager.appendMessage({ role: "user", content: "AN-KEPT-C", timestamp: 0 });
   manager.appendMessage(assistantMessage("AN-KEPT-D"));
   options.seed?.(manager);
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const session = await startBoundSession({
+    dir,
     model: MODEL,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [recordNotices(notices), compaction],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,
@@ -228,21 +197,21 @@ async function createRig(options: {
   };
 }
 
-const textFetch: typeof globalThis.fetch = async () => sse(frames({ text: "AN-TEXT" }));
+const textFetch: typeof globalThis.fetch = () => Promise.resolve(sse(frames({ text: "AN-TEXT" })));
 
 test(
   "a replay rejection journals one disable record with provider-error; the notice is unchanged",
   { timeout: 30_000 },
   async () => {
     let reject = false;
-    const foreground: typeof globalThis.fetch = async () => {
+    const foreground: typeof globalThis.fetch = () => {
       if (reject) {
         reject = false;
-        return rejection(PROVIDER_CODE);
+        return Promise.resolve(rejection(PROVIDER_CODE));
       }
-      return sse(frames({ text: "AN-ANSWER" }));
+      return Promise.resolve(sse(frames({ text: "AN-ANSWER" })));
     };
-    const lane: typeof globalThis.fetch = async () => sse(frames({ block: true }));
+    const lane: typeof globalThis.fetch = () => Promise.resolve(sse(frames({ block: true })));
     const rig = await createRig({ foreground, lane });
     try {
       await rig.session.prompt("AN-GO");
@@ -301,7 +270,7 @@ test(
       }
       return sse(frames({ text: "AN-ANSWER" }));
     };
-    const lane: typeof globalThis.fetch = async () => sse(frames({ block: true }));
+    const lane: typeof globalThis.fetch = () => Promise.resolve(sse(frames({ block: true })));
     const rig = await createRig({ foreground, lane });
     try {
       await rig.session.prompt("AN-GO");

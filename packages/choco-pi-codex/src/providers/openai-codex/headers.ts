@@ -60,13 +60,7 @@ let requestSequence = 0;
 
 export function createCodexRequestId(): string {
   const random = new Uint8Array(16);
-  if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(random);
-  } else {
-    for (let index = 0; index < random.length; index++) {
-      random[index] = Math.floor(Math.random() * 256);
-    }
-  }
+  globalThis.crypto.getRandomValues(random);
 
   const timestamp = Date.now();
   if (timestamp > lastRequestTimestamp) {
@@ -102,7 +96,7 @@ function buildBaseCodexHeaders(
   accountId: string,
   token: string,
   originator: string,
-  routingHint?: string | undefined,
+  routingHint?: string,
 ): Headers {
   const headers = new Headers(modelHeaders);
   for (const [key, value] of Object.entries(additionalHeaders ?? {})) {
@@ -142,8 +136,8 @@ export function buildSSEHeaders(
   sessionId: string | undefined,
   responsesLite = false,
   originator = CODEX_CLI_ORIGINATOR,
-  routingHint?: string | undefined,
-  metadata?: CodexTurnMetadata | undefined,
+  routingHint?: string,
+  metadata?: CodexTurnMetadata,
 ): Headers {
   const headers = buildBaseCodexHeaders(
     modelHeaders,
@@ -205,8 +199,8 @@ export function buildWebSocketHeaders(
   token: string,
   requestId: string,
   originator = CODEX_CLI_ORIGINATOR,
-  routingHint?: string | undefined,
-  metadata?: CodexTurnMetadata | undefined,
+  routingHint?: string,
+  metadata?: CodexTurnMetadata,
 ): Headers {
   const headers = buildBaseCodexHeaders(
     modelHeaders,

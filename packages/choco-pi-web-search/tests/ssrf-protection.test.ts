@@ -1,12 +1,12 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { fetchRemoteUrl, validateRemoteUrl } from "../ssrf-protection.ts";
+import { requestUrl, settle } from "./test-support.ts";
 
-const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+const publicLookup = () => settle(() => [{ address: "93.184.216.34", family: 4 }]);
 
-async function rejectsInternal(url) {
+async function rejectsInternal(url: string) {
   await assert.rejects(
     validateRemoteUrl(url, { lookup: publicLookup }),
     /internal|Blocked/,
@@ -38,17 +38,18 @@ test("validateRemoteUrl blocks encoded and alternate loopback IPv4 forms", async
 test("validateRemoteUrl blocks hostnames that resolve to private addresses", async () => {
   await assert.rejects(
     validateRemoteUrl("https://example.test/", {
-      lookup: async () => [{ address: "192.168.0.2", family: 4 }],
+      lookup: () => settle(() => [{ address: "192.168.0.2", family: 4 }]),
     }),
     /Blocked internal address for example\.test: 192\.168\.0\.2/,
   );
 
   await assert.rejects(
     validateRemoteUrl("https://example.test/", {
-      lookup: async () => [
-        { address: "93.184.216.34", family: 4 },
-        { address: "fd00::1", family: 6 },
-      ],
+      lookup: () =>
+        settle(() => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "fd00::1", family: 6 },
+        ]),
     }),
     /Blocked internal address for example\.test: fd00::1/,
   );
@@ -58,7 +59,7 @@ test("loopback opt-in does not allow arbitrary hostnames that resolve to loopbac
   await assert.rejects(
     validateRemoteUrl("https://example.test/", {
       allowLoopback: true,
-      lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+      lookup: () => settle(() => [{ address: "127.0.0.1", family: 4 }]),
     }),
     /Blocked internal address for example\.test: 127\.0\.0\.1/,
   );
@@ -110,11 +111,15 @@ test("domain policy deny wins over allow", async () => {
 });
 
 test("domain policy validates redirect targets before following", async () => {
-  const requested = [];
-  const fetchImpl = async (url) => {
-    requested.push(url.toString());
-    return new Response("", { status: 302, headers: { location: "https://denied.example/next" } });
-  };
+  const requested: string[] = [];
+  const fetchImpl = (url: string | URL | Request) =>
+    settle(() => {
+      requested.push(requestUrl(url));
+      return new Response("", {
+        status: 302,
+        headers: { location: "https://denied.example/next" },
+      });
+    });
 
   await assert.rejects(
     fetchRemoteUrl(
@@ -140,7 +145,7 @@ test("domain policy never relaxes SSRF protection", async () => {
   );
   await assert.rejects(
     validateRemoteUrl("https://internal.example/", {
-      lookup: async () => [{ address: "10.0.0.5", family: 4 }],
+      lookup: () => settle(() => [{ address: "10.0.0.5", family: 4 }]),
       domainPolicy: { allow: ["example"], deny: [] },
     }),
     /Blocked internal address/,
@@ -148,14 +153,15 @@ test("domain policy never relaxes SSRF protection", async () => {
 });
 
 test("fetchRemoteUrl validates redirect targets before following", async () => {
-  const requested = [];
-  const fetchImpl = async (url) => {
-    requested.push(url.toString());
-    return new Response("", {
-      status: 302,
-      headers: { location: "http://127.0.0.1/admin" },
+  const requested: string[] = [];
+  const fetchImpl = (url: string | URL | Request) =>
+    settle(() => {
+      requested.push(requestUrl(url));
+      return new Response("", {
+        status: 302,
+        headers: { location: "http://127.0.0.1/admin" },
+      });
     });
-  };
 
   await assert.rejects(
     fetchRemoteUrl("https://example.com/", {}, { lookup: publicLookup, fetch: fetchImpl }),
@@ -165,17 +171,18 @@ test("fetchRemoteUrl validates redirect targets before following", async () => {
 });
 
 test("fetchRemoteUrl follows validated public redirects manually", async () => {
-  const requested = [];
-  const fetchImpl = async (url) => {
-    requested.push(url.toString());
-    if (requested.length === 1) {
-      return new Response("", {
-        status: 301,
-        headers: { location: "/next" },
-      });
-    }
-    return new Response("ok", { status: 200 });
-  };
+  const requested: string[] = [];
+  const fetchImpl = (url: string | URL | Request) =>
+    settle(() => {
+      requested.push(requestUrl(url));
+      if (requested.length === 1) {
+        return new Response("", {
+          status: 301,
+          headers: { location: "/next" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    });
 
   const response = await fetchRemoteUrl(
     "https://example.com/start",
@@ -188,7 +195,7 @@ test("fetchRemoteUrl follows validated public redirects manually", async () => {
 });
 
 test("fake-IP block errors point to the allowRanges opt-in", async () => {
-  const fakeIpLookup = async () => [{ address: "198.18.0.56", family: 4 }];
+  const fakeIpLookup = () => settle(() => [{ address: "198.18.0.56", family: 4 }]);
 
   await assert.rejects(
     validateRemoteUrl("https://example.test/", { lookup: fakeIpLookup }),
@@ -197,7 +204,7 @@ test("fake-IP block errors point to the allowRanges opt-in", async () => {
 });
 
 test("allowRanges exempts a synthetic fake-IP range (e.g. 198.18.0.0/15)", async () => {
-  const fakeIpLookup = async () => [{ address: "198.18.0.56", family: 4 }];
+  const fakeIpLookup = () => settle(() => [{ address: "198.18.0.56", family: 4 }]);
 
   await assert.rejects(
     validateRemoteUrl("https://example.test/", { lookup: fakeIpLookup }),
@@ -217,7 +224,7 @@ test("allowRanges exempts a synthetic fake-IP range (e.g. 198.18.0.0/15)", async
 });
 
 test("allowRanges works for IPv6 ranges", async () => {
-  const fakeIp6Lookup = async () => [{ address: "fd00::1", family: 6 }];
+  const fakeIp6Lookup = () => settle(() => [{ address: "fd00::1", family: 6 }]);
 
   await assert.rejects(
     validateRemoteUrl("https://example.test/", { lookup: fakeIp6Lookup }),
@@ -234,7 +241,7 @@ test("allowRanges works for IPv6 ranges", async () => {
 test("allowRanges does not relax protection outside the listed range", async () => {
   await assert.rejects(
     validateRemoteUrl("https://example.test/", {
-      lookup: async () => [{ address: "10.0.0.1", family: 4 }],
+      lookup: () => settle(() => [{ address: "10.0.0.1", family: 4 }]),
       allowRanges: ["198.18.0.0/15"],
     }),
     /Blocked internal address for example\.test: 10\.0\.0\.1/,
@@ -288,29 +295,32 @@ test("allowRanges rejects all-address /0 CIDRs", async () => {
 });
 
 test("invalid allowRanges entries throw a descriptive error", async () => {
+  const invalidAllowRangesOptions: Parameters<typeof validateRemoteUrl>[1] = {};
+  Object.assign(invalidAllowRangesOptions, { allowRanges: "198.18.0.0/15" });
   for (const bad of ["not-an-ip", "198.18.0.0/33", "198.18.0.0/-1", "999.0.0.0/8", "fd00::/129"]) {
     await assert.rejects(
       validateRemoteUrl("http://198.18.0.5/", { allowRanges: [bad] }),
       new RegExp(
-        `Invalid CIDR notation in ssrf.allowRanges: "${bad.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\$&")}"`,
+        `Invalid CIDR notation in ssrf.allowRanges: "${bad.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}"`,
       ),
     );
   }
   await assert.rejects(
-    validateRemoteUrl("http://198.18.0.5/", { allowRanges: "198.18.0.0/15" }),
+    validateRemoteUrl("http://198.18.0.5/", invalidAllowRangesOptions),
     /ssrf\.allowRanges must be an array/,
   );
 });
 
 test("allowRanges flows through fetchRemoteUrl and its redirect targets", async () => {
-  const requested = [];
-  const fetchImpl = async (url) => {
-    requested.push(url.toString());
-    if (requested.length === 1) {
-      return new Response("", { status: 302, headers: { location: "http://198.18.0.99/admin" } });
-    }
-    return new Response("ok", { status: 200 });
-  };
+  const requested: string[] = [];
+  const fetchImpl = (url: string | URL | Request) =>
+    settle(() => {
+      requested.push(requestUrl(url));
+      if (requested.length === 1) {
+        return new Response("", { status: 302, headers: { location: "http://198.18.0.99/admin" } });
+      }
+      return new Response("ok", { status: 200 });
+    });
 
   const response = await fetchRemoteUrl(
     "https://example.com/",
@@ -336,10 +346,11 @@ test("trustEnvProxy skips hostname DNS only for a configured proxy", async () =>
     for (const key of Object.keys(previous)) delete process.env[key];
     process.env.HTTPS_PROXY = "http://proxy.example.test:8080";
     let lookups = 0;
-    const lookup = async () => {
-      lookups++;
-      throw new Error("DNS should not run for proxied host");
-    };
+    const lookup = () =>
+      settle(() => {
+        lookups++;
+        throw new Error("DNS should not run for proxied host");
+      });
 
     await validateRemoteUrl("https://public.example.test/", { trustEnvProxy: true, lookup });
     assert.equal(lookups, 0);
@@ -378,10 +389,11 @@ test("trustEnvProxy ignores invalid proxy environment values", async () => {
       let lookups = 0;
       const url = await validateRemoteUrl("https://public.example.test/", {
         trustEnvProxy: true,
-        lookup: async () => {
-          lookups++;
-          return [{ address: "93.184.216.34", family: 4 }];
-        },
+        lookup: () =>
+          settle(() => {
+            lookups++;
+            return [{ address: "93.184.216.34", family: 4 }];
+          }),
       });
       assert.equal(url.hostname, "public.example.test");
       assert.equal(lookups, 1);
@@ -403,10 +415,11 @@ test("trustEnvProxy still performs DNS for NO_PROXY hosts", async () => {
     process.env.HTTPS_PROXY = "http://proxy.example.test:8080";
     process.env.NO_PROXY = "public.example.test:443, .internal.example.test";
     let lookups = 0;
-    const lookup = async () => {
-      lookups++;
-      return [{ address: "93.184.216.34", family: 4 }];
-    };
+    const lookup = () =>
+      settle(() => {
+        lookups++;
+        return [{ address: "93.184.216.34", family: 4 }];
+      });
 
     await validateRemoteUrl("https://public.example.test/", { trustEnvProxy: true, lookup });
     await validateRemoteUrl("https://api.internal.example.test/", { trustEnvProxy: true, lookup });

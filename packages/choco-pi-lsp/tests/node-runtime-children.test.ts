@@ -79,12 +79,23 @@ test("the fresh analyze worker runs on CHOCO_PI_NODE under Bun", async () => {
   const directory = await mkdtemp(path.join(scratch, "review-"));
   const { node, log } = await recordingNode(directory);
   const worker = path.join(directory, "worker.mjs");
-  await writeFile(worker, "process.stdout.write(JSON.stringify({ ok: 1 }));\n");
+  const analyzeResult = {
+    filePath: "a.ts",
+    cwd: "cwd",
+    durationMs: 1,
+    hasBlockers: false,
+    counts: { diagnostics: 0, blockers: 0, warnings: 0, fixed: 0 },
+    diagnostics: [],
+  };
+  await writeFile(
+    worker,
+    `process.stdout.write(${JSON.stringify(JSON.stringify(analyzeResult))});\n`,
+  );
   await mkdir(path.join(directory, "cwd"));
   const outcome = await underSimulatedBun(node, () =>
     analyzeFileFresh(worker, "a.ts", path.join(directory, "cwd"), {}, 20_000),
   );
   assert.equal(outcome.error, undefined);
-  assert.deepEqual(outcome.result, { ok: 1 });
+  assert.deepEqual(outcome.result, analyzeResult);
   assert.equal((await readFile(log, "utf8")).split("\n")[0], worker);
 });

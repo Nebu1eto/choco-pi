@@ -10,10 +10,10 @@ function parsePhpLintOutput(raw: string, filePath: string): Diagnostic[] {
   const output = raw.trim();
   if (!output) return [];
 
-  const lineMatch = output.match(/on line (\d+)/i);
+  const lineMatch = /on line (\d+)/i.exec(output);
   const messageMatch =
-    output.match(/PHP Parse error:\s*(.+?)(?:\s+in\s+.+?\s+on line \d+)?$/im) ??
-    output.match(/Parse error:\s*(.+?)(?:\s+in\s+.+?\s+on line \d+)?$/im);
+    /PHP Parse error:\s*(.+?)(?:\s+in\s+.+?\s+on line \d+)?$/im.exec(output) ??
+    /Parse error:\s*(.+?)(?:\s+in\s+.+?\s+on line \d+)?$/im.exec(output);
 
   return [
     {

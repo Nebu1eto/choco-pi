@@ -5,6 +5,7 @@ import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
+import { nonEmpty, nonZero } from "../utils/falsy-fallback.ts";
 import {
   createAvailabilityChecker,
   lspPrimaryCoversFile,
@@ -59,7 +60,7 @@ function parseShellcheckOutput(raw: string, filePath: string): Diagnostic[] {
   }
 
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isShellcheckJson(parsed)) {
       return diagnostics;
     }
@@ -73,7 +74,7 @@ function parseShellcheckOutput(raw: string, filePath: string): Diagnostic[] {
         info: "info",
         style: "info",
       };
-      const severity = severityMap[item.level || "warning"] || "warning";
+      const severity = severityMap[nonEmpty(item.level) ?? "warning"] ?? "warning";
 
       const ruleCode = item.code ? `SC${item.code}` : "unknown";
 
@@ -82,7 +83,7 @@ function parseShellcheckOutput(raw: string, filePath: string): Diagnostic[] {
         message: `[${ruleCode}] ${item.message}`,
         filePath,
         line: item.line,
-        column: item.column || 1,
+        column: nonZero(item.column) ?? 1,
         severity,
         semantic: severity === "error" ? "blocking" : "warning",
         tool: "shellcheck",

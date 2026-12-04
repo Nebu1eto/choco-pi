@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
 import {
   NATIVE_DIFF_ENV,
   NATIVE_DIFF_MAX_FILES,
@@ -103,7 +103,7 @@ test("a /diff notification becomes one completed, display-only tool call with na
 
   const calls = toolCalls(conn);
   assert.equal(calls.length, 1);
-  const call = calls[0]!;
+  const call = calls[0];
   assert.equal(call.status, "completed");
   assert.equal(call.kind, "read");
   assert.match(call.toolCallId, /^choco-pi-diff-/u);
@@ -151,7 +151,7 @@ test("the adapter re-enforces the caps and the sensitive-file rule on any payloa
   );
   await drain();
 
-  const call = toolCalls(conn)[0]!;
+  const call = toolCalls(conn)[0];
   const diffs = (call.content ?? []).filter((item) => item.type === "diff");
   assert.equal(diffs.length, NATIVE_DIFF_MAX_FILES);
   const total = diffs.reduce(
@@ -243,7 +243,7 @@ test("file names are listed in diff order with status and counts, sanitised and 
   );
   await drain();
 
-  const call = toolCalls(conn)[0]!;
+  const call = toolCalls(conn)[0];
   const lines = summaryText(call).split("\n");
   const fence = "```";
   const names = [
@@ -293,7 +293,7 @@ test("status and line counts are optional but strictly typed", async () => {
   const { proc, conn } = setup();
   notify(proc, rawPayload([{ ...base, status: "modified", additions: null, deletions: null }]));
   await drain();
-  assert.match(summaryText(toolCalls(conn)[0]!), /^1\. ` a\.txt ` — modified$/mu);
+  assert.match(summaryText(toolCalls(conn)[0]), /^1\. ` a\.txt ` — modified$/mu);
 });
 
 type Outcome = { shown: string[]; skipped: string[]; leaked: boolean; malformed: boolean };

@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +16,13 @@ import {
   type ExtensionContextActions,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { getSearchScope, registerSearchAdapter, SearchError } from "../index.ts";
+import {
+  getSearchScope,
+  registerSearchAdapter,
+  SearchError,
+  type SearchAdapter,
+} from "../index.ts";
+import { settle } from "./test-support.ts";
 
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousOpenAIKey = process.env.OPENAI_API_KEY;
@@ -24,10 +31,14 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 delete process.env.OPENAI_API_KEY;
 
 await writeFile(
-  join(agentDir, "web-search.json"),
+  join(agentDir, "settings.json"),
   JSON.stringify({
-    priority: ["google/gemini-3.5-pro", "xai/grok-4.3", "brave"],
-    attemptTimeoutMs: 5_000,
+    chocoPi: {
+      webSearch: {
+        priority: ["google/gemini-3.5-pro", "xai/grok-4.3", "brave"],
+        attemptTimeoutMs: 5_000,
+      },
+    },
   }),
   "utf8",
 );
@@ -59,99 +70,140 @@ function conversationModel(): Model<Api> {
   };
 }
 
-test("configured priority falls back automatically, runs multi-query in parallel, and stores both summary and raw results", async () => {
-  const calls: string[] = [];
-  let inFlight = 0;
-  let maxInFlight = 0;
+interface FlowProbe {
+  calls: string[];
+  inFlight: number;
+  maxInFlight: number;
+}
 
-  const fixtureAdapters: ExtensionFactory = (pi) => {
-    const scope = getSearchScope(pi.events);
-    registerSearchAdapter(scope, {
-      id: "fixture.google",
-      family: "google",
-      transport: "google-grounding",
-      billing: "subscription",
-      explicitOnly: true,
-      capabilities: { actions: ["search"] },
-      availability: () => ({
-        status: "available",
-        transport: "google-grounding",
-        billing: "subscription",
+function failingTargetAdapter(
+  probe: FlowProbe,
+  family: "google" | "xai",
+  transport: string,
+  failure: () => SearchError,
+): SearchAdapter {
+  const billing = family === "google" ? "subscription" : "api";
+  return {
+    id: `fixture.${family}`,
+    family,
+    transport,
+    billing,
+    explicitOnly: true,
+    capabilities: { actions: ["search"] },
+    availability: () => ({ status: "available", transport, billing }),
+    execute: (_request, context) =>
+      settle(() => {
+        probe.calls.push(`${family}:${context.targetModel ?? "default"}`);
+        throw failure();
       }),
-      execute: async (_request, context) => {
-        calls.push(`google:${context.targetModel ?? "default"}`);
-        throw new SearchError("quota", "quota exhausted", { family: "google", retryable: false });
-      },
-    });
-    registerSearchAdapter(scope, {
-      id: "fixture.xai",
-      family: "xai",
-      transport: "xai-responses",
-      billing: "api",
-      explicitOnly: true,
-      capabilities: { actions: ["search"] },
-      availability: () => ({ status: "available", transport: "xai-responses", billing: "api" }),
-      execute: async (_request, context) => {
-        calls.push(`xai:${context.targetModel ?? "default"}`);
-        throw new SearchError("auth", "xai token expired", { family: "xai", retryable: false });
-      },
-    });
-    registerSearchAdapter(scope, {
-      id: "fixture.brave",
-      family: "brave",
-      transport: "brave-api",
-      billing: "api",
-      capabilities: { actions: ["search"] },
-      availability: () => ({ status: "available", transport: "brave-api", billing: "api" }),
-      execute: async (request) => {
-        const q = request.query ?? "";
-        calls.push(`brave:${q}`);
-        inFlight += 1;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        inFlight -= 1;
-        return {
-          answer: `Detailed answer for ${q}`,
-          results: [
-            {
-              title: `Result for ${q}`,
-              url: `https://example.test/${encodeURIComponent(q)}`,
-              snippet: `Raw snippet token for ${q}: UNIQUE_${q.toUpperCase()}`,
-            },
-          ],
-        };
-      },
-    });
-    registerSearchAdapter(scope, {
-      id: "fixture.synthetic",
-      family: "synthetic",
+  };
+}
+
+function braveAdapter(probe: FlowProbe): SearchAdapter {
+  return {
+    id: "fixture.brave",
+    family: "brave",
+    transport: "brave-api",
+    billing: "api",
+    capabilities: { actions: ["search"] },
+    availability: () => ({ status: "available", transport: "brave-api", billing: "api" }),
+    execute: async (request) => {
+      const q = request.query ?? "";
+      probe.calls.push(`brave:${q}`);
+      probe.inFlight += 1;
+      probe.maxInFlight = Math.max(probe.maxInFlight, probe.inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      probe.inFlight -= 1;
+      return {
+        answer: `Detailed answer for ${q}`,
+        results: [
+          {
+            title: `Result for ${q}`,
+            url: `https://example.test/${encodeURIComponent(q)}`,
+            snippet: `Raw snippet token for ${q}: UNIQUE_${q.toUpperCase()}`,
+          },
+        ],
+      };
+    },
+  };
+}
+
+function syntheticAdapter(probe: FlowProbe): SearchAdapter {
+  return {
+    id: "fixture.synthetic",
+    family: "synthetic",
+    transport: "synthetic-api",
+    billing: "subscription",
+    capabilities: { actions: ["search"] },
+    availability: () => ({
+      status: "available",
       transport: "synthetic-api",
       billing: "subscription",
-      capabilities: { actions: ["search"] },
-      availability: () => ({
-        status: "available",
-        transport: "synthetic-api",
-        billing: "subscription",
-      }),
-      execute: async (request) => {
-        calls.push(`synthetic:${request.query ?? ""}`);
+    }),
+    execute: (request) =>
+      settle(() => {
+        probe.calls.push(`synthetic:${request.query ?? ""}`);
         return {
           answer: `Synthetic answer for ${request.query ?? ""}`,
           results: [{ title: "Syn", url: "https://example.test/syn", snippet: "Syn snippet" }],
         };
-      },
-    });
+      }),
   };
+}
 
-  const root = join(agentDir, "host");
-  await mkdir(root, { recursive: true });
-  const settingsManager = SettingsManager.inMemory();
+function fixtureAdapters(probe: FlowProbe): ExtensionFactory {
+  return (pi) => {
+    const scope = getSearchScope(pi.events);
+    registerSearchAdapter(
+      scope,
+      failingTargetAdapter(
+        probe,
+        "google",
+        "google-grounding",
+        () => new SearchError("quota", "quota exhausted", { family: "google", retryable: false }),
+      ),
+    );
+    registerSearchAdapter(
+      scope,
+      failingTargetAdapter(
+        probe,
+        "xai",
+        "xai-responses",
+        () => new SearchError("auth", "xai token expired", { family: "xai", retryable: false }),
+      ),
+    );
+    registerSearchAdapter(scope, braveAdapter(probe));
+    registerSearchAdapter(scope, syntheticAdapter(probe));
+  };
+}
+
+function fixtureContextActions(model: Model<Api>): ExtensionContextActions {
+  return {
+    getModel: () => model,
+    getScopedModels: () => [],
+    isIdle: () => true,
+    isProjectTrusted: () => true,
+    getSignal: () => undefined,
+    abort: () => undefined,
+    hasPendingMessages: () => false,
+    shutdown: () => undefined,
+    getContextUsage: () => undefined,
+    compact: () => undefined,
+    getSystemPrompt: () => "fixture",
+  };
+}
+
+async function loadFlowExtensions(
+  root: string,
+  settingsManager: SettingsManager,
+  probe: FlowProbe,
+) {
   const loader = new DefaultResourceLoader({
     agentDir,
     cwd: root,
     extensionFactories: [
       { factory: unifiedWebSearch, name: "web-search" },
-      { factory: fixtureAdapters, name: "fixture-adapters" },
+      { factory: fixtureAdapters(probe), name: "fixture-adapters" },
     ],
     noContextFiles: true,
     noExtensions: true,
@@ -163,7 +215,14 @@ test("configured priority falls back automatically, runs multi-query in parallel
   await loader.reload();
   const loaded = loader.getExtensions();
   assert.deepEqual(loaded.errors, []);
+  return loaded;
+}
 
+async function startFlowHost(probe: FlowProbe): Promise<ExtensionRunner> {
+  const root = join(agentDir, "host");
+  await mkdir(root, { recursive: true });
+  const settingsManager = SettingsManager.inMemory();
+  const loaded = await loadFlowExtensions(root, settingsManager, probe);
   const runtime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
     modelsPath: null,
@@ -182,7 +241,7 @@ test("configured priority falls back automatically, runs multi-query in parallel
   const actions = {
     sendMessage: () => undefined,
     sendUserMessage: () => undefined,
-    appendEntry: <Value>(customType: string, data?: Value) =>
+    appendEntry: (customType: string, data?: RuntimeValue) =>
       manager.appendCustomEntry(customType, data),
     appendUsage: ({ kind, provider, model, usage, note }) => {
       manager.appendUsage(kind, provider, model, usage, note);
@@ -198,27 +257,20 @@ test("configured priority falls back automatically, runs multi-query in parallel
     },
     refreshTools: () => undefined,
     getCommands: () => [],
-    setModel: async () => true,
+    setModel: () => settle(() => true),
     getThinkingLevel: () => "medium",
     setThinkingLevel: () => undefined,
   } satisfies ExtensionActions;
-  const model = conversationModel();
-  const contextActions = {
-    getModel: () => model,
-    getScopedModels: () => [],
-    isIdle: () => true,
-    isProjectTrusted: () => true,
-    getSignal: () => undefined,
-    abort: () => undefined,
-    hasPendingMessages: () => false,
-    shutdown: () => undefined,
-    getContextUsage: () => undefined,
-    compact: () => undefined,
-    getSystemPrompt: () => "fixture",
-  } satisfies ExtensionContextActions;
-  runner.bindCore(actions, contextActions);
+  runner.bindCore(actions, fixtureContextActions(conversationModel()));
   activeTools = runner.getAllRegisteredTools().map(({ definition }) => definition.name);
   await runner.emit({ type: "session_start", reason: "startup" });
+  return runner;
+}
+
+test("configured priority falls back automatically, runs multi-query in parallel, and stores both summary and raw results", async () => {
+  const probe: FlowProbe = { calls: [], inFlight: 0, maxInFlight: 0 };
+  const runner = await startFlowHost(probe);
+  const { calls } = probe;
 
   const webSearchTool = runner.getToolDefinition("web_search");
   const getContentTool = runner.getToolDefinition("get_search_content");
@@ -234,8 +286,8 @@ test("configured priority falls back automatically, runs multi-query in parallel
     { ...toolCtx, hasUI: true },
   );
   assert.ok(
-    maxInFlight >= 2,
-    `expected parallel multi-query execution, got maxInFlight=${maxInFlight}`,
+    probe.maxInFlight >= 2,
+    `expected parallel multi-query execution, got maxInFlight=${probe.maxInFlight}`,
   );
   assert.ok(calls.includes("google:gemini-3.5-pro"));
   assert.ok(calls.includes("xai:grok-4.3"));
@@ -244,7 +296,7 @@ test("configured priority falls back automatically, runs multi-query in parallel
   assert.ok(calls.includes("brave:gamma"));
 
   const textOut = multiResult.content.find((part) => part.type === "text")?.text ?? "";
-  const idMatch = textOut.match(/\[response_id: ([^\]]+)\]/);
+  const idMatch = /\[response_id: ([^\]]+)\]/.exec(textOut);
   assert.ok(idMatch?.[1], "default summarized output must include response_id footer");
   const stored = getResult(idMatch[1]);
   assert.ok(stored?.summary && stored.summary.length > 0, "stored record must keep summary");
@@ -254,7 +306,6 @@ test("configured priority falls back automatically, runs multi-query in parallel
     "stored raw queries must preserve original order",
   );
 
-  // Retrieve across all queries without specifying query_index
   const allRaw = await getContentTool.execute(
     "get-all",
     { response_id: idMatch[1], find_text: "UNIQUE_BETA" },
@@ -265,7 +316,6 @@ test("configured priority falls back automatically, runs multi-query in parallel
   const foundText = allRaw.content.find((part) => part.type === "text")?.text ?? "";
   assert.match(foundText, /UNIQUE_BETA/);
 
-  // Updating priority mid-session via saveConfig takes effect immediately without restart
   calls.length = 0;
   await saveConfig({ priority: ["synthetic"] });
   const updatedResult = await webSearchTool.execute(

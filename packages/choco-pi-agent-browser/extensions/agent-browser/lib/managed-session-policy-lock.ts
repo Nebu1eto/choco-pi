@@ -1,8 +1,14 @@
-import { hasRuntimeType } from "./parsing.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { type Stats } from "node:fs";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+
+import { compile, int, lit, obj, str } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { errorCode } from "@choco-pi/shared/value-guards";
+
+import { hasRuntimeType } from "./parsing.ts";
 
 import {
   canonicalizeAgentBrowserNamespace,
@@ -65,9 +71,8 @@ async function ensureCoordinationDirectory(
   try {
     try {
       await mkdir(path, { mode: 0o700 });
-    } catch (error) {
-      // SAFETY: mkdir reports filesystem failures as Node ErrnoException values.
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+    } catch (error: unknown) {
+      if (errorCode(error) !== "EEXIST") return false;
     }
     const entry = await lstat(path);
     if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
@@ -106,112 +111,109 @@ export function getLegacyManagedSessionPolicyLockPath(
   );
 }
 
-function parseOwner(content: string): PolicyLockOwner | undefined {
+const lockPositiveInteger = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+const lockText = str({ minLength: 1 });
+const isPolicyLockOwner = compile(
+  obj(
+    { pid: lockPositiveInteger, startIdentity: lockText, token: lockText, version: lit(3) },
+    { open: true },
+  ),
+).check;
+const isLegacyPolicyLockOwner = compile(
+  obj(
+    { pid: lockPositiveInteger, startIdentity: lockText, token: lockText, version: lit(2) },
+    { open: true },
+  ),
+).check;
+const isPolicyLockTicket = compile(
+  obj({ ticket: lockPositiveInteger, token: str(), version: lit(3) }, { open: true }),
+).check;
+
+function isBridgeOwner(value: RuntimeValue): value is PolicyLockOwner | LegacyPolicyLockOwner {
+  return isPolicyLockOwner(value) || isLegacyPolicyLockOwner(value);
+}
+
+function parseLockFile<Value>(
+  content: string,
+  isExpected: (value: RuntimeValue) => value is Value,
+): Value | undefined {
   if (Buffer.byteLength(content) > POLICY_LOCK_MAX_BYTES) return undefined;
   try {
-    // SAFETY: every PolicyLockOwner member read below is validated before the candidate is returned.
-    const parsed = JSON.parse(content) as Partial<PolicyLockOwner>;
-    // SAFETY: the complete conjunction validates every required PolicyLockOwner member.
-    return parsed.version === 3 &&
-      Number.isSafeInteger(parsed.pid) &&
-      (parsed.pid ?? 0) > 0 &&
-      hasRuntimeType(parsed.startIdentity, "string") &&
-      parsed.startIdentity.length > 0 &&
-      hasRuntimeType(parsed.token, "string") &&
-      parsed.token.length > 0
-      ? (parsed as PolicyLockOwner)
-      : undefined;
+    const parsed: unknown = JSON.parse(content);
+    return isExpected(parsed) ? parsed : undefined;
   } catch {
     return undefined;
   }
+}
+
+function parseOwner(content: string): PolicyLockOwner | undefined {
+  return parseLockFile(content, isPolicyLockOwner);
 }
 
 function parseLegacyBridgeOwner(
   content: string,
 ): PolicyLockOwner | LegacyPolicyLockOwner | undefined {
-  if (Buffer.byteLength(content) > POLICY_LOCK_MAX_BYTES) return undefined;
-  try {
-    // SAFETY: every lock-owner member read below is validated before the candidate is returned.
-    const parsed = JSON.parse(content) as Partial<PolicyLockOwner | LegacyPolicyLockOwner>;
-    // SAFETY: the complete conjunction validates every required current or legacy owner member.
-    return (parsed.version === 2 || parsed.version === 3) &&
-      Number.isSafeInteger(parsed.pid) &&
-      (parsed.pid ?? 0) > 0 &&
-      hasRuntimeType(parsed.startIdentity, "string") &&
-      parsed.startIdentity.length > 0 &&
-      hasRuntimeType(parsed.token, "string") &&
-      parsed.token.length > 0
-      ? (parsed as PolicyLockOwner | LegacyPolicyLockOwner)
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  return parseLockFile(content, isBridgeOwner);
 }
 
 function parseTicket(content: string, token: string): number | undefined {
-  if (Buffer.byteLength(content) > POLICY_LOCK_MAX_BYTES) return undefined;
-  try {
-    // SAFETY: every PolicyLockTicket member read below is validated before the candidate is returned.
-    const parsed = JSON.parse(content) as Partial<PolicyLockTicket>;
-    return parsed.version === 3 &&
-      parsed.token === token &&
-      Number.isSafeInteger(parsed.ticket) &&
-      (parsed.ticket ?? 0) > 0
-      ? parsed.ticket
-      : undefined;
-  } catch {
+  const parsed = parseLockFile(content, isPolicyLockTicket);
+  return parsed?.token === token ? parsed.ticket : undefined;
+}
+
+function isPlainFile(entry: Stats): boolean {
+  return entry.isFile() && !entry.isSymbolicLink();
+}
+
+function hasPrivateMode(entry: Stats, forbiddenModeBits: number): boolean {
+  const uid = hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
+  return uid !== undefined && entry.uid === uid && (entry.mode & forbiddenModeBits) === 0;
+}
+
+async function readTrustedOwnerFile(path: string): Promise<string | undefined> {
+  const directory = await lstat(path);
+  const ownerPath = join(path, LOCK_OWNER_FILE);
+  const ownerEntry = await lstat(ownerPath);
+  if (!directory.isDirectory() || directory.isSymbolicLink() || !isPlainFile(ownerEntry))
     return undefined;
+  if (ownerEntry.size > POLICY_LOCK_MAX_BYTES) return undefined;
+  if (
+    process.platform !== "win32" &&
+    !(hasPrivateMode(directory, 0o077) && hasPrivateMode(ownerEntry, 0o177))
+  )
+    return undefined;
+  return readFile(ownerPath, "utf8");
+}
+
+async function readClaimTicketFile(
+  path: string,
+  owner: PolicyLockOwner,
+): Promise<PolicyLockClaim | undefined> {
+  const ticketPath = join(path, LOCK_TICKET_FILE);
+  const ticketEntry = await lstat(ticketPath);
+  if (!isPlainFile(ticketEntry) || ticketEntry.size > POLICY_LOCK_MAX_BYTES) return undefined;
+  if (process.platform !== "win32" && !hasPrivateMode(ticketEntry, 0o177)) return undefined;
+  const ticket = parseTicket(await readFile(ticketPath, "utf8"), owner.token);
+  return ticket === undefined ? undefined : { owner, path, ticket };
+}
+
+async function readClaimTicket(
+  path: string,
+  owner: PolicyLockOwner,
+): Promise<PolicyLockClaim | undefined> {
+  try {
+    return await readClaimTicketFile(path, owner);
+  } catch (error: unknown) {
+    return errorCode(error) === "ENOENT" ? { owner, path, ticket: null } : undefined;
   }
 }
 
 async function readClaim(path: string): Promise<PolicyLockClaim | undefined> {
   try {
-    const directory = await lstat(path);
-    const ownerPath = join(path, LOCK_OWNER_FILE);
-    const ownerEntry = await lstat(ownerPath);
-    if (
-      !directory.isDirectory() ||
-      directory.isSymbolicLink() ||
-      !ownerEntry.isFile() ||
-      ownerEntry.isSymbolicLink()
-    )
-      return undefined;
-    if (ownerEntry.size > POLICY_LOCK_MAX_BYTES) return undefined;
-    if (process.platform !== "win32") {
-      const uid = hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
-      if (
-        uid === undefined ||
-        directory.uid !== uid ||
-        ownerEntry.uid !== uid ||
-        (directory.mode & 0o077) !== 0 ||
-        (ownerEntry.mode & 0o177) !== 0
-      )
-        return undefined;
-    }
-    const owner = parseOwner(await readFile(ownerPath, "utf8"));
+    const content = await readTrustedOwnerFile(path);
+    const owner = content === undefined ? undefined : parseOwner(content);
     if (!owner) return undefined;
-    const ticketPath = join(path, LOCK_TICKET_FILE);
-    try {
-      const ticketEntry = await lstat(ticketPath);
-      if (
-        !ticketEntry.isFile() ||
-        ticketEntry.isSymbolicLink() ||
-        ticketEntry.size > POLICY_LOCK_MAX_BYTES
-      )
-        return undefined;
-      if (process.platform !== "win32") {
-        const uid = hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
-        if (uid === undefined || ticketEntry.uid !== uid || (ticketEntry.mode & 0o177) !== 0)
-          return undefined;
-      }
-      const ticket = parseTicket(await readFile(ticketPath, "utf8"), owner.token);
-      return ticket === undefined ? undefined : { owner, path, ticket };
-    } catch (error) {
-      // SAFETY: lstat reports filesystem failures as Node ErrnoException values.
-      return (error as NodeJS.ErrnoException).code === "ENOENT"
-        ? { owner, path, ticket: null }
-        : undefined;
-    }
+    return await readClaimTicket(path, owner);
   } catch {
     return undefined;
   }
@@ -221,31 +223,19 @@ async function readLegacyBridgeOwner(
   path: string,
 ): Promise<PolicyLockOwner | LegacyPolicyLockOwner | undefined> {
   try {
-    const directory = await lstat(path);
-    const ownerPath = join(path, LOCK_OWNER_FILE);
-    const ownerEntry = await lstat(ownerPath);
-    if (
-      !directory.isDirectory() ||
-      directory.isSymbolicLink() ||
-      !ownerEntry.isFile() ||
-      ownerEntry.isSymbolicLink()
-    )
-      return undefined;
-    if (ownerEntry.size > POLICY_LOCK_MAX_BYTES) return undefined;
-    if (process.platform !== "win32") {
-      const uid = hasRuntimeType(process.getuid, "function") ? process.getuid() : undefined;
-      if (
-        uid === undefined ||
-        directory.uid !== uid ||
-        ownerEntry.uid !== uid ||
-        (directory.mode & 0o077) !== 0 ||
-        (ownerEntry.mode & 0o177) !== 0
-      )
-        return undefined;
-    }
-    return parseLegacyBridgeOwner(await readFile(ownerPath, "utf8"));
+    const content = await readTrustedOwnerFile(path);
+    return content === undefined ? undefined : parseLegacyBridgeOwner(content);
   } catch {
     return undefined;
+  }
+}
+
+async function claimPathVanished(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error: unknown) {
+    return errorCode(error) === "ENOENT";
   }
 }
 
@@ -263,12 +253,7 @@ async function readClaims(basePath: string): Promise<PolicyLockClaim[] | undefin
     const path = join(directory, name);
     const claim = await readClaim(path);
     if (!claim) {
-      try {
-        await lstat(path);
-      } catch (error) {
-        // SAFETY: lstat reports filesystem failures as Node ErrnoException values.
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      }
+      if (await claimPathVanished(path)) continue;
       return undefined;
     }
     if (name !== `${prefix}${claim.owner.token}`) return undefined;
@@ -282,9 +267,8 @@ async function ownerAlive(
 ): Promise<boolean | undefined> {
   try {
     process.kill(owner.pid, 0);
-  } catch (error) {
-    // SAFETY: process.kill reports OS process lookup failures as Node ErrnoException values.
-    const code = (error as NodeJS.ErrnoException).code;
+  } catch (error: unknown) {
+    const code = errorCode(error);
     if (code === "ESRCH") return false;
     if (code !== "EPERM") return undefined;
   }
@@ -300,9 +284,8 @@ async function removeClaimOwnedBy(path: string, token: string): Promise<boolean>
   const movedPath = join(dirname(path), `.pi-agent-browser-policy-remove-${token}-${randomUUID()}`);
   try {
     await rename(path, movedPath);
-  } catch (error) {
-    // SAFETY: rename reports filesystem failures as Node ErrnoException values.
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  } catch (error: unknown) {
+    return errorCode(error) === "ENOENT";
   }
   const moved = await readClaim(movedPath);
   if (moved?.owner.token !== token) {
@@ -324,9 +307,8 @@ async function removeLegacyBridgeOwnedBy(path: string, token: string): Promise<b
   );
   try {
     await rename(path, movedPath);
-  } catch (error) {
-    // SAFETY: rename reports filesystem failures as Node ErrnoException values.
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  } catch (error: unknown) {
+    return errorCode(error) === "ENOENT";
   }
   const moved = await readLegacyBridgeOwner(movedPath);
   if (moved?.version !== 3 || moved.token !== token) {
@@ -370,13 +352,85 @@ async function hasLegacyV2Contender(path: string): Promise<boolean | undefined> 
   }
 }
 
-async function acquireLegacyPolicyBridge(options: {
+interface LegacyPolicyBridgeOptions {
   deadline: number;
   owner: PolicyLockOwner;
   signal?: AbortSignal;
   sessionName: string;
   namespace?: string;
-}): Promise<ManagedSessionPolicyLock | undefined> {
+}
+
+type LegacyPolicyBridgeStep =
+  | { kind: "settled"; lock: ManagedSessionPolicyLock | undefined }
+  | { kind: "contended" }
+  | { kind: "retry" }
+  | { kind: "wait" };
+
+const LEGACY_BRIDGE_UNAVAILABLE: LegacyPolicyBridgeStep = { kind: "settled", lock: undefined };
+const LEGACY_BRIDGE_CONTENTION_CODES = new Set(["EACCES", "EEXIST", "ENOTEMPTY", "EPERM"]);
+
+async function installLegacyPolicyBridge(
+  options: LegacyPolicyBridgeOptions,
+  path: string,
+  candidatePath: string,
+): Promise<LegacyPolicyBridgeStep> {
+  try {
+    await rename(candidatePath, path);
+    const installed = await readLegacyBridgeOwner(path);
+    if (installed?.version !== 3 || installed.token !== options.owner.token)
+      return LEGACY_BRIDGE_UNAVAILABLE;
+    const lock: ManagedSessionPolicyLock = {
+      release: async () => {
+        await removeLegacyBridgeOwnedBy(path, options.owner.token);
+      },
+    };
+    return { kind: "settled", lock };
+  } catch (error: unknown) {
+    return LEGACY_BRIDGE_CONTENTION_CODES.has(errorCode(error) ?? "")
+      ? { kind: "contended" }
+      : LEGACY_BRIDGE_UNAVAILABLE;
+  }
+}
+
+async function stepLegacyPolicyBridge(
+  options: LegacyPolicyBridgeOptions,
+  path: string,
+  candidatePath: string,
+): Promise<LegacyPolicyBridgeStep> {
+  const legacyContender = await hasLegacyV2Contender(path);
+  if (legacyContender === undefined) return LEGACY_BRIDGE_UNAVAILABLE;
+  if (legacyContender) return { kind: "wait" };
+  const installation = await installLegacyPolicyBridge(options, path, candidatePath);
+  if (installation.kind !== "contended") return installation;
+  const observed = await readLegacyBridgeOwner(path);
+  if (!observed) return LEGACY_BRIDGE_UNAVAILABLE;
+  if (
+    observed.version === 3 &&
+    (await ownerAlive(observed)) === false &&
+    (await removeLegacyBridgeOwnedBy(path, observed.token))
+  )
+    return { kind: "retry" };
+  return { kind: "wait" };
+}
+
+async function waitForLegacyPolicyBridge(
+  options: LegacyPolicyBridgeOptions,
+  path: string,
+  candidatePath: string,
+): Promise<ManagedSessionPolicyLock | undefined> {
+  while (!options.signal?.aborted) {
+    const step = await stepLegacyPolicyBridge(options, path, candidatePath);
+    if (step.kind === "settled") return step.lock;
+    if (step.kind === "retry") continue;
+    if (Date.now() >= options.deadline) return undefined;
+    await waitForRetry(options.signal);
+  }
+  return undefined;
+}
+
+async function acquireLegacyPolicyBridge(
+  options: LegacyPolicyBridgeOptions,
+): Promise<ManagedSessionPolicyLock | undefined> {
   const path = getLegacyManagedSessionPolicyLockPath(options.sessionName, options.namespace);
   const candidatePath = `${path}.bridge-candidate-${options.owner.token}`;
   try {
@@ -386,42 +440,7 @@ async function acquireLegacyPolicyBridge(options: {
       flag: "wx",
       mode: 0o600,
     });
-    while (!options.signal?.aborted) {
-      const legacyContender = await hasLegacyV2Contender(path);
-      if (legacyContender === undefined) return undefined;
-      if (legacyContender) {
-        if (Date.now() >= options.deadline) return undefined;
-        await waitForRetry(options.signal);
-        continue;
-      }
-      try {
-        await rename(candidatePath, path);
-        const installed = await readLegacyBridgeOwner(path);
-        return installed?.version === 3 && installed.token === options.owner.token
-          ? {
-              release: async () => {
-                await removeLegacyBridgeOwnedBy(path, options.owner.token);
-              },
-            }
-          : undefined;
-      } catch (error) {
-        // SAFETY: mkdir reports filesystem failures as Node ErrnoException values.
-        if (
-          !["EACCES", "EEXIST", "ENOTEMPTY", "EPERM"].includes(
-            (error as NodeJS.ErrnoException).code ?? "",
-          )
-        )
-          return undefined;
-      }
-      const observed = await readLegacyBridgeOwner(path);
-      if (!observed) return undefined;
-      if (observed.version === 3 && (await ownerAlive(observed)) === false) {
-        if (await removeLegacyBridgeOwnedBy(path, observed.token)) continue;
-      }
-      if (Date.now() >= options.deadline) return undefined;
-      await waitForRetry(options.signal);
-    }
-    return undefined;
+    return await waitForLegacyPolicyBridge(options, path, candidatePath);
   } catch {
     return undefined;
   } finally {
@@ -440,7 +459,10 @@ function claimPrecedes(left: PolicyLockClaim, right: PolicyLockClaim): boolean {
 
 function waitForRetry(signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
     const timer = setTimeout(done, POLICY_LOCK_RETRY_MS);
     function done() {
       clearTimeout(timer);
@@ -451,12 +473,138 @@ function waitForRetry(signal?: AbortSignal): Promise<void> {
   });
 }
 
-export async function acquireManagedSessionPolicyLock(options: {
+interface ManagedSessionPolicyLockOptions {
   namespace?: string;
   sessionName: string;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<ManagedSessionPolicyLock | undefined> {
+}
+
+interface PolicyLockAttempt {
+  basePath: string;
+  candidatePath: string;
+  claimPath: string;
+  claimPublished: boolean;
+  directory: string;
+  legacyBridge: ManagedSessionPolicyLock | undefined;
+  lockAcquired: boolean;
+  owner: PolicyLockOwner;
+  token: string;
+}
+
+type PolicyLockTurn = "blocked" | "lost" | "ready";
+
+async function publishPolicyLockClaim(attempt: PolicyLockAttempt): Promise<void> {
+  await mkdir(attempt.candidatePath, { mode: 0o700 });
+  await writeFile(join(attempt.candidatePath, LOCK_OWNER_FILE), JSON.stringify(attempt.owner), {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  await rename(attempt.candidatePath, attempt.claimPath);
+  attempt.claimPublished = true;
+}
+
+async function assignPolicyLockTicket(attempt: PolicyLockAttempt): Promise<number | undefined> {
+  const initialClaims = await readClaims(attempt.basePath);
+  if (!initialClaims) return undefined;
+  const maxTicket = initialClaims.reduce(
+    (max, claim) => (claim.ticket === null ? max : Math.max(max, claim.ticket)),
+    0,
+  );
+  if (!Number.isSafeInteger(maxTicket + 1)) return undefined;
+  const ticket = {
+    ticket: maxTicket + 1,
+    token: attempt.token,
+    version: 3,
+  } satisfies PolicyLockTicket;
+  const ticketCandidatePath = join(attempt.claimPath, `.ticket-${attempt.token}.tmp`);
+  await writeFile(ticketCandidatePath, JSON.stringify(ticket), {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  await rename(ticketCandidatePath, join(attempt.claimPath, LOCK_TICKET_FILE));
+  return ticket.ticket;
+}
+
+async function isBlockedByEarlierClaim(
+  claims: PolicyLockClaim[],
+  ownClaim: PolicyLockClaim,
+  token: string,
+): Promise<boolean> {
+  for (const claim of claims) {
+    if (claim.owner.token === token || !claimPrecedes(claim, ownClaim)) continue;
+    if ((await ownerAlive(claim.owner)) !== false) return true;
+    await removeClaimOwnedBy(claim.path, claim.owner.token);
+  }
+  return false;
+}
+
+async function checkPolicyLockTurn(
+  attempt: PolicyLockAttempt,
+  ticket: number,
+): Promise<PolicyLockTurn> {
+  const claims = await readClaims(attempt.basePath);
+  if (!claims) return "lost";
+  const ownClaim = claims.find((claim) => claim.owner.token === attempt.token);
+  if (!ownClaim || ownClaim.ticket !== ticket) return "lost";
+  return (await isBlockedByEarlierClaim(claims, ownClaim, attempt.token)) ? "blocked" : "ready";
+}
+
+async function acquireBridgedPolicyLock(
+  attempt: PolicyLockAttempt,
+  deadline: number,
+  options: ManagedSessionPolicyLockOptions,
+): Promise<ManagedSessionPolicyLock | undefined> {
+  await cleanDeadPolicyArtifacts(attempt.directory);
+  const legacyBridge = await acquireLegacyPolicyBridge({
+    deadline,
+    owner: attempt.owner,
+    signal: options.signal,
+    sessionName: options.sessionName,
+    namespace: options.namespace,
+  });
+  attempt.legacyBridge = legacyBridge;
+  if (!legacyBridge) return undefined;
+  attempt.lockAcquired = true;
+  const { claimPath, token } = attempt;
+  return {
+    release: async () => {
+      await legacyBridge.release();
+      await removeClaimOwnedBy(claimPath, token);
+    },
+  };
+}
+
+async function runPolicyLockAttempt(
+  attempt: PolicyLockAttempt,
+  options: ManagedSessionPolicyLockOptions,
+): Promise<ManagedSessionPolicyLock | undefined> {
+  await publishPolicyLockClaim(attempt);
+  const ticket = await assignPolicyLockTicket(attempt);
+  if (ticket === undefined) return undefined;
+  const deadline = Date.now() + (options.timeoutMs ?? POLICY_LOCK_WAIT_MS);
+  while (!options.signal?.aborted) {
+    const turn = await checkPolicyLockTurn(attempt, ticket);
+    if (turn === "lost") return undefined;
+    if (turn === "ready") return acquireBridgedPolicyLock(attempt, deadline, options);
+    if (Date.now() >= deadline) return undefined;
+    await waitForRetry(options.signal);
+  }
+  return undefined;
+}
+
+async function releaseUnacquiredPolicyLockAttempt(attempt: PolicyLockAttempt): Promise<void> {
+  await rm(attempt.candidatePath, { force: true, recursive: true }).catch(() => undefined);
+  if (!attempt.lockAcquired) await attempt.legacyBridge?.release();
+  if (attempt.claimPublished && !attempt.lockAcquired)
+    await removeClaimOwnedBy(attempt.claimPath, attempt.token);
+}
+
+export async function acquireManagedSessionPolicyLock(
+  options: ManagedSessionPolicyLockOptions,
+): Promise<ManagedSessionPolicyLock | undefined> {
   if (options.signal?.aborted) return undefined;
   const platform = process.platform;
   const directory = getCoordinationDirectory(platform);
@@ -465,82 +613,22 @@ export async function acquireManagedSessionPolicyLock(options: {
   const token = randomUUID();
   const startIdentity = await readProcessStartIdentity(process.pid);
   if (!startIdentity) return undefined;
-  const owner = { pid: process.pid, startIdentity, token, version: 3 } satisfies PolicyLockOwner;
-  const candidatePath = `${basePath}.candidate-${token}`;
-  const claimPath = `${basePath}.claim-${token}`;
-  let claimPublished = false;
-  let legacyBridge: ManagedSessionPolicyLock | undefined;
-  let lockAcquired = false;
+  const attempt: PolicyLockAttempt = {
+    basePath,
+    candidatePath: `${basePath}.candidate-${token}`,
+    claimPath: `${basePath}.claim-${token}`,
+    claimPublished: false,
+    directory,
+    legacyBridge: undefined,
+    lockAcquired: false,
+    owner: { pid: process.pid, startIdentity, token, version: 3 },
+    token,
+  };
   try {
-    await mkdir(candidatePath, { mode: 0o700 });
-    await writeFile(join(candidatePath, LOCK_OWNER_FILE), JSON.stringify(owner), {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(candidatePath, claimPath);
-    claimPublished = true;
-
-    const initialClaims = await readClaims(basePath);
-    if (!initialClaims) return undefined;
-    const maxTicket = initialClaims.reduce(
-      (max, claim) => (claim.ticket === null ? max : Math.max(max, claim.ticket)),
-      0,
-    );
-    if (!Number.isSafeInteger(maxTicket + 1)) return undefined;
-    const ticket = { ticket: maxTicket + 1, token, version: 3 } satisfies PolicyLockTicket;
-    const ticketCandidatePath = join(claimPath, `.ticket-${token}.tmp`);
-    await writeFile(ticketCandidatePath, JSON.stringify(ticket), {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(ticketCandidatePath, join(claimPath, LOCK_TICKET_FILE));
-
-    const deadline = Date.now() + (options.timeoutMs ?? POLICY_LOCK_WAIT_MS);
-    while (!options.signal?.aborted) {
-      const claims = await readClaims(basePath);
-      if (!claims) return undefined;
-      const ownClaim = claims.find((claim) => claim.owner.token === token);
-      if (!ownClaim || ownClaim.ticket !== ticket.ticket) return undefined;
-      let blocked = false;
-      for (const claim of claims) {
-        if (claim.owner.token === token || !claimPrecedes(claim, ownClaim)) continue;
-        const alive = await ownerAlive(claim.owner);
-        if (alive === false) {
-          await removeClaimOwnedBy(claim.path, claim.owner.token);
-          continue;
-        }
-        blocked = true;
-        break;
-      }
-      if (!blocked) {
-        await cleanDeadPolicyArtifacts(directory);
-        legacyBridge = await acquireLegacyPolicyBridge({
-          deadline,
-          owner,
-          signal: options.signal,
-          sessionName: options.sessionName,
-          namespace: options.namespace,
-        });
-        if (!legacyBridge) return undefined;
-        lockAcquired = true;
-        return {
-          release: async () => {
-            await legacyBridge?.release();
-            await removeClaimOwnedBy(claimPath, token);
-          },
-        };
-      }
-      if (Date.now() >= deadline) return undefined;
-      await waitForRetry(options.signal);
-    }
-    return undefined;
+    return await runPolicyLockAttempt(attempt, options);
   } catch {
     return undefined;
   } finally {
-    await rm(candidatePath, { force: true, recursive: true }).catch(() => undefined);
-    if (!lockAcquired) await legacyBridge?.release();
-    if (claimPublished && !lockAcquired) await removeClaimOwnedBy(claimPath, token);
+    await releaseUnacquiredPolicyLockAttempt(attempt);
   }
 }

@@ -117,6 +117,11 @@ function nestedRows(
   return lines;
 }
 
+function breakdownSuffixMode(isModel: boolean, suffixed: boolean): SuffixMode {
+  if (!isModel) return "none";
+  return suffixed ? "keep" : "drop";
+}
+
 export function breakdownRows(
   rows: readonly Breakdown[],
   expanded: boolean,
@@ -153,7 +158,7 @@ export function breakdownRows(
   const labels = fitLabels(
     shown.map((row) => rowLabel(row.key, names, isModel)),
     layout.label - 2,
-    isModel ? (suffixed ? "keep" : "drop") : "none",
+    breakdownSuffixMode(isModel, suffixed),
   );
   shown.forEach((row, rank) => {
     const tint = (text: string): string => p.series(colours?.get(row.key) ?? rank, text);
@@ -212,6 +217,11 @@ export function fastTagWidth(row: SpeedRow, compact: boolean): number {
   return sep + (compact ? 3 : 8);
 }
 
+function estimateMarker(thin: boolean, narrow: boolean, low: string): string {
+  if (!thin) return "est.";
+  return narrow ? low : `est. ${low}`;
+}
+
 function speedFigures(row: SpeedRow, low: string, narrow: boolean): SpeedFigures {
   const thin = row.calls < MIN_CONFIDENT_SAMPLES;
   if (row.timedCalls > 0)
@@ -229,7 +239,7 @@ function speedFigures(row: SpeedRow, low: string, narrow: boolean): SpeedFigures
     gen: estimate.tokPerSec,
     ttft: estimate.ttftMs,
     p90: undefined,
-    marker: thin ? (narrow ? low : `est. ${low}`) : "est.",
+    marker: estimateMarker(thin, narrow, low),
     fitted: true,
     low: thin,
   };
@@ -285,78 +295,73 @@ function speedColumns(
   };
 }
 
-export function speedTable(
+type SpeedLabel = (row: SpeedRow) => string;
+
+type SpeedRowFormat = {
+  p: Palette;
+  columns: SpeedColumns;
+  low: string;
+  narrow: boolean;
+  compactTags: boolean;
+  colours: ColourMap | undefined;
+};
+
+function shownLabel(row: SpeedRow, label: SpeedLabel, suffix: SuffixMode): string {
+  return suffix === "drop" ? withoutSuffix(label(row)) : label(row);
+}
+
+function fitSpeedColumns(
   rows: readonly SpeedRow[],
-  p: Palette,
   layout: Layout,
-  label: (row: SpeedRow) => string,
+  label: SpeedLabel,
   suffix: SuffixMode,
-  colours: ColourMap | undefined,
-): SpeedTable {
-  const dim = p.dim;
-  if (rows.length === 0)
-    return {
-      lines: [dim("  (no calls with output)")],
-      low: LOW_SAMPLE_LONG,
-      anyLow: false,
-      anyFitted: false,
-    };
-  const wide = layout.speedWide;
-  const narrow = !wide;
+): SpeedColumns {
   const wantLabel =
     2 +
     Math.max(
       0,
       ...rows.map(
-        (row) => visibleWidth(withoutSuffix(label(row)).trimEnd()) + fastTagWidth(row, !wide),
+        (row) =>
+          visibleWidth(withoutSuffix(label(row)).trimEnd()) + fastTagWidth(row, !layout.speedWide),
       ),
     );
   const fullLabel =
     2 +
     Math.max(
       0,
-      ...rows.map(
-        (row) =>
-          visibleWidth(suffix === "drop" ? withoutSuffix(label(row)) : label(row)) +
-          fastTagWidth(row, false),
-      ),
+      ...rows.map((row) => visibleWidth(shownLabel(row, label, suffix)) + fastTagWidth(row, false)),
     );
-  let columns = speedColumns(rows, layout, LOW_SAMPLE_LONG, wantLabel, fullLabel);
-  if (columns.labelWidth < Math.min(MAX_SPEED_LABEL, wantLabel))
-    columns = speedColumns(rows, layout, LOW_SAMPLE_SHORT, wantLabel, fullLabel);
-  const {
-    figures,
-    ttftColumn,
-    p90Column,
-    markerText,
-    markerWidth,
-    labelWidth,
-    callsWidth,
-    rateWidth,
-    ttftWidth,
-    p90Width,
-  } = columns;
-  const low = figures.some((figure) => figure.marker.includes(LOW_SAMPLE_LONG))
-    ? LOW_SAMPLE_LONG
-    : LOW_SAMPLE_SHORT;
-  const cells = (values: string[]): string => values.join("  ");
-  const headerCells = [`  ${fit("", labelWidth)}`];
-  headerCells.push(right("calls", callsWidth), right("tok/s", rateWidth));
-  if (ttftColumn) headerCells.push(right("TTFT", ttftWidth));
-  if (p90Column) headerCells.push(right("p90", p90Width));
-  if (markerWidth > 0) headerCells.push(fit("", markerText));
-  const lines = [dim(cells(headerCells))];
-  const figure = (value: string, width: number, soft: boolean): string =>
-    value === "n/a" || soft ? dim(right(value, width)) : p.text(right(value, width));
-  const compactTags =
-    narrow ||
-    rows.some(
-      (row) =>
-        visibleWidth(suffix === "drop" ? withoutSuffix(label(row)) : label(row)) +
-          fastTagWidth(row, false) >
-        labelWidth - 2,
-    );
-  const labels = fitLabels(
+  const columns = speedColumns(rows, layout, LOW_SAMPLE_LONG, wantLabel, fullLabel);
+  if (columns.labelWidth >= Math.min(MAX_SPEED_LABEL, wantLabel)) return columns;
+  return speedColumns(rows, layout, LOW_SAMPLE_SHORT, wantLabel, fullLabel);
+}
+
+function speedCells(values: readonly string[]): string {
+  return values.join("  ");
+}
+
+function speedHeaderLine(columns: SpeedColumns, p: Palette): string {
+  const headerCells = [`  ${fit("", columns.labelWidth)}`];
+  headerCells.push(right("calls", columns.callsWidth), right("tok/s", columns.rateWidth));
+  if (columns.ttftColumn) headerCells.push(right("TTFT", columns.ttftWidth));
+  if (columns.p90Column) headerCells.push(right("p90", columns.p90Width));
+  if (columns.markerWidth > 0) headerCells.push(fit("", columns.markerText));
+  return p.dim(speedCells(headerCells));
+}
+
+function figureCell(p: Palette, value: string, width: number, soft: boolean): string {
+  if (value === "n/a" || soft) return p.dim(right(value, width));
+  return p.text(right(value, width));
+}
+
+function speedRowLabels(
+  rows: readonly SpeedRow[],
+  label: SpeedLabel,
+  suffix: SuffixMode,
+  labelWidth: number,
+  compactTags: boolean,
+): string[] {
+  return fitLabels(
     rows.map((row) => label(row)),
     labelWidth - 2,
     suffix,
@@ -365,25 +370,68 @@ export function speedTable(
     const tag = row === undefined ? 0 : fastTagWidth(row, compactTags);
     return tag === 0 ? text : fit(withoutSuffix(text).trimEnd(), labelWidth - 2 - tag);
   });
-  rows.forEach((row, rank) => {
-    const figure_ = figures[rank] ?? speedFigures(row, low, narrow);
-    const soft = figure_.low;
-    const tint = (text: string): string => p.series(colours?.get(row.model) ?? rank, text);
-    const name = labels[rank] ?? "";
-    const rowCells = [tint("  ●") + p.text(` ${name.trimEnd()}`) + fastTag(row, p, compactTags)];
-    const used = 3 + 1 + visibleWidth(name.trimEnd()) + fastTagWidth(row, compactTags);
-    rowCells[0] = (rowCells[0] ?? "") + " ".repeat(Math.max(0, 2 + labelWidth - used));
+}
+
+function speedRowLine(format: SpeedRowFormat, row: SpeedRow, rank: number, name: string): string {
+  const { p, columns, compactTags } = format;
+  const figures = columns.figures[rank] ?? speedFigures(row, format.low, format.narrow);
+  const soft = figures.low;
+  const tint = (text: string): string => p.series(format.colours?.get(row.model) ?? rank, text);
+  const used = 3 + 1 + visibleWidth(name.trimEnd()) + fastTagWidth(row, compactTags);
+  const labelCell =
+    tint("  ●") +
+    p.text(` ${name.trimEnd()}`) +
+    fastTag(row, p, compactTags) +
+    " ".repeat(Math.max(0, 2 + columns.labelWidth - used));
+  const rowCells = [
+    labelCell,
+    figureCell(p, count(row.calls), columns.callsWidth, soft),
+    figureCell(p, rate(figures.gen), columns.rateWidth, soft),
+  ];
+  if (columns.ttftColumn)
+    rowCells.push(figureCell(p, millis(figures.ttft), columns.ttftWidth, soft));
+  if (columns.p90Column)
     rowCells.push(
-      figure(count(row.calls), callsWidth, soft),
-      figure(rate(figure_.gen), rateWidth, soft),
+      figures.fitted === true
+        ? fit("", columns.p90Width)
+        : figureCell(p, millis(figures.p90), columns.p90Width, soft),
     );
-    if (ttftColumn) rowCells.push(figure(millis(figure_.ttft), ttftWidth, soft));
-    if (p90Column)
-      rowCells.push(
-        figure_.fitted === true ? fit("", p90Width) : figure(millis(figure_.p90), p90Width, soft),
-      );
-    if (markerWidth > 0) rowCells.push(dim(fit(figure_.marker, markerText)));
-    lines.push(cells(rowCells));
+  if (columns.markerWidth > 0) rowCells.push(p.dim(fit(figures.marker, columns.markerText)));
+  return speedCells(rowCells);
+}
+
+export function speedTable(
+  rows: readonly SpeedRow[],
+  p: Palette,
+  layout: Layout,
+  label: SpeedLabel,
+  suffix: SuffixMode,
+  colours: ColourMap | undefined,
+): SpeedTable {
+  if (rows.length === 0)
+    return {
+      lines: [p.dim("  (no calls with output)")],
+      low: LOW_SAMPLE_LONG,
+      anyLow: false,
+      anyFitted: false,
+    };
+  const narrow = !layout.speedWide;
+  const columns = fitSpeedColumns(rows, layout, label, suffix);
+  const { figures, labelWidth, markerWidth } = columns;
+  const low = figures.some((figure) => figure.marker.includes(LOW_SAMPLE_LONG))
+    ? LOW_SAMPLE_LONG
+    : LOW_SAMPLE_SHORT;
+  const lines = [speedHeaderLine(columns, p)];
+  const compactTags =
+    narrow ||
+    rows.some(
+      (row) =>
+        visibleWidth(shownLabel(row, label, suffix)) + fastTagWidth(row, false) > labelWidth - 2,
+    );
+  const labels = speedRowLabels(rows, label, suffix, labelWidth, compactTags);
+  const format: SpeedRowFormat = { p, columns, low, narrow, compactTags, colours };
+  rows.forEach((row, rank) => {
+    lines.push(speedRowLine(format, row, rank, labels[rank] ?? ""));
   });
   return {
     lines,

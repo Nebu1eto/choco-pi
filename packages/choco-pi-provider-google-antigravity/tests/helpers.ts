@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isString } from "@choco-pi/shared/value-guards";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { FetchLike } from "../src/client/http.ts";
 import type { AntigravitySignInRegistry } from "../src/auth/sign-in.ts";
@@ -49,7 +50,7 @@ export function fakeFetch(route: Route): FakeFetch {
     init.signal?.throwIfAborted();
     const call = {
       url: input,
-      body: init.body === undefined || init.body === null ? "" : String(init.body),
+      body: isString(init.body) ? init.body : "",
       headers: new Headers(init.headers),
     };
     calls.push(call);

@@ -46,8 +46,8 @@ function parseMarkdownlintOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const match = line.match(
-      /^.*?:(\d+)(?::(\d+))?\s+(?:error|warning)?\s*(MD\d+\/[\w/-]+)\s+(.+)$/,
+    const match = /^.*?:(\d+)(?::(\d+))?\s+(?:error|warning)?\s*(MD\d+\/[\w/-]+)\s+(.+)$/.exec(
+      line,
     );
     if (!match) continue;
     const [, lineNum, col, ruleCode, message] = match;

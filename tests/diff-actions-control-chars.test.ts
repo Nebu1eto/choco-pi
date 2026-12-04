@@ -11,7 +11,17 @@ import { fileRow, plainPaneStyler } from "../profile/extensions/diff/ui/format.t
 import { renderUnifiedBody } from "../profile/extensions/diff/ui/pane-view.ts";
 import type { PrefsIo } from "../profile/extensions/diff/ui/prefs.ts";
 import type { AgentParseRecord } from "../profile/extensions/lib/verdict-blocks.ts";
-import { file, flush, harness, hunk, snapshot, textBody, until } from "./diff-actions-fakes.ts";
+import {
+  file,
+  flush,
+  harness,
+  hunk,
+  snapshot,
+  textBody,
+  until,
+  type DiffHarness,
+} from "./diff-actions-fakes.ts";
+import { isString } from "../profile/extensions/lib/runtime-values.ts";
 
 const NASTY = "a\u001b[31mred\u001b]52;c;SGVsbG8=\u0007b\rc\nd\u009be\u202ef\tg";
 const WIDTH = 60;
@@ -63,14 +73,14 @@ function inspect(lines: readonly string[], needle: string): Rendered {
 const SAFE: Rendered = { raw: 0, overWidth: 0, mentions: true };
 
 async function opened(options: Parameters<typeof harness>[0] = {}) {
-  const h = harness(options);
+  const h = await harness(options);
   await h.fire("session_start", { reason: "startup" });
   await h.run("focus");
   return h;
 }
 
-const header = (h: ReturnType<typeof harness>) => h.view().renderHeader(WIDTH, true);
-const body = (h: ReturnType<typeof harness>) => h.view().renderBody(WIDTH, true);
+const header = (h: DiffHarness) => h.view().renderHeader(WIDTH, true);
+const body = (h: DiffHarness) => h.view().renderBody(WIDTH, true);
 
 test("file names in list rows are sanitised", async () => {
   const h = await opened();
@@ -109,7 +119,7 @@ test("header strings from git and the session are sanitised: branch, base, check
 });
 
 test("the inline list fallback and notices are sanitised", async () => {
-  const h = harness();
+  const h = await harness();
   h.tui.terminal.columns = 60;
   await h.fire("session_start", { reason: "startup" });
   await h.run("open");
@@ -157,7 +167,7 @@ test("a body notice carrying an error reason is sanitised", async () => {
 });
 
 function memoryIo(contents: string): PrefsIo {
-  return { read: async () => contents, write: async () => {} };
+  return { read: () => Promise.resolve(contents), write: async () => {} };
 }
 
 test("note text and ranges restored from the notes file are sanitised on screen", async () => {
@@ -242,10 +252,11 @@ function reviewRecord(path: string): AgentParseRecord {
 
 test("reviewer findings read from the review records are sanitised in place and in the not-in-this-diff list", async () => {
   const path = `src/${NASTY}.ts`;
-  const reader: RecordsReader = async () => ({
-    tasks: [{ workTask: "wt", records: [reviewRecord(path)], invalid: [] }],
-    errors: [],
-  });
+  const reader: RecordsReader = () =>
+    Promise.resolve({
+      tasks: [{ workTask: "wt", records: [reviewRecord(path)], invalid: [] }],
+      errors: [],
+    });
   const h = await opened({ scratchDir: "/scratch", readRecords: reader });
   h.store().bodies.set(path, textBody(path, [hunk("h", 1, ["+x"])]));
   h.store().ready(1, [file(path)]);
@@ -271,7 +282,8 @@ test("reviewer findings read from the review records are sanitised in place and 
 function mentionedPath(text: string): string | undefined {
   const quoted = /@("(?:[^"\\]|\\.)*")/u.exec(text);
   if (quoted?.[1] !== undefined) {
-    const decoded: string = JSON.parse(quoted[1]);
+    const decoded: unknown = JSON.parse(quoted[1]);
+    assert.ok(isString(decoded));
     return decoded;
   }
   return /@(\S+)/u.exec(text)?.[1];
@@ -328,7 +340,7 @@ test("sanitizeTerminalText: every control becomes one visible column; tabs by po
     "a␛[31mred␛]52;c;SGVsbG8=␇b␍c␊d\uFFFDe\uFFFDf␉g",
     "C0 as Control Pictures, C1 and bidi as U+FFFD, tab as ␉",
   );
-  assert.equal(visibleWidth(safeText), [...NASTY].length);
+  assert.equal(visibleWidth(safeText), Array.from(NASTY).length);
   assert.equal(sanitizeTerminalText("a\tb", "spaces"), "a   b");
   assert.equal(sanitizeTerminalText("\u007f\u0000\u2066\u200f"), "␡␀\uFFFD\uFFFD");
 });
@@ -347,7 +359,7 @@ test("the pane's own styling survives sanitising: it is applied afterwards", () 
 test("agentStringLiteral round-trips the exact text and holds no raw control", () => {
   const literal = agentStringLiteral(NASTY);
   assert.equal(unsafeCount(literal), 0);
-  const decoded: string = JSON.parse(literal);
+  const decoded: unknown = JSON.parse(literal);
   assert.equal(decoded, NASTY);
   assert.equal(escapeForAgent("a\tb\u001b", true), "a\tb\\u001b");
   assert.equal(escapeForAgent("plain"), "plain");

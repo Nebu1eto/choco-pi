@@ -1,4 +1,4 @@
-import type { RuntimeValue } from "../guards.ts";
+import { isRuntimeArray, type RuntimeValue } from "../guards.ts";
 
 function isObjectValue(value: RuntimeValue): value is {} {
   return Object(value) === value;
@@ -6,8 +6,10 @@ function isObjectValue(value: RuntimeValue): value is {} {
 
 export function jsonEqual(left: RuntimeValue, right: RuntimeValue): boolean {
   if (!isObjectValue(left) || !isObjectValue(right)) return left === right;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  if (isRuntimeArray(left) || isRuntimeArray(right)) {
+    if (!isRuntimeArray(left) || !isRuntimeArray(right) || left.length !== right.length) {
+      return false;
+    }
     return left.every((item, index) => jsonEqual(item, right[index]));
   }
   const leftEntries = Object.entries(left);

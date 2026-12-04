@@ -4,81 +4,74 @@ export interface ModelEntry {
   provider: string;
 }
 
-export interface ModelRegistry {
-  find(provider: string, modelId: string): any;
-  getAll(): any[];
-  getAvailable?(): any[];
+export interface ModelRegistry<M extends ModelEntry = ModelEntry> {
+  find(provider: string, modelId: string): M | undefined;
+  getAll(): M[];
+  getAvailable?(): M[];
 }
 
-export type ModelResolution = { tag: "resolved"; model: any } | { tag: "error"; message: string };
+export type ModelResolution<M extends ModelEntry = ModelEntry> =
+  | { tag: "resolved"; model: M }
+  | { tag: "error"; message: string };
 
-export function resolveModel(input: string, registry: ModelRegistry): ModelResolution {
-  const all: ModelEntry[] = registry.getAvailable?.() ?? registry.getAll();
+function normalizeModelText(s: string): string {
+  return s.toLowerCase().replace(/\./g, "-");
+}
+
+function matchesEveryQueryPart(query: string, entry: ModelEntry, id: string, name: string) {
+  return query
+    .split(/[\s\-/]+/)
+    .every(
+      (part) =>
+        /^\d{8}$/.test(part) ||
+        id.includes(part) ||
+        name.includes(part) ||
+        entry.provider.toLowerCase().includes(part),
+    );
+}
+
+function modelMatchScore(entry: ModelEntry, query: string): number {
+  const id = normalizeModelText(entry.id);
+  const name = normalizeModelText(entry.name);
+  const full = normalizeModelText(`${entry.provider}/${entry.id}`);
+  if (id === query || full === query) return 100;
+  if (id.includes(query) || full.includes(query)) return 60 + (query.length / id.length) * 30;
+  if (name.includes(query)) return 40 + (query.length / name.length) * 20;
+  if (matchesEveryQueryPart(query, entry, id, name)) return 20;
+  return 0;
+}
+
+function exactModel<M extends ModelEntry>(
+  input: string,
+  all: M[],
+  registry: ModelRegistry<M>,
+): M | undefined {
   const availableSet = new Set(all.map((m) => `${m.provider}/${m.id}`.toLowerCase()));
-
   const slashIdx = input.indexOf("/");
-  if (slashIdx !== -1) {
-    const provider = input.slice(0, slashIdx);
-    const modelId = input.slice(slashIdx + 1);
-    if (availableSet.has(input.toLowerCase())) {
-      const found = registry.find(provider, modelId);
-      if (found) return { tag: "resolved", model: found };
-    }
-  }
+  if (slashIdx === -1 || !availableSet.has(input.toLowerCase())) return undefined;
+  return registry.find(input.slice(0, slashIdx), input.slice(slashIdx + 1));
+}
 
-  const normalize = (s: string) => s.toLowerCase().replace(/\./g, "-");
-  const query = normalize(input);
-
-  let bestMatch: ModelEntry | undefined;
+function fuzzyModel<M extends ModelEntry>(
+  input: string,
+  all: M[],
+  registry: ModelRegistry<M>,
+): M | undefined {
+  const query = normalizeModelText(input);
+  let bestMatch: M | undefined;
   let bestScore = 0;
-
   for (const m of all) {
-    const id = normalize(m.id);
-    const name = normalize(m.name);
-    const full = normalize(`${m.provider}/${m.id}`);
-
-    let score = 0;
-    if (id === query || full === query) {
-      score = 100;
-    } else if (id.includes(query) || full.includes(query)) {
-      score = 60 + (query.length / id.length) * 30;
-    } else if (name.includes(query)) {
-      score = 40 + (query.length / name.length) * 20;
-    } else if (
-      query
-        .split(/[\s\-/]+/)
-        .every(
-          (part) =>
-            /^\d{8}$/.test(part) ||
-            id.includes(part) ||
-            name.includes(part) ||
-            m.provider.toLowerCase().includes(part),
-        )
-    ) {
-      score = 20;
-    }
-
+    const score = modelMatchScore(m, query);
     if (score > bestScore) {
       bestScore = score;
       bestMatch = m;
     }
   }
+  if (!bestMatch || bestScore < 20) return undefined;
+  return registry.find(bestMatch.provider, bestMatch.id);
+}
 
-  if (bestMatch && bestScore >= 20) {
-    const found = registry.find(bestMatch.provider, bestMatch.id);
-    if (found) return { tag: "resolved", model: found };
-  }
-
-  if (slashIdx !== -1) {
-    const bare = resolveModel(input.slice(slashIdx + 1), registry);
-    switch (bare.tag) {
-      case "resolved":
-        return bare;
-      case "error":
-        break;
-    }
-  }
-
+function modelNotFound<M extends ModelEntry>(input: string, all: M[]): ModelResolution<M> {
   const modelList = all
     .map((m) => `  ${m.provider}/${m.id}`)
     .sort()
@@ -87,4 +80,21 @@ export function resolveModel(input: string, registry: ModelRegistry): ModelResol
     tag: "error",
     message: `Model not found: "${input}".\n\nAvailable models:\n${modelList}`,
   };
+}
+
+export function resolveModel<M extends ModelEntry>(
+  input: string,
+  registry: ModelRegistry<M>,
+): ModelResolution<M> {
+  const all: M[] = registry.getAvailable?.() ?? registry.getAll();
+  const exact = exactModel(input, all, registry);
+  if (exact) return { tag: "resolved", model: exact };
+  const fuzzy = fuzzyModel(input, all, registry);
+  if (fuzzy) return { tag: "resolved", model: fuzzy };
+  const slashIdx = input.indexOf("/");
+  if (slashIdx !== -1) {
+    const bare = resolveModel(input.slice(slashIdx + 1), registry);
+    if (bare.tag === "resolved") return bare;
+  }
+  return modelNotFound(input, all);
 }

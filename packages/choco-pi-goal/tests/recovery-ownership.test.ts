@@ -11,6 +11,7 @@ import { createGoalRecoveryRuntime } from "../src/recovery-runtime.ts";
 import { isProviderLimitError, type AssistantErrorMessage } from "../src/recovery.ts";
 import { createGoal, updateGoalStatus } from "../src/state.ts";
 import type { ThreadGoal } from "../src/types.ts";
+import { isRecoveryOwnership, publishedRecoveryEntry } from "./helpers/recovery-entry.ts";
 import {
   classifyViaSeam,
   USAGE_LIMIT_POLICY_SYMBOL,
@@ -37,12 +38,12 @@ function pausedGoal(goal: ThreadGoal): ThreadGoal {
 }
 
 function readOwnership(owner?: string): GoalRecoveryOwnership | undefined {
-  const entry = Object.getOwnPropertyDescriptor(globalThis, GOAL_RECOVERY_SYMBOL)?.value;
-  if (entry === undefined) return undefined;
-  assert.ok(entry instanceof Object);
-  const read = Object.getOwnPropertyDescriptor(entry, "recoveryOwnership")?.value;
-  assert.ok(read instanceof Function);
-  return read.call(entry, owner);
+  const entry = publishedRecoveryEntry();
+  if (!entry) return undefined;
+  const ownership = entry.readOwnership(owner);
+  if (ownership === undefined) return undefined;
+  assert.ok(isRecoveryOwnership(ownership));
+  return ownership;
 }
 
 function hasRecoverySlot(): boolean {

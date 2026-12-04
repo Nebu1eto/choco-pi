@@ -18,7 +18,8 @@ description: |
 query: |
   (for_statement
     body: (block
-      (go_statement) @GO))
+      (statement_list
+        (go_statement) @GO)))
 
 metavars:
   - GO

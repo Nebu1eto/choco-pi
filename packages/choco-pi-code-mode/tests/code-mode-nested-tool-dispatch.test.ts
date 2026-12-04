@@ -45,10 +45,12 @@ function shellResult(value: BoundaryValue) {
 }
 
 function nestedBash(cwd: string) {
-  return toNestedTool(
-    createBashToolDefinition(cwd, { exposeSessionEnvironment: false }),
-    "await tools.bash({ command })",
-  );
+  const {
+    renderCall: _typedCallRenderer,
+    renderResult: _typedResultRenderer,
+    ...definition
+  } = createBashToolDefinition(cwd, { exposeSessionEnvironment: false });
+  return toNestedTool(definition, "await tools.bash({ command })");
 }
 
 function directContext(cwd: string) {
@@ -109,9 +111,9 @@ test("the direct path hands the caller's own tool context to execute", async () 
       label: "probe",
       description: "probe",
       parameters: hostParams(obj({}, { open: true })),
-      async execute(_id, _params, _signal, _onUpdate, ctx) {
+      execute(_id, _params, _signal, _onUpdate, ctx) {
         received = ctx;
-        return { content: [{ type: "text", text: "" }], details: undefined };
+        return Promise.resolve({ content: [{ type: "text", text: "" }], details: undefined });
       },
     },
     "await tools.probe()",
@@ -175,9 +177,9 @@ test("callable bridged tools dispatch through ctx.executeTool", async (t) => {
     label: "bash",
     description: "bash",
     parameters: bashTool.parameters,
-    async execute() {
+    execute() {
       directExecutions += 1;
-      throw new Error("direct execution must not run");
+      return Promise.reject(new Error("direct execution must not run"));
     },
   });
   const controller = new AbortController();
@@ -209,26 +211,26 @@ test("session errors without structured content reject with the tool's text", as
     label: "lookup",
     description: "lookup",
     parameters: hostParams(obj({ key: str() }, { open: true })),
-    async execute() {
-      throw new Error("direct execution must not run");
+    execute() {
+      return Promise.reject(new Error("direct execution must not run"));
     },
   };
   const extensionContext = createToolContextFixture({
     tools: [
       {
         ...definition,
-        execute: async () => ({ content: [], details: undefined }),
+        execute: () => Promise.resolve({ content: [], details: undefined }),
       },
     ],
-    async executeTool(name, args) {
-      return {
+    executeTool(name, args) {
+      return Promise.resolve({
         toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: {} },
         result: {
           content: [{ type: "text", text: `blocked ${isObjectValue(args) ? "object" : "?"}` }],
           details: {},
         },
         isError: true,
-      };
+      });
     },
   });
   await assert.rejects(
@@ -249,10 +251,12 @@ test("registered tools the session cannot call keep running their definition", a
     label: "inactive",
     description: "inactive",
     parameters: hostParams(obj({}, { open: true })),
-    async execute(_id, _params, _signal, _onUpdate, ctx) {
-      directExecutions += 1;
-      assert.equal(ctx, extensionContext);
-      return { content: [{ type: "text", text: "ran" }], details: undefined };
+    execute(_id, _params, _signal, _onUpdate, ctx) {
+      return new Promise((resolve) => {
+        directExecutions += 1;
+        assert.equal(ctx, extensionContext);
+        resolve({ content: [{ type: "text", text: "ran" }], details: undefined });
+      });
     },
   });
   assert.equal(
@@ -269,8 +273,8 @@ function detailsProbe(details: BoundaryValue | undefined, text = "page body") {
       label: "fetch_probe",
       description: "fetch_probe",
       parameters: hostParams(obj({}, { open: true })),
-      async execute() {
-        return { content: [{ type: "text", text }], details };
+      execute() {
+        return Promise.resolve({ content: [{ type: "text", text }], details });
       },
     },
     "await tools.fetch_probe()",
@@ -328,21 +332,21 @@ test("session-dispatched results keep their response_id", async () => {
     label: "fetch_content",
     description: "fetch_content",
     parameters: hostParams(obj({ url: str() }, { open: true })),
-    async execute() {
-      throw new Error("direct execution must not run");
+    execute() {
+      return Promise.reject(new Error("direct execution must not run"));
     },
   };
   const extensionContext = createToolContextFixture({
-    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
-    async executeTool(name) {
-      return {
+    tools: [{ ...definition, execute: () => Promise.resolve({ content: [], details: undefined }) }],
+    executeTool(name) {
+      return Promise.resolve({
         toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: {} },
         result: {
           content: [{ type: "text", text: "fetched" }],
           details: { responseId: "resp-2", urls: ["https://example.com"], urlCount: 1 },
         },
         isError: false,
-      };
+      });
     },
   });
   assert.deepEqual(
@@ -361,8 +365,8 @@ test("session shell tools preserve full_output_error for zero and non-zero exits
     label: "powershell",
     description: "powershell",
     parameters: hostParams(obj({ command: str() }, { open: true })),
-    async execute() {
-      throw new Error("direct execution must not run");
+    execute() {
+      return Promise.reject(new Error("direct execution must not run"));
     },
   };
   const okStructured = {
@@ -381,11 +385,11 @@ test("session shell tools preserve full_output_error for zero and non-zero exits
   };
   let callIndex = 0;
   const extensionContext = createToolContextFixture({
-    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
-    async executeTool(name) {
+    tools: [{ ...definition, execute: () => Promise.resolve({ content: [], details: undefined }) }],
+    executeTool(name) {
       callIndex += 1;
       const isFailure = callIndex === 2;
-      return {
+      return Promise.resolve({
         toolCall: { type: "toolCall", id: `exec-1/${callIndex}`, name, arguments: {} },
         result: {
           content: [{ type: "text", text: isFailure ? "failed" : "ok" }],
@@ -393,7 +397,7 @@ test("session shell tools preserve full_output_error for zero and non-zero exits
           structuredContent: isFailure ? failStructured : okStructured,
         },
         isError: isFailure,
-      };
+      });
     },
   });
   const tool = bridged(definition);
@@ -415,8 +419,8 @@ test("MCP tools pass through structuredContent for normal and isError results", 
     label: "mcp_query",
     description: "mcp_query",
     parameters: hostParams(obj({ query: str() }, { open: true })),
-    async execute() {
-      throw new Error("direct execution must not run");
+    execute() {
+      return Promise.reject(new Error("direct execution must not run"));
     },
   };
   const normalPayload = {
@@ -431,11 +435,11 @@ test("MCP tools pass through structuredContent for normal and isError results", 
   };
   let callIndex = 0;
   const extensionContext = createToolContextFixture({
-    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
-    async executeTool(name) {
+    tools: [{ ...definition, execute: () => Promise.resolve({ content: [], details: undefined }) }],
+    executeTool(name) {
       callIndex += 1;
       const isError = callIndex === 2;
-      return {
+      return Promise.resolve({
         toolCall: { type: "toolCall", id: `exec-1/${callIndex}`, name, arguments: {} },
         result: {
           content: [{ type: "text", text: isError ? "rate limited" : "rows: 2" }],
@@ -443,7 +447,7 @@ test("MCP tools pass through structuredContent for normal and isError results", 
           structuredContent: isError ? errorPayload : normalPayload,
         },
         isError,
-      };
+      });
     },
   });
   const tool = bridged(definition);
@@ -471,19 +475,19 @@ test("read returns structured image block instead of flattening content and deta
     label: "read",
     description: "read",
     parameters: hostParams(obj({ path: str() }, { open: true })),
-    async execute() {
-      return {
+    execute() {
+      return Promise.resolve({
         content: [
           { type: "text", text: imageStructured.note },
           { type: "image", data: imageStructured.data, mimeType: imageStructured.mimeType },
         ],
         details: undefined,
         structuredContent: imageStructured,
-      };
+      });
     },
   };
   const extensionContext = createToolContextFixture({
-    tools: [{ ...definition, execute: async () => ({ content: [], details: undefined }) }],
+    tools: [{ ...definition, execute: () => Promise.resolve({ content: [], details: undefined }) }],
     async executeTool(name) {
       const result = await definition.execute(
         "exec-1/1",
@@ -522,12 +526,12 @@ test("explicit resultValue override still takes precedence over structuredConten
       label: "custom_override",
       description: "custom_override",
       parameters: hostParams(obj({}, { open: true })),
-      async execute() {
-        return {
+      execute() {
+        return Promise.resolve({
           content: [{ type: "text", text: "ignored" }],
           details: { raw: true },
           structuredContent: { fromStructured: true },
-        };
+        });
       },
     },
     "await tools.custom_override()",

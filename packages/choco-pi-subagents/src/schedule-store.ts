@@ -1,11 +1,67 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import {
+  arr,
+  bool,
+  compile,
+  lit,
+  num,
+  obj,
+  oneOf,
+  opt,
+  str,
+  unknown,
+} from "@earendil-works/pi-schema";
 import { createExclusiveFile, readTextIfExists } from "./fs-async.ts";
-import type { ScheduledSubagent, ScheduleStoreData } from "./types.ts";
+import {
+  IsolationModeSchema,
+  ThinkingLevelSchema,
+  type ScheduledSubagent,
+  type ScheduleStoreData,
+} from "./types.ts";
 
 const LOCK_RETRY_MS = 50;
 const LOCK_MAX_RETRIES = 100;
+
+const ScheduledSubagentSchema = obj(
+  {
+    id: str(),
+    name: str(),
+    description: str(),
+    schedule: str(),
+    scheduleType: oneOf(["cron", "once", "interval"]),
+    intervalMs: opt(num()),
+    subagent_type: str(),
+    prompt: str(),
+    model: opt(str()),
+    thinking: opt(ThinkingLevelSchema),
+    max_turns: opt(num()),
+    timeout_ms: opt(num()),
+    max_tool_calls: opt(num()),
+    max_tokens: opt(num()),
+    idle_timeout_ms: opt(num()),
+    isolated: opt(bool()),
+    isolation: opt(IsolationModeSchema),
+    fast_mode: opt(bool()),
+    daybreak: opt(bool()),
+    enabled: bool(),
+    createdAt: str(),
+    lastRun: opt(str()),
+    lastStatus: opt(oneOf(["success", "error", "running"])),
+    nextRun: opt(str()),
+    runCount: num(),
+  },
+  { open: true },
+);
+
+const isScheduledSubagent = compile(ScheduledSubagentSchema).check;
+
+export const scheduleStoreDataValidator = compile(
+  obj({ version: lit(1), jobs: arr(ScheduledSubagentSchema) }, { open: true }),
+);
+
+const isScheduleStoreDocument = compile(obj({ jobs: arr(unknown()) }, { open: true })).check;
 
 function isProcessRunning(pid: number): boolean {
   try {
@@ -42,9 +98,9 @@ export function resolveStorePath(cwd: string, sessionId: string): string {
 }
 
 export class ScheduleStore {
-  private filePath: string;
-  private lockPath: string;
-  private jobs = new Map<string, ScheduledSubagent>();
+  private readonly filePath: string;
+  private readonly lockPath: string;
+  private readonly jobs = new Map<string, ScheduledSubagent>();
   private chain: Promise<void> = Promise.resolve();
 
   private constructor(filePath: string) {
@@ -71,9 +127,12 @@ export class ScheduleStore {
     }
     if (text === undefined) return;
     try {
-      const data: ScheduleStoreData = JSON.parse(text);
+      const data: unknown = JSON.parse(text);
       this.jobs.clear();
-      for (const j of data.jobs ?? []) this.jobs.set(j.id, j);
+      if (!isScheduleStoreDocument(data)) return;
+      for (const j of data.jobs) {
+        if (isScheduledSubagent(j)) this.jobs.set(j.id, j);
+      }
     } catch {}
   }
 

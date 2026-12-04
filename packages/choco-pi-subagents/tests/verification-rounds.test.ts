@@ -15,6 +15,8 @@ import {
   type AdmitResult,
 } from "../src/review-rounds.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { savedLedgerValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 const SESSION = "session-v";
 const REPO_ROOT = join(import.meta.dirname, "..", "..", "..");
@@ -152,7 +154,7 @@ test("an existing schema-1 review ledger file still loads and is extended in pla
   assert.equal(third.ok && third.notice, admittedNotice("alpha", 3, 3, 3, 9));
   assert.equal(codeOf(await admit(store, "alpha", "reviewer")), "REVIEW_ROUND_LIMIT");
   assert.equal(codeOf(await admit(store, "alpha")), "ok", "verification is not capped by review");
-  const saved = JSON.parse(await readFile(file, "utf-8"));
+  const saved = parseJson(await readFile(file, "utf-8"), savedLedgerValidator);
   assert.deepEqual(Object.keys(saved).sort(), Object.keys(legacy).sort());
   assert.equal(saved.workTasks.alpha.rounds.length, 3);
   assert.deepEqual(saved.workTasks.alpha.rounds.slice(0, 2), legacy.workTasks.alpha.rounds);
@@ -179,9 +181,13 @@ async function topLevel(t: TestContext) {
   await symlink(join(REPO_ROOT, "profile", "agents"), join(dir, "agents"));
   const previousCwd = process.cwd();
   process.chdir(REPO_ROOT);
-  t.after(() => process.chdir(previousCwd));
+  t.after(() => {
+    process.chdir(previousCwd);
+  });
   const parent = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => parent.session.dispose());
+  t.after(() => {
+    parent.session.dispose();
+  });
   const spawns: string[] = [];
   t.mock.method(
     AgentManager.prototype,
@@ -192,7 +198,9 @@ async function topLevel(t: TestContext) {
     },
   );
   setRequireExplicitModel(false);
-  t.after(() => setRequireExplicitModel(true));
+  t.after(() => {
+    setRequireExplicitModel(true);
+  });
   const runner = parent.session.extensionRunner;
   const agent = async (params: ToolArgs): Promise<string> => {
     const definition = runner.getToolDefinition("Agent");
@@ -256,6 +264,10 @@ test(
     ]);
     const seventh = await s.agent({ work_task: "vt" });
     assert.ok(seventh.startsWith(admittedNotice("vt", 7, 7, 7, 19, "verification")));
-    assert.deepEqual(s.spawns, [...Array(6).fill("verifier"), "reviewer", "verifier"]);
+    assert.deepEqual(s.spawns, [
+      ...Array.from({ length: 6 }, () => "verifier"),
+      "reviewer",
+      "verifier",
+    ]);
   },
 );

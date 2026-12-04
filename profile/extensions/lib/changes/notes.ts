@@ -25,7 +25,7 @@ const isNotesFile = compile(NotesFileSchema).check;
 
 export type DiffNote = Static<typeof NoteSchema>;
 
-export type NoteStatus = AnchorStatus<DiffHunk>;
+export type NoteStatus = AnchorStatus;
 
 export function notesFilePath(scratchDir: string, sessionId: string): string {
   const safe = sessionId.replaceAll(/[^A-Za-z0-9_.-]/gu, "_");
@@ -74,7 +74,8 @@ export class NotesBook {
     if (text === undefined) return;
     let parsed: RuntimeValue;
     try {
-      parsed = JSON.parse(text);
+      const decoded: unknown = JSON.parse(text);
+      parsed = decoded;
     } catch {
       return;
     }

@@ -1,16 +1,22 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeTopLevelAgentSetting } from "@choco-pi/shared/agent-settings";
+import {
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { SettingItem, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
 import {
-  isJsonRecord,
+  isFunction,
+  isRuntimeRecord,
   isBoolean,
   isString,
-  reinterpretHostValue,
-  runtimeTypeOf,
-  type JsonRecord,
   type RuntimeValue,
 } from "./runtime-values.ts";
 import {
@@ -197,7 +203,7 @@ function isAgentPreferenceChangeListener<Value>(
 }
 
 function agentPreferenceChangeListeners(): Set<RuntimeValue> {
-  const existing: RuntimeValue = Object.getOwnPropertyDescriptor(
+  const existing: unknown = Object.getOwnPropertyDescriptor(
     globalThis,
     AGENT_PREFERENCE_LISTENERS_SYMBOL,
   )?.value;
@@ -247,22 +253,23 @@ function globalSettingsPath(agentDir: string): string {
   return path.join(agentDir, "settings.json");
 }
 
-function parseSettingsObject(filePath: string, raw: string): JsonRecord {
-  let parsed: RuntimeValue;
+function parseSettingsObject(filePath: string, raw: string): JsonObject {
+  let parsed: JsonData;
   try {
-    parsed = JSON.parse(raw);
+    parsed = parseJsonValue(raw);
   } catch (error) {
     throw new Error(
       `Could not parse ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  if (!isJsonRecord(parsed)) {
+  const settings = jsonObjectOf(parsed);
+  if (settings === undefined) {
     throw new Error(`Expected a JSON object in ${filePath}`);
   }
-  return parsed;
+  return settings;
 }
 
-function readSettingsObject(agentDir: string): JsonRecord {
+function readSettingsObject(agentDir: string): JsonObject {
   const filePath = globalSettingsPath(agentDir);
   if (!existsSync(filePath)) return {};
   return parseSettingsObject(filePath, readFileSync(filePath, "utf8"));
@@ -272,7 +279,7 @@ function isMissingFileError(error: RuntimeValue): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-async function readSettingsObjectAsync(agentDir: string): Promise<JsonRecord> {
+async function readSettingsObjectAsync(agentDir: string): Promise<JsonObject> {
   const filePath = globalSettingsPath(agentDir);
   let raw: string;
   try {
@@ -284,7 +291,15 @@ async function readSettingsObjectAsync(agentDir: string): Promise<JsonRecord> {
   return parseSettingsObject(filePath, raw);
 }
 
-function preferencesFromSettings(settings: JsonRecord): ResolvedAgentPreferences {
+function nonEmptyString(value: RuntimeValue): string | undefined {
+  return isString(value) && value !== "" ? value : undefined;
+}
+
+function booleanSetting(value: RuntimeValue): boolean | undefined {
+  return isBoolean(value) ? value : undefined;
+}
+
+function preferencesFromSettings(settings: JsonObject): ResolvedAgentPreferences {
   const preferences: ResolvedAgentPreferences = {
     persona: parsePersona(settings[AGENT_PERSONA_KEY]) ?? DEFAULT_PERSONA,
     onUsageLimit: parseOnUsageLimit(settings[AGENT_ON_USAGE_LIMIT_KEY]) ?? DEFAULT_ON_USAGE_LIMIT,
@@ -297,26 +312,16 @@ function preferencesFromSettings(settings: JsonRecord): ResolvedAgentPreferences
       parseAutoCompactionPoint(settings[AUTO_COMPACTION_POINT_KEY]) ??
       DEFAULT_AUTO_COMPACTION_POINT,
   };
-  const language = settings[AGENT_LANGUAGE_KEY];
-  if (isString(language) && language !== "") {
-    preferences.language = language;
-  }
-  const style = settings[AGENT_STYLE_KEY];
-  if (isString(style) && style !== "") {
-    preferences.style = style;
-  }
-  const sessionAutoName = settings[SESSION_AUTO_NAME_KEY];
-  if (isBoolean(sessionAutoName)) {
-    preferences.sessionAutoName = sessionAutoName;
-  }
-  const sessionAutoNameModel = settings[SESSION_AUTO_NAME_MODEL_KEY];
-  if (isString(sessionAutoNameModel) && sessionAutoNameModel !== "") {
-    preferences.sessionAutoNameModel = sessionAutoNameModel;
-  }
-  const promptSuggestion = settings[PROMPT_SUGGESTION_KEY];
-  if (isBoolean(promptSuggestion)) {
-    preferences.promptSuggestion = promptSuggestion;
-  }
+  const language = nonEmptyString(settings[AGENT_LANGUAGE_KEY]);
+  if (language !== undefined) preferences.language = language;
+  const style = nonEmptyString(settings[AGENT_STYLE_KEY]);
+  if (style !== undefined) preferences.style = style;
+  const sessionAutoName = booleanSetting(settings[SESSION_AUTO_NAME_KEY]);
+  if (sessionAutoName !== undefined) preferences.sessionAutoName = sessionAutoName;
+  const sessionAutoNameModel = nonEmptyString(settings[SESSION_AUTO_NAME_MODEL_KEY]);
+  if (sessionAutoNameModel !== undefined) preferences.sessionAutoNameModel = sessionAutoNameModel;
+  const promptSuggestion = booleanSetting(settings[PROMPT_SUGGESTION_KEY]);
+  if (promptSuggestion !== undefined) preferences.promptSuggestion = promptSuggestion;
   return preferences;
 }
 
@@ -379,58 +384,83 @@ export function renderPersonaAnnouncement(persona: Persona): string {
 }
 
 export function activeAgentName(systemPrompt: string): string | undefined {
-  return systemPrompt.match(/<active_agent name="([^"]+)"\/>/)?.[1];
+  return /<active_agent name="([^"]+)"\/>/.exec(systemPrompt)?.[1];
 }
 
 export function personaDirectiveFromPrompt(prompt: string): Persona | undefined {
-  const match = prompt.match(/^Persona:\s*(unset|critical|pessimistic)\s*$/im);
+  const match = /^Persona:\s*(unset|critical|pessimistic)\s*$/im.exec(prompt);
   return match ? parsePersona(match[1]) : undefined;
 }
 
-export function resolveAgentPersonaOverride(
+type PersonaMatch = { matched: false } | { matched: true; persona: Persona | undefined };
+
+async function listAgentDocuments(directory: string): Promise<string[]> {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true });
+    return entries.flatMap((entry) =>
+      entry.isFile() && entry.name.endsWith(".md") ? [path.join(directory, entry.name)] : [],
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function readPersonaFrontmatter(
+  filePath: string,
+): Promise<AgentPersonaFrontmatter | undefined> {
+  try {
+    return parseFrontmatter<AgentPersonaFrontmatter>(await readFile(filePath, "utf8")).frontmatter;
+  } catch {
+    return undefined;
+  }
+}
+
+async function matchPersonaFile(filePath: string, agentName: string): Promise<PersonaMatch> {
+  const filename = path.basename(filePath, ".md");
+  const frontmatter = await readPersonaFrontmatter(filePath);
+  if (frontmatter === undefined) {
+    return filename === agentName ? { matched: true, persona: undefined } : { matched: false };
+  }
+  const declaredName = isString(frontmatter.name) ? frontmatter.name.trim() : "";
+  if ((declaredName || filename) !== agentName) return { matched: false };
+  return { matched: true, persona: parsePersona(frontmatter.persona) };
+}
+
+async function matchPersonaIn(directory: string, agentName: string): Promise<PersonaMatch> {
+  const files = await listAgentDocuments(directory);
+  const matches = await Promise.all(files.map((filePath) => matchPersonaFile(filePath, agentName)));
+  return matches.find((match) => match.matched) ?? { matched: false };
+}
+
+export async function resolveAgentPersonaOverride(
   agentName: string,
   cwd: string,
   agentDir: string = getAgentDir(),
-): Persona | undefined {
+): Promise<Persona | undefined> {
   const directories = [
     path.join(cwd, ".pi", "agents"),
     path.join(cwd, ".agents", "agents"),
     path.join(agentDir, "agents"),
   ];
-
-  for (const directory of directories) {
-    for (const filePath of listStyleFiles(directory)) {
-      const filename = path.basename(filePath, ".md");
-      let frontmatter: AgentPersonaFrontmatter;
-      try {
-        ({ frontmatter } = parseFrontmatter<AgentPersonaFrontmatter>(
-          readFileSync(filePath, "utf8"),
-        ));
-      } catch {
-        if (filename === agentName) return undefined;
-        continue;
-      }
-      const declaredName = isString(frontmatter.name) ? frontmatter.name.trim() : "";
-      if ((declaredName || filename) === agentName) {
-        return parsePersona(frontmatter.persona);
-      }
-    }
-  }
-  return undefined;
+  const matches = await Promise.all(
+    directories.map((directory) => matchPersonaIn(directory, agentName)),
+  );
+  const match = matches.find((candidate) => candidate.matched);
+  return match?.matched === true ? match.persona : undefined;
 }
 
-export function resolvePersona(input: {
+export async function resolvePersona(input: {
   configured: Persona;
   systemPrompt: string;
   prompt: string;
   cwd: string;
   agentDir?: string;
-}): Persona {
+}): Promise<Persona> {
   const agentName = activeAgentName(input.systemPrompt);
   if (agentName === undefined) return input.configured;
   return (
     personaDirectiveFromPrompt(input.prompt) ??
-    resolveAgentPersonaOverride(agentName, input.cwd, input.agentDir) ??
+    (await resolveAgentPersonaOverride(agentName, input.cwd, input.agentDir)) ??
     input.configured
   );
 }
@@ -438,19 +468,6 @@ export function resolvePersona(input: {
 export function appendPersonaDefinitions(systemPrompt: string): string | undefined {
   if (systemPrompt.includes(PERSONA_DEFINITIONS_HEADING)) return undefined;
   return `${systemPrompt}\n\n${PERSONA_DEFINITIONS_BLOCK}`;
-}
-
-async function writeSettingsObject(agentDir: string, settings: JsonRecord): Promise<void> {
-  await mkdir(agentDir, { recursive: true });
-  const filePath = globalSettingsPath(agentDir);
-  const temporary = `${filePath}.tmp-${process.pid}`;
-  try {
-    await writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
-    await rename(temporary, filePath);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
 }
 
 let pendingWrites: Promise<void> = Promise.resolve();
@@ -462,14 +479,8 @@ function queueSettingsUpdate<Key extends keyof AgentPreferenceValues>(
   skipUnchanged: boolean,
 ): Promise<boolean> {
   const write = pendingWrites.then(async () => {
-    const settings = await readSettingsObjectAsync(agentDir);
-    if (skipUnchanged && settings[key] === value) return false;
-    if (value === undefined) {
-      delete settings[key];
-    } else {
-      settings[key] = value;
-    }
-    await writeSettingsObject(agentDir, settings);
+    const changed = await writeTopLevelAgentSetting(agentDir, key, value);
+    if (skipUnchanged && !changed) return false;
     emitAgentPreferenceChange({ key, value });
     return true;
   });
@@ -507,14 +518,14 @@ export interface AgentStyleDocument {
 }
 
 export function parseAgentStyleDocument(raw: string, fallbackName: string): AgentStyleDocument {
-  const frontmatter = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (!frontmatter || frontmatter.index !== 0) {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(raw);
+  if (frontmatter?.index !== 0) {
     return { name: fallbackName, body: raw.trim() };
   }
   let name: string | undefined;
   let description: string | undefined;
   for (const line of frontmatter[1].split(/\r?\n/)) {
-    const field = line.match(/^([A-Za-z][\w-]*)\s*:\s*(.*)$/);
+    const field = /^([A-Za-z][\w-]*)\s*:\s*(.*)$/.exec(line);
     if (!field) continue;
     const value = field[2].trim().replace(/^["']|["']$/g, "");
     if (!value) continue;
@@ -615,10 +626,18 @@ export interface PreferencesLayoutGroup {
   rows: readonly string[];
 }
 
+export interface PreferencesLayoutSubmenu {
+  id: string;
+  label: string;
+  description?: string;
+  groups: readonly PreferencesLayoutGroup[];
+}
+
 export interface PreferencesLayoutTab {
   id: string;
   label: string;
   groups: readonly PreferencesLayoutGroup[];
+  submenus?: readonly PreferencesLayoutSubmenu[];
 }
 
 export interface PreferencesPanelHandle {
@@ -661,19 +680,15 @@ export interface PreferencesProvider {
 }
 
 function isPreferencesProvider(candidate: RuntimeValue): candidate is PreferencesProvider {
-  if (runtimeTypeOf(candidate) !== "object") return false;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(candidate);
   return (
-    runtimeTypeOf(record.createPanel) === "function" &&
-    runtimeTypeOf(record.runOutcome) === "function" &&
-    runtimeTypeOf(record.resolveArgs) === "function"
+    isRuntimeRecord(candidate) &&
+    isFunction(candidate.createPanel) &&
+    isFunction(candidate.runOutcome) &&
+    isFunction(candidate.resolveArgs)
   );
 }
 
 export function getPreferencesProvider(): PreferencesProvider | undefined {
-  const candidate =
-    reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis)[
-      PREFERENCES_PROVIDER_SYMBOL
-    ];
+  const candidate = readGlobalSlot(PREFERENCES_PROVIDER_SYMBOL);
   return isPreferencesProvider(candidate) ? candidate : undefined;
 }

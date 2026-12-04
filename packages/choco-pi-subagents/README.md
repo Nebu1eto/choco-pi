@@ -38,7 +38,7 @@ Role model frontmatter (fork semantics; see `VENDORED.md`):
 | `model_locked`                       | `true` pins `model` and `thinking`; caller values are ignored and the result says so. |
 | `default_model` / `default_thinking` | Deprecated aliases for `model` / `thinking`; loading warns once.                      |
 
-With `requireExplicitModel` (default `true` in `subagents.json`), a fresh `Agent`
+With `requireExplicitModel` (default `true` in the bundled `subagents.json`), a fresh `Agent`
 spawn must pass both `model` and `thinking` or it is refused with the role's
 declared values. Each spawn result and completion notification states the model,
 its source (`caller`, `default`, `pin`, `inherit`), the thinking level, and the
@@ -97,8 +97,44 @@ This entry replaces
 `npm:@tintinweb/pi-subagents@<version>`; running both at once is not supported —
 they claim the same manager registry slot and register the same tool names.
 
-Project configuration is unchanged and still lives in `.pi/subagents.json` and
-`.pi/agents/*.md`.
+## Settings
+
+Settings are global only. Values resolve in three layers, later wins:
+
+1. code defaults;
+2. the bundled defaults at `<agentDir>/subagents.json`, which the profile
+   installer links to `profile/subagents.json` (read-only, never migrated);
+3. `chocoPi.subagents` in `<agentDir>/settings.json`, written by
+   `/agents → Settings` and `/preferences` through the shared settings store.
+   A change writes only the field you changed, into the section as it is on
+   disk, so concurrent edits to other fields survive; a value equal to the
+   bundled default removes the field instead. Each field is validated on its
+   own: an invalid value is ignored with a warning and its siblings still apply.
+
+A regular `<agentDir>/subagents.json` that differs from the bundled defaults
+holds user values from before this layout: on activation it is copied into
+`chocoPi.subagents` once and renamed to `subagents.json.migrated`. An existing
+`chocoPi.subagents` section is never overwritten. Invalid values and unknown
+keys are not carried over, and a warning names them. If the rename fails, the
+copied section still applies and a warning names the file to remove.
+
+A project `.pi/subagents.json` is no longer read; a one-time notice says so. It
+counts as shown only once a live session displays it, so a session that ends
+first leaves it for the next one. Project agent definitions in
+`.pi/agents/*.md` are unchanged.
+
+## Scheduling and daylight saving time
+
+Cron jobs run in the host's local time zone (croner 11). Around DST changes:
+
+- a fixed-time job whose time falls in the spring-forward gap runs at the first
+  valid time after it (`0 30 2 * * *` in New York runs at 03:00 on that day);
+- an interval-style expression such as `0 */30 * * * *` runs in both
+  occurrences of the repeated fall-back hour;
+- a fixed-time job inside the repeated hour runs once, in the first occurrence.
+
+Interval (`5m`) and one-shot (`+10m`, ISO) schedules use elapsed time and are
+not affected. `tests/schedule-dst.test.ts` pins this behavior.
 
 ## Layout
 
@@ -115,7 +151,7 @@ There is no build step and no `dist/`. Pi loads `src/index.ts` through jiti.
 
 ```bash
 # typecheck against the @earendil-works 1.0.4 types in the repo root
-cd packages/choco-pi-subagents && npx tsc --noEmit
+cd packages/choco-pi-subagents && ../../node_modules/.bin/tsrs --noEmit
 
 # focused transcript/editor takeover regression
 node --experimental-strip-types --test tests/focus-mode.test.ts

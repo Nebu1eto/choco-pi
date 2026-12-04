@@ -7,90 +7,131 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import {
   InteractiveMode,
-  type ExtensionAPI,
+  type ExtensionCommandContext,
   type ExtensionContext,
+  type ExtensionUIContext,
+  type KeybindingsManager,
   type MessageStartEvent,
+  type RegisteredCommand,
+  type SessionEntry,
+  type Theme,
   type TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import fileCheckpoints, { type FileCheckpoint } from "../profile/extensions/file-checkpoints.ts";
+import { compile, num, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import type { Component, TUI } from "@earendil-works/pi-tui";
+import fileCheckpoints from "../profile/extensions/file-checkpoints.ts";
+import { isString, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+  loadFixtureExtension,
+  makeExtensionCommandContext,
+  makeExtensionContext,
+  makeExtensionUIContext,
+  makeReadonlySessionManager,
+  makeReplacedSessionContext,
+  makeTui,
+  plainTheme,
+  testKeybindings,
+  type LoadedHandler,
+} from "./helpers/host-fixtures.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 
 const execFileAsync = promisify(execFile);
 
-type TurnStartHandler = (event: TurnStartEvent, ctx: ExtensionContext) => Promise<void> | void;
-type MessageStartHandler = (
-  event: MessageStartEvent,
-  ctx: ExtensionContext,
-) => Promise<void> | void;
-type EventHandler = (event: RuntimeValue, ctx: ExtensionContext) => Promise<void> | void;
-type Command = { handler: (args: string, ctx: RuntimeValue) => Promise<void> | void };
+const SESSION_ID = "01a02000-0000-7000-8000-000000000000";
 
 type Notice = { message: string; level: string };
 
 type Harness = {
-  messageStart: MessageStartHandler;
-  sessionStart: EventHandler;
-  turnStart: TurnStartHandler;
+  messageStart: LoadedHandler;
+  sessionStart: LoadedHandler;
+  turnStart: LoadedHandler;
   entries: Array<{ customType: string; data: RuntimeValue }>;
-  branch: RuntimeValue[];
-  commands: Map<string, Command>;
+  branch: SessionEntry[];
+  commands: Map<string, RegisteredCommand>;
   notices: Notice[];
   ctx: ExtensionContext;
 };
 
-function createHarness(cwd: string, initialBranch: readonly RuntimeValue[] = []): Harness {
+const checkpointSchema = obj(
+  {
+    version: num(),
+    timestamp: str(),
+    turnIndex: num(),
+    label: str(),
+    worktreeTree: str(),
+    indexTree: opt(str()),
+    indexBlob: opt(str()),
+    head: opt(str()),
+    commit: opt(str()),
+    ref: opt(str()),
+  },
+  { open: true },
+);
+
+const checkpointValidator = compile(checkpointSchema);
+
+const restoreRecordValidator = compile(obj({ safetyCommit: opt(str()) }, { open: true }));
+
+function checkpointData(
+  entry: { data: RuntimeValue } | undefined,
+): Static<typeof checkpointSchema> {
+  return assertValid(checkpointValidator, entry?.data, "checkpoint entry data");
+}
+
+function noticeUi(notices: Notice[]): ExtensionUIContext {
+  return makeExtensionUIContext({
+    notify: (message, level = "info") => {
+      notices.push({ message, level });
+    },
+  });
+}
+
+function harnessSessionManager(
+  branch: SessionEntry[],
+  overrides: Partial<ExtensionContext["sessionManager"]> = {},
+): ExtensionContext["sessionManager"] {
+  return makeReadonlySessionManager({
+    getSessionId: () => SESSION_ID,
+    getBranch: () => branch,
+    getEntries: () => branch,
+    ...overrides,
+  });
+}
+
+async function createHarness(
+  cwd: string,
+  initialBranch: readonly SessionEntry[] = [],
+): Promise<Harness> {
   const entries: Array<{ customType: string; data: RuntimeValue }> = [];
   const branch = [...initialBranch];
-  const commands = new Map<string, Command>();
   const notices: Notice[] = [];
-  const handlers = new Map<string, EventHandler>();
-
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: EventHandler) => handlers.set(event, handler),
-    registerCommand: (name: string, command: Command) => commands.set(name, command),
-    appendEntry: (customType: string, data: RuntimeValue) => {
+  const fixture = await loadFixtureExtension(fileCheckpoints, {
+    appendEntry: (customType, data) => {
       entries.push({ customType, data });
       branch.push({
         type: "custom",
         id: `custom-${branch.length}`,
+        parentId: null,
         timestamp: new Date().toISOString(),
         customType,
         data,
       });
     },
   });
-  fileCheckpoints(pi);
-
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  const ctx = makeExtensionContext({
     cwd,
     hasUI: true,
     mode: "tui",
-    ui: {
-      notify: (message: string, level: string) => notices.push({ message, level }),
-    },
-    sessionManager: {
-      getSessionId: () => "01a02000-0000-7000-8000-000000000000",
-      getBranch: () => branch,
-      getEntries: () => branch,
-    },
+    ui: noticeUi(notices),
+    sessionManager: harnessSessionManager(branch),
   });
-
-  const messageStart = handlers.get("message_start");
-  assert.ok(messageStart, "the extension registers a message_start handler");
-  const sessionStart = handlers.get("session_start");
-  assert.ok(sessionStart, "the extension registers a session_start handler");
-  const turnStart = handlers.get("turn_start");
-  assert.ok(turnStart, "the extension registers a turn_start handler");
   return {
-    messageStart: reinterpretHostValue<MessageStartHandler>(messageStart),
-    sessionStart,
-    turnStart: reinterpretHostValue<TurnStartHandler>(turnStart),
+    messageStart: fixture.handler("message_start"),
+    sessionStart: fixture.handler("session_start"),
+    turnStart: fixture.handler("turn_start"),
     entries,
     branch,
-    commands,
+    commands: fixture.extension.commands,
     notices,
     ctx,
   };
@@ -110,23 +151,18 @@ async function startUserMessage(
   prompt: string,
   timestamp = Date.now(),
 ): Promise<void> {
-  await harness.messageStart(
-    reinterpretHostValue<MessageStartEvent>({
-      type: "message_start",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: prompt }],
-        timestamp,
-      },
-    }),
-    harness.ctx,
-  );
+  const event: MessageStartEvent = {
+    type: "message_start",
+    message: { role: "user", content: [{ type: "text", text: prompt }], timestamp },
+  };
+  await harness.messageStart(event, harness.ctx);
 }
 
 function persistUserEntry(harness: Harness, prompt: string): void {
   harness.branch.push({
     type: "message",
     id: `user-${harness.branch.length}`,
+    parentId: null,
     timestamp: new Date().toISOString(),
     message: { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() },
   });
@@ -135,39 +171,41 @@ function persistUserEntry(harness: Harness, prompt: string): void {
 function commandContext(
   harness: Harness,
   select: (title: string, choices: string[]) => Promise<string | undefined>,
-): RuntimeValue {
-  return reinterpretHostValue({
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
     cwd: harness.ctx.cwd,
     hasUI: true,
     mode: "print",
     isIdle: () => true,
-    waitForIdle: async () => {},
-    navigateTree: async () => ({ cancelled: false }),
-    sessionManager: {
-      getSessionId: () => "01a02000-0000-7000-8000-000000000000",
-      getBranch: () => harness.branch,
-    },
-    ui: {
+    waitForIdle: () => Promise.resolve(),
+    navigateTree: () => Promise.resolve({ cancelled: false }),
+    sessionManager: harnessSessionManager(harness.branch),
+    ui: makeExtensionUIContext({
       select,
-      confirm: async () => true,
-      notify: (message: string, level: string) => harness.notices.push({ message, level }),
-    },
+      confirm: () => Promise.resolve(true),
+      notify: (message, level = "info") => {
+        harness.notices.push({ message, level });
+      },
+    }),
   });
 }
 
 function restoreForkSelector(): void {
-  const prototype = reinterpretHostValue<{ __chocoPiCheckpointPickerApplied?: boolean }>(
-    InteractiveMode.prototype,
-  );
-  prototype.__chocoPiCheckpointPickerApplied = undefined;
+  Reflect.set(InteractiveMode.prototype, "__chocoPiCheckpointPickerApplied", undefined);
+}
+
+function firstUserText(event: MessageStartEvent): string | undefined {
+  const { message } = event;
+  if (message.role !== "user" || isString(message.content)) return undefined;
+  const [part] = message.content;
+  return part?.type === "text" ? part.text : undefined;
 }
 
 test("Pi exposes each new user entry after the owning turn_start event", () => {
-  const userMessage = (text: string): MessageStartEvent =>
-    reinterpretHostValue<MessageStartEvent>({
-      type: "message_start",
-      message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
-    });
+  const userMessage = (text: string): MessageStartEvent => ({
+    type: "message_start",
+    message: { role: "user", content: [{ type: "text", text }], timestamp: 1 },
+  });
   const events: Array<MessageStartEvent | TurnStartEvent> = [
     { type: "turn_start", turnIndex: 0, timestamp: 1 },
     userMessage("one"),
@@ -178,9 +216,7 @@ test("Pi exposes each new user entry after the owning turn_start event", () => {
 
   assert.deepEqual(
     events.map((event) =>
-      event.type === "message_start"
-        ? `user:${reinterpretHostValue<{ content: Array<{ text: string }> }>(event.message).content[0]?.text}`
-        : `turn:${event.turnIndex}`,
+      event.type === "message_start" ? `user:${firstUserText(event)}` : `turn:${event.turnIndex}`,
     ),
     ["turn:0", "user:one", "turn:1", "turn:2", "user:steering"],
   );
@@ -193,14 +229,13 @@ test("a turn in a Git working tree records a checkpoint without warning", async 
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "hello\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   await beginUserTurn(harness, "save my files");
 
   assert.deepEqual(harness.notices, []);
   assert.equal(harness.entries.length, 1);
   assert.equal(harness.entries[0]?.customType, "choco-pi:file-checkpoint");
-  // SAFETY: The extension writes this entry, so its recorded shape is known here.
-  const checkpoint = harness.entries[0]?.data as FileCheckpoint;
+  const checkpoint = checkpointData(harness.entries[0]);
   assert.equal(checkpoint.version, 2);
   assert.ok(checkpoint.commit);
   assert.ok(checkpoint.indexBlob);
@@ -222,7 +257,7 @@ test("one checkpoint is recorded per user prompt across multi-turn agent loops",
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "before one\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   await beginUserTurn(harness, "first request", 1);
   persistUserEntry(harness, "first request");
   await writeFile(path.join(root, "note.txt"), "changed by a tool\n");
@@ -238,11 +273,11 @@ test("one checkpoint is recorded per user prompt across multi-turn agent loops",
   );
   assert.equal(checkpoints.length, 3);
   assert.deepEqual(
-    checkpoints.map((entry) => reinterpretHostValue<FileCheckpoint>(entry.data).label),
+    checkpoints.map((entry) => checkpointData(entry).label),
     ["first request", "steering request", "second request"],
   );
   assert.deepEqual(
-    checkpoints.map((entry) => reinterpretHostValue<FileCheckpoint>(entry.data).turnIndex),
+    checkpoints.map((entry) => checkpointData(entry).turnIndex),
     [0, 1, 0],
   );
 });
@@ -254,10 +289,10 @@ test("an unchanged snapshot is reused without appending another checkpoint entry
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "unchanged\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   await beginUserTurn(harness, "first request", 1);
   persistUserEntry(harness, "first request");
-  const first = reinterpretHostValue<FileCheckpoint>(harness.entries[0]?.data);
+  const first = checkpointData(harness.entries[0]);
   const firstCommit = first.commit;
   const firstRef = first.ref;
   assert.ok(firstCommit);
@@ -281,11 +316,11 @@ test("reload adopts the last persisted checkpoint as the deduplication baseline"
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "unchanged across reload\n");
 
-  const firstHost = createHarness(root);
+  const firstHost = await createHarness(root);
   await beginUserTurn(firstHost, "before reload", 1);
   persistUserEntry(firstHost, "before reload");
 
-  const reloaded = createHarness(root, firstHost.branch);
+  const reloaded = await createHarness(root, firstHost.branch);
   await reloaded.sessionStart({ type: "session_start" }, reloaded.ctx);
   await beginUserTurn(reloaded, "after reload", 2);
 
@@ -299,13 +334,13 @@ test("opening the picker still captures live files without a pending user prompt
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "picker state\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   persistUserEntry(harness, "pick a turn");
   const rewind = harness.commands.get("rewind");
   assert.ok(rewind);
   await rewind.handler(
     "",
-    commandContext(harness, async () => undefined),
+    commandContext(harness, () => Promise.resolve(undefined)),
   );
 
   const ref = "refs/choco-pi/checkpoints/01a02000-0000-7000-8000-000000000000";
@@ -331,7 +366,7 @@ test("rollback still records and uses a safety snapshot when Git state is reused
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "rollback target\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   await beginUserTurn(harness, "rollback target", 1);
   persistUserEntry(harness, "rollback target");
   await writeFile(path.join(root, "note.txt"), "live safety state\n");
@@ -340,8 +375,12 @@ test("rollback still records and uses a safety snapshot when Git state is reused
   assert.ok(checkpoint);
   await checkpoint.handler(
     "",
-    commandContext(harness, async (title, choices) =>
-      title === "Checkpoints" ? choices.find((choice) => choice.startsWith("Turn 1")) : "Rollback",
+    commandContext(harness, (title, choices) =>
+      Promise.resolve(
+        title === "Checkpoints"
+          ? choices.find((choice) => choice.startsWith("Turn 1"))
+          : "Rollback",
+      ),
     ),
   );
 
@@ -351,7 +390,7 @@ test("rollback still records and uses a safety snapshot when Git state is reused
   );
   assert.ok(restore, "rollback appends its restore record even when the safety capture is reused");
   assert.ok(
-    reinterpretHostValue<{ safetyCommit?: string }>(restore.data).safetyCommit,
+    assertValid(restoreRecordValidator, restore.data, "restore record").safetyCommit,
     "the restore record keeps the reusable safety snapshot reachable",
   );
 });
@@ -363,44 +402,38 @@ test("fork reports through the replacement context because the old one is stale"
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "fork target\n");
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   persistUserEntry(harness, "fork target");
   const freshNotices: Notice[] = [];
   let stale = false;
   const staleNotices: Notice[] = [];
-  const ui = {
-    select: async (title: string, choices: string[]) =>
-      title === "Checkpoints" ? choices.find((choice) => choice.startsWith("Turn 1")) : "Fork",
-    confirm: async () => true,
-    notify: (message: string, level: string) => staleNotices.push({ message, level }),
-  };
-  const ctx = reinterpretHostValue<RuntimeValue>({
+  const ui = makeExtensionUIContext({
+    select: (title, choices) =>
+      Promise.resolve(
+        title === "Checkpoints" ? choices.find((choice) => choice.startsWith("Turn 1")) : "Fork",
+      ),
+    confirm: () => Promise.resolve(true),
+    notify: (message, level = "info") => {
+      staleNotices.push({ message, level });
+    },
+  });
+  const ctx = makeExtensionCommandContext({
     cwd: root,
     hasUI: true,
     mode: "rpc",
     isIdle: () => true,
-    waitForIdle: async () => {},
-    get ui() {
+    waitForIdle: () => Promise.resolve(),
+    sessionManager: harnessSessionManager(harness.branch),
+    fork: async (_entryId, options) => {
+      stale = true;
+      await options?.withSession?.(makeReplacedSessionContext({ ui: noticeUi(freshNotices) }));
+      return { cancelled: false };
+    },
+  });
+  Object.defineProperty(ctx, "ui", {
+    get: () => {
       if (stale) throw new Error("This extension ctx is stale after session replacement");
       return ui;
-    },
-    sessionManager: {
-      getSessionId: () => "01a02000-0000-7000-8000-000000000000",
-      getBranch: () => harness.branch,
-    },
-    fork: async (
-      _entryId: string,
-      options: { withSession?: (fresh: RuntimeValue) => Promise<void> },
-    ) => {
-      stale = true;
-      await options.withSession?.(
-        reinterpretHostValue<RuntimeValue>({
-          ui: {
-            notify: (message: string, level: string) => freshNotices.push({ message, level }),
-          },
-        }),
-      );
-      return { cancelled: false };
     },
   });
 
@@ -423,40 +456,25 @@ function recorder(): Recorder {
 function forkContext(
   harness: Harness,
   mode: "tui" | "rpc",
-  ui: Record<string, RuntimeValue>,
+  ui: Partial<ExtensionUIContext>,
   record: Recorder,
-): RuntimeValue {
-  return reinterpretHostValue<RuntimeValue>({
+): ExtensionCommandContext {
+  return makeExtensionCommandContext({
     cwd: harness.ctx.cwd,
     hasUI: true,
     mode,
     isIdle: () => true,
-    waitForIdle: async () => {},
-    ui: {
-      notify: (message: string, level: string) => harness.notices.push({ message, level }),
-      ...ui,
-    },
-    sessionManager: {
-      getSessionId: () => "01a02000-0000-7000-8000-000000000000",
-      getBranch: () => harness.branch,
-      getLeafId: () => "leaf-entry",
-    },
-    navigateTree: async (targetId: string) => {
+    waitForIdle: () => Promise.resolve(),
+    ui: { ...noticeUi(harness.notices), ...ui },
+    sessionManager: harnessSessionManager(harness.branch, { getLeafId: () => "leaf-entry" }),
+    navigateTree: (targetId) => {
       record.navigations.push(targetId);
-      return { cancelled: false };
+      return Promise.resolve({ cancelled: false });
     },
-    fork: async (
-      entryId: string,
-      options: { position?: string; withSession?: (fresh: RuntimeValue) => Promise<void> },
-    ) => {
-      record.forks.push({ entryId, position: options.position });
-      await options.withSession?.(
-        reinterpretHostValue<RuntimeValue>({
-          ui: {
-            notify: (message: string, level: string) =>
-              record.freshNotices.push({ message, level }),
-          },
-        }),
+    fork: async (entryId, options) => {
+      record.forks.push({ entryId, position: options?.position });
+      await options?.withSession?.(
+        makeReplacedSessionContext({ ui: noticeUi(record.freshNotices) }),
       );
       return { cancelled: false };
     },
@@ -469,7 +487,7 @@ async function gitHarness(t: TestContext, prefix: string): Promise<Harness> {
   t.after(restoreForkSelector);
   await execFileAsync("git", ["init", "-q", "-b", "main", "."], { cwd: root });
   await writeFile(path.join(root, "note.txt"), "state\n");
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   persistUserEntry(harness, "earlier prompt");
   return harness;
 }
@@ -477,10 +495,7 @@ async function gitHarness(t: TestContext, prefix: string): Promise<Harness> {
 async function startSession(harness: Harness, mode: "tui" | "rpc"): Promise<void> {
   await harness.sessionStart(
     { type: "session_start", reason: "startup" },
-    reinterpretHostValue<ExtensionContext>({
-      ...reinterpretHostValue<Record<string, RuntimeValue>>(harness.ctx),
-      mode,
-    }),
+    { ...harness.ctx, mode },
   );
 }
 
@@ -488,7 +503,7 @@ async function runCommand(
   harness: Harness,
   name: string,
   args: string,
-  ctx: RuntimeValue,
+  ctx: ExtensionCommandContext,
 ): Promise<void> {
   const command = harness.commands.get(name);
   assert.ok(command, "the extension registers /" + name);
@@ -503,13 +518,13 @@ test("/checkpoint offers the fork-only current state without an action dialog", 
     harness,
     "rpc",
     {
-      select: async (title: string, choices: string[]) => {
+      select: (title: string, choices: string[]) => {
         titles.push(title);
         assert.deepEqual(choices, [
           "Current state · fork only",
           "Turn 1 · earlier prompt (no checkpoint)",
         ]);
-        return choices[0];
+        return Promise.resolve(choices[0]);
       },
     },
     record,
@@ -544,10 +559,10 @@ test("RPC /fork forks before the chosen turn without an action dialog", async (t
     harness,
     "rpc",
     {
-      select: async (title: string, choices: string[]) => {
+      select: (title: string, choices: string[]) => {
         titles.push(title);
         assert.deepEqual(choices, ["Current state", "Turn 1 · earlier prompt"]);
-        return choices[1];
+        return Promise.resolve(choices[1]);
       },
     },
     record,
@@ -568,10 +583,10 @@ test("RPC /rewind hides the current state and rewinds without an action dialog",
     harness,
     "rpc",
     {
-      select: async (title: string, choices: string[]) => {
+      select: (title: string, choices: string[]) => {
         titles.push(title);
         assert.deepEqual(choices, ["Turn 1 · earlier prompt"]);
-        return choices[0];
+        return Promise.resolve(choices[0]);
       },
     },
     record,
@@ -584,7 +599,30 @@ test("RPC /rewind hides the current state and rewinds without an action dialog",
   assert.deepEqual(record.forks, []);
 });
 
-type PickerComponent = { render: (width: number) => string[]; handleInput: (data: string) => void };
+type CustomFactory<Result> = (
+  tui: TUI,
+  theme: Theme,
+  keybindings: KeybindingsManager,
+  done: (result: Result) => void,
+) => Component | Promise<Component>;
+
+async function drivePicker<Result>(
+  factory: CustomFactory<Result>,
+  keys: readonly string[],
+  screens: string[],
+): Promise<Result> {
+  let settled: { result: Result } | undefined;
+  const component = await factory(makeTui(), plainTheme(), testKeybindings(), (result) => {
+    settled = { result };
+  });
+  for (const key of keys) {
+    screens.push(component.render(100).join("\n"));
+    component.handleInput?.(key);
+  }
+  screens.push(component.render(100).join("\n"));
+  if (!settled) throw new Error("the picker closed without a result");
+  return settled.result;
+}
 
 async function driveTuiPicker(
   harness: Harness,
@@ -599,36 +637,11 @@ async function driveTuiPicker(
     harness,
     "tui",
     {
-      select: async (title: string) => {
+      select: (title) => {
         selects.push(title);
-        return undefined;
+        return Promise.resolve(undefined);
       },
-      custom: (
-        factory: (
-          tui: RuntimeValue,
-          theme: RuntimeValue,
-          keybindings: RuntimeValue,
-          done: (value: RuntimeValue) => void,
-        ) => PickerComponent,
-      ) =>
-        new Promise((resolve) => {
-          let settled = false;
-          const theme = {
-            fg: (_color: string, text: string) => text,
-            bold: (text: string) => text,
-            italic: (text: string) => text,
-          };
-          const component = factory({ requestRender: () => {} }, theme, {}, (value) => {
-            settled = true;
-            resolve(value);
-          });
-          for (const key of keys) {
-            screens.push(component.render(100).join("\n"));
-            component.handleInput(key);
-          }
-          screens.push(component.render(100).join("\n"));
-          if (!settled) resolve(undefined);
-        }),
+      custom: (factory) => drivePicker(factory, keys, screens),
     },
     record,
   );
@@ -685,7 +698,7 @@ test("a working tree without Git warns once and then stays quiet", async (t) => 
   t.after(() => rm(root, { recursive: true, force: true }));
   t.after(restoreForkSelector);
 
-  const harness = createHarness(root);
+  const harness = await createHarness(root);
   const event = { type: "turn_start" as const, turnIndex: 0, timestamp: Date.now() };
   await beginUserTurn(harness, "one", event.timestamp);
   await harness.turnStart({ ...event, turnIndex: 1 }, harness.ctx);

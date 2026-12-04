@@ -98,18 +98,24 @@ interface LargeOutputSpillWriteResult {
   storageScope: ArtifactStorageScope;
 }
 
-async function writeLargeOutputSpillFile(options: {
+interface LargeOutputSpillSource {
   data: unknown;
   persistentArtifactStore?: PersistentSessionArtifactStore;
   text: string;
-}): Promise<LargeOutputSpillWriteResult> {
-  const payload = hasRuntimeType(options.data, "string")
-    ? redactModelFacingText(options.data)
-    : hasRuntimeType(options.data, "number") || hasRuntimeType(options.data, "boolean")
-      ? String(options.data)
-      : options.data === undefined
-        ? redactModelFacingText(options.text)
-        : stringifyModelFacing(options.data);
+}
+
+function getLargeOutputSpillPayload(options: LargeOutputSpillSource): string {
+  if (hasRuntimeType(options.data, "string")) return redactModelFacingText(options.data);
+  if (hasRuntimeType(options.data, "number") || hasRuntimeType(options.data, "boolean"))
+    return String(options.data);
+  if (options.data === undefined) return redactModelFacingText(options.text);
+  return stringifyModelFacing(options.data);
+}
+
+async function writeLargeOutputSpillFile(
+  options: LargeOutputSpillSource,
+): Promise<LargeOutputSpillWriteResult> {
+  const payload = getLargeOutputSpillPayload(options);
   const isStructuredPayload =
     !hasRuntimeType(options.data, "string") &&
     !hasRuntimeType(options.data, "number") &&

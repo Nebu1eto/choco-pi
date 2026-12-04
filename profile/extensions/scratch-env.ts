@@ -6,7 +6,7 @@ export default function scratchEnvExtension(pi: ExtensionAPI): void {
     pi.registerTool(
       createBashToolDefinition(ctx.cwd, {
         spawnHook: ({ command, cwd, env }) => {
-          const sessionId = env["PI_SESSION_ID"];
+          const sessionId = env.PI_SESSION_ID;
           if (!sessionId) return { command, cwd, env };
           return { command, cwd, env: { ...env, ...scratchEnv(sessionId, env) } };
         },

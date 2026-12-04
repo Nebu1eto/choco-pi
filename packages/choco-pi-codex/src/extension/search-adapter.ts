@@ -27,7 +27,7 @@ import type {
   OpenAICodexWebRunResult,
 } from "../tools/web-run/backend.ts";
 import type { CodexToolProviderErrorKind } from "../adapter/codex-tool-provider.ts";
-import { conditionalProperties } from "@choco-pi/code-mode/runtime-values";
+import { conditionalProperties, isBoundaryArray } from "@choco-pi/code-mode/runtime-values";
 import { CODEX_TOOLS_ROOT_DIR } from "../tools/codex-binary.ts";
 
 export const CODEX_WEB_RUN_SEARCH_ADAPTER_ID = "codex.web_run";
@@ -38,7 +38,7 @@ const loadToolProvider = memoizedImport(() => import("../adapter/codex-tool-prov
 const loadWebRunBackend = memoizedImport(() => import("../tools/web-run/backend.ts"));
 
 function nativeWebRunEnabled(config: CodexConversionConfig): boolean {
-  return ((!config.voiceFeaturesOnly && config.tools.webRun) || config.tools.webRunOnly) === true;
+  return (!config.voiceFeaturesOnly && config.tools.webRun) || config.tools.webRunOnly;
 }
 
 function isCurrent(context: SearchAdapterContext): boolean {
@@ -70,20 +70,16 @@ function assertCurrent(context: SearchAdapterContext): void {
     });
 }
 
+const RECENCY_DAYS = {
+  day: 1,
+  week: 7,
+  month: 30,
+  year: 365,
+} satisfies Record<NonNullable<SearchRequest["recencyFilter"]>, number>;
+
 function recencyDays(request: SearchRequest): number | undefined {
   if (request.recencyDays !== undefined) return request.recencyDays;
-  switch (request.recencyFilter) {
-    case "day":
-      return 1;
-    case "week":
-      return 7;
-    case "month":
-      return 30;
-    case "year":
-      return 365;
-    default:
-      return undefined;
-  }
+  return request.recencyFilter === undefined ? undefined : RECENCY_DAYS[request.recencyFilter];
 }
 
 function actionFor(request: SearchRequest): "search" | "image" | "open" | "click" | "find" {
@@ -123,50 +119,70 @@ function directUrl(request: SearchRequest): string | undefined {
 function queryItem(query: string, request: SearchRequest): BoundaryRecord {
   const item: BoundaryRecord = { q: query };
   const recent = recencyDays(request);
-  if (recent !== undefined) item["recency"] = recent;
-  if (request.domainFilter) item["domains"] = [...request.domainFilter];
+  if (recent !== undefined) item.recency = recent;
+  if (request.domainFilter) item.domains = [...request.domainFilter];
   return item;
+}
+
+type WebRunAction = ReturnType<typeof actionFor>;
+
+function searchQueryParams(request: SearchRequest): BoundaryRecord {
+  const queries = request.queries ?? (request.query ? [request.query] : []);
+  return { search_query: queries.map((query) => queryItem(query, request)) };
+}
+
+function imageQueryParams(request: SearchRequest): BoundaryRecord {
+  const query = request.imageQuery ?? request.query;
+  return query ? { image_query: [queryItem(query, request)] } : {};
+}
+
+function referenceParams(
+  action: Exclude<WebRunAction, "search" | "image">,
+  request: SearchRequest,
+  context: SearchAdapterContext,
+): BoundaryRecord {
+  const refId = directUrl(request) ?? nativeReferenceId(context);
+  if (!refId)
+    throw new SearchError("stale-context", `${action} requires a live native reference`, {
+      family: "openai",
+      adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
+    });
+  if (action === "open") {
+    const operation: BoundaryRecord = { ref_id: refId };
+    if (request.lineno !== undefined) operation.lineno = request.lineno;
+    return { open: [operation] };
+  }
+  if (action === "click" && request.click) {
+    return { click: [{ ref_id: refId, id: request.click.id }] };
+  }
+  if (action === "find" && request.find) {
+    return { find: [{ ref_id: refId, pattern: request.find.pattern }] };
+  }
+  return {};
+}
+
+function actionParams(request: SearchRequest, context: SearchAdapterContext): BoundaryRecord {
+  const action = actionFor(request);
+  if (action === "search") return searchQueryParams(request);
+  if (action === "image") return imageQueryParams(request);
+  return referenceParams(action, request, context);
 }
 
 export function buildCodexWebRunParams(
   request: SearchRequest,
   context: SearchAdapterContext,
 ): BoundaryRecord {
-  const params: BoundaryRecord = {};
-  const action = actionFor(request);
-  if (action === "search") {
-    const queries = request.queries ?? (request.query ? [request.query] : []);
-    params["search_query"] = queries.map((query) => queryItem(query, request));
-  } else if (action === "image") {
-    const query = request.imageQuery ?? request.query;
-    if (query) params["image_query"] = [queryItem(query, request)];
-  } else {
-    const refId = directUrl(request) ?? nativeReferenceId(context);
-    if (!refId)
-      throw new SearchError("stale-context", `${action} requires a live native reference`, {
-        family: "openai",
-        adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
-      });
-    if (action === "open") {
-      const operation: BoundaryRecord = { ref_id: refId };
-      if (request.lineno !== undefined) operation["lineno"] = request.lineno;
-      params["open"] = [operation];
-    } else if (action === "click" && request.click) {
-      params["click"] = [{ ref_id: refId, id: request.click.id }];
-    } else if (action === "find" && request.find) {
-      params["find"] = [{ ref_id: refId, pattern: request.find.pattern }];
-    }
-  }
-  if (request.responseLength) params["response_length"] = request.responseLength;
+  const params = actionParams(request, context);
+  if (request.responseLength) params.response_length = request.responseLength;
   if (request.searchContextSize)
-    params["settings"] = { search_context_size: request.searchContextSize };
+    params.settings = { search_context_size: request.searchContextSize };
   return params;
 }
 
 function jsonValue(value: BoundaryValue): JsonValue | undefined {
   if (value === null || isBooleanValue(value) || isNumberValue(value) || isStringValue(value))
     return value;
-  if (Array.isArray(value)) {
+  if (isBoundaryArray(value)) {
     const items: JsonValue[] = [];
     for (const item of value) {
       const normalized = jsonValue(item);
@@ -197,17 +213,17 @@ function httpUrl(value: BoundaryValue): string | undefined {
 
 function normalizedResult(value: BoundaryValue): SearchResult | undefined {
   if (!isObjectValue(value)) return undefined;
-  const title = value["title"];
-  const snippet = value["snippet"];
-  const url = httpUrl(value["url"]);
+  const title = value.title;
+  const snippet = value.snippet;
+  const url = httpUrl(value.url);
   if (!url || !isStringValue(title) || !isStringValue(snippet)) return undefined;
   return { title, url, snippet };
 }
 
 function collectResults(value: BoundaryValue, results: SearchResult[]): void {
   if (!isObjectValue(value)) return;
-  const searchResults = value["search_results"];
-  if (!Array.isArray(searchResults)) return;
+  const searchResults = value.search_results;
+  if (!isBoundaryArray(searchResults)) return;
   for (const item of searchResults) {
     const result = normalizedResult(item);
     if (result) results.push(result);
@@ -215,12 +231,12 @@ function collectResults(value: BoundaryValue, results: SearchResult[]): void {
 }
 
 function collectNativeReferenceIds(value: BoundaryValue, ids: Set<string>): void {
-  if (Array.isArray(value)) {
+  if (isBoundaryArray(value)) {
     for (const item of value) collectNativeReferenceIds(item, ids);
     return;
   }
   if (!isObjectValue(value)) return;
-  const refId = value["ref_id"];
+  const refId = value.ref_id;
   if (isStringValue(refId) && refId.trim()) ids.add(refId);
   for (const item of Object.values(value)) collectNativeReferenceIds(item, ids);
 }
@@ -250,9 +266,7 @@ function providerErrorKind(kind: CodexToolProviderErrorKind): "auth" | "config" 
   return kind === "config" || kind === "unsupported" ? "config" : "auth";
 }
 
-function transportErrorKind(
-  kind: CodexWebRunTransportErrorKind,
-):
+type SearchTransportErrorKind =
   | "auth"
   | "cancelled"
   | "config"
@@ -261,28 +275,28 @@ function transportErrorKind(
   | "network"
   | "quota"
   | "stale-context"
-  | "transient" {
-  switch (kind) {
-    case "auth":
-      return "auth";
-    case "cancelled":
-      return "cancelled";
-    case "config":
-    case "missing_binary":
-      return "config";
-    case "request":
-      return "invalid-request";
-    case "network":
-      return "network";
-    case "quota":
-      return "quota";
-    case "stale_session":
-      return "stale-context";
-    case "protocol":
-      return "invalid-response";
-    case "transport":
-      return "transient";
-  }
+  | "transient";
+
+const SEARCH_TRANSPORT_ERROR_KINDS = {
+  auth: "auth",
+  cancelled: "cancelled",
+  config: "config",
+  missing_binary: "config",
+  request: "invalid-request",
+  network: "network",
+  quota: "quota",
+  stale_session: "stale-context",
+  protocol: "invalid-response",
+  transport: "transient",
+} satisfies Record<CodexWebRunTransportErrorKind, SearchTransportErrorKind>;
+
+function transportErrorKind(kind: CodexWebRunTransportErrorKind): SearchTransportErrorKind {
+  return SEARCH_TRANSPORT_ERROR_KINDS[kind];
+}
+
+function configuredWebRunBinary(): string | undefined {
+  const configured = process.env.PI_CODEX_WEB_RUN_BIN?.trim();
+  return configured === "" ? undefined : configured;
 }
 
 function searchError(
@@ -297,7 +311,7 @@ function searchError(
     | "stale-context"
     | "transient",
   error: Error,
-  status?: number | undefined,
+  status?: number,
 ): SearchError {
   return new SearchError(kind, error.message, {
     family: "openai",
@@ -306,6 +320,167 @@ function searchError(
     ...conditionalProperties(kind === "quota", { retryable: status === 429 }),
     cause: error,
   });
+}
+
+type SearchAvailability = Awaited<ReturnType<SearchAdapter["availability"]>>;
+type ToolProviderModule = typeof import("../adapter/codex-tool-provider.ts");
+type HostModelRegistry = NonNullable<SearchAdapterContext["context"]>["modelRegistry"];
+
+function webRunAvailability(
+  status: Exclude<SearchAvailability["status"], "available">,
+  reason: string,
+): SearchAvailability {
+  return {
+    status,
+    reason,
+    transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
+    billing: "subscription",
+  };
+}
+
+function webRunBinaryPath(
+  getBundledToolBinaryPath: (typeof import("@choco-pi/code-mode/tools/native/binary"))["getBundledToolBinaryPath"],
+  customRustBinariesDir: CodexConversionConfig["tools"]["customRustBinariesDir"],
+) {
+  return (
+    configuredWebRunBinary() ??
+    getBundledToolBinaryPath("web_run", {}, customRustBinariesDir, CODEX_TOOLS_ROOT_DIR)
+  );
+}
+
+function credentialAvailability(
+  providerModule: ToolProviderModule,
+  error: Error,
+): SearchAvailability | undefined {
+  if (!(error instanceof providerModule.CodexToolProviderError)) return undefined;
+  if (error.kind === "auth") throw searchError("auth", error);
+  return webRunAvailability(
+    error.kind === "config" ? "error" : "unavailable",
+    error.kind === "missing_credentials"
+      ? "Native OpenAI search credentials are not configured: it needs an openai-codex (legacy) login; /login openai (Sign in with ChatGPT) cannot serve the /alpha/search route"
+      : error.message,
+  );
+}
+
+async function codexWebRunAvailability(
+  getConfig: () => CodexConversionConfig,
+  context: SearchAdapterContext,
+): Promise<SearchAvailability> {
+  const config = structuredClone(getConfig());
+  const modelRegistry = context.context?.modelRegistry;
+  const customRustBinariesDir = config.tools.customRustBinariesDir;
+  assertCurrent(context);
+  if (context.targetModel !== undefined || context.targetAuthProvider === "openai") {
+    return webRunAvailability(
+      "disabled",
+      "Native Codex web_run does not accept an explicit model or OpenAI API target",
+    );
+  }
+  if (!nativeWebRunEnabled(config))
+    return webRunAvailability(
+      "disabled",
+      "Native OpenAI web search is disabled by Codex tool configuration",
+    );
+  if (!modelRegistry)
+    return webRunAvailability(
+      "unavailable",
+      "Native OpenAI web search requires a bound host context",
+    );
+  const [{ getBundledToolBinaryPath }, providerModule] = await Promise.all([
+    loadNativeBinary(),
+    loadToolProvider(),
+  ]);
+  assertCurrent(context);
+  if (!webRunBinaryPath(getBundledToolBinaryPath, customRustBinariesDir))
+    return webRunAvailability(
+      "unavailable",
+      `web_run binary is not bundled for ${process.platform}-${process.arch}`,
+    );
+  try {
+    await providerModule.resolveOpenAICodexToolProvider(modelRegistry);
+    assertCurrent(context);
+  } catch (error) {
+    assertCurrent(context);
+    const unavailable =
+      error instanceof Error ? credentialAvailability(providerModule, error) : undefined;
+    if (unavailable) return unavailable;
+    throw error;
+  }
+  return {
+    status: "available",
+    transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
+    billing: "subscription",
+  };
+}
+
+async function resolveWebRunProvider(
+  providerModule: ToolProviderModule,
+  modelRegistry: HostModelRegistry,
+  context: SearchAdapterContext,
+) {
+  try {
+    const provider = await providerModule.resolveOpenAICodexToolProvider(modelRegistry);
+    assertCurrent(context);
+    return provider;
+  } catch (error) {
+    assertCurrent(context);
+    if (error instanceof providerModule.CodexToolProviderError)
+      throw searchError(providerErrorKind(error.kind), error);
+    throw error;
+  }
+}
+
+async function executeCodexWebRunSearch(
+  getConfig: () => CodexConversionConfig,
+  request: SearchRequest,
+  context: SearchAdapterContext,
+): Promise<SearchAdapterResponse> {
+  const config = structuredClone(getConfig());
+  const modelRegistry = context.context?.modelRegistry;
+  const customRustBinariesDir = config.tools.customRustBinariesDir;
+  const model = config.openai.webSearchModel;
+  const ownerSession = context.session;
+  const ownerGeneration = context.generation;
+  const ownerSignal = context.signal;
+  const sessionId = ownerSession.id;
+  assertCurrent(context);
+  if (!nativeWebRunEnabled(config))
+    throw new SearchError("config", "Native OpenAI web search is disabled", {
+      family: "openai",
+      adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
+    });
+  if (!modelRegistry)
+    throw new SearchError("stale-context", "Native OpenAI search lost its host context", {
+      family: "openai",
+      adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
+    });
+  const params = buildCodexWebRunParams(request, context);
+  const [
+    { getBundledToolBinaryPath },
+    providerModule,
+    { CodexWebRunTransportError, executeOpenAICodexWebRun },
+  ] = await Promise.all([loadNativeBinary(), loadToolProvider(), loadWebRunBackend()]);
+  assertCurrent(context);
+  const binaryPath = webRunBinaryPath(getBundledToolBinaryPath, customRustBinariesDir);
+  const provider = await resolveWebRunProvider(providerModule, modelRegistry, context);
+  try {
+    const output = await executeOpenAICodexWebRun({
+      binaryPath,
+      params,
+      provider,
+      sessionId,
+      model,
+      signal: ownerSignal,
+      isSessionCurrent: () => isOwnerCurrent(ownerSession, ownerGeneration, ownerSignal),
+    });
+    assertCurrent(context);
+    return normalizeCodexWebRunResponse(output);
+  } catch (error) {
+    assertCurrent(context);
+    if (error instanceof CodexWebRunTransportError)
+      throw searchError(transportErrorKind(error.kind), error, error.status);
+    throw error;
+  }
 }
 
 export function createCodexWebRunSearchAdapter(
@@ -329,134 +504,8 @@ export function createCodexWebRunSearchAdapter(
         searchContextSize: true,
       },
     },
-    async availability(context) {
-      const config = structuredClone(getConfig());
-      const hostContext = context.context;
-      const modelRegistry = hostContext?.modelRegistry;
-      const customRustBinariesDir = config.tools.customRustBinariesDir;
-      assertCurrent(context);
-      if (context.targetModel !== undefined || context.targetAuthProvider === "openai") {
-        return {
-          status: "disabled",
-          reason: "Native Codex web_run does not accept an explicit model or OpenAI API target",
-          transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-          billing: "subscription",
-        };
-      }
-      if (!nativeWebRunEnabled(config))
-        return {
-          status: "disabled",
-          reason: "Native OpenAI web search is disabled by Codex tool configuration",
-          transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-          billing: "subscription",
-        };
-      if (!modelRegistry)
-        return {
-          status: "unavailable",
-          reason: "Native OpenAI web search requires a bound host context",
-          transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-          billing: "subscription",
-        };
-      const [{ getBundledToolBinaryPath }, providerModule] = await Promise.all([
-        loadNativeBinary(),
-        loadToolProvider(),
-      ]);
-      assertCurrent(context);
-      const binaryPath =
-        process.env["PI_CODEX_WEB_RUN_BIN"]?.trim() ||
-        getBundledToolBinaryPath("web_run", {}, customRustBinariesDir, CODEX_TOOLS_ROOT_DIR);
-      if (!binaryPath)
-        return {
-          status: "unavailable",
-          reason: `web_run binary is not bundled for ${process.platform}-${process.arch}`,
-          transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-          billing: "subscription",
-        };
-      try {
-        await providerModule.resolveOpenAICodexToolProvider(modelRegistry);
-        assertCurrent(context);
-      } catch (error) {
-        assertCurrent(context);
-        if (error instanceof providerModule.CodexToolProviderError) {
-          if (error.kind === "auth") throw searchError("auth", error);
-          return {
-            status: error.kind === "config" ? "error" : "unavailable",
-            reason:
-              error.kind === "missing_credentials"
-                ? "Native OpenAI search credentials are not configured: it needs an openai-codex (legacy) login; /login openai (Sign in with ChatGPT) cannot serve the /alpha/search route"
-                : error.message,
-            transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-            billing: "subscription",
-          };
-        }
-        throw error;
-      }
-      return {
-        status: "available",
-        transport: CODEX_WEB_RUN_SEARCH_TRANSPORT,
-        billing: "subscription",
-      };
-    },
-    async execute(request, context) {
-      const config = structuredClone(getConfig());
-      const hostContext = context.context;
-      const modelRegistry = hostContext?.modelRegistry;
-      const customRustBinariesDir = config.tools.customRustBinariesDir;
-      const model = config.openai.webSearchModel;
-      const ownerSession = context.session;
-      const ownerGeneration = context.generation;
-      const ownerSignal = context.signal;
-      const sessionId = ownerSession.id;
-      assertCurrent(context);
-      if (!nativeWebRunEnabled(config))
-        throw new SearchError("config", "Native OpenAI web search is disabled", {
-          family: "openai",
-          adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
-        });
-      if (!modelRegistry)
-        throw new SearchError("stale-context", "Native OpenAI search lost its host context", {
-          family: "openai",
-          adapterId: CODEX_WEB_RUN_SEARCH_ADAPTER_ID,
-        });
-      const params = buildCodexWebRunParams(request, context);
-      const [
-        { getBundledToolBinaryPath },
-        providerModule,
-        { CodexWebRunTransportError, executeOpenAICodexWebRun },
-      ] = await Promise.all([loadNativeBinary(), loadToolProvider(), loadWebRunBackend()]);
-      assertCurrent(context);
-      const binaryPath =
-        process.env["PI_CODEX_WEB_RUN_BIN"]?.trim() ||
-        getBundledToolBinaryPath("web_run", {}, customRustBinariesDir, CODEX_TOOLS_ROOT_DIR);
-      let provider;
-      try {
-        provider = await providerModule.resolveOpenAICodexToolProvider(modelRegistry);
-        assertCurrent(context);
-      } catch (error) {
-        assertCurrent(context);
-        if (error instanceof providerModule.CodexToolProviderError)
-          throw searchError(providerErrorKind(error.kind), error);
-        throw error;
-      }
-      try {
-        const output = await executeOpenAICodexWebRun({
-          binaryPath,
-          params,
-          provider,
-          sessionId,
-          model,
-          signal: ownerSignal,
-          isSessionCurrent: () => isOwnerCurrent(ownerSession, ownerGeneration, ownerSignal),
-        });
-        assertCurrent(context);
-        return normalizeCodexWebRunResponse(output);
-      } catch (error) {
-        assertCurrent(context);
-        if (error instanceof CodexWebRunTransportError)
-          throw searchError(transportErrorKind(error.kind), error, error.status);
-        throw error;
-      }
-    },
+    availability: (context) => codexWebRunAvailability(getConfig, context),
+    execute: (request, context) => executeCodexWebRunSearch(getConfig, request, context),
   };
 }
 

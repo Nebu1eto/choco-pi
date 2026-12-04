@@ -19,17 +19,17 @@ import {
 } from "../profile/extensions/lib/fast-mode-state.ts";
 
 const owner = {};
+const KNOWN_BASE_URLS = new Map([
+  ["openai", "https://api.openai.com/v1"],
+  ["openai-codex", "https://chatgpt.com/backend-api/codex"],
+]);
+
 const model = (provider: string): Model<"openai-responses"> => ({
   id: "fixture",
   name: "fixture",
   provider,
   api: "openai-responses",
-  baseUrl:
-    provider === "openai"
-      ? "https://api.openai.com/v1"
-      : provider === "openai-codex"
-        ? "https://chatgpt.com/backend-api/codex"
-        : "https://example.invalid",
+  baseUrl: KNOWN_BASE_URLS.get(provider) ?? "https://example.invalid",
   reasoning: true,
   input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

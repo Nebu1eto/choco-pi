@@ -18,7 +18,7 @@ export function captureRequestBranch(
   dispatch: Pick<RequestBranch, "sessionId" | "index" | "summary">,
 ): RequestBranch {
   const transport = recorder.records.at(-1);
-  if (!transport || transport.kind !== "transport")
+  if (transport?.kind !== "transport")
     throw new Error("Branch capture must immediately follow actual transport capture");
   const entries = manager.getBranch();
   const checkpoint = entries.findLast((entry) => entry.type === "compaction");

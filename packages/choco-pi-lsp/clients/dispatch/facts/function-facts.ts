@@ -63,7 +63,7 @@ const NESTING_TYPES = new Set([
 const LOGICAL_OPERATORS = new Set(["&&", "||", "??"]);
 
 function namedChildren(node: TsNode): TsNode[] {
-  return (node.children ?? []).filter((c: TsNode) => c && c.isNamed && c.type !== "comment");
+  return (node.children ?? []).filter((c: TsNode) => c?.isNamed && c.type !== "comment");
 }
 
 function firstNamedChild(node: TsNode): TsNode | undefined {
@@ -94,37 +94,42 @@ function parameterName(param: TsNode): string {
   return param.type === "identifier" ? param.text : (firstNamedChild(param)?.text ?? "");
 }
 
+const METHOD_NAME_NODE_TYPES = new Set([
+  "property_identifier",
+  "private_property_identifier",
+  "computed_property_name",
+  "string",
+  "number",
+]);
+
+function methodDefinitionName(node: TsNode): string {
+  const kids = node.children ?? [];
+  const paramsIdx = kids.findIndex((c: TsNode) => c?.type === "formal_parameters");
+  for (let i = paramsIdx - 1; i >= 0; i -= 1) {
+    const t = kids[i]?.type;
+    if (t !== undefined && METHOD_NAME_NODE_TYPES.has(t)) return kids[i].text;
+  }
+  return "<anonymous>";
+}
+
+function assignedFunctionName(node: TsNode): string {
+  const parent = node.parent;
+  if (parent?.type === "variable_declarator") {
+    return firstChildOfType(parent, "identifier")?.text ?? "<anonymous>";
+  }
+  if (parent?.type === "pair") {
+    return (parent.children ?? [])[0]?.text ?? "<anonymous>";
+  }
+  return "<anonymous>";
+}
+
 function getFunctionName(node: TsNode): string {
   if (node.type === "function_declaration") {
     return firstChildOfType(node, "identifier")?.text ?? "<anonymous>";
   }
-  if (node.type === "method_definition") {
-    const kids = node.children ?? [];
-    const paramsIdx = kids.findIndex((c: TsNode) => c?.type === "formal_parameters");
-    for (let i = paramsIdx - 1; i >= 0; i -= 1) {
-      const t = kids[i]?.type;
-      if (
-        t === "property_identifier" ||
-        t === "private_property_identifier" ||
-        t === "computed_property_name" ||
-        t === "string" ||
-        t === "number"
-      ) {
-        return kids[i].text;
-      }
-    }
-    return "<anonymous>";
-  }
+  if (node.type === "method_definition") return methodDefinitionName(node);
   if (node.type === "arrow_function" || node.type === "function_expression") {
-    const parent = node.parent;
-    if (parent?.type === "variable_declarator") {
-      const id = firstChildOfType(parent, "identifier");
-      if (id) return id.text;
-    } else if (parent?.type === "pair") {
-      const key = (parent.children ?? [])[0];
-      if (key) return key.text;
-    }
-    return "<anonymous>";
+    return assignedFunctionName(node);
   }
   return "<unknown>";
 }
@@ -137,7 +142,7 @@ interface PassThroughResult {
 function isCallPassThrough(stmt: TsNode, paramNames: string[]): PassThroughResult {
   if (stmt.type !== "return_statement") return { pass: false };
   const expr = firstNamedChild(stmt);
-  if (!expr || expr.type !== "call_expression") return { pass: false };
+  if (expr?.type !== "call_expression") return { pass: false };
 
   const argsNode = firstChildOfType(expr, "arguments");
   const args = argsNode ? namedChildren(argsNode).map((a) => a.text) : [];
@@ -193,10 +198,10 @@ function collectMemberCallSites(body: TsNode): MemberCallSite[] {
   walk(body, (node) => {
     if (node.type !== "call_expression") return;
     const callee = (node.children ?? [])[0];
-    if (!callee || callee.type !== "member_expression") return;
+    if (callee?.type !== "member_expression") return;
     const object = (callee.children ?? [])[0];
     const property = (callee.children ?? []).find((c: TsNode) => c?.type === "property_identifier");
-    if (!object || object.type !== "identifier" || !property) return;
+    if (object?.type !== "identifier" || !property) return;
     sites.push({ receiver: object.text, method: property.text });
   });
   return sites;
@@ -210,7 +215,7 @@ function collectReceiverTypes(body: TsNode, params: TsNode[]): ReceiverTypes {
   const types: ReceiverTypes = {};
   for (const param of params) {
     const id = firstNamedChild(param);
-    if (!id || id.type !== "identifier") continue;
+    if (id?.type !== "identifier") continue;
     const typeAnnotation = (param.children ?? []).find(
       (c: TsNode) => c?.type === "type_annotation",
     );
@@ -266,7 +271,8 @@ export const functionFactProvider: FactProvider = {
     await extractFactsFromTree(
       ctx,
       store,
-      { "file.functionSummaries": [] },
+      "file.functionSummaries",
+      [],
       (root) => {
         const summaries: FunctionSummary[] = [];
         const containers: { name: string; startLine: number; endLine: number }[] = [];
@@ -332,7 +338,7 @@ export const functionFactProvider: FactProvider = {
           if (owner) summary.owner = owner;
         }
 
-        return { "file.functionSummaries": summaries };
+        return summaries;
       },
       "file.functionFactsCoverage",
     );

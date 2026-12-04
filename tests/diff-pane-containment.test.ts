@@ -16,6 +16,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import { createDockHost } from "../profile/extensions/diff/host/dock-host.ts";
 import { createOverlayHost } from "../profile/extensions/diff/host/overlay-host.ts";
 import type { HostCallbacks, PaneSurface } from "../profile/extensions/lib/changes/view/surface.ts";
@@ -119,8 +120,7 @@ function callbacksRecording() {
   const callbacks: HostCallbacks = {
     width: () => 40,
     resizeTo: () => {},
-    failed: (kind, error) =>
-      failures.push({ kind, message: error instanceof Error ? error.message : String(error) }),
+    failed: (kind, error) => failures.push({ kind, message: errorMessage(error) }),
   };
   return { callbacks, failures };
 }

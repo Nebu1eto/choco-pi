@@ -1,8 +1,21 @@
 import type { ProgramStatus } from "@earendil-works/pi-tui";
+import { compile, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { ProgramStatusHold, type ProgramStatusHoldOptions } from "./program-status-hold.ts";
-import { installMethodPatch } from "./ui/method-patch-registry.ts";
+import { callPredecessor, installMethodPatch } from "./ui/method-patch-registry.ts";
 
 const PROBE_WIDGET_KEY = "choco-pi-subagents:terminal-probe";
+
+const isProgramStatus = compile(
+  obj(
+    {
+      state: oneOf(["idle", "working", "blocked", "done", "error", "clear"]),
+      app: opt(str()),
+      kind: opt(oneOf(["permission", "question", "auth"])),
+      message: opt(str()),
+    },
+    { open: true },
+  ),
+).check;
 
 export interface StatusTerminal {
   setProgramStatus(status: ProgramStatus): void;
@@ -57,7 +70,9 @@ export function installProgramStatusBridge(
         hold.attach((status: ProgramStatus) => {
           predecessor.call(receiver, status);
         });
-        hold.report(args[0]);
+        const status = args[0];
+        if (isProgramStatus(status)) hold.report(status);
+        else callPredecessor(predecessor, receiver, args);
       },
     );
   } catch {

@@ -93,7 +93,7 @@ const STATIC_CODEX_GUIDELINES_BY_KEY = new Map([
 ]);
 
 function canonicalizeGuidelineLine(line: string): string {
-  const match = line.match(/^(\s*-\s+)(.*)$/);
+  const match = /^(\s*-\s+)(.*)$/.exec(line);
   if (!match) return line;
   const key = withoutCosmeticTerminalPeriod(match[2]!.trim());
   const canonical = STATIC_CODEX_GUIDELINES_BY_KEY.get(key);
@@ -120,17 +120,18 @@ function isCodeModeOwnedGuideline(guideline: string): boolean {
 
 type CodexPromptMode = "normal" | "code" | "notebook";
 
+function baseGuidelinesFor(mode: CodexPromptMode): string[] {
+  if (mode === "normal") return [...NORMAL_CODEX_GUIDELINES];
+  if (mode === "notebook") return [...NOTEBOOK_MODE_GUIDELINES];
+  return [];
+}
+
 function buildCodexGuidelines(
   mode: CodexPromptMode = "normal",
   piPackageRoot?: string,
   _selectedTools?: readonly string[],
 ): string[] {
-  let guidelines =
-    mode === "normal"
-      ? [...NORMAL_CODEX_GUIDELINES]
-      : mode === "notebook"
-        ? [...NOTEBOOK_MODE_GUIDELINES]
-        : [];
+  let guidelines = baseGuidelinesFor(mode);
   if (piPackageRoot) {
     guidelines.push(
       `When work depends on Pi APIs or runtime behavior not established in the current repository, consult the relevant README.md, docs/, or examples/ files under ${piPackageRoot} and follow their references before implementing`,
@@ -155,7 +156,7 @@ function injectShell(prompt: string, shell?: string): string {
   const zshGuidance =
     shellName === "zsh" || shellName === "zsh.exe" ? "; status is read-only, capture $? as rc" : "";
   const shellContext = `Current shell: ${shell}; follow its syntax, quoting, and variable rules${zshGuidance}`;
-  if (/\nCurrent shell:/.test(prompt)) {
+  if (prompt.includes("\nCurrent shell:")) {
     return prompt.replace(/^Current shell:.*$/m, shellContext);
   }
   return insertBeforeTrailingContext(prompt, shellContext);
@@ -171,7 +172,7 @@ function decodeXml(text: string): string {
 }
 
 export function extractPiPromptSkills(prompt: string): PromptSkill[] {
-  const skillsBlockMatch = prompt.match(/<available_skills>\n([\s\S]*?)\n<\/available_skills>/);
+  const skillsBlockMatch = /<available_skills>\n([\s\S]*?)\n<\/available_skills>/.exec(prompt);
   if (!skillsBlockMatch) {
     return [];
   }
@@ -187,10 +188,16 @@ export function extractPiPromptSkills(prompt: string): PromptSkill[] {
   }));
 }
 
+function isStructuredSkillList(
+  skills: readonly StructuredPromptSkill[] | undefined,
+): skills is readonly StructuredPromptSkill[] {
+  return Array.isArray(skills);
+}
+
 export function promptSkillsFromStructuredSkills(
   skills: readonly StructuredPromptSkill[] | undefined,
 ): PromptSkill[] {
-  if (!Array.isArray(skills)) {
+  if (!isStructuredSkillList(skills)) {
     return [];
   }
 
@@ -253,7 +260,11 @@ function buildSkillsSection(skills: PromptSkill[]): string {
 }
 
 function injectSkills(prompt: string, skills: PromptSkill[]): string {
-  if (skills.length === 0 || /\n## Skills\b/.test(prompt) || /<skills_instructions>/.test(prompt)) {
+  if (
+    skills.length === 0 ||
+    /\n## Skills\b/.test(prompt) ||
+    prompt.includes("<skills_instructions>")
+  ) {
     return prompt;
   }
   return insertBeforeTrailingContext(prompt, buildSkillsSection(skills));
@@ -264,18 +275,19 @@ function injectGuidelines(
   mode?: CodexPromptMode,
   selectedTools?: readonly string[],
 ): string {
-  const match = prompt.match(
-    /(^Guidelines:\n)([\s\S]*?)(\n\n(?=Pi documentation\b|# Project Context|# Skills|Current date:))/m,
-  );
-  if (!match || match.index === undefined) {
+  const match =
+    /(^Guidelines:\n)([\s\S]*?)(\n\n(?=Pi documentation\b|# Project Context|# Skills|Current date:))/m.exec(
+      prompt,
+    );
+  if (match?.index === undefined) {
     const guidelines = buildCodexGuidelines(mode, undefined, selectedTools);
     if (guidelines.length === 0) return prompt;
     const fallbackSection = `Guidelines:\n${guidelines.map((line) => `- ${line}`).join("\n")}`;
     return insertBeforeTrailingContext(prompt, fallbackSection);
   }
 
-  // SAFETY: The successful regex match contains all three required capture groups by construction.
-  const [, header, body, suffix] = match as RegExpMatchArray & { 1: string; 2: string; 3: string };
+  const [, header, body, suffix] = match;
+  if (header === undefined || body === undefined || suffix === undefined) return prompt;
   const bodyLines = body.split("\n");
   const canonicalBodyLines = bodyLines.map(canonicalizeGuidelineLine);
   const withoutRemoved = canonicalBodyLines.filter((line) => {
@@ -297,11 +309,11 @@ function injectGuidelines(
 
   const normalizedBody = keptBodyLines.join("\n").trimEnd();
   const replacement = `${header}${normalizedBody}${normalizedBody ? "\n" : ""}${additions.join("\n")}${suffix}`;
-  return `${prompt.slice(0, match.index)}${replacement}${prompt.slice(match.index + match[0]!.length)}`;
+  return `${prompt.slice(0, match.index)}${replacement}${prompt.slice(match.index + match[0].length)}`;
 }
 
 function extractPiPackageRoot(prompt: string): string | undefined {
-  const readmePath = prompt.match(/^- Main documentation: (.+[\\/]README\.md)$/m)?.[1]?.trim();
+  const readmePath = /^- Main documentation: (.+[\\/]README\.md)$/m.exec(prompt)?.[1]?.trim();
   return readmePath?.replace(/[\\/][^\\/]+$/, "");
 }
 
@@ -342,10 +354,10 @@ function stripPiToolScaffold(prompt: string, options: PiSystemPromptOptions): st
 }
 
 function stripPiDocumentation(prompt: string): string {
-  const readmePath = prompt.match(/^- Main documentation: (.+[\\/]README\.md)$/m)?.[1]?.trim();
-  const docsPath = prompt.match(/^- Additional docs: (.+)$/m)?.[1]?.trim();
-  const examplesPath = prompt
-    .match(/^- Examples: (.+) \(extensions, custom tools, SDK\)$/m)?.[1]
+  const readmePath = /^- Main documentation: (.+[\\/]README\.md)$/m.exec(prompt)?.[1]?.trim();
+  const docsPath = /^- Additional docs: (.+)$/m.exec(prompt)?.[1]?.trim();
+  const examplesPath = /^- Examples: (.+) \(extensions, custom tools, SDK\)$/m
+    .exec(prompt)?.[1]
     ?.trim();
   if (!readmePath || !docsPath || !examplesPath) return prompt;
   const block = `Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):
@@ -365,11 +377,12 @@ function stripPiDocumentation(prompt: string): string {
 }
 
 function replaceHeavyGuidelines(prompt: string, guidelines: string[]): string {
-  const match = prompt.match(
-    /(^Guidelines:\n)([\s\S]*?)(?=\n\n(?:Pi documentation\b|<project_context>|The following skills\b|<skills_instructions>|<available_skills>|Current working directory:|Current date:))/m,
-  );
+  const match =
+    /(^Guidelines:\n)([\s\S]*?)(?=\n\n(?:Pi documentation\b|<project_context>|The following skills\b|<skills_instructions>|<available_skills>|Current working directory:|Current date:))/m.exec(
+      prompt,
+    );
   const additions = guidelines.map((line) => `- ${line}`);
-  if (!match || match.index === undefined) {
+  if (match?.index === undefined) {
     const section = `Guidelines:\n${additions.join("\n")}`;
     const markers = [
       "\n\n<project_context>",
@@ -393,7 +406,7 @@ function replaceHeavyGuidelines(prompt: string, guidelines: string[]): string {
   const existing = new Set(kept.map((line) => line.trim().replace(/^-\s*/, "")));
   const merged = [...kept, ...additions.filter((line) => !existing.has(line.slice(2)))].join("\n");
   const replacement = `${match[1]}${merged}`;
-  return `${prompt.slice(0, match.index)}${replacement}${prompt.slice(match.index + match[0]!.length)}`;
+  return `${prompt.slice(0, match.index)}${replacement}${prompt.slice(match.index + match[0].length)}`;
 }
 
 function replaceSkills(prompt: string, skills: PromptSkill[]): string {

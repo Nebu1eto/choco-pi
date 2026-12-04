@@ -1,4 +1,6 @@
+import { arr, compile, nullable, obj, opt, str } from "@earendil-works/pi-schema";
 import { createSubsystemLogger } from "./extension-log.ts";
+import { finite, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -21,20 +23,27 @@ export interface RuffDiagnostic {
   fixable: boolean;
 }
 
-interface RuffJsonDiagnostic {
-  code: string | null;
-  message: string;
-  location: { row: number; column: number };
-  end_location: { row: number; column: number };
-  fix: { applicability: string } | null;
-  filename: string;
-}
+const RuffLocationSchema = obj({ row: finite(), column: finite() }, { open: true });
+const RuffJsonOutputSchema = arr(
+  obj(
+    {
+      code: opt(nullable(str())),
+      message: str(),
+      location: RuffLocationSchema,
+      end_location: RuffLocationSchema,
+      fix: opt(nullable(obj({}, { open: true }))),
+      filename: str(),
+    },
+    { open: true },
+  ),
+);
+const isRuffJsonOutput = compile(RuffJsonOutputSchema).check;
 
 const ruffAvailability = createAvailabilityChecker("ruff", ".exe");
 
 export class RuffClient {
   private ruffCommand = "ruff";
-  private log: (msg: string) => void;
+  private readonly log: (msg: string) => void;
 
   constructor(verbose = false) {
     this.log = verbose ? createSubsystemLogger("ruff") : () => {};
@@ -124,8 +133,13 @@ export class RuffClient {
       }
 
       return { success: true, changed, fixed: fixableCount };
-    } catch (err: any) {
-      return { success: false, changed: false, fixed: 0, error: err.message };
+    } catch (err) {
+      return {
+        success: false,
+        changed: false,
+        fixed: 0,
+        error: isObjectRecord(err) && isString(err.message) ? err.message : undefined,
+      };
     }
   }
 
@@ -133,7 +147,11 @@ export class RuffClient {
     if (!output.trim()) return [];
 
     try {
-      const items: RuffJsonDiagnostic[] = JSON.parse(output);
+      const items: LspBoundaryValue = JSON.parse(output);
+      if (!isRuffJsonOutput(items)) {
+        this.log("Failed to parse ruff JSON output");
+        return [];
+      }
       const diagnostics: RuffDiagnostic[] = [];
 
       for (const item of items) {
@@ -146,15 +164,14 @@ export class RuffClient {
           endColumn: item.end_location.column - 1,
           severity: item.code?.startsWith("E") ? "error" : "warning",
           message: item.message,
-          rule: item.code || "unknown",
+          rule: (item.code ?? "") || "unknown",
           file: item.filename,
           fixable: item.fix !== null,
         });
       }
 
       return diagnostics;
-    } catch (err) {
-      void err;
+    } catch {
       this.log("Failed to parse ruff JSON output");
       return [];
     }

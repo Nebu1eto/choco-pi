@@ -1,9 +1,24 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { arr, bool, num, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
-import { isJsonRecord, isNumber, isString } from "../../profile/extensions/lib/runtime-values.ts";
+import {
+  arr,
+  bool,
+  num,
+  obj,
+  opt,
+  str,
+  union,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
+import {
+  isNumber,
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "../../profile/extensions/lib/runtime-values.ts";
 import { parseJson, validateValue } from "./io.ts";
-import { JsonSchema, type JsonValue, type SessionUsage, type TokenUsage } from "./types.ts";
+import type { SessionUsage, TokenUsage } from "./types.ts";
 
 const UsagePayloadSchema = obj(
   {
@@ -21,7 +36,7 @@ const MessageBlockSchema = obj(
     type: opt(str()),
     text: opt(str()),
     name: opt(str()),
-    arguments: opt(JsonSchema),
+    arguments: opt(unknown()),
   },
   { open: true },
 );
@@ -67,7 +82,7 @@ function finiteNumber(value: number | undefined): number {
 
 function usageForMessage(usage: UsagePayload | undefined): MessageUsageMeasurement {
   const cost = usage?.cost;
-  const totalCost = isJsonRecord(cost) ? cost.total : cost;
+  const totalCost = isNumber(cost) ? cost : cost?.total;
   return {
     tokens: {
       input: finiteNumber(usage?.input),
@@ -86,8 +101,8 @@ function addUsage(total: TokenUsage, addition: TokenUsage): void {
   total.output += addition.output;
 }
 
-function execSource(argumentsValue: JsonValue | undefined): string {
-  if (!isJsonRecord(argumentsValue)) return "";
+function execSource(argumentsValue: RuntimeValue): string {
+  if (!isRuntimeRecord(argumentsValue)) return "";
   return isString(argumentsValue.code) ? argumentsValue.code : "";
 }
 

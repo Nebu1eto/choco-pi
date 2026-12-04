@@ -17,7 +17,7 @@ export interface ConfigSetting {
 }
 
 export class TextSettingSubmenu extends Container implements Focusable {
-  private input: Input;
+  private readonly input: Input;
 
   constructor(
     title: string,
@@ -30,7 +30,9 @@ export class TextSettingSubmenu extends Container implements Focusable {
     super();
     this.input = new Input();
     this.input.setValue(currentValue);
-    this.input.onSubmit = () => onSubmit(this.input.getValue());
+    this.input.onSubmit = () => {
+      onSubmit(this.input.getValue());
+    };
     this.input.onEscape = onCancel;
     this.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
     this.addChild(new Spacer(1));

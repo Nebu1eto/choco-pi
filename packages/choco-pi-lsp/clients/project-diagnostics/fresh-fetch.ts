@@ -1,17 +1,18 @@
 import { type RuntimeValue, isRuntimeString } from "../../tools/runtime-values.ts";
 
 import * as path from "node:path";
-import type { BootstrapClients } from "../bootstrap.ts";
+import { includePropertiesWhen } from "../optional-properties.ts";
+import { callClient, type BootstrapClients } from "../bootstrap.ts";
 import type { CacheManager } from "../cache-manager.ts";
 import type { RuntimeCoordinator } from "../runtime-coordinator.ts";
 import { applyDispositionsMultiFile } from "../diagnostic-dispositions.ts";
 import { isAtOrAboveHomeDir } from "../path-utils.ts";
 import { reasonFromAvailabilityVerdict } from "./extractors.ts";
 import { opengrepResultToProjectDiagnostics } from "./runner-adapters/opengrep.ts";
-import type { TestRunnerFindingsCache } from "./runner-adapters/runner-findings.ts";
 import { testRunnerFindingsToProjectDiagnostics } from "./runner-adapters/runner-findings.ts";
 import type { ProjectDiagnostic } from "./types.ts";
 import type { FailedProjectAnalyzer } from "./extractors.ts";
+import { isTestRunnerFindingsCache } from "../cache-record-schemas.ts";
 
 export interface FreshProjectDiagnosticsResult {
   diagnostics: ProjectDiagnostic[];
@@ -34,168 +35,217 @@ function pushUnique(list: string[], id: string): void {
   if (!list.includes(id)) list.push(id);
 }
 
+interface FreshFetchOptions {
+  homeDir?: string;
+  runtime?: RuntimeCoordinator;
+}
+
+interface AnalyzerFailureResult {
+  summary?: RuntimeValue;
+}
+
+interface FreshFetchRun {
+  cacheManager: CacheManager;
+  clients: BootstrapClients;
+  analysisRoot: string;
+  runtime: RuntimeCoordinator | undefined;
+  diagnostics: ProjectDiagnostic[];
+  runners: string[];
+  cold: string[];
+  coldReasons: Record<string, string>;
+  failed: FailedProjectAnalyzer[];
+  timings: Record<string, number>;
+  cachedAgeMs: Record<string, number>;
+  settledIds: Set<string>;
+  dispositionSuppressed: number;
+  dispositionSuppressedByLane: Record<string, number>;
+}
+
+const UNSAFE_ROOT_REASON =
+  "the working directory resolves at or above the home directory; heavyweight analyzers refuse to walk from there (#747)";
+
+function unsafeRootResult(): FreshProjectDiagnosticsResult {
+  return {
+    diagnostics: [],
+    runners: [],
+    cold: [...ANALYZER_IDS],
+    coldReasons: Object.fromEntries(ANALYZER_IDS.map((id) => [id, UNSAFE_ROOT_REASON])),
+    failed: [],
+    timings: {},
+    unsafeRoot: true,
+  };
+}
+
+function markCold(run: FreshFetchRun, id: string, reason: string): void {
+  pushUnique(run.cold, id);
+  run.coldReasons[id] = reason;
+}
+
+function recordAnalyzerDiagnostics(
+  run: FreshFetchRun,
+  id: string,
+  adapted: ProjectDiagnostic[],
+  elapsedMs: number,
+): void {
+  run.timings[id] = (run.timings[id] ?? 0) + elapsedMs;
+  const kept = applyDispositionsMultiFile(adapted, run.analysisRoot, (d) => d.filePath);
+  const suppressedHere = adapted.length - kept.length;
+  run.dispositionSuppressed += suppressedHere;
+  if (suppressedHere > 0) {
+    run.dispositionSuppressedByLane[id] =
+      (run.dispositionSuppressedByLane[id] ?? 0) + suppressedHere;
+  }
+  if (kept.length > 0) {
+    run.diagnostics.push(...kept);
+    pushUnique(run.runners, id);
+  }
+}
+
+function recordFailed(run: FreshFetchRun, id: string, result: AnalyzerFailureResult): void {
+  run.failed.push({
+    id,
+    summary:
+      "summary" in result && isRuntimeString(result.summary)
+        ? result.summary
+        : "analyzer reported an unsuccessful run",
+  });
+}
+
+function settleTask(run: FreshFetchRun, id: string, task: () => Promise<void>): Promise<void> {
+  return task().finally(() => run.settledIds.add(id));
+}
+
+function recordTestRunnerFindings(run: FreshFetchRun): void {
+  const startMs = Date.now();
+  const cached = run.cacheManager.readCache(
+    "test-runner-findings",
+    run.analysisRoot,
+    isTestRunnerFindingsCache,
+  );
+  if (!cached?.data) {
+    markCold(run, "test-runner", "no turn_end test-runner cache entry yet this session");
+    return;
+  }
+  run.cachedAgeMs["test-runner"] = Date.now() - new Date(cached.meta.timestamp).getTime();
+  recordAnalyzerDiagnostics(
+    run,
+    "test-runner",
+    testRunnerFindingsToProjectDiagnostics(cached.data, run.analysisRoot, run.runtime),
+    Date.now() - startMs,
+  );
+}
+
+async function runOpengrep(run: FreshFetchRun): Promise<void> {
+  const { opengrepClient } = run.clients;
+  const available = await callClient(opengrepClient, (opengrep) => opengrep.ensureAvailable());
+  if (opengrepClient.kind === "degraded" || !available) {
+    const verdict = callClient(opengrepClient, (opengrep) => opengrep.getAvailabilityVerdict?.());
+    markCold(run, "opengrep", reasonFromAvailabilityVerdict("opengrep", verdict));
+    return;
+  }
+  const startMs = Date.now();
+  const result = await opengrepClient.client.scan(run.analysisRoot);
+  if (!result.success) {
+    recordFailed(run, "opengrep", result);
+    return;
+  }
+  run.cacheManager.writeCache("opengrep", result, run.analysisRoot, {
+    scanDurationMs: Date.now() - startMs,
+  });
+  recordAnalyzerDiagnostics(
+    run,
+    "opengrep",
+    opengrepResultToProjectDiagnostics(run.analysisRoot, result),
+    Date.now() - startMs,
+  );
+}
+
+function abortSignalled(signal: AbortSignal): Promise<"aborted"> {
+  return new Promise<"aborted">((resolve) => {
+    if (signal.aborted) {
+      resolve("aborted");
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => {
+        resolve("aborted");
+      },
+      {
+        once: true,
+      },
+    );
+  });
+}
+
+function settleAnalyzers(
+  tasks: Promise<void>[],
+  signal: AbortSignal | undefined,
+): Promise<"completed" | "aborted"> {
+  const allSettled = Promise.all(tasks)
+    .then(() => "completed" as const)
+    .catch(() => "completed" as const);
+  return signal ? Promise.race([allSettled, abortSignalled(signal)]) : allSettled;
+}
+
+function freshResult(run: FreshFetchRun, abortedIds?: string[]): FreshProjectDiagnosticsResult {
+  return {
+    diagnostics: run.diagnostics,
+    runners: run.runners,
+    cold: run.cold,
+    coldReasons: run.coldReasons,
+    failed: run.failed,
+    timings: run.timings,
+    cachedAgeMs: run.cachedAgeMs,
+    ...includePropertiesWhen(abortedIds, () => ({ aborted: true, abortedIds })),
+    dispositionSuppressed: run.dispositionSuppressed,
+    dispositionSuppressedByLane: run.dispositionSuppressedByLane,
+  };
+}
+
 export async function fetchFreshProjectDiagnostics(
   cacheManager: CacheManager,
   cwd: string,
   clients: BootstrapClients,
   signal?: AbortSignal,
-  options: { homeDir?: string; runtime?: RuntimeCoordinator } = {},
+  options: FreshFetchOptions = {},
 ): Promise<FreshProjectDiagnosticsResult> {
   const analysisRoot = path.resolve(cwd);
-  const unsafeRootReason =
-    "the working directory resolves at or above the home directory; heavyweight analyzers refuse to walk from there (#747)";
-  if (isAtOrAboveHomeDir(analysisRoot, options.homeDir)) {
-    return {
-      diagnostics: [],
-      runners: [],
-      cold: [...ANALYZER_IDS],
-      coldReasons: Object.fromEntries(ANALYZER_IDS.map((id) => [id, unsafeRootReason])),
-      failed: [],
-      timings: {},
-      unsafeRoot: true,
-    };
-  }
-  const diagnostics: ProjectDiagnostic[] = [];
-  const runners: string[] = [];
-  const cold: string[] = [];
-  const coldReasons: Record<string, string> = {};
-  const failed: FailedProjectAnalyzer[] = [];
-  const timings: Record<string, number> = {};
-  const cachedAgeMs: Record<string, number> = {};
-  const settledIds = new Set<string>();
-  let dispositionSuppressed = 0;
-  const dispositionSuppressedByLane: Record<string, number> = {};
+  if (isAtOrAboveHomeDir(analysisRoot, options.homeDir)) return unsafeRootResult();
 
-  function markCold(id: string, reason: string): void {
-    pushUnique(cold, id);
-    coldReasons[id] = reason;
-  }
-
-  function record(id: string, adapted: ProjectDiagnostic[], elapsedMs: number): void {
-    timings[id] = (timings[id] ?? 0) + elapsedMs;
-    const kept = applyDispositionsMultiFile(adapted, analysisRoot, (d) => d.filePath);
-    const suppressedHere = adapted.length - kept.length;
-    dispositionSuppressed += suppressedHere;
-    if (suppressedHere > 0) {
-      dispositionSuppressedByLane[id] = (dispositionSuppressedByLane[id] ?? 0) + suppressedHere;
-    }
-    if (kept.length > 0) {
-      diagnostics.push(...kept);
-      pushUnique(runners, id);
-    }
-  }
-
-  interface AnalyzerFailureResult {
-    summary?: RuntimeValue;
-  }
-
-  function recordFailed(id: string, result: AnalyzerFailureResult): void {
-    failed.push({
-      id,
-      summary:
-        "summary" in result && isRuntimeString(result.summary)
-          ? result.summary
-          : "analyzer reported an unsuccessful run",
-    });
-  }
-
-  function task(id: string, run: () => Promise<void>): Promise<void> {
-    return run().finally(() => settledIds.add(id));
-  }
-
+  const run: FreshFetchRun = {
+    cacheManager,
+    clients,
+    analysisRoot,
+    runtime: options.runtime,
+    diagnostics: [],
+    runners: [],
+    cold: [],
+    coldReasons: {},
+    failed: [],
+    timings: {},
+    cachedAgeMs: {},
+    settledIds: new Set<string>(),
+    dispositionSuppressed: 0,
+    dispositionSuppressedByLane: {},
+  };
   const tasks: Promise<void>[] = [
-    task("opengrep", async () => {
-      if (!(await clients.opengrepClient.ensureAvailable())) {
-        markCold(
-          "opengrep",
-          reasonFromAvailabilityVerdict(
-            "opengrep",
-            clients.opengrepClient.getAvailabilityVerdict?.(),
-          ),
-        );
-        return;
-      }
-      const startMs = Date.now();
-      const result = await clients.opengrepClient.scan(analysisRoot);
-      if (!result.success) {
-        recordFailed("opengrep", result);
-        return;
-      }
-      cacheManager.writeCache("opengrep", result, analysisRoot, {
-        scanDurationMs: Date.now() - startMs,
-      });
-      record(
-        "opengrep",
-        opengrepResultToProjectDiagnostics(analysisRoot, result),
-        Date.now() - startMs,
-      );
-    }),
-
-    task("test-runner", async () => {
-      const startMs = Date.now();
-      const cached = cacheManager.readCache<TestRunnerFindingsCache>(
-        "test-runner-findings",
-        analysisRoot,
-      );
-      if (!cached?.data) {
-        markCold("test-runner", "no turn_end test-runner cache entry yet this session");
-        return;
-      }
-      cachedAgeMs["test-runner"] = Date.now() - new Date(cached.meta.timestamp).getTime();
-      record(
-        "test-runner",
-        testRunnerFindingsToProjectDiagnostics(cached.data, analysisRoot, options.runtime),
-        Date.now() - startMs,
-      );
-    }),
+    settleTask(run, "opengrep", () => runOpengrep(run)),
+    settleTask(
+      run,
+      "test-runner",
+      () =>
+        new Promise<void>((resolve) => {
+          recordTestRunnerFindings(run);
+          resolve();
+        }),
+    ),
   ];
 
-  const allSettled = Promise.all(tasks)
-    .then(() => "completed" as const)
-    .catch(() => "completed" as const);
+  const outcome = await settleAnalyzers(tasks, signal);
+  if (outcome !== "aborted") return freshResult(run);
 
-  const outcome = signal
-    ? await Promise.race([
-        allSettled,
-        new Promise<"aborted">((resolve) => {
-          if (signal.aborted) {
-            resolve("aborted");
-            return;
-          }
-          signal.addEventListener("abort", () => resolve("aborted"), {
-            once: true,
-          });
-        }),
-      ])
-    : await allSettled;
-
-  if (outcome === "aborted") {
-    const abortedIds = ANALYZER_IDS.filter((id) => !settledIds.has(id));
-    for (const id of abortedIds) pushUnique(cold, id);
-    return {
-      diagnostics,
-      runners,
-      cold,
-      coldReasons,
-      failed,
-      timings,
-      cachedAgeMs,
-      aborted: true,
-      abortedIds,
-      dispositionSuppressed,
-      dispositionSuppressedByLane,
-    };
-  }
-
-  return {
-    diagnostics,
-    runners,
-    cold,
-    coldReasons,
-    failed,
-    timings,
-    cachedAgeMs,
-    dispositionSuppressed,
-    dispositionSuppressedByLane,
-  };
+  const abortedIds = ANALYZER_IDS.filter((id) => !run.settledIds.has(id));
+  for (const id of abortedIds) pushUnique(run.cold, id);
+  return freshResult(run, abortedIds);
 }

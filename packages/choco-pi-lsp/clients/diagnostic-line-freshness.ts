@@ -54,6 +54,14 @@ export function _seedSharedLineCountCacheForTests(
   sharedLineCountCache.set(filePath, entry);
 }
 
+function countNewlineBytes(buffer: Buffer, bytesRead: number): number {
+  let newlineCount = 0;
+  for (let i = 0; i < bytesRead; i++) {
+    if (buffer[i] === NEWLINE_BYTE) newlineCount++;
+  }
+  return newlineCount;
+}
+
 function countNewlinesChunked(filePath: string, sizeBytes: number): number {
   const fd = fs.openSync(filePath, "r");
   try {
@@ -63,9 +71,7 @@ function countNewlinesChunked(filePath: string, sizeBytes: number): number {
     while (position < sizeBytes) {
       const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, position);
       if (bytesRead <= 0) break;
-      for (let i = 0; i < bytesRead; i++) {
-        if (buffer[i] === NEWLINE_BYTE) newlineCount++;
-      }
+      newlineCount += countNewlineBytes(buffer, bytesRead);
       position += bytesRead;
     }
     return newlineCount;

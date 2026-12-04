@@ -3,23 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, RegisteredCommand } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../src/adapter/activation/config.ts";
 import type { AdapterState } from "../src/adapter/activation/state.ts";
 import { createCodexTurnState } from "../src/providers/openai-codex/turn-state.ts";
 import { registerCodexCommand } from "../src/ui/settings/command.ts";
 import { createSdkFixture } from "./sdk-fixture.ts";
+import { makeExtensionCommandContext } from "../../../tests/helpers/host-fixtures.ts";
 
 type Notice = { message: string; level: string | undefined };
-
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: The handler reads only cwd, trust, mode, and the notify/custom UI slice supplied here.
-  return fixture as T;
-}
 
 test("/codex reports settings as a notice in RPC mode instead of opening a terminal screen", async (t) => {
   const agentDir = await mkdtemp(join(tmpdir(), "codex-settings-rpc-"));
@@ -32,15 +24,16 @@ test("/codex reports settings as a notice in RPC mode instead of opening a termi
   });
 
   const fixture = await createSdkFixture();
-  t.after(() => fixture.session.dispose());
+  t.after(() => {
+    fixture.session.dispose();
+  });
   const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
-  // SAFETY: The wrapper inherits the live host API and only replaces command registration.
-  const pi = Object.create(fixture.pi) as ExtensionAPI;
-  Object.defineProperty(pi, "registerCommand", {
-    value(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
+  const pi: ExtensionAPI = {
+    ...fixture.pi,
+    registerCommand: (name, options) => {
       commands.set(name, options);
     },
-  });
+  };
   const state: AdapterState = {
     enabled: false,
     cwd: process.cwd(),
@@ -55,7 +48,7 @@ test("/codex reports settings as a notice in RPC mode instead of opening a termi
 
   const notices: Notice[] = [];
   let customCalls = 0;
-  const ctx = partialFixture<ExtensionCommandContext>({
+  const ctx = makeExtensionCommandContext({
     ...fixture.ctx,
     mode: "rpc",
     hasUI: true,
@@ -75,7 +68,7 @@ test("/codex reports settings as a notice in RPC mode instead of opening a termi
   assert.equal(customCalls, 0);
   assert.equal(notices.length, 1);
   assert.equal(notices[0]?.level, "info");
-  assert.match(notices[0]?.message ?? "", /^Codex settings: /);
+  assert.match(notices[0].message, /^Codex settings: /);
 
   await command.handler("openai", ctx);
   assert.equal(customCalls, 0);

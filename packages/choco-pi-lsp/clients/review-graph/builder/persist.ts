@@ -1,5 +1,4 @@
 import { includePropertiesWhen } from "../../optional-properties.ts";
-import { isRuntimeFunction } from "../../../tools/runtime-values.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getProjectDataDir } from "../../file-utils.ts";
@@ -12,7 +11,7 @@ import {
   type ReviewGraphPersistenceMetadata,
 } from "../../review-graph-logger.ts";
 import { resolveGitIdentity } from "../git-identity.ts";
-import type { ReviewGraph } from "../types.ts";
+import type { ReviewGraph, ReviewGraphPersistCoverage } from "../types.ts";
 import { reviewGraphBuilderState } from "./state.ts";
 import { graphLogMetadata } from "./build-info.ts";
 import { GRAPH_CACHE_FILENAME } from "./persist-load.ts";
@@ -59,95 +58,201 @@ export function _resetReviewGraphStageSweepForTests(): void {
   _sweptStageDirs.clear();
 }
 
-export function persistGraph(
+interface PersistGraphOptions {
+  buildId?: number;
+  projectSeq?: number;
+  seqHint?: boolean;
+  mode?: ReviewGraphBuildMode;
+  sourceFileCount?: number;
+  sourceFilesTruncated?: boolean;
+  sourceFilePaths?: Iterable<string>;
+}
+
+interface PersistPlan {
+  cwd: string;
+  persistedGraph: ReviewGraph;
+  totalElementCount: number;
+  elementCount: number;
+  cap: number;
+  overCap: boolean;
+  sourceWalkPartial: boolean;
+}
+
+interface PersistSlot {
+  key: string;
+  priorGeneration: number | undefined;
+  existingPending: PendingPersist | undefined;
+  coalesced: boolean;
+  generation: number;
+  attemptId: number;
+}
+
+function graphForPersist(
   cwd: string,
-  signature: string,
-  fileSignatures: Map<string, string>,
-  fileHashes: Map<string, string> | undefined,
   graph: ReviewGraph,
-  options: {
-    buildId?: number;
-    projectSeq?: number;
-    seqHint?: boolean;
-    mode?: ReviewGraphBuildMode;
-    sourceFileCount?: number;
+  cap: number,
+  coverage: {
+    sourceFileCount: number;
     sourceFilesTruncated?: boolean;
-    sourceFilePaths?: Iterable<string>;
-  } = {},
-): string | undefined {
-  const totalElementCount = graph.nodes.size + graph.edges.length;
-  const cap = graphPersistMaxElements();
-  const sourceFileCount = options.sourceFileCount ?? fileSignatures.size;
-  const sourceFilePaths = options.sourceFilePaths ?? fileSignatures.keys();
-  const persistedGraph =
-    totalElementCount > cap
-      ? capGraphForPersist(cwd, graph, cap, {
-          sourceFileCount,
-          sourceFilesTruncated: options.sourceFilesTruncated,
-          sourceFilePaths,
-        })
-      : {
-          ...graph,
-          persistCoverage: graphCoverage(
-            graph,
-            cap,
-            sourceFileCount,
-            options.sourceFilesTruncated,
-            sourceFilePaths,
-          ),
-        };
-  const elementCount = persistedGraph.nodes.size + persistedGraph.edges.length;
-  const sourceWalkPartial = persistedGraph.persistCoverage?.sourceFilesTruncated === true;
-  let persistReason: string | undefined;
-  if (totalElementCount > cap) {
-    const coverage = persistedGraph.persistCoverage;
-    if (!coverage) return;
-    logLatency({
-      type: "phase",
-      phase: "review_graph_persist",
-      filePath: cwd,
-      durationMs: 0,
-      metadata: {
-        partial: true,
-        totalElements: totalElementCount,
-        persistedElements: elementCount,
-        cap,
-      },
-    });
-    persistReason =
-      `persisted partial review graph (${elementCount}/${totalElementCount} elements; ` +
-      `${coverage.persistedNodes}/${coverage.totalNodes} nodes, ` +
-      `${coverage.persistedEdges}/${coverage.totalEdges} edges; ${cap} cap)`;
-  } else if (sourceWalkPartial) {
-    persistReason = "persisted partial review graph (source walk entry budget)";
+    sourceFilePaths: Iterable<string>;
+  },
+): ReviewGraph {
+  if (graph.nodes.size + graph.edges.length > cap) {
+    return capGraphForPersist(cwd, graph, cap, coverage);
   }
-  const cacheDir = path.join(getProjectDataDir(cwd), "cache");
-  const cachePath = path.join(cacheDir, GRAPH_CACHE_FILENAME);
-  sweepStaleStageFiles(cacheDir);
-  const gitStamp = resolveGitIdentity(cwd);
+  return {
+    ...graph,
+    persistCoverage: graphCoverage(
+      graph,
+      cap,
+      coverage.sourceFileCount,
+      coverage.sourceFilesTruncated,
+      coverage.sourceFilePaths,
+    ),
+  };
+}
+
+function reportCappedPersist(plan: PersistPlan, coverage: ReviewGraphPersistCoverage): string {
+  const { totalElementCount, elementCount, cap } = plan;
+  logLatency({
+    type: "phase",
+    phase: "review_graph_persist",
+    filePath: plan.cwd,
+    durationMs: 0,
+    metadata: {
+      partial: true,
+      totalElements: totalElementCount,
+      persistedElements: elementCount,
+      cap,
+    },
+  });
+  return (
+    `persisted partial review graph (${elementCount}/${totalElementCount} elements; ` +
+    `${coverage.persistedNodes}/${coverage.totalNodes} nodes, ` +
+    `${coverage.persistedEdges}/${coverage.totalEdges} edges; ${cap} cap)`
+  );
+}
+
+function claimPersistSlot(cwd: string): PersistSlot {
   const key = normalizeMapKey(cwd);
   const priorGeneration = _persistGenerations.get(key);
   const existingPending = _pendingPersist.get(key);
   const existingTimer = _persistTimers.get(key);
   const generation = (priorGeneration ?? 0) + 1;
   const attemptId = ++reviewGraphBuilderState._persistAttemptId;
-  const coalesced = Boolean(existingPending || existingTimer);
+  const coalesced = existingPending !== undefined || existingTimer !== undefined;
   _persistGenerations.set(key, generation);
-  const graphMetadata = graphLogMetadata(persistedGraph, {
-    ...options,
-    sourceFileCount,
-    sourceFileCountTruncated: persistedGraph.persistCoverage?.sourceFilesTruncated === true,
-  });
-  const persistenceMetadata: ReviewGraphPersistenceMetadata = {
-    generation,
-    attemptId,
+  return { key, priorGeneration, existingPending, coalesced, generation, attemptId };
+}
+
+function scheduledPersistenceMetadata(slot: PersistSlot): ReviewGraphPersistenceMetadata {
+  return {
+    generation: slot.generation,
+    attemptId: slot.attemptId,
     status: "scheduled",
-    ...includePropertiesWhen(!(priorGeneration === undefined), () => ({
-      supersededGeneration: priorGeneration,
-      coalesced,
-      reason: coalesced ? "debounced_coalescing" : "in_flight_supersession",
+    ...includePropertiesWhen(!(slot.priorGeneration === undefined), () => ({
+      supersededGeneration: slot.priorGeneration,
+      coalesced: slot.coalesced,
+      reason: slot.coalesced ? "debounced_coalescing" : "in_flight_supersession",
     })),
   };
+}
+
+function logSupersededPersist(slot: PersistSlot): void {
+  if (!slot.existingPending) return;
+  logReviewGraph({
+    cwd: slot.key,
+    phase: "persist_skipped",
+    reason: "superseded",
+    observability: persistObservability(slot.existingPending, {
+      status: "superseded",
+      supersededByGeneration: slot.generation,
+      reason: "newer_generation_scheduled",
+      workerStarted: false,
+      workerCompleted: false,
+    }),
+  });
+}
+
+function logPersistScheduled(plan: PersistPlan, pending: PendingPersist): void {
+  const observability = {
+    graph: pending.graphMetadata,
+    persistence: pending.persistenceMetadata,
+  };
+  if (plan.overCap || plan.sourceWalkPartial) {
+    logReviewGraph({
+      cwd: plan.cwd,
+      phase: "persist_partial",
+      reason: plan.overCap ? "element_cap_exceeded" : "source_walk_entry_budget",
+      elements: plan.totalElementCount,
+      persistedElements: plan.elementCount,
+      cap: plan.cap,
+      observability: { ...observability },
+    });
+  }
+  logReviewGraph({
+    cwd: plan.cwd,
+    phase: "persist_scheduled",
+    elements: plan.elementCount,
+    cap: plan.cap,
+    observability: { ...observability },
+  });
+}
+
+function armPersistTimer(key: string): void {
+  const debounce = graphPersistDebounceMs();
+  const existing = _persistTimers.get(key);
+  if (existing) clearTimeout(existing);
+  if (debounce === 0) {
+    writePending(key);
+    return;
+  }
+  const timer = setTimeout(() => {
+    writePending(key);
+  }, debounce);
+  timer.unref?.();
+  _persistTimers.set(key, timer);
+}
+
+export function persistGraph(
+  cwd: string,
+  signature: string,
+  fileSignatures: Map<string, string>,
+  fileHashes: Map<string, string> | undefined,
+  graph: ReviewGraph,
+  options: PersistGraphOptions = {},
+): string | undefined {
+  const totalElementCount = graph.nodes.size + graph.edges.length;
+  const cap = graphPersistMaxElements();
+  const sourceFileCount = options.sourceFileCount ?? fileSignatures.size;
+  const persistedGraph = graphForPersist(cwd, graph, cap, {
+    sourceFileCount,
+    sourceFilesTruncated: options.sourceFilesTruncated,
+    sourceFilePaths: options.sourceFilePaths ?? fileSignatures.keys(),
+  });
+  const plan: PersistPlan = {
+    cwd,
+    persistedGraph,
+    totalElementCount,
+    elementCount: persistedGraph.nodes.size + persistedGraph.edges.length,
+    cap,
+    overCap: totalElementCount > cap,
+    sourceWalkPartial: persistedGraph.persistCoverage?.sourceFilesTruncated === true,
+  };
+  let persistReason: string | undefined;
+  if (plan.overCap) {
+    const coverage = persistedGraph.persistCoverage;
+    if (!coverage) return undefined;
+    persistReason = reportCappedPersist(plan, coverage);
+  } else if (plan.sourceWalkPartial) {
+    persistReason = "persisted partial review graph (source walk entry budget)";
+  }
+
+  const cacheDir = path.join(getProjectDataDir(cwd), "cache");
+  const cachePath = path.join(cacheDir, GRAPH_CACHE_FILENAME);
+  sweepStaleStageFiles(cacheDir);
+  const gitStamp = resolveGitIdentity(cwd);
+  const slot = claimPersistSlot(cwd);
   const pending: PendingPersist = {
     cacheDir,
     cachePath,
@@ -156,62 +261,20 @@ export function persistGraph(
     fileHashes,
     graph: persistedGraph,
     gitStamp,
-    elementCount,
-    generation,
-    attemptId,
-    graphMetadata,
-    persistenceMetadata,
+    elementCount: plan.elementCount,
+    generation: slot.generation,
+    attemptId: slot.attemptId,
+    graphMetadata: graphLogMetadata(persistedGraph, {
+      ...options,
+      sourceFileCount,
+      sourceFileCountTruncated: persistedGraph.persistCoverage?.sourceFilesTruncated === true,
+    }),
+    persistenceMetadata: scheduledPersistenceMetadata(slot),
   };
-  if (existingPending) {
-    logReviewGraph({
-      cwd: key,
-      phase: "persist_skipped",
-      reason: "superseded",
-      observability: persistObservability(existingPending, {
-        status: "superseded",
-        supersededByGeneration: generation,
-        reason: "newer_generation_scheduled",
-        workerStarted: false,
-        workerCompleted: false,
-      }),
-    });
-  }
-  _pendingPersist.set(key, pending);
-  if (totalElementCount > cap || sourceWalkPartial) {
-    logReviewGraph({
-      cwd,
-      phase: "persist_partial",
-      reason: totalElementCount > cap ? "element_cap_exceeded" : "source_walk_entry_budget",
-      elements: totalElementCount,
-      persistedElements: elementCount,
-      cap,
-      observability: {
-        graph: graphMetadata,
-        persistence: persistenceMetadata,
-      },
-    });
-  }
-  logReviewGraph({
-    cwd,
-    phase: "persist_scheduled",
-    elements: elementCount,
-    cap,
-    observability: {
-      graph: graphMetadata,
-      persistence: persistenceMetadata,
-    },
-  });
+  logSupersededPersist(slot);
+  _pendingPersist.set(slot.key, pending);
+  logPersistScheduled(plan, pending);
   ensurePersistExitHook();
-
-  const debounce = graphPersistDebounceMs();
-  const existing = _persistTimers.get(key);
-  if (existing) clearTimeout(existing);
-  if (debounce === 0) {
-    writePending(key);
-    return persistReason;
-  }
-  const timer = setTimeout(() => writePending(key), debounce);
-  if (isRuntimeFunction(timer.unref)) timer.unref();
-  _persistTimers.set(key, timer);
+  armPersistTimer(slot.key);
   return persistReason;
 }

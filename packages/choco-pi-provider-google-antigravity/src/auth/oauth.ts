@@ -4,6 +4,7 @@ import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { compile, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import type { FetchLike } from "../client/http.ts";
+import { abortRejection } from "../abort.ts";
 import {
   AGY_CLIENT_IDENTITY,
   AntigravityConfigError,
@@ -155,12 +156,12 @@ interface AuthorizationInput {
 
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return promise;
-  return new Promise<T>((resolve, reject) => {
+  return new Promise<T>((resolve) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(signal.reason);
+      resolve(abortRejection(signal));
     };
     if (signal.aborted) {
       onAbort();
@@ -174,11 +175,11 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
         settled = true;
         resolve(value);
       },
-      (cause: unknown) => {
+      () => {
         signal.removeEventListener("abort", onAbort);
         if (settled) return;
         settled = true;
-        reject(cause);
+        resolve(promise);
       },
     );
   });
@@ -353,12 +354,12 @@ function credentialsFrom(
     client_source: client.source,
     client_id: client.clientId,
   };
-  if (project.tierId) credentials["tier_id"] = project.tierId;
-  if (project.tierName) credentials["tier_name"] = project.tierName;
-  if (project.paidTierId) credentials["paid_tier_id"] = project.paidTierId;
-  if (project.paidTierName) credentials["paid_tier_name"] = project.paidTierName;
-  if (email) credentials["email"] = email;
-  if (client.source === "agy") credentials["client_secret"] = client.clientSecret;
+  if (project.tierId) credentials.tier_id = project.tierId;
+  if (project.tierName) credentials.tier_name = project.tierName;
+  if (project.paidTierId) credentials.paid_tier_id = project.paidTierId;
+  if (project.paidTierName) credentials.paid_tier_name = project.paidTierName;
+  if (email) credentials.email = email;
+  if (client.source === "agy") credentials.client_secret = client.clientSecret;
   return credentials;
 }
 
@@ -392,17 +393,61 @@ function storedCredential(credentials: OAuthCredentials): StoredAntigravityCrede
   return credentials;
 }
 
-export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): AntigravityOAuthConfig {
-  const fetchImpl: FetchLike = deps.fetch ?? ((input, init) => globalThis.fetch(input, init));
-  const env = deps.env ?? process.env;
-  const now = deps.now ?? Date.now;
+function antigravityApiKey(credentials: OAuthCredentials): string {
+  const stored = storedCredential(credentials);
+  if (!stored.project_id) {
+    throw new AntigravityError({
+      kind: "auth",
+      detail: `the Google Antigravity credential has no project; ${SIGN_IN_HINT}`,
+    });
+  }
+  return JSON.stringify({
+    token: stored.access,
+    project_id: stored.project_id,
+    account_key: antigravityAccountKey({ refresh: stored.refresh, email: stored.email }),
+  });
+}
 
-  async function readConfig() {
-    const agentDir = await (deps.agentDir ?? defaultAgentDir)();
-    return readAntigravityConfig(agentDir, deps.readFile);
+function storedAgyClient(stored: StoredAntigravityCredential): AntigravityClientCredentials {
+  if (!stored.client_id || !stored.client_secret) {
+    throw new AntigravityError({
+      kind: "auth",
+      detail: `the stored agy OAuth client is incomplete; ${SIGN_IN_HINT}`,
+    });
+  }
+  return { clientId: stored.client_id, clientSecret: stored.client_secret, source: "agy" };
+}
+
+function requireRefreshToken(tokens: TokenResponse): string {
+  if (!tokens.refresh_token) {
+    throw new AntigravityError({
+      kind: "auth",
+      detail:
+        "Google returned no refresh token; remove choco-pi's access at myaccount.google.com/permissions and log in again",
+    });
+  }
+  return tokens.refresh_token;
+}
+
+class AntigravityOAuthFlow {
+  private readonly deps: AntigravityOAuthDeps;
+  private readonly fetchImpl: FetchLike;
+  private readonly env: NonNullable<AntigravityOAuthDeps["env"]>;
+  private readonly now: () => number;
+
+  constructor(deps: AntigravityOAuthDeps) {
+    this.deps = deps;
+    this.fetchImpl = deps.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.env = deps.env ?? process.env;
+    this.now = deps.now ?? Date.now;
   }
 
-  async function readAuthorizationCode(
+  private async readConfig() {
+    const agentDir = await (this.deps.agentDir ?? defaultAgentDir)();
+    return readAntigravityConfig(agentDir, this.deps.readFile);
+  }
+
+  private async readAuthorizationCode(
     callbacks: OAuthLoginCallbacks,
     authorizeUrl: string,
     state: string,
@@ -421,32 +466,40 @@ export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): Antigra
     return codeFromInput(input, state);
   }
 
-  async function login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-    const signal = callbacks.signal;
-    signal?.throwIfAborted();
-    const config = await readConfig();
+  private async resolveLoginClient(
+    config: Awaited<ReturnType<AntigravityOAuthFlow["readConfig"]>>,
+    signal: AbortSignal | undefined,
+  ): Promise<AntigravityClientCredentials> {
     let client: AntigravityClientCredentials | undefined;
     try {
       client = await resolveClientCredentials({
-        env,
+        env: this.env,
         config,
         signal,
         discoverFromAgy: true,
-        agyClient: deps.agyClient,
-        findAgyBinary: deps.findAgyBinary,
-        scanAgyBinary: deps.scanAgyBinary,
+        agyClient: this.deps.agyClient,
+        findAgyBinary: this.deps.findAgyBinary,
+        scanAgyBinary: this.deps.scanAgyBinary,
       });
     } catch (error) {
       if (error instanceof AntigravityConfigError) throw loginError(error.message);
       throw error;
     }
     if (!client) throw missingClientError();
+    return client;
+  }
+
+  async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
+    const signal = callbacks.signal;
+    signal?.throwIfAborted();
+    const config = await this.readConfig();
+    const client = await this.resolveLoginClient(config, signal);
     signal?.throwIfAborted();
 
     const { verifier, challenge } = createPkce();
     const state = randomBytes(32).toString("base64url");
     const url = buildAuthorizationUrl(client.clientId, challenge, state);
-    const code = await readAuthorizationCode(callbacks, url, state);
+    const code = await this.readAuthorizationCode(callbacks, url, state);
     signal?.throwIfAborted();
 
     const tokens = await tokenRequest(
@@ -458,42 +511,31 @@ export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): Antigra
         redirect_uri: OAUTH_REDIRECT_URI,
         code_verifier: verifier,
       }),
-      fetchImpl,
+      this.fetchImpl,
       signal,
     );
-    if (!tokens.refresh_token) {
-      throw new AntigravityError({
-        kind: "auth",
-        detail:
-          "Google returned no refresh token; remove choco-pi's access at myaccount.google.com/permissions and log in again",
-      });
-    }
-    const email = await fetchAccountEmail(tokens.access_token, fetchImpl, signal);
+    const refresh = requireRefreshToken(tokens);
+    const email = await fetchAccountEmail(tokens.access_token, this.fetchImpl, signal);
     callbacks.onProgress?.("Discovering the Antigravity project…");
     const project = await discoverAntigravityProject({
       token: tokens.access_token,
-      fetch: fetchImpl,
+      fetch: this.fetchImpl,
       signal,
-      endpoints: deps.endpoints,
+      endpoints: this.deps.endpoints,
       configuredProjectId: config?.project_id,
-      onboardPollIntervalMs: deps.onboardPollIntervalMs,
+      onboardPollIntervalMs: this.deps.onboardPollIntervalMs,
     });
-    return credentialsFrom(tokens, tokens.refresh_token, project, client, now(), email);
+    return credentialsFrom(tokens, refresh, project, client, this.now(), email);
   }
 
-  async function refreshClient(
+  private async refreshClient(
     stored: StoredAntigravityCredential,
   ): Promise<AntigravityClientCredentials> {
-    if (stored.client_source === "agy") {
-      if (!stored.client_id || !stored.client_secret) {
-        throw new AntigravityError({
-          kind: "auth",
-          detail: `the stored agy OAuth client is incomplete; ${SIGN_IN_HINT}`,
-        });
-      }
-      return { clientId: stored.client_id, clientSecret: stored.client_secret, source: "agy" };
-    }
-    const client = await resolveClientCredentials({ env, config: await readConfig() });
+    if (stored.client_source === "agy") return storedAgyClient(stored);
+    const client = await resolveClientCredentials({
+      env: this.env,
+      config: await this.readConfig(),
+    });
     if (!client) throw missingClientError();
     if (stored.client_id && stored.client_id !== client.clientId) {
       throw new AntigravityError({
@@ -504,12 +546,12 @@ export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): Antigra
     return client;
   }
 
-  async function refreshToken(
+  async refreshToken(
     credentials: OAuthCredentials,
     signal: AbortSignal,
   ): Promise<OAuthCredentials> {
     const stored = storedCredential(credentials);
-    const client = await refreshClient(stored);
+    const client = await this.refreshClient(stored);
     const tokens = await tokenRequest(
       new URLSearchParams({
         grant_type: "refresh_token",
@@ -517,44 +559,38 @@ export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): Antigra
         client_id: client.clientId,
         client_secret: client.clientSecret,
       }),
-      fetchImpl,
+      this.fetchImpl,
       signal,
     );
     const project =
       projectFromStored(stored) ??
       (await discoverAntigravityProject({
         token: tokens.access_token,
-        fetch: fetchImpl,
+        fetch: this.fetchImpl,
         signal,
-        endpoints: deps.endpoints,
-        configuredProjectId: (await readConfig())?.project_id,
+        endpoints: this.deps.endpoints,
+        configuredProjectId: (await this.readConfig())?.project_id,
       }));
     return credentialsFrom(
       tokens,
       tokens.refresh_token ?? stored.refresh,
       project,
       client,
-      now(),
+      this.now(),
       stored.email,
     );
   }
+}
 
-  function getApiKey(credentials: OAuthCredentials): string {
-    const stored = storedCredential(credentials);
-    if (!stored.project_id) {
-      throw new AntigravityError({
-        kind: "auth",
-        detail: `the Google Antigravity credential has no project; ${SIGN_IN_HINT}`,
-      });
-    }
-    return JSON.stringify({
-      token: stored.access,
-      project_id: stored.project_id,
-      account_key: antigravityAccountKey({ refresh: stored.refresh, email: stored.email }),
-    });
-  }
-
-  return { name: OAUTH_LOGIN_NAME, isSubscription: true, login, refreshToken, getApiKey };
+export function createAntigravityOAuth(deps: AntigravityOAuthDeps = {}): AntigravityOAuthConfig {
+  const flow = new AntigravityOAuthFlow(deps);
+  return {
+    name: OAUTH_LOGIN_NAME,
+    isSubscription: true,
+    login: (callbacks) => flow.login(callbacks),
+    refreshToken: (credentials, signal) => flow.refreshToken(credentials, signal),
+    getApiKey: antigravityApiKey,
+  };
 }
 
 export const antigravityOAuth: AntigravityOAuthConfig = createAntigravityOAuth();

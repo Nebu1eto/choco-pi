@@ -88,27 +88,28 @@ function classifyOpenAI(
     : null;
 }
 
+type InferredLimitKind = "billing" | "transient";
+
+const ANTIGRAVITY_INFERRED_LIMITS = new Map<AntigravityErrorFields["kind"], InferredLimitKind>([
+  ["credits_exhausted", "billing"],
+  ["capacity", "transient"],
+  ["rate_limited", "transient"],
+  ["server", "transient"],
+  ["network", "transient"],
+]);
+
 function classifyGoogleAntigravity(
   base: { provider: string; modelId: string },
   fields: AntigravityErrorFields,
 ): UsageLimitClassification | null {
-  switch (fields.kind) {
-    case "quota_exhausted": {
-      const resetAt = parseTime(fields.resetsAt);
-      return resetAt === undefined
-        ? { ...base, kind: "quota", confidence: "inferred" }
-        : { ...base, kind: "quota", confidence: "parsed", resetAt };
-    }
-    case "credits_exhausted":
-      return { ...base, kind: "billing", confidence: "inferred" };
-    case "capacity":
-    case "rate_limited":
-    case "server":
-    case "network":
-      return { ...base, kind: "transient", confidence: "inferred" };
-    default:
-      return null;
+  if (fields.kind === "quota_exhausted") {
+    const resetAt = parseTime(fields.resetsAt);
+    return resetAt === undefined
+      ? { ...base, kind: "quota", confidence: "inferred" }
+      : { ...base, kind: "quota", confidence: "parsed", resetAt };
   }
+  const kind = ANTIGRAVITY_INFERRED_LIMITS.get(fields.kind);
+  return kind === undefined ? null : { ...base, kind, confidence: "inferred" };
 }
 
 const BUILTIN_CLASSIFIERS: readonly UsageLimitClassifier[] = [

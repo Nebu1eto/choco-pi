@@ -122,6 +122,83 @@ function setObjectiveFromCommand(
   ctx.ui.notify(amended.message);
 }
 
+function goalOrWarn(host: CommandHost, ctx: GoalCommandContext): ThreadGoal | undefined {
+  const goal = host.getGoal();
+  if (!goal) ctx.ui.notify("No goal is set.", "warning");
+  return goal ?? undefined;
+}
+
+function clearGoalCommand(host: CommandHost, ctx: GoalCommandContext): void {
+  if (!goalOrWarn(host, ctx)) return;
+  host.clearGoal("command", ctx);
+  ctx.ui.notify("Goal cleared.");
+}
+
+async function copyGoalCommand(
+  host: CommandHost,
+  ctx: GoalCommandContext,
+  copyText: CopyText,
+  isCurrentGeneration: IsCurrentGeneration,
+): Promise<void> {
+  const goal = goalOrWarn(host, ctx);
+  if (!goal) return;
+  const result = await copyText(goal.objective);
+  if (!isCurrentGeneration()) return;
+  if (!result.ok) {
+    ctx.ui.notify(
+      result.message
+        ? `Could not copy goal objective: ${result.message}`
+        : "Could not copy goal objective.",
+      "error",
+    );
+    return;
+  }
+  ctx.ui.notify("Goal objective copied.");
+}
+
+function cancelAutoResumeCommand(host: CommandHost, ctx: GoalCommandContext): void {
+  const current = goalOrWarn(host, ctx);
+  if (!current) return;
+  host.cancelProviderLimitAutoResume(current.goalId, ctx);
+  ctx.ui.notify("Provider-limit auto-resume canceled. Use /goal resume when ready.");
+}
+
+function resumeGoalCommand(
+  pi: GoalCommandPi,
+  host: CommandHost,
+  current: ThreadGoal | null,
+  ctx: GoalCommandContext,
+): boolean {
+  if (current?.status === "active" && host.getGoalStartTurnStrategy() === "userFollowUp") {
+    queueGoalUserTurn(pi, current);
+    ctx.ui.notify("Goal already active; queued a continuation.");
+    return true;
+  }
+  if (current?.status === "paused") {
+    const result = host.resumeGoalWithContinuation(current.goalId, "command", ctx);
+    ctx.ui.notify(result.message, result.ok ? undefined : "warning");
+    return true;
+  }
+  return false;
+}
+
+function changeGoalStatusCommand(
+  pi: GoalCommandPi,
+  host: CommandHost,
+  command: "pause" | "resume",
+  ctx: GoalCommandContext,
+): void {
+  const current = host.getGoal();
+  if (command === "resume" && resumeGoalCommand(pi, host, current, ctx)) return;
+  const result = updateGoalStatus(current, command === "pause" ? "paused" : "active");
+  if (!result.ok || !result.goal) {
+    ctx.ui.notify(result.message, "warning");
+    return;
+  }
+  host.setGoal(result.goal, "command", ctx);
+  ctx.ui.notify(result.message);
+}
+
 export async function handleGoalCommand(
   pi: GoalCommandPi,
   host: CommandHost,
@@ -135,79 +212,22 @@ export async function handleGoalCommand(
     ctx.ui.notify(formatGoalSummary(host.getGoal()));
     return;
   }
-
   if (trimmed === "clear") {
-    const goal = host.getGoal();
-    if (!goal) {
-      ctx.ui.notify("No goal is set.", "warning");
-      return;
-    }
-    host.clearGoal("command", ctx);
-    ctx.ui.notify("Goal cleared.");
+    clearGoalCommand(host, ctx);
     return;
   }
-
   if (trimmed === "copy") {
-    const goal = host.getGoal();
-    if (!goal) {
-      ctx.ui.notify("No goal is set.", "warning");
-      return;
-    }
-
-    const result = await copyText(goal.objective);
-    if (!isCurrentGeneration()) return;
-    if (!result.ok) {
-      ctx.ui.notify(
-        result.message
-          ? `Could not copy goal objective: ${result.message}`
-          : "Could not copy goal objective.",
-        "error",
-      );
-      return;
-    }
-    ctx.ui.notify("Goal objective copied.");
+    await copyGoalCommand(host, ctx, copyText, isCurrentGeneration);
     return;
   }
-
   if (trimmed === "resume cancel") {
-    const current = host.getGoal();
-    if (!current) {
-      ctx.ui.notify("No goal is set.", "warning");
-      return;
-    }
-    host.cancelProviderLimitAutoResume(current.goalId, ctx);
-    ctx.ui.notify("Provider-limit auto-resume canceled. Use /goal resume when ready.");
+    cancelAutoResumeCommand(host, ctx);
     return;
   }
-
   if (trimmed === "pause" || trimmed === "resume") {
-    const current = host.getGoal();
-    if (
-      trimmed === "resume" &&
-      current?.status === "active" &&
-      host.getGoalStartTurnStrategy() === "userFollowUp"
-    ) {
-      queueGoalUserTurn(pi, current);
-      ctx.ui.notify("Goal already active; queued a continuation.");
-      return;
-    }
-
-    if (trimmed === "resume" && current?.status === "paused") {
-      const result = host.resumeGoalWithContinuation(current.goalId, "command", ctx);
-      ctx.ui.notify(result.message, result.ok ? undefined : "warning");
-      return;
-    }
-
-    const result = updateGoalStatus(current, trimmed === "pause" ? "paused" : "active");
-    if (!result.ok || !result.goal) {
-      ctx.ui.notify(result.message, "warning");
-      return;
-    }
-    host.setGoal(result.goal, "command", ctx);
-    ctx.ui.notify(result.message);
+    changeGoalStatusCommand(pi, host, trimmed, ctx);
     return;
   }
-
   setObjectiveFromCommand(pi, host, trimmed, ctx);
 }
 

@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Cron } from "croner";
 import { nanoid } from "nanoid";
@@ -5,7 +6,13 @@ import type { AgentManager } from "./agent-manager.ts";
 import { resolveSpawnType } from "./agent-types.ts";
 import { resolveModel } from "./model-resolver.ts";
 import type { ScheduleStore } from "./schedule-store.ts";
-import type { IsolationMode, ScheduledSubagent, SubagentType, ThinkingLevel } from "./types.ts";
+import type {
+  AgentRecord,
+  IsolationMode,
+  ScheduledSubagent,
+  SubagentType,
+  ThinkingLevel,
+} from "./types.ts";
 
 export type ScheduleChangeEvent =
   | { type: "added"; job: ScheduledSubagent }
@@ -33,6 +40,10 @@ function durationUnitMs(unit: string | undefined): number {
   return Number.NaN;
 }
 
+export function createCronJob(expression: string, onTick?: () => void): Cron {
+  return onTick === undefined ? new Cron(expression) : new Cron(expression, onTick);
+}
+
 export interface NewJobInput {
   name: string;
   description: string;
@@ -52,9 +63,57 @@ export interface NewJobInput {
   daybreak?: boolean;
 }
 
+const FAILED_JOB_STATUSES: ReadonlySet<AgentRecord["status"]> = new Set([
+  "error",
+  "aborted",
+  "stopped",
+  "budget_exceeded",
+  "watchdog_stopped",
+]);
+
+function isFailedJobStatus(status: AgentRecord["status"] | undefined): boolean {
+  return status !== undefined && FAILED_JOB_STATUSES.has(status);
+}
+
+function scheduledJobModel(job: ScheduledSubagent, ctx: ExtensionContext): Model<Api> | undefined {
+  if (!job.model) return undefined;
+  const resolution = resolveModel(job.model, ctx.modelRegistry);
+  return resolution.tag === "resolved" ? resolution.model : undefined;
+}
+
+function spawnScheduledJob(
+  manager: AgentManager,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  job: ScheduledSubagent,
+  model: Model<Api> | undefined,
+): string {
+  const dispatch = resolveSpawnType(job.subagent_type);
+  if (!dispatch.ok) throw new Error(dispatch.message);
+  return manager.spawn(pi, ctx, dispatch.type, job.prompt, {
+    description: job.description,
+    ...(job.name.trim() !== "" && { name: job.name }),
+    isBackground: true,
+    bypassQueue: true,
+    model,
+    maxTurns: job.max_turns,
+    budgets: {
+      timeoutMs: job.timeout_ms,
+      maxToolCalls: job.max_tool_calls,
+      maxTokens: job.max_tokens,
+      idleTimeoutMs: job.idle_timeout_ms,
+    },
+    isolated: job.isolated,
+    thinkingLevel: job.thinking,
+    fastModeRequested: job.fast_mode,
+    daybreakRequested: job.daybreak,
+    isolation: job.isolation,
+  });
+}
+
 export class SubagentScheduler {
-  private jobs = new Map<string, Cron>();
-  private intervals = new Map<string, NodeJS.Timeout>();
+  private readonly jobs = new Map<string, Cron>();
+  private readonly intervals = new Map<string, NodeJS.Timeout>();
   private store: ScheduleStore | undefined;
   private pi: ExtensionAPI | undefined;
   private ctx: ExtensionContext | undefined;
@@ -183,12 +242,12 @@ export class SubagentScheduler {
       (updated) => {
         if (this.store === store) then?.(updated);
       },
-      (err) => {
+      (cause: unknown) => {
         if (this.store !== store) return;
         this.emit({
           type: "error",
           jobId: id,
-          error: err instanceof Error ? err.message : String(err),
+          error: cause instanceof Error ? cause.message : String(cause),
         });
       },
     );
@@ -199,7 +258,9 @@ export class SubagentScheduler {
     if (!store) return;
     try {
       if (job.scheduleType === "interval" && job.intervalMs) {
-        const t = setInterval(() => this.executeJob(job.id), job.intervalMs);
+        const t = setInterval(() => {
+          this.executeJob(job.id);
+        }, job.intervalMs);
         this.intervals.set(job.id, t);
       } else if (job.scheduleType === "once") {
         const target = new Date(job.schedule).getTime();
@@ -222,7 +283,9 @@ export class SubagentScheduler {
           });
         }
       } else {
-        const cron = new Cron(job.schedule, () => this.executeJob(job.id));
+        const cron = createCronJob(job.schedule, () => {
+          this.executeJob(job.id);
+        });
         this.jobs.set(job.id, cron);
       }
     } catch (err) {
@@ -259,41 +322,10 @@ export class SubagentScheduler {
 
     this.persist(store, id, { lastStatus: "running" });
 
-    let resolvedModel: any | undefined;
-    if (job.model) {
-      const resolution = resolveModel(job.model, ctx.modelRegistry);
-      switch (resolution.tag) {
-        case "resolved":
-          resolvedModel = resolution.model;
-          break;
-        case "error":
-          break;
-      }
-    }
-
+    const model = scheduledJobModel(job, ctx);
     let agentId: string;
     try {
-      const dispatch = resolveSpawnType(job.subagent_type);
-      if (!dispatch.ok) throw new Error(dispatch.message);
-      agentId = manager.spawn(pi, ctx, dispatch.type, job.prompt, {
-        description: job.description,
-        ...(job.name.trim() !== "" && { name: job.name }),
-        isBackground: true,
-        bypassQueue: true,
-        model: resolvedModel,
-        maxTurns: job.max_turns,
-        budgets: {
-          timeoutMs: job.timeout_ms,
-          maxToolCalls: job.max_tool_calls,
-          maxTokens: job.max_tokens,
-          idleTimeoutMs: job.idle_timeout_ms,
-        },
-        isolated: job.isolated,
-        thinkingLevel: job.thinking,
-        fastModeRequested: job.fast_mode,
-        daybreakRequested: job.daybreak,
-        isolation: job.isolation,
-      });
+      agentId = spawnScheduledJob(manager, pi, ctx, job, model);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       this.persist(store, id, { lastRun: new Date().toISOString(), lastStatus: "error" });
@@ -302,7 +334,10 @@ export class SubagentScheduler {
     }
 
     this.emit({ type: "fired", jobId: id, agentId, name: job.name });
+    this.trackJobRun(store, id, manager, agentId);
+  }
 
+  private trackJobRun(store: ScheduleStore, id: string, manager: AgentManager, agentId: string) {
     const record = manager.getRecord(agentId);
     const finalize = (status: "success" | "error") => {
       const next = this.getNextRun(id);
@@ -315,22 +350,17 @@ export class SubagentScheduler {
       });
     };
 
-    if (record?.promise) {
-      record.promise
-        .then(() => {
-          const r = manager.getRecord(agentId);
-          const failed =
-            r?.status === "error" ||
-            r?.status === "aborted" ||
-            r?.status === "stopped" ||
-            r?.status === "budget_exceeded" ||
-            r?.status === "watchdog_stopped";
-          finalize(failed ? "error" : "success");
-        })
-        .catch(() => finalize("error"));
-    } else {
+    if (!record?.promise) {
       finalize("success");
+      return;
     }
+    record.promise
+      .then(() => {
+        finalize(isFailedJobStatus(manager.getRecord(agentId)?.status) ? "error" : "success");
+      })
+      .catch(() => {
+        finalize("error");
+      });
   }
 
   private emit(event: ScheduleChangeEvent): void {
@@ -373,7 +403,7 @@ export class SubagentScheduler {
       };
     }
     try {
-      new Cron(expr, () => {});
+      createCronJob(expr);
       return { valid: true };
     } catch (e) {
       return { valid: false, error: e instanceof Error ? e.message : "Invalid cron expression" };
@@ -381,14 +411,14 @@ export class SubagentScheduler {
   }
 
   static parseRelativeTime(s: string): string | null {
-    const m = s.match(/^\+(\d+)(s|m|h|d)$/);
+    const m = /^\+(\d+)(s|m|h|d)$/.exec(s);
     if (!m) return null;
     const ms = parseInt(m[1], 10) * durationUnitMs(m[2]);
     return new Date(Date.now() + ms).toISOString();
   }
 
   static parseInterval(s: string): number | null {
-    const m = s.match(/^(\d+)(s|m|h|d)$/);
+    const m = /^(\d+)(s|m|h|d)$/.exec(s);
     if (!m) return null;
     return parseInt(m[1], 10) * durationUnitMs(m[2]);
   }

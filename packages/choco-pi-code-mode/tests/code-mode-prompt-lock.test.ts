@@ -24,8 +24,8 @@ test("before_agent_start keeps <code_mode_tools> stable after prepareLoadout unt
     label: "Late",
     description: "Late registered tool",
     parameters: hostParams(obj({})),
-    async execute() {
-      return { content: [], details: undefined };
+    execute() {
+      return Promise.resolve({ content: [], details: undefined });
     },
   };
   const probe = (registered?: readonly AgentTool[]): CodeModeToolDefinition => ({
@@ -33,8 +33,8 @@ test("before_agent_start keeps <code_mode_tools> stable after prepareLoadout unt
     usage: `await tools.probe() // registered=${(registered ?? []).map((tool) => tool.name).join(",")}`,
     deferLoading: false,
     kind: "function",
-    async invoke() {
-      return null;
+    invoke() {
+      return Promise.resolve(null);
     },
   });
   let registration: Awaited<ReturnType<typeof registerCodeModeTools>> | undefined;

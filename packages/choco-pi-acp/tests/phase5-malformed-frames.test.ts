@@ -30,7 +30,9 @@ async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), TEST_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          reject(new Error(`timed out: ${label}`));
+        }, TEST_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -123,7 +125,9 @@ function childExit(
     return Promise.resolve([child.exitCode, child.signalCode]);
   }
   return new Promise((resolve) => {
-    child.once("exit", (code, signal) => resolve([code, signal]));
+    child.once("exit", (code, signal) => {
+      resolve([code, signal]);
+    });
   });
 }
 
@@ -335,36 +339,8 @@ setInterval(() => {}, 1_000);
   }
 });
 
-test("malformed Pi RPC after JSON starts settles its session and dialogs while a healthy session survives", async () => {
-  const root = mkdtempSync(join(tmpdir(), "choco-pi-phase5-pi-malformed-"));
-  const previousHome = process.env.HOME;
-  process.env.HOME = root;
-  const sentinel = join(root, "must-not-exist");
-  const maliciousLine = `not-json; require("node:fs").writeFileSync(${JSON.stringify(
-    sentinel,
-  )}, "executed")`;
-  let affectedProc: PiRpcProcess | undefined;
-  let healthyProc: PiRpcProcess | undefined;
-  let elicitationCount = 0;
-  const conn: AcpConnection = {
-    async sessionUpdate() {},
-    unstable_createElicitation() {
-      elicitationCount += 1;
-      return new Promise<never>(() => {});
-    },
-    requestPermission() {
-      return new Promise<never>(() => {});
-    },
-  };
-
-  try {
-    affectedProc = await bounded(
-      PiRpcProcess.spawn({
-        cwd: root,
-        piCommand: executable(
-          root,
-          "affected-pi",
-          `
+function affectedPiScript(maliciousLine: string): string {
+  return `
 const readline = require("node:readline");
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 send({ type: "ready" });
@@ -378,18 +354,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (request.type === "get_state") process.stdout.write(${JSON.stringify(maliciousLine)} + "\\n");
 });
-`,
-        ),
-      }),
-      "spawn affected Pi",
-    );
-    healthyProc = await bounded(
-      PiRpcProcess.spawn({
-        cwd: root,
-        piCommand: executable(
-          root,
-          "healthy-pi",
-          `
+`;
+}
+
+const HEALTHY_PI_SCRIPT = `
 const readline = require("node:readline");
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
@@ -399,26 +367,63 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   send({ type: "agent_start" });
   send({ type: "agent_settled" });
 });
-`,
-        ),
-      }),
-      "spawn healthy Pi",
-    );
+`;
 
-    const affectedSession = new PiAcpSession({
-      sessionId: `phase5-malformed-affected-${randomUUID()}`,
-      cwd: root,
-      mcpServers: [],
-      proc: affectedProc,
-      conn,
-    });
-    const healthySession = new PiAcpSession({
-      sessionId: `phase5-malformed-healthy-${randomUUID()}`,
-      cwd: root,
-      mcpServers: [],
-      proc: healthyProc,
-      conn,
-    });
+function spawnScriptedPi(
+  root: string,
+  label: "affected" | "healthy",
+  script: string,
+): Promise<PiRpcProcess> {
+  return bounded(
+    PiRpcProcess.spawn({ cwd: root, piCommand: executable(root, `${label}-pi`, script) }),
+    `spawn ${label} Pi`,
+  );
+}
+
+function scriptedSession(label: string, root: string, proc: PiRpcProcess, conn: AcpConnection) {
+  return new PiAcpSession({
+    sessionId: `phase5-malformed-${label}-${randomUUID()}`,
+    cwd: root,
+    mcpServers: [],
+    proc,
+    conn,
+  });
+}
+
+type HangingDialogConnection = { conn: AcpConnection; elicitations: () => number };
+
+function hangingDialogConnection(): HangingDialogConnection {
+  let elicitationCount = 0;
+  const conn: AcpConnection = {
+    async sessionUpdate() {},
+    unstable_createElicitation() {
+      elicitationCount += 1;
+      return new Promise<never>(() => {});
+    },
+    requestPermission() {
+      return new Promise<never>(() => {});
+    },
+  };
+  return { conn, elicitations: () => elicitationCount };
+}
+
+test("malformed Pi RPC after JSON starts settles its session and dialogs while a healthy session survives", async () => {
+  const root = mkdtempSync(join(tmpdir(), "choco-pi-phase5-pi-malformed-"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  const sentinel = join(root, "must-not-exist");
+  const maliciousLine = `not-json; require("node:fs").writeFileSync(${JSON.stringify(
+    sentinel,
+  )}, "executed")`;
+  let affectedProc: PiRpcProcess | undefined;
+  let healthyProc: PiRpcProcess | undefined;
+  const { conn, elicitations } = hangingDialogConnection();
+
+  try {
+    affectedProc = await spawnScriptedPi(root, "affected", affectedPiScript(maliciousLine));
+    healthyProc = await spawnScriptedPi(root, "healthy", HEALTHY_PI_SCRIPT);
+    const affectedSession = scriptedSession("affected", root, affectedProc, conn);
+    const healthySession = scriptedSession("healthy", root, healthyProc, conn);
 
     assert.equal(
       await bounded(healthySession.prompt("before"), "healthy prompt before"),
@@ -426,7 +431,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     );
     const active = affectedSession.prompt("active");
     const queued = affectedSession.prompt("queued");
-    await waitUntil(() => elicitationCount === 1, "affected session opened dialog");
+    await waitUntil(() => elicitations() === 1, "affected session opened dialog");
     assert.equal(extensionUiActive(affectedSession), 1);
 
     await assert.rejects(

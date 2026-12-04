@@ -9,8 +9,7 @@ import {
 import type { PrototypeTransport } from "./protocol.ts";
 import { isWireEvent, isTextFrame, type WireEvent } from "./wire.ts";
 
-export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTransport> {
-  signal.throwIfAborted();
+function openPrototypeSocket(): WebSocket {
   const credential = readStoredCredential("openai-codex");
   if (credential?.type !== "oauth" || credential.expires <= Date.now() + 120000) {
     throw new Error("prototype_requires_existing_unexpired_codex_login");
@@ -22,9 +21,51 @@ export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTr
     credential.access,
     randomUUID(),
   );
-  const socket = new WebSocket(resolveCodexWebSocketUrl(undefined), {
+  return new WebSocket(resolveCodexWebSocketUrl(undefined), {
     headers: Object.fromEntries(headers),
   });
+}
+
+function waitForSocketOpen(socket: WebSocket, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const opened = () => {
+      cleanup();
+      resolve();
+    };
+    const failed = () => {
+      cleanup();
+      reject(new Error("prototype_websocket_connect_failure"));
+    };
+    const cleanup = () => {
+      socket.removeEventListener("open", opened);
+      socket.removeEventListener("error", failed);
+      socket.removeEventListener("close", failed);
+      signal.removeEventListener("abort", failed);
+    };
+    socket.addEventListener("open", opened, { once: true });
+    socket.addEventListener("error", failed, { once: true });
+    socket.addEventListener("close", failed, { once: true });
+    signal.addEventListener("abort", failed, { once: true });
+  });
+}
+
+async function* readerEvents(
+  reader: ReadableStreamDefaultReader<WireEvent>,
+): AsyncGenerator<WireEvent> {
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTransport> {
+  signal.throwIfAborted();
+  const socket = openPrototypeSocket();
   let ended = false;
   let controller: ReadableStreamDefaultController<WireEvent>;
   const events = new ReadableStream<WireEvent>({
@@ -53,7 +94,7 @@ export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTr
         fail();
         return;
       }
-      const parsed = JSON.parse(event.data);
+      const parsed: unknown = JSON.parse(event.data);
       if (!isWireEvent(parsed)) {
         fail();
         return;
@@ -67,26 +108,7 @@ export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTr
   signal.addEventListener("abort", close, { once: true });
   const reader = events.getReader();
   try {
-    await new Promise<void>((resolve, reject) => {
-      const opened = () => {
-        cleanup();
-        resolve();
-      };
-      const failed = () => {
-        cleanup();
-        reject(new Error("prototype_websocket_connect_failure"));
-      };
-      const cleanup = () => {
-        socket.removeEventListener("open", opened);
-        socket.removeEventListener("error", failed);
-        socket.removeEventListener("close", failed);
-        signal.removeEventListener("abort", failed);
-      };
-      socket.addEventListener("open", opened, { once: true });
-      socket.addEventListener("error", failed, { once: true });
-      socket.addEventListener("close", failed, { once: true });
-      signal.addEventListener("abort", failed, { once: true });
-    });
+    await waitForSocketOpen(socket, signal);
     signal.throwIfAborted();
     socket.addEventListener("error", fail);
   } catch (error) {
@@ -95,17 +117,7 @@ export async function connectPrototype(signal: AbortSignal): Promise<PrototypeTr
     throw error;
   }
   return {
-    events: (async function* () {
-      try {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) return;
-          yield next.value;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    })(),
+    events: readerEvents(reader),
     send(event) {
       signal.throwIfAborted();
       if (ended) throw new Error("prototype_socket_closed");

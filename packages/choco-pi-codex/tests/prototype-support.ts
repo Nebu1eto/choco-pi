@@ -21,7 +21,9 @@ export function scriptedTransport(
     send(event) {
       if (closed) throw new Error("test_transport_closed");
       sent.push(event);
-      onSend(event, (value) => controller.enqueue(value));
+      onSend(event, (value) => {
+        controller.enqueue(value);
+      });
     },
     close() {
       if (!closed) {
@@ -52,7 +54,7 @@ export function demoServer(mode: PrototypeMode) {
       const input = event.input[0];
       assert.ok(input && "output" in input);
       emit({ type: "response.created", response: { id: "r2" } });
-      const output = JSON.parse(input.output);
+      const output: unknown = JSON.parse(input.output);
       assert.ok(isDemoOutput(output));
       emit({ type: "response.output_text.delta", delta: `Synthetic: ${output.marker}` });
       emit({ type: "response.completed", response: { id: "r2" } });

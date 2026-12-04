@@ -1,11 +1,25 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+  arr,
+  bool,
+  compile,
+  lit,
+  map,
+  obj,
+  oneOf,
+  opt,
+  str,
+  tuple,
+  type Static,
+} from "@earendil-works/pi-schema";
+import {
+  finite,
   isBoolean,
   isFiniteNumber,
   isObjectRecord,
   isString,
-  isStringArray,
+  type LspBoundaryValue,
 } from "./runtime-guards.ts";
 import { getProjectDataDir } from "./file-utils.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -83,6 +97,63 @@ interface PersistedCallGraph {
 }
 
 export const CALL_GRAPH_CACHE_VERSION = 5;
+
+const PersistedEdgeSchema = obj(
+  {
+    callerFile: str(),
+    callerSymbol: opt(str()),
+    callerKey: str(),
+    callerKind: opt(str()),
+    callerLine: opt(finite()),
+    callerColumn: opt(finite()),
+    calleeFile: str(),
+    calleeSymbol: str(),
+    calleeKey: str(),
+    calleeKind: opt(str()),
+    calleeLine: opt(finite()),
+    calleeColumn: opt(finite()),
+    evidenceKind: opt(oneOf(["calls", "references", "mixed"])),
+    resolution: opt(oneOf(["exact", "import", "receiver-type", "name-only", "unresolved"])),
+    evidenceCount: opt(finite()),
+    weight: finite(),
+  },
+  { open: true },
+);
+const PersistedCoverageSchema = obj(
+  {
+    totalEvidence: opt(finite()),
+    callsEvidence: opt(finite()),
+    referencesEvidence: opt(finite()),
+    eligibleEvidence: opt(finite()),
+    resolvedEvidence: opt(finite()),
+    unresolvedEvidence: opt(finite()),
+    typeOnlyEvidence: opt(finite()),
+    unsupportedEvidence: opt(finite()),
+    sameFileEvidence: opt(finite()),
+    duplicateEvidence: opt(finite()),
+    complete: opt(bool()),
+    languages: opt(map(oneOf(["complete", "partial", "unavailable"]))),
+  },
+  { open: true },
+);
+const PersistedCallGraphSchema = obj(
+  {
+    version: lit(CALL_GRAPH_CACHE_VERSION),
+    builtAt: str(),
+    reviewGraphVersion: str(),
+    reviewGraphSignature: str(),
+    edges: arr(PersistedEdgeSchema),
+    callees: arr(tuple([str(), arr(str())])),
+    callers: arr(tuple([str(), arr(str())])),
+    inDegree: arr(tuple([str(), finite()])),
+    totalRefs: opt(finite()),
+    unresolvedRefs: opt(finite()),
+    coverage: opt(PersistedCoverageSchema),
+  },
+  { open: true },
+);
+type PersistedCallGraphRecord = Static<typeof PersistedCallGraphSchema>;
+const isPersistedCallGraphRecord = compile(PersistedCallGraphSchema).check;
 
 export type ImpactSeverity = "WillBreak" | "MayBreak" | "Review";
 
@@ -318,178 +389,272 @@ function findEnclosingSymbol(symbols: Symbol[], refLine: number): Symbol | undef
   return best;
 }
 
-export function buildCallGraph(
-  allSymbols: Map<string, Symbol[]>,
-  allRefs: Map<string, SymbolRef[]>,
-  inputCoverage?: CallGraphEvidenceCoverage,
-): FunctionCallGraph {
+type DefIndex = ReturnType<typeof buildDefIndex>;
+
+type CoverageCounter =
+  | "totalEvidence"
+  | "callsEvidence"
+  | "referencesEvidence"
+  | "eligibleEvidence"
+  | "resolvedEvidence"
+  | "unresolvedEvidence"
+  | "typeOnlyEvidence"
+  | "unsupportedEvidence"
+  | "sameFileEvidence"
+  | "duplicateEvidence";
+
+interface CallGraphBuild {
+  readonly defIndex: DefIndex;
+  readonly hasInputCoverage: boolean;
+  readonly coverage: CallGraphEvidenceCoverage;
+  readonly callees: Map<SymbolKey, Set<SymbolKey>>;
+  readonly callers: Map<SymbolKey, Set<SymbolKey>>;
+  readonly inDegree: Map<SymbolKey, number>;
+  readonly edgeByPair: Map<string, ResolvedCallEdge>;
+  unresolvedRefs: number;
+  totalRefs: number;
+}
+
+interface CallerFile {
+  readonly callerFile: string;
+  readonly callerFileKey: string;
+  readonly callerSymbols: Symbol[];
+}
+
+interface CalleeCandidate {
+  callee: Symbol;
+  resolution: SymbolResolution;
+  candidateCount: number;
+}
+
+type CalleeResolution =
+  | { kind: "unresolved" }
+  | { kind: "unsupported" }
+  | { kind: "candidates"; candidates: CalleeCandidate[] };
+
+const UNRESOLVED_CALLEE: CalleeResolution = { kind: "unresolved" };
+const UNSUPPORTED_CALLEE: CalleeResolution = { kind: "unsupported" };
+
+function emptyEvidenceCoverage(): CallGraphEvidenceCoverage {
+  return {
+    totalEvidence: 0,
+    callsEvidence: 0,
+    referencesEvidence: 0,
+    eligibleEvidence: 0,
+    resolvedEvidence: 0,
+    unresolvedEvidence: 0,
+    typeOnlyEvidence: 0,
+    unsupportedEvidence: 0,
+    sameFileEvidence: 0,
+    duplicateEvidence: 0,
+    complete: false,
+  };
+}
+
+function canonicalizeSymbolFiles(allSymbols: Map<string, Symbol[]>): Map<string, Symbol[]> {
   const canonicalSymbols = new Map<string, Symbol[]>();
-  for (const [filePath, symbols] of allSymbols)
+  for (const [filePath, symbols] of allSymbols) {
     canonicalSymbols.set(normalizeMapKey(filePath), symbols);
-  const defIndex = buildDefIndex(canonicalSymbols);
-  const callees = new Map<SymbolKey, Set<SymbolKey>>();
-  const callers = new Map<SymbolKey, Set<SymbolKey>>();
-  const inDegree = new Map<SymbolKey, number>();
-  const edgeByPair = new Map<string, ResolvedCallEdge>();
-  let unresolvedRefs = 0;
-  let totalRefs = 0;
-  const hasInputCoverage = inputCoverage !== undefined;
-  const coverage: CallGraphEvidenceCoverage = inputCoverage
-    ? { ...inputCoverage }
-    : {
-        totalEvidence: 0,
-        callsEvidence: 0,
-        referencesEvidence: 0,
-        eligibleEvidence: 0,
-        resolvedEvidence: 0,
-        unresolvedEvidence: 0,
-        typeOnlyEvidence: 0,
-        unsupportedEvidence: 0,
-        sameFileEvidence: 0,
-        duplicateEvidence: 0,
-        complete: false,
-      };
-
-  for (const [callerFile, refs] of allRefs) {
-    const callerFileKey = normalizeMapKey(callerFile);
-    const callerSymbols = canonicalSymbols.get(callerFileKey) ?? [];
-    for (const ref of refs) {
-      totalRefs++;
-      if (!hasInputCoverage) {
-        coverage.totalEvidence++;
-        if (ref.evidenceKind === "references" || ref.referenceKind === "type")
-          coverage.referencesEvidence++;
-        else coverage.callsEvidence++;
-      }
-      if (ref.referenceKind === "type") {
-        if (!hasInputCoverage) coverage.typeOnlyEvidence++;
-        continue;
-      }
-      if (ref.evidenceKind && ref.referenceKind !== "call") {
-        if (!hasInputCoverage) coverage.unsupportedEvidence++;
-        continue;
-      }
-
-      const candidates: Array<{
-        callee: Symbol;
-        resolution: SymbolResolution;
-        candidateCount: number;
-      }> = [];
-      if (ref.targetId) {
-        const callee = defIndex.byId.get(ref.targetId);
-        if (!callee || ref.resolution === "name-only" || ref.resolution === "unresolved") {
-          if (!hasInputCoverage) {
-            unresolvedRefs++;
-            coverage.unresolvedEvidence++;
-          }
-          continue;
-        }
-        candidates.push({
-          callee,
-          resolution: ref.resolution ?? "exact",
-          candidateCount: 1,
-        });
-      } else {
-        const refName = ref.symbolName ?? parseSymbolKey(ref.symbolId, callerFile).symbolName ?? "";
-        if (STDLIB_NAMES.has(refName) || !refName) {
-          if (!hasInputCoverage) coverage.unsupportedEvidence++;
-          continue;
-        }
-        const defs = defIndex.byName.get(refName);
-        if (!defs || defs.length === 0) {
-          if (!hasInputCoverage) {
-            unresolvedRefs++;
-            coverage.unresolvedEvidence++;
-          }
-          continue;
-        }
-        const crossFileDefs = defs
-          .map((id) => defIndex.byId.get(id))
-          .filter(
-            (candidate): candidate is Symbol =>
-              candidate !== undefined && normalizeMapKey(candidate.filePath) !== callerFileKey,
-          );
-        if (crossFileDefs.length === 0) {
-          if (!hasInputCoverage) coverage.unsupportedEvidence++;
-          continue;
-        }
-        const resolution: SymbolResolution = crossFileDefs.length === 1 ? "exact" : "name-only";
-        for (const callee of crossFileDefs) {
-          candidates.push({ callee, resolution, candidateCount: crossFileDefs.length });
-        }
-      }
-
-      if (ref.evidenceKind && candidates.some(({ resolution }) => resolution === "name-only")) {
-        if (!hasInputCoverage) {
-          unresolvedRefs++;
-          coverage.unresolvedEvidence++;
-        }
-        continue;
-      }
-      const caller = ref.callerSymbolId ? defIndex.byId.get(ref.callerSymbolId) : undefined;
-      const enclosing = caller ?? findEnclosingSymbol(callerSymbols, ref.line);
-      const callerKey: SymbolKey = enclosing?.id ?? `file:${callerFile}`;
-      let producedEdge = false;
-      let duplicateRef = false;
-      for (const { callee, resolution, candidateCount } of candidates) {
-        if (normalizeMapKey(callee.filePath) === callerFileKey) {
-          coverage.sameFileEvidence++;
-          if (hasInputCoverage) {
-            coverage.eligibleEvidence--;
-            coverage.resolvedEvidence--;
-          }
-          continue;
-        }
-        producedEdge = true;
-        const pairKey = `${callerKey}\u0000${callee.id}`;
-        const existing = edgeByPair.get(pairKey);
-        if (existing) {
-          existing.evidenceCount = (existing.evidenceCount ?? 1) + 1;
-          existing.evidenceKind =
-            existing.evidenceKind === ref.evidenceKind ? existing.evidenceKind : "mixed";
-          duplicateRef = true;
-          continue;
-        }
-
-        const weight = ref.evidenceKind ? 1 : 1 / Math.max(1, candidateCount);
-        const edge: ResolvedCallEdge = {
-          callerFile,
-          callerSymbol: enclosing?.name,
-          callerKey,
-          callerKind: enclosing?.kind,
-          callerLine: enclosing?.line,
-          callerColumn: enclosing?.column,
-          calleeFile: callee.filePath,
-          calleeSymbol: callee.name,
-          calleeKey: callee.id,
-          calleeKind: callee.kind,
-          calleeLine: callee.line,
-          calleeColumn: callee.column,
-          evidenceKind: ref.evidenceKind,
-          resolution,
-          evidenceCount: 1,
-          weight,
-        };
-        edgeByPair.set(pairKey, edge);
-
-        const callerCallees = callees.get(callerKey) ?? new Set<SymbolKey>();
-        callerCallees.add(callee.id);
-        callees.set(callerKey, callerCallees);
-        const calleeCallers = callers.get(callee.id) ?? new Set<SymbolKey>();
-        calleeCallers.add(callerKey);
-        callers.set(callee.id, calleeCallers);
-        inDegree.set(callee.id, (inDegree.get(callee.id) ?? 0) + weight);
-      }
-      if (!hasInputCoverage && producedEdge) {
-        coverage.eligibleEvidence++;
-        coverage.resolvedEvidence++;
-        if (duplicateRef) coverage.duplicateEvidence++;
-      }
-      if (hasInputCoverage && producedEdge && duplicateRef) coverage.duplicateEvidence++;
-    }
   }
+  return canonicalSymbols;
+}
 
-  if (hasInputCoverage) totalRefs = coverage.totalEvidence;
+function countOwnEvidence(build: CallGraphBuild, counter: CoverageCounter): void {
+  if (!build.hasInputCoverage) build.coverage[counter] += 1;
+}
+
+function countUnresolvedReference(build: CallGraphBuild): void {
+  if (build.hasInputCoverage) return;
+  build.unresolvedRefs += 1;
+  build.coverage.unresolvedEvidence += 1;
+}
+
+function countEvidenceKind(build: CallGraphBuild, ref: SymbolRef): void {
+  countOwnEvidence(build, "totalEvidence");
+  const isReference = ref.evidenceKind === "references" || ref.referenceKind === "type";
+  countOwnEvidence(build, isReference ? "referencesEvidence" : "callsEvidence");
+}
+
+function resolveTargetedCallee(
+  defIndex: DefIndex,
+  ref: SymbolRef,
+  targetId: string,
+): CalleeResolution {
+  const callee = defIndex.byId.get(targetId);
+  if (!callee || ref.resolution === "name-only" || ref.resolution === "unresolved") {
+    return UNRESOLVED_CALLEE;
+  }
+  return {
+    kind: "candidates",
+    candidates: [{ callee, resolution: ref.resolution ?? "exact", candidateCount: 1 }],
+  };
+}
+
+function resolveCalleesByName(
+  defIndex: DefIndex,
+  file: CallerFile,
+  ref: SymbolRef,
+): CalleeResolution {
+  const refName = ref.symbolName ?? parseSymbolKey(ref.symbolId, file.callerFile).symbolName ?? "";
+  if (STDLIB_NAMES.has(refName) || !refName) return UNSUPPORTED_CALLEE;
+  const defs = defIndex.byName.get(refName);
+  if (!defs || defs.length === 0) return UNRESOLVED_CALLEE;
+  const crossFileDefs = defs
+    .map((id) => defIndex.byId.get(id))
+    .filter(
+      (candidate): candidate is Symbol =>
+        candidate !== undefined && normalizeMapKey(candidate.filePath) !== file.callerFileKey,
+    );
+  if (crossFileDefs.length === 0) return UNSUPPORTED_CALLEE;
+  const resolution: SymbolResolution = crossFileDefs.length === 1 ? "exact" : "name-only";
+  return {
+    kind: "candidates",
+    candidates: crossFileDefs.map((callee) => ({
+      callee,
+      resolution,
+      candidateCount: crossFileDefs.length,
+    })),
+  };
+}
+
+function resolveCallees(defIndex: DefIndex, file: CallerFile, ref: SymbolRef): CalleeResolution {
+  if (ref.targetId) return resolveTargetedCallee(defIndex, ref, ref.targetId);
+  return resolveCalleesByName(defIndex, file, ref);
+}
+
+function countSameFileEvidence(build: CallGraphBuild): void {
+  build.coverage.sameFileEvidence += 1;
+  if (!build.hasInputCoverage) return;
+  build.coverage.eligibleEvidence -= 1;
+  build.coverage.resolvedEvidence -= 1;
+}
+
+function mergeDuplicateEdge(build: CallGraphBuild, pairKey: string, ref: SymbolRef): boolean {
+  const existing = build.edgeByPair.get(pairKey);
+  if (!existing) return false;
+  existing.evidenceCount = (existing.evidenceCount ?? 1) + 1;
+  existing.evidenceKind =
+    existing.evidenceKind === ref.evidenceKind ? existing.evidenceKind : "mixed";
+  return true;
+}
+
+function addToAdjacency(
+  map: Map<SymbolKey, Set<SymbolKey>>,
+  key: SymbolKey,
+  value: SymbolKey,
+): void {
+  const values = map.get(key) ?? new Set<SymbolKey>();
+  values.add(value);
+  map.set(key, values);
+}
+
+interface CallSite {
+  readonly file: CallerFile;
+  readonly ref: SymbolRef;
+  readonly enclosing: Symbol | undefined;
+  readonly callerKey: SymbolKey;
+}
+
+function insertCallEdge(
+  build: CallGraphBuild,
+  site: CallSite,
+  candidate: CalleeCandidate,
+  pairKey: string,
+): void {
+  const { enclosing, callerKey, ref } = site;
+  const { callee, resolution, candidateCount } = candidate;
+  const weight = ref.evidenceKind ? 1 : 1 / Math.max(1, candidateCount);
+  build.edgeByPair.set(pairKey, {
+    callerFile: site.file.callerFile,
+    callerSymbol: enclosing?.name,
+    callerKey,
+    callerKind: enclosing?.kind,
+    callerLine: enclosing?.line,
+    callerColumn: enclosing?.column,
+    calleeFile: callee.filePath,
+    calleeSymbol: callee.name,
+    calleeKey: callee.id,
+    calleeKind: callee.kind,
+    calleeLine: callee.line,
+    calleeColumn: callee.column,
+    evidenceKind: ref.evidenceKind,
+    resolution,
+    evidenceCount: 1,
+    weight,
+  });
+  addToAdjacency(build.callees, callerKey, callee.id);
+  addToAdjacency(build.callers, callee.id, callerKey);
+  build.inDegree.set(callee.id, (build.inDegree.get(callee.id) ?? 0) + weight);
+}
+
+function countEdgeEvidence(
+  build: CallGraphBuild,
+  producedEdge: boolean,
+  duplicateRef: boolean,
+): void {
+  if (!producedEdge) return;
+  if (!build.hasInputCoverage) {
+    build.coverage.eligibleEvidence += 1;
+    build.coverage.resolvedEvidence += 1;
+  }
+  if (duplicateRef) build.coverage.duplicateEvidence += 1;
+}
+
+function callSiteFor(build: CallGraphBuild, file: CallerFile, ref: SymbolRef): CallSite {
+  const caller = ref.callerSymbolId ? build.defIndex.byId.get(ref.callerSymbolId) : undefined;
+  const enclosing = caller ?? findEnclosingSymbol(file.callerSymbols, ref.line);
+  return { file, ref, enclosing, callerKey: enclosing?.id ?? `file:${file.callerFile}` };
+}
+
+function addCallEdges(build: CallGraphBuild, site: CallSite, candidates: CalleeCandidate[]): void {
+  let producedEdge = false;
+  let duplicateRef = false;
+  for (const candidate of candidates) {
+    if (normalizeMapKey(candidate.callee.filePath) === site.file.callerFileKey) {
+      countSameFileEvidence(build);
+      continue;
+    }
+    producedEdge = true;
+    const pairKey = `${site.callerKey}\u0000${candidate.callee.id}`;
+    if (mergeDuplicateEdge(build, pairKey, site.ref)) {
+      duplicateRef = true;
+      continue;
+    }
+    insertCallEdge(build, site, candidate, pairKey);
+  }
+  countEdgeEvidence(build, producedEdge, duplicateRef);
+}
+
+function recordReference(build: CallGraphBuild, file: CallerFile, ref: SymbolRef): void {
+  build.totalRefs += 1;
+  countEvidenceKind(build, ref);
+  if (ref.referenceKind === "type") {
+    countOwnEvidence(build, "typeOnlyEvidence");
+    return;
+  }
+  if (ref.evidenceKind && ref.referenceKind !== "call") {
+    countOwnEvidence(build, "unsupportedEvidence");
+    return;
+  }
+  const resolved = resolveCallees(build.defIndex, file, ref);
+  if (resolved.kind === "unsupported") {
+    countOwnEvidence(build, "unsupportedEvidence");
+    return;
+  }
+  const ambiguousEvidence =
+    resolved.kind === "candidates" &&
+    Boolean(ref.evidenceKind) &&
+    resolved.candidates.some(({ resolution }) => resolution === "name-only");
+  if (resolved.kind === "unresolved" || ambiguousEvidence) {
+    countUnresolvedReference(build);
+    return;
+  }
+  addCallEdges(build, callSiteFor(build, file, ref), resolved.candidates);
+}
+
+function finishCallGraph(build: CallGraphBuild, symbolFileCount: number): FunctionCallGraph {
+  const { coverage, hasInputCoverage } = build;
+  if (hasInputCoverage) build.totalRefs = coverage.totalEvidence;
   const languagesKnownComplete = Object.values(coverage.languages ?? {}).every(
     (status) => status === "complete",
   );
@@ -498,18 +663,47 @@ export function buildCallGraph(
     hasInputCoverage &&
     coverage.unsupportedEvidence === 0 &&
     languagesKnownComplete &&
-    (allSymbols.size > 0 || coverage.totalEvidence > 0);
+    (symbolFileCount > 0 || coverage.totalEvidence > 0);
 
   return {
-    callees,
-    callers,
-    inDegree,
-    edges: [...edgeByPair.values()],
-    unresolvedRefs: hasInputCoverage ? coverage.unresolvedEvidence : unresolvedRefs,
-    totalRefs,
+    callees: build.callees,
+    callers: build.callers,
+    inDegree: build.inDegree,
+    edges: [...build.edgeByPair.values()],
+    unresolvedRefs: hasInputCoverage ? coverage.unresolvedEvidence : build.unresolvedRefs,
+    totalRefs: build.totalRefs,
     coverage,
     builtAt: new Date().toISOString(),
   };
+}
+
+export function buildCallGraph(
+  allSymbols: Map<string, Symbol[]>,
+  allRefs: Map<string, SymbolRef[]>,
+  inputCoverage?: CallGraphEvidenceCoverage,
+): FunctionCallGraph {
+  const canonicalSymbols = canonicalizeSymbolFiles(allSymbols);
+  const build: CallGraphBuild = {
+    defIndex: buildDefIndex(canonicalSymbols),
+    hasInputCoverage: inputCoverage !== undefined,
+    coverage: inputCoverage ? { ...inputCoverage } : emptyEvidenceCoverage(),
+    callees: new Map(),
+    callers: new Map(),
+    inDegree: new Map(),
+    edgeByPair: new Map(),
+    unresolvedRefs: 0,
+    totalRefs: 0,
+  };
+  for (const [callerFile, refs] of allRefs) {
+    const callerFileKey = normalizeMapKey(callerFile);
+    const file: CallerFile = {
+      callerFile,
+      callerFileKey,
+      callerSymbols: canonicalSymbols.get(callerFileKey) ?? [],
+    };
+    for (const ref of refs) recordReference(build, file, ref);
+  }
+  return finishCallGraph(build, allSymbols.size);
 }
 
 function cacheFilePath(cwd: string): string {
@@ -604,210 +798,260 @@ function countsMatch(left: number, right: number): boolean {
   return Math.abs(left - right) <= 1e-9 * Math.max(1, Math.abs(left), Math.abs(right));
 }
 
-function validatePersistedCallGraph(
-  raw: PersistedCallGraph,
-  coverage: CallGraphEvidenceCoverage,
-): boolean {
-  const nonEmptyString = <T>(value: T): value is T & string =>
-    isString(value) && value.trim().length > 0;
-  const enumValue = <T, U extends string>(value: T, values: readonly U[]): value is T & U =>
-    isString(value) && values.some((candidate) => String(candidate) === value);
-  const edgeKinds = ["calls", "references", "mixed"] as const;
-  const resolutions = ["exact", "import", "receiver-type", "name-only", "unresolved"] as const;
+function nonEmptyString<T>(value: T): value is T & string {
+  return isString(value) && value.trim().length > 0;
+}
+
+function enumValue<U extends string>(value: LspBoundaryValue, values: readonly U[]): value is U {
+  return isString(value) && values.some((candidate) => candidate === value);
+}
+
+const EDGE_EVIDENCE_KINDS = ["calls", "references", "mixed"] as const;
+const EDGE_RESOLUTIONS = ["exact", "import", "receiver-type", "name-only", "unresolved"] as const;
+const LANGUAGE_COVERAGE_STATUSES = ["complete", "partial", "unavailable"] as const;
+const COVERAGE_COUNTERS: readonly CoverageCounter[] = [
+  "totalEvidence",
+  "callsEvidence",
+  "referencesEvidence",
+  "eligibleEvidence",
+  "resolvedEvidence",
+  "unresolvedEvidence",
+  "typeOnlyEvidence",
+  "unsupportedEvidence",
+  "sameFileEvidence",
+  "duplicateEvidence",
+];
+
+type PersistedEdgeRecord = PersistedCallGraphRecord["edges"][number];
+
+function hasValidCacheHeader(raw: PersistedCallGraphRecord): boolean {
   if (!raw || raw.version !== CALL_GRAPH_CACHE_VERSION || !nonEmptyString(raw.builtAt))
     return false;
-  if (!nonEmptyString(raw.reviewGraphVersion) || !nonEmptyString(raw.reviewGraphSignature))
+  if (!nonEmptyString(raw.reviewGraphVersion) || !nonEmptyString(raw.reviewGraphSignature)) {
     return false;
-  if (
-    raw.coverage !== undefined &&
-    (!raw.coverage || !isObjectRecord(raw.coverage) || Array.isArray(raw.coverage))
-  )
-    return false;
-  if (
-    !Array.isArray(raw.edges) ||
-    !Array.isArray(raw.callees) ||
-    !Array.isArray(raw.callers) ||
-    !Array.isArray(raw.inDegree)
-  )
-    return false;
-  const coverageValues = [
-    coverage.totalEvidence,
-    coverage.callsEvidence,
-    coverage.referencesEvidence,
-    coverage.eligibleEvidence,
-    coverage.resolvedEvidence,
-    coverage.unresolvedEvidence,
-    coverage.typeOnlyEvidence,
-    coverage.unsupportedEvidence,
-    coverage.sameFileEvidence,
-    coverage.duplicateEvidence,
-  ];
-  if (!isBoolean(coverage.complete) || coverageValues.some((value) => !finiteCount(value)))
-    return false;
-  if (
-    coverage.languages !== undefined &&
-    (!coverage.languages ||
-      !isObjectRecord(coverage.languages) ||
-      Array.isArray(coverage.languages) ||
-      Object.entries(coverage.languages).some(
-        ([language, status]) =>
-          !nonEmptyString(language) ||
-          !enumValue(status, ["complete", "partial", "unavailable"] as const),
-      ))
-  )
-    return false;
+  }
+  const coverageIsRecord =
+    Boolean(raw.coverage) && isObjectRecord(raw.coverage) && !Array.isArray(raw.coverage);
+  if (raw.coverage !== undefined && !coverageIsRecord) return false;
+  return (
+    Array.isArray(raw.edges) &&
+    Array.isArray(raw.callees) &&
+    Array.isArray(raw.callers) &&
+    Array.isArray(raw.inDegree)
+  );
+}
+
+function hasValidCoverageLanguages(languages: CallGraphEvidenceCoverage["languages"]): boolean {
+  if (languages === undefined) return true;
+  if (!languages || !isObjectRecord(languages) || Array.isArray(languages)) return false;
+  return Object.entries(languages).every(
+    ([language, status]) =>
+      nonEmptyString(language) && enumValue(status, LANGUAGE_COVERAGE_STATUSES),
+  );
+}
+
+function classifiedEvidence(coverage: CallGraphEvidenceCoverage, resolvedEvidence: number): number {
+  return (
+    resolvedEvidence +
+    coverage.unresolvedEvidence +
+    coverage.typeOnlyEvidence +
+    coverage.unsupportedEvidence +
+    coverage.sameFileEvidence
+  );
+}
+
+function hasConsistentCoverage(coverage: CallGraphEvidenceCoverage): boolean {
+  if (!isBoolean(coverage.complete)) return false;
+  if (COVERAGE_COUNTERS.some((counter) => !finiteCount(coverage[counter]))) return false;
+  if (!hasValidCoverageLanguages(coverage.languages)) return false;
   if (coverage.callsEvidence + coverage.referencesEvidence !== coverage.totalEvidence) return false;
   if (coverage.resolvedEvidence > coverage.eligibleEvidence) return false;
   if (coverage.eligibleEvidence !== coverage.resolvedEvidence) return false;
-  if (
-    coverage.resolvedEvidence +
-      coverage.unresolvedEvidence +
-      coverage.typeOnlyEvidence +
-      coverage.unsupportedEvidence +
-      coverage.sameFileEvidence !==
-    coverage.totalEvidence
-  )
+  if (classifiedEvidence(coverage, coverage.resolvedEvidence) !== coverage.totalEvidence) {
     return false;
-  if (coverage.complete && coverage.unsupportedEvidence > 0) return false;
-  if (
-    coverage.complete &&
-    Object.values(coverage.languages ?? {}).some((status) => status !== "complete")
-  )
-    return false;
+  }
+  if (!coverage.complete) return true;
+  if (coverage.unsupportedEvidence > 0) return false;
+  return Object.values(coverage.languages ?? {}).every((status) => status === "complete");
+}
 
-  const expectedCallees = new Map<string, Set<string>>();
-  const expectedCallers = new Map<string, Set<string>>();
-  const expectedInDegree = new Map<string, number>();
+function hasValidEdgeEndpoints(edge: PersistedEdgeRecord): boolean {
+  return (
+    Boolean(edge) &&
+    isObjectRecord(edge) &&
+    nonEmptyString(edge.callerKey) &&
+    nonEmptyString(edge.calleeKey) &&
+    nonEmptyString(edge.callerFile) &&
+    nonEmptyString(edge.calleeFile) &&
+    nonEmptyString(edge.calleeSymbol) &&
+    isFiniteNumber(edge.weight) &&
+    edge.weight > 0 &&
+    edge.weight <= 1
+  );
+}
+
+function isAbsentOr<T>(value: T | undefined, valid: (present: T) => boolean): boolean {
+  return value === undefined || valid(value);
+}
+
+function hasValidEdgeAnnotations(edge: PersistedEdgeRecord): boolean {
+  return (
+    isAbsentOr(edge.callerSymbol, nonEmptyString) &&
+    isAbsentOr(edge.callerKind, nonEmptyString) &&
+    isAbsentOr(edge.calleeKind, nonEmptyString) &&
+    isAbsentOr(edge.evidenceKind, (kind) => enumValue(kind, EDGE_EVIDENCE_KINDS)) &&
+    isAbsentOr(edge.resolution, (resolution) => enumValue(resolution, EDGE_RESOLUTIONS)) &&
+    isAbsentOr(edge.evidenceCount, (count) => finiteCount(count) && count >= 1)
+  );
+}
+
+function edgeKeysMatchFiles(edge: PersistedEdgeRecord): boolean {
+  const callerIdentity = parseCanonicalSymbolKey(edge.callerKey, edge.callerFile);
+  const calleeIdentity = parseCanonicalSymbolKey(edge.calleeKey, edge.calleeFile);
+  if (normalizeMapKey(callerIdentity.filePath) !== normalizeMapKey(edge.callerFile)) return false;
+  if (normalizeMapKey(calleeIdentity.filePath) !== normalizeMapKey(edge.calleeFile)) return false;
+  if (calleeIdentity.symbolName !== undefined && calleeIdentity.symbolName !== edge.calleeSymbol) {
+    return false;
+  }
+  return (
+    callerIdentity.symbolName === undefined ||
+    edge.callerSymbol === undefined ||
+    callerIdentity.symbolName === edge.callerSymbol
+  );
+}
+
+interface ExpectedEdgeIndex {
+  readonly callees: Map<string, Set<string>>;
+  readonly callers: Map<string, Set<string>>;
+  readonly inDegree: Map<string, number>;
+  weightedEdgeEvidence: number;
+  weightedDuplicateEvidence: number;
+}
+
+function addExpectedEdge(index: ExpectedEdgeIndex, edge: PersistedEdgeRecord): void {
+  const evidenceCount = edge.evidenceCount ?? 1;
+  index.weightedEdgeEvidence += evidenceCount * edge.weight;
+  index.weightedDuplicateEvidence += (evidenceCount - 1) * edge.weight;
+  addToAdjacency(index.callees, edge.callerKey, edge.calleeKey);
+  addToAdjacency(index.callers, edge.calleeKey, edge.callerKey);
+  index.inDegree.set(edge.calleeKey, (index.inDegree.get(edge.calleeKey) ?? 0) + edge.weight);
+}
+
+function indexPersistedEdges(edges: PersistedEdgeRecord[]): ExpectedEdgeIndex | undefined {
+  const index: ExpectedEdgeIndex = {
+    callees: new Map(),
+    callers: new Map(),
+    inDegree: new Map(),
+    weightedEdgeEvidence: 0,
+    weightedDuplicateEvidence: 0,
+  };
   const pairKeys = new Set<string>();
-  let weightedEdgeEvidence = 0;
-  let weightedDuplicateEvidence = 0;
-  for (const edge of raw.edges) {
-    if (
-      !edge ||
-      !isObjectRecord(edge) ||
-      !nonEmptyString(edge.callerKey) ||
-      !nonEmptyString(edge.calleeKey) ||
-      !nonEmptyString(edge.callerFile) ||
-      !nonEmptyString(edge.calleeFile) ||
-      !nonEmptyString(edge.calleeSymbol) ||
-      !isFiniteNumber(edge.weight) ||
-      !Number.isFinite(edge.weight) ||
-      edge.weight <= 0 ||
-      edge.weight > 1
-    )
-      return false;
-    if (edge.callerSymbol !== undefined && !nonEmptyString(edge.callerSymbol)) return false;
-    if (edge.callerKind !== undefined && !nonEmptyString(edge.callerKind)) return false;
-    if (edge.calleeKind !== undefined && !nonEmptyString(edge.calleeKind)) return false;
-    if (edge.evidenceKind !== undefined && !enumValue(edge.evidenceKind, edgeKinds)) return false;
-    if (edge.resolution !== undefined && !enumValue(edge.resolution, resolutions)) return false;
-    if (
-      edge.evidenceCount !== undefined &&
-      (!finiteCount(edge.evidenceCount) || edge.evidenceCount < 1)
-    )
-      return false;
-    const evidenceCount = edge.evidenceCount ?? 1;
-    const callerIdentity = parseCanonicalSymbolKey(edge.callerKey, edge.callerFile);
-    const calleeIdentity = parseCanonicalSymbolKey(edge.calleeKey, edge.calleeFile);
-    if (
-      normalizeMapKey(callerIdentity.filePath) !== normalizeMapKey(edge.callerFile) ||
-      normalizeMapKey(calleeIdentity.filePath) !== normalizeMapKey(edge.calleeFile) ||
-      (calleeIdentity.symbolName !== undefined &&
-        calleeIdentity.symbolName !== edge.calleeSymbol) ||
-      (callerIdentity.symbolName !== undefined &&
-        edge.callerSymbol !== undefined &&
-        callerIdentity.symbolName !== edge.callerSymbol)
-    )
-      return false;
+  for (const edge of edges) {
+    if (!hasValidEdgeEndpoints(edge) || !hasValidEdgeAnnotations(edge)) return undefined;
+    if (!edgeKeysMatchFiles(edge)) return undefined;
     const pair = `${edge.callerKey}\u0000${edge.calleeKey}`;
-    if (pairKeys.has(pair)) return false;
+    if (pairKeys.has(pair)) return undefined;
     pairKeys.add(pair);
-    weightedEdgeEvidence += evidenceCount * edge.weight;
-    weightedDuplicateEvidence += (evidenceCount - 1) * edge.weight;
-    const callees = expectedCallees.get(edge.callerKey) ?? new Set<string>();
-    callees.add(edge.calleeKey);
-    expectedCallees.set(edge.callerKey, callees);
-    const callers = expectedCallers.get(edge.calleeKey) ?? new Set<string>();
-    callers.add(edge.callerKey);
-    expectedCallers.set(edge.calleeKey, callers);
-    expectedInDegree.set(edge.calleeKey, (expectedInDegree.get(edge.calleeKey) ?? 0) + edge.weight);
+    addExpectedEdge(index, edge);
   }
-  if (!countsMatch(weightedEdgeEvidence, coverage.resolvedEvidence)) return false;
-  if (!countsMatch(weightedDuplicateEvidence, coverage.duplicateEvidence)) return false;
-  if (
-    !countsMatch(
-      coverage.totalEvidence,
-      weightedEdgeEvidence +
-        coverage.unresolvedEvidence +
-        coverage.typeOnlyEvidence +
-        coverage.unsupportedEvidence +
-        coverage.sameFileEvidence,
-    )
-  )
-    return false;
-  if (raw.totalRefs !== undefined && !finiteCount(raw.totalRefs)) return false;
-  if (raw.unresolvedRefs !== undefined && !finiteCount(raw.unresolvedRefs)) return false;
-  if (raw.totalRefs !== undefined && raw.totalRefs !== coverage.totalEvidence) return false;
-  if (raw.unresolvedRefs !== undefined && raw.unresolvedRefs !== coverage.unresolvedEvidence)
-    return false;
+  return index;
+}
 
-  const readAdjacency = <T>(entries: T): Map<string, Set<string>> | undefined => {
-    const result = new Map<string, Set<string>>();
-    if (!Array.isArray(entries)) return undefined;
-    for (const entry of entries) {
-      if (
-        !Array.isArray(entry) ||
-        !nonEmptyString(entry[0]) ||
-        !isStringArray(entry[1]) ||
-        entry[1].some((key: string) => !nonEmptyString(key))
-      )
-        return undefined;
-      const keys = entry[1];
-      if (new Set(keys).size !== keys.length || result.has(entry[0])) return undefined;
-      result.set(entry[0], new Set(keys));
-    }
-    return result;
-  };
-  const actualCallees = readAdjacency(raw.callees);
-  const actualCallers = readAdjacency(raw.callers);
-  if (
-    !actualCallees ||
-    !actualCallers ||
-    actualCallees.size !== expectedCallees.size ||
-    actualCallers.size !== expectedCallers.size
-  )
-    return false;
-  const sameSets = (
-    actual: Map<string, Set<string>>,
-    expected: Map<string, Set<string>>,
-  ): boolean => {
-    for (const [key, values] of expected) {
-      const got = actual.get(key);
-      if (!got || got.size !== values.size || [...values].some((value) => !got.has(value)))
-        return false;
-    }
-    return true;
-  };
-  if (!sameSets(actualCallees, expectedCallees) || !sameSets(actualCallers, expectedCallers))
-    return false;
-  const actualInDegree = new Map<string, number>();
-  for (const entry of raw.inDegree) {
-    if (
-      !Array.isArray(entry) ||
-      !nonEmptyString(entry[0]) ||
-      !isFiniteNumber(entry[1]) ||
-      !Number.isFinite(entry[1]) ||
-      entry[1] < 0 ||
-      actualInDegree.has(entry[0])
-    )
-      return false;
-    actualInDegree.set(entry[0], entry[1]);
+function edgeEvidenceMatchesCoverage(
+  index: ExpectedEdgeIndex,
+  coverage: CallGraphEvidenceCoverage,
+): boolean {
+  return (
+    countsMatch(index.weightedEdgeEvidence, coverage.resolvedEvidence) &&
+    countsMatch(index.weightedDuplicateEvidence, coverage.duplicateEvidence) &&
+    countsMatch(coverage.totalEvidence, classifiedEvidence(coverage, index.weightedEdgeEvidence))
+  );
+}
+
+function refCountsMatchCoverage(
+  raw: PersistedCallGraphRecord,
+  coverage: CallGraphEvidenceCoverage,
+): boolean {
+  const totalRefsValid = isAbsentOr(
+    raw.totalRefs,
+    (totalRefs) => finiteCount(totalRefs) && totalRefs === coverage.totalEvidence,
+  );
+  const unresolvedRefsValid = isAbsentOr(
+    raw.unresolvedRefs,
+    (unresolvedRefs) =>
+      finiteCount(unresolvedRefs) && unresolvedRefs === coverage.unresolvedEvidence,
+  );
+  return totalRefsValid && unresolvedRefsValid;
+}
+
+function readAdjacency(
+  entries: readonly (readonly [string, readonly string[]])[],
+): Map<string, Set<string>> | undefined {
+  const result = new Map<string, Set<string>>();
+  for (const [key, keys] of entries) {
+    if (!nonEmptyString(key) || keys.some((value) => !nonEmptyString(value))) return undefined;
+    if (new Set(keys).size !== keys.length || result.has(key)) return undefined;
+    result.set(key, new Set(keys));
   }
-  if (actualInDegree.size !== expectedInDegree.size) return false;
-  for (const [key, value] of expectedInDegree) {
-    if (actualInDegree.get(key) !== value) return false;
+  return result;
+}
+
+function sameAdjacency(
+  actual: Map<string, Set<string>> | undefined,
+  expected: Map<string, Set<string>>,
+): boolean {
+  if (!actual || actual.size !== expected.size) return false;
+  for (const [key, values] of expected) {
+    const got = actual.get(key);
+    if (!got || got.size !== values.size || [...values].some((value) => !got.has(value))) {
+      return false;
+    }
   }
   return true;
+}
+
+function readInDegree(
+  entries: PersistedCallGraphRecord["inDegree"],
+): Map<string, number> | undefined {
+  const result = new Map<string, number>();
+  for (const entry of entries) {
+    const valid =
+      Array.isArray(entry) &&
+      nonEmptyString(entry[0]) &&
+      isFiniteNumber(entry[1]) &&
+      entry[1] >= 0 &&
+      !result.has(entry[0]);
+    if (!valid) return undefined;
+    result.set(entry[0], entry[1]);
+  }
+  return result;
+}
+
+function sameInDegree(
+  actual: Map<string, number> | undefined,
+  expected: Map<string, number>,
+): boolean {
+  if (!actual || actual.size !== expected.size) return false;
+  for (const [key, value] of expected) {
+    if (actual.get(key) !== value) return false;
+  }
+  return true;
+}
+
+function validatePersistedCallGraph(
+  raw: PersistedCallGraphRecord,
+  coverage: CallGraphEvidenceCoverage,
+): boolean {
+  if (!hasValidCacheHeader(raw) || !hasConsistentCoverage(coverage)) return false;
+  const expected = indexPersistedEdges(raw.edges);
+  if (!expected || !edgeEvidenceMatchesCoverage(expected, coverage)) return false;
+  if (!refCountsMatchCoverage(raw, coverage)) return false;
+  const actualCallees = readAdjacency(raw.callees);
+  const actualCallers = readAdjacency(raw.callers);
+  if (!actualCallees || !actualCallers) return false;
+  if (!sameAdjacency(actualCallees, expected.callees)) return false;
+  if (!sameAdjacency(actualCallers, expected.callers)) return false;
+  return sameInDegree(readInDegree(raw.inDegree), expected.inDegree);
 }
 
 export function loadCallGraph(
@@ -821,9 +1065,8 @@ export function loadCallGraph(
   | undefined {
   const cacheFile = cacheFilePath(cwd);
   try {
-    const raw = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
-    if (raw.version !== CALL_GRAPH_CACHE_VERSION) return undefined;
-    if (!isString(raw.reviewGraphVersion) || !isString(raw.reviewGraphSignature)) return undefined;
+    const raw: LspBoundaryValue = JSON.parse(fs.readFileSync(cacheFile, "utf-8"));
+    if (!isPersistedCallGraphRecord(raw)) return undefined;
     const identity: CallGraphCacheIdentity = {
       reviewGraphVersion: raw.reviewGraphVersion,
       reviewGraphSignature: raw.reviewGraphSignature,

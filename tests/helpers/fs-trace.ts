@@ -60,12 +60,14 @@ function install(root: string, log: string): void {
   const wrapAll = (target: TracedModule, label: (name: string) => string | null) => {
     for (const [name, original] of Object.entries(target)) {
       const traced = label(name);
-      if (traced === null || !(original instanceof Function)) continue;
+      const candidate: unknown = original;
+      if (traced === null || !(candidate instanceof Function)) continue;
       const wrapped = (...args: RuntimeValue[]): RuntimeValue => {
         record(traced, args);
-        return original.apply(target, args);
+        const result: unknown = candidate.apply(target, args);
+        return result;
       };
-      Object.assign(wrapped, original);
+      Object.assign(wrapped, candidate);
       Object.defineProperty(target, name, { value: wrapped, writable: true, configurable: true });
     }
   };

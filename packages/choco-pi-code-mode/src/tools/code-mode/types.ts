@@ -3,6 +3,7 @@ import type { Usage } from "@earendil-works/pi-ai";
 import type {
   AgentToolResult,
   ExtensionToolContext,
+  Theme,
   ToolExposure,
 } from "@earendil-works/pi-coding-agent";
 import type { ToolSearchNamespace } from "@choco-pi/shared/tool-search-index";
@@ -50,15 +51,11 @@ export interface ProgrammaticCodeModeToolDefinition extends CodeModeToolMetadata
     context: ToolExecutionContext,
     signal: AbortSignal,
   ): Promise<BoundaryValue>;
-  renderCall?(
-    input: BoundaryValue,
-    theme: CodeModeRenderTheme,
-    context: CodeModeNestedRenderContext,
-  ): Component;
+  renderCall?(input: BoundaryValue, theme: Theme, context: CodeModeNestedRenderContext): Component;
   renderResult?(
     result: RuntimeToolResult,
     options: { expanded: boolean; isPartial: boolean },
-    theme: CodeModeRenderTheme,
+    theme: Theme,
     context: CodeModeNestedRenderContext,
   ): Component;
 }

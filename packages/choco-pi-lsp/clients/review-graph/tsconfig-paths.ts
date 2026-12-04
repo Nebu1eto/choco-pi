@@ -1,5 +1,7 @@
-import type { RuntimeValue } from "../../tools/runtime-values.ts";
-import { isRuntimeObject, isRuntimeString } from "../../tools/runtime-values.ts";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { isRuntimeString } from "../../tools/runtime-values.ts";
+import { isObjectRecord, readObjectProperty, type LspDictionaryValue } from "../runtime-guards.ts";
+import { manifestStringField, parsePackageManifest } from "../package-manifest.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { BoundedLruCache } from "../bounded-cache.ts";
@@ -13,15 +15,13 @@ export interface TsconfigPathMatcher {
   targets: string[];
 }
 
-interface TsconfigJson {
-  extends?: string;
-  references?: Array<{ path?: string }>;
-  include?: string[];
-  compilerOptions?: {
-    baseUrl?: string;
-    paths?: Record<string, string[]>;
-    rootDir?: string;
-  };
+interface TsconfigFields {
+  extendsPath: string | undefined;
+  referencePaths: string[];
+  include: string[] | undefined;
+  baseUrl: string | undefined;
+  paths: Record<string, LspDictionaryValue> | undefined;
+  rootDir: string | undefined;
 }
 
 interface ParsedConfig {
@@ -35,35 +35,58 @@ interface ParsedConfig {
 const cache = new BoundedLruCache<string, TsconfigPathMatcher[]>(64);
 const referencesCache = new BoundedLruCache<string, Map<string, string>>(64);
 
-function parseJsonc(content: string): RuntimeValue {
-  let output = "";
-  let inString = false;
-  let escaped = false;
+interface JsoncScan {
+  output: string;
+  inString: boolean;
+  escaped: boolean;
+}
+
+function consumeStringChar(scan: JsoncScan, char: string): void {
+  scan.output += char;
+  if (scan.escaped) scan.escaped = false;
+  else if (char === "\\") scan.escaped = true;
+  else if (char === '"') scan.inString = false;
+}
+
+function lineCommentEnd(content: string, start: number): number {
+  let i = start;
+  while (i < content.length && content[i] !== "\n") i++;
+  return i;
+}
+
+function blockCommentEnd(content: string, start: number): number {
+  let i = start + 2;
+  while (i < content.length && !(content[i] === "*" && content[i + 1] === "/")) i++;
+  return i + 1;
+}
+
+function stripJsoncComments(content: string): string {
+  const scan: JsoncScan = { output: "", inString: false, escaped: false };
   for (let i = 0; i < content.length; i++) {
     const char = content[i];
-    const next = content[i + 1];
-    if (inString) {
-      output += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
+    if (scan.inString) {
+      consumeStringChar(scan, char);
       continue;
     }
-    if (char === '"') {
-      inString = true;
-      output += char;
-    } else if (char === "/" && next === "/") {
-      while (i < content.length && content[i] !== "\n") i++;
-      output += "\n";
-    } else if (char === "/" && next === "*") {
-      i += 2;
-      while (i < content.length && !(content[i] === "*" && content[i + 1] === "/")) i++;
-      i++;
-    } else {
-      output += char;
+    const next = content[i + 1];
+    if (char === "/" && next === "/") {
+      i = lineCommentEnd(content, i);
+      scan.output += "\n";
+      continue;
     }
+    if (char === "/" && next === "*") {
+      i = blockCommentEnd(content, i);
+      continue;
+    }
+    if (char === '"') scan.inString = true;
+    scan.output += char;
   }
-  return JSON.parse(output.replace(/,\s*([}\]])/g, "$1"));
+  return scan.output;
+}
+
+function parseJsonc(content: string): RuntimeValue {
+  const parsed: unknown = JSON.parse(stripJsoncComments(content).replace(/,\s*([}\]])/g, "$1"));
+  return parsed;
 }
 
 function configSignature(configPath: string): string {
@@ -75,26 +98,54 @@ function configSignature(configPath: string): string {
   }
 }
 
+function stringProperty(value: LspDictionaryValue, key: string): string | undefined {
+  const property = readObjectProperty(value, key);
+  return isRuntimeString(property) ? property : undefined;
+}
+
+function stringArray(value: LspDictionaryValue): string[] | undefined {
+  return Array.isArray(value) ? value.filter((entry) => isRuntimeString(entry)) : undefined;
+}
+
+function referencePathsOf(references: LspDictionaryValue): string[] {
+  const entries: readonly LspDictionaryValue[] = Array.isArray(references) ? references : [];
+  return entries.flatMap((reference) => {
+    const referencePath = stringProperty(reference, "path");
+    return referencePath === undefined ? [] : [referencePath];
+  });
+}
+
+function readTsconfigFields(configPath: string): TsconfigFields | undefined {
+  let json: LspDictionaryValue;
+  try {
+    json = parseJsonc(fs.readFileSync(configPath, "utf8"));
+  } catch {
+    return undefined;
+  }
+  const options = readObjectProperty(json, "compilerOptions");
+  const paths = readObjectProperty(options, "paths");
+  return {
+    extendsPath: stringProperty(json, "extends"),
+    referencePaths: referencePathsOf(readObjectProperty(json, "references")),
+    include: stringArray(readObjectProperty(json, "include")),
+    baseUrl: stringProperty(options, "baseUrl"),
+    paths: isObjectRecord(paths) ? paths : undefined,
+    rootDir: stringProperty(options, "rootDir"),
+  };
+}
+
 function configDependencyPaths(configPath: string): string[] {
   const paths = new Set<string>();
   const visit = (currentPath: string): void => {
     const normalized = path.resolve(currentPath);
     if (paths.has(normalized)) return;
     paths.add(normalized);
-    let json: TsconfigJson;
-    try {
-      // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-      json = parseJsonc(fs.readFileSync(normalized, "utf8")) as TsconfigJson;
-    } catch {
-      return;
-    }
-    if (isRuntimeString(json.extends)) {
-      const parent = resolveExtends(normalized, json.extends);
-      if (parent) visit(parent);
-    }
-    for (const reference of json.references ?? []) {
-      if (!isRuntimeString(reference?.path)) continue;
-      const referenced = resolveReferenceConfig(normalized, reference.path);
+    const fields = readTsconfigFields(normalized);
+    if (!fields) return;
+    const parent = fields.extendsPath ? resolveExtends(normalized, fields.extendsPath) : undefined;
+    if (parent) visit(parent);
+    for (const referencePath of fields.referencePaths) {
+      const referenced = resolveReferenceConfig(normalized, referencePath);
       if (referenced) visit(referenced);
     }
   };
@@ -114,49 +165,46 @@ function resolveExtends(configPath: string, value: string): string | undefined {
   return resolved.toLowerCase().endsWith(".json") ? resolved : `${resolved}.json`;
 }
 
+function resolvePathTargets(paths: Record<string, LspDictionaryValue>, baseUrl: string) {
+  const resolved: Record<string, string[]> = {};
+  for (const [pattern, targets] of Object.entries(paths)) {
+    resolved[pattern] = (stringArray(targets) ?? []).map((target) => path.resolve(baseUrl, target));
+  }
+  return resolved;
+}
+
+function inheritedConfig(
+  normalized: string,
+  fields: TsconfigFields,
+  seen: Set<string>,
+): ParsedConfig | undefined {
+  if (!fields.extendsPath) return undefined;
+  const parentPath = resolveExtends(normalized, fields.extendsPath);
+  return parentPath ? readConfig(parentPath, seen) : undefined;
+}
+
 function readConfig(configPath: string, seen: Set<string>): ParsedConfig | undefined {
   const normalized = path.resolve(configPath);
   if (seen.has(normalized)) return undefined;
   seen.add(normalized);
-  let json: TsconfigJson;
-  try {
-    // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-    json = parseJsonc(fs.readFileSync(normalized, "utf8")) as TsconfigJson;
-  } catch {
-    return undefined;
-  }
-  let inherited: ParsedConfig | undefined;
-  if (isRuntimeString(json.extends)) {
-    const parentPath = resolveExtends(normalized, json.extends);
-    if (parentPath) inherited = readConfig(parentPath, seen);
-  }
-  const options = json.compilerOptions;
-  const baseUrl = isRuntimeString(options?.baseUrl)
-    ? path.resolve(path.dirname(normalized), options.baseUrl)
-    : (inherited?.baseUrl ?? path.dirname(normalized));
-  const paths =
-    options?.paths && isRuntimeObject(options.paths)
-      ? Object.fromEntries(
-          Object.entries(options.paths).map(([pattern, targets]) => [
-            pattern,
-            Array.isArray(targets)
-              ? targets.map((target) => path.resolve(baseUrl, target))
-              : targets,
-          ]),
-        )
-      : inherited?.paths;
-  const rootDir = isRuntimeString(options?.rootDir)
-    ? path.resolve(path.dirname(normalized), options.rootDir)
-    : inherited?.rootDir;
-  const include = Array.isArray(json.include)
-    ? json.include.filter((value): value is string => isRuntimeString(value))
-    : inherited?.include;
-  const references = Array.isArray(json.references)
-    ? json.references
-        .map((reference) => reference?.path)
-        .filter((value): value is string => isRuntimeString(value) && value.startsWith("."))
-    : [];
-  return { baseUrl, paths, rootDir, include, references };
+  const fields = readTsconfigFields(normalized);
+  if (!fields) return undefined;
+  const inherited = inheritedConfig(normalized, fields, seen);
+  const configDir = path.dirname(normalized);
+  const baseUrl =
+    fields.baseUrl === undefined
+      ? (inherited?.baseUrl ?? configDir)
+      : path.resolve(configDir, fields.baseUrl);
+  const paths = fields.paths ? resolvePathTargets(fields.paths, baseUrl) : inherited?.paths;
+  const rootDir =
+    fields.rootDir === undefined ? inherited?.rootDir : path.resolve(configDir, fields.rootDir);
+  return {
+    baseUrl,
+    paths,
+    rootDir,
+    include: fields.include ?? inherited?.include,
+    references: fields.referencePaths.filter((value) => value.startsWith(".")),
+  };
 }
 
 function resolveReferenceConfig(configPath: string, value: string): string | undefined {
@@ -204,6 +252,17 @@ function firstSourceEntry(configPath: string, parsed: ParsedConfig): string | un
   return undefined;
 }
 
+function readPackageName(packageJsonPath: string): string | undefined {
+  try {
+    return manifestStringField(
+      parsePackageManifest(fs.readFileSync(packageJsonPath, "utf8")),
+      "name",
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 function collectReferencedProjects(
   configPath: string,
   result: Map<string, string>,
@@ -221,16 +280,9 @@ function collectReferencedProjects(
     if (referenced) {
       const packageJsonPath = getDirectoryMarkers(path.dirname(referencedConfig)).packageJsonPath;
       const entry = firstSourceEntry(referencedConfig, referenced);
-      if (packageJsonPath && entry) {
-        try {
-          // SAFETY: The parsed value is consumed only through the optional fields declared here and each field is validated before use.
-          const pkg = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
-            name?: unknown;
-          };
-          if (isRuntimeString(pkg.name) && !result.has(pkg.name)) {
-            result.set(pkg.name, entry);
-          }
-        } catch {}
+      const packageName = packageJsonPath && entry ? readPackageName(packageJsonPath) : undefined;
+      if (entry && packageName !== undefined && !result.has(packageName)) {
+        result.set(packageName, entry);
       }
     }
     collectReferencedProjects(referencedConfig, result, visited);

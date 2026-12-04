@@ -30,7 +30,6 @@ const DOCTOR_BOOLEAN_FLAGS = new Set([
   "--webgpu",
 ]);
 const INSTALL_BOOLEAN_FLAGS = new Set(["--with-deps", "-d"]);
-const STATE_SESSIONLESS_SUBCOMMANDS = new Set(["list", "show", "clear", "clean", "rename"]);
 const STATE_CLEAN_VALUE_FLAGS = new Set(["--older-than"]);
 const SESSION_ID_VALUE_FLAGS = new Set(["--scope", "--prefix"]);
 
@@ -53,24 +52,39 @@ function isSessionlessDashboardCommand(commandTokens: readonly string[]): boolea
     : rest.length === 0;
 }
 
-function isSessionlessStateCommand(commandTokens: readonly string[]): boolean {
-  const [, subcommand, firstArg, secondArg, ...rest] = commandTokens;
-  if (!STATE_SESSIONLESS_SUBCOMMANDS.has(subcommand ?? "")) return false;
-  if (subcommand === "list") return firstArg === undefined;
-  if (subcommand === "show") return isNonFlagToken(firstArg) && secondArg === undefined;
-  if (subcommand === "rename")
-    return isNonFlagToken(firstArg) && isNonFlagToken(secondArg) && rest.length === 0;
-  if (subcommand === "clean") {
-    const optionTokens = commandTokens.slice(2);
-    return (
-      optionTokens.length > 0 &&
-      hasOnlyOptionFlags(optionTokens, EMPTY_BOOLEAN_FLAGS, STATE_CLEAN_VALUE_FLAGS)
-    );
-  }
-  if (subcommand !== "clear") return false;
+function isSessionlessStateClearCommand(commandTokens: readonly string[]): boolean {
+  const [, , firstArg, secondArg, ...rest] = commandTokens;
   if ((firstArg === "--all" || firstArg === "-a") && secondArg === undefined) return true;
   if (!isNonFlagToken(firstArg)) return false;
   return secondArg === undefined || (secondArg === "--all" && rest.length === 0);
+}
+
+function isSessionlessStateCleanCommand(commandTokens: readonly string[]): boolean {
+  const optionTokens = commandTokens.slice(2);
+  return (
+    optionTokens.length > 0 &&
+    hasOnlyOptionFlags(optionTokens, EMPTY_BOOLEAN_FLAGS, STATE_CLEAN_VALUE_FLAGS)
+  );
+}
+
+const SESSIONLESS_STATE_SUBCOMMAND_CHECKS = new Map<
+  string,
+  (commandTokens: readonly string[]) => boolean
+>([
+  ["list", ([, , firstArg]) => firstArg === undefined],
+  ["show", ([, , firstArg, secondArg]) => isNonFlagToken(firstArg) && secondArg === undefined],
+  [
+    "rename",
+    ([, , firstArg, secondArg, ...rest]) =>
+      isNonFlagToken(firstArg) && isNonFlagToken(secondArg) && rest.length === 0,
+  ],
+  ["clean", isSessionlessStateCleanCommand],
+  ["clear", isSessionlessStateClearCommand],
+]);
+
+function isSessionlessStateCommand(commandTokens: readonly string[]): boolean {
+  const isSessionlessSubcommand = SESSIONLESS_STATE_SUBCOMMAND_CHECKS.get(commandTokens[1] ?? "");
+  return isSessionlessSubcommand ? isSessionlessSubcommand(commandTokens) : false;
 }
 
 function isSessionlessPluginCommand(commandTokens: readonly string[]): boolean {

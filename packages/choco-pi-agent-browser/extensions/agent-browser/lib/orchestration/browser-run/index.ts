@@ -19,9 +19,8 @@ export type {
 export async function runAgentBrowserTool(
   options: BrowserRunOptions,
 ): Promise<AgentBrowserToolResult> {
-  return await withAttachedBrowserSessionContext(
-    options.preserveAttachedBrowserSession === true,
-    () => runAgentBrowserToolInContext(options),
+  return withAttachedBrowserSessionContext(options.preserveAttachedBrowserSession === true, () =>
+    runAgentBrowserToolInContext(options),
   );
 }
 
@@ -41,7 +40,7 @@ async function runAgentBrowserToolInContext(
 
   const { prepared } = preparedResult;
   const ownedManagedSession = prepared.ownedManagedSessionContext;
-  return await withOwnedManagedSessionContext(ownedManagedSession, async () => {
+  return withOwnedManagedSessionContext(ownedManagedSession, async () => {
     try {
       const artifactRunStartedAtMs = Date.now();
       const processResult = await runAgentBrowserProcess({

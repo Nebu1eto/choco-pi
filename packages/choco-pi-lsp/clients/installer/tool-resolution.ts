@@ -16,6 +16,7 @@ import {
 import { TOOLS_DIR, _installerRequire } from "./install-lock.ts";
 import { GITHUB_BIN_DIR, installerPlatform } from "./installer-env.ts";
 import { TOOLS, type ToolDefinition } from "./tool-catalog.ts";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 
 export async function getArchiveTreeBundlePath(tool: ToolDefinition): Promise<string | undefined> {
   if (tool.installStrategy !== "archive" || tool.archive?.launcher) {
@@ -33,6 +34,28 @@ export async function getArchiveTreeBundlePath(tool: ToolDefinition): Promise<st
   }
 }
 
+function firstExistingBinary(pkgDir: string, binaries: string[]): string | undefined {
+  const isWin = installerPlatform() === "win32";
+  for (const bin of binaries) {
+    const names = isWin ? [`${bin}.exe`, bin] : [bin];
+    const found = names
+      .map((name) => path.join(pkgDir, name))
+      .find((candidate) => existsSync(candidate));
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function platformPackageDir(mainPackage: string, platformPkg: string): string {
+  const mainPkgJson = _installerRequire.resolve(`${mainPackage}/package.json`);
+  const fromMain = createRequire(mainPkgJson);
+  try {
+    return path.dirname(fromMain.resolve(`${platformPkg}/package.json`));
+  } catch {
+    return path.dirname(_installerRequire.resolve(`${platformPkg}/package.json`));
+  }
+}
+
 export function resolvePlatformPackageBinary(tool: ToolDefinition): string | undefined {
   const spec = tool.platformPackage;
   if (!spec || !tool.packageName) return undefined;
@@ -40,21 +63,7 @@ export function resolvePlatformPackageBinary(tool: ToolDefinition): string | und
   if (!suffix) return undefined;
   const platformPkg = `${spec.base ?? tool.packageName}-${suffix}`;
   try {
-    const mainPkgJson = _installerRequire.resolve(`${tool.packageName}/package.json`);
-    const fromMain = createRequire(mainPkgJson);
-    let pkgDir: string;
-    try {
-      pkgDir = path.dirname(fromMain.resolve(`${platformPkg}/package.json`));
-    } catch {
-      pkgDir = path.dirname(_installerRequire.resolve(`${platformPkg}/package.json`));
-    }
-    const isWin = installerPlatform() === "win32";
-    for (const bin of spec.binaries) {
-      for (const name of isWin ? [`${bin}.exe`, bin] : [bin]) {
-        const candidate = path.join(pkgDir, name);
-        if (existsSync(candidate)) return candidate;
-      }
-    }
+    return firstExistingBinary(platformPackageDir(tool.packageName, platformPkg), spec.binaries);
   } catch {}
   return undefined;
 }
@@ -75,6 +84,98 @@ export async function getToolPath(toolId: string): Promise<string | undefined> {
   return result;
 }
 
+type VersionRecorder = (output: string) => void;
+
+interface BinaryProbe {
+  recordVersion: VersionRecorder | undefined;
+  onTransient: () => void;
+}
+
+const RELEASE_INSTALL_STRATEGIES: ReadonlySet<ToolDefinition["installStrategy"]> = new Set([
+  "github",
+  "maven",
+  "archive",
+]);
+
+function pinnedVersionRecorder(tool: ToolDefinition, toolId: string): VersionRecorder | undefined {
+  const pinnedVersion =
+    tool.installStrategy === "npm" && tool.packageName
+      ? parsePinnedVersion(tool.packageName)
+      : undefined;
+  if (!pinnedVersion) return undefined;
+  lastManagedInstallVersion.delete(toolId);
+  return (output: string): void => {
+    const seen = extractVersionToken(output);
+    if (seen) lastManagedInstallVersion.set(toolId, seen);
+  };
+}
+
+async function isWorkingManagedBinary(candidate: string, probe: BinaryProbe): Promise<boolean> {
+  try {
+    await fs.access(candidate);
+    if (await verifyToolBinary(candidate, probe.recordVersion, probe.onTransient)) {
+      return true;
+    }
+    logSessionStart(`auto-install verify: ${candidate} exists but is broken, will reinstall`);
+  } catch {}
+  return false;
+}
+
+async function findManagedLocalBinary(
+  tool: ToolDefinition,
+  probe: BinaryProbe,
+): Promise<string | undefined> {
+  const localBase = path.join(
+    TOOLS_DIR,
+    "node_modules",
+    ".bin",
+    nonEmpty(tool.binaryName) ?? tool.id,
+  );
+  if (installerPlatform() === "win32") {
+    for (const candidate of [`${localBase}.cmd`, `${localBase}.exe`]) {
+      if (await isWorkingManagedBinary(candidate, probe)) return candidate;
+    }
+  }
+  if (installerPlatform() !== "win32" && (await isWorkingManagedBinary(localBase, probe))) {
+    return localBase;
+  }
+  return undefined;
+}
+
+async function findPlatformPackageBinary(
+  tool: ToolDefinition,
+  toolId: string,
+  onTransient: () => void,
+): Promise<string | undefined> {
+  if (!tool.platformPackage) return undefined;
+  const platformBin = resolvePlatformPackageBinary(tool);
+  if (platformBin && (await verifyToolBinary(platformBin, undefined, onTransient))) {
+    logSessionStart(`auto-install ${toolId}: resolved platform-package binary at ${platformBin}`);
+    return platformBin;
+  }
+  logSessionStart(
+    `auto-install ${toolId}: platform-package binary not resolved (${process.platform}-${process.arch}, base=${tool.platformPackage.base ?? tool.packageName}) — falling back to PATH/managed install`,
+  );
+  return undefined;
+}
+
+async function findInstalledElsewhere(
+  tool: ToolDefinition,
+  onTransient: () => void,
+): Promise<string | undefined> {
+  const binaryName = nonEmpty(tool.binaryName) ?? tool.id;
+  if (RELEASE_INSTALL_STRATEGIES.has(tool.installStrategy)) {
+    const githubPath = await findGitHubToolPath(binaryName);
+    if (githubPath) return githubPath;
+  }
+  if (await isCommandAvailable(tool.checkCommand, tool.checkArgs)) {
+    return tool.checkCommand;
+  }
+  if (tool.installStrategy === "npm") return findNpmGlobalToolPath(binaryName, onTransient);
+  if (tool.installStrategy === "pip") return findPipUserToolPath(binaryName, onTransient);
+  return undefined;
+}
+
 async function getToolPathResolved(
   toolId: string,
   onTransient: () => void,
@@ -86,86 +187,12 @@ async function getToolPathResolved(
     return getArchiveTreeBundlePath(tool);
   }
 
-  const pinnedVersion =
-    tool.installStrategy === "npm" && tool.packageName
-      ? parsePinnedVersion(tool.packageName)
-      : undefined;
-  if (pinnedVersion) lastManagedInstallVersion.delete(toolId);
-  const recordVersion = pinnedVersion
-    ? (output: string): void => {
-        const seen = extractVersionToken(output);
-        if (seen) lastManagedInstallVersion.set(toolId, seen);
-      }
-    : undefined;
-
-  const localBase = path.join(TOOLS_DIR, "node_modules", ".bin", tool.binaryName || tool.id);
-  if (installerPlatform() === "win32") {
-    const cmdPath = `${localBase}.cmd`;
-    try {
-      await fs.access(cmdPath);
-      if (await verifyToolBinary(cmdPath, recordVersion, onTransient)) {
-        return cmdPath;
-      }
-      logSessionStart(`auto-install verify: ${cmdPath} exists but is broken, will reinstall`);
-    } catch {}
-    const exePath = `${localBase}.exe`;
-    try {
-      await fs.access(exePath);
-      if (await verifyToolBinary(exePath, recordVersion, onTransient)) {
-        return exePath;
-      }
-      logSessionStart(`auto-install verify: ${exePath} exists but is broken, will reinstall`);
-    } catch {}
-  }
-  if (installerPlatform() !== "win32") {
-    try {
-      await fs.access(localBase);
-      if (await verifyToolBinary(localBase, recordVersion, onTransient)) {
-        return localBase;
-      }
-      logSessionStart(`auto-install verify: ${localBase} exists but is broken, will reinstall`);
-    } catch {}
-  }
-
-  if (tool.platformPackage) {
-    const platformBin = resolvePlatformPackageBinary(tool);
-    if (platformBin && (await verifyToolBinary(platformBin, undefined, onTransient))) {
-      logSessionStart(`auto-install ${toolId}: resolved platform-package binary at ${platformBin}`);
-      return platformBin;
-    }
-    logSessionStart(
-      `auto-install ${toolId}: platform-package binary not resolved (${process.platform}-${process.arch}, base=${tool.platformPackage.base ?? tool.packageName}) — falling back to PATH/managed install`,
-    );
-  }
-
-  if (
-    tool.installStrategy === "github" ||
-    tool.installStrategy === "maven" ||
-    tool.installStrategy === "archive"
-  ) {
-    const githubPath = await findGitHubToolPath(tool.binaryName || tool.id);
-    if (githubPath) return githubPath;
-  }
-
-  if (await isCommandAvailable(tool.checkCommand, tool.checkArgs)) {
-    return tool.checkCommand;
-  }
-
-  if (tool.installStrategy === "npm") {
-    const npmPath = await findNpmGlobalToolPath(tool.binaryName || tool.id, onTransient);
-    if (npmPath) {
-      return npmPath;
-    }
-  }
-
-  if (tool.installStrategy === "pip") {
-    const pipPath = await findPipUserToolPath(tool.binaryName || tool.id, onTransient);
-    if (pipPath) {
-      return pipPath;
-    }
-  }
-
-  return undefined;
+  const probe: BinaryProbe = { recordVersion: pinnedVersionRecorder(tool, toolId), onTransient };
+  const localBinary = await findManagedLocalBinary(tool, probe);
+  if (localBinary) return localBinary;
+  const platformBinary = await findPlatformPackageBinary(tool, toolId, onTransient);
+  if (platformBinary) return platformBinary;
+  return findInstalledElsewhere(tool, onTransient);
 }
 
 export async function findGitHubToolPath(binaryName: string): Promise<string | undefined> {
@@ -221,6 +248,21 @@ export function getArchiveBinaryCandidates(
   return [...candidates];
 }
 
+async function firstVerifiedCandidate(
+  candidates: string[],
+  onTransient?: () => void,
+): Promise<string | undefined> {
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      if (await verifyToolBinary(candidate, undefined, onTransient)) {
+        return candidate;
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
 export async function findNpmGlobalToolPath(
   binaryName: string,
   onTransient?: () => void,
@@ -232,15 +274,8 @@ export async function findNpmGlobalToolPath(
     const candidates = isWindows
       ? [path.join(dir, `${binaryName}.cmd`), path.join(dir, `${binaryName}.exe`)]
       : [path.join(dir, binaryName)];
-
-    for (const candidate of candidates) {
-      try {
-        await fs.access(candidate);
-        if (await verifyToolBinary(candidate, undefined, onTransient)) {
-          return candidate;
-        }
-      } catch {}
-    }
+    const found = await firstVerifiedCandidate(candidates, onTransient);
+    if (found) return found;
   }
 
   return undefined;
@@ -260,7 +295,7 @@ async function getNpmGlobalBinCandidates(onTransient?: () => void): Promise<stri
   };
 
   if (process.platform === "win32") {
-    add(path.join(process.env.APPDATA || "", "npm"));
+    add(path.join(process.env.APPDATA ?? "", "npm"));
   } else {
     add(path.join(os.homedir(), ".npm-global", "bin"));
   }
@@ -272,6 +307,29 @@ async function getNpmGlobalBinCandidates(onTransient?: () => void): Promise<stri
   return dirs;
 }
 
+async function pythonScriptDirs(userBase: string, isWindows: boolean): Promise<string[]> {
+  const scriptDirs: string[] = [path.join(userBase, isWindows ? "Scripts" : "bin")];
+  if (!isWindows) return scriptDirs;
+  try {
+    const children = await fs.readdir(userBase, { withFileTypes: true });
+    for (const entry of children) {
+      if (!entry.isDirectory()) continue;
+      if (!/^python\d+$/i.test(entry.name)) continue;
+      scriptDirs.push(path.join(userBase, entry.name, "Scripts"));
+    }
+  } catch {}
+  return scriptDirs;
+}
+
+function pipScriptCandidates(dir: string, binaryName: string, isWindows: boolean): string[] {
+  if (!isWindows) return [path.join(dir, binaryName)];
+  return [
+    path.join(dir, `${binaryName}.exe`),
+    path.join(dir, `${binaryName}.cmd`),
+    path.join(dir, binaryName),
+  ];
+}
+
 export async function findPipUserToolPath(
   binaryName: string,
   onTransient?: () => void,
@@ -280,36 +338,10 @@ export async function findPipUserToolPath(
   const userBaseCandidates = await getPythonUserBaseCandidates();
 
   for (const userBase of userBaseCandidates) {
-    const scriptDirs: string[] = [path.join(userBase, isWindows ? "Scripts" : "bin")];
-
-    if (isWindows) {
-      try {
-        const children = await fs.readdir(userBase, { withFileTypes: true });
-        for (const entry of children) {
-          if (!entry.isDirectory()) continue;
-          if (!/^python\d+$/i.test(entry.name)) continue;
-          scriptDirs.push(path.join(userBase, entry.name, "Scripts"));
-        }
-      } catch {}
-    }
-
-    for (const dir of scriptDirs) {
-      const candidates = isWindows
-        ? [
-            path.join(dir, `${binaryName}.exe`),
-            path.join(dir, `${binaryName}.cmd`),
-            path.join(dir, binaryName),
-          ]
-        : [path.join(dir, binaryName)];
-
-      for (const candidate of candidates) {
-        try {
-          await fs.access(candidate);
-          if (await verifyToolBinary(candidate, undefined, onTransient)) {
-            return candidate;
-          }
-        } catch {}
-      }
+    for (const dir of await pythonScriptDirs(userBase, isWindows)) {
+      const candidates = pipScriptCandidates(dir, binaryName, isWindows);
+      const found = await firstVerifiedCandidate(candidates, onTransient);
+      if (found) return found;
     }
   }
 
@@ -330,7 +362,7 @@ async function getPythonUserBaseCandidates(): Promise<string[]> {
   };
 
   if (process.platform === "win32") {
-    add(path.join(process.env.APPDATA || "", "Python"));
+    add(path.join(process.env.APPDATA ?? "", "Python"));
   }
 
   const probes: Array<{ command: string; args: string[] }> =
@@ -360,9 +392,13 @@ async function getPythonUserBaseCandidates(): Promise<string[]> {
       }
 
       let stdout = "";
-      proc.stdout?.on("data", (data: Buffer | string) => (stdout += data));
-      proc.on("exit", (code) => resolve(code === 0 ? stdout.trim() : ""));
-      proc.on("error", () => resolve(""));
+      proc.stdout?.on("data", (data: Buffer | string) => (stdout += data.toString()));
+      proc.on("exit", (code) => {
+        resolve(code === 0 ? stdout.trim() : "");
+      });
+      proc.on("error", () => {
+        resolve("");
+      });
     });
     add(userBase);
   }

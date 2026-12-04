@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
 import test from "node:test";
 import { Container, getCapabilities, setCapabilities, Text } from "@earendil-works/pi-tui";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { obj, str } from "@earendil-works/pi-schema";
+import { hostParams } from "../src/schema-bridge.ts";
 import { toNestedTool } from "../src/adapter/code-mode/nested-tool-adapter.ts";
 import { createCodeModeRenderTracker } from "../src/tools/code-mode/render-tracker.ts";
 import { renderTrackedCodeModeResult } from "../src/tools/code-mode/result-rendering.ts";
@@ -13,10 +17,7 @@ import type {
   RuntimeToolTrace,
 } from "../src/tools/code-mode/types.ts";
 
-const PLAIN_THEME = {
-  fg: (_role: string, text: string) => text,
-  bold: (text: string) => text,
-};
+const PLAIN_THEME = plainTheme();
 
 function renderCommand(
   cmd: string,
@@ -100,7 +101,7 @@ test("throwing custom result renderers retain generic output, call headers and e
       usage: "",
       kind: "function",
       deferLoading: false,
-      invoke: async () => undefined,
+      invoke: () => Promise.resolve(undefined),
       renderCall: () => new Text("custom call header", 0, 0),
       renderResult: (_result, _options, _theme, context) => {
         renderedAsError = context.isError;
@@ -131,7 +132,7 @@ test("successful custom result renderers do not duplicate generic output", () =>
     usage: "",
     kind: "function",
     deferLoading: false,
-    invoke: async () => undefined,
+    invoke: () => Promise.resolve(undefined),
     renderResult: () => new Text("custom result body", 0, 0),
   };
   const rendered = renderNestedResult(
@@ -159,7 +160,7 @@ test("nested view_image preserves the outer image preference and matches direct 
     process.env.COLORTERM = "truecolor";
     delete process.env.CHOCO_PI_IMAGE_MOSAIC;
     const tool = toNestedTool(createViewImageTool(), "");
-    assert.ok(tool.renderResult);
+    assert.ok(tool.renderResult !== undefined);
     const result: RuntimeToolResult = {
       content: [
         {
@@ -230,4 +231,60 @@ test("a nested call's description is cut two columns short of the width left aft
   assert.equal(cut.length, 1);
   assert.equal(cut[0]?.length, 96, "two columns stay free after the ellipsis");
   assert.equal(cut[0], `1. • Exec command · completed · ${description.slice(0, 63)}…`);
+});
+
+test("a bridged third-party renderer receives the trace values it received before the host context", () => {
+  const parameters = hostParams(obj({ path: str() }, { open: true }));
+  const definition: ToolDefinition = {
+    name: "third_party_read",
+    label: "Third-party read",
+    description: "Reads through a third-party extension",
+    parameters,
+    execute: () => Promise.resolve({ content: [], details: undefined }),
+    renderCall: (args, theme, context) =>
+      new Text(
+        theme.fg(
+          "accent",
+          `call ${context.toolCallId} ${context.cwd} ${String(context.expanded)} ${JSON.stringify(args)}`,
+        ),
+        0,
+        0,
+      ),
+    renderResult: (result, options, theme, context) =>
+      new Text(
+        theme.fg(
+          "toolOutput",
+          `result ${String(context.isError)} ${String(context.showImages)} ${String(options.expanded)} ${result.content.length} ${JSON.stringify(context.args)}`,
+        ),
+        0,
+        0,
+      ),
+  };
+  const tool = toNestedTool(
+    definition,
+    "await tools.third_party_read({ path })",
+    {},
+    {
+      deferLoading: true,
+      dispatch: "session",
+    },
+  );
+  const rendered = renderNestedResult(
+    {
+      id: "trace-7",
+      name: tool.name,
+      input: { path: "a.ts" },
+      status: "done",
+      result: { content: [{ type: "text", text: "body" }] },
+    },
+    tool,
+    { cwd: "/workspace", showImages: false },
+  );
+  assert.deepEqual(
+    rendered.split("\n").map((line) => line.trimEnd()),
+    [
+      '1. call trace-7 /workspace true {"path":"a.ts"}',
+      'result false false true 1 {"path":"a.ts"}',
+    ],
+  );
 });

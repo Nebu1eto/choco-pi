@@ -63,13 +63,13 @@ function spyReaders(content: (path: string, side: "old" | "new") => SideRead): S
   return {
     oldPaths,
     newPaths,
-    async readOld(path) {
+    readOld(path) {
       oldPaths.push(path);
-      return content(path, "old");
+      return Promise.resolve(content(path, "old"));
     },
-    async readNew(path) {
+    readNew(path) {
       newPaths.push(path);
-      return content(path, "new");
+      return Promise.resolve(content(path, "new"));
     },
   };
 }
@@ -387,7 +387,7 @@ test("an empty session source with uncommitted changes names the command that sh
     [undefined, false],
   ] as const) {
     const target = notifyTarget("rpc");
-    const readers = { ...spyReaders(textOf()), countUncommitted: async () => count };
+    const readers = { ...spyReaders(textOf()), countUncommitted: () => Promise.resolve(count) };
     await presentNativeDiff(target, EMPTY_SESSION, {
       env: { [NATIVE_DIFF_ENV]: "1" },
       clock: createSystemClock(),
@@ -414,9 +414,9 @@ test("the hint is not counted for another source, a non-empty session, or a clos
   let counted = 0;
   const counting = {
     ...spyReaders(textOf()),
-    countUncommitted: async () => {
+    countUncommitted: () => {
       counted += 1;
-      return 5;
+      return Promise.resolve(5);
     },
   };
   const emptyUncommitted: DiffStoreState = {
@@ -443,9 +443,9 @@ test("the hint is not counted for another source, a non-empty session, or a clos
   let alive = true;
   const closing = {
     ...spyReaders(textOf()),
-    countUncommitted: async () => {
+    countUncommitted: () => {
       alive = false;
-      return 3;
+      return Promise.resolve(3);
     },
   };
   const target = notifyTarget("rpc");
@@ -508,7 +508,9 @@ test("real repository: /diff sends HEAD and working-tree text, never a secret", 
 
   const clock = createSystemClock();
   const store = createDiffStore({ cwd: root, clock });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   const target = notifyTarget("rpc");
   const shown = await presentNativeDiff(target, store.getState(), {
@@ -557,7 +559,9 @@ test("real repository: a fresh session's empty /diff counts the uncommitted chan
 
   const clock = createSystemClock();
   const store = createDiffStore({ cwd: root, clock, source: { kind: "session" } });
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+  });
   await store.refreshNow();
   const state = store.getState();
   assert.equal(

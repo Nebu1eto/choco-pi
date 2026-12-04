@@ -1,4 +1,9 @@
-import { isObjectRecord, isString, type LspDictionaryValue } from "./runtime-guards.ts";
+import {
+  isObjectRecord,
+  isString,
+  readObjectProperty,
+  type LspDictionaryValue,
+} from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getGlobalPiLensDir } from "./file-utils.ts";
@@ -73,11 +78,8 @@ function countMatchingLines(
     if (
       entry &&
       isObjectRecord(entry) &&
-      (sessionStartMs === undefined ||
-        // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-        isAtOrAfterSessionStart(entry as Record<string, LspDictionaryValue>, sessionStartMs)) &&
-      // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-      predicate(entry as Record<string, LspDictionaryValue>)
+      (sessionStartMs === undefined || isAtOrAfterSessionStart(entry, sessionStartMs)) &&
+      predicate(entry)
     ) {
       count++;
     }
@@ -103,10 +105,7 @@ function isStaleCtxEmitFailed(entry: Record<string, LspDictionaryValue>): boolea
 
 function isOpengrepRespawn(entry: Record<string, LspDictionaryValue>): boolean {
   if (entry.phase !== "lsp_server_respawn") return false;
-
-  // SAFETY: The adjacent TypeBox/object guard establishes an indexable boundary object before these named fields are consumed.
-  const metadata = entry.metadata as Record<string, LspDictionaryValue> | undefined;
-  return metadata?.serverId === "opengrep";
+  return readObjectProperty(entry.metadata, "serverId") === "opengrep";
 }
 
 export function countRecentSmells(

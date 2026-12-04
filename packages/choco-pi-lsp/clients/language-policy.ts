@@ -1,5 +1,5 @@
 import type { RunnerGroup } from "./dispatch/types.ts";
-import type { FileKind } from "./file-kinds.ts";
+import { isKnownFileKind, type FileKind } from "./file-kinds.ts";
 
 export interface ProjectLanguageProfile {
   present: Record<FileKind, boolean>;
@@ -240,10 +240,9 @@ const PRIMARY_DISPATCH_GROUPS: PRIMARYDISPATCHGROUPSValues = {
 };
 
 export function getLspCapableKinds(): FileKind[] {
-  // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-  return (Object.keys(LANGUAGE_POLICY) as FileKind[]).filter(
-    (kind) => LANGUAGE_POLICY[kind].lspCapable,
-  );
+  return Object.keys(LANGUAGE_POLICY)
+    .filter(isKnownFileKind)
+    .filter((kind) => LANGUAGE_POLICY[kind].lspCapable);
 }
 
 export function getPrimaryDispatchGroup(

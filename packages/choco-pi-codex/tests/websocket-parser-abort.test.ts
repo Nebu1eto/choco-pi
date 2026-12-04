@@ -74,9 +74,9 @@ for (const stop of ["abort", "idle timeout", "return", "pending return"] as cons
     const controller = new AbortController();
     const state = createCodexTurnState();
     const delayed = delayedMetadata();
-    const iterator = parseWebSocket(socket, controller.signal, 25, state.capture)[
-      Symbol.asyncIterator
-    ]();
+    const iterator = parseWebSocket(socket, controller.signal, 25, (value) => {
+      state.capture(value);
+    })[Symbol.asyncIterator]();
     const first = iterator.next();
     const isReturn = stop === "return" || stop === "pending return";
     const rejected = isReturn ? undefined : assert.rejects(first, /aborted|idle timeout/);
@@ -103,11 +103,16 @@ for (const stop of ["abort", "idle timeout", "return", "pending return"] as cons
     nextSocket.emit(
       JSON.stringify({ type: "response.metadata", headers: { "x-codex-turn-state": "new" } }),
     );
-    assert.equal((await metadata).value?.type, "response.metadata");
+    const metadataResult = await metadata;
+    assert.equal(metadataResult.done ? undefined : metadataResult.value.type, "response.metadata");
     assert.equal(state.current(), "new");
     const completed = nextTurn.next();
     nextSocket.emit(JSON.stringify({ type: "response.completed" }));
-    assert.equal((await completed).value?.type, "response.completed");
+    const completedResult = await completed;
+    assert.equal(
+      completedResult.done ? undefined : completedResult.value.type,
+      "response.completed",
+    );
     assert.equal((await nextTurn.next()).done, true);
     assert.equal(nextSocket.listenerCount(), 0);
     assert.equal(socket.listenerCount(), 0);
@@ -132,13 +137,16 @@ test("turn-bound capture cannot pre-empt metadata after beginTurn or reset", () 
 test("terminal completion invalidates queued message decoding", async () => {
   const socket = new FakeSocket();
   const state = createCodexTurnState();
-  const iterator = parseWebSocket(socket, undefined, 25, state.capture)[Symbol.asyncIterator]();
+  const iterator = parseWebSocket(socket, undefined, 25, (value) => {
+    state.capture(value);
+  })[Symbol.asyncIterator]();
   const first = iterator.next();
   socket.emit(JSON.stringify({ type: "response.completed" }));
   socket.emit(
     JSON.stringify({ type: "response.metadata", headers: { "x-codex-turn-state": "late" } }),
   );
-  assert.equal((await first).value?.type, "response.completed");
+  const firstResult = await first;
+  assert.equal(firstResult.done ? undefined : firstResult.value.type, "response.completed");
   assert.equal((await iterator.next()).done, true);
   await setImmediate();
   assert.equal(state.current(), undefined);

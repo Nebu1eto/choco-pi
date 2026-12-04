@@ -19,12 +19,12 @@ const LSP_CRASH_CODES = new Set([
   "ECONNRESET",
 ]);
 
-export function isIgnorableLspRuntimeCrash<T>(err: T): boolean {
-  if (!(err instanceof Error)) return false;
-  const code = isErrorCode(err) ? err.code : undefined;
+export function isIgnorableLspRuntimeCrash(cause: unknown): boolean {
+  if (!(cause instanceof Error)) return false;
+  const code = isErrorCode(cause) ? cause.code : undefined;
   if (isRuntimeString(code) && LSP_CRASH_CODES.has(code)) return true;
-  const msg = err.message.toLowerCase();
-  const stack = (err.stack ?? "").toLowerCase();
+  const msg = cause.message.toLowerCase();
+  const stack = (cause.stack ?? "").toLowerCase();
   return (
     msg.includes("stream") ||
     msg.includes("write after end") ||

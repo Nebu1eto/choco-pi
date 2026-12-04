@@ -114,6 +114,11 @@ function rowIndex(rows: readonly CursorRow[], cursor: LineCursor | undefined): n
   return rows.findIndex((row) => row.path === cursor.path);
 }
 
+function targetRowIndex(index: number, delta: number, count: number): number {
+  if (index >= 0) return index + delta;
+  return delta > 0 ? delta - 1 : count + delta;
+}
+
 export function moveLine(
   files: readonly CursorFile[],
   cursor: LineCursor | undefined,
@@ -122,8 +127,7 @@ export function moveLine(
   if (!Number.isInteger(delta) || delta === 0) return cursor;
   const rows = cursorRows(files);
   if (rows.length === 0) return cursor;
-  const index = rowIndex(rows, cursor);
-  const next = index < 0 ? (delta > 0 ? delta - 1 : rows.length + delta) : index + delta;
+  const next = targetRowIndex(rowIndex(rows, cursor), delta, rows.length);
   const row = rows[Math.max(0, Math.min(rows.length - 1, next))];
   return row ? { ...row } : cursor;
 }

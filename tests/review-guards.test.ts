@@ -2,9 +2,6 @@ import assert from "node:assert/strict";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
 import {
   createReviewStore,
   resolveReviewDirectory,
@@ -14,6 +11,7 @@ import {
   registerReviewExtension,
   type ReviewExtensionDependencies,
 } from "../profile/extensions/review/index.ts";
+import { defaultExtensionContext, loadFixtureExtension } from "./helpers/host-fixtures.ts";
 
 const REAL_AGENT = join(userInfo().homedir, ".pi", "agent");
 
@@ -26,36 +24,44 @@ test("a test cannot resolve or use a review directory in the real ~/.pi", async 
   assert.equal(resolveReviewDirectory("/scratch/agent"), "/scratch/agent/choco-pi/reviews");
 });
 
-function registerWith(stopRecordCleanup?: () => void) {
-  const handlers = new Map<string, (event: RuntimeValue, ctx: RuntimeValue) => void>();
-  const api = reinterpretHostValue<ExtensionAPI>({
-    on: (event: string, handler: (event: RuntimeValue, ctx: RuntimeValue) => void) =>
-      handlers.set(event, handler),
-    registerCommand: () => undefined,
-    appendEntry: () => undefined,
-  });
+async function registerWith(stopRecordCleanup?: () => void) {
   const dependencies: ReviewExtensionDependencies = {
-    store: { load: async () => undefined, save: async () => {}, list: async () => [] },
+    store: {
+      load: () => Promise.resolve(undefined),
+      save: async () => {},
+      list: () => Promise.resolve([]),
+    },
   };
   if (stopRecordCleanup) dependencies.stopRecordCleanup = stopRecordCleanup;
-  registerReviewExtension(api, dependencies);
-  return handlers;
+  const extension = await loadFixtureExtension(
+    (pi) => {
+      registerReviewExtension(pi, dependencies);
+    },
+    { appendEntry: () => undefined },
+  );
+  const [shutdown] = extension.handlers("session_shutdown");
+  assert.ok(shutdown, "the review extension handles session_shutdown");
+  const ctx = defaultExtensionContext();
+  return () => shutdown({ type: "session_shutdown" }, ctx);
 }
 
-test("session_shutdown stops the record clean-up, and a failing stop does not break shutdown", () => {
+test("session_shutdown stops the record clean-up, and a failing stop does not break shutdown", async () => {
   let stops = 0;
-  registerWith(() => {
+  const shutdown = await registerWith(() => {
     stops += 1;
-  }).get("session_shutdown")?.({}, {});
+  });
+  void shutdown();
   assert.equal(stops, 1);
-  assert.doesNotThrow(() =>
-    registerWith(() => {
-      throw new Error("boom");
-    }).get("session_shutdown")?.({}, {}),
-  );
+  const failingShutdown = await registerWith(() => {
+    throw new Error("boom");
+  });
+  assert.doesNotThrow(() => failingShutdown());
 });
 
-test("stopping when no pass was ever scheduled is a no-op that touches no directory", () => {
-  assert.doesNotThrow(() => stopReviewRecordCleanup());
-  assert.doesNotThrow(() => registerWith().get("session_shutdown")?.({}, {}));
+test("stopping when no pass was ever scheduled is a no-op that touches no directory", async () => {
+  assert.doesNotThrow(() => {
+    stopReviewRecordCleanup();
+  });
+  const shutdown = await registerWith();
+  assert.doesNotThrow(() => shutdown());
 });

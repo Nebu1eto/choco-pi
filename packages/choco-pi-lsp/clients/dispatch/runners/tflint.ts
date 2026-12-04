@@ -45,7 +45,7 @@ const isTflintOutput = compile(TflintOutputSchema).check;
 
 function parseTflintOutput(raw: string, filePath: string): Diagnostic[] {
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!isTflintOutput(parsed)) return [];
     const issues = parsed.issues;
 

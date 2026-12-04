@@ -64,6 +64,13 @@ function nativeImageOptions(maxWidthCells: number, filename: string | undefined)
   return options;
 }
 
+interface ImageRenderContext {
+  theme: { fg(role: string, text: string): string };
+  showImages: boolean;
+  imageWidthCells: number;
+  capabilities: ReturnType<typeof getCapabilities>;
+}
+
 export function renderTextWithImages(
   text: string,
   content: ToolContentLike[],
@@ -73,52 +80,78 @@ export function renderTextWithImages(
   const images = content.filter(isImageContent);
   if (!images.length) return new Text(text, options.paddingX ?? 0, 0);
 
-  const showImages = options.showImages ?? true;
-  const imageWidthCells = options.imageWidthCells ?? configuredImageWidthCells(options.cwd);
-  const capabilities = getCapabilities();
+  const context: ImageRenderContext = {
+    theme,
+    showImages: options.showImages ?? true,
+    imageWidthCells: options.imageWidthCells ?? configuredImageWidthCells(options.cwd),
+    capabilities: getCapabilities(),
+  };
   const box = new Container();
   box.addChild(new Text(text, options.paddingX ?? 0, 0));
   for (const [index, image] of images.entries()) {
-    const path = absoluteImagePath(options.imagePaths?.[index], options.cwd);
-    const fallback = imageFallback(
-      image.mimeType,
-      getImageDimensions(image.data, image.mimeType) ?? undefined,
-      path,
-    );
-    box.addChild(new Spacer(1));
-    if (!showImages) {
-      box.addChild(new Text(theme.fg("dim", fallback), 0, 0));
-      continue;
-    }
-
-    const mosaic = shouldRenderHalfBlockMosaic({
-      imageProtocol: capabilities.images,
-      colorterm: process.env.COLORTERM,
-      showImages,
-      stdoutIsTTY: process.stdout.isTTY === true,
-      mosaic: process.env[IMAGE_MOSAIC_ENV],
-    })
-      ? renderHalfBlockImage(image.data, image.mimeType, { maxWidthCells: imageWidthCells })
-      : undefined;
-    if (mosaic?.length) {
-      box.addChild(new Text(mosaic.join("\n"), 0, 0));
-      if (path) box.addChild(new Text(theme.fg("dim", fallback), 0, 0));
-      continue;
-    }
-
-    if (capabilities.images) {
-      box.addChild(new Text(theme.fg("dim", fallback), 0, 0));
-      continue;
-    }
-
-    box.addChild(
-      new Image(
-        image.data,
-        image.mimeType,
-        { fallbackColor: (value) => theme.fg("dim", value) },
-        nativeImageOptions(imageWidthCells, path),
-      ),
+    appendImageBlock(
+      box,
+      image,
+      absoluteImagePath(options.imagePaths?.[index], options.cwd),
+      context,
     );
   }
   return box;
+}
+
+function appendImageBlock(
+  box: Container,
+  image: ImageContentLike,
+  path: string | undefined,
+  context: ImageRenderContext,
+): void {
+  const fallback = imageFallback(
+    image.mimeType,
+    getImageDimensions(image.data, image.mimeType) ?? undefined,
+    path,
+  );
+  const fallbackText = () => new Text(context.theme.fg("dim", fallback), 0, 0);
+  box.addChild(new Spacer(1));
+  if (!context.showImages) {
+    box.addChild(fallbackText());
+    return;
+  }
+
+  const mosaic = renderMosaic(image, context);
+  if (mosaic?.length) {
+    box.addChild(new Text(mosaic.join("\n"), 0, 0));
+    if (path) box.addChild(fallbackText());
+    return;
+  }
+
+  if (context.capabilities.images) {
+    box.addChild(fallbackText());
+    return;
+  }
+
+  box.addChild(
+    new Image(
+      image.data,
+      image.mimeType,
+      { fallbackColor: (value) => context.theme.fg("dim", value) },
+      nativeImageOptions(context.imageWidthCells, path),
+    ),
+  );
+}
+
+function renderMosaic(
+  image: ImageContentLike,
+  context: ImageRenderContext,
+): ReturnType<typeof renderHalfBlockImage> | undefined {
+  const enabled = shouldRenderHalfBlockMosaic({
+    imageProtocol: context.capabilities.images,
+    colorterm: process.env.COLORTERM,
+    showImages: context.showImages,
+    stdoutIsTTY: process.stdout.isTTY,
+    mosaic: process.env[IMAGE_MOSAIC_ENV],
+  });
+  if (!enabled) return undefined;
+  return renderHalfBlockImage(image.data, image.mimeType, {
+    maxWidthCells: context.imageWidthCells,
+  });
 }

@@ -73,8 +73,9 @@ function fakeSession(
           listeners.delete(listener);
         };
       },
-      async abort(): Promise<void> {
+      abort(): Promise<void> {
         abortCalls += 1;
+        return Promise.resolve();
       },
       dispose(): void {
         disposeCalls += 1;
@@ -114,9 +115,9 @@ test("only the bounded context reaches the model, and the rest of the diff canno
   let requested: ReviewChatSessionRequest | undefined;
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async (request) => {
+    createSession: (request) => {
       requested = request;
-      return fake.session;
+      return Promise.resolve(fake.session);
     },
   });
 
@@ -148,9 +149,9 @@ test("the chat session is created with the caller's model", async () => {
     cwd: "/repo",
     model: "anthropic/claude-fable-5",
     thinkingLevel: "high",
-    createSession: async (request) => {
+    createSession: (request) => {
       requested = request;
-      return fake.session;
+      return Promise.resolve(fake.session);
     },
   });
   await chat.ask("Who calls this?", context());
@@ -164,9 +165,9 @@ test("model and effort set before the session exists shape its creation, and sta
   let requested: ReviewChatSessionRequest | undefined;
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async (request) => {
+    createSession: (request) => {
       requested = request;
-      return fake.session;
+      return Promise.resolve(fake.session);
     },
   });
   assert.deepEqual(chat.status, {});
@@ -185,12 +186,14 @@ test("reload reloads the session's resources and keeps the transcript", async ()
   const fake = fakeSession(streamed(["Answer."]));
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async () => ({
-      ...fake.session,
-      reload: async () => {
-        reloads += 1;
-      },
-    }),
+    createSession: () =>
+      Promise.resolve({
+        ...fake.session,
+        reload: () => {
+          reloads += 1;
+          return Promise.resolve();
+        },
+      }),
   });
 
   await chat.reload();
@@ -218,12 +221,14 @@ test("reload is refused while a reply is streaming", async () => {
   });
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async () => ({
-      ...fake.session,
-      reload: async () => {
-        reloads += 1;
-      },
-    }),
+    createSession: () =>
+      Promise.resolve({
+        ...fake.session,
+        reload: () => {
+          reloads += 1;
+          return Promise.resolve();
+        },
+      }),
   });
   const turn = chat.ask("Slow question?", context());
   await new Promise((resolve) => setImmediate(resolve));
@@ -248,14 +253,16 @@ test("session commands run through the session's prompt path and stream into the
   };
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async () => ({
-      ...fake.session,
-      runCommand: async (text: string) => {
-        commandTexts.push(text);
-        emitFromCommand(text);
-      },
-      listCommands: () => [{ name: "review", description: "Adversarial review" }],
-    }),
+    createSession: () =>
+      Promise.resolve({
+        ...fake.session,
+        runCommand: (text: string) => {
+          commandTexts.push(text);
+          emitFromCommand(text);
+          return Promise.resolve();
+        },
+        listCommands: () => [{ name: "review", description: "Adversarial review" }],
+      }),
   });
 
   assert.deepEqual(chat.commands(), [], "no catalog before the session exists");
@@ -282,10 +289,10 @@ test("after the session exists, switches forward to it and status reads live val
   const session = {
     ...fake.session,
     describeModel: () => ({ model: liveModel, thinkingLevel: liveThinking }),
-    setModel: async (query: string) => {
+    setModel: (query: string) => {
       modelQueries.push(query);
       liveModel = `resolved/${query}`;
-      return liveModel;
+      return Promise.resolve(liveModel);
     },
     setThinkingLevel: (level: string) => {
       effortLevels.push(level);
@@ -293,7 +300,7 @@ test("after the session exists, switches forward to it and status reads live val
       return level;
     },
   };
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => session });
+  const chat = createReviewChat({ cwd: "/repo", createSession: () => Promise.resolve(session) });
   await chat.ask("Who calls this?", context());
   assert.deepEqual(chat.status, { model: "anthropic/claude-fable-5", thinkingLevel: "high" });
   assert.equal(await chat.setModel("sonnet"), "resolved/sonnet");
@@ -326,7 +333,10 @@ test("a turn that ends on a tool call without a final answer is named, not silen
       isError: false,
     });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
   await chat.ask("Who calls this?", context());
   assert.deepEqual(
     chat.messages.map((message) => message.role),
@@ -417,7 +427,10 @@ test("tool executions enter the transcript between assistant messages, in event 
       message: assistantMessage("The caller handles it.", { stopReason: "stop" }),
     });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   await chat.ask("Is this safe?", context());
   assert.deepEqual(
@@ -441,9 +454,9 @@ test("history accumulates across questions on one reused session", async () => {
   let created = 0;
   const chat = createReviewChat({
     cwd: "/repo",
-    createSession: async () => {
+    createSession: () => {
       created += 1;
-      return fake.session;
+      return Promise.resolve(fake.session);
     },
   });
 
@@ -468,7 +481,10 @@ test("history accumulates across questions on one reused session", async () => {
 
 test("the reply streams: onUpdate fires repeatedly and the transcript grows", async () => {
   const fake = fakeSession(streamed(["The guard ", "rejects empty ", "input."]));
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   let updates = 0;
   const assistantSnapshots: string[] = [];
@@ -499,7 +515,10 @@ test("the reply streams: onUpdate fires repeatedly and the transcript grows", as
 
 test("onUpdate returns an unsubscribe that stops further notifications", async () => {
   const fake = fakeSession(streamed(["one", "two"]));
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   let updates = 0;
   const unsubscribe = chat.onUpdate(() => {
@@ -517,7 +536,10 @@ test("a rejected request becomes a transcript message rather than a throw", asyn
   const fake = fakeSession(() => {
     throw new Error("provider is unreachable");
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   await chat.ask("Is this safe?", context());
 
@@ -536,7 +558,10 @@ test("a provider error carried on the final message becomes a transcript message
       message: assistantMessage("", { stopReason: "error", errorMessage: "rate limited" }),
     });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   await chat.ask("Why is this here?", context());
 
@@ -568,7 +593,10 @@ test("an answer cut off and retried by Pi stays one answer, with no error once a
     });
     emit({ type: "auto_retry_end" });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
   await chat.ask("Explain again", context());
   assert.deepEqual(
     chat.messages.map((message) => message.role),
@@ -587,7 +615,10 @@ test("retries that all fail leave one partial answer and one failure line", asyn
     cutAttempt(emit, "Third try");
     emit({ type: "auto_retry_end" });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
   await chat.ask("Explain again", context());
   assert.equal(chat.messages.length, 3);
   assert.equal(textOf(chat.messages[1]), "Third try");
@@ -607,7 +638,10 @@ test("a retry that only calls a tool drops the cut-off partial before the tool r
     emit({ type: "message_update", message: assistantMessage("It is safe.") });
     emit({ type: "message_end", message: assistantMessage("It is safe.", { stopReason: "stop" }) });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
   await chat.ask("Is it safe?", context());
   assert.deepEqual(
     chat.messages.map((message) => message.role),
@@ -626,7 +660,10 @@ test("a cancelled request becomes a transcript message, keeping partial text", a
       message: assistantMessage("It reads the ", { stopReason: "aborted" }),
     });
   });
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   await chat.ask("What does it read?", context());
 
@@ -642,10 +679,10 @@ test("no configured model surfaces in the transcript and a later question retrie
   const chat = createReviewChat({
     cwd: "/repo",
     model: "nonexistent/model",
-    createSession: async () => {
+    createSession: () => {
       attempts += 1;
-      if (attempts === 1) throw new Error("No model matched nonexistent/model.");
-      return fake.session;
+      if (attempts === 1) return Promise.reject(new Error("No model matched nonexistent/model."));
+      return Promise.resolve(fake.session);
     },
   });
 
@@ -664,7 +701,10 @@ test("no configured model surfaces in the transcript and a later question retrie
 
 test("a silent turn reports that no answer arrived instead of leaving the pane empty", async () => {
   const fake = fakeSession(() => undefined);
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   await chat.ask("Anything?", context());
 
@@ -684,7 +724,10 @@ test("dispose releases listeners, unsubscribes from the session, and stops it", 
         release = resolve;
       }),
   );
-  const chat = createReviewChat({ cwd: "/repo", createSession: async () => fake.session });
+  const chat = createReviewChat({
+    cwd: "/repo",
+    createSession: () => Promise.resolve(fake.session),
+  });
 
   let updates = 0;
   chat.onUpdate(() => {

@@ -19,22 +19,23 @@ interface CueVetError {
   locations: CueVetLocation[];
 }
 
+function appendCueLocation(error: CueVetError, rawLine: string): void {
+  const loc = /^(.+):(\d+):(\d+)$/.exec(rawLine.trim());
+  if (!loc) return;
+  error.locations.push({
+    file: loc[1],
+    line: Number.parseInt(loc[2], 10),
+    column: Number.parseInt(loc[3], 10),
+  });
+}
+
 export function parseCueVetOutput(raw: string): CueVetError[] {
   const errors: CueVetError[] = [];
   let current: CueVetError | null = null;
   for (const rawLine of raw.split(/\r?\n/)) {
     if (!rawLine.trim()) continue;
     if (/^\s/.test(rawLine)) {
-      if (current) {
-        const loc = rawLine.trim().match(/^(.+):(\d+):(\d+)$/);
-        if (loc) {
-          current.locations.push({
-            file: loc[1],
-            line: Number.parseInt(loc[2], 10),
-            column: Number.parseInt(loc[3], 10),
-          });
-        }
-      }
+      if (current) appendCueLocation(current, rawLine);
       continue;
     }
     if (current) errors.push(current);
@@ -46,7 +47,7 @@ export function parseCueVetOutput(raw: string): CueVetError[] {
 
 export function directoryScopeUnavailable(raw: string): boolean {
   return (
-    /build constraints exclude all CUE files/.test(raw) ||
+    raw.includes("build constraints exclude all CUE files") ||
     /found packages ".+"\s*\(.+\)\s+and\s+".+"\s*\(.+\)\s+in\s+".*"/.test(raw)
   );
 }
@@ -117,6 +118,72 @@ export function filterToTouchedFile(
   return diagnostics;
 }
 
+type CueSpawnResult = Awaited<ReturnType<typeof safeSpawnAsync>>;
+
+async function resolveCueCommand(cwd: string): Promise<string | null> {
+  if (await cue.isAvailableAsync(cwd)) return cue.getCommand(cwd);
+  return resolveAvailableOrInstall(cue, "cue", cwd);
+}
+
+function shouldRetryCueVetOnSingleFile(result: CueSpawnResult): boolean {
+  return (
+    !spawnFailedWithNoOutput(result, `${result.stdout}${result.stderr}`) &&
+    result.status !== 0 &&
+    directoryScopeUnavailable(`${result.stdout || ""}${result.stderr || ""}`)
+  );
+}
+
+async function runCueVet(
+  cmd: string,
+  fileDir: string,
+  fileName: string,
+  touchedIsPackageLess: boolean,
+): Promise<CueSpawnResult> {
+  const vetInFileDir = (target: string) =>
+    safeSpawnAsync(cmd, ["vet", "-c=false", target], { cwd: fileDir, timeout: 30_000 });
+  const singleFileTarget = `./${fileName}`;
+  if (touchedIsPackageLess) return vetInFileDir(singleFileTarget);
+  const packageResult = await vetInFileDir(".");
+  if (!shouldRetryCueVetOnSingleFile(packageResult)) return packageResult;
+  return vetInFileDir(singleFileTarget);
+}
+
+function cueVetFailureResult(
+  result: CueSpawnResult,
+  fileName: string,
+  filePath: string,
+): RunnerResult {
+  const raw = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
+  const filtered = filterToTouchedFile(parseCueVetOutput(raw), fileName);
+
+  if (filtered === undefined) {
+    return {
+      status: "failed",
+      diagnostics: [
+        {
+          id: "cue-vet-unparsed",
+          message: raw.slice(0, 300) || "cue vet exited non-zero",
+          filePath,
+          line: 1,
+          column: 1,
+          severity: "error",
+          semantic: "blocking",
+          tool: "cue-vet",
+          rule: "vet",
+          fixable: false,
+        },
+      ],
+      semantic: "blocking",
+    };
+  }
+
+  if (filtered.length === 0) {
+    return { status: "succeeded", diagnostics: [], semantic: "none" };
+  }
+
+  return { status: "failed", diagnostics: filtered, semantic: "blocking" };
+}
+
 const cueVetRunner: RunnerDefinition = {
   id: "cue-vet",
   appliesTo: ["cue"],
@@ -127,19 +194,11 @@ const cueVetRunner: RunnerDefinition = {
 
   async run(ctx: DispatchContext): Promise<RunnerResult> {
     const cwd = ctx.cwd || process.cwd();
-
-    let cmd: string | null = null;
-    if (await cue.isAvailableAsync(cwd)) {
-      cmd = cue.getCommand(cwd);
-    } else {
-      cmd = await resolveAvailableOrInstall(cue, "cue", cwd);
-    }
+    const cmd = await resolveCueCommand(cwd);
     if (!cmd) return { status: "skipped", diagnostics: [], semantic: "none" };
 
     const absPath = path.resolve(cwd, ctx.filePath);
-    const fileDir = path.dirname(absPath);
     const fileName = path.basename(absPath);
-    const singleFileArgs = ["vet", "-c=false", `./${fileName}`] as const;
 
     let touchedContent: string | null = null;
     try {
@@ -149,29 +208,7 @@ const cueVetRunner: RunnerDefinition = {
     }
     const touchedIsPackageLess = touchedContent !== null && !hasPackageClause(touchedContent);
 
-    let result: Awaited<ReturnType<typeof safeSpawnAsync>>;
-    if (touchedIsPackageLess) {
-      result = await safeSpawnAsync(cmd, [...singleFileArgs], {
-        cwd: fileDir,
-        timeout: 30_000,
-      });
-    } else {
-      result = await safeSpawnAsync(cmd, ["vet", "-c=false", "."], {
-        cwd: fileDir,
-        timeout: 30_000,
-      });
-
-      if (
-        !spawnFailedWithNoOutput(result, `${result.stdout}${result.stderr}`) &&
-        result.status !== 0 &&
-        directoryScopeUnavailable(`${result.stdout || ""}${result.stderr || ""}`)
-      ) {
-        result = await safeSpawnAsync(cmd, [...singleFileArgs], {
-          cwd: fileDir,
-          timeout: 30_000,
-        });
-      }
-    }
+    const result = await runCueVet(cmd, path.dirname(absPath), fileName, touchedIsPackageLess);
 
     if (spawnFailedWithNoOutput(result, `${result.stdout}${result.stderr}`)) {
       return { status: "skipped", diagnostics: [], semantic: "none" };
@@ -181,36 +218,7 @@ const cueVetRunner: RunnerDefinition = {
       return { status: "succeeded", diagnostics: [], semantic: "none" };
     }
 
-    const raw = `${result.stdout || ""}\n${result.stderr || ""}`.trim();
-    const errors = parseCueVetOutput(raw);
-    const filtered = filterToTouchedFile(errors, fileName);
-
-    if (filtered === undefined) {
-      return {
-        status: "failed",
-        diagnostics: [
-          {
-            id: "cue-vet-unparsed",
-            message: raw.slice(0, 300) || "cue vet exited non-zero",
-            filePath: ctx.filePath,
-            line: 1,
-            column: 1,
-            severity: "error",
-            semantic: "blocking",
-            tool: "cue-vet",
-            rule: "vet",
-            fixable: false,
-          },
-        ],
-        semantic: "blocking",
-      };
-    }
-
-    if (filtered.length === 0) {
-      return { status: "succeeded", diagnostics: [], semantic: "none" };
-    }
-
-    return { status: "failed", diagnostics: filtered, semantic: "blocking" };
+    return cueVetFailureResult(result, fileName, ctx.filePath);
   },
 };
 

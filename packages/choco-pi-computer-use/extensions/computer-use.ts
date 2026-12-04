@@ -38,6 +38,7 @@ import {
   sessionGrantGeneration,
   UNBLOCKED_APPS_ENV,
   type BackgroundDeliveryMode,
+  type ComputerUseConfigSource,
   type ForegroundPromptMode,
 } from "../src/config.ts";
 import {
@@ -333,21 +334,28 @@ const evaluateBrowserTool = defineTool({
     executeEvaluateBrowser(id, toEvaluateBrowserParams(params), signal, onUpdate, ctx),
 });
 
-function backgroundDeliveryStatus(mode: BackgroundDeliveryMode): string {
+function helperExtendedDeliveryStatus(fallback: string): string {
   const diagnostics = runtimeState.helperDiagnostics;
+  if (!diagnostics) return "helper not checked yet in this session";
+  const extended = diagnostics.extendedDelivery;
+  if (!extended) return `this helper does not support extended delivery${fallback}`;
+  if (extended.available) return "the helper can use extended delivery";
+  return `the helper cannot use extended delivery (${extended.reason ?? "unavailable"})${fallback}`;
+}
+
+function backgroundDeliveryStatus(mode: BackgroundDeliveryMode): string {
   const fallback = mode === "extended" ? "; extended requests are delivered as standard" : "";
-  const helper = !diagnostics
-    ? "helper not checked yet in this session"
-    : !diagnostics.extendedDelivery
-      ? `this helper does not support extended delivery${fallback}`
-      : diagnostics.extendedDelivery.available
-        ? "the helper can use extended delivery"
-        : `the helper cannot use extended delivery (${diagnostics.extendedDelivery.reason ?? "unavailable"})${fallback}`;
+  const helper = helperExtendedDeliveryStatus(fallback);
   const meaning =
     mode === "extended"
       ? "opt-in, undocumented macOS interfaces"
       : `default; "extended" in the config or ${BACKGROUND_DELIVERY_ENV} opts in`;
   return `background_delivery: ${mode} (${meaning}; ${helper})`;
+}
+
+function configSourceStatus(source: ComputerUseConfigSource): string {
+  if (source.error) return `error: ${source.error}`;
+  return source.exists ? "loaded" : "not found";
 }
 
 function formatConfigStatus(): string {
@@ -380,10 +388,7 @@ function formatConfigStatus(): string {
     ...appPolicyStatusLines().map((line) => `- ${line}`),
     "",
     "Sources:",
-    ...loaded.sources.map(
-      (source) =>
-        `- ${source.path}: ${source.error ? `error: ${source.error}` : source.exists ? "loaded" : "not found"}`,
-    ),
+    ...loaded.sources.map((source) => `- ${source.path}: ${configSourceStatus(source)}`),
     `- env overrides: ${envKeys.join(", ") || "none"}`,
   ].join("\n");
 }
@@ -406,7 +411,7 @@ export async function runComputerUseCommand(
   cwd: string,
 ): Promise<{ message: string; level: "info" | "warning" | "error" }> {
   const loaded = await loadComputerUseConfig(cwd);
-  return await runWithComputerUseConfig(loaded, async () => await computerUseCommand(args));
+  return runWithComputerUseConfig(loaded, async () => computerUseCommand(args));
 }
 
 async function computerUseCommand(
@@ -428,8 +433,8 @@ async function computerUseCommand(
 }
 
 export interface ComputerUseSessionHandlers {
-  sessionStart(event: SessionStartEvent, ctx: ExtensionContext): Promise<void>;
-  sessionShutdown(event: SessionShutdownEvent, ctx: ExtensionContext): Promise<void>;
+  sessionStart: (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>;
+  sessionShutdown: (event: SessionShutdownEvent, ctx: ExtensionContext) => Promise<void>;
 }
 
 export function createComputerUseSessionHandlers(): ComputerUseSessionHandlers {
@@ -447,10 +452,9 @@ export function createComputerUseSessionHandlers(): ComputerUseSessionHandlers {
         const loaded = await loadComputerUseConfig(cwd);
         if (!ui || scope.retired || startedScope !== scope) return;
         try {
-          await runWithComputerUseConfig(
-            loaded,
-            async () => await ensureComputerUseSetup(ctx, scope.signal),
-          );
+          await runWithComputerUseConfig(loaded, async () => {
+            await ensureComputerUseSetup(ctx, scope.signal);
+          });
         } catch (error) {
           if (scope.retired || startedScope !== scope) return;
           notifyUnlessStale(ui, error instanceof Error ? error.message : String(error), "warning");

@@ -4,23 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import {
-  InMemoryCredentialStore,
-  InMemoryModelsStore,
-  type JsonObject,
-  type Model,
-} from "@earendil-works/pi-ai";
+import { type JsonObject, type Model } from "@earendil-works/pi-ai";
 import { streamSimple as installedStreamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/compat";
 import {
   type AgentSession,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionAPI,
   type ExtensionFactory,
-  ModelRuntime,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
 import {
@@ -46,6 +37,12 @@ import {
   createReplayRewriteHandler,
   type ReplayDiagnostic,
 } from "../src/anthropic/replay-rewrite.ts";
+import { requestBodyText } from "./request-body.ts";
+import {
+  createOfflineModelRuntime,
+  quietCompactionSettings,
+  startBoundSession,
+} from "./bound-session.ts";
 
 const API_KEY = "native-non-secret-placeholder-key";
 const BLOCK = {
@@ -157,22 +154,57 @@ interface Host {
   dispose(): Promise<void>;
 }
 
+function seedAssistant(model: Model<"anthropic-messages">, text: string) {
+  return {
+    role: "assistant" as const,
+    content: [{ type: "text" as const, text }],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop" as const,
+    timestamp: 0,
+  };
+}
+
+function checkpointDetails(options: HostOptions) {
+  const checkpoint = options.checkpoint ?? "anthropic";
+  if (checkpoint === "text") return { strategy: "local-reconciled", schemaVersion: 1 };
+  if (checkpoint === "invalid-anthropic") {
+    return { strategy: "anthropic-compaction-on-demand-v1", schemaVersion: 1 };
+  }
+  return options.details ?? details();
+}
+
+function seedCompactedHistory(
+  manager: SessionManager,
+  model: Model<"anthropic-messages">,
+  options: HostOptions,
+): string {
+  manager.appendMessage({ role: "user", content: "NATIVE-PREFIX-A", timestamp: 0 });
+  manager.appendMessage(seedAssistant(model, "NATIVE-PREFIX-B"));
+  const kept = manager.appendMessage({ role: "user", content: "NATIVE-KEPT-C", timestamp: 0 });
+  manager.appendMessage(seedAssistant(model, "NATIVE-KEPT-D"));
+  return manager.appendCompaction(BLOCK.content, kept, 100, checkpointDetails(options));
+}
+
 async function createHost(options: HostOptions = {}): Promise<Host> {
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-native-replay-"));
   const model = nativeModel(options.managedEffort === true);
   const sent: Host["sent"][number][] = [];
-  const baseFetch: typeof globalThis.fetch = async (_input, init) => {
-    const text = String(init?.body ?? "");
+  const baseFetch: typeof globalThis.fetch = (_input, init) => {
+    const text = requestBodyText(init);
     sent.push({ headers: new Headers(init?.headers), body: parseWireBody(text), text });
-    return okResponse();
+    return Promise.resolve(okResponse());
   };
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(),
-    modelsStore: new InMemoryModelsStore(),
-    allowModelNetwork: false,
-    refreshOnCreate: false,
-    modelsPath: null,
-  });
+  const runtime = await createOfflineModelRuntime();
   runtime.registerProvider(model.provider, {
     api: "anthropic-messages",
     apiKey: API_KEY,
@@ -185,10 +217,7 @@ async function createHost(options: HostOptions = {}): Promise<Host> {
           }
         : createCapturingStreamSimple({ fetch: baseFetch }),
   });
-  const settings = SettingsManager.inMemory({
-    compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 16_384 },
-    retry: { enabled: false },
-  });
+  const settings = quietCompactionSettings();
   const diagnostics: ReplayDiagnostic[] = [];
   const binder = (pi: ExtensionAPI): void => {
     pi.on("session_start", (_event, ctx) => {
@@ -202,60 +231,16 @@ async function createHost(options: HostOptions = {}): Promise<Host> {
       createReplayRewriteHandler({ onDiagnostic: (diagnostic) => diagnostics.push(diagnostic) }),
     );
   };
-  const loader = new DefaultResourceLoader({
-    cwd: dir,
-    agentDir: dir,
-    settingsManager: settings,
-    noExtensions: true,
-    noSkills: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    noContextFiles: true,
-    extensionFactories: [binder, ...(options.before ?? []), rewrite, ...(options.after ?? [])],
-  });
-  await loader.reload();
   const manager = SessionManager.inMemory(dir);
-  const usage = {
-    input: 1,
-    output: 1,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 2,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-  const assistant = (text: string) => ({
-    role: "assistant" as const,
-    content: [{ type: "text" as const, text }],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage,
-    stopReason: "stop" as const,
-    timestamp: 0,
-  });
-  manager.appendMessage({ role: "user", content: "NATIVE-PREFIX-A", timestamp: 0 });
-  manager.appendMessage(assistant("NATIVE-PREFIX-B"));
-  const kept = manager.appendMessage({ role: "user", content: "NATIVE-KEPT-C", timestamp: 0 });
-  manager.appendMessage(assistant("NATIVE-KEPT-D"));
-  const checkpoint = options.checkpoint ?? "anthropic";
-  const compactionDetails =
-    checkpoint === "text"
-      ? { strategy: "local-reconciled", schemaVersion: 1 }
-      : checkpoint === "invalid-anthropic"
-        ? { strategy: "anthropic-compaction-on-demand-v1", schemaVersion: 1 }
-        : (options.details ?? details());
-  const compactionId = manager.appendCompaction(BLOCK.content, kept, 100, compactionDetails);
-  const { session } = await createAgentSession({
-    cwd: dir,
-    agentDir: dir,
+  const compactionId = seedCompactedHistory(manager, model, options);
+  const session = await startBoundSession({
+    dir,
     model,
-    modelRuntime: runtime,
-    resourceLoader: loader,
-    sessionManager: manager,
-    settingsManager: settings,
-    noTools: "builtin",
+    runtime,
+    settings,
+    manager,
+    extensions: [binder, ...(options.before ?? []), rewrite, ...(options.after ?? [])],
   });
-  await session.bindExtensions({});
   const sessionId = manager.getSessionId();
   return {
     session,

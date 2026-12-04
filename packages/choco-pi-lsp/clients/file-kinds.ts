@@ -106,6 +106,57 @@ export const KIND_EXTENSIONS = {
   zig: [".zig", ".zon"],
 } satisfies Record<FileKind, readonly string[]>;
 
+export function isKnownFileKind(value: string): value is FileKind {
+  return Object.hasOwn(KIND_EXTENSIONS, value);
+}
+
+export const FILE_KINDS: readonly FileKind[] = Object.keys(KIND_EXTENSIONS).filter(isKnownFileKind);
+
+export interface FileKindFlags extends Record<FileKind, boolean> {}
+
+export function fileKindFlags(valueFor: (kind: FileKind) => boolean): FileKindFlags {
+  return {
+    clojure: valueFor("clojure"),
+    cmake: valueFor("cmake"),
+    csharp: valueFor("csharp"),
+    css: valueFor("css"),
+    cue: valueFor("cue"),
+    cxx: valueFor("cxx"),
+    dart: valueFor("dart"),
+    docker: valueFor("docker"),
+    elixir: valueFor("elixir"),
+    fish: valueFor("fish"),
+    fsharp: valueFor("fsharp"),
+    gleam: valueFor("gleam"),
+    go: valueFor("go"),
+    haskell: valueFor("haskell"),
+    "helm-template": valueFor("helm-template"),
+    html: valueFor("html"),
+    java: valueFor("java"),
+    json: valueFor("json"),
+    jsts: valueFor("jsts"),
+    kotlin: valueFor("kotlin"),
+    lua: valueFor("lua"),
+    markdown: valueFor("markdown"),
+    nix: valueFor("nix"),
+    ocaml: valueFor("ocaml"),
+    php: valueFor("php"),
+    powershell: valueFor("powershell"),
+    prisma: valueFor("prisma"),
+    python: valueFor("python"),
+    ruby: valueFor("ruby"),
+    rust: valueFor("rust"),
+    shell: valueFor("shell"),
+    sql: valueFor("sql"),
+    swift: valueFor("swift"),
+    terraform: valueFor("terraform"),
+    terragrunt: valueFor("terragrunt"),
+    toml: valueFor("toml"),
+    yaml: valueFor("yaml"),
+    zig: valueFor("zig"),
+  };
+}
+
 export function hasKindExtension(filePath: string, kind: FileKind): boolean {
   const extension = extname(filePath).toLowerCase();
   return KIND_EXTENSIONS[kind].some((candidate) => candidate === extension);
@@ -123,10 +174,8 @@ const NON_KIND_READABLE_EXTENSIONS = new Set([".txt", ".env", ".cfg", ".conf", "
 
 export function isReadableSourceFile(filePath: string): boolean {
   const extension = extname(filePath).toLowerCase();
-  const kinds = Object.keys(KIND_EXTENSIONS);
-  // SAFETY: KIND_EXTENSIONS satisfies Record<FileKind, ...>, so each own key is a FileKind.
   return (
-    kinds.some((kind) => hasKindExtension(filePath, kind as FileKind)) ||
+    FILE_KINDS.some((kind) => hasKindExtension(filePath, kind)) ||
     NON_KIND_READABLE_EXTENSIONS.has(extension)
   );
 }
@@ -137,9 +186,8 @@ export const DOTNET_FSHARP_ROOT_MARKERS: readonly string[] = ["*.fsproj", "*.sln
 export const TERRAGRUNT_FILENAMES: readonly string[] = ["terragrunt.hcl", "root.hcl"];
 
 const EXT_TO_KIND = new Map<string, FileKind>();
-for (const [kind, exts] of Object.entries(KIND_EXTENSIONS)) {
-  // SAFETY: KIND_EXTENSIONS satisfies Record<FileKind, ...>, so Object.entries yields FileKind keys.
-  const fileKind = kind as FileKind;
+for (const fileKind of FILE_KINDS) {
+  const exts = KIND_EXTENSIONS[fileKind];
   for (const ext of exts) EXT_TO_KIND.set(ext.toLowerCase(), fileKind);
   for (const ext of exts) {
     if (ext.startsWith(".")) EXT_TO_KIND.set(ext.slice(1).toLowerCase(), fileKind);

@@ -270,9 +270,7 @@ export function resolveCodexRuntimePlan(
   const requestedCodeMode =
     configuredExecutionMode === "code" || configuredExecutionMode === "notebook"
       ? configuredExecutionMode
-      : configuredExecutionMode === "normal"
-        ? undefined
-        : undefined;
+      : undefined;
   if (requestedCodeMode) {
     const transport = codeModeTransport(ctx, config);
     if (requestedCodeMode === "notebook") {

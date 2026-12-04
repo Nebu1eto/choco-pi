@@ -2,7 +2,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionNotification,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import type { AcpConnection } from "../src/acp/session.ts";
 import type {
   PiPromptDisposition,
@@ -33,13 +33,15 @@ export class FakeAgentSideConnection implements AcpConnectionLike {
     outcome: { outcome: "selected", optionId: "allow" },
   };
 
-  async sessionUpdate(msg: SessionNotification): Promise<void> {
+  sessionUpdate(msg: SessionNotification): Promise<void> {
     this.updates.push(msg);
+
+    return Promise.resolve();
   }
 
-  async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+  requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     this.permissionRequests.push(params);
-    return this.nextPermissionResponse;
+    return Promise.resolve(this.nextPermissionResponse);
   }
 }
 
@@ -49,7 +51,8 @@ export class FakePiRpcProcess implements PiRpcProcessLike {
   readonly prompts: RecordedPrompt[] = [];
   readonly extensionUiResponses: PiExtensionUiResponse[] = [];
   abortCount = 0;
-  promptResponder: (message: string) => Promise<PiPromptDisposition> = async () => "started";
+  promptResponder: (message: string) => Promise<PiPromptDisposition> = () =>
+    Promise.resolve("started");
   acknowledgeImmediately = true;
 
   onEvent(handler: (ev: PiRpcEvent) => void): () => void {
@@ -76,24 +79,28 @@ export class FakePiRpcProcess implements PiRpcProcessLike {
     return disposition;
   }
 
-  async abort(): Promise<void> {
+  abort(): Promise<void> {
     this.abortCount += 1;
+
+    return Promise.resolve();
   }
 
-  async sendExtensionUiResponse(response: PiExtensionUiResponse): Promise<void> {
+  sendExtensionUiResponse(response: PiExtensionUiResponse): Promise<void> {
     this.extensionUiResponses.push(response);
+
+    return Promise.resolve();
   }
 
-  async getState(): Promise<PiState> {
-    return {};
+  getState(): Promise<PiState> {
+    return Promise.resolve({});
   }
 
-  async getAvailableModels(): Promise<PiAvailableModels> {
-    return { models: [{ provider: "test", id: "model", name: "model" }] };
+  getAvailableModels(): Promise<PiAvailableModels> {
+    return Promise.resolve({ models: [{ provider: "test", id: "model", name: "model" }] });
   }
 
-  async getMessages(): Promise<PiMessages> {
-    return { messages: [] };
+  getMessages(): Promise<PiMessages> {
+    return Promise.resolve({ messages: [] });
   }
 }
 

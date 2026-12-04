@@ -43,6 +43,11 @@ import type { AgentConfig } from "../src/types.ts";
 import type { HostValue } from "../src/value-guards.ts";
 import { hostParams } from "../src/schema-bridge.ts";
 import { fakeLspCalls } from "./fixtures/fake-lsp-extension.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { isString } from "../src/value-guards.ts";
+import { makeExtensionContext } from "./sdk-fixture.ts";
+import { makeExtensionAPI } from "./sdk-fixture.ts";
+import { toolContext } from "./fixtures/tool-context.ts";
 
 const PROVIDER = "faux-read-only";
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
@@ -62,12 +67,6 @@ const ADVISOR_TOOLS = [
   "ast_grep_outline",
 ];
 
-type RuntimeValue = {} | null | undefined;
-function reinterpretHostValue<Target>(value: RuntimeValue): Target {
-  // SAFETY: RuntimeValue covers the host fixtures, and each caller supplies the exact slice runAgent reaches.
-  return value as Target;
-}
-
 interface Fixture {
   root: string;
   ctx: ExtensionContext;
@@ -77,7 +76,15 @@ interface Fixture {
   close(): Promise<void>;
 }
 
-async function fixture(): Promise<Fixture> {
+interface FixtureRoot {
+  root: string;
+  lspPath: string;
+  restore: () => void;
+}
+
+type FauxCore = ReturnType<typeof createFauxCore>;
+
+async function prepareFixtureRoot(): Promise<FixtureRoot> {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-read-only-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousRemember = getRememberAgents();
@@ -88,22 +95,33 @@ async function fixture(): Promise<Fixture> {
   await mkdir(lspDir, { recursive: true });
   const lspPath = join(lspDir, "index.ts");
   await writeFile(lspPath, `export { default } from ${JSON.stringify(FIXTURE_URL)};\n`);
+  return {
+    root,
+    lspPath,
+    restore: () => {
+      setRememberAgents(previousRemember);
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    },
+  };
+}
 
-  const faux = createFauxCore({
-    provider: PROVIDER,
-    api: `${PROVIDER}-api`,
-    models: [{ id: "m" }],
-  });
+async function fauxModelRuntime(): Promise<ModelRuntime> {
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify(PROVIDER, async () => ({ type: "api_key", key: "inert" }));
-  const modelRuntime = await ModelRuntime.create({
+  await credentials.modify(PROVIDER, () => promiseFrom(() => ({ type: "api_key", key: "inert" })));
+  return ModelRuntime.create({
     credentials,
     modelsStore: new InMemoryModelsStore(),
     allowModelNetwork: false,
     refreshOnCreate: false,
     modelsPath: null,
   });
+}
+
+async function startParentSession(root: string, faux: FauxCore, modelRuntime: ModelRuntime) {
   const settingsManager = SettingsManager.inMemory({});
+  let parentPi: ExtensionAPI | undefined;
+  let parentCtx: ExtensionContext | undefined;
   const loader = new DefaultResourceLoader({
     cwd: root,
     agentDir: join(root, "agent"),
@@ -114,7 +132,13 @@ async function fixture(): Promise<Fixture> {
     noThemes: true,
     noContextFiles: true,
     extensionFactories: [
-      (pi) =>
+      (api) => {
+        parentPi = api;
+        api.on("session_start", (_event, context) => {
+          parentCtx = context;
+        });
+      },
+      (pi) => {
         pi.registerProvider(PROVIDER, {
           baseUrl: "http://127.0.0.1.invalid",
           apiKey: "inert",
@@ -122,7 +146,8 @@ async function fixture(): Promise<Fixture> {
           authHeader: false,
           models: faux.models.map((model) => ({ ...model, name: model.id })),
           streamSimple: faux.streamSimple,
-        }),
+        });
+      },
     ],
   });
   await loader.reload();
@@ -135,21 +160,30 @@ async function fixture(): Promise<Fixture> {
     sessionManager: SessionManager.inMemory(root),
   });
   await parent.bindExtensions({});
+  return { parent, parentPi, parentCtx };
+}
+
+async function fixture(): Promise<Fixture> {
+  const { root, lspPath, restore } = await prepareFixtureRoot();
+  const faux = createFauxCore({
+    provider: PROVIDER,
+    api: `${PROVIDER}-api`,
+    models: [{ id: "m" }],
+  });
+  const modelRuntime = await fauxModelRuntime();
+  const { parent, parentPi, parentCtx } = await startParentSession(root, faux, modelRuntime);
   const model = modelRuntime.getModel(PROVIDER, "m");
   assert.ok(model, "faux model registered");
 
-  const ctx = reinterpretHostValue<ExtensionContext>({
+  assert.ok(parentPi && parentCtx, "parent extension context captured");
+  const ctx = makeExtensionContext(parentCtx, {
     cwd: root,
     model,
-    modelRegistry: {
-      runtime: modelRuntime,
-      find: (provider: string, id: string) => modelRuntime.getModel(provider, id),
-      getAvailable: () => [model],
-    },
     getSystemPrompt: () => "parent system",
   });
-  const pi = reinterpretHostValue<ExtensionAPI>({
-    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+  const pi = makeExtensionAPI(parentPi, {
+    exec: () =>
+      Promise.resolve({ code: 1, stdout: "", stderr: "", killed: false, truncated: false }),
     getActiveTools: () => ["read", "bash", "edit", "write"],
   });
   return {
@@ -157,12 +191,12 @@ async function fixture(): Promise<Fixture> {
     ctx,
     pi,
     lspPath,
-    setResponses: (steps) => faux.setResponses(steps),
+    setResponses: (steps) => {
+      faux.setResponses(steps);
+    },
     close: async () => {
       parent.dispose();
-      setRememberAgents(previousRemember);
-      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      restore();
       await rm(root, { recursive: true, force: true });
     },
   };
@@ -256,6 +290,7 @@ interface BridgeOutcome {
 }
 
 async function bridgedNavigation(
+  base: ExtensionContext,
   session: AgentSession,
   active: boolean,
   input: HostValue,
@@ -265,8 +300,10 @@ async function bridgedNavigation(
     label: "lsp_navigation",
     description: "lsp_navigation",
     parameters: hostParams(obj({}, { open: true })),
-    async execute() {
-      return { content: [{ type: "text", text: "ran:direct" }], details: undefined };
+    execute() {
+      return promiseFrom(() => {
+        return { content: [{ type: "text", text: "ran:direct" }], details: undefined };
+      });
     },
   };
   const [tool] = collectBridgedTools({
@@ -275,23 +312,39 @@ async function bridgedNavigation(
     ],
   });
   assert.ok(tool, "lsp_navigation is bridged");
-  const extensionContext = reinterpretHostValue<ExtensionToolContext>({
-    cwd: session.sessionManager.getCwd(),
-    sessionManager: session.sessionManager,
-    tools: active ? [{ name: "lsp_navigation" }] : [],
-    executeTool: async (name: string) => ({
-      toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: {} },
-      result: { content: [{ type: "text", text: "ran:session" }], details: {} },
-      isError: false,
-    }),
-  });
+  const extensionContext: ExtensionToolContext = {
+    ...toolContext(
+      makeExtensionContext(base, {
+        cwd: session.sessionManager.getCwd(),
+        sessionManager: session.sessionManager,
+      }),
+    ),
+    tools: active
+      ? [
+          {
+            name: "lsp_navigation",
+            label: "lsp_navigation",
+            description: "lsp_navigation",
+            parameters: {},
+            execute: () => Promise.resolve({ content: [], details: undefined }),
+          },
+        ]
+      : [],
+    executeTool: (name: string) =>
+      promiseFrom(() => ({
+        toolCall: { type: "toolCall", id: "exec-1/1", name, arguments: {} },
+        result: { content: [{ type: "text", text: "ran:session" }], details: {} },
+        isError: false,
+      })),
+  };
   try {
     const value = await tool.invoke(
       input,
       { cwd: "/tmp", toolCallId: "exec-1", extensionContext },
       new AbortController().signal,
     );
-    return { outcome: String(value) };
+    assert.ok(isString(value), "bridged tool returns text");
+    return { outcome: value };
   } catch (error) {
     return { outcome: error instanceof Error ? error.message : String(error) };
   }
@@ -422,11 +475,14 @@ test("an explore-like child without edit and write is guarded; one with them is 
       "Code mode tool error [blocked]: read-only agent: lsp_navigation/rename can change files",
     );
     for (const active of [false, true]) {
-      assert.deepEqual(await bridgedNavigation(explore.session, active, rename), {
+      assert.deepEqual(await bridgedNavigation(f.ctx, explore.session, active, rename), {
         outcome: refused,
       });
       assert.deepEqual(
-        await bridgedNavigation(explore.session, active, { operation: "definition", path: "a.ts" }),
+        await bridgedNavigation(f.ctx, explore.session, active, {
+          operation: "definition",
+          path: "a.ts",
+        }),
         { outcome: active ? "ran:session" : "ran:direct" },
       );
     }
@@ -445,7 +501,7 @@ test("an explore-like child without edit and write is guarded; one with them is 
     assert.ok(fakeLspCalls().some((call) => call.name === "ast_grep_replace"));
     assert.ok(fakeLspCalls().some((call) => call.name === "diagnostic_mark"));
     for (const active of [false, true]) {
-      assert.deepEqual(await bridgedNavigation(implementer.session, active, rename), {
+      assert.deepEqual(await bridgedNavigation(f.ctx, implementer.session, active, rename), {
         outcome: active ? "ran:session" : "ran:direct",
       });
     }

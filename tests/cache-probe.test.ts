@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import cacheProbe from "../profile/extensions/cache-probe.ts";
-import { reinterpretHostValue } from "../profile/extensions/lib/runtime-values.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { compile, num, obj, opt, str, type Static } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import {
+  loadFixtureExtension,
+  makeExtensionContext,
+  makeReadonlySessionManager,
+  testModel,
+} from "./helpers/host-fixtures.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
+import { globalPropertyValue, hasFunctions } from "./helpers/runtime-load.ts";
+import { assertValid } from "./helpers/schema-assert.ts";
 import {
   cachePayloadMetadata,
   cacheProbeLogPath,
@@ -19,6 +30,41 @@ import {
   systemText,
   toolNamesHash,
 } from "../profile/extensions/cache-probe.ts";
+
+const probeRecordSchema = obj(
+  {
+    type: str(),
+    linkStatus: opt(str()),
+    continuation: opt(str()),
+    sentInputItemCount: opt(num()),
+    probeInstance: opt(str()),
+    requestId: opt(num()),
+  },
+  { open: true },
+);
+
+const probeRecordValidator = compile(probeRecordSchema);
+
+const probeInstanceValidator = compile(obj({ probeInstance: str() }, { open: true }));
+
+function parseProbeRecord(line: string): Static<typeof probeRecordSchema> {
+  return assertValid(probeRecordValidator, parseJsonValue(line), "cache-probe record");
+}
+
+function probeContext(provider: string, modelId: string, sessionId: string): ExtensionContext {
+  return makeExtensionContext({
+    model: testModel(provider, modelId),
+    sessionManager: makeReadonlySessionManager({ getSessionId: () => sessionId }),
+  });
+}
+
+function transportProbeRegistry<Name extends string>(
+  methods: readonly Name[],
+): Record<Name, (...args: RuntimeValue[]) => RuntimeValue> {
+  const registry = globalPropertyValue(Symbol.for("choco-pi.transport-probe"));
+  assert.ok(hasFunctions(registry, methods), "the transport probe registry is published");
+  return registry;
+}
 
 function isolateHome(home: string): () => void {
   const keys = ["HOME", "PI_CODING_AGENT_DIR", "CHOCO_PI_STANDALONE", "CHOCO_PI_HOME"] as const;
@@ -293,15 +339,30 @@ test("OpenAI Chat fingerprints all history and nested tool definitions", () => {
   );
 });
 
+const ATTRIBUTION_PAYLOAD = {
+  provider: "openai",
+  model: "gpt-5",
+  instructions: SYSTEM,
+  tools: [{ name: "read", parameters: { type: "object" } }],
+  input: [{ role: "user", content: "hello" }],
+};
+
+function attributeSameModelChange(
+  change: Partial<typeof ATTRIBUTION_PAYLOAD>,
+  currentRegions = systemRegionHashes(SYSTEM),
+) {
+  return prefixAttribution({
+    previous: cacheableSegments(ATTRIBUTION_PAYLOAD, "openai").segments,
+    current: cacheableSegments({ ...ATTRIBUTION_PAYLOAD, ...change }, "openai").segments,
+    previousRegions: systemRegionHashes(SYSTEM),
+    currentRegions,
+    previousModel: "gpt-5",
+    currentModel: "gpt-5",
+  });
+}
+
 test("prefix attribution distinguishes initial, model, system, tool, and message changes", () => {
-  const basePayload = {
-    provider: "openai",
-    model: "gpt-5",
-    instructions: SYSTEM,
-    tools: [{ name: "read", parameters: { type: "object" } }],
-    input: [{ role: "user", content: "hello" }],
-  };
-  const base = cacheableSegments(basePayload, "openai");
+  const base = cacheableSegments(ATTRIBUTION_PAYLOAD, "openai");
   const regions = systemRegionHashes(SYSTEM);
   assert.deepEqual(
     prefixAttribution({
@@ -324,51 +385,21 @@ test("prefix attribution distinguishes initial, model, system, tool, and message
   );
 
   const changedSystemText = SYSTEM.replace("Be concise.", "Be precise.");
-  const changedSystem = cacheableSegments(
-    { ...basePayload, instructions: changedSystemText },
-    "openai",
+  const systemChange = attributeSameModelChange(
+    { instructions: changedSystemText },
+    systemRegionHashes(changedSystemText),
   );
-  const systemChange = prefixAttribution({
-    previous: base.segments,
-    current: changedSystem.segments,
-    previousRegions: regions,
-    currentRegions: systemRegionHashes(changedSystemText),
-    previousModel: "gpt-5",
-    currentModel: "gpt-5",
-  });
   assert.equal(systemChange.state, "restart");
   assert.equal(systemChange.divergedKind, "system");
   assert.deepEqual(systemChange.systemRegions, ["writing-policy"]);
 
-  const changedTools = cacheableSegments(
-    { ...basePayload, tools: [{ name: "search", parameters: { type: "object" } }] },
-    "openai",
-  );
   assert.equal(
-    prefixAttribution({
-      previous: base.segments,
-      current: changedTools.segments,
-      previousRegions: regions,
-      currentRegions: regions,
-      previousModel: "gpt-5",
-      currentModel: "gpt-5",
-    }).divergedKind,
+    attributeSameModelChange({ tools: [{ name: "search", parameters: { type: "object" } }] })
+      .divergedKind,
     "tools",
   );
-
-  const changedMessage = cacheableSegments(
-    { ...basePayload, input: [{ role: "user", content: "changed" }] },
-    "openai",
-  );
   assert.equal(
-    prefixAttribution({
-      previous: base.segments,
-      current: changedMessage.segments,
-      previousRegions: regions,
-      currentRegions: regions,
-      previousModel: "gpt-5",
-      currentModel: "gpt-5",
-    }).divergedKind,
+    attributeSameModelChange({ input: [{ role: "user", content: "changed" }] }).divergedKind,
     "message",
   );
 
@@ -440,43 +471,13 @@ test("tool name hashes preserve ordered active-tool identity", () => {
   assert.match(toolNamesHash([]), /^[a-f0-9]{40}$/);
 });
 
-test("transport observations stay bounded and the newest links to later usage", () => {
-  const home = mkdtempSync(path.join(tmpdir(), "cache-probe-transport-"));
+test("transport observations stay bounded and the newest links to later usage", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "cache-probe-transport-"));
   const restoreEnv = isolateHome(home);
   try {
-    type TestEvent = {
-      payload?: {
-        provider: string;
-        model: string;
-        instructions: string;
-        input: Array<{ role: string; content: string }>;
-        tools: Array<{ name: string }>;
-      };
-      message?: {
-        role: string;
-        provider: string;
-        model: string;
-        usage: { cacheRead: number };
-      };
-    };
-    type TestContext = {
-      model: { provider: string; id: string };
-      sessionManager: { getSessionId(): string };
-    };
-    type Handler = (event: TestEvent, ctx: TestContext) => void;
-    const handlers = new Map<string, Handler>();
-    cacheProbe(
-      reinterpretHostValue<Parameters<typeof cacheProbe>[0]>({
-        on(name: string, handler: Handler) {
-          handlers.set(name, handler);
-        },
-      }),
-    );
-    const ctx: TestContext = {
-      model: { provider: "openai-codex", id: "gpt-5" },
-      sessionManager: { getSessionId: () => "transport-stream" },
-    };
-    handlers.get("before_provider_request")?.(
+    const fixture = await loadFixtureExtension(cacheProbe);
+    const ctx = probeContext("openai-codex", "gpt-5", "transport-stream");
+    await fixture.handler("before_provider_request")(
       {
         payload: {
           provider: "openai-codex",
@@ -488,21 +489,7 @@ test("transport observations stay bounded and the newest links to later usage", 
       },
       ctx,
     );
-    type TestTransportRecord = {
-      requestId?: number;
-      stream: string;
-      ts: string;
-      provider: string;
-      model: string;
-      continuation: string;
-      previousResponseId: boolean;
-      fullInputItemCount: number;
-      sentInputItemCount: number;
-    };
-    const registry = reinterpretHostValue<{
-      publish(record: TestTransportRecord): void;
-      pendingCount(): number;
-    }>(Object.getOwnPropertyDescriptor(globalThis, Symbol.for("choco-pi.transport-probe"))?.value);
+    const registry = transportProbeRegistry(["publish", "pendingCount"]);
     for (let requestId = 1; requestId <= 64; requestId += 1) {
       registry.publish({
         requestId,
@@ -527,7 +514,7 @@ test("transport observations stay bounded and the newest links to later usage", 
       sentInputItemCount: 1,
     });
     assert.equal(registry.pendingCount(), 64);
-    handlers.get("message_end")?.(
+    await fixture.handler("message_end")(
       {
         message: {
           role: "assistant",
@@ -539,21 +526,12 @@ test("transport observations stay bounded and the newest links to later usage", 
       ctx,
     );
     const day = new Date().toISOString().slice(0, 10);
-    const records = readFileSync(
-      path.join(home, ".pi", "agent", "cache-probe", `${day}.jsonl`),
-      "utf8",
+    const records = (
+      await readFile(path.join(home, ".pi", "agent", "cache-probe", `${day}.jsonl`), "utf8")
     )
       .trim()
       .split("\n")
-      .map((line) =>
-        reinterpretHostValue<{
-          type: string;
-          linkStatus?: string;
-          continuation?: string;
-          sentInputItemCount?: number;
-          probeInstance?: string;
-        }>(JSON.parse(line)),
-      );
+      .map(parseProbeRecord);
     const usage = records.find((record) => record.type === "usage");
     assert.equal(usage?.linkStatus, "linked");
     assert.equal(usage?.continuation, "delta");
@@ -561,45 +539,18 @@ test("transport observations stay bounded and the newest links to later usage", 
     assert.equal(usage?.probeInstance, records[0]?.probeInstance);
   } finally {
     restoreEnv();
-    rmSync(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
   }
 });
 
-test("reload creates a fresh instance and cannot link the old pending request", () => {
-  const home = mkdtempSync(path.join(tmpdir(), "cache-probe-reload-"));
+test("reload creates a fresh instance and cannot link the old pending request", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "cache-probe-reload-"));
   const restoreEnv = isolateHome(home);
   try {
-    type Event = {
-      payload?: { provider: string; model: string; instructions: string; input: never[] };
-      message?: {
-        role: string;
-        provider: string;
-        model: string;
-        usage: { cacheRead: number };
-      };
-    };
-    type Context = {
-      model: { provider: string; id: string };
-      sessionManager: { getSessionId(): string };
-    };
-    type Handler = (event: Event, ctx: Context) => void;
-    const install = () => {
-      const handlers = new Map<string, Handler>();
-      cacheProbe(
-        reinterpretHostValue<Parameters<typeof cacheProbe>[0]>({
-          on(name: string, handler: Handler) {
-            handlers.set(name, handler);
-          },
-        }),
-      );
-      return handlers;
-    };
-    const ctx: Context = {
-      model: { provider: "openai-codex", id: "gpt-5" },
-      sessionManager: { getSessionId: () => "reload-stream" },
-    };
-    const first = install();
-    first.get("before_provider_request")?.(
+    const install = () => loadFixtureExtension(cacheProbe);
+    const ctx = probeContext("openai-codex", "gpt-5", "reload-stream");
+    const first = await install();
+    await first.handler("before_provider_request")(
       {
         payload: {
           provider: "openai-codex",
@@ -612,27 +563,13 @@ test("reload creates a fresh instance and cannot link the old pending request", 
     );
     const day = new Date().toISOString().slice(0, 10);
     const file = path.join(home, ".pi", "agent", "cache-probe", `${day}.jsonl`);
-    const oldInstance = reinterpretHostValue<{ probeInstance: string }>(
-      JSON.parse(readFileSync(file, "utf8").trim()),
+    const oldInstance = assertValid(
+      probeInstanceValidator,
+      parseJsonValue((await readFile(file, "utf8")).trim()),
     ).probeInstance;
 
-    const second = install();
-    type Registry = { publish(record: TransportProbeRecordForTest): void };
-    type TransportProbeRecordForTest = {
-      probeInstance: string;
-      requestId: number;
-      stream: string;
-      ts: string;
-      provider: string;
-      model: string;
-      continuation: string;
-      previousResponseId: boolean;
-      fullInputItemCount: number;
-      sentInputItemCount: number;
-    };
-    const registry = reinterpretHostValue<Registry>(
-      Object.getOwnPropertyDescriptor(globalThis, Symbol.for("choco-pi.transport-probe"))?.value,
-    );
+    const second = await install();
+    const registry = transportProbeRegistry(["publish"]);
     registry.publish({
       probeInstance: oldInstance,
       requestId: 1,
@@ -645,7 +582,7 @@ test("reload creates a fresh instance and cannot link the old pending request", 
       fullInputItemCount: 2,
       sentInputItemCount: 1,
     });
-    second.get("message_end")?.(
+    await second.handler("message_end")(
       {
         message: {
           role: "assistant",
@@ -656,17 +593,7 @@ test("reload creates a fresh instance and cannot link the old pending request", 
       },
       ctx,
     );
-    const records = readFileSync(file, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) =>
-        reinterpretHostValue<{
-          type: string;
-          probeInstance: string;
-          linkStatus?: string;
-          continuation?: string;
-        }>(JSON.parse(line)),
-      );
+    const records = (await readFile(file, "utf8")).trim().split("\n").map(parseProbeRecord);
     const usage = records.at(-1);
     assert.equal(usage?.type, "usage");
     assert.equal(usage?.linkStatus, "unmatched");
@@ -674,56 +601,25 @@ test("reload creates a fresh instance and cannot link the old pending request", 
     assert.equal(usage?.continuation, undefined);
   } finally {
     restoreEnv();
-    rmSync(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
   }
 });
 
-test("cache-less assistant events do not consume observable usage linkage", () => {
-  const home = mkdtempSync(path.join(tmpdir(), "cache-probe-test-"));
+test("cache-less assistant events do not consume observable usage linkage", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "cache-probe-test-"));
   const restoreEnv = isolateHome(home);
   try {
-    type TestProviderEvent = {
-      payload: {
-        provider: string;
-        model: string;
-        instructions: string;
-        input: never[];
-      };
-    };
-    type TestMessageEvent = {
-      message: {
-        role: string;
-        provider: string;
-        model: string;
-        usage: { cacheRead?: number };
-      };
-    };
-    type TestContext = {
-      model: { provider: string; id: string };
-      sessionManager: { getSessionId: () => string };
-    };
-    type HostHandler = (event: TestProviderEvent | TestMessageEvent, ctx: TestContext) => void;
-    const handlers = new Map<string, HostHandler>();
-    cacheProbe(
-      reinterpretHostValue<Parameters<typeof cacheProbe>[0]>({
-        on(name: string, handler: HostHandler) {
-          handlers.set(name, handler);
-        },
-      }),
-    );
-    const ctx = {
-      model: { provider: "openai", id: "gpt-5" },
-      sessionManager: { getSessionId: () => "linkage-stream" },
-    };
-    handlers.get("before_provider_request")?.(
+    const fixture = await loadFixtureExtension(cacheProbe);
+    const ctx = probeContext("openai", "gpt-5", "linkage-stream");
+    await fixture.handler("before_provider_request")(
       { payload: { provider: "openai", model: "gpt-5", instructions: "system", input: [] } },
       ctx,
     );
-    handlers.get("message_end")?.(
+    await fixture.handler("message_end")(
       { message: { role: "assistant", provider: "openai", model: "gpt-5", usage: {} } },
       ctx,
     );
-    handlers.get("message_end")?.(
+    await fixture.handler("message_end")(
       {
         message: {
           role: "assistant",
@@ -736,19 +632,18 @@ test("cache-less assistant events do not consume observable usage linkage", () =
     );
 
     const day = new Date().toISOString().slice(0, 10);
-    const records = readFileSync(
-      path.join(home, ".pi", "agent", "cache-probe", `${day}.jsonl`),
-      "utf8",
+    const records = (
+      await readFile(path.join(home, ".pi", "agent", "cache-probe", `${day}.jsonl`), "utf8")
     )
       .trim()
       .split("\n")
-      .map((line) => reinterpretHostValue<{ type: string; requestId?: number }>(JSON.parse(line)));
+      .map(parseProbeRecord);
     const usageRecords = records.filter((record) => record.type === "usage");
     assert.equal(usageRecords.length, 1);
     assert.equal(usageRecords[0]?.requestId, 1);
   } finally {
     restoreEnv();
-    rmSync(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -776,102 +671,74 @@ test("a dropped region is reported rather than silently ignored", () => {
   assert.deepEqual(changedSystemRegions(before, withoutPolicy), ["writing-policy"]);
 });
 
-test("Anthropic moving cache_control and trailing effort marker report append, while mid-message mutation reports restart", () => {
-  const system = [
-    { type: "text", text: "system", cache_control: { type: "ephemeral", ttl: "1h" } },
-  ];
-  const tools = [{ name: "read", description: "Read", input_schema: { type: "object" } }];
-  const effortMarker = { role: "system", content: [], output_config: { effort: "high" } };
+const ANTHROPIC_SYSTEM = [
+  { type: "text", text: "system", cache_control: { type: "ephemeral", ttl: "1h" } },
+];
+const ANTHROPIC_TOOLS = [{ name: "read", description: "Read", input_schema: { type: "object" } }];
+const EFFORT_MARKER = { role: "system", content: [], output_config: { effort: "high" } };
 
-  const turn1 = cacheableSegments(
-    {
-      system,
-      tools,
-      messages: [
-        {
-          role: "user",
-          content: [{ type: "text", text: "first", cache_control: { type: "ephemeral" } }],
-        },
-        effortMarker,
-      ],
-    },
+function anthropicTurn(messages: readonly RuntimeValue[]) {
+  return cacheableSegments(
+    { system: ANTHROPIC_SYSTEM, tools: ANTHROPIC_TOOLS, messages: [...messages, EFFORT_MARKER] },
     "anthropic",
   );
-  const turn2 = cacheableSegments(
-    {
-      system,
-      tools,
-      messages: [
-        { role: "user", content: [{ type: "text", text: "first" }] },
-        { role: "assistant", content: [{ type: "text", text: "reply" }] },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: "second", cache_control: { type: "ephemeral", ttl: "5m" } },
-          ],
-        },
-        effortMarker,
-      ],
-    },
-    "anthropic",
-  );
-  const mutated = cacheableSegments(
-    {
-      system,
-      tools,
-      messages: [
-        { role: "user", content: [{ type: "text", text: "edited" }] },
-        { role: "assistant", content: [{ type: "text", text: "reply" }] },
-        {
-          role: "user",
-          content: [{ type: "text", text: "second", cache_control: { type: "ephemeral" } }],
-        },
-        effortMarker,
-      ],
-    },
-    "anthropic",
-  );
+}
+
+function textTurn(role: "user" | "assistant", text: string, cacheControl?: RuntimeValue) {
+  const block =
+    cacheControl === undefined
+      ? { type: "text", text }
+      : { type: "text", text, cache_control: cacheControl };
+  return { role, content: [block] };
+}
+
+function opusAttribution(
+  previous: ReturnType<typeof cacheableSegments>,
+  current: ReturnType<typeof cacheableSegments>,
+) {
+  return prefixAttribution({
+    previous: previous.segments,
+    current: current.segments,
+    previousRegions: undefined,
+    currentRegions: {},
+    previousModel: "claude-opus-5",
+    currentModel: "claude-opus-5",
+  });
+}
+
+test("Anthropic moving cache_control and trailing effort marker report append, while mid-message mutation reports restart", () => {
+  const turn1 = anthropicTurn([textTurn("user", "first", { type: "ephemeral" })]);
+  const turn2 = anthropicTurn([
+    textTurn("user", "first"),
+    textTurn("assistant", "reply"),
+    textTurn("user", "second", { type: "ephemeral", ttl: "5m" }),
+  ]);
+  const mutated = anthropicTurn([
+    textTurn("user", "edited"),
+    textTurn("assistant", "reply"),
+    textTurn("user", "second", { type: "ephemeral" }),
+  ]);
 
   assert.deepEqual(turn1.breakpointTtls, ["1h", "5m"]);
   assert.deepEqual(turn2.breakpointTtls, ["1h", "5m"]);
-  assert.deepEqual(
-    prefixAttribution({
-      previous: turn1.segments,
-      current: turn2.segments,
-      previousRegions: undefined,
-      currentRegions: {},
-      previousModel: "claude-opus-5",
-      currentModel: "claude-opus-5",
-    }),
-    {
-      firstDivergence: 3,
-      divergedKind: "message",
-      segmentsAdded: 2,
-      segmentsRemoved: 0,
-      state: "append",
-      systemRegions: [],
-      modelChanged: false,
-    },
-  );
-  assert.deepEqual(
-    prefixAttribution({
-      previous: turn1.segments,
-      current: mutated.segments,
-      previousRegions: undefined,
-      currentRegions: {},
-      previousModel: "claude-opus-5",
-      currentModel: "claude-opus-5",
-    }),
-    {
-      firstDivergence: 2,
-      divergedKind: "message",
-      segmentsAdded: 2,
-      segmentsRemoved: 0,
-      state: "restart",
-      systemRegions: [],
-      modelChanged: false,
-    },
-  );
+  assert.deepEqual(opusAttribution(turn1, turn2), {
+    firstDivergence: 3,
+    divergedKind: "message",
+    segmentsAdded: 2,
+    segmentsRemoved: 0,
+    state: "append",
+    systemRegions: [],
+    modelChanged: false,
+  });
+  assert.deepEqual(opusAttribution(turn1, mutated), {
+    firstDivergence: 2,
+    divergedKind: "message",
+    segmentsAdded: 2,
+    segmentsRemoved: 0,
+    state: "restart",
+    systemRegions: [],
+    modelChanged: false,
+  });
 });
 
 test("Google Gemini payloads track segments across append and mutation", () => {

@@ -143,8 +143,8 @@ function staticChat(messages: ReviewChatMessage[]): ReviewChat {
     onUpdate: () => () => {},
     pending: false,
     status: { model: "m", thinkingLevel: "low" },
-    setModel: async (query) => query,
-    setThinkingLevel: async (level) => level,
+    setModel: (query) => Promise.resolve(query),
+    setThinkingLevel: (level) => Promise.resolve(level),
     reload: async () => {},
     prepare: async () => {},
     commands: () => [],
@@ -198,9 +198,9 @@ test("error notifications that embed repository or tool text", async () => {
 test("target and resume pickers show branch names and pull request titles as glyphs", async () => {
   const shown: string[][] = [];
   const host = {
-    select: async (_title: string, options: string[]) => {
+    select: (_title: string, options: string[]) => {
       shown.push(options);
-      return options[0];
+      return Promise.resolve(options[0]);
     },
   };
   const picked = await pickReviewTarget(host, [
@@ -211,7 +211,11 @@ test("target and resume pickers show branch names and pull request titles as gly
   const record: ReviewRecord = baseRecord(model(), { target: { kind: "branch", base: NASTY } });
   const resumed = await pickReviewRecord(
     host,
-    { load: async () => undefined, save: async () => {}, list: async () => [record] },
+    {
+      load: () => Promise.resolve(undefined),
+      save: async () => {},
+      list: () => Promise.resolve([record]),
+    },
     "repo",
   );
   assert.equal(resumed, record);
@@ -245,7 +249,7 @@ test("text for the editor and the model escapes control characters but keeps lin
     "the author's line break stays",
   );
 
-  const prompt = buildReviewChatPrompt(`why ${"?"}`, {
+  const prompt = buildReviewChatPrompt(`why ?`, {
     path: NASTY,
     side: "RIGHT",
     line: 1,

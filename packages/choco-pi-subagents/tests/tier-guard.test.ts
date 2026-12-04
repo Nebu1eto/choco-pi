@@ -109,7 +109,9 @@ test("missing or invalid fallbacks file fails open", async (t) => {
 
 test("root Agent tool refuses a Flagship fresh spawn without a reason before spawning", async (t) => {
   const parent = await createSdkFixture(undefined, [subagentsExtension]);
-  t.after(() => parent.session.dispose());
+  t.after(() => {
+    parent.session.dispose();
+  });
   let spawns = 0;
   t.mock.method(AgentManager.prototype, "spawn", () => {
     spawns += 1;
@@ -191,7 +193,9 @@ test("chooseVariant uses the variant only when available, in scope, and same-pro
 for (const granted of [true, false]) {
   test(`root Agent tool spawns a Fable role on ${granted ? "Mythos with access" : "Fable without access"}`, async (t) => {
     const parent = await createSdkFixture(undefined, [subagentsExtension]);
-    t.after(() => parent.session.dispose());
+    t.after(() => {
+      parent.session.dispose();
+    });
     const signal = new AbortController().signal;
     const toolCtx = parent.session.extensionRunner.createToolContext("call", signal);
     const registry = toolCtx.modelRegistry;
@@ -232,6 +236,10 @@ for (const granted of [true, false]) {
     const first = result.content[0];
     const textOut = first?.type === "text" ? first.text : "";
     assert.deepEqual(spawned, [granted ? "claude-mythos-5-2" : "claude-fable-5-2"], textOut);
-    assert.equal(/using anthropic\/claude-mythos-5-2 instead of/.test(textOut), granted, textOut);
+    assert.equal(
+      textOut.includes("using anthropic/claude-mythos-5-2 instead of"),
+      granted,
+      textOut,
+    );
   });
 }

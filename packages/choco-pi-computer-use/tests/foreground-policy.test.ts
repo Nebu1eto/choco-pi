@@ -23,7 +23,7 @@ import {
   GRANT_OPTION_SESSION,
 } from "../src/grant-prompt.ts";
 import type { UiAction } from "../src/contract.ts";
-import { isJsonObject, isNumber, isString, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isNumber, isString, type JsonObject } from "../src/json.ts";
 import { restoreOutline, type LookResponse, type SerializedOutlineNode } from "../src/outline.ts";
 import { replacePlatformBackendForTest } from "../src/platform/index.ts";
 import { actionLabel } from "../src/tool-params.ts";
@@ -33,6 +33,7 @@ import type {
   HelperRefusalEvidence,
   HelperSettlement,
   PlatformActRequest,
+  PlatformFrontmostResult,
   PlatformRestoreUserFocusRequest,
   PlatformRoot,
 } from "../src/platform/types.ts";
@@ -149,6 +150,50 @@ interface FrontmostFixture {
   rootRef?: string;
 }
 
+function frontmostFixtureResult(frontmost: FrontmostFixture): PlatformFrontmostResult {
+  if (frontmost.pid !== root.pid)
+    return {
+      appName: "User App",
+      pid: frontmost.pid,
+      windowTitle: "User Window",
+      windowId: USER_WINDOW_ID,
+      windowSource: "focused",
+    };
+  return {
+    appName: root.appName!,
+    bundleId: root.bundleId,
+    pid: root.pid,
+    windowTitle: root.title,
+    windowId: frontmost.noWindowId ? undefined : (frontmost.windowId ?? root.windowId),
+    rootRef: frontmost.rootRef ?? root.rootRef,
+    windowSource: "focused",
+  };
+}
+
+function fixtureLook(lookNumber: number, outlineOnly: boolean): LookResponse {
+  const outline = restoreOutline({ lookId: `look-${lookNumber}`, root: outlineRoot() });
+  const look: LookResponse = {
+    lookId: outline.lookId,
+    capturedAt: Date.now() / 1000,
+    window: {
+      windowId: root.windowId!,
+      rootRef: root.rootRef,
+      framePoints: root.framePoints,
+      scaleFactor: root.scaleFactor,
+      isModal: false,
+      role: root.role!,
+      subrole: root.subrole!,
+    },
+    image: { jpegBase64: "AAAA", mimeType: "image/jpeg", width: 640, height: 480 },
+    outline: outline.root,
+    parsedOutline: outline,
+    timings: {},
+    readText: { requested: "never", executed: false },
+  };
+  if (outlineOnly) delete look.image;
+  return look;
+}
+
 function fakeBackend(
   respond: Responder,
   requests: PlatformActRequest[],
@@ -161,87 +206,53 @@ function fakeBackend(
   let observationCount = 0;
   return {
     name: "macos",
-    async ensureReady(_ctx, state) {
-      return state;
+    ensureReady(_ctx, state) {
+      return Promise.resolve(state);
     },
-    async listApps() {
-      return [{ appName: root.appName!, bundleId: root.bundleId, pid: root.pid! }];
+    listApps() {
+      return Promise.resolve([{ appName: root.appName!, bundleId: root.bundleId, pid: root.pid! }]);
     },
-    async listRoots() {
-      return roots;
+    listRoots() {
+      return Promise.resolve(roots);
     },
-    async getFrontmost() {
-      if (frontmost.pid !== root.pid)
-        return {
-          appName: "User App",
-          pid: frontmost.pid,
-          windowTitle: "User Window",
-          windowId: USER_WINDOW_ID,
-          windowSource: "focused",
-        };
-      return {
-        appName: root.appName!,
-        bundleId: root.bundleId,
-        pid: root.pid!,
-        windowTitle: root.title,
-        windowId: frontmost.noWindowId ? undefined : (frontmost.windowId ?? root.windowId),
-        rootRef: frontmost.rootRef ?? root.rootRef,
-        windowSource: "focused",
-      };
+    getFrontmost() {
+      return Promise.resolve(frontmostFixtureResult(frontmost));
     },
-    async focusWindow() {
-      throw new Error("Foreground policy tests must never focus a window.");
+    focusWindow() {
+      return Promise.reject(new Error("Foreground policy tests must never focus a window."));
     },
-    async restoreUserFocus(request) {
+    restoreUserFocus(request) {
       restores.push(request);
-      if (restoreFails) throw new Error("restore fixture failure");
+      if (restoreFails) return Promise.reject(new Error("restore fixture failure"));
       const windowNamed =
         request.windowId !== undefined ||
         request.windowRef !== undefined ||
         request.windowTitle !== undefined;
-      return {
+      return Promise.resolve({
         restored: true,
         appRestored: true,
         windowRestored: windowNamed,
         appName: "User App",
-      };
+      });
     },
-    async observe(): Promise<LookResponse> {
+    observe(): Promise<LookResponse> {
       observationCount += 1;
-      const outline = restoreOutline({ lookId: `look-${observationCount}`, root: outlineRoot() });
-      const look: LookResponse = {
-        lookId: outline.lookId,
-        capturedAt: Date.now() / 1000,
-        window: {
-          windowId: root.windowId!,
-          rootRef: root.rootRef,
-          framePoints: root.framePoints,
-          scaleFactor: root.scaleFactor,
-          isModal: false,
-          role: root.role!,
-          subrole: root.subrole!,
-        },
-        image: { jpegBase64: "AAAA", mimeType: "image/jpeg", width: 640, height: 480 },
-        outline: outline.root,
-        parsedOutline: outline,
-        timings: {},
-        readText: { requested: "never", executed: false },
-      };
-      if (outlineOnly) delete look.image;
-      return look;
+      return Promise.resolve(fixtureLook(observationCount, outlineOnly));
     },
-    async act(request) {
+    act(request) {
       requests.push(request);
-      return respond(request);
+      return new Promise((resolve) => {
+        resolve(respond(request));
+      });
     },
-    async actBatch() {
-      throw new Error("Non-headless actions must be delivered one at a time.");
+    actBatch() {
+      return Promise.reject(new Error("Non-headless actions must be delivered one at a time."));
     },
-    async readText() {
-      return { text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false };
+    readText() {
+      return Promise.resolve({ text: "", offset: 0, limit: 0, totalChars: 0, hasMore: false });
     },
-    async waitFor() {
-      return { found: true };
+    waitFor() {
+      return Promise.resolve({ found: true });
     },
     isBrowserApp() {
       return false;
@@ -249,8 +260,8 @@ function fakeBackend(
     isChromeFamilyApp() {
       return false;
     },
-    async openBrowserLocation() {
-      return false;
+    openBrowserLocation() {
+      return Promise.resolve(false);
     },
   };
 }
@@ -268,7 +279,7 @@ function stateIdFromContent<T>(content: AgentToolResult<T>["content"]): string {
 }
 
 function detailsJson<T>(result: AgentToolResult<T>): JsonObject {
-  const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+  const parsed: unknown = JSON.parse(JSON.stringify(result.details));
   assert.ok(isJsonObject(parsed), "tool result details must be an object");
   return parsed;
 }
@@ -511,7 +522,7 @@ for (const route of routes) {
         const subjectRequests = requests.filter((request) => request.action === route.subject);
         assert.equal(subjectRequests.length, 1, "the refused action must be sent exactly once");
         assert.equal(requests.length, route.actions.length, "no retry or extra act call");
-        const subject = subjectRequests[0]!;
+        const subject = subjectRequests[0];
         assert.equal(subject.policy, "background");
         assert.ok(
           route.targetKind in subject.target,
@@ -554,8 +565,8 @@ for (const route of routes) {
         const details = await actOnce(context, route.actions);
         const subject = context.requests.filter((request) => request.action === route.subject);
         assert.equal(subject.length, 1);
-        assert.equal(subject[0]!.policy, "foreground");
-        assert.equal(subject[0]!.foregroundGrant, true);
+        assert.equal(subject[0].policy, "foreground");
+        assert.equal(subject[0].foregroundGrant, true);
         assert.equal(details.status, "ok");
         const execution = objectField(details, "execution");
         assert.equal(execution.refusal, undefined);
@@ -590,7 +601,7 @@ test("a granted foreground attempt that fails is not retried", async () => {
     async (context) => {
       const details = await actOnce(context, [{ action: "click", x: 100, y: 100 }]);
       assert.equal(context.requests.length, 1);
-      assert.equal(context.requests[0]!.policy, "foreground");
+      assert.equal(context.requests[0].policy, "foreground");
       assert.equal(details.status, "foreground_required");
     },
   );
@@ -602,8 +613,8 @@ test("config-file grant and wildcard are honored; env foreground policy is ignor
     () => ({ outcome: "worked" }),
     async (context) => {
       await actOnce(context, [{ action: "click", x: 100, y: 100 }]);
-      assert.equal(context.requests[0]!.policy, "foreground");
-      assert.equal(context.requests[0]!.foregroundGrant, true);
+      assert.equal(context.requests[0].policy, "foreground");
+      assert.equal(context.requests[0].foregroundGrant, true);
     },
   );
 
@@ -632,7 +643,7 @@ test("background-eligible actions stay background even when a grant covers the a
     async (context) => {
       const details = await actOnce(context, [{ action: "typeText", ref: "@e2", text: "x" }]);
       assert.equal(context.requests.length, 1);
-      assert.equal(context.requests[0]!.policy, "background");
+      assert.equal(context.requests[0].policy, "background");
       assert.equal(
         objectField(objectField(details, "execution"), "refusal").code,
         "foreground_required",
@@ -644,7 +655,7 @@ test("background-eligible actions stay background even when a grant covers the a
 test("every act request carries a unique request id, session, and future deadline", async () => {
   await withFixture(
     {},
-    () => ({ outcome: "worked", frontmostBefore: { pid: 1 }, frontmostAfter: { pid: 2 } }),
+    () => ({ outcome: "worked", frontmostBefore: 1, frontmostAfter: 2 }),
     async (context) => {
       const before = Date.now();
       const details = await actOnce(context, [
@@ -663,8 +674,8 @@ test("every act request carries a unique request id, session, and future deadlin
         );
       }
       const execution = objectField(details, "execution");
-      assert.deepEqual(execution.frontmostBefore, { pid: 1 });
-      assert.deepEqual(execution.frontmostAfter, { pid: 2 });
+      assert.equal(execution.frontmostBefore, 1);
+      assert.equal(execution.frontmostAfter, 2);
     },
   );
 });
@@ -1229,16 +1240,14 @@ interface SelectCall {
 }
 
 function selectStub(answer: string | undefined, calls: SelectCall[]): TestUiOptions["select"] {
-  return async (title, options) => {
+  return (title, options) => {
     calls.push({ title, options });
-    return answer;
+    return Promise.resolve(answer);
   };
 }
 
 function forbiddenSelect(): TestUiOptions["select"] {
-  return async () => {
-    throw new Error("no grant dialog may be shown");
-  };
+  return () => Promise.reject(new Error("no grant dialog may be shown"));
 }
 
 test("ask + TUI: allowing for the session retries once in foreground as user_grant, then asks no more", async () => {
@@ -1249,9 +1258,9 @@ test("ask + TUI: allowing for the session retries once in foreground as user_gra
     async (context) => {
       const details = await actOnce(context, refTypeText);
       assert.equal(calls.length, 1, "one prompt");
-      assert.ok(calls[0]!.title.includes(BUNDLE_ID) && calls[0]!.title.includes(root.appName!));
-      assert.ok(!calls[0]!.title.includes("background input"), "no pid attempt was reported");
-      assert.deepEqual(calls[0]!.options, [
+      assert.ok(calls[0].title.includes(BUNDLE_ID) && calls[0].title.includes(root.appName!));
+      assert.ok(!calls[0].title.includes("background input"), "no pid attempt was reported");
+      assert.deepEqual(calls[0].options, [
         GRANT_OPTION_SESSION,
         GRANT_OPTION_ALWAYS,
         GRANT_OPTION_DENY,
@@ -1356,7 +1365,7 @@ test("Always allow saves the bundle id to the user config and keeps unrelated ke
       const prompt = objectField(execution, "grantPrompt");
       assert.equal(prompt.decision, "always");
       assert.equal(prompt.persisted, true);
-      const saved: JsonValue = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
       assert.deepEqual(saved, {
         custom_key: "keep",
         cursor_overlay: false,
@@ -1392,7 +1401,7 @@ test("Always allow still grants for the session when saving fails and says so", 
       assert.ok(isString(prompt.error) && prompt.error.length > 0);
       assert.ok(notices.some((notice) => notice.includes("this session only")));
       assert.deepEqual(getSessionGrants(), [BUNDLE_ID]);
-      const saved: JsonValue = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
       assert.deepEqual(saved, original, "a failed save leaves the file untouched");
     },
   );
@@ -1418,7 +1427,7 @@ test("Always allow keeps a symlinked user config a symlink and writes its real f
       const details = await actOnce(context, refTypeText);
       assert.equal(objectField(objectField(details, "execution"), "grantPrompt").persisted, true);
       assert.ok((await lstat(context.userConfigPath)).isSymbolicLink());
-      const saved: JsonValue = JSON.parse(await readFile(realPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(realPath, "utf-8"));
       assert.deepEqual(saved, { custom_key: "keep", foreground_grant: [BUNDLE_ID] });
       assert.deepEqual(await readdir(path.dirname(realPath)), ["pi-computer-use.json"]);
     },
@@ -1443,7 +1452,7 @@ test("Always allow writes through a dangling symlinked user config and keeps the
       const details = await actOnce(context, refTypeText);
       assert.equal(objectField(objectField(details, "execution"), "grantPrompt").persisted, true);
       assert.ok((await lstat(context.userConfigPath)).isSymbolicLink());
-      const saved: JsonValue = JSON.parse(await readFile(realPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(realPath, "utf-8"));
       assert.deepEqual(saved, { foreground_grant: [BUNDLE_ID] });
       assert.deepEqual(await readdir(realDir), ["pi-computer-use.json"]);
     },
@@ -1466,7 +1475,7 @@ async function assertFailedTempWriteKeepsOriginal(): Promise<void> {
         const prompt = objectField(execution, "grantPrompt");
         assert.equal(prompt.persisted, false);
         assert.ok(isString(prompt.error) && prompt.error.includes("could not write"));
-        const saved: JsonValue = JSON.parse(await readFile(realPath, "utf-8"));
+        const saved: unknown = JSON.parse(await readFile(realPath, "utf-8"));
         assert.deepEqual(saved, original);
         assert.deepEqual(await readdir(path.dirname(realPath)), ["pi-computer-use.json"]);
       } finally {
@@ -1490,7 +1499,7 @@ for (const variant of [
           context.requests.map((request) => request.policy),
           ["background", "foreground"],
         );
-        assert.equal(context.requests[1]!.foregroundGrant, true);
+        assert.equal(context.requests[1].foregroundGrant, true);
         assert.equal(details.status, "ok");
         const execution = objectField(details, "execution");
         assert.equal(execution.escalationReason, "auto_grant");
@@ -1514,7 +1523,7 @@ test("/computer-use grant always persists, overrides an earlier Not now, and app
       const result = await runComputerUseCommand("grant always", context.cwd);
       assert.equal(result.level, "info");
       assert.match(result.message, /foreground_prompt: always/);
-      const saved: JsonValue = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
       assert.deepEqual(saved, { custom_key: 1, foreground_prompt: "always" });
 
       const granted = await actOnce(context, refTypeText);
@@ -1567,7 +1576,7 @@ test("after a granted batch that took focus, focus goes back to the user's app o
       const { details } = await actOnState(context, stateId, coordinateClicks);
       assert.equal(context.requests.length, 2);
       assert.equal(context.restores.length, 1);
-      assert.equal(context.restores[0]!.pid, USER_PID);
+      assert.equal(context.restores[0].pid, USER_PID);
       const execution = objectField(details, "execution");
       assert.equal(details.status, "ok");
       assert.equal(execution.outcome, "worked");
@@ -1765,7 +1774,7 @@ test("pid pointer attempt with no change: ask + TUI allow grants for the session
         { action: "click", x: 100, y: 100 },
       ]);
       assert.equal(calls.length, 1, "one prompt");
-      const title = calls[0]!.title;
+      const title = calls[0].title;
       assert.ok(
         title.includes("already sent this click") && title.includes("saw no visible change"),
         "the prompt says a background attempt was sent and showed nothing",
@@ -1865,7 +1874,7 @@ test("Always allow after a pid attempt persists the grant without a same-call re
       const prompt = objectField(objectField(details, "execution"), "grantPrompt");
       assert.equal(prompt.decision, "always");
       assert.equal(prompt.persisted, true);
-      const saved: JsonValue = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
+      const saved: unknown = JSON.parse(await readFile(context.userConfigPath, "utf-8"));
       assert.deepEqual(saved, { foreground_grant: [BUNDLE_ID] });
     },
   );
@@ -2247,7 +2256,7 @@ test("batch: focus is restored after granted input when a later action fails", a
       const { details } = await actOnState(context, stateId, coordinateClicks);
       assert.equal(details.status, "partial");
       assert.equal(context.restores.length, 1);
-      assert.equal(context.restores[0]!.pid, USER_PID);
+      assert.equal(context.restores[0].pid, USER_PID);
       const execution = objectField(details, "execution");
       assert.equal(execution.focusRestored, true);
       assert.equal(execution.focusRestoreReason, "restored");
@@ -2266,7 +2275,7 @@ test("batch: focus is not restored while an interrupted request may still delive
             code: "cancelled",
             cancel: { acknowledged: true, state: "stopping" },
             clientTimeout: true,
-            settle: async () => ({ settled: true, state: "stopped" }),
+            settle: () => Promise.resolve({ settled: true, state: "stopped" }),
           }),
         ),
       grantedResponder(USER_PID, root.pid!),
@@ -2466,7 +2475,7 @@ test("an unfinished delivery keeps the foreground section closed until the helpe
     { grant: BUNDLE_ID },
     failingResponder(
       2,
-      () => stoppingInterruption(async () => await settled),
+      () => stoppingInterruption(async () => settled),
       grantedResponder(USER_PID, root.pid!),
     ),
     async (context) => {
@@ -2491,7 +2500,7 @@ test("a section released at its bound without confirmation is named in the next 
     { grant: BUNDLE_ID },
     failingResponder(
       2,
-      () => stoppingInterruption(async () => ({ settled: false, state: "stopping" })),
+      () => stoppingInterruption(() => Promise.resolve({ settled: false, state: "stopping" })),
       grantedResponder(USER_PID, root.pid!),
     ),
     async (context) => {
@@ -2514,7 +2523,7 @@ test("waiting for the foreground section honors the abort signal", async () => {
     { grant: BUNDLE_ID },
     failingResponder(
       2,
-      () => stoppingInterruption(async () => await settled),
+      () => stoppingInterruption(async () => settled),
       grantedResponder(USER_PID, root.pid!),
     ),
     async (context) => {
@@ -2524,7 +2533,9 @@ test("waiting for the foreground section honors the abort signal", async () => {
       const waiting = actOnce({ ctx: context.ctx, signal: controller.signal }, [
         { action: "click", x: 100, y: 100 },
       ]);
-      setTimeout(() => controller.abort(), 150);
+      setTimeout(() => {
+        controller.abort();
+      }, 150);
       await assert.rejects(waiting, /aborted/i);
       assert.equal(context.requests.length, 2);
       confirm({ settled: true, state: "stopped" });

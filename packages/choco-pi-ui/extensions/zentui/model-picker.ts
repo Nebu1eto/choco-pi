@@ -9,8 +9,8 @@ import {
 } from "@earendil-works/pi-tui";
 
 class ModelPicker extends Container implements Focusable {
-  private input = new Input({ prompt: "Filter models: " });
-  private list: SelectList;
+  private readonly input = new Input({ prompt: "Filter models: " });
+  private readonly list: SelectList;
 
   constructor(list: SelectList) {
     super();
@@ -80,8 +80,12 @@ export function modelPickerSubmenu(args: {
       if (value !== undefined) args.onPick(value);
       done(value);
     };
-    list.onSelect = (item) => finish(values.length > 0 ? item.value : undefined);
-    list.onCancel = () => finish();
+    list.onSelect = (item) => {
+      finish(values.length > 0 ? item.value : undefined);
+    };
+    list.onCancel = () => {
+      finish();
+    };
     return values.length > 0 ? new ModelPicker(list) : list;
   };
 }

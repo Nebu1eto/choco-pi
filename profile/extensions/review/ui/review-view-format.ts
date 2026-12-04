@@ -1,4 +1,5 @@
-import { isJsonRecord, isString, type RuntimeValue } from "../../lib/runtime-values.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
+import { isRuntimeRecord, isString, type RuntimeValue } from "../../lib/runtime-values.ts";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
   Markdown,
@@ -54,6 +55,7 @@ export function sourceOfTarget(target: ReviewRecord["target"]): DiffSource {
             label: `${target.base}…${target.target}`,
           };
     case "pr":
+    default:
       return { kind: "range", base: "", head: "", label: `pull request #${target.number}` };
   }
 }
@@ -100,15 +102,17 @@ export function commentLineIndex(
   );
 }
 
+export function terminalSafeText(value: string): string {
+  return value
+    .split("\t")
+    .map((part) => sanitizeTerminalLines(part))
+    .join("\t");
+}
+
 export function terminalSafeValue(value: RuntimeValue): RuntimeValue {
-  if (isString(value)) {
-    return value
-      .split("\t")
-      .map((part) => sanitizeTerminalLines(part))
-      .join("\t");
-  }
+  if (isString(value)) return terminalSafeText(value);
   if (Array.isArray(value)) return value.map((item: RuntimeValue) => terminalSafeValue(item));
-  if (isJsonRecord(value)) {
+  if (isRuntimeRecord(value)) {
     const safeRecord: Record<string, RuntimeValue> = {};
     for (const [key, item] of Object.entries(value)) safeRecord[key] = terminalSafeValue(item);
     return safeRecord;
@@ -311,6 +315,6 @@ export function chatBodyLines(
 }
 
 export function failureLine(error: RuntimeValue): string {
-  const raw = error instanceof Error ? error.message : String(error);
+  const raw = errorMessage(error);
   return safe((raw.split(/\r?\n/u)[0] ?? "").trim() || "unknown error");
 }

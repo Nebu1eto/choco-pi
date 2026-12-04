@@ -488,7 +488,9 @@ test("A4: a length stop from the provider is oversized with summary-truncated", 
       sentMaxTokens = options?.maxTokens;
       const stream = createAssistantMessageEventStream();
       const message = assistant([{ type: "text", text: "## Goal\npartial" }], "length", 10);
-      queueMicrotask(() => stream.push({ type: "done", reason: "length", message }));
+      queueMicrotask(() => {
+        stream.push({ type: "done", reason: "length", message });
+      });
       return stream;
     },
   });

@@ -10,7 +10,7 @@ import {
 } from "@choco-pi/shared/tool-search-index";
 import { conditionalProperties, isBoundaryValue } from "../../adapter/runtime-values.ts";
 import { isString } from "../../value-guards.ts";
-import { isFunctionValue } from "../boundary.ts";
+import type { BoundaryValue } from "../boundary.ts";
 import { BRIDGE_EXCLUDED_TOOLS, UI_TOOL_NAMES } from "./registered-tool-bridge.ts";
 import { maskJavaScriptCommentsAndStrings } from "./tool-source.ts";
 import type {
@@ -114,28 +114,37 @@ export function catalogBridgeToolDefinition(
     exposure: "hidden",
     kind: "function",
     inputSchema: { type: "object", additionalProperties: true },
-    async invoke(input) {
-      if (!catalogRequestValidator.check(input)) {
-        const firstError = catalogRequestValidator.errors(input)[0]?.message ?? "schema mismatch";
-        throw new Error(`Invalid ${CATALOG_TOOL_NAME} request: ${firstError}`);
-      }
-      const request = input;
-      const index = createToolSearchIndex(toSearchEntries(getTools()));
-      if (request.action === "search") {
-        const options: ToolSearchOptions = {
-          ...conditionalProperties(request.limit !== undefined, { limit: request.limit }),
-          ...conditionalProperties(request.namespace !== undefined, {
-            namespace: request.namespace,
-          }),
-        };
-        return searchToolIndex(index, request.query, options);
-      }
-      if (request.action === "describe_tool") {
-        return describeIndexedTool(index, request.name) ?? null;
-      }
-      return describeIndexedNamespace(index, request.name) ?? null;
+    invoke(input) {
+      return new Promise<BoundaryValue>((resolve) => {
+        resolve(answerCatalogRequest(input, getTools));
+      });
     },
   };
+}
+
+function answerCatalogRequest(
+  input: BoundaryValue,
+  getTools: () => readonly CodeModeToolDefinition[],
+): BoundaryValue {
+  if (!catalogRequestValidator.check(input)) {
+    const firstError = catalogRequestValidator.errors(input)[0]?.message ?? "schema mismatch";
+    throw new Error(`Invalid ${CATALOG_TOOL_NAME} request: ${firstError}`);
+  }
+  const request = input;
+  const index = createToolSearchIndex(toSearchEntries(getTools()));
+  if (request.action === "search") {
+    const options: ToolSearchOptions = {
+      ...conditionalProperties(request.limit !== undefined, { limit: request.limit }),
+      ...conditionalProperties(request.namespace !== undefined, {
+        namespace: request.namespace,
+      }),
+    };
+    return searchToolIndex(index, request.query, options);
+  }
+  if (request.action === "describe_tool") {
+    return describeIndexedTool(index, request.name) ?? null;
+  }
+  return describeIndexedNamespace(index, request.name) ?? null;
 }
 
 function tokenizeMasked(masked: string): MaskedToken[] {
@@ -219,6 +228,31 @@ function findMatchingBracket(tokens: readonly MaskedToken[], openIndex: number):
   return -1;
 }
 
+function findMatchingOpenBrace(tokens: readonly MaskedToken[], closeIndex: number): number {
+  let depth = 0;
+  for (let index = closeIndex; index >= 0; index -= 1) {
+    const value = tokens[index]?.value;
+    if (value === "}") depth += 1;
+    else if (value === "{") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+const NESTING_OPENERS: ReadonlySet<string> = new Set(["{", "[", "("]);
+const NESTING_CLOSERS: ReadonlySet<string> = new Set(["}", "]", ")"]);
+
+interface DestructuringScan {
+  readonly tokens: readonly MaskedToken[];
+  readonly source: string;
+  readonly openIndex: number;
+  readonly names: string[];
+  innerDepth: number;
+  expectingKey: boolean;
+}
+
 function extractDestructuredToolNames(
   tokens: readonly MaskedToken[],
   toolsIndex: number,
@@ -226,57 +260,123 @@ function extractDestructuredToolNames(
 ): string[] | "all" | undefined {
   if (tokens[toolsIndex - 1]?.value !== "=") return undefined;
   if (tokens[toolsIndex - 2]?.value !== "}") return undefined;
-  let depth = 0;
-  let openIndex = -1;
-  for (let index = toolsIndex - 2; index >= 0; index -= 1) {
-    const value = tokens[index]?.value;
-    if (value === "}") depth += 1;
-    else if (value === "{") {
-      depth -= 1;
-      if (depth === 0) {
-        openIndex = index;
-        break;
-      }
-    }
-  }
+  const openIndex = findMatchingOpenBrace(tokens, toolsIndex - 2);
   if (openIndex === -1) return undefined;
-  const names: string[] = [];
-  let innerDepth = 0;
-  let expectingKey = true;
+  const scan: DestructuringScan = {
+    tokens,
+    source,
+    openIndex,
+    names: [],
+    innerDepth: 0,
+    expectingKey: true,
+  };
   for (let index = openIndex + 1; index < toolsIndex - 2; index += 1) {
     const token = tokens[index];
-    if (!token) continue;
-    const value = token.value;
-    if (value === "{" || value === "[" || value === "(") {
-      if (innerDepth === 0 && expectingKey && value === "[") return "all";
-      innerDepth += 1;
-      continue;
-    }
-    if (value === "}" || value === "]" || value === ")") {
-      innerDepth = Math.max(0, innerDepth - 1);
-      continue;
-    }
-    if (innerDepth > 0) continue;
-    if (value === ",") {
-      expectingKey = true;
-      continue;
-    }
-    if (!expectingKey) continue;
-    if (value === "...") return "all";
-    if (IDENTIFIER_PATTERN.test(value)) {
-      names.push(value);
-      expectingKey = false;
-      continue;
-    }
-    if (value === ":") {
-      const prevEnd = tokens[index - 1]?.end ?? tokens[openIndex]!.end;
-      const literal = decodeStaticStringLiteral(source.slice(prevEnd, token.start));
-      if (literal === undefined) return "all";
-      names.push(literal);
-      expectingKey = false;
-    }
+    if (token && scanDestructuringToken(scan, index, token) === "all") return "all";
   }
-  return names;
+  return scan.names;
+}
+
+function scanDestructuringToken(
+  scan: DestructuringScan,
+  index: number,
+  token: MaskedToken,
+): "all" | undefined {
+  const value = token.value;
+  if (NESTING_OPENERS.has(value)) {
+    if (scan.innerDepth === 0 && scan.expectingKey && value === "[") return "all";
+    scan.innerDepth += 1;
+    return undefined;
+  }
+  if (NESTING_CLOSERS.has(value)) {
+    scan.innerDepth = Math.max(0, scan.innerDepth - 1);
+    return undefined;
+  }
+  if (scan.innerDepth > 0) return undefined;
+  if (value === ",") {
+    scan.expectingKey = true;
+    return undefined;
+  }
+  if (!scan.expectingKey) return undefined;
+  return readDestructuredKey(scan, index, token);
+}
+
+function readDestructuredKey(
+  scan: DestructuringScan,
+  index: number,
+  token: MaskedToken,
+): "all" | undefined {
+  const value = token.value;
+  if (value === "...") return "all";
+  if (IDENTIFIER_PATTERN.test(value)) {
+    scan.names.push(value);
+    scan.expectingKey = false;
+    return undefined;
+  }
+  if (value !== ":") return undefined;
+  const prevEnd = scan.tokens[index - 1]?.end ?? scan.tokens[scan.openIndex]!.end;
+  const literal = decodeStaticStringLiteral(scan.source.slice(prevEnd, token.start));
+  if (literal === undefined) return "all";
+  scan.names.push(literal);
+  scan.expectingKey = false;
+  return undefined;
+}
+
+interface BracketAccess {
+  readonly closeIndex: number;
+  readonly literal: string | undefined;
+}
+
+function readBracketAccess(
+  tokens: readonly MaskedToken[],
+  openIndex: number,
+  code: string,
+): BracketAccess | undefined {
+  const closeIndex = findMatchingBracket(tokens, openIndex);
+  if (closeIndex === -1) return undefined;
+  const literal = decodeStaticStringLiteral(
+    code.slice(tokens[openIndex]!.end, tokens[closeIndex]!.start),
+  );
+  return { closeIndex, literal };
+}
+
+function addBracketLiteral(
+  tokens: readonly MaskedToken[],
+  openIndex: number,
+  code: string,
+  add: (name: string) => void,
+): "ok" | "all" {
+  const literal = readBracketAccess(tokens, openIndex, code)?.literal;
+  if (literal === undefined) return "all";
+  add(literal);
+  return "ok";
+}
+
+function analyzeMemberAccess(
+  tokens: readonly MaskedToken[],
+  toolsEndIndex: number,
+  operator: string,
+  code: string,
+  add: (name: string) => void,
+): "ok" | "all" {
+  const member = tokens[toolsEndIndex + 2];
+  if (member && IDENTIFIER_PATTERN.test(member.value)) {
+    add(member.value);
+    return "ok";
+  }
+  if (operator === "?." && member?.value === "[") {
+    return addBracketLiteral(tokens, toolsEndIndex + 2, code, add);
+  }
+  return "all";
+}
+
+function addDestructuredNames(
+  destructured: string[] | "all" | undefined,
+  add: (name: string) => void,
+): "ok" | "all" {
+  if (destructured === undefined || destructured === "all") return "all";
+  for (const name of destructured) add(name);
+  return "ok";
 }
 
 function analyzeToolsAccess(
@@ -287,37 +387,11 @@ function analyzeToolsAccess(
   add: (name: string) => void,
 ): "ok" | "all" {
   const next = tokens[toolsEndIndex + 1];
-  if (next && (next.value === "." || next.value === "?.")) {
-    const member = tokens[toolsEndIndex + 2];
-    if (member && IDENTIFIER_PATTERN.test(member.value)) {
-      add(member.value);
-      return "ok";
-    }
-    if (next.value === "?." && member?.value === "[") {
-      const closeIndex = findMatchingBracket(tokens, toolsEndIndex + 2);
-      if (closeIndex === -1) return "all";
-      const literal = decodeStaticStringLiteral(code.slice(member.end, tokens[closeIndex]!.start));
-      if (literal === undefined) return "all";
-      add(literal);
-      return "ok";
-    }
-    return "all";
+  if (next?.value === "." || next?.value === "?.") {
+    return analyzeMemberAccess(tokens, toolsEndIndex, next.value, code, add);
   }
-  if (next?.value === "[") {
-    const closeIndex = findMatchingBracket(tokens, toolsEndIndex + 1);
-    if (closeIndex === -1) return "all";
-    const literal = decodeStaticStringLiteral(code.slice(next.end, tokens[closeIndex]!.start));
-    if (literal === undefined) return "all";
-    add(literal);
-    return "ok";
-  }
-  const destructured = extractDestructuredToolNames(tokens, toolsStartIndex, code);
-  if (destructured === "all") return "all";
-  if (destructured !== undefined) {
-    for (const name of destructured) add(name);
-    return "ok";
-  }
-  return "all";
+  if (next?.value === "[") return addBracketLiteral(tokens, toolsEndIndex + 1, code, add);
+  return addDestructuredNames(extractDestructuredToolNames(tokens, toolsStartIndex, code), add);
 }
 
 /** Statically analyze code-mode JS source to determine which tools it may reach. */
@@ -336,40 +410,53 @@ export function reachesToolsFromSource(code: string): "all" | string[] {
     if (!token || isPropertyPosition(tokens, index) || isBindingDeclaration(tokens, index)) {
       continue;
     }
-    if (DISCOVERY_GLOBALS.has(token.value)) return "all";
-    if (token.value === "globalThis") {
-      const next = tokens[index + 1];
-      const openIndex =
-        next?.value === "["
-          ? index + 1
-          : next?.value === "?." && tokens[index + 2]?.value === "["
-            ? index + 2
-            : -1;
-      if (openIndex !== -1) {
-        const closeIndex = findMatchingBracket(tokens, openIndex);
-        if (closeIndex === -1) return "all";
-        const literal = decodeStaticStringLiteral(
-          code.slice(tokens[openIndex]!.end, tokens[closeIndex]!.start),
-        );
-        if (literal !== undefined) {
-          if (DISCOVERY_GLOBALS.has(literal)) return "all";
-          if (literal === "tools") {
-            if (analyzeToolsAccess(tokens, index, closeIndex, code, add) === "all") return "all";
-            index = closeIndex;
-          }
-        }
-      }
-      continue;
-    }
-    if (token.value !== "tools") continue;
-    const previous = tokens[index - 1]?.value;
-    const toolsStartIndex =
-      (previous === "." || previous === "?.") && isGlobalThisReference(tokens, index - 2)
-        ? index - 2
-        : index;
-    if (analyzeToolsAccess(tokens, toolsStartIndex, index, code, add) === "all") return "all";
+    const resumeIndex = scanReachingToken(tokens, index, token.value, code, add);
+    if (resumeIndex === "all") return "all";
+    index = resumeIndex;
   }
   return reached;
+}
+
+function scanReachingToken(
+  tokens: readonly MaskedToken[],
+  index: number,
+  value: string,
+  code: string,
+  add: (name: string) => void,
+): number | "all" {
+  if (DISCOVERY_GLOBALS.has(value)) return "all";
+  if (value === "globalThis") return scanGlobalThisAccess(tokens, index, code, add);
+  if (value !== "tools") return index;
+  const previous = tokens[index - 1]?.value;
+  const toolsStartIndex =
+    (previous === "." || previous === "?.") && isGlobalThisReference(tokens, index - 2)
+      ? index - 2
+      : index;
+  return analyzeToolsAccess(tokens, toolsStartIndex, index, code, add) === "all" ? "all" : index;
+}
+
+function globalThisBracketIndex(tokens: readonly MaskedToken[], index: number): number {
+  const next = tokens[index + 1]?.value;
+  if (next === "[") return index + 1;
+  if (next === "?." && tokens[index + 2]?.value === "[") return index + 2;
+  return -1;
+}
+
+function scanGlobalThisAccess(
+  tokens: readonly MaskedToken[],
+  index: number,
+  code: string,
+  add: (name: string) => void,
+): number | "all" {
+  const openIndex = globalThisBracketIndex(tokens, index);
+  if (openIndex === -1) return index;
+  const access = readBracketAccess(tokens, openIndex, code);
+  if (!access) return "all";
+  const { closeIndex, literal } = access;
+  if (literal === undefined) return index;
+  if (DISCOVERY_GLOBALS.has(literal)) return "all";
+  if (literal !== "tools") return index;
+  return analyzeToolsAccess(tokens, index, closeIndex, code, add) === "all" ? "all" : closeIndex;
 }
 
 /** Options controlling which direct declarations may be hidden in `"only"` mode. */
@@ -396,9 +483,8 @@ export function computeHiddenDeclarations(
       }
       if (excludeEditWrite && EDIT_WRITE_TOOLS.has(tool.name)) return false;
       if (!hasUI && UI_TOOL_NAMES.has(tool.name)) return false;
-      const exposure = isFunctionValue(loadout.getExposure)
-        ? loadout.getExposure(tool.name)
-        : undefined;
+      const exposure =
+        loadout.getExposure instanceof Function ? loadout.getExposure(tool.name) : undefined;
       if (exposure === "hidden" || exposure === "model-only") return false;
       return true;
     })

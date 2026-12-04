@@ -26,13 +26,13 @@ function isDefaultNamespace<T>(value: T): value is T & DefaultNamespace {
 }
 
 export function namespaceResponsesLiteTools<T>(tools: readonly T[]): (T | DefaultNamespace)[] {
-  const children: (T | DefaultNamespace["tools"][number])[] = [];
+  const children: DefaultNamespace["tools"] = [];
   const output: (T | DefaultNamespace)[] = [];
   let insertionIndex: number | undefined;
   let description = "";
 
   for (const tool of tools) {
-    if (isRecord(tool) && (tool["type"] === "function" || tool["type"] === "custom")) {
+    if (isRecord(tool) && (tool.type === "function" || tool.type === "custom")) {
       insertionIndex ??= output.length;
       children.push(tool);
       continue;
@@ -60,8 +60,8 @@ export function namespaceResponsesLiteTools<T>(tools: readonly T[]): (T | Defaul
 
 export function namespaceResponsesLiteInputTools<T>(input: readonly T[]) {
   return input.map((item) => {
-    if (!isRecord(item) || !Array.isArray(item["tools"])) return item;
-    if (item["type"] !== "additional_tools" && item["type"] !== "tool_search_output") return item;
-    return { ...item, tools: namespaceResponsesLiteTools(item["tools"]) };
+    if (!isRecord(item) || !Array.isArray(item.tools)) return item;
+    if (item.type !== "additional_tools" && item.type !== "tool_search_output") return item;
+    return { ...item, tools: namespaceResponsesLiteTools(item.tools) };
   });
 }

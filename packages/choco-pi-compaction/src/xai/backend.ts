@@ -27,6 +27,7 @@ import {
   type XaiCompactRequestBody,
 } from "./compact-client.ts";
 import { isXaiDetails, XAI_STRATEGY, type XaiDetails } from "./details.ts";
+import { resolveMappedCut, unmappedPrefixKeyCount } from "../mapped-cut.ts";
 
 export const MAX_XAI_COMPACTION_INSTRUCTIONS = 16_384;
 
@@ -88,53 +89,17 @@ function refused(reason: CutRefusal, code: string): XaiCutResolution {
 }
 
 export function resolveXaiEntryCut(capture: XaiWireCapture, cutEntryId: string): XaiCutResolution {
-  const mapping = capture.mapping;
-  if (mapping === undefined) return refused("incompatible", "unmapped-capture");
-  const position = new Map(mapping.projection.map((ref, index) => [ref.entryId, index]));
-  const cut = position.get(cutEntryId);
-  if (cut === undefined) return refused("incompatible", "cut-not-captured");
-  const side = (entryId: string): "prefix" | "kept" =>
-    (position.get(entryId) ?? Number.POSITIVE_INFINITY) <= cut ? "prefix" : "kept";
-  for (const message of mapping.messages) {
-    for (const ambiguous of message.ambiguous) {
-      if (ambiguous.outOfOrder) return refused("incompatible", "ambiguous-order");
-      if (new Set(ambiguous.candidates.map(side)).size > 1) {
-        return refused("incompatible", "ambiguous-cut");
-      }
-    }
-  }
-  const classes = mapping.messages.map((message) => {
-    const sides = new Set(message.entryIds.map(side));
-    if (sides.size === 0) return "neutral";
-    if (sides.size > 1) return "straddle";
-    return sides.has("prefix") ? "prefix" : "kept";
-  });
-  if (classes.includes("straddle")) return refused("no-legal-cut", "straddles-cut");
   const input = capture.body.input;
-  const firstKeptIndex = classes.indexOf("kept");
-  const prefixLength = firstKeptIndex < 0 ? input.length : firstKeptIndex;
-  if (classes.slice(prefixLength).includes("prefix")) return refused("incompatible", "order");
-  const compacted = new Set(
-    mapping.messages.slice(0, prefixLength).flatMap((message) => message.entryIds),
-  );
-  const missing = mapping.projection
-    .slice(0, cut + 1)
-    .some((ref) => ref.keyed && !compacted.has(ref.entryId));
-  if (missing) return refused("incompatible", "prefix-gap");
-  const firstVisibleKept = mapping.projection.slice(cut + 1).find((ref) => ref.visible);
-  if (firstVisibleKept !== undefined) {
-    const placed = mapping.messages[prefixLength]?.entryIds.includes(firstVisibleKept.entryId);
-    if (placed !== true) return refused("incompatible", "first-kept-unplaced");
-  }
+  const mapped = resolveMappedCut(capture.mapping, cutEntryId, input.length);
+  if (!mapped.ok) return refused(mapped.reason, mapped.code);
+  const { mapping, cut, prefixLength } = mapped;
   const verdict = judgeXaiWireCut(input, prefixLength);
   if (verdict !== "legal") return refused("no-legal-cut", verdict);
   return {
     ok: true,
     prefixLength,
     projectedSuccessor: mapping.projection[cut + 1]?.entryId,
-    unmappedPrefixKeys: mapping.messages
-      .slice(0, prefixLength)
-      .reduce((total, message) => total + message.unmapped.length, 0),
+    unmappedPrefixKeys: unmappedPrefixKeyCount(mapping, prefixLength),
   };
 }
 
@@ -142,7 +107,7 @@ export function chooseLegalXaiCutEntry(
   capture: XaiWireCapture,
   preferredCutEntryId: string,
   options: { readonly branchExtendsCapture?: boolean } = {},
-): string | "defer" {
+): string {
   const projection = capture.mapping?.projection ?? [];
   const preferred = projection.findIndex((ref) => ref.entryId === preferredCutEntryId);
   for (let index = preferred; index >= 0; index--) {
@@ -267,7 +232,8 @@ function resolveRequest(
     return prepareFailure("no-legal-cut", true, "no-retained-entry");
   }
   if (
-    [...xaiCompactionInstructions(request.instructions)].length > MAX_XAI_COMPACTION_INSTRUCTIONS
+    Array.from(xaiCompactionInstructions(request.instructions)).length >
+    MAX_XAI_COMPACTION_INSTRUCTIONS
   ) {
     return prepareFailure("oversized", false, "instructions");
   }

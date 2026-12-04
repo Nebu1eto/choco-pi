@@ -61,20 +61,23 @@ export async function parseFileAndUse<T>(
     } else {
       const parseStartedAt = performance.now();
       recordParserCounter(core, "parserInvocations");
+      let parsedTree: TreeSitterTree | null;
       try {
-        tree = parser.parse(content);
+        parsedTree = parser.parse(content);
       } catch (err) {
         recordParserCounter(core, "parserFailures");
         throw err;
       } finally {
         recordParserCounter(core, "parserDurationMs", performance.now() - parseStartedAt);
       }
+      if (!parsedTree) throw new Error("tree-sitter parser returned no tree");
+      tree = parsedTree;
       dbg(core, `Parsed, root node type: ${tree.rootNode.type}`);
       core.treeCache.set(filePath, content, languageId, tree);
     }
   } catch (err) {
     core.client.reportWasmAbort(err);
-    dbg(core, `Parse error: ${err}`);
+    dbg(core, `Parse error: ${String(err)}`);
     return NOT_PARSED;
   }
   try {
@@ -163,5 +166,5 @@ export function getLanguage(
   languageId: string,
 ): TreeSitterLanguage | null {
   if (core.wasmAborted) return null;
-  return core.languages.get(languageId) || null;
+  return core.languages.get(languageId) ?? null;
 }

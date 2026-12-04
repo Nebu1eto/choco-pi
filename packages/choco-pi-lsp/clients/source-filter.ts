@@ -57,19 +57,17 @@ export const SOURCE_PRECEDENCE: SOURCEPRECEDENCEValues = {
   ".coffee": [".js"],
 };
 
+const SOURCE_TWIN_EXTENSIONS = new Map<string, readonly string[]>([
+  [".mjs", [".mts", ".ts", ".tsx", ".cts"]],
+  [".cjs", [".cts", ".ts", ".tsx", ".mts"]],
+  [".jsx", [".tsx", ".ts", ".mts", ".cts"]],
+  [".js", [".ts", ".tsx", ".mts", ".cts"]],
+]);
+
 export function sourceTwinCandidates(filePath: string): string[] {
   const ext = path.extname(filePath).toLowerCase();
   const stem = filePath.slice(0, filePath.length - ext.length);
-  const sourceExts =
-    ext === ".mjs"
-      ? [".mts", ".ts", ".tsx", ".cts"]
-      : ext === ".cjs"
-        ? [".cts", ".ts", ".tsx", ".mts"]
-        : ext === ".jsx"
-          ? [".tsx", ".ts", ".mts", ".cts"]
-          : ext === ".js"
-            ? [".ts", ".tsx", ".mts", ".cts"]
-            : [];
+  const sourceExts = SOURCE_TWIN_EXTENSIONS.get(ext) ?? [];
   return sourceExts.map((sourceExt) => `${stem}${sourceExt}`);
 }
 
@@ -305,11 +303,69 @@ function resolveCollectionConfig(
   return {
     ignoreMatcher: getProjectIgnoreMatcher(rootDir),
     extraExcludePatterns: options?.excludeDirs ?? [],
-    extensions: new Set(options?.extensions || ALL_SCANNABLE_EXTENSIONS),
+    extensions: new Set(options?.extensions ?? ALL_SCANNABLE_EXTENSIONS),
     maxFiles,
     maxScanEntries: resolveFiniteCap(options?.maxScanEntries, DEFAULT_MAX_SCAN_ENTRIES),
     options,
   };
+}
+
+function classifyDirectoryEntry(
+  entry: fs.Dirent,
+  fullPath: string,
+  cfg: ResolvedCollectionConfig,
+  skipCounters?: SourceWalkSkipCounters,
+): ClassifyEntryResultContract {
+  const { ignoreMatcher, extraExcludePatterns, options } = cfg;
+  const canRecurse = shouldRecurseIntoDir(
+    entry,
+    fullPath,
+    {
+      ignoreMatcher,
+      extraExcludeDirs: extraExcludePatterns,
+      skipGeneratedArtifactDirs: options?.includeGenerated !== true,
+      followSymlinks: options?.followSymlinks === true,
+    },
+    skipCounters
+      ? () => {
+          skipCounters.generatedDirSkips += 1;
+        }
+      : undefined,
+  );
+  return canRecurse ? { recurseInto: fullPath } : {};
+}
+
+function countGeneratedSkip(
+  classification: ReturnType<typeof classifySkipGeneratedOrArtifact>,
+  skipCounters: SourceWalkSkipCounters,
+): void {
+  skipCounters.generatedOrArtifactSkips += 1;
+  if (classification.evidence === "name-only") skipCounters.generatedNameOnlySkips += 1;
+}
+
+function classifyFileEntry(
+  entry: fs.Dirent,
+  fullPath: string,
+  cfg: ResolvedCollectionConfig,
+  probeCache?: ArtifactProbeCache,
+  skipCounters?: SourceWalkSkipCounters,
+): ClassifyEntryResultContract {
+  if (cfg.ignoreMatcher.isIgnored(fullPath, false)) return {};
+  const ext = path.extname(entry.name).toLowerCase();
+  if (!cfg.extensions.has(ext)) return {};
+  if (isBuildArtifact(fullPath, probeCache)) {
+    if (skipCounters) skipCounters.buildArtifactSkips += 1;
+    return {};
+  }
+  const classification = classifySkipGeneratedOrArtifact(fullPath, cfg.options);
+  if (classification.verdict === "generated") {
+    if (skipCounters) countGeneratedSkip(classification, skipCounters);
+    return {};
+  }
+  if (classification.verdict === "override" && skipCounters) {
+    skipCounters.generatedNameOverrides += 1;
+  }
+  return { keepFile: fullPath };
 }
 
 function classifyEntry(
@@ -319,56 +375,8 @@ function classifyEntry(
   probeCache?: ArtifactProbeCache,
   skipCounters?: SourceWalkSkipCounters,
 ): ClassifyEntryResultContract {
-  const { ignoreMatcher, extraExcludePatterns, extensions, options } = cfg;
-  if (entry.isDirectory()) {
-    const canRecurse = shouldRecurseIntoDir(
-      entry,
-      fullPath,
-      {
-        ignoreMatcher,
-        extraExcludeDirs: extraExcludePatterns,
-        skipGeneratedArtifactDirs: options?.includeGenerated !== true,
-        followSymlinks: options?.followSymlinks === true,
-      },
-      skipCounters
-        ? () => {
-            skipCounters.generatedDirSkips += 1;
-          }
-        : undefined,
-    );
-
-    if (!canRecurse) return {};
-
-    return { recurseInto: fullPath };
-  }
-  if (entry.isFile()) {
-    if (ignoreMatcher.isIgnored(fullPath, false)) return {};
-    const ext = path.extname(entry.name).toLowerCase();
-
-    if (!extensions.has(ext)) return {};
-    if (isBuildArtifact(fullPath, probeCache)) {
-      if (skipCounters) skipCounters.buildArtifactSkips += 1;
-
-      return {};
-    }
-    const classification = classifySkipGeneratedOrArtifact(fullPath, options);
-    if (classification.verdict === "generated") {
-      if (skipCounters) {
-        skipCounters.generatedOrArtifactSkips += 1;
-        if (classification.evidence === "name-only") {
-          skipCounters.generatedNameOnlySkips += 1;
-        }
-      }
-
-      return {};
-    }
-    if (classification.verdict === "override" && skipCounters) {
-      skipCounters.generatedNameOverrides += 1;
-    }
-
-    return { keepFile: fullPath };
-  }
-
+  if (entry.isDirectory()) return classifyDirectoryEntry(entry, fullPath, cfg, skipCounters);
+  if (entry.isFile()) return classifyFileEntry(entry, fullPath, cfg, probeCache, skipCounters);
   return {};
 }
 

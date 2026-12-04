@@ -1,3 +1,4 @@
+import { nonEmptyString } from "./value-guards.ts";
 import { execFile } from "node:child_process";
 import type { ExtractedContent } from "./extract.ts";
 import type { GitHubUrlInfo } from "./github-extract.ts";
@@ -157,7 +158,7 @@ export async function fetchViaApi(
   info: GitHubUrlInfo,
   sizeNote?: string,
 ): Promise<ExtractedContent | null> {
-  const ref = info.ref || (await getDefaultBranch(owner, repo));
+  const ref = nonEmptyString(info.ref) ?? (await getDefaultBranch(owner, repo));
   if (!ref) return null;
 
   const lines: string[] = [];

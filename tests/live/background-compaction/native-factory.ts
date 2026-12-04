@@ -112,7 +112,7 @@ export function installAnthropicFakeFactory(
   const laneFetch = capturingFetch(
     recorder,
     () => [],
-    async (_input, init) => laneResponse(recorder, model, init),
+    (_input, init) => Promise.resolve(laneResponse(recorder, model, init)),
   );
   const factory = registerBackendFactory(ANTHROPIC_BACKEND_ID, (context) => {
     recorder.record("native-factory-created", {
@@ -131,8 +131,8 @@ export function installAnthropicFakeFactory(
       }),
       resolveModel: (scope) =>
         scope.provider === model.provider && scope.model === model.id ? model : undefined,
-      async resolveAuth() {
-        return { ok: true, apiKey, baseUrl: model.baseUrl };
+      resolveAuth() {
+        return Promise.resolve({ ok: true, apiKey, baseUrl: model.baseUrl });
       },
       findCapture: (snapshot) => {
         const captures = capturesFor(sessionId);

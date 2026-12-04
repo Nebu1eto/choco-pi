@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,7 +21,7 @@ async function hostFor(
   extraExtension?: (pi: ExtensionAPI) => void,
 ): Promise<CompactionHost> {
   const compaction = retryPolicy ? compactionExtension(retryPolicy) : compactionExtension();
-  return await createCompactionHost({
+  return createCompactionHost({
     keepRecentTokens: 200,
     reserveTokens: 4_000,
     contextWindow: 200_000,

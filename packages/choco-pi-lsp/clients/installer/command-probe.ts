@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
+import { nonEmpty } from "../dispatch/utils/falsy-fallback.ts";
 import { logSessionStart } from "../sessionstart-logger.ts";
 import { debugLog, installerPlatform } from "./installer-env.ts";
 
@@ -19,9 +20,25 @@ export function resetPathWalkMemo(): void {
   pathWalkMemo.clear();
 }
 
-export async function isCommandAvailable(command: string, _args?: string[]): Promise<boolean> {
+export function isCommandAvailable(command: string, _args?: string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    resolve(isCommandOnPath(command));
+  });
+}
+
+function isNonEmptyFile(candidate: string): boolean {
+  try {
+    const stat = statSync(candidate);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isCommandOnPath(command: string): boolean {
   const isWindows = installerPlatform() === "win32";
-  const pathEnv = process.env.PATH || process.env.Path || process.env.path || "";
+  const pathEnv =
+    nonEmpty(process.env.PATH) ?? nonEmpty(process.env.Path) ?? process.env.path ?? "";
   const dirs = pathEnv.split(path.delimiter);
 
   const names = isWindows
@@ -30,15 +47,7 @@ export async function isCommandAvailable(command: string, _args?: string[]): Pro
 
   for (const dir of dirs) {
     if (!dir) continue;
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      try {
-        const stat = statSync(candidate);
-        if (stat.isFile() && stat.size > 0) {
-          return true;
-        }
-      } catch {}
-    }
+    if (names.some((name) => isNonEmptyFile(path.join(dir, name)))) return true;
   }
 
   return false;
@@ -53,7 +62,7 @@ export async function isSpawnableCommand(command: string): Promise<boolean> {
       return false;
     }
   }
-  const memoKey = `${command}:${hashSync(process.env.PATH || "")}`;
+  const memoKey = `${command}:${hashSync(process.env.PATH ?? "")}`;
   if (pathWalkMemo.has(memoKey)) return pathWalkMemo.get(memoKey) ?? false;
   const isSpawnable = await isCommandAvailable(command);
   pathWalkMemo.set(memoKey, isSpawnable);
@@ -73,7 +82,7 @@ export function parsePinnedVersion(packageName: string): string | undefined {
 }
 
 export function extractVersionToken(output: string): string | undefined {
-  return output.match(/\d+\.\d+\.\d+(?:[-+][\w.]+)?/)?.[0];
+  return /\d+\.\d+\.\d+(?:[-+][\w.]+)?/.exec(output)?.[0];
 }
 
 export const lastManagedInstallVersion = new Map<string, string>();
@@ -93,7 +102,7 @@ export async function verifyToolBinary(
 
     if (isWindows && /\.ps1$/i.test(execPath)) {
       const cmdSibling = `${execPath.slice(0, -4)}.cmd`;
-      if (require("node:fs").existsSync(cmdSibling)) {
+      if (existsSync(cmdSibling)) {
         execPath = cmdSibling;
         useShell = true;
       } else {

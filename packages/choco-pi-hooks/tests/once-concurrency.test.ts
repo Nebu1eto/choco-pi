@@ -21,9 +21,9 @@ const skillSource: HookSource = {
 test("overlapping runs execute a once skill hook at most once", async () => {
   let calls = 0;
   const engine = new HookEngine([skillSource], {
-    command: async (): Promise<RawExecution> => {
+    command: (): Promise<RawExecution> => {
       calls++;
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return Promise.resolve({ exitCode: 0, stdout: "", stderr: "" });
     },
   });
   await Promise.all([engine.run(input("a")), engine.run(input("b"))]);
@@ -34,11 +34,13 @@ test("overlapping runs execute a once skill hook at most once", async () => {
 test("a once skill hook whose overlapped run failed runs again later", async () => {
   let calls = 0;
   const engine = new HookEngine([skillSource], {
-    command: async (): Promise<RawExecution> => {
+    command: (): Promise<RawExecution> => {
       calls++;
-      return calls === 1
-        ? { exitCode: 1, stdout: "", stderr: "failed" }
-        : { exitCode: 0, stdout: "", stderr: "" };
+      return Promise.resolve(
+        calls === 1
+          ? { exitCode: 1, stdout: "", stderr: "failed" }
+          : { exitCode: 0, stdout: "", stderr: "" },
+      );
     },
   });
   await Promise.all([engine.run(input("a")), engine.run(input("b"))]);

@@ -151,8 +151,8 @@ export function validateCanonicalSessionRequest(
 export function canonicalCompactionPromptInput(
   sessionId: string,
   model: string,
-  identity?: { url: string; accountId: string } | undefined,
-  reconstructedInput?: readonly ProtocolValue[] | undefined,
+  identity?: { url: string; accountId: string },
+  reconstructedInput?: readonly ProtocolValue[],
 ): ProtocolValue[] | undefined {
   return resolveCanonicalCompactionPromptInput(sessionId, model, identity, reconstructedInput)
     .input;
@@ -166,8 +166,8 @@ interface CanonicalCompactionPromptResult {
 export function resolveCanonicalCompactionPromptInput(
   sessionId: string,
   model: string,
-  identity?: { url: string; accountId: string } | undefined,
-  reconstructedInput?: readonly ProtocolValue[] | undefined,
+  identity?: { url: string; accountId: string },
+  reconstructedInput?: readonly ProtocolValue[],
 ): CanonicalCompactionPromptResult {
   const state = canonicalSessions.get(sessionId);
   if (!state) return { decision: "no_state" };

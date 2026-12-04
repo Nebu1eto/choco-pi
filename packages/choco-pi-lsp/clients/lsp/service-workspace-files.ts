@@ -54,7 +54,7 @@ export async function runPerServerGroups<
         const gi = nextGroup;
         nextGroup += 1;
         if (gi >= groups.length) break;
-        await processGroup(groups[gi]!);
+        await processGroup(groups[gi]);
       }
       return true;
     }),
@@ -71,6 +71,12 @@ export async function collectWorkspaceDiagnosticFiles(
   if (isAtOrAboveHomeDir(root, homeDir)) return files;
   const ignoreMatcher = getProjectIgnoreMatcher(root);
   await ignoreMatcher.ensureTrackedIndex();
+  const shouldDescendInto = (name: string, full: string): boolean =>
+    !isExcludedDirName(name) && !ignoreMatcher.isIgnored(full, true);
+  const isDiagnosableFile = (entry: nodeFs.Dirent, full: string): boolean =>
+    entry.isFile() &&
+    !ignoreMatcher.isIgnored(full, false) &&
+    getServersForFileWithConfig(full).length > 0;
   async function walk(current: string): Promise<void> {
     if (signal?.aborted || files.length >= maxFiles) return;
     let entries: nodeFs.Dirent[];
@@ -86,16 +92,10 @@ export async function collectWorkspaceDiagnosticFiles(
       if (entry.isSymbolicLink()) continue;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        if (isExcludedDirName(entry.name)) continue;
-        if (ignoreMatcher.isIgnored(full, true)) continue;
-        await walk(full);
-      } else if (
-        entry.isFile() &&
-        !ignoreMatcher.isIgnored(full, false) &&
-        getServersForFileWithConfig(full).length > 0
-      ) {
-        files.push(full);
+        if (shouldDescendInto(entry.name, full)) await walk(full);
+        continue;
       }
+      if (isDiagnosableFile(entry, full)) files.push(full);
     }
   }
   await walk(root);

@@ -2,7 +2,15 @@ import { assignOptionalProperties } from "./optional-properties.ts";
 import { isFiniteNumber } from "./runtime-guards.ts";
 import { logTreeSitterDiagnostic } from "./tree-sitter-logger.ts";
 import * as path from "node:path";
-import { loadWebTreeSitter } from "./deps/web-tree-sitter.ts";
+import {
+  loadWebTreeSitter,
+  type Language,
+  type Node,
+  type Query,
+  type QueryMatch,
+  type Tree,
+  type WebTreeSitter,
+} from "./deps/web-tree-sitter.ts";
 import type { Symbol, SymbolKind, SymbolRef } from "./symbol-types.ts";
 import type { TreeSitterClient } from "./tree-sitter-client.ts";
 
@@ -246,19 +254,19 @@ const SYMBOL_QUERIES: SYMBOLQUERIESValues = {
   kotlin: {
     defs: `
       (function_declaration
-        (simple_identifier) @funcName) @funcDef
+        name: (identifier) @funcName) @funcDef
 
       (class_declaration
-        (type_identifier) @className) @classDef
+        name: (identifier) @className) @classDef
 
       (object_declaration
-        (type_identifier) @className) @classDef
+        name: (identifier) @className) @classDef
     `,
     refs: `
       (call_expression
-        (simple_identifier) @callIdent) @callRef
+        (identifier) @callIdent) @callRef
 
-      (user_type (type_identifier) @typeIdent)
+      (user_type (identifier) @typeIdent)
     `,
   },
   dart: {
@@ -531,7 +539,7 @@ const IMPORT_QUERIES: IMPORTQUERIESValues = {
   go: `(import_spec path: (interpreted_string_literal) @importSource)`,
   rust: `(use_declaration argument: (_) @importSource)`,
   java: `(import_declaration (scoped_identifier) @importSource)`,
-  kotlin: `(import_header (identifier) @importSource)`,
+  kotlin: `(import (qualified_identifier) @importSource)`,
   csharp: `
       (using_directive (identifier) @importSource)
       (using_directive (qualified_name) @importSource)
@@ -575,6 +583,10 @@ const IMPORT_QUERIES: IMPORTQUERIESValues = {
 
 IMPORT_QUERIES.javascript = IMPORT_QUERIES.typescript;
 
+export function getImportQueryLanguages(): readonly string[] {
+  return Object.keys(IMPORT_QUERIES);
+}
+
 export interface ImportRef {
   source: string;
   line: number;
@@ -591,10 +603,10 @@ export interface ExtractedSymbols {
   };
 }
 
-function parseImportMatch(match: any): ImportRef | null {
+function parseImportMatch(match: QueryMatch): ImportRef | null {
   for (const capture of match.captures) {
     if (capture.name !== "importSource") continue;
-    const raw = String(capture.node.text ?? "").trim();
+    const raw = capture.node.text.trim();
     const source = raw.replace(/^["'`]+|["'`]+$/g, "");
     if (!source) continue;
     return { source, line: capture.node.startPosition.row + 1 };
@@ -602,12 +614,64 @@ function parseImportMatch(match: any): ImportRef | null {
   return null;
 }
 
+interface DefinitionCapture {
+  readonly name: string;
+  readonly kind: SymbolKind;
+  readonly def: string;
+  readonly params?: string;
+}
+
+const DEFINITION_CAPTURES: readonly DefinitionCapture[] = [
+  { name: "funcName", kind: "function", def: "funcDef", params: "funcParams" },
+  { name: "arrowName", kind: "function", def: "arrowDef", params: "arrowParams" },
+  { name: "className", kind: "class", def: "classDef" },
+  { name: "methodName", kind: "method", def: "methodDef", params: "methodParams" },
+  { name: "interfaceName", kind: "interface", def: "interfaceDef" },
+  { name: "typeName", kind: "type", def: "typeDef" },
+  { name: "moduleName", kind: "class", def: "moduleDef" },
+  { name: "defName", kind: "type", def: "defDef" },
+  { name: "fieldName", kind: "property", def: "fieldDef" },
+  { name: "letName", kind: "variable", def: "letDef" },
+];
+
+const COMMENT_NODE_KIND = "comment";
+
+function isCommentNode(n: Node | undefined): boolean {
+  return !!n && n.type === COMMENT_NODE_KIND;
+}
+
+function sameStartPosition(a: Node | undefined, b: Node | undefined): boolean {
+  return (
+    a?.startPosition?.row === b?.startPosition?.row &&
+    a?.startPosition?.column === b?.startPosition?.column
+  );
+}
+
+function docCommentAnchor(declNode: Node): Node {
+  let node = declNode;
+  for (let hops = 0; hops < 4; hops++) {
+    const parent = node.parent;
+    if (!parent || parent.startPosition?.row !== node.startPosition?.row) break;
+    node = parent;
+  }
+  return node;
+}
+
+function isAsyncToken(n: Node | undefined): boolean {
+  return (
+    !!n &&
+    (n.type === "async" ||
+      n.type === "suspend" ||
+      (n.type.includes("modifier") && /^(?:async|suspend)$/.test(n.text.trim())))
+  );
+}
+
 export class TreeSitterSymbolExtractor {
-  private languageId: string;
-  private client: TreeSitterClient;
-  private defQuery: any = null;
-  private refQuery: any = null;
-  private importQuery: any = null;
+  private readonly languageId: string;
+  private readonly client: TreeSitterClient;
+  private defQuery: Query | null = null;
+  private refQuery: Query | null = null;
+  private importQuery: Query | null = null;
 
   constructor(languageId: string, client: TreeSitterClient) {
     this.languageId = languageId;
@@ -630,7 +694,7 @@ export class TreeSitterSymbolExtractor {
       if (importQuerySrc) {
         this.importQuery = this.compileQuery(Query, language, importQuerySrc, "imports");
       }
-      return Boolean(this.defQuery || this.importQuery);
+      return Boolean(this.defQuery ?? this.importQuery);
     } catch (err) {
       this.client.reportWasmAbort(err);
       logTreeSitterDiagnostic({
@@ -644,9 +708,14 @@ export class TreeSitterSymbolExtractor {
     }
   }
 
-  private compileQuery(Query: any, language: any, src: string, label: string) {
+  private compileQuery(
+    QueryCtor: WebTreeSitter["Query"],
+    language: Language,
+    src: string,
+    label: string,
+  ): Query | null {
     try {
-      return new Query(language, src);
+      return new QueryCtor(language, src);
     } catch (err) {
       if (this.client.reportWasmAbort(err)) throw err;
       logTreeSitterDiagnostic({
@@ -660,7 +729,7 @@ export class TreeSitterSymbolExtractor {
     }
   }
 
-  extract(tree: any, filePath: string, content: string): ExtractedSymbols {
+  extract(tree: Tree, filePath: string, content: string): ExtractedSymbols {
     const symbols: Symbol[] = [];
     const refs: SymbolRef[] = [];
 
@@ -700,7 +769,7 @@ export class TreeSitterSymbolExtractor {
     };
   }
 
-  private queryMatches(query: any, rootNode: any): any[] {
+  private queryMatches(query: Query, rootNode: Node): QueryMatch[] {
     try {
       return query.matches(rootNode);
     } catch (error) {
@@ -709,94 +778,16 @@ export class TreeSitterSymbolExtractor {
     }
   }
 
-  private parseDefMatch(match: any, filePath: string, content: string): Symbol | null {
-    const captures: Record<string, { text: string; node: unknown }> = {};
-
-    for (const capture of match.captures) {
-      captures[capture.name] = {
-        text: capture.node.text,
-
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        node: capture.node as any,
-      };
-    }
-
-    let name: string | undefined;
-    let kind: SymbolKind | undefined;
-    let params: string | undefined;
-    let defNode:
-      | {
-          startPosition: { row: number; column: number };
-          endPosition: { row: number; column: number };
-        }
-      | undefined;
-
-    if (captures.funcName) {
-      name = captures.funcName.text;
-      kind = "function";
-      params = captures.funcParams?.text;
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.funcDef?.node as any;
-    } else if (captures.arrowName) {
-      name = captures.arrowName.text;
-      kind = "function";
-      params = captures.arrowParams?.text;
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.arrowDef?.node as any;
-    } else if (captures.className) {
-      name = captures.className.text;
-      kind = "class";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.classDef?.node as any;
-    } else if (captures.methodName) {
-      name = captures.methodName.text;
-      kind = "method";
-      params = captures.methodParams?.text;
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.methodDef?.node as any;
-    } else if (captures.interfaceName) {
-      name = captures.interfaceName.text;
-      kind = "interface";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.interfaceDef?.node as any;
-    } else if (captures.typeName) {
-      name = captures.typeName.text;
-      kind = "type";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.typeDef?.node as any;
-    } else if (captures.moduleName) {
-      name = captures.moduleName.text;
-      kind = "class";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.moduleDef?.node as any;
-    } else if (captures.defName) {
-      name = captures.defName.text;
-      kind = "type";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.defDef?.node as any;
-    } else if (captures.fieldName) {
-      name = captures.fieldName.text;
-      kind = "property";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.fieldDef?.node as any;
-    } else if (captures.letName) {
-      name = captures.letName.text;
-      kind = "variable";
-
-      // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-      defNode = captures.letDef?.node as any;
-    }
-
-    if (!name || !kind || !defNode) return null;
+  private parseDefMatch(match: QueryMatch, filePath: string, content: string): Symbol | null {
+    const captures = new Map<string, Node>();
+    for (const capture of match.captures) captures.set(capture.name, capture.node);
+    const spec = DEFINITION_CAPTURES.find((candidate) => captures.has(candidate.name));
+    if (!spec) return null;
+    const name = captures.get(spec.name)?.text;
+    const params = spec.params ? captures.get(spec.params)?.text : undefined;
+    const defNode = captures.get(spec.def);
+    if (!name || !defNode) return null;
+    const { kind } = spec;
 
     const isExported = this.isExported(defNode, content);
     const signature = params ? this.extractSignature(params, kind) : undefined;
@@ -839,34 +830,43 @@ export class TreeSitterSymbolExtractor {
     );
   }
 
-  private static readonly COMMENT_NODE_KIND = "comment";
-
-  private extractDocCommentInfo(declNode: any): { text: string; startLine: number } | undefined {
-    const isComment = (n: any): boolean =>
-      !!n && n.type === TreeSitterSymbolExtractor.COMMENT_NODE_KIND;
-    const isDeco = (n: any) => !!n && TreeSitterSymbolExtractor.DECORATOR_NODE_KINDS.has(n.type);
-    const samePos = (a: any, b: any) =>
-      a?.startPosition?.row === b?.startPosition?.row &&
-      a?.startPosition?.column === b?.startPosition?.column;
-    const sameStartRow = (a: any, b: any) => a?.startPosition?.row === b?.startPosition?.row;
-
-    let node = declNode;
-    for (let hops = 0; hops < 4; hops++) {
-      const parent = node.parent;
-      if (!parent || !sameStartRow(parent, node)) break;
-      node = parent;
-    }
-
-    const siblings: any[] = node.parent?.children ?? [];
-    const idx = siblings.findIndex((s) => samePos(s, node));
+  private extractDocCommentInfo(declNode: Node): { text: string; startLine: number } | undefined {
+    const node = docCommentAnchor(declNode);
+    const siblings: Node[] = node.parent?.children ?? [];
+    const idx = siblings.findIndex((s) => sameStartPosition(s, node));
     if (idx <= 0) return undefined;
+    const span = TreeSitterSymbolExtractor.leadingCommentSpan(
+      siblings,
+      idx,
+      node.startPosition?.row,
+    );
+    if (!span) return undefined;
 
+    const raw = siblings
+      .slice(span.start, span.end + 1)
+      .map((n) => n.text)
+      .join("\n");
+    const text = this.summarizeDocComment(raw);
+    if (!text) return undefined;
+    const startLine = (siblings[span.start].startPosition?.row ?? 0) + 1;
+    return { text, startLine };
+  }
+
+  private static isDecoratorNode(n: Node | undefined): boolean {
+    return !!n && TreeSitterSymbolExtractor.DECORATOR_NODE_KINDS.has(n.type);
+  }
+
+  private static leadingCommentSpan(
+    siblings: Node[],
+    idx: number,
+    anchorRow: number | undefined,
+  ): { start: number; end: number } | undefined {
     let cursor = idx - 1;
-    while (cursor >= 0 && isDeco(siblings[cursor])) cursor--;
-    let boundaryRow: number | undefined = node.startPosition?.row;
+    while (cursor >= 0 && TreeSitterSymbolExtractor.isDecoratorNode(siblings[cursor])) cursor--;
+    let boundaryRow = anchorRow;
     let end = -1;
     let start = -1;
-    while (cursor >= 0 && isComment(siblings[cursor])) {
+    while (cursor >= 0 && isCommentNode(siblings[cursor])) {
       const candidate = siblings[cursor];
       const gapRows =
         boundaryRow !== undefined && isFiniteNumber(candidate.endPosition?.row)
@@ -878,16 +878,7 @@ export class TreeSitterSymbolExtractor {
       boundaryRow = candidate.startPosition?.row;
       cursor--;
     }
-    if (start < 0 || end < 0) return undefined;
-
-    const raw = siblings
-      .slice(start, end + 1)
-      .map((n) => String(n.text ?? ""))
-      .join("\n");
-    const text = this.summarizeDocComment(raw);
-    if (!text) return undefined;
-    const startLine = (siblings[start].startPosition?.row ?? 0) + 1;
-    return { text, startLine };
+    return start < 0 || end < 0 ? undefined : { start, end };
   }
 
   private static readonly DOC_MAX_CHARS = 120;
@@ -903,7 +894,7 @@ export class TreeSitterSymbolExtractor {
       .trim();
     if (!cleaned) return undefined;
 
-    const sentenceMatch = cleaned.match(/^.*?[.!?](?:\s|$)/);
+    const sentenceMatch = /^.*?[.!?](?:\s|$)/.exec(cleaned);
     let first = (sentenceMatch ? sentenceMatch[0] : cleaned).trim();
     first = first.replace(/\s+/g, " ");
     if (first.length > TreeSitterSymbolExtractor.DOC_MAX_CHARS) {
@@ -912,20 +903,10 @@ export class TreeSitterSymbolExtractor {
     return first || undefined;
   }
 
-  private isAsyncDecl(node: any): boolean {
-    const isAsyncTok = (n: any): boolean =>
-      !!n &&
-      (n.type === "async" ||
-        n.type === "suspend" ||
-        (/modifier/.test(String(n.type)) &&
-          /^(?:async|suspend)$/.test(String(n.text ?? "").trim())));
-    for (const child of node.children ?? []) {
-      if (isAsyncTok(child)) return true;
-      if (/modifiers/.test(String(child?.type))) {
-        for (const gc of child.children ?? []) {
-          if (isAsyncTok(gc)) return true;
-        }
-      }
+  private isAsyncDecl(node: Node): boolean {
+    for (const child of node.children) {
+      if (isAsyncToken(child)) return true;
+      if (child.type.includes("modifiers") && child.children.some(isAsyncToken)) return true;
     }
     return false;
   }
@@ -938,13 +919,10 @@ export class TreeSitterSymbolExtractor {
   ]);
   private static readonly MODIFIERS_CONTAINER_KINDS = new Set(["modifiers"]);
 
-  private extractDecorators(node: any): string[] {
-    const isDeco = (n: any) => !!n && TreeSitterSymbolExtractor.DECORATOR_NODE_KINDS.has(n.type);
-    const text = (n: any): string => {
-      const first =
-        String(n?.text ?? "")
-          .split(/\r?\n/, 1)[0]
-          ?.trim() ?? "";
+  private extractDecorators(node: Node): string[] {
+    const isDeco = (n: Node) => TreeSitterSymbolExtractor.DECORATOR_NODE_KINDS.has(n.type);
+    const text = (n: Node): string => {
+      const first = n.text.split(/\r?\n/, 1)[0]?.trim() ?? "";
       return first.length > 120 ? `${first.slice(0, 117)}…` : first;
     };
     const out: string[] = [];
@@ -955,42 +933,37 @@ export class TreeSitterSymbolExtractor {
       else if (sib.isNamed) out.length = 0;
     }
 
-    for (const child of node.children ?? []) {
+    for (const child of node.children) {
       if (isDeco(child)) out.push(text(child));
-      else if (TreeSitterSymbolExtractor.MODIFIERS_CONTAINER_KINDS.has(child?.type)) {
-        for (const gc of child.children ?? []) {
-          if (isDeco(gc)) out.push(text(gc));
-        }
+      else if (TreeSitterSymbolExtractor.MODIFIERS_CONTAINER_KINDS.has(child.type)) {
+        out.push(...child.children.filter(isDeco).map(text));
       }
     }
 
     return [...new Set(out.filter(Boolean))].slice(0, 8);
   }
 
-  private parseRefMatch(match: any, filePath: string): SymbolRef | null {
+  private parseRefMatch(match: QueryMatch, filePath: string): SymbolRef | null {
     let name: string | undefined;
-    let refNode: { startPosition: { row: number; column: number } } | undefined;
+    let refNode: Node | undefined;
     let referenceKind: SymbolRef["referenceKind"] = "unknown";
 
     for (const capture of match.captures) {
-      const captureName = String(capture.name);
+      const captureName = capture.name;
       if (
         captureName.endsWith("Ident") ||
         captureName.endsWith("Method") ||
         captureName.endsWith("Field")
       ) {
         name = capture.node.text;
-
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        refNode = capture.node as any;
+        refNode = capture.node;
         if (captureName.startsWith("type")) referenceKind = "type";
         else if (captureName.startsWith("call") || captureName.startsWith("new")) {
           referenceKind = "call";
         }
       }
       if (captureName.endsWith("Ref") && !refNode) {
-        // SAFETY: The tree-sitter adapter supplies this node/query representation, and the adjacent capture or node guard establishes the member used here.
-        refNode = capture.node as any;
+        refNode = capture.node;
         if (captureName.startsWith("type")) referenceKind = "type";
         else if (captureName.startsWith("call") || captureName.startsWith("new")) {
           referenceKind = "call";
@@ -1010,14 +983,14 @@ export class TreeSitterSymbolExtractor {
     };
   }
 
-  private isExported(node: any, content: string): boolean {
+  private isExported(node: Node, content: string): boolean {
     const lines = content.split("\n");
     const lineIdx = node.startPosition.row;
     const line = lines[lineIdx] || "";
     return /^\s*export\b/.test(line) || this.hasExportModifier(node, content);
   }
 
-  private hasExportModifier(node: any, _content: string): boolean {
+  private hasExportModifier(node: Node, _content: string): boolean {
     let current = node.parent;
     while (current) {
       if (current.type === "statement_block") return false;
@@ -1029,7 +1002,7 @@ export class TreeSitterSymbolExtractor {
     return false;
   }
 
-  private isFunctionLocal(node: any): boolean {
+  private isFunctionLocal(node: Node): boolean {
     let current = node.parent;
     while (current) {
       if (current.type === "statement_block") return true;
@@ -1038,10 +1011,10 @@ export class TreeSitterSymbolExtractor {
     return false;
   }
 
-  private detectVisibility(node: any, nameText: string): "private" | "protected" | undefined {
+  private detectVisibility(node: Node, nameText: string): "private" | "protected" | undefined {
     if (nameText.startsWith("#")) return "private";
-    for (const child of node?.children ?? []) {
-      if (child?.type === "accessibility_modifier") {
+    for (const child of node.children) {
+      if (child.type === "accessibility_modifier") {
         if (child.text === "private") return "private";
         if (child.text === "protected") return "protected";
         return undefined;

@@ -1,5 +1,3 @@
-import { isFunction } from "./runtime-guards.ts";
-
 export interface DebounceScheduler<T> {
   schedule(key: string, payload: T): void;
   flush(key: string): void;
@@ -39,9 +37,11 @@ export function createDebounceScheduler<T>(args: {
       flush(key);
       return;
     }
-    const timer = setTimeout(() => flush(key), debounce);
+    const timer = setTimeout(() => {
+      flush(key);
+    }, debounce);
 
-    if (isFunction(timer.unref)) timer.unref();
+    if (timer.unref instanceof Function) timer.unref();
     timers.set(key, timer);
   }
 

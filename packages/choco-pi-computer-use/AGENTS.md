@@ -17,7 +17,7 @@ Independent hard fork of `@injaneity/pi-computer-use@0.5.0` maintained in choco-
 Static checks must not run the helper installer, codesign, register an app, install into `/Applications` or `~/Applications`, or trigger Accessibility/TCC prompts.
 
 ```bash
-cd packages/choco-pi-computer-use && npx tsc --noEmit
+cd packages/choco-pi-computer-use && ../../node_modules/.bin/tsrs --noEmit
 cd <repo root> && node --test packages/choco-pi-computer-use/tests/load.test.ts
 ```
 

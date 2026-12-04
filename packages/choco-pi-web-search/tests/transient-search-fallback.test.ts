@@ -134,6 +134,25 @@ async function runTransport(
   }
 }
 
+const PRIMARY_ATTEMPTS = new Map<TransportCase, { adapterId: string; transport: string }>([
+  ["openai-responses", { adapterId: "web-access.openai", transport: "responses-api" }],
+  ["exa-api", { adapterId: "web-access.exa", transport: "exa-api" }],
+  ["exa-mcp", { adapterId: "web-access.exa", transport: "exa-mcp" }],
+  ["kagi-api", { adapterId: "web-access.kagi", transport: "kagi-api" }],
+]);
+
+type ScenarioAttempt = NonNullable<ScenarioOutput["response"]>["attempts"][number];
+
+function attemptRoute(attempt: ScenarioAttempt | undefined) {
+  return (
+    attempt && {
+      adapterId: attempt.adapterId,
+      transport: attempt.transport,
+      outcome: attempt.outcome,
+    }
+  );
+}
+
 for (const { transport, status } of transientCases) {
   test(`${transport} HTTP ${status} is transient and reaches router fallback`, async () => {
     const output = await runScenario(transport, status);
@@ -141,25 +160,19 @@ for (const { transport, status } of transientCases) {
     assert.equal(output.fetchCalls, 1);
     assert.equal(output.fallbackCalls, 1);
     assert.equal(output.response?.adapterId, "fixture.fallback");
-    const attempts = output.response?.attempts;
-    assert.equal(attempts?.length, 2);
-    assert.equal(
-      attempts?.[0]?.adapterId,
-      transport === "openai-responses"
-        ? "web-access.openai"
-        : transport.startsWith("exa")
-          ? "web-access.exa"
-          : "web-access.kagi",
-    );
-    assert.equal(
-      attempts?.[0]?.transport,
-      transport === "openai-responses" ? "responses-api" : transport,
-    );
-    assert.equal(attempts?.[0]?.outcome, "error");
-    assert.equal(attempts?.[0]?.errorKind, "transient");
-    assert.equal(attempts?.[1]?.adapterId, "fixture.fallback");
-    assert.equal(attempts?.[1]?.transport, "fixture-fallback");
-    assert.equal(attempts?.[1]?.outcome, "success");
+    const attempts = output.response?.attempts ?? [];
+    assert.equal(attempts.length, 2);
+    const [primary, fallback] = attempts;
+    assert.deepEqual(attemptRoute(primary), {
+      ...PRIMARY_ATTEMPTS.get(transport),
+      outcome: "error",
+    });
+    assert.equal(primary?.errorKind, "transient");
+    assert.deepEqual(attemptRoute(fallback), {
+      adapterId: "fixture.fallback",
+      transport: "fixture-fallback",
+      outcome: "success",
+    });
   });
 }
 

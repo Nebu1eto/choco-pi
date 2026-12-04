@@ -295,7 +295,10 @@ export function currentLinesMatchReadSnapshot(
       checked: true,
       matches: false,
       missingLines,
-      mismatchedLines: [...Array(endLine - startLine + 1)].map((_, index) => startLine + index),
+      mismatchedLines: Array.from(
+        Array(endLine - startLine + 1).keys(),
+        (index) => startLine + index,
+      ),
     };
   }
 
@@ -315,6 +318,125 @@ export function currentLinesMatchReadSnapshot(
     missingLines,
     mismatchedLines,
   };
+}
+
+type EditGateMode = "block" | "warn" | undefined;
+type LineRange = [number, number];
+type VerdictMetadata = Record<string, LspDictionaryValue>;
+
+interface CheckEditOptions {
+  skipSnapshotCheck?: boolean;
+  oldTextResolved?: boolean;
+}
+
+interface EditCheck {
+  readonly filePath: string;
+  readonly touchedLines: LineRange | undefined;
+  readonly editRanges: LineRange[] | undefined;
+  readonly options: CheckEditOptions | undefined;
+  readonly effectiveMode: EditGateMode;
+}
+
+interface StalenessWaiver {
+  ignoredOwnEditStaleness: boolean;
+  ignoredHashStaleness: boolean;
+}
+
+interface ReadFreshness {
+  verdict?: ReadGuardVerdict;
+  waiver: StalenessWaiver;
+}
+
+interface RelocationTarget {
+  from: LineRange;
+  to: LineRange;
+}
+
+const RANGE_STALE_GRACE_MS = 60_000;
+
+const VERDICT_EVENTS = {
+  allow: "edit_allowed",
+  warn: "edit_warned",
+  block: "edit_blocked",
+} satisfies Record<ReadGuardVerdict["action"], string>;
+
+function editRangesToCheck(
+  touchedLines: LineRange | undefined,
+  editRanges: LineRange[] | undefined,
+): LineRange[] | undefined {
+  if (!touchedLines) return undefined;
+  return editRanges && editRanges.length > 1 ? editRanges : [touchedLines];
+}
+
+function readRangesOf(fileReads: ReadRecord[]): Array<{ start: number; end: number }> {
+  return fileReads.map((r) => ({
+    start: r.effectiveOffset,
+    end: r.effectiveOffset + r.effectiveLimit - 1,
+  }));
+}
+
+function symbolRangesOf(
+  fileReads: ReadRecord[],
+): Array<{ name: string; start: number; end: number }> {
+  return fileReads.flatMap((r) =>
+    r.enclosingSymbol
+      ? [
+          {
+            name: r.enclosingSymbol.name,
+            start: r.enclosingSymbol.startLine,
+            end: r.enclosingSymbol.endLine,
+          },
+        ]
+      : [],
+  );
+}
+
+function rereadCommand(filePath: string, [editStart, editEnd]: LineRange): string {
+  return `\`read path="${filePath}" offset=${Math.max(1, editStart - 5)} limit=${Math.min(30, editEnd - editStart + 10)}\``;
+}
+
+function readFileLines(filePath: string): string[] | undefined {
+  try {
+    return splitLines(fs.readFileSync(filePath, "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function hashSequence(
+  hashes: Record<number, string> | undefined,
+  startLine: number,
+  endLine: number,
+): string[] | undefined {
+  if (!hashes) return undefined;
+  const sequence: string[] = [];
+  for (let lineNo = startLine; lineNo <= endLine; lineNo += 1) {
+    const hash = hashes[lineNo];
+    if (hash === undefined) return undefined;
+    sequence.push(hash);
+  }
+  return sequence;
+}
+
+function latestReadHashSequence(
+  reads: ReadRecord[],
+  startLine: number,
+  endLine: number,
+): string[] | undefined {
+  for (let i = reads.length - 1; i >= 0; i -= 1) {
+    const sequence = hashSequence(reads[i].lineHashes, startLine, endLine);
+    if (sequence) return sequence;
+  }
+  return undefined;
+}
+
+function sequenceStarts(currentHashes: string[], wanted: string[]): number[] {
+  const lastStart = currentHashes.length - wanted.length;
+  const starts: number[] = [];
+  for (let i = 0; i <= lastStart; i += 1) {
+    if (wanted.every((hash, j) => currentHashes[i + j] === hash)) starts.push(i + 1);
+  }
+  return starts;
 }
 
 export class ReadGuard {
@@ -470,208 +592,238 @@ export class ReadGuard {
 
   checkEdit(
     filePath: string,
-    touchedLines?: [number, number],
-    editRanges?: [number, number][],
-    options?: { skipSnapshotCheck?: boolean; oldTextResolved?: boolean },
+    touchedLines?: LineRange,
+    editRanges?: LineRange[],
+    options?: CheckEditOptions,
   ): ReadGuardVerdict {
     filePath = this.key(filePath);
     if (this.reads.has(filePath) || this.edits.has(filePath)) this.touchFile(filePath);
 
     if (this.exemptions.has(filePath)) {
       this.exemptions.delete(filePath);
-      const verdict = this.allow();
-      this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-        reasonKind: "manual_exemption",
-      });
-      return verdict;
+      return this.allowEdit(filePath, touchedLines, { reasonKind: "manual_exemption" });
     }
-
     const exemptionMode = this.getExemptionMode(filePath);
     if (exemptionMode === "allow") {
-      const verdict = this.allow();
-      this.recordVerdict(filePath, "edit", touchedLines, verdict, {
+      return this.allowEdit(filePath, touchedLines, {
         reasonKind: "pattern_exemption",
         exemptionMode,
       });
-      return verdict;
     }
 
-    const effectiveMode: "block" | "warn" | undefined =
-      exemptionMode === "warn" ? "warn" : undefined;
-
+    const check: EditCheck = {
+      filePath,
+      touchedLines,
+      editRanges,
+      options,
+      effectiveMode: exemptionMode === "warn" ? "warn" : undefined,
+    };
     const fileReads = this.reads.get(filePath);
-    if (!fileReads || fileReads.length === 0) {
-      if (this.wasWrittenThisSession(filePath)) {
-        this.injectCreationRead(filePath, 0, 0);
-        const verdict = this.allow();
-        this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-          reasonKind: "session_authored",
-        });
-        return verdict;
-      }
-      const verdict = this.blockOrWarn(
-        "zero-read",
-        `🔄 RETRYABLE — Edit without read\n\nYou are trying to edit \`${filePath}\` but have not read it in this conversation.\n\nRead the file first, then retry the edit: \`read path="${filePath}"\``,
-        undefined,
-        effectiveMode,
-      );
-      this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-        reasonKind: "zero_read",
-      });
-      return verdict;
+    if (!fileReads || fileReads.length === 0) return this.checkUnreadEdit(check);
+    const freshness = this.checkReadFreshness(check, fileReads);
+    if (freshness.verdict) return freshness.verdict;
+    if (!touchedLines) {
+      return this.allowEdit(filePath, touchedLines, { reasonKind: "no_line_info" });
     }
+    return this.checkEditRanges(check, fileReads, touchedLines, freshness.waiver);
+  }
 
+  private allowEdit(
+    filePath: string,
+    touchedLines: LineRange | undefined,
+    metadata: VerdictMetadata,
+  ): ReadGuardVerdict {
+    const verdict = this.allow();
+    this.recordVerdict(filePath, "edit", touchedLines, verdict, metadata);
+    return verdict;
+  }
+
+  private settleEdit(
+    check: EditCheck,
+    verdict: ReadGuardVerdict,
+    metadata: VerdictMetadata,
+  ): ReadGuardVerdict {
+    this.recordVerdict(check.filePath, "edit", check.touchedLines, verdict, metadata);
+    return verdict;
+  }
+
+  private checkUnreadEdit(check: EditCheck): ReadGuardVerdict {
+    const { filePath } = check;
+    if (this.wasWrittenThisSession(filePath)) {
+      this.injectCreationRead(filePath, 0, 0);
+      return this.allowEdit(filePath, check.touchedLines, { reasonKind: "session_authored" });
+    }
+    const verdict = this.blockOrWarn(
+      "zero-read",
+      `🔄 RETRYABLE — Edit without read\n\nYou are trying to edit \`${filePath}\` but have not read it in this conversation.\n\nRead the file first, then retry the edit: \`read path="${filePath}"\``,
+      undefined,
+      check.effectiveMode,
+    );
+    return this.settleEdit(check, verdict, { reasonKind: "zero_read" });
+  }
+
+  private checkContentBinding(
+    check: EditCheck,
+    fileReads: ReadRecord[],
+  ): ReadGuardVerdict | undefined {
+    const { filePath } = check;
     const lastBoundRead = [...fileReads]
       .reverse()
       .find((read) => read.contentBinding !== undefined);
+    if (!lastBoundRead?.contentBinding) return undefined;
+    if (currentContentMatchesBinding(filePath, lastBoundRead.contentBinding)) return undefined;
+    const verdict = this.blockOrWarn(
+      "file-modified",
+      `🔄 RETRYABLE — File modified since read\n\nYou last read \`${filePath}\` at ${new Date(lastBoundRead.timestamp).toISOString()}.\nThe file content no longer matches the bridge-recorded read.\n\nYour mental model is out of sync with the actual file content.\nTo proceed:\n  1. Re-read the file: \`read path="${filePath}"\``,
+      undefined,
+      check.effectiveMode,
+    );
+    return this.settleEdit(check, verdict, {
+      reasonKind: "file_modified",
+      lastReadTimestamp: lastBoundRead.timestamp,
+      contentBindingMismatch: true,
+    });
+  }
+
+  private checkReadFreshness(check: EditCheck, fileReads: ReadRecord[]): ReadFreshness {
+    const { filePath } = check;
+    const waiver: StalenessWaiver = { ignoredOwnEditStaleness: false, ignoredHashStaleness: false };
+    const bindingVerdict = this.checkContentBinding(check, fileReads);
+    if (bindingVerdict) return { verdict: bindingVerdict, waiver };
+    if (!this.fileTime.hasChanged(filePath)) return { waiver };
+
+    const lastRead = fileReads[fileReads.length - 1];
+    if (this.canTreatStalenessAsOwnPriorEdit(filePath, lastRead.timestamp)) {
+      waiver.ignoredOwnEditStaleness = true;
+      return { waiver };
+    }
     if (
-      lastBoundRead?.contentBinding &&
-      !currentContentMatchesBinding(filePath, lastBoundRead.contentBinding)
+      this.canIgnoreStalenessByHashes(filePath, fileReads, check.touchedLines, check.editRanges)
     ) {
-      const verdict = this.blockOrWarn(
-        "file-modified",
-        `🔄 RETRYABLE — File modified since read\n\nYou last read \`${filePath}\` at ${new Date(lastBoundRead.timestamp).toISOString()}.\nThe file content no longer matches the bridge-recorded read.\n\nYour mental model is out of sync with the actual file content.\nTo proceed:\n  1. Re-read the file: \`read path="${filePath}"\``,
-        undefined,
-        effectiveMode,
-      );
-      this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-        reasonKind: "file_modified",
-        lastReadTimestamp: lastBoundRead.timestamp,
-        contentBindingMismatch: true,
-      });
-      return verdict;
+      waiver.ignoredHashStaleness = true;
+      return { waiver };
     }
+    const verdict = this.blockOrWarn(
+      "file-modified",
+      `🔄 RETRYABLE — File modified since read\n\nYou last read \`${filePath}\` at ${new Date(lastRead.timestamp).toISOString()}.\nThe file has been modified on disk since then (auto-format, external tool, or previous edit).\n\nYour mental model is out of sync with the actual file content.\nTo proceed:\n  1. Re-read the file: \`read path="${filePath}"\``,
+      undefined,
+      check.effectiveMode,
+    );
+    this.settleEdit(check, verdict, {
+      reasonKind: "file_modified",
+      lastReadTimestamp: lastRead.timestamp,
+    });
+    return { verdict, waiver };
+  }
 
-    let ignoredOwnEditStaleness = false;
-    let ignoredHashStaleness = false;
-    if (this.fileTime.hasChanged(filePath)) {
-      const lastRead = fileReads[fileReads.length - 1];
-      if (this.canTreatStalenessAsOwnPriorEdit(filePath, lastRead.timestamp)) {
-        ignoredOwnEditStaleness = true;
-      } else if (this.canIgnoreStalenessByHashes(filePath, fileReads, touchedLines, editRanges)) {
-        ignoredHashStaleness = true;
-      } else {
-        const verdict = this.blockOrWarn(
-          "file-modified",
-          `🔄 RETRYABLE — File modified since read\n\nYou last read \`${filePath}\` at ${new Date(lastRead.timestamp).toISOString()}.\nThe file has been modified on disk since then (auto-format, external tool, or previous edit).\n\nYour mental model is out of sync with the actual file content.\nTo proceed:\n  1. Re-read the file: \`read path="${filePath}"\``,
-          undefined,
-          effectiveMode,
-        );
-        this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-          reasonKind: "file_modified",
-          lastReadTimestamp: lastRead.timestamp,
-        });
-        return verdict;
-      }
-    }
-
-    if (!touchedLines) {
-      const verdict = this.allow();
-      this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-        reasonKind: "no_line_info",
-      });
-      return verdict;
-    }
-
-    const rangesToCheck: [number, number][] =
-      editRanges && editRanges.length > 1 ? editRanges : [touchedLines];
-
+  private checkEditRanges(
+    check: EditCheck,
+    fileReads: ReadRecord[],
+    touchedLines: LineRange,
+    waiver: StalenessWaiver,
+  ): ReadGuardVerdict {
+    const rangesToCheck = editRangesToCheck(touchedLines, check.editRanges) ?? [touchedLines];
     let viaSymbol = false;
     for (const range of rangesToCheck) {
-      const snapshotValidation = this.validateRangeSnapshot(filePath, range);
-      const coverage = this.checkCoverage(filePath, range);
-      if (!coverage.covered) {
-        const lastRead = fileReads[fileReads.length - 1];
-        const [editStart, editEnd] = range;
-        const lastReadEnd = lastRead.effectiveOffset + lastRead.effectiveLimit - 1;
-        const outOfRangeMode = options?.oldTextResolved ? "warn" : effectiveMode;
-        const verdict = this.blockOrWarn(
-          "out-of-range",
-          `🔄 RETRYABLE — Edit outside read range\n\nYou read \`${filePath}\` lines ${lastRead.effectiveOffset}-${lastReadEnd}${lastRead.enclosingSymbol ? ` (${lastRead.enclosingSymbol.kind} \`${lastRead.enclosingSymbol.name}\`)` : ""}, but your edit touches lines ${editStart}-${editEnd}.\n\nRead the relevant section first, then retry the edit:\n  \`read path="${filePath}" offset=${Math.max(1, editStart - 5)} limit=${Math.min(30, editEnd - editStart + 10)}\``,
-          {
-            editRange: range,
-            readRanges: fileReads.map((r) => ({
-              start: r.effectiveOffset,
-              end: r.effectiveOffset + r.effectiveLimit - 1,
-            })),
-            symbolRanges: fileReads
-              .filter((r) => r.enclosingSymbol)
-              .map((r) => ({
-                name: r.enclosingSymbol!.name,
-                start: r.enclosingSymbol!.startLine,
-                end: r.enclosingSymbol!.endLine,
-              })),
-          },
-          outOfRangeMode,
-        );
-        this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-          reasonKind: "out_of_range",
-          oldTextResolved: options?.oldTextResolved ?? false,
+      const snapshotValidation = this.validateRangeSnapshot(check.filePath, range);
+      const coverage = this.checkCoverage(check.filePath, range);
+      if (!coverage.covered) return this.refuseOutOfRange(check, fileReads, range);
+      if (snapshotValidation.shouldBlock && !check.options?.skipSnapshotCheck) {
+        return this.refuseStaleRange(check, fileReads, range, {
+          snapshotValidation,
+          waiver,
+          rangeCount: rangesToCheck.length,
         });
-        return verdict;
-      }
-      if (snapshotValidation.shouldBlock && !options?.skipSnapshotCheck) {
-        const [editStart, editEnd] = range;
-        const RANGE_STALE_GRACE_MS = 60_000;
-        const lastRead = fileReads[fileReads.length - 1];
-        const graceActive =
-          ignoredOwnEditStaleness && Date.now() - lastRead.timestamp < RANGE_STALE_GRACE_MS;
-        const relocation = this.findRelocation(filePath, fileReads, range);
-        const relocationNote = relocation
-          ? `\n\n📍 The content you read at lines ${relocation.from[0]}-${relocation.from[1]} now appears unchanged at lines ${relocation.to[0]}-${relocation.to[1]} — it shifted position. Re-target your edit to lines ${relocation.to[0]}-${relocation.to[1]}.`
-          : "";
-        const verdict = this.blockOrWarn(
-          "range-stale",
-          `🔄 RETRYABLE — Edit range changed since read\n\nYou are editing \`${filePath}\` lines ${editStart}-${editEnd}, but those lines no longer match the content you read earlier.${relocationNote}\n\nRe-read the relevant section, then retry the edit using the current line range/content:\n  \`read path="${filePath}" offset=${Math.max(1, editStart - 5)} limit=${Math.min(30, editEnd - editStart + 10)}\``,
-          assignOptionalProperties(
-            {
-              editRange: range,
-              readRanges: fileReads.map((r) => ({
-                start: r.effectiveOffset,
-                end: r.effectiveOffset + r.effectiveLimit - 1,
-              })),
-              symbolRanges: fileReads
-                .filter((r) => r.enclosingSymbol)
-                .map((r) => ({
-                  name: r.enclosingSymbol!.name,
-                  start: r.enclosingSymbol!.startLine,
-                  end: r.enclosingSymbol!.endLine,
-                })),
-              snapshot: {
-                status: snapshotValidation.status,
-                mismatchedLines: snapshotValidation.mismatchedLines,
-                missingLines: snapshotValidation.missingLines,
-              },
-            },
-            relocation,
-            () => ({ relocation }),
-          ),
-          graceActive ? "warn" : effectiveMode,
-        );
-        if (relocation && rangesToCheck.length === 1) {
-          verdict.relocation = relocation;
-        }
-        this.recordVerdict(filePath, "edit", touchedLines, verdict, {
-          reasonKind: "range_stale",
-          range,
-          mismatchedLines: snapshotValidation.mismatchedLines.slice(0, 20),
-          graceActive,
-          relocatedTo: relocation?.to ?? null,
-          relocationAutoApplyOffered: !!verdict.relocation,
-        });
-        return verdict;
       }
       if (coverage.viaSymbol) viaSymbol = true;
     }
-
-    const verdict = this.allow();
-    this.recordVerdict(filePath, "edit", touchedLines, verdict, {
+    return this.allowEdit(check.filePath, touchedLines, {
       reasonKind: viaSymbol ? "symbol_coverage" : "range_coverage",
       viaSymbol,
-      ignoredOwnEditStaleness,
-      ignoredHashStaleness,
+      ignoredOwnEditStaleness: waiver.ignoredOwnEditStaleness,
+      ignoredHashStaleness: waiver.ignoredHashStaleness,
     });
-    return verdict;
+  }
+
+  private refuseOutOfRange(
+    check: EditCheck,
+    fileReads: ReadRecord[],
+    range: LineRange,
+  ): ReadGuardVerdict {
+    const { filePath } = check;
+    const lastRead = fileReads[fileReads.length - 1];
+    const [editStart, editEnd] = range;
+    const lastReadEnd = lastRead.effectiveOffset + lastRead.effectiveLimit - 1;
+    const symbolNote = lastRead.enclosingSymbol
+      ? ` (${lastRead.enclosingSymbol.kind} \`${lastRead.enclosingSymbol.name}\`)`
+      : "";
+    const oldTextResolved = check.options?.oldTextResolved;
+    const verdict = this.blockOrWarn(
+      "out-of-range",
+      `🔄 RETRYABLE — Edit outside read range\n\nYou read \`${filePath}\` lines ${lastRead.effectiveOffset}-${lastReadEnd}${symbolNote}, but your edit touches lines ${editStart}-${editEnd}.\n\nRead the relevant section first, then retry the edit:\n  ${rereadCommand(filePath, range)}`,
+      {
+        editRange: range,
+        readRanges: readRangesOf(fileReads),
+        symbolRanges: symbolRangesOf(fileReads),
+      },
+      oldTextResolved ? "warn" : check.effectiveMode,
+    );
+    return this.settleEdit(check, verdict, {
+      reasonKind: "out_of_range",
+      oldTextResolved: oldTextResolved ?? false,
+    });
+  }
+
+  private refuseStaleRange(
+    check: EditCheck,
+    fileReads: ReadRecord[],
+    range: LineRange,
+    staleness: {
+      snapshotValidation: ValidateRangeSnapshotResultContract;
+      waiver: StalenessWaiver;
+      rangeCount: number;
+    },
+  ): ReadGuardVerdict {
+    const { filePath } = check;
+    const { snapshotValidation } = staleness;
+    const [editStart, editEnd] = range;
+    const lastRead = fileReads[fileReads.length - 1];
+    const graceActive =
+      staleness.waiver.ignoredOwnEditStaleness &&
+      Date.now() - lastRead.timestamp < RANGE_STALE_GRACE_MS;
+    const relocation = this.findRelocation(filePath, fileReads, range);
+    const relocationNote = relocation
+      ? `\n\n📍 The content you read at lines ${relocation.from[0]}-${relocation.from[1]} now appears unchanged at lines ${relocation.to[0]}-${relocation.to[1]} — it shifted position. Re-target your edit to lines ${relocation.to[0]}-${relocation.to[1]}.`
+      : "";
+    const details = assignOptionalProperties(
+      {
+        editRange: range,
+        readRanges: readRangesOf(fileReads),
+        symbolRanges: symbolRangesOf(fileReads),
+        snapshot: {
+          status: snapshotValidation.status,
+          mismatchedLines: snapshotValidation.mismatchedLines,
+          missingLines: snapshotValidation.missingLines,
+        },
+      },
+      relocation,
+      () => ({ relocation }),
+    );
+    const verdict = this.blockOrWarn(
+      "range-stale",
+      `🔄 RETRYABLE — Edit range changed since read\n\nYou are editing \`${filePath}\` lines ${editStart}-${editEnd}, but those lines no longer match the content you read earlier.${relocationNote}\n\nRe-read the relevant section, then retry the edit using the current line range/content:\n  ${rereadCommand(filePath, range)}`,
+      details,
+      graceActive ? "warn" : check.effectiveMode,
+    );
+    if (relocation && staleness.rangeCount === 1) verdict.relocation = relocation;
+    return this.settleEdit(check, verdict, {
+      reasonKind: "range_stale",
+      range,
+      mismatchedLines: snapshotValidation.mismatchedLines.slice(0, 20),
+      graceActive,
+      relocatedTo: relocation?.to ?? null,
+      relocationAutoApplyOffered: !!verdict.relocation,
+    });
   }
 
   isNewFile(filePath: string): boolean {
@@ -868,12 +1020,7 @@ export class ReadGuard {
       return false;
     }
 
-    const rangesToCheck: [number, number][] | undefined = touchedLines
-      ? editRanges && editRanges.length > 1
-        ? editRanges
-        : [touchedLines]
-      : undefined;
-
+    const rangesToCheck = editRangesToCheck(touchedLines, editRanges);
     if (!rangesToCheck) {
       const lastRead = reads.at(-1);
       return !!lastRead && this.readHashesStillMatch(lastRead, lines);
@@ -996,72 +1143,41 @@ export class ReadGuard {
   private findRelocation(
     filePath: string,
     reads: ReadRecord[],
-    [startLine, endLine]: [number, number],
-  ): { from: [number, number]; to: [number, number] } | undefined {
+    [startLine, endLine]: LineRange,
+  ): RelocationTarget | undefined {
     const span = endLine - startLine + 1;
     if (span < 2) return undefined;
-
-    let wanted: string[] | undefined;
-    for (let i = reads.length - 1; i >= 0; i -= 1) {
-      const hashes = reads[i].lineHashes;
-      if (!hashes) continue;
-      const seq: string[] = [];
-      let complete = true;
-      for (let lineNo = startLine; lineNo <= endLine; lineNo += 1) {
-        const h = hashes[lineNo];
-        if (h === undefined) {
-          complete = false;
-          break;
-        }
-        seq.push(h);
-      }
-      if (complete) {
-        wanted = seq;
-        break;
-      }
-    }
+    const wanted = latestReadHashSequence(reads, startLine, endLine);
     if (!wanted) return undefined;
-
-    let lines: string[];
-    try {
-      lines = splitLines(fs.readFileSync(filePath, "utf-8"));
-    } catch {
-      return undefined;
-    }
+    const lines = readFileLines(filePath);
+    if (!lines) return undefined;
     const currentHashes = lines.map((line) => lineContentHash(line));
-    const lastStart = currentHashes.length - span;
-
-    const matchStarts: number[] = [];
-    for (let i = 0; i <= lastStart; i += 1) {
-      let ok = true;
-      for (let j = 0; j < span; j += 1) {
-        if (currentHashes[i + j] !== wanted[j]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) matchStarts.push(i + 1);
-    }
-
-    let newStart: number | undefined;
-    if (matchStarts.length === 1) {
-      newStart = matchStarts[0];
-    } else if (matchStarts.length > 1) {
-      const appliedEdits = (this.edits.get(filePath) ?? []).filter(
-        (record) => record.verdict !== "blocked",
-      ).length;
-      const window = Math.min(
-        RELOCATION_WINDOW_MAX,
-        Math.max(RELOCATION_WINDOW_MIN, appliedEdits * RELOCATION_WINDOW_PER_EDIT),
-      );
-      const lo = startLine - window;
-      const hi = endLine + window;
-      const local = matchStarts.filter((start) => start >= lo && start <= hi);
-      if (local.length === 1) newStart = local[0];
-    }
-
+    const newStart = this.pickRelocationStart(filePath, sequenceStarts(currentHashes, wanted), [
+      startLine,
+      endLine,
+    ]);
     if (newStart === undefined || newStart === startLine) return undefined;
     return { from: [startLine, endLine], to: [newStart, newStart + span - 1] };
+  }
+
+  private pickRelocationStart(
+    filePath: string,
+    matchStarts: number[],
+    [startLine, endLine]: LineRange,
+  ): number | undefined {
+    if (matchStarts.length === 1) return matchStarts[0];
+    if (matchStarts.length === 0) return undefined;
+    const appliedEdits = (this.edits.get(filePath) ?? []).filter(
+      (record) => record.verdict !== "blocked",
+    ).length;
+    const window = Math.min(
+      RELOCATION_WINDOW_MAX,
+      Math.max(RELOCATION_WINDOW_MIN, appliedEdits * RELOCATION_WINDOW_PER_EDIT),
+    );
+    const local = matchStarts.filter(
+      (start) => start >= startLine - window && start <= endLine + window,
+    );
+    return local.length === 1 ? local[0] : undefined;
   }
 
   private readHashesStillMatch(read: ReadRecord, lines: string[]): boolean {
@@ -1203,12 +1319,7 @@ export class ReadGuard {
     this.recordEdit(filePath, tool, normalizedTouchedLines, verdict);
     const reads = this.reads.get(filePath) ?? [];
     logReadGuardEvent({
-      event:
-        verdict.action === "allow"
-          ? "edit_allowed"
-          : verdict.action === "warn"
-            ? "edit_warned"
-            : "edit_blocked",
+      event: VERDICT_EVENTS[verdict.action],
       sessionId: this.sessionId,
       filePath,
       metadata: {
@@ -1234,14 +1345,9 @@ export class ReadGuard {
 }
 
 function mapVerdictAction(action: ReadGuardVerdict["action"]): EditRecord["verdict"] {
-  switch (action) {
-    case "allow":
-      return "allowed";
-    case "block":
-      return "blocked";
-    case "warn":
-      return "warned";
-  }
+  if (action === "allow") return "allowed";
+  if (action === "block") return "blocked";
+  return "warned";
 }
 
 export function createReadGuard(sessionId: string, config?: Partial<ReadGuardConfig>): ReadGuard {

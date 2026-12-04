@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 
+import { compile, lit, num, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
+
 import {
   fetchCdpJson,
   parseCdpTargets,
@@ -55,7 +57,8 @@ export interface ElectronLaunchFailureDiagnostics {
   userDataDir?: string;
 }
 
-export type ElectronLaunchCleanupState = "active" | "cleaned" | "dead" | "failed" | "partial";
+const ElectronLaunchCleanupStateSchema = oneOf(["active", "cleaned", "dead", "failed", "partial"]);
+export type ElectronLaunchCleanupState = Static<typeof ElectronLaunchCleanupStateSchema>;
 export type ElectronLaunchFailureReason =
   | "aborted"
   | "non-electron-target"
@@ -65,28 +68,34 @@ export type ElectronLaunchFailureReason =
   | "spawn-error"
   | "timeout";
 
-export interface ElectronLaunchRecord {
-  appName: string;
-  appPath?: string;
-  bundleId?: string;
-  cleanupState: ElectronLaunchCleanupState;
-  createdAtMs: number;
-  desktopId?: string;
-  executablePath: string;
-  launchId: string;
-  launchedByWrapper: true;
-  namespace?: string;
-  packageSource?: string;
-  pid?: number;
-  platform?: string;
-  port: number;
-  processGroupId?: number;
-  sessionName?: string;
-  targetType?: "any" | "page" | "webview";
-  userDataDir: string;
-  version: typeof ELECTRON_LAUNCH_RECORD_VERSION;
-  webSocketDebuggerUrl?: string;
-}
+const ElectronLaunchRecordSchema = obj(
+  {
+    appName: str(),
+    appPath: opt(str()),
+    bundleId: opt(str()),
+    cleanupState: ElectronLaunchCleanupStateSchema,
+    createdAtMs: num(),
+    desktopId: opt(str()),
+    executablePath: str(),
+    launchId: str(),
+    launchedByWrapper: lit(true),
+    namespace: opt(str()),
+    packageSource: opt(str()),
+    pid: opt(num()),
+    platform: opt(str()),
+    port: num(),
+    processGroupId: opt(num()),
+    sessionName: opt(str()),
+    targetType: opt(oneOf(["any", "page", "webview"])),
+    userDataDir: str(),
+    version: lit(ELECTRON_LAUNCH_RECORD_VERSION),
+    webSocketDebuggerUrl: opt(str()),
+  },
+  { open: true },
+);
+export type ElectronLaunchRecord = Static<typeof ElectronLaunchRecordSchema>;
+
+export const isElectronLaunchRecord = compile(ElectronLaunchRecordSchema).check;
 
 export interface ElectronPolicyBlock {
   entry?: string;
@@ -294,13 +303,18 @@ async function pollDevToolsActivePort(options: {
   return { devToolsActivePort, failure: "timeout" };
 }
 
+interface ElectronCdpMetadata {
+  targets: ElectronCdpTarget[];
+  version: ElectronCdpVersion;
+}
+
 async function pollCdpMetadata(
   port: number,
   deadlineMs: number,
   signal?: AbortSignal,
 ): Promise<{
   aborted: boolean;
-  metadata?: { targets: ElectronCdpTarget[]; version: ElectronCdpVersion };
+  metadata?: ElectronCdpMetadata;
 }> {
   while (Date.now() <= deadlineMs) {
     if (signal?.aborted) return { aborted: true };
@@ -418,10 +432,14 @@ function launchFailureMessage(
       return `Electron launch failed while starting ${label}${detail ? `: ${detail}` : "."}`;
     case "timeout":
       return `Electron launch timed out waiting for DevToolsActivePort for ${label}.`;
+    default: {
+      const unhandledReason: never = reason;
+      return unhandledReason;
+    }
   }
 }
 
-export async function launchElectronApp(options: {
+interface ElectronLaunchOptions {
   allow?: string[];
   appArgs?: string[];
   deny?: string[];
@@ -432,192 +450,252 @@ export async function launchElectronApp(options: {
   targetType?: "any" | "page" | "webview";
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<ElectronLaunchResult> {
-  const appArgs = options.appArgs ?? [];
-  if (options.signal?.aborted)
-    return {
-      ok: false,
-      failure: { appArgs, error: launchFailureMessage("aborted", undefined), reason: "aborted" },
-    };
-  const target = await resolveElectronLaunchTarget(options);
-  if (options.signal?.aborted)
-    return {
-      ok: false,
-      failure: {
-        appArgs,
-        error: launchFailureMessage("aborted", target),
-        reason: "aborted",
-        target,
-      },
-    };
-  if (!target) {
-    return {
-      ok: false,
-      failure: {
-        appArgs,
-        error: launchFailureMessage("non-electron-target", undefined),
-        reason: "non-electron-target",
-      },
-    };
-  }
+}
 
-  const policy = evaluateElectronLaunchPolicy({ allow: options.allow, deny: options.deny, target });
-  if (policy) {
-    return {
-      ok: false,
-      failure: {
-        appArgs,
-        error: launchFailureMessage("policy-blocked", target, policy.message),
-        policy,
-        reason: "policy-blocked",
-        target,
-      },
-    };
-  }
+interface LaunchedElectronProcess {
+  child: ChildProcess;
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
+  spawnError: Error | undefined;
+}
 
-  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
-  const startedAtMs = Date.now();
-  const deadlineMs = startedAtMs + timeoutMs;
-  const userDataDir = await createSecureTempDirectory(ELECTRON_PROFILE_DIR_PREFIX);
-  if (options.signal?.aborted) {
-    let cleanupError: string | undefined;
-    try {
-      await rm(userDataDir, { force: true, recursive: true });
-    } catch (error) {
-      cleanupError = error instanceof Error ? error.message : String(error);
-    }
-    return {
-      ok: false,
-      failure: {
-        appArgs,
-        cleanupError,
-        error: launchFailureMessage("aborted", target),
-        reason: "aborted",
-        target,
-        userDataDir,
-      },
-    };
-  }
+interface ElectronLaunchAttempt {
+  appArgs: string[];
+  launched: LaunchedElectronProcess;
+  startedAtMs: number;
+  target: ElectronAppDiscovery;
+  timeoutMs: number;
+  userDataDir: string;
+}
+
+interface FailureDiagnosticOptions {
+  cdpVersionReached?: boolean;
+  devToolsActivePort?: ElectronDevToolsActivePortRead;
+  port?: number;
+}
+
+function launchFailure(failure: ElectronLaunchFailure): ElectronLaunchResult {
+  return { ok: false, failure };
+}
+
+async function abortAfterProfileCreated(
+  appArgs: string[],
+  target: ElectronAppDiscovery,
+  userDataDir: string,
+): Promise<ElectronLaunchResult> {
   let cleanupError: string | undefined;
-  let spawnError: Error | undefined;
-  let exitCode: number | null = null;
-  let exitSignal: NodeJS.Signals | null = null;
+  try {
+    await rm(userDataDir, { force: true, recursive: true });
+  } catch (error) {
+    cleanupError = error instanceof Error ? error.message : String(error);
+  }
+  return launchFailure({
+    appArgs,
+    cleanupError,
+    error: launchFailureMessage("aborted", target),
+    reason: "aborted",
+    target,
+    userDataDir,
+  });
+}
+
+function spawnElectronProcess(
+  target: ElectronAppDiscovery,
+  userDataDir: string,
+  appArgs: string[],
+): LaunchedElectronProcess {
   const args = buildLaunchArgs(userDataDir, appArgs);
   const child = spawn(target.executablePath, args, {
     cwd: dirname(target.executablePath),
     detached: process.platform !== "win32",
     stdio: "ignore",
   });
+  const launched: LaunchedElectronProcess = {
+    child,
+    exitCode: null,
+    exitSignal: null,
+    spawnError: undefined,
+  };
   child.once("error", (error) => {
-    spawnError = error;
+    launched.spawnError = error;
   });
   child.once("exit", (code, signal) => {
-    exitCode = code;
-    exitSignal = signal;
+    launched.exitCode = code;
+    launched.exitSignal = signal;
   });
   child.unref();
+  return launched;
+}
 
-  const buildFailureDiagnostics = (
-    options: {
-      cdpVersionReached?: boolean;
-      devToolsActivePort?: ElectronDevToolsActivePortRead;
-      port?: number;
-    } = {},
-  ): ElectronLaunchFailureDiagnostics => ({
+function buildFailureDiagnostics(
+  attempt: ElectronLaunchAttempt,
+  options: FailureDiagnosticOptions = {},
+): ElectronLaunchFailureDiagnostics {
+  const { launched } = attempt;
+  return {
     cdpVersionReached: options.cdpVersionReached,
     devToolsActivePort: options.devToolsActivePort,
-    elapsedMs: Math.max(0, Date.now() - startedAtMs),
-    exitCode,
-    exitSignal,
+    elapsedMs: Math.max(0, Date.now() - attempt.startedAtMs),
+    exitCode: launched.exitCode,
+    exitSignal: launched.exitSignal,
     outputCaptured: false,
-    pid: child.pid,
-    pidAlive: isLaunchChildPidAlive(child),
+    pid: launched.child.pid,
+    pidAlive: isLaunchChildPidAlive(launched.child),
     port: options.port ?? options.devToolsActivePort?.port,
-    timeoutMs,
-    userDataDir,
-  });
-
-  const fail = async (
-    reason: ElectronLaunchFailureReason,
-    detail?: string,
-    diagnosticOptions?: Parameters<typeof buildFailureDiagnostics>[0],
-  ): Promise<ElectronLaunchResult> => {
-    const diagnostics = buildFailureDiagnostics(diagnosticOptions);
-    const processCleanupError = await terminateLaunchChild(child);
-    try {
-      await rm(userDataDir, { force: true, recursive: true });
-    } catch (error) {
-      cleanupError = error instanceof Error ? error.message : String(error);
-    }
-    cleanupError =
-      [processCleanupError, cleanupError]
-        .filter((value): value is string => value !== undefined)
-        .join("; ") || undefined;
-    return {
-      ok: false,
-      failure: {
-        appArgs,
-        cleanupError,
-        diagnostics,
-        error: launchFailureMessage(reason, target, detail),
-        reason,
-        target,
-        userDataDir,
-      },
-    };
+    timeoutMs: attempt.timeoutMs,
+    userDataDir: attempt.userDataDir,
   };
+}
 
-  const portResult = await pollDevToolsActivePort({
-    deadlineMs,
-    getChildExit: () => ({ code: exitCode, signal: exitSignal }),
-    getSpawnError: () => spawnError,
-    signal: options.signal,
-    userDataDir,
+async function failLaunchAttempt(
+  attempt: ElectronLaunchAttempt,
+  reason: ElectronLaunchFailureReason,
+  detail?: string,
+  diagnosticOptions?: FailureDiagnosticOptions,
+): Promise<ElectronLaunchResult> {
+  const diagnostics = buildFailureDiagnostics(attempt, diagnosticOptions);
+  const processCleanupError = await terminateLaunchChild(attempt.launched.child);
+  let profileCleanupError: string | undefined;
+  try {
+    await rm(attempt.userDataDir, { force: true, recursive: true });
+  } catch (error) {
+    profileCleanupError = error instanceof Error ? error.message : String(error);
+  }
+  const cleanupError =
+    [processCleanupError, profileCleanupError]
+      .filter((value): value is string => value !== undefined)
+      .join("; ") || undefined;
+  return launchFailure({
+    appArgs: attempt.appArgs,
+    cleanupError,
+    diagnostics,
+    error: launchFailureMessage(reason, attempt.target, detail),
+    reason,
+    target: attempt.target,
+    userDataDir: attempt.userDataDir,
   });
-  if (!portResult.port) {
-    return fail(portResult.failure ?? "timeout", portResult.spawnError?.message, {
-      devToolsActivePort: portResult.devToolsActivePort,
-    });
-  }
-  const metadataResult = await pollCdpMetadata(portResult.port, deadlineMs, options.signal);
-  if (metadataResult.aborted)
-    return fail("aborted", undefined, {
-      devToolsActivePort: portResult.devToolsActivePort,
-      port: portResult.port,
-    });
-  if (!metadataResult.metadata) {
-    return fail("port-not-found", undefined, {
-      cdpVersionReached: false,
-      devToolsActivePort: portResult.devToolsActivePort,
-      port: portResult.port,
-    });
-  }
-  const metadata = metadataResult.metadata;
+}
+
+function buildLaunchSuccess(
+  attempt: ElectronLaunchAttempt,
+  port: number,
+  metadata: ElectronCdpMetadata,
+  targetType: ElectronLaunchOptions["targetType"],
+): ElectronLaunchResult {
   const record = buildLaunchRecord({
     createdAtMs: Date.now(),
-    pid: child.pid,
-    port: portResult.port,
-    target,
-    targetType: options.targetType,
-    userDataDir,
+    pid: attempt.launched.child.pid,
+    port,
+    target: attempt.target,
+    targetType,
+    userDataDir: attempt.userDataDir,
     version: metadata.version,
   });
   const connectArg = selectElectronConnectArg({
-    port: portResult.port,
+    port,
     targets: metadata.targets,
-    targetType: options.targetType,
+    targetType,
     version: metadata.version,
   });
   return {
     ok: true,
     value: {
-      appArgs,
-      child,
+      appArgs: attempt.appArgs,
+      child: attempt.launched.child,
       connectArg,
       record,
-      target,
+      target: attempt.target,
       targets: metadata.targets,
       version: metadata.version,
     },
   };
+}
+
+async function connectToLaunchedElectron(
+  attempt: ElectronLaunchAttempt,
+  deadlineMs: number,
+  options: ElectronLaunchOptions,
+): Promise<ElectronLaunchResult> {
+  const { launched } = attempt;
+  const portResult = await pollDevToolsActivePort({
+    deadlineMs,
+    getChildExit: () => ({ code: launched.exitCode, signal: launched.exitSignal }),
+    getSpawnError: () => launched.spawnError,
+    signal: options.signal,
+    userDataDir: attempt.userDataDir,
+  });
+  if (!portResult.port) {
+    return failLaunchAttempt(
+      attempt,
+      portResult.failure ?? "timeout",
+      portResult.spawnError?.message,
+      {
+        devToolsActivePort: portResult.devToolsActivePort,
+      },
+    );
+  }
+  const metadataResult = await pollCdpMetadata(portResult.port, deadlineMs, options.signal);
+  if (metadataResult.aborted)
+    return failLaunchAttempt(attempt, "aborted", undefined, {
+      devToolsActivePort: portResult.devToolsActivePort,
+      port: portResult.port,
+    });
+  if (!metadataResult.metadata) {
+    return failLaunchAttempt(attempt, "port-not-found", undefined, {
+      cdpVersionReached: false,
+      devToolsActivePort: portResult.devToolsActivePort,
+      port: portResult.port,
+    });
+  }
+  return buildLaunchSuccess(attempt, portResult.port, metadataResult.metadata, options.targetType);
+}
+
+export async function launchElectronApp(
+  options: ElectronLaunchOptions,
+): Promise<ElectronLaunchResult> {
+  const appArgs = options.appArgs ?? [];
+  if (options.signal?.aborted)
+    return launchFailure({
+      appArgs,
+      error: launchFailureMessage("aborted", undefined),
+      reason: "aborted",
+    });
+  const target = await resolveElectronLaunchTarget(options);
+  if (options.signal?.aborted)
+    return launchFailure({
+      appArgs,
+      error: launchFailureMessage("aborted", target),
+      reason: "aborted",
+      target,
+    });
+  if (!target) {
+    return launchFailure({
+      appArgs,
+      error: launchFailureMessage("non-electron-target", undefined),
+      reason: "non-electron-target",
+    });
+  }
+
+  const policy = evaluateElectronLaunchPolicy({ allow: options.allow, deny: options.deny, target });
+  if (policy) {
+    return launchFailure({
+      appArgs,
+      error: launchFailureMessage("policy-blocked", target, policy.message),
+      policy,
+      reason: "policy-blocked",
+      target,
+    });
+  }
+
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
+  const startedAtMs = Date.now();
+  const deadlineMs = startedAtMs + timeoutMs;
+  const userDataDir = await createSecureTempDirectory(ELECTRON_PROFILE_DIR_PREFIX);
+  if (options.signal?.aborted) return abortAfterProfileCreated(appArgs, target, userDataDir);
+  const launched = spawnElectronProcess(target, userDataDir, appArgs);
+  return connectToLaunchedElectron(
+    { appArgs, launched, startedAtMs, target, timeoutMs, userDataDir },
+    deadlineMs,
+    options,
+  );
 }

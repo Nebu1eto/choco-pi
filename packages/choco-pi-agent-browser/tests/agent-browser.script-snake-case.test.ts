@@ -76,7 +76,7 @@ test("the script-visible browser() envelope uses snake_case keys", () => {
     retry_after_ms: 50,
     retryable: true,
   });
-  assert.equal(JSON.stringify(view).match(/"[a-z]+[A-Z][A-Za-z]*":/), null);
+  assert.equal(/"[a-z]+[A-Z][A-Za-z]*":/.exec(JSON.stringify(view)), null);
 });
 
 test("a sandboxed script reads the snake_case envelope and cannot pass timeoutMs", async () => {
@@ -87,17 +87,18 @@ test("a sandboxed script reads the snake_case envelope and cannot pass timeoutMs
       "emit({ category: ok.result_category, success: ok.success_category, legacy: ok.resultCategory,",
       "  rejected: old.ok, rejectedCategory: old.failure_category });",
     ].join("\n"),
-    dispatch: async (params) => {
-      assert.equal(params.timeoutMs, 1_000);
-      return {
-        data: { title: "Fixture" },
-        ok: true,
-        resultCategory: "success",
-        successCategory: "inspection",
-        summary: "Fixture",
-        text: "Fixture",
-      };
-    },
+    dispatch: (params) =>
+      new Promise((resolve) => {
+        assert.equal(params.timeoutMs, 1_000);
+        resolve({
+          data: { title: "Fixture" },
+          ok: true,
+          resultCategory: "success",
+          successCategory: "inspection",
+          summary: "Fixture",
+          text: "Fixture",
+        });
+      }),
     timeoutMs: 5_000,
   });
   assert.equal(run.ok, true, run.error ?? "script failed");

@@ -58,6 +58,7 @@ function outputMimeType(format: string | undefined): string {
     case "jpeg":
     case "jpg":
       return "image/jpeg";
+    case undefined:
     default:
       return "image/png";
   }
@@ -102,7 +103,7 @@ function buildBody(
 
 function headerValue(headers: Headers, name: string): string | undefined {
   const value = headers.get(name)?.trim();
-  return value ? value : undefined;
+  return value === "" ? undefined : value;
 }
 
 function buildHeaders(
@@ -180,6 +181,53 @@ function parseUsage(model: ImageModel<ImageApi>, usage: ImagesResponseUsage): Us
   return result;
 }
 
+type ImagesResponse = Static<typeof imagesResponseSchema>;
+
+async function requestImages(
+  route: ImageRoute,
+  model: ImageModel<ImageApi>,
+  context: ImagesContext,
+  options: ImagesOptions | undefined,
+): Promise<ImagesResponse> {
+  const body = buildBody(model, context, options);
+  const headers = buildHeaders(route, model, options);
+  const replacement = await options?.onPayload?.(body, model);
+  const payload: unknown = replacement === undefined ? body : replacement;
+  const fetchImpl = options?.fetch ?? globalThis.fetch;
+  const init: RequestInit = { method: "POST", headers, body: JSON.stringify(payload) };
+  const signal = requestSignal(options);
+  if (signal) init.signal = signal;
+  const response = await fetchImpl(endpointUrl(route, model, body.images !== undefined), init);
+  await options?.onResponse?.(
+    { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
+    model,
+  );
+  const text = await response.text();
+  if (!response.ok) throw new Error(errorMessage(response.status, text));
+  const parsed: unknown = JSON.parse(text);
+  if (!imagesResponseValidator.check(parsed))
+    throw new Error("Image response has an unexpected shape");
+  return parsed;
+}
+
+function collectGeneratedImages(
+  output: AssistantImages,
+  model: ImageModel<ImageApi>,
+  parsed: ImagesResponse,
+): void {
+  const mimeType = outputMimeType(parsed.output_format);
+  for (const item of parsed.data ?? []) {
+    if (item.b64_json) output.output.push({ type: "image", data: item.b64_json, mimeType });
+    if (output.responseId === undefined && item.generation_id)
+      output.responseId = item.generation_id;
+  }
+  if (parsed.usage) output.usage = parseUsage(model, parsed.usage);
+  if (output.output.length === 0) {
+    output.stopReason = "error";
+    output.errorMessage = "Provider returned no images";
+  }
+}
+
 async function generateImages(
   route: ImageRoute,
   model: ImageModel<ImageApi>,
@@ -195,35 +243,7 @@ async function generateImages(
     timestamp: Date.now(),
   };
   try {
-    const body = buildBody(model, context, options);
-    const headers = buildHeaders(route, model, options);
-    const replacement = await options?.onPayload?.(body, model);
-    const payload: unknown = replacement === undefined ? body : replacement;
-    const fetchImpl = options?.fetch ?? globalThis.fetch;
-    const init: RequestInit = { method: "POST", headers, body: JSON.stringify(payload) };
-    const signal = requestSignal(options);
-    if (signal) init.signal = signal;
-    const response = await fetchImpl(endpointUrl(route, model, body.images !== undefined), init);
-    await options?.onResponse?.(
-      { status: response.status, headers: Object.fromEntries(response.headers.entries()) },
-      model,
-    );
-    const text = await response.text();
-    if (!response.ok) throw new Error(errorMessage(response.status, text));
-    const parsed: unknown = JSON.parse(text);
-    if (!imagesResponseValidator.check(parsed))
-      throw new Error("Image response has an unexpected shape");
-    const mimeType = outputMimeType(parsed.output_format);
-    for (const item of parsed.data ?? []) {
-      if (item.b64_json) output.output.push({ type: "image", data: item.b64_json, mimeType });
-      if (output.responseId === undefined && item.generation_id)
-        output.responseId = item.generation_id;
-    }
-    if (parsed.usage) output.usage = parseUsage(model, parsed.usage);
-    if (output.output.length === 0) {
-      output.stopReason = "error";
-      output.errorMessage = "Provider returned no images";
-    }
+    collectGeneratedImages(output, model, await requestImages(route, model, context, options));
     return output;
   } catch (error) {
     output.output = [];

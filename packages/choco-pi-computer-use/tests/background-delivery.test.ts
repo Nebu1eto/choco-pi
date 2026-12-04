@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, afterEach, before, test } from "node:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { UiAction } from "../src/contract.ts";
-import { isJsonObject, type JsonObject, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isNumber, isString, type JsonObject } from "../src/json.ts";
 import { PlatformCommandError, type ComputerUsePlatformBackend } from "../src/platform/types.ts";
 import { createTestExtensionContext, type TestUiOptions } from "./helpers/extension-context.ts";
 import {
@@ -105,7 +105,7 @@ function wireBackend(
     waitFor: macosBackend.waitFor,
     isBrowserApp: () => false,
     isChromeFamilyApp: () => false,
-    openBrowserLocation: async () => false,
+    openBrowserLocation: () => Promise.resolve(false),
     ...overrides,
   };
 }
@@ -184,7 +184,7 @@ async function actThroughBridge(
       undefined,
       ctx,
     );
-    const parsed: JsonValue = JSON.parse(JSON.stringify(result.details));
+    const parsed: unknown = JSON.parse(JSON.stringify(result.details));
     assert.ok(isJsonObject(parsed));
     await run.inspect?.();
     return {
@@ -263,8 +263,8 @@ test("background_delivery defaults to standard and layers user file < project fi
 test("standard: the act request carries no backgroundDelivery and the result is as before", async () => {
   const { details, acts } = await actThroughBridge({});
   assert.equal(acts.length, 1);
-  assert.equal("backgroundDelivery" in acts[0]!, false, "no wire field under the default");
-  const error = field(field(acts[0]!, "response"), "error");
+  assert.equal("backgroundDelivery" in acts[0], false, "no wire field under the default");
+  const error = field(field(acts[0], "response"), "error");
   assert.equal(error.code, "foreground_required");
   assert.equal("extendedDelivery" in error, false);
   assert.equal(details.status, "foreground_required");
@@ -286,9 +286,9 @@ for (const variant of [
         env: { PI_COMPUTER_USE_FOREGROUND_PROMPT: "ask", ...variant.env },
         fake: { extendedDelivery: "available" },
         ui: {
-          select: async (title) => {
+          select: (title) => {
             prompts.push(title);
-            return undefined;
+            return Promise.resolve(undefined);
           },
         },
       });
@@ -350,9 +350,9 @@ for (const answer of ["foreground_required", "foreground_required_bare", "ending
           env: { PI_COMPUTER_USE_FOREGROUND_PROMPT: prompt },
           fake: { extendedDelivery: "available", extendedAnswer: answer },
           ui: {
-            select: async (title, options) => {
+            select: (title, options) => {
               prompts.push(title);
-              return options[0];
+              return Promise.resolve(options[0]);
             },
           },
         });
@@ -422,9 +422,9 @@ for (const answer of ["key_window_refusal", "key_window_unresolved"] as const) {
           fake: { script: "s1-ok", extendedDelivery: "available", extendedAnswer: answer },
           actions: [{ action: "typeText", ref: FIELD, text: "abc" }],
           ui: {
-            select: async (title, options) => {
+            select: (title, options) => {
               prompts.push(title);
-              return options[0];
+              return Promise.resolve(options[0]);
             },
           },
         });
@@ -581,9 +581,9 @@ test("extended: a key-window refusal answered as an act result error is the same
     fake: { script: "s1-ok", extendedDelivery: "available", extendedAnswer: "key_window_refusal" },
     actions: [{ action: "typeText", ref: FIELD, text: "abc" }],
     ui: {
-      select: async (title, options) => {
+      select: (title, options) => {
         prompts.push(title);
-        return options[0];
+        return Promise.resolve(options[0]);
       },
     },
     backend: {
@@ -635,7 +635,7 @@ test("extended under a covering grant: a pointer-only click still goes to the fo
   assert.equal(acts.length, 1);
   assert.equal(acts[0]?.policy, "foreground");
   assert.equal(acts[0]?.foregroundGrant, true);
-  assert.equal("backgroundDelivery" in acts[0]!, false, "a granted HID act never asks for it");
+  assert.equal("backgroundDelivery" in acts[0], false, "a granted HID act never asks for it");
 });
 
 test("extended on a helper where it is unavailable: delivered as standard and said so", async () => {
@@ -645,7 +645,7 @@ test("extended on a helper where it is unavailable: delivered as standard and sa
   });
   assert.equal(acts.length, 1);
   assert.equal(acts[0]?.backgroundDelivery, "extended");
-  const error = field(field(acts[0]!, "response"), "error");
+  const error = field(field(acts[0], "response"), "error");
   assert.equal(error.code, "foreground_required");
   assert.equal(error.extendedDelivery, "unavailable");
   assert.equal(details.status, "foreground_required", "the standard answer, unchanged");
@@ -665,7 +665,7 @@ test("a tool call keeps the background-delivery mode it loaded when another proj
         switched =
           (await config.loadComputerUseConfig(otherProjectDir)).config.background_delivery ===
           "standard";
-        return await macosBackend.act(request, options);
+        return macosBackend.act(request, options);
       },
       async ensureReady(ctx, state, signal) {
         const ready = await ensureMacosReady(ctx, state, signal);
@@ -681,16 +681,22 @@ test("a tool call keeps the background-delivery mode it loaded when another proj
 });
 
 test("each tool call loads the configuration once, with no blocking file read", async () => {
-  const require = createRequire(import.meta.url);
-  const fsModule: typeof import("node:fs") = require("node:fs");
-  const promisesModule: typeof import("node:fs/promises") = require("node:fs/promises");
+  const { default: fsModule } = await import("node:fs");
+  const { default: promisesModule } = await import("node:fs/promises");
   const watched = new Set([userConfigPath, projectConfigPath]);
   const calls: string[] = [];
   type WatchedPath =
     | Parameters<typeof fsModule.readFileSync>[0]
     | Parameters<typeof promisesModule.readFile>[0];
+  const pathText = (file: WatchedPath): string => {
+    if (isString(file)) return file;
+    if (isNumber(file)) return String(file);
+    if (file instanceof URL) return file.href;
+    if (Buffer.isBuffer(file)) return file.toString();
+    return "";
+  };
   const note = (kind: string, file: WatchedPath): void => {
-    const name = String(file);
+    const name = pathText(file);
     if (watched.has(name)) calls.push(kind + " " + name);
   };
   const original = {

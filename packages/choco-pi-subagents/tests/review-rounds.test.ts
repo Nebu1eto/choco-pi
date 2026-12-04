@@ -20,6 +20,8 @@ import {
   workTaskRequiredMessage,
 } from "../src/review-rounds.ts";
 import type { AdmitResult, ReviewTicket } from "../src/review-rounds.ts";
+import { ledgerFileValidator } from "./fixtures/json-shapes.ts";
+import { parseJson } from "./fixtures/parse-json.ts";
 
 const execFileAsync = promisify(execFile);
 const MODULE_URL = pathToFileURL(
@@ -63,7 +65,7 @@ test("admits three rounds per task then refuses the fourth with the exact text",
     message:
       'Review round refused [REVIEW_ROUND_LIMIT]: work task "alpha" has used 3/3 review rounds. No reviewer was started. Do not retry: triage the latest findings, finish in-scope fixes and validation, and report the remaining risk. Only the user can authorize more rounds with /review-continue alpha [rounds].',
   });
-  assert.equal(fourth.ok === false && fourth.message, roundLimitMessage("alpha", 3, 3));
+  assert.equal(!fourth.ok && fourth.message, roundLimitMessage("alpha", 3, 3));
 });
 
 test("10 concurrent admits on a fresh ledger admit exactly 3", async (t) => {
@@ -123,7 +125,7 @@ test("session ceiling across four tasks: 9 admitted, 10th refused", async (t) =>
     message:
       "Review round refused [REVIEW_SESSION_LIMIT]: this session has used 9/9 review rounds across 3 work tasks. No reviewer was started. Do not retry or open a new work task to continue reviewing; report the remaining risk. Only the user can authorize more rounds with /review-continue <id> [rounds].",
   });
-  assert.equal(tenth.ok === false && tenth.message, sessionLimitMessage(9, 9, 3));
+  assert.equal(!tenth.ok && tenth.message, sessionLimitMessage(9, 9, 3));
 });
 
 test("session ceiling is reached by 4 tasks with partial use", async (t) => {
@@ -318,7 +320,7 @@ test("ledger file is 0600, written atomically, with no temp or lock leftovers", 
   const file = join(dir, `${SESSION}.json`);
   assert.equal((await stat(file)).mode & 0o777, 0o600);
   assert.deepEqual(await readdir(dir), [`${SESSION}.json`]);
-  const data = JSON.parse(await readFile(file, "utf-8"));
+  const data = parseJson(await readFile(file, "utf-8"), ledgerFileValidator);
   assert.equal(data.schemaVersion, 1);
   assert.equal(data.rootSessionId, SESSION);
   assert.deepEqual(Object.keys(data.workTasks).sort(), ["alpha", "beta"]);

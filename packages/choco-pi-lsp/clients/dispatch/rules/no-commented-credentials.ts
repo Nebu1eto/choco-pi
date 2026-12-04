@@ -24,7 +24,7 @@ export const commentedCredentialsRule: FactRule = {
     );
   },
   evaluate(ctx, store) {
-    const content = store.getFileFact<string>(ctx.filePath, "file.content");
+    const content = store.getFileFact(ctx.filePath, "file.content");
     if (!content) return [];
     const diagnostics: Diagnostic[] = [];
 

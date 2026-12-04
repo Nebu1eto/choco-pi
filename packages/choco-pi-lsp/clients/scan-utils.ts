@@ -1,19 +1,22 @@
 import { isExcludedDirName, isTestFile } from "./file-utils.ts";
 import { collectSourceFiles, collectSourceFilesAsync, isBuildArtifact } from "./source-filter.ts";
+import type { LspBoundaryValue } from "./runtime-guards.ts";
 
-export function parseAstGrepJson(raw: string): any[] {
+export function parseAstGrepJson(raw: string): LspBoundaryValue[] {
   if (!raw) return [];
   const trimmed = raw.trim();
   if (trimmed.startsWith("[")) {
     try {
-      return JSON.parse(trimmed);
+      const parsed: LspBoundaryValue = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
   }
   return trimmed.split("\n").flatMap((l) => {
     try {
-      return [JSON.parse(l)];
+      const parsed: LspBoundaryValue = JSON.parse(l);
+      return [parsed];
     } catch {
       return [];
     }

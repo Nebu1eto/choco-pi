@@ -18,6 +18,9 @@ import {
   isChromeSectionName,
   isNoiseName,
   parseSnapshotLines,
+  type SnapshotLine,
+  type SnapshotPreview,
+  type SnapshotSegment,
 } from "./snapshot-segments.ts";
 import {
   applySnapshotArtifactManifest,
@@ -88,6 +91,15 @@ function formatRoleCounts(roleCounts: SnapshotRoleCounts): string | undefined {
   return visibleEntries.join(", ");
 }
 
+function getRefRankBucket(
+  refId: string,
+  previewRefIds: Set<string>,
+  focusRefIds: Set<string>,
+): number {
+  if (previewRefIds.has(refId)) return 0;
+  return focusRefIds.has(refId) ? 1 : 2;
+}
+
 function rankRefEntries(
   refEntries: SnapshotRefEntry[],
   previewRefIds: Set<string>,
@@ -95,8 +107,8 @@ function rankRefEntries(
   lineOrderByRef: Map<string, number>,
 ): SnapshotRefEntry[] {
   return [...refEntries].sort((left, right) => {
-    const leftBucket = previewRefIds.has(left.id) ? 0 : focusRefIds.has(left.id) ? 1 : 2;
-    const rightBucket = previewRefIds.has(right.id) ? 0 : focusRefIds.has(right.id) ? 1 : 2;
+    const leftBucket = getRefRankBucket(left.id, previewRefIds, focusRefIds);
+    const rightBucket = getRefRankBucket(right.id, previewRefIds, focusRefIds);
     if (leftBucket !== rightBucket) return leftBucket - rightBucket;
 
     const rolePriority = getSnapshotRolePriority(left.role) - getSnapshotRolePriority(right.role);
@@ -146,88 +158,134 @@ export function formatRawSnapshotText<Value>(data: Record<string, Value>): strin
   return `Origin: ${origin}\nRefs: ${refs}\n\n${snapshot}`;
 }
 
-export async function buildSnapshotPresentation<Value>(
+interface SnapshotSpillOutcome {
+  fullOutputPath?: string;
+  spill?: SnapshotSpillWriteResult;
+  spillErrorText?: string;
+}
+
+async function spillSnapshot<Value>(
   data: Record<string, Value>,
-  persistentArtifactStore: PersistentSessionArtifactStore | undefined = undefined,
-  artifactManifest: SessionArtifactManifest | undefined = undefined,
-): Promise<ToolPresentation> {
-  const summary = formatSnapshotSummary(data);
-  const rawText = formatRawSnapshotText(data);
-  if (!shouldCompactSnapshot(rawText, data)) {
-    return {
-      content: [{ type: "text", text: rawText }],
-      data,
-      summary,
-    };
-  }
-
-  let fullOutputPath: string | undefined;
-  let spill: SnapshotSpillWriteResult | undefined;
-  let spillErrorText: string | undefined;
+  persistentArtifactStore: PersistentSessionArtifactStore | undefined,
+): Promise<SnapshotSpillOutcome> {
   try {
-    spill = await writeSnapshotSpillFile(data, persistentArtifactStore);
-    fullOutputPath = spill.path;
+    const spill = await writeSnapshotSpillFile(data, persistentArtifactStore);
+    return { fullOutputPath: spill.path, spill };
   } catch (error) {
-    spillErrorText = error instanceof Error ? error.message : String(error);
+    return { spillErrorText: error instanceof Error ? error.message : String(error) };
   }
+}
 
-  const snapshot = getSnapshotText(data) ?? "(no interactive elements)";
-  const snapshotLines = parseSnapshotLines(snapshot);
-  const refEntries = enrichSnapshotRefEntries(getSnapshotRefEntries(data), snapshotLines);
-  const roleCounts = getSnapshotRoleCounts(refEntries);
-  const roleCountsText = formatRoleCounts(roleCounts);
+interface SectionPreview {
+  preview: SnapshotPreview;
+  segment: SnapshotSegment;
+}
+
+interface StructuredSnapshotSegments {
+  additionalPreviews: SectionPreview[];
+  additionalSegments: SnapshotSegment[];
+  omittedAdditionalSectionCount: number;
+  primaryPreview?: SnapshotPreview;
+  primarySegment?: SnapshotSegment;
+}
+
+interface SnapshotPreviewPlan extends StructuredSnapshotSegments {
+  fallbackPreview?: SnapshotPreview;
+  focusRefIds: Set<string>;
+  lineOrderByRef: Map<string, number>;
+  previewRefIds: Set<string>;
+}
+
+const UNSTRUCTURED_SNAPSHOT_SEGMENTS: StructuredSnapshotSegments = {
+  additionalPreviews: [],
+  additionalSegments: [],
+  omittedAdditionalSectionCount: 0,
+};
+
+function planStructuredSegments(snapshotLines: SnapshotLine[]): StructuredSnapshotSegments {
+  const snapshotSegments = buildSnapshotSegments(snapshotLines);
+  const primarySegment = choosePrimarySegment(snapshotSegments);
+  const additionalSegments = chooseAdditionalSegments(snapshotSegments, primarySegment);
+  const additionalSegmentCount = primarySegment ? Math.max(0, snapshotSegments.length - 1) : 0;
+  return {
+    additionalPreviews: additionalSegments
+      .map((segment) => ({
+        preview: buildSegmentPreview(segment, SNAPSHOT_SECTION_PREVIEW_LINES),
+        segment,
+      }))
+      .filter(({ preview }) => preview.lines.length > 0),
+    additionalSegments,
+    omittedAdditionalSectionCount: Math.max(0, additionalSegmentCount - additionalSegments.length),
+    primaryPreview: primarySegment
+      ? buildSegmentPreview(primarySegment, SNAPSHOT_PRIMARY_PREVIEW_LINES)
+      : undefined,
+    primarySegment,
+  };
+}
+
+function getSegmentRefIds(segment: SnapshotSegment): string[] {
+  return getMeaningfulSegmentLines(segment).flatMap((line) => (line.ref ? [line.ref] : []));
+}
+
+function planSnapshotPreview(
+  snapshotLines: SnapshotLine[],
+  refEntries: SnapshotRefEntry[],
+): SnapshotPreviewPlan {
   const useStructuredPreview = canUseStructuredSnapshotPreview(snapshotLines, refEntries);
-  const snapshotSegments = useStructuredPreview ? buildSnapshotSegments(snapshotLines) : [];
-  const primarySegment = useStructuredPreview ? choosePrimarySegment(snapshotSegments) : undefined;
-  const additionalSegments = useStructuredPreview
-    ? chooseAdditionalSegments(snapshotSegments, primarySegment)
-    : [];
-  const additionalSegmentCount =
-    useStructuredPreview && primarySegment ? Math.max(0, snapshotSegments.length - 1) : 0;
-  const omittedAdditionalSectionCount = Math.max(
-    0,
-    additionalSegmentCount - additionalSegments.length,
-  );
-  const primaryPreview = primarySegment
-    ? buildSegmentPreview(primarySegment, SNAPSHOT_PRIMARY_PREVIEW_LINES)
-    : undefined;
-  const additionalPreviews = additionalSegments
-    .map((segment) => ({
-      preview: buildSegmentPreview(segment, SNAPSHOT_SECTION_PREVIEW_LINES),
-      segment,
-    }))
-    .filter(({ preview }) => preview.lines.length > 0);
+  const structured = useStructuredPreview
+    ? planStructuredSegments(snapshotLines)
+    : UNSTRUCTURED_SNAPSHOT_SEGMENTS;
+  const { additionalPreviews, additionalSegments, primaryPreview, primarySegment } = structured;
   const fallbackPreview =
-    !useStructuredPreview || !primaryPreview || primaryPreview.lines.length === 0
+    !primaryPreview || primaryPreview.lines.length === 0
       ? buildFallbackSnapshotOutline(snapshotLines)
       : undefined;
+  const fallbackRefIds = fallbackPreview?.refIds ?? [];
+  return {
+    ...structured,
+    fallbackPreview,
+    focusRefIds: new Set<string>([
+      ...(primarySegment ? getSegmentRefIds(primarySegment) : []),
+      ...additionalSegments.flatMap(getSegmentRefIds),
+      ...fallbackRefIds,
+    ]),
+    lineOrderByRef: useStructuredPreview
+      ? buildRefLineOrderMap(snapshotLines)
+      : new Map<string, number>(),
+    previewRefIds: new Set<string>([
+      ...(primaryPreview?.refIds ?? []),
+      ...additionalPreviews.flatMap(({ preview }) => preview.refIds),
+      ...fallbackRefIds,
+    ]),
+  };
+}
 
-  const previewRefIds = new Set<string>([
-    ...(primaryPreview?.refIds ?? []),
-    ...additionalPreviews.flatMap(({ preview }) => preview.refIds),
-    ...(fallbackPreview?.refIds ?? []),
-  ]);
-  const focusRefIds = new Set<string>([
-    ...(useStructuredPreview && primarySegment
-      ? getMeaningfulSegmentLines(primarySegment).flatMap((line) => (line.ref ? [line.ref] : []))
-      : []),
-    ...(useStructuredPreview
-      ? additionalSegments.flatMap((segment) =>
-          getMeaningfulSegmentLines(segment).flatMap((line) => (line.ref ? [line.ref] : [])),
-        )
-      : []),
-    ...(fallbackPreview?.refIds ?? []),
-  ]);
-  const lineOrderByRef = useStructuredPreview
-    ? buildRefLineOrderMap(snapshotLines)
-    : new Map<string, number>();
-  const rankedRefEntries = rankRefEntries(refEntries, previewRefIds, focusRefIds, lineOrderByRef);
-  const visibleRankedRefEntries = rankedRefEntries.filter(
-    (entry) =>
-      !isNoiseName(entry.name) &&
-      !isChromeSectionName(entry.name) &&
-      !(entry.role === "heading" && entry.name.length <= 2),
-  );
+interface SnapshotRefSelection {
+  keyRefEntries: SnapshotRefEntry[];
+  omittedHighValueControls: number;
+  omittedNonHighlightedRefs: number;
+  otherRefEntries: SnapshotRefEntry[];
+  visibleHighValueControlEntries: SnapshotRefEntry[];
+}
+
+function isSignalRefName(name: string): boolean {
+  return !isNoiseName(name) && !isChromeSectionName(name);
+}
+
+function isVisibleRankedRefEntry(entry: SnapshotRefEntry): boolean {
+  return isSignalRefName(entry.name) && !(entry.role === "heading" && entry.name.length <= 2);
+}
+
+function selectSnapshotRefs(
+  refEntries: SnapshotRefEntry[],
+  plan: SnapshotPreviewPlan,
+): SnapshotRefSelection {
+  const visibleRankedRefEntries = rankRefEntries(
+    refEntries,
+    plan.previewRefIds,
+    plan.focusRefIds,
+    plan.lineOrderByRef,
+  ).filter(isVisibleRankedRefEntry);
   const keyRefEntries = visibleRankedRefEntries.slice(0, SNAPSHOT_KEY_REF_MAX_LINES);
   const keyRefIdSet = new Set(keyRefEntries.map((entry) => entry.id));
   const otherRefEntries = visibleRankedRefEntries
@@ -240,95 +298,186 @@ export async function buildSnapshotPresentation<Value>(
     (entry) => !displayedRefIdSet.has(entry.id),
   );
   const highValueControlEntries = omittedRefEntries.filter(
-    (entry) =>
-      isHighValueControlEntry(entry) &&
-      !isNoiseName(entry.name) &&
-      !isChromeSectionName(entry.name),
+    (entry) => isHighValueControlEntry(entry) && isSignalRefName(entry.name),
   );
   const visibleHighValueControlEntries = selectHighValueControlEntries(
     highValueControlEntries,
     SNAPSHOT_HIGH_VALUE_REF_MAX_LINES,
   );
-  const omittedHighValueControls = Math.max(
-    0,
-    highValueControlEntries.length - visibleHighValueControlEntries.length,
-  );
-  const omittedNonHighlightedRefs = Math.max(
-    0,
-    omittedRefEntries.length - highValueControlEntries.length,
-  );
-  const origin = getSnapshotOrigin(data);
+  return {
+    keyRefEntries,
+    omittedHighValueControls: Math.max(
+      0,
+      highValueControlEntries.length - visibleHighValueControlEntries.length,
+    ),
+    omittedNonHighlightedRefs: Math.max(
+      0,
+      omittedRefEntries.length - highValueControlEntries.length,
+    ),
+    otherRefEntries,
+    visibleHighValueControlEntries,
+  };
+}
 
-  const lines: string[] = [
+function formatSnapshotHeaderLines(
+  origin: string,
+  refCount: number,
+  roleCountsText: string | undefined,
+): string[] {
+  return [
     `Origin: ${origin}`,
-    `Refs: ${refEntries.length}`,
+    `Refs: ${refCount}`,
     ...(roleCountsText ? [`Top roles: ${roleCountsText}`] : []),
     "",
     "Compact snapshot view.",
     "Viewport note: compact snapshots are DOM/signal-prioritized, not guaranteed to start with the currently scrolled viewport; use the full raw snapshot, a screenshot, or listed high-value refs when viewport context matters.",
   ];
+}
 
-  if (fallbackPreview) {
+function formatFallbackOutlineLines(
+  fallbackPreview: SnapshotPreview,
+  fullOutputPath: string | undefined,
+): string[] {
+  const lines = [
+    "",
+    "Compact outline:",
+    ...(fallbackPreview.lines.length > 0 ? fallbackPreview.lines : ["(no interactive elements)"]),
+  ];
+  if (fallbackPreview.omittedCount > 0) {
+    const fullOutputText = fullOutputPath
+      ? `full output path: ${fullOutputPath}`
+      : "the full raw snapshot was omitted";
     lines.push(
-      "",
-      "Compact outline:",
-      ...(fallbackPreview.lines.length > 0 ? fallbackPreview.lines : ["(no interactive elements)"]),
+      `- ... (${fallbackPreview.omittedCount} additional snapshot lines omitted; ${fullOutputText})`,
     );
-    if (fallbackPreview.omittedCount > 0) {
-      lines.push(
-        `- ... (${fallbackPreview.omittedCount} additional snapshot lines omitted; ${fullOutputPath ? `full output path: ${fullOutputPath}` : "the full raw snapshot was omitted"})`,
-      );
-    }
-  } else {
-    lines.push("", "Primary content:", ...(primaryPreview?.lines ?? ["(no interactive elements)"]));
-    if ((primaryPreview?.omittedCount ?? 0) > 0) {
-      lines.push(`- ... (${primaryPreview?.omittedCount} more lines in this section)`);
-    }
-
-    if (additionalPreviews.length > 0) {
-      lines.push("", "Additional sections:");
-      additionalPreviews.forEach(({ preview }, index) => {
-        if (index > 0) lines.push("");
-        lines.push(...preview.lines);
-        if (preview.omittedCount > 0) {
-          lines.push(`- ... (${preview.omittedCount} more lines in this section)`);
-        }
-      });
-      if (omittedAdditionalSectionCount > 0) {
-        lines.push(`- ... (${omittedAdditionalSectionCount} more sections omitted)`);
-      }
-    }
   }
+  return lines;
+}
 
-  lines.push(
+function formatSectionPreviewLines(preview: SnapshotPreview): string[] {
+  if (preview.omittedCount <= 0) return preview.lines;
+  return [...preview.lines, `- ... (${preview.omittedCount} more lines in this section)`];
+}
+
+function formatAdditionalSectionLines(plan: SnapshotPreviewPlan): string[] {
+  if (plan.additionalPreviews.length === 0) return [];
+  const lines = [
+    "",
+    "Additional sections:",
+    ...plan.additionalPreviews.flatMap(({ preview }, index) => [
+      ...(index > 0 ? [""] : []),
+      ...formatSectionPreviewLines(preview),
+    ]),
+  ];
+  if (plan.omittedAdditionalSectionCount > 0) {
+    lines.push(`- ... (${plan.omittedAdditionalSectionCount} more sections omitted)`);
+  }
+  return lines;
+}
+
+function formatSnapshotPreviewLines(
+  plan: SnapshotPreviewPlan,
+  fullOutputPath: string | undefined,
+): string[] {
+  if (plan.fallbackPreview) return formatFallbackOutlineLines(plan.fallbackPreview, fullOutputPath);
+  const primaryLines = plan.primaryPreview
+    ? formatSectionPreviewLines(plan.primaryPreview)
+    : ["(no interactive elements)"];
+  return ["", "Primary content:", ...primaryLines, ...formatAdditionalSectionLines(plan)];
+}
+
+function formatSnapshotRefLines(selection: SnapshotRefSelection): string[] {
+  const { keyRefEntries, otherRefEntries, visibleHighValueControlEntries } = selection;
+  const lines = [
     "",
     "Key refs:",
     ...(keyRefEntries.length > 0 ? keyRefEntries.map(formatCompactRef) : ["(no refs)"]),
-  );
+  ];
   if (otherRefEntries.length > 0) {
     lines.push("", "Other refs:", ...otherRefEntries.map(formatCompactRef));
   }
-  if (omittedNonHighlightedRefs > 0) {
-    lines.push(`- ... (${omittedNonHighlightedRefs} additional refs omitted)`);
+  if (selection.omittedNonHighlightedRefs > 0) {
+    lines.push(`- ... (${selection.omittedNonHighlightedRefs} additional refs omitted)`);
   }
-  if (visibleHighValueControlEntries.length > 0) {
-    lines.push(
-      "",
-      "Omitted high-value controls:",
-      ...visibleHighValueControlEntries.map(formatCompactRef),
-    );
-    if (omittedHighValueControls > 0) {
-      lines.push(`- ... (${omittedHighValueControls} additional high-value controls omitted)`);
-    }
-  }
-
+  if (visibleHighValueControlEntries.length === 0) return lines;
   lines.push(
     "",
-    fullOutputPath
-      ? `Full raw snapshot path: ${fullOutputPath}`
-      : `Full raw snapshot unavailable: ${spillErrorText ?? "temp spill file could not be created."}`,
+    "Omitted high-value controls:",
+    ...visibleHighValueControlEntries.map(formatCompactRef),
   );
+  if (selection.omittedHighValueControls > 0) {
+    lines.push(
+      `- ... (${selection.omittedHighValueControls} additional high-value controls omitted)`,
+    );
+  }
+  return lines;
+}
 
+function formatFullSnapshotLocation(spillOutcome: SnapshotSpillOutcome): string {
+  if (spillOutcome.fullOutputPath) return `Full raw snapshot path: ${spillOutcome.fullOutputPath}`;
+  return `Full raw snapshot unavailable: ${spillOutcome.spillErrorText ?? "temp spill file could not be created."}`;
+}
+
+interface SnapshotPreviewSectionDetails {
+  linesShown: number;
+  omittedLines: number;
+  role: string;
+  title: string;
+}
+
+function buildPreviewSectionDetails(plan: SnapshotPreviewPlan): SnapshotPreviewSectionDetails[] {
+  const primarySections = plan.primarySegment
+    ? [
+        {
+          linesShown: plan.primaryPreview?.lines.length ?? 0,
+          omittedLines: plan.primaryPreview?.omittedCount ?? 0,
+          role: plan.primarySegment.root.role,
+          title: plan.primarySegment.root.name,
+        },
+      ]
+    : [];
+  return [
+    ...primarySections,
+    ...plan.additionalPreviews.map(({ preview, segment }) => ({
+      linesShown: preview.lines.length,
+      omittedLines: preview.omittedCount,
+      role: segment.root.role,
+      title: segment.root.name,
+    })),
+  ];
+}
+
+export async function buildSnapshotPresentation<Value>(
+  data: Record<string, Value>,
+  persistentArtifactStore?: PersistentSessionArtifactStore,
+  artifactManifest?: SessionArtifactManifest,
+): Promise<ToolPresentation> {
+  const summary = formatSnapshotSummary(data);
+  const rawText = formatRawSnapshotText(data);
+  if (!shouldCompactSnapshot(rawText, data)) {
+    return {
+      content: [{ type: "text", text: rawText }],
+      data,
+      summary,
+    };
+  }
+
+  const spillOutcome = await spillSnapshot(data, persistentArtifactStore);
+  const { fullOutputPath, spill, spillErrorText } = spillOutcome;
+  const snapshot = getSnapshotText(data) ?? "(no interactive elements)";
+  const snapshotLines = parseSnapshotLines(snapshot);
+  const refEntries = enrichSnapshotRefEntries(getSnapshotRefEntries(data), snapshotLines);
+  const roleCounts = getSnapshotRoleCounts(refEntries);
+  const plan = planSnapshotPreview(snapshotLines, refEntries);
+  const refSelection = selectSnapshotRefs(refEntries, plan);
+  const origin = getSnapshotOrigin(data);
+  const lines = [
+    ...formatSnapshotHeaderLines(origin, refEntries.length, formatRoleCounts(roleCounts)),
+    ...formatSnapshotPreviewLines(plan, fullOutputPath),
+    ...formatSnapshotRefLines(refSelection),
+    "",
+    formatFullSnapshotLocation(spillOutcome),
+  ];
   const manifestFields = applySnapshotArtifactManifest({
     baseManifest: artifactManifest,
     command: "snapshot",
@@ -346,34 +495,17 @@ export async function buildSnapshotPresentation<Value>(
       compacted: true,
       fullOutputPath,
       origin,
-      previewMode: fallbackPreview ? "outline" : "structured",
+      previewMode: plan.fallbackPreview ? "outline" : "structured",
       viewportOrdering: "dom-signal-prioritized",
       spillError: spillErrorText,
-      previewRefIds: [...previewRefIds],
-      highValueControlRefIds: visibleHighValueControlEntries.map((entry) => entry.id),
-      additionalSectionsOmitted: omittedAdditionalSectionCount,
-      previewSections: [
-        ...(primarySegment
-          ? [
-              {
-                linesShown: primaryPreview?.lines.length ?? 0,
-                omittedLines: primaryPreview?.omittedCount ?? 0,
-                role: primarySegment.root.role,
-                title: primarySegment.root.name,
-              },
-            ]
-          : []),
-        ...additionalPreviews.map(({ preview, segment }) => ({
-          linesShown: preview.lines.length,
-          omittedLines: preview.omittedCount,
-          role: segment.root.role,
-          title: segment.root.name,
-        })),
-      ],
+      previewRefIds: [...plan.previewRefIds],
+      highValueControlRefIds: refSelection.visibleHighValueControlEntries.map((entry) => entry.id),
+      additionalSectionsOmitted: plan.omittedAdditionalSectionCount,
+      previewSections: buildPreviewSectionDetails(plan),
       refCount: refEntries.length,
       roleCounts,
       snapshotLineCount: countLines(snapshot),
-      structuredPreviewUsed: !fallbackPreview,
+      structuredPreviewUsed: !plan.fallbackPreview,
     },
     fullOutputPath,
     summary: `${summary} (compact)`,

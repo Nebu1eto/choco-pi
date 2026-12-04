@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { AgentSettingsInvalidError } from "@choco-pi/shared/agent-settings";
 import {
   AUTO_COMPACTION_POINT_KEY,
   CONTEXT_PRESET_VALUES,
@@ -48,11 +49,13 @@ import {
   type AgentPreferenceChange,
   type AgentStyle,
 } from "../profile/extensions/lib/agent-preferences.ts";
-import { isJsonRecord, type RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { isRuntimeRecord } from "../profile/extensions/lib/runtime-values.ts";
+import { readJsonRecord } from "./helpers/runtime-load.ts";
+
 function isPreferenceModuleCopy<Candidate>(value: Candidate): value is Candidate & {
   onAgentPreferenceChange: typeof onAgentPreferenceChange;
 } {
-  return isJsonRecord(value) && value.onAgentPreferenceChange instanceof Function;
+  return isRuntimeRecord(value) && value.onAgentPreferenceChange instanceof Function;
 }
 
 function withTempDirs(
@@ -77,16 +80,16 @@ function writeStyle(dir: string, file: string, content: string): void {
 }
 
 function withAgentDir(
-  run: (dirs: { root: string; cwd: string; agentDir: string }) => void,
-): () => void {
-  return () => {
+  run: (dirs: { root: string; cwd: string; agentDir: string }) => void | Promise<void>,
+): () => Promise<void> {
+  return async () => {
     const root = mkdtempSync(path.join(tmpdir(), "agent-persona-"));
     const cwd = path.join(root, "project");
     const agentDir = path.join(root, "agent");
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
     try {
-      run({ root, cwd, agentDir });
+      await run({ root, cwd, agentDir });
     } finally {
       if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -127,7 +130,7 @@ test(
     assert.equal(preferences.sessionAutoName, false);
     assert.equal(preferences.sessionAutoNameModel, "openai/gpt-5.6-luna");
 
-    const settings = JSON.parse(await readFile(path.join(agent, "settings.json"), "utf8"));
+    const settings = await readJsonRecord(path.join(agent, "settings.json"));
     assert.equal(settings.theme, "nord-dark");
     assert.deepEqual(settings.compaction, { enabled: true });
 
@@ -269,7 +272,7 @@ test(
     await writeAgentPreference(AUTO_COMPACTION_POINT_KEY, "permissive", agent);
     await writeAgentPreference(CONTEXT_SOFT_CAP_KEY, undefined, agent);
 
-    const settings = JSON.parse(await readFile(path.join(agent, "settings.json"), "utf8"));
+    const settings = await readJsonRecord(path.join(agent, "settings.json"));
     assert.deepEqual(settings, {
       ...foreign,
       autoCompactionPoint: "permissive",
@@ -285,7 +288,7 @@ test(
       "../profile/extensions/lib/agent-preferences.ts?copy=1",
       import.meta.url,
     ).href;
-    const copy: RuntimeValue = await import(specifier);
+    const copy: unknown = await import(specifier);
     assert.ok(isPreferenceModuleCopy(copy), "the module copy exposes the subscription API");
     const seen: { key: string; value: unknown }[] = [];
     const unsubscribe = copy.onAgentPreferenceChange((change: AgentPreferenceChange) => {
@@ -311,7 +314,7 @@ test(
 
     for (const value of ON_USAGE_LIMIT_VALUES) {
       await writeAgentPreference("agentOnUsageLimit", value, agent);
-      const settings = JSON.parse(await readFile(path.join(agent, "settings.json"), "utf8"));
+      const settings = await readJsonRecord(path.join(agent, "settings.json"));
       assert.equal(settings.agentOnUsageLimit, value);
       assert.equal(readAgentPreferences(agent).onUsageLimit, value);
       assert.equal((await readAgentPreferencesAsync(agent)).onUsageLimit, value);
@@ -362,7 +365,7 @@ test(
     ];
     await Promise.all(concurrent);
     await flushAgentPreferenceWrites();
-    const settings = JSON.parse(await readFile(path.join(agent, "settings.json"), "utf8"));
+    const settings = await readJsonRecord(path.join(agent, "settings.json"));
     assert.deepEqual(settings, {
       theme: "nord-dark",
       agentOnUsageLimit: "auto-resume",
@@ -381,8 +384,9 @@ test(
     await writeFile(path.join(agent, "settings.json"), "{ not json");
     await assert.rejects(
       writeAgentPreference("agentOnUsageLimit", "fallback", agent),
-      /Could not parse/,
+      AgentSettingsInvalidError,
     );
+    assert.equal(await readFile(path.join(agent, "settings.json"), "utf8"), "{ not json");
     await writeFile(path.join(agent, "settings.json"), "{}");
     await writeAgentPreference("agentOnUsageLimit", "fallback", agent);
     assert.equal(readAgentPreferences(agent).onUsageLimit, "fallback");
@@ -612,7 +616,7 @@ test(
 
 test(
   "leaf persona precedence is directive then frontmatter then configured",
-  withAgentDir(({ cwd, agentDir }) => {
+  withAgentDir(async ({ cwd, agentDir }) => {
     writeAgent(
       path.join(agentDir, "agents"),
       "implementer.md",
@@ -632,7 +636,7 @@ Agent body.`,
 
     const leafPrompt = '<active_agent name="implementer"/>';
     assert.equal(
-      resolvePersona({
+      await resolvePersona({
         configured: "critical",
         systemPrompt: leafPrompt,
         prompt: "Persona: unset",
@@ -641,7 +645,7 @@ Agent body.`,
       "unset",
     );
     assert.equal(
-      resolvePersona({
+      await resolvePersona({
         configured: "critical",
         systemPrompt: leafPrompt,
         prompt: "work",
@@ -650,7 +654,7 @@ Agent body.`,
       "pessimistic",
     );
     assert.equal(
-      resolvePersona({
+      await resolvePersona({
         configured: "critical",
         systemPrompt: '<active_agent name="fallback"/>',
         prompt: "work",
@@ -661,9 +665,9 @@ Agent body.`,
   }),
 );
 
-test("root persona ignores prompt directives", () => {
+test("root persona ignores prompt directives", async () => {
   assert.equal(
-    resolvePersona({
+    await resolvePersona({
       configured: "pessimistic",
       systemPrompt: "root prompt",
       prompt: "Persona: unset",
@@ -675,7 +679,7 @@ test("root persona ignores prompt directives", () => {
 
 test(
   "persona override resolves declared and filename agent names",
-  withAgentDir(({ cwd, agentDir }) => {
+  withAgentDir(async ({ cwd, agentDir }) => {
     const globalAgents = path.join(agentDir, "agents");
     writeAgent(
       globalAgents,
@@ -695,14 +699,14 @@ persona: unset
 Agent body.`,
     );
 
-    assert.equal(resolveAgentPersonaOverride("specialist", cwd), "pessimistic");
-    assert.equal(resolveAgentPersonaOverride("implementer", cwd), "unset");
+    assert.equal(await resolveAgentPersonaOverride("specialist", cwd), "pessimistic");
+    assert.equal(await resolveAgentPersonaOverride("implementer", cwd), "unset");
   }),
 );
 
 test(
   "project persona override wins over the global agent directory",
-  withAgentDir(({ cwd, agentDir }) => {
+  withAgentDir(async ({ cwd, agentDir }) => {
     writeAgent(
       path.join(agentDir, "agents"),
       "reviewer.md",
@@ -720,7 +724,7 @@ persona: unset
 Project body.`,
     );
 
-    assert.equal(resolveAgentPersonaOverride("reviewer", cwd), "unset");
+    assert.equal(await resolveAgentPersonaOverride("reviewer", cwd), "unset");
   }),
 );
 

@@ -12,7 +12,6 @@ import {
   isLspCodeAction,
   isVersionedTextDocumentChange,
   parseWorkspaceEditPayload,
-  type JsonValue,
 } from "./schemas.ts";
 import { safeSendRequest } from "./transport.ts";
 import type { LSPClientState, LSPCodeAction, LSPWorkspaceEdit } from "./types.ts";
@@ -158,7 +157,7 @@ export async function resolveCodeActionBestEffort(
   let resolved: LSPCodeAction | undefined;
   try {
     const rawResolved = await withTimeout(
-      safeSendRequest<JsonValue, LSPCodeAction>(state.connection, "codeAction/resolve", action),
+      safeSendRequest(state.connection, "codeAction/resolve", action),
       NAV_REQUEST_TIMEOUT_MS,
     );
     resolved = isLspCodeAction(rawResolved) ? rawResolved : undefined;

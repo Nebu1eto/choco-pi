@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test, { type TestContext } from "node:test";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import {
   formatProviderUsage,
   formatUsageReport,
@@ -13,11 +13,11 @@ import {
 } from "../profile/extensions/provider-usage.ts";
 import { providerDisplayName } from "../profile/extensions/lib/stats/names.ts";
 import { createUsageCache } from "../profile/extensions/lib/usage-cache.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { FixtureModelRegistry, makeExtensionContext, testModel } from "./helpers/host-fixtures.ts";
 import { createAntigravityOAuth } from "../packages/choco-pi-provider-google-antigravity/src/auth/oauth.ts";
+import { bodyText } from "./helpers/runtime-load.ts";
 
 const FIXTURE = new URL(
   "../packages/choco-pi-provider-google-antigravity/tests/fixtures/quota-summary.json",
@@ -30,29 +30,49 @@ const QUOTA_PATH = "/v1internal:retrieveUserQuotaSummary";
 const TIER_PATH = "/v1internal:loadCodeAssist";
 
 async function fixture(): Promise<RuntimeValue> {
-  return JSON.parse(await readFile(FIXTURE, "utf8"));
+  const parsed: unknown = JSON.parse(await readFile(FIXTURE, "utf8"));
+  return parsed;
 }
 
 const GEMINI_KEY = "AIzaFAKE-gemini-api-key-for-tests";
 
+type CredentialKind = "oauth" | "api_key" | "unknown";
+
+type ProviderAuthStatus = ReturnType<ModelRegistry["getProviderAuthStatus"]>;
+
+class GoogleCredentialRegistry extends FixtureModelRegistry {
+  readonly #apiKey: string | undefined;
+  readonly #kind: CredentialKind;
+  readonly #keyReads: string[];
+
+  constructor(apiKey: string | undefined, kind: CredentialKind, keyReads: string[]) {
+    super(kind === "unknown" ? [] : [testModel("google", "gemini-3.8-flash")]);
+    this.#apiKey = apiKey;
+    this.#kind = kind;
+    this.#keyReads = keyReads;
+  }
+
+  override getProviderAuthStatus(provider: string): ProviderAuthStatus {
+    return { configured: provider === "google" && this.#apiKey !== undefined };
+  }
+
+  override getApiKeyForProvider(provider: string): Promise<string | undefined> {
+    this.#keyReads.push(provider);
+    return Promise.resolve(provider === "google" ? this.#apiKey : undefined);
+  }
+
+  override isUsingOAuth(model: Model<Api>): boolean {
+    return model.provider === "google" && this.#kind === "oauth";
+  }
+}
+
 function context(
   apiKey: string | undefined,
-  type: "oauth" | "api_key" | "unknown" = "oauth",
+  type: CredentialKind = "oauth",
   keyReads: string[] = [],
 ): ExtensionContext {
-  return reinterpretHostValue<ExtensionContext>({
-    modelRegistry: {
-      getProviderAuthStatus: (provider: string) => ({
-        configured: provider === "google" && apiKey !== undefined,
-      }),
-      getApiKeyForProvider: async (provider: string) => {
-        keyReads.push(provider);
-        return provider === "google" ? apiKey : undefined;
-      },
-      getAll: () => (type === "unknown" ? [] : [{ provider: "google", id: "gemini-3.8-flash" }]),
-      isUsingOAuth: (model: { provider: string }) =>
-        model.provider === "google" && type === "oauth",
-    },
+  return makeExtensionContext({
+    modelRegistry: new GoogleCredentialRegistry(apiKey, type, keyReads),
   });
 }
 
@@ -67,7 +87,7 @@ function mockFetch(t: TestContext, respond: (url: string) => Promise<Response>):
       const url = input instanceof Request ? input.url : String(input);
       calls.push({
         url,
-        body: String(init?.body ?? ""),
+        body: bodyText(init?.body ?? ""),
         authorization: new Headers(init?.headers).get("authorization"),
       });
       return respond(url);
@@ -334,7 +354,7 @@ test("switching accounts inside the cache gate never shows the previous account'
     (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = input instanceof Request ? input.url : String(input);
       const authorization = new Headers(init?.headers).get("authorization");
-      calls.push({ url, body: String(init?.body ?? ""), authorization });
+      calls.push({ url, body: bodyText(init?.body ?? ""), authorization });
       const account = authorization === "Bearer fake-access-a" ? "a" : "b";
       if (url.endsWith(QUOTA_PATH)) return json(quotaFor(account === "a" ? 0.75 : 0.1));
       if (url.endsWith(TIER_PATH)) {

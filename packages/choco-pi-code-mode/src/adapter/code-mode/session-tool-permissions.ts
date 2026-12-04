@@ -9,7 +9,7 @@ export interface SessionToolSource {
 
 export function activeRegisteredSessionToolNames(
   source: SessionToolSource,
-  preAdapterToolNames?: readonly string[] | undefined,
+  preAdapterToolNames?: readonly string[],
 ): ReadonlySet<string> {
   const registeredNames = new Set(source.getAllTools().map((tool) => tool.name));
   const selectedNames = preAdapterToolNames ?? source.getActiveTools();

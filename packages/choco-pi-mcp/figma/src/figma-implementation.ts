@@ -2,6 +2,7 @@ import type { FigmaNodeSummary } from "./figma-summarizer.ts";
 import type { FigmaTokenMap } from "./figma-tokens.ts";
 import {
   asFigmaRecord,
+  figmaString,
   isFigmaRecord,
   isFiniteNumberValue,
   isStringValue,
@@ -104,63 +105,87 @@ export function buildResponsiveHints(node: FigmaValue): FigmaRecord[] {
   return hints.slice(0, 60);
 }
 
+interface AccessibilityRule {
+  matches(haystack: string): boolean;
+  role(haystack: string): string;
+  tag(haystack: string): string;
+  notes(haystack: string): string[];
+}
+
+function fixed<T>(value: T): () => T {
+  return () => value;
+}
+
+function patternRule(
+  pattern: RegExp,
+  role: string,
+  tag: string,
+  notes: string[],
+): AccessibilityRule {
+  return {
+    matches: (haystack) => pattern.test(haystack),
+    role: fixed(role),
+    tag: fixed(tag),
+    notes: () => [...notes],
+  };
+}
+
+function isSelectControl(haystack: string): boolean {
+  return /select|dropdown/.test(haystack);
+}
+
+const ACCESSIBILITY_RULES: readonly AccessibilityRule[] = [
+  patternRule(/button|submit|save|continue|cancel|next|back/, "button", "button", [
+    "Ensure it is keyboard-focusable and supports Enter/Space activation.",
+  ]),
+  patternRule(/link|learn more|view details/, "link", "a", [
+    "Use an href when navigation is intended.",
+  ]),
+  {
+    matches: (haystack) => /input|field|placeholder|select|dropdown/.test(haystack),
+    role: (haystack) => (isSelectControl(haystack) ? "combobox" : "textbox"),
+    tag: (haystack) => (isSelectControl(haystack) ? "select" : "input"),
+    notes: () => ["Associate a visible label or aria-label with the control."],
+  },
+  patternRule(/checkbox|toggle/, "checkbox", "input", [
+    "Expose checked state and keyboard toggling.",
+  ]),
+  patternRule(/radio/, "radio", "input", [
+    "Group radios with fieldset/legend or radiogroup labeling.",
+  ]),
+  patternRule(/modal|dialog/, "dialog", "dialog", [
+    "Trap focus, restore focus on close, and label with aria-labelledby.",
+  ]),
+  patternRule(/tab/, "tab", "button", ["Implement roving tabindex and aria-selected."]),
+  {
+    matches: (haystack) => /icon|image|avatar|photo/.test(haystack),
+    role: fixed("img"),
+    tag: fixed("img"),
+    notes: (haystack) => [
+      haystack.includes("icon")
+        ? "Use aria-hidden for decorative icons or provide accessible name when meaningful."
+        : "Provide descriptive alt text.",
+    ],
+  },
+  patternRule(/title|heading|header/, "heading", "h2", []),
+];
+
 export function buildAccessibilityHints(summary: FigmaNodeSummary): FigmaRecord[] {
   const hints: FigmaRecord[] = [];
   for (const node of flatten(summary)) {
     const text = (node.text ?? []).join(" ");
     const haystack = `${node.name} ${text} ${node.roleGuess ?? ""}`.toLowerCase();
-    let role: string | undefined;
-    let tag: string | undefined;
-    const notes: string[] = [];
-    if (/button|submit|save|continue|cancel|next|back/.test(haystack)) {
-      role = "button";
-      tag = "button";
-      notes.push("Ensure it is keyboard-focusable and supports Enter/Space activation.");
-    } else if (/link|learn more|view details/.test(haystack)) {
-      role = "link";
-      tag = "a";
-      notes.push("Use an href when navigation is intended.");
-    } else if (/input|field|placeholder|select|dropdown/.test(haystack)) {
-      role = /select|dropdown/.test(haystack) ? "combobox" : "textbox";
-      tag = /select|dropdown/.test(haystack) ? "select" : "input";
-      notes.push("Associate a visible label or aria-label with the control.");
-    } else if (/checkbox|toggle/.test(haystack)) {
-      role = "checkbox";
-      tag = "input";
-      notes.push("Expose checked state and keyboard toggling.");
-    } else if (/radio/.test(haystack)) {
-      role = "radio";
-      tag = "input";
-      notes.push("Group radios with fieldset/legend or radiogroup labeling.");
-    } else if (/modal|dialog/.test(haystack)) {
-      role = "dialog";
-      tag = "dialog";
-      notes.push("Trap focus, restore focus on close, and label with aria-labelledby.");
-    } else if (/tab/.test(haystack)) {
-      role = "tab";
-      tag = "button";
-      notes.push("Implement roving tabindex and aria-selected.");
-    } else if (/icon|image|avatar|photo/.test(haystack)) {
-      role = "img";
-      tag = "img";
-      notes.push(
-        /icon/.test(haystack)
-          ? "Use aria-hidden for decorative icons or provide accessible name when meaningful."
-          : "Provide descriptive alt text.",
-      );
-    } else if (/title|heading|header/.test(haystack)) {
-      role = "heading";
-      tag = "h2";
-    }
+    const rule = ACCESSIBILITY_RULES.find((candidate) => candidate.matches(haystack));
+    const role = rule?.role(haystack);
     if (role || node.roleGuess)
       hints.push({
         id: node.id,
         name: node.name,
         role: role ?? node.roleGuess,
-        suggestedTag: tag,
+        suggestedTag: rule?.tag(haystack),
         labelSource: text ? "visible text" : "node name",
         accessibleName: text || node.name,
-        notes,
+        notes: rule?.notes(haystack) ?? [],
       });
   }
   return hints.slice(0, 60);
@@ -172,7 +197,7 @@ export function buildDesignTokenHints(node: FigmaValue, tokenMap?: FigmaTokenMap
   walk(node, (record, path) => {
     const styles = asRecord(record.styles);
     for (const [property, id] of Object.entries(styles)) {
-      const styleId = String(id);
+      const styleId = figmaString(id);
       const name = tokenMap?.styles[styleId]?.name;
       if (name)
         resolved.push({
@@ -244,7 +269,8 @@ function snippetFor(
   componentName: string,
   className: string,
 ): string {
-  const text = summary.visibleText?.slice(0, 3).join(" / ") || summary.name;
+  const visibleText = summary.visibleText?.slice(0, 3).join(" / ");
+  const text = visibleText === undefined || visibleText === "" ? summary.name : visibleText;
   if (framework === "react-native")
     return `export function ${componentName}() {\n  return <View><Text>${escapeSnippet(text)}</Text></View>;\n}`;
   if (framework === "vue")
@@ -273,7 +299,7 @@ function walk(
   path = "",
 ): void {
   const record = asRecord(node);
-  const name = String(record.name ?? "Unnamed node");
+  const name = figmaString(record.name ?? "Unnamed node");
   const nextPath = path ? `${path} > ${name}` : name;
   visit(record, nextPath);
   for (const child of Array.isArray(record.children) ? record.children : [])
@@ -283,7 +309,10 @@ function walk(
 function collectVariableBindings(value: FigmaValue): Array<{ property: string; id: string }> {
   const out: Array<{ property: string; id: string }> = [];
   function visit(raw: FigmaValue, property: string): void {
-    if (Array.isArray(raw)) raw.forEach((item, index) => visit(item, `${property}[${index}]`));
+    if (Array.isArray(raw))
+      raw.forEach((item, index) => {
+        visit(item, `${property}[${index}]`);
+      });
     else {
       const record = asRecord(raw);
       if (isStringValue(record.id)) out.push({ property, id: record.id });
@@ -323,7 +352,7 @@ function paddingValue(record: FigmaRecord): string | undefined {
 function mapPrimary(value: FigmaValue): string | undefined {
   return alignmentValue(
     { MIN: "flex-start", CENTER: "center", MAX: "flex-end", SPACE_BETWEEN: "space-between" },
-    String(value),
+    figmaString(value),
   );
 }
 
@@ -336,7 +365,7 @@ function mapCounter(value: FigmaValue): string | undefined {
       BASELINE: "baseline",
       STRETCH: "stretch",
     },
-    String(value),
+    figmaString(value),
   );
 }
 

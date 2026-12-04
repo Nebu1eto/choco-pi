@@ -80,7 +80,9 @@ function activateExtension(hostPi: ExtensionAPI) {
 }
 
 export default function (pi: ExtensionAPI) {
-  return runInConsoleCaptureWindow(() => activateExtension(pi));
+  runInConsoleCaptureWindow(() => {
+    activateExtension(pi);
+  });
 }
 
 closeModuleLoadConsoleWindow();

@@ -33,7 +33,7 @@ import {
 import { fakeFetch, json } from "./helpers.ts";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-const noSleep: AntigravityStreamDeps = { sleep: async () => undefined, env: {} };
+const noSleep: AntigravityStreamDeps = { sleep: () => Promise.resolve(), env: {} };
 
 const tools: Tool[] = [
   {
@@ -107,7 +107,33 @@ function catalogWithEnum(): AntigravityCatalog {
   };
 }
 
-afterEach(() => setActiveCatalog(undefined));
+const UNION_TOOL: Tool = {
+  name: "browse",
+  description: "Browse.",
+  parameters: {
+    type: "object",
+    properties: {
+      qa: {
+        anyOf: [
+          {
+            type: "object",
+            properties: { attached: { const: true } },
+            required: ["attached"],
+          },
+          {
+            type: "object",
+            properties: { attached: { const: false }, url: { type: "string" } },
+            required: ["url"],
+          },
+        ],
+      },
+    },
+  },
+};
+
+afterEach(() => {
+  setActiveCatalog(undefined);
+});
 
 describe("streamGenerateContent request", () => {
   it("has the captured envelope key set and identity values", async () => {
@@ -179,7 +205,9 @@ describe("streamGenerateContent request", () => {
     assert.equal(call?.headers.get("user-agent"), buildAntigravityUserAgent());
     assert.equal(call?.headers.get("content-type"), "application/json");
   });
+});
 
+describe("streamGenerateContent request identity", () => {
   it("omits model_enum when the catalog has none and adds no toolConfig by default", async () => {
     const respond = await captureSse();
     const fake = fakeFetch(respond);
@@ -248,7 +276,9 @@ describe("streamGenerateContent request", () => {
     );
     assert.notEqual(stringAt(sentBodies(other)[0], "request", "sessionId"), ids(turn1)[0]);
   });
+});
 
+describe("streamGenerateContent payload overrides and option shapes", () => {
   it("sends the onPayload replacement", async () => {
     const respond = await captureSse();
     const fake = fakeFetch(respond);
@@ -319,36 +349,15 @@ describe("streamGenerateContent request", () => {
     assert.equal(result.model, "gemini-3.8-flash");
     assert.equal(fake.calls.length, 1);
   });
+});
 
+describe("streamGenerateContent tool schemas", () => {
   it("sends Claude tools as JSON Schema, unions included, with explicit tool-call ids", async () => {
     const respond = await captureSse();
     const fake = fakeFetch(respond);
-    const unionTool: Tool = {
-      name: "browse",
-      description: "Browse.",
-      parameters: {
-        type: "object",
-        properties: {
-          qa: {
-            anyOf: [
-              {
-                type: "object",
-                properties: { attached: { const: true } },
-                required: ["attached"],
-              },
-              {
-                type: "object",
-                properties: { attached: { const: false }, url: { type: "string" } },
-                required: ["url"],
-              },
-            ],
-          },
-        },
-      },
-    };
     const context: Context = {
       systemPrompt: "sys",
-      tools: [...tools, unionTool],
+      tools: [...tools, UNION_TOOL],
       messages: [
         { role: "user", content: "read it", timestamp: 1 },
         assistant("claude-opus-5-5", [
@@ -400,7 +409,9 @@ describe("streamGenerateContent request", () => {
     assert.equal(at(sent, "request", "labels", "used_claude"), "true");
     assert.equal(at(sent, "request", "labels", "used_non_gemini_model"), "true");
   });
+});
 
+describe("streamGenerateContent system prompt and headers", () => {
   it("moves the system prompt into the first user turn only when switched on", async () => {
     const respond = await captureSse();
     const fake = fakeFetch(respond);

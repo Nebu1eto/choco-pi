@@ -1,0 +1,1131 @@
+{
+  "full Codex turn with every item kind": {
+    "pushed": [
+      "{\"type\":\"thinking_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"Plan\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\" it.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":\"\\n\\nThen act.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"Plan it.\\n\\nThen act.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"text_start\",\"contentIndex\":1,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\"Hello\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\" world\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":1,\"delta\":\" No.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"text_end\",\"contentIndex\":1,\"content\":\"Hello world No.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":2,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\",\"namespace\":\"files\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\\\"path\\\":\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"{\\\"path\\\":\",\"namespace\":\"files\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"\\\"a.ts\\\"\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"partialJson\":\"{\\\"path\\\":\\\"a.ts\\\"\",\"namespace\":\"files\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"}\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"partialJson\":\"{\\\"path\\\":\\\"a.ts\\\"}\",\"namespace\":\"files\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":3,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":3,\"delta\":\"{\\\"patch\\\":\\\"*** Begin\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"*** Begin\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":3,\"delta\":\" \\\\\\\"Patch\\\\\\\"\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"*** Begin \\\"Patch\\\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":3,\"delta\":\"\\\"}\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"*** Begin \\\"Patch\\\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":3,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"*** Begin \\\"Patch\\\"\"},\"namespace\":\"patch\"},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Plan it.\\n\\nThen act.\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_1\\\",\\\"summary\\\":[{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Plan it.\\\"},{\\\"type\\\":\\\"summary_text\\\",\\\"text\\\":\\\"Then act.\\\"}],\\\"encrypted_content\\\":\\\"enc\\\"}\"},{\"type\":\"text\",\"text\":\"Hello world No.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_1\\\",\\\"phase\\\":\\\"final_answer\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_1|fc_1\",\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"},\"namespace\":\"files\"},{\"type\":\"toolCall\",\"id\":\"call_2|ctc_1\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"*** Begin \\\"Patch\\\"\"},\"namespace\":\"patch\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_1\"}}"
+    ],
+    "items": [
+      "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan it.\"},{\"type\":\"summary_text\",\"text\":\"Then act.\"}],\"encrypted_content\":\"enc\"}",
+      "{\"type\":\"message\",\"id\":\"msg_1\",\"phase\":\"final_answer\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\",\"annotations\":[]},{\"type\":\"refusal\",\"refusal\":\" No.\"}]}",
+      "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.ts\\\"}\",\"namespace\":\"files\"}",
+      "{\"type\":\"custom_tool_call\",\"id\":\"ctc_1\",\"call_id\":\"call_2\",\"name\":\"apply_patch\",\"input\":\"*** Begin \\\"Patch\\\"\",\"namespace\":\"patch\"}",
+      "{\"type\":\"image_generation_call\",\"id\":\"ig_1\",\"status\":\"completed\",\"result\":\"aW1hZ2U=\",\"revised_prompt\":\"A fox.\"}",
+      "{\"type\":\"image_generation_call\",\"id\":\"\",\"status\":\"completed\",\"result\":null}",
+      "{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\"}}",
+      "{\"type\":\"tool_search_call\",\"id\":\"ts_1\",\"call_id\":\"call_ts\",\"arguments\":{\"query\":\"x\"}}"
+    ],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "Plan it.\n\nThen act.",
+          "thinkingSignature": "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan it.\"},{\"type\":\"summary_text\",\"text\":\"Then act.\"}],\"encrypted_content\":\"enc\"}"
+        },
+        {
+          "type": "text",
+          "text": "Hello world No.",
+          "textSignature": "{\"v\":1,\"id\":\"msg_1\",\"phase\":\"final_answer\"}"
+        },
+        {
+          "type": "toolCall",
+          "id": "call_1|fc_1",
+          "name": "read",
+          "arguments": {
+            "path": "a.ts"
+          },
+          "namespace": "files"
+        },
+        {
+          "type": "toolCall",
+          "id": "call_2|ctc_1",
+          "name": "apply_patch",
+          "arguments": {
+            "patch": "*** Begin \"Patch\""
+          },
+          "namespace": "patch"
+        },
+        {
+          "type": "image_generation_call",
+          "item": {
+            "type": "image_generation_call",
+            "id": "ig_1",
+            "status": "completed",
+            "result": "aW1hZ2U=",
+            "revised_prompt": "A fox."
+          }
+        },
+        {
+          "type": "web_search_call",
+          "item": {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {
+              "type": "search"
+            }
+          }
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 600,
+        "output": 200,
+        "cacheRead": 300,
+        "cacheWrite": 100,
+        "totalTokens": 1200,
+        "cost": {
+          "input": 0.0014999999999999998,
+          "output": 0.001,
+          "cacheRead": 0.00037499999999999995,
+          "cacheWrite": 0.0000625,
+          "total": 0.0029374999999999996,
+          "totalFromProvider": false
+        },
+        "reasoning": 50
+      },
+      "stopReason": "toolUse",
+      "timestamp": 0,
+      "responseId": "resp_1",
+      "endTurn": false,
+      "rawStopReason": "completed"
+    }
+  },
+  "items completed without streamed additions": {
+    "pushed": [
+      "{\"type\":\"thinking_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":\"\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"text_start\",\"contentIndex\":1,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"text_end\",\"contentIndex\":1,\"content\":\"Done.\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":2,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":2,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":3,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":3,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":4,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_5|\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"raw\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":4,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_5|\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"raw\"}},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_5|\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"raw\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":5,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_5|\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"raw\"}},{\"type\":\"toolCall\",\"id\":\"call_6|\",\"name\":\"other_grammar\",\"arguments\":{\"input\":\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":5,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_6|\",\"name\":\"other_grammar\",\"arguments\":{\"input\":\"\"}},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"thinkingSignature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"id\\\":\\\"rs_2\\\",\\\"summary\\\":[]}\"},{\"type\":\"text\",\"text\":\"Done.\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_2\\\"}\"},{\"type\":\"toolCall\",\"id\":\"call_3|fc_2\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_4|fc_3\",\"name\":\"read\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"call_5|\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"raw\"}},{\"type\":\"toolCall\",\"id\":\"call_6|\",\"name\":\"other_grammar\",\"arguments\":{\"input\":\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0,\"responseId\":\"resp_2\"}}"
+    ],
+    "items": [
+      "{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[]}",
+      "{\"type\":\"message\",\"id\":\"msg_2\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}",
+      "{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_3\",\"name\":\"read\",\"arguments\":\"\"}",
+      "{\"type\":\"function_call\",\"id\":\"fc_3\",\"call_id\":\"call_4\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}",
+      "{\"type\":\"custom_tool_call\",\"call_id\":\"call_5\",\"name\":\"apply_patch\",\"input\":\"raw\"}",
+      "{\"type\":\"custom_tool_call\",\"call_id\":\"call_6\",\"name\":\"other_grammar\",\"input\":\"\"}"
+    ],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "",
+          "thinkingSignature": "{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[]}"
+        },
+        {
+          "type": "text",
+          "text": "Done.",
+          "textSignature": "{\"v\":1,\"id\":\"msg_2\"}"
+        },
+        {
+          "type": "toolCall",
+          "id": "call_3|fc_2",
+          "name": "read",
+          "arguments": {}
+        },
+        {
+          "type": "toolCall",
+          "id": "call_4|fc_3",
+          "name": "read",
+          "arguments": {}
+        },
+        {
+          "type": "toolCall",
+          "id": "call_5|",
+          "name": "apply_patch",
+          "arguments": {
+            "patch": "raw"
+          }
+        },
+        {
+          "type": "toolCall",
+          "id": "call_6|",
+          "name": "other_grammar",
+          "arguments": {
+            "input": ""
+          }
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 10,
+        "output": 5,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0.000009999999999999999,
+          "output": 0.00001,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0.000019999999999999998,
+          "totalFromProvider": false
+        },
+        "reasoning": 0
+      },
+      "stopReason": "toolUse",
+      "timestamp": 0,
+      "responseId": "resp_2",
+      "rawStopReason": "completed"
+    }
+  },
+  "out of order message parts": {
+    "pushed": [
+      "{\"type\":\"text_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"B\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"b\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"AaBb\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "AaBb"
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "stop",
+      "timestamp": 0,
+      "rawStopReason": "completed"
+    }
+  },
+  "events without output indexes": {
+    "pushed": [
+      "{\"type\":\"text_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Hi\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"Hi\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\",\"textSignature\":\"{\\\"v\\\":1,\\\"id\\\":\\\"msg_5\\\"}\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [
+      "{\"type\":\"message\",\"id\":\"msg_5\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}",
+      "{\"type\":\"compaction\",\"encrypted_content\":\"c\"}"
+    ],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Hi",
+          "textSignature": "{\"v\":1,\"id\":\"msg_5\"}"
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "stop",
+      "timestamp": 0,
+      "rawStopReason": "completed"
+    }
+  },
+  "partial function call arguments": {
+    "pushed": [
+      "{\"type\":\"toolcall_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_7|fc_4\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"{\\\"a\\\":1\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\",\\\"b\\\":[1,\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_7|fc_4\",\"name\":\"read\",\"arguments\":{\"a\":1,\"b\":[1]},\"partialJson\":\"{\\\"a\\\":1,\\\"b\\\":[1,\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"not json\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_7|fc_4\",\"name\":\"read\",\"arguments\":{\"c\":true},\"partialJson\":\"{\\\"c\\\":true}not json\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_end\",\"contentIndex\":0,\"toolCall\":{\"type\":\"toolCall\",\"id\":\"call_7|fc_4\",\"name\":\"read\",\"arguments\":{\"c\":true}},\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_7|fc_4\",\"name\":\"read\",\"arguments\":{\"c\":true}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [
+      "{\"type\":\"function_call\",\"id\":\"fc_4\",\"call_id\":\"call_7\",\"name\":\"read\",\"arguments\":\"{}\"}"
+    ],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "toolCall",
+          "id": "call_7|fc_4",
+          "name": "read",
+          "arguments": {
+            "c": true
+          }
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 0,
+      "rawStopReason": "completed"
+    }
+  },
+  "dangling tool calls on a closed mapped stream": {
+    "pushed": [
+      "{\"type\":\"text_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":1,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":2,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\\\"patch\\\":\\\"partial\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"partial\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"thinking_start\",\"contentIndex\":3,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"partial\"}},{\"type\":\"thinking\",\"thinking\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": ""
+        },
+        {
+          "type": "thinking",
+          "thinking": ""
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    }
+  },
+  "dangling tool calls on a closed Codex stream": {
+    "pushed": [
+      "{\"type\":\"text_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":1,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_start\",\"contentIndex\":2,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":2,\"delta\":\"{\\\"patch\\\":\\\"partial\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"partial\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"thinking_start\",\"contentIndex\":3,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_8|fc_5\",\"name\":\"read\",\"arguments\":{},\"partialJson\":\"\"},{\"type\":\"toolCall\",\"id\":\"call_9|ctc_2\",\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"partial\"}},{\"type\":\"thinking\",\"thinking\":\"\"}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": ""
+        },
+        {
+          "type": "thinking",
+          "thinking": ""
+        }
+      ],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "Stream closed before response.completed"
+    }
+  },
+  "non-monotonic custom tool input": {
+    "pushed": [
+      "{\"type\":\"toolcall_start\",\"contentIndex\":0,\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_10|\",\"name\":\"apply_patch\",\"arguments\":{\"input\":\"abc\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}",
+      "{\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":\"{\\\"input\\\":\\\"abcabc\",\"partial\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_10|\",\"name\":\"apply_patch\",\"arguments\":{\"input\":\"abcabc\"}}],\"api\":\"openai-codex-responses\",\"provider\":\"openai-codex\",\"model\":\"gpt-5.5\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"pending\",\"timestamp\":0}}"
+    ],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "grammar tool input for property \"input\" changed non-monotonically"
+    }
+  },
+  "incomplete at max output tokens": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "length",
+      "timestamp": 0,
+      "rawStopReason": "incomplete.max_output_tokens"
+    }
+  },
+  "incomplete for another reason": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "error",
+      "timestamp": 0,
+      "rawStopReason": "incomplete.content_filter",
+      "errorMessage": "Response incomplete: content_filter"
+    }
+  },
+  "incomplete without a reason": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "error",
+      "timestamp": 0,
+      "rawStopReason": "incomplete",
+      "errorMessage": "Response incomplete without a provider reason"
+    }
+  },
+  "completion without a response": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    }
+  },
+  "completion with an unknown Codex status": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    }
+  },
+  "completion with an unknown mapped status": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0,
+      "rawStopReason": "weird"
+    },
+    "error": {
+      "name": "Error",
+      "message": "Unhandled stop reason: weird"
+    }
+  },
+  "cancelled completion": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0,
+          "totalFromProvider": false
+        }
+      },
+      "stopReason": "error",
+      "timestamp": 0,
+      "responseId": "resp_c",
+      "rawStopReason": "cancelled"
+    }
+  },
+  "mapped error event with details": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "bad_request: Broken."
+    }
+  },
+  "mapped error event without details": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "Unknown error"
+    }
+  },
+  "mapped failure with an error": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "server_error: Boom."
+    }
+  },
+  "mapped failure with an empty error": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "unknown: no message"
+    }
+  },
+  "mapped failure with incomplete details": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "incomplete: interrupted"
+    }
+  },
+  "mapped failure without details": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "Error",
+      "message": "Unknown error (no error details in response)"
+    }
+  },
+  "Codex rate limit error": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "CodexApiError",
+      "message": "Codex error: Try again in 2s."
+    }
+  },
+  "Codex failed response": {
+    "pushed": [],
+    "items": [],
+    "output": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-codex-responses",
+      "provider": "openai-codex",
+      "model": "gpt-5.5",
+      "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0
+        }
+      },
+      "stopReason": "pending",
+      "timestamp": 0
+    },
+    "error": {
+      "name": "CodexApiError",
+      "message": "Codex response failed"
+    }
+  },
+  "proxy gpt-5.4": {
+    "requests": [
+      {
+        "url": "https://proxy.invalid/v1/responses",
+        "authorization": "Bearer fixture-key",
+        "body": {
+          "model": "gpt-5.4",
+          "store": false,
+          "stream": true,
+          "instructions": "Proxy instructions.",
+          "input": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "Patch it."
+                }
+              ]
+            }
+          ],
+          "text": {
+            "verbosity": "low"
+          },
+          "include": ["reasoning.encrypted_content"],
+          "tool_choice": "auto",
+          "parallel_tool_calls": true,
+          "tools": [
+            {
+              "type": "function",
+              "name": "read",
+              "description": "Read a file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["path"]
+              },
+              "strict": null
+            },
+            {
+              "type": "custom",
+              "name": "apply_patch",
+              "description": "Apply a patch.",
+              "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": "start: /.+/"
+              }
+            }
+          ],
+          "reasoning": {
+            "effort": "none"
+          }
+        }
+      }
+    ],
+    "eventTypes": [
+      "start",
+      "text_start",
+      "text_delta",
+      "text_end",
+      "toolcall_start",
+      "toolcall_end",
+      "done"
+    ],
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Patching.",
+          "textSignature": "{\"v\":1,\"id\":\"msg_p\"}"
+        },
+        {
+          "type": "toolCall",
+          "id": "call_p|ctc_p",
+          "name": "apply_patch",
+          "arguments": {
+            "input": "*** Begin Patch"
+          }
+        }
+      ],
+      "api": "openai-responses",
+      "provider": "fixture-provider",
+      "model": "gpt-5.4",
+      "usage": {
+        "input": 7,
+        "output": 3,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0.000007,
+          "output": 0.000006,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0.000013000000000000001,
+          "totalFromProvider": false
+        },
+        "reasoning": 0
+      },
+      "stopReason": "toolUse",
+      "timestamp": 0,
+      "responseId": "resp_p",
+      "rawStopReason": "completed",
+      "durationMs": 0
+    }
+  },
+  "proxy gpt-5.6-sol": {
+    "requests": [
+      {
+        "url": "https://proxy.invalid/v1/responses",
+        "authorization": "Bearer fixture-key",
+        "body": {
+          "model": "gpt-5.6-sol",
+          "store": false,
+          "stream": true,
+          "instructions": "Proxy instructions.",
+          "input": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "input_text",
+                  "text": "Patch it."
+                }
+              ]
+            }
+          ],
+          "text": {
+            "verbosity": "low"
+          },
+          "include": ["reasoning.encrypted_content"],
+          "tool_choice": "auto",
+          "parallel_tool_calls": true,
+          "tools": [
+            {
+              "type": "function",
+              "name": "read",
+              "description": "Read a file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["path"]
+              },
+              "strict": null
+            },
+            {
+              "type": "custom",
+              "name": "apply_patch",
+              "description": "Apply a patch.",
+              "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": "start: /.+/"
+              }
+            }
+          ],
+          "reasoning": {
+            "effort": "none"
+          }
+        }
+      }
+    ],
+    "eventTypes": [
+      "start",
+      "text_start",
+      "text_delta",
+      "text_end",
+      "toolcall_start",
+      "toolcall_end",
+      "done"
+    ],
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "Patching.",
+          "textSignature": "{\"v\":1,\"id\":\"msg_p\"}"
+        },
+        {
+          "type": "toolCall",
+          "id": "call_p|ctc_p",
+          "name": "apply_patch",
+          "arguments": {
+            "input": "*** Begin Patch"
+          }
+        }
+      ],
+      "api": "openai-responses",
+      "provider": "fixture-provider",
+      "model": "gpt-5.6-sol",
+      "usage": {
+        "input": 7,
+        "output": 3,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+          "input": 0.000007,
+          "output": 0.000006,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 0.000013000000000000001,
+          "totalFromProvider": false
+        },
+        "reasoning": 0
+      },
+      "stopReason": "toolUse",
+      "timestamp": 0,
+      "responseId": "resp_p",
+      "rawStopReason": "completed",
+      "durationMs": 0
+    }
+  }
+}

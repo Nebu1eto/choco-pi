@@ -91,92 +91,90 @@ function findingSpan(finding: RecordedFinding): { start: number; end: number } |
 
 type Draft = PlacedItem & { start?: number };
 
+function placeInHunk(hunkId: string, lineIndex: number | undefined): ItemPlace {
+  return lineIndex === undefined ? { kind: "header", hunkId } : { kind: "line", hunkId, lineIndex };
+}
+
+function findingDraft(
+  finding: RecordedFinding,
+  file: DiffFile | undefined,
+  hunks: readonly DiffHunk[],
+): Draft {
+  const item: ViewItem = { kind: "finding", id: findingItemId(finding), finding };
+  const span = findingSpan(finding);
+  if (!file) {
+    const draft: Draft = { item, place: { kind: "end" } };
+    if (span) draft.start = span.start;
+    return draft;
+  }
+  if (!span) return { item, place: { kind: "before", hunkIndex: 0 } };
+  const hunk = hunks.find((entry) => hunkContains(entry, span.start));
+  if (hunk) return { item, place: placeInHunk(hunk.id, insertionLine(hunk, span.end)) };
+  const next = hunks.findIndex((entry) => entry.newStart > span.start);
+  return {
+    item,
+    place: { kind: "before", hunkIndex: next < 0 ? hunks.length : next },
+    line: span.end,
+    start: span.start,
+  };
+}
+
+function locateComment(comment: PaneComment, file: DiffFile): CommentPlacement {
+  try {
+    return comment.locate(file);
+  } catch (error) {
+    return {
+      status: "outdated",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+function commentDraft(
+  comment: PaneComment,
+  file: DiffFile | undefined,
+  hunks: readonly DiffHunk[],
+  hunkIndex: ReadonlyMap<string, number>,
+): Draft {
+  const id = commentItemId(comment);
+  if (!file) {
+    return { item: { kind: "comment", id, comment }, place: { kind: "end" }, start: comment.line };
+  }
+  const placement = locateComment(comment, file);
+  const hunk =
+    placement.status === "placed" ? hunks[hunkIndex.get(placement.hunkId) ?? -1] : undefined;
+  if (placement.status !== "placed" || !hunk) {
+    const message =
+      placement.status === "outdated" ? placement.message : "Its hunk is not in this diff.";
+    return {
+      item: { kind: "comment", id, comment, outdated: message },
+      place: { kind: "end" },
+      start: comment.line,
+    };
+  }
+  const lineIndex = commentLineIndex(hunk, placement.side, placement.line);
+  return {
+    item: {
+      kind: "comment",
+      id,
+      comment,
+      placedRange: { start: placement.startLine, end: placement.line },
+    },
+    place: placeInHunk(hunk.id, lineIndex < 0 ? undefined : lineIndex),
+  };
+}
+
 export function placeItems(
   findings: readonly RecordedFinding[],
   comments: readonly PaneComment[],
   file: DiffFile | undefined,
 ): FileItems {
-  const drafts: Draft[] = [];
   const hunks = file?.hunks ?? [];
   const hunkIndex = new Map(hunks.map((hunk, index) => [hunk.id, index]));
-  for (const finding of findings) {
-    const item: ViewItem = { kind: "finding", id: findingItemId(finding), finding };
-    const span = findingSpan(finding);
-    if (!file) {
-      const draft: Draft = { item, place: { kind: "end" } };
-      if (span) draft.start = span.start;
-      drafts.push(draft);
-      continue;
-    }
-    if (!span) {
-      drafts.push({ item, place: { kind: "before", hunkIndex: 0 } });
-      continue;
-    }
-    const hunk = hunks.find((entry) => hunkContains(entry, span.start));
-    if (hunk) {
-      const after = insertionLine(hunk, span.end);
-      drafts.push({
-        item,
-        place:
-          after === undefined
-            ? { kind: "header", hunkId: hunk.id }
-            : { kind: "line", hunkId: hunk.id, lineIndex: after },
-      });
-      continue;
-    }
-    const next = hunks.findIndex((entry) => entry.newStart > span.start);
-    drafts.push({
-      item,
-      place: { kind: "before", hunkIndex: next < 0 ? hunks.length : next },
-      line: span.end,
-      start: span.start,
-    });
-  }
-  for (const comment of comments) {
-    const id = commentItemId(comment);
-    if (!file) {
-      drafts.push({
-        item: { kind: "comment", id, comment },
-        place: { kind: "end" },
-        start: comment.line,
-      });
-      continue;
-    }
-    let placement: CommentPlacement;
-    try {
-      placement = comment.locate(file);
-    } catch (error) {
-      placement = {
-        status: "outdated",
-        message: error instanceof Error ? error.message : String(error),
-      };
-    }
-    const hunk =
-      placement.status === "placed" ? hunks[hunkIndex.get(placement.hunkId) ?? -1] : undefined;
-    if (placement.status !== "placed" || !hunk) {
-      const message =
-        placement.status === "outdated" ? placement.message : "Its hunk is not in this diff.";
-      drafts.push({
-        item: { kind: "comment", id, comment, outdated: message },
-        place: { kind: "end" },
-        start: comment.line,
-      });
-      continue;
-    }
-    const lineIndex = commentLineIndex(hunk, placement.side, placement.line);
-    drafts.push({
-      item: {
-        kind: "comment",
-        id,
-        comment,
-        placedRange: { start: placement.startLine, end: placement.line },
-      },
-      place:
-        lineIndex < 0
-          ? { kind: "header", hunkId: hunk.id }
-          : { kind: "line", hunkId: hunk.id, lineIndex },
-    });
-  }
+  const drafts: Draft[] = [
+    ...findings.map((finding) => findingDraft(finding, file, hunks)),
+    ...comments.map((comment) => commentDraft(comment, file, hunks, hunkIndex)),
+  ];
   return arrange(drafts, hunks);
 }
 
@@ -197,7 +195,7 @@ function arrange(drafts: Draft[], hunks: readonly DiffHunk[]): FileItems {
     const low = previous ? hunkEnd(previous) + 1 : 1;
     const high = next ? next.newStart - (next.newLines > 0 ? 1 : 0) : Number.MAX_SAFE_INTEGER;
     let from = Math.max(low, start - EXCERPT_RADIUS);
-    if (current && current.hunkIndex === at && from <= current.to + 1) {
+    if (current?.hunkIndex === at && from <= current.to + 1) {
       const to = Math.min(high, Math.max(current.to, end + EXCERPT_RADIUS));
       if (to - current.from + 1 <= MAX_EXCERPT_LINES) {
         current.to = to;
@@ -229,6 +227,7 @@ function arrange(drafts: Draft[], hunks: readonly DiffHunk[]): FileItems {
       case "line":
         return [2 * (indexOf.get(place.hunkId) ?? hunks.length) + 1, place.lineIndex, 0];
       case "end":
+      default:
         return [2 * hunks.length + 3, draft.start ?? 0, 0];
     }
   };
@@ -289,94 +288,111 @@ function paragraph(
     .map((line) => `${indent}${paint(line)}`);
 }
 
+type ItemFrame = { marker: string; detailIndent: string };
+
+type ItemText = { first: string; rest: string[] };
+
+function findingDetails(
+  finding: RecordedFinding,
+  drawing: ItemDrawing,
+  detailIndent: string,
+): string[] {
+  const { styler, width } = drawing;
+  const muted = (text: string) => styler.fg("muted", text);
+  const rest = paragraph(finding.invariant, width, detailIndent, (text) => styler.fg("text", text));
+  if (finding.reproduction.trim().length > 0) {
+    rest.push(...paragraph(`Reproduction: ${finding.reproduction}`, width, detailIndent, muted));
+  }
+  if (finding.angle !== undefined && finding.angle.trim().length > 0) {
+    rest.push(...paragraph(`Angle: ${finding.angle}`, width, detailIndent, muted));
+  }
+  const verdict = [
+    drawing.verdict === undefined ? "" : `verdict ${drawing.verdict}`,
+    finding.outcome === undefined ? "" : `outcome ${finding.outcome}`,
+    `evidence ${finding.evidence}`,
+  ].filter((part) => part.length > 0);
+  rest.push(...paragraph(`Review: ${verdict.join(" · ")}`, width, detailIndent, muted));
+  rest.push(
+    ...paragraph(`Work task: ${finding.workTask} (${finding.agentId})`, width, detailIndent, muted),
+  );
+  if (drawing.mayBeOutdated) {
+    rest.push(
+      ...paragraph(
+        "May be outdated: the file changed after the review.",
+        width,
+        detailIndent,
+        (text) => styler.fg("warning", text),
+      ),
+    );
+  }
+  return rest;
+}
+
+function findingText(finding: RecordedFinding, drawing: ItemDrawing, frame: ItemFrame): ItemText {
+  const { styler } = drawing;
+  const color = severityColor(finding);
+  if (!drawing.open) {
+    const claim = finding.invariant.split("\n")[0] ?? "";
+    const first = styler.fg(
+      color,
+      safe(`${frame.marker} ⚑ ${finding.severity} ${finding.workTask}: ${claim}`),
+    );
+    return { first, rest: [] };
+  }
+  const range = rangeText(finding.startLine, finding.endLine);
+  const outcome = finding.outcome ? ` [${finding.outcome}]` : "";
+  const outdated = drawing.mayBeOutdated ? " (may be outdated)" : "";
+  const first = styler.fg(
+    color,
+    safe(
+      `${frame.marker} ⚑ ${finding.severity} ${finding.class} ${finding.id}${range ? ` ${range}` : ""}${outcome}${outdated}`,
+    ),
+  );
+  return { first, rest: findingDetails(finding, drawing, frame.detailIndent) };
+}
+
+function commentText(
+  item: Extract<ViewItem, { kind: "comment" }>,
+  drawing: ItemDrawing,
+  frame: ItemFrame,
+): ItemText {
+  const { styler, width } = drawing;
+  const comment = item.comment;
+  const color: PaneColor = item.outdated === undefined ? "accent" : "dim";
+  const range = item.placedRange
+    ? rangeText(item.placedRange.start, item.placedRange.end)
+    : rangeText(comment.startLine ?? comment.line, comment.line);
+  const state = item.outdated === undefined ? "" : " (outdated)";
+  if (!drawing.open) {
+    const text = comment.body.split("\n")[0] ?? "";
+    return {
+      first: styler.fg(color, safe(`${frame.marker} ● ${range}${state} ${text}`)),
+      rest: [],
+    };
+  }
+  const first = styler.fg(color, safe(`${frame.marker} ● ${range}${state} · ${comment.label}`));
+  const dim = (text: string) => styler.fg("dim", text);
+  const body = item.outdated === undefined ? (text: string) => styler.fg("muted", text) : dim;
+  const rest = paragraph(comment.body, width, frame.detailIndent, body);
+  if (item.outdated !== undefined) {
+    rest.push(...paragraph(`Outdated: ${item.outdated}`, width, frame.detailIndent, dim));
+  }
+  return { first, rest };
+}
+
 export function itemLines(item: ViewItem, drawing: ItemDrawing): string[] {
-  const { styler, width, open } = drawing;
-  const marker = open ? "▾" : "▸";
+  const { styler, width } = drawing;
   const pad = " ".repeat(
     itemTextColumn(drawing.textColumn ?? BODY_INDENT.length, width) - BODY_INDENT.length,
   );
-  const detailIndent = `${pad}${BODY_INDENT}    `;
-  const muted = (text: string) => styler.fg("muted", text);
-  let first: string;
-  const rest: string[] = [];
-  if (item.kind === "finding") {
-    const finding = item.finding;
-    const color = severityColor(finding);
-    const range = rangeText(finding.startLine, finding.endLine);
-    if (!open) {
-      const claim = finding.invariant.split("\n")[0] ?? "";
-      first = styler.fg(
-        color,
-        safe(`${marker} ⚑ ${finding.severity} ${finding.workTask}: ${claim}`),
-      );
-    } else {
-      const outcome = finding.outcome ? ` [${finding.outcome}]` : "";
-      const outdated = drawing.mayBeOutdated ? " (may be outdated)" : "";
-      first = styler.fg(
-        color,
-        safe(
-          `${marker} ⚑ ${finding.severity} ${finding.class} ${finding.id}${range ? ` ${range}` : ""}${outcome}${outdated}`,
-        ),
-      );
-      rest.push(
-        ...paragraph(finding.invariant, width, detailIndent, (text) => styler.fg("text", text)),
-      );
-      if (finding.reproduction.trim().length > 0) {
-        rest.push(
-          ...paragraph(`Reproduction: ${finding.reproduction}`, width, detailIndent, muted),
-        );
-      }
-      if (finding.angle !== undefined && finding.angle.trim().length > 0) {
-        rest.push(...paragraph(`Angle: ${finding.angle}`, width, detailIndent, muted));
-      }
-      const verdict = [
-        drawing.verdict === undefined ? "" : `verdict ${drawing.verdict}`,
-        finding.outcome === undefined ? "" : `outcome ${finding.outcome}`,
-        `evidence ${finding.evidence}`,
-      ].filter((part) => part.length > 0);
-      rest.push(...paragraph(`Review: ${verdict.join(" · ")}`, width, detailIndent, muted));
-      rest.push(
-        ...paragraph(
-          `Work task: ${finding.workTask} (${finding.agentId})`,
-          width,
-          detailIndent,
-          muted,
-        ),
-      );
-      if (drawing.mayBeOutdated) {
-        rest.push(
-          ...paragraph(
-            "May be outdated: the file changed after the review.",
-            width,
-            detailIndent,
-            (text) => styler.fg("warning", text),
-          ),
-        );
-      }
-    }
-  } else {
-    const comment = item.comment;
-    const color: PaneColor = item.outdated === undefined ? "accent" : "dim";
-    const range = item.placedRange
-      ? rangeText(item.placedRange.start, item.placedRange.end)
-      : rangeText(comment.startLine ?? comment.line, comment.line);
-    const state = item.outdated === undefined ? "" : " (outdated)";
-    if (!open) {
-      const text = comment.body.split("\n")[0] ?? "";
-      first = styler.fg(color, safe(`${marker} ● ${range}${state} ${text}`));
-    } else {
-      first = styler.fg(color, safe(`${marker} ● ${range}${state} · ${comment.label}`));
-      const body = item.outdated === undefined ? muted : (text: string) => styler.fg("dim", text);
-      rest.push(...paragraph(comment.body, width, detailIndent, body));
-      if (item.outdated !== undefined) {
-        rest.push(
-          ...paragraph(`Outdated: ${item.outdated}`, width, detailIndent, (text) =>
-            styler.fg("dim", text),
-          ),
-        );
-      }
-    }
-  }
+  const frame: ItemFrame = {
+    marker: drawing.open ? "▾" : "▸",
+    detailIndent: `${pad}${BODY_INDENT}    `,
+  };
+  const { first, rest } =
+    item.kind === "finding"
+      ? findingText(item.finding, drawing, frame)
+      : commentText(item, drawing, frame);
   const lead = drawing.selected ? styler.fg("accent", "▶ ") : BODY_INDENT;
   const head = truncateToWidth(`${lead}${first}`, Math.max(1, width - pad.length), "…");
   return [

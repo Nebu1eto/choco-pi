@@ -6,6 +6,7 @@ import {
   submitSessionDelivery,
 } from "../profile/extensions/lib/session-communication.ts";
 import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 
 test("session waits are limited to one five-second grace period", () => {
   assert.equal(SESSION_WAIT_LIMIT_MS, 5_000);
@@ -31,8 +32,9 @@ test("subsequent steering delivery starts while the first receiving turn is unre
         finishFirst = resolve;
       }),
   );
-  submitSessionDelivery(tracker, async () => {
+  submitSessionDelivery(tracker, () => {
     starts.push(2);
+    return Promise.resolve();
   });
 
   assert.deepEqual(starts, [1, 2]);
@@ -55,9 +57,9 @@ test("delivery rejection is observed without blocking later submission", async (
     tracker,
     () => new Promise<void>((_resolve, reject) => (rejectFirst = reject)),
   );
-  submitSessionDelivery(tracker, async () => undefined);
+  submitSessionDelivery(tracker, () => Promise.resolve(undefined));
   rejectFirst?.(new Error("receiver rejected"));
   await Promise.resolve();
   assert.equal(errors.length, 1);
-  assert.match(String(errors[0]), /receiver rejected/);
+  assert.match(errorMessage(errors[0]), /receiver rejected/);
 });

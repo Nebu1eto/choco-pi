@@ -146,6 +146,42 @@ export interface CascadeTierReconcileOptions {
   onResolvedClean?: (neighbor: { filePath: string; serverId: string; publishedAt: number }) => void;
 }
 
+function notifyReconcileOutcome(o: ReconcileOutcome, options: CascadeTierReconcileOptions): void {
+  try {
+    if (o.outcome === "resolved-found" && o.diagnostics?.length) {
+      options.onResolvedFound?.({
+        filePath: o.filePath,
+        serverId: o.serverId,
+        diagnostics: o.diagnostics,
+      });
+    } else if (o.outcome === "resolved-clean" && o.publishedAt != null) {
+      options.onResolvedClean?.({
+        filePath: o.filePath,
+        serverId: o.serverId,
+        publishedAt: o.publishedAt,
+      });
+    }
+  } catch {}
+}
+
+interface ReconcileTally {
+  resolvedFound: number;
+  resolvedClean: number;
+  unresolved: number;
+  ageSumMs: number;
+}
+
+function tallyReconcileOutcomes(outcomes: ReconcileOutcome[]): ReconcileTally {
+  const tally: ReconcileTally = { resolvedFound: 0, resolvedClean: 0, unresolved: 0, ageSumMs: 0 };
+  for (const o of outcomes) {
+    if (o.outcome === "resolved-found") tally.resolvedFound++;
+    else if (o.outcome === "resolved-clean") tally.resolvedClean++;
+    else tally.unresolved++;
+    tally.ageSumMs += o.ageMs;
+  }
+  return tally;
+}
+
 export function registerCascadeTierReconcileTask(
   getLspService: () => Pick<LSPService, "getWarmClientForFile">,
   options: CascadeTierReconcileOptions = {},
@@ -159,34 +195,8 @@ export function registerCascadeTierReconcileTask(
     const outcomes = await reconcileOutstandingCascadeTouches(getLspService());
     if (outcomes.length === 0) return;
 
-    for (const o of outcomes) {
-      try {
-        if (o.outcome === "resolved-found" && o.diagnostics?.length) {
-          options.onResolvedFound?.({
-            filePath: o.filePath,
-            serverId: o.serverId,
-            diagnostics: o.diagnostics,
-          });
-        } else if (o.outcome === "resolved-clean" && o.publishedAt != null) {
-          options.onResolvedClean?.({
-            filePath: o.filePath,
-            serverId: o.serverId,
-            publishedAt: o.publishedAt,
-          });
-        }
-      } catch {}
-    }
-
-    let resolvedFound = 0;
-    let resolvedClean = 0;
-    let unresolved = 0;
-    let ageSumMs = 0;
-    for (const o of outcomes) {
-      if (o.outcome === "resolved-found") resolvedFound++;
-      else if (o.outcome === "resolved-clean") resolvedClean++;
-      else unresolved++;
-      ageSumMs += o.ageMs;
-    }
+    for (const o of outcomes) notifyReconcileOutcome(o, options);
+    const { resolvedFound, resolvedClean, unresolved, ageSumMs } = tallyReconcileOutcomes(outcomes);
     const avgAgeMs = Math.round(ageSumMs / outcomes.length);
 
     logCascade({

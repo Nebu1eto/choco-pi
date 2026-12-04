@@ -4,6 +4,7 @@ import {
   isString,
   type LspBoundaryValue,
 } from "./runtime-guards.ts";
+import { errorCode } from "@choco-pi/shared/value-guards";
 import * as fs from "node:fs";
 import * as readline from "node:readline";
 import { flushLatencyLog, getLatencyLogPath, type LatencyEntry } from "./latency-logger.ts";
@@ -105,20 +106,46 @@ function isEntryObject(value: LspBoundaryValue): value is Partial<LatencyEntry> 
   return !!value && isObjectRecord(value) && !Array.isArray(value);
 }
 
-function isPhaseRecord(value: LspBoundaryValue): value is LatencyEntry {
-  if (!isEntryObject(value)) return false;
+function hasTimedPhase(value: Partial<LatencyEntry>): boolean {
   return (
     value.type === "phase" &&
     isString(value.phase) &&
     value.phase.trim().length > 0 &&
     isFiniteNumber(value.durationMs) &&
     Number.isFinite(value.durationMs) &&
-    value.durationMs >= 0 &&
-    (value.toolName === undefined || isString(value.toolName)) &&
-    (value.ts === undefined || isString(value.ts)) &&
-    (value.startedAt === undefined || isString(value.startedAt)) &&
+    value.durationMs >= 0
+  );
+}
+
+function isOptionalString(value: string | undefined): boolean {
+  return value === undefined || isString(value);
+}
+
+function hasValidPhaseAttribution(value: Partial<LatencyEntry>): boolean {
+  return (
+    isOptionalString(value.toolName) &&
+    isOptionalString(value.ts) &&
+    isOptionalString(value.startedAt) &&
     (value.pid === undefined || (isFiniteNumber(value.pid) && Number.isFinite(value.pid)))
   );
+}
+
+function isPhaseRecord(value: LspBoundaryValue): value is LatencyEntry {
+  if (!isEntryObject(value)) return false;
+  return hasTimedPhase(value) && hasValidPhaseAttribution(value);
+}
+
+interface TimestampBounds {
+  oldest?: { ms: number; iso: string };
+  newest?: { ms: number; iso: string };
+}
+
+function widenTimestampBounds(bounds: TimestampBounds, ts: string | undefined): void {
+  if (!isString(ts)) return;
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return;
+  if (!bounds.oldest || ms < bounds.oldest.ms) bounds.oldest = { ms, iso: ts };
+  if (!bounds.newest || ms > bounds.newest.ms) bounds.newest = { ms, iso: ts };
 }
 
 function isPhaseSample(value: LspBoundaryValue): value is LatencyEntry {
@@ -169,8 +196,7 @@ export function summarizePhaseLatency(
   topN = DEFAULT_PERF_TOP_N,
 ): PhaseLatencyScope {
   const durationsByPhase = new Map<string, number[]>();
-  let oldestTimestamp: { ms: number; iso: string } | undefined;
-  let newestTimestamp: { ms: number; iso: string } | undefined;
+  const bounds: TimestampBounds = {};
   let sampleCount = 0;
 
   for (const entry of entries) {
@@ -181,17 +207,7 @@ export function summarizePhaseLatency(
     durationsByPhase.set(phase, durations);
     sampleCount += 1;
 
-    if (isString(entry.ts)) {
-      const ms = Date.parse(entry.ts);
-      if (Number.isFinite(ms)) {
-        if (!oldestTimestamp || ms < oldestTimestamp.ms) {
-          oldestTimestamp = { ms, iso: entry.ts };
-        }
-        if (!newestTimestamp || ms > newestTimestamp.ms) {
-          newestTimestamp = { ms, iso: entry.ts };
-        }
-      }
-    }
+    widenTimestampBounds(bounds, entry.ts);
   }
 
   const summaries: RawPhaseLatencySummary[] = Array.from(durationsByPhase, ([phase, durations]) => {
@@ -233,10 +249,128 @@ export function summarizePhaseLatency(
   return {
     sampleCount,
     phaseCount: durationsByPhase.size,
-    oldestTs: oldestTimestamp?.iso,
-    newestTs: newestTimestamp?.iso,
+    oldestTs: bounds.oldest?.iso,
+    newestTs: bounds.newest?.iso,
     slowestByP50: rankBy("p50RawMs", "p99RawMs"),
     slowestByP99: rankBy("p99RawMs", "p50RawMs"),
+  };
+}
+
+function emptyPhaseLogTail(): PhaseLogTail {
+  return {
+    logEntries: [],
+    sessionEntries: [],
+    windowTruncated: false,
+    logSamplesTruncated: false,
+    sessionSamplesTruncated: false,
+    totalPhaseSamples: 0,
+    totalSessionPhaseSamples: 0,
+    malformedLines: 0,
+    invalidRecords: 0,
+  };
+}
+
+interface PhaseLineScan {
+  logBuffer: BoundedPhaseEntries;
+  sessionBuffer: BoundedPhaseEntries;
+  malformedLines: number;
+  invalidRecords: number;
+  processId: number;
+  sessionStartedAt: number;
+}
+
+async function startsMidLine(handle: fs.promises.FileHandle, start: number): Promise<boolean> {
+  if (start === 0) return false;
+  const previousByte = Buffer.alloc(1);
+  const { bytesRead } = await handle.read(previousByte, 0, 1, start - 1);
+  return bytesRead === 1 && previousByte[0] !== 0x0a;
+}
+
+function classifyPhaseLine(scan: PhaseLineScan, trimmed: string): void {
+  let value: LspBoundaryValue;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    scan.malformedLines += 1;
+    return;
+  }
+  if (isPhaseSample(value)) {
+    retainEntry(scan.logBuffer, value);
+    if (isCurrentSessionSample(value, scan.processId, scan.sessionStartedAt)) {
+      retainEntry(scan.sessionBuffer, value);
+    }
+    return;
+  }
+  if (!isPhaseRecord(value) && (!isEntryObject(value) || value.type === "phase")) {
+    scan.invalidRecords += 1;
+  }
+}
+
+async function scanPhaseLines(
+  lines: AsyncIterable<string>,
+  scan: PhaseLineScan,
+  discardPartialFirstLine: boolean,
+): Promise<void> {
+  let skipFirst = discardPartialFirstLine;
+  let lineCount = 0;
+  for await (const line of lines) {
+    lineCount += 1;
+    if (lineCount % PARSE_YIELD_EVERY === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (skipFirst) {
+      skipFirst = false;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed) classifyPhaseLine(scan, trimmed);
+  }
+}
+
+async function readPhaseLogWindow(
+  handle: fs.promises.FileHandle,
+  filePath: string,
+  options: { windowBytes: number; maxSamples: number; processId: number; sessionStartedAt: number },
+): Promise<PhaseLogTail> {
+  const stat = await handle.stat();
+  if (!stat.isFile()) {
+    throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${filePath}'`), {
+      code: "EISDIR",
+    });
+  }
+  if (stat.size === 0) return emptyPhaseLogTail();
+
+  const sampleLimit = boundedPositiveInteger(options.maxSamples, MAX_PERF_PHASE_SAMPLES);
+  const start = Math.max(0, stat.size - options.windowBytes);
+  const discardPartialFirstLine = await startsMidLine(handle, start);
+  const stream = handle.createReadStream({
+    start,
+    end: stat.size - 1,
+    autoClose: false,
+    encoding: "utf8",
+  });
+  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const scan: PhaseLineScan = {
+    logBuffer: createPhaseBuffer(sampleLimit),
+    sessionBuffer: createPhaseBuffer(sampleLimit),
+    malformedLines: 0,
+    invalidRecords: 0,
+    processId: options.processId,
+    sessionStartedAt: options.sessionStartedAt,
+  };
+  await scanPhaseLines(lines, scan, discardPartialFirstLine);
+
+  const { logBuffer, sessionBuffer } = scan;
+  return {
+    logEntries: orderedEntries(logBuffer),
+    sessionEntries: orderedEntries(sessionBuffer),
+    windowTruncated: start > 0,
+    logSamplesTruncated: logBuffer.total > sampleLimit,
+    sessionSamplesTruncated: sessionBuffer.total > sampleLimit,
+    totalPhaseSamples: logBuffer.total,
+    totalSessionPhaseSamples: sessionBuffer.total,
+    malformedLines: scan.malformedLines,
+    invalidRecords: scan.invalidRecords,
   };
 }
 
@@ -247,96 +381,17 @@ async function readPhaseLogTail(
   processId: number,
   sessionStartedAt: number,
 ): Promise<PhaseLogTail> {
-  const empty = (): PhaseLogTail => ({
-    logEntries: [],
-    sessionEntries: [],
-    windowTruncated: false,
-    logSamplesTruncated: false,
-    sessionSamplesTruncated: false,
-    totalPhaseSamples: 0,
-    totalSessionPhaseSamples: 0,
-    malformedLines: 0,
-    invalidRecords: 0,
-  });
   let handle: fs.promises.FileHandle | undefined;
   try {
     handle = await fs.promises.open(filePath, "r");
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
-      // SAFETY: The adjacent Error and property-presence checks establish the optional Node error code representation.
-      const notAFile = new Error(
-        `EISDIR: illegal operation on a directory, read '${filePath}'`,
-      ) as NodeJS.ErrnoException;
-      notAFile.code = "EISDIR";
-      throw notAFile;
-    }
-    if (stat.size === 0) return empty();
-
-    const sampleLimit = boundedPositiveInteger(maxSamples, MAX_PERF_PHASE_SAMPLES);
-    const start = Math.max(0, stat.size - windowBytes);
-    let discardPartialFirstLine = false;
-    if (start > 0) {
-      const previousByte = Buffer.alloc(1);
-      const { bytesRead } = await handle.read(previousByte, 0, 1, start - 1);
-      discardPartialFirstLine = bytesRead === 1 && previousByte[0] !== 0x0a;
-    }
-
-    const stream = handle.createReadStream({
-      start,
-      end: stat.size - 1,
-      autoClose: false,
-      encoding: "utf8",
+    return await readPhaseLogWindow(handle, filePath, {
+      windowBytes,
+      maxSamples,
+      processId,
+      sessionStartedAt,
     });
-    const lines = readline.createInterface({
-      input: stream,
-      crlfDelay: Infinity,
-    });
-    const logBuffer = createPhaseBuffer(sampleLimit);
-    const sessionBuffer = createPhaseBuffer(sampleLimit);
-    let malformedLines = 0;
-    let invalidRecords = 0;
-    let lineCount = 0;
-
-    for await (const line of lines) {
-      lineCount += 1;
-      if (lineCount % PARSE_YIELD_EVERY === 0) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
-      if (discardPartialFirstLine) {
-        discardPartialFirstLine = false;
-        continue;
-      }
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const value: unknown = JSON.parse(trimmed);
-        if (isPhaseSample(value)) {
-          retainEntry(logBuffer, value);
-          if (isCurrentSessionSample(value, processId, sessionStartedAt)) {
-            retainEntry(sessionBuffer, value);
-          }
-        } else if (!isPhaseRecord(value) && (!isEntryObject(value) || value.type === "phase")) {
-          invalidRecords += 1;
-        }
-      } catch {
-        malformedLines += 1;
-      }
-    }
-
-    return {
-      logEntries: orderedEntries(logBuffer),
-      sessionEntries: orderedEntries(sessionBuffer),
-      windowTruncated: start > 0,
-      logSamplesTruncated: logBuffer.total > sampleLimit,
-      sessionSamplesTruncated: sessionBuffer.total > sampleLimit,
-      totalPhaseSamples: logBuffer.total,
-      totalSessionPhaseSamples: sessionBuffer.total,
-      malformedLines,
-      invalidRecords,
-    };
   } catch (error) {
-    // SAFETY: The adjacent Error and property-presence checks establish the optional Node error code representation.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty();
+    if (errorCode(error) === "ENOENT") return emptyPhaseLogTail();
     throw error;
   } finally {
     await handle?.close().catch(() => {});

@@ -1,4 +1,4 @@
-import { isFunctionValue, isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
+import { isNumberValue, isObjectValue, isStringValue } from "../boundary.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   buildCodeModeToolsPrompt,
@@ -13,7 +13,7 @@ export function readCodemodePromptOptions(
   pi: ExtensionAPI,
 ): Required<BuildCodeModeToolsPromptOptions> {
   const settings =
-    "getSettings" in pi && isFunctionValue(pi.getSettings) ? pi.getSettings() : undefined;
+    "getSettings" in pi && pi.getSettings instanceof Function ? pi.getSettings() : undefined;
   const codemode =
     settings &&
     isObjectValue(settings) &&
@@ -21,8 +21,8 @@ export function readCodemodePromptOptions(
     isObjectValue(settings.codemode)
       ? settings.codemode
       : undefined;
-  const mode = codemode && codemode["mode"] === "only" ? "only" : "on";
-  const rawBudget = codemode ? codemode["inlineBudget"] : undefined;
+  const mode = codemode?.mode === "only" ? "only" : "on";
+  const rawBudget = codemode ? codemode.inlineBudget : undefined;
   const inlineBudget =
     isNumberValue(rawBudget) && Number.isFinite(rawBudget) && rawBudget >= 0
       ? rawBudget

@@ -1,4 +1,4 @@
-import type { AuthMethod } from "@agentclientprotocol/sdk";
+import type { AuthMethod } from "@agentclientprotocol/sdk/unstable";
 import { isAbsolute } from "node:path";
 import { standaloneHome } from "@choco-pi/shared/pi-paths";
 

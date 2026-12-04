@@ -47,6 +47,58 @@ async function findInRoot(root: string, name: string): Promise<string | undefine
   return findSkillDirectory(root, name);
 }
 
+interface ProbedDirectory {
+  entry: Dirent;
+  path: string;
+  skillMd: string;
+  isSkillDir: boolean;
+}
+
+function compareEntryNames(a: Dirent, b: Dirent): number {
+  if (a.name < b.name) return -1;
+  return a.name > b.name ? 1 : 0;
+}
+
+async function readSortedEntries(directory: string): Promise<Dirent[] | undefined> {
+  let entries: Dirent[];
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  return entries.sort(compareEntryNames);
+}
+
+function probeSubdirectories(current: string, entries: Dirent[]): Promise<ProbedDirectory[]> {
+  const directories = entries.filter(
+    (entry) => entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules",
+  );
+  return Promise.all(
+    directories.map(async (entry) => {
+      const path = join(current, entry.name);
+      const skillMd = join(path, "SKILL.md");
+      return { entry, path, skillMd, isSkillDir: await pathExists(skillMd) };
+    }),
+  );
+}
+
+async function scanProbedDirectories(
+  probed: ProbedDirectory[],
+  name: string,
+  queue: string[],
+): Promise<string | undefined> {
+  for (const { entry, path, skillMd, isSkillDir } of probed) {
+    if (!isSkillDir) {
+      queue.push(path);
+      continue;
+    }
+    if (entry.name !== name) continue;
+    const content = (await safeReadFile(skillMd))?.trim();
+    if (content !== undefined) return content;
+  }
+  return undefined;
+}
+
 async function findSkillDirectory(root: string, name: string): Promise<string | undefined> {
   if (!(await pathExists(root))) return undefined;
   const queue: string[] = [root];
@@ -54,38 +106,11 @@ async function findSkillDirectory(root: string, name: string): Promise<string | 
   while (queue.length > 0) {
     const current = queue.shift();
     if (current === undefined) continue;
-
-    let entries: Dirent<string>[];
-    try {
-      entries = await readdir(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
-    const directories = entries.filter(
-      (entry) =>
-        entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules",
-    );
-    const probed = await Promise.all(
-      directories.map(async (entry) => {
-        const path = join(current, entry.name);
-        const skillMd = join(path, "SKILL.md");
-        return { entry, path, skillMd, isSkillDir: await pathExists(skillMd) };
-      }),
-    );
-    for (const { entry, path, skillMd, isSkillDir } of probed) {
-      if (isSkillDir) {
-        if (entry.name === name) {
-          const content = (await safeReadFile(skillMd))?.trim();
-          if (content !== undefined) return content;
-        }
-        continue;
-      }
-
-      queue.push(path);
-    }
+    const entries = await readSortedEntries(current);
+    if (entries === undefined) continue;
+    const probed = await probeSubdirectories(current, entries);
+    const content = await scanProbedDirectories(probed, name, queue);
+    if (content !== undefined) return content;
   }
   return undefined;
 }

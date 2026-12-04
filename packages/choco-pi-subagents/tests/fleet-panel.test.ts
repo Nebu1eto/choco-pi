@@ -1,16 +1,26 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import test, { after } from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
-import type { TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { AgentManager } from "../src/agent-manager.ts";
+import { AgentManager } from "../src/agent-manager.ts";
 import type { AgentRecord, WidgetMode } from "../src/types.ts";
 import type { AgentActivity, Theme } from "../src/ui/agent-widget.ts";
 import { FleetPanel, type FleetPanelUICtx } from "../src/ui/fleet-panel.ts";
 import type { ShellSectionProvider, ShellSectionRow } from "../src/ui/shell-section-contract.ts";
+import { promiseFrom } from "../src/promise-from.ts";
+import { abortReasonRejection } from "../src/abortable.ts";
+import { makeAgentRecord } from "./fixtures/agents.ts";
+import { hostTui } from "./fixtures/tui.ts";
+import { makeTerminal } from "../../../tests/helpers/host-fixtures.ts";
+import { createModellessSession } from "./sdk-fixture.ts";
 
 initTheme("dark", false);
+
+const sharedSession = await createModellessSession();
+after(() => {
+  sharedSession.dispose();
+});
 
 const DOWN = "\x1b[B";
 const UP = "\x1b[A";
@@ -33,11 +43,6 @@ const ansiTheme: Theme = {
   bold: (text) => text,
 };
 
-function partialFixture<T extends object>(fixture: Partial<T>): T {
-  // SAFETY: Each test supplies the exact structural slice exercised by its subject.
-  return fixture as T;
-}
-
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   let reject!: (reason?: Error) => void;
@@ -51,7 +56,7 @@ function deferred<T>() {
 let started = 0;
 function agent(id: string, description = id, options: Partial<AgentRecord> = {}): AgentRecord {
   started++;
-  return partialFixture<AgentRecord>({
+  return makeAgentRecord({
     id,
     type: "implementer",
     handle: id,
@@ -61,7 +66,7 @@ function agent(id: string, description = id, options: Partial<AgentRecord> = {})
     startedAt: started,
     lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 },
     compactionCount: 0,
-    session: partialFixture<AgentSession>({}),
+    session: sharedSession,
     ...options,
   });
 }
@@ -117,23 +122,98 @@ class ProviderFixture implements ShellSectionProvider {
   }
 }
 
-type FocusedComponent = {} | null | undefined;
+interface MountOptions {
+  records?: AgentRecord[];
+  shells?: ShellSectionRow[];
+  activity?: Map<string, AgentActivity>;
+  mode?: WidgetMode;
+  renderTheme?: Theme;
+  width?: number;
+  focusedComponent?: Component;
+  overlay?: boolean;
+  editorText?: string;
+  openSideConversation?: boolean;
+}
 
-function mount(
-  options: {
-    records?: AgentRecord[];
-    shells?: ShellSectionRow[];
-    activity?: Map<string, AgentActivity>;
-    mode?: WidgetMode;
-    renderTheme?: Theme;
-    width?: number;
-    focusedComponent?: FocusedComponent;
-    overlay?: boolean;
-    editorText?: string;
-    openSideConversation?: boolean;
-  } = {},
-) {
+interface PanelComponent {
+  render(width: number): string[];
+  handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+}
+
+type PanelInputHandler = (data: string) => { consume?: boolean } | undefined;
+
+interface PanelSurface {
+  component?: PanelComponent;
+  handler?: PanelInputHandler;
+  statuses: Array<string | undefined>;
+  notices: Array<{ message: string; type?: "info" | "warning" | "error" }>;
+}
+
+function fleetManager(records: AgentRecord[]): AgentManager {
+  const running = () => records.filter((record) => record.status === "running").length;
+  const manager = new AgentManager();
+  manager.listAgents = () => records.toReversed();
+  manager.getScheduledActiveCount = running;
+  manager.getActiveCount = running;
+  manager.getMaxConcurrent = () => 8;
+  return manager;
+}
+
+function surfaceUi(options: MountOptions, surface: PanelSurface): FleetPanelUICtx {
+  const tui = hostTui(
+    [],
+    options.focusedComponent ?? null,
+    makeTerminal({ columns: options.width ?? 120 }),
+  );
+  tui.hasOverlay = () => options.overlay === true;
+  return {
+    setStatus(_key, value) {
+      surface.statuses.push(value);
+    },
+    setWidget(_key, factory) {
+      surface.component = factory?.(tui, options.renderTheme ?? theme);
+    },
+    onTerminalInput(next) {
+      surface.handler = next;
+      return () => {
+        surface.handler = undefined;
+      };
+    },
+    getEditorText: () => options.editorText ?? "",
+    notify(message, type) {
+      surface.notices.push({ message, type });
+    },
+    custom<T>(): Promise<T> {
+      return Promise.reject(new Error("no fleet panel test opens a custom viewer"));
+    },
+  };
+}
+
+function clickAt(
+  y: number,
+  width: number,
+  clickCount: number,
+  type: "click" | "press",
+): TuiMouseEvent {
+  return {
+    type,
+    button: "left",
+    x: 4,
+    y,
+    screenX: 4,
+    screenY: y,
+    width,
+    height: 12,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    clickCount,
+  };
+}
+
+function mount(options: MountOptions = {}) {
   const records = options.records ?? [];
+  const width = options.width ?? 120;
   const provider = new ProviderFixture();
   provider.current = options.shells ?? [];
   let mode = options.mode ?? "all";
@@ -142,16 +222,9 @@ function mount(
   let unfocusCalls = 0;
   const focusCalls: string[] = [];
   const openedBtw: string[] = [];
-  const statuses: Array<string | undefined> = [];
-  const notices: Array<{ message: string; type?: "info" | "warning" | "error" }> = [];
-  const manager = partialFixture<AgentManager>({
-    listAgents: () => records.toReversed(),
-    getScheduledActiveCount: () => records.filter((record) => record.status === "running").length,
-    getActiveCount: () => records.filter((record) => record.status === "running").length,
-    getMaxConcurrent: () => 8,
-  });
+  const surface: PanelSurface = { statuses: [], notices: [] };
   const panel = new FleetPanel(
-    manager,
+    fleetManager(records),
     options.activity ?? new Map<string, AgentActivity>(),
     {
       focusAgent(record) {
@@ -176,75 +249,26 @@ function mount(
       },
     },
   );
-  const tui = partialFixture<TUI & { focusedComponent?: FocusedComponent }>({
-    terminal: partialFixture<TUI["terminal"]>({ columns: options.width ?? 120 }),
-    focusedComponent: options.focusedComponent,
-    hasOverlay: () => options.overlay === true,
-    requestRender() {},
-  });
-  let component:
-    | {
-        render(width: number): string[];
-        handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
-      }
-    | undefined;
-  let handler: ((data: string) => { consume?: boolean } | undefined) | undefined;
-  const ui = partialFixture<FleetPanelUICtx>({
-    setStatus(_key, value) {
-      statuses.push(value);
-    },
-    setWidget(_key, factory) {
-      component = factory?.(tui, options.renderTheme ?? theme);
-    },
-    onTerminalInput(next) {
-      handler = next;
-      return () => {
-        handler = undefined;
-      };
-    },
-    getEditorText: () => options.editorText ?? "",
-    notify(message, type) {
-      notices.push({ message, type });
-    },
-    custom<T>(): Promise<T> {
-      // SAFETY: No test invokes the generic custom viewer result; the fixture
-      return Promise.resolve(undefined as T);
-    },
-  });
-  panel.setUICtx(ui);
+  panel.setUICtx(surfaceUi(options, surface));
   panel.setShellSection(provider);
   panel.update();
+  const render = (renderWidth: number) => surface.component?.render(renderWidth) ?? [];
   return {
     panel,
     provider,
     records,
     focusCalls,
     openedBtw,
-    notices,
-    statuses,
-    press: (key: string) => handler?.(key),
+    notices: surface.notices,
+    statuses: surface.statuses,
+    press: (key: string) => surface.handler?.(key),
     click(text: string, clickCount = 1, type: "click" | "press" = "click") {
-      const y = (component?.render(options.width ?? 120) ?? []).findIndex((line) =>
-        stripTerminalSequences(line).includes(text),
-      );
+      const y = render(width).findIndex((line) => stripTerminalSequences(line).includes(text));
       assert.ok(y >= 0, `no panel line shows ${text}`);
-      return component?.handleMouse?.({
-        type,
-        button: "left",
-        x: 4,
-        y,
-        screenX: 4,
-        screenY: y,
-        width: options.width ?? 120,
-        height: 12,
-        shift: false,
-        alt: false,
-        ctrl: false,
-        clickCount,
-      });
+      return surface.component?.handleMouse?.(clickAt(y, width, clickCount, type));
     },
-    lines: (width = options.width ?? 120) => component?.render(width) ?? [],
-    text: (width = options.width ?? 120) => (component?.render(width) ?? []).join("\n"),
+    lines: (renderWidth = width) => render(renderWidth),
+    text: (renderWidth = width) => render(renderWidth).join("\n"),
     focused: () => focusedId,
     unfocusCalls: () => unfocusCalls,
     widgetModeCalls: () => widgetModeCalls,
@@ -256,10 +280,14 @@ function mount(
 }
 
 test("custom editors retain arrow navigation", () => {
-  const view = mount({
-    records: [agent("a1")],
-    focusedComponent: { getText() {}, setText() {}, handleInput() {} },
-  });
+  const customEditor = {
+    getText() {},
+    setText() {},
+    handleInput() {},
+    render: () => [],
+    invalidate() {},
+  };
+  const view = mount({ records: [agent("a1")], focusedComponent: customEditor });
   try {
     assert.deepEqual(view.press(DOWN), { consume: true });
     view.press(DOWN);
@@ -285,7 +313,10 @@ test("focused agent row omits the redundant focused badge text", () => {
 });
 
 test("non-editor overlays retain arrow keys", () => {
-  const view = mount({ records: [agent("a1")], focusedComponent: { handleInput() {} } });
+  const view = mount({
+    records: [agent("a1")],
+    focusedComponent: { handleInput() {}, render: () => [], invalidate() {} },
+  });
   try {
     assert.equal(view.press(DOWN), undefined);
     assert.equal(view.panel.isActive(), false);
@@ -440,7 +471,7 @@ test("agent rows preserve alias-only and unnamed role labels", () => {
 
 test("running detail row keeps alias and compact activity stats", () => {
   const record = agent("api", "Find hook", { alias: "explorer-api", toolUses: 5 });
-  const activity = partialFixture<AgentActivity>({
+  const activity: AgentActivity = {
     activeTools: new Map(),
     toolUses: 5,
     responseText: "",
@@ -453,7 +484,7 @@ test("running detail row keeps alias and compact activity stats", () => {
         contextUsage: { percent: 9 },
       }),
     },
-  });
+  };
   const view = mount({
     records: [record],
     activity: new Map([[record.id, activity]]),
@@ -476,10 +507,11 @@ test("running detail row keeps the closing paren styled after nested token color
     toolUses: 3,
     compactionCount: 1,
   });
-  const activity = partialFixture<AgentActivity>({
+  const activity: AgentActivity = {
     activeTools: new Map(),
     toolUses: 3,
     responseText: "",
+    turnCount: 0,
     lifetimeUsage: { input: 12_000, output: 900, cacheWrite: 0 },
     session: {
       getSessionStats: () => ({
@@ -487,7 +519,7 @@ test("running detail row keeps the closing paren styled after nested token color
         contextUsage: { percent: 2 },
       }),
     },
-  });
+  };
   const view = mount({
     records: [record],
     activity: new Map([[record.id, activity]]),
@@ -610,7 +642,7 @@ test("shell viewer rejection notifies and clears viewer state", async () => {
 
 test("non-Error shell viewer rejection uses a safe notification", async () => {
   const view = mount({ shells: [shell("s")] });
-  view.provider.viewerResult = Promise.reject("not an Error");
+  view.provider.viewerResult = abortReasonRejection(AbortSignal.abort("not an Error"));
   try {
     view.press(DOWN);
     view.press(DOWN);
@@ -645,9 +677,10 @@ test("x stops selected shell once and renders pending state", async () => {
 
 test("stop rejection is sanitized, bounded, rendered, and notified", async () => {
   const view = mount({ shells: [shell("s")] });
-  view.provider.stopResult = async () => {
-    throw new Error(`denied\x1b[31m\n${"e".repeat(100)}`);
-  };
+  view.provider.stopResult = () =>
+    promiseFrom(() => {
+      throw new Error(`denied\x1b[31m\n${"e".repeat(100)}`);
+    });
   try {
     view.press(DOWN);
     view.press(DOWN);

@@ -1,6 +1,5 @@
 import type { FactRule } from "../fact-provider-types.ts";
 import type { Diagnostic } from "../types.ts";
-import type { FunctionSummary } from "../facts/function-facts.ts";
 
 export const asyncUnnecessaryWrapperRule: FactRule = {
   id: "async-unnecessary-wrapper",
@@ -9,7 +8,7 @@ export const asyncUnnecessaryWrapperRule: FactRule = {
     return /\.tsx?$/.test(ctx.filePath);
   },
   evaluate(ctx, store) {
-    const fns = store.getFileFact<FunctionSummary[]>(ctx.filePath, "file.functionSummaries") ?? [];
+    const fns = store.getFileFact(ctx.filePath, "file.functionSummaries") ?? [];
 
     const diagnostics: Diagnostic[] = [];
 

@@ -47,7 +47,9 @@ const CONTROLLER_PATH = fileURLToPath(
 const CHILD_CONTROLLER_SHIM = `export { default } from ${JSON.stringify(CONTROLLER_PATH)};\n`;
 
 const subagents: ExtensionFactory = (pi) => subagentsExtension(pi);
-const rootController: ExtensionFactory = (pi) => usageLimitPolicy(pi);
+const rootController: ExtensionFactory = (pi) => {
+  usageLimitPolicy(pi);
+};
 
 const isUsageLimitEvent = compile(
   obj({ agentId: str(), provider: str(), resetAt: opt(num()), status: str() }, { open: true }),
@@ -194,16 +196,16 @@ function registerParkingPolicy(e2e: UsageLimitE2e) {
       },
       lastResort: [],
     },
-    usageSnapshot: async (provider) => {
+    usageSnapshot: (provider) => {
       assert.equal(provider, "openai-codex");
       readings += 1;
       const observedAt = Date.now();
-      if (readings > 1) return { observedAt, windows: [] };
+      if (readings > 1) return Promise.resolve({ observedAt, windows: [] });
       const eventAt = new Date(observedAt - MANAGER_RESET_MARGIN_MS + WAKE_AFTER_MS);
-      return {
+      return Promise.resolve({
         observedAt,
         windows: [{ label: "5h", percent: 100, qualifier: "used", eventAt }],
-      };
+      });
     },
   });
   const unregister = registerUsageLimitPolicy(policy);
@@ -491,15 +493,8 @@ test("real root closure from an Anthropic 429 is re-checked before the next Anth
     await e2e.close();
   }
 });
-test("Fable-scoped limit in a real session: Fable child refused, Anthropic non-Fable child runs", async () => {
-  const e2e = await createUsageLimitE2e({
-    preference: "none",
-    parentModel: CODEX_MODEL,
-    factories: [subagents],
-    projectSettings: { retry: { enabled: false } },
-  });
-  const fableReset = Date.now() + 3 * 86_400_000;
-  const policy = createUsageLimitPolicy({
+function fableScopedLimitPolicy(e2e: UsageLimitE2e, fableReset: number) {
+  return createUsageLimitPolicy({
     owner: e2e.session.sessionId,
     generation: 1,
     readPreference: async () => (await readAgentPreferencesAsync(e2e.agentDir)).onUsageLimit,
@@ -513,25 +508,28 @@ test("Fable-scoped limit in a real session: Fable child refused, Anthropic non-F
       },
       lastResort: [],
     },
-    usageSnapshot: async (provider) => ({
-      observedAt: Date.now(),
-      windows:
-        provider === "anthropic"
-          ? [
-              { label: "5h", percent: 20, qualifier: "used" },
-              {
-                label: "Fable 7d",
-                percent: 100,
-                qualifier: "used",
-                eventAt: new Date(fableReset),
-                scope: "Fable",
-              },
-            ]
-          : [],
-    }),
+    usageSnapshot: (provider) =>
+      Promise.resolve({
+        observedAt: Date.now(),
+        windows:
+          provider === "anthropic"
+            ? [
+                { label: "5h", percent: 20, qualifier: "used" },
+                {
+                  label: "Fable 7d",
+                  percent: 100,
+                  qualifier: "used",
+                  eventAt: new Date(fableReset),
+                  scope: "Fable",
+                },
+              ]
+            : [],
+      }),
   });
-  const unregister = registerUsageLimitPolicy(policy);
-  const spawn = (model: string, description: string) =>
+}
+
+function scopedFableChildSpawner(e2e: UsageLimitE2e) {
+  return (model: string, description: string) =>
     runTool(e2e.session, "Agent", {
       prompt: "Summarise the repository.",
       description,
@@ -541,22 +539,38 @@ test("Fable-scoped limit in a real session: Fable child refused, Anthropic non-F
       model_override_reason: "usage-limit e2e: scoped Fable limit",
       run_in_background: false,
     });
+}
+
+function assertFableScopedRefusal(e2e: UsageLimitE2e, failed: string): void {
+  assert.match(failed, /Agent failed: 429/);
+  assert.match(
+    failed,
+    /Anthropic usage limit \(quota\) \(claude-fable\*, claude-mythos\* only; other models stay available\)/,
+  );
+  const [event] = usageEvents(e2e.usageEvents);
+  assert.ok(event);
+  const record = managerRegistry().getRecord(event.agentId);
+  assert.deepEqual(record?.usageLimit?.scope, {
+    name: "fable",
+    models: ["claude-fable", "claude-mythos"],
+  });
+  assert.equal(record?.usageLimit?.suggestedModel, "openai-codex/e2e-codex");
+}
+
+test("Fable-scoped limit in a real session: Fable child refused, Anthropic non-Fable child runs", async () => {
+  const e2e = await createUsageLimitE2e({
+    preference: "none",
+    parentModel: CODEX_MODEL,
+    factories: [subagents],
+    projectSettings: { retry: { enabled: false } },
+  });
+  const fableReset = Date.now() + 3 * 86_400_000;
+  const unregister = registerUsageLimitPolicy(fableScopedLimitPolicy(e2e, fableReset));
+  const spawn = scopedFableChildSpawner(e2e);
   try {
     e2e.providers.script(FABLE_MODEL, { kind: "error", message: ANTHROPIC_LIMIT_TEXT });
     const failed = resultText(await spawn("anthropic/claude-fable-5-2", "fable child"));
-    assert.match(failed, /Agent failed: 429/);
-    assert.match(
-      failed,
-      /Anthropic usage limit \(quota\) \(claude-fable\*, claude-mythos\* only; other models stay available\)/,
-    );
-    const [event] = usageEvents(e2e.usageEvents);
-    assert.ok(event);
-    const record = managerRegistry().getRecord(event.agentId);
-    assert.deepEqual(record?.usageLimit?.scope, {
-      name: "fable",
-      models: ["claude-fable", "claude-mythos"],
-    });
-    assert.equal(record?.usageLimit?.suggestedModel, "openai-codex/e2e-codex");
+    assertFableScopedRefusal(e2e, failed);
 
     const opus = resultText(await spawn("anthropic/e2e-claude", "non-fable child"));
     assert.doesNotMatch(opus, /unavailable|Agent failed/);
@@ -585,7 +599,7 @@ test("no live usage data in a real session: a Fable 429 never blocks other Anthr
     generation: 1,
     readPreference: async () => (await readAgentPreferencesAsync(e2e.agentDir)).onUsageLimit,
     fallbacks: { tiers: {}, lastResort: [] },
-    usageSnapshot: async () => undefined,
+    usageSnapshot: () => Promise.resolve(undefined),
   });
   const unregister = registerUsageLimitPolicy(policy);
   const spawn = (model: string, description: string) =>

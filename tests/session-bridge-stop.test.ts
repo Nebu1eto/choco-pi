@@ -33,7 +33,7 @@ const model: Model<Api> = {
   id: "stop",
   name: "stop",
   // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
-  api: "stop-test-api" as Api,
+  api: "stop-test-api",
   provider: "stop-test",
   baseUrl: "http://127.0.0.1.invalid",
   reasoning: false,
@@ -87,23 +87,40 @@ async function settle(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 80));
 }
 
-test("a stopped session holds mailbox messages, notifies once, and delivers after reopen", async () => {
-  const root = await mkdtemp(join(tmpdir(), "choco-bridge-stop-"));
-  let callback: (() => void) | undefined;
-  const notices: string[] = [];
-  const dependencies: LiveSessionBridgeDependencies = {
+interface BridgeObservations {
+  callback?: () => void;
+  notices: string[];
+  requests: string[];
+}
+
+function capturingMailboxDependencies(
+  root: string,
+  observed: BridgeObservations,
+): LiveSessionBridgeDependencies {
+  return {
     mailboxPath: (sessionId) => join(root, "mailboxes", sessionId),
-    publishLiveState: async () => undefined,
-    removeOwnedLiveState: async () => undefined,
+    publishLiveState: () => Promise.resolve(undefined),
+    removeOwnedLiveState: () => Promise.resolve(undefined),
     watchMailbox: async (_directory, signal, onJsonFile) => {
-      callback = onJsonFile;
-      await new Promise<void>((resolve) =>
-        signal.addEventListener("abort", () => resolve(), { once: true }),
-      );
+      observed.callback = onJsonFile;
+      await new Promise<void>((resolve) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            resolve();
+          },
+          { once: true },
+        );
+      });
     },
   };
-  const requests: string[] = [];
-  const factory: ExtensionFactory = (pi) => {
+}
+
+function stopTestExtension(
+  observed: BridgeObservations,
+  dependencies: LiveSessionBridgeDependencies,
+): ExtensionFactory {
+  return (pi) => {
     pi.registerProvider("stop-test", {
       baseUrl: model.baseUrl,
       apiKey: "inert",
@@ -111,7 +128,7 @@ test("a stopped session holds mailbox messages, notifies once, and delivers afte
       authHeader: false,
       models: [model],
       streamSimple(_activeModel, context) {
-        requests.push(
+        observed.requests.push(
           context.messages
             .filter((message) => message.role === "user")
             .map((message) => userText(message.content))
@@ -123,10 +140,13 @@ test("a stopped session holds mailbox messages, notifies once, and delivers afte
     installLiveSessionBridge(pi, dependencies);
     pi.on("session_start", (_event, ctx) => {
       ctx.ui.notify = (message) => {
-        notices.push(message);
+        observed.notices.push(message);
       };
     });
   };
+}
+
+async function stopTestSession(root: string, factory: ExtensionFactory): Promise<AgentSession> {
   const cwd = join(root, "project");
   const sessionDir = join(root, "sessions");
   await Promise.all([mkdir(cwd, { recursive: true }), mkdir(sessionDir, { recursive: true })]);
@@ -144,7 +164,7 @@ test("a stopped session holds mailbox messages, notifies once, and delivers afte
   });
   await loader.reload();
   const credentials = new InMemoryCredentialStore();
-  await credentials.modify("stop-test", async () => ({ type: "api_key", key: "inert" }));
+  await credentials.modify("stop-test", () => Promise.resolve({ type: "api_key", key: "inert" }));
   const runtime = await ModelRuntime.create({
     credentials,
     modelsStore: new InMemoryModelsStore(),
@@ -162,38 +182,58 @@ test("a stopped session holds mailbox messages, notifies once, and delivers afte
     noTools: "all",
   });
   await session.bindExtensions({});
+  return session;
+}
+
+function mailboxWriter(mailbox: string, sessionId: string) {
+  return (sequence: number, id: string, message: string) =>
+    writeFile(
+      join(mailbox, `${String(sequence).padStart(20, "0")}-${id}.json`),
+      JSON.stringify({
+        version: 1,
+        id,
+        fromSessionId: "sender-1",
+        targetSessionId: sessionId,
+        mode: "steer",
+        message,
+        createdAt: new Date().toISOString(),
+      }),
+    );
+}
+
+async function claimedCount(mailbox: string): Promise<number> {
+  return (await readdir(mailbox)).filter((file) => file.endsWith(".claimed")).length;
+}
+
+test("a stopped session holds mailbox messages, notifies once, and delivers after reopen", async () => {
+  const root = await mkdtemp(join(tmpdir(), "choco-bridge-stop-"));
+  const observed: BridgeObservations = { notices: [], requests: [] };
+  const dependencies = capturingMailboxDependencies(root, observed);
+  const session = await stopTestSession(root, stopTestExtension(observed, dependencies));
   const sessionId = session.sessionId;
+  const { notices, requests } = observed;
   try {
     const mailbox = dependencies.mailboxPath(sessionId);
     await mkdir(mailbox, { recursive: true });
     publishStopState(sessionId, { epoch: 1, closed: true });
-    const write = (sequence: number, id: string, message: string) =>
-      writeFile(
-        join(mailbox, `${String(sequence).padStart(20, "0")}-${id}.json`),
-        JSON.stringify({
-          version: 1,
-          id,
-          fromSessionId: "sender-1",
-          targetSessionId: sessionId,
-          mode: "steer",
-          message,
-          createdAt: new Date().toISOString(),
-        }),
-      );
+    const write = mailboxWriter(mailbox, sessionId);
     await write(1, "held-one", "held payload one");
-    assert.ok(callback);
-    callback();
+    const notifyMailbox = () => {
+      assert.ok(observed.callback);
+      observed.callback();
+    };
+    notifyMailbox();
     await waitFor(() => notices.length === 1);
-    callback();
+    notifyMailbox();
     await settle();
     assert.equal(requests.length, 0);
     assert.deepEqual(notices, [
       "Session bridge: message from sender-1 held while this session is stopped; it will be delivered after /resume-work.",
     ]);
-    assert.equal((await readdir(mailbox)).filter((file) => file.endsWith(".claimed")).length, 1);
+    assert.equal(await claimedCount(mailbox), 1);
 
     await write(2, "held-two", "held payload two");
-    callback();
+    notifyMailbox();
     await waitFor(() => notices.length === 2);
     assert.equal(requests.length, 0);
 
@@ -204,10 +244,8 @@ test("a stopped session holds mailbox messages, notifies once, and delivers afte
       requests.some((text) => text.includes("held payload one")),
       true,
     );
-    assert.ok(
-      requests.join("\n").indexOf("held payload one") <
-        requests.join("\n").indexOf("held payload two"),
-    );
+    const transcript = requests.join("\n");
+    assert.ok(transcript.indexOf("held payload one") < transcript.indexOf("held payload two"));
     assert.equal(notices.length, 2);
   } finally {
     removeStopState(sessionId);

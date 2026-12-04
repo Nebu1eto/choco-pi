@@ -12,8 +12,8 @@ class DisposableFakePiProcess implements PiRpcProcessLike {
     return () => {};
   }
 
-  async prompt(): Promise<PiPromptDisposition> {
-    return "started";
+  prompt(): Promise<PiPromptDisposition> {
+    return Promise.resolve("started");
   }
 
   dispose(): void {

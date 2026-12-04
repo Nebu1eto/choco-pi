@@ -1,13 +1,22 @@
 import { randomUUID } from "node:crypto";
+import { arr, compile, lit, num, obj, str, unknown } from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import {
+  checkedFields,
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonField,
   type JsonObject,
   type JsonValue,
 } from "./json.ts";
-import { parseLookResponse, serializeOutline, type SerializedOutline } from "./outline.ts";
+import {
+  parseLookResponse,
+  serializeOutline,
+  type Outline,
+  type SerializedOutline,
+} from "./outline.ts";
 
 export interface CdpConsoleEntry {
   level: string;
@@ -53,10 +62,6 @@ export interface CdpEvaluationResult {
   value: JsonField;
 }
 
-interface CdpAxValue extends JsonObject {
-  value?: JsonValue;
-}
-
 interface CdpRawOutlineNode extends JsonObject {
   ref: string;
   role: string;
@@ -78,14 +83,14 @@ interface CdpRawOutlineNode extends JsonObject {
 }
 
 interface CdpAxNode {
-  nodeId?: JsonValue;
-  parentId?: JsonValue;
-  role?: CdpAxValue | JsonValue;
-  name?: CdpAxValue | JsonValue;
-  description?: CdpAxValue | JsonValue;
-  value?: CdpAxValue | JsonValue;
-  backendDOMNodeId?: number;
-  childIds?: JsonValue[];
+  nodeId?: string;
+  parentId?: string;
+  role: string;
+  name: string;
+  description: string;
+  value: string;
+  backendNodeId?: number;
+  childIds: string[];
 }
 
 export interface WindowFrame {
@@ -101,12 +106,65 @@ const NAVIGATE_LOAD_TIMEOUT_MS = 10_000;
 const CONNECT_FAILURE_RETRY_MS = 5_000;
 const CONSOLE_BUFFER_LIMIT = 20;
 
-interface CdpCommandResult {
-  result?: { value?: JsonValue };
-  nodes?: CdpAxNode[];
-  object?: { objectId?: string };
-  bounds?: { left?: number; top?: number; width?: number; height?: number };
-  exceptionDetails?: JsonValue;
+type CdpCommandResult = JsonObject | undefined;
+
+const OPEN = { open: true };
+const isCdpResponse = compile(obj({ id: num() }, OPEN)).check;
+const isCdpEvent = compile(obj({ method: str() }, OPEN)).check;
+const isAxTreeResult = compile(obj({ nodes: arr(unknown()) }, OPEN)).check;
+const isResolvedNode = compile(obj({ object: obj({ objectId: str() }, OPEN) }, OPEN)).check;
+const isConnectedProbeResult = compile(
+  obj({ result: obj({ value: lit(true) }, OPEN) }, OPEN),
+).check;
+const isWindowBoundsResult = compile(
+  obj({ bounds: obj({ left: num(), top: num(), width: num(), height: num() }, OPEN) }, OPEN),
+).check;
+const isPageTargetEntry = compile(obj({ id: str(), type: str(), title: str() }, OPEN)).check;
+
+function objectField(record: JsonObject | undefined, key: string): JsonObject | undefined {
+  const value = record?.[key];
+  return isJsonObject(value) ? value : undefined;
+}
+
+function parseCdpMessage(raw: string): JsonObject | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  return isJsonObject(parsed) ? parsed : undefined;
+}
+
+function remoteObjectText(arg: JsonValue): string {
+  const remote = isJsonObject(arg) ? arg : undefined;
+  if (remote?.value !== undefined) return jsonText(remote.value);
+  return jsonText(remote?.description ?? "");
+}
+
+function consoleApiEntry(params: JsonObject | undefined): CdpConsoleEntry {
+  const argsValue = params?.args;
+  const args = Array.isArray(argsValue) ? argsValue : [];
+  const text = args.map(remoteObjectText).filter(Boolean).join(" ");
+  return { level: jsonText(params?.type ?? "log"), text };
+}
+
+function exceptionEntry(params: JsonObject | undefined): CdpConsoleEntry {
+  const details = objectField(params, "exceptionDetails");
+  const text =
+    objectField(details, "exception")?.description ?? details?.text ?? "Uncaught exception";
+  return { level: "exception", text: jsonText(text) };
+}
+
+function unmodifiedKeyText(key: string): string | undefined {
+  if (key.length === 1) return key;
+  return key === "Enter" ? "\r" : undefined;
+}
+
+function pageActionFailureCode(error: Error): string {
+  if (error instanceof CdpPageScriptError) return "page_script_exception";
+  if (error instanceof CdpDetachedNodeError) return "element_detached";
+  return "cdp_failed";
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -269,23 +327,32 @@ export class CdpTab {
           cleanup();
           reject(error);
         };
-        const abort = () => fail(new DOMException("Operation aborted.", "AbortError"));
-        const timer = setTimeout(
-          () => fail(new Error(`Timed out connecting to CDP target at ${wsUrl}`)),
-          COMMAND_TIMEOUT_MS,
-        );
+        const abort = () => {
+          fail(new DOMException("Operation aborted.", "AbortError"));
+        };
+        const timer = setTimeout(() => {
+          fail(new Error(`Timed out connecting to CDP target at ${wsUrl}`));
+        }, COMMAND_TIMEOUT_MS);
         signal?.addEventListener("abort", abort, { once: true });
         ws.onopen = () => {
           cleanup();
           resolve();
         };
-        ws.onerror = () => fail(new Error(`Failed to connect to CDP target at ${wsUrl}`));
+        ws.onerror = () => {
+          fail(new Error(`Failed to connect to CDP target at ${wsUrl}`));
+        };
       });
 
       const tab = new CdpTab(ws, targetId, title);
-      ws.onmessage = (event) => tab.handleMessage(String(event.data));
-      ws.onclose = () => tab.rejectAllPending(new Error("CDP connection closed."));
-      ws.onerror = () => tab.rejectAllPending(new Error("CDP connection error."));
+      ws.onmessage = (event) => {
+        tab.handleMessage(String(event.data));
+      };
+      ws.onclose = () => {
+        tab.rejectAllPending(new Error("CDP connection closed."));
+      };
+      ws.onerror = () => {
+        tab.rejectAllPending(new Error("CDP connection error."));
+      };
       checkAbort(signal);
       await tab.send("Runtime.enable", {}, signal);
       await tab.send("Page.enable", {}, signal);
@@ -322,12 +389,13 @@ export class CdpTab {
       timeout: COMMAND_TIMEOUT_MS,
       awaitPromise: true,
     });
-    return result?.result?.value;
+    return objectField(result, "result")?.value;
   }
 
   async accessibilityTree(): Promise<CdpAxNode[]> {
     const result = await this.send("Accessibility.getFullAXTree");
-    return Array.isArray(result?.nodes) ? result.nodes : [];
+    if (!isAxTreeResult(result)) return [];
+    return result.nodes.flatMap((raw: RuntimeValue) => decodeAxNode(raw) ?? []);
   }
 
   async navigate(url: string): Promise<void> {
@@ -412,8 +480,7 @@ export class CdpTab {
     for (const key of keys.filter((candidate) => cdpModifierBit(candidate) === undefined)) {
       checkAbort(signal);
       const identity = cdpKeyIdentity(key);
-      const text =
-        modifiers !== 0 ? undefined : key.length === 1 ? key : key === "Enter" ? "\r" : undefined;
+      const text = modifiers === 0 ? unmodifiedKeyText(key) : undefined;
       try {
         await this.deliver(
           "Input.dispatchKeyEvent",
@@ -510,9 +577,9 @@ export class CdpTab {
   ): Promise<void> {
     const resolved = await this.send("DOM.resolveNode", { backendNodeId }, signal);
     checkAbort(signal);
-    const objectId = resolved?.object?.objectId;
-    if (!isString(objectId))
+    if (!isResolvedNode(resolved))
       throw new Error(`CDP could not resolve backend node ${backendNodeId}.`);
+    const { objectId } = resolved.object;
     if (!(await this.isConnectedObject(objectId, signal)))
       throw new CdpDetachedNodeError(
         "The target element is no longer in the page; it was removed after the state was observed.",
@@ -539,19 +606,8 @@ export class CdpTab {
     try {
       for (const backendNodeId of backendNodeIds) {
         checkAbort(signal);
-        try {
-          const resolved = await this.send(
-            "DOM.resolveNode",
-            { backendNodeId, objectGroup },
-            signal,
-          );
-          const objectId = resolved?.object?.objectId;
-          if (!isString(objectId) || !(await this.isConnectedObject(objectId, signal)))
-            unresolved.push(backendNodeId);
-        } catch (error) {
-          if (!(error instanceof CdpProtocolError)) throw error;
+        if (!(await this.resolvesToConnectedNode(backendNodeId, objectGroup, signal)))
           unresolved.push(backendNodeId);
-        }
       }
     } finally {
       if (this.isOpen)
@@ -560,26 +616,36 @@ export class CdpTab {
     return unresolved;
   }
 
+  private async resolvesToConnectedNode(
+    backendNodeId: number,
+    objectGroup: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      const resolved = await this.send("DOM.resolveNode", { backendNodeId, objectGroup }, signal);
+      return (
+        isResolvedNode(resolved) && (await this.isConnectedObject(resolved.object.objectId, signal))
+      );
+    } catch (error) {
+      if (!(error instanceof CdpProtocolError)) throw error;
+      return false;
+    }
+  }
+
   private async isConnectedObject(objectId: string, signal?: AbortSignal): Promise<boolean> {
     const result = await this.send(
       "Runtime.callFunctionOn",
       { objectId, functionDeclaration: CDP_CONNECTED_PROBE, returnByValue: true },
       signal,
     );
-    return result?.result?.value === true;
+    return isConnectedProbeResult(result);
   }
 
   async windowBounds(): Promise<WindowFrame | undefined> {
     const result = await this.send("Browser.getWindowForTarget", { targetId: this.targetId });
-    const bounds = result?.bounds;
-    if (
-      !isNumber(bounds?.left) ||
-      !isNumber(bounds?.top) ||
-      !isNumber(bounds?.width) ||
-      !isNumber(bounds?.height)
-    )
-      return undefined;
-    return { x: bounds.left, y: bounds.top, w: bounds.width, h: bounds.height };
+    if (!isWindowBoundsResult(result)) return undefined;
+    const { left, top, width, height } = result.bounds;
+    return { x: left, y: top, w: width, h: height };
   }
 
   drainConsole(): CdpConsoleEntry[] {
@@ -616,7 +682,9 @@ export class CdpTab {
         cleanup();
         reject(error);
       };
-      const abort = () => fail(new DOMException("Operation aborted.", "AbortError"));
+      const abort = () => {
+        fail(new DOMException("Operation aborted.", "AbortError"));
+      };
       const timer = setTimeout(() => {
         fail(new Error(`CDP command '${method}' timed out after ${COMMAND_TIMEOUT_MS}ms.`));
       }, COMMAND_TIMEOUT_MS);
@@ -637,46 +705,41 @@ export class CdpTab {
   }
 
   private handleMessage(raw: string): void {
-    let message: any;
-    try {
-      message = JSON.parse(raw);
-    } catch {
+    const message = parseCdpMessage(raw);
+    const response = checkedFields(message, isCdpResponse);
+    if (response) {
+      this.settleResponse(response.required.id, response.record);
       return;
     }
+    const event = checkedFields(message, isCdpEvent);
+    if (event) this.handleEvent(event.required.method, objectField(event.record, "params"));
+  }
 
-    if (isNumber(message.id)) {
-      const pending = this.pending.get(message.id);
-      if (!pending) return;
-      this.pending.delete(message.id);
-      if (message.error) {
-        pending.reject(new CdpProtocolError(`CDP error: ${message.error.message ?? "unknown"}`));
-      } else {
-        pending.resolve(message.result);
-      }
+  private settleResponse(id: number, message: JsonObject): void {
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    if (!message.error) {
+      pending.resolve(objectField(message, "result"));
       return;
     }
+    const reason = objectField(message, "error")?.message ?? "unknown";
+    pending.reject(new CdpProtocolError(`CDP error: ${jsonText(reason)}`));
+  }
 
-    switch (message.method) {
+  private handleEvent(method: string, params: JsonObject | undefined): void {
+    switch (method) {
       case "Page.loadEventFired":
         this.loadFired?.();
         break;
-      case "Runtime.consoleAPICalled": {
-        const args = Array.isArray(message.params?.args) ? message.params.args : [];
-        const text = args
-          .map((arg: any) =>
-            arg?.value !== undefined ? String(arg.value) : (arg?.description ?? ""),
-          )
-          .filter(Boolean)
-          .join(" ");
-        this.pushConsole({ level: String(message.params?.type ?? "log"), text });
+      case "Runtime.consoleAPICalled":
+        this.pushConsole(consoleApiEntry(params));
         break;
-      }
-      case "Runtime.exceptionThrown": {
-        const details = message.params?.exceptionDetails;
-        const text = details?.exception?.description ?? details?.text ?? "Uncaught exception";
-        this.pushConsole({ level: "exception", text: String(text) });
+      case "Runtime.exceptionThrown":
+        this.pushConsole(exceptionEntry(params));
         break;
-      }
+      default:
+        break;
     }
   }
 
@@ -968,7 +1031,7 @@ export async function cdpSnapshotForContext(
       title: page.title,
       url: page.url ?? "",
       capturedAt: Date.now(),
-      text: isString(textValue) ? textValue : String(textValue ?? ""),
+      text: isString(textValue) ? textValue : jsonText(textValue ?? ""),
       targets,
       outline,
       viewport: viewportFrom(viewportValue),
@@ -1032,16 +1095,9 @@ async function withCdpContextTab<T>(
     return await run(tab);
   } catch (error) {
     if (signal?.aborted || !(error instanceof Error) || isAbortError(error)) throw error;
-    throw new CdpActionError(
-      error.message,
-      error instanceof CdpPageScriptError
-        ? "page_script_exception"
-        : error instanceof CdpDetachedNodeError
-          ? "element_detached"
-          : "cdp_failed",
-      tab.inputSent,
-      { cause: error },
-    );
+    throw new CdpActionError(error.message, pageActionFailureCode(error), tab.inputSent, {
+      cause: error,
+    });
   } finally {
     tab.close();
   }
@@ -1066,7 +1122,23 @@ async function cdpPages(signal?: AbortSignal): Promise<CdpPageTarget[]> {
       ? AbortSignal.any([signal, AbortSignal.timeout(2_000)])
       : AbortSignal.timeout(2_000),
   });
-  const targets: CdpPageTarget[] = await response.json();
+  const body: unknown = await response.json();
+  if (!Array.isArray(body)) throw new TypeError("CDP target list is not an array.");
+  const targets = body.flatMap((entry: RuntimeValue): CdpPageTarget[] => {
+    const fields = checkedFields(entry, isPageTargetEntry);
+    if (!fields) return [];
+    const { id, type, title } = fields.required;
+    const { url, webSocketDebuggerUrl } = fields.record;
+    return [
+      {
+        id,
+        type,
+        title,
+        url: isString(url) ? url : undefined,
+        webSocketDebuggerUrl: isString(webSocketDebuggerUrl) ? webSocketDebuggerUrl : undefined,
+      },
+    ];
+  });
   return targets.filter(
     (target) =>
       target.type === "page" &&
@@ -1079,9 +1151,27 @@ function cdpContextId(targetId: string): string {
   return `${CDP_CONTEXT_PREFIX}${targetId}`;
 }
 
-function axString(raw: CdpAxValue | JsonField): string {
+function axString(raw: JsonField): string {
   const value = isJsonObject(raw) ? raw.value : raw;
   return isString(value) ? value.trim() : "";
+}
+
+function decodeAxNode(raw: RuntimeValue): CdpAxNode | undefined {
+  if (!isJsonObject(raw)) return undefined;
+  const { nodeId, parentId, backendDOMNodeId, childIds } = raw;
+  return {
+    nodeId: nodeId === undefined || nodeId === null ? undefined : jsonText(nodeId),
+    parentId: parentId ? jsonText(parentId) : undefined,
+    role: axString(raw.role),
+    name: axString(raw.name),
+    description: axString(raw.description),
+    value: axString(raw.value),
+    backendNodeId:
+      isNumber(backendDOMNodeId) && Number.isFinite(backendDOMNodeId)
+        ? Math.trunc(backendDOMNodeId)
+        : undefined,
+    childIds: Array.isArray(childIds) ? childIds.map(String) : [],
+  };
 }
 
 interface CdpSnapshotOutline {
@@ -1089,88 +1179,100 @@ interface CdpSnapshotOutline {
   outline: SerializedOutline;
 }
 
-function cdpSnapshotOutline(snapshotId: string, nodes: CdpAxNode[]): CdpSnapshotOutline {
-  const records = new Map<string, CdpAxNode>();
-  for (const raw of nodes) {
-    const nodeId = String(raw?.nodeId ?? "");
-    if (nodeId) records.set(nodeId, raw);
-  }
-  const targets: CdpSnapshotTarget[] = [];
-  const build = (raw: CdpAxNode, seen: Set<string>): CdpRawOutlineNode | undefined => {
-    const nodeId = String(raw?.nodeId ?? randomUUID());
-    if (seen.has(nodeId)) return undefined;
-    seen.add(nodeId);
-    const role = axString(raw?.role);
-    const name = axString(raw?.name);
-    const actions = browserActionsForAxRole(role);
-    const backendNodeId =
-      isNumber(raw.backendDOMNodeId) && Number.isFinite(raw.backendDOMNodeId)
-        ? Math.trunc(raw.backendDOMNodeId)
-        : undefined;
-    const wireRef = `cdp:${nodeId}`;
-    if (actions.length > 0 && name && (!actions.includes("click") || backendNodeId)) {
-      targets.push({
-        ref: wireRef,
-        source: "browser_ax",
-        role,
-        name,
-        value: axString(raw?.value) || undefined,
-        actions,
-        backendNodeId,
-      });
-    }
-    const childIds: string[] = Array.isArray(raw?.childIds) ? raw.childIds.map(String) : [];
-    return {
-      ref: wireRef,
-      role,
-      subrole: "",
-      identifier: "",
-      title: name,
-      description: axString(raw?.description),
-      value: axString(raw?.value),
-      actions,
-      canPress: actions.includes("click"),
-      canFocus: actions.length > 0,
-      canSetValue: actions.includes("set_text"),
-      canScroll: false,
-      canIncrement: false,
-      canDecrement: false,
-      isTextInput: actions.includes("set_text"),
-      rect: { x: 0, y: 0, w: 0, h: 0 },
-      children: childIds
-        .map((id) => records.get(String(id)))
-        .filter((child): child is CdpAxNode => child !== undefined)
-        .map((child) => build(child, seen))
-        .filter((child): child is CdpRawOutlineNode => child !== undefined),
-    };
+interface AxOutlineContext {
+  records: ReadonlyMap<string, CdpAxNode>;
+  targets: CdpSnapshotTarget[];
+}
+
+function recordAxTarget(context: AxOutlineContext, raw: CdpAxNode, node: CdpRawOutlineNode): void {
+  const { backendNodeId } = raw;
+  const actionable = node.actions.length > 0 && node.title;
+  if (!actionable || (node.actions.includes("click") && !backendNodeId)) return;
+  context.targets.push({
+    ref: node.ref,
+    source: "browser_ax",
+    role: node.role,
+    name: node.title,
+    value: node.value || undefined,
+    actions: node.actions,
+    backendNodeId,
+  });
+}
+
+function isRawOutlineNode(node: CdpRawOutlineNode | undefined): node is CdpRawOutlineNode {
+  return node !== undefined;
+}
+
+function axChildNodes(context: AxOutlineContext, raw: CdpAxNode): CdpAxNode[] {
+  return raw.childIds
+    .map((id) => context.records.get(id))
+    .filter((child): child is CdpAxNode => child !== undefined);
+}
+
+function buildAxOutlineNode(
+  context: AxOutlineContext,
+  raw: CdpAxNode,
+  seen: Set<string>,
+): CdpRawOutlineNode | undefined {
+  const nodeId = raw.nodeId ?? randomUUID();
+  if (seen.has(nodeId)) return undefined;
+  seen.add(nodeId);
+  const { role } = raw;
+  const actions = browserActionsForAxRole(role);
+  const node: CdpRawOutlineNode = {
+    ref: `cdp:${nodeId}`,
+    role,
+    subrole: "",
+    identifier: "",
+    title: raw.name,
+    description: raw.description,
+    value: raw.value,
+    actions,
+    canPress: actions.includes("click"),
+    canFocus: actions.length > 0,
+    canSetValue: actions.includes("set_text"),
+    canScroll: false,
+    canIncrement: false,
+    canDecrement: false,
+    isTextInput: actions.includes("set_text"),
+    rect: { x: 0, y: 0, w: 0, h: 0 },
+    children: [],
   };
-  const roots = nodes.filter((raw) => !raw.parentId || !records.has(String(raw.parentId)));
-  const children = roots
-    .map((root) => build(root, new Set()))
-    .filter((child): child is CdpRawOutlineNode => child !== undefined);
-  const rawOutline: CdpRawOutlineNode =
-    children.length === 1
-      ? children[0]
-      : {
-          ref: `cdp:root:${snapshotId}`,
-          role: "document",
-          subrole: "",
-          identifier: "",
-          title: "Browser page",
-          description: "",
-          value: "",
-          actions: [],
-          canPress: false,
-          canFocus: false,
-          canSetValue: false,
-          canScroll: false,
-          canIncrement: false,
-          canDecrement: false,
-          isTextInput: false,
-          rect: { x: 0, y: 0, w: 0, h: 0 },
-          children,
-        };
-  const parsed = parseLookResponse({
+  recordAxTarget(context, raw, node);
+  node.children = axChildNodes(context, raw)
+    .map((child) => buildAxOutlineNode(context, child, seen))
+    .filter(isRawOutlineNode);
+  return node;
+}
+
+function snapshotDocumentRoot(
+  snapshotId: string,
+  children: CdpRawOutlineNode[],
+): CdpRawOutlineNode {
+  if (children.length === 1) return children[0];
+  return {
+    ref: `cdp:root:${snapshotId}`,
+    role: "document",
+    subrole: "",
+    identifier: "",
+    title: "Browser page",
+    description: "",
+    value: "",
+    actions: [],
+    canPress: false,
+    canFocus: false,
+    canSetValue: false,
+    canScroll: false,
+    canIncrement: false,
+    canDecrement: false,
+    isTextInput: false,
+    rect: { x: 0, y: 0, w: 0, h: 0 },
+    children,
+  };
+}
+
+function parseSnapshotOutline(snapshotId: string, rawOutline: CdpRawOutlineNode): Outline {
+  return parseLookResponse({
     lookId: snapshotId,
     capturedAt: Date.now() / 1000,
     window: {
@@ -1184,9 +1286,20 @@ function cdpSnapshotOutline(snapshotId: string, nodes: CdpAxNode[]): CdpSnapshot
     outline: rawOutline,
     timings: {},
   }).parsedOutline!;
+}
+
+function cdpSnapshotOutline(snapshotId: string, nodes: CdpAxNode[]): CdpSnapshotOutline {
+  const records = new Map<string, CdpAxNode>();
+  for (const node of nodes) if (node.nodeId) records.set(node.nodeId, node);
+  const context: AxOutlineContext = { records, targets: [] };
+  const roots = nodes.filter((node) => !node.parentId || !records.has(node.parentId));
+  const children = roots
+    .map((root) => buildAxOutlineNode(context, root, new Set()))
+    .filter(isRawOutlineNode);
+  const parsed = parseSnapshotOutline(snapshotId, snapshotDocumentRoot(snapshotId, children));
   const modelRefByWire = parsed.wireRefToRef;
-  for (const target of targets) target.ref = modelRefByWire.get(target.ref) ?? target.ref;
-  return { targets, outline: serializeOutline(parsed) };
+  for (const target of context.targets) target.ref = modelRefByWire.get(target.ref) ?? target.ref;
+  return { targets: context.targets, outline: serializeOutline(parsed) };
 }
 
 function browserActionsForAxRole(role: string): string[] {
@@ -1225,22 +1338,45 @@ async function pickTab(
   const exact = matches.filter((target) => target.title.trim().toLowerCase() === wanted);
   const pool = exact.length > 0 ? exact : matches;
   if (pool.length === 1) return pool[0];
+  return pickVisibleTab(pool, frame);
+}
 
+interface TabProbe {
+  inFrame: boolean;
+  visible: boolean;
+}
+
+async function probeTab(
+  candidate: CdpPageTarget,
+  frame: WindowFrame | undefined,
+): Promise<TabProbe | undefined> {
+  try {
+    const tab = await CdpTab.connect(
+      candidate.webSocketDebuggerUrl!,
+      candidate.id,
+      candidate.title,
+    );
+    const inFrame = await tabMatchesFrame(tab, frame, false);
+    const visibility = await tab.evaluate("document.visibilityState").catch(() => undefined);
+    tab.close();
+    return { inFrame, visible: visibility === "visible" };
+  } catch {
+    return undefined;
+  }
+}
+
+async function pickVisibleTab(
+  pool: CdpPageTarget[],
+  frame: WindowFrame | undefined,
+): Promise<CdpPageTarget> {
   let visibleFallback: CdpPageTarget | undefined;
   for (const candidate of pool) {
-    try {
-      const tab = await CdpTab.connect(
-        candidate.webSocketDebuggerUrl!,
-        candidate.id,
-        candidate.title,
-      );
-      const inFrame = await tabMatchesFrame(tab, frame, false);
-      const visibility = await tab.evaluate("document.visibilityState").catch(() => undefined);
-      tab.close();
-      if (frame && inFrame && visibility === "visible") return candidate;
-      if (frame && inFrame && !visibleFallback) visibleFallback = candidate;
-      if (!frame && visibility === "visible") return candidate;
-    } catch {}
+    const probe = await probeTab(candidate, frame);
+    if (!probe) continue;
+    if (!frame && probe.visible) return candidate;
+    if (!frame || !probe.inFrame) continue;
+    if (probe.visible) return candidate;
+    visibleFallback ??= candidate;
   }
   return visibleFallback ?? pool[0];
 }

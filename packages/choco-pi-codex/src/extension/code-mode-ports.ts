@@ -58,9 +58,12 @@ export function createCodexOptionalNestedTools(
 export function createCodexCodeModePorts(state: () => AdapterState): CodeModePorts {
   return {
     policy: {
-      isActive: (ctx) => isCodeModeRuntime(resolveCodexRuntimePlanForState(ctx, state())),
+      isActive: (ctx) =>
+        isCodeModeRuntime(resolveCodexRuntimePlanForState({ model: ctx?.model }, state())),
       executionKind: (ctx) =>
-        resolveCodexRuntimePlanForState(ctx, state()).kind === "notebook" ? "notebook" : "code",
+        resolveCodexRuntimePlanForState({ model: ctx?.model }, state()).kind === "notebook"
+          ? "notebook"
+          : "code",
     },
     describeImage: openAIImageDescribeFallback,
     optionalNestedTools: () => createCodexOptionalNestedTools(state()),

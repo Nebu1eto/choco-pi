@@ -1,5 +1,15 @@
 import path from "node:path";
 
+import { updateAgentSettings, type SettingsObject } from "@choco-pi/shared/agent-settings";
+import {
+  cloneJsonData,
+  isJsonObject,
+  jsonObjectOf,
+  parseJsonValue,
+  type JsonData,
+  type JsonObject,
+} from "@choco-pi/shared/json";
+import { isString } from "@choco-pi/shared/value-guards";
 import {
   arr,
   bool,
@@ -38,12 +48,6 @@ import {
   SESSION_AUTO_NAME_MODEL_KEY,
 } from "../../profile/extensions/lib/agent-preferences.ts";
 import {
-  isJsonRecord,
-  isString,
-  type JsonRecord,
-  type JsonValue,
-} from "../../profile/extensions/lib/runtime-values.ts";
-import {
   ANTHROPIC_COMPACTION_MODE_KEY,
   OPAQUE_HISTORY_KEY,
 } from "../../packages/choco-pi-compaction/src/anthropic/mode.ts";
@@ -51,7 +55,6 @@ import { XAI_COMPACTION_MODE_KEY } from "../../packages/choco-pi-compaction/src/
 import { DEFAULT_PROFILE_MODEL_THINKING_LEVELS } from "../install-profile.ts";
 import {
   jsonText,
-  readAgentSettings,
   readOptional,
   readSettingsSeed,
   seededValues,
@@ -156,7 +159,7 @@ export const IMPORTABLE_SETTINGS = {
   [ANTHROPIC_COMPACTION_MODE_KEY]: oneOf(["server-side", "choco-pi"]),
   [XAI_COMPACTION_MODE_KEY]: oneOf(["server-side", "choco-pi"]),
   [OPAQUE_HISTORY_KEY]: oneOf(["preserve", "allow-loss"]),
-} satisfies Record<string, Schema<unknown>>;
+} satisfies Record<string, Schema>;
 
 export const EXCLUDED_SETTINGS = {
   $schema: "a schema reference, not a preference",
@@ -199,13 +202,25 @@ const CREDENTIAL_TEXT =
   /:\/\/[^/\s@]*@|^(?:sk|pk|rk)-|^(?:ghp|gho|ghs|ghu|github_pat|xox[abprs]|glpat)[-_]|^AKIA[0-9A-Z]{12}|^AIza|^bearer\s|[A-Za-z0-9_+=-]{40,}/i;
 const CREDENTIAL_NAME = /secret|password|passwd|credential|api[-_]?key|auth|cookie|token$/i;
 
-export function looksLikeCredential(value: JsonValue): boolean {
+function inspectForCredential(value: JsonData, pending: JsonData[]): boolean {
   if (isString(value)) return CREDENTIAL_TEXT.test(value);
-  if (Array.isArray(value)) return value.some(looksLikeCredential);
-  if (isJsonRecord(value))
-    return Object.entries(value).some(
-      ([key, nested]) => CREDENTIAL_NAME.test(key) || looksLikeCredential(nested),
-    );
+  if (Array.isArray(value)) {
+    for (const item of value) pending.push(item);
+    return false;
+  }
+  if (!isJsonObject(value)) return false;
+  for (const [key, nested] of Object.entries(value)) {
+    if (CREDENTIAL_NAME.test(key)) return true;
+    pending.push(nested);
+  }
+  return false;
+}
+
+export function looksLikeCredential(value: JsonData): boolean {
+  const pending: JsonData[] = [value];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    if (inspectForCredential(next, pending)) return true;
+  }
   return false;
 }
 
@@ -229,9 +244,9 @@ export async function readImportRecord(agentDir: string): Promise<ImportRecord |
   const file = importRecordPath(agentDir);
   const text = await readOptional(file);
   if (text === null) return null;
-  let parsed: unknown;
+  let parsed: JsonData;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseJsonValue(text);
   } catch (error) {
     throw new Error(`${file} is not valid JSON`, { cause: error });
   }
@@ -261,6 +276,119 @@ export async function assertImportAllowed(agentDir: string, force: boolean): Pro
 
 export type ImportResult = ImportRecord & { record_path: string; settings_changed: boolean };
 
+type SkippedSetting = { key: string; reason: string };
+type SeededValues = Awaited<ReturnType<typeof seededValues>>;
+type MergeOutcome = {
+  imported: string[];
+  importedModels: string[];
+  skipped: SkippedSetting[];
+  kept: string[];
+};
+
+const THINKING_LEVELS_KEY = "modelThinkingLevels";
+
+type Admission = { accepted: true; value: JsonData } | { accepted: false; reason: string };
+
+function rejected(reason: string): Admission {
+  return { accepted: false, reason };
+}
+
+function admit(key: string, value: JsonData): Admission {
+  const validator = checks.get(key);
+  if (validator === undefined)
+    return rejected(excludedReasons.get(key) ?? "not an importable preference");
+  if (looksLikeCredential(value)) return rejected("the value looks like a credential");
+  if (!validator.check(value)) return rejected("the value is not valid for its reader");
+  return { accepted: true, value };
+}
+
+function emptyOutcome(): MergeOutcome {
+  return { imported: [], importedModels: [], skipped: [], kept: [] };
+}
+
+class SettingsMerge {
+  outcome: MergeOutcome = emptyOutcome();
+  private settings: SettingsObject = {};
+  private readonly pi: JsonObject;
+  private readonly seeded: SeededValues;
+  private readonly earlier: ReadonlySet<string>;
+  private readonly earlierModels: ReadonlySet<string>;
+
+  constructor(pi: JsonObject, seeded: SeededValues, previous: ImportRecord | null) {
+    this.pi = pi;
+    this.seeded = seeded;
+    this.earlier = new Set(previous?.imported ?? []);
+    this.earlierModels = new Set(previous?.imported_model_thinking_levels ?? []);
+  }
+
+  mergeInto(settings: SettingsObject): SettingsObject {
+    this.settings = settings;
+    this.outcome = emptyOutcome();
+    for (const [key, value] of Object.entries(this.pi)) {
+      const admission = admit(key, value);
+      if (!admission.accepted) this.outcome.skipped.push({ key, reason: admission.reason });
+      else if (key === THINKING_LEVELS_KEY && isJsonObject(admission.value))
+        this.mergeThinkingLevels(admission.value);
+      else this.mergeSetting(key, admission.value);
+    }
+    return settings;
+  }
+
+  private isReplaceableModel(model: string, mine: JsonData | undefined): boolean {
+    if (this.earlierModels.has(model)) return false;
+    if (mine === undefined) return true;
+    return profileThinkingLevels.has(model) && mine === profileThinkingLevels.get(model);
+  }
+
+  private mergeThinkingLevels(levels: JsonObject): void {
+    const existing = this.settings[THINKING_LEVELS_KEY];
+    const current: JsonObject = { ...jsonObjectOf(existing) };
+    for (const [model, level] of Object.entries(levels)) {
+      const mine = current[model];
+      if (equal(mine, level)) continue;
+      if (this.isReplaceableModel(model, mine)) {
+        current[model] = level;
+        this.outcome.importedModels.push(model);
+      } else {
+        this.outcome.kept.push(`${THINKING_LEVELS_KEY}[${JSON.stringify(model)}]`);
+      }
+    }
+    if (this.outcome.importedModels.length === 0) return;
+    this.settings[THINKING_LEVELS_KEY] = current;
+    this.outcome.imported.push(THINKING_LEVELS_KEY);
+  }
+
+  private mergeSetting(key: string, value: JsonData): void {
+    const present = Object.hasOwn(this.settings, key);
+    const mine = this.settings[key];
+    if (present && equal(mine, value)) return;
+    if (this.earlier.has(key)) {
+      this.outcome.kept.push(key);
+      return;
+    }
+    const seededDefault = present && this.seeded.has(key) && equal(mine, this.seeded.get(key));
+    if (present && !seededDefault) {
+      this.outcome.kept.push(key);
+      return;
+    }
+    this.settings[key] = cloneJsonData(value);
+    this.outcome.imported.push(key);
+  }
+}
+
+async function readPiSettings(source: string): Promise<JsonObject> {
+  const sourceText = await readOptional(source);
+  if (sourceText === null) throw new Error(`no Pi settings file at ${source}`);
+  let parsed: JsonData;
+  try {
+    parsed = parseJsonValue(sourceText);
+  } catch (error) {
+    throw new Error(`${source} does not contain valid JSON`, { cause: error });
+  }
+  if (!isJsonObject(parsed)) throw new Error(`${source} is not a JSON object`);
+  return parsed;
+}
+
 export async function importPiSettings(
   agentDir: string,
   source: string,
@@ -273,88 +401,25 @@ export async function importPiSettings(
   if (previous !== null && options.force !== true)
     throw new Error(`Pi settings were already imported; rerun with --force`);
 
-  const sourceText = await readOptional(source);
-  if (sourceText === null) throw new Error(`no Pi settings file at ${source}`);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(sourceText);
-  } catch (error) {
-    throw new Error(`${source} does not contain valid JSON`, { cause: error });
-  }
-  if (!isJsonRecord(parsed)) throw new Error(`${source} is not a JSON object`);
-  const pi: JsonRecord = parsed;
-
-  const settings = await readAgentSettings(agentDir);
+  const pi = await readPiSettings(source);
   const seeded = await seededValues(agentDir, await readSettingsSeed());
-  const earlier = new Set(previous?.imported ?? []);
-  const earlierModels = new Set(previous?.imported_model_thinking_levels ?? []);
-  const imported: string[] = [];
-  const importedModels: string[] = [];
-  const skipped: { key: string; reason: string }[] = [];
-  const kept: string[] = [];
-
-  for (const [key, value] of Object.entries(pi)) {
-    const validator = checks.get(key);
-    if (validator === undefined) {
-      skipped.push({ key, reason: excludedReasons.get(key) ?? "not an importable preference" });
-      continue;
-    }
-    if (looksLikeCredential(value)) {
-      skipped.push({ key, reason: "the value looks like a credential" });
-      continue;
-    }
-    if (!validator.check(value)) {
-      skipped.push({ key, reason: "the value is not valid for its reader" });
-      continue;
-    }
-    if (key === "modelThinkingLevels" && isJsonRecord(value)) {
-      const existing = settings[key];
-      const current: JsonRecord = {};
-      if (isJsonRecord(existing)) Object.assign(current, existing);
-      for (const [model, level] of Object.entries(value)) {
-        const mine = current[model];
-        if (equal(mine, level)) continue;
-        const replaceable =
-          !earlierModels.has(model) &&
-          (mine === undefined ||
-            (profileThinkingLevels.has(model) && mine === profileThinkingLevels.get(model)));
-        if (replaceable) {
-          current[model] = level;
-          importedModels.push(model);
-        } else kept.push(`${key}[${JSON.stringify(model)}]`);
-      }
-      if (importedModels.length > 0) {
-        settings[key] = current;
-        imported.push(key);
-      }
-      continue;
-    }
-    const present = Object.hasOwn(settings, key);
-    const mine = settings[key];
-    if (present && equal(mine, value)) continue;
-    if (earlier.has(key)) {
-      kept.push(key);
-      continue;
-    }
-    const seededDefault = present && seeded.has(key) && equal(mine, seeded.get(key));
-    if (!present || seededDefault) {
-      settings[key] = structuredClone(value);
-      imported.push(key);
-    } else kept.push(key);
-  }
+  const merge = new SettingsMerge(pi, seeded, previous);
+  await updateAgentSettings(agentDir, (settings) => merge.mergeInto(settings));
+  const { imported, importedModels, skipped, kept } = merge.outcome;
 
   const record: ImportRecord = {
     schema: 1,
     source,
     imported_at: (options.now ?? new Date()).toISOString(),
     imported: [...new Set([...(previous?.imported ?? []), ...imported])],
-    imported_model_thinking_levels: [...new Set([...earlierModels, ...importedModels])],
+    imported_model_thinking_levels: [
+      ...new Set([...(previous?.imported_model_thinking_levels ?? []), ...importedModels]),
+    ],
     skipped,
     kept,
   };
   const recordPath = importRecordPath(agentDir);
   await writeTextAtomically(recordPath, jsonText(record));
-  if (imported.length > 0) await writeTextAtomically(settingsPath, jsonText(settings));
   return {
     ...record,
     imported,

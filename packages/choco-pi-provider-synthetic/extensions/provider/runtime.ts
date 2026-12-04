@@ -1,17 +1,27 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-  configLoader,
+  type ExtensionAPI,
+  type ExtensionContext,
+  getAgentDir,
+} from "@earendil-works/pi-coding-agent";
+import {
   emitSyntheticConfigUpdated,
-  registerSyntheticSettings,
   SYNTHETIC_CONFIG_UPDATED_EVENT,
   SYNTHETIC_EXTENSIONS_REGISTER_EVENT,
   SYNTHETIC_EXTENSIONS_REQUEST_EVENT,
   isSyntheticConfigUpdatedPayload,
   isSyntheticExtensionsRegisterPayload,
   type SyntheticFeatureId,
-  seedSyntheticConfigIfMissing,
 } from "../../src/config.ts";
 import { publishSyntheticConfig } from "../../src/config-state.ts";
+import {
+  registerSyntheticPreferencesProvider,
+  surfaceSyntheticWriteError,
+} from "../../src/preferences-section.ts";
+import {
+  announceLegacyProjectSyntheticFile,
+  loadSyntheticConfig,
+  migrateLegacySyntheticSettings,
+} from "../../src/settings-store.ts";
 import { type QuotaSnapshot, QuotaStore } from "../../src/services/quota-store.ts";
 import {
   parseQuotaHeader,
@@ -26,100 +36,38 @@ import {
 import { SYNTHETIC_OVERFLOW_PATTERN } from "./context-overflow.ts";
 import { requestQuotas } from "../_shared/quota-events.ts";
 
-export async function activateSyntheticProvider(
-  pi: ExtensionAPI,
-  registerProvider: (pi: ExtensionAPI) => void,
-): Promise<void> {
-  await configLoader.load();
-  await seedSyntheticConfigIfMissing();
+type SyntheticConfig = Awaited<ReturnType<typeof loadSyntheticConfig>>["config"];
 
-  const initialConfig = configLoader.getConfig();
-  publishSyntheticConfig(initialConfig);
-  let utilityApiProxyUrl = initialConfig.proxyUrl;
-  let utilityApiProxyRequiresAuth = initialConfig.proxyRequiresAuth;
-  const quotaStore = new QuotaStore();
-  let getApiKey: (() => Promise<string | undefined>) | undefined;
+function toSnapshotPayload(
+  snapshot: QuotaSnapshot | undefined,
+): SyntheticQuotasSnapshotPayload | undefined {
+  if (!snapshot) return undefined;
+  return {
+    quotas: snapshot.quotas,
+    source: snapshot.source,
+    updatedAt: snapshot.updatedAt,
+  };
+}
 
-  registerProvider(pi);
-
-  pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
-    if (!isSyntheticConfigUpdatedPayload(data)) return;
-    const config = data.config;
-    publishSyntheticConfig(config);
-
-    if (
-      config.proxyUrl !== utilityApiProxyUrl ||
-      config.proxyRequiresAuth !== utilityApiProxyRequiresAuth
-    ) {
-      quotaStore.clear();
-      utilityApiProxyUrl = config.proxyUrl;
-      utilityApiProxyRequiresAuth = config.proxyRequiresAuth;
-    }
-  });
-
-  const loadedFeatures = new Set<SyntheticFeatureId>();
-
-  pi.events.on(SYNTHETIC_EXTENSIONS_REGISTER_EVENT, (data) => {
-    if (!isSyntheticExtensionsRegisterPayload(data)) return;
-    const { feature } = data;
-    loadedFeatures.add(feature);
-  });
-
-  registerSyntheticSettings(pi, {
-    getLoadedFeatures: () => loadedFeatures,
-  });
-
-  async function fetchQuotasFromAuth(): Promise<QuotasResponse | undefined> {
-    const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await Promise.all([
-      import("../../src/client/utility-api.ts"),
-      import("../../src/client/synthetic-client.ts"),
-    ]);
-    const config = configLoader.getConfig();
-    const clientOptions = await resolveSyntheticClientOptions(config, () =>
-      getApiKey ? getApiKey() : Promise.resolve(undefined),
-    );
-    if (!clientOptions) return undefined;
-
-    const client = new SyntheticClient(clientOptions);
-    const result = await client.quotas();
-    return result.success ? result.data.quotas : undefined;
-  }
-
-  quotaStore.subscribe((snapshot) => {
-    pi.events.emit(SYNTHETIC_QUOTAS_UPDATED_EVENT, {
-      quotas: snapshot.quotas,
-      source: snapshot.source,
-      updatedAt: snapshot.updatedAt,
-    });
-  });
-
-  function toSnapshotPayload(
-    snapshot: QuotaSnapshot | undefined,
-  ): SyntheticQuotasSnapshotPayload | undefined {
-    if (!snapshot) return undefined;
-    return {
-      quotas: snapshot.quotas,
-      source: snapshot.source,
-      updatedAt: snapshot.updatedAt,
-    };
-  }
-
+function registerQuotaHeaderIngest(pi: ExtensionAPI, quotaStore: QuotaStore): void {
   pi.on("after_provider_response", (event, ctx) => {
     if (ctx.model?.provider !== "synthetic") return;
     const quotas = parseQuotaHeader(event.headers);
     if (quotas) quotaStore.ingest(quotas, "header");
   });
+}
 
+function registerOverflowRewrite(pi: ExtensionAPI): void {
   pi.on("message_end", (event) => {
     const msg = event.message;
-    if (msg.role !== "assistant") return;
-    if (msg.stopReason !== "error") return;
-    if (msg.provider !== "synthetic") return;
+    if (msg.role !== "assistant") return undefined;
+    if (msg.stopReason !== "error") return undefined;
+    if (msg.provider !== "synthetic") return undefined;
 
     const errorMessage = msg.errorMessage ?? "";
     if (/^429\b/.test(errorMessage)) requestQuotas(pi);
-    if (errorMessage.includes("context_length_exceeded")) return;
-    if (!SYNTHETIC_OVERFLOW_PATTERN.test(errorMessage)) return;
+    if (errorMessage.includes("context_length_exceeded")) return undefined;
+    if (!SYNTHETIC_OVERFLOW_PATTERN.test(errorMessage)) return undefined;
 
     return {
       message: {
@@ -128,36 +76,185 @@ export async function activateSyntheticProvider(
       },
     };
   });
+}
 
-  pi.events.on(SYNTHETIC_QUOTAS_REQUEST_EVENT, async (data) => {
-    if (!isSyntheticQuotasRequestEventPayload(data)) return;
-    const snapshot = await quotaStore.refreshFromApi(fetchQuotasFromAuth);
-    if (data?.respond) {
-      data.respond(toSnapshotPayload(snapshot));
+class SyntheticProviderRuntime {
+  private readonly pi: ExtensionAPI;
+  private readonly agentDir: string;
+  private readonly startupWarnings: readonly string[];
+  private readonly quotaStore = new QuotaStore();
+  private readonly loadedFeatures = new Set<SyntheticFeatureId>();
+  private startupWarningsShown = false;
+  private active = true;
+  private generation = 0;
+  private currentConfig: SyntheticConfig;
+  private utilityApiProxyUrl: SyntheticConfig["proxyUrl"];
+  private utilityApiProxyRequiresAuth: SyntheticConfig["proxyRequiresAuth"];
+  private getApiKey: (() => Promise<string | undefined>) | undefined;
+  private unregisterPreferences: ReturnType<typeof registerSyntheticPreferencesProvider>;
+
+  constructor(
+    pi: ExtensionAPI,
+    agentDir: string,
+    config: SyntheticConfig,
+    startupWarnings: readonly string[],
+  ) {
+    this.pi = pi;
+    this.agentDir = agentDir;
+    this.startupWarnings = startupWarnings;
+    this.currentConfig = config;
+    this.utilityApiProxyUrl = config.proxyUrl;
+    this.utilityApiProxyRequiresAuth = config.proxyRequiresAuth;
+    this.unregisterPreferences = undefined;
+  }
+
+  private onConfigUpdated(config: SyntheticConfig): void {
+    this.currentConfig = config;
+    publishSyntheticConfig(config);
+    if (
+      config.proxyUrl === this.utilityApiProxyUrl &&
+      config.proxyRequiresAuth === this.utilityApiProxyRequiresAuth
+    )
+      return;
+    this.quotaStore.clear();
+    this.utilityApiProxyUrl = config.proxyUrl;
+    this.utilityApiProxyRequiresAuth = config.proxyRequiresAuth;
+  }
+
+  private async fetchQuotasFromAuth(): Promise<QuotasResponse | undefined> {
+    const [{ resolveSyntheticClientOptions }, { SyntheticClient }] = await Promise.all([
+      import("../../src/client/utility-api.ts"),
+      import("../../src/client/synthetic-client.ts"),
+    ]);
+    const clientOptions = await resolveSyntheticClientOptions(this.currentConfig, () =>
+      this.getApiKey ? this.getApiKey() : Promise.resolve(undefined),
+    );
+    if (!clientOptions) return undefined;
+    const result = await new SyntheticClient(clientOptions).quotas();
+    return result.success ? result.data.quotas : undefined;
+  }
+
+  private answerQuotasRequest(
+    respond: ((payload: SyntheticQuotasSnapshotPayload | undefined) => void) | null | undefined,
+  ): void {
+    void this.quotaStore
+      .refreshFromApi(() => this.fetchQuotasFromAuth())
+      .then((snapshot) => {
+        if (respond) respond(toSnapshotPayload(snapshot));
+      })
+      .catch((cause: unknown) => {
+        console.error(`Event handler error (${SYNTHETIC_QUOTAS_REQUEST_EVENT}):`, cause);
+      });
+  }
+
+  private endSession(): void {
+    this.generation += 1;
+    this.quotaStore.clear();
+    this.getApiKey = undefined;
+  }
+
+  private async onSessionStart(ctx: ExtensionContext): Promise<void> {
+    const owner = this.generation;
+    const cwd = ctx.cwd;
+    const hasUI = ctx.hasUI;
+    this.loadedFeatures.clear();
+    this.quotaStore.clear();
+    this.getApiKey = () => ctx.modelRegistry.getApiKeyForProvider("synthetic");
+    this.pi.events.emit(SYNTHETIC_EXTENSIONS_REQUEST_EVENT, undefined);
+    emitSyntheticConfigUpdated(this.pi, this.currentConfig);
+    if (!hasUI) return;
+    if (!this.startupWarningsShown) {
+      this.startupWarningsShown = true;
+      for (const warning of this.startupWarnings) ctx.ui.notify(warning, "warning");
     }
-  });
+    surfaceSyntheticWriteError(ctx);
+    try {
+      await announceLegacyProjectSyntheticFile(this.agentDir, cwd, (notice) => {
+        if (!this.active || this.generation !== owner) return false;
+        ctx.ui.notify(notice, "info");
+        return true;
+      });
+    } catch {
+      return;
+    }
+  }
 
-  pi.events.on(SYNTHETIC_QUOTAS_READ_EVENT, (data) => {
-    if (!isSyntheticQuotasReadPayload(data)) return;
-    const { respond } = data;
-    respond(toSnapshotPayload(quotaStore.getSnapshot()));
-  });
+  private registerConfigEvents(): void {
+    const pi = this.pi;
+    pi.events.on(SYNTHETIC_CONFIG_UPDATED_EVENT, (data) => {
+      if (!isSyntheticConfigUpdatedPayload(data)) return;
+      this.onConfigUpdated(data.config);
+    });
+    pi.events.on(SYNTHETIC_EXTENSIONS_REGISTER_EVENT, (data) => {
+      if (!isSyntheticExtensionsRegisterPayload(data)) return;
+      this.loadedFeatures.add(data.feature);
+    });
+    this.unregisterPreferences = registerSyntheticPreferencesProvider({
+      agentDir: this.agentDir,
+      getConfig: () => this.currentConfig,
+      getLoadedFeatures: () => this.loadedFeatures,
+      onSaved: (config) => {
+        emitSyntheticConfigUpdated(pi, config);
+      },
+      isActive: () => this.active,
+    });
+  }
 
-  pi.on("session_before_switch", () => {
-    quotaStore.clear();
-    getApiKey = undefined;
-  });
+  private registerQuotaEvents(): void {
+    const pi = this.pi;
+    this.quotaStore.subscribe((snapshot) => {
+      pi.events.emit(SYNTHETIC_QUOTAS_UPDATED_EVENT, {
+        quotas: snapshot.quotas,
+        source: snapshot.source,
+        updatedAt: snapshot.updatedAt,
+      });
+    });
+    registerQuotaHeaderIngest(pi, this.quotaStore);
+    registerOverflowRewrite(pi);
+    pi.events.on(SYNTHETIC_QUOTAS_REQUEST_EVENT, (data) => {
+      if (!isSyntheticQuotasRequestEventPayload(data)) return;
+      this.answerQuotasRequest(data?.respond);
+    });
+    pi.events.on(SYNTHETIC_QUOTAS_READ_EVENT, (data) => {
+      if (!isSyntheticQuotasReadPayload(data)) return;
+      data.respond(toSnapshotPayload(this.quotaStore.getSnapshot()));
+    });
+  }
 
-  pi.on("session_shutdown", () => {
-    quotaStore.clear();
-    getApiKey = undefined;
-  });
+  private registerSessionEvents(): void {
+    const pi = this.pi;
+    pi.on("session_before_switch", () => {
+      this.endSession();
+    });
+    pi.on("session_shutdown", () => {
+      this.active = false;
+      this.generation += 1;
+      this.unregisterPreferences?.();
+      this.quotaStore.clear();
+      this.getApiKey = undefined;
+    });
+    pi.on("session_start", (_event, ctx) => this.onSessionStart(ctx));
+  }
 
-  pi.on("session_start", async (_event, ctx) => {
-    loadedFeatures.clear();
-    quotaStore.clear();
-    getApiKey = () => ctx.modelRegistry.getApiKeyForProvider("synthetic");
-    pi.events.emit(SYNTHETIC_EXTENSIONS_REQUEST_EVENT, undefined);
-    emitSyntheticConfigUpdated(pi);
-  });
+  register(): void {
+    this.registerConfigEvents();
+    this.registerQuotaEvents();
+    this.registerSessionEvents();
+  }
+}
+
+export async function activateSyntheticProvider(
+  pi: ExtensionAPI,
+  registerProvider: (pi: ExtensionAPI) => void,
+): Promise<void> {
+  const agentDir = getAgentDir();
+  const migrationWarnings = await migrateLegacySyntheticSettings(agentDir);
+  const loaded = await loadSyntheticConfig(agentDir);
+  const runtime = new SyntheticProviderRuntime(pi, agentDir, loaded.config, [
+    ...migrationWarnings,
+    ...loaded.warnings,
+  ]);
+  publishSyntheticConfig(loaded.config);
+  registerProvider(pi);
+  runtime.register();
 }

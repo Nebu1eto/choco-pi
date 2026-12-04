@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -35,7 +36,7 @@ async function hostFor(
   keepRecentTokens: number,
   script?: CompactionScript,
 ): Promise<CompactionHost> {
-  return await createCompactionHost({
+  return createCompactionHost({
     keepRecentTokens,
     reserveTokens: 4_000,
     contextWindow: 200_000,

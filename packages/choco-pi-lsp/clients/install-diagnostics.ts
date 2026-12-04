@@ -2,6 +2,8 @@ import { createRequire } from "node:module";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import { hasErrorCode, isObjectRecord, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 
 const require = createRequire(import.meta.url);
 const ISSUES_URL = "https://github.com/apmantza/choco-pi-lsp/issues";
@@ -72,10 +74,7 @@ async function locateGrammars(): Promise<boolean> {
   );
 }
 
-export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
-  const notes: string[] = [];
-  const here = safe(() => path.dirname(fileURLToPath(import.meta.url)), "");
-  const pkgDir = safe(() => path.resolve(here, ".."), here);
+function findPackageRoot(pkgDir: string): string {
   let root = pkgDir;
   for (let i = 0; i < 6; i++) {
     if (safe(() => fs.existsSync(path.join(root, "package.json")), false)) break;
@@ -83,50 +82,60 @@ export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
     if (up === root) break;
     root = up;
   }
+  return root;
+}
 
-  const piLensVersion = safe(() => {
-    const pj = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    return String(pj.version ?? "unknown");
+function readPackageVersion(root: string): string {
+  return safe(() => {
+    const pj: LspBoundaryValue = JSON.parse(
+      fs.readFileSync(path.join(root, "package.json"), "utf8"),
+    );
+    return isObjectRecord(pj) && isString(pj.version) ? pj.version : "unknown";
   }, "unknown");
+}
 
-  const bunRuntime = Object.getOwnPropertyDescriptor(globalThis, "Bun")?.value;
+function runtimeLabel(): string {
+  const bunRuntime = readGlobalSlot("Bun");
   const bunVersion =
-    bunRuntime instanceof Object && "version" in bunRuntime && bunRuntime.version
-      ? String(bunRuntime.version)
+    bunRuntime instanceof Object &&
+    "version" in bunRuntime &&
+    isString(bunRuntime.version) &&
+    bunRuntime.version !== ""
+      ? bunRuntime.version
       : undefined;
-  const runtime = bunVersion ? `bun ${bunVersion}` : `node ${process.versions.node}`;
-  const platform = `${process.platform}-${process.arch}`;
+  return bunVersion ? `bun ${bunVersion}` : `node ${process.versions.node}`;
+}
 
-  const pkgRealDir = safe(() => fs.realpathSync(root), root);
-  const behindSymlink = pkgRealDir !== root;
-  let packageManager: InstallDiagnostics["packageManager"] = "unknown";
+function detectPackageManager(
+  root: string,
+  pkgRealDir: string,
+  behindSymlink: boolean,
+): InstallDiagnostics["packageManager"] {
   if (pkgRealDir.includes(`${path.sep}.pnpm${path.sep}`) || behindSymlink) {
-    packageManager = "pnpm-symlinked";
-  } else if (safe(() => fs.existsSync(path.join(root, "node_modules", "typescript")), false)) {
-    packageManager = "nested";
-  } else {
-    packageManager = "npm-hoisted";
+    return "pnpm-symlinked";
   }
+  if (safe(() => fs.existsSync(path.join(root, "node_modules", "typescript")), false)) {
+    return "nested";
+  }
+  return "npm-hoisted";
+}
 
-  const deps: DepStatus[] = CRITICAL_DEPS.map((name) => {
-    try {
-      return { name, resolved: true, resolvedPath: require.resolve(name) };
-    } catch (err) {
-      return {
-        name,
-        resolved: false,
-        error: `${
-          err instanceof Object && "code" in err ? String(err.code ?? "") : ""
-        } ${err instanceof Error ? err.message : String(err)}`.trim(),
-      };
-    }
-  });
+function resolveDependency(name: string): DepStatus {
+  try {
+    return { name, resolved: true, resolvedPath: require.resolve(name) };
+  } catch (err) {
+    return {
+      name,
+      resolved: false,
+      error: `${hasErrorCode(err) ? (err.code ?? "") : ""} ${
+        err instanceof Error ? err.message : String(err)
+      }`.trim(),
+    };
+  }
+}
 
-  const [astGrepCli, grammars] = await Promise.all([
-    safeAsync(locateAstGrepCli, false),
-    safeAsync(locateGrammars, false),
-  ]);
-
+function installNotes(deps: DepStatus[], astGrepCli: boolean, grammars: boolean): string[] {
+  const notes: string[] = [];
   if (deps.some((d) => !d.resolved)) {
     notes.push(
       "One or more runtime dependencies did not resolve. This is the #285/#335 failure mode — usually a package-manager layout (pnpm symlink store / nested install) the runtime's resolver can't traverse, or an outdated runtime.",
@@ -137,6 +146,24 @@ export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
       "ast-grep CLI and/or tree-sitter grammars were not found where the runtime looks for them. The ast-grep CLI is auto-installed on first use when installs are allowed; otherwise install it on PATH.",
     );
   }
+  return notes;
+}
+
+export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
+  const here = safe(() => path.dirname(fileURLToPath(import.meta.url)), "");
+  const pkgDir = safe(() => path.resolve(here, ".."), here);
+  const root = findPackageRoot(pkgDir);
+  const piLensVersion = readPackageVersion(root);
+  const runtime = runtimeLabel();
+  const platform = `${process.platform}-${process.arch}`;
+  const pkgRealDir = safe(() => fs.realpathSync(root), root);
+  const behindSymlink = pkgRealDir !== root;
+  const packageManager = detectPackageManager(root, pkgRealDir, behindSymlink);
+  const deps = CRITICAL_DEPS.map(resolveDependency);
+  const [astGrepCli, grammars] = await Promise.all([
+    safeAsync(locateAstGrepCli, false),
+    safeAsync(locateGrammars, false),
+  ]);
 
   return {
     piLensVersion,
@@ -149,19 +176,16 @@ export async function collectInstallDiagnostics(): Promise<InstallDiagnostics> {
     deps,
     astGrepCli,
     grammars,
-    notes,
+    notes: installNotes(deps, astGrepCli, grammars),
   };
 }
 
-export function formatInstallDiagnostics<T = undefined>(
-  diag: InstallDiagnostics,
-  cause?: T,
-): string {
+export function formatInstallDiagnostics(diag: InstallDiagnostics, cause?: unknown): string {
   const lines: string[] = [];
   lines.push("──────── choco-pi-lsp install diagnostics ────────");
+  const causeMessage = cause instanceof Error ? cause.message : String(cause);
   if (cause) {
-    const msg = cause instanceof Error ? cause.message : String(cause);
-    lines.push(`LOAD ERROR: ${msg}`);
+    lines.push(`LOAD ERROR: ${causeMessage}`);
   }
   lines.push(`choco-pi-lsp:   ${diag.piLensVersion}`);
   lines.push(`runtime:   ${diag.runtime}`);

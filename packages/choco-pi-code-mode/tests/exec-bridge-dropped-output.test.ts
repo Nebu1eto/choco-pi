@@ -69,7 +69,8 @@ test("a seq gap from the bridge is surfaced in the output instead of hidden", as
       hooks,
     });
     await runtime.waitForStartup(session);
-    for (let i = 0; i < 50 && !exited; i++) await new Promise((r) => setTimeout(r, 20));
+    const hasExited = () => exited;
+    for (let i = 0; i < 50 && !hasExited(); i++) await new Promise((r) => setTimeout(r, 20));
     await runtime.shutdown();
     assert.ok(exited, "session exits");
     assert.equal(session.droppedChunks, 2);

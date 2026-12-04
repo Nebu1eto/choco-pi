@@ -1,4 +1,11 @@
-import { isFiniteNumber, isString } from "./runtime-guards.ts";
+import {
+  isFiniteNumber,
+  isObjectRecord,
+  isString,
+  readObjectProperty,
+  type LspBoundaryValue,
+  type LspDictionaryValue,
+} from "./runtime-guards.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getProjectDataDir } from "./file-utils.ts";
@@ -33,33 +40,53 @@ export function getProjectChangeLogPath(cwd: string): string {
   return path.join(getProjectDataDir(cwd), "change-log.jsonl");
 }
 
-function parseChangeLine(line: string): ProjectChangeEntry | undefined {
-  try {
-    // SAFETY: JSON.parse produced the local JSON document, and the consumer validates every field it reads before relying on that field type.
-    const parsed = JSON.parse(line) as Partial<ProjectChangeEntry>;
-    if (
-      !isFiniteNumber(parsed.seq) ||
-      !isFiniteNumber(parsed.fileSeq) ||
-      !isString(parsed.filePath) ||
-      !isString(parsed.source)
-    ) {
-      return undefined;
-    }
-    return {
-      seq: parsed.seq,
-      timestamp: parsed.timestamp ?? new Date(0).toISOString(),
-      sessionId: parsed.sessionId ?? "unknown",
-      turnIndex: parsed.turnIndex ?? 0,
+const PROJECT_CHANGE_SOURCES: ReadonlySet<string> = new Set([
+  "agent-write",
+  "agent-edit",
+  "format",
+  "autofix",
+  "partial-apply",
+  "lsp-edit",
+  "external",
+]);
 
-      // SAFETY: The parser checks the source against the closed ProjectChangeSource values before constructing this entry.
-      source: parsed.source as ProjectChangeSource,
-      filePath: parsed.filePath,
-      fileSeq: parsed.fileSeq,
-      changedRange: parsed.changedRange,
-    };
+function isProjectChangeSource(value: string): value is ProjectChangeSource {
+  return PROJECT_CHANGE_SOURCES.has(value);
+}
+
+function changedRangeOf(value: LspDictionaryValue): ProjectChangeRange | undefined {
+  const start = readObjectProperty(value, "start");
+  const end = readObjectProperty(value, "end");
+  return isFiniteNumber(start) && isFiniteNumber(end) ? { start, end } : undefined;
+}
+
+function parseChangeLine(line: string): ProjectChangeEntry | undefined {
+  let parsed: LspBoundaryValue;
+  try {
+    parsed = JSON.parse(line);
   } catch {
     return undefined;
   }
+  if (!isObjectRecord(parsed)) return undefined;
+  const { seq, fileSeq, filePath, source, timestamp, sessionId, turnIndex } = parsed;
+  if (
+    !isFiniteNumber(seq) ||
+    !isFiniteNumber(fileSeq) ||
+    !isString(filePath) ||
+    !isString(source)
+  ) {
+    return undefined;
+  }
+  return {
+    seq,
+    timestamp: isString(timestamp) ? timestamp : new Date(0).toISOString(),
+    sessionId: isString(sessionId) ? sessionId : "unknown",
+    turnIndex: isFiniteNumber(turnIndex) ? turnIndex : 0,
+    source: isProjectChangeSource(source) ? source : "external",
+    filePath,
+    fileSeq,
+    changedRange: changedRangeOf(parsed.changedRange),
+  };
 }
 
 export function readProjectChanges(cwd: string): ProjectChangeEntry[] {

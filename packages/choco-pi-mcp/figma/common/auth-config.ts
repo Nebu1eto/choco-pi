@@ -7,7 +7,7 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { Key, matchesKey } from "@earendil-works/pi-tui";
+import { Key, matchesKey, type Component } from "@earendil-works/pi-tui";
 import { bool, obj, opt } from "@earendil-works/pi-schema";
 import { ApiError } from "./errors.ts";
 import {
@@ -166,96 +166,113 @@ export function isAuthError(cause: unknown): boolean {
   );
 }
 
+const SECRET_PROMPT_WIDTH = 48;
+const CLEAR_LINE_KEY = "\u0015";
+const PASTE_KEY = "\u0016";
+
+function secretRow(content: string, contentWidth: number): string {
+  const safe = content.length > contentWidth ? content.slice(0, contentWidth) : content;
+  return `│ ${safe.padEnd(contentWidth)} │`;
+}
+
+function maskedSecret(value: string, contentWidth: number): string {
+  if (value.length === 0) return "> ▌";
+  const inputChromeWidth = 3;
+  const availableMaskWidth = Math.max(1, contentWidth - inputChromeWidth);
+  const suffix = value.length > availableMaskWidth ? ` ${value.length} chars` : "";
+  const bulletCount = Math.max(1, Math.min(value.length, availableMaskWidth - suffix.length));
+  return `> ${"•".repeat(bulletCount)}${suffix}▌`;
+}
+
+class SecretPrompt implements Component {
+  private value = "";
+  private cached: string[] | undefined;
+  private readonly title: string;
+  private readonly requestRender: () => void;
+  private readonly done: (result: string | null) => void;
+
+  constructor(title: string, requestRender: () => void, done: (result: string | null) => void) {
+    this.title = title;
+    this.requestRender = requestRender;
+    this.done = done;
+  }
+
+  private refresh(): void {
+    this.cached = undefined;
+    this.requestRender();
+  }
+
+  private append(data: string): void {
+    const sanitized = sanitizeSecretInput(data);
+    if (!sanitized) return;
+    this.value += sanitized;
+    this.refresh();
+  }
+
+  render(width: number): string[] {
+    if (this.cached) return this.cached;
+    const boxWidth = Math.max(4, Math.min(width, SECRET_PROMPT_WIDTH));
+    const contentWidth = Math.max(0, boxWidth - 4);
+    const rule = "─".repeat(Math.max(0, boxWidth - 2));
+    this.cached = [
+      `┌${rule}┐`,
+      secretRow(this.title, contentWidth),
+      secretRow(maskedSecret(this.value, contentWidth), contentWidth),
+      `└${rule}┘`,
+    ];
+    return this.cached;
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.escape)) {
+      this.done(null);
+      return;
+    }
+    if (matchesKey(data, Key.enter)) {
+      this.done(this.value.trim() || null);
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      this.value = this.value.slice(0, -1);
+      this.refresh();
+      return;
+    }
+    if (data === CLEAR_LINE_KEY) {
+      this.value = "";
+      this.refresh();
+      return;
+    }
+    if (data === PASTE_KEY) {
+      void readClipboardText().then((text) => {
+        this.append(text);
+      });
+      return;
+    }
+    this.append(data);
+  }
+
+  invalidate(): void {
+    this.cached = undefined;
+  }
+}
+
 async function promptSecret(
   ctx: ExtensionContext | ExtensionCommandContext,
   title: string,
 ): Promise<string | null> {
   return ctx.ui.custom<string | null>(
-    (tui, _theme, _keybindings, done) => {
-      let value = "";
-      let cached: string[] | undefined;
-
-      function refresh(): void {
-        cached = undefined;
-        tui.requestRender();
-      }
-
-      function row(content: string, contentWidth: number): string {
-        const safe = content.length > contentWidth ? content.slice(0, contentWidth) : content;
-        return `│ ${safe.padEnd(contentWidth)} │`;
-      }
-
-      function maskedInput(contentWidth: number): string {
-        if (value.length === 0) return "> ▌";
-
-        const inputChromeWidth = 3;
-        const availableMaskWidth = Math.max(1, contentWidth - inputChromeWidth);
-        const suffix = value.length > availableMaskWidth ? ` ${value.length} chars` : "";
-        const bulletCount = Math.max(1, Math.min(value.length, availableMaskWidth - suffix.length));
-        return `> ${"•".repeat(bulletCount)}${suffix}▌`;
-      }
-
-      return {
-        render(width: number): string[] {
-          if (cached) return cached;
-          const boxWidth = Math.max(4, Math.min(width, 48));
-          const contentWidth = Math.max(0, boxWidth - 4);
-          const border = `┌${"─".repeat(Math.max(0, boxWidth - 2))}┐`;
-          const bottom = `└${"─".repeat(Math.max(0, boxWidth - 2))}┘`;
-          const lines = [
-            border,
-            row(title, contentWidth),
-            row(maskedInput(contentWidth), contentWidth),
-            bottom,
-          ];
-          cached = lines;
-          return cached;
+    (tui, _theme, _keybindings, done) =>
+      new SecretPrompt(
+        title,
+        () => {
+          tui.requestRender();
         },
-        handleInput(data: string): void {
-          if (matchesKey(data, Key.escape)) {
-            done(null);
-            return;
-          }
-          if (matchesKey(data, Key.enter)) {
-            done(value.trim() || null);
-            return;
-          }
-          if (matchesKey(data, Key.backspace)) {
-            value = value.slice(0, -1);
-            refresh();
-            return;
-          }
-          if (data === "\u0015") {
-            value = "";
-            refresh();
-            return;
-          }
-          if (data === "\u0016") {
-            void readClipboardText().then((text) => {
-              const sanitized = sanitizeSecretInput(text);
-              if (sanitized) {
-                value += sanitized;
-                refresh();
-              }
-            });
-            return;
-          }
-
-          const sanitized = sanitizeSecretInput(data);
-          if (sanitized) {
-            value += sanitized;
-            refresh();
-          }
-        },
-        invalidate(): void {
-          cached = undefined;
-        },
-      };
-    },
+        done,
+      ),
     {
       overlay: true,
       overlayOptions: {
-        width: 48,
+        width: SECRET_PROMPT_WIDTH,
         minWidth: 32,
         maxHeight: 4,
         margin: 1,
@@ -281,13 +298,12 @@ function sanitizeSecretInput(data: string): string {
 
   if (data.startsWith("\u001b")) return "";
 
-  return [...data]
-    .filter((character) => {
-      const code = character.codePointAt(0) ?? 0;
-      return code > 0x1f && code !== 0x7f;
-    })
-    .join("")
-    .trim();
+  let printable = "";
+  for (const character of data) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code > 0x1f && code !== 0x7f) printable += character;
+  }
+  return printable.trim();
 }
 
 async function readClipboardText(): Promise<string> {

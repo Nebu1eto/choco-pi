@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import {
   resolveChildCompactionProvider,
 } from "../../choco-pi-subagents/src/child-compaction-bridge.ts";
 import { InteractiveMode } from "@earendil-works/pi-coding-agent";
+import { isFunction } from "@choco-pi/shared/runtime-values";
 
 import { getCoordinator } from "../src/background/registry.ts";
 import type { CompactCommandHost } from "../src/background-host/host-command.ts";
@@ -85,11 +87,18 @@ interface TypedCompactPrototype {
   ) => Promise<void>;
 }
 
+function hasCompactHandler<T extends object>(prototype: T): prototype is T & TypedCompactPrototype {
+  const method: unknown = Object.getOwnPropertyDescriptor(prototype, "handleCompactCommand")?.value;
+  return isFunction(method);
+}
+
 async function typeCompact(rig: Rig, customInstructions?: string): Promise<void> {
   const prototype: object = InteractiveMode.prototype;
-  // SAFETY: the test reaches the private method the bridge swaps.
-  const handler = (prototype as TypedCompactPrototype).handleCompactCommand;
-  await handler.call({ session: rig.session, clearStatusIndicator: () => {} }, customInstructions);
+  assert.ok(hasCompactHandler(prototype), "InteractiveMode exposes handleCompactCommand");
+  await prototype.handleCompactCommand.call(
+    { session: rig.session, clearStatusIndicator: () => {} },
+    customInstructions,
+  );
 }
 const MANUAL_ONLY_SIDECAR = JSON.stringify({
   enabled: true,
@@ -111,7 +120,12 @@ interface Gate {
 function gate(initiallyOpen = true): Gate {
   const { promise, resolve } = Promise.withResolvers<void>();
   if (initiallyOpen) resolve();
-  return { open: () => resolve(), opened: promise };
+  return {
+    open: () => {
+      resolve();
+    },
+    opened: promise,
+  };
 }
 
 interface CompactEvent {
@@ -338,13 +352,15 @@ interface IdleProbe {
 }
 
 function idleResponder(probe: IdleProbe): Responder {
-  return async (index) => {
-    if (index === 1 && probe.rig) probe.entryBeforeFirstNext = ownEntries(probe.rig).length === 1;
-    return reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 });
-  };
+  return (index) =>
+    new Promise((resolve) => {
+      if (index === 1 && probe.rig) probe.entryBeforeFirstNext = ownEntries(probe.rig).length === 1;
+      resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }));
+    });
 }
 
-const replyHigh: Responder = async (index) => reply(`R${index}`, { usageInput: HIGH_USAGE });
+const replyHigh: Responder = (index) =>
+  Promise.resolve(reply(`R${index}`, { usageInput: HIGH_USAGE }));
 
 async function asChildSession(childId: string, run: () => Promise<void>): Promise<void> {
   const key = Symbol.for("pi-subagents:manager");
@@ -406,7 +422,7 @@ test(
         dir,
         sidecar: "{ enabled: true",
         firstExtensions: [recordNotices(notices)],
-        respond: async (index) => reply(`R${index}`, { usageInput: HIGH_USAGE }),
+        respond: (index) => Promise.resolve(reply(`R${index}`, { usageInput: HIGH_USAGE })),
       });
       try {
         await rig.session.prompt("GO");
@@ -427,7 +443,7 @@ test("main session gets one coordinator; shutdown releases it", { timeout: 20_00
     const rig = await createRig({
       dir,
       sidecar: ENABLED_SIDECAR,
-      respond: async (index) => reply(`R${index}`),
+      respond: (index) => Promise.resolve(reply(`R${index}`)),
     });
     try {
       const coordinator = getCoordinator(rig.ownerKey);
@@ -551,10 +567,12 @@ test(
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
         hostCompaction: { enabled: false, keepRecentTokens: 1_000_000, reserveTokens: 16_384 },
-        respond: async (index) =>
-          index === 1
-            ? reply("R1", { tool: true, usageInput: HIGH_USAGE })
-            : reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(
+            index === 1
+              ? reply("R1", { tool: true, usageInput: HIGH_USAGE })
+              : reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+          ),
       });
       try {
         await rig.session.prompt("GO");
@@ -585,8 +603,8 @@ test(
         dir,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -627,8 +645,8 @@ test(
         sidecar: MANUAL_ONLY_SIDECAR,
         summarizerGate,
         firstExtensions: [recordNotices(notices)],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -692,8 +710,8 @@ test(
         dir,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -732,8 +750,8 @@ test(
             authMode: "api-key",
           },
         ],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         assert.equal(opaqueCheckpointOf(rig.manager.getBranch()), undefined);
@@ -785,8 +803,8 @@ test(
             authMode: "api-key",
           },
         ],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         assert.equal(opaqueCheckpointOf(rig.manager.getBranch())?.entryId, checkpointId);
@@ -847,13 +865,15 @@ test(
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
         hostCompaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 30_000 },
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 75_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 75_000 })),
       });
       try {
         await rig.session.prompt("GO");
         assert.equal(stateOf(rig), "preparing", "the preparer is still running");
-        setTimeout(() => summarizerGate.open(), 200);
+        setTimeout(() => {
+          summarizerGate.open();
+        }, 200);
         await rig.session.prompt("PAST-THRESHOLD");
         await waitFor(() => stateOf(rig) === "installed", "background candidate adopted");
         assert.equal(rig.hostSummarizerCalls.length, 0, "no second summary in the foreground");
@@ -880,8 +900,8 @@ test(
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
         extraExtensions: [recordSettledContext(settled)],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -931,7 +951,8 @@ test("plain /compact with a ready candidate adopts it", { timeout: 20_000 }, asy
       dir,
       sidecar: ENABLED_SIDECAR,
       summarizerGate,
-      respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 }),
+      respond: (index) =>
+        Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 })),
     });
     try {
       await rig.session.prompt("GO");
@@ -960,8 +981,8 @@ test(
         sidecar: MANUAL_ONLY_SIDECAR,
         summarizerGate,
         firstExtensions: [recordNotices(notices)],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -1003,7 +1024,8 @@ test(
         dir,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -1061,8 +1083,8 @@ test(
         sidecar: MANUAL_ONLY_SIDECAR,
         summarizerGate,
         firstExtensions: [recordNotices(notices)],
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -1102,7 +1124,8 @@ test(
       const rig = await createRig({
         dir,
         sidecar: JSON.stringify({ enabled: false }),
-        respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -1177,7 +1200,8 @@ test(
         dir,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 1 })),
       });
       try {
         await rig.session.prompt("GO");
@@ -1208,8 +1232,8 @@ test(
         persistent: true,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       let file: string | undefined;
       let candidateId: string | undefined;
@@ -1230,7 +1254,7 @@ test(
         dir,
         manager: reopened,
         sidecar: ENABLED_SIDECAR,
-        respond: async (index) => reply(`S${index}`, { usageInput: 20_000 }),
+        respond: (index) => Promise.resolve(reply(`S${index}`, { usageInput: 20_000 })),
       });
       try {
         await waitFor(() => stateOf(second) === "ready", "recovered candidate");
@@ -1260,8 +1284,8 @@ test(
         persistent: true,
         sidecar: ENABLED_SIDECAR,
         summarizerGate,
-        respond: async (index) =>
-          reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 }),
+        respond: (index) =>
+          Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? HIGH_USAGE : 20_000 })),
       });
       let file: string | undefined;
       try {
@@ -1278,7 +1302,7 @@ test(
         manager: SessionManager.open(file, dir, dir),
         sidecar: ENABLED_SIDECAR,
         baseUrl: "https://elsewhere.invalid",
-        respond: async (index) => reply(`S${index}`, { usageInput: 20_000 }),
+        respond: (index) => Promise.resolve(reply(`S${index}`, { usageInput: 20_000 })),
       });
       try {
         await waitFor(() => stateOf(second) === "discarded-stale", "discarded candidate");
@@ -1320,7 +1344,7 @@ test(
       const rig = await createRig({
         dir,
         sidecar: ENABLED_SIDECAR,
-        respond: async (index) => reply(`R${index}`),
+        respond: (index) => Promise.resolve(reply(`R${index}`)),
       });
       try {
         const provider = resolveChildCompactionProvider();

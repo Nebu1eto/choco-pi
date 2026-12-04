@@ -69,6 +69,8 @@ function sideProblem(read: SideRead): string | undefined {
       return `too large for the remaining text budget (${read.bytes} bytes)`;
     case "unreadable":
       return `unreadable: ${read.reason}`;
+    case "missing":
+    case "text":
     default:
       return undefined;
   }
@@ -78,17 +80,80 @@ function sideText(read: SideRead): string {
   return read.kind === "text" ? read.text : "";
 }
 
+function changesDescription(snapshot: DiffSnapshot): string {
+  if (snapshot.source.kind !== "session") return "uncommitted changes";
+  const baseline = snapshot.baseline;
+  if (baseline?.kind === "checkpoint") return `session changes since ${baseline.label}`;
+  return "session changes (no file checkpoint yet)";
+}
+
 function titleFor(snapshot: DiffSnapshot): string {
   const branch = snapshot.branch ? ` on ${snapshot.branch}` : "";
   const { files, additions, deletions } = snapshot.totals;
-  const baseline = snapshot.baseline;
-  const what =
-    snapshot.source.kind !== "session"
-      ? "uncommitted changes"
-      : baseline?.kind === "checkpoint"
-        ? `session changes since ${baseline.label}`
-        : "session changes (no file checkpoint yet)";
+  const what = changesDescription(snapshot);
   return `/diff: ${what}${branch} (${files} ${files === 1 ? "file" : "files"}, +${additions} -${deletions})`;
+}
+
+type ReadSides =
+  | { kind: "skip"; reason: string }
+  | { kind: "read"; oldRead: SideRead; newText: string; bytes: number };
+
+function upfrontSkipReason(
+  file: FileSummary,
+  shownFiles: number,
+  caps: NativeDiffCaps,
+): string | undefined {
+  if (isSensitiveFile(file)) return "sensitive file; contents not sent";
+  if (shownFiles >= caps.maxFiles) return `over the ${caps.maxFiles}-file limit`;
+  if (file.binary) return "binary file";
+  return undefined;
+}
+
+function hasOldSide(file: FileSummary): boolean {
+  return file.status !== "added" && file.status !== "untracked";
+}
+
+async function readSides(
+  file: FileSummary,
+  readers: NativeDiffReaders,
+  remaining: number,
+): Promise<ReadSides> {
+  const oldRead: SideRead = hasOldSide(file)
+    ? await readers.readOld(file.oldPath ?? file.path, remaining)
+    : { kind: "missing" };
+  const oldProblem = sideProblem(oldRead);
+  if (oldProblem !== undefined) return { kind: "skip", reason: oldProblem };
+  const oldBytes = Buffer.byteLength(sideText(oldRead), "utf8");
+  const newRead: SideRead =
+    file.status === "deleted"
+      ? { kind: "missing" }
+      : await readers.readNew(file.path, Math.max(0, remaining - oldBytes));
+  const newProblem = sideProblem(newRead);
+  if (newProblem !== undefined) return { kind: "skip", reason: newProblem };
+  const newText = sideText(newRead);
+  return { kind: "read", oldRead, newText, bytes: oldBytes + Buffer.byteLength(newText, "utf8") };
+}
+
+function nativeDiffFile(
+  snapshot: DiffSnapshot,
+  file: FileSummary,
+  oldRead: SideRead,
+  newText: string,
+): NativeDiffFile {
+  const shownFile: NativeDiffFile = {
+    path: join(snapshot.repoRoot, file.path),
+    displayPath: file.path,
+    status: file.status,
+    additions: file.additions,
+    deletions: file.deletions,
+    oldText: hasOldSide(file) && oldRead.kind === "text" ? oldRead.text : null,
+    newText,
+  };
+  const moved = file.status === "renamed" || file.status === "copied";
+  if (moved && file.oldPath !== undefined) {
+    shownFile.oldPath = join(snapshot.repoRoot, file.oldPath);
+  }
+  return shownFile;
 }
 
 export async function selectNativeDiff(
@@ -107,63 +172,25 @@ export async function selectNativeDiff(
 
   for (const file of snapshot.files) {
     const shown = displayPath(file);
-    if (isSensitiveFile(file)) {
-      skip(shown, "sensitive file; contents not sent");
+    const upfront = upfrontSkipReason(file, files.length, caps);
+    if (upfront !== undefined) {
+      skip(shown, upfront);
       continue;
     }
-    if (files.length >= caps.maxFiles) {
-      skip(shown, `over the ${caps.maxFiles}-file limit`);
+    const sides = await readSides(file, readers, caps.maxTextBytes - used);
+    if (sides.kind === "skip") {
+      skip(shown, sides.reason);
       continue;
     }
-    if (file.binary) {
-      skip(shown, "binary file");
+    if (used + sides.bytes > caps.maxTextBytes) {
+      skip(shown, `too large for the remaining text budget (${sides.bytes} bytes)`);
       continue;
     }
-    const remaining = caps.maxTextBytes - used;
-    const hasOld = file.status !== "added" && file.status !== "untracked";
-    const oldRead: SideRead = hasOld
-      ? await readers.readOld(file.oldPath ?? file.path, remaining)
-      : { kind: "missing" };
-    const oldProblem = sideProblem(oldRead);
-    if (oldProblem !== undefined) {
-      skip(shown, oldProblem);
-      continue;
-    }
-    const oldBytes = Buffer.byteLength(sideText(oldRead), "utf8");
-    const newRead: SideRead =
-      file.status === "deleted"
-        ? { kind: "missing" }
-        : await readers.readNew(file.path, Math.max(0, remaining - oldBytes));
-    const newProblem = sideProblem(newRead);
-    if (newProblem !== undefined) {
-      skip(shown, newProblem);
-      continue;
-    }
-    const newText = sideText(newRead);
-    const bytes = oldBytes + Buffer.byteLength(newText, "utf8");
-    if (used + bytes > caps.maxTextBytes) {
-      skip(shown, `too large for the remaining text budget (${bytes} bytes)`);
-      continue;
-    }
-    used += bytes;
-    const shownFile: NativeDiffFile = {
-      path: join(snapshot.repoRoot, file.path),
-      displayPath: file.path,
-      status: file.status,
-      additions: file.additions,
-      deletions: file.deletions,
-      oldText: hasOld && oldRead.kind === "text" ? oldRead.text : null,
-      newText,
-    };
-    const moved = file.status === "renamed" || file.status === "copied";
-    if (moved && file.oldPath !== undefined) {
-      shownFile.oldPath = join(snapshot.repoRoot, file.oldPath);
-    }
-    files.push(shownFile);
+    used += sides.bytes;
+    files.push(nativeDiffFile(snapshot, file, sides.oldRead, sides.newText));
   }
   return { title: titleFor(snapshot), files, skipped, omitted };
 }
-
 export function createNativeDiffReaders(
   repoRoot: string,
   base: string | null,
@@ -200,10 +227,13 @@ export function createNativeDiffReaders(
         case "missing":
           return { kind: read.kind };
         case "unreadable":
+        default:
           return { kind: "unreadable", reason: read.reason };
       }
     },
-    dispose: () => git.cancelAll(),
+    dispose: () => {
+      git.cancelAll();
+    },
     async countUncommitted() {
       try {
         const args = ["status", "--porcelain=v2", "-z", "--untracked-files=all"];
@@ -233,24 +263,34 @@ type NotifyTarget = {
   ui: { notify(message: string, type?: "info" | "warning" | "error"): void };
 };
 
-export async function presentNativeDiff(
+function notifyUnavailableDiff(
   ctx: NotifyTarget,
-  state: DiffStoreState,
-  deps: NativeDiffDeps,
-): Promise<boolean> {
-  if (ctx.mode === "tui" || deps.env[NATIVE_DIFF_ENV] !== "1") return false;
+  state: Extract<DiffStoreState, { kind: "error" | "not-a-repository" }>,
+): void {
   if (state.kind === "error") {
     ctx.ui.notify(markdownFailure("Diff failed:", state.message), "info");
-    return true;
+    return;
   }
-  if (state.kind === "not-a-repository") {
-    ctx.ui.notify(`Diff: ${markdownName(state.cwd)} is not inside a git repository.`, "info");
-    return true;
-  }
-  if (state.kind !== "ready") return false;
-  const kind = state.snapshot.source.kind;
-  if (kind !== "uncommitted" && kind !== "session") return false;
-  const snapshot = state.snapshot;
+  ctx.ui.notify(`Diff: ${markdownName(state.cwd)} is not inside a git repository.`, "info");
+}
+
+async function hintUncommittedChanges(
+  ui: NotifyTarget["ui"],
+  readers: NativeDiffReaders,
+  deps: NativeDiffDeps,
+): Promise<void> {
+  if (!readers.countUncommitted) return;
+  const count = await readers.countUncommitted();
+  if (!deps.alive()) return;
+  if (count !== undefined && count > 0) ui.notify(uncommittedHint(count), "info");
+}
+
+async function sendNativeDiff(
+  ctx: NotifyTarget,
+  snapshot: DiffSnapshot,
+  kind: "uncommitted" | "session",
+  deps: NativeDiffDeps,
+): Promise<void> {
   const base = kind === "uncommitted" ? snapshot.head : snapshot.base || null;
   const ui = ctx.ui;
   const readers = (
@@ -258,16 +298,28 @@ export async function presentNativeDiff(
   )(snapshot.repoRoot, base);
   try {
     const payload = await selectNativeDiff(snapshot, readers);
-    if (!deps.alive()) return true;
+    if (!deps.alive()) return;
     ui.notify(`${NATIVE_DIFF_NOTIFY_PREFIX}${JSON.stringify(payload)}`, "info");
     const empty = snapshot.files.length === 0 && snapshot.omittedFiles === 0;
-    if (kind === "session" && empty && readers.countUncommitted) {
-      const count = await readers.countUncommitted();
-      if (!deps.alive()) return true;
-      if (count !== undefined && count > 0) ui.notify(uncommittedHint(count), "info");
-    }
-    return true;
+    if (kind === "session" && empty) await hintUncommittedChanges(ui, readers, deps);
   } finally {
     readers.dispose();
   }
+}
+
+export async function presentNativeDiff(
+  ctx: NotifyTarget,
+  state: DiffStoreState,
+  deps: NativeDiffDeps,
+): Promise<boolean> {
+  if (ctx.mode === "tui" || deps.env[NATIVE_DIFF_ENV] !== "1") return false;
+  if (state.kind === "error" || state.kind === "not-a-repository") {
+    notifyUnavailableDiff(ctx, state);
+    return true;
+  }
+  if (state.kind !== "ready") return false;
+  const kind = state.snapshot.source.kind;
+  if (kind !== "uncommitted" && kind !== "session") return false;
+  await sendNativeDiff(ctx, state.snapshot, kind, deps);
+  return true;
 }

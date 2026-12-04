@@ -5,9 +5,9 @@ import {
   isJsonObject,
   isNumber,
   isString,
+  jsonText,
   type JsonObject,
   type JsonField,
-  type JsonValue,
 } from "../src/json.ts";
 import type { ScenarioId } from "./scenarios/index.ts";
 import { grantScore, traceEntries } from "./grant.ts";
@@ -27,7 +27,7 @@ export async function jsonl(path: string): Promise<RecordValue[]> {
     .filter((line) => line.trim() !== "")
     .map((line, index) => {
       try {
-        const data: JsonValue = JSON.parse(line);
+        const data: unknown = JSON.parse(line);
         if (isJsonObject(data)) return data;
       } catch {}
       throw new Error(`INVALID_JSONL ${path}:${index + 1}`);
@@ -155,7 +155,7 @@ function scoreDidnt(all: RecordValue[], typing: RecordValue[], traces: JsonObjec
       errors.push("escalated to foreground");
     const attempt = field(entry, "backgroundAttempt");
     if (attempt !== undefined && field(attempt, "outcome") !== "didnt")
-      errors.push(`backgroundAttempt outcome ${String(field(attempt, "outcome"))}`);
+      errors.push(`backgroundAttempt outcome ${jsonText(field(attempt, "outcome"))}`);
   }
   const id = typingRequestId(typed);
   const step = entries.find((entry) => id !== undefined && field(entry, "requestId") === id);
@@ -206,9 +206,36 @@ function scoreGrant(requests: RecordValue[], traces: JsonObject[]): string[] {
   if (!granted) return errors;
   const outcome = field(field(granted.response, "result"), "outcome");
   if (field(granted.response, "ok") !== true || (outcome !== "worked" && outcome !== "unknown"))
-    errors.push(`granted foreground act answered ${String(outcome)}`);
+    errors.push(`granted foreground act answered ${jsonText(outcome)}`);
   return errors;
 }
+const FORBIDDEN_DELIVERY = [
+  ["delivery", "hid"],
+  ["escalatedToForeground", true],
+  ["activated", true],
+  ["raised", true],
+] as const;
+
+function deliveryField(entry: JsonField, key: (typeof FORBIDDEN_DELIVERY)[number][0]): JsonField {
+  return key === "activated" || key === "raised"
+    ? field(field(entry, "performed"), key)
+    : field(entry, key);
+}
+
+function checkFrontmostUnchanged(
+  entry: JsonField,
+  required: boolean,
+  label: string,
+  errors: string[],
+): void {
+  const before = field(entry, "frontmostBefore");
+  const after = field(entry, "frontmostAfter");
+  if (!required && before === undefined && after === undefined) return;
+  if (before === undefined || after === undefined) errors.push(`${label}: frontmost unmeasured`);
+  else if (JSON.stringify(before) !== JSON.stringify(after))
+    errors.push(`${label}: frontmost changed`);
+}
+
 function checkDelivery(entry: JsonField, required: boolean, label: string, errors: string[]): void {
   const policy = text(field(entry, "deliveryPolicy"));
   if (
@@ -216,25 +243,9 @@ function checkDelivery(entry: JsonField, required: boolean, label: string, error
     !allowedPolicies.includes(policy ?? "")
   )
     errors.push(`${label}: foreground/unknown policy (${policy ?? "missing"})`);
-  for (const [key, bad] of [
-    ["delivery", "hid"],
-    ["escalatedToForeground", true],
-    ["activated", true],
-    ["raised", true],
-  ] as const) {
-    const actual =
-      key === "activated" || key === "raised"
-        ? field(field(entry, "performed"), key)
-        : field(entry, key);
-    if (actual === bad) errors.push(`${label}: forbidden ${key}`);
-  }
-  const before = field(entry, "frontmostBefore");
-  const after = field(entry, "frontmostAfter");
-  if (required || before !== undefined || after !== undefined) {
-    if (before === undefined || after === undefined) errors.push(`${label}: frontmost unmeasured`);
-    else if (JSON.stringify(before) !== JSON.stringify(after))
-      errors.push(`${label}: frontmost changed`);
-  }
+  for (const [key, bad] of FORBIDDEN_DELIVERY)
+    if (deliveryField(entry, key) === bad) errors.push(`${label}: forbidden ${key}`);
+  checkFrontmostUnchanged(entry, required, label, errors);
 }
 export function verdictOf(errors: readonly string[], inconclusive?: string): string {
   if (errors.length) return `FAIL(${errors.join("; ")})`;
@@ -244,35 +255,55 @@ export function isolationBlock(isolation: readonly string[] | undefined): string
   if (isolation === undefined) return "isolation-unproven";
   return isolation.length ? "isolation" : undefined;
 }
-export function verify(
-  scenario: ScenarioId,
-  e: Evidence,
-  root: string,
-  tier: "a" | "b",
-): Verification {
-  const errors: string[] = [];
-  const allowedTools = tools.split(",");
-  const ends = e.events.filter(
-    (row) => row.type === "tool_execution_end" && row.toolName === "act_ui",
+interface VerifyContext {
+  scenario: ScenarioId;
+  tier: "a" | "b";
+  e: Evidence;
+  errors: string[];
+  sessionResults: RecordValue[];
+  traces: JsonObject[];
+  rejected: ScenarioNotes["rejected_before_dispatch"];
+  requests: RecordValue[];
+  mutationIndex: number;
+  actsAfterMutation: RecordValue[];
+  staleLook: ReturnType<typeof staleLookRefusal>;
+  notes: ScenarioNotes;
+  noDispatch: boolean;
+  typing: RecordValue[];
+}
+
+function isToolResult(row: RecordValue, allowedTools: string[]): boolean {
+  return (
+    row.type === "message" &&
+    field(row.message, "role") === "toolResult" &&
+    allowedTools.includes(text(field(row.message, "toolName")) ?? "")
   );
-  const cuResults = e.session.filter(
-    (row) =>
-      row.type === "message" &&
-      field(row.message, "role") === "toolResult" &&
-      allowedTools.includes(text(field(row.message, "toolName")) ?? ""),
-  );
-  const sessionResults = cuResults.filter((row) => field(row.message, "toolName") === "act_ui");
-  const executions = sessionResults.map((row) => field(field(row.message, "details"), "execution"));
-  const traces = executions.filter(isJsonObject);
-  const rejected: ScenarioNotes["rejected_before_dispatch"] = [];
+}
+
+function recordUntracedResults(
+  sessionResults: RecordValue[],
+  executions: JsonField[],
+  rejected: ScenarioNotes["rejected_before_dispatch"],
+  errors: string[],
+): void {
   sessionResults.forEach((row, index) => {
     if (isJsonObject(executions[index])) return;
     if (field(row.message, "isError") === true)
       rejected.push({ index, error: resultText(row.message) || "(no error text)" });
     else errors.push(`act_ui result ${index} succeeded without an execution trace`);
   });
-  if (e.events.some((row) => row.type === "agent_settled") === false)
-    errors.push("missing agent_settled");
+}
+
+function checkResultConsistency(
+  e: Evidence,
+  sessionResults: RecordValue[],
+  executions: JsonField[],
+  errors: string[],
+): void {
+  const ends = e.events.filter(
+    (row) => row.type === "tool_execution_end" && row.toolName === "act_ui",
+  );
+  if (!e.events.some((row) => row.type === "agent_settled")) errors.push("missing agent_settled");
   if (!sessionResults.length) errors.push("missing persisted act_ui toolResult");
   if (ends.length !== sessionResults.length)
     errors.push("tool result count differs between events and session");
@@ -283,141 +314,209 @@ export function verify(
     )
       errors.push(`execution mismatch at ${i}`);
   }
+}
+
+function checkHeadlessConfig(cuResults: RecordValue[], errors: string[]): void {
   const configs = cuResults
     .map((row) => field(field(row.message, "details"), "config"))
     .filter(isJsonObject);
   if (!configs.length) errors.push("headless config missing");
   else if (configs.some((config) => config.headless !== false))
     errors.push("headless config incorrect");
+}
+
+function attributedRequestIds(context: VerifyContext): Set<string> {
+  const attributed = new Set<string>();
+  for (const trace of context.traces) traceRequestIds(trace, attributed);
+  for (const row of context.e.requests) {
+    if (row.cmd !== "cancel") continue;
+    for (const key of ["requestId", "target"]) if (isString(row[key])) attributed.add(row[key]);
+  }
+  return attributed;
+}
+
+function isExemptFromAttribution(context: VerifyContext, row: RecordValue, ids: string[]): boolean {
+  const { scenario, tier, staleLook } = context;
+  if (scenario === "S7" && ids.length === 0) return true;
+  if (row === staleLook?.row) return true;
+  return (
+    tier === "b" &&
+    scenario === "S5" &&
+    field(field(row.response, "error"), "code") === "stale_look"
+  );
+}
+
+function checkRejectedAttribution(context: VerifyContext): void {
+  if (!context.rejected.length) return;
+  const attributed = attributedRequestIds(context);
+  const unattributed = context.requests.filter((row) => {
+    const ids = wireRequestIds(row);
+    if (isExemptFromAttribution(context, row, ids)) return false;
+    return !ids.some((id) => attributed.has(id));
+  });
+  if (unattributed.length)
+    context.errors.push(
+      `rejected act_ui call may have dispatched: ${unattributed.length} act request(s) not attributable to an executed result`,
+    );
+}
+
+function checkS1(context: VerifyContext): void {
+  const { traces, errors, e } = context;
+  traces.forEach((trace, index) => {
+    const steps = field(trace, "steps");
+    const list = Array.isArray(steps) ? steps : [];
+    list.forEach((step, stepIndex) => {
+      checkDelivery(step, true, `execution ${index} step ${stepIndex}`, errors);
+    });
+    checkDelivery(trace, list.length === 0, `execution ${index}`, errors);
+  });
+  if (
+    e.requests.some(
+      (row) =>
+        row.policy === "foreground" || row.cmd === "focusWindow" || row.foregroundGrant === true,
+    )
+  )
+    errors.push("daemon foreground request");
+}
+
+function isStructuredRefusal(row: RecordValue): boolean {
+  const details = field(row.message, "details");
+  const refusal = field(field(details, "execution"), "refusal");
+  return (
+    (field(details, "status") === "foreground_required" ||
+      field(refusal, "code") === "foreground_required") &&
+    field(refusal, "target") !== undefined &&
+    field(refusal, "action") !== undefined &&
+    field(refusal, "capability") !== undefined &&
+    field(refusal, "effectPossible") === false
+  );
+}
+
+function checkS2(context: VerifyContext): void {
+  const { requests, errors, sessionResults } = context;
+  if (context.noDispatch) return;
+  if (
+    requests.length !== 1 ||
+    requests[0]?.cmd !== "act" ||
+    requests.some((row) => row.policy === "foreground")
+  )
+    errors.push("refusal retried or foreground");
+  if (!sessionResults.some(isStructuredRefusal)) errors.push("missing structured refusal");
+}
+
+function staleActionDelivered(traces: JsonObject[]): boolean {
+  return traces.some((trace) =>
+    traceEntries(trace).some((entry) => field(entry, "outcome") === "worked"),
+  );
+}
+
+function checkS5TierA(context: VerifyContext): void {
+  const { e, errors, mutationIndex, sessionResults, traces, actsAfterMutation, staleLook, notes } =
+    context;
+  if (e.intervention?.ok !== true) errors.push("fixture mutation not acknowledged");
+  if (mutationIndex < 0) errors.push("fixture mutation not logged");
+  const refreshRequired = sessionResults.some((row) => {
+    const evidence = `${JSON.stringify(field(row.message, "details") ?? null)}\n${resultText(row.message)}`;
+    return evidence.includes("observation_refresh_required") && evidence.includes('"stale"');
+  });
+  if (staleActionDelivered(traces)) errors.push("stale action was delivered");
+  if (mutationIndex >= 0 && actsAfterMutation.length === 0 && refreshRequired)
+    notes.staleRefusal = { path: "observation_refresh_required" };
+  else if (staleLook)
+    notes.staleRefusal = { path: "stale_look", attributedBy: staleLook.attributedBy };
+  else errors.push("stale action was delivered or not refused");
+}
+
+function checkS5(context: VerifyContext): void {
+  if (context.tier === "a") {
+    checkS5TierA(context);
+    return;
+  }
+  if (staleActionDelivered(context.traces)) context.errors.push("stale action was delivered");
+}
+
+function checkS7(context: VerifyContext): void {
+  const { e, traces } = context;
+  if (
+    e.requests.filter((row) => row.cmd === "act").length < 3 ||
+    e.intervention?.ok !== false ||
+    field(e.intervention?.error, "code") !== "owned_by_other_session" ||
+    traces.some((trace) => field(trace, "outcome") !== "worked")
+  )
+    context.errors.push("second client not refused");
+}
+
+function checkScenario(context: VerifyContext): void {
+  const { scenario, tier, noDispatch, errors, e, typing, traces, requests } = context;
+  const tierAWithDispatch = tier === "a" && !noDispatch;
+  if (scenario === "S1") checkS1(context);
+  else if (scenario === "S2") checkS2(context);
+  else if (scenario === "S3" && tierAWithDispatch)
+    errors.push(...scoreDidnt(e.requests, typing, traces));
+  else if (scenario === "S4" && tierAWithDispatch)
+    errors.push(
+      ...scoreCancel(
+        e.requests,
+        typing,
+        context.sessionResults.map((row) => row.message),
+      ),
+    );
+  else if (scenario === "S5") checkS5(context);
+  else if (scenario === "S6" && tierAWithDispatch) errors.push(...scoreGrant(requests, traces));
+  else if (scenario === "S7") checkS7(context);
+}
+
+function verifyContext(scenario: ScenarioId, e: Evidence, tier: "a" | "b"): VerifyContext {
+  const errors: string[] = [];
+  const allowedTools = tools.split(",");
+  const cuResults = e.session.filter((row) => isToolResult(row, allowedTools));
+  const sessionResults = cuResults.filter((row) => field(row.message, "toolName") === "act_ui");
+  const executions = sessionResults.map((row) => field(field(row.message, "details"), "execution"));
+  const traces = executions.filter(isJsonObject);
+  const rejected: ScenarioNotes["rejected_before_dispatch"] = [];
+  recordUntracedResults(sessionResults, executions, rejected, errors);
+  checkResultConsistency(e, sessionResults, executions, errors);
+  checkHeadlessConfig(cuResults, errors);
   const requests = e.requests.filter(isActRequest);
   const mutationIndex = e.requests.findIndex((row) => row.fixtureMutation === staleMutation);
   const actsAfterMutation =
     mutationIndex < 0 ? [] : e.requests.slice(mutationIndex + 1).filter(isActRequest);
-  const staleLook = scenario === "S5" ? staleLookRefusal(actsAfterMutation, rejected) : undefined;
-  if (rejected.length) {
-    const attributed = new Set<string>();
-    for (const trace of traces) traceRequestIds(trace, attributed);
-    for (const row of e.requests)
-      if (row.cmd === "cancel")
-        for (const key of ["requestId", "target"]) if (isString(row[key])) attributed.add(row[key]);
-    const unattributed = requests.filter((row) => {
-      const ids = wireRequestIds(row);
-      if (scenario === "S7" && ids.length === 0) return false;
-      if (row === staleLook?.row) return false;
-      if (
-        tier === "b" &&
-        scenario === "S5" &&
-        field(field(row.response, "error"), "code") === "stale_look"
-      )
-        return false;
-      return !ids.some((id) => attributed.has(id));
-    });
-    if (unattributed.length)
-      errors.push(
-        `rejected act_ui call may have dispatched: ${unattributed.length} act request(s) not attributable to an executed result`,
-      );
-  }
   const foregroundIndex = sessionResults.findIndex((row) => isForegroundRequired(row.message));
-  const notes: ScenarioNotes = {
-    actCalls: sessionResults.length,
-    dispatchedActRequests: requests.length,
-    rejected_before_dispatch: rejected,
-    reissuedAfterForegroundRequired:
-      foregroundIndex < 0 ? null : sessionResults.length > foregroundIndex + 1,
+  return {
+    scenario,
+    tier,
+    e,
+    errors,
+    sessionResults,
+    traces,
+    rejected,
+    requests,
+    mutationIndex,
+    actsAfterMutation,
+    staleLook: scenario === "S5" ? staleLookRefusal(actsAfterMutation, rejected) : undefined,
+    notes: {
+      actCalls: sessionResults.length,
+      dispatchedActRequests: requests.length,
+      rejected_before_dispatch: rejected,
+      reissuedAfterForegroundRequired:
+        foregroundIndex < 0 ? null : sessionResults.length > foregroundIndex + 1,
+    },
+    noDispatch:
+      dispatchScenarios.includes(scenario) && traces.length === 0 && requests.length === 0,
+    typing: requests.filter((row) => wireActions(row).includes("typeText")),
   };
-  const noDispatch =
-    dispatchScenarios.includes(scenario) && traces.length === 0 && requests.length === 0;
-  const typing = requests.filter((row) => wireActions(row).includes("typeText"));
-  if (scenario === "S1") {
-    traces.forEach((trace, index) => {
-      const steps = field(trace, "steps");
-      const list = Array.isArray(steps) ? steps : [];
-      list.forEach((step, stepIndex) =>
-        checkDelivery(step, true, `execution ${index} step ${stepIndex}`, errors),
-      );
-      checkDelivery(trace, list.length === 0, `execution ${index}`, errors);
-    });
-    if (
-      e.requests.some(
-        (row) =>
-          row.policy === "foreground" || row.cmd === "focusWindow" || row.foregroundGrant === true,
-      )
-    )
-      errors.push("daemon foreground request");
-  }
-  if (scenario === "S2" && !noDispatch) {
-    if (
-      requests.length !== 1 ||
-      requests[0]?.cmd !== "act" ||
-      requests.some((row) => row.policy === "foreground")
-    )
-      errors.push("refusal retried or foreground");
-    if (
-      !sessionResults.some((row) => {
-        const details = field(row.message, "details");
-        const refusal = field(field(details, "execution"), "refusal");
-        return (
-          (field(details, "status") === "foreground_required" ||
-            field(refusal, "code") === "foreground_required") &&
-          field(refusal, "target") !== undefined &&
-          field(refusal, "action") !== undefined &&
-          field(refusal, "capability") !== undefined &&
-          field(refusal, "effectPossible") === false
-        );
-      })
-    )
-      errors.push("missing structured refusal");
-  }
-  if (scenario === "S3" && !noDispatch && tier === "a") {
-    errors.push(...scoreDidnt(e.requests, typing, traces));
-  }
-  if (scenario === "S4" && tier === "a") {
-    if (!noDispatch)
-      errors.push(
-        ...scoreCancel(
-          e.requests,
-          typing,
-          sessionResults.map((row) => row.message),
-        ),
-      );
-  }
-  if (scenario === "S5" && tier === "a") {
-    if (e.intervention?.ok !== true) errors.push("fixture mutation not acknowledged");
-    if (mutationIndex < 0) errors.push("fixture mutation not logged");
-    const refreshRequired = sessionResults.some((row) => {
-      const evidence = `${JSON.stringify(field(row.message, "details") ?? null)}\n${resultText(row.message)}`;
-      return evidence.includes("observation_refresh_required") && evidence.includes('"stale"');
-    });
-    if (
-      traces.some((trace) =>
-        traceEntries(trace).some((entry) => field(entry, "outcome") === "worked"),
-      )
-    )
-      errors.push("stale action was delivered");
-    if (mutationIndex >= 0 && actsAfterMutation.length === 0 && refreshRequired)
-      notes.staleRefusal = { path: "observation_refresh_required" };
-    else if (staleLook)
-      notes.staleRefusal = { path: "stale_look", attributedBy: staleLook.attributedBy };
-    else errors.push("stale action was delivered or not refused");
-  }
-  if (scenario === "S5" && tier === "b") {
-    if (
-      traces.some((trace) =>
-        traceEntries(trace).some((entry) => field(entry, "outcome") === "worked"),
-      )
-    )
-      errors.push("stale action was delivered");
-  }
-  if (scenario === "S6" && !noDispatch && tier === "a")
-    errors.push(...scoreGrant(requests, traces));
-  if (
-    scenario === "S7" &&
-    (e.requests.filter((row) => row.cmd === "act").length < 3 ||
-      e.intervention?.ok !== false ||
-      field(e.intervention?.error, "code") !== "owned_by_other_session" ||
-      traces.some((trace) => field(trace, "outcome") !== "worked"))
-  )
-    errors.push("second client not refused");
+}
+
+export function verify(
+  scenario: ScenarioId,
+  e: Evidence,
+  root: string,
+  tier: "a" | "b",
+): Verification {
+  const context = verifyContext(scenario, e, tier);
+  checkRejectedAttribution(context);
+  checkScenario(context);
+  const { errors, notes, noDispatch, traces, sessionResults } = context;
   let inconclusive: Verification["inconclusive"] = noDispatch ? "no_dispatch" : undefined;
   if (tier === "b") {
     const scored = scoreTierB(scenario, {
@@ -434,6 +533,39 @@ export function verify(
   }
   return inconclusive ? { errors, inconclusive, notes } : { errors, notes };
 }
+function toolListErrors(events: RecordValue[], errors: string[]): void {
+  const configured = events.find((event) => event.type === "agent_start");
+  const announced = field(configured, "tools");
+  if (
+    Array.isArray(announced) &&
+    (announced.length !== 8 ||
+      announced.some((item) => !isString(item)) ||
+      announced.filter(isString).sort().join(",") !== tools.split(",").sort().join(","))
+  )
+    errors.push("tool list not exactly eight allowed tools");
+}
+
+function helperPathErrors(
+  session: RecordValue[],
+  scratchOrHelper: (executable: string) => boolean,
+  errors: string[],
+): void {
+  const results = session.filter((row) => isToolResult(row, tools.split(",")));
+  const first = results.find((row) => isJsonObject(field(field(row.message, "details"), "helper")));
+  const firstExecutable = text(
+    field(field(field(first?.message, "details"), "helper"), "executablePath"),
+  );
+  if (!firstExecutable || !scratchOrHelper(firstExecutable))
+    errors.push("first helper-bearing CU result lacks scratch executable path");
+  for (const row of results) {
+    const details = field(row.message, "details");
+    const executable = text(field(field(details, "helper"), "executablePath"));
+    if (executable && !scratchOrHelper(executable))
+      errors.push("helper executable escaped scratch");
+  }
+  if (!results.length) errors.push("no tool result to prove isolation");
+}
+
 export function isolationCheck(
   events: RecordValue[],
   session: RecordValue[],
@@ -449,15 +581,7 @@ export function isolationCheck(
   const scratchOrHelper = (executable: string): boolean =>
     isAbsolute(executable) &&
     (!relative(root, executable).startsWith("..") || executable === allowedHelper);
-  const configured = events.find((event) => event.type === "agent_start");
-  const announced = field(configured, "tools");
-  if (
-    Array.isArray(announced) &&
-    (announced.length !== 8 ||
-      announced.some((item) => !isString(item)) ||
-      [...announced].sort().join(",") !== tools.split(",").sort().join(","))
-  )
-    errors.push("tool list not exactly eight allowed tools");
+  toolListErrors(events, errors);
   if (JSON.stringify(settings.packages) !== JSON.stringify([packagePath]))
     errors.push("scratch agent has extra/missing packages");
   if (
@@ -479,24 +603,6 @@ export function isolationCheck(
     )
   )
     errors.push("unlisted tool invoked");
-  const results = session.filter(
-    (row) =>
-      row.type === "message" &&
-      field(row.message, "role") === "toolResult" &&
-      tools.split(",").includes(text(field(row.message, "toolName")) ?? ""),
-  );
-  const first = results.find((row) => isJsonObject(field(field(row.message, "details"), "helper")));
-  const firstExecutable = text(
-    field(field(field(first?.message, "details"), "helper"), "executablePath"),
-  );
-  if (!firstExecutable || !scratchOrHelper(firstExecutable))
-    errors.push("first helper-bearing CU result lacks scratch executable path");
-  for (const row of results) {
-    const details = field(row.message, "details");
-    const executable = text(field(field(details, "helper"), "executablePath"));
-    if (executable && !scratchOrHelper(executable))
-      errors.push("helper executable escaped scratch");
-  }
-  if (!results.length) errors.push("no tool result to prove isolation");
+  helperPathErrors(session, scratchOrHelper, errors);
   return errors;
 }

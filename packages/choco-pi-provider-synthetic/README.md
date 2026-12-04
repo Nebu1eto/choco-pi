@@ -112,9 +112,33 @@ Check your API usage:
 
 ### Utility API Proxy
 
-Web search and quotas can use a proxy instead of `https://api.synthetic.new`. Configure it with `/synthetic:settings` under **Connection > Utility API Proxy**. The proxy is only used for `/v2/search` and `/v2/quotas`; model provider calls still use Synthetic's OpenAI-compatible endpoint directly.
+Web search and quotas can use a proxy instead of `https://api.synthetic.new`. Set **Utility API proxy URL** in `/preferences` → **Model** → **Providers** → **Synthetic** (`/preferences providers` opens the Providers submenu directly); leave it empty to call Synthetic directly. The proxy is only used for `/v2/search` and `/v2/quotas`; model provider calls still use Synthetic's OpenAI-compatible endpoint directly.
 
-If the proxy requires auth, pi-synthetic still requires a Synthetic API key and sends `Authorization: Bearer ...`. If the proxy does not require auth, disable **Requires auth** and these utility calls skip API key checks and omit `Authorization`.
+If the proxy requires auth, pi-synthetic still requires a Synthetic API key and sends `Authorization: Bearer ...`. If the proxy does not require auth, disable **Proxy requires auth** and these utility calls skip API key checks and omit `Authorization`. That setting only applies while a proxy URL is set.
+
+### Settings
+
+Open `/preferences` → **Model** → **Providers** (or run `/preferences providers`) and select **Synthetic**. The section holds the feature toggles (web search, quotas command, usage widget, quota warnings, pi-sub-bar integration) and the utility API proxy settings. A toggle whose extension Pi has not loaded shows `unavailable` and cannot be changed.
+
+Settings are global only. They are stored in the agent directory's `settings.json` under `chocoPi.synthetic`; omitted keys use these defaults:
+
+```json
+{
+  "chocoPi": {
+    "synthetic": {
+      "webSearch": true,
+      "quotasCommand": true,
+      "usageStatus": false,
+      "quotaWarnings": false,
+      "subBarIntegration": true,
+      "proxyUrl": "",
+      "proxyRequiresAuth": true
+    }
+  }
+}
+```
+
+On first start, a legacy `<agentDir>/extensions/synthetic.json` is moved into `chocoPi.synthetic` and renamed to `synthetic.json.migrated`. An existing `chocoPi.synthetic` is never overwritten. A project `.pi/extensions/synthetic.json` is no longer read; Pi shows a one-time notice when it finds one.
 
 ### Usage Status
 
@@ -156,7 +180,7 @@ To disable features directly in `~/.pi/agent/settings.json`, list the extensions
 
 The extension paths map to the files under `extensions/` in this package: `provider`, `web-search`, `command-quotas`, `sub-bar-integration`, `usage-status`, and `quota-warnings`.
 
-The **Utility API Proxy** setting is not a loadable extension feature. It is a regular setting controlled through `/synthetic:settings`.
+The utility API proxy is not a loadable extension feature. It is a regular setting in `/preferences` → **Model** → **Providers** → **Synthetic**.
 
 ## Adding or Updating Models
 

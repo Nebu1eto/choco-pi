@@ -8,9 +8,7 @@ export const CHOCO_PI_LSP_LOADED_FROM: "dist" | "source" = import.meta.url.endsW
 let loadMs: number | undefined;
 
 export function markPiLensLoaded(): number {
-  if (loadMs === undefined) {
-    loadMs = Math.round(performance.now());
-  }
+  loadMs ??= Math.round(performance.now());
   return loadMs;
 }
 

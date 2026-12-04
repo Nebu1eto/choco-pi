@@ -1,10 +1,37 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-export function extractText(content: unknown[]): string {
+interface ContentPart {
+  type: string;
+  text?: string;
+}
+
+export function extractText(content: readonly ContentPart[]): string {
   return content
-    .filter((c: any) => c.type === "text")
-    .map((c: any) => c.text ?? "")
+    .filter((c) => c.type === "text")
+    .map((c) => c.text ?? "")
     .join("\n");
+}
+
+type BranchEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
+
+type BranchMessage = Extract<BranchEntry, { type: "message" }>["message"];
+
+function messageContextPart(msg: BranchMessage): string | undefined {
+  if (msg.role === "user") {
+    const text = Array.isArray(msg.content) ? extractText(msg.content) : msg.content;
+    return text.trim() ? `[User]: ${text.trim()}` : undefined;
+  }
+  if (msg.role === "assistant") {
+    const text = extractText(msg.content);
+    return text.trim() ? `[Assistant]: ${text.trim()}` : undefined;
+  }
+  return undefined;
+}
+
+function contextPartOf(entry: BranchEntry): string | undefined {
+  if (entry.type === "message") return messageContextPart(entry.message);
+  if (entry.type === "compaction" && entry.summary) return `[Summary]: ${entry.summary}`;
+  return undefined;
 }
 
 export function buildParentContext(ctx: ExtensionContext): string {
@@ -14,20 +41,8 @@ export function buildParentContext(ctx: ExtensionContext): string {
   const parts: string[] = [];
 
   for (const entry of entries) {
-    if (entry.type === "message") {
-      const msg = entry.message;
-      if (msg.role === "user") {
-        const text = Array.isArray(msg.content) ? extractText(msg.content) : msg.content;
-        if (text.trim()) parts.push(`[User]: ${text.trim()}`);
-      } else if (msg.role === "assistant") {
-        const text = extractText(msg.content);
-        if (text.trim()) parts.push(`[Assistant]: ${text.trim()}`);
-      }
-    } else if (entry.type === "compaction") {
-      if (entry.summary) {
-        parts.push(`[Summary]: ${entry.summary}`);
-      }
-    }
+    const part = contextPartOf(entry);
+    if (part !== undefined) parts.push(part);
   }
 
   if (parts.length === 0) return "";

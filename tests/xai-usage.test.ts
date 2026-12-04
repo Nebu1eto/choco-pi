@@ -17,10 +17,8 @@ import {
 import { createUsageCache } from "../profile/extensions/lib/usage-cache.ts";
 import { hasUsageWindows, usageReportFrame } from "../profile/extensions/lib/usage-report.ts";
 import { ReportFrameSchema } from "../profile/extensions/lib/host-bridge/report-schema.ts";
-import {
-  reinterpretHostValue,
-  type RuntimeValue,
-} from "../profile/extensions/lib/runtime-values.ts";
+import type { RuntimeValue } from "../profile/extensions/lib/runtime-values.ts";
+import { makeExtensionContext, modelRegistryWith, testModel } from "./helpers/host-fixtures.ts";
 
 const BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const USER_URL = "https://cli-chat-proxy.grok.com/v1/user?include=subscription";
@@ -61,26 +59,26 @@ type Fixture = { ctx: ExtensionContext; tokenRequests: string[] };
 function registry(credentials: Partial<Record<string, Credential>>): Fixture {
   const tokenRequests: string[] = [];
   const models = [
-    { provider: "xai", id: "grok-4.7" },
-    { provider: "openai", id: "gpt-6.1-sol" },
-    { provider: "anthropic", id: "claude-opus-5-5" },
-    { provider: "synthetic", id: "syn-1" },
-    { provider: "google", id: "gemini-3.8-flash" },
+    testModel("xai", "grok-4.7"),
+    testModel("openai", "gpt-6.1-sol"),
+    testModel("anthropic", "claude-opus-5-5"),
+    testModel("synthetic", "syn-1"),
+    testModel("google", "gemini-3.8-flash"),
   ];
-  const ctx = reinterpretHostValue<ExtensionContext>({
-    modelRegistry: {
-      getProviderAuthStatus: (provider: string) => ({
-        configured: credentials[provider] !== undefined,
-      }),
-      getApiKeyForProvider: async (provider: string) => {
-        tokenRequests.push(provider);
-        if (provider === "openai") throw new Error("openai token must not be resolved");
-        return credentials[provider] === undefined ? undefined : `fake-${provider}-token`;
-      },
-      getAll: () => models,
-      isUsingOAuth: (model: { provider: string }) => credentials[model.provider] === "oauth",
-    },
+  const modelRegistry = modelRegistryWith(models);
+  modelRegistry.getProviderAuthStatus = (provider) => ({
+    configured: credentials[provider] !== undefined,
   });
+  modelRegistry.getApiKeyForProvider = (provider) => {
+    tokenRequests.push(provider);
+    if (provider === "openai")
+      return Promise.reject(new Error("openai token must not be resolved"));
+    return Promise.resolve(
+      credentials[provider] === undefined ? undefined : `fake-${provider}-token`,
+    );
+  };
+  modelRegistry.isUsingOAuth = (model) => credentials[model.provider] === "oauth";
+  const ctx = makeExtensionContext({ modelRegistry });
   return { ctx, tokenRequests };
 }
 
@@ -451,18 +449,13 @@ test("a Grok API key reports its state without resolving the key or fetching", a
 test("an xai credential of unknown type fails closed: no token, no fetch", async (t) => {
   const calls = mockFetch(t, () => Promise.reject(new Error("no network in tests")));
   const tokenRequests: string[] = [];
-  const ctx = reinterpretHostValue<ExtensionContext>({
-    modelRegistry: {
-      getProviderAuthStatus: (provider: string) => ({
-        configured: provider === "xai",
-      }),
-      getApiKeyForProvider: async (provider: string) => {
-        tokenRequests.push(provider);
-        return "fake-xai-token";
-      },
-      getAll: () => [],
-    },
-  });
+  const modelRegistry = modelRegistryWith([]);
+  modelRegistry.getProviderAuthStatus = (provider) => ({ configured: provider === "xai" });
+  modelRegistry.getApiKeyForProvider = (provider) => {
+    tokenRequests.push(provider);
+    return Promise.resolve("fake-xai-token");
+  };
+  const ctx = makeExtensionContext({ modelRegistry });
   assert.deepEqual(await grokUsage(ctx, createUsageCache()), {
     name: "Grok",
     status: "API key; no subscription quota window",

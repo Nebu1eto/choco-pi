@@ -17,7 +17,7 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
 
 import { createSessionSdkFixture } from "./helpers/session-sdk-fixture.ts";
 
-type Deferred = { promise: Promise<void>; resolve(): void };
+type Deferred = { promise: Promise<void>; resolve: () => void };
 
 function deferred(): Deferred {
   let resolve!: () => void;
@@ -100,7 +100,13 @@ class LifecycleDependencies implements LiveSessionBridgeDependencies {
     callbacks.push(onJsonFile);
     this.watcherCallbacks.set(sessionId, callbacks);
     return new Promise((resolve) => {
-      signal.addEventListener("abort", () => resolve(), { once: true });
+      signal.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
     });
   }
 
@@ -112,7 +118,9 @@ class LifecycleDependencies implements LiveSessionBridgeDependencies {
 }
 
 function bridgeFactory(dependencies: LifecycleDependencies): ExtensionFactory {
-  return (pi) => installLiveSessionBridge(pi, dependencies);
+  return (pi) => {
+    installLiveSessionBridge(pi, dependencies);
+  };
 }
 
 test("fresh SDK contexts update one owned session from busy to idle", async () => {

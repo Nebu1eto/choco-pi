@@ -1,6 +1,7 @@
 import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import type { Static } from "@earendil-works/pi-schema";
 import { isJsonObject, type BoundaryValue } from "../../adapter/runtime-values.ts";
+import { stringifyJson } from "../boundary.ts";
 
 const MAX_SIGNATURE_LITERALS = 4;
 const MAX_SIGNATURE_LITERAL_LENGTH = 20;
@@ -28,13 +29,12 @@ function literalList(rendered: readonly string[]): string | undefined {
 }
 
 function propertyLiterals(property: PropertyNode): string | undefined {
-  if (property.enum)
-    return literalList(property.enum.map((value) => String(JSON.stringify(value))));
+  if (property.enum) return literalList(property.enum.map((value) => String(stringifyJson(value))));
   if (!property.anyOf) return undefined;
   const rendered: string[] = [];
   for (const branch of property.anyOf) {
     if (!isConstNode(branch)) return undefined;
-    rendered.push(String(JSON.stringify(branch.const)));
+    rendered.push(String(stringifyJson(branch.const)));
   }
   return literalList(rendered);
 }

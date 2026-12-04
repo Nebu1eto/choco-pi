@@ -1,23 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
-import { arch } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  isJsonObject,
-  isNumber,
-  isString,
-  type JsonObject,
-  type JsonValue,
-} from "../../src/json.ts";
+import { isJsonObject, isNumber, isString, jsonText, type JsonObject } from "../../src/json.ts";
 import { unregisterFixture } from "../desktop.ts";
 import { buildFixture, fixtureApps, type FixtureBuild } from "../fixture/build.ts";
-import { socketBusy } from "../preflight.ts";
+import { compactPreflightProblemText, runnerPreflight } from "./runner-checks.ts";
 import { FixtureSet, frontApp, sweepFixtureProcesses } from "./fixtures.ts";
 import { checkHelper } from "./scenarios.ts";
-import { isMainHelper } from "./score.ts";
 import { RequestLog, Wire } from "./wire.ts";
 
 interface Options {
@@ -73,15 +65,6 @@ function parse(argv: string[]): Options {
     out: resolve(out),
     cases,
   };
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 const errorCode = (reply: JsonObject | undefined): string | undefined =>
@@ -149,9 +132,12 @@ async function section(
 }
 
 function finish(id: string, checks: Check[], notes: JsonObject): CaseResult {
-  const failed = checks.some((check) => check.ok === false);
-  const open = checks.some((check) => check.ok === null);
-  return { id, verdict: failed ? "FAIL" : open ? "INCONCLUSIVE" : "PASS", checks, notes };
+  return { id, verdict: verdictOfChecks(checks), checks, notes };
+}
+
+function verdictOfChecks(checks: Check[]): CaseResult["verdict"] {
+  if (checks.some((check) => check.ok === false)) return "FAIL";
+  return checks.some((check) => check.ok === null) ? "INCONCLUSIVE" : "PASS";
 }
 
 async function cancelWait(socket: string, log: RequestLog): Promise<CaseResult> {
@@ -252,25 +238,34 @@ async function driveAInChild(
         const end = buffer.indexOf("\n");
         if (end >= 0) done(buffer.slice(0, end));
       });
-      child.on("exit", (code) => fail(new Blocked("child A exited early (" + String(code) + ")")));
-      setTimeout(() => fail(new Blocked("child A did not report")), 30_000);
+      child.on("exit", (code) => {
+        fail(new Blocked("child A exited early (" + String(code) + ")"));
+      });
+      setTimeout(() => {
+        fail(new Blocked("child A did not report"));
+      }, 30_000);
     });
-    const parsed: JsonValue = JSON.parse(line);
+    const parsed: unknown = JSON.parse(line);
     return isJsonObject(parsed) ? parsed : {};
   } finally {
     child.kill("SIGKILL");
   }
 }
 
-async function expiry(
-  id: string,
-  kill: boolean,
-  options: Options,
-  log: RequestLog,
-  fixtures: FixtureSet,
-): Promise<CaseResult> {
-  const checks: Check[] = [];
-  const notes: JsonObject = {};
+interface ExpiryPair {
+  holderLabel: string;
+  holderPid: number;
+  targetPid: number;
+}
+
+interface ExpiryEvidence {
+  fixtures: FixtureSet;
+  pair: ExpiryPair;
+  lastReply: number;
+  checks: Check[];
+}
+
+async function launchExpiryPair(id: string, fixtures: FixtureSet): Promise<ExpiryPair> {
   const holderLabel = id + "-holder";
   const targetLabel = id + "-target";
   await fixtures.launch({ label: holderLabel, role: "holder" });
@@ -281,16 +276,14 @@ async function expiry(
   const front = await frontApp();
   if (front?.pid !== holderPid)
     throw new Blocked("the holder is not frontmost (" + String(front?.bundleId) + ")");
-  const a = new Wire(options.helperSocket, log);
-  const driven = kill
-    ? await driveAInChild(
-        options,
-        a.session.id,
-        targetPid,
-        join(options.out, id + ".child-requests.jsonl"),
-      )
-    : await driveA(a, targetPid);
-  const lastReply = Date.now();
+  return { holderLabel, holderPid, targetPid };
+}
+
+async function assertGrantedActFront(
+  driven: JsonObject,
+  targetPid: number,
+  notes: JsonObject,
+): Promise<void> {
   notes.acquired = driven.acquired ?? null;
   notes.act = driven.act ?? null;
   const actOk = isJsonObject(driven.act) && driven.act.ok === true;
@@ -302,17 +295,24 @@ async function expiry(
         JSON.stringify(driven.act ?? null) +
         ")",
     );
-  let backAt: number | undefined;
+}
+
+async function holderBackAt(holderPid: number, lastReply: number): Promise<number | undefined> {
   while (Date.now() - lastReply < EXPIRY_BOUND_MS + 5_000) {
     const now = await frontApp();
-    if (now?.pid === holderPid) {
-      backAt = Date.now();
-      break;
-    }
+    if (now?.pid === holderPid) return Date.now();
     await pause(100);
   }
-  await pause(400);
-  const focusRows = (await fixtures.rows(holderLabel)).filter(
+  return undefined;
+}
+
+async function checkHolderRestored(
+  evidence: ExpiryEvidence,
+  backAt: number | undefined,
+  notes: JsonObject,
+): Promise<void> {
+  const { fixtures, pair, lastReply, checks } = evidence;
+  const focusRows = (await fixtures.rows(pair.holderLabel)).filter(
     (row) =>
       (row.event === "windowKey" || row.event === "windowResignKey") &&
       isNumber(row.ts) &&
@@ -332,7 +332,11 @@ async function expiry(
       backAt !== undefined && lastFocus?.event === "windowKey" && lastFocus.title === HOLDER_TITLE,
     detail: { lastFocusRow: lastFocus ?? null },
   });
-  const b = new Wire(options.helperSocket, log);
+}
+
+async function checkLaterAcquire(b: Wire, evidence: ExpiryEvidence): Promise<void> {
+  const { holderPid, targetPid } = evidence.pair;
+  const { checks } = evidence;
   await claim(b);
   const next = await section(b, "acquire", 8_000);
   const recorded = resultOf(next)?.frontmostPid;
@@ -349,21 +353,42 @@ async function expiry(
     detail: { front: frontDuringB?.pid ?? null },
   });
   await section(b, "release", 0).catch(() => undefined);
-  for (const wire of [a, b])
-    await wire.send("release", { session: { ...wire.session } }).catch(() => undefined);
-  await fixtures.quitAll();
-  return finish(id, checks, notes);
 }
 
-async function discoveryHold(
+async function expiry(
+  id: string,
+  kill: boolean,
   options: Options,
   log: RequestLog,
   fixtures: FixtureSet,
 ): Promise<CaseResult> {
   const checks: Check[] = [];
   const notes: JsonObject = {};
+  const pair = await launchExpiryPair(id, fixtures);
   const a = new Wire(options.helperSocket, log);
+  const driven = kill
+    ? await driveAInChild(
+        options,
+        a.session.id,
+        pair.targetPid,
+        join(options.out, id + ".child-requests.jsonl"),
+      )
+    : await driveA(a, pair.targetPid);
+  const lastReply = Date.now();
+  await assertGrantedActFront(driven, pair.targetPid, notes);
+  const backAt = await holderBackAt(pair.holderPid, lastReply);
+  await pause(400);
+  const evidence: ExpiryEvidence = { fixtures, pair, lastReply, checks };
+  await checkHolderRestored(evidence, backAt, notes);
   const b = new Wire(options.helperSocket, log);
+  await checkLaterAcquire(b, evidence);
+  for (const wire of [a, b])
+    await wire.send("release", { session: { ...wire.session } }).catch(() => undefined);
+  await fixtures.quitAll();
+  return finish(id, checks, notes);
+}
+
+async function requireDiscovery(a: Wire): Promise<void> {
   const diagnostics = resultOf((await a.send("diagnostics", {})).reply);
   const offSpace =
     diagnostics && isJsonObject(diagnostics.offSpace) ? diagnostics.offSpace : undefined;
@@ -373,7 +398,12 @@ async function discoveryHold(
       : undefined;
   if (offSpace?.discoveryAvailable !== true || extended?.available !== true)
     throw new Blocked("discovery or extended delivery unavailable");
-  const label = "discovery-target";
+}
+
+const DISCOVERY_LABEL = "discovery-target";
+
+async function launchHiddenTarget(fixtures: FixtureSet, notes: JsonObject): Promise<number> {
+  const label = DISCOVERY_LABEL;
   await fixtures.launch({
     label,
     role: "target",
@@ -381,16 +411,28 @@ async function discoveryHold(
   });
   const moved = await fixtures.waitFor(label, (row) => row.event === "spaceMove", 5_000);
   notes.spaceMove = moved ?? null;
-  if (!moved || moved.moved !== true)
+  if (moved?.moved !== true)
     throw new Blocked(
       "no hidden desktop Space for the main window (" + JSON.stringify(moved ?? null) + ")",
     );
   if (!(await fixtures.waitFor(label, (row) => row.event === "webReady", 10_000)))
     throw new Blocked("web window not ready");
   await pause(500);
-  const pid = fixtures.pid(label);
-  await claim(a);
-  await claim(b);
+  return fixtures.pid(label);
+}
+
+interface DiscoveryRace {
+  startedAt: number;
+  typed: Awaited<ReturnType<Wire["send"]>>;
+  observed: Awaited<ReturnType<Wire["send"]>>;
+}
+
+async function raceTypingAndDiscovery(
+  a: Wire,
+  b: Wire,
+  pid: number,
+  notes: JsonObject,
+): Promise<DiscoveryRace> {
   const web = await lookRef(
     a,
     pid,
@@ -427,19 +469,36 @@ async function discoveryHold(
     { timeoutMs: 30_000 },
   );
   const [typed, observed] = await Promise.all([typing, observing]);
-  await pause(1_000);
-  const rows = (await fixtures.rows(label)).filter(
-    (row) => isNumber(row.ts) && row.ts >= startedAt,
-  );
+  return { startedAt, typed, observed };
+}
+
+function webDeliveryChecks(rows: JsonObject[]): Check[] {
   const lastWeb = rows.filter((row) => row.event === "webValue").at(-1);
   const keyRows = rows.filter(
     (row) =>
       (row.event === "targetKeyDown" && row.window !== "web") ||
       (row.event === "fieldValue" && isNumber(row.length) && row.length > 0),
   );
-  const observedResult = resultOf(observed.reply);
-  const offSpaceInfo =
-    observedResult && isJsonObject(observedResult.offSpace) ? observedResult.offSpace : undefined;
+  return [
+    {
+      name: "every digit landed in the web input",
+      ok: lastWeb?.value === TYPED,
+      detail: { last: lastWeb ?? null },
+    },
+    {
+      name: "no key reached the main window",
+      ok: keyRows.length === 0,
+      detail: { rows: keyRows.length, first: keyRows[0] ?? null },
+    },
+  ];
+}
+
+function noteDiscoveryReplies(
+  race: DiscoveryRace,
+  offSpaceInfo: JsonObject | undefined,
+  notes: JsonObject,
+): void {
+  const { typed, observed } = race;
   notes.typeReply = { ok: typed.reply.ok ?? null, error: typed.reply.error ?? null };
   notes.lookReply = {
     ok: observed.reply.ok ?? null,
@@ -447,30 +506,54 @@ async function discoveryHold(
     offSpace: offSpaceInfo ?? null,
   };
   notes.timing = { type: typed.row, look: observed.row };
-  checks.push({
-    name: "every digit landed in the web input",
-    ok: lastWeb?.value === TYPED,
-    detail: { last: lastWeb ?? null },
-  });
-  checks.push({
-    name: "no key reached the main window",
-    ok: keyRows.length === 0,
-    detail: { rows: keyRows.length, first: keyRows[0] ?? null },
-  });
+}
+
+function discoveryWaitChecks(race: DiscoveryRace, offSpaceInfo: JsonObject | undefined): Check[] {
+  const { typed, observed } = race;
   const lookCode = errorCode(observed.reply);
   const typedAt = typed.row.respondedAt;
   const lookAt = observed.row.respondedAt;
   const waited = isNumber(lookAt) && isNumber(typedAt) && lookAt >= typedAt;
-  checks.push({
-    name: "B's discovery waited for A's act or was refused target_busy",
-    ok: lookCode === "target_busy" || (observed.reply.ok === true && waited),
-    detail: { code: lookCode ?? null, waited },
-  });
-  checks.push({
-    name: "a discovery activation was exercised (else this proves nothing)",
-    ok: lookCode === "target_busy" || offSpaceInfo?.discoveryActivation === true ? true : null,
-    detail: { offSpace: offSpaceInfo ?? null },
-  });
+  return [
+    {
+      name: "B's discovery waited for A's act or was refused target_busy",
+      ok: lookCode === "target_busy" || (observed.reply.ok === true && waited),
+      detail: { code: lookCode ?? null, waited },
+    },
+    {
+      name: "a discovery activation was exercised (else this proves nothing)",
+      ok: lookCode === "target_busy" || offSpaceInfo?.discoveryActivation === true ? true : null,
+      detail: { offSpace: offSpaceInfo ?? null },
+    },
+  ];
+}
+
+function discoveryChecks(rows: JsonObject[], race: DiscoveryRace, notes: JsonObject): Check[] {
+  const observedResult = resultOf(race.observed.reply);
+  const offSpaceInfo =
+    observedResult && isJsonObject(observedResult.offSpace) ? observedResult.offSpace : undefined;
+  noteDiscoveryReplies(race, offSpaceInfo, notes);
+  return [...webDeliveryChecks(rows), ...discoveryWaitChecks(race, offSpaceInfo)];
+}
+
+async function discoveryHold(
+  options: Options,
+  log: RequestLog,
+  fixtures: FixtureSet,
+): Promise<CaseResult> {
+  const notes: JsonObject = {};
+  const a = new Wire(options.helperSocket, log);
+  const b = new Wire(options.helperSocket, log);
+  await requireDiscovery(a);
+  const pid = await launchHiddenTarget(fixtures, notes);
+  await claim(a);
+  await claim(b);
+  const race = await raceTypingAndDiscovery(a, b, pid, notes);
+  await pause(1_000);
+  const rows = (await fixtures.rows(DISCOVERY_LABEL)).filter(
+    (row) => isNumber(row.ts) && row.ts >= race.startedAt,
+  );
+  const checks = discoveryChecks(rows, race, notes);
   for (const wire of [a, b])
     await wire.send("release", { session: { ...wire.session } }).catch(() => undefined);
   await fixtures.quitAll();
@@ -513,49 +596,24 @@ async function runCase(
   }
 }
 
-async function main(): Promise<number> {
-  const childIndex = process.argv.indexOf("--child-a");
-  if (childIndex >= 0) return await childA(process.argv.slice(childIndex + 1));
-  let options: Options;
-  try {
-    options = parse(process.argv.slice(2));
-  } catch (error) {
-    console.error("ARGUMENT " + (error instanceof Error ? error.message : String(error)));
-    return 2;
-  }
-  if (isMainHelper(options.helperApp, options.helperSocket)) {
-    console.error("HELPER_IS_MAIN");
-    return 2;
-  }
-  if (process.platform !== "darwin" || arch() !== "arm64") return 2;
-  const summaryPath = join(options.out, "summary.json");
-  if (await exists(summaryPath)) {
-    console.error("OUT_NOT_FRESH " + summaryPath);
-    return 2;
-  }
-  if (!(await socketBusy(options.helperSocket))) {
-    console.error("HELPER_SOCKET no daemon at " + options.helperSocket);
-    return 2;
-  }
-  await mkdir(options.out, { recursive: true });
-  const log = new RequestLog(join(options.out, "requests.jsonl"));
-  const build = await buildFixture(join(options.out, "fixture-build"));
-  const results: CaseResult[] = [];
-  const summary: JsonObject = { startedAt: new Date().toISOString() };
-  try {
-    const checked = await checkHelper(options.helperSocket, await realpath(options.helperApp), log);
-    if (checked.blocked) throw new Blocked(checked.blocked);
-    for (const id of options.cases) results.push(await runCase(id, options, log, build));
-  } catch (error) {
-    summary.status = "BLOCKED(" + (error instanceof Error ? error.message : String(error)) + ")";
-  } finally {
-    summary.sweptFixturePids = await sweepFixtureProcesses(build);
-    await unregisterFixture(build).catch(() => undefined);
-    await log.flush();
-  }
-  const complete = summary.status === undefined;
-  summary.status ??= "complete";
-  summary.cases = results.map((result) => ({
+async function startupProblem(options: Options, summaryPath: string): Promise<string | undefined> {
+  const failure = await runnerPreflight(options, summaryPath);
+  return failure ? compactPreflightProblemText(failure) : undefined;
+}
+
+async function runCases(
+  options: Options,
+  log: RequestLog,
+  build: FixtureBuild,
+  results: CaseResult[],
+): Promise<void> {
+  const checked = await checkHelper(options.helperSocket, await realpath(options.helperApp), log);
+  if (checked.blocked) throw new Blocked(checked.blocked);
+  for (const id of options.cases) results.push(await runCase(id, options, log, build));
+}
+
+function caseSummary(result: CaseResult): JsonObject {
+  return {
     id: result.id,
     verdict: result.verdict,
     reason: result.reason ?? null,
@@ -565,9 +623,10 @@ async function main(): Promise<number> {
       detail: check.detail ?? null,
     })),
     notes: result.notes,
-  }));
-  summary.finishedAt = new Date().toISOString();
-  await writeFile(summaryPath, JSON.stringify(summary, null, 2) + "\n");
+  };
+}
+
+function printResults(results: CaseResult[]): void {
   for (const result of results) {
     console.log(
       "coordination " +
@@ -578,13 +637,51 @@ async function main(): Promise<number> {
     );
     for (const check of result.checks) console.log("  " + String(check.ok) + "  " + check.name);
   }
+}
+
+async function main(): Promise<number> {
+  const childIndex = process.argv.indexOf("--child-a");
+  if (childIndex >= 0) return childA(process.argv.slice(childIndex + 1));
+  let options: Options;
+  try {
+    options = parse(process.argv.slice(2));
+  } catch (error) {
+    console.error("ARGUMENT " + (error instanceof Error ? error.message : String(error)));
+    return 2;
+  }
+  const summaryPath = join(options.out, "summary.json");
+  const problem = await startupProblem(options, summaryPath);
+  if (problem !== undefined) {
+    if (problem) console.error(problem);
+    return 2;
+  }
+  await mkdir(options.out, { recursive: true });
+  const log = new RequestLog(join(options.out, "requests.jsonl"));
+  const build = await buildFixture(join(options.out, "fixture-build"));
+  const results: CaseResult[] = [];
+  const summary: JsonObject = { startedAt: new Date().toISOString() };
+  try {
+    await runCases(options, log, build, results);
+  } catch (error) {
+    summary.status = "BLOCKED(" + (error instanceof Error ? error.message : String(error)) + ")";
+  } finally {
+    summary.sweptFixturePids = await sweepFixtureProcesses(build);
+    await unregisterFixture(build).catch(() => undefined);
+    await log.flush();
+  }
+  const complete = summary.status === undefined;
+  summary.status ??= "complete";
+  summary.cases = results.map(caseSummary);
+  summary.finishedAt = new Date().toISOString();
+  await writeFile(summaryPath, JSON.stringify(summary, null, 2) + "\n");
+  printResults(results);
   const pass =
     complete && results.length > 0 && results.every((result) => result.verdict === "PASS");
   console.log(
     "coordination " +
       (pass ? "PASS" : "FAIL") +
       " " +
-      String(summary.status) +
+      jsonText(summary.status) +
       " (" +
       summaryPath +
       ")",

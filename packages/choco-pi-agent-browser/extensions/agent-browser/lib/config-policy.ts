@@ -1,5 +1,6 @@
-// @ts-nocheck -- converted from upstream's checked JavaScript; exported aliases below preserve its JSDoc model.
-import { hasRuntimeType } from "./parsing.ts";
+import { parseJsonValue } from "@choco-pi/shared/json";
+import { isRuntimeRecord } from "@choco-pi/shared/runtime-values";
+import { hasRuntimeType, type RuntimeValue } from "./parsing.ts";
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -48,6 +49,10 @@ export interface CredentialSource {
   rawValue: string;
   scope: AgentBrowserConfigScope;
 }
+export interface WebSearchCredentialSources {
+  exa?: CredentialSource;
+  brave?: CredentialSource;
+}
 export interface AgentBrowserConfigPaths {
   global: string;
   project: string;
@@ -68,7 +73,7 @@ export interface AgentBrowserConfigState {
   trustedBrowserExecutablePath?: string;
   trustedBrowserExecutablePathScope?: ConfigLayerScope;
   config: AgentBrowserConfig;
-  webSearchCredentialSources: Partial<Record<WebSearchProvider, CredentialSource>>;
+  webSearchCredentialSources: WebSearchCredentialSources;
   webSearchEnabled: boolean;
   webSearchPreferredProvider: WebSearchProvider;
   errors: string[];
@@ -82,6 +87,30 @@ export interface ConfigFileSummary {
   path: string;
   exists: boolean;
 }
+
+export interface WebSearchCredentialSourcesOptions {
+  env: NodeJS.ProcessEnv;
+  layers: ConfigLayer[];
+  mergedConfig: AgentBrowserConfig;
+}
+
+export interface AgentBrowserConfigStateOptions extends WebSearchCredentialSourcesOptions {
+  errors: string[];
+  paths: AgentBrowserConfigPaths;
+  projectConfigIncluded?: boolean;
+  warnings: string[];
+}
+
+interface ConfigLayerCandidate {
+  path: string;
+  scope: ConfigLayerScope;
+}
+
+const BROWSER_DEFAULT_PROFILE_POLICIES: readonly BrowserDefaultProfilePolicy[] = [
+  "explicit-only",
+  "authenticated-only",
+  "always",
+];
 
 const CONFIG_DIR_NAME = ".pi";
 
@@ -132,39 +161,57 @@ export const WEB_SEARCH_PROVIDER_ENV_VARS: Readonly<Record<WebSearchProvider, st
     brave: WEB_SEARCH_PROVIDER_DESCRIPTORS.brave.apiKeyEnv,
   });
 
-export function isWebSearchProvider(value) {
-  return hasRuntimeType(value, "string") && WEB_SEARCH_PROVIDERS.includes(value);
+export function isWebSearchProvider(value: RuntimeValue): value is WebSearchProvider {
+  return (
+    hasRuntimeType(value, "string") && WEB_SEARCH_PROVIDERS.some((provider) => provider === value)
+  );
 }
 
-export function getWebSearchProviderDescriptor(provider) {
+function isBrowserDefaultProfilePolicy(value: string): value is BrowserDefaultProfilePolicy {
+  return BROWSER_DEFAULT_PROFILE_POLICIES.some((policy) => policy === value);
+}
+
+function nonEmptyString(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  return value;
+}
+
+export function getWebSearchProviderDescriptor(
+  provider: WebSearchProvider,
+): WebSearchProviderDescriptor {
   const descriptor = WEB_SEARCH_PROVIDER_DESCRIPTORS[provider];
-  if (!descriptor) throw new Error(`Unknown web-search provider: ${String(provider)}`);
+  if (!descriptor) throw new Error(`Unknown web-search provider: ${provider}`);
   return descriptor;
 }
 
-export function getWebSearchProviderLabel(provider) {
+export function getWebSearchProviderLabel(provider: WebSearchProvider): string {
   return getWebSearchProviderDescriptor(provider).label;
 }
 
-export function getWebSearchProviderEnvVar(provider) {
+export function getWebSearchProviderEnvVar(provider: WebSearchProvider): string {
   return getWebSearchProviderDescriptor(provider).apiKeyEnv;
 }
 
-export function getWebSearchProviderConfigKey(provider) {
+export function getWebSearchProviderConfigKey(
+  provider: WebSearchProvider,
+): WebSearchProviderConfigKey {
   return getWebSearchProviderDescriptor(provider).configKey;
 }
 
-export function getGlobalAgentBrowserConfigPath(env = process.env) {
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+export function getGlobalAgentBrowserConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const home =
+    nonEmptyString(env.HOME?.trim()) ?? nonEmptyString(env.USERPROFILE?.trim()) ?? homedir();
   const [, ...relativeToStateRoot] = GLOBAL_CONFIG_RELATIVE_PATH;
   return join(piStateRoot(env, home), ...relativeToStateRoot);
 }
 
-export function getProjectAgentBrowserConfigPath(cwd = process.cwd()) {
+export function getProjectAgentBrowserConfigPath(cwd: string = process.cwd()): string {
   return resolve(cwd, ...CONFIG_RELATIVE_PATH);
 }
 
-export function getAgentBrowserConfigPaths(options = {}) {
+export function getAgentBrowserConfigPaths(
+  options: Pick<AgentBrowserConfigLoadOptions, "cwd" | "env"> = {},
+): AgentBrowserConfigPaths {
   const env = options.env ?? process.env;
   const override = env[AGENT_BROWSER_CONFIG_ENV]?.trim();
   const global = getGlobalAgentBrowserConfigPath(env);
@@ -172,7 +219,10 @@ export function getAgentBrowserConfigPaths(options = {}) {
   return override ? { global, override: resolve(override), project } : { global, project };
 }
 
-export function mergeAgentBrowserConfig(base, override) {
+export function mergeAgentBrowserConfig(
+  base: AgentBrowserConfig,
+  override: AgentBrowserConfig,
+): AgentBrowserConfig {
   return {
     ...base,
     ...override,
@@ -188,11 +238,7 @@ export function mergeAgentBrowserConfig(base, override) {
   };
 }
 
-function isRecord(value) {
-  return hasRuntimeType(value, "object") && value !== null && !Array.isArray(value);
-}
-
-function validateString(value, path, errors) {
+function validateString(value: RuntimeValue, path: string, errors: string[]): string | undefined {
   if (value === undefined) return undefined;
   if (!hasRuntimeType(value, "string")) {
     errors.push(`${path} must be a string.`);
@@ -201,7 +247,7 @@ function validateString(value, path, errors) {
   return value;
 }
 
-function validateBoolean(value, path, errors) {
+function validateBoolean(value: RuntimeValue, path: string, errors: string[]): boolean | undefined {
   if (value === undefined) return undefined;
   if (!hasRuntimeType(value, "boolean")) {
     errors.push(`${path} must be a boolean.`);
@@ -210,7 +256,11 @@ function validateBoolean(value, path, errors) {
   return value;
 }
 
-export function validateWebSearchProvider(value, path, errors) {
+export function validateWebSearchProvider(
+  value: RuntimeValue,
+  path: string,
+  errors: string[],
+): WebSearchProvider | undefined {
   if (value === undefined) return undefined;
   const provider = validateString(value, path, errors)?.trim();
   if (provider === undefined) return undefined;
@@ -221,9 +271,13 @@ export function validateWebSearchProvider(value, path, errors) {
   return provider;
 }
 
-function validateBrowserDefaultProfile(value, path, errors) {
+function validateBrowserDefaultProfile(
+  value: RuntimeValue,
+  path: string,
+  errors: string[],
+): Required<BrowserDefaultProfileConfig> | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value)) {
+  if (!isRuntimeRecord(value)) {
     errors.push(`${path} must be an object.`);
     return undefined;
   }
@@ -234,87 +288,106 @@ function validateBrowserDefaultProfile(value, path, errors) {
   }
   const rawPolicy = validateString(value.policy, `${path}.policy`, errors);
   const policy = rawPolicy ?? "authenticated-only";
-  if (!["explicit-only", "authenticated-only", "always"].includes(policy)) {
+  if (!isBrowserDefaultProfilePolicy(policy)) {
     errors.push(`${path}.policy must be one of explicit-only, authenticated-only, always.`);
     return undefined;
   }
-  return { name, policy: policy };
+  return { name, policy };
 }
 
-export function isPlaintextCredentialValue(rawValue) {
+export function isPlaintextCredentialValue(rawValue: string): boolean {
   const trimmed = rawValue.trim();
   return Boolean(trimmed) && !trimmed.startsWith("!") && !trimmed.startsWith("$");
 }
 
-export function isProjectSafeCredentialValueForProvider(rawValue, provider) {
-  void provider;
+export function isProjectSafeCredentialValueForProvider(
+  rawValue: string,
+  _provider: WebSearchProvider,
+): boolean {
   return rawValue.trim().length > 0;
 }
 
-export function validateAgentBrowserConfig(value, path, errors, warnings) {
-  if (!isRecord(value)) {
+const RECOGNIZED_CONFIG_KEYS = ["version", "webSearch", "browser"];
+
+function validateWebSearchConfig(
+  rawWebSearch: RuntimeValue,
+  path: string,
+  errors: string[],
+): WebSearchConfig | undefined {
+  if (!isRuntimeRecord(rawWebSearch)) {
+    errors.push(`${path}.webSearch must be an object.`);
+    return undefined;
+  }
+  const webSearch: WebSearchConfig = {};
+  const enabled = validateBoolean(rawWebSearch.enabled, `${path}.webSearch.enabled`, errors);
+  if (enabled !== undefined) webSearch.enabled = enabled;
+  const preferredProvider = validateWebSearchProvider(
+    rawWebSearch.preferredProvider,
+    `${path}.webSearch.preferredProvider`,
+    errors,
+  );
+  if (preferredProvider) webSearch.preferredProvider = preferredProvider;
+  for (const provider of WEB_SEARCH_PROVIDERS) {
+    const descriptor = getWebSearchProviderDescriptor(provider);
+    const apiKey = validateString(
+      rawWebSearch[descriptor.configKey],
+      `${path}.webSearch.${descriptor.configKey}`,
+      errors,
+    );
+    if (apiKey !== undefined) webSearch[descriptor.configKey] = apiKey;
+  }
+  return Object.keys(webSearch).length > 0 ? webSearch : undefined;
+}
+
+function validateBrowserConfig(
+  rawBrowser: RuntimeValue,
+  path: string,
+  errors: string[],
+): BrowserConfig | undefined {
+  if (!isRuntimeRecord(rawBrowser)) {
+    errors.push(`${path}.browser must be an object.`);
+    return undefined;
+  }
+  const browser: BrowserConfig = {};
+  const defaultProfile = validateBrowserDefaultProfile(
+    rawBrowser.defaultProfile,
+    `${path}.browser.defaultProfile`,
+    errors,
+  );
+  if (defaultProfile) browser.defaultProfile = defaultProfile;
+  const executablePath = validateString(
+    rawBrowser.executablePath,
+    `${path}.browser.executablePath`,
+    errors,
+  )?.trim();
+  if (executablePath) browser.executablePath = executablePath;
+  return browser;
+}
+
+export function validateAgentBrowserConfig(
+  value: RuntimeValue,
+  path: string,
+  errors: string[],
+  warnings: string[],
+): AgentBrowserConfig | undefined {
+  if (!isRuntimeRecord(value)) {
     errors.push(`${path} must contain a JSON object.`);
     return undefined;
   }
   if (value.version !== undefined && value.version !== 1) {
     errors.push(`${path}.version must be 1 when present.`);
   }
-  const config = value.version === 1 ? { version: 1 } : {};
-
+  const config: AgentBrowserConfig = value.version === 1 ? { version: 1 } : {};
   if (value.webSearch !== undefined) {
-    if (!isRecord(value.webSearch)) {
-      errors.push(`${path}.webSearch must be an object.`);
-    } else {
-      const webSearch = {};
-      const enabled = validateBoolean(value.webSearch.enabled, `${path}.webSearch.enabled`, errors);
-      if (enabled !== undefined) webSearch.enabled = enabled;
-      const preferredProvider = validateWebSearchProvider(
-        value.webSearch.preferredProvider,
-        `${path}.webSearch.preferredProvider`,
-        errors,
-      );
-      if (preferredProvider) webSearch.preferredProvider = preferredProvider;
-      for (const provider of WEB_SEARCH_PROVIDERS) {
-        const descriptor = getWebSearchProviderDescriptor(provider);
-        const apiKey = validateString(
-          value.webSearch[descriptor.configKey],
-          `${path}.webSearch.${descriptor.configKey}`,
-          errors,
-        );
-        if (apiKey !== undefined) {
-          webSearch[descriptor.configKey] = apiKey;
-        }
-      }
-      if (Object.keys(webSearch).length > 0) config.webSearch = webSearch;
-    }
+    const webSearch = validateWebSearchConfig(value.webSearch, path, errors);
+    if (webSearch) config.webSearch = webSearch;
   }
-
   if (value.browser !== undefined) {
-    if (!isRecord(value.browser)) {
-      errors.push(`${path}.browser must be an object.`);
-    } else {
-      config.browser = {};
-      const defaultProfile = validateBrowserDefaultProfile(
-        value.browser.defaultProfile,
-        `${path}.browser.defaultProfile`,
-        errors,
-      );
-      if (defaultProfile) {
-        config.browser.defaultProfile = defaultProfile;
-      }
-      const executablePath = validateString(
-        value.browser.executablePath,
-        `${path}.browser.executablePath`,
-        errors,
-      )?.trim();
-      if (executablePath) {
-        config.browser.executablePath = executablePath;
-      }
-    }
+    const browser = validateBrowserConfig(value.browser, path, errors);
+    if (browser) config.browser = browser;
   }
-
   for (const key of Object.keys(value)) {
-    if (!["version", "webSearch", "browser"].includes(key)) {
+    if (!RECOGNIZED_CONFIG_KEYS.includes(key)) {
       warnings.push(
         `${path}.${key} is not a recognized pi-agent-browser-native config field and was ignored.`,
       );
@@ -323,10 +396,16 @@ export function validateAgentBrowserConfig(value, path, errors, warnings) {
   return config;
 }
 
-export function parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings) {
-  let parsed;
+export function parseAgentBrowserConfigLayer(
+  raw: string,
+  path: string,
+  scope: ConfigLayerScope,
+  errors: string[],
+  warnings: string[],
+): ConfigLayer | undefined {
+  let parsed: RuntimeValue;
   try {
-    parsed = JSON.parse(raw);
+    parsed = parseJsonValue(raw);
   } catch (error) {
     errors.push(
       `Could not parse ${scope} config ${path}: ${error instanceof Error ? error.message : String(error)}`,
@@ -337,7 +416,11 @@ export function parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings)
   return config ? { config, path, scope } : undefined;
 }
 
-export function classifyCredentialSource(rawValue, scope, provider) {
+export function classifyCredentialSource(
+  rawValue: string,
+  scope: AgentBrowserConfigScope,
+  provider?: WebSearchProvider,
+): CredentialSource | undefined {
   const trimmed = rawValue.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("!")) return { kind: "command", provider, rawValue: trimmed, scope };
@@ -345,18 +428,19 @@ export function classifyCredentialSource(rawValue, scope, provider) {
   return { kind: "literal", provider, rawValue: trimmed, scope };
 }
 
-function getBrowserDefaultProfile(config) {
+function getBrowserDefaultProfile(
+  config: AgentBrowserConfig,
+): Required<BrowserDefaultProfileConfig> | undefined {
   const profile = config.browser?.defaultProfile;
   if (!profile?.name.trim()) return undefined;
   return { name: profile.name.trim(), policy: profile.policy ?? "authenticated-only" };
 }
 
-function getBrowserExecutablePath(config) {
-  const executablePath = config.browser?.executablePath?.trim();
-  return executablePath || undefined;
+function getBrowserExecutablePath(config: AgentBrowserConfig): string | undefined {
+  return nonEmptyString(config.browser?.executablePath?.trim());
 }
 
-function getBrowserDefaultProfileScope(layers) {
+function getBrowserDefaultProfileScope(layers: ConfigLayer[]): ConfigLayerScope | undefined {
   for (let index = layers.length - 1; index >= 0; index -= 1) {
     const layer = layers[index];
     if (layer?.config.browser?.defaultProfile !== undefined) return layer.scope;
@@ -364,7 +448,7 @@ function getBrowserDefaultProfileScope(layers) {
   return undefined;
 }
 
-function getBrowserExecutablePathScope(layers) {
+function getBrowserExecutablePathScope(layers: ConfigLayer[]): ConfigLayerScope | undefined {
   for (let index = layers.length - 1; index >= 0; index -= 1) {
     const layer = layers[index];
     if (layer?.config.browser?.executablePath !== undefined) return layer.scope;
@@ -372,7 +456,9 @@ function getBrowserExecutablePathScope(layers) {
   return undefined;
 }
 
-function getTrustedBrowserDefaultProfile(layers) {
+function getTrustedBrowserDefaultProfile(
+  layers: ConfigLayer[],
+): { profile: Required<BrowserDefaultProfileConfig>; scope: ConfigLayerScope } | undefined {
   for (let index = layers.length - 1; index >= 0; index -= 1) {
     const layer = layers[index];
     if (!layer) continue;
@@ -382,7 +468,9 @@ function getTrustedBrowserDefaultProfile(layers) {
   return undefined;
 }
 
-function getTrustedBrowserExecutablePath(layers) {
+function getTrustedBrowserExecutablePath(
+  layers: ConfigLayer[],
+): { executablePath: string; scope: ConfigLayerScope } | undefined {
   for (let index = layers.length - 1; index >= 0; index -= 1) {
     const layer = layers[index];
     if (!layer) continue;
@@ -392,7 +480,10 @@ function getTrustedBrowserExecutablePath(layers) {
   return undefined;
 }
 
-function getWebSearchCredentialScope(layers, key) {
+function getWebSearchCredentialScope(
+  layers: ConfigLayer[],
+  key: WebSearchProviderConfigKey,
+): ConfigLayerScope {
   for (let index = layers.length - 1; index >= 0; index -= 1) {
     const layer = layers[index];
     if (layer?.config.webSearch?.[key] !== undefined) return layer.scope;
@@ -400,8 +491,10 @@ function getWebSearchCredentialScope(layers, key) {
   return "global";
 }
 
-export function buildWebSearchCredentialSources(options) {
-  const sources = {};
+export function buildWebSearchCredentialSources(
+  options: WebSearchCredentialSourcesOptions,
+): WebSearchCredentialSources {
+  const sources: WebSearchCredentialSources = {};
   for (const provider of WEB_SEARCH_PROVIDERS) {
     const descriptor = getWebSearchProviderDescriptor(provider);
     const apiKey = options.mergedConfig.webSearch?.[descriptor.configKey];
@@ -424,7 +517,9 @@ export function buildWebSearchCredentialSources(options) {
   return sources;
 }
 
-export function buildAgentBrowserConfigState(options) {
+export function buildAgentBrowserConfigState(
+  options: AgentBrowserConfigStateOptions,
+): AgentBrowserConfigState {
   const webSearchCredentialSources = buildWebSearchCredentialSources(options);
   const trustedBrowserDefaultProfile = getTrustedBrowserDefaultProfile(options.layers);
   const trustedBrowserExecutablePath = getTrustedBrowserExecutablePath(options.layers);
@@ -451,8 +546,13 @@ export function buildAgentBrowserConfigState(options) {
   };
 }
 
-function readConfigLayerSync(path, scope, errors, warnings) {
-  let raw;
+function readConfigLayerSync(
+  path: string,
+  scope: ConfigLayerScope,
+  errors: string[],
+  warnings: string[],
+): ConfigLayer | undefined {
+  let raw: string;
   try {
     raw = readFileSync(path, "utf8");
   } catch (error) {
@@ -466,19 +566,27 @@ function readConfigLayerSync(path, scope, errors, warnings) {
   return parseAgentBrowserConfigLayer(raw, path, scope, errors, warnings);
 }
 
-export function loadAgentBrowserConfigStateSync(options = {}) {
+export function loadAgentBrowserConfigStateSync(
+  options: AgentBrowserConfigLoadOptions = {},
+): AgentBrowserConfigState {
   const env = options.env ?? process.env;
   const paths = getAgentBrowserConfigPaths({ cwd: options.cwd, env });
   const includeProjectConfig = options.includeProjectConfig !== false;
-  const errors = [];
-  const warnings = [];
-  const layerCandidates = [
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const projectCandidates: ConfigLayerCandidate[] = includeProjectConfig
+    ? [{ path: paths.project, scope: "project" }]
+    : [];
+  const overrideCandidates: ConfigLayerCandidate[] = paths.override
+    ? [{ path: paths.override, scope: "override" }]
+    : [];
+  const layerCandidates: ConfigLayerCandidate[] = [
     { path: paths.global, scope: "global" },
-    ...(includeProjectConfig ? [{ path: paths.project, scope: "project" }] : []),
-    ...(paths.override ? [{ path: paths.override, scope: "override" }] : []),
+    ...projectCandidates,
+    ...overrideCandidates,
   ];
-  const layers = [];
-  let mergedConfig = {};
+  const layers: ConfigLayer[] = [];
+  let mergedConfig: AgentBrowserConfig = {};
   for (const candidate of layerCandidates) {
     const layer = readConfigLayerSync(candidate.path, candidate.scope, errors, warnings);
     if (!layer) continue;
@@ -496,10 +604,13 @@ export function loadAgentBrowserConfigStateSync(options = {}) {
   });
 }
 
-export function resolveEnvInterpolations(rawValue, env) {
+export function resolveEnvInterpolations(
+  rawValue: string,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
   let output = "";
   for (let index = 0; index < rawValue.length; index += 1) {
-    const char = rawValue[index];
+    const char = rawValue.charAt(index);
     if (char !== "$") {
       output += char;
       continue;
@@ -522,7 +633,7 @@ export function resolveEnvInterpolations(rawValue, env) {
       name = rawValue.slice(index + 2, end);
       index = end;
     } else {
-      const match = rawValue.slice(index + 1).match(/^([A-Za-z_][A-Za-z0-9_]*)/);
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(rawValue.slice(index + 1));
       if (!match) {
         output += "$";
         continue;
@@ -538,31 +649,49 @@ export function resolveEnvInterpolations(rawValue, env) {
   return output;
 }
 
-export function getWebSearchProviderOrder(state, requestedProvider) {
+export function getWebSearchProviderOrder(
+  state: Pick<AgentBrowserConfigState, "webSearchPreferredProvider">,
+  requestedProvider?: WebSearchProvider | "auto",
+): WebSearchProvider[] {
   if (requestedProvider && requestedProvider !== "auto") return [requestedProvider];
   const preferred = state.webSearchPreferredProvider;
   return [preferred, ...WEB_SEARCH_PROVIDERS.filter((provider) => provider !== preferred)];
 }
 
-export function getWebSearchCredentialSource(state, provider) {
+export function getWebSearchCredentialSource(
+  state: Pick<AgentBrowserConfigState, "webSearchCredentialSources">,
+  provider: WebSearchProvider,
+): CredentialSource | undefined {
   return state.webSearchCredentialSources[provider];
 }
 
-export function hasPotentialCredentialSource(source, env) {
+export function hasPotentialCredentialSource(
+  source: CredentialSource | undefined,
+  env: NodeJS.ProcessEnv,
+): boolean {
   if (!source) return false;
   if (source.kind === "command") return true;
   if (source.kind === "env") return Boolean(resolveEnvInterpolations(source.rawValue, env)?.trim());
   return Boolean(source.rawValue.trim());
 }
 
-export function canRegisterWebSearchTool(state, env = process.env) {
+export function canRegisterWebSearchTool(
+  state: Pick<
+    AgentBrowserConfigState,
+    "errors" | "webSearchCredentialSources" | "webSearchEnabled"
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
   if (!state.webSearchEnabled || state.errors.length > 0) return false;
   return WEB_SEARCH_PROVIDERS.some((provider) =>
     hasPotentialCredentialSource(state.webSearchCredentialSources[provider], env),
   );
 }
 
-export function getCredentialSourceSummary(source, provider) {
+export function getCredentialSourceSummary(
+  source: CredentialSource | undefined,
+  provider?: WebSearchProvider,
+): string {
   if (!source) return "not configured";
   if (source.kind === "command") return `configured via command (${source.scope})`;
   if (source.kind === "env") return `configured via environment interpolation (${source.scope})`;
@@ -572,24 +701,35 @@ export function getCredentialSourceSummary(source, provider) {
   return `configured as plaintext ${source.scope} value [redacted]`;
 }
 
-export function formatBrowserProfileStatus(state) {
+export function formatBrowserProfileStatus(
+  state: Pick<AgentBrowserConfigState, "browserDefaultProfile" | "browserDefaultProfileScope">,
+): string {
   const profile = state.browserDefaultProfile;
   if (!profile) return "not configured";
   const scope = state.browserDefaultProfileScope ?? "unknown";
   return `${profile.name} (policy: ${profile.policy}; ${scope})`;
 }
 
-export function formatBrowserExecutableStatus(state) {
+export function formatBrowserExecutableStatus(
+  state: Pick<AgentBrowserConfigState, "browserExecutablePath" | "browserExecutablePathScope">,
+): string {
   const executablePath = state.browserExecutablePath;
   if (!executablePath) return "not configured";
   const scope = state.browserExecutablePathScope ?? "unknown";
   return `${executablePath} (${scope})`;
 }
 
-export function summarizeConfigFiles(state, exists = existsSync) {
-  return [
+export function summarizeConfigFiles(
+  state: Pick<AgentBrowserConfigState, "paths">,
+  exists: (path: string) => boolean = existsSync,
+): ConfigFileSummary[] {
+  const overrideEntries: Array<[string, string]> = state.paths.override
+    ? [["override", state.paths.override]]
+    : [];
+  const entries: Array<[string, string]> = [
     ["global", state.paths.global],
     ["project", state.paths.project],
-    ...(state.paths.override ? [["override", state.paths.override]] : []),
-  ].map(([scope, path]) => ({ scope, path, exists: exists(path) }));
+    ...overrideEntries,
+  ];
+  return entries.map(([scope, path]) => ({ scope, path, exists: exists(path) }));
 }

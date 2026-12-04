@@ -1,12 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createDeadline, forEachCooperatively, yieldIfOverBudget } from "./cooperative-budget.ts";
-import { KIND_EXTENSIONS, type FileKind } from "./file-kinds.ts";
+import { isKnownFileKind, KIND_EXTENSIONS } from "./file-kinds.ts";
 import { PathKeyedMap } from "./path-keyed-map.ts";
 import { isAtOrAboveHomeDir, normalizeEphemeralMapKey } from "./path-utils.ts";
 import { createDebounceScheduler, type DebounceScheduler } from "./persist-debounce.ts";
 import { getWordIndexMaxFilesDerived } from "./project-scale.ts";
 import { logWordIndex } from "./word-index-logger.ts";
+import { isBoolean, isString, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export interface WordHit {
   file: string;
@@ -212,6 +213,25 @@ export function buildWordIndex(files: WordIndexInputDocuments): WordIndex {
   return index;
 }
 
+async function indexDocumentLines(
+  index: WordIndex,
+  doc: { path: string; content: string },
+  deadline: ReturnType<typeof createDeadline>,
+  shouldContinue: () => boolean,
+): Promise<{ docLength: number; tokenLineCounts: Map<string, number> }> {
+  const lines = doc.content.split(/\r?\n/);
+  const tokenLineCounts = new Map<string, number>();
+  let docLength = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    docLength += indexWordLine(index, doc.path, line, i + 1, tokenLineCounts);
+    if (line.length < WORD_INDEX_LONG_LINE_YIELD_CHARS && !deadline.expired()) continue;
+    await yieldIfOverBudget(deadline);
+    if (!shouldContinue()) throw new Error("word index build superseded");
+  }
+  return { docLength, tokenLineCounts };
+}
+
 export async function buildWordIndexAsync(
   files: WordIndexInputDocuments,
   shouldContinue: () => boolean = () => true,
@@ -220,20 +240,15 @@ export async function buildWordIndexAsync(
   const deadline = createDeadline(WORD_INDEX_BUILD_YIELD_BUDGET_MS);
   for (const doc of files) {
     if (!shouldContinue()) throw new Error("word index build superseded");
-    const lines = doc.content.split(/\r?\n/);
-    const tokenLineCounts = new Map<string, number>();
-    let docLength = 0;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      docLength += indexWordLine(index, doc.path, line, i + 1, tokenLineCounts);
-      if (line.length >= WORD_INDEX_LONG_LINE_YIELD_CHARS || deadline.expired()) {
-        await yieldIfOverBudget(deadline);
-        if (!shouldContinue()) throw new Error("word index build superseded");
-      }
-    }
+    const { docLength, tokenLineCounts } = await indexDocumentLines(
+      index,
+      doc,
+      deadline,
+      shouldContinue,
+    );
     finishWordIndexDocument(index, doc, docLength, tokenLineCounts);
-    if (deadline.expired() && (await yieldIfOverBudget(deadline))) {
-      if (!shouldContinue()) throw new Error("word index build superseded");
+    if (deadline.expired() && (await yieldIfOverBudget(deadline)) && !shouldContinue()) {
+      throw new Error("word index build superseded");
     }
   }
   return index;
@@ -312,6 +327,22 @@ type StagedWordIndexRemoval = {
   docLength: number;
 };
 
+async function hitsWithoutFile(
+  hits: WordHit[],
+  removedKey: string,
+  deadline: ReturnType<typeof createDeadline>,
+  shouldContinue: () => boolean,
+): Promise<WordHit[]> {
+  const next: WordHit[] = [];
+  for (const hit of hits) {
+    if (wordIndexKey(hit.file) !== removedKey) next.push(hit);
+    if (deadline.expired() && (await yieldIfOverBudget(deadline)) && !shouldContinue()) {
+      throw new Error("word index refresh superseded");
+    }
+  }
+  return next;
+}
+
 async function stageWordIndexDocumentRemoval(
   index: WordIndex,
   filePath: string,
@@ -327,13 +358,7 @@ async function stageWordIndexDocumentRemoval(
     if (!shouldContinue()) throw new Error("word index refresh superseded");
     const arr = index.postings.get(token);
     if (!arr) continue;
-    const next: WordHit[] = [];
-    for (const hit of arr) {
-      if (wordIndexKey(hit.file) !== removedKey) next.push(hit);
-      if (deadline.expired() && (await yieldIfOverBudget(deadline))) {
-        if (!shouldContinue()) throw new Error("word index refresh superseded");
-      }
-    }
+    const next = await hitsWithoutFile(arr, removedKey, deadline, shouldContinue);
     postings.set(token, next.length > 0 ? next : undefined);
   }
   return { postings, docLength: index.docLengths.get(filePath) ?? 0 };
@@ -520,6 +545,171 @@ const WORD_INDEX_DENSE_REFRESH_MIN_DOCUMENTS = 32;
 const WORD_INDEX_FILE_READ_TOKEN_COST = 300;
 const WORD_INDEX_POSTING_SCAN_TOKEN_COST = 0.2;
 
+interface WordIndexFileStat {
+  path: string;
+  mtimeMs: number;
+  size: number;
+}
+
+function statWorkerCount(options: WordIndexRefreshOptions): number {
+  const requestedConcurrency = options.statConcurrency ?? WORD_INDEX_STAT_CONCURRENCY;
+  return Number.isFinite(requestedConcurrency) && requestedConcurrency > 0
+    ? Math.max(1, Math.floor(requestedConcurrency))
+    : WORD_INDEX_STAT_CONCURRENCY;
+}
+
+async function statWalkedFiles(
+  walked: string[],
+  options: WordIndexRefreshOptions,
+  shouldContinue: () => boolean,
+): Promise<Map<string, WordIndexFileStat>> {
+  const statFile = options.statFile ?? ((file: string) => fs.promises.stat(file));
+  const statResults = Array<WordIndexFileStat | undefined>(walked.length);
+  let cursor = 0;
+  let superseded = false;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (!shouldContinue()) {
+        superseded = true;
+        return;
+      }
+      const slot = cursor++;
+      if (slot >= walked.length) return;
+      const file = walked[slot];
+      try {
+        const stat = await statFile(file);
+        if (stat.size <= WORD_INDEX_MAX_BYTES) {
+          statResults[slot] = { path: file, mtimeMs: stat.mtimeMs, size: stat.size };
+        }
+      } catch {}
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(statWorkerCount(options), walked.length) }, () => worker()),
+  );
+  if (superseded || !shouldContinue()) {
+    throw new Error("word index refresh superseded");
+  }
+  const current = new Map<string, WordIndexFileStat>();
+  for (const result of statResults) {
+    if (result) current.set(wordIndexKey(result.path), result);
+  }
+  return current;
+}
+
+function fileSetChurn(oldSet: Set<string>, current: Map<string, WordIndexFileStat>): number {
+  let changedSet = 0;
+  for (const key of oldSet) if (!current.has(key)) changedSet++;
+  for (const key of current.keys()) if (!oldSet.has(key)) changedSet++;
+  return changedSet / Math.max(oldSet.size, current.size, 1);
+}
+
+function isStaleDocument(index: WordIndex, stat: WordIndexFileStat): boolean {
+  return (
+    index.fileMtimes.get(stat.path) !== stat.mtimeMs ||
+    (index.fileSizes?.get(stat.path) ?? -1) !== stat.size
+  );
+}
+
+function expectedPostingLength(index: WordIndex): number {
+  let postingEntries = 0;
+  let weightedPostingEntries = 0;
+  for (const hits of index.postings.values()) {
+    postingEntries += hits.length;
+    weightedPostingEntries += hits.length * hits.length;
+  }
+  return postingEntries > 0 ? weightedPostingEntries / postingEntries : 0;
+}
+
+function expectedDocumentTokens(index: WordIndex): number {
+  let distinctTokenEntries = 0;
+  for (const tokenLineCounts of index.forward?.values() ?? []) {
+    distinctTokenEntries += tokenLineCounts.size;
+  }
+  return index.docCount > 0 ? distinctTokenEntries / index.docCount : 0;
+}
+
+function needsRebuildForStaleDocuments(
+  index: WordIndex,
+  current: Map<string, WordIndexFileStat>,
+): boolean {
+  let staleDocuments = 0;
+  for (const stat of current.values()) {
+    if (isStaleDocument(index, stat)) staleDocuments += 1;
+  }
+  const estimatedIncrementalWork =
+    staleDocuments *
+    (expectedDocumentTokens(index) *
+      expectedPostingLength(index) *
+      WORD_INDEX_POSTING_SCAN_TOKEN_COST +
+      WORD_INDEX_FILE_READ_TOKEN_COST);
+  const estimatedFullRebuildWork =
+    index.totalTokens + current.size * WORD_INDEX_FILE_READ_TOKEN_COST;
+  const denseChurn =
+    staleDocuments >= WORD_INDEX_DENSE_REFRESH_MIN_DOCUMENTS &&
+    staleDocuments / Math.max(current.size, 1) > WORD_INDEX_INCREMENTAL_CHURN_THRESHOLD;
+  return denseChurn || estimatedIncrementalWork > estimatedFullRebuildWork;
+}
+
+async function dropMissingDocuments(
+  index: WordIndex,
+  oldSet: Set<string>,
+  current: Map<string, WordIndexFileStat>,
+  shouldContinue: () => boolean,
+): Promise<number> {
+  let dropped = 0;
+  for (const key of oldSet) {
+    if (current.has(key)) continue;
+    if (!(await removeWordIndexDocumentAsync(index, key, shouldContinue))) {
+      throw new Error(`failed to drop word-index document: ${key}`);
+    }
+    dropped++;
+  }
+  return dropped;
+}
+
+async function refreshStaleDocument(
+  index: WordIndex,
+  stat: WordIndexFileStat,
+  shouldContinue: () => boolean,
+): Promise<boolean> {
+  let content: string;
+  try {
+    content = fs.readFileSync(stat.path, "utf-8");
+  } catch {
+    return false;
+  }
+  if (!(await updateWordIndexDocumentAsync(index, { path: stat.path, content }, shouldContinue))) {
+    throw new Error(`failed to refresh word-index document: ${stat.path}`);
+  }
+  index.fileMtimes.set(stat.path, stat.mtimeMs);
+  index.fileSizes?.set(stat.path, stat.size);
+  return true;
+}
+
+async function refreshStaleDocuments(
+  index: WordIndex,
+  current: Map<string, WordIndexFileStat>,
+  deadline: ReturnType<typeof createDeadline>,
+  shouldContinue: () => boolean,
+): Promise<{ refreshed: number; skipped: number }> {
+  let refreshed = 0;
+  let skipped = 0;
+  for (const stat of current.values()) {
+    if (isStaleDocument(index, stat)) {
+      if (!(await refreshStaleDocument(index, stat, shouldContinue))) {
+        skipped++;
+        continue;
+      }
+      refreshed++;
+    }
+    if (deadline.expired() && (await yieldIfOverBudget(deadline)) && !shouldContinue()) {
+      throw new Error("word index refresh superseded");
+    }
+  }
+  return { refreshed, skipped };
+}
+
 export async function refreshWordIndexIncrementally(
   index: WordIndex,
   root: string,
@@ -543,141 +733,31 @@ export async function refreshWordIndexIncrementally(
   const sourceWalkMs = Date.now() - sourceWalkStartMs;
   if (!shouldContinue()) throw new Error("word index refresh superseded");
 
-  const current = new Map<string, { path: string; mtimeMs: number; size: number }>();
   const statWalkStartMs = Date.now();
-  const statFile = options.statFile ?? ((file: string) => fs.promises.stat(file));
-  const requestedConcurrency = options.statConcurrency ?? WORD_INDEX_STAT_CONCURRENCY;
-  const statConcurrency =
-    Number.isFinite(requestedConcurrency) && requestedConcurrency > 0
-      ? Math.max(1, Math.floor(requestedConcurrency))
-      : WORD_INDEX_STAT_CONCURRENCY;
-
-  const statResults = Array<{ path: string; mtimeMs: number; size: number } | undefined>(
-    walked.length,
-  );
-  let cursor = 0;
-  let superseded = false;
-  const worker = async (): Promise<void> => {
-    while (true) {
-      if (!shouldContinue()) {
-        superseded = true;
-        return;
-      }
-      const slot = cursor++;
-      if (slot >= walked.length) return;
-      const file = walked[slot];
-      try {
-        const stat = await statFile(file);
-        if (stat.size <= WORD_INDEX_MAX_BYTES) {
-          statResults[slot] = {
-            path: file,
-            mtimeMs: stat.mtimeMs,
-            size: stat.size,
-          };
-        }
-      } catch {}
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(statConcurrency, walked.length) }, () => worker()),
-  );
-  if (superseded || !shouldContinue()) {
-    throw new Error("word index refresh superseded");
-  }
+  const current = await statWalkedFiles(walked, options, shouldContinue);
   const statWalkMs = Date.now() - statWalkStartMs;
-  for (const result of statResults) {
-    if (result) current.set(wordIndexKey(result.path), result);
-  }
   const timings = { sourceWalkMs, statWalkMs, refreshReadsMs: 0 };
   const preflightFiles = Object.assign([...current.values()], {
     truncated: walked.length === maxFiles,
   });
 
   const oldSet = new Set([...index.docLengths.keys()].map(wordIndexKey));
-  let changedSet = 0;
-  for (const key of oldSet) if (!current.has(key)) changedSet++;
-  for (const key of current.keys()) if (!oldSet.has(key)) changedSet++;
-  const denominator = Math.max(oldSet.size, current.size, 1);
-  if (changedSet / denominator > WORD_INDEX_INCREMENTAL_CHURN_THRESHOLD) {
-    return {
-      mode: "full-required",
-      reason: "file-set-churn",
-      preflightFiles,
-      timings,
-    };
+  if (fileSetChurn(oldSet, current) > WORD_INDEX_INCREMENTAL_CHURN_THRESHOLD) {
+    return { mode: "full-required", reason: "file-set-churn", preflightFiles, timings };
   }
-
-  let staleDocuments = 0;
-  for (const { path: file, mtimeMs, size } of current.values()) {
-    if (index.fileMtimes.get(file) !== mtimeMs || (index.fileSizes.get(file) ?? -1) !== size) {
-      staleDocuments += 1;
-    }
-  }
-  let postingEntries = 0;
-  let weightedPostingEntries = 0;
-  for (const hits of index.postings.values()) {
-    postingEntries += hits.length;
-    weightedPostingEntries += hits.length * hits.length;
-  }
-  const expectedPostingLength = postingEntries > 0 ? weightedPostingEntries / postingEntries : 0;
-  let distinctTokenEntries = 0;
-  for (const tokenLineCounts of index.forward.values()) {
-    distinctTokenEntries += tokenLineCounts.size;
-  }
-  const expectedDocumentTokens = index.docCount > 0 ? distinctTokenEntries / index.docCount : 0;
-  const estimatedIncrementalWork =
-    staleDocuments *
-    (expectedDocumentTokens * expectedPostingLength * WORD_INDEX_POSTING_SCAN_TOKEN_COST +
-      WORD_INDEX_FILE_READ_TOKEN_COST);
-  const estimatedFullRebuildWork =
-    index.totalTokens + current.size * WORD_INDEX_FILE_READ_TOKEN_COST;
-  if (
-    (staleDocuments >= WORD_INDEX_DENSE_REFRESH_MIN_DOCUMENTS &&
-      staleDocuments / Math.max(current.size, 1) > WORD_INDEX_INCREMENTAL_CHURN_THRESHOLD) ||
-    estimatedIncrementalWork > estimatedFullRebuildWork
-  ) {
-    return {
-      mode: "full-required",
-      reason: "stale-document-churn",
-      preflightFiles,
-      timings,
-    };
+  if (needsRebuildForStaleDocuments(index, current)) {
+    return { mode: "full-required", reason: "stale-document-churn", preflightFiles, timings };
   }
 
   const deadline = createDeadline(WORD_INDEX_BUILD_YIELD_BUDGET_MS);
-  let dropped = 0;
-  for (const key of oldSet) {
-    if (!current.has(key)) {
-      if (!(await removeWordIndexDocumentAsync(index, key, shouldContinue))) {
-        throw new Error(`failed to drop word-index document: ${key}`);
-      }
-      dropped++;
-    }
-  }
-
-  let refreshed = 0;
-  let skipped = 0;
+  const dropped = await dropMissingDocuments(index, oldSet, current, shouldContinue);
   const refreshReadsStartMs = Date.now();
-  for (const { path: file, mtimeMs, size } of current.values()) {
-    if (index.fileMtimes.get(file) !== mtimeMs || (index.fileSizes.get(file) ?? -1) !== size) {
-      let content: string;
-      try {
-        content = fs.readFileSync(file, "utf-8");
-      } catch {
-        skipped++;
-        continue;
-      }
-      if (!(await updateWordIndexDocumentAsync(index, { path: file, content }, shouldContinue))) {
-        throw new Error(`failed to refresh word-index document: ${file}`);
-      }
-      index.fileMtimes.set(file, mtimeMs);
-      index.fileSizes.set(file, size);
-      refreshed++;
-    }
-    if (deadline.expired() && (await yieldIfOverBudget(deadline))) {
-      if (!shouldContinue()) throw new Error("word index refresh superseded");
-    }
-  }
+  const { refreshed, skipped } = await refreshStaleDocuments(
+    index,
+    current,
+    deadline,
+    shouldContinue,
+  );
   timings.refreshReadsMs = Date.now() - refreshReadsStartMs;
   index.truncated = walked.length === maxFiles;
   return {
@@ -718,12 +798,22 @@ export class WordIndexQueryError extends Error {
 
 const WORD_INDEX_FILTER_TOKEN_RE = /^(-)?([A-Za-z][A-Za-z0-9_-]*):(.+)$/;
 
+function isWordIndexQueryFilterKey(key: string): key is WordIndexQueryFilterKey {
+  return WORD_INDEX_QUERY_FILTER_KEYS.some((filterKey) => filterKey === key);
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
 export function parseWordIndexQuery(query: string): ParsedWordIndexQuery {
   const filters: WordIndexQueryFilter[] = [];
   const termParts: string[] = [];
   for (const raw of query.split(/\s+/)) {
     if (!raw) continue;
-    const match = raw.match(WORD_INDEX_FILTER_TOKEN_RE);
+    const match = WORD_INDEX_FILTER_TOKEN_RE.exec(raw);
     if (!match) {
       termParts.push(raw);
       continue;
@@ -735,14 +825,12 @@ export function parseWordIndexQuery(query: string): ParsedWordIndexQuery {
       continue;
     }
 
-    // SAFETY: The adjacent membership check or owner-key enumeration establishes this closed key union.
-    if (!(WORD_INDEX_QUERY_FILTER_KEYS as readonly string[]).includes(key)) {
+    if (!isWordIndexQueryFilterKey(key)) {
       termParts.push(raw);
       continue;
     }
     filters.push({
-      // SAFETY: The adjacent discriminator, schema check, or typed producer establishes this representation before the asserted value is consumed.
-      key: key as WordIndexQueryFilterKey,
+      key,
       value,
       negated: negation === "-",
     });
@@ -751,18 +839,14 @@ export function parseWordIndexQuery(query: string): ParsedWordIndexQuery {
 }
 
 function resolveLangExtensions(value: string): readonly string[] {
-  // SAFETY: The adjacent membership check or owner-key enumeration establishes this closed key union.
-  const kind = value.toLowerCase() as FileKind;
-  const extensions = KIND_EXTENSIONS[kind];
-  if (!extensions) {
-    const known = Object.keys(KIND_EXTENSIONS)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-      .join(", ");
+  const kind = value.toLowerCase();
+  if (!isKnownFileKind(kind)) {
+    const known = Object.keys(KIND_EXTENSIONS).sort(compareCodeUnits).join(", ");
     throw new WordIndexQueryError(
       `Unknown lang: "${value}" in word-index query — supported languages: ${known}.`,
     );
   }
-  return extensions;
+  return KIND_EXTENSIONS[kind];
 }
 
 function normalizeExtFilterValue(value: string): string {
@@ -837,82 +921,95 @@ function combineFileFilters(
   return (file: string) => a(file) && b(file);
 }
 
+interface FileScore {
+  score: number;
+  hits: number;
+  lines: Set<number>;
+}
+
+interface Bm25Context {
+  readonly index: WordIndex;
+  readonly docCount: number;
+  readonly avgDocLength: number;
+  readonly filter: ReturnType<typeof combineFileFilters>;
+}
+
+function postingLinesByFile(posting: readonly WordHit[]): Map<string, number[]> {
+  const linesByFile = new Map<string, number[]>();
+  for (const hit of posting) {
+    const arr = linesByFile.get(hit.file);
+    if (arr) arr.push(hit.line);
+    else linesByFile.set(hit.file, [hit.line]);
+  }
+  return linesByFile;
+}
+
+function addTokenScores(
+  context: Bm25Context,
+  posting: readonly WordHit[],
+  scores: Map<string, FileScore>,
+): void {
+  const { index, docCount, avgDocLength, filter } = context;
+  const linesByFile = postingLinesByFile(posting);
+  const docFrequency = linesByFile.size;
+  const idf = Math.log(1 + (docCount - docFrequency + 0.5) / (docFrequency + 0.5));
+  for (const [file, lines] of linesByFile) {
+    if (filter && !filter(file)) continue;
+    const termFrequency = lines.length;
+    const docLength = index.docLengths.get(file) ?? avgDocLength;
+    const denominator =
+      termFrequency + BM25_K1 * (1 - BM25_B + BM25_B * (docLength / avgDocLength));
+    const termScore = idf * ((termFrequency * (BM25_K1 + 1)) / denominator);
+    const entry = scores.get(file) ?? { score: 0, hits: 0, lines: new Set<number>() };
+    entry.score += termScore;
+    entry.hits += termFrequency;
+    for (const line of lines) entry.lines.add(line);
+    scores.set(file, entry);
+  }
+}
+
+function adjustedFileScore(file: string, score: number, options: RankOptions): number {
+  const { demoteTestVendor = true, demoteDocs = true, centrality } = options;
+  let adjusted = score;
+  if (demoteTestVendor && isTestOrVendor(file)) adjusted *= TEST_VENDOR_PENALTY;
+  if (demoteDocs && isDocFile(file)) adjusted *= DOC_FILE_PENALTY;
+  const connections = centrality?.get(file);
+  if (connections && connections > 0) {
+    adjusted *= 1 + Math.log(1 + connections) / 4;
+  }
+  return adjusted;
+}
+
 export function searchWordIndex(
   index: WordIndex,
   query: string,
   options: RankOptions = {},
 ): RankedFile[] {
-  const {
-    demoteTestVendor = true,
-    demoteDocs = true,
-    centrality,
-    limit = 20,
-    fileFilter,
-  } = options;
-
+  const { limit = 20, fileFilter } = options;
   const parsedQuery = parseWordIndexQuery(query);
   const queryFilter = buildWordIndexQueryFilter(parsedQuery.filters);
-  const combinedFilter = combineFileFilters(fileFilter, queryFilter);
-
   const queryTokens = [...new Set(tokenizeLine(parsedQuery.terms))];
   if (queryTokens.length === 0) return [];
 
   const docCount = index.docCount || 1;
-  const avgDocLength = index.totalTokens / docCount || 1;
-
-  const scores = new Map<string, { score: number; hits: number; lines: Set<number> }>();
-
+  const context: Bm25Context = {
+    index,
+    docCount,
+    avgDocLength: index.totalTokens / docCount || 1,
+    filter: combineFileFilters(fileFilter, queryFilter),
+  };
+  const scores = new Map<string, FileScore>();
   for (const token of queryTokens) {
     const posting = index.postings.get(token);
-    if (!posting) continue;
-
-    const linesByFile = new Map<string, number[]>();
-    for (const hit of posting) {
-      const arr = linesByFile.get(hit.file);
-      if (arr) arr.push(hit.line);
-      else linesByFile.set(hit.file, [hit.line]);
-    }
-
-    const docFrequency = linesByFile.size;
-    const idf = Math.log(1 + (docCount - docFrequency + 0.5) / (docFrequency + 0.5));
-
-    for (const [file, lines] of linesByFile) {
-      if (combinedFilter && !combinedFilter(file)) continue;
-      const termFrequency = lines.length;
-      const docLength = index.docLengths.get(file) ?? avgDocLength;
-      const denominator =
-        termFrequency + BM25_K1 * (1 - BM25_B + BM25_B * (docLength / avgDocLength));
-      const termScore = idf * ((termFrequency * (BM25_K1 + 1)) / denominator);
-
-      const entry = scores.get(file) ?? {
-        score: 0,
-        hits: 0,
-        lines: new Set<number>(),
-      };
-      entry.score += termScore;
-      entry.hits += termFrequency;
-      for (const line of lines) entry.lines.add(line);
-      scores.set(file, entry);
-    }
+    if (posting) addTokenScores(context, posting, scores);
   }
 
-  const results: RankedFile[] = [];
-  for (const [file, entry] of scores) {
-    let score = entry.score;
-    if (demoteTestVendor && isTestOrVendor(file)) score *= TEST_VENDOR_PENALTY;
-    if (demoteDocs && isDocFile(file)) score *= DOC_FILE_PENALTY;
-    const connections = centrality?.get(file);
-    if (connections && connections > 0) {
-      score *= 1 + Math.log(1 + connections) / 4;
-    }
-    results.push({
-      file,
-      score,
-      hits: entry.hits,
-      lines: [...entry.lines].sort((a, b) => a - b),
-    });
-  }
-
+  const results: RankedFile[] = [...scores].map(([file, entry]) => ({
+    file,
+    score: adjustedFileScore(file, entry.score, options),
+    hits: entry.hits,
+    lines: [...entry.lines].sort((a, b) => a - b),
+  }));
   results.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file));
   return results.slice(0, Math.max(0, limit));
 }
@@ -982,28 +1079,43 @@ export function serializeWordIndex(index: WordIndex): SerializedWordIndex {
   };
 }
 
-export function deserializeWordIndex(
-  data: SerializedWordIndex | null | undefined,
-): WordIndex | null {
-  if (
-    !data ||
-    data.version !== WORD_INDEX_FORMAT_VERSION ||
-    !Array.isArray(data.files) ||
-    !Array.isArray(data.postings) ||
-    !Array.isArray(data.docLengths) ||
-    !Array.isArray(data.fileMtimes) ||
-    data.docLengths.length !== data.files.length ||
-    data.fileMtimes.length !== data.files.length ||
-    !Number.isFinite(data.totalTokens) ||
-    (data.indexedFileCount !== undefined && !Number.isFinite(data.indexedFileCount)) ||
-    (data.truncated !== undefined && data.truncated !== Boolean(data.truncated)) ||
-    (data.fileSizes !== undefined &&
-      (!Array.isArray(data.fileSizes) || data.fileSizes.length !== data.files.length)) ||
-    (data.forward !== undefined && !Array.isArray(data.forward))
-  ) {
-    return null;
-  }
+function isArrayOfLength(value: LspBoundaryValue, length: number): boolean {
+  return Array.isArray(value) && value.length === length;
+}
 
+function hasAlignedWordIndexTables(data: SerializedWordIndex): boolean {
+  if (!Array.isArray(data.files) || !Array.isArray(data.postings)) return false;
+  const fileCount = data.files.length;
+  return (
+    isArrayOfLength(data.docLengths, fileCount) &&
+    isArrayOfLength(data.fileMtimes, fileCount) &&
+    Number.isFinite(data.totalTokens)
+  );
+}
+
+function hasValidOptionalWordIndexFields(data: SerializedWordIndex): boolean {
+  return (
+    (data.indexedFileCount === undefined || Number.isFinite(data.indexedFileCount)) &&
+    (data.truncated === undefined || isBoolean(data.truncated)) &&
+    (data.fileSizes === undefined || isArrayOfLength(data.fileSizes, data.files.length)) &&
+    (data.forward === undefined || Array.isArray(data.forward))
+  );
+}
+
+function hasValidWordIndexHeader(
+  data: SerializedWordIndex | null | undefined,
+): data is SerializedWordIndex {
+  if (!data || data.version !== WORD_INDEX_FORMAT_VERSION) return false;
+  return hasAlignedWordIndexTables(data) && hasValidOptionalWordIndexFields(data);
+}
+
+interface WordIndexFileTables {
+  docLengths: PathKeyedMap<number>;
+  fileMtimes: PathKeyedMap<number>;
+  fileSizes: PathKeyedMap<number>;
+}
+
+function readWordIndexFileTables(data: SerializedWordIndex): WordIndexFileTables | null {
   const docLengths = new PathKeyedMap<number>(wordIndexKey);
   const fileMtimes = new PathKeyedMap<number>(wordIndexKey);
   const fileSizes = new PathKeyedMap<number>(wordIndexKey);
@@ -1011,68 +1123,101 @@ export function deserializeWordIndex(
     const file = data.files[i];
     const docLength = data.docLengths[i];
     const fileMtime = data.fileMtimes[i];
-    if (file !== String(file) || !Number.isFinite(docLength) || !Number.isFinite(fileMtime)) {
+    if (!isString(file) || !Number.isFinite(docLength) || !Number.isFinite(fileMtime)) {
       return null;
     }
     docLengths.set(file, docLength);
     fileMtimes.set(file, fileMtime);
   }
-  if (Array.isArray(data.fileSizes)) {
+  const sizes = data.fileSizes;
+  if (Array.isArray(sizes)) {
     for (let i = 0; i < data.files.length; i += 1) {
-      const fileSize = data.fileSizes[i];
-      if (!Number.isFinite(fileSize)) return null;
-      fileSizes.set(data.files[i], fileSize);
+      if (!Number.isFinite(sizes[i])) return null;
+      fileSizes.set(data.files[i], sizes[i]);
     }
   }
+  return { docLengths, fileMtimes, fileSizes };
+}
 
+function readPostingHits(files: readonly string[], flat: readonly number[]): WordHit[] | null {
+  const hits: WordHit[] = [];
+  for (let i = 0; i < flat.length; i += 2) {
+    const fileIndex = flat[i];
+    const line = flat[i + 1];
+    if (!Number.isInteger(fileIndex) || !Number.isFinite(line)) return null;
+    const file = files[fileIndex];
+    if (file === undefined) return null;
+    hits.push({ file, line });
+  }
+  return hits;
+}
+
+function readWordIndexPostings(data: SerializedWordIndex): Map<string, WordHit[]> | null {
   const postings = new Map<string, WordHit[]>();
   for (const entry of data.postings) {
     if (!Array.isArray(entry) || entry.length !== 2) return null;
     const [token, flat] = entry;
-    if (token !== String(token) || !Array.isArray(flat) || flat.length % 2 !== 0) return null;
-    const hits: WordHit[] = [];
-    for (let i = 0; i < flat.length; i += 2) {
-      const fileIndex = flat[i];
-      const line = flat[i + 1];
-      if (!Number.isInteger(fileIndex) || !Number.isFinite(line)) return null;
-      const file = data.files[fileIndex];
-      if (file === undefined) return null;
-      hits.push({ file, line });
-    }
+    if (!isString(token) || !Array.isArray(flat) || flat.length % 2 !== 0) return null;
+    const hits = readPostingHits(data.files, flat);
+    if (!hits) return null;
     if (hits.length > 0) postings.set(token, hits);
   }
+  return postings;
+}
 
-  let forward: PathKeyedMap<Map<string, number>> | undefined;
-  if (Array.isArray(data.forward)) {
-    forward = new PathKeyedMap<Map<string, number>>(wordIndexKey);
-    for (const entry of data.forward) {
-      if (!Array.isArray(entry) || entry.length !== 2) return null;
-      const [fileIdx, tokenCounts] = entry;
-      if (!Number.isInteger(fileIdx)) return null;
-      const file = data.files[fileIdx];
-
-      if (file === undefined || !Array.isArray(tokenCounts)) return null;
-      const perToken = new Map<string, number>();
-      for (const pair of tokenCounts) {
-        if (!Array.isArray(pair) || pair.length !== 2) return null;
-        const [token, count] = pair;
-        if (token !== String(token) || !Number.isFinite(count)) return null;
-        perToken.set(token, count);
-      }
-      forward.set(file, perToken);
-    }
+function readTokenCounts(
+  tokenCounts: readonly (readonly [string, number])[],
+): Map<string, number> | null {
+  const perToken = new Map<string, number>();
+  for (const pair of tokenCounts) {
+    if (!Array.isArray(pair) || pair.length !== 2) return null;
+    const [token, count] = pair;
+    if (!isString(token) || !Number.isFinite(count)) return null;
+    perToken.set(token, count);
   }
+  return perToken;
+}
 
+type ForwardIndexRead =
+  | { kind: "absent" }
+  | { kind: "invalid" }
+  | { kind: "present"; forward: PathKeyedMap<Map<string, number>> };
+
+function readWordIndexForward(data: SerializedWordIndex): ForwardIndexRead {
+  if (!Array.isArray(data.forward)) return { kind: "absent" };
+  const forward = new PathKeyedMap<Map<string, number>>(wordIndexKey);
+  for (const entry of data.forward) {
+    if (!Array.isArray(entry) || entry.length !== 2) return { kind: "invalid" };
+    const [fileIdx, tokenCounts] = entry;
+    if (!Number.isInteger(fileIdx)) return { kind: "invalid" };
+    const file = data.files[fileIdx];
+    if (file === undefined || !Array.isArray(tokenCounts)) return { kind: "invalid" };
+    const perToken = readTokenCounts(tokenCounts);
+    if (!perToken) return { kind: "invalid" };
+    forward.set(file, perToken);
+  }
+  return { kind: "present", forward };
+}
+
+export function deserializeWordIndex(
+  data: SerializedWordIndex | null | undefined,
+): WordIndex | null {
+  if (!hasValidWordIndexHeader(data)) return null;
+  const tables = readWordIndexFileTables(data);
+  if (!tables) return null;
+  const postings = readWordIndexPostings(data);
+  if (!postings) return null;
+  const forward = readWordIndexForward(data);
+  if (forward.kind === "invalid") return null;
   return {
     postings,
-    docLengths,
-
+    docLengths: tables.docLengths,
     totalTokens: data.totalTokens,
     docCount: data.files.length,
     truncated: data.truncated === true,
-    forward,
-    fileMtimes,
-    fileSizes,
+    forward: forward.kind === "present" ? forward.forward : undefined,
+    fileMtimes: tables.fileMtimes,
+    fileSizes: tables.fileSizes,
   };
 }
 
@@ -1222,7 +1367,7 @@ async function writeWordIndexSnapshot(
       tokens: index.postings.size,
     });
   } catch (err) {
-    dbg?.(`word-index persist: failed: ${err}`);
+    dbg?.(`word-index persist: failed: ${String(err)}`);
     logWordIndex({
       phase: "persist_failed",
       cwd: path.resolve(cwd),

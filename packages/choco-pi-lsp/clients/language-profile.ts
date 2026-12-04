@@ -5,6 +5,9 @@ import {
   detectFileKind,
   DOTNET_CSHARP_ROOT_MARKERS,
   DOTNET_FSHARP_ROOT_MARKERS,
+  FILE_KINDS,
+  fileKindFlags,
+  isKnownFileKind,
   KIND_EXTENSIONS,
   TERRAGRUNT_FILENAMES,
   type FileKind,
@@ -17,12 +20,7 @@ import { readDirEntriesSafe, shouldRecurseIntoDir } from "./source-walker.ts";
 import { findNearestDirWithAnyBasename } from "./workspace-topology.ts";
 import { BoundedLruCache } from "./bounded-cache.ts";
 
-function isRegisteredFileKind(value: string): value is FileKind {
-  return Object.hasOwn(KIND_EXTENSIONS, value);
-}
-
-export const SUPPORTED_FILE_KINDS: readonly FileKind[] =
-  Object.keys(KIND_EXTENSIONS).filter(isRegisteredFileKind);
+export const SUPPORTED_FILE_KINDS: readonly FileKind[] = FILE_KINDS;
 
 interface ProjectMarkersByKindValues extends Partial<Record<FileKind, readonly string[]>> {
   [kind: string]: readonly string[] | undefined;
@@ -131,23 +129,16 @@ function computeProjectLanguageProfile(
   projectRoot: string,
   sourceFiles?: string[],
 ): ProjectLanguageProfile {
-  // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-  const present = Object.fromEntries(SUPPORTED_FILE_KINDS.map((kind) => [kind, false])) as Record<
-    FileKind,
-    boolean
-  >;
+  const present = fileKindFlags(() => false);
   const counts: Partial<Record<FileKind, number>> = {};
   const configured: Partial<Record<FileKind, boolean>> = {};
 
   for (const [kind, markers] of Object.entries(PROJECT_MARKERS_BY_KIND)) {
-    if (!markers) continue;
+    if (!markers || !isKnownFileKind(kind)) continue;
     for (const marker of markers) {
       if (hasProjectMarker(projectRoot, marker)) {
-        // SAFETY: The adjacent membership check or owner-key enumeration establishes this closed key union.
-        present[kind as FileKind] = true;
-
-        // SAFETY: The adjacent membership check or owner-key enumeration establishes this closed key union.
-        configured[kind as FileKind] = true;
+        present[kind] = true;
+        configured[kind] = true;
         break;
       }
     }
@@ -180,7 +171,7 @@ function computeProjectLanguageProfile(
 }
 
 export function hasLanguage(profile: ProjectLanguageProfile, kind: FileKind): boolean {
-  return !!profile.present[kind];
+  return profile.present[kind] ?? false;
 }
 
 export function hasAnyLanguage(
@@ -197,8 +188,7 @@ export function isLanguageConfigured(profile: ProjectLanguageProfile, kind: File
 export function getDefaultStartupTools(profile: ProjectLanguageProfile): string[] {
   const tools = new Set<string>();
 
-  // SAFETY: The source key list is checked against the named owner type, so the constructed keys and values exhaust that representation.
-  for (const kind of Object.keys(LANGUAGE_POLICY) as FileKind[]) {
+  for (const kind of Object.keys(LANGUAGE_POLICY).filter(isKnownFileKind)) {
     if (!profile.present[kind]) continue;
     const defaults = LANGUAGE_POLICY[kind].startup?.defaults ?? [];
     for (const tool of defaults) {
@@ -249,6 +239,57 @@ const MAX_WARMUP_SOURCE_FILES = 2000;
 
 const MATCHED_FILES_CEILING_FACTOR = 10;
 
+interface WarmupCollection {
+  readonly maxFiles: number;
+  readonly codeOut: string[];
+  readonly nonCodeOut: string[];
+  readonly stack: string[];
+  readonly ignoreMatcher: ReturnType<typeof getProjectIgnoreMatcher>;
+  matchedSeen: number;
+}
+
+type WarmupDirEntry = ReturnType<typeof readDirEntriesSafe>[number];
+
+type WarmupVisit = "skipped" | "visited" | "full";
+
+function isWarmupCollectionFull(collection: WarmupCollection): boolean {
+  return (
+    collection.codeOut.length >= collection.maxFiles ||
+    collection.matchedSeen >= MATCHED_FILES_CEILING_FACTOR * collection.maxFiles
+  );
+}
+
+function visitWarmupFile(
+  collection: WarmupCollection,
+  fullPath: string,
+  name: string,
+): WarmupVisit {
+  if (collection.ignoreMatcher.isIgnored(fullPath, false)) return "skipped";
+  const ext = path.extname(name).toLowerCase();
+  if (!WARMUP_SOURCE_EXTS.has(ext)) return "skipped";
+  collection.matchedSeen += 1;
+  const bucket = WARMUP_CODE_EXTS.has(ext) ? collection.codeOut : collection.nonCodeOut;
+  if (bucket.length < collection.maxFiles) bucket.push(fullPath);
+  return isWarmupCollectionFull(collection) ? "full" : "visited";
+}
+
+function visitWarmupEntry(
+  collection: WarmupCollection,
+  current: string,
+  entry: WarmupDirEntry,
+): WarmupVisit {
+  const fullPath = path.join(current, entry.name);
+  if (entry.isDirectory()) {
+    const { ignoreMatcher } = collection;
+    if (!shouldRecurseIntoDir(entry, fullPath, { ignoreMatcher, followSymlinks: true })) {
+      return "skipped";
+    }
+    collection.stack.push(fullPath);
+    return "visited";
+  }
+  return entry.isFile() ? visitWarmupFile(collection, fullPath, entry.name) : "visited";
+}
+
 export async function collectSourceFilesForWarmup(
   rootDir: string,
   maxFiles = MAX_WARMUP_SOURCE_FILES,
@@ -257,42 +298,28 @@ export async function collectSourceFilesForWarmup(
   const root = path.resolve(rootDir);
   const ignoreMatcher = getProjectIgnoreMatcher(root);
   await ignoreMatcher.ensureTrackedIndex();
-  const stack = [root];
-  const codeOut: string[] = [];
-  const nonCodeOut: string[] = [];
-  let matchedSeen = 0;
+  const collection: WarmupCollection = {
+    maxFiles,
+    codeOut: [],
+    nonCodeOut: [],
+    stack: [root],
+    ignoreMatcher,
+    matchedSeen: 0,
+  };
   let processedSinceYield = 0;
 
-  walk: while (stack.length > 0) {
-    const current = stack.pop();
+  while (collection.stack.length > 0) {
+    const current = collection.stack.pop();
     if (!current) continue;
-
-    const entries = readDirEntriesSafe(current);
-
-    for (const entry of entries) {
-      const fullPath = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        if (!shouldRecurseIntoDir(entry, fullPath, { ignoreMatcher, followSymlinks: true })) {
-          continue;
-        }
-        stack.push(fullPath);
-      } else if (entry.isFile()) {
-        if (ignoreMatcher.isIgnored(fullPath, false)) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        if (!WARMUP_SOURCE_EXTS.has(ext)) continue;
-        matchedSeen += 1;
-        const bucket = WARMUP_CODE_EXTS.has(ext) ? codeOut : nonCodeOut;
-        if (bucket.length < maxFiles) bucket.push(fullPath);
-        if (codeOut.length >= maxFiles || matchedSeen >= MATCHED_FILES_CEILING_FACTOR * maxFiles) {
-          break walk;
-        }
-      }
-      if (++processedSinceYield % yieldEvery === 0) {
+    for (const entry of readDirEntriesSafe(current)) {
+      const visit = visitWarmupEntry(collection, current, entry);
+      if (visit === "full") return [...collection.codeOut, ...collection.nonCodeOut];
+      if (visit === "visited" && ++processedSinceYield % yieldEvery === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
     }
   }
-  return [...codeOut, ...nonCodeOut];
+  return [...collection.codeOut, ...collection.nonCodeOut];
 }
 
 export async function detectProjectLanguageProfileAsync(

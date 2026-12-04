@@ -68,6 +68,107 @@ export function notifyUsageLimit(mgr: ManagerState, record: AgentRecord): void {
   } catch {}
 }
 
+interface UsageLimitContext {
+  scope: UsageLimitScope;
+  owner: string;
+  policy: UsageLimitPolicy;
+}
+
+interface LimitedAccounts {
+  limitedAccount: string | undefined;
+  accountId: string;
+  accountIds: string[];
+}
+
+interface SettledClassification {
+  classification: UsageLimitClassification;
+  limitScope: ReturnType<typeof closureScopeFor>;
+}
+
+function usageLimitContextOf(
+  mgr: ManagerState,
+  record: AgentRecord,
+): UsageLimitContext | undefined {
+  const scope = mgr.usageScopes.get(record.id);
+  const owner = scope?.owner;
+  const policy = readUsageLimitPolicy(owner);
+  if (scope === undefined || owner === undefined || policy === undefined) return undefined;
+  return { scope, owner, policy };
+}
+
+function settleClassification(
+  initial: UsageLimitClassification,
+  corroborated: UsageLimitClassification,
+  confirmed: boolean,
+): SettledClassification {
+  const billed: UsageLimitClassification =
+    initial.kind === "billing" ? { ...corroborated, kind: "billing" } : corroborated;
+  const limitScope = closureScopeFor(billed, confirmed);
+  const classification: UsageLimitClassification =
+    limitScope === undefined ? billed : { ...billed, scope: limitScope };
+  return { classification, limitScope };
+}
+
+function limitedAccountsOf(
+  mgr: ManagerState,
+  context: UsageLimitContext,
+  providerKey: string,
+  classification: UsageLimitClassification,
+): LimitedAccounts {
+  const { owner, policy } = context;
+  const limitedAccount = classification.accountId;
+  if (limitedAccount !== undefined) {
+    mgr.classifiedAccounts.set(accountKey(owner, providerKey.toLowerCase()), limitedAccount);
+  }
+  const accountId = accountFor(mgr, owner, providerKey, policy);
+  const accountIds =
+    limitedAccount === undefined || limitedAccount === accountId
+      ? [accountId]
+      : [accountId, limitedAccount];
+  return { limitedAccount, accountId, accountIds };
+}
+
+function finiteResetAt(classification: UsageLimitClassification): number | undefined {
+  const resetAt = classification.resetAt;
+  return resetAt !== undefined && Number.isFinite(resetAt) ? resetAt : undefined;
+}
+
+function closeLimitedProviders(
+  context: UsageLimitContext,
+  providerKey: string,
+  accountIds: string[],
+  limitScope: SettledClassification["limitScope"],
+  resetAt: number | undefined,
+): number {
+  const now = Date.now();
+  const requestedUntil =
+    resetAt !== undefined && resetAt > now ? resetAt : now + USAGE_LIMIT_DEFAULT_CLOSE_MS;
+  for (const account of accountIds) {
+    closeProviderWithPolicy(
+      context.policy,
+      providerKey,
+      account,
+      Math.min(requestedUntil, now + USAGE_LIMIT_MAX_WAIT_MS),
+      limitScope,
+    );
+  }
+  return requestedUntil;
+}
+
+function recordUsageClosures(
+  context: UsageLimitContext,
+  providerKey: string,
+  accountIds: string[],
+  limitScope: SettledClassification["limitScope"],
+  closure: { requestedUntil: number; suggestedModel: string | undefined },
+): void {
+  for (const account of accountIds) {
+    const key: UsageLimitClosureKey = { owner: context.owner, providerKey, accountId: account };
+    if (limitScope !== undefined) key.scope = limitScope;
+    closeUntil(key, closure.requestedUntil, { suggestedModel: closure.suggestedModel });
+  }
+}
+
 export async function evaluateUsageLimit(
   mgr: ManagerState,
   record: AgentRecord,
@@ -80,10 +181,9 @@ export async function evaluateUsageLimit(
   eligible: () => boolean,
 ): Promise<UsageLimitDecision | undefined> {
   const failedAt = Date.now();
-  const scope = mgr.usageScopes.get(record.id);
-  const owner = scope?.owner;
-  const policy = readUsageLimitPolicy(owner);
-  if (scope === undefined || owner === undefined || policy === undefined) return undefined;
+  const context = usageLimitContextOf(mgr, record);
+  if (context === undefined) return undefined;
+  const { policy, scope, owner } = context;
   const classified = classifyWithPolicy(policy, {
     provider: model.provider,
     modelId: model.id,
@@ -101,44 +201,31 @@ export async function evaluateUsageLimit(
   if (!eligible()) return undefined;
   const verdict = corroborationVerdict(initial, corroboration);
   if (verdict === "transient") return undefined;
-  const corroborated = withSessionId(corroboration?.classification ?? initial, sessionId);
-  const billed: UsageLimitClassification =
-    initial.kind === "billing" ? { ...corroborated, kind: "billing" } : corroborated;
-  const limitScope = closureScopeFor(billed, verdict === "confirmed");
-  const classification: UsageLimitClassification =
-    limitScope === undefined ? billed : { ...billed, scope: limitScope };
+  const { classification, limitScope } = settleClassification(
+    initial,
+    withSessionId(corroboration?.classification ?? initial, sessionId),
+    verdict === "confirmed",
+  );
 
-  const limitedAccount = classification.accountId;
-  if (limitedAccount !== undefined) {
-    mgr.classifiedAccounts.set(accountKey(owner, providerKey.toLowerCase()), limitedAccount);
-  }
-  const accountId = accountFor(mgr, owner, providerKey, policy);
-  const accountIds =
-    limitedAccount === undefined || limitedAccount === accountId
-      ? [accountId]
-      : [accountId, limitedAccount];
-  const now = Date.now();
-  const resetAt =
-    classification.resetAt !== undefined && Number.isFinite(classification.resetAt)
-      ? classification.resetAt
-      : undefined;
-  const requestedUntil =
-    resetAt !== undefined && resetAt > now ? resetAt : now + USAGE_LIMIT_DEFAULT_CLOSE_MS;
-  for (const account of accountIds) {
-    closeProviderWithPolicy(
-      policy,
-      providerKey,
-      account,
-      Math.min(requestedUntil, now + USAGE_LIMIT_MAX_WAIT_MS),
-      limitScope,
-    );
-  }
+  const { limitedAccount, accountId, accountIds } = limitedAccountsOf(
+    mgr,
+    context,
+    providerKey,
+    classification,
+  );
+  const resetAt = finiteResetAt(classification);
+  const requestedUntil = closeLimitedProviders(
+    context,
+    providerKey,
+    accountIds,
+    limitScope,
+    resetAt,
+  );
   const suggestedModel = suggestFallback(mgr, policy, scope, owner, model, record);
-  for (const account of accountIds) {
-    const key: UsageLimitClosureKey = { owner, providerKey, accountId: account };
-    if (limitScope !== undefined) key.scope = limitScope;
-    closeUntil(key, requestedUntil, { suggestedModel });
-  }
+  recordUsageClosures(context, providerKey, accountIds, limitScope, {
+    requestedUntil,
+    suggestedModel,
+  });
   const park =
     allowPark &&
     preference === "auto-resume" &&
@@ -438,8 +525,12 @@ export function resumeAfterReset(mgr: ManagerState, record: AgentRecord, wait: U
       wait.continuation = [];
       if (promise !== wait.parkedPromise) wait.release(promise);
     },
-    finalize: (notify) => settleDroppedWake(mgr, record, wait, generation, notify),
-    repark: () => reparkQueuedWake(mgr, record, wait, generation),
+    finalize: (notify) => {
+      settleDroppedWake(mgr, record, wait, generation, notify);
+    },
+    repark: () => {
+      reparkQueuedWake(mgr, record, wait, generation);
+    },
     wait,
   });
   notifyUsageLimit(mgr, record);
@@ -566,7 +657,7 @@ export function cancelUsageLimitWaits(mgr: ManagerState, reason: string): number
   mgr.queue = mgr.queue.filter((entry) => entry.finalize === undefined);
   for (const entry of continuations) {
     const record = mgr.agents.get(entry.id);
-    if (record === undefined || record.status !== "queued") continue;
+    if (record?.status !== "queued") continue;
     stopQueuedRecord(mgr, record, "shutdown", reason);
     entry.finalize?.(false);
     count++;

@@ -1,9 +1,11 @@
 import {
   isBoolean,
-  isObject as hasObjectType,
+  isRuntimeArray,
+  isRuntimeRecord,
   isString,
   type RuntimeValue,
 } from "../../lib/runtime-values.ts";
+import { compile, int, lit, obj, str } from "@earendil-works/pi-schema";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -79,14 +81,22 @@ type WorktreeOwner = {
   pullRequest: number;
 };
 
-function isObject(value: RuntimeValue): value is Record<string, RuntimeValue> {
-  return hasObjectType(value) && value !== null && !Array.isArray(value);
-}
+const isWorktreeOwner = compile(
+  obj(
+    {
+      version: lit(1),
+      token: str(),
+      repositoryRoot: str(),
+      pullRequest: int({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
+    },
+    { open: true },
+  ),
+).check;
 
 function parseAuthor(value: RuntimeValue, context: string): PullRequestAuthor | null {
   if (value === null) return null;
   if (
-    !isObject(value) ||
+    !isRuntimeRecord(value) ||
     !isString(value.login) ||
     (value.name !== undefined && value.name !== null && !isString(value.name)) ||
     !isBoolean(value.is_bot)
@@ -98,7 +108,7 @@ function parseAuthor(value: RuntimeValue, context: string): PullRequestAuthor | 
 
 function parsePullRequest(value: RuntimeValue, context: string): PullRequestMetadata {
   if (
-    !isObject(value) ||
+    !isRuntimeRecord(value) ||
     !Number.isSafeInteger(value.number) ||
     Number(value.number) <= 0 ||
     !isString(value.title) ||
@@ -136,7 +146,7 @@ async function runGhJson(cwd: string, args: string[], runner: ExecRunner): Promi
     result = await runner("gh", args, { cwd });
   } catch (error) {
     if (
-      isObject(error) &&
+      isRuntimeRecord(error) &&
       isString(error.code) &&
       isString(error.syscall) &&
       error.syscall.startsWith("spawn")
@@ -178,13 +188,13 @@ export async function listPullRequests(
     ["pr", "list", "--state", "open", "--limit", "100", "--json", GH_FIELDS.join(",")],
     runner,
   );
-  if (!Array.isArray(value)) throw new Error("Invalid gh pr list output: expected an array.");
+  if (!isRuntimeArray(value)) throw new Error("Invalid gh pr list output: expected an array.");
   return value.map((item, index) => parsePullRequest(item, `gh pr list item ${index + 1}`));
 }
 
 function parseRepository(value: RuntimeValue): RepositoryMetadata {
   if (
-    !isObject(value) ||
+    !isRuntimeRecord(value) ||
     !isString(value.nameWithOwner) ||
     !isString(value.url) ||
     !isString(value.sshUrl)
@@ -242,7 +252,7 @@ async function exists(path: string): Promise<boolean> {
     await lstat(path);
     return true;
   } catch (error) {
-    if (isObject(error) && error.code === "ENOENT") return false;
+    if (isRuntimeRecord(error) && error.code === "ENOENT") return false;
     throw error;
   }
 }
@@ -250,18 +260,9 @@ async function exists(path: string): Promise<boolean> {
 async function readOwner(path: string): Promise<WorktreeOwner | undefined> {
   try {
     const value: unknown = JSON.parse(await readFile(ownerFile(path), "utf8"));
-    if (
-      !isObject(value) ||
-      value.version !== 1 ||
-      !isString(value.token) ||
-      !isString(value.repositoryRoot) ||
-      !Number.isSafeInteger(value.pullRequest)
-    )
-      return undefined;
-    // SAFETY: The host declaration or preceding runtime check establishes this shape at this boundary.
-    return value as WorktreeOwner;
+    return isWorktreeOwner(value) ? value : undefined;
   } catch (error) {
-    if (isObject(error) && error.code === "ENOENT") return undefined;
+    if (isRuntimeRecord(error) && error.code === "ENOENT") return undefined;
     return undefined;
   }
 }
@@ -324,7 +325,7 @@ async function claimWorktreePath(
         flag: "wx",
       });
     } catch (error) {
-      if (isObject(error) && error.code === "EEXIST") continue;
+      if (isRuntimeRecord(error) && error.code === "EEXIST") continue;
       throw error;
     }
     try {
@@ -332,7 +333,7 @@ async function claimWorktreePath(
       return { path, token };
     } catch (error) {
       await unlink(ownerFile(path)).catch(() => undefined);
-      if (isObject(error) && error.code === "EEXIST") continue;
+      if (isRuntimeRecord(error) && error.code === "EEXIST") continue;
       throw error;
     }
   }

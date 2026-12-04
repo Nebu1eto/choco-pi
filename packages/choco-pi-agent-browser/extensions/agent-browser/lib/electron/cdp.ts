@@ -1,14 +1,6 @@
-import { hasRuntimeType, isRecord, type RuntimeValue } from "../parsing.ts";
+import { hasRuntimeType, isRecord, isRuntimeArray, type RuntimeValue } from "../parsing.ts";
 
 const ELECTRON_CDP_FETCH_TIMEOUT_MS = 1_000;
-
-export type ElectronCdpJson =
-  | string
-  | number
-  | boolean
-  | null
-  | ElectronCdpJson[]
-  | { [key: string]: ElectronCdpJson };
 
 export interface ElectronCdpVersion {
   browser?: string;
@@ -35,9 +27,7 @@ function asString(value: RuntimeValue): string | undefined {
   return isNonEmptyString(value) ? value : undefined;
 }
 
-export function parseCdpVersion(
-  value: ElectronCdpJson | undefined,
-): ElectronCdpVersion | undefined {
+export function parseCdpVersion(value: RuntimeValue): ElectronCdpVersion | undefined {
   if (!isRecord(value)) return undefined;
   return {
     browser: asString(value.Browser) ?? asString(value.browser),
@@ -49,8 +39,8 @@ export function parseCdpVersion(
   };
 }
 
-export function parseCdpTargets(value: ElectronCdpJson | undefined): ElectronCdpTarget[] {
-  if (!Array.isArray(value)) return [];
+export function parseCdpTargets(value: RuntimeValue): ElectronCdpTarget[] {
+  if (!isRuntimeArray(value)) return [];
   return value.filter(isRecord).map((target) => ({
     id: asString(target.id),
     title: asString(target.title),
@@ -60,18 +50,17 @@ export function parseCdpTargets(value: ElectronCdpJson | undefined): ElectronCdp
   }));
 }
 
-export async function fetchCdpJson(
-  url: string,
-  signal?: AbortSignal,
-): Promise<ElectronCdpJson | undefined> {
+export async function fetchCdpJson(url: string, signal?: AbortSignal): Promise<RuntimeValue> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ELECTRON_CDP_FETCH_TIMEOUT_MS);
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, ELECTRON_CDP_FETCH_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
     if (!response.ok) return undefined;
-    const payload: ElectronCdpJson = await response.json();
+    const payload: unknown = await response.json();
     return payload;
   } catch {
     return undefined;

@@ -33,8 +33,23 @@ import {
 } from "../src/catalog/refresh.ts";
 import { AntigravityError } from "../src/errors.ts";
 import { fixture } from "./helpers.ts";
+import { isRuntimeRecord, type RuntimeValue } from "@choco-pi/shared/runtime-values";
 
-afterEach(() => setActiveCatalog(undefined));
+type GroupModule = typeof import("../src/catalog/group.ts");
+
+function isGroupModule(value: RuntimeValue): value is GroupModule {
+  return (
+    isRuntimeRecord(value) &&
+    "getActiveCatalog" in value &&
+    "setActiveCatalog" in value &&
+    "resolveRuntimeModel" in value &&
+    "FALLBACK_CATALOG" in value
+  );
+}
+
+afterEach(() => {
+  setActiveCatalog(undefined);
+});
 
 const FALLBACK_PROVIDER_IDS = catalogToProviderModels(FALLBACK_CATALOG).map((model) => model.id);
 
@@ -158,9 +173,9 @@ test("a persisted catalog with Orchestrator entries never resurfaces them", asyn
   let fetched = 0;
   const refresh = createAntigravityRefreshModels({
     now: () => now,
-    fetchCatalog: async () => {
+    fetchCatalog: () => {
       fetched++;
-      throw new AntigravityError({ kind: "server" });
+      return Promise.reject(new AntigravityError({ kind: "server" }));
     },
   });
   const runs = [
@@ -192,7 +207,9 @@ test("a persisted catalog with Orchestrator entries never resurfaces them", asyn
 
 test("active catalog is shared across distinct module instances", async () => {
   const url = new URL("../src/catalog/group.ts?instance=reader", import.meta.url);
-  const reader: typeof import("../src/catalog/group.ts") = await import(url.href);
+  const loaded: unknown = await import(url.href);
+  assert.ok(isGroupModule(loaded));
+  const reader = loaded;
   assert.notEqual(reader.getActiveCatalog, getActiveCatalog);
   assert.equal(reader.getActiveCatalog(), reader.FALLBACK_CATALOG);
 
@@ -265,10 +282,10 @@ function context(options: ContextOptions, published: ModelsPublication[]): Refre
   const value: RefreshModelsContext = {
     allowNetwork: options.allowNetwork,
     signal: options.signal ?? new AbortController().signal,
-    publish: async (publication) => {
+    publish: (publication) => {
       published.push(publication);
       publication.update?.();
-      return true;
+      return Promise.resolve(true);
     },
   };
   if (options.refresh) {
@@ -349,9 +366,7 @@ test("refreshModels: failures keep the last good catalog; aborts propagate", asy
   const stored = published[0]?.persist;
   assert.ok(stored);
   const failing = createAntigravityRefreshModels({
-    fetchCatalog: async () => {
-      throw new AntigravityError({ kind: "server" });
-    },
+    fetchCatalog: () => Promise.reject(new AntigravityError({ kind: "server" })),
   });
   const kept = await failing(
     context({ allowNetwork: true, refresh: "r", stored: structuredClone(stored) }, []),
@@ -359,9 +374,9 @@ test("refreshModels: failures keep the last good catalog; aborts propagate", asy
   assert.equal(kept.length, 9);
   const controller = new AbortController();
   const aborting = createAntigravityRefreshModels({
-    fetchCatalog: async () => {
+    fetchCatalog: () => {
       controller.abort();
-      throw new DOMException("Aborted", "AbortError");
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
     },
   });
   await assert.rejects(
@@ -378,9 +393,7 @@ test("refreshModels: a failed fetch never falls back to another credential's per
   assert.ok(stored);
   setActiveCatalog(undefined);
   const failing = createAntigravityRefreshModels({
-    fetchCatalog: async () => {
-      throw new AntigravityError({ kind: "server" });
-    },
+    fetchCatalog: () => Promise.reject(new AntigravityError({ kind: "server" })),
   });
   const fallbackIds = FALLBACK_PROVIDER_IDS;
   const other = await failing(
@@ -566,14 +579,14 @@ async function composedRun(
       expires: 0,
       project_id: "aicode-consumers",
     },
-    publish: async (publication) => {
+    publish: (publication) => {
       if (publication.persist === null) store.entry = undefined;
       else if (publication.persist !== undefined) {
         store.entry = structuredClone(publication.persist);
         store.writes++;
       }
       publication.update?.();
-      return true;
+      return Promise.resolve(true);
     },
   };
   if (store.entry) value.stored = structuredClone(store.entry);

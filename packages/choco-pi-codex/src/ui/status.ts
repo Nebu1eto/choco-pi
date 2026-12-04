@@ -11,31 +11,26 @@ import { snapshotCodexFastModeDecision } from "../providers/openai-codex/fast-mo
 import { snapshotCodexDaybreakDecision } from "../providers/openai-codex/daybreak-decision.ts";
 import type { CodexDaybreakDecision } from "../providers/openai-codex/daybreak-types.ts";
 import { isOpenAISubscriptionSignInModel } from "../adapter/openai-sign-in.ts";
+import { contextModel } from "../context-model.ts";
+
+const DAYBREAK_OUTCOME_STATUS = {
+  off: "Daybreak pending (checking)",
+  pending: "Daybreak pending (checking)",
+  blue: "Daybreak on",
+  red: "Daybreak on",
+  "not-granted": "Daybreak requested (not granted)",
+  "model-not-supported": "Daybreak unavailable (model unsupported)",
+  "auth-not-eligible": "Daybreak requested (auth not eligible)",
+  "lookup-failed": "Daybreak requested (lookup failed)",
+  "security-key-required": "Daybreak requested (sign in with security key: /login openai-codex)",
+} satisfies Record<CodexDaybreakDecision["outcome"], string>;
 
 export function formatDaybreakStatus(
   decision: Pick<CodexDaybreakDecision, "requested" | "outcome" | "reason">,
 ): string {
   if (!decision.requested) return "Daybreak off";
   if (decision.reason) return `Daybreak unavailable (${decision.reason})`;
-  switch (decision.outcome) {
-    case "off":
-    case "pending":
-      return "Daybreak pending (checking)";
-    case "blue":
-      return "Daybreak on";
-    case "red":
-      return "Daybreak on";
-    case "not-granted":
-      return "Daybreak requested (not granted)";
-    case "model-not-supported":
-      return "Daybreak unavailable (model unsupported)";
-    case "auth-not-eligible":
-      return "Daybreak requested (auth not eligible)";
-    case "lookup-failed":
-      return "Daybreak requested (lookup failed)";
-    case "security-key-required":
-      return "Daybreak requested (sign in with security key: /login openai-codex)";
-  }
+  return DAYBREAK_OUTCOME_STATUS[decision.outcome];
 }
 
 export function formatFastModeUnavailableStatus(decision: {
@@ -54,25 +49,26 @@ export function renderCodexStatus(
   plan: Extract<CodexRuntimePlan, { kind: "normal" | "code" | "notebook" }>,
 ): void {
   const config = state.config;
+  const model = contextModel(ctx);
   const signIn = isOpenAISubscriptionSignInModel(ctx.model, ctx.modelRegistry);
   const daybreak = snapshotCodexDaybreakDecision(
     ctx.sessionManager.getSessionId(),
     ctx.model,
     signIn,
   );
-  const fast = ctx.model
+  const fast = model
     ? snapshotCodexFastModeDecision(
         ctx.sessionManager.getSessionId(),
-        ctx.model,
-        config.openai.fast === true,
+        model,
+
+        config.openai.fast,
         signIn,
       )
     : undefined;
   const fastActive = fast?.active ?? false;
   const fastNote = fast ? formatFastModeUnavailableStatus(fast) : "";
-  const daybreakNote = isCanonicalCodexSubscriptionModel(ctx.model)
-    ? formatDaybreakStatus(daybreak)
-    : daybreak.reason
+  const daybreakNote =
+    isCanonicalCodexSubscriptionModel(ctx.model) || daybreak.reason
       ? formatDaybreakStatus(daybreak)
       : "";
   if (!ctx.hasUI) return;
@@ -91,7 +87,7 @@ export function renderCodexStatus(
         webSearch: plan.toolNames.includes("web_run"),
         compaction: plan.nativeCompaction,
         weeklyUsageLeft: state.weeklyUsageLeft,
-        ...conditionalProperties(Boolean(isResponsesContext(ctx)), {
+        ...conditionalProperties(isResponsesContext(ctx), {
           verbosity: config.openai.verbosity,
         }),
       },

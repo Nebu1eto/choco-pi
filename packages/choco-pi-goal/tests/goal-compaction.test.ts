@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExtensionContext, SessionCompactEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { createGoal, applyUsage } from "../src/state.ts";
 import { safeContextWindow } from "../src/goal-runtime-event-utils.ts";
@@ -9,13 +9,7 @@ import type { GoalRuntimeSessionHandlerContext } from "../src/goal-runtime-event
 import { createGoalUserInputRecord } from "../src/goal-user-input-record.ts";
 import { createGoalRecoveryMachine } from "../src/recovery-machine.ts";
 import { createStaleQueuedWorkGuard } from "../src/stale-queued-work-guard.ts";
-
-type RuntimeValue = {} | null | undefined;
-
-function hostFixture<Target>(value: RuntimeValue): Target {
-  // SAFETY: Callers pass partial fixtures covering every member the code under test reads.
-  return value as Target;
-}
+import { createHostFixtures, makeSessionCompactEvent } from "./helpers/host-fixtures.ts";
 
 test("context-window detection uses only a safe active-model bound", () => {
   assert.equal(safeContextWindow(200_000), 200_000);
@@ -23,7 +17,7 @@ test("context-window detection uses only a safe active-model bound", () => {
   assert.equal(safeContextWindow(-1), 0);
 });
 
-test("compaction keeps the active goal and its time usage and requests goal context", async () => {
+test("compaction keeps the active goal and its time usage and requests goal context", () => {
   const created = createGoal(null, "Continue after compaction");
   const createdGoal = created.goal;
   assert.ok(createdGoal);
@@ -85,11 +79,12 @@ test("compaction keeps the active goal and its time usage and requests goal cont
   } satisfies GoalRuntimeSessionHandlerContext;
   const handlers = createSessionEventHandlers(deps);
 
-  const ctx = hostFixture<ExtensionContext>({});
-  const withoutRetry = hostFixture<SessionCompactEvent>({ willRetry: false });
-  const withRetry = hostFixture<SessionCompactEvent>({ willRetry: true });
-  await handlers.onSessionCompact(withoutRetry, ctx);
-  await handlers.onSessionCompact(withRetry, ctx);
+  const host = createHostFixtures();
+  const ctx = host.makeContext();
+  const withoutRetry = makeSessionCompactEvent({ willRetry: false });
+  const withRetry = makeSessionCompactEvent({ willRetry: true });
+  handlers.onSessionCompact(withoutRetry, ctx);
+  handlers.onSessionCompact(withRetry, ctx);
 
   assert.deepEqual(cleared, [goal.goalId, goal.goalId]);
   assert.deepEqual(contextRequests, [false, true]);

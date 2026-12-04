@@ -23,6 +23,8 @@ export interface LazyCodexDiagnostics {
   shutdown(): Promise<void>;
 }
 
+type LazyDiagnosticsOptions = Parameters<LazyCodexDiagnostics["configure"]>[0];
+
 export function createLazyCodexDiagnostics(): LazyCodexDiagnostics {
   let active: ActiveCodexDiagnostics | undefined;
   let stopInFlight: Promise<void> | undefined;
@@ -47,57 +49,38 @@ export function createLazyCodexDiagnostics(): LazyCodexDiagnostics {
     try {
       await stopActive();
     } catch (error) {
-      try {
-        ctx.ui.notify(
-          `Could not close the previous Codex cache log: ${error instanceof Error ? error.message : String(error)}`,
-          "warning",
-        );
-      } catch {}
+      warnQuietly(
+        ctx,
+        `Could not close the previous Codex cache log: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   };
 
   return {
     async configure(options) {
-      const model = options.ctx.model;
-      const key = JSON.stringify([
-        options.mode,
-        options.ctx.sessionManager.getSessionId(),
-        model?.provider,
-        model?.id,
-        model?.api,
-        model?.baseUrl,
-      ]);
+      const key = diagnosticsKey(options);
       if (active?.key === key && options.active) return;
       const currentGeneration = ++generation;
+      const isCurrent = () => generation === currentGeneration;
       const mode = options.mode;
       if (mode === "off" || !options.active) {
         await stopForReconfigure(options.ctx);
         return;
       }
       const module = await import("./runtime.ts");
-      if (generation !== currentGeneration) return;
+      if (!isCurrent()) return;
       await stopForReconfigure(options.ctx);
-      if (generation !== currentGeneration) return;
+      if (!isCurrent()) return;
       const next = await module.createCodexDiagnosticsRuntime({ ...options, mode });
-      if (generation !== currentGeneration) {
+      if (!isCurrent()) {
         await next.shutdown();
         return;
       }
-      let sinkFailed = false;
-      const sink: CodexDiagnosticsSink = (event) => {
-        if (sinkFailed || generation !== currentGeneration || active?.runtime !== next) return;
-        try {
-          next.record(event);
-        } catch (error) {
-          sinkFailed = true;
-          try {
-            options.ctx.ui.notify(
-              `Codex cache diagnostics stopped: ${error instanceof Error ? error.message : String(error)}`,
-              "warning",
-            );
-          } catch {}
-        }
-      };
+      const sink = createGuardedSink(
+        options.ctx,
+        next,
+        () => isCurrent() && active?.runtime === next,
+      );
       active = { key, runtime: next, sink };
     },
     sink() {
@@ -108,4 +91,42 @@ export function createLazyCodexDiagnostics(): LazyCodexDiagnostics {
       await stopActive();
     },
   };
+}
+
+function diagnosticsKey(options: LazyDiagnosticsOptions): string {
+  const model = options.ctx.model;
+  return JSON.stringify([
+    options.mode,
+    options.ctx.sessionManager.getSessionId(),
+    model?.provider,
+    model?.id,
+    model?.api,
+    model?.baseUrl,
+  ]);
+}
+
+function createGuardedSink(
+  ctx: ExtensionContext,
+  runtime: ActiveCodexDiagnostics["runtime"],
+  isLive: () => boolean,
+): CodexDiagnosticsSink {
+  let sinkFailed = false;
+  return (event) => {
+    if (sinkFailed || !isLive()) return;
+    try {
+      runtime.record(event);
+    } catch (error) {
+      sinkFailed = true;
+      warnQuietly(
+        ctx,
+        `Codex cache diagnostics stopped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+}
+
+function warnQuietly(ctx: ExtensionContext, message: string): void {
+  try {
+    ctx.ui.notify(message, "warning");
+  } catch {}
 }

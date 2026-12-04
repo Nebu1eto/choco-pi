@@ -1,23 +1,37 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
+import { bool, num, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
+
+const PdfConfigSchema = openObject({
+  provider: str(),
+  enabled: bool(),
+  maxSizeMB: num(),
+  maxPages: num(),
+  datalabTimeoutMs: num(),
+});
 
 const moduleUrl = new URL("../pdf-extract.ts", import.meta.url).href;
 
-async function load(config) {
+async function load(config: RuntimeValue) {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-pdf-config-"));
-  if (config) await writeFile(join(root, "web-search.json"), JSON.stringify(config));
+  if (config)
+    await writeFile(
+      join(root, "settings.json"),
+      `{"chocoPi":{"webSearch":${JSON.stringify(config)}}}`,
+    );
   const child = spawnSync(process.execPath, ["--input-type=module"], {
     input: `const { loadPDFConfig } = await import(${JSON.stringify(moduleUrl)}); console.log(JSON.stringify(loadPDFConfig()));`,
     encoding: "utf8",
     env: { ...process.env, PI_CODING_AGENT_DIR: root, HOME: root, USERPROFILE: root },
   });
   assert.equal(child.status, 0, child.stderr);
-  return JSON.parse(child.stdout.trim());
+  return decodeJson(PdfConfigSchema, child.stdout.trim());
 }
 
 test("PDF provider defaults to auto", async () => {

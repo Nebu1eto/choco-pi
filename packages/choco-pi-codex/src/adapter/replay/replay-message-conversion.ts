@@ -14,7 +14,7 @@ function toBranchSummaryMessage(entry: BranchSummaryEntry): AgentMessage {
     summary: entry.summary,
     fromId: entry.fromId,
     timestamp: new Date(entry.timestamp).getTime(),
-  } as AgentMessage;
+  };
 }
 
 function toCustomMessage(entry: CustomMessageEntry): AgentMessage {
@@ -26,7 +26,7 @@ function toCustomMessage(entry: CustomMessageEntry): AgentMessage {
     display: entry.display,
     details: entry.details,
     timestamp: new Date(entry.timestamp).getTime(),
-  } as AgentMessage;
+  };
 }
 
 function toSessionMessage(entry: SessionMessageEntry): AgentMessage {

@@ -35,10 +35,16 @@ extension, so it cannot delegate or recursively consult an advisor.
 
 ## Settings
 
-Read `advisor.json` from the agent directory, then overlay `.pi/advisor.json` in the
-project. Preferences writes go only to the global file, so project settings still
-take precedence. Unknown keys are ignored. Invalid layers use defaults and warn in
-interactive sessions.
+Settings are global only. They live in the agent directory's `settings.json` under
+`chocoPi.advisor`, which `/preferences` reads and writes. Unknown keys are ignored when
+read and kept on write. An invalid section, or an unreadable `settings.json`, falls back
+to defaults with a warning in interactive sessions.
+
+On activation, a legacy `advisor.json` in the agent directory moves into
+`chocoPi.advisor` once and is renamed to `advisor.json.migrated`. An existing section is
+never overwritten. A legacy file that fails validation stays in place, is no longer read,
+and produces one warning. A project `.pi/advisor.json` is no longer read; an interactive
+session announces it once per path.
 The picker lists registry models scoped by Pi's `enabledModels` (project over global)
 when set, otherwise the whole registry. The configured model always appears in the in-place searchable `provider/id` selector.
 `enabledModels` is read asynchronously at `session_start`, alongside the advisor
@@ -85,4 +91,4 @@ fan out advisor usage and cost, so configure `maxUses` with that risk in mind.
 The concise answer target is a prompt instruction, not an enforced token budget. The
 lookup budget is a turn limit: the runner asks the advisor to wrap up at 10 turns and
 aborts it after the configured grace turns.
-Preferences load file values at session start; tool calls reload them live.
+Preferences load the settings at session start; tool calls reload them live.

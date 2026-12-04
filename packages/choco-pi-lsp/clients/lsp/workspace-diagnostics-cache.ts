@@ -1,6 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { lit, map, obj, unknown, compile } from "@earendil-works/pi-schema";
+import {
+  arr,
+  lit,
+  map,
+  obj,
+  opt,
+  str,
+  unknown,
+  compile,
+  type Static,
+} from "@earendil-works/pi-schema";
+import { finiteNum } from "./schema-guards.ts";
+import { LspDiagnosticSchema } from "./client/schemas.ts";
+import type { RuntimeGuard } from "../../tools/runtime-values.ts";
 import { getProjectDataDir } from "../file-utils.ts";
 import { writeFileAtomic } from "../atomic-write.ts";
 import { readJsonCache } from "../json-cache-read.ts";
@@ -37,6 +50,28 @@ const WorkspaceDiagnosticsCacheSchema = obj(
 );
 const isWorkspaceDiagnosticsCache = compile(WorkspaceDiagnosticsCacheSchema).check;
 
+const isWorkspaceDiagnosticsCacheEntry: RuntimeGuard<WorkspaceDiagnosticsCacheEntry> = compile(
+  obj(
+    {
+      diagnostics: arr(LspDiagnosticSchema),
+      count: finiteNum(),
+      mtimeMs: finiteNum(),
+      scannedAt: finiteNum(),
+      scopeKey: str(),
+      contentHash: opt(str()),
+    },
+    { open: true },
+  ),
+).check;
+
+function validCacheEntries(entries: Static<typeof WorkspaceDiagnosticsCacheSchema>["entries"]) {
+  const valid: Record<string, WorkspaceDiagnosticsCacheEntry> = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isWorkspaceDiagnosticsCacheEntry(entry)) valid[key] = entry;
+  }
+  return valid;
+}
+
 function cachePath(cwd: string): string {
   return path.join(getProjectDataDir(cwd), "cache", CACHE_FILE);
 }
@@ -57,8 +92,7 @@ const _cacheEpochs = createGenerationMap("workspace-diagnostics-cache", {
 export function loadWorkspaceDiagnosticsCache(cwd: string): WorkspaceDiagnosticsCache | undefined {
   return readJsonCache<WorkspaceDiagnosticsCache>(cachePath(cwd), (parsed) => {
     if (!isWorkspaceDiagnosticsCache(parsed)) return undefined;
-    // SAFETY: The shallow schema matches the legacy cache loader; each entry is checked for freshness before use.
-    return parsed as WorkspaceDiagnosticsCache;
+    return { ...parsed, entries: validCacheEntries(parsed.entries) };
   });
 }
 

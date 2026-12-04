@@ -58,10 +58,23 @@ test("isResponsesBody requires the wire fields and keeps extra keys open", () =>
   assert.ok(!isResponsesBody({ ...validBody, input: [undefined] }));
 });
 
-test("isCodexStreamEvent accepts every JSON kind and nothing else", () => {
-  for (const value of [{}, [], "s", 1, true, null]) assert.ok(isCodexStreamEvent(value));
-  assert.ok(!isCodexStreamEvent(undefined));
-  assert.ok(!isCodexStreamEvent(1n));
+test("isCodexStreamEvent checks the consumed envelope and keeps provider fields open", () => {
+  assert.ok(isCodexStreamEvent({}));
+  assert.ok(
+    isCodexStreamEvent({
+      type: "response.created",
+      sequence_number: 1,
+      response: { id: "resp_1", status: "in_progress", usage: null, error: null, extra: [1] },
+    }),
+  );
+  assert.ok(isCodexStreamEvent({ type: "response.output_item.done", item: { id: "i", x: {} } }));
+  for (const value of [[], "s", 1, true, null, undefined, 1n]) {
+    assert.ok(!isCodexStreamEvent(value));
+  }
+  assert.ok(!isCodexStreamEvent({ type: 1 }));
+  assert.ok(!isCodexStreamEvent({ type: "response.completed", response: "done" }));
+  assert.ok(!isCodexStreamEvent({ response: { usage: { input_tokens: "12" } } }));
+  assert.ok(!isCodexStreamEvent({ item: { result: 7 } }));
 });
 
 test("turn state extraction accepts both metadata event types and ignores other shapes", () => {
@@ -171,6 +184,6 @@ test("pi-schema enum parameters (no type keyword) serialise and stay strict-conv
   const body = buildRequestBody(model, transcript);
   assert.match(JSON.stringify(body.tools), /"enum":\["a","b"\]/);
   const strict = makeStrictJsonSchema(parameters);
-  assert.deepEqual(strict["required"], ["mode", "note"]);
-  assert.equal(strict["additionalProperties"], false);
+  assert.deepEqual(strict.required, ["mode", "note"]);
+  assert.equal(strict.additionalProperties, false);
 });

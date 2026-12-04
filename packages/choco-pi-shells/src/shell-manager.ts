@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
+import { isBoolean } from "@choco-pi/shared/runtime-values";
 
 const DEFAULT_BUFFER_BYTES = 1024 * 1024;
 const DEFAULT_READ_BYTES = 64 * 1024;
@@ -432,10 +433,9 @@ export class ShellManager {
 
   private beginOutputDrain(record: ShellRecord): void {
     if (record.finalized || record.cancelDrainTimer) return;
-    record.cancelDrainTimer = this.scheduleTimer(
-      () => this.forceFinalize(record),
-      this.outputDrainMs,
-    );
+    record.cancelDrainTimer = this.scheduleTimer(() => {
+      this.forceFinalize(record);
+    }, this.outputDrainMs);
   }
 
   private forceFinalize(record: ShellRecord): void {
@@ -469,10 +469,9 @@ export class ShellManager {
         record.cancelKillTimer = this.scheduleTimer(() => {
           if (record.finalized) return;
           this.signalRecord(record, "SIGKILL");
-          record.cancelForceFinalizeTimer = this.scheduleTimer(
-            () => this.forceFinalize(record),
-            this.killFinalizeMs,
-          );
+          record.cancelForceFinalizeTimer = this.scheduleTimer(() => {
+            this.forceFinalize(record);
+          }, this.killFinalizeMs);
         }, this.stopGraceMs);
       }
     }
@@ -510,7 +509,9 @@ export class ShellManager {
 function scheduleUnrefTimeout(callback: () => void, delayMs: number): CancelScheduledTimer {
   const timer = setTimeout(callback, delayMs);
   timer.unref();
-  return () => clearTimeout(timer);
+  return () => {
+    clearTimeout(timer);
+  };
 }
 
 function createStreamBuffer(): StreamBuffer {
@@ -604,7 +605,7 @@ function requireNonEmpty(value: string, field: string): string {
 }
 
 function requireBoolean(value: boolean, field: string): void {
-  if (value !== true && value !== false) throw new Error(`${field} must be a boolean`);
+  if (!isBoolean(value)) throw new Error(`${field} must be a boolean`);
 }
 
 function isUtf8Continuation(byte: number | undefined): boolean {

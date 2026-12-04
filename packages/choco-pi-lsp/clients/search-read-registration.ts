@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { isPathIgnoredByProject } from "./file-utils.ts";
 import { isExternalOrVendorFile } from "./path-utils.ts";
 import type { ReadRecord } from "./read-guard.ts";
+import { isFiniteNumber } from "./runtime-guards.ts";
 
 export interface SearchReadLocation {
   file: string;
@@ -41,8 +42,7 @@ export function registerSearchReads(
 
     const start = Math.max(1, Math.floor(loc.startLine) - margin);
 
-    // SAFETY: The adjacent finite-number or TypeBox check establishes the numeric representation before this assertion.
-    const endLine = Number.isFinite(loc.endLine) ? (loc.endLine as number) : loc.startLine;
+    const endLine = isFiniteNumber(loc.endLine) ? loc.endLine : loc.startLine;
     const end = Math.max(start, Math.floor(endLine) + margin);
     const limit = end - start + 1;
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { plainTheme } from "../../../tests/helpers/host-fixtures.ts";
 import test from "node:test";
 import { Container } from "@earendil-works/pi-tui";
 import { DEFAULT_CODEX_CONVERSION_CONFIG } from "../src/adapter/activation/config.ts";
@@ -13,10 +14,7 @@ import { createExecCommandTool } from "@choco-pi/code-mode/tools/exec/command-to
 import { createLazyExecSessionManager } from "@choco-pi/code-mode/tools/exec/lazy-session-manager";
 import { renderExecCommandCall } from "@choco-pi/code-mode/tool-rendering/codex-rendering";
 
-const PLAIN_THEME = {
-  fg: (_role: string, text: string) => text,
-  bold: (text: string) => text,
-};
+const PLAIN_THEME = plainTheme();
 const COMMAND_LINES = [
   "printf 'first'",
   `printf '${"x".repeat(120)}'`,
@@ -74,7 +72,7 @@ function assertCompleteSource(rendered: string): void {
 function renderDirectCommand(expanded?: boolean): string {
   const runtime = createRenderingRuntime();
   const tool = toNestedTool(createExecCommandTool(runtime.tracker, runtime.sessions), "");
-  assert.ok(tool.renderCall);
+  assert.ok(tool.renderCall !== undefined);
   return tool
     .renderCall({ cmd: COMMAND }, PLAIN_THEME, { toolCallId: "direct", expanded })
     .render(400)
@@ -101,7 +99,7 @@ test("collapsed and unspecified native exec calls keep the existing source limit
 test("expanded nested exec traces use the real catalog's native renderer without truncation", () => {
   const catalog = createNestedTools(createRenderingRuntime(), new Set(["bash"]));
   const native = catalog.find((tool) => tool.name === "exec_command");
-  assert.ok(native?.renderCall);
+  assert.ok(native?.renderCall !== undefined);
   const rendered = renderTraceAndOutput(
     [{ id: "nested", name: "exec_command", input: { cmd: COMMAND }, status: "done" }],
     0,

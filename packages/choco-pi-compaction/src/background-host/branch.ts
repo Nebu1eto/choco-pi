@@ -28,8 +28,7 @@ export function findCommittedAdoption(
     if (entry?.type !== "compaction") continue;
     const identity = readAdoptionIdentity(entry);
     if (
-      identity !== undefined &&
-      identity.ownerKey === ownerKey &&
+      identity?.ownerKey === ownerKey &&
       identity.candidateId === candidateId &&
       identity.prefixFingerprint === fingerprint
     ) {

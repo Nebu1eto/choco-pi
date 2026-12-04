@@ -1,5 +1,7 @@
 import {
+  type Api,
   type AssistantMessage,
+  type Model,
   type ModelsSimpleStreamOptions,
   retryAssistantCall,
   type RetryPolicy,
@@ -43,7 +45,7 @@ export class SummaryTruncatedError extends Error {
 
 export interface SummaryCallRequest {
   readonly modelRegistry: ExtensionContext["modelRegistry"];
-  readonly model: NonNullable<ExtensionContext["model"]>;
+  readonly model: Model<Api>;
   readonly systemPrompt: string;
   readonly promptText: string;
   readonly maxTokens: number;
@@ -68,7 +70,7 @@ export async function runSummaryCall(request: SummaryCallRequest): Promise<Summa
   if (reasoning !== undefined) options.reasoning = reasoning;
 
   const produce = async (): Promise<AssistantMessage> =>
-    await request.modelRegistry
+    request.modelRegistry
       .streamSimple(
         request.model,
         {
@@ -90,7 +92,11 @@ export async function runSummaryCall(request: SummaryCallRequest): Promise<Summa
     throw new CompactionAbortedError(`${request.label} aborted`);
   }
   if (response.stopReason === "error") {
-    throw new Error(`${request.label} failed: ${response.errorMessage || "Unknown error"}`);
+    const errorMessage =
+      response.errorMessage === undefined || response.errorMessage.length === 0
+        ? "Unknown error"
+        : response.errorMessage;
+    throw new Error(`${request.label} failed: ${errorMessage}`);
   }
   if (response.stopReason === "length") {
     throw new SummaryTruncatedError(

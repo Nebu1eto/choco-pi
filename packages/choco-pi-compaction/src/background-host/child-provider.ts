@@ -57,9 +57,13 @@ async function createChildAttachment(
 ): Promise<ChildCoordinatorAttachment | undefined> {
   const settings = rt.loaded.settings;
   const host = rt.parent;
-  const model = child.model;
-  if (!childCompactionEnabled(rt) || host === undefined || model === undefined) return undefined;
-  const report = (message: string): void => rt.notify(host.ctx, `subagent: ${message}`);
+  const current = child.model;
+  if (!childCompactionEnabled(rt) || host === undefined || current === undefined) return undefined;
+  const model = host.modelRegistry.find(current.provider, current.id);
+  if (model === undefined) return undefined;
+  const report = (message: string): void => {
+    rt.notify(host.ctx, `subagent: ${message}`);
+  };
   const scope = await childScope(model, host.modelRegistry, settings, report);
   if (child.signal.aborted) return undefined;
   const core = await createOwnerCore(
@@ -71,7 +75,13 @@ async function createChildAttachment(
     core.dispose();
     return undefined;
   }
-  child.signal.addEventListener("abort", () => core.dispose(), { once: true });
+  child.signal.addEventListener(
+    "abort",
+    () => {
+      core.dispose();
+    },
+    { once: true },
+  );
   recoverChildCandidates(child, core, report);
   return {
     coordinator: core.coordinator,
@@ -126,7 +136,9 @@ export function childOwnerSpec(
       if (child.signal.aborted) return;
       const transitions = rt.transitions;
       if (transitions === undefined) return;
-      announceVia({ journal, transitions }, record, policy, () => report(text));
+      announceVia({ journal, transitions }, record, policy, () => {
+        report(text);
+      });
     },
     anthropicDisabled: () => rt.serverSide?.isDisabled(childSessionId) === true,
     anthropicGate: rt.foregroundGate,

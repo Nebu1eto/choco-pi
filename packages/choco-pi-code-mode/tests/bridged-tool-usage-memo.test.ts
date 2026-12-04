@@ -11,7 +11,7 @@ const definition = (parameters: HostSchema): ToolDefinition => ({
   label: "Probe",
   description: "probe",
   parameters,
-  execute: async () => ({ content: [{ type: "text", text: "" }], details: undefined }),
+  execute: () => Promise.resolve({ content: [{ type: "text", text: "" }], details: undefined }),
 });
 
 test("bridgedToolUsage memoizes per definition and recomputes when parameters change", () => {

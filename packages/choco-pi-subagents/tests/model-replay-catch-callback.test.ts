@@ -16,7 +16,9 @@ const background = { description: "model replay", isBackground: true, isolated: 
 
 test("a throwing completion callback on a rejected run does not strand the queue", async (t) => {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const runs: Deferred<RunResult>[] = [];
   const runner: AgentManagerRunner = {
     runAgent() {

@@ -1,5 +1,8 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import assert from "node:assert/strict";
 import test from "node:test";
+
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 
 import {
   buildAgentBrowserResultCategoryDetails,
@@ -25,7 +28,7 @@ import { isRecord } from "../extensions/agent-browser/lib/parsing.ts";
 import { buildAgentBrowserToolResultPatch } from "../extensions/agent-browser/lib/pi-tool-rendering.ts";
 import { RUNTIME_PROMPT_GUIDELINES } from "../extensions/agent-browser/lib/playbook.ts";
 
-function detailsDiagnostic<Details>(details: Details): AgentBrowserDiagnostic | undefined {
+function detailsDiagnostic(details: RuntimeValue): AgentBrowserDiagnostic | undefined {
   return isRecord(details) ? parseAgentBrowserDiagnostic(details.diagnostic) : undefined;
 }
 
@@ -36,121 +39,124 @@ function diagnose(
   return classifyAgentBrowserDiagnostic({ failureCategory, ...extra });
 }
 
+type DiagnosticContractCase = [string, AgentBrowserDiagnostic, string, string, string, boolean];
+
+const DIAGNOSTIC_CONTRACT_CASES: DiagnosticContractCase[] = [
+  [
+    "wrapper_timeout",
+    diagnose("timeout", { command: "click", timedOut: true }),
+    "wrapper_timeout",
+    "wrapper",
+    "unknown",
+    true,
+  ],
+  [
+    "condition_timeout",
+    diagnose("timeout", { command: "wait", errorText: "wait timed out" }),
+    "condition_timeout",
+    "cli",
+    "completed",
+    true,
+  ],
+  [
+    "navigation_timeout",
+    diagnose("timeout", { command: "open", errorText: "Navigation timed out" }),
+    "navigation_timeout",
+    "cli",
+    "unknown",
+    true,
+  ],
+  [
+    "ipc_timeout",
+    diagnose("timeout", {
+      command: "click",
+      errorText:
+        "agent-browser hit the upstream CLI 30s IPC read timeout while waiting for the daemon response.",
+    }),
+    "ipc_timeout",
+    "daemon",
+    "unknown",
+    true,
+  ],
+  [
+    "daemon_unavailable",
+    diagnose("upstream-error", {
+      command: "snapshot",
+      errorText: "Failed to connect to daemon: ECONNREFUSED",
+    }),
+    "daemon_unavailable",
+    "daemon",
+    "unknown",
+    true,
+  ],
+  [
+    "session_dead (tab gone)",
+    diagnose("tab-gone", { command: "click", errorText: "tab_gone: bound tab closed" }),
+    "session_dead",
+    "session",
+    "unknown",
+    false,
+  ],
+  [
+    "session_dead (text)",
+    diagnose("upstream-error", { command: "click", errorText: "browser has been closed" }),
+    "session_dead",
+    "session",
+    "unknown",
+    false,
+  ],
+  [
+    "target_missing",
+    diagnose("selector-not-found", { command: "click" }),
+    "target_missing",
+    "cli",
+    "not-executed",
+    false,
+  ],
+  [
+    "target_missing (stale ref)",
+    diagnose("stale-ref", { command: "click" }),
+    "target_missing",
+    "cli",
+    "not-executed",
+    false,
+  ],
+  [
+    "invalid_arguments",
+    diagnose("validation-error", { validationError: "bad" }),
+    "invalid_arguments",
+    "validation",
+    "not-executed",
+    false,
+  ],
+  [
+    "invalid_arguments (selector)",
+    diagnose("selector-unsupported", { command: "click" }),
+    "invalid_arguments",
+    "cli",
+    "not-executed",
+    false,
+  ],
+  [
+    "upstream_unknown",
+    diagnose("upstream-error", { command: "click", errorText: "something odd" }),
+    "upstream_unknown",
+    "unknown",
+    "unknown",
+    false,
+  ],
+  [
+    "cli_unavailable",
+    diagnose("missing-binary", { spawnError: "spawn agent-browser ENOENT" }),
+    "cli_unavailable",
+    "cli",
+    "not-executed",
+    false,
+  ],
+];
+
 test("every diagnostic code carries its documented origin, outcome, and retryability", () => {
-  const cases: Array<[string, AgentBrowserDiagnostic, string, string, string, boolean]> = [
-    [
-      "wrapper_timeout",
-      diagnose("timeout", { command: "click", timedOut: true }),
-      "wrapper_timeout",
-      "wrapper",
-      "unknown",
-      true,
-    ],
-    [
-      "condition_timeout",
-      diagnose("timeout", { command: "wait", errorText: "wait timed out" }),
-      "condition_timeout",
-      "cli",
-      "completed",
-      true,
-    ],
-    [
-      "navigation_timeout",
-      diagnose("timeout", { command: "open", errorText: "Navigation timed out" }),
-      "navigation_timeout",
-      "cli",
-      "unknown",
-      true,
-    ],
-    [
-      "ipc_timeout",
-      diagnose("timeout", {
-        command: "click",
-        errorText:
-          "agent-browser hit the upstream CLI 30s IPC read timeout while waiting for the daemon response.",
-      }),
-      "ipc_timeout",
-      "daemon",
-      "unknown",
-      true,
-    ],
-    [
-      "daemon_unavailable",
-      diagnose("upstream-error", {
-        command: "snapshot",
-        errorText: "Failed to connect to daemon: ECONNREFUSED",
-      }),
-      "daemon_unavailable",
-      "daemon",
-      "unknown",
-      true,
-    ],
-    [
-      "session_dead (tab gone)",
-      diagnose("tab-gone", { command: "click", errorText: "tab_gone: bound tab closed" }),
-      "session_dead",
-      "session",
-      "unknown",
-      false,
-    ],
-    [
-      "session_dead (text)",
-      diagnose("upstream-error", { command: "click", errorText: "browser has been closed" }),
-      "session_dead",
-      "session",
-      "unknown",
-      false,
-    ],
-    [
-      "target_missing",
-      diagnose("selector-not-found", { command: "click" }),
-      "target_missing",
-      "cli",
-      "not-executed",
-      false,
-    ],
-    [
-      "target_missing (stale ref)",
-      diagnose("stale-ref", { command: "click" }),
-      "target_missing",
-      "cli",
-      "not-executed",
-      false,
-    ],
-    [
-      "invalid_arguments",
-      diagnose("validation-error", { validationError: "bad" }),
-      "invalid_arguments",
-      "validation",
-      "not-executed",
-      false,
-    ],
-    [
-      "invalid_arguments (selector)",
-      diagnose("selector-unsupported", { command: "click" }),
-      "invalid_arguments",
-      "cli",
-      "not-executed",
-      false,
-    ],
-    [
-      "upstream_unknown",
-      diagnose("upstream-error", { command: "click", errorText: "something odd" }),
-      "upstream_unknown",
-      "unknown",
-      "unknown",
-      false,
-    ],
-    [
-      "cli_unavailable",
-      diagnose("missing-binary", { spawnError: "spawn agent-browser ENOENT" }),
-      "cli_unavailable",
-      "cli",
-      "not-executed",
-      false,
-    ],
-  ];
-  for (const [label, diagnostic, code, origin, outcome, retryable] of cases) {
+  for (const [label, diagnostic, code, origin, outcome, retryable] of DIAGNOSTIC_CONTRACT_CASES) {
     assert.equal(diagnostic.code, code, label);
     assert.equal(diagnostic.origin, origin, label);
     assert.equal(diagnostic.outcome, outcome, label);
@@ -268,7 +274,10 @@ test("category details attach a diagnostic to failures only", () => {
 
 test("parseAgentBrowserDiagnostic validates shape and round-trips", () => {
   const diagnostic = diagnose("timeout", { command: "wait", errorText: "timed out" });
-  assert.deepEqual(parseAgentBrowserDiagnostic(JSON.parse(JSON.stringify(diagnostic))), diagnostic);
+  assert.deepEqual(
+    parseAgentBrowserDiagnostic(parseJsonValue(JSON.stringify(diagnostic))),
+    diagnostic,
+  );
   assert.equal(parseAgentBrowserDiagnostic({ ...diagnostic, origin: "elsewhere" }), undefined);
   assert.equal(parseAgentBrowserDiagnostic({ ...diagnostic, retryable: "yes" }), undefined);
   assert.equal(parseAgentBrowserDiagnostic("nope"), undefined);
@@ -314,11 +323,11 @@ test("JSON-mode failures stay parseable and gain a diagnostic; successes and non
   const patched = addDiagnosticToJsonContent(failure, diagnostic, []);
   const first = patched[0];
   assert.equal(first?.type, "text");
-  const parsed: { diagnostic?: AgentBrowserDiagnostic; error?: string; success?: boolean } =
-    JSON.parse(first?.type === "text" ? first.text : "");
+  const parsed = parseJsonValue(first?.type === "text" ? first.text : "");
+  assert.ok(isRecord(parsed));
   assert.equal(parsed.success, false);
   assert.equal(parsed.error, "x");
-  assert.equal(parsed.diagnostic?.code, "wrapper_timeout");
+  assert.equal(isRecord(parsed.diagnostic) ? parsed.diagnostic.code : undefined, "wrapper_timeout");
 
   const success = [{ type: "text" as const, text: JSON.stringify({ success: true }) }];
   assert.deepEqual(addDiagnosticToJsonContent(success, diagnostic, []), success);

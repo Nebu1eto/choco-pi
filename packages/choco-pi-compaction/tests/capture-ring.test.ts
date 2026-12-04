@@ -82,7 +82,7 @@ function rig(sessionId: string, respond: (index: number) => Response) {
   const unbind = bindSessionProjection(sessionId, () => manager.buildSessionProjection().entries);
   let index = 0;
   const stream = createCapturingStreamSimple({
-    fetch: async () => respond(index++),
+    fetch: () => Promise.resolve(respond(index++)),
   });
   const context = normalizeContext({
     messages: [{ role: "user", content: "RING-PROMPT", timestamp: 0 }],

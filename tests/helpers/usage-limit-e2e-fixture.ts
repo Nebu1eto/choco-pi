@@ -12,24 +12,24 @@ import {
   type Model,
 } from "@earendil-works/pi-ai";
 import {
+  AgentSession,
   createAgentSession,
   DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
   SettingsManager,
-  type AgentSession,
   type ExtensionAPI,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 
 import type { OnUsageLimit } from "../../profile/extensions/lib/usage-limit-contract.ts";
+import { compile, num, obj, str } from "@earendil-works/pi-schema";
 import {
-  isFunction,
-  isJsonRecord,
+  isRuntimeMap,
   isString,
-  reinterpretHostValue,
   type RuntimeValue,
 } from "../../profile/extensions/lib/runtime-values.ts";
+import { globalPropertyValue, hasFunctions, ownPropertyValue } from "./runtime-load.ts";
 import type { AgentRecord } from "../../packages/choco-pi-subagents/src/types.ts";
 
 // SAFETY: Custom provider API identifiers are runtime strings accepted by registerProvider.
@@ -171,20 +171,47 @@ type ManagerRegistry = {
   getRecord(id: string): AgentRecord | undefined;
 };
 
+const agentRecordFields = compile(
+  obj(
+    {
+      id: str(),
+      type: str(),
+      description: str(),
+      status: str(),
+      toolUses: num(),
+      startedAt: num(),
+      compactionCount: num(),
+    },
+    { open: true },
+  ),
+);
+
+function isAgentRecord(value: RuntimeValue): value is AgentRecord {
+  if (!agentRecordFields.check(value)) return false;
+  const session = ownPropertyValue(value, "session");
+  return session === undefined || session instanceof AgentSession;
+}
+
 export function managerRegistry(): ManagerRegistry {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const entry = slots[Symbol.for("pi-subagents:manager")];
-  if (!isJsonRecord(entry) || !isFunction(entry.getRecord)) {
+  const entry = globalPropertyValue(Symbol.for("pi-subagents:manager"));
+  if (!hasFunctions(entry, ["getRecord"])) {
     throw new Error("pi-subagents:manager registry is not published.");
   }
-  return reinterpretHostValue<ManagerRegistry>(entry);
+  return {
+    getRecord: (id) => {
+      const record = entry.getRecord(id);
+      if (record === undefined) return undefined;
+      if (!isAgentRecord(record))
+        throw new Error(`pi-subagents:manager returned a malformed record for ${id}`);
+      return record;
+    },
+  };
 }
 
 export function usageLimitPolicyOwners(): string[] | undefined {
-  const slots = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
-  const map = slots[Symbol.for("choco-pi.usage-limit-policy")];
-  if (!(map instanceof Map)) return undefined;
-  return [...reinterpretHostValue<Map<string, RuntimeValue>>(map).keys()];
+  const map = globalPropertyValue(Symbol.for("choco-pi.usage-limit-policy"));
+  if (!isRuntimeMap(map)) return undefined;
+  return [...map.keys()].filter((owner) => isString(owner));
 }
 
 export type UsageLimitE2eOptions = {
@@ -237,7 +264,20 @@ output_transcript: false
 Answer the task in one line.
 `;
 
-export async function createUsageLimitE2e(options: UsageLimitE2eOptions): Promise<UsageLimitE2e> {
+type E2eAgentSettings = {
+  agentOnUsageLimit: UsageLimitE2eOptions["preference"];
+  chocoPi?: { subagents: NonNullable<UsageLimitE2eOptions["subagentsSettings"]> };
+};
+
+type E2eLayout = {
+  root: string;
+  agentDir: string;
+  cwd: string;
+  sessionDir: string;
+  projectPi: string;
+};
+
+async function writeE2eProfile(options: UsageLimitE2eOptions): Promise<E2eLayout> {
   const root = await mkdtemp(join(tmpdir(), "choco-usage-limit-e2e-"));
   const agentDir = join(root, "agent");
   const cwd = join(root, "project");
@@ -249,98 +289,123 @@ export async function createUsageLimitE2e(options: UsageLimitE2eOptions): Promis
     mkdir(join(projectPi, "extensions"), { recursive: true }),
     mkdir(sessionDir, { recursive: true }),
   ]);
+  const agentSettings: E2eAgentSettings = { agentOnUsageLimit: options.preference };
+  if (options.subagentsSettings !== undefined) {
+    agentSettings.chocoPi = { subagents: options.subagentsSettings };
+  }
   await Promise.all([
-    writeFile(
-      join(agentDir, "settings.json"),
-      JSON.stringify({ agentOnUsageLimit: options.preference }),
-    ),
+    writeFile(join(agentDir, "settings.json"), JSON.stringify(agentSettings)),
     writeFile(join(agentDir, "model-fallbacks.json"), JSON.stringify(FALLBACK_OVERRIDE)),
     writeFile(join(projectPi, "agents", `${E2E_AGENT_TYPE}.md`), AGENT_FILE),
-    writeFile(join(projectPi, "subagents.json"), JSON.stringify(options.subagentsSettings ?? {})),
     writeFile(join(projectPi, "settings.json"), JSON.stringify(options.projectSettings ?? {})),
     ...Object.entries(options.projectExtensions ?? {}).map(([name, source]) =>
       writeFile(join(projectPi, "extensions", name), source),
     ),
   ]);
+  return { root, agentDir, cwd, sessionDir, projectPi };
+}
 
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+function isolateProcess(layout: E2eLayout, fetchCalls: string[]): () => void {
   const previousCwd = process.cwd();
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const previousSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
   const previousFetch = globalThis.fetch;
   const previousEnv = SCRUBBED_ENV.map((name) => [name, process.env[name]] as const);
-  const fetchCalls: string[] = [];
   for (const name of SCRUBBED_ENV) delete process.env[name];
-  process.chdir(cwd);
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
-  globalThis.fetch = async (input) => {
+  process.chdir(layout.cwd);
+  process.env.PI_CODING_AGENT_DIR = layout.agentDir;
+  process.env.PI_CODING_AGENT_SESSION_DIR = layout.sessionDir;
+  globalThis.fetch = (input) => {
     fetchCalls.push(input instanceof Request ? input.url : String(input));
-    throw new Error("Network access is disabled in usage-limit end-to-end tests.");
+    return Promise.reject(new Error("Network access is disabled in usage-limit end-to-end tests."));
   };
-  const restore = (): void => {
+  return () => {
     globalThis.fetch = previousFetch;
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-    if (previousSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
-    else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessionDir;
+    restoreEnv("PI_CODING_AGENT_DIR", previousAgentDir);
+    restoreEnv("PI_CODING_AGENT_SESSION_DIR", previousSessionDir);
     for (const [name, value] of previousEnv) {
       if (value !== undefined) process.env[name] = value;
     }
     process.chdir(previousCwd);
   };
+}
 
+async function inertModelRuntime(providerIds: readonly string[]): Promise<ModelRuntime> {
+  const credentials = new InMemoryCredentialStore();
+  for (const provider of providerIds) {
+    await credentials.modify(provider, () => Promise.resolve({ type: "api_key", key: "inert" }));
+  }
+  return ModelRuntime.create({
+    credentials,
+    modelsStore: new InMemoryModelsStore(),
+    allowModelNetwork: false,
+    refreshOnCreate: false,
+    modelsPath: null,
+  });
+}
+
+function scriptedProviderIds(options: UsageLimitE2eOptions): string[] {
+  const omitted = new Set(options.omitProviders ?? []);
+  return [...new Set(FAKE_MODELS.map((model) => model.provider))].filter(
+    (provider) => !omitted.has(provider),
+  );
+}
+
+async function startE2eSession(options: UsageLimitE2eOptions, layout: E2eLayout) {
+  const { cwd, agentDir, sessionDir } = layout;
+  const providerIds = scriptedProviderIds(options);
+  const providers = new ScriptedProviders(providerIds);
+  const usageEvents: RuntimeValue[] = [];
+  let captured: ExtensionAPI | undefined;
+  const capture: ExtensionFactory = (pi) => {
+    captured = pi;
+    pi.events.on("subagents:usage_limit", (payload) => {
+      usageEvents.push(payload);
+    });
+  };
+  const settings = SettingsManager.inMemory({
+    retry: options.retry ?? { enabled: false },
+  });
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager: settings,
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [providers.factory, ...options.factories, capture],
+  });
+  await loader.reload();
+  const modelRuntime = await inertModelRuntime(providerIds);
+  const { session } = await createAgentSession({
+    cwd,
+    model: options.parentModel,
+    modelRuntime,
+    resourceLoader: loader,
+    sessionManager: SessionManager.create(cwd, sessionDir),
+    settingsManager: settings,
+    noTools: "all",
+  });
+  await session.bindExtensions({});
+  const pi = captured;
+  if (!pi) throw new Error("Capture extension did not initialise.");
+  return { session, pi, providers, usageEvents };
+}
+
+export async function createUsageLimitE2e(options: UsageLimitE2eOptions): Promise<UsageLimitE2e> {
+  const layout = await writeE2eProfile(options);
+  const { root, cwd, agentDir } = layout;
+  const fetchCalls: string[] = [];
+  const restore = isolateProcess(layout, fetchCalls);
   try {
-    const omitted = new Set(options.omitProviders ?? []);
-    const providerIds = [...new Set(FAKE_MODELS.map((model) => model.provider))].filter(
-      (provider) => !omitted.has(provider),
-    );
-    const providers = new ScriptedProviders(providerIds);
-    const usageEvents: RuntimeValue[] = [];
-    let captured: ExtensionAPI | undefined;
-    const capture: ExtensionFactory = (pi) => {
-      captured = pi;
-      pi.events.on("subagents:usage_limit", (payload) => {
-        usageEvents.push(reinterpretHostValue<RuntimeValue>(payload));
-      });
-    };
-    const settings = SettingsManager.inMemory({
-      retry: options.retry ?? { enabled: false },
-    });
-    const loader = new DefaultResourceLoader({
-      cwd,
-      agentDir,
-      settingsManager: settings,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [providers.factory, ...options.factories, capture],
-    });
-    await loader.reload();
-    const credentials = new InMemoryCredentialStore();
-    for (const provider of providerIds) {
-      await credentials.modify(provider, async () => ({ type: "api_key", key: "inert" }));
-    }
-    const modelRuntime = await ModelRuntime.create({
-      credentials,
-      modelsStore: new InMemoryModelsStore(),
-      allowModelNetwork: false,
-      refreshOnCreate: false,
-      modelsPath: null,
-    });
-    const { session } = await createAgentSession({
-      cwd,
-      model: options.parentModel,
-      modelRuntime,
-      resourceLoader: loader,
-      sessionManager: SessionManager.create(cwd, sessionDir),
-      settingsManager: settings,
-      noTools: "all",
-    });
-    await session.bindExtensions({});
-    const pi = captured;
-    if (!pi) throw new Error("Capture extension did not initialise.");
+    const { session, pi, providers, usageEvents } = await startE2eSession(options, layout);
     return {
       root,
       cwd,

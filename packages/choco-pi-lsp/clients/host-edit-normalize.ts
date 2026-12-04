@@ -68,10 +68,10 @@ export function hostWouldApplyOldText(content: string, oldText: string): HostMat
   if (o.length === 0) {
     return { wouldApply: false, occurrences: 0, usedFuzzyMatch: false };
   }
-  const exactFound = c.indexOf(o) !== -1;
+  const exactFound = c.includes(o);
   const fuzzyContent = normalizeForFuzzyMatch(c);
   const fuzzyOldText = normalizeForFuzzyMatch(o);
-  const fuzzyFound = fuzzyContent.indexOf(fuzzyOldText) !== -1;
+  const fuzzyFound = fuzzyContent.includes(fuzzyOldText);
   const occurrences = fuzzyOldText.length === 0 ? 0 : fuzzyContent.split(fuzzyOldText).length - 1;
   return {
     wouldApply: (exactFound || fuzzyFound) && occurrences === 1,

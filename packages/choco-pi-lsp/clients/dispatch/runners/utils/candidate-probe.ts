@@ -15,6 +15,10 @@ export interface CandidateSweepResult {
   evidence?: ProbeEvidence;
 }
 
+function isPathCandidate(candidate: string): boolean {
+  return candidate.includes("\\") || candidate.includes("/");
+}
+
 export async function probeAvailabilityCandidates(
   candidates: readonly string[],
   probeArgs: readonly string[],
@@ -27,18 +31,17 @@ export async function probeAvailabilityCandidates(
 
   for (const candidate of candidates) {
     try {
-      if (candidate.includes("\\") || candidate.includes("/")) {
-        if (fs.existsSync(candidate)) {
-          return {
-            foundPath: candidate,
-            sawTransient,
-            transientCause,
-            hostStallMs,
-            evidence,
-          };
-        }
-        continue;
+      const pathCandidate = isPathCandidate(candidate);
+      if (pathCandidate && fs.existsSync(candidate)) {
+        return {
+          foundPath: candidate,
+          sawTransient,
+          transientCause,
+          hostStallMs,
+          evidence,
+        };
       }
+      if (pathCandidate) continue;
       const sampler = startHostStallSampler();
       let result: Awaited<ReturnType<typeof safeSpawnAsync>>;
       let stallMs: number;

@@ -173,6 +173,20 @@ export type StarshipFooterStyleConfig = {
   extensionStatuses: ExtensionStatusesConfig;
 };
 
+type StarshipMergedSections =
+  | "contextThresholds"
+  | "pathDisplay"
+  | "segments"
+  | "gitBranch"
+  | "gitCommit"
+  | "gitMetrics";
+
+export type StarshipFooterStylePatch = Partial<
+  Omit<StarshipFooterStyleConfig, StarshipMergedSections>
+> & {
+  [Section in StarshipMergedSections]?: Partial<StarshipFooterStyleConfig[Section]>;
+};
+
 export type FooterComponentConfig = {
   style: FooterStyle;
   colorSource: ColorSource;
@@ -236,6 +250,9 @@ export type ComponentsConfig = {
   selectorBorders: SelectorBordersComponentConfig;
   footer: FooterComponentConfig;
 };
+
+export type SwitchableFeature = "editor" | "viewportIndicators" | "userMessages" | "footer";
+export type FeatureAction = "enable" | "disable" | "toggle";
 
 export type ExtensionStatusPlacement = "off" | "left" | "middle" | "right";
 export type ExtensionStatusColorMode = "zentui" | "original";

@@ -1,5 +1,16 @@
+import {
+  arr,
+  compile,
+  nullable,
+  obj,
+  opt,
+  str,
+  unknown,
+  type Static,
+} from "@earendil-works/pi-schema";
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { getCachedWebSearchConfig, loadWebSearchConfig } from "./config-loader.ts";
-import { isNumberValue, isStringValue } from "./value-guards.ts";
+import { isNumberValue, isStringValue, nonEmptyString } from "./value-guards.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./extract.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
@@ -7,43 +18,58 @@ import { redactCredential, resolveCredential } from "./credential-source.ts";
 import { classifyHttpFailure, SearchTransportError } from "./transport-error.ts";
 import {
   fetchWithCredentialRedirects,
-  getWebSearchConfigPath,
+  getWebSearchConfigLocation,
   resolveApiBaseUrl,
 } from "./utils.ts";
 
 const EXA_API_BASE_URL = "https://api.exa.ai";
 const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
-const CONFIG_PATH = getWebSearchConfigPath();
+const CONFIG_LOCATION = getWebSearchConfigLocation();
 const EXA_MCP_ADVANCED_TOOL = "web_search_advanced_exa";
 const EXA_MCP_BASIC_TOOL = "web_search_exa";
 
-interface ExaAnswerResponse {
-  answer?: string;
-  citations?: Array<{ url?: string; title?: string; text?: string; publishedDate?: string }>;
-}
+const exaOptionalText = opt(nullable(str()));
+const exaResultListSchema = opt(
+  nullable(
+    arr(
+      nullable(
+        obj(
+          {
+            title: exaOptionalText,
+            url: exaOptionalText,
+            text: opt(unknown()),
+            highlights: opt(unknown()),
+          },
+          { open: true },
+        ),
+      ),
+    ),
+  ),
+);
+const exaAnswerResponseSchema = obj(
+  { answer: exaOptionalText, citations: exaResultListSchema },
+  { open: true },
+);
+const exaSearchResponseSchema = obj({ results: exaResultListSchema }, { open: true });
+const exaMcpContentSchema = nullable(
+  arr(obj({ type: opt(unknown()), text: opt(unknown()) }, { open: true })),
+);
+const exaMcpRpcResponseSchema = obj(
+  {
+    result: opt(
+      nullable(obj({ content: opt(exaMcpContentSchema), isError: opt(unknown()) }, { open: true })),
+    ),
+    error: opt(nullable(obj({ code: opt(unknown()), message: exaOptionalText }, { open: true }))),
+  },
+  { open: true },
+);
+const isExaAnswerResponse = compile(exaAnswerResponseSchema).check;
+const isExaSearchResponse = compile(exaSearchResponseSchema).check;
+const isExaMcpRpcResponse = compile(exaMcpRpcResponseSchema).check;
 
-interface ExaSearchResponse {
-  results?: Array<{
-    title?: string;
-    url?: string;
-    publishedDate?: string;
-    author?: string;
-    text?: string;
-    highlights?: unknown;
-    highlightScores?: number[];
-  }>;
-}
-
-interface ExaMcpRpcResponse {
-  result?: {
-    content?: Array<{ type?: string; text?: string }>;
-    isError?: boolean;
-  };
-  error?: {
-    code?: number;
-    message?: string;
-  };
-}
+type ExaSearchResponse = Static<typeof exaSearchResponseSchema>;
+type ExaMcpRpcResponse = Static<typeof exaMcpRpcResponseSchema>;
+type ExaMcpContent = Static<typeof exaMcpContentSchema>;
 
 export type ExaSearchResult = SearchResponse | null;
 
@@ -171,15 +197,17 @@ function exaSearchArgs(query: string, options: ExaSearchOptions): ExaSearchArgum
   return args;
 }
 
-function normalizeHighlights(
-  value: ExaSearchResponse["results"] extends Array<infer Result> | undefined
-    ? Result extends { highlights?: infer Highlights }
-      ? Highlights
-      : never
-    : never,
-): string[] {
+function normalizeHighlights(value: RuntimeValue): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => isStringValue(item) && item.trim().length > 0);
+}
+
+type ExaSearchResultItem = NonNullable<NonNullable<ExaSearchResponse["results"]>[number]>;
+
+function searchResultExcerpt(item: ExaSearchResultItem): string {
+  const highlights = normalizeHighlights(item.highlights);
+  if (highlights.length > 0) return highlights.join(" ");
+  return isStringValue(item.text) ? item.text.trim().slice(0, 1000) : "";
 }
 
 function buildAnswerFromSearchResults(results: ExaSearchResponse["results"]): string {
@@ -188,30 +216,22 @@ function buildAnswerFromSearchResults(results: ExaSearchResponse["results"]): st
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
     if (!item?.url) continue;
-    const highlights = normalizeHighlights(item.highlights);
-    const content =
-      highlights.length > 0
-        ? highlights.join(" ")
-        : isStringValue(item.text)
-          ? item.text.trim().slice(0, 1000)
-          : "";
+    const content = searchResultExcerpt(item);
     if (!content) continue;
-    const sourceTitle = item.title || `Source ${i + 1}`;
+    const sourceTitle = nonEmptyString(item.title) ?? `Source ${i + 1}`;
     parts.push(`${content}\nSource: ${sourceTitle} (${item.url})`);
   }
   return parts.join("\n\n");
 }
 
-function mapResults(
-  results: ExaSearchResponse["results"] | ExaAnswerResponse["citations"],
-): SearchResponse["results"] {
+function mapResults(results: ExaSearchResponse["results"]): SearchResponse["results"] {
   if (!Array.isArray(results)) return [];
   const mapped: SearchResponse["results"] = [];
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
     if (!item?.url) continue;
     mapped.push({
-      title: item.title || `Source ${i + 1}`,
+      title: nonEmptyString(item.title) ?? `Source ${i + 1}`,
       url: item.url,
       snippet: "",
     });
@@ -228,7 +248,7 @@ function mapInlineContent(results: ExaSearchResponse["results"]): ExtractedConte
     )
     .map((r) => ({
       url: r.url,
-      title: r.title || "",
+      title: r.title ?? "",
       content: r.text,
       error: null,
     }));
@@ -244,14 +264,13 @@ function toSearchResponse(
   return response;
 }
 
-export async function callExaMcp(
+async function postExaMcp(
   toolName: string,
   args: ExaMcpArguments,
   signal?: AbortSignal,
-): Promise<string> {
-  let response: Response;
+): Promise<Response> {
   try {
-    response = await fetch(`${EXA_MCP_URL}?tools=${toolName}`, {
+    return await fetch(`${EXA_MCP_URL}?tools=${toolName}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -280,92 +299,108 @@ export async function callExaMcp(
       { retryable: true },
     );
   }
+}
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    if (response.status === 429) {
-      throw new SearchTransportError(
-        "Exa MCP",
-        "quota",
-        `Exa MCP rate limit reached (429). Add "exaApiKey" to ${CONFIG_PATH} for unthrottled Exa search: ${errorText.slice(0, 200)}`,
-        { status: response.status, retryable: true },
-      );
-    }
+async function assertExaMcpResponseOk(response: Response): Promise<void> {
+  if (response.ok) return;
+  const errorText = await response.text();
+  if (response.status === 429) {
     throw new SearchTransportError(
       "Exa MCP",
-      classifyHttpFailure(response.status),
-      `Exa MCP error ${response.status}: ${errorText.slice(0, 300)}`,
-      { status: response.status, retryable: response.status >= 500 },
+      "quota",
+      `Exa MCP rate limit reached (429). Add "exaApiKey" to ${CONFIG_LOCATION} for unthrottled Exa search: ${errorText.slice(0, 200)}`,
+      { status: response.status, retryable: true },
     );
   }
+  throw new SearchTransportError(
+    "Exa MCP",
+    classifyHttpFailure(response.status),
+    `Exa MCP error ${response.status}: ${errorText.slice(0, 300)}`,
+    { status: response.status, retryable: response.status >= 500 },
+  );
+}
 
-  const body = await response.text();
-  const dataLines = body.split("\n").filter((line) => line.startsWith("data:"));
+function parseExaMcpCandidate(payload: string): ExaMcpRpcResponse | null {
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!isExaMcpRpcResponse(candidate)) return null;
+  return candidate.result || candidate.error ? candidate : null;
+}
 
-  let parsed: ExaMcpRpcResponse | null = null;
-  for (const line of dataLines) {
+function parseExaMcpRpcResponse(body: string): ExaMcpRpcResponse | null {
+  for (const line of body.split("\n")) {
+    if (!line.startsWith("data:")) continue;
     const payload = line.slice(5).trim();
     if (!payload) continue;
-    try {
-      // SAFETY: Exa MCP JSON-RPC responses own the optional result/error envelope consumed below.
-      const candidate = JSON.parse(payload) as ExaMcpRpcResponse;
-      if (candidate?.result || candidate?.error) {
-        parsed = candidate;
-        break;
-      }
-    } catch {}
+    const candidate = parseExaMcpCandidate(payload);
+    if (candidate) return candidate;
   }
+  return parseExaMcpCandidate(body);
+}
 
-  if (!parsed) {
-    try {
-      // SAFETY: Exa MCP JSON-RPC responses own the optional result/error envelope consumed below.
-      const candidate = JSON.parse(body) as ExaMcpRpcResponse;
-      if (candidate?.result || candidate?.error) {
-        parsed = candidate;
-      }
-    } catch {}
+function findExaMcpText(
+  content: ExaMcpContent | undefined,
+  requireVisibleText: boolean,
+): string | undefined {
+  for (const item of content ?? []) {
+    if (item.type !== "text" || !isStringValue(item.text)) continue;
+    if (requireVisibleText && item.text.trim().length === 0) continue;
+    return item.text;
   }
+  return undefined;
+}
 
-  if (!parsed) {
-    throw new SearchTransportError("Exa MCP", "response", "Exa MCP returned an empty response");
-  }
-
+function extractExaMcpText(parsed: ExaMcpRpcResponse): string {
   if (parsed.error) {
     const code = isNumberValue(parsed.error.code) ? ` ${parsed.error.code}` : "";
-    const message = parsed.error.message || "Unknown error";
+    const message = nonEmptyString(parsed.error.message) ?? "Unknown error";
     throw new SearchTransportError("Exa MCP", "request", `Exa MCP error${code}: ${message}`);
   }
-
   if (parsed.result?.isError) {
-    const message = parsed.result.content
-      ?.find((item) => item.type === "text" && isStringValue(item.text))
-      ?.text?.trim();
-    throw new SearchTransportError("Exa MCP", "request", message || "Exa MCP returned an error");
+    const message = findExaMcpText(parsed.result.content, false)?.trim();
+    throw new SearchTransportError(
+      "Exa MCP",
+      "request",
+      nonEmptyString(message) ?? "Exa MCP returned an error",
+    );
   }
-
-  const text = parsed.result?.content?.find(
-    (item) => item.type === "text" && isStringValue(item.text) && item.text.trim().length > 0,
-  )?.text;
-
+  const text = findExaMcpText(parsed.result?.content, true);
   if (!text) {
     throw new SearchTransportError("Exa MCP", "response", "Exa MCP returned empty content");
   }
-
   return text;
+}
+
+export async function callExaMcp(
+  toolName: string,
+  args: ExaMcpArguments,
+  signal?: AbortSignal,
+): Promise<string> {
+  const response = await postExaMcp(toolName, args, signal);
+  await assertExaMcpResponseOk(response);
+  const parsed = parseExaMcpRpcResponse(await response.text());
+  if (!parsed) {
+    throw new SearchTransportError("Exa MCP", "response", "Exa MCP returned an empty response");
+  }
+  return extractExaMcpText(parsed);
 }
 
 function parseMcpResults(text: string): McpParsedResult[] | null {
   const blocks = text.split(/(?=^Title: )/m).filter((block) => block.trim().length > 0);
   const parsed = blocks
     .map((block) => {
-      const title = block.match(/^Title: (.+)/m)?.[1]?.trim() ?? "";
-      const url = block.match(/^URL: (.+)/m)?.[1]?.trim() ?? "";
+      const title = /^Title: (.+)/m.exec(block)?.[1]?.trim() ?? "";
+      const url = /^URL: (.+)/m.exec(block)?.[1]?.trim() ?? "";
       let content = "";
       const textStart = block.indexOf("\nText: ");
       if (textStart >= 0) {
         content = block.slice(textStart + 7).trim();
       } else {
-        const hlMatch = block.match(/\nHighlights:\s*\n/);
+        const hlMatch = /\nHighlights:\s*\n/.exec(block);
         if (hlMatch?.index != null) {
           content = block.slice(hlMatch.index + hlMatch[0].length).trim();
         }
@@ -433,13 +468,15 @@ function isAbortMessage(message: string): boolean {
 }
 
 function parseJsonMcpResults(text: string): ExaSearchResponse["results"] | null {
+  let parsed: unknown;
   try {
-    // SAFETY: The advanced Exa MCP tool returns the documented Exa search response envelope.
-    const results = (JSON.parse(text) as ExaSearchResponse).results;
-    return Array.isArray(results) && results.length > 0 ? results : null;
+    parsed = JSON.parse(text);
   } catch {
     return null;
   }
+  if (!isExaSearchResponse(parsed)) return null;
+  const results = parsed.results;
+  return Array.isArray(results) && results.length > 0 ? results : null;
 }
 
 async function searchWithExaMcpTool(
@@ -534,108 +571,141 @@ export async function searchWithExa(
   return searchWithExaApi(query, options, apiKey);
 }
 
+function usesExaSearchEndpoint(options: ExaSearchOptions): boolean {
+  return (
+    options.answerMode === "results" ||
+    options.answerMode === "both" ||
+    !!options.exaSearchType ||
+    !!options.includeContent ||
+    !!options.recencyFilter ||
+    !!options.domainFilter?.length ||
+    !!(options.numResults && options.numResults !== 5)
+  );
+}
+
+interface ExaApiRequest {
+  apiKey: string;
+  body: string;
+  signal?: AbortSignal;
+  url: string;
+}
+
+interface ExaApiReply {
+  body: unknown;
+  status: number;
+}
+
+async function postExaApi(request: ExaApiRequest): Promise<ExaApiReply> {
+  const response = await fetchWithCredentialRedirects(
+    request.url,
+    {
+      method: "POST",
+      headers: exaApiHeaders(request.apiKey),
+      body: request.body,
+      signal: requestSignal(request.signal),
+    },
+    ["x-api-key"],
+  );
+  if (!response.ok) {
+    const errorText = redactCredential(await response.text(), request.apiKey);
+    throw new SearchTransportError(
+      "Exa API",
+      classifyHttpFailure(response.status),
+      `Exa API error ${response.status}: ${errorText.slice(0, 300)}`,
+      { status: response.status, retryable: response.status >= 500 || response.status === 429 },
+    );
+  }
+  const body: unknown = await response.json();
+  return { body, status: response.status };
+}
+
+function invalidExaApiResponse(endpoint: string): SearchTransportError {
+  return new SearchTransportError(
+    "Exa API",
+    "response",
+    `Exa API returned an invalid ${endpoint} response`,
+  );
+}
+
+interface ExaApiCall {
+  activityId: string;
+  apiBaseUrl: string;
+  apiKey: string;
+  options: ExaSearchOptions;
+  query: string;
+}
+
+async function requestExaAnswer(call: ExaApiCall): Promise<SearchResponse> {
+  const reply = await postExaApi({
+    apiKey: call.apiKey,
+    body: JSON.stringify({ query: call.query }),
+    signal: call.options.signal,
+    url: `${call.apiBaseUrl}/answer`,
+  });
+  if (!isExaAnswerResponse(reply.body)) throw invalidExaApiResponse("/answer");
+  activityMonitor.logComplete(call.activityId, reply.status);
+  return {
+    answer: reply.body.answer ?? "",
+    results: mapResults(reply.body.citations),
+  };
+}
+
+async function requestExaSearch(call: ExaApiCall): Promise<SearchResponse> {
+  const { options } = call;
+  const reply = await postExaApi({
+    apiKey: call.apiKey,
+    body: JSON.stringify({
+      ...exaSearchArgs(call.query, options),
+      contents: options.includeContent ? { text: true, highlights: true } : { highlights: true },
+    }),
+    signal: options.signal,
+    url: `${call.apiBaseUrl}/search`,
+  });
+  if (!isExaSearchResponse(reply.body)) throw invalidExaApiResponse("/search");
+  activityMonitor.logComplete(call.activityId, reply.status);
+  const results = reply.body.results;
+  return toSearchResponse(
+    buildAnswerFromSearchResults(results),
+    mapResults(results),
+    options.includeContent ? mapInlineContent(results) : null,
+  );
+}
+
+function toExaApiTransportError(
+  cause: unknown,
+  apiKey: string,
+  activityId: string,
+  signal?: AbortSignal,
+): SearchTransportError {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  const redactedMessage = redactCredential(message, apiKey);
+  if (signal?.aborted) {
+    activityMonitor.logComplete(activityId, 0);
+    return new SearchTransportError("Exa API", "cancelled", "Exa API request was cancelled");
+  }
+  activityMonitor.logError(activityId, redactedMessage);
+  if (!(cause instanceof SearchTransportError)) {
+    return new SearchTransportError("Exa API", "network", redactedMessage, { retryable: true });
+  }
+  if (redactedMessage === message) return cause;
+  return new SearchTransportError("Exa API", cause.kind, redactedMessage, {
+    status: cause.status,
+    retryable: cause.retryable,
+  });
+}
+
 export async function searchWithExaApi(
   query: string,
   options: ExaSearchOptions,
   resolvedApiKey: string,
 ): Promise<SearchResponse> {
-  const apiKey = resolvedApiKey;
   const apiBaseUrl = getApiBaseUrl();
-  const useSearch =
-    options.answerMode === "results" ||
-    options.answerMode === "both" ||
-    !!options.exaSearchType ||
-    options.includeContent ||
-    !!options.recencyFilter ||
-    !!options.domainFilter?.length ||
-    !!(options.numResults && options.numResults !== 5);
-
   const activityId = activityMonitor.logStart({ type: "api", query });
-
+  const call: ExaApiCall = { activityId, apiBaseUrl, apiKey: resolvedApiKey, options, query };
   try {
-    if (!useSearch) {
-      const response = await fetchWithCredentialRedirects(
-        `${apiBaseUrl}/answer`,
-        {
-          method: "POST",
-          headers: exaApiHeaders(apiKey),
-          body: JSON.stringify({ query }),
-          signal: requestSignal(options.signal),
-        },
-        ["x-api-key"],
-      );
-
-      if (!response.ok) {
-        const errorText = redactCredential(await response.text(), apiKey);
-        throw new SearchTransportError(
-          "Exa API",
-          classifyHttpFailure(response.status),
-          `Exa API error ${response.status}: ${errorText.slice(0, 300)}`,
-          { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-        );
-      }
-
-      // SAFETY: A successful Exa /answer response follows the documented answer and citations envelope.
-      const data = (await response.json()) as ExaAnswerResponse;
-      activityMonitor.logComplete(activityId, response.status);
-      return {
-        answer: data.answer || "",
-        results: mapResults(data.citations),
-      };
-    }
-
-    const response = await fetchWithCredentialRedirects(
-      `${apiBaseUrl}/search`,
-      {
-        method: "POST",
-        headers: exaApiHeaders(apiKey),
-        body: JSON.stringify({
-          ...exaSearchArgs(query, options),
-          contents: options.includeContent
-            ? { text: true, highlights: true }
-            : { highlights: true },
-        }),
-        signal: requestSignal(options.signal),
-      },
-      ["x-api-key"],
-    );
-
-    if (!response.ok) {
-      const errorText = redactCredential(await response.text(), apiKey);
-      throw new SearchTransportError(
-        "Exa API",
-        classifyHttpFailure(response.status),
-        `Exa API error ${response.status}: ${errorText.slice(0, 300)}`,
-        { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-      );
-    }
-
-    // SAFETY: A successful Exa /search response follows the documented results envelope.
-    const data = (await response.json()) as ExaSearchResponse;
-    activityMonitor.logComplete(activityId, response.status);
-
-    return toSearchResponse(
-      buildAnswerFromSearchResults(data.results),
-      mapResults(data.results),
-      options.includeContent ? mapInlineContent(data.results) : null,
-    );
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const redactedMessage = redactCredential(message, apiKey);
-    if (options.signal?.aborted) {
-      activityMonitor.logComplete(activityId, 0);
-      throw new SearchTransportError("Exa API", "cancelled", "Exa API request was cancelled");
-    } else {
-      activityMonitor.logError(activityId, redactedMessage);
-    }
-    if (err instanceof SearchTransportError && redactedMessage === message) throw err;
-    throw new SearchTransportError(
-      "Exa API",
-      err instanceof SearchTransportError ? err.kind : "network",
-      redactedMessage,
-      err instanceof SearchTransportError
-        ? { status: err.status, retryable: err.retryable }
-        : { retryable: true },
-    );
+    if (usesExaSearchEndpoint(options)) return await requestExaSearch(call);
+    return await requestExaAnswer(call);
+  } catch (cause: unknown) {
+    throw toExaApiTransportError(cause, resolvedApiKey, activityId, options.signal);
   }
 }

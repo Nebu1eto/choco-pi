@@ -97,7 +97,7 @@ async function withBrowser(
         return result.details.stateId;
       },
       async act(stateId, actions, extra = {}, signal) {
-        return await executeAct("act", { stateId, actions, ...extra }, signal, undefined, ctx);
+        return executeAct("act", { stateId, actions, ...extra }, signal, undefined, ctx);
       },
     });
   } finally {
@@ -154,122 +154,133 @@ function messageMatches(pattern: RegExp): (error: Error) => boolean {
 
 const NOTHING_SENT = /^act_ui action (\d+) \((\w+)\): .* Nothing was sent\.$/s;
 
+interface PreflightRejection {
+  actions: UiAction[];
+  message: RegExp;
+}
+
+const PREFLIGHT_REJECTIONS: PreflightRejection[] = [
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "press", ref: "@e4" },
+    ],
+    message:
+      /^act_ui action 2 \(press\): Browser press ref '@e4' is in state \S+ but is not an actionable control/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "click", ref: "@e99" },
+    ],
+    message: /^act_ui action 2 \(click\): Browser click ref '@e99' is not in state /,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "click", ref: "@e2", button: "right" },
+    ],
+    message: /^act_ui action 2 \(click\): Browser ref clicks support only the left button/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "moveMouse", ref: "@e2" },
+    ],
+    message: /^act_ui action 2 \(move_mouse\): Browser move_mouse takes x and y only/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "scroll", x: 10, y: 10, scrollY: 50 },
+    ],
+    message: /^act_ui action 2 \(scroll\): Browser scroll does not take x\/y/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "keypress", keys: ["option", "right"] },
+    ],
+    message:
+      /^act_ui action 2 \(keypress\): Browser keypress cannot send "right": browser pages take DOM key values/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "keypress", keys: ["cmd+a"] },
+    ],
+    message: /^act_ui action 2 \(keypress\): Browser keypress cannot send "cmd\+a"/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "keypress", keys: ["cmd", "Shift"] },
+    ],
+    message:
+      /^act_ui action 2 \(keypress\): Browser keypress keys \["cmd","Shift"\] are only modifiers/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "click", x: 800, y: 10 },
+    ],
+    message:
+      /^act_ui action 2 \(click\): click \(800, 10\) is outside the page viewport, 800x600 CSS pixels/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      {
+        action: "drag",
+        path: [
+          { x: 10, y: 10 },
+          { x: 10, y: -1 },
+        ],
+      },
+    ],
+    message: /^act_ui action 2 \(drag\): Drag point 2 \(10, -1\) is outside the page viewport/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      {
+        action: "drag",
+        path: [
+          { x: 10, y: 10 },
+          { x: Number.NaN, y: 5 },
+        ],
+      },
+    ],
+    message: /^act_ui action 2 \(drag\): Drag point 2 requires finite x and y coordinates/,
+  },
+  {
+    actions: [
+      { action: "typeText", text: "a" },
+      { action: "moveMouse", x: 5, y: 700 },
+    ],
+    message: /^act_ui action 2 \(move_mouse\): move_mouse \(5, 700\) is outside the page viewport/,
+  },
+];
+
+async function assertRejectedBeforeSending(
+  browser: Browser,
+  { actions, message }: PreflightRejection,
+): Promise<void> {
+  const stateId = await browser.observe();
+  const start = browser.fake.commands.length;
+  await assert.rejects(browser.act(stateId, actions), (error: Error) => {
+    assert.match(error.message, message);
+    assert.match(error.message, NOTHING_SENT);
+    return true;
+  });
+  assert.deepEqual(browser.fake.inputCommands(start), [], "nothing was sent");
+  await assertUsable(browser, stateId);
+}
+
 test("browser batches are validated before anything is sent and keep the state usable", async () => {
   await withBrowser({}, async (browser) => {
-    const cases: Array<{ actions: UiAction[]; message: RegExp }> = [
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "press", ref: "@e4" },
-        ],
-        message:
-          /^act_ui action 2 \(press\): Browser press ref '@e4' is in state \S+ but is not an actionable control/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "click", ref: "@e99" },
-        ],
-        message: /^act_ui action 2 \(click\): Browser click ref '@e99' is not in state /,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "click", ref: "@e2", button: "right" },
-        ],
-        message: /^act_ui action 2 \(click\): Browser ref clicks support only the left button/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "moveMouse", ref: "@e2" },
-        ],
-        message: /^act_ui action 2 \(move_mouse\): Browser move_mouse takes x and y only/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "scroll", x: 10, y: 10, scrollY: 50 },
-        ],
-        message: /^act_ui action 2 \(scroll\): Browser scroll does not take x\/y/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "keypress", keys: ["option", "right"] },
-        ],
-        message:
-          /^act_ui action 2 \(keypress\): Browser keypress cannot send "right": browser pages take DOM key values/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "keypress", keys: ["cmd+a"] },
-        ],
-        message: /^act_ui action 2 \(keypress\): Browser keypress cannot send "cmd\+a"/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "keypress", keys: ["cmd", "Shift"] },
-        ],
-        message:
-          /^act_ui action 2 \(keypress\): Browser keypress keys \["cmd","Shift"\] are only modifiers/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "click", x: 800, y: 10 },
-        ],
-        message:
-          /^act_ui action 2 \(click\): click \(800, 10\) is outside the page viewport, 800x600 CSS pixels/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          {
-            action: "drag",
-            path: [
-              { x: 10, y: 10 },
-              { x: 10, y: -1 },
-            ],
-          },
-        ],
-        message: /^act_ui action 2 \(drag\): Drag point 2 \(10, -1\) is outside the page viewport/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          {
-            action: "drag",
-            path: [
-              { x: 10, y: 10 },
-              { x: Number.NaN, y: 5 },
-            ],
-          },
-        ],
-        message: /^act_ui action 2 \(drag\): Drag point 2 requires finite x and y coordinates/,
-      },
-      {
-        actions: [
-          { action: "typeText", text: "a" },
-          { action: "moveMouse", x: 5, y: 700 },
-        ],
-        message:
-          /^act_ui action 2 \(move_mouse\): move_mouse \(5, 700\) is outside the page viewport/,
-      },
-    ];
-    for (const { actions, message } of cases) {
-      const stateId = await browser.observe();
-      const start = browser.fake.commands.length;
-      await assert.rejects(browser.act(stateId, actions), (error: Error) => {
-        assert.match(error.message, message);
-        assert.match(error.message, NOTHING_SENT);
-        return true;
-      });
-      assert.deepEqual(browser.fake.inputCommands(start), [], "nothing was sent");
-      await assertUsable(browser, stateId);
-    }
+    for (const rejection of PREFLIGHT_REJECTIONS)
+      await assertRejectedBeforeSending(browser, rejection);
     const stateId = await browser.observe();
     await assert.rejects(
       browser.act(stateId, [{ action: "moveMouse", ref: "@e2" }]),
@@ -336,7 +347,9 @@ test("the read-only preflight refuses stale refs and a missing page before sendi
     const controller = new AbortController();
     browser.fake.hold = (command) => {
       if (command.method !== "DOM.resolveNode") return false;
-      queueMicrotask(() => controller.abort());
+      queueMicrotask(() => {
+        controller.abort();
+      });
       return true;
     };
     start = browser.fake.commands.length;
@@ -600,7 +613,9 @@ test("browser keypress with a ref focuses the node first; keyboard input without
     await browser.act(stateId, [{ action: "keypress", ref: "@e3", keys: ["shift", "Tab"] }]);
     const sent = browser.fake.inputCommands(start);
     assert.equal(sent[0]?.method, "Runtime.callFunctionOn");
-    assert.match(String(sent[0]?.params.functionDeclaration), /this\.focus\(\)/);
+    const focusDeclaration = sent[0]?.params.functionDeclaration;
+    assert.ok(isString(focusDeclaration));
+    assert.match(focusDeclaration, /this\.focus\(\)/);
     assert.deepEqual(
       sent
         .slice(1)
@@ -660,7 +675,9 @@ test("an abort after delivered actions still rejects and invalidates the base st
     const controller = new AbortController();
     browser.fake.respond = (command) => {
       if (command.method === "Input.insertText" && command.params.text === "a")
-        queueMicrotask(() => controller.abort());
+        queueMicrotask(() => {
+          controller.abort();
+        });
       return undefined;
     };
     await assert.rejects(
@@ -874,8 +891,10 @@ test("a ref click or press focuses its target before clicking, as a real click d
       await browser.act(stateId, [action, { action: "typeText", text: "into-focus" }]);
       const clicks = browser.fake.commands.slice(start).filter(isRefClick);
       assert.equal(clicks.length, 1, action.action);
+      const clickDeclaration = clicks[0]?.params.functionDeclaration;
+      assert.ok(isString(clickDeclaration), action.action);
       assert.deepEqual(
-        runOnFakeElement(String(clicks[0]?.params.functionDeclaration)),
+        runOnFakeElement(clickDeclaration),
         ["scrollIntoView", "focus(preventScroll)", "click"],
         `${action.action} focuses before it clicks`,
       );

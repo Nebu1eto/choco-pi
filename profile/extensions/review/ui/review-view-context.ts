@@ -90,6 +90,82 @@ export function restoreCommentContext(ctx: ReviewContext): void {
   ).catch(() => {});
 }
 
+type ReviewComment = ReviewContext["record"]["comments"][number];
+
+type ReviewFile = DiffModel["files"][number];
+
+type ReviewHunk = ReviewFile["hunks"][number];
+
+type EdgeRead = Awaited<ReturnType<typeof expandHunkContext>>;
+
+type RestoreOutcome = "restored" | "unrestored" | "stale";
+
+async function readBothEdges(
+  ctx: ReviewContext,
+  model: DiffModel,
+  file: ReviewFile,
+  hunk: ReviewHunk,
+  expansion: HunkExpansion,
+): Promise<[EdgeRead, EdgeRead] | undefined> {
+  const edge = (side: "above" | "below") =>
+    expandHunkContext({
+      cwd: ctx.options.reviewRoot,
+      model,
+      file,
+      hunk,
+      edge: side,
+      expansion,
+      expandedContext: ctx.expansions,
+      runner: ctx.options.execRunner,
+    });
+  try {
+    return await Promise.all([edge("above"), edge("below")]);
+  } catch {
+    return undefined;
+  }
+}
+
+function placesComment(
+  ctx: ReviewContext,
+  model: DiffModel,
+  comment: ReviewComment,
+  hunk: ReviewHunk,
+  expansion: HunkExpansion,
+): boolean {
+  const trial = hunkWithExpandedContext(hunk, expansion);
+  const found = locateComment(comment, model, {
+    shown: (candidate) => (candidate.id === hunk.id ? trial : shownHunk(ctx, candidate)),
+  });
+  return found.status === "placed" && found.hunkId === hunk.id;
+}
+
+async function restoreCommentExpansion(
+  ctx: ReviewContext,
+  model: DiffModel,
+  comment: ReviewComment,
+  current: () => boolean,
+): Promise<RestoreOutcome> {
+  const file = model.files.find((entry) => entry.path === comment.path);
+  const hunk = file?.hunks.find((entry) => entry.id === comment.anchor.hunkHash);
+  if (!file || !hunk || isHidden(ctx, file.path)) return "unrestored";
+  const before = ctx.expansions.get(hunk.id);
+  let expansion = before ?? { above: [], below: [] };
+  for (let step = 0; step < EXPANSION_LIMIT / EXPANSION_STEP; step += 1) {
+    const read = await readBothEdges(ctx, model, file, hunk, expansion);
+    if (!read) break;
+    if (!current()) return "stale";
+    if (ctx.expansions.get(hunk.id) !== before) break;
+    const [above, below] = read;
+    if (above.addedLines + below.addedLines === 0) break;
+    expansion = { above: above.expansion.above, below: below.expansion.below };
+    if (placesComment(ctx, model, comment, hunk, expansion)) {
+      setExpansion(ctx, hunk.id, expansion);
+      return "restored";
+    }
+  }
+  return "unrestored";
+}
+
 export async function readCommentContext(
   ctx: ReviewContext,
   started: number,
@@ -101,44 +177,9 @@ export async function readCommentContext(
   let restored = false;
   for (const comment of ctx.record.comments) {
     if (!targets.has(comment.id)) continue;
-    const file = model.files.find((entry) => entry.path === comment.path);
-    const hunk = file?.hunks.find((entry) => entry.id === comment.anchor.hunkHash);
-    if (!file || !hunk || isHidden(ctx, file.path)) continue;
-    const before = ctx.expansions.get(hunk.id);
-    let expansion = before ?? { above: [], below: [] };
-    for (let step = 0; step < EXPANSION_LIMIT / EXPANSION_STEP; step += 1) {
-      const edge = (side: "above" | "below") =>
-        expandHunkContext({
-          cwd: ctx.options.reviewRoot,
-          model,
-          file,
-          hunk,
-          edge: side,
-          expansion,
-          expandedContext: ctx.expansions,
-          runner: ctx.options.execRunner,
-        });
-      let read: [Awaited<ReturnType<typeof edge>>, Awaited<ReturnType<typeof edge>>];
-      try {
-        read = await Promise.all([edge("above"), edge("below")]);
-      } catch {
-        break;
-      }
-      if (!current()) return;
-      if (ctx.expansions.get(hunk.id) !== before) break;
-      const [above, below] = read;
-      if (above.addedLines + below.addedLines === 0) break;
-      expansion = { above: above.expansion.above, below: below.expansion.below };
-      const trial = hunkWithExpandedContext(hunk, expansion);
-      const found = locateComment(comment, model, {
-        shown: (candidate) => (candidate.id === hunk.id ? trial : shownHunk(ctx, candidate)),
-      });
-      if (found.status === "placed" && found.hunkId === hunk.id) {
-        setExpansion(ctx, hunk.id, expansion);
-        restored = true;
-        break;
-      }
-    }
+    const outcome = await restoreCommentExpansion(ctx, model, comment, current);
+    if (outcome === "stale") return;
+    if (outcome === "restored") restored = true;
   }
   if (!restored || !current()) return;
   followComments(ctx);

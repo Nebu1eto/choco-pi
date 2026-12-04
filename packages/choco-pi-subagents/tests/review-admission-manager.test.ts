@@ -34,7 +34,9 @@ interface Setup {
 
 async function setup(t: TestContext): Promise<Setup> {
   const env = await createUsageLimitEnv();
-  t.after(() => env.dispose());
+  t.after(() => {
+    env.dispose();
+  });
   const dir = await mkdtemp(join(tmpdir(), "choco-pi-review-admission-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const h = harness();
@@ -112,7 +114,9 @@ test("a ticket starts a reviewer once and is then spent", async (t) => {
 test("a queued reviewer is admitted once at spawn, not again at drain", async (t) => {
   const s = await setup(t);
   const small = harness({ maxConcurrent: 1 });
-  t.after(() => small.manager.dispose());
+  t.after(() => {
+    small.manager.dispose();
+  });
   const ctx = s.env.context();
   small.manager.spawn(s.env.pi, ctx, "implementer", "first", background);
   const id = small.manager.spawn(s.env.pi, ctx, "reviewer", "second", {
@@ -241,7 +245,9 @@ test("the RPC spawn path returns an error envelope for a reviewer and still serv
     getCtx: () => s.env.context(),
     manager: s.manager,
   });
-  t.after(() => handle.unsubSpawn());
+  t.after(() => {
+    handle.unsubSpawn();
+  });
   const spawn = handlers.get("subagents:rpc:spawn");
   assert.ok(spawn);
 

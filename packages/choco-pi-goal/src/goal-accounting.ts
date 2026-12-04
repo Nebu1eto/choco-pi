@@ -48,7 +48,7 @@ export function createGoalAccounting(deps: GoalAccountingDeps) {
   const beginAccounting = (): void => {
     const goal = deps.getGoal();
     const accounting = deps.getAccounting();
-    if (!goal || goal.status !== "active") {
+    if (goal?.status !== "active") {
       clearActiveAccounting();
       return;
     }

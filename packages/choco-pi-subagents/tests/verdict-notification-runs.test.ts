@@ -1,37 +1,25 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import type {
-  AgentSession,
-  ExtensionAPI,
-  ExtensionContext,
-  MessageRenderer,
-  Theme,
-} from "@earendil-works/pi-coding-agent";
+import type { AgentSession, MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { AgentManager, type AgentManagerRunner } from "../src/agent-manager.ts";
 import subagentsExtension from "../src/index.ts";
 import { NUDGE_HOLD_MS } from "../src/notification-gate.ts";
-import type { NotificationDetails } from "../src/types.ts";
-import { compile } from "@earendil-works/pi-schema";
+import { arr, compile, obj, opt, type Static, str, unknown } from "@earendil-works/pi-schema";
 import { KeptReplySchema } from "../src/delegation-render.ts";
+import { ownMethod } from "./fixtures/own-method.ts";
+import { loadExtensionHost } from "./fixtures/extension-host.ts";
+import { PlainTheme } from "./fixtures/theme.ts";
+import { isString } from "../src/value-guards.ts";
 
-function asExtensionAPI(value: RuntimeValue): ExtensionAPI {
-  // SAFETY: The host fixture implements the registration and delivery methods the extension uses here.
-  return value as ExtensionAPI;
-}
+const NoticeDetails = obj({ status: str(), others: opt(arr(unknown())) }, { open: true });
+const isNoticeDetails = compile(NoticeDetails).check;
 
-function partialFixture<T extends object>(value: Partial<T>): T {
-  // SAFETY: Fixtures supply only the host members exercised by the extension here.
-  return value as T;
-}
-
-type RuntimeValue = {} | null | undefined;
-type LifecycleHandler = (...args: RuntimeValue[]) => RuntimeValue | Promise<RuntimeValue>;
 interface Notice {
   customType: string;
   content: string;
   display: boolean;
-  details: NotificationDetails;
+  details: Static<typeof NoticeDetails>;
 }
 
 const FENCE = "\u0060\u0060\u0060";
@@ -63,11 +51,7 @@ function reply(prefix: string, verdict: "FINDINGS" | "NO_FINDINGS"): string {
   return prefix + FENCE + "choco-pi-review\n" + JSON.stringify(block, null, 2) + "\n" + FENCE;
 }
 
-const theme = partialFixture<Theme>({
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-  getBgAnsi: () => "",
-});
+const theme = new PlainTheme();
 
 interface ManagerHolder {
   current?: AgentManager;
@@ -78,51 +62,20 @@ interface Pending {
   settle: (text: string) => void;
 }
 
-async function host(t: TestContext) {
-  const handlers = new Map<string, LifecycleHandler>();
-  const notices: Notice[] = [];
-  let renderer: MessageRenderer<NotificationDetails> | undefined;
-  const pi = asExtensionAPI({
-    events: partialFixture<ExtensionAPI["events"]>({
-      emit: () => undefined,
-      on: () => () => undefined,
-    }),
-    on: (name: string, handler: LifecycleHandler) => handlers.set(name, handler),
-    registerCommand: () => undefined,
-    registerMessageRenderer: <T>(customType: string, render: MessageRenderer<T>) => {
-      if (customType !== "subagent-notification") return;
-      // SAFETY: the subagent-notification renderer is registered with NotificationDetails.
-      renderer = render as MessageRenderer<NotificationDetails>;
-    },
-    registerTool: () => undefined,
-    appendEntry: () => undefined,
-    sendMessage: (message: RuntimeValue) => {
-      // SAFETY: the extension sends subagent-notification messages with NotificationDetails.
-      notices.push(message as Notice);
-    },
-  });
-  await subagentsExtension(pi);
-  const key = Symbol.for("pi-subagents:manager");
-  // SAFETY: Root activation owns this documented manager slot in this isolated test process.
-  const registry = globalThis as typeof globalThis & {
-    [key: symbol]: Pick<AgentManager, "spawn"> | undefined;
-  };
-  const rootManager = registry[key];
-  assert.ok(rootManager);
-  const pending: Pending[] = [];
-  const session = partialFixture<AgentSession>({ dispose: () => undefined });
-  const runner: AgentManagerRunner = {
+function pendingRunner(session: AgentSession, pending: Pending[]): AgentManagerRunner {
+  return {
     runAgent(_ctx, _type, _prompt, options) {
       return new Promise((resolve) => {
         pending.push({
           kind: "run",
-          settle: (text) =>
+          settle: (text) => {
             resolve({
               responseText: text,
               session,
               aborted: options.signal?.aborted === true,
               steered: false,
-            }),
+            });
+          },
         });
       });
     },
@@ -130,13 +83,18 @@ async function host(t: TestContext) {
       return new Promise((resolve) => {
         pending.push({
           kind: "resume",
-          settle: (text) => resolve({ text, aborted: options?.signal?.aborted === true }),
+          settle: (text) => {
+            resolve({ text, aborted: options?.signal?.aborted === true });
+          },
         });
       });
     },
   };
+}
+
+function captureSpawningManager(t: TestContext, runner: AgentManagerRunner): ManagerHolder {
   const holder: ManagerHolder = {};
-  const spawn = AgentManager.prototype.spawn;
+  const spawn = ownMethod(AgentManager.prototype, "spawn");
   t.mock.method(
     AgentManager.prototype,
     "spawn",
@@ -147,30 +105,88 @@ async function host(t: TestContext) {
       return spawn.apply(this, args);
     },
   );
-  const ctx = partialFixture<ExtensionContext>({
-    cwd: process.cwd(),
-    sessionManager: partialFixture<ExtensionContext["sessionManager"]>({
-      getSessionId: () => "verdict-notification-runs",
-      getEntries: () => [],
-    }),
+  return holder;
+}
+
+async function nextPending(
+  pending: Pending[],
+  kind: Pending["kind"],
+  before: number,
+): Promise<Pending> {
+  const deadline = Date.now() + 2_000;
+  while (pending.length === before && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  const entry = pending[before];
+  assert.ok(entry, "the child run did not start");
+  assert.equal(entry.kind, kind);
+  return entry;
+}
+
+function renderNotice(
+  renderer: MessageRenderer | undefined,
+  notice: Notice,
+  expanded: boolean,
+  width: number,
+): string {
+  assert.ok(renderer);
+  const component = renderer(
+    {
+      role: "custom",
+      customType: notice.customType,
+      content: notice.content,
+      display: true,
+      details: notice.details,
+      timestamp: 0,
+    },
+    {
+      expanded,
+      outputPad: 0,
+      keyText: (key: string) => key,
+      keyHint: (key: string, text: string) => `${key} ${text}`,
+    },
+    theme,
+  );
+  assert.ok(component);
+  return component
+    .render(width)
+    .map((line) => stripVTControlCharacters(line).trimEnd())
+    .join("\n");
+}
+
+async function host(t: TestContext) {
+  const notices: Notice[] = [];
+  const loaded = await loadExtensionHost(t, subagentsExtension, {
+    sessionId: "verdict-notification-runs",
+    overrides: {
+      events: { emit: () => undefined, on: () => () => undefined },
+      appendEntry: () => undefined,
+      sendMessage: (message) => {
+        const { customType, content, display, details } = message;
+        assert.ok(isString(content), "notifications carry text content");
+        assert.ok(isNoticeDetails(details), "notifications carry NotificationDetails");
+        notices.push({ customType, content, display, details });
+      },
+    },
   });
-  const start = handlers.get("session_start");
-  assert.ok(start);
-  await start({}, ctx);
+  const { pi, ctx, session } = loaded;
+  const renderer = loaded.messageRenderer("subagent-notification");
+  const key = Symbol.for("pi-subagents:manager");
+  // SAFETY: Root activation owns this documented manager slot in this isolated test process.
+  const registry = globalThis as typeof globalThis & {
+    [key: symbol]: Pick<AgentManager, "spawn"> | undefined;
+  };
+  const rootManager = registry[key];
+  assert.ok(rootManager);
+  const pending: Pending[] = [];
+  session.dispose = () => undefined;
+  const holder = captureSpawningManager(t, pendingRunner(session, pending));
+  await loaded.start();
   const manager = () => {
     assert.ok(holder.current);
     return holder.current;
   };
-  async function next(kind: Pending["kind"], before: number): Promise<Pending> {
-    const deadline = Date.now() + 2_000;
-    while (pending.length === before && Date.now() < deadline) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    const entry = pending[before];
-    assert.ok(entry, "the child run did not start");
-    assert.equal(entry.kind, kind);
-    return entry;
-  }
+  const next = (kind: Pending["kind"], before: number) => nextPending(pending, kind, before);
   const gate = () => new Promise<void>((resolve) => setTimeout(resolve, NUDGE_HOLD_MS + 80));
   return {
     notices,
@@ -195,37 +211,12 @@ async function host(t: TestContext) {
     stop(id: string) {
       manager().abort(id);
     },
-    render(notice: Notice, expanded = false, width = 170): string {
-      assert.ok(renderer);
-      const component = renderer(
-        {
-          role: "custom",
-          customType: notice.customType,
-          content: notice.content,
-          display: true,
-          details: notice.details,
-          timestamp: 0,
-        },
-        {
-          expanded,
-          outputPad: 0,
-          keyText: (key: string) => key,
-          keyHint: (key: string, text: string) => `${key} ${text}`,
-        },
-        theme,
-      );
-      assert.ok(component);
-      return component
-        .render(width)
-        .map((line) => stripVTControlCharacters(line).trimEnd())
-        .join("\n");
-    },
+    render: (notice: Notice, expanded = false, width = 170) =>
+      renderNotice(renderer, notice, expanded, width),
     async close() {
       for (const entry of pending) entry.settle("closing");
       await holder.current?.waitForAll();
-      const shutdown = handlers.get("session_shutdown");
-      assert.ok(shutdown);
-      await shutdown();
+      await loaded.shutdown();
     },
   };
 }

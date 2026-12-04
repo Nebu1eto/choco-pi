@@ -56,7 +56,8 @@ export const fileSystemPrefsIo: PrefsIo = {
 export function parsePrefs(text: string): PanePrefs | undefined {
   let value: RuntimeValue;
   try {
-    value = JSON.parse(text);
+    const parsed: unknown = JSON.parse(text);
+    value = parsed;
   } catch {
     return undefined;
   }
@@ -77,7 +78,7 @@ export type PrefsStore = {
 
 export function createPrefsStore(path: string, io: PrefsIo, clock: DiffClock): PrefsStore {
   let pending: PanePrefs | undefined;
-  let timer: ReturnType<DiffClock["setTimeout"]> | undefined;
+  let timer: RuntimeValue;
   let chain: Promise<void> = Promise.resolve();
 
   function startWrite(): Promise<void> {

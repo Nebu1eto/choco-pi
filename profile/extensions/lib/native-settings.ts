@@ -1,4 +1,10 @@
-import { InteractiveMode } from "@earendil-works/pi-coding-agent";
+import { readGlobalSlot } from "@choco-pi/shared/symbols";
+import {
+  AgentSession,
+  InteractiveMode,
+  type ExtensionCommandContext,
+} from "@earendil-works/pi-coding-agent";
+import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import {
   stripTerminalSequences,
   type Component,
@@ -7,7 +13,13 @@ import {
 } from "@earendil-works/pi-tui";
 import type { PreferencesExtraSection, PreferencesSectionChange } from "./agent-preferences.ts";
 import { isStaleContextError } from "./lifecycle.ts";
-import { isFunction, isString, reinterpretHostValue, type RuntimeValue } from "./runtime-values.ts";
+import {
+  isFunction,
+  isRuntimeArray,
+  isRuntimeRecord,
+  isString,
+  type RuntimeValue,
+} from "./runtime-values.ts";
 
 export const NATIVE_SETTINGS_SECTION_ID = "pi";
 
@@ -53,29 +65,88 @@ export interface NativeSettingsHost {
 
 type SelectorFactory = (done: () => void) => RuntimeValue;
 
+type ShowSettingsSelector = (this: NativeSettingsHost) => void;
+
+type ModelCommand = (this: NativeSettingsHost, searchTerm?: string) => Promise<void>;
+
+type HostMethod = (this: RuntimeValue, ...args: RuntimeValue[]) => RuntimeValue;
+
+type RowChangeHandler = (id: string, newValue: string) => void;
+
 interface NativeSettingsBridge {
-  original: (this: NativeSettingsHost) => void;
-  originalModelCommand?: (this: NativeSettingsHost, searchTerm?: string) => Promise<void>;
+  original: ShowSettingsSelector;
+  originalModelCommand?: ModelCommand;
   open?: (host: NativeSettingsHost, focus?: NativeSettingsFocus) => void;
   host?: NativeSettingsHost;
 }
 
-function bridgeStore(): Record<PropertyKey, RuntimeValue> {
-  return reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(globalThis);
+type SettingSubmenu = NonNullable<SettingItem["submenu"]>;
+
+type SubmenuDone = Parameters<SettingSubmenu>[1];
+
+const isSettingRow = compile(
+  obj(
+    {
+      id: str(),
+      label: str(),
+      currentValue: str(),
+      description: opt(str()),
+      values: opt(arr(str())),
+    },
+    { open: true },
+  ),
+).check;
+
+function isShowSettingsSelector(value: RuntimeValue): value is ShowSettingsSelector {
+  return isFunction(value);
+}
+
+function isModelCommand(value: RuntimeValue): value is ModelCommand {
+  return isFunction(value);
+}
+
+function isHostMethod(value: RuntimeValue): value is HostMethod {
+  return isFunction(value);
+}
+
+function isRowChangeHandler(value: RuntimeValue): value is RowChangeHandler {
+  return isFunction(value);
+}
+
+function isOptionalMethod(value: RuntimeValue): boolean {
+  return value === undefined || isFunction(value);
+}
+
+function isComponent(value: RuntimeValue): value is Component {
+  return (
+    isRuntimeRecord(value) &&
+    isFunction(value.render) &&
+    isFunction(value.invalidate) &&
+    isOptionalMethod(value.handleInput) &&
+    isOptionalMethod(value.handleMouse)
+  );
 }
 
 function propertyOf(value: RuntimeValue, key: string): RuntimeValue {
-  if (value === undefined || value === null) return undefined;
-  return reinterpretHostValue<Record<string, RuntimeValue>>(value)[key];
+  return isRuntimeRecord(value) ? value[key] : undefined;
+}
+
+function prototypeMethod(name: string): RuntimeValue {
+  const method: unknown = Object.getOwnPropertyDescriptor(InteractiveMode.prototype, name)?.value;
+  return method;
+}
+
+function replacePrototypeMethod(name: string, method: RuntimeValue): void {
+  Object.defineProperty(InteractiveMode.prototype, name, { value: method });
+}
+
+function isNativeSettingsBridge(value: RuntimeValue): value is NativeSettingsBridge {
+  return isRuntimeRecord(value) && isFunction(value.original);
 }
 
 function readBridge(): NativeSettingsBridge | undefined {
-  const candidate = bridgeStore()[NATIVE_SETTINGS_BRIDGE];
-  if (candidate === undefined || candidate === null) return undefined;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(candidate);
-  return isFunction(record["original"])
-    ? reinterpretHostValue<NativeSettingsBridge>(candidate)
-    : undefined;
+  const candidate = readGlobalSlot(NATIVE_SETTINGS_BRIDGE);
+  return isNativeSettingsBridge(candidate) ? candidate : undefined;
 }
 
 export function hostThinkingLevel(host: NativeSettingsHost): string | undefined {
@@ -104,88 +175,90 @@ function openOrFallback(
   }
 }
 
-export function installNativeSettingsBridge(
-  open: (host: NativeSettingsHost, focus?: NativeSettingsFocus) => void,
-  options: { inChildLoad?: boolean } = {},
-): void {
-  if (options.inChildLoad === true) return;
-  const prototype = reinterpretHostValue<Record<PropertyKey, RuntimeValue>>(
-    InteractiveMode.prototype,
-  );
-  const existing = readBridge();
-  if (existing) {
-    existing.open = open;
-    return;
-  }
-  const original = prototype["showSettingsSelector"];
-  if (!isFunction(original)) return;
-
-  const bridge: NativeSettingsBridge = {
-    original: reinterpretHostValue<NativeSettingsBridge["original"]>(original),
-    open,
-  };
-  Object.defineProperty(globalThis, NATIVE_SETTINGS_BRIDGE, {
-    configurable: true,
-    writable: true,
-    value: bridge,
-  });
-
-  prototype["showSettingsSelector"] = function patchedShowSettingsSelector(
-    this: NativeSettingsHost,
-  ): void {
+function patchShowSettingsSelector(bridge: NativeSettingsBridge): void {
+  const patchedShowSettingsSelector: ShowSettingsSelector = function patchedShowSettingsSelector() {
     bridge.host = this;
     const current = bridge.open;
-    if (current) openOrFallback(bridge, current, this, undefined, () => bridge.original.call(this));
+    if (current)
+      openOrFallback(bridge, current, this, undefined, () => {
+        bridge.original.call(this);
+      });
     else bridge.original.call(this);
   };
+  replacePrototypeMethod("showSettingsSelector", patchedShowSettingsSelector);
+}
 
-  const modelCommand = prototype["handleModelCommand"];
-  if (isFunction(modelCommand)) {
-    bridge.originalModelCommand =
-      reinterpretHostValue<NonNullable<NativeSettingsBridge["originalModelCommand"]>>(modelCommand);
-    prototype["handleModelCommand"] = async function patchedHandleModelCommand(
-      this: NativeSettingsHost,
-      searchTerm?: string,
-    ): Promise<void> {
-      bridge.host = this;
-      const current = bridge.open;
-      if (searchTerm === undefined && current) {
-        let fellBack = false;
-        openOrFallback(bridge, current, this, MODEL_PICKER_FOCUS, () => {
-          fellBack = true;
-        });
-        if (!fellBack) return;
-      }
-      await bridge.originalModelCommand?.call(this, searchTerm);
-    };
-  }
+function patchModelCommand(bridge: NativeSettingsBridge): void {
+  const modelCommand = prototypeMethod("handleModelCommand");
+  if (!isModelCommand(modelCommand)) return;
+  bridge.originalModelCommand = modelCommand;
+  const patchedHandleModelCommand: ModelCommand = async function patchedHandleModelCommand(
+    searchTerm,
+  ) {
+    bridge.host = this;
+    const current = bridge.open;
+    if (searchTerm === undefined && current) {
+      let fellBack = false;
+      openOrFallback(bridge, current, this, MODEL_PICKER_FOCUS, () => {
+        fellBack = true;
+      });
+      if (!fellBack) return;
+    }
+    await bridge.originalModelCommand?.call(this, searchTerm);
+  };
+  replacePrototypeMethod("handleModelCommand", patchedHandleModelCommand);
+}
 
-  const setupAutocompleteProvider = prototype["setupAutocompleteProvider"];
-  if (isFunction(setupAutocompleteProvider)) {
-    const inner =
-      reinterpretHostValue<(this: NativeSettingsHost, ...args: RuntimeValue[]) => RuntimeValue>(
-        setupAutocompleteProvider,
-      );
-    prototype["setupAutocompleteProvider"] = function patchedSetupAutocompleteProvider(
+function patchAutocompleteSetup(bridge: NativeSettingsBridge): void {
+  const inner = prototypeMethod("setupAutocompleteProvider");
+  if (!isHostMethod(inner)) return;
+  replacePrototypeMethod(
+    "setupAutocompleteProvider",
+    function patchedSetupAutocompleteProvider(
       this: NativeSettingsHost,
       ...args: RuntimeValue[]
     ): RuntimeValue {
       bridge.host = this;
       return inner.apply(this, args);
-    };
+    },
+  );
+}
+
+export function installNativeSettingsBridge(
+  open: (host: NativeSettingsHost, focus?: NativeSettingsFocus) => void,
+  options: { inChildLoad?: boolean } = {},
+): void {
+  if (options.inChildLoad === true) return;
+  const existing = readBridge();
+  if (existing) {
+    existing.open = open;
+    return;
   }
+  const original = prototypeMethod("showSettingsSelector");
+  if (!isShowSettingsSelector(original)) return;
+
+  const bridge: NativeSettingsBridge = { original, open };
+  Object.defineProperty(globalThis, NATIVE_SETTINGS_BRIDGE, {
+    configurable: true,
+    writable: true,
+    value: bridge,
+  });
+  patchShowSettingsSelector(bridge);
+  patchModelCommand(bridge);
+  patchAutocompleteSetup(bridge);
 }
 
 export function openNativeSettingsMenu(host: NativeSettingsHost): void {
   readBridge()?.original.call(host);
 }
 
-export function createHostCommandContext(host: NativeSettingsHost): RuntimeValue | undefined {
-  const runner = propertyOf(propertyOf(host, "session"), "extensionRunner");
-  const create = propertyOf(runner, "createCommandContext");
-  if (!isFunction(create)) return undefined;
+export function createHostCommandContext(
+  host: NativeSettingsHost,
+): ExtensionCommandContext | undefined {
+  const session = propertyOf(host, "session");
+  if (!(session instanceof AgentSession)) return undefined;
   try {
-    return reinterpretHostValue<() => RuntimeValue>(create).call(runner);
+    return session.extensionRunner.createCommandContext();
   } catch {
     return undefined;
   }
@@ -193,7 +266,7 @@ export function createHostCommandContext(host: NativeSettingsHost): RuntimeValue
 
 interface NativeSettingsRows {
   items: SettingItem[];
-  onChange: (id: string, newValue: string) => void;
+  onChange: RowChangeHandler;
 }
 
 function captureHostSelector(
@@ -202,10 +275,9 @@ function captureHostSelector(
   done: () => void,
 ): RuntimeValue {
   let captured: RuntimeValue;
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(host);
-  const hadOwnShowSelector = Object.prototype.hasOwnProperty.call(host, "showSelector");
-  const previousShowSelector = record["showSelector"];
-  record["showSelector"] = (create: SelectorFactory): void => {
+  const hadOwnShowSelector = Object.hasOwn(host, "showSelector");
+  const previousShowSelector = host.showSelector;
+  host.showSelector = (create: SelectorFactory): void => {
     captured = create(done);
   };
   try {
@@ -213,8 +285,8 @@ function captureHostSelector(
   } catch {
     return undefined;
   } finally {
-    if (hadOwnShowSelector) record["showSelector"] = previousShowSelector;
-    else delete record["showSelector"];
+    if (hadOwnShowSelector) host.showSelector = previousShowSelector;
+    else Reflect.deleteProperty(host, "showSelector");
   }
   return captured;
 }
@@ -224,25 +296,25 @@ function captureNativeSettingsRows(host: NativeSettingsHost): NativeSettingsRows
   if (!bridge) return undefined;
   const captured = captureHostSelector(
     host,
-    () => bridge.original.call(host),
+    () => {
+      bridge.original.call(host);
+    },
     () => {},
   );
   const component = propertyOf(captured, "component");
   const getSettingsList = propertyOf(component, "getSettingsList");
-  if (!isFunction(getSettingsList)) return undefined;
+  if (!isHostMethod(getSettingsList)) return undefined;
   let list: RuntimeValue;
   try {
-    list = reinterpretHostValue<() => RuntimeValue>(getSettingsList).call(component);
+    list = getSettingsList.call(component);
   } catch {
     return undefined;
   }
   const items = propertyOf(list, "items");
   const onChange = propertyOf(list, "onChange");
-  if (!Array.isArray(items) || !isFunction(onChange)) return undefined;
-  return {
-    items: reinterpretHostValue<SettingItem[]>(items),
-    onChange: reinterpretHostValue<NativeSettingsRows["onChange"]>(onChange),
-  };
+  const settingItems = settingItemsOf(items);
+  if (settingItems === undefined || !isRowChangeHandler(onChange)) return undefined;
+  return { items: settingItems, onChange };
 }
 
 function unavailableRow(): SettingItem {
@@ -265,12 +337,49 @@ function currentThinkingLevel(host: NativeSettingsHost): string | undefined {
   return isString(level) ? level : undefined;
 }
 
-function unavailablePicker(done: (value?: string) => void): Component {
+function unavailablePicker(
+  done: (value?: string) => void,
+  message = "The model selector is unavailable in this session.",
+): Component {
   return {
-    render: () => ["", "  The model selector is unavailable in this session.", ""],
+    render: () => ["", `  ${message}`, ""],
     invalidate: () => {},
-    handleInput: () => done(),
+    handleInput: () => {
+      done();
+    },
   };
+}
+
+function hostSubmenu(row: RuntimeValue, submenu: HostMethod): SettingSubmenu {
+  return (currentValue: string, done: SubmenuDone) => {
+    const component = submenu.call(row, currentValue, done);
+    return isComponent(component)
+      ? component
+      : unavailablePicker(done, "This setting cannot be changed here in this session.");
+  };
+}
+
+function settingItemOf(row: RuntimeValue): SettingItem | undefined {
+  if (!isSettingRow(row)) return undefined;
+  const item: SettingItem = { id: row.id, label: row.label, currentValue: row.currentValue };
+  if (row.description !== undefined) item.description = row.description;
+  if (row.values !== undefined) item.values = [...row.values];
+  const submenu = propertyOf(row, "submenu");
+  if (submenu === undefined) return item;
+  if (!isHostMethod(submenu)) return undefined;
+  item.submenu = hostSubmenu(row, submenu);
+  return item;
+}
+
+function settingItemsOf(rows: RuntimeValue): SettingItem[] | undefined {
+  if (!isRuntimeArray(rows)) return undefined;
+  const items: SettingItem[] = [];
+  for (const row of rows) {
+    const item = settingItemOf(row);
+    if (item === undefined) return undefined;
+    items.push(item);
+  }
+  return items;
 }
 
 const BOX_DRAWING_ONLY = /^[\u2500-\u257F\s]+$/;
@@ -290,7 +399,9 @@ function withoutOuterRules(component: Component): Component {
       dropped = { top: first, total: first + last };
       return lines.slice(first, lines.length - last);
     },
-    invalidate: () => component.invalidate?.(),
+    invalidate: () => {
+      component.invalidate();
+    },
     handleInput: (data: string) => component.handleInput?.(data),
     handleMouse: (event: TuiMouseEvent) =>
       component.handleMouse?.({
@@ -313,21 +424,22 @@ function embeddedHostPicker(
     if (finished) return;
     finished = true;
     const dispose = propertyOf(created, "dispose");
-    if (isFunction(dispose)) reinterpretHostValue<() => void>(dispose).call(created);
+    if (isHostMethod(dispose)) dispose.call(created);
     done(readValue());
   };
   const show = propertyOf(host, method);
-  if (!isFunction(show)) return unavailablePicker(done);
+  if (!isHostMethod(show)) return unavailablePicker(done);
   created = captureHostSelector(
     host,
-    () => reinterpretHostValue<(this: NativeSettingsHost) => void>(show).call(host),
+    () => {
+      show.call(host);
+    },
     finish,
   );
   const component = propertyOf(created, "component");
-  if (component === undefined || component === null) return unavailablePicker(done);
-  const record = reinterpretHostValue<Record<string, RuntimeValue>>(component);
-  if ("focused" in record) record["focused"] = true;
-  return withoutOuterRules(reinterpretHostValue<Component>(component));
+  if (!isComponent(component)) return unavailablePicker(done);
+  if ("focused" in component) Object.assign(component, { focused: true });
+  return withoutOuterRules(component);
 }
 
 function scopedModelsSummary(host: NativeSettingsHost): string {
@@ -373,7 +485,9 @@ function relabelSubmenu(component: Component, from: string, to: string): Compone
   const pattern = new RegExp(from.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
   return {
     render: (width: number) => component.render(width).map((line) => line.replace(pattern, to)),
-    invalidate: () => component.invalidate?.(),
+    invalidate: () => {
+      component.invalidate();
+    },
     handleInput: (data: string) => component.handleInput?.(data),
     handleMouse: (event: TuiMouseEvent) => component.handleMouse?.(event),
   };

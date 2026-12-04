@@ -27,6 +27,60 @@ import {
   resolveAgentMaxTurns,
 } from "./turn-limit.ts";
 
+type ActivityListeners = Pick<RunOptions, "onToolActivity" | "onAssistantUsage" | "onCompaction">;
+
+type ResponseCollector = ReturnType<typeof collectResponseText>;
+
+type RunnerTurnLimit = ReturnType<typeof installRunnerTurnLimit>;
+
+function forwardSessionActivity(event: AgentSessionEvent, listeners: ActivityListeners): void {
+  if (event.type === "tool_execution_start") {
+    listeners.onToolActivity?.({ type: "start", toolName: event.toolName });
+  }
+  if (event.type === "tool_execution_end") {
+    listeners.onToolActivity?.({ type: "end", toolName: event.toolName });
+  }
+  if (event.type === "message_end" && event.message.role === "assistant") {
+    const usage = assistantUsage(event.message);
+    if (usage) listeners.onAssistantUsage?.(usage);
+  }
+  if (event.type === "compaction_end" && !event.aborted && event.result) {
+    listeners.onCompaction?.({ reason: event.reason, tokensBefore: event.result.tokensBefore });
+  }
+}
+
+function streamTextDeltas(options: RunOptions): (event: AgentSessionEvent) => void {
+  let currentMessageText = "";
+  return (event) => {
+    if (event.type === "message_start") {
+      currentMessageText = "";
+    }
+    if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") {
+      return;
+    }
+    currentMessageText += event.assistantMessageEvent.delta;
+    options.onTextDelta?.(event.assistantMessageEvent.delta, currentMessageText);
+  };
+}
+
+function composeChildPrompt(
+  ctx: ExtensionContext,
+  prompt: string,
+  options: RunOptions,
+  { scratchNotice, runtimeContext }: PreparedChildSession,
+): string {
+  const effectivePrompt = buildEffectivePrompt(ctx, prompt, options);
+  const promptParts: string[] = [];
+  if (!options.resumeSessionFile && runtimeContext) promptParts.push(runtimeContext);
+  if (scratchNotice) promptParts.push(scratchNotice);
+  promptParts.push(effectivePrompt);
+  return promptParts.join("\n\n");
+}
+
+function collectedText(collector: ResponseCollector, session: AgentSession, startLen: number) {
+  return collector.getText().trim() || getLastAssistantText(session, startLen);
+}
+
 export async function executeChildSession(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -34,48 +88,25 @@ export async function executeChildSession(
   options: RunOptions,
   prepared: PreparedChildSession,
 ): Promise<RunResult> {
-  const { session, childCompaction, scratchNotice, runtimeContext } = prepared;
+  const { session, childCompaction } = prepared;
   const maxTurns = resolveAgentMaxTurns(type, options.maxTurns);
 
-  let currentMessageText = "";
   const turnLimit = installRunnerTurnLimit(session, {
     maxTurns,
     signal: options.signal,
     onTurnEnd: options.onTurnEnd,
     onFinishAttempt: options.onFinishAttempt,
   });
+  const onTextEvent = streamTextDeltas(options);
   const unsubEvents = session.subscribe((event: AgentSessionEvent) => {
-    if (event.type === "message_start") {
-      currentMessageText = "";
-    }
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      currentMessageText += event.assistantMessageEvent.delta;
-      options.onTextDelta?.(event.assistantMessageEvent.delta, currentMessageText);
-    }
-    if (event.type === "tool_execution_start") {
-      options.onToolActivity?.({ type: "start", toolName: event.toolName });
-    }
-    if (event.type === "tool_execution_end") {
-      options.onToolActivity?.({ type: "end", toolName: event.toolName });
-    }
-    if (event.type === "message_end" && event.message.role === "assistant") {
-      const usage = assistantUsage(event.message);
-      if (usage) options.onAssistantUsage?.(usage);
-    }
-    if (event.type === "compaction_end" && !event.aborted && event.result) {
-      options.onCompaction?.({ reason: event.reason, tokensBefore: event.result.tokensBefore });
-    }
+    onTextEvent(event);
+    forwardSessionActivity(event, options);
   });
 
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
-  const effectivePrompt = buildEffectivePrompt(ctx, prompt, options);
-  const promptParts: string[] = [];
-  if (!options.resumeSessionFile && runtimeContext) promptParts.push(runtimeContext);
-  if (scratchNotice) promptParts.push(scratchNotice);
-  promptParts.push(effectivePrompt);
-  const promptWithNotice = promptParts.join("\n\n");
+  const promptWithNotice = composeChildPrompt(ctx, prompt, options, prepared);
 
   const startLen = session.messages.length;
   const stopChildAdoptions = childCompaction?.onAdoption((info) => options.onCompaction?.(info));
@@ -96,9 +127,8 @@ export async function executeChildSession(
     });
   }
 
-  const responseText = collector.getText().trim() || getLastAssistantText(session, startLen);
   return {
-    responseText,
+    responseText: collectedText(collector, session, startLen),
     session,
     aborted: turnLimit.getAborted(),
     steered: turnLimit.getSteered(),
@@ -113,62 +143,85 @@ export interface ResumeResult {
   steered?: boolean;
 }
 
+interface ResumeAgentOptions {
+  onFinishAttempt?: RunOptions["onFinishAttempt"];
+  maxTurns?: number;
+  onToolActivity?: (activity: ToolActivity) => void;
+  onAssistantUsage?: (usage: AssistantUsage) => void;
+  onCompaction?: (info: {
+    reason: "manual" | "threshold" | "overflow";
+    tokensBefore: number;
+  }) => void;
+  signal?: AbortSignal;
+}
+
+function installResumeTurnLimit(
+  session: AgentSession,
+  options: ResumeAgentOptions,
+): RunnerTurnLimit | undefined {
+  const maxTurns = normalizeMaxTurns(options.maxTurns);
+  if (maxTurns === undefined && options.onFinishAttempt === undefined) return undefined;
+  return installRunnerTurnLimit(session, {
+    maxTurns,
+    signal: options.signal,
+    onFinishAttempt: options.onFinishAttempt,
+  });
+}
+
+function subscribeResumeActivity(session: AgentSession, options: ResumeAgentOptions): () => void {
+  if (!options.onToolActivity && !options.onAssistantUsage && !options.onCompaction) {
+    return () => {};
+  }
+  return session.subscribe((event: AgentSessionEvent) => {
+    forwardSessionActivity(event, options);
+  });
+}
+
+async function promptResumedSession(
+  session: AgentSession,
+  prompt: string,
+  signal: AbortSignal | undefined,
+  childCompaction: ReturnType<typeof getChildCompactionBridge>,
+): Promise<void> {
+  if (!signal?.aborted && session.isCompacting) await session.waitForIdle();
+  if (!signal?.aborted) await childCompaction?.reattach();
+  if (!signal?.aborted && session.isCompacting) await session.waitForIdle();
+  if (!signal?.aborted) await session.prompt(prompt);
+}
+
+function resumeResultOf(
+  session: AgentSession,
+  startLen: number,
+  collector: ResponseCollector,
+  turnLimit: RunnerTurnLimit | undefined,
+): ResumeResult {
+  const result: ResumeResult = {
+    text: collectedText(collector, session, startLen),
+    failure: turnLimit?.getFailure() ?? finalTurnError(session, startLen),
+  };
+  if (turnLimit) {
+    result.aborted = turnLimit.getAborted();
+    result.steered = turnLimit.getSteered();
+  }
+  return result;
+}
+
 export async function resumeAgent(
   session: AgentSession,
   prompt: string,
-  options: {
-    onFinishAttempt?: RunOptions["onFinishAttempt"];
-    maxTurns?: number;
-    onToolActivity?: (activity: ToolActivity) => void;
-    onAssistantUsage?: (usage: AssistantUsage) => void;
-    onCompaction?: (info: {
-      reason: "manual" | "threshold" | "overflow";
-      tokensBefore: number;
-    }) => void;
-    signal?: AbortSignal;
-  } = {},
+  options: ResumeAgentOptions = {},
 ): Promise<ResumeResult> {
   const startLen = session.messages.length;
-  const maxTurns = normalizeMaxTurns(options.maxTurns);
-  const turnLimit =
-    maxTurns === undefined && options.onFinishAttempt === undefined
-      ? undefined
-      : installRunnerTurnLimit(session, {
-          maxTurns,
-          signal: options.signal,
-          onFinishAttempt: options.onFinishAttempt,
-        });
+  const turnLimit = installResumeTurnLimit(session, options);
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
-
-  const unsubEvents =
-    options.onToolActivity || options.onAssistantUsage || options.onCompaction
-      ? session.subscribe((event: AgentSessionEvent) => {
-          if (event.type === "tool_execution_start")
-            options.onToolActivity?.({ type: "start", toolName: event.toolName });
-          if (event.type === "tool_execution_end")
-            options.onToolActivity?.({ type: "end", toolName: event.toolName });
-          if (event.type === "message_end" && event.message.role === "assistant") {
-            const usage = assistantUsage(event.message);
-            if (usage) options.onAssistantUsage?.(usage);
-          }
-          if (event.type === "compaction_end" && !event.aborted && event.result) {
-            options.onCompaction?.({
-              reason: event.reason,
-              tokensBefore: event.result.tokensBefore,
-            });
-          }
-        })
-      : () => {};
+  const unsubEvents = subscribeResumeActivity(session, options);
   const childCompaction = getChildCompactionBridge(session);
   const stopChildAdoptions = childCompaction?.onAdoption((info) => options.onCompaction?.(info));
   const stopCompactionTracking = trackSessionCompaction(session);
 
   try {
-    if (!options.signal?.aborted && session.isCompacting) await session.waitForIdle();
-    if (!options.signal?.aborted) await childCompaction?.reattach();
-    if (!options.signal?.aborted && session.isCompacting) await session.waitForIdle();
-    if (!options.signal?.aborted) await session.prompt(prompt);
+    await promptResumedSession(session, prompt, options.signal, childCompaction);
     await turnLimit?.settleCorrections();
   } finally {
     turnLimit?.unsubscribe();
@@ -183,15 +236,7 @@ export async function resumeAgent(
     });
   }
 
-  const result: ResumeResult = {
-    text: collector.getText().trim() || getLastAssistantText(session, startLen),
-    failure: turnLimit?.getFailure() ?? finalTurnError(session, startLen),
-  };
-  if (turnLimit) {
-    result.aborted = turnLimit.getAborted();
-    result.steered = turnLimit.getSteered();
-  }
-  return result;
+  return resumeResultOf(session, startLen, collector, turnLimit);
 }
 
 export async function steerAgent(session: AgentSession, message: string): Promise<void> {

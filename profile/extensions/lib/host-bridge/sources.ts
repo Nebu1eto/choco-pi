@@ -1,7 +1,7 @@
 import { arr, bool, compile, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { finiteNum } from "../finite-number.ts";
 
-import { isJsonRecord, isString, type RuntimeValue } from "../runtime-values.ts";
+import { isRuntimeRecord, isString, type RuntimeValue } from "../runtime-values.ts";
 
 export const SUBAGENT_REGISTRY_SYMBOL = Symbol.for("pi-subagents:manager");
 export const SHELL_MANAGER_SYMBOL = Symbol.for("choco-pi-shells:manager");
@@ -51,7 +51,7 @@ interface SubagentRegistry {
 }
 
 function hasFunctionMembers(value: RuntimeValue, names: readonly string[]): boolean {
-  return isJsonRecord(value) && names.every((name) => value[name] instanceof Function);
+  return isRuntimeRecord(value) && names.every((name) => value[name] instanceof Function);
 }
 
 function isSubagentRegistry(value: RuntimeValue): value is SubagentRegistry {
@@ -103,7 +103,7 @@ interface ShellTargetInput extends ShellListInput {
 interface ShellManager {
   list(input: ShellListInput): RuntimeValue;
   read(input: ShellTargetInput): RuntimeValue;
-  stop(input: ShellTargetInput): RuntimeValue;
+  stop(input: ShellTargetInput): RuntimeValue | PromiseLike<RuntimeValue>;
   toolCallIdOf(shellId: string): string | null;
 }
 
@@ -122,7 +122,7 @@ interface GoalRuntime {
 function isGoalRuntime(value: RuntimeValue): value is GoalRuntime {
   return (
     hasFunctionMembers(value, ["getGoal", "completeGoal"]) &&
-    isJsonRecord(value) &&
+    isRuntimeRecord(value) &&
     isString(value.owner)
   );
 }
@@ -235,9 +235,7 @@ function createShellSource(sessionId: string): ShellSource {
       shells: () => [],
       bytes: () => 0,
       toolCallIdOf: () => null,
-      stop: async (shellId) => {
-        throw new Error(`Shell not found: ${shellId}`);
-      },
+      stop: (shellId) => Promise.reject(new Error(`Shell not found: ${shellId}`)),
     };
   }
   const owned = (): ShellResultView[] => {
@@ -271,7 +269,7 @@ function createShellSource(sessionId: string): ShellSource {
 function goalRuntime(sessionId: string): GoalRuntime | undefined {
   const slot = globalSlot(GOAL_RUNTIME_SYMBOL);
   if (!(slot instanceof Map)) return undefined;
-  const runtime: RuntimeValue = slot.get(sessionId);
+  const runtime: unknown = slot.get(sessionId);
   if (!isGoalRuntime(runtime)) return undefined;
   return runtime.owner === sessionId ? runtime : undefined;
 }

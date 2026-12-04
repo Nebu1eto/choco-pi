@@ -1,41 +1,75 @@
+import type { ReviewGraphExtractionStatus } from "../review-graph/shared-extraction-ir.ts";
+import type { ReviewGraph } from "../review-graph/types.ts";
 import { normalizeMapKey } from "../path-utils.ts";
+import type { CommentSummary } from "./facts/comment-facts.ts";
+import type { FunctionSummary } from "./facts/function-facts.ts";
+import type { ImportEntry, ReExportEntry } from "./facts/import-facts.ts";
+import type { TryCatchSummary } from "./facts/try-catch-facts.ts";
+import type { Diagnostic } from "./types.ts";
+
+/** Value type of every per-file fact, keyed by fact ID. */
+export interface FileFacts {
+  "file.content": string | null;
+  "file.lineCount": number;
+  "file.comments": CommentSummary[];
+  "file.functionSummaries": FunctionSummary[];
+  "file.functionFactsCoverage": ReviewGraphExtractionStatus;
+  "file.imports": ImportEntry[];
+  "file.reexports": ReExportEntry[];
+  "file.importFactsCoverage": ReviewGraphExtractionStatus;
+  "file.tryCatchSummaries": TryCatchSummary[];
+}
+
+/** Value type of every session fact, keyed by fact ID or fact ID pattern. */
+export interface SessionFacts {
+  "session.reviewGraph": ReviewGraph;
+  [toolAvailability: `session.toolCache.${string}.available`]: boolean;
+  [toolRetryAt: `session.toolCache.${string}.retryAt`]: number;
+  [toolTransientAttempts: `session.toolCache.${string}.transientAttempts`]: number;
+  [baseline: `session.baseline.${string}`]: Diagnostic[];
+  [changedSymbols: `session.reviewGraph.changedSymbols:${string}`]: string[];
+  [entitySnapshot: `session.reviewGraph.entitySnapshot:${string}`]: Map<string, string>;
+}
+
+export type FileFactId = keyof FileFacts;
+export type SessionFactId = keyof SessionFacts;
 
 export interface ReadonlyFactStore {
-  getFileFact<T>(filePath: string, factId: string): T | undefined;
-  hasFileFact(filePath: string, factId: string): boolean;
-  getSessionFact<T>(factId: string): T | undefined;
-  hasSessionFact(factId: string): boolean;
+  getFileFact<K extends FileFactId>(filePath: string, factId: K): FileFacts[K] | undefined;
+  hasFileFact(filePath: string, factId: FileFactId): boolean;
+  getSessionFact<K extends SessionFactId>(factId: K): SessionFacts[K] | undefined;
+  hasSessionFact(factId: SessionFactId): boolean;
 }
 
 export class FactStore implements ReadonlyFactStore {
-  private readonly fileFacts = new Map<string, Map<string, unknown>>();
-  private readonly sessionFacts = new Map<string, unknown>();
+  private readonly fileFacts = new Map<string, Partial<FileFacts>>();
+  private sessionFacts: Partial<SessionFacts> = {};
 
-  getFileFact<T>(filePath: string, factId: string): T | undefined {
-    // SAFETY: Fact IDs pair each producer with consumers that request the producer's stored type.
-    return this.fileFacts.get(normalizeMapKey(filePath))?.get(factId) as T | undefined;
+  getFileFact<K extends FileFactId>(filePath: string, factId: K): FileFacts[K] | undefined {
+    return this.fileFacts.get(normalizeMapKey(filePath))?.[factId];
   }
 
-  setFileFact<T>(filePath: string, factId: string, value: T): void {
+  setFileFact<K extends FileFactId>(filePath: string, factId: K, value: FileFacts[K]): void {
     const key = normalizeMapKey(filePath);
     let facts = this.fileFacts.get(key);
     if (!facts) {
-      facts = new Map();
+      facts = {};
       this.fileFacts.set(key, facts);
     }
-    facts.set(factId, value);
+    facts[factId] = value;
   }
 
-  hasFileFact(filePath: string, factId: string): boolean {
-    return this.fileFacts.get(normalizeMapKey(filePath))?.has(factId) ?? false;
+  hasFileFact(filePath: string, factId: FileFactId): boolean {
+    const facts = this.fileFacts.get(normalizeMapKey(filePath));
+    return facts !== undefined && Object.hasOwn(facts, factId);
   }
 
-  deleteFileFact(filePath: string, factId: string): void {
+  deleteFileFact(filePath: string, factId: FileFactId): void {
     const key = normalizeMapKey(filePath);
     const facts = this.fileFacts.get(key);
     if (!facts) return;
-    facts.delete(factId);
-    if (facts.size === 0) this.fileFacts.delete(key);
+    delete facts[factId];
+    if (Object.keys(facts).length === 0) this.fileFacts.delete(key);
   }
 
   clearFileFactsFor(filePath: string): void {
@@ -46,21 +80,20 @@ export class FactStore implements ReadonlyFactStore {
     this.fileFacts.clear();
   }
 
-  getSessionFact<T>(factId: string): T | undefined {
-    // SAFETY: Session fact IDs pair each producer with consumers that request the stored type.
-    return this.sessionFacts.get(factId) as T | undefined;
+  getSessionFact<K extends SessionFactId>(factId: K): SessionFacts[K] | undefined {
+    return this.sessionFacts[factId];
   }
 
-  setSessionFact<T>(factId: string, value: T): void {
-    this.sessionFacts.set(factId, value);
+  setSessionFact<K extends SessionFactId>(factId: K, value: SessionFacts[K]): void {
+    this.sessionFacts[factId] = value;
   }
 
-  hasSessionFact(factId: string): boolean {
-    return this.sessionFacts.has(factId);
+  hasSessionFact(factId: SessionFactId): boolean {
+    return Object.hasOwn(this.sessionFacts, factId);
   }
 
   clearAll(): void {
     this.fileFacts.clear();
-    this.sessionFacts.clear();
+    this.sessionFacts = {};
   }
 }

@@ -18,8 +18,9 @@ export function installFleetView(pi: ExtensionAPI, rt: SubagentsRuntime) {
   const focus = new FocusedAgentController(rt.core.manager, {
     getHideThinkingBlock: () => pi.getSettings().hideThinkingBlock === true,
     getActivity: (id) => rt.agentActivity.get(id),
-    onSteered: (id, message) =>
-      rt.notifications.emitLifecycle("subagents:steered", { id, message }),
+    onSteered: (id, message) => {
+      rt.notifications.emitLifecycle("subagents:steered", { id, message });
+    },
     hasSwitcher: () => isFleetViewEnabled() && fleet.hasAgentRows(),
     resolveModel: (query) => {
       if (!rt.state.currentCtx) return undefined;
@@ -30,8 +31,9 @@ export function installFleetView(pi: ExtensionAPI, rt: SubagentsRuntime) {
 
   const sideConversations = new SideConversationController(rt.core.manager, {
     getActivity: (id) => rt.agentActivity.get(id),
-    onSteered: (id, message) =>
-      rt.notifications.emitLifecycle("subagents:steered", { id, message }),
+    onSteered: (id, message) => {
+      rt.notifications.emitLifecycle("subagents:steered", { id, message });
+    },
     focusAgent: (record, tui, theme) => focus.focus(record, tui, theme),
   });
 
@@ -41,7 +43,9 @@ export function installFleetView(pi: ExtensionAPI, rt: SubagentsRuntime) {
     {
       focusAgent: (record, tui, theme) => focus.focus(record, tui, theme),
       focusedAgentId: () => focus.getFocusedAgentId(),
-      unfocusAgent: () => focus.unfocus(),
+      unfocusAgent: () => {
+        focus.unfocus();
+      },
       openSideConversation: (record) => sideConversations.open(record),
     },
     {

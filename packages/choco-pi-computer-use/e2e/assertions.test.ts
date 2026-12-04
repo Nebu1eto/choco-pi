@@ -12,7 +12,7 @@ import {
   type Verification,
 } from "./assertions.ts";
 import { packagePath } from "./isolation.ts";
-import { isJsonObject, isString, type JsonValue } from "../src/json.ts";
+import { isJsonObject, isString } from "../src/json.ts";
 import type { ScenarioId } from "./scenarios/index.ts";
 
 const root = "/tmp/choco-pi/cu-u5b-9e686eaa/e2e";
@@ -93,7 +93,7 @@ function score(r: Replay): Scored {
 }
 function clone(rows: RecordValue[]): RecordValue[] {
   return rows.map((row) => {
-    const copy: JsonValue = JSON.parse(JSON.stringify(row));
+    const copy: unknown = JSON.parse(JSON.stringify(row));
     assert.ok(isJsonObject(copy));
     return copy;
   });

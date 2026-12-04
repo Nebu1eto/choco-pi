@@ -7,10 +7,13 @@ import { normalizeMapKey } from "../path-utils.ts";
 import { recordLspMutation, type LspMutationContext } from "../lsp-mutation.ts";
 import { getServersForFileWithConfig } from "./config.ts";
 import { getLanguageId } from "./language.ts";
+import type { LSPClientInfo } from "./client.ts";
 import {
   applyWorkspaceEdit,
   type AppliedWorkspaceEdit,
+  type MergeWorkspaceEditsResult,
   mergeWorkspaceTextEditsByPriority,
+  partialAppliedWorkspaceEdit,
   summarizeWorkspaceEdit,
   validateWorkspaceEdit,
 } from "./edits.ts";
@@ -97,31 +100,101 @@ export async function rename(
   return spawned.client.rename(filePath, line, character, newName);
 }
 
+interface RenameClient {
+  serverId: string;
+  client: LSPClientInfo;
+}
+
+interface OpenRenameDocument extends RenameClient {
+  oldUri: string | undefined;
+}
+
+interface FileRenameRequest {
+  oldFilePath: string;
+  newFilePath: string;
+  cwd: string;
+  mutationContext: LspMutationContext | undefined;
+}
+
+interface WillRenamePlan {
+  serverIds: string[];
+  willRenameFailures: Array<{ serverId: string; error: string }>;
+  merged: MergeWorkspaceEditsResult;
+  summary: string[];
+}
+
 export async function renameFile(
   core: LSPServiceInternals,
   oldFilePath: string,
   newFilePath: string,
   options: { cwd: string; apply?: boolean; mutationContext?: LspMutationContext },
 ): Promise<LSPRenameFileResult> {
-  const cwd = options.cwd;
+  const request: FileRenameRequest = {
+    oldFilePath,
+    newFilePath,
+    cwd: options.cwd,
+    mutationContext: options.mutationContext,
+  };
   const apply = options.apply ?? false;
-  await validateWorkspaceEdit(
-    {
-      documentChanges: [
-        {
-          kind: "rename",
-          oldUri: pathToFileURL(oldFilePath).href,
-          newUri: pathToFileURL(newFilePath).href,
-        },
-      ],
-    },
-    cwd,
-  );
+  await validateWorkspaceEdit(fileRenameEdit(request), request.cwd);
   const priorityServerIds = getServersForFileWithConfig(oldFilePath).map((server) => server.id);
-  const activeClients = activeClientsForCwd(core, cwd, priorityServerIds);
-  const willRenameFailures: Array<{ serverId: string; error: string }> = [];
-  const didRenameFailures: RenameNotifyFailure[] = [];
+  const activeClients = activeClientsForCwd(core, request.cwd, priorityServerIds);
+  const plan = await planWillRenameEdits(activeClients, request);
+  if (!apply) return renameResult(plan, []);
 
+  const applied = await applyWillRenameEdits(plan.merged.edit, request);
+  const openDocuments = openDocumentsAt(activeClients, oldFilePath);
+  await closeOpenDocuments(openDocuments, applied, request);
+  const renameApplied = await applyFileRename(applied, request);
+  const didRenameFailures = await notifyDidRenameFiles(activeClients, openDocuments, request);
+
+  const files = [...new Set([...applied.files, oldFilePath, newFilePath])];
+  if (request.mutationContext) {
+    recordLspMutation(request.mutationContext, {
+      results: [combinedRenameEdit(applied, renameApplied, files)],
+      status: "success",
+    });
+  }
+  return {
+    ...renameResult(plan, didRenameFailures),
+    applied: true,
+    descriptions: [...applied.descriptions, renameDescription(request)],
+    files,
+  };
+}
+
+function fileRenameEdit({ oldFilePath, newFilePath }: FileRenameRequest) {
+  return {
+    documentChanges: [
+      {
+        kind: "rename",
+        oldUri: pathToFileURL(oldFilePath).href,
+        newUri: pathToFileURL(newFilePath).href,
+      },
+    ],
+  };
+}
+
+function renameResult(
+  plan: WillRenamePlan,
+  didRenameFailures: RenameNotifyFailure[],
+): LSPRenameFileResult {
+  return {
+    applied: false,
+    serverIds: plan.serverIds,
+    willRenameFailures: plan.willRenameFailures,
+    didRenameFailures,
+    droppedConflicts: plan.merged.droppedConflicts,
+    inputEditCount: plan.merged.inputEditCount,
+    summary: plan.summary,
+  };
+}
+
+async function planWillRenameEdits(
+  activeClients: RenameClient[],
+  { oldFilePath, newFilePath, cwd }: FileRenameRequest,
+): Promise<WillRenamePlan> {
+  const willRenameFailures: WillRenamePlan["willRenameFailures"] = [];
   const willResults = await Promise.all(
     activeClients.map(async ({ serverId, client }) => {
       try {
@@ -149,206 +222,177 @@ export async function renameFile(
   }
 
   const merged = mergeWorkspaceTextEditsByPriority(successfulWillResults);
-  const summary = summarizeWorkspaceEdit(merged.edit, cwd);
-  if (!apply) {
-    return {
-      applied: false,
-      serverIds: activeClients.map((entry) => entry.serverId),
-      willRenameFailures,
-      didRenameFailures,
-      droppedConflicts: merged.droppedConflicts,
-      inputEditCount: merged.inputEditCount,
-      summary,
-    };
-  }
+  return {
+    serverIds: activeClients.map((entry) => entry.serverId),
+    willRenameFailures,
+    merged,
+    summary: summarizeWorkspaceEdit(merged.edit, cwd),
+  };
+}
 
-  let applied;
+async function applyWillRenameEdits(
+  edit: MergeWorkspaceEditsResult["edit"],
+  { cwd, mutationContext }: FileRenameRequest,
+): Promise<AppliedWorkspaceEdit> {
   try {
-    applied = await applyWorkspaceEdit(merged.edit, cwd, {
-      mutationContext: options.mutationContext,
-      observe: false,
-    });
+    return await applyWorkspaceEdit(edit, cwd, { mutationContext, observe: false });
   } catch (err) {
-    if (
-      options.mutationContext &&
-      err instanceof Error &&
-      Object.hasOwn(err, "appliedWorkspaceEdit")
-    ) {
-      // SAFETY: applyWorkspaceEdit creates this Error property from its typed partial result.
-      const partial = (err as Error & { appliedWorkspaceEdit?: AppliedWorkspaceEdit })
-        .appliedWorkspaceEdit;
-      if (partial) {
-        recordLspMutation(options.mutationContext, {
-          results: [partial],
-          status: "failed",
-        });
-      }
+    const partial = mutationContext ? partialAppliedWorkspaceEdit(err) : undefined;
+    if (mutationContext && partial) {
+      recordLspMutation(mutationContext, { results: [partial], status: "failed" });
     }
     throw err;
   }
-  const openDocuments = activeClients
+}
+
+function openDocumentsAt(activeClients: RenameClient[], oldFilePath: string): OpenRenameDocument[] {
+  return activeClients
     .filter(({ client }) => client.isDocumentOpen(oldFilePath))
     .map(({ serverId, client }) => ({
       serverId,
       client,
       oldUri: client.getDocumentUri(oldFilePath),
     }));
-  const closeFailures: RenameNotifyFailure[] = [];
+}
+
+async function collectNotifyFailures<T extends RenameClient>(
+  targets: readonly T[],
+  send: (target: T) => Promise<void>,
+): Promise<RenameNotifyFailure[]> {
+  const failures: RenameNotifyFailure[] = [];
   await Promise.all(
-    openDocuments.map(async ({ serverId, client }) => {
-      const result = await runRenameNotify(
-        () => client.closeDocument(oldFilePath),
-        RENAME_NOTIFY_TIMEOUT_MS,
-      );
+    targets.map(async (target) => {
+      const result = await runRenameNotify(() => send(target), RENAME_NOTIFY_TIMEOUT_MS);
       if (!result.ok) {
-        closeFailures.push({
-          serverId,
+        failures.push({
+          serverId: target.serverId,
           error: result.error,
           disposition: result.disposition,
         });
       }
     }),
   );
-  if (closeFailures.length > 0) {
-    if (options.mutationContext) {
-      recordLspMutation(options.mutationContext, {
-        results: [applied],
-        status: "failed",
-      });
-    }
-    const content = await fs.readFile(oldFilePath, "utf-8");
-    const languageId = getLanguageId(oldFilePath) ?? "plaintext";
-    const resyncFailures: RenameNotifyFailure[] = [];
-    await Promise.all(
-      openDocuments.map(async ({ serverId, client }) => {
-        const resyncResult = await runRenameNotify(
-          () => client.notify.open(oldFilePath, content, languageId, true, true),
-          RENAME_NOTIFY_TIMEOUT_MS,
-        );
-        if (!resyncResult.ok) {
-          resyncFailures.push({
-            serverId,
-            error: resyncResult.error,
-            disposition: resyncResult.disposition,
-          });
-        }
-      }),
-    );
-    if (resyncFailures.length > 0) {
-      logLatency({
-        type: "phase",
-        phase: "lsp_rename_resync_failed",
-        filePath: oldFilePath,
-        durationMs: 0,
-        metadata: {
-          failures: resyncFailures.map((failure) => ({
-            serverId: failure.serverId,
-            disposition: failure.disposition,
-            error: failure.error,
-          })),
-        },
-      });
-    }
-    const closeFailureSummary = closeFailures
-      .map((failure) => `${failure.serverId} (${failure.disposition}): ${failure.error}`)
-      .join("; ");
-    const resyncFailureSummary =
-      resyncFailures.length > 0
-        ? ` (resync also failed: ${resyncFailures.map((failure) => `${failure.serverId} (${failure.disposition}): ${failure.error}`).join("; ")})`
-        : "";
-    throw new Error(
-      `workspace/didClose failed; rename aborted: ${closeFailureSummary}${resyncFailureSummary}`,
-    );
+  return failures;
+}
+
+function describeNotifyFailures(failures: readonly RenameNotifyFailure[]): string {
+  return failures
+    .map((failure) => `${failure.serverId} (${failure.disposition}): ${failure.error}`)
+    .join("; ");
+}
+
+async function closeOpenDocuments(
+  openDocuments: OpenRenameDocument[],
+  applied: AppliedWorkspaceEdit,
+  request: FileRenameRequest,
+): Promise<void> {
+  const closeFailures = await collectNotifyFailures(openDocuments, ({ client }) =>
+    client.closeDocument(request.oldFilePath),
+  );
+  if (closeFailures.length === 0) return;
+  if (request.mutationContext) {
+    recordLspMutation(request.mutationContext, {
+      results: [applied],
+      status: "failed",
+    });
   }
-  let renameApplied;
-  try {
-    renameApplied = await applyWorkspaceEdit(
-      {
-        documentChanges: [
-          {
-            kind: "rename",
-            oldUri: pathToFileURL(oldFilePath).href,
-            newUri: pathToFileURL(newFilePath).href,
-          },
-        ],
+  const resyncFailures = await resyncOldDocument(openDocuments, request.oldFilePath);
+  const resyncFailureSummary =
+    resyncFailures.length > 0
+      ? ` (resync also failed: ${describeNotifyFailures(resyncFailures)})`
+      : "";
+  throw new Error(
+    `workspace/didClose failed; rename aborted: ${describeNotifyFailures(closeFailures)}${resyncFailureSummary}`,
+  );
+}
+
+async function resyncOldDocument(
+  openDocuments: OpenRenameDocument[],
+  oldFilePath: string,
+): Promise<RenameNotifyFailure[]> {
+  const content = await fs.readFile(oldFilePath, "utf-8");
+  const languageId = getLanguageId(oldFilePath) ?? "plaintext";
+  const resyncFailures = await collectNotifyFailures(openDocuments, ({ client }) =>
+    client.notify.open(oldFilePath, content, languageId, true, true),
+  );
+  if (resyncFailures.length > 0) {
+    logLatency({
+      type: "phase",
+      phase: "lsp_rename_resync_failed",
+      filePath: oldFilePath,
+      durationMs: 0,
+      metadata: {
+        failures: resyncFailures.map((failure) => ({
+          serverId: failure.serverId,
+          disposition: failure.disposition,
+          error: failure.error,
+        })),
       },
-      cwd,
-      { observe: false },
-    );
+    });
+  }
+  return resyncFailures;
+}
+
+async function applyFileRename(
+  applied: AppliedWorkspaceEdit,
+  request: FileRenameRequest,
+): Promise<AppliedWorkspaceEdit> {
+  try {
+    return await applyWorkspaceEdit(fileRenameEdit(request), request.cwd, { observe: false });
   } catch (err) {
-    if (options.mutationContext) {
-      recordLspMutation(options.mutationContext, {
+    if (request.mutationContext) {
+      recordLspMutation(request.mutationContext, {
         results: [applied],
         status: "failed",
       });
     }
     throw err;
   }
+}
+
+function notifyDidRenameFiles(
+  activeClients: RenameClient[],
+  openDocuments: OpenRenameDocument[],
+  { oldFilePath, newFilePath }: FileRenameRequest,
+): Promise<RenameNotifyFailure[]> {
+  return collectNotifyFailures(activeClients, ({ serverId, client }) => {
+    const oldUri = openDocuments.find((entry) => entry.serverId === serverId)?.oldUri;
+    if (!oldUri) return client.didRenameFiles(oldFilePath, newFilePath);
+    return client.didRenameFiles(
+      oldFilePath,
+      newFilePath,
+      oldUri,
+      destinationUriPreservingSpelling(oldUri, oldFilePath, newFilePath),
+    );
+  });
+}
+
+function renameDescription({ oldFilePath, newFilePath, cwd }: FileRenameRequest): string {
   const relOld = path.relative(cwd, oldFilePath).replace(/\\/g, "/") || path.basename(oldFilePath);
   const relNew = path.relative(cwd, newFilePath).replace(/\\/g, "/") || path.basename(newFilePath);
-  const renameDescription = `Renamed ${relOld} → ${relNew}`;
+  return `Renamed ${relOld} → ${relNew}`;
+}
 
-  await Promise.all(
-    activeClients.map(async ({ serverId, client }) => {
-      const opened = openDocuments.find((entry) => entry.serverId === serverId);
-      const result = await runRenameNotify(
-        () =>
-          opened?.oldUri
-            ? client.didRenameFiles(
-                oldFilePath,
-                newFilePath,
-                opened.oldUri,
-                destinationUriPreservingSpelling(opened.oldUri, oldFilePath, newFilePath),
-              )
-            : client.didRenameFiles(oldFilePath, newFilePath),
-        RENAME_NOTIFY_TIMEOUT_MS,
-      );
-      if (!result.ok) {
-        didRenameFailures.push({
-          serverId,
-          error: result.error,
-          disposition: result.disposition,
-        });
-      }
-    }),
-  );
-
-  const files = [...new Set([...applied.files, oldFilePath, newFilePath])];
-  if (options.mutationContext) {
-    recordLspMutation(options.mutationContext, {
-      results: [
-        {
-          ...applied,
-          files,
-          operationTotal: applied.operationTotal + renameApplied.operationTotal,
-          appliedOperationTotal:
-            applied.appliedOperationTotal + renameApplied.appliedOperationTotal,
-          appliedOperationIndexes: [
-            ...applied.appliedOperationIndexes,
-            ...renameApplied.appliedOperationIndexes.map((index) => applied.operationTotal + index),
-          ],
-          operationCounts: {
-            textEdits: applied.operationCounts.textEdits + renameApplied.operationCounts.textEdits,
-            create: applied.operationCounts.create + renameApplied.operationCounts.create,
-            rename: applied.operationCounts.rename + renameApplied.operationCounts.rename,
-            delete: applied.operationCounts.delete + renameApplied.operationCounts.delete,
-          },
-          fileDetails: [...applied.fileDetails, ...renameApplied.fileDetails],
-        },
-      ],
-      status: "success",
-    });
-  }
-
+function combinedRenameEdit(
+  applied: AppliedWorkspaceEdit,
+  renameApplied: AppliedWorkspaceEdit,
+  files: string[],
+): AppliedWorkspaceEdit {
   return {
-    applied: true,
-    serverIds: activeClients.map((entry) => entry.serverId),
-    willRenameFailures,
-    didRenameFailures,
-    droppedConflicts: merged.droppedConflicts,
-    inputEditCount: merged.inputEditCount,
-    summary,
-    descriptions: [...applied.descriptions, renameDescription],
+    ...applied,
     files,
+    operationTotal: applied.operationTotal + renameApplied.operationTotal,
+    appliedOperationTotal: applied.appliedOperationTotal + renameApplied.appliedOperationTotal,
+    appliedOperationIndexes: [
+      ...applied.appliedOperationIndexes,
+      ...renameApplied.appliedOperationIndexes.map((index) => applied.operationTotal + index),
+    ],
+    operationCounts: {
+      textEdits: applied.operationCounts.textEdits + renameApplied.operationCounts.textEdits,
+      create: applied.operationCounts.create + renameApplied.operationCounts.create,
+      rename: applied.operationCounts.rename + renameApplied.operationCounts.rename,
+      delete: applied.operationCounts.delete + renameApplied.operationCounts.delete,
+    },
+    fileDetails: [...applied.fileDetails, ...renameApplied.fileDetails],
   };
 }

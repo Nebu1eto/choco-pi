@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+  readAgentSettings,
+  type SettingsObject,
+  type SettingsValue,
+} from "@choco-pi/shared/agent-settings";
 import { buildAdvisorPrompt } from "../src/consult.ts";
 import type { JsonObject, JsonValue, NestedToolCalls } from "@earendil-works/pi-ai";
 import {
@@ -53,7 +58,9 @@ import {
 } from "../src/preferences-section.ts";
 import {
   DEFAULT_SETTINGS,
+  announceLegacyProjectAdvisorFile,
   loadAdvisorSettings,
+  migrateLegacyAdvisorSettings,
   writeGlobalAdvisorSettings,
 } from "../src/settings.ts";
 
@@ -70,6 +77,20 @@ async function fixture() {
   const project = join(root, "project");
   await Promise.all([mkdir(global), mkdir(join(project, ".pi"), { recursive: true })]);
   return { root, global, project };
+}
+
+function settingsPath(agentDir: string): string {
+  return join(agentDir, "settings.json");
+}
+
+async function writeAdvisorSection(agentDir: string, section: SettingsValue): Promise<void> {
+  await writeFile(settingsPath(agentDir), JSON.stringify({ chocoPi: { advisor: section } }));
+}
+
+async function readSettingsDocument(agentDir: string): Promise<SettingsObject> {
+  const read = await readAgentSettings(agentDir);
+  if (read.kind !== "ok") throw new Error(`settings.json is ${read.kind}`);
+  return read.document;
 }
 
 function user(text: string, id = "user"): SessionEntry {
@@ -98,91 +119,185 @@ function result(toolName: string, text = "result"): SessionEntry {
   };
 }
 
-test("settings defaults, layering, unknown keys, and positive maxUses", async () => {
+test("settings defaults, global section only, unknown keys, and positive maxUses", async () => {
   const dirs = await fixture();
   try {
-    assert.deepEqual(await loadAdvisorSettings(dirs.global, dirs.project), {
+    assert.deepEqual(await loadAdvisorSettings(dirs.global), {
       settings: DEFAULT_SETTINGS,
       warnings: [],
     });
-    await writeFile(
-      join(dirs.global, "advisor.json"),
-      JSON.stringify({ enabled: true, effort: "high", maxUses: 3, ignored: "value" }),
-    );
+    await writeAdvisorSection(dirs.global, {
+      enabled: true,
+      effort: "high",
+      maxUses: 3,
+      ignored: "value",
+    });
     await writeFile(
       join(dirs.project, ".pi/advisor.json"),
       JSON.stringify({ model: "provider/model", effort: "low" }),
     );
-    assert.deepEqual((await loadAdvisorSettings(dirs.global, dirs.project)).settings, {
+    assert.deepEqual((await loadAdvisorSettings(dirs.global)).settings, {
       enabled: true,
-      model: "provider/model",
-      effort: "low",
+      model: DEFAULT_SETTINGS.model,
+      effort: "high",
       maxUses: 3,
     });
     await writeGlobalAdvisorSettings(dirs.global, { model: "global/new", maxUses: undefined });
-    const loaded = await loadAdvisorSettings(dirs.global, dirs.project);
+    const loaded = await loadAdvisorSettings(dirs.global);
     assert.equal(loaded.settings.maxUses, undefined);
     assert.equal(loaded.settings.enabled, true);
-    assert.equal(loaded.settings.model, "provider/model");
+    assert.equal(loaded.settings.model, "global/new");
   } finally {
     await rm(dirs.root, { recursive: true, force: true });
   }
 });
 
-test("malformed and invalid layers fall back and warn once per layer", async () => {
+test("malformed settings and invalid sections fall back and warn once", async () => {
   const dirs = await fixture();
   try {
-    for (const invalid of [
-      "{",
-      "null",
-      "[]",
-      '{"maxUses":0}',
-      '{"maxUses":-1}',
-      '{"maxUses":1.5}',
-      '{"enabled":"yes"}',
-      '{"effort":"extreme"}',
-    ]) {
-      await writeFile(join(dirs.global, "advisor.json"), invalid);
-      const loaded = await loadAdvisorSettings(dirs.global, dirs.project);
+    const invalidSections: SettingsValue[] = [
+      null,
+      [],
+      { maxUses: 0 },
+      { maxUses: -1 },
+      { maxUses: 1.5 },
+      { enabled: "yes" },
+      { effort: "extreme" },
+    ];
+    for (const invalid of invalidSections) {
+      await writeAdvisorSection(dirs.global, invalid);
+      const loaded = await loadAdvisorSettings(dirs.global);
       assert.deepEqual(loaded.settings, DEFAULT_SETTINGS);
       assert.equal(loaded.warnings.length, 1);
     }
-    await writeFile(join(dirs.global, "advisor.json"), '{"enabled":true,"maxUses":3}');
+    for (const invalid of ["{", "[]", '{"chocoPi":[]}']) {
+      await writeFile(settingsPath(dirs.global), invalid);
+      const loaded = await loadAdvisorSettings(dirs.global);
+      assert.deepEqual(loaded.settings, DEFAULT_SETTINGS);
+      assert.equal(loaded.warnings.length, 1);
+    }
+    await writeAdvisorSection(dirs.global, { enabled: true, maxUses: 3 });
     await writeFile(join(dirs.project, ".pi/advisor.json"), "{");
-    const loaded = await loadAdvisorSettings(dirs.global, dirs.project);
-    assert.equal(loaded.settings.enabled, false);
-    assert.equal(loaded.settings.maxUses, undefined);
-    assert.equal(loaded.warnings.length, 1);
+    const loaded = await loadAdvisorSettings(dirs.global);
+    assert.equal(loaded.settings.enabled, true);
+    assert.equal(loaded.settings.maxUses, 3);
+    assert.equal(loaded.warnings.length, 0);
   } finally {
     await rm(dirs.root, { recursive: true, force: true });
   }
 });
 
-test("settings writes default missing files, reject malformed files, and preserve invalid objects", async () => {
+test("settings writes default a missing section, reject malformed files, and preserve other data", async () => {
   const dirs = await fixture();
   try {
     await writeGlobalAdvisorSettings(dirs.global, { enabled: true });
-    assert.deepEqual(JSON.parse(await readFile(join(dirs.global, "advisor.json"), "utf8")), {
-      ...DEFAULT_SETTINGS,
-      enabled: true,
+    assert.deepEqual(await readSettingsDocument(dirs.global), {
+      chocoPi: { advisor: { ...DEFAULT_SETTINGS, enabled: true } },
     });
 
     for (const invalid of ["{", "null", "[]"]) {
-      await writeFile(join(dirs.global, "advisor.json"), invalid);
+      await writeFile(settingsPath(dirs.global), invalid);
       await assert.rejects(
         writeGlobalAdvisorSettings(dirs.global, { enabled: true }),
         /Could not update advisor settings/,
       );
-      assert.equal(await readFile(join(dirs.global, "advisor.json"), "utf8"), invalid);
+      assert.equal(await readFile(settingsPath(dirs.global), "utf8"), invalid);
     }
+    const nonObject = JSON.stringify({ theme: "dark", chocoPi: { advisor: [] } });
+    await writeFile(settingsPath(dirs.global), nonObject);
+    await assert.rejects(
+      writeGlobalAdvisorSettings(dirs.global, { enabled: true }),
+      /Could not update advisor settings/,
+    );
+    assert.equal(await readFile(settingsPath(dirs.global), "utf8"), nonObject);
 
     const raw = { model: "mine/model", maxUses: 0, note: { keep: ["me"] } };
-    await writeFile(join(dirs.global, "advisor.json"), JSON.stringify(raw));
+    await writeFile(
+      settingsPath(dirs.global),
+      JSON.stringify({ theme: "dark", chocoPi: { advisor: raw, other: { a: 1 } } }),
+    );
     await writeGlobalAdvisorSettings(dirs.global, { enabled: true });
-    assert.deepEqual(JSON.parse(await readFile(join(dirs.global, "advisor.json"), "utf8")), {
-      ...raw,
-      enabled: true,
+    assert.deepEqual(await readSettingsDocument(dirs.global), {
+      theme: "dark",
+      chocoPi: { advisor: { ...raw, enabled: true }, other: { a: 1 } },
     });
+  } finally {
+    await rm(dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("legacy global advisor.json migrates once into chocoPi.advisor and never overwrites", async () => {
+  const dirs = await fixture();
+  try {
+    const legacy = join(dirs.global, "advisor.json");
+    const stored = { enabled: true, model: "legacy/model", maxUses: 2, note: "kept" };
+    await writeFile(legacy, JSON.stringify(stored));
+    await writeFile(settingsPath(dirs.global), JSON.stringify({ theme: "dark" }));
+    assert.deepEqual(await migrateLegacyAdvisorSettings(dirs.global), []);
+    assert.deepEqual(await readSettingsDocument(dirs.global), {
+      theme: "dark",
+      chocoPi: { advisor: stored },
+    });
+    await assert.rejects(readFile(legacy, "utf8"), { code: "ENOENT" });
+    assert.deepEqual(JSON.parse(await readFile(`${legacy}.migrated`, "utf8")), stored);
+    assert.deepEqual((await loadAdvisorSettings(dirs.global)).settings, {
+      enabled: true,
+      model: "legacy/model",
+      effort: DEFAULT_SETTINGS.effort,
+      maxUses: 2,
+    });
+
+    const afterFirst = await readFile(settingsPath(dirs.global), "utf8");
+    assert.deepEqual(await migrateLegacyAdvisorSettings(dirs.global), []);
+    assert.equal(await readFile(settingsPath(dirs.global), "utf8"), afterFirst);
+
+    await writeFile(legacy, JSON.stringify({ enabled: false, model: "stale/model" }));
+    assert.deepEqual(await migrateLegacyAdvisorSettings(dirs.global), []);
+    assert.equal(await readFile(settingsPath(dirs.global), "utf8"), afterFirst);
+    assert.equal((await loadAdvisorSettings(dirs.global)).settings.model, "legacy/model");
+
+    await rm(settingsPath(dirs.global));
+    await writeFile(legacy, JSON.stringify({ maxUses: 0 }));
+    const warnings = await migrateLegacyAdvisorSettings(dirs.global);
+    assert.equal(warnings.length, 1);
+    assert.equal(await readFile(legacy, "utf8"), JSON.stringify({ maxUses: 0 }));
+    assert.deepEqual((await loadAdvisorSettings(dirs.global)).settings, DEFAULT_SETTINGS);
+  } finally {
+    await rm(dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("project advisor.json is ignored and announced once a live session shows it", async () => {
+  const dirs = await fixture();
+  try {
+    const shown: string[] = [];
+    const show = (notice: string): boolean => {
+      shown.push(notice);
+      return true;
+    };
+    assert.equal(
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      "no-project-file",
+    );
+    const projectFile = join(dirs.project, ".pi", "advisor.json");
+    await writeFile(projectFile, JSON.stringify({ enabled: true }));
+    assert.equal(
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, () => false),
+      "not-delivered",
+    );
+    assert.equal(
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      "announced",
+    );
+    assert.deepEqual(shown, [
+      `${projectFile} is no longer read; advisor settings are global only: ${settingsPath(dirs.global)} -> chocoPi.advisor.`,
+    ]);
+    assert.equal(
+      await announceLegacyProjectAdvisorFile(dirs.global, dirs.project, show),
+      "already-announced",
+    );
+    assert.equal(shown.length, 1);
+    assert.equal((await loadAdvisorSettings(dirs.global)).settings.enabled, false);
   } finally {
     await rm(dirs.root, { recursive: true, force: true });
   }
@@ -541,22 +656,15 @@ test("local code-mode trace statuses match the runtime trace type", () => {
   for (const status of CODE_MODE_TRACE_STATUSES) assert.equal(toLocal(toRemote(status)), status);
 });
 
-test("settings layers are open, reject nulls and bad values, and flagship table is open", async () => {
+test("settings section is open, rejects nulls and bad values, and flagship table is open", async () => {
   const dirs = await fixture();
   try {
-    await writeFile(
-      join(dirs.global, "advisor.json"),
-      JSON.stringify({ model: "a/b", extra: true }),
-    );
-    await writeFile(join(dirs.project, ".pi", "advisor.json"), JSON.stringify({ maxUses: null }));
-    const loaded = await loadAdvisorSettings(dirs.global, dirs.project);
+    await writeAdvisorSection(dirs.global, { model: "a/b", maxUses: null });
+    const loaded = await loadAdvisorSettings(dirs.global);
     assert.equal(loaded.settings.model, DEFAULT_SETTINGS.model);
     assert.equal(loaded.warnings.length, 1);
-    await writeFile(
-      join(dirs.project, ".pi", "advisor.json"),
-      JSON.stringify({ model: "a/b", extra: 1 }),
-    );
-    assert.equal((await loadAdvisorSettings(dirs.global, dirs.project)).warnings.length, 0);
+    await writeAdvisorSection(dirs.global, { model: "a/b", extra: 1 });
+    assert.equal((await loadAdvisorSettings(dirs.global)).warnings.length, 0);
     await assert.rejects(writeGlobalAdvisorSettings(dirs.global, { maxUses: 0 }));
     await writeFile(
       join(dirs.project, ".pi", "model-fallbacks.json"),
@@ -732,15 +840,15 @@ test("preferences expose four rows and serialize global writes", async () => {
     section.handleChange("advisor.effort", "max");
     section.handleChange("advisor.maxUses", "4");
     await drainWriteQueueForTests();
-    assert.equal((await loadAdvisorSettings(dirs.global, dirs.project)).settings.maxUses, 4);
+    assert.equal((await loadAdvisorSettings(dirs.global)).settings.maxUses, 4);
     section.handleChange("advisor.maxUses", "0");
     await drainWriteQueueForTests();
-    assert.deepEqual((await loadAdvisorSettings(dirs.global, dirs.project)).settings, {
+    assert.deepEqual((await loadAdvisorSettings(dirs.global)).settings, {
       enabled: true,
       model: "p/m",
       effort: "max",
     });
-    assert.ok(!(await readFile(join(dirs.global, "advisor.json"), "utf8")).includes("maxUses"));
+    assert.ok(!(await readFile(settingsPath(dirs.global), "utf8")).includes("maxUses"));
     assert.equal(section.handleChange("advisor.maxUses", "-1").kind, "rebuild");
     section.handleChange("advisor.maxUses", "");
     await drainWriteQueueForTests();
@@ -752,7 +860,7 @@ test("preferences expose four rows and serialize global writes", async () => {
 test("preferences notify immediately and revert after a failed write", async () => {
   const dirs = await fixture();
   try {
-    await writeFile(join(dirs.global, "advisor.json"), "{");
+    await writeFile(settingsPath(dirs.global), "{");
     const notifications: string[] = [];
     const settings = { ...DEFAULT_SETTINGS };
     const section = buildAdvisorPreferencesSection({
@@ -858,7 +966,9 @@ test("advisor switches to an available alternate when it equals the session mode
       [FABLE, ASTRA].find((m) => m.provider === provider && m.id === id),
     getAvailable: () => [FABLE, ASTRA],
   };
-  const selection = await selectAdvisorModel(FABLE, FABLE, registry, async () => [FABLE, ASTRA]);
+  const selection = await selectAdvisorModel(FABLE, FABLE, registry, () =>
+    Promise.resolve([FABLE, ASTRA]),
+  );
   assert.deepEqual(selection, {
     tag: "selected",
     model: ASTRA,
@@ -866,7 +976,7 @@ test("advisor switches to an available alternate when it equals the session mode
       "advisor model switched to openai-codex/gpt-6-astra because the configured model equals the session model.",
   });
   assert.equal(selection.tag === "selected" && selection.notice, alternateModelNotice(ASTRA));
-  assert.deepEqual(await selectAdvisorModel(ASTRA, FABLE, registry, async () => []), {
+  assert.deepEqual(await selectAdvisorModel(ASTRA, FABLE, registry, () => Promise.resolve([])), {
     tag: "selected",
     model: ASTRA,
   });
@@ -874,8 +984,8 @@ test("advisor switches to an available alternate when it equals the session mode
 
 test("advisor prefers the access-program variant only when the account can use it", async () => {
   const mythos = { provider: "anthropic", id: "claude-mythos-5-1" };
-  const variants = async () =>
-    new Map([["anthropic/claude-fable-5-1", "anthropic/claude-mythos-5-1"]]);
+  const variants = () =>
+    Promise.resolve(new Map([["anthropic/claude-fable-5-1", "anthropic/claude-mythos-5-1"]]));
   const registryWith = (available: readonly (typeof FABLE)[]) => ({
     find: (provider: string, id: string) =>
       [FABLE, ASTRA, mythos].find((m) => m.provider === provider && m.id === id),
@@ -883,7 +993,7 @@ test("advisor prefers the access-program variant only when the account can use i
   });
   const granted = registryWith([FABLE, ASTRA, mythos]);
   const denied = registryWith([FABLE, ASTRA]);
-  const candidates = async () => [FABLE, ASTRA];
+  const candidates = () => Promise.resolve([FABLE, ASTRA]);
 
   assert.deepEqual(await selectAdvisorModel(ASTRA, ASTRA, granted, candidates, variants), {
     tag: "selected",
@@ -921,12 +1031,14 @@ test("advisor stays disabled, without consuming the cap, when no alternate resol
       provider === FABLE.provider && id === FABLE.id ? FABLE : undefined,
     getAvailable: () => [FABLE],
   };
-  const selection = await selectAdvisorModel(FABLE, FABLE, registry, async () => [FABLE, ASTRA]);
+  const selection = await selectAdvisorModel(FABLE, FABLE, registry, () =>
+    Promise.resolve([FABLE, ASTRA]),
+  );
   assert.deepEqual(selection, { tag: "disabled", message: sameModelDisabledMessage(FABLE) });
   const unavailable = { ...registry, getAvailable: () => [FABLE] };
   const registered = { ...unavailable, find: () => ASTRA };
   assert.equal(
-    (await selectAdvisorModel(FABLE, FABLE, registered, async () => [ASTRA])).tag,
+    (await selectAdvisorModel(FABLE, FABLE, registered, () => Promise.resolve([ASTRA]))).tag,
     "disabled",
   );
   assert.equal(

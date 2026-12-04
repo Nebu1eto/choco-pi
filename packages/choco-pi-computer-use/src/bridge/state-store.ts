@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { isObject } from "@choco-pi/shared/runtime-values";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { disconnectCdp } from "../cdp.ts";
 import { getBackgroundDelivery, getComputerUseConfig, isHeadlessMode } from "../config.ts";
 import type { ImageMode, UiAction } from "../contract.ts";
-import { isString, type JsonField, type JsonObject } from "../json.ts";
+import { isNumber, isString, type JsonField, type JsonObject } from "../json.ts";
 import {
   nodeByRef,
   outlineNodeLabel,
@@ -207,22 +208,18 @@ const PROCESS_SLOT_KEY = Symbol.for("choco-pi.computer-use.process-state.v1");
 const INSTANCE_ID = randomUUID();
 
 function isText<T>(value: T): value is T & string {
-  return (
-    value !== null &&
-    value !== undefined &&
-    Object(value) !== value &&
-    Object(value).constructor === String
-  );
+  return isString(value);
 }
 
 function isHelperOwner<T>(value: T): value is T & HelperOwner {
-  if (value === null || value === undefined || Object(value) !== value) return false;
-  const owner = Object(value);
+  if (!isObject(value) || value === null || !("id" in value) || !("generation" in value))
+    return false;
   return (
-    isText(owner.id) &&
-    owner.id.length > 0 &&
-    Number.isSafeInteger(owner.generation) &&
-    owner.generation >= 0
+    isText(value.id) &&
+    value.id.length > 0 &&
+    isNumber(value.generation) &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation >= 0
   );
 }
 
@@ -245,28 +242,36 @@ function isCallbackList<T>(value: T): value is T & Array<() => void> {
 }
 
 function isForegroundGate<T>(value: T): value is T & ForegroundGate {
-  if (value === null || value === undefined || Object(value) !== value) return false;
-  const gate = Object(value);
+  if (!isObject(value) || value === null || !("held" in value) || !("waiters" in value))
+    return false;
+  const unconfirmed = "unconfirmed" in value ? value.unconfirmed : undefined;
   return (
-    (gate.held === true || gate.held === false) &&
-    isCallbackList(gate.waiters) &&
-    (gate.unconfirmed === undefined || isText(gate.unconfirmed))
+    (value.held === true || value.held === false) &&
+    isCallbackList(value.waiters) &&
+    (unconfirmed === undefined || isText(unconfirmed))
   );
 }
 
 function isProcessSlot<T>(value: T): value is T & ProcessSlot {
-  if (value === null || value === undefined || Object(value) !== value) return false;
-  const slot = Object(value);
+  if (
+    !isObject(value) ||
+    value === null ||
+    !("owner" in value) ||
+    !("sessions" in value) ||
+    !("releasers" in value) ||
+    !("foreground" in value)
+  )
+    return false;
   return (
-    isHelperOwner(slot.owner) &&
-    isTextMap(slot.sessions) &&
-    isReleaserMap(slot.releasers) &&
-    isForegroundGate(slot.foreground)
+    isHelperOwner(value.owner) &&
+    isTextMap(value.sessions) &&
+    isReleaserMap(value.releasers) &&
+    isForegroundGate(value.foreground)
   );
 }
 
 function processSlot(): ProcessSlot {
-  const existing = Object.getOwnPropertyDescriptor(globalThis, PROCESS_SLOT_KEY)?.value;
+  const existing: unknown = Object.getOwnPropertyDescriptor(globalThis, PROCESS_SLOT_KEY)?.value;
   if (isProcessSlot(existing)) return existing;
   const slot: ProcessSlot = {
     owner: { id: randomUUID(), generation: 0 },
@@ -409,7 +414,11 @@ async function releaseInstanceResources(slot: ProcessSlot): Promise<void> {
   releaseManagedBrowser();
   const releasers = [...slot.releasers.values()];
   slot.releasers.clear();
-  await Promise.allSettled(releasers.map(async (release) => await release()));
+  await Promise.allSettled(
+    releasers.map(async (release) => {
+      await release();
+    }),
+  );
 }
 
 export function currentRuntimeMode(): ExecutionVariant {
@@ -473,12 +482,7 @@ export function executionTrace(
 export function settleMsForExecution(execution: ExecutionTrace): number {
   if (execution.performed?.deltaSource) return 0;
   if (execution.variant === "stealth") {
-    switch (execution.strategy) {
-      case "browser_open_location":
-        return 120;
-      default:
-        return 120;
-    }
+    return 120;
   }
   return ACTION_SETTLE_MS;
 }
@@ -523,7 +527,7 @@ export async function withWindowWriteLock<T>(
   const result = await resourceScheduler.write(key, baseEpoch, async (nextEpoch) => {
     state.resourceKey = key;
     state.epoch = nextEpoch;
-    return await work();
+    return work();
   });
   return result.value;
 }

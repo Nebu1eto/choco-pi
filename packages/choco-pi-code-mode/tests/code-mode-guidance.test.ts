@@ -24,8 +24,8 @@ function tool(
     description,
     deferLoading,
     kind: "function",
-    async invoke() {
-      return undefined;
+    invoke() {
+      return Promise.resolve(undefined);
     },
   };
 }

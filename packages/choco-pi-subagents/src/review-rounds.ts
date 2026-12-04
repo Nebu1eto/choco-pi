@@ -351,6 +351,79 @@ interface Mutation<T> {
   changed: boolean;
 }
 
+function refuseRound(code: ReviewErrorCode, message: string): Mutation<AdmitResult> {
+  return { result: { ok: false, code, message }, changed: false };
+}
+
+function recordAdmittedRound(
+  ledger: Ledger,
+  request: AdmitRequest,
+  existing: WorkTaskLedger | undefined,
+  number: number,
+): string {
+  const now = new Date().toISOString();
+  const task: WorkTaskLedger = existing ?? { createdAt: now, granted: 0, rounds: [] };
+  if (existing === undefined) ledger.workTasks[request.workTask] = task;
+  const roundId = randomUUID();
+  task.rounds.push({
+    roundId,
+    number,
+    agentType: request.agentType,
+    entry: request.entry,
+    admittedAt: now,
+    status: "admitted",
+  });
+  return roundId;
+}
+
+function admitRoundInLedger(
+  ledger: Ledger,
+  request: AdmitRequest,
+  roundClass: RoundClass,
+): Mutation<AdmitResult> {
+  const p = POLICIES[roundClass];
+  const existing = taskOf(ledger, request.workTask);
+  const used = existing === undefined ? 0 : usedOf(existing);
+  const allowed = p.perTask + (existing?.granted ?? 0);
+  if (used >= allowed) {
+    return refuseRound(
+      `${p.code}_ROUND_LIMIT`,
+      roundLimitMessage(request.workTask, used, allowed, roundClass),
+    );
+  }
+  const sessionUsed = sessionUsedOf(ledger);
+  const sessionAllowed = p.perSession + ledger.sessionGranted;
+  if (sessionUsed >= sessionAllowed) {
+    return refuseRound(
+      `${p.code}_SESSION_LIMIT`,
+      sessionLimitMessage(sessionUsed, sessionAllowed, activeTaskCount(ledger), roundClass),
+    );
+  }
+  const number = used + 1;
+  const roundId = recordAdmittedRound(ledger, request, existing, number);
+  const ticket: ReviewTicket = Object.freeze({
+    roundId,
+    workTask: request.workTask,
+    rootSessionId: request.rootSessionId,
+    roundClass,
+  });
+  return {
+    result: {
+      ok: true,
+      ticket,
+      notice: admittedNotice(
+        request.workTask,
+        number,
+        allowed,
+        sessionUsed + 1,
+        sessionAllowed,
+        roundClass,
+      ),
+    },
+    changed: true,
+  };
+}
+
 export class ReviewRoundStore {
   private readonly rootDir: string;
 
@@ -372,7 +445,7 @@ export class ReviewRoundStore {
     if (text === undefined) return emptyLedger(rootSessionId);
     let data: Ledger | undefined;
     try {
-      const parsed = JSON.parse(text);
+      const parsed: unknown = JSON.parse(text);
       if (isLedger(parsed)) data = parsed;
     } catch {}
     if (data === undefined || data.rootSessionId !== rootSessionId) {
@@ -445,78 +518,14 @@ export class ReviewRoundStore {
       };
     }
     try {
-      return await this.mutate<AdmitResult>(request.rootSessionId, roundClass, (ledger) => {
-        const existing = taskOf(ledger, request.workTask);
-        const used = existing === undefined ? 0 : usedOf(existing);
-        const allowed = p.perTask + (existing?.granted ?? 0);
-        if (used >= allowed) {
-          return {
-            result: {
-              ok: false,
-              code: `${p.code}_ROUND_LIMIT`,
-              message: roundLimitMessage(request.workTask, used, allowed, roundClass),
-            },
-            changed: false,
-          };
-        }
-        const sessionUsed = sessionUsedOf(ledger);
-        const sessionAllowed = p.perSession + ledger.sessionGranted;
-        if (sessionUsed >= sessionAllowed) {
-          return {
-            result: {
-              ok: false,
-              code: `${p.code}_SESSION_LIMIT`,
-              message: sessionLimitMessage(
-                sessionUsed,
-                sessionAllowed,
-                activeTaskCount(ledger),
-                roundClass,
-              ),
-            },
-            changed: false,
-          };
-        }
-        const now = new Date().toISOString();
-        const task: WorkTaskLedger = existing ?? { createdAt: now, granted: 0, rounds: [] };
-        if (existing === undefined) ledger.workTasks[request.workTask] = task;
-        const number = used + 1;
-        const roundId = randomUUID();
-        task.rounds.push({
-          roundId,
-          number,
-          agentType: request.agentType,
-          entry: request.entry,
-          admittedAt: now,
-          status: "admitted",
-        });
-        const ticket: ReviewTicket = Object.freeze({
-          roundId,
-          workTask: request.workTask,
-          rootSessionId: request.rootSessionId,
-          roundClass,
-        });
-        return {
-          result: {
-            ok: true,
-            ticket,
-            notice: admittedNotice(
-              request.workTask,
-              number,
-              allowed,
-              sessionUsed + 1,
-              sessionAllowed,
-              roundClass,
-            ),
-          },
-          changed: true,
-        };
-      }).then((result) => {
-        if (result.ok) {
-          liveTickets.add(result.ticket);
-          ledgerTickets.add(result.ticket);
-        }
-        return result;
-      });
+      const result = await this.mutate<AdmitResult>(request.rootSessionId, roundClass, (ledger) =>
+        admitRoundInLedger(ledger, request, roundClass),
+      );
+      if (result.ok) {
+        liveTickets.add(result.ticket);
+        ledgerTickets.add(result.ticket);
+      }
+      return result;
     } catch (error) {
       if (error instanceof LedgerUnavailableError) {
         return {
@@ -537,7 +546,7 @@ export class ReviewRoundStore {
         const round = taskOf(ledger, ticket.workTask)?.rounds.find(
           (entry) => entry.roundId === ticket.roundId,
         );
-        if (round === undefined || round.status !== "admitted") {
+        if (round?.status !== "admitted") {
           return { result: false, changed: false };
         }
         round.status = "start_failed";

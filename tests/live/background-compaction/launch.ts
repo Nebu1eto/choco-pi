@@ -188,13 +188,13 @@ function offlineAnthropicModel(options: LaunchOptions): Model<"anthropic-message
 }
 
 function blockedFetch(state: HostState): typeof globalThis.fetch {
-  return async (input) => {
+  return (input) => {
     state.networkCalls++;
     state.recorder.record("network-blocked", {
       reason: "global-fetch-prohibited",
       origin: requestOrigin(input),
     });
-    throw new Error("Network blocked in fake mode");
+    return Promise.reject(new Error("Network blocked in fake mode"));
   };
 }
 
@@ -335,13 +335,13 @@ async function writeConfig(
   agentSettings: Readonly<Record<string, string>> | undefined,
 ): Promise<void> {
   const hostSettingsText = `${JSON.stringify(settings.getSettings())}\n`;
-  const agentSettingsText =
-    agentSettings === undefined
-      ? hostSettingsText
-      : `${JSON.stringify({ ...settings.getSettings(), ...agentSettings })}\n`;
-  const sidecarPath = join(dirs.projectDir, ".pi", "extensions", "background-compaction.json");
+  const sidecar: unknown = JSON.parse(sidecarText);
+  const agentSettingsText = `${JSON.stringify({
+    ...settings.getSettings(),
+    ...agentSettings,
+    chocoPi: { backgroundCompaction: sidecar },
+  })}\n`;
   await Promise.all([
-    writeFile(sidecarPath, sidecarText, { mode: 0o600 }),
     writeFile(join(dirs.projectDir, ".pi", "settings.json"), hostSettingsText, { mode: 0o600 }),
     writeFile(join(dirs.agentDir, "settings.json"), agentSettingsText, { mode: 0o600 }),
   ]);
@@ -384,8 +384,11 @@ function stepTool() {
     label: "harness step",
     description: "Deterministic offline tool",
     parameters: hostParams(obj({ label: str() }, { open: true })),
-    async execute(_id, params) {
-      return { content: [{ type: "text", text: stepResultText(params.label) }], details: {} };
+    execute(_id, params) {
+      return Promise.resolve({
+        content: [{ type: "text", text: stepResultText(params.label) }],
+        details: {},
+      });
     },
   });
 }
@@ -462,7 +465,9 @@ function observeCoordinatorsFor(state: HostState, attached: Set<string>, owned: 
     state.recorder.record("coordinator-status", statusArtifact(coordinator.status()));
     if (attached.has(key)) continue;
     attached.add(key);
-    const onAdopted = (adoption: Adoption) => recordAdoption(state, coordinator.ownerKey, adoption);
+    const onAdopted = (adoption: Adoption) => {
+      recordAdoption(state, coordinator.ownerKey, adoption);
+    };
     owned.releases.push(coordinator.registerConsumer({ id: "harness-recorder", onAdopted }));
   }
 }
@@ -484,7 +489,7 @@ async function shutdownSessions(owned: Owned, errors: Error[]): Promise<void> {
   );
   for (const outcome of outcomes) {
     if (outcome.status === "fulfilled") continue;
-    const reason = outcome.reason;
+    const reason: unknown = outcome.reason;
     errors.push(
       reason instanceof Error ? reason : new Error("Unexpected session shutdown rejection"),
     );
@@ -506,13 +511,15 @@ function onSessionEvent(state: HostState, event: AgentSessionEvent): void {
 
 function wrapNotify(state: HostState, session: AgentSession): () => void {
   const ui = session.extensionRunner.getUIContext();
-  const original = ui.notify;
+  const previous = Object.getOwnPropertyDescriptor(ui, "notify");
+  const original = ui.notify.bind(ui);
   ui.notify = (message, type) => {
     state.recorder.record("ui-notify", { origin: "sdk-shared-no-ui", message, type });
-    return original.call(ui, message, type);
+    original(message, type);
   };
   return () => {
-    ui.notify = original;
+    if (previous) Object.defineProperty(ui, "notify", previous);
+    else Reflect.deleteProperty(ui, "notify");
   };
 }
 
@@ -543,16 +550,14 @@ interface LaunchedParts {
   readonly cleanup: () => Promise<void>;
 }
 
-function launchedHost(parts: LaunchedParts) {
-  const { options, state, live, owned, slot, session, manager, dirs } = parts;
-  const { consumerProbe, adoptionProbe, reregister, observeCoordinators } = parts;
-  const recorder = state.recorder;
-  const current = () => state.assertCurrent();
-  const mainKey = mainOwnerKey(manager.getSessionId());
+type HostParts = Omit<LaunchedParts, "reregister" | "cleanup">;
+
+function hostIdentity(parts: HostParts) {
+  const { options, state, live, session, manager, dirs } = parts;
   return {
     session,
     manager,
-    recorder,
+    recorder: state.recorder,
     credentials: parts.credentials,
     mode: live ? ("live" as const) : ("fake" as const),
     live: options.live === undefined ? undefined : { ...options.live },
@@ -573,6 +578,15 @@ function launchedHost(parts: LaunchedParts) {
     xaiWire: state.xaiWire,
     xaiLane: state.xaiLane,
     xaiCaptures: () => xaiCapturesFor(manager.getSessionId()),
+  };
+}
+
+function hostSessionControls(parts: HostParts) {
+  const { state, owned, slot } = parts;
+  const current = () => {
+    state.assertCurrent();
+  };
+  return {
     parent: () => {
       current();
       if (!slot.pi || !slot.ctx) throw new Error("Parent extension context unavailable");
@@ -589,6 +603,16 @@ function launchedHost(parts: LaunchedParts) {
       state.book.detach(id);
     },
     requestBranches: state.requestBranches,
+  };
+}
+
+function hostCoordinatorControls(parts: HostParts) {
+  const { state } = parts;
+  const current = () => {
+    state.assertCurrent();
+  };
+  const mainKey = mainOwnerKey(parts.manager.getSessionId());
+  return {
     mainCoordinator: () => {
       current();
       return getCoordinator(mainKey);
@@ -609,6 +633,15 @@ function launchedHost(parts: LaunchedParts) {
       current();
       state.reportedInputTokens = tokens;
     },
+  };
+}
+
+function hostProbes(parts: LaunchedParts) {
+  const { state, session, consumerProbe, adoptionProbe, reregister, observeCoordinators } = parts;
+  const current = () => {
+    state.assertCurrent();
+  };
+  return {
     reload: async () => {
       current();
       await session.reload();
@@ -626,10 +659,399 @@ function launchedHost(parts: LaunchedParts) {
     observeCoordinators,
     snapshot: () => {
       current();
-      return recordBranch(recorder, manager.getBranch());
+      return recordBranch(state.recorder, parts.manager.getBranch());
     },
     cleanup: parts.cleanup,
   };
+}
+
+function launchedHost(parts: LaunchedParts) {
+  return {
+    ...hostIdentity(parts),
+    ...hostSessionControls(parts),
+    ...hostCoordinatorControls(parts),
+    ...hostProbes(parts),
+  };
+}
+
+interface RuntimeConfig {
+  readonly dirs: RuntimeDirs;
+  readonly sidecar: BackgroundCompactionSettings;
+  readonly sidecarText: string;
+  readonly settings: SettingsManager;
+  readonly xai: Model<"openai-responses"> | undefined;
+  readonly anthropic: boolean;
+  readonly apiKey: string;
+  readonly catalog: CatalogPlan;
+}
+
+async function prepareCatalog(options: LaunchOptions, dirs: RuntimeDirs): Promise<CatalogPlan> {
+  const catalog: CatalogPlan = {
+    all: options.catalog === true,
+    modelsPath: options.catalog === true ? join(dirs.agentDir, "models.json") : null,
+  };
+  if (catalog.modelsPath !== null)
+    await copyFile(join(WORKTREE, ".pi", "models.json"), catalog.modelsPath);
+  return catalog;
+}
+
+async function prepareRuntime(harness: LaunchHarness): Promise<RuntimeConfig> {
+  const { options, state, owned, live } = harness;
+  const dirs = await prepareRuntimeDirs(options.scratchRoot, options.runtimeRoot);
+  owned.dirs = dirs;
+  state.assertCurrent();
+  owned.env = scopeProcessEnv(dirs, blockedFetch(state));
+  const sidecar = { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, ...options.settings };
+  const problem = crossFieldProblem(sidecar);
+  if (problem) throw new Error(`Scenario sidecar rejected by production policy: ${problem}`);
+  if (options.xaiForeground === true && live)
+    throw new Error("The xAI foreground scenario is offline only; live xAI runs use the RPC probe");
+  const xai = options.xaiForeground === true ? offlineXaiModel(options) : undefined;
+  const anthropic = sidecar.anthropicNative || options.anthropicForeground === true;
+  const sidecarText = JSON.stringify(sidecar);
+  const settings = trustedSettings({
+    keepRecentTokens: options.keepRecentTokens ?? 1,
+    hostCompaction: options.hostCompaction ?? false,
+  });
+  await writeConfig(dirs, sidecarText, settings, options.agentSettings);
+  const catalog = await prepareCatalog(options, dirs);
+  if (live) await copyLiveSystemPrompt(state, dirs, live);
+  state.assertCurrent();
+  const apiKey = anthropic ? FAKE_ANTHROPIC_KEY : FAKE_OFFLINE_KEY;
+  return { dirs, sidecar, sidecarText, settings, xai, anthropic, apiKey, catalog };
+}
+
+type HarnessRuntime = Awaited<ReturnType<typeof createRuntime>>;
+
+interface ModelSetup {
+  readonly credentials: ReadOnlyMemoryCredentials;
+  readonly runtime: HarnessRuntime;
+  readonly offline: Model<"anthropic-messages"> | undefined;
+  readonly model: Model<Api>;
+}
+
+function offlineHostModel(
+  harness: LaunchHarness,
+  config: RuntimeConfig,
+): Model<"anthropic-messages"> | undefined {
+  if (harness.live !== undefined || config.xai !== undefined) return undefined;
+  if (config.anthropic) return FAKE_ANTHROPIC_MODEL;
+  return offlineAnthropicModel(harness.options) ?? FAKE_MODEL;
+}
+
+function hostModel(
+  harness: LaunchHarness,
+  runtime: HarnessRuntime,
+  xai: Model<"openai-responses"> | undefined,
+  offline: Model<"anthropic-messages"> | undefined,
+): Model<Api> {
+  const { live, options } = harness;
+  if (live) return liveModel(runtime, live, options.providerOwnedTransport === true);
+  return xai ?? offline ?? FAKE_MODEL;
+}
+
+function hostFetch(
+  harness: LaunchHarness,
+  xai: Model<"openai-responses"> | undefined,
+  model: Model<Api>,
+  offline: Model<"anthropic-messages"> | undefined,
+): typeof globalThis.fetch {
+  const { state } = harness;
+  if (xai) return scriptedXaiCompactFetch(state, xai, blockedFetch(state));
+  return globalFetchFor(state, {
+    live: harness.live,
+    model,
+    offline,
+    realFetch: harness.realFetch,
+    scriptedLane: harness.options.anthropicForeground === true,
+  });
+}
+
+async function setupModels(harness: LaunchHarness, config: RuntimeConfig): Promise<ModelSetup> {
+  const credentials = new ReadOnlyMemoryCredentials();
+  const runtime = await createRuntime(credentials, harness.live, config.catalog);
+  harness.state.assertCurrent();
+  const offline = offlineHostModel(harness, config);
+  const model = hostModel(harness, runtime, config.xai, offline);
+  globalThis.fetch = hostFetch(harness, config.xai, model, offline);
+  return { credentials, runtime, offline, model };
+}
+
+function openMainManager(harness: LaunchHarness, dirs: RuntimeDirs, model: Model<Api>) {
+  const { options, state } = harness;
+  const manager = openManager(options, dirs);
+  state.mainSessionId = manager.getSessionId();
+  state.requestCounts.set(state.mainSessionId, assistantCount(manager));
+  const markers = state.book.attach(manager);
+  if (options.resumeSessionFile === undefined)
+    markers.push(
+      ...seedPrefix(manager, {
+        namespace: options.seedNamespace,
+        bytes: options.seedBytes,
+        toolResults: options.seedToolResults,
+        model,
+      }),
+    );
+  return { manager, markers };
+}
+
+function registerHostProvider(
+  harness: LaunchHarness,
+  config: RuntimeConfig,
+  setup: ModelSetup,
+): () => void {
+  const { state, options } = harness;
+  if (config.xai)
+    return registerOfflineXaiProvider(setup.runtime, {
+      state,
+      model: config.xai,
+      extraModels: extraXaiModels(options),
+      apiKey: FAKE_XAI_KEY,
+    });
+  if (!setup.offline) return () => {};
+  return registerOfflineProvider(setup.runtime, {
+    state,
+    model: setup.offline,
+    apiKey: config.apiKey,
+    nativeCapture: config.anthropic,
+    toolCycles: options.cycles ?? 2,
+  });
+}
+
+function installFakeBackends(
+  harness: LaunchHarness,
+  config: RuntimeConfig,
+  setup: ModelSetup,
+  modelRegistry: ModelRegistry,
+): () => void {
+  const { state, owned } = harness;
+  state.issuedSignatures.add(NATIVE_SIGNATURE);
+  if (config.sidecar.text)
+    owned.releases.push(installTextFakeFactory(state.recorder, modelRegistry));
+  if (config.sidecar.anthropicNative && setup.offline)
+    owned.releases.push(installAnthropicFakeFactory(state.recorder, setup.offline, config.apiKey));
+  return registerHostProvider(harness, config, setup);
+}
+
+function recordLoadedExtensions(
+  harness: LaunchHarness,
+  loader: DefaultResourceLoader,
+  plan: WorktreeProfilePlan,
+  loaded: { readonly config: RuntimeConfig; readonly model: Model<Api> },
+): void {
+  const { recorder } = harness.state;
+  const extensions = loader.getExtensions();
+  if (extensions.errors.length) {
+    recorder.record("extension-load-errors", parseArtifactInput(extensions.errors));
+    throw new Error(`Extension load failed (${extensions.errors.length} errors)`);
+  }
+  const loadedPaths = extensions.extensions.map((extension) => extension.path);
+  assertHostSet(loadedPaths, plan);
+  const { config, model } = loaded;
+  recorder.record("configuration", {
+    profile: harness.options.profile ?? "boundary-only",
+    sidecar: config.sidecar,
+    sidecarHash: digest(config.sidecarText),
+    model: { provider: model.provider, id: model.id },
+    nativeFactories: plan.factories.map((entry) => worktreeName(entry.path)),
+    hostExtensions: plan.hostExtensionPaths.map(worktreeName),
+    loadedExtensions: loadedPaths,
+  });
+}
+
+async function loadResources(
+  harness: LaunchHarness,
+  config: RuntimeConfig,
+  host: { readonly manager: SessionManager; readonly slot: ParentSlot; readonly model: Model<Api> },
+): Promise<DefaultResourceLoader> {
+  const { options, state } = harness;
+  const plan = await loadPlan(options);
+  state.assertCurrent();
+  const loader = new DefaultResourceLoader({
+    cwd: config.dirs.projectDir,
+    agentDir: config.dirs.agentDir,
+    settingsManager: config.settings,
+    noExtensions: options.profile !== "worktree",
+    additionalExtensionPaths: plan.hostExtensionPaths,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [
+      ...plan.factories.map((entry) => entry.factory),
+      harnessFactory(state, host.manager, harness.observeCoordinators, host.slot),
+      ...(options.factories ?? []),
+    ],
+  });
+  await loader.reload();
+  state.assertCurrent();
+  recordLoadedExtensions(harness, loader, plan, { config, model: host.model });
+  return loader;
+}
+
+async function startAgentSession(
+  harness: LaunchHarness,
+  config: RuntimeConfig,
+  parts: {
+    readonly setup: ModelSetup;
+    readonly manager: SessionManager;
+    readonly loader: DefaultResourceLoader;
+  },
+): Promise<AgentSession> {
+  const { state, owned, live } = harness;
+  const { session } = await createAgentSession({
+    cwd: config.dirs.projectDir,
+    agentDir: config.dirs.agentDir,
+    model: parts.setup.model,
+    modelRuntime: parts.setup.runtime,
+    thinkingLevel: config.sidecar.anthropicNative ? "medium" : "off",
+    resourceLoader: parts.loader,
+    sessionManager: parts.manager,
+    settingsManager: config.settings,
+    noTools: live ? undefined : "builtin",
+  });
+  owned.session = session;
+  state.assertCurrent();
+  owned.releases.push(
+    session.subscribe((event) => {
+      onSessionEvent(state, event);
+    }),
+  );
+  owned.releases.push(wrapNotify(state, session));
+  await session.bindExtensions({
+    onError: (error) => {
+      state.recorder.record("extension-error", parseArtifactInput(error));
+    },
+  });
+  state.assertCurrent();
+  return session;
+}
+
+class LaunchHarness {
+  readonly options: LaunchOptions;
+  readonly state: HostState;
+  readonly live: LiveInputs | undefined;
+  readonly realFetch: typeof globalThis.fetch;
+  readonly consumerProbe: ReturnType<typeof installConsumerProbe>;
+  readonly adoptionProbe: ReturnType<typeof installAdoptionProbe>;
+  readonly initialFactories: Map<string, unknown>;
+  readonly owned = new Owned();
+  readonly attached = new Set<string>();
+
+  constructor(options: LaunchOptions, source: LiveSource | undefined) {
+    this.options = options;
+    this.state = new HostState(new Recorder(protectedStringsOf(source?.credential)));
+    this.live = source && {
+      ...source,
+      ledger: new LiveLedger(this.state.recorder, source.expected),
+    };
+    this.realFetch = globalThis.fetch;
+    this.consumerProbe = installConsumerProbe(this.state.recorder);
+    this.adoptionProbe = installAdoptionProbe(this.state.recorder);
+    this.initialFactories = new Map(getRegistry().backendFactories);
+  }
+
+  readonly observeCoordinators = (): void => {
+    observeCoordinatorsFor(this.state, this.attached, this.owned);
+  };
+
+  readonly cleanup = async (): Promise<void> => {
+    if (this.state.disposed) return;
+    this.state.disposed = true;
+    const errors: Error[] = [];
+    this.stopOwnedCoordinators(errors);
+    try {
+      await shutdownSessions(this.owned, errors);
+      this.releaseAll(errors);
+    } finally {
+      await this.releaseRuntime();
+    }
+    if (errors.length) throw new AggregateError(errors, "Harness cleanup failed");
+  };
+
+  private stopOwnedCoordinators(errors: Error[]): void {
+    for (const coordinator of this.consumerProbe.ownedCoordinators)
+      collect(errors, () => {
+        coordinator.dispose();
+        release(coordinator.ownerKey, coordinator.ownerGeneration, coordinator);
+      });
+  }
+
+  private releaseAll(errors: Error[]): void {
+    const { owned } = this;
+    const steps = [
+      ...[...owned.releases].reverse(),
+      () => {
+        dropNewFactories(this.initialFactories);
+      },
+      () => {
+        this.consumerProbe.dispose();
+      },
+      () => {
+        this.adoptionProbe.dispose();
+      },
+      ...[...owned.children].map((child) => () => {
+        child.dispose();
+      }),
+      () => owned.session?.dispose(),
+    ];
+    for (const step of steps) collect(errors, step);
+  }
+
+  private async releaseRuntime(): Promise<void> {
+    this.owned.env?.restore();
+    launcherActive = false;
+    this.owned.children.clear();
+    const dirs = this.owned.dirs;
+    if (!dirs || !dirs.created || this.options.preserveRuntime === true) return;
+    await rm(dirs.root, { recursive: true, force: true });
+  }
+
+  async start() {
+    const config = await prepareRuntime(this);
+    const setup = await setupModels(this, config);
+    const modelRegistry = new ModelRegistry(setup.runtime);
+    const { manager, markers } = openMainManager(this, config.dirs, setup.model);
+    const reregister = installFakeBackends(this, config, setup, modelRegistry);
+    const slot: ParentSlot = {};
+    const loader = await loadResources(this, config, { manager, slot, model: setup.model });
+    const session = await startAgentSession(this, config, { setup, manager, loader });
+    reregister();
+    this.observeCoordinators();
+    return launchedHost({
+      options: this.options,
+      state: this.state,
+      live: this.live,
+      owned: this.owned,
+      slot,
+      session,
+      manager,
+      credentials: setup.credentials,
+      model: setup.model,
+      dirs: config.dirs,
+      markers,
+      consumerProbe: this.consumerProbe,
+      adoptionProbe: this.adoptionProbe,
+      reregister,
+      observeCoordinators: this.observeCoordinators,
+      cleanup: this.cleanup,
+    });
+  }
+
+  async reportFailure(failure: Error | undefined): Promise<void> {
+    const { recorder } = this.state;
+    recorder.record("launcher-failure", {
+      name: failure?.name ?? "Unknown",
+      message: failure?.message ?? "Unexpected launcher failure",
+    });
+    if (this.options.failureOut)
+      await writeArtifact(
+        this.options.failureOut,
+        "launcher-failure.json",
+        parseArtifactInput(recorder.records),
+      );
+    await this.cleanup();
+  }
 }
 
 export async function launch(input: LaunchOptions) {
@@ -640,238 +1062,11 @@ export async function launch(input: LaunchOptions) {
     throw new Error("Invalid scenario sidecar");
   const source = readLiveSource(options);
   launcherActive = true;
-  const state = new HostState(new Recorder(protectedStringsOf(source?.credential)));
-  const recorder = state.recorder;
-  const live: LiveInputs | undefined = source && {
-    ...source,
-    ledger: new LiveLedger(recorder, source.expected),
-  };
-  const realFetch = globalThis.fetch;
-  const consumerProbe = installConsumerProbe(recorder);
-  const adoptionProbe = installAdoptionProbe(recorder);
-  const initialFactories = new Map(getRegistry().backendFactories);
-  const owned = new Owned();
-  const attached = new Set<string>();
-  const observeCoordinators = () => observeCoordinatorsFor(state, attached, owned);
-  const current = () => state.assertCurrent();
-
-  function stopOwnedCoordinators(errors: Error[]): void {
-    for (const coordinator of consumerProbe.ownedCoordinators)
-      collect(errors, () => {
-        coordinator.dispose();
-        release(coordinator.ownerKey, coordinator.ownerGeneration, coordinator);
-      });
-  }
-
-  function releaseAll(errors: Error[]): void {
-    const steps = [
-      ...[...owned.releases].reverse(),
-      () => dropNewFactories(initialFactories),
-      () => consumerProbe.dispose(),
-      () => adoptionProbe.dispose(),
-      ...[...owned.children].map((child) => () => child.dispose()),
-      () => owned.session?.dispose(),
-    ];
-    for (const step of steps) collect(errors, step);
-  }
-
-  async function releaseRuntime(): Promise<void> {
-    owned.env?.restore();
-    launcherActive = false;
-    owned.children.clear();
-    const dirs = owned.dirs;
-    if (!dirs || !dirs.created || options.preserveRuntime === true) return;
-    await rm(dirs.root, { recursive: true, force: true });
-  }
-
-  async function cleanup(): Promise<void> {
-    if (state.disposed) return;
-    state.disposed = true;
-    const errors: Error[] = [];
-    stopOwnedCoordinators(errors);
-    try {
-      await shutdownSessions(owned, errors);
-      releaseAll(errors);
-    } finally {
-      await releaseRuntime();
-    }
-    if (errors.length) throw new AggregateError(errors, "Harness cleanup failed");
-  }
-
+  const harness = new LaunchHarness(options, source);
   try {
-    const dirs = await prepareRuntimeDirs(options.scratchRoot, options.runtimeRoot);
-    owned.dirs = dirs;
-    current();
-    owned.env = scopeProcessEnv(dirs, blockedFetch(state));
-    const sidecar = { ...DEFAULT_BACKGROUND_COMPACTION_SETTINGS, ...options.settings };
-    const problem = crossFieldProblem(sidecar);
-    if (problem) throw new Error(`Scenario sidecar rejected by production policy: ${problem}`);
-    if (options.xaiForeground === true && live)
-      throw new Error(
-        "The xAI foreground scenario is offline only; live xAI runs use the RPC probe",
-      );
-    const xai = options.xaiForeground === true ? offlineXaiModel(options) : undefined;
-    const anthropic = sidecar.anthropicNative || options.anthropicForeground === true;
-    const apiKey = anthropic ? FAKE_ANTHROPIC_KEY : FAKE_OFFLINE_KEY;
-    const sidecarText = JSON.stringify(sidecar);
-    const settings = trustedSettings({
-      keepRecentTokens: options.keepRecentTokens ?? 1,
-      hostCompaction: options.hostCompaction ?? false,
-    });
-    await writeConfig(dirs, sidecarText, settings, options.agentSettings);
-    const catalog: CatalogPlan = {
-      all: options.catalog === true,
-      modelsPath: options.catalog === true ? join(dirs.agentDir, "models.json") : null,
-    };
-    if (catalog.modelsPath !== null)
-      await copyFile(join(WORKTREE, ".pi", "models.json"), catalog.modelsPath);
-    if (live) await copyLiveSystemPrompt(state, dirs, live);
-    current();
-    const credentials = new ReadOnlyMemoryCredentials();
-    const runtime = await createRuntime(credentials, live, catalog);
-    current();
-    const offline: Model<"anthropic-messages"> | undefined =
-      live || xai
-        ? undefined
-        : anthropic
-          ? FAKE_ANTHROPIC_MODEL
-          : (offlineAnthropicModel(options) ?? FAKE_MODEL);
-    const model: Model<Api> = live
-      ? liveModel(runtime, live, options.providerOwnedTransport === true)
-      : (xai ?? offline ?? FAKE_MODEL);
-    globalThis.fetch = xai
-      ? scriptedXaiCompactFetch(state, xai, blockedFetch(state))
-      : globalFetchFor(state, {
-          live,
-          model,
-          offline,
-          realFetch,
-          scriptedLane: options.anthropicForeground === true,
-        });
-    const modelRegistry = new ModelRegistry(runtime);
-    const manager = openManager(options, dirs);
-    state.mainSessionId = manager.getSessionId();
-    state.requestCounts.set(state.mainSessionId, assistantCount(manager));
-    const markers = state.book.attach(manager);
-    if (options.resumeSessionFile === undefined)
-      markers.push(
-        ...seedPrefix(manager, {
-          namespace: options.seedNamespace,
-          bytes: options.seedBytes,
-          toolResults: options.seedToolResults,
-          model,
-        }),
-      );
-    state.issuedSignatures.add(NATIVE_SIGNATURE);
-    if (sidecar.text) owned.releases.push(installTextFakeFactory(recorder, modelRegistry));
-    if (sidecar.anthropicNative && offline)
-      owned.releases.push(installAnthropicFakeFactory(recorder, offline, apiKey));
-    const reregister = xai
-      ? registerOfflineXaiProvider(runtime, {
-          state,
-          model: xai,
-          extraModels: extraXaiModels(options),
-          apiKey: FAKE_XAI_KEY,
-        })
-      : !offline
-        ? () => {}
-        : registerOfflineProvider(runtime, {
-            state,
-            model: offline,
-            apiKey,
-            nativeCapture: anthropic,
-            toolCycles: options.cycles ?? 2,
-          });
-    const plan = await loadPlan(options);
-    current();
-    const slot: ParentSlot = {};
-    const loader = new DefaultResourceLoader({
-      cwd: dirs.projectDir,
-      agentDir: dirs.agentDir,
-      settingsManager: settings,
-      noExtensions: options.profile !== "worktree",
-      additionalExtensionPaths: plan.hostExtensionPaths,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [
-        ...plan.factories.map((entry) => entry.factory),
-        harnessFactory(state, manager, observeCoordinators, slot),
-        ...(options.factories ?? []),
-      ],
-    });
-    await loader.reload();
-    current();
-    const extensions = loader.getExtensions();
-    if (extensions.errors.length) {
-      recorder.record("extension-load-errors", parseArtifactInput(extensions.errors));
-      throw new Error(`Extension load failed (${extensions.errors.length} errors)`);
-    }
-    const loadedPaths = extensions.extensions.map((extension) => extension.path);
-    assertHostSet(loadedPaths, plan);
-    recorder.record("configuration", {
-      profile: options.profile ?? "boundary-only",
-      sidecar,
-      sidecarHash: digest(sidecarText),
-      model: { provider: model.provider, id: model.id },
-      nativeFactories: plan.factories.map((entry) => worktreeName(entry.path)),
-      hostExtensions: plan.hostExtensionPaths.map(worktreeName),
-      loadedExtensions: loadedPaths,
-    });
-    const { session } = await createAgentSession({
-      cwd: dirs.projectDir,
-      agentDir: dirs.agentDir,
-      model,
-      modelRuntime: runtime,
-      thinkingLevel: sidecar.anthropicNative ? "medium" : "off",
-      resourceLoader: loader,
-      sessionManager: manager,
-      settingsManager: settings,
-      noTools: live ? undefined : "builtin",
-    });
-    owned.session = session;
-    current();
-    owned.releases.push(session.subscribe((event) => onSessionEvent(state, event)));
-    owned.releases.push(wrapNotify(state, session));
-    await session.bindExtensions({
-      onError: (error) => {
-        recorder.record("extension-error", parseArtifactInput(error));
-      },
-    });
-    current();
-    reregister();
-    observeCoordinators();
-    return launchedHost({
-      options,
-      state,
-      live,
-      owned,
-      slot,
-      session,
-      manager,
-      credentials,
-      model,
-      dirs,
-      markers,
-      consumerProbe,
-      adoptionProbe,
-      reregister,
-      observeCoordinators,
-      cleanup,
-    });
+    return await harness.start();
   } catch (error) {
-    recorder.record("launcher-failure", {
-      name: error instanceof Error ? error.name : "Unknown",
-      message: error instanceof Error ? error.message : "Unexpected launcher failure",
-    });
-    if (options.failureOut)
-      await writeArtifact(
-        options.failureOut,
-        "launcher-failure.json",
-        parseArtifactInput(recorder.records),
-      );
-    await cleanup();
+    await harness.reportFailure(error instanceof Error ? error : undefined);
     throw error;
   }
 }

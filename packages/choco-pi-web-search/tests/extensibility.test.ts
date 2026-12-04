@@ -14,6 +14,7 @@ import {
   type SearchAdapter,
   type SearchRequest,
 } from "../index.ts";
+import { settle } from "./test-support.ts";
 
 function createBoundScope() {
   const scope = createSearchScope();
@@ -42,13 +43,14 @@ test("custom third-party SearchAdapter registers and routes by explicit, auto, a
     transport: "http",
     capabilities: { actions: ["search"] },
     availability: () => ({ status: "available", billing: "free" }),
-    execute: async (request) => {
-      received.push(request);
-      return {
-        answer: "searxng-answer",
-        results: [{ title: "T", url: "https://example.com", snippet: "S" }],
-      };
-    },
+    execute: (request) =>
+      settle(() => {
+        received.push(request);
+        return {
+          answer: "searxng-answer",
+          results: [{ title: "T", url: "https://example.com", snippet: "S" }],
+        };
+      }),
   };
   registerSearchAdapter(scope, customAdapter);
 
@@ -77,7 +79,7 @@ test("registerSearchAdapter rejects invalid family ids and SearchError with cust
     transport: "http",
     capabilities: { actions: ["search"] },
     availability: () => ({ status: "available" }),
-    execute: async () => ({ answer: "", results: [] }),
+    execute: () => settle(() => ({ answer: "", results: [] })),
   };
   assert.throws(
     () => registerSearchAdapter(scope, badAdapter),
@@ -103,10 +105,11 @@ test("providerOptions passes through to adapters and normalizes legacy exaSearch
     transport: "api",
     capabilities: { actions: ["search"], constraints: { exaSearchType: true } },
     availability: () => ({ status: "available" }),
-    execute: async (request) => {
-      seen.push(request);
-      return { answer: "ok", results: [] };
-    },
+    execute: (request) =>
+      settle(() => {
+        seen.push(request);
+        return { answer: "ok", results: [] };
+      }),
   });
 
   await search(
@@ -142,10 +145,11 @@ test("legacy exaSearchType normalizes into providerOptions for custom families w
     transport: "api",
     capabilities: { actions: ["search"], constraints: { exaSearchType: true } },
     availability: () => ({ status: "available" }),
-    execute: async (request) => {
-      seen.push(request);
-      return { answer: "ok", results: [] };
-    },
+    execute: (request) =>
+      settle(() => {
+        seen.push(request);
+        return { answer: "ok", results: [] };
+      }),
   });
 
   await search({ query: "q", provider: "custom-deep", exaSearchType: "deep" }, { scope });

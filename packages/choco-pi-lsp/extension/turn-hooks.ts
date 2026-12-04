@@ -39,7 +39,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionActivation } from "./activation.ts";
 import { processState } from "./process-state.ts";
-import { dbg, notifyUi } from "./shared.ts";
+import { dbg, errorStack, notifyUi } from "./shared.ts";
 
 const LOOP_BLOCK_IDENTITY = "<choco-pi-lsp>";
 
@@ -77,44 +77,133 @@ export interface TurnHooksActivation {
   readonly mountLensWidget: ExtensionActivation["mountLensWidget"];
 }
 
-export function registerTurnHooks(activation: TurnHooksActivation): void {
-  const {
-    pi,
-    hostPorts,
-    runtime,
-    cacheManager,
-    activationState,
-    getLensFlag,
-    rememberOwnEventCtx,
-    updateLspStatus,
-    captureLspStatusRepaint,
-    mountLensWidget,
-  } = activation;
-  pi.on("turn_start", (_event: any, ctx) => {
-    rememberOwnEventCtx(ctx);
-    adoptProjectTrustFromPorts(hostPorts);
-    if (
-      activationState.lensWidgetVisible &&
-      ctx?.ui &&
-      (activationState.mountedLensWidgetUi === undefined ||
-        activationState.mountedLensWidgetUi !== ctx.ui)
-    ) {
-      mountLensWidget(ctx.ui, readExtensionMode(ctx));
-    }
-    runtime.beginTurn();
-    clearLastAnalyzedStateCache();
+function logEventLoopBlock(turnIndex: number): void {
+  const elStats = getEventLoopStats();
+  const loopMaxMs = elStats?.maxMs ?? 0;
+  if (!shouldLogLoopBlock(loopMaxMs)) return;
+  const suspectSystemStall = elStats?.suspectSystemStall ?? false;
+  const lastPhase = getLastLoggedPhase();
+  const isNewSessionWorst = shouldLogWorstBlock(loopMaxMs, processState.lastLoggedLoopWorstMs);
+  emitBounded("loop_block", LOOP_BLOCK_IDENTITY, {
+    type: "phase",
+    durationMs: Math.round(loopMaxMs),
+    metadata: {
+      worstSoFar: isNewSessionWorst,
+      turnIndex,
+      suspectSystemStall,
+      windowCpuMs: elStats?.windowCpuMs,
+      windowWallMs: elStats?.windowWallMs,
+      lastPhase: lastPhase?.phase,
+      lastPhaseAt: lastPhase?.ts,
+      recentPhases: getRecentLoggedPhases(3),
+    },
+  });
+  if (suspectSystemStall) {
+    processState.sessionSuspectedStalls += 1;
+  } else if (isNewSessionWorst) {
+    processState.lastLoggedLoopWorstMs = loopMaxMs;
+    processState.sessionWorstRealBlockMs = Math.max(
+      processState.sessionWorstRealBlockMs,
+      loopMaxMs,
+    );
+  }
+}
 
-    // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-    const cwd = (ctx as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-    void readCrossProcessTouchesForTurnStart({ cwd })
-      .then((entries) => {
-        if (entries.length === 0) return;
-        recordCrossProcessTouches(entries.map((e) => ({ path: e.path, reason: e.reason })));
-        dbg(`turn_start: cross-process nudge — ${entries.length} file(s) from other instance(s)`);
-      })
-      .catch((err) => {
-        dbg(`turn_start: cross-process nudge read failed: ${err}`);
-      });
+function emitMemorySampleIfDue(runtime: ExtensionActivation["runtime"]): void {
+  if (!shouldEmitMemorySample(runtime.turnIndex)) return;
+  try {
+    const sample = buildMemorySample(runtime.wordIndex);
+    logLatency({
+      type: "phase",
+      filePath: "<choco-pi-lsp>",
+      phase: "memory_sample",
+      durationMs: 0,
+      metadata: { turnIndex: runtime.turnIndex, ...sample },
+    });
+  } catch {}
+}
+
+function noteSmellsIfDue(runtime: ExtensionActivation["runtime"], ctx: ExtensionContext): void {
+  if (!shouldCheckSmellsThisTurn(runtime.turnIndex)) return;
+  try {
+    for (const note of checkSmellsAndNoteOnce(
+      countRecentSmells(undefined, runtime.sessionStartedAt),
+    )) {
+      notifyUi(ctx, note, "warning");
+    }
+  } catch {}
+}
+
+function startTurn(activation: TurnHooksActivation, ctx: ExtensionContext): void {
+  const { activationState, runtime } = activation;
+  activation.rememberOwnEventCtx(ctx);
+  adoptProjectTrustFromPorts(activation.hostPorts);
+  if (
+    activationState.lensWidgetVisible &&
+    ctx?.ui &&
+    (activationState.mountedLensWidgetUi === undefined ||
+      activationState.mountedLensWidgetUi !== ctx.ui)
+  ) {
+    activation.mountLensWidget(ctx.ui, readExtensionMode(ctx));
+  }
+  runtime.beginTurn();
+  clearLastAnalyzedStateCache();
+
+  // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
+  const cwd = (ctx as { cwd?: string } | undefined)?.cwd ?? process.cwd();
+  void readCrossProcessTouchesForTurnStart({ cwd })
+    .then((entries) => {
+      if (entries.length === 0) return;
+      recordCrossProcessTouches(entries.map((e) => ({ path: e.path, reason: e.reason })));
+      dbg(`turn_start: cross-process nudge — ${entries.length} file(s) from other instance(s)`);
+    })
+    .catch((cause: unknown) => {
+      dbg(`turn_start: cross-process nudge read failed: ${String(cause)}`);
+    });
+}
+
+async function finishTurn(activation: TurnHooksActivation, ctx: ExtensionContext): Promise<void> {
+  const { runtime } = activation;
+  const repaintLspStatus = activation.captureLspStatusRepaint(ctx);
+  logEventLoopBlock(runtime.turnIndex);
+  resetEventLoopMonitor();
+  emitMemorySampleIfDue(runtime);
+  noteSmellsIfDue(runtime, ctx);
+
+  await flushDebouncedToolResults();
+  const { testRunnerClient } = await loadBootstrapClients();
+  await handleTurnEnd({
+    ctxCwd: ctx.cwd,
+    getFlag: (name: string) => activation.getLensFlag(name),
+    dbg,
+    runtime,
+    cacheManager: activation.cacheManager,
+    testRunnerClient,
+    resetLSPService: () => {
+      try {
+        resetLSPService({ reason: "idle" });
+      } finally {
+        repaintLspStatus?.();
+      }
+    },
+    resetFormatService,
+  });
+  repaintLspStatus?.();
+
+  if (runtime.hasStableSessionId) {
+    void saveSessionState(
+      ctx.cwd ?? process.cwd(),
+      runtime.telemetrySessionId,
+      exportWidgetState(),
+      runtime.readGuard.exportState(),
+    );
+  }
+}
+
+export function registerTurnHooks(activation: TurnHooksActivation): void {
+  const { pi, activationState, updateLspStatus } = activation;
+  pi.on("turn_start", (_event, ctx) => {
+    startTurn(activation, ctx);
   });
 
   pi.on("agent_end", async (_event, ctx) => {
@@ -123,116 +212,29 @@ export function registerTurnHooks(activation: TurnHooksActivation): void {
     setAmbientAbortSignal((ctx as { signal?: AbortSignal })?.signal);
     try {
       await flushDebouncedToolResults();
-      if (ctx.ui) updateLspStatus(ctx.ui.setStatus, ctx.ui.theme);
+      if (ctx.ui) {
+        const ui = ctx.ui;
+        updateLspStatus((key, text) => {
+          ui.setStatus(key, text);
+        }, ui.theme);
+      }
     } catch (agentEndErr) {
-      dbg(`agent_end crashed: ${agentEndErr}`);
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      dbg(`agent_end crash stack: ${(agentEndErr as Error).stack}`);
+      dbg(`agent_end crashed: ${String(agentEndErr)}`);
+      dbg(`agent_end crash stack: ${errorStack(agentEndErr)}`);
     } finally {
       setAmbientAbortSignal(undefined);
     }
   });
 
-  pi.on("turn_end", async (_event: any, ctx) => {
+  pi.on("turn_end", async (_event, ctx) => {
     if (!activationState.lensEnabled) return;
     // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
     setAmbientAbortSignal((ctx as { signal?: AbortSignal })?.signal);
     try {
-      const repaintLspStatus = captureLspStatusRepaint(ctx);
-      const elStats = getEventLoopStats();
-      const loopMaxMs = elStats?.maxMs ?? 0;
-      const suspectSystemStall = elStats?.suspectSystemStall ?? false;
-      if (shouldLogLoopBlock(loopMaxMs)) {
-        const lastPhase = getLastLoggedPhase();
-        const recentPhases = getRecentLoggedPhases(3);
-        const isNewSessionWorst = shouldLogWorstBlock(
-          loopMaxMs,
-          processState.lastLoggedLoopWorstMs,
-        );
-        emitBounded("loop_block", LOOP_BLOCK_IDENTITY, {
-          type: "phase",
-          durationMs: Math.round(loopMaxMs),
-          metadata: {
-            worstSoFar: isNewSessionWorst,
-            turnIndex: runtime.turnIndex,
-            suspectSystemStall,
-            windowCpuMs: elStats?.windowCpuMs,
-            windowWallMs: elStats?.windowWallMs,
-            lastPhase: lastPhase?.phase,
-            lastPhaseAt: lastPhase?.ts,
-            recentPhases,
-          },
-        });
-        if (suspectSystemStall) {
-          processState.sessionSuspectedStalls += 1;
-        } else if (isNewSessionWorst) {
-          processState.lastLoggedLoopWorstMs = loopMaxMs;
-          processState.sessionWorstRealBlockMs = Math.max(
-            processState.sessionWorstRealBlockMs,
-            loopMaxMs,
-          );
-        }
-      }
-      resetEventLoopMonitor();
-
-      if (shouldEmitMemorySample(runtime.turnIndex)) {
-        try {
-          const sample = buildMemorySample(runtime.wordIndex);
-          logLatency({
-            type: "phase",
-            filePath: "<choco-pi-lsp>",
-            phase: "memory_sample",
-            durationMs: 0,
-            // SAFETY: buildMemorySample produces the latency logger's recursively serializable metadata values.
-            metadata: { turnIndex: runtime.turnIndex, ...sample } as Parameters<
-              typeof logLatency
-            >[0]["metadata"],
-          });
-        } catch {}
-      }
-
-      if (shouldCheckSmellsThisTurn(runtime.turnIndex)) {
-        try {
-          for (const note of checkSmellsAndNoteOnce(
-            countRecentSmells(undefined, runtime.sessionStartedAt),
-          )) {
-            notifyUi(ctx, note, "warning");
-          }
-        } catch {}
-      }
-
-      await flushDebouncedToolResults();
-      const { testRunnerClient } = await loadBootstrapClients();
-      await handleTurnEnd({
-        ctxCwd: ctx.cwd,
-        getFlag: (name: string) => getLensFlag(name),
-        dbg,
-        runtime,
-        cacheManager,
-        testRunnerClient,
-        resetLSPService: () => {
-          try {
-            resetLSPService({ reason: "idle" });
-          } finally {
-            repaintLspStatus?.();
-          }
-        },
-        resetFormatService,
-      });
-      repaintLspStatus?.();
-
-      if (runtime.hasStableSessionId) {
-        void saveSessionState(
-          ctx.cwd ?? process.cwd(),
-          runtime.telemetrySessionId,
-          exportWidgetState(),
-          runtime.readGuard.exportState(),
-        );
-      }
+      await finishTurn(activation, ctx);
     } catch (turnEndErr) {
-      dbg(`turn_end crashed: ${turnEndErr}`);
-      // SAFETY: The asserted members mirror the installed Pi host event and extension APIs; optional members are guarded before invocation.
-      dbg(`turn_end crash stack: ${(turnEndErr as Error).stack}`);
+      dbg(`turn_end crashed: ${String(turnEndErr)}`);
+      dbg(`turn_end crash stack: ${errorStack(turnEndErr)}`);
     } finally {
       setAmbientAbortSignal(undefined);
     }

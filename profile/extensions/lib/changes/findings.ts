@@ -1,4 +1,5 @@
 import { readdir } from "node:fs/promises";
+import { errorMessage } from "@choco-pi/shared/value-guards";
 import type { RuntimeValue } from "../runtime-values.ts";
 import {
   readAgentParseRecords,
@@ -33,7 +34,7 @@ function isMissing(error: Error): boolean {
 }
 
 function messageOf(error: RuntimeValue): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessage(error);
 }
 
 export const readRecords: RecordsReader = async (scratchDir) => {
@@ -134,6 +135,35 @@ function reviewState(record: AgentParseRecord): ReviewState {
   };
 }
 
+function claimOutcomes(ordered: readonly AgentParseRecord[]): Map<string, ClaimOutcome> {
+  const claims = new Map<string, ClaimOutcome>();
+  for (const record of ordered) {
+    if (record.status !== "parsed" || record.verdict === undefined) continue;
+    for (const claim of record.verdict.claims) claims.set(claim.id, claim.outcome);
+  }
+  return claims;
+}
+
+function recordedFindings(
+  workTask: string,
+  newest: AgentParseRecord,
+  claims: ReadonlyMap<string, ClaimOutcome>,
+): RecordedFinding[] {
+  if (newest.status !== "parsed") return [];
+  const completedAt = timeOf(newest);
+  return (newest.review?.findings ?? []).map((finding) => {
+    const recorded: RecordedFinding = {
+      ...finding,
+      workTask,
+      agentId: newest.agentId,
+      completedAt,
+    };
+    const outcome = claims.get(finding.id);
+    if (outcome !== undefined) recorded.outcome = outcome;
+    return recorded;
+  });
+}
+
 export function summarizeFindings(read: RecordsRead): FindingsSummary {
   const summary: FindingsSummary = {
     tasks: [],
@@ -144,28 +174,13 @@ export function summarizeFindings(read: RecordsRead): FindingsSummary {
   for (const task of read.tasks) {
     summary.malformed += task.invalid.length;
     const ordered = [...task.records].sort(byTime);
-    const claims = new Map<string, ClaimOutcome>();
-    for (const record of ordered) {
-      if (record.status !== "parsed" || record.verdict === undefined) continue;
-      for (const claim of record.verdict.claims) claims.set(claim.id, claim.outcome);
-    }
+    const claims = claimOutcomes(ordered);
     const newest = ordered.filter(isReviewRecord).at(-1);
     const entry: TaskSummary = { workTask: task.workTask, claims };
     if (newest) {
       entry.review = reviewState(newest);
-      const completedAt = timeOf(newest);
-      if (newest.status === "parsed") {
-        for (const finding of newest.review?.findings ?? []) {
-          const recorded: RecordedFinding = {
-            ...finding,
-            workTask: task.workTask,
-            agentId: newest.agentId,
-            completedAt,
-          };
-          const outcome = claims.get(finding.id);
-          if (outcome !== undefined) recorded.outcome = outcome;
-          summary.findings.push(recorded);
-        }
+      for (const finding of recordedFindings(task.workTask, newest, claims)) {
+        summary.findings.push(finding);
       }
     }
     if (entry.review || claims.size > 0) summary.tasks.push(entry);
@@ -192,8 +207,8 @@ export function reviewLine(summary: FindingsSummary): string | undefined {
         : "";
     parts.push(`${task.workTask} ${review.verdict}${counts}`);
   }
-  if (summary.malformed > 0) parts.push(`${plural(summary.malformed, "malformed record")}`);
-  if (summary.errors.length > 0) parts.push(`${plural(summary.errors.length, "read error")}`);
+  if (summary.malformed > 0) parts.push(plural(summary.malformed, "malformed record"));
+  if (summary.errors.length > 0) parts.push(plural(summary.errors.length, "read error"));
   return parts.length > 0 ? `Review: ${parts.join(" · ")}` : undefined;
 }
 

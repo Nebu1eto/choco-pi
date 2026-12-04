@@ -3,7 +3,6 @@ import type {
   ExtensionContext,
   ExtensionRunner,
   ToolDefinition,
-  ToolExposure,
   ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { arr, compile, map, obj, opt, str, unknown } from "@earendil-works/pi-schema";
@@ -138,7 +137,7 @@ function renderUsageValue(node: UsageNode, depth: number): string | undefined {
     const values: string[] = [];
     for (const candidate of branches) {
       const branch = parseUsageNode(candidate);
-      if (!branch || branch.const === undefined) return undefined;
+      if (branch?.const === undefined) return undefined;
       values.push(JSON.stringify(branch.const));
     }
     return values;
@@ -174,7 +173,7 @@ function unionDiscriminator(branches: readonly BoundaryValue[]): string | undefi
     if (!branch?.properties) return undefined;
     for (const [key, property] of Object.entries(branch.properties)) {
       const literal = parseUsageNode(property);
-      if (!literal || literal.const === undefined) continue;
+      if (literal?.const === undefined) continue;
       const seen = values.get(key) ?? [];
       seen.push(JSON.stringify(literal.const));
       values.set(key, seen);
@@ -300,11 +299,16 @@ function wrapBridgedDefinition(
     },
   );
   const toolName = definition.name;
+  const promptSnippet = definition.promptSnippet?.trim();
+  const description = isString(definition.description) ? definition.description : "";
   return {
     ...nested,
     label,
     ...conditionalProperties(outputSchema !== undefined, { outputSchema }),
-    summary: definition.promptSnippet?.trim() || fallbackToolSummary(definition.description ?? ""),
+    summary:
+      promptSnippet === undefined || promptSnippet === ""
+        ? fallbackToolSummary(description)
+        : promptSnippet,
     async invoke(input, context, signal) {
       const cwd = context.cwd;
       try {
@@ -317,66 +321,88 @@ function wrapBridgedDefinition(
   };
 }
 
+interface BridgeEligibility {
+  readonly hasUI: boolean;
+  readonly excludeEditWrite: boolean;
+}
+
+function isBridgeEligible(info: ToolCatalogEntry, eligibility: BridgeEligibility): boolean {
+  if (info.exposure === "hidden" || info.exposure === "model-only") return false;
+  if (BRIDGE_EXCLUDED_TOOLS.has(info.name)) return false;
+  if (eligibility.excludeEditWrite && EDIT_WRITE_TOOLS.has(info.name)) return false;
+  return eligibility.hasUI || !UI_TOOL_NAMES.has(info.name);
+}
+
+function bridgedOutputSchema(
+  info: ToolCatalogEntry,
+  backingTool: AgentTool | undefined,
+): BoundaryValue | undefined {
+  if (info.outputSchema !== undefined) return info.outputSchema;
+  const backingSchema = backingTool?.outputSchema;
+  return backingSchema !== undefined && isBoundaryValue(backingSchema) ? backingSchema : undefined;
+}
+
+function bridgedToolDefinition(
+  info: ToolCatalogEntry,
+  callableTool: AgentTool | undefined,
+  registeredTool: AgentTool | undefined,
+): ToolDefinition {
+  const backingTool = callableTool ?? registeredTool;
+  const prepareArguments = backingTool?.prepareArguments;
+  return {
+    name: info.name,
+    label: bridgedToolLabel(
+      info.name,
+      [callableTool?.label, registeredTool?.label, info.label],
+      info.sourceInfo,
+    ),
+    description: isString(info.description) ? info.description : "",
+    parameters: info.parameters,
+    exposure: info.exposure,
+    ...conditionalProperties(info.promptSnippet !== undefined, {
+      promptSnippet: info.promptSnippet,
+    }),
+    ...conditionalProperties(info.promptGuidelines !== undefined, {
+      promptGuidelines: info.promptGuidelines,
+    }),
+    ...conditionalProperties(info.namespace !== undefined, {
+      namespace: info.namespace,
+    }),
+    ...conditionalProperties(prepareArguments !== undefined, {
+      prepareArguments,
+    }),
+    async execute(toolCallId, params, signal, onUpdate) {
+      if (backingTool !== undefined) {
+        return backingTool.execute(toolCallId, params, signal, onUpdate);
+      }
+      throw new Error(
+        `Code mode tool error [not_available]: ${info.name} is not callable in this session.`,
+      );
+    },
+  };
+}
+
 /** Bridge eligible Pi 1.7.0 tools from `pi.getAllTools()` into code mode. */
 export function collectBridgedToolsFromPi(
   pi: ToolCatalogSource | undefined,
   options: CollectBridgedToolsOptions = {},
 ): ProgrammaticCodeModeToolDefinition[] {
   if (!pi) return [];
-  const hasUI = options.hasUI ?? true;
-  const excludeEditWrite = options.excludeEditWrite ?? true;
+  const eligibility: BridgeEligibility = {
+    hasUI: options.hasUI ?? true,
+    excludeEditWrite: options.excludeEditWrite ?? true,
+  };
   const callableByName = new Map((options.callableTools ?? []).map((tool) => [tool.name, tool]));
   const registeredByName = new Map(
     (options.registeredTools ?? []).map((tool) => [tool.name, tool]),
   );
   const bridged: ProgrammaticCodeModeToolDefinition[] = [];
   for (const info of pi.getAllTools()) {
-    const exposure: ToolExposure = info.exposure;
-    if (exposure === "hidden" || exposure === "model-only") continue;
-    if (BRIDGE_EXCLUDED_TOOLS.has(info.name)) continue;
-    if (excludeEditWrite && EDIT_WRITE_TOOLS.has(info.name)) continue;
-    if (!hasUI && UI_TOOL_NAMES.has(info.name)) continue;
+    if (!isBridgeEligible(info, eligibility)) continue;
     const callableTool = callableByName.get(info.name);
     const registeredTool = registeredByName.get(info.name);
-    const backingTool = callableTool ?? registeredTool;
-    const prepareArguments = backingTool?.prepareArguments;
-    const outputSchema =
-      info.outputSchema !== undefined
-        ? info.outputSchema
-        : backingTool?.outputSchema !== undefined && isBoundaryValue(backingTool.outputSchema)
-          ? backingTool.outputSchema
-          : undefined;
-    const definition: ToolDefinition = {
-      name: info.name,
-      label: bridgedToolLabel(
-        info.name,
-        [callableTool?.label, registeredTool?.label, info.label],
-        info.sourceInfo,
-      ),
-      description: info.description ?? "",
-      parameters: info.parameters,
-      exposure,
-      ...conditionalProperties(info.promptSnippet !== undefined, {
-        promptSnippet: info.promptSnippet,
-      }),
-      ...conditionalProperties(info.promptGuidelines !== undefined, {
-        promptGuidelines: info.promptGuidelines,
-      }),
-      ...conditionalProperties(info.namespace !== undefined, {
-        namespace: info.namespace,
-      }),
-      ...conditionalProperties(prepareArguments !== undefined, {
-        prepareArguments,
-      }),
-      async execute(toolCallId, params, signal, onUpdate) {
-        if (backingTool !== undefined) {
-          return backingTool.execute(toolCallId, params, signal, onUpdate);
-        }
-        throw new Error(
-          `Code mode tool error [not_available]: ${info.name} is not callable in this session.`,
-        );
-      },
-    };
+    const outputSchema = bridgedOutputSchema(info, callableTool ?? registeredTool);
+    const definition = bridgedToolDefinition(info, callableTool, registeredTool);
     bridged.push(wrapBridgedDefinition(definition, definition.label, outputSchema));
   }
   return bridged;

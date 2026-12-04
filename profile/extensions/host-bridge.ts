@@ -15,9 +15,13 @@ export default function hostBridge(pi: ExtensionAPI): void {
       setTimeout: (callback, ms) => {
         const handle = setTimeout(callback, ms);
         handle.unref();
-        return () => clearTimeout(handle);
+        return () => {
+          clearTimeout(handle);
+        };
       },
     },
-    warn: (message) => console.warn(message),
+    warn: (message) => {
+      console.warn(message);
+    },
   });
 }

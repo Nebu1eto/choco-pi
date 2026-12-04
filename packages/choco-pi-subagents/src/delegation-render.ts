@@ -150,6 +150,102 @@ export function buildRecordDetails(record: AgentRecord, background = false, resu
 const DelegationRenderArguments = hostParams(
   obj({ subagent_type: opt(str()), description: opt(str()), agent_id: opt(str()) }, { open: true }),
 );
+type RowBackground = Parameters<PiTheme["getBgAnsi"]>[0];
+
+function callRowBackground(context: { isPartial: boolean; isError: boolean }): RowBackground {
+  if (context.isPartial) return "toolPendingBg";
+  return context.isError ? "toolErrorBg" : "toolSuccessBg";
+}
+
+interface ResultView {
+  details: AgentDetails;
+  text: string;
+  expanded: boolean;
+  theme: PiTheme;
+  stats: string;
+}
+
+const EXPANDED_RESULT_LINE_LIMIT = 50;
+
+function detailStats(d: AgentDetails, theme: PiTheme): string {
+  const parts: string[] = [];
+  if (d.modelName) parts.push(d.modelName);
+  if (d.tags) parts.push(...d.tags);
+  if (d.turnCount != null && d.turnCount > 0) {
+    parts.push(formatTurns(d.turnCount, d.maxTurns));
+  }
+  if (d.toolUses > 0) parts.push(`${d.toolUses} tool use${d.toolUses === 1 ? "" : "s"}`);
+  if (d.tokens) parts.push(d.tokens);
+  return parts
+    .map((p) => fgPreservingNestedStyles(theme, "dim", p))
+    .join(" " + theme.fg("dim", "·") + " ");
+}
+
+function withStats(head: string, stats: string): string {
+  return head + (stats ? " " + stats : "");
+}
+
+function expandedResultLines(text: string, theme: PiTheme): string[] {
+  if (!text) return [];
+  const lines = text.split("\n");
+  const shown = lines.slice(0, EXPANDED_RESULT_LINE_LIMIT).map((l) => theme.fg("dim", `  ${l}`));
+  if (lines.length > EXPANDED_RESULT_LINE_LIMIT) {
+    shown.push(theme.fg("muted", "  ... (use get_subagent_result with verbose for full output)"));
+  }
+  return shown;
+}
+
+function renderCompletedResult({ details, text, expanded, theme, stats }: ResultView): Component {
+  const isSteered = details.status === "steered";
+  const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
+  const line =
+    withStats(icon, stats) +
+    " " +
+    theme.fg("dim", "·") +
+    " " +
+    theme.fg("dim", formatMs(details.durationMs));
+  const doneText = isSteered ? "Wrapped up (turn limit)" : "Done";
+  const rest = expanded ? expandedResultLines(text, theme) : [theme.fg("dim", `  ⎿  ${doneText}`)];
+  const verdictView = viewReplyVerdict(text);
+  if (verdictView !== undefined) {
+    return completedVerdictCard(verdictView, line, rest.join("\n"), expanded, theme);
+  }
+  return new Text([line, ...rest].join("\n"), 0, 0);
+}
+
+function renderStoppedResult({ theme, stats }: ResultView): Component {
+  return new Text(
+    withStats(theme.fg("dim", "■"), stats) + "\n" + theme.fg("dim", "  ⎿  Stopped"),
+    0,
+    0,
+  );
+}
+
+function renderBudgetStopResult({ details, theme, stats }: ResultView): Component {
+  const reason = details.status === "budget_exceeded" ? "Budget exceeded" : "Idle watchdog stopped";
+  const detail = theme.fg("warning", `  ⎿  ${reason}: ${details.error ?? "unknown"}`);
+  return new Text(withStats(theme.fg("warning", "■"), stats) + "\n" + detail, 0, 0);
+}
+
+function renderFailedResult({ details, theme, stats }: ResultView): Component {
+  const detail =
+    details.status === "error"
+      ? theme.fg("error", `  ⎿  Error: ${details.error ?? "unknown"}`)
+      : theme.fg("warning", "  ⎿  Aborted (max turns exceeded)");
+  return new Text(withStats(theme.fg("error", "✗"), stats) + "\n" + detail, 0, 0);
+}
+
+function renderSettledResult(view: ResultView): Component {
+  const status = view.details.status;
+  if (status === "completed" || status === "steered") return renderCompletedResult(view);
+  if (status === "stopped") return renderStoppedResult(view);
+  if (status === "budget_exceeded" || status === "watchdog_stopped") {
+    return renderBudgetStopResult(view);
+  }
+  if (status === "error" || status === "aborted") return renderFailedResult(view);
+  return new Text(view.text, 0, 0);
+}
+
 type DelegationRenderers = Required<
   Pick<
     ToolDefinition<typeof DelegationRenderArguments, unknown, unknown>,
@@ -160,9 +256,7 @@ type DelegationRenderers = Required<
 export const delegationRenderers: DelegationRenderers = {
   renderCall(args, theme, context) {
     const rowBackground = hasAgentBadge(args.subagent_type ?? "Agent")
-      ? theme.getBgAnsi(
-          context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg",
-        )
+      ? theme.getBgAnsi(callRowBackground(context))
       : "";
     const desc = args.description ?? "";
     const name = renderAgentName(args.subagent_type ?? "Agent", theme, {
@@ -183,104 +277,19 @@ export const delegationRenderers: DelegationRenderers = {
     if (renderContext.isError || !details?.status) {
       return new Text(text, 0, 0);
     }
-
-    const stats = (d: AgentDetails) => {
-      const parts: string[] = [];
-      if (d.modelName) parts.push(d.modelName);
-      if (d.tags) parts.push(...d.tags);
-      if (d.turnCount != null && d.turnCount > 0) {
-        parts.push(formatTurns(d.turnCount, d.maxTurns));
-      }
-      if (d.toolUses > 0) parts.push(`${d.toolUses} tool use${d.toolUses === 1 ? "" : "s"}`);
-      if (d.tokens) parts.push(d.tokens);
-      return parts
-        .map((p) => fgPreservingNestedStyles(theme, "dim", p))
-        .join(" " + theme.fg("dim", "·") + " ");
-    };
-
+    const stats = detailStats(details, theme);
     if (isPartial) {
       const frame = SPINNER[details.spinnerFrame ?? 0];
-      const s = stats(details);
-      return renderRunningAgentStatus(frame, s, details.activity ?? "thinking…", theme);
+      return renderRunningAgentStatus(frame, stats, details.activity ?? "thinking…", theme);
     }
-
     if (isRunningStatus(details.status) || details.status === "queued") {
-      const s = stats(details);
       const output = expanded ? text : text.split("\n")[0];
-      return new Text((s ? s + "\n" : "") + theme.fg("dim", output), 0, 0);
+      return new Text((stats ? stats + "\n" : "") + theme.fg("dim", output), 0, 0);
     }
-
     if (details.status === "background") {
       return new Text(theme.fg("dim", `  ⎿  Running in background (ID: ${details.agentId})`), 0, 0);
     }
-
-    if (details.status === "completed" || details.status === "steered") {
-      const duration = formatMs(details.durationMs);
-      const isSteered = details.status === "steered";
-      const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
-      const s = stats(details);
-      let line = icon + (s ? " " + s : "");
-      line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
-
-      const rest: string[] = [];
-      if (expanded) {
-        const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";
-        if (resultText) {
-          const lines = resultText.split("\n").slice(0, 50);
-          for (const l of lines) {
-            rest.push(theme.fg("dim", `  ${l}`));
-          }
-          if (resultText.split("\n").length > 50) {
-            rest.push(
-              theme.fg("muted", "  ... (use get_subagent_result with verbose for full output)"),
-            );
-          }
-        }
-      } else {
-        const doneText = isSteered ? "Wrapped up (turn limit)" : "Done";
-        rest.push(theme.fg("dim", `  ⎿  ${doneText}`));
-      }
-      const verdictView = viewReplyVerdict(text);
-      if (verdictView !== undefined) {
-        return completedVerdictCard(verdictView, line, rest.join("\n"), expanded, theme);
-      }
-      for (const l of rest) line += "\n" + l;
-      return new Text(line, 0, 0);
-    }
-
-    if (details.status === "stopped") {
-      const s = stats(details);
-      let line = theme.fg("dim", "■") + (s ? " " + s : "");
-      line += "\n" + theme.fg("dim", "  ⎿  Stopped");
-      return new Text(line, 0, 0);
-    }
-
-    if (details.status === "budget_exceeded" || details.status === "watchdog_stopped") {
-      const s = stats(details);
-      let line = theme.fg("warning", "■") + (s ? " " + s : "");
-      line +=
-        "\n" +
-        theme.fg(
-          "warning",
-          `  ⎿  ${details.status === "budget_exceeded" ? "Budget exceeded" : "Idle watchdog stopped"}: ${details.error ?? "unknown"}`,
-        );
-      return new Text(line, 0, 0);
-    }
-
-    if (details.status !== "error" && details.status !== "aborted") {
-      return new Text(text, 0, 0);
-    }
-
-    const s = stats(details);
-    let line = theme.fg("error", "✗") + (s ? " " + s : "");
-
-    if (details.status === "error") {
-      line += "\n" + theme.fg("error", `  ⎿  Error: ${details.error ?? "unknown"}`);
-    } else {
-      line += "\n" + theme.fg("warning", "  ⎿  Aborted (max turns exceeded)");
-    }
-
-    return new Text(line, 0, 0);
+    return renderSettledResult({ details, text, expanded, theme, stats });
   },
 };
 

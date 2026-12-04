@@ -1,3 +1,4 @@
+import type { RuntimeValue as HostValue } from "@choco-pi/shared/runtime-values";
 import type { RuntimeValue } from "./runtime-values.ts";
 import { isRuntimeNumber, isRuntimeObject, isRuntimeString } from "./runtime-values.ts";
 
@@ -19,13 +20,13 @@ export function snakeCaseKey(key: string): string {
   return key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 
-function isPlainRecord<T>(value: T): boolean {
-  const prototype = Object.getPrototypeOf(value);
+function isPlainRecord(value: HostValue): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 
 function convert(
-  value: RuntimeValue,
+  value: HostValue,
   renameKeys: boolean,
   verbatimKeys: ReadonlySet<string>,
 ): SnakeJsonValue | undefined {
@@ -41,7 +42,7 @@ function convert(
   const rename = renameKeys && isPlainRecord(value);
   const out: SnakeJsonObject = {};
   for (const [key, child] of Object.entries(value)) {
-    const childValue: RuntimeValue = child;
+    const childValue: unknown = child;
     const converted = convert(childValue, rename && !verbatimKeys.has(key), verbatimKeys);
     if (converted === undefined) continue;
     out[rename ? snakeCaseKey(key) : key] = converted;
@@ -49,16 +50,13 @@ function convert(
   return out;
 }
 
-export function toSnakeCaseKeys<T extends RuntimeValue>(
-  value: T,
+export function toSnakeCaseKeys(
+  value: HostValue,
   options: SnakeCaseKeyOptions = {},
 ): SnakeJsonValue {
   return convert(value, true, options.verbatimKeys ?? NO_VERBATIM_KEYS) ?? null;
 }
 
-export function stringifySnakeCase<T extends RuntimeValue>(
-  value: T,
-  options: SnakeCaseKeyOptions = {},
-): string {
+export function stringifySnakeCase(value: HostValue, options: SnakeCaseKeyOptions = {}): string {
   return JSON.stringify(toSnakeCaseKeys(value, options));
 }

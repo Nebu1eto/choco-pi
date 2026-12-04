@@ -20,7 +20,7 @@ import {
   STOP_CONTROL_REVOKE_CHANNEL,
   STOP_CONTROL_STOP_SHELLS_CHANNEL,
 } from "@choco-pi/shared/stop-control";
-import type { RuntimeValue } from "./runtime-values.ts";
+import { isRuntimeRecord, type RuntimeValue } from "./runtime-values.ts";
 
 export const STOP_PROTOCOL = STOP_CONTROL_PROTOCOL;
 export const STOP_REGISTRY_KEY = STOP_CONTROL_REGISTRY_KEY;
@@ -153,10 +153,8 @@ interface RegistryCandidate {
 
 export function readStopState(rootSessionId: string): StopState {
   const entry: unknown = Object.getOwnPropertyDescriptor(globalThis, STOP_REGISTRY_KEY)?.value;
-  const candidate: RegistryCandidate = Object(entry);
-  if (candidate !== entry || candidate instanceof Function || Array.isArray(candidate)) {
-    return { ...OPEN_STATE };
-  }
+  if (!isRuntimeRecord(entry)) return { ...OPEN_STATE };
+  const candidate: RegistryCandidate = entry;
   const probe = candidate.state;
   if (candidate.protocol !== STOP_PROTOCOL || !(probe instanceof Function)) {
     return { ...OPEN_STATE };
@@ -178,9 +176,8 @@ interface ChildRegistryCandidate {
 
 export function isRegisteredChildSession(sessionId: string): boolean {
   const entry: unknown = Object.getOwnPropertyDescriptor(globalThis, SUBAGENTS_MANAGER_KEY)?.value;
-  const candidate: ChildRegistryCandidate = Object(entry);
-  if (candidate !== entry || candidate instanceof Function || Array.isArray(candidate))
-    return false;
+  if (!isRuntimeRecord(entry)) return false;
+  const candidate: ChildRegistryCandidate = entry;
   const probe = candidate.isChildSessionId;
   if (!(probe instanceof Function)) return false;
   return probe.call(candidate, sessionId) === true;
@@ -195,7 +192,7 @@ export interface BranchEntryView {
 export function reconstructStopState(entries: readonly BranchEntryView[]): StopState {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
-    if (!entry || entry.type !== "custom" || entry.customType !== STOP_ENTRY_TYPE) continue;
+    if (entry?.type !== "custom" || entry.customType !== STOP_ENTRY_TYPE) continue;
     return isStopState(entry.data)
       ? { epoch: entry.data.epoch, closed: entry.data.closed }
       : { ...OPEN_STATE };
@@ -303,10 +300,8 @@ interface Broker {
 }
 
 function readBroker(value: RuntimeValue): Broker | undefined {
-  const candidate: BrokerCandidate = Object(value);
-  if (candidate !== value || candidate instanceof Function || Array.isArray(candidate)) {
-    return undefined;
-  }
+  if (!isRuntimeRecord(value)) return undefined;
+  const candidate: BrokerCandidate = value;
   const { isActive, register } = candidate;
   if (
     candidate.protocol !== CODE_MODE_PREFLIGHT_PROTOCOL ||
@@ -318,10 +313,10 @@ function readBroker(value: RuntimeValue): Broker | undefined {
   return {
     isActive: () => isActive.call(candidate) === true,
     register: (preflight) => {
-      const dispose = register.call(candidate, preflight);
+      const dispose: unknown = register.call(candidate, preflight);
       return dispose instanceof Function
         ? () => {
-            dispose();
+            dispose.call(undefined);
           }
         : () => undefined;
     },
@@ -541,169 +536,211 @@ export interface StopController {
   resume(io: StopCommandIo): void;
 }
 
+type StopCore = {
+  host: StopControlHost;
+  isChild: (sessionId: string) => boolean;
+  generation: number;
+  rootSessionId: string | undefined;
+  preflight: PreflightRegistration | undefined;
+  unsubscribeRequest: (() => void) | undefined;
+};
+
+type ActiveStopCommand = Exclude<StopCommand, { kind: "usage" }>;
+
+type StopSessionEntries = Parameters<StopController["start"]>[1];
+
+function clearRequestSubscription(core: StopCore): void {
+  core.unsubscribeRequest?.();
+  core.unsubscribeRequest = undefined;
+}
+
+function deliverNotice(core: StopCore, io: StopCommandIo, lease: number, content: string): void {
+  if (lease !== core.generation) return;
+  try {
+    io.notify(content, "info");
+    core.host.sendNotice(content);
+  } catch (error) {
+    if (!isStaleContextError(error)) throw error;
+  }
+}
+
+function persistStopState(core: StopCore, state: StopState): void {
+  if (!core.rootSessionId) return;
+  core.host.appendState(state);
+  publishStopState(core.rootSessionId, state);
+}
+
+function settleWhenReported(
+  core: StopCore,
+  request: StopRequest,
+  io: StopCommandIo,
+  lease: number,
+): () => void {
+  const finish = (): void => {
+    if (request.settledDelivered || lease !== core.generation || !isRequestSettled(request)) return;
+    request.settledDelivered = true;
+    clearRequestSubscription(core);
+    deliverNotice(core, io, lease, formatSettledNotice(request));
+  };
+  core.unsubscribeRequest = core.host.events.on(STOP_REPORT_CHANNEL, (value) => {
+    if (lease !== core.generation) {
+      clearRequestSubscription(core);
+      return;
+    }
+    if (!isParticipantReport(value) || value.requestId !== request.requestId) return;
+    applyParticipantReport(request, value);
+    finish();
+  });
+  return finish;
+}
+
+function emitRevoke(
+  core: StopCore,
+  command: ActiveStopCommand,
+  request: StopRequest,
+  root: string,
+  epoch: number,
+): void {
+  const revoke: RevokePayload = {
+    requestId: request.requestId,
+    rootSessionId: root,
+    epoch,
+    scope: command.kind,
+  };
+  if (command.kind === "agent") revoke.agentRef = command.ref;
+  core.host.events.emit(STOP_REVOKE_CHANNEL, revoke);
+}
+
+function rejectUnknownAgent(core: StopCore, request: StopRequest, io: StopCommandIo): boolean {
+  const failure = agentScopeFailure(request);
+  if (failure === undefined) return false;
+  clearRequestSubscription(core);
+  request.settledDelivered = true;
+  io.notify(failure, "warning");
+  return true;
+}
+
+function stopRequest(core: StopCore, command: ActiveStopCommand, io: StopCommandIo): void {
+  const root = core.rootSessionId;
+  if (!root) return;
+  const lease = core.generation;
+  const before = readStopState(root);
+  const next = command.kind === "all" ? closedStateFor(before) : before;
+  if (command.kind === "all" && !before.closed) persistStopState(core, next);
+  const request = createStopRequest({
+    scope: command.kind,
+    epoch: next.epoch,
+    agentRef: command.kind === "agent" ? command.ref : undefined,
+  });
+  clearRequestSubscription(core);
+  const finish = settleWhenReported(core, request, io, lease);
+  emitRevoke(core, command, request, root, next.epoch);
+  if (command.kind === "agent" && rejectUnknownAgent(core, request, io)) return;
+  const shells: StopShellsPayload = {
+    requestId: request.requestId,
+    rootSessionId: root,
+    epoch: next.epoch,
+    ownerSessionIds: shellOwnerSessionIds(request, root),
+  };
+  core.host.events.emit(STOP_SHELLS_CHANNEL, shells);
+  request.emissionClosed = true;
+  deliverNotice(core, io, lease, formatAckNotice(request));
+  if (command.kind === "all" && !io.isIdle()) io.abort();
+  finish();
+}
+
+function resumeStopped(core: StopCore, io: StopCommandIo): void {
+  const root = core.rootSessionId;
+  if (!root) return;
+  const before = readStopState(root);
+  const next = reopenedStateFor(before);
+  if (!next) {
+    io.notify(formatNotStoppedNotice(before.epoch), "info");
+    return;
+  }
+  const lease = core.generation;
+  persistStopState(core, next);
+  const request: ResumePayload = {
+    requestId: randomUUID(),
+    rootSessionId: root,
+    epoch: next.epoch,
+    stoppedEpoch: before.epoch,
+  };
+  let counts: ResumeCounts | undefined;
+  const unsubscribe = core.host.events.on(STOP_REPORT_CHANNEL, (value) => {
+    if (!isParticipantReport(value) || value.requestId !== request.requestId) return;
+    if (value.participant === "subagents") counts = { ...value.counts };
+  });
+  try {
+    core.host.events.emit(STOP_RESUME_CHANNEL, request);
+  } finally {
+    unsubscribe();
+  }
+  deliverNotice(core, io, lease, formatResumeNotice(next.epoch, before.epoch, counts));
+}
+
+function endStopSession(core: StopCore): void {
+  core.generation += 1;
+  clearRequestSubscription(core);
+  core.preflight?.dispose();
+  core.preflight = undefined;
+}
+
+function startStopSession(core: StopCore, sessionId: string, entries: StopSessionEntries): void {
+  endStopSession(core);
+  if (core.isChild(sessionId)) {
+    core.rootSessionId = undefined;
+    return;
+  }
+  core.rootSessionId = sessionId;
+  publishStopState(sessionId, reconstructStopState(entries));
+  core.preflight = registerStopPreflight(core.host.events, (call) =>
+    fenceNestedToolCall(readStopState(sessionId), call.toolName),
+  );
+}
+
 export function createStopController(
   host: StopControlHost,
   isChild: (sessionId: string) => boolean = isRegisteredChildSession,
 ): StopController {
-  let generation = 0;
-  let rootSessionId: string | undefined;
-  let preflight: PreflightRegistration | undefined;
-  let unsubscribeRequest: (() => void) | undefined;
-
-  const currentState = (): StopState =>
-    rootSessionId ? readStopState(rootSessionId) : { ...OPEN_STATE };
-
-  const clearRequestSubscription = (): void => {
-    unsubscribeRequest?.();
-    unsubscribeRequest = undefined;
+  const core: StopCore = {
+    host,
+    isChild,
+    generation: 0,
+    rootSessionId: undefined,
+    preflight: undefined,
+    unsubscribeRequest: undefined,
   };
-
-  const deliver = (io: StopCommandIo, lease: number, content: string): void => {
-    if (lease !== generation) return;
-    try {
-      io.notify(content, "info");
-      host.sendNotice(content);
-    } catch (error) {
-      if (!isStaleContextError(error)) throw error;
-    }
-  };
-
-  const persist = (state: StopState): void => {
-    if (!rootSessionId) return;
-    host.appendState(state);
-    publishStopState(rootSessionId, state);
-  };
-
-  const stopRequest = (command: StopCommand, io: StopCommandIo): void => {
-    if (command.kind === "usage") return;
-    const root = rootSessionId;
-    if (!root) return;
-    const lease = generation;
-    const before = readStopState(root);
-    const next = command.kind === "all" ? closedStateFor(before) : before;
-    if (command.kind === "all" && !before.closed) persist(next);
-    const request = createStopRequest({
-      scope: command.kind,
-      epoch: next.epoch,
-      agentRef: command.kind === "agent" ? command.ref : undefined,
-    });
-    clearRequestSubscription();
-    const finish = (): void => {
-      if (request.settledDelivered || lease !== generation || !isRequestSettled(request)) return;
-      request.settledDelivered = true;
-      clearRequestSubscription();
-      deliver(io, lease, formatSettledNotice(request));
-    };
-    unsubscribeRequest = host.events.on(STOP_REPORT_CHANNEL, (value) => {
-      if (lease !== generation) {
-        clearRequestSubscription();
-        return;
-      }
-      if (!isParticipantReport(value) || value.requestId !== request.requestId) return;
-      applyParticipantReport(request, value);
-      finish();
-    });
-    const revoke: RevokePayload = {
-      requestId: request.requestId,
-      rootSessionId: root,
-      epoch: next.epoch,
-      scope: command.kind,
-    };
-    if (command.kind === "agent") revoke.agentRef = command.ref;
-    host.events.emit(STOP_REVOKE_CHANNEL, revoke);
-    if (command.kind === "agent") {
-      const failure = agentScopeFailure(request);
-      if (failure !== undefined) {
-        clearRequestSubscription();
-        request.settledDelivered = true;
-        io.notify(failure, "warning");
-        return;
-      }
-    }
-    const shells: StopShellsPayload = {
-      requestId: request.requestId,
-      rootSessionId: root,
-      epoch: next.epoch,
-      ownerSessionIds: shellOwnerSessionIds(request, root),
-    };
-    host.events.emit(STOP_SHELLS_CHANNEL, shells);
-    request.emissionClosed = true;
-    deliver(io, lease, formatAckNotice(request));
-    if (command.kind === "all" && !io.isIdle()) io.abort();
-    finish();
-  };
-
   return {
     get active() {
-      return rootSessionId !== undefined;
+      return core.rootSessionId !== undefined;
     },
-    state: currentState,
+    state: () => (core.rootSessionId ? readStopState(core.rootSessionId) : { ...OPEN_STATE }),
     start(sessionId, entries) {
-      generation += 1;
-      clearRequestSubscription();
-      preflight?.dispose();
-      preflight = undefined;
-      if (isChild(sessionId)) {
-        rootSessionId = undefined;
-        return;
-      }
-      rootSessionId = sessionId;
-      publishStopState(sessionId, reconstructStopState(entries));
-      preflight = registerStopPreflight(host.events, (call) =>
-        fenceNestedToolCall(readStopState(sessionId), call.toolName),
-      );
+      startStopSession(core, sessionId, entries);
     },
     shutdown(reason) {
-      generation += 1;
-      clearRequestSubscription();
-      preflight?.dispose();
-      preflight = undefined;
-      if (reason === "quit" && rootSessionId) removeStopState(rootSessionId);
-      rootSessionId = undefined;
+      endStopSession(core);
+      if (reason === "quit" && core.rootSessionId) removeStopState(core.rootSessionId);
+      core.rootSessionId = undefined;
     },
     fence(toolName) {
-      if (!rootSessionId) return undefined;
-      return fenceToolCall(readStopState(rootSessionId), toolName, {
-        codeModeFenced: preflight?.available ?? false,
+      if (!core.rootSessionId) return undefined;
+      return fenceToolCall(readStopState(core.rootSessionId), toolName, {
+        codeModeFenced: core.preflight?.available ?? false,
       });
     },
     stop(args, io) {
-      if (!rootSessionId) return;
+      if (!core.rootSessionId) return;
       const command = parseStopArguments(args);
       if (command.kind === "usage") {
         io.notify(STOP_USAGE, "warning");
         return;
       }
-      stopRequest(command, io);
+      stopRequest(core, command, io);
     },
     resume(io) {
-      if (!rootSessionId) return;
-      const root = rootSessionId;
-      const before = readStopState(root);
-      const next = reopenedStateFor(before);
-      if (!next) {
-        io.notify(formatNotStoppedNotice(before.epoch), "info");
-        return;
-      }
-      const lease = generation;
-      persist(next);
-      const request: ResumePayload = {
-        requestId: randomUUID(),
-        rootSessionId: root,
-        epoch: next.epoch,
-        stoppedEpoch: before.epoch,
-      };
-      let counts: ResumeCounts | undefined;
-      const unsubscribe = host.events.on(STOP_REPORT_CHANNEL, (value) => {
-        if (!isParticipantReport(value) || value.requestId !== request.requestId) return;
-        if (value.participant === "subagents") counts = { ...value.counts };
-      });
-      try {
-        host.events.emit(STOP_RESUME_CHANNEL, request);
-      } finally {
-        unsubscribe();
-      }
-      deliver(io, lease, formatResumeNotice(next.epoch, before.epoch, counts));
+      resumeStopped(core, io);
     },
   };
 }

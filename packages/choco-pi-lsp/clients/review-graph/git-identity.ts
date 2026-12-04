@@ -30,6 +30,23 @@ function readCommonDir(gitDir: string): string {
   }
 }
 
+function resolveLinkedGitDir(dir: string, gitPath: string): ResolvedGitDir | null {
+  try {
+    const contents = fs.readFileSync(gitPath, "utf-8").trim();
+    const match = /^gitdir:\s*(.+)$/.exec(contents);
+    if (!match) return null;
+    const linkedGitDir = path.isAbsolute(match[1]) ? match[1] : path.resolve(dir, match[1]);
+    if (!fs.statSync(linkedGitDir).isDirectory()) return null;
+    return {
+      gitDir: linkedGitDir,
+      commonDir: readCommonDir(linkedGitDir),
+      worktreeRoot: dir,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function resolveGitDir(cwd: string): ResolvedGitDir | null {
   for (const dir of walkUpDirs(cwd)) {
     const gitPath = path.join(dir, ".git");
@@ -42,22 +59,7 @@ function resolveGitDir(cwd: string): ResolvedGitDir | null {
     if (stat.isDirectory()) {
       return { gitDir: gitPath, commonDir: readCommonDir(gitPath), worktreeRoot: dir };
     }
-    if (stat.isFile()) {
-      try {
-        const contents = fs.readFileSync(gitPath, "utf-8").trim();
-        const match = contents.match(/^gitdir:\s*(.+)$/);
-        if (!match) return null;
-        const linkedGitDir = path.isAbsolute(match[1]) ? match[1] : path.resolve(dir, match[1]);
-        if (!fs.statSync(linkedGitDir).isDirectory()) return null;
-        return {
-          gitDir: linkedGitDir,
-          commonDir: readCommonDir(linkedGitDir),
-          worktreeRoot: dir,
-        };
-      } catch {
-        return null;
-      }
-    }
+    if (stat.isFile()) return resolveLinkedGitDir(dir, gitPath);
     return null;
   }
   return null;
@@ -97,7 +99,7 @@ export function resolveGitIdentity(cwd: string): GitIdentity | undefined {
     const resolved = getResolvedGitDir(cwd);
     if (!resolved) return undefined;
     const headRaw = fs.readFileSync(path.join(resolved.gitDir, "HEAD"), "utf-8").trim();
-    const refMatch = headRaw.match(/^ref:\s*(.+)$/);
+    const refMatch = /^ref:\s*(.+)$/.exec(headRaw);
     let headCommit: string | null;
     if (refMatch) {
       headCommit = resolveRefToSha(resolved.commonDir, refMatch[1].trim());

@@ -1,7 +1,7 @@
 import { cp, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import { num, obj, opt, str, type Static } from "@earendil-works/pi-schema";
 import { parseNamedOptions, readValidatedJson, requiredStringOption } from "./io.ts";
 import { runPi } from "./pi-runner.ts";
 import { countStructuralRewrites, readCaptureRecords } from "./prefix-report.ts";
@@ -135,35 +135,51 @@ const CountedPrefixReportSchema = obj(
   { open: true },
 );
 
+type CountedPrefixReport = Static<typeof CountedPrefixReportSchema>;
+
+async function auditReportFiles(runDirectory: string): Promise<string[]> {
+  const entries = await readdir(runDirectory, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("audit-"))
+    .map((entry) => join(runDirectory, entry.name, "report.json"));
+}
+
+async function readCountedReport(file: string): Promise<CountedPrefixReport | undefined> {
+  try {
+    return await readValidatedJson(file, CountedPrefixReportSchema, "audit report");
+  } catch (error) {
+    const reportIsMissing = error instanceof Error && "code" in error && error.code === "ENOENT";
+    if (!reportIsMissing) throw error;
+    return undefined;
+  }
+}
+
+function anthropicCountedTotal(report: CountedPrefixReport): number | undefined {
+  if (!report.model.startsWith("anthropic/")) return undefined;
+  if (report.prefixTokens?.method.startsWith("Anthropic count_tokens") !== true) return undefined;
+  if (!report.cwd.includes("audit-fixture")) return undefined;
+  return report.prefixTokens.total;
+}
+
+async function countedMeasurement(file: string) {
+  const report = await readCountedReport(file);
+  if (report === undefined) return undefined;
+  const total = anthropicCountedTotal(report);
+  if (total === undefined) return undefined;
+  return { model: report.model, total };
+}
+
 async function countedAnthropicPrefixes(
   runDirectories: readonly string[],
 ): Promise<Map<string, number[]>> {
   const measurements = new Map<string, number[]>();
   for (const runDirectory of runDirectories) {
-    const entries = await readdir(runDirectory, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith("audit-")) continue;
-      try {
-        const report = await readValidatedJson(
-          join(runDirectory, entry.name, "report.json"),
-          CountedPrefixReportSchema,
-          "audit report",
-        );
-        if (
-          !report.model.startsWith("anthropic/") ||
-          report.prefixTokens?.method.startsWith("Anthropic count_tokens") !== true ||
-          !report.cwd.includes("audit-fixture")
-        ) {
-          continue;
-        }
-        const modelMeasurements = measurements.get(report.model) ?? [];
-        modelMeasurements.push(report.prefixTokens.total);
-        measurements.set(report.model, modelMeasurements);
-      } catch (error) {
-        const reportIsMissing =
-          error instanceof Error && "code" in error && error.code === "ENOENT";
-        if (!reportIsMissing) throw error;
-      }
+    for (const file of await auditReportFiles(runDirectory)) {
+      const measurement = await countedMeasurement(file);
+      if (measurement === undefined) continue;
+      const modelMeasurements = measurements.get(measurement.model) ?? [];
+      modelMeasurements.push(measurement.total);
+      measurements.set(measurement.model, modelMeasurements);
     }
   }
   return measurements;

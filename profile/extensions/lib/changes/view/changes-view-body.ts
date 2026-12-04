@@ -10,7 +10,6 @@ import {
   placeItems,
   severityColor,
   type FileItems,
-  type PaneComment,
   type ViewItem,
 } from "./items.ts";
 import { plural } from "./rows.ts";
@@ -24,6 +23,27 @@ import {
   normalizeFindingPath,
 } from "./changes-view-state.ts";
 import { ChangesViewHeader } from "./changes-view-header.ts";
+
+type ListedGroups<Item> = { byPath: Map<string, Item[]>; unlisted: Item[] };
+
+function groupByListedPath<Item>(
+  items: readonly Item[],
+  pathOf: (item: Item) => string,
+  listed: ReadonlySet<string>,
+): ListedGroups<Item> {
+  const groups: ListedGroups<Item> = { byPath: new Map(), unlisted: [] };
+  for (const item of items) {
+    const path = pathOf(item);
+    if (!listed.has(path)) {
+      groups.unlisted.push(item);
+      continue;
+    }
+    const list = groups.byPath.get(path);
+    if (list) list.push(item);
+    else groups.byPath.set(path, [item]);
+  }
+  return groups;
+}
 
 export abstract class ChangesViewBody extends ChangesViewHeader {
   renderBody(width: number, _focused: boolean): string[] {
@@ -154,30 +174,23 @@ export abstract class ChangesViewBody extends ChangesViewHeader {
     const snapshot = this.state.kind === "ready" ? this.state.snapshot : undefined;
     const key = `${this.recordedVersion}\u0000${this.commentsVersion}\u0000${snapshot?.revision ?? -1}`;
     if (this.findingsCache?.key === key) return this.findingsCache.index;
-    const listed = new Map(this.files().map((file, index) => [file.path, index]));
-    const byPath = new Map<string, RecordedFinding[]>();
-    const unlisted: RecordedFinding[] = [];
-    for (const finding of this.recorded.findings) {
-      const path = normalizeFindingPath(finding.path, snapshot?.repoRoot ?? "");
-      if (!listed.has(path)) {
-        unlisted.push(finding);
-        continue;
-      }
-      byPath.set(path, [...(byPath.get(path) ?? []), finding]);
-    }
+    const listed = new Set(this.files().map((file) => file.path));
+    const repoRoot = snapshot?.repoRoot ?? "";
+    const findings = groupByListedPath(
+      this.recorded.findings,
+      (finding) => normalizeFindingPath(finding.path, repoRoot),
+      listed,
+    );
     const lineOf = (finding: RecordedFinding) => finding.startLine ?? 0;
-    for (const list of byPath.values()) list.sort((a, b) => lineOf(a) - lineOf(b));
-    const commentsByPath = new Map<string, PaneComment[]>();
-    const unlistedComments: PaneComment[] = [];
-    for (const comment of this.comments) {
-      if (!listed.has(comment.path)) {
-        unlistedComments.push(comment);
-        continue;
-      }
-      commentsByPath.set(comment.path, [...(commentsByPath.get(comment.path) ?? []), comment]);
-    }
-    for (const list of commentsByPath.values()) list.sort((a, b) => a.line - b.line);
-    const index = { byPath, unlisted, commentsByPath, unlistedComments };
+    for (const list of findings.byPath.values()) list.sort((a, b) => lineOf(a) - lineOf(b));
+    const comments = groupByListedPath(this.comments, (comment) => comment.path, listed);
+    for (const list of comments.byPath.values()) list.sort((a, b) => a.line - b.line);
+    const index = {
+      byPath: findings.byPath,
+      unlisted: findings.unlisted,
+      commentsByPath: comments.byPath,
+      unlistedComments: comments.unlisted,
+    };
     this.findingsCache = { key, index };
     return index;
   }

@@ -131,6 +131,44 @@ export interface BuiltRequest {
   identity: ConversationIdentity;
 }
 
+function requestLabels(
+  context: TranscriptContext,
+  identity: ConversationIdentity,
+  resolution: RuntimeModelResolution,
+  stepIndex: number,
+): AntigravityLabels {
+  const flags = usageFlags(context, resolution.family);
+  const labels: AntigravityLabels = {
+    cascade_id: identity.conversationId,
+    last_step_index: String(stepIndex),
+    request_id: `${identity.trajectoryId}-${stepIndex}`,
+    root_cascade_id: identity.conversationId,
+    trajectory_id: identity.trajectoryId,
+    used_claude: flags.usedClaude ? "true" : "false",
+    used_claude_conservative: flags.usedClaude ? "true" : "false",
+    used_non_gemini_model: flags.usedNonGemini ? "true" : "false",
+  };
+  if (resolution.modelEnum !== undefined) labels.model_enum = resolution.modelEnum;
+  return labels;
+}
+
+function generationConfigFor(
+  model: GoogleModel,
+  context: TranscriptContext,
+  options: SimpleStreamOptions | undefined,
+  resolution: RuntimeModelResolution,
+): AntigravityGenerateRequest["generationConfig"] {
+  const requestedMax =
+    options?.maxTokens !== undefined && options.maxTokens > 0
+      ? Math.min(options.maxTokens, resolution.maxOutputTokens)
+      : resolution.maxOutputTokens;
+  const generationConfig: AntigravityGenerateRequest["generationConfig"] = {
+    maxOutputTokens: Math.max(1, clampMaxTokensToContext(model, context, requestedMax)),
+  };
+  if (resolution.thinkingConfig) generationConfig.thinkingConfig = resolution.thinkingConfig;
+  return generationConfig;
+}
+
 export function buildAntigravityRequest(input: BuildRequestInput): BuiltRequest {
   const { model, context, options } = input;
   const resolution = resolveRuntimeModel(model.id, requestedThinkingLevel(model, options));
@@ -151,32 +189,10 @@ export function buildAntigravityRequest(input: BuildRequestInput): BuiltRequest 
       : undefined;
 
   const stepIndex = context.messages.filter((message) => message.role === "assistant").length;
-  const flags = usageFlags(context, resolution.family);
-  const labels: AntigravityLabels = {
-    cascade_id: identity.conversationId,
-    last_step_index: String(stepIndex),
-    request_id: `${identity.trajectoryId}-${stepIndex}`,
-    root_cascade_id: identity.conversationId,
-    trajectory_id: identity.trajectoryId,
-    used_claude: flags.usedClaude ? "true" : "false",
-    used_claude_conservative: flags.usedClaude ? "true" : "false",
-    used_non_gemini_model: flags.usedNonGemini ? "true" : "false",
-  };
-  if (resolution.modelEnum !== undefined) labels.model_enum = resolution.modelEnum;
-
-  const requestedMax =
-    options?.maxTokens !== undefined && options.maxTokens > 0
-      ? Math.min(options.maxTokens, resolution.maxOutputTokens)
-      : resolution.maxOutputTokens;
-  const generationConfig: AntigravityGenerateRequest["generationConfig"] = {
-    maxOutputTokens: Math.max(1, clampMaxTokensToContext(model, context, requestedMax)),
-  };
-  if (resolution.thinkingConfig) generationConfig.thinkingConfig = resolution.thinkingConfig;
-
   const request: AntigravityGenerateRequest = {
     contents,
-    labels,
-    generationConfig,
+    labels: requestLabels(context, identity, resolution, stepIndex),
+    generationConfig: generationConfigFor(model, context, options, resolution),
     sessionId: identity.sessionId,
   };
   if (systemPrompt !== "" && !placeFirst) {

@@ -1,4 +1,4 @@
-import type { ShellCompletionDetails, ShellReminderDetails } from "./index.ts";
+import type { ShellCompletionDetails, ShellReminderDetails } from "./shell-notifications.ts";
 import { formatElapsed } from "./shell-reminder.ts";
 import type {
   ListShellResult,

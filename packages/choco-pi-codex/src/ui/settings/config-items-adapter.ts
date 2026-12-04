@@ -18,8 +18,12 @@ export function buildAdapterSettings(config: CodexConversionConfig, theme: Theme
             "Additional providers",
             "Comma-separated provider ids that should use the adapter.",
             currentValue,
-            (value) => done(normalizeCodexProviderText(value)),
-            () => done(),
+            (value) => {
+              done(normalizeCodexProviderText(value));
+            },
+            () => {
+              done();
+            },
             theme,
           ),
       },

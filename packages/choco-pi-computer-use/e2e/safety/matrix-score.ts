@@ -6,6 +6,7 @@ import {
   type JsonValue,
 } from "../../src/json.ts";
 import { inWindow, type TimeWindow } from "./score.ts";
+import { assertNever } from "@choco-pi/shared/exhaustiveness";
 
 /**
  * Pure scoring for the delivery matrix (safety/matrix.ts). A cell is a surface x action; each
@@ -128,6 +129,7 @@ export function evaluateEffect(
       return { effect: hits.length > 0, count: hits.length, duplicate: hits.length > 1 };
     }
   }
+  return assertNever(spec);
 }
 
 export interface Answer {
@@ -165,8 +167,10 @@ function reduceEvidence(value: JsonValue | undefined): JsonObject | null {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-const flag = (value: JsonValue | undefined): boolean | null =>
-  value === true ? true : value === false ? false : null;
+function flag(value: JsonValue | undefined): boolean | null {
+  if (value === true || value === false) return value;
+  return null;
+}
 
 export function classifyAnswer(reply: JsonObject | undefined): Answer {
   const empty: Answer = {

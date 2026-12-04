@@ -5,6 +5,8 @@ import { pipeline } from "node:stream/promises";
 import { parentPort } from "node:worker_threads";
 import { createGzip } from "node:zlib";
 import { stagePathFor } from "./atomic-write-staging.ts";
+import { compile, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { finite, type LspBoundaryValue } from "./runtime-guards.ts";
 
 export interface GzipStageWriteMetrics {
   rawBytes: number;
@@ -21,6 +23,18 @@ export interface GzipStageWorkerRequest {
   testDelayMs?: number;
 }
 
+export const GZIP_STAGE_WORKER_REQUEST_FIELDS = {
+  id: finite(),
+  generation: finite(),
+  stagePath: str(),
+  data: unknown(),
+  testDelayMs: opt(finite()),
+};
+
+export const isGzipStageWorkerRequest = compile(
+  obj(GZIP_STAGE_WORKER_REQUEST_FIELDS, { open: true }),
+).check;
+
 export interface GzipStageWorkerResult {
   id: number;
   generation: number;
@@ -32,8 +46,8 @@ export interface GzipStageWorkerResult {
   error?: string;
 }
 
-export async function writeGzipStageFile<T>(
-  data: T,
+export async function writeGzipStageFile(
+  data: LspBoundaryValue,
   stagePath: string,
   testDelayMs?: number,
 ): Promise<GzipStageWriteMetrics> {
@@ -66,17 +80,21 @@ export async function writeGzipStageFile<T>(
   }
 }
 
-export function serveGzipStageWorker<
-  Req extends GzipStageWorkerRequest,
-  Base extends { id: number; generation: number; stagePath: string },
->(buildBaseResult: (request: Req) => Base): void {
+export function serveGzipStageWorker<Req extends GzipStageWorkerRequest>(
+  isRequest: (value: LspBoundaryValue) => value is Req,
+  buildBaseResult: (request: Req) => GzipStageWorkerResult,
+): void {
   const port = parentPort;
   if (!port) {
     throw new Error("gzip stage persist worker requires a parent port");
   }
-  port.on("message", (request: Req) => {
+  port.on("message", (message: LspBoundaryValue) => {
+    if (!isRequest(message)) {
+      throw new TypeError("gzip stage persist worker received a malformed request");
+    }
+    const request = message;
     void (async () => {
-      const result: Base & GzipStageWorkerResult = {
+      const result: GzipStageWorkerResult = {
         ...buildBaseResult(request),
       };
       try {

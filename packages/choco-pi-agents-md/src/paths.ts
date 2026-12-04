@@ -55,7 +55,7 @@ export async function realpathOrSelf(targetPath: string): Promise<string> {
   }
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
+export async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await stat(targetPath);
     return true;

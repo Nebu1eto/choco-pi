@@ -64,9 +64,9 @@ export function createSingleFlight<T>(options: SingleFlightOptions = {}): Single
         release(key, flight);
         settle(value);
       },
-      (error) => {
+      (cause: unknown) => {
         release(key, flight);
-        fail(error);
+        fail(cause);
       },
     );
     return flight.promise;
@@ -76,6 +76,8 @@ export function createSingleFlight<T>(options: SingleFlightOptions = {}): Single
     run,
     has: (key) => flights.has(key),
     size: () => flights.size,
-    clear: () => flights.clear(),
+    clear: () => {
+      flights.clear();
+    },
   };
 }

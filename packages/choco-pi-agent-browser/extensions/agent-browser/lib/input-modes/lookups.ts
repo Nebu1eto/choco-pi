@@ -1,3 +1,4 @@
+import type { RuntimeValue } from "@choco-pi/shared/runtime-values";
 import { readFile, readdir } from "node:fs/promises";
 import { extname, join } from "node:path";
 
@@ -16,7 +17,6 @@ import {
 import {
   SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES,
   SOURCE_LOOKUP_IGNORED_DIRECTORIES,
-  SOURCE_LOOKUP_MAX_WORKSPACE_FILES,
   SOURCE_LOOKUP_WORKSPACE_EXTENSIONS,
   type AgentBrowserNetworkSourceLookupAnalysis,
   type AgentBrowserNetworkSourceLookupCandidate,
@@ -30,53 +30,53 @@ import {
   type CompiledAgentBrowserSourceLookup,
   type CompiledAgentBrowserSourceLookupStep,
 } from "./types.ts";
+import { isRuntimeArray } from "../parsing.ts";
 
-export function compileAgentBrowserSourceLookup<Input>(
-  input: Input,
-): CompilationResult<CompiledAgentBrowserSourceLookup> {
-  if (!isInputRecord(input)) {
-    return { error: "source_lookup must be an object." };
+const SOURCE_LOOKUP_TARGET_FIELDS = ["selector", "react_fiber_id", "component_name"] as const;
+
+function getOptionalNonEmptyStringError(
+  input: InputRecord,
+  prefix: string,
+  fields: readonly string[],
+): string | undefined {
+  const invalidField = fields.find(
+    (field) => input[field] !== undefined && !isNonEmptyString(input[field]),
+  );
+  return invalidField
+    ? `${prefix}.${invalidField} must be a non-empty string when provided.`
+    : undefined;
+}
+
+function getSourceLookupInputError(input: InputRecord): string | undefined {
+  const fieldError = getOptionalNonEmptyStringError(
+    input,
+    "source_lookup",
+    SOURCE_LOOKUP_TARGET_FIELDS,
+  );
+  if (fieldError) return fieldError;
+  if (SOURCE_LOOKUP_TARGET_FIELDS.every((field) => input[field] === undefined)) {
+    return "source_lookup requires selector, react_fiber_id, or component_name.";
   }
-  const selector = input.selector;
-  const reactFiberId = input.react_fiber_id;
-  const componentName = input.component_name;
-  if (selector !== undefined && !isNonEmptyString(selector)) {
-    return { error: "source_lookup.selector must be a non-empty string when provided." };
+  if (input.include_dom_hints !== undefined && !isBoolean(input.include_dom_hints)) {
+    return "source_lookup.include_dom_hints must be a boolean when provided.";
   }
-  if (reactFiberId !== undefined && !isNonEmptyString(reactFiberId)) {
-    return { error: "source_lookup.react_fiber_id must be a non-empty string when provided." };
-  }
-  if (componentName !== undefined && !isNonEmptyString(componentName)) {
-    return { error: "source_lookup.component_name must be a non-empty string when provided." };
-  }
-  if (selector === undefined && reactFiberId === undefined && componentName === undefined) {
-    return { error: "source_lookup requires selector, react_fiber_id, or component_name." };
-  }
-  if (
-    input.include_dom_hints !== undefined &&
-    input.include_dom_hints !== true &&
-    input.include_dom_hints !== false
-  ) {
-    return { error: "source_lookup.include_dom_hints must be a boolean when provided." };
-  }
-  const rawMaxWorkspaceFiles = input.max_workspace_files;
-  if (
-    rawMaxWorkspaceFiles !== undefined &&
-    (!isNumber(rawMaxWorkspaceFiles) ||
-      !Number.isInteger(rawMaxWorkspaceFiles) ||
-      rawMaxWorkspaceFiles <= 0)
-  ) {
-    return { error: "source_lookup.max_workspace_files must be a positive integer when provided." };
-  }
-  if (isNumber(rawMaxWorkspaceFiles) && rawMaxWorkspaceFiles > SOURCE_LOOKUP_MAX_WORKSPACE_FILES) {
-    return {
-      error: `source_lookup.max_workspace_files must be ${SOURCE_LOOKUP_MAX_WORKSPACE_FILES} or less.`,
-    };
-  }
-  const includeDomHints = input.include_dom_hints !== false;
-  const maxWorkspaceFiles = isNumber(rawMaxWorkspaceFiles)
-    ? rawMaxWorkspaceFiles
-    : SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES;
+  return undefined;
+}
+
+function isBoolean(value: InputValue): boolean {
+  return value === true || value === false;
+}
+
+function getOptionalString(value: InputValue): string | undefined {
+  return isString(value) ? value : undefined;
+}
+
+function buildSourceLookupSteps(
+  selector: InputValue,
+  reactFiberId: InputValue,
+  componentName: InputValue,
+  includeDomHints: boolean,
+): CompiledAgentBrowserSourceLookupStep[] {
   const steps: CompiledAgentBrowserSourceLookupStep[] = [];
   if (isString(selector)) {
     steps.push({ action: "dom", args: ["is", "visible", selector] });
@@ -90,10 +90,35 @@ export function compileAgentBrowserSourceLookup<Input>(
   if (isString(componentName)) {
     steps.push({ action: "react", args: ["react", "tree"] });
   }
+  return steps;
+}
+
+export function compileAgentBrowserSourceLookup(
+  input: RuntimeValue,
+): CompilationResult<CompiledAgentBrowserSourceLookup> {
+  if (!isInputRecord(input)) {
+    return { error: "source_lookup must be an object." };
+  }
+  const inputError = getSourceLookupInputError(input);
+  if (inputError) return { error: inputError };
+  const maxWorkspaceFiles = validateLookupMaxWorkspaceFiles(
+    input.max_workspace_files,
+    "source_lookup.max_workspace_files",
+  );
+  if (maxWorkspaceFiles.error) return { error: maxWorkspaceFiles.error };
+  const { component_name: componentName, react_fiber_id: reactFiberId, selector } = input;
+  const includeDomHints = input.include_dom_hints !== false;
+  const steps = buildSourceLookupSteps(selector, reactFiberId, componentName, includeDomHints);
   return {
     compiled: {
       args: ["batch"],
-      query: { componentName, includeDomHints, maxWorkspaceFiles, reactFiberId, selector },
+      query: {
+        componentName: getOptionalString(componentName),
+        includeDomHints,
+        maxWorkspaceFiles: maxWorkspaceFiles.value ?? SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES,
+        reactFiberId: getOptionalString(reactFiberId),
+        selector: getOptionalString(selector),
+      },
       stdin: JSON.stringify(steps.map((step) => step.args)),
       steps,
     },
@@ -136,53 +161,82 @@ function addSourceLookupCandidate(
   }
 }
 
-function collectSourceCandidatesFromValue<Value>(
-  value: Value,
-  source: "react-inspect" | "dom-attribute",
+type SourceCandidateOrigin = "react-inspect" | "dom-attribute";
+
+const SOURCE_FILE_TEXT_PATTERN =
+  /([A-Za-z0-9_./@-]+\.(?:tsx|jsx|ts|js))(?:[:#](\d+))?(?:[:#](\d+))?/g;
+const SOURCE_FILE_FIELD_NAMES = [
+  "file",
+  "fileName",
+  "filename",
+  "filePath",
+  "path",
+  "source",
+  "url",
+];
+
+function getSourceCandidateConfidence(
+  source: SourceCandidateOrigin,
+): AgentBrowserSourceLookupCandidate["confidence"] {
+  return source === "react-inspect" ? "high" : "medium";
+}
+
+function collectSourceCandidatesFromText(
+  text: string,
+  source: SourceCandidateOrigin,
+  candidates: AgentBrowserSourceLookupCandidate[],
+  evidence: string[],
+): void {
+  for (const match of text.matchAll(SOURCE_FILE_TEXT_PATTERN)) {
+    addSourceLookupCandidate(candidates, {
+      column: match[3] ? Number(match[3]) : undefined,
+      confidence: getSourceCandidateConfidence(source),
+      evidence,
+      file: match[1],
+      line: match[2] ? Number(match[2]) : undefined,
+      source,
+    });
+  }
+}
+
+function collectSourceCandidateFromRecord(
+  value: InputRecord,
+  source: SourceCandidateOrigin,
+  candidates: AgentBrowserSourceLookupCandidate[],
+  evidence: string[],
+): void {
+  const file = extractStringField(value, SOURCE_FILE_FIELD_NAMES);
+  if (!file || !/\.(?:tsx|jsx|ts|js)(?:$|[:?#])/.test(file)) return;
+  addSourceLookupCandidate(candidates, {
+    column: extractNumberField(value, ["column", "columnNumber", "col"]),
+    confidence: getSourceCandidateConfidence(source),
+    evidence,
+    file,
+    line: extractNumberField(value, ["line", "lineNumber"]),
+    source,
+  });
+}
+
+function collectSourceCandidatesFromValue(
+  value: RuntimeValue,
+  source: SourceCandidateOrigin,
   candidates: AgentBrowserSourceLookupCandidate[],
   evidence: string[],
   depth = 0,
 ): void {
   if (depth > 6 || value === undefined || value === null) return;
   if (isString(value)) {
-    const sourcePattern = /([A-Za-z0-9_./@-]+\.(?:tsx|jsx|ts|js))(?:[:#](\d+))?(?:[:#](\d+))?/g;
-    for (const match of value.matchAll(sourcePattern)) {
-      addSourceLookupCandidate(candidates, {
-        column: match[3] ? Number(match[3]) : undefined,
-        confidence: source === "react-inspect" ? "high" : "medium",
-        evidence,
-        file: match[1],
-        line: match[2] ? Number(match[2]) : undefined,
-        source,
-      });
-    }
+    collectSourceCandidatesFromText(value, source, candidates, evidence);
     return;
   }
-  if (Array.isArray(value)) {
-    for (const item of value)
+  const nestedValues = isRuntimeArray(value) ? value : undefined;
+  if (nestedValues) {
+    for (const item of nestedValues)
       collectSourceCandidatesFromValue(item, source, candidates, evidence, depth + 1);
     return;
   }
   if (!isInputRecord(value)) return;
-  const file = extractStringField(value, [
-    "file",
-    "fileName",
-    "filename",
-    "filePath",
-    "path",
-    "source",
-    "url",
-  ]);
-  if (file && /\.(?:tsx|jsx|ts|js)(?:$|[:?#])/.test(file)) {
-    addSourceLookupCandidate(candidates, {
-      column: extractNumberField(value, ["column", "columnNumber", "col"]),
-      confidence: source === "react-inspect" ? "high" : "medium",
-      evidence,
-      file,
-      line: extractNumberField(value, ["line", "lineNumber"]),
-      source,
-    });
-  }
+  collectSourceCandidateFromRecord(value, source, candidates, evidence);
   for (const nested of Object.values(value)) {
     collectSourceCandidatesFromValue(nested, source, candidates, evidence, depth + 1);
   }
@@ -193,8 +247,8 @@ function getHtmlAttributeValue(html: string, name: string): string | undefined {
   return pattern.exec(html)?.[1];
 }
 
-function collectDomSourceCandidates<Html>(
-  html: Html,
+function collectDomSourceCandidates(
+  html: RuntimeValue,
   candidates: AgentBrowserSourceLookupCandidate[],
 ): void {
   if (!isString(html)) return;
@@ -284,23 +338,14 @@ async function collectWorkspaceComponentCandidates(
   }
 }
 
-export async function analyzeSourceLookupResults<Data>(
-  data: Data,
-  compiled: CompiledAgentBrowserSourceLookup,
-  cwd: string,
-  context?: AgentBrowserSourceLookupAnalysisContext,
-): Promise<AgentBrowserSourceLookupAnalysis> {
-  const items = getBatchResultItems(data);
-  const candidates: AgentBrowserSourceLookupCandidate[] = [];
-  const limitations = [
-    "Experimental lookup only reports candidates with evidence; it cannot guarantee a DOM node maps to one source file.",
-    "React source hints require the page to be opened with --enable react-devtools and source information from the app build.",
-  ];
+function collectBatchSourceCandidates(
+  items: InputRecord[],
+  candidates: AgentBrowserSourceLookupCandidate[],
+): boolean {
   let unsupported = false;
   for (const item of items) {
     const command = Array.isArray(item.command) ? item.command : [];
-    const result =
-      isInputRecord(item.result) && "data" in item.result ? item.result.data : item.result;
+    const result = getResultPayload(item);
     if (item.success === false && command[0] === "react") unsupported = true;
     if (command[0] === "react" && command[1] === "inspect") {
       collectSourceCandidatesFromValue(result, "react-inspect", candidates, [
@@ -311,9 +356,45 @@ export async function analyzeSourceLookupResults<Data>(
       collectDomSourceCandidates(result, candidates);
     }
   }
+  return unsupported;
+}
+
+function getSourceLookupStatus(
+  candidateCount: number,
+  unsupported: boolean,
+): AgentBrowserSourceLookupStatus {
+  if (candidateCount > 0) return "candidates-found";
+  return unsupported ? "unsupported" : "no-candidates";
+}
+
+function formatSourceLookupSummary(
+  status: AgentBrowserSourceLookupStatus,
+  candidateCount: number,
+  electronWorkspaceRoot: string | undefined,
+): string {
+  if (status === "candidates-found")
+    return `Source lookup found ${candidateCount} candidate location(s).`;
+  if (status === "unsupported")
+    return "Source lookup could not inspect React metadata in this session.";
+  if (electronWorkspaceRoot !== undefined)
+    return `Source lookup found no candidate locations. The workspace scan was limited to ${electronWorkspaceRoot}; packaged Electron app code may live outside that cwd in app resources or app.asar.`;
+  return "Source lookup found no candidate locations.";
+}
+
+export async function analyzeSourceLookupResults(
+  data: RuntimeValue,
+  compiled: CompiledAgentBrowserSourceLookup,
+  cwd: string,
+  context?: AgentBrowserSourceLookupAnalysisContext,
+): Promise<AgentBrowserSourceLookupAnalysis> {
+  const candidates: AgentBrowserSourceLookupCandidate[] = [];
+  const limitations = [
+    "Experimental lookup only reports candidates with evidence; it cannot guarantee a DOM node maps to one source file.",
+    "React source hints require the page to be opened with --enable react-devtools and source information from the app build.",
+  ];
+  const unsupported = collectBatchSourceCandidates(getBatchResultItems(data), candidates);
   await collectWorkspaceComponentCandidates(compiled.query, cwd, candidates, limitations);
-  const status: AgentBrowserSourceLookupStatus =
-    candidates.length > 0 ? "candidates-found" : unsupported ? "unsupported" : "no-candidates";
+  const status = getSourceLookupStatus(candidates.length, unsupported);
   const electronContext = status === "no-candidates" ? context?.electronContext : undefined;
   const workspaceRoot = context?.workspaceRoot ?? cwd;
   if (electronContext) {
@@ -327,72 +408,90 @@ export async function analyzeSourceLookupResults<Data>(
     electronContext,
     limitations,
     status,
-    summary:
-      candidates.length > 0
-        ? `Source lookup found ${candidates.length} candidate location(s).`
-        : unsupported
-          ? "Source lookup could not inspect React metadata in this session."
-          : electronContext
-            ? `Source lookup found no candidate locations. The workspace scan was limited to ${workspaceRoot}; packaged Electron app code may live outside that cwd in app resources or app.asar.`
-            : "Source lookup found no candidate locations.",
+    summary: formatSourceLookupSummary(
+      status,
+      candidates.length,
+      electronContext ? workspaceRoot : undefined,
+    ),
     workspaceRoot: electronContext ? workspaceRoot : undefined,
   };
 }
 
-export function compileAgentBrowserNetworkSourceLookup<Input>(
-  input: Input,
+function isValidNamespaceInput(namespace: InputValue): boolean {
+  if (namespace === undefined) return true;
+  return isString(namespace) && (namespace === "" || namespace.trim().length > 0);
+}
+
+function getNetworkSourceLookupInputError(input: InputRecord): string | undefined {
+  const targetError = getOptionalNonEmptyStringError(input, "network_source_lookup", [
+    "filter",
+    "request_id",
+  ]);
+  if (targetError) return targetError;
+  if (!isValidNamespaceInput(input.namespace))
+    return "network_source_lookup.namespace must be a non-empty string or the empty default namespace when provided.";
+  const scopeError = getOptionalNonEmptyStringError(input, "network_source_lookup", [
+    "session",
+    "url",
+  ]);
+  if (scopeError) return scopeError;
+  if (input.filter === undefined && input.request_id === undefined && input.url === undefined)
+    return "network_source_lookup requires request_id, filter, or url.";
+  return undefined;
+}
+
+function buildNetworkSourceLookupSteps(
+  requestId: string | undefined,
+  effectiveFilter: string | undefined,
+): Array<{ action: "network"; args: string[] }> {
+  const steps: Array<{ action: "network"; args: string[] }> = [];
+  if (requestId !== undefined) {
+    steps.push({ action: "network", args: ["network", "request", requestId] });
+  }
+  if (effectiveFilter) {
+    steps.push({ action: "network", args: ["network", "requests", "--filter", effectiveFilter] });
+  }
+  return steps;
+}
+
+function buildNetworkSourceLookupArgs(
+  namespace: string | undefined,
+  session: string | undefined,
+): string[] {
+  const args: string[] = [];
+  if (namespace !== undefined) args.push("--namespace", namespace);
+  if (session !== undefined) args.push("--session", session);
+  args.push("batch");
+  return args;
+}
+
+export function compileAgentBrowserNetworkSourceLookup(
+  input: RuntimeValue,
 ): CompilationResult<CompiledAgentBrowserNetworkSourceLookup> {
   if (!isInputRecord(input)) return { error: "network_source_lookup must be an object." };
-  const filter = input.filter;
-  const requestId = input.request_id;
-  const namespace = input.namespace;
-  const session = input.session;
-  const url = input.url;
-  if (filter !== undefined && !isNonEmptyString(filter))
-    return { error: "network_source_lookup.filter must be a non-empty string when provided." };
-  if (requestId !== undefined && !isNonEmptyString(requestId))
-    return { error: "network_source_lookup.request_id must be a non-empty string when provided." };
-  if (
-    namespace !== undefined &&
-    (!isString(namespace) || (namespace !== "" && namespace.trim().length === 0))
-  )
-    return {
-      error:
-        "network_source_lookup.namespace must be a non-empty string or the empty default namespace when provided.",
-    };
-  if (session !== undefined && !isNonEmptyString(session))
-    return { error: "network_source_lookup.session must be a non-empty string when provided." };
-  if (url !== undefined && !isNonEmptyString(url))
-    return { error: "network_source_lookup.url must be a non-empty string when provided." };
-  if (filter === undefined && requestId === undefined && url === undefined)
-    return { error: "network_source_lookup requires request_id, filter, or url." };
+  const inputError = getNetworkSourceLookupInputError(input);
+  if (inputError) return { error: inputError };
   const maxWorkspaceFiles = validateLookupMaxWorkspaceFiles(
     input.max_workspace_files,
     "network_source_lookup.max_workspace_files",
   );
   if (maxWorkspaceFiles.error) return { error: maxWorkspaceFiles.error };
-  const steps: Array<{ action: "network"; args: string[] }> = [];
-  if (isString(requestId)) {
-    steps.push({ action: "network", args: ["network", "request", requestId] });
-  }
-  const effectiveFilter = isString(filter) ? filter : isString(url) ? url : undefined;
-  if (effectiveFilter) {
-    steps.push({ action: "network", args: ["network", "requests", "--filter", effectiveFilter] });
-  }
-  const args: string[] = [];
-  if (isString(namespace)) args.push("--namespace", namespace);
-  if (isString(session)) args.push("--session", session);
-  args.push("batch");
+  const filter = getOptionalString(input.filter);
+  const requestId = getOptionalString(input.request_id);
+  const namespace = getOptionalString(input.namespace);
+  const session = getOptionalString(input.session);
+  const url = getOptionalString(input.url);
+  const steps = buildNetworkSourceLookupSteps(requestId, filter ?? url);
   return {
     compiled: {
-      args,
+      args: buildNetworkSourceLookupArgs(namespace, session),
       query: {
-        filter: isString(filter) ? filter : undefined,
+        filter,
         maxWorkspaceFiles: maxWorkspaceFiles.value ?? SOURCE_LOOKUP_DEFAULT_MAX_WORKSPACE_FILES,
-        namespace: isString(namespace) ? namespace : undefined,
-        requestId: isString(requestId) ? requestId : undefined,
-        session: isString(session) ? session : undefined,
-        url: isString(url) ? url : undefined,
+        namespace,
+        requestId,
+        session,
+        url,
       },
       stdin: JSON.stringify(steps.map((step) => step.args)),
       steps,
@@ -422,36 +521,41 @@ function isFailedNetworkRecord(request: InputRecord): boolean {
   return request.failed === true || error !== undefined || (status !== undefined && status >= 400);
 }
 
-function getFailedNetworkRequests<Data>(
-  data: Data,
+function getNetworkRequestRecords(payload: InputValue): InputValue[] {
+  if (isInputRecord(payload) && Array.isArray(payload.requests)) return payload.requests;
+  if (Array.isArray(payload)) return payload;
+  return isInputRecord(payload) ? [payload] : [];
+}
+
+function getNetworkRecordRequestId(request: InputRecord): string | undefined {
+  if (isString(request.id)) return request.id;
+  return isString(request.requestId) ? request.requestId : undefined;
+}
+
+function toFailedNetworkRequest(
+  request: InputRecord,
+  url: string | undefined,
+): AgentBrowserNetworkSourceLookupRequest {
+  return {
+    error: isString(request.error) ? request.error : undefined,
+    method: isString(request.method) ? request.method : undefined,
+    requestId: getNetworkRecordRequestId(request),
+    status: isNumber(request.status) ? request.status : undefined,
+    url,
+  };
+}
+
+function getFailedNetworkRequests(
+  data: RuntimeValue,
   queryText?: string,
 ): AgentBrowserNetworkSourceLookupRequest[] {
   const failed: AgentBrowserNetworkSourceLookupRequest[] = [];
   for (const item of getBatchResultItems(data)) {
-    const payload = getResultPayload(item);
-    const requests =
-      isInputRecord(payload) && Array.isArray(payload.requests)
-        ? payload.requests
-        : Array.isArray(payload)
-          ? payload
-          : isInputRecord(payload)
-            ? [payload]
-            : [];
-    for (const request of requests) {
+    for (const request of getNetworkRequestRecords(getResultPayload(item))) {
       if (!isInputRecord(request)) continue;
       const url = isString(request.url) ? request.url : undefined;
       if (!networkRequestMatchesQuery(url, queryText) || !isFailedNetworkRecord(request)) continue;
-      failed.push({
-        error: isString(request.error) ? request.error : undefined,
-        method: isString(request.method) ? request.method : undefined,
-        requestId: isString(request.id)
-          ? request.id
-          : isString(request.requestId)
-            ? request.requestId
-            : undefined,
-        status: isNumber(request.status) ? request.status : undefined,
-        url,
-      });
+      failed.push(toFailedNetworkRequest(request, url));
     }
   }
   return failed;
@@ -478,21 +582,69 @@ function addNetworkCandidate(
     candidates.push(candidate);
 }
 
-function collectInitiatorCandidates<Data>(
-  data: Data,
+interface FailedRequestIdentity {
+  ids: Set<string>;
+  urls: Set<string>;
+}
+
+function getFailedRequestIdentity(
+  failedRequests: AgentBrowserNetworkSourceLookupRequest[],
+): FailedRequestIdentity {
+  return {
+    ids: new Set(
+      failedRequests
+        .map((request) => request.requestId)
+        .filter((value): value is string => value !== undefined),
+    ),
+    urls: new Set(
+      failedRequests
+        .map((request) => request.url)
+        .filter((value): value is string => value !== undefined),
+    ),
+  };
+}
+
+function correlatesWithFailedRequest(
+  value: InputRecord,
+  requestUrl: string | undefined,
+  failedIdentity: FailedRequestIdentity,
+): boolean {
+  const requestId = getNetworkRecordRequestId(value);
+  return (
+    (requestId !== undefined && failedIdentity.ids.has(requestId)) ||
+    (requestUrl !== undefined && failedIdentity.urls.has(requestUrl))
+  );
+}
+
+function collectRequestInitiatorCandidates(
+  value: InputRecord,
+  requestUrl: string | undefined,
+  candidates: AgentBrowserNetworkSourceLookupCandidate[],
+): void {
+  for (const field of [value.initiator, value.stack, value.source, value.trace]) {
+    const localCandidates: AgentBrowserSourceLookupCandidate[] = [];
+    collectSourceCandidatesFromValue(field, "dom-attribute", localCandidates, [
+      "failed network request included source-like initiator metadata",
+    ]);
+    for (const candidate of localCandidates) {
+      addNetworkCandidate(candidates, {
+        confidence: "medium",
+        evidence: candidate.evidence,
+        file: candidate.file,
+        line: candidate.line,
+        requestUrl,
+        source: "initiator",
+      });
+    }
+  }
+}
+
+function collectInitiatorCandidates(
+  data: RuntimeValue,
   failedRequests: AgentBrowserNetworkSourceLookupRequest[],
   candidates: AgentBrowserNetworkSourceLookupCandidate[],
 ): void {
-  const failedRequestIds = new Set(
-    failedRequests
-      .map((request) => request.requestId)
-      .filter((value): value is string => value !== undefined),
-  );
-  const failedRequestUrls = new Set(
-    failedRequests
-      .map((request) => request.url)
-      .filter((value): value is string => value !== undefined),
-  );
+  const failedIdentity = getFailedRequestIdentity(failedRequests);
   for (const item of getBatchResultItems(data)) {
     const payload = getResultPayload(item);
     const requestValues =
@@ -500,31 +652,12 @@ function collectInitiatorCandidates<Data>(
     for (const value of requestValues) {
       if (!isInputRecord(value)) continue;
       const requestUrl = isString(value.url) ? value.url : undefined;
-      const requestId = isString(value.id)
-        ? value.id
-        : isString(value.requestId)
-          ? value.requestId
-          : undefined;
-      const correlatesWithFailedRequest =
-        (requestId !== undefined && failedRequestIds.has(requestId)) ||
-        (requestUrl !== undefined && failedRequestUrls.has(requestUrl));
-      if (!correlatesWithFailedRequest && !isFailedNetworkRecord(value)) continue;
-      for (const field of [value.initiator, value.stack, value.source, value.trace]) {
-        const localCandidates: AgentBrowserSourceLookupCandidate[] = [];
-        collectSourceCandidatesFromValue(field, "dom-attribute", localCandidates, [
-          "failed network request included source-like initiator metadata",
-        ]);
-        for (const candidate of localCandidates) {
-          addNetworkCandidate(candidates, {
-            confidence: "medium",
-            evidence: candidate.evidence,
-            file: candidate.file,
-            line: candidate.line,
-            requestUrl,
-            source: "initiator",
-          });
-        }
-      }
+      if (
+        !correlatesWithFailedRequest(value, requestUrl, failedIdentity) &&
+        !isFailedNetworkRecord(value)
+      )
+        continue;
+      collectRequestInitiatorCandidates(value, requestUrl, candidates);
     }
   }
 }
@@ -605,9 +738,11 @@ export function redactNetworkSourceLookupArgs(args: string[]): string[] {
   return redactInvocationArgs(args).map((arg) => redactNetworkSourceLookupUrl(arg) ?? arg);
 }
 
-export function redactNetworkSourceLookupSurface<Value>(value: Value): Value | InputValue {
+export function redactNetworkSourceLookupSurface<Value>(
+  value: Value,
+): Value | InputValue | RuntimeValue[] {
   if (isString(value)) return redactNetworkSourceLookupUrl(value) ?? value;
-  if (Array.isArray(value)) return value.map((item) => redactNetworkSourceLookupSurface(item));
+  if (isRuntimeArray(value)) return value.map((item) => redactNetworkSourceLookupSurface(item));
   if (!isInputRecord(value)) return value;
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => [key, redactNetworkSourceLookupSurface(item)]),
@@ -635,8 +770,8 @@ export function redactNetworkSourceLookupAnalysis(
   };
 }
 
-export async function analyzeNetworkSourceLookupResults<Data>(
-  data: Data,
+export async function analyzeNetworkSourceLookupResults(
+  data: RuntimeValue,
   compiled: CompiledAgentBrowserNetworkSourceLookup,
   cwd: string,
 ): Promise<AgentBrowserNetworkSourceLookupAnalysis> {
@@ -657,22 +792,33 @@ export async function analyzeNetworkSourceLookupResults<Data>(
     candidates,
     limitations,
   );
-  const status: AgentBrowserNetworkSourceLookupStatus =
-    failedRequests.length === 0
-      ? "no-failed-requests"
-      : candidates.length > 0
-        ? "failed-requests-found"
-        : "no-candidates";
+  const status = getNetworkSourceLookupStatus(failedRequests.length, candidates.length);
   return {
     candidates,
     failedRequests,
     limitations,
     status,
-    summary:
-      failedRequests.length === 0
-        ? "Network source lookup found no failed requests."
-        : candidates.length > 0
-          ? `Network source lookup found ${failedRequests.length} failed request(s) and ${candidates.length} candidate source hint(s).`
-          : `Network source lookup found ${failedRequests.length} failed request(s) but no source candidates.`,
+    summary: NETWORK_SOURCE_LOOKUP_SUMMARIES[status](failedRequests.length, candidates.length),
   };
 }
+
+function getNetworkSourceLookupStatus(
+  failedRequestCount: number,
+  candidateCount: number,
+): AgentBrowserNetworkSourceLookupStatus {
+  if (failedRequestCount === 0) return "no-failed-requests";
+  return candidateCount > 0 ? "failed-requests-found" : "no-candidates";
+}
+
+const NETWORK_SOURCE_LOOKUP_SUMMARIES = {
+  "failed-requests-found": (failedRequestCount: number, candidateCount: number) =>
+    `Network source lookup found ${failedRequestCount} failed request(s) and ${candidateCount} candidate source hint(s).`,
+  "no-candidates": (failedRequestCount: number) =>
+    `Network source lookup found ${failedRequestCount} failed request(s) but no source candidates.`,
+  "no-failed-requests": () => "Network source lookup found no failed requests.",
+} satisfies {
+  [Status in AgentBrowserNetworkSourceLookupStatus]: (
+    failedRequestCount: number,
+    candidateCount: number,
+  ) => string;
+};

@@ -80,9 +80,7 @@ export function getDormant(mgr: ManagerState, id: string): JournalAgentSnapshot 
   } catch {
     return undefined;
   }
-  return found !== undefined && found.id === id && isJournalAgentSnapshot(found)
-    ? found
-    : undefined;
+  return found?.id === id && isJournalAgentSnapshot(found) ? found : undefined;
 }
 
 export function findDormantByHandle(
@@ -258,31 +256,75 @@ export function writeSuspendedJournal(
   }
 }
 
+interface JournalOverride {
+  status: AgentRecord["status"];
+  wait: UsageWait | undefined;
+  steers: string[] | undefined;
+}
+
+function journaledSessionFile(mgr: ManagerState, record: AgentRecord): string | undefined {
+  if (record.sessionFile === undefined) return undefined;
+  const confirmed =
+    mgr.sessionFileConfirmed.has(record.id) || sessionHasAssistantMessage(record.session);
+  return confirmed ? record.sessionFile : undefined;
+}
+
+function journaledWait(
+  mgr: ManagerState,
+  record: AgentRecord,
+  override: JournalOverride | undefined,
+): UsageWait | undefined {
+  if (override !== undefined) return override.wait;
+  return record.status === "waiting_for_reset" ? mgr.usageWaits.get(record.id) : undefined;
+}
+
+function journaledRunOptions(record: AgentRecord): JournalAgentSnapshot["options"] {
+  const spawnOptions: JournalRunOptions = record.runOptions ?? {};
+  return {
+    ...spawnOptions,
+    isBackground: record.isBackground,
+    fastModeRequested: record.fastModeRequested,
+    daybreakRequested: record.daybreakRequested,
+    outputFile: record.outputFile ?? spawnOptions.outputFile,
+  };
+}
+
+function journaledUsageWait(
+  record: AgentRecord,
+  wait: UsageWait | undefined,
+): JournalAgentSnapshot["usageWait"] {
+  if (wait === undefined) return undefined;
+  return {
+    providerKey: wait.providerKey,
+    resetAt: wait.classification.resetAt ?? record.usageLimit?.resetAt,
+    classification: journalClassificationOf(wait.classification),
+    steers: [...wait.continuation, ...(record.pendingSteers ?? [])],
+  };
+}
+
+function journaledWorktree(record: AgentRecord): JournalAgentSnapshot["worktree"] {
+  const worktree = record.worktree;
+  const repo = record.worktreeRepo;
+  if (worktree === undefined || repo === undefined) return undefined;
+  return {
+    path: worktree.path,
+    branch: worktree.branch,
+    baseSha: worktree.baseSha,
+    repo,
+    workPath: worktree.workPath,
+    hookManaged: worktree.hookManaged,
+  };
+}
+
 export function journalSnapshot(
   mgr: ManagerState,
   record: AgentRecord,
-  override?: {
-    status: AgentRecord["status"];
-    wait: UsageWait | undefined;
-    steers: string[] | undefined;
-  },
+  override?: JournalOverride,
 ): JournalAgentSnapshot {
   const status = override?.status ?? record.status;
   const terminal = !isUnsettledStatus(status);
-  const sessionFile =
-    record.sessionFile !== undefined &&
-    (mgr.sessionFileConfirmed.has(record.id) || sessionHasAssistantMessage(record.session))
-      ? record.sessionFile
-      : undefined;
-  const wait =
-    override === undefined
-      ? record.status === "waiting_for_reset"
-        ? mgr.usageWaits.get(record.id)
-        : undefined
-      : override.wait;
-  const worktree = record.worktree;
-  const repo = record.worktreeRepo;
-  const spawnOptions: JournalRunOptions = record.runOptions ?? {};
+  const sessionFile = journaledSessionFile(mgr, record);
+  const wait = journaledWait(mgr, record, override);
   return {
     id: record.id,
     handle: record.handle,
@@ -294,34 +336,10 @@ export function journalSnapshot(
     status: journalStatusOf(status),
     sessionFile,
     model: modelRefOf(record.session?.model) ?? record.spawnModel,
-    options: {
-      ...spawnOptions,
-      isBackground: record.isBackground,
-      fastModeRequested: record.fastModeRequested,
-      daybreakRequested: record.daybreakRequested,
-      outputFile: record.outputFile ?? spawnOptions.outputFile,
-    },
+    options: journaledRunOptions(record),
     prompt: sessionFile === undefined ? record.spawnPrompt : undefined,
-    usageWait:
-      wait === undefined
-        ? undefined
-        : {
-            providerKey: wait.providerKey,
-            resetAt: wait.classification.resetAt ?? record.usageLimit?.resetAt,
-            classification: journalClassificationOf(wait.classification),
-            steers: [...wait.continuation, ...(record.pendingSteers ?? [])],
-          },
-    worktree:
-      worktree === undefined || repo === undefined
-        ? undefined
-        : {
-            path: worktree.path,
-            branch: worktree.branch,
-            baseSha: worktree.baseSha,
-            repo,
-            workPath: worktree.workPath,
-            hookManaged: worktree.hookManaged,
-          },
+    usageWait: journaledUsageWait(record, wait),
+    worktree: journaledWorktree(record),
     revivals: record.revivals ?? 0,
     resultConsumed: record.resultConsumed === true,
     stoppedByUser: record.stoppedByUser,

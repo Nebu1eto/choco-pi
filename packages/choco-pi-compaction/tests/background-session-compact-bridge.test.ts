@@ -1,3 +1,4 @@
+import "./isolated-agent-dir.ts";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -23,8 +24,20 @@ import {
   reply,
 } from "./host-boundary-fixture.ts";
 
-const STOCK_COMPACT = AgentSession.prototype.compact;
-const STOCK_PROMPT = AgentSession.prototype.prompt;
+interface SessionMethods {
+  compact: (
+    this: AgentSession,
+    ...args: Parameters<AgentSession["compact"]>
+  ) => ReturnType<AgentSession["compact"]>;
+  prompt: (
+    this: AgentSession,
+    ...args: Parameters<AgentSession["prompt"]>
+  ) => ReturnType<AgentSession["prompt"]>;
+}
+
+const SESSION_METHODS: SessionMethods = AgentSession.prototype;
+const STOCK_COMPACT = SESSION_METHODS.compact;
+const STOCK_PROMPT = SESSION_METHODS.prompt;
 
 const HOST_REJECTION = /Cannot submit a prompt while compaction is in progress/;
 
@@ -63,19 +76,20 @@ const SIDECAR = {
 function textSummarizer(model: Model<Api>): TextSummarizer {
   return {
     scope: { provider: model.provider, model: model.id, baseUrl: model.baseUrl },
-    summarize: async () => ({
-      text: SUMMARY,
-      usage: {
-        input: 10,
-        output: 5,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 15,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "stop",
-      toolCallCount: 0,
-    }),
+    summarize: () =>
+      Promise.resolve({
+        text: SUMMARY,
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        toolCallCount: 0,
+      }),
   };
 }
 
@@ -96,7 +110,8 @@ async function startHost(file: string): Promise<Host> {
   return createHost({
     contextWindow: 100_000,
     extensions: [compactionWithSidecar(file)],
-    respond: async (index) => reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 }),
+    respond: (index) =>
+      Promise.resolve(reply(`R${index}`, { usageInput: index === 0 ? 60_000 : 20_000 })),
   });
 }
 
@@ -126,7 +141,9 @@ function compactionGate(): CompactionGate {
   });
   const gate: CompactionGate = {
     entered: false,
-    release: () => open(),
+    release: () => {
+      open();
+    },
     extension: (pi: ExtensionAPI) => {
       pi.on("session_before_compact", async () => {
         gate.entered = true;
@@ -146,7 +163,7 @@ async function sidecarOff(dir: string): Promise<string> {
 
 test("the stock host rejects a prompt issued during a manual compaction", async () => {
   assert.equal(liveSessionCompactDefers(), 0, "no bridge before any registration");
-  assert.equal(AgentSession.prototype.prompt, STOCK_PROMPT, "the host's own prompt");
+  assert.equal(SESSION_METHODS.prompt, STOCK_PROMPT, "the host's own prompt");
   const gate = compactionGate();
   const host = await createHost({ extensions: [gate.extension] });
   try {
@@ -172,7 +189,7 @@ test(
   "two registrations share one AgentSession.compact patch; the last release restores it",
   { timeout: 30_000 },
   async () => {
-    const original = AgentSession.prototype.compact;
+    const original = SESSION_METHODS.compact;
     assert.equal(original, STOCK_COMPACT);
     assert.equal(liveSessionCompactDefers(), 0, "no bridge before any registration");
     const dir = await mkdtemp(join(tmpdir(), "choco-pi-session-compact-bridge-"));
@@ -182,19 +199,19 @@ test(
     let second: Host | undefined;
     try {
       first = await startHost(file);
-      const patched = AgentSession.prototype.compact;
-      const patchedPrompt = AgentSession.prototype.prompt;
+      const patched = SESSION_METHODS.compact;
+      const patchedPrompt = SESSION_METHODS.prompt;
       assert.notEqual(patched, original, "the first registration installed the patch");
       assert.notEqual(patchedPrompt, STOCK_PROMPT, "and the prompt wrapper");
       assert.equal(liveSessionCompactDefers(), 1);
       second = await startHost(file);
       assert.equal(liveSessionCompactDefers(), 2, "both registrations are live");
-      assert.equal(AgentSession.prototype.compact, patched, "the second one did not stack");
-      assert.equal(AgentSession.prototype.prompt, patchedPrompt, "nor wrap prompt again");
+      assert.equal(SESSION_METHODS.compact, patched, "the second one did not stack");
+      assert.equal(SESSION_METHODS.prompt, patchedPrompt, "nor wrap prompt again");
       await shutDown(second);
       second = undefined;
       assert.equal(liveSessionCompactDefers(), 1, "only the departed registration left");
-      assert.equal(AgentSession.prototype.compact, patched, "exactly one patch remains");
+      assert.equal(SESSION_METHODS.compact, patched, "exactly one patch remains");
       const ownerKey = mainOwnerKey(first.manager.getSessionId());
       await first.session.prompt("GO");
       const hostEvents: string[] = [];
@@ -214,8 +231,8 @@ test(
       await shutDown(first);
       first = undefined;
       assert.equal(liveSessionCompactDefers(), 0);
-      assert.equal(AgentSession.prototype.compact, original, "the host method is restored");
-      assert.equal(AgentSession.prototype.prompt, STOCK_PROMPT, "and the host's prompt");
+      assert.equal(SESSION_METHODS.compact, original, "the host method is restored");
+      assert.equal(SESSION_METHODS.prompt, STOCK_PROMPT, "and the host's prompt");
       assert.equal(
         Object.getOwnPropertyDescriptor(AgentSession.prototype, "prompt")?.enumerable,
         false,
@@ -223,11 +240,11 @@ test(
       );
       first = await startHost(file);
       assert.equal(liveSessionCompactDefers(), 1);
-      assert.notEqual(AgentSession.prototype.compact, original);
+      assert.notEqual(SESSION_METHODS.compact, original);
       await shutDown(first);
       first = undefined;
-      assert.equal(AgentSession.prototype.compact, original, "restored again");
-      assert.equal(AgentSession.prototype.prompt, STOCK_PROMPT, "prompt restored again");
+      assert.equal(SESSION_METHODS.compact, original, "restored again");
+      assert.equal(SESSION_METHODS.prompt, STOCK_PROMPT, "prompt restored again");
     } finally {
       if (second !== undefined) await shutDown(second);
       if (first !== undefined) await shutDown(first);
@@ -256,7 +273,7 @@ test("a prompt issued during a manual compaction waits for it and is sent afterw
   let host: Host | undefined;
   try {
     host = await startGatedHost(dir, gate);
-    assert.notEqual(AgentSession.prototype.prompt, STOCK_PROMPT, "the wrapper is installed");
+    assert.notEqual(SESSION_METHODS.prompt, STOCK_PROMPT, "the wrapper is installed");
     await host.session.prompt("GO");
     const compacted = host.session.compact();
     await waitFor(() => gate.entered, "the host compaction started");
@@ -297,8 +314,9 @@ test("an extension command issued during a manual compaction runs at once", asyn
       (pi) => {
         pi.registerCommand("probe", {
           description: "records whether a compaction was running",
-          handler: async () => {
+          handler: () => {
             ran.push(holder.session?.isCompacting === true);
+            return Promise.resolve();
           },
         });
       },
@@ -342,8 +360,8 @@ test(
     let host: Host | undefined;
     try {
       host = await startHost(file);
-      const ours = AgentSession.prototype.compact;
-      const wrapped = AgentSession.prototype.prompt;
+      const ours = SESSION_METHODS.compact;
+      const wrapped = SESSION_METHODS.prompt;
       assert.notEqual(wrapped, STOCK_PROMPT, "the first install wrapped prompt");
       const later: typeof STOCK_COMPACT = async function laterCompact(this: AgentSession, ...args) {
         return ours.apply(this, args);
@@ -352,11 +370,11 @@ test(
       await shutDown(host);
       host = undefined;
       assert.equal(liveSessionCompactDefers(), 0, "no registration left");
-      assert.equal(AgentSession.prototype.compact, later, "the later patch is left in place");
-      assert.equal(AgentSession.prototype.prompt, wrapped, "the prompt wrapper stays");
+      assert.equal(SESSION_METHODS.compact, later, "the later patch is left in place");
+      assert.equal(SESSION_METHODS.prompt, wrapped, "the prompt wrapper stays");
       host = await startHost(file);
       assert.equal(liveSessionCompactDefers(), 1);
-      assert.equal(AgentSession.prototype.prompt, wrapped, "no second prompt wrapper");
+      assert.equal(SESSION_METHODS.prompt, wrapped, "no second prompt wrapper");
     } finally {
       if (host !== undefined) await shutDown(host);
       restoreHostMethods();
@@ -374,8 +392,8 @@ test(
     let host: Host | undefined;
     try {
       host = await startGatedHost(dir, gate);
-      const ours = AgentSession.prototype.compact;
-      const wrapped = AgentSession.prototype.prompt;
+      const ours = SESSION_METHODS.compact;
+      const wrapped = SESSION_METHODS.prompt;
       const later: typeof STOCK_PROMPT = async function laterPrompt(this: AgentSession, ...args) {
         return wrapped.apply(this, args);
       };
@@ -383,12 +401,12 @@ test(
       await shutDown(host);
       host = undefined;
       assert.equal(liveSessionCompactDefers(), 0, "no registration left");
-      assert.equal(AgentSession.prototype.prompt, later, "the later prompt patch is left");
-      assert.equal(AgentSession.prototype.compact, ours, "our compact stays with the slot");
+      assert.equal(SESSION_METHODS.prompt, later, "the later prompt patch is left");
+      assert.equal(SESSION_METHODS.compact, ours, "our compact stays with the slot");
       host = await startGatedHost(dir, gate);
       assert.equal(liveSessionCompactDefers(), 1, "the reinstall reused the slot");
-      assert.equal(AgentSession.prototype.compact, ours, "no second compact patch");
-      assert.equal(AgentSession.prototype.prompt, later, "no second prompt wrapper");
+      assert.equal(SESSION_METHODS.compact, ours, "no second compact patch");
+      assert.equal(SESSION_METHODS.prompt, later, "no second prompt wrapper");
       await host.session.prompt("GO");
       const compacted = host.session.compact();
       await waitFor(() => gate.entered, "the host compaction started");

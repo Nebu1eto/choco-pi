@@ -39,53 +39,67 @@ function isDotnetRuleId(value: string): boolean {
   return sawDigit;
 }
 
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function scanDigitsEnd(line: string, start: number): number {
+  let cursor = start;
+  while (cursor < line.length && isAsciiDigit(line.charCodeAt(cursor))) cursor += 1;
+  return cursor;
+}
+
+const DOTNET_SEVERITY_PREFIXES = [
+  ["error ", "error"],
+  ["warning ", "warning"],
+] as const;
+
+function readDotnetSeverity(
+  tailLower: string,
+): { label: "error" | "warning"; length: number } | undefined {
+  for (const [prefix, label] of DOTNET_SEVERITY_PREFIXES) {
+    if (tailLower.startsWith(prefix)) return { label, length: prefix.length };
+  }
+  return undefined;
+}
+
+function stripProjectSuffix(message: string): string {
+  if (!message.endsWith("]")) return message;
+  const projectSuffix = message.lastIndexOf(" [");
+  return projectSuffix >= 0 ? message.slice(0, projectSuffix).trimEnd() : message;
+}
+
 function parseDotnetDiagnosticLine(line: string): DotnetDiagnosticLine | null {
-  const lower = line.toLowerCase();
-  const fileEnd = lower.lastIndexOf(".cs(");
+  const fileEnd = line.toLowerCase().lastIndexOf(".cs(");
   if (fileEnd < 0) return null;
-
   const reportedFile = line.slice(0, fileEnd + 3).trim();
-  let cursor = fileEnd + 4;
-  const lineStart = cursor;
-  while (cursor < line.length && line.charCodeAt(cursor) >= 48 && line.charCodeAt(cursor) <= 57) {
-    cursor += 1;
-  }
-  if (cursor === lineStart || line[cursor] !== ",") return null;
-  const lineStr = line.slice(lineStart, cursor);
 
-  cursor += 1;
-  const colStart = cursor;
-  while (cursor < line.length && line.charCodeAt(cursor) >= 48 && line.charCodeAt(cursor) <= 57) {
-    cursor += 1;
-  }
-  if (cursor === colStart || line.slice(cursor, cursor + 3) !== "): ") return null;
-  const colStr = line.slice(colStart, cursor);
+  const lineStart = fileEnd + 4;
+  const lineEnd = scanDigitsEnd(line, lineStart);
+  if (lineEnd === lineStart || line[lineEnd] !== ",") return null;
 
-  cursor += 3;
-  const tailLower = line.slice(cursor).toLowerCase();
-  let severityLabel: "error" | "warning";
-  if (tailLower.startsWith("error ")) {
-    severityLabel = "error";
-    cursor += "error ".length;
-  } else if (tailLower.startsWith("warning ")) {
-    severityLabel = "warning";
-    cursor += "warning ".length;
-  } else {
-    return null;
-  }
+  const colStart = lineEnd + 1;
+  const colEnd = scanDigitsEnd(line, colStart);
+  if (colEnd === colStart || line.slice(colEnd, colEnd + 3) !== "): ") return null;
 
-  const colon = line.indexOf(":", cursor);
+  const severityStart = colEnd + 3;
+  const severity = readDotnetSeverity(line.slice(severityStart).toLowerCase());
+  if (!severity) return null;
+
+  const ruleStart = severityStart + severity.length;
+  const colon = line.indexOf(":", ruleStart);
   if (colon < 0) return null;
-  const rule = line.slice(cursor, colon).trim();
+  const rule = line.slice(ruleStart, colon).trim();
   if (!isDotnetRuleId(rule)) return null;
 
-  let message = line.slice(colon + 1).trim();
-  if (message.endsWith("]")) {
-    const projectSuffix = message.lastIndexOf(" [");
-    if (projectSuffix >= 0) message = message.slice(0, projectSuffix).trimEnd();
-  }
-
-  return { reportedFile, lineStr, colStr, severityLabel, rule, message };
+  return {
+    reportedFile,
+    lineStr: line.slice(lineStart, lineEnd),
+    colStr: line.slice(colStart, colEnd),
+    severityLabel: severity.label,
+    rule,
+    message: stripProjectSuffix(line.slice(colon + 1).trim()),
+  };
 }
 
 function parseDotnetBuildOutput(raw: string, filePath: string): Diagnostic[] {

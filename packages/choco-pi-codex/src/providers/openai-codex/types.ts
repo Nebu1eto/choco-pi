@@ -3,15 +3,20 @@ import {
   arr,
   bool,
   compile,
+  map,
+  nullable,
+  num,
   obj,
   oneOf,
+  opt,
   str,
+  union,
   unknown,
   type Schema,
   type Static,
 } from "@earendil-works/pi-schema";
+import { isJsonData } from "@choco-pi/shared/json";
 import { isJsonObject } from "@choco-pi/code-mode/runtime-values";
-import { isBoolean, isNumber, isString } from "@choco-pi/code-mode/value-guards";
 import type {
   ResponseCreateParamsStreaming,
   ResponseOutputItem,
@@ -38,26 +43,74 @@ const responsesBodyRequiredValidator = compile(
     { open: true },
   ),
 );
-const codexStreamEventValidator = compile({
-  anyOf: [
-    { type: "object" },
-    { type: "array" },
-    { type: "string" },
-    { type: "number" },
-    { type: "boolean" },
-    { type: "null" },
-  ],
-});
+const optionalText = opt(nullable(str()));
+const optionalCount = opt(nullable(num()));
+const optionalStatusCode = opt(nullable(union([num(), str()])));
 
-function isDeepProtocolValue<Value>(value: Value): boolean {
-  if (isString(value) || isNumber(value) || isBoolean(value) || value === null) return true;
-  if (Array.isArray(value)) return value.every((item) => isDeepProtocolValue(item));
-  if (isJsonObject(value)) return Object.values(value).every((item) => isDeepProtocolValue(item));
-  return false;
-}
+const responseUsageSchema = obj(
+  {
+    input_tokens: optionalCount,
+    output_tokens: optionalCount,
+    total_tokens: optionalCount,
+    input_tokens_details: opt(
+      nullable(
+        obj({ cached_tokens: optionalCount, cache_write_tokens: optionalCount }, { open: true }),
+      ),
+    ),
+    output_tokens_details: opt(nullable(obj({ reasoning_tokens: optionalCount }, { open: true }))),
+  },
+  { open: true },
+);
+
+const responseErrorSchema = obj(
+  {
+    code: optionalText,
+    type: optionalText,
+    message: optionalText,
+    status: optionalStatusCode,
+    status_code: optionalStatusCode,
+  },
+  { open: true },
+);
+
+const responseEnvelopeSchema = obj(
+  {
+    id: optionalText,
+    status: optionalText,
+    service_tier: optionalText,
+    usage: opt(nullable(responseUsageSchema)),
+    error: opt(nullable(responseErrorSchema)),
+  },
+  { open: true },
+);
+
+const streamItemSchema = obj(
+  {
+    id: optionalText,
+    type: optionalText,
+    result: optionalText,
+    output_format: optionalText,
+    revised_prompt: optionalText,
+    status: optionalText,
+  },
+  { open: true },
+);
+
+const codexStreamEventSchema = obj(
+  {
+    type: optionalText,
+    headers: opt(nullable(map(unknown()))),
+    response: opt(nullable(responseEnvelopeSchema)),
+    item: opt(nullable(streamItemSchema)),
+    code: optionalText,
+    message: optionalText,
+  },
+  { open: true },
+);
+const codexStreamEventValidator = compile(codexStreamEventSchema);
 
 export type ProtocolPrimitive = boolean | number | string | null;
-const protocolValueSchema: Schema<object | string | number | boolean | null> = {
+export const protocolValueSchema: Schema<object | string | number | boolean | null> = {
   anyOf: [
     { type: "object" },
     { type: "string" },
@@ -76,7 +129,7 @@ export interface ProtocolObject {
 export function isProtocolObject<Value>(value: Value): value is Value & ProtocolObject {
   return (
     isJsonObject(value) &&
-    Object.values(value).every((item) => item === undefined || isDeepProtocolValue(item))
+    Object.values(value).every((item) => item === undefined || isJsonData(item))
   );
 }
 
@@ -296,51 +349,12 @@ export interface CodexPrewarmResult {
   usage?: CodexPrewarmUsage | undefined;
 }
 
-export interface ResponseEnvelope {
-  id?: string | undefined;
-  status?: string | undefined;
-  usage?:
-    | {
-        input_tokens?: number | undefined;
-        output_tokens?: number | undefined;
-        total_tokens?: number | undefined;
-        input_tokens_details?:
-          | { cached_tokens?: number | undefined; cache_write_tokens?: number | undefined }
-          | undefined;
-        output_tokens_details?: { reasoning_tokens?: number | undefined } | undefined;
-      }
-    | undefined;
-  service_tier?: string | undefined;
-  error?:
-    | (ProtocolObject & {
-        code?: string | undefined;
-        type?: string | undefined;
-        message?: string | undefined;
-        status?: number | string | undefined;
-        status_code?: number | string | undefined;
-      })
-    | undefined;
-  [key: string]: ProtocolPropertyValue;
-}
+export type ResponseEnvelope = Static<typeof responseEnvelopeSchema> & ProtocolObject;
 
-export interface CodexStreamEvent {
-  type?: string | undefined;
-  headers?: ProtocolObject | undefined;
-  response?: ResponseEnvelope | undefined;
-  item?:
-    | (ProtocolObject & {
-        id?: string | undefined;
-        type?: string | undefined;
-        result?: string | null | undefined;
-        output_format?: string | undefined;
-        revised_prompt?: string | undefined;
-        status?: string | undefined;
-      })
-    | undefined;
-  code?: string | undefined;
-  message?: string | undefined;
-  [key: string]: ProtocolPropertyValue;
-}
+export type CodexStreamEvent = Omit<Static<typeof codexStreamEventSchema>, "response" | "item"> & {
+  response?: ResponseEnvelope | null | undefined;
+  item?: (Static<typeof streamItemSchema> & ProtocolObject) | null | undefined;
+} & ProtocolObject;
 
 export function isCodexStreamEvent<Value>(value: Value): value is Value & CodexStreamEvent {
   return codexStreamEventValidator.check(value);

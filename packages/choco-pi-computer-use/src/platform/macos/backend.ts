@@ -7,9 +7,15 @@ import {
   type EffectiveAppBlocklist,
 } from "../../app-policy.ts";
 import { getComputerUseConfig } from "../../config.ts";
-import { isJsonObject, isNumber, type JsonField, type JsonValue } from "../../json.ts";
+import { isJsonObject, jsonValueOf, isNumber, type JsonField, type JsonValue } from "../../json.ts";
 import { parseLookResponse, type LookResponse } from "../../outline.ts";
-import { toBoolean, toFiniteNumber, toOptionalString } from "../coerce.ts";
+import {
+  arrayOrKeyedField,
+  toBoolean,
+  toFiniteNumber,
+  toOptionalInteger,
+  toOptionalString,
+} from "../coerce.ts";
 import type {
   ComputerUsePlatformBackend,
   FramePoints,
@@ -31,6 +37,13 @@ import type {
   PlatformWaitForRequest,
   PlatformWaitForResponse,
 } from "../types.ts";
+import {
+  decodeFocusWindowResult,
+  decodeFrontmostResponse,
+  decodeHelperActResult,
+  decodeReadTextResponse,
+  decodeWaitForResponse,
+} from "../helper-contracts.ts";
 import { HelperCommandError, macosHelper } from "./helper.ts";
 
 export class HelperAppBlockedError extends AppBlockedError {
@@ -89,16 +102,6 @@ interface RestoreUserFocusArgs {
   foregroundGrant: true;
 }
 
-interface FrontmostResponse {
-  pid?: number;
-  appName?: string;
-  bundleId?: string;
-  windowTitle?: string;
-  windowId?: number;
-  windowRef?: string;
-  windowSource?: string;
-}
-
 function windowSourceOf(value: string | undefined): PlatformFrontmostResult["windowSource"] {
   return value === "focused" || value === "main" || value === "unknown" ? value : undefined;
 }
@@ -118,7 +121,7 @@ function isPlatformRootKind(value: JsonField): value is PlatformRootKind {
 }
 
 function parseApps(result: JsonValue): PlatformApp[] {
-  const array = Array.isArray(result) ? result : isJsonObject(result) ? result.apps : undefined;
+  const array = arrayOrKeyedField(result, "apps");
   if (!Array.isArray(array)) return [];
 
   return array
@@ -148,7 +151,7 @@ function parseFramePoints(raw: JsonField): FramePoints {
 }
 
 function parseRoots(result: JsonValue): PlatformRoot[] {
-  const array = Array.isArray(result) ? result : isJsonObject(result) ? result.roots : undefined;
+  const array = arrayOrKeyedField(result, "roots");
   if (!Array.isArray(array)) return [];
 
   return array.map((value): PlatformRoot => {
@@ -157,11 +160,8 @@ function parseRoots(result: JsonValue): PlatformRoot[] {
       kind: isPlatformRootKind(raw.kind) ? raw.kind : "window",
       rootRef: toOptionalString(raw.rootRef ?? raw.windowRef),
       windowRef: toOptionalString(raw.windowRef ?? raw.rootRef),
-      windowId:
-        isNumber(raw.windowId) && Number.isFinite(raw.windowId)
-          ? Math.trunc(raw.windowId)
-          : undefined,
-      pid: isNumber(raw.pid) && Number.isFinite(raw.pid) ? Math.trunc(raw.pid) : undefined,
+      windowId: toOptionalInteger(raw.windowId),
+      pid: toOptionalInteger(raw.pid),
       appName: toOptionalString(raw.appName),
       bundleId: toOptionalString(raw.bundleId),
       title: toOptionalString(raw.title) ?? "",
@@ -216,7 +216,7 @@ export const macosBackend: Pick<
   | "waitFor"
 > = {
   async listApps(signal?: AbortSignal): Promise<PlatformApp[]> {
-    return parseApps(await macosHelper.command("listApps", {}, { signal }));
+    return parseApps(jsonValueOf(await macosHelper.command("listApps", {}, { signal })));
   },
 
   async listRoots(query: PlatformRootQuery, signal?: AbortSignal): Promise<PlatformRoot[]> {
@@ -224,12 +224,16 @@ export const macosBackend: Pick<
     if (Number.isFinite(query.pid)) args.pid = Math.trunc(query.pid!);
     if (query.title?.trim()) args.title = query.title.trim();
     return parseRoots(
-      await macosHelper.command("listRoots", withAppBlocklist({ ...args }), { signal }),
+      jsonValueOf(
+        await macosHelper.command("listRoots", withAppBlocklist({ ...args }), { signal }),
+      ),
     );
   },
 
   async getFrontmost(signal?: AbortSignal): Promise<PlatformFrontmostResult> {
-    const result = await macosHelper.command<FrontmostResponse>("getFrontmost", {}, { signal });
+    const result = decodeFrontmostResponse(
+      await macosHelper.command("getFrontmost", {}, { signal }),
+    );
     const pid = Math.trunc(toFiniteNumber(result.pid, NaN));
     if (!Number.isFinite(pid) || pid <= 0) {
       throw new Error("No frontmost app was available for screenshot targeting.");
@@ -252,11 +256,9 @@ export const macosBackend: Pick<
     target: PlatformTarget,
     signal?: AbortSignal,
   ): Promise<PlatformFocusWindowResult> {
-    return await mapAppBlocked(() =>
-      macosHelper.command<PlatformFocusWindowResult>(
-        "focusWindow",
-        withAppBlocklist({ ...target }),
-        { signal },
+    return decodeFocusWindowResult(
+      await mapAppBlocked(() =>
+        macosHelper.command("focusWindow", withAppBlocklist({ ...target }), { signal }),
       ),
     );
   },
@@ -277,7 +279,7 @@ export const macosBackend: Pick<
     if (windowTitle) args.windowTitle = windowTitle;
     const expected = integerOf(request.expectedFrontmostPid);
     if (expected !== undefined) args.expectedFrontmostPid = expected;
-    const raw: JsonValue = await macosHelper.command("restoreUserFocus", args, { signal });
+    const raw = await macosHelper.command("restoreUserFocus", args, { signal });
     if (!isJsonObject(raw)) throw new Error("Helper restoreUserFocus returned an invalid result.");
     return {
       restored: toBoolean(raw.restored),
@@ -296,20 +298,22 @@ export const macosBackend: Pick<
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<LookResponse> {
     return parseLookResponse(
-      await mapAppBlocked(() =>
-        macosHelper.command(
-          "look",
-          withAppBlocklist({
-            baseLookId: request.baseLookId,
-            windowId: request.target.windowId,
-            windowRef: request.target.rootRef,
-            maxDimension: request.maxDimension,
-            readText: request.readText,
-            scopeRef: request.scopeRef,
-            includeImage: request.includeImage,
-            backgroundDelivery: request.backgroundDelivery,
-          }),
-          options,
+      jsonValueOf(
+        await mapAppBlocked(() =>
+          macosHelper.command(
+            "look",
+            withAppBlocklist({
+              baseLookId: request.baseLookId,
+              windowId: request.target.windowId,
+              windowRef: request.target.rootRef,
+              maxDimension: request.maxDimension,
+              readText: request.readText,
+              scopeRef: request.scopeRef,
+              includeImage: request.includeImage,
+              backgroundDelivery: request.backgroundDelivery,
+            }),
+            options,
+          ),
         ),
       ),
     );
@@ -319,8 +323,8 @@ export const macosBackend: Pick<
     request: PlatformActRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HelperActResult> {
-    return await mapAppBlocked(() =>
-      macosHelper.command<HelperActResult>(
+    const result = await mapAppBlocked(() =>
+      macosHelper.command(
         "act",
         withAppBlocklist({
           ...helperAction(request),
@@ -329,6 +333,7 @@ export const macosBackend: Pick<
         options,
       ),
     );
+    return decodeHelperActResult("act", result);
   },
 
   async actBatch(
@@ -336,8 +341,8 @@ export const macosBackend: Pick<
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<HelperActResult> {
     const cursorOverlay = getComputerUseConfig().cursor_overlay;
-    return await mapAppBlocked(() =>
-      macosHelper.command<HelperActResult>(
+    const result = await mapAppBlocked(() =>
+      macosHelper.command(
         "actBatch",
         withAppBlocklist({
           actions: requests.map((request) => ({ ...helperAction(request), cursorOverlay })),
@@ -345,31 +350,26 @@ export const macosBackend: Pick<
         options,
       ),
     );
+    return decodeHelperActResult("actBatch", result);
   },
 
   async readText(
     args: PlatformReadTextRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PlatformReadTextResponse> {
-    return await mapAppBlocked(() =>
-      macosHelper.command<PlatformReadTextResponse>(
-        "axReadText",
-        withAppBlocklist({ ...args }),
-        options,
-      ),
+    const result = await mapAppBlocked(() =>
+      macosHelper.command("axReadText", withAppBlocklist({ ...args }), options),
     );
+    return decodeReadTextResponse("axReadText", result);
   },
 
   async waitFor(
     args: PlatformWaitForRequest,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PlatformWaitForResponse> {
-    return await mapAppBlocked(() =>
-      macosHelper.command<PlatformWaitForResponse>(
-        "axWaitFor",
-        withAppBlocklist({ ...args }),
-        options,
-      ),
+    const result = await mapAppBlocked(() =>
+      macosHelper.command("axWaitFor", withAppBlocklist({ ...args }), options),
     );
+    return decodeWaitForResponse("axWaitFor", result);
   },
 };

@@ -31,8 +31,8 @@ const legacySearch: ExtensionFactory = (pi) => {
     label: "Legacy search",
     description: "Legacy search fixture",
     parameters: hostParams(obj({ query: opt(str()) }, { open: true })),
-    async execute() {
-      return { content: [{ type: "text", text: "legacy" }], details: {} };
+    execute() {
+      return Promise.resolve({ content: [{ type: "text", text: "legacy" }], details: {} });
     },
   });
 };

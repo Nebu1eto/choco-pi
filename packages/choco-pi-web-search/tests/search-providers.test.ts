@@ -1,15 +1,16 @@
-// @ts-nocheck
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { arr, map, str } from "@earendil-works/pi-schema";
+import { decodeJson, openObject } from "./test-support.ts";
 
 const exaUrl = new URL("../exa.ts", import.meta.url).href;
 const kagiUrl = new URL("../kagi.ts", import.meta.url).href;
 
-async function child(script, env = {}) {
+async function child(script: string, env: Readonly<Record<string, string>> = {}) {
   const root = await mkdtemp(join(tmpdir(), "choco-pi-search-providers-"));
   return spawnSync(process.execPath, ["--input-type=module"], {
     input: script,
@@ -55,9 +56,10 @@ test("Kagi search maps retained result fields and credentials", async () => {
   );
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr.trim(), "Bearer kagi-test-key");
-  assert.deepEqual(JSON.parse(result.stdout.trim()).results, [
-    { title: "Kagi source", url: "https://example.test/kagi", snippet: "Kagi excerpt" },
-  ]);
+  assert.deepEqual(
+    decodeJson(openObject({ results: arr(map(str())) }), result.stdout.trim()).results,
+    [{ title: "Kagi source", url: "https://example.test/kagi", snippet: "Kagi excerpt" }],
+  );
 });
 
 test("Kagi API errors redact command-sourced credentials", async () => {

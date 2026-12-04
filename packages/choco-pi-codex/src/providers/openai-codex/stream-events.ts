@@ -1,3 +1,4 @@
+import type { BoundaryValue } from "@choco-pi/code-mode/runtime-values";
 import { isString, isNumber, isBoolean } from "@choco-pi/code-mode/value-guards";
 import { isJsonObject, type JsonObject } from "@choco-pi/code-mode/runtime-values";
 import { processResponsesStream } from "../openai-responses/shared.ts";
@@ -17,7 +18,11 @@ import {
 } from "./constants.ts";
 import { isRetryableStreamStatus, isTerminalRateLimitError } from "./errors.ts";
 import { applyServiceTierPricing, resolveCodexServiceTier } from "./usage.ts";
-import type { CodexStreamEvent, OpenAICodexStreamOptions } from "./types.ts";
+import type { CodexStreamEvent, OpenAICodexStreamOptions, ResponseEnvelope } from "./types.ts";
+
+function nonEmptyText(value: string | undefined): string | undefined {
+  return value === "" ? undefined : value;
+}
 
 const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached";
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found";
@@ -83,16 +88,16 @@ export class CodexProtocolError extends Error {
   }
 }
 
-export function isRetryableCodexStreamError<T>(error: T): boolean {
+export function isRetryableCodexStreamError(error: BoundaryValue): boolean {
   if (error instanceof CodexApiError) return error.retryable;
   return !(error instanceof CodexProtocolError);
 }
 
-export function isCodexApiError<T>(error: T): boolean {
+export function isCodexApiError(error: BoundaryValue): boolean {
   return error instanceof CodexApiError;
 }
 
-export function codexStreamRetryDelay<T>(error: T): number | undefined {
+export function codexStreamRetryDelay(error: BoundaryValue): number | undefined {
   return error instanceof CodexApiError ? error.retryDelayMs : undefined;
 }
 
@@ -109,18 +114,18 @@ export function createCodexHttpError(
   return new CodexApiError(message, options);
 }
 
-export function isCodexOverloadError<T>(error: T): boolean {
+export function isCodexOverloadError(error: BoundaryValue): boolean {
   return (
     error instanceof CodexApiError && !!error.code && OVERLOAD_CODEX_ERROR_CODES.has(error.code)
   );
 }
 
-export function isCodexRateLimitError<T>(error: T): boolean {
+export function isCodexRateLimitError(error: BoundaryValue): boolean {
   return error instanceof CodexApiError && error.code === "rate_limit_exceeded";
 }
 
-export function codexOverloadRetryDelay<T>(
-  error: T,
+export function codexOverloadRetryDelay(
+  error: BoundaryValue,
   retryCount: number,
   waitedMs: number,
 ): number | undefined {
@@ -133,8 +138,8 @@ export function codexOverloadRetryDelay<T>(
   return Math.min(DEFAULT_MAX_RETRY_DELAY_MS, remainingMs, requestedDelayMs);
 }
 
-export function codexRateLimitRetryDelay<T>(
-  error: T,
+export function codexRateLimitRetryDelay(
+  error: BoundaryValue,
   fallbackDelayMs: number,
   waitedMs: number,
 ): number | undefined {
@@ -152,7 +157,7 @@ export function assertSuccessfulCodexOutput(
   }
   if (output.stopReason === "aborted" || output.stopReason === "error") {
     throw new CodexProtocolError(
-      output.errorMessage || "Responses stream ended without a successful result",
+      nonEmptyText(output.errorMessage) ?? "Responses stream ended without a successful result",
     );
   }
 }
@@ -175,15 +180,15 @@ function isRecord<T>(value: T): value is Extract<T, object> & EventRecord {
 }
 
 function recordStatus(record: EventRecord | undefined): number | undefined {
-  const status = record?.["status"] ?? record?.["status_code"] ?? record?.["statusCode"];
+  const status = record?.status ?? record?.status_code ?? record?.statusCode;
   const parsed = isString(status) && /^\d+$/.test(status) ? Number(status) : status;
   return isNumber(parsed) && Number.isInteger(parsed) ? parsed : undefined;
 }
 
 function eventStatus(event: CodexStreamEvent): number | undefined {
-  const eventError = isRecord(event["error"]) ? event["error"] : undefined;
+  const eventError = isRecord(event.error) ? event.error : undefined;
   const response = isRecord(event.response) ? event.response : undefined;
-  const responseError = isRecord(response?.["error"]) ? response["error"] : undefined;
+  const responseError = isRecord(response?.error) ? response.error : undefined;
   return (
     recordStatus(event) ??
     recordStatus(eventError) ??
@@ -229,89 +234,105 @@ interface CodexEventError {
   message?: string | undefined;
 }
 
+function errorRecordCode(record: EventRecord | undefined): string | undefined {
+  if (isString(record?.code)) return record.code;
+  return isString(record?.type) ? record.type : undefined;
+}
+
+function errorRecordMessage(record: EventRecord | undefined): string | undefined {
+  return isString(record?.message) ? record.message : undefined;
+}
+
 function extractCodexEventError(event: CodexStreamEvent): CodexEventError {
-  const nested = isRecord(event["error"]) ? event["error"] : undefined;
-  const code =
-    event.code ??
-    (isString(nested?.["code"])
-      ? nested["code"]
-      : isString(nested?.["type"])
-        ? nested["type"]
-        : undefined);
-  const message = event.message ?? (isString(nested?.["message"]) ? nested["message"] : undefined);
-  return { code, message };
+  const nested = isRecord(event.error) ? event.error : undefined;
+  return {
+    code: event.code ?? errorRecordCode(nested),
+    message: event.message ?? errorRecordMessage(nested),
+  };
+}
+
+function extractCodexResponseFailure(event: CodexStreamEvent): CodexEventError {
+  const error = isRecord(event.response?.error) ? event.response.error : undefined;
+  return { code: errorRecordCode(error), message: errorRecordMessage(error) };
+}
+
+function createCodexEventApiError(
+  text: string,
+  failure: CodexEventError,
+  event: CodexStreamEvent,
+): CodexApiError {
+  const { code, message } = failure;
+  const status = eventStatus(event);
+  const retryDelayMs = codexApiRetryDelayMs(code, message);
+  const options: CodexApiErrorOptions = {
+    code,
+    payload: event,
+    retryable: isRetryableCodexApiFailure(code, message, status, true),
+  };
+  if (retryDelayMs !== undefined) options.retryDelayMs = retryDelayMs;
+  if (status !== undefined) options.status = status;
+  return new CodexApiError(text, options);
+}
+
+function codexErrorEventError(event: CodexStreamEvent): CodexApiError {
+  const failure = extractCodexEventError(event);
+  const detail =
+    nonEmptyText(failure.message) ?? nonEmptyText(failure.code) ?? JSON.stringify(event);
+  return createCodexEventApiError(`Codex error: ${detail}`, failure, event);
+}
+
+function codexResponseFailureError(event: CodexStreamEvent): CodexApiError {
+  const failure = extractCodexResponseFailure(event);
+  const text = nonEmptyText(failure.message) ?? "Codex response failed";
+  return createCodexEventApiError(text, failure, event);
+}
+
+const TERMINAL_RESPONSE_EVENT_TYPES = new Set([
+  "response.done",
+  "response.completed",
+  "response.incomplete",
+]);
+
+function withNormalizedStatus(response: ResponseEnvelope): ResponseEnvelope {
+  const normalized = { ...response };
+  delete normalized.status;
+  const status = normalizeCodexStatus(response.status ?? undefined);
+  if (status !== undefined) normalized.status = status;
+  return normalized;
+}
+
+function completedResponseEvent(
+  event: CodexStreamEvent,
+  output: AssistantMessage | undefined,
+): CodexStreamEvent {
+  const response = event.response;
+  if (output && isBoolean(response?.end_turn)) {
+    output.endTurn = response.end_turn;
+  }
+  return {
+    ...event,
+    type: "response.completed",
+    response: response ? withNormalizedStatus(response) : response,
+  };
 }
 
 export async function* mapCodexEvents(
   events: AsyncIterable<CodexStreamEvent>,
   output?: AssistantMessage,
 ): AsyncIterable<CodexStreamEvent> {
-  let sawTerminalResponse = false;
   for await (const event of events) {
     const type = event.type;
     if (!type) continue;
-
-    if (type === "error") {
-      const { code, message } = extractCodexEventError(event);
-      const status = eventStatus(event);
-      const retryDelayMs = codexApiRetryDelayMs(code, message);
-      const options: CodexApiErrorOptions = {
-        code,
-        payload: event,
-        retryable: isRetryableCodexApiFailure(code, message, status, true),
-      };
-      if (retryDelayMs !== undefined) options.retryDelayMs = retryDelayMs;
-      if (status !== undefined) options.status = status;
-      throw new CodexApiError(`Codex error: ${message || code || JSON.stringify(event)}`, options);
-    }
-
-    if (type === "response.failed") {
-      const error = isRecord(event.response?.error) ? event.response.error : undefined;
-      const code = isString(error?.["code"])
-        ? error["code"]
-        : isString(error?.["type"])
-          ? error["type"]
-          : undefined;
-      const message = isString(error?.["message"]) ? error["message"] : undefined;
-      const status = eventStatus(event);
-      const retryDelayMs = codexApiRetryDelayMs(code, message);
-      const options: CodexApiErrorOptions = {
-        code,
-        payload: event,
-        retryable: isRetryableCodexApiFailure(code, message, status, true),
-      };
-      if (retryDelayMs !== undefined) options.retryDelayMs = retryDelayMs;
-      if (status !== undefined) options.status = status;
-      throw new CodexApiError(message || "Codex response failed", options);
-    }
-
-    if (
-      type === "response.done" ||
-      type === "response.completed" ||
-      type === "response.incomplete"
-    ) {
-      sawTerminalResponse = true;
-      const response = event.response;
-      if (output && isBoolean(response?.["end_turn"])) {
-        output.endTurn = response["end_turn"];
-      }
-      const completed = {
-        ...event,
-        type: "response.completed",
-        response: response
-          ? { ...response, status: normalizeCodexStatus(response.status) }
-          : response,
-      };
-      yield completed;
+    if (type === "error") throw codexErrorEventError(event);
+    if (type === "response.failed") throw codexResponseFailureError(event);
+    if (TERMINAL_RESPONSE_EVENT_TYPES.has(type)) {
+      yield completedResponseEvent(event, output);
       return;
     }
-
     yield event;
   }
 
-  if (!sawTerminalResponse) {
-    throw new Error("Stream closed before response.completed");
-  }
+  throw new Error("Stream closed before response.completed");
 }
 
 function normalizeCodexStatus(status: string | undefined): string | undefined {
@@ -326,8 +347,9 @@ function responseStreamOptions<TApi extends Api>(
   const streamOptions: Parameters<typeof processResponsesStream>[4] = {
     serviceTier: options?.serviceTier,
     resolveServiceTier: resolveCodexServiceTier,
-    applyServiceTierPricing: (usage, serviceTier) =>
-      applyServiceTierPricing(usage, serviceTier, model),
+    applyServiceTierPricing: (usage, serviceTier) => {
+      applyServiceTierPricing(usage, serviceTier, model);
+    },
   };
   if (options?.grammarToolInputProperties) {
     streamOptions.grammarToolInputProperties = options.grammarToolInputProperties;
@@ -368,8 +390,7 @@ export async function processMappedCodexResponsesStream<TApi extends Api>(
 ): Promise<void> {
   const events = observeProviderEvents(sourceEvents, model, options);
   await processResponsesStream(
-    // SAFETY: mapCodexEvents validates the discriminator and normalizes Codex terminal events to
-    events as AsyncIterable<never>,
+    events,
     output,
     stream,
     model,

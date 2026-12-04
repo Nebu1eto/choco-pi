@@ -57,30 +57,30 @@ function isFastModeSource<Value>(value: Value): value is Value & FastModeState["
 function isFastModeBridge<Value>(value: Value): value is Value & FastModeBridge {
   return (
     isJsonObject(value) &&
-    value["version"] === 1 &&
-    isFunction(value["get"]) &&
-    isFunction(value["register"]) &&
-    isFunction(value["createExtension"])
+    value.version === 1 &&
+    isFunction(value.get) &&
+    isFunction(value.register) &&
+    isFunction(value.createExtension)
   );
 }
 
 function isFastModeState<Value>(value: Value): value is Value & FastModeState {
   return (
     isJsonObject(value) &&
-    isString(value["sessionId"]) &&
-    isBoolean(value["requested"]) &&
-    isFastModeSource(value["source"]) &&
-    isRevision(value["revision"])
+    isString(value.sessionId) &&
+    isBoolean(value.requested) &&
+    isFastModeSource(value.source) &&
+    isRevision(value.revision)
   );
 }
 
 function isFastModeDecision<Value>(value: Value): value is Value & CodexFastModeDecision {
   if (!isFastModeState(value) || !isJsonObject(value)) return false;
-  const serviceTier = value["serviceTier"];
-  const reason = value["reason"];
+  const serviceTier = value.serviceTier;
+  const reason = value.reason;
   return (
-    isBoolean(value["supported"]) &&
-    isBoolean(value["active"]) &&
+    isBoolean(value.supported) &&
+    isBoolean(value.active) &&
     (serviceTier === undefined || serviceTier === "priority" || serviceTier === "standard") &&
     (reason === undefined || isString(reason))
   );
@@ -89,9 +89,9 @@ function isFastModeDecision<Value>(value: Value): value is Value & CodexFastMode
 function isFastModeController<Value>(value: Value): value is Value & FastModeController {
   return (
     isJsonObject(value) &&
-    isFunction(value["getState"]) &&
-    isFunction(value["decide"]) &&
-    isFunction(value["set"])
+    isFunction(value.getState) &&
+    isFunction(value.decide) &&
+    isFunction(value.set)
   );
 }
 
@@ -159,9 +159,17 @@ export function snapshotCodexFastModeDecision(
     revision: 0,
     supported,
     active: supported && legacyFast,
-    serviceTier: supported ? (legacyFast ? "priority" : "standard") : undefined,
+    serviceTier: fallbackServiceTier(supported, legacyFast),
   });
   return neutralize ? openAISignInFastModeDecision(fallback) : fallback;
+}
+
+function fallbackServiceTier(
+  supported: boolean,
+  legacyFast: boolean,
+): CodexFastModeDecision["serviceTier"] {
+  if (!supported) return undefined;
+  return legacyFast ? "priority" : "standard";
 }
 
 export function isCurrentCodexFastModeDecision(decision: CodexFastModeDecision): boolean {

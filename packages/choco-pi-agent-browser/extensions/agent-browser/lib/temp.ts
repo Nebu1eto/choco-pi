@@ -1,3 +1,4 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import {
@@ -13,8 +14,16 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { hasRuntimeType, isRecord, parsePositiveInteger, type RuntimeValue } from "./parsing.ts";
+import {
+  hasRuntimeType,
+  isAbsentOr,
+  isRecord,
+  parsePositiveInteger,
+  type RuntimeRecord,
+  type RuntimeValue,
+} from "./parsing.ts";
 import { processStartIdentitiesMatch, readProcessStartIdentity } from "./process-identity.ts";
+import { errorCode } from "@choco-pi/shared/value-guards";
 
 const TEMP_ROOT_PREFIX = "pi-agent-browser-";
 const TEMP_ROOT_MARKER_FILE_NAME = ".pi-agent-browser-owner.json";
@@ -87,45 +96,40 @@ function isProtectedTempChildName<Value>(value: Value): value is Value & string 
   return basename(value) === value;
 }
 
+function isPositiveSafeInteger(value: RuntimeValue): boolean {
+  return hasRuntimeType(value, "number") && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegativeSafeInteger(value: RuntimeValue): boolean {
+  return hasRuntimeType(value, "number") && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNonBlankString(value: RuntimeValue): boolean {
+  return hasRuntimeType(value, "string") && value.trim() !== "";
+}
+
+function isProtectedTempChildNameList(value: RuntimeValue): boolean {
+  return Array.isArray(value) && value.every(isProtectedTempChildName);
+}
+
+function isSupportedTempRootMarker(record: RuntimeRecord<RuntimeValue>): boolean {
+  if (record.kind !== TEMP_ROOT_MARKER_KIND) return false;
+  return (
+    record.version === TEMP_ROOT_LEGACY_MARKER_VERSION ||
+    record.version === TEMP_ROOT_MARKER_VERSION
+  );
+}
+
 function isTempRootOwnershipRecord<Value>(value: Value): value is Value & TempRootOwnershipRecord {
-  if (!isRecord(value)) return false;
-  if (
-    value.kind !== TEMP_ROOT_MARKER_KIND ||
-    (value.version !== TEMP_ROOT_LEGACY_MARKER_VERSION &&
-      value.version !== TEMP_ROOT_MARKER_VERSION)
-  )
-    return false;
-  if (!isPositiveFiniteNumber(value.createdAtMs)) return false;
-  if (value.leaseUpdatedAtMs !== undefined && !isPositiveFiniteNumber(value.leaseUpdatedAtMs))
-    return false;
-  if (value.ownerPid !== undefined) {
-    if (
-      !hasRuntimeType(value.ownerPid, "number") ||
-      !Number.isSafeInteger(value.ownerPid) ||
-      value.ownerPid <= 0
-    )
-      return false;
-  }
-  if (value.ownerProcessStartIdentity !== undefined) {
-    if (
-      !hasRuntimeType(value.ownerProcessStartIdentity, "string") ||
-      value.ownerProcessStartIdentity.trim() === ""
-    )
-      return false;
-  }
-  if (value.ownerUid !== undefined) {
-    if (
-      !hasRuntimeType(value.ownerUid, "number") ||
-      !Number.isSafeInteger(value.ownerUid) ||
-      value.ownerUid < 0
-    )
-      return false;
-  }
-  if (value.protectedChildNames !== undefined) {
-    if (!Array.isArray(value.protectedChildNames)) return false;
-    if (!value.protectedChildNames.every(isProtectedTempChildName)) return false;
-  }
-  return true;
+  if (!isRecord(value) || !isSupportedTempRootMarker(value)) return false;
+  return (
+    isPositiveFiniteNumber(value.createdAtMs) &&
+    isAbsentOr(value.leaseUpdatedAtMs, isPositiveFiniteNumber) &&
+    isAbsentOr(value.ownerPid, isPositiveSafeInteger) &&
+    isAbsentOr(value.ownerProcessStartIdentity, isNonBlankString) &&
+    isAbsentOr(value.ownerUid, isNonNegativeSafeInteger) &&
+    isAbsentOr(value.protectedChildNames, isProtectedTempChildNameList)
+  );
 }
 
 function getTempArtifactByteLength(content: string | Uint8Array): number {
@@ -168,7 +172,7 @@ async function readTempRootOwnershipMarker(
 ): Promise<TempRootOwnershipRecord | undefined> {
   try {
     const markerText = await readFile(join(tempRoot, TEMP_ROOT_MARKER_FILE_NAME), "utf8");
-    const parsed: RuntimeValue = JSON.parse(markerText);
+    const parsed: RuntimeValue = parseJsonValue(markerText);
     return isTempRootOwnershipRecord(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -273,7 +277,7 @@ async function removeTempRootChildrenExcept(
 }
 
 async function getProcessStartIdentity(pid: number | undefined): Promise<string | undefined> {
-  return pid === undefined ? undefined : await readProcessStartIdentity(pid);
+  return pid === undefined ? undefined : readProcessStartIdentity(pid);
 }
 
 export async function writeSecureTempRootOwnershipMarker(
@@ -292,7 +296,7 @@ export async function writeSecureTempRootOwnershipMarker(
     ownerUid: getCurrentProcessUid(),
     version: TEMP_ROOT_MARKER_VERSION,
   };
-  return await writeTempRootOwnershipMarkerRecord(tempRoot, markerRecord, { flag: "wx" });
+  return writeTempRootOwnershipMarkerRecord(tempRoot, markerRecord, { flag: "wx" });
 }
 
 async function refreshSecureTempRootLease(tempRoot: string): Promise<void> {
@@ -336,11 +340,10 @@ async function getMarkerOwnerLiveness(
   if (pid === undefined) return "unknown";
   try {
     process.kill(pid, 0);
-  } catch (error) {
-    // SAFETY: process.kill reports OS process lookup failures as Node ErrnoException values.
-    const errorWithCode = error as NodeJS.ErrnoException;
-    if (errorWithCode.code === "ESRCH") return "dead";
-    if (errorWithCode.code !== "EPERM") return "unknown";
+  } catch (error: unknown) {
+    const code = errorCode(error);
+    if (code === "ESRCH") return "dead";
+    if (code !== "EPERM") return "unknown";
   }
 
   const currentProcessStartIdentity = await getProcessStartIdentity(pid);
@@ -354,7 +357,8 @@ async function getMarkerOwnerLiveness(
     ownershipMarker.ownerProcessStartIdentity,
     currentProcessStartIdentity,
   );
-  return identitiesMatch === undefined ? "unknown" : identitiesMatch ? "alive" : "dead";
+  if (identitiesMatch === undefined) return "unknown";
+  return identitiesMatch ? "alive" : "dead";
 }
 
 async function pruneStaleTempRoots(currentTempRoot: string | undefined): Promise<void> {
@@ -536,17 +540,15 @@ async function prunePersistentSessionArtifactsToBudget(
 }
 
 async function getSessionTempRoot(): Promise<string> {
-  if (!sessionTempRootPromise) {
-    sessionTempRootPromise = (async () => {
-      await pruneStaleTempRoots(undefined);
-      const tempRoot = await mkdtemp(join(tmpdir(), TEMP_ROOT_PREFIX));
-      await chmod(tempRoot, 0o700).catch(() => undefined);
-      await writeSecureTempRootOwnershipMarker(tempRoot);
-      ownedTempRoots.add(tempRoot);
-      registerExitCleanup();
-      return tempRoot;
-    })();
-  }
+  sessionTempRootPromise ??= (async () => {
+    await pruneStaleTempRoots(undefined);
+    const tempRoot = await mkdtemp(join(tmpdir(), TEMP_ROOT_PREFIX));
+    await chmod(tempRoot, 0o700).catch(() => undefined);
+    await writeSecureTempRootOwnershipMarker(tempRoot);
+    ownedTempRoots.add(tempRoot);
+    registerExitCleanup();
+    return tempRoot;
+  })();
 
   const tempRoot = await sessionTempRootPromise;
   await refreshSecureTempRootLease(tempRoot).catch(() => undefined);
@@ -636,7 +638,7 @@ export async function writePersistentSessionArtifactFile(options: {
   suffix: string;
 }): Promise<PersistentSessionArtifactWriteResult> {
   const { content, prefix, store, suffix } = options;
-  return await enqueueTempMutation(async () => {
+  return enqueueTempMutation(async () => {
     const artifactDir = await ensurePersistentSessionArtifactDir(store);
     const evictedArtifacts = await prunePersistentSessionArtifactsToBudget(
       artifactDir,

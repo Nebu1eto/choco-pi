@@ -1,3 +1,4 @@
+import { parseJsonValue } from "@choco-pi/shared/json";
 import { createReadStream } from "node:fs";
 import path from "node:path";
 import type {
@@ -111,18 +112,22 @@ type StructuralCustomRecord = {
   data: StructuralObject;
 };
 
+function isStructuralObject(value: RuntimeValue): value is StructuralObject {
+  return value !== null && Object(value) === value && !Array.isArray(value);
+}
+
 function isObject(value: StructuralValue): value is StructuralObject {
   return value !== null && Object(value) === value && !Array.isArray(value);
 }
 
 export function safeId(value: StructuralValue | undefined): string | undefined {
-  if (value === undefined || String(value) !== value || !SAFE_ID.test(value)) return undefined;
+  if (value === undefined || !isString(value) || !SAFE_ID.test(value)) return undefined;
   if (/(?:credential|secret|password|token|api[-_]?key)/iu.test(value)) return undefined;
   return value;
 }
 
 function safeRevision(value: StructuralValue | undefined): string | undefined {
-  if (value === undefined || String(value) !== value) return undefined;
+  if (value === undefined || !isString(value)) return undefined;
   if (/^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/iu.test(value)) return value;
   if (
     /^refs\/(?:heads|tags|remotes)\/[A-Za-z0-9][A-Za-z0-9._/-]*$/u.test(value) &&
@@ -136,7 +141,7 @@ function safeRevision(value: StructuralValue | undefined): string | undefined {
 }
 
 function safeTimestamp(value: StructuralValue | undefined): string | undefined {
-  if (value === undefined || String(value) !== value) return undefined;
+  if (value === undefined || !isString(value)) return undefined;
   const milliseconds = Date.parse(value);
   return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : undefined;
 }
@@ -226,21 +231,18 @@ export function workflowMatch(
 }
 
 export function selectedInput(event: ToolCallEvent, key: string): StructuralValue | undefined {
-  // SAFETY: Custom tool inputs are host-validated JSON-shaped records; only the named field is copied.
-  const input = event.input as StructuralObject;
+  const input: RuntimeValue = event.input;
+  if (!isStructuralObject(input)) return undefined;
   const value = input[key];
   if (value === undefined) return undefined;
-  // SAFETY: The host schema validation establishes that tool input fields are JSON-shaped values.
-  return structuredClone(value) as StructuralValue;
+  return structuredClone(value);
 }
 
 function customRecord(entry: SessionEntry): StructuralCustomRecord | undefined {
   if (entry.type !== "custom") return undefined;
   const candidate = entry.data;
-  if (candidate === null || Object(candidate) !== candidate || Array.isArray(candidate))
-    return undefined;
-  // SAFETY: The custom data was checked as a non-null, non-array object and is read structurally only.
-  return { customType: entry.customType, data: candidate as StructuralObject };
+  if (!isStructuralObject(candidate)) return undefined;
+  return { customType: entry.customType, data: candidate };
 }
 
 export function resourceClassification(event: ToolCallEvent): PendingResource | undefined {
@@ -260,12 +262,12 @@ export function resourceClassification(event: ToolCallEvent): PendingResource | 
   const toolName = event.toolName;
   const toolCallId = safeId(event.toolCallId);
   if (!toolCallId) return undefined;
-  const explicitRole = controlledRole(input["role"]);
-  const explicitPurpose = controlledPurpose(input["purpose"]);
+  const explicitRole = controlledRole(input.role);
+  const explicitPurpose = controlledPurpose(input.purpose);
   let role: LineageRole = explicitRole ?? "independent";
   let purpose: LineagePurpose = explicitPurpose ?? "coordination";
   if (toolName === "Agent") {
-    if (input["subagent_type"] === "reviewer") {
+    if (input.subagent_type === "reviewer") {
       role = "review";
       purpose = "review";
     } else {
@@ -277,9 +279,9 @@ export function resourceClassification(event: ToolCallEvent): PendingResource | 
     toolCallId,
     role,
     purpose,
-    auditWorker: input["auditWorker"] === true || input["audit_worker"] === true,
+    auditWorker: input.auditWorker === true || input.audit_worker === true,
   };
-  const reviewRevision = safeRevision(input["reviewRevision"] ?? input["review_revision"]);
+  const reviewRevision = safeRevision(input.reviewRevision ?? input.review_revision);
   if (reviewRevision) resource.reviewRevision = reviewRevision;
   return resource;
 }
@@ -306,39 +308,48 @@ function emptyFindings(): FindingCounts {
   return { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
 }
 
+const SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
+
+function opensTaskWindow(record: StructuralCustomRecord, taskId: string): boolean {
+  const { customType, data } = record;
+  if (data.taskId !== taskId || data.event !== "start") return false;
+  return customType === TASK_BOUNDARY_CUSTOM_TYPE || customType === TASK_PARTICIPANT_CUSTOM_TYPE;
+}
+
+function taskWindowStart(entries: readonly SessionEntry[], taskId: string): number {
+  let taskWindow = -1;
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const record = entry ? customRecord(entry) : undefined;
+    if (record && opensTaskWindow(record, taskId)) taskWindow = index;
+  }
+  return taskWindow;
+}
+
+function findingSeverity(
+  record: StructuralCustomRecord,
+  taskId: string,
+): keyof FindingCounts | undefined {
+  if (!REVIEW_FINDING_CUSTOM_TYPES.has(record.customType)) return undefined;
+  const { data } = record;
+  if (data.schemaVersion !== 1 || data.taskId !== taskId) return undefined;
+  return SEVERITIES.find((severity) => severity === data.severity);
+}
+
 export function addFindingMarkers(
   entries: readonly SessionEntry[],
   active: ActiveTask,
 ): FindingCounts {
   const findings = emptyFindings();
-  let taskWindow = -1;
-  for (let index = 0; index < entries.length; index += 1) {
+  for (
+    let index = taskWindowStart(entries, active.taskId) + 1;
+    index < entries.length;
+    index += 1
+  ) {
     const entry = entries[index];
-    if (!entry) continue;
-    const record = customRecord(entry);
-    if (!record) continue;
-    const { data } = record;
-    if (
-      data["taskId"] === active.taskId &&
-      ((record.customType === TASK_BOUNDARY_CUSTOM_TYPE && data["event"] === "start") ||
-        (record.customType === TASK_PARTICIPANT_CUSTOM_TYPE && data["event"] === "start"))
-    ) {
-      taskWindow = index;
-    }
-  }
-  for (let index = taskWindow + 1; index < entries.length; index += 1) {
-    const entry = entries[index];
-    if (!entry) continue;
-    const record = customRecord(entry);
-    if (!record || !REVIEW_FINDING_CUSTOM_TYPES.has(record.customType)) continue;
-    const { data } = record;
-    if (data["schemaVersion"] !== 1 || data["taskId"] !== active.taskId) continue;
-    const severity = data["severity"];
-    if (severity === "critical") findings.critical += 1;
-    else if (severity === "high") findings.high += 1;
-    else if (severity === "medium") findings.medium += 1;
-    else if (severity === "low") findings.low += 1;
-    else if (severity === "info") findings.info += 1;
+    const record = entry ? customRecord(entry) : undefined;
+    const severity = record ? findingSeverity(record, active.taskId) : undefined;
+    if (severity) findings[severity] += 1;
   }
   return findings;
 }
@@ -356,16 +367,10 @@ export function stopOutcome(event: AgentEndEvent): TerminalOutcome {
 }
 
 export function resultSessionId(event: ToolResultEvent): string | undefined {
-  const candidate = event.details;
-  if (candidate === null || Object(candidate) !== candidate || Array.isArray(candidate))
-    return undefined;
-  // SAFETY: The host result detail was checked as a non-null, non-array object before this read.
-  const details = candidate as StructuralObject;
+  const details = event.details;
+  if (!isStructuralObject(details)) return undefined;
   return safeId(
-    details["sessionId"] ??
-      details["session_id"] ??
-      details["childSessionId"] ??
-      details["agentId"],
+    details.sessionId ?? details.session_id ?? details.childSessionId ?? details.agentId,
   );
 }
 
@@ -375,226 +380,330 @@ export function sessionNameAgentId(sessionName: string | undefined): string | un
   return separator < 0 ? undefined : safeId(sessionName.slice(separator + 1));
 }
 
+type BranchRecordKind =
+  | "archive"
+  | "terminal"
+  | "workflow"
+  | "root-start"
+  | "participant-start"
+  | "retry";
+
+type BranchScan = {
+  sessionId: string;
+  archived: Set<string>;
+  terminal: Set<string>;
+  latest: ActiveTask | undefined;
+};
+
+const BRANCH_RECORD_KINDS: ReadonlyMap<string, ReadonlyMap<string, BranchRecordKind>> = new Map([
+  [
+    TASK_BOUNDARY_CUSTOM_TYPE,
+    new Map<string, BranchRecordKind>([
+      ["archive", "archive"],
+      ["start", "root-start"],
+    ]),
+  ],
+  [TASK_OUTCOME_CUSTOM_TYPE, new Map<string, BranchRecordKind>([["terminal", "terminal"]])],
+  [
+    TASK_PARTICIPANT_CUSTOM_TYPE,
+    new Map<string, BranchRecordKind>([
+      ["start", "participant-start"],
+      ["retry", "retry"],
+    ]),
+  ],
+]);
+
+function branchRecordKind(record: StructuralCustomRecord): BranchRecordKind | undefined {
+  if (record.customType === TASK_WORKFLOW_CUSTOM_TYPE) return "workflow";
+  const event = record.data.event;
+  if (!isString(event)) return undefined;
+  return BRANCH_RECORD_KINDS.get(record.customType)?.get(event);
+}
+
+function recordedWorkflowKind(data: StructuralObject): WorkflowKind | undefined {
+  return workflowSkillName(isString(data.workflowKind) ? data.workflowKind : undefined);
+}
+
+function applyWorkflowRecord(scan: BranchScan, taskId: string, data: StructuralObject): void {
+  const kind = recordedWorkflowKind(data);
+  const { latest } = scan;
+  if (latest?.taskId !== taskId || !kind) return;
+  latest.workflowKind = kind;
+  const changes = Number(data.workflowKindChanges);
+  if (Number.isSafeInteger(changes) && changes > 0) latest.workflowKindChanges = changes;
+}
+
+function rootStartTask(
+  taskId: string,
+  data: StructuralObject,
+  sessionId: string,
+): ActiveTask | undefined {
+  const rootSessionId = safeId(data.rootSessionId);
+  const startedAtValue = data.startedAt;
+  const startedAt = isString(startedAtValue) ? startedAtValue : undefined;
+  if (!rootSessionId || !startedAt) return undefined;
+  return {
+    taskId,
+    rootSessionId,
+    toolCallId: rootSessionId,
+    participantKey: sessionId,
+    role: "root",
+    purpose: "coordination",
+    auditWorker: false,
+    startedAt,
+    retryCount: 0,
+    outcome: "partial",
+    terminalized: false,
+    root: true,
+    workflowKind: recordedWorkflowKind(data),
+  };
+}
+
+function participantStartTask(
+  taskId: string,
+  data: StructuralObject,
+  sessionId: string,
+  startedAt: string,
+): ActiveTask | undefined {
+  const toolCallId = safeId(data.toolCallId);
+  const role = controlledRole(data.role);
+  const purpose = controlledPurpose(data.purpose);
+  if (!toolCallId || !role || !purpose) return undefined;
+  return {
+    taskId,
+    rootSessionId: "unknown-root",
+    toolCallId,
+    participantKey: sessionId,
+    role,
+    purpose,
+    auditWorker: data.auditWorker === true,
+    startedAt,
+    retryCount: 0,
+    outcome: "partial",
+    terminalized: false,
+    root: false,
+  };
+}
+
+function applyRetryRecord(scan: BranchScan, taskId: string, data: StructuralObject): void {
+  const { latest } = scan;
+  if (latest?.taskId !== taskId) return;
+  const retryCount = Number(data.retryCount);
+  latest.retryCount =
+    Number.isSafeInteger(retryCount) && retryCount >= 0
+      ? Math.max(latest.retryCount, retryCount)
+      : latest.retryCount + 1;
+}
+
+function applyBranchEntry(scan: BranchScan, entry: SessionEntry): void {
+  const record = customRecord(entry);
+  if (!record) return;
+  const { data } = record;
+  const taskId = safeId(data.taskId);
+  if (!taskId) return;
+  switch (branchRecordKind(record)) {
+    case "archive":
+      scan.archived.add(taskId);
+      return;
+    case "terminal": {
+      const participantKey = safeId(data.participantKey);
+      if (participantKey) scan.terminal.add(`${taskId}:${participantKey}`);
+      return;
+    }
+    case "workflow":
+      applyWorkflowRecord(scan, taskId, data);
+      return;
+    case "root-start":
+      scan.latest = rootStartTask(taskId, data, scan.sessionId) ?? scan.latest;
+      return;
+    case "participant-start":
+      scan.latest =
+        participantStartTask(taskId, data, scan.sessionId, entry.timestamp) ?? scan.latest;
+      return;
+    case "retry":
+      applyRetryRecord(scan, taskId, data);
+      return;
+    case undefined:
+      return;
+  }
+}
+
 export function currentActiveFromBranch(
   entries: readonly SessionEntry[],
   sessionId: string,
 ): ActiveTask | undefined {
-  const archived = new Set<string>();
-  const terminal = new Set<string>();
-  let latest: ActiveTask | undefined;
-  for (const entry of entries) {
-    const record = customRecord(entry);
-    if (!record) continue;
-    const { data } = record;
-    const taskId = safeId(data["taskId"]);
-    if (!taskId) continue;
-    if (record.customType === TASK_BOUNDARY_CUSTOM_TYPE && data["event"] === "archive") {
-      archived.add(taskId);
-      continue;
-    }
-    if (record.customType === TASK_OUTCOME_CUSTOM_TYPE && data["event"] === "terminal") {
-      const participantKey = safeId(data["participantKey"]);
-      if (participantKey) terminal.add(`${taskId}:${participantKey}`);
-      continue;
-    }
-    if (record.customType === TASK_WORKFLOW_CUSTOM_TYPE) {
-      const kind = workflowSkillName(
-        isString(data["workflowKind"]) ? data["workflowKind"] : undefined,
-      );
-      if (latest?.taskId === taskId && kind) {
-        latest.workflowKind = kind;
-        const changes = Number(data["workflowKindChanges"]);
-        if (Number.isSafeInteger(changes) && changes > 0) latest.workflowKindChanges = changes;
-      }
-      continue;
-    }
-    if (record.customType === TASK_BOUNDARY_CUSTOM_TYPE && data["event"] === "start") {
-      const rootSessionId = safeId(data["rootSessionId"]);
-      const startedAtValue = data["startedAt"];
-      const startedAt = isString(startedAtValue) ? startedAtValue : undefined;
-      if (!rootSessionId || !startedAt) continue;
-      const startKind = workflowSkillName(
-        isString(data["workflowKind"]) ? data["workflowKind"] : undefined,
-      );
-      latest = {
-        taskId,
-        rootSessionId,
-        toolCallId: rootSessionId,
-        participantKey: sessionId,
-        role: "root",
-        purpose: "coordination",
-        auditWorker: false,
-        startedAt,
-        retryCount: 0,
-        outcome: "partial",
-        terminalized: false,
-        root: true,
-        workflowKind: startKind,
-      };
-      continue;
-    }
-    if (record.customType === TASK_PARTICIPANT_CUSTOM_TYPE && data["event"] === "start") {
-      const toolCallId = safeId(data["toolCallId"]);
-      const role = controlledRole(data["role"]);
-      const purpose = controlledPurpose(data["purpose"]);
-      if (!toolCallId || !role || !purpose) continue;
-      latest = {
-        taskId,
-        rootSessionId: "unknown-root",
-        toolCallId,
-        participantKey: sessionId,
-        role,
-        purpose,
-        auditWorker: data["auditWorker"] === true,
-        startedAt: entry.timestamp,
-        retryCount: 0,
-        outcome: "partial",
-        terminalized: false,
-        root: false,
-      };
-      continue;
-    }
-    if (
-      latest?.taskId === taskId &&
-      record.customType === TASK_PARTICIPANT_CUSTOM_TYPE &&
-      data["event"] === "retry"
-    ) {
-      const retryCount = Number(data["retryCount"]);
-      latest.retryCount =
-        Number.isSafeInteger(retryCount) && retryCount >= 0
-          ? Math.max(latest.retryCount, retryCount)
-          : latest.retryCount + 1;
-    }
-  }
-  if (!latest || archived.has(latest.taskId) || terminal.has(`${latest.taskId}:${sessionId}`))
+  const scan: BranchScan = {
+    sessionId,
+    archived: new Set<string>(),
+    terminal: new Set<string>(),
+    latest: undefined,
+  };
+  for (const entry of entries) applyBranchEntry(scan, entry);
+  const { latest } = scan;
+  if (
+    !latest ||
+    scan.archived.has(latest.taskId) ||
+    scan.terminal.has(`${latest.taskId}:${sessionId}`)
+  )
     return undefined;
   return latest;
 }
 
+type ParentScan = {
+  archived: Set<string>;
+  parentSessionId: string | undefined;
+  activeTask: ParentTask | undefined;
+  participants: ParticipantSpawnRecord[];
+};
+
+type TextLineAssembly = { buffered: string; discarding: boolean };
+
+function parsedJsonLine(line: string): StructuralValue | undefined {
+  try {
+    return parseJsonValue(line);
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+function spawnedParticipant(
+  data: StructuralObject,
+  taskId: string,
+): ParticipantSpawnRecord | undefined {
+  const toolCallId = safeId(data.toolCallId);
+  const role = controlledRole(data.role);
+  const purpose = controlledPurpose(data.purpose);
+  const linkedSessionId = safeId(data.linkedSessionId);
+  const reviewRevision = safeRevision(data.reviewRevision);
+  if (!toolCallId || !role || !purpose || !linkedSessionId) return undefined;
+  if (data.reviewRevision !== undefined && !reviewRevision) return undefined;
+  if (!isBoolean(data.auditWorker)) return undefined;
+  const participant: ParticipantSpawnRecord = {
+    schemaVersion: 1,
+    event: "spawn",
+    taskId,
+    toolCallId,
+    role,
+    purpose,
+    linkedSessionId,
+    auditWorker: data.auditWorker,
+  };
+  if (reviewRevision) participant.reviewRevision = reviewRevision;
+  return participant;
+}
+
+function isRecordedArchive(data: StructuralObject): boolean {
+  return (
+    data.schemaVersion === 1 &&
+    data.event === "archive" &&
+    safeTimestamp(data.archivedAt) !== undefined &&
+    terminalOutcome(data.outcome) !== undefined
+  );
+}
+
+function recordedStart(data: StructuralObject, taskId: string): ParentTask | undefined {
+  const rootSessionId = safeId(data.rootSessionId);
+  const startedAt = safeTimestamp(data.startedAt);
+  if (data.schemaVersion !== 1 || !rootSessionId || !startedAt) return undefined;
+  if (!controlledRole(data.role) || !controlledPurpose(data.purpose)) return undefined;
+  return { taskId, rootSessionId, startedAt };
+}
+
+function applyParentBoundary(scan: ParentScan, data: StructuralObject, taskId: string): void {
+  if (isRecordedArchive(data)) {
+    scan.archived.add(taskId);
+    return;
+  }
+  if (data.event !== "start") return;
+  scan.activeTask = recordedStart(data, taskId) ?? scan.activeTask;
+}
+
+function consumeParentLine(scan: ParentScan, line: string): void {
+  if (Buffer.byteLength(line) > MAX_LINE_BYTES) return;
+  const parsed = parsedJsonLine(line);
+  if (parsed === undefined || !isObject(parsed)) return;
+  if (parsed.type === "session") {
+    if (safeTimestamp(parsed.timestamp)) scan.parentSessionId ??= safeId(parsed.id);
+    return;
+  }
+  if (parsed.type !== "custom" || !isObject(parsed.data)) return;
+  const data = parsed.data;
+  const taskId = safeId(data.taskId);
+  if (!taskId) return;
+  if (
+    parsed.customType === TASK_PARTICIPANT_CUSTOM_TYPE &&
+    data.schemaVersion === 1 &&
+    data.event === "spawn"
+  ) {
+    const participant = spawnedParticipant(data, taskId);
+    if (participant) scan.participants.push(participant);
+    return;
+  }
+  if (parsed.customType === TASK_BOUNDARY_CUSTOM_TYPE) applyParentBoundary(scan, data, taskId);
+}
+
+function appendTextPiece(assembly: TextLineAssembly, piece: string): void {
+  if (assembly.discarding) return;
+  if (Buffer.byteLength(assembly.buffered) + Buffer.byteLength(piece) <= MAX_LINE_BYTES) {
+    assembly.buffered += piece;
+    return;
+  }
+  assembly.buffered = "";
+  assembly.discarding = true;
+}
+
+function consumeTextChunk(
+  assembly: TextLineAssembly,
+  chunk: string,
+  consume: (line: string) => void,
+): void {
+  let rest = chunk;
+  while (rest.length > 0) {
+    const newline = rest.indexOf("\n");
+    appendTextPiece(assembly, newline < 0 ? rest : rest.slice(0, newline));
+    if (newline < 0) return;
+    if (!assembly.discarding && assembly.buffered.length > 0) consume(assembly.buffered);
+    assembly.buffered = "";
+    assembly.discarding = false;
+    rest = rest.slice(newline + 1);
+  }
+}
+
+function parentStateOf(scan: ParentScan): ParentState | undefined {
+  if (!scan.parentSessionId) return undefined;
+  const parent: ParentState = { parentSessionId: scan.parentSessionId };
+  const { activeTask } = scan;
+  if (activeTask && !scan.archived.has(activeTask.taskId)) {
+    parent.activeTask = activeTask;
+    parent.participants = scan.participants.filter(
+      (participant) => participant.taskId === activeTask.taskId,
+    );
+  }
+  return parent;
+}
+
 export async function readParentState(parentSessionFile: string): Promise<ParentState | undefined> {
-  const stablePath = path.resolve(String(parentSessionFile));
+  const stablePath = path.resolve(parentSessionFile);
   const stream = createReadStream(stablePath, { encoding: "utf8" });
-  let buffered = "";
-  let discarding = false;
-  const archived = new Set<string>();
-  let parentSessionId: string | undefined;
-  let activeTaskId: string | undefined;
-  let activeRootSessionId: string | undefined;
-  let activeStartedAt: string | undefined;
-  const participants: ParticipantSpawnRecord[] = [];
+  const scan: ParentScan = {
+    archived: new Set<string>(),
+    parentSessionId: undefined,
+    activeTask: undefined,
+    participants: [],
+  };
+  const assembly: TextLineAssembly = { buffered: "", discarding: false };
   const consume = (line: string): void => {
-    if (Buffer.byteLength(line) > MAX_LINE_BYTES) return;
-    let parsed: StructuralValue;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      if (error instanceof SyntaxError) return;
-      throw error;
-    }
-    if (!isObject(parsed)) return;
-    if (parsed["type"] === "session") {
-      if (safeTimestamp(parsed["timestamp"])) parentSessionId ??= safeId(parsed["id"]);
-      return;
-    }
-    if (parsed["type"] !== "custom" || !isObject(parsed["data"])) return;
-    const data = parsed["data"];
-    const taskId = safeId(data["taskId"]);
-    if (!taskId) return;
-    if (
-      parsed["customType"] === TASK_PARTICIPANT_CUSTOM_TYPE &&
-      data["schemaVersion"] === 1 &&
-      data["event"] === "spawn"
-    ) {
-      const toolCallId = safeId(data["toolCallId"]);
-      const role = controlledRole(data["role"]);
-      const purpose = controlledPurpose(data["purpose"]);
-      const linkedSessionId = safeId(data["linkedSessionId"]);
-      const reviewRevision = safeRevision(data["reviewRevision"]);
-      if (
-        toolCallId &&
-        role &&
-        purpose &&
-        linkedSessionId &&
-        (data["reviewRevision"] === undefined || reviewRevision) &&
-        isBoolean(data["auditWorker"])
-      ) {
-        const participant: ParticipantSpawnRecord = {
-          schemaVersion: 1,
-          event: "spawn",
-          taskId,
-          toolCallId,
-          role,
-          purpose,
-          linkedSessionId,
-          auditWorker: data["auditWorker"],
-        };
-        if (reviewRevision) participant.reviewRevision = reviewRevision;
-        participants.push(participant);
-      }
-      return;
-    }
-    if (parsed["customType"] === TASK_BOUNDARY_CUSTOM_TYPE) {
-      if (
-        data["schemaVersion"] === 1 &&
-        data["event"] === "archive" &&
-        safeTimestamp(data["archivedAt"]) &&
-        terminalOutcome(data["outcome"])
-      ) {
-        archived.add(taskId);
-      } else if (data["event"] === "start") {
-        const rootSessionId = safeId(data["rootSessionId"]);
-        const startedAt = safeTimestamp(data["startedAt"]);
-        if (
-          data["schemaVersion"] === 1 &&
-          rootSessionId &&
-          startedAt &&
-          controlledRole(data["role"]) &&
-          controlledPurpose(data["purpose"])
-        ) {
-          activeTaskId = taskId;
-          activeRootSessionId = rootSessionId;
-          activeStartedAt = startedAt;
-        }
-      }
-    }
+    consumeParentLine(scan, line);
   };
   try {
-    for await (const rawChunk of stream) {
-      let chunk = String(rawChunk);
-      while (chunk.length > 0) {
-        const newline = chunk.indexOf("\n");
-        const piece = newline < 0 ? chunk : chunk.slice(0, newline);
-        if (!discarding) {
-          if (Buffer.byteLength(buffered) + Buffer.byteLength(piece) <= MAX_LINE_BYTES) {
-            buffered += piece;
-          } else {
-            buffered = "";
-            discarding = true;
-          }
-        }
-        if (newline < 0) break;
-        if (!discarding && buffered.length > 0) consume(buffered);
-        buffered = "";
-        discarding = false;
-        chunk = chunk.slice(newline + 1);
-      }
-    }
-    if (!discarding && buffered.length > 0) consume(buffered);
+    for await (const rawChunk of stream) consumeTextChunk(assembly, String(rawChunk), consume);
+    if (!assembly.discarding && assembly.buffered.length > 0) consume(assembly.buffered);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   } finally {
     stream.destroy();
   }
-  if (!parentSessionId) return undefined;
-  const parent: ParentState = { parentSessionId };
-  if (activeTaskId && !archived.has(activeTaskId) && activeRootSessionId && activeStartedAt) {
-    parent.activeTask = {
-      taskId: activeTaskId,
-      rootSessionId: activeRootSessionId,
-      startedAt: activeStartedAt,
-    };
-    parent.participants = participants.filter((participant) => participant.taskId === activeTaskId);
-  }
-  return parent;
+  return parentStateOf(scan);
 }

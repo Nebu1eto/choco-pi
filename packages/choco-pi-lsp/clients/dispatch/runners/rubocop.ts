@@ -1,3 +1,5 @@
+import { arr, bool, compile, obj, str } from "@earendil-works/pi-schema";
+import { finiteNum } from "../../lsp/schema-guards.ts";
 import { safeSpawnAsync } from "../../safe-spawn.ts";
 import {
   getAutofixCapability,
@@ -8,25 +10,31 @@ import { PRIORITY } from "../priorities.ts";
 import type { Diagnostic, DispatchContext, RunnerDefinition, RunnerResult } from "../types.ts";
 import { resolveCommandArgsWithInstallFallback } from "./utils/runner-helpers.ts";
 
-interface RubocopOffense {
-  severity: string;
-  message: string;
-  cop_name: string;
-  correctable: boolean;
-  location: {
-    line: number;
-    column: number;
-  };
-}
-
-interface RubocopFile {
-  path: string;
-  offenses: RubocopOffense[];
-}
-
-interface RubocopOutput {
-  files: RubocopFile[];
-}
+const RubocopOutputSchema = obj(
+  {
+    files: arr(
+      obj(
+        {
+          offenses: arr(
+            obj(
+              {
+                severity: str(),
+                message: str(),
+                cop_name: str(),
+                correctable: bool(),
+                location: obj({ line: finiteNum(), column: finiteNum() }, { open: true }),
+              },
+              { open: true },
+            ),
+          ),
+        },
+        { open: true },
+      ),
+    ),
+  },
+  { open: true },
+);
+const isRubocopOutput = compile(RubocopOutputSchema).check;
 
 interface SeverityMap {
   [severity: string]: "error" | "warning" | "info";
@@ -42,7 +50,8 @@ const SEVERITY_MAP: SeverityMap = {
 
 function parseRubocopJson(raw: string, filePath: string): Diagnostic[] {
   try {
-    const output: RubocopOutput = JSON.parse(raw);
+    const output: unknown = JSON.parse(raw);
+    if (!isRubocopOutput(output)) return [];
     const autofix = getAutofixCapability("rubocop");
     const diagnostics: Diagnostic[] = [];
 

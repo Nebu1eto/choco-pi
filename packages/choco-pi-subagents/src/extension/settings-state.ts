@@ -54,7 +54,9 @@ export function installLoadedSettings(pi: ExtensionAPI, rt: SubagentsRuntime) {
   applyAndEmitLoaded(
     rt.initialSettings,
     {
-      setMaxConcurrent: (n) => rt.core.manager.setMaxConcurrent(n),
+      setMaxConcurrent: (n) => {
+        rt.core.manager.setMaxConcurrent(n);
+      },
       setDefaultMaxTurns,
       setGraceTurns,
       setDefaultJoinMode: rt.preferences.setDefaultJoinMode,
@@ -74,6 +76,8 @@ export function installLoadedSettings(pi: ExtensionAPI, rt: SubagentsRuntime) {
       setMaxSubagentDepth: setMaxSubagentDepth,
       setFallbackSubagent: setFallbackSubagent,
     },
-    (event, payload) => pi.events.emit(event, payload),
+    (event, payload) => {
+      pi.events.emit(event, payload);
+    },
   );
 }

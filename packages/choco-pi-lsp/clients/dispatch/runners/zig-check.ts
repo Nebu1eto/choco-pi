@@ -9,7 +9,7 @@ const zig = createAvailabilityChecker("zig", ".exe", ["version"]);
 function parseZigOutput(raw: string, filePath: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^(.*?):(\d+):(\d+):\s*(error|warning|note):\s*(.+)$/);
+    const match = /^(.*?):(\d+):(\d+):\s*(error|warning|note):\s*(.+)$/.exec(line);
     if (!match) continue;
 
     const [, rawFile, lineStr, colStr, level, message] = match;
@@ -35,7 +35,7 @@ function parseZigOutput(raw: string, filePath: string): Diagnostic[] {
 }
 
 function firstOutputLine(result: { stdout?: string; stderr?: string }): string {
-  return `${result.stderr || ""}\n${result.stdout || ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
+  return `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim().split(/\r?\n/, 1)[0].slice(0, 200);
 }
 
 const zigCheckRunner: RunnerDefinition = {

@@ -83,6 +83,48 @@ function foldArtifactPath(path: string, platform: NodeJS.Platform): string {
   return foldAgentBrowserFilesystemIdentity(path, platform);
 }
 
+const MAX_ARTIFACT_SYMLINK_HOPS = 32;
+
+function readInodeIdentity(canonicalPath: string): string | undefined {
+  try {
+    const stats = statSync(canonicalPath, { bigint: true });
+    return stats.ino > 0n ? `inode:${stats.dev}:${stats.ino}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function identifyExistingArtifactPath(
+  cursor: string,
+  suffix: string[],
+  platform: NodeJS.Platform,
+): string | undefined {
+  try {
+    const canonicalPath = join(realpathSync.native(cursor), ...suffix);
+    return readInodeIdentity(canonicalPath) ?? foldArtifactPath(canonicalPath, platform);
+  } catch {
+    return undefined;
+  }
+}
+
+function readSymlinkTarget(path: string): string | undefined {
+  try {
+    return lstatSync(path).isSymbolicLink()
+      ? resolve(dirname(path), readlinkSync(path))
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function recordSymlinkHop(symlinkPath: string, absolutePath: string, seenSymlinks: Set<string>) {
+  if (seenSymlinks.has(symlinkPath))
+    throw new Error(`Artifact destination contains a symlink loop: ${absolutePath}`);
+  if (seenSymlinks.size >= MAX_ARTIFACT_SYMLINK_HOPS)
+    throw new Error(`Artifact destination has too many symlink hops: ${absolutePath}`);
+  seenSymlinks.add(symlinkPath);
+}
+
 function canonicalizeArtifactPath(
   absolutePath: string,
   platform: NodeJS.Platform,
@@ -91,32 +133,17 @@ function canonicalizeArtifactPath(
   let cursor = absolutePath;
   const suffix: string[] = [];
   while (true) {
-    try {
-      const canonicalPath = join(realpathSync.native(cursor), ...suffix);
-      try {
-        const stats = statSync(canonicalPath, { bigint: true });
-        if (stats.ino > 0n) return `inode:${stats.dev}:${stats.ino}`;
-      } catch {}
-      return foldArtifactPath(canonicalPath, platform);
-    } catch {
-      let symlinkTarget: string | undefined;
-      try {
-        if (lstatSync(cursor).isSymbolicLink())
-          symlinkTarget = resolve(dirname(cursor), readlinkSync(cursor));
-      } catch {}
-      if (symlinkTarget) {
-        if (seenSymlinks.has(cursor))
-          throw new Error(`Artifact destination contains a symlink loop: ${absolutePath}`);
-        if (seenSymlinks.size >= 32)
-          throw new Error(`Artifact destination has too many symlink hops: ${absolutePath}`);
-        seenSymlinks.add(cursor);
-        return canonicalizeArtifactPath(join(symlinkTarget, ...suffix), platform, seenSymlinks);
-      }
-      const parent = dirname(cursor);
-      if (parent === cursor) return foldArtifactPath(absolutePath, platform);
-      suffix.unshift(basename(cursor));
-      cursor = parent;
+    const identity = identifyExistingArtifactPath(cursor, suffix, platform);
+    if (identity !== undefined) return identity;
+    const symlinkTarget = readSymlinkTarget(cursor);
+    if (symlinkTarget) {
+      recordSymlinkHop(cursor, absolutePath, seenSymlinks);
+      return canonicalizeArtifactPath(join(symlinkTarget, ...suffix), platform, seenSymlinks);
     }
+    const parent = dirname(cursor);
+    if (parent === cursor) return foldArtifactPath(absolutePath, platform);
+    suffix.unshift(basename(cursor));
+    cursor = parent;
   }
 }
 
@@ -128,24 +155,42 @@ export function canonicalizeExplicitArtifactDestination(
   return canonicalizeArtifactPath(resolve(cwd, destination), platform, new Set());
 }
 
+type ArtifactDestinationReader = (commandTokens: string[]) => string | undefined;
+
+function readTokenWhenSubcommand(
+  subcommands: readonly string[],
+  tokenIndex: number,
+): ArtifactDestinationReader {
+  return (commandTokens) =>
+    subcommands.includes(commandTokens[1]) ? commandTokens[tokenIndex] : undefined;
+}
+
+function readScreenshotDestination(commandTokens: string[]): string | undefined {
+  const index = getScreenshotPathTokenIndex(commandTokens);
+  return index === undefined ? undefined : commandTokens[index];
+}
+
+function readDiffScreenshotDestination(commandTokens: string[]): string | undefined {
+  return commandTokens[1] === "screenshot" ? getDiffScreenshotOutputPath(commandTokens) : undefined;
+}
+
+function readHarStopDestination(commandTokens: string[]): string | undefined {
+  return commandTokens[1] === "har" && commandTokens[2] === "stop" ? commandTokens[3] : undefined;
+}
+
+const ARTIFACT_DESTINATION_READERS = new Map<string, ArtifactDestinationReader>([
+  ["screenshot", readScreenshotDestination],
+  ["download", (commandTokens) => commandTokens[2]],
+  ["pdf", (commandTokens) => commandTokens[1]],
+  ["wait", (commandTokens) => parseWaitCommandTokens(commandTokens).downloadPath],
+  ["state", readTokenWhenSubcommand(["save"], 2)],
+  ["diff", readDiffScreenshotDestination],
+  ["network", readHarStopDestination],
+  ["trace", readTokenWhenSubcommand(["stop"], 2)],
+  ["profiler", readTokenWhenSubcommand(["stop"], 2)],
+  ["record", readTokenWhenSubcommand(["start", "restart"], 2)],
+]);
+
 export function getExplicitArtifactDestination(commandTokens: string[]): string | undefined {
-  const command = commandTokens[0];
-  const subcommand = commandTokens[1];
-  if (command === "screenshot") {
-    const index = getScreenshotPathTokenIndex(commandTokens);
-    return index === undefined ? undefined : commandTokens[index];
-  }
-  if (command === "download") return commandTokens[2];
-  if (command === "pdf") return commandTokens[1];
-  if (command === "wait") return parseWaitCommandTokens(commandTokens).downloadPath;
-  if (command === "state" && subcommand === "save") return commandTokens[2];
-  if (command === "diff" && subcommand === "screenshot")
-    return getDiffScreenshotOutputPath(commandTokens);
-  if (command === "network" && subcommand === "har" && commandTokens[2] === "stop")
-    return commandTokens[3];
-  if ((command === "trace" || command === "profiler") && subcommand === "stop")
-    return commandTokens[2];
-  if (command === "record" && (subcommand === "start" || subcommand === "restart"))
-    return commandTokens[2];
-  return undefined;
+  return ARTIFACT_DESTINATION_READERS.get(commandTokens[0])?.(commandTokens);
 }
